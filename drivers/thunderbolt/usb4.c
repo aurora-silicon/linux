@@ -7,16 +7,19 @@
  *	    Rajmohan Mani <rajmohan.mani@intel.com>
  */
 
+#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/string_choices.h>
 #include <linux/units.h>
+#include <kunit/static_stub.h>
 
 #include "sb_regs.h"
 #include "tb.h"
 
 #define USB4_DATA_RETRIES		3
 #define USB4_DATA_DWORDS		16
+#define USB4_PORT_SB_RETIMER_INDEX_MASK	GENMASK(23, 20)
 
 #define USB4_NVM_READ_OFFSET_MASK	GENMASK(23, 2)
 #define USB4_NVM_READ_OFFSET_SHIFT	2
@@ -51,6 +54,38 @@ enum usb4_ba_index {
 #define USB4_PORT_DELAY			50
 #define USB4_PORT_SB_DELAY		1000
 
+static int usb4_sw_read(struct tb_switch *sw, void *buffer,
+			enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(usb4_sw_read, sw, buffer, space, offset,
+				   length);
+	return tb_sw_read(sw, buffer, space, offset, length);
+}
+
+static int usb4_sw_write(struct tb_switch *sw, const void *buffer,
+			 enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(usb4_sw_write, sw, buffer, space, offset,
+				   length);
+	return tb_sw_write(sw, buffer, space, offset, length);
+}
+
+static int usb4_port_read(struct tb_port *port, void *buffer,
+			  enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(usb4_port_read, port, buffer, space, offset,
+				   length);
+	return tb_port_read(port, buffer, space, offset, length);
+}
+
+static int usb4_port_write(struct tb_port *port, const void *buffer,
+			   enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(usb4_port_write, port, buffer, space, offset,
+				   length);
+	return tb_port_write(port, buffer, space, offset, length);
+}
+
 static int usb4_native_switch_op(struct tb_switch *sw, u16 opcode,
 				 u32 *metadata, u8 *status,
 				 const void *tx_data, size_t tx_dwords,
@@ -60,19 +95,20 @@ static int usb4_native_switch_op(struct tb_switch *sw, u16 opcode,
 	int ret;
 
 	if (metadata) {
-		ret = tb_sw_write(sw, metadata, TB_CFG_SWITCH, ROUTER_CS_25, 1);
+		ret = usb4_sw_write(sw, metadata, TB_CFG_SWITCH, ROUTER_CS_25,
+				    1);
 		if (ret)
 			return ret;
 	}
 	if (tx_dwords) {
-		ret = tb_sw_write(sw, tx_data, TB_CFG_SWITCH, ROUTER_CS_9,
-				  tx_dwords);
+		ret = usb4_sw_write(sw, tx_data, TB_CFG_SWITCH, ROUTER_CS_9,
+				    tx_dwords);
 		if (ret)
 			return ret;
 	}
 
 	val = opcode | ROUTER_CS_26_OV;
-	ret = tb_sw_write(sw, &val, TB_CFG_SWITCH, ROUTER_CS_26, 1);
+	ret = usb4_sw_write(sw, &val, TB_CFG_SWITCH, ROUTER_CS_26, 1);
 	if (ret)
 		return ret;
 
@@ -80,7 +116,7 @@ static int usb4_native_switch_op(struct tb_switch *sw, u16 opcode,
 	if (ret)
 		return ret;
 
-	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH, ROUTER_CS_26, 1);
+	ret = usb4_sw_read(sw, &val, TB_CFG_SWITCH, ROUTER_CS_26, 1);
 	if (ret)
 		return ret;
 
@@ -92,13 +128,14 @@ static int usb4_native_switch_op(struct tb_switch *sw, u16 opcode,
 			ROUTER_CS_26_STATUS_SHIFT;
 
 	if (metadata) {
-		ret = tb_sw_read(sw, metadata, TB_CFG_SWITCH, ROUTER_CS_25, 1);
+		ret = usb4_sw_read(sw, metadata, TB_CFG_SWITCH, ROUTER_CS_25,
+				   1);
 		if (ret)
 			return ret;
 	}
 	if (rx_dwords) {
-		ret = tb_sw_read(sw, rx_data, TB_CFG_SWITCH, ROUTER_CS_9,
-				 rx_dwords);
+		ret = usb4_sw_read(sw, rx_data, TB_CFG_SWITCH, ROUTER_CS_9,
+				   rx_dwords);
 		if (ret)
 			return ret;
 	}
@@ -406,7 +443,11 @@ bool usb4_switch_lane_bonding_possible(struct tb_switch *sw)
 	u32 val;
 
 	up = tb_upstream_port(sw);
-	ret = tb_port_read(up, &val, TB_CFG_PORT, up->cap_usb4 + PORT_CS_18, 1);
+	if (!up || !up->cap_usb4)
+		return false;
+
+	ret = usb4_port_read(up, &val, TB_CFG_PORT, up->cap_usb4 + PORT_CS_18,
+			     1);
 	if (ret)
 		return false;
 
@@ -535,8 +576,8 @@ int usb4_switch_set_sleep(struct tb_switch *sw)
  */
 int usb4_switch_nvm_sector_size(struct tb_switch *sw)
 {
-	u32 metadata;
-	u8 status;
+	u32 metadata = 0;
+	u8 status = 0;
 	int ret;
 
 	ret = usb4_switch_op(sw, USB4_SWITCH_OP_NVM_SECTOR_SIZE, &metadata,
@@ -978,6 +1019,9 @@ int usb4_switch_dealloc_dp_resource(struct tb_switch *sw, struct tb_port *in)
  *
  * Finds matching USB4 port index (starting from %0) that given @port goes
  * through.
+ *
+ * Return: Port index on success, %-ENOENT if @port is not a downstream
+ *	   primary USB4 lane adapter on @sw.
  */
 int usb4_port_index(const struct tb_switch *sw, const struct tb_port *port)
 {
@@ -992,12 +1036,12 @@ int usb4_port_index(const struct tb_switch *sw, const struct tb_port *port)
 			continue;
 		if (!p->link_nr) {
 			if (p == port)
-				break;
+				return usb4_idx;
 			usb4_idx++;
 		}
 	}
 
-	return usb4_idx;
+	return -ENOENT;
 }
 
 /**
@@ -1018,6 +1062,9 @@ struct tb_port *usb4_switch_map_pcie_down(struct tb_switch *sw,
 	int usb4_idx = usb4_port_index(sw, port);
 	struct tb_port *p;
 	int pcie_idx = 0;
+
+	if (usb4_idx < 0)
+		return NULL;
 
 	/* Find PCIe down port matching usb4_port */
 	tb_switch_for_each_port(sw, p) {
@@ -1051,6 +1098,9 @@ struct tb_port *usb4_switch_map_usb3_down(struct tb_switch *sw,
 	int usb4_idx = usb4_port_index(sw, port);
 	struct tb_port *p;
 	int usb_idx = 0;
+
+	if (usb4_idx < 0)
+		return NULL;
 
 	/* Find USB3 down port matching usb4_port */
 	tb_switch_for_each_port(sw, p) {
@@ -1311,7 +1361,7 @@ static int usb4_port_wait_for_bit(struct tb_port *port, u32 offset, u32 bit,
 		u32 val;
 		int ret;
 
-		ret = tb_port_read(port, &val, TB_CFG_PORT, offset, 1);
+		ret = usb4_port_read(port, &val, TB_CFG_PORT, offset, 1);
 		if (ret)
 			return ret;
 
@@ -1329,8 +1379,8 @@ static int usb4_port_read_data(struct tb_port *port, void *data, size_t dwords)
 	if (dwords > USB4_DATA_DWORDS)
 		return -EINVAL;
 
-	return tb_port_read(port, data, TB_CFG_PORT, port->cap_usb4 + PORT_CS_2,
-			    dwords);
+	return usb4_port_read(port, data, TB_CFG_PORT,
+			      port->cap_usb4 + PORT_CS_2, dwords);
 }
 
 static int usb4_port_write_data(struct tb_port *port, const void *data,
@@ -1339,8 +1389,8 @@ static int usb4_port_write_data(struct tb_port *port, const void *data,
 	if (dwords > USB4_DATA_DWORDS)
 		return -EINVAL;
 
-	return tb_port_write(port, data, TB_CFG_PORT, port->cap_usb4 + PORT_CS_2,
-			     dwords);
+	return usb4_port_write(port, data, TB_CFG_PORT,
+			       port->cap_usb4 + PORT_CS_2, dwords);
 }
 
 static int usb4_port_sb_wait_idle(struct tb_port *port)
@@ -1348,8 +1398,8 @@ static int usb4_port_sb_wait_idle(struct tb_port *port)
 	u32 val;
 	int ret;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_usb4 + PORT_CS_1, 1);
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_usb4 + PORT_CS_1, 1);
 	if (ret)
 		return ret;
 	if (!(val & PORT_CS_1_PND))
@@ -1381,11 +1431,15 @@ static int usb4_port_sb_wait_idle(struct tb_port *port)
 int usb4_port_sb_read(struct tb_port *port, enum usb4_sb_target target, u8 index,
 		      u8 reg, void *buf, u8 size)
 {
+	u32 data[USB4_DATA_DWORDS] = {};
 	size_t dwords = DIV_ROUND_UP(size, 4);
 	int ret;
 	u32 val;
 
-	if (!port->cap_usb4)
+	if (!port->cap_usb4 || !buf || !size || size > sizeof(data))
+		return -EINVAL;
+	if (target == USB4_SB_TARGET_RETIMER &&
+	    index > FIELD_MAX(USB4_PORT_SB_RETIMER_INDEX_MASK))
 		return -EINVAL;
 
 	ret = usb4_port_sb_wait_idle(port);
@@ -1396,11 +1450,11 @@ int usb4_port_sb_read(struct tb_port *port, enum usb4_sb_target target, u8 index
 	val |= size << PORT_CS_1_LENGTH_SHIFT;
 	val |= (target << PORT_CS_1_TARGET_SHIFT) & PORT_CS_1_TARGET_MASK;
 	if (target == USB4_SB_TARGET_RETIMER)
-		val |= (index << PORT_CS_1_RETIMER_INDEX_SHIFT);
+		val |= FIELD_PREP(USB4_PORT_SB_RETIMER_INDEX_MASK, index);
 	val |= PORT_CS_1_PND;
 
-	ret = tb_port_write(port, &val, TB_CFG_PORT,
-			    port->cap_usb4 + PORT_CS_1, 1);
+	ret = usb4_port_write(port, &val, TB_CFG_PORT,
+			      port->cap_usb4 + PORT_CS_1, 1);
 	if (ret)
 		return ret;
 
@@ -1409,8 +1463,8 @@ int usb4_port_sb_read(struct tb_port *port, enum usb4_sb_target target, u8 index
 	if (ret)
 		return ret;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			    port->cap_usb4 + PORT_CS_1, 1);
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_usb4 + PORT_CS_1, 1);
 	if (ret)
 		return ret;
 
@@ -1419,7 +1473,12 @@ int usb4_port_sb_read(struct tb_port *port, enum usb4_sb_target target, u8 index
 	if (val & PORT_CS_1_RC)
 		return -EIO;
 
-	return buf ? usb4_port_read_data(port, buf, dwords) : 0;
+	ret = usb4_port_read_data(port, data, dwords);
+	if (ret)
+		return ret;
+
+	memcpy(buf, data, size);
+	return 0;
 }
 
 /**
@@ -1438,33 +1497,36 @@ int usb4_port_sb_read(struct tb_port *port, enum usb4_sb_target target, u8 index
 int usb4_port_sb_write(struct tb_port *port, enum usb4_sb_target target,
 		       u8 index, u8 reg, const void *buf, u8 size)
 {
+	u32 data[USB4_DATA_DWORDS] = {};
 	size_t dwords = DIV_ROUND_UP(size, 4);
 	int ret;
 	u32 val;
 
-	if (!port->cap_usb4)
+	if (!port->cap_usb4 || !buf || !size || size > sizeof(data))
+		return -EINVAL;
+	if (target == USB4_SB_TARGET_RETIMER &&
+	    index > FIELD_MAX(USB4_PORT_SB_RETIMER_INDEX_MASK))
 		return -EINVAL;
 
 	ret = usb4_port_sb_wait_idle(port);
 	if (ret)
 		return ret;
 
-	if (buf) {
-		ret = usb4_port_write_data(port, buf, dwords);
-		if (ret)
-			return ret;
-	}
+	memcpy(data, buf, size);
+	ret = usb4_port_write_data(port, data, dwords);
+	if (ret)
+		return ret;
 
 	val = reg;
 	val |= size << PORT_CS_1_LENGTH_SHIFT;
 	val |= PORT_CS_1_WNR_WRITE;
 	val |= (target << PORT_CS_1_TARGET_SHIFT) & PORT_CS_1_TARGET_MASK;
 	if (target == USB4_SB_TARGET_RETIMER)
-		val |= (index << PORT_CS_1_RETIMER_INDEX_SHIFT);
+		val |= FIELD_PREP(USB4_PORT_SB_RETIMER_INDEX_MASK, index);
 	val |= PORT_CS_1_PND;
 
-	ret = tb_port_write(port, &val, TB_CFG_PORT,
-			    port->cap_usb4 + PORT_CS_1, 1);
+	ret = usb4_port_write(port, &val, TB_CFG_PORT,
+			      port->cap_usb4 + PORT_CS_1, 1);
 	if (ret)
 		return ret;
 
@@ -1473,8 +1535,8 @@ int usb4_port_sb_write(struct tb_port *port, enum usb4_sb_target target,
 	if (ret)
 		return ret;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			    port->cap_usb4 + PORT_CS_1, 1);
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_usb4 + PORT_CS_1, 1);
 	if (ret)
 		return ret;
 
@@ -1606,8 +1668,11 @@ bool usb4_port_clx_supported(struct tb_port *port)
 	int ret;
 	u32 val;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_usb4 + PORT_CS_18, 1);
+	if (!port->cap_usb4)
+		return false;
+
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_usb4 + PORT_CS_18, 1);
 	if (ret)
 		return false;
 
@@ -1698,16 +1763,19 @@ int usb4_port_asym_start(struct tb_port *port)
 	int ret;
 	u32 val;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_usb4 + PORT_CS_19, 1);
+	if (!port->cap_usb4)
+		return -EINVAL;
+
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_usb4 + PORT_CS_19, 1);
 	if (ret)
 		return ret;
 
 	val &= ~PORT_CS_19_START_ASYM;
 	val |= FIELD_PREP(PORT_CS_19_START_ASYM, 1);
 
-	ret = tb_port_write(port, &val, TB_CFG_PORT,
-			    port->cap_usb4 + PORT_CS_19, 1);
+	ret = usb4_port_write(port, &val, TB_CFG_PORT,
+			      port->cap_usb4 + PORT_CS_19, 1);
 	if (ret)
 		return ret;
 
@@ -1856,23 +1924,27 @@ int usb4_port_sw_margin(struct tb_port *port, enum usb4_sb_target target,
  * @target: Sideband target
  * @index: Retimer index if target is %USB4_SB_TARGET_RETIMER
  * @errors: Error metadata is copied here.
+ * @dwords: Number of dwords to read error counter values
  *
  * This reads back the software margining error counters from the port.
  *
  * Return: %0 on success, negative errno otherwise.
  */
 int usb4_port_sw_margin_errors(struct tb_port *port, enum usb4_sb_target target,
-			       u8 index, u32 *errors)
+			       u8 index, u32 *errors, size_t dwords)
 {
 	int ret;
+	u8 reg;
 
 	ret = usb4_port_sb_op(port, target, index,
 			      USB4_SB_OPCODE_READ_SW_MARGIN_ERR, 150);
 	if (ret)
 		return ret;
 
-	return usb4_port_sb_read(port, target, index, USB4_SB_METADATA, errors,
-				 sizeof(*errors));
+	reg = (dwords > 1) ? USB4_SB_DATA : USB4_SB_METADATA;
+
+	return usb4_port_sb_read(port, target, index, reg, errors,
+				 sizeof(*errors) * dwords);
 }
 
 static inline int usb4_port_retimer_op(struct tb_port *port, u8 index,
@@ -2174,9 +2246,14 @@ static int usb4_port_retimer_nvm_read_block(void *data, unsigned int dwaddress,
 	u32 metadata;
 	int ret;
 
-	metadata = dwaddress << USB4_NVM_READ_OFFSET_SHIFT;
+	if (!dwords || dwords > USB4_DATA_DWORDS)
+		return -EINVAL;
+
+	metadata = (dwaddress << USB4_NVM_READ_OFFSET_SHIFT) &
+		   USB4_NVM_READ_OFFSET_MASK;
 	if (dwords < USB4_DATA_DWORDS)
-		metadata |= dwords << USB4_NVM_READ_LENGTH_SHIFT;
+		metadata |= (dwords << USB4_NVM_READ_LENGTH_SHIFT) &
+			    USB4_NVM_READ_LENGTH_MASK;
 
 	ret = usb4_port_sb_write(port, USB4_SB_TARGET_RETIMER, index,
 				 USB4_SB_METADATA, &metadata, sizeof(metadata));
@@ -2747,46 +2824,52 @@ int usb4_dp_port_set_group_id(struct tb_port *port, int group_id)
  */
 int usb4_dp_port_nrd(struct tb_port *port, int *rate, int *lanes)
 {
+	int r, l, ret;
 	u32 val, tmp;
-	int ret;
 
 	if (!is_usb4_dpin(port))
 		return -EOPNOTSUPP;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_adap + ADP_DP_CS_2, 1);
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_adap + ADP_DP_CS_2, 1);
 	if (ret)
 		return ret;
 
 	tmp = (val & ADP_DP_CS_2_NRD_MLR_MASK) >> ADP_DP_CS_2_NRD_MLR_SHIFT;
 	switch (tmp) {
 	case DP_COMMON_CAP_RATE_RBR:
-		*rate = 1620;
+		r = 1620;
 		break;
 	case DP_COMMON_CAP_RATE_HBR:
-		*rate = 2700;
+		r = 2700;
 		break;
 	case DP_COMMON_CAP_RATE_HBR2:
-		*rate = 5400;
+		r = 5400;
 		break;
 	case DP_COMMON_CAP_RATE_HBR3:
-		*rate = 8100;
+		r = 8100;
 		break;
+	default:
+		return -EINVAL;
 	}
 
 	tmp = val & ADP_DP_CS_2_NRD_MLC_MASK;
 	switch (tmp) {
 	case DP_COMMON_CAP_1_LANE:
-		*lanes = 1;
+		l = 1;
 		break;
 	case DP_COMMON_CAP_2_LANES:
-		*lanes = 2;
+		l = 2;
 		break;
 	case DP_COMMON_CAP_4_LANES:
-		*lanes = 4;
+		l = 4;
 		break;
+	default:
+		return -EINVAL;
 	}
 
+	*rate = r;
+	*lanes = l;
 	return 0;
 }
 
@@ -2877,8 +2960,8 @@ int usb4_dp_port_granularity(struct tb_port *port)
 	if (!is_usb4_dpin(port))
 		return -EOPNOTSUPP;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_adap + ADP_DP_CS_2, 1);
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_adap + ADP_DP_CS_2, 1);
 	if (ret)
 		return ret;
 
@@ -2959,27 +3042,31 @@ int usb4_dp_port_set_granularity(struct tb_port *port, int granularity)
  */
 int usb4_dp_port_set_estimated_bandwidth(struct tb_port *port, int bw)
 {
-	u32 val, granularity;
+	u32 val, granularity, scaled;
 	int ret;
 
 	if (!is_usb4_dpin(port))
 		return -EOPNOTSUPP;
+	if (bw < 0)
+		return -EINVAL;
 
 	ret = usb4_dp_port_granularity(port);
 	if (ret < 0)
 		return ret;
 	granularity = ret;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_adap + ADP_DP_CS_2, 1);
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_adap + ADP_DP_CS_2, 1);
 	if (ret)
 		return ret;
 
+	scaled = min_t(u32, (u32)bw / granularity,
+		       FIELD_MAX(ADP_DP_CS_2_ESTIMATED_BW_MASK));
 	val &= ~ADP_DP_CS_2_ESTIMATED_BW_MASK;
-	val |= (bw / granularity) << ADP_DP_CS_2_ESTIMATED_BW_SHIFT;
+	val |= FIELD_PREP(ADP_DP_CS_2_ESTIMATED_BW_MASK, scaled);
 
-	return tb_port_write(port, &val, TB_CFG_PORT,
-			     port->cap_adap + ADP_DP_CS_2, 1);
+	return usb4_port_write(port, &val, TB_CFG_PORT,
+			       port->cap_adap + ADP_DP_CS_2, 1);
 }
 
 /**
@@ -3020,8 +3107,8 @@ static int __usb4_dp_port_set_cm_ack(struct tb_port *port, bool ack)
 	u32 val;
 	int ret;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_adap + ADP_DP_CS_2, 1);
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_adap + ADP_DP_CS_2, 1);
 	if (ret)
 		return ret;
 
@@ -3030,8 +3117,8 @@ static int __usb4_dp_port_set_cm_ack(struct tb_port *port, bool ack)
 	else
 		val &= ~ADP_DP_CS_2_CA;
 
-	return tb_port_write(port, &val, TB_CFG_PORT,
-			     port->cap_adap + ADP_DP_CS_2, 1);
+	return usb4_port_write(port, &val, TB_CFG_PORT,
+			       port->cap_adap + ADP_DP_CS_2, 1);
 }
 
 static inline int usb4_dp_port_set_cm_ack(struct tb_port *port)
@@ -3059,8 +3146,8 @@ static int usb4_dp_port_wait_and_clear_cm_ack(struct tb_port *port,
 
 	end = ktime_add_ms(ktime_get(), timeout_msec);
 	do {
-		ret = tb_port_read(port, &val, TB_CFG_PORT,
-				   port->cap_adap + ADP_DP_CS_8, 1);
+		ret = usb4_port_read(port, &val, TB_CFG_PORT,
+				     port->cap_adap + ADP_DP_CS_8, 1);
 		if (ret)
 			goto err_held;
 
@@ -3076,14 +3163,14 @@ static int usb4_dp_port_wait_and_clear_cm_ack(struct tb_port *port,
 		goto err_held;
 	}
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_adap + ADP_DP_CS_2, 1);
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_adap + ADP_DP_CS_2, 1);
 	if (ret)
 		return ret;
 
 	val &= ~ADP_DP_CS_2_CA;
-	return tb_port_write(port, &val, TB_CFG_PORT,
-			     port->cap_adap + ADP_DP_CS_2, 1);
+	return usb4_port_write(port, &val, TB_CFG_PORT,
+			       port->cap_adap + ADP_DP_CS_2, 1);
 
 err_held:
 	/* A held CM Ack is not left set when the request does not clear. */
@@ -3104,27 +3191,31 @@ err_held:
  */
 int usb4_dp_port_allocate_bandwidth(struct tb_port *port, int bw)
 {
-	u32 val, granularity;
+	u32 val, granularity, scaled;
 	int ret;
 
 	if (!is_usb4_dpin(port))
 		return -EOPNOTSUPP;
+	if (bw < 0)
+		return -EINVAL;
 
 	ret = usb4_dp_port_granularity(port);
 	if (ret < 0)
 		return ret;
 	granularity = ret;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_adap + DP_STATUS, 1);
+	ret = usb4_port_read(port, &val, TB_CFG_PORT,
+			     port->cap_adap + DP_STATUS, 1);
 	if (ret)
 		return ret;
 
+	scaled = min_t(u32, (u32)bw / granularity,
+		       FIELD_MAX(DP_STATUS_ALLOCATED_BW_MASK));
 	val &= ~DP_STATUS_ALLOCATED_BW_MASK;
-	val |= (bw / granularity) << DP_STATUS_ALLOCATED_BW_SHIFT;
+	val |= FIELD_PREP(DP_STATUS_ALLOCATED_BW_MASK, scaled);
 
-	ret = tb_port_write(port, &val, TB_CFG_PORT,
-			    port->cap_adap + DP_STATUS, 1);
+	ret = usb4_port_write(port, &val, TB_CFG_PORT,
+			      port->cap_adap + DP_STATUS, 1);
 	if (ret)
 		return ret;
 
@@ -3230,3 +3321,418 @@ int usb4_pci_port_ltssm_state(struct tb_port *port)
 
 	return FIELD_GET(ADP_PCIE_CS_0_LTSSM_MASK, val);
 }
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <kunit/test.h>
+
+struct tb_usb4_test_state {
+	unsigned int port_reads;
+	unsigned int port_writes;
+	u32 regs[64];
+	u32 last_sb_cs1;
+	u32 last_sb_data[USB4_DATA_DWORDS];
+	u32 last_sb_meta_write;
+	u32 last_dp_cs2_write;
+	u32 last_dp_status_write;
+	u32 saw_switch_op_meta;
+	bool saw_switch_op;
+};
+
+static struct tb_usb4_test_state *tb_usb4_test_ctx;
+
+static int tb_usb4_test_port_read_stub(struct tb_port *port, void *buffer,
+				       enum tb_cfg_space space, u32 offset,
+				       u32 length)
+{
+	u32 *out = buffer;
+
+	tb_usb4_test_ctx->port_reads++;
+	for (u32 i = 0; i < length; i++) {
+		u32 idx = offset + i;
+
+		out[i] = idx < ARRAY_SIZE(tb_usb4_test_ctx->regs) ?
+			 tb_usb4_test_ctx->regs[idx] : 0;
+	}
+	return 0;
+}
+
+static int tb_usb4_test_port_write_stub(struct tb_port *port,
+					const void *buffer,
+					enum tb_cfg_space space, u32 offset,
+					u32 length)
+{
+	const u32 *in = buffer;
+
+	tb_usb4_test_ctx->port_writes++;
+	for (u32 i = 0; i < length; i++) {
+		u32 idx = offset + i;
+
+		if (idx < ARRAY_SIZE(tb_usb4_test_ctx->regs)) {
+			u32 v = in[i];
+
+			if (port->cap_usb4 && idx == port->cap_usb4 + PORT_CS_1) {
+				tb_usb4_test_ctx->last_sb_cs1 = v;
+				if ((v & 0xff) == USB4_SB_METADATA &&
+				    (v & PORT_CS_1_WNR_WRITE))
+					tb_usb4_test_ctx->last_sb_meta_write =
+						tb_usb4_test_ctx->last_sb_data[0];
+				if ((v & 0xff) == USB4_SB_OPCODE &&
+				    (v & PORT_CS_1_WNR_WRITE))
+					tb_usb4_test_ctx->regs[port->cap_usb4 +
+							       PORT_CS_2] = 0;
+				/* Hardware clears PND immediately in mock. */
+				v &= ~PORT_CS_1_PND;
+			}
+			tb_usb4_test_ctx->regs[idx] = v;
+		}
+	}
+	if (port->cap_usb4 && offset == port->cap_usb4 + PORT_CS_2) {
+		memset(tb_usb4_test_ctx->last_sb_data, 0,
+		       sizeof(tb_usb4_test_ctx->last_sb_data));
+		memcpy(tb_usb4_test_ctx->last_sb_data, in,
+		       min_t(size_t, length, USB4_DATA_DWORDS) * sizeof(u32));
+	}
+	if (port->cap_adap && offset == port->cap_adap + ADP_DP_CS_2)
+		tb_usb4_test_ctx->last_dp_cs2_write = in[0];
+	if (port->cap_adap && offset == port->cap_adap + DP_STATUS)
+		tb_usb4_test_ctx->last_dp_status_write = in[0];
+	return 0;
+}
+
+static int tb_usb4_test_cm_switch_op(struct tb_switch *sw, u16 opcode,
+				     u32 *metadata, u8 *status,
+				     const void *tx_data, size_t tx_dwords,
+				     void *rx_data, size_t rx_dwords)
+{
+	tb_usb4_test_ctx->saw_switch_op = true;
+	tb_usb4_test_ctx->saw_switch_op_meta = metadata ? *metadata : 0xdeadbeef;
+	if (status)
+		*status = 0;
+	if (metadata)
+		*metadata = 0x1000;
+	return 0;
+}
+
+static const struct tb_cm_ops tb_usb4_test_cm_ops = {
+	.usb4_switch_op = tb_usb4_test_cm_switch_op,
+};
+
+static void tb_usb4_test_nvm_sector_size_zero_metadata(struct kunit *test)
+{
+	struct tb_usb4_test_state st = { .saw_switch_op_meta = 0xffffffff };
+	struct tb *tb;
+	struct tb_switch *sw;
+
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+
+	tb->cm_ops = &tb_usb4_test_cm_ops;
+	sw->tb = tb;
+
+	tb_usb4_test_ctx = &st;
+	KUNIT_EXPECT_EQ(test, usb4_switch_nvm_sector_size(sw), 0x1000);
+	KUNIT_EXPECT_TRUE(test, st.saw_switch_op);
+	KUNIT_EXPECT_EQ(test, st.saw_switch_op_meta, 0U);
+	tb_usb4_test_ctx = NULL;
+}
+
+static void tb_usb4_test_dp_port_nrd_reserved(struct kunit *test)
+{
+	struct tb_usb4_test_state st = {};
+	struct tb_switch *sw;
+	struct tb_port *port;
+	int rate, lanes;
+
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+
+	sw->generation = 4;
+	sw->config.thunderbolt_version = 0x20;
+	port->sw = sw;
+	port->config.type = TB_TYPE_DP_HDMI_IN;
+	port->cap_adap = 10;
+
+	tb_usb4_test_ctx = &st;
+	kunit_activate_static_stub(test, usb4_port_read,
+				   tb_usb4_test_port_read_stub);
+
+	/* Valid HBR3 + 4 lanes. */
+	st.regs[10 + ADP_DP_CS_2] =
+		(DP_COMMON_CAP_RATE_HBR3 << ADP_DP_CS_2_NRD_MLR_SHIFT) |
+		DP_COMMON_CAP_4_LANES;
+	rate = -1;
+	lanes = -1;
+	KUNIT_EXPECT_EQ(test, usb4_dp_port_nrd(port, &rate, &lanes), 0);
+	KUNIT_EXPECT_EQ(test, rate, 8100);
+	KUNIT_EXPECT_EQ(test, lanes, 4);
+
+	/* Reserved 3-bit rate encoding (4) must return -EINVAL without writing outputs. */
+	st.regs[10 + ADP_DP_CS_2] =
+		(4U << ADP_DP_CS_2_NRD_MLR_SHIFT) | DP_COMMON_CAP_2_LANES;
+	rate = 1234;
+	lanes = 99;
+	KUNIT_EXPECT_EQ(test, usb4_dp_port_nrd(port, &rate, &lanes), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rate, 1234);
+	KUNIT_EXPECT_EQ(test, lanes, 99);
+
+	/* Reserved 3-bit lane encoding (3) must return -EINVAL without writing outputs. */
+	st.regs[10 + ADP_DP_CS_2] =
+		(DP_COMMON_CAP_RATE_HBR2 << ADP_DP_CS_2_NRD_MLR_SHIFT) | 3U;
+	rate = 5678;
+	lanes = 77;
+	KUNIT_EXPECT_EQ(test, usb4_dp_port_nrd(port, &rate, &lanes), -EINVAL);
+	KUNIT_EXPECT_EQ(test, rate, 5678);
+	KUNIT_EXPECT_EQ(test, lanes, 77);
+
+	tb_usb4_test_ctx = NULL;
+}
+
+static void tb_usb4_test_port_sb_bounds_and_index(struct kunit *test)
+{
+	struct tb_usb4_test_state st = {};
+	struct tb_switch *sw;
+	struct tb_port *port;
+	u8 *small_rx, *small_tx;
+	u32 tmp = 0;
+
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	small_rx = kunit_kmalloc(test, 3, GFP_KERNEL);
+	small_tx = kunit_kmalloc(test, 3, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, small_rx);
+	KUNIT_ASSERT_NOT_NULL(test, small_tx);
+
+	port->sw = sw;
+	port->cap_usb4 = 16;
+
+	tb_usb4_test_ctx = &st;
+	kunit_activate_static_stub(test, usb4_port_read,
+				   tb_usb4_test_port_read_stub);
+	kunit_activate_static_stub(test, usb4_port_write,
+				   tb_usb4_test_port_write_stub);
+
+	/* Invalid size/buf/index rejected BEFORE any hardware transaction. */
+	KUNIT_EXPECT_EQ(test,
+			usb4_port_sb_read(port, USB4_SB_TARGET_ROUTER, 0, 0,
+					  &tmp, 0),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			usb4_port_sb_read(port, USB4_SB_TARGET_ROUTER, 0, 0,
+					  &tmp, 65),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			usb4_port_sb_read(port, USB4_SB_TARGET_ROUTER, 0, 0,
+					  NULL, 4),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			usb4_port_sb_read(port, USB4_SB_TARGET_RETIMER, 0x10, 0,
+					  &tmp, 4),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			usb4_port_sb_write(port, USB4_SB_TARGET_RETIMER, 0x10,
+					   0, &tmp, 4),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, st.port_reads, 0U);
+	KUNIT_EXPECT_EQ(test, st.port_writes, 0U);
+
+	/* Exact 3-byte read must not overflow small_rx under KASAN. */
+	st.regs[16 + PORT_CS_2] = 0xddccbbaa;
+	memset(small_rx, 0, 3);
+	KUNIT_EXPECT_EQ(test,
+			usb4_port_sb_read(port, USB4_SB_TARGET_RETIMER, 0x0f,
+					  USB4_SB_LINK_CONF, small_rx, 3),
+			0);
+	KUNIT_EXPECT_EQ(test, small_rx[0], (u8)0xaa);
+	KUNIT_EXPECT_EQ(test, small_rx[1], (u8)0xbb);
+	KUNIT_EXPECT_EQ(test, small_rx[2], (u8)0xcc);
+	KUNIT_EXPECT_FALSE(test, !!(st.last_sb_cs1 & PORT_CS_1_WNR_WRITE));
+	KUNIT_EXPECT_EQ(test,
+			FIELD_GET(USB4_PORT_SB_RETIMER_INDEX_MASK,
+				  st.last_sb_cs1),
+			0x0fU);
+
+	/* Exact 3-byte write must not read OOB and must zero-pad dword byte 3. */
+	small_tx[0] = 0x11;
+	small_tx[1] = 0x22;
+	small_tx[2] = 0x33;
+	KUNIT_EXPECT_EQ(test,
+			usb4_port_sb_write(port, USB4_SB_TARGET_ROUTER, 0,
+					   USB4_SB_LINK_CONF, small_tx, 3),
+			0);
+	KUNIT_EXPECT_EQ(test, st.last_sb_data[0], 0x00332211U);
+
+	/* Retimer NVM block read rejects 0 / >16 dwords and masks dwaddress. */
+	{
+		struct retimer_info info = { .port = port, .index = 1 };
+
+		KUNIT_EXPECT_EQ(test,
+				usb4_port_retimer_nvm_read_block(&info, 0, &tmp,
+								 0),
+				-EINVAL);
+		KUNIT_EXPECT_EQ(test,
+				usb4_port_retimer_nvm_read_block(&info, 0, &tmp,
+								 17),
+				-EINVAL);
+		/* Set OPCODE register to 0 (completed) for retimer op poll. */
+		st.regs[16 + PORT_CS_2] = 0;
+		KUNIT_EXPECT_EQ(test,
+				usb4_port_retimer_nvm_read_block(&info,
+								 0xffffffffU,
+								 &tmp, 1),
+				0);
+		KUNIT_EXPECT_EQ(test, st.last_sb_meta_write,
+				(u32)(USB4_NVM_READ_OFFSET_MASK |
+				      (1U << USB4_NVM_READ_LENGTH_SHIFT)));
+	}
+
+	tb_usb4_test_ctx = NULL;
+}
+
+static void tb_usb4_test_port_index_not_found(struct kunit *test)
+{
+	struct tb_switch *sw;
+	struct tb_port *ports, *ext;
+
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	ports = kunit_kcalloc(test, 6, sizeof(*ports), GFP_KERNEL);
+	ext = kunit_kzalloc(test, sizeof(*ext), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	KUNIT_ASSERT_NOT_NULL(test, ports);
+	KUNIT_ASSERT_NOT_NULL(test, ext);
+
+	sw->config.max_port_number = 5;
+	sw->config.upstream_port_number = 1;
+	sw->config.route_lo = 1;
+	sw->ports = ports;
+	for (int i = 0; i <= 5; i++) {
+		ports[i].sw = sw;
+		ports[i].port = i;
+	}
+	/*
+	 * Port 1: upstream lane; 2: downstream primary 0; 3: downstream
+	 * secondary; 4: downstream primary 1; 5: PCIe downstream.
+	 */
+	ports[1].config.type = TB_TYPE_PORT;
+	ports[2].config.type = TB_TYPE_PORT;
+	ports[2].link_nr = 0;
+	ports[3].config.type = TB_TYPE_PORT;
+	ports[3].link_nr = 1;
+	ports[4].config.type = TB_TYPE_PORT;
+	ports[4].link_nr = 0;
+	ports[5].config.type = TB_TYPE_PCIE_DOWN;
+
+	KUNIT_EXPECT_EQ(test, usb4_port_index(sw, &ports[2]), 0);
+	KUNIT_EXPECT_EQ(test, usb4_port_index(sw, &ports[4]), 1);
+	KUNIT_EXPECT_EQ(test, usb4_port_index(sw, &ports[1]), -ENOENT);
+	KUNIT_EXPECT_EQ(test, usb4_port_index(sw, &ports[3]), -ENOENT);
+	KUNIT_EXPECT_EQ(test, usb4_port_index(sw, &ports[5]), -ENOENT);
+	KUNIT_EXPECT_EQ(test, usb4_port_index(sw, ext), -ENOENT);
+
+	/* Map helpers must return NULL for non-downstream ports. */
+	KUNIT_EXPECT_PTR_EQ(test, usb4_switch_map_pcie_down(sw, &ports[2]),
+			    &ports[5]);
+	KUNIT_EXPECT_NULL(test, usb4_switch_map_pcie_down(sw, &ports[1]));
+	KUNIT_EXPECT_NULL(test, usb4_switch_map_pcie_down(sw, &ports[3]));
+	KUNIT_EXPECT_NULL(test, usb4_switch_map_usb3_down(sw, &ports[1]));
+}
+
+static void tb_usb4_test_dp_bandwidth_and_cap_guards(struct kunit *test)
+{
+	struct tb_usb4_test_state st = {};
+	struct tb *tb;
+	struct tb_nhi *nhi;
+	struct tb_switch *sw;
+	struct tb_port *ports, *dpin, *lane;
+
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	ports = kunit_kcalloc(test, 3, sizeof(*ports), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	KUNIT_ASSERT_NOT_NULL(test, ports);
+
+	tb->nhi = nhi;
+	sw->tb = tb;
+	sw->generation = 4;
+	sw->config.thunderbolt_version = 0x20;
+	sw->config.max_port_number = 2;
+	sw->config.upstream_port_number = 1;
+	sw->config.route_lo = 1;
+	sw->ports = ports;
+	for (int i = 0; i <= 2; i++) {
+		ports[i].sw = sw;
+		ports[i].port = i;
+	}
+	lane = &ports[1];
+	lane->config.type = TB_TYPE_PORT;
+	lane->cap_usb4 = 0;
+
+	dpin = &ports[2];
+	dpin->config.type = TB_TYPE_DP_HDMI_IN;
+	dpin->cap_adap = 10;
+
+	tb_usb4_test_ctx = &st;
+	kunit_activate_static_stub(test, usb4_port_read,
+				   tb_usb4_test_port_read_stub);
+	kunit_activate_static_stub(test, usb4_port_write,
+				   tb_usb4_test_port_write_stub);
+
+	/* Missing cap_usb4 guards must not touch config space. */
+	KUNIT_EXPECT_EQ(test, usb4_port_asym_start(lane), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, usb4_port_clx_supported(lane));
+	KUNIT_EXPECT_FALSE(test, usb4_switch_lane_bonding_possible(sw));
+	KUNIT_EXPECT_EQ(test, st.port_reads, 0U);
+	KUNIT_EXPECT_EQ(test, st.port_writes, 0U);
+
+	/* Negative bandwidth rejected before hardware access. */
+	KUNIT_EXPECT_EQ(test, usb4_dp_port_set_estimated_bandwidth(dpin, -1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, usb4_dp_port_allocate_bandwidth(dpin, -1000),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, st.port_reads, 0U);
+	KUNIT_EXPECT_EQ(test, st.port_writes, 0U);
+
+	/* Granularity 1000 Mb/s: 256000 Mb/s must clamp to 0xff (not wrap to 0). */
+	st.regs[10 + ADP_DP_CS_2] = ADP_DP_CS_2_GR_1G << ADP_DP_CS_2_GR_SHIFT;
+	st.regs[10 + ADP_DP_CS_8] = 0;
+	KUNIT_EXPECT_EQ(test,
+			usb4_dp_port_set_estimated_bandwidth(dpin, 256000), 0);
+	KUNIT_EXPECT_EQ(test,
+			FIELD_GET(ADP_DP_CS_2_ESTIMATED_BW_MASK,
+				  st.last_dp_cs2_write),
+			0xffU);
+
+	KUNIT_EXPECT_EQ(test,
+			usb4_dp_port_allocate_bandwidth(dpin, 256000), 0);
+	KUNIT_EXPECT_EQ(test,
+			FIELD_GET(DP_STATUS_ALLOCATED_BW_MASK,
+				  st.last_dp_status_write),
+			0xffU);
+
+	tb_usb4_test_ctx = NULL;
+}
+
+static struct kunit_case tb_usb4_test_cases[] = {
+	KUNIT_CASE(tb_usb4_test_nvm_sector_size_zero_metadata),
+	KUNIT_CASE(tb_usb4_test_dp_port_nrd_reserved),
+	KUNIT_CASE(tb_usb4_test_port_sb_bounds_and_index),
+	KUNIT_CASE(tb_usb4_test_port_index_not_found),
+	KUNIT_CASE(tb_usb4_test_dp_bandwidth_and_cap_guards),
+	{}
+};
+
+static struct kunit_suite tb_usb4_test_suite = {
+	.name = "thunderbolt_usb4",
+	.test_cases = tb_usb4_test_cases,
+};
+
+kunit_test_suite(tb_usb4_test_suite);
+#endif /* IS_ENABLED(CONFIG_USB4_KUNIT_TEST) */

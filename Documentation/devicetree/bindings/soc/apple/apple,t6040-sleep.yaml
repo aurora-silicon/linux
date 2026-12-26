@@ -207,6 +207,14 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description: Pins neither saved nor restored.
 
+  apple,wake-enable:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 64
+    description:
+      The AP wake source IDs left unmasked across suspend-to-RAM (ADT
+      ap-wake-sources). Every other wake source is masked.
+
 required:
   - compatible
   - reg

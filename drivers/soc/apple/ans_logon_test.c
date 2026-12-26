@@ -82,9 +82,78 @@ static void sep_ans_logon_invalid_key(struct kunit *test)
 	sep_ans_logon_release(&handle);
 }
 
+struct sep_ans_loader {
+	bool called;
+	struct key *held;
+	int result;
+};
+
+static int sep_ans_test_load(void *data, const char *arg)
+{
+	struct sep_ans_loader *loader = data;
+	struct key *key;
+
+	loader->called = true;
+	if (!str_has_prefix(arg, ":64:logon:aurora-ans:"))
+		return -EINVAL;
+	key = request_key(&key_type_logon, arg + strlen(":64:logon:"), NULL);
+	if (IS_ERR(key))
+		return PTR_ERR(key);
+
+	/* Hold a reference to check revocation after the callback returns. */
+	loader->held = key;
+	return loader->result;
+}
+
+static void sep_ans_logon_retry(struct kunit *test)
+{
+	struct sep_ans_loader first = { .result = -EIO }, retry = {};
+	struct apple_sep_fv_key volume = {};
+	struct key *ring;
+	int ret;
+
+	memset(volume.opaque, 0xa5, sizeof(volume.opaque));
+	ret = sep_ans_logon_load(&volume, sep_ans_test_load, &first);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(&volume, 0, sizeof(volume)), NULL);
+	KUNIT_ASSERT_NOT_NULL(test, first.held);
+	ring = current_cred()->thread_keyring;
+	KUNIT_EXPECT_EQ(test, key_validate(first.held), -EKEYREVOKED);
+	KUNIT_EXPECT_EQ(test, key_unlink(ring, first.held), -ENOENT);
+
+	/* A replacement table needs its own freshly published reference. */
+	memset(volume.opaque, 0xa5, sizeof(volume.opaque));
+	ret = sep_ans_logon_load(&volume, sep_ans_test_load, &retry);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(&volume, 0, sizeof(volume)), NULL);
+	KUNIT_EXPECT_NOT_NULL(test, retry.held);
+	if (retry.held) {
+		KUNIT_EXPECT_STRNEQ(test, first.held->description, retry.held->description);
+		KUNIT_EXPECT_EQ(test, key_validate(retry.held), -EKEYREVOKED);
+		KUNIT_EXPECT_EQ(test, key_unlink(ring, retry.held), -ENOENT);
+		key_put(retry.held);
+	}
+	key_put(first.held);
+}
+
+static void sep_ans_logon_reject_before_load(struct kunit *test)
+{
+	struct apple_sep_fv_key volume = {};
+	struct sep_ans_loader loader = {};
+
+	memset(&volume, 0x5a, sizeof(volume));
+	KUNIT_EXPECT_EQ(test, sep_ans_logon_load(&volume, sep_ans_test_load, &loader), -EINVAL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(&volume, 0, sizeof(volume)), NULL);
+	KUNIT_EXPECT_FALSE(test, loader.called);
+	KUNIT_EXPECT_NULL(test, loader.held);
+	key_put(loader.held);
+}
+
 static struct kunit_case sep_ans_logon_cases[] = {
 	KUNIT_CASE(sep_ans_logon_roundtrip),
 	KUNIT_CASE(sep_ans_logon_invalid_key),
+	KUNIT_CASE(sep_ans_logon_retry),
+	KUNIT_CASE(sep_ans_logon_reject_before_load),
 	{}
 };
 

@@ -163,6 +163,8 @@ struct usb_hcd {
 			/* wakeup requests from downstream aren't received */
 	unsigned		runs_in_s2idle:1;
 			/* HC keeps running in suspend-to-idle with wakeup on */
+	unsigned		usb3_hub_no_u1:1;
+			/* links to USB3 hubs use U2 without U1 */
 
 	unsigned int		irq;		/* irq allocated */
 	void __iomem		*regs;		/* device memory/io */

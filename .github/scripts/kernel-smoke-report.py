@@ -108,7 +108,9 @@ for name, (st, msg) in res.items():
     counts[st] = counts.get(st, 0) + 1
     if (st == 'SKIP') != expected('skip', name):
         problems.append(f'module {name}: unexpected skip status {st}')
-    if st in ('FAIL', 'HANG') and not expected('fail', name):
+    if st == 'HANG':
+        problems.append(f'module {name}: stopped at its time limit')
+    elif st == 'FAIL' and not expected('fail', name):
         problems.append(f'module {name}: {st} {msg}')
 stale = [n for n in exp['fail'] if res.get(n, ('', ''))[0] == 'OK']
 kfail = [s for s in sorted(kunit_failed) if not expected('kunit', s)]

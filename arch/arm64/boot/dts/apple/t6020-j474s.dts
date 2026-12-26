@@ -12,8 +12,8 @@
 #include "t6020.dtsi"
 
 /*
- * This model is very similar to M1 and M2 Mac Studio models so base it on those
- * and remove the missing SDHCI controller.
+ * This model is very similar to M1 and M2 Mac Studio models so base it on those.
+ * It lacks their SD card reader (mac-studio-sd.dtsi).
  */
 
 #include "t602x-j474-j475.dtsi"
@@ -35,12 +35,7 @@
 	brcm,board-type = "apple,tasmania";
 };
 
-/*
- * port01 is unused, remove the PCIe sdhci0 node from t600x-j375.dtsi and adjust
- * the iommu-map.
- */
-/delete-node/ &sdhci0;
-
+/* port01 is unused, leave it out of the iommu-map. */
 &pcie0 {
 	iommu-map = <0x100 &pcie0_dart_0 1 1>,
 			<0x200 &pcie0_dart_2 1 1>,
@@ -74,7 +69,6 @@
 / {
 	aliases {
 		dcpext0 = &dcpext0;
-		/delete-property/ dcp;
 	};
 };
 

@@ -397,6 +397,10 @@
 		 */
 		apple,pinctrl = <&pinctrl>;
 		apple,pinctrl-skip-pins = <190 191 192>;
+		/* ADT /arm-io/pmgr ap-wake-sources unmasked across S2R */
+		apple,wake-enable = <13 15 25 27 28 41 44 48 50 51 52 53 55
+				     101 106 126 127 128 129 130 131 132 133
+				     155 167>;
 		/* Only on a board whose sleep has been tested. */
 		status = "disabled";
 	};
@@ -607,7 +611,10 @@
 	/*
 	 * The DebugUSB DockChannel serial channel. Binding it disturbs the
 	 * speaker amplifiers (I2C timeouts, TDM clock faults), so it stays
-	 * disabled outside the tether variant.
+	 * disabled. For a debug console, set it to "okay" in the board's .dts
+	 * and disable the nodes of USB-C port 0, which the debug host then
+	 * owns: hpm0, atcphy0, atcphy0_mbox, dwc3_0, dwc3_0_dart_0 and
+	 * dwc3_0_dart_1.
 	 */
 	dcuart: serial@50883c000 {
 		compatible = "apple,dockchannel-uart";
@@ -713,9 +720,18 @@
 /*
  * The ANE engine clock follows the second P cluster's frequency (cpu-map
  * cluster2): MobileNetV1 engine time stops improving at 3.756 GHz.
+ *
+ * The GPU's memory states by the busy share the GPU driver reports: DCS 0,
+ * 2, 4 or 5 and fabric 0, 0, 0 or 2, split at 160, 500 and 800 permille,
+ * and the top column when no share is reported. The top column matches the
+ * qualified GPU floor (DCS 5 / fabric 2), so busy GPU work keeps full memory
+ * bandwidth while light work such as compositor frames and browser scrolling
+ * gets the lower states.
  */
 &clpc {
 	apple,ane-cpu-opp = <&t6040_p1_opp_3756>;
+	apple,gpu-busy-memory-states = <0 2 4 5>, <0 0 0 2>;
+	apple,gpu-busy-permille = <160 500 800>;
 };
 
 #include "t6040-pmgr.dtsi"

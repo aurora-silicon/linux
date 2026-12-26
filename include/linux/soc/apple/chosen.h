@@ -16,43 +16,6 @@
  */
 #define AURORA_CHOSEN_NAME_MAX	64
 
-static inline struct property *
-aurora_chosen_find_property(const struct device_node *np, const char *key,
-			    int *lenp)
-{
-	static const char *const prefixes[] = { "aurora,", "asahi," };
-	char name[AURORA_CHOSEN_NAME_MAX];
-	struct property *prop;
-	unsigned int i;
-
-	if (!np)
-		return NULL;
-	for (i = 0; i < ARRAY_SIZE(prefixes); i++) {
-		int len = 0;
-
-		if (snprintf(name, sizeof(name), "%s%s", prefixes[i], key) >=
-		    sizeof(name))
-			return NULL;
-		prop = of_find_property(np, name, &len);
-		if (!prop || !prop->value || prop->length <= 0)
-			continue;
-		if (prop->length == 1 && ((const char *)prop->value)[0] == '\0')
-			continue;
-		if (lenp)
-			*lenp = len;
-		return prop;
-	}
-	return NULL;
-}
-
-static inline const void *aurora_chosen_get_property(const struct device_node *np,
-						     const char *key, int *lenp)
-{
-	struct property *prop = aurora_chosen_find_property(np, key, lenp);
-
-	return prop ? prop->value : NULL;
-}
-
 /*
  * Read a non-empty NUL-terminated string property from /chosen, preferring
  * @preferred and falling back to @legacy (LEGACY-ASAHI(2027-02-28)) when the

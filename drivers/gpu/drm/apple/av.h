@@ -20,6 +20,7 @@ void av_service_unplug(struct apple_dcp *dcp);
 void av_audio_sink_changed(struct apple_dcp *dcp);
 /* Stop and drain owner work after the caller stops its native initializer. */
 void av_audiosrv_quiesce(struct apple_dcp *dcp);
+void av_audiosrv_hib_reset(struct apple_dcp *dcp);
 /* Pair of av_audiosrv_quiesce after a later successful bind. */
 void av_audiosrv_reports_restart(struct apple_dcp *dcp);
 bool av_audiosrv_ready(struct device *dcp_dev);
@@ -37,6 +38,7 @@ static inline void av_service_disconnect(struct apple_dcp *dcp) { }
 static inline void av_service_unplug(struct apple_dcp *dcp) { }
 static inline void av_audio_sink_changed(struct apple_dcp *dcp) { }
 static inline void av_audiosrv_quiesce(struct apple_dcp *dcp) { }
+static inline void av_audiosrv_hib_reset(struct apple_dcp *dcp) { }
 static inline void av_audiosrv_reports_restart(struct apple_dcp *dcp) { }
 static inline bool av_audiosrv_ready(struct device *dcp_dev) { return false; }
 static inline void av_attach_audio_dev(struct device *dcp_dev,

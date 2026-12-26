@@ -309,20 +309,24 @@ static void platform_resume_finish(suspend_state_t state)
 
 static int platform_suspend_begin(suspend_state_t state)
 {
-	if (state == PM_SUSPEND_TO_IDLE && s2idle_ops && s2idle_ops->begin)
-		return s2idle_ops->begin();
-	else if (suspend_ops && suspend_ops->begin)
+	if (state == PM_SUSPEND_TO_IDLE) {
+		if (s2idle_ops && s2idle_ops->begin)
+			return s2idle_ops->begin();
+	} else if (suspend_ops && suspend_ops->begin) {
 		return suspend_ops->begin(state);
-	else
-		return 0;
+	}
+
+	return 0;
 }
 
 static void platform_resume_end(suspend_state_t state)
 {
-	if (state == PM_SUSPEND_TO_IDLE && s2idle_ops && s2idle_ops->end)
-		s2idle_ops->end();
-	else if (suspend_ops && suspend_ops->end)
+	if (state == PM_SUSPEND_TO_IDLE) {
+		if (s2idle_ops && s2idle_ops->end)
+			s2idle_ops->end();
+	} else if (suspend_ops && suspend_ops->end) {
 		suspend_ops->end();
+	}
 }
 
 static void platform_recover(suspend_state_t state)
@@ -447,6 +451,22 @@ void pm_consume_dark_wake(void)
 		pm_wakeup_consume_irq(irq);
 	if (pm_wakeup_irq() || pm_wakeup_pending())
 		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+}
+
+/**
+ * pm_end_dark_wake - End a dark wake if a device found something for user space.
+ *
+ * To be called between the resume of all devices and their ->complete(), which
+ * then finishes what they left out, as after a failed sleep. The system does
+ * not go back to sleep, and the sleep has not failed.
+ */
+void pm_end_dark_wake(void)
+{
+	if (!pm_dark_wake() || !pm_wakeup_pending())
+		return;
+
+	pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+	WRITE_ONCE(pm_dark_wake_irq, 0);
 }
 
 /**
@@ -585,7 +605,9 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Resume_devices:
 	suspend_test_start();
-	dpm_resume_end(PMSG_RESUME);
+	dpm_resume(PMSG_RESUME);
+	pm_end_dark_wake();
+	dpm_resume_complete(PMSG_RESUME);
 	suspend_test_finish("resume devices");
 	trace_suspend_resume(TPS("console_resume_all"), state, true);
 	console_resume_all();

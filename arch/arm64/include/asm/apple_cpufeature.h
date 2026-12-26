@@ -6,6 +6,13 @@
 #include <linux/bits.h>
 #include <asm/sysreg.h>
 
+/*
+ * WKDM: wkdmc and wkdmd compress and decompress one page at EL1 and EL2, see
+ * asm/apple_wkdm.h. Nothing has to be enabled for them.
+ */
+#define AIDR_APPLE_WKDM_SHIFT	1
+#define AIDR_APPLE_WKDM		BIT(1)
+
 #define AIDR_APPLE_TSO_SHIFT	9
 #define AIDR_APPLE_TSO		BIT(9)
 

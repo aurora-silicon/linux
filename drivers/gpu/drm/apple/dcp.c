@@ -90,7 +90,6 @@
 #include "dcp-syslog.h"
 #include "dcp-refresh.h"
 #include "dcp-internal.h"
-#include "j613-25g83.h"
 #include "dcp-external-bw.h"
 #include "dptx-service.h"
 #include "iomfb.h"
@@ -101,23 +100,6 @@
 #include "iomfb_internal.h"
 #include "parser.h"
 #include "trace.h"
-
-static int dcp_v27_early_services_start(struct apple_dcp *dcp);
-static int dcp_v27_early_pmp_wait(struct apple_dcp *dcp);
-/* T6030 dcpext on the 27.2 image (dcp-t6030-ext272.inc) */
-static int dcp_ext272_init_native(struct apple_dcp *dcp);
-static void dcp_ext272_mark_running(struct apple_dcp *dcp);
-static void dcp_ext272_unbind_native(struct apple_dcp *dcp);
-static int dcp_ext272_probe(struct apple_dcp *dcp);
-static int dcp_ext272_suspend(struct apple_dcp *dcp);
-static int dcp_ext272_resume(struct apple_dcp *dcp);
-static void dcp_ext272_dark_finish(struct apple_dcp *dcp);
-
-#define APPLE_DCP_COPROC_CPU_CONTROL	 0x44
-#define APPLE_DCP_COPROC_CPU_CONTROL_RUN BIT(4)
-#define APPLE_DCP_COPROC_CPU_STATUS 0x48
-#define APPLE_DCP_COPROC_CPU_STATUS_STOPPED BIT(1)
-#define APPLE_DCP_COPROC_CPU_STATUS_IDLE BIT(5)
 
 struct dcp_session_ref {
 	struct list_head link;
@@ -344,7 +326,6 @@ static void dcp_release_context(void *data)
 }
 
 #define DCP_SECURE_EP		0x30
-#define DCP_SECURE_TIMEOUT_MS	200
 
 /*
  * The firmware's secure mailbox. No other software answers it under Linux, so the
@@ -396,14 +377,14 @@ static void dcp_secure_poll(struct work_struct *work)
 			   fast ? 1 : msecs_to_jiffies(DCP_SECURE_POLL_SLOW_MS));
 }
 
-static void dcp_secure_poll_start(struct apple_dcp *dcp)
+void dcp_secure_poll_start(struct apple_dcp *dcp)
 {
 	dcp->secure_fast_until = jiffies + msecs_to_jiffies(DCP_SECURE_POLL_FAST_MS);
 	WRITE_ONCE(dcp->secure_polling, true);
 	queue_delayed_work(system_dfl_wq, &dcp->secure_poll_wq, 0);
 }
 
-static void dcp_secure_poll_stop(struct apple_dcp *dcp)
+void dcp_secure_poll_stop(struct apple_dcp *dcp)
 {
 	WRITE_ONCE(dcp->secure_polling, false);
 	cancel_delayed_work_sync(&dcp->secure_poll_wq);
@@ -428,7 +409,7 @@ static void dcp_secure_port_start(struct apple_dcp *dcp)
 }
 
 /* Between the main mailbox's AP idle and its IOP idle. */
-static int dcp_secure_port_idle_strict(void *data)
+int dcp_secure_port_idle_strict(void *data)
 {
 	struct apple_dcp *dcp = data;
 	int ret;
@@ -729,7 +710,7 @@ static void dcp_rtkit_free(struct apple_rtkit *rtk, bool retain)
 		apple_rtkit_free(rtk);
 }
 
-static void dcp_release_rtkit(void *data)
+void dcp_release_rtkit(void *data)
 {
 	struct apple_dcp *dcp = data;
 	bool retain;
@@ -847,18 +828,17 @@ module_param(hdmi_audio, bool, 0644);
 MODULE_PARM_DESC(hdmi_audio, "DP/HDMI audio of external displays (default: on)");
 
 /*
- * Firmware 27 (H17G) internal panel: how the first mode set reaches the panel
- * iBoot already lit.  On J815 the firmware advertises a single fixed timing and
- * rejects set_digital_out_mode for it (0x8000000b, "create_default_fb_surface
- * failed"); the pipe then never scans out and the panel stays black.
- *   -1 auto: keep the boot mode when the panel advertises one timing (default)
- *    0 always send set_digital_out_mode (the previous behaviour)
- *    1 always keep the boot mode on the internal panel
+ * Firmware 27 (H17G) internal panel SDR colorspace override.
+ * By default untagged internal SDR surfaces keep the BT.709 tag, as macOS
+ * does, so the display coprocessor maps sRGB content into the panel gamut.
+ * Setting this option tags untagged firmware-27 internal SDR surfaces as
+ * P3-D65, as older firmware does, so a compositor rendering directly in
+ * Display P3 is not compressed through sRGB first. Off by default.
  */
-int fw27_panel_boot_mode = -1;
-module_param(fw27_panel_boot_mode, int, 0644);
-MODULE_PARM_DESC(fw27_panel_boot_mode,
-		 "FW27 internal panel: -1 keep the boot mode for a single fixed timing (default), 0 always mode-set, 1 always keep the boot mode");
+bool fw27_panel_p3_passthrough;
+module_param(fw27_panel_p3_passthrough, bool, 0644);
+MODULE_PARM_DESC(fw27_panel_p3_passthrough,
+		 "FW27 internal panel: pass untagged SDR through as P3-D65 for native P3 desktops (default: off)");
 
 /*
  * update_notify_clients_dcp (A031 on H17P, A033 on H17G) form in the H17
@@ -902,37 +882,23 @@ static bool dcp_s2r_ext_capable(struct apple_dcp *dcp);
 static bool dcp_t6041_ext_idle_supported(struct apple_dcp *dcp);
 static int dcp_t6041_ext_idle_off(struct apple_dcp *dcp);
 static int dcp_t6041_ext_idle_wake(struct apple_dcp *dcp);
-static bool dcp_ext_idle_capable(struct apple_dcp *dcp);
 static void dcp_ext_idle_off_work(struct work_struct *work);
 static void dcp_ext_idle_open(struct apple_dcp *dcp);
 static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake);
 static int dcp_ext_idle_suspend(struct apple_dcp *dcp);
-static bool dcp_v27_ext_idle_capable(struct apple_dcp *dcp);
-static int dcp_v27_ext_idle_prepare(struct apple_dcp *dcp);
-static int dcp_v27_ext_idle_off(struct apple_dcp *dcp);
-static int dcp_v27_ext_idle_wake(struct apple_dcp *dcp);
 
 /*
  * After a wake that finds the internal panel off by DPMS, start its firmware from the
- * resume, as macOS does about 83 ms into a wake, so that DPMS on only has to light the
- * panel. If DPMS on hasn't come this long after, the firmware stops again. 0: the
- * firmware waits for DPMS on, as before.
+ * resume, as macOS does about 83 ms into a wake. With the lid open, also power the panel,
+ * A414(0) to set_power_state(1) as macOS's power path sends them, and keep it dark until the
+ * compositor's first frame, which brings back the level from before the sleep. A closed lid
+ * leaves the display and its firmware off. If DPMS on hasn't come this long after, the panel
+ * and the firmware go off again. 0: both wait for DPMS on, as before.
  */
 static unsigned int wake_prewarm_ms = 10000;
 module_param(wake_prewarm_ms, uint, 0644);
 MODULE_PARM_DESC(wake_prewarm_ms,
-		 "Start the internal display's firmware at resume, stop it if DPMS stays off this long (ms, 0: off)");
-
-/*
- * With wake_prewarm_ms set, on a full wake with the lid open, also power the panel from
- * the resume, A414(0) to set_power_state(1) as macOS's power path sends them, and keep it
- * dark until the compositor's first frame, which brings back the level from before the
- * sleep. A closed lid leaves the display and its firmware off. 0: firmware only.
- */
-static bool wake_light = true;
-module_param(wake_light, bool, 0644);
-MODULE_PARM_DESC(wake_light,
-		 "With wake_prewarm_ms, also power the internal panel at resume if the lid is open (default 1)");
+		 "Start the internal display's firmware, and with the lid open its panel, at resume; stop them if DPMS stays off this long (ms, 0: off)");
 
 /*
  * T6050: a firmware sleep with a display on a USB-C port, and the external display
@@ -943,8 +909,8 @@ MODULE_PARM_DESC(wake_light,
  * plugged in after the wake stays dark. 0: such a sleep is refused and the external
  * processors get no wake call.
  */
-static int t6050_ext_sleep = 1;
-module_param(t6050_ext_sleep, int, 0644);
+int dcp_t6050_ext_sleep = 1;
+module_param_named(t6050_ext_sleep, dcp_t6050_ext_sleep, int, 0644);
 MODULE_PARM_DESC(t6050_ext_sleep,
 		 "T6050: release a USB-C display for a firmware sleep and plug it again after the wake (default 1; 0: refuse the sleep)");
 
@@ -981,12 +947,6 @@ bool dcp_t6041_ext_enabled(void)
 {
 	return t6041_dcpext;
 }
-
-#include "iomfb_v26_6_swap.h"
-#include "dcp-peer-v26_6.inc"
-/* The firmware 27 pair shares dcp_peer_lock and dcp_peer_forget() above. */
-#include "dcp-peer-v27.inc"
-#include "dcp-peer-probe-v27.inc"
 
 /*
  * The backlight maximum of a desktop 26.x panel whose node has no
@@ -1173,7 +1133,7 @@ static int dcp_desktop_shmem_setup(struct apple_dcp *dcp,
 
 VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con);
 
-bool dcp_is_external_h17p(struct apple_dcp *dcp)
+bool dcp_is_external_h17p(const struct apple_dcp *dcp)
 {
 	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL;
 }
@@ -1204,7 +1164,6 @@ static void dcp_ext26_blank_work(struct work_struct *work)
 	}
 }
 
-static int dcp_external_stop_locked(struct apple_dcp *dcp, u64 generation);
 int dcp_ext26_layout_stop(struct apple_dcp *dcp)
 {
 	int ret;
@@ -1220,8 +1179,6 @@ int dcp_ext26_layout_stop(struct apple_dcp *dcp)
 	}
 	return ret;
 }
-
-static int dcp_external_disconnect(struct apple_dcp *dcp, bool physical);
 
 /* copied and simplified from drm_vblank.c */
 static void send_vblank_event(struct drm_device *dev,
@@ -2173,7 +2130,7 @@ static void dcp_delayed_vblank(struct work_struct *work)
 	dcp_drm_crtc_vblank(crtc);
 }
 
-static struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint)
+struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint)
 {
 	if (dcp->v27_sleep_transport && endpoint >= 0x20 && endpoint < 0x40) {
 		struct apple_dcp_afkep *ep = READ_ONCE(dcp->sleep_v27_ep[endpoint - 0x20]);
@@ -2247,7 +2204,6 @@ bool dcp_desktop_present_complete(struct apple_dcp *dcp, u32 id)
 		xchg(&dcp->desktop->present_pending, false);
 }
 
-#define DCP_SWAP_WATCHDOG_MS		1000
 #define DCP_SWAP_WATCHDOG_RETRAINS	5
 
 /*
@@ -2381,29 +2337,6 @@ void dcp_swap_watchdog_complete(struct apple_dcp *dcp)
 	dcp->swap_watchdog_retrains = 0;
 	/* A completed swap on the adopted mode proves it. */
 	dcp_takeover_adopt_proven(dcp);
-}
-
-/* A sink is attached: a Type-C route is claimed, or HDMI HPD is high. */
-bool dcp_external_has_sink(struct apple_dcp *dcp)
-{
-	return READ_ONCE(dcp->active_typec_route) ||
-	       (dcp->hdmi_hpd && gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0);
-}
-
-/*
- * The firmware reports that the DisplayPort sink stopped answering, or that
- * the link did not start.  On the external H17P display, the mode set
- * before, or being set, has no link any more: drop it, also across a mode
- * set in flight, and have the hotplug worker set the mode of the CRTC again
- * or report the display lost (dcp_external_relink()).  A mode set still in
- * flight reports this itself when it finishes, and before any mode was set
- * there is nothing to recover.
- */
-void dcp_external_link_fault(struct apple_dcp *dcp)
-{
-	dcp_180hz_invalidate(dcp);
-	if (dcp_is_retained_external(dcp) && dcp_mode_invalidate(&dcp->mode_state))
-		dcp_handle_hotplug_actions(dcp, DCP_HOTPLUG_NOTIFY);
 }
 
 static void dcp_recv_msg(void *cookie, u8 endpoint, u64 message)
@@ -2836,7 +2769,7 @@ static bool dcp_rtk_syslog_is_debug(void *cookie, const char *context, const cha
 	       dcp_routine_syslog_is_debug(context, message);
 }
 
-static struct apple_rtkit_ops rtkit_ops = {
+struct apple_rtkit_ops dcp_rtkit_ops = {
 	.syslog_is_debug = dcp_rtk_syslog_is_debug,
 	.crashed = dcp_rtk_crashed,
 	.recv_message = dcp_recv_msg,
@@ -3004,6 +2937,16 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 
 		if (ret)
 			return ret;
+		/*
+		 * Without the opaque-X property the overlay would make the
+		 * primary's X byte its alpha. Compositors try an overlay with
+		 * TEST_ONLY and compose when it is refused. Not so a cursor
+		 * plane, which such a pipe does not have for that reason
+		 * (apple_dcp_cursor_plane()).
+		 */
+		if (!iomfb_v27_opaque_x_offers_xrgb(dcp) &&
+		    apple_crtc_overlays_xrgb8888(crtc_state))
+			return -EINVAL;
 	}
 
 	/* DRM core only caps the blob size; the gamma update copies a full table. */
@@ -3051,6 +2994,8 @@ int dcp_get_connector_type(struct platform_device *pdev)
 
 #define DPTX_CONNECT_TIMEOUT msecs_to_jiffies(2000)
 #define DPTX_TUNNEL_CONNECT_TIMEOUT msecs_to_jiffies(8000)
+/* Some DP Alt Mode sinks get their link configuration about 3 s after the connect. */
+#define DPTX_ALTMODE_CONNECT_TIMEOUT msecs_to_jiffies(8000)
 #define DPTX_RECONNECT_DELAY msecs_to_jiffies(1000)
 #define DPTX_RECONNECT_RETRIES 5
 /* How long a T8132 dcpext's connect waits for late teardown answers. */
@@ -3115,8 +3060,7 @@ static bool dcp_typec_sessionless(struct apple_dcp *dcp)
 }
 
 /* Capture the session at enqueue, not when a stale worker eventually runs. */
-static void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp,
-					     unsigned long delay)
+void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp, unsigned long delay)
 {
 	lockdep_assert_held(&dcp->hpd_mutex);
 	/* H17P keeps its cable-checked reconnect. */
@@ -3229,7 +3173,6 @@ static void dcp_t8132_settle_locked(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->t8132_release_late, false);
 }
 
-static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port);
 
 /*
  * Has the Thunderbolt DP tunnel feeding DPTX port @port been taken down?
@@ -3439,9 +3382,14 @@ static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
  * revoked session returns -ESTALE without touching the new one's state.
  * @cold_converter says that the HDMI converter was just powered up.
  */
-static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
-				const struct dcp_fabric_session *session, bool cable,
-				bool recovery, bool cold_converter, bool *released_low)
+static void dcp_boot_scanout_clear_unplugged(struct apple_dcp *dcp)
+{
+	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
+}
+
+int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
+			 const struct dcp_fabric_session *session, bool cable,
+			 bool recovery, bool cold_converter, bool *released_low)
 {
 	/* T8122 dcpext: HPD only after the link wait, see dcp_ext_dptx_607() */
 	bool late_hpd = dcp_ext_dptx_607(dcp);
@@ -3462,7 +3410,9 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 */
 	bool dp2hdmi_13_5 = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
 			    dcp->fw_compat == DCP_FIRMWARE_V_13_5;
-	bool dp2hdmi = dcp_dp2hdmi_link_optional(dcp);
+	bool dp2hdmi = dcp_dp2hdmi_link_optional(dcp) ||
+		       (cold_converter && !dcp_is_typec_output(dcp) &&
+			dcp->hdmi_hpd && dcp->fw_compat == DCP_FIRMWARE_V_27_0);
 	bool compact, withdrawn = false, sampled_low = false;
 	unsigned long timeout;
 	u64 generation;
@@ -3654,6 +3604,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 */
 	dcp->dptxport[port].connected = true;
 	dcp->dptxport[port].release_timed_out = false;
+	dcp_boot_scanout_clear_unplugged(dcp);
 	if (ret) {
 		dev_err(dcp->dev,
 			"dcp_dptx_connect: failed to request display: %d\n",
@@ -3700,13 +3651,22 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 * only when this connect runs from the Type-C reconnect work, off
 	 * the fabric lock (see dcp_tb_external()), and the firmware can
 	 * train before the wait ends. Late HPD and compact paths can
-	 * intentionally time out here.
+	 * intentionally time out here. A DP Alt Mode connect from that work
+	 * gets a longer wait too: a connect that times out is released and
+	 * tried again, so a sink slower than the wait never links. An unplug
+	 * ends that wait (see dcp_dptx_drop_oob()) only for a connect with a
+	 * session, so a sessionless one keeps the short wait.
 	 */
 	if (dcp_uses_t6020_tunnel_flow(dcp) ||
 	    (dcp_is_usb4_output(dcp) &&
 	     (dcp->external || dcp_t8132_ext_hw(dcp)) &&
 	     !late_hpd && !compact))
 		timeout = DPTX_TUNNEL_CONNECT_TIMEOUT;
+	else if (dcp_is_typec_output(dcp) && !dcp->dptx_tunnel &&
+		 !dcp_typec_sessionless(dcp) &&
+		 current_work() == &dcp->typec_reconnect_wq.work &&
+		 !late_hpd && !compact && !dp2hdmi)
+		timeout = DPTX_ALTMODE_CONNECT_TIMEOUT;
 	else
 		timeout = DPTX_CONNECT_TIMEOUT;
 	/*
@@ -3905,103 +3865,6 @@ out_unlock:
 	return ret;
 }
 
-static void dcp_external_report_disconnected(struct apple_dcp *dcp)
-{
-	unsigned int action;
-
-	guard(mutex)(&dcp->iomfb.lock);
-	/* A paused callback from the old sink must not be replayed on wake. */
-	dcp->external_hotplug_pending = false;
-	action = dcp_mode_hotplug(&dcp->mode_state, false,
-				  dcp->connector ? &dcp->connector->connected : NULL);
-	if (dcp->connector) {
-		WRITE_ONCE(dcp->connector->edid_invalidation_pending, true);
-		action |= DCP_HOTPLUG_NOTIFY;
-	}
-	/* The existing worker delivers DRM notifications outside our locks. */
-	dcp_handle_hotplug_actions(dcp, action);
-	dcp_fabric_pmp_idle(dcp);
-}
-
-static void dcp_external_publish_generation(struct apple_dcp *dcp)
-{
-	lockdep_assert_held(&dcp->external_lock);
-	guard(mutex)(&dcp->iomfb.lock);
-	dcp->external_rx_generation = dcp->external_generation;
-}
-
-/* external_lock is never taken by the serialized IOMFB receive callbacks. */
-static int dcp_external_link_locked(struct apple_dcp *dcp)
-{
-	bool retryable;
-	int ret;
-
-	lockdep_assert_held(&dcp->external_lock);
-	if (!dcp->external_prepared ||
-	    (dcp_is_ext26(dcp) && (!READ_ONCE(dcp->ext26_services_open) ||
-				 !dptx_native_controllers_ready(dcp))))
-		return -EAGAIN;
-	if (dcp->external_error)
-		return dcp->external_error;
-	if (!dcp->external_cable)
-		return -ENODEV;
-	ret = dcp_dptx_connect_raw(dcp, 0, &retryable, NULL, false, false, false, NULL);
-	if (ret && !retryable)
-		dcp->external_error = ret;
-	return ret;
-}
-
-static int dcp_external_start_locked(struct apple_dcp *dcp)
-{
-	int ret;
-
-	lockdep_assert_held(&dcp->external_lock);
-	/*
-	 * Once its DPTX link was withdrawn, the external DCP announces its AV
-	 * interfaces again under fresh interface numbers when the link comes
-	 * back, without closing the old ones. A new generation lets each
-	 * replace the one it supersedes (afk_compact_slot()) instead of piling
-	 * up until the endpoint has no slot left for the audio interface.
-	 */
-	if (!dcp->external_running)
-		WRITE_ONCE(dcp->afk_power_gen, dcp->afk_power_gen + 1);
-	ret = dcp_external_link_locked(dcp);
-	if (ret)
-		return ret;
-	/* Gentle DPMS kept the link running but paused presentation. */
-	if (dcp_is_ext26(dcp)) {
-		dcp->external_running = true;
-		dcp->external_stopped = false;
-		WRITE_ONCE(dcp->typec_crtc_off, false);
-		iomfb_pause_presentation(dcp, false);
-		return 0;
-	}
-	if (dcp->external_running)
-		return 0;
-	/* A deferred stop sent nothing: the pipe is still powered. */
-	if (dcp->external_stop_deferred) {
-		dcp->external_stop_deferred = false;
-		dcp->external_stop_retries = 0;
-		dcp->external_running = true;
-		iomfb_pause_presentation(dcp, false);
-		return 0;
-	}
-	iomfb_pause_presentation(dcp, true);
-	/* Even a timed-out first activation can have changed firmware state. */
-	dcp->external_power_attempted = true;
-	ret = iomfb_external_power_h17p(dcp, true);
-	if (ret) {
-		dcp->external_error = ret;
-		return ret;
-	}
-	dcp->external_running = true;
-	dcp->external_stopped = false;
-	WRITE_ONCE(dcp->pipe_enabled_h17p, true);
-	WRITE_ONCE(dcp->typec_crtc_off, false);
-	iomfb_pause_presentation(dcp, false);
-	return 0;
-}
-
 /* Display subsystems an external processor on the T6030 handoff can join. */
 static const struct of_device_id dcp_ext_display_ids[] = {
 	{ .compatible = "apple,t6030-display-subsystem" },
@@ -4117,149 +3980,6 @@ bool dcp_t6030_ext_native(const struct device_node *np)
 out:
 	of_node_put(dart.np);
 	return native;
-}
-
-/*
- * A native external processor is running, or has announced a DPTX port:
- * connect the display that is already waiting for it.
- */
-void dcp_external_ready(struct apple_dcp *dcp)
-{
-	if (READ_ONCE(dcp->typec_cable_connected)) {
-		guard(mutex)(&dcp->hpd_mutex);
-		dcp_queue_typec_reconnect_locked(dcp, 0);
-	} else if (dcp->hdmi_hpd && dcp->active &&
-		   gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
-		int ret = dcp_dptx_connect(dcp, 0);
-
-		if (ret && ret != -EAGAIN && ret != -ESTALE && ret != -ESHUTDOWN)
-			dcp_external_retry(dcp, "HDMI display link not set up", ret, 1000);
-	}
-}
-
-#define DCP_EXTERNAL_RETRIES	3
-
-/*
- * Bounded recovery for a native external pipe: re-apply the display mode,
- * or redo the display link, up to DCP_EXTERNAL_RETRIES times per attached
- * display, @base_ms, then twice and four times as long apart. A stopped
- * firmware session cannot be recovered, and is not retried.
- */
-void dcp_external_retry(struct apple_dcp *dcp, const char *why, int error,
-			unsigned int base_ms)
-{
-	unsigned int n, delay;
-
-	if (!dcp->external_native)
-		return;
-	if (iomfb_v14_7_external_failed(dcp)) {
-		dev_err(dcp->dev, "%s (%d): the external display processor stopped; no retry until reboot\n",
-			why, error);
-		return;
-	}
-	if (delayed_work_pending(&dcp->external_retry_wq)) {
-		dev_info(dcp->dev, "%s (%d): a retry is already queued\n", why, error);
-		return;
-	}
-	n = atomic_inc_return(&dcp->external_retries);
-	if (n > DCP_EXTERNAL_RETRIES) {
-		atomic_set(&dcp->external_retries, DCP_EXTERNAL_RETRIES);
-		dev_warn(dcp->dev, "%s (%d): no retry left after %u; replug the display\n",
-			 why, error, DCP_EXTERNAL_RETRIES);
-		return;
-	}
-	delay = base_ms << (n - 1);
-	dev_info(dcp->dev, "%s (%d): retry %u of %u in %u ms\n", why, error, n,
-		 DCP_EXTERNAL_RETRIES, delay);
-	/* An attach or detach after this makes it stale; see the work. */
-	WRITE_ONCE(dcp->external_retry_generation, READ_ONCE(dcp->typec_generation));
-	mod_delayed_work(system_freezable_wq, &dcp->external_retry_wq, msecs_to_jiffies(delay));
-}
-
-/* The active CRTC's mode is the one the firmware runs and shows swaps in. */
-static bool dcp_external_crtc_showing(struct apple_dcp *dcp)
-{
-	struct drm_crtc *crtc = dcp->crtc ? &dcp->crtc->base : NULL;
-	bool showing = false;
-
-	if (!crtc)
-		return false;
-	drm_modeset_lock(&crtc->mutex, NULL);
-	if (crtc->state && crtc->state->active)
-		showing = iomfb_v14_7_external_showing(dcp, &crtc->state->mode);
-	drm_modeset_unlock(&crtc->mutex);
-	return showing;
-}
-
-void dcp_external_retry_work(struct work_struct *work)
-{
-	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
-					     external_retry_wq);
-	struct apple_connector *connector = READ_ONCE(dcp->connector);
-	u64 generation = READ_ONCE(dcp->external_retry_generation);
-	bool released;
-
-	if (READ_ONCE(dcp->typec_generation) != generation) {
-		dev_info(dcp->dev, "display retry: the display was attached or detached since; dropped\n");
-		return;
-	}
-	/* Kept connected through a withdrawal, and not described again. */
-	released = iomfb_v14_7_external_release(dcp);
-	if (iomfb_v14_7_external_failed(dcp)) {
-		dev_err(dcp->dev, "display retry: the external display processor stopped; no retry until reboot\n");
-		return;
-	}
-	/* Described again: re-apply the mode if it is not set. */
-	if (!released && connector && READ_ONCE(connector->connected)) {
-		if (READ_ONCE(dcp->mode_state.valid)) {
-			dev_info(dcp->dev, "display retry: the display is back and set\n");
-			return;
-		}
-		if (dcp_external_crtc_showing(dcp)) {
-			dev_info(dcp->dev, "display retry: the display is back in its mode and showing\n");
-			dcp_mode_set_valid(&dcp->mode_state, true);
-			return;
-		}
-		dev_info(dcp->dev, "display retry: setting the display mode again\n");
-		dcp_mode_invalidate(&dcp->mode_state);
-		dcp_queue_hotplug(connector);
-		return;
-	}
-	/* An HDMI output connects through the fabric, as on its HPD. */
-	if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd) {
-		dcp_fabric_hdmi_retry(dcp);
-		return;
-	}
-	if (!READ_ONCE(dcp->typec_cable_connected)) {
-		dev_info(dcp->dev, "display retry: the port has no display any more\n");
-		return;
-	}
-	/*
-	 * The port holds a display that the firmware no longer describes:
-	 * release the link if it is still up, and connect it again, which
-	 * makes the firmware describe the display anew.
-	 */
-	scoped_guard(mutex, &dcp->hpd_mutex) {
-		/* Not under a connect or release of another display. */
-		if (dcp->typec_generation != generation || !dcp->typec_cable_connected) {
-			dev_info(dcp->dev, "display retry: the display was attached or detached since; dropped\n");
-			return;
-		}
-		dev_info(dcp->dev, "display retry: reconnecting the display link\n");
-		if (dptx_service_available(&dcp->dptxport[0]) && dcp->dptxport[0].connected) {
-			int ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
-
-			if (ret) {
-				dev_warn(dcp->dev, "display retry: HPD deassert failed: %d\n", ret);
-				return;
-			}
-			ret = dcp_dptx_release_locked(dcp, 0);
-			if (ret)
-				return;
-		}
-	}
-	guard(mutex)(&dcp->hpd_mutex);
-	dcp_queue_typec_reconnect_locked(dcp, 0);
 }
 
 static void dcp_typec_attach_locked(struct apple_dcp *dcp);
@@ -4429,6 +4149,7 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 	}
 	dptx->connected = true;
 	dptx->release_timed_out = false;
+	dcp_boot_scanout_clear_unplugged(dcp);
 
 	/*
 	 * The firmware does not take HPD from the DP2HDMI converter on its
@@ -4593,268 +4314,8 @@ int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low)
 
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_connect, dcp, port);
 	return dcp_dptx_connect_report(dcp, port, NULL);
-}
-
-#define DCP_EXTERNAL_STOP_RETRIES	3
-
-/* Withdraw the DPTX link for an external stop; stubbed in S2R KUnit tests. */
-static int dcp_external_withdraw_dptx_locked(struct apple_dcp *dcp)
-{
-	int ret;
-
-	KUNIT_STATIC_STUB_REDIRECT(dcp_external_withdraw_dptx_locked, dcp);
-	ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
-	if (!ret)
-		ret = dptxport_release_display(dcp->dptxport[0].service);
-	return ret;
-}
-
-/* The generation token belongs to the CRTC that was actually enabled. */
-static int dcp_external_stop_locked(struct apple_dcp *dcp, u64 generation)
-{
-	const char *step;
-	int ret;
-
-	lockdep_assert_held(&dcp->external_lock);
-	if (generation != dcp->external_generation)
-		return 0;
-	if (dcp->external_error)
-		return dcp->external_error;
-	if (dcp->external_stopped && !READ_ONCE(dcp->dptxport[0].connected))
-		return 0;
-	/*
-	 * The sink's audio first, as around a 14.7 external mode set: a link
-	 * the audio client still holds when the pipe powers off and the DPTX
-	 * link is withdrawn left the next activation timing out (-ETIMEDOUT)
-	 * and the display dark. It comes back with the link
-	 * (dcp_dptx_connect_raw()), before the pipe is powered on again.
-	 */
-	if (dcp->avep)
-		av_service_disconnect(dcp);
-	iomfb_pause_presentation(dcp, true);
-	if (dcp_is_ext26(dcp)) {
-		WRITE_ONCE(dcp->ext26_stopping, true);
-		dpavservep_detach(dcp);
-	}
-	dcp->external_running = false;
-	/* Route setup can call this before IOMFB or its shared memory exists. */
-	if (dcp->external_stopped || !dcp->external_power_attempted)
-		goto release_link;
-	step = "settling the queue";
-	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(500));
-	if (ret == -ETIMEDOUT) {
-		/*
-		 * Nothing was sent, so no late reply can race a retry.  The
-		 * session stays owned, but not latched: a SAFE transition, the
-		 * retry work or the next enable of the CRTC takes it from here.
-		 */
-		dev_warn(dcp->dev, "external display stop deferred: IOMFB queue busy\n");
-		dcp->external_stop_deferred = true;
-		if (dcp->external_stop_retries++ < DCP_EXTERNAL_STOP_RETRIES)
-			mod_delayed_work(system_dfl_wq, &dcp->external_stop_retry_wq,
-					 msecs_to_jiffies(DCP_SWAP_WATCHDOG_MS));
-		return ret;
-	}
-	dcp->external_stop_deferred = false;
-	dcp->external_stop_retries = 0;
-	if (!ret) {
-		step = "powering the pipe off";
-		ret = iomfb_external_power_h17p(dcp, false);
-	}
-	if (!ret) {
-		step = "settling the queue after power-off";
-		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(500));
-	}
-	if (ret)
-		goto failed;
-	/* This is a transport acknowledgment, not permission to free scanout. */
-	WRITE_ONCE(dcp->pipe_enabled_h17p, false);
-release_link:
-	scoped_guard(mutex, &dcp->hpd_mutex) {
-		if (dcp->dptxport[0].connected) {
-			step = "withdrawing the DPTX link";
-			if (!dptx_service_available(&dcp->dptxport[0])) {
-				ret = -ENODEV;
-				goto failed;
-			}
-			/*
-			 * Non-retained Type-C pipes that keep DPTX up across
-			 * DPMS off (dcp_typec_keep_dptx_on_dpms()) release the
-			 * link only here for deep sleep. Prepare the same
-			 * handoff to dcp_poweron() that dcp_poweroff() does on
-			 * other Type-C pipes: reset typec_iomfb_hpd_ready so
-			 * resume waits for IOMFB's new VideoInterface/HPD
-			 * before powering on and setting the mode, and mark the
-			 * CRTC off before lowering HPD so the synthetic unplug
-			 * does not drop the still-attached connector.
-			 */
-			if (!dcp_is_retained_external(dcp) && dcp_is_typec_output(dcp)) {
-				reinit_completion(&dcp->typec_iomfb_hpd_ready);
-				if (READ_ONCE(dcp->typec_cable_connected))
-					WRITE_ONCE(dcp->typec_crtc_off, true);
-			}
-			ret = dcp_external_withdraw_dptx_locked(dcp);
-			if (ret)
-				goto failed;
-			dcp->dptxport[0].connected = false;
-		}
-	}
-	if (dcp_is_ext26(dcp)) {
-		struct apple_dcp_afkep *endpoints[] = {dcp->systemep, dcp->ibootep,
-			dcp->dptx_controller_ep, dcp->dptxep, dcp->dcpavservep,
-			dcp->ext26_aux[0], dcp->ext26_aux[1], dcp->ext26_aux[2]};
-		unsigned int i;
-
-		step = "draining the retained epoch";
-		apple_rtkit_flush_rx(dcp->rtk);
-		for (i = 0; i < ARRAY_SIZE(endpoints); i++)
-			if (!IS_ERR_OR_NULL(endpoints[i]))
-				flush_workqueue(endpoints[i]->wq);
-		apple_rtkit_flush_rx(dcp->rtk);
-		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(5000));
-		for (i = 0; !ret && i < ARRAY_SIZE(endpoints); i++)
-			if (!IS_ERR_OR_NULL(endpoints[i]) && !afk_host_idle(endpoints[i]))
-				ret = -EBUSY;
-		if (!ret)
-			ret = iomfb_ext26_retain_epoch(dcp);
-		if (ret)
-			goto failed;
-		dcp_modes_begin_attachment(dcp);
-		WRITE_ONCE(dcp->pipe_enabled_h17p, false);
-		WRITE_ONCE(dcp->ext26_normal, false);
-	}
-	dcp->external_stopped = true;
-	/* An idle pass that found this stop outstanding did not re-arm itself. */
-	dcp_fabric_pmp_idle(dcp);
-	if (dcp_is_ext26(dcp))
-		WRITE_ONCE(dcp->ext26_stopping, false);
-	WRITE_ONCE(dcp->typec_crtc_off, true);
-	return 0;
-failed:
-	/* A retry could race a late reply. Keep this session blocked and owned. */
-	dev_err(dcp->dev, "external display stop failed %s, session held: %d\n", step, ret);
-	dcp->external_error = ret;
-	return ret;
-}
-
-static int dcp_external_disconnect(struct apple_dcp *dcp, bool physical)
-{
-	int ret;
-
-	KUNIT_STATIC_STUB_REDIRECT(dcp_external_disconnect, dcp, physical);
-
-	cancel_delayed_work_sync(&dcp->typec_reconnect_wq);
-	cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
-	if (dcp_is_ext26(dcp))
-		flush_work(&dcp->ext26_blank_work);
-	guard(mutex)(&dcp->external_lock);
-	/* Invalidate physical EDID before waiting for firmware power/link teardown. */
-	if (physical) {
-		WRITE_ONCE(dcp->external_physically_absent, true);
-		if (dcp_is_ext26(dcp))
-			dcp_modes_begin_attachment(dcp);
-		scoped_guard(mutex, &dcp->hpd_mutex) {
-			WRITE_ONCE(dcp->typec_cable_connected, false);
-			dcp->typec_generation++;
-			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
-			dcp_announce_end(&dcp->announce);
-		}
-		/* HPD is fenced; retire the AV owner after releasing hpd_mutex. */
-		dpavservep_detach(dcp);
-	}
-	ret = dcp_external_stop_locked(dcp, dcp->external_generation);
-	if (physical) {
-		dcp->external_cable = false;
-		dcp->external_generation++;
-		dcp_external_publish_generation(dcp);
-		/* A missing cable is reported even when its hardware remains owned. */
-		dcp_external_report_disconnected(dcp);
-	}
-	return ret;
-}
-
-/* Stop a deferred session again once the swap watchdog had its turn. */
-static void dcp_external_stop_retry(struct work_struct *work)
-{
-	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
-					     external_stop_retry_wq);
-
-	guard(mutex)(&dcp->external_lock);
-	if (dcp->external_stop_deferred)
-		dcp_external_stop_locked(dcp, dcp->external_generation);
-}
-
-static void dcp_external_stop_work(struct work_struct *work)
-{
-	struct apple_dcp *dcp = container_of(work, struct apple_dcp, external_stop_work);
-
-	u64 generation;
-
-	scoped_guard(mutex, &dcp->iomfb.lock)
-		generation = dcp->external_stop_generation;
-	cancel_delayed_work_sync(&dcp->typec_reconnect_wq);
-	cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
-	guard(mutex)(&dcp->external_lock);
-	if (generation == dcp->external_generation) {
-		/* The deferred disconnect also covers missing out-of-band HPD. */
-		dpavservep_detach(dcp);
-		dcp_external_stop_locked(dcp, generation);
-		dcp_external_report_disconnected(dcp);
-	}
-}
-
-bool dcp_external_hotplug(struct apple_dcp *dcp, bool connected)
-{
-	if (!dcp_is_retained_external(dcp))
-		return false;
-	/* No lifecycle or HPD mutex may be acquired from the RX callback. */
-	lockdep_assert_held(&dcp->iomfb.lock);
-	if (dcp_is_ext26(dcp)) {
-		if (READ_ONCE(dcp->ext26_pm_preparing) || READ_ONCE(dcp->ext26_stopping) ||
-		    READ_ONCE(dcp->quiescing) ||
-		    READ_ONCE(dcp->external_physically_absent))
-			return true;
-		if (connected)
-			return false;
-		if (READ_ONCE(dcp->external_stopped))
-			return true;
-		dcp->external_stop_generation = dcp->external_rx_generation;
-		WRITE_ONCE(dcp->ext26_normal, false);
-		schedule_work(&dcp->external_stop_work);
-		return true;
-	}
-	if (READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->external_physically_absent))
-		return true;
-	if (dcp->iomfb.presentation_paused) {
-		dcp->external_hotplug_pending = true;
-		dcp->external_hotplug_connected = connected;
-		if (connected)
-			dcp_firmware_metadata_announced(dcp);
-		/* Publish initial/new-cable discovery, never same-cable DPMS wake. */
-		if (connected && READ_ONCE(dcp->external_cable) &&
-		    !READ_ONCE(dcp->external_error) &&
-		    (!READ_ONCE(dcp->external_power_attempted) ||
-		     (READ_ONCE(dcp->external_stopped) &&
-		      READ_ONCE(dcp->external_rx_generation) !=
-		      READ_ONCE(dcp->external_crtc_generation) &&
-		      READ_ONCE(dcp->dptxport[0].connected)))) {
-			unsigned int action = dcp_mode_hotplug(&dcp->mode_state, true,
-							     dcp->connector ?
-							     &dcp->connector->connected : NULL);
-
-			dcp_handle_hotplug_actions(dcp, action);
-		}
-		return true;
-	}
-	if (!connected && !READ_ONCE(dcp->iomfb.presentation_paused)) {
-		/* Fence admission in RX before a busy actor can delay teardown. */
-		dcp_firmware_metadata_hotplug(dcp, false);
-		dcp->external_stop_generation = dcp->external_rx_generation;
-		schedule_work(&dcp->external_stop_work);
-		return true;
-	}
-	return READ_ONCE(dcp->iomfb.presentation_paused);
 }
 
 static bool dcp_edid_is_placeholder(const struct drm_edid *drm_edid)
@@ -4875,6 +4336,8 @@ static bool dcp_edid_is_placeholder(const struct drm_edid *drm_edid)
 	return false;
 }
 
+#define DCP_MISSING_EDID_HPD_RETRIES	2
+
 void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 				const struct drm_edid *drm_edid)
 {
@@ -4887,6 +4350,26 @@ void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 
 	dcp->placeholder_retried = true;
 	dcp->placeholder_generation = dcp->typec_generation;
+	schedule_delayed_work(&dcp->placeholder_edid_wq, msecs_to_jiffies(300));
+}
+
+void dcp_retry_missing_edid(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp->hpd_mutex);
+	if (!dcp_is_typec_output(dcp) || !dcp->typec_cable_connected ||
+	    !dcp->dptxport[0].connected ||
+	    !dptx_service_available(&dcp->dptxport[0]))
+		return;
+	if (dcp->missing_edid_retries >= DCP_MISSING_EDID_HPD_RETRIES)
+		return;
+	if (READ_ONCE(dcp->typec_hpd_held) ||
+	    work_busy(&dcp->placeholder_edid_wq.work))
+		return;
+
+	dcp->missing_edid_retries++;
+	dcp->placeholder_generation = dcp->typec_generation;
+	dev_info(dcp->dev, "missing EDID: pulsing HPD (%u/%u)\n",
+		 dcp->missing_edid_retries, DCP_MISSING_EDID_HPD_RETRIES);
 	schedule_delayed_work(&dcp->placeholder_edid_wq, msecs_to_jiffies(300));
 }
 
@@ -4908,14 +4391,13 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 
 	/*
 	 * Some adapters answer the first connection with a 1024x768
-	 * placeholder and publish the panel EDID only after HPD drops
-	 * and returns. One pulse; a second placeholder is left alone.
+	 * placeholder, and some Type-C sinks fail initial AUX EDID reads
+	 * (-ENODATA) until HPD drops and returns so DCP re-probes the link.
 	 */
 	WRITE_ONCE(dcp->typec_hpd_held, true);
 	ret = dptxport_set_hpd(service, false);
 	if (ret) {
-		dev_info(dcp->dev, "placeholder EDID: HPD drop failed: %d\n",
-			 ret);
+		dev_info(dcp->dev, "EDID retry: HPD drop failed: %d\n", ret);
 		goto out_unlock;
 	}
 	mutex_unlock(&dcp->hpd_mutex);
@@ -4924,53 +4406,20 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 
 	mutex_lock(&dcp->hpd_mutex);
 	if (!dcp->typec_cable_connected || !dcp->dptxport[0].connected ||
-	    generation != dcp->typec_generation)
+	    !dptx_service_available(&dcp->dptxport[0]) || generation != dcp->typec_generation)
 		goto out_unlock;
+	service = dcp->dptxport[0].service;
 
 	ret = dptxport_set_hpd(service, true);
-	if (ret)
-		dev_info(dcp->dev, "placeholder EDID: HPD assert failed: %d\n",
-			 ret);
+	if (ret) {
+		dev_info(dcp->dev, "EDID retry: HPD assert failed: %d\n", ret);
+	} else {
+		scoped_guard(mutex, &dcp->dcpavserv.lock)
+			dcpavserv_edid_retry_reset(dcp);
+	}
 out_unlock:
 	WRITE_ONCE(dcp->typec_hpd_held, false);
 	mutex_unlock(&dcp->hpd_mutex);
-}
-
-#define DCP_LINK_RECOVERY_TRIES		4
-#define DCP_LINK_RECOVERY_DELAY_MS	2000
-
-/*
- * A retrain after a hotplug found no mode for the active CRTC: the sink's
- * EDID was incomplete (it had just woken from sleep and listed only its base
- * modes).  Nothing re-reads it until the next HPD event, which can be a
- * minute away, so a Type-C display stays at a fallback mode.  Connect the
- * link again, as a replug does, unless a mode set completed in between.
- */
-void dcp_link_recovery_schedule(struct apple_dcp *dcp)
-{
-	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP || dcp->main_display ||
-	    !dcp_is_typec_output(dcp) || !READ_ONCE(dcp->typec_cable_connected) ||
-	    dcp->link_recovery_tries >= DCP_LINK_RECOVERY_TRIES)
-		return;
-	dcp->link_recovery_snap = atomic_read(&dcp->modesets_done);
-	mod_delayed_work(system_freezable_wq, &dcp->link_recovery_wq,
-			 msecs_to_jiffies(DCP_LINK_RECOVERY_DELAY_MS));
-}
-
-static void dcp_link_recovery_work(struct work_struct *work)
-{
-	struct apple_dcp *dcp = container_of(to_delayed_work(work),
-					     struct apple_dcp, link_recovery_wq);
-	struct platform_device *pdev = to_platform_device(dcp->dev);
-
-	if (!READ_ONCE(dcp->typec_cable_connected) ||
-	    atomic_read(&dcp->modesets_done) != dcp->link_recovery_snap)
-		return;
-	dev_info(dcp->dev, "link recovery %u: connecting again after a retrain that found no mode\n",
-		 ++dcp->link_recovery_tries);
-	dcp_dptx_disconnect_oob(pdev, 0);
-	msleep(500);
-	dcp_dptx_connect_oob(pdev, 0);
 }
 
 /* The end of a stopped retrain window (dcp_hotplug_retrain_allowed()). */
@@ -5490,7 +4939,7 @@ static bool dcp_t8132_tunnel_gone(struct apple_dcp *dcp, u32 port)
 	       dcp_tb_tunnel_withdrawn(dcp, port);
 }
 
-static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
+int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 {
 	int ret;
 
@@ -5648,6 +5097,7 @@ static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dr
 			WRITE_ONCE(dcp->typec_cable_connected, true);
 			if (new_cable) {
 				dcp->typec_generation++;
+				dcp->missing_edid_retries = 0;
 				dcp_firmware_metadata_connection(dcp, dcp->typec_generation, true);
 				dcp_announce_end(&dcp->announce);
 			}
@@ -5794,6 +5244,8 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		scoped_guard(mutex, &dcp->hpd_mutex) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
 			dcp->typec_generation++;
+			if (unplugged)
+				dcp->missing_edid_retries = 0;
 			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
 			/* Presents begun before this are the going display's. */
 			WRITE_ONCE(dcp->typec_unplugs, dcp->typec_unplugs + 1);
@@ -5812,10 +5264,12 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		/*
 		 * A connect of the revoked session in the reconnect work ends
 		 * its waits at once: the link wait (on a tunnel, whose link
-		 * comes from nothing else) and the wait for an earlier
-		 * release's answers. Each finds its session revoked.
+		 * comes from nothing else, and on any output whose connect
+		 * checks its session after the wait) and the wait for an
+		 * earlier release's answers. Each finds its session revoked.
+		 * A sessionless connect would take the wake-up for a link.
 		 */
-		if (dcp->dptx_tunnel)
+		if (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))
 			complete(&dcp->dptxport[0].linkcfg_completion);
 		if (dcp->dptxep)
 			afk_late_replies_wake(dcp->dptxep);
@@ -6078,19 +5532,55 @@ bool dcp_caches_scanout(struct platform_device *pdev)
 	return dcp && (iomfb_is_m4(dcp) || dcp_v27_idle_cache_supported(dcp));
 }
 
+static int panel_hdr = -1;
+module_param(panel_hdr, int, 0444);
+MODULE_PARM_DESC(panel_hdr,
+		 "Offer HDR on the built-in panel: -1 on Macs where it is known to look right (default), 0 never, 1 on every panel with HDR headroom");
+
 /*
- * Whether @pdev's internal panel can show PQ content as EDR: the panel has
- * EDR headroom (the ADT's EDRPotentialHeadroom, see dcp_panel_read_adt()),
- * and the firmware interface is one whose swaps carry EDR, which the driver
- * implements for firmware 13.5, desktop 26.x and firmware 27
- * (dcp_panel_edr_supported()).
+ * Macs whose built-in panel someone has looked at with HDR on and found right.
+ * Software state and power readings don't count: with an SDR curve left on
+ * layer 0 everything reads back as expected, while the panel shows PQ content
+ * above about 10 nits as full white.
+ */
+static const char * const dcp_panel_hdr_seen[] = {
+	"apple,j516c",		/* firmware 27.2, linux#5675 */
+	"apple,j714s",		/* firmware 27.2 */
+	"apple,j716c",		/* firmware 27.2 */
+};
+
+/* A listed Mac on firmware that the driver can take that curve from. */
+static bool dcp_panel_hdr_known(const struct apple_dcp *dcp)
+{
+	if (!dcp->v27_methods || !dcp->v27_methods[dcpep_v27_get_block_a120].tag[0])
+		return false;
+	for (unsigned int i = 0; i < ARRAY_SIZE(dcp_panel_hdr_seen); i++)
+		if (of_machine_is_compatible(dcp_panel_hdr_seen[i]))
+			return true;
+	return false;
+}
+
+/*
+ * Whether to offer userspace HDR on @pdev's internal panel, shown as EDR.  The
+ * panel has to have EDR headroom (the ADT's EDRPotentialHeadroom, see
+ * dcp_panel_read_adt()), and the firmware interface has to be one whose swaps
+ * carry EDR, which the driver implements for firmware 13.5, 14.7, 26.x and 27
+ * (dcp_panel_edr_supported()).  Then the panel_hdr parameter and the list above
+ * decide.
  */
 bool dcp_panel_edr(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	bool able = dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
+		    dcp->panel.edr_ceiling;
+	bool offer = dcp_panel_hdr_offer(panel_hdr, able, dcp_panel_hdr_known(dcp));
 
-	return dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
-	       dcp->panel.edr_ceiling;
+	if (able && !offer)
+		dev_info(dcp->dev,
+			 "HDR on the built-in panel isn't offered: %s\n",
+			 panel_hdr ? "not checked on this Mac and firmware yet" :
+				     "panel_hdr=0");
+	return offer;
 }
 
 /* External connectors driven by iomfb_template support full colour selection. */
@@ -6665,6 +6155,122 @@ static void dcp_v27_dptx_layout(struct apple_dcp *dcp)
 		 DPTX_CONTROLLER_ENDPOINT, DPTX_ENDPOINT);
 }
 
+static void dcp_notify_boot_scanout_retired(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_notify_boot_scanout_retired, dcp);
+	apple_mcc_boot_scanout_retired(dcp->dev->of_node);
+}
+
+bool dcp_retire_boot_scanout(struct apple_dcp *dcp)
+{
+	if (!xchg(&dcp->boot_surface_pending, false))
+		return false;
+	if (dcp->boot_scanout_reserved)
+		dcp_notify_boot_scanout_retired(dcp);
+	return true;
+}
+
+static bool dcp_boot_scanout_unplugged_ready(const struct apple_dcp *dcp,
+					     int state)
+{
+	return READ_ONCE(dcp->boot_surface_pending) &&
+	       (state & DCP_BOOT_SCANOUT_UNPLUGGED) &&
+	       !(state & DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED) &&
+	       !(state & DCP_BOOT_SCANOUT_FW_CONNECTED) &&
+	       !READ_ONCE(dcp->mode_state.valid);
+}
+
+void dcp_boot_scanout_startup(struct apple_dcp *dcp, bool main_display,
+			      bool has_modes)
+{
+	int old = atomic_read(&dcp->boot_scanout_state);
+	int next;
+
+	do {
+		next = old;
+
+		if (!(old & DCP_BOOT_SCANOUT_FW_HPD_SEEN)) {
+			if (has_modes)
+				next |= DCP_BOOT_SCANOUT_FW_CONNECTED;
+			else
+				next &= ~DCP_BOOT_SCANOUT_FW_CONNECTED;
+		}
+		if (next == old)
+			break;
+	} while (!atomic_try_cmpxchg(&dcp->boot_scanout_state, &old, next));
+
+	/*
+	 * An internal main display that finished start-up with no modes
+	 * (disconnected or absent panel) has no active pipe and will never
+	 * receive a KMS swap.
+	 */
+	if (main_display && !dcp->external && !dcp->phy && !dcp->hdmi_hpd &&
+	    !has_modes && dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev,
+			"boot scanout retired (internal display absent)\n");
+}
+
+static void dcp_boot_scanout_note_unplugged(struct apple_dcp *dcp)
+{
+	int state;
+
+	if (dcp->main_display || dcp_has_panel(dcp) ||
+	    READ_ONCE(dcp->active_typec_route) ||
+	    READ_ONCE(dcp->typec_cable_connected))
+		return;
+
+	state = atomic_fetch_or(DCP_BOOT_SCANOUT_UNPLUGGED,
+				&dcp->boot_scanout_state) |
+		DCP_BOOT_SCANOUT_UNPLUGGED;
+	if (!dcp_boot_scanout_unplugged_ready(dcp, state))
+		return;
+	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
+	if (dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev,
+			"boot scanout retired (no display connected)\n");
+}
+
+void dcp_boot_scanout_fw_hotplug(struct apple_dcp *dcp, bool connected)
+{
+	int old = atomic_read(&dcp->boot_scanout_state);
+	int next;
+
+	do {
+		next = old | DCP_BOOT_SCANOUT_FW_HPD_SEEN;
+		if (connected) {
+			next |= DCP_BOOT_SCANOUT_FW_CONNECTED;
+			next &= ~DCP_BOOT_SCANOUT_UNPLUGGED;
+		} else {
+			next &= ~DCP_BOOT_SCANOUT_FW_CONNECTED;
+		}
+	} while (!atomic_try_cmpxchg(&dcp->boot_scanout_state, &old, next));
+
+	if (connected || dcp->main_display || dcp_has_panel(dcp))
+		return;
+	if (!dcp_boot_scanout_unplugged_ready(dcp, next))
+		return;
+	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
+	if (dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev, "boot scanout retired (display unplugged)\n");
+}
+
+static void dcp_boot_scanout_adopted_released(struct apple_dcp *dcp)
+{
+	int state;
+
+	state = atomic_fetch_andnot(DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED,
+				    &dcp->boot_scanout_state) &
+		~DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED;
+	if (dcp->main_display || dcp_has_panel(dcp))
+		return;
+	if (!dcp_boot_scanout_unplugged_ready(dcp, state))
+		return;
+	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
+	if (dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev,
+			"boot scanout retired (adopted display released)\n");
+}
+
 /*
  * A boot stage that handed this DCP over running (dcp-live-v1) left the port's
  * display up on a link it trained. Release it, so that the next connect trains
@@ -6672,15 +6278,23 @@ static void dcp_v27_dptx_layout(struct apple_dcp *dcp)
  * default modes and no EDID. Its HPD goes low as well; dcp_dptx_connect()
  * raises it again, so that the firmware sees the display plugged.
  */
-static void dcp_release_adopted_dptx(struct apple_dcp *dcp)
+static int dcp_release_adopted_dptx(struct apple_dcp *dcp)
 {
 	int ret;
 
-	ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
+	KUNIT_STATIC_STUB_REDIRECT(dcp_release_adopted_dptx, dcp);
+	if (dcp->avep)
+		av_service_disconnect(dcp);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		ret = dptxport_set_hpd_timeout(dcp->dptxport[0].service, false,
+					       DCP_V27_EXT_WITHDRAW_MS);
+	else
+		ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
 	if (!ret)
 		ret = dptxport_release_display(dcp->dptxport[0].service);
 	if (ret)
 		dev_warn(dcp->dev, "adopted DPTX display not released: %d\n", ret);
+	return ret;
 }
 
 /*
@@ -6723,8 +6337,15 @@ static bool dcp_adopted_release_after_iomfb(struct apple_dcp *dcp)
  * the pipe is handed back to the panel (DCP_HANDBACK_*).
  */
 static DEFINE_MUTEX(dcp_lid_lock);
-static struct apple_dcp *dcp_lid_dcp;	/* dcp_lid_lock; the handler is registered */
+static struct apple_dcp *dcp_lid_dcp;	/* dcp_lid_lock; its panel goes by the lid */
 static atomic_t dcp_lid_closed = ATOMIC_INIT(-1);	/* -1: no lid switch yet */
+static DEFINE_MUTEX(dcp_lid_users_lock);
+static unsigned int dcp_lid_users;	/* dcp_lid_users_lock: they need the handler */
+
+bool dcp_lid_is_closed(void)
+{
+	return atomic_read(&dcp_lid_closed) > 0;
+}
 
 /*
  * Handing the pipe back to its panel as the lid opens, in the order a
@@ -7009,19 +6630,51 @@ static struct input_handler dcp_lid_handler = {
 	.id_table = dcp_lid_ids,
 };
 
-static void dcp_lid_start(struct apple_dcp *dcp)
+/* Have dcp_lid_closed follow the lid switch, if there is one, until dcp_lid_put(). */
+static int dcp_lid_get(struct apple_dcp *dcp)
 {
 	int ret;
 
+	guard(mutex)(&dcp_lid_users_lock);
+	if (dcp->lid_user)
+		return 0;
+	if (!dcp_lid_users) {
+		ret = input_register_handler(&dcp_lid_handler);
+		if (ret) {
+			dev_err(dcp->dev, "lid switch not followed: %d\n", ret);
+			return ret;
+		}
+	}
+	dcp_lid_users++;
+	dcp->lid_user = true;
+	return 0;
+}
+
+static void dcp_lid_put(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_lid_users_lock);
+	if (!dcp->lid_user)
+		return;
+	dcp->lid_user = false;
+	if (--dcp_lid_users)
+		return;
+	input_unregister_handler(&dcp_lid_handler);
+	cancel_work_sync(&dcp_lid_work);
+	atomic_set(&dcp_lid_closed, -1);
+}
+
+static void dcp_lid_start(struct apple_dcp *dcp)
+{
 	scoped_guard(mutex, &dcp_lid_lock) {
 		if (dcp_lid_dcp)
 			return;
 		dcp_lid_dcp = dcp;
 	}
-	ret = input_register_handler(&dcp_lid_handler);
-	if (!ret)
+	if (!dcp_lid_get(dcp)) {
+		/* The switch may have been followed before. */
+		queue_work(system_freezable_wq, &dcp_lid_work);
 		return;
-	dev_err(dcp->dev, "lid switch not followed: %d\n", ret);
+	}
 	scoped_guard(mutex, &dcp_lid_lock)
 		dcp_lid_dcp = NULL;
 }
@@ -7033,9 +6686,8 @@ static void dcp_lid_stop(struct apple_dcp *dcp)
 			return;
 		dcp_lid_dcp = NULL;
 	}
-	input_unregister_handler(&dcp_lid_handler);
+	dcp_lid_put(dcp);
 	cancel_work_sync(&dcp_lid_work);
-	atomic_set(&dcp_lid_closed, -1);
 }
 
 /* After the panel started, which the DRM device does not wait for. */
@@ -7101,6 +6753,8 @@ int dcp_start(struct platform_device *pdev)
 	dcp_v27_dptx_layout(dcp);
 	/* Read once: a route binding while IOMFB starts must not skip both releases. */
 	WRITE_ONCE(dcp->adopted_dptx_release_pending, false);
+	atomic_set(&dcp->boot_scanout_state, 0);
+	WRITE_ONCE(dcp->adopted_dptx_up, false);
 	release_after_iomfb = dcp_adopted_release_after_iomfb(dcp);
 
 	/* Make the H17P allocator available before external service discovery. */
@@ -7131,6 +6785,9 @@ int dcp_start(struct platform_device *pdev)
 	if ((dcp->phy || dcp_is_ext26(dcp) || (dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 			  dcp->hw.num_dptx_ports)) &&
 	    dcp->fw_compat >= DCP_FIRMWARE_V_13_5) {
+		if (dcp->rtkit_adopted)
+			atomic_or(DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED,
+				  &dcp->boot_scanout_state);
 		ret = ibootep_init(dcp);
 		if (ret)
 			dev_warn(dcp->dev, "Failed to start IBOOT endpoint: %d\n",
@@ -7151,6 +6808,8 @@ int dcp_start(struct platform_device *pdev)
 				 ret);
 		} else if (dcp->rtkit_adopted && !release_after_iomfb &&
 			   dptx_service_available(&dcp->dptxport[0])) {
+			/* Before the HDCP endpoints start, which announce its services. */
+			WRITE_ONCE(dcp->adopted_dptx_up, true);
 			WRITE_ONCE(dcp->adopted_dptx_release_pending, true);
 #ifdef DCP_DPTX_DISCONNECT_ON_INIT
 		/*
@@ -7187,8 +6846,9 @@ int dcp_start(struct platform_device *pdev)
 	}
 
 	if (dcp->rtkit_adopted && release_after_iomfb &&
-	    dptx_service_available(&dcp->dptxport[0]))
-		dcp_release_adopted_dptx(dcp);
+	    dptx_service_available(&dcp->dptxport[0]) &&
+	    !dcp_release_adopted_dptx(dcp))
+		dcp_boot_scanout_adopted_released(dcp);
 
 	/* On the board they have run on; elsewhere these endpoints are not started, as before. */
 	if (dcp->v27_j714s && !dcp->external && dcp_has_panel(dcp)) {
@@ -7361,14 +7021,20 @@ static const struct dcp_fabric_resume_ops dcp_resume_ops = {
 	.sample = dcp_resume_sample,
 };
 
+static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fixed_hdmi_hpd_level, dcp);
+	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
+}
+
 /*
  * Sample fixed-HDMI HPD and reconnect DPTX port 0 (or power off / report
  * unplug when no sink is present). Shared by initial bring-up and deep sleep
  * recovery.
  */
-static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
+void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 {
-	bool connected;
+	int hpd;
 	int ret;
 
 	if (dcp_is_typec_output(dcp) || !dcp->hdmi_hpd ||
@@ -7376,18 +7042,26 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 		return;
 
 	/* Check HPD before enabling the edge-triggered IRQ. */
-	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
+	hpd = dcp_fixed_hdmi_hpd_level(dcp);
+	if (hpd < 0) {
+		dev_warn(dcp->dev, "%s: failed to read DP2HDMI HPD: %d\n",
+			 __func__, hpd);
+		return;
+	}
+	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, hpd > 0);
 
-	if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
+	if (hpd > 0 && !READ_ONCE(dcp->hdmi_yielded)) {
+		dcp_boot_scanout_clear_unplugged(dcp);
 		ret = dcp_dptx_connect(dcp, 0);
 		if (ret)
 			dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
-	} else if (!connected) {
-		if (poweroff_unplugged)
+	} else if (!hpd) {
+		if (poweroff_unplugged) {
 			_dcp_poweroff(dcp, false);
-		else if (dcp->connector)
+			dcp_boot_scanout_note_unplugged(dcp);
+		} else if (dcp->connector) {
 			disconnected_hpd_event(dcp->connector);
+		}
 	}
 }
 
@@ -7456,12 +7130,17 @@ static void dcp_hdmi_off_hold_stop(struct apple_dcp *dcp)
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
 	if (xchg(&dcp->adopted_dptx_release_pending, false) &&
-	    dptx_service_available(&dcp->dptxport[0]))
-		dcp_release_adopted_dptx(dcp);
+	    dptx_service_available(&dcp->dptxport[0]) &&
+	    !dcp_release_adopted_dptx(dcp))
+		dcp_boot_scanout_adopted_released(dcp);
+	/* What the firmware announces from here on is of a display connected here. */
+	WRITE_ONCE(dcp->adopted_dptx_up, false);
 
 	if (dcp_is_typec_output(dcp)) {
 		if (READ_ONCE(dcp->typec_cable_connected))
 			dcp_dptx_connect(dcp, 0);
+		else
+			dcp_boot_scanout_note_unplugged(dcp);
 	} else {
 		dcp_fixed_hdmi_reconnect(dcp, true);
 	}
@@ -7469,8 +7148,7 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 	if (dcp->hdmi_hpd_irq)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
 	dcp_fabric_hdmi_converter_idle(dcp);
-	if (dcp->t6041_ext_idle)
-		dcp_ext_idle_kick(dcp);
+	dcp_ext_idle_kick(dcp);
 
 	return 0;
 }
@@ -7687,11 +7365,12 @@ int dcp_poweron(struct platform_device *pdev)
 		if (dcp_has_panel(dcp) && !dcp_backlight_active(dcp))
 			queue_delayed_work(system_freezable_wq, &dcp->bl_fallback_wq,
 					   DCP_BL_FALLBACK_DELAY);
-		/* The loader report or fallback may initialize the policy later. */
-		if (!dcp_backlight_active(dcp))
-			return 0;
+		/*
+		 * The loader report or fallback may initialize the policy later. It has to know
+		 * that the panel is on again, after a power-off that came before it too.
+		 */
 		ret = dcp_backlight_dpms(dcp, true);
-		if (ret)
+		if (ret && ret != -ENODATA)
 			dev_warn(dcp->dev, "backlight restore unavailable: %d\n", ret);
 		return 0;
 	}
@@ -7710,6 +7389,9 @@ int dcp_poweron(struct platform_device *pdev)
 	 */
 	if (dcp_t6041_dpms_capable(dcp) && dcp_dpms_power_on(dcp))
 		return 0;
+
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
 
 	if (dcp_is_typec_output(dcp)) {
 		/* This CRTC now owns the current Type-C display session. */
@@ -7775,6 +7457,9 @@ int dcp_poweron(struct platform_device *pdev)
 			dcp_dptx_connect(dcp, 0);
 		}
 	}
+
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
 
 	_dcp_poweron(dcp);
 	if (dcp->avep)
@@ -8231,19 +7916,30 @@ static void dcp_work_backlight_fallback(struct work_struct *work)
 /* Drop every framebuffer mirror before the fbdma domain goes away. */
 static void dcp_fb_unmirror_all(struct apple_dcp *dcp)
 {
+	struct iommu_domain *dom;
 	unsigned long index;
 	void *entry;
 
 	guard(mutex)(&dcp->fb_mirror_lock);
-	if (dcp->fb_dom) {
+	/* Stop new lockless readers before waiting for existing ones. */
+	WRITE_ONCE(dcp->fb_mirror_rcu, false);
+	dom = dcp->fb_dom;
+	if (dom) {
+		/* Wait for lockless RCU readers in dcp_fb_mirror() before unmapping. */
+		synchronize_rcu();
 		xa_for_each(&dcp->fb_mirrors, index, entry) {
 			/* An object stays in fb_mirrors only while it is alive. */
 			struct drm_gem_dma_object *obj = (void *)index;
 
-			iommu_unmap(dcp->fb_dom, obj->dma_addr, xa_to_value(entry));
+			iommu_unmap(dom, obj->dma_addr, xa_to_value(entry));
 		}
 	}
 	xa_destroy(&dcp->fb_mirrors);
+	/*
+	 * Keep fb_dom set until the XArray is destroyed so concurrent
+	 * dcp_fb_unmirror() calls block on fb_mirror_lock instead of returning
+	 * early while fb_mirrors still holds raw object pointers.
+	 */
 	WRITE_ONCE(dcp->fb_dom, NULL);
 }
 
@@ -8301,8 +7997,10 @@ static int dcp_create_fbdma_dev(struct apple_dcp *dcp)
 		dcp->fbdma = NULL;
 		return dev_err_probe(dcp->dev, ret, "fbdma: no IOMMU domain\n");
 	}
-	scoped_guard(mutex, &dcp->fb_mirror_lock)
+	scoped_guard(mutex, &dcp->fb_mirror_lock) {
 		WRITE_ONCE(dcp->fb_dom, dom);
+		WRITE_ONCE(dcp->fb_mirror_rcu, true);
+	}
 	dev_info(dcp->dev, "fbdma: framebuffers mirrored through %pOF\n", node);
 	return 0;
 }
@@ -8361,9 +8059,42 @@ int dcp_fb_mirror(struct apple_dcp *dcp, struct drm_framebuffer *fb)
 {
 	struct iommu_domain *src;
 	unsigned int i;
+	bool all_mirrored = true;
 
 	if (!READ_ONCE(dcp->fb_dom))
 		return 0;
+
+	/*
+	 * Fast path: check cached mirrors locklessly under RCU. Each entry in
+	 * fb_mirrors is a tagged size value published only after iommu_map()
+	 * completes, and @fb pins its GEM objects against dcp_fb_unmirror().
+	 * dcp_fb_unmirror_all() clears fb_mirror_rcu and runs synchronize_rcu()
+	 * before unmapping or destroying the XArray, while fb_dom stays set
+	 * until xa_destroy() has finished.
+	 */
+	if (READ_ONCE(dcp->fb_mirror_rcu)) {
+		rcu_read_lock();
+		if (READ_ONCE(dcp->fb_mirror_rcu)) {
+			for (i = 0; i < fb->format->num_planes; i++) {
+				struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, i);
+
+				if (!obj) {
+					rcu_read_unlock();
+					return -EINVAL;
+				}
+				if (!xa_load(&dcp->fb_mirrors, (unsigned long)obj)) {
+					all_mirrored = false;
+					break;
+				}
+			}
+			rcu_read_unlock();
+			if (all_mirrored)
+				return 0;
+		} else {
+			rcu_read_unlock();
+		}
+	}
+
 	src = iommu_get_domain_for_dev(drm_dev_dma_dev(fb->dev));
 	guard(mutex)(&dcp->fb_mirror_lock);
 	if (!dcp->fb_dom || IS_ERR_OR_NULL(src))
@@ -8407,8 +8138,10 @@ void dcp_fb_unmirror(struct platform_device *pdev, struct drm_gem_dma_object *ob
 	if (!dcp || !READ_ONCE(dcp->fb_dom))
 		return;
 	guard(mutex)(&dcp->fb_mirror_lock);
+	if (!dcp->fb_dom)
+		return;
 	entry = xa_erase(&dcp->fb_mirrors, (unsigned long)obj);
-	if (entry && dcp->fb_dom)
+	if (entry)
 		iommu_unmap(dcp->fb_dom, obj->dma_addr, xa_to_value(entry));
 }
 EXPORT_SYMBOL_GPL(dcp_fb_unmirror);
@@ -8824,26 +8557,6 @@ static int dcp_read_fw_version(struct device *dev, const char *name,
 	return len;
 }
 
-static bool dcp_ext26_admitted(struct device_node *np)
-{
-	struct device_node *chosen = of_find_node_by_path("/chosen");
-	const char *opt, *uuid;
-	u32 version[3], marker;
-	bool ok;
-
-	ok = !aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) &&
-		!strcmp(opt, "1") &&
-		of_machine_is_compatible("apple,j613") &&
-		!of_property_read_u32(np, "apple,j613-25g83-dcpext-handoff", &marker) && marker == 1 &&
-		!of_property_read_u32(np, "apple,t8122-dcpext-firmware-ready", &marker) && marker == 1 &&
-		of_property_count_u32_elems(np, "apple,firmware-compat") == 3 &&
-		!of_property_read_u32_array(np, "apple,firmware-compat", version, 3) &&
-		!of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
-		j613_25g83_identity(true, 1, version, 3, uuid);
-	of_node_put(chosen);
-	return ok;
-}
-
 /*
  * Firmware 27 (T6050) sleep endpoint-control transport. Establish this before
  * RTKit can receive any application traffic, including traffic that invalidates
@@ -9054,6 +8767,21 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		return version;
 
 	/*
+	 * The H17P interface is that of the 26.x firmware. The boot loader
+	 * writes 0.0.0 for a release it does not know, which may be a newer 27.x:
+	 * leave such a processor, and the boot framebuffer, alone.
+	 */
+	if (hw->firmware_compat == DCP_FIRMWARE_H17P) {
+		dcp_read_fw_version(dev, "apple,firmware-version", fw_str);
+		dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
+		if (strncmp(compat_str, "26.", 3)) {
+			dev_err(dev, "display not started: unsupported DCP firmware %s (compat %s)\n",
+				fw_str, compat_str);
+			return DCP_FIRMWARE_UNKNOWN;
+		}
+	}
+
+	/*
 	 * SoCs introduced with M4 or H17-generation firmware pin their
 	 * interface; keep explicit match-data pins ahead of the generic
 	 * firmware-27 rule below so T8132 (but for the 27.2 dcpext above) and
@@ -9140,20 +8868,8 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		return DCP_FIRMWARE_UNKNOWN;
 	}
 
-	/* 25G83 (J613; J615 experimental) has a distinct callback table, never a v14 fallback. */
-	if (of_device_is_compatible(dev->of_node, "apple,t8122-dcp") &&
-	    of_property_present(dev->of_node, "apple,j613-25g83-profile")) {
-		const char *uuid;
-		u32 profile;
-
-		if (apple_t8122_25g83_board() &&
-		    !of_property_read_u32(dev->of_node, "apple,j613-25g83-profile", &profile) &&
-		    profile == 1 && !strcmp(compat_str, "26.6.2") &&
-		    !of_property_read_string(dev->of_node, "apple,firmware-uuid", &uuid) &&
-		    !strcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"))
-			return DCP_FIRMWARE_V_26_6;
-		return DCP_FIRMWARE_UNKNOWN;
-	}
+	if (apple_t8122_25g83_firmware(dev->of_node, compat_str, &version))
+		return version;
 
 	/*
 	 * T6030 and the internal panels with a board record (T6030, J613) run
@@ -9270,12 +8986,14 @@ static void dcp_release_fixed_route(void *data)
 	dcp->typec_mux = NULL;
 }
 
-VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
+void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
 {
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		dcp->typec_work_enabled = false;
-		if (release_cable)
+		if (release_cable) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
+			dcp->missing_edid_retries = 0;
+		}
 		dcp->typec_generation++;
 		/*
 		 * Sink-metadata processors (desktop 26.x / T6050 27.x) only
@@ -9321,11 +9039,12 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	}
 	disable_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
 	disable_delayed_work_sync(&dcp->hybrid_wq);
+	disable_delayed_work_sync(&dcp->peer_recall_wq);
 	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_stop(dcp, release_cable ? "driver unbind" : "work disabled");
 }
 
-VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
+void dcp_enable_typec_work(struct apple_dcp *dcp)
 {
 	enable_delayed_work(&dcp->typec_reconnect_wq);
 	enable_delayed_work(&dcp->placeholder_edid_wq);
@@ -9341,6 +9060,8 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_work(&dcp->t8132_port_work);
 	enable_delayed_work(&dcp->hotplug_retrain_retry_wq);
 	enable_delayed_work(&dcp->hybrid_wq);
+	enable_delayed_work(&dcp->peer_recall_wq);
+	dcp_peer_recall_resume(dcp);
 	enable_delayed_work(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_start(dcp);
 	dcp_hdmi_enable(dcp);
@@ -9423,7 +9144,7 @@ static u8 dcp_dart_dma_bits(struct device_node *np)
  * J516c, 27.2: DISP_FE is the leaf, while the two retention words still
  * belong to DISP_CPU.
  */
-static const struct dcp_s2r_layout dcp_s2r_t6031 = {
+const struct dcp_s2r_layout dcp_s2r_t6031 = {
 	.disp_cpu = 0x2a0,
 	.disp_fe = 0x298,
 	.disp_sys = 0x200,
@@ -9638,8 +9359,8 @@ static bool boot_show_notch(void)
  * The PMP report's wait-ready entry point is optional at link time: until a
  * provider implements it, behave as its !CONFIG_APPLE_PMP_REPORT stub does.
  */
-static int dcp_ext_pmp_wait_ready(struct device_node *entry,
-				  unsigned long timeout)
+int dcp_ext_pmp_wait_ready(struct device_node *entry,
+			   unsigned long timeout)
 {
 	typeof(&apple_pmp_report_wait_ready) wait;
 	int ret;
@@ -9707,7 +9428,7 @@ static int dcp_ext26_start_resident(struct apple_dcp *dcp)
 	if (ret)
 		return ret;
 	control = readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
-	dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &rtkit_ops);
+	dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &dcp_rtkit_ops);
 	if (IS_ERR(dcp->rtk))
 		return dev_err_probe(dev, PTR_ERR(dcp->rtk), "native26 RTKit mailbox initialization failed\n");
 	ret = devm_add_action_or_reset(dev, dcp_release_rtkit, dcp);
@@ -9875,6 +9596,7 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 		dcp->panel_geom.corners = geo.corners;
 	}
 	dcp->notch_policy = boot_show_notch() ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
+	dcp->notch_default = dcp->notch_policy;
 	if (!dcp_notch_dynamic(dcp) && dcp->notch_policy == DCP_NOTCH_HIDDEN)
 		dcp->notch_height = dcp->notch_rows;
 	if (dcp->notch_rows)
@@ -10194,7 +9916,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	if (live)
 		dcp->rtk = apple_rtkit_init_adopted_with_session(
 			dev, dcp, "mbox", 0,
-			dcp->hw.link_report ? &link_report_rtkit_ops : &rtkit_ops,
+			dcp->hw.link_report ? &link_report_rtkit_ops : &dcp_rtkit_ops,
 			&live_rtkit.session);
 	else if (dcp->hw.iomfb_method_profile ==
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
@@ -10203,7 +9925,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	else if (dcp->hw.link_report)
 		dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &link_report_rtkit_ops);
 	else
-		dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &rtkit_ops);
+		dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &dcp_rtkit_ops);
 	if (IS_ERR(dcp->rtk)) {
 		if (live)
 			dcp_rtkit_live_unmap(&live_rtkit);
@@ -10319,6 +10041,9 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 		dcp_ext_give_up(dcp, ret, "bind");
 		return 0;
 	}
+	/* Its display may have to do without a lent engine (dcp_peer_alone()). */
+	if (!ret && dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->hw.v27_dual_pipe_peer)
+		dcp_lid_get(dcp);
 	return ret;
 }
 
@@ -10326,11 +10051,6 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
  * We need to shutdown DCP before tearing down the display subsystem. Otherwise
  * the DCP will crash and briefly flash a green screen of death.
  */
-static int dcp_v27_dpms_prepare(struct apple_dcp *dcp, bool deep_sleep);
-static void dcp_v27_dpms_complete(struct apple_dcp *dcp);
-static void dcp_v27_dpms_handoff(struct apple_dcp *dcp);
-static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp);
-static int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present);
 static void dcp_unbind_stop_13_5(struct apple_dcp *dcp);
 
 static void dcp_unbind_quiesce_coproc(struct apple_dcp *dcp)
@@ -10402,6 +10122,9 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	dcp_peer_forget(dcp);
 	dcp_peer_idle_drain(dcp);
 	dcp_peer_retire_sync();
+	/* A panel's own pipe lets go of it in dcp_lid_stop(). */
+	if (!dcp->clamshell)
+		dcp_lid_put(dcp);
 	/*
 	 * Stop the native initializer before looking up its owner, including
 	 * the dead-session path. Owner allocation may have landed in an open
@@ -10485,6 +10208,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		/* Its handler talks to the session this unbind leaves behind. */
 		if (dcp->hdmi_hpd_irq)
 			disable_irq(dcp->hdmi_hpd_irq);
+		disable_delayed_work_sync(&dcp->peer_recall_wq);
 		/* Its power-down releases the port over that session too. */
 		disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 		iomfb_queue_stop(dcp);
@@ -10824,10 +10548,10 @@ static void dcp_t8132_ext_routes(struct apple_dcp *dcp)
 		 dcp->nr_typec_routes);
 }
 
-static int dcp_s2r_pm_register(struct apple_dcp *dcp);
 static void dcp_s2r_pm_unregister(void *data);
 #ifdef CONFIG_HIBERNATION
 static void dcp_hib_restore_work(struct work_struct *work);
+static void dcp_t6041_hib_finish_internal(struct apple_dcp *dcp, bool post_modeset);
 static int dcp_hib_register(struct apple_dcp *dcp);
 static void dcp_hib_release(void *data);
 #endif
@@ -11291,8 +11015,9 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only.
  * The T6050 panel blends it as alpha too but offers XRGB: the K114s blend
- * CRC of X = 0 is opaque black (linux#4453). These are the DCPs that send
- * the opaque-X property (iomfb_v27_opaque_x_id()).
+ * CRC of X = 0 is opaque black (linux#4453). The T8152 panel (J804) blends
+ * it too and takes the property. These are the DCPs that send the opaque-X
+ * property (iomfb_v27_opaque_x_id()).
  */
 VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 					 enum dcp_firmware_version fw_compat)
@@ -11549,7 +11274,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->hw.adopt_live_session = false;
 		dcp->hw.no_ext_idle = true;
 		ret = dcp_ext272_init_native(dcp);
-		if (ret)
+		if (ret == -EOPNOTSUPP)
+			dev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\n");
+		else if (ret)
 			return ret;
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
@@ -11613,7 +11340,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	/* The display such a processor finds at boot is its first sink. */
 	if (dcp_sink_metadata(dcp))
 		dcp_desktop_metadata_new_sink(dcp);
-	if (of_device_is_compatible(dev->of_node, "apple,t8122-dcpext") &&
+	if (IS_ENABLED(CONFIG_APPLE_T8122_FW26) &&
+	    of_device_is_compatible(dev->of_node, "apple,t8122-dcpext") &&
 	    fw_compat == DCP_FIRMWARE_H17P) {
 		dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
 		dcp->hw.adopt_live_session = true;
@@ -11856,6 +11584,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
 		set_bit(0, dcp->iomfb_surfaces);
 	}
+	dcp_limit_iomfb_surfaces(dcp);
 
 	/*
 	 * A loader that names surface zero rather than enabling it: one surface,
@@ -12012,6 +11741,31 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 				dcp->typec_mux = NULL;
 			}
 		}
+	}
+
+	if (!dcp_desktop_external(dcp) && fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    dcp->fixed_phy && dcp->hdmi_hpd && !dcp->fixed_phy_managed_by_typec &&
+	    of_device_is_compatible(dev_of_node(&dcp->fixed_phy->dev),
+				    "apple,t6050-dp-phy")) {
+		struct dcp_desktop_phy_hold *hold =
+			devm_kmalloc(dev, sizeof(*hold), GFP_KERNEL);
+
+		if (!hold)
+			return -ENOMEM;
+		hold->dcp = dcp;
+		hold->phy = dcp->fixed_phy;
+		ret = phy_init(dcp->fixed_phy);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to initialize fixed dp-phy\n");
+		ret = phy_power_on(dcp->fixed_phy);
+		if (ret) {
+			phy_exit(dcp->fixed_phy);
+			return dev_err_probe(dev, ret, "Failed to power on fixed dp-phy\n");
+		}
+		ret = devm_add_action_or_reset(dev, dcp_desktop_phy_off, hold);
+		if (ret)
+			return ret;
+		dcp->fixed_phy_idle_pm = true;
 	}
 
 fixed_done:
@@ -12278,11 +12032,8 @@ static int dcp_platform_probe(struct platform_device *pdev)
 	if (pm_hibernate_resume_pending())
 		return -EPROBE_DEFER;
 
-	if (hw->firmware_compat == DCP_FIRMWARE_IBOOT) {
-		/* The port controllers wait for the USB-C display switches. */
-		t8152_typec_register(dev);
+	if (hw->firmware_compat == DCP_FIRMWARE_IBOOT)
 		return dcp_platform_probe_iboot(pdev);
-	}
 
 	/* t6041_dcpext=0: stay off the external processors' hardware. */
 	if (of_device_is_compatible(dev->of_node, "apple,t6041-dcpext") &&
@@ -12582,7 +12333,7 @@ static void dcp_drain_for_sleep_opts(struct apple_dcp *dcp, bool flush_bl)
 	dev_warn(dcp->dev, "brightness change still pending at suspend\n");
 }
 
-static void dcp_drain_for_sleep(struct apple_dcp *dcp)
+void dcp_drain_for_sleep(struct apple_dcp *dcp)
 {
 	dcp_drain_for_sleep_opts(dcp, true);
 }
@@ -12593,7 +12344,7 @@ static void dcp_drain_for_sleep(struct apple_dcp *dcp)
  * down or the mailbox is held, and nothing between cancel and stop can arm it
  * again.
  */
-static void dcp_edr_tick_stop(struct apple_dcp *dcp)
+void dcp_edr_tick_stop(struct apple_dcp *dcp)
 {
 	WRITE_ONCE(dcp->edr_ramping, false);
 	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
@@ -12690,11 +12441,6 @@ static const char *dcp_external_sleep_vetoed(struct apple_dcp *dcp)
  * Veto early so Thunderbolt cannot tear down a working tunnel first. The
  * same HPD lock serializes this gate against explicit firmware startup.
  */
-static bool dcp_v27_sleep_selected(struct apple_dcp *dcp);
-static bool dcp_v27_early_selected(struct apple_dcp *dcp);
-static bool dcp_v27_sleep_active(struct apple_dcp *dcp);
-static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp);
-
 static int dcp_platform_prepare(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -12775,7 +12521,6 @@ static int dcp_platform_prepare(struct device *dev)
 }
 
 static void dcp_s2r_dark_finish(struct apple_dcp *dcp);
-static void dcp_v27_dark_replug_owed(struct apple_dcp *dcp);
 
 static void dcp_platform_complete(struct device *dev)
 {
@@ -13040,7 +12785,7 @@ static bool dcp_s2r_ext_by_layout(struct apple_dcp *dcp)
 	return dcp->hw.s2r_layout || dcp->s2r_dt_layout_ok;
 }
 
-static const struct dcp_s2r_layout *dcp_s2r_layout(struct apple_dcp *dcp)
+const struct dcp_s2r_layout *dcp_s2r_layout(struct apple_dcp *dcp)
 {
 	if (dcp->hw.s2r_layout && dcp->hw.s2r_indexed_layouts &&
 	    dcp->index >= 1 && dcp->index <= dcp->hw.s2r_indexed_layouts)
@@ -13053,7 +12798,6 @@ static const struct dcp_s2r_layout *dcp_s2r_layout(struct apple_dcp *dcp)
 /* T6041's display stop and restart for its own sleep driver, below: T8140's DART streams. */
 #define DCP_S2R_DISP_STREAMS	(dcp_s2r_t8140.disp_streams)
 #define DCP_S2R_DCP_STREAMS	(dcp_s2r_t8140.dcp_streams)
-#define DCP_PS_MIN		GENMASK(19, 16)
 
 static struct device *dcp_s2r_find_dart(struct device_node *np)
 {
@@ -13069,7 +12813,7 @@ static struct device *dcp_s2r_find_dart(struct device_node *np)
 	return pdev ? &pdev->dev : NULL;
 }
 
-static void dcp_s2r_put_darts(struct apple_dcp *dcp)
+void dcp_s2r_put_darts(struct apple_dcp *dcp)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_put_darts, dcp);
 	if (dcp->s2r_dcp_dart)
@@ -13080,7 +12824,7 @@ static void dcp_s2r_put_darts(struct apple_dcp *dcp)
 	dcp->s2r_disp_dart = NULL;
 }
 
-static void dcp_s2r_find_darts(struct apple_dcp *dcp)
+void dcp_s2r_find_darts(struct apple_dcp *dcp)
 {
 	struct device_node *piodma;
 
@@ -13311,7 +13055,7 @@ static int dcp_s2r_500(struct apple_dcp *dcp)
 	return iomfb_s2r_500_h17p(dcp);
 }
 
-static void dcp_s2r_cpu_stop(struct apple_dcp *dcp)
+void dcp_s2r_cpu_stop(struct apple_dcp *dcp)
 {
 	/* macOS writes it twice. */
 	writel(0, dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
@@ -13669,7 +13413,7 @@ static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)
 	return 0;
 }
 
-static void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
+void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
 {
 	if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
 		disable_irq(dcp->hdmi_hpd_irq);
@@ -13677,7 +13421,7 @@ static void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
 	}
 }
 
-static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp)
+void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp)
 {
 	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled) {
 		dcp->s2r_hdmi_irq_disabled = false;
@@ -13788,13 +13532,6 @@ static int dcp_s2r_pmc_preflight(struct apple_dcp *dcp)
 	return 0;
 }
 
-/*
- * Firmware 27 external DCPs can hold an HPD-low answer for up to 10 s when a
- * sink was not reported or its pipe is already off; share the 15 s bound with
- * dcp-v27-sleep.inc's V27_EXT_WITHDRAW_MS.
- */
-#define DCP_V27_EXT_WITHDRAW_MS	15000
-
 static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
 {
 	struct apple_epic_service *service;
@@ -13852,7 +13589,7 @@ static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
  * latch dcp->external_error on a suspend-time failure so later suspends can
  * retry cleanly.
  */
-static int dcp_s2r_ext_disconnect(struct apple_dcp *dcp)
+int dcp_s2r_ext_disconnect(struct apple_dcp *dcp)
 {
 	bool set_crtc_off = false;
 	bool prev_crtc_off = false;
@@ -13889,7 +13626,7 @@ err_restore:
 	return ret;
 }
 
-static void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
+void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
 {
 	struct apple_connector *con = READ_ONCE(dcp->connector);
 	struct apple_connector *port = READ_ONCE(dcp->typec_connector);
@@ -13978,7 +13715,7 @@ static bool dcp_ext_idle_failed_dark_locked(struct apple_dcp *dcp)
 	       dcp->ext_idle_power == DCP_EXT_POWER_OFF;
 }
 
-static bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp)
+bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp)
 {
 	if (!dcp || !dcp->ext_idle_initialized)
 		return false;
@@ -13997,7 +13734,7 @@ static bool dcp_v27_ext_idle_dark_locked(struct apple_dcp *dcp)
 	       READ_ONCE(dcp->s2r_fw_down);
 }
 
-static bool dcp_v27_ext_idle_dark(struct apple_dcp *dcp)
+bool dcp_v27_ext_idle_dark(struct apple_dcp *dcp)
 {
 	if (!dcp || !dcp->ext_idle_initialized)
 		return false;
@@ -14268,8 +14005,8 @@ static void dcp_s2r_ret_write(void __iomem *reg, u32 mask, u32 val, u32 word)
 }
 
 /* Its display-power words, pwrgate and pmc-dcp only where the layout has them. */
-static int dcp_s2r_map_power(struct apple_dcp *dcp, void __iomem **ps, void __iomem **pwrgate,
-			     void __iomem **pmc)
+int dcp_s2r_map_power(struct apple_dcp *dcp, void __iomem **ps, void __iomem **pwrgate,
+		      void __iomem **pmc)
 {
 	struct device_node *np;
 
@@ -14747,11 +14484,12 @@ out:
  * transaction the old one left unanswered, and let the new one's messages through. A failed
  * start marks it crashed again.
  */
-static void dcp_s2r_forget_crash(struct apple_dcp *dcp)
+void dcp_s2r_forget_crash(struct apple_dcp *dcp)
 {
 	if (!READ_ONCE(dcp->crashed))
 		return;
 	iomfb_reset_transport(dcp);
+	dcp->s2r_crash_forgotten = true;
 	WRITE_ONCE(dcp->crashed, false);
 }
 
@@ -14958,7 +14696,7 @@ static int dcp_s2r_ext_cycle(struct apple_dcp *dcp)
 }
 
 /* Between the main mailbox's IOP report and its AP on, measured 2 of 2. */
-static void dcp_secure_port_map(void *data)
+void dcp_secure_port_map(void *data)
 {
 	struct apple_dcp *dcp = data;
 	ktime_t start = ktime_get();
@@ -15037,10 +14775,11 @@ static int dcp_s2r_warm_restart(struct apple_dcp *dcp)
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
 	if (dcp->s2r_start_stuck)
 		return -EIO;
-	/* The restarted firmware has lost the opaque-X property and PRC tables. */
+	/* The restarted firmware has lost the opaque-X property, PRC tables, and curve clear. */
 	iomfb_opaque_x_restarted(dcp);
 	iomfb_v27_prc_restarted(dcp);
 	iomfb_edr_poweroff_v27(dcp);
+	WRITE_ONCE(dcp->panel_curve_checked, false);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->s2r_test_ops) {
@@ -15181,9 +14920,10 @@ static int dcp_s2r_refused_domains_off(struct apple_dcp *dcp)
 	return ret ?: dcp_s2r_domains_off(dcp);
 }
 
-static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
+VISIBLE_IF_KUNIT void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 {
 	bool ext = dcp_s2r_ext_capable(dcp);
+	bool was_crashed = READ_ONCE(dcp->crashed) || dcp->s2r_crash_forgotten;
 
 	dcp_s2r_put_darts(dcp);
 	/* An attached display's crossbar output; its link reconnects from the Type-C work. */
@@ -15197,8 +14937,18 @@ static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 	}
 	/* Back from a full restart, even after a failed start had marked it crashed. */
 	WRITE_ONCE(dcp->crashed, false);
+	dcp->s2r_crash_forgotten = false;
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	iomfb_pause_presentation(dcp, false);
+	if (was_crashed) {
+		struct apple_connector *con = READ_ONCE(dcp->connector);
+
+		if (con) {
+			if (dcp->main_display)
+				WRITE_ONCE(con->connected, true);
+			dcp_queue_hotplug(con);
+		}
+	}
 	if (ext && !READ_ONCE(dcp->typec_work_enabled))
 		dcp_enable_typec_work(dcp);
 	if (ext && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
@@ -15270,13 +15020,13 @@ static int dcp_s2r_restart(struct apple_dcp *dcp, bool real)
 }
 
 /*
- * A full wake that finds the panel off by DPMS. With wake_light, a lid read closed leaves
- * the display and its firmware off, as macOS keeps the internal display off with the lid
- * closed, and a lid read open lights the panel too. A lid not read only starts the firmware.
+ * A full wake that finds the panel off by DPMS. A lid read closed leaves the display and its
+ * firmware off, as macOS keeps the internal display off with the lid closed, and a lid read
+ * open lights the panel too. A lid not read only starts the firmware.
  */
 static void dcp_s2r_wake_queue(struct apple_dcp *dcp)
 {
-	int closed = READ_ONCE(wake_light) ? apple_sleep_lid_closed_at_wake() : -ENODATA;
+	int closed = apple_sleep_lid_closed_at_wake();
 
 	if (closed > 0) {
 		dev_info(dcp->dev, "wake: lid closed, display and firmware stay off\n");
@@ -15320,8 +15070,7 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 		if (real) {
 			/* Its last frame is from before the sleep, and may not be what comes next. */
 			WRITE_ONCE(dcp->s2r_scanout_stale, true);
-			WRITE_ONCE(dcp->s2r_scanout_hold,
-				   READ_ONCE(wake_prewarm_ms) && READ_ONCE(wake_light));
+			WRITE_ONCE(dcp->s2r_scanout_hold, READ_ONCE(wake_prewarm_ms));
 		}
 		/* Its firmware starts now, alongside the devices still resuming. */
 		if (real && !pm_dark_wake() && READ_ONCE(wake_prewarm_ms))
@@ -15333,7 +15082,7 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 	return 0;
 }
 
-static bool dcp_ext_idle_capable(struct apple_dcp *dcp)
+bool dcp_ext_idle_capable(struct apple_dcp *dcp)
 {
 	if (dcp->t6041_ext_idle || dcp_v27_ext_idle_capable(dcp))
 		return true;
@@ -15358,10 +15107,22 @@ static bool dcp_t6041_ext_idle_busy(struct apple_dcp *dcp)
 				 gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0);
 }
 
+static bool dcp_hdmi_ext_idle_busy(struct apple_dcp *dcp)
+{
+	if (!dcp->hdmi_hpd)
+		return false;
+	if (READ_ONCE(dcp->mode_state.valid) ||
+	    (dcp->fixed_connector && READ_ONCE(dcp->fixed_connector->connected)))
+		return true;
+	/* An unreadable HPD line is not evidence of an unplug. */
+	return !dcp->hdmi_hpd_irq || gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0;
+}
+
 static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 {
 	return dcp_ext_idle_capable(dcp) &&
 	       (!dcp->t6041_ext_idle || !dcp_t6041_ext_idle_busy(dcp)) &&
+	       !dcp_hdmi_ext_idle_busy(dcp) &&
 	       !READ_ONCE(dcp->ext_idle_unsupported) &&
 	       !READ_ONCE(dcp->crashed) &&
 	       !IS_ERR_OR_NULL(dcp->rtk) &&
@@ -15396,6 +15157,46 @@ static void dcp_ext_idle_open(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->ext_idle_paused, false);
 }
 
+/*
+ * Give back the fixed DP PHY that probe powered. As everywhere else,
+ * fixed_phy_off means both powered off and exited: dcp_desktop_phy_off()
+ * skips both at unbind.
+ */
+static void dcp_ext_idle_phy_off(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->fixed_phy_idle_pm || dcp->fixed_phy_off)
+		return;
+	ret = phy_power_off(dcp->fixed_phy);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: fixed DP PHY power-off failed: %d\n", ret);
+		return;
+	}
+	phy_exit(dcp->fixed_phy);
+	dcp->fixed_phy_off = true;
+}
+
+static int dcp_ext_idle_phy_on(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->fixed_phy_idle_pm || !dcp->fixed_phy_off)
+		return 0;
+	ret = phy_init(dcp->fixed_phy);
+	if (!ret) {
+		ret = phy_power_on(dcp->fixed_phy);
+		if (ret)
+			phy_exit(dcp->fixed_phy);
+	}
+	if (ret) {
+		dev_err(dcp->dev, "dcpext idle: fixed DP PHY power-on failed: %d\n", ret);
+		return ret;
+	}
+	dcp->fixed_phy_off = false;
+	return 0;
+}
+
 static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 {
 	ktime_t start = ktime_get();
@@ -15403,12 +15204,19 @@ static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 
 	lockdep_assert_held(&dcp->ext_idle_lock);
 	dcp_s2r_find_darts(dcp);
-	if (dcp->t6041_ext_idle)
+	if (dcp->t6041_ext_idle) {
 		ret = dcp_t6041_ext_idle_wake(dcp);
-	else if (dcp->ext_idle_v27)
-		ret = dcp_v27_ext_idle_wake(dcp);
-	else
+	} else if (dcp->ext_idle_v27) {
+		ret = dcp_ext_idle_phy_on(dcp);
+		if (!ret) {
+			ret = dcp_v27_ext_idle_wake(dcp);
+			/* Never cut the PHY under firmware that may still run. */
+			if (ret && READ_ONCE(dcp->s2r_fw_down))
+				dcp_ext_idle_phy_off(dcp);
+		}
+	} else {
 		ret = dcp_s2r_ext_start(dcp, true);
+	}
 	dcp_s2r_put_darts(dcp);
 	if (ret) {
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
@@ -15460,7 +15268,7 @@ static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake)
  * gating keeps its firmware stopped, domains off, and DARTs power-dark across
  * the sleep instead of waking only to be stopped again.
  */
-static int __dcp_ext_idle_suspend(struct apple_dcp *dcp, bool keep_v27_dark)
+int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark)
 {
 	if (!dcp || !dcp->ext_idle_initialized)
 		return 0;
@@ -15486,7 +15294,7 @@ static int __dcp_ext_idle_suspend(struct apple_dcp *dcp, bool keep_v27_dark)
 
 static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
 {
-	return __dcp_ext_idle_suspend(dcp, false);
+	return dcp_ext_idle_suspend_v27(dcp, false);
 }
 
 void dcp_ext_idle_kick(struct apple_dcp *dcp)
@@ -15558,7 +15366,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	}
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
-		if ((!dcp->typec_work_enabled && !(dcp->t6041_ext_idle && dcp->hdmi_hpd)) ||
+		if ((!dcp->typec_work_enabled && !(dcp_ext_idle_capable(dcp) && dcp->hdmi_hpd)) ||
 		    dcp->ext_idle_paused ||
 		    (dcp->t6041_ext_idle && dcp->dptxport[1].connected) ||
 		    dcp->typec_cable_connected ||
@@ -15574,6 +15382,9 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		    work_busy(&dcp->placeholder_edid_wq.work) ||
 		    work_busy(&dcp->typec_relink_wq.work) ||
 		    work_busy(&dcp->typec_dropped_wq.work) ||
+		    work_busy(&dcp->hdmi_settle_wq.work) ||
+		    work_busy(&dcp->hdmi_recheck_wq.work) ||
+		    work_busy(&dcp->hdmi_off_unplug_wq.work) ||
 		    work_busy(&dcp->tb_event_work)) {
 			defer = true;
 		} else {
@@ -15685,6 +15496,9 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 			goto err_latch_fail;
 		}
 		dcp_s2r_put_darts(dcp);
+		dcp_ext_idle_phy_off(dcp);
+		if (dcp->fixed_route_selected && !dcp->active_typec_route)
+			release_xbar = dcp;
 		dcp->ext_idle_armed = false;
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_OFF);
 		dev_dbg(dcp->dev, "dcpext idle: powered off in %lld ms\n",
@@ -15944,7 +15758,7 @@ static void dcp_s2r_pm_unregister(void *data)
 	unregister_pm_notifier(&dcp->s2r_pm_nb);
 }
 
-static int dcp_s2r_pm_register(struct apple_dcp *dcp)
+int dcp_s2r_pm_register(struct apple_dcp *dcp)
 {
 	int ret;
 
@@ -16291,8 +16105,8 @@ static bool dcp_dpms_power_on(struct apple_dcp *dcp)
 /*
  * From the resume: the firmware up with the panel dark, the state a refused idle leaves,
  * which DPMS on, DPMS off and the next sleep all handle. macOS has DCP's HELLO 83 ms into
- * a wake and its first display call about 10 ms later. With the lid open and wake_light,
- * the panel then powers up too, still dark, as DPMS on would power it.
+ * a wake and its first display call about 10 ms later. With the lid open, the panel then
+ * powers up too, still dark, as DPMS on would power it.
  */
 static void dcp_s2r_prewarm_work(struct work_struct *work)
 {
@@ -16498,9 +16312,6 @@ bool dcp_s2r_firmware_stopped(struct platform_device *pdev)
 	return READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped);
 }
 
-#include "dcp-v27-sleep.inc"
-#include "dcp-t6030-ext272.inc"
-
 /*
  * The display subsystem's resume, before it restores outputs: an ext272 processor kept
  * stopped through a dark wake that ended without resuming it starts now. Only ext272:
@@ -16607,7 +16418,8 @@ EXPORT_SYMBOL_GPL(dcp_sleep_keeps_firmware);
 
 static bool dcp_s2r_13_5_is_ext(const struct apple_dcp *dcp)
 {
-	return dcp->hw.external_processor || dcp->hw.s2r_ext;
+	return dcp->hw.external_processor || dcp->hw.s2r_ext ||
+	       dcp_s2r_primary_external(dcp);
 }
 
 /* hw.sleep_13_5 on a processor with DPTX ports: an external one, no panel behind it. */
@@ -16686,8 +16498,10 @@ static bool dcp_sleep_13_5_stop(struct apple_dcp *dcp)
 
 /*
  * The 13.5 restart covers T602x (CPU, FE and SYS words; DISPEXT2/3 in the south
- * PMGR need their own described chain) and T8103 (CPU and FE words only, with
- * disp_sys == 0, gated on apple,display-power via hw.s2r / hw.s2r_ext).
+ * PMGR need their own described chain), T8112 (CPU, FE and SYS words with
+ * T8110-family DARTs, gated on apple,display-power via hw.s2r / hw.s2r_ext),
+ * and T8103 (CPU and FE words only, with disp_sys == 0, gated on
+ * apple,display-power via hw.s2r / hw.s2r_ext).
  */
 static const struct dcp_s2r_layout *dcp_s2r_13_5_layout(struct apple_dcp *dcp)
 {
@@ -16695,6 +16509,9 @@ static const struct dcp_s2r_layout *dcp_s2r_13_5_layout(struct apple_dcp *dcp)
 		return NULL;
 	if (dcp->hw.s2r_layout == &dcp_s2r_t6020 ||
 	    (dcp->hw.t6020_tunnel_flow && dcp->hw.external_processor))
+		return dcp->hw.s2r_layout;
+	if ((dcp->hw.s2r_layout == &dcp_s2r_t8112 && dcp->hw.s2r) ||
+	    (dcp->hw.s2r_layout == &dcp_s2r_t8112_ext && dcp->hw.s2r_ext))
 		return dcp->hw.s2r_layout;
 	if (dcp->hw.s2r_13_5_retaining_context && (dcp->hw.s2r || dcp->hw.s2r_ext))
 		return dcp->hw.s2r_layout;
@@ -17223,7 +17040,7 @@ static int dcp_platform_suspend(struct device *dev)
 	/* Stop T8152 iBoot DCPs on deep sleep so firmware drops its PSD votes. */
 	if (dcp_is_iboot(dcp))
 		return dcp_iboot_suspend(dcp);
-	/* TEST: the 27.2 idle-only session's stop (dcp-t6030-ext272.inc). */
+	/* TEST: the 27.2 idle-only session's stop (dcp-t6030-ext272.c). */
 	if (dcp->ext272)
 		return dcp_ext272_suspend(dcp);
 
@@ -18017,6 +17834,8 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 		d->dpavctrl_av_controller[1] = NULL;
 		d->dpavctrl_late_service = NULL;
 	}
+	dcp_cec_hib_reset(dcp);
+	av_audiosrv_hib_reset(dcp);
 
 	/* Calls in flight on the old session are never answered. */
 	memset(&dcp->ch_cmd, 0, sizeof(dcp->ch_cmd));
@@ -18072,6 +17891,13 @@ static void dcp_hib_release_dma(struct apple_dcp *dcp)
  */
 static void dcp_hib_stop_ext_link_work(struct apple_dcp *dcp)
 {
+	if (READ_ONCE(dcp->ext_relinking)) {
+		dcp->hib_typec_disabled = true;
+		if (dcp->hdmi_hpd_irq)
+			dcp->hib_irq_disabled = true;
+		cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+		return;
+	}
 	if (!dcp->hib_typec_disabled) {
 		dcp_disable_typec_work(dcp, false);
 		dcp->hib_typec_disabled = true;
@@ -18156,7 +17982,7 @@ static void dcp_hib_release_ext_link(struct apple_dcp *dcp)
 
 phys:
 	route_phy = dcp_typec_phy_release(dcp);
-	if (dcp->fixed_phy && !dcp->hib_fixed_phy_off) {
+	if (dcp->fixed_phy && !dcp->hib_fixed_phy_off && !dcp->fixed_phy_off) {
 		phy_power_off(dcp->fixed_phy);
 		phy_exit(dcp->fixed_phy);
 		dcp->hib_fixed_phy_off = true;
@@ -18195,7 +18021,7 @@ static void dcp_hib_fixed_phy_on(struct apple_dcp *dcp)
 }
 
 /*
- * The dual-pipe pairing (dcp-peer-v26_6.inc) belongs to the two firmware
+ * The dual-pipe pairing (dcp-peer-v26_6.c) belongs to the two firmware
  * sessions: both restart, and the next link training of the wide display
  * reserves its peer again.  peer_unbinding is the component's, kept.
  */
@@ -18206,6 +18032,7 @@ static void dcp_hib_peer_reset(struct apple_dcp *dcp)
 	guard(mutex)(&dcp_peer_lock);
 	peer = dcp->peer_reserved;
 	owner = dcp->peer_owner;
+	dcp_peer_recall_forget_locked(dcp);
 	if (peer || owner)
 		dev_dbg(dcp->dev, "hibernation restore: dual-pipe pairing with %s dropped\n",
 			dev_name((peer ?: owner)->dev));
@@ -18290,9 +18117,6 @@ static void dcp_hib_quiesce_ext(struct apple_dcp *dcp)
 	}
 	reinit_completion(&dcp->typec_iomfb_hpd_ready);
 	dcp_180hz_invalidate(dcp);
-
-	if (dcp->avep)
-		av_service_disconnect(dcp);
 	dcp_hdr_metadata_forget(dcp);
 
 	/* No modes until the new firmware describes the display. */
@@ -18308,8 +18132,10 @@ static void dcp_hib_quiesce_ext(struct apple_dcp *dcp)
 	}
 
 	/* The new firmware has the pipe off, as after an unplug. */
-	if (d)
+	if (d) {
 		d->ext_pipe_off = true;
+		d->mode_live = false;
+	}
 	dcp_hib_peer_reset(dcp);
 
 	dev_dbg(dcp->dev,
@@ -18778,11 +18604,13 @@ static void dcp_hib_restore_work(struct work_struct *work)
 		dcp->desktop ? dcp->desktop->graph_started : 0,
 		dcp->main_display);
 
+	dcp_t6041_hib_finish_internal(dcp, false);
 	ret = dcp_hib_recommit(dcp);
 	if (ret) {
 		dcp_hib_give_up(dcp, "modeset", ret);
 		return;
 	}
+	dcp_t6041_hib_finish_internal(dcp, true);
 	dev_dbg(dcp->dev, "hibernation restore: display restored\n");
 }
 
@@ -18919,8 +18747,12 @@ static int dcp_platform_freeze_common(struct device *dev, bool keep_awake)
 	/* The T8132 power-down keeps a retained session that no image can carry. */
 	if (iomfb_is_m4(dcp))
 		return -EBUSY;
-	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead))
+	if (dcp_takeover_was_aborted(dcp))
 		return 0;
+	if (READ_ONCE(dcp->ext_dead)) {
+		dcp_hib_darts(dcp, true);
+		return 0;
+	}
 	if (dcp->external) {
 		ret = dcp_platform_suspend(dev);
 		if (ret)
@@ -19155,6 +18987,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8112 = {
 	.num_dptx_ports = 2,
 	.s2r = true,
 	.s2r_no_secure_port = true,
+	.hib_restart_13_5 = true,
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
 	.s2r_layout = &dcp_s2r_t8112,
@@ -19164,6 +18997,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8112_dcpext = {
 	.num_dptx_ports = 2,
 	.s2r_ext = true,
 	.s2r_no_secure_port = true,
+	.hib_restart_13_5 = true,
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
 	.s2r_layout = &dcp_s2r_t8112_ext,
@@ -19237,6 +19071,10 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
 	.s2r_ext = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8140_ext,
+	/* "External display only supports linear formats" */
+	.linear_scanout_only = true,
+	/* "no blend support on external display", "full frame is required" */
+	.single_full_frame = true,
 	.ext_failsafe = true,
 };
 
@@ -19496,6 +19334,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8152 = {
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_V_27_0,
 	.only_120hz_modes = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
@@ -19654,13 +19493,15 @@ static bool dcp_t6041_ext_idle_supported(struct apple_dcp *dcp)
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
 	struct dcp_t6041_chain *chain;
 
-	if (!host || host->t6041_power.relink_ext || !dcp->hw.external_processor ||
-	    dcp->hw.no_ext_idle || !dcp_desktop_external(dcp) ||
-	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->v27_methods ||
-	    !dcp->v27_methods[dcpep_unnamed_500].tag[0])
+	if (!host || !dcp->hw.external_processor || dcp->hw.no_ext_idle ||
+	    !dcp_desktop_external(dcp) || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dcp->v27_methods || !dcp->v27_methods[dcpep_unnamed_500].tag[0])
 		return false;
 
-	/* Only an independent chain named by its DT phandle can idle alone. */
+	/*
+	 * Only an independent chain can idle alone: on T6041 the one named by its
+	 * DT phandle, on T6040 the one its endpoint maps to (dcp_ext_chain()).
+	 */
 	chain = dcp_ext_chain(host, dcp);
 	return chain && !chain->fabric;
 }
@@ -19712,9 +19553,11 @@ static void dcp_ext_link_down(struct apple_dcp *dcp)
 		disable_irq(dcp->hdmi_hpd_irq);
 	/*
 	 * A Type-C output's link too: only one released before the sleep is connected again
-	 * after it. The HDMI DCP keeps the link of a Type-C display it drives.
+	 * after it. Outside 26.6 desktop external processors, the HDMI DCP keeps the link of
+	 * a Type-C display it drives.
 	 */
-	if (dcp->hdmi_hpd_irq && dcp->active_typec_route)
+	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP &&
+	    dcp->hdmi_hpd_irq && dcp->active_typec_route)
 		return;
 	/*
 	 * Fixed HDMI outputs always drop HPD as at a sink unplug; firmware-27 Type-C outputs
@@ -19739,13 +19582,16 @@ static void dcp_ext_link_down(struct apple_dcp *dcp)
 	 * rate failed clock recovery into the converter. The +5 V rail stays on: without it
 	 * HPD stays low.
 	 *
-	 * A Type-C route's PHY goes the same way, for the same reason: left on, the link
-	 * after the wake failed at four lanes, fell back to fewer lanes with DSC, and the
-	 * sink dropped HPD. The connect after the wake powers it again (dcp_typec_phy_on()).
+	 * A Type-C route's PHY goes the same way, for the same reason (including when a 26.6
+	 * hybrid HDMI+Type-C pipe drives a Type-C display): left on, the link after the wake
+	 * or cold S4 restore failed at four lanes. Give back the probe-powered fixed PHY too.
 	 */
 	if (dcp_is_typec_output(dcp) && dcp_typec_phy_release(dcp))
 		dev_dbg(dcp->dev, "Type-C DP PHY off for the sleep\n");
-	if (dcp_fixed_hdmi(dcp) && !dcp->fixed_phy_off) {
+	if ((dcp_fixed_hdmi(dcp) ||
+	     (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
+	      dcp_desktop_external(dcp) && dcp->fixed_phy)) &&
+	    !dcp->fixed_phy_off) {
 		phy_power_off(dcp->fixed_phy);
 		phy_exit(dcp->fixed_phy);
 		dcp->fixed_phy_off = true;
@@ -20440,6 +20286,9 @@ static int dcp_t6041_recommit_planes(struct apple_dcp *dcp)
 			goto unlock;
 		}
 		cs->mode_changed = modeset;
+		/* Warm restart resets the firmware colour matrix to identity. */
+		if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+			cs->color_mgmt_changed = true;
 		ret = drm_atomic_add_affected_connectors(state, crtc);
 		if (!ret)
 			ret = drm_atomic_add_affected_planes(state, crtc);
@@ -20557,6 +20406,45 @@ static void dcp_t6041_hib_handshake(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->ext_dead, true);
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * Cold hibernation restore returns early from dcp_t6041_start_internal_hw()
+ * with DISP0's power words still manual (0xf, AUTO_ENABLE clear) while the
+ * firmware session restarts in dcp_hib_restore_work(). Restore boot_ps (with
+ * disp_cpu AUTO_ENABLE) before opening DRM admission in dcp_hib_recommit() so
+ * the first post-restore clamshell/DPMS display power-off never runs with
+ * disp_cpu manual (which hangs the SoC), then restore desktop backlight state
+ * once an active CRTC recommit succeeds.
+ */
+static void dcp_t6041_hib_finish_internal(struct apple_dcp *dcp, bool post_modeset)
+{
+	struct apple_crtc *acrtc;
+	int ps_ret;
+
+	if (!dcp || !dcp->sleep_host_stop || dcp != READ_ONCE(dcp_t6041_host))
+		return;
+
+	if (post_modeset) {
+		acrtc = READ_ONCE(dcp->crtc);
+		if (acrtc && acrtc->base.state && acrtc->base.state->active &&
+		    !READ_ONCE(dcp->crashed))
+			dcp_backlight_s2r_restore(dcp);
+		return;
+	}
+
+	scoped_guard(mutex, &dcp->s2r_prewarm_lock) {
+		if (READ_ONCE(dcp_t6041_internal_down) ||
+		    dcp_t6041_internal_words || READ_ONCE(dcp->crashed))
+			return;
+		ps_ret = dcp_t6041_boot_ps_io(dcp, true);
+		if (ps_ret)
+			dev_warn(dcp->dev,
+				 "hibernation restore: boot power words not restored: %d\n",
+				 ps_ret);
+	}
+}
+#endif
+
 /*
  * The internal display back up: the domains and DARTs as after a sleep, then the firmware's warm
  * return, or (@cold, through a boot) the new handshake.
@@ -20602,7 +20490,12 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp, bool cold)
 	 * Bridge 4 stays as boot has it (bit 0 of both words clear, 0x10000 / 0x101330), unlike
 	 * macOS's wake: with it set, the driver's own display power-off after a wake froze the whole
 	 * machine right after "dcp_poweroff() done" (login after a wake, sddm restart; 11 Nov).
+	 * Enforce the boot state across a cold hibernation boot too.
 	 */
+	if (cold && pwr->axi2af) {
+		writel(readl(pwr->axi2af + 0x4) & ~1U, pwr->axi2af + 0x4);
+		writel(readl(pwr->axi2af + 0x8) & ~1U, pwr->axi2af + 0x8);
+	}
 	v = readl(rfe) & ~(GENMASK(9, 8) | GENMASK(3, 0) | BIT(28));
 	writel((v & ~0x30fU) | 0xf, rfe);
 	if (readl_poll_timeout(rfe, cur,
@@ -20664,10 +20557,11 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp, bool cold)
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->ext_dead, false);
 	iomfb_v27_idle_cache_reset(dcp);
-	/* The restarted firmware has lost the opaque-X property and PRC tables. */
+	/* The restarted firmware has lost the opaque-X property, PRC tables, and curve clear. */
 	iomfb_opaque_x_restarted(dcp);
 	iomfb_v27_prc_restarted(dcp);
 	iomfb_edr_poweroff_v27(dcp);
+	WRITE_ONCE(dcp->panel_curve_checked, false);
 	if (cold) {
 		WRITE_ONCE(dcp_t6041_internal_down, false);
 		dcp_t6041_hib_handshake(dcp);
@@ -21012,10 +20906,12 @@ static int dcp_ext_start_one(struct device *dev, void *data)
 	dcp->t6041_ext_seen = false;
 	/* The restarted firmware has no mode and its pipe is off. */
 	WRITE_ONCE(dcp->mode_state.valid, false);
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
 		dcp->desktop->ext_pipe_off = true;
-	else if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)
+		dcp->desktop->mode_live = false;
+	} else if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external) {
 		WRITE_ONCE(dcp->ext272_pipe_off, true);
+	}
 	iomfb_pause_presentation(dcp, false);
 	/* Its link takes a second or more: not in the resume. */
 	queue_work(system_dfl_wq, &dcp->ext_link_work);
@@ -21283,6 +21179,24 @@ static void dcp_ext_plug_work(struct work_struct *work)
 
 enum dcp_t6041_step { DCP_S2R_FW_STOP, DCP_S2R_WORDS_DOWN, DCP_S2R_START };
 
+static int dcp_t6041_start_internal(bool cold)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t6041_start_internal, cold);
+	return driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
+				      dcp_t6041_start_one);
+}
+
+/*
+ * The external DCPs that the sleep stopped: on T6040 all of them, on T6041 those
+ * whose chain names them (dcp_ext_chain()).
+ */
+static int dcp_t6041_start_externals(bool cold)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t6041_start_externals, cold);
+	return driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
+				      dcp_ext_start_one);
+}
+
 /*
  * The display back up after dcp_t6041_s2r_all(false): the domains and DARTs as after a sleep,
  * then the firmware's warm return, or (@cold, through a boot) the new handshake.
@@ -21290,7 +21204,7 @@ enum dcp_t6041_step { DCP_S2R_FW_STOP, DCP_S2R_WORDS_DOWN, DCP_S2R_START };
 static int dcp_t6041_start(bool cold)
 {
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
-	int ret;
+	int ret, ext_ret;
 
 	if (!host)
 		return -ENODEV;
@@ -21298,16 +21212,13 @@ static int dcp_t6041_start(bool cold)
 		return 0;
 	WRITE_ONCE(dcp_t6041_down, false);
 	dcp_t6041_words = false;
-	ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
-				     dcp_t6041_start_one);
+	ret = dcp_t6041_start_internal(cold);
 	/*
-	 * The external DCPs once the internal display runs again: on T6040 all of them,
-	 * on T6041 those whose chain names them (dcp_ext_chain()).
+	 * The external DCPs after the internal display, also when that failed: nothing
+	 * starts them later, as dcp_t6041_down is clear.
 	 */
-	if (!ret)
-		ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
-					     dcp_ext_start_one);
-	return ret;
+	ext_ret = dcp_t6041_start_externals(cold);
+	return ret ?: ext_ret;
 }
 
 static int dcp_t6041_ext_idle_prepare_one(struct device *dev, void *data)
@@ -21319,14 +21230,106 @@ static int dcp_t6041_ext_idle_prepare_one(struct device *dev, void *data)
 	return dcp_ext_idle_suspend(dcp);
 }
 
+static bool dcp_t6041_rtkit_live(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t6041_rtkit_live, dcp);
+	return !IS_ERR_OR_NULL(dcp->rtk) && apple_rtkit_is_running(dcp->rtk);
+}
+
+/*
+ * Stop any active 26.6 dual-pipe merged pair through its owner while both
+ * firmwares, the DPTX link, and the DP PHY are still live. Stopping the peer
+ * pipe first via single-pipe setPowerState(0) times out and faults display DART
+ * reads when scanout streams are disabled.
+ */
+static int dcp_t6041_stop_26_6_pair_one(struct device *dev, void *data)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	struct apple_dcp *peer;
+	int ret;
+
+	if (!dcp || dcp->sleep_host_stop || dcp->t6041_ext_seen ||
+	    !dcp_t6041_rtkit_live(dcp) ||
+	    dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP)
+		return 0;
+
+	scoped_guard(mutex, &dcp_peer_lock) {
+		peer = dcp->peer_reserved;
+		if (!peer || peer->peer_owner != dcp ||
+		    (!dcp->peer_tiling.vftg && !dcp->peer_tiling.member &&
+		     !dcp->peer_active))
+			return 0;
+	}
+
+	if (dcp_ext_relinks(dcp)) {
+		flush_work(&dcp->ext_link_work);
+		cancel_delayed_work_sync(&dcp->ext_plug_wq);
+		WRITE_ONCE(dcp->ext_plug_wait, false);
+	}
+	if (dcp_ext_relinks(peer)) {
+		flush_work(&peer->ext_link_work);
+		cancel_delayed_work_sync(&peer->ext_plug_wq);
+		WRITE_ONCE(peer->ext_plug_wait, false);
+	}
+
+	dcp_drain_for_sleep_opts(dcp, true);
+	iomfb_pause_presentation(dcp, true);
+	iomfb_pause_presentation(peer, true);
+	iomfb_queue_settle(dcp, msecs_to_jiffies(500));
+	iomfb_queue_settle(peer, msecs_to_jiffies(500));
+
+	ret = dcp_peer_stop_26_6(dcp);
+	/* A failed stop may have powered the pipes off already. */
+	dcp->pair_slept_26_6 = ret != 0;
+	if (ret < 0) {
+		dev_err(dcp->dev, "dual-pipe pair stop for the sleep failed: %d\n", ret);
+		return ret;
+	}
+	return 0;
+}
+
+/*
+ * The engines are stopped (@data true), or the sleep failed: then have a pair
+ * that was stopped for it lit again, unless one of its engines is down.
+ */
+static int dcp_t6041_end_26_6_pair_one(struct device *dev, void *data)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	struct apple_connector *con;
+	struct apple_dcp *peer;
+
+	if (!dcp || !dcp->pair_slept_26_6)
+		return 0;
+	dcp->pair_slept_26_6 = false;
+	if (*(bool *)data)
+		return 0;
+	scoped_guard(mutex, &dcp_peer_lock) {
+		peer = dcp->peer_reserved;
+		if (!peer || peer->peer_owner != dcp)
+			peer = NULL;
+	}
+	if (READ_ONCE(dcp->s2r_fw_down) || (peer && READ_ONCE(peer->s2r_fw_down)))
+		return 0;
+	if (peer)
+		iomfb_pause_presentation(peer, false);
+	iomfb_pause_presentation(dcp, false);
+	con = READ_ONCE(dcp->connector);
+	if (con) {
+		dcp_mode_invalidate(&dcp->mode_state);
+		dcp_queue_hotplug(con);
+	}
+	return 0;
+}
+
 /* Each step once per sleep. */
 static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 {
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
-	bool external = true;
+	bool external = true, down;
 	unsigned int i;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t6041_s2r_step, step);
 	if (!host)
 		return -ENODEV;
 
@@ -21373,9 +21376,16 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 		if (ret)
 			return ret;
 	}
-	dcp_t6041_boot_ps_io(host, false);
-	ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &external,
-				     dcp_t6041_stop_one);
+	ret = driver_for_each_device(&apple_platform_driver.driver, NULL, NULL,
+				     dcp_t6041_stop_26_6_pair_one);
+	if (!ret) {
+		dcp_t6041_boot_ps_io(host, false);
+		ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &external,
+					     dcp_t6041_stop_one);
+	}
+	down = !ret;
+	WARN_ON_ONCE(driver_for_each_device(&apple_platform_driver.driver, NULL,
+					    &down, dcp_t6041_end_26_6_pair_one));
 	if (ret)
 		return ret;
 	{
@@ -21422,7 +21432,17 @@ int dcp_t6041_s2r_all(bool start)
 		return 0;
 	ret = dcp_t6041_s2r_step(DCP_S2R_FW_STOP);
 	if (ret) {
-		if (READ_ONCE(dcp_t6041_down) && dcp_t6041_s2r_step(DCP_S2R_START))
+		int err;
+
+		/*
+		 * The external DCPs stop first. If a later one or the internal one then
+		 * refuses, dcp_t6041_down stays clear, and only they need a start.
+		 */
+		if (READ_ONCE(dcp_t6041_down))
+			err = dcp_t6041_s2r_step(DCP_S2R_START);
+		else
+			err = dcp_t6041_start_externals(false);
+		if (err)
 			pr_err("apple-dcp: T6041 S2R display unwind failed\n");
 		return ret;
 	}
@@ -21547,7 +21567,6 @@ void dcp_unregister(void)
 {
 	platform_driver_unregister(&apple_platform_driver);
 	dcp_panel_led_unregister();
-	t8152_typec_unregister();
 
 #ifdef CONFIG_HIBERNATION
 	unregister_pm_notifier(&dcp_hib_global_nb);

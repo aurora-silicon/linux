@@ -67,7 +67,7 @@ static void apple_clpc_gpu_cold_wake_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
 	kref_init(&gpu->ref);
 	spin_lock_init(&gpu->lock);
-	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	INIT_DELAYED_WORK_ONSTACK(&wake.work, apple_clpc_wake_complete);
 	init_completion(&wake.done);
 	gpu->wake = &wake.work;
 	apple_clpc_gpu_set_active(gpu, true);
@@ -75,6 +75,7 @@ static void apple_clpc_gpu_cold_wake_test(struct kunit *test)
 	/* Model provider withdrawal before its work storage is destroyed. */
 	gpu->wake = NULL;
 	cancel_delayed_work_sync(&wake.work);
+	destroy_delayed_work_on_stack(&wake.work);
 	apple_clpc_gpu_put(gpu);
 }
 
@@ -185,7 +186,7 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6041.gpu_demand);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.gpu_input);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.idle_on_time);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6040.idle_on_time);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6040.idle_on_time);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_khz, 2808000u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_mw, 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.low_power_khz, 0u);
@@ -453,7 +454,7 @@ static void apple_clpc_ane_wake_removal_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ane);
 	kref_init(&ane->ref);
 	spin_lock_init(&ane->lock);
-	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	INIT_DELAYED_WORK_ONSTACK(&wake.work, apple_clpc_wake_complete);
 	init_completion(&wake.done);
 	ane->wake = &wake.work;
 	kref_get(&ane->ref);
@@ -469,6 +470,7 @@ static void apple_clpc_ane_wake_removal_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
 	KUNIT_EXPECT_FALSE(test, completion_done(&wake.done));
 	apple_clpc_ane_put(ane);
+	destroy_delayed_work_on_stack(&wake.work);
 }
 
 static void apple_clpc_cpu_busy_floor_test(struct kunit *test)
@@ -688,10 +690,10 @@ static void apple_clpc_profile_choices_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 
-	/* A CPU ceiling works without an SMC. */
+	/* A CPU ceiling works without an SMC and still advertises performance. */
 	clpc->low_power_khz = 1960000;
 	KUNIT_ASSERT_EQ(test, apple_clpc_profile_probe(clpc, &choices), 0);
-	KUNIT_EXPECT_EQ(test, choices, low | balanced);
+	KUNIT_EXPECT_EQ(test, choices, low | balanced | high);
 
 	/* An SMC may support High Power with or without a CPU ceiling. */
 	clpc->high_power = true;
@@ -710,6 +712,7 @@ struct apple_clpc_work_probe {
 	struct apple_clpc clpc;
 	atomic_t work_runs;
 	atomic_t idle_runs;
+	atomic_t slow_runs;
 };
 
 static void apple_clpc_test_work_run(struct work_struct *work)
@@ -732,6 +735,16 @@ static void apple_clpc_test_idle_work_run(struct work_struct *work)
 	atomic_inc(&probe->idle_runs);
 }
 
+static void apple_clpc_test_slow_work_run(struct work_struct *work)
+{
+	struct apple_clpc *clpc =
+		container_of(to_delayed_work(work), struct apple_clpc, slow_work);
+	struct apple_clpc_work_probe *probe =
+		container_of(clpc, struct apple_clpc_work_probe, clpc);
+
+	atomic_inc(&probe->slow_runs);
+}
+
 static void apple_clpc_profile_ops_test(struct kunit *test)
 {
 	struct apple_clpc_work_probe *probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
@@ -748,6 +761,7 @@ static void apple_clpc_profile_ops_test(struct kunit *test)
 	mutex_init(&clpc->qos_lock);
 	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
 	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	INIT_DELAYED_WORK(&clpc->slow_work, apple_clpc_test_slow_work_run);
 	clpc->hw = &apple_clpc_hw_generic;
 	clpc->low_power_khz = 1960000;
 	clpc->has_pmc = false;
@@ -788,6 +802,11 @@ static void apple_clpc_profile_ops_test(struct kunit *test)
 	cancel_delayed_work_sync(&clpc->idle_work);
 	clpc->smc_np = NULL;
 	clpc->low_power_mw = 0;
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_get(&dev, &prof), 0);
+	KUNIT_EXPECT_EQ(test, prof, PLATFORM_PROFILE_PERFORMANCE);
+	KUNIT_EXPECT_FALSE(test, clpc->low_power);
 
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED), 0);
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_get(&dev, &prof), 0);
@@ -1963,7 +1982,7 @@ static void apple_clpc_t8140_idle_gpu_wake_test(struct kunit *test)
 	KUNIT_EXPECT_GT(test, gpu->wake_delay, 0ul);
 
 	/* Delayed wake fires both on cold active edge and repeated active submits. */
-	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	INIT_DELAYED_WORK_ONSTACK(&wake.work, apple_clpc_wake_complete);
 	init_completion(&wake.done);
 	gpu->wake = &wake.work;
 	apple_clpc_gpu_set_active(gpu, true);
@@ -1975,6 +1994,7 @@ static void apple_clpc_t8140_idle_gpu_wake_test(struct kunit *test)
 
 	gpu->wake = NULL;
 	cancel_delayed_work_sync(&wake.work);
+	destroy_delayed_work_on_stack(&wake.work);
 
 	/* Non-gpu_demand SoCs keep immediate (delay 0) cold publication wakes. */
 	clpc->hw = &apple_clpc_hw_t8132;
@@ -1986,96 +2006,64 @@ static void apple_clpc_t8140_idle_gpu_wake_test(struct kunit *test)
 	apple_clpc_gpu_put(gpu);
 }
 
-static void apple_clpc_t6031_policy_test(struct kunit *test)
+static void apple_clpc_t6031_low_power_test(struct kunit *test)
 {
+	/*
+	 * Operating points of the T6031 (t6031-base.dtsi): the lowest, those
+	 * around the limits below, and the highest.
+	 */
 	struct cpufreq_frequency_table e_table[] = {
-		{ .frequency = 744000 },
-		{ .frequency = 1584000 },
+		{ .frequency = 1020000 },
+		{ .frequency = 2484000 },
 		{ .frequency = 2568000 },
 		{ .frequency = CPUFREQ_TABLE_END },
 	};
 	struct cpufreq_frequency_table p_table[] = {
-		{ .frequency = 708000 },
-		{ .frequency = 2472000 },
-		{ .frequency = 2640000 },
-		{ .frequency = 2856000 },
+		{ .frequency = 1092000 },
+		{ .frequency = 2424000 },
+		{ .frequency = 2616000 },
+		{ .frequency = 2808000 },
+		{ .frequency = 2988000 },
 		{ .frequency = 4056000 },
 		{ .frequency = CPUFREQ_TABLE_END },
 	};
 	struct cpufreq_policy e_pol = {
 		.freq_table = e_table,
-		.cpuinfo = { .min_freq = 744000, .max_freq = 2568000 },
+		.cpuinfo = { .min_freq = 1020000, .max_freq = 2568000 },
 	};
 	struct cpufreq_policy p_pol = {
 		.freq_table = p_table,
-		.cpuinfo = { .min_freq = 708000, .max_freq = 4056000 },
+		.cpuinfo = { .min_freq = 1092000, .max_freq = 4056000 },
 	};
 	struct apple_clpc_work_probe *probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
 	struct apple_clpc *clpc;
 	struct device_node smc_np = {};
-	unsigned int rail, level;
 
 	KUNIT_ASSERT_NOT_NULL(test, probe);
 	clpc = &probe->clpc;
 
-	/* Standalone T6031 defaults: J514c (2616 MHz / 23 W) vs J516c (2808 MHz / 30 W). */
-	KUNIT_EXPECT_PTR_EQ(test,
-			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_generic,
-							true, true, false),
-			    &apple_clpc_hw_j514c);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_generic,
-							true, false, true),
-			    &apple_clpc_hw_t6031);
-	/* T6034 (J514m/J516m) shares apple,t6031-clpc and keeps generic defaults. */
-	KUNIT_EXPECT_PTR_EQ(test,
-			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_generic,
-							true, false, false),
-			    &apple_clpc_hw_generic);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_t6041,
-							false, true, false),
-			    &apple_clpc_hw_t6041);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.low_power_khz, 2616000u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.low_power_mw, 23000u);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_j514c.gpu_demand);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_j514c.gpu_input);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.sustain, 0u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.low_power_khz, 2808000u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.low_power_mw, 30000u);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6031.gpu_demand);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6031.gpu_input);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.sustain, 0u);
-	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
-		KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.ane[rail], 0);
-		KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.ane[rail], 0);
-		for (level = 0; level < APPLE_CLPC_LEVELS; level++) {
-			KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.map[rail][level], 0);
-			KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.map[rail][level], 0);
-		}
-	}
-
 	/*
-	 * M3 Max OPP roundup from nominal MHz inputs: E-cluster stays at
-	 * 2568 MHz on both boards; P-cluster rounds up to 2640 MHz on J514c
-	 * (2616 MHz nominal) and 2856 MHz on J516c (2808 MHz nominal).
+	 * Both limits, 2616 MHz (14-inch) and 2808 MHz (16-inch), are P-cluster
+	 * operating points, so the P-cluster stops there. They are above the
+	 * E-cluster's highest, 2568 MHz, so it is not limited.
 	 */
 	KUNIT_EXPECT_EQ(test,
-			apple_clpc_low_power_top_khz(&e_pol,
-						     apple_clpc_hw_j514c.low_power_khz),
+			apple_clpc_low_power_top_khz(&e_pol, 2616000),
 			2568000u);
 	KUNIT_EXPECT_EQ(test,
-			apple_clpc_low_power_top_khz(&p_pol,
-						     apple_clpc_hw_j514c.low_power_khz),
-			2640000u);
+			apple_clpc_low_power_top_khz(&p_pol, 2616000),
+			2616000u);
 	KUNIT_EXPECT_EQ(test,
-			apple_clpc_low_power_top_khz(&e_pol,
-						     apple_clpc_hw_t6031.low_power_khz),
+			apple_clpc_low_power_top_khz(&e_pol, 2808000),
 			2568000u);
 	KUNIT_EXPECT_EQ(test,
-			apple_clpc_low_power_top_khz(&p_pol,
-						     apple_clpc_hw_t6031.low_power_khz),
-			2856000u);
+			apple_clpc_low_power_top_khz(&p_pol, 2808000),
+			2808000u);
+
+	/* No Mac has this limit: it is made up to lie between two points and round up. */
+	KUNIT_EXPECT_EQ(test,
+			apple_clpc_low_power_top_khz(&p_pol, 2700000),
+			2808000u);
 
 	/* Standalone power-limited low-power queues 100 ms polling once an SMC exists. */
 	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
@@ -2084,9 +2072,10 @@ static void apple_clpc_t6031_policy_test(struct kunit *test)
 	mutex_init(&clpc->qos_lock);
 	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
 	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
-	clpc->hw = &apple_clpc_hw_t6031;
-	clpc->low_power_khz = clpc->hw->low_power_khz;
-	clpc->low_power_mw = clpc->hw->low_power_mw;
+	INIT_DELAYED_WORK(&clpc->slow_work, apple_clpc_test_slow_work_run);
+	clpc->hw = &apple_clpc_hw_generic;
+	clpc->low_power_khz = 2808000;
+	clpc->low_power_mw = 30000;
 	clpc->has_pmc = false;
 	clpc->low_power = true;
 	clpc->stopped = false;
@@ -2225,6 +2214,7 @@ static void apple_clpc_policy_lifecycle_test(struct kunit *test)
 	cpumask_copy(clpc->covered, cpu_possible_mask);
 	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
 	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	INIT_DELAYED_WORK(&clpc->slow_work, apple_clpc_test_slow_work_run);
 	cpumask_clear(clpc->clusters[0].cpus);
 	cpumask_set_cpu(0, clpc->clusters[0].cpus);
 	atomic_set(&clpc->policy_recreated, 0);
@@ -2310,6 +2300,7 @@ static void apple_clpc_resume_static_low_power_test(struct kunit *test)
 	mutex_init(&clpc->qos_lock);
 	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
 	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	INIT_DELAYED_WORK(&clpc->slow_work, apple_clpc_test_slow_work_run);
 	clpc->hw = &apple_clpc_hw_generic;
 	clpc->has_pmc = false;
 	clpc->low_power_khz = 1950000;
@@ -2351,6 +2342,932 @@ static void apple_clpc_resume_static_low_power_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+static void apple_clpc_smc_profile_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct device_node smc = {}, other = {};
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	clpc->dev = &dev;
+	clpc->smc_np = &smc;
+	clpc->profile = PLATFORM_PROFILE_BALANCED;
+	scoped_guard(mutex, &apple_clpc_clients_lock)
+		list_add_tail(&clpc->list, &apple_clpc_providers);
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc), -ENODEV);
+	scoped_guard(mutex, &apple_clpc_clients_lock)
+		clpc->profile_registered = true;
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(NULL), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&other), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc),
+			PLATFORM_PROFILE_BALANCED);
+	WRITE_ONCE(clpc->profile, PLATFORM_PROFILE_LOW_POWER);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc),
+			PLATFORM_PROFILE_LOW_POWER);
+	WRITE_ONCE(clpc->profile, PLATFORM_PROFILE_PERFORMANCE);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc),
+			PLATFORM_PROFILE_PERFORMANCE);
+	scoped_guard(mutex, &apple_clpc_clients_lock)
+		list_del_init(&clpc->list);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc), -ENODEV);
+}
+
+static void apple_clpc_gpu_profile_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	mutex_init(&clpc->sample_lock);
+	mutex_init(&clpc->qos_lock);
+	mutex_init(&clpc->idle_lock);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	INIT_DELAYED_WORK(&clpc->slow_work, apple_clpc_test_slow_work_run);
+	spin_lock_init(&gpu->lock);
+	gpu->profile = PLATFORM_PROFILE_BALANCED;
+	INIT_LIST_HEAD(&clpc->list);
+	clpc->dev = &dev;
+	clpc->hw = &apple_clpc_hw_generic;
+	clpc->gpu = gpu;
+	clpc->stopped = true;
+	clpc->profile = PLATFORM_PROFILE_BALANCED;
+	dev_set_drvdata(&dev, clpc);
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(NULL), PLATFORM_PROFILE_BALANCED);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_BALANCED);
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_LOW_POWER);
+
+	/* high_power is false so performance does not require a live SMC write here. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_PERFORMANCE);
+
+	/* Failed High Power SMC write must leave the mirrored profile unchanged. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED), 0);
+	clpc->high_power = true;
+	KUNIT_EXPECT_LT(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_BALANCED);
+	clpc->high_power = false;
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_PERFORMANCE);
+
+	/*
+	 * Unbind resets the mirrored profile back to balanced on the lingering handle.
+	 * apple_clpc_stop() frees clpc->covered via apple_clpc_free_clusters().
+	 */
+	apple_clpc_stop(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_BALANCED);
+}
+
+static bool apple_clpc_adapter_test_drop_buic;
+static bool apple_clpc_adapter_test_bad_pstr;
+static int apple_clpc_adapter_test_key_err;
+
+static int apple_clpc_test_adapter_key_info(struct apple_smc *smc, smc_key key,
+					    struct apple_smc_key_info *info)
+{
+	if (apple_clpc_adapter_test_key_err)
+		return apple_clpc_adapter_test_key_err;
+	memset(info, 0, sizeof(*info));
+	info->flags = APPLE_SMC_READABLE;
+	if (key == SMC_KEY(CHIS) || key == SMC_KEY(ACPW)) {
+		info->size = sizeof(u32);
+		info->type_code = _SMC_KEY("ui32");
+		return 0;
+	}
+	if (key == SMC_KEY(BUIC)) {
+		if (apple_clpc_adapter_test_drop_buic)
+			return -EIO;
+		info->size = sizeof(u8);
+		info->type_code = _SMC_KEY("ui8 ");
+		return 0;
+	}
+	if (key == SMC_KEY(PSTR)) {
+		info->size = sizeof(u32);
+		info->type_code = apple_clpc_adapter_test_bad_pstr ?
+				  _SMC_KEY("ui32") : _SMC_KEY("flt ");
+		return 0;
+	}
+	return -ENOENT;
+}
+
+static void apple_clpc_adapter_key_validation_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct device_node smc_np = {};
+	struct apple_smc *dummy_smc = (struct apple_smc *)0x1234;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	clpc->smc_np = &smc_np;
+	clpc->smc = dummy_smc;
+	apple_clpc_adapter_test_drop_buic = false;
+	apple_clpc_adapter_test_bad_pstr = false;
+	apple_clpc_adapter_test_key_err = 0;
+	kunit_activate_static_stub(test, apple_clpc_smc_key_info,
+				   apple_clpc_test_adapter_key_info);
+
+	/* Transient SMC errors must not permanently disable validation. */
+	apple_clpc_adapter_test_key_err = -EBUSY;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_keys_checked);
+	apple_clpc_adapter_test_key_err = -EAGAIN;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_keys_checked);
+	apple_clpc_adapter_test_key_err = -ETIMEDOUT;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_keys_checked);
+	apple_clpc_adapter_test_key_err = 0;
+
+	/* Laptop with CHIS, ACPW, BUIC, and flt PSTR enables adapter cap. */
+	KUNIT_EXPECT_TRUE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_keys_checked);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_keys_supported);
+
+	/* Desktop without BUIC (-EIO from SMC) disables adapter cap on first check. */
+	clpc->adapter_keys_checked = false;
+	clpc->adapter_keys_supported = false;
+	apple_clpc_adapter_test_drop_buic = true;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_keys_checked);
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_keys_supported);
+
+	/* Non-flt PSTR is rejected and latched. */
+	clpc->adapter_keys_checked = false;
+	clpc->adapter_keys_supported = false;
+	apple_clpc_adapter_test_drop_buic = false;
+	apple_clpc_adapter_test_bad_pstr = true;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_adapter_keys(clpc));
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_keys_checked);
+	apple_clpc_adapter_test_bad_pstr = false;
+}
+
+static void apple_clpc_adapter_cap_policy_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
+	struct device_node smc_np = {};
+	struct apple_clpc_policy_snap snap[APPLE_CLPC_MAX_CLUSTERS] = {};
+	unsigned int target_140, target_70, floor_140, delta_140, khz = 0;
+	int step, pick;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	clpc->gpu = gpu;
+	clpc->smc_np = &smc_np;
+	clpc->low_power_khz = 2800000;
+	clpc->low_power_mw = 15000;
+	clpc->gpu_power_cap = true;
+	clpc->has_pmc = true;
+	clpc->nr_clusters = 2;
+
+	/* Target math and bounds: 92% of ACPW, invalid/out-of-range -> 0. */
+	target_140 = apple_clpc_adapter_target_mw(140000);
+	target_70 = apple_clpc_adapter_target_mw(70000);
+	KUNIT_EXPECT_EQ(test, target_140, 128800u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_target_mw(100000), 92000u);
+	KUNIT_EXPECT_EQ(test, target_70, 64400u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_target_mw(0), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_target_mw(1000), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_target_mw(1000000), 0u);
+
+	/* SoC hysteresis: engage <= 25%, stay active 26..29%, release >= 30% or AC off. */
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_should_cap(false, true, 26, 140000));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_should_cap(false, true, 25, 140000));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_should_cap(true, true, 29, 140000));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_should_cap(true, true, 30, 140000));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_should_cap(true, false, 20, 140000));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_should_cap(true, true, 20, 0));
+
+	/* Deadband: > target steps down, < 90% steps up, [90%..100%] holds. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_step_dir(135000, target_140), -1);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_step_dir(125000, target_140), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_step_dir(110000, target_140), 1);
+
+	/* Light GPU load (<= floor) leaves GPU uncapped and spills straight to CPUs. */
+	clpc->adapter_cap_active = true;
+	clpc->adapter_target_mw = target_140;
+	floor_140 = apple_clpc_adapter_gpu_floor_mw(target_140);
+	delta_140 = apple_clpc_adapter_gpu_delta_mw(target_140);
+	gpu->active = true;
+	gpu->power_mw = 3000;
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_gpu_down(clpc, -1), -1);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_gpu_cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 0u);
+
+	/* GPU-first shedding seeded from live gpu->power_mw (80 W). */
+	gpu->power_mw = 80000;
+
+	step = apple_clpc_adapter_gpu_down(clpc, -1);
+	KUNIT_EXPECT_EQ(test, step, 0);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_gpu_cap_mw, 80000u - delta_140);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 80000u - delta_140);
+	KUNIT_EXPECT_GT(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 0u);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_limited(clpc));
+
+	/* Walk GPU cap down to floor; next step spills over to busy CPU cluster only. */
+	while (clpc->adapter_gpu_cap_mw > floor_140)
+		KUNIT_EXPECT_EQ(test, apple_clpc_adapter_gpu_down(clpc, -1), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_gpu_down(clpc, -1), -1);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL),
+			(unsigned int)APPLE_CLPC_GPU_CAP_MAX_LEVEL);
+
+	/* Cluster 0 idle, Cluster 1 busy -> only Cluster 1 steps down. */
+	snap[0] = (struct apple_clpc_policy_snap){
+		.valid = true, .min_freq = 1000000, .max_freq = 4000000,
+		.adapter_down_khz = 3600000, .adapter_up_khz = 4000000,
+	};
+	snap[1] = (struct apple_clpc_policy_snap){
+		.valid = true, .min_freq = 1000000, .max_freq = 4200000,
+		.adapter_down_khz = 3800000, .adapter_up_khz = 4200000,
+	};
+	clpc->clusters[0].busy = 10;
+	clpc->clusters[1].busy = 90;
+	pick = apple_clpc_pick_adapter_step_snap(clpc, snap, -1, &khz);
+	KUNIT_EXPECT_EQ(test, pick, 1);
+	KUNIT_EXPECT_EQ(test, khz, 3800000u);
+	clpc->clusters[1].adapter_khz = khz;
+
+	/* Recovery: CPU cluster steps back up first, then GPU steps up to clear. */
+	pick = apple_clpc_pick_adapter_step_snap(clpc, snap, 1, &khz);
+	KUNIT_EXPECT_EQ(test, pick, 1);
+	KUNIT_EXPECT_EQ(test, khz, 0u);
+	clpc->clusters[1].adapter_khz = khz;
+	KUNIT_EXPECT_EQ(test, apple_clpc_pick_adapter_step_snap(clpc, snap, 1, &khz), -1);
+
+	while (clpc->adapter_gpu_cap_mw)
+		apple_clpc_adapter_gpu_up(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 0u);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_limited(clpc));
+
+	/* Adapter wattage swap (140 W -> 70 W) clamps existing GPU cap immediately. */
+	clpc->adapter_gpu_cap_mw = 100000;
+	clpc->adapter_target_mw = target_70;
+	KUNIT_EXPECT_EQ(test, apple_clpc_adapter_gpu_down(clpc, 0), 0);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_gpu_cap_mw, target_70);
+
+	/* Coexistence with low-power cap: stricter wins, leaving low-power keeps adapter. */
+	clpc->low_power = true;
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 15000u);
+	clpc->low_power = false;
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), target_70);
+
+	/* Clear releases everything cleanly. */
+	apple_clpc_adapter_clear(clpc);
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 0u);
+}
+
+struct apple_clpc_adapter_stub_state {
+	int state_ret;
+	bool soc_valid_on_err;
+	bool ac_online;
+	u8 soc;
+	unsigned int acpw_mw;
+	int pstr_mw;
+};
+
+static struct apple_clpc_adapter_stub_state apple_clpc_adapter_stub;
+
+static int apple_clpc_test_read_adapter_state(struct apple_clpc *clpc,
+					      bool *ac_online, u8 *soc,
+					      unsigned int *acpw_mw)
+{
+	if (apple_clpc_adapter_stub.state_ret) {
+		if (apple_clpc_adapter_stub.soc_valid_on_err)
+			*soc = apple_clpc_adapter_stub.soc;
+		return apple_clpc_adapter_stub.state_ret;
+	}
+	*ac_online = apple_clpc_adapter_stub.ac_online;
+	*soc = apple_clpc_adapter_stub.soc;
+	*acpw_mw = apple_clpc_adapter_stub.acpw_mw;
+	return 0;
+}
+
+static int apple_clpc_test_read_pstr_mw(struct apple_clpc *clpc)
+{
+	return apple_clpc_adapter_stub.pstr_mw;
+}
+
+static void apple_clpc_adapter_profile_limit_test(struct kunit *test)
+{
+	struct apple_clpc_work_probe *probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
+	struct device_node smc_np = {};
+	struct device dev = {};
+	struct apple_clpc *clpc;
+	unsigned long now;
+
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	clpc = &probe->clpc;
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->clusters[0].cpus, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	mutex_init(&clpc->sample_lock);
+	mutex_init(&clpc->qos_lock);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	INIT_DELAYED_WORK(&clpc->slow_work, apple_clpc_test_slow_work_run);
+	clpc->hw = &apple_clpc_hw_generic;
+	clpc->smc_np = &smc_np;
+	clpc->gpu = gpu;
+	clpc->adapter_keys_checked = true;
+	clpc->adapter_keys_supported = true;
+	clpc->nr_clusters = 1;
+	gpu->active = true;
+	gpu->power_mw = 80000;
+	dev_set_drvdata(&dev, clpc);
+
+	kunit_activate_static_stub(test, apple_clpc_read_adapter_state,
+				   apple_clpc_test_read_adapter_state);
+	kunit_activate_static_stub(test, apple_clpc_read_pstr_mw,
+				   apple_clpc_test_read_pstr_mw);
+
+	/* Healthy battery stays idle and backs off polling to IDLE_MS (30 s). */
+	apple_clpc_adapter_stub = (struct apple_clpc_adapter_stub_state){
+		.ac_online = true, .soc = 80, .acpw_mw = 0, .pstr_mw = 150000,
+	};
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	now = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)80);
+	KUNIT_EXPECT_GE(test, (long)(clpc->adapter_next - now),
+			(long)msecs_to_jiffies(APPLE_CLPC_ADAPTER_IDLE_MS - 100));
+
+	/* Low battery + overload engages cap immediately at 1 s cadence. */
+	apple_clpc_adapter_stub = (struct apple_clpc_adapter_stub_state){
+		.ac_online = true, .soc = 25, .acpw_mw = 140000, .pstr_mw = 145000,
+	};
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_GT(test, clpc->adapter_gpu_cap_mw, 0u);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_limited(clpc));
+
+	/* Offline cluster drops its adapter ceiling instead of staying stuck limited. */
+	clpc->clusters[0].adapter_khz = 3000000;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies + HZ;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].adapter_khz, 0u);
+
+	/* Fast release: load drops below 50% of target -> clears caps in 1 tick. */
+	apple_clpc_adapter_stub.pstr_mw = 40000;
+	clpc->clusters[0].adapter_khz = 3000000;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_gpu_cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].adapter_khz, 0u);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_limited(clpc));
+
+	/* Transient read errors / PD blip hold cap for 2 ticks, clear on 3rd. */
+	apple_clpc_adapter_stub.pstr_mw = 145000;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_adapter_limited(clpc));
+
+	apple_clpc_adapter_stub.state_ret = -ENODATA;
+	apple_clpc_adapter_stub.soc_valid_on_err = false;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_errors, (u8)1);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)25);
+
+	/* Valid BUIC with out-of-range ACPW (-ENODATA) still refreshes adapter_soc. */
+	apple_clpc_adapter_stub.soc_valid_on_err = true;
+	apple_clpc_adapter_stub.soc = 26;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_TRUE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_errors, (u8)2);
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)26);
+
+	apple_clpc_adapter_stub.soc = 30;
+	clpc->power_next = jiffies;
+	clpc->adapter_next = jiffies;
+	now = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_FALSE(test, clpc->adapter_cap_active);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_adapter_limited(clpc));
+	KUNIT_EXPECT_EQ(test, clpc->adapter_soc, (u8)30);
+	KUNIT_EXPECT_GE(test, (long)(clpc->adapter_next - now),
+			(long)msecs_to_jiffies(APPLE_CLPC_ADAPTER_IDLE_MS - 100));
+
+	/* Standalone CLPC (!has_pmc) queues deferrable idle_work when supported
+	 * and leaves gpu->wake unset and apple_clpc_gpu_has_demand() false.
+	 */
+	clpc->has_pmc = false;
+	apple_clpc_gpu_wake_init(clpc);
+	KUNIT_EXPECT_NULL(test, clpc->gpu->wake);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_has_demand(NULL));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_has_demand(clpc->gpu));
+	clpc->gpu->has_demand = true;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_has_demand(clpc->gpu));
+	clpc->gpu->has_demand = false;
+	apple_clpc_queue(clpc, true);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	cancel_delayed_work_sync(&clpc->idle_work);
+
+	/* Standalone CLPC stops polling once desktop opt-out is latched. */
+	clpc->adapter_keys_supported = false;
+	apple_clpc_queue(clpc, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+
+	/* Standalone CLPC resume with a held adapter ceiling schedules a refresh pass. */
+	clpc->adapter_keys_supported = true;
+	clpc->clusters[0].adapter_khz = 3000000;
+	clpc->stopped = true;
+	KUNIT_EXPECT_EQ(test, apple_clpc_resume(&dev), 0);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].adapter_khz, 0u);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 1);
+
+	WRITE_ONCE(clpc->stopped, true);
+	cancel_delayed_work_sync(&clpc->work);
+	cancel_delayed_work_sync(&clpc->idle_work);
+	free_cpumask_var(clpc->clusters[0].cpus);
+	free_cpumask_var(clpc->covered);
+}
+
+static void apple_clpc_ecluster_map_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_hw *zero_fabric_hw = kunit_kzalloc(test, sizeof(*zero_fabric_hw),
+							     GFP_KERNEL);
+	struct apple_clpc_cluster *cl = kunit_kzalloc(test, sizeof(*cl), GFP_KERNEL);
+	unsigned int q;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, zero_fabric_hw);
+	KUNIT_ASSERT_NOT_NULL(test, cl);
+	clpc->hw = &apple_clpc_hw_t6041;
+	clpc->max_capacity_dmips = 1024;
+	cl->capacity_dmips = 668;
+
+	/* T6041 true E-cluster keeps the 3-sample sustain streak even at 80%. */
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	/* On the 3rd busy sample, E-cluster uses gentler DCS {1,2,3,3} / SOC {0,0,1,1}. */
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 20);
+	KUNIT_EXPECT_EQ(test, cl->streak, 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
+
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
+
+	/* Opted-in SoCs with a 0 fabric map are never raised above hw->map. */
+	*zero_fabric_hw = apple_clpc_hw_t6041;
+	for (q = 0; q < APPLE_CLPC_LEVELS; q++)
+		zero_fabric_hw->map[APPLE_CLPC_SOC][q] = 0;
+	clpc->hw = zero_fabric_hw;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	/* Sibling opted-in SoCs (T8132, T6040, T8142) keep E-cluster clamping. */
+	clpc->hw = &apple_clpc_hw_t6040;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
+
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 754;
+	clpc->hw = &apple_clpc_hw_t8132;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
+
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 671;
+	clpc->hw = &apple_clpc_hw_t8142;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
+
+	/* P-cluster stays completely untouched: 1-sample lift and full DCS 5 / SOC 3. */
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 1024;
+	clpc->hw = &apple_clpc_hw_t6041;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 3u);
+
+	/* Missing or symmetric capacity stays on the full table. */
+	memset(cl, 0, sizeof(*cl));
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 3u);
+
+	/*
+	 * T8140 (2P+4E, map DCS {1,2,3,4} / SOC {0,0,0,0}, pmp_backoff=true)
+	 * is opted out so its 4-core E-cluster (712 vs 1024) still reaches
+	 * DCS 4 at top frequency while keeping the 3-sample sustain streak in
+	 * the lower half and leaving fabric at 0.
+	 */
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 712;
+	clpc->hw = &apple_clpc_hw_t8140;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	cl->streak = 0;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, cl->streak, 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, cl->streak, 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	/*
+	 * T6050 M-cluster (794 vs 1024) is opted out of the E-cluster map:
+	 * it lifts on the 1st busy sample, uses the full P/M table, and
+	 * honors apple,cpu-busy-floor (e.g. J775c DCS 6 / SOC 3).
+	 */
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 794;
+	clpc->hw = &apple_clpc_hw_t6050;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 2u);
+
+	clpc->cpu_top_set = true;
+	clpc->cpu_top[APPLE_CLPC_DCS] = 6;
+	clpc->cpu_top[APPLE_CLPC_SOC] = 3;
+	cl->streak = 0;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 3u);
+	clpc->cpu_top_set = false;
+
+	/* T8152 (800 vs 1024) is opted out and stays on the full table. */
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 800;
+	clpc->hw = &apple_clpc_hw_t8152;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 7u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 4u);
+}
+
+static void apple_clpc_gpu_noop_wake_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
+	struct apple_clpc_hw hw = apple_clpc_hw_t6041;
+	struct apple_clpc_ane ane = {};
+	struct apple_clpc_wake_test wake;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	kref_init(&gpu->ref);
+	spin_lock_init(&gpu->lock);
+	spin_lock_init(&ane.lock);
+	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	init_completion(&wake.done);
+
+	hw.gpu_busy[APPLE_CLPC_DCS][0] = 0;
+	hw.gpu_busy[APPLE_CLPC_DCS][1] = 2;
+	hw.gpu_busy[APPLE_CLPC_DCS][2] = 4;
+	hw.gpu_busy[APPLE_CLPC_DCS][3] = 5;
+	hw.gpu_busy[APPLE_CLPC_SOC][3] = 3;
+	hw.gpu_busy_mid = 160;
+	hw.gpu_busy_high = 500;
+	hw.gpu_busy_top = 800;
+
+	clpc->has_pmc = true;
+	clpc->hw = &hw;
+	clpc->gpu = gpu;
+	clpc->ane = &ane;
+	apple_clpc_gpu_wake_init(clpc);
+	gpu->wake = &wake.work;
+
+	/* Cold boot (!busy_valid) still wakes immediately. */
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Light paced submit (busy < mid, level == 0, ANE idle) skips no-op wake. */
+	apple_clpc_gpu_set_busy(gpu, 20);
+	gpu->level = 0;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
+	KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&wake.done,
+							  msecs_to_jiffies(20)), 0ul);
+
+	/* Crossing busy >= mid while already active wakes the sampler at once. */
+	apple_clpc_gpu_set_busy(gpu, 200);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Clearing busy_valid while already active after a skipped wake also wakes. */
+	apple_clpc_gpu_set_busy(gpu, 20);
+	gpu->level = 0;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
+	apple_clpc_gpu_clear_busy(gpu);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Non-zero hysteresis level still wakes on cold active edge. */
+	apple_clpc_gpu_set_busy(gpu, 20);
+	gpu->level = 1;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Active ANE overlap still wakes on cold active edge. */
+	gpu->level = 0;
+	apple_clpc_gpu_set_active(gpu, false);
+	apple_clpc_ane_set_active(&ane, true);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+	apple_clpc_ane_set_active(&ane, false);
+
+	/* Non-zero level-0 ladder (e.g. DCS 1) never skips cold active wake. */
+	hw.gpu_busy[APPLE_CLPC_DCS][0] = 1;
+	apple_clpc_gpu_wake_init(clpc);
+	gpu->wake = &wake.work;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Without a DT ladder, cold active wake is never skipped. */
+	clpc->hw = &apple_clpc_hw_t6041;
+	apple_clpc_gpu_wake_init(clpc);
+	gpu->wake = &wake.work;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+
+	gpu->wake = NULL;
+	cancel_delayed_work_sync(&wake.work);
+	apple_clpc_gpu_put(gpu);
+}
+
+static void apple_clpc_slow_delay_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct device_node smc_np = {};
+	unsigned long now = jiffies;
+	unsigned long power_max = max(msecs_to_jiffies(APPLE_CLPC_POWER_MS), 1UL);
+	unsigned long adapter_max =
+		max(msecs_to_jiffies(APPLE_CLPC_ADAPTER_STEP_MS), 1UL);
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	clpc->nr_clusters = 2;
+
+	/* No active slow limiter -> 0 (no timed idle wakeup). */
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), 0UL);
+
+	/* Board ceiling held -> wakes at power_next, clamped to [1, POWER_MS]. */
+	clpc->has_all_core = true;
+	clpc->clusters[0].max_khz = 3000000;
+	clpc->power_next = now + max(power_max / 2, 1UL);
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now),
+			max(power_max / 2, 1UL));
+	clpc->power_next = now;
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), 1UL);
+	clpc->power_next = now + power_max + HZ;
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), power_max);
+	clpc->clusters[0].max_khz = 0;
+	clpc->has_all_core = false;
+
+	/* Adapter-limited only (GPU cap or CPU adapter_khz) -> max(power_next, adapter_next). */
+	clpc->adapter_gpu_cap_mw = 60000;
+	clpc->power_next = now + power_max;
+	clpc->adapter_next = now + adapter_max;
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), adapter_max);
+	clpc->adapter_gpu_cap_mw = 0;
+	clpc->clusters[0].adapter_khz = 3000000;
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), adapter_max);
+	clpc->power_next = now + adapter_max;
+	clpc->adapter_next = now + power_max;
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), adapter_max);
+	clpc->power_next = now;
+	clpc->adapter_next = now;
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), 1UL);
+	clpc->adapter_next = now + adapter_max + 5 * HZ;
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), adapter_max);
+	clpc->clusters[0].adapter_khz = 0;
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), 0UL);
+	clpc->adapter_gpu_cap_mw = 60000;
+
+	/* Low-power package target (100 ms) takes precedence over 1000 ms adapter cap. */
+	clpc->low_power_khz = 2808000;
+	clpc->low_power_mw = 30000;
+	clpc->smc_np = &smc_np;
+	clpc->low_power = true;
+	clpc->power_next = now + power_max;
+	clpc->adapter_next = now + adapter_max;
+	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), power_max);
+}
+
+static void apple_clpc_slow_idle_queue_test(struct kunit *test)
+{
+	struct apple_clpc_work_probe *probe =
+		kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	struct apple_clpc_hw hw_defer = apple_clpc_hw_t6041;
+	struct apple_clpc *clpc;
+	unsigned long power_delay = max(msecs_to_jiffies(APPLE_CLPC_POWER_MS), 1UL);
+	unsigned long adapter_delay =
+		max(msecs_to_jiffies(APPLE_CLPC_ADAPTER_STEP_MS), 1UL);
+	unsigned int cpu, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+	clpc = &probe->clpc;
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	mutex_init(&clpc->sample_lock);
+	mutex_init(&clpc->qos_lock);
+	mutex_init(&clpc->idle_lock);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	INIT_DELAYED_WORK(&clpc->slow_work, apple_clpc_test_slow_work_run);
+	clpc->hw = &apple_clpc_hw_t6041;
+	clpc->has_pmc = true;
+	clpc->stopped = false;
+
+	clpc->idle_timers = alloc_percpu(struct apple_clpc_idle_timer);
+	KUNIT_ASSERT_NOT_NULL(test, clpc->idle_timers);
+	for_each_possible_cpu(cpu) {
+		struct apple_clpc_idle_timer *t =
+			per_cpu_ptr(clpc->idle_timers, cpu);
+
+		t->clpc = clpc;
+		timer_setup(&t->timer, apple_clpc_idle_timer_fn,
+			    TIMER_DEFERRABLE | TIMER_PINNED);
+	}
+	cpumask_clear(&clpc->idle_online_cpus);
+
+	if (!tick_nohz_full_enabled()) {
+		/* Settled idle: zero periodic work, idle timers armed. */
+		apple_clpc_queue_ex(clpc, true, 0);
+		KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed),
+				APPLE_CLPC_IDLE_ARMED);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->idle_work));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->slow_work));
+
+		/*
+		 * Adapter/power/board slow limiter on idle PMC path: arm idle
+		 * timers AND schedule slow_work, never spinning fast work at 4 ms.
+		 */
+		apple_clpc_queue_ex(clpc, true, adapter_delay);
+		KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed),
+				APPLE_CLPC_IDLE_ARMED);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->idle_work));
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->slow_work));
+		flush_delayed_work(&clpc->slow_work);
+		KUNIT_EXPECT_EQ(test, atomic_read(&probe->slow_runs), 1);
+		KUNIT_EXPECT_EQ(test, atomic_read(&probe->work_runs), 0);
+
+		/*
+		 * Contrasting async poke race: a GPU/ANE wake already pending on
+		 * clpc->work must be preserved while slow_work is cancelled so
+		 * burst wake latency never regresses.
+		 */
+		apple_clpc_queue_ex(clpc, true, power_delay);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->slow_work));
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 &clpc->work, HZ);
+		apple_clpc_queue_ex(clpc, true, power_delay);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->work));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->slow_work));
+		cancel_delayed_work_sync(&clpc->work);
+
+		/*
+		 * Contrasting 0 -> 1 -> 0 busy/idle oscillation under slow cap:
+		 * busy cancels slow_work and runs fast work; returning to idle
+		 * cancels fast work and re-arms idle_timers + slow_work.
+		 */
+		for (i = 0; i < 16; i++) {
+			apple_clpc_queue_ex(clpc, false, 0);
+			KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->work));
+			KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->slow_work));
+			KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed),
+					APPLE_CLPC_IDLE_OFF);
+			cancel_delayed_work_sync(&clpc->work);
+
+			apple_clpc_queue_ex(clpc, true,
+					    (i & 1) ? adapter_delay : power_delay);
+			KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+			KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->slow_work));
+			KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed),
+					APPLE_CLPC_IDLE_ARMED);
+		}
+	}
+
+	/*
+	 * Halt must drain slow_work alongside work, idle_work, and idle_timers.
+	 * Use has_pmc=false around halt here because no real PMC device exists.
+	 */
+	clpc->has_pmc = false;
+	apple_clpc_halt(clpc);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->slow_work));
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed), APPLE_CLPC_IDLE_OFF);
+
+	free_percpu(clpc->idle_timers);
+	clpc->idle_timers = NULL;
+
+	/*
+	 * !idle_on_time SoCs (M1/M2/M3) without idle_timers queue deferrable
+	 * idle_work + non-deferrable slow_work instead of 4 ms fast work.
+	 */
+	hw_defer.idle_on_time = false;
+	clpc->hw = &hw_defer;
+	clpc->has_pmc = true;
+	WRITE_ONCE(clpc->stopped, false);
+	apple_clpc_queue_ex(clpc, true, power_delay);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->idle_work));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->slow_work));
+
+	apple_clpc_queue_ex(clpc, false, 0);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->slow_work));
+
+	WRITE_ONCE(clpc->stopped, true);
+	cancel_delayed_work_sync(&clpc->work);
+	cancel_delayed_work_sync(&clpc->idle_work);
+	cancel_delayed_work_sync(&clpc->slow_work);
+	free_cpumask_var(clpc->covered);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -2367,10 +3284,19 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_energy_power_test),
 	KUNIT_CASE(apple_clpc_profile_reset_test),
 	KUNIT_CASE(apple_clpc_t8140_idle_gpu_wake_test),
-	KUNIT_CASE(apple_clpc_t6031_policy_test),
+	KUNIT_CASE(apple_clpc_t6031_low_power_test),
 	KUNIT_CASE(apple_clpc_policy_lifecycle_test),
 	KUNIT_CASE(apple_clpc_float_to_mw_test),
 	KUNIT_CASE(apple_clpc_resume_static_low_power_test),
+	KUNIT_CASE(apple_clpc_smc_profile_test),
+	KUNIT_CASE(apple_clpc_gpu_profile_test),
+	KUNIT_CASE(apple_clpc_adapter_key_validation_test),
+	KUNIT_CASE(apple_clpc_adapter_cap_policy_test),
+	KUNIT_CASE(apple_clpc_adapter_profile_limit_test),
+	KUNIT_CASE(apple_clpc_ecluster_map_test),
+	KUNIT_CASE(apple_clpc_gpu_noop_wake_test),
+	KUNIT_CASE(apple_clpc_slow_delay_test),
+	KUNIT_CASE(apple_clpc_slow_idle_queue_test),
 	{}
 };
 

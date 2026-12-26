@@ -314,6 +314,8 @@
 		label = "die1_dptx_phy";
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
+		/* The HDMI port's display engine keeps driving this PHY through s2idle. */
+		apple,sleep-wakeup-path;
 	};
 };
 
@@ -659,4 +661,9 @@
 			apple,boot-dma-devices = <&display>;
 		};
 	};
+};
+
+/* Bandwidth agents are numbered across both dies: dcpext4 is agent 8 (ADT bwr-agent) */
+&dcpext0_die1 {
+	apple,bw-scratch = <&dcpext0_pmc_die1 0 5 0x40000>;
 };

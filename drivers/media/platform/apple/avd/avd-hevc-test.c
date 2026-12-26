@@ -109,6 +109,14 @@ static void avd_hevc_sps_fmt_init_test(struct kunit *test)
 	sps.bit_depth_luma_minus8 = 2;
 	sps.bit_depth_chroma_minus8 = 0;
 	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
+
+	/* No picture size yet is a value to store, not one to decode with. */
+	sps.bit_depth_luma_minus8 = 0;
+	sps.pic_width_in_luma_samples = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
+	sps.pic_height_in_luma_samples = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), 0);
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_sps_geometry(&sps), -EINVAL);
 }
 
 struct avd_hevc_tiles_case {
@@ -222,6 +230,55 @@ static void avd_hevc_no_tiles_test(struct kunit *test)
 			0);
 }
 
+struct avd_hevc_tile_scratch_case {
+	const char *desc;
+	u16 width;
+	u16 cols;
+	u16 tile_height;
+	u8 bit_depth;
+	/* highest sw_left offset seen to fault, 0 if none was */
+	u32 fault;
+	struct avd_hevc_tile_scratch size;
+};
+
+/*
+ * Tile columns only, 32x32 CTBs. The faults are the DART faults of a T8152 that
+ * decoded these 10-bit pictures with sw_left at its 8-bit size. The mapping of
+ * that size ends at 0xc000, 0x10000 and 0x20000.
+ */
+static const struct avd_hevc_tile_scratch_case avd_hevc_tile_scratch_cases[] = {
+	{ "8-bit 1280x720", 1280, 2, 736, 8, 0,
+	  { 6768, 1656, 3008, 39744 } },
+	{ "8-bit 1920x1080", 1920, 3, 1088, 8, 0,
+	  { 9936, 2448, 4576, 58752 } },
+	{ "8-bit 3840x2160", 3840, 5, 2176, 8, 0,
+	  { 19728, 4896, 9152, 117504 } },
+	{ "10-bit 1280x720", 1280, 2, 736, 10, 0xc000,
+	  { 8460, 1656, 3728, 49680 } },
+	{ "10-bit 1920x1080", 1920, 3, 1088, 10, 0x11a00,
+	  { 12420, 2448, 5656, 73440 } },
+	{ "10-bit 3840x2160", 3840, 5, 2176, 10, 0x22880,
+	  { 24660, 4896, 11312, 146880 } },
+};
+
+KUNIT_ARRAY_PARAM_DESC(avd_hevc_tile_scratch, avd_hevc_tile_scratch_cases,
+		       desc);
+
+static void avd_hevc_tile_scratch_test(struct kunit *test)
+{
+	const struct avd_hevc_tile_scratch_case *c = test->param_value;
+	struct avd_hevc_tile_scratch size;
+
+	avd_hevc_tile_scratch_sizes(c->width, c->cols, c->tile_height,
+				    c->bit_depth, &size);
+
+	KUNIT_EXPECT_GT(test, size.sw_left, (size_t)c->fault);
+	KUNIT_EXPECT_EQ(test, size.lf_left, c->size.lf_left);
+	KUNIT_EXPECT_EQ(test, size.lf_left_info, c->size.lf_left_info);
+	KUNIT_EXPECT_EQ(test, size.az_above, c->size.az_above);
+	KUNIT_EXPECT_EQ(test, size.sw_left, c->size.sw_left);
+}
+
 struct avd_hevc_slices_case {
 	const char *desc;
 	bool tiles;
@@ -256,6 +313,10 @@ static const struct avd_hevc_slices_case avd_hevc_slices_cases[] = {
 	  .payload = 99, .ret = -EINVAL },
 	{ "slice header longer than the slice", .type = V4L2_HEVC_SLICE_TYPE_I,
 	  .bytes = 10, .data_offset = 11, .payload = 100, .ret = -EINVAL },
+	{ "slice with one byte of data", .type = V4L2_HEVC_SLICE_TYPE_I,
+	  .bytes = 11, .data_offset = 10, .payload = 11 },
+	{ "slice header as long as the slice", .type = V4L2_HEVC_SLICE_TYPE_I,
+	  .bytes = 10, .data_offset = 10, .payload = 100, .ret = -EINVAL },
 	{ "payload beyond the 31-bit range", .type = V4L2_HEVC_SLICE_TYPE_I,
 	  .bytes = 100, .payload = U32_MAX, .ret = -EINVAL },
 	{ "P slice, collocated picture in the list",
@@ -280,6 +341,14 @@ static const struct avd_hevc_slices_case avd_hevc_slices_cases[] = {
 	  .type = V4L2_HEVC_SLICE_TYPE_I, .bytes = 100, .data_offset = 10,
 	  .num_entry_points = 1, .entry_point = 40,
 	  .available_entry_points = 1, .payload = 100 },
+	{ "two tiles, the first one empty", .tiles = true,
+	  .type = V4L2_HEVC_SLICE_TYPE_I, .bytes = 100, .data_offset = 10,
+	  .num_entry_points = 1, .entry_point = 0,
+	  .available_entry_points = 1, .payload = 100, .ret = -EINVAL },
+	{ "two tiles, the last one empty", .tiles = true,
+	  .type = V4L2_HEVC_SLICE_TYPE_I, .bytes = 100, .data_offset = 10,
+	  .num_entry_points = 1, .entry_point = 90,
+	  .available_entry_points = 1, .payload = 100, .ret = -EINVAL },
 	{ "two tiles, entry point past the payload", .tiles = true,
 	  .type = V4L2_HEVC_SLICE_TYPE_I, .bytes = 100, .data_offset = 10,
 	  .num_entry_points = 1, .entry_point = 91,
@@ -334,6 +403,61 @@ static void avd_hevc_slices_test(struct kunit *test)
 					      c->available_entry_points,
 					      c->payload),
 			c->ret);
+}
+
+struct avd_hevc_weights_case {
+	const char *desc;
+	u8 type;
+	u64 pps_flags;
+	u8 luma;
+	s8 delta_chroma;
+	int ret;
+};
+
+static const struct avd_hevc_weights_case avd_hevc_weights_cases[] = {
+	{ "P slice, largest denominators", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 7, 0, 0 },
+	{ "P slice, chroma denominator below luma", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 7, -7, 0 },
+	{ "P slice, luma denominator past 7", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 8, -8, -EINVAL },
+	{ "P slice, luma shift past 31", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 255, 1, -EINVAL },
+	{ "P slice, chroma denominator past 7", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 7, 1, -EINVAL },
+	{ "B slice, negative chroma denominator", V4L2_HEVC_SLICE_TYPE_B,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED, 0, -1, -EINVAL },
+	{ "P slice without weighted prediction", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED, 255, 0, 0 },
+	{ "I slice", V4L2_HEVC_SLICE_TYPE_I,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 255, 0, 0 },
+};
+
+KUNIT_ARRAY_PARAM_DESC(avd_hevc_weights, avd_hevc_weights_cases, desc);
+
+/* The V4L2 core does not check the weight denominators of a slice. */
+static void avd_hevc_weights_test(struct kunit *test)
+{
+	const struct avd_hevc_weights_case *c = test->param_value;
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	struct v4l2_ctrl_hevc_pps pps = { .flags = c->pps_flags };
+	struct v4l2_ctrl_hevc_sps sps;
+	u32 ep = 0;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kzalloc(test, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	avd_hevc_test_sps(&sps);
+	sl->slice_type = c->type;
+	sl->bit_size = 100 * 8;
+	sl->pred_weight_table.luma_log2_weight_denom = c->luma;
+	sl->pred_weight_table.delta_chroma_log2_weight_denom = c->delta_chroma;
+
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), c->ret);
 }
 
 /* A slice only fits after the ones before it. */
@@ -632,7 +756,10 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_tiles_test, avd_hevc_tiles_gen_params),
 	KUNIT_CASE(avd_hevc_tiles_array_test),
 	KUNIT_CASE(avd_hevc_no_tiles_test),
+	KUNIT_CASE_PARAM(avd_hevc_tile_scratch_test,
+			 avd_hevc_tile_scratch_gen_params),
 	KUNIT_CASE_PARAM(avd_hevc_slices_test, avd_hevc_slices_gen_params),
+	KUNIT_CASE_PARAM(avd_hevc_weights_test, avd_hevc_weights_gen_params),
 	KUNIT_CASE(avd_hevc_two_slices_test),
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,

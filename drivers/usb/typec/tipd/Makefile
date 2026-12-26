@@ -2,7 +2,7 @@
 CFLAGS_trace.o				:= -I$(src)
 
 obj-$(CONFIG_TYPEC_TPS6598X_CORE)	+= tps6598x-core.o
-tps6598x-core-y				:= core.o
+tps6598x-core-y				:= core.o apple.o
 tps6598x-core-$(CONFIG_TRACING)		+= trace.o
 tps6598x-core-$(CONFIG_DEBUG_FS)	+= debugfs.o
 

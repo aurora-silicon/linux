@@ -131,8 +131,8 @@ static void ave_clamp_size(u32 coded, u32 *w, u32 *h)
 						       AVE_H264_MAX_SAMPLES;
 	u32 cw;
 
-	*w = clamp_t(u32, ALIGN(*w, 2), AVE_MIN_W, AVE_MAX_W);
-	*h = clamp_t(u32, ALIGN(*h, 2), AVE_MIN_H, AVE_MAX_H);
+	*w = ALIGN(clamp_t(u32, *w, AVE_MIN_W, AVE_MAX_W), 2);
+	*h = ALIGN(clamp_t(u32, *h, AVE_MIN_H, AVE_MAX_H), 2);
 	cw = ALIGN(*w, 16);
 	if ((u64)cw * ALIGN(*h, 16) > max_samples)
 		*h = rounddown(max_samples / cw, 16);
@@ -499,20 +499,32 @@ static int ave_encoder_cmd(struct file *file, void *priv, struct v4l2_encoder_cm
 	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m)))
 		return 0;
 
+	/*
+	 * ave_encode_one() takes the next OUTPUT buffer and checks it against
+	 * drain_src under hw_lock: pick the drain point under it too, or the
+	 * job can take the last buffer between the two and the drain never
+	 * ends.
+	 */
+	mutex_lock(&ctx->ave->hw_lock);
 	if (ec->cmd == V4L2_ENC_CMD_STOP) {
-		if (ctx->draining || ctx->stopped)
+		if (ctx->draining || ctx->stopped) {
+			mutex_unlock(&ctx->ave->hw_lock);
 			return 0;
+		}
 		ctx->drain_src = v4l2_m2m_last_src_buf(m2m);
 		ctx->draining = true;
 		if (!ctx->drain_src)
 			WRITE_ONCE(ctx->flush_pending, true);
 	} else {
-		if (ctx->draining && !ctx->stopped)
+		if (ctx->draining && !ctx->stopped) {
+			mutex_unlock(&ctx->ave->hw_lock);
 			return -EBUSY;
+		}
 		ctx->draining = false;
 		ctx->stopped = false;
 		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m));
 	}
+	mutex_unlock(&ctx->ave->hw_lock);
 	v4l2_m2m_try_schedule(m2m);
 	return 0;
 }
@@ -870,6 +882,61 @@ static unsigned int ave_session_count(struct ave_dev *ave)
 	return n;
 }
 
+/* With B-frames the firmware holds frames, so in-flight time does not mean busy. */
+static bool ave_perf_busy_valid(struct ave_dev *ave)
+{
+	for (unsigned int i = 0; i < AVE_MAX_SESSIONS; i++)
+		if (ave->sessions[i] && ave->sessions[i]->sess &&
+		    ave->sessions[i]->sess->p.bframes)
+			return false;
+	return true;
+}
+
+/*
+ * Request the performance floor for AVE_PERF_WINDOW_MS when load or backlog
+ * warrants it; autosuspend drops the vote once load subsides.
+ * Caller holds hw_lock.
+ */
+void ave_perf_frame(struct ave_ctx *ctx, unsigned int passes)
+{
+	struct ave_dev *ave = ctx->ave;
+	u32 pixels = ctx->src_fmt.width * ctx->src_fmt.height * passes;
+	u64 now_ns, busy_ns;
+	int ret;
+
+	lockdep_assert_held(&ave->hw_lock);
+	if (!ave->perf_dev)
+		return;
+	now_ns = ktime_get_ns();
+	busy_ns = ave_usage_busy_ns_at(&ave->usage, now_ns);
+	if (!ave_perf_rate_high(&ave->perf_rate, now_ns, busy_ns,
+				ave_perf_busy_valid(ave), pixels,
+				v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx)))
+		return;
+	ret = pm_runtime_resume_and_get(ave->perf_dev);
+	if (ret) {
+		dev_warn_once(ave->dev, "perf domain resume failed (%d); encoding may be slower\n",
+			      ret);
+		return;
+	}
+	pm_runtime_put_autosuspend(ave->perf_dev);
+}
+
+/*
+ * Drop the performance vote after halting: on SoCs where the perf domain
+ * is a child of the encoder's, holding it blocks the power cycle needed to
+ * restart a halted coprocessor. During system sleep the PM core holds a
+ * usage reference and genpd powers the domain off in noirq instead.
+ */
+static void ave_perf_stop(struct ave_dev *ave)
+{
+	lockdep_assert_held(&ave->hw_lock);
+	if (!ave->perf_dev)
+		return;
+	pm_runtime_suspend(ave->perf_dev);
+	ave->perf_rate = (struct ave_perf_rate){};
+}
+
 /*
  * Drain normally, or Flush an aborted 6070 stream, then Stop and Close. The
  * last session to go halts the firmware. Caller holds hw_lock.
@@ -914,8 +981,11 @@ static void ave_session_close(struct ave_ctx *ctx, bool drain)
 		}
 	}
 	ave->sessions[idx] = NULL;
-	if (!ave_session_count(ave))
+	ave_usage_session_end(&ave->usage, sess->busy);
+	if (!ave_session_count(ave)) {
 		ave_fw_halt(ave);
+		ave_perf_stop(ave);
+	}
 }
 
 /*
@@ -972,6 +1042,7 @@ static int ave_session_attach(struct ave_ctx *ctx)
 	sess->frames = 0;
 	sess->nudged = false;
 	ave->sessions[idx] = ctx;
+	ave_usage_session_begin(&ave->usage);
 	ret = ctx->mctf ? ave_sess_mctf_borrow(ctx) : 0;
 	if (!ret)
 		ret = ave_cmd_open(ctx);
@@ -1357,6 +1428,7 @@ static int ave_encode_one(struct ave_ctx *ctx)
 		return 0;
 	last = src == ctx->drain_src;
 	src->sequence = ctx->src_sequence++;
+	ave_perf_frame(ctx, 1);
 
 	ret = ave_sess_input(ctx, slot, src, &input_y, &input_uv);
 	if (!ret)
@@ -1518,9 +1590,11 @@ static void ave_run_work(struct work_struct *work)
 		ave_job_fail(ctx, ret);
 	} else if (eos) {
 		ave_session_free(ctx);
+		mutex_lock(&ave->hw_lock);
 		ctx->draining = false;
 		WRITE_ONCE(ctx->flush_pending, false);
 		ctx->stopped = true;
+		mutex_unlock(&ave->hw_lock);
 		v4l2_event_queue_fh(&ctx->fh, &ave_eos_event);
 	} else if (poll) {
 		mod_delayed_work(ave->wq, &ctx->poll_work, msecs_to_jiffies(AVE_WATCH_MS));
@@ -1644,14 +1718,25 @@ static int ave_open(struct file *file)
 	return 0;
 
 err_ctrls:
+	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->hdl);
+	kfree(ctx);
+	return ret;
 err_fh:
 	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx);
 	return ret;
 }
 
-static int ave_release(struct file *file)
+/*
+ * Both video nodes (encoder and MCTF) close through here: release the m2m
+ * context under vdev_lock (work handlers take hw_lock and must not take
+ * vdev_lock, since v4l2_m2m_ctx_release() waits on running jobs and stops
+ * streaming under vdev_lock), then drain any residual run_work tail after
+ * v4l2_m2m_job_finish() or any poll_work left active when queues were not
+ * streaming.
+ */
+int ave_release(struct file *file)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
 	struct ave_dev *ave = ctx->ave;
@@ -1661,9 +1746,9 @@ static int ave_release(struct file *file)
 	mutex_unlock(&ave->vdev_lock);
 	cancel_delayed_work_sync(&ctx->poll_work);
 	cancel_work_sync(&ctx->run_work);
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
 }
@@ -1804,6 +1889,7 @@ static void ave_session_end_quiesces_poll_work_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, sess);
 
 	mutex_init(&ave->hw_lock);
+	ave_usage_init(&ave->usage);
 	ave->fw_state = AVE_FW_OFF;
 	ave->wq = alloc_ordered_workqueue("ave-kunit-sess", 0);
 	KUNIT_ASSERT_NOT_NULL(test, ave->wq);
@@ -1858,11 +1944,12 @@ static void ave_v4l2_teardown_drains_wq_before_m2m_release_test(struct kunit *te
 	tw.m2m_alive = false;
 	tw.mctf_alive = false;
 	init_completion(&tw.started);
-	INIT_WORK(&tw.work, ave_teardown_test_work_fn);
+	INIT_WORK_ONSTACK(&tw.work, ave_teardown_test_work_fn);
 	queue_work(ave->wq, &tw.work);
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&tw.started, HZ) > 0);
 
 	ave_v4l2_quiesce_and_release(ave, false);
+	destroy_work_on_stack(&tw.work);
 
 	KUNIT_EXPECT_TRUE(test, tw.m2m_alive);
 	KUNIT_EXPECT_TRUE(test, tw.mctf_alive);
@@ -1872,9 +1959,67 @@ static void ave_v4l2_teardown_drains_wq_before_m2m_release_test(struct kunit *te
 	KUNIT_EXPECT_FALSE(test, ave->mctf_registered);
 }
 
+static void ave_release_ctrl_event_test_cleanup(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void ave_release_unsubscribes_ctrl_events_before_ctrl_free_test(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_MPEG_VIDEO_BITRATE,
+	};
+	int ret;
+
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	mutex_init(&ave->vdev_lock);
+	spin_lock_init(&ave->vdev.fh_lock);
+	INIT_LIST_HEAD(&ave->vdev.fh_list);
+	v4l2_prio_init(&ave->v4l2_dev.prio);
+	ave->vdev.prio = &ave->v4l2_dev.prio;
+	ave->layout = &ave_layout_9003_78_0;
+	ave->m2m_dev = v4l2_m2m_init(&ave_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->m2m_dev));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ave_release_ctrl_event_test_cleanup,
+						  ave->m2m_dev),
+			0);
+
+	ctx = kzalloc_obj(*ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->ave = ave;
+	spin_lock_init(&ctx->queue_lock);
+	INIT_WORK(&ctx->run_work, ave_run_work);
+	INIT_DELAYED_WORK(&ctx->poll_work, ave_poll_work);
+	ave_reset_fmts(ctx);
+
+	v4l2_fh_init(&ctx->fh, &ave->vdev);
+	ret = ave_init_ctrls(ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(ave->m2m_dev, ctx, ave_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->fh.m2m_ctx));
+	v4l2_fh_add(&ctx->fh, &file);
+
+	ret = v4l2_ctrl_subscribe_event(&ctx->fh, &sub);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	ret = ave_release(&file);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_PTR_EQ(test, file.private_data, NULL);
+#ifdef CONFIG_DEBUG_MUTEXES
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+}
+
 static struct kunit_case ave_v4l2_teardown_test_cases[] = {
 	KUNIT_CASE(ave_session_end_quiesces_poll_work_test),
 	KUNIT_CASE(ave_v4l2_teardown_drains_wq_before_m2m_release_test),
+	KUNIT_CASE(ave_release_unsubscribes_ctrl_events_before_ctrl_free_test),
 	{}
 };
 
@@ -1884,6 +2029,188 @@ static struct kunit_suite ave_v4l2_teardown_test_suite = {
 };
 
 kunit_test_suite(ave_v4l2_teardown_test_suite);
+
+/*
+ * ave_release() is the release callback of both the encoder and the MCTF
+ * node. Run it on contexts opened the way ave_open() opens them.
+ */
+struct ave_release_test {
+	struct ave_dev ave;
+	struct video_device vdev;
+	struct v4l2_prio_state prio;
+	struct workqueue_struct *wq;
+	struct completion started;
+	bool work_ran;
+};
+
+static void ave_release_test_cleanup(void *data)
+{
+	struct ave_release_test *t = data;
+
+	destroy_workqueue(t->wq);
+	v4l2_m2m_release(t->ave.m2m_dev);
+}
+
+static int ave_release_test_init(struct kunit *test)
+{
+	struct ave_release_test *t;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	test->priv = t;
+	t->ave.layout = &ave_layout_9003_78_0;
+	mutex_init(&t->ave.vdev_lock);
+	mutex_init(&t->ave.hw_lock);
+	v4l2_prio_init(&t->prio);
+	t->vdev.prio = &t->prio;
+	INIT_LIST_HEAD(&t->vdev.fh_list);
+	spin_lock_init(&t->vdev.fh_lock);
+	init_completion(&t->started);
+	t->wq = alloc_ordered_workqueue("ave-kunit-release", 0);
+	if (!t->wq)
+		return -ENOMEM;
+	t->ave.m2m_dev = v4l2_m2m_init(&ave_m2m_ops);
+	if (IS_ERR(t->ave.m2m_dev)) {
+		destroy_workqueue(t->wq);
+		return PTR_ERR(t->ave.m2m_dev);
+	}
+	return kunit_add_action_or_reset(test, ave_release_test_cleanup, t);
+}
+
+/* Residual run_work tail taking hw_lock (never vdev_lock). */
+static void ave_release_test_work(struct work_struct *work)
+{
+	struct ave_ctx *ctx = container_of(work, struct ave_ctx, run_work);
+	struct ave_release_test *t = container_of(ctx->ave, struct ave_release_test, ave);
+
+	complete(&t->started);
+	msleep(20);
+	mutex_lock(&t->ave.hw_lock);
+	t->work_ran = true;
+	mutex_unlock(&t->ave.hw_lock);
+}
+
+static struct ave_ctx *ave_release_test_open(struct kunit *test, struct file *file)
+{
+	struct ave_release_test *t = test->priv;
+	struct ave_ctx *ctx;
+
+	ctx = kzalloc_obj(*ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->ave = &t->ave;
+	spin_lock_init(&ctx->queue_lock);
+	INIT_WORK(&ctx->run_work, ave_release_test_work);
+	INIT_DELAYED_WORK(&ctx->poll_work, ave_poll_work);
+	ave_reset_fmts(ctx);
+	v4l2_fh_init(&ctx->fh, &t->vdev);
+	KUNIT_ASSERT_EQ(test, ave_init_ctrls(ctx), 0);
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(t->ave.m2m_dev, ctx, ave_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->fh.m2m_ctx));
+	v4l2_fh_add(&ctx->fh, file);
+	return ctx;
+}
+
+static unsigned int ave_release_test_open_count(struct ave_release_test *t)
+{
+	return atomic_read(&t->prio.prios[V4L2_PRIORITY_DEFAULT]);
+}
+
+static void ave_release_test_reqbufs(struct kunit *test, struct file *file,
+				     struct ave_ctx *ctx, enum v4l2_buf_type type)
+{
+	struct ave_release_test *t = test->priv;
+	struct v4l2_requestbuffers req = {
+		.type = type,
+		.memory = V4L2_MEMORY_DMABUF,
+		.count = 2,
+	};
+	int ret;
+
+	scoped_guard(mutex, &t->ave.vdev_lock)
+		ret = v4l2_m2m_ioctl_reqbufs(file, &ctx->fh, &req);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+}
+
+static void ave_release_closes_idle_and_allocated_test(struct kunit *test)
+{
+	struct ave_release_test *t = test->priv;
+	struct file file = {};
+	struct ave_ctx *ctx;
+
+	/* Closed before any buffer exists. */
+	ave_release_test_open(test, &file);
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 1U);
+	KUNIT_EXPECT_EQ(test, ave_release(&file), 0);
+	KUNIT_EXPECT_NULL(test, file.private_data);
+	KUNIT_EXPECT_TRUE(test, list_empty(&t->vdev.fh_list));
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 0U);
+
+	/* Closed with buffers allocated on both queues. */
+	ctx = ave_release_test_open(test, &file);
+	ave_release_test_reqbufs(test, &file, ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	ave_release_test_reqbufs(test, &file, ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	KUNIT_EXPECT_EQ(test, ave_release(&file), 0);
+	KUNIT_EXPECT_NULL(test, file.private_data);
+	KUNIT_EXPECT_TRUE(test, list_empty(&t->vdev.fh_list));
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 0U);
+}
+
+static void ave_release_closes_one_of_two_test(struct kunit *test)
+{
+	struct ave_release_test *t = test->priv;
+	struct file first = {}, second = {};
+	struct ave_ctx *ctx;
+
+	ave_release_test_open(test, &first);
+	ctx = ave_release_test_open(test, &second);
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 2U);
+
+	KUNIT_EXPECT_EQ(test, ave_release(&first), 0);
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 1U);
+	KUNIT_EXPECT_PTR_EQ(test, t->vdev.fh_list.next, &ctx->fh.list);
+	KUNIT_EXPECT_PTR_EQ(test, second.private_data, &ctx->fh);
+
+	KUNIT_EXPECT_EQ(test, ave_release(&second), 0);
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&t->vdev.fh_list));
+}
+
+static void ave_release_waits_for_late_work_outside_lock_test(struct kunit *test)
+{
+	struct ave_release_test *t = test->priv;
+	struct file file = {};
+	struct ave_ctx *ctx;
+
+	/*
+	 * Residual run_work (which takes hw_lock, never vdev_lock) is still
+	 * finishing when the file closes. Release must drop vdev_lock before
+	 * draining run_work and must not free the context before it finishes.
+	 */
+	ctx = ave_release_test_open(test, &file);
+	queue_work(t->wq, &ctx->run_work);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&t->started, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, ave_release(&file), 0);
+	KUNIT_EXPECT_TRUE(test, t->work_ran);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&t->ave.vdev_lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&t->ave.hw_lock));
+	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 0U);
+}
+
+static struct kunit_case ave_release_test_cases[] = {
+	KUNIT_CASE(ave_release_closes_idle_and_allocated_test),
+	KUNIT_CASE(ave_release_closes_one_of_two_test),
+	KUNIT_CASE(ave_release_waits_for_late_work_outside_lock_test),
+	{}
+};
+
+static struct kunit_suite ave_release_test_suite = {
+	.name = "apple-ave-release",
+	.init = ave_release_test_init,
+	.test_cases = ave_release_test_cases,
+};
+
+kunit_test_suite(ave_release_test_suite);
 
 struct ave_fmt_test {
 	struct ave_dev ave;
@@ -2169,6 +2496,26 @@ static void ave_fmt_capture_size_test(struct kunit *test)
 	}
 }
 
+/* A size above the maximum gets the maximum, up to the largest value. */
+static void ave_fmt_oversized_test(struct kunit *test)
+{
+	static const u32 sizes[] = { AVE_MAX_W, AVE_MAX_W + 1, U32_MAX - 1, U32_MAX };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+		u32 w = sizes[i], h = AVE_MIN_H;
+
+		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		KUNIT_EXPECT_EQ(test, w, AVE_MAX_W);
+		KUNIT_EXPECT_EQ(test, h, AVE_MIN_H);
+
+		w = AVE_MIN_W;
+		h = sizes[i];
+		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		KUNIT_EXPECT_EQ(test, w, AVE_MIN_W);
+		KUNIT_EXPECT_EQ(test, h, AVE_MAX_H);
+	}
+}
+
 static void ave_fmt_codec_limit_test(struct kunit *test)
 {
 	struct ave_fmt_test *t = test->priv;
@@ -2284,6 +2631,7 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_busy_h264_test),
 	KUNIT_CASE(ave_fmt_compatible_test),
 	KUNIT_CASE(ave_fmt_capture_size_test),
+	KUNIT_CASE(ave_fmt_oversized_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
 	KUNIT_CASE(ave_fmt_colorimetry_test),
 	{}

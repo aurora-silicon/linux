@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2021 Alyssa Rosenzweig */
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+#include <kunit/static_stub.h>
+#endif
 #include <kunit/visibility.h>
 #include <linux/kernel.h>
 #include <linux/err.h>
@@ -173,6 +176,14 @@ static bool consume_string(struct dcp_parse_ctx *ctx, const char *specimen)
 }
 #endif
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+void *dcp_parser_alloc_string(size_t size)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_parser_alloc_string, size);
+	return kmalloc(size, GFP_KERNEL);
+}
+#endif
+
 /* Caller must free the result */
 static char *parse_string(struct dcp_parse_ctx *handle)
 {
@@ -187,7 +198,11 @@ static char *parse_string(struct dcp_parse_ctx *handle)
 	if (IS_ERR(in))
 		return (void *)in;
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+	out = dcp_parser_alloc_string(tag->size + 1);
+#else
 	out = kmalloc(tag->size + 1, GFP_KERNEL);
+#endif
 	if (!out)
 		return ERR_PTR(-ENOMEM);
 
@@ -1012,21 +1027,22 @@ static u64 calculate_clock(struct dimension *horiz, struct dimension *vert)
 }
 
 /* Is this timing the full size of the tiled display the sink reported? */
-static bool timing_is_tiled_size(const struct dcp_parse_ctx *handle)
+static int timing_is_tiled_size(const struct dcp_parse_ctx *handle, bool *is_tiled)
 {
 	struct dcp_parse_ctx scan = *handle;
 	struct iterator it;
 	s64 width = -1, height = -1;
 
+	*is_tiled = false;
 	if (iterator_begin(&scan, &it, true))
-		return false;
+		return 0;
 	for (; it.idx < it.len; it.idx++) {
 		struct dimension dim;
 		char *key = parse_string(&scan);
 		int ret;
 
 		if (IS_ERR(key))
-			return false;
+			return PTR_ERR(key) == -ENOMEM ? -ENOMEM : 0;
 		if (!strcmp(key, "HorizontalAttributes")) {
 			ret = parse_dimension(&scan, &dim, false);
 			if (!ret)
@@ -1040,9 +1056,10 @@ static bool timing_is_tiled_size(const struct dcp_parse_ctx *handle)
 		}
 		kfree(key);
 		if (ret)
-			return false;
+			return ret == -ENOMEM ? -ENOMEM : 0;
 	}
-	return width == handle->tiled_width && height == handle->tiled_height;
+	*is_tiled = width == handle->tiled_width && height == handle->tiled_height;
+	return 0;
 }
 
 /*
@@ -1112,14 +1129,21 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		struct dcp_parse_ctx scan = *handle;
 
 		ret = parse_timing_color_restrictions(&scan, &limits);
-		if (external_sdr && ret)
+		if (ret == -ENOMEM || (external_sdr && ret))
 			return ret;
 		/* Elsewhere only the PQ element needs them: none without. */
 		limits_known = !ret;
 		ret = 0;
 	}
-	if (!internal && handle->tiled_width && timing_is_tiled_size(handle))
-		limits.dsc_required.count = 0;
+	if (!internal && handle->tiled_width) {
+		bool is_tiled;
+
+		ret = timing_is_tiled_size(handle, &is_tiled);
+		if (ret)
+			return ret;
+		if (is_tiled)
+			limits.dsc_required.count = 0;
+	}
 	ret = iterator_begin(handle, &it, true);
 	if (ret)
 		return ret;
@@ -1500,7 +1524,7 @@ static bool dcp_mode_same_size(const struct dcp_display_mode *a,
  * so a timing with only unsafe SDR elements is the default only when the
  * firmware prefers no usable timing of the native resolution.  With one, the
  * unsafe timings are left out and the usable ones rank among themselves.
- * When @dsc_default is set (clocked DSC-capable external pipes), safe
+ * When @dsc_default is set (DSC-capable external pipes), safe
  * DSC-required SDR timings count as usable so native high-refresh timings
  * such as 3840x2160@120 Hz rank ahead of 60 Hz.
  */
@@ -1598,6 +1622,10 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 		ret = parse_mode(it.handle, mode, &score, width_mm, height_mm,
 				 notch_height, internal, external_sdr);
 
+		if (ret == -ENOMEM) {
+			kfree(modes);
+			return ERR_PTR(ret);
+		}
 		/* Errors for a single mode are recoverable -- just skip it. */
 		if (ret) {
 			/* A failed parse can stop in the middle of the dictionary. */
@@ -1662,39 +1690,22 @@ int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count)
 	return 0;
 }
 
-int replace_modes(struct dcp_parse_ctx *handle,
-		  struct dcp_display_mode **modes, unsigned int *count,
-		  int width_mm, int height_mm, unsigned int notch_height,
-		  bool internal)
-{
-	struct dcp_display_mode *next;
-	struct dcp_parse_ctx extent = *handle;
-	struct iterator it;
-	unsigned int next_count;
-	int ret;
+static int parse_metadata_luminance(struct dcp_parse_ctx *handle,
+				    struct dcp_display_metadata *out);
 
-	ret = iterator_begin(&extent, &it, false);
-	if (ret)
-		return ret;
-
-	next = enumerate_modes(handle, &next_count, width_mm, height_mm,
-			       notch_height, internal, false);
-	if (IS_ERR(next))
-		return PTR_ERR(next);
-	if (it.len && !next_count) {
-		kfree(next);
-		return -EINVAL;
-	}
-
-	kfree(*modes);
-	*modes = next;
-	*count = next_count;
-	return 0;
-}
+/*
+ * Policy: the dimmest level of a backlight range taken from a display's
+ * Luminance block. That block's Min, where present, is the black level, not a
+ * backlight setting. 4 cd/m2 in 16.16 matches the low end of the Studio
+ * Display XDR's USB brightness control (logical minimum 400, centi-nits).
+ */
+#define DCP_EXT_BL_FALLBACK_MIN	(4U << 16)
 
 /*
  * @bl_min and @bl_max: the backlight's luminance range in 16.16 cd/m²
- * (BacklightLuminanceMin/Max), 0 when the display does not report it.
+ * (BacklightLuminanceMin/Max), 0 when the display does not report it. A
+ * display with backlight control but no such range gets one from its
+ * Luminance block instead.
  */
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			     int *height_mm, bool *backlight_control,
@@ -1703,6 +1714,7 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 	int ret = 0;
 	struct iterator it;
 	s64 width_cm = 0, height_cm = 0, lum_min = -1, lum_max = -1;
+	struct dcp_display_metadata lum = {};
 
 	*backlight_control = false;
 	*bl_min = 0;
@@ -1727,6 +1739,8 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			ret = parse_int_bound_or_skip(it.handle, &lum_min, 0, U32_MAX);
 		else if (!strcmp(key, "BacklightLuminanceMax"))
 			ret = parse_int_bound_or_skip(it.handle, &lum_max, 0, U32_MAX);
+		else if (!strcmp(key, "Luminance"))
+			ret = parse_metadata_luminance(it.handle, &lum);
 		else
 			ret = skip(it.handle);
 
@@ -1741,6 +1755,19 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 	if (lum_min >= 0 && lum_max > lum_min) {
 		*bl_min = lum_min;
 		*bl_max = lum_max;
+	}
+
+	/*
+	 * A display can report SupportsBacklightControl without
+	 * BacklightLuminanceMin/Max (the Studio Display XDR does). Without a
+	 * range, dcp_ext_backlight_nits() sends no level and the display keeps
+	 * its own. Take the top from its Luminance block's MaxFrameAverage
+	 * (about 604 cd/m2 on the XDR, against a 2030 cd/m2 Max). A block
+	 * without MaxFrameAverage gives Max here (parse_metadata_luminance()).
+	 */
+	if (*backlight_control && !*bl_max && lum.max_fall > DCP_EXT_BL_FALLBACK_MIN) {
+		*bl_min = DCP_EXT_BL_FALLBACK_MIN;
+		*bl_max = lum.max_fall;
 	}
 
 	/* 1cm = 10mm */
@@ -2960,6 +2987,10 @@ int dcp_parse_timing_colors(const void *blob, size_t len, u32 timing_id,
 			}
 			kfree(key);
 		}
+		if (err == -ENOMEM) {
+			ret = err;
+			goto out;
+		}
 		if (err) {
 			/* As enumerate_modes(): a malformed entry is skipped. */
 			ctx = entry_start;
@@ -3038,6 +3069,8 @@ int dcp_parse_timing_ids(const void *blob, size_t len, struct dcp_timing_id *out
 				err = skip(&ctx);
 			kfree(key);
 		}
+		if (err == -ENOMEM)
+			return err;
 		if (err) {
 			/* As enumerate_modes(): a malformed entry is skipped. */
 			ctx = entry_start;

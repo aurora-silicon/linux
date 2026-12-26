@@ -20,6 +20,7 @@
 #include <linux/of.h>
 #include <linux/wait.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/soc/apple/radio-sleep.h>
 #include <linux/printk.h>
 #include <linux/property.h>
@@ -45,6 +46,8 @@ enum bcm4377_chip {
 
 #define BCM4377_TIMEOUT msecs_to_jiffies(1000)
 #define BCM4377_BOOT_TIMEOUT msecs_to_jiffies(5000)
+#define BCM4377_PERIPH_WAKE_TIMEOUT msecs_to_jiffies(50)
+#define BCM4377_AUTOSUSPEND_DELAY_MS 2000
 
 /*
  * These devices only support DMA transactions inside a 32bit window
@@ -73,6 +76,7 @@ enum bcm4377_chip {
 
 #define BCM4377_BAR0_SLEEP_CONTROL	      0x150
 #define BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE  0
+#define BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP 1
 #define BCM4377_BAR0_SLEEP_CONTROL_AWAKE      2
 #define BCM4377_BAR0_SLEEP_CONTROL_QUIESCE    3
 
@@ -164,6 +168,8 @@ enum bcm4377_doorbell {
 	BCM4377_DOORBELL_ACL_D2H = 4,
 	BCM4377_DOORBELL_SCO = 6,
 };
+
+#define BCM4377_MAX_DOORBELLS 8
 
 /*
  * Transfer ring entry
@@ -401,6 +407,19 @@ struct bcm4378_hci_send_ptb_cmd {
 } __packed;
 
 /*
+ * Shared status block updated by the firmware before raising an MSI.
+ * sleep_state transitions between active (0), peripheral sleep (1), and
+ * host sleep (3) to coordinate autonomous low-power idle states.
+ */
+struct bcm4377_peripheral_info {
+	__le32 bootstage;
+	__le32 rti_status;
+	__le32 sleep_state;
+	__le32 _reserved[5];
+} __packed;
+static_assert(sizeof(struct bcm4377_peripheral_info) == 0x20);
+
+/*
  * Shared memory structure used to store the ring head and tail pointers.
  */
 struct bcm4377_ring_state {
@@ -481,6 +500,7 @@ struct bcm4377_transfer_ring {
  * payload_size: optional payload size after each entry
  * delay: unknown delay
  * n_entries: number of entries in this ring
+ * tail: host-owned consumer index mirrored to ring_state
  * enabled: true once the ring has been created and can be used
  * ring: ring buffer for entries (struct bcm4377_completion_ring_entry)
  * ring_dma: DMA address of ring buffer
@@ -491,6 +511,7 @@ struct bcm4377_completion_ring {
 	u16 payload_size;
 	u16 delay;
 	u16 n_entries;
+	u16 tail;
 	bool enabled;
 
 	void *ring;
@@ -529,6 +550,8 @@ struct bcm4377_data;
  * broken_codecs_v2_layout: Set to true if HCI_OP_READ_LOCAL_CODECS_V2 replies
  *                          send separate ID and transport arrays instead of
  *                          interleaved (id, transport) records
+ * pci_d3_sleep: Set to true if the chip supports PCI runtime PM D3hot while
+ *               the HCI interface is closed
  * send_calibration: Optional callback to send calibration data
  * send_ptb: Callback to send "PTB" regulatory/calibration data
  */
@@ -552,6 +575,8 @@ struct bcm4377_hw {
 	unsigned long broken_le_ext_adv_report_phy : 1;
 	unsigned long recover_resume_timeout : 1;
 	unsigned long broken_codecs_v2_layout : 1;
+	unsigned long supports_periph_sleep : 1;
+	unsigned long pci_d3_sleep : 1;
 
 	int (*send_calibration)(struct bcm4377_data *bcm4377);
 	int (*send_ptb)(struct bcm4377_data *bcm4377,
@@ -664,11 +689,29 @@ struct bcm4377_data {
 	bool hci_quiesced;
 	/* UNQUIESCE written; do not clobber with AWAKE until firmware answers. */
 	bool unquiesce_pending;
+	/* Firmware booted and RTI reached state 2; skip BAR2 reads in IRQ. */
+	bool running;
+	/* Runtime PM state for pci_d3_sleep chips (BCM4388+). */
+	bool rpm_enabled;
+	bool rpm_suspended;
+	bool hci_rpm_held;
 	bool wake_armed;
 	bool dark_held;
 
+	/* Autonomous peripheral sleep state and deferred doorbells. */
+	spinlock_t sleep_lock;
+	u32 sleep_state;
+	bool periph_wake_pending;
+	bool periph_sleep_pinned;
+	unsigned long periph_wake_jiffies;
+	u8 pending_doorbells;
+	u16 pending_doorbell_val[BCM4377_MAX_DOORBELLS];
+
 	struct bcm4377_context *ctx;
 	dma_addr_t ctx_dma;
+
+	struct bcm4377_peripheral_info *peripheral_info;
+	dma_addr_t peripheral_info_dma;
 
 	struct bcm4377_ring_state *ring_state;
 	dma_addr_t ring_state_dma;
@@ -752,8 +795,14 @@ static void bcm4377_fixup_codecs_v2(struct sk_buff *skb)
 	memcpy(vnd_ids, tmp, vnd_len);
 }
 
-static void bcm4377_ring_doorbell(struct bcm4377_data *bcm4377, u8 doorbell,
-				  u16 val)
+static bool bcm4377_periph_sleep_enabled(const struct bcm4377_data *bcm4377)
+{
+	return bcm4377->hw && bcm4377->hw->supports_periph_sleep &&
+	       bcm4377->peripheral_info;
+}
+
+static void bcm4377_write_doorbell(struct bcm4377_data *bcm4377, u8 doorbell,
+				   u16 val)
 {
 	u32 db = 0;
 
@@ -764,6 +813,277 @@ static void bcm4377_ring_doorbell(struct bcm4377_data *bcm4377, u8 doorbell,
 	dev_dbg(&bcm4377->pdev->dev, "write %d to doorbell #%d (0x%x)\n", val,
 		doorbell, db);
 	iowrite32(db, bcm4377->bar0 + BCM4377_BAR0_DOORBELL);
+}
+
+static void bcm4377_flush_doorbells_locked(struct bcm4377_data *bcm4377)
+{
+	unsigned long pending = bcm4377->pending_doorbells;
+	unsigned int idx;
+
+	if (!pending)
+		return;
+
+	for_each_set_bit(idx, &pending, BCM4377_MAX_DOORBELLS)
+		bcm4377_write_doorbell(bcm4377, idx,
+				       bcm4377->pending_doorbell_val[idx]);
+	bcm4377->pending_doorbells = 0;
+}
+
+static void bcm4377_wake_peripheral_locked(struct bcm4377_data *bcm4377,
+					   bool force)
+{
+	if (READ_ONCE(bcm4377->unquiesce_pending))
+		return;
+	if (bcm4377->periph_wake_pending && !force &&
+	    !time_after(jiffies,
+			bcm4377->periph_wake_jiffies +
+			BCM4377_PERIPH_WAKE_TIMEOUT))
+		return;
+
+	bcm4377->periph_wake_pending = true;
+	bcm4377->periph_wake_jiffies = jiffies;
+	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
+		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+}
+
+static bool bcm4377_sleep_recover_active_locked(struct bcm4377_data *bcm4377,
+						bool force)
+{
+	if (!bcm4377->periph_wake_pending)
+		return false;
+	if (!force &&
+	    !time_after(jiffies,
+			bcm4377->periph_wake_jiffies +
+			BCM4377_PERIPH_WAKE_TIMEOUT))
+		return false;
+
+	dma_rmb();
+	if (le32_to_cpu(READ_ONCE(bcm4377->peripheral_info->sleep_state)) !=
+	    BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE)
+		return false;
+
+	WRITE_ONCE(bcm4377->sleep_state, BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	bcm4377->periph_wake_pending = false;
+	if (!bcm4377->periph_sleep_pinned)
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	bcm4377_flush_doorbells_locked(bcm4377);
+	return true;
+}
+
+static void bcm4377_sleep_poke_awake(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+	bool woke = false;
+
+	if (!bcm4377_periph_sleep_enabled(bcm4377))
+		return;
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	if (bcm4377->sleep_state == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP) {
+		woke = bcm4377_sleep_recover_active_locked(bcm4377, true);
+		if (!woke)
+			bcm4377_wake_peripheral_locked(bcm4377, true);
+	}
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+
+	if (woke)
+		wake_up_all(&bcm4377->event);
+}
+
+static void bcm4377_ring_doorbell(struct bcm4377_data *bcm4377, u8 doorbell,
+				  u16 val)
+{
+	unsigned long flags;
+	bool woke = false;
+
+	if (!bcm4377_periph_sleep_enabled(bcm4377)) {
+		bcm4377_write_doorbell(bcm4377, doorbell, val);
+		return;
+	}
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	if (bcm4377->sleep_state == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP) {
+		if (doorbell < BCM4377_MAX_DOORBELLS) {
+			bcm4377->pending_doorbell_val[doorbell] = val;
+			bcm4377->pending_doorbells |= BIT(doorbell);
+		}
+		woke = bcm4377_sleep_recover_active_locked(bcm4377, false);
+		if (!woke)
+			bcm4377_wake_peripheral_locked(bcm4377, false);
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+		if (woke)
+			wake_up_all(&bcm4377->event);
+		return;
+	}
+	bcm4377_write_doorbell(bcm4377, doorbell, val);
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+}
+
+static void bcm4377_sleep_reset_state(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	WRITE_ONCE(bcm4377->sleep_state, BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	bcm4377->periph_wake_pending = false;
+	bcm4377->periph_sleep_pinned = false;
+	bcm4377->pending_doorbells = 0;
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+}
+
+/*
+ * Keep the controller out of autonomous peripheral sleep while remote wakeup
+ * is armed for s2idle so a firmware sleep-request MSI cannot trigger an
+ * immediate spurious wakeup before bcm4377_irq() runs.
+ */
+static void bcm4377_sleep_pin_awake(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+	bool need_wake = false;
+
+	if (!bcm4377_periph_sleep_enabled(bcm4377))
+		return;
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	if (bcm4377->quiesced || bcm4377->hci_quiesced) {
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+		return;
+	}
+	bcm4377->periph_sleep_pinned = true;
+	if (bcm4377->sleep_state ==
+	    BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP) {
+		need_wake = true;
+		bcm4377_wake_peripheral_locked(bcm4377, true);
+	} else {
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	}
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+
+	if (need_wake) {
+		wait_event_timeout(bcm4377->event,
+				   READ_ONCE(bcm4377->sleep_state) !=
+				   BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP,
+				   BCM4377_PERIPH_WAKE_TIMEOUT);
+		spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+	}
+}
+
+static void bcm4377_sleep_unpin_awake(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	if (!bcm4377->periph_sleep_pinned) {
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+		return;
+	}
+	bcm4377->periph_sleep_pinned = false;
+	if (bcm4377_periph_sleep_enabled(bcm4377) &&
+	    !bcm4377->quiesced && !bcm4377->hci_quiesced &&
+	    !READ_ONCE(bcm4377->unquiesce_pending)) {
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	}
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+}
+
+static void bcm4377_sleep_quiesce(struct bcm4377_data *bcm4377, bool *flag)
+{
+	unsigned long flags;
+	bool need_wake = false;
+
+	if (bcm4377_periph_sleep_enabled(bcm4377)) {
+		spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+		if (bcm4377->sleep_state ==
+		    BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP) {
+			need_wake = true;
+			bcm4377_wake_peripheral_locked(bcm4377, true);
+		}
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+
+		if (need_wake)
+			wait_event_timeout(bcm4377->event,
+					   READ_ONCE(bcm4377->sleep_state) !=
+					   BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP,
+					   BCM4377_PERIPH_WAKE_TIMEOUT);
+	}
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	WRITE_ONCE(bcm4377->unquiesce_pending, false);
+	WRITE_ONCE(bcm4377->sleep_state, BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	bcm4377->periph_wake_pending = false;
+	bcm4377->periph_sleep_pinned = false;
+	bcm4377->pending_doorbells = 0;
+	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
+		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	/* Flush the posted write before returning or sleeping. */
+	ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	*flag = true;
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+}
+
+/*
+ * Handle firmware peripheral sleep notifications in the shared status block.
+ */
+static void bcm4377_handle_sleep_state(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+	bool woke = false;
+	u32 notif;
+
+	if (!bcm4377_periph_sleep_enabled(bcm4377))
+		return;
+
+	dma_rmb();
+	notif = le32_to_cpu(READ_ONCE(bcm4377->peripheral_info->sleep_state));
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	if (READ_ONCE(bcm4377->quiesced) || READ_ONCE(bcm4377->hci_quiesced)) {
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+		return;
+	}
+
+	if (notif == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
+		if (READ_ONCE(bcm4377->unquiesce_pending))
+			WRITE_ONCE(bcm4377->unquiesce_pending, false);
+		if (bcm4377->sleep_state ==
+		    BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP) {
+			WRITE_ONCE(bcm4377->sleep_state,
+				   BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+			bcm4377->periph_wake_pending = false;
+			if (!bcm4377->periph_sleep_pinned)
+				iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
+					  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+			bcm4377_flush_doorbells_locked(bcm4377);
+			woke = true;
+		}
+	} else if (notif == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP &&
+		   !READ_ONCE(bcm4377->unquiesce_pending)) {
+		if (bcm4377->periph_sleep_pinned) {
+			iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
+				  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		} else if (bcm4377->sleep_state ==
+			   BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
+			bcm4377_flush_doorbells_locked(bcm4377);
+			WRITE_ONCE(bcm4377->sleep_state,
+				   BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+			bcm4377->periph_wake_pending = false;
+			iowrite32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP,
+				  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		}
+	}
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+
+	if (woke)
+		wake_up_all(&bcm4377->event);
 }
 
 /*
@@ -919,7 +1239,8 @@ static void bcm4377_handle_completion(struct bcm4377_data *bcm4377,
 	msg_id = le16_to_cpu(entry->msg_id);
 	transfer_ring = le16_to_cpu(entry->ring_id);
 
-	if ((ring->transfer_rings & BIT(transfer_ring)) == 0) {
+	if (transfer_ring >= BCM4377_N_TRANSFER_RINGS ||
+	    (ring->transfer_rings & BIT(transfer_ring)) == 0) {
 		dev_warn(
 			&bcm4377->pdev->dev,
 			"invalid entry at offset %d for transfer ring %d in completion ring %d\n",
@@ -979,7 +1300,11 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 	if (!READ_ONCE(ring->enabled))
 		return;
 
-	/* Sample the producer index after the interrupt status read. */
+	/*
+	 * Order the producer index load after interrupt arrival (MSI is
+	 * ordered behind the controller's DMA writes, and after any boot-time
+	 * BAR2 status read before running is set).
+	 */
 	dma_rmb();
 	head = le16_to_cpu(READ_ONCE(heads[ring->ring_id]));
 	if (head >= ring->n_entries) {
@@ -989,7 +1314,7 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 		return;
 	}
 
-	tail = le16_to_cpu(tails[ring->ring_id]);
+	tail = ring->tail;
 	dev_dbg(&bcm4377->pdev->dev,
 		"completion ring #%d: head: %d, tail: %d\n", ring->ring_id,
 		head, tail);
@@ -1002,6 +1327,7 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 		bcm4377_handle_completion(bcm4377, ring, tail);
 
 		tail = (tail + 1) % ring->n_entries;
+		ring->tail = tail;
 		tails[ring->ring_id] = cpu_to_le16(tail);
 	}
 }
@@ -1059,21 +1385,31 @@ static void bcm4377_report_state_failure(struct bcm4377_data *bcm4377,
 static irqreturn_t bcm4377_irq(int irq, void *data)
 {
 	struct bcm4377_data *bcm4377 = data;
-	u32 bootstage, rti_status;
 
-	if (READ_ONCE(bcm4377->irq_blocked))
+	if (READ_ONCE(bcm4377->irq_blocked) || READ_ONCE(bcm4377->rpm_suspended))
 		return IRQ_HANDLED;
 
 	if (READ_ONCE(bcm4377->wake_armed))
 		pm_wakeup_dev_event(&bcm4377->pdev->dev, 0, true);
 
 	atomic_inc(&bcm4377->irq_count);
-	bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_BOOTSTAGE);
-	rti_status = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_RTI_STATUS);
-	bcm4377_update_state(bcm4377, bootstage, rti_status);
+	if (unlikely(!READ_ONCE(bcm4377->running))) {
+		u32 bootstage, rti_status;
 
-	if (rti_status > 2)
-		dev_err(&bcm4377->pdev->dev, "RTI status is %d\n", rti_status);
+		bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
+				     BCM4377_BAR2_BOOTSTAGE);
+		rti_status = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
+				      BCM4377_BAR2_RTI_STATUS);
+		bcm4377_update_state(bcm4377, bootstage, rti_status);
+
+		if (rti_status == 2)
+			bcm4377_handle_sleep_state(bcm4377);
+		else if (rti_status > 2)
+			dev_err(&bcm4377->pdev->dev, "RTI status is %d\n",
+				rti_status);
+	} else {
+		bcm4377_handle_sleep_state(bcm4377);
+	}
 
 	bcm4377_poll_completion_ring(bcm4377, &bcm4377->control_ack_ring);
 	bcm4377_poll_completion_ring(bcm4377, &bcm4377->hci_acl_event_ring);
@@ -1159,18 +1495,28 @@ static int bcm4377_enqueue(struct bcm4377_data *bcm4377,
 		ring->events[msgid] = &event;
 
 	/*
-	 * The 4377 chips stop responding to any commands as soon as they
-	 * have been idle for a while. Poking the sleep control register here
-	 * makes them come alive again.
+	 * Controllers with autonomous peripheral sleep handle wake on demand
+	 * in bcm4377_ring_doorbell() (or below for synchronous rings) instead
+	 * of pinning BAR0_SLEEP_CONTROL to AWAKE on every transfer.
 	 *
-	 * While an UNQUIESCE transition is still in flight, do not overwrite
-	 * BAR0_SLEEP_CONTROL with AWAKE: on BCM4388, writing AWAKE before the
-	 * firmware observes UNQUIESCE clobbers the wake command and causes
-	 * ring creation to time out.
+	 * Legacy 4377 chips stop responding after idle and need SLEEP_CONTROL
+	 * poked here. While an UNQUIESCE transition is still in flight, do not
+	 * overwrite BAR0_SLEEP_CONTROL with AWAKE.
 	 */
-	if (!READ_ONCE(bcm4377->unquiesce_pending))
+	if (bcm4377_periph_sleep_enabled(bcm4377)) {
+		if (ring->sync) {
+			unsigned long sflags;
+
+			spin_lock_irqsave(&bcm4377->sleep_lock, sflags);
+			if (bcm4377->sleep_state ==
+			    BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP)
+				bcm4377_wake_peripheral_locked(bcm4377, false);
+			spin_unlock_irqrestore(&bcm4377->sleep_lock, sflags);
+		}
+	} else if (!READ_ONCE(bcm4377->unquiesce_pending)) {
 		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
 			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	}
 
 	dev_dbg(&bcm4377->pdev->dev,
 		"updating head for transfer queue #%d to %d\n", ring->ring_id,
@@ -1185,11 +1531,14 @@ out:
 	spin_unlock_irqrestore(&ring->lock, flags);
 
 	if (ret == 0 && wait) {
-		if (!wait_for_completion_timeout(&event, BCM4377_TIMEOUT))
+		if (!wait_for_completion_timeout(&event, BCM4377_TIMEOUT)) {
 			ret = -ETIMEDOUT;
+			bcm4377_sleep_poke_awake(bcm4377);
+		}
 
 		spin_lock_irqsave(&ring->lock, flags);
-		ring->events[msgid] = NULL;
+		if (ring->events[msgid] == &event)
+			ring->events[msgid] = NULL;
 		spin_unlock_irqrestore(&ring->lock, flags);
 	}
 
@@ -1211,6 +1560,11 @@ static int bcm4377_create_completion_ring(struct bcm4377_data *bcm4377,
 	memset(ring->ring, 0,
 	       ring->n_entries * (sizeof(struct bcm4377_completion_ring_entry) +
 				  ring->payload_size));
+	/*
+	 * Keep the consumer index: running firmware does not restart its
+	 * producer index when a ring is destroyed and created again. Only
+	 * bcm4377_reset_ring_state() clears both, for freshly booted firmware.
+	 */
 	memset(&msg, 0, sizeof(msg));
 	msg.msg_type = BCM4377_CONTROL_MSG_CREATE_COMPLETION_RING;
 	msg.id = cpu_to_le16(ring->ring_id);
@@ -1567,6 +1921,17 @@ static int bcm4377_reset_function(struct bcm4377_data *bcm4377, bool pci_locked)
 	return ret;
 }
 
+/* Only for firmware that has not booted yet: it then starts all rings at 0. */
+static void bcm4377_reset_ring_state(struct bcm4377_data *bcm4377)
+{
+	memset(bcm4377->ring_state, 0, sizeof(*bcm4377->ring_state));
+	bcm4377->control_ack_ring.tail = 0;
+	bcm4377->hci_acl_ack_ring.tail = 0;
+	bcm4377->hci_acl_event_ring.tail = 0;
+	bcm4377->sco_ack_ring.tail = 0;
+	bcm4377->sco_event_ring.tail = 0;
+}
+
 static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 {
 	int ret;
@@ -1635,10 +2000,15 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	}
 	WRITE_ONCE(bcm4377->irq_blocked, false);
 
+	WRITE_ONCE(bcm4377->running, false);
 	WRITE_ONCE(bcm4377->bootstage, 0);
 	WRITE_ONCE(bcm4377->rti_status, 0);
+	if (bcm4377->peripheral_info)
+		memset(bcm4377->peripheral_info, 0,
+		       sizeof(*bcm4377->peripheral_info));
+	bcm4377_sleep_reset_state(bcm4377);
 
-	memset(bcm4377->ring_state, 0, sizeof(*bcm4377->ring_state));
+	bcm4377_reset_ring_state(bcm4377);
 	bcm4377->control_h2d_ring.head = 0;
 	bcm4377->control_h2d_ring.generation = 0;
 	WRITE_ONCE(bcm4377->control_ack_ring.enabled, false);
@@ -1963,26 +2333,38 @@ static void bcm4377_resume_recovery_unblock(struct bcm4377_data *bcm4377)
 static int bcm4377_hci_open(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
+	bool rpm_held = false;
 	int ret;
+
+	if (bcm4377->rpm_enabled) {
+		ret = pm_runtime_resume_and_get(&bcm4377->pdev->dev);
+		if (ret < 0)
+			return ret;
+		rpm_held = true;
+	}
 
 	if (bcm4377->needs_reset) {
 		dev_info(&bcm4377->pdev->dev,
 			 "device marked for reset, reinitializing hardware before open\n");
 		WRITE_ONCE(bcm4377->unquiesce_pending, false);
+		bcm4377_sleep_reset_state(bcm4377);
 		bcm4377->hci_quiesced = false;
 		ret = bcm4377_pci_reset(bcm4377);
 		if (ret)
-			return ret;
+			goto err_rpm_put;
 		bcm4377->cal_needed = true;
 		bcm4377->cal_loaded = false;
 	} else if (bcm4377->hci_quiesced) {
 		if (!bcm4377_mmio_ready(bcm4377->pdev)) {
 			WRITE_ONCE(bcm4377->unquiesce_pending, false);
+			bcm4377_sleep_reset_state(bcm4377);
 			bcm4377->hci_quiesced = false;
 			bcm4377->needs_reset = true;
-			return -ENODEV;
+			ret = -ENODEV;
+			goto err_rpm_put;
 		}
 		WRITE_ONCE(bcm4377->unquiesce_pending, true);
+		bcm4377_sleep_reset_state(bcm4377);
 		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
 			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
@@ -1998,7 +2380,7 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 		ret = bcm4377_pci_reset(bcm4377);
 		if (ret) {
 			bcm4377->needs_reset = true;
-			return ret;
+			goto err_rpm_put;
 		}
 		bcm4377->cal_needed = true;
 		bcm4377->cal_loaded = false;
@@ -2006,7 +2388,17 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 		if (ret)
 			bcm4377->needs_reset = true;
 	}
+	if (ret)
+		goto err_rpm_put;
 
+	bcm4377->hci_rpm_held = rpm_held;
+	return 0;
+
+err_rpm_put:
+	if (rpm_held) {
+		pm_runtime_mark_last_busy(&bcm4377->pdev->dev);
+		pm_runtime_put_autosuspend(&bcm4377->pdev->dev);
+	}
 	return ret;
 }
 
@@ -2069,16 +2461,18 @@ static int bcm4377_hci_close(struct hci_dev *hdev)
 		bcm4377_disable_transfer_ring(&bcm4377->hci_d2h_ring);
 		bcm4377_disable_transfer_ring(&bcm4377->hci_h2d_ring);
 		WRITE_ONCE(bcm4377->unquiesce_pending, false);
+		bcm4377_sleep_reset_state(bcm4377);
 		bcm4377->hci_quiesced = false;
 	} else if (!bcm4377->hci_quiesced && !bcm4377->quiesced &&
 		   bcm4377_mmio_ready(bcm4377->pdev)) {
-		WRITE_ONCE(bcm4377->unquiesce_pending, false);
-		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
-			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
-		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
-		bcm4377->hci_quiesced = true;
+		bcm4377_sleep_quiesce(bcm4377, &bcm4377->hci_quiesced);
 	}
 	bcm4377_queue_setup_retry(bcm4377);
+	if (bcm4377->hci_rpm_held) {
+		bcm4377->hci_rpm_held = false;
+		pm_runtime_mark_last_busy(&bcm4377->pdev->dev);
+		pm_runtime_put_autosuspend(&bcm4377->pdev->dev);
+	}
 
 	return 0;
 }
@@ -2341,9 +2735,8 @@ static int bcm4377_alloc_transfer_ring(struct bcm4377_data *bcm4377,
 		return -ENOMEM;
 
 	if (ring->allow_wait) {
-		ring->events = devm_kcalloc(&bcm4377->pdev->dev,
-					    ring->n_entries,
-					    sizeof(*ring->events), GFP_KERNEL);
+		ring->events = devm_kzalloc_objs(&bcm4377->pdev->dev,
+						 *ring->events, ring->n_entries);
 		if (!ring->events)
 			return -ENOMEM;
 	}
@@ -2385,7 +2778,6 @@ static int bcm4377_alloc_completion_ring(struct bcm4377_data *bcm4377,
 static int bcm4377_init_context(struct bcm4377_data *bcm4377)
 {
 	struct device *dev = &bcm4377->pdev->dev;
-	dma_addr_t peripheral_info_dma;
 
 	bcm4377->ctx = dmam_alloc_coherent(dev, sizeof(*bcm4377->ctx),
 					   &bcm4377->ctx_dma, GFP_KERNEL);
@@ -2404,15 +2796,14 @@ static int bcm4377_init_context(struct bcm4377_data *bcm4377)
 	bcm4377->ctx->size = cpu_to_le16(sizeof(*bcm4377->ctx));
 	bcm4377->ctx->enabled_caps = cpu_to_le32(2);
 
-	/*
-	 * The BT device will write 0x20 bytes of data to this buffer but
-	 * the exact contents are unknown. It only needs to exist for BT
-	 * to work such that we can just allocate and then ignore it.
-	 */
-	if (!dmam_alloc_coherent(&bcm4377->pdev->dev, 0x20,
-				 &peripheral_info_dma, GFP_KERNEL))
+	bcm4377->peripheral_info =
+		dmam_alloc_coherent(dev, sizeof(*bcm4377->peripheral_info),
+				    &bcm4377->peripheral_info_dma, GFP_KERNEL);
+	if (!bcm4377->peripheral_info)
 		return -ENOMEM;
-	bcm4377->ctx->peripheral_info_addr = cpu_to_le64(peripheral_info_dma);
+	memset(bcm4377->peripheral_info, 0, sizeof(*bcm4377->peripheral_info));
+	bcm4377->ctx->peripheral_info_addr =
+		cpu_to_le64(bcm4377->peripheral_info_dma);
 
 	bcm4377->ctx->xfer_ring_heads_addr = cpu_to_le64(
 		bcm4377->ring_state_dma +
@@ -2719,6 +3110,10 @@ static int bcm4377_setup_rti(struct bcm4377_data *bcm4377)
 		  bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_RTI_WINDOW_SIZE);
 
 	/* setup "Converged IPC" context */
+	if (bcm4377->peripheral_info)
+		memset(bcm4377->peripheral_info, 0,
+		       sizeof(*bcm4377->peripheral_info));
+	bcm4377_sleep_reset_state(bcm4377);
 	iowrite32(lower_32_bits(bcm4377->ctx_dma),
 		  bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_CONTEXT_ADDR_LO);
 	iowrite32(upper_32_bits(bcm4377->ctx_dma),
@@ -2735,6 +3130,7 @@ static int bcm4377_setup_rti(struct bcm4377_data *bcm4377)
 	dev_dbg(&bcm4377->pdev->dev,
 		 "RTI is in state 2; control ring is ready\n");
 	WRITE_ONCE(bcm4377->control_ack_ring.enabled, true);
+	WRITE_ONCE(bcm4377->running, true);
 
 	return 0;
 }
@@ -3336,7 +3732,7 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 
-	bcm4377 = devm_kzalloc(&pdev->dev, sizeof(*bcm4377), GFP_KERNEL);
+	bcm4377 = devm_kzalloc_obj(&pdev->dev, *bcm4377);
 	if (!bcm4377)
 		return -ENOMEM;
 
@@ -3360,6 +3756,7 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	atomic_set(&bcm4377->irq_count, 0);
 	INIT_DELAYED_WORK(&bcm4377->setup_retry_work, bcm4377_setup_retry_work);
 	spin_lock_init(&bcm4377->resume_lock);
+	spin_lock_init(&bcm4377->sleep_lock);
 	INIT_WORK(&bcm4377->resume_work, bcm4377_resume_recovery_work);
 	INIT_WORK(&bcm4377->power_lost_work, bcm4377_power_lost_work);
 
@@ -3508,10 +3905,31 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "RTI handshake failed\n");
 
+	if (bcm4377->hw->pci_d3_sleep && !bcm4377->dma_window_base) {
+		/*
+		 * Keep system sleep callbacks active so deep sleep restores
+		 * private PCI BAR windows and runs radio-sleep handshakes;
+		 * keep runtime PM bounded to D3hot on the shared radio slot.
+		 * High-window radios stay out of runtime PM until D3hot
+		 * retention is proven on them.
+		 */
+		dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_NO_DIRECT_COMPLETE);
+		pci_d3cold_disable(pdev);
+		pm_runtime_set_autosuspend_delay(&pdev->dev,
+						 BCM4377_AUTOSUSPEND_DELAY_MS);
+		pm_runtime_use_autosuspend(&pdev->dev);
+		bcm4377->rpm_enabled = true;
+	}
+
 	/* Returns the new index on success: hci1 when an earlier hci0 is still held. */
 	ret = hci_register_dev(hdev);
-	if (ret < 0)
+	if (ret < 0) {
+		if (bcm4377->rpm_enabled) {
+			bcm4377->rpm_enabled = false;
+			pm_runtime_dont_use_autosuspend(&pdev->dev);
+		}
 		return ret;
+	}
 	/*
 	 * Let paired Bluetooth devices wake s2idle by default (matching
 	 * mt7932_bt_pcie): BlueZ still gates per device (WakeAllowed) and
@@ -3520,8 +3938,40 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 */
 	if (!apple_radio_sleep_managed(&pdev->dev))
 		device_set_wakeup_enable(&pdev->dev, true);
-	return devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
-					hdev);
+	ret = devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
+				       hdev);
+	if (ret) {
+		if (bcm4377->rpm_enabled) {
+			bcm4377->rpm_enabled = false;
+			pm_runtime_dont_use_autosuspend(&pdev->dev);
+		}
+		return ret;
+	}
+
+	if (bcm4377->rpm_enabled) {
+		pm_runtime_mark_last_busy(&pdev->dev);
+		pm_runtime_allow(&pdev->dev);
+		pm_runtime_put_autosuspend(&pdev->dev);
+	}
+
+	return 0;
+}
+
+static void bcm4377_remove(struct pci_dev *pdev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+
+	if (bcm4377 && bcm4377->rpm_enabled) {
+		/*
+		 * Balance probe's pm_runtime_put_autosuspend() and
+		 * pm_runtime_allow() while pci_device_remove() holds the
+		 * device active in D0, so devres teardown never touches D3.
+		 */
+		bcm4377->rpm_enabled = false;
+		pm_runtime_get_sync(&pdev->dev);
+		pm_runtime_forbid(&pdev->dev);
+		pm_runtime_dont_use_autosuspend(&pdev->dev);
+	}
 }
 
 /* Final release runs after every device resume, including reversible unwind. */
@@ -3547,9 +3997,26 @@ static int bcm4377_prepare_sleep_boot(struct bcm4377_data *bcm4377, bool pci_loc
 static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_locked)
 {
 	struct hci_dev *hdev = bcm4377->hdev;
+	bool rpm_held = false;
 	int ret = 0;
 
 	WRITE_ONCE(bcm4377->power_lost_booting, true);
+	if (!pci_locked && bcm4377->rpm_enabled) {
+		ret = pm_runtime_resume_and_get(&bcm4377->pdev->dev);
+		if (ret < 0) {
+			WRITE_ONCE(bcm4377->power_lost_booting, false);
+			dev_err(&bcm4377->pdev->dev,
+				"runtime resume failed during post-sleep recovery: %d\n",
+				ret);
+			if (!READ_ONCE(bcm4377->removing))
+				bcm4377_queue_rebind(bcm4377,
+						     "post-sleep runtime resume failed",
+						     true);
+			return ret;
+		}
+		rpm_held = true;
+	}
+
 	hci_req_sync_lock(hdev);
 	/* An intervening open may already have reset and booted the controller. */
 	if (!bcm4377->needs_reset)
@@ -3564,7 +4031,7 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 				"cannot prepare Bluetooth boot ROM after sleep: %d\n", ret);
 			if (!pci_locked && !READ_ONCE(bcm4377->removing))
 				bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable", true);
-			return ret;
+			goto out_rpm;
 		}
 		bcm4377->rom_ready = true;
 	}
@@ -3581,12 +4048,17 @@ unlock:
 		/* A timeout during this boot did not rebind (bcm4377_hci_reset()). */
 		if (!pci_locked)
 			bcm4377_queue_rebind(bcm4377, "firmware not back after the sleep", true);
-		return ret;
+		goto out_rpm;
 	}
 	bt_dev_info(hdev, "firmware booted again after the sleep");
 	ret = hci_resume_dev(hdev);
 	if (ret)
 		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
+out_rpm:
+	if (rpm_held) {
+		pm_runtime_mark_last_busy(&bcm4377->pdev->dev);
+		pm_runtime_put_autosuspend(&bcm4377->pdev->dev);
+	}
 	return ret;
 }
 
@@ -3648,6 +4120,8 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 	}
 
 	if (wake && bcm4377_may_wakeup(dev)) {
+		if (bcm4377_mmio_ready(pdev))
+			bcm4377_sleep_pin_awake(bcm4377);
 		ret = enable_irq_wake(pdev->irq);
 		if (ret) {
 			dev_err(dev, "Failed to arm Bluetooth wake IRQ: %d\n", ret);
@@ -3672,14 +4146,8 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 	}
 
 	hci_req_sync_lock(bcm4377->hdev);
-	if (bcm4377_mmio_ready(pdev)) {
-		WRITE_ONCE(bcm4377->unquiesce_pending, false);
-		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
-			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
-		/* Flush the posted write before the system goes to sleep. */
-		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
-		bcm4377->quiesced = true;
-	}
+	if (!pm_runtime_suspended(dev) && bcm4377_mmio_ready(pdev))
+		bcm4377_sleep_quiesce(bcm4377, &bcm4377->quiesced);
 	hci_req_sync_unlock(bcm4377->hdev);
 	/* This records the command/readflush, not a firmware idle acknowledgment. */
 	ret = apple_radio_sleep_endpoint_suspended(dev);
@@ -3738,6 +4206,8 @@ static int bcm4377_restore(struct device *dev)
 	bcm4377->quiesced = false;
 	bcm4377->hci_quiesced = false;
 	WRITE_ONCE(bcm4377->unquiesce_pending, false);
+	bcm4377_sleep_reset_state(bcm4377);
+	WRITE_ONCE(bcm4377->running, false);
 	bcm4377->resume_powered = false;
 	bcm4377->windows_reset = false;
 	bcm4377->rom_ready = false;
@@ -3860,6 +4330,8 @@ static int bcm4377_resume_power_lost(struct device *dev,
 	bcm4377->quiesced = false;
 	bcm4377->hci_quiesced = false;
 	WRITE_ONCE(bcm4377->unquiesce_pending, false);
+	bcm4377_sleep_reset_state(bcm4377);
+	WRITE_ONCE(bcm4377->running, false);
 	bcm4377->resume_powered = false;
 	bcm4377->needs_reset = true;
 	bcm4377->rom_ready = false;
@@ -3907,6 +4379,8 @@ static int bcm4377_resume(struct device *dev)
 				bcm4377->quiesced = false;
 				bcm4377->hci_quiesced = false;
 				WRITE_ONCE(bcm4377->unquiesce_pending, false);
+				bcm4377_sleep_reset_state(bcm4377);
+				WRITE_ONCE(bcm4377->running, false);
 				bcm4377->resume_powered = false;
 				bcm4377->needs_reset = true;
 				bcm4377->rom_ready = false;
@@ -3936,6 +4410,7 @@ static int bcm4377_resume(struct device *dev)
 			bcm4377->quiesced = false;
 			bcm4377->hci_quiesced = false;
 			WRITE_ONCE(bcm4377->unquiesce_pending, false);
+			bcm4377_sleep_reset_state(bcm4377);
 			bcm4377->resume_powered = false;
 			dev_err(dev, "cannot check Bluetooth boot ROM after sleep: %d\n", ret);
 			apple_radio_sleep_endpoint_resumed(dev, ret);
@@ -3945,6 +4420,8 @@ static int bcm4377_resume(struct device *dev)
 			bcm4377->quiesced = false;
 			bcm4377->hci_quiesced = false;
 			WRITE_ONCE(bcm4377->unquiesce_pending, false);
+			bcm4377_sleep_reset_state(bcm4377);
+			WRITE_ONCE(bcm4377->running, false);
 			bcm4377->resume_powered = false;
 			bcm4377->needs_reset = true;
 			bcm4377->rom_ready = true;
@@ -3960,6 +4437,7 @@ static int bcm4377_resume(struct device *dev)
 		bcm4377->quiesced = false;
 		bcm4377->hci_quiesced = false;
 		WRITE_ONCE(bcm4377->unquiesce_pending, false);
+		bcm4377_sleep_reset_state(bcm4377);
 		bcm4377->resume_powered = false;
 		dev_err(dev,
 			"PCIe device absent or MMIO disabled on resume, skipping BAR0 access\n");
@@ -3971,12 +4449,15 @@ static int bcm4377_resume(struct device *dev)
 	if (bcm4377->quiesced) {
 		if (!bcm4377->hci_quiesced) {
 			WRITE_ONCE(bcm4377->unquiesce_pending, true);
+			bcm4377_sleep_reset_state(bcm4377);
 			iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
 				  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 			/* The firmware must see UNQUIESCE before the resume commands. */
 			ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 		}
 		bcm4377->quiesced = false;
+	} else {
+		bcm4377_sleep_unpin_awake(bcm4377);
 	}
 	hci_req_sync_unlock(bcm4377->hdev);
 	if (bcm4377_resume_recovery_supported(bcm4377)) {
@@ -4097,6 +4578,83 @@ static void bcm4377_complete(struct device *dev)
 	}
 }
 
+static int bcm4377_runtime_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+
+	if (!bcm4377 || !bcm4377->hw || !bcm4377->hw->pci_d3_sleep ||
+	    bcm4377->dma_window_base)
+		return -EBUSY;
+
+	if (READ_ONCE(bcm4377->power_lost_booting) ||
+	    work_pending(&bcm4377->power_lost_work))
+		return -EBUSY;
+
+	if (!bcm4377->hci_quiesced && !bcm4377->quiesced &&
+	    !bcm4377->needs_reset && bcm4377_mmio_ready(pdev))
+		bcm4377_sleep_quiesce(bcm4377, &bcm4377->hci_quiesced);
+
+	WRITE_ONCE(bcm4377->rpm_suspended, true);
+	if (pdev->irq > 0)
+		synchronize_irq(pdev->irq);
+
+	/*
+	 * Save PCI state and enter D3hot directly with PME disabled so the PCI
+	 * core does not arm PME or start 1 Hz PME polling while closed.
+	 */
+	pci_save_state(pdev);
+	pci_enable_wake(pdev, PCI_D3hot, false);
+	pci_pme_active(pdev, false);
+	pci_set_power_state(pdev, PCI_D3hot);
+
+	return 0;
+}
+
+static int bcm4377_runtime_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+	u32 win = 0;
+	int ret;
+
+	if (!bcm4377 || !bcm4377->hw || !bcm4377->hw->pci_d3_sleep ||
+	    bcm4377->dma_window_base)
+		return 0;
+
+	ret = pci_read_config_dword(pdev, BCM4377_PCIECFG_BAR0_WINDOW1, &win);
+	if (ret > 0)
+		ret = pcibios_err_to_errno(ret);
+	if (ret || win == U32_MAX) {
+		bcm4377->needs_reset = true;
+	} else if (win != bcm4377->hw->bar0_window1) {
+		ret = bcm4377_init_cfg(bcm4377);
+		if (ret > 0)
+			ret = pcibios_err_to_errno(ret);
+		if (ret || !bcm4377_mmio_ready(pdev) || !bcm4377->bar2) {
+			bcm4377->needs_reset = true;
+		} else {
+			void __iomem *regs = bcm4377->bar2 +
+					     bcm4377->hw->bar2_offset;
+			u32 bootstage, rti_status;
+
+			bootstage = ioread32(regs + BCM4377_BAR2_BOOTSTAGE);
+			rti_status = ioread32(regs + BCM4377_BAR2_RTI_STATUS);
+			if (bootstage == U32_MAX || rti_status == U32_MAX) {
+				bcm4377->needs_reset = true;
+			} else if (!bootstage && !rti_status) {
+				bcm4377->needs_reset = true;
+				bcm4377->rom_ready = true;
+				bcm4377->hci_quiesced = false;
+				bcm4377_sleep_reset_state(bcm4377);
+				WRITE_ONCE(bcm4377->running, false);
+			}
+		}
+	}
+	WRITE_ONCE(bcm4377->rpm_suspended, false);
+	return ret;
+}
+
 static const struct dev_pm_ops bcm4377_ops = {
 	.suspend = pm_sleep_ptr(bcm4377_suspend),
 	.resume = pm_sleep_ptr(bcm4377_resume),
@@ -4107,6 +4665,7 @@ static const struct dev_pm_ops bcm4377_ops = {
 	.complete = pm_sleep_ptr(bcm4377_complete),
 	.resume_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
 	.restore_noirq = pm_sleep_ptr(bcm4377_restore_noirq),
+	RUNTIME_PM_OPS(bcm4377_runtime_suspend, bcm4377_runtime_resume, NULL)
 };
 
 static const struct dmi_system_id bcm4377_dmi_board_table[] = {
@@ -4163,6 +4722,7 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		 * M1 MacBook Air/Pro, Mac mini and iMac use the same chip.
 		 */
 		.recover_resume_timeout = true,
+		.supports_periph_sleep = true,
 		.send_calibration = bcm4378_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},
@@ -4179,6 +4739,7 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_mws_transport_config = true,
 		.broken_le_coded = true,
 		.broken_le_ext_adv_report_phy = true,
+		.supports_periph_sleep = true,
 		.send_calibration = bcm4387_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},
@@ -4196,6 +4757,8 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_le_coded = true,
 		.broken_le_ext_adv_report_phy = true,
 		.broken_codecs_v2_layout = true,
+		.supports_periph_sleep = true,
+		.pci_d3_sleep = true,
 		.send_calibration = bcm4388_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},
@@ -4221,8 +4784,9 @@ static struct pci_driver bcm4377_pci_driver = {
 	.name = "hci_bcm4377",
 	.id_table = bcm4377_devid_table,
 	.probe = bcm4377_probe,
+	.remove = bcm4377_remove,
 	.err_handler = &bcm4377_err_handler,
-	.driver.pm = &bcm4377_ops,
+	.driver.pm = pm_ptr(&bcm4377_ops),
 };
 
 /*

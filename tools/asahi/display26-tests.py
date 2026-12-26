@@ -137,6 +137,8 @@ int main(void) {
               'static inline void apple_sleep_coproc_set_ready(struct device *d, bool r) { assert(!"no system sleep here"); }\n'
               'static inline bool apple_sleep_coproc_stopped(struct device *d) { assert(!"no system sleep here"); return false; }\n'
               'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n'
+              'static inline int devm_apple_sleep_deep_veto(struct device *d, bool (*v)(struct device *))\n'
+              '{ (void)d; (void)v; return 0; }\n'
               'static inline bool apple_sleep_dry_run(void) { assert(!"no system sleep here"); return false; }\n'
               'static inline int apple_sleep_coproc_wake_error(struct device *d) { assert(!"no system sleep here"); return -EIO; }\n')
         write(tmp, 'linux/soc/apple/pmp-display.h', '#include <stdbool.h>\nbool apple_pmp_display_retained_board(void);\n')
@@ -155,6 +157,7 @@ int main(void) {
 #include <string.h>
 #include <linux/types.h>
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
 enum dl_dev_state { DL_DEV_NO_DRIVER, DL_DEV_DRIVER_BOUND, DL_DEV_UNBINDING };
 struct dev_links_info { enum dl_dev_state status; };
 struct device_node { int id; };
@@ -319,35 +322,41 @@ int main(void){
             '-I'+str(ROOT/'include'), '-I'+str(ROOT), str(tmp/'bridge.c'), '-o', str(tmp/'bridge'))
         run(str(tmp/'bridge'))
     if args.dtb_dir:
-        verify_dtbs(args.dtb_dir)
+        for model in ('j613', 'j615'):
+            verify_dtbs(args.dtb_dir, model)
 
 
-def verify_dtbs(directory):
-    new = directory/'t8122-j613-25g83.dtb'
-    old = directory/'t8122-j613.dtb'
+def verify_dtbs(directory, model):
+    new = directory/f't8122-{model}-25g83.dtb'
+    old = directory/f't8122-{model}.dtb'
     def get(path,node,prop,kind='s',required=True):
         result=subprocess.run(['fdtget','-t',kind,str(path),node,prop],capture_output=True,text=True)
         if required:
             assert result.returncode==0,(node,prop,result.stderr)
             return result.stdout.strip()
         return result.returncode==0
-    assert get(new,'/soc/dcp@28ec00000','apple,j613-25g83-profile','u')=='1'
-    assert get(new,'/soc/dcp@28ec00000','apple,firmware-compat','u')=='26 6 2'
-    nodes=['/soc/dcp@28ec00000','/soc/dcp@28ec00000/piodma','/soc/display-subsystem',
-           '/soc/mailbox@28ec08000','/soc/iommu@28d30c000','/soc/iommu@28d304000',
-           '/soc/pmp@2d0500000','/soc/mailbox@2d0c08000','/soc/iommu@2d0300000','/soc/pmp-report@2d03c0000']
+    dcp = get(new, '/aliases', 'dcp')
+    display = get(new, '/aliases', 'disp0')
+    pmp = get(new, '/aliases', 'pmp')
+    assert get(new, '/', 'compatible').split()[0] == f'apple,{model}'
+    assert get(new, dcp, 'apple,j613-25g83-profile', 'u') == '1'
+    assert get(new, dcp, 'apple,firmware-compat', 'u') == '26 6 2'
+    nodes = [dcp, dcp + '/piodma', display, '/soc/mailbox@28ec08000',
+             '/soc/iommu@28d30c000', '/soc/iommu@28d304000', pmp,
+             '/soc/mbox@2d0c08000', '/soc/iommu@2d0300000', '/soc/pmp_report@2d03c0000']
     for node in nodes:
         assert get(new,node,'status')=='disabled'
         assert not get(new,node,'apple,j613-25g83-mapping-handoff',required=False)
-    assert not get(old,'/soc/dcp@28ec00000','apple,j613-25g83-profile',required=False)
-    assert not get(new,'/soc/pmp@2d0500000','apple,tunable-uuid',required=False)
-    assert not get(new,'/soc/pmp@2d0500000','apple,board-id',required=False)
+    old_dcp = get(old, '/aliases', 'dcp')
+    assert not get(old, old_dcp, 'apple,j613-25g83-profile', required=False)
+    assert not get(new, pmp, 'apple,tunable-uuid', required=False)
+    assert not get(new, pmp, 'apple,board-id', required=False)
     # Find the compiled MTP node, independent of DTS source labels.
     proc=subprocess.run(['dtc','-I','dtb','-O','dts',str(new)],capture_output=True,text=True,check=True)
     assert 'apple,power-method = <0x02>;' in proc.stdout
     proc=subprocess.run(['dtc','-I','dtb','-O','dts',str(old)],capture_output=True,text=True,check=True)
     assert 'apple,power-method = <0x02>;' not in proc.stdout
-    print('compiled25/current14 profile/disabled topology/trackpad controls: PASS')
+    print(f'{model} compiled25/current14 profile/disabled topology/trackpad controls: PASS')
 
 
 if __name__=='__main__':

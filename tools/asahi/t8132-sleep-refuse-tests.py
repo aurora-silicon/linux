@@ -10,19 +10,23 @@ import tempfile
 
 # python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 from sleep_test_utils import function  # noqa: E402
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
 sleep = (root / "drivers/soc/apple/sleep.c").read_text()
-pcie = (root / "drivers/pci/controller/pcie-apple.c").read_text()
+pcie = pcie_source()
 
 actual = [
     function(sleep, name)
     for name in (
         "sleep_apcie_ports_orphaned",
         "apple_sleep_apcie_ports_owned",
+        "sleep_enclave_missing_for",
+        "sleep_enclave_missing",
         "apple_sleep_reset_wake_state",
+        "sleep_panel_refuses",
         "apple_sleep_begin",
         "apple_sleep_end",
     )

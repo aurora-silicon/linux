@@ -78,6 +78,46 @@ properties:
       Host DMA allocation window as a base and nonzero size inside the
       coprocessor's DART stream for the T8152 SCMMailbox transport.
 
+  apple,rtkit-handoff:
+    const: mtp-scm-live-v1
+    description: |
+      Set by a boot loader that used the keyboard and hands the running
+      T8152 MTP session over, because its firmware cannot be started twice.
+      The host takes over the rings, the shared buffers and the page tables
+      described here instead of starting the coprocessor. Without this
+      property the coprocessor is off.
+
+  apple,rtkit-buffers:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 5
+    maxItems: 20
+    description:
+      Every shared buffer negotiated in the session, in the format of
+      apple,rtkit-buffers in apple,rtk-helper-asc4.yaml. A buffer lies in the
+      sram register region or in the rtkit memory region.
+
+  memory-region:
+    maxItems: 6
+    description:
+      No-map memory of the session. Regions the coprocessor accesses carry
+      iommu-addresses equal to their physical addresses.
+
+  memory-region-names:
+    items:
+      - const: tables
+        description:
+          DART page tables behind the one stream root entry the boot loader
+          added. Unused once the host has replaced that entry.
+      - const: startup
+        description:
+          Interface announcements the boot loader received, a 32-bit byte
+          count, 32 reserved bits, then complete frames for the host to
+          process first.
+      - const: rx-immediate
+      - const: tx
+      - const: rx-opportunistic
+      - const: rtkit
+
   interrupts:
     items:
       - description: Transmit FIFO threshold
@@ -163,10 +203,16 @@ properties:
 
     properties:
       compatible:
-        const: apple,j700-multitouch
+        oneOf:
+          # Kernels before apple,c1fe-multitouch match only the second name.
+          - items:
+              - const: apple,c1fe-multitouch
+              - const: apple,j700-multitouch
+          - const: apple,j700-multitouch
+            deprecated: true
         description:
-          The trackpad sends the report layout of the J700 (MacBook Neo), a
-          32-byte header followed by the contacts and an 8-byte trailer,
+          The trackpad sends the report layout of the C1FE touch controller,
+          a 32-byte header followed by the contacts and an 8-byte trailer,
           instead of the 38-byte header layout of the earlier laptops.
           It provides touch and tool ellipses and a physical button,
           with no force measurement.
@@ -354,6 +400,11 @@ allOf:
         interrupt-names: false
         apple,fifo-size: false
         apple,helper-cpu: false
+      dependencies:
+        apple,rtkit-handoff:
+          - apple,rtkit-buffers
+          - memory-region
+          - memory-region-names
     else:
       required:
         - interrupts
@@ -378,6 +429,10 @@ allOf:
                 - const: data
         mboxes: false
         apple,dma-range: false
+        apple,rtkit-handoff: false
+        apple,rtkit-buffers: false
+        memory-region: false
+        memory-region-names: false
   - if:
       properties:
         compatible:
@@ -462,7 +517,7 @@ examples:
         apple,afe-reset-gpios = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
 
         multi-touch {
-            compatible = "apple,j700-multitouch";
+            compatible = "apple,c1fe-multitouch", "apple,j700-multitouch";
             firmware-name = "apple/tpmtfw-j700.bin";
             apple,power-method = <2>;
         };

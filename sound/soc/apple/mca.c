@@ -60,6 +60,8 @@
 #define SYNCGEN_STATUS_EN	BIT(0)
 #define REG_SYNCGEN_MCLK_SEL	0x104
 #define SYNCGEN_MCLK_SEL	GENMASK(3, 0)
+#define SYNCGEN_MCLK_FE_CLK(n)	((n) + 1)
+#define SYNCGEN_MCLK_BE_CLK(n)	((n) + 7)
 #define REG_SYNCGEN_HI_PERIOD	0x108
 #define REG_SYNCGEN_LO_PERIOD	0x10c
 
@@ -132,7 +134,7 @@
 			   SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
 
-/* Largest PCM buffer, and the playback preallocation: 3 MiB. */
+/* Largest PCM buffer: 3 MiB. */
 #define MCA_BUFFER_BYTES_MAX (512 * 1024 * 6)
 
 struct mca_cluster {
@@ -153,6 +155,9 @@ struct mca_cluster {
 
 	/* In case of clock consumer FE */
 	int syncgen_in_use;
+
+	/* Directions configured via mca_fe_hw_params(), protected by port_mutex */
+	int fe_hw_params_in_use;
 
 	unsigned int bclk_ratio;
 
@@ -183,7 +188,12 @@ struct mca_cluster {
 	u32 saved_status[6];
 	u32 saved_dma[2];
 	u32 saved_port[3];
-	/* What was saved: 1 the port words only (a back end), 2 the whole cluster (a front end) */
+	/*
+	 * What was saved:
+	 * 1: the port words only (a back end)
+	 * 2: the whole cluster including status registers (an active front end)
+	 * 3: configuration and DMA adapter only (a front end in SETUP, cluster PD off)
+	 */
 	u8 saved_kind;
 };
 
@@ -196,7 +206,7 @@ struct mca_data {
 	struct reset_control *rstc;
 	struct device_link *pd_link;
 
-	/* Mutex for accessing port_clk_driver of foreign clusters */
+	/* Mutex for cluster clock, syncgen, FE hw_params, and port state */
 	struct mutex port_mutex;
 
 	int nclusters;
@@ -351,7 +361,8 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 		return -EINVAL;
 	}
 
-	writel_relaxed(cl->no + 1, cl->base + REG_SYNCGEN_MCLK_SEL);
+	writel_relaxed(SYNCGEN_MCLK_FE_CLK(cl->no),
+		       cl->base + REG_SYNCGEN_MCLK_SEL);
 	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
 		   SYNCGEN_STATUS_EN);
 	mca_modify(cl, REG_STATUS, STATUS_MCLK_EN, STATUS_MCLK_EN);
@@ -396,6 +407,90 @@ static bool mca_fe_clocks_in_use_locked(struct mca_cluster *cl)
 	return false;
 }
 
+/*
+ * An open PCM can get new hw_params with its clocks still running, as they
+ * only stop in mca_be_shutdown(). Stop them here so that the new rate can be
+ * set, unless a user of the clocks did not get new hw_params as well. The other
+ * direction is no user once its hw_params are freed.
+ *
+ * This powers the cluster down, so also leave the clocks if the other direction
+ * has its hw_params, even if none of its back ends uses the clocks now: its
+ * registers could be lost.
+ */
+static void mca_fe_release_clocks(struct mca_cluster *cl,
+				  struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *fe = snd_soc_substream_to_rtd(substream);
+	struct mca_data *mca = cl->host;
+	struct snd_soc_dpcm *dpcm;
+	enum snd_soc_dpcm_state other = fe->dpcm[!substream->stream].state;
+	int stream, i, ports = 0;
+
+	switch (other) {
+	case SND_SOC_DPCM_STATE_NEW:
+	case SND_SOC_DPCM_STATE_OPEN:
+	case SND_SOC_DPCM_STATE_HW_FREE:
+	case SND_SOC_DPCM_STATE_CLOSE:
+		break;
+	default:
+		return;
+	}
+
+	for_each_dpcm_be(fe, substream->stream, dpcm)
+		if (dpcm->be->dpcm[substream->stream].state == SND_SOC_DPCM_STATE_HW_PARAMS)
+			ports |= BIT(mca_dai_to_cluster(snd_soc_rtd_to_cpu(dpcm->be, 0))->no);
+
+	guard(mutex)(&mca->port_mutex);
+
+	if (!mca_fe_clocks_in_use_locked(cl))
+		return;
+
+	for (i = 0; i < mca->nclusters; i++) {
+		if (mca->clusters[i].port_clk_driver != cl->no)
+			continue;
+
+		for_each_pcm_streams(stream) {
+			if (!mca->clusters[i].clocks_in_use[stream])
+				continue;
+			if (stream == substream->stream ? !(ports & BIT(i)) :
+			    other != SND_SOC_DPCM_STATE_HW_FREE)
+				return;
+		}
+	}
+
+	for (i = 0; i < mca->nclusters; i++)
+		if (mca->clusters[i].port_clk_driver == cl->no)
+			for_each_pcm_streams(stream)
+				mca->clusters[i].clocks_in_use[stream] = false;
+
+	mca_fe_disable_clocks(cl);
+	/* Do not leave the power-down pending while hw_params writes the registers */
+	pm_runtime_suspend(cl->pd_dev);
+}
+
+static bool mca_fe_release_syncgen_locked(struct mca_cluster *cl, int stream)
+{
+	bool released_pd = false;
+
+	lockdep_assert_held(&cl->host->port_mutex);
+
+	if (!(cl->syncgen_in_use & (1 << stream)))
+		return false;
+
+	cl->syncgen_in_use &= ~(1 << stream);
+	if (cl->syncgen_in_use)
+		return false;
+
+	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
+	if (cl->pd_link) {
+		device_link_del(cl->pd_link);
+		cl->pd_link = NULL;
+		released_pd = true;
+	}
+
+	return released_pd;
+}
+
 static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			  struct snd_soc_dai *dai)
 {
@@ -404,6 +499,8 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 
 	if (cl->clk_provider)
 		return 0;
+
+	guard(mutex)(&mca->port_mutex);
 
 	if (!cl->syncgen_in_use) {
 		int portmask = mca_fe_get_portmask(substream);
@@ -423,8 +520,8 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			return -EINVAL;
 		}
 
-		writel_relaxed(port + 6 + 1,
-			       cl->base + REG_SYNCGEN_MCLK_SEL);
+		mca_modify(cl, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL,
+			   SYNCGEN_MCLK_BE_CLK(port));
 		mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
 			   SYNCGEN_STATUS_EN);
 	}
@@ -437,21 +534,26 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 			  struct snd_soc_dai *dai)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
+	struct mca_data *mca = cl->host;
 
-	if (!(cl->syncgen_in_use & (1 << substream->stream)))
-		return 0;
+	guard(mutex)(&mca->port_mutex);
 
-	cl->syncgen_in_use &= ~(1 << substream->stream);
-	if (cl->syncgen_in_use)
-		return 0;
-
-	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
-	if (cl->pd_link) {
-		device_link_del(cl->pd_link);
-		cl->pd_link = NULL;
-	}
+	cl->fe_hw_params_in_use &= ~(1 << substream->stream);
+	mca_fe_release_syncgen_locked(cl, substream->stream);
 
 	return 0;
+}
+
+static void mca_fe_shutdown(struct snd_pcm_substream *substream,
+			    struct snd_soc_dai *dai)
+{
+	struct mca_cluster *cl = mca_dai_to_cluster(dai);
+	struct mca_data *mca = cl->host;
+
+	guard(mutex)(&mca->port_mutex);
+
+	cl->fe_hw_params_in_use &= ~(1 << substream->stream);
+	mca_fe_release_syncgen_locked(cl, substream->stream);
 }
 
 static unsigned int mca_crop_mask(unsigned int mask, int nchans)
@@ -552,6 +654,7 @@ static int mca_fe_startup(struct snd_pcm_substream *substream,
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	unsigned int mask, nchannels;
+	int ret;
 
 	if (cl->tdm_slots) {
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
@@ -564,9 +667,18 @@ static int mca_fe_startup(struct snd_pcm_substream *substream,
 		nchannels = 2;
 	}
 
-	return snd_pcm_hw_constraint_minmax(substream->runtime,
-					    SNDRV_PCM_HW_PARAM_CHANNELS,
-					    1, nchannels);
+	ret = snd_pcm_hw_constraint_minmax(substream->runtime,
+					   SNDRV_PCM_HW_PARAM_CHANNELS,
+					   1, nchannels);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * ASoC only marks the DAI as started when .startup() returns 0.
+	 * Since snd_pcm_hw_constraint_minmax() may return 1, explicitly
+	 * return 0 to ensure the DAI is correctly marked as started.
+	 */
+	return 0;
 }
 
 static int mca_fe_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
@@ -758,6 +870,17 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 	if (!portmask)
 		return -EINVAL;
 
+	mca_fe_release_clocks(cl, substream);
+	scoped_guard(mutex, &mca->port_mutex) {
+		cl->fe_hw_params_in_use &= ~(1 << substream->stream);
+		if (mca_fe_release_syncgen_locked(cl, substream->stream))
+			/*
+			 * Do not leave the power-down pending while hw_params
+			 * writes the registers.
+			 */
+			pm_runtime_suspend(cl->pd_dev);
+	}
+
 	ret = mca_configure_serdes(cl, is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF,
 				   tdm_mask, tdm_slots, params_channels(params),
 				   tdm_slot_width, is_tx, portmask);
@@ -798,7 +921,7 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 #endif
 
 	scoped_guard(mutex, &mca->port_mutex) {
-		if (!mca_fe_clocks_in_use_locked(cl)) {
+		if (!mca_fe_clocks_in_use_locked(cl) && !cl->syncgen_in_use) {
 			/*
 			 * Set up FSYNC duty cycle as even as possible.
 			 */
@@ -816,6 +939,7 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 				return ret;
 			}
 		}
+		cl->fe_hw_params_in_use |= 1 << substream->stream;
 	}
 
 	return 0;
@@ -836,6 +960,7 @@ static const u64 mca_fe_selectable_formats[] =
 
 static const struct snd_soc_dai_ops mca_fe_ops = {
 	.startup = mca_fe_startup,
+	.shutdown = mca_fe_shutdown,
 	.set_fmt = mca_fe_set_fmt,
 	.set_bclk_ratio = mca_set_bclk_ratio,
 	.set_tdm_slot = mca_fe_set_tdm_slot,
@@ -1069,10 +1194,8 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = dma_get_max_seg_size(dma_dev);
 	/*
-	 * The capture buffer is not preallocated (see mca_pcm_new()), so the
-	 * core does not bound it by a preallocation: bound it here, at the size
-	 * the playback preallocation (and formerly the capture one) allows. An
-	 * unbounded maximum lets a client that sets no buffer size, such as
+	 * Neither stream is bounded by a preallocation (see mca_pcm_new()).
+	 * An unbounded maximum lets a client that sets no buffer size, such as
 	 * speakersafetyd on the speaker sense PCM, ask for gigabytes and fail
 	 * hw_params with -ENOMEM.
 	 */
@@ -1388,6 +1511,7 @@ static int mca_pcm_new(struct snd_soc_component *component,
 		struct snd_pcm_substream *substream =
 			rtd->pcm->streams[i].substream;
 		struct dma_chan *chan;
+		int type, ret;
 
 		if (!substream)
 			continue;
@@ -1410,14 +1534,13 @@ static int mca_pcm_new(struct snd_soc_component *component,
 		 * Allocated at hw_params to the buffer's own size, as ALSA syncs
 		 * the whole allocation on every read.
 		 */
-		if (i == SNDRV_PCM_STREAM_CAPTURE)
-			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_NONCOHERENT,
-						   chan->device->dev, 0, SIZE_MAX);
-		else
-			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV_IRAM,
-						   chan->device->dev, MCA_BUFFER_BYTES_MAX,
-						   SIZE_MAX);
+		type = i == SNDRV_PCM_STREAM_CAPTURE ? SNDRV_DMA_TYPE_NONCOHERENT :
+						       SNDRV_DMA_TYPE_DEV_IRAM;
+		ret = snd_pcm_set_managed_buffer(substream, type, chan->device->dev,
+						 0, SIZE_MAX);
 		dma_release_channel(chan);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -1543,8 +1666,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 		return -EINVAL;
 	nclusters = (resource_size(res) - CLUSTER_STRIDE) / CLUSTER_STRIDE + 1;
 
-	mca = devm_kzalloc(&pdev->dev, struct_size(mca, clusters, nclusters),
-			   GFP_KERNEL);
+	mca = devm_kzalloc_flex(&pdev->dev, *mca, clusters, nclusters);
 	if (!mca)
 		return -ENOMEM;
 	mca->dev = &pdev->dev;
@@ -1751,13 +1873,18 @@ static const u16 mca_saved_port[] = { REG_PORT_CLOCK_SEL, REG_PORT_DATA_SEL, REG
 
 /*
  * 2: a front end holding its cluster's power domain (pd_link: clocks or sync generator on),
- * every register the driver writes there. 1: a back end in use, only its port words, as the
- * driver touches no other there. 0: neither.
+ * every register the driver writes there including status registers.
+ * 3: a front end configured by hw_params() (SETUP state) whose cluster power domain is off,
+ * configuration and DMA adapter registers without touching mca_saved_status.
+ * 1: a back end in use without an active or configured front end, only its port words.
+ * 0: neither.
  */
 static u8 mca_cluster_saved_kind(struct mca_cluster *cl)
 {
 	if (cl->pd_link || cl->syncgen_in_use)
 		return 2;
+	if (cl->fe_hw_params_in_use)
+		return 3;
 	if (cl->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK] ||
 	    cl->clocks_in_use[SNDRV_PCM_STREAM_CAPTURE] ||
 	    cl->port_clk_started[SNDRV_PCM_STREAM_PLAYBACK] ||
@@ -1789,8 +1916,9 @@ static int apple_mca_save(struct device *dev)
 		}
 		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
 			cl->saved[j] = readl_relaxed(cl->base + mca_saved_regs[j]);
-		for (j = 0; j < ARRAY_SIZE(mca_saved_status); j++)
-			cl->saved_status[j] = readl_relaxed(cl->base + mca_saved_status[j]);
+		if (cl->saved_kind == 2)
+			for (j = 0; j < ARRAY_SIZE(mca_saved_status); j++)
+				cl->saved_status[j] = readl_relaxed(cl->base + mca_saved_status[j]);
 		cl->saved_dma[0] = readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
 		cl->saved_dma[1] = readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
 	}
@@ -1826,19 +1954,21 @@ static int apple_mca_restore(struct device *dev)
 		n++;
 		if (kind == 1)
 			continue;	/* after every front end, below */
-		/*
-		 * Hold serdes, syncgen, and MCLK disabled before writing
-		 * configuration registers; when power stayed on across sleep,
-		 * writing REG_SYNCGEN_HI_PERIOD with SYNCGEN_STATUS_EN set
-		 * stalls the bus on T8103.
-		 */
-		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
-			mca_restore_writel(st[j] & ~SERDES_STATUS_EN,
-					   cl->base + mca_saved_status[j]);
-		mca_restore_writel(st[1] & ~SYNCGEN_STATUS_EN,
-				   cl->base + REG_SYNCGEN_STATUS);
-		mca_restore_writel(st[0] & ~STATUS_MCLK_EN,
-				   cl->base + REG_STATUS);
+		if (kind == 2) {
+			/*
+			 * Hold serdes, syncgen, and MCLK disabled before writing
+			 * configuration registers; when power stayed on across sleep,
+			 * writing REG_SYNCGEN_HI_PERIOD with SYNCGEN_STATUS_EN set
+			 * stalls the bus on T8103.
+			 */
+			for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
+				mca_restore_writel(st[j] & ~SERDES_STATUS_EN,
+						   cl->base + mca_saved_status[j]);
+			mca_restore_writel(st[1] & ~SYNCGEN_STATUS_EN,
+					   cl->base + REG_SYNCGEN_STATUS);
+			mca_restore_writel(st[0] & ~STATUS_MCLK_EN,
+					   cl->base + REG_STATUS);
+		}
 		mca_restore_writel(cl->saved_dma[0],
 				   mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
 		mca_restore_writel(cl->saved_dma[1],
@@ -1846,12 +1976,14 @@ static int apple_mca_restore(struct device *dev)
 		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
 			mca_restore_writel(cl->saved[j],
 					   cl->base + mca_saved_regs[j]);
-		mca_restore_writel(st[1], cl->base + REG_SYNCGEN_STATUS);
-		mca_restore_writel(st[0], cl->base + REG_STATUS);
-		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
-			if (st[j] & SERDES_STATUS_EN)
-				mca_restore_writel(st[j],
-						   cl->base + mca_saved_status[j]);
+		if (kind == 2) {
+			mca_restore_writel(st[1], cl->base + REG_SYNCGEN_STATUS);
+			mca_restore_writel(st[0], cl->base + REG_STATUS);
+			for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
+				if (st[j] & SERDES_STATUS_EN)
+					mca_restore_writel(st[j],
+							   cl->base + mca_saved_status[j]);
+		}
 	}
 	/* The back ends' ports, once the front ends driving them are back. */
 	for (i = 0; i < mca->nclusters; i++) {

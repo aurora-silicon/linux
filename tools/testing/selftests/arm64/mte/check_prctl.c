@@ -66,7 +66,7 @@ void check_basic_read(void)
  */
 void set_mode_test(const char *name, int hwcap2, int hwcap3, int mask)
 {
-	int ret;
+	int ret, expected = mask;
 
 	if ((getauxval(AT_HWCAP2) & hwcap2) != hwcap2) {
 		ksft_test_result_skip("%s\n", name);
@@ -76,6 +76,19 @@ void set_mode_test(const char *name, int hwcap2, int hwcap3, int mask)
 	if ((getauxval(AT_HWCAP3) & hwcap3) != hwcap3) {
 		ksft_test_result_skip("%s\n", name);
 		return;
+	}
+
+	/*
+	 * Without asynchronous tag check faults the kernel refuses that mode
+	 * alone, and gives the synchronous one if both are asked for.
+	 */
+	if ((mask & PR_MTE_TCF_ASYNC) &&
+	    prctl(PR_SET_TAGGED_ADDR_CTRL, PR_MTE_TCF_ASYNC, 0, 0, 0)) {
+		if (!(mask & PR_MTE_TCF_SYNC)) {
+			ksft_test_result_skip("%s\n", name);
+			return;
+		}
+		expected &= ~PR_MTE_TCF_ASYNC;
 	}
 
 	ret = set_tagged_addr_ctrl(mask);
@@ -90,11 +103,11 @@ void set_mode_test(const char *name, int hwcap2, int hwcap3, int mask)
 		return;
 	}
 
-	if ((ret & (PR_MTE_TCF_MASK | PR_MTE_STORE_ONLY)) == mask) {
+	if ((ret & (PR_MTE_TCF_MASK | PR_MTE_STORE_ONLY)) == expected) {
 		ksft_test_result_pass("%s\n", name);
 	} else {
 		ksft_print_msg("Got %x, expected %x\n",
-			       (ret & (int)PR_MTE_TCF_MASK), mask);
+			       (ret & (int)PR_MTE_TCF_MASK), expected);
 		ksft_test_result_fail("%s\n", name);
 	}
 }

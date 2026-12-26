@@ -375,6 +375,86 @@ static void isp_test_imx958_last_lease_requeue(struct kunit *test)
 	}
 }
 
+/*
+ * On T8103 NV12 ISPs without discard reserves or P010 support,
+ * requeuing a buffer while both pending and submitted lists are empty
+ * (e.g. after userspace holds all buffers or after resume) must still
+ * submit immediately once streaming is active.
+ */
+static void isp_test_nv12_t8103_last_lease_requeue(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_format *fmt = isp_get_current_format(isp);
+	struct isp_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	struct vb2_queue *other_vbq =
+		kunit_kzalloc(test, sizeof(*other_vbq), GFP_KERNEL);
+	struct isp_buffer *submitted;
+	unsigned int calls = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, other_vbq);
+	isp->hw = &hw;
+	fmt->pixelformat = V4L2_PIX_FMT_NV12;
+	fmt->num_planes = 2;
+	fmt->plane_size[0] = 1280 * 720;
+	fmt->plane_size[1] = 1280 * 360;
+	INIT_LIST_HEAD(&isp->bufs_pending);
+	INIT_LIST_HEAD(&isp->bufs_submitted);
+	isp->cmd_virt = kunit_kzalloc(test, ISP_CMD_AREA_SIZE(0), GFP_KERNEL);
+	isp->chan_bh = kunit_kzalloc(test, sizeof(*isp->chan_bh), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bh);
+	for (unsigned int i = 0; i < ISP_MAX_BUFFERS; i++) {
+		isp->meta_surfs[i] = kunit_kzalloc(test, sizeof(struct isp_surf),
+						   GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, isp->meta_surfs[i]);
+		isp->meta_surfs[i]->submitted = true;
+	}
+	KUNIT_ASSERT_FALSE(test, isp_supports_p010(isp));
+	KUNIT_ASSERT_NULL(test, isp->discard[0]);
+
+	isp->vbq.drv_priv = isp;
+	isp->active_vbq = &isp->vbq;
+	other_vbq->drv_priv = isp;
+	buf->vb.vb2_buf.vb2_queue = &isp->vbq;
+	buf->surfs[0].iova = 0x20000000;
+	test->priv = &calls;
+	kunit_activate_static_stub(test, ipc_chan_send, isp_test_buffer_ack);
+
+	/* Before streaming starts, QBUF must only enqueue onto bufs_pending. */
+	isp_vb2_buf_queue(&buf->vb.vb2_buf);
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+	KUNIT_ASSERT_FALSE(test, list_empty(&isp->bufs_pending));
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_submitted));
+	list_del(&buf->link);
+
+	/* Once streaming, queueing into empty lists must submit immediately. */
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	for (unsigned int i = 1; i <= 16; i++) {
+		KUNIT_ASSERT_TRUE(test, list_empty(&isp->bufs_pending));
+		KUNIT_ASSERT_TRUE(test, list_empty(&isp->bufs_submitted));
+		isp_vb2_buf_queue(&buf->vb.vb2_buf);
+		KUNIT_ASSERT_EQ(test, calls, i);
+		KUNIT_ASSERT_TRUE(test, list_empty(&isp->bufs_pending));
+		submitted = list_first_entry(&isp->bufs_submitted,
+					     struct isp_buffer, link);
+		KUNIT_ASSERT_PTR_EQ(test, submitted, buf);
+		list_del(&buf->link);
+	}
+
+	/* Queueing on a non-active vb2_queue must not trigger submission. */
+	buf->vb.vb2_buf.vb2_queue = other_vbq;
+	isp_vb2_buf_queue(&buf->vb.vb2_buf);
+	KUNIT_EXPECT_EQ(test, calls, 16U);
+	KUNIT_EXPECT_FALSE(test, list_empty(&isp->bufs_pending));
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_submitted));
+	list_del(&buf->link);
+}
+
 static int isp_test_send_result;
 
 static int isp_test_buffer_send(struct apple_isp *isp, struct isp_channel *chan,
@@ -948,6 +1028,67 @@ static void isp_test_suspend_skips_restart_on_broken_stream(struct kunit *test)
  * Even if privacy revocation or an IPC/queue error arrives after suspend
  * marks ISP_STATE_SLEEPING, resume must retire buffers and stay stopped.
  */
+/*
+ * Stopping the camera for system sleep halts non-resident (or fw_restart)
+ * firmware cleanly, which sets ipc_error = -ESHUTDOWN and leaves fw_state at
+ * ISP_FW_OFF. Resume must restart such a stream, while still refusing to
+ * restart if firmware is ISP_FW_DEAD or if a real IPC error occurred.
+ */
+static void isp_test_resume_restarts_after_clean_shutdown(struct kunit *test)
+{
+	struct isp_test_stream_ops_state st = {};
+
+	test->priv = &st;
+	kunit_activate_static_stub(test, apple_isp_start_streaming,
+				   isp_test_stub_start_streaming);
+
+	/* Clean shutdown (-ESHUTDOWN + ISP_FW_OFF) restarts streaming. */
+	{
+		struct apple_isp *isp = isp_test_alloc(test);
+		struct isp_buffer *buf;
+
+		isp_test_init_mock_vbq(isp, &isp->vbq);
+		isp->active_vbq = &isp->vbq;
+		buf = isp_test_init_active_buf(test, isp, &isp->vbq);
+		list_add_tail(&buf->link, &isp->bufs_pending);
+		set_bit(ISP_STATE_SLEEPING, &isp->state);
+		isp->fw_state = ISP_FW_OFF;
+		WRITE_ONCE(isp->ipc_error, -ESHUTDOWN);
+		st.start_calls = 0;
+
+		KUNIT_ASSERT_EQ(test, apple_isp_video_resume(isp), 0);
+		KUNIT_EXPECT_EQ(test, st.start_calls, 1U);
+		KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_SLEEPING, &isp->state));
+		KUNIT_EXPECT_TRUE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+		KUNIT_EXPECT_FALSE(test, isp->vbq.error);
+		KUNIT_EXPECT_EQ(test, buf->vb.vb2_buf.state, VB2_BUF_STATE_ACTIVE);
+	}
+
+	/* Dead non-restartable firmware (-ESHUTDOWN + ISP_FW_DEAD) stays stopped. */
+	{
+		struct apple_isp *isp = isp_test_alloc(test);
+		struct isp_buffer *buf;
+
+		isp_test_init_mock_vbq(isp, &isp->vbq);
+		isp->active_vbq = &isp->vbq;
+		buf = isp_test_init_active_buf(test, isp, &isp->vbq);
+		list_add_tail(&buf->link, &isp->bufs_pending);
+		set_bit(ISP_STATE_SLEEPING, &isp->state);
+		isp->fw_state = ISP_FW_DEAD;
+		WRITE_ONCE(isp->ipc_error, -ESHUTDOWN);
+		st.start_calls = 0;
+
+		KUNIT_ASSERT_EQ(test, apple_isp_video_resume(isp), 0);
+		KUNIT_EXPECT_EQ(test, st.start_calls, 0U);
+		KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_SLEEPING, &isp->state));
+		KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+		KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_pending));
+		KUNIT_EXPECT_EQ(test, buf->vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+		KUNIT_EXPECT_EQ(test, atomic_read(&isp->vbq.owned_by_drv_count), 0);
+		KUNIT_EXPECT_TRUE(test, isp->vbq.error);
+	}
+}
+
 static void isp_test_resume_skips_restart_if_broken_during_sleep(struct kunit *test)
 {
 	struct isp_test_stream_ops_state st = {};
@@ -1035,14 +1176,355 @@ static void isp_test_buf_queue_ipc_failed_stops_streaming(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, isp->vbq.error);
 }
 
+static void isp_test_refill_wakeup(struct work_struct *work)
+{
+	struct apple_isp *isp = container_of(work, struct apple_isp, refill_work);
+
+	complete(dev_get_drvdata(isp->dev));
+}
+
+/* Exercise the real batch, return, ACK and refill paths with no sensor. */
+static void isp_test_nv12_starvation(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = { .scl1 = true };
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_format *fmt = isp_get_current_format(isp);
+	DECLARE_COMPLETION_ONSTACK(refill);
+	struct isp_surf report = { .iova = 0x1000, .size = ISP_CMD_AREA_SIZE(0) };
+	struct isp_channel chan = {
+		.req = { .arg0 = report.iova, .arg1 = report.size,
+			 .arg2 = ISP_IPC_BUFEXC_FLAG_RENDER },
+	};
+	struct isp_buflist *bl;
+	struct isp_buffer *buf;
+	unsigned int calls = 0;
+
+	isp->hw = &hw;
+	fmt->pixelformat = V4L2_PIX_FMT_NV12;
+	fmt->num_planes = 2;
+	fmt->plane_size[0] = 2048;
+	fmt->plane_size[1] = 1024;
+	isp_test_init_mock_vbq(isp, &isp->vbq);
+	isp->active_vbq = &isp->vbq;
+	isp->fw_iova_mask = U64_MAX;
+	isp->bt_surf = &report;
+	bl = kunit_kzalloc(test, report.size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bl);
+	isp->cmd_virt = bl;
+	report.virt = bl;
+	isp->chan_bh = kunit_kzalloc(test, sizeof(*isp->chan_bh), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bh);
+	for (unsigned int i = 0; i < ISP_MAX_BUFFERS; i++) {
+		isp->meta_surfs[i] = kunit_kzalloc(test, sizeof(struct isp_surf), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, isp->meta_surfs[i]);
+		isp->meta_surfs[i]->iova = 0x100000 + i * 4096;
+		isp->meta_surfs[i]->submitted = true;
+	}
+	INIT_LIST_HEAD(&isp->recycle);
+	for (unsigned int i = 0; i < ISP_MIN_FRAMES; i++) {
+		isp->discard[i] = kunit_kzalloc(test, sizeof(struct isp_surf), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, isp->discard[i]);
+		isp->discard[i]->iova = 0x10021000000ULL + i * 4096;
+	}
+
+	/* Check the IRQ wakeup, then run the task-local IPC stub in this thread. */
+	isp->dev = kunit_device_register(test, "apple-isp-refill");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
+	dev_set_drvdata(isp->dev, &refill);
+	INIT_WORK(&isp->refill_work, isp_test_refill_wakeup);
+	test->priv = &calls;
+	kunit_activate_static_stub(test, ipc_chan_send, isp_test_buffer_ack);
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	buf = isp_test_init_active_buf(test, isp, &isp->vbq);
+	isp_vb2_buf_queue(&buf->vb.vb2_buf);
+	KUNIT_ASSERT_EQ(test, bl->num_buffers, 2ULL);
+	KUNIT_EXPECT_EQ(test, bl->buffers[0].iovas[0], buf->surfs[0].iova);
+	KUNIT_EXPECT_EQ(test, bl->buffers[1].iovas[0], isp->discard[0]->iova);
+	KUNIT_EXPECT_EQ(test, bl->buffers[1].iovas[1], isp->discard[0]->iova + 2048);
+	KUNIT_EXPECT_EQ(test, bl->buffers[1].pool_type, (u32)CISP_POOL_TYPE_RENDERED_SCL1);
+	KUNIT_ASSERT_EQ(test, ipc_bt_handle(isp, &chan), 0);
+	KUNIT_EXPECT_EQ(test, buf->vb.vb2_buf.state, VB2_BUF_STATE_ACTIVE);
+	KUNIT_EXPECT_TRUE(test, isp->discard[0]->submitted);
+	KUNIT_EXPECT_EQ(test, isp_rendered_in_flight(isp), 2U);
+	ipc_bt_complete(isp);
+	flush_work(&isp->refill_work);
+	KUNIT_ASSERT_TRUE(test, try_wait_for_completion(&refill));
+	disable_work_sync(&isp->refill_work);
+	KUNIT_EXPECT_EQ(test, buf->vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, buf->vb.sequence, 0U);
+	KUNIT_EXPECT_FALSE(test, isp->discard[0]->submitted);
+
+	/* No more QBUF. Return both spare frames and a metadata surface. */
+	for (unsigned int i = 0; i < 64; i++) {
+		isp_refill_work(&isp->refill_work);
+		KUNIT_ASSERT_EQ(test, bl->num_buffers, i ? 3ULL : 2ULL);
+		KUNIT_EXPECT_EQ(test, calls, i + 2);
+		KUNIT_EXPECT_EQ(test, isp_rendered_in_flight(isp), 2U);
+		if (!i) {
+			bl->buffers[2].iovas[0] = isp->meta_surfs[0]->iova;
+			bl->num_buffers++;
+		}
+		for (unsigned int j = 0; j < bl->num_buffers; j++)
+			bl->buffers[j].iovas[0] = (u32)bl->buffers[j].iovas[0];
+		KUNIT_ASSERT_EQ(test, ipc_bt_handle(isp, &chan), 0);
+		KUNIT_EXPECT_TRUE(test, isp->meta_surfs[0]->submitted);
+		ipc_bt_complete(isp);
+		KUNIT_EXPECT_FALSE(test, isp->meta_surfs[0]->submitted);
+		KUNIT_EXPECT_EQ(test, isp->sequence, 2U + (i + 1) * 2);
+		KUNIT_EXPECT_EQ(test, atomic_read(&isp->vbq.owned_by_drv_count), 0);
+	}
+
+	/* A return cannot claim a target again until the next submission. */
+	bl->num_buffers = 1;
+	bl->buffers[0] = bl->buffers[1];
+	KUNIT_EXPECT_EQ(test, ipc_bt_handle(isp, &chan), -EIO);
+	KUNIT_EXPECT_EQ(test, isp_rendered_in_flight(isp), 0U);
+
+	/* Both spares still out when userspace returns the entire pool. */
+	isp_refill_work(&isp->refill_work);
+	for (unsigned int i = 0; i < ISP_MAX_BUFFERS; i++) {
+		buf = isp_test_init_active_buf(test, isp, &isp->vbq);
+		buf->surfs[0].iova = 0x30000000 + i * 4096;
+		list_add_tail(&buf->link, &isp->bufs_pending);
+	}
+	isp_refill_work(&isp->refill_work);
+	KUNIT_EXPECT_EQ(test, bl->num_buffers, (u64)(ISP_MAX_BUFFERS - ISP_MIN_FRAMES));
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&isp->bufs_pending), (size_t)ISP_MIN_FRAMES);
+	KUNIT_EXPECT_EQ(test, isp_rendered_in_flight(isp), (unsigned int)ISP_MAX_BUFFERS);
+	bl->num_buffers = 2;
+	for (unsigned int i = 0; i < 2; i++)
+		bl->buffers[i].iovas[0] = isp->discard[i]->iova;
+	KUNIT_ASSERT_EQ(test, ipc_bt_handle(isp, &chan), 0);
+	ipc_bt_complete(isp);
+	clear_bit(ISP_STATE_STREAMING, &isp->state);
+	isp_refill_work(&isp->refill_work);
+	KUNIT_EXPECT_FALSE(test, list_empty(&isp->bufs_pending));
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	isp->privacy_revoked = true;
+	isp_refill_work(&isp->refill_work);
+	KUNIT_EXPECT_FALSE(test, list_empty(&isp->bufs_pending));
+	isp->privacy_revoked = false;
+	isp_refill_work(&isp->refill_work);
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_pending));
+	KUNIT_EXPECT_EQ(test, isp_rendered_in_flight(isp), (unsigned int)ISP_MAX_BUFFERS);
+}
+
+/*
+ * Deferred P010/discard returns sitting on bufs_returned and meta_returned
+ * must be retired when streaming stops, so vb2 ownership is not leaked and
+ * no stale buffer or metadata bit survives into a later stream.
+ */
+static void isp_test_stop_streaming_releases_returned_buffers(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_format *fmt = isp_get_current_format(isp);
+	struct isp_test_stream_ops_state st = {};
+	struct isp_buffer *buf_ret, *buf_sub;
+	struct {
+		u64 type, count;
+		struct isp_buflist_buffer desc[2];
+	} report = {
+		.type = 2,
+		.count = 2,
+		.desc = {
+			{
+				.iovas = { 0x20000000, 0x203f4800 },
+				.num_planes = 2,
+				.pool_type = CISP_POOL_TYPE_RENDERED_SCL1,
+				.tag = 7,
+			},
+			{
+				.iovas = { 0x100000 },
+				.num_planes = 1,
+				.pool_type = CISP_POOL_TYPE_META,
+			},
+		},
+	};
+	struct isp_surf report_surf = {
+		.iova = 0x30000000,
+		.size = sizeof(report),
+		.virt = &report,
+	};
+	struct isp_channel chan = {
+		.req = {
+			.arg0 = report_surf.iova,
+			.arg1 = sizeof(report),
+			.arg2 = ISP_IPC_BUFEXC_FLAG_RENDER,
+		},
+	};
+
+	isp->hw = &isp_test_t6040;
+	fmt->version = 0x958;
+	fmt->pixelformat = V4L2_PIX_FMT_P010;
+	fmt->plane_size[0] = 4147200;
+	isp->fw_iova_mask = U64_MAX;
+	isp->bt_surf = &report_surf;
+	isp_test_init_mock_vbq(isp, &isp->vbq);
+	isp->active_vbq = &isp->vbq;
+
+	for (unsigned int i = 0; i < ISP_MAX_BUFFERS; i++) {
+		isp->meta_surfs[i] = kunit_kzalloc(test, sizeof(struct isp_surf),
+						   GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, isp->meta_surfs[i]);
+		isp->meta_surfs[i]->iova = 0x100000 + i * 0x1000;
+		isp->meta_surfs[i]->submitted = true;
+	}
+
+	buf_ret = isp_test_init_active_buf(test, isp, &isp->vbq);
+	buf_ret->surfs[0].iova = 0x10020000000ULL;
+	buf_ret->tag = 7;
+	list_add_tail(&buf_ret->link, &isp->bufs_submitted);
+
+	buf_sub = isp_test_init_active_buf(test, isp, &isp->vbq);
+	buf_sub->surfs[0].iova = 0x10021000000ULL;
+	buf_sub->tag = 8;
+	list_add_tail(&buf_sub->link, &isp->bufs_submitted);
+
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	KUNIT_ASSERT_EQ(test, ipc_bt_handle(isp, &chan), 0);
+	KUNIT_ASSERT_FALSE(test, list_empty(&isp->bufs_returned));
+	KUNIT_ASSERT_TRUE(test, test_bit(0, &isp->meta_returned));
+	KUNIT_ASSERT_EQ(test, buf_ret->vb.vb2_buf.state, VB2_BUF_STATE_ACTIVE);
+
+	test->priv = &st;
+	kunit_activate_static_stub(test, apple_isp_stop_streaming_hw,
+				   isp_test_stub_stop_streaming_hw);
+
+	isp_vb2_stop_streaming(&isp->vbq);
+
+	KUNIT_EXPECT_EQ(test, st.stop_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_returned));
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_submitted));
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_pending));
+	KUNIT_EXPECT_EQ(test, isp->meta_returned, 0UL);
+	KUNIT_EXPECT_EQ(test, buf_ret->vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, buf_sub->vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, atomic_read(&isp->vbq.owned_by_drv_count), 0);
+
+	/*
+	 * A late or next-stream ipc_bt_complete() must not clear submitted on
+	 * a freshly submitted metadata surface using a stale meta_returned bit.
+	 */
+	isp->meta_surfs[0]->submitted = true;
+	ipc_bt_complete(isp);
+	KUNIT_EXPECT_TRUE(test, isp->meta_surfs[0]->submitted);
+}
+
+/*
+ * System suspend must move any deferred buffers on bufs_returned back to
+ * bufs_pending on healthy suspend (so resume resubmits or releases them),
+ * and retire them on broken-stream suspend.
+ */
+static void isp_test_suspend_handles_returned_buffers(struct kunit *test)
+{
+	struct isp_test_stream_ops_state st = {};
+	struct apple_isp *isp;
+	struct isp_buffer *buf_ret, *buf_sub;
+
+	test->priv = &st;
+	kunit_activate_static_stub(test, apple_isp_start_streaming,
+				   isp_test_stub_start_streaming);
+	kunit_activate_static_stub(test, apple_isp_stop_streaming_hw,
+				   isp_test_stub_stop_streaming_hw);
+
+	/* Healthy suspend followed by a failed resume. */
+	isp = isp_test_alloc(test);
+	isp_test_init_mock_vbq(isp, &isp->vbq);
+	isp->active_vbq = &isp->vbq;
+	buf_ret = isp_test_init_active_buf(test, isp, &isp->vbq);
+	buf_sub = isp_test_init_active_buf(test, isp, &isp->vbq);
+	list_add_tail(&buf_ret->link, &isp->bufs_returned);
+	list_add_tail(&buf_sub->link, &isp->bufs_submitted);
+	__set_bit(1, &isp->meta_returned);
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+
+	KUNIT_ASSERT_EQ(test, apple_isp_video_suspend(isp), 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_returned));
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_submitted));
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&isp->bufs_pending), (size_t)2);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    list_first_entry(&isp->bufs_pending,
+					     struct isp_buffer, link),
+			    buf_ret);
+	KUNIT_EXPECT_EQ(test, isp->meta_returned, 0UL);
+	KUNIT_EXPECT_EQ(test, buf_ret->vb.vb2_buf.state, VB2_BUF_STATE_ACTIVE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&isp->vbq.owned_by_drv_count), 2);
+
+	st.start_ret = -EIO;
+	KUNIT_ASSERT_EQ(test, apple_isp_video_resume(isp), 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_pending));
+	KUNIT_EXPECT_EQ(test, buf_ret->vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, buf_sub->vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, atomic_read(&isp->vbq.owned_by_drv_count), 0);
+
+	/* Broken-stream suspend must immediately retire bufs_returned too. */
+	isp = isp_test_alloc(test);
+	isp_test_init_mock_vbq(isp, &isp->vbq);
+	isp->active_vbq = &isp->vbq;
+	buf_ret = isp_test_init_active_buf(test, isp, &isp->vbq);
+	list_add_tail(&buf_ret->link, &isp->bufs_returned);
+	__set_bit(2, &isp->meta_returned);
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	WRITE_ONCE(isp->ipc_error, -EIO);
+
+	KUNIT_ASSERT_EQ(test, apple_isp_video_suspend(isp), 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_returned));
+	KUNIT_EXPECT_EQ(test, isp->meta_returned, 0UL);
+	KUNIT_EXPECT_EQ(test, buf_ret->vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, atomic_read(&isp->vbq.owned_by_drv_count), 0);
+}
+
+/*
+ * Tearing down discard reserve surfaces must drain isp->recycle before
+ * releasing the surfaces so no freed discard surface remains linked on
+ * isp->recycle and any pending recycled metadata surface is unsubmitted.
+ */
+static void isp_test_free_discard_drains_recycle(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_surf *discard[ISP_MIN_FRAMES];
+	struct isp_surf *meta;
+
+	INIT_LIST_HEAD(&isp->recycle);
+	for (unsigned int i = 0; i < ISP_MIN_FRAMES; i++) {
+		discard[i] = kunit_kzalloc(test, sizeof(*discard[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, discard[i]);
+		refcount_set(&discard[i]->refcount, 2);
+		discard[i]->submitted = true;
+		isp->discard[i] = discard[i];
+	}
+	meta = kunit_kzalloc(test, sizeof(*meta), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, meta);
+	meta->submitted = true;
+
+	list_add_tail(&discard[0]->head, &isp->recycle);
+	list_add_tail(&meta->head, &isp->recycle);
+
+	isp_free_discard(isp);
+
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->recycle));
+	KUNIT_EXPECT_FALSE(test, discard[0]->submitted);
+	KUNIT_EXPECT_FALSE(test, meta->submitted);
+	for (unsigned int i = 0; i < ISP_MIN_FRAMES; i++) {
+		KUNIT_EXPECT_NULL(test, isp->discard[i]);
+		KUNIT_EXPECT_EQ(test, refcount_read(&discard[i]->refcount), 1U);
+	}
+}
+
 static struct kunit_case isp_v4l2_test_cases[] = {
+	KUNIT_CASE(isp_test_nv12_starvation),
+	KUNIT_CASE(isp_test_stop_streaming_releases_returned_buffers),
+	KUNIT_CASE(isp_test_suspend_handles_returned_buffers),
+	KUNIT_CASE(isp_test_free_discard_drains_recycle),
 	KUNIT_CASE(isp_test_suspend_skips_restart_on_broken_stream),
+	KUNIT_CASE(isp_test_resume_restarts_after_clean_shutdown),
 	KUNIT_CASE(isp_test_resume_skips_restart_if_broken_during_sleep),
 	KUNIT_CASE(isp_test_buf_queue_ipc_failed_stops_streaming),
 	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),
+	KUNIT_CASE(isp_test_nv12_t8103_last_lease_requeue),
 	KUNIT_CASE(isp_test_submit_meta_pools),
 	KUNIT_CASE(isp_test_p010_report_defers_completion),
 	KUNIT_CASE(isp_test_p010_mode_selection),

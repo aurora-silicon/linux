@@ -10,6 +10,7 @@
  */
 #include <linux/err.h>
 #include <linux/gfp.h>
+#include <linux/list.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -109,6 +110,79 @@ void ane_fw_pages_free(struct page **pages, size_t size)
 	kvfree(pages);
 }
 EXPORT_SYMBOL_GPL(ane_fw_pages_free);
+
+struct ane_fw_window_held {
+	struct list_head entry;
+	struct drm_mm_node node;
+};
+
+void ane_fw_window_init(struct ane_fw_window *w, u64 start, u64 size)
+{
+	drm_mm_init(&w->mm, start, size);
+	INIT_LIST_HEAD(&w->held);
+	w->held_bytes = 0;
+}
+EXPORT_SYMBOL_GPL(ane_fw_window_init);
+
+static bool ane_fw_window_release_oldest(struct ane_fw_window *w)
+{
+	struct ane_fw_window_held *held;
+
+	held = list_first_entry_or_null(&w->held, struct ane_fw_window_held, entry);
+	if (!held)
+		return false;
+	list_del(&held->entry);
+	w->held_bytes -= held->node.size;
+	drm_mm_remove_node(&held->node);
+	kfree(held);
+	return true;
+}
+
+void ane_fw_window_fini(struct ane_fw_window *w)
+{
+	while (ane_fw_window_release_oldest(w))
+		;
+	drm_mm_takedown(&w->mm);
+}
+EXPORT_SYMBOL_GPL(ane_fw_window_fini);
+
+/* The lowest free range. Held ranges are used only when nothing else fits. */
+int ane_fw_window_insert(struct ane_fw_window *w, struct drm_mm_node *node, size_t size)
+{
+	int ret;
+
+	do {
+		ret = drm_mm_insert_node_generic(&w->mm, node, size, SZ_16K, 0,
+						 DRM_MM_INSERT_LOW);
+	} while (ret == -ENOSPC && ane_fw_window_release_oldest(w));
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ane_fw_window_insert);
+
+/* Give back a range whose memory is unmapped, and hold it back for a while. */
+void ane_fw_window_give_back(struct ane_fw_window *w, struct drm_mm_node *node)
+{
+	struct ane_fw_window_held *held = kzalloc_obj(*held), *oldest;
+
+	if (held) {
+		held->node.start = node->start;
+		held->node.size = node->size;
+	}
+	drm_mm_remove_node(node);
+	/* Without a record of it, the range is free at once. */
+	if (!held || drm_mm_reserve_node(&w->mm, &held->node)) {
+		kfree(held);
+		return;
+	}
+	list_add_tail(&held->entry, &w->held);
+	w->held_bytes += held->node.size;
+	oldest = list_first_entry(&w->held, struct ane_fw_window_held, entry);
+	while (w->held_bytes - oldest->node.size >= ANE_FW_WINDOW_HOLD) {
+		ane_fw_window_release_oldest(w);
+		oldest = list_first_entry(&w->held, struct ane_fw_window_held, entry);
+	}
+}
+EXPORT_SYMBOL_GPL(ane_fw_window_give_back);
 
 MODULE_DESCRIPTION("Discontiguous page backing for Apple Neural Engine buffers");
 MODULE_LICENSE("Dual MIT/GPL");

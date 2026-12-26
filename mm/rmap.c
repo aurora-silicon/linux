@@ -75,7 +75,6 @@
 #include <linux/userfaultfd_k.h>
 #include <linux/mm_inline.h>
 #include <linux/oom.h>
-#include <linux/mm_subpage.h>
 
 #include <asm/tlb.h>
 
@@ -84,22 +83,18 @@
 
 #include "internal.h"
 #include "swap.h"
-#include "user-subpage-internal.h"
+#include "user-subpage-rmap.h"
 
 static struct kmem_cache *anon_vma_cachep;
 static struct kmem_cache *anon_vma_chain_cachep;
 
-static inline struct anon_vma *anon_vma_alloc(struct vm_area_struct *vma)
+static inline struct anon_vma *anon_vma_alloc(void)
 {
 	struct anon_vma *anon_vma;
 
 	anon_vma = kmem_cache_alloc(anon_vma_cachep, GFP_KERNEL);
 	if (anon_vma) {
 		atomic_set(&anon_vma->refcount, 1);
-#ifdef CONFIG_MM_SUBPAGE
-		anon_vma->min_folio_order =
-			max_t(unsigned int, mm_page_shift(vma->vm_mm), PAGE_SHIFT) - PAGE_SHIFT;
-#endif
 		anon_vma->num_children = 0;
 		anon_vma->num_active_vmas = 0;
 		anon_vma->parent = anon_vma;
@@ -204,9 +199,10 @@ int __anon_vma_prepare(struct vm_area_struct *vma)
 	anon_vma = find_mergeable_anon_vma(vma);
 	allocated = NULL;
 	if (!anon_vma) {
-		anon_vma = anon_vma_alloc(vma);
+		anon_vma = anon_vma_alloc();
 		if (unlikely(!anon_vma))
 			goto out_enomem_free_avc;
+		mm_subpage_init_anon_vma(anon_vma, vma);
 		anon_vma->num_children++; /* self-parent link for new root */
 		allocated = anon_vma;
 	}
@@ -214,7 +210,7 @@ int __anon_vma_prepare(struct vm_area_struct *vma)
 	anon_vma_lock_write(anon_vma);
 	/* page_table_lock to protect against threads */
 	spin_lock(&mm->page_table_lock);
-	if (likely(!vma->anon_vma)) {
+	if (likely(!vma_has_anon_rmap(vma))) {
 		/*
 		 * Make anon_vma fields visible before anon_vma is published.
 		 * Paired with an address dependency in reusable_anon_vma().
@@ -252,36 +248,34 @@ static void check_anon_vma_clone(struct vm_area_struct *dst,
 	VM_WARN_ON_ONCE(operation != VMA_OP_FORK && dst->vm_mm != src->vm_mm);
 
 	/* If we have anything to do src->anon_vma must be provided. */
-	VM_WARN_ON_ONCE(!src->anon_vma && !list_empty(&src->anon_vma_chain));
-	VM_WARN_ON_ONCE(!src->anon_vma && dst->anon_vma);
+	VM_WARN_ON_ONCE(!vma_has_anon_rmap(src) && !list_empty(&src->anon_vma_chain));
+	VM_WARN_ON_ONCE(!vma_has_anon_rmap(src) && vma_has_anon_rmap(dst));
 	/* We are establishing a new anon_vma_chain. */
 	VM_WARN_ON_ONCE(!list_empty(&dst->anon_vma_chain));
 	/*
 	 * On fork, dst->anon_vma is set NULL (temporarily). Otherwise, anon_vma
 	 * must be the same across dst and src.
 	 */
-	VM_WARN_ON_ONCE(dst->anon_vma && dst->anon_vma != src->anon_vma);
+	VM_WARN_ON_ONCE(vma_has_anon_rmap(dst) && dst->anon_vma != src->anon_vma);
 	/*
 	 * Essentially equivalent to above - if not a no-op, we should expect
 	 * dst->anon_vma to be set for everything except a fork.
 	 */
-	VM_WARN_ON_ONCE(operation != VMA_OP_FORK && src->anon_vma &&
-			!dst->anon_vma);
+	VM_WARN_ON_ONCE(operation != VMA_OP_FORK && vma_has_anon_rmap(src) &&
+			!vma_has_anon_rmap(dst));
 	/* For the anon_vma to be compatible, it can only be singular. */
 	VM_WARN_ON_ONCE(operation == VMA_OP_MERGE_UNFAULTED &&
 			!list_is_singular(&src->anon_vma_chain));
-#ifdef CONFIG_PER_VMA_LOCK
 	/* Only merging an unfaulted VMA leaves the destination attached. */
 	VM_WARN_ON_ONCE(operation != VMA_OP_MERGE_UNFAULTED &&
 			vma_is_attached(dst));
-#endif
 }
 
 static void maybe_reuse_anon_vma(struct vm_area_struct *dst,
 		struct anon_vma *anon_vma)
 {
 	/* If already populated, nothing to do.*/
-	if (dst->anon_vma)
+	if (vma_has_anon_rmap(dst))
 		return;
 
 	/*
@@ -335,7 +329,7 @@ int anon_vma_clone(struct vm_area_struct *dst, struct vm_area_struct *src,
 
 	check_anon_vma_clone(dst, src, operation);
 
-	if (!active_anon_vma)
+	if (!vma_has_anon_rmap(src))
 		return 0;
 
 	/*
@@ -392,15 +386,16 @@ int anon_vma_fork(struct vm_area_struct *vma, struct vm_area_struct *pvma)
 	int rc;
 
 	/* Don't bother if the parent process has no anon_vma here. */
-	if (!pvma->anon_vma)
+	if (!vma_has_anon_rmap(pvma))
 		return 0;
 
 	/* Drop inherited anon_vma, we'll reuse existing or allocate new. */
 	vma->anon_vma = NULL;
 
-	anon_vma = anon_vma_alloc(vma);
+	anon_vma = anon_vma_alloc();
 	if (!anon_vma)
 		return -ENOMEM;
+	mm_subpage_init_anon_vma(anon_vma, vma);
 	avc = anon_vma_chain_alloc(GFP_KERNEL);
 	if (!avc) {
 		put_anon_vma(anon_vma);
@@ -413,7 +408,7 @@ int anon_vma_fork(struct vm_area_struct *vma, struct vm_area_struct *pvma)
 	 */
 	rc = anon_vma_clone(vma, pvma, VMA_OP_FORK);
 	/* An error arose or an existing anon_vma was reused, all done then. */
-	if (rc || vma->anon_vma) {
+	if (rc || vma_has_anon_rmap(vma)) {
 		put_anon_vma(anon_vma);
 		anon_vma_chain_free(avc);
 		return rc;
@@ -632,38 +627,6 @@ out:
 	return anon_vma;
 }
 
-#ifdef CONFIG_MM_SUBPAGE
-/*
- * The caller retains the folio; splitting rechecks the order under its lock.
- * May sleep when dropping the temporary anon-vma reference.
- */
-unsigned int folio_anon_min_order(struct folio *folio)
-{
-	struct anon_vma *anon_vma = NULL;
-	unsigned long mapping;
-	unsigned int order = 0;
-
-	/* Also used by memory-failure callers before they lock the folio. */
-	rcu_read_lock();
-	mapping = (unsigned long)READ_ONCE(folio->mapping);
-	if ((mapping & FOLIO_MAPPING_FLAGS) != FOLIO_MAPPING_ANON || !folio_mapped(folio))
-		goto out;
-	anon_vma = (struct anon_vma *)(mapping - FOLIO_MAPPING_ANON);
-	if (!atomic_inc_not_zero(&anon_vma->refcount)) {
-		anon_vma = NULL;
-		goto out;
-	}
-	/* Revalidate against unmap/reuse of the RCU-typesafe anon_vma slab. */
-	if (folio_mapped(folio) && mapping == (unsigned long)READ_ONCE(folio->mapping))
-		order = anon_vma->min_folio_order;
-out:
-	rcu_read_unlock();
-	if (anon_vma)
-		put_anon_vma(anon_vma);
-	return order;
-}
-#endif
-
 /*
  * Similar to folio_get_anon_vma() except it locks the anon_vma.
  *
@@ -771,22 +734,12 @@ void try_to_unmap_flush_dirty(void)
 		try_to_unmap_flush();
 }
 
-/*
- * Bits 0-14 of mm->tlb_flush_batched record pending generations.
- * Bits 16-30 of mm->tlb_flush_batched bit record flushed generations.
- */
-#define TLB_FLUSH_BATCH_FLUSHED_SHIFT	16
-#define TLB_FLUSH_BATCH_PENDING_MASK			\
-	((1 << (TLB_FLUSH_BATCH_FLUSHED_SHIFT - 1)) - 1)
-#define TLB_FLUSH_BATCH_PENDING_LARGE			\
-	(TLB_FLUSH_BATCH_PENDING_MASK / 2)
-
 static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
 		unsigned long start, unsigned long end)
 {
 	struct tlbflush_unmap_batch *tlb_ubc = &current->tlb_ubc;
-	int batch;
 	bool writable = pte_dirty(pteval);
+	unsigned int pending, flushed;
 
 	if (!pte_accessible(mm, pteval))
 		return;
@@ -795,23 +748,21 @@ static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
 	tlb_ubc->flush_required = true;
 
 	/*
-	 * Ensure compiler does not re-order the setting of tlb_flush_batched
+	 * Ensure compiler does not re-order the pending count update
 	 * before the PTE is cleared.
 	 */
 	barrier();
-	batch = atomic_read(&mm->tlb_flush_batched);
-retry:
-	if ((batch & TLB_FLUSH_BATCH_PENDING_MASK) > TLB_FLUSH_BATCH_PENDING_LARGE) {
-		/*
-		 * Prevent `pending' from catching up with `flushed' because of
-		 * overflow.  Reset `pending' and `flushed' to be 1 and 0 if
-		 * `pending' becomes large.
-		 */
-		if (!atomic_try_cmpxchg(&mm->tlb_flush_batched, &batch, 1))
-			goto retry;
-	} else {
-		atomic_inc(&mm->tlb_flush_batched);
-	}
+	atomic_inc(&mm->tlb_flush_batch_pending);
+
+	/*
+	 * If no flusher ran for a long time, "pending" could wrap around and
+	 * catch up with "flushed". Move "flushed" forward to prevent that.
+	 */
+	pending = atomic_read(&mm->tlb_flush_batch_pending);
+	flushed = atomic_read(&mm->tlb_flush_batch_flushed);
+	if (unlikely(pending - flushed > INT_MAX))
+		/* Pairs with atomic_read_acquire() in flush_tlb_batched_pending() */
+		atomic_set_release(&mm->tlb_flush_batch_flushed, pending - 1);
 
 	/*
 	 * If the PTE was dirty then it's best to assume it's writable. The
@@ -845,25 +796,29 @@ static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
  * if required. This will cost one additional flush per reclaim cycle paid
  * by the first operation at risk such as mprotect and mumap.
  *
- * This must be called under the PTL so that an access to tlb_flush_batched
- * that is potentially a "reclaim vs mprotect/munmap/etc" race will synchronise
+ * This must be called under the PTL so that an access to the batch counters
+ * that is potentially a "reclaim vs mprotect/munmap/etc" race will synchronize
  * via the PTL.
  */
 void flush_tlb_batched_pending(struct mm_struct *mm)
 {
-	int batch = atomic_read(&mm->tlb_flush_batched);
-	int pending = batch & TLB_FLUSH_BATCH_PENDING_MASK;
-	int flushed = batch >> TLB_FLUSH_BATCH_FLUSHED_SHIFT;
+	/*
+	 * Read flushed before pending. Pairs with atomic_set_release() in
+	 * set_tlb_ubc_flush_pending(), which updates flushed without a flush.
+	 */
+	const int flushed = atomic_read_acquire(&mm->tlb_flush_batch_flushed);
+	const int pending = atomic_read(&mm->tlb_flush_batch_pending);
 
-	if (pending != flushed) {
-		flush_tlb_mm(mm);
-		/*
-		 * If the new TLB flushing is pending during flushing, leave
-		 * mm->tlb_flush_batched as is, to avoid losing flushing.
-		 */
-		atomic_cmpxchg(&mm->tlb_flush_batched, batch,
-			       pending | (pending << TLB_FLUSH_BATCH_FLUSHED_SHIFT));
-	}
+	if (pending == flushed)
+		return;
+
+	flush_tlb_mm(mm);
+	/*
+	 * Only set "flushed" equal to "pending" after flushing the TLB.
+	 * Racing flushers that store an older value can only cause an extra
+	 * flush.
+	 */
+	atomic_set(&mm->tlb_flush_batch_flushed, pending);
 }
 #else
 static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
@@ -898,20 +853,17 @@ static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
 unsigned long page_address_in_vma(const struct folio *folio,
 		const struct page *page, const struct vm_area_struct *vma)
 {
-#ifdef CONFIG_MM_SUBPAGE
 	unsigned long address;
 
-	if (folio_test_anon(folio) && !folio_test_large(folio) &&
-	    mm_subpage_address_in_vma(folio, vma, &address))
+	if (mm_subpage_page_address_in_vma(folio, vma, &address))
 		return address;
-#endif
 	if (folio_test_anon(folio)) {
 		struct anon_vma *anon_vma = folio_anon_vma(folio);
 		/*
 		 * Note: swapoff's unuse_vma() is more efficient with this
 		 * check, and needs it to match anon_vma when KSM is active.
 		 */
-		if (!vma->anon_vma || !anon_vma ||
+		if (!vma_has_anon_rmap(vma) || !anon_vma ||
 		    vma->anon_vma->root != anon_vma->root)
 			return -EFAULT;
 		/* KSM folios don't reach here because of the !anon_vma check */
@@ -959,6 +911,10 @@ struct folio_referenced_arg {
 	int referenced;
 	vma_flags_t vma_flags;
 	struct mem_cgroup *memcg;
+#ifdef CONFIG_MM_SUBPAGE
+	/* Pointer identity only; never dereferenced across anon_vma locks. */
+	struct vm_area_struct *first_ref_vma;
+#endif
 };
 
 /*
@@ -972,6 +928,7 @@ static bool folio_referenced_one(struct folio *folio,
 	DEFINE_FOLIO_RMAP_WALK(pvmw, folio, vma, rmap, 0);
 	int ptes = 0, referenced = 0;
 	unsigned int nr;
+	pte_t pteval;
 
 	while (page_vma_mapped_walk(&pvmw)) {
 		address = pvmw.address;
@@ -1017,19 +974,16 @@ static bool folio_referenced_one(struct folio *folio,
 			return false;
 		}
 
-		if (pvmw.pte && folio_test_large(folio)) {
-			const unsigned long end_addr = pmd_addr_end_mm(vma->vm_mm,
-								      address, vma->vm_end);
-			const unsigned int max_nr = (end_addr - address) >> mm_page_shift(vma->vm_mm);
-			pte_t pteval = ptep_get(pvmw.pte);
+		if (pvmw.pte)
+			pteval = ptep_get(pvmw.pte);
 
-#ifdef CONFIG_MM_SUBPAGE
-			if (mm_page_size(vma->vm_mm) != PAGE_SIZE)
-				nr = folio_subpage_pte_batch(vma, folio, pvmw.pte,
-							    pteval, max_nr, 0);
-			else
-#endif
-				nr = folio_pte_batch(folio, pvmw.pte, pteval, max_nr);
+		if (pvmw.pte && pte_present(pteval) && folio_test_large(folio)) {
+			const unsigned long end_addr = pte_table_clamped_end_mm(vma->vm_mm,
+								address, vma->vm_end);
+			const unsigned int max_nr = (end_addr - address) >> mm_page_shift(vma->vm_mm);
+
+			nr = folio_rmap_pte_batch(vma, folio, pvmw.pte, pteval,
+						  max_nr);
 		}
 
 		/*
@@ -1037,11 +991,23 @@ static bool folio_referenced_one(struct folio *folio,
 		 * are. —they could be on active/inactive lists or on MGLRU. So the
 		 * simplest approach is to disable this look-around optimization.
 		 */
-		if (lru_gen_enabled() && !lru_gen_switching() && pvmw.pte) {
+		if (lru_gen_enabled() && !lru_gen_switching() && pvmw.pte &&
+		    pte_present(pteval)) {
 			if (lru_gen_look_around(&pvmw, nr))
 				referenced++;
 		} else if (pvmw.pte) {
-			if (clear_flush_young_ptes_notify(vma, address, pvmw.pte, nr))
+			bool young = false;
+
+			/*
+			 * PFN swap PTEs, such as device-exclusive ones, that
+			 * actually map pages are "old" from a CPU perspective.
+			 * The MMU notifier takes care of any device aspects.
+			 */
+			if (pte_present(pteval))
+				young = clear_flush_young_ptes(vma, address, pvmw.pte, nr);
+			young |= mmu_notifier_clear_flush_young(vma->vm_mm, address,
+								address + nr * mm_page_size(vma->vm_mm));
+			if (young)
 				referenced++;
 		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
 			if (pmdp_clear_flush_young_notify(vma, address,
@@ -1076,7 +1042,18 @@ static bool folio_referenced_one(struct folio *folio,
 	if (referenced) {
 		vma_flags_t vma_flags = vma->flags;
 
+#ifdef CONFIG_MM_SUBPAGE
+		if (!rmap.subpage) {
+			pra->referenced++;
+		} else if (!pra->first_ref_vma) {
+			pra->first_ref_vma = vma;
+			pra->referenced = 1;
+		} else if (pra->first_ref_vma != vma) {
+			pra->referenced++;
+		}
+#else
 		pra->referenced++;
+#endif
 		vma_flags_clear(&vma_flags, VMA_LOCKED_BIT);
 		vma_flags_set_mask(&pra->vma_flags, vma_flags);
 	}
@@ -1762,153 +1739,6 @@ void folio_add_new_anon_rmap(struct folio *folio, struct vm_area_struct *vma,
 	mod_mthp_stat(folio_order(folio), MTHP_STAT_NR_ANON, 1);
 }
 
-#ifdef CONFIG_MM_SUBPAGE
-static int __mm_subpage_add_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *vma,
-			    unsigned long address, bool new)
-{
-	struct folio *folio = mm_subpage_folio(subpage);
-	struct page *page = mm_subpage_page(subpage);
-	int ret;
-
-	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
-	if (mm_page_shift(vma->vm_mm) != mm_subpage_shift(subpage) || !vma->anon_vma ||
-	    address < vma->vm_start || address >= vma->vm_end ||
-	    !IS_ALIGNED(address, mm_subpage_size(subpage)))
-		return -EINVAL;
-	if (mm_subpage_anon_root(subpage)) {
-		if (mm_subpage_is_droppable(subpage) != !!(vma->vm_flags & VM_DROPPABLE))
-			return -EINVAL;
-		if (!folio_test_anon(folio) || folio_test_ksm(folio) ||
-		    PageAnonExclusive(page))
-			return -EINVAL;
-	} else {
-		bool was_anon = folio_test_anon(folio);
-
-		/* Swap-cache folios can retain a stale, unmapped anon pointer. */
-		if (folio_mapped(folio) || folio_test_ksm(folio) ||
-		    (folio->mapping && !was_anon) ||
-		    (was_anon && PageAnonExclusive(page)))
-			return -EINVAL;
-		/* Slot references can survive the last VMA in this root. */
-		mm_subpage_hold_anon_root(subpage, vma->anon_vma->root,
-					  vma->vm_flags & VM_DROPPABLE);
-		/*
-		 * A restored folio is already visible in the swap cache. Other
-		 * faults may set PG_waiters while we hold its lock; preserve those
-		 * concurrent flag updates even when PG_swapbacked is already set.
-		 */
-		if (!(vma->vm_flags & VM_DROPPABLE))
-			folio_set_swapbacked(folio);
-		/* Neighboring slots may acquire different fork/COW relationships. */
-		__folio_set_anon(folio, vma, address, false);
-		if (!was_anon)
-			mod_mthp_stat(folio_order(folio), MTHP_STAT_NR_ANON, 1);
-	}
-	ret = mm_subpage_bind_rmap(subpage, vma, address,
-				   GFP_NOWAIT | __GFP_NOWARN);
-	if (ret)
-		return ret;
-	atomic_inc(&subpage->mapcount);
-	/* Identity was checked per slot, not against the folio's linear anchor. */
-	__folio_add_rmap(folio, page, 1, vma, PGTABLE_LEVEL_PTE);
-	if (!new && !folio_test_large(folio))
-		mlock_vma_folio(folio, vma);
-	return 0;
-}
-
-int mm_subpage_add_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *vma,
-			    unsigned long address)
-{
-	return __mm_subpage_add_anon_rmap(subpage, vma, address, false);
-}
-
-/* Caller adds this fresh folio to LRU and accounts its locked leaves together. */
-int mm_subpage_add_new_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *vma,
-				unsigned long address)
-{
-	return __mm_subpage_add_anon_rmap(subpage, vma, address, true);
-}
-
-void mm_subpage_add_new_anon_rmap_large(struct folio *folio,
-		struct mm_subpage_owner **owners, unsigned int nr_owners,
-		struct vm_area_struct *vma, unsigned long address)
-{
-	unsigned int slots_per_page = PAGE_SIZE >> mm_page_shift(vma->vm_mm);
-	unsigned int k, s;
-
-	VM_WARN_ON_FOLIO(!folio_test_large(folio), folio);
-	VM_WARN_ON_FOLIO(folio_nr_pages(folio) != nr_owners, folio);
-	VM_WARN_ON_FOLIO(folio_test_pmd_mappable(folio), folio);
-	VM_WARN_ON_ONCE(address < vma->vm_start ||
-			address + folio_size(folio) > vma->vm_end);
-
-	if (!folio_test_swapbacked(folio) && !(vma->vm_flags & VM_DROPPABLE))
-		__folio_set_swapbacked(folio);
-	__folio_set_anon(folio, vma, address, false);
-
-	for (k = 0; k < nr_owners; k++) {
-		struct page *page = folio_page(folio, k);
-
-		mm_subpage_owner_set_anon_root(owners[k], vma->anon_vma->root,
-					       !!(vma->vm_flags & VM_DROPPABLE));
-		for (s = 0; s < slots_per_page; s++)
-			atomic_set(&mm_subpage_owner_slot(owners[k], s)->mapcount, 1);
-		if (IS_ENABLED(CONFIG_PAGE_MAPCOUNT))
-			atomic_set(&page->_mapcount, slots_per_page - 1);
-	}
-
-	folio_set_large_mapcount(folio, nr_owners, vma);
-	for (s = 1; s < slots_per_page; s++)
-		folio_add_large_mapcount(folio, nr_owners, vma);
-	if (IS_ENABLED(CONFIG_PAGE_MAPCOUNT))
-		atomic_set(&folio->_nr_pages_mapped, nr_owners);
-
-	__folio_mod_stat(folio, nr_owners, 0);
-	mod_mthp_stat(folio_order(folio), MTHP_STAT_NR_ANON, 1);
-}
-
-void mm_subpage_remove_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *vma)
-{
-	struct folio *folio = mm_subpage_folio(subpage);
-
-	VM_BUG_ON_FOLIO(atomic_read(&subpage->mapcount) <= 0, folio);
-	atomic_dec(&subpage->mapcount);
-	folio_remove_rmap_pte(folio, mm_subpage_page(subpage), vma);
-}
-
-int mm_subpage_dup_anon_rmap(struct mm_subpage *subpage,
-		struct vm_area_struct *dst, struct vm_area_struct *src, unsigned long address)
-{
-	struct folio *folio = mm_subpage_folio(subpage);
-	struct page *page = mm_subpage_page(subpage);
-	struct vm_page_offset pos;
-	int ret;
-
-	mmap_assert_write_locked(src->vm_mm);
-	mmap_assert_write_locked(dst->vm_mm);
-	if (mm_page_shift(src->vm_mm) != mm_subpage_shift(subpage) ||
-	    mm_page_shift(dst->vm_mm) != mm_subpage_shift(subpage) ||
-	    !src->anon_vma || !dst->anon_vma || !folio_test_anon(folio) ||
-	    folio_test_ksm(folio) || PageAnonExclusive(page) ||
-	    address < dst->vm_start || address >= dst->vm_end ||
-	    address < src->vm_start || address >= src->vm_end)
-		return -EINVAL;
-	pos = vma_anon_page_offset_at(dst, address);
-	/* Both mmap locks and the source PTE stabilize this slot's identity. */
-	if (!mm_subpage_match_rmap(subpage, dst, address) ||
-	    src->anon_vma->root != dst->anon_vma->root ||
-	    !vm_page_offset_equal(pos, vma_anon_page_offset_at(src, address)))
-		return -EINVAL;
-	/* A pin in a neighboring physical slot does not share this slot. */
-	if (!mm_subpage_try_share(subpage))
-		return -EBUSY;
-	ret = folio_try_dup_anon_rmap_pte(folio, page, dst, src);
-	if (!ret)
-		atomic_inc(&subpage->mapcount);
-	return ret;
-}
-#endif
-
 static __always_inline void __folio_add_file_rmap(struct folio *folio,
 		struct page *page, int nr_pages, struct vm_area_struct *vma,
 		enum pgtable_level level)
@@ -2161,11 +1991,8 @@ static inline unsigned int folio_unmap_pte_batch(struct folio *folio,
 	struct vm_area_struct *vma = pvmw->vma;
 	unsigned int max_nr;
 
-#ifdef CONFIG_MM_SUBPAGE
-	/* Native PFN batching advances physical pages, not 4K file quarters. */
-	if (mm_page_size(vma->vm_mm) < PAGE_SIZE)
+	if (IS_ENABLED(CONFIG_MM_SUBPAGE) && mm_page_size(vma->vm_mm) < PAGE_SIZE)
 		return 1;
-#endif
 
 	if (flags & TTU_HWPOISON)
 		return 1;
@@ -2173,7 +2000,7 @@ static inline unsigned int folio_unmap_pte_batch(struct folio *folio,
 		return 1;
 
 	/* We may only batch within a single VMA and a single page table. */
-	end_addr = pmd_addr_end_mm(vma->vm_mm, addr, vma->vm_end);
+	end_addr = pte_table_clamped_end_mm(vma->vm_mm, addr, vma->vm_end);
 	max_nr = (end_addr - addr) >> mm_page_shift(vma->vm_mm);
 
 	/* We only support lazyfree or file folios batching for now ... */
@@ -2358,7 +2185,7 @@ static bool ttu_anon_swapbacked_folio(struct vm_area_struct *vma,
 {
 	const bool anon_exclusive = folio_test_anon(folio) &&
 				    PageAnonExclusive(page);
-	swp_entry_t entry = page_swap_entry(page);
+	swp_entry_t entry = folio_page_swap_entry(folio, page);
 	struct mm_struct *mm = vma->vm_mm;
 
 	if (folio_dup_swap_range(folio, page, mm_pte_native_pages(mm)) < 0)
@@ -2408,115 +2235,6 @@ static bool ttu_anon_folio(struct vm_area_struct *vma, struct folio *folio,
 					 pteval);
 }
 
-#ifdef CONFIG_MM_SUBPAGE
-/* Folio and PTE locks held. Each PTE takes one reference to a native swap entry. */
-static bool try_to_unmap_subpage(struct folio *folio, struct vm_area_struct *vma,
-				struct page_vma_mapped_walk *pvmw, enum ttu_flags flags)
-{
-	struct mm_struct *mm = vma->vm_mm;
-	unsigned long address = pvmw->address, end = address + mm_page_size(mm);
-	struct mm_subpage *slot;
-	pte_t pte = ptep_get(pvmw->pte), swapped;
-	swp_entry_t entry;
-	bool exclusive, ret = false;
-
-	if (!pte_present(pte))
-		return false;
-	slot = mm_subpage_get_from_phys(pte_phys_mm(mm, pte));
-	if (WARN_ON_ONCE(!slot))
-		return false;
-	if (folio_test_hwpoison(folio) && (flags & TTU_HWPOISON)) {
-		flush_cache_range(vma, address, end);
-		pte = ptep_get_and_clear(mm, address, pvmw->pte);
-		/* Retained references keep their slot, but no CPU may keep its PTE. */
-		flush_tlb_range(vma, address, end);
-		if (pte_dirty(pte))
-			folio_mark_dirty(folio);
-		update_hiwater_rss(mm);
-		dec_mm_counter(mm, MM_ANONPAGES);
-		set_pte_at(mm, address, pvmw->pte,
-			   swp_entry_to_pte(make_hwpoison_entry(&folio->page)));
-		mm_subpage_remove_anon_rmap(slot, vma);
-		mm_subpage_put(slot); /* Removed PTE reference, after invalidation. */
-		ret = true;
-		goto out;
-	}
-	if ((vma->vm_flags & VM_DROPPABLE) || mm_subpage_is_lazyfree(slot)) {
-		flush_cache_range(vma, address, end);
-		pte = ptep_get_and_clear(mm, address, pvmw->pte);
-		/* A released quarter can be reused before its native folio is freed. */
-		flush_tlb_range(vma, address, end);
-		smp_mb();
-		if (((vma->vm_flags & VM_DROPPABLE) || !pte_dirty(pte)) &&
-		    mm_subpage_discardable(slot) &&
-		    arch_unmap_one(mm, vma, address, pte) >= 0) {
-			update_hiwater_rss(mm);
-			dec_mm_counter(mm, MM_ANONPAGES);
-			mm_subpage_remove_anon_rmap(slot, vma);
-			mm_subpage_put(slot); /* Removed PTE reference. */
-			ret = true;
-			goto out;
-		}
-		set_pte_at(mm, address, pvmw->pte, pte);
-		/* A retained reference alone does not cancel clean lazyfree data. */
-		if ((vma->vm_flags & VM_DROPPABLE) || !pte_dirty(pte))
-			goto out;
-		mm_subpage_cancel_lazyfree(slot);
-		folio_mark_dirty(folio);
-	}
-	if (!folio_test_swapbacked(folio)) {
-		/* A write cancelled whole-folio lazy reclaim. */
-		folio_set_swapbacked(folio);
-		goto out;
-	}
-	if (!folio_test_swapcache(folio))
-		goto out;
-	if (WARN_ON_ONCE(folio_test_large(folio)))
-		goto out;
-	entry = page_swap_entry(mm_subpage_page(slot));
-	if (swap_subpage_dup(entry, mm_subpage_offset(slot)) < 0)
-		goto out;
-	flush_cache_range(vma, address, end);
-	pte = ptep_get_and_clear(mm, address, pvmw->pte);
-	if (should_defer_flush(mm, flags))
-		set_tlb_ubc_flush_pending(mm, pte, address, end);
-	else
-		flush_tlb_range(vma, address, end);
-	if (pte_dirty(pte))
-		folio_mark_dirty(folio);
-	/* The PTE lock serializes fork and this slot's ownership transfer. */
-	exclusive = mm_subpage_is_exclusive(slot);
-	if (arch_unmap_one(mm, vma, address, pte) < 0 || !mm_subpage_try_share(slot)) {
-		swap_subpage_put(entry, mm_subpage_offset(slot), false);
-		set_pte_at(mm, address, pvmw->pte, pte);
-		goto out;
-	}
-	if (list_empty(&mm->mmlist)) {
-		spin_lock(&mmlist_lock);
-		if (list_empty(&mm->mmlist))
-			list_add(&mm->mmlist, &init_mm.mmlist);
-		spin_unlock(&mmlist_lock);
-	}
-	swapped = pte_swp_set_subpage_offset(swp_entry_to_pte(entry), mm_subpage_offset(slot));
-	if (exclusive)
-		swapped = pte_swp_mkexclusive(swapped);
-	if (pte_soft_dirty(pte))
-		swapped = pte_swp_mksoft_dirty(swapped);
-	if (pte_uffd(pte))
-		swapped = pte_swp_mkuffd(swapped);
-	update_hiwater_rss(mm);
-	dec_mm_counter(mm, MM_ANONPAGES);
-	inc_mm_counter(mm, MM_SWAPENTS);
-	set_pte_at(mm, address, pvmw->pte, swapped);
-	mm_subpage_remove_anon_rmap(slot, vma);
-	/* Swap-cache backing cannot be recycled while a deferred TLBI is pending. */
-	mm_subpage_put(slot);
-	ret = true;
-out:
-	mm_subpage_put(slot);
-	return ret;
-}
-#endif
 /*
  * @arg: enum ttu_flags will be passed to this argument
  */
@@ -2561,9 +2279,11 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 
 		/*
 		 * If the folio is in an mlock()d vma, we must not swap it out.
+		 * VMA_LOCKONFAULT_BIT alone marks an mlock walk in progress, see
+		 * mlock_vma_pages_range().
 		 */
 		if (!(flags & TTU_IGNORE_MLOCK) &&
-		    (vma->vm_flags & VM_LOCKED)) {
+		    vma_test_any_mask(vma, VMA_LOCKED_MASK)) {
 			ptes++;
 
 			/*
@@ -2596,17 +2316,6 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 		}
 
 		if (!pvmw.pte) {
-			if (folio_test_lazyfree(folio)) {
-				if (unmap_huge_pmd_locked(vma, pvmw.address, pvmw.pmd, folio))
-					goto walk_done;
-				/*
-				 * unmap_huge_pmd_locked has either already marked
-				 * the folio as swap-backed or decided to retain it
-				 * due to GUP or speculative references.
-				 */
-				goto walk_abort;
-			}
-
 			if (flags & TTU_SPLIT_HUGE_PMD) {
 				/*
 				 * We temporarily have to drop the PTL and
@@ -2624,20 +2333,13 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 		VM_BUG_ON_FOLIO(!pvmw.pte, folio);
 
 		address = pvmw.address;
-		if (folio_test_hugetlb(folio)) {
-			pteval = huge_ptep_get(mm, address, pvmw.pte);
-		} else {
-			pteval = ptep_get(pvmw.pte);
-		}
-#ifdef CONFIG_MM_SUBPAGE
-		if (mm_page_size(mm) < PAGE_SIZE && folio_test_anon(folio)) {
+		pteval = ptep_get(pvmw.pte);
+		if (IS_ENABLED(CONFIG_MM_SUBPAGE) && mm_page_size(mm) < PAGE_SIZE &&
+		    folio_test_anon(folio)) {
 			if (!try_to_unmap_subpage(folio, vma, &pvmw, flags))
 				goto walk_abort;
-			/* One native folio may cover four independently mapped slots. */
 			continue;
 		}
-#endif
-
 		if (likely(pte_present(pteval))) {
 			pfn = pte_pfn(pteval);
 		} else {
@@ -2736,7 +2438,7 @@ finish_unmap:
 		if (!folio_test_anon(folio))
 			mm_subpage_file_map_del(vma, file_phys);
 		folio_remove_rmap_ptes(folio, page, nr_refs, vma);
-		if (vma->vm_flags & VM_LOCKED)
+		if (vma_test_any_mask(vma, VMA_LOCKED_MASK))
 			mlock_drain_local();
 		folio_put_refs(folio, nr_refs);
 
@@ -2802,72 +2504,6 @@ void try_to_unmap(struct folio *folio, enum ttu_flags flags)
  * If TTU_SPLIT_HUGE_PMD is specified any PMD mappings will be split into PTEs
  * containing migration entries.
  */
-#ifdef CONFIG_MM_SUBPAGE
-static bool try_to_migrate_subpage(struct folio *folio, struct vm_area_struct *vma,
-		struct page_vma_mapped_walk *pvmw, enum ttu_flags flags)
-{
-	struct mm_struct *mm = vma->vm_mm;
-	unsigned long address = pvmw->address, end = address + mm_page_size(mm);
-	struct mm_subpage *slot;
-	struct page *page;
-	unsigned long pfn;
-	pte_t pte = ptep_get(pvmw->pte), migration;
-	swp_entry_t entry;
-	bool ret = false;
-
-	/* Other migration drivers must prepare ownership before removing PTEs. */
-	if (!pte_present(pte) || folio_test_hwpoison(folio) ||
-	    folio_is_zone_device(folio))
-		return false;
-	slot = mm_subpage_get_from_phys(pte_phys_mm(mm, pte));
-	if (WARN_ON_ONCE(!slot))
-		return false;
-	page = mm_subpage_page(slot);
-	if (!mm_subpage_page_migrating(page))
-		goto out;
-	flush_cache_range(vma, address, end);
-	pte = ptep_get_and_clear(mm, address, pvmw->pte);
-	if (should_defer_flush(mm, flags))
-		set_tlb_ubc_flush_pending(mm, pte, address, end);
-	else
-		flush_tlb_range(vma, address, end);
-	if (pte_dirty(pte))
-		folio_mark_dirty(folio);
-	if (arch_unmap_one(mm, vma, address, pte) < 0) {
-		set_pte_at(mm, address, pvmw->pte, pte);
-		goto out;
-	}
-	pfn = page_to_pfn(page);
-	if (pte_write(pte))
-		entry = make_writable_migration_entry(pfn);
-	else if (mm_subpage_is_exclusive(slot))
-		entry = make_readable_exclusive_migration_entry(pfn);
-	else
-		entry = make_readable_migration_entry(pfn);
-	if (pte_young(pte))
-		entry = make_migration_entry_young(entry);
-	if (pte_dirty(pte))
-		entry = make_migration_entry_dirty(entry);
-	migration = pte_swp_set_subpage_offset(swp_entry_to_pte(entry), mm_subpage_offset(slot));
-	if (pte_soft_dirty(pte))
-		migration = pte_swp_mksoft_dirty(migration);
-	if (pte_uffd(pte))
-		migration = pte_swp_mkuffd(migration);
-	set_pte_at(mm, address, pvmw->pte, migration);
-	trace_set_migration_pte(address, pte_val(migration), 0);
-	mm_subpage_migrate_save_lazyfree(slot);
-	mm_subpage_remove_anon_rmap(slot, vma);
-	if (vma->vm_flags & VM_LOCKED)
-		mlock_drain_local();
-	/* The driver holds backing until its batched invalidation completes. */
-	mm_subpage_put(slot);
-	ret = true;
-out:
-	mm_subpage_put(slot);
-	return ret;
-}
-#endif
-
 static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 		     struct rmap_walk_range rmap, void *arg)
 {
@@ -2964,8 +2600,8 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 		VM_BUG_ON_FOLIO(!pvmw.pte, folio);
 
 		address = pvmw.address;
-#ifdef CONFIG_MM_SUBPAGE
-		if (mm_page_size(mm) < PAGE_SIZE && folio_test_anon(folio)) {
+		if (IS_ENABLED(CONFIG_MM_SUBPAGE) && mm_page_size(mm) < PAGE_SIZE &&
+		    folio_test_anon(folio)) {
 			if (!try_to_migrate_subpage(folio, vma, &pvmw, flags)) {
 				ret = false;
 				page_vma_mapped_walk_done(&pvmw);
@@ -2973,7 +2609,6 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 			}
 			continue;
 		}
-#endif
 		if (folio_test_hugetlb(folio))
 			pteval = huge_ptep_get(mm, address, pvmw.pte);
 		else
@@ -3176,12 +2811,7 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 				if (pte_swp_uffd(pteval))
 					swp_pte = pte_swp_mkuffd(swp_pte);
 			}
-#ifdef CONFIG_MM_SUBPAGE
-			if (mm_page_size(mm) < PAGE_SIZE)
-				swp_pte = pte_swp_set_subpage_offset(swp_pte,
-					pte_present(pteval) ? pte_phys_mm(mm, pteval) & ~PAGE_MASK :
-					pte_swp_subpage_offset(pteval));
-#endif
+			swp_pte = mm_subpage_migrate_swp_pte(mm, swp_pte, pteval);
 
 			if (folio_test_hugetlb(folio))
 				set_huge_pte_at(mm, address, pvmw.pte, swp_pte,
@@ -3202,7 +2832,7 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 			hugetlb_remove_rmap(folio);
 		else
 			folio_remove_rmap_pte(folio, subpage, vma);
-		if (vma->vm_flags & VM_LOCKED)
+		if (vma_test_any_mask(vma, VMA_LOCKED_MASK))
 			mlock_drain_local();
 		folio_put_refs(folio, nr_refs);
 	}
@@ -3435,61 +3065,6 @@ out:
 	return anon_vma;
 }
 
-#ifdef CONFIG_MM_SUBPAGE
-noinline bool rmap_walk_subpages(struct folio *folio,
-				       struct rmap_walk_control *rwc, bool locked)
-{
-	struct mm_subpage_rmap maps[MM_SUBPAGES_PER_PAGE];
-	int i, nr = mm_subpage_snapshot_rmap(folio, maps);
-
-	if (nr < 0)
-		return false;
-	/* Existing locked anonymous walks operate on large folios. */
-	VM_BUG_ON_FOLIO(locked, folio);
-	for (i = 0; i < nr; i++) {
-		struct mm_subpage_rmap *map = &maps[i];
-		struct anon_vma_chain *avc;
-		bool stop = false;
-
-		if (!anon_vma_trylock_read(map->root)) {
-			if (rwc->try_lock) {
-				rwc->contended = true;
-				break;
-			}
-			anon_vma_lock_read(map->root);
-		}
-		anon_rmap_tree_foreach(avc, map->root,
-					      map->pos.index, map->pos.index) {
-			struct vm_area_struct *vma = avc->vma;
-			unsigned long address = vma_address_at_anon_offset(vma, map->pos);
-			struct rmap_walk_range range = {
-				.address = address,
-				.subpage = true,
-				.subpage_offset = map->offset,
-			};
-
-			/* Native-index overlap need not include this exact leaf. */
-			if (address == -EFAULT)
-				continue;
-			cond_resched();
-			if (rwc->invalid_vma && rwc->invalid_vma(vma, rwc->arg))
-				continue;
-			if (!rwc->rmap_one(folio, vma, range, rwc->arg) ||
-			    (rwc->done && rwc->done(folio))) {
-				stop = true;
-				break;
-			}
-		}
-		anon_vma_unlock_read(map->root);
-		if (stop)
-			break;
-	}
-	for (i = 0; i < nr; i++)
-		put_anon_vma(maps[i].root);
-	return true;
-}
-#endif
-
 /*
  * rmap_walk_anon - do something to anonymous page using the object-based
  * rmap method
@@ -3512,10 +3087,8 @@ static void rmap_walk_anon(struct folio *folio,
 	 * to an anon_vma with different root.
 	 */
 	VM_WARN_ON_FOLIO(!folio_test_locked(folio), folio);
-#ifdef CONFIG_MM_SUBPAGE
-	if (!folio_test_large(folio) && rmap_walk_subpages(folio, rwc, locked))
+	if (mm_subpage_rmap_walk(folio, rwc, locked))
 		return;
-#endif
 
 	if (locked) {
 		anon_vma = folio_anon_vma(folio);
@@ -3697,3 +3270,31 @@ void hugetlb_add_new_anon_rmap(struct folio *folio,
 	SetPageAnonExclusive(&folio->page);
 }
 #endif /* CONFIG_HUGETLB_PAGE */
+
+#ifdef CONFIG_MM_SUBPAGE
+void rmap_set_anon(struct folio *folio, struct vm_area_struct *vma,
+		   unsigned long address, bool exclusive)
+{
+	__folio_set_anon(folio, vma, address, exclusive);
+}
+
+void rmap_mod_stat(struct folio *folio, int nr, int nr_pmdmapped)
+{
+	__folio_mod_stat(folio, nr, nr_pmdmapped);
+}
+
+void rmap_add_subpage_pte(struct folio *folio, struct page *page,
+			  struct vm_area_struct *vma)
+{
+	__folio_add_rmap(folio, page, 1, vma, PGTABLE_LEVEL_PTE);
+}
+
+void rmap_defer_or_flush_tlb(struct vm_area_struct *vma, unsigned long address,
+			     unsigned long end, pte_t pte, enum ttu_flags flags)
+{
+	if (should_defer_flush(vma->vm_mm, flags))
+		set_tlb_ubc_flush_pending(vma->vm_mm, pte, address, end);
+	else
+		flush_tlb_range(vma, address, end);
+}
+#endif /* CONFIG_MM_SUBPAGE */

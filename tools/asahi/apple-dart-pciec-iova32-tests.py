@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Exercise the PCIe-C 32-bit IOVA selection and MSI doorbell clamp helpers.
 
-Extracts the real helpers from drivers/iommu/apple-dart.c and runs them on the
+Extracts the real helpers from drivers/iommu/apple-dart-core.c and runs them on the
 DT DMA window combinations used across Apple Silicon PCIe-C tunnel DARTs.
 """
 import argparse
@@ -10,6 +10,11 @@ from pathlib import Path
 import re
 import resource
 import subprocess
+import sys
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
 
 
 FUNCTIONS = (
@@ -269,7 +274,7 @@ def main():
     args = ap.parse_args()
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    source = (args.source / 'drivers/iommu/apple-dart.c').read_text()
+    source = dart_source(root=args.source)
     body = '\n\n'.join(extract_function(source, name) for name in FUNCTIONS)
     if args.mutation:
         old, new = MUTATIONS[args.mutation]

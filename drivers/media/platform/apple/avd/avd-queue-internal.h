@@ -8,22 +8,37 @@
 
 #include "avd-queue.h"
 
-/* Caller serializes the pool; tags are never recycled during device lifetime. */
+/*
+ * The next submission number. It never wraps, but a tag holds only its low 28
+ * bits, so skip the numbers whose tag would be 0 in slot 0.
+ */
+static inline u64 avd_seq_next(u64 *seq)
+{
+	if (!((u32)++*seq << 4))
+		++*seq;
+	return *seq;
+}
+
+/*
+ * Caller serializes the pool. A tag repeats only 2^28 submissions later, long
+ * after the frame that had it retired.
+ */
 static inline int avd_slot_reserve(struct avd_frame *f, struct avd_ctx *ctx,
 				   u64 seq)
 {
 	if (f->state != AVD_FRAME_FREE)
 		return -EBUSY;
-	if (!seq || seq > (U32_MAX >> 4))
-		return -EOVERFLOW;
+	if (!seq)
+		return -EINVAL;
 	f->seq = seq;
-	f->tag = (seq << 4) | f->idx;
+	f->tag = ((u32)seq << 4) | f->idx;
 	f->ctx = ctx;
 	f->state = AVD_FRAME_RESERVED;
 	f->dep = AVD_DEP_NONE;
 	f->status = 0;
 	f->vp_done = false;
 	f->vp_retired = false;
+	f->skip_vp_done = false;
 	f->dst_fence = NULL;
 	f->prog_words = 0;
 	f->codec_priv = NULL;
@@ -87,10 +102,48 @@ static inline bool avd_inbox_full(unsigned int producer, unsigned int consumer)
 	return ((producer + 1) & 7) == consumer;
 }
 
+#define AVD_VP_OVERLAP_HOLD 4U
+
+/*
+ * Decide whether a queued frame can safely omit AVDQ_FLAG_VP_DONE.
+ * Single-frame non-pipelined playback skips the intermediate VP-done IRQ and
+ * runs ops->vp_done() on the single PP completion; pipelined, multi-stream, or
+ * recently overlapped contexts keep AVDQ_FLAG_VP_DONE armed so VP parsing
+ * continues overlapping PP reconstruction without throughput loss.
+ */
+static inline bool avd_slot_should_skip_vp_done(bool has_vp_done_cb,
+						unsigned int inflight,
+						unsigned int ready_src_bufs,
+						unsigned int *overlap_hold)
+{
+	if (!has_vp_done_cb)
+		return false;
+	if (inflight > 1 || ready_src_bufs > 1) {
+		*overlap_hold = AVD_VP_OVERLAP_HOLD;
+		return false;
+	}
+	if (*overlap_hold) {
+		(*overlap_hold)--;
+		return false;
+	}
+	return true;
+}
+
+static inline void avd_slot_note_retire_queue(unsigned int ready_src_bufs,
+					      unsigned int *overlap_hold)
+{
+	if (ready_src_bufs > 0)
+		*overlap_hold = AVD_VP_OVERLAP_HOLD;
+}
+
 #ifdef __KERNEL__
+struct avd_apple_reply;
+struct avd_dev;
 struct device;
 struct dma_buf;
 
+bool avd_apple_complete_reply(struct avd_dev *avd,
+			      const struct avd_apple_reply *reply);
 unsigned int avd_frame_collect_dst_dbufs(struct avd_frame *f,
 					 struct dma_buf **dbufs);
 struct dma_fence *avd_create_dst_fence(struct device *dev,

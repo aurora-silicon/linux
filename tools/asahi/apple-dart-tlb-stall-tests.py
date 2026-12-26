@@ -21,6 +21,10 @@ import subprocess
 import sys
 import tempfile
 
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 FUNCTIONS = ('apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
              'apple_dart_t8110_tlb_wait', 'apple_dart_t8110_hw_tlb_command_range')
@@ -384,18 +388,29 @@ int main(int argc, char **argv)
 			if (!dt_compatible(&dt_nodes[i], "apple,t8110-dart"))
 				continue;
 			darts++;
-			if (apple_dart_display_scanout(&dt_nodes[i]))
+			if (apple_dart_display_scanout(&dt_nodes[i], true))
 				printf("scanout %s\n", dt_nodes[i].path);
+			/* The same DARTs, whether or not availability is asked for. */
+			assert(apple_dart_display_scanout(&dt_nodes[i], false) ==
+			       apple_dart_display_scanout(&dt_nodes[i], true));
 			assert(!dt_refs);
 		}
 		printf("darts %d\n", darts);
-		/* A display subsystem that is disabled scans out through none. */
+		/*
+		 * A display subsystem that is disabled scans out through none
+		 * when only an available one counts. A probing DART still finds
+		 * the one a display gate holds back: the same DARTs as above.
+		 */
 		for (int i = 0; i < dt_count; i++)
 			if (dt_compatible(&dt_nodes[i], "apple,display-subsystem"))
 				dt_nodes[i].available = false;
-		for (int i = 0; i < dt_count; i++)
-			assert(!dt_compatible(&dt_nodes[i], "apple,t8110-dart") ||
-			       !apple_dart_display_scanout(&dt_nodes[i]));
+		for (int i = 0; i < dt_count; i++) {
+			if (!dt_compatible(&dt_nodes[i], "apple,t8110-dart"))
+				continue;
+			assert(!apple_dart_display_scanout(&dt_nodes[i], true));
+			if (apple_dart_display_scanout(&dt_nodes[i], false))
+				printf("held-back %s\n", dt_nodes[i].path);
+		}
 		assert(!dt_refs);
 #else
 		fprintf(stderr, "no apple_dart_display_scanout()\n");
@@ -543,12 +558,12 @@ class Tree:
         return result
 
 
-def build_j700(dtc, tmp):
-    """Preprocess and compile the J700 tree, as scripts/Makefile.dtbs does."""
+def build_tree(dtc, tmp, source):
+    """Preprocess and compile an Apple tree, as scripts/Makefile.dtbs does."""
     text = subprocess.check_output(['cpp', '-nostdinc', '-undef', '-D__DTS__',
                                     '-I', str(ROOT / 'scripts/dtc/include-prefixes'),
-                                    '-x', 'assembler-with-cpp', str(ROOT / J700)])
-    dtb = Path(tmp) / 't8140-j700.dtb'
+                                    '-x', 'assembler-with-cpp', str(source)])
+    dtb = Path(tmp) / source.with_suffix('.dtb').name
     subprocess.run([dtc, '-q', '-I', 'dts', '-O', 'dtb', '-o', str(dtb)], input=text, check=True)
     return Tree(dtb.read_bytes())
 
@@ -580,6 +595,9 @@ def check_scanout(tree, output):
     darts = int(re.search(r'^darts (\d+)$', output, re.M).group(1))
     assert darts >= 20, f'only {darts} DART nodes in {J700}'
     assert picked == SCANOUT, f'scan-out DARTs {sorted(picked)}, expected {sorted(SCANOUT)}'
+    held = set(re.findall(r'^held-back (\S+)$', output, re.M))
+    assert held == SCANOUT, (f'scan-out DARTs of a held-back display subsystem {sorted(held)}, '
+                             f'expected {sorted(SCANOUT)}')
     nodes = range(len(tree.paths))
     dcps = {tree.paths[p] for n in nodes if 'apple,dcp' in tree.compatible(n)
             for p, _ in tree.iommus(n)}
@@ -610,18 +628,17 @@ def check_scanout(tree, output):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--source', type=Path, help='an apple-dart.c to test (default: this tree)')
-    parser.add_argument('--ref', help='test drivers/iommu/apple-dart.c of this revision instead')
+    parser.add_argument('--source', type=Path, help='a driver source to test (default: this tree)')
+    parser.add_argument('--ref', help='test the driver of this revision instead')
     parser.add_argument('--case', action='append')
     parser.add_argument('--mutation', choices=('every-dart',),
                         help='every-dart: wait on every locked DART, not just the scan-out ones')
     parser.add_argument('--dtc', help="this kernel's built scripts/dtc/dtc: also check the J700 tree")
     args = parser.parse_args()
     if args.ref:
-        text = subprocess.check_output(['git', '-C', str(ROOT), 'show',
-                                        args.ref + ':drivers/iommu/apple-dart.c'], text=True)
+        text = dart_source(args.ref)
     else:
-        text = (args.source or ROOT / 'drivers/iommu/apple-dart.c').read_text()
+        text = args.source.read_text() if args.source else dart_source()
     if args.mutation == 'every-dart':
         cut = ' !dart->display_scanout ||'
         if text.count(cut) != 1:
@@ -653,7 +670,7 @@ def main():
 
     failed = False
     with tempfile.TemporaryDirectory(prefix='dart-tlb-stall-') as tmp:
-        tree = build_j700(args.dtc, tmp) if scanout else None
+        tree = build_tree(args.dtc, tmp, ROOT / J700) if scanout else None
         code = ('\n'.join(defines) + PRELUDE + '\n'.join(bodies) +
                 (dt_table(tree) if tree else '') + MAIN)
         source = Path(tmp) / 'production.c'

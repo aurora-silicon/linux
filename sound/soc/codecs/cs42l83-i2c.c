@@ -178,13 +178,19 @@ static const struct regmap_config cs42l83_regmap = {
 	.use_single_write = true,
 };
 
-static void cs42l83_restore_locked(struct cs42l42_private *cs42l83)
+static void cs42l83_restore_locked_with(struct cs42l42_private *cs42l83,
+					void (*restore_fn)(struct device *))
 {
 	lockdep_assert_held(&cs42l83->restore_lock);
 	if (!cs42l83->restore_pending)
 		return;
 	cs42l83->restore_pending = false;
-	cs42l42_resume_restore(cs42l83->dev);
+	restore_fn(cs42l83->dev);
+}
+
+static void cs42l83_restore_locked(struct cs42l42_private *cs42l83)
+{
+	cs42l83_restore_locked_with(cs42l83, cs42l42_resume_restore);
 }
 
 /* ASoC suspends the codec only while it's idle, and resumes it from its card resume. */
@@ -224,7 +230,7 @@ static int cs42l83_i2c_probe(struct i2c_client *i2c_client)
 	struct regmap *regmap;
 	int ret;
 
-	cs42l83 = devm_kzalloc(dev, sizeof(*cs42l83), GFP_KERNEL);
+	cs42l83 = devm_kzalloc_obj(dev, *cs42l83);
 	if (!cs42l83)
 		return -ENOMEM;
 
@@ -275,39 +281,60 @@ static void cs42l83_i2c_remove(struct i2c_client *i2c_client)
 	cs42l42_common_remove(cs42l83);
 }
 
+static int __cs42l83_i2c_suspend(struct device *dev,
+				 int (*suspend_fn)(struct device *),
+				 void (*restore_fn)(struct device *))
+{
+	struct cs42l42_private *cs42l83 = dev_get_drvdata(dev);
+	int ret;
+
+	scoped_guard(mutex, &cs42l83->restore_lock)
+		cs42l83_restore_locked_with(cs42l83, restore_fn);
+	reinit_completion(&cs42l83->powered);
+
+	ret = suspend_fn(dev);
+	if (ret)
+		complete_all(&cs42l83->powered);
+
+	return ret;
+}
+
 /* A restore still due from the last wake goes first: the shutdown runs on the codec. */
 static int cs42l83_i2c_suspend(struct device *dev)
 {
-	struct cs42l42_private *cs42l83 = dev_get_drvdata(dev);
-
-	scoped_guard(mutex, &cs42l83->restore_lock)
-		cs42l83_restore_locked(cs42l83);
-	reinit_completion(&cs42l83->powered);
-
-	return cs42l42_suspend(dev);
+	return __cs42l83_i2c_suspend(dev, cs42l42_suspend,
+				     cs42l42_resume_restore);
 }
 
-static int cs42l83_i2c_resume(struct device *dev)
+static int __cs42l83_i2c_resume(struct device *dev,
+				int (*resume_fn)(struct device *),
+				void (*restore_fn)(struct device *))
 {
 	struct cs42l42_private *cs42l83 = dev_get_drvdata(dev);
-	bool defer;
 	int ret;
 
-	ret = cs42l42_resume(dev);
+	ret = resume_fn(dev);
 	if (ret) {
 		complete_all(&cs42l83->powered);
 		return ret;
 	}
 
 	scoped_guard(mutex, &cs42l83->restore_lock) {
-		defer = cs42l83->init_done && cs42l83->asoc_suspended;
+		bool defer = cs42l83->init_done && cs42l83->asoc_suspended;
+
 		cs42l83->restore_pending = defer;
+		complete_all(&cs42l83->powered);
+		if (!defer)
+			restore_fn(dev);
 	}
-	complete_all(&cs42l83->powered);
-	if (!defer)
-		cs42l42_resume_restore(dev);
 
 	return 0;
+}
+
+static int cs42l83_i2c_resume(struct device *dev)
+{
+	return __cs42l83_i2c_resume(dev, cs42l42_resume,
+				    cs42l42_resume_restore);
 }
 
 static const struct dev_pm_ops cs42l83_i2c_pm_ops = {
@@ -336,3 +363,178 @@ MODULE_DESCRIPTION("ASoC CS42L83 I2C driver");
 MODULE_AUTHOR("Martin Povišer <povik+lin@cutebit.org>");
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("SND_SOC_CS42L42_CORE");
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/platform_device.h>
+#include <kunit/test.h>
+#include <linux/platform_device.h>
+
+struct cs42l83_kunit_env {
+	struct cs42l42_private cs42l83;
+	struct platform_device *pdev;
+	unsigned int restore_calls;
+	bool restore_held_lock;
+	bool powered_when_restoring;
+};
+
+static struct cs42l83_kunit_env *cs42l83_kunit_setup(struct kunit *test)
+{
+	struct cs42l83_kunit_env *env;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+
+	env->pdev = kunit_platform_device_alloc(test, "cs42l83-pm-kunit",
+						PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, env->pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, env->pdev), 0);
+
+	env->cs42l83.dev = &env->pdev->dev;
+	mutex_init(&env->cs42l83.restore_lock);
+	init_completion(&env->cs42l83.powered);
+	complete_all(&env->cs42l83.powered);
+	dev_set_drvdata(&env->pdev->dev, &env->cs42l83);
+
+	return env;
+}
+
+static int cs42l83_kunit_suspend_fail(struct device *dev)
+{
+	return -EIO;
+}
+
+static int cs42l83_kunit_suspend_ok(struct device *dev)
+{
+	return 0;
+}
+
+static int cs42l83_kunit_resume_ok(struct device *dev)
+{
+	return 0;
+}
+
+static int cs42l83_kunit_resume_fail(struct device *dev)
+{
+	return -ETIMEDOUT;
+}
+
+static void cs42l83_kunit_record_restore(struct device *dev)
+{
+	struct cs42l42_private *cs42l83 = dev_get_drvdata(dev);
+	struct cs42l83_kunit_env *env =
+		container_of(cs42l83, struct cs42l83_kunit_env, cs42l83);
+
+	lockdep_assert_held(&cs42l83->restore_lock);
+	env->restore_calls++;
+	env->restore_held_lock = mutex_is_locked(&cs42l83->restore_lock);
+	env->powered_when_restoring = completion_done(&cs42l83->powered);
+}
+
+static void cs42l83_suspend_failure_restores_powered_test(struct kunit *test)
+{
+	struct cs42l83_kunit_env *env = cs42l83_kunit_setup(test);
+	struct cs42l42_private *cs42l83 = &env->cs42l83;
+	struct snd_soc_component comp = { .dev = &env->pdev->dev };
+
+	cs42l83->init_done = true;
+	cs42l83->asoc_suspended = true;
+	cs42l83->restore_pending = true;
+
+	/*
+	 * Failed suspend must still drain any pending restore under
+	 * restore_lock and re-complete powered so component_resume does not
+	 * stall waiting for a resume that PM core will never call.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			__cs42l83_i2c_suspend(&env->pdev->dev,
+					      cs42l83_kunit_suspend_fail,
+					      cs42l83_kunit_record_restore),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, env->restore_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, env->restore_held_lock);
+	KUNIT_EXPECT_FALSE(test, cs42l83->restore_pending);
+	KUNIT_EXPECT_TRUE(test, completion_done(&cs42l83->powered));
+
+	/* Component resume returns without stalling or double-restoring. */
+	KUNIT_EXPECT_EQ(test, cs42l83_component_resume(&comp), 0);
+	KUNIT_EXPECT_FALSE(test, cs42l83->asoc_suspended);
+	KUNIT_EXPECT_EQ(test, env->restore_calls, 1U);
+
+	/* Successful suspend leaves powered uncompleted until resume. */
+	KUNIT_EXPECT_EQ(test,
+			__cs42l83_i2c_suspend(&env->pdev->dev,
+					      cs42l83_kunit_suspend_ok,
+					      cs42l83_kunit_record_restore),
+			0);
+	KUNIT_EXPECT_FALSE(test, completion_done(&cs42l83->powered));
+}
+
+static void cs42l83_direct_resume_holds_restore_lock_test(struct kunit *test)
+{
+	struct cs42l83_kunit_env *env = cs42l83_kunit_setup(test);
+	struct cs42l42_private *cs42l83 = &env->cs42l83;
+
+	cs42l83->init_done = true;
+	cs42l83->asoc_suspended = false;
+	reinit_completion(&cs42l83->powered);
+
+	/* Direct (!defer) resume must run restore_fn while holding restore_lock. */
+	KUNIT_EXPECT_EQ(test,
+			__cs42l83_i2c_resume(&env->pdev->dev,
+					     cs42l83_kunit_resume_ok,
+					     cs42l83_kunit_record_restore),
+			0);
+	KUNIT_EXPECT_EQ(test, env->restore_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, env->restore_held_lock);
+	KUNIT_EXPECT_TRUE(test, env->powered_when_restoring);
+	KUNIT_EXPECT_FALSE(test, cs42l83->restore_pending);
+	KUNIT_EXPECT_TRUE(test, completion_done(&cs42l83->powered));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&cs42l83->restore_lock));
+}
+
+static void cs42l83_deferred_and_failed_resume_test(struct kunit *test)
+{
+	struct cs42l83_kunit_env *env = cs42l83_kunit_setup(test);
+	struct cs42l42_private *cs42l83 = &env->cs42l83;
+
+	cs42l83->init_done = true;
+	cs42l83->asoc_suspended = true;
+	reinit_completion(&cs42l83->powered);
+
+	/* Deferred resume arms restore_pending and signals powered without restoring. */
+	KUNIT_EXPECT_EQ(test,
+			__cs42l83_i2c_resume(&env->pdev->dev,
+					     cs42l83_kunit_resume_ok,
+					     cs42l83_kunit_record_restore),
+			0);
+	KUNIT_EXPECT_EQ(test, env->restore_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, cs42l83->restore_pending);
+	KUNIT_EXPECT_TRUE(test, completion_done(&cs42l83->powered));
+
+	/* Failed resume still completes powered and skips restore. */
+	cs42l83->restore_pending = false;
+	reinit_completion(&cs42l83->powered);
+	KUNIT_EXPECT_EQ(test,
+			__cs42l83_i2c_resume(&env->pdev->dev,
+					     cs42l83_kunit_resume_fail,
+					     cs42l83_kunit_record_restore),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, env->restore_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, cs42l83->restore_pending);
+	KUNIT_EXPECT_TRUE(test, completion_done(&cs42l83->powered));
+}
+
+static struct kunit_case cs42l83_pm_cases[] = {
+	KUNIT_CASE(cs42l83_suspend_failure_restores_powered_test),
+	KUNIT_CASE(cs42l83_direct_resume_holds_restore_lock_test),
+	KUNIT_CASE(cs42l83_deferred_and_failed_resume_test),
+	{}
+};
+
+static struct kunit_suite cs42l83_pm_suite = {
+	.name = "cs42l83-pm",
+	.test_cases = cs42l83_pm_cases,
+};
+
+kunit_test_suite(cs42l83_pm_suite);
+#endif

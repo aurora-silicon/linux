@@ -1,0 +1,16 @@
+What:		/sys/class/drm/card<N>-eDP-<M>/fp16_headroom_milli
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only on internal connectors with FP16_LINEAR_IN_PQ.
+		The decimal integer gives the last requested surface headroom
+		in thousandths of reference white. 1000 means unity and is
+		also the initial value. 4000 means four times reference white.
+		Cursor-only updates can leave the standing ratio unchanged.
+
+		Poll for POLLPRI and read again from offset zero. Changes may
+		coalesce. A value describes a submission, without guaranteeing
+		presentation, frame synchronisation or measured luminance.
+		An unrouted panel may return ENODEV. Userspace must tolerate
+		missing feedback and must not rely on it for frame timing.
+		See Documentation/gpu/apple-dcp-panel-colorimetry.rst.

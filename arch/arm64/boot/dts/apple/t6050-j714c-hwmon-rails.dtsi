@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Voltage, current and power of the J714c's regulators, published by the SMC.
+ *
+ * Mapped by loading one part of the chip at a time, with the CPU clusters that were not under test
+ * at their lowest step:
+ *   GPU: R1b and S1b, 0 V while the GPU is off, 1.03 and 1.01 V with 13.7 and 14.2 A under
+ *     vkpeak. S2b goes from 0.57 V and 0.04 A to 1.05 V and 1.7 A. No other load moves these three.
+ *     PSC, 18 W then and at most 6.1 W otherwise, is the 3.8 V side of the GPU.
+ *   Memory: P2b and R0b, 2.4 and 2.5 A with six cores streaming, less than 0.5 A otherwise; Rbb
+ *     and S9b, 0.55 A there and 0.02 A or less otherwise.
+ *   CPU: ISVR and PSVR, the 13 V side of the cluster regulators, 22 W for an M cluster and 38 W for
+ *     the P cluster at the highest step, 0.5 W under GPU load. The SMC has no key for the cluster
+ *     rails themselves.
+ *   SoC: the voltages of P0b, S0b, R4b and S4b follow the load of any of the above.
+ * The others are flat or not mapped. They are labelled "PMU <key>" (main PMU), "Rail <key>" (the
+ * R and S families) and "SMC <key>". Outputs that read 0 in every state are left out.
+ * Linux only reads these keys.
+ */
+
+&smc_hwmon {
+	voltage-VDM2 {
+		apple,key-id = "VDM2";
+		label = "SMC VDM2";
+	};
+
+	voltage-VDMA {
+		apple,key-id = "VDMA";
+		label = "SMC VDMA";
+	};
+
+	voltage-VDMM {
+		apple,key-id = "VDMM";
+		label = "SMC VDMM";
+	};
+
+	voltage-VP0R {
+		apple,key-id = "VP0R";
+		label = "PMU VP0R";
+	};
+
+	voltage-VP0b {
+		apple,key-id = "VP0b";
+		label = "SoC VP0b";
+	};
+
+	voltage-VP1b {
+		apple,key-id = "VP1b";
+		label = "PMU VP1b";
+	};
+
+	voltage-VP1l {
+		apple,key-id = "VP1l";
+		label = "PMU VP1l";
+	};
+
+	voltage-VP2b {
+		apple,key-id = "VP2b";
+		label = "Memory VP2b";
+	};
+
+	voltage-VP2l {
+		apple,key-id = "VP2l";
+		label = "PMU VP2l";
+	};
+
+	voltage-VP4b {
+		apple,key-id = "VP4b";
+		label = "PMU VP4b";
+	};
+
+	voltage-VP5l {
+		apple,key-id = "VP5l";
+		label = "PMU VP5l";
+	};
+
+	voltage-VP7l {
+		apple,key-id = "VP7l";
+		label = "PMU VP7l";
+	};
+
+	voltage-VP8l {
+		apple,key-id = "VP8l";
+		label = "PMU VP8l";
+	};
+
+	voltage-VP9b {
+		apple,key-id = "VP9b";
+		label = "PMU VP9b";
+	};
+
+	voltage-VP9l {
+		apple,key-id = "VP9l";
+		label = "PMU VP9l";
+	};
+
+	voltage-VPal {
+		apple,key-id = "VPal";
+		label = "PMU VPal";
+	};
+
+	voltage-VPbb {
+		apple,key-id = "VPbb";
+		label = "PMU VPbb";
+	};
+
+	voltage-VPdb {
+		apple,key-id = "VPdb";
+		label = "PMU VPdb";
+	};
+
+	voltage-VPdl {
+		apple,key-id = "VPdl";
+		label = "PMU VPdl";
+	};
+
+	voltage-VPeb {
+		apple,key-id = "VPeb";
+		label = "PMU VPeb";
+	};
+
+	voltage-VPkl {
+		apple,key-id = "VPkl";
+		label = "PMU VPkl";
+	};
+
+	voltage-VR0b {
+		apple,key-id = "VR0b";
+		label = "Memory VR0b";
+	};
+
+	voltage-VR1b {
+		apple,key-id = "VR1b";
+		label = "GPU VR1b";
+	};
+
+	voltage-VR2b {
+		apple,key-id = "VR2b";
+		label = "Rail VR2b";
+	};
+
+	voltage-VR3b {
+		apple,key-id = "VR3b";
+		label = "Rail VR3b";
+	};
+
+	voltage-VR3l {
+		apple,key-id = "VR3l";
+		label = "Rail VR3l";
+	};
+
+	voltage-VR4b {
+		apple,key-id = "VR4b";
+		label = "SoC VR4b";
+	};
+
+	voltage-VR7b {
+		apple,key-id = "VR7b";
+		label = "Rail VR7b";
+	};
+
+	voltage-VR8l {
+		apple,key-id = "VR8l";
+		label = "Rail VR8l";
+	};
+
+	voltage-VR9b {
+		apple,key-id = "VR9b";
+		label = "Rail VR9b";
+	};
+
+	voltage-VR9l {
+		apple,key-id = "VR9l";
+		label = "Rail VR9l";
+	};
+
+	voltage-VRal {
+		apple,key-id = "VRal";
+		label = "Rail VRal";
+	};
+
+	voltage-VRbb {
+		apple,key-id = "VRbb";
+		label = "Memory VRbb";
+	};
+
+	voltage-VReb {
+		apple,key-id = "VReb";
+		label = "Rail VReb";
+	};
+
+	voltage-VS0b {
+		apple,key-id = "VS0b";
+		label = "SoC VS0b";
+	};
+
+	voltage-VS1b {
+		apple,key-id = "VS1b";
+		label = "GPU VS1b";
+	};
+
+	voltage-VS2b {
+		apple,key-id = "VS2b";
+		label = "GPU VS2b";
+	};
+
+	voltage-VS3b {
+		apple,key-id = "VS3b";
+		label = "Rail VS3b";
+	};
+
+	voltage-VS4b {
+		apple,key-id = "VS4b";
+		label = "SoC VS4b";
+	};
+
+	voltage-VS7b {
+		apple,key-id = "VS7b";
+		label = "Rail VS7b";
+	};
+
+	voltage-VS7l {
+		apple,key-id = "VS7l";
+		label = "Rail VS7l";
+	};
+
+	voltage-VS9b {
+		apple,key-id = "VS9b";
+		label = "Memory VS9b";
+	};
+
+	voltage-VS9l {
+		apple,key-id = "VS9l";
+		label = "Rail VS9l";
+	};
+
+	voltage-VSVR {
+		apple,key-id = "VSVR";
+		label = "SMC VSVR";
+	};
+
+	voltage-VSal {
+		apple,key-id = "VSal";
+		label = "Rail VSal";
+	};
+
+	voltage-VSbb {
+		apple,key-id = "VSbb";
+		label = "Rail VSbb";
+	};
+
+	voltage-VSbl {
+		apple,key-id = "VSbl";
+		label = "Rail VSbl";
+	};
+
+	voltage-VSdb {
+		apple,key-id = "VSdb";
+		label = "Rail VSdb";
+	};
+
+	voltage-VSdl {
+		apple,key-id = "VSdl";
+		label = "Rail VSdl";
+	};
+
+	voltage-Vb0f {
+		apple,key-id = "Vb0f";
+		label = "SMC Vb0f";
+	};
+
+	voltage-Vb1f {
+		apple,key-id = "Vb1f";
+		label = "SMC Vb1f";
+	};
+
+	current-I3F2 {
+		apple,key-id = "I3F2";
+		label = "SMC I3F2";
+	};
+
+	current-I5SR {
+		apple,key-id = "I5SR";
+		label = "SMC I5SR";
+	};
+
+	current-IDBR {
+		apple,key-id = "IDBR";
+		label = "SMC IDBR";
+	};
+
+	current-IH0R {
+		apple,key-id = "IH0R";
+		label = "SMC IH0R";
+	};
+
+	current-IHCR {
+		apple,key-id = "IHCR";
+		label = "SMC IHCR";
+	};
+
+	current-IP0b {
+		apple,key-id = "IP0b";
+		label = "SoC IP0b";
+	};
+
+	current-IP1b {
+		apple,key-id = "IP1b";
+		label = "PMU IP1b";
+	};
+
+	current-IP2b {
+		apple,key-id = "IP2b";
+		label = "Memory IP2b";
+	};
+
+	current-IP2l {
+		apple,key-id = "IP2l";
+		label = "PMU IP2l";
+	};
+
+	current-IP4b {
+		apple,key-id = "IP4b";
+		label = "PMU IP4b";
+	};
+
+	current-IP8l {
+		apple,key-id = "IP8l";
+		label = "PMU IP8l";
+	};
+
+	current-IP9b {
+		apple,key-id = "IP9b";
+		label = "PMU IP9b";
+	};
+
+	current-IPBR {
+		apple,key-id = "IPBR";
+		label = "PMU IPBR";
+	};
+
+	current-IPMC {
+		apple,key-id = "IPMC";
+		label = "PMU IPMC";
+	};
+
+	current-IPSC {
+		apple,key-id = "IPSC";
+		label = "GPU Supply IPSC";
+	};
+
+	current-IPbb {
+		apple,key-id = "IPbb";
+		label = "PMU IPbb";
+	};
+
+	current-IPkl {
+		apple,key-id = "IPkl";
+		label = "PMU IPkl";
+	};
+
+	current-IR0b {
+		apple,key-id = "IR0b";
+		label = "Memory IR0b";
+	};
+
+	current-IR1b {
+		apple,key-id = "IR1b";
+		label = "GPU IR1b";
+	};
+
+	current-IR2b {
+		apple,key-id = "IR2b";
+		label = "Rail IR2b";
+	};
+
+	current-IR3l {
+		apple,key-id = "IR3l";
+		label = "Rail IR3l";
+	};
+
+	current-IR4b {
+		apple,key-id = "IR4b";
+		label = "SoC IR4b";
+	};
+
+	current-IR7b {
+		apple,key-id = "IR7b";
+		label = "Rail IR7b";
+	};
+
+	current-IR8l {
+		apple,key-id = "IR8l";
+		label = "Rail IR8l";
+	};
+
+	current-IR9b {
+		apple,key-id = "IR9b";
+		label = "Rail IR9b";
+	};
+
+	current-IRbb {
+		apple,key-id = "IRbb";
+		label = "Memory IRbb";
+	};
+
+	current-IS0b {
+		apple,key-id = "IS0b";
+		label = "SoC IS0b";
+	};
+
+	current-IS1b {
+		apple,key-id = "IS1b";
+		label = "GPU IS1b";
+	};
+
+	current-IS2b {
+		apple,key-id = "IS2b";
+		label = "GPU IS2b";
+	};
+
+	current-IS4b {
+		apple,key-id = "IS4b";
+		label = "SoC IS4b";
+	};
+
+	current-IS7b {
+		apple,key-id = "IS7b";
+		label = "Rail IS7b";
+	};
+
+	current-IS9b {
+		apple,key-id = "IS9b";
+		label = "Memory IS9b";
+	};
+
+	current-ISVR {
+		apple,key-id = "ISVR";
+		label = "CPU Supply ISVR";
+	};
+
+	current-ISbb {
+		apple,key-id = "ISbb";
+		label = "Rail ISbb";
+	};
+
+	current-Ib0f {
+		apple,key-id = "Ib0f";
+		label = "SMC Ib0f";
+	};
+
+	power-P3F2 {
+		apple,key-id = "P3F2";
+		label = "SMC P3F2";
+	};
+
+	power-P5SR {
+		apple,key-id = "P5SR";
+		label = "SMC P5SR";
+	};
+
+	power-PDBR {
+		apple,key-id = "PDBR";
+		label = "SMC PDBR";
+	};
+
+	power-PH0R {
+		apple,key-id = "PH0R";
+		label = "SMC PH0R";
+	};
+
+	power-PH1R {
+		apple,key-id = "PH1R";
+		label = "SMC PH1R";
+	};
+
+	power-PHCR {
+		apple,key-id = "PHCR";
+		label = "SMC PHCR";
+	};
+
+	power-PN00 {
+		apple,key-id = "PN00";
+		label = "SMC PN00";
+	};
+
+	power-PP0b {
+		apple,key-id = "PP0b";
+		label = "SoC PP0b";
+	};
+
+	power-PP1b {
+		apple,key-id = "PP1b";
+		label = "PMU PP1b";
+	};
+
+	power-PP2b {
+		apple,key-id = "PP2b";
+		label = "Memory PP2b";
+	};
+
+	power-PP2l {
+		apple,key-id = "PP2l";
+		label = "PMU PP2l";
+	};
+
+	power-PP4b {
+		apple,key-id = "PP4b";
+		label = "PMU PP4b";
+	};
+
+	power-PP7l {
+		apple,key-id = "PP7l";
+		label = "PMU PP7l";
+	};
+
+	power-PP8l {
+		apple,key-id = "PP8l";
+		label = "PMU PP8l";
+	};
+
+	power-PP9b {
+		apple,key-id = "PP9b";
+		label = "PMU PP9b";
+	};
+
+	power-PPBR {
+		apple,key-id = "PPBR";
+		label = "PMU PPBR";
+	};
+
+	power-PPMC {
+		apple,key-id = "PPMC";
+		label = "PMU PPMC";
+	};
+
+	power-PPSC {
+		apple,key-id = "PPSC";
+		label = "GPU Supply PPSC";
+	};
+
+	power-PPSM {
+		apple,key-id = "PPSM";
+		label = "PMU PPSM";
+	};
+
+	power-PPbb {
+		apple,key-id = "PPbb";
+		label = "PMU PPbb";
+	};
+
+	power-PPdb {
+		apple,key-id = "PPdb";
+		label = "PMU PPdb";
+	};
+
+	power-PPkl {
+		apple,key-id = "PPkl";
+		label = "PMU PPkl";
+	};
+
+	power-PR0b {
+		apple,key-id = "PR0b";
+		label = "Memory PR0b";
+	};
+
+	power-PR1b {
+		apple,key-id = "PR1b";
+		label = "GPU PR1b";
+	};
+
+	power-PR2b {
+		apple,key-id = "PR2b";
+		label = "Rail PR2b";
+	};
+
+	power-PR3b {
+		apple,key-id = "PR3b";
+		label = "Rail PR3b";
+	};
+
+	power-PR3l {
+		apple,key-id = "PR3l";
+		label = "Rail PR3l";
+	};
+
+	power-PR4b {
+		apple,key-id = "PR4b";
+		label = "SoC PR4b";
+	};
+
+	power-PR7b {
+		apple,key-id = "PR7b";
+		label = "Rail PR7b";
+	};
+
+	power-PR8l {
+		apple,key-id = "PR8l";
+		label = "Rail PR8l";
+	};
+
+	power-PR9b {
+		apple,key-id = "PR9b";
+		label = "Rail PR9b";
+	};
+
+	power-PRbb {
+		apple,key-id = "PRbb";
+		label = "Memory PRbb";
+	};
+
+	power-PReb {
+		apple,key-id = "PReb";
+		label = "Rail PReb";
+	};
+
+	power-PS0b {
+		apple,key-id = "PS0b";
+		label = "SoC PS0b";
+	};
+
+	power-PS1b {
+		apple,key-id = "PS1b";
+		label = "GPU PS1b";
+	};
+
+	power-PS2b {
+		apple,key-id = "PS2b";
+		label = "GPU PS2b";
+	};
+
+	power-PS3b {
+		apple,key-id = "PS3b";
+		label = "Rail PS3b";
+	};
+
+	power-PS4b {
+		apple,key-id = "PS4b";
+		label = "SoC PS4b";
+	};
+
+	power-PS7b {
+		apple,key-id = "PS7b";
+		label = "Rail PS7b";
+	};
+
+	power-PS9b {
+		apple,key-id = "PS9b";
+		label = "Memory PS9b";
+	};
+
+	power-PSVR {
+		apple,key-id = "PSVR";
+		label = "CPU Supply PSVR";
+	};
+
+	power-PSbb {
+		apple,key-id = "PSbb";
+		label = "Rail PSbb";
+	};
+
+	power-PTHS {
+		apple,key-id = "PTHS";
+		label = "SMC PTHS";
+	};
+
+	power-Pb0f {
+		apple,key-id = "Pb0f";
+		label = "SMC Pb0f";
+	};
+};

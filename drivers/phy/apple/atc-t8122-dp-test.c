@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
 #include <kunit/test.h>
 
-#include "atc-t8122-dp.h"
+#include "atc-internal.h"
 
 static void atc_t8122_dp_test_rates(struct kunit *test)
 {
@@ -19,7 +19,7 @@ static void atc_t8122_dp_test_rates(struct kunit *test)
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		const struct atc_t8122_dp_rate *rate = atc_t8122_dp_rate(cases[i].link_rate);
+		const struct atcphy_t8122_dp_rate *rate = atcphy_t8122_dp_rate(cases[i].link_rate);
 
 		KUNIT_ASSERT_NOT_NULL(test, rate);
 		KUNIT_EXPECT_EQ(test, rate->link_rate, cases[i].link_rate);
@@ -31,11 +31,11 @@ static void atc_t8122_dp_test_rates(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, rate->div2, cases[i].div2);
 	}
 	/* RBR uses the same descriptor as the T6030 Thunderbolt tunnel clock */
-	KUNIT_EXPECT_EQ(test, atc_t8122_dp_rate(1620)->freq_desc[0], 0x1e0e021c);
-	KUNIT_EXPECT_EQ(test, atc_t8122_dp_rate(1620)->freq_desc[1], 0);
+	KUNIT_EXPECT_EQ(test, atcphy_t8122_dp_rate(1620)->freq_desc[0], 0x1e0e021c);
+	KUNIT_EXPECT_EQ(test, atcphy_t8122_dp_rate(1620)->freq_desc[1], 0);
 
 	for (i = 0; i < ARRAY_SIZE(unsupported); i++)
-		KUNIT_EXPECT_NULL(test, atc_t8122_dp_rate(unsupported[i]));
+		KUNIT_EXPECT_NULL(test, atcphy_t8122_dp_rate(unsupported[i]));
 }
 
 static void atc_t8122_dp_test_presets_valid(struct kunit *test)
@@ -45,7 +45,7 @@ static void atc_t8122_dp_test_presets_valid(struct kunit *test)
 	for (voltage = 0; voltage < 5; voltage++) {
 		for (pre = 0; pre < 5; pre++) {
 			u32 preset = 0xdeadbeef;
-			int ret = atc_t8122_dp_preset(voltage, pre, &preset);
+			int ret = atcphy_t8122_dp_preset(voltage, pre, &preset);
 
 			if (voltage > 3 || pre > 3 || voltage + pre > 3) {
 				KUNIT_EXPECT_EQ(test, ret, -EINVAL);
@@ -63,20 +63,20 @@ static void atc_t8122_dp_test_presets_decode(struct kunit *test)
 {
 	u32 preset;
 
-	KUNIT_ASSERT_EQ(test, atc_t8122_dp_preset(0, 0, &preset), 0);
+	KUNIT_ASSERT_EQ(test, atcphy_t8122_dp_preset(0, 0, &preset), 0);
 	/* swing 9, swing LSBs 0 */
 	KUNIT_EXPECT_EQ(test, atc_t8122_dp_preset_swing(preset), 9);
 	/* the lowest level matches the RX-as-TX block's initial de-emphasis */
 	KUNIT_EXPECT_EQ(test, atc_t8122_dp_preset_deemph(preset), ATC_T8122_RX_EQ17_INIT);
 
-	KUNIT_ASSERT_EQ(test, atc_t8122_dp_preset(0, 1, &preset), 0);
+	KUNIT_ASSERT_EQ(test, atcphy_t8122_dp_preset(0, 1, &preset), 0);
 	KUNIT_EXPECT_EQ(test, atc_t8122_dp_preset_swing(preset), (3u << 14) | 4);
 	KUNIT_EXPECT_EQ(test, atc_t8122_dp_preset_deemph(preset), (0x8dc0u << 1) | 1);
 
 	/* every decoded value fits its register field */
 	for (unsigned int v = 0; v < 4; v++) {
 		for (unsigned int p = 0; v + p < 4; p++) {
-			KUNIT_ASSERT_EQ(test, atc_t8122_dp_preset(v, p, &preset), 0);
+			KUNIT_ASSERT_EQ(test, atcphy_t8122_dp_preset(v, p, &preset), 0);
 			KUNIT_EXPECT_EQ(test, atc_t8122_dp_preset_swing(preset) &
 					~(ATC_T8122_EQ1_SWING | ATC_T8122_EQ1_SWING_LSB), 0);
 			KUNIT_EXPECT_EQ(test, atc_t8122_dp_preset_deemph(preset) &
@@ -116,7 +116,7 @@ static void atc_t8122_dp_test_lanes(struct kunit *test)
 	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
 		unsigned int pair = 99;
 		bool tx = false;
-		int ret = atc_t8122_dp_lane_map(cases[i].pairs, cases[i].lane, &pair, &tx);
+		int ret = atcphy_t8122_dp_lane_map(cases[i].pairs, cases[i].lane, &pair, &tx);
 
 		KUNIT_EXPECT_EQ_MSG(test, ret, cases[i].ret, "case %u", i);
 		if (ret)

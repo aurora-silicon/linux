@@ -42,12 +42,6 @@ pub(crate) fn window() -> Range<u64> {
     WINDOW_START.load(Ordering::Relaxed)..WINDOW_END.load(Ordering::Relaxed)
 }
 
-/// Size of the active board's kernel-owned compact window, in bytes.
-pub(crate) fn window_bytes() -> u64 {
-    let range = window();
-    range.end.saturating_sub(range.start)
-}
-
 /// The task-stage mesh storage chunk: chunk bases are 64 KiB aligned, and the storage register
 /// counts 64 KiB chunks.
 pub(crate) const MESH_STORAGE_CHUNK: usize = 0x10000;

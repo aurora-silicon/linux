@@ -67,7 +67,7 @@ struct napi_struct { int list_owner; bool enabled,owner,disabling,missed; struct
 struct page_pool { int id,cpuid; struct { struct napi_struct *napi; } p; bool detached; unsigned int alive; };
 struct page { struct page_pool *pool; int owner; char *mem; dma_addr_t dma; };
 struct ring_frame { dma_addr_t buffer_phy; unsigned int size,flags; struct page *unused; };
-struct tb_ring { int hop; bool running,is_tx,freed,masked; void (*start_poll)(void*); void *poll_data; struct work_struct work; struct ring_frame *queue[TBNET_RING_SIZE]; unsigned int queued,completed; };
+struct tb_ring { int hop; bool running,is_tx,freed,masked; void (*start_poll)(void*); void *poll_data; struct work_struct work; struct ring_frame *queue[TBNET_RING_SIZE]; unsigned int queued,completed; /* queued without telling the controller */ unsigned int unnotified; };
 struct tbnet_frame { struct ring_frame frame; struct page *page; struct net_device *dev; };
 static inline size_t tb_ring_frame_size(const struct ring_frame *frame){return frame->size?frame->size:TB_MAX_FRAME_SIZE;}
 struct tbnet_ring { unsigned int cons,prod; struct tb_ring *ring; struct page_pool *pool; struct tbnet_frame frames[TBNET_RING_SIZE]; };
@@ -154,8 +154,10 @@ static void __free_page(struct page *p){assert(!p->pool);p->owner=0;}
 static void dma_unmap_page(struct device *d,dma_addr_t a,unsigned int size,int dir){assert(dir==DMA_TO_DEVICE&&size==4096&&a);tx_unmaps++;}
 static void dma_sync_single_for_cpu(struct device *d,dma_addr_t a,unsigned int size,int dir){assert(dir==DMA_FROM_DEVICE&&size==4096);pause_poll(1);}
 static int tb_ring_rx(struct tb_ring *r,struct ring_frame *f){if(queue_limit==0)return -ESHUTDOWN;if(queue_limit>0)queue_limit--;if(!r->running)return -ESHUTDOWN;struct tbnet_frame *tf=container_of(f,struct tbnet_frame,frame);assert(tf->page->owner==2);tf->page->owner=1;r->queue[r->queued++]=f;return 0;}
+static int tb_ring_rx_more(struct tb_ring *r,struct ring_frame *f){int ret=tb_ring_rx(r,f);if(!ret)r->unnotified++;return ret;}
+static void tb_ring_notify(struct tb_ring *r){if(r->running)r->unnotified=0;}
 static void tb_ring_start(struct tb_ring *r){assert(!r->running&&!r->freed);r->running=true;}
-static void tb_ring_stop(struct tb_ring *r){assert(r->running&&!tail_pending);assert(!r->is_tx||!r->freed);r->running=false;ring_stops++;for(unsigned int i=0;i<r->queued;i++){struct tbnet_frame *f=container_of(r->queue[i],struct tbnet_frame,frame);if(f->page&&f->page->owner==1)f->page->owner=2;}r->queued=0;r->completed=0;}
+static void tb_ring_stop(struct tb_ring *r){assert(r->running&&!tail_pending);assert(!r->is_tx||!r->freed);r->running=false;ring_stops++;for(unsigned int i=0;i<r->queued;i++){struct tbnet_frame *f=container_of(r->queue[i],struct tbnet_frame,frame);if(f->page&&f->page->owner==1)f->page->owner=2;}r->queued=0;r->completed=0;r->unnotified=0;}
 static void tb_ring_free(struct tb_ring *r){assert(!r->running&&!r->freed&&!tail_pending);r->freed=true;ring_frees++;}
 static struct tb_ring *tb_ring_alloc_tx(void *n,int h,int size,int f){struct tb_ring *r=calloc(1,sizeof(*r));r->is_tx=true;r->hop=1;return r;}
 static struct tb_ring *tb_ring_alloc_rx(void *n,int h,int size,int f,int tx,int sof,int eof,void (*poll)(void*),void *ctx){struct tb_ring *r=calloc(1,sizeof(*r));r->hop=2;r->start_poll=poll;r->poll_data=ctx;return r;}

@@ -24,6 +24,12 @@
 #ifdef APPLE_T602X_NON_ULTRA
 / {
 	aliases {
+		/*
+		 * The loader sets up and enables each SIO it finds by alias. The
+		 * M2 Ultra Studio only uses the die 1 one (t6022-jxxxd.dtsi).
+		 */
+		sio = &sio;
+
 		/* Same Thunderbolt aliases as the 14/16-inch boards. This mini
 		 * brings up a fourth controller.
 		 */

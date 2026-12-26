@@ -9,7 +9,7 @@ import sys
 
 APPLE = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/apple'
 src = {f: (APPLE / f).read_text()
-       for f in ('apple_drv.c', 'dcp.c', 'dcp-fabric.c', 'dcp-relink.h', 'dcp-fabric-effects.h', 'iomfb.c')}
+       for f in ('apple_drv.c', 'dcp.c', 'dcp-ext-link.c', 'dcp-fabric.c', 'dcp-relink.h', 'dcp-fabric-effects.h', 'iomfb.c')}
 
 
 def function(f, name):
@@ -170,6 +170,7 @@ struct apple_dcp {
 	struct dcp_relink_state relink;
 	bool typec_cable_connected, typec_crtc_off, external_native, main_display;
 	bool placeholder_retried, ext_backlight, dptx_tunnel, sleep_v27_torn, active;
+	unsigned char missing_edid_retries;
 	bool desktop_external, ext272_pipe_off;
 	bool typec_reconnect_recovery, typec_work_enabled, typec_unplug_pending;
 	u64 typec_generation, external_retries, tb_generation;
@@ -235,6 +236,7 @@ static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static bool dcp_is_t8132_ext(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_typec_sessionless(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *d) { (void)d; return false; }
 static void dcp_desktop_metadata_new_sink(struct apple_dcp *d) { (void)d; }
 static void dcp_mode_invalidate(void *s) { (void)s; }
@@ -301,7 +303,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *r)
 	con.dcp = NULL;
 	return 0;
 }
-static bool of_machine_is_compatible(const char *s) { (void)s; return false; }
+static bool dcp_typec_fixed_crtcs(void) { return false; }
 static unsigned int dcp_fabric_dpin_slot(unsigned int n) { return n; }
 static void dcp_tb_clear_owner_locked(struct apple_dcp_typec_port *p, struct apple_dcp_typec_route **s)
 { (void)p; *s = NULL; }
@@ -345,7 +347,7 @@ static void dcp_external_retry(struct apple_dcp *d, const char *why, int err, in
 dcp_src = src['dcp.c']
 body += dcp_src[dcp_src.index('static int dcp_sink_irq_forward('):
                 dcp_src.index('};', dcp_src.index('static const struct dcp_fabric_sink_irq_ops dcp_sink_irq_ops')) + 2]
-for f, name in (('dcp.c', sink_irq), ('dcp.c', 'dcp_link_recovery_work'),
+for f, name in (('dcp.c', sink_irq), ('dcp-ext-link.c', 'dcp_link_recovery_work'),
                 ('dcp.c', 'dcp_typec_relink_work'),
                 ('dcp-fabric.c', 'dcp_fabric_pm_notify'),
                 ('dcp-fabric.c', 'dcp_tb_release_locked'),

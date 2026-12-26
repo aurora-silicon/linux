@@ -144,21 +144,29 @@ static void avd_dma_mask_apple_backend(struct kunit *test)
 			.force_aperture = false,
 		},
 	};
+	struct avd_apple_hw hw_unset = {};
 	struct avd_apple_hw hw_narrow = { .dma_addr_bits = 39 };
 	struct avd_apple_hw hw_wide = { .dma_addr_bits = 48 };
 	struct avd_apple_hw hw_invalid = { .dma_addr_bits = 65 };
+	struct avd_variant var_unset = { .apple = &hw_unset };
 	struct avd_variant var_narrow = { .apple = &hw_narrow };
 	struct avd_variant var_wide = { .apple = &hw_wide };
 	struct avd_variant var_invalid = { .apple = &hw_invalid };
 
-	/* Borage has no narrower wire limit; it derives 42 bits from dart-avd0. */
+	/* T6040/T6041 native transport declares its 42-bit wire IOVA width. */
 	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6040_variant, true, &dart42),
 			DMA_BIT_MASK(42));
 	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6041_variant, true, &dart42),
 			DMA_BIT_MASK(42));
-	/* Never guess a width when neither the protocol nor the IOMMU gives one. */
-	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6040_variant, true, NULL), 0ULL);
+	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6040_variant, true, NULL),
+			DMA_BIT_MASK(42));
 	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6040_variant, true, &no_aperture),
+			DMA_BIT_MASK(42));
+	/* Without a protocol width, derive from DART and never guess without one. */
+	KUNIT_EXPECT_EQ(test, avd_dma_mask(&var_unset, true, &dart42),
+			DMA_BIT_MASK(42));
+	KUNIT_EXPECT_EQ(test, avd_dma_mask(&var_unset, true, NULL), 0ULL);
+	KUNIT_EXPECT_EQ(test, avd_dma_mask(&var_unset, true, &no_aperture),
 			0ULL);
 	/* Explicit protocol width narrows against DART aperture and rejects >64. */
 	KUNIT_EXPECT_EQ(test, avd_dma_mask(&var_narrow, true, &dart42),

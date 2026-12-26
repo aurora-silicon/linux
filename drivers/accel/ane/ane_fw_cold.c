@@ -2,6 +2,7 @@
 /* Shared firmware backend. H17 is the first measured cold power provider. */
 #include <crypto/sha2.h>
 #include <drm/drm_mm.h>
+#include <kunit/static_stub.h>
 #include <linux/crash_dump.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -181,7 +182,7 @@ struct ane_fw_backend {
 	 * under the session lock while the engine is up; the others are made
 	 * with the session closed.
 	 */
-	struct drm_mm dva_window;
+	struct ane_fw_window dva_window;
 	struct mutex window_lock;
 	enum ane_fw_stage stage;
 	bool retained;
@@ -189,6 +190,11 @@ struct ane_fw_backend {
 	struct work_struct start;
 	/* ANE_SYS and the child power states are on: the engine is readable. */
 	bool powered;
+	/*
+	 * ane_fw_power_down() began and did not finish: with powered still set,
+	 * the sub-block, the PWGATE and the CPU may be off.
+	 */
+	bool powering_down;
 	/*
 	 * Recovery of a session quarantined by a hung request (ane_fw_hung()):
 	 * at runtime by the recover work, else by the next system sleep.
@@ -240,11 +246,15 @@ static void ane_fw_bind_release(struct ane_fw_backend *b)
 /*
  * Every register access of this backend goes through these helpers, so a
  * debug build can log the physical address of each access before it is
- * made. The hook is empty here.
+ * made. The hook is empty here; a KUnit case can take its place.
  */
 static inline void ane_fw_trace(struct ane_fw_backend *b, char op, const void __iomem *a,
 				u64 value)
 {
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(ane_fw_trace, b, op, a, value);
+#endif
 }
 
 static u32 ane_rd32(struct ane_fw_backend *b, const void __iomem *a)
@@ -338,9 +348,22 @@ static int ane_fw_quarantine(struct ane_fw_backend *b, int error)
 	/* The engine and DARTs are only readable once powered. */
 	if (!b->powered)
 		return error;
-	for (i = 0; i < 8; i++)
-		dev_info(&b->pdev->dev, "scratch%u=%#x\n", i,
-			 ane_rd32(b, b->engine + b->soc->scratch + i * 4));
+	/*
+	 * Not the engine after a power-down that stopped half way: its sub-block
+	 * is off or going off, and the PWGATE and the CPU may be too. PMGR reads
+	 * in any state, and the DARTs sit in ANE_SYS, which is still on.
+	 */
+	if (b->powering_down) {
+		dev_err(&b->pdev->dev,
+			"H17 ANE: power-down stopped half way (ANE_SYS %#x CPU %#x sub-block %#x); scratch not read\n",
+			ane_rd32(b, b->pmgr + b->soc->pmgr_sys),
+			ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
+			ane_rd32(b, b->pmgr + b->soc->pmgr_subblock));
+	} else {
+		for (i = 0; i < 8; i++)
+			dev_info(&b->pdev->dev, "scratch%u=%#x\n", i,
+				 ane_rd32(b, b->engine + b->soc->scratch + i * 4));
+	}
 	for (i = 0; i < ane_fw_dart_count(b->soc); i++)
 		dev_info(&b->pdev->dev, "DART%u error=%#x address=%#x:%#x\n", i,
 			 ane_rd32(b, b->dart[i] + 0x100), ane_rd32(b, b->dart[i] + 0x174),
@@ -675,7 +698,7 @@ static int ane_fw_suspend_firmware(struct ane_fw_backend *b)
 static int ane_fw_boot(struct ane_fw_backend *b);
 static int ane_fw_startup(struct ane_fw_backend *b);
 static int ane_fw_first_bringup(struct ane_fw_backend *b);
-static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count);
+static ssize_t ane_fw_stage_action_locked(struct device *dev, const char *buf, size_t count);
 static int ane_fw_rvbar_ready(struct ane_fw_backend *b);
 static void ane_fw_mbox_reset(struct ane_fw_backend *b);
 static int ane_fw_mbox_shutdown(struct ane_fw_backend *b);
@@ -732,6 +755,7 @@ static int ane_fw_power_down_staged(struct ane_fw_backend *b)
 		return ret;
 	/* No engine or DART access from here until ANE_SYS is back on. */
 	WRITE_ONCE(b->powered, false);
+	b->powering_down = false;
 	b->power_ref = false;
 	pm_runtime_put_sync(b->power);
 	/*
@@ -756,6 +780,7 @@ static int ane_fw_power_down(struct ane_fw_backend *b)
 	int ret;
 
 	ane_fw_irq_wait_set(b, false);
+	b->powering_down = true;
 	if (!b->soc->macos_sleep)
 		return ane_fw_power_down_staged(b);
 	ret = ane_fw_ps_off(b, b->soc->pmgr_subblock);
@@ -783,6 +808,7 @@ static int ane_fw_power_down(struct ane_fw_backend *b)
 	}
 	/* No engine or DART access from here until ANE_SYS is back on. */
 	WRITE_ONCE(b->powered, false);
+	b->powering_down = false;
 	/*
 	 * Our reference was the last one on ANE_SYS: genpd turns it off once the
 	 * ANE DARTs are idle, or at the latest in the noirq phase of the system
@@ -1301,6 +1327,14 @@ static void ane_fw_unpark(struct ane_fw_backend *b)
 	if (ret) {
 		/* Power and mappings stay for diagnosis: the quarantine pins the device. */
 		ane_fw_quarantine(b, ret);
+		/* It pins a powered engine only, but a power word left on needs ANE_SYS too. */
+		if (!b->power_ref) {
+			ane_fw_snapshot_pmgr(b);
+			if (ane_fw_words_left_on(&b->cold, b->soc)) {
+				pm_runtime_get_noresume(&b->pdev->dev);
+				b->power_ref = true;
+			}
+		}
 		WRITE_ONCE(b->session.quarantined, true);
 	}
 	ane_h16_session_sleep(&b->session, false);
@@ -1754,9 +1788,19 @@ static int ane_fw_sleep_prepare(struct ane_fw_backend *b)
 		return 0;
 	/*
 	 * A quarantined engine that never came up has nothing to lose; give
-	 * back an ANE_SYS reference a failed power-up kept.
+	 * back an ANE_SYS reference a failed power-up kept. But a power-up that
+	 * failed half way left the CPU or the sub-block on, and so may a
+	 * power-down that went on with a stuck word. Nothing asks them to go
+	 * off any more: refuse, and look again at the next sleep.
 	 */
 	if (b->stage == ANE_STAGE_QUARANTINED && !b->powered) {
+		ane_fw_snapshot_pmgr(b);
+		if (ane_fw_words_left_on(&b->cold, b->soc)) {
+			dev_warn(&b->pdev->dev,
+				 "H17 ANE: no sleep: the quarantined engine still has power on (ANE_SYS %#x CPU %#x sub-block %#x)\n",
+				 b->cold.sys, b->cold.cpu, b->cold.subblock);
+			return -EBUSY;
+		}
 		if (b->power_ref) {
 			b->power_ref = false;
 			pm_runtime_put_sync(b->power);
@@ -1773,6 +1817,17 @@ static int ane_fw_sleep_prepare(struct ane_fw_backend *b)
 		dev_info(&b->pdev->dev, "H17 ANE: quarantined engine powered off for system sleep (%d)\n",
 			 ret);
 		return ret;
+	}
+	/*
+	 * Not parked, but never powered or written either: the first map
+	 * refused the power words, or the node did not come up. There is
+	 * nothing to stop. Sleep if the words read cold, as a parked engine
+	 * does. If not, refuse: nothing asked them to go off.
+	 */
+	if (b->stage == ANE_STAGE_PROBED) {
+		ane_fw_snapshot_pmgr(b);
+		if (ane_fw_cold_pmgr_soc_valid(&b->cold, b->soc, true))
+			return 0;
 	}
 	if (b->stage != ANE_STAGE_PROGRAM)
 		return -EBUSY;
@@ -2198,10 +2253,7 @@ static int ane_fw_alloc_mem(struct ane_fw_backend *b, u64 dva, size_t size,
 	}
 	mutex_lock(&b->window_lock);
 	if (dva == ANE_FW_WINDOW_ANY) {
-		ret = drm_mm_insert_node_in_range(&b->dva_window, &m->node, size, SZ_16K, 0,
-						  ANE_FW_ALLOC_DVA,
-						  ANE_FW_ALLOC_DVA + ANE_FW_WINDOW,
-						  DRM_MM_INSERT_LOW);
+		ret = ane_fw_window_insert(&b->dva_window, &m->node, size);
 		if (ret) {
 			mutex_unlock(&b->window_lock);
 			if (cached)
@@ -2567,9 +2619,7 @@ static int ane_fw_peer_map_pages(struct ane_fw_backend *b, u32 id, struct sg_tab
 		return ret;
 	}
 	mutex_lock(&b->window_lock);
-	ret = drm_mm_insert_node_in_range(&b->dva_window, &m->range, size, SZ_16K, 0,
-					  ANE_FW_ALLOC_DVA, ANE_FW_ALLOC_DVA + ANE_FW_WINDOW,
-					  DRM_MM_INSERT_LOW);
+	ret = ane_fw_window_insert(&b->dva_window, &m->range, size);
 	if (!ret) {
 		m->dva = m->range.start;
 		list_add_tail(&m->node, &b->peer_maps);
@@ -2803,9 +2853,20 @@ int ane_fw_cold_peer_attach(struct device *dev, const struct apple_ane_peer *pee
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
-	ret = ane_h16_session_enter(&b->session, false);
+	/*
+	 * Boot a parked engine, but never wait for a system sleep here: the peer
+	 * calls with its own locks held (the ISP its video lock), and a task
+	 * frozen in that wait would keep them across the sleep. A peer that
+	 * comes during one goes without.
+	 */
+	ret = ane_fw_session_wake(b, NULL);
 	if (ret)
 		goto put;
+	mutex_lock(b->session.lock);
+	if (b->session.asleep || b->session.parked || READ_ONCE(b->in_sleep)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
 	if (b->peer_on) {
 		ret = -EBUSY;
 		goto unlock;
@@ -3615,7 +3676,7 @@ static void ane_fw_program_unmap(void *ctx, const struct ane_fw_surface *s)
 	}
 	ane_fw_pages_release(b, m);
 	mutex_lock(&b->window_lock);
-	drm_mm_remove_node(&m->node);
+	ane_fw_window_give_back(&b->dva_window, &m->node);
 	mutex_unlock(&b->window_lock);
 	kfree(m);
 }
@@ -3794,19 +3855,29 @@ static int ane_fw_register_parked(struct ane_fw_backend *b)
 	return 0;
 }
 
-/* The first request: what the boot used to do, map, boot and start-up, then admit it. */
+/*
+ * The first request: what the boot used to do, map, boot and start-up, then admit it.
+ *
+ * Not under lock_system_sleep(): the camera gets here with its video lock
+ * held, and its PM notifier takes that lock with the system sleep lock held.
+ * b->lock and in_sleep do the job. ane_fw_pm_event() sets in_sleep before
+ * ane_fw_sleep_prepare() takes b->lock, so either this sees in_sleep and
+ * refuses, or the sleep waits for a finished bring-up and then stops it. The
+ * backend was retained when the node was registered (ane_fw_register_parked()).
+ */
 static int ane_fw_first_bringup(struct ane_fw_backend *b)
 {
 	static const char *const steps[] = { "map", "boot", "startup" };
-	unsigned int flags, i;
+	unsigned int i;
 	ssize_t ret = 0;
 
-	flags = lock_system_sleep();
-	if (READ_ONCE(b->stage) != ANE_STAGE_PROBED)
-		goto out;
+	guard(mutex)(&b->lock);
+	if (b->stage != ANE_STAGE_PROBED)
+		return 0;
+	if (READ_ONCE(b->in_sleep))
+		return -EAGAIN;
 	for (i = 0; ret >= 0 && i < ARRAY_SIZE(steps); i++)
-		ret = ane_fw_stage_action(&b->pdev->dev, steps[i], strlen(steps[i]));
-	mutex_lock(&b->lock);
+		ret = ane_fw_stage_action_locked(&b->pdev->dev, steps[i], strlen(steps[i]));
 	if (ret >= 0) {
 		b->transport.allow_free = true;
 		b->stage = ANE_STAGE_PROGRAM;
@@ -3818,10 +3889,7 @@ static int ane_fw_first_bringup(struct ane_fw_backend *b)
 	WRITE_ONCE(b->parked, false);
 	WRITE_ONCE(b->session.parked, false);
 	ane_h16_session_sleep(&b->session, false);
-	mutex_unlock(&b->lock);
 	dev_info(&b->pdev->dev, "H17 ANE: first bring-up for a request: %zd\n", ret);
-out:
-	unlock_system_sleep(flags);
 	return ret;
 }
 
@@ -3835,13 +3903,13 @@ static ssize_t firmware_stage_show(struct device *dev, struct device_attribute *
 	return sysfs_emit(buf, "%s\n", names[READ_ONCE(b->stage)]);
 }
 
-static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count)
+static ssize_t ane_fw_stage_action_locked(struct device *dev, const char *buf, size_t count)
 {
 	struct ane_fw_backend *b = ane_backend;
 	enum ane_fw_stage next;
 	int ret = 0;
 
-	guard(mutex)(&b->lock);
+	lockdep_assert_held(&b->lock);
 	if (b->stage == ANE_STAGE_QUARANTINED)
 		return -EIO;
 	if (sysfs_streq(buf, "probe")) {
@@ -3901,12 +3969,25 @@ static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t c
 	return count;
 }
 
+static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count)
+{
+	guard(mutex)(&ane_backend->lock);
+	return ane_fw_stage_action_locked(dev, buf, count);
+}
+
 static ssize_t firmware_stage_store(struct device *dev, struct device_attribute *attr,
 				    const char *buf, size_t count)
 {
 	unsigned int sleep_flags = lock_system_sleep();
-	ssize_t ret = ane_fw_stage_action(dev, buf, count);
+	ssize_t ret = -EBUSY;
 
+	/*
+	 * With an accel node its first request starts the firmware, from the
+	 * probe stage. A stage run from here would leave it a parked engine
+	 * that has power.
+	 */
+	if (!READ_ONCE(ane_backend->session.accel))
+		ret = ane_fw_stage_action(dev, buf, count);
 	unlock_system_sleep(sleep_flags);
 	return ret;
 }
@@ -4116,7 +4197,7 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	b->irq = -ENXIO;
 	spin_lock_init(&b->irq_lock);
 	init_waitqueue_head(&b->irq_wq);
-	drm_mm_init(&b->dva_window, ANE_FW_ALLOC_DVA, ANE_FW_WINDOW);
+	ane_fw_window_init(&b->dva_window, ANE_FW_ALLOC_DVA, ANE_FW_WINDOW);
 	mutex_init(&b->window_lock);
 	mutex_init(&b->peer_stale_lock);
 	mutex_init(&b->lock);
@@ -4382,3 +4463,747 @@ void ane_fw_staged_exit(void)
 	ane_backend = NULL;
 	ane_fw_observer_free(b);
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/platform_device.h>
+#include <kunit/test.h>
+
+#define ANE_FW_DUMP_TEST_ON 0x0f0000ff
+/* Target and actual state off, BUSY latched. */
+#define ANE_FW_DUMP_TEST_BUSY 0xb00
+#define ANE_FW_DUMP_TEST_ENGINE 0x20
+#define ANE_FW_DUMP_TEST_DART 0x200
+
+static const struct ane_fw_platform ane_fw_dump_test_soc = {
+	.macos_sleep = true,
+	.pmgr_cpu = 4,
+	.pmgr_subblock = 8,
+};
+
+/* As on T8152: the CPU has power together with ANE_SYS, and four DARTs. */
+static const struct ane_fw_platform ane_fw_dump_test_with_sys_soc = {
+	.macos_sleep = true,
+	.cpu_with_sys = true,
+	.dart_count = 4,
+	.pmgr_cpu = 4,
+	.pmgr_subblock = 8,
+};
+
+struct ane_fw_dump_test {
+	/* The register that never gets where the driver wants it, and what it reads. */
+	void __iomem *stuck;
+	u32 stuck_at;
+	unsigned int engine_reads, dart_reads;
+};
+
+/* In place of ane_fw_trace(), which every register access calls first. */
+static void ane_fw_dump_test_trace(struct ane_fw_backend *b, char op, const void __iomem *a,
+				   u64 value)
+{
+	struct ane_fw_dump_test *t = kunit_get_current_test()->priv;
+
+	/* The registers are memory, which keeps what it is given. */
+	if (op == 'p' && a == t->stuck)
+		writel(t->stuck_at, t->stuck);
+	if (op != 'r' && op != 'R')
+		return;
+	if (a >= b->engine && a < b->engine + ANE_FW_DUMP_TEST_ENGINE)
+		t->engine_reads++;
+	for (unsigned int i = 0; i < ane_fw_dart_count(b->soc); i++)
+		if (a >= b->dart[i] && a < b->dart[i] + ANE_FW_DUMP_TEST_DART)
+			t->dart_reads++;
+}
+
+static void __iomem *ane_fw_dump_test_window(struct kunit *test, size_t size)
+{
+	void *window = kunit_kzalloc(test, size, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, window);
+	return (void __iomem __force *)window;
+}
+
+/* An engine that is up, held by runtime PM between two requests. */
+static struct ane_fw_backend *ane_fw_dump_test_backend(struct kunit *test,
+						       const struct ane_fw_platform *soc)
+{
+	struct ane_fw_dump_test *t;
+	struct ane_fw_backend *b;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	b->pdev = kunit_platform_device_alloc(test, "ane-fw-dump-test", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, b->pdev);
+	b->soc = soc;
+	b->irq = -ENXIO;
+	b->pmgr = ane_fw_dump_test_window(test, 3 * sizeof(u32));
+	b->gate = ane_fw_dump_test_window(test, 0x34);
+	b->engine = ane_fw_dump_test_window(test, ANE_FW_DUMP_TEST_ENGINE);
+	for (unsigned int i = 0; i < ane_fw_dart_count(soc); i++)
+		b->dart[i] = ane_fw_dump_test_window(test, ANE_FW_DUMP_TEST_DART);
+	writel(ANE_FW_DUMP_TEST_ON, b->pmgr + soc->pmgr_sys);
+	writel(ANE_FW_DUMP_TEST_ON, b->pmgr + soc->pmgr_cpu);
+	writel(ANE_FW_DUMP_TEST_ON, b->pmgr + soc->pmgr_subblock);
+	b->stage = ANE_STAGE_PROGRAM;
+	b->powered = true;
+	test->priv = t;
+	kunit_activate_static_stub(test, ane_fw_trace, ane_fw_dump_test_trace);
+	return b;
+}
+
+static const struct ane_fw_dump_case {
+	const char *name;
+	const struct ane_fw_platform *soc;
+	bool gate;
+	u32 reg, stuck_at;
+} ane_fw_dump_cases[] = {
+	{ "sub-block still on", &ane_fw_dump_test_soc, false, 8, 0x3f0 },
+	{ "sub-block off with BUSY", &ane_fw_dump_test_soc, false, 8, ANE_FW_DUMP_TEST_BUSY },
+	{ "PWGATE request", &ane_fw_dump_test_soc, true, 0xc, 0 },
+	{ "PWGATE acknowledge", &ane_fw_dump_test_soc, true, 0x30, 1 },
+	{ "CPU off with BUSY", &ane_fw_dump_test_soc, false, 4, ANE_FW_DUMP_TEST_BUSY },
+	{ "sub-block, CPU with ANE_SYS", &ane_fw_dump_test_with_sys_soc, false, 8,
+	  ANE_FW_DUMP_TEST_BUSY },
+	{ "CPU auto-enable, with ANE_SYS", &ane_fw_dump_test_with_sys_soc, false, 4, 0x1f0000ff },
+};
+
+KUNIT_ARRAY_PARAM_DESC(ane_fw_dump, ane_fw_dump_cases, name);
+
+/* An idle park that stops at each step: the quarantine leaves the engine alone. */
+static void ane_fw_dump_half_down_test(struct kunit *test)
+{
+	const struct ane_fw_dump_case *c = test->param_value;
+	struct ane_fw_backend *b = ane_fw_dump_test_backend(test, c->soc);
+	struct ane_fw_dump_test *t = test->priv;
+	int ret;
+
+	t->stuck = (c->gate ? b->gate : b->pmgr) + c->reg;
+	t->stuck_at = c->stuck_at;
+	b->in_rpm = true;
+	ret = ane_fw_power_down(b);
+	b->in_rpm = false;
+	KUNIT_ASSERT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_ASSERT_TRUE(test, b->powered);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_quarantine(b, ret), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, b->stage, ANE_STAGE_QUARANTINED);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+	KUNIT_EXPECT_EQ(test, t->engine_reads, 0U);
+	KUNIT_EXPECT_EQ(test, t->dart_reads, 3 * ane_fw_dart_count(b->soc));
+}
+
+/* An engine that is up again after a park still gives its whole dump. */
+static void ane_fw_dump_powered_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_dump_test_backend(test, &ane_fw_dump_test_soc);
+	struct ane_fw_dump_test *t = test->priv;
+
+	KUNIT_ASSERT_EQ(test, ane_fw_power_down(b), 0);
+	KUNIT_ASSERT_FALSE(test, b->powered);
+	/* As ane_fw_power_up() leaves it. */
+	b->powered = true;
+
+	KUNIT_EXPECT_EQ(test, ane_fw_quarantine(b, -EIO), -EIO);
+	KUNIT_EXPECT_EQ(test, t->engine_reads, 8U);
+	KUNIT_EXPECT_EQ(test, t->dart_reads, 3 * ane_fw_dart_count(b->soc));
+}
+
+static struct kunit_case ane_fw_dump_test_cases[] = {
+	KUNIT_CASE_PARAM(ane_fw_dump_half_down_test, ane_fw_dump_gen_params),
+	KUNIT_CASE(ane_fw_dump_powered_test),
+	{}
+};
+
+static struct kunit_suite ane_fw_dump_test_suite = {
+	.name = "ane-fw-cold-dump",
+	.test_cases = ane_fw_dump_test_cases,
+};
+
+kunit_test_suite(ane_fw_dump_test_suite);
+#endif
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/platform_device.h>
+#include <kunit/test.h>
+
+/* Every PMGR offset is 0: one word is ANE_SYS, the CPU and the sub-block. */
+#define ANE_FW_SLEEP_TEST_COLD 0x300
+#define ANE_FW_SLEEP_TEST_ON 0x0f0000ff
+
+static const struct ane_fw_platform ane_fw_sleep_test_soc = {
+	.macos_sleep = true,
+};
+
+static void ane_fw_sleep_test_drop(void *data)
+{
+	ane_backend = NULL;
+}
+
+/* As ane_fw_register_parked() leaves it: a node, and an engine never started. */
+static struct ane_fw_backend *ane_fw_sleep_test_backend(struct kunit *test)
+{
+	struct ane_fw_backend *b;
+	u32 *word;
+
+	if (ane_backend)
+		kunit_skip(test, "a real engine is bound");
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	word = kunit_kzalloc(test, sizeof(*word), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, word);
+	b->pdev = kunit_kzalloc(test, sizeof(*b->pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b->pdev);
+	b->pmgr = (void __iomem __force *)word;
+	b->soc = &ane_fw_sleep_test_soc;
+	b->irq = -ENXIO;
+	b->stage = ANE_STAGE_PROBED;
+	b->retained = true;
+	b->parked = true;
+	mutex_init(&b->lock);
+	b->transport.soc = b->soc;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init_parked(&b->session, &b->transport,
+							  &ane_fw_session_ops, b,
+							  ANE_FW_TIMEOUT_NS), 0);
+	mutex_init(&b->session.own_lock);
+	b->session.lock = &b->session.own_lock;
+	ane_backend = b;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_fw_sleep_test_drop, NULL), 0);
+	return b;
+}
+
+/* A first request whose map is refused leaves nothing to stop, if the words read cold. */
+static void ane_fw_sleep_refused_map_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_sleep_test_backend(test);
+
+	ane_wr32(b, ANE_FW_SLEEP_TEST_ON, b->pmgr);
+	KUNIT_ASSERT_EQ(test, ane_fw_first_bringup(b), -EPERM);
+	KUNIT_ASSERT_EQ(test, b->stage, ANE_STAGE_PROBED);
+	KUNIT_ASSERT_FALSE(test, b->parked);
+	KUNIT_ASSERT_FALSE(test, b->powered);
+
+	/* Still on: refused, and the next sleep looks again. */
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	ane_wr32(b, ANE_FW_SLEEP_TEST_COLD, b->pmgr);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
+/* From map on the engine has power: no sleep before the program stage. */
+static void ane_fw_sleep_powered_stage_test(struct kunit *test)
+{
+	static const enum ane_fw_stage stages[] = {
+		ANE_STAGE_MAPPED, ANE_STAGE_BOOTED, ANE_STAGE_STARTUP,
+	};
+	struct ane_fw_backend *b = ane_fw_sleep_test_backend(test);
+
+	ane_wr32(b, ANE_FW_SLEEP_TEST_COLD, b->pmgr);
+	b->parked = false;
+	for (unsigned int i = 0; i < ARRAY_SIZE(stages); i++) {
+		b->stage = stages[i];
+		KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	}
+}
+
+/* The power words apart, as a power-up needs them. */
+static const struct ane_fw_platform ane_fw_wake_test_soc = {
+	.macos_sleep = true,
+	.pmgr_cpu = 4,
+	.pmgr_subblock = 8,
+};
+
+/* The same where the CPU has power together with ANE_SYS. */
+static const struct ane_fw_platform ane_fw_wake_test_with_sys_soc = {
+	.macos_sleep = true,
+	.cpu_with_sys = true,
+	.pmgr_cpu = 4,
+	.pmgr_subblock = 8,
+};
+
+#define ANE_FW_WAKE_TEST_OFF 0x0f000300
+
+static void ane_fw_wake_test_words(struct ane_fw_backend *b, u32 sys, u32 cpu, u32 subblock)
+{
+	ane_wr32(b, sys, b->pmgr + b->soc->pmgr_sys);
+	ane_wr32(b, cpu, b->pmgr + b->soc->pmgr_cpu);
+	ane_wr32(b, subblock, b->pmgr + b->soc->pmgr_subblock);
+}
+
+/*
+ * An engine that ran and was parked, with ANE_SYS on for a wake and the rest
+ * cold. The registers are memory: a power word keeps the target it is given
+ * and never reports it reached, so a power-up times out at the first word that
+ * was off.
+ */
+static struct ane_fw_backend *ane_fw_wake_test_backend(struct kunit *test,
+						       const struct ane_fw_platform *soc)
+{
+	struct ane_fw_backend *b = ane_fw_sleep_test_backend(test);
+	u32 *pmgr, *gate;
+
+	pmgr = kunit_kcalloc(test, 3, sizeof(*pmgr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pmgr);
+	gate = kunit_kzalloc(test, 0x34, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, gate);
+	b->pdev = kunit_platform_device_alloc(test, "ane-fw-wake-test", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, b->pdev);
+	b->power = &b->pdev->dev;
+	b->pmgr = (void __iomem __force *)pmgr;
+	b->gate = (void __iomem __force *)gate;
+	b->soc = soc;
+	b->transport.soc = soc;
+	b->stage = ANE_STAGE_PROGRAM;
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
+			       ANE_FW_SLEEP_TEST_COLD);
+	ane_wr32(b, 3, b->gate + 0xc);
+	return b;
+}
+
+/* The wake for a request, as runtime PM does it. */
+static void ane_fw_wake_test_fail(struct kunit *test, struct ane_fw_backend *b)
+{
+	KUNIT_ASSERT_EQ(test, ane_fw_staged_runtime_resume(&b->pdev->dev), 0);
+	KUNIT_ASSERT_EQ(test, b->stage, ANE_STAGE_QUARANTINED);
+	KUNIT_ASSERT_FALSE(test, b->parked);
+	KUNIT_ASSERT_FALSE(test, b->powered);
+}
+
+/* A wake that stops with the CPU word on: no sleep until the word is off. */
+static void ane_fw_sleep_failed_wake_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_soc);
+
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
+			ANE_FW_WAKE_TEST_OFF | 0xf);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+}
+
+/* The same where the CPU word may be on with ANE_SYS: half on is not that. */
+static void ane_fw_sleep_failed_wake_half_on_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_with_sys_soc);
+
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF | 0x40,
+			       ANE_FW_SLEEP_TEST_COLD);
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
+			ANE_FW_WAKE_TEST_OFF | 0x4f);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+}
+
+/* There the CPU word is on from the start, so the wake stops at the sub-block. */
+static void ane_fw_sleep_failed_wake_auto_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_with_sys_soc);
+
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_SLEEP_TEST_ON,
+			       ANE_FW_SLEEP_TEST_COLD);
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
+			ANE_FW_SLEEP_TEST_ON | BIT(28));
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_subblock),
+			ANE_FW_SLEEP_TEST_COLD | 0xf);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	/* The sub-block off again, but the CPU word still as the wake left it. */
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_SLEEP_TEST_ON | BIT(28),
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	/* On with ANE_SYS, as before the wake. */
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_SLEEP_TEST_ON,
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+}
+
+/* ANE_SYS itself did not come on, as seen on T8140: nothing was written, so sleep. */
+static void ane_fw_sleep_failed_wake_cold_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_soc);
+
+	ane_fw_wake_test_words(b, 0x2b4f, ANE_FW_WAKE_TEST_OFF, ANE_FW_SLEEP_TEST_COLD);
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
+/* The same where the CPU goes with ANE_SYS: its target alone is not power. */
+static void ane_fw_sleep_failed_wake_cold_with_sys_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_with_sys_soc);
+
+	ane_fw_wake_test_words(b, 0x2b4f, ANE_FW_WAKE_TEST_OFF | 0xf, ANE_FW_SLEEP_TEST_COLD);
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
+/* The first start holds ANE_SYS itself: a refused sleep keeps it on. */
+static void ane_fw_sleep_failed_start_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_soc);
+	int ret;
+
+	pm_runtime_get_noresume(b->power);
+	b->power_ref = true;
+	b->parked = false;
+	ret = ane_fw_power_up(b, true, true);
+	KUNIT_ASSERT_EQ(test, ret, -ETIMEDOUT);
+	ane_fw_quarantine(b, ret);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+}
+
+/* Quarantined with power on: the first sleep powers the engine off itself. */
+static struct ane_fw_backend *ane_fw_sleep_test_powered_off(struct kunit *test,
+							    const struct ane_fw_platform *soc,
+							    u32 cpu)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, soc);
+
+	pm_runtime_get_noresume(b->power);
+	b->power_ref = true;
+	b->powered = true;
+	b->parked = false;
+	b->stage = ANE_STAGE_QUARANTINED;
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, cpu, ANE_FW_SLEEP_TEST_ON);
+	KUNIT_ASSERT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_ASSERT_FALSE(test, b->powered);
+	KUNIT_ASSERT_FALSE(test, b->power_ref);
+	return b;
+}
+
+/* The sleeps after that only read the words, and must not refuse what is off. */
+static void ane_fw_sleep_quarantined_again_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_sleep_test_powered_off(test, &ane_fw_wake_test_soc,
+								 ANE_FW_SLEEP_TEST_ON);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	/* Without the two history bits it is off as well. */
+	ane_fw_wake_test_words(b, 0, 0, 0);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+
+	/* Off with BUSY latched: no power is on, and the sleep driver clears it. */
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF, ANE_FW_PS_OFF | ANE_FW_PS_BUSY);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF | ANE_FW_PS_BUSY, ANE_FW_PS_OFF);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+
+	/* Told to go off, but still on. */
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF, ANE_FW_PS_OFF | 0xf0);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF | 0xf0, ANE_FW_PS_OFF);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF, ANE_FW_PS_OFF);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
+/* Where the CPU goes with ANE_SYS, the power-down leaves its target set. */
+static void ane_fw_sleep_quarantined_again_with_sys_test(struct kunit *test)
+{
+	struct ane_fw_backend *b;
+
+	b = ane_fw_sleep_test_powered_off(test, &ane_fw_wake_test_with_sys_soc,
+					  ANE_FW_SLEEP_TEST_ON | BIT(28));
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu), ANE_FW_SLEEP_TEST_ON);
+
+	/* ANE_SYS still on, then off. */
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	ane_fw_wake_test_words(b, ANE_FW_WAKE_TEST_OFF, ANE_FW_WAKE_TEST_OFF | 0xf,
+			       ANE_FW_PS_OFF);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
+static struct kunit_case ane_fw_sleep_test_cases[] = {
+	KUNIT_CASE(ane_fw_sleep_refused_map_test),
+	KUNIT_CASE(ane_fw_sleep_powered_stage_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_half_on_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_auto_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_cold_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_cold_with_sys_test),
+	KUNIT_CASE(ane_fw_sleep_failed_start_test),
+	KUNIT_CASE(ane_fw_sleep_quarantined_again_test),
+	KUNIT_CASE(ane_fw_sleep_quarantined_again_with_sys_test),
+	{}
+};
+
+static struct kunit_suite ane_fw_sleep_test_suite = {
+	.name = "ane-fw-cold-sleep",
+	.test_cases = ane_fw_sleep_test_cases,
+};
+
+kunit_test_suite(ane_fw_sleep_test_suite);
+#endif
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+
+#include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+
+/* Every PMGR offset is 0: one word of plain memory stands in for the window. */
+static const struct ane_fw_platform ane_fw_test_soc = {
+	.chip_family = 17,
+	.macos_sleep = true,
+	.peer_doorbell = 0x10,
+	.peer_doorbell_value = 1,
+};
+
+struct ane_fw_test_attach {
+	struct ane_fw_backend *b;
+	struct completion done;
+	int ret;
+};
+
+static int ane_fw_test_get_surface(void *ctx, u32 id, struct sg_table **sgt, size_t *size)
+{
+	return -ENOENT;
+}
+
+static const struct apple_ane_peer_ops ane_fw_test_peer_ops = {
+	.get_surface = ane_fw_test_get_surface,
+};
+
+/* What the ISP does when a stream starts, with its video lock held. */
+static int ane_fw_test_attach_thread(void *data)
+{
+	struct ane_fw_test_attach *t = data;
+	struct sg_table ring = {};
+	const struct apple_ane_peer peer = {
+		.ops = &ane_fw_test_peer_ops,
+		.tx = &ring,
+		.rx = &ring,
+		.ring_size = SZ_16K,
+		.doorbell = 0x1000,
+	};
+	phys_addr_t doorbell;
+	u32 value;
+
+	t->ret = ane_fw_cold_peer_attach(&t->b->pdev->dev, &peer, &doorbell, &value);
+	complete_all(&t->done);
+	return 0;
+}
+
+static void ane_fw_test_start_attach(struct kunit *test, struct ane_fw_test_attach *t,
+				     struct ane_fw_backend *b)
+{
+	struct task_struct *task;
+
+	t->b = b;
+	init_completion(&t->done);
+	task = kthread_run(ane_fw_test_attach_thread, t, "ane-fw-attach");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+}
+
+static void ane_fw_test_backend_drop(void *data)
+{
+	struct platform_device *pdev = ane_backend->pdev;
+
+	ane_backend = NULL;
+	pm_runtime_disable(&pdev->dev);
+	platform_device_unregister(pdev);
+}
+
+/* A backend whose node is registered and whose engine was never started. */
+static struct ane_fw_backend *ane_fw_test_backend(struct kunit *test)
+{
+	static const struct resource engine = DEFINE_RES_MEM_NAMED(0x1000, SZ_4K, "engine");
+	struct platform_device *pdev;
+	struct ane_fw_backend *b;
+
+	if (ane_backend)
+		kunit_skip(test, "a real engine is bound");
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	b->pmgr = (void __iomem *)kunit_kzalloc(test, sizeof(u64), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, (void *)b->pmgr);
+	b->soc = &ane_fw_test_soc;
+	b->irq = -ENXIO;
+	b->stage = ANE_STAGE_PROBED;
+	b->retained = true;
+	b->parked = true;
+	mutex_init(&b->lock);
+	mutex_init(&b->window_lock);
+	mutex_init(&b->peer_stale_lock);
+	INIT_LIST_HEAD(&b->peer_maps);
+	INIT_LIST_HEAD(&b->peer_stale);
+	b->transport.soc = b->soc;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init_parked(&b->session, &b->transport,
+							  &ane_fw_session_ops, b,
+							  ANE_FW_TIMEOUT_NS), 0);
+	mutex_init(&b->session.own_lock);
+	b->session.lock = &b->session.own_lock;
+
+	pdev = platform_device_register_simple("ane-fw-attach-test", PLATFORM_DEVID_NONE,
+					       &engine, 1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	pm_runtime_enable(&pdev->dev);
+	b->pdev = pdev;
+	ane_backend = b;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_fw_test_backend_drop, NULL), 0);
+	return b;
+}
+
+/*
+ * A system sleep holds the system sleep lock while its notifiers wait for the
+ * camera's video lock. The first stream holds that lock and brings the engine
+ * up, so the bring-up must end without the system sleep lock. The empty PMGR
+ * window makes it end at its first step.
+ */
+static void ane_fw_first_bringup_sleep_lock_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_test_backend(test);
+	struct ane_fw_test_attach t = {};
+	unsigned int flags;
+
+	flags = lock_system_sleep();
+	ane_fw_test_start_attach(test, &t, b);
+	KUNIT_EXPECT_NE_MSG(test, wait_for_completion_timeout(&t.done, 2 * HZ), 0,
+			    "the bring-up waits for the system sleep lock");
+	unlock_system_sleep(flags);
+	wait_for_completion(&t.done);
+	KUNIT_EXPECT_EQ(test, t.ret, -EPERM);
+}
+
+/* Once the sleep notifier ran, the engine stays off until the sleep ends. */
+static void ane_fw_first_bringup_in_sleep_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_test_backend(test);
+
+	b->in_sleep = true;
+	KUNIT_EXPECT_EQ(test, ane_fw_first_bringup(b), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, b->stage, ANE_STAGE_PROBED);
+	KUNIT_EXPECT_TRUE(test, b->parked);
+	KUNIT_EXPECT_TRUE(test, b->session.asleep);
+	KUNIT_EXPECT_FALSE(test, b->session.quarantined);
+}
+
+/*
+ * The peer attaches with its video lock held, and its device suspend takes
+ * that lock: attaching during a system sleep must not wait for the sleep's end.
+ */
+static void ane_fw_attach_in_sleep_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_test_backend(test);
+	struct ane_fw_test_attach t = {};
+
+	b->stage = ANE_STAGE_PROGRAM;
+	b->in_sleep = true;
+	b->session.wake_blocked = true;
+	ane_fw_test_start_attach(test, &t, b);
+	KUNIT_EXPECT_NE_MSG(test, wait_for_completion_timeout(&t.done, 2 * HZ), 0,
+			    "the attach waits for the end of the system sleep");
+	/* End the sleep for an attach that waits; it then finds a peer. */
+	if (!completion_done(&t.done) && !t.ret) {
+		b->peer_on = true;
+		b->parked = false;
+		WRITE_ONCE(b->session.parked, false);
+		ane_h16_session_sleep(&b->session, false);
+		wait_for_completion(&t.done);
+	}
+	KUNIT_EXPECT_EQ(test, t.ret, -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(b->session.lock));
+	KUNIT_EXPECT_EQ(test, atomic_read(&b->pdev->dev.power.usage_count), 0);
+}
+
+static struct kunit_case ane_fw_cold_attach_cases[] = {
+	KUNIT_CASE(ane_fw_first_bringup_sleep_lock_test),
+	KUNIT_CASE(ane_fw_first_bringup_in_sleep_test),
+	KUNIT_CASE(ane_fw_attach_in_sleep_test),
+	{}
+};
+
+static struct kunit_suite ane_fw_cold_attach_suite = {
+	.name = "ane-fw-cold-attach",
+	.test_cases = ane_fw_cold_attach_cases,
+};
+
+kunit_test_suite(ane_fw_cold_attach_suite);
+
+static const struct ane_fw_platform ane_fw_stage_test_soc = {
+	.macos_sleep = true,
+};
+
+static void ane_fw_stage_test_drop(void *data)
+{
+	ane_backend = NULL;
+}
+
+/*
+ * The firmware_stage file runs a stage only while there is no accel node. The
+ * power word here is not cold, so a map that does run ends at its first check.
+ */
+static void ane_fw_stage_write_test(struct kunit *test)
+{
+	static const char * const stages[] = {
+		"probe", "map", "boot", "startup", "program",
+	};
+	struct ane_fw_backend *b;
+	struct device *dev;
+	u32 *word;
+
+	if (ane_backend)
+		kunit_skip(test, "a real engine is bound");
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	b->pdev = kunit_kzalloc(test, sizeof(*b->pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b->pdev);
+	word = kunit_kzalloc(test, sizeof(*word), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, word);
+	dev = &b->pdev->dev;
+	b->pmgr = (void __iomem __force *)word;
+	b->soc = &ane_fw_stage_test_soc;
+	b->stage = ANE_STAGE_PROBED;
+	mutex_init(&b->lock);
+	ane_backend = b;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_fw_stage_test_drop, NULL), 0);
+
+	/* No node: the write reaches the stage. */
+	KUNIT_EXPECT_EQ(test, firmware_stage_store(dev, NULL, "map", 3), -EPERM);
+
+	/* As ane_h16_accel_register() leaves it; only compared with NULL here. */
+	b->session.accel = b;
+	for (unsigned int i = 0; i < ARRAY_SIZE(stages); i++)
+		KUNIT_EXPECT_EQ(test, firmware_stage_store(dev, NULL, stages[i],
+							   strlen(stages[i])), -EBUSY);
+	KUNIT_EXPECT_EQ(test, b->stage, ANE_STAGE_PROBED);
+}
+
+static struct kunit_case ane_fw_stage_test_cases[] = {
+	KUNIT_CASE(ane_fw_stage_write_test),
+	{}
+};
+
+static struct kunit_suite ane_fw_stage_test_suite = {
+	.name = "ane-fw-cold-stage",
+	.test_cases = ane_fw_stage_test_cases,
+};
+
+kunit_test_suite(ane_fw_stage_test_suite);
+#endif

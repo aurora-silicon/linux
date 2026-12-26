@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the M1/M2 27.2 GPU driver's queue, ring and table constants against macOS.
 
-drivers/gpu/drm/asahi/gpu-g14-queues.json holds what the macOS 27.2 GPU driver
+tools/aurora-fwabi/facts/asahi/gpu-g14-queues.json holds what the macOS 27.2 GPU driver
 and firmware do:
 
   data masters   the number of the vertex, fragment and compute queues
@@ -27,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DIR = 'drivers/gpu/drm/asahi'
-FACTS = f'{DIR}/gpu-g14-queues.json'
+FACTS = 'tools/aurora-fwabi/facts/asahi/gpu-g14-queues.json'
 RUN, ABI = 'gpu/v27_2.rs', 'g14_v27_2_abi.rs'
 FILES = (RUN, ABI)
 

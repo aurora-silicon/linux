@@ -14,8 +14,9 @@
 //! consumes those rings (the firmware waits for space in them) and retires completed commands.
 //! Completion follows the queue's retired position, which the firmware advances in order. There
 //! is a delayed service run while waiting for firmware to free a pool slot or make room on
-//! a submission or device-control ring, or when a service pass leaves compute commands
-//! outstanding. These changes need not generate a notification.
+//! a submission or device-control ring. These changes need not generate a notification. Nor
+//! does the completion of a compute command while more are queued, so a service pass that
+//! leaves compute commands outstanding arms a timer (`Recheck`).
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,12 +24,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{
     device,
     drm::sched,
+    impl_has_hr_timer,
     new_condvar, new_delayed_work, new_mutex, new_spinlock, new_work,
     platform,
     prelude::*,
     soc::apple::rtkit,
     sync::{aref::ARef, Arc, ArcBorrow, CondVar, CondVarTimeoutResult, Mutex, SpinLock},
-    time::{delay::fsleep, msecs_to_jiffies, Delta, Instant, Monotonic},
+    time::{
+        delay::fsleep,
+        hrtimer::{ArcHrTimerHandle, HrTimer, HrTimerCallback, HrTimerCallbackContext,
+                  HrTimerPointer, HrTimerRestart, RelativeMode},
+        msecs_to_jiffies, Delta, Instant, Monotonic,
+    },
     uapi,
     workqueue::{impl_has_delayed_work, impl_has_work, DelayedWork, OwnedQueue, Work, WorkItem},
 };
@@ -208,6 +215,13 @@ extern "C" {
     fn asahi_clpc_gpu_power_cap_level(gpu: *mut core::ffi::c_void,
                                       max_level: *mut core::ffi::c_uint) -> core::ffi::c_uint;
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
+}
+
+/// Reports an idle/busy edge of the GPU to the PMP memory-floor governor
+/// (`apple,cpu-memory-floor`), a no-op on a machine without one.
+fn pmp_floor_gpu_activity(busy: bool) {
+    // SAFETY: Callable in any context but NMI; takes no GPU state.
+    unsafe { kernel::bindings::apple_pmp_floor_gpu_activity(busy) };
 }
 
 /// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
@@ -674,7 +688,7 @@ pub(crate) fn start<'a>(
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
     let layout = family_layout(cfg)?;
-    if sgx.size() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
+    if sgx.size().into_raw() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
     let asc = AscControl::new(pdev.resource_by_name(c"asc").ok_or(EINVAL)?.start(),
                               sgx.start() + layout.fender_state as u64)?;
     let control = asc.read(ASC_CPU_CONTROL);
@@ -698,7 +712,7 @@ pub(crate) fn start<'a>(
     let copy_bytes: u32 = dev.fwnode().ok_or(ENODEV)?
         .property_read(c"apple,coredump-copy-buffer").required_by(dev)?;
     let board = gpu::BoardV27_2 {
-        sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
+        sgx: sgx.start(), sgx_size: sgx.size().into_raw(), copy_bytes, chip, layout,
         id_unk18: resources.id_unk18(),
         id_clusters: resources.id_clusters(),
     };
@@ -922,6 +936,59 @@ impl RenderStamps {
     }
 }
 
+/// Runs the service once when its timer expires.
+#[pin_data]
+struct RecheckTimer {
+    runtime: Arc<Runtime>,
+    #[pin]
+    timer: HrTimer<Self>,
+}
+
+impl HrTimerCallback for RecheckTimer {
+    type Pointer<'a> = Arc<Self>;
+
+    fn run(this: ArcBorrow<'_, Self>, _ctx: HrTimerCallbackContext<'_, Self>) -> HrTimerRestart {
+        let _ = this.runtime.queue.enqueue::<Arc<Runtime>, 0>(this.runtime.clone());
+        HrTimerRestart::NoRestart
+    }
+}
+
+impl_has_hr_timer! {
+    impl HasHrTimer<Self> for RecheckTimer {
+        mode: RelativeMode<Monotonic>, field: self.timer
+    }
+}
+
+/// The next look at a compute command that was still running after a service pass: the
+/// firmware reports the first completion of a busy queue, but not the ones after it.
+///
+/// Armed only by a service pass, under the state lock, and disarmed by the next one. `stop`
+/// drops it after the last pass that could arm it, with its reference to the runtime.
+struct Recheck {
+    timer: Arc<RecheckTimer>,
+    armed: Option<ArcHrTimerHandle<RecheckTimer>>,
+}
+
+impl Recheck {
+    fn new(runtime: Arc<Runtime>) -> Result<Self> {
+        let timer = Arc::pin_init(pin_init!(RecheckTimer {
+            runtime,
+            timer <- HrTimer::new(),
+        }), GFP_KERNEL)?;
+        Ok(Self { timer, armed: None })
+    }
+
+    fn arm(&mut self, delay: Delta) {
+        // Dropping a handle cancels the timer, so the old one has to go first.
+        self.disarm();
+        self.armed = Some(self.timer.clone().start(delay));
+    }
+
+    fn disarm(&mut self) {
+        self.armed = None;
+    }
+}
+
 struct Pending {
     packet: Arc<Packet>,
     index: usize,
@@ -942,6 +1009,8 @@ struct State {
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
+    /// `None` once `stop` has closed the runtime.
+    recheck: Option<Recheck>,
     /// Publications and retirements counted on the queue's position block.
     published: u64,
     /// Completion stamps seen before the retired position they precede.
@@ -1064,6 +1133,7 @@ impl State {
         if !self.gpu_busy_held {
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
+            pmp_floor_gpu_activity(true);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(true);
             }
@@ -1075,6 +1145,7 @@ impl State {
         if !self.running() && self.gpu_busy_held {
             pmgr_gpu_busy_put();
             self.gpu_busy_held = false;
+            pmp_floor_gpu_activity(false);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(false);
             }
@@ -1307,6 +1378,8 @@ impl Runtime {
             if let Some(status) = f.packet.vm.status() { status.record(error); }
             f.packet.finish(Err(error));
         }
+        // That work never retires, so it must not hold the memory floor either.
+        pmp_floor_gpu_activity(false);
     }
 
     /// Advances the cursors of retired slots that were waiting for the firmware's record.
@@ -1327,9 +1400,16 @@ impl Runtime {
     }
 
     /// Finds unlinked slots without moving any publication cursor.
+    ///
+    /// The last free slots are taken only once every other slot has settled
+    /// (`g14_v27_2_abi::pool_admission`): otherwise the firmware's retirement scans can all run
+    /// before the other cursors advance, every slot stays linked, and with nothing left to
+    /// publish no scan ever unlinks them again.
     fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {
         let mut slots = [0; 2];
         let mut found = 0;
+        // Free slots seen: one more than needed is enough to know these are not the last.
+        let mut free = 0;
         for k in 0..POOL_SLOTS {
             let slot = (state.next_slot + k) % POOL_SLOTS;
             if (state.busy | state.unacked) & (1 << slot) != 0 { continue; }
@@ -1342,12 +1422,45 @@ impl Runtime {
                 state.skipped += 1;
                 continue;
             }
-            slots[found] = slot;
-            found += 1;
-            if found == count {
+            if found < count {
+                slots[found] = slot;
+                found += 1;
+            }
+            free += 1;
+            if free > count {
+                break;
+            }
+        }
+        let unsettled = (state.busy | state.unacked) != 0;
+        match g14_v27_2_abi::pool_admission(free, count, unsettled) {
+            g14_v27_2_abi::PoolAdmission::Take => {
                 state.waiting_unlink = None;
                 return Ok(Some(slots));
             }
+            g14_v27_2_abi::PoolAdmission::Settle if state.busy != 0 => {
+                // Running work retires and notifies; its own command timeout bounds it.
+                state.waiting_unlink = None;
+                self.notify.retry();
+                return Ok(None);
+            }
+            g14_v27_2_abi::PoolAdmission::Settle => {
+                // Only records are missing: they come with the firmware's post-processing.
+                // Kick as for an unlink wait, and if the records never come, take the slots
+                // anyway rather than fail the device.
+                match FirmwareWait::kick_due(&mut state.waiting_unlink) {
+                    Ok(_) => {
+                        self.notify.retry();
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        dev_warn!(self.dev, "GPU: command pool records late (unacked={:#x}); using the last free slots\n",
+                                  state.unacked);
+                        state.waiting_unlink = None;
+                        return Ok(Some(slots));
+                    }
+                }
+            }
+            g14_v27_2_abi::PoolAdmission::Unlink => {}
         }
         if FirmwareWait::kick_due(&mut state.waiting_unlink)? {
             state.peer.as_mut().send_message(EP_DOORBELL, gpu::COMPUTE_KICK)?;
@@ -2070,7 +2183,7 @@ impl Runtime {
                 if rounds > 0 { return Err(EPROTO); }
                 return Ok(false);
             }
-            let now = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            let now = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
             if !recovery_logic::admit(now, &mut state.recovery_window, &mut state.recovery_count) {
                 dev_err!(self.dev, "GPU: {} recoveries in {} s; not answering more\n",
                          recovery_logic::WINDOW_LIMIT, recovery_logic::WINDOW_NS / 1_000_000_000);
@@ -2235,9 +2348,40 @@ impl Runtime {
     fn service(&self) {
         let mut guard = self.state.lock();
         let Some(state) = Option::as_mut(&mut *guard) else { return; };
+        let first = state.inflight.first().map(|flight| flight.ordinal);
+        let published = state.published;
         self.service_locked(state);
         if !state.running() && (state.pending.is_empty() || self.asleep.load(Ordering::Acquire)) {
             self.idle.notify_all();
+        }
+
+        // A partial completion may be the last interrupt for this batch.
+        // Watch the firmware's retired cursor, never a stamp alone. Leave
+        // the delayed retry armed for slow commands and missing updates.
+        let (Some(first), Some(front)) = (first, state.inflight.first()) else { return; };
+        let next = front.ordinal;
+        let retired = state.retired_raw;
+        drop(guard);
+
+        // Do not hold up submissions or suspend while waiting. A concurrent
+        // service can retire this flight. Revalidate under the lock before
+        // touching firmware memory and leave all retirement to service_locked.
+        let start = Instant::<Monotonic>::now();
+        if g14_v27_2_abi::compute_tail_ready(first, published, next, retired, || {
+            if start.elapsed() >= Delta::from_micros(RETIRE_WAIT_US) {
+                return None;
+            }
+            fsleep(Delta::from_micros(20));
+            let guard = self.state.lock();
+            let state = guard.as_ref()?;
+            if !self.healthy() || self.deep_sleeping.load(Ordering::Acquire)
+                || state.inflight.first()?.ordinal != next
+            {
+                return None;
+            }
+            Some(state.root.progress().ok()?.1)
+        }) {
+            self.notify.wake();
         }
     }
 
@@ -2297,6 +2441,8 @@ impl Runtime {
     }
 
     fn service_locked(&self, state: &mut State) {
+        // This pass does the look the timer was armed for.
+        if let Some(recheck) = &mut state.recheck { recheck.disarm(); }
         let _ = state.root.drain();
         if !self.healthy() { return; }
         if state.peer.is_crashed() {
@@ -2334,6 +2480,7 @@ impl Runtime {
         }
         if let Err(err) = self.retire_render(state) { self.fail_all(state, err); return; }
         if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
+        let mut retired_prefix = false;
         while !state.inflight.is_empty() {
             let front = &state.inflight[0];
             let (ordinal, started, stamp) = (front.ordinal, front.started, front.stamp);
@@ -2354,6 +2501,7 @@ impl Runtime {
             }
             if state.retired_total >= ordinal {
                 if let Ok(done) = state.inflight.remove(0) {
+                    retired_prefix = true;
                     // The next command only starts running now: compute commands run in
                     // queue order, so a backlog of slow commands is progress, not a hang.
                     if let Some(next) = state.inflight.first_mut() {
@@ -2401,12 +2549,20 @@ impl Runtime {
                 self.fail_all(state, ETIMEDOUT);
                 return;
             }
-            // Compute commands share a notification slot. A wakeup can cover a batch
-            // while only its prefix has retired, even before the next stamp is visible.
-            // Recheck the cursor until the queue drains or the command times out.
-            // Arm here, before pump publishes fresh work, to keep normal submissions
-            // and fully retired batches interrupt driven.
-            self.notify.retry();
+            // While more than one compute command is queued, the firmware sends no
+            // notification for those after the first. Recheck the cursor until the queue
+            // drains or the command times out. Arm here, before pump publishes fresh work,
+            // to keep normal submissions and fully retired batches interrupt driven.
+            if let Some(recheck) = &mut state.recheck {
+                // After partial retirement service watches the cursor itself.
+                // Only ask the timer for help if that window expires.
+                let delay = if retired_prefix {
+                    Delta::from_micros(RETIRE_WAIT_US).as_nanos()
+                } else {
+                    g14_v27_2_abi::compute_recheck_ns(started.elapsed().as_nanos())
+                };
+                recheck.arm(Delta::from_nanos(delay));
+            }
             break;
         }
         if !self.healthy() {
@@ -2772,6 +2928,8 @@ impl Runtime {
             }
             // Serialize the last permitted publication with the transition to shutdown.
             self.healthy.store(false, Ordering::Release);
+            // Cancels the timer. No later service pass gets as far as arming it.
+            if let Some(state) = Option::as_mut(&mut *guard) { drop(state.recheck.take()); }
         }
         // Detach prevents new enqueues. Flush the delayed item before draining the queue,
         // since a pending timer may not have queued its work yet.
@@ -2913,15 +3071,16 @@ impl Backend {
             }
         };
         let (queue, last) = root.queue();
-        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>, RenderStamps)> {
+        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>, Recheck, RenderStamps)> {
             let (head, retired) = root.progress()?;
             if head != retired { return Err(EBUSY); }
             let kept = KVec::with_capacity(g14_v27_2_abi::QUARANTINE_LIMIT, GFP_KERNEL)?;
             let capacity = root.capacity()?;
+            let recheck = Recheck::new(runtime.clone())?;
             // Last: nothing after it can fail and drop the binding.
-            Ok((head, capacity, kept, RenderStamps::new(drm, &graph)?))
+            Ok((head, capacity, kept, recheck, RenderStamps::new(drm, &graph)?))
         })();
-        let (head, capacity, kept, render_stamps) = match checked {
+        let (head, capacity, kept, recheck, render_stamps) = match checked {
             Ok(v) => v,
             Err(e) => {
                 halt_unowned(dev, peer, root, asc, true);
@@ -2940,6 +3099,7 @@ impl Backend {
             waiting_control: None,
             waiting_bind: None,
             waiting_ring: None,
+            recheck: Some(recheck),
             published: 0,
             late: 0,
             busy: 0,

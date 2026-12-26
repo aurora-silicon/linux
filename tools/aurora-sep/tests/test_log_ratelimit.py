@@ -14,7 +14,8 @@ from pathlib import Path
 import re
 import unittest
 
-APPLE = Path(__file__).resolve().parents[3] / "drivers/soc/apple"
+ROOT = Path(__file__).resolve().parents[3]
+APPLE = ROOT / "drivers/soc/apple"
 # Device-tree parsing, shared-memory layout and the platform profile run once,
 # from probe, before any character device exists.
 PROBE_ONLY = {"dt.rs", "shmem.rs", "profile.rs", "ratelimit.rs"}
@@ -50,8 +51,12 @@ class LogRateLimit(unittest.TestCase):
         self.assertEqual(first.group(2), "ratelimit")
         self.assertTrue(first.group(1), "mod ratelimit needs #[macro_use]")
         rl = (APPLE / "ratelimit.rs").read_text()
-        for name in ("dev_err", "dev_warn", "dev_notice", "dev_info", "pr_err", "pr_warn", "pr_notice", "pr_info"):
+        for name in ("dev_err", "dev_warn", "dev_notice", "dev_info"):
             self.assertIn(f"macro_rules! {name}_ratelimited", rl)
+        # The kernel crate has the ones without a device.
+        krl = (ROOT / "rust/kernel/ratelimit.rs").read_text()
+        for name in ("pr_err", "pr_warn", "pr_notice", "pr_info"):
+            self.assertIn(f"macro_rules! {name}_ratelimited", krl)
         self.assertIn("macro_rules! dev_info_refusal", rl)
         self.assertIn("static RATELIMIT", rl, "each call site needs its own state")
         self.assertIn("kunit_tests(apple_sep_ratelimit)", rl)

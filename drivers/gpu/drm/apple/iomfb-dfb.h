@@ -119,4 +119,14 @@ static inline int apple_dcp_dfb_allocation(u32 width, u32 height, u32 format,
 	*allocation = size;
 	return 0;
 }
+
+/*
+ * Firmware 27's default-framebuffer registration call returns a 1-byte
+ * boolean in byte 0 (bit 0 set on success, clear on failure) inside its
+ * 4-byte output slot; bytes 1..3 are untouched padding.
+ */
+static inline bool apple_dcp_dfb_register_ok(const void *reply)
+{
+	return reply && (*(const u8 *)reply & 1);
+}
 #endif

@@ -166,15 +166,24 @@ enum brcmf_mgmt_tx_status {
  * @bssid: bssid of joined/joining ibss.
  * @sec: security information.
  * @key: key information
+ * @is_okc: OKC is used for current connection.
+ * @link_bssid: BSS of the last link-up event.
+ * @link_keyed: the firmware finished the handshake with @link_bssid.
+ * @roam_unkeyed: the firmware roamed to @bssid, its handshake is not done yet.
  */
 struct brcmf_cfg80211_profile {
 	u8 bssid[ETH_ALEN];
+	u8 ssid[IEEE80211_MAX_SSID_LEN];
+	u32 ssid_len;
 	struct brcmf_cfg80211_security sec;
 	struct brcmf_wsec_key key[BRCMF_MAX_DEFAULT_KEYS];
 	enum brcmf_profile_fwsup use_fwsup;
 	u16 use_fwauth;
 	bool is_ft;
 	bool is_okc;
+	u8 link_bssid[ETH_ALEN];
+	bool link_keyed;
+	bool roam_unkeyed;
 };
 
 /**
@@ -187,6 +196,8 @@ struct brcmf_cfg80211_profile {
  * @BRCMF_VIF_STATUS_AP_CREATED: AP operation started.
  * @BRCMF_VIF_STATUS_EAP_SUCCESS: EAPOL handshake successful.
  * @BRCMF_VIF_STATUS_ASSOC_SUCCESS: successful SET_SSID received.
+ * @BRCMF_VIF_STATUS_FW_LINK: link is up in the firmware.
+ * @BRCMF_VIF_STATUS_OLD_LINK: firmware still has the link from before this join.
  */
 enum brcmf_vif_status {
 	BRCMF_VIF_STATUS_READY,
@@ -196,6 +207,8 @@ enum brcmf_vif_status {
 	BRCMF_VIF_STATUS_AP_CREATED,
 	BRCMF_VIF_STATUS_EAP_SUCCESS,
 	BRCMF_VIF_STATUS_ASSOC_SUCCESS,
+	BRCMF_VIF_STATUS_FW_LINK,
+	BRCMF_VIF_STATUS_OLD_LINK,
 };
 
 /**
@@ -391,7 +404,10 @@ struct brcmf_cfg80211_wowl {
  * @applied_bcn_ret_ms: last pm2_bcn_sleep_ret value written to firmware.
  * @applied_dtim: last bcn_li_dtim value written to firmware.
  * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
- * @dtim_unsupported: firmware rejected bcn_li_dtim/pm2_bcn_sleep_ret.
+ * @dtim_idle_ticks: consecutive quiet samples at or below
+ *	BRCMF_PS_NAP_DTIM_IDLE_FPS.
+ * @dtim_unsupported: firmware rejected bcn_li_bcn/bcn_li_dtim.
+ * @bcn_ret_unsupported: firmware rejected pm2_bcn_sleep_ret.
  * @dtim_prd_valid: AP DTIM period was queried for the current association.
  * @armed: power save is on with no user timeout, so the sampler runs. Kept
  *	while the primary interface is down.
@@ -406,7 +422,9 @@ struct brcmf_ps_nap {
 	u32 applied_bcn_ret_ms;
 	u8 applied_dtim;
 	u8 idle_ticks;
+	u8 dtim_idle_ticks;
 	bool dtim_unsupported;
+	bool bcn_ret_unsupported;
 	bool dtim_prd_valid;
 	bool armed;
 	bool up;
@@ -529,14 +547,14 @@ struct brcmf_tlv {
 	u8 data[];
 };
 
-static inline enum nl80211_band fwil_band_to_nl80211(u16 band)
+static inline enum nl80211_band chspec_band_to_nl80211(u16 band)
 {
 	switch (band) {
-	case WLC_BAND_2G:
+	case WL_CHANSPEC_BAND_2G:
 		return NL80211_BAND_2GHZ;
-	case WLC_BAND_5G:
+	case WL_CHANSPEC_BAND_5G:
 		return NL80211_BAND_5GHZ;
-	case WLC_BAND_6G:
+	case WL_CHANSPEC_BAND_6G:
 		return NL80211_BAND_6GHZ;
 	default:
 		WARN_ON(1);

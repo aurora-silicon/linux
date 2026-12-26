@@ -11,8 +11,6 @@
 
 / {
 	aliases {
-		mtp = &mtp;
-		keyboard = &keyboard;
 		sio = &sio;
 	};
 
@@ -30,6 +28,11 @@
 	 * rows rely on the fit, not on a direct reading. The values carry the
 	 * cluster's shared leakage, like the T8132 table; P at 4464 MHz (5.07 W)
 	 * matches T8132's 5.01 W.
+	 *
+	 * clock-latency-ns is one bound for both clusters: the longest
+	 * transition measured on J815 between any two states, idle and busy
+	 * (E 78.4 us, P 78.7 us), rounded up to 10 us. It includes the sysfs
+	 * write that requested the transition and is not a hardware limit.
 	 */
 	ecluster_opp: opp-table-0 {
 		compatible = "operating-points-v2";
@@ -39,48 +42,56 @@
 			opp-hz = /bits/ 64 <300000000>;
 			opp-level = <1>;
 			opp-microwatt = <31000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-972000000 {
 			opp-hz = /bits/ 64 <972000000>;
 			opp-level = <2>;
 			opp-microwatt = <88000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-1152000000 {
 			opp-hz = /bits/ 64 <1152000000>;
 			opp-level = <3>;
 			opp-microwatt = <109000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-1584000000 {
 			opp-hz = /bits/ 64 <1584000000>;
 			opp-level = <4>;
 			opp-microwatt = <178000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-1992000000 {
 			opp-hz = /bits/ 64 <1992000000>;
 			opp-level = <5>;
 			opp-microwatt = <252000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-2352000000 {
 			opp-hz = /bits/ 64 <2352000000>;
 			opp-level = <6>;
 			opp-microwatt = <330000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-2700000000 {
 			opp-hz = /bits/ 64 <2700000000>;
 			opp-level = <7>;
 			opp-microwatt = <463000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-2964000000 {
 			opp-hz = /bits/ 64 <2964000000>;
 			opp-level = <8>;
 			opp-microwatt = <630000>;
+			clock-latency-ns = <80000>;
 		};
 	};
 
@@ -92,60 +103,70 @@
 			opp-hz = /bits/ 64 <300000000>;
 			opp-level = <1>;
 			opp-microwatt = <109000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-1308000000 {
 			opp-hz = /bits/ 64 <1308000000>;
 			opp-level = <2>;
 			opp-microwatt = <467000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-1608000000 {
 			opp-hz = /bits/ 64 <1608000000>;
 			opp-level = <3>;
 			opp-microwatt = <643000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-1932000000 {
 			opp-hz = /bits/ 64 <1932000000>;
 			opp-level = <4>;
 			opp-microwatt = <869000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-2220000000 {
 			opp-hz = /bits/ 64 <2220000000>;
 			opp-level = <5>;
 			opp-microwatt = <1076000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-2508000000 {
 			opp-hz = /bits/ 64 <2508000000>;
 			opp-level = <6>;
 			opp-microwatt = <1293000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-2820000000 {
 			opp-hz = /bits/ 64 <2820000000>;
 			opp-level = <7>;
 			opp-microwatt = <1577000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-3072000000 {
 			opp-hz = /bits/ 64 <3072000000>;
 			opp-level = <8>;
 			opp-microwatt = <1927000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-3300000000 {
 			opp-hz = /bits/ 64 <3300000000>;
 			opp-level = <9>;
 			opp-microwatt = <2180000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-3516000000 {
 			opp-hz = /bits/ 64 <3516000000>;
 			opp-level = <10>;
 			opp-microwatt = <2651000>;
+			clock-latency-ns = <80000>;
 		};
 
 		/* ADT levels 11-20, measured on J813 (level 19, 4416 MHz, is below
@@ -154,54 +175,63 @@
 			opp-hz = /bits/ 64 <3720000000>;
 			opp-level = <11>;
 			opp-microwatt = <3001000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-3876000000 {
 			opp-hz = /bits/ 64 <3876000000>;
 			opp-level = <12>;
 			opp-microwatt = <3451000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-4020000000 {
 			opp-hz = /bits/ 64 <4020000000>;
 			opp-level = <13>;
 			opp-microwatt = <3841000>;
+			clock-latency-ns = <80000>;
 		};
 
 		pcluster_opp_4176: opp-4176000000 {
 			opp-hz = /bits/ 64 <4176000000>;
 			opp-level = <14>;
 			opp-microwatt = <4520000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-4248000000 {
 			opp-hz = /bits/ 64 <4248000000>;
 			opp-level = <15>;
 			opp-microwatt = <4828000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-4272000000 {
 			opp-hz = /bits/ 64 <4272000000>;
 			opp-level = <16>;
 			opp-microwatt = <4855000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-4332000000 {
 			opp-hz = /bits/ 64 <4332000000>;
 			opp-level = <17>;
 			opp-microwatt = <4924000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-4428000000 {
 			opp-hz = /bits/ 64 <4428000000>;
 			opp-level = <18>;
 			opp-microwatt = <5033000>;
+			clock-latency-ns = <80000>;
 		};
 
 		opp-4464000000 {
 			opp-hz = /bits/ 64 <4464000000>;
 			opp-level = <20>;
 			opp-microwatt = <5074000>;
+			clock-latency-ns = <80000>;
 		};
 	};
 };
@@ -290,62 +320,9 @@
 			apple,gpu-busy-permille = <160 500 800>;
 		};
 	};
-
-	mtp_dockchannel: fifo@394b14000 {
-		compatible = "apple,t8142-dockchannel", "apple,dockchannel";
-		reg = <3 0x94b14000 0 0x1000>;
-		reg-names = "irq";
-		interrupts = <AIC_IRQ 1277 IRQ_TYPE_LEVEL_HIGH>;
-		ranges = <0 3 0x94b28000 0x20000>;
-		nonposted-mmio;
-		#address-cells = <1>;
-		#size-cells = <1>;
-		interrupt-controller;
-		#interrupt-cells = <2>;
-
-		mtp_hid: input@8000 {
-			compatible = "apple,dockchannel-hid";
-			reg = <0x8000 0x1000>, <0xc000 0x1000>,
-			      <0x0000 0x1000>, <0x4000 0x1000>;
-			reg-names = "config", "data", "rmt-config", "rmt-data";
-			iommus = <&mtp_dart 0>;
-			interrupt-parent = <&mtp_dockchannel>;
-			interrupts = <2 IRQ_TYPE_LEVEL_HIGH>, <3 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "tx", "rx";
-			apple,fifo-size = <0x800>;
-			apple,helper-cpu = <&mtp>;
-			/*
-			 * ADT dockchannel-mtp/mtp-transport/multi-touch:
-			 * function-afe-reset = smc-pmu pKW4('gP1c'), SMC GPIO 28.
-			 * The MTP firmware cannot reach the AFE on its own ("No
-			 * HINT_L"): after macOS left it running the trackpad
-			 * worked, after a Linux warm reboot it stayed in reset.
-			 */
-			apple,afe-reset-gpios = <&smc_gpio 28 GPIO_ACTIVE_LOW>;
-
-			stm { };
-
-			/* Each board names its own trackpad firmware. */
-			multi-touch {
-				apple,power-method = <2>;
-			};
-
-			/* Layout is filled by the loader using this machine's own data. */
-			keyboard: keyboard { };
-
-			/*
-			 * The trackpad's haptic engine. The MTP firmware offers it
-			 * as interface 4 "actuator"; without this node the click
-			 * stays firmware-driven and there is no Force Touch stage.
-			 */
-			actuator { };
-
-			/* Trackpad accelerometer (MTP interface 5 "tp-accel"). */
-			tp-accel { };
-		};
-	};
 };
 
+#include "t8142-mtp-hid.dtsi"
 #include "t8142-nvme.dtsi"
 #include "t8142-j813-power.dtsi"
 

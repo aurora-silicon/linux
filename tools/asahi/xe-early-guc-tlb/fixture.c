@@ -34,7 +34,6 @@ typedef uint64_t u64;
 #define XE_PLATFORM_ALDERLAKE_P 3
 #define XE_PVC XE_PLATFORM_PVC
 #define XE_ALDERLAKE_P XE_PLATFORM_ALDERLAKE_P
-#define XE_GT0 0
 #define PAGE_SIZE 4096U
 #define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 #define GUC_LOG_SIZE (64 * 1024)
@@ -171,6 +170,10 @@ struct xe_uc {
 	struct xe_gt *gt;
 };
 
+struct work_struct {
+	void (*func)(struct work_struct *w);
+};
+
 struct xe_gt {
 	struct xe_tile *tile;
 	struct xe_mmio mmio;
@@ -178,8 +181,9 @@ struct xe_gt {
 	struct xe_tlb_inval tlb_inval;
 	int global_invl_lock;
 	struct {
-		int id;
-	} info;
+		struct work_struct worker;
+	} reset, wedge;
+	bool wa_guc_bo_uc;
 };
 
 struct xe_tile {
@@ -200,6 +204,7 @@ struct xe_device {
 		void *dev;
 	} drm;
 	struct xe_mmio root_mmio;
+	struct xe_gt *root_gt;
 	bool uc_enabled;
 	bool wedged;
 };
@@ -227,6 +232,12 @@ static inline struct xe_device *uc_to_xe(struct xe_uc *uc) { return uc->gt->tile
 static inline struct xe_tile *gt_to_tile(struct xe_gt *gt) { return gt->tile; }
 static inline struct xe_device *gt_to_xe(struct xe_gt *gt) { return gt->tile->xe; }
 static inline struct xe_mmio *xe_root_tile_mmio(struct xe_device *xe) { return &xe->root_mmio; }
+static inline struct xe_gt *xe_root_mmio_gt(struct xe_device *xe) { return xe->root_gt; }
+static inline u32 xe_guc_bo_wa_flags(struct xe_gt *gt)
+{
+	return gt->wa_guc_bo_uc ? XE_BO_FLAG_NEEDS_UC : 0;
+}
+
 static inline bool xe_bo_is_vram(const struct xe_bo *bo) { return bo->is_vram; }
 static inline size_t xe_bo_size(const struct xe_bo *bo) { return bo->size; }
 static inline bool xe_device_uc_enabled(struct xe_device *xe) { return xe->uc_enabled; }
@@ -444,6 +455,9 @@ static int xe_gt_tlb_inval_init_early(struct xe_gt *gt) { (void)gt; return 0; }
 static void xe_mocs_init_early(struct xe_gt *gt) { (void)gt; }
 static void xe_gt_mmio_init(struct xe_gt *gt) { (void)gt; }
 static int xe_uc_init_noalloc(struct xe_uc *uc) { (void)uc; return 0; }
+#define INIT_WORK(w, f) ((w)->func = (f))
+static void gt_reset_worker(struct work_struct *w) { (void)w; }
+static void gt_wedge_worker(struct work_struct *w) { (void)w; }
 static int xe_gt_stats_init(struct xe_gt *gt) { (void)gt; return 0; }
 
 static void xe_gt_mcr_init_early(struct xe_gt *gt)
@@ -579,26 +593,26 @@ static void test_wait_for_lmem_ready(void)
 
 	g_wait_ret = 0;
 	reset_events();
-	assert(wait_for_lmem_ready(&xe) == 0);
+	assert(xe_device_wait_for_lmem_ready(&xe) == 0);
 	assert(n_events == 1);
 	assert(events[0].kind == EV_MMIO_WAIT && events[0].a == GU_CNTL && events[0].b == LMEM_INIT);
 
 	g_wait_ret = -ETIMEDOUT;
 	reset_events();
-	assert(wait_for_lmem_ready(&xe) == -ETIMEDOUT);
+	assert(xe_device_wait_for_lmem_ready(&xe) == -ETIMEDOUT);
 	assert(n_events == 1);
 
 	/* iGPU and VF skip LMEM wait */
 	g_wait_ret = -ETIMEDOUT;
 	xe.info.is_dgfx = false;
 	reset_events();
-	assert(wait_for_lmem_ready(&xe) == 0);
+	assert(xe_device_wait_for_lmem_ready(&xe) == 0);
 	assert(n_events == 0);
 
 	xe.info.is_dgfx = true;
 	xe.info.is_vf = true;
 	reset_events();
-	assert(wait_for_lmem_ready(&xe) == 0);
+	assert(xe_device_wait_for_lmem_ready(&xe) == 0);
 	assert(n_events == 0);
 	g_wait_ret = 0;
 }
@@ -616,6 +630,8 @@ static void test_gt_init_early_mcr_before_pat(void)
 	assert(events[0].kind == EV_MCR_INIT_EARLY);
 	assert(events[1].kind == EV_MCR_SET_DEFAULTS);
 	assert(events[2].kind == EV_PAT_INIT);
+	assert(gt.reset.worker.func == gt_reset_worker);
+	assert(gt.wedge.worker.func == gt_wedge_worker);
 }
 
 static void test_send_tlb_inval_ggtt_polls_and_guards_fw(void)
@@ -698,9 +714,11 @@ static void test_guc_early_bos_vram_on_dgfx(void)
 {
 	struct xe_device xe = { .info.is_dgfx = true, .info.graphics_verx100 = 1255 };
 	struct xe_tile tile = { .xe = &xe };
-	struct xe_gt gt = { .tile = &tile, .info.id = XE_GT0 };
+	struct xe_gt gt = { .tile = &tile };
+	struct xe_gt media_gt = { .tile = &tile };
 	struct xe_guc guc = { .gt = &gt };
 
+	xe.root_gt = &gt;
 	guc.log.gt = &gt;
 	guc.ads.gt = &gt;
 	guc.ads.guc = &guc;
@@ -712,6 +730,14 @@ static void test_guc_early_bos_vram_on_dgfx(void)
 	assert(guc.log.bo && guc.log.bo->is_vram);
 	assert((guc.log.bo->flags & XE_BO_FLAG_VRAM0) != 0);
 	assert((guc.log.bo->flags & XE_BO_FLAG_SYSTEM) == 0);
+
+	assert((guc.log.bo->flags & XE_BO_FLAG_NEEDS_UC) == 0);
+
+	/* The workaround for GuC-shared memory adds the uncached flag */
+	gt.wa_guc_bo_uc = true;
+	assert(xe_guc_log_init(&guc.log) == 0);
+	assert((guc.log.bo->flags & XE_BO_FLAG_NEEDS_UC) != 0);
+	gt.wa_guc_bo_uc = false;
 
 	/* GuC ADS BO uses VRAM on DGFX */
 	reset_events();
@@ -736,6 +762,12 @@ static void test_guc_early_bos_vram_on_dgfx(void)
 	assert(guc.hwconfig.bo && guc.hwconfig.bo->is_vram);
 	assert((guc.hwconfig.bo->flags & XE_BO_FLAG_VRAM0) != 0);
 	assert((guc.hwconfig.bo->flags & XE_BO_FLAG_SYSTEM) == 0);
+
+	/* Only the root GT reads the hwconfig table */
+	guc.hwconfig.bo = NULL;
+	xe.root_gt = &media_gt;
+	assert(xe_guc_hwconfig_init(&guc) == 0 && !guc.hwconfig.bo);
+	xe.root_gt = &gt;
 
 	/* SR-IOV VF keeps CT and hwconfig BOs in system memory on DGFX */
 	xe.info.is_vf = true;

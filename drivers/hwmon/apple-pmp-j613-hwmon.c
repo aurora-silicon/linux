@@ -222,32 +222,35 @@ static void scan_fn(struct work_struct *work)
 		attempts);
 }
 
+/* The PMP driver owns the device. Use its modalias to load this reader. */
+static const struct of_device_id pmp_j613_of_match[] = {
+	{ .compatible = "apple,t8122-pmp-v2" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, pmp_j613_of_match);
+
 static int __init pmp_j613_init(void)
 {
 	struct device_node *node;
 	struct resource res;
 	const char *uuid;
 	int index;
-	int ret;
 
-	if (!of_machine_is_compatible("apple,j613") ||
-	    !of_machine_is_compatible("apple,t8122"))
-		return -ENODEV;
-	node = of_find_node_by_path("/soc/pmp@2d0500000");
+	/* The record layout belongs to the firmware in this PMP SRAM window. */
+	for_each_matching_node(node, pmp_j613_of_match) {
+		if (!of_device_is_available(node) ||
+		    of_property_read_string(node, "apple,tunable-uuid", &uuid) ||
+		    strcmp(uuid, "EFD60284-7C58-33A9-8522-CB3366AF6040"))
+			continue;
+
+		index = of_property_match_string(node, "reg-names", "pmp");
+		if (index >= 0 && !of_address_to_resource(node, index, &res) &&
+		    res.start == SRAM_BASE && resource_size(&res) == SRAM_SIZE)
+			break;
+	}
 	if (!node)
 		return -ENODEV;
-	ret = of_property_read_string(node, "apple,tunable-uuid", &uuid);
-	if (ret || strcmp(uuid, "EFD60284-7C58-33A9-8522-CB3366AF6040") ||
-	    !of_device_is_compatible(node, "apple,t8122-pmp-v2")) {
-		of_node_put(node);
-		return -ENODEV;
-	}
-	index = of_property_match_string(node, "reg-names", "pmp");
-	if (index < 0 || of_address_to_resource(node, index, &res) ||
-	    res.start != SRAM_BASE || resource_size(&res) != SRAM_SIZE) {
-		of_node_put(node);
-		return -ENODEV;
-	}
+
 	parent = of_find_device_by_node(node);
 	of_node_put(node);
 	if (!parent)
@@ -270,18 +273,6 @@ static void __exit pmp_j613_exit(void)
 	iounmap(sram);
 	put_device(&parent->dev);
 }
-
-/*
- * There is no driver to bind: the PMP driver owns the device. The table only
- * gives udev a modalias, so the module loads once the PMP device appears
- * (on 25G83, appledrm enables it); init then applies the J613 checks above
- * and the delayed scan waits for the PMP driver and its records.
- */
-static const struct of_device_id pmp_j613_of_match[] = {
-	{ .compatible = "apple,t8122-pmp-v2" },
-	{}
-};
-MODULE_DEVICE_TABLE(of, pmp_j613_of_match);
 
 module_init(pmp_j613_init);
 module_exit(pmp_j613_exit);

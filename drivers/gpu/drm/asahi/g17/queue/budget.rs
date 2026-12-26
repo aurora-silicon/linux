@@ -158,7 +158,7 @@ mod tests {
         assert!(budget.full());
         // Dropped by another task, as the scheduler's free_job work or event work drops a
         // packet while the submitter sleeps.
-        kernel::workqueue::system()
+        kernel::workqueue::system_percpu()
             .try_spawn(GFP_KERNEL, move || {
                 kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
                 drop(charge);

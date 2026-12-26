@@ -1,11 +1,10 @@
-"""T8122 (MacBook Air M3) SEP and Mesa sensor device tree and profile (issue #79).
+"""T8122 (M3 MacBook Air, MacBook Pro and iMac) SEP and Mesa sensor device trees (issue #79).
 
 Set DTC to this kernel's built scripts/dtc/dtc for Apple floating-point cells.
 """
 
 from pathlib import Path
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +14,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 DTS = ROOT / "arch/arm64/boot/dts/apple"
 DTC = os.environ.get("DTC", "dtc")
-PROFILE = (ROOT / "drivers/soc/apple/profile.rs").read_text()
 
 SEP_DART = "/soc/iommu@29cac0000"
 SEP = "/soc/sep@29e400000"
@@ -122,25 +120,27 @@ class T8122SepTest(unittest.TestCase):
         self.assertEqual(self.irqs(dtb, BUS), [767])
         self.assertEqual(self.cells(dtb, SENSOR, "reg"), [0])
 
-    def test_other_t8122_boards_leave_sep_and_sensor_off(self):
-        for board in ("j433", "j434", "j504"):
+    def test_imacs_describe_the_sep_and_no_sensor(self):
+        for board in ("j433", "j434"):
             with self.subTest(board=board):
                 dtb = self.compile_board(board)
-                self.assertNotIn("sep", self.props(dtb, "/aliases"))
+                self.assertEqual(self.prop(dtb, "/aliases", "sep", "s"), [SEP])
+                self.assertEqual(self.prop(dtb, SEP, "status", "s"), ["disabled"])
                 self.assertEqual(self.prop(dtb, BUS, "status", "s"), ["disabled"])
                 self.assertEqual(self.prop(dtb, SENSOR, "status", "s"), ["disabled"])
 
-    def test_profile_selected_only_on_the_airs(self):
-        detect = PROFILE.split("pub(crate) fn detect()", 1)[1]
-        line = next(line for line in detect.splitlines() if 'b"apple,t8122"' in line)
-        self.assertIn('b"apple,j613"', line)
-        self.assertIn('b"apple,j615"', line)
-        profile = re.search(r"const T8122: PlatformProfile = PlatformProfile \{(.*?)\n\};",
-                            PROFILE, re.S).group(1)
-        self.assertIn("wide_dma_mask: true", profile)
-        self.assertIn("..T8112", profile)
-        # The diagnostic controller base is spi2's, not T8112's.
-        self.assertIn("controller_base: 0x2_a110_8000", profile)
+    def test_j504_sensor_has_its_own_power_gpio(self):
+        dtb = self.compile_board("j504")
+        self.assertEqual(self.prop(dtb, "/aliases", "sep", "s"), [SEP])
+        self.assertEqual(self.prop(dtb, SEP, "status", "s"), ["disabled"])
+        self.assertEqual(self.prop(dtb, BUS, "status", "s"), ["okay"])
+        self.assertEqual(self.prop(dtb, SENSOR, "status", "s"), ["okay"])
+        self.assertEqual(self.prop(dtb, SENSOR, "firmware-name", "s"), ["apple/mesacal-j504.bin"])
+        # An AP GPIO, not the Airs' nub GPIO 29.
+        ap = int(self.prop(dtb, PINCTRL_AP, "phandle")[0], 16)
+        self.assertEqual(self.cells(dtb, SENSOR, "enable-gpios"), [ap, 200, 0])
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupt-parent"), [ap])
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupts"), [199, EDGE_RISING])
 
 
 if __name__ == "__main__":

@@ -368,6 +368,103 @@ static void apple_pmp_test_gated_hold(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
 }
 
+/* What apple_pmp_sample() keeps from one sample to the next since a bind. */
+struct apple_pmp_test_bind {
+	struct apple_pmp_gated_hold hold;
+	struct apple_pmp_cooling cooling;
+	u64 first_by_ns;
+};
+
+static void apple_pmp_test_bind_init(struct apple_pmp_test_bind *b)
+{
+	apple_pmp_gated_hold_reset(&b->hold);
+	apple_pmp_cooling_init(&b->cooling);
+	b->first_by_ns = 0;
+}
+
+/* Take one sample as apple_pmp_sample() does; true if it warns of a sensor error. */
+static bool apple_pmp_test_bind_warns(struct apple_pmp_test_bind *b, u64 now,
+				      long mc, int raw_ret)
+{
+	bool pending = apple_pmp_first_pending(&b->first_by_ns, raw_ret, now);
+	int ret = apple_pmp_gated_hold_sample(&b->hold, now, &mc, raw_ret, false);
+
+	apple_pmp_cooling_sample(&b->cooling, now, mc, ret);
+	return ret && !pending;
+}
+
+/* Dark sensors right after a bind are quiet, and keep the CPUs at their floor. */
+static void apple_pmp_test_first_quiet(struct kunit *test)
+{
+	const u64 ms = 1000000ULL, start = 1000 * ms;
+	struct apple_pmp_test_bind b;
+	u64 t;
+
+	apple_pmp_test_bind_init(&b);
+	for (t = start; t < start + APPLE_PMP_GATED_HOLD_NS; t += 5 * ms) {
+		KUNIT_EXPECT_FALSE(test, apple_pmp_test_bind_warns(&b, t, 0, -ENODATA));
+		KUNIT_EXPECT_EQ(test, apple_pmp_cooling_level(&b.cooling), 8U);
+		KUNIT_EXPECT_TRUE(test, b.cooling.hard);
+		KUNIT_EXPECT_TRUE(test, apple_pmp_cooling_fast(&b.cooling, 0, -ENODATA));
+	}
+
+	/* The first reading alone does not lift the limit. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_test_bind_warns(&b, t, 45000, 0));
+	KUNIT_EXPECT_EQ(test, apple_pmp_cooling_level(&b.cooling), 8U);
+	KUNIT_EXPECT_TRUE(test, b.cooling.hard);
+
+	/* From then on the hold alone decides, as after any reading. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_test_bind_warns(&b, t + 5 * ms, 0, -ENODATA));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_test_bind_warns(&b, t + APPLE_PMP_GATED_HOLD_NS,
+							  0, -ENODATA));
+
+	/* After a hot first reading a dark sample warns at once. */
+	apple_pmp_test_bind_init(&b);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_test_bind_warns(&b, start, 0, -ENODATA));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_test_bind_warns(&b, start + 5 * ms,
+							   APPLE_PMP_PASSIVE_MC, 0));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_test_bind_warns(&b, start + 10 * ms, 0, -ENODATA));
+}
+
+/* A sensor that never reads warns after APPLE_PMP_GATED_HOLD_NS, and goes on warning. */
+static void apple_pmp_test_first_never(struct kunit *test)
+{
+	const u64 ms = 1000000ULL, start = 1000 * ms;
+	const u64 end = start + APPLE_PMP_GATED_HOLD_NS;
+	struct apple_pmp_test_bind b;
+
+	apple_pmp_test_bind_init(&b);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_test_bind_warns(&b, start, 0, -ENODATA));
+
+	/* Neither a mode change nor a sleep makes the wait longer. */
+	apple_pmp_gated_hold_reset(&b.hold);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_test_bind_warns(&b, end - 1, 0, -ENODATA));
+	apple_pmp_gated_hold_resume(&b.hold, end - 1);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_test_bind_warns(&b, end, 0, -ENODATA));
+	apple_pmp_gated_hold_reset(&b.hold);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_test_bind_warns(&b, end + 5 * ms, 0, -ENODATA));
+	KUNIT_EXPECT_EQ(test, apple_pmp_cooling_level(&b.cooling), 8U);
+	KUNIT_EXPECT_TRUE(test, b.cooling.hard);
+}
+
+/* A real error warns at once, and so does every dark sample after it. */
+static void apple_pmp_test_first_error(struct kunit *test)
+{
+	const u64 ms = 1000000ULL, start = 1000 * ms;
+	struct apple_pmp_test_bind b;
+
+	apple_pmp_test_bind_init(&b);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_test_bind_warns(&b, start, 0, -EIO));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_test_bind_warns(&b, start + 5 * ms, 0, -ENODATA));
+	KUNIT_EXPECT_EQ(test, apple_pmp_cooling_level(&b.cooling), 8U);
+
+	apple_pmp_test_bind_init(&b);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_test_bind_warns(&b, start, 0, -ENODATA));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_test_bind_warns(&b, start + 5 * ms, 0, -ENODEV));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_test_bind_warns(&b, start + 10 * ms, 0, -ENODATA));
+	KUNIT_EXPECT_EQ(test, apple_pmp_cooling_level(&b.cooling), 8U);
+}
+
 /*
  * A load that powers its cluster for 30 ms of every 100 ms, with the slow samples
  * in the gated part. Slow sampling alone loses the sensors to the 2 s hold; fast
@@ -1111,6 +1208,9 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_shared_power_arbitration),
 	KUNIT_CASE(apple_pmp_test_gpu_attachment),
 	KUNIT_CASE(apple_pmp_test_gated_hold),
+	KUNIT_CASE(apple_pmp_test_first_quiet),
+	KUNIT_CASE(apple_pmp_test_first_never),
+	KUNIT_CASE(apple_pmp_test_first_error),
 	KUNIT_CASE(apple_pmp_test_dark_fast),
 	KUNIT_CASE(apple_pmp_test_dark_fast_idle),
 	KUNIT_CASE(apple_pmp_test_dark_fast_gone),

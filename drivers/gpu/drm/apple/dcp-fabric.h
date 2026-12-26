@@ -72,15 +72,12 @@ bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *dcp);
 /* The fixed HDMI output, not lent to a Type-C display, has HPD high. */
 bool dcp_hdmi_port_attached(struct apple_dcp *dcp);
 
-bool dcp_has_typec_routes(struct platform_device *pdev);
-
 /*
  * The Type-C display fabric.  Ports are enumerated in device-tree order, not
  * DCP probe order, so a given physical port keeps the same DRM connector index
  * across boots -- userspace keys its per-monitor configuration on that name.
  */
 unsigned int dcp_typec_nr_ports(void);
-struct device_node *dcp_typec_port_of_node(unsigned int idx);
 bool dcp_typec_port_has_candidate(unsigned int idx, struct platform_device *pdev);
 bool dcp_typec_port_has_alternate(unsigned int idx);
 bool dcp_typec_port_carries_stream(unsigned int idx, struct platform_device *pdev,
@@ -126,13 +123,6 @@ int dcp_tunnel_crossbar_up(struct apple_dcp *dcp, u32 unit);
 int dcp_tunnel_crossbar_down(struct apple_dcp *dcp, u32 unit);
 int dcp_direct_crossbar_link(struct apple_dcp *dcp, bool up);
 int dcp_dpxbar_link(struct mux_control *mux, bool up);
-/*
- * T6030 ATC PHY: keep the source owning the pixel clock across rate changes
- * and stop (linux/soc/apple/dp-tunnel.h, 170-usb). Declared here until that
- * header has it; called through symbol_get() only.
- */
-int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
-				    unsigned int dpin, u8 rate);
 int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
 			u32 link_rate);
 int dcp_tunnel_dpin_activate(struct apple_dcp *dcp, u32 unit, bool active);
@@ -174,7 +164,6 @@ void dcp_fabric_sleep_done(struct apple_dcp *dcp);
 void dcp_typec_routes_disable(struct apple_dcp *dcp);
 void dcp_typec_routes_disable_dev(struct device *dev);
 const char *dcp_typec_route_supplier_disabled(struct device *dev, const char *name);
-void dcp_typec_retrain_work(struct work_struct *work);
 #define DCP_PMP_IDLE_MS 2000
 
 enum dcp_pmp_req_state {
@@ -214,7 +203,7 @@ int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low)
 int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port);
 int dcp_ext_idle_wake(struct apple_dcp *dcp);
 void dcp_ext_idle_kick(struct apple_dcp *dcp);
-bool dcp_is_external_h17p(struct apple_dcp *dcp);
+bool dcp_is_external_h17p(const struct apple_dcp *dcp);
 bool dcp_is_retained_external(struct apple_dcp *dcp);
 
 int dcp_typec_test_link(struct platform_device *pdev, bool enabled);

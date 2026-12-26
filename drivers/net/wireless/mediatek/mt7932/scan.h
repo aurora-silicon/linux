@@ -8,6 +8,12 @@
 /* CID03 carries this many band/channel slots, from 0xa0 up to 0xe0. */
 #define MT7932_SCAN_CHANNELS 32
 
+/* The firmware's time per channel while it listens disconnected, and the
+ * longest a batch can take, with a second for its completion event.
+ */
+#define MT7932_SCAN_LISTEN_MS 233
+#define MT7932_SCAN_BATCH_MS (MT7932_SCAN_CHANNELS * MT7932_SCAN_LISTEN_MS + 1000)
+
 /* cfg80211 owns PSC selection and RNR expansion for split scans. Until the
  * firmware target list can carry its BSSID/short-SSID constraints, listen on
  * those channels even when the request also contains an ordinary SSID.
@@ -108,7 +114,18 @@ static inline void mt7932_scan_disconnected_passive(u8 body[0x4d4])
 {
 	mt7932_scan_passive(body);
 	put_unaligned_le16(220, body + 0x4c2);
-	put_unaligned_le16(233, body + 0x4ca);
+	put_unaligned_le16(MT7932_SCAN_LISTEN_MS, body + 0x4ca);
+}
+
+/* A disconnected station has no traffic to return to, and its first scan
+ * decides which network it joins. With the 20 ms of a connected scan, one
+ * scan misses more than half of the networks between -50 and -75 dBm; with
+ * 80 ms it finds four out of five, and more time finds no more of them.
+ */
+static inline void mt7932_scan_disconnected_active(u8 body[0x4d4])
+{
+	put_unaligned_le16(80, body + 0x9a);
+	put_unaligned_le16(80, body + 0x33c);
 }
 
 /* Wait for the whole disconnected passive batch, not just one channel.

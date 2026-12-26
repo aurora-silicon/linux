@@ -54,5 +54,8 @@ obj-$(CONFIG_BT_CENTAURI)		+= btcentauri.o
 
 obj-$(CONFIG_BT_MTK7932_PCIE) += mt7932_bt_pcie.o
 
+btusb-y				:= btusb_main.o
+btusb-$(CONFIG_BT_HCIBTUSB_QCOM)	+= btusb_qcom.o
+
 CONTEXT_ANALYSIS := y
 obj-$(CONFIG_BT_HCICENTAURI) += btcentauri_t6050.o

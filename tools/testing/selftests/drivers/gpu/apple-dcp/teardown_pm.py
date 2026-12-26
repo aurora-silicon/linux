@@ -12,7 +12,7 @@ def unit_for(source):
  unit=pm.ownership(source)
  unit=unit.replace('int main(void)','int __attribute__((unused)) ownership_main(void)',1)
  unit=unit.replace('struct device_driver { const char *name; };', 'struct device;\nstruct device_driver { const char *name; void (*remove)(struct device *); void *dev_groups; };')
- unit=unit.replace('struct device { int refs;', 'struct bus_type { bool need_parent_lock; void (*remove)(struct device *); void (*dma_cleanup)(struct device *); };\nstruct device_private { int knode_driver; };\nstruct device { struct bus_type *bus; struct device_private *p; int kobj; int refs;')
+ unit=unit.replace('struct device { int refs;', 'struct bus_type { void (*remove)(struct device *); void (*dma_cleanup)(struct device *); };\nstruct device_private { int knode_driver; };\nstruct device_type { bool need_parent_lock; };\nstruct device { const struct device_type *type; struct bus_type *bus; struct device_private *p; int kobj; int refs;')
  unit=unit.replace('static struct device host_device;', 'static struct platform_device host_platform_device;\n#define host_device host_platform_device.dev')
  unit=unit.replace('static bool controller_locked, host_locked;', 'static _Atomic bool controller_locked, host_locked;')
  pre=r'''
@@ -92,10 +92,10 @@ struct xhci_hcd { atomic_int xhc_state; struct clk *clk,*reg_clk; struct reset_c
 static struct xhci_hcd xhci_context;
 #define XHCI_STATE_REMOVING 1
 #define hcd_to_xhci(h) (&xhci_context)
-struct dwc3 { bool sys_wakeup, dis_u3_susphy_quirk, gadget_suspended; struct platform_device *xhci; };
+struct dwc3 { bool sys_wakeup, dis_u2_susphy_quirk, dis_u3_susphy_quirk, gadget_suspended; struct platform_device *xhci; };
 enum { DWC3_APPLE_PROBE_PENDING, DWC3_APPLE_NO_CABLE, DWC3_APPLE_HOST, DWC3_APPLE_DEVICE };
 /* pre_core_rpm is T8132 only: runtime PM before the first core probe; never set here. */
-struct dwc3_apple { struct dwc3 dwc; struct device *dev; int lock,state; void *role_sw; bool pre_core_rpm, dt_dis_u3_susphy, shutting_down, sleep_ddr, sleep_gadget_off, sleep_dead; };
+struct dwc3_apple { struct dwc3 dwc; struct device *dev; int lock,state; void *role_sw; bool pre_core_rpm, dt_dis_u2_susphy, dt_dis_u3_susphy, shutting_down, sleep_ddr, sleep_gadget_off, sleep_dead; };
 static void __attribute__((unused)) apple_sleep_usb_slp_ddr(bool on) { (void)on; }
 static struct dwc3_apple apple_context;
 #define to_dwc3_apple(d) container_of(d,struct dwc3_apple,dwc)
@@ -144,7 +144,7 @@ static void kobject_uevent(void *k,int n) { (void)k;(void)n; }
  glue=(source/'drivers/usb/dwc3/dwc3-apple.c').read_text()
  plat=(source/'drivers/usb/host/xhci-plat.c').read_text()
  dd=(source/'drivers/base/dd.c').read_text()
- functions=block(host,'void dwc3_host_exit(')+'\n'+block(glue,'static int dwc3_apple_exit(')+'\n'+block(glue,'static void dwc3_apple_remove(')+'\n'+block(plat,'void xhci_plat_remove(')+'\n'
+ functions=block(host,'void dwc3_host_exit(')+'\n'+block(glue,'static void dwc3_apple_host_exit(')+'\n'+block(glue,'static int dwc3_apple_exit(')+'\n'+block(glue,'static void dwc3_apple_remove(')+'\n'+block(plat,'void xhci_plat_remove(')+'\n'
  functions+='\n'.join(block(dd,x) for x in ['static void __device_driver_lock(', 'static void __device_driver_unlock(', 'static void device_remove(', 'static void __device_release_driver(', 'void device_release_driver_internal('])
  controls=r'''
 static void controller_remove(struct device *d) { assert(d==&controller.dev);dwc3_apple_remove(&controller); }

@@ -20,6 +20,7 @@
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/unaligned.h>
+#include <kunit/static_stub.h>
 
 #include <media/v4l2-ctrls.h>
 #include <media/videobuf2-dma-contig.h>
@@ -86,8 +87,12 @@ static int ave_pick_level(const struct ave_params *p, u32 requested)
 	unsigned int n = hevc ? ARRAY_SIZE(ave_hevc_levels) : ARRAY_SIZE(ave_h264_levels);
 	u64 size = hevc ? (u64)p->cw * p->ch : p->mbs;
 	u64 side = hevc ? max(p->cw, p->ch) : max(p->cw, p->ch) / 16;
-	u64 rate = DIV_ROUND_UP_ULL(size * p->fps_num, p->fps_den);
-	u32 kbps = DIV_ROUND_UP(p->bitrate, 1000);
+	u32 kbps = DIV_ROUND_UP_ULL(p->bitrate, 1000);
+	u64 rate;
+
+	if (requested >= n || !p->fps_num || !p->fps_den)
+		return -EINVAL;
+	rate = DIV_ROUND_UP_ULL(size * p->fps_num, p->fps_den);
 
 	for (unsigned int i = 0; i < n; i++) {
 		u32 max_kbps = t[i].max_kbps;
@@ -246,6 +251,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	p->mbs = (p->cw / 16) * (p->ch / 16);
 	p->fps_num = ctx->timeperframe.denominator;
 	p->fps_den = ctx->timeperframe.numerator;
+	if (!p->fps_num || !p->fps_den)
+		return -EINVAL;
 	p->fps_int = max(DIV_ROUND_CLOSEST(p->fps_num, p->fps_den), 1U);
 	p->h264_inter = layout->h264_inter;
 	p->rate_control = layout->rate_control;
@@ -716,6 +723,8 @@ static int ave_mctf_pool_fill(struct ave_dev *ave, const struct ave_mctf_layout 
 	size_t mapped = 0;
 	int ret = 0;
 
+	KUNIT_STATIC_STUB_REDIRECT(ave_mctf_pool_fill, ave, l);
+
 	r = kcalloc(l->n_surfaces, sizeof(*r), GFP_KERNEL);
 	if (!r)
 		return -ENOMEM;
@@ -819,7 +828,6 @@ int ave_sess_mctf_borrow(struct ave_ctx *ctx)
 			"MCTF memory is held by a stopped session until the coprocessor loses power\n");
 		return -EBUSY;
 	}
-	sess->mctf_borrowed = true;	/* from here ave_sess_free_bufs() returns it */
 	if (test_bit(AVE_MCTF_POOL_READY, &ave->mctf_pool_flags)) {
 		ave_mctf_pool_check(ave, "at next start");
 		ave->mctf_pool_crc_valid = false;
@@ -828,9 +836,12 @@ int ave_sess_mctf_borrow(struct ave_ctx *ctx)
 		ave_mctf_pool_zero(ave->mctf_pool_out, AVE_MCTF_OUT_BUFS);
 	} else {
 		ret = ave_mctf_pool_fill(ave, l);
-		if (ret)
+		if (ret) {
+			clear_bit(AVE_MCTF_POOL_LENT, &ave->mctf_pool_flags);
 			return ret;
+		}
 	}
+	sess->mctf_borrowed = true;	/* from here ave_sess_free_bufs() returns it */
 	memcpy(sess->mctf_buf, ave->mctf_pool, sizeof(sess->mctf_buf));
 	memcpy(sess->mctf_in, ave->mctf_pool_in, sizeof(sess->mctf_in));
 	memcpy(sess->mctf_out, ave->mctf_pool_out, sizeof(sess->mctf_out));
@@ -1225,7 +1236,7 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 	struct ave_slot *s;
 
 	for (unsigned int i = 0; i < AVE_MAX_SESSIONS; i++)
-		if (ave->sessions[i] &&
+		if (ave->sessions[i] && ave->sessions[i]->sess &&
 		    ave->sessions[i]->sess->client == client)
 			ctx = ave->sessions[i];
 	if (ctx)
@@ -1233,7 +1244,8 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 	if (!sess ||
 	    reply->bytes <
 		    (ave->layout->abi->transport->boot_config ? 0x50 : 0x48) ||
-	    slot >= sess->p.slots || !sess->slot[slot].busy) {
+	    slot >= sess->p.slots || slot >= AVE_MAX_SLOTS ||
+	    !sess->slot[slot].busy) {
 		dev_warn(ave->dev,
 			 "stray frame reply (client %llu subtype %#x len %u)\n",
 			 client, subtype, reply->bytes);
@@ -1250,6 +1262,12 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 			(unsigned long long)s->drained_gen);
 		return;
 	}
+	if (sess->done_count >= AVE_MAX_SLOTS) {
+		dev_warn(ave->dev,
+			 "dropping frame reply in slot %u: done FIFO full (%u)\n",
+			 slot, sess->done_count);
+		return;
+	}
 	sess->progress = jiffies;
 	s->status = reply->status;
 	if (apple_ave_dma_fault_sync(ave->dma_faults) != s->dma_faults) {
@@ -1262,7 +1280,9 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 			s->status);
 	s->busy = false;
 	s->done = true;
-	sess->busy--;
+	if (sess->busy)
+		sess->busy--;
+	ave_usage_frame_done(&ave->usage);
 	sess->done_fifo[(sess->done_head + sess->done_count) % AVE_MAX_SLOTS] =
 		slot;
 	sess->done_count++;
@@ -1481,11 +1501,13 @@ static void ave_scan_nals(const u8 *p, size_t len, bool hevc, bool *key, bool *p
 /* Where in the metadata buffer do the parameter sets start, if anywhere? */
 static int ave_find_params(const u8 *meta, size_t meta_bytes, bool hevc)
 {
+	if (!meta)
+		return -ENOENT;
 	if (meta_bytes > AVE_META_PARAMS &&
 	    ave_starts_annexb(meta + AVE_META_PARAMS, meta_bytes - AVE_META_PARAMS))
 		return AVE_META_PARAMS;
 	/* Not at the HEVC offset: look for an SPS (H.264) or VPS (HEVC). */
-	for (int i = AVE_META_SCAN_FROM; i + 4 < meta_bytes; i++) {
+	for (size_t i = AVE_META_SCAN_FROM; i + 4 < meta_bytes; i++) {
 		u8 type;
 
 		if (meta[i] || meta[i + 1] || meta[i + 2] != 1)
@@ -1509,23 +1531,41 @@ static void ave_sess_dump(struct ave_ctx *ctx, struct ave_slot *s, const char *w
 	sess->warned = true;
 	dev_warn(ctx->ave->dev, "frame %u output: %s (enable dynamic debug for a dump)\n",
 		 ctx->dst_sequence, why);
-	print_hex_dump_debug("ave coded: ", DUMP_PREFIX_OFFSET, 16, 1, s->coded.cpu, 128, false);
-	print_hex_dump_debug("ave meta: ", DUMP_PREFIX_OFFSET, 16, 4, meta, 0x200, false);
-	print_hex_dump_debug("ave meta b200: ", DUMP_PREFIX_OFFSET, 16, 1, meta + 0xb200,
-			     0x200, false);
-	if (s->extra.cpu)
-		print_hex_dump_debug("ave extra: ", DUMP_PREFIX_OFFSET, 16, 1, s->extra.cpu,
-				     0x100, false);
+	if (s->coded.cpu && s->coded.size)
+		print_hex_dump_debug("ave coded: ", DUMP_PREFIX_OFFSET, 16, 1,
+				     s->coded.cpu,
+				     min_t(size_t, 128, s->coded.size), false);
+	if (meta && meta_bytes) {
+		print_hex_dump_debug("ave meta: ", DUMP_PREFIX_OFFSET, 16, 4,
+				     meta, min_t(size_t, 0x200, meta_bytes),
+				     false);
+		if (meta_bytes > 0xb200)
+			print_hex_dump_debug("ave meta b200: ",
+					     DUMP_PREFIX_OFFSET, 16, 1,
+					     meta + 0xb200,
+					     min_t(size_t, 0x200,
+						   meta_bytes - 0xb200),
+					     false);
+	}
+	if (s->extra.cpu && s->extra.size)
+		print_hex_dump_debug("ave extra: ", DUMP_PREFIX_OFFSET, 16, 1,
+				     s->extra.cpu,
+				     min_t(size_t, 0x100, s->extra.size),
+				     false);
+	if (!meta || !meta_bytes)
+		return;
 	ps = ave_find_params(meta, meta_bytes, sess->p.codec == AVE_CODEC_HEVC);
 	if (ps >= 0) {
 		dev_dbg(ctx->ave->dev, "parameter sets at metadata +%#x\n", ps);
-		print_hex_dump_debug("ave meta params: ", DUMP_PREFIX_OFFSET, 16, 1, meta + ps,
-				     min_t(size_t, 128, meta_bytes - ps), false);
+		print_hex_dump_debug("ave meta params: ", DUMP_PREFIX_OFFSET,
+				     16, 1, meta + ps,
+				     min_t(size_t, 128, meta_bytes - ps),
+				     false);
 	}
 	/* Anything else the firmware wrote past the header words. */
-	for (int i = AVE_META_SCAN_FROM; i + 16 <= meta_bytes; i += 16)
+	for (size_t i = AVE_META_SCAN_FROM; i + 16 <= meta_bytes; i += 16)
 		if (memchr_inv(meta + i, 0, 16))
-			dev_dbg(ctx->ave->dev, "metadata +%#x: %16ph\n", i, meta + i);
+			dev_dbg(ctx->ave->dev, "metadata +%#zx: %16ph\n", i, meta + i);
 }
 
 /*
@@ -1689,15 +1729,19 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	if (ret)
 		return ret;
 	if (fw->result[sess->p.codec - 1].coded_bytes_copy) {
-		data2 = get_unaligned_le32(meta +
-			fw->result[sess->p.codec - 1].coded_bytes_copy);
+		u32 copy_off = fw->result[sess->p.codec - 1].coded_bytes_copy;
+
+		if (copy_off > s->meta.size - sizeof(u32))
+			return -EPROTO;
+		data2 = get_unaligned_le32(meta + copy_off);
 		if (result.coded_bytes != data2)
 			dev_dbg(ctx->ave->dev, "coded length words differ: %u/%u\n",
 				result.coded_bytes, data2);
 	}
 
 	if (fw->kind == AVE_LAYOUT_6070 && result.parameter_set_bytes) {
-		if (result.parameter_set_bytes > sess->param_sets.size ||
+		if (!sess->param_sets.cpu ||
+		    result.parameter_set_bytes > sess->param_sets.size ||
 		    result.parameter_set_bytes > room ||
 		    !ave_starts_annexb(sess->param_sets.cpu,
 				       result.parameter_set_bytes))
@@ -1721,8 +1765,10 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 			sess->param_sets_cache_len = ps;
 		}
 	} else if (sess->param_sets_cache_len &&
-		   result.coded_bytes &&
-		   result.coded_bytes <= sess->p.coded_cap) {
+		   result.coded_bytes && s->coded.cpu &&
+		   result.coded_bytes <= sess->p.coded_cap &&
+		   result.coded_bytes <= s->coded.size &&
+		   (hevc || !result.slice_header_bytes)) {
 		bool coded_key = false, coded_params = false;
 		bool coded_filler = false;
 
@@ -1741,16 +1787,19 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 		if (coded_key && !coded_params &&
 		    sess->param_sets_cache_len <= room &&
 		    result.slice_header_bytes <= AVE_SHDR_ENTRY_BYTES &&
-		    result.slice_header_bytes + result.coded_bytes <=
+		    (u64)result.slice_header_bytes + result.coded_bytes <=
 			    room - sess->param_sets_cache_len) {
 			memcpy(out, sess->param_sets_cache,
 			       sess->param_sets_cache_len);
 			ps = sess->param_sets_cache_len;
 		}
 	}
-	if (!result.coded_bytes || result.coded_bytes > sess->p.coded_cap ||
+	if (!result.coded_bytes || !s->coded.cpu ||
+	    result.coded_bytes > sess->p.coded_cap ||
+	    result.coded_bytes > s->coded.size ||
+	    (!hevc && result.slice_header_bytes) ||
 	    result.slice_header_bytes > AVE_SHDR_ENTRY_BYTES ||
-	    ps + result.slice_header_bytes + result.coded_bytes > room) {
+	    (u64)ps + result.slice_header_bytes + result.coded_bytes > room) {
 		dev_err(ctx->ave->dev, "bad output sizes %u/%u (capacity %u, room %zu)\n",
 			result.slice_header_bytes, result.coded_bytes,
 			sess->p.coded_cap, room);
@@ -1771,7 +1820,7 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	}
 	memcpy(out + ps + result.slice_header_bytes, s->coded.cpu,
 	       result.coded_bytes);
-	len = ps + result.slice_header_bytes + result.coded_bytes;
+	len = ps + (size_t)result.slice_header_bytes + result.coded_bytes;
 
 	if (!ave_starts_annexb(out, len))
 		ave_sess_dump(ctx, s, "not Annex B");
@@ -1812,3 +1861,406 @@ bool ave_sess_starved(struct ave_session *sess)
 	return sess->busy && !sess->nudged && sess->handed &&
 	       time_after(jiffies, sess->last_sent + msecs_to_jiffies(AVE_STARVE_MS));
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_VIDEO_APPLE_AVE_KUNIT_TEST) && !defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct ave_sess_test_vb2 {
+	struct vb2_v4l2_buffer vbuf;
+	struct vb2_queue q;
+	u8 payload[256];
+};
+
+static void *ave_sess_test_vaddr(struct vb2_buffer *vb, void *buf_priv)
+{
+	return buf_priv;
+}
+
+static const struct vb2_mem_ops ave_sess_test_mem_ops = {
+	.vaddr = ave_sess_test_vaddr,
+};
+
+static void ave_sess_test_init_dst(struct ave_sess_test_vb2 *m)
+{
+	memset(m, 0, sizeof(*m));
+	m->q.mem_ops = &ave_sess_test_mem_ops;
+	m->vbuf.vb2_buf.vb2_queue = &m->q;
+	m->vbuf.vb2_buf.num_planes = 1;
+	m->vbuf.vb2_buf.planes[0].mem_priv = m->payload;
+	m->vbuf.vb2_buf.planes[0].length = sizeof(m->payload);
+}
+
+static void ave_sess_dump_bounds_test(struct kunit *test)
+{
+	struct device *dev;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+	u8 *small_coded, *small_meta, *small_extra, *mid_meta;
+
+	dev = kunit_device_register(test, "ave-sess-dump-test");
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+
+	ave->dev = dev;
+	ctx->ave = ave;
+	ctx->sess = sess;
+	sess->p.codec = AVE_CODEC_H264;
+
+	/* NULL buffers and zero sizes must not dereference or read OOB. */
+	ave_sess_dump(ctx, &sess->slot[0], "null buffers");
+	KUNIT_EXPECT_TRUE(test, sess->warned);
+
+	/* Small exact-sized buffers below 0x200 and 0xb200 must stay in bounds. */
+	small_coded = kunit_kzalloc(test, 16, GFP_KERNEL);
+	small_meta = kunit_kzalloc(test, 0x220, GFP_KERNEL);
+	small_extra = kunit_kzalloc(test, 32, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, small_coded);
+	KUNIT_ASSERT_NOT_NULL(test, small_meta);
+	KUNIT_ASSERT_NOT_NULL(test, small_extra);
+	small_meta[0x210] = 0x5a;
+
+	sess->warned = false;
+	sess->slot[0].coded.cpu = small_coded;
+	sess->slot[0].coded.size = 16;
+	sess->slot[0].meta.cpu = small_meta;
+	sess->slot[0].meta.size = 0x220;
+	sess->slot[0].extra.cpu = small_extra;
+	sess->slot[0].extra.size = 32;
+	ave_sess_dump(ctx, &sess->slot[0], "small buffers");
+	KUNIT_EXPECT_TRUE(test, sess->warned);
+
+	/* Metadata slightly past 0xb200 must clamp the b200 dump length. */
+	mid_meta = kunit_kzalloc(test, 0xb210, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mid_meta);
+	sess->warned = false;
+	sess->slot[0].meta.cpu = mid_meta;
+	sess->slot[0].meta.size = 0xb210;
+	ave_sess_dump(ctx, &sess->slot[0], "partial b200");
+	KUNIT_EXPECT_TRUE(test, sess->warned);
+}
+
+static void ave_sess_output_bounds_test(struct kunit *test)
+{
+	struct device *dev;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+	struct ave_fw_layout *layout;
+	struct ave_sess_test_vb2 *dst;
+	u8 *small_meta, *meta, *coded;
+	bool key = false;
+
+	dev = kunit_device_register(test, "ave-sess-out-test");
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	layout = kunit_kzalloc(test, sizeof(*layout), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	small_meta = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	meta = kunit_kzalloc(test, 0x200, GFP_KERNEL);
+	coded = kunit_kzalloc(test, 16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, layout);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, small_meta);
+	KUNIT_ASSERT_NOT_NULL(test, meta);
+	KUNIT_ASSERT_NOT_NULL(test, coded);
+
+	layout->kind = AVE_LAYOUT_9003;
+	layout->result[0].coded_bytes = 0x10;
+	layout->result[0].coded_bytes_copy = 0x12c;
+
+	ave->dev = dev;
+	ave->layout = layout;
+	ctx->ave = ave;
+	ctx->sess = sess;
+	sess->p.codec = AVE_CODEC_H264;
+	sess->p.coded_cap = 128;
+	sess->p.rc_mode = AVE_RC_VBR;
+	sess->p.fps_num = 30;
+	sess->p.fps_den = 1;
+	ave_sess_test_init_dst(dst);
+
+	/* 1. coded_bytes_copy offset past meta.size must return -EPROTO. */
+	put_unaligned_le32(8, small_meta + 0x10);
+	sess->slot[0].meta.cpu = small_meta;
+	sess->slot[0].meta.size = 0x40;
+	sess->slot[0].coded.cpu = coded;
+	sess->slot[0].coded.size = 16;
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key),
+			-EPROTO);
+
+	/* 2. coded_bytes > s->coded.size (even <= coded_cap) must fail safely. */
+	sess->slot[0].meta.cpu = meta;
+	sess->slot[0].meta.size = 0x200;
+	put_unaligned_le32(64, meta + 0x10);
+	put_unaligned_le32(64, meta + 0x12c);
+	sess->param_sets_cache[0] = 0;
+	sess->param_sets_cache[1] = 0;
+	sess->param_sets_cache[2] = 0;
+	sess->param_sets_cache[3] = 1;
+	sess->param_sets_cache[4] = 7;
+	sess->param_sets_cache_len = 5;
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key),
+			-EPROTO);
+
+	/* 3. NULL s->coded.cpu must return -EPROTO without dereference. */
+	put_unaligned_le32(8, meta + 0x10);
+	put_unaligned_le32(8, meta + 0x12c);
+	sess->slot[0].coded.cpu = NULL;
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key),
+			-EPROTO);
+	sess->slot[0].coded.cpu = coded;
+
+	/* 4. Non-zero slice_header_bytes on H.264 must return -EPROTO. */
+	layout->result[0].hevc_slice_header_bytes = 0x128;
+	put_unaligned_le32(16, meta + 0x128);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key),
+			-EPROTO);
+
+	/* 5. Valid H.264 output within s->coded.size succeeds cleanly. */
+	put_unaligned_le32(0, meta + 0x128);
+	coded[0] = 0;
+	coded[1] = 0;
+	coded[2] = 0;
+	coded[3] = 1;
+	coded[4] = 5; /* IDR slice */
+	coded[5] = 0x88;
+	coded[6] = 0x84;
+	coded[7] = 0x21;
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			13U);
+}
+
+struct ave_sess_mctf_stub_state {
+	unsigned int calls;
+	int fail_first;
+};
+
+static struct ave_sess_mctf_stub_state *ave_sess_mctf_stub_ctx;
+
+static int ave_sess_mctf_pool_fill_stub(struct ave_dev *ave,
+					const struct ave_mctf_layout *l)
+{
+	struct ave_sess_mctf_stub_state *st = ave_sess_mctf_stub_ctx;
+
+	if (!st)
+		return -EINVAL;
+	st->calls++;
+	if (st->fail_first) {
+		st->fail_first--;
+		return -ENOMEM;
+	}
+	ave->mctf_pool[0].dma = 0x100000;
+	set_bit(AVE_MCTF_POOL_READY, &ave->mctf_pool_flags);
+	return 0;
+}
+
+static void ave_sess_mctf_borrow_rollback_test(struct kunit *test)
+{
+	struct ave_sess_mctf_stub_state st = { .fail_first = 1 };
+	struct device *dev;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx1, *ctx2;
+	struct ave_session *sess1, *sess2;
+	struct ave_mctf_layout *layout;
+
+	dev = kunit_device_register(test, "ave-sess-mctf-test");
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx1 = kunit_kzalloc(test, sizeof(*ctx1), GFP_KERNEL);
+	ctx2 = kunit_kzalloc(test, sizeof(*ctx2), GFP_KERNEL);
+	sess1 = kunit_kzalloc(test, sizeof(*sess1), GFP_KERNEL);
+	sess2 = kunit_kzalloc(test, sizeof(*sess2), GFP_KERNEL);
+	layout = kunit_kzalloc(test, sizeof(*layout), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx1);
+	KUNIT_ASSERT_NOT_NULL(test, ctx2);
+	KUNIT_ASSERT_NOT_NULL(test, sess1);
+	KUNIT_ASSERT_NOT_NULL(test, sess2);
+	KUNIT_ASSERT_NOT_NULL(test, layout);
+
+	mutex_init(&ave->hw_lock);
+	ave->dev = dev;
+	layout->n_surfaces = 1;
+	ctx1->ave = ave;
+	ctx1->sess = sess1;
+	sess1->mctf = layout;
+	ctx2->ave = ave;
+	ctx2->sess = sess2;
+	sess2->mctf = layout;
+
+	ave_sess_mctf_stub_ctx = &st;
+	kunit_activate_static_stub(test, ave_mctf_pool_fill,
+				   ave_sess_mctf_pool_fill_stub);
+
+	mutex_lock(&ave->hw_lock);
+	/* Failed pool fill must clear AVE_MCTF_POOL_LENT and mctf_borrowed. */
+	KUNIT_EXPECT_EQ(test, ave_sess_mctf_borrow(ctx1), -ENOMEM);
+	KUNIT_EXPECT_FALSE(test, sess1->mctf_borrowed);
+	KUNIT_EXPECT_FALSE(test, test_bit(AVE_MCTF_POOL_LENT,
+					  &ave->mctf_pool_flags));
+
+	/* Subsequent session must not get stuck on -EBUSY and must succeed. */
+	KUNIT_EXPECT_EQ(test, ave_sess_mctf_borrow(ctx2), 0);
+	KUNIT_EXPECT_TRUE(test, sess2->mctf_borrowed);
+	KUNIT_EXPECT_TRUE(test, test_bit(AVE_MCTF_POOL_LENT,
+					 &ave->mctf_pool_flags));
+	KUNIT_EXPECT_EQ(test, sess2->mctf_iova[0], (dma_addr_t)0x100000);
+
+	/* While ctx2 holds the pool, ctx1 is properly rejected with -EBUSY. */
+	KUNIT_EXPECT_EQ(test, ave_sess_mctf_borrow(ctx1), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, sess1->mctf_borrowed);
+	mutex_unlock(&ave->hw_lock);
+
+	ave_sess_mctf_stub_ctx = NULL;
+}
+
+static void ave_sess_level_and_fps_guard_test(struct kunit *test)
+{
+	struct ave_params p = {
+		.codec = AVE_CODEC_H264,
+		.width = 1920,
+		.height = 1080,
+		.cw = 1920,
+		.ch = 1088,
+		.mbs = (1920 / 16) * (1088 / 16),
+		.fps_num = 30,
+		.fps_den = 1,
+		.bitrate = 8000000,
+	};
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_variant *variant;
+	struct ave_params out = {};
+
+	/* Out-of-range requested level index must be rejected. */
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_h264_levels)),
+			-EINVAL);
+	p.codec = AVE_CODEC_HEVC;
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_hevc_levels)),
+			-EINVAL);
+
+	/* Zero fps_den or fps_num must fail with -EINVAL (no div-by-zero). */
+	p.fps_den = 0;
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0), -EINVAL);
+	p.fps_den = 1;
+	p.fps_num = 0;
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0), -EINVAL);
+
+	/* Valid params select a level within 1..ARRAY_SIZE. */
+	p.fps_num = 30;
+	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0), 0);
+	KUNIT_EXPECT_LE(test, ave_pick_level(&p, 0),
+			(int)ARRAY_SIZE(ave_hevc_levels));
+
+	/* ave_sess_params() must reject zero timeperframe numerator/denominator. */
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	variant = kunit_kzalloc(test, sizeof(*variant), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, variant);
+
+	ave->layout = &ave_layout_6070_11_1;
+	ave->variant = variant;
+	ctx->ave = ave;
+	ctx->src_fmt.width = 1920;
+	ctx->src_fmt.height = 1080;
+	ctx->src_fmt.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_H264;
+	ctx->timeperframe = (struct v4l2_fract){ .numerator = 0, .denominator = 30 };
+	KUNIT_EXPECT_EQ(test, ave_sess_params(ctx, &out), -EINVAL);
+
+	ctx->timeperframe = (struct v4l2_fract){ .numerator = 1, .denominator = 0 };
+	KUNIT_EXPECT_EQ(test, ave_sess_params(ctx, &out), -EINVAL);
+}
+
+static void ave_sess_reply_done_fifo_cap_test(struct kunit *test)
+{
+	struct device *dev;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+	struct ave_reply reply = {
+		.op = AVE_OP_PROCESS,
+		.client = 99,
+		.status = 0,
+		.bytes = 0x50,
+	};
+
+	dev = kunit_device_register(test, "ave-sess-fifo-test");
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+
+	ave->dev = dev;
+	ave->layout = &ave_layout_6070_11_1;
+	ave_usage_init(&ave->usage);
+	ave->sessions[0] = ctx;
+	ctx->ave = ave;
+	ctx->sess = sess;
+	sess->client = 99;
+	sess->p.slots = 3;
+	reply.subtype = ave->layout->process_subtype + 2;
+
+	/* Fill done_fifo to capacity and verify new reply is dropped intact. */
+	for (unsigned int i = 0; i < AVE_MAX_SLOTS; i++)
+		sess->done_fifo[i] = i;
+	sess->done_head = 0;
+	sess->done_count = AVE_MAX_SLOTS;
+	sess->slot[2].busy = true;
+	sess->busy = 1;
+	atomic_set(&ctx->ready, AVE_MAX_SLOTS);
+
+	ave_sess_reply(ave, &reply);
+	KUNIT_EXPECT_EQ(test, sess->done_count, (unsigned int)AVE_MAX_SLOTS);
+	KUNIT_EXPECT_EQ(test, sess->done_fifo[0], (u8)0);
+	KUNIT_EXPECT_TRUE(test, sess->slot[2].busy);
+	KUNIT_EXPECT_FALSE(test, sess->slot[2].done);
+	KUNIT_EXPECT_EQ(test, sess->busy, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->ready), AVE_MAX_SLOTS);
+
+	/* Once one FIFO slot opens, the reply succeeds cleanly. */
+	sess->done_count = AVE_MAX_SLOTS - 1;
+	ave_sess_reply(ave, &reply);
+	KUNIT_EXPECT_EQ(test, sess->done_count, (unsigned int)AVE_MAX_SLOTS);
+	KUNIT_EXPECT_EQ(test, sess->done_fifo[AVE_MAX_SLOTS - 1], (u8)2);
+	KUNIT_EXPECT_FALSE(test, sess->slot[2].busy);
+	KUNIT_EXPECT_TRUE(test, sess->slot[2].done);
+	KUNIT_EXPECT_EQ(test, sess->busy, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->ready), AVE_MAX_SLOTS + 1);
+}
+
+static struct kunit_case ave_sess_kunit_cases[] = {
+	KUNIT_CASE(ave_sess_dump_bounds_test),
+	KUNIT_CASE(ave_sess_output_bounds_test),
+	KUNIT_CASE(ave_sess_mctf_borrow_rollback_test),
+	KUNIT_CASE(ave_sess_level_and_fps_guard_test),
+	KUNIT_CASE(ave_sess_reply_done_fifo_cap_test),
+	{}
+};
+
+static struct kunit_suite ave_sess_kunit_suite = {
+	.name = "apple-ave-sess",
+	.test_cases = ave_sess_kunit_cases,
+};
+
+kunit_test_suite(ave_sess_kunit_suite);
+#endif /* CONFIG_VIDEO_APPLE_AVE_KUNIT_TEST */

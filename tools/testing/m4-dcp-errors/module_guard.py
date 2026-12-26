@@ -74,8 +74,8 @@ def check_kconfig(source_root, output, conf):
 def check_module_guard(source_root, output, compiler, conf=None):
     source_root = Path(source_root)
     output.mkdir(parents=True, exist_ok=True)
-    source = (source_root / "drivers/iommu/apple-dart.c").read_text()
-    hashes = {"drivers/iommu/apple-dart.c": hashlib.sha256(source.encode()).hexdigest()}
+    source = (source_root / "drivers/iommu/apple-dart-core.c").read_text()
+    hashes = {"drivers/iommu/apple-dart-core.c": hashlib.sha256(source.encode()).hexdigest()}
 
     def expand_include(match):
         name = match[1]

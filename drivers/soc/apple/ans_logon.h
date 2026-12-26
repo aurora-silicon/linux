@@ -86,4 +86,32 @@ static inline void sep_ans_logon_release(struct sep_ans_logon *handle)
 	*handle = (struct sep_ans_logon){};
 }
 
+/*
+ * Scope the handoff to a synchronous table loader on the current thread.
+ * Only the dm-inlinecrypt key argument crosses the callback boundary.
+ * The loader must select keytype:hw-wrapped, discard failed tables and
+ * destroy any old table separately when replacing a mapping.
+ */
+static inline int sep_ans_logon_load(struct apple_sep_fv_key *volume,
+				     int (*load)(void *data, const char *key_arg),
+				     void *data)
+{
+	struct sep_ans_logon handle = {};
+	char arg[sizeof(":64:logon:aurora-ans:") + UUID_STRING_LEN];
+	int ret;
+
+	static_assert(APPLE_SEP_FV_OPAQUE_KEY_SIZE == 64);
+	ret = sep_ans_logon_publish(&handle, volume);
+	if (ret)
+		return ret;
+
+	ret = snprintf(arg, sizeof(arg), ":64:logon:%s", handle.key->description);
+	if (ret >= sizeof(arg))
+		ret = -EOVERFLOW;
+	else
+		ret = load(data, arg);
+	sep_ans_logon_release(&handle);
+	return ret;
+}
+
 #endif

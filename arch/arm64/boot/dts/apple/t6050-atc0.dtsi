@@ -11,10 +11,10 @@
  * router CPU's mailboxes' less 10). The J714sAP, K114sAP and K116sAP ADTs have the same values
  * for all of these nodes, the host DROM included; only the PHY's PLL calibration tables
  * (tunable_AUSPLL_CORE, tunable_AUS40CMN_SHM, tunable_CIO4PLL_CORE) are per machine, and those
- * come from the boot loader. The K116s's CIO RX_TOP tunables differ (its board file sets them).
+ * come from the boot loader. The CIO RX_TOP tunables differ between chassis: the board files set
+ * them where they are known.
  *
- * Everything here starts disabled. A board file enables the port, or hands it to its boot
- * loader to enable (t6050-j714s-left-back.dtsi).
+ * Everything here starts disabled. A board file enables the port (t6050-atc0-enable.dtsi).
  */
 
 &ps_atc0_common {
@@ -33,7 +33,7 @@
 	status = "disabled";
 };
 
-&{/soc@200000000} {
+&die0 {
 	/* acio-phy-cpu0 reg[0]: the PHY firmware's mailbox (it runs, pre-loaded by iBoot) */
 	atc0_phy_mbox: mailbox@2a3148000 {
 		status = "disabled";
@@ -204,7 +204,7 @@
 	};
 };
 
-&{/soc@200000000} {
+&die0 {
 	/* /arm-io/acio-cpu0 reg[0]: the router CPU's mailbox, inside its wrapper */
 	acio0_mbox: mailbox@2a1108000 {
 		status = "disabled";
@@ -400,15 +400,6 @@
 			};
 		};
 	};
-};
-
-/*
- * The PHY's CIO80 RX_TOP tunables (ADT atc-phy0 tunable_LN0/LN1_RX_TOP_CIO_DFLT): 0x200, as on
- * the left-front port (the right port's is 0x0).
- */
-&atc0_phy {
-	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
-	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
 };
 
 &atc0_typec {

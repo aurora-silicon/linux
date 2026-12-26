@@ -100,7 +100,7 @@ struct dwc3 {
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
 	unsigned int ip, revision, version_type;
-	bool dis_u3_susphy_quirk, gadget_suspended, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
+	bool dis_u2_susphy_quirk, dis_u3_susphy_quirk, gadget_suspended, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };
@@ -133,7 +133,7 @@ struct dwc3_apple {
 	bool sleep_phy_wait, sleep_phy_pending;
 	/* J714s only: a SuperSpeed device looked for after a sleep; never set here. */
 	bool ss_retry;
-	bool dt_dis_u3_susphy;
+	bool dt_dis_u2_susphy, dt_dis_u3_susphy;
 	unsigned long usb2_power_off_pending, usb3_power_off_pending;
 	/* The PM sleep epoch (dwc3_apple_pm_notify()); the fixtures stay IDLE. */
 	int sleep_pm_lock;
@@ -226,12 +226,12 @@ static void core_clear32(struct apple_atcphy *p, u32 o, u32 v)
 	})
 #define readl_poll_timeout_atomic readl_poll_timeout
 /* These dependencies are outside the cross-layer test; no DP ownership is seeded. */
-static int j700_dp_stop(struct apple_atcphy *p)
+static int atcphy_j700_dp_stop(struct apple_atcphy *p)
 {
 	assert(!p->dp_owned_pmas);
 	return 0;
 }
-static int j700_dp_idle_pending(struct apple_atcphy *p)
+static int atcphy_j700_dp_idle_pending(struct apple_atcphy *p)
 {
 	(void)p;
 	return 0;
@@ -434,6 +434,13 @@ static int dwc3_host_init(struct dwc3 *d)
 }
 
 /* The xHCI start and its USB3 routing; atc-t8132-usb3 models them. */
+static void dwc3_apple_host_exit(struct dwc3_apple *a)
+{
+	a->dwc.dis_u2_susphy_quirk = a->dt_dis_u2_susphy;
+	a->dwc.dis_u3_susphy_quirk = a->dt_dis_u3_susphy;
+	dwc3_host_exit(&a->dwc);
+}
+
 static int dwc3_apple_host_start(struct dwc3_apple *a)
 {
 	return dwc3_host_init(&a->dwc);

@@ -24,6 +24,12 @@ import subprocess
 import tempfile
 
 
+def driver_source(path):
+    """atc.c with the shared types of atc-internal.h; older trees have only atc.c."""
+    internal = path.with_name("atc-internal.h")
+    return (internal.read_text() if internal.exists() else "") + path.read_text()
+
+
 def block(source, marker):
     if marker.startswith("static"):
         # Skip a forward declaration; the next opening brace after a prototype
@@ -865,10 +871,10 @@ def generation_scope(source, root):
             ("t600x", "t600x-dieX.dtsi", "ATCPHY_GENERATION_T8103"),
             ("t8112", "t8112.dtsi", "ATCPHY_GENERATION_T8103"),
             ("t602x", "t602x-dieX.dtsi", "ATCPHY_GENERATION_T8103"),
-            ("t8122", "t8122.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t8122", "t8122-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t6030", "t6030.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t6031", "t6031-dieX.dtsi", "ATCPHY_GENERATION_T8122"),
-            ("t8140", "t8140.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t8140", "t8140-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t8142", "t8142-j813-usb.dtsi", "ATCPHY_GENERATION_T8122")):
         text = (root / "arch/arm64/boot/dts/apple" / filename).read_text()
         rows = re.findall(r'compatible\s*=\s*([^;]*"apple,[^";]*-atcphy"[^;]*);', text)
@@ -1205,7 +1211,7 @@ def main():
     parser.add_argument("--mutations", action="store_true")
     parser.add_argument("--out", type=Path, help="retain generated C, binaries and receipt")
     args = parser.parse_args()
-    code = harness(args.source.read_text())
+    code = harness(driver_source(args.source))
     results = {}
     context = tempfile.TemporaryDirectory(prefix="atc-usb3-tests-") if args.out is None else None
     directory = Path(context.name) if context else args.out
@@ -1239,10 +1245,10 @@ def main():
     (directory/"restored-control.stderr").write_text(after.stderr)
     if after.returncode:
         raise RuntimeError("post-mutation control failed: " + after.stderr)
-    receipt = {"source_sha256": hashlib.sha256(args.source.read_bytes()).hexdigest(),
+    receipt = {"source_sha256": hashlib.sha256(driver_source(args.source).encode()).hexdigest(),
                "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                "generated_sha256": hashlib.sha256(code.encode()).hexdigest(),
-               "generation_scope": generation_scope(args.source.read_text(),Path(__file__).resolve().parents[2]),
+               "generation_scope": generation_scope(driver_source(args.source),Path(__file__).resolve().parents[2]),
                "control_stdout": (directory/"actual.stdout").read_text(),
                "after_control_stdout": after.stdout,
                "mutations": results,

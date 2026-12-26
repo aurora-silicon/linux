@@ -374,6 +374,10 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 	    !(xhci->quirks & XHCI_BROKEN_STREAMS))
 		usb3_hcd->can_do_streams = 1;
 
+	if (usb3_hcd)
+		usb3_hcd->usb3_hub_no_u1 =
+			device_property_read_bool(&pdev->dev, "xhci-usb3-hub-no-u1");
+
 	if (xhci->shared_hcd) {
 		xhci->shared_hcd->rsrc_start = hcd->rsrc_start;
 		xhci->shared_hcd->rsrc_len = hcd->rsrc_len;

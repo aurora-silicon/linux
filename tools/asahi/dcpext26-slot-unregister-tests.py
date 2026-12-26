@@ -45,6 +45,7 @@ helpers += function(source, 'dcp_typec_ordered_dual_stream')
 helpers += function(source, 'dcp_typec_account_route')
 body = function(source, 'dcp_typec_route_unregister')
 pre = r'''
+#define IS_ENABLED(x) 1
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>

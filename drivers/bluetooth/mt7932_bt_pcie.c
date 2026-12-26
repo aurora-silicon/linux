@@ -1517,6 +1517,23 @@ static int bt7932_wait_for_wifi(struct pci_dev *pdev)
 	return ret;
 }
 
+static bool bt7932_devfn_supported(u8 devfn)
+{
+	return devfn == PCI_DEVFN(0, 1);
+}
+
+static bool bt7932_host_supported(struct pci_dev *pdev)
+{
+	struct pci_host_bridge *bridge;
+
+	if (!pdev || !pdev->bus || !bt7932_devfn_supported(pdev->devfn))
+		return false;
+	bridge = pci_find_host_bridge(pdev->bus);
+	return bridge && bridge->dev.parent &&
+	       of_device_is_compatible(bridge->dev.parent->of_node,
+				       "apple,t8140-pcie");
+}
+
 static int bt7932_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct bt7932 *bt;
@@ -1524,9 +1541,8 @@ static int bt7932_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	u16 command;
 	int ret;
 
-	if (!of_machine_is_compatible("apple,j700") ||
-	    !of_machine_is_compatible("apple,t8140") ||
-	    pci_domain_nr(pdev->bus) || pdev->bus->number != 1 || pdev->devfn != PCI_DEVFN(0, 1))
+	/* Function 1 of the radio, behind an apple,t8140-pcie host. */
+	if (!bt7932_host_supported(pdev))
 		return -ENODEV;
 	ret = apple_piodma_radio_check(pdev);
 	if (ret)

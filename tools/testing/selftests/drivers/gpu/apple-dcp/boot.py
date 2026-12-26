@@ -103,7 +103,7 @@ def syslog(root):
     # The policy covers both DCP transports, the internal panel's and the
     # external H17P one. It demotes only the known records it matches, so other
     # records, other firmware and other RTKit clients keep info logging.
-    assert '.syslog_is_debug = dcp_rtk_syslog_is_debug' in block(dcp, 'static struct apple_rtkit_ops rtkit_ops =')
+    assert '.syslog_is_debug = dcp_rtk_syslog_is_debug' in block(dcp, 'struct apple_rtkit_ops dcp_rtkit_ops =')
     assert '.syslog_is_debug = dcp_rtk_syslog_is_debug' in block(dcp, 'static const struct apple_rtkit_ops external_h17p_rtkit_ops =')
     return r'''
 #include <assert.h>
@@ -339,7 +339,8 @@ static int __attribute__((unused)) of_property_count_strings(const struct device
     assert(!strcmp(name, "apple,firmware-uuid"));
     return np ? np->uuid_count : -1;
 }
-static int of_property_read_string(const struct device_node *np, const char *name, const char **out)
+static int __attribute__((unused)) of_property_read_string(const struct device_node *np,
+                                                            const char *name, const char **out)
 {
     assert(!strcmp(name, "apple,firmware-uuid"));
     if (!np || np->uuid_count < 1 || !np->uuid)
@@ -407,7 +408,12 @@ static bool of_property_present(const struct device_node *np, const char *name)
     assert(!strcmp(name, "apple,j613-25g83-profile"));
     return false;
 }
-static bool apple_t8122_25g83_board(void) { return false; }
+static bool apple_t8122_25g83_firmware(struct device_node *np, const char *compat,
+                                       enum dcp_firmware_version *version)
+{
+    assert(!of_property_present(np, "apple,j613-25g83-profile"));
+    return false;
+}
 static int of_property_read_u32(const struct device_node *np, const char *name, u32 *out)
 {
     if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready") && np->has_dcp_ready) {
@@ -1128,6 +1134,7 @@ struct device_node {
 #define gate_ext_refuse(n,why) (++refusals)
 #define gate_ext_firmware_ok(n) false
 #define gate_t8122_dcp_routes_bad(...) NULL
+#define gate_t6031_dpin_valid(np, xbar) true
 #define gate_t8122_dcpext_piodma_window(...) (-EINVAL)
 #define gate_display_add_dart(cs,n) 0
 #define gate_set_u32(cs,n,k,v) 0

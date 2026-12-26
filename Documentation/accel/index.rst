@@ -9,6 +9,7 @@ Compute Accelerators
 
    introduction
    apple-ane
+   apple-ane-cold
    amdxdna/index
    qaic/index
    rocket/index

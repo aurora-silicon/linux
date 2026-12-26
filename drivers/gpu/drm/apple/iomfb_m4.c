@@ -2460,7 +2460,7 @@ struct dcp_m4_edr_plan {
 	bool clear_restart;
 	bool set_headroom;
 	bool set_limit;
-	u32 bri_nits;
+	u32 bri_q16;
 	u64 scale_f64;
 	u64 headroom_f64;
 	u64 limit_f64;
@@ -2470,8 +2470,9 @@ struct dcp_m4_edr_plan {
 	bool next_ramping;
 };
 
+/* @nits_q16, the level the swap carries, and @fallback_sdr are in 16.16 nits. */
 static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
-			    bool carries, u32 nits, u32 fallback_sdr,
+			    bool carries, u32 nits_q16, u32 fallback_sdr,
 			    struct dcp_m4_edr_plan *plan)
 {
 	struct apple_dcp *owner = dcp->owner;
@@ -2510,7 +2511,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 		return;
 	}
 
-	sdr = carries ? nits : fallback_sdr;
+	sdr = carries ? nits_q16 : fallback_sdr;
 	if (!sdr)
 		return;
 	/*
@@ -2521,7 +2522,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	 */
 	if (restart && READ_ONCE(owner->edr_bl_off)) {
 		plan->encode = true;
-		plan->bri_nits = sdr;
+		plan->bri_q16 = sdr;
 		plan->scale_f64 = dcp_binary64_ratio(1, 1);
 		plan->set_headroom = true;
 		plan->headroom_f64 = dcp_binary64_ratio(1, 1);
@@ -2531,7 +2532,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 		return;
 	}
 	if (output_edr)
-		target = dcp_edr_target(peak, sdr, owner->panel.edr_ceiling);
+		target = dcp_edr_target(peak * DCP_BL_NIT, sdr, owner->panel.edr_ceiling);
 	if (restart && output_edr) {
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
@@ -2543,11 +2544,11 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	next = dcp_edr_next(cur, target, prev_sdr, sdr);
 	bri = (u64)sdr * next / DCP_EDR_UNITY;
 	if (peak)
-		bri = min(bri, peak);
+		bri = min(bri, peak * DCP_BL_NIT);
 
 	plan->encode = true;
 	plan->clear_restart = true;
-	plan->bri_nits = bri;
+	plan->bri_q16 = bri;
 	plan->scale_f64 = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	if (output_edr) {
 		plan->set_headroom = true;
@@ -2560,7 +2561,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	}
 	if (next != target && next != cur) {
 		plan->set_limit = true;
-		plan->limit_f64 = dcp_binary64_ratio((u64)bri * 13, 10);
+		plan->limit_f64 = dcp_binary64_ratio((u64)bri * 13, 10 * DCP_BL_NIT);
 	}
 	plan->next_hm = (!output_edr && next == DCP_EDR_UNITY) ? 0 : next;
 	plan->next_ramping = output_edr && next != target;
@@ -2573,7 +2574,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
  */
 static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 		const struct dcp_m4_frame *frame, const struct dcp_m4_upper *upper, u32 keep,
-		bool brightness_change, u32 nits, const struct dcp_m4_edr_plan *edr,
+		bool brightness_change, u32 nits_q16, const struct dcp_m4_edr_plan *edr,
 		u32 intent, u32 surface_id)
 {
 	struct iomfb_m4 *dcp = r->dcp;
@@ -2652,7 +2653,8 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 	if (!ret)
 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
 					    keep, (edr && edr->encode) ? false : brightness_change,
-					    (edr && edr->encode) ? 0 : nits, check, width, height);
+					    (edr && edr->encode) ? 0 : nits_q16,
+					    check, width, height);
 	/* The backlight level, with a frame, when it changed or after an enable. */
 	if (!ret && ext && primary && frame) {
 		bl_nits = dcp_m4_ext_backlight_nits(dcp);
@@ -2670,7 +2672,7 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 						   DCP_COLORSPACE_BT2020);
 		}
 		if (edr->encode)
-			dcp_m4_swap_set_edr(input, edr->bri_nits, edr->scale_f64,
+			dcp_m4_swap_set_edr(input, edr->bri_q16, edr->scale_f64,
 					    edr->set_headroom, edr->headroom_f64,
 					    edr->set_limit, edr->limit_f64);
 		else if (edr->clear_edr)
@@ -2770,18 +2772,18 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 
 static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 		const struct dcp_m4_frame *frame, const struct dcp_m4_upper *upper, u32 keep,
-		bool brightness_change, u32 nits, u32 intent, u32 surface_id)
+		bool brightness_change, u32 nits_q16, u32 intent, u32 surface_id)
 {
 	return dcp_m4_runtime_swap_submit(r, primary, frame, upper, keep,
-					  brightness_change, nits, NULL, intent, surface_id);
+					  brightness_change, nits_q16, NULL, intent, surface_id);
 }
 
 static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
-		const struct dcp_m4_frame *frame, bool brightness_change, u32 nits,
+		const struct dcp_m4_frame *frame, bool brightness_change, u32 nits_q16,
 		const struct dcp_m4_edr_plan *edr)
 {
 	return dcp_m4_runtime_swap_submit(r, true, frame, NULL, 0,
-					  brightness_change, nits, edr, 0, 0);
+					  brightness_change, nits_q16, edr, 0, 0);
 }
 
 static int dcp_m4_runtime_swap(struct dcp_m4_runtime *r, const struct dcp_m4_frame *frame)
@@ -4083,13 +4085,13 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 		prepared = dcp_backlight_prepare(dcp->owner, true, &present);
 	if (prepared && prepared != -EALREADY && prepared != -ENODATA)
 		return prepared;
-	fallback_sdr = prepared == -EALREADY ? present.nits :
-		       (dcp_m4_panel ? dcp_m4_panel->brightness_default : 0);
-	dcp_m4_plan_edr(dcp, true, !!frame, !prepared, present.nits, fallback_sdr, &edr);
+	fallback_sdr = prepared == -EALREADY ? present.nits_q16 :
+		       (dcp_m4_panel ? dcp_m4_panel->brightness_default * DCP_BL_NIT : 0);
+	dcp_m4_plan_edr(dcp, true, !!frame, !prepared, present.nits_q16, fallback_sdr, &edr);
 	/* Only this swap's own D590 sets it again (dcp_m4_runtime_swap_done()). */
 	dcp->runtime->swap_done_ts = 0;
 	ret = dcp_m4_runtime_swap_brightness(dcp->runtime, frame,
-					    !prepared, present.nits,
+					    !prepared, present.nits_q16,
 					    edr.active ? &edr : NULL);
 	if (!prepared)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);

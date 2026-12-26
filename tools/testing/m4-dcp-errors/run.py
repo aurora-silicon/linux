@@ -20,7 +20,7 @@ from module_guard import check_module_guard
 
 
 SOURCES = {
-    "dart": "drivers/iommu/apple-dart.c",
+    "dart": "drivers/iommu/apple-dart-core.c",
     "dcp": "drivers/iommu/apple-dart-dcp.h",
     "format": "drivers/iommu/apple-dart-dcp-format.h",
     "callback": "drivers/gpu/drm/apple/iomfb_m4.c",
@@ -29,8 +29,18 @@ SOURCES = {
 }
 
 
+def read_source(source_root, key):
+    path = source_root / SOURCES[key]
+    if key != "dart":
+        return path.read_text()
+    # An old source snapshot has one file for the core and its registers.
+    if not path.exists():
+        return path.with_name("apple-dart.c").read_text()
+    return path.with_name("apple-dart-internal.h").read_text() + path.read_text()
+
+
 def run_source(source_root, output, compiler, negative=False):
-    source = {key: (source_root / path).read_text() for key, path in SOURCES.items()}
+    source = {key: read_source(source_root, key) for key in SOURCES}
     cases = {
         "v2-irq": irq_unit(source["dart"], source["dcp"]),
         "v2-admission": pending_unit(source["dart"]),
@@ -71,8 +81,8 @@ def run_source(source_root, output, compiler, negative=False):
 
 
 def run_negative_controls(source_root, output, compiler):
-    dart=(source_root / SOURCES['dart']).read_text()
-    dcp=(source_root / SOURCES['dcp']).read_text()
+    dart=read_source(source_root,'dart')
+    dcp=read_source(source_root,'dcp')
     irq=irq_unit(dart,dcp)
     peer=pair_teardown_unit(dart)
     pending=pending_unit(dart)

@@ -38,6 +38,12 @@ together with the matching mode. A change sends a hotplug event, so that
 compositors and the console probe the connector again; a compositor that
 follows hotplug events needs no further support.
 
+A compositor's choice lasts as long as the compositor. The next DRM master
+starts from the default, whether the last one exited or only handed the
+device over. One that drops master for a VT switch gets its own choice back
+when it takes the device again, even if the sysfs file below was written
+while it was away.
+
 Whenever no DRM master owns the device (a text-only system, a switch to a
 text VT, a compositor that dropped master or exited), only the notch-free
 modes are offered whatever the property says, and the in-kernel console
@@ -47,7 +53,8 @@ notch-free modes even while a compositor shows the full panel.
 
 The same choice is ``/sys/class/drm/cardN-eDP-1/notch`` for scripts (see
 ``Documentation/ABI/testing/sysfs-class-drm-apple-notch``). Writing it commits
-the property like a compositor would.
+the property like a compositor would, and also replaces the default that later
+compositors start from.
 
 ``/sys/kernel/debug/dri/N/eDP-1/notch`` shows the notch rows, the full
 panel's rows, the policy, whether a DRM master owns the device, and the rows

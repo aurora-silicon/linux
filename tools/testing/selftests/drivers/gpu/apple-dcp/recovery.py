@@ -56,7 +56,7 @@ def check(root, output):
     unit=unit.replace('bool lock,stopping;',
                       'bool lock,'+tx_lock+'stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;')
     unit=unit.replace('bool dcpext;',
-                      'bool dcpext,afk_tx_lock,afk_tx_closed,afk_rx_failed,crashed;')
+                      'bool dcpext,afk_tx_lock,afk_tx_closed,afk_rx_failed;')
     unit=unit.replace('static unsigned int dma_frees,opens;',r'''
     static unsigned int dma_frees,opens;
     #define ESHUTDOWN 108
@@ -272,15 +272,15 @@ def check(root, output):
         cleanup();printf("PASS actual production sender/receive: %s\n",argv[1]);
     }
     '''
-    unit=unit.replace('bool hpd_mutex,quiescing,typec_cable_connected;',
-                      'bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;')
+    unit=unit.replace('bool hpd_mutex,quiescing,crashed,typec_cable_connected;',
+                      'bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;')
     if 'afk_reply_size_valid(' in sender:
         # The legacy reply-length path checks its size with the real helper; the
         # T6030 dcpext (dcp->external) timeout diagnostic never runs for H17P.
         unit=unit.replace('struct apple_dcp_afkep { u8 *command_tags;',
                           'struct apple_dcp_afkep { struct { bool ready;u32 *rptr,*wptr; } txbfr,rxbfr;u8 *command_tags;',1)
-        unit=unit.replace('bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;',
-                          'bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;bool external;void *rtk;',1)
+        unit=unit.replace('bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;',
+                          'bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;bool external;void *rtk;',1)
         sender='''#include "afk_reply.h"
     #define U32_MAX UINT32_MAX
     #ifndef EOVERFLOW
@@ -370,8 +370,8 @@ def check(root, output):
     queued=queued.replace('struct apple_dcp_afkep { u8 *command_tags;bool lock,'+tx_lock+'stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;',
                           'typedef u32 __le32;\n'+extract(afh,'struct afk_ringbuffer {')+';\n'
                           'struct apple_dcp_afkep { u8 *command_tags;int started,stopped;struct afk_ringbuffer txbfr,rxbfr;void *debugfs_entry;bool lock,stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;u32 rx_head,rx_count,rx_admitted;')
-    queued=queued.replace('bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;',
-                          'bool retain_dma,external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;')
+    queued=queued.replace('bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;',
+                          'bool retain_dma,external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;')
     queued=queued.replace('static void run_retries(void) { assert(!ep.lock);if(ep.service_work.pending) { ep.service_work.pending=false;afk_service_worker(&ep.service_work); } }',
                           'static void run_retries(void) { assert(!ep.lock);while(fifo_head) run_one_work(); }')
     queued=queued.replace('    if(type==EPIC_TYPE_COMMAND) {',
