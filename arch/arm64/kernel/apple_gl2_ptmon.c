@@ -164,6 +164,8 @@ static struct apple_gl2_ptmon_refusal ptmon_last_refusal;
 static struct apple_gl2_ptmon_trace ptmon_trace;
 static atomic_t ptmon_trap_panicking = ATOMIC_INIT(0);
 static atomic64_t ptmon_last_efault_crash_seq = ATOMIC64_INIT(0);
+/* Match the lifetime of last_err_seq across debugfs reset_stats writes. */
+static atomic64_t ptmon_unmanaged_mmio = ATOMIC64_INIT(0);
 static bool ptmon_param_enabled __initdata = true;
 
 static int __init apple_gl2_ptmon_param(char *str)
@@ -1053,9 +1055,17 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 		} else if (op == GL2_PT_OP_CMPXCHG_ENTRY &&
 			   ret.rc == -EAGAIN) {
 			raw_cpu_inc(ptmon_kstats.cmpxchg_eagain_retries);
-		} else if (!((op == GL2_PT_OP_DART_REGISTER_MMIO ||
-			      op == GL2_PT_OP_SART_REGISTER_MMIO) &&
-			     ret.rc == -EOPNOTSUPP)) {
+		} else if ((op == GL2_PT_OP_DART_REGISTER_MMIO ||
+			    op == GL2_PT_OP_SART_REGISTER_MMIO) &&
+			   ret.rc == -EOPNOTSUPP) {
+			const struct gl2_pt_diag_view *dv = ptmon_diag_view;
+
+			/* Only a full diagnostic view covers every registration. */
+			if (ptmon_mode == GL2_PT_MODE_FULL && dv &&
+			    READ_ONCE(dv->magic) == GL2_PT_DIAG_MAGIC &&
+			    READ_ONCE(dv->max_cpus) == GL2_PT_MAX_CPUS)
+				atomic64_fetch_inc_release(&ptmon_unmanaged_mmio);
+		} else {
 			if (slot < GL2_PT_DIAG_OP_SLOTS)
 				raw_cpu_inc(ptmon_kstats.op_errors[slot]);
 			raw_cpu_inc(ptmon_kstats.total_errors);
@@ -3392,9 +3402,10 @@ static ssize_t mon_errs_show(struct kobject *kobj, struct kobj_attribute *attr,
 			     char *buf)
 {
 	const struct gl2_pt_diag_view *dv;
-	u64 dv_total = 0;
-	u64 total_errors;
+	u64 dv_total = 0, total_errors = 0;
+	u64 benign;
 	u32 max_cpus, cpu;
+	bool counts_retries;
 
 	if (!apple_gl2_ptmon_active())
 		return sysfs_emit(buf, "0\n");
@@ -3403,21 +3414,30 @@ static ssize_t mon_errs_show(struct kobject *kobj, struct kobj_attribute *attr,
 	if (!dv || READ_ONCE(dv->magic) != GL2_PT_DIAG_MAGIC)
 		return -ENODATA;
 
-	max_cpus = min_t(u32, READ_ONCE(dv->max_cpus), GL2_PT_MAX_CPUS);
+	/*
+	 * Both monitor versions count an unmanaged DART or SART window
+	 * in last_err_seq. Sample the completed registrations first so a
+	 * later registration cannot cancel an earlier monitor error.
+	 */
+	max_cpus = READ_ONCE(dv->max_cpus);
+	benign = max_cpus == GL2_PT_MAX_CPUS ?
+		 atomic64_read_acquire(&ptmon_unmanaged_mmio) : 0;
+	counts_retries = !(apple_gl2_ptmon_features() & GL2_PT_FEAT_DIAG_NO_EAGAIN);
+	if (counts_retries || benign) {
+		struct apple_gl2_ptmon_kstats ks;
+
+		apple_gl2_ptmon_read_kstats(&ks);
+		total_errors = ks.total_errors;
+		if (counts_retries)
+			benign += ks.dma_eagain_retries + ks.cmpxchg_eagain_retries;
+	}
+
+	max_cpus = min_t(u32, max_cpus, GL2_PT_MAX_CPUS);
 	for (cpu = 0; cpu < max_cpus; cpu++)
 		dv_total += READ_ONCE(dv->cpus[cpu].last_err_seq);
 
-	if (apple_gl2_ptmon_features() & GL2_PT_FEAT_DIAG_NO_EAGAIN) {
-		total_errors = dv_total;
-	} else {
-		struct apple_gl2_ptmon_kstats ks;
-		u64 benign;
-
-		apple_gl2_ptmon_read_kstats(&ks);
-		benign = ks.dma_eagain_retries + ks.cmpxchg_eagain_retries;
-		total_errors = max_t(u64, ks.total_errors,
-				     dv_total > benign ? dv_total - benign : 0);
-	}
+	if (dv_total > benign)
+		total_errors = max_t(u64, total_errors, dv_total - benign);
 
 	return sysfs_emit(buf, "%llu\n", total_errors);
 }
