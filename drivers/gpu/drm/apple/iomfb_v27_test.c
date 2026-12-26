@@ -2159,8 +2159,70 @@ struct v27_panel_curve_wire {
 	struct apple_dcp dcp;
 	struct work_struct ack_work;
 	u64 pending_ack;
+	struct iomfb_transaction tx;
+	struct completion released;
+	unsigned int finished;
+	int result;
+	unsigned int reset_on_read;
+	unsigned int corrupt_read;
+	unsigned int starts;
+	unsigned int cancels;
+	unsigned int writes;
+	unsigned int first_verify;
+	bool refuse_start;
+	bool zero_id;
+	bool refuse_cancel;
+	u32 reservation;
+	u32 handed_off;
+	u32 cancelled;
+	u32 last_write;
+	bool submit_wire;
+	bool accept_wire;
+	bool cursor_only;
+	bool drop;
+	u32 drop_id;
+	struct completion replayed;
+	u32 complete_after_ack;
+	u32 completed;
+	bool lose_backlight;
+	bool reset_on_start;
+	bool restart_on_start;
+	bool disconnect_on_start;
+	bool poweroff_on_submit;
+	bool relight_on_submit;
+	u32 hm_at_submit;
+	bool fail_start;
+	bool fail_submit;
+	bool fail_first;
+	bool fail_second;
+	bool fail_verify;
+	u32 submitted;
+	u32 submitted_format;
+	u32 submitted_xfer;
+	bool bad_request;
+	u8 slot[0x290];
+	u8 matrix[4][64];
+	unsigned int peer_matrix_reads;
+	unsigned int failed_peer_matrix;
+	unsigned int matrix_reads;
+	unsigned int matrix_writes;
+	unsigned int refuse_matrix;
+	unsigned int reset_matrix;
+	unsigned int corrupt_matrix;
+	unsigned int peer_reads;
+	unsigned long peers;
+	unsigned int occupied_peer;
+	unsigned int contrast_reads;
+	bool inspecting;
+	bool hold_reply;
+	bool active_contrast;
+	bool manual_contrast;
+	bool no_contrast;
+	u64 strength;
+	unsigned int failed_peer;
 	u32 reply_version;
 	u32 reply_curve_type;
+	u32 get_status;
 	u32 set_status;
 	unsigned int get_calls;
 	unsigned int set_calls;
@@ -2179,14 +2241,74 @@ struct v27_panel_curve_wire {
 	u32 last_curve_type;
 };
 
+static void v27_trc_shown(struct apple_dcp *dcp, void *data, void *cookie)
+{
+	struct v27_panel_curve_wire *w = container_of(dcp, struct v27_panel_curve_wire, dcp);
+	u32 id = get_unaligned((u32 *)data);
+
+	if (!dcp_present_complete_h17p(&dcp->present_state_h17p, id)) {
+		w->bad_request = true;
+		return;
+	}
+	iomfb_present_complete_h17p(dcp, id, !w->drop && id != w->drop_id);
+	w->completed = id;
+	if (w->drop_id && id > w->drop_id)
+		complete(&w->replayed);
+}
+
 static void v27_panel_curve_ack_work(struct work_struct *work)
 {
 	struct v27_panel_curve_wire *w =
 		container_of(work, struct v27_panel_curve_wire, ack_work);
 	u64 ack = xchg(&w->pending_ack, 0);
+	u32 id = xchg(&w->complete_after_ack, 0);
 
 	if (ack)
 		iomfb_recv_msg(&w->dcp, ack);
+	if (id && iomfb_queue_callback(&w->dcp, v27_trc_shown, &id, sizeof(id), NULL))
+		w->bad_request = true;
+}
+
+static void v27_panel_matrix_msg(struct v27_panel_curve_wire *w, u8 *in, u8 *out, bool read)
+{
+	u64 slot = get_unaligned_le64(in + 0x18);
+	size_t size = sizeof(w->matrix[0]);
+
+	if (slot >= ARRAY_SIZE(w->matrix) || get_unaligned_le32(in + 0x50) != 3 ||
+	    get_unaligned_le64(in + 0x20) ||
+	    get_unaligned_le64(in + (read ? 0x54 : 0x1054)) != size) {
+		w->bad_request = true;
+		return;
+	}
+	if (slot >= 2) {
+		if (!read || w->last_in_len != 0x5c || w->last_out_len != 0x1004 ||
+		    w->reservation) {
+			w->bad_request = true;
+			return;
+		}
+		w->peer_matrix_reads++;
+		if (w->failed_peer_matrix == slot)
+			put_unaligned_le32(1, out + 0x1000);
+		else
+			memcpy(out, w->matrix[slot], size);
+		return;
+	}
+	if (read) {
+		memcpy(out, w->matrix[slot], size);
+		if (++w->matrix_reads == w->corrupt_matrix)
+			out[16] ^= 1;
+		if (w->matrix_reads == w->reset_matrix)
+			dcp_panel_curve_reset(&w->dcp);
+		return;
+	}
+	if (++w->matrix_writes == w->refuse_matrix) {
+		put_unaligned_le32(1, out);
+		return;
+	}
+	if (get_unaligned_le32(in + 0x54) != 1 || memchr_inv(in + 0x58, 0, 12) ||
+	    memchr_inv(in + 0x88, 0, 12))
+		w->bad_request = true;
+	memcpy(w->matrix[slot], in + 0x54, size);
 }
 
 static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
@@ -2203,9 +2325,153 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	hdr = (struct dcp_packet_header *)(dcp->shmem + offset);
 	in = (u8 *)(hdr + 1);
 	out = in + hdr->in_len;
+	if (dcp->panel_trc && !memcmp(hdr->tag, "654A", 4)) {
+		struct dcp_swap_start_resp_h17p resp = {};
+
+		if (w->reservation || hdr->in_len != 16 || hdr->out_len != 8 ||
+		    memchr_inv(in, 0, 16))
+			w->bad_request = true;
+		if (w->fail_start) {
+			w->fail_start = false;
+			return -ETIMEDOUT;
+		}
+		w->starts++;
+		w->writes = 0;
+		w->first_verify = 0;
+		resp.ret = w->refuse_start;
+		if (!resp.ret && !w->zero_id)
+			resp.swap_id = 0x80000000U | w->starts;
+		if (w->reset_on_start)
+			dcp_panel_curve_reset(dcp);
+		if (w->restart_on_start)
+			dcp_panel_curve_restart(dcp);
+		if (w->disconnect_on_start)
+			dcp->connector->connected = false;
+		w->reservation = resp.swap_id;
+		memcpy(out, &resp, sizeof(resp));
+		goto ack;
+	}
+	if (w->submit_wire && !memcmp(hdr->tag, "854A", 4)) {
+		const struct dcp_swap_submit_req_v27 *wire = (const void *)in;
+		struct dcp_swap_submit_resp_h17p resp = { .ret = 1 };
+
+		if (!w->reservation || w->reservation != wire->swap.swap_id ||
+		    hdr->in_len != sizeof(*wire) || hdr->out_len != sizeof(resp))
+			w->bad_request = true;
+		if (w->cursor_only) {
+			if (!wire->surf_null[0] || wire->surf_null[1] ||
+			    wire->swap.swap_enabled != BIT(1))
+				w->bad_request = true;
+		} else if (wire->surf_null[0] || !(wire->swap.swap_enabled & BIT(0))) {
+			w->bad_request = true;
+		}
+		w->hm_at_submit = dcp->edr_hm;
+		if (w->poweroff_on_submit)
+			iomfb_edr_poweroff_v27(dcp);
+		if (w->relight_on_submit)
+			WRITE_ONCE(dcp->edr_bl_off, false);
+		if (w->fail_submit) {
+			w->fail_submit = false;
+			return -ETIMEDOUT;
+		}
+		if (w->accept_wire) {
+			resp.ret = 0;
+			WRITE_ONCE(w->complete_after_ack, wire->swap.swap_id);
+		}
+		w->submitted = wire->swap.swap_id;
+		w->submitted_format = wire->surf[0].base.format;
+		w->submitted_xfer = wire->surf[0].base.xfer_func;
+		w->reservation = 0;
+		memcpy(out, &resp, sizeof(resp));
+		goto ack;
+	}
+	if (dcp->panel_trc && !memcmp(hdr->tag, "584A", 4)) {
+		if (hdr->in_len != 4 || hdr->out_len != 4 || !w->reservation ||
+		    get_unaligned_le32(in) != w->reservation)
+			w->bad_request = true;
+		w->cancelled = get_unaligned_le32(in);
+		w->cancels++;
+		w->reservation = 0;
+		put_unaligned_le32(w->refuse_cancel, out);
+		goto ack;
+	}
+	if (dcp->panel_trc && !memcmp(hdr->tag, "911A", 4)) {
+		if (!w->reservation || get_unaligned_le64(in + 0x10) != w->reservation)
+			w->bad_request = true;
+		/* All panel input records are inline. Never send a side buffer. */
+		if (hdr->in_len != sizeof(struct dcp_iomfb_set_block_req) ||
+		    memchr_inv(in + 0x105c, 0, 16) ||
+		    (get_unaligned_le32(in + 8) == 0x34 &&
+		     memchr_inv(in + 0x54 + 0x2c, 0, 16)))
+			w->bad_request = true;
+		if (w->fail_first && !w->writes) {
+			w->fail_first = false;
+			return -ETIMEDOUT;
+		}
+		if (w->fail_second && w->writes == 1) {
+			w->fail_second = false;
+			return -ETIMEDOUT;
+		}
+		w->writes++;
+		w->last_write = w->reservation;
+	} else if (dcp->panel_trc) {
+		if (get_unaligned_le64(in + 0x10))
+			w->bad_request = true;
+		if (w->fail_verify && w->reservation && w->writes) {
+			w->fail_verify = false;
+			return -ETIMEDOUT;
+		}
+		if (w->writes && !w->first_verify)
+			w->first_verify = w->writes;
+	}
 	w->last_in_len = hdr->in_len;
 	w->last_out_len = hdr->out_len;
 	w->last_block_type = get_unaligned_le32(in + 8);
+	if (w->last_block_type == 0x8d) {
+		memset(out, 0, hdr->out_len);
+		if (memcmp(hdr->tag, "021A", 4) || hdr->in_len != 0x5c ||
+		    hdr->out_len != 0x1004 || memchr_inv(in + 0x10, 0, 0x44) ||
+		    get_unaligned_le64(in + 0x54) != 64 || w->reservation)
+			w->bad_request = true;
+		w->contrast_reads++;
+		out[0] = w->active_contrast;
+		out[1] = !w->no_contrast;
+		put_unaligned_le64(w->strength, out + 8);
+		out[16] = w->manual_contrast;
+		goto ack;
+	}
+	if ((dcp->panel_trc || w->inspecting) && w->last_block_type == 0x33) {
+		memset(out, 0, hdr->out_len);
+		v27_panel_matrix_msg(w, in, out, !memcmp(hdr->tag, "021A", 4));
+		goto ack;
+	}
+	if ((dcp->panel_trc || w->inspecting) && get_unaligned_le64(in + 0x18)) {
+		u64 stage = get_unaligned_le64(in + 0x18);
+
+		memset(out, 0, hdr->out_len);
+		if (memcmp(hdr->tag, "021A", 4) || w->last_block_type != 0x34 ||
+		    (stage > 11 && stage != 14) || get_unaligned_le64(in + 0x10) ||
+		    get_unaligned_le64(in + 0x20) != 7 || get_unaligned_le64(in + 0x28) ||
+		    get_unaligned_le32(in + 0x50) != 4 || hdr->out_len != 0x1004 ||
+		    get_unaligned_le64(in + 0x54) != sizeof(w->slot)) {
+			w->bad_request = true;
+			goto ack;
+		}
+		w->peers |= BIT(stage);
+		w->peer_reads++;
+		if (stage == w->occupied_peer) {
+			put_unaligned_le32(1, out);
+			put_unaligned_le32(4, out + 8);
+		}
+		if (stage == w->failed_peer)
+			put_unaligned_le32(1, out + 0x1000);
+		goto ack;
+	}
+	if ((dcp->panel_trc || w->inspecting) &&
+	    (w->last_block_type != 0x34 || get_unaligned_le32(in + 0x50) != 4 ||
+	     get_unaligned_le64(in + 0x18) || get_unaligned_le64(in + 0x20) != 7 ||
+	     get_unaligned_le64(in + 0x28)))
+		w->bad_request = true;
 	w->last_param_count = get_unaligned_le32(in + 0x50);
 
 	if (!memcmp(hdr->tag, "021A", 4)) {
@@ -2214,6 +2480,14 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		memset(out, 0, hdr->out_len);
 		put_unaligned_le32(w->reply_version, out);
 		put_unaligned_le32(w->reply_curve_type, out + 8);
+		put_unaligned_le32(w->get_status, out + DCP_IOMFB_BLOCK_MAX_DATA);
+		if ((dcp->panel_trc || w->inspecting)) {
+			memcpy(out, w->slot, sizeof(w->slot));
+			if (w->get_calls == w->corrupt_read)
+				out[0x20] ^= 1;
+			if (w->get_calls == w->reset_on_read)
+				dcp_panel_curve_reset(dcp);
+		}
 	} else if (!memcmp(hdr->tag, "911A", 4)) {
 		if (w->set_calls < ARRAY_SIZE(w->set_masks)) {
 			w->set_masks[w->set_calls] = get_unaligned_le64(in + 0x20);
@@ -2227,15 +2501,19 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		w->last_data_size = get_unaligned_le64(in + 0x1054);
 		w->last_curve_version = get_unaligned_le32(in + 0x54);
 		w->last_curve_type = get_unaligned_le32(in + 0x5c);
+		if (dcp->panel_trc && w->set_calls != w->refuse_call && !w->set_status)
+			memcpy(w->slot, in + 0x54, sizeof(w->slot));
 		put_unaligned_le32(w->set_calls == w->refuse_call ? 1 : w->set_status, out);
 	} else {
 		return 0;
 	}
 
+ack:
 	WRITE_ONCE(w->pending_ack,
 		   FIELD_PREP(IOMFB_MESSAGE_TYPE, IOMFB_MESSAGE_TYPE_MSG) |
 		   FIELD_PREP(IOMFB_MSG_CONTEXT, ctx) | IOMFB_MSG_ACK);
-	schedule_work(&w->ack_work);
+	if (!w->hold_reply)
+		schedule_work(&w->ack_work);
 	return 0;
 }
 
@@ -2337,6 +2615,71 @@ static void v27_panel_curve_clear_absent_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
 	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->panel_curve_checked));
+}
+
+/* Retry a failed read on the next EDR entry, never on every flush. */
+static void v27_panel_curve_read_error_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct hdr_output_metadata hdr = {
+		.hdmi_metadata_type1.eotf = HDMI_EOTF_SMPTE_ST2084,
+	};
+	struct drm_property_blob blob = { .data = &hdr, .length = sizeof(hdr) };
+	struct drm_connector_state state = {
+		.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+		.hdr_output_metadata = &blob,
+	};
+	struct drm_atomic_commit commit = {};
+
+	dcp->connector = kunit_kzalloc(test, sizeof(*dcp->connector), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->connector);
+	state.crtc = kunit_kzalloc(test, sizeof(*state.crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, state.crtc);
+	dcp->connector->base.state = &state;
+	w->reply_version = 1;
+	w->reply_curve_type = 2;
+	w->get_status = 1;
+
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_ASSERT_TRUE(test, dcp->output_edr);
+	w->get_status = 0;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+
+	state.colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_ASSERT_FALSE(test, dcp->output_edr);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+
+	state.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_masks[0], 7ULL);
+	KUNIT_EXPECT_EQ(test, w->set_masks[1], 1ULL);
+
+	/* A successful check stays cached across later toggles. */
+	state.hdr_output_metadata = NULL;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	state.hdr_output_metadata = &blob;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+
+	/* A new session accepts the first write but refuses the second. */
+	WRITE_ONCE(dcp->panel_curve_checked, false);
+	w->refuse_call = 4;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 4U);
+	state.hdr_output_metadata = NULL;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	state.hdr_output_metadata = &blob;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 3U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 4U);
 }
 
 /* A refused write is not sent again until the next firmware session. */
@@ -2497,6 +2840,1217 @@ static void v27_surface_fixture(struct apple_dcp *dcp, struct dcp_swap_submit_re
 	src->surf[0].base.format = DCP_FORMAT_L10R;
 	src->surf[0].base.xfer_func = DCP_XFER_FUNC_PQ;
 	src->surf[0].base.colorspace = DCP_COLORSPACE_BT2020;
+}
+
+static void v27_trc_done(struct apple_dcp *dcp, int ret, u32 swap_id)
+{
+	struct v27_panel_curve_wire *w = container_of(dcp, struct v27_panel_curve_wire, dcp);
+
+	if (swap_id != w->reservation || (ret && swap_id))
+		w->bad_request = true;
+	w->handed_off = swap_id;
+	w->result = ret;
+	w->finished++;
+	if (w->lose_backlight)
+		dcp->brightness.maximum = 0;
+	if (w->submit_wire && !ret)
+		dcp_panel_trc_ready(dcp, 0, swap_id);
+	else
+		w->reservation = 0;
+}
+
+static void v27_trc_start(struct apple_dcp *dcp, struct iomfb_transaction *tx)
+{
+	dcp_panel_trc_chain(dcp, v27_trc_done);
+}
+
+static void v27_trc_release(struct iomfb_transaction *tx)
+{
+	struct v27_panel_curve_wire *w = container_of(tx, struct v27_panel_curve_wire, tx);
+
+	complete(&w->released);
+}
+
+static struct v27_panel_curve_wire *v27_trc_init(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	v27_surface_fixture(dcp, &dcp->swap.h17p);
+	dcp->mode_state.valid = true;
+	dcp->brightness.maximum = 600;
+	dcp->connector = kunit_kzalloc(test, sizeof(*dcp->connector), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->connector);
+	dcp->connector->connected = true;
+	KUNIT_ASSERT_TRUE(test, iomfb_v27_linear_fp16(dcp, true));
+	w->inspecting = true;
+	KUNIT_ASSERT_EQ(test, dcp_panel_trc_init(dcp, true), 0);
+	w->inspecting = false;
+	KUNIT_ASSERT_EQ(test, w->contrast_reads, 1U);
+	KUNIT_ASSERT_EQ(test, w->peer_reads, 12U);
+	KUNIT_ASSERT_EQ(test, w->peer_matrix_reads, 2U);
+	KUNIT_ASSERT_EQ(test, w->matrix_reads, 2U);
+	KUNIT_ASSERT_EQ(test, w->get_calls, 1U);
+	KUNIT_ASSERT_EQ(test, w->set_calls + w->matrix_writes + w->starts, 0U);
+	KUNIT_ASSERT_FALSE(test, w->bad_request);
+	w->peers = 0;
+	w->peer_reads = 0;
+	w->peer_matrix_reads = 0;
+	w->contrast_reads = 0;
+	w->matrix_reads = 0;
+	w->get_calls = 0;
+	KUNIT_ASSERT_NOT_NULL(test, dcp->panel_trc);
+	KUNIT_ASSERT_FALSE(test, iomfb_v27_linear_fp16(dcp, true));
+	init_completion(&w->released);
+	w->tx.start = v27_trc_start;
+	w->tx.release = v27_trc_release;
+	return w;
+}
+
+static void v27_trc_tagged(struct kunit *test, struct v27_panel_curve_wire *w,
+			   bool pq, u32 space, int expected)
+{
+	struct dcp_surface *p = &w->dcp.swap.h17p.surf[0].base;
+	unsigned int before = w->finished;
+
+	p->xfer_func = pq ? DCP_XFER_FUNC_PQ : DCP_XFER_FUNC_SRGB;
+	p->colorspace = space;
+	reinit_completion(&w->released);
+	KUNIT_ASSERT_EQ(test, iomfb_queue(&w->dcp, &w->tx), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&w->released, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, w->finished, before + 1);
+	KUNIT_EXPECT_EQ(test, w->result, expected);
+	KUNIT_EXPECT_FALSE(test, w->bad_request);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->dcp.crashed));
+}
+
+static void v27_trc_present(struct kunit *test, struct v27_panel_curve_wire *w,
+			    bool pq, int expected)
+{
+	v27_trc_tagged(test, w, pq, pq ? DCP_COLORSPACE_BT2020 : DCP_COLORSPACE_BT709, expected);
+}
+
+static void v27_trc_complete(struct v27_panel_curve_wire *w, u32 sent, u32 completed, bool shown)
+{
+	struct apple_dcp *dcp = &w->dcp;
+
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->swap.h17p.swap.swap_id = sent;
+	iomfb_present_sent_h17p(dcp, &dcp->swap.h17p, NULL);
+	iomfb_present_complete_h17p(dcp, completed, shown);
+	mutex_unlock(&dcp->iomfb.lock);
+}
+
+static void v27_trc_round_trip_test(struct kunit *test)
+{
+	static const u32 srgb[] = { 0x4019999a, 0x3f72a76e, 0x3d558919, 0x3d9e8391, 0x3d25aee6 };
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+
+	KUNIT_ASSERT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 0U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	dcp->edr_hm = 4000;
+	dcp->edr_sdr = 80 * DCP_BL_NIT;
+	for (int i = 0; i < 2; i++) {
+		req->surf[0].base.format = i ? DCP_FORMAT_L10R : DCP_FORMAT_AhGR;
+		v27_trc_present(test, w, true, 0);
+		iomfb_serialize_present_v27(wire, req);
+		KUNIT_ASSERT_TRUE(test, iomfb_v27_scale_pq(dcp, wire));
+		KUNIT_EXPECT_EQ(test, wire->surf[0].base.unk_num, 4000U);
+		v27_trc_present(test, w, true, 0);
+		v27_trc_complete(w, i + 1, i + 1, true);
+		req->surf_null[0] = true;
+		v27_trc_present(test, w, false, 0);
+		req->surf_null[0] = false;
+		KUNIT_EXPECT_EQ(test, w->set_calls, 2U * i + 1);
+		v27_trc_present(test, w, false, 0);
+		v27_trc_present(test, w, false, 0);
+		v27_expect_curve(test, w, 2 * i, 0, 7, 7);
+		v27_expect_curve(test, w, 2 * i + 1, 0, 7, 4);
+		KUNIT_EXPECT_MEMEQ(test, w->set_params[2 * i + 1], srgb, sizeof(srgb));
+	}
+	KUNIT_EXPECT_EQ(test, w->get_calls, 8U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 4U);
+}
+
+static void v27_trc_probe_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	v27_surface_fixture(dcp, &dcp->swap.h17p);
+	w->inspecting = true;
+	w->occupied_peer = 1;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_linear_fp16(dcp, true));
+	w->occupied_peer = 0;
+	w->failed_peer = 14;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), -EREMOTEIO);
+	w->failed_peer = 0;
+	w->active_contrast = true;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), -EBUSY);
+	w->active_contrast = false;
+	w->manual_contrast = true;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), -EBUSY);
+	w->manual_contrast = false;
+	w->no_contrast = true;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), -EBUSY);
+	w->no_contrast = false;
+	w->strength = dcp_binary64_ratio(1, 1);
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), -EBUSY);
+	w->strength = 0;
+	w->matrix[1][0] = 1;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), -EBUSY);
+	w->matrix[1][0] = 0;
+	w->slot[0] = 1;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), -EBUSY);
+	w->slot[0] = 0;
+	w->reset_on_read = w->get_calls + 1;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), -ESTALE);
+	KUNIT_EXPECT_NULL(test, dcp->panel_trc);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_linear_fp16(dcp, true));
+	KUNIT_EXPECT_EQ(test, w->set_calls + w->matrix_writes + w->starts, 0U);
+	KUNIT_EXPECT_FALSE(test, w->bad_request);
+}
+
+static void v27_trc_probe_timeout_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	v27_surface_fixture(dcp, &dcp->swap.h17p);
+	w->inspecting = true;
+	w->hold_reply = true;
+	KUNIT_ASSERT_EQ(test, dcp_panel_trc_init(dcp, true), -ETIMEDOUT);
+	KUNIT_ASSERT_NE(test, READ_ONCE(w->pending_ack), 0ULL);
+	KUNIT_EXPECT_NULL(test, dcp->panel_trc);
+	w->hold_reply = false;
+	schedule_work(&w->ack_work);
+	flush_work(&w->ack_work);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_linear_fp16(dcp, true));
+	KUNIT_EXPECT_EQ(test, w->peer_reads, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls + w->matrix_writes + w->starts, 0U);
+	KUNIT_EXPECT_FALSE(test, w->bad_request);
+}
+
+static void v27_trc_contrast_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->active_contrast = true;
+	v27_trc_present(test, w, true, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->set_calls + w->matrix_writes + w->starts, 0U);
+	w->active_contrast = false;
+	/* No polling on consecutive frames. A new PQ interval is eligible. */
+	v27_trc_present(test, w, true, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->contrast_reads, 1U);
+	v27_trc_present(test, w, false, 0);
+	v27_trc_present(test, w, true, 0);
+	v27_trc_complete(w, 1, 1, true);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->contrast_reads, 2U);
+	w->active_contrast = true;
+	v27_trc_present(test, w, false, 0);
+	v27_trc_complete(w, 2, 2, true);
+	v27_trc_present(test, w, true, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->contrast_reads, 3U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+}
+
+static void v27_trc_busy_notify_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct apple_connector *con = dcp->connector;
+
+	dcp->fixed_connector = con;
+	INIT_WORK(&con->hotplug_wq, v27_edr_test_noop_tick);
+	w->active_contrast = true;
+	v27_trc_present(test, w, true, -EBUSY);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_TRUE(test, dcp->panel_input_blocked);
+	KUNIT_EXPECT_NE(test, atomic_xchg(&con->hotplug_reasons, 0), 0);
+
+	/* A modeset can recheck ownership, but must not trigger another modeset. */
+	dcp_panel_input_modeset(dcp);
+	v27_trc_present(test, w, true, -EBUSY);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&con->hotplug_reasons), 0);
+	KUNIT_EXPECT_EQ(test, w->contrast_reads, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_calls + w->matrix_writes + w->starts, 0U);
+
+	/* Only a displayed primary ends this incident. */
+	w->active_contrast = false;
+	dcp_panel_input_modeset(dcp);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_TRUE(test, dcp->panel_input_blocked);
+	v27_trc_complete(w, 1, 1, true);
+	KUNIT_EXPECT_FALSE(test, dcp->panel_input_blocked);
+	dcp_panel_curve_reset(dcp);
+	w->occupied_peer = 1;
+	v27_trc_present(test, w, true, -EBUSY);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_NE(test, atomic_read(&con->hotplug_reasons), 0);
+}
+
+static void v27_trc_peer_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->peer_reads, 0U);
+	w->occupied_peer = 11;
+	v27_trc_present(test, w, true, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->peer_reads, 11U);
+	dcp_panel_curve_reset(&w->dcp);
+	w->occupied_peer = 14;
+	v27_trc_present(test, w, true, -EBUSY);
+	dcp_panel_curve_reset(&w->dcp);
+	w->occupied_peer = 0;
+	w->failed_peer = 1;
+	v27_trc_present(test, w, true, -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, w->peer_reads, 24U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 0U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	w->failed_peer = 0;
+	w->peers = 0;
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->peers, GENMASK(11, 1) | BIT(14));
+	KUNIT_EXPECT_EQ(test, w->peer_reads, 36U);
+	v27_trc_complete(w, 1, 1, true);
+	dcp_panel_curve_reset(&w->dcp);
+	w->occupied_peer = 1;
+	v27_trc_present(test, w, true, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->peer_reads, 37U);
+	v27_trc_present(test, w, false, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->peer_reads, 38U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 2U);
+}
+
+static void v27_trc_peer_matrix_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	unsigned int slot;
+
+	/* A colour transform in either later slot survives an input rewrite. */
+	for (slot = 2; slot <= 3; slot++) {
+		u8 *m = w->matrix[slot];
+
+		put_unaligned_le32(1, m);
+		put_unaligned_le32(0x3f800000, m + 16);
+		put_unaligned_le32(0x3f000000, m + 32);
+		put_unaligned_le32(0x3f800000, m + 48);
+		dcp_panel_curve_reset(&w->dcp);
+		v27_trc_present(test, w, true, -EBUSY);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(m + 32), 0x3f000000U);
+		put_unaligned_le32(0x3f800000, m + 32);
+	}
+	w->failed_peer_matrix = 3;
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, w->starts, 0U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 0U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+}
+
+static void v27_trc_peer_identity_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	u8 *m = w->matrix[3];
+
+	put_unaligned_le32(1, m);
+	for (unsigned int i = 1; i <= 3; i++)
+		put_unaligned_le32(0x3f800000, m + 16 * i);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->peer_matrix_reads, 0U);
+	v27_trc_present(test, w, true, 0);
+	v27_trc_complete(w, 1, 1, true);
+	v27_trc_present(test, w, true, 0);
+	v27_trc_present(test, w, false, 0);
+	v27_trc_complete(w, 2, 2, true);
+	KUNIT_EXPECT_EQ(test, w->peer_matrix_reads, 2U);
+
+	/* An offset or a new record version invalidates a cached identity. */
+	m[60] = 1;
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, false, -EBUSY);
+	m[60] = 0;
+	m[0] = 2;
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->peer_matrix_reads, 6U);
+	KUNIT_EXPECT_EQ(test, w->starts, 2U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 3U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+}
+
+static void v27_trc_gain_test(struct kunit *test)
+{
+	static const u32 white[] = { 100, 124, 400, 600 };
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+	struct dcp_swap_v27 *s = &wire->swap;
+
+	dcp->panel.edr_ceiling = 16000;
+	dcp->panel.peak_nits = 1600;
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, v27_edr_test_noop_tick);
+	for (int i = 0; i < ARRAY_SIZE(white) * 2; i++) {
+		u32 nits = white[i / 2];
+		u32 hm = 1600000U / nits;
+
+		req->surf[0].base.format = i & 1 ? DCP_FORMAT_L10R : DCP_FORMAT_AhGR;
+		v27_trc_present(test, w, true, 0);
+		dcp->edr_hm = hm;
+		dcp->edr_sdr = nits * DCP_BL_NIT;
+		iomfb_serialize_present_v27(wire, req);
+		dcp_edr_prepare_v27(dcp, s, true, dcp->edr_sdr);
+		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+		KUNIT_ASSERT_TRUE(test, iomfb_v27_scale_pq(dcp, wire));
+		KUNIT_EXPECT_EQ(test, s->edr_scale, dcp_binary64_ratio(1, 1));
+		KUNIT_EXPECT_EQ(test, s->edr_headroom, dcp_binary64_ratio(hm, 1000));
+		KUNIT_EXPECT_EQ(test, wire->surf[0].base.unk_num, hm);
+		KUNIT_EXPECT_EQ(test, wire->surf[0].base.unk_denom, 1000U);
+		/* No power-law scaling of the encoded PQ samples. */
+		KUNIT_EXPECT_PTR_EQ(test, memchr_inv((u8 *)s + 0x544, 0, 9 * SWAP_SURFACES), NULL);
+		v27_trc_complete(w, i + 1, i + 1, true);
+	}
+	KUNIT_EXPECT_EQ(test, w->peer_reads, 12U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->slot + 8), 7U);
+}
+
+static void v27_trc_inherited_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	put_unaligned_le32(1, w->slot);
+	put_unaligned_le32(7, w->slot + 8);
+	v27_trc_present(test, w, true, -EBUSY);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	dcp_panel_curve_reset(&w->dcp);
+	memset(w->slot, 0, sizeof(w->slot));
+	v27_trc_present(test, w, true, 0);
+	w->slot[0x10] = 1;
+	v27_trc_present(test, w, false, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 1U);
+	/* Even an exact match after a firmware restart is foreign. */
+	w->slot[0x10] = 0;
+	dcp_panel_curve_restart(&w->dcp);
+	v27_trc_present(test, w, false, 0);
+	v27_trc_present(test, w, true, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 1U);
+}
+
+static void v27_trc_reset_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->reset_on_read = 1;
+	v27_trc_present(test, w, true, -ESTALE);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	v27_trc_present(test, w, true, 0);
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 4U);
+	memset(w->slot, 0, sizeof(w->slot));
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+	dcp_panel_curve_reset(&w->dcp);
+	memset(w->slot, 0, sizeof(w->slot));
+	v27_trc_present(test, w, false, 0);
+	/* The matrix slots survived. Re-establish the missing SDR curve. */
+	KUNIT_EXPECT_EQ(test, w->set_calls, 3U);
+	v27_expect_curve(test, w, 2, 0, 7, 4);
+}
+
+static void v27_trc_uncertain_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->refuse_call = 1;
+	v27_trc_present(test, w, true, -EREMOTEIO);
+	v27_trc_present(test, w, false, 0);
+	v27_expect_curve(test, w, 1, 0, 7, 4);
+	w->corrupt_read = w->get_calls + 2;
+	v27_trc_present(test, w, true, -EIO);
+	v27_trc_present(test, w, false, 0);
+	v27_expect_curve(test, w, 3, 0, 7, 4);
+	v27_trc_present(test, w, true, 0);
+	w->refuse_call = w->set_calls + 1;
+	v27_trc_present(test, w, false, -EREMOTEIO);
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 7U);
+	v27_expect_curve(test, w, 6, 0, 7, 4);
+	KUNIT_EXPECT_EQ(test, w->cancels, 3U);
+}
+
+static void v27_trc_matrix_pair_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	u8 dest[64];
+
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->matrix_reads, 0U);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->matrix_reads, 4U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[0] + 16), 0x3f230fafU);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[1] + 16), 0x401f9574U);
+	memcpy(dest, w->matrix[1], sizeof(dest));
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->matrix_reads, 4U);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 3U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[0] + 16), 0x3ed324e3U);
+	v27_trc_tagged(test, w, false, DCP_COLORSPACE_P3_D65, 0);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 4U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[0] + 16), 0x3ef91fd4U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+	KUNIT_EXPECT_MEMEQ(test, dest, w->matrix[1], sizeof(dest));
+	v27_trc_tagged(test, w, false, DCP_COLORSPACE_UNSPECIFIED, -EOPNOTSUPP);
+	v27_trc_tagged(test, w, true, DCP_COLORSPACE_P3_D65, -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 4U);
+}
+
+static void v27_trc_matrix_foreign_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->matrix[1][0] = 1;
+	v27_trc_present(test, w, true, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 0U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	w->matrix[1][0] = 0;
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, 0);
+	w->matrix[1][32] ^= 1;
+	v27_trc_present(test, w, false, -EBUSY);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 1U);
+}
+
+static void v27_trc_matrix_recovery_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->refuse_matrix = 2;
+	v27_trc_present(test, w, true, -EREMOTEIO);
+	w->dcp.swap.h17p.surf_null[0] = true;
+	v27_trc_present(test, w, false, -EAGAIN);
+	w->dcp.swap.h17p.surf_null[0] = false;
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 2U);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 4U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[0] + 16), 0x3ed324e3U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[1] + 16), 0x401f9574U);
+	v27_expect_curve(test, w, 0, 0, 7, 4);
+	w->corrupt_matrix = w->matrix_reads + 3;
+	v27_trc_present(test, w, true, -EIO);
+	/* Both writes precede verification. Neither may release the frame. */
+	v27_expect_curve(test, w, 1, 0, 7, 7);
+	KUNIT_EXPECT_EQ(test, w->handed_off, 0U);
+	v27_trc_present(test, w, false, 0);
+	v27_expect_curve(test, w, 2, 0, 7, 4);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 7U);
+	w->reset_matrix = w->matrix_reads + 3;
+	v27_trc_present(test, w, true, -ESTALE);
+	KUNIT_EXPECT_EQ(test, w->handed_off, 0U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 3U);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 10U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 5U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->slot + 8), 7U);
+}
+
+static void v27_trc_partial_swap_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct dcp_swap_submit_req_h17p *req = &w->dcp.swap.h17p;
+
+	v27_trc_present(test, w, true, 0);
+	req->swap.swap_enabled = BIT(1);
+	v27_trc_present(test, w, true, -EAGAIN);
+	req->swap.swap_enabled = BIT(0);
+	v27_trc_complete(w, 5, 4, true);
+	req->surf_null[0] = true;
+	v27_trc_present(test, w, true, -EAGAIN);
+	req->surf_null[0] = false;
+	v27_trc_complete(w, 5, 5, false);
+	req->surf_null[0] = true;
+	v27_trc_present(test, w, true, -EAGAIN);
+	req->surf_null[0] = false;
+	v27_trc_present(test, w, true, 0);
+	v27_trc_complete(w, 6, 6, true);
+	req->surf_null[0] = true;
+	v27_trc_present(test, w, true, 0);
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, -EAGAIN);
+	/* The dropped transition must be resent on the next full frame. */
+	KUNIT_EXPECT_EQ(test, w->starts, 2U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 4U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+}
+
+static void v27_trc_reservation_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->refuse_start = true;
+	v27_trc_present(test, w, true, -EREMOTEIO);
+	w->refuse_start = false;
+	w->zero_id = true;
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 0U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 0U);
+	w->zero_id = false;
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->starts, 3U);
+	KUNIT_EXPECT_EQ(test, w->handed_off, 0x80000003U);
+	KUNIT_EXPECT_EQ(test, w->last_write, w->handed_off);
+	KUNIT_EXPECT_EQ(test, w->first_verify, 3U);
+	v27_trc_complete(w, w->handed_off, w->handed_off, true);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->starts, 3U);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->handed_off, 0x80000004U);
+	KUNIT_EXPECT_EQ(test, w->last_write, w->handed_off);
+	KUNIT_EXPECT_EQ(test, w->first_verify, 2U);
+	v27_expect_curve(test, w, 1, 0, 7, 4);
+}
+
+static void v27_trc_restore_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	u8 pq[64];
+
+	v27_trc_present(test, w, false, 0);
+	v27_trc_complete(w, 1, 1, true);
+	w->refuse_matrix = 2;
+	v27_trc_present(test, w, true, -EREMOTEIO);
+	/* A failed transition repairs the last shown space without a new frame. */
+	KUNIT_EXPECT_EQ(test, w->starts, 1U);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000001U);
+	KUNIT_EXPECT_EQ(test, w->last_write, w->cancelled);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[0] + 16), 0x3ed324e3U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[1] + 16), 0x401f9574U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->slot + 8), 4U);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->handed_off, 0x80000002U);
+	KUNIT_EXPECT_EQ(test, w->first_verify, 3U);
+	v27_trc_complete(w, w->handed_off, w->handed_off, true);
+	v27_trc_present(test, w, true, 0);
+	v27_trc_complete(w, w->handed_off, w->handed_off, true);
+	memcpy(pq, w->matrix[0], sizeof(pq));
+	w->corrupt_read = w->get_calls + 2;
+	v27_trc_present(test, w, false, -EIO);
+	KUNIT_EXPECT_EQ(test, w->handed_off, 0U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 2U);
+	KUNIT_EXPECT_EQ(test, w->cancelled, w->last_write);
+	KUNIT_EXPECT_MEMEQ(test, pq, w->matrix[0], sizeof(pq));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->slot + 8), 7U);
+}
+
+static void v27_trc_cancel_failed_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->refuse_matrix = 1;
+	w->refuse_cancel = true;
+	v27_trc_present(test, w, true, -EREMOTEIO);
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, false, -EIO);
+	v27_trc_present(test, w, true, -EIO);
+	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
+	KUNIT_EXPECT_EQ(test, w->starts, 1U);
+	KUNIT_EXPECT_EQ(test, w->cancelled, w->last_write);
+	dcp_panel_curve_restart(&w->dcp);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->starts, 2U);
+}
+
+static void v27_trc_wire_reject_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	/* Exercise the real submit and rejection handlers with no DRM event. */
+	w->tx.brightness_only = true;
+	w->submit_wire = true;
+	for (int i = 0; i < 4; i++) {
+		u32 format = i & 1 ? DCP_FORMAT_L10R : DCP_FORMAT_AhGR;
+		bool pq = i < 2;
+
+		dcp->swap.h17p.surf[0].base.format = format;
+		v27_trc_present(test, w, pq, 0);
+		KUNIT_EXPECT_EQ(test, w->starts, i + 1U);
+		KUNIT_EXPECT_EQ(test, w->first_verify, 3U);
+		KUNIT_EXPECT_EQ(test, w->submitted, w->handed_off);
+		KUNIT_EXPECT_EQ(test, w->submitted, w->last_write);
+		KUNIT_EXPECT_EQ(test, w->submitted_format, format);
+		KUNIT_EXPECT_EQ(test, w->submitted_xfer,
+				pq ? DCP_XFER_FUNC_PQ : DCP_XFER_FUNC_SRGB);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->slot + 8), pq ? 7U : 4U);
+		KUNIT_EXPECT_FALSE(test, dcp->present_state_h17p.pending);
+		KUNIT_EXPECT_EQ(test, w->cancels, 0U);
+	}
+}
+
+static void v27_trc_wire_accept_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	/* Same transport as the rejection test, plus an asynchronous completion. */
+	w->tx.brightness_only = true;
+	w->submit_wire = true;
+	w->accept_wire = true;
+	for (int i = 0; i < 4; i++) {
+		u32 format = i & 2 ? DCP_FORMAT_L10R : DCP_FORMAT_AhGR;
+		bool pq = !(i & 1);
+
+		dcp->swap.h17p.surf[0].base.format = format;
+		v27_trc_present(test, w, pq, 0);
+		KUNIT_EXPECT_EQ(test, w->submitted_format, format);
+		KUNIT_EXPECT_EQ(test, w->submitted_xfer,
+				pq ? DCP_XFER_FUNC_PQ : DCP_XFER_FUNC_SRGB);
+		KUNIT_EXPECT_EQ(test, w->submitted, w->last_write);
+		KUNIT_EXPECT_EQ(test, w->submitted, w->handed_off);
+		KUNIT_EXPECT_EQ(test, w->completed, 0x80000001U + i);
+		KUNIT_EXPECT_EQ(test, w->first_verify, i ? 2U : 3U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->slot + 8), pq ? 7U : 4U);
+		KUNIT_EXPECT_FALSE(test, dcp->present_state_h17p.pending);
+	}
+	w->drop = true;
+	v27_trc_present(test, w, true, 0);
+	/* Rollback has its own ID. The submitted ID can no longer be cancelled. */
+	KUNIT_EXPECT_EQ(test, w->submitted, 0x80000005U);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000006U);
+	KUNIT_EXPECT_EQ(test, w->last_write, w->cancelled);
+	KUNIT_EXPECT_EQ(test, w->first_verify, 2U);
+	w->drop = false;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->first_verify, 3U);
+	KUNIT_EXPECT_EQ(test, w->completed, w->last_write);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->writes, 0U);
+	KUNIT_EXPECT_EQ(test, w->completed, 0x80000008U);
+	KUNIT_EXPECT_EQ(test, w->starts, 8U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
+}
+
+static void v27_trc_local_abort_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->tx.brightness_only = true;
+	w->submit_wire = true;
+	w->dcp.brightness.maximum = 0;
+	v27_trc_present(test, w, true, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, w->starts, 0U);
+	v27_trc_present(test, w, true, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+	/* Readiness alone must let the next complete primary proceed. */
+	w->dcp.brightness.maximum = 600;
+	w->lose_backlight = true;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->submitted, 0U);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000001U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
+	KUNIT_EXPECT_FALSE(test, w->dcp.present_state_h17p.pending);
+	w->lose_backlight = false;
+	w->dcp.brightness.maximum = 600;
+	dcp_panel_curve_reset(&w->dcp);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->submitted, 0x80000002U);
+	KUNIT_EXPECT_EQ(test, w->first_verify, 3U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
+}
+
+static void v27_trc_dropped_handoff_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	u8 matrix[2][64], curve[sizeof(w->slot)];
+
+	w->tx.brightness_only = true;
+	w->submit_wire = true;
+	for (int i = 0; i < 2; i++) {
+		bool pq = !i;
+
+		w->accept_wire = true;
+		w->drop = false;
+		v27_trc_present(test, w, pq, 0);
+		memcpy(matrix, w->matrix, sizeof(matrix));
+		memcpy(curve, w->slot, sizeof(curve));
+
+		/* Rejection and accepted-but-dropped both leave the old pixels. */
+		w->accept_wire = i;
+		w->drop = i;
+		v27_trc_present(test, w, !pq, 0);
+		KUNIT_EXPECT_MEMEQ(test, w->matrix, matrix, sizeof(matrix));
+		KUNIT_EXPECT_MEMEQ(test, w->slot, curve, sizeof(curve));
+		KUNIT_EXPECT_EQ(test, w->reservation, 0U);
+		KUNIT_EXPECT_FALSE(test, w->dcp.present_state_h17p.pending);
+	}
+}
+
+static void v27_trc_first_timeout_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->fail_first = true;
+	v27_trc_present(test, w, true, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 0U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	/* The untouched SDR path needs no reads or writes. */
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->matrix_reads, 2U);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+}
+
+static void v27_trc_block_timeout_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	v27_trc_present(test, w, false, 0);
+	v27_trc_complete(w, 1, 1, true);
+	/* Matrix zero reached the controller. Matrix one never left the host. */
+	w->fail_second = true;
+	v27_trc_present(test, w, true, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000001U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[0] + 16), 0x3ed324e3U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->slot + 8), 4U);
+	v27_trc_present(test, w, false, 0);
+	v27_trc_complete(w, w->handed_off, w->handed_off, true);
+	/* All writes landed, but the first verification could not be posted. */
+	w->fail_verify = true;
+	v27_trc_present(test, w, true, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000003U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->matrix[0] + 16), 0x3ed324e3U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->slot + 8), 4U);
+	KUNIT_EXPECT_EQ(test, w->dcp.ch_cmd.depth, 0);
+}
+
+static void v27_trc_submit_timeout_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->tx.brightness_only = true;
+	v27_trc_present(test, w, false, 0);
+	v27_trc_complete(w, 1, 1, true);
+	w->submit_wire = true;
+	w->fail_submit = true;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_ASSERT_EQ(test, w->dcp.ch_cmd.depth, 0);
+	KUNIT_EXPECT_FALSE(test, w->dcp.present_state_h17p.pending);
+	KUNIT_EXPECT_EQ(test, w->submitted, 0U);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000001U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(w->slot + 8), 4U);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, w->submitted, 0x80000002U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
+}
+
+static void v27_trc_plain_timeout_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->tx.brightness_only = true;
+	w->submit_wire = true;
+	w->fail_start = true;
+	v27_trc_present(test, w, false, 0);
+	KUNIT_ASSERT_EQ(test, w->dcp.ch_cmd.depth, 0);
+	KUNIT_EXPECT_EQ(test, w->cancels, 0U);
+	w->fail_submit = true;
+	v27_trc_present(test, w, false, 0);
+	KUNIT_ASSERT_EQ(test, w->dcp.ch_cmd.depth, 0);
+	KUNIT_EXPECT_FALSE(test, w->dcp.present_state_h17p.pending);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000001U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_EQ(test, w->matrix_writes, 0U);
+}
+
+static void v27_trc_late_start_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+
+	w->tx.brightness_only = true;
+	w->submit_wire = true;
+	w->accept_wire = true;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_ASSERT_EQ(test, w->completed, 0x80000001U);
+	/* A cache hit still needs a valid link when SwapStart returns. */
+	w->reset_on_start = true;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->submitted, 0x80000001U);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000002U);
+	w->reset_on_start = false;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->completed, 0x80000003U);
+	w->disconnect_on_start = true;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->submitted, 0x80000003U);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000004U);
+	w->disconnect_on_start = false;
+	w->dcp.connector->connected = true;
+	w->restart_on_start = true;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_EQ(test, w->submitted, 0x80000003U);
+	/* A different session can reuse that ID. Do not cancel it there. */
+	KUNIT_EXPECT_EQ(test, w->cancels, 2U);
+}
+
+static void v27_trc_clear_primary_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct dcp_swap_submit_req_h17p *req = &w->dcp.swap.h17p;
+
+	v27_trc_present(test, w, true, 0);
+	v27_trc_complete(w, 1, 1, true);
+	req->surf_null[0] = 1;
+	req->swap.swap_enabled = BIT(0);
+	v27_trc_complete(w, 2, 2, true);
+	req->surf_null[0] = 0;
+	/* No primary remains to restore if the next colour change fails. */
+	w->fail_second = true;
+	v27_trc_present(test, w, false, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, w->writes, 1U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
+}
+
+static void v27_trc_lit_panel(struct v27_panel_curve_wire *w)
+{
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->tx.brightness_only = true;
+	w->submit_wire = true;
+	w->accept_wire = true;
+	dcp->backlight.state.ready = true;
+	dcp->backlight.state.actual_q16 = 200 * DCP_BL_NIT;
+	dcp->backlight.state.level_q16 = 200 * DCP_BL_NIT;
+	dcp->backlight.state.target = 200;
+	dcp->edr_sdr = 200 * DCP_BL_NIT;
+	dcp->edr_sent = true;
+}
+
+/* Leaving PQ changes the transfer immediately, but the gain falls over many swaps. */
+static void v27_trc_sdr_fade_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+	struct dcp_surface *p = &wire->surf[0].base;
+	struct dcp_swap_v27 *s = &wire->swap;
+
+	v27_trc_lit_panel(w);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, v27_edr_test_noop_tick);
+	for (int i = 0; i < 2; i++) {
+		u32 space = i ? DCP_COLORSPACE_P3_D65 : DCP_COLORSPACE_BT709;
+		u32 start = dcp->panel.edr_ceiling;
+		u32 next;
+
+		dcp->swap.h17p.surf[0].base.format = i ? DCP_FORMAT_L10R : DCP_FORMAT_AhGR;
+		dcp->edr_hm = start;
+		dcp->output_edr = true;
+		v27_trc_present(test, w, true, 0);
+		KUNIT_ASSERT_EQ(test, p->unk_num, start);
+
+		dcp->output_edr = false;
+		w->drop = true;
+		v27_trc_tagged(test, w, false, space, 0);
+		KUNIT_EXPECT_EQ(test, dcp->edr_hm, start);
+		w->drop = false;
+		v27_trc_tagged(test, w, false, space, 0);
+		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+		next = dcp->edr_hm;
+		KUNIT_EXPECT_GT(test, next, DCP_EDR_UNITY);
+		KUNIT_EXPECT_LT(test, next, start);
+		KUNIT_EXPECT_EQ(test, p->xfer_func, DCP_XFER_FUNC_SRGB);
+		KUNIT_EXPECT_EQ(test, p->unk_num, next);
+		KUNIT_EXPECT_EQ(test, p->unk_denom, DCP_EDR_UNITY);
+		KUNIT_EXPECT_EQ(test, s->edr_scale, dcp_binary64_ratio(1, 1));
+		KUNIT_EXPECT_EQ(test, s->edr_headroom, dcp_binary64_ratio(next, DCP_EDR_UNITY));
+		KUNIT_EXPECT_EQ(test, dcp->swap.h17p.surf[0].base.unk_num, 0U);
+	}
+}
+
+static void v27_trc_retained_sdr_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct iomfb_scanout_h17p *shown;
+	struct dcp_surface *p;
+
+	shown = kunit_kzalloc(test, sizeof(*shown), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown);
+	shown->fb[0] = kunit_kzalloc(test, sizeof(*shown->fb[0]), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
+	p = &shown->request.surf[0].base;
+	p->format = DCP_FORMAT_AhGR;
+	p->xfer_func = DCP_XFER_FUNC_SRGB;
+	p->colorspace = DCP_COLORSPACE_BT709;
+	dcp->output_edr = false;
+	dcp->edr_hm = 2000;
+	guard(mutex)(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = shown;
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_retains_gain(dcp, BIT(1)));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_retains_gain(dcp, BIT(0)));
+	dcp->edr_hm = 0;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_retains_gain(dcp, BIT(1)));
+	dcp->iomfb.scanout = NULL;
+}
+
+static void v27_trc_replay_space_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	v27_trc_lit_panel(w);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, v27_edr_test_noop_tick);
+	for (int i = 0; i < 2; i++) {
+		bool pq = i;
+		u32 gain = pq ? dcp->panel.edr_ceiling : 0;
+
+		dcp->output_edr = pq;
+		dcp->edr_hm = gain;
+		dcp->edr_sent = pq;
+		v27_trc_present(test, w, pq, 0);
+
+		/* The connector changed, but the new primary was rejected. */
+		dcp->output_edr = !pq;
+		w->accept_wire = false;
+		v27_trc_present(test, w, !pq, 0);
+		w->accept_wire = true;
+		v27_trc_present(test, w, pq, 0);
+		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+		KUNIT_EXPECT_EQ(test, dcp->edr_hm, gain);
+		KUNIT_EXPECT_EQ(test, dcp->edr_sent, pq);
+		KUNIT_EXPECT_EQ(test, dcp->output_edr, !pq);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
+	}
+}
+
+static void v27_trc_retained_pq_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct iomfb_scanout_h17p *shown;
+
+	v27_trc_lit_panel(w);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, v27_edr_test_noop_tick);
+	/* The first lit PQ frame carries unity. Reject the switch back to SDR. */
+	dcp->edr_restart = true;
+	v27_trc_present(test, w, true, 0);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	KUNIT_ASSERT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY);
+	shown = kunit_kzalloc(test, sizeof(*shown), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown);
+	shown->fb[0] = kunit_kzalloc(test, sizeof(*shown->fb[0]), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
+	shown->request = *req;
+	dcp->iomfb.scanout = shown;
+	dcp->output_edr = false;
+	w->accept_wire = false;
+	v27_trc_present(test, w, false, 0);
+
+	/* A cursor cannot refresh the retained primary's reciprocal scale. */
+	dcp->edr_step = 0;
+	req->swap.swap_enabled = BIT(1);
+	req->surf_null[0] = 1;
+	req->surf_null[1] = 0;
+	req->surf[1].base.format = DCP_FORMAT_BGRA;
+	w->accept_wire = true;
+	w->cursor_only = true;
+	v27_trc_present(test, w, false, 0);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	KUNIT_EXPECT_EQ(test, w->completed, w->submitted);
+	KUNIT_EXPECT_EQ(test, dcp->present_v27.swap.brightness_update, 0);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY);
+
+	/* A replay with the PQ primary can advance both together. */
+	w->cursor_only = false;
+	*req = shown->request;
+	v27_trc_present(test, w, true, 0);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	KUNIT_EXPECT_GT(test, dcp->edr_hm, DCP_EDR_UNITY);
+	KUNIT_EXPECT_EQ(test, dcp->present_v27.surf[0].base.unk_num, dcp->edr_hm);
+	dcp->iomfb.scanout = NULL;
+}
+
+static void v27_trc_dropped_tick_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct iomfb_scanout_h17p *shown;
+
+	v27_trc_lit_panel(w);
+	dcp->edr_hm = 7999;
+	dcp->panel.edr_ceiling = 7999;
+	v27_trc_present(test, w, true, 0);
+	shown = kunit_kzalloc(test, sizeof(*shown), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown);
+	shown->fb[0] = kunit_kzalloc(test, sizeof(*shown->fb[0]), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
+	shown->request = dcp->swap.h17p;
+
+	dcp->iomfb.scanout = shown;
+	dcp->panel.edr_ceiling = 8000;
+	init_completion(&w->replayed);
+	for (int i = 0; i < 2; i++) {
+		u32 gain = dcp->edr_hm;
+
+		w->drop_id = w->completed + 1;
+		if (!i) {
+			/* Lose the last step of an existing ramp. */
+			WRITE_ONCE(dcp->edr_ramping, true);
+			mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick, 0);
+		} else {
+			/* Lose the first gain change on a settled display. */
+			dcp->backlight.state.target = 400;
+			dcp_bl_jump(&dcp->backlight.state);
+			v27_trc_present(test, w, true, 0);
+		}
+		/* No further present or brightness request comes from the test. */
+		KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&w->replayed, HZ), 0UL);
+		guard(mutex)(&dcp->iomfb.lock);
+		KUNIT_EXPECT_EQ(test, w->completed, w->drop_id + 1);
+		KUNIT_EXPECT_EQ(test, w->hm_at_submit, gain);
+		KUNIT_EXPECT_EQ(test, dcp->edr_hm, i ? 4000U : 8000U);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
+		KUNIT_EXPECT_FALSE(test, w->bad_request);
+	}
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	guard(mutex)(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = NULL;
+}
+
+static void v27_trc_displayed_gain_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+
+	v27_trc_lit_panel(w);
+	dcp->edr_hm = 1999;
+	dcp->panel.edr_ceiling = 2000;
+	dcp->swap.h17p.surf[0].base.format = DCP_FORMAT_AhGR;
+	for (int i = 0; i < 2; i++) {
+		w->drop = !i;
+		v27_trc_present(test, w, true, 0);
+		/* Serialize the new gain, publish it only on display. */
+		KUNIT_EXPECT_EQ(test, w->hm_at_submit, 1999U);
+		KUNIT_EXPECT_EQ(test, wire->surf[0].base.unk_num, 2000U);
+		KUNIT_EXPECT_EQ(test, wire->surf[0].base.unk_denom, DCP_EDR_UNITY);
+		KUNIT_EXPECT_EQ(test, wire->swap.edr_scale, dcp_binary64_ratio(1, 1));
+		KUNIT_EXPECT_EQ(test, dcp->edr_hm, i ? 2000U : 1999U);
+	}
+	w->poweroff_on_submit = true;
+	dcp->output_edr = false;
+	dcp->edr_hm = DCP_EDR_UNITY + 1;
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_bl_off);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY + 1);
+}
+
+/* The old frame completes after the panel has already lit up again. */
+static void v27_trc_power_cycle_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	v27_trc_lit_panel(w);
+	dcp->edr_hm = 1999;
+	dcp->panel.edr_ceiling = 2000;
+	w->poweroff_on_submit = true;
+	w->relight_on_submit = true;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_bl_off);
+	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 1999U);
+
+	/* Start the new ramp from unity, regardless of the stale completion. */
+	w->poweroff_on_submit = false;
+	w->relight_on_submit = false;
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY);
+}
+
+static void v27_trc_unity_retry_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_swap_v27 *s = &dcp->present_v27.swap;
+
+	v27_trc_lit_panel(w);
+	dcp->panel.edr_ceiling = DCP_EDR_UNITY + 1;
+	dcp->edr_hm = DCP_EDR_UNITY + 1;
+	v27_trc_present(test, w, true, 0);
+	dcp->output_edr = false;
+
+	/* The final unity step is due until an SDR frame is actually shown. */
+	for (int i = 0; i < 4; i++) {
+		w->fail_submit = i == 0;
+		w->accept_wire = i != 1;
+		w->drop = i == 2;
+		v27_trc_present(test, w, false, 0);
+		KUNIT_EXPECT_EQ(test, s->brightness_update, 1);
+		KUNIT_EXPECT_EQ(test, s->bl_flags[4], 1);
+		KUNIT_EXPECT_EQ(test, s->edr_headroom, dcp_binary64_ratio(1, 1));
+		if (i < 3) {
+			KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY + 1);
+			KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
+			KUNIT_EXPECT_EQ(test, dcp->edr_step, 0);
+		}
+		if (!i)
+			dcp_panel_curve_reset(dcp);
+	}
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->edr_sent);
+	KUNIT_EXPECT_EQ(test, w->completed, 0x80000005U);
+	v27_trc_present(test, w, false, 0);
+	KUNIT_EXPECT_EQ(test, s->brightness_update, 0);
+}
+
+static void v27_trc_scope_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	v27_surface_fixture(dcp, &dcp->swap.h17p);
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, false), 0);
+	KUNIT_EXPECT_NULL(test, dcp->panel_trc);
+	dcp->external = true;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), 0);
+	KUNIT_EXPECT_NULL(test, dcp->panel_trc);
+	dcp->external = false;
+	dcp->v27_a407 = true;
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), 0);
+	KUNIT_EXPECT_NULL(test, dcp->panel_trc);
+	dcp->v27_a407 = false;
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_EQ(test, dcp_panel_trc_init(dcp, true), 0);
+	KUNIT_EXPECT_NULL(test, dcp->panel_trc);
 }
 
 static void v27_panel_edr_reference_test(struct kunit *test)
@@ -4084,8 +5638,47 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_surface_formats_test),
 	KUNIT_CASE(v27_fp16_headroom_test),
 	KUNIT_CASE(v27_linear_fp16_scope_test),
+	KUNIT_CASE(v27_trc_round_trip_test),
+	KUNIT_CASE(v27_trc_probe_test),
+	KUNIT_CASE(v27_trc_probe_timeout_test),
+	KUNIT_CASE(v27_trc_contrast_test),
+	KUNIT_CASE(v27_trc_busy_notify_test),
+	KUNIT_CASE(v27_trc_peer_test),
+	KUNIT_CASE(v27_trc_peer_matrix_test),
+	KUNIT_CASE(v27_trc_peer_identity_test),
+	KUNIT_CASE(v27_trc_gain_test),
+	KUNIT_CASE(v27_trc_inherited_test),
+	KUNIT_CASE(v27_trc_reset_test),
+	KUNIT_CASE(v27_trc_uncertain_test),
+	KUNIT_CASE(v27_trc_reservation_test),
+	KUNIT_CASE(v27_trc_restore_test),
+	KUNIT_CASE(v27_trc_cancel_failed_test),
+	KUNIT_CASE(v27_trc_wire_reject_test),
+	KUNIT_CASE(v27_trc_wire_accept_test),
+	KUNIT_CASE(v27_trc_dropped_handoff_test),
+	KUNIT_CASE(v27_trc_replay_space_test),
+	KUNIT_CASE(v27_trc_retained_pq_test),
+	KUNIT_CASE(v27_trc_local_abort_test),
+	KUNIT_CASE(v27_trc_first_timeout_test),
+	KUNIT_CASE(v27_trc_block_timeout_test),
+	KUNIT_CASE(v27_trc_submit_timeout_test),
+	KUNIT_CASE(v27_trc_plain_timeout_test),
+	KUNIT_CASE(v27_trc_late_start_test),
+	KUNIT_CASE(v27_trc_clear_primary_test),
+	KUNIT_CASE(v27_trc_displayed_gain_test),
+	KUNIT_CASE(v27_trc_dropped_tick_test),
+	KUNIT_CASE(v27_trc_sdr_fade_test),
+	KUNIT_CASE(v27_trc_retained_sdr_test),
+	KUNIT_CASE(v27_trc_power_cycle_test),
+	KUNIT_CASE(v27_trc_unity_retry_test),
+	KUNIT_CASE(v27_trc_scope_test),
+	KUNIT_CASE(v27_trc_matrix_pair_test),
+	KUNIT_CASE(v27_trc_matrix_foreign_test),
+	KUNIT_CASE(v27_trc_matrix_recovery_test),
+	KUNIT_CASE(v27_trc_partial_swap_test),
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
+	KUNIT_CASE(v27_panel_curve_read_error_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
 	KUNIT_CASE(v27_pq_curves_set_clear_test),
 	KUNIT_CASE(v27_pq_curves_refused_test),

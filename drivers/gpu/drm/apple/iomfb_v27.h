@@ -5,6 +5,8 @@
 #ifndef APPLE_IOMFB_V27_H
 #define APPLE_IOMFB_V27_H
 
+#include <linux/ktime.h>
+
 #include "dcp-link.h"
 #include "iomfb_h17p.h"
 
@@ -133,9 +135,26 @@ static_assert(offsetof(struct dcp_swap_v27, bl_limit) == 0x376);
 static_assert(offsetof(struct dcp_swap_v27, edr_scale) == 0x37e);
 static_assert(offsetof(struct dcp_swap_v27, edr_headroom) == 0x3e6);
 
+/* A proposed EDR step. No timer or displayed state changes during planning. */
+struct iomfb_edr_plan_v27 {
+	ktime_t step;
+	u32 sdr;
+	u32 hm;
+	u32 delay_us;
+	bool sent;
+	bool restart;
+	bool bl_off;
+	bool wind_down;
+	bool update;
+};
+
+void iomfb_v27_commit_edr(struct apple_dcp *dcp, const struct iomfb_edr_plan_v27 *plan);
+bool iomfb_v27_plan_panel(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *wire,
+			  bool edr, struct iomfb_edr_plan_v27 *plan);
+void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap, bool carries, u32 sdr);
 void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled);
 bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr);
-bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated);
+bool iomfb_v27_retains_gain(const struct apple_dcp *dcp, u32 updated);
 bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req);
 void iomfb_serialize_present_v27(struct dcp_swap_submit_req_v27 *wire,
 				const struct dcp_swap_submit_req_h17p *request);

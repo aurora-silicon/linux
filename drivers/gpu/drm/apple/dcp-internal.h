@@ -1481,6 +1481,13 @@ struct apple_dcp {
 	 * power off and sleep clear it.
 	 */
 	bool panel_curve_checked;
+	/* A failed read can be attempted on the next SDR to EDR transition. */
+	bool panel_curve_unread;
+	atomic_t panel_curve_epoch;
+	atomic_t panel_curve_session;
+	struct dcp_panel_trc *panel_trc;
+	/* A foreign colour program prevented the fixed panel from accepting a primary. */
+	bool panel_input_blocked;
 	/*
 	 * dcp_set_pq_curves() wrote output curves that the next mode set has
 	 * to clear.  Kept over power off, sleep and firmware restarts:
@@ -2266,6 +2273,35 @@ struct apple_dcp {
 	struct dcp_hdcp *hdcp;
 };
 
+static inline void dcp_panel_curve_reset(struct apple_dcp *dcp)
+{
+	WRITE_ONCE(dcp->panel_curve_checked, false);
+	atomic_inc(&dcp->panel_curve_epoch);
+}
+
+/* A successful modeset gives a blocked input program a new ownership check. */
+static inline void dcp_panel_input_modeset(struct apple_dcp *dcp)
+{
+	if (READ_ONCE(dcp->panel_input_blocked) && dcp->connector == dcp->fixed_connector)
+		dcp_panel_curve_reset(dcp);
+}
+
+/* A fresh firmware session has no host-owned layer curves. */
+static inline void dcp_panel_curve_restart(struct apple_dcp *dcp)
+{
+	atomic_inc(&dcp->panel_curve_session);
+	dcp_panel_curve_reset(dcp);
+}
+
+int dcp_panel_trc_init(struct apple_dcp *dcp, bool edr);
+typedef void (*dcp_panel_ready_t)(struct apple_dcp *dcp, int error, u32 swap_id);
+void dcp_panel_trc_chain(struct apple_dcp *dcp, dcp_panel_ready_t done);
+bool dcp_panel_trc_can_submit(struct apple_dcp *dcp);
+void dcp_panel_trc_plan(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *wire);
+void dcp_panel_trc_unsubmitted(struct apple_dcp *dcp, u32 id);
+void dcp_panel_trc_send_swap(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *frame,
+			     dcp_callback_t cb, void *cookie);
+
 /* A DCP driven through the firmware's iBoot interface alone. */
 static inline bool dcp_is_iboot(const struct apple_dcp *dcp)
 {
@@ -2517,9 +2553,7 @@ struct dcp_s2r_test_ops {
 #endif
 
 #if IS_ENABLED(CONFIG_KUNIT)
-struct dcp_swap_v27;
-void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
-			 bool carries, u32 sdr);
+void dcp_panel_trc_ready(struct apple_dcp *dcp, int error, u32 swap_id);
 void dcp_work_register_backlight(struct work_struct *work);
 void dcp_comp_unbind(struct device *dev, struct device *main, void *data);
 void dcp_platform_shutdown(struct platform_device *pdev);
@@ -2535,6 +2569,8 @@ int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
 void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 			enum dcp_firmware_version fw_compat);
 int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
+void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
+		  struct drm_atomic_commit *commit);
 bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 			    const unsigned long *iomfb_surfaces,
 			    unsigned long top_surf);
