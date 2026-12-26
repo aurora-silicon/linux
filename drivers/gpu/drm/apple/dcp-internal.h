@@ -2205,6 +2205,7 @@ struct apple_dcp {
 	bool hdmi_edge_seen;
 	struct delayed_work hdmi_settle_wq;
 	struct delayed_work hdmi_recheck_wq;
+	struct work_struct hdmi_reclaim_wq;
 	/* The DP-to-HDMI converter is powered down while no display is attached. */
 	struct mutex hdmi_converter_lock;
 	struct delayed_work hdmi_converter_off_wq;

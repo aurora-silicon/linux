@@ -637,10 +637,12 @@ static const struct dcp_fabric_resume_sample_ops dcp_resume_sample_ops = {
 
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp)
 {
-	if (!dcp_hdmi_settle_enabled(dcp))
-		return;
 	guard(mutex)(&dcp_typec_fabric_lock);
-	dcp_fabric_run_resume_sample(true, &dcp_resume_sample_ops, dcp);
+	if (dcp_hdmi_settle_enabled(dcp))
+		dcp_fabric_run_resume_sample(true, &dcp_resume_sample_ops, dcp);
+	if (dcp->active_typec_route && dcp_typec_follows_crtc(dcp) &&
+	    dcp->hdmi_hpd && gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)
+		queue_work(system_freezable_wq, &dcp->hdmi_reclaim_wq);
 }
 
 /*
@@ -801,11 +803,6 @@ static bool dcp_hdmi_keep_order(void *ctx)
 	return dcp_typec_keep_order();
 }
 
-static bool dcp_hdmi_dual_stream(void *ctx)
-{
-	return dcp_typec_ordered_dual_stream();
-}
-
 static int dcp_hdmi_read_hpd(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
@@ -921,10 +918,11 @@ bool dcp_hdmi_connect_fixed(void *ctx)
  * gave the Type-C display, and finds the HDMI display there before the
  * Type-C display is back to be paired with the other CRTC.  In the other
  * order it would pair the returning display with the hybrid's CRTC again.
- * Without such a pipeline, or on dual-stream machines, the HDMI display
- * waits as before.
+ * Without such a pipeline, or while the pairing pass still keeps order, the
+ * HDMI display waits as before.
  */
-#define DCP_RECLAIM_HDMI_MS	3000
+#define DCP_RECLAIM_HDMI_MS		3000
+#define DCP_RECLAIM_HDMI_COLD_MS	6000
 
 struct dcp_hdmi_reclaim_context {
 	struct apple_dcp *from;
@@ -964,12 +962,18 @@ static void dcp_reclaim_connect_hdmi(void *data)
 	struct dcp_hdmi_reclaim_context *ctx = data;
 	struct apple_dcp *dcp = ctx->from;
 	struct apple_connector *hdmi = dcp->fixed_connector;
+	unsigned int wait_ms = DCP_RECLAIM_HDMI_MS;
 	unsigned long timeout;
 
+	if (dcp_hdmi_converter_managed(dcp)) {
+		guard(mutex)(&dcp->hdmi_converter_lock);
+		if (!dcp->hdmi_converter_on)
+			wait_ms = DCP_RECLAIM_HDMI_COLD_MS;
+	}
 	/* Park revoked the old attachment before this fixed output starts. */
 	WRITE_ONCE(dcp->typec_follow_retiring, false);
 	dcp_hdmi_connect_fixed(dcp);
-	timeout = jiffies + msecs_to_jiffies(DCP_RECLAIM_HDMI_MS);
+	timeout = jiffies + msecs_to_jiffies(wait_ms);
 	while (hdmi && !READ_ONCE(hdmi->connected) && time_before(jiffies, timeout))
 		msleep(20);
 }
@@ -1036,7 +1040,7 @@ static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp)
 again:
 	owner = dcp->active_typec_route;
 	target = NULL;
-	if (!owner || dcp_typec_ordered_dual_stream())
+	if (!owner || dcp_typec_keep_order())
 		return false;
 	port = owner->port;
 	/* A port in SAFE keeps its owner until the mux set phase completes. */
@@ -1102,6 +1106,17 @@ again:
 	return true;
 }
 
+void dcp_typec_hdmi_reclaim_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, hdmi_reclaim_wq);
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->active_typec_route || !dcp->hdmi_hpd ||
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0)
+		return;
+	dcp_typec_hdmi_reclaim(dcp);
+}
+
 /*
  * The bounded retry of a native external pipe, for its HDMI output: the
  * display is attached, but its link did not come up. Set the output up
@@ -1138,7 +1153,6 @@ void dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
 static const struct dcp_fabric_hdmi_ops dcp_hdmi_ops = {
 	.borrowed = dcp_hdmi_borrowed,
 	.keep_order = dcp_hdmi_keep_order,
-	.dual_stream = dcp_hdmi_dual_stream,
 	.read_hpd = dcp_hdmi_read_hpd,
 	.wait = dcp_hdmi_wait,
 	.rebalance = dcp_hdmi_rebalance,

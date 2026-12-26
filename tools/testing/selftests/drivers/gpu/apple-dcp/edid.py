@@ -1595,6 +1595,7 @@ struct apple_dcp {
     struct work_struct t8132_port_work;
     struct work_struct external_stop_work;
     struct work_struct tb_event_work;
+    struct work_struct hdmi_reclaim_wq;
     int relink;
     u32 tb_events;
     void *tb_event_route;

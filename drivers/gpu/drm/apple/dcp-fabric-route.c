@@ -590,18 +590,37 @@ dcp_typec_rebalance_locked(struct apple_dcp_typec_port *arriving, unsigned int d
 	return ctx.planned;
 }
 
+static void dcp_typec_kick_hdmi_reclaim(void)
+{
+	struct apple_dcp_typec_port *port;
+	struct apple_dcp_typec_route *route;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	list_for_each_entry(port, &dcp_typec_ports, link) {
+		route = port->owner;
+		if (!route || !dcp_typec_follows_crtc(route->dcp))
+			continue;
+		if (route->dcp->hdmi_hpd &&
+		    gpiod_get_value_cansleep(route->dcp->hdmi_hpd) > 0)
+			queue_work(system_freezable_wq, &route->dcp->hdmi_reclaim_wq);
+	}
+}
+
 /*
  * A route has let its pipeline go.  Until a compositor owns the display of a
  * dual-stream machine the plan places everything anew; otherwise the
- * pipeline goes to a port left waiting for one.  The caller has already
+ * pipeline goes to a port left waiting for one, or to a borrowed hybrid
+ * whose HDMI display waited for a free pipeline.  The caller has already
  * handed a hybrid back to a live HDMI display.
  */
 void dcp_typec_pipeline_freed(void)
 {
-	if (dcp_fabric_capacity_action(dcp_typec_keep_order()) == DCP_FABRIC_REBALANCE)
+	if (dcp_fabric_capacity_action(dcp_typec_keep_order()) == DCP_FABRIC_REBALANCE) {
 		dcp_typec_rebalance_locked(NULL, 0);
-	else
+	} else {
 		dcp_typec_route_waiting();
+		dcp_typec_kick_hdmi_reclaim();
+	}
 }
 
 /*
@@ -1597,8 +1616,17 @@ int dcp_follow_release(struct apple_dcp_typec_route *route)
 			dcp->tb_dpin_ctx = NULL;
 		}
 	}
-	scoped_guard(mutex, &dcp->hpd_mutex)
+	/*
+	 * dcp_dptx_park() set typec_crtc_off to ignore the synthetic unplug of
+	 * the departing Type-C link. Clear it before handing the pipeline back:
+	 * dcp_poweron() only clears it on Type-C outputs, so leaving it set on
+	 * a reclaimed hybrid would suppress dcp_hotplug() retrains for HDMI.
+	 */
+	scoped_guard(mutex, &dcp->hpd_mutex) {
 		WRITE_ONCE(dcp->typec_cable_connected, false);
+		WRITE_ONCE(dcp->typec_crtc_off, false);
+		WRITE_ONCE(dcp->typec_follow_start, false);
+	}
 	ret = dcp_typec_route_deactivate(route);
 	if (route->port->owner == route)
 		route->port->owner = NULL;
