@@ -1738,6 +1738,14 @@ impl ChipSpec {
         }
     }
 
+    /// Whether the submission tier supports compute-to-render TA-only barriers
+    /// (`DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS`): Classic 27.2 pipes expose `ta_event_id` and
+    /// `CL_R_TA_USER_STAMP_OFF` directly to firmware compute barriers.
+    #[inline]
+    pub(crate) const fn supports_compute_ta_barriers(&self) -> bool {
+        self.is_classic()
+    }
+
     /// Idle reclaim needs a drain check for every engine using the VM.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {

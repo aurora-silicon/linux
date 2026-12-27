@@ -100,7 +100,8 @@ impl Queue {
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits, cmd: &DecodedCmd,
         cmds: &[DecodedCmd], ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
         scs: crate::rt::classic::Seeds, classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
-        prior_render_bar: Option<(u64, u32, u32, bool)>, channel: usize, can_fw_wait: bool,
+        prior_render_bar: Option<(u64, u32, u32, bool)>,
+        prior_render_ta_bar: Option<(u64, u32, u32, bool)>, channel: usize, can_fw_wait: bool,
         prep_rgen: u64, is_g15_abi: bool, drained: bool, long: bool, classic_rt: bool,
         has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
     ) -> Result<ClassicComputeOutcome> {
@@ -114,7 +115,10 @@ impl Queue {
                 return Ok(ClassicComputeOutcome::Blocked(blocker));
             }
         }
-        let max_cross = 2usize.saturating_sub(usize::from(prior_render_bar.is_some()));
+        let local_bars =
+            usize::from(prior_render_bar.is_some()) + usize::from(prior_render_ta_bar.is_some());
+        let max_cross = (crate::fw::CLASSIC_MAX_COMP_RING_ENTRIES as usize)
+            .saturating_sub(1 + local_bars);
         if cross_pins.iter().filter(|s| s.is_some()).count() > max_cross {
             return Err(EAGAIN);
         }
@@ -181,7 +185,7 @@ impl Queue {
             classic: self.spec.classic,
             ray: cmd.compute_ray,
         };
-        // SAFETY: `cw_off + 0x3040 <= CL_WORK_TOTAL_BYTES`.
+        // SAFETY: `cw_off + 0x3100 <= CL_WORK_TOTAL_BYTES`.
         unsafe {
             let w_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cw_off), 0x1000);
             let s_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cs_off), 0x300);
@@ -194,21 +198,33 @@ impl Queue {
         self.vm.mark_binding_published();
         let c_head_before = pipe.head;
         let mut c_head = c_head_before;
-        if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
-            let hold = classic_fs_compute_hold(fs_had_initbm, self.fw.classic_initbm_in_flight());
-            // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
+        let initbm_live = self.fw.classic_initbm_in_flight();
+        let bar_plan = classic_compute_barrier_plan(
+            cb_off, prior_render_bar, prior_render_ta_bar, is_g15_abi, initbm_live,
+        );
+        if let Some(bar) = bar_plan.fs {
+            // SAFETY: `bar.off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
-                    cwork, cb_off, cached, CL_RING_OFF, &mut c_head,
-                    fs_user_stamp_va, fs_target, fs_ev, target_stamp, hold,
+                    cwork, bar.off, cached, CL_RING_OFF, &mut c_head,
+                    bar.stamp_va, bar.target, bar.event, target_stamp, bar.hold,
+                );
+            }
+        }
+        if let Some(bar) = bar_plan.ta {
+            // SAFETY: `bar.off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
+            unsafe {
+                push_classic_barrier(
+                    cwork, bar.off, cached, CL_RING_OFF, &mut c_head,
+                    bar.stamp_va, bar.target, bar.event, target_stamp, bar.hold,
                 );
             }
         }
         let mut cross_bar_count = 0usize;
         for slot in cross_pins.iter_mut() {
             let Some((pin, src, prod_fence)) = slot.take() else { continue; };
-            let bar_off = cb_off + (usize::from(prior_render_bar.is_some()) + cross_bar_count) * 0x40;
-            let hold = is_g15_abi || self.fw.classic_initbm_in_flight();
+            let bar_off = bar_plan.cross_base_off + cross_bar_count * 0x40;
+            let hold = is_g15_abi || initbm_live;
             // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
@@ -267,7 +283,8 @@ impl Queue {
             && !db.is_pending()
             && crate::fw::classic_ioctl_coalesce_eligible(
                 comp_in_flight_n, is_first, false, classic_rt,
-                prior_render_bar.is_some(), cross_bar_count != 0 || fw_waits.has_pending(),
+                prior_render_bar.is_some() || prior_render_ta_bar.is_some(),
+                cross_bar_count != 0 || fw_waits.has_pending(),
                 drained, self.fw.classic_waiter_count(),
             );
         if let Some(mut c_room) = room.take() {

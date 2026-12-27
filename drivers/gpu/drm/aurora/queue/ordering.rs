@@ -217,6 +217,79 @@ pub(crate) const fn classic_fs_compute_hold(producer_initbm: bool, initbm_live: 
     producer_initbm || initbm_live
 }
 
+/// Whether a compute command's TA-only barrier on a Classic render also holds until firmware is
+/// done with the render's job (`+0x3c`), rather than waiting on `ta_stamp` alone: always on G15
+/// ABI and whenever an InitBM is on the render waited for or in flight.
+pub(crate) const fn classic_ta_compute_hold(
+    is_g15_abi: bool,
+    producer_initbm: bool,
+    initbm_live: bool,
+) -> bool {
+    is_g15_abi || producer_initbm || initbm_live
+}
+
+/// The render ordinal a compute command needs an additional TA-only barrier on, beyond any
+/// fragment-stage barrier in `prior_render`: `Some(ta)` only when `prior_render_ta` names a
+/// render strictly newer than `render_target(cmd)`.
+pub(crate) fn classic_compute_ta_target(cmd: &DecodedCmd) -> Option<u64> {
+    let ta = ring::render_ta_target(cmd)?;
+    ring::render_target(cmd).is_none_or(|fs| ta > fs).then_some(ta)
+}
+
+/// One Classic compute barrier slot to emit into the work slot's barrier buffer (`cb_off`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClassicComputeBarrier {
+    pub(crate) off: usize,
+    pub(crate) stamp_va: u64,
+    pub(crate) target: u32,
+    pub(crate) event: u32,
+    pub(crate) hold: bool,
+}
+
+/// Planned local barriers (FS and/or TA) for a Classic compute submission, plus the starting
+/// offset for up to two cross-queue producer barriers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClassicComputeBarrierPlan {
+    pub(crate) fs: Option<ClassicComputeBarrier>,
+    pub(crate) ta: Option<ClassicComputeBarrier>,
+    pub(crate) cross_base_off: usize,
+}
+
+/// Plan a Classic compute submission's local FS and TA barriers and the starting offset for
+/// cross-queue barriers inside the work slot (`cb_off`).
+pub(crate) fn classic_compute_barrier_plan(
+    cb_off: usize,
+    prior_render_bar: Option<(u64, u32, u32, bool)>,
+    prior_render_ta_bar: Option<(u64, u32, u32, bool)>,
+    is_g15_abi: bool,
+    initbm_live: bool,
+) -> ClassicComputeBarrierPlan {
+    let mut next_off = cb_off;
+    let fs = prior_render_bar.map(|(stamp_va, target, event, had_initbm)| {
+        let bar = ClassicComputeBarrier {
+            off: next_off,
+            stamp_va,
+            target,
+            event,
+            hold: classic_fs_compute_hold(had_initbm, initbm_live),
+        };
+        next_off += 0x40;
+        bar
+    });
+    let ta = prior_render_ta_bar.map(|(stamp_va, target, event, had_initbm)| {
+        let bar = ClassicComputeBarrier {
+            off: next_off,
+            stamp_va,
+            target,
+            event,
+            hold: classic_ta_compute_hold(is_g15_abi, had_initbm, initbm_live),
+        };
+        next_off += 0x40;
+        bar
+    });
+    ClassicComputeBarrierPlan { fs, ta, cross_base_off: next_off }
+}
+
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.
 pub(crate) fn hal200_ta_through(
     log: &RenderLog, cmd: &DecodedCmd, pair: usize, retired: u64,
@@ -329,7 +402,7 @@ pub(super) fn renders_independent(cmds: &[DecodedCmd], i: usize, j: usize) -> bo
     let (ta_c, frag_c) = ring::render_compute_targets(b);
     if let Some(comp_t) = ta_c.max(frag_c) {
         let compute_dep = cmds[i + 1..j].iter().any(|c| {
-            c.cseq <= comp_t && ring::render_target(c).is_some_and(|t| t >= a.rseq)
+            c.cseq <= comp_t && ring::render_any_target(c).is_some_and(|t| t >= a.rseq)
         });
         if compute_dep { return false; }
     }

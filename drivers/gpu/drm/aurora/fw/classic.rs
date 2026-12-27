@@ -33,14 +33,15 @@ const _: () = assert!(CL_QINFO_OFF + 0x24c0 <= CL_PIPE_CACHED_BYTES);
 
 pub(crate) const CL_WORK_BASE_GVA: u64 = 0x70_0010_0000;
 
-pub(crate) const CL_WORK_SLOTS: usize = 64;
+pub(crate) const CL_WORK_SLOTS: usize = 48;
 
 pub(crate) const CL_WORK_SLOT_STRIDE: usize = 0x4000;
 
 pub(crate) const CL_WORK_TOTAL_BYTES: usize = CL_WORK_SLOTS * CL_WORK_SLOT_STRIDE;
 
-/// Maximum ring entries a single Classic compute submit can append (up to 2 barriers + 1 work).
-pub(crate) const CLASSIC_MAX_COMP_RING_ENTRIES: u32 = 3;
+/// Maximum ring entries a single Classic compute submit can append
+/// (1 FS + 1 TA + 2 cross_pins + 1 work).
+pub(crate) const CLASSIC_MAX_COMP_RING_ENTRIES: u32 = 5;
 
 /* Classic render pipe: uncached WC status page vs ASC-cached (0x443) work/notifier graph. */
 pub(crate) const CL_R_GRAPH_BYTES: usize = 0x4000;

@@ -1151,7 +1151,9 @@ impl Queue {
                     if compute_needs_ts_barrier(is_compute, cmd.compute.compute_flags) {
                         if g.pending_render_ts {
                             match ts_barrier(
-                                cmd.compute.prior_render != 0, &self.render_ts_writers_of(&g),
+                                cmd.compute.prior_render != 0
+                                    || cmd.compute.prior_render_ta != 0,
+                                &self.render_ts_writers_of(&g),
                             ) {
                                 TsBarrier::Clear => g.pending_render_ts = false,
                                 TsBarrier::Pass => {}
@@ -1196,14 +1198,19 @@ impl Queue {
                         let paired = !self.spec.is_m5_family() && !self.spec.is_classic()
                             && g.render_live.is_some();
                         let local_render = !self.spec.is_m5_family() && is_compute
-                            && ring::render_target(cmd).is_some();
+                            && ring::render_any_target(cmd).is_some();
                         let primary = if self.spec.is_classic() {
                             local_render
                         } else {
                             local_render && self.render_busy(&g, 0)
                         };
                         let sibling = local_render && paired && self.render_busy(&g, 1);
-                        let representable = if self.spec.is_m5_family() { true } else {
+                        let representable = if self.spec.is_m5_family() {
+                            true
+                        } else if self.spec.is_classic() {
+                            let foreign = fw_waits.live_foreign_count(g17p_own_qid);
+                            !is_compute || foreign <= 2
+                        } else {
                             let foreign = fw_waits.live_foreign_count(g17p_own_qid);
                             g17p_fw_wait_representable(foreign, primary || sibling)
                             && (!paired || !fw_waits.has_pending() || if is_compute {
@@ -1261,16 +1268,32 @@ impl Queue {
                     let mut wn_share = None;
                     let mut render_power = None;
                     let mut prior_render_bar = None;
+                    let mut prior_render_ta_bar = None;
                     let mut comp_pipe = None;
                     if self.spec.is_classic() {
+                        let mut fs_newest = false;
                         if let Some(target) = ring::render_target(cmd) {
                             prior_render_bar = match g.render_log.through(target, 0) {
                                 Through::Nothing => None,
                                 Through::At(m) => self.vm.classic_render_barrier_through(
                                     m.stamp as u32, m.classic_target(), m.initbm,
                                 ),
-                                Through::Newest => self.vm.classic_render_barrier_info(),
+                                Through::Newest => {
+                                    fs_newest = true;
+                                    self.vm.classic_render_barrier_info()
+                                }
                             };
+                        }
+                        if !fs_newest {
+                            if let Some(ta_target) = classic_compute_ta_target(cmd) {
+                                prior_render_ta_bar = match g.render_log.through(ta_target, 0) {
+                                    Through::Nothing => None,
+                                    Through::At(m) => self.vm.classic_render_ta_barrier_through(
+                                        m.stamp as u32, m.classic_target(), m.initbm,
+                                    ),
+                                    Through::Newest => self.vm.classic_render_ta_barrier_info(),
+                                };
+                            }
                         }
                         let mut comp_wait_slot = None;
                         if is_compute {
@@ -1672,8 +1695,9 @@ impl Queue {
                                 &mut g, compute, pipe.ok_or(ENODEV)?, &mut db, &mut head,
                                 prepared_ts, fw_waits, cmd, &cmds, ci,
                                 &mut stamp_prep, &mut room, scs, classic_guard.take(),
-                                prior_render_bar, channel, can_fw_wait, prep_rgen, is_g15_abi,
-                                drained, long, classic_rt, has_replay, &mut _manager_freed,
+                                prior_render_bar, prior_render_ta_bar, channel, can_fw_wait,
+                                prep_rgen, is_g15_abi, drained, long, classic_rt, has_replay,
+                                &mut _manager_freed,
                             )? {
                                 ClassicComputeOutcome::Submitted(f) => f,
                                 ClassicComputeOutcome::Blocked(blocker) => {

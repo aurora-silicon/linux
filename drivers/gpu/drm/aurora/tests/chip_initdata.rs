@@ -185,14 +185,14 @@ mod suite {
     #[test]
     fn test_classic_compute_slot_va_layout() {
         eqs!(
-            fw::CL_WORK_SLOTS => 64,
-            fw::CL_WORK_TOTAL_BYTES => 64 * fw::CL_WORK_SLOT_STRIDE,
-            fw::CLASSIC_MAX_COMP_RING_ENTRIES => 3
+            fw::CL_WORK_SLOTS => 48,
+            fw::CL_WORK_TOTAL_BYTES => 48 * fw::CL_WORK_SLOT_STRIDE,
+            fw::CLASSIC_MAX_COMP_RING_ENTRIES => 5
         );
         checks!(
             fw::CL_WORK_SLOTS <= fence::STAMP_RING_SIZE,
             fw::CL_WORK_SLOTS * (fw::CLASSIC_MAX_COMP_RING_ENTRIES as usize) < 0x100,
-            fw::CL_WORK_SLOT_STRIDE >= 0x30c0,
+            fw::CL_WORK_SLOT_STRIDE >= 0x3100,
             fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
             initdata::CLASSIC_LOWER_UMA_VA + 0x8000 <= initdata::CLASSIC_LOWER_PARAM_VA,
             initdata::CLASSIC_LOWER_PARAM_VA + 0x8000 <= fw::CL_WORK_BASE_GVA
@@ -222,12 +222,12 @@ mod suite {
             fw::classic_comp_ring_ready(10, 140, 140, true),
             !fw::classic_comp_ring_ready(10, 140, 142, true),
             !fw::classic_comp_ring_ready(10, 140, 0, true),
-            fw::classic_comp_ring_ready(252, 0, 0, true),
-            !fw::classic_comp_ring_ready(253, 0, 0, true),
+            fw::classic_comp_ring_ready(250, 0, 0, true),
+            !fw::classic_comp_ring_ready(251, 0, 0, true),
             !fw::classic_comp_ring_ready(254, 0, 0, true),
             !fw::classic_comp_ring_ready(255, 0, 0, true),
             fw::classic_comp_ring_ready(128, 0, 126, false),
-            !fw::classic_comp_ring_ready(253, 0, 0, false)
+            !fw::classic_comp_ring_ready(251, 0, 0, false)
         );
     }
 

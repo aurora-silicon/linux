@@ -673,7 +673,7 @@ impl Queue {
                 0
             } else {
                 let local_render_busy = is_first_compute
-                    && ring::render_target(&first.cmds[first.next]).is_some()
+                    && ring::render_any_target(&first.cmds[first.next]).is_some()
                     && (rend0_busy || rend1_busy);
                 backlog_max_fw_waits(
                     self.spec.is_m5_family(), self.spec.firmware_render_cross_waits(),
@@ -789,7 +789,7 @@ impl Queue {
     ) -> Option<KeepReason> {
         if self.spec.is_classic() { return None; }
         if lane == LANE_COMPUTE {
-            return ring::render_target(cmd).filter(|&t| t > g.renders_published)
+            return ring::render_any_target(cmd).filter(|&t| t > g.renders_published)
                 .map(|_| KeepReason::Barrier);
         }
         render_compute_hold(cmd, g.computes_published, replay_from)

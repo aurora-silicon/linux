@@ -746,6 +746,21 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY ((1ULL) << 58)
 
+/*
+ * Bits 59 and 60 are used in userspace for DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES
+ * and DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE.
+ *
+ * DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS: Classic 27.2: compute commands accept
+ * struct drm_asahi_cmd_compute_with_ta_prior (208 bytes), whose trailing
+ * prior_vdm_ta field carries a 1-based queue render ordinal (0 for none)
+ * through which the compute command waits on render TA completion only. If
+ * prior_vdm_ta names a render newer than the effective fragment wait
+ * max(header.vdm_barrier, prior_vdm), an additional TA-stamp barrier is
+ * emitted without dropping the earlier fragment wait. A feature bit like those
+ * of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS ((1ULL) << 61)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 
@@ -2681,6 +2696,23 @@ struct drm_asahi_cmd_compute_g18 {
 	struct drm_asahi_cmd_compute base;
 	/** @resources: Metadata of the command's dispatches. */
 	struct drm_asahi_g18_compute_resources resources;
+};
+
+/**
+ * struct drm_asahi_cmd_compute_with_ta_prior - Compute payload with TA-only render prior
+ *
+ * Extends struct drm_asahi_cmd_compute (200 bytes) to 208 bytes when
+ * DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS is advertised. Selected by
+ * drm_asahi_cmd_header::size == sizeof(struct drm_asahi_cmd_compute_with_ta_prior).
+ */
+struct drm_asahi_cmd_compute_with_ta_prior {
+	/** @base: The compute command (including exact prior_vdm/prior_cdm). */
+	struct drm_asahi_cmd_compute base;
+	/**
+	 * @prior_vdm_ta: 1-based queue render ordinal through which the compute
+	 * command waits for TA (vertex/tiling) completion only, or 0 for none.
+	 */
+	__u64 prior_vdm_ta;
 };
 
 /**
