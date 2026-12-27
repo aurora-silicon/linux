@@ -733,6 +733,9 @@ impl Firmware {
                         self.classic_coalesce_err.store(0, Ordering::Release);
                     }
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    if !is_classic {
+                        self.clear_non_posting_idle_fl_slots();
+                    }
                     if let Some(dev) = self.dev() {
                         dev_warn!(
                             dev, "{} GPU recovery gen={} (reset={}) resumed\n", kind, fw_gen, r,
@@ -1130,7 +1133,7 @@ impl Firmware {
                 }
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
-            if let Some(t) = timed_out.as_mut() { Self::fail_sksm_vm(&slots, t); }
+            if let Some(t) = timed_out.as_mut() { self.fail_sksm_vm(&slots, t); }
         }
         self.post_held_kills();
         let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
@@ -1251,16 +1254,21 @@ impl Firmware {
         }
     }
 
-    fn fail_sksm_vm(slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
+    fn fail_sksm_vm(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
         let mut marked = false;
-        for o in slots.iter().flatten() {
-            if o.asid != t.asid || !o.watch.as_ref().is_some_and(|w| w.sksm.is_some()) { continue; }
+        for (qid, o) in slots.iter().enumerate() {
+            let Some(o) = o.as_ref() else { continue; };
+            let Some(sksm) = o.watch.as_ref().and_then(|w| w.sksm.as_ref()) else { continue; };
+            if o.asid != t.asid { continue; }
             if !marked {
                 o.slot.note_fault_errno_hardirq(
                     kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
                     ETIMEDOUT.to_errno(),
                 );
                 marked = true;
+            }
+            if sksm.render {
+                self.cancel_idle_fl_for_fs_qid(qid as u32);
             }
             t.failed_commands += o.slot.in_flight();
             o.slot.time_out_all(ETIMEDOUT);

@@ -1201,6 +1201,8 @@ impl Queue {
                         fl_slot: sr.fl_slot,
                         ta_prod: sr.ta_item_prod,
                         fs_prod: sr.fs_item_prod,
+                        stamp: stamp_val,
+                        rgen: prep_rgen,
                     },
                 );
             }

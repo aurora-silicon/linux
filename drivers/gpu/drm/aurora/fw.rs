@@ -148,7 +148,7 @@ pub(crate) use self::sksm::{
     VACATED_POOL_HISTORY, VacatedPoolKind, VacatedPoolRecord, VacatedPoolHistory,
     SKSM_RENDER_GRAPH_SLOTS, SKSM_QUEUE_LIMIT, sksm_render_pair_qids, sksm_render_pair_of,
     sksm_idle_render_freelist_release, is_sksm_render_qid, IdleFlEntry, IdleFlSlot, IdleFlTable,
-    SKSM_GRAPH_IDLE_SHRINK, TvbGrowReq, TvbGrowQueue,
+    idle_fl_entry_retired, SKSM_GRAPH_IDLE_SHRINK, TvbGrowReq, TvbGrowQueue,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::sksm::{IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now};
