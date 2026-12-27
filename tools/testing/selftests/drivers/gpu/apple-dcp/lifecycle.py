@@ -27,7 +27,7 @@ struct apple_dcp {
  int hpd_mutex; void *dev; bool crashed, external, typec_cable_connected;
  struct { bool external_processor; } hw;
  bool typec_follow_retiring, external_error, sessionless, tunnel, t8132;
- bool typec_reconnect_recovery;
+ bool typec_reconnect_recovery, typec_reconnect_cancelled, typec_reconnect_parked;
  u32 typec_reconnect_generation, typec_reconnect_tries;
  struct dcp_fabric_session typec_reconnect_session;
  struct delayed_work typec_reconnect_wq;
@@ -795,7 +795,7 @@ def bounce(root):
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
-         ' bool ext_idle_paused, ext272, dptx_tunnel;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
+         ' bool ext_idle_paused, ext272, dptx_tunnel, typec_reconnect_cancelled;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
