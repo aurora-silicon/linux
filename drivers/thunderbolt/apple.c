@@ -674,7 +674,7 @@ struct apple_cio {
 	 * T6050: the displays behind this port go at the start of the sleep's entry, before any
 	 * port's power-off. @sleep_dp_paused: this entry closed the DP IN admission;
 	 * @sleep_dp_released: displays it released, with the port still up; @sleep_dp_undo: the
-	 * sleep was given up with the port as that, and its restart is owed. Protected by lock.
+	 * sleep was aborted and display retries need resuming. Protected by lock.
 	 */
 	struct notifier_block pm_notifier_dp;
 	struct work_struct sleep_dp_undo_work;
@@ -5577,40 +5577,24 @@ static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long event,
 }
 
 /*
- * A sleep was given up with this port's displays released and the port still up (a later
- * step of the entry refused, before the port's own power-off). A released tunnel cannot be
- * requested again, so the port is powered off and restarted, as it would have been for the
- * sleep: the dock and its displays come back as newly attached. From a work: the stop
- * removes devices, and must not run inside the PM notifier chain.
+ * Sleep entry released a display but left the router up. Keep the
+ * router running: a USB3 tunnel may still carry storage traffic.
+ * Resume pending display requests without cycling the whole port.
  */
 static void apple_cio_sleep_dp_undo_work(struct work_struct *work)
 {
 	struct apple_cio *acio = container_of(work, struct apple_cio, sleep_dp_undo_work);
-	bool down;
-	int ret;
 
-	scoped_guard(mutex, &acio->lock) {
-		/* Not owed any more: a new sleep's entry has begun, and its restart does it. */
-		if (!acio->sleep_dp_undo)
-			return;
-		acio->sleep_dp_undo = false;
-		if (acio->removing || !acio->current_cable_info)
-			return;
-	}
-	dev_info(acio->dev, "T6050 sleep given up with this port's displays released: the port is restarted to bring them back\n");
-	ret = apple_cio_sleep_teardown(acio, false);
-	scoped_guard(mutex, &acio->lock) {
-		down = !ret && !acio->current_cable_info && acio->sleep_restart_owed;
-		acio->sleep_t6050 = false;
-	}
-	if (!down) {
-		/* PCIe functions that stay keep the port up: only a replug brings the displays. */
-		dev_warn(acio->dev, "T6050 sleep given up: the port stays up (%d), its released displays stay off until the dock is plugged in again\n",
-			 ret);
-		apple_dpin_resume_retries(acio);
+	guard(mutex)(&acio->lock);
+	if (!acio->sleep_dp_undo)
 		return;
-	}
-	queue_delayed_work(system_dfl_wq, &acio->sleep_restart_work, 0);
+	acio->sleep_dp_undo = false;
+	if (acio->removing || !acio->current_cable_info)
+		return;
+
+	dev_warn(acio->dev,
+		 "sleep aborted, keeping the port up. Eject drives before reconnecting the display dock\n");
+	apple_dpin_resume_retries(acio);
 }
 
 /*
@@ -5693,8 +5677,8 @@ static int apple_cio_sleep_dp_entry(struct apple_cio *acio, bool *paused)
 	*paused = false;
 	guard(mutex)(&acio->lock);
 	/*
-	 * A restart owed from a sleep given up is this sleep's own from here, if it powers
-	 * the port off. A suspend-to-idle doesn't: it is refused until the undo's work has run.
+	 * A new teardown supersedes the pending display recovery. A sleep
+	 * that keeps the router up waits for display retries to resume.
 	 */
 	if (acio->sleep_dp_undo && !apple_cio_sleep_tears_down(acio))
 		return -EBUSY;
@@ -5788,8 +5772,7 @@ static int apple_cio_pcie_notify(struct notifier_block *nb,
 
 /*
  * Stop and forbid all asynchronous port workers before acquiring @acio->lock
- * for final teardown. @sleep_dp_undo_work runs apple_cio_sleep_teardown()
- * outside @acio->lock and queues @sleep_restart_work, so it must drain first.
+ * for final teardown. @sleep_dp_undo_work can resume display retries.
  * @pcie_tunnel_work notifies @tbt_switch, which calls back into .set under
  * @acio->lock, so it must drain before @acio->lock is held across
  * apple_cio_stop().
