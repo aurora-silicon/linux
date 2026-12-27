@@ -2872,8 +2872,9 @@ static int dwc3_apple_pm_prepare(struct device *dev)
 	 * Userspace could still open a disk after the worker kept a
 	 * tunnel. Check again after freezing, before the router parks
 	 * the PIPE in suspend_noirq. An abort here leaves it running.
+	 * The native T6050 opt-in cannot keep a USB4 tunnel from parking.
 	 */
-	if (READ_ONCE(appledwc->sleep_tunnel) && !dwc3_apple_t6050_can_keep(appledwc)) {
+	if (READ_ONCE(appledwc->sleep_tunnel)) {
 		bool busy;
 
 		if (!mutex_trylock(&appledwc->lock))
