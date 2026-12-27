@@ -1613,7 +1613,7 @@ static void cd321x_update_work(struct work_struct *work)
 	struct typec_thunderbolt_switch_data tbt_switch_data = {
 		.state = TYPEC_THUNDERBOLT_SWITCH_OFF,
 	};
-	bool keep_host;
+	bool keep_host, restarting_router = false;
 	bool display_busy, held = false;
 	int ret;
 
@@ -1716,6 +1716,12 @@ static void cd321x_update_work(struct work_struct *work)
 	/* DisplayPort pin D joining the running USB 3 link keeps the role. */
 	bool dp_joins = dp_mode_changed && !was_disconnected && new_role == old_role &&
 			cd321x_dp_joins_usb(cd321x, &st);
+
+	bool same_host = old_role == USB_ROLE_HOST && new_role == old_role &&
+			 new_connected && !was_disconnected;
+	bool tunnel = st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
+					CD321X_DATA_STATUS_USB4_CONNECTION);
+	bool retry_router = same_host && tunnel && !dp_mode_changed;
 
 	/* A new DP connection: its DP status counts once one is signalled. */
 	if (!new_connected || was_disconnected || !dp_connected || dp_mode_changed)
@@ -1892,6 +1898,18 @@ static void cd321x_update_work(struct work_struct *work)
 	}
 	ret = cd321x_typec_update_mode(tps, &st, &display_busy, &held);
 	/*
+	 * Recheck a lost tunnel in place first. If the router still
+	 * needs a power cycle, restart just that provider on the current
+	 * PHY mapping. Leave one fresh read for a deferred start.
+	 */
+	if (ret == -ENOLINK && retry_router && !held &&
+	    cd321x->pm.phase == CD321X_PM_APPLY && cd321x->pm.attempts_left == 1) {
+		restarting_router = true;
+		ret = typec_thunderbolt_switch_set(cd321x->tbt_switch, &tbt_switch_data);
+		if (!ret)
+			ret = cd321x_typec_update_mode(tps, &st, &display_busy, &held);
+	}
+	/*
 	 * A peripheral may retry with its role stopped. Never do this
 	 * to a host: a disk may already be in use on either bus.
 	 */
@@ -1951,18 +1969,9 @@ retry:
 	 * Retry an unchanged display on wake as well as a failed join.
 	 * Neither requires stopping a live host on this cable.
 	 */
-	keep_host = old_role == USB_ROLE_HOST && new_role == old_role && new_connected &&
-		    !was_disconnected && dp_connected && (dp_joins || !dp_mode_changed) &&
-		    !(st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
-					CD321X_DATA_STATUS_USB4_CONNECTION));
-	/*
-	 * Loss of the tunnel says nothing about USB2 on the same dock.
-	 * Recheck the provider in place while this host remains attached.
-	 */
-	if (ret == -ENOLINK && old_role == USB_ROLE_HOST && new_role == old_role &&
-	    new_connected && !was_disconnected && !dp_mode_changed &&
-	    (st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
-			       CD321X_DATA_STATUS_USB4_CONNECTION)))
+	keep_host = same_host && !tunnel && dp_connected && (dp_joins || !dp_mode_changed);
+	/* Loss of a tunnel says nothing about native USB2 on this dock. */
+	if (restarting_router || (ret == -ENOLINK && retry_router))
 		keep_host = true;
 	/*
 	 * The Thunderbolt provider disabled the port for good after a failed

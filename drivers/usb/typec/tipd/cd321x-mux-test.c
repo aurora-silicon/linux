@@ -119,6 +119,8 @@ struct cd321x_mux_test {
 	struct typec_thunderbolt_switch_dev *router;
 	unsigned int router_stops;
 	bool link_lost;
+	bool needs_restart;
+	bool refuse_stop;
 	bool fail_status;
 	u64 latched;
 	u64 int_mask;
@@ -571,9 +573,14 @@ static int cd321x_mux_router_set(struct typec_thunderbolt_switch_dev *sw,
 {
 	struct cd321x_mux_test *t = typec_thunderbolt_switch_get_drvdata(sw);
 
-	if (data->state == TYPEC_THUNDERBOLT_SWITCH_OFF)
+	if (data->state == TYPEC_THUNDERBOLT_SWITCH_OFF) {
 		t->router_stops++;
-	if (data->state == TYPEC_THUNDERBOLT_SWITCH_USB4 && t->link_lost) {
+		if (t->refuse_stop)
+			return -EIO;
+		t->needs_restart = false;
+	}
+	if (data->state == TYPEC_THUNDERBOLT_SWITCH_USB4 &&
+	    (t->link_lost || t->needs_restart)) {
 		t->link_lost = false;
 		return -ENOLINK;
 	}
@@ -623,12 +630,36 @@ static void cd321x_mux_late_peer_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->stops, 0U);
 	KUNIT_EXPECT_EQ(test, t->router_stops, 0U);
 
+	/* A persistent loss needs one router restart, even with USB2 live. */
+	t->needs_restart = true;
+	atomic_set(&t->cd.link_event, 1);
+	mod_delayed_work(system_freezable_wq, &t->cd.resume_work, 0);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_FALSE(test, t->needs_restart);
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_MODE_USB4);
+	KUNIT_EXPECT_EQ(test, t->router_stops, 1U);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_HOST);
+
+	/* A failed restart must not turn into a USB2 disconnect. */
+	t->needs_restart = true;
+	t->refuse_stop = true;
+	atomic_set(&t->cd.link_event, 1);
+	mod_delayed_work(system_freezable_wq, &t->cd.resume_work, 0);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_FALSE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->router_stops, 2U);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_HOST);
+
+	t->refuse_stop = false;
 	t->status = 0;
 	t->data_status = 0;
 	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
 	cd321x_mux_test_settle(test, t);
 	KUNIT_EXPECT_GT(test, t->stops, 0U);
-	KUNIT_EXPECT_GT(test, t->router_stops, 0U);
+	KUNIT_EXPECT_GT(test, t->router_stops, 2U);
 }
 
 static void cd321x_mux_keep_host_test(struct kunit *test)
