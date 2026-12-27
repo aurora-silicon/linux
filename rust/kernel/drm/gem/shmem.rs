@@ -82,11 +82,13 @@ pub struct ObjectConfig<'a, T: DriverObject> {
     /// Opt in to revocable CPU VMAs, with driver-controlled idle eviction.
     pub reclaimable_cpu_mappings: bool,
 
-    /// Populate the backing with direct reclaim that neither swaps nor writes back.
+    /// Populate the initial backing with direct reclaim that neither swaps nor writes back.
     ///
     /// Clean page cache is released; when nothing clean is left the allocation fails quickly,
     /// without the OOM killer. Background reclaim and ordinary allocation placement are
-    /// preserved. Intended for large, fallible pin requests, not essential kernel backing.
+    /// preserved. Cleared automatically once the backing has been populated or released from
+    /// idle so post-eviction restores can reclaim and swap normally. Intended for large,
+    /// fallible pin requests, not essential kernel backing.
     pub pages_bounded_reclaim: bool,
 
     /// Reuse the DMA reservation from another GEM object.
