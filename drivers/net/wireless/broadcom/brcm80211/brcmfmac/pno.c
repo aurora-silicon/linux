@@ -16,6 +16,7 @@
 
 #define BRCMF_PNO_VERSION_2		2
 #define BRCMF_PNO_VERSION_3		3
+#define BRCMF_PNO_RESULT_VERSION_5	5
 #define BRCMF_PNO_REPEAT		4
 #define BRCMF_PNO_FREQ_EXPO_MAX		3
 #define BRCMF_PNO_IMMEDIATE_SCAN_BIT	3
@@ -762,12 +763,29 @@ brcmf_get_netinfo_array(void *pfn_v1_data)
 	return netinfo;
 }
 
-static struct brcmf_pno_net_info_v3_le *
-brcmf_get_netinfo_v3_array(void*pfn_v3_data)
+static bool brcmf_pno_result_is_v5(const void *data)
 {
-	struct brcmf_pno_scanresults_v3_le *pfn_v3 =
-		(struct brcmf_pno_scanresults_v3_le *)pfn_v3_data;
-	return (struct brcmf_pno_net_info_v3_le *) (pfn_v3 + 1);
+	const struct brcmf_pno_scanresults_v5_le *res = data;
+
+	return res->version == cpu_to_le16(BRCMF_PNO_RESULT_VERSION_5);
+}
+
+static bool brcmf_pno_has_v3_netinfo(const void *data)
+{
+	const struct brcmf_pno_scanresults_le *res = data;
+
+	return res->version == cpu_to_le32(BRCMF_PNO_VERSION_3) ||
+	       brcmf_pno_result_is_v5(data);
+}
+
+static struct brcmf_pno_net_info_v3_le *
+brcmf_get_netinfo_v3_array(void *data)
+{
+	struct brcmf_pno_scanresults_v5_le *res = data;
+
+	static_assert(offsetof(struct brcmf_pno_scanresults_v5_le, netinfo) ==
+		      sizeof(struct brcmf_pno_scanresults_v3_le));
+	return res->netinfo;
 }
 
 static u32 brcmf_pno_get_bucket_map(void *data, int idx, struct brcmf_pno_info *pi)
@@ -972,18 +990,24 @@ static int brcmf_pno_get_result_info_v3(void *data, int result_idx,
 	return 0;
 }
 
-/* The count and status fields are in the same place for v1/2/3 */
-static u32 brcmf_pno_get_result_count_v123(void *data)
+/* The count stays at the same offset in all supported result versions. */
+static u32 brcmf_pno_get_result_count(void *data)
 {
-	struct brcmf_pno_scanresults_le *results =
-		(struct brcmf_pno_scanresults_le *)data;
-	return le32_to_cpu(results->count);
+	const struct brcmf_pno_scanresults_le *res = data;
+
+	static_assert(offsetof(struct brcmf_pno_scanresults_v5_le, count) ==
+		      offsetof(struct brcmf_pno_scanresults_le, count));
+	return le32_to_cpu(res->count);
 }
-static u32 brcmf_pno_get_result_status_v123(void *data)
+
+static u32 brcmf_pno_get_result_status(void *data)
 {
-	struct brcmf_pno_scanresults_le *results =
-		(struct brcmf_pno_scanresults_le *)data;
-	return le32_to_cpu(results->status);
+	const struct brcmf_pno_scanresults_v5_le *v5 = data;
+	const struct brcmf_pno_scanresults_le *res = data;
+
+	if (brcmf_pno_result_is_v5(data))
+		return le16_to_cpu(v5->status);
+	return le32_to_cpu(res->status);
 }
 
 static u32 brcmf_pno_min_data_len_any(void)
@@ -999,6 +1023,17 @@ static int brcmf_pno_validate_pfn_results_any(void *data, u32 eventlen)
 		brcmf_err("insufficient event data\n");
 		return -EINVAL;
 	}
+	if (brcmf_pno_result_is_v5(data)) {
+		const struct brcmf_pno_scanresults_v5_le *v5 = data;
+		u16 len = le16_to_cpu(v5->length);
+		u32 count = le32_to_cpu(v5->count);
+
+		/* The firmware length includes the header, unlike a count. */
+		if (!count || len > eventlen ||
+		    len != struct_size(v5, netinfo, count))
+			return -EINVAL;
+		return 0;
+	}
 	if (le32_to_cpu(scanresult->version) == BRCMF_PNO_VERSION_3)
 		return brcmf_pno_validate_pfn_results_v3(data, eventlen);
 	return brcmf_pno_validate_pfn_results(data, eventlen);
@@ -1009,11 +1044,9 @@ static int brcmf_pno_get_result_info_any(void *data, int result_idx,
 					 u8 *ssid_len, u8 *channel,
 					 enum nl80211_band *band)
 {
-	const struct brcmf_pno_scanresults_le *scanresult = data;
-
 	if (!data)
 		return -EINVAL;
-	if (le32_to_cpu(scanresult->version) == BRCMF_PNO_VERSION_3)
+	if (brcmf_pno_has_v3_netinfo(data))
 		return brcmf_pno_get_result_info_v3(data, result_idx, ssid,
 						    ssid_len, channel, band);
 	return brcmf_pno_get_result_info(data, result_idx, ssid, ssid_len,
@@ -1023,11 +1056,9 @@ static int brcmf_pno_get_result_info_any(void *data, int result_idx,
 static u32 brcmf_pno_get_bucket_map_any(void *data, int idx,
 					struct brcmf_pno_info *pi)
 {
-	const struct brcmf_pno_scanresults_le *scanresult = data;
-
 	if (!data || !pi)
 		return 0;
-	if (le32_to_cpu(scanresult->version) == BRCMF_PNO_VERSION_3)
+	if (brcmf_pno_has_v3_netinfo(data))
 		return brcmf_pno_get_bucket_map_v3(data, idx, pi);
 	return brcmf_pno_get_bucket_map(data, idx, pi);
 }
@@ -1051,8 +1082,8 @@ int brcmf_pno_setup_for_version(struct brcmf_pub *drvr, u8 vers)
 	default:
 		return -EINVAL;
 	}
-	drvr->pno_handler.get_result_count = brcmf_pno_get_result_count_v123;
-	drvr->pno_handler.get_result_status = brcmf_pno_get_result_status_v123;
+	drvr->pno_handler.get_result_count = brcmf_pno_get_result_count;
+	drvr->pno_handler.get_result_status = brcmf_pno_get_result_status;
 	drvr->pno_handler.get_bucket_map = brcmf_pno_get_bucket_map_any;
 	drvr->pno_handler.get_min_data_len = brcmf_pno_min_data_len_any;
 	drvr->pno_handler.get_result_info = brcmf_pno_get_result_info_any;
@@ -1821,7 +1852,86 @@ static void brcmf_pno_test_staged_publish_and_clear_slot(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, pi->reqs[0]);
 }
 
+static void brcmf_pno_test_v5_results(struct kunit *test)
+{
+	/* Wire bytes, independent of the C layout. One match, flags set. */
+	u8 event[112] __aligned(4) = {
+		5, 0, 64, 0, 1, 0, 1, 0, 1,
+		[22] = 0x25, 0x50, 3, 0, 0, 0, 'a', 0, 'b',
+		[70] = 0x9d, 0xd0, 2, 0, 0, 0, 'a', 'b',
+	};
+	struct cfg80211_match_set ms = {
+		.ssid = { .ssid = { 'a', 0, 'b' }, .ssid_len = 3 },
+	};
+	struct cfg80211_sched_scan_request req = {
+		.match_sets = &ms,
+		.n_match_sets = 1,
+	};
+	struct brcmf_pno_info pi = { .reqs = { &req }, .n_reqs = 1 };
+	struct pno_struct_handler *h;
+	struct brcmf_pub *drvr;
+	u8 ssid[IEEE80211_MAX_SSID_LEN], len, chan;
+	enum nl80211_band band;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_EQ(test, brcmf_pno_setup_for_version(drvr, 2), 0);
+	h = &drvr->pno_handler;
+	mutex_init(&pi.req_lock);
+	KUNIT_EXPECT_EQ(test, h->get_result_status(event), 1U);
+	KUNIT_EXPECT_EQ(test, h->get_result_count(event), 1U);
+	KUNIT_ASSERT_EQ(test, h->validate_pfn_results(event, 64), 0);
+	KUNIT_ASSERT_EQ(test, h->get_result_info(event, 0, &ssid, &len,
+						 &chan, &band), 0);
+	KUNIT_EXPECT_EQ(test, chan, 37);
+	KUNIT_EXPECT_EQ(test, band, NL80211_BAND_6GHZ);
+	KUNIT_EXPECT_EQ(test, len, 3);
+	KUNIT_EXPECT_MEMEQ(test, ssid, ms.ssid.ssid, 3);
+	KUNIT_EXPECT_EQ(test, h->get_bucket_map(event, 0, &pi), 1U);
+
+	/* A second record changes the length in the high half of word 0. */
+	event[2] = sizeof(event);
+	event[8] = 2;
+	KUNIT_ASSERT_EQ(test, brcmf_pno_setup_for_version(drvr, 3), 0);
+	KUNIT_ASSERT_EQ(test, h->validate_pfn_results(event, sizeof(event)), 0);
+	KUNIT_ASSERT_EQ(test, h->get_result_info(event, 1, &ssid, &len,
+						 &chan, &band), 0);
+	KUNIT_EXPECT_EQ(test, chan, 157);
+	KUNIT_EXPECT_EQ(test, band, NL80211_BAND_5GHZ);
+	KUNIT_EXPECT_EQ(test, len, 2);
+	KUNIT_EXPECT_MEMEQ(test, ssid, "ab", 2);
+	KUNIT_EXPECT_EQ(test, h->get_bucket_map(event, 1, &pi), 0U);
+}
+
+static void brcmf_pno_test_v5_bounds(struct kunit *test)
+{
+	u8 event[64] __aligned(4) = { 5, 0, 64, 0, 1, 0, 0, 0, 1 };
+	struct pno_struct_handler *h;
+	struct brcmf_pub *drvr;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_EQ(test, brcmf_pno_setup_for_version(drvr, 3), 0);
+	h = &drvr->pno_handler;
+	KUNIT_EXPECT_EQ(test, h->validate_pfn_results(event, 12), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h->validate_pfn_results(event, 63), -EINVAL);
+	event[2] = 15;
+	KUNIT_EXPECT_EQ(test, h->validate_pfn_results(event, 64), -EINVAL);
+	event[2] = 63;
+	KUNIT_EXPECT_EQ(test, h->validate_pfn_results(event, 64), -EINVAL);
+	event[2] = 64;
+	event[8] = 2;
+	KUNIT_EXPECT_EQ(test, h->validate_pfn_results(event, 64), -EINVAL);
+	event[8] = 1;
+	event[0] = 6;
+	KUNIT_EXPECT_EQ(test, h->validate_pfn_results(event, 64), -EINVAL);
+	event[0] = 3;
+	KUNIT_EXPECT_EQ(test, h->validate_pfn_results(event, 64), -EINVAL);
+}
+
 static struct kunit_case brcmf_pno_test_cases[] = {
+	KUNIT_CASE(brcmf_pno_test_v5_results),
+	KUNIT_CASE(brcmf_pno_test_v5_bounds),
 	KUNIT_CASE(brcmf_pno_test_v3_firmware),
 	KUNIT_CASE(brcmf_pno_test_v2_firmware),
 	KUNIT_CASE(brcmf_pno_test_v3_result_band),
