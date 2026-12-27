@@ -463,6 +463,18 @@ enum PtSource<'a> {
 // SAFETY: `PgTable` is always accessed exclusively under its owning VM or kernel-PT mutex.
 unsafe impl Send for PgTable {}
 
+/// KUnit allocates page tables without a device. Keep ordering and TLBI
+/// accounting for those tables, but never invalidate live translations for
+/// a synthetic ASID. The emulated CPU may also lack outer-shareable TLBI.
+#[inline]
+fn tlbi_for_device(dev: *mut bindings::device, invalidate: impl FnOnce()) {
+    if cfg!(CONFIG_KUNIT = "y") && dev.is_null() {
+        shim::dsb_sy();
+        return;
+    }
+    invalidate();
+}
+
 impl PgTable {
     /// Full 42-bit IAS geometry (64 L1 entries); probe paths size by `ChipSpec`.
     #[cfg(CONFIG_KUNIT = "y")]
@@ -571,7 +583,7 @@ impl PgTable {
     #[inline]
     fn bbm_tlbi(&self) {
         if self.live_asid != 0 {
-            shim::tlbi_aside1os(u32::from(self.live_asid));
+            tlbi_for_device(self.dev, || shim::tlbi_aside1os(u32::from(self.live_asid)));
             shim::uat_stat_add(UAT_STAT_BBM_TLBI, 1);
         } else {
             shim::dsb_sy();
@@ -2793,7 +2805,7 @@ impl Uat {
             }
         }
         shim::clean_range(ttbat_cpu.cast::<u8>(), PAGE_SIZE);
-        shim::tlbi_vmalle1os();
+        tlbi_for_device(dev, shim::tlbi_vmalle1os);
 
         let region = |r: &ReservedRegion| (r.phys, r.size, r.cpu, r.is_wb);
         let (pt_phys, pt_size, pt_cpu, pt_wb) =
@@ -3121,7 +3133,7 @@ impl Uat {
             );
         }
         shim::clean_range(self.ttbat_cpu.cast::<u8>(), PAGE_SIZE);
-        shim::tlbi_vmalle1os();
+        tlbi_for_device(self.dev, shim::tlbi_vmalle1os);
     }
 
     pub(crate) fn await_ppl_magic(&self) -> Result<(u64, [u64; 3])> {
@@ -3263,7 +3275,7 @@ impl Uat {
             shim::clean_range(self.secondary_l1_cpu.cast::<u8>(), PAGE_SIZE);
         }
         shim::clean_range(self.ttbat_cpu.cast::<u8>(), PAGE_SIZE);
-        shim::tlbi_vmalle1os();
+        tlbi_for_device(self.dev, shim::tlbi_vmalle1os);
     }
 
     /// Take a free ASID for the page tables at `ttb0_dma` of the VM `owner` (`Vm::uid`): the one
@@ -3404,7 +3416,7 @@ impl Uat {
     pub(crate) fn tlbi_all(&self) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
         self.tlbi_barrier_count.fetch_add(1, Ordering::Relaxed);
-        shim::tlbi_vmalle1os();
+        tlbi_for_device(self.dev, shim::tlbi_vmalle1os);
     }
 
     #[inline]
@@ -3412,7 +3424,7 @@ impl Uat {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
         self.tlbi_asid_count.fetch_add(1, Ordering::Relaxed);
         self.tlbi_barrier_count.fetch_add(1, Ordering::Relaxed);
-        shim::tlbi_aside1os(asid);
+        tlbi_for_device(self.dev, || shim::tlbi_aside1os(asid));
     }
 
     /// Invalidate a slice of half-open `[start, end)` VA spans for `asid` under a single
@@ -3450,19 +3462,21 @@ impl Uat {
         }
         self.tlbi_count.fetch_add(non_empty, Ordering::Relaxed);
         self.tlbi_barrier_count.fetch_add(1, Ordering::Relaxed);
-        shim::dsb_sy();
-        for &(start, end) in spans {
-            if end <= start {
-                continue;
+        tlbi_for_device(self.dev, || {
+            shim::dsb_sy();
+            for &(start, end) in spans {
+                if end <= start {
+                    continue;
+                }
+                let size = end - start;
+                if page_tlbi {
+                    shim::tlbi_pages_nodsb(asid, start, size);
+                } else {
+                    shim::tlbi_rvae1os_range_nodsb(asid, start, size);
+                }
             }
-            let size = end - start;
-            if page_tlbi {
-                shim::tlbi_pages_nodsb(asid, start, size);
-            } else {
-                shim::tlbi_rvae1os_range_nodsb(asid, start, size);
-            }
-        }
-        shim::dsb_sy();
+            shim::dsb_sy();
+        });
     }
 
     pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
@@ -3551,6 +3565,17 @@ mod tests {
     fn free_pt(pt: &mut PgTable) {
         let freed = pt.take_freed_pt();
         PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+    }
+
+    #[test]
+    fn test_tlbi_without_device() {
+        let mut issued = 0;
+        super::tlbi_for_device(core::ptr::null_mut(), || issued += 1);
+        assert_eq!(issued, 0);
+
+        // A non-null marker selects the device path. The callback only counts calls.
+        super::tlbi_for_device(core::ptr::dangling_mut(), || issued += 1);
+        assert_eq!(issued, 1);
     }
 
     #[test]
