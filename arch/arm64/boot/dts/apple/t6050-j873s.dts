@@ -329,6 +329,7 @@
  */
 &dcpext0 {
 	apple,connector-type = "HDMI-A";
+	apple,hdmi-cec;
 	apple,dptx-die = <0>;
 	apple,dptx-phy = <4>;
 	phys = <&lpdptx_phy0>;
