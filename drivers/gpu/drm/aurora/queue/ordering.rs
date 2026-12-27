@@ -285,11 +285,51 @@ pub(super) fn render_covered(cmd: &ring::DecodedCmd) -> bool {
     cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
 }
 
+pub(crate) const fn classic_stamp_max(a: u32, b: u32) -> u32 {
+    if b.wrapping_sub(a) < 0x8000_0000 { b } else { a }
+}
+
+/// Upper bound on non-cross-queue entries pushed to `CL_R_TA_RING_OFF` for a Classic render pass
+/// (1 work entry plus optional FS wait, InitBM + its compute barrier, or cluster wait + TA
+/// compute barrier). Used before `StampSlot::push_full` to keep total TA ring entries within
+/// `CLASSIC_MAX_TA_RING_ENTRIES` (5).
+pub(crate) fn classic_ta_non_cross_entries(
+    initbm: bool, has_fs_wait: bool, has_init_bar: bool, has_ct_wait: bool, has_ta_comp_bar: bool,
+) -> usize {
+    1 + usize::from(has_fs_wait)
+        + if initbm {
+            1 + usize::from(has_init_bar)
+        } else {
+            usize::from(has_ct_wait) + usize::from(has_ta_comp_bar)
+        }
+}
+
+/// Whether a Classic queue's cross-queue firmware waits fit in both the ring entry budget
+/// (`CLASSIC_MAX_COMP_RING_ENTRIES = 3` for compute; `CLASSIC_MAX_TA_RING_ENTRIES = 5` checked
+/// per-pass for render) and `StampEntry`'s 2-slot producer / pin capacity.
+pub(crate) fn classic_fw_wait_representable(
+    is_compute: bool, live_foreign: usize, has_local_render_producer: bool, has_own_fence: bool,
+) -> bool {
+    if is_compute {
+        let reserved = usize::from(has_local_render_producer) + usize::from(has_own_fence);
+        live_foreign <= 2usize.saturating_sub(reserved)
+    } else {
+        live_foreign <= 2
+    }
+}
+
 pub(super) fn backlog_max_fw_waits(
-    is_m5: bool, render_cross_waits: bool, is_compute: bool, local_render_busy: bool,
+    is_m5: bool, is_classic: bool, render_cross_waits: bool, is_compute: bool,
+    local_render_busy: bool,
 ) -> usize {
     if is_m5 && render_cross_waits {
         FW_WAITS
+    } else if is_classic {
+        if !is_compute {
+            if render_cross_waits { 2 } else { 0 }
+        } else {
+            2usize.saturating_sub(usize::from(local_render_busy))
+        }
     } else if !is_compute && render_cross_waits {
         1
     } else if is_compute && !local_render_busy {

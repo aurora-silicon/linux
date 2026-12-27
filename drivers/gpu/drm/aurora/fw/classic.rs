@@ -127,13 +127,16 @@ pub(crate) const fn classic_comp_ring_ready(
     }
 }
 
-/// Lifetime pin for a Classic compute pipe whose `fw_scratch` stamp VA and `event_id`
+/// Lifetime pin for a Classic compute or render pipe whose stamp VAs and `event_id`
 /// are referenced by an in-flight cross-queue firmware barrier.
 pub(crate) struct ClassicPipePin {
     pub(crate) pins: AtomicU32,
     pub(crate) vm_id: AtomicU32,
     pub(crate) event_id: u32,
     pub(crate) user_stamp_va: u64,
+    pub(crate) fw_stamp_va: u64,
+    pub(crate) is_render: bool,
+    pub(crate) had_initbm: AtomicBool,
     pub(crate) rgen: AtomicU64,
 }
 
@@ -145,6 +148,27 @@ impl ClassicPipePin {
                 vm_id: AtomicU32::new(0),
                 event_id,
                 user_stamp_va,
+                fw_stamp_va: user_stamp_va,
+                is_render: false,
+                had_initbm: AtomicBool::new(false),
+                rgen: AtomicU64::new(0),
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    pub(crate) fn new_render(
+        event_id: u32, user_stamp_va: u64, fw_stamp_va: u64,
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(
+            Self {
+                pins: AtomicU32::new(0),
+                vm_id: AtomicU32::new(0),
+                event_id,
+                user_stamp_va,
+                fw_stamp_va,
+                is_render: true,
+                had_initbm: AtomicBool::new(false),
                 rgen: AtomicU64::new(0),
             },
             GFP_KERNEL,
@@ -160,9 +184,28 @@ impl ClassicPipePin {
 pub(crate) struct ClassicPipePinGuard(pub(crate) Arc<ClassicPipePin>);
 
 impl ClassicPipePinGuard {
+    /// Barrier stamp VA for firmware waiting on this producer pipe.
+    ///
+    /// Render-to-render barriers on Classic 27.2 MUST poll the ASC-cached fragment
+    /// stamp (`CL_R_FS_FW_STAMP_OFF`), whereas compute-to-render, render-to-compute,
+    /// and compute-to-compute barriers poll `user_stamp_va`.
     #[inline]
-    pub(crate) fn user_stamp_va(&self) -> u64 {
-        self.0.user_stamp_va
+    pub(crate) fn barrier_stamp_va(&self, consumer_is_render: bool) -> u64 {
+        if consumer_is_render && self.0.is_render {
+            self.0.fw_stamp_va
+        } else {
+            self.0.user_stamp_va
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_render(&self) -> bool {
+        self.0.is_render
+    }
+
+    #[inline]
+    pub(crate) fn had_initbm(&self) -> bool {
+        self.0.had_initbm.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -238,6 +281,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) slot_ta_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_fs_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) registered: bool,
+    pub(crate) pin: Arc<ClassicPipePin>,
     pub(crate) pool: Option<KBox<crate::vm::ClassicRenderPool>>,
     /// The managers of a trimmed `pool`, for the next one.
     pub(crate) managers: Option<KBox<crate::vm::ClassicRenderManagers>>,
@@ -783,8 +827,13 @@ impl ClassicEngineTrack {
         let mut blocker: Option<Fence> = None;
         for c in self.comp_timing.iter() {
             if c.vm_id == vm_id && !shim::fence_is_signaled(c.fence.raw()) {
-                let started_ns = c.published_ns.max(c.slot.retired_at_ns());
-                if classic_compute_is_long(c.owner.ewma_us(), started_ns, now_mono) {
+                let is_long = if c.slot.head_waiting_on_producer() {
+                    classic_sends_long_compute(c.owner.ewma_us())
+                } else {
+                    let started_ns = c.published_ns.max(c.slot.retired_at_ns());
+                    classic_compute_is_long(c.owner.ewma_us(), started_ns, now_mono)
+                };
+                if is_long {
                     blocker = Some(c.fence.clone());
                 }
             }
@@ -2488,6 +2537,9 @@ impl Firmware {
                 let mut pairs = [PairLease::Taken; CLASSIC_RENDER_MAX_PAIRS];
                 for (id, p) in pairs.iter_mut().enumerate() {
                     if (pool.in_use & (1u32 << id)) == 0 {
+                        if pool.pipes[id].as_ref().is_some_and(|pipe| pipe.pin.pin_count() > 0) {
+                            continue;
+                        }
                         *p = pair_lease(
                             pool.pipes[id].as_ref()
                                 .and_then(|pipe| pipe.pool.as_ref().map(|rp| rp.owner())),
@@ -2564,6 +2616,12 @@ impl Firmware {
             rgraph_cached.clean_all();
             shim::dsb_sy();
             let render_template = crate::template::ClassicRenderTemplate::new()?;
+            let pin = ClassicPipePin::new_render(
+                fs_event_id,
+                rbase + CL_R_FS_USER_STAMP_OFF as u64,
+                rcbase + CL_R_FS_FW_STAMP_OFF as u64,
+            )?;
+            self.register_classic_producer(&pin);
             let slot = KBox::<ClassicRenderPipe>::new_uninit(GFP_KERNEL)?;
             Ok(slot.write(ClassicRenderPipe {
                 pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
@@ -2572,7 +2630,7 @@ impl Firmware {
                 tilemaps: crate::queue::ClassicTilemaps::new(), last_rgen: 0,
                 slot_target: [None; crate::vm::CLASSIC_RENDER_SLOTS],
                 slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
-                slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
+                slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false, pin,
                 pool: None, managers: None, idle_since: None, scs_mode: false,
                 scs_bound: ScsBinding::NONE, render_template,
             }))
@@ -2586,6 +2644,12 @@ impl Firmware {
 
     #[inline(never)]
     pub(crate) fn return_classic_render_pipe(&self, mut pipe: KBox<ClassicRenderPipe>) {
+        // Clear vm_id under the leaf producer-table lock before recycling so active
+        // consumers cannot re-pin and pin_classic_producer cannot race 0 -> 1.
+        {
+            let table = self.classic_producers.lock();
+            clear_classic_producer_vm(&table[..], &pipe.pin);
+        }
         pipe.idle_since = Some(Instant::now());
         let owner = pipe.pool.as_ref().map(|rp| rp.owner());
         let id = pipe.pair_id as usize;
@@ -2660,6 +2724,7 @@ impl Firmware {
                 for (id, pair) in pairs.iter_mut().enumerate() {
                     if (pool.in_use & (1u32 << id)) != 0 { continue; }
                     let Some(pipe) = pool.pipes[id].as_ref() else { continue; };
+                    if pipe.pin.pin_count() > 0 { continue; }
                     let idle = pipe.idle_since.map_or(Delta::ZERO, |t| now - t);
                     *pair = pipe.pool.as_ref().map(|rp| (rp.owner(), idle));
                 }

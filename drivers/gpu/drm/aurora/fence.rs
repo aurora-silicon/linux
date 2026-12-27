@@ -2672,6 +2672,31 @@ impl StampSlot {
         drop(pin);
     }
 
+    pub(crate) fn has_initbm_pending(&self) -> bool {
+        let g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            if g.ring[i & STAMP_RING_MASK].initbm {
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
+    /// True while the oldest pending command waits in firmware on an unsignaled producer fence.
+    pub(crate) fn head_waiting_on_producer(&self) -> bool {
+        let g = self.inner.lock();
+        if g.head == g.tail {
+            return false;
+        }
+        g.ring[g.tail & STAMP_RING_MASK]
+            .producers
+            .iter()
+            .flatten()
+            .any(|p| !shim::fence_is_signaled(p.raw()))
+    }
+
     pub(crate) fn set_producer(&self, stamp: u64, producer: &Fence) {
         let mut g = self.inner.lock();
         let mut i = g.tail;

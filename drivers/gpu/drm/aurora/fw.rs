@@ -1093,7 +1093,14 @@ impl Firmware {
         let mut waited = 0u32;
         loop {
             let avoid = if is_classic {
-                0
+                let pipes = self.classic_comp_pipes.lock();
+                let mut mask = 0u128;
+                for (i, p) in pipes.iter().enumerate() {
+                    if i < 128 && p.as_ref().is_some_and(|p| p.pin.pin_count() > 0) {
+                        mask |= 1u128 << i;
+                    }
+                }
+                mask
             } else {
                 avoid_mask(self.killed_sched_pages.lock().killed_mask(), self.spec.is_m5_family())
             };

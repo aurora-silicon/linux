@@ -2520,11 +2520,11 @@ mod suite {
     fn test_classic_cross_queue_pin_and_adoption() {
         use kernel::dma_fence::RawDmaFence;
         use kernel::sync::Arc;
-        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x8132] {
+        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132] {
             let spec = ok!(chip::lookup_by_id(chip_id));
             checks!(
                 spec.firmware_cross_waits(),
-                !spec.firmware_render_cross_waits(),
+                spec.firmware_render_cross_waits(),
                 !spec.compute_visible_completion(),
             );
         }
@@ -2535,7 +2535,7 @@ mod suite {
 
         let prod_slot = stamp_slot!(21);
         let cons_slot = stamp_slot!(22);
-        let (pf, _) = ok!(prod_slot.push(true));
+        let (pf, p1) = ok!(prod_slot.push(true));
         let (cf, c_stamp) = ok!(cons_slot.push(true));
         fence::export_source(
             &pf,
@@ -2553,18 +2553,32 @@ mod suite {
             [const { None }; 2];
         /* Own event_id is skipped for compute self-waits. */
         eqs!(waits.peek_classic_sources(true, 0, Some(0x21), &mut out) => 0);
-        /* Foreign queue sees the source. */
+        /* Foreign queue sees the source; settling + marking taken records per-engine consumption
+         * for this reset generation only so subsequent cmds in a multi-cmd kick do not re-check
+         * already-emitted foreign waits against local barriers. */
+        assert!(waits.settled(true, 0, 7));
+        checks!(!waits.is_taken(true, 0, 7), !waits.is_taken(false, 0, 7));
         eqs!(waits.peek_classic_sources(true, 0, Some(0x22), &mut out) => 1);
         waits.mark_classic_taken(true, 0);
+        checks!(
+            waits.is_taken(true, 0, 7),
+            !waits.is_taken(false, 0, 7),
+            !waits.is_taken(true, 0, 8),
+        );
         eqs!(waits.peek_classic_sources(true, 0, Some(0x22), &mut out) => 0);
 
-        /* Pin held by consumer StampSlot drops to 0 on retirement. */
+        /* Pin held by consumer StampSlot drops to 0 on retirement; head_waiting_on_producer
+         * tracks unsignaled firmware producers so watchdog / long-compute accounting pauses. */
         pin.pins.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let guard = fw::ClassicPipePinGuard(Arc::clone(&pin));
         eqs!(pin.pin_count() => 1);
+        checks!(!cons_slot.head_waiting_on_producer());
         cons_slot.set_producer(c_stamp, &pf);
         cons_slot.set_classic_pin(c_stamp, guard);
+        checks!(cons_slot.head_waiting_on_producer());
         eqs!(pin.pin_count() => 1);
+        eqs!(prod_slot.retire_hardirq(p1, 1) => 1);
+        checks!(!cons_slot.head_waiting_on_producer());
         eqs!(cons_slot.retire_hardirq(c_stamp, 1) => 1);
         eqs!(pin.pin_count() => 0);
         assert!(shim::fence_is_signaled(cf.raw()));
@@ -2615,7 +2629,37 @@ mod suite {
         let repinned = fw::pin_classic_producer_in(&table, 0x21, 43, 8);
         assert!(repinned.is_some());
         eqs!(pin.pin_count() => 1);
-        drop(repinned);
+        let guard = ok!(repinned);
+        checks!(!guard.is_render(), !guard.had_initbm());
+        eqs!(guard.barrier_stamp_va(false) => 0x70_0001_0000,
+             guard.barrier_stamp_va(true) => 0x70_0001_0000);
+        drop(guard);
+
+        /* Render producer pin: render->render uses fw_stamp_va, render->compute uses
+         * user_stamp_va, had_initbm tracks pending InitBM across stamps. */
+        let rpin = ok!(fw::ClassicPipePin::new_render(0x11, 0x70_0003_0000, 0x70_0004_0000));
+        rpin.had_initbm.store(true, core::sync::atomic::Ordering::Release);
+        rpin.rgen.store(9, core::sync::atomic::Ordering::Relaxed);
+        rpin.vm_id.store(44, core::sync::atomic::Ordering::Release);
+        let mut rtable: [Option<Arc<fw::ClassicPipePin>>; 0x12] = [const { None }; 0x12];
+        rtable[0x11] = Some(Arc::clone(&rpin));
+        let rguard = ok!(fw::pin_classic_producer_in(&rtable, 0x11, 44, 9));
+        checks!(rguard.is_render(), rguard.had_initbm());
+        eqs!(rguard.barrier_stamp_va(true) => 0x70_0004_0000,
+             rguard.barrier_stamp_va(false) => 0x70_0003_0000);
+        drop(rguard);
+
+        /* StampSlot::has_initbm_pending tracks active InitBM renders until retired. */
+        let rslot = stamp_slot!(0x71);
+        let live = ok!(Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL));
+        let (_rf1, rs1) = ok!(rslot.push(true));
+        checks!(!rslot.has_initbm_pending());
+        rslot.note_initbm(rs1, &live);
+        let (_rf2, rs2) = ok!(rslot.push(true));
+        checks!(rslot.has_initbm_pending());
+        eqs!(rslot.retire_hardirq(rs1, 1) => 1);
+        checks!(!rslot.has_initbm_pending());
+        eqs!(rslot.retire_hardirq(rs2, 2) => 1);
         eqs!(pin.pin_count() => 0);
     }
 
