@@ -216,7 +216,12 @@ fn node_entry(node: &[u8], index: usize, fixed: bool) -> Result<(&[u8], &[u8])> 
         .ok_or(EINVAL)?;
     let table_len = le16(node, 42)? as usize;
     let key_start = toc.checked_add(table_len).ok_or(EINVAL)?;
-    let val_end = BLOCK - if flags & NODE_ROOT != 0 { ROOT_INFO_SIZE } else { 0 };
+    let val_end = BLOCK
+        - if flags & NODE_ROOT != 0 {
+            ROOT_INFO_SIZE
+        } else {
+            0
+        };
     let stride = if fixed { 4 } else { 8 };
     let table_bytes = count.checked_mul(stride).ok_or(EINVAL)?;
     if key_start > val_end || toc.checked_add(table_bytes).ok_or(EINVAL)? > key_start {
@@ -248,15 +253,10 @@ fn node_entry(node: &[u8], index: usize, fixed: bool) -> Result<(&[u8], &[u8])> 
     Ok((&node[ks..ke], &node[vs..ve]))
 }
 
-fn omap_lookup<I: ApfsIo>(
-    file: &I,
-    size: u64,
-    omap_paddr: u64,
-    oid: u64,
-    xid: u64,
-) -> Result<u64> {
+fn omap_lookup<I: ApfsIo>(file: &I, size: u64, omap_paddr: u64, oid: u64, xid: u64) -> Result<u64> {
     let omap = read_object(file, size, omap_paddr)?;
     if le64(&omap, 8)? != omap_paddr
+        || le64(&omap, 16)? > xid
         || le32(&omap, 24)? != PHYSICAL | TYPE_OMAP
         || le32(&omap, 40)? != PHYSICAL | TYPE_BTREE
     {
@@ -265,6 +265,7 @@ fn omap_lookup<I: ApfsIo>(
     let tree_paddr = le64(&omap, 48)?;
     let tree = read_object(file, size, tree_paddr)?;
     if le64(&tree, 8)? != tree_paddr
+        || le64(&tree, 16)? > xid
         || le32(&tree, 24)? != PHYSICAL | TYPE_BTREE
         || le32(&tree, 28)? != SUBTYPE_OMAP
     {
@@ -272,10 +273,16 @@ fn omap_lookup<I: ApfsIo>(
     }
     validate_root_leaf(&tree, true)?;
     let mut selected: Option<(u64, u32, u32, u64)> = None;
+    let mut previous: Option<(u64, u64)> = None;
     for i in 0..le32(&tree, 36)? as usize {
         let (key, val) = node_entry(&tree, i, true)?;
+        let key_oid = le64(key, 0)?;
         let key_xid = le64(key, 8)?;
-        if le64(key, 0)? == oid && key_xid <= xid && selected.is_none_or(|v| key_xid > v.0) {
+        if previous.is_some_and(|p| p >= (key_oid, key_xid)) {
+            return Err(EINVAL);
+        }
+        previous = Some((key_oid, key_xid));
+        if key_oid == oid && key_xid <= xid && selected.is_none_or(|v| key_xid > v.0) {
             selected = Some((key_xid, le32(val, 0)?, le32(val, 4)?, le64(val, 8)?));
         }
     }
@@ -400,7 +407,7 @@ fn validate_gl_inode(val: &[u8]) -> Result<(u64, u64)> {
             if len < 24 || dstream_size.is_some() {
                 return Err(EINVAL);
             }
-            if le64(fields, data + 16)? != 0 {
+            if le64(fields, data + 8)? != FILE_SIZE || le64(fields, data + 16)? != 0 {
                 return Err(ENOTSUPP);
             }
             dstream_size = Some(le64(fields, data)?);
@@ -760,7 +767,12 @@ mod tests {
         put16(&mut b, 40, 0);
         put16(&mut b, 42, table_len as u16);
         let key_start = 56 + table_len;
-        let val_end = BLOCK - if flags & NODE_ROOT != 0 { ROOT_INFO_SIZE } else { 0 };
+        let val_end = BLOCK
+            - if flags & NODE_ROOT != 0 {
+                ROOT_INFO_SIZE
+            } else {
+                0
+            };
         let mut ko = 0usize;
         let mut vo = 0usize;
         for (i, (k, v)) in entries.iter().enumerate() {
@@ -795,12 +807,18 @@ mod tests {
         inode_internal_flags: u64,
         include_dstream: bool,
         dstream_size: u64,
+        dstream_alloced_size: u64,
         dstream_crypto_id: u64,
         inode_private_id: u64,
         extent_key_type: u64,
         extent_extra_key_byte: bool,
         extent_paddr: u64,
         extent_crypto_id: u64,
+        container_omap_xid: u64,
+        container_omap_tree_xid: u64,
+        vol_omap_xid: u64,
+        vol_omap_tree_xid: u64,
+        vol_omap_extra_entry: Option<(u64, u64, u64)>,
         vol_omap_flags: u32,
         vol_omap_paddr_override: Option<u64>,
         fs_node_flags: u16,
@@ -822,12 +840,18 @@ mod tests {
                 inode_internal_flags: 0,
                 include_dstream: true,
                 dstream_size: FILE_SIZE,
+                dstream_alloced_size: FILE_SIZE,
                 dstream_crypto_id: 0,
                 inode_private_id: TEST_GL_PRIVATE_ID,
                 extent_key_type: REC_FILE_EXTENT,
                 extent_extra_key_byte: false,
                 extent_paddr: TEST_GL_EXTENT_PADDR,
                 extent_crypto_id: 0,
+                container_omap_xid: TEST_XID,
+                container_omap_tree_xid: TEST_XID,
+                vol_omap_xid: TEST_XID,
+                vol_omap_tree_xid: TEST_XID,
+                vol_omap_extra_entry: None,
                 vol_omap_flags: 0,
                 vol_omap_paddr_override: None,
                 fs_node_flags: NODE_ROOT | NODE_LEAF,
@@ -875,7 +899,7 @@ mod tests {
             set_header(
                 &mut comap,
                 TEST_CONTAINER_OMAP_PADDR,
-                TEST_XID,
+                self.container_omap_xid,
                 PHYSICAL | TYPE_OMAP,
                 0,
             );
@@ -897,7 +921,7 @@ mod tests {
             set_header(
                 &mut comap_tree,
                 TEST_CONTAINER_OMAP_TREE_PADDR,
-                TEST_XID,
+                self.container_omap_tree_xid,
                 PHYSICAL | TYPE_BTREE,
                 SUBTYPE_OMAP,
             );
@@ -908,7 +932,7 @@ mod tests {
             set_header(
                 &mut vomap,
                 TEST_VOL_OMAP_PADDR,
-                TEST_XID,
+                self.vol_omap_xid,
                 PHYSICAL | TYPE_OMAP,
                 0,
             );
@@ -926,12 +950,22 @@ mod tests {
             let root_paddr = self.vol_omap_paddr_override.unwrap_or(TEST_FS_ROOT_PADDR);
             push_bytes(&mut v, &root_paddr.to_le_bytes())?;
             vomap_entries.push((k, v), GFP_KERNEL)?;
+            if let Some((extra_oid, extra_xid, extra_paddr)) = self.vol_omap_extra_entry {
+                let mut ek = KVec::new();
+                push_bytes(&mut ek, &extra_oid.to_le_bytes())?;
+                push_bytes(&mut ek, &extra_xid.to_le_bytes())?;
+                let mut ev = KVec::new();
+                push_bytes(&mut ev, &0u32.to_le_bytes())?;
+                push_bytes(&mut ev, &(BLOCK as u32).to_le_bytes())?;
+                push_bytes(&mut ev, &extra_paddr.to_le_bytes())?;
+                vomap_entries.push((ek, ev), GFP_KERNEL)?;
+            }
             let mut vomap_tree =
                 make_btree_node(&vomap_entries, NODE_ROOT | NODE_LEAF | NODE_FIXED, true)?;
             set_header(
                 &mut vomap_tree,
                 TEST_VOL_OMAP_TREE_PADDR,
-                TEST_XID,
+                self.vol_omap_tree_xid,
                 PHYSICAL | TYPE_BTREE,
                 SUBTYPE_OMAP,
             );
@@ -986,7 +1020,10 @@ mod tests {
 
             // 1) REC_DIR entry in ROOT_DIR.
             let mut dk = KVec::new();
-            push_bytes(&mut dk, &((REC_DIR << KEY_TYPE_SHIFT) | ROOT_DIR).to_le_bytes())?;
+            push_bytes(
+                &mut dk,
+                &((REC_DIR << KEY_TYPE_SHIFT) | ROOT_DIR).to_le_bytes(),
+            )?;
             let name_len = (self.name.len() + 1) as u32;
             if self.hashed_dir {
                 push_bytes(&mut dk, &name_len.to_le_bytes())?;
@@ -1028,7 +1065,7 @@ mod tests {
                 iv.push(0, GFP_KERNEL)?;
                 push_bytes(&mut iv, &40u16.to_le_bytes())?;
                 push_bytes(&mut iv, &self.dstream_size.to_le_bytes())?;
-                push_bytes(&mut iv, &self.dstream_size.to_le_bytes())?;
+                push_bytes(&mut iv, &self.dstream_alloced_size.to_le_bytes())?;
                 push_bytes(&mut iv, &self.dstream_crypto_id.to_le_bytes())?;
                 push_bytes(&mut iv, &0u64.to_le_bytes())?;
                 push_bytes(&mut iv, &0u64.to_le_bytes())?;
@@ -1227,6 +1264,62 @@ mod tests {
         let img4 = cfg4.build()?;
         assert_eq!(locate_io(&img4, false), Err(EINVAL));
         assert_eq!(locate_io(&img4, true), Err(EINVAL));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_future_omap_xid_unordered_or_duplicate_omap_keys_and_bad_alloced_size() -> Result<()>
+    {
+        // Future-xid container omap and container omap tree.
+        let mut cfg = FixtureCfg::valid();
+        cfg.container_omap_xid = TEST_XID + 1;
+        assert_eq!(locate_io(&cfg.build()?, false), Err(EINVAL));
+
+        let mut cfg2 = FixtureCfg::valid();
+        cfg2.container_omap_tree_xid = TEST_XID + 1;
+        assert_eq!(locate_io(&cfg2.build()?, false), Err(EINVAL));
+
+        // Future-xid volume omap and volume omap tree.
+        let mut cfg3 = FixtureCfg::valid();
+        cfg3.vol_omap_xid = TEST_XID + 1;
+        assert_eq!(locate_io(&cfg3.build()?, false), Err(EINVAL));
+
+        let mut cfg4 = FixtureCfg::valid();
+        cfg4.vol_omap_tree_xid = TEST_XID + 1;
+        assert_eq!(locate_io(&cfg4.build()?, false), Err(EINVAL));
+
+        // Duplicate (oid, xid) entry in OMAP leaf pointing at a conflicting block.
+        let mut cfg5 = FixtureCfg::valid();
+        cfg5.vol_omap_extra_entry = Some((TEST_FS_ROOT_OID, TEST_XID, TEST_FS_ROOT_PADDR + 1));
+        assert_eq!(locate_io(&cfg5.build()?, false), Err(EINVAL));
+
+        // Unsorted OMAP leaf entries (lower oid or lower xid for same oid).
+        let mut cfg6 = FixtureCfg::valid();
+        cfg6.vol_omap_extra_entry = Some((TEST_FS_ROOT_OID - 1, TEST_XID, TEST_FS_ROOT_PADDR + 1));
+        assert_eq!(locate_io(&cfg6.build()?, false), Err(EINVAL));
+
+        let mut cfg7 = FixtureCfg::valid();
+        cfg7.vol_omap_extra_entry = Some((TEST_FS_ROOT_OID, TEST_XID - 1, TEST_FS_ROOT_PADDR + 1));
+        assert_eq!(locate_io(&cfg7.build()?, false), Err(EINVAL));
+
+        // Strictly ascending extra OMAP entry remains valid.
+        let mut cfg8 = FixtureCfg::valid();
+        cfg8.vol_omap_extra_entry = Some((TEST_FS_ROOT_OID + 1, TEST_XID, TEST_FS_ROOT_PADDR + 1));
+        assert_eq!(
+            locate_io(&cfg8.build()?, false),
+            Ok(TEST_GL_EXTENT_PADDR * BLOCK as u64)
+        );
+
+        // Mismatched XFIELD_DSTREAM alloced_size (< FILE_SIZE and > FILE_SIZE).
+        let mut cfg9 = FixtureCfg::valid();
+        cfg9.dstream_alloced_size = FILE_SIZE - BLOCK as u64;
+        assert_eq!(locate_io(&cfg9.build()?, false), Err(ENOTSUPP));
+        assert_eq!(locate_io(&cfg9.build()?, true), Err(ENOTSUPP));
+
+        let mut cfg10 = FixtureCfg::valid();
+        cfg10.dstream_alloced_size = FILE_SIZE + BLOCK as u64;
+        assert_eq!(locate_io(&cfg10.build()?, false), Err(ENOTSUPP));
+        assert_eq!(locate_io(&cfg10.build()?, true), Err(ENOTSUPP));
         Ok(())
     }
 }

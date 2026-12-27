@@ -10,6 +10,7 @@
 /dts-v1/;
 
 #include "t6032.dtsi"
+#include "t6032-aurora.dtsi"
 
 / {
 	compatible = "apple,j575d", "apple,t6032", "apple,arm-platform";

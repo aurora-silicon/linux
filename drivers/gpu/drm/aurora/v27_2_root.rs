@@ -82,6 +82,8 @@ pub(crate) const HW_PERF_INDEX_MAP_OFF: usize = 0x1ae4;
 pub(crate) const HW_PERF_ROWS: usize = 16;
 pub(crate) const HW_PERF_ROW_STRIDE: usize = 0x40;
 pub(crate) const HW_PERF_LANES: usize = 16;
+pub(crate) const V27_2_MAX_VOLT_RAILS: usize = 8;
+const _: () = assert!(V27_2_MAX_VOLT_RAILS <= HW_PERF_LANES);
 
 /// Hardware block header offsets.
 pub(crate) const HW_CHIP_ID_OFF: usize = 0xfb0;
@@ -941,14 +943,14 @@ pub(crate) fn put_v27_2_queue_header(
 pub(crate) struct V27_2PState {
     pub(crate) freq_hz: u32,
     pub(crate) pwr_mw: u32,
-    pub(crate) volt_mv: [u32; 4],
+    pub(crate) volt_mv: [u32; V27_2_MAX_VOLT_RAILS],
     pub(crate) volt_count: usize,
-    pub(crate) sram_mv: [u32; 4],
+    pub(crate) sram_mv: [u32; V27_2_MAX_VOLT_RAILS],
 }
 
 impl V27_2PState {
     pub(crate) fn max_volt_mv(&self) -> u32 {
-        let n = self.volt_count.min(4);
+        let n = self.volt_count.min(V27_2_MAX_VOLT_RAILS);
         let mut max_v = 0u32;
         for &v in &self.volt_mv[..n] {
             if v > max_v {
@@ -1208,6 +1210,9 @@ fn put_aux_pstates(
     put_u32(hw, at + v27_2_abi::AUX_PSTATE_TOP, top);
     put_u32(hw, at + v27_2_abi::AUX_PSTATE_CAP, top);
     for (row, st) in states.iter().enumerate() {
+        if st.volt_count == 0 || st.volt_count > V27_2_MAX_VOLT_RAILS {
+            return Err(EINVAL);
+        }
         let lanes = st.volt_count.min(v27_2_abi::AUX_PSTATE_LANES);
         put_u32(
             hw,
@@ -1455,10 +1460,10 @@ pub(crate) fn populate_v27_2_hwdata(
         HW_PERF_LANES
     };
     for (i, st) in states.iter().enumerate() {
-        let rails = st.volt_count.min(4);
-        if rails == 0 {
+        if st.volt_count == 0 || st.volt_count > V27_2_MAX_VOLT_RAILS {
             return Err(EINVAL);
         }
+        let rails = st.volt_count;
         put_u32(hw, HW_PERF_FREQUENCY_OFF + i * 4, st.freq_hz / 1_000_000);
         put_u32(hw, HW_PERF_SCALE_OFF + i * 4, soc.sram_k.to_bits());
         for lane in 0..HW_PERF_LANES {
