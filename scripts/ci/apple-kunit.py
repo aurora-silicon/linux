@@ -70,6 +70,8 @@ SUITES = [
     ('apple-soc-edac', 'drivers/edac/apple_soc_edac.kunitconfig', False, ['drivers/edac/apple_soc_edac*'], []),
     ('gpio-macsmc', 'drivers/gpio/gpio-macsmc.kunitconfig', False,
      ['drivers/gpio/gpio-macsmc*', 'drivers/mfd/macsmc*'], []),
+    ('leds-macsmc', 'drivers/leds/leds-macsmc.kunitconfig', False,
+     ['drivers/leds/leds-macsmc*', 'drivers/mfd/macsmc*'], []),
     ('macsmc-reboot', 'drivers/power/reset/macsmc-reboot.kunitconfig', False,
      ['drivers/power/reset/macsmc-reboot*', 'drivers/mfd/macsmc*'], []),
     ('rtc-macsmc', 'drivers/rtc/rtc-macsmc.kunitconfig', False, ['drivers/rtc/rtc-macsmc*', 'drivers/mfd/macsmc*'], []),
