@@ -1429,6 +1429,16 @@ impl Runtime {
         false
     }
 
+    /// Re-notify published queues, fragment first, without posting another command.
+    fn kick_render(state: &mut State) -> Result {
+        for dm in [FRAGMENT, TILER] {
+            if state.root.render_queue_announced(dm) {
+                state.peer.as_mut().send_message(EP_DOORBELL, RootV27_2::render_kick(dm))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Handle transient `EBUSY` from submission-ring staging without failing the packet
     /// immediately. Arms a bounded delayed retry capped at `COMMAND_TIMEOUT_MS`; returns `true`
     /// once the wait expires and the front packet has been failed so `pump()` can continue.
@@ -1436,15 +1446,7 @@ impl Runtime {
         match FirmwareWait::kick_due(&mut state.waiting_ring) {
             Ok(true) => {
                 let kick_err = if paired {
-                    [FRAGMENT, TILER]
-                        .into_iter()
-                        .filter(|&dm| state.root.render_queue_announced(dm))
-                        .try_for_each(|dm| {
-                            state
-                                .peer
-                                .as_mut()
-                                .send_message(EP_DOORBELL, RootV27_2::render_kick(dm))
-                        })
+                    Self::kick_render(state)
                 } else {
                     state
                         .peer
@@ -1860,6 +1862,51 @@ impl Runtime {
             }
             late_retry = !(ta_done && fs_done);
         }
+        if !(ta_done && fs_done) && started.elapsed() > Delta::from_millis(COMMAND_TIMEOUT_MS) {
+            use g14_v27_2_abi::RenderTimeout;
+
+            dev_err!(self.dev, "GPU: render timed out: TA retired={} fragment retired={}\n",
+                     ta_done, fs_done);
+            // A lost doorbell or a delayed retirement need not produce another interrupt.
+            // Keep publication frozen under the state lock for one phase-1 window. Never
+            // restart this deadline on partial progress or infer retirement from time.
+            let start = Instant::<Monotonic>::now();
+            let mut kicked = false;
+            loop {
+                let phase = state.root.recovery_phase()?;
+                let expired = doomed.is_some()
+                    || start.elapsed() >= Delta::from_millis(PHASE1_WAIT_MS);
+                match g14_v27_2_abi::render_timeout(phase, ta_done, fs_done, expired) {
+                    RenderTimeout::Retire => break,
+                    RenderTimeout::Recover => {
+                        if self.recover(state, ETIMEDOUT, -1)? { return Ok(true); }
+                        return Err(ETIMEDOUT);
+                    }
+                    RenderTimeout::Fail => {
+                        self.log_silent_hang(state, "render");
+                        return Err(ETIMEDOUT);
+                    }
+                    RenderTimeout::Recheck => {}
+                }
+                if !kicked {
+                    // The original submission is live even if the reminder fails.
+                    if let Err(err) = Self::kick_render(state) {
+                        dev_warn!(self.dev, "GPU: render doorbell retry failed: {:?}\n", err);
+                    }
+                    kicked = true;
+                }
+                fsleep(Delta::from_millis(1));
+                if state.peer.is_crashed() { return Err(EIO); }
+                let _ = state.root.drain();
+                self.process_events(state)?;
+                if let Some((error, slot)) = state.firmware_error.take() {
+                    if self.recover(state, error, slot)? { return Ok(true); }
+                    if !state.ledger.report_answered() { return Err(ETIMEDOUT); }
+                }
+                ta_done = done(&state.root, TILER)?;
+                fs_done = done(&state.root, FRAGMENT)?;
+            }
+        }
         if ta_done && fs_done {
             let flight = state.rendering.remove(0).map_err(|_| EIO)?;
             if let Some(next) = state.rendering.first_mut() {
@@ -1886,21 +1933,6 @@ impl Runtime {
                 flight.packet.release_guard();
             }
             return Ok(true);
-        } else if started.elapsed() > Delta::from_millis(COMMAND_TIMEOUT_MS) {
-            dev_err!(self.dev, "GPU: render timed out: TA retired={} fragment retired={}\n", ta_done, fs_done);
-            if g14_v27_2_abi::command_timeout_action(state.root.recovery_phase()?)
-                == g14_v27_2_abi::TimeoutAction::Recover
-            {
-                // The firmware has a round open whose event was not seen. Recovery blames the
-                // work it stopped and waits until that left its queue. Then retire again, so a
-                // stopped render's fence is signalled and the queue behind it runs without
-                // waiting for another message; an innocent render got its clock restarted.
-                if self.recover(state, ETIMEDOUT, -1)? {
-                    return Ok(true);
-                }
-            }
-            self.log_silent_hang(state, "render");
-            return Err(ETIMEDOUT);
         }
         if late_retry {
             self.notify.retry();

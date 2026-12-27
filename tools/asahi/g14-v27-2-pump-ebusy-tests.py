@@ -71,6 +71,7 @@ def build_harness(mutation=None):
 
     g14_consts = '\n'.join([
         extract_line(g14_src, 'const EP_DOORBELL:'),
+        extract_line(g14_src, 'const PHASE1_WAIT_MS:'),
         extract_line(g14_src, 'const COMMAND_TIMEOUT_MS:'),
         extract_line(g14_src, 'const STOP_DRAIN_MS:'),
         extract_line(g14_src, 'const RETIRE_WAIT_US:'),
@@ -101,6 +102,7 @@ def build_harness(mutation=None):
         'free_slots': extract_item(rt_impl, '    fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {'),
         'try_bind_vm': extract_item(rt_impl, '    fn try_bind_vm(&self, vm: &mmu::Vm) -> core::result::Result<mmu::VmBind, PublishError> {'),
         'handle_bind_busy': extract_item(rt_impl, '    fn handle_bind_busy(&self, state: &mut State, packet: &Arc<Packet>) -> bool {'),
+        'kick_render': extract_item(rt_impl, '    fn kick_render('),
         'handle_ring_busy': extract_item(rt_impl, '    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {'),
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
@@ -571,6 +573,8 @@ mod gpu {{
         pub render_published: Arc<AtomicUsize>,
         pub compute_retired: Arc<AtomicU32>,
         pub compute_stamp: Arc<AtomicU32>,
+        pub phase_one_at: Option<i64>,
+        pub render_done_at: Option<i64>,
         pub render_done_flags: Arc<[AtomicBool; 2]>,
         pub render_stamps: Arc<[AtomicU32; 2]>,
         pub render_targets: [AtomicU32; 2],
@@ -590,6 +594,8 @@ mod gpu {{
                 render_published: Arc::new(AtomicUsize::new(0)),
                 compute_retired: Arc::new(AtomicU32::new(0)),
                 compute_stamp: Arc::new(AtomicU32::new(0)),
+                phase_one_at: None,
+                render_done_at: None,
                 render_done_flags: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
                 render_stamps: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
                 render_targets: [AtomicU32::new(0), AtomicU32::new(0)],
@@ -666,12 +672,17 @@ mod gpu {{
             }})
         }}
         pub fn render_done(&self, dm: usize, _target: u32, _stamp: event::EventValue) -> Result<bool> {{
+            if self.render_done_at.is_some_and(|at| super::NOW_US.load(Ordering::SeqCst) >= at) {{
+                return Ok(true);
+            }}
             Ok(self.render_done_flags[dm].load(Ordering::SeqCst))
         }}
         pub fn render_retired(&self, dm: usize, _target: u32) -> Result<bool> {{
             Ok(self.render_done_flags[dm].load(Ordering::SeqCst))
         }}
-        pub fn recovery_phase(&self) -> Result<u32> {{ Ok(0) }}
+        pub fn recovery_phase(&self) -> Result<u32> {{
+            Ok(u32::from(self.phase_one_at.is_some_and(|at| super::NOW_US.load(Ordering::SeqCst) >= at)))
+        }}
         pub fn firmware_running(&self) -> Result<u32> {{ Ok(0) }}
         pub fn log_timeout(&self, _dev: &()) {{}}
     }}
@@ -1056,6 +1067,8 @@ impl DelayedWork {{
 {vm_failed_fn}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) enum RenderTimeout', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn render_timeout(')}
 {clpc_ceiling_fn}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
@@ -1272,7 +1285,14 @@ impl Runtime {{
     fn process_events(&self, _state: &mut State) -> Result {{ Ok(()) }}
     fn fail_doomed(&self, _state: &mut State, _packet: &Arc<Packet>, _err: Error) {{}}
     fn keep<T>(&self, _list: &mut KVec<T>, _flight: T) {{}}
-    fn recover(&self, _state: &mut State, _error: Error, _slot: i32) -> Result<bool> {{ Ok(false) }}
+    fn recover(&self, state: &mut State, error: Error, slot: i32) -> Result<bool> {{
+        if state.root.phase_one_at.is_some() {{
+            assert_eq!(state.root.recovery_phase(), Ok(1));
+            assert_eq!((error, slot), (ETIMEDOUT, -1));
+            return Err(EIO); // distinguish a failed handshake from a silent timeout
+        }}
+        Ok(false)
+    }}
     fn log_render_recovery(&self, _state: &State) {{
         self.render_recovery_logs.fetch_add(1, Ordering::SeqCst);
     }}
@@ -1772,6 +1792,57 @@ fn device_loss_reports() -> usize {{
         .count()
 }}
 
+fn test_late_render_completion_without_interrupt(send_err: Option<Error>) {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
+    rt.submit(pkt.clone()).unwrap();
+    advance_ms(COMMAND_TIMEOUT_MS + 1);
+    {{
+        let mut guard = rt.state.lock();
+        let state = guard.as_mut().unwrap();
+        state.root.render_done_at = Some(NOW_US.load(Ordering::SeqCst) + 2000);
+        state.peer.send_err = send_err;
+        state.peer.kicks.clear();
+    }}
+    rt.service();
+    assert_eq!(pkt.outcome(), Some(Ok(())));
+    assert!(rt.healthy());
+    assert_eq!(device_loss_reports(), 0);
+    let guard = rt.state.lock();
+    let state = guard.as_ref().unwrap();
+    if send_err.is_none() {{
+        assert_eq!(state.peer.kicks, [RootV27_2::render_kick(FRAGMENT), RootV27_2::render_kick(TILER)]);
+    }} else {{
+        assert!(state.peer.kicks.is_empty());
+    }}
+    assert_eq!(state.root.render_published.load(Ordering::SeqCst), 2);
+    assert!(state.rendering.is_empty());
+}}
+
+fn test_phase_one_without_interrupt(delay_ms: i64) {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
+    rt.submit(pkt.clone()).unwrap();
+    advance_ms(COMMAND_TIMEOUT_MS + 1);
+    let at = NOW_US.load(Ordering::SeqCst) + delay_ms * 1000;
+    {{
+        let mut guard = rt.state.lock();
+        let state = guard.as_mut().unwrap();
+        state.root.phase_one_at = Some(at);
+        state.peer.kicks.clear();
+    }}
+    rt.service();
+    assert_eq!(NOW_US.load(Ordering::SeqCst), at);
+    assert_eq!(pkt.outcome(), Some(Err(EIO)));
+    assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
+    let guard = rt.state.lock();
+    let state = guard.as_ref().unwrap();
+    assert_eq!(state.peer.kicks.len(), if delay_ms == 0 {{ 0 }} else {{ 2 }});
+    assert_eq!(state.rendering.len(), 1);
+}}
+
 fn test_silent_fragment_timeout_reports_device_loss_once() {{
     reset_clock();
     let rt = Runtime::new();
@@ -1792,7 +1863,16 @@ fn test_silent_fragment_timeout_reports_device_loss_once() {{
     assert_eq!(device_loss_reports(), 0);
 
     advance_ms(2);
+    let start = NOW_US.load(Ordering::SeqCst);
     rt.service();
+    assert_eq!(NOW_US.load(Ordering::SeqCst) - start, PHASE1_WAIT_MS * 1000);
+    {{
+        let guard = rt.state.lock();
+        let state = guard.as_ref().unwrap();
+        assert_eq!(state.peer.kicks.len(), 4); // one initial pair and one reminder
+        assert_eq!(state.root.render_published.load(Ordering::SeqCst), 2);
+        assert_eq!(state.rendering.len(), 1);
+    }}
     assert_eq!(pkt.outcome(), Some(Err(ETIMEDOUT)));
     assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
     assert!(!rt.healthy());
@@ -2201,6 +2281,10 @@ fn main() {{
     test_pre_publication_errors_do_not_poison_vm_status();
     test_multi_command_packet_inflight_prefix_defers_fail_packet();
     test_multi_command_packet_retired_prefix_then_tail_fails();
+    test_late_render_completion_without_interrupt(None);
+    test_late_render_completion_without_interrupt(Some(EIO));
+    test_phase_one_without_interrupt(0);
+    test_phase_one_without_interrupt(PHASE1_WAIT_MS);
     test_silent_fragment_timeout_reports_device_loss_once();
     test_multi_command_packet_inflight_prefix_hang_still_poisons_vm();
     test_withdraw_front_and_nonfront_during_ebusy_wait();
@@ -2211,7 +2295,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 21 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 25 cases passed");
 }}
 '''
 

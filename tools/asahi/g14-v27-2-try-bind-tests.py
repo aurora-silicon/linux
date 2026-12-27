@@ -104,6 +104,7 @@ def build_harness(mutation=None):
     # Extract g14_v27_2 items.
     g14_consts = '\n'.join([
         extract_line(g14_src, 'const EP_DOORBELL:'),
+        extract_line(g14_src, 'const PHASE1_WAIT_MS:'),
         extract_line(g14_src, 'const COMMAND_TIMEOUT_MS:'),
         extract_line(g14_src, 'const STOP_DRAIN_MS:'),
         extract_line(g14_src, 'const RETIRE_WAIT_US:'),
@@ -139,6 +140,7 @@ def build_harness(mutation=None):
         'free_slots': extract_item(rt_impl, '    fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {'),
         'try_bind_vm': extract_item(rt_impl, '    fn try_bind_vm(&self, vm: &mmu::Vm)'),
         'handle_bind_busy': extract_item(rt_impl, '    fn handle_bind_busy(&self, state: &mut State, packet: &Arc<Packet>) -> bool {'),
+        'kick_render': extract_item(rt_impl, '    fn kick_render('),
         'handle_ring_busy': extract_item(rt_impl, '    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {'),
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
@@ -1136,6 +1138,8 @@ impl DelayedWork {{
 {pmgr_hooks}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) enum RenderTimeout', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn render_timeout(')}
 {clpc_ceiling_fn}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
