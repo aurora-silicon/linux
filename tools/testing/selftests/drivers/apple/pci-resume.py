@@ -27,12 +27,13 @@ struct pci_bus {
 };
 struct pci_dev {
   struct pci_bus *bus;
-  int devfn, error_state;
+  int devfn, error_state, current_state, pm_cap;
+  struct pci_bus *subordinate;
 };
 struct apple_pcie_port {
   int idx;
   bool cold_rp_state, powered, cold_dart, supports_clkreq;
-  bool pme_irq, pme_irq_disabled, link_failed;
+  bool pme_irq, pme_irq_disabled, link_failed, pwren;
   struct apple_pcie *pcie;
   unsigned int appclk, phy[1], pwren_on_ms;
 };
@@ -42,7 +43,10 @@ struct apple_pcie {
   unsigned long t6050_cold_lost, t6050_keep, t6050_parked;
   bool t6050_keep_early;
   bool t8122_native, cio_dart, cio_prepared, t6050_dart, hib_l1ss_held;
-  unsigned long t6050_cold_noirq, t6050_rescan;
+  unsigned long t6050_cold_noirq, t6050_rescan, t6050_replace;
+  int t6050_link_up;
+  bool lock, t6050_recycle_lock;
+  bool t6050_reset_before_sleep;
   unsigned int t6050_retired_fns, t6050_reset_slot;
 };
 struct pci_host_bridge {
@@ -64,13 +68,13 @@ typedef unsigned int u32;
 #define ktime_get() 0
 #define dev_info(...) ((void)start)
 #define dev_err(...) ((void)0)
-static bool locked, waited;
+static bool waited;
 static unsigned int clock_writes;
-#define mutex_lock(x) do { assert(!locked); locked = true; } while (0)
-#define mutex_unlock(x) do { assert(locked); locked = false; } while (0)
+#define mutex_lock(x) do { assert(!*(x)); *(x) = true; } while (0)
+#define mutex_unlock(x) do { assert(*(x)); *(x) = false; } while (0)
 #define T6050_COLD_PWREN_ON_DEFAULT_MS 150
 static void wait_for_port(struct apple_pcie_port *p, unsigned int ms) {
-  assert(!locked && p->link_failed);
+  assert(!host.lock && p->link_failed);
   unsigned int delay = PER_PORT_DELAY && p->pwren_on_ms ? p->pwren_on_ms : 150;
   assert(ms == delay || ms == 100);
   waited = ms == 100;
@@ -81,12 +85,12 @@ static void wait_for_port(struct apple_pcie_port *p, unsigned int ms) {
 #define PHY_LANE_CFG 0
 #define PHY_LANE_CFG_REFCLKCGEN_B31 BIT(31)
 static inline void apple_pcie_port_rmw_clear(struct apple_pcie_port *port, u32 bits, int reg) {
-  assert(locked && waited && !irqs && reg == PORT_APPCLK);
+  assert(host.lock && waited && !irqs && reg == PORT_APPCLK);
   port->appclk &= ~bits;
   clock_writes++;
 }
 static inline void rmw_set(u32 bits, u32 *reg) {
-  assert(locked && waited && !irqs);
+  assert(host.lock && waited && !irqs);
   *reg |= bits;
   clock_writes++;
 }
@@ -103,7 +107,7 @@ static inline void rmw_set(u32 bits, u32 *reg) {
 #define apple_pcie_port_readl(p, reg) 0
 #define apple_pcie_port_writel(p, value, reg) ((void)0)
 static int apple_pcie_t6050_port_link(struct apple_pcie_port *port) {
-  assert(locked && port->idx == 1 && port->link_failed);
+  assert(host.lock && port->idx == 1 && port->link_failed);
   wakes++;
   return fail_link ? -ENOLINK : 0;
 }
@@ -197,6 +201,62 @@ static int runtime_op(struct sdhci_pci_chip *chip) { runtime++; return 0; }
 
 """
 
+REPLACEMENT = r"""
+/* One permanently disconnected function after a failed early wake. */
+enum { OK, NO_ROOT, PM_ERROR, NO_BUS, POWER_ERROR, OLD_STATE, READ_ERROR, BAD_D0 };
+static int fault, refs, holds, removed, scans, plans, jobs;
+static bool queued, rescan_lock;
+static struct pci_bus bus;
+static struct pci_dev root_port, child;
+static int t6050_sd_port_wake = 4;
+struct work_struct;
+struct notifier_block;
+typedef uint16_t u16;
+#define __force
+#define PCI_D0 0
+#define PCI_PM_CTRL 4
+#define PCI_PM_CTRL_STATE_MASK 3
+static struct pci_host_bridge *pci_host_bridge_from_priv(struct apple_pcie *p) { return &bridge; }
+#define pci_get_domain_bus_and_slot(...) \
+  ((void)bridge, fault == NO_ROOT ? NULL : (++refs, &root_port))
+#define pci_dev_put(p) assert(refs-- == 1)
+#define pm_runtime_resume_and_get(d) (fault == PM_ERROR ? -EIO : (holds++, 0))
+#define pm_runtime_put(d) assert(holds-- == 1)
+#define lockdep_assert_not_held(m) assert(!*(m))
+static void pci_lock_rescan_remove(void) {
+  assert(!host.lock && !host.t6050_recycle_lock && !rescan_lock);
+  rescan_lock = true;
+}
+#define pci_unlock_rescan_remove() do { assert(rescan_lock); rescan_lock = false; } while (0)
+#define pci_set_power_state(p, s) (fault == POWER_ERROR ? -EIO : 0)
+#define pci_read_config_word(p, off, v) (*(v) = fault == BAD_D0 ? 3 : 0, fault == READ_ERROR)
+#define list_for_each_entry_safe_reverse(d, tmp, list, entry) for (tmp = NULL, d = &child; d; d = tmp)
+#define pci_stop_and_remove_bus_device(d) assert(rescan_lock && holds && !fault && !removed++)
+#define pci_restore_state(p) assert(rescan_lock && holds && removed)
+#define pci_rescan_bus(b) assert(rescan_lock && holds && removed && !scans++)
+#define list_empty(l) false
+#define apple_pcie_t6050_cold_rescan(p, port) assert(0)
+#define container_of(ptr, type, member) (&host)
+#define PM_POST_SUSPEND 1
+#define PM_SUSPEND_PREPARE 2
+#define NOTIFY_DONE 0
+#define NOTIFY_BAD (-EINVAL)
+#define notifier_from_errno(e) (e)
+#define apple_pcie_t6050_report_kept(p) ((void)0)
+#define queue_work(q, w) do { assert(!queued); queued = true; jobs++; } while (0)
+#define flush_work(w) do { \
+  if (queued) { queued = false; apple_pcie_t6050_unpark_work(NULL); } \
+} while (0)
+#define apple_pcie_t6050_ensure_dart(p) ((void)0)
+#define pm_suspend_default_s2idle() (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+#define pm_suspend_no_platform() false
+#define apple_pcie_t6050_plan_keep(p, lost) do { assert(!host.t6050_replace); plans++; } while (0)
+#define apple_pcie_t6050_park_cold(p) ((void)0)
+#define apple_pcie_t6050_watch_kept(p) ((void)0)
+#undef dev_info
+#define dev_info(...) ((void)found)
+"""
+
 TESTS = r"""
 
 static void remove_reader(struct sdhci_pci_slot *slot, int dead) {
@@ -230,9 +290,49 @@ static void test_reader(void) {
   puts("PASS 12 SDHCI runtime and removal cases");
 }
 
+static void test_replacement(void) {
+  /* Seven root failures and a healthy root, light or deep, worker done or queued. */
+  for (int i = 0; i < 32; i++) {
+    host = (struct apple_pcie){.t6050_keep = 2, .t6050_parked = 2, .t6050_cold_lost = 2};
+    ports[1].link_failed = true;
+    fault = i & 7;
+    root_port = (struct pci_dev){.pm_cap = 64, .current_state = fault == OLD_STATE ? 3 : 0,
+                                 .subordinate = fault == NO_BUS ? NULL : &bus};
+    pm_suspend_target_state = i & 8 ? PM_SUSPEND_TO_IDLE : PM_SUSPEND_MEM;
+    wakes = irqs = jobs = plans = scans = removed = 0;
+    assert(!apple_pcie_t6050_pm_notify(NULL, PM_POST_SUSPEND, NULL));
+    assert(queued);
+    if (i & 16)
+      flush_work(NULL);
+    /* PREPARE must drain the last POST and retry once before planning a park. */
+    int ret = apple_pcie_t6050_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
+    assert(!queued && !refs && !holds && !host.lock && !host.t6050_recycle_lock && !rescan_lock);
+    assert(!host.t6050_keep && !host.t6050_parked && wakes == 1 && irqs == 1);
+    if (fault) {
+      assert(ret == -EBUSY && jobs == 2 && !plans && !removed && !scans);
+      assert(host.t6050_replace == 2 && apple_pcie_prepare(NULL) == -EBUSY);
+      /* A notifier veto gets no POST. The next PREPARE can recover alone. */
+      fault = OK;
+      root_port.current_state = PCI_D0;
+      root_port.subordinate = &bus;
+      ret = apple_pcie_t6050_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
+      assert(jobs == 3);
+    } else {
+      assert(jobs == 1);
+    }
+    assert(!ret && !host.t6050_replace && plans == !(i & 8));
+    assert(!queued && !refs && !holds && !host.lock && !host.t6050_recycle_lock && !rescan_lock);
+    assert(wakes == 1 && irqs == 1 && removed == 1 && scans == 1);
+  }
+  host = (struct apple_pcie){0};
+  puts("PASS 32 late replacement and notifier retry cases");
+}
+
 int main(void) {
   test_reader();
-  /* Only a previously kept port still parked has disconnected functions.
+  ports[1].pcie = &host;
+  test_replacement();
+  /* Before late recovery, only a kept port still parked needs replacement.
    * A fresh keep has not parked yet. Removed ports can stay parked.
    */
   host.t6050_port = ports;
@@ -269,7 +369,6 @@ int main(void) {
   struct pci_dev reader = {&card, 0};
   ports[1].cold_rp_state = false;
   host.t6050_keep = 2;
-  ports[1].pcie = &host;
   /* A kept reader has no new probe to restore its clock policy. */
   for (unsigned v = 0; v < 24; v++) {
     enum apple_pcie_t6050_wake_phase phase = v / 8;
@@ -287,7 +386,7 @@ int main(void) {
     assert(apple_pcie_t6050_cold_wake(&host, &ports[1], phase) ==
            (fail_link ? -ENOLINK : 0));
     assert(ports[1].link_failed == fail_link && waited == !fail_link);
-    assert(!locked && clock_writes == (gate ? 2 : 0));
+    assert(!host.lock && clock_writes == (gate ? 2 : 0));
     assert(ports[1].appclk == (gate ? 1 : PORT_APPCLK_CGDIS | 1));
     assert(ports[1].phy[0] == (gate ? PHY_LANE_CFG_REFCLKCGEN_B31 | 2 : 2));
   }
@@ -448,6 +547,12 @@ def main():
     host += function(source, "static void apple_pcie_t6050_finish_removed(")
     host += function(source, "static void apple_pcie_t6050_unpark_kept(")
     host += function(source, "static int apple_pcie_prepare(")
+    host += REPLACEMENT
+    host += function(source, "static void apple_pcie_t6050_kept_recover(")
+    host += "\n#undef dev_info\n#define dev_info(...) ((void)0)\n"
+    host += function(source, "static void apple_pcie_t6050_unpark_cold(")
+    host += function(source, "static void apple_pcie_t6050_unpark_work(")
+    host += function(source, "static int apple_pcie_t6050_pm_notify(")
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
     mmc = args.source / "drivers/mmc/host"
     core += function(args.source / "include/linux/pci.h", "static inline bool pci_dev_is_disconnected(")

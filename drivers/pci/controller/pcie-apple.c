@@ -740,6 +740,8 @@ struct apple_pcie {
 	unsigned long		t6050_cold_lost;
 	/* Ports back up whose functions are still to be looked for, and whose root port is restored */
 	unsigned long		t6050_rescan;
+	/* Link back, but the old disconnected functions still need replacement. */
+	unsigned long		t6050_replace;
 	unsigned long		t6050_rp_restored;
 	/* This wake brought the radio's port back, its endpoint reset: the port stays up from here */
 	bool			t6050_woke;
@@ -7327,29 +7329,39 @@ static void apple_pcie_t6050_kept_recover(struct apple_pcie *pcie, struct apple_
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
 	struct pci_dev *rp, *dev, *tmp;
-	bool found = false;
+	bool found;
+	u16 pmcsr;
 
 	lockdep_assert_not_held(&pcie->t6050_recycle_lock);
 	rp = pci_get_domain_bus_and_slot(pci_domain_nr(bridge->bus), 0, PCI_DEVFN(port->idx, 0));
 	if (!rp)
 		return;
-	pm_runtime_get_sync(&rp->dev);
+	if (pm_runtime_resume_and_get(&rp->dev) < 0)
+		goto put_root;
+
 	pci_lock_rescan_remove();
-	if (rp->subordinate)
-		list_for_each_entry_safe_reverse(dev, tmp, &rp->subordinate->devices, bus_list)
-			pci_stop_and_remove_bus_device(dev);
-	/* Its config space as the PCI core saved it in the noirq suspend, never restored since */
-	pci_set_power_state(rp, PCI_D0);
+	/* A cached D0 can survive a power loss. Verify it before touching the bus. */
+	if (!rp->subordinate || pci_set_power_state(rp, PCI_D0) ||
+	    rp->current_state != PCI_D0)
+		goto unlock;
+	if (rp->pm_cap &&
+	    (pci_read_config_word(rp, rp->pm_cap + PCI_PM_CTRL, &pmcsr) ||
+	     (pmcsr & PCI_PM_CTRL_STATE_MASK) != (__force u16)PCI_D0))
+		goto unlock;
+
+	list_for_each_entry_safe_reverse(dev, tmp, &rp->subordinate->devices, bus_list)
+		pci_stop_and_remove_bus_device(dev);
+	pcie->t6050_replace &= ~BIT(port->idx);
 	pci_restore_state(rp);
-	if (rp->subordinate) {
-		pci_rescan_bus(rp->subordinate);
-		found = !list_empty(&rp->subordinate->devices);
-	}
-	pci_unlock_rescan_remove();
-	pm_runtime_put(&rp->dev);
-	pci_dev_put(rp);
+	pci_rescan_bus(rp->subordinate);
+	found = !list_empty(&rp->subordinate->devices);
 	dev_info(pcie->dev, "port %d: its functions %s after the sleep\n", port->idx,
 		 found ? "found again, as new devices" : "not found");
+unlock:
+	pci_unlock_rescan_remove();
+	pm_runtime_put(&rp->dev);
+put_root:
+	pci_dev_put(rp);
 }
 
 /*
@@ -7370,9 +7382,9 @@ static void apple_pcie_t6050_unpark_cold(struct apple_pcie *pcie)
 			apple_pcie_t6050_cold_rescan(pcie, port);
 			continue;
 		}
-		if (!(pcie->t6050_parked & BIT(port->idx)))
+		if (!((pcie->t6050_parked | pcie->t6050_replace) & BIT(port->idx)))
 			continue;
-		kept = pcie->t6050_keep & BIT(port->idx);
+		kept = (pcie->t6050_keep | pcie->t6050_replace) & BIT(port->idx);
 		if (!kept && !t6050_sd_port_wake) {
 			dev_info(pcie->dev, "port %d: stays parked after the sleep (t6050_sd_port_wake=0)\n",
 				 port->idx);
@@ -7389,9 +7401,16 @@ static void apple_pcie_t6050_unpark_cold(struct apple_pcie *pcie)
 				 port->idx);
 			continue;
 		}
+		if (pcie->t6050_replace & BIT(port->idx)) {
+			mutex_unlock(&pcie->t6050_recycle_lock);
+			apple_pcie_t6050_kept_recover(pcie, port);
+			continue;
+		}
 		wake_ret = apple_pcie_t6050_cold_wake(pcie, port, T6050_WAKE_LATE);
-		if (!wake_ret && kept)
+		if (!wake_ret && kept) {
 			pcie->t6050_keep &= ~BIT(port->idx);
+			pcie->t6050_replace |= BIT(port->idx);
+		}
 		mutex_unlock(&pcie->t6050_recycle_lock);
 		if (wake_ret)
 			continue;
@@ -7413,7 +7432,7 @@ static void apple_pcie_t6050_unpark_work(struct work_struct *work)
 {
 	struct apple_pcie *pcie = container_of(work, struct apple_pcie, t6050_unpark_work);
 
-	if (pcie->t6050_parked || pcie->t6050_rescan)
+	if (pcie->t6050_parked || pcie->t6050_rescan || pcie->t6050_replace)
 		apple_pcie_t6050_unpark_cold(pcie);
 }
 
@@ -7499,7 +7518,7 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 
 	if (action == PM_POST_SUSPEND) {
 		apple_pcie_t6050_report_kept(pcie);
-		if (pcie->t6050_parked || pcie->t6050_rescan)
+		if (pcie->t6050_parked || pcie->t6050_rescan || pcie->t6050_replace)
 			queue_work(system_freezable_wq, &pcie->t6050_unpark_work);
 		return NOTIFY_DONE;
 	}
@@ -7507,6 +7526,19 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 		return NOTIFY_DONE;
 	/* The last wake's ports are back, or stay parked, before this sleep parks them again */
 	flush_work(&pcie->t6050_unpark_work);
+	/*
+	 * The link can be up while the root still cannot service a rescan.
+	 * Retry once before planning another park. A notifier that refuses
+	 * this sleep cannot count on receiving its own PM_POST_SUSPEND.
+	 */
+	if (pcie->t6050_replace) {
+		queue_work(system_freezable_wq, &pcie->t6050_unpark_work);
+		flush_work(&pcie->t6050_unpark_work);
+		if (pcie->t6050_replace) {
+			dev_warn(pcie->dev, "sleep refused: disconnected functions remain\n");
+			return notifier_from_errno(-EBUSY);
+		}
+	}
 	pcie->t6050_woke = false;
 	/* A suspend that never shuts the link down gives no reset: the last wake's doesn't count */
 	pcie->t6050_warm_done = false;
@@ -12589,8 +12621,8 @@ static int apple_pcie_prepare(struct device *dev)
 	 * worker, including after a dark wake or a switch to s2idle.
 	 */
 	if (pcie && pm_suspend_target_state != PM_SUSPEND_ON &&
-	    (pcie->t6050_keep & pcie->t6050_parked)) {
-		dev_warn(dev, "kept port still parked, refusing sleep until recovery\n");
+	    (pcie->t6050_replace || (pcie->t6050_keep & pcie->t6050_parked))) {
+		dev_warn(dev, "kept port still needs recovery, refusing sleep\n");
 		return -EBUSY;
 	}
 
