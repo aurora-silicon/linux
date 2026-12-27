@@ -5749,6 +5749,28 @@ impl SksmRenderGraph {
     fn plan_pool_holds(&self, geometry: &PoolGeometry) -> bool {
         self.plan_pool.as_ref().is_some_and(|p| p.blocks >= geometry.blocks)
     }
+    /// Whether this render graph has every backing resource ready to execute a render with
+    /// `layout`, `need_mesh`, and pool requirement (`m5_need` on M5/M6, `g17p_need` on G17P).
+    fn ready_for_render(
+        &self,
+        layout: &SksmTargetLayout,
+        need_mesh: bool,
+        m5_need: Option<&PoolGeometry>,
+        g17p_need: usize,
+    ) -> bool {
+        let pool_holds = if self.is_m5 {
+            m5_need.is_none_or(|g| self.plan_pool_holds(g))
+        } else {
+            g17p_need == 0 || self.g17p_pool_blocks() >= g17p_need
+        };
+        sksm_render_pair_ready(
+            self.bulk.is_some(),
+            self.targets.holds(layout),
+            need_mesh,
+            self.mesh_storage.is_some(),
+            pool_holds,
+        )
+    }
     fn note_heap(
         &self, kind: tvb::HeapEventKind, since: u64, blocks: usize, added: usize, granted: bool,
         words: tvb::HeapWords,
@@ -7655,11 +7677,38 @@ pub(crate) const fn second_graph_serves(park: Park, pairs: usize) -> bool {
     matches!(park, Park::Render) && pairs > 1
 }
 
-/// The render graphs a queue starts work on: also its second one if it has it (`claimed`), unless
-/// a queue waits for its first (`awaited`). That lets the second ones run dry, so that
-/// [`Queue::reclaim_render_siblings`] finds an idle one also among queues that never rest.
-pub(crate) const fn usable_render_pairs(claimed: bool, awaited: bool) -> usize {
-    if claimed && !awaited { 2 } else { 1 }
+/// Single readiness predicate for an SKSM render pair before scheduling a render onto it.
+#[inline]
+pub(crate) const fn sksm_render_pair_ready(
+    has_bulk: bool,
+    targets_hold: bool,
+    need_mesh: bool,
+    has_mesh: bool,
+    pool_holds: bool,
+) -> bool {
+    has_bulk && targets_hold && (!need_mesh || has_mesh) && pool_holds
+}
+
+/// Whether parallel render demand warrants claiming and building optional render sibling pair 1.
+#[inline]
+pub(crate) const fn render_sibling_demand(
+    in_flight_0: usize,
+    render_backlog_nonempty: bool,
+    independent_burst: bool,
+) -> bool {
+    independent_burst || in_flight_0 > 0 || render_backlog_nonempty
+}
+
+/// The render graphs a queue starts work on: also its second one if it is claimed, ready for the
+/// current render (`sibling_ready`), and no queue waits for its first (`awaited`). That lets
+/// second graphs run dry under slot contention and cleanly falls back to pair 0 whenever an
+/// optional sibling's bulk, targets, mesh storage, or pool is not ready.
+pub(crate) const fn usable_render_pairs(
+    claimed: bool,
+    awaited: bool,
+    sibling_ready: bool,
+) -> usize {
+    if claimed && !awaited && sibling_ready { 2 } else { 1 }
 }
 
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
@@ -12567,14 +12616,41 @@ impl Queue {
         pair
     }
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn choose_sksm_render_pair(
-        &self, g: &mut QueueInner, cmd: &DecodedCmd, cmds: &[DecodedCmd], ci: usize,
-        from_ring: bool, unclaim_sibling: &mut bool,
-    ) -> usize {
-        if self.render_pairs <= 1 { return 0; }
+        &self,
+        g: &mut QueueInner,
+        cmd: &DecodedCmd,
+        layout: &SksmTargetLayout,
+        cmds: &[DecodedCmd],
+        ci: usize,
+        from_ring: bool,
+        unclaim_sibling: &mut bool,
+    ) -> Result<usize> {
+        if self.render_pairs <= 1 {
+            return Ok(0);
+        }
+        let need_mesh = self.spec.is_m5_family()
+            && cmd.has_resources
+            && cmd.render_plan.mesh_class == resources::MESH_CLASS_TASK;
+        let m5_need = if self.spec.is_m5_family() {
+            Some(self.m5_render_need(cmd)?)
+        } else {
+            None
+        };
+        let g17p_need = if self.spec.is_m5_family() {
+            0
+        } else {
+            self.g17p_render_need()?
+        };
+        let sibling_ready = g.render_sibling.as_ref().is_some_and(|sib| {
+            sib.graph.ready_for_render(layout, need_mesh, m5_need.as_ref(), g17p_need)
+        });
         let join = self.find_sksm_render_join(g, cmd);
-        let spread = g.render_sibling.is_some() && independent_render_burst(cmds, ci);
-        self.pick_render_pair(g, join, spread, from_ring, unclaim_sibling).unwrap_or(0)
+        let burst = independent_render_burst(cmds, ci);
+        Ok(self
+            .pick_render_pair(g, join, burst, sibling_ready, from_ring, unclaim_sibling)
+            .unwrap_or(0))
     }
 
     #[inline(never)]
@@ -13727,8 +13803,9 @@ impl Queue {
                             }
                         } else {
                             rend_pair = self.choose_sksm_render_pair(
-                                &mut g, cmd, &cmds, ci, ring_prod.is_some(), &mut unclaim_sibling,
-                            );
+                                &mut g, cmd, &layout, &cmds, ci, ring_prod.is_some(),
+                                &mut unclaim_sibling,
+                            )?;
                         }
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         if !sr.targets.holds(&layout) { return Err(ENOMEM); }
@@ -15397,7 +15474,12 @@ impl Queue {
         )
     }
     fn pick_render_pair(
-        &self, g: &mut QueueInner, join: Option<usize>, spread: bool, from_kick: bool,
+        &self,
+        g: &mut QueueInner,
+        join: Option<usize>,
+        burst: bool,
+        sibling_ready: bool,
+        from_kick: bool,
         unclaim_sibling: &mut bool,
     ) -> Option<usize> {
         let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
@@ -15405,22 +15487,25 @@ impl Queue {
         pairs[0] = (own.in_flight(), g.render_order[0], own.sustained());
         if let Some(sib) = g.render_sibling.as_ref() {
             pairs[1] = (sib.slot.in_flight(), g.render_order[1], sib.slot.sustained());
-        } else if !g.render_sibling_claimed && pairs[0].0 == 0 {
-            g.render_sibling_claimed = self.try_claim_render_sibling();
-        }
-        let held = usable_render_pairs(
-            g.render_sibling_claimed, self.fw.first_graph_waits().load(Ordering::Acquire) != 0,
-        );
-        let spread = spread && g.render_sibling.is_some();
-        let mut pair =
-            render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
-        if pair == 1 && g.render_sibling.is_none() {
-            if !from_kick {
+        } else if !from_kick {
+            if g.render_sibling_claimed {
                 *unclaim_sibling = true;
                 g.render_sibling_claimed = false;
             }
-            pair = 0;
+        } else if !g.render_sibling_claimed
+            && shim::timer_ns() >= g.render_sibling_backoff_until
+            && render_sibling_demand(pairs[0].0, !g.backlog[LANE_RENDER].is_empty(), burst)
+        {
+            g.render_sibling_claimed = self.try_claim_render_sibling();
         }
+        let held = usable_render_pairs(
+            g.render_sibling_claimed,
+            self.fw.first_graph_waits().load(Ordering::Acquire) != 0,
+            sibling_ready,
+        );
+        let spread = burst && held > 1;
+        let pair =
+            render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
         g.render_seq = g.render_seq.wrapping_add(1);
         g.render_order[pair] = g.render_seq;
         Some(pair)
@@ -15707,10 +15792,15 @@ impl Queue {
             return Ok(prepared_ts);
         }
         let g17p_rend_blocks = if renders { self.g17p_render_need()? } else { 0 };
+        let has_render_burst = || {
+            render_count >= 2
+                && decoded.complete
+                && (0..decoded.cmds.len()).any(|ci| independent_render_burst(&decoded.cmds, ci))
+        };
         if self.prepare_sksm_fast_check(
             min_room, computes, renders, channels, is_m5, max_g18_comp, max_m5_comp,
             max_g17p_comp, &render_targets, need_m5_mesh, need_g17p_mesh, large_m5_render,
-            max_m5_rend, g17p_rend_blocks,
+            max_m5_rend, g17p_rend_blocks, &has_render_burst,
         ) {
             return Ok(prepared_ts);
         }
@@ -15928,45 +16018,6 @@ impl Queue {
                 }
             }
         }
-        if renders && self.render_pairs > 1 {
-            let want_rsib = {
-                let g = self.inner.lock();
-                g.closed == Closed::Open && !self.vm.is_faulted()
-                    && g.sksm_render.is_some() && g.render_sibling.is_none()
-                    && g.render_sibling_claimed
-                    && shim::timer_ns() >= g.render_sibling_backoff_until
-            };
-            if want_rsib {
-                if let Ok(claim) = self.quota.claim(QuotaKind::SksmSecondGraph) {
-                    if let Ok(mut sib) = self.build_render_sibling(ddev, claim) {
-                        let sized = self.presize_new_render_sibling(
-                            ddev, &mut sib.graph, &render_targets, need_m5_mesh, max_m5_rend,
-                        );
-                        let rejected = if sized.is_ok() {
-                            let mut g = self.inner.lock();
-                            if g.closed == Closed::Open && !self.vm.is_faulted()
-                                && g.render_sibling.is_none() && g.render_sibling_claimed {
-                                if !sib.retained.is_empty() {
-                                    if let Some(worker) = g.worker.as_ref() {
-                                        sib.slot.set_replay_worker(worker.as_raw());
-                                    }
-                                }
-                                g.render_sibling = Some(sib);
-                                self.sync_has_sibling_stamps(&g);
-                                None
-                            } else { Some(sib) }
-                        } else {
-                            self.inner.lock().render_sibling_backoff_until =
-                                shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
-                            Some(sib)
-                        };
-                        if let Some(mut sib) = rejected {
-                            self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false);
-                        }
-                    }
-                }
-            }
-        }
         if computes {
             let n_ch = 1 + self.inner.lock().sksm_siblings.len();
             for ch in 0..n_ch {
@@ -15989,17 +16040,100 @@ impl Queue {
             }
         }
         if renders {
-            let n_pairs = {
-                let mut g = self.inner.lock();
-                if large_m5_render { g.want_tvb_promote = true; }
-                if g.render_sibling.is_some() { 2 } else { 1 }
-            };
-            for pair in 0..n_pairs {
-                self.ensure_sksm_render_bulk_unlocked(ddev, pair)?;
-                self.prepare_render_pair_unlocked(
-                    ddev, pair, &render_targets, need_m5_mesh, need_g17p_mesh, max_m5_rend,
-                    g17p_rend_blocks,
-                )?;
+            // Prepare mandatory primary pair 0 FIRST so primary progress never depends on
+            // optional sibling pair 1.
+            if large_m5_render {
+                self.inner.lock().want_tvb_promote = true;
+            }
+            self.ensure_sksm_render_bulk_unlocked(ddev, 0)?;
+            self.prepare_render_pair_unlocked(
+                ddev, 0, &render_targets, need_m5_mesh, need_g17p_mesh, max_m5_rend,
+                g17p_rend_blocks,
+            )?;
+            // Optional sibling pair 1: demand-allocated when parallel render demand exists
+            // (including independent render bursts), prepared best-effort without evicting
+            // other clients' pools or failing KICK.
+            if self.render_pairs > 1 {
+                let now = shim::timer_ns();
+                let (need_build, has_sib, backoff_ok) = {
+                    let mut g = self.inner.lock();
+                    let ok = g.closed == Closed::Open
+                        && !self.vm.is_faulted()
+                        && g.sksm_render.is_some();
+                    let backoff_ok = ok && now >= g.render_sibling_backoff_until;
+                    let has_sib = ok && g.render_sibling.is_some();
+                    let need_build = backoff_ok
+                        && !has_sib
+                        && (g.render_sibling_claimed
+                            || render_sibling_demand(
+                                self.render_stamp_slot.in_flight(),
+                                !g.backlog[LANE_RENDER].is_empty(),
+                                has_render_burst(),
+                            ));
+                    if need_build && !g.render_sibling_claimed {
+                        g.render_sibling_claimed = self.try_claim_render_sibling();
+                    }
+                    (need_build && g.render_sibling_claimed, has_sib, backoff_ok)
+                };
+                if need_build {
+                    let built = self.quota.claim(QuotaKind::SksmSecondGraph)
+                        .and_then(|claim| self.build_render_sibling(ddev, claim));
+                    match built {
+                        Ok(mut sib) => {
+                            let sized = self.presize_new_render_sibling(
+                                ddev, &mut sib.graph, &render_targets, need_m5_mesh, max_m5_rend,
+                            );
+                            let (rejected, failed) = if sized.is_ok() {
+                                let mut g = self.inner.lock();
+                                if g.closed == Closed::Open && !self.vm.is_faulted()
+                                    && g.render_sibling.is_none() && g.render_sibling_claimed {
+                                    if !sib.retained.is_empty() {
+                                        if let Some(worker) = g.worker.as_ref() {
+                                            sib.slot.set_replay_worker(worker.as_raw());
+                                        }
+                                    }
+                                    g.render_sibling = Some(sib);
+                                    self.sync_has_sibling_stamps(&g);
+                                    (None, false)
+                                } else { (Some(sib), false) }
+                            } else {
+                                let mut g = self.inner.lock();
+                                g.render_sibling_backoff_until =
+                                    shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                                g.render_sibling_claimed = false;
+                                (Some(sib), true)
+                            };
+                            if let Some(mut sib) = rejected {
+                                self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false);
+                            }
+                            if failed {
+                                self.unclaim_render_sibling_if_unclaimed();
+                            }
+                        }
+                        Err(_) => {
+                            let mut g = self.inner.lock();
+                            g.render_sibling_backoff_until =
+                                shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                            g.render_sibling_claimed = false;
+                            drop(g);
+                            self.unclaim_render_sibling_if_unclaimed();
+                        }
+                    }
+                }
+                let prepare_sib = (has_sib && backoff_ok)
+                    || (need_build && self.inner.lock().render_sibling.is_some());
+                if prepare_sib {
+                    let sib_res = self.ensure_sksm_render_bulk_unlocked(ddev, 1).and_then(|()| {
+                        self.prepare_render_pair_unlocked(
+                            ddev, 1, &render_targets, need_m5_mesh, need_g17p_mesh, max_m5_rend,
+                            g17p_rend_blocks,
+                        )
+                    });
+                    if sib_res.is_err() {
+                        self.inner.lock().render_sibling_backoff_until =
+                            shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                    }
+                }
             }
         }
         Ok(prepared_ts)
@@ -16026,6 +16160,7 @@ impl Queue {
         large_m5_render: bool,
         max_m5_rend: Option<PoolGeometry>,
         g17p_rend_blocks: usize,
+        has_render_burst: &impl Fn() -> bool,
     ) -> bool {
         let mut g = self.inner.lock();
         for l in 0..LANES {
@@ -16091,15 +16226,21 @@ impl Queue {
             if g.sksm_render.is_none() {
                 return false;
             }
+            let sib_backoff_ok = shim::timer_ns() >= g.render_sibling_backoff_until;
             if self.render_pairs > 1
                 && g.render_sibling.is_none()
-                && g.render_sibling_claimed
-                && shim::timer_ns() >= g.render_sibling_backoff_until
+                && sib_backoff_ok
+                && (g.render_sibling_claimed
+                    || render_sibling_demand(
+                        self.render_stamp_slot.in_flight(),
+                        false,
+                        has_render_burst(),
+                    ))
             {
                 return false;
             }
             let want_tvb = g.want_tvb_promote || large_m5_render;
-            let n_pairs = if g.render_sibling.is_some() { 2 } else { 1 };
+            let n_pairs = if g.render_sibling.is_some() && sib_backoff_ok { 2 } else { 1 };
             for pair in 0..n_pairs {
                 let in_flight = match pair {
                     0 => self.render_stamp_slot.in_flight(),
@@ -18336,10 +18477,19 @@ mod render_overlap_tests {
          * It fills its first one as a queue does that never had a second. */
         let depth = render_depth(true, 2);
         let busy = [(depth, 5, true), (1, 6, true)];
-        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false)], depth, None, true), 1);
-        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, None, true), 0);
-        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, Some(1), true), 0);
-        assert_eq!([usable_render_pairs(false, false), usable_render_pairs(false, true)], [1, 1]);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false, true)], depth, None, true), 1);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true, true)], depth, None, true), 0);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true, true)], depth, Some(1), true), 0);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false, false)], depth, None, true), 0);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false, false)], depth, Some(1), true), 0);
+        assert_eq!(
+            [
+                usable_render_pairs(false, false, true),
+                usable_render_pairs(false, true, true),
+                usable_render_pairs(true, false, false),
+            ],
+            [1, 1, 1],
+        );
         /* The idle shrink took a second graph's bulk memory, or a submit brings it back: the
          * graph stays for now. With nothing being mapped it goes back, also from a queue that
          * submits. */
