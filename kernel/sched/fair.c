@@ -13512,6 +13512,21 @@ out_balanced:
 }
 
 /*
+ * True if the cap of the tasks on @rq is what limits them, @rq's CPU reaches
+ * it, and @dst_cpu is bigger. Moving such a task to @dst_cpu gains it nothing,
+ * and push_capped_trigger() would move it down again at the next tick. As in
+ * util_fits_cpu(), capacity pressure does not count against uclamp_max.
+ */
+static inline bool rq_capped_task_fits(struct rq *rq, int dst_cpu)
+{
+	unsigned long cap = arch_scale_cpu_capacity(cpu_of(rq));
+
+	return sched_feat(PUSH_CAPPED) && uclamp_is_used() && sched_energy_enabled() &&
+	       cap < arch_scale_cpu_capacity(dst_cpu) &&
+	       uclamp_rq_get(rq, UCLAMP_MAX) <= cap;
+}
+
+/*
  * sched_balance_find_src_rq - find the busiest runqueue among the CPUs in the group.
  */
 static struct rq *sched_balance_find_src_rq(struct lb_env *env,
@@ -13584,6 +13599,10 @@ static struct rq *sched_balance_find_src_rq(struct lb_env *env,
 			 */
 			if (!smt_degraded_cap && !cluster_equal_cap &&
 			    !capacity_greater(capacity_of(env->dst_cpu), capacity))
+				continue;
+
+			/* The tick would push a capped task back down. */
+			if (rq_capped_task_fits(rq, env->dst_cpu))
 				continue;
 		}
 
