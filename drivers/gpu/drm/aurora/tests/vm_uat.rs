@@ -799,12 +799,70 @@ mod suite {
             fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
             fw::CL_QINFO_OFF + 0x24c0 <= fw::CL_PIPE_CACHED_BYTES,
             fw::CL_R_FS_QSTATE_OFF + 0x80 <= fw::CL_R_GRAPH_BYTES,
-            fw::CL_R_TA_FW_STAMP_OFF + 0x40 <= fw::CL_R_TA_JOB_LIST_OFF,
+            fw::CL_R_FS_FW_STAMP_OFF + 0x80 <= fw::CL_R_TA_FW_STAMP_OFF,
+            fw::CL_R_TA_FW_STAMP_OFF + 0x80 <= fw::CL_R_TA_JOB_LIST_OFF,
             fw::CL_R_FS_RING_OFF + 256 * 8 <= fw::CL_R_TA_NOTIFIER_OFF,
             fw::CL_R_TA_NOTIFIER_OFF + 0x600 <= fw::CL_R_FS_NOTIFIER_OFF,
             fw::CL_R_FS_NOTIFIER_OFF + 0x600 <= fw::CL_R_TA_QINFO_OFF,
             fw::CL_R_FS_QINFO_OFF + 0x24c0 <= fw::CL_R_CACHED_BYTES
         );
+    }
+
+    #[test] fn test_classic_device_cached_pipes_survive_budget_exhaustion() {
+        let mut pool = fw::FwPoolInner::default();
+        let desc = CachedFamily::Descriptor;
+        let pg = kernel::page::PAGE_SIZE;
+
+        // Reproduce short-lived compute/SCS VM churn exhausting `FW_CACHED_MAX_OBJS`.
+        for _ in 0..fw::FW_CACHED_MAX_OBJS {
+            checks!(pool.reserve_cached(desc, pg));
+            pool.stats.allocated(desc, true);
+            pool.retain(kunit_fw_obj(desc, 0, false));
+        }
+        eqs!(
+            pool.cached.total_objs => fw::FW_CACHED_MAX_OBJS,
+            pool.cached.desc_bytes => fw::FW_CACHED_MAX_OBJS * pg,
+            pool.stats.desc_retained => fw::FW_CACHED_MAX_OBJS
+        );
+        checks!(
+            !pool.reserve_cached(desc, pg),
+            !pool.reserve_cached(desc, fw::CL_R_CACHED_BYTES),
+            !pool.reserve_cached(desc, fw::CL_R_WORK_TOTAL_BYTES)
+        );
+
+        // Device-lifetime Classic render/compute pipe allocations bypass `FwCachedBudget`:
+        // their VA allocations succeed without consuming budget or blocking `all_cached_retained`.
+        let pair_sizes = [fw::CL_R_CACHED_BYTES, fw::CL_R_WORK_TOTAL_BYTES, 0x8000, 0x8000, 0x8000];
+        let mut vas = KVec::new();
+        for _ in 0..fw::CLASSIC_RENDER_MAX_PAIRS {
+            for sz in pair_sizes {
+                checks!(vas.push((ok!(pool.alloc_va(sz)), sz), GFP_KERNEL).is_ok());
+            }
+        }
+        for _ in 0..fw::CLASSIC_COMP_MAX_PIPES {
+            checks!(
+                vas.push((ok!(pool.alloc_va(fw::CL_PIPE_CACHED_BYTES)), fw::CL_PIPE_CACHED_BYTES),
+                    GFP_KERNEL).is_ok()
+            );
+        }
+        let render_pair_bytes = fw::CL_R_CACHED_BYTES + fw::CL_R_WORK_TOTAL_BYTES + 0x8000;
+        checks!(
+            fw::CLASSIC_RENDER_MAX_PAIRS * render_pair_bytes > fw::FW_CACHED_DESC_MAX_BYTES,
+            pool.all_cached_retained()
+        );
+        eqs!(
+            pool.cached.total_objs => fw::FW_CACHED_MAX_OBJS,
+            pool.cached.desc_bytes => fw::FW_CACHED_MAX_OBJS * pg,
+            vm::classic_pb_ext_index(512) => None,
+            vm::classic_pb_ext_index(vm::PB_HEAP_TIER1_BLOCKS) => Some(0),
+            vm::classic_pb_ext_index(vm::PB_HEAP_MAX_BLOCKS) => Some(1)
+        );
+
+        // Stage A sleep can release all retained ephemeral compute descriptors while device pipes
+        // remain live.
+        let retained = pool.release_cached();
+        eqs!(retained.len() => fw::FW_CACHED_MAX_OBJS, pool.cached.total_objs => 0);
+        for (va, sz) in vas { pool.return_va(va, sz); }
     }
 
     #[test] fn test_m5_comp_cfg_records_fw_cached() {
