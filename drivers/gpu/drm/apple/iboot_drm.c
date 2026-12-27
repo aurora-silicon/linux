@@ -642,18 +642,17 @@ static void iboot_clear_dp_caps(struct t8152_display *d)
 /* Read the sink's EDID through the PHY, if it can, and keep it. */
 void dcp_iboot_update_edid(struct dcp_iboot *ib)
 {
+	const struct edid *old = ib->hdr_mode.clock ? drm_edid_raw(ib->edid) : NULL;
 	const struct drm_edid *edid = NULL;
-	u8 *buf;
-	int len;
+	u8 *buf = NULL;
+	int len = 0;
 
 	iboot_clear_dp_caps(&ib->disp);
-	drm_edid_free(ib->edid);
-	ib->edid = NULL;
 	if (!ib->disp.phy->read_edid)
-		return;
+		goto out;
 	buf = kzalloc(4 * EDID_LENGTH, GFP_KERNEL);
 	if (!buf)
-		return;
+		goto out;
 	ib->disp.probe_dp = ib->disp.usbc && !ib->disp.on_hdmi &&
 			    !ib->disp.hdmi && !ib->powered;
 	ib->disp.probe_dsc = ib->disp.probe_dp && ib->dp_hdr;
@@ -673,6 +672,12 @@ void dcp_iboot_update_edid(struct dcp_iboot *ib)
 	} else {
 		dev_info(ib->dcp->dev, "EDID: %d bytes\n", len);
 	}
+out:
+	/* A replacement sink must get a fresh HDR commit from userspace. */
+	if (!edid || !old || len != (old->extensions + 1) * EDID_LENGTH ||
+	    memcmp(old, buf, len))
+		ib->hdr_mode.clock = 0;
+	drm_edid_free(ib->edid);
 	ib->edid = edid;
 	kfree(buf);
 }
@@ -864,6 +869,80 @@ static bool iboot_defer_dp_release(struct dcp_iboot *ib)
 	return true;
 }
 
+/*
+ * A short HPD loss may leave the same HDR CRTC enabled. Only replay a
+ * successful commit to an unchanged sink, using the newly trained link,
+ * fresh capabilities and the exact firmware timing. Otherwise userspace
+ * must choose a mode again.
+ */
+static const struct iboot_timing_mode *iboot_hdr_replay_mode(struct dcp_iboot *ib)
+{
+	const struct drm_display_mode *mode = &ib->hdr_mode;
+	struct t8152_display *d = &ib->disp;
+	const struct iboot_timing_mode *t;
+	u32 lanes;
+
+	if (!mode->clock || !ib->cur_mode.valid || ib->hdr_failed || !d->usbc ||
+	    d->on_hdmi || d->hdmi || !READ_ONCE(ib->dcp->hdr.service))
+		return NULL;
+	t = iboot_find_mode(ib, mode);
+	if (!t || memcmp(t, &ib->cur_mode, sizeof(*t)) || !iboot_hdr_link(ib, mode, t))
+		return NULL;
+	lanes = min_t(u32, d->phy->max_lane_count(d), drm_dp_max_lane_count(d->dpcd));
+	if (READ_ONCE(d->port[0].link_rate) != iboot_dp_rate(d) ||
+	    READ_ONCE(d->port[0].lanes) != lanes)
+		return NULL;
+	return t;
+}
+
+static const struct iboot_timing_mode *iboot_sdr_replay_mode(struct dcp_iboot *ib)
+{
+	const struct iboot_timing_mode *t = NULL;
+
+	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
+		const struct iboot_timing_mode *candidate = &ib->tmodes[i];
+
+		if (candidate->valid && candidate->width == ib->cur_mode.width &&
+		    candidate->height == ib->cur_mode.height &&
+		    candidate->fps == ib->cur_mode.fps) {
+			t = candidate;
+			if (!memcmp(candidate->flags, ib->cur_mode.flags,
+				    sizeof(candidate->flags)))
+				break;
+		}
+	}
+	return t;
+}
+
+/* The old pipe may be off even though userspace never disabled its CRTC. */
+static int iboot_restore_mode(struct dcp_iboot *ib)
+{
+	bool hdr = ib->hdr_active;
+	const struct iboot_timing_mode *t;
+	const struct iboot_color_mode *c;
+	int ret;
+
+	t = hdr ? iboot_hdr_replay_mode(ib) : iboot_sdr_replay_mode(ib);
+	c = hdr ? iboot_hdr_color(ib) : iboot_find_color(ib);
+	if (!t || !c)
+		return -EINVAL;
+	if (!ib->powered) {
+		ret = ibootep_set_surface(ib->dcp, ib->scan_dva[ib->front],
+					  le32_to_cpu(t->width), le32_to_cpu(t->height),
+					  ALIGN(le32_to_cpu(t->width) * 4, 64), hdr);
+		if (ret)
+			return ret;
+		ret = iboot_set_power(ib->dcp, true);
+		if (ret)
+			return ret;
+		ib->powered = true;
+		/* Firmware can retrain while turning the pipe back on. */
+		if (hdr && iboot_hdr_replay_mode(ib) != t)
+			return -EINVAL;
+	}
+	return iboot_set_mode_locked(ib, t, c, hdr);
+}
+
 static enum drm_connector_status
 iboot_connector_detect(struct drm_connector *connector, bool force)
 {
@@ -875,6 +954,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	bool link_changed = false;
 	bool hdmi_recover = false;
 	bool releasing;
+	bool resume_audio = false;
 	bool close_audio;
 	bool again = true;
 	int prev_hpd;
@@ -975,13 +1055,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		ib->dp_release_pending = false;
 		ib->restore_hbr3 = false;
 		iboot_clear_dp_caps(disp);
-		if (ib->dp_hdr) {
+		if (ib->dp_hdr)
 			dcp_hdr_metadata_forget(dcp);
-			if (hpd && ib->hdr_active && ib->enabled) {
-				WRITE_ONCE(ib->hdr_notify, true);
-				dcp_iboot_hpd_event(ib);
-			}
-		}
 		dev_info(dcp->dev, "sink %s\n", hpd ? "plugged" : "unplugged");
 		disp->hpd = hpd;
 		link_changed = true;
@@ -1148,39 +1223,13 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			if (disp->hdmi || disp->on_hdmi)
 				iboot_cec_poll_edid(dcp);
 		}
-		/*
-		 * A fast reconnect can finish before userspace disables the CRTC.
-		 * Restore its requested state even though unplug powered it off.
-		 */
-		if (hpd && ib->enabled && ib->cur_mode.valid && !ib->hdr_active) {
-			const struct iboot_timing_mode *t = NULL;
-			const struct iboot_color_mode *c = iboot_find_color(ib);
-			int ret = 0;
-
-			for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
-				const struct iboot_timing_mode *candidate = &ib->tmodes[i];
-
-				if (candidate->valid && candidate->width == ib->cur_mode.width &&
-				    candidate->height == ib->cur_mode.height &&
-				    candidate->fps == ib->cur_mode.fps) {
-					t = candidate;
-					if (!memcmp(candidate->flags, ib->cur_mode.flags,
-						    sizeof(candidate->flags)))
-						break;
-				}
+		if (hpd && ib->enabled && (ib->cur_mode.valid || ib->hdr_active)) {
+			ret = iboot_restore_mode(ib);
+			resume_audio = ib->hdr_active && !ret;
+			if (ib->hdr_active && ret) {
+				WRITE_ONCE(ib->hdr_notify, true);
+				dcp_iboot_hpd_event(ib);
 			}
-			if (t && c && !ib->powered) {
-				ret = ibootep_set_surface(dcp, ib->scan_dva[ib->front],
-							  le32_to_cpu(t->width),
-							  le32_to_cpu(t->height),
-							  ALIGN(le32_to_cpu(t->width) * 4, 64),
-							  false);
-				if (!ret)
-					ret = iboot_set_power(dcp, true);
-				ib->powered = !ret;
-			}
-			if (t && c && !ret)
-				iboot_set_mode_locked(ib, t, c, false);
 		}
 	}
 	status = hpd && (disp->hdmi ?
@@ -1197,6 +1246,8 @@ out:
 		iboot_hdcp_link_changed(dcp);
 	if (close_audio)
 		iboot_av_disconnect(dcp);
+	else if (resume_audio)
+		av_service_connect(dcp);
 	return status;
 }
 
@@ -1876,10 +1927,15 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 		connect_audio = true;
 	}
 out:
-	if (connect_audio)
+	if (connect_audio) {
 		ib->audio_closed = false;
-	else if (hdr || ib->hdr_active)
+		if (hdr)
+			drm_mode_copy(&ib->hdr_mode, &new->mode);
+		else
+			ib->hdr_mode.clock = 0;
+	} else if (hdr || ib->hdr_active) {
 		iboot_mode_error(ib);
+	}
 	mutex_unlock(&ib->lock);
 	if (connect_audio)
 		av_service_connect(dcp);
@@ -3192,7 +3248,7 @@ static int iboot_test_probe_edid(struct t8152_display *d, u8 *buf, size_t size)
 {
 	if (size < EDID_LENGTH)
 		return -ENOSPC;
-	iboot_test_build_valid_edid(buf, 0x32);
+	iboot_test_build_valid_edid(buf, d->on_hdmi ? 0x33 : 0x32);
 	if (d->probe_dp)
 		d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
 	if (d->probe_dsc) {
@@ -3218,9 +3274,19 @@ static void iboot_test_edid_caps(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, d->probe_dp);
 	KUNIT_EXPECT_FALSE(test, d->probe_dsc);
 
+	/* Only a byte-for-byte match keeps the last HDR timing eligible. */
+	ib->hdr_mode.clock = 594000;
+	dcp_iboot_update_edid(ib);
+	KUNIT_EXPECT_EQ(test, ib->hdr_mode.clock, 594000);
+	d->on_hdmi = true;
+	dcp_iboot_update_edid(ib);
+	KUNIT_EXPECT_EQ(test, ib->hdr_mode.clock, 0);
+	d->on_hdmi = false;
+	ib->hdr_mode.clock = 594000;
 	d->phy = &iboot_test_phy_ops;
 	dcp_iboot_update_edid(ib);
 	KUNIT_EXPECT_NULL(test, ib->edid);
+	KUNIT_EXPECT_EQ(test, ib->hdr_mode.clock, 0);
 	KUNIT_EXPECT_EQ(test, d->fec, 0);
 	d->phy = &phy;
 	ib->dp_hdr = false;
@@ -3545,6 +3611,24 @@ static void iboot_test_hdr_atomic(struct kunit *test)
 	d->fec = DP_FEC_CAPABLE;
 	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, sdr, NULL), 0);
 	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+
+	/* The same 4K120 request on a freshly trained link. */
+	drm_mode_copy(&ib->hdr_mode, mode);
+	KUNIT_EXPECT_PTR_EQ(test, iboot_hdr_replay_mode(ib), &timings[1]);
+	ib->hdr_failed = true;
+	KUNIT_EXPECT_NULL(test, iboot_hdr_replay_mode(ib));
+	ib->hdr_failed = false;
+	d->port[0].lanes = 0;
+	KUNIT_EXPECT_NULL(test, iboot_hdr_replay_mode(ib));
+	d->port[0].lanes = 4;
+	d->fec = 0;
+	KUNIT_EXPECT_NULL(test, iboot_hdr_replay_mode(ib));
+	d->fec = DP_FEC_CAPABLE;
+	ib->cur_mode.flags[0] ^= 1;
+	KUNIT_EXPECT_NULL(test, iboot_hdr_replay_mode(ib));
+	ib->cur_mode.flags[0] ^= 1;
+	KUNIT_EXPECT_PTR_EQ(test, iboot_hdr_replay_mode(ib), &timings[1]);
+
 	set_bit(118, ib->connector.display_info.hdmi.y420_vdb_modes);
 	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
 	clear_bit(118, ib->connector.display_info.hdmi.y420_vdb_modes);

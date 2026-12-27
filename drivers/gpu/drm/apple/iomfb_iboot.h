@@ -117,6 +117,8 @@ struct dcp_iboot {
 	bool restore_hbr3;
 	/* Snapshot for SET_MODE replay after an asynchronous AV start. */
 	struct hdr_output_metadata hdr_metadata;
+	/* Successful HDR timing, invalidated when the sink's EDID changes. */
+	struct drm_display_mode hdr_mode;
 	bool hdr_failed;
 	bool hdr_notify;
 	bool hdr_reprobe;
