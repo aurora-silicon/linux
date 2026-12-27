@@ -164,7 +164,8 @@ struct dwc3_apple {
     struct device *dev;
     struct phy *usb2_phy;
     const struct { bool usb2_no_susphy, ss_port; } *hw;
-    bool role_sw, host_only, sleep_phy_pending, sleep_phy_wait;
+    struct usb_role_switch *role_sw;
+    bool host_only, sleep_phy_pending, sleep_phy_wait;
     bool core_active, core_exit_pending;
     enum dwc3_apple_state state, sleep_state, sleep_role;
     int lock;
@@ -254,6 +255,7 @@ static bool mutex_trylock(int *lock)
 }
 static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
 struct usb_role_switch { struct dwc3_apple *data; };
+static struct usb_role_switch sw = { .data = &A };
 #define usb_role_switch_get_drvdata(sw) ((sw)->data)
 #define dwc3_apple_init(a, s) (assert(0), -EINVAL)
 static bool router_present;
@@ -269,6 +271,29 @@ static unsigned tunnel_reads, restarts;
 #undef dev_info
 static void tunnel_log(void *dev, const char *fmt, ...) { }
 #define dev_info(d, ...) tunnel_log(d, __VA_ARGS__)
+#undef dev_warn
+#define dev_warn(d, ...) tunnel_log(d, __VA_ARGS__)
+#define DWC3_GDBGLTSSM 1
+static int replugs, puts_usb2;
+static int tipd_port_replug(struct usb_role_switch *role, u8 seconds)
+{
+    assert(role == &sw && !A.lock && seconds == 1);
+    replugs++;
+    return 0;
+}
+static void usb_put_dev(struct usb_device *usb)
+{
+    assert(usb == &usb2_hub);
+    puts_usb2++;
+}
+static int dwc3_apple_ss_ports(struct dwc3_apple *a, struct usb_device **usb2, bool *ss,
+                               u32 *portsc, unsigned int *nports)
+{
+    assert(a == &A && a->lock && a->dwc.xhci == &xhci);
+    *usb2 = &usb2_hub;
+    *ss = false;
+    return 0;
+}
 #define pm_resume_via_firmware() true
 #define pm_dark_wake() dark
 #define reset_control_deassert(r) 0
@@ -633,7 +658,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..28");
+    puts("TAP version 13\n1..29");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -823,7 +848,8 @@ int main(void)
     const typeof(*A.hw) ss = { .ss_port = true };
     plug_hub(true);
     A.hw = &ss;
-    A.role_sw = native_supported = true;
+    A.role_sw = &sw;
+    native_supported = true;
     A.usb2_phy = &native;
     if (!dwc3_apple_vetoes_deep(&glue_dev))
         failed = true;
@@ -1015,7 +1041,7 @@ int main(void)
     for (int opened = 0; opened < 3; opened++) {
         plug_hub(false);
         A.hw = &ss;
-        A.role_sw = true;
+        A.role_sw = &sw;
         A.usb2_phy = &native;
         if (dwc3_apple_vetoes_deep(&glue_dev))
             failed = true;
@@ -1045,7 +1071,8 @@ int main(void)
             plug_hub(false);
             A.hw = &ss;
             A.usb2_phy = &native;
-            A.role_sw = A.sleep_deep = true;
+            A.role_sw = &sw;
+            A.sleep_deep = true;
             tunnel_reads = restarts = tunnel_requests = 0;
             refuse_keep = false;
             if (dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel ||
@@ -1078,7 +1105,8 @@ int main(void)
         plug_hub(false);
         A.hw = &ss;
         A.usb2_phy = &native;
-        A.role_sw = A.sleep_deep = true;
+        A.role_sw = &sw;
+        A.sleep_deep = true;
         A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
         refuse_keep = false;
         restarts = tunnel_reads = 0;
@@ -1105,13 +1133,13 @@ int main(void)
     }
     result(23, "a USB4 disk opened before freeze stops device prepare before router park");
     /* A later port request supersedes the one deferred before tunnel keep. */
-    struct usb_role_switch sw = { .data = &A };
     for (int first = USB_ROLE_NONE; first <= USB_ROLE_DEVICE; first++) {
         for (int last = USB_ROLE_NONE; last <= USB_ROLE_DEVICE; last++) {
             plug_hub(false);
             A.hw = &ss;
             A.usb2_phy = &native;
-            A.role_sw = A.sleep_deep = A.core_active = true;
+            A.role_sw = &sw;
+            A.sleep_deep = A.core_active = true;
             A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
             restarts = 0;
             if (dwc3_usb_role_switch_set(&sw, first) || !A.sleep_role_pending ||
@@ -1140,7 +1168,8 @@ int main(void)
             plug_hub(false);
             A.hw = &ss;
             A.usb2_phy = &native;
-            A.role_sw = A.sleep_deep = A.core_active = true;
+            A.role_sw = &sw;
+            A.sleep_deep = A.core_active = true;
             A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
             restarts = 0;
             if (dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel ||
@@ -1168,7 +1197,8 @@ int main(void)
             plug_hub(false);
             A.hw = &ss;
             A.usb2_phy = &native;
-            A.role_sw = A.sleep_deep = A.core_active = true;
+            A.role_sw = &sw;
+            A.sleep_deep = A.core_active = true;
             A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
             restarts = 0;
             if (dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel ||
@@ -1195,7 +1225,8 @@ int main(void)
         plug_hub(false);
         A.hw = &ss;
         A.usb2_phy = &native;
-        A.role_sw = A.sleep_deep = A.core_active = true;
+        A.role_sw = &sw;
+        A.sleep_deep = A.core_active = true;
         A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
         restarts = 0;
         if (dwc3_usb_role_switch_set(&sw, role) || !A.sleep_role_pending ||
@@ -1249,6 +1280,29 @@ int main(void)
         }
     }
     result(28, "a valid core marker cannot mask a failed xHCI resume");
+    /* Only the USB2 half returned. A disk may have opened since resume. */
+    for (int kept = 0; kept <= 1; kept++) {
+        for (int opened = 0; opened <= 2; opened++) {
+            plug_hub(false);
+            A.role_sw = &sw;
+            A.core_active = A.ss_retry = true;
+            A.sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+            A.ss_diag_only = kept;
+            usb3_root.children[1] = NULL;
+            usb3_root.dev.child = NULL;
+            usb2_hub.dev.child = &disk.dev;
+            block_disk.openers = opened;
+            replugs = puts_usb2 = 0;
+            dwc3_apple_ss_check(&A);
+            dwc3_apple_ss_check(&A);
+            if (replugs != (!kept && !opened) || puts_usb2 != 1 || A.ss_retry ||
+                A.ss_diag_only || A.lock) {
+                printf("# kept %d, openers %d: %d replug requests\n", kept, opened, replugs);
+                failed = true;
+            }
+        }
+    }
+    result(29, "a USB2 disk opened after wake blocks a SuperSpeed recovery replug");
     return any_failed;
 }
 '''
@@ -1322,6 +1376,7 @@ def main():
         "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
         "dwc3_apple_sleep_prepare_work", "dwc3_apple_pm_prepare", "dwc3_apple_suspend",
     ])
+    program += functions(glue, ["dwc3_apple_ss_check"])
     program += DISPLAY_MOCKS
     program += functions(fabric, ["dcp_t6041_ext_v27", "dcp_typec_route_phy_on",
                                   "dcp_typec_route_phy_off",
@@ -1383,6 +1438,8 @@ def main():
                                 "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
                                 "not ok 1 "),
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
+        "replug-open-disk": ("if (!diag_only && dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))",
+                             "if (false)", "not ok 29 "),
         "ignore-xhci": (" && !READ_ONCE(appledwc->sleep_xhci_pending)", "", "not ok 28 "),
         "stale-reinit": ("\t\t\t\tdwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
                          "dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID); "
