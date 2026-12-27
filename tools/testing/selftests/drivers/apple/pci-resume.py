@@ -32,6 +32,7 @@ struct pci_dev {
 struct apple_pcie_port {
   int idx;
   bool cold_rp_state, powered, cold_dart, supports_clkreq;
+  bool pme_irq, pme_irq_disabled;
   unsigned int appclk, phy[1];
 };
 struct apple_pcie {
@@ -39,6 +40,7 @@ struct apple_pcie {
   bool t6050_woke, t6050_warm_done, t6050_keep_alive, t6050_lost, t6050_down;
   unsigned long t6050_cold_lost, t6050_keep, t6050_parked;
   bool t6050_keep_early;
+  bool t8122_native, cio_dart, cio_prepared, t6050_dart, hib_l1ss_held;
   unsigned long t6050_cold_noirq, t6050_rescan;
   unsigned int t6050_retired_fns, t6050_reset_slot;
 };
@@ -133,6 +135,22 @@ struct sdhci_pci_fixes {
 };
 struct sdhci_pci_chip { struct pci_dev *pdev; struct sdhci_pci_fixes *fixes; };
 struct device { struct sdhci_pci_chip *chip; };
+#define PM_SUSPEND_ON 0
+#define PM_SUSPEND_TO_IDLE 1
+#define apple_pcie_lookup(d) (&host)
+#define apple_sleep_t8122_failed_ports() false
+#define apple_pcie_can_keep_link(p) true
+#define apple_pcie_adopted_sleep_host(p) (!host.t6050_down)
+#define pm_suspend_via_firmware() (pm_suspend_target_state == PM_SUSPEND_MEM)
+#define apple_pcie_adopted_links_ready(p) 0
+static unsigned int radio_prepares;
+#define apple_radio_prepare(d) (radio_prepares++, 0)
+#define apple_pcie_radio_prepare(d) apple_radio_prepare(d)
+#define apple_radio_complete(d) assert(0)
+#define apple_pcie_radio_complete(d) assert(0)
+#define apple_pcie_s2r_reinit(p) false
+#define apple_pcie_l1ss_hold(p) 0
+#define disable_irq(n) assert(0)
 static unsigned int accesses, errors, removals, releases, resets, runtime;
 static u32 status;
 static int runtime_op(struct sdhci_pci_chip *chip) { runtime++; return 0; }
@@ -196,6 +214,26 @@ static void test_reader(void) {
 
 int main(void) {
   test_reader();
+  /* Only a previously kept port still parked has disconnected functions.
+   * A fresh keep has not parked yet. Removed ports can stay parked.
+   */
+  host.t6050_port = ports;
+  host.t6050_dart = true;
+  for (int i = 0; i < 64; i++) {
+    pm_suspend_target_state = i & 1 ? PM_SUSPEND_TO_IDLE : PM_SUSPEND_MEM;
+    host.t6050_keep_early = i & 2;
+    host.t6050_down = i & 4;
+    host.t6050_keep = i & 8 ? 2 : 0;
+    host.t6050_parked = (i >> 4) & 3;
+    radio_prepares = 0;
+    bool stale = (i & 8) && (i & 32);
+    assert(apple_pcie_prepare(NULL) == (stale ? -EBUSY : 0));
+    assert(radio_prepares == !stale);
+  }
+  puts("PASS 64 repeat sleep admission cases");
+  pm_suspend_target_state = PM_SUSPEND_MEM;
+  host.t6050_keep = host.t6050_parked = 0;
+  host.t6050_down = host.t6050_keep_early = false;
   struct pci_bus root = {0};
   struct pci_dev port = {&root, 0}, sd = {&root, 8}, other = {&root, 16};
   struct pci_bus radio = {&port}, card = {&sd};
@@ -269,6 +307,10 @@ int main(void) {
           assert(!pci_pm_config_unavailable(&fn));
           assert(!pci_pm_config_unavailable(&other));
         }
+        /* The last early failure disconnected the endpoint. A second
+         * device suspend must wait until the late worker replaces it.
+         */
+        assert(apple_pcie_prepare(NULL) == (up ? 0 : -EBUSY));
         kept_cases++;
       }
     }
@@ -378,6 +420,7 @@ def main():
     host += function(source, "static void apple_pcie_t6050_train_removed(")
     host += function(source, "static void apple_pcie_t6050_finish_removed(")
     host += function(source, "static void apple_pcie_t6050_unpark_kept(")
+    host += function(source, "static int apple_pcie_prepare(")
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
     mmc = args.source / "drivers/mmc/host"
     core += function(args.source / "include/linux/pci.h", "static inline bool pci_dev_is_disconnected(")

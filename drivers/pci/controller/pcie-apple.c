@@ -12582,6 +12582,19 @@ static int apple_pcie_prepare(struct device *dev)
 		return -EIO;
 
 	/*
+	 * A kept port still parked at the next prepare failed to resume.
+	 * The old PCI functions are permanently disconnected. Training
+	 * the link again cannot revive them, and another suspend could
+	 * touch the stopped reader. Leave replacement to the post-suspend
+	 * worker, including after a dark wake or a switch to s2idle.
+	 */
+	if (pcie && pm_suspend_target_state != PM_SUSPEND_ON &&
+	    (pcie->t6050_keep & pcie->t6050_parked)) {
+		dev_warn(dev, "kept port still parked, refusing sleep until recovery\n");
+		return -EBUSY;
+	}
+
+	/*
 	 * A host-owned PCIe-C DART sleeps only inside the NHI's deep-sleep
 	 * transaction, prepared before this, or with a kept s2idle link.
 	 * Refuse anything else now, before other devices suspend.
