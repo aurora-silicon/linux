@@ -13,12 +13,14 @@
 
 #include <kunit/static_stub.h>
 
+#include "afk.h"
 #include "dcp.h"
 #include "dcp-fabric.h"
 #include "dcp-fabric-effects.h"
 #include "dcp-fabric-internal.h"
 #include "dcp-hdmi.h"
 #include "dcp-internal.h"
+#include "dptx-service.h"
 
 static void dcp_fabric_hybrid_policy_changed(void);
 static int dcp_fixed_output_select(struct apple_dcp *dcp);
@@ -828,7 +830,68 @@ static void dcp_hdmi_waiting(void *ctx)
 	dcp_typec_hdmi_waits(ctx);
 }
 
-static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
+/*
+ * The firmware finds out by itself that an HDMI display dropped HPD, but acts
+ * on it five seconds later, and for a pulse as for an unplug. A display that
+ * pulses HPD when it wakes from standby, a second or two after its first
+ * signal, so loses its link just as it shows the first picture, and stays dark
+ * for five more seconds. Told at once, the firmware drops the link at the
+ * pulse and has a new one up while the display is still waking.
+ *
+ * The firmware takes the low only once the display's pipe is off, which is up
+ * to whoever shows a picture: a compositor does that within some ten
+ * milliseconds of the hotplug event. Where none does, before one runs or with
+ * one that hangs, the firmware is left to itself and goes on five seconds
+ * later, as it does when it is not told at all.
+ *
+ * Scoped to fixed DP-to-HDMI converter outputs whose connect does not assert
+ * AP HPD before the link wait (the 13.5 firmware).
+ */
+#define DCP_HDMI_HPD_NOTIFY_MS 300
+
+bool dcp_fabric_hdmi_hpd_notified(struct apple_dcp *dcp)
+{
+	return dcp->hdmi_hpd && dcp->dp2hdmi_pwren &&
+	       !dcp->external_native && !READ_ONCE(dcp->active_typec_route) &&
+	       !dcp_is_typec_output(dcp) &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	       dcp_dp2hdmi_link_optional(dcp);
+}
+
+int dcp_hdmi_set_hpd_raw(struct apple_epic_service *service, bool hpd)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_set_hpd_raw, service, hpd);
+
+	return dptxport_set_hpd_timeout(service, hpd,
+					DCP_HDMI_HPD_NOTIFY_MS | AFK_TIMEOUT_QUIET);
+}
+
+/* Bounded 300 ms wait under fabric lock; compositor disable never takes it. */
+void dcp_hdmi_hpd_notify(struct apple_dcp *dcp, bool hpd)
+{
+	struct apple_epic_service *service;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_hpd_notify, dcp, hpd);
+
+	service = READ_ONCE(dcp->dptxport[0].service);
+	if (!dcp_fabric_hdmi_hpd_notified(dcp) || !service ||
+	    !dptx_service_available(&dcp->dptxport[0]))
+		return;
+	ret = dcp_hdmi_set_hpd_raw(service, hpd);
+	if (!hpd && (!ret || ret == -ETIMEDOUT))
+		WRITE_ONCE(dcp->hdmi_fw_hpd_low, true);
+	else if (hpd && !ret)
+		WRITE_ONCE(dcp->hdmi_fw_hpd_low, false);
+	if (ret == -ETIMEDOUT)
+		dev_info(dcp->dev, "HDMI: display pipe still on, HPD %s left to the firmware\n",
+			 hpd ? "high" : "low");
+	else if (ret)
+		dev_warn(dcp->dev, "HDMI: HPD %s not passed to the firmware: %d\n",
+			 hpd ? "high" : "low", ret);
+}
+
+void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 {
 	struct apple_dcp *dcp = ctx;
 
@@ -843,6 +906,12 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	else
 		dev_info(dcp->dev, "DP2HDMI HPD irq, connected:%d\n", high);
 	dcp_hdmi_hpd_observed(dcp, high, debounced);
+	/* The display is gone, or it wakes up and wants a new connection. */
+	if (!high && READ_ONCE(dcp->dptxport[0].connected) &&
+	    !READ_ONCE(dcp->hdmi_hpd_drop_notified)) {
+		WRITE_ONCE(dcp->hdmi_hpd_drop_notified, true);
+		dcp_hdmi_hpd_notify(dcp, false);
+	}
 	if (!high)
 		dcp_ext_idle_kick(dcp);
 }
@@ -889,8 +958,16 @@ bool dcp_hdmi_connect_fixed(void *ctx)
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
 		dcp_ext_idle_kick(dcp);
 	} else {
+		/*
+		 * HPD is back and the port still holds its connection: the CRTC
+		 * was off, or slow, so nothing released it when the firmware
+		 * dropped the link. The firmware makes a new one on HPD.
+		 */
+		if (READ_ONCE(dcp->hdmi_fw_hpd_low) && READ_ONCE(dcp->dptxport[0].connected))
+			dcp_hdmi_hpd_notify(dcp, true);
 		ret = dcp_dptx_connect_report(dcp, 0, &released_low);
 	}
+	WRITE_ONCE(dcp->hdmi_hpd_drop_notified, false);
 	dcp_hdmi_connect_failed(dcp, ret);
 	if (!ret) {
 		hpd_dropped = xchg(&dcp->hdmi_hpd_dropped, false);

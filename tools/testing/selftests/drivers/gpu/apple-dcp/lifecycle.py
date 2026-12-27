@@ -218,6 +218,9 @@ def disconnect(root):
 #ifndef DP_STATUS_IRQ_HPD
 #define DP_STATUS_IRQ_HPD BIT(8)
 #endif
+#ifndef DP_STATUS_EXIT_DP_MODE
+#define DP_STATUS_EXIT_DP_MODE BIT(6)
+#endif
 #define trace_cd321x_dp_hotplug(...) ((void)0)
 ''' + dp + '\n'
     notify = (('drivers/usb/typec/tipd/core.c', 'cd321x_dp_notify'),) if dp else ()
@@ -1051,6 +1054,31 @@ int main(void)
                      '{ (void)gpio; assert(!"fixed HDMI GPIO in a Type-C scenario"); return 0; }\n'
                      '#ifndef DRM_MODE_CONNECTOR_HDMIA\n#define DRM_MODE_CONNECTOR_HDMIA 11\n#endif\n' +
                      apple_function(root, 'dcp_assert_hpd_before_link_wait'))
+    if 'hdmi_fw_hpd_low' in raw:
+        # The HDMI HPD drop notice (dcp_hdmi_hpd_notify()): a connect re-arms it for the
+        # next drop, and raising the firmware's HPD ends a low it was told of. Only a
+        # fixed DP-to-HDMI output on 13.5 firmware is ever told; this one is Type-C.
+        swap(' struct { bool active; } split;',
+             ' struct { bool active; } split;\n bool hdmi_hpd_drop_notified, hdmi_fw_hpd_low;')
+        swap('static int hpd_drops, connects, release_error_once, assert_error;',
+             'static int hpd_drops, connects, release_error_once, assert_error, hpd_raises, notified_calls;\n'
+             'static bool hdmi_notified;')
+        swap('{ (void)p; if (on) { fw_hpd |=', '{ (void)p; if (on) { hpd_raises++; fw_hpd |=')
+        firmware += ('/* Whether the firmware is told of HDMI HPD drops: never for this Type-C display\n'
+                     ' * in production; the scenario turns it on to see the told low end. */\n'
+                     'static bool dcp_fabric_hdmi_hpd_notified(struct apple_dcp *d)\n'
+                     '{ (void)d; notified_calls++; return hdmi_notified; }\n')
+        old = ' CHECK(dcp_dptx_connect_oob(&device, 0) == 0);\n CHECK(display.dptxport[0].connected && fw_hpd && fw_display && connects == 3);\n'
+        assert tests.count(old) == 1, 'withdrawn-link reconnect'
+        tests = tests.replace(old,
+            ' display.hdmi_hpd_drop_notified = display.hdmi_fw_hpd_low = true;\n'
+            ' hdmi_notified = true; hpd_raises = notified_calls = 0;\n' + old +
+            ' fprintf(stderr, "told low: raises=%d asked=%d notified=%d low=%d\\n", hpd_raises, notified_calls,\n'
+            '  display.hdmi_hpd_drop_notified, display.hdmi_fw_hpd_low);\n'
+            ' CHECK(!display.hdmi_hpd_drop_notified && !display.hdmi_fw_hpd_low);\n'
+            ' /* Raised once before the link wait, and once more for the low it was told of. */\n'
+            ' CHECK(notified_calls == 1 && hpd_raises == 2);\n'
+            ' hdmi_notified = false;\n', 1)
     # unless the update work already needed the clock
     clock = 'static unsigned jiffies_to_msecs(unsigned long t) { return t; }\n'
     if clock in unit:

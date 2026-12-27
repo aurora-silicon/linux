@@ -103,6 +103,9 @@ static int gpiod_get_value_cansleep(void *p) { (void)p;return 0; }
 static int dcp_dptx_connect(struct apple_dcp *d,unsigned n) { (void)d;(void)n;return 0; }
 static bool dcp_typec_route_available(struct apple_dcp_typec_route *r) { return !r->selected; }
 static int dcp_typec_route_activate(struct apple_dcp_typec_route *r,void *x) { (void)x;r->selected=true;return 0; }
+/* No HPD low is held here: transaction.py runs the real hold (dcp-relink.h). */
+static void __attribute__((unused)) dcp_typec_blink_cancel(struct apple_dcp_typec_port *p) { (void)p; }
+static int __attribute__((unused)) dcp_typec_blink_release_locked(struct apple_dcp_typec_port *p,const struct typec_mux_state *s) { (void)p;(void)s;return 0; }
 struct tps6598x;
 struct tipd_data { REMOVE_RETURN (*remove)(struct tps6598x *); void (*unregister_port)(struct tps6598x *); int (*reset)(struct tps6598x *); };
 struct typec_port { struct typec_mux *mux; };

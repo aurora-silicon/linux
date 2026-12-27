@@ -349,8 +349,11 @@ static bool cd321x_mux_held(struct cd321x *cd321x, int ret)
 /* Set the mux to the mode state, telling whether a provider held it up */
 static int cd321x_mux_set(struct cd321x *cd321x, bool *held)
 {
-	int ret = typec_mux_set(cd321x->mux, &cd321x->state);
+	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(cd321x_mux_set, cd321x, held);
+
+	ret = typec_mux_set(cd321x->mux, &cd321x->state);
 	*held = cd321x_mux_held(cd321x, ret);
 	return ret;
 }
@@ -579,6 +582,7 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 			return -EINVAL;
 		}
 
+		/* As it comes, DP_STATUS_EXIT_DP_MODE too: see cd321x-dp.h. */
 		dp_data.status = le32_to_cpu(st->dp_sid_status.status_rx);
 		dp_data.conf = le32_to_cpu(st->dp_sid_status.configure);
 		if (cd321x_dp_hpd(cd321x, st))
@@ -591,9 +595,11 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 		 * window, as a monitor does after losing the link or waking
 		 * from standby. Replay HPD low first so the display route
 		 * disconnects and retrains the link anew, matching an
-		 * uncoalesced HPD drop. A port with a displayport reference
-		 * reports the pulse out of band instead, as a disconnect and
-		 * a connect (see cd321x_update_work()). A port whose DT gives
+		 * uncoalesced HPD drop. That low is a release, never a sink's
+		 * HPD blink to hold: see cd321x_dp_release_status(). A port
+		 * with a displayport reference reports the pulse out of band
+		 * instead, as a disconnect and a connect (see
+		 * cd321x_update_work()). A port whose DT gives
 		 * apple,no-hpd-synthesis reports none.
 		 */
 		hpd_pulse = !tps->no_hpd_synthesis &&
@@ -620,8 +626,7 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 			goto out;
 		if (send == CD321X_DP_SEND_EDGE) {
 			struct typec_displayport_data edge = {
-				.status = dp_data.status &
-					  ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD),
+				.status = cd321x_dp_release_status(dp_data.status),
 				.conf = dp_data.conf,
 			};
 
@@ -632,7 +637,7 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 				*display_busy = cd321x_display_taken(ret);
 				goto out;
 			}
-			cd321x->dp_status = edge.status;
+			cd321x->dp_status = cd321x_dp_released_status(dp_data.status);
 		}
 		ret = cd321x_mux_set(cd321x, held);
 		*display_busy = cd321x_display_taken(ret);
@@ -683,7 +688,9 @@ out:
  * state hides. The normal update that follows sends the final state.
  *  - HPD went low: the display behind the converter was unplugged, and
  *    maybe another one plugged in. Send HPD low first, so that the display
- *    is released and read anew.
+ *    is released and read anew. The low is marked as a release, or the
+ *    display route could hold it as a sink's HPD blink and keep the old
+ *    display (cd321x_dp_release_status()).
  *  - IRQ_HPD: send the status without it first, so that the request reaches
  *    the display route even when the status it had already carried it.
  */
@@ -693,6 +700,7 @@ static int cd321x_dp_sid_replay(struct cd321x *cd321x,
 	struct device *dev = cd321x->tps.dev;
 	struct cd321x_status edge = *st;
 	u32 rx = le32_to_cpu(st->dp_sid_status.status_rx);
+	int ret;
 
 	if (!cd321x_uses_dp_sid(&cd321x->tps) || !cd321x->state_valid ||
 	    cd321x->state.alt != cd321x->port_altmode_dp ||
@@ -701,6 +709,7 @@ static int cd321x_dp_sid_replay(struct cd321x *cd321x,
 	if (st->dp_sid_hpd_low) {
 		dev_info(dev, "DP partner reported its display gone and back: HPD low, then high\n");
 		edge.data_status &= ~CD321X_DATA_STATUS_HPD_LEVEL;
+		edge.dp_sid_status.status_rx = cpu_to_le32(cd321x_dp_release_status(rx));
 	} else if (st->dp_sid_irq && (rx & DP_STATUS_IRQ_HPD)) {
 		dev_info(dev, "DP partner raised IRQ_HPD\n");
 		edge.dp_sid_status.status_rx = cpu_to_le32(rx & ~DP_STATUS_IRQ_HPD);
@@ -709,7 +718,10 @@ static int cd321x_dp_sid_replay(struct cd321x *cd321x,
 	}
 	/* The following update reports the HPD pulse once. */
 	edge.data_status_changed &= ~CD321X_DATA_STATUS_HPD_LEVEL;
-	return cd321x_typec_update_mode(&cd321x->tps, &edge, display_busy, held);
+	ret = cd321x_typec_update_mode(&cd321x->tps, &edge, display_busy, held);
+	if (!ret && st->dp_sid_hpd_low)
+		cd321x->dp_status = cd321x_dp_released_status(rx);
+	return ret;
 }
 
 /*
@@ -717,6 +729,11 @@ static int cd321x_dp_sid_replay(struct cd321x *cd321x,
  * or the partner leaving DP). Tell it HPD is low first, while the PHY still
  * runs the link, so that the display is released and its link taken down
  * before the PHY stops. The update that follows moves the PHY.
+ *
+ * The low carries DP_STATUS_EXIT_DP_MODE: the DP configuration in use ends,
+ * as when the partner asks to leave DP alt mode, so it is not held as a sink's
+ * HPD blink (cd321x_dp_release_status()). dp_status keeps the partner's own
+ * status bits only.
  */
 static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 {
@@ -728,7 +745,7 @@ static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 	    !cd321x->state_valid || cd321x->state.alt != cd321x->port_altmode_dp ||
 	    !(cd321x->dp_status & DP_STATUS_HPD_STATE))
 		return 0;
-	dp_data.status = cd321x->dp_status & ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
+	dp_data.status = cd321x_dp_release_status(cd321x->dp_status);
 	dp_data.conf = cd321x->dp_conf;
 	state = cd321x->state;
 	state.data = &dp_data;
@@ -738,7 +755,7 @@ static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 		cd321x_mux_failed(cd321x, "display not released before the port changes", ret,
 				  *held);
 	else
-		cd321x->dp_status = dp_data.status;
+		cd321x->dp_status = cd321x_dp_released_status(cd321x->dp_status);
 	return ret;
 }
 
@@ -3891,6 +3908,7 @@ const struct tipd_data tipd_apple_sn201202x_data = {
 #if IS_ENABLED(CONFIG_TYPEC_TIPD_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <kunit/test-bug.h>
 #include <linux/property.h>
 
 struct tipd_apple_test_ctrl {
@@ -4266,12 +4284,127 @@ static void cd321x_complete_preserves_ssps_s0_failure_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, tc->cd.pm.setup_pending);
 }
 
+#define TEST_DP_PARTNER	(DP_STATUS_ENABLED | DP_STATUS_PREFER_MULTI_FUNC)
+#define TEST_DP_CONF	0x405
+
+/* A display is up on the port, in pin assignment C; the mux records each DP status set. */
+struct cd321x_dp_test {
+	struct cd321x cd;
+	struct cd321x_status st;
+	struct typec_altmode alt;
+	u32 sent[4];
+	unsigned int nr;
+};
+
+static int cd321x_dp_test_mux_set(struct cd321x *cd321x, bool *held)
+{
+	struct cd321x_dp_test *t = kunit_get_current_test()->priv;
+	const struct typec_displayport_data *dp = cd321x->state.data;
+
+	*held = false;
+	if (!dp || t->nr >= ARRAY_SIZE(t->sent))
+		return -EINVAL;
+	t->sent[t->nr++] = dp->status;
+	return 0;
+}
+
+static struct cd321x_dp_test *cd321x_dp_test_init(struct kunit *test, const char *compatible,
+						  u32 rx)
+{
+	const struct property_entry props[] = {
+		PROPERTY_ENTRY_STRING("compatible", compatible),
+		{ }
+	};
+	struct cd321x_dp_test *t;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "tipd-apple-dp-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, device_create_managed_software_node(dev, props, NULL), 0);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	test->priv = t;
+	kunit_activate_static_stub(test, cd321x_mux_set, cd321x_dp_test_mux_set);
+
+	t->cd.tps.dev = dev;
+	t->cd.port_altmode_dp = &t->alt;
+	t->cd.state_valid = true;
+	t->cd.state.alt = &t->alt;
+	t->cd.state.mode = TYPEC_DP_STATE_C;
+	t->cd.dp_status = TEST_DP_PARTNER | DP_STATUS_HPD_STATE;
+	t->cd.dp_conf = TEST_DP_CONF;
+	t->st.data_status = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_DP_CONNECTION |
+			    CD321X_DATA_STATUS_HPD_LEVEL |
+			    FIELD_PREP(TPS_DATA_STATUS_DP_PIN_ASSIGNMENT_MASK,
+				       TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_C >> 1);
+	t->st.dp_sid_status.status_rx = cpu_to_le32(rx);
+	t->st.dp_sid_status.configure = cpu_to_le32(TEST_DP_CONF);
+	return t;
+}
+
+/*
+ * HPD dropped and rose again within the debounce: the low sent first is marked
+ * as a release, so that the display route does not hold it as an HPD blink.
+ * dp_status keeps the partner's own bits.
+ */
+static void cd321x_dp_pulse_releases_test(struct kunit *test)
+{
+	struct cd321x_dp_test *t = cd321x_dp_test_init(test, "apple,cd321x", TEST_DP_PARTNER);
+	bool busy, held;
+
+	t->st.data_status_changed = CD321X_DATA_STATUS_HPD_LEVEL;
+	KUNIT_ASSERT_EQ(test, cd321x_typec_update_mode(&t->cd.tps, &t->st, &busy, &held), 0);
+	KUNIT_ASSERT_EQ(test, t->nr, 2U);
+	KUNIT_EXPECT_EQ(test, t->sent[0], (u32)(TEST_DP_PARTNER | DP_STATUS_EXIT_DP_MODE));
+	KUNIT_EXPECT_EQ(test, t->sent[1], (u32)(TEST_DP_PARTNER | DP_STATUS_HPD_STATE));
+	KUNIT_EXPECT_EQ(test, t->cd.dp_status, (u32)(TEST_DP_PARTNER | DP_STATUS_HPD_STATE));
+}
+
+/* A sink that takes HPD low and leaves it there is not marked: it may blink. */
+static void cd321x_dp_low_unmarked_test(struct kunit *test)
+{
+	struct cd321x_dp_test *t = cd321x_dp_test_init(test, "apple,cd321x", TEST_DP_PARTNER);
+	bool busy, held;
+
+	t->st.data_status &= ~CD321X_DATA_STATUS_HPD_LEVEL;
+	t->st.data_status_changed = CD321X_DATA_STATUS_HPD_LEVEL;
+	KUNIT_ASSERT_EQ(test, cd321x_typec_update_mode(&t->cd.tps, &t->st, &busy, &held), 0);
+	KUNIT_ASSERT_EQ(test, t->nr, 1U);
+	KUNIT_EXPECT_EQ(test, t->sent[0], (u32)TEST_DP_PARTNER);
+}
+
+/* SN201202x: the partner reported its display gone and back since the last update. */
+static void cd321x_dp_replay_releases_test(struct kunit *test)
+{
+	const u32 rx = TEST_DP_PARTNER | DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD;
+	struct cd321x_dp_test *t = cd321x_dp_test_init(test, "apple,sn201202x", rx);
+	bool busy, held;
+
+	KUNIT_ASSERT_TRUE(test, cd321x_uses_dp_sid(&t->cd.tps));
+	t->cd.dp_sid_valid = true;
+	t->st.dp_sid_event = true;
+	t->st.dp_sid_hpd_low = true;
+	KUNIT_ASSERT_EQ(test, cd321x_dp_sid_replay(&t->cd, &t->st, &busy, &held), 0);
+	KUNIT_ASSERT_EQ(test, t->nr, 1U);
+	KUNIT_EXPECT_EQ(test, t->sent[0], (u32)(TEST_DP_PARTNER | DP_STATUS_EXIT_DP_MODE));
+	KUNIT_EXPECT_EQ(test, t->cd.dp_status, (u32)TEST_DP_PARTNER);
+
+	/* The update that follows sends the high. */
+	KUNIT_ASSERT_EQ(test, cd321x_typec_update_mode(&t->cd.tps, &t->st, &busy, &held), 0);
+	KUNIT_ASSERT_EQ(test, t->nr, 2U);
+	KUNIT_EXPECT_EQ(test, t->sent[1], rx);
+	KUNIT_EXPECT_EQ(test, t->cd.dp_status, rx);
+}
+
 static struct kunit_case tipd_apple_kunit_cases[] = {
 	KUNIT_CASE(cd321x_usb_role_uses_snapshot_test),
 	KUNIT_CASE(tipd_replug_guards_dbma_and_pm_test),
 	KUNIT_CASE(tipd_replug_work_skips_relock_on_failed_unlock_test),
 	KUNIT_CASE(tipd_replug_work_respects_dbma_and_pm_test),
 	KUNIT_CASE(cd321x_complete_preserves_ssps_s0_failure_test),
+	KUNIT_CASE(cd321x_dp_pulse_releases_test),
+	KUNIT_CASE(cd321x_dp_low_unmarked_test),
+	KUNIT_CASE(cd321x_dp_replay_releases_test),
 	{}
 };
 

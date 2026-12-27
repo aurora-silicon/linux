@@ -10,6 +10,7 @@
 
 #include "dcp-fabric.h"
 
+struct apple_epic_service;
 struct dcp_display_mode;
 struct typec_altmode;
 struct typec_mux_state;
@@ -45,7 +46,10 @@ struct apple_dcp_typec_port {
 	struct apple_dcp *split_dcp;
 	/* how long dpin1 waits for dpin0's tile hint before routing normally */
 	unsigned long tile_hint_deadline;
-	/* last mux state acted on, to collapse the per-candidate notifications */
+	/*
+	 * last mux state acted on, to collapse the per-candidate notifications;
+	 * applied_alt is the port controller's and only compared, never followed
+	 */
 	struct typec_altmode *applied_alt;
 	unsigned long applied_mode;
 	u32 applied_status;
@@ -90,6 +94,18 @@ struct apple_dcp_typec_port {
 	 */
 	struct apple_dcp_typec_route *tb_last[2];
 	unsigned long tb_last_until[2];
+	/*
+	 * A direct DP-alt sink's HPD blink, see dcp_typec_blink_holds(): when HPD went
+	 * high, whether that rise had its hold, whether an HPD low is held now (the
+	 * owner's typec_blink_wq ends it), whether HPD came back within the hold and the
+	 * sink request (IRQ_HPD) for it has not succeeded yet, and transient unplug
+	 * retries after the hold expired.
+	 */
+	unsigned long hpd_up_at;
+	bool blink_spent;
+	bool blink_held;
+	bool blink_irq;
+	unsigned int blink_retries;
 };
 
 static_assert(offsetof(struct apple_dcp_typec_port, dpin_owner[1]) ==
@@ -212,6 +228,9 @@ void dcp_hdmi_settle_work(struct work_struct *work);
 void dcp_hdmi_recheck_work(struct work_struct *work);
 void dcp_hdmi_converter_off_work(struct work_struct *work);
 void dcp_hybrid_work(struct work_struct *work);
+int dcp_hdmi_set_hpd_raw(struct apple_epic_service *service, bool hpd);
+void dcp_hdmi_hpd_notify(struct apple_dcp *dcp, bool hpd);
+void dcp_hdmi_observed(void *ctx, bool high, bool debounced);
 bool dcp_hdmi_connect_fixed(void *ctx);
 void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq);
 

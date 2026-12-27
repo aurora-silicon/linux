@@ -663,6 +663,13 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 
 	dcp_tb_events_retire(dcp);
 
+	if (route->port->blink_held) {
+		cancel_delayed_work(&dcp->typec_blink_wq);
+		route->port->blink_held = false;
+	}
+	route->port->blink_irq = false;
+	route->port->blink_retries = 0;
+
 	WRITE_ONCE(dcp->peer_starved, false);
 	WRITE_ONCE(dcp->typec_narrow, false);
 	/* A peer reserved for this route's display is not needed any more. */
@@ -1674,7 +1681,10 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp)
 				dcp->dptxport[i].release_owed = false;
 				dcp->dptxport[i].service = NULL;
 			}
+			WRITE_ONCE(dcp->hdmi_fw_hpd_low, false);
 		}
+	} else {
+		WRITE_ONCE(dcp->hdmi_fw_hpd_low, false);
 	}
 }
 

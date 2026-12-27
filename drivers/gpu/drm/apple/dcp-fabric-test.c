@@ -5,6 +5,7 @@
 #include <linux/module.h>
 #include <linux/limits.h>
 #include <linux/soc/apple/dp-tunnel.h>
+#include <linux/usb/typec_dp.h>
 
 #include "dcp-fabric-core.h"
 #include "dcp-fabric-effects.h"
@@ -2755,6 +2756,86 @@ static void relink_fresh(struct dcp_relink_state *s, u64 generation,
 	dcp_relink_link_up(s, generation, t);
 }
 
+/*
+ * The VG278's flap on its USB-C cable, as the connector status showed it (lab
+ * kernel 218.78/220.27/222.15 s, daily1012 17:23:42.40/43.90/45.78): down
+ * 1.46-1.50 s after it came up, up again 1.87-1.88 s later. That the sink's
+ * HPD low causes it (rather than a DP-to-HDMI converter or adapter) is
+ * expected, not measured.
+ */
+static void typec_blink_hold_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+
+	/* held: a drop as early as the measured flaps, once per rise */
+	KUNIT_EXPECT_TRUE(test, dcp_typec_blink_holds(t, false, false, false, relink_ms(t, 1460)));
+	KUNIT_EXPECT_TRUE(test, dcp_typec_blink_holds(t, false, false, false, relink_ms(t, 1500)));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_holds(t, true, false, false, relink_ms(t, 1500)));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_holds(t, false, true, false, relink_ms(t, 1500)));
+	/* not held: a late HPD low is an unplug, as is an unknown rise */
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_holds(t, false, false, false,
+						       relink_ms(t, DCP_TYPEC_BLINK_WINDOW_MS)));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_holds(t, false, false, false,
+						       relink_ms(t, 60000)));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_holds(0, false, false, false, 1000));
+	/*
+	 * not held: a low that ends the DP configuration (DP_STATUS_EXIT_DP_MODE),
+	 * however early after the rise. The partner asking to leave DP alt mode,
+	 * or the port controller releasing the display first (SN201202x
+	 * cd321x_dp_release_first(): unplug, new partner, new pin assignment).
+	 */
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_holds(t, false, false, true, relink_ms(t, 1460)));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_holds(t, false, false, true, t));
+	/* the hold outlasts the measured 1.88 s down */
+	KUNIT_EXPECT_GT(test, DCP_TYPEC_BLINK_HOLD_MS, 1880);
+}
+
+/* HPD back within a hold is an IRQ_HPD only on the held pin assignment and configuration. */
+static void typec_blink_back_test(struct kunit *test)
+{
+	const u32 conf_c = DP_CONF_SET_PIN_ASSIGN(BIT(DP_PIN_ASSIGN_C)) |
+			   DP_CONF_SIGNALLING_HBR3 << DP_CONF_SIGNALLING_SHIFT |
+			   DP_CONF_UFP_U_AS_DFP_D;
+	const u32 conf_d = DP_CONF_SET_PIN_ASSIGN(BIT(DP_PIN_ASSIGN_D)) |
+			   DP_CONF_SIGNALLING_HBR3 << DP_CONF_SIGNALLING_SHIFT |
+			   DP_CONF_UFP_U_AS_DFP_D;
+	const u32 conf_c_uhbr = (conf_c & ~DP_CONF_SIGNALLING_MASK) |
+				DP_CONF_SIGNALLING_UHBR10 << DP_CONF_SIGNALLING_SHIFT;
+
+	KUNIT_ASSERT_NE(test, conf_c, conf_c_uhbr);
+	KUNIT_EXPECT_TRUE(test, dcp_typec_blink_back(TYPEC_DP_STATE_C, conf_c,
+						     TYPEC_DP_STATE_C, conf_c));
+	/* another pin assignment (4 lanes to 2 + USB 3), same or other conf */
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_back(TYPEC_DP_STATE_C, conf_c,
+						      TYPEC_DP_STATE_D, conf_c));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_back(TYPEC_DP_STATE_C, conf_c,
+						      TYPEC_DP_STATE_D, conf_d));
+	/* same pin assignment, another configuration (signalling) */
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_back(TYPEC_DP_STATE_C, conf_c,
+						      TYPEC_DP_STATE_C, conf_c_uhbr));
+}
+
+/* Transient unplug failures in dcp_typec_blink_work() retry up to DCP_TYPEC_BLINK_RETRIES. */
+static void typec_blink_retry_test(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < DCP_TYPEC_BLINK_RETRIES; i++) {
+		KUNIT_EXPECT_TRUE(test, dcp_typec_blink_retry(-ETIMEDOUT, i));
+		KUNIT_EXPECT_TRUE(test, dcp_typec_blink_retry(-EAGAIN, i));
+		KUNIT_EXPECT_TRUE(test, dcp_typec_blink_retry(-EBUSY, i));
+	}
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-ETIMEDOUT, DCP_TYPEC_BLINK_RETRIES));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-EAGAIN, DCP_TYPEC_BLINK_RETRIES));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-EBUSY, DCP_TYPEC_BLINK_RETRIES));
+	/* non-transient errors and success never re-arm */
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(0, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-EIO, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-ENODEV, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-EINVAL, 0));
+	KUNIT_EXPECT_GT(test, DCP_TYPEC_BLINK_RETRY_MS, 0);
+}
+
 /* DCP dropping a sink right after its link came up, and only then. */
 static void relink_unplug_test(struct kunit *test)
 {
@@ -3891,6 +3972,9 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_t8132_clock_refused_test),
 	KUNIT_CASE(fabric_t6050_merged_limit_test),
 	KUNIT_CASE(relink_unplug_test),
+	KUNIT_CASE(typec_blink_hold_test),
+	KUNIT_CASE(typec_blink_back_test),
+	KUNIT_CASE(typec_blink_retry_test),
 	KUNIT_CASE(relink_first_enable_test),
 	KUNIT_CASE(relink_running_test),
 	KUNIT_CASE(relink_budget_test),

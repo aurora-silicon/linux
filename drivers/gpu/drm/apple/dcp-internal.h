@@ -164,6 +164,9 @@ void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 				const struct drm_edid *drm_edid);
 void dcp_retry_missing_edid(struct apple_dcp *dcp);
 bool dcp_typec_relink(struct apple_dcp *dcp);
+void dcp_typec_blink_work(struct work_struct *work);
+/* After typec_blink_wq was disabled: a hold it cancelled ends without the unplug. */
+void dcp_typec_blink_drop(struct apple_dcp *dcp);
 bool dcp_typec_sink_relink(struct apple_dcp *dcp);
 void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected);
 void dcp_typec_claim(struct apple_dcp *dcp);
@@ -1410,6 +1413,8 @@ struct apple_dcp {
 	struct dcp_relink_state relink;
 	struct delayed_work typec_relink_wq;
 	struct delayed_work typec_dropped_wq;
+	/* ends the hold of a Type-C sink's HPD low, see dcp_typec_blink_holds() */
+	struct delayed_work typec_blink_wq;
 	/* The driver holds the sink HPD low itself; hpd_mutex. */
 	bool typec_hpd_held;
 	bool use_timestamps;
@@ -2209,6 +2214,10 @@ struct apple_dcp {
 	struct mutex hdmi_converter_lock;
 	struct delayed_work hdmi_converter_off_wq;
 	bool hdmi_converter_on;
+	/* This HPD drop of the linked HDMI display went to dcp_hdmi_hpd_notify(). */
+	bool hdmi_hpd_drop_notified;
+	/* AP lowered firmware HPD via dcp_hdmi_hpd_notify(); raise it on connect. */
+	bool hdmi_fw_hpd_low;
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
 
