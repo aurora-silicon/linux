@@ -7047,7 +7047,6 @@ static int apple_pcie_t6050_cold_up(struct apple_pcie_port *port, u32 *status)
 		return ret;
 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
 	apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
-	WRITE_ONCE(port->link_failed, false);
 	return 0;
 }
 
@@ -7122,11 +7121,12 @@ static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie
 		return ret;
 	}
 	/*
-	 * Wait for 100ms after the link trains (PCIe r5.0, 6.6.1), without the host's lock: the
-	 * endpoint gets no configuration request before the rescan, and the root port's config
-	 * space below is the port's own.
+	 * Keep endpoint configuration blocked for 100 ms after training
+	 * (PCIe r5.0, 6.6.1). The late retry runs after thaw and the old
+	 * function can still be registered while we wait.
 	 */
 	msleep(100);
+	WRITE_ONCE(port->link_failed, false);
 	if (defer_root) {
 		dev_info(pcie->dev, "port %d: link trained in noirq, functions removed, root restore deferred\n",
 			 port->idx);

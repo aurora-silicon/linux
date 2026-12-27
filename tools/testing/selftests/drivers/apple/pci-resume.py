@@ -32,7 +32,8 @@ struct pci_dev {
 struct apple_pcie_port {
   int idx;
   bool cold_rp_state, powered, cold_dart, supports_clkreq;
-  bool pme_irq, pme_irq_disabled;
+  bool pme_irq, pme_irq_disabled, link_failed;
+  struct apple_pcie *pcie;
   unsigned int appclk, phy[1];
 };
 struct apple_pcie {
@@ -67,7 +68,12 @@ static bool locked, waited;
 static unsigned int clock_writes;
 #define mutex_lock(x) do { assert(!locked); locked = true; } while (0)
 #define mutex_unlock(x) do { assert(locked); locked = false; } while (0)
-#define msleep(ms) do { assert(!locked && (ms) == 100); waited = true; } while (0)
+static void wait_for_port(struct apple_pcie_port *p, unsigned int ms) {
+  assert(!locked && p->link_failed);
+  assert(ms == 150 || ms == 100);
+  waited = ms == 100;
+}
+#define msleep(ms) wait_for_port(port, ms)
 #define PORT_APPCLK 0
 #define PORT_APPCLK_CGDIS BIT(8)
 #define PHY_LANE_CFG 0
@@ -83,9 +89,19 @@ static inline void rmw_set(u32 bits, u32 *reg) {
   clock_writes++;
 }
 #define apple_dart_quiesce_commands(x) assert(0)
-#define apple_pcie_t6050_port_park(x, y) assert(0)
-static int apple_pcie_t6050_cold_up(struct apple_pcie_port *port, u32 *status) {
-  assert(port->idx == 1);
+#define apple_pcie_t6050_port_park(p, up) do { (p)->powered = false; } while (0)
+#define apple_pcie_t6050_perst(p, asserted) ((p)->link_failed = (asserted), 0)
+#define gpiod_set_value_cansleep(pin, level) 0
+#define CORE_RC_CTL_RUN 1
+#define CORE_RC_STAT_READY 1
+#define apple_pcie_t6050_port_enable(p) 0
+#define apple_pcie_t6050_port_configure(p) 0
+#define apple_pcie_t6050_port_routes(p, routes) 0
+#define apple_dart_host_restart(dart) 0
+#define apple_pcie_port_readl(p, reg) 0
+#define apple_pcie_port_writel(p, value, reg) ((void)0)
+static int apple_pcie_t6050_port_link(struct apple_pcie_port *port) {
+  assert(locked && port->idx == 1 && port->link_failed);
   wakes++;
   return fail_link ? -ENOLINK : 0;
 }
@@ -251,6 +267,7 @@ int main(void) {
   struct pci_dev reader = {&card, 0};
   ports[1].cold_rp_state = false;
   host.t6050_keep = 2;
+  ports[1].pcie = &host;
   /* A kept reader has no new probe to restore its clock policy. */
   for (unsigned v = 0; v < 24; v++) {
     enum apple_pcie_t6050_wake_phase phase = v / 8;
@@ -266,6 +283,7 @@ int main(void) {
     waited = false;
     assert(apple_pcie_t6050_cold_wake(&host, &ports[1], phase) ==
            (fail_link ? -ENOLINK : 0));
+    assert(ports[1].link_failed == fail_link && waited == !fail_link);
     assert(!locked && clock_writes == (gate ? 2 : 0));
     assert(ports[1].appclk == (gate ? 1 : PORT_APPCLK_CGDIS | 1));
     assert(ports[1].phy[0] == (gate ? PHY_LANE_CFG_REFCLKCGEN_B31 | 2 : 2));
@@ -416,6 +434,9 @@ def main():
     if "apple_pcie_t6050_kept_unreachable(" in host:
         host = function(source, "static bool apple_pcie_t6050_kept_unreachable(") + host
     host += function(source, "static void apple_pcie_t6050_enable_cg(")
+    host += "\n#undef readl\n#define readl(reg) 1\n"
+    host += function(source, "static int apple_pcie_t6050_cold_up(")
+    host += "\n#undef readl\n#define readl(reg) (accesses++, status)\n"
     host += function(source, "static int apple_pcie_t6050_cold_wake(")
     host += function(source, "static void apple_pcie_t6050_train_removed(")
     host += function(source, "static void apple_pcie_t6050_finish_removed(")
