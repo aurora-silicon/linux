@@ -239,8 +239,15 @@ static inline bool cd321x_pm_retry(struct cd321x_pm_state *pm, bool reconnect)
 	}
 	if (pm->phase != CD321X_PM_REVALIDATE && pm->phase != CD321X_PM_APPLY)
 		return false;
-	pm->provider_busy = !reconnect;
-	pm->force_reconnect |= reconnect;
+	/*
+	 * REVALIDATE only reads the controller. A failed read says
+	 * nothing about the link. Preserve any outstanding recovery
+	 * and do not invent a provider completion to wait for.
+	 */
+	if (pm->phase == CD321X_PM_APPLY) {
+		pm->provider_busy = !reconnect;
+		pm->force_reconnect |= reconnect;
+	}
 	if (pm->attempts_left) {
 		pm->phase = CD321X_PM_REVALIDATE;
 		return true;
