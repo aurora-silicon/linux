@@ -578,8 +578,9 @@ struct apple_dcp_hw_data {
 	/*
 	 * Firmware 27 blends the X byte of an XRGB primary as alpha
 	 * (linux#4453). fw27_xrgb_alpha_only: the primary offers alpha
-	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same. Either
-	 * sends the opaque-X property (iomfb_v27_opaque_x_id()).
+	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same and
+	 * has been verified to accept opaque-X on 27.2. Either sends the
+	 * opaque-X property (iomfb_v27_opaque_x_id()).
 	 */
 	bool fw27_xrgb_alpha_only;
 	bool fw27_xrgb_x_alpha;
@@ -1096,8 +1097,9 @@ struct apple_dcp {
 	bool xrgb_alpha_only;
 	/*
 	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
-	 * alpha-only primaries above, and the T6050 panel on firmware 27
-	 * (linux#4453). Where the opaque-X property is sent on firmware 27.
+	 * alpha-only primaries above, and panels verified to accept opaque-X
+	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914). Where
+	 * the opaque-X property is sent on firmware 27.
 	 */
 	bool xrgb_x_alpha;
 	bool external;
