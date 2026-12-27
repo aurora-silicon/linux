@@ -96,6 +96,17 @@ allOf:
         minItems: 1
         maxItems: 6
 
+      apple,ave-boot-controller:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description: |
+          Sleep controller owning the encoder complex that must be cycled
+          before the encoder SYS domain rises. The bootloader may hand over
+          the preloaded encoder and its two DARTs with status "reserved",
+          leaving their dedicated power domains disabled. The handoff
+          includes the firmware memory regions and both DART register
+          tables. The OS can make them available together after preparing the
+          complex, before attaching even the DMA power domain.
+
       apple,pmp-perf-domain:
         $ref: /schemas/types.yaml#/definitions/phandle
         description: |
