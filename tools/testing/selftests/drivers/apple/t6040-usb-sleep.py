@@ -180,7 +180,8 @@ struct dwc3_apple {
     int lock;
     bool fixed_hub, shutting_down, sleep_dead, sleep_stay_stopped, sleep_hibernate, sleep_deep;
     bool sleep_xhci_pending;
-    bool sleep_in_place, sleep_restart, sleep_t6050, sleep_t6050_post_resume, sleep_reinit;
+    void *drd_regs[1];
+    bool sleep_in_place, sleep_restart, sleep_t6050, sleep_t6050_post_resume;
     bool sleep_stopped, sleep_wakeup, sleep_xhci_wakeup, sleep_role_pending, ss_retry;
     bool dt_dis_u2_susphy, dt_dis_u3_susphy;
     u32 sleep_guid, hub_port;
@@ -358,8 +359,19 @@ static int dwc3_apple_t6050_reinit(struct dwc3_apple *a)
 }
 static bool apple_atcphy_can_sleep_in_place(struct phy *p) { (void)p; return false; }
 static int apple_atcphy_sleep_prepare(struct phy *p) { (void)p; return -EOPNOTSUPP; }
-static int apple_atcphy_sleep_result(struct phy *p) { (void)p; assert(0); return 0; }
-static void apple_atcphy_sleep_finish_async(struct phy *p, bool kept) { (void)p; (void)kept; assert(0); }
+/* Fixed USB2 hub. No separate PIPE status register in this fixture. */
+#define readl_poll_timeout(addr, val, cond, delay, timeout) ((val) = 0, (void)(val), 0)
+static int fixed_result, fixed_error;
+static unsigned fixed_inits, fixed_finishes;
+static bool fixed_kept;
+static int apple_atcphy_sleep_result(struct phy *p)
+{ assert(A.fixed_hub && p == A.usb2_phy); return fixed_result; }
+static void apple_atcphy_sleep_finish_async(struct phy *p, bool kept)
+{
+    assert(A.fixed_hub && p == A.usb2_phy);
+    fixed_finishes++;
+    fixed_kept = kept;
+}
 static bool dwc3_apple_ss_seen(struct dwc3_apple *a) { (void)a; return false; }
 static unsigned long dwc3_apple_hub_wake_ports(struct dwc3_apple *a) { (void)a; return 0; }
 static void apple_sleep_usb_set_wake_ports(unsigned long m) { (void)m; }
@@ -398,6 +410,11 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *a, bool phy_down)
 
     if (!phy_down && a->sleep_tunnel)
         return 0;
+    if (!phy_down && a->fixed_hub) {
+        fixed_inits++;
+        hw.guid = 0x5678;
+        return fixed_error;
+    }
     assert(phy_down && !hw.core_reset);
     ret = apple_t6040_atcphy_sleep_power_up(a->usb2_phy);
     if (!ret)
@@ -692,7 +709,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..37");
+    puts("TAP version 13\n1..38");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1058,7 +1075,7 @@ int main(void)
             assert(!dwc3_apple_sleep_kept(&A, &kept));
             dwc3_apple_sleep_finish(&A, kept);
         }
-        if (kept || lost != 1 || resets != 1 || T.sleep_armed || A.sleep_reinit ||
+        if (kept || lost != 1 || resets != 1 || T.sleep_armed ||
             T.sleep_no_keep != (fault == 1)) {
             printf("# second wake fault %d: kept %d, teardowns %u\n", fault, kept, lost);
             failed = true;
@@ -1484,7 +1501,7 @@ int main(void)
                 failed = true;
             dwc3_apple_sleep_finish(&A, kept);
         }
-        if (kept != success || lost != !success || A.sleep_xhci_pending || A.sleep_reinit ||
+        if (kept != success || lost != !success || A.sleep_xhci_pending ||
             A.sleep_t6050_post_resume || A.dwc.xhci != &xhci || (kept && hw.guid != 0x1234) ||
             routes != (reset && pass != 5) || pulses != (routes && !route_error)) {
             printf("# native pass %d kept %d stops %u\n", pass, kept, lost);
@@ -1559,6 +1576,53 @@ int main(void)
         A.sleep_dead || A.sleep_role_pending || lost != 1 || A.lock)
         failed = true;
     result(37, "a deferred unplug cannot hide the old host after a failed wake");
+    /* A fixed hub keeps its parent in syscore. Only the child sees re-entry. */
+    for (int dark = 0; dark < 2; dark++) {
+        for (int pass = 0; pass < 8; pass++) {
+            bool kept = false, success = pass < 3;
+            bool missing = pass == 1 || pass == 2 || pass == 4 || pass == 5;
+            bool incomplete = pass == 3 || pass == 4 || pass == 5 || pass == 6;
+
+            plug_hub(true);
+            A.fixed_hub = A.sleep_deep = A.sleep_in_place = true;
+            A.sleep_guid = 0x1234;
+            fixed_inits = fixed_finishes = 0;
+            fixed_error = fixed_result = 0;
+            if (dark) {
+                hw.guid = 0;
+                assert(!dwc3_apple_pre_host_resume(&A.dwc));
+                assert(!dwc3_apple_post_host_resume(&A.dwc));
+                assert(!dwc3_apple_pre_host_suspend(&A.dwc));
+            }
+            /* Intact, reinitialized, power lost, or a failure on this wake. */
+            hw.guid = missing ? 0 : DWC3_APPLE_SLEEP_GUID;
+            fixed_result = pass == 2 ? APPLE_ATCPHY_SLEEP_POWER_LOST :
+                           pass == 6 ? -EIO : pass == 0 ? -EBUSY : 0;
+            fixed_error = pass == 5 ? -EIO : 0;
+            if (dwc3_apple_pre_host_resume(&A.dwc) !=
+                (pass == 5 || pass == 6 ? -EIO : pass == 2))
+                failed = true;
+            /* No post callback on either core or xHCI failure. */
+            if (!incomplete && dwc3_apple_post_host_resume(&A.dwc))
+                failed = true;
+            if (dwc3_apple_pre_host_suspend(&A.dwc) != (incomplete ? -EBUSY : 0))
+                failed = true;
+            if (pass == 7)
+                hw.guid = 0;
+            scoped_guard(mutex, &A.lock) {
+                if (dwc3_apple_sleep_kept(&A, &kept))
+                    failed = true;
+                dwc3_apple_sleep_finish(&A, kept);
+            }
+            if (kept != success || lost != !success || fixed_inits != dark + missing ||
+                fixed_finishes != 1 || fixed_kept != success || A.sleep_xhci_pending ||
+                (success && hw.guid != A.sleep_guid)) {
+                printf("# fixed hub dark %d pass %d kept %d stops %u\n", dark, pass, kept, lost);
+                failed = true;
+            }
+        }
+    }
+    result(38, "a fixed hub needs the latest marker and successful xHCI resume");
     return any_failed;
 }
 '''
@@ -1625,6 +1689,7 @@ def main():
         "dwc3_apple_t6050_can_keep", "dwc3_apple_t6050_prepare",
         "dwc3_apple_host_has_devices", "dwc3_apple_disk_in_use",
         "dwc3_apple_restart_result", "dwc3_apple_restart_resume",
+        "dwc3_apple_pre_host_suspend", "dwc3_apple_pre_host_resume",
         "dwc3_apple_post_host_resume", "dwc3_apple_sleep_stop",
         "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_recover",
         "dwc3_apple_sleep_kept",
@@ -1722,18 +1787,26 @@ def main():
         "failed-tunnel-host": ("appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_XHCI_FAILED;",
                                "appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_KEPT;",
                                "not ok 32 "),
-        "native-latched": ("dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);\n\t"
+        "native-unconfirmed": ("dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);\n\t"
                            "WRITE_ONCE(appledwc->sleep_xhci_pending, false);",
                            "dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID); "
-                           "appledwc->sleep_reinit = true;", "not ok 33 "),
+                           "appledwc->sleep_xhci_pending = true;", "not ok 33 "),
         "native-early-success": ("ret = phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);",
                                  "appledwc->sleep_xhci_pending = false; ret = "
                                  "phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);",
                                  "not ok 33 "),
         "ignore-xhci": (" && !READ_ONCE(appledwc->sleep_xhci_pending)", "", "not ok 28 "),
-        "stale-reinit": ("\t\t\t\tdwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
-                         "dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID); "
-                         "appledwc->sleep_reinit = true;", "not ok 20 "),
+        "stale-reinit": ("if (ret == -ENODEV)\n\t\treturn dwc3_apple_recover(appledwc);",
+                         "if (ret == -ENODEV) return dwc3_apple_recover(appledwc);\n"
+                         "if (appledwc->sleep_restart) { *kept = true; return 0; }", "not ok 20 "),
+        "fixed-hub-unchecked": ("if ((appledwc->fixed_hub || READ_ONCE(appledwc->sleep_tunnel))",
+                                "if ((READ_ONCE(appledwc->sleep_tunnel))", "not ok 38 "),
+        "fixed-hub-no-marker": ("if (!ret)\n\t\t\tdwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
+                                "", "not ok 38 "),
+        "fixed-hub-early-success": ("WRITE_ONCE(appledwc->sleep_xhci_pending, true);\n"
+                                    "\tret = apple_atcphy_sleep_result(appledwc->usb2_phy);",
+                                    "ret = apple_atcphy_sleep_result(appledwc->usb2_phy);",
+                                    "not ok 38 "),
         "stale-reset": ("tphy->sleep_ret = 0;\n\ttried =", "tried =", "not ok 19 "),
         "no-dark-marker": ("\t\t\t\tdwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
                            "(void)0;", "not ok 19 "),

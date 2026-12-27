@@ -236,8 +236,6 @@ struct dwc3_apple {
 	/* Kept through a deep sleep, with the PHY's hibernation, and the GUID it had. */
 	bool sleep_in_place;
 	u32 sleep_guid;
-	/* The core lost its registers in that sleep and was set up again in place. */
-	bool sleep_reinit;
 	/*
 	 * T6040 Type-C port: kept by its PHY, which holds the core in reset through the sleep
 	 * (see dwc3_apple_restart_resume()), and whether xHCI's wakeup was on before it.
@@ -773,7 +771,7 @@ static int dwc3_apple_restart_resume(struct dwc3_apple *appledwc)
 			} else {
 				/*
 				 * A dark wake can suspend again without another prepare.
-				 * Check the marker at finish. A latched sleep_reinit would
+				 * Check the marker at finish. A latched success would
 				 * hide a failed reset or a lost marker on the next pass.
 				 */
 				dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);
@@ -795,12 +793,14 @@ static int dwc3_apple_pre_host_suspend(struct dwc3 *dwc)
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
 
 	/*
-	 * A host kept on a USB4 tunnel leaves the glue marked syscore.
+	 * A fixed hub or a host kept on a USB4 tunnel leaves the glue
+	 * marked syscore.
 	 * On dark re-entry the PM core skips its prepare callback. If
 	 * xHCI failed to resume, let finish recover the host before
 	 * another suspend can touch the controller.
 	 */
-	if (READ_ONCE(appledwc->sleep_tunnel) && READ_ONCE(appledwc->sleep_xhci_pending))
+	if ((appledwc->fixed_hub || READ_ONCE(appledwc->sleep_tunnel)) &&
+	    READ_ONCE(appledwc->sleep_xhci_pending))
 		return -EBUSY;
 
 	return 0;
@@ -828,6 +828,8 @@ static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
 	if (READ_ONCE(appledwc->sleep_restart))
 		return dwc3_apple_restart_resume(appledwc);
 
+	/* A fixed hub also needs confirmation from xHCI on every wake. */
+	WRITE_ONCE(appledwc->sleep_xhci_pending, true);
 	ret = apple_atcphy_sleep_result(appledwc->usb2_phy);
 	lost = ret == APPLE_ATCPHY_SLEEP_POWER_LOST;
 	if (ret == -EBUSY || lost)
@@ -839,14 +841,15 @@ static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
 		dev_warn(appledwc->dev, "PIPE PHY not ready after the sleep: %#x\n", val);
 	if (!ret && dwc3_readl(dwc, DWC3_GUID) != DWC3_APPLE_SLEEP_GUID) {
 		ret = dwc3_apple_core_reinit(appledwc, false);
+		/* Core setup overwrote the marker. Finish checks the last wake. */
+		if (!ret)
+			dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);
 		if (!ret && !lost) {
-			appledwc->sleep_reinit = true;
 			dev_dbg(appledwc->dev,
 				"core lost its registers in the sleep: set up again, xHCI restores its state\n");
 			return 0;
 		}
 		if (!ret) {
-			appledwc->sleep_reinit = true;
 			dev_dbg(appledwc->dev,
 				"core and its always-on side lost power in the sleep: set up again, xHCI starts over\n");
 			return 1;
@@ -2292,12 +2295,6 @@ static int dwc3_apple_sleep_kept(struct dwc3_apple *appledwc, bool *kept)
 		ret = apple_atcphy_sleep_result(appledwc->usb2_phy);
 	if (ret == -ENODEV)
 		return dwc3_apple_recover(appledwc);
-	if (appledwc->sleep_reinit) {
-		appledwc->sleep_reinit = false;
-		*kept = true;
-		dwc3_apple_check_hub_later(appledwc);
-		return 0;
-	}
 	if (!ret || ret == -EBUSY || ret == APPLE_ATCPHY_SLEEP_POWER_LOST) {
 		guid = dwc3_readl(dwc, DWC3_GUID);
 		if (guid == DWC3_APPLE_SLEEP_GUID && !READ_ONCE(appledwc->sleep_xhci_pending)) {
@@ -2340,12 +2337,12 @@ static void dwc3_apple_sleep_finish(struct dwc3_apple *appledwc, bool kept)
 	struct platform_device *xhci = appledwc->dwc.xhci;
 
 	lockdep_assert_held(&appledwc->lock);
+	WRITE_ONCE(appledwc->sleep_xhci_pending, false);
 	if (!appledwc->sleep_restart) {
 		apple_atcphy_sleep_finish_async(appledwc->usb2_phy, kept);
 		return;
 	}
 	appledwc->sleep_restart = false;
-	WRITE_ONCE(appledwc->sleep_xhci_pending, false);
 	if (xhci && appledwc->sleep_xhci_wakeup)
 		device_set_wakeup_enable(&xhci->dev, true);
 	if (appledwc->sleep_t6050) {
@@ -3461,8 +3458,16 @@ static void dwc3_apple_pm_tunnel_reentry_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ops->post_host_resume(dwc), 0);
 	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), 0);
 
-	/* Hosts without a tunnel use the glue's prepare callback. */
+	/* A fixed hub also skips the glue's prepare callback. */
 	appledwc->sleep_tunnel = false;
+	appledwc->fixed_hub = true;
+	appledwc->sleep_xhci_pending = true;
+	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), -EBUSY);
+	KUNIT_ASSERT_EQ(test, ops->post_host_resume(dwc), 0);
+	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), 0);
+
+	/* Other hosts use the glue's prepare callback. */
+	appledwc->fixed_hub = false;
 	appledwc->sleep_xhci_pending = true;
 	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), 0);
 }
