@@ -320,7 +320,7 @@ const _: () = {
     assert!(mbp.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
 };
 
-pub(super) fn m5_dependency_class(is_m5: bool) -> u64 {
+pub(super) fn render_wait_on_compute_class(is_m5: bool) -> u64 {
     if is_m5 && !crate::chip::m5_board().g17d_forms { 1 } else { 2 }
 }
 

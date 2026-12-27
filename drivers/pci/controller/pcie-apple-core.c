@@ -7969,17 +7969,28 @@ static int apple_pcie_tunnel_add_bridge_irqs(struct pci_dev *pdev, void *data)
  * subordinate bus, so that no new one starts. The IRQ numbers are collected first:
  * those threads remove devices, which waits for pci_walk_bus() to end.
  */
-static void apple_pcie_tunnel_settle_hotplug(struct pci_bus *bus, bool disconnect)
+static int apple_pcie_tunnel_settle_hotplug(struct pci_bus *bus, bool disconnect,
+					    bool trylock)
 {
 	struct apple_pcie_tunnel_irqs irqs = {};
 	unsigned int i;
+	int ret = 0;
 
 	if (disconnect)
 		pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
 	pci_walk_bus(bus, apple_pcie_tunnel_add_bridge_irqs, &irqs);
-	for (i = 0; i < irqs.count; i++)
-		synchronize_irq(irqs.irq[i]);
+	for (i = 0; i < irqs.count; i++) {
+		if (trylock) {
+			if (!synchronize_hardirq(irqs.irq[i])) {
+				ret = -EAGAIN;
+				break;
+			}
+		} else {
+			synchronize_irq(irqs.irq[i]);
+		}
+	}
 	kfree(irqs.irq);
+	return ret;
 }
 
 int apple_pcie_tunnel_quiesce(struct device *dev)
@@ -8005,7 +8016,7 @@ int apple_pcie_tunnel_quiesce(struct device *dev)
 	 * apple_pcie_tunnel_restore() and apple_pcie_tunnel_remove_orderly().
 	 */
 	if (!pcie->bus_stopped)
-		apple_pcie_tunnel_settle_hotplug(bridge->bus, true);
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, true, false);
 	pci_lock_rescan_remove();
 	if (!pcie->bus_stopped) {
 		struct pci_dev *pdev, *tmp;
@@ -8218,14 +8229,17 @@ static int apple_pcie_tunnel_check_removable(struct device *dev,
  * apple_pcie_tunnel_can_remove_orderly - check if a tunnelled hierarchy can be removed for sleep
  * @dev: the tunnelled host
  * @in_use_too: also allow removal when a disk below it is open
+ * @trylock: avoid blocking on hotplug IRQ threads or pci_rescan_remove_lock
  *
  * Non-destructive pre-check run before any port is torn down for deep sleep.
  *
- * Returns 0 if the hierarchy can be removed (or is already stopped), -EBUSY when
- * a disk is open and @in_use_too is false, or -EOPNOTSUPP when a function has a
- * driver other than nvme, igc, or pcieport.
+ * Returns 0 if the hierarchy can be removed (or is already stopped), -EAGAIN
+ * when @trylock is true and a hotplug IRQ thread or pci_rescan_remove_lock is
+ * busy, -EBUSY when a disk is open and @in_use_too is false, or -EOPNOTSUPP
+ * when a function has a driver other than nvme, igc, or pcieport.
  */
-int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too)
+int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too,
+					 bool trylock)
 {
 	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
 	struct apple_pcie_tunnel_use use = { .bridge = bridge };
@@ -8238,12 +8252,19 @@ int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too)
 	if (!pcie->hw->tunneled)
 		return -EINVAL;
 
-	pci_lock_rescan_remove();
+	if (trylock) {
+		if (!pci_trylock_rescan_remove())
+			return -EAGAIN;
+	} else {
+		pci_lock_rescan_remove();
+	}
 	if (pcie->bus_stopped) {
 		pci_unlock_rescan_remove();
 		return 0;
 	}
 	ret = apple_pcie_tunnel_check_removable(dev, bridge, in_use_too, &use);
+	if (!ret && trylock)
+		ret = apple_pcie_tunnel_settle_hotplug(bridge->bus, false, true);
 	pci_unlock_rescan_remove();
 	return ret;
 }
@@ -8253,6 +8274,7 @@ EXPORT_SYMBOL_GPL(apple_pcie_tunnel_can_remove_orderly);
  * apple_pcie_tunnel_remove_orderly - remove a tunnelled hierarchy that is still reachable
  * @dev: the tunnelled host
  * @in_use_too: also when a disk below it is open
+ * @trylock: avoid blocking on hotplug IRQ threads or pci_rescan_remove_lock
  *
  * For a sleep that takes the tunnel's router down. Unlike apple_pcie_tunnel_quiesce(), which
  * marks the functions disconnected first (their drivers then treat them as gone), the
@@ -8262,11 +8284,13 @@ EXPORT_SYMBOL_GPL(apple_pcie_tunnel_can_remove_orderly);
  * to a disk that has no opener. apple_pcie_tunnel_quiesce() then takes the ports down and
  * apple_pcie_tunnel_restore() enumerates the hierarchy again.
  *
- * Returns 0 when the hierarchy is removed (or was already), -EBUSY when a disk is open and
+ * Returns 0 when the hierarchy is removed (or was already), -EAGAIN when @trylock is true
+ * and a hotplug IRQ thread or pci_rescan_remove_lock is busy, -EBUSY when a disk is open and
  * @in_use_too is false, -EOPNOTSUPP when a function has a driver other than nvme, igc, or
  * the PCIe port driver. Nothing is removed on an error.
  */
-int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
+int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too,
+				     bool trylock)
 {
 	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
 	struct apple_pcie_tunnel_use use = { .bridge = bridge };
@@ -8283,11 +8307,19 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 	/*
 	 * An orderly removal leaves the functions connected until they go, so
 	 * this only lets hotplug removals already under way finish: an event
-	 * after it can still start one.
+	 * after it can still start one. Under @trylock (PM notifier context),
+	 * never sleep on synchronize_irq() or pci_lock_rescan_remove() because
+	 * a pciehp IRQ thread removing a function may be waiting to unregister
+	 * a PM notifier.
 	 */
-	if (!pcie->bus_stopped)
-		apple_pcie_tunnel_settle_hotplug(bridge->bus, false);
-	pci_lock_rescan_remove();
+	if (trylock) {
+		if (!pci_trylock_rescan_remove())
+			return -EAGAIN;
+	} else {
+		if (!pcie->bus_stopped)
+			apple_pcie_tunnel_settle_hotplug(bridge->bus, false, false);
+		pci_lock_rescan_remove();
+	}
 	if (pcie->bus_stopped) {
 		pci_unlock_rescan_remove();
 		return 0;
@@ -8296,6 +8328,13 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 	if (ret) {
 		pci_unlock_rescan_remove();
 		return ret;
+	}
+	if (trylock) {
+		ret = apple_pcie_tunnel_settle_hotplug(bridge->bus, false, true);
+		if (ret) {
+			pci_unlock_rescan_remove();
+			return ret;
+		}
 	}
 	list_for_each_entry_safe(pdev, tmp, &bridge->bus->devices, bus_list)
 		pci_stop_and_remove_bus_device(pdev);
@@ -8700,7 +8739,7 @@ static void apple_pcie_remove(struct platform_device *pdev)
 	WRITE_ONCE(pcie->hib_l1ss_closing, true);
 	cancel_work_sync(&pcie->hib_l1ss_work);
 	if (!pcie->bus_stopped && pcie->hw->tunneled)
-		apple_pcie_tunnel_settle_hotplug(bridge->bus, true);
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, true, false);
 	pci_lock_rescan_remove();
 	apple_pcie_hib_free_l1ss(pcie);
 	if (!pcie->bus_stopped)
