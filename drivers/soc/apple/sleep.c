@@ -8861,6 +8861,8 @@ static int apple_sleep_ave_complex_on(struct apple_sleep *s)
 	u32 val;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_ave_complex_on, s);
+
 	/* A raise over a lower still in progress never completes. */
 	ret = readl_poll_timeout_atomic(s->cluster + CLUSTER_AVE, val, !(val & CLUSTER_PENDING),
 					1, CLUSTER_TIMEOUT_US);
@@ -9048,26 +9050,226 @@ static bool apple_sleep_ave_boot_cycle_needed(const struct apple_sleep *s)
 	return true;
 }
 
+static int apple_sleep_ave_boot_lower(struct apple_sleep *s)
+{
+	u32 val;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_ave_boot_lower, s);
+	writel(CLUSTER_UP_DONE, s->cluster + CLUSTER_AVE);
+	ret = readl_poll_timeout_atomic(s->cluster + CLUSTER_AVE, val, !val, 1,
+					CLUSTER_TIMEOUT_US);
+	if (ret)
+		pr_warn("apple-sleep: AVE complex didn't go off at boot: %#x\n", val);
+
+	return ret;
+}
+
 /* Return 1 after a complete cycle, 0 if skipped, or a negative error. */
 static int apple_sleep_ave_boot_cycle(struct apple_sleep *s)
 {
-	u32 val;
 	int ret;
 
 	if (!apple_sleep_ave_boot_cycle_needed(s))
 		return 0;
 
-	writel(CLUSTER_UP_DONE, s->cluster + CLUSTER_AVE);
-	ret = readl_poll_timeout_atomic(s->cluster + CLUSTER_AVE, val, !val, 1,
-					CLUSTER_TIMEOUT_US);
-	if (ret) {
-		dev_warn(s->dev, "AVE complex didn't go off at boot: %#x\n", val);
+	ret = apple_sleep_ave_boot_lower(s);
+	if (ret)
 		return ret;
-	}
-
 	ret = apple_sleep_ave_complex_on(s);
 	return ret ?: 1;
 }
+
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+/*
+ * Stage 2 is shared across kernels. Only the running kernel can turn a
+ * reserved encoder into a live one. Queue its dedicated domains and DARTs
+ * together, leaving the shared fabric providers alone.
+ */
+static int apple_sleep_ave_stage(struct apple_sleep *s, struct device_node *enc,
+				 struct of_changeset *cs)
+{
+	struct device_node *sys = NULL, *dart[2] = {}, *pd[5] = {};
+	int i, j, count, ndarts = 0, ret = -EINVAL;
+	struct of_phandle_args args;
+	u32 offset;
+
+	if (of_property_match_string(enc, "status", "reserved") ||
+	    !of_property_present(enc, "memory-region") ||
+	    of_property_count_u32_elems(enc, "power-domains") != ARRAY_SIZE(pd))
+		return -EINVAL;
+
+	/* dma, pipe4, pipe5, me0 and me1 have zero-cell providers. */
+	for (i = 0; i < ARRAY_SIZE(pd); i++) {
+		pd[i] = of_parse_phandle(enc, "power-domains", i);
+		if (!pd[i] || of_property_match_string(pd[i], "status", "disabled"))
+			goto out;
+		for (j = 0; j < i; j++)
+			if (pd[i] == pd[j])
+				goto out;
+	}
+	sys = of_parse_phandle(pd[0], "power-domains", 0);
+	if (!sys || of_property_match_string(sys, "status", "disabled") ||
+	    of_property_read_u32(sys, "reg", &offset))
+		goto out;
+	for (i = 0; i < s->soc->nave_domains; i++)
+		if (offset == s->soc->ave_domains[i])
+			break;
+	if (i == s->soc->nave_domains)
+		goto out;
+
+	/* Both DARTs must share DMA's SYS parent. Each can occur more than once. */
+	count = of_count_phandle_with_args(enc, "iommus", "#iommu-cells");
+	for (i = 0; i < count; i++) {
+		int cells;
+
+		if (of_parse_phandle_with_args(enc, "iommus", "#iommu-cells", i, &args))
+			goto out;
+		if (args.np == dart[0] || args.np == dart[1]) {
+			of_node_put(args.np);
+			continue;
+		}
+		if (ndarts == ARRAY_SIZE(dart)) {
+			of_node_put(args.np);
+			goto out;
+		}
+		dart[ndarts++] = args.np;
+		/* A partial loader copy must not bring up just one side. */
+		cells = of_property_count_u32_elems(args.np, "apple,tunable");
+		if (cells <= 0 || cells % 3 ||
+		    of_property_match_string(args.np, "status", "reserved") ||
+		    of_property_read_u32(args.np, "power-domains", &offset) ||
+		    offset != sys->phandle)
+			goto out;
+	}
+	if (ndarts != ARRAY_SIZE(dart))
+		goto out;
+
+	ret = of_changeset_update_prop_string(cs, sys, "status", "okay");
+	for (i = 0; !ret && i < ARRAY_SIZE(pd); i++)
+		ret = of_changeset_update_prop_string(cs, pd[i], "status", "okay");
+	for (i = 0; !ret && i < ndarts; i++)
+		ret = of_changeset_update_prop_string(cs, dart[i], "status", "okay");
+	if (!ret)
+		ret = of_changeset_update_prop_string(cs, enc, "status", "okay");
+out:
+	of_node_put(sys);
+	for (i = 0; i < ARRAY_SIZE(pd); i++)
+		of_node_put(pd[i]);
+	for (i = 0; i < ndarts; i++)
+		of_node_put(dart[i]);
+	return ret;
+}
+
+static int apple_sleep_ave_activate(struct apple_sleep *s, struct of_changeset *cs)
+{
+	unsigned int i;
+	u32 val;
+	int ret;
+
+	/* A skipped cycle is not permission to probe. Never lower a live sibling. */
+	for (i = 0; i < s->soc->nave_domains; i++) {
+		val = readl(s->ps + s->soc->ave_domains[i]);
+		if (val & (PS_BUSY | PS_ACTUAL | PS_TARGET))
+			return -EBUSY;
+	}
+	val = readl(s->cluster + CLUSTER_AVE);
+	if (val) {
+		if ((val & (CLUSTER_ON | CLUSTER_PENDING | CLUSTER_UP_DONE)) !=
+		    (CLUSTER_ON | CLUSTER_UP_DONE))
+			return -EBUSY;
+		ret = apple_sleep_ave_boot_lower(s);
+		if (ret)
+			return ret;
+	}
+	ret = apple_sleep_ave_complex_on(s);
+	if (ret)
+		return ret;
+
+	apple_sleep_ave_boot_cycled = true;
+	return of_changeset_apply(cs);
+}
+
+static int __init apple_sleep_ave_handoff(struct device_node *enc)
+{
+	struct device_node *np __free(device_node) =
+		of_parse_phandle(enc, "apple,ave-boot-controller", 0);
+	const struct of_device_id *match;
+	const struct apple_sleep_soc *soc;
+	struct apple_sleep *s __free(kfree) = NULL;
+	int ps, cluster, ret = -ENOMEM;
+	struct of_changeset cs;
+	struct resource res;
+	unsigned int i;
+
+	if (!np || !of_device_is_available(np) ||
+	    of_property_count_u32_elems(enc, "apple,ave-boot-controller") != 1)
+		return -ENODEV;
+	match = of_match_node(apple_sleep_of_match, np);
+	if (!match)
+		return -ENODEV;
+	soc = match->data;
+	if (!soc->has_ave || !soc->nave_domains)
+		return -ENODEV;
+
+	ps = of_property_match_string(np, "reg-names", "ps");
+	cluster = of_property_match_string(np, "reg-names", "cluster");
+	if (ps < 0 || cluster < 0 || of_address_to_resource(np, cluster, &res) ||
+	    resource_size(&res) < CLUSTER_AVE + sizeof(u32) ||
+	    of_address_to_resource(np, ps, &res))
+		return -EINVAL;
+	for (i = 0; i < soc->nave_domains; i++)
+		if (resource_size(&res) < soc->ave_domains[i] + sizeof(u32))
+			return -EINVAL;
+
+	s = kzalloc_obj(*s);
+	if (!s)
+		return -ENOMEM;
+	s->soc = soc;
+	s->ps = of_iomap(np, ps);
+	if (!s->ps)
+		return -ENOMEM;
+	s->cluster = of_iomap(np, cluster);
+	if (s->cluster) {
+		of_changeset_init(&cs);
+		ret = apple_sleep_ave_stage(s, enc, &cs);
+		if (!ret)
+			ret = apple_sleep_ave_activate(s, &cs);
+		of_changeset_destroy(&cs);
+		iounmap(s->cluster);
+	}
+	iounmap(s->ps);
+	return ret;
+}
+
+/*
+ * Before of_platform_default_populate_init (arch_initcall_sync), hence
+ * before PMGR (subsys_initcall_sync). Attaching the DMA provider alone can
+ * raise SYS, even if the DART and codec probes are deferred.
+ */
+static int __init apple_sleep_ave_boot_init(void)
+{
+	struct device_node *enc;
+
+	if (!is_kernel_in_hyp_mode())
+		return 0;
+
+	for_each_node_with_property(enc, "apple,ave-boot-controller") {
+		int ret;
+
+		if (of_property_match_string(enc, "status", "reserved") ||
+		    !apple_sleep_has_mailbox())
+			continue;
+		ret = apple_sleep_ave_handoff(enc);
+		if (ret)
+			pr_warn("apple-sleep: %pOF AVE boot power refused (%d)\n", enc, ret);
+		else
+			pr_info("apple-sleep: %pOF AVE boot power ready\n", enc);
+	}
+	return 0;
+}
+arch_initcall(apple_sleep_ave_boot_init);
+#endif
 
 /* The complex as the parent of the encoders' domains, or left to .prepare if none is enabled. */
 static int apple_sleep_ave_pd_init(struct apple_sleep *s)
@@ -11488,6 +11690,7 @@ static const struct apple_sleep_gate_coproc t8140_gate_coprocs[] = {
 static const struct apple_sleep_word t8140_gate_off[] = {
 	{ "ane_sys", 0x290 }, { "isp_sys", 0x268 }, { "prores", 0x250 },
 	{ "avd_sys", 0x270 }, { "jpg", 0x230 }, { "venc0_sys", 0x240 },
+	{ "venc1_sys", 0x248 },
 };
 
 /* VENC0_SYS, VENC1_SYS */
