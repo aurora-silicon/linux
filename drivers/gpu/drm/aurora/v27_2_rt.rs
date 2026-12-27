@@ -905,6 +905,19 @@ pub(crate) fn tier3_pick_comp_queue(
     }
     best
 }
+
+/// A compute stall or a repeated expiry must not re-ring the same render.
+pub(crate) fn tier3_render_reminder_due(
+    since: u64, last: Option<u64>, now: u64, timeout_ns: u64,
+) -> bool {
+    now.saturating_sub(since) >= timeout_ns && last != Some(since)
+}
+
+/// An empty ring or a bad cursor gives no reason to ring a doorbell.
+pub(crate) const fn tier3_unread_submission(phase: u32, prod: u32, cons: u32) -> bool {
+    phase == 0 && prod < V27_2_RING_RECORDS && cons < V27_2_RING_RECORDS && prod != cons
+}
+
 /// Render group / submission channels (group 2, matching compute's normal priority).
 pub(crate) const RENDER_GROUP: usize = 2;
 pub(crate) const TA_SUBMISSION_RING: usize = 3 * RENDER_GROUP;
@@ -1468,6 +1481,8 @@ struct Tier3RenderState {
     mapped_vms: KVec<(u64, u32)>,
     active_render_vm: Option<Arc<Vm>>,
     records_late_since: Option<Instant<Monotonic>>,
+    /// Progress timestamp of the last render queue reminder.
+    reminded_since: Option<u64>,
 }
 
 impl Tier3RenderState {
@@ -1541,6 +1556,7 @@ impl Tier3RenderState {
                 mapped_vms: KVec::new(),
                 active_render_vm: None,
                 records_late_since: None,
+                reminded_since: None,
             },
             GFP_KERNEL,
         )?)
@@ -2661,6 +2677,39 @@ impl Tier3Runtime {
         } else {
             (self.sgx_read64(SGX_FAULT_INFO_G13_G14G), None)
         }
+    }
+
+    /// Only notify unconsumed render submissions, once per stall. The
+    /// caller holds the kick gate. Serialize with recovery and publication
+    /// and leave event service to check the actual cursors and stamps.
+    pub(crate) fn remind_stalled_render(&self, now: u64, timeout_ns: u64) -> Result {
+        let Some(_events) = self.event_lock.try_lock() else { return Ok(()); };
+        let Some(mut s) = self.submit.try_lock() else { return Ok(()); };
+        let Some(since) = self.render_slot.progress_since() else { return Ok(()); };
+        if !self.healthy.load(Ordering::Acquire)
+            || !tier3_render_reminder_due(since, s.render.reminded_since, now, timeout_ns)
+        {
+            return Ok(());
+        }
+        shim::dsb_ld();
+        let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+        let unread = |idx: usize| {
+            let st = &self.channels[2 * idx];
+            tier3_unread_submission(
+                phase, rd32_vol(st.cpu, 0x20), rd32_vol(st.cpu, 0x00),
+            )
+        };
+        let mut mask = 0;
+        if s.fs_queues.iter().any(|q| q.announced) && unread(FS_SUBMISSION_RING) {
+            mask |= TIER3_DB_FS;
+        }
+        if s.ta_queue.announced && unread(TA_SUBMISSION_RING) {
+            mask |= TIER3_DB_TA;
+        }
+        if mask == 0 { return Ok(()); }
+        s.render.reminded_since = Some(since);
+        drop(s);
+        self.ring_doorbells(mask)
     }
 
     fn tx_ring_free(&self, ring_idx: usize) -> usize {
