@@ -17276,6 +17276,7 @@ mod tests {
             let (exp_soft, exp_kill) = if soc.is_g13 { (2500, 3000) } else { (750, 800) };
             assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), exp_soft);
             assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), exp_kill);
+            assert_eq!(soc.compute_kill_ms(), if soc.is_g13 { exp_kill } else { 4 * exp_kill });
 
             let mut power_buf: KVec<u8> =
                 ok!(KVec::with_capacity(V27_2_POWER_BYTES, GFP_KERNEL));
@@ -18231,6 +18232,7 @@ mod tests {
 
     #[test]
     fn test_tier3_tiling_error_after_failed_submit() {
+        use kernel::dma_fence::RawDmaFence;
         let slot = stamp_slot!(v27_2_rt::FS_EVENT_SLOT);
         let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
 
@@ -18265,13 +18267,21 @@ mod tests {
         // A TA command of a failed submission belongs to no render.
         eqs!(g.render_stamp_of_ta(2) => None, g.render_stamp_of_ta(3) => None);
 
-        // The flight of the failed render still waits for its 3D stamp.
+        // The flight of the failed render still waits for its 3D stamp, and retiring s1
+        // must not retire s2 before firmware advances its cursor.
         let mut fs = [(1u32, 1u64, 1u64); 4];
         fs[1].0 = 2;
         eqs!(g.completed_render_q(5, |qi| fs[qi], |_, _| {}) => (s1, false));
+        eqs!(slot.retire_hardirq(s1, 1) => 1);
+        checks!(
+            shim::fence_is_signaled(f1.raw()),
+            !shim::fence_is_signaled(f2.raw()),
+            !shim::fence_is_signaled(f3.raw()),
+            !shim::fence_is_signaled(f4.raw())
+        );
         fs[1] = (2, 2, 2);
         eqs!(g.completed_render_q(5, |qi| fs[qi], |_, _| {}) => (s4, false));
-        eqs!(slot.retire_hardirq(s4, 1) => 4);
+        eqs!(slot.retire_hardirq(s4, 1) => 3);
         eqs!(
             c4_fence_err(&f1) => 0,
             c4_fence_err(&f2) => EIO.to_errno(),
@@ -18289,6 +18299,236 @@ mod tests {
             g.render_stamp_of_ta(wrap - 1) => Some(5),
             g.render_stamp_of_ta(0) => None,
             g.render_stamp_of_ta(1) => Some(6)
+        );
+    }
+
+    #[test]
+    fn test_mark_entry_failed_waits_for_hw_retire() {
+        use kernel::dma_fence::RawDmaFence;
+        use shim::fence_is_signaled as is_sig;
+        let slot = stamp_slot!(v27_2_rt::COMP_EVENT_SLOTS[0], 0);
+        let ((f1, s1), (f2, s2), (f3, s3)) =
+            (ok!(slot.push(true)), ok!(slot.push(true)), ok!(slot.push(true)));
+
+        // Marking the head entry failed via mark_entry_failed must NOT retire early.
+        checks!(slot.mark_entry_failed(s1, EIO));
+        eqs!(slot.retire_hardirq(0, 1) => 0, slot.in_flight() => 3, slot.retired_lockless() => 0);
+        checks!(!is_sig(f1.raw()), !is_sig(f2.raw()), !is_sig(f3.raw()));
+
+        // Marking s2 with a distinct error still waits for s2 to retire in hardware.
+        checks!(slot.mark_entry_failed(s2, ETIMEDOUT));
+        eqs!(slot.retire_hardirq(s1, 1) => 1, slot.in_flight() => 2, slot.retired_lockless() => s1);
+        checks!(is_sig(f1.raw()), !is_sig(f2.raw()), !is_sig(f3.raw()));
+        eqs!(c4_fence_err(&f1) => EIO.to_errno());
+
+        // Contrast with fail_entry: once s2 retires in hardware, s3 (fail_entry) retires too.
+        checks!(slot.fail_entry(s3, EIO));
+        checks!(!is_sig(f2.raw()), !is_sig(f3.raw()));
+        eqs!(slot.retire_hardirq(s2, 1) => 2, slot.in_flight() => 0);
+        checks!(is_sig(f2.raw()), is_sig(f3.raw()));
+        eqs!(c4_fence_err(&f2) => ETIMEDOUT.to_errno(), c4_fence_err(&f3) => EIO.to_errno());
+
+        // Full abort preserves the more specific pending error set by mark_entry_failed.
+        let (f4, s4) = ok!(slot.push(true));
+        checks!(slot.mark_entry_failed(s4, ETIMEDOUT));
+        eqs!(slot.retire_hardirq(s3, 1) => 0);
+        checks!(!is_sig(f4.raw()));
+        slot.abort_all(EIO);
+        checks!(is_sig(f4.raw()));
+        eqs!(c4_fence_err(&f4) => ETIMEDOUT.to_errno(), slot.in_flight() => 0);
+    }
+
+    #[test]
+    fn test_tier3_compute_flight_failed_retires_on_cursor() {
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+        g.push_compute(1, 1, 1);
+        g.push_compute(1, 2, 2);
+        eqs!(g.mark_compute_flight_failed(1, 1) => Some(1));
+        eqs!(g.mark_compute_flight_failed(1, 99) => None);
+
+        // Before the DM retired cursor advances, the failed flight stays pending with epilogue set.
+        eqs!(g.completed_compute_q(1, 0, 0) => (0, true));
+        checks!(g.compute_outstanding());
+
+        // Once the DM cursor advances past the failed flight, it retires even if fw_stamp stayed 0.
+        eqs!(g.completed_compute_q(1, 1, 0) => (1, false));
+        // The following non-failed flight still waits for both fw_stamp and cursor.
+        eqs!(g.completed_compute_q(1, 2, 0) => (1, false));
+        eqs!(g.completed_compute_q(1, 2, 2) => (2, false));
+        checks!(!g.compute_outstanding());
+
+        // 24-bit wire wrap matching.
+        let wrap = 1u64 << 24;
+        g.push_compute(1, wrap + 2, 3);
+        eqs!(g.mark_compute_flight_failed(1, 2) => Some(wrap + 2));
+        eqs!(g.completed_compute_q(1, 3, 0) => (wrap + 2, false));
+    }
+
+    #[test]
+    fn test_tier3_recovery_gate_and_abort_invariants() {
+        use kernel::dma_fence::RawDmaFence;
+        use shim::fence_is_signaled as is_sig;
+        use v27_2_rt::{tier3_submit_gate, Tier3SubmitGate as Gate};
+
+        // Submission/doorbell gate rejects unhealthy devices and defers while recovering.
+        eqs!(
+            tier3_submit_gate(true, false) => Gate::Allow,
+            tier3_submit_gate(true, true) => Gate::Retry,
+            tier3_submit_gate(false, false) => Gate::Unhealthy,
+            tier3_submit_gate(false, true) => Gate::Unhealthy
+        );
+
+        // Abort followed by cursor-gate reset leaves zero in-flight entries and lets
+        // post-recovery submissions retire cleanly without stranding fences.
+        let cslot = stamp_slot!(v27_2_rt::COMP_EVENT_SLOTS[0], 1);
+        let rslot = stamp_slot!(v27_2_rt::FS_EVENT_SLOT, 0);
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+
+        let (fc1, sc1) = ok!(cslot.push(true));
+        g.push_compute(0, sc1, 1);
+        let (fr1, sr1) = ok!(rslot.push(false));
+        g.push_render_q(sr1, 1, 0, 1, 1, 1);
+
+        cslot.abort_all(EIO);
+        rslot.abort_all(EIO);
+        g.reset_after_abort(
+            [1, 0, 0, 0],
+            1,
+            [1, 0, 0, 0, 0, 0, 0, 0],
+            [cslot.retired_lockless(), 0, 0, 0],
+            rslot.retired_lockless(),
+        );
+        checks!(
+            is_sig(fc1.raw()),
+            is_sig(fr1.raw()),
+            !g.compute_outstanding(),
+            !g.render_outstanding()
+        );
+        eqs!(
+            c4_fence_err(&fc1) => EIO.to_errno(),
+            c4_fence_err(&fr1) => EIO.to_errno(),
+            cslot.in_flight() => 0,
+            rslot.in_flight() => 0
+        );
+
+        let (fc2, sc2) = ok!(cslot.push(true));
+        g.push_compute(0, sc2, 2);
+        let (fr2, sr2) = ok!(rslot.push(false));
+        g.push_render_q(sr2, 2, 0, 2, 2, 2);
+        eqs!(g.completed_compute_q(0, 2, sc2) => (sc2, false));
+        eqs!(cslot.retire_hardirq(sc2, 1) => 1);
+        eqs!(
+            g.completed_render_q(2, |qi| if qi == 0 { (2, 2, 2) } else { (0, 0, 0) }, |_, _| {})
+                => (sr2, false)
+        );
+        eqs!(rslot.retire_hardirq(sr2, 1) => 1);
+        checks!(is_sig(fc2.raw()), is_sig(fr2.raw()));
+        eqs!(c4_fence_err(&fc2) => 0, c4_fence_err(&fr2) => 0);
+    }
+
+    #[test]
+    fn test_tier3_recovery_drain_watch() {
+        use v27_2_rt::{
+            tier3_dm_queue_for_slot, Tier3DrainSample as Sample, Tier3DrainWatch as Watch,
+            Tier3RecoveryDrainOutcome as Drain, COMP_EVENT_SLOTS, FS_EVENT_SLOTS, FS_QUEUES,
+            TA_EVENT_SLOT, TIER3_DM_FS, TIER3_DM_QUEUES, TIER3_DM_TA,
+        };
+        let at = |cursors| Sample { cursors, drained: false, reopened: false, live: true };
+        let start = [7u32; TIER3_DM_QUEUES];
+        let moved = |dm: usize, by: u32| {
+            let mut cursors = start;
+            cursors[dm] += by;
+            cursors
+        };
+        let idle = at(start);
+
+        for soc in &v27_2_root::V27_2_SOC_PARAMS {
+            let kill = soc.compute_kill_ms();
+            let kill_ms = i64::from(kill);
+
+            // A long command that nothing was blamed on is not stuck, on any queue.
+            let mut w = Watch::new(kill, start);
+            w.begin_drain(0);
+            for t in (0..59_000).step_by(1000) {
+                eqs!(w.step(t, &idle) => None);
+            }
+            eqs!(w.step(59_000, &Sample { drained: true, ..idle }) => Some(Drain::Drained));
+
+            // It is not aborted for running long after the stopped command left either.
+            let mut w = Watch::new(kill, start);
+            w.blame(0, TIER3_DM_TA, start[TIER3_DM_TA]);
+            w.begin_drain(100);
+            eqs!(
+                w.step(kill_ms, &idle) => None,
+                w.step(kill_ms + 1, &at(moved(TIER3_DM_TA, 1))) => None,
+                w.step(10 * kill_ms, &at(moved(TIER3_DM_TA, 1))) => None
+            );
+
+            // A stopped command that does not leave is stuck, whatever the other queues do.
+            let mut w = Watch::new(kill, start);
+            w.blame(0, 1, start[1]);
+            w.begin_drain(2000);
+            eqs!(
+                w.step(2000 + kill_ms, &at(moved(0, 1))) => None,
+                w.step(2000 + 2 * kill_ms, &at(moved(0, 2))) => Some(Drain::TimedOutUnhealthy)
+            );
+
+            // So is one that a ChannelError stopped during the drain, from then on.
+            let mut w = Watch::new(kill, start);
+            w.begin_drain(0);
+            eqs!(w.step(3 * kill_ms, &idle) => None);
+            w.blame(3 * kill_ms, 2, start[2]);
+            eqs!(
+                w.step(4 * kill_ms, &idle) => None,
+                w.step(5 * kill_ms, &idle) => Some(Drain::TimedOutUnhealthy)
+            );
+        }
+
+        // Work that goes on moving is never cut off. Silence is, and a new round does not
+        // restart that clock.
+        let mut w = Watch::new(3000, start);
+        for i in 1..=48u32 {
+            let t = i64::from(i) * 50_000;
+            eqs!(w.step(t, &at(moved(0, i))) => None);
+        }
+        let last = moved(0, 48);
+        checks!(w.begin_round(last));
+        w.begin_drain(48 * 50_000 + 59_000);
+        eqs!(
+            w.step(48 * 50_000 + 59_000, &at(last)) => None,
+            w.step(48 * 50_000 + 60_000, &at(last)) => Some(Drain::TimedOutUnhealthy)
+        );
+
+        // Faults with progress between them never use up the rounds. A fifth without does.
+        let mut w = Watch::new(3000, start);
+        for i in 0..20 {
+            checks!(w.begin_round(moved(3, i)));
+        }
+        for _ in 0..3 {
+            checks!(w.begin_round(moved(3, 19)));
+        }
+        checks!(!w.begin_round(moved(3, 19)));
+
+        // A new round wins over everything, a drained queue over a stopped device.
+        let mut w = Watch::new(3000, start);
+        let drained = Sample { drained: true, ..idle };
+        eqs!(
+            w.step(0, &Sample { reopened: true, ..drained }) => Some(Drain::Reopened),
+            w.step(0, &Sample { live: false, ..drained }) => Some(Drain::Drained),
+            w.step(0, &Sample { live: false, ..idle }) => Some(Drain::Stopped),
+            w.step(99_999, &drained) => Some(Drain::Drained)
+        );
+
+        // Every event slot names its own queue.
+        for (qi, &slot) in COMP_EVENT_SLOTS.iter().enumerate() {
+            eqs!(tier3_dm_queue_for_slot(slot) => Some(qi));
+        }
+        for qi in 0..FS_QUEUES {
+            eqs!(tier3_dm_queue_for_slot(FS_EVENT_SLOTS[qi]) => Some(TIER3_DM_FS + qi));
+        }
+        eqs!(
+            tier3_dm_queue_for_slot(TA_EVENT_SLOT) => Some(TIER3_DM_TA),
+            tier3_dm_queue_for_slot(0x7f) => None
         );
     }
 

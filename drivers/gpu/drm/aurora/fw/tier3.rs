@@ -70,6 +70,11 @@ impl Firmware {
         self.tier3.lock().as_ref().map(|rt| rt.source_gen())
     }
 
+    /// Whether Tier 3 recovery holds submissions.
+    pub(crate) fn tier3_recovering(&self) -> bool {
+        self.tier3.lock().as_ref().is_some_and(|rt| rt.is_recovering())
+    }
+
     /// See `Tier3Runtime::render_waits_on_cpu`.
     pub(crate) fn tier3_render_waits_on_cpu(&self) -> bool {
         self.tier3.lock().as_ref().is_some_and(|rt| rt.render_waits_on_cpu())
