@@ -214,6 +214,15 @@ int main(void)
 '''
 
 
+def _v27_tables(root):
+    apple = root / 'drivers/gpu/drm/apple'
+    source = (apple / 'iomfb_v27.c').read_text()
+    start = source.index('static const struct dcp_method_entry dcp_methods_27_0')
+    end = source.index("/* The template's calls resolve through", start)
+    shared = 'iomfb-methods-27_2.inc'
+    return source[start:end].replace(f'#include "{shared}"', (apple / shared).read_text())
+
+
 def _v27_prelude(root):
     """Host stand-ins for OF and legacy board checks, then the live selector."""
     display_h = (root / 'include/linux/soc/apple/display.h').read_text()
@@ -257,9 +266,7 @@ def _v27_prelude(root):
     iomfb_h = (root / 'drivers/gpu/drm/apple/iomfb.h').read_text()
     methods_decl = iomfb_h[iomfb_h.index('enum dcpep_method {'):
                            iomfb_h.index('#define IOMFB_MAX_CB')]
-    v27_c = (root / 'drivers/gpu/drm/apple/iomfb_v27.c').read_text()
-    v27_tables = v27_c[v27_c.index('static const struct dcp_method_entry dcp_methods_27_0'):
-                       v27_c.index('/* The template\'s calls resolve through')]
+    v27_tables = _v27_tables(root)
     apple = root / 'drivers/gpu/drm/apple'
     dcp_c = (apple / 'dcp.c').read_text()
     version_defs = '\n'.join(line for line in dcp_c.splitlines()
@@ -1032,9 +1039,7 @@ def v27_tag_translation(root):
     iomfb_h = (root / 'drivers/gpu/drm/apple/iomfb.h').read_text()
     methods_decl = iomfb_h[iomfb_h.index('enum dcpep_method {'):
                            iomfb_h.index('#define IOMFB_MAX_CB')]
-    v27_c = (root / 'drivers/gpu/drm/apple/iomfb_v27.c').read_text()
-    v27_tables = v27_c[v27_c.index('static const struct dcp_method_entry dcp_methods_27_0'):
-                       v27_c.index('/* The template\'s calls resolve through')]
+    v27_tables = _v27_tables(root)
     dcp_c = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     transport = block(dcp_c, 'static bool dcp_v27_sleep_transport_supported(')
     return r'''
@@ -1106,6 +1111,10 @@ int main(void)
     unsigned int missing_count;
 
     assert(m27_0 && m27_2 && m27_3 && j714s);
+    /* The long A407 serializer is never selected by either 27.2 table. */
+    assert(!iomfb_v27_methods_j714s(&dev, m27_2));
+    assert(!iomfb_v27_methods_j714s(&dev,
+           iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P)));
     assert(!iomfb_v27_methods_renumbered(NULL));
     assert(!iomfb_v27_methods_renumbered(m27_0));
     assert(!iomfb_v27_methods_renumbered(j714s));

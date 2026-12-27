@@ -83,17 +83,21 @@ def emit(methods, interface):
     return f'static const struct dcp_method_shape {name}[] = {{\n{rows}}};\n'
 
 
-def driver_tags(source, table):
+def driver_body(source, table, directory=DCP):
     m = re.search(rf'{table}\[\w+\]\s*=\s*\{{(.*?)\n\}};', source, re.S)
     assert m, f'{table}: no such method table'
-    return re.findall(r'IOMFB_METHOD\("(A\d{3})"', m[1])
+    shared = 'iomfb-methods-27_2.inc'
+    include = f'#include "{shared}"'
+    return m[1].replace(include, (directory / shared).read_text()) if include in m[1] else m[1]
+
+
+def driver_tags(source, table, directory=DCP):
+    return re.findall(r'IOMFB_METHOD\("(A\d{3})"', driver_body(source, table, directory))
 
 
 def driver_entries(source, table):
     """{driver method: tag} of a method table."""
-    m = re.search(rf'{table}\[\w+\]\s*=\s*\{{(.*?)\n\}};', source, re.S)
-    assert m, f'{table}: no such method table'
-    return {fn: tag for tag, fn in re.findall(r'IOMFB_METHOD\("(A\d{3})",\s*(\w+)\)', m[1])}
+    return {fn: tag for tag, fn in re.findall(r'IOMFB_METHOD\("(A\d{3})",\s*(\w+)\)', driver_body(source, table))}
 
 
 def check_shapes(methods, base_methods, source, table, base_table):
@@ -108,8 +112,8 @@ def check_shapes(methods, base_methods, source, table, base_table):
     moved = sum(mine[fn] != base[fn] for fn in mine)
     print(f'{table}: all {len(mine)} methods have the sizes of their {base_table} tag ({moved} renumbered)')
 
-def check(methods, source, table):
-    used = driver_tags(source, table)
+def check(methods, source, table, directory=DCP):
+    used = driver_tags(source, table, directory)
     assert used, f'{table}: no methods'
     missing = [t for t in used if t not in methods]
     assert not missing, f'{table}: tags not in the firmware interface: {", ".join(missing)}'
@@ -208,7 +212,7 @@ def main():
         return
     methods = load(a.facts, a.interface)
     if a.check:
-        check(methods, Path(a.check).read_text(), a.table)
+        check(methods, Path(a.check).read_text(), a.table, Path(a.check).parent)
     else:
         sys.stdout.write(emit(methods, a.interface))
 
