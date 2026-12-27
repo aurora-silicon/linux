@@ -80,7 +80,13 @@ struct dcp_ext272 {
 	void __iomem *ps[EXT272_NPS];
 };
 
-struct apple_dcp_hw {
+enum { DPTX_ENDPOINT_V2 = 0x2c, DPAVSERV_ENDPOINT_V2 = 0x2a };
+
+struct apple_dcp_hw_data {
+	bool external_processor, desktop_external, ext_session_14_7;
+	bool ext_idle_power_required, sink_metadata_edid;
+	bool s2r_ext, s2r_dart_save_restore;
+	unsigned int dptx_endpoint, dpavserv_endpoint;
 	unsigned int firmware_dma_bits;
 	unsigned int num_dptx_ports;
 	bool afk_name_fallback;
@@ -91,8 +97,9 @@ struct apple_dcp_hw {
 
 struct apple_dcp {
 	struct device *dev;
-	struct apple_dcp_hw hw;
+	struct apple_dcp_hw_data hw;
 	struct dcp_ext272 *ext272;
+	int fw_compat;
 	bool external;
 };
 
@@ -212,6 +219,8 @@ static bool of_property_present(const struct device_node *np, const char *prop)
 		return false;
 	if (!strcmp(prop, "aurora,s2r-mailbox"))
 		return np->has_mailbox;
+	if (!strcmp(prop, "apple,ext-idle-power"))
+		return np->has_ext_idle_power;
 	if (!strcmp(prop, "apple,gate-words"))
 		return np->has_gate_words;
 	return false;
@@ -342,14 +351,7 @@ static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd)
 
 /* ACTUAL_EXT272_FUNCTIONS */
 
-static int run_t6030_dcpext_probe_block(struct apple_dcp *dcp, int fw_compat)
-{
-	struct device *dev = dcp->dev;
-	int ret;
-
-/* ACTUAL_DCP_T6030_BLOCK */
-	return 0;
-}
+/* ACTUAL_CONFIGURE */
 
 struct fixture {
 	struct device_node chosen;
@@ -441,6 +443,10 @@ static void fixture_init(struct fixture *f)
 	};
 	f->dev.of_node = &f->dcpext_node;
 	f->dcp.dev = &f->dev;
+	f->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	f->dcp.hw = (struct apple_dcp_hw_data){
+		/* ACTUAL_PROFILE */
+	};
 
 	fake_chosen = &f->chosen;
 	fake_nodes[0] = &f->sleep_node;
@@ -468,7 +474,7 @@ int main(void)
 	/* 1. J514s: disabled apple,t6030-sleep + present aurora,s2r-mailbox. */
 	fixture_init(&f);
 	assert(apple_sleep_domain_check(&f.pd_cpu) == -EOPNOTSUPP);
-	assert(run_t6030_dcpext_probe_block(&f.dcp, DCP_FIRMWARE_V_27_0) == 0);
+	assert(dcp_configure_v27_external(&f.dcp) == 0);
 	assert(!f.dcp.ext272);
 	assert(f.dcp.hw.no_ext_idle);
 	assert(info_count == 1);
@@ -482,7 +488,7 @@ int main(void)
 	fake_nodes[1] = &f.sleep_node;
 	fake_node_count = 2;
 	assert(apple_sleep_domain_check(&f.pd_cpu) == -EOPNOTSUPP);
-	assert(run_t6030_dcpext_probe_block(&f.dcp, DCP_FIRMWARE_V_27_0) == 0);
+	assert(dcp_configure_v27_external(&f.dcp) == 0);
 	assert(!f.dcp.ext272);
 	devm_reset();
 	assert_refs_zero(&f);
@@ -491,7 +497,7 @@ int main(void)
 	fixture_init(&f);
 	fake_node_count = 0;
 	assert(apple_sleep_domain_check(&f.pd_cpu) == -EOPNOTSUPP);
-	assert(run_t6030_dcpext_probe_block(&f.dcp, DCP_FIRMWARE_V_27_0) == 0);
+	assert(dcp_configure_v27_external(&f.dcp) == 0);
 	assert(!f.dcp.ext272);
 	devm_reset();
 	assert_refs_zero(&f);
@@ -500,7 +506,7 @@ int main(void)
 	fixture_init(&f);
 	f.sleep_node.available = true;
 	assert(apple_sleep_domain_check(&f.pd_cpu) == -ENODEV);
-	assert(run_t6030_dcpext_probe_block(&f.dcp, DCP_FIRMWARE_V_27_0) == -EPROBE_DEFER);
+	assert(dcp_configure_v27_external(&f.dcp) == -EPROBE_DEFER);
 	assert(!f.dcp.ext272);
 	assert(info_count == 0);
 	devm_reset();
@@ -511,7 +517,7 @@ int main(void)
 	f.sleep_node.available = true;
 	f.chosen.has_mailbox = false;
 	assert(apple_sleep_domain_check(&f.pd_cpu) == -EOPNOTSUPP);
-	assert(run_t6030_dcpext_probe_block(&f.dcp, DCP_FIRMWARE_V_27_0) == 0);
+	assert(dcp_configure_v27_external(&f.dcp) == 0);
 	assert(!f.dcp.ext272);
 	devm_reset();
 	assert_refs_zero(&f);
@@ -521,7 +527,7 @@ int main(void)
 	f.sleep_node.available = true;
 	apple_sleep_unavailable = true;
 	assert(apple_sleep_domain_check(&f.pd_cpu) == -EOPNOTSUPP);
-	assert(run_t6030_dcpext_probe_block(&f.dcp, DCP_FIRMWARE_V_27_0) == 0);
+	assert(dcp_configure_v27_external(&f.dcp) == 0);
 	assert(!f.dcp.ext272);
 	devm_reset();
 	assert_refs_zero(&f);
@@ -531,7 +537,7 @@ int main(void)
 	f.sleep_node.available = true;
 	apple_sleep = &probed;
 	assert(apple_sleep_domain_check(&f.pd_cpu) == 0);
-	assert(run_t6030_dcpext_probe_block(&f.dcp, DCP_FIRMWARE_V_27_0) == 0);
+	assert(dcp_configure_v27_external(&f.dcp) == 0);
 	assert(f.dcp.ext272);
 	assert(f.dcp.ext272->gates == &fake_io_backing);
 	assert(f.dcp.ext272->ret_ff == 0x36c);
@@ -546,11 +552,22 @@ int main(void)
 	probed.ps_offset_ret = -EINVAL;
 	apple_sleep = &probed;
 	assert(apple_sleep_domain_check(&f.pd_cpu) == -EINVAL);
-	assert(run_t6030_dcpext_probe_block(&f.dcp, DCP_FIRMWARE_V_27_0) == -EINVAL);
+	assert(dcp_configure_v27_external(&f.dcp) == -EINVAL);
 	assert(!f.dcp.ext272);
 	devm_reset();
 	assert_refs_zero(&f);
 
-	printf("t6030-dcpext-optional-s2r: all 8 checks passed\n");
+	/* 9. With sleep available, the required power window cannot be skipped. */
+	fixture_init(&f);
+	f.sleep_node.available = true;
+	probed.ps_offset_ret = 0x110;
+	apple_sleep = &probed;
+	f.dcpext_node.has_ext_idle_power = false;
+	assert(dcp_configure_v27_external(&f.dcp) == -ENOENT);
+	assert(!f.dcp.ext272);
+	devm_reset();
+	assert_refs_zero(&f);
+
+	printf("t6030-dcpext-optional-s2r: all 9 checks passed\n");
 	return 0;
 }

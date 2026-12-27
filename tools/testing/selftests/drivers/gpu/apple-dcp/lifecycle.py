@@ -1867,10 +1867,10 @@ def profile(root):
                    source.index("static const struct apple_dcp_hw_data apple_dcp_hw_t8140 =")]
     profiles = clock + "\n" + "\n".join(block(marker) + ";" for marker in (
         "static const struct apple_dcp_hw_data apple_dcp_hw_t8140 =",
-        "static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external =",
         "static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 =",
+        "static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external =",
     ))
-    admission = block("static int dcp_get_disp_regs(")
+    admission = block("static void dcp_apply_v27_profile(") + "\n" + block("static int dcp_get_disp_regs(")
     headers = "\n".join(line for name in ("dcp-external-bw.h", "dcp-link.h")
                         for line in (base / name).read_text().splitlines()
                         if not line.startswith("#include"))
@@ -1930,6 +1930,7 @@ static const unsigned dcp_s2r_t8140;
 static const unsigned dcp_s2r_t8140_ext;
 struct apple_dcp_hw_data {
     const void *s2r_layout;
+    const struct apple_dcp_hw_data *v27_profile;
     unsigned num_dptx_ports; bool adopt_live_session;
     u8 dptx_endpoint, dpavserv_endpoint;
     bool dptx_controller;
@@ -1940,6 +1941,8 @@ struct apple_dcp_hw_data {
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
+    int fw_compat;
+    bool dcpext;
     struct resource *disp_registers[10],disp_bw_scratch_res,disp_bw_doorbell_res;
     u32 disp_bw_scratch_index,disp_bw_scratch_offset,disp_bw_doorbell_index,nr_disp_registers;
     u64 disp_firmware_base[MAX_DISP_REGISTERS];
@@ -2003,6 +2006,20 @@ int main(void)
     assert(apple_dcp_hw_t8140_dcpext_v27.dpavserv_endpoint == DPAVSERV_ENDPOINT_V2);
     assert(apple_dcp_hw_t8140_dcpext_v27.dptx_controller);
     assert(apple_dcp_hw_t8140_dcpext_v27.firmware_scratch==0x28000 && apple_dcp_hw_t8140_dcpext_v27.firmware_request==0x70000);
+    reset(false, true);
+    d.fw_compat = DCP_FIRMWARE_V_27_0;
+    dcp_apply_v27_profile(&d);
+    assert(!d.dcpext && !d.hw.single_full_frame && !d.hw.linear_scanout_only);
+    reset(true, true);
+    d.fw_compat = DCP_FIRMWARE_H17P;
+    dcp_apply_v27_profile(&d);
+    assert(!d.dcpext && !d.hw.adopt_live_session);
+    d.fw_compat = DCP_FIRMWARE_V_27_0;
+    dcp_apply_v27_profile(&d);
+    assert(d.dcpext && d.hw.adopt_live_session && d.hw.ext_failsafe);
+    assert(d.hw.linear_scanout_only && d.hw.single_full_frame);
+    assert(d.hw.dptx_controller && d.hw.dpavserv_endpoint == DPAVSERV_ENDPOINT_V2);
+    assert(d.hw.s2r_ext && d.hw.s2r_layout == &dcp_s2r_t8140_ext);
     for(unsigned named=0;named<2;named++) {
         reset(true,named);assert(dcp_get_disp_regs(&d)==0);
         assert(d.nr_disp_registers==5 && d.disp_bw_scratch_index==4);

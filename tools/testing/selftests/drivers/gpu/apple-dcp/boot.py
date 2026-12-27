@@ -1413,3 +1413,85 @@ int main(void)
     return 0;
 }
 '''
+
+
+def v27_external(root):
+    source = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
+    configure = block(source, 'static int dcp_configure_v27_external(')
+    profiles = []
+    fields = ('external_processor', 'desktop_external', 'ext_session_14_7',
+              'fw_14_7_endpoints', 'ext_idle_power_required', 'no_ext_idle',
+              'afk_name_fallback', 'num_dptx_ports', 'firmware_dma_bits')
+    for chip in ('t6030', 't6031', 't8122', 't6041'):
+        data = block(source, 'static const struct apple_dcp_hw_data '
+                     f'apple_dcp_hw_{chip}_dcpext =')
+        profile = '\n'.join(line for line in data.splitlines()
+                            if line.strip().startswith(tuple(f'.{f} =' for f in fields)))
+        profiles.append(f'static const struct apple_dcp_hw_data {chip} = {{\n{profile}\n}};')
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <string.h>
+#define DCP_FIRMWARE_V_27_0 27
+#define DPTX_ENDPOINT_V2 1
+#define DPAVSERV_ENDPOINT_V2 2
+#define dev_info(...) ((void)0)
+struct device { bool of_node; };
+struct apple_dcp_hw_data {
+    bool external_processor, desktop_external, ext_session_14_7, fw_14_7_endpoints;
+    bool ext_idle_power_required, no_ext_idle, afk_name_fallback, adopt_live_session;
+    bool s2r_ext, s2r_dart_save_restore, sink_metadata_edid;
+    int firmware_dma_bits, num_dptx_ports, dptx_endpoint, dpavserv_endpoint;
+};
+struct apple_dcp {
+    struct device *dev;
+    struct apple_dcp_hw_data hw;
+    int fw_compat;
+    bool external;
+};
+static bool of_property_present(bool present, const char *name)
+{
+    assert(!strcmp(name, "apple,ext-idle-power"));
+    return present;
+}
+static int calls, result;
+static int dcp_ext272_init_native(struct apple_dcp *dcp)
+{
+    assert(!dcp->external && dcp->hw.ext_session_14_7);
+    calls++;
+    return result;
+}
+''' + '\n'.join(profiles) + '\n' + configure + r'''
+int main(void)
+{
+    struct device dev = {0};
+    struct apple_dcp d = { .dev = &dev, .hw = t6030, .fw_compat = 26 };
+    assert(!dcp_configure_v27_external(&d) && !calls && d.hw.num_dptx_ports == 1);
+    d.fw_compat = 27;
+    d.external = true;
+    assert(!dcp_configure_v27_external(&d) && !calls && d.hw.num_dptx_ports == 1);
+    d.external = false;
+    result = -EINVAL;
+    assert(dcp_configure_v27_external(&d) == -EINVAL && calls == 1);
+    assert(d.hw.afk_name_fallback && d.hw.no_ext_idle && !d.hw.adopt_live_session);
+    assert(d.hw.firmware_dma_bits == 41 && d.hw.num_dptx_ports == 2);
+    d.hw = t6031;
+    assert(!dcp_configure_v27_external(&d) && calls == 1);
+    dev.of_node = true;
+    result = -EOPNOTSUPP;
+    assert(!dcp_configure_v27_external(&d) && calls == 2);
+    d.hw = t8122;
+    d.hw.firmware_dma_bits = 42;
+    assert(!dcp_configure_v27_external(&d) && calls == 2);
+    assert(!d.hw.fw_14_7_endpoints && d.hw.s2r_ext && d.hw.s2r_dart_save_restore);
+    assert(d.hw.firmware_dma_bits == 42 && !d.hw.adopt_live_session);
+    d.hw = t6041;
+    assert(!dcp_configure_v27_external(&d) && calls == 2);
+    assert(d.hw.sink_metadata_edid && d.hw.adopt_live_session);
+    assert(d.hw.dptx_endpoint == DPTX_ENDPOINT_V2 && d.hw.dpavserv_endpoint == DPAVSERV_ENDPOINT_V2);
+    d.hw = (struct apple_dcp_hw_data){0};
+    assert(!dcp_configure_v27_external(&d) && !d.hw.firmware_dma_bits && calls == 2);
+    return 0;
+}
+'''
