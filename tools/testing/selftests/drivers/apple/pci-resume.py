@@ -205,7 +205,9 @@ REPLACEMENT = r"""
 /* One permanently disconnected function after a failed early wake. */
 enum { OK, NO_ROOT, PM_ERROR, NO_BUS, POWER_ERROR, OLD_STATE, READ_ERROR, BAD_D0 };
 static int fault, refs, holds, removed, scans, plans, jobs;
-static bool queued, rescan_lock;
+enum { FIRST, SECOND, ABSENT, ADDED, BUS_LOST, ROOT_LOST, D0_LOST, ALWAYS_EMPTY };
+static int scenario, waits, restored;
+static bool queued, rescan_lock, present;
 static struct pci_bus bus;
 static struct pci_dev root_port, child;
 static int t6050_sd_port_wake = 4;
@@ -230,11 +232,31 @@ static void pci_lock_rescan_remove(void) {
 #define pci_unlock_rescan_remove() do { assert(rescan_lock); rescan_lock = false; } while (0)
 #define pci_set_power_state(p, s) (fault == POWER_ERROR ? -EIO : 0)
 #define pci_read_config_word(p, off, v) (*(v) = fault == BAD_D0 ? 3 : 0, fault == READ_ERROR)
-#define list_for_each_entry_safe_reverse(d, tmp, list, entry) for (tmp = NULL, d = &child; d; d = tmp)
-#define pci_stop_and_remove_bus_device(d) assert(rescan_lock && holds && !fault && !removed++)
-#define pci_restore_state(p) assert(rescan_lock && holds && removed)
-#define pci_rescan_bus(b) assert(rescan_lock && holds && removed && !scans++)
-#define list_empty(l) false
+#define list_for_each_entry_safe_reverse(d, tmp, list, entry) \
+  for (tmp = NULL, d = present ? &child : NULL; d; d = tmp)
+#define pci_stop_and_remove_bus_device(d) do { \
+  assert(rescan_lock && holds && !fault && present && !removed++); present = false; \
+} while (0)
+#define pci_restore_state(p) assert(rescan_lock && holds && !restored++)
+#define list_empty(l) (assert(rescan_lock), !present)
+static void pci_rescan_bus(struct pci_bus *b) {
+  assert(b == &bus && rescan_lock && holds && restored && !present && !fault);
+  assert(scans++ == waits && scans <= 2);
+  present = scenario == FIRST || (scenario == SECOND && scans == 2);
+}
+#undef msleep
+static void msleep(unsigned int ms) {
+  assert(!host.lock && !host.t6050_recycle_lock && !rescan_lock && holds && refs);
+  assert(removed && scans == 1 && ms == 100 && !waits++);
+  if (scenario == ADDED)
+    present = true;
+  if (scenario == BUS_LOST)
+    root_port.subordinate = NULL;
+  if (scenario == ROOT_LOST)
+    root_port.error_state = pci_channel_io_perm_failure;
+  if (scenario == D0_LOST)
+    fault = BAD_D0;
+}
 #define apple_pcie_t6050_cold_rescan(p, port) assert(0)
 #define container_of(ptr, type, member) (&host)
 #define PM_POST_SUSPEND 1
@@ -299,6 +321,9 @@ static void test_replacement(void) {
     root_port = (struct pci_dev){.pm_cap = 64, .current_state = fault == OLD_STATE ? 3 : 0,
                                  .subordinate = fault == NO_BUS ? NULL : &bus};
     pm_suspend_target_state = i & 8 ? PM_SUSPEND_TO_IDLE : PM_SUSPEND_MEM;
+    scenario = FIRST;
+    present = true;
+    waits = restored = 0;
     wakes = irqs = jobs = plans = scans = removed = 0;
     assert(!apple_pcie_t6050_pm_notify(NULL, PM_POST_SUSPEND, NULL));
     assert(queued);
@@ -328,10 +353,35 @@ static void test_replacement(void) {
   puts("PASS 32 late replacement and notifier retry cases");
 }
 
+static void test_empty_scan(void) {
+  /* A replacement with no child left cannot strand a disconnected driver. */
+  for (int i = 0; i < 32; i++) {
+    scenario = i & 7;
+    present = scenario != ALWAYS_EMPTY;
+    host = (struct apple_pcie){.t6050_replace = 2};
+    root_port = (struct pci_dev){.pm_cap = 64, .subordinate = &bus};
+    pm_suspend_target_state = i & 8 ? PM_SUSPEND_TO_IDLE : PM_SUSPEND_MEM;
+    fault = waits = restored = jobs = plans = scans = removed = 0;
+    assert(!apple_pcie_t6050_pm_notify(NULL, PM_POST_SUSPEND, NULL));
+    if (i & 16)
+      flush_work(NULL);
+    assert(!apple_pcie_t6050_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL));
+    assert(!queued && !refs && !holds && !host.lock && !host.t6050_recycle_lock && !rescan_lock);
+    assert(!host.t6050_replace && jobs == 1 && plans == !(i & 8));
+    assert(removed == (scenario != ALWAYS_EMPTY) && restored == 1);
+    assert(present == (scenario == FIRST || scenario == SECOND || scenario == ADDED));
+    assert(waits == (scenario != FIRST && scenario != ALWAYS_EMPTY));
+    assert(scans == 1 + (scenario == SECOND || scenario == ABSENT));
+  }
+  host = (struct apple_pcie){0};
+  puts("PASS 32 empty scan and independent enumeration cases");
+}
+
 int main(void) {
   test_reader();
   ports[1].pcie = &host;
   test_replacement();
+  test_empty_scan();
   /* Before late recovery, only a kept port still parked needs replacement.
    * A fresh keep has not parked yet. Removed ports can stay parked.
    */
@@ -547,6 +597,7 @@ def main():
     host += function(source, "static void apple_pcie_t6050_finish_removed(")
     host += function(source, "static void apple_pcie_t6050_unpark_kept(")
     host += function(source, "static int apple_pcie_prepare(")
+    host += function(args.source / "include/linux/pci.h", "static inline bool pci_dev_is_disconnected(")
     host += REPLACEMENT
     host += function(source, "static void apple_pcie_t6050_kept_recover(")
     host += "\n#undef dev_info\n#define dev_info(...) ((void)0)\n"
@@ -555,7 +606,6 @@ def main():
     host += function(source, "static int apple_pcie_t6050_pm_notify(")
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
     mmc = args.source / "drivers/mmc/host"
-    core += function(args.source / "include/linux/pci.h", "static inline bool pci_dev_is_disconnected(")
     core += function(mmc / "sdhci.c", "static void __sdhci_led_deactivate(")
     core += function(mmc / "sdhci.c", "void sdhci_remove_host(")
     core += function(mmc / "sdhci-pci-core.c", "static int sdhci_pci_runtime_suspend(")

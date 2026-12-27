@@ -7329,7 +7329,7 @@ static void apple_pcie_t6050_kept_recover(struct apple_pcie *pcie, struct apple_
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
 	struct pci_dev *rp, *dev, *tmp;
-	bool found;
+	bool found, retry = false, removed_any = false;
 	u16 pmcsr;
 
 	lockdep_assert_not_held(&pcie->t6050_recycle_lock);
@@ -7339,22 +7339,40 @@ static void apple_pcie_t6050_kept_recover(struct apple_pcie *pcie, struct apple_
 	if (pm_runtime_resume_and_get(&rp->dev) < 0)
 		goto put_root;
 
+rescan:
 	pci_lock_rescan_remove();
 	/* A cached D0 can survive a power loss. Verify it before touching the bus. */
-	if (!rp->subordinate || pci_set_power_state(rp, PCI_D0) ||
-	    rp->current_state != PCI_D0)
+	if (pci_dev_is_disconnected(rp) || !rp->subordinate ||
+	    pci_set_power_state(rp, PCI_D0) || rp->current_state != PCI_D0)
 		goto unlock;
 	if (rp->pm_cap &&
 	    (pci_read_config_word(rp, rp->pm_cap + PCI_PM_CTRL, &pmcsr) ||
 	     (pmcsr & PCI_PM_CTRL_STATE_MASK) != (__force u16)PCI_D0))
 		goto unlock;
 
-	list_for_each_entry_safe_reverse(dev, tmp, &rp->subordinate->devices, bus_list)
-		pci_stop_and_remove_bus_device(dev);
-	pcie->t6050_replace &= ~BIT(port->idx);
-	pci_restore_state(rp);
-	pci_rescan_bus(rp->subordinate);
+	if (!retry) {
+		list_for_each_entry_safe_reverse(dev, tmp, &rp->subordinate->devices, bus_list) {
+			pci_stop_and_remove_bus_device(dev);
+			removed_any = true;
+		}
+		pcie->t6050_replace &= ~BIT(port->idx);
+		pci_restore_state(rp);
+	}
+	if (list_empty(&rp->subordinate->devices))
+		pci_rescan_bus(rp->subordinate);
 	found = !list_empty(&rp->subordinate->devices);
+	if (!found && removed_any && !retry) {
+		/*
+		 * A later successful keep won't scan this bus. Give the
+		 * missing endpoint one more link settling interval. Another
+		 * scan may populate the bus while the lock is dropped.
+		 */
+		pci_unlock_rescan_remove();
+		dev_warn(pcie->dev, "port %d: empty after replacement, retrying scan\n", port->idx);
+		msleep(100);
+		retry = true;
+		goto rescan;
+	}
 	dev_info(pcie->dev, "port %d: its functions %s after the sleep\n", port->idx,
 		 found ? "found again, as new devices" : "not found");
 unlock:
