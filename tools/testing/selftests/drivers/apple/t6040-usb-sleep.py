@@ -140,8 +140,16 @@ static void t6040_usb3_pipe_switch(struct t6040_usb2_phy *t) { (void)t; }
 static int t6040_usb2_off_locked(struct t6040_usb2_phy *t) { (void)t; hw.usb2 = false; return 0; }
 static int t6040_usb2_on_locked(struct t6040_usb2_phy *t) { (void)t; hw.usb2 = true; return 0; }
 static void t6040_dwc3_reset_hold_locked(struct t6040_usb2_phy *t) { (void)t; hw.core_reset = true; }
+static bool hold_reset;
 static int t6040_dwc3_reset_release_locked(struct t6040_usb2_phy *t)
-{ (void)t; if (hw.core_reset) hw.guid = 0; hw.core_reset = false; return 0; }
+{
+    if (hold_reset)
+        return -ETIMEDOUT;
+    if (hw.core_reset)
+        hw.guid = 0;
+    hw.core_reset = false;
+    return 0;
+}
 static void t6040_dp_wait_host(struct t6040_usb2_phy *t) { assert(!t->sleep_down); }
 static void t6040_dp_aux_init(struct t6040_usb2_phy *t) { (void)t; }
 static bool t6040_dp_only(struct t6040_usb2_phy *t) { (void)t; return false; }
@@ -332,7 +340,9 @@ static unsigned long dwc3_apple_hub_wake_ports(struct dwc3_apple *a) { (void)a; 
 static void apple_sleep_usb_set_wake_ports(unsigned long m) { (void)m; }
 static void dwc3_apple_check_hub_later(struct dwc3_apple *a) { (void)a; }
 static void dwc3_apple_syscore(struct dwc3_apple *a, bool on) { (void)a; (void)on; }
-static int dwc3_apple_recover(struct dwc3_apple *a) { (void)a; assert(0); return 0; }
+static struct phy generic_phy;
+static int apple_atcphy_sleep_recover(struct phy *p)
+{ return p == &generic_phy ? 0 : -EOPNOTSUPP; }
 static int dwc3_apple_core_stop(struct dwc3_apple *a) { (void)a; return 0; }
 /* xHCI and every device behind it go. */
 static int dwc3_apple_exit(struct dwc3_apple *a)
@@ -654,7 +664,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..29");
+    puts("TAP version 13\n1..31");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1294,6 +1304,37 @@ int main(void)
         }
     }
     result(29, "a USB2 disk opened after wake blocks a SuperSpeed recovery replug");
+    /* The reset sticks through finish and the first later recovery attempt. */
+    plug_hub(true);
+    A.sleep_deep = true;
+    assert(!dwc3_apple_sleep_prepare_work(&A));
+    assert(!dwc3_apple_suspend(&glue_dev));
+    assert(!t6040_usb2_suspend(&phy_dev));
+    assert(!t6040_usb2_resume(&phy_dev));
+    hold_reset = true;
+    assert(dwc3_apple_restart_resume(&A) == -ENODEV);
+    scoped_guard(mutex, &A.lock) {
+        bool kept = false;
+
+        assert(dwc3_apple_sleep_kept(&A, &kept) == -ENODEV);
+        dwc3_apple_sleep_finish(&A, kept);
+        if (kept || T.sleep_armed || A.sleep_restart ||
+            dwc3_apple_recover(&A) != -ENODEV || !A.sleep_dead || !hw.core_reset || lost)
+            failed = true;
+        hold_reset = false;
+        if (dwc3_apple_recover(&A) || A.sleep_dead ||
+            T.sleep_reset || hw.core_reset || lost != 1 || A.dwc.xhci != &xhci)
+            failed = true;
+    }
+    result(30, "a late reset release still uses the T6040 PHY after sleep finish");
+    plug_hub(false);
+    A.usb2_phy = &generic_phy;
+    A.sleep_dead = true;
+    scoped_guard(mutex, &A.lock) {
+        if (dwc3_apple_recover(&A) || A.sleep_dead || lost != 1 || A.dwc.xhci != &xhci)
+            failed = true;
+    }
+    result(31, "a non-T6040 PHY still gets its own recovery");
     return any_failed;
 }
 '''
@@ -1360,7 +1401,8 @@ def main():
         "dwc3_apple_host_has_devices", "dwc3_apple_disk_in_use",
         "dwc3_apple_restart_result", "dwc3_apple_restart_resume",
         "dwc3_apple_post_host_resume", "dwc3_apple_sleep_stop",
-        "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
+        "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_recover",
+        "dwc3_apple_sleep_kept",
         "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
         "dwc3_apple_sleep_prepare_work", "dwc3_apple_pm_prepare", "dwc3_apple_suspend",
     ])
@@ -1427,6 +1469,11 @@ def main():
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
         "replug-open-disk": ("if (!diag_only && dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))",
                              "if (false)", "not ok 29 "),
+        "forget-reset-owner": ("ret = apple_t6040_atcphy_sleep_recover(",
+                               "if (!appledwc->sleep_restart) ret = -EOPNOTSUPP; "
+                               "else ret = apple_t6040_atcphy_sleep_recover(", "not ok 30 "),
+        "skip-generic": ("ret = apple_atcphy_sleep_recover(appledwc->usb2_phy);",
+                         "ret = -EOPNOTSUPP;", "not ok 31 "),
         "ignore-xhci": (" && !READ_ONCE(appledwc->sleep_xhci_pending)", "", "not ok 28 "),
         "stale-reinit": ("\t\t\t\tdwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
                          "dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID); "
