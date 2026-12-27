@@ -16,6 +16,11 @@
 	compatible = "apple,agx-t6034";
 };
 
+&pmp_report {
+	/* SOC/fabric state 2 (class 0x21), DCS state 4 (class 0x25) on CPU/GPU demand. */
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
 // Disable power-states for memory channels not present on the 14-core variant.
 &ps_amcc6 {
 	status = "disabled";
