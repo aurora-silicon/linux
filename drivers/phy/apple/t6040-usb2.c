@@ -1454,6 +1454,11 @@ static void t6040_usb3_pipe_park(struct t6040_usb2_phy *tphy)
 	t6040_usb3_pipe_unlock(tphy);
 }
 
+static bool t6040_dp_holds_usb3_lanes(const struct t6040_usb2_phy *tphy)
+{
+	return tphy->dp_up || (tphy->dp_alt && !tphy->dp_two_lanes);
+}
+
 /*
  * dwc3 powers this on in its core init, with the controller out of reset and
  * its PIPE on the dummy PHY. A failure here leaves the port at USB2, so it is
@@ -1474,8 +1479,9 @@ static void t6040_usb3_up_locked(struct t6040_usb2_phy *tphy)
 		return;
 	}
 	/* DP mode owns all four lanes; USB3 comes back in t6040_usb3_reclaim_locked(). */
-	if (tphy->dp_up) {
+	if (t6040_dp_holds_usb3_lanes(tphy)) {
 		dev_dbg(tphy->dev, "USB3: lanes held by DP, USB2 only for now\n");
+		tphy->usb3_lent = true;
 		return;
 	}
 	/*
@@ -4241,8 +4247,8 @@ static int t6040_usb2_restore_early(struct device *dev)
 		 tphy->dp_mode_two_lanes);
 	tphy->usb3_up = false;
 	tphy->pipe_switched = false;
-	tphy->usb3_lent = false;
 	tphy->dp_up = false;
+	tphy->usb3_lent = t6040_dp_holds_usb3_lanes(tphy) || tphy->cio_elsewhere;
 	tphy->dp_mode_two_lanes = false;
 	tphy->dp_mode_flip = false;
 	tphy->dp_rate = -1;

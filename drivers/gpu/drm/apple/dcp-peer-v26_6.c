@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * Desktop 26.6 dual-pipe peer DCP — allocation, tiling rendezvous and
  * paired modeset for a sink wider than one pipe's maximum (G95NC 7680x2160).
@@ -13,23 +13,54 @@
  * the primary is firmware endpoint 1 (dcpext0), the peer endpoint 2.
  */
 
-static DEFINE_MUTEX(dcp_peer_lock);
+#include <kunit/static_stub.h>
+#include <linux/cleanup.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/jiffies.h>
+#include <linux/kref.h>
+#include <linux/lockdep.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
+#include <linux/mutex.h>
+#include <linux/platform_device.h>
+#include <linux/rwsem.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/unaligned.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_crtc.h>
+
+#include "afk.h"
+#include "dcp-fabric.h"
+#include "dcp-internal.h"
+#include "dcp.h"
+#include "dptx-service.h"
+#include "dptxep.h"
+#include "iomfb_internal.h"
+#include "iomfb_v26_6_swap.h"
+#include "plane.h"
+
+DEFINE_MUTEX(dcp_peer_lock);
 static DECLARE_WAIT_QUEUE_HEAD(dcp_peer_idle_wq);
 /*
  * Held for read across dcp_peer_record_retired_v27() after dropping
  * dcp_peer_lock so unbind/remove cannot devm-free the peer under it.
  */
-static DECLARE_RWSEM(dcp_peer_retire_rwsem);
-static DECLARE_WAIT_QUEUE_HEAD(dcp_peer_stop_wq);
+DECLARE_RWSEM(dcp_peer_retire_rwsem);
+DECLARE_WAIT_QUEUE_HEAD(dcp_peer_stop_wq);
 
-static struct device *dcp_peer_idle_get_locked(struct apple_dcp *peer)
+struct device *dcp_peer_idle_get_locked(struct apple_dcp *peer)
 {
 	lockdep_assert_held(&dcp_peer_lock);
 	peer->peer_idle_users++;
 	return get_device(peer->dev);
 }
 
-static void dcp_peer_idle_put_locked(struct apple_dcp *peer)
+void dcp_peer_idle_put_locked(struct apple_dcp *peer)
 {
 	lockdep_assert_held(&dcp_peer_lock);
 	if (!WARN_ON_ONCE(!peer->peer_idle_users) && !--peer->peer_idle_users)
@@ -42,7 +73,7 @@ static bool dcp_peer_idle_busy(struct apple_dcp *dcp)
 	return dcp->peer_idle_users > 0;
 }
 
-static void dcp_peer_idle_drain(struct apple_dcp *dcp)
+void dcp_peer_idle_drain(struct apple_dcp *dcp)
 {
 	wait_event(dcp_peer_idle_wq, !dcp_peer_idle_busy(dcp));
 }
@@ -196,7 +227,7 @@ void dcp_peer_release_26_6(struct apple_dcp *dcp)
 }
 
 /* Forget that @dcp's display lost its second engine to another one. */
-static void dcp_peer_recall_end_locked(struct apple_dcp *dcp)
+void dcp_peer_recall_end_locked(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp_peer_lock);
 	if (dcp->peer_recalled) {
@@ -205,7 +236,7 @@ static void dcp_peer_recall_end_locked(struct apple_dcp *dcp)
 	}
 }
 
-static void dcp_peer_unpark_locked(struct apple_dcp *dcp)
+void dcp_peer_unpark_locked(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp_peer_lock);
 	if (dcp->peer_parked) {
@@ -215,7 +246,7 @@ static void dcp_peer_unpark_locked(struct apple_dcp *dcp)
 }
 
 /* @dcp goes: forget a recall it has a part in, on either side. */
-static void dcp_peer_recall_forget_locked(struct apple_dcp *dcp)
+void dcp_peer_recall_forget_locked(struct apple_dcp *dcp)
 {
 	dcp_peer_recall_end_locked(dcp);
 	dcp_peer_unpark_locked(dcp);
@@ -261,7 +292,7 @@ void dcp_peer_drop(struct apple_dcp *dcp)
 	}
 }
 
-static void dcp_peer_forget(struct apple_dcp *dcp)
+void dcp_peer_forget(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_peer_lock);
 	dcp->peer_unbinding = true;
@@ -288,7 +319,7 @@ static void dcp_peer_forget(struct apple_dcp *dcp)
 	}
 }
 
-static void dcp_peer_retire_sync(void)
+void dcp_peer_retire_sync(void)
 {
 	down_write(&dcp_peer_retire_rwsem);
 	up_write(&dcp_peer_retire_rwsem);

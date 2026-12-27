@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * KUnit tests for Apple PCIe host bridge sleep-recovery teardown and
- * quiesce ordering. Included by pcie-apple.c when CONFIG_PCIE_APPLE_KUNIT_TEST
+ * quiesce ordering. Included by pcie-apple-core.c when CONFIG_PCIE_APPLE_KUNIT_TEST
  * is enabled.
  */
 

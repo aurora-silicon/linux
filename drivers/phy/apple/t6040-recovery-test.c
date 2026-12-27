@@ -609,9 +609,38 @@ static void t6040_usb3_regions_t6032_test(struct kunit *test)
 			T6040_USB3_CPU);
 }
 
+/*
+ * Four-lane DP alt mode (pin C/E) keeps the SuperSpeed lanes lent to DP even
+ * while DP is temporarily powered down across S2R or hibernation restore,
+ * whereas pin D (two-lane DP) shares the PHY with USB3.
+ */
+static void t6040_usb3_dp_four_lanes_held_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	mutex_init(&tphy->lock);
+	tphy->usb3_ok = true;
+
+	/* Four-lane DP alt mode with DP PHY still off after wake/restore. */
+	tphy->dp_alt = true;
+	tphy->dp_two_lanes = false;
+	tphy->dp_up = false;
+	KUNIT_EXPECT_TRUE(test, t6040_dp_holds_usb3_lanes(tphy));
+	scoped_guard(mutex, &tphy->lock)
+		t6040_usb3_up_locked(tphy);
+	KUNIT_EXPECT_FALSE(test, tphy->usb3_up);
+	KUNIT_EXPECT_TRUE(test, tphy->usb3_lent);
+
+	/* Pin D (two-lane DP) shares the lanes with USB3 when DP is off. */
+	tphy->dp_two_lanes = true;
+	KUNIT_EXPECT_FALSE(test, t6040_dp_holds_usb3_lanes(tphy));
+}
+
 static struct kunit_case t6040_usb3_region_test_cases[] = {
 	KUNIT_CASE(t6040_usb3_regions_full_test),
 	KUNIT_CASE(t6040_usb3_regions_t6032_test),
+	KUNIT_CASE(t6040_usb3_dp_four_lanes_held_test),
 	{}
 };
 

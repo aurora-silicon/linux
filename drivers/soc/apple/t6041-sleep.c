@@ -1355,7 +1355,7 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 			late |= BIT(i);
 		if (!(cfg & BIT(4))) {
 			writel(readl(phy) & ~BIT(4), phy);
-			/* T6020+ PHY refclk buffer settle before REFCLKEN (as in pcie-apple.c). */
+			/* T6020+ PHY refclk buffer settle before REFCLKEN (as in pcie-apple-core.c). */
 			udelay(1);
 		}
 		writel(readl(phy) | (cfg & (BIT(9) | BIT(10))), phy);

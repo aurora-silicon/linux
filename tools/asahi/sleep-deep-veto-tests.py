@@ -28,6 +28,8 @@ MUTATIONS = {
     "sep-gate-ignored": ("sleep_enclave_missing", "s->sep_gated", "false"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
+    # An enclave that no longer answers is told to sleep all the same.
+    "enclave-silent-ignored": ("sep_pm_deep_vetoed", "sep_pm_silent()", "false"),
     # A failed M1 PMP recovery is known before tasks freeze.
     "pmp-error-ignored": ("t8103_pmp_sleep_error", "READ_ONCE(p->error)", "0"),
     "pmp-stopped-ignored": ("t8103_pmp_sleep_error", "? 0 : -EIO", "? 0 : 0"),
@@ -78,6 +80,9 @@ functions |= {
         "sep_pm_notify",
         "sep_pm_register",
         "sep_pm_unregister",
+        "sep_pm_deep_vetoed",
+        "sep_pm_veto_register",
+        "sep_pm_veto_unregister",
     )
 }
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
