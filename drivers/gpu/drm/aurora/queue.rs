@@ -12585,11 +12585,15 @@ impl Queue {
     ) {
         let compute = cmd
             .is_some_and(|c| c.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
-        let depth = if compute { self.stamp_slot.in_flight() } else {
-            self.render_stamp_slot.in_flight()
+        let (qid, depth) = if compute {
+            (self.qid(), self.stamp_slot.in_flight())
+        } else if self.spec.is_classic() {
+            self.vm.classic_render_trace_info_trylock().unwrap_or((self.qid(), 0))
+        } else {
+            (self.qid(), self.render_stamp_slot.in_flight())
         };
         shim::trace_keep(
-            self.id, self.qid(), u8::from(compute), why.1 as u32, why.0 as u8, awaited,
+            self.id, qid, u8::from(compute), why.1 as u32, why.0 as u8, awaited,
             depth as u32,
         );
     }

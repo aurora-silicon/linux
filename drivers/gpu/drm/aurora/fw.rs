@@ -3658,6 +3658,50 @@ impl Iterator for ActiveSlotIter {
     }
 }
 
+const _: () = assert!((MAX_QIDS as usize) < u8::MAX as usize);
+
+/// Lock-free auxiliary-QID to primary-slot alias table (e.g., render TA event ID -> registered
+/// FS slot). Updated under `Firmware::slots`, read locklessly in hardirq.
+pub(crate) struct AuxSlotAliases {
+    primary: [AtomicU8; MAX_QIDS as usize],
+}
+
+impl AuxSlotAliases {
+    pub(crate) const fn new() -> Self {
+        Self {
+            primary: [const { AtomicU8::new(u8::MAX) }; MAX_QIDS as usize],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, aux_qid: u32, primary_qid: u32) {
+        if aux_qid < MAX_QIDS && primary_qid < MAX_QIDS && aux_qid != primary_qid {
+            self.primary[aux_qid as usize].store(primary_qid as u8, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_for(&self, aux_qid: u32, primary_qid: u32) {
+        if aux_qid < MAX_QIDS && primary_qid < MAX_QIDS {
+            let cell = &self.primary[aux_qid as usize];
+            if cell.load(Ordering::Relaxed) == primary_qid as u8 {
+                cell.store(u8::MAX, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve(&self, ev: u32) -> u32 {
+        if ev < MAX_QIDS {
+            let alias = self.primary[ev as usize].load(Ordering::Acquire);
+            if alias != u8::MAX {
+                return u32::from(alias);
+            }
+        }
+        ev
+    }
+}
+
 /// Whether an SKSM chip defers `EP_FIRMWARE`/`EP_DOORBELL` start until after `EP_CRASHLOG`
 /// log buffer publication (required on T8142/J813/J704).
 #[inline]
@@ -5805,6 +5849,7 @@ pub(crate) struct Firmware {
     #[pin]
     slots: SpinLockIrq<KBox<[Option<SlotEntry>; MAX_QIDS as usize]>>,
     active_slots: ActiveSlotMask,
+    aux_slot_aliases: AuxSlotAliases,
     #[pin]
     event_lock: SpinLockIrq<()>,
     comp_records_cpu: AtomicU64,
@@ -6464,6 +6509,7 @@ impl Firmware {
                 event7_logged: AtomicBool::new(false),
                 slots <- new_spinlock_irq!(slots_init),
                 active_slots: ActiveSlotMask::new(),
+                aux_slot_aliases: AuxSlotAliases::new(),
                 event_lock <- new_spinlock_irq!(()),
                 comp_records_cpu: AtomicU64::new(0),
                 comp_scan <- new_spinlock_irq!(CompScan::empty()),
@@ -7994,14 +8040,21 @@ impl Firmware {
                         let [w0, w1, w2, w3, ..] = words;
                         let events = [w0, w1, w2, w3];
                         self.fold_compute_records(&events);
+                        let mut seen_mask = 0u128;
                         for (w, &mask) in events.iter().enumerate() {
                             let mut bits = mask;
                             while bits != 0 {
                                 let b = bits.trailing_zeros();
                                 bits &= bits - 1;
                                 let ev = (w as u32) * 32 + b;
-                                let retired = self.retire_qid_hardirq(ev, gpu_ts);
-                                if retired != 0 && ev < MAX_QIDS { retired_mask |= 1u128 << ev; }
+                                let primary = self.aux_slot_aliases.resolve(ev);
+                                if primary < MAX_QIDS {
+                                    let bit = 1u128 << primary;
+                                    if seen_mask & bit != 0 { continue; }
+                                    seen_mask |= bit;
+                                    let retired = self.retire_qid_hardirq(primary, gpu_ts);
+                                    if retired != 0 { retired_mask |= bit; }
+                                }
                             }
                         }
                     } else if !classic && tag == abi::EVENT_TAG_TVB_GROW {
@@ -8858,7 +8911,7 @@ impl Firmware {
 
     fn completion_stamp(ent: &SlotEntry) -> u64 {
         let fs = ent.user_stamp_cpu as *mut u8;
-        let ta = ent.watch.as_ref().filter(|w| w.sksm.is_some()).map_or(0, |w| w.tiling_stamp_cpu);
+        let ta = ent.watch.as_ref().map_or(0, |w| w.tiling_stamp_cpu);
         if ta == 0 {
             // SAFETY: the slots lock pins the registered cell.
             return unsafe { Self::read_user_stamp(ent) };
@@ -9491,7 +9544,11 @@ impl Firmware {
         let ent = {
             let mut slots = self.slots.lock();
             self.active_slots.clear(ev);
-            slots[ev as usize].take()
+            let ent = slots[ev as usize].take();
+            if let Some(ref e) = ent {
+                self.aux_slot_aliases.clear_for(e.aux_qid, ev);
+            }
+            ent
         };
         let Some(ent) = ent else { return; };
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
@@ -13598,16 +13655,23 @@ impl Firmware {
         watch: Option<ProgressWatch>,
     ) {
         if ev < MAX_QIDS && user_stamp_cpu != 0 {
+            let alias_aux = watch.as_ref().is_some_and(|w| w.tiling_stamp_cpu != 0);
             let tiling_seen = watch.as_ref().filter(|w| w.tiling_stamp_cpu != 0)
                 // SAFETY: a watched tiling stamp cell lives as long as the registration.
                 .map_or(0, |w| unsafe { Self::read_stamp_word(w.tiling_stamp_cpu as *mut u8) });
             let mut slots = self.slots.lock();
+            if let Some(old) = slots[ev as usize].as_ref() {
+                self.aux_slot_aliases.clear_for(old.aux_qid, ev);
+            }
             let active = slot.in_flight() > 0;
             let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
             slots[ev as usize] = Some(SlotEntry {
                 slot, m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX, user_stamp_cpu,
                 asid, aux_qid, reg_gen, watch, tiling_seen, head: HeadWatch::default(),
             });
+            if alias_aux {
+                self.aux_slot_aliases.set(aux_qid, ev);
+            }
             if active {
                 self.active_slots.set(ev);
             } else {

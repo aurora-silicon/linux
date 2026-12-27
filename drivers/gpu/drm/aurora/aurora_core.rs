@@ -6216,6 +6216,35 @@ mod tests {
         );
     }
     #[test]
+    fn test_aux_slot_aliases() {
+        let aliases = fw::AuxSlotAliases::new();
+        eqs!(
+            aliases.resolve(0x70) => 0x70,
+            aliases.resolve(0x71) => 0x71,
+            aliases.resolve(chip::MAX_QIDS) => chip::MAX_QIDS
+        );
+
+        aliases.set(0x70, 0x71);
+        eqs!(aliases.resolve(0x70) => 0x71, aliases.resolve(0x71) => 0x71);
+
+        // Out-of-range and self aliases are ignored.
+        aliases.set(0x71, 0x71);
+        aliases.set(chip::MAX_QIDS, 0x71);
+        aliases.set(0x72, chip::MAX_QIDS);
+        aliases.set(u32::MAX, 0x71);
+        eqs!(aliases.resolve(0x71) => 0x71, aliases.resolve(0x72) => 0x72);
+
+        // Mismatched primary must not clear an active alias.
+        aliases.clear_for(0x70, 0x73);
+        eqs!(aliases.resolve(0x70) => 0x71);
+
+        // Overwrite with a new primary and clear with the matching primary.
+        aliases.set(0x70, 0x73);
+        eqs!(aliases.resolve(0x70) => 0x73);
+        aliases.clear_for(0x70, 0x73);
+        eqs!(aliases.resolve(0x70) => 0x70);
+    }
+    #[test]
     fn test_syncobj_wait_hint_ms() {
         eqs!(
             fw::syncobj_wait_hint_ms(false, false) => fw::SYNCOBJ_WAIT_HINT_SHORT_MS,
