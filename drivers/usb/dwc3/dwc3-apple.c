@@ -245,6 +245,8 @@ struct dwc3_apple {
 	 */
 	bool sleep_restart;
 	bool sleep_xhci_wakeup;
+	/* T6040: xHCI has started resume but has not confirmed success. */
+	bool sleep_xhci_pending;
 	/*
 	 * TEST (J714s): that restart is the T6050 combo PHY's (apple_t6050_phy_usb_sleep()). Kept
 	 * past the finish while the core is dead, for the recovery.
@@ -757,6 +759,9 @@ static int dwc3_apple_restart_resume(struct dwc3_apple *appledwc)
 	struct dwc3 *dwc = &appledwc->dwc;
 	int ret;
 
+	/* xhci_resume() can still fail after the PHY and core came back. */
+	if (!appledwc->sleep_t6050)
+		WRITE_ONCE(appledwc->sleep_xhci_pending, true);
 	ret = dwc3_apple_restart_result(appledwc);
 	if (!ret && dwc3_readl(dwc, DWC3_GUID) == DWC3_APPLE_SLEEP_GUID)
 		return 0;
@@ -839,7 +844,8 @@ static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
 }
 
 /*
- * Runs after xhci_resume() succeeds on a T6050 host reinitialized from sleep: enables SUSPHY,
+ * Confirm that xhci_resume() succeeded, including on a refused T6040 sleep.
+ * On a T6050 host reinitialized from sleep this also enables SUSPHY,
  * routes the live USB3 PIPE after HCRST completed on the dummy PIPE, pulses the USB2 port
  * reset after the root hub is up, restores the sleep GUID marker for dark-wake re-entry, and
  * records sleep_reinit so finish only reports kept when xHCI actually came back.
@@ -849,6 +855,7 @@ static int dwc3_apple_post_host_resume(struct dwc3 *dwc)
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
 	int ret;
 
+	WRITE_ONCE(appledwc->sleep_xhci_pending, false);
 	if (!READ_ONCE(appledwc->sleep_t6050_post_resume))
 		return 0;
 	WRITE_ONCE(appledwc->sleep_t6050_post_resume, false);
@@ -2277,7 +2284,7 @@ static int dwc3_apple_sleep_kept(struct dwc3_apple *appledwc, bool *kept)
 	}
 	if (!ret || ret == -EBUSY || ret == APPLE_ATCPHY_SLEEP_POWER_LOST) {
 		guid = dwc3_readl(dwc, DWC3_GUID);
-		if (guid == DWC3_APPLE_SLEEP_GUID) {
+		if (guid == DWC3_APPLE_SLEEP_GUID && !READ_ONCE(appledwc->sleep_xhci_pending)) {
 			dwc3_writel(dwc, DWC3_GUID, appledwc->sleep_guid);
 			*kept = true;
 			dwc3_apple_check_hub_later(appledwc);
@@ -2322,6 +2329,7 @@ static void dwc3_apple_sleep_finish(struct dwc3_apple *appledwc, bool kept)
 		return;
 	}
 	appledwc->sleep_restart = false;
+	WRITE_ONCE(appledwc->sleep_xhci_pending, false);
 	if (xhci && appledwc->sleep_xhci_wakeup)
 		device_set_wakeup_enable(&xhci->dev, true);
 	if (appledwc->sleep_t6050) {
