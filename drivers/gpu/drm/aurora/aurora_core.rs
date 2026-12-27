@@ -13725,6 +13725,19 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_recovery_generation_across_passes() {
+        use v27_2_rt::tier3_allow_round as allow;
+
+        // No prior answer on a fresh boot, even if firmware starts at zero.
+        checks!(allow(None, 0, 0), allow(None, u64::MAX, 0));
+        // Same worker during drain and a later pass with a fresh round budget.
+        checks!(!allow(Some(7), 7, 1), !allow(Some(7), 7, 0));
+        checks!(allow(Some(7), 8, 1), allow(Some(u64::MAX), 0, 0));
+        checks!(allow(Some(0), 1 << 32, 0), allow(Some(3), 4, 3));
+        checks!(!allow(Some(4), 5, 4));
+    }
+
+    #[test]
     fn test_tier3_late_recovery_requeue() {
         use v27_2_rt::{tier3_recheck_due, tier3_service_again};
 
