@@ -742,7 +742,7 @@ struct apple_pcie {
 	unsigned long		t6050_rescan;
 	/* Link back, but the old disconnected functions still need replacement. */
 	unsigned long		t6050_replace;
-	/* Replacement left an empty bus. Retry after a later kept wake. */
+	/* Removed functions not yet found. Retry after a later kept wake. */
 	unsigned long		t6050_missing;
 	unsigned long		t6050_rp_restored;
 	/* This wake brought the radio's port back, its endpoint reset: the port stays up from here */
@@ -6983,9 +6983,12 @@ static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 			if (PCI_SLOT(dev->devfn) != port->idx || !dev->subordinate)
 				continue;
 			pm_runtime_get_sync(&dev->dev);
-			while (!list_empty(&dev->subordinate->devices))
+			while (!list_empty(&dev->subordinate->devices)) {
 				pci_stop_and_remove_bus_device(list_last_entry(&dev->subordinate->devices,
 									       struct pci_dev, bus_list));
+				/* A later sleep may keep this port instead of rescanning it. */
+				pcie->t6050_missing |= BIT(port->idx);
+			}
 			/* The root port as it is now, for the PCI core after the port is back */
 			kfree(port->cold_rp_state);
 			port->cold_rp_state = NULL;

@@ -35,6 +35,7 @@ struct apple_pcie_port {
   bool cold_rp_state, powered, cold_dart, supports_clkreq;
   bool pme_irq, pme_irq_disabled, link_failed, pwren;
   struct apple_pcie *pcie;
+  struct pci_dev *cold_pm_hold;
   unsigned int appclk, phy[1], pwren_on_ms;
 };
 struct apple_pcie {
@@ -44,6 +45,7 @@ struct apple_pcie {
   bool t6050_keep_early;
   bool t8122_native, cio_dart, cio_prepared, t6050_dart, hib_l1ss_held;
   unsigned long t6050_cold_noirq, t6050_rescan, t6050_replace, t6050_missing;
+  unsigned long t6050_rp_restored;
   int t6050_link_up;
   bool lock, t6050_recycle_lock;
   bool t6050_reset_before_sleep;
@@ -292,7 +294,6 @@ static void msleep(unsigned int ms) {
   if (scenario == D0_LOST)
     fault = BAD_D0;
 }
-#define apple_pcie_t6050_cold_rescan(p, port) assert(0)
 #define container_of(ptr, type, member) (&host)
 #define PM_POST_SUSPEND 1
 #define PM_SUSPEND_PREPARE 2
@@ -308,10 +309,31 @@ static void msleep(unsigned int ms) {
 #define pm_suspend_default_s2idle() (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
 #define pm_suspend_no_platform() false
 #define apple_pcie_t6050_plan_keep(p, lost) do { assert(!host.t6050_replace); plans++; } while (0)
-#define apple_pcie_t6050_park_cold(p) ((void)0)
 #define apple_pcie_t6050_watch_kept(p) ((void)0)
 #undef dev_info
 #define dev_info(...) ((void)found)
+"""
+
+COLD = r"""
+/* The cold park traverses root ports, then removes their children. */
+#undef list_for_each_entry_safe_reverse
+#define list_for_each_entry_safe_reverse(d, tmp, list, entry) \
+  for (tmp = NULL, d = &root_port; d; d = tmp)
+#define apple_pcie_t6050_watch_roots(p, b) assert(rescan_lock && (b) == &bus)
+#define apple_pcie_t6050_cold_dart(p) false
+#define pm_runtime_get_sync(d) do { assert(!holds++); } while (0)
+#define pm_runtime_put_sync_suspend(d) pm_runtime_put(d)
+#define pm_runtime_enable(d) assert(0)
+#define kfree(p) ((void)0)
+#define pci_save_state(d) 0
+#define pci_store_saved_state(d) true
+#define pci_load_saved_state(d, s) ((void)0)
+#define pci_load_and_free_saved_state(d, s) (*(s) = false)
+#undef pci_restore_state
+static void cold_restore(void) { assert(holds && !restored++); }
+#define pci_restore_state(d) cold_restore()
+#undef pci_set_power_state
+#define pci_set_power_state(d, s) ((void)0)
 """
 
 TESTS = r"""
@@ -467,6 +489,47 @@ static void test_empty_scan(void) {
   puts("PASS 32 empty scan and independent enumeration cases");
 }
 
+static void test_cold_to_kept(void) {
+  /* A fallback to removal can miss the reader before a later kept wake. */
+  for (int i = 0; i < 16; i++) {
+    bool was_present = i & 1;
+    int result = (i >> 1) & 3;
+    host = (struct apple_pcie){.t6050_port = ports, .t6050_keep_early = i & 8};
+    bridge.bus = &bus;
+    root_port = (struct pci_dev){.devfn = 8, .pm_cap = 64, .subordinate = &bus};
+    ports[1].pwren = true;
+    present = was_present;
+    fault = waits = restored = scans = removed = jobs = irqs = 0;
+    apple_pcie_t6050_park_cold(&host);
+    assert(!present && removed == was_present && host.t6050_parked == 2);
+    scenario = result == 0 ? FIRST : ABSENT;
+    if (result == 2)
+      fault = NO_ROOT;
+    if (result == 3)
+      ports[1].cold_rp_state = false;
+    apple_pcie_t6050_unpark_work(NULL);
+    assert(!host.t6050_parked && !host.t6050_rescan && !holds && !refs);
+    assert(scans == (result < 2) && present == (result == 0));
+
+    fault = scans = irqs = 0;
+    host.t6050_keep = 2;
+    apple_pcie_t6050_park_kept(&host);
+    host.t6050_cold_lost = 2;
+    apple_pcie_t6050_unpark_kept(&host, T6050_WAKE_NOIRQ);
+    apple_pcie_t6050_unpark_kept(&host, T6050_WAKE_EARLY);
+    scenario = FIRST;
+    assert(!apple_pcie_t6050_pm_notify(NULL, PM_POST_SUSPEND, NULL));
+    flush_work(NULL);
+    assert(jobs == (was_present && result != 0) && scans == jobs);
+    assert(present == (was_present || result == 0) && removed == was_present);
+    assert(!host.t6050_missing && !host.t6050_rescan && !holds && !refs && !rescan_lock);
+  }
+  ports[1].pwren = false;
+  ports[1].cold_rp_state = true;
+  host = (struct apple_pcie){0};
+  puts("PASS 16 cold to kept wake cases");
+}
+
 static void test_missing_reader(void) {
   /* Both replacement scans missed. Exercise a later kept wake with or
    * without a dark wake, all root faults, and an independent hotplug.
@@ -570,6 +633,7 @@ static void test_scan_gate(void) {
 
 int main(void) {
   ports[1].pcie = &host;
+  test_cold_to_kept();
   test_scan_gate();
   test_repark();
   test_missing_reader();
@@ -798,6 +862,9 @@ def main():
     host += REPLACEMENT
     host += function(source, "static void apple_pcie_t6050_kept_recover(")
     host += "\n#undef dev_info\n#define dev_info(...) ((void)0)\n"
+    host += COLD
+    host += function(source, "static void apple_pcie_t6050_park_cold(")
+    host += function(source, "static void apple_pcie_t6050_cold_rescan(")
     host += function(source, "static void apple_pcie_t6050_unpark_cold(")
     host += function(source, "static void apple_pcie_t6050_unpark_work(")
     host += function(source, "static int apple_pcie_t6050_pm_notify(")
