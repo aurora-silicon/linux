@@ -576,6 +576,115 @@ static void dchid_restart_after_sleep_selection_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
 }
 
+static void dchid_restart_after_cold_restore_selection_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+	static u8 image[] = { 0x10 };
+
+	/* Multi-touch on shared AFE reset: firmware cached and ready -> restart. */
+	iface->dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->firmware_managed_reset = false;
+	iface->reset = fake_afe_reset;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+	WRITE_ONCE(iface->open, false);
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_TRUE(test, dchid_needs_restart_after_cold_restore(iface));
+
+	/* Open in userspace across cold restore -> restart even if ready was reset. */
+	reinit_completion(&iface->ready);
+	WRITE_ONCE(iface->open, true);
+	KUNIT_EXPECT_TRUE(test, dchid_needs_restart_after_cold_restore(iface));
+
+	/* Never started or opened -> wait for normal first open. */
+	WRITE_ONCE(iface->open, false);
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_cold_restore(iface));
+
+	/* Non-firmware interface (keyboard/actuator) -> no firmware upload needed. */
+	iface->fw_data = NULL;
+	WRITE_ONCE(iface->open, true);
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_cold_restore(iface));
+	WRITE_ONCE(iface->open, false);
+}
+
+static struct {
+	u8 cmds[4];
+	unsigned int count;
+	bool fail_first_register;
+	bool ring_registered_at_first_cmd;
+} dchid_comm_stub;
+
+static int dchid_stub_comm_cmd_retcode(struct dockchannel_hid *dchid, void *cmd,
+				       size_t size, u32 *retcode_out)
+{
+	u8 opcode = *(u8 *)cmd;
+
+	if (dchid_comm_stub.count == 0)
+		dchid_comm_stub.ring_registered_at_first_cmd =
+			READ_ONCE(dchid->ring_registered);
+	if (dchid_comm_stub.count < ARRAY_SIZE(dchid_comm_stub.cmds))
+		dchid_comm_stub.cmds[dchid_comm_stub.count] = opcode;
+	dchid_comm_stub.count++;
+
+	if (retcode_out)
+		*retcode_out = 0;
+	if (opcode == CMD_REGISTER_RING &&
+	    dchid_comm_stub.fail_first_register) {
+		dchid_comm_stub.fail_first_register = false;
+		return -EIO;
+	}
+	return (int)size;
+}
+
+static void dchid_ring_cold_restore_order_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	u32 *indices;
+
+	mutex_init(&dchid->ring_mutex);
+	dchid_test_ring(test, 0x40, 0x80);
+	indices = dchid->ring;
+	kunit_activate_static_stub(test, dchid_comm_cmd_retcode,
+				   dchid_stub_comm_cmd_retcode);
+
+	/*
+	 * Initramfs already switched MTP to ring mode: re-point the ring
+	 * before CMD_HOST_STATE while keeping ring_registered set for its ACK.
+	 */
+	memset(&dchid_comm_stub, 0, sizeof(dchid_comm_stub));
+	dchid->ring_restore_pending = true;
+	dchid->ring_resync = true;
+	KUNIT_EXPECT_EQ(test, dchid_register_ring(dchid), 0);
+	KUNIT_EXPECT_TRUE(test, dchid_comm_stub.ring_registered_at_first_cmd);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.count, 2U);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[0], (u8)CMD_REGISTER_RING);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[1], (u8)CMD_HOST_STATE);
+	KUNIT_EXPECT_EQ(test, indices[0], 0U);
+	KUNIT_EXPECT_EQ(test, indices[1], 0U);
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 0U);
+	KUNIT_EXPECT_FALSE(test, dchid->ring_restore_pending);
+
+	/* Minimal initrd without dockchannel-hid: fall back to prepare -> 0x91. */
+	memset(&dchid_comm_stub, 0, sizeof(dchid_comm_stub));
+	dchid_comm_stub.fail_first_register = true;
+	indices[0] = 0x20;
+	indices[1] = 0x10;
+	dchid->ring_read = 0x10;
+	dchid->ring_restore_pending = true;
+	KUNIT_EXPECT_EQ(test, dchid_register_ring(dchid), 15);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.count, 3U);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[0], (u8)CMD_REGISTER_RING);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[1], (u8)CMD_HOST_STATE);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[2], (u8)CMD_REGISTER_RING);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dchid->ring_registered));
+	KUNIT_EXPECT_EQ(test, dchid->ring_error, 15);
+}
+
 static void dchid_restart_work_skips_when_stopping_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
@@ -904,6 +1013,8 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
 	KUNIT_CASE(dchid_firmware_kept_after_first_load_test),
 	KUNIT_CASE(dchid_restart_after_sleep_selection_test),
+	KUNIT_CASE(dchid_restart_after_cold_restore_selection_test),
+	KUNIT_CASE(dchid_ring_cold_restore_order_test),
 	KUNIT_CASE(dchid_restart_work_skips_when_stopping_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
 	KUNIT_CASE(dchid_stm_id_error_test),

@@ -620,6 +620,11 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 				return ret;
 		}
 
+		ret = apple_dart_hib_mark_live_consumer(dev);
+		if (ret)
+			dev_dbg(dev, "could not mark DART as live hibernation consumer: %d\n",
+				ret);
+
 		/* There is no safe module-unload boundary for the retained session. */
 		__module_get(THIS_MODULE);
 		dev_info(dev, "adopted the running RTKit session (%d retained buffers)\n", count);
@@ -956,7 +961,7 @@ static int apple_rtkit_helper_freeze(struct device *dev)
 
 	helper->readopted = false;
 	helper->halted_underneath = false;
-	if (helper->adopted)
+	if (helper->adopted && !apple_rtkit_hib_restoring())
 		return 0;
 	if (!apple_rtkit_helper_cpu_running(helper) ||
 	    !apple_rtkit_is_running(helper->rtk))
@@ -974,7 +979,7 @@ static int apple_rtkit_helper_freeze(struct device *dev)
 		helper->rx_held = true;
 	}
 
-	if (!apple_rtkit_hib_restoring())
+	if (helper->adopted || !apple_rtkit_hib_restoring())
 		return 0;
 
 	n = apple_rtkit_describe_buffers(helper->rtk, rec.buf, ARRAY_SIZE(rec.buf));
@@ -1113,6 +1118,7 @@ static int apple_rtkit_helper_restore(struct device *dev)
 	 * release its RTKit instance before re-adopting so the mailbox RX
 	 * handler and cookie are free for the new session.
 	 */
+	helper->rx_held = false;
 	helper->ap_idle = false;
 	helper->idle_unanswered = false;
 	helper->idle_pending = false;

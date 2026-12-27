@@ -266,11 +266,13 @@ struct dockchannel_hid {
 	struct gpio_desc *afe_reset;
 
 	struct mutex ring_mutex;
+	struct work_struct ring_restore_work;
 	/* The T8132 transport changes reset and GPIO handling as well as receives. */
 	bool use_ring;
 	/* Receive through a host-memory ring while keeping the local reset paths. */
 	bool use_rx_ring;
 	bool ring_registered;
+	bool ring_restore_pending;
 	int ring_error;
 	size_t ring_size;
 	void *ring;
@@ -731,6 +733,8 @@ static int dchid_cmd(struct dchid_iface *iface, u32 type, u32 req,
 static int dchid_comm_cmd_retcode(struct dockchannel_hid *dchid, void *cmd,
 				  size_t size, u32 *retcode_out)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dchid_comm_cmd_retcode, dchid, cmd, size,
+				   retcode_out);
 	return dchid_cmd_retcode(dchid->comm, HID_FEATURE_REPORT,
 				 REQ_SET_REPORT, cmd, size, NULL, 0,
 				 retcode_out);
@@ -813,6 +817,21 @@ static int dchid_reset_interface(struct dchid_iface *iface, int state)
 	return dchid_reset_interface_retcode(iface, state, NULL);
 }
 
+static void dchid_reset_rx_ring(struct dockchannel_hid *dchid)
+{
+	u32 *indices = dchid->ring;
+
+	WRITE_ONCE(indices[0], 0);
+	WRITE_ONCE(indices[1], 0);
+	memset((u8 *)dchid->ring + DCHID_RING_HEADER_SIZE, 0,
+	       sizeof(struct dchid_hdr));
+	dchid->ring_read = 0;
+	WRITE_ONCE(dchid->ring_resync, false);
+	WRITE_ONCE(dchid->ring_resynced, false);
+	/* Reset ring state must be visible before firmware switches to it. */
+	dma_wmb();
+}
+
 static int dchid_register_ring(struct dockchannel_hid *dchid)
 {
 	struct {
@@ -836,7 +855,55 @@ static int dchid_register_ring(struct dockchannel_hid *dchid)
 
 	mutex_lock(&dchid->ring_mutex);
 	ret = dchid->ring_error;
-	if (!dchid->ring_registered) {
+	if (dchid->ring_restore_pending) {
+		dchid->ring_restore_pending = false;
+		/*
+		 * If the resuming initramfs already loaded dockchannel-hid,
+		 * MTP is in ring DMA mode pointing at the initramfs ring IOVA.
+		 * Re-point the ring first while ring_registered stays true so
+		 * its ACK lands in dchid->ring, then confirm HOST_STATE_AWAKE.
+		 * Fall back to prepare -> register if initramfs left MTP on FIFO.
+		 */
+		dchid_reset_rx_ring(dchid);
+		WRITE_ONCE(dchid->ring_registered, true);
+		cmd_ret = dchid_comm_cmd(dchid, &msg, sizeof(msg));
+		if (cmd_ret >= 0) {
+			dchid->ring_error = 0;
+			ret = 0;
+			cmd_ret = dchid_comm_cmd(dchid, prepare, sizeof(prepare));
+			if (cmd_ret < 0)
+				dev_warn(dchid->dev,
+					 "host state not restored after ring re-registration: %d\n",
+					 cmd_ret);
+			goto out_unlock;
+		}
+
+		cmd_ret = dchid_comm_cmd(dchid, prepare, sizeof(prepare));
+		prepared = cmd_ret >= 0;
+		if (prepared) {
+			dchid_reset_rx_ring(dchid);
+			WRITE_ONCE(dchid->ring_registered, true);
+			cmd_ret = dchid_comm_cmd(dchid, &msg, sizeof(msg));
+			dchid->ring_error = cmd_ret;
+		}
+		ret = cmd_ret;
+		if (dchid_ring_stays_on_fifo(prepared, cmd_ret, fifo_fallback)) {
+			WRITE_ONCE(dchid->ring_registered, true);
+			dchid->ring_error = 0;
+			dev_warn(dchid->dev,
+				 "receive ring refused (%d), staying on FIFO\n",
+				 cmd_ret);
+			ret = 0;
+		} else if (!prepared && fifo_fallback) {
+			WRITE_ONCE(dchid->ring_registered, false);
+			dev_warn(dchid->dev,
+				 "receive ring not registered, host state failed (%d); using the FIFO for now\n",
+				 cmd_ret);
+			ret = 0;
+		} else if (ret < 0) {
+			WRITE_ONCE(dchid->ring_registered, false);
+		}
+	} else if (!dchid->ring_registered) {
 		cmd_ret = dchid_comm_cmd(dchid, prepare, sizeof(prepare));
 		prepared = cmd_ret >= 0;
 		if (prepared) {
@@ -870,6 +937,7 @@ static int dchid_register_ring(struct dockchannel_hid *dchid)
 			ret = 0;
 		}
 	}
+out_unlock:
 	mutex_unlock(&dchid->ring_mutex);
 	return ret;
 }
@@ -1308,6 +1376,33 @@ static bool dchid_needs_restart_after_sleep(struct dchid_iface *iface)
 {
 	return dchid_has_own_lines(iface) && iface->fw_data &&
 	       completion_done(&iface->ready);
+}
+
+/*
+ * Across a cold hibernation restore, the boot loader and loading kernel start
+ * a fresh MTP firmware session without opening user-space HID devices such as
+ * multi-touch or kiwi, so any previously started firmware-backed interface
+ * must resend its firmware and power-on sequence after the restore.
+ */
+static bool dchid_needs_restart_after_cold_restore(struct dchid_iface *iface)
+{
+	return iface->fw_data &&
+	       (completion_done(&iface->ready) || READ_ONCE(iface->open));
+}
+
+static void dchid_ring_restore_work(struct work_struct *work)
+{
+	struct dockchannel_hid *dchid =
+		container_of(work, struct dockchannel_hid, ring_restore_work);
+	int ret;
+
+	if (READ_ONCE(dchid->stopping))
+		return;
+	ret = dchid_register_ring(dchid);
+	if (ret < 0)
+		dev_err(dchid->dev,
+			"receive ring not registered after restore: %d\n",
+			ret);
 }
 
 /* The start sequence of dchid_open(), run again after a system sleep. */
@@ -2707,6 +2802,7 @@ static void dchid_teardown(struct dockchannel_hid *dchid)
 	if (dchid->dc)
 		dockchannel_await(dchid->dc, NULL, NULL, 0);
 	dchid_scm_stop(dchid);
+	cancel_work_sync(&dchid->ring_restore_work);
 
 	/* Packet work can still queue interface creation; drain it first. */
 	for (i = 0; i < MAX_INTERFACES; i++) {
@@ -2755,6 +2851,7 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	dchid->id_ready = !stm || !fwnode_device_is_available(stm);
 	fwnode_handle_put(stm);
 	mutex_init(&dchid->ring_mutex);
+	INIT_WORK(&dchid->ring_restore_work, dchid_ring_restore_work);
 	/* The M4 Pro (J616s) MTP uses the same 26.6.2 firmware transport as T8132. */
 	dchid->use_ring = of_device_is_compatible(dev->of_node, "apple,t6041-dockchannel-hid");
 	/*
@@ -3089,14 +3186,50 @@ static int dockchannel_hid_resume(struct device *dev)
 	return ret;
 }
 
-/* After a restore from disk, also resynchronise the receive ring. */
+/*
+ * After a restore from disk, resynchronise the receive ring, and across a
+ * cold boot re-register the host receive ring and restart any started
+ * firmware-backed interfaces on the fresh MTP session.
+ */
 static int dockchannel_hid_restore(struct device *dev)
 {
 	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+	bool reregister_ring = false;
+	int i, ret;
 
 	if (dchid->use_rx_ring)
 		WRITE_ONCE(dchid->ring_resync, true);
-	return dockchannel_hid_resume(dev);
+
+	if (pm_hibernate_restored_cold() && !dchid->use_scm_mailbox) {
+		dchid->host_asleep = false;
+		for (i = 0; i < MAX_INTERFACES; i++) {
+			if (dchid->ifaces[i])
+				flush_work(&dchid->ifaces[i]->restart_work);
+		}
+		if (dchid->use_rx_ring && dchid->ring) {
+			mutex_lock(&dchid->ring_mutex);
+			if (READ_ONCE(dchid->ring_registered)) {
+				dchid->ring_error = 0;
+				dchid->ring_restore_pending = true;
+				reregister_ring = true;
+			}
+			mutex_unlock(&dchid->ring_mutex);
+		}
+		for (i = 0; i < MAX_INTERFACES; i++) {
+			struct dchid_iface *iface = dchid->ifaces[i];
+
+			if (!iface || !dchid_needs_restart_after_cold_restore(iface))
+				continue;
+			reinit_completion(&iface->ready);
+			iface->off_for_sleep = true;
+			reregister_ring = false;
+		}
+	}
+
+	ret = dockchannel_hid_resume(dev);
+	if (reregister_ring && dchid->new_iface_wq && !READ_ONCE(dchid->stopping))
+		queue_work(dchid->new_iface_wq, &dchid->ring_restore_work);
+	return ret;
 }
 
 /*
