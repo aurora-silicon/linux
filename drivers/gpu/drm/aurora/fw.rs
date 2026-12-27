@@ -519,6 +519,28 @@ pub(crate) const fn is_sksm_render_qid(qid: u32) -> bool {
                     + 2 * (SKSM_RENDER_GRAPH_SLOTS as u32 - SKSM_LOW_RENDER_PAIRS))
 }
 
+#[inline]
+pub(crate) const fn j813_fragment_token(fs_qid: u32, kick_ts: u64) -> u64 {
+    ((fs_qid as u64) << 40) | (kick_ts & ((1u64 << 40) - 1))
+}
+
+#[inline]
+pub(crate) const fn j813_fragment_qid(token: u64) -> Option<u32> {
+    if token == 0 { None } else { Some((token >> 40) as u32) }
+}
+
+/// Clears `last` if it references a QID in `qid_mask`, returning whether it was cleared.
+#[inline]
+pub(crate) fn j813_clear_last_fragment_mask(last: &mut u64, qid_mask: u128) -> bool {
+    if let Some(qid) = j813_fragment_qid(*last) {
+        if qid < u128::BITS && (qid_mask & (1u128 << qid)) != 0 {
+            *last = 0;
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IdleFlEntry {
     pub(crate) ta_qid: u32,
@@ -5165,6 +5187,7 @@ struct SksmTimeout {
     deferrals: u8,
     excused: u32,
     failed_commands: usize,
+    failed_render_mask: u128,
 }
 
 const SKSM_WATCHDOG_KILL: u64 = 1 << 63;
@@ -11643,6 +11666,25 @@ impl Firmware {
         }
     }
 
+    pub(crate) fn clear_j813_last_fragment(&self) {
+        if self.spec.is_j813_forms() {
+            *self.j813_last_fragment.lock() = 0;
+        }
+    }
+
+    pub(crate) fn clear_j813_last_fragment_mask(&self, qid_mask: u128) {
+        if self.spec.is_j813_forms() && qid_mask != 0 {
+            let mut last = self.j813_last_fragment.lock();
+            let _ = j813_clear_last_fragment_mask(&mut last, qid_mask);
+        }
+    }
+
+    pub(crate) fn clear_j813_last_fragment_qid(&self, fs_qid: u32) {
+        if fs_qid < u128::BITS {
+            self.clear_j813_last_fragment_mask(1u128 << fs_qid);
+        }
+    }
+
     pub(crate) fn cancel_idle_fl_for_fs_qid(&self, fs_qid: u32) {
         if sksm_idle_render_freelist_release(self.spec) {
             self.idle_fl.lock().cancel_fs_qid(fs_qid);
@@ -12517,6 +12559,7 @@ impl Firmware {
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     if !is_classic {
                         self.clear_non_posting_idle_fl_slots();
+                        self.clear_j813_last_fragment();
                     }
                     if let Some(dev) = self.dev() {
                         dev_warn!(
@@ -14106,7 +14149,7 @@ impl Firmware {
                     asid, ev: i as u32, render: w.is_some_and(|w| w.render),
                     kill_ctx: w.and_then(|w| w.kill_ctx.clone()), at_head_ms,
                     allowance_ms: allowance, shared: head.shared, deferrals: head.deferrals,
-                    excused: head.excused, failed_commands: 0,
+                    excused: head.excused, failed_commands: 0, failed_render_mask: 0,
                 })
             }
         };
@@ -14132,6 +14175,9 @@ impl Firmware {
             }
             if sksm.render {
                 self.cancel_idle_fl_for_fs_qid(qid as u32);
+                if qid < u128::BITS as usize {
+                    t.failed_render_mask |= 1u128 << qid;
+                }
             }
             t.failed_commands += o.slot.in_flight();
             o.slot.time_out_all(ETIMEDOUT);
@@ -14166,6 +14212,7 @@ impl Firmware {
     }
 
     fn report_sksm_timeout(&self, t: &SksmTimeout) {
+        self.clear_j813_last_fragment_mask(t.failed_render_mask);
         let dev = self.dev();
         if let Some(dev) = dev {
             dev_warn!(dev,
@@ -14724,6 +14771,7 @@ impl Firmware {
         to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
         self.stage_a_hold_quarantine();
         self.clear_idle_fl_slots();
+        self.clear_j813_last_fragment();
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
         self.killed_sched_pages.lock().pages.clear();
