@@ -110,7 +110,7 @@ struct dwc3_apple {
     bool sleep_deep, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
     bool sleep_role_pending, sleep_stopped, sleep_stay_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
     bool host_only, dt_dis_u3_susphy, dt_dis_u2_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
-    bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only, sleep_hibernate;
+    bool sleep_gadget_off, sleep_syscore, sleep_t6050, sleep_xhci_pending, sleep_hibernate;
     unsigned sleep_guid;
     struct work_struct sleep_tunnel_work, sleep_stop_work;
     struct delayed_work sleep_start_work, hub_check;
@@ -333,6 +333,9 @@ int main(void)
         if (!round) device_role(true);
         assert(!prepare(false, NULL) && suspends == (unsigned)round + 1 &&
                A.sleep_gadget_off && !hw_pullup_on);
+        /* A repeated prepare without host recovery must leave the gadget suspended. */
+        assert(!dwc3_apple_pm_prepare(&dev) && suspends == (unsigned)round + 1 &&
+               A.sleep_gadget_off && !hw_pullup_on);
         finish();
         assert(resumes == (unsigned)round + 1 && !A.sleep_gadget_off &&
                hw_pullup_on && !gadget_exits);
@@ -493,6 +496,7 @@ def main():
         program += function(apple, name)
     program += TESTS
     mutants = {
+        "reject-gadget-reentry": ("READ_ONCE(appledwc->sleep_xhci_pending)", "true"),
         "idle-before-resume": ("\t\tif (!gadget)\n\t\t\tdwc3_apple_sleep_idle(appledwc, finish, kept);",
                                "\t\tdwc3_apple_sleep_idle(appledwc, finish, kept);"),
         "no-role-after-resume": ("\t\t/* A role change requested during the connect. */\n"
