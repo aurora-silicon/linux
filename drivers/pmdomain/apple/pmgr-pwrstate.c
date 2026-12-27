@@ -2518,6 +2518,54 @@ int apple_pmgr_ps_consumer_on(struct device *consumer)
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_consumer_on);
 
 /*
+ * As apple_pmgr_ps_consumer_on(), after a resume from disk through a cold boot:
+ * @consumer's states are off in the image, but the boot loader has powered them
+ * up and its firmware uses them. A state that is on is only noted as such. The
+ * actual level is not looked at: it reads 0 while the block idles under automatic
+ * power management (apple_pmgr_ps_consumer_check()).
+ */
+int apple_pmgr_ps_consumer_adopt(struct device *consumer)
+{
+	struct apple_pmgr_ps *chain[APPLE_PMGR_PS_MAX_CHAIN];
+	int n = apple_pmgr_ps_consumer_chain(consumer, chain), ret;
+
+	if (n < 0)
+		return n;
+	for (int i = n - 1; i >= 0; i--) {
+		struct apple_pmgr_ps *ps = chain[i];
+		unsigned long flags;
+		bool on;
+		u32 reg;
+
+		ret = regmap_read(ps->regmap, ps->offset, &reg);
+		if (ret)
+			return ret;
+		on = FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_ACTIVE &&
+		     !(reg & (APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET | APPLE_PMGR_DEV_DISABLE));
+		dev_info(ps->dev, "PS %s: %#x after a resume from disk, %s\n",
+			 ps->genpd.name, reg, on ? "left on" : "switched on");
+		ret = apple_pmc_interface_pmgr_on(ps->dev);
+		if (ret && ret != -EALREADY && !apple_pmgr_ps_pmc_absent(ps->dev, ret))
+			return ret;
+		if (!on) {
+			ret = apple_pmgr_ps_consumer_switch(ps, true);
+			if (ret && ret != -EALREADY)
+				return ret;
+			continue;
+		}
+		spin_lock_irqsave(&ps->genpd.slock, flags);
+		ret = ps->consumer_failed ? -EIO : 0;
+		if (!ret)
+			ps->consumer_off = false;
+		spin_unlock_irqrestore(&ps->genpd.slock, flags);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_consumer_adopt);
+
+/*
  * Whether @consumer's own state, the first of its chain, is powered off: after
  * a power-off that stopped partway, whether its block went through reset.
  */
