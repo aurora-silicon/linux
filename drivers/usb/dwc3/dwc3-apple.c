@@ -249,7 +249,7 @@ struct dwc3_apple {
 	 */
 	bool sleep_restart;
 	bool sleep_xhci_wakeup;
-	/* T6040: xHCI has started resume but has not confirmed success. */
+	/* xHCI has started resume but has not confirmed success. */
 	bool sleep_xhci_pending;
 	/*
 	 * TEST (J714s): that restart is the T6050 combo PHY's (apple_t6050_phy_usb_sleep()). Kept
@@ -625,6 +625,7 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc, bool phy_down)
 
 /* TEST (J714s): set up again in place by the resume, after the PHY lost it in the sleep. */
 #define DWC3_APPLE_TUNNEL_REINIT	3
+#define DWC3_APPLE_TUNNEL_XHCI_FAILED	4
 
 /* TEST (J714s): the T6050 PHY's call for a host on its router's USB3 tunnel, see apple-atc.h. */
 static int dwc3_apple_tunnel_phy(struct dwc3_apple *appledwc, enum apple_t6050_cio_usb step)
@@ -717,6 +718,7 @@ static int dwc3_apple_tunnel_resume(struct dwc3_apple *appledwc)
 	int ret;
 
 	guard(mutex)(&appledwc->lock);
+	WRITE_ONCE(appledwc->sleep_xhci_pending, true);
 	if (!appledwc->sleep_tunnel_taken) {
 		appledwc->sleep_tunnel_taken = true;
 		appledwc->sleep_tunnel_result =
@@ -2230,8 +2232,18 @@ static void dwc3_apple_tunnel_done(struct dwc3_apple *appledwc)
 	}
 	if (appledwc->sleep_tunnel_result < 0)
 		appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_LOST;
+	/*
+	 * Neither a live PIPE nor a restored core proves that xHCI resumed.
+	 * Keep LOST until the worker can safely touch the core. Otherwise
+	 * record the failure so even a later HOST request needs a restart.
+	 */
+	if (READ_ONCE(appledwc->sleep_xhci_pending)) {
+		WRITE_ONCE(appledwc->sleep_xhci_pending, false);
+		if (appledwc->sleep_tunnel_result != APPLE_T6050_CIO_USB_LOST)
+			appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_XHCI_FAILED;
+	}
 	/* TEST (sv6t11) */
-	dev_info(appledwc->dev, "TEST sv6t11: USB host kept through the router's sleep, after the sleep: result %d (0 kept, 1 parked, 2 lost and not set up again, 3 set up again in place), the port controller's role meanwhile %d: %s\n",
+	dev_info(appledwc->dev, "TEST sv6t11: USB host kept through the router's sleep, after the sleep: result %d (0 kept, 1 parked, 2 lost and not set up again, 3 set up again in place, 4 xHCI resume failed), the port controller's role meanwhile %d: %s\n",
 		 appledwc->sleep_tunnel_result, appledwc->sleep_tunnel_role,
 		 dwc3_apple_tunnel_host_live(appledwc) ? "goes on" : "work queued");
 	if (dwc3_apple_tunnel_host_live(appledwc))
