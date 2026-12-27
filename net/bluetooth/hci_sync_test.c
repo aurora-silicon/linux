@@ -4,11 +4,19 @@
  * net/bluetooth/hci_sync.c.
  */
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/kthread.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 
 struct hci_sync_kunit_priv {
 	int open_ret;
 	unsigned int open_calls;
 	unsigned int close_calls;
+	struct sk_buff *send_rsp;
+	struct completion *send_entered;
+	bool complete_on_send;
 };
 
 static int hci_sync_kunit_open(struct hci_dev *hdev)
@@ -29,6 +37,13 @@ static int hci_sync_kunit_close(struct hci_dev *hdev)
 
 static int hci_sync_kunit_send(struct hci_dev *hdev, struct sk_buff *skb)
 {
+	struct hci_sync_kunit_priv *priv = hci_get_drvdata(hdev);
+	u16 opcode = hci_skb_opcode(skb);
+
+	if (priv->send_entered)
+		complete(priv->send_entered);
+	if (priv->complete_on_send)
+		hci_cmd_sync_complete(hdev, 0, opcode, priv->send_rsp);
 	kfree_skb(skb);
 	return 0;
 }
@@ -37,6 +52,13 @@ static void hci_sync_kunit_cleanup_dev(void *data)
 {
 	struct hci_dev *hdev = data;
 
+	hci_dev_set_flag(hdev, HCI_CMD_DRAIN_WORKQUEUE);
+	skb_queue_purge(&hdev->cmd_q);
+	cancel_work_sync(&hdev->cmd_work);
+	cancel_delayed_work_sync(&hdev->cmd_timer);
+	cancel_delayed_work_sync(&hdev->ncmd_timer);
+	cancel_work_sync(&hdev->cmd_work);
+	cancel_work_sync(&hdev->cmd_sync_cancel_work);
 	if (hdev->workqueue) {
 		destroy_workqueue(hdev->workqueue);
 		hdev->workqueue = NULL;
@@ -45,6 +67,12 @@ static void hci_sync_kunit_cleanup_dev(void *data)
 		destroy_workqueue(hdev->req_workqueue);
 		hdev->req_workqueue = NULL;
 	}
+	kfree_skb(hdev->sent_cmd);
+	hdev->sent_cmd = NULL;
+	kfree_skb(hdev->req_skb);
+	hdev->req_skb = NULL;
+	kfree_skb(hdev->req_rsp);
+	hdev->req_rsp = NULL;
 	hci_free_dev(hdev);
 }
 
@@ -190,10 +218,334 @@ static void hci_suspend_then_close_sync_clears_state_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hdev->suspend_state, BT_RUNNING);
 }
 
+struct hci_sync_kunit_complete_work {
+	struct work_struct work;
+	struct hci_dev *hdev;
+	struct sk_buff *rsp;
+	struct completion started;
+	struct completion done;
+};
+
+static void hci_sync_kunit_complete_fn(struct work_struct *work)
+{
+	struct hci_sync_kunit_complete_work *w =
+		container_of(work, struct hci_sync_kunit_complete_work, work);
+
+	complete(&w->started);
+	hci_cmd_sync_complete(w->hdev, 0, HCI_OP_NOP, w->rsp);
+	complete(&w->done);
+}
+
+/*
+ * hci_cmd_sync_complete() must publish req_result, req_rsp, and HCI_REQ_DONE
+ * together under req_wait_q.lock before blocking on hdev->lock, so waiters
+ * never observe HCI_REQ_DONE with a NULL req_rsp and __hci_cmd_sync_status_sk()
+ * returns the response payload's non-zero status instead of converting
+ * -ENODATA into false success.
+ */
+static void hci_cmd_sync_rsp_visible_before_done_test(struct kunit *test)
+{
+	struct hci_sync_kunit_complete_work *cw;
+	struct hci_sync_kunit_priv *priv;
+	struct hci_dev *hdev;
+	struct sk_buff *cmd_skb, *rsp_skb, *rsp_while_locked = NULL;
+	struct sk_buff *req_skb_while_locked = NULL;
+	unsigned long started_rem, done_rem, flags;
+	u32 status_while_locked = 0;
+	int status, tries;
+
+	/* Allocate cw before hdev so LIFO teardown destroys req_workqueue first. */
+	cw = kunit_kzalloc(test, sizeof(*cw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cw);
+	hdev = hci_sync_kunit_alloc_dev(test, &priv);
+
+	cmd_skb = bt_skb_alloc(4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cmd_skb);
+	rsp_skb = bt_skb_alloc(4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rsp_skb);
+	*(u8 *)skb_put(rsp_skb, 1) = 0x12;
+
+	hdev->req_skb = cmd_skb;
+	WRITE_ONCE(hdev->req_status, HCI_REQ_PEND);
+
+	cw->hdev = hdev;
+	cw->rsp = rsp_skb;
+	init_completion(&cw->started);
+	init_completion(&cw->done);
+	INIT_WORK(&cw->work, hci_sync_kunit_complete_fn);
+
+	/*
+	 * Hold hdev->lock so hci_cmd_sync_complete() blocks after publishing
+	 * HCI_REQ_DONE + req_rsp and before freeing hdev->req_skb.
+	 */
+	hci_dev_lock(hdev);
+	queue_work(hdev->req_workqueue, &cw->work);
+	started_rem = wait_for_completion_timeout(&cw->started, 2 * HZ);
+	if (started_rem) {
+		for (tries = 0; tries < 200; tries++) {
+			spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+			status_while_locked = hdev->req_status;
+			rsp_while_locked = hdev->req_rsp;
+			spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+			if (status_while_locked == HCI_REQ_DONE)
+				break;
+			usleep_range(1000, 2000);
+		}
+		req_skb_while_locked = hdev->req_skb;
+	}
+	hci_dev_unlock(hdev);
+
+	done_rem = wait_for_completion_timeout(&cw->done, 2 * HZ);
+	flush_work(&cw->work);
+
+	KUNIT_ASSERT_NE(test, started_rem, 0UL);
+	KUNIT_ASSERT_NE(test, done_rem, 0UL);
+	KUNIT_EXPECT_EQ(test, status_while_locked, (u32)HCI_REQ_DONE);
+	KUNIT_EXPECT_PTR_EQ(test, rsp_while_locked, rsp_skb);
+	KUNIT_EXPECT_PTR_EQ(test, req_skb_while_locked, cmd_skb);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_DONE);
+	KUNIT_EXPECT_PTR_EQ(test, hdev->req_rsp, rsp_skb);
+	KUNIT_EXPECT_NULL(test, hdev->req_skb);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rsp_skb->users), 2U);
+
+	/* Stale req_rsp left on hdev is drained cleanly on next __hci_cmd_sync_sk(). */
+	WRITE_ONCE(hdev->req_status, 0);
+
+	/* End-to-end __hci_cmd_sync_status_sk() must return rsp status 0x12. */
+	hci_sync_kunit_mark_up(hdev);
+	atomic_set(&hdev->cmd_cnt, 1);
+	priv->send_rsp = rsp_skb;
+	priv->complete_on_send = true;
+	hci_req_sync_lock(hdev);
+	status = __hci_cmd_sync_status_sk(hdev, 0x0c03, 0, NULL, 0, HZ, NULL);
+	hci_req_sync_unlock(hdev);
+	flush_workqueue(hdev->workqueue);
+
+	KUNIT_EXPECT_EQ(test, status, 0x12);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), 0U);
+	KUNIT_EXPECT_NULL(test, hdev->req_rsp);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rsp_skb->users), 1U);
+	kfree_skb(rsp_skb);
+}
+
+/*
+ * If command A's hci_cmd_sync_complete() blocks waiting for hdev->lock while
+ * command A finishes early and command B starts, command A's completion must
+ * not deliver command A's response to command B once hdev->lock is released.
+ */
+static void hci_cmd_sync_no_cross_delivery_on_lock_contention_test(struct kunit *test)
+{
+	struct hci_sync_kunit_complete_work *cw;
+	struct hci_sync_kunit_priv *priv;
+	struct hci_dev *hdev;
+	struct sk_buff *cmd_a_skb, *rsp_a, *rsp_b;
+	struct sk_buff *a_rsp = NULL, *b_rsp_after_a = NULL;
+	unsigned long started_rem, done_rem, flags;
+	u32 b_status_after_a = 0;
+	int tries;
+
+	cw = kunit_kzalloc(test, sizeof(*cw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cw);
+	hdev = hci_sync_kunit_alloc_dev(test, &priv);
+
+	cmd_a_skb = bt_skb_alloc(4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cmd_a_skb);
+	rsp_a = bt_skb_alloc(4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rsp_a);
+	*(u8 *)skb_put(rsp_a, 1) = 0xaa;
+	rsp_b = bt_skb_alloc(4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rsp_b);
+	*(u8 *)skb_put(rsp_b, 1) = 0xbb;
+
+	hdev->req_skb = cmd_a_skb;
+	WRITE_ONCE(hdev->req_status, HCI_REQ_PEND);
+
+	cw->hdev = hdev;
+	cw->rsp = rsp_a;
+	init_completion(&cw->started);
+	init_completion(&cw->done);
+	INIT_WORK(&cw->work, hci_sync_kunit_complete_fn);
+
+	hci_dev_lock(hdev);
+	queue_work(hdev->req_workqueue, &cw->work);
+	started_rem = wait_for_completion_timeout(&cw->started, 2 * HZ);
+	if (started_rem) {
+		for (tries = 0; tries < 200; tries++) {
+			if (READ_ONCE(hdev->req_status) != HCI_REQ_PEND)
+				break;
+			usleep_range(1000, 2000);
+		}
+		/*
+		 * Simulate command A ending early (signal/timeout/cancel) and
+		 * command B arming HCI_REQ_PEND while A's completion is still
+		 * waiting for hdev->lock.
+		 */
+		spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+		a_rsp = hdev->req_rsp;
+		hdev->req_rsp = NULL;
+		hdev->req_result = 0;
+		WRITE_ONCE(hdev->req_status, HCI_REQ_PEND);
+		spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+		kfree_skb(a_rsp);
+	}
+	hci_dev_unlock(hdev);
+
+	done_rem = wait_for_completion_timeout(&cw->done, 2 * HZ);
+	flush_work(&cw->work);
+
+	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+	b_status_after_a = hdev->req_status;
+	b_rsp_after_a = hdev->req_rsp;
+	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+
+	KUNIT_ASSERT_NE(test, started_rem, 0UL);
+	KUNIT_ASSERT_NE(test, done_rem, 0UL);
+	KUNIT_EXPECT_PTR_EQ(test, a_rsp, rsp_a);
+	KUNIT_EXPECT_EQ(test, b_status_after_a, (u32)HCI_REQ_PEND);
+	KUNIT_EXPECT_NULL(test, b_rsp_after_a);
+	KUNIT_EXPECT_NULL(test, hdev->req_skb);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rsp_a->users), 1U);
+
+	/* Command B must still receive its own response cleanly. */
+	hci_cmd_sync_complete(hdev, 0, HCI_OP_NOP, rsp_b);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_DONE);
+	KUNIT_EXPECT_PTR_EQ(test, hdev->req_rsp, rsp_b);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rsp_a->users), 1U);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rsp_b->users), 2U);
+
+	kfree_skb(hdev->req_rsp);
+	hdev->req_rsp = NULL;
+	kfree_skb(rsp_a);
+	kfree_skb(rsp_b);
+}
+
+struct hci_sync_kunit_eintr_ctx {
+	struct hci_dev *hdev;
+	struct sk_buff *res;
+	struct completion entered_wait;
+	struct completion done;
+};
+
+static int hci_sync_kunit_eintr_thread(void *data)
+{
+	struct hci_sync_kunit_eintr_ctx *ctx = data;
+
+	allow_signal(SIGKILL);
+	hci_req_sync_lock(ctx->hdev);
+	ctx->res = __hci_cmd_sync_sk(ctx->hdev, 0x0c03, 0, NULL, 0, 5 * HZ, NULL);
+	hci_req_sync_unlock(ctx->hdev);
+	complete(&ctx->done);
+	return 0;
+}
+
+/*
+ * Signal interruption (-ERESTARTSYS) in __hci_cmd_sync_sk() must clear
+ * req_status and req_rsp so a late completion is ignored without leaking
+ * req_rsp, and any raced req_rsp is freed before returning -EINTR.
+ */
+static void hci_cmd_sync_eintr_cleanup_test(struct kunit *test)
+{
+	struct hci_sync_kunit_eintr_ctx *ctx;
+	struct hci_sync_kunit_priv *priv;
+	struct hci_dev *hdev;
+	struct task_struct *task;
+	struct sk_buff *late_rsp;
+	unsigned long entered_rem, done_rem = 0;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hdev = hci_sync_kunit_alloc_dev(test, &priv);
+	ctx->hdev = hdev;
+
+	hci_sync_kunit_mark_up(hdev);
+	atomic_set(&hdev->cmd_cnt, 1);
+	init_completion(&ctx->entered_wait);
+	init_completion(&ctx->done);
+	priv->send_entered = &ctx->entered_wait;
+	priv->complete_on_send = false;
+
+	task = kthread_create(hci_sync_kunit_eintr_thread, ctx,
+			      "bt-eintr-kunit");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	get_task_struct(task);
+	wake_up_process(task);
+
+	entered_rem = wait_for_completion_timeout(&ctx->entered_wait, 2 * HZ);
+	if (entered_rem) {
+		msleep(20);
+		send_sig(SIGKILL, task, 1);
+		done_rem = wait_for_completion_timeout(&ctx->done, 2 * HZ);
+	}
+	if (!done_rem) {
+		send_sig(SIGKILL, task, 1);
+		hci_cmd_sync_cancel_sync(hdev, -ECANCELED);
+		wait_for_completion_timeout(&ctx->done, 5 * HZ);
+	}
+
+	put_task_struct(task);
+	flush_workqueue(hdev->workqueue);
+
+	KUNIT_ASSERT_NE(test, entered_rem, 0UL);
+	KUNIT_ASSERT_NE(test, done_rem, 0UL);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(ctx->res), -EINTR);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), 0U);
+	KUNIT_EXPECT_NULL(test, hdev->req_rsp);
+
+	/* Late completion after -EINTR must not populate req_rsp or leak skb. */
+	late_rsp = bt_skb_alloc(4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, late_rsp);
+	hci_cmd_sync_complete(hdev, 0, 0x0c03, late_rsp);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), 0U);
+	KUNIT_EXPECT_NULL(test, hdev->req_rsp);
+	KUNIT_EXPECT_EQ(test, refcount_read(&late_rsp->users), 1U);
+	kfree_skb(late_rsp);
+}
+
+/*
+ * hci_cmd_sync_cancel() and hci_cmd_sync_cancel_sync() must normalize negative
+ * errors under req_wait_q.lock and block a subsequent hci_cmd_sync_complete()
+ * from overwriting req_result or leaking req_rsp.
+ */
+static void hci_cmd_sync_cancel_serialization_test(struct kunit *test)
+{
+	struct hci_sync_kunit_priv *priv;
+	struct hci_dev *hdev = hci_sync_kunit_alloc_dev(test, &priv);
+	struct sk_buff *rsp_skb;
+
+	rsp_skb = bt_skb_alloc(4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rsp_skb);
+
+	WRITE_ONCE(hdev->req_status, HCI_REQ_PEND);
+	hci_cmd_sync_cancel_sync(hdev, -ENODEV);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_CANCELED);
+	KUNIT_EXPECT_EQ(test, hdev->req_result, (u32)ENODEV);
+
+	hci_cmd_sync_complete(hdev, 0, HCI_OP_NOP, rsp_skb);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_CANCELED);
+	KUNIT_EXPECT_EQ(test, hdev->req_result, (u32)ENODEV);
+	KUNIT_EXPECT_NULL(test, hdev->req_rsp);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rsp_skb->users), 1U);
+
+	WRITE_ONCE(hdev->req_status, HCI_REQ_PEND);
+	hci_cmd_sync_cancel(hdev, -ECANCELED);
+	flush_work(&hdev->cmd_sync_cancel_work);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_CANCELED);
+	KUNIT_EXPECT_EQ(test, hdev->req_result, (u32)ECANCELED);
+
+	hci_cmd_sync_complete(hdev, 0, HCI_OP_NOP, rsp_skb);
+	KUNIT_EXPECT_NULL(test, hdev->req_rsp);
+	KUNIT_EXPECT_EQ(test, refcount_read(&rsp_skb->users), 1U);
+	kfree_skb(rsp_skb);
+}
+
 static struct kunit_case hci_sync_test_cases[] = {
 	KUNIT_CASE(hci_dev_close_sync_clears_suspend_state_test),
 	KUNIT_CASE(hci_reset_dev_sync_open_failure_clears_suspend_state_test),
 	KUNIT_CASE(hci_suspend_then_close_sync_clears_state_test),
+	KUNIT_CASE(hci_cmd_sync_rsp_visible_before_done_test),
+	KUNIT_CASE(hci_cmd_sync_no_cross_delivery_on_lock_contention_test),
+	KUNIT_CASE(hci_cmd_sync_eintr_cleanup_test),
+	KUNIT_CASE(hci_cmd_sync_cancel_serialization_test),
 	{}
 };
 
