@@ -13768,7 +13768,7 @@ mod tests {
         let timeout = 10;
         checks!(!v27_2_rt::tier3_recheck_due(true, g.render_outstanding(), since, now, timeout));
         assert_eq!(watchdog_action([None, since].into_iter(), now, timeout),
-                   WatchdogAction::Service);
+                   WatchdogAction::Service(timeout));
         // Service may see the stamp before the fragment cursor. Only the second
         // sample authorizes completion, even if neither generates an interrupt.
         eqs!(g.completed_render(2, 1, 1) => (0, true));

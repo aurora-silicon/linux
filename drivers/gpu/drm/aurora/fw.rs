@@ -13494,10 +13494,10 @@ impl Firmware {
         let compute = (0..crate::v27_2_rt::COMP_QUEUES)
             .map(|qi| rt.comp_slot(qi).progress_since());
         let progress = Iterator::chain(compute, [rt.render_slot().progress_since()]);
-        let ms = match watchdog_action(progress, now, timeout_ns) {
+        let delay_ns = match watchdog_action(progress, now, timeout_ns) {
             WatchdogAction::Idle => return,
-            WatchdogAction::Arm(ns) => u32::try_from(ns.div_ceil(1_000_000)).unwrap_or(u32::MAX),
-            WatchdogAction::Service => {
+            WatchdogAction::Arm(ns) => ns,
+            WatchdogAction::Service(ns) => {
                 if let Some(dev) = self.dev() {
                     rt.log_stall_diagnostics(dev, timeout_ms);
                 }
@@ -13510,10 +13510,20 @@ impl Firmware {
                     }
                 }
                 queue_work(&self.tier3_event_work);
-                timeout_ms
+                ns
             }
         };
-        shim::delayed_work_arm(load_ptr(&self.progress_watchdog), ms);
+        let work = load_ptr(&self.progress_watchdog);
+        if delay_ns < timeout_ns {
+            // Diagnostics and the reminder may have used part of the interval.
+            // A concurrent submit can already have queued a full timeout.
+            let spent = crate::fence::now_ns().saturating_sub(now);
+            let left = delay_ns.saturating_sub(spent).max(1);
+            let ms = u32::try_from(left.div_ceil(1_000_000)).unwrap_or(timeout_ms);
+            shim::delayed_work_mod(work, ms);
+        } else {
+            shim::delayed_work_arm(work, timeout_ms);
+        }
     }
 
     fn check_progress(&self) {
