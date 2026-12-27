@@ -332,6 +332,12 @@ static bool dwc3_apple_t6050_phy_can_sleep(struct dwc3_apple *a)
 { (void)a; return native_supported; }
 static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step)
 {
+    if (step == APPLE_T6050_USB_SLEEP_ENTER) {
+        /* The dummy PIPE check can fail after RESET_N was asserted. */
+        assert(a == &A && a->sleep_t6050);
+        hw.core_reset = true;
+        return -EIO;
+    }
     if (step == APPLE_T6050_USB_SLEEP_RESULT) {
         int ret = native_result;
         native_result = 0; /* The PHY releases reset only once. */
@@ -681,7 +687,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..34");
+    puts("TAP version 13\n1..35");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1500,6 +1506,13 @@ int main(void)
         }
     }
     result(34, "fixed USB2 hub recovery leaves an open SuperSpeed disk alone");
+    plug_hub(true);
+    A.hw = &ss;
+    A.usb2_phy = &native;
+    A.sleep_deep = A.sleep_in_place = A.sleep_restart = A.sleep_t6050 = true;
+    if (dwc3_apple_suspend(&glue_dev) != -EIO || !hw.core_reset || lost)
+        failed = true;
+    result(35, "a failed T6050 sleep can leave the host in reset");
     return any_failed;
 }
 '''
@@ -1625,6 +1638,9 @@ def main():
                              "appledwc->sleep_tunnel_role = USB_ROLE_HOST;", "not ok 22 "),
         "post-freeze-unchecked": ("if (READ_ONCE(appledwc->sleep_tunnel)) {\n\t\tbool busy;",
                                   "if (false) {\n\t\tbool busy;", "not ok 23 "),
+        "touch-reset-core": ('dev_err(dev, "PHY did not take the host through the sleep:',
+                             'dwc3_enable_susphy(dwc, true); dev_err(dev, "PHY did not take the host through the sleep:',
+                             "!hw.core_reset"),
         "reenter-failed-host": ("if (READ_ONCE(appledwc->sleep_phase) == DWC3_APPLE_SLEEP_PREPARED &&",
                                 "if (false &&", "not ok 28 "),
         "native-exempts-tunnel": ("if (READ_ONCE(appledwc->sleep_tunnel)) {\n\t\tbool busy;",
