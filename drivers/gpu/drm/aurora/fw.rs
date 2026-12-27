@@ -134,24 +134,29 @@ use self::pm::{
 };
 pub(crate) use self::recovery::{
     sksm_recovery_phase_off, restart_blamed_qid, HeadWatch, sksm_allowance_ms, ProgressWatch,
-    SksmWatch,
+    SksmWatch, SksmWedgeTracker,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::recovery::{
     fault_va_in_g17p_wide_pool, G17P_RECOVERY_VALID, G17P_RECOVERY_CANCELLED, G17pRecoveryRecord,
     decode_g17p_recovery_record, apply_g17p_recovery_records, M5Blame, m5_restart_blame,
     sksm_head_watch, Renewal, sksm_head_shares, sksm_renewal, Progress, progress_verdict,
-    g17p_progress_verdict,
+    g17p_progress_verdict, SKSM_WEDGE_MIN_ASIDS, SKSM_WEDGE_MIN_TIMEOUTS, SKSM_WEDGE_MIN_SPAN_NS,
+    SKSM_WEDGE_MAX_GAP_NS, SksmWedgeAction,
 };
 use self::recovery::{CLASSIC_RECOVERY_PHASE_OFF, SKSM_LIVENESS_NS};
 pub(crate) use self::sksm::{
     VACATED_POOL_HISTORY, VacatedPoolKind, VacatedPoolRecord, VacatedPoolHistory,
     SKSM_RENDER_GRAPH_SLOTS, SKSM_QUEUE_LIMIT, sksm_render_pair_qids, sksm_render_pair_of,
-    sksm_idle_render_freelist_release, is_sksm_render_qid, IdleFlEntry, IdleFlSlot, IdleFlTable,
-    SKSM_GRAPH_IDLE_SHRINK, TvbGrowReq, TvbGrowQueue,
+    sksm_idle_render_freelist_release, is_sksm_render_qid, j813_fragment_token, IdleFlEntry,
+    IdleFlSlot, IdleFlTable, idle_fl_entry_retired, SKSM_GRAPH_IDLE_SHRINK, TvbGrowReq,
+    TvbGrowQueue,
 };
 #[cfg(CONFIG_KUNIT = "y")]
-pub(crate) use self::sksm::{IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now};
+pub(crate) use self::sksm::{
+    IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, j813_fragment_qid,
+    j813_clear_last_fragment_mask,
+};
 use self::sksm::{
     M5_GATING_IDLE_MS, HeldKill, ChannelAck, ChannelAckEntry, ChannelAcks, SksmRenderGraphPool,
     KilledCookies,
@@ -749,6 +754,9 @@ pub(crate) struct Firmware {
     /// Taken before `sksm_tx`.
     #[pin]
     pub(crate) j813_last_fragment: Mutex<u64>,
+    sksm_last_retire_ns: AtomicU64,
+    #[pin]
+    sksm_wedge: Mutex<SksmWedgeTracker>,
     #[pin]
     qids: SpinLockIrq<QidPool>,
     qid_ts: KBox<[AtomicU64; MAX_QIDS as usize]>,
