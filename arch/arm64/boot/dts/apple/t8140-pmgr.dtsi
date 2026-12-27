@@ -80,6 +80,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "venc1_sys";
+		power-domains = <&ps_afisocni0>;
 		status = "disabled";
 	};
 
