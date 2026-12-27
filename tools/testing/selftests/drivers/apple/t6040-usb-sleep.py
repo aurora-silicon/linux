@@ -169,6 +169,7 @@ struct dwc3_apple {
     enum dwc3_apple_state state, sleep_state, sleep_role;
     int lock;
     bool fixed_hub, shutting_down, sleep_dead, sleep_stay_stopped, sleep_hibernate, sleep_deep;
+    bool sleep_xhci_pending;
     bool sleep_in_place, sleep_restart, sleep_t6050, sleep_t6050_post_resume, sleep_reinit;
     bool sleep_stopped, sleep_wakeup, sleep_xhci_wakeup, sleep_role_pending, ss_retry, ss_diag_only;
     bool dt_dis_u2_susphy, dt_dis_u3_susphy;
@@ -232,6 +233,9 @@ static void device_set_out_band_wakeup(struct device *d) { (void)d; }
 static u32 dwc3_readl(struct dwc3 *d, int reg) { (void)d; (void)reg; assert(!hw.core_reset); return hw.guid; }
 static void dwc3_writel(struct dwc3 *d, int reg, u32 v) { (void)d; (void)reg; assert(!hw.core_reset); hw.guid = v; }
 static void dwc3_enable_susphy(struct dwc3 *d, bool on) { (void)d; (void)on; assert(!hw.core_reset); }
+/* No T6050 PHY routing is expected on the T6040 post-resume path. */
+#define phy_set_mode(p, mode) (assert(0), -EIO)
+#define phy_reset(p) (assert(0), -EIO)
 static bool dwc3_apple_xhci_suspended(struct dwc3_apple *a) { (void)a; return true; }
 /* Exercise the post-freezer prepare callback after a completed host worker. */
 enum { DWC3_APPLE_SLEEP_PREPARING, DWC3_APPLE_SLEEP_PREPARED, DWC3_APPLE_SLEEP_IDLE };
@@ -527,6 +531,8 @@ static enum outcome mac_sleep(bool display_first)
     if (A.sleep_in_place) {
         int resume = dwc3_apple_restart_resume(&A);
 
+        if (resume >= 0)
+            assert(!dwc3_apple_post_host_resume(&A.dwc));
         /* After an error xHCI isn't resumed, and its devices are gone. */
         if (resume < 0)
             lost++;
@@ -627,7 +633,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..27");
+    puts("TAP version 13\n1..28");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -949,6 +955,8 @@ int main(void)
                 printf("# pass %d wake %d: restart %d, expected %d\n", pass, i, resume, !refused);
                 failed = true;
             }
+            if (resume >= 0)
+                assert(!dwc3_apple_post_host_resume(&A.dwc));
             if (resume > 0)
                 usb_reset_resume();
         }
@@ -972,6 +980,7 @@ int main(void)
         assert(!t6040_usb2_suspend(&phy_dev));
         assert(!t6040_usb2_resume(&phy_dev));
         assert(dwc3_apple_restart_resume(&A) == 1);
+        assert(!dwc3_apple_post_host_resume(&A.dwc));
         usb_reset_resume();
         if (fault == 0) {
             /* Re-entry aborted before glue suspend, but the marker was lost. */
@@ -1203,6 +1212,43 @@ int main(void)
             failed = true;
     }
     result(27, "a role accepted before tunnel keep waits for lost-core recovery");
+    /* xhci_plat_resume_common skips post-resume if xhci_resume fails. */
+    router_present = false;
+    for (int pass = 0; pass < 3; pass++) {
+        bool kept = false;
+
+        plug_hub(true);
+        A.sleep_deep = true;
+        assert(!dwc3_apple_sleep_prepare_work(&A));
+        if (pass) {
+            assert(!dwc3_apple_suspend(&glue_dev));
+            assert(!t6040_usb2_suspend(&phy_dev));
+            assert(!t6040_usb2_resume(&phy_dev));
+            assert(dwc3_apple_restart_resume(&A) == 1);
+            assert(!dwc3_apple_post_host_resume(&A.dwc));
+            usb_reset_resume();
+        }
+        /* Pass 2 aborts a dark re-entry after xHCI but before glue suspend. */
+        if (pass != 2) {
+            assert(!dwc3_apple_suspend(&glue_dev));
+            assert(!t6040_usb2_suspend(&phy_dev));
+            assert(!t6040_usb2_resume(&phy_dev));
+        }
+        if (dwc3_apple_restart_resume(&A) != (pass != 2))
+            failed = true;
+        if (hw.guid != DWC3_APPLE_SLEEP_GUID)
+            failed = true;
+        scoped_guard(mutex, &A.lock) {
+            assert(!dwc3_apple_sleep_kept(&A, &kept));
+            dwc3_apple_sleep_finish(&A, kept);
+        }
+        if (kept || lost != 1 || resets != !!pass || !A.dwc.xhci ||
+            A.sleep_xhci_pending || T.sleep_armed || T.sleep_no_keep) {
+            printf("# xHCI failure %d: kept %d, teardowns %u\n", pass, kept, lost);
+            failed = true;
+        }
+    }
+    result(28, "a valid core marker cannot mask a failed xHCI resume");
     return any_failed;
 }
 '''
@@ -1270,7 +1316,8 @@ def main():
         "dwc3_apple_tunnel_work",
         "dwc3_apple_t6050_can_keep", "dwc3_apple_t6050_prepare",
         "dwc3_apple_host_has_devices", "dwc3_apple_disk_in_use",
-        "dwc3_apple_restart_result", "dwc3_apple_restart_resume", "dwc3_apple_sleep_stop",
+        "dwc3_apple_restart_result", "dwc3_apple_restart_resume",
+        "dwc3_apple_post_host_resume", "dwc3_apple_sleep_stop",
         "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
         "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
         "dwc3_apple_sleep_prepare_work", "dwc3_apple_pm_prepare", "dwc3_apple_suspend",
@@ -1336,11 +1383,12 @@ def main():
                                 "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
                                 "not ok 1 "),
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
-        "stale-reinit": ("dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
+        "ignore-xhci": (" && !READ_ONCE(appledwc->sleep_xhci_pending)", "", "not ok 28 "),
+        "stale-reinit": ("\t\t\t\tdwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
                          "dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID); "
                          "appledwc->sleep_reinit = true;", "not ok 20 "),
         "stale-reset": ("tphy->sleep_ret = 0;\n\ttried =", "tried =", "not ok 19 "),
-        "no-dark-marker": ("dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
+        "no-dark-marker": ("\t\t\t\tdwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
                            "(void)0;", "not ok 19 "),
         "skip-reset": ("usb_reset_resume();\n        else", "(void)0;\n        else", "not ok 18 "),
         "ignore-usb2-config": ("memcmp(buf, udev->rawdescriptors[index], old_length)",
