@@ -123,6 +123,8 @@ struct dcp_typec_follow_slot {
 /* Shared fabric state (dcp-fabric.c) */
 extern struct mutex dcp_typec_fabric_lock;
 extern struct list_head dcp_typec_ports;
+bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *port);
+void dcp_typec_note_awaited(void);
 
 /* Shared PM / hybrid state (dcp-fabric-pm.c, dcp-fabric-hdmi.c) */
 extern bool dcp_fabric_sleeping;

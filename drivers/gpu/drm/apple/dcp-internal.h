@@ -1950,6 +1950,13 @@ struct apple_dcp {
 	bool fixed_phy_managed_by_typec;
 	bool typec_cable_connected;
 	/*
+	 * A direct DP-alt display that waits for the DRM device to register takes
+	 * this pipeline once it has (dcp_typec_note_awaited()): until then the
+	 * pipeline is nobody's peer (dcp_peer_reject_26_6()).  Written under the
+	 * Type-C fabric lock, read without it.
+	 */
+	bool typec_awaited;
+	/*
 	 * hpd_mutex for writes: the firmware refused the release of a display
 	 * unplugged; see dcp_fabric_unplug_pending().
 	 */
