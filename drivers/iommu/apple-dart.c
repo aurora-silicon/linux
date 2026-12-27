@@ -515,6 +515,7 @@ struct apple_dart {
 	/* Resume restored the translations, but the last steps of its reset failed. */
 	bool reset_incomplete;
 	struct apple_tunable *tunables;
+	bool tunables_power_warned;
 	/* The bootloader sets these; written back where a power-off lost them. */
 	struct apple_tunable *resume_tunables;
 	u16 version;
@@ -2612,16 +2613,38 @@ static void apple_dart_t8110_enable_errors(struct apple_dart *dart)
 	apple_dart_writel(dart, 0, DART_T8110_DIAG_LOCK);
 }
 
+static int apple_dart_own_tunables_power_verify(struct apple_dart *dart)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_own_tunables_power_verify, dart);
+	if (!dart->dev)
+		return -EINVAL;
+	return apple_pmgr_ps_verify_state(dart->dev, true);
+}
+
 /*
  * Apply the DART's own tunables. Client partition registers exist only where
- * PARAMS1 says so; a write to one that does not exist is skipped.
+ * PARAMS1 says so; a write to one that does not exist is skipped. Confirm
+ * that a Linux-managed PMGR power domain is physically active first so an
+ * unpowered DART never takes an asynchronous SError on its first access.
  */
 static void apple_dart_apply_own_tunables(struct apple_dart *dart)
 {
 	size_t i;
+	int ret;
 
 	if (!dart->tunables)
 		return;
+
+	ret = apple_dart_own_tunables_power_verify(dart);
+	if (ret && ret != -EINVAL && ret != -EOPNOTSUPP && ret != -EPERM) {
+		if (!dart->tunables_power_warned) {
+			dart->tunables_power_warned = true;
+			dev_warn(dart->dev,
+				 "skipping own tunables: power domain is not active (%d)\n",
+				 ret);
+		}
+		return;
+	}
 
 	for (i = 0; i < dart->tunables->sz; ++i) {
 		u32 offset = dart->tunables->values[i].offset;
