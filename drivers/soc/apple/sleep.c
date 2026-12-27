@@ -434,6 +434,7 @@ static struct {
 
 #define SYS_APL_IPI_SR_EL1	sys_reg(3, 5, 15, 1, 1)
 #define IPI_SR_PENDING		BIT(0)
+#define SYS_APL_PMCR0_EL1	sys_reg(3, 1, 15, 0, 0)
 #define SYS_APL_SIQ_CFG_EL1	sys_reg(3, 4, 15, 10, 4)
 
 #define SLEEP_DISPLAYS_MAX	5
@@ -3344,6 +3345,30 @@ static int apple_sleep_validate_cpu_topology(struct apple_sleep *s)
 static void t8140_deep_wfi_arm(void)
 {
 	sysreg_clear_set_s(SYS_APL_DEEP_SLEEP, 0, DEEP_SLEEP_ENABLE);
+}
+
+/*
+ * T8132: quiet the core's own FIQ sources before arming deep WFI, matching
+ * XNU's core-offline path and T8142's masking without M5-only C1_6/ED/EL1 WFI
+ * steps. With VHE, sleep_deep_wfi_arm() masks only the EL2 timers
+ * (cntp/cntv_ctl_el0); mask the EL1 pair (_EL02), stop the core PMU
+ * (PMCR0 := 0), and clear any pending fast IPI before entering WFI.
+ *
+ * This runs only from __noreturn sleep_deep_wfi() / sleep_boot_wfi(), after
+ * which cores return through hardware reset; apple_sleep_return(),
+ * aic_syscore_resume(), and cpu_pm_exit() (arch_timer + arm_pmu) restore
+ * timer, PMU, and IPI state on wake.
+ */
+static void t8132_deep_wfi_arm(void)
+{
+	if (is_kernel_in_hyp_mode()) {
+		write_sysreg_s(ARCH_TIMER_CTRL_IT_MASK, SYS_CNTP_CTL_EL02);
+		write_sysreg_s(ARCH_TIMER_CTRL_IT_MASK, SYS_CNTV_CTL_EL02);
+	}
+	write_sysreg_s(0, SYS_APL_PMCR0_EL1);
+	write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
+	isb();
+	t8140_deep_wfi_arm();
 }
 
 /*
@@ -11707,8 +11732,7 @@ static const struct apple_sleep_word t8132_gate_off[] = {
 };
 
 static const struct apple_sleep_ops t8132_sleep_ops = {
-	/* As T8140's */
-	.deep_wfi_arm = t8140_deep_wfi_arm,
+	.deep_wfi_arm = t8132_deep_wfi_arm,
 	.lower_io = t8132_lower_io,
 	.last_mile = t8132_last_mile,
 	/* It restarts WD2 for the resume. */

@@ -3945,6 +3945,17 @@ static void apple_sleep_test_panel_late_handoff(struct kunit *test)
 }
 #endif
 
+/*
+ * T8132 uses its own deep_wfi_arm() to quiet EL02 timers, PMCR0, and pending
+ * fast IPIs without altering T8140 or picking up M5/T8142-only paths.
+ */
+static void apple_sleep_test_t8132_deep_wfi_arm(struct kunit *test)
+{
+	KUNIT_EXPECT_PTR_EQ(test, t8132_sleep_soc.ops->deep_wfi_arm, &t8132_deep_wfi_arm);
+	KUNIT_EXPECT_PTR_EQ(test, t8140_sleep_soc.ops->deep_wfi_arm, &t8140_deep_wfi_arm);
+	KUNIT_EXPECT_PTR_NE(test, t8132_sleep_soc.ops->deep_wfi_arm, &t8142_deep_wfi_arm);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -4003,6 +4014,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
+	KUNIT_CASE(apple_sleep_test_t8132_deep_wfi_arm),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
 	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
