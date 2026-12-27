@@ -422,27 +422,73 @@ fn reclaim_vms_split(
     (purged.saturating_add(evicted), evicted >= idle_target)
 }
 
+/// Deduplicate items by `key` and sum `missing` bytes across a batch so duplicate BO aliases
+/// in a single `VM_BIND` batch are never double-counted.
+fn dedup_unpopulated_sum<T, K: PartialEq>(
+    items: &[T],
+    key: impl Fn(&T) -> Option<K>,
+    missing: impl Fn(&T) -> u64,
+) -> u64 {
+    let mut total = 0u64;
+    for (i, item) in items.iter().enumerate() {
+        let m = missing(item);
+        if m == 0 {
+            continue;
+        }
+        let Some(k) = key(item) else { continue };
+        if !items[..i].iter().any(|prev| key(prev).as_ref() == Some(&k)) {
+            total = total.saturating_add(m);
+        }
+    }
+    total
+}
+
 /// Deduplicate BO pointers across a `VM_BIND` batch and sum net newly populated shmem bytes
 /// (`net_unpopulated_bytes()`), avoiding double-counting aliases or already-resident BOs.
 fn vm_bind_unpopulated_bytes(
     ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
 ) -> u64 {
-    let mut total = 0u64;
-    for (i, (_, bo_opt)) in ops.iter().enumerate() {
-        let Some(bo) = bo_opt.as_ref() else { continue };
-        let missing = bo.net_unpopulated_bytes();
-        if missing == 0 {
-            continue;
-        }
-        let ptr = core::ptr::from_ref(&**bo);
-        let seen = ops[..i].iter().any(|(_, prev)| {
-            prev.as_ref().is_some_and(|p| core::ptr::eq(&**p, ptr))
-        });
-        if !seen {
-            total = total.saturating_add(missing);
-        }
+    dedup_unpopulated_sum(
+        ops,
+        |(_, bo)| bo.as_ref().map(|b| core::ptr::from_ref(&**b) as usize),
+        |(_, bo)| bo.as_ref().map_or(0, |b| b.net_unpopulated_bytes()),
+    )
+}
+
+/// Preserved-BO eviction target for `IdleShrinker::scan`: 0 when swap is unavailable or no
+/// private BO backing is held; otherwise remaining target after `DONTNEED` purges and newly
+/// scheduled async SKSM scratch teardown.
+#[inline]
+const fn shrinker_preserved_target(
+    target: u64,
+    purged: u64,
+    scratch_kicked: u64,
+    has_swap: bool,
+    held_bytes: u64,
+) -> u64 {
+    if !has_swap || held_bytes == 0 {
+        0
+    } else {
+        target.saturating_sub(purged).saturating_sub(scratch_kicked)
     }
-    total
+}
+
+/// Total reclaimable pages reported by `IdleShrinker::count`: always includes `DONTNEED` /
+/// spare PT pages and idle SKSM scratch pool pages, and includes preserved idle private BOs
+/// only when swap is available (`has_swap`).
+#[inline]
+const fn shrinker_count_pages(
+    dontneed_and_spare_pages: u64,
+    scratch_bytes: u64,
+    preserved_pages: u64,
+    has_swap: bool,
+) -> u64 {
+    let base = dontneed_and_spare_pages.saturating_add(scratch_bytes / PAGE_SIZE as u64);
+    if has_swap {
+        base.saturating_add(preserved_pages)
+    } else {
+        base
+    }
 }
 
 /// Frees the render pool of the first of `vms` that has submitted nothing for `idle`, or tells
@@ -551,7 +597,7 @@ impl IdleShrinker {
                 |attached| queues_drained(&owner.fw, vm, queues, attached),
             ));
         }
-        pages = pages.saturating_add(scratch_bytes / PAGE_SIZE as u64);
+        pages = shrinker_count_pages(pages, scratch_bytes, 0, has_swap);
         kernel::ffi::c_ulong::try_from(pages).unwrap_or(kernel::ffi::c_ulong::MAX - 2)
     }
 
@@ -592,11 +638,13 @@ impl IdleShrinker {
                 None,
                 target,
                 |purged, scratch_kicked| {
-                    if !has_swap || owner.ledger.held_bytes() == 0 {
-                        0
-                    } else {
-                        target.saturating_sub(purged).saturating_sub(scratch_kicked)
-                    }
+                    shrinker_preserved_target(
+                        target,
+                        purged,
+                        scratch_kicked,
+                        has_swap,
+                        owner.ledger.held_bytes(),
+                    )
                 },
                 |retired| owner.reaper.defer(retired),
             )
@@ -1723,5 +1771,184 @@ mod tests {
         slot.take_retired_timestamps(&mut retired);
         reaper.defer(retired);
         drop(reaper);
+    }
+
+    #[test]
+    fn test_oldest_idle_vm_first_ordering() {
+        // Out-of-order VMs (id, last_submit, bytes): must visit ascending by last_submit.
+        let vms = [(1u32, 500u64, 10u64), (2, 100, 10), (3, 300, 10), (4, 200, 10)];
+        let mut order = [0u32; 4];
+        let mut n = 0usize;
+        let freed = free_from_oldest(
+            &vms,
+            25,
+            |&(_, ts, _)| ts,
+            |&(id, _, sz), _| {
+                order[n] = id;
+                n += 1;
+                sz
+            },
+        );
+        assert_eq!(freed, 30);
+        assert_eq!(n, 3);
+        // Oldest three: id=2 (ts=100), id=4 (ts=200), id=3 (ts=300); id=1 (ts=500) untouched.
+        assert_eq!(&order[..3], &[2, 4, 3]);
+    }
+
+    #[test]
+    fn test_victim_selection_smallest_covering_before_largest() {
+        const MIB: u64 = 1 << 20;
+        let bos = [
+            (true, 2048 * MIB, "2GiB"),
+            (true, 64 * MIB, "64MiB"),
+            (true, 8 * MIB, "8MiB"),
+            (true, 1 * MIB, "1MiB"),
+        ];
+
+        // 4 MiB scan picks 8 MiB (smallest >= 4 MiB), NOT 2 GiB!
+        assert_eq!(crate::vm::pick_victim_by_target(bos, 4 * MIB), Some("8MiB"));
+        // Exact match 64 MiB picks 64 MiB.
+        assert_eq!(crate::vm::pick_victim_by_target(bos, 64 * MIB), Some("64MiB"));
+        // Target exceeding every single BO (4 GiB) falls back to largest (2 GiB).
+        assert_eq!(crate::vm::pick_victim_by_target(bos, 4096 * MIB), Some("2GiB"));
+
+        // Fresh mappings still take priority over stale (already-evicted) aliases.
+        let mixed = [
+            (false, 8 * MIB, "stale-8MiB"),
+            (true, 64 * MIB, "fresh-64MiB"),
+        ];
+        assert_eq!(crate::vm::pick_victim_by_target(mixed, 4 * MIB), Some("fresh-64MiB"));
+    }
+
+    #[test]
+    fn test_restore_backoff_suppresses_immediate_re_eviction() {
+        let freq = 24_000_000u64; // 24 MHz Apple Silicon arch timer
+        let idle_ticks = freq * crate::vm::IDLE_RECLAIM_MS / 1000;
+        let backoff_ticks = freq * crate::vm::RESTORE_BACKOFF_MS / 1000;
+        let submit_at = 10 * freq;
+
+        // Never restored (last_restore == 0): eligible once 250 ms idle has passed.
+        assert!(!crate::vm::idle_timers_elapsed(submit_at + idle_ticks - 1, freq, submit_at, 0));
+        assert!(crate::vm::idle_timers_elapsed(submit_at + idle_ticks, freq, submit_at, 0));
+
+        // Restored at t = submit_at: even after 250 ms (and 1999 ms), backoff suppresses eviction.
+        let restore_at = submit_at;
+        assert!(!crate::vm::idle_timers_elapsed(
+            submit_at + idle_ticks,
+            freq,
+            submit_at,
+            restore_at,
+        ));
+        assert!(!crate::vm::idle_timers_elapsed(
+            restore_at + backoff_ticks - 1,
+            freq,
+            submit_at,
+            restore_at,
+        ));
+
+        // Once the 2 s restore backoff expires, idle reclaim is allowed again.
+        assert!(crate::vm::idle_timers_elapsed(
+            restore_at + backoff_ticks,
+            freq,
+            submit_at,
+            restore_at,
+        ));
+    }
+
+    #[test]
+    fn test_shrinker_swap_gating_and_scratch_priority() {
+        const MIB: u64 = 1 << 20;
+        let pg = PAGE_SIZE as u64;
+
+        // Swapless count: includes DONTNEED/spare and idle SKSM scratch, excludes preserved BOs.
+        assert_eq!(
+            shrinker_count_pages(16, 64 * MIB, 10_000, false),
+            16 + (64 * MIB) / pg
+        );
+        // With swap: includes preserved BOs too.
+        assert_eq!(
+            shrinker_count_pages(16, 64 * MIB, 10_000, true),
+            16 + (64 * MIB) / pg + 10_000
+        );
+
+        // Swapless scan: preserved target is ALWAYS 0 (never evicts preserved BOs).
+        assert_eq!(shrinker_preserved_target(128 * MIB, 0, 0, false, 1024 * MIB), 0);
+
+        // With swap: newly kicked idle scratch covers the scan first without evicting
+        // preserved BOs.
+        assert_eq!(
+            shrinker_preserved_target(64 * MIB, 16 * MIB, 64 * MIB, true, 1024 * MIB),
+            0
+        );
+        // Partial purge + partial scratch leaves only the uncovered remainder for preserved BOs.
+        assert_eq!(
+            shrinker_preserved_target(128 * MIB, 16 * MIB, 48 * MIB, true, 1024 * MIB),
+            64 * MIB
+        );
+        // Follow-up scan when scratch teardown is already pending (scratch_kicked == 0)
+        // falls through to preserved BOs so reclaim does not stall.
+        assert_eq!(
+            shrinker_preserved_target(64 * MIB, 0, 0, true, 1024 * MIB),
+            64 * MIB
+        );
+    }
+
+    #[test]
+    fn test_vm_bind_dedup_unpopulated_bytes() {
+        const MIB: u64 = 1 << 20;
+        // Same BO mapped 3 times (id=1, 256 MiB), already-resident BO (id=2, 0),
+        // partially CPU-faulted BO (id=3, 100 MiB missing): total = 356 MiB (no 3x overcount!).
+        let batch = [
+            (Some(1u32), 256 * MIB),
+            (Some(1), 256 * MIB),
+            (Some(2), 0),
+            (None, 0),
+            (Some(3), 100 * MIB),
+            (Some(1), 256 * MIB),
+        ];
+        assert_eq!(
+            dedup_unpopulated_sum(&batch, |&(id, _)| id, |&(_, m)| m),
+            356 * MIB
+        );
+        assert_eq!(
+            dedup_unpopulated_sum(&[(Some(2u32), 0), (Some(4), 0)], |&(id, _)| id, |&(_, m)| m),
+            0
+        );
+    }
+
+    #[test]
+    fn test_idle_pool_warm_bytes_count_has_zero_side_effects() {
+        struct MockGraph {
+            warm: bool,
+            done: bool,
+            bytes: u64,
+            shrunk: u32,
+        }
+        impl crate::fw::PooledGraph for MockGraph {
+            fn warm(&self) -> bool { self.warm }
+            fn warm_bytes(&self) -> u64 { if self.warm { self.bytes } else { 0 } }
+            fn firmware_done(&self) -> bool { self.done }
+            fn shrink(&mut self) {
+                self.warm = false;
+                self.shrunk += 1;
+            }
+        }
+        const MIB: u64 = 1 << 20;
+        let now = kernel::time::Instant::<kernel::time::Monotonic>::now();
+        let mut pool = crate::fw::IdlePool::<MockGraph, 4>::new();
+        pool.put(0, MockGraph { warm: true, done: true, bytes: 64 * MIB, shrunk: 0 }, now);
+        pool.put(1, MockGraph { warm: true, done: false, bytes: 32 * MIB, shrunk: 0 }, now);
+        pool.put(2, MockGraph { warm: true, done: true, bytes: 128 * MIB, shrunk: 0 }, now);
+        pool.put(3, MockGraph { warm: false, done: true, bytes: 16 * MIB, shrunk: 0 }, now);
+
+        // Slot 2 held -> only slot 0 (warm & firmware_done & unheld) counts: 64 MiB.
+        assert_eq!(pool.warm_bytes(1 << 2), 64 * MIB);
+        // Repeated counts have zero side effects (no graph is shrunk or mutated).
+        assert_eq!(pool.warm_bytes(0), 192 * MIB);
+        assert_eq!(pool.warm_bytes(0), 192 * MIB);
+        assert_eq!(pool.warm(), 0b0111);
+        let g0 = pool.take(0).unwrap();
+        assert!(g0.warm);
+        assert_eq!(g0.shrunk, 0);
     }
 }

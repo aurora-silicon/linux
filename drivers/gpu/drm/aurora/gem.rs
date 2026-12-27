@@ -1226,6 +1226,19 @@ pub(crate) fn admit_private_with_reclaim(
     Ok(adm)
 }
 
+/// Whether initial shmem population for a newly created user BO should strip
+/// `__GFP_IO | __GFP_FS` (`pages_bounded_reclaim`): only for VM-private bulk objects
+/// (`>= BOUNDED_RECLAIM_BYTES`) that do not already require swap headroom at creation.
+/// Once initial population succeeds (or after idle release), `drm_gem_shmem_helper`
+/// clears `pages_bounded_reclaim` so post-eviction restores can reclaim and swap normally.
+pub(crate) const fn initial_bounded_reclaim(
+    is_private: bool,
+    aligned_bytes: usize,
+    needs_swap: bool,
+) -> bool {
+    is_private && aligned_bytes >= BOUNDED_RECLAIM_BYTES && !needs_swap
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_user_bo(
     ddev: &AuroraDrmDevice,
@@ -1254,9 +1267,11 @@ pub(crate) fn create_user_bo(
         shmem::ObjectConfig {
             map_wc,
             reclaimable_cpu_mappings: private_uid.is_some(),
-            pages_bounded_reclaim: private_uid.is_some()
-                && aligned >= BOUNDED_RECLAIM_BYTES
-                && !needs_swap,
+            pages_bounded_reclaim: initial_bounded_reclaim(
+                private_uid.is_some(),
+                aligned,
+                needs_swap,
+            ),
             ..Default::default()
         },
         AuroraGemArgs {
@@ -1969,5 +1984,305 @@ mod admission_tests {
         assert!(ram > 0);
         assert!(live.avail <= ram);
         assert!(live.evictable_anon <= ram.saturating_add(16 * MIB));
+    }
+
+    fn ledger_for_ram(ram: u64) -> Arc<Ledger> {
+        Arc::new(
+            Ledger::new(
+                pct_of(ram, UNRECLAIMABLE_PCT),
+                pct_of(ram, CLIENT_UNRECLAIMABLE_PCT),
+            )
+            .with_private_heap(ram),
+            GFP_KERNEL,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_no_speculative_eviction_above_half_ram_when_healthy() {
+        // 96 GiB Mac with 70 GiB GPU memory (> 50% RAM) and healthy physical MemAvailable:
+        // must admit cleanly with ZERO reclaim triggered.
+        let ledger96 = ledger_for_ram(96 * GIB);
+        let file96 = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let held96 = MemReservation::private(&ledger96, 70 * GIB, &file96, 1).unwrap();
+        held96.update_held(70 * GIB);
+        assert_eq!(ledger96.swap_physical_floor(), 256 * MIB);
+
+        let reclaimed96 = Cell::new(false);
+        let adm96 = admit_private_with_reclaim(
+            &ledger96,
+            4 * GIB,
+            || MemHeadroom {
+                avail: 20 * GIB,
+                swap_free: 0,
+                evictable_anon: 4 * GIB,
+            },
+            |_| reclaimed96.set(true),
+        )
+        .unwrap();
+        assert_eq!(adm96.shortfall, 0);
+        assert!(!adm96.needs_swap);
+        assert!(!reclaimed96.get());
+        drop(held96);
+
+        // 8 GiB Mac with 5 GiB GPU memory (> 50% RAM) and healthy physical MemAvailable:
+        // must admit cleanly with ZERO reclaim triggered.
+        let ledger8 = ledger_for_ram(8 * GIB);
+        let file8 = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let held8 = MemReservation::private(&ledger8, 5 * GIB, &file8, 1).unwrap();
+        held8.update_held(5 * GIB);
+
+        let reclaimed8 = Cell::new(false);
+        let adm8 = admit_private_with_reclaim(
+            &ledger8,
+            512 * MIB,
+            || MemHeadroom {
+                avail: 2 * GIB,
+                swap_free: 0,
+                evictable_anon: 512 * MIB,
+            },
+            |_| reclaimed8.set(true),
+        )
+        .unwrap();
+        assert_eq!(adm8.shortfall, 0);
+        assert!(!adm8.needs_swap);
+        assert!(!reclaimed8.get());
+        drop(held8);
+    }
+
+    #[test]
+    fn test_headroom_enforced_below_half_ram_on_8gib_and_16gib() {
+        // 16 GiB Mac with 14 GiB consumed by CPU apps (avail = 200 MiB, swapless) and
+        // GPU usage well below 50% RAM (only 1 GiB held): must NOT bypass headroom!
+        let ledger16 = ledger_for_ram(16 * GIB);
+        let file16 = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let held16 = MemReservation::private(&ledger16, 1 * GIB, &file16, 1).unwrap();
+        held16.update_held(1 * GIB);
+
+        let reclaimed16 = Cell::new(false);
+        let err16 = admit_private_with_reclaim(
+            &ledger16,
+            64 * MIB,
+            || MemHeadroom {
+                avail: 200 * MIB,
+                swap_free: 0,
+                evictable_anon: 8 * GIB,
+            },
+            |adm| {
+                reclaimed16.set(true);
+                // Swapless: must not request preserved-BO eviction.
+                assert_eq!(adm.idle_target_after_purge(0), 0);
+            },
+        );
+        assert_eq!(err16, Err(ENOMEM));
+        assert!(reclaimed16.get());
+        assert_eq!(ledger16.refused_count(), 1);
+
+        // Saturated / incompressible zram: high swap_free but avail below 128 MiB floor
+        // must withhold swap credit and refuse even below 50% GPU use.
+        let zram_sat = ledger16.private_admission(64 * MIB, || MemHeadroom {
+            avail: 96 * MIB,
+            swap_free: 8 * GIB,
+            evictable_anon: 6 * GIB,
+        });
+        assert!(zram_sat.shortfall > 0);
+        assert_eq!(zram_sat.idle_target_after_purge(0), 0);
+        drop(held16);
+
+        // 8 GiB Mac below 50% GPU use (512 MiB held) with tight avail (40 MiB < 58 MiB floor):
+        // saturated zram refuses; DONTNEED purge raising avail above need allows admission.
+        let ledger8 = j700_ledger();
+        let file8 = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let held8 = MemReservation::private(&ledger8, 512 * MIB, &file8, 1).unwrap();
+        held8.update_held(512 * MIB);
+        let state8 = Cell::new(MemHeadroom {
+            avail: 40 * MIB,
+            swap_free: 4 * GIB,
+            evictable_anon: 2 * GIB,
+        });
+        let adm8 = admit_private_with_reclaim(
+            &ledger8,
+            64 * MIB,
+            || state8.get(),
+            |initial| {
+                // Below floor: swap_usable is false so idle_target is 0, only DONTNEED purge helps.
+                assert_eq!(initial.idle_target_after_purge(0), 0);
+                let mut h = state8.get();
+                h.avail += 300 * MIB;
+                state8.set(h);
+            },
+        )
+        .unwrap();
+        assert_eq!(adm8.shortfall, 0);
+        drop(held8);
+    }
+
+    #[test]
+    fn test_small_bo_burst_closes_blind_spot_with_fast_path() {
+        let ledger = ledger_for_ram(16 * GIB);
+        let tight = MemHeadroom {
+            avail: 100 * MIB,
+            swap_free: 0,
+            evictable_anon: 4 * GIB,
+        };
+        let healthy = MemHeadroom {
+            avail: 8 * GIB,
+            swap_free: 0,
+            evictable_anon: 4 * GIB,
+        };
+
+        // First three 256 KiB allocations stay under 1 MiB cumulative: zero VM stat sampling.
+        let samples = Cell::new(0u32);
+        for _ in 0..3 {
+            let adm = admit_private_with_reclaim(
+                &ledger,
+                256 << 10,
+                || {
+                    samples.set(samples.get() + 1);
+                    tight
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(adm.shortfall, 0);
+        }
+        assert_eq!(samples.get(), 0);
+
+        // 4th 256 KiB allocation crosses 1 MiB cumulative -> triggers headroom check and refuses.
+        let err = admit_private_with_reclaim(
+            &ledger,
+            256 << 10,
+            || {
+                samples.set(samples.get() + 1);
+                tight
+            },
+            |_| {},
+        );
+        assert_eq!(err, Err(ENOMEM));
+        assert_eq!(samples.get(), 1);
+
+        // Sticky on refusal: the very next 256 KiB BO checks immediately (no free 1 MiB leak).
+        let err2 = admit_private_with_reclaim(
+            &ledger,
+            256 << 10,
+            || {
+                samples.set(samples.get() + 1);
+                tight
+            },
+            |_| {},
+        );
+        assert_eq!(err2, Err(ENOMEM));
+        assert_eq!(samples.get(), 2);
+
+        // Once headroom recovers, the next small BO succeeds and resets small_credit so the
+        // following small BO returns to the zero-sampling fast path.
+        admit_private_with_reclaim(
+            &ledger,
+            256 << 10,
+            || {
+                samples.set(samples.get() + 1);
+                healthy
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(samples.get(), 3);
+
+        admit_private_with_reclaim(
+            &ledger,
+            256 << 10,
+            || {
+                samples.set(samples.get() + 1);
+                tight
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(samples.get(), 3);
+    }
+
+    #[test]
+    fn test_grown_with_reclaim_recovers_shortfall_and_refuses_when_exhausted() {
+        let ledger = ledger_for_ram(16 * GIB);
+        let file = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let other = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let held = MemReservation::private(&ledger, 2 * GIB, &other, 2).unwrap();
+        held.update_held(2 * GIB);
+
+        // Pre-seed grown above reserve so the next 64 MiB growth needs reserve (512 MiB) free.
+        let seed = MemReservation::grown(&ledger, 600 * MIB, &file, || MemHeadroom {
+            avail: 8 * GIB,
+            swap_free: 0,
+            evictable_anon: 0,
+        })
+        .unwrap();
+
+        let state = Cell::new(MemHeadroom {
+            avail: 300 * MIB,
+            swap_free: 0,
+            evictable_anon: 0,
+        });
+        let reclaimed = Cell::new(0u32);
+        let grown = MemReservation::grown_with_reclaim(
+            &ledger,
+            64 * MIB,
+            &file,
+            || state.get(),
+            |adm| {
+                reclaimed.set(reclaimed.get() + 1);
+                assert!(adm.shortfall > 0);
+                let mut h = state.get();
+                h.avail += 400 * MIB;
+                state.set(h);
+            },
+        )
+        .unwrap();
+        assert_eq!(reclaimed.get(), 1);
+        drop(grown);
+
+        // If reclaim cannot satisfy headroom, grown_with_reclaim refuses cleanly with ENOMEM.
+        let err = MemReservation::grown_with_reclaim(
+            &ledger,
+            64 * MIB,
+            &file,
+            || MemHeadroom {
+                avail: 100 * MIB,
+                swap_free: 0,
+                evictable_anon: 0,
+            },
+            |_| reclaimed.set(reclaimed.get() + 1),
+        );
+        assert_eq!(err.err(), Some(ENOMEM));
+        assert_eq!(reclaimed.get(), 2);
+
+        drop((seed, held));
+    }
+
+    #[test]
+    fn test_bounded_reclaim_policy_and_restore_failure_telemetry() {
+        // Bounded reclaim applies only to private bulk (>= 256 MiB) BOs not already relying on
+        // swap headroom at creation.
+        assert!(!initial_bounded_reclaim(true, BOUNDED_RECLAIM_BYTES - PAGE_SIZE, false));
+        assert!(initial_bounded_reclaim(true, BOUNDED_RECLAIM_BYTES, false));
+        assert!(!initial_bounded_reclaim(true, BOUNDED_RECLAIM_BYTES, true));
+        assert!(!initial_bounded_reclaim(false, BOUNDED_RECLAIM_BYTES, false));
+
+        // Restore failure counter increments and formats in gpu_memory snapshot.
+        let ledger = ledger_for_ram(16 * GIB);
+        assert_eq!(ledger.restore_failed_count(), 0);
+        ledger.record_restore_failure(256 * MIB, 7, false, 0x100cc2, ENOMEM);
+        ledger.record_restore_failure(512 * MIB, 9, false, 0x100cc2, ENOMEM);
+        assert_eq!(ledger.restore_failed_count(), 2);
+
+        let mut buf = [0u8; 512];
+        let mut fmt = kernel::str::Formatter::new(&mut buf);
+        ledger.snapshot(&mut fmt).unwrap();
+        let written = fmt.bytes_written();
+        let text = core::str::from_utf8(&buf[..written]).unwrap();
+        let rf = text
+            .lines()
+            .find_map(|l| l.strip_prefix("restore_failed "))
+            .and_then(|v| v.parse::<u64>().ok());
+        assert_eq!(rf, Some(2));
     }
 }
