@@ -280,6 +280,43 @@ static void hotplug_route_failure_notify(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, work_pending(&fixture->connector.hotplug_wq));
 }
 
+static void hotplug_panel_input_blocked(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *con = &fixture->connector;
+	struct apple_dcp *dcp = &fixture->dcp;
+
+	con->connected = true;
+	dcp->fixed_connector = con;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel_input_blocked = true;
+	con->base.state->crtc = kunit_kzalloc(test, sizeof(*con->base.state->crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, con->base.state->crtc);
+	dcp_route_failure_notify(con);
+	flush_work(&con->hotplug_wq);
+	hotplug_expect_notification(test, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
+	KUNIT_EXPECT_EQ(test, dcp->hotplug_retrains, 0U);
+
+	/* A newer primary can recover before the worker takes the notification. */
+	disable_work_sync(&con->hotplug_wq);
+	dcp_route_failure_notify(con);
+	dcp->panel_input_blocked = false;
+	drm_connector_set_link_status_property(&con->base, DRM_MODE_LINK_STATUS_GOOD);
+	enable_work(&con->hotplug_wq);
+	schedule_work(&con->hotplug_wq);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 2U);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+
+	/* A detached connector has no modeset to repeat. */
+	con->base.state->crtc = NULL;
+	dcp->panel_input_blocked = true;
+	dcp_route_failure_notify(con);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+}
+
 static void hotplug_coalesced_ready(struct kunit *test)
 {
 	struct hotplug_fixture *fixture = test->priv;
@@ -460,6 +497,7 @@ static void hotplug_timeout_panel_recovers_after_restart(struct kunit *test)
 
 static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_route_failure_notify),
+	KUNIT_CASE(hotplug_panel_input_blocked),
 	KUNIT_CASE(hotplug_coalesced_ready),
 	KUNIT_CASE(hotplug_connected),
 	KUNIT_CASE(hotplug_disconnected),

@@ -163,7 +163,12 @@ struct drm_atomic_commit { struct { void *dev; } *dev; };
 #define DRM_PLANE_TYPE_PRIMARY 1
 #define DRM_MODE_ROTATE_0 1
 struct platform_device { int unused; };
-struct apple_dcp { bool external_h17p; struct { bool single_full_frame; } hw; };
+struct dcp_panel_trc { int unused; };
+struct apple_dcp {
+ bool external_h17p;
+ struct { bool single_full_frame; } hw;
+ struct dcp_panel_trc *panel_trc;
+};
 struct apple_crtc { struct platform_device *dcp; };
 static struct platform_device host_dcp_pdev;
 static struct apple_dcp host_dcp_inst;
@@ -345,6 +350,8 @@ static struct drm_plane_state host_crtc_plane_state[2];
     # A historical --ref must reproduce a layout failure on its own.
     if ref and 'dcp_is_external_h17p(target)' not in plane:
         prefix += '#define LEGACY_H17P_REF 1\n'
+    if ref and 'target->panel_trc' not in plane:
+        prefix += '#define LEGACY_PANEL_REF 1\n'
     return prefix + MAIN
 
 
@@ -556,6 +563,23 @@ int main(int argc,char **argv) {
 #endif
   return 0;
  }
+ if(!strcmp(test,"panel-input")) {
+#ifndef LEGACY_PANEL_REF
+  struct dcp_panel_trc trc = {0};
+  const struct drm_format_info *formats[]={&fmt_NV12,&fmt_ABGR16161616F,&fmt_XRGB8888};
+  for(unsigned f=0;f<sizeof(formats)/sizeof(*formats);f++) for(unsigned slot=0;slot<2;slot++) {
+   init(formats[f],128,64,DRM_FORMAT_MOD_LINEAR);
+   host_crtc.dcp=&host_dcp_pdev;
+   host_plane.iomfb_surf=slot;
+   host_dcp_inst.panel_trc=NULL;
+   assert(check()==0);
+   host_dcp_inst.panel_trc=&trc;
+   bool reject=slot ? formats[f]==&fmt_ABGR16161616F : formats[f]==&fmt_NV12;
+   assert(check()==(reject ? -EINVAL : 0));
+  }
+#endif
+  return 0;
+ }
  if(!strcmp(test,"h17p-external")) {
 #ifdef LEGACY_H17P_REF
   puts("SKIP historical reference without H17P external policy");
@@ -762,7 +786,7 @@ CASES = ('matrix', 'format-advertisement', 'linear-only-framework', 'gem-short',
          'linear-short', 'p030-avd-128x64', 'p030-avd-4k', 'p030-avd-8k', 'p030-extent',
          'p030-no-element-geometry', 'p030-misaligned-plane', 'p030-misaligned-offset',
          'p030-misaligned-dma', 'p230-interchange', 'nonvisible-fractional',
-         'nonvisible-valid', 'invisible-disable', 'overlay-xrgb', 'h17p-external', 'scale-bounds', 'scaled-plane')
+         'nonvisible-valid', 'invisible-disable', 'overlay-xrgb', 'panel-input', 'h17p-external', 'scale-bounds', 'scaled-plane')
 MUTATIONS = {
     'callback-ignores-plane-modifiers': ('if (i == plane->modifier_count)', 'if (i == plane->modifier_count && false)'),
     'fractional-allowed': ('bits % block_pixels)', 'false)'),
@@ -784,6 +808,7 @@ MUTATIONS = {
     'overlay-over-argb-refused': ('xrgb = state->fb->format->format == DRM_FORMAT_XRGB8888 ||', 'xrgb = true ||'),
     'hidden-overlay-refused': ('if (!state->visible || !state->fb) continue;', 'if (!state->fb) continue;'),
     'cursor-counted-as-overlay': ('else if (plane->type == DRM_PLANE_TYPE_OVERLAY)', 'else'),
+    'panel-input-unrestricted': ('if (target && target->panel_trc && fb &&', 'if (false &&'),
     'h17p-external-scale-allowed': ('if (target && (dcp_is_external_h17p(target) || target->hw.single_full_frame))', 'if (false)'),
     'single-full-frame-ignored': (' || target->hw.single_full_frame', ''),
     'h17p-primary-position-allowed': ('plane->type != DRM_PLANE_TYPE_PRIMARY,', 'true,'),

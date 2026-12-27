@@ -2198,6 +2198,7 @@ def readiness(root):
          + function(drm, 'struct apple_dcp_start_work {') + ';\n'
          + function(drm, 'static void apple_dcp_start_fn('))
         if 'static void apple_dcp_start_fn(' in drm else '',
+        function(drm, 'static int apple_panel_choose_input('),
         function(drm, 'static int apple_drm_init_dcp('),
         'static int publish_provider(struct platform_device *pdev, struct apple_dcp *dcp)\n'
         '{\n\tstruct device *dev = &pdev->dev;\n\tint ret;\n'
@@ -2235,7 +2236,10 @@ struct platform_device { struct device dev; bool bound, registered; };
 /* The native T6030 14.7 backend is never selected in these scenarios. */
 enum dcp_firmware_version { DCP_FIRMWARE_UNKNOWN, DCP_FIRMWARE_V_14_7, DCP_FIRMWARE_V_14_7_TEMPLATE, DCP_FIRMWARE_V_26_6 };
 struct work_struct { int unused; };
+struct apple_connector { int base; struct apple_dcp *fp16_panel; bool connected; };
 struct apple_dcp {
+    struct apple_connector *connector, *fixed_connector;
+    bool main_display, panel_trc;
     bool external_prepared, quiescing, crashed, external_native, ext_dead;
     enum dcp_firmware_version fw_compat;
     struct { int iomfb_method_profile; unsigned int ready_timeout_ms; } hw;
@@ -2360,6 +2364,25 @@ static int apple_probe_typec_ports(struct drm_device *d, struct platform_device 
 static int start_error[2], ready_error[2], starts[2], waits[2];
 static int dcp_get_connector_type(struct platform_device *p)
 { return p->dev.of_node->external ? DRM_MODE_CONNECTOR_USB : DRM_MODE_CONNECTOR_eDP; }
+/* Exercise the production input choice, faking only firmware and DRM. */
+static struct apple_connector panel;
+static unsigned int inspections, linear_properties;
+static int inspection_result, property_result;
+static int dcp_panel_trc_init(struct apple_dcp *d, bool edr)
+{
+    assert(d == &dcps[0] && edr && start_report_flushes == 1 && waits[0] == 1);
+    assert(!inspections && !linear_properties);
+    inspections++;
+    d->panel_trc = !inspection_result;
+    return inspection_result;
+}
+static int apple_connector_attach_linear_fp16(int *base)
+{
+    assert(base == &panel.base && !dcps[0].panel_trc && start_report_flushes == 1);
+    assert(!linear_properties);
+    linear_properties++;
+    return property_result;
+}
 static int dcp_start(struct platform_device *p)
 { starts[p->dev.of_node->index]++; return start_error[p->dev.of_node->index]; }
 static int dcp_wait_ready(struct platform_device *p, u64 timeout)
@@ -2558,6 +2581,20 @@ int main(void)
     start_error[1] = -EIO;
     assert(apple_drm_init_dcp(&master) == 0 && waits[1] == 0);
     assert(start_report_flushes == 1);
+    /* A connected primary may switch conventions only before registration. */
+    for (int i = 0; i < 4; i++) {
+        initial(true);
+        dcps[1].external_prepared = true;
+        panel = (struct apple_connector){ .fp16_panel = &dcps[0], .connected = i != 2 };
+        dcps[0].connector = dcps[0].fixed_connector = &panel;
+        dcps[0].main_display = true;
+        inspections = linear_properties = 0;
+        inspection_result = i == 1 || i == 3 ? -EBUSY : 0;
+        property_result = i == 3 ? -ENOMEM : 0;
+        assert(apple_drm_init_dcp(&master) == property_result);
+        assert(inspections == (i != 2) && linear_properties == (i != 0));
+        assert(panel.fp16_panel == (i ? &dcps[0] : NULL));
+    }
     puts("PASS: automatic hardware/firmware matching, delayed/preflight-failed providers, synchronous publication, readiness rejection, boot framebuffer kept without the panel processor");
     return 0;
 }

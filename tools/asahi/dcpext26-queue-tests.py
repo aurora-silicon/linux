@@ -86,6 +86,7 @@ struct apple_crtc {struct drm_crtc base;};
 struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,shown,backlight_failed;u32 pace_ns;};
 struct iomfb_scanout_h17p {int request;struct drm_framebuffer *fb[4];struct list_head link;};
 struct apple_dcp {
+ struct dcp_panel_trc *panel_trc;
  void *dev;bool s2r_scanout_stale,s2r_scanout_hold,sleep_v27_closed;
  struct {int lock,timeout,backlight_retry,callback_count;void *owner;unsigned long deadline;unsigned queued;bool presentation_paused,peer_paused,backlight_queued,stopped;struct work_struct work;struct list_head pending,dropped;struct iomfb_transaction *active;struct iomfb_scanout_h17p *scanout,*next_scanout;} iomfb;
  struct {bool pending;} present_state_h17p;struct {bool valid;} mode_state;struct {bool connected;} *connector;
@@ -98,6 +99,9 @@ struct apple_dcp {
 static unsigned cursor_resyncs;
 static void apple_cursor_resync_later(struct drm_crtc *c){cursor_resyncs++;}
 static void iomfb_v27_sleep_start(struct apple_dcp *d, struct iomfb_transaction *t) { }
+/* An external queue must not start a panel backlight or recover a colour swap. */
+static void iomfb_backlight_start(struct apple_dcp *d, struct iomfb_transaction *t) { abort(); }
+static bool dcp_panel_trc_recover(struct apple_dcp *d, bool backlight) { abort(); }
 static void dcp_block_rpc_wake_start(struct apple_dcp *d, struct iomfb_transaction *t) { }
 #define DCP_FIRMWARE_V_27_0 27
 static bool dcp_is_ext26(struct apple_dcp *d){return d->native;}

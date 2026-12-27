@@ -78,12 +78,15 @@ struct iomfb_scanout_h17p {int link;};
 static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *s) {(void)s;}
 struct work_struct {int id;};struct delayed_work {struct work_struct work;};
 struct list_head {int empty;};
+struct apple_dcp;
 struct iomfb_transaction {
  struct dcp_backlight_present backlight;
  bool backlight_reserved,backlight_failed,brightness_only,completed,shown;
+ void (*start)(struct apple_dcp *,struct iomfb_transaction *);
  void (*release)(struct iomfb_transaction *);
 };
 struct apple_dcp {
+ struct dcp_panel_trc *panel_trc;
  bool crashed,ext26_control_pending;int fw_compat;void *dev;struct work_struct bl_update_wq,vblank_wq;
  struct {int lock;struct dcp_backlight_state state;} backlight;
  struct {bool pending;} present_state_h17p;
@@ -101,6 +104,10 @@ static u32 iomfb_present_slots_h17p(struct apple_dcp *d,u32 id) {(void)d;(void)i
 static void iomfb_retire_slot_h17p(struct apple_dcp *d,struct iomfb_scanout_h17p *s,unsigned int slot) {(void)d;(void)s;(void)slot;}
 static void iomfb_settle_dropped_h17p(struct apple_dcp *d,u32 slots,u8 peer) {(void)d;(void)slots;(void)peer;}
 static bool iomfb_channels_idle(struct apple_dcp *d) {(void)d;return idle;}
+/* The fixture starts at reservation. A408 has no panel input transaction. */
+static void iomfb_backlight_start(struct apple_dcp *d, struct iomfb_transaction *t) { abort(); }
+static void dcp_panel_trc_retire(struct apple_dcp *d, bool shown) { abort(); }
+static bool dcp_panel_trc_recover(struct apple_dcp *d, bool backlight) { abort(); }
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d) {(void)d;return 0;}
 static unsigned iomfb_v27_opaque_x_id(struct apple_dcp *d) {(void)d;return 0;}
 static void iomfb_discard_pending(struct apple_dcp *d) {(void)d;discarded++;}
@@ -131,6 +138,7 @@ static void init(struct apple_dcp *d) {
 }
 static void reserve(struct apple_dcp *d,struct iomfb_transaction *t) {
  memset(t,0,sizeof(*t));t->brightness_only=true;t->release=release;
+ t->start=iomfb_backlight_start;
  assert(!dcp_bl_prepare(&d->backlight.state,true,&t->backlight));
  t->backlight_reserved=true;d->iomfb.active=t;d->iomfb.backlight_queued=true;
 }

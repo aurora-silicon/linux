@@ -128,6 +128,26 @@ Compositors should not divide their pixel values by that gain again.
 The optional ``fp16_headroom_milli`` attribute reports the requested
 ratio for tone mapping, independently of the format convention.
 
+On a firmware 27 panel that can take a complete input program, the
+driver accepts PQ code values for both half-float and integer RGB.
+It omits the linear-input property and its optional headroom attribute.
+The choice is made before the connector is registered. An unreadable or
+occupied colour pipeline keeps the existing input convention for the
+lifetime of the connector. Userspace should inspect the property rather
+than infer the format convention from a board identifier.
+
+The input program covers the RGB primary. The driver writes the source
+and working-space matrices and a full RGB transfer function under one
+swap ID. A return to SDR selects sRGB decoding and the new primaries.
+A failed or dropped frame cannot replace the previous displayed state.
+A change of display generation requires inspection before reuse.
+
+If another colour program prevents a primary from being displayed after
+registration, the driver leaves that program intact. It reports a bad
+link and sends a hotplug event for the active panel. A successful modeset
+allows a fresh check of the colour stages. To avoid a modeset loop, the
+driver reports the conflict only once until a primary is displayed.
+
 Read-only verification
 ----------------------
 
