@@ -5544,6 +5544,7 @@ MODULE_PARM_DESC(panel_hdr,
  * above about 10 nits as full white.
  */
 static const char * const dcp_panel_hdr_seen[] = {
+	"apple,j414s",		/* firmware 27.2 */
 	"apple,j516c",		/* firmware 27.2, linux#5675 */
 	"apple,j714s",		/* firmware 27.2 */
 	"apple,j716c",		/* firmware 27.2 */

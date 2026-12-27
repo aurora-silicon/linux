@@ -943,10 +943,10 @@
 	 * encoder at 0x281000000 instead of 0x285000000. Its firmware is
 	 * preloaded by iBoot and handed over by the boot loader, which adds the
 	 * memory regions. dart-ave is two DARTs (DART and CPUDART) on one IRQ;
-	 * stream 12 carries the temporal filter engines and must translate
-	 * through the encoder's domain, not bypass. On by default (same ave and
-	 * dart-ave in the J704, J813 and J815 ADTs); the boot loader disables
-	 * the encoder when the ADT has no preload.
+	 * the encoder and its temporal filter both use stream 0, the only one
+	 * the ADT lists. On by default (same ave and dart-ave in the J704, J813
+	 * and J815 ADTs); the boot loader disables the encoder when the ADT has
+	 * no preload.
 	 */
 	ave_dart0: iommu@281080000 {
 		compatible = "apple,t8142-dart", "apple,t8110-dart";
@@ -980,8 +980,7 @@
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
 				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&ave_dart0 0>, <&ave_dart0 12>,
-			 <&ave_dart1 0>, <&ave_dart1 12>;
+		iommus = <&ave_dart0 0>, <&ave_dart1 0>;
 	};
 
 	scaler0: scaler@305000000 {
