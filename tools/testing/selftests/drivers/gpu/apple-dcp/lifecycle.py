@@ -1815,7 +1815,7 @@ def teardown(root):
         'phy': ('phy_init', 'phy_exit', 'phy_reset', 'phy_power_on', 'phy_power_off'),
         'core': ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit', 'dwc3_core_exit'),
         'apple': ('dwc3_apple_syscore', 'dwc3_apple_host_before_core_init', 'dwc3_apple_core_stop', 'dwc3_apple_core_init', 'dwc3_apple_core_start',
-                  'dwc3_apple_init', 'dwc3_apple_exit', 'dwc3_usb_role_switch_set'),
+                  'dwc3_apple_init', 'dwc3_apple_exit', 'dwc3_apple_role_set', 'dwc3_usb_role_switch_set'),
     }
     names['core'] = ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit',
                      'dwc3_core_exit_after_phy_power_off', 'dwc3_core_exit',

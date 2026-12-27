@@ -178,42 +178,65 @@ impl Firmware {
         }
     }
 
+    #[inline(never)]
     pub(super) fn retire_tier3_slots_values(
         &self,
         cs: [u64; crate::v27_2_rt::COMP_QUEUES],
         rs: u64,
     ) -> u32 {
+        const SLOTS: usize = crate::v27_2_rt::COMP_QUEUES + 1;
+        const_assert!(SLOTS <= u8::BITS as usize);
         let gpu_ts = shim::timer_counter();
-        let mut total = 0u32;
-        let slots = self.slots.lock();
         let now_ns = crate::fence::now_ns();
-        let mut retire_one = |ev: u32, hw_stamp: u64| {
-            if ev >= MAX_QIDS {
-                return;
-            }
-            if let Some(ent) = slots[ev as usize].as_ref() {
-                if ent.slot.in_flight() == 0 {
-                    self.clear_slot_if_idle(ev, &ent.slot);
-                    return;
+        let mut total = 0u32;
+        let mut drained = false;
+        let mut remaining: u8 = (1u8 << SLOTS) - 1;
+        let mut batch = crate::fence::SignalBatch::new();
+        while remaining != 0 {
+            {
+                let slots = self.slots.lock();
+                let mut iter_bits = remaining;
+                while iter_bits != 0 {
+                    let k = iter_bits.trailing_zeros() as usize;
+                    iter_bits &= iter_bits - 1;
+                    let (ev, hw_stamp) = if k < crate::v27_2_rt::COMP_QUEUES {
+                        (crate::v27_2_rt::COMP_EVENT_SLOTS[k], cs[k])
+                    } else {
+                        (crate::v27_2_rt::FS_EVENT_SLOT, rs)
+                    };
+                    let mut more = false;
+                    if ev < MAX_QIDS {
+                        if let Some(ent) = slots[ev as usize].as_ref() {
+                            if ent.slot.in_flight() == 0 {
+                                self.clear_slot_if_idle(ev, &ent.slot);
+                            } else {
+                                let asid = ent.asid;
+                                let (retired, slot_more) = ent.slot.retire_hardirq_into(
+                                    hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
+                                        self.feed.note_pass(asid, start, end, now_ns, measured);
+                                    },
+                                );
+                                more = slot_more;
+                                total = total.saturating_add(retired);
+                                if !more && ent.slot.in_flight() == 0 {
+                                    self.clear_slot_if_idle(ev, &ent.slot);
+                                }
+                            }
+                        }
+                    }
+                    if !more {
+                        remaining &= !(1u8 << k);
+                    }
+                    if batch.is_full() {
+                        break;
+                    }
                 }
-                let asid = ent.asid;
-                let retired = ent.slot.retire_hardirq_with_feed(
-                    hw_stamp, gpu_ts, |start, end, measured| {
-                        self.feed.note_pass(asid, start, end, now_ns, measured);
-                    },
-                );
-                if ent.slot.in_flight() == 0 {
-                    self.clear_slot_if_idle(ev, &ent.slot);
+                if remaining == 0 {
+                    drained = total != 0 && !self.any_active_in_flight_locked(&slots);
                 }
-                total = total.saturating_add(retired);
             }
-        };
-        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
-            retire_one(crate::v27_2_rt::COMP_EVENT_SLOTS[qi], cs[qi]);
+            batch.flush();
         }
-        retire_one(crate::v27_2_rt::FS_EVENT_SLOT, rs);
-        let drained = total != 0 && !self.any_active_in_flight_locked(&slots);
-        drop(slots);
         if total != 0 {
             self.progress.notify();
             if drained {

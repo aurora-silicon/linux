@@ -311,7 +311,11 @@ impl Firmware {
             self.release_m5_gating_hold();
         }
         self.stop_m5_thermal();
-        self.m5_effort.lock().reset();
+        {
+            let mut st = self.m5_effort.lock();
+            st.reset();
+            self.m5_effort_fast.invalidate();
+        }
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);

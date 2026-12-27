@@ -552,6 +552,7 @@ pub(crate) struct Firmware {
     clpc_set_lock: Mutex<()>,
     #[pin]
     m5_effort: SpinLockIrq<power::M5Effort>,
+    m5_effort_fast: power::M5EffortFastpath,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.

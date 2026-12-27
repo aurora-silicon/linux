@@ -21914,6 +21914,241 @@ mod tests {
         }
     }
 
+    /// Warm profile upgrades and light-to-heavy GPU transitions on M5 Pro/Max/Ultra must not
+    /// stay trapped at a low 40 W ceiling once cooling or workload headroom increases.
+    #[test]
+    fn test_m5_thermal_ceiling_recovery() {
+        use fw::{M5PowerProfile::{Balanced, LowPower, Performance}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+        const MAX_MW: u32 = 196_098;
+
+        /* 1. Warm upgrade LowPower (25 W) -> Performance while temp = 98 C (< target):
+         *    budget unlocks to MAX_MW immediately instead of re-latching a 40 W ceiling. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=16u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, 25_000, false, 30_000, LowPower, Some(98_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(live <= 30_000);
+        let (upg_pub, upg_fan) = st.step(
+            TARGET, live, MAX_MW, 25_000, false, 0, Performance, Some(98_000), false, 17 * T,
+        );
+        eqs!(upg_pub => Some(MAX_MW));
+        checks!(upg_fan.is_some_and(|f| f.permille == 1000));
+        live = MAX_MW;
+        /* Next tick sees the real heavy draw (110 W): ceiling reflects 110 W, not 40 W. */
+        let (next_pub, _) = st.step(
+            TARGET, live, MAX_MW, 110_000, false, 0, Performance, Some(98_000), false, 18 * T,
+        );
+        let next_mw = ok!(next_pub);
+        checks!(st.ceiling_mw() >= 110_000, next_mw >= 66_000);
+
+        /* 2. Warm upgrade Balanced -> Performance while already above target (101 C):
+         *    ceiling unlocks to MAX_MW (never trapped at 60 W), and cooling below target
+         *    climbs smoothly past the old Balanced power. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=20u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, 60_000, false, 0, Balanced, Some(100_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        let pre_upg = live;
+        if let Some(b) = st.step(
+            TARGET, live, MAX_MW, 60_000, false, 0, Performance, Some(101_000), false, 21 * T,
+        ).0 {
+            live = b;
+        }
+        eqs!(st.ceiling_mw() => i64::from(MAX_MW));
+        for i in 22..=120u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(live > pre_upg + 30_000);
+
+        /* 3. CPU-heated die / light-to-heavy GPU transition (15 W draw hits 96 C -> latches
+         *    40 W ceiling, then GPU ramps heavy while die stays at 95 C >= 93 C release):
+         *    ceiling_mw and budget must climb past 80 W instead of pinning at 40 W. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=4u64 {
+            let _ = st.step(
+                TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(94_000), false, i * T,
+            );
+        }
+        if let Some(b) = st.step(
+            TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(96_000), false, 5 * T,
+        ).0 {
+            live = b;
+        }
+        eqs!(st.ceiling_mw() => 40_000);
+        for i in 6..=150u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(st.ceiling_mw() > 80_000, live > 80_000);
+        /* Dropping below target - 7 C (93 C) releases back to MAX_MW. */
+        let mut released = false;
+        for i in 151..=160u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(92_000), false, i * T,
+            ).0 {
+                live = b;
+                if live == MAX_MW {
+                    released = true;
+                    break;
+                }
+            }
+        }
+        checks!(released);
+    }
+
+    /// `SignalBatch` defers `dma_fence_signal` and `SksmQos::complete` until `flush()`,
+    /// and cleanly splits bursts larger than `SIGNAL_BATCH_SIZE` across multiple passes.
+    #[test]
+    fn test_signal_batch_defers_signaling_and_qos() {
+        use fence::{FwTimes, SignalBatch, SIGNAL_BATCH_SIZE};
+        use kernel::dma_fence::RawDmaFence;
+        use qos::{QosOwner, SksmQos};
+
+        let qos = ok!(kernel::sync::Arc::pin_init(SksmQos::new(), GFP_KERNEL));
+        let mut table = kbuf!(0x1000);
+        qos.set_table(table.as_mut_ptr());
+        let slot = stamp_slot!(44);
+        let owner = [QosOwner { qid: 44, qos: 44, dm: 2 }];
+
+        let ticks = [100u64, 250, 0, 0];
+        let mut prep = ok!(slot.prepare(true));
+        let (f1, s1) = ok!(slot.push_full(&mut prep, None, FwTimes::M5Compute([100, 250])));
+        checks!(qos.publish(&owner, 0x1234_0000, 3, 0x2000), slot.set_qos(s1, &qos, &owner));
+        let mut prep2 = ok!(slot.prepare(true));
+        let (f2, s2) = ok!(slot.push_full(&mut prep2, None, FwTimes::M5Render(ticks.as_ptr())));
+        checks!(qos.publish(&owner, 0x1234_0000, 3, 0x2000), slot.set_qos(s2, &qos, &owner));
+
+        let mut batch = SignalBatch::new();
+        let mut passes = 0u32;
+        let (retired, more) = slot.retire_hardirq_into(s2, 1, &mut batch, |_, _, _| {
+            passes += 1;
+        });
+        /* Slot ring retired and fw_times consumed, but neither fences nor QoS flushed yet. */
+        eqs!(
+            retired => 2, more => false, passes => 2, slot.in_flight() => 0,
+            batch.len() => 2, batch.qos_len() => 2,
+            qos_row(&table, 44) => [44, 3],
+        );
+        checks!(!shim::fence_is_signaled(f1.raw()), !shim::fence_is_signaled(f2.raw()));
+
+        /* Flushing strictly outside slot locks completes QoS and signals all fences. */
+        batch.flush();
+        eqs!(batch.len() => 0, batch.qos_len() => 0, qos_row(&table, 44) => [0xff, 0]);
+        checks!(shim::fence_is_signaled(f1.raw()), shim::fence_is_signaled(f2.raw()));
+
+        /* Burst exceeding SIGNAL_BATCH_SIZE splits cleanly across two flushes. */
+        let total = SIGNAL_BATCH_SIZE + 8;
+        let mut fences = ok!(KVec::with_capacity(total, GFP_KERNEL));
+        let mut last_s = 0u64;
+        for _ in 0..total {
+            let (f, s) = ok!(slot.push(true));
+            ok!(fences.push(f, GFP_KERNEL));
+            last_s = s;
+        }
+        let (r1, more1) = slot.retire_hardirq_into(last_s, 2, &mut batch, |_, _, _| {});
+        eqs!(r1 as usize => SIGNAL_BATCH_SIZE, more1 => true, batch.len() => SIGNAL_BATCH_SIZE);
+        checks!(batch.is_full());
+        batch.flush();
+        let (r2, more2) = slot.retire_hardirq_into(last_s, 2, &mut batch, |_, _, _| {});
+        eqs!(r2 as usize => 8, more2 => false, batch.len() => 8, slot.in_flight() => 0);
+        batch.flush();
+        checks!(fences.iter().all(|f| shim::fence_is_signaled(f.raw())));
+    }
+
+    /// `M5EffortFastpath` serves steady-state queries lock-free and falls back on every
+    /// bound, waiter, hold-expiry, refresh, or invalidation edge.
+    #[test]
+    fn test_m5_effort_fastpath_transitions() {
+        use power::{
+            m5_submission_effort, M5Effort, M5EffortFastpath, EFFORT_FASTPATH_REFRESH_NS,
+            EFFORT_IDLE_HOLD_NS, FULL_EFFORT,
+        };
+
+        let mut st = M5Effort::new();
+        let fast = M5EffortFastpath::new();
+        let slow = |st: &mut M5Effort,
+                    fast: &M5EffortFastpath,
+                    now: u64,
+                    bound: bool,
+                    w: (u32, u64),
+                    cw: (u32, u64)| {
+            st.note_bound(bound);
+            st.note_waiters(now, w);
+            st.note_compute_waiters(now, cw);
+            let eff = m5_submission_effort(true, st);
+            st.note_published(eff);
+            let until = st.fastpath_valid_until(now, eff, w, cw);
+            fast.publish(eff, until, w.1, cw.1, bound);
+            (eff, w.1)
+        };
+
+        /* Cold cache misses. */
+        eqs!(fast.try_fast(1_000, false, (0, 0), (0, 0)) => None);
+
+        /* Light steady state (effort = 0): hits lock-free, misses on bound or any waiter. */
+        eqs!(slow(&mut st, &fast, 1_000, false, (0, 0), (0, 0)) => (0, 0));
+        eqs!(
+            fast.try_fast(2_000, false, (0, 0), (0, 0)) => Some((0, 0)),
+            fast.try_fast(2_000, true, (0, 0), (0, 0)) => None,
+            fast.try_fast(2_000, false, (1, 0), (0, 0)) => None,
+            fast.try_fast(2_000, false, (0, 1), (0, 0)) => None,
+            fast.try_fast(2_000, false, (0, 0), (1, 0)) => None,
+            fast.try_fast(2_000, false, (0, 0), (0, 1)) => None,
+        );
+
+        /* Sustained GPU bound steady state: hits until bound drops or a waiter appears. */
+        eqs!(slow(&mut st, &fast, 10_000, true, (0, 0), (0, 0)) => (FULL_EFFORT, 0));
+        eqs!(
+            fast.try_fast(1_000_000_000, true, (0, 0), (0, 0)) => Some((FULL_EFFORT, 0)),
+            fast.try_fast(1_000_000_000, false, (0, 0), (0, 0)) => None,
+            fast.try_fast(1_000_000_000, true, (0, 1), (0, 0)) => None,
+        );
+
+        /* Waiter hold window: hits strictly before expiry and misses at exact expiry. */
+        let t0 = 100_000_000u64;
+        eqs!(slow(&mut st, &fast, t0, false, (0, 1), (0, 0)) => (FULL_EFFORT, 1));
+        eqs!(
+            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS - 1, false, (0, 1), (0, 0))
+                => Some((FULL_EFFORT, 1)),
+            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => None,
+        );
+        eqs!(slow(&mut st, &fast, t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => (0, 1));
+
+        /* Continuous blocked waiter: hits for REFRESH_NS then misses to refresh last_wait_ns. */
+        let t1 = 200_000_000u64;
+        eqs!(slow(&mut st, &fast, t1, false, (1, 2), (0, 0)) => (FULL_EFFORT, 2));
+        eqs!(
+            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS - 1, false, (1, 2), (0, 0))
+                => Some((FULL_EFFORT, 2)),
+            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS, false, (1, 2), (0, 0)) => None,
+        );
+
+        /* Invalidation forces slow path. */
+        fast.invalidate();
+        eqs!(fast.try_fast(t1 + 1, false, (1, 2), (0, 0)) => None);
+    }
+
     #[test]
     fn test_debugfs_power_offsets_and_buffer_helpers() {
         eqs!(
@@ -22785,5 +23020,158 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_pending_fences_capture_take_and_clear() {
+        use kernel::dma_fence::RawDmaFence;
+        let comp_slot = stamp_slot!(26, 0);
+        let rend_slot = stamp_slot!(27, 0);
+        let foreign_slot = stamp_slot!(28, 0);
+        let (fc, sc) = ok!(comp_slot.push(true));
+        let (fr, sr) = ok!(rend_slot.push(false));
+        let (ff, sf) = ok!(foreign_slot.push(true));
+
+        let mut pf = queue::PendingFences::empty();
+        assert!(pf.take().is_none());
+
+        pf.capture(
+            [Some(fc.clone()), None, None],
+            [Some(fr.clone()), None],
+            [Some(ff.clone()), None, None],
+        );
+        let (comp, rend, foreign) = ok!(pf.take());
+        assert!(pf.take().is_none());
+        eqs!(
+            comp[0].as_ref().map(|f| f.raw()) => Some(fc.raw()),
+            rend[0].as_ref().map(|f| f.raw()) => Some(fr.raw()),
+            foreign[0].as_ref().map(|f| f.raw()) => Some(ff.raw()),
+        );
+        drop((comp, rend, foreign));
+
+        // Contrasting error/rollback path: clear() drops all captured references immediately.
+        pf.capture(
+            [Some(fc.clone()), None, None],
+            [Some(fr.clone()), None],
+            [Some(ff.clone()), None, None],
+        );
+        pf.clear();
+        assert!(pf.take().is_none());
+        eqs!(
+            comp_slot.retire_hardirq(sc, 1) => 1,
+            rend_slot.retire_hardirq(sr, 1) => 1,
+            foreign_slot.retire_hardirq(sf, 1) => 1,
+        );
+        // SAFETY: local `Fence` handles are live for the duration of this test.
+        unsafe {
+            eqs!(
+                (*fc.raw()).refcount.refcount.refs.counter => 1,
+                (*fr.raw()).refcount.refcount.refs.counter => 1,
+                (*ff.raw()).refcount.refcount.refs.counter => 1,
+            );
+        }
+    }
+
+    #[test]
+    fn test_timeline_burst_gc_and_multileaf_progress_order() {
+        use kernel::dma_fence::{FenceChain, RawDmaFence};
+        let slot_a = stamp_slot!(29, 0);
+        let slot_b = stamp_slot!(30, 0);
+        let (w0, c0) = shim::out_waiters();
+
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+
+        // 1) Multi-leaf M5 anchor over final_fence: completed_timeline must already reflect
+        //    point 1 as soon as anchor_fence signals, without false waiter counting.
+        let (fa1, sa1) = ok!(slot_a.push(true));
+        let (fb1, sb1) = ok!(slot_b.push(false));
+        let leaves = [fa1.raw(), fb1.raw()];
+        let final_fence = ok!(shim::OutFence::new()).arm(&leaves, None);
+        let anchor_fence = ok!(shim::OutFence::new()).arm_exported(
+            &[final_fence.raw()], None, false,
+        );
+        so.add_point(ok!(FenceChain::new()), &anchor_fence, 1);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &anchor_fence, &final_fence, 1);
+        let prev_head = ok!(so.fence_get());
+        let scope_prev = ok!(tl.scope_prev(&prev_head));
+        let (fa2, sa2) = ok!(slot_a.push(true));
+        let scope_next = ok!(shim::OutFence::new()).arm_exported(
+            &[scope_prev.raw(), fa2.raw()], None, false,
+        );
+        eqs!(shim::out_waiters() => (w0, c0));
+        // SAFETY: `anchor_fence` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(anchor_fence.raw()) };
+        eqs!(shim::out_waiters() => (w0 + 1, c0 + 1));
+
+        eqs!(slot_a.retire_hardirq(sa1, 1) => 1);
+        assert!(!shim::fence_is_signaled(anchor_fence.raw()));
+        eqs!(slot_b.retire_hardirq(sb1, 1) => 1);
+        ok!(shim::fence_wait(anchor_fence.raw(), 1000));
+        eqs!(shim::out_waiters() => (w0, c0 + 1), page.completed_timeline => 1);
+        eqs!(slot_a.retire_hardirq(sa2, 1) => 1);
+        ok!(shim::fence_wait(scope_next.raw(), 1000));
+        drop((anchor_fence, final_fence, prev_head, scope_prev, scope_next, fa1, fb1, fa2));
+
+        // 2) Unsignaled submit burst (40 queued arms) followed by retirement: rate-limited GC
+        //    still collects every signaled inner_chain link on the next arm after completions.
+        let mut page_burst = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so_b = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page_burst` outlives `tl_b` and `tl_b.detach()` runs before `page_burst` drops.
+        let tl_b = ok!(unsafe {
+            shim::ProgressTimeline::new(&raw mut page_burst.completed_timeline)
+        });
+        let (f_first, _s_first) = ok!(slot_a.push(true));
+        let mut last_stamp = 0u64;
+        {
+            let a1 = ok!(shim::OutFence::new()).arm_exported(&[f_first.raw()], None, true);
+            so_b.add_point(ok!(FenceChain::new()), &a1, 1);
+            tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a1, &f_first, 1);
+        }
+        for pt in 2u64..=40 {
+            let (fk, sk) = ok!(slot_a.push(true));
+            last_stamp = sk;
+            let ak = ok!(shim::OutFence::new()).arm_exported(&[fk.raw()], None, true);
+            so_b.add_point(ok!(FenceChain::new()), &ak, pt);
+            tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &ak, &fk, pt);
+        }
+        eqs!(slot_a.retire_hardirq(last_stamp, 1) => 40);
+        eqs!(page_burst.completed_timeline => 40);
+        // One more arm after done_seq advanced must GC the entire signaled inner_chain.
+        let (f41, s41) = ok!(slot_a.push(true));
+        let a41 = ok!(shim::OutFence::new()).arm_exported(&[f41.raw()], None, true);
+        so_b.add_point(ok!(FenceChain::new()), &a41, 41);
+        tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a41, &f41, 41);
+        // SAFETY: `f_first` is a live `dma_fence` reference owned by this test.
+        let first_refs = unsafe { (*f_first.raw()).refcount.refcount.refs.counter };
+        eqs!(first_refs => 1);
+        eqs!(slot_a.retire_hardirq(s41, 1) => 1);
+        ok!(shim::fence_wait(a41.raw(), 1000));
+
+        // 3) Out-of-order completion (point 43 completes before point 42): done_seq advances on
+        //    the out-of-order completion and timeline completes cleanly once point 42 finishes.
+        let (f42, s42) = ok!(slot_b.push(false));
+        let (f43, s43) = ok!(slot_a.push(true));
+        let a42 = ok!(shim::OutFence::new()).arm_exported(&[f42.raw()], None, false);
+        so_b.add_point(ok!(FenceChain::new()), &a42, 42);
+        tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a42, &f42, 42);
+        let a43 = ok!(shim::OutFence::new()).arm_exported(&[f43.raw()], None, true);
+        so_b.add_point(ok!(FenceChain::new()), &a43, 43);
+        tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a43, &f43, 43);
+        eqs!(slot_a.retire_hardirq(s43, 1) => 1);
+        ok!(shim::fence_wait(a43.raw(), 1000));
+        eqs!(page_burst.completed_timeline => 41);
+        eqs!(slot_b.retire_hardirq(s42, 1) => 1);
+        ok!(shim::fence_wait(a42.raw(), 1000));
+        eqs!(page_burst.completed_timeline => 43);
+
+        tl_b.detach();
+        tl.detach();
     }
 }
