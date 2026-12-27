@@ -1358,7 +1358,8 @@ def main():
         start = ch9.index("struct usb_" + kind + "_descriptor {")
         program += ch9[start:ch9.index(";", ch9.index("}", start)) + 1] + "\n"
     program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS
-    program += functions(states, ["dwc3_apple_state_for_role"])
+    program += functions(states, ["dwc3_apple_state_for_role"],
+                         ["dwc3_apple_s2idle_should_stop"])
     # The PHY capability query replaced the machine check on newer kernels.
     if "dwc3_apple_t6050_wants_keep(" in glue:
         program += functions(glue, ["dwc3_apple_t6050_wants_keep"])
@@ -1375,7 +1376,7 @@ def main():
         "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
         "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
         "dwc3_apple_sleep_prepare_work", "dwc3_apple_pm_prepare", "dwc3_apple_suspend",
-    ])
+    ], ["dwc3_apple_role_set", "dwc3_apple_role_get"])
     program += functions(glue, ["dwc3_apple_ss_check"])
     program += DISPLAY_MOCKS
     program += functions(fabric, ["dcp_t6041_ext_v27", "dcp_typec_route_phy_on",
@@ -1422,7 +1423,7 @@ def main():
                                "disk_openers(dev_to_disk(dev)) >= 0)", "not ok 13 "),
         "skip-shared-root": ("{ hcd, hcd->shared_hcd }", "{ hcd }", "not ok 11 "),
         "skip-primary-root": ("{ hcd, hcd->shared_hcd }", "{ hcd->shared_hcd }", "not ok 11 "),
-        "ignore-stop-option": ("!READ_ONCE(s2idle_stop)", "false", "not ok 12 "),
+        "ignore-stop-option": ("READ_ONCE(s2idle_stop)", "true", "not ok 12 "),
         "unknown-host-empty": ("bool attached = true;", "bool attached = false;", "not ok 12 "),
         "empty-host-kept": ("attached = false;", "attached = true;", "not ok 12 "),
         "lost-tunnel-role": ("if (!appledwc->sleep_tunnel)\n\t\tappledwc->sleep_tunnel_role = USB_ROLE_HOST;",
