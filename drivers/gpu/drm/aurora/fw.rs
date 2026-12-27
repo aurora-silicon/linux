@@ -10982,6 +10982,82 @@ impl Firmware {
         }
     }
 
+    /// Publish an M5 compute work-ring slot and advance the KSM host port under a single
+    /// `sksm_tx` lock, avoiding a second lock round trip.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_sksm_m5_compute_and_work(
+        &self,
+        room: &mut RingRoom<'_>,
+        queue_va: u64,
+        qid: u32,
+        items_end: u16,
+        ring_low_va: u64,
+        prio: u8,
+        configure: bool,
+    ) -> Result {
+        let do_ksm = !self.spec.is_j813_forms();
+        let ksm_ok = !do_ksm
+            || (qid < 128
+                && !self.sgx_base.is_null()
+                && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64);
+        let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
+        let payload = (3u64 << 60) | (ring_low_va & 0x0000_07ff_ffff_ffe0) | ksm_prio_term(prio);
+        let (low, high) = qid_mask(qid);
+        let newly_held = {
+            let mut tx = self.sksm_tx.lock();
+            let ch = room.take(&mut tx.work_reserved);
+            let prod = tx.work_prod[ch] & 0xff;
+            let next = (prod + 1) & 0xff;
+            let st = tx.work_states[ch];
+            // SAFETY: `try_reserve` checked the ring; `prod < 256` and `st` is device-lifetime.
+            unsafe {
+                self.write_work_slot(
+                    tx.work_rings[ch], prod, queue_va, (ch % 3) as u32, qid, items_end, false,
+                );
+            }
+            tx.work_prod[ch] = next;
+            // Complete `clean_range_nodsb` (`dc cvac`) and prior descriptor, item-ring, and
+            // QoS stores before publishing `work_states.producer`.
+            shim::dsb_sy();
+            // SAFETY: `st` is the ring's valid device-lifetime `FwRingState`.
+            unsafe { core::ptr::write_volatile(&raw mut (*st).producer, next.to_le()); }
+            // Order the Normal-NC `producer` store before KSM Device MMIO (or mailbox doorbell).
+            shim::dsb_st();
+            if do_ksm && ksm_ok {
+                // SAFETY: `sgx_base` is non-null and covers `SGX_G17_GATING_CTRL + 4` above.
+                unsafe {
+                    let wr64 = |off: usize, val: u64| {
+                        core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
+                    };
+                    let already_held = self.hold_m5_gating_locked(false);
+                    if configure {
+                        wr64(0x21080, high);
+                        wr64(0x21078, low);
+                        wr64(0x4090, tag);
+                        wr64(0x4098, payload);
+                        wr64(0x21070, high);
+                        wr64(0x21068, low);
+                    }
+                    self.m5_ksm_advance_locked(qid);
+                    if !already_held {
+                        self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
+                        self.m5_gating_held.store(true, Ordering::Release);
+                        self.debugfs_state.set_gating_held(true);
+                    }
+                    shim::dsb_sy();
+                    !already_held
+                }
+            } else {
+                false
+            }
+        };
+        if do_ksm && !ksm_ok {
+            return Err(EINVAL);
+        }
+        self.arm_m5_gating_idle_if_needed(newly_held);
+        Ok(())
+    }
+
     pub(crate) fn sksm_submit_m5_compute(
         &self, qid: u32, ring_low_va: u64, prio: u8, configure: bool, advance: bool,
     ) -> Result {
@@ -11436,7 +11512,7 @@ impl Firmware {
                 let slot_ptr = base.add(off_slots + idx);
                 let cur = core::ptr::read_volatile(slot_ptr);
                 core::ptr::write_volatile(slot_ptr, cur.wrapping_add(submissions));
-                shim::dsb_sy();
+                shim::dsb_st();
                 return;
             }
         }
@@ -11659,43 +11735,77 @@ impl Firmware {
         shim::dsb_sy();
     }
 
+    /// Publish an M5 render work-ring pair and advance the KSM host ports under a single
+    /// `sksm_tx` lock, avoiding a second lock round trip.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sksm_submit_m5_render_pair(
-        &self, fs_qid: u32, fs_kick_gva: u64, ta_qid: u32, ta_kick_gva: u64, prio: u8,
-        configure: bool, invalidate: bool,
+    pub(crate) fn submit_sksm_m5_render_pair_and_work(
+        &self,
+        room: &mut RingRoom<'_>,
+        fs_qva: u64,
+        fs_qid: u32,
+        fs_end: u16,
+        fs_kick_gva: u64,
+        ta_qva: u64,
+        ta_qid: u32,
+        ta_end: u16,
+        ta_kick_gva: u64,
+        prio: u8,
+        configure: bool,
     ) {
-        if self.spec.is_j813_forms() { return; }
-        if self.sgx_base.is_null() || self.sgx_size <= (regs::SGX_G17_GATING_CTRL + 4) as u64 {
-            return;
-        }
+        let do_ksm = !self.spec.is_j813_forms()
+            && !self.sgx_base.is_null()
+            && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64;
         let term = ksm_prio_term(prio);
         let newly_held = {
-            let _tx = self.sksm_tx.lock();
-            // SAFETY: bounds checked above.
+            let mut tx = self.sksm_tx.lock();
+            let ch = room.take(&mut tx.work_reserved);
+            let _ = room.take(&mut tx.work_reserved);
+            let p0 = tx.work_prod[ch] & 0xff;
+            let p1 = (p0 + 1) & 0xff;
+            let next = (p0 + 2) & 0xff;
+            let st = tx.work_states[ch];
+            // SAFETY: `try_reserve` checked the ring; `p0, p1 < 256` and `st` is device-lifetime.
             unsafe {
-                let newly_held = !self.hold_m5_gating_locked(true);
-                let wr64 = |off: usize, val: u64| {
-                    core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
-                };
-                if configure {
-                    for (qid, va, dm) in [(fs_qid, fs_kick_gva, 1u64), (ta_qid, ta_kick_gva, 0u64)] {
-                        let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
-                        let payload = ((dm + 1) << 60) | (va & 0x0000_07ff_ffff_ffe0) | term;
-                        let (low, high) = qid_mask(qid);
-                        if invalidate {
-                            wr64(0x21080, high);
-                            wr64(0x21078, low);
+                self.write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, false);
+                self.write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, false);
+            }
+            tx.work_prod[ch] = next;
+            // Complete `clean_range_nodsb` (`dc cvac`) and prior descriptor, item-ring, and
+            // QoS stores before publishing `work_states.producer`.
+            shim::dsb_sy();
+            // SAFETY: `st` is the ring's valid device-lifetime `FwRingState`.
+            unsafe { core::ptr::write_volatile(&raw mut (*st).producer, next.to_le()); }
+            // Order the Normal-NC `producer` store before KSM Device MMIO (or mailbox doorbell).
+            shim::dsb_st();
+            if do_ksm {
+                // SAFETY: `sgx_base` is non-null and covers `SGX_G17_GATING_CTRL + 4` above.
+                unsafe {
+                    let newly_held = !self.hold_m5_gating_locked(true);
+                    if configure {
+                        let wr64 = |off: usize, val: u64| {
+                            core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
+                        };
+                        let pairs = [
+                            (fs_qid, fs_kick_gva, 1u64),
+                            (ta_qid, ta_kick_gva, 0u64),
+                        ];
+                        for (qid, va, dm) in pairs {
+                            let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
+                            let payload = ((dm + 1) << 60) | (va & 0x0000_07ff_ffff_ffe0) | term;
+                            let (low, high) = qid_mask(qid);
+                            wr64(0x4090, tag);
+                            wr64(0x4098, payload);
+                            wr64(0x21070, high);
+                            wr64(0x21068, low);
                         }
-                        wr64(0x4090, tag);
-                        wr64(0x4098, payload);
-                        wr64(0x21070, high);
-                        wr64(0x21068, low);
                     }
+                    self.m5_ksm_advance_locked(fs_qid);
+                    self.m5_ksm_advance_locked(ta_qid);
+                    shim::dsb_sy();
+                    newly_held
                 }
-                self.m5_ksm_advance_locked(fs_qid);
-                self.m5_ksm_advance_locked(ta_qid);
-                shim::dsb_sy();
-                newly_held
+            } else {
+                false
             }
         };
         self.arm_m5_gating_idle_if_needed(newly_held);
@@ -11716,7 +11826,7 @@ impl Firmware {
                 self.m5_ksm_advance_locked(ta_qid);
                 shim::dsb_sy();
                 let core_pwr = core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>());
-                shim::dsb_sy();
+                shim::dsb_ld();
                 let ok = if (core_pwr & 0xf) == 0 {
                     false
                 } else {

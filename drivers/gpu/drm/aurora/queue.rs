@@ -4151,9 +4151,9 @@ unsafe fn init_sksm_work_node_wc(
         core::ptr::write_volatile(wn_ptr.add(0x10).cast::<u32>(), 0x50u32.to_le());
         let wn_cnt = ctx_cpu.add(wn_cnt_off).cast::<u32>();
         core::ptr::write_volatile(wn_cnt, 0u32);
-        shim::dsb_sy();
+        shim::dsb_st();
         core::ptr::write_volatile(wn_cnt, kicks.to_le());
-        shim::dsb_sy();
+        shim::dsb_st();
     }
 }
 
@@ -4172,7 +4172,7 @@ unsafe fn publish_sksm_work_node_wc(
         let wn_cnt = ctx_cpu.add(0x8200 + wn_idx * 0x40).cast::<u32>();
         core::ptr::write_volatile(wn_cnt, count.to_le());
     }
-    shim::dsb_sy();
+    shim::dsb_st();
 }
 
 /// # Safety
@@ -10771,20 +10771,21 @@ impl Queue {
         sc.desc_item_end[dslot] = Some(sc.item_prod);
         let m5_host = is_m5 && !j813;
         let ring = if m5_host { 0 } else { 1u8 << prio };
-        self.fw.submit_sksm_work_slot(
-            sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16,
-            !m5_host && sc.started & ring == 0,
-        );
         let next = cmds.get(ci + 1);
         let defer = if !m5_host {
+            self.fw.submit_sksm_work_slot(
+                sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16,
+                sc.started & ring == 0,
+            );
             sc.started |= ring;
             if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = pub_now; }
             let busy = !parent_retired && next_shares_split_doorbell(true, next);
             may_defer_doorbell(true, busy, next, false)
         } else {
             self.fw.published_or_lost(
-                self.fw.sksm_submit_m5_compute(
-                    comp_qid, sc.kick_gva, prio, is_first || sleep_reconfig, true,
+                self.fw.submit_sksm_m5_compute_and_work(
+                    sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16,
+                    sc.kick_gva, prio, is_first || sleep_reconfig,
                 ),
                 "M5 compute host port refused",
             );
@@ -11942,7 +11943,7 @@ impl Queue {
                 ),
             );
         } else if j813 {
-            shim::dsb_sy();
+            shim::dsb_st();
             publish_qos(sr);
             if emit_cfg {
                 sr.append_fs_item(fs_cfg_va);
@@ -11982,10 +11983,10 @@ impl Queue {
                 *last = (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1));
             }
         } else {
-            shim::dsb_sy();
+            shim::dsb_st();
             publish_qos(sr);
             let configure = sr.registered != Some(prio);
-            let host_only_done = if m5_pair_busy && !configure && !g17d {
+            if m5_pair_busy && !configure && !g17d {
                 db.flush();
                 // SAFETY: `fs_support` & `ta_support` cover `SKSM_SUPPORT_STAMP_OFF`.
                 let (fs_sp, ta_sp) = unsafe {
@@ -11994,28 +11995,41 @@ impl Queue {
                         sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
                     )
                 };
-                self.fw.sksm_try_advance_m5_render_pair(
+                if self.fw.sksm_try_advance_m5_render_pair(
                     sr.fs_qid, sr.ta_qid, fs_sp, ta_sp, prev_target,
-                )
-            } else {
-                self.fw.sksm_submit_m5_render_pair(
-                    sr.fs_qid, sr.fs_kick_gva, sr.ta_qid, sr.ta_kick_gva, prio, configure, false,
-                );
-                sr.registered = Some(prio);
-                false
-            };
-            if host_only_done {
-                self.fw.note_m5_submission_history(2);
+                ) {
+                    self.fw.note_m5_submission_history(2);
+                } else {
+                    sr.append_ta_item(ta_ann_va);
+                    sr.append_fs_item(fs_ann_va);
+                    sr.publish_item_prods();
+                    sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
+                    sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
+                    self.fw.submit_sksm_work_pair_m5(
+                        sk_room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16, sr.ta_qva,
+                        sr.ta_qid, sr.ta_item_prod as u16, false,
+                    );
+                    self.fw.note_m5_submission_history(2);
+                    db.publish(
+                        DoorbellKey {
+                            compute: false, dm: sksm_render_doorbell_dm(true, false), prio,
+                        },
+                        may_defer_doorbell(
+                            is_m5, rend_busy && m5_pair_busy, cmds.get(ci + 1), drained,
+                        ),
+                    );
+                }
             } else {
                 sr.append_ta_item(ta_ann_va);
                 sr.append_fs_item(fs_ann_va);
                 sr.publish_item_prods();
                 sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                 sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
-                self.fw.submit_sksm_work_pair_m5(
-                    sk_room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16, sr.ta_qva, sr.ta_qid,
-                    sr.ta_item_prod as u16, false,
+                self.fw.submit_sksm_m5_render_pair_and_work(
+                    sk_room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16, sr.fs_kick_gva,
+                    sr.ta_qva, sr.ta_qid, sr.ta_item_prod as u16, sr.ta_kick_gva, prio, configure,
                 );
+                sr.registered = Some(prio);
                 self.fw.note_m5_submission_history(2);
                 db.publish(
                     DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, false), prio },
