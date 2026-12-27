@@ -829,6 +829,18 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 	struct t8152_atc_owners *owners = atc_get_owners(atc);
 	int ret = 0;
 
+	/*
+	 * A dock can leave after its monitor went dark. There is no
+	 * second HPD edge to drive KMS teardown. Retry while parked,
+	 * before taking the lock that deactivation takes on release.
+	 * The PHY keeps refusing shutdown while USB3 needs the port.
+	 */
+	if (atc->cur->dp_parked) {
+		ret = atc_deactivate(disp);
+		if (ret)
+			return ret;
+	}
+
 	mutex_lock(&owners->lock);
 	atc_release_pending_next_locked(disp, atc);
 	/* Keep a monitor on its controller, including while userspace blanks it. */
@@ -849,6 +861,9 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 			atc->cur->hpd_seq = seq;
 		}
 		if (ret)
+			goto out;
+		/* Leave other ports for a controller that can drive them. */
+		if (atc->cur->dp_parked)
 			goto out;
 		/* Unplug powers down in KMS; release on the next poll. */
 		if (!atc->cur->active)
@@ -1598,6 +1613,8 @@ static void t8152_atc_shared_usb3_test(struct kunit *test)
 	struct t8152_atc_test_ctx *ctx = atc_test_setup(test);
 	struct t8152_display disp = {};
 	struct t8152_atc *atc;
+	bool flipped;
+	static const __be32 empty_tunable[1];
 
 	disp.dev = kunit_device_register(test, "t8152-atc-usb3");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, disp.dev);
@@ -1605,6 +1622,7 @@ static void t8152_atc_shared_usb3_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, atc);
 	atc->owners = &ctx->owners;
 	atc->nports = 2;
+	atc->port[1].index = 1;
 	atc->cur = &atc->port[0];
 	atc->cur->lanes = 2;
 	atc->cur->active = true;
@@ -1634,10 +1652,35 @@ static void t8152_atc_shared_usb3_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atc_select(&disp), -EBUSY);
 	KUNIT_EXPECT_PTR_EQ(test, atc->cur, &atc->port[0]);
 	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 0);
+
+	/* Leave another monitor for a free controller while parked. */
+	KUNIT_ASSERT_TRUE(test, atc->cur->dp_parked);
+	ctx->sink[1] = 1;
+	KUNIT_EXPECT_EQ(test, atc_detect(&disp, &flipped), 0);
+	KUNIT_EXPECT_NULL(test, ctx->owners.owner[1]);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->owners.owner[0], disp.dev);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 0);
+
+	/* The dock leaves after HPD went low. No second falling edge. */
+	ctx->sink[1] = 0;
 	ctx->phy_mode_invalid_ret = 0;
-	KUNIT_EXPECT_EQ(test, atc_deactivate(&disp), 0);
+	for (int i = 0; i < 5; i++)
+		KUNIT_EXPECT_EQ(test, atc_detect(&disp, &flipped), 0);
 	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 1);
 	KUNIT_EXPECT_FALSE(test, atc->cur->active);
+	KUNIT_EXPECT_FALSE(test, atc->cur->dp_parked);
+	KUNIT_EXPECT_NULL(test, ctx->owners.owner[0]);
+
+	/* Reconnect the two-lane dock with the plug reversed. */
+	ctx->sink[0] = 1;
+	KUNIT_ASSERT_EQ(test, atc_detect(&disp, &flipped), 1);
+	atc->cur->tunable[0] = empty_tunable;
+	atc->cur->tunable[1] = empty_tunable;
+	atc->cur->next_lanes = 2;
+	atc_set_orientation(&disp, true);
+	KUNIT_EXPECT_EQ(test, atc_activate(&disp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_on_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->dp_start_calls, 2);
 }
 
 static struct kunit_case t8152_atc_test_cases[] = {
