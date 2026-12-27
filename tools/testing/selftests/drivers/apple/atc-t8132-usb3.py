@@ -1122,14 +1122,14 @@ struct dwc3 {
 };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple {
     struct dwc3 dwc; struct device *dev; const struct dwc3_apple_hw *hw;
-    void *mmio_resource,*reset,*usb2_phy;
+    void *mmio_resource,*reset,*usb2_phy; unsigned susp_clk_rate;
     int lock,state; bool core_active,core_exit_pending,reset_pending,shutting_down,fixed_hub;
     unsigned usb2_power_off_pending,usb3_power_off_pending,hub_port;
     bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy, dt_dis_u2_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off,sleep_dead;
     int sleep_pm_lock,sleep_start_work,sleep_stop_work,hub_check;
 };
 #define to_dwc3_apple(d) ((struct dwc3_apple *)(d))
-struct props { bool xhci_run_in_s2idle, usb3_hub_no_u1; };
+struct props { bool xhci_run_in_s2idle, usb3_hub_no_u1; unsigned susp_clk_rate; };
 struct dwc3_probe_data { struct dwc3 *dwc; void *res; bool ignore_clocks_and_resets,skip_core_init_mode;
     int initial_role;struct props properties; };
 struct atcphy_hw { int gen; };

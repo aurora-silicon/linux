@@ -892,6 +892,8 @@ apple_pmgr_clk_collect_nco_wins(struct apple_pmgr_clk_aperture *wins,
 	for_each_compatible_node(np, NULL, "apple,nco") {
 		struct resource res;
 
+		if (!of_device_is_available(np))
+			continue;
 		if (count >= max_wins) {
 			of_node_put(np);
 			break;
@@ -932,6 +934,58 @@ struct apple_pmgr_clk_ap_span {
 	u64 map_start;
 	bool used;
 };
+
+static void apple_pmgr_clk_iounmap(void *base)
+{
+	iounmap((void __iomem *)base);
+}
+
+static void __iomem *apple_pmgr_clk_ioremap_np(struct device *dev,
+					       phys_addr_t addr, size_t size)
+{
+	void __iomem *base;
+
+	base = ioremap_np(addr, size);
+	if (!base)
+		return NULL;
+	if (devm_add_action_or_reset(dev, apple_pmgr_clk_iounmap,
+				     (__force void *)base))
+		return NULL;
+
+	return base;
+}
+
+bool apple_pmgr_clk_calc_map_span(const struct apple_pmgr_clk_aperture *ap,
+				  u64 min_addr, u64 max_end,
+				  u64 *out_start, u64 *out_end)
+{
+	u64 ap_end, aligned_start, aligned_end;
+	u64 map_start, map_end;
+
+	if (!ap || !ap->size || !out_start || !out_end)
+		return false;
+	if (check_add_overflow(ap->start, ap->size, &ap_end))
+		return false;
+	if (min_addr >= max_end || min_addr < ap->start || max_end > ap_end)
+		return false;
+
+	aligned_start = round_down(min_addr, PAGE_SIZE);
+	map_start = max_t(u64, ap->start, aligned_start);
+
+	if (max_end > U64_MAX - (PAGE_SIZE - 1))
+		aligned_end = ap_end;
+	else
+		aligned_end = round_up(max_end, PAGE_SIZE);
+	map_end = min_t(u64, ap_end, aligned_end);
+
+	if (map_end <= map_start)
+		return false;
+
+	*out_start = map_start;
+	*out_end = map_end;
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_pmgr_clk_calc_map_span);
 
 static int apple_pmgr_clk_map_die0_mmio(struct device *dev,
 					const struct apple_pmgr_clk_adt *adt,
@@ -978,24 +1032,24 @@ static int apple_pmgr_clk_map_die0_mmio(struct device *dev,
 	}
 
 	for (i = 0; i < adt->num_apertures; i++) {
-		u64 ap_start = adt->apertures[i].start;
-		u64 ap_end = ap_start + adt->apertures[i].size;
 		u64 map_start, map_end;
 
 		if (!spans[i].used)
 			continue;
 
-		map_start = max_t(u64, ap_start, round_down(spans[i].min_addr, PAGE_SIZE));
-		map_end = min_t(u64, ap_end, round_up(spans[i].max_end, PAGE_SIZE));
-		if (map_end <= map_start)
+		if (!apple_pmgr_clk_calc_map_span(&adt->apertures[i],
+						  spans[i].min_addr,
+						  spans[i].max_end,
+						  &map_start, &map_end))
 			continue;
 
 		/*
 		 * Shared PMGR clock apertures overlap apple,nco, apple-pmgr-misc,
-		 * and apple-sleep; map read-only consumers without claiming the
-		 * region exclusively.
+		 * and apple-sleep; map read-only consumers non-posted without
+		 * claiming the region exclusively.
 		 */
-		spans[i].base = devm_ioremap(dev, map_start, map_end - map_start);
+		spans[i].base = apple_pmgr_clk_ioremap_np(dev, map_start,
+							  map_end - map_start);
 		if (!spans[i].base) {
 			ret = -ENOMEM;
 			goto out_free;

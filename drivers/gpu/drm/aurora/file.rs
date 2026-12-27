@@ -343,11 +343,45 @@ fn take_retired_timestamps(fw: &Firmware, vms: &[(Arc<Vm>, Queues)]) -> TsDropLi
     retired
 }
 
-/// Frees up to `target` bytes of GPU memory and returns the bytes freed: first objects userspace
-/// advised `DONTNEED`, on any VM, then idle objects of the idle VMs other than `requester`.
+/// Frees GPU memory in two stages: first objects userspace advised `DONTNEED` on any VM up to
+/// `purge_target`, then (if still short) idle objects of idle VMs other than `requester` up to
+/// `idle_after_purge(purged)`. Returns `(total_freed, target_met)`.
 /// Direct reclaim gets here with any lock held, so this only tries the locks it needs and drops
 /// no reference to a VM, a queue or an object. `release` gets the retired timestamp mappings
 /// before the second pass, and must leave them to a work item if it runs in reclaim.
+fn reclaim_vms_split(
+    fw: &Firmware,
+    vms: &[(Arc<Vm>, Queues)],
+    requester: Option<&Arc<Vm>>,
+    purge_target: u64,
+    idle_after_purge: impl FnOnce(u64) -> u64,
+    reaper: Option<&TsReaper>,
+    release: impl FnOnce(TsDropList),
+) -> (u64, bool) {
+    let purged = free_from(vms.iter(), purge_target, |(vm, _), want| {
+        vm.purge_advised_pages(want, reaper)
+    });
+    if purged >= purge_target {
+        return (purged, true);
+    }
+    let idle_target = idle_after_purge(purged);
+    if idle_target == 0 {
+        return (purged, true);
+    }
+    release(take_retired_timestamps(fw, vms));
+    let others = vms
+        .iter()
+        .filter(|(vm, _)| requester.is_none_or(|own| !Arc::ptr_eq(own, vm)));
+    let evicted = free_from(others, idle_target, |(vm, queues), want| {
+        vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, |attached| {
+            queues_drained(fw, vm, queues, attached)
+        })
+    });
+    (purged.saturating_add(evicted), evicted >= idle_target)
+}
+
+/// Frees up to `target` bytes of GPU memory and returns the bytes freed: first objects userspace
+/// advised `DONTNEED`, on any VM, then idle objects of the idle VMs other than `requester`.
 fn reclaim_vms(
     fw: &Firmware,
     vms: &[(Arc<Vm>, Queues)],
@@ -356,22 +390,16 @@ fn reclaim_vms(
     reaper: Option<&TsReaper>,
     release: impl FnOnce(TsDropList),
 ) -> u64 {
-    let purged = free_from(vms.iter(), target, |(vm, _), want| {
-        vm.purge_advised_pages(want, reaper)
-    });
-    if purged >= target {
-        return purged;
-    }
-    release(take_retired_timestamps(fw, vms));
-    let others = vms
-        .iter()
-        .filter(|(vm, _)| requester.is_none_or(|own| !Arc::ptr_eq(own, vm)));
-    let evicted = free_from(others, target - purged, |(vm, queues), want| {
-        vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, |attached| {
-            queues_drained(fw, vm, queues, attached)
-        })
-    });
-    purged.saturating_add(evicted)
+    reclaim_vms_split(
+        fw,
+        vms,
+        requester,
+        target,
+        |purged| target.saturating_sub(purged),
+        reaper,
+        release,
+    )
+    .0
 }
 
 /// Frees the render pool of the first of `vms` that has submitted nothing for `idle`, or tells
@@ -555,23 +583,60 @@ impl IdleVms {
         })
     }
 
+    fn snapshot_candidates(&self) -> KVec<(Arc<Vm>, Queues)> {
+        /* An ioctl may free a VM, so it can work on references and leave the list unlocked. Wait
+         * for a shrinker scan that has the list: skipping the pass could refuse an allocation
+         * that idle memory still covers. */
+        let mut snapshot = KVec::new();
+        let list = self.candidates.lock();
+        for (vm, queues) in list.iter() {
+            if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() {
+                break;
+            }
+        }
+        snapshot
+    }
+
     fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, incoming: u64) {
         if reg.ledger.pressed() {
             reg.fw.request_pressure_shrink();
         }
         let target = reg.ledger.scan_target(incoming);
-        if target == 0 { return; }
-        /* An ioctl may free a VM, so it can work on references and leave the list unlocked. Wait
-         * for a shrinker scan that has the list: skipping the pass could refuse an allocation
-         * that idle memory still covers. */
-        let mut snapshot = KVec::new();
-        {
-            let list = self.candidates.lock();
-            for (vm, queues) in list.iter() {
-                if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
-            }
+        if target == 0 {
+            return;
         }
+        let snapshot = self.snapshot_candidates();
         if reclaim_vms(&reg.fw, &snapshot, requester, target, None, drop) < target {
+            reg.fw.request_pressure_shrink();
+        }
+    }
+
+    /// Unthrottled fallback reclaim run once before rejecting a VM-private allocation for
+    /// insufficient headroom. First purges `DONTNEED` buffers up to `adm.shortfall` (freeing
+    /// RAM 1:1), then evicts idle VMs up to `adm.idle_target_after_purge(purged)`.
+    fn reclaim_shortfall(
+        &self,
+        reg: &AuroraRegData<'_>,
+        requester: Option<&Arc<Vm>>,
+        adm: gem::PrivateAdmission,
+    ) {
+        if reg.ledger.pressed() {
+            reg.fw.request_pressure_shrink();
+        }
+        if adm.shortfall == 0 || reg.ledger.held_bytes() == 0 {
+            return;
+        }
+        let snapshot = self.snapshot_candidates();
+        let (_freed, met) = reclaim_vms_split(
+            &reg.fw,
+            &snapshot,
+            requester,
+            adm.shortfall,
+            |purged| adm.idle_target_after_purge(purged),
+            None,
+            drop,
+        );
+        if !met {
             reg.fw.request_pressure_shrink();
         }
     }
@@ -1108,7 +1173,9 @@ impl AuroraFile {
             None
         };
 
-        let private_uid = vm_opt.as_ref().filter(|_| vm_private && reg.ledger.capacity != 0)
+        let private_uid = vm_opt
+            .as_ref()
+            .filter(|_| vm_private && reg.ledger.capacity != 0)
             .map(|vm| vm.uid());
         let bo = gem::create_user_bo(
             dev,
@@ -1118,17 +1185,21 @@ impl AuroraFile {
             private_uid,
             &reg.ledger,
             &file.inner().mem,
+            |aligned_size| {
+                // The new shmem object is committed but has no pages yet. Give other VMs
+                // a chance to shed backing before sampling physical + swap headroom, and
+                // run one unthrottled shortfall reclaim before refusing with ENOMEM.
+                gem::admit_private_with_reclaim(
+                    &reg.ledger,
+                    aligned_size,
+                    crate::shim::mem_headroom,
+                    || reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size),
+                    |adm| reg.idle.reclaim_shortfall(reg, vm_opt.as_ref(), adm),
+                )
+            },
         )?;
         let aligned_size = bo.size() as u64;
-        // The new shmem object is charged but has no pages yet. Give
-        // other VMs a chance to shed backing before sampling headroom,
-        // including for clients that bind in a separate ioctl.
-        if private_uid.is_some() {
-            reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size);
-            if !reg.ledger.fits(aligned_size, crate::shim::available_bytes) {
-                return Err(ENOMEM);
-            }
-        } else if bind_on_create {
+        if private_uid.is_none() && bind_on_create {
             // Fixed charges already contribute to device_used().
             reg.idle.reclaim(reg, vm_opt.as_ref(), 0);
         }
