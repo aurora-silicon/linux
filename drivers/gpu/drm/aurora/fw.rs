@@ -3991,8 +3991,14 @@ fw_work_cb! {
     tier3_event_work_cb => |fw| {
         let rt = fw.tier3.lock().clone();
         if let Some(rt) = rt {
-            let more = rt.service_events(|cs, rs| fw.retire_tier3_slots_values(cs, rs));
-            if more {
+            let more = rt.service_events(
+                |cs, rs| fw.retire_tier3_slots_values(cs, rs),
+                || fw.is_healthy(),
+            );
+            if !rt.healthy.load(Ordering::Acquire) {
+                /* The parked VMs below still need their verdict: no later event may come. */
+                fw.fail_stop("Tier 3 recovery failed");
+            } else if more {
                 queue_work(&fw.tier3_event_work);
             } else if rt.recheck_due() {
                 // A wakeup can cover a compute or render batch of which only a prefix
@@ -7629,6 +7635,11 @@ impl Firmware {
 
     pub(crate) fn tier3_source_gen(&self) -> Option<u64> {
         self.tier3.lock().as_ref().map(|rt| rt.source_gen())
+    }
+
+    /// Whether Tier 3 recovery holds submissions.
+    pub(crate) fn tier3_recovering(&self) -> bool {
+        self.tier3.lock().as_ref().is_some_and(|rt| rt.is_recovering())
     }
 
     /// See `Tier3Runtime::render_waits_on_cpu`.
@@ -16369,13 +16380,17 @@ impl Firmware {
         let is_classic = self.spec.is_classic();
         /* Tier 3 owns its RTKit shutdown handshake and queue teardown. */
         if self.spec.is_tier3() {
-            self.finish_slot(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+            for &ev in crate::v27_2_rt::COMP_EVENT_SLOTS.iter() {
+                self.finish_slot(ev);
+            }
             self.finish_slot(crate::v27_2_rt::FS_EVENT_SLOT);
         }
-        let rt = self.tier3.lock().take();
-        if let Some(rt) = rt {
+        let tier3_rt = self.tier3.lock().take();
+        if let Some(rt) = tier3_rt.as_ref() {
             if was_healthy {
                 rt.shutdown(&self.crashed);
+            } else {
+                rt.abort_for_shutdown();
             }
         }
         let pri: *mut bindings::apple_rtkit = swap_ptr(&self.rtk_pri);
@@ -16465,6 +16480,8 @@ impl Firmware {
                 let _ = unsafe { KBox::from_raw(c) };
             }
         }
+        /* Free Tier 3 DMA allocations and UAT aliases only after ASC halt and RTKit free. */
+        drop(tier3_rt);
         self.clear_idle_fl_slots();
         self.sksm_pblock_cpu.lock().fill(0);
         self.sksm_comp_graphs.lock().clear();
