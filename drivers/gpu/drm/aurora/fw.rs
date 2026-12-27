@@ -13465,8 +13465,8 @@ impl Firmware {
         u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) })
     }
 
-    /// Arm the hang-detection watchdog. Strictly detects stalled/hung commands
-    /// (never retires fences or polls completion; completion is IRQ-only).
+    /// Arm the progress watchdog. For Tier 3, late completion checks run
+    /// in the event worker and use the same retirement gates as IRQ service.
     pub(crate) fn arm_progress_watchdog(&self) {
         let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
         if !w.is_null() && self.is_healthy() {
@@ -13500,6 +13500,14 @@ impl Firmware {
             WatchdogAction::Service => {
                 if let Some(dev) = self.dev() {
                     rt.log_stall_diagnostics(dev, timeout_ms);
+                }
+                if let Some(_gate) = self.try_enter_kick_gate() {
+                    if self.is_healthy() && !self.stopped() {
+                        let result = rt.remind_stalled_render(now, timeout_ns);
+                        if let (Err(err), Some(dev)) = (result, self.dev()) {
+                            dev_warn!(dev, "Tier 3 render doorbell retry failed: {:?}\n", err);
+                        }
+                    }
                 }
                 queue_work(&self.tier3_event_work);
                 timeout_ms

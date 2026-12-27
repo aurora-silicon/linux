@@ -13705,6 +13705,26 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_render_reminder_once_per_stall() {
+        use v27_2_rt::tier3_render_reminder_due as due;
+
+        checks!(!due(10, None, 19, 10), due(10, None, 20, 10));
+        checks!(!due(10, Some(10), 30, 10), !due(25, Some(10), 30, 10));
+        checks!(due(25, Some(10), 35, 10), !due(36, Some(10), 35, 10));
+    }
+
+    #[test]
+    fn test_tier3_render_reminder_only_for_unread_submissions() {
+        use v27_2_rt::tier3_unread_submission as unread;
+
+        checks!(unread(0, 1, 0), unread(0, 0, 1), !unread(0, 3, 3));
+        checks!(!unread(0, u32::MAX, 0), !unread(0, 0, u32::MAX));
+        for phase in [1, 2, 3, u32::MAX] {
+            checks!(!unread(phase, 1, 0));
+        }
+    }
+
+    #[test]
     fn test_tier3_render_watchdog_handoff() {
         use v27_2_abi::{watchdog_action, WatchdogAction};
 
