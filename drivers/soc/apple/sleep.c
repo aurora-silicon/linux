@@ -277,6 +277,9 @@ static inline void apple_sleep_pmu_write(void __iomem *spmi, u8 usid, u16 reg, u
 #define T8132_PS_ATC0_COMMON		0x378
 #define T8132_PS_AON_ATC0_USB_AON	0xb0
 #define T8132_PS_AON_ATC0_USB		0xc0
+#define T8132_PS_ATC1_COMMON		0x428
+#define T8132_PS_AON_ATC1_USB_AON	0xb8
+#define T8132_PS_AON_ATC1_USB		0xc8
 
 /* The memory controller's channels the SoC steps down, and what macOS steps down on each. */
 #define MCC_CHANNELS		16
@@ -1111,8 +1114,9 @@ struct apple_sleep {
 	bool dvfm_parked;
 	u64 resumes_before;
 	u64 resumes_after;
-	/* T8132: ATC0's words as they were before the commit path lowered them. */
+	/* T8132: ATC0 and ATC1 words as they were before the commit path lowered them. */
 	u32 atc0_saved[3];
+	u32 atc1_saved[3];
 	/*
 	 * T8142: what the deep sleep loses and XNU puts back at the wake (J813 ten-core trace,
 	 * 2026-11-16): the memory side as it was before the entry's stop (amcc, socni, mcc,
@@ -1151,6 +1155,7 @@ struct apple_sleep {
 	u64 cntkctl;
 	int cpus_stop_ret;
 	int ans_off_ret;
+	int atc1_off_ret[3];
 	/* Per-attempt M5 ANS receipt; survives platform .wake reporting. */
 	int ans_m5_wake_error;
 	int pcie_ans_on_ret;
@@ -7717,12 +7722,12 @@ static void t8140_last_mile(struct apple_sleep *s)
  * neither does this, unlike T8140's polls (its order there is before the complex words).
  */
 static const u32 t8132_quiesce_words[] = {
-	T8132_PS_ATC0_COMMON, 0x428, 0x450, 0x480, 0x240, 0x1d8, 0x4e0, 0x538, 0x580, 0x308, 0x250,
-	0x578, 0x4d8,
+	T8132_PS_ATC0_COMMON, T8132_PS_ATC1_COMMON, 0x450, 0x480, 0x240, 0x1d8, 0x4e0, 0x538,
+	0x580, 0x308, 0x250, 0x578, 0x4d8,
 };
 
 /*
- * The AON domains of ATC0, deepest first. Its order on the one complex macOS lowers around
+ * The AON domains of ATC0/ATC1, deepest first. Its order on the complex macOS lowers around
  * sleep that's been traced, ATC1: USB, USB_AON, then the common word.
  */
 static void t8132_aon_lower(struct apple_sleep *s, u32 offset)
@@ -7735,6 +7740,44 @@ static void t8132_aon_lower(struct apple_sleep *s, u32 offset)
 		writel(val, reg);
 	}
 	writel((val & ~PS_TARGET) | PS_FLAGS, reg);
+}
+
+static int t8132_aon_wait_off(struct apple_sleep *s, u32 offset)
+{
+	u32 val;
+
+	return readl_poll_timeout_atomic(s->ps_aon + offset, val,
+					 !FIELD_GET(PS_ACTUAL, val), 10,
+					 PS_OFF_TIMEOUT_US);
+}
+
+/*
+ * Lower ATC1 child-before-parent (ps_atc1_usb -> ps_atc1_usb_aon ->
+ * ps_atc1_common per t8132-pmgr.dtsi) and poll each domain off (ACTUAL == 0)
+ * before lowering its parent.
+ */
+static void t8132_lower_atc1(struct apple_sleep *s)
+{
+	s->atc1_saved[0] = readl(s->ps_aon + T8132_PS_AON_ATC1_USB);
+	s->atc1_saved[1] = readl(s->ps_aon + T8132_PS_AON_ATC1_USB_AON);
+	s->atc1_saved[2] = readl(s->ps + T8132_PS_ATC1_COMMON);
+	t8132_aon_lower(s, T8132_PS_AON_ATC1_USB);
+	s->atc1_off_ret[0] = t8132_aon_wait_off(s, T8132_PS_AON_ATC1_USB);
+	if (!READ_ONCE(sleep_usb_asleep)) {
+		t8132_aon_lower(s, T8132_PS_AON_ATC1_USB_AON);
+		s->atc1_off_ret[1] = t8132_aon_wait_off(s, T8132_PS_AON_ATC1_USB_AON);
+	} else {
+		s->atc1_off_ret[1] = 0;
+	}
+	sleep_ps_lower(s, T8132_PS_ATC1_COMMON);
+	s->atc1_off_ret[2] = sleep_ps_wait_off(s, T8132_PS_ATC1_COMMON);
+}
+
+static void t8132_restore_atc1(struct apple_sleep *s)
+{
+	sleep_ps_restore(s->ps + T8132_PS_ATC1_COMMON, s->atc1_saved[2]);
+	sleep_ps_restore(s->ps_aon + T8132_PS_AON_ATC1_USB_AON, s->atc1_saved[1]);
+	sleep_ps_restore(s->ps_aon + T8132_PS_AON_ATC1_USB, s->atc1_saved[0]);
 }
 
 /* The kernel's writable image, the per-CPU areas and where cpu_resume finds its context. */
@@ -7754,8 +7797,8 @@ static void t8132_clean_ram(void)
 }
 
 /*
- * What the wake reads cleaned to the point of persistence first, then ATC0's complex instead
- * of T8140's USB words, and ANS's PCIe as there.
+ * What the wake reads cleaned to the point of persistence first, then ATC0 and ATC1's complexes
+ * instead of T8140's USB words, and ANS's PCIe as there.
  */
 static void t8132_lower_io(struct apple_sleep *s)
 {
@@ -7767,6 +7810,7 @@ static void t8132_lower_io(struct apple_sleep *s)
 	if (!READ_ONCE(sleep_usb_asleep))
 		t8132_aon_lower(s, T8132_PS_AON_ATC0_USB_AON);
 	sleep_ps_lower(s, T8132_PS_ATC0_COMMON);
+	t8132_lower_atc1(s);
 	if (s->pcie_ans_stopped) {
 		apple_sleep_lower_apcie(s);
 		s->ans_off_ret = sleep_ps_wait_off(s, s->soc->ps.ans);
@@ -8042,12 +8086,15 @@ static void t8132_wake(struct apple_sleep *s)
 
 	sleep_ps_rewake(s);
 	/*
-	 * The commit saved ATC0's words already lowered, so the common restore skips them, and
-	 * their domains still count as on: nothing else would raise them. Reverse of the lowering.
+	 * The commit saved ATC0 and ATC1's words already lowered, so the common restore skips
+	 * them, and their domains still count as on: nothing else would raise them. Reverse of
+	 * the lowering (parent before child), before apple_sleep_match_undo() restores any
+	 * ATC1 child domains.
 	 */
 	sleep_ps_restore(s->ps + T8132_PS_ATC0_COMMON, s->atc0_saved[2]);
 	sleep_ps_restore(s->ps_aon + T8132_PS_AON_ATC0_USB_AON, s->atc0_saved[1]);
 	sleep_ps_restore(s->ps_aon + T8132_PS_AON_ATC0_USB, s->atc0_saved[0]);
+	t8132_restore_atc1(s);
 
 	s->deep_ran = sleep_ps_woke_on(s, soc->ps.ap_tmm);
 
@@ -9414,6 +9461,9 @@ static void apple_sleep_report(void)
 			s->cluster_e_ret, s->cluster_ave_ret, s->cluster_ave_commit_ret);
 	if (s->ans_off_ret)
 		dev_err(s->dev, "ANS did not read off at the commit: %d\n", s->ans_off_ret);
+	if (s->atc1_off_ret[0] || s->atc1_off_ret[1] || s->atc1_off_ret[2])
+		dev_err(s->dev, "ATC1 did not read off at the commit: usb %d usb_aon %d common %d\n",
+			s->atc1_off_ret[0], s->atc1_off_ret[1], s->atc1_off_ret[2]);
 	if (s->usb_down_ret)
 		dev_err(s->dev, "debug link: the stop failed: %d\n", s->usb_down_ret);
 	if (s->pcie_ans_stopped && s->pcie_ans_on_ret)
@@ -11646,14 +11696,14 @@ static const u32 t8132_ps_macos_off[] = {
 	0xc018, 0xc010, 0xc008, 0xc000, 0x8020, 0x8018, 0x8010, 0x8008, 0x8000, 0x4018,
 	0x4010, 0x4008, 0x4000, 0x580, 0x578, 0x570, 0x568, 0x560, 0x530, 0x4b8,
 	0x4b0, 0x4a0, 0x498, 0x480, 0x478, 0x468, 0x460, 0x458, 0x450, 0x448,
-	0x440, 0x438, 0x430, 0x428, 0x420, 0x3c8, 0x3c0, 0x3b8, 0x3b0, 0x3a8,
-	0x3a0, 0x398, 0x390, 0x388, 0x380, 0x370, 0x308, 0x300, 0x2f0, 0x2e8,
-	0x2a8, 0x2a0, 0x298, 0x290, 0x288, 0x278, 0x230, 0x228, 0x1b8, 0x190,
-	0x188, 0x170, 0x168,
+	0x440, 0x438, 0x430, 0x420, 0x3c8, 0x3c0, 0x3b8, 0x3b0, 0x3a8, 0x3a0,
+	0x398, 0x390, 0x388, 0x380, 0x370, 0x308, 0x300, 0x2f0, 0x2e8, 0x2a8,
+	0x2a0, 0x298, 0x290, 0x288, 0x278, 0x230, 0x228, 0x1b8, 0x190, 0x188,
+	0x170, 0x168,
 };
 
 static const u32 t8132_ps_aon_macos_off[] = {
-	0x4160, 0x40e8, 0x40d8, 0x40b8, 0x4090, 0x4020, 0xe8, 0xe0, 0xd8, 0xd0, 0xc8, 0xb8,
+	0x4160, 0x40e8, 0x40d8, 0x40b8, 0x4090, 0x4020, 0xe8, 0xe0, 0xd8, 0xd0,
 };
 
 /* On at state 4 at the commit on macOS, and off under Linux. */

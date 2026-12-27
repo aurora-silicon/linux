@@ -3945,6 +3945,105 @@ static void apple_sleep_test_panel_late_handoff(struct kunit *test)
 }
 #endif
 
+/*
+ * T8132 ATC1 domains (0xc8 -> 0xb8 -> 0x428) are lowered child-before-parent
+ * with off-state polling in t8132_lower_io() and restored parent-before-child
+ * in t8132_wake(), rather than inverted across apple_sleep_match().
+ */
+static void apple_sleep_test_t8132_atc1_order(struct kunit *test)
+{
+	static const u32 atc1_children[] = { 0x448, 0x440, 0x438, 0x430 };
+	struct apple_sleep *s;
+	u32 *fake_ps, *fake_aon;
+	bool saved_usb_asleep = READ_ONCE(sleep_usb_asleep);
+	unsigned int i;
+
+	KUNIT_EXPECT_LT(test,
+			sleep_ps_find(t8132_sleep_soc.ps_macos_off.offset,
+				      t8132_sleep_soc.ps_macos_off.count,
+				      T8132_PS_ATC1_COMMON),
+			0);
+	KUNIT_EXPECT_LT(test,
+			sleep_ps_find(t8132_sleep_soc.ps_aon_macos_off.offset,
+				      t8132_sleep_soc.ps_aon_macos_off.count,
+				      T8132_PS_AON_ATC1_USB),
+			0);
+	KUNIT_EXPECT_LT(test,
+			sleep_ps_find(t8132_sleep_soc.ps_aon_macos_off.offset,
+				      t8132_sleep_soc.ps_aon_macos_off.count,
+				      T8132_PS_AON_ATC1_USB_AON),
+			0);
+	for (i = 0; i < ARRAY_SIZE(atc1_children); i++)
+		KUNIT_EXPECT_GE(test,
+				sleep_ps_find(t8132_sleep_soc.ps_macos_off.offset,
+					      t8132_sleep_soc.ps_macos_off.count,
+					      atc1_children[i]),
+				0);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	fake_ps = kunit_kcalloc(test, 0x500 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	fake_aon = kunit_kcalloc(test, 0x100 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	KUNIT_ASSERT_NOT_NULL(test, fake_aon);
+	s->soc = &t8132_sleep_soc;
+	s->ps = (void __iomem *)fake_ps;
+	s->ps_aon = (void __iomem *)fake_aon;
+
+	/* 1. Normal lower/restore with ACTUAL settled to 0 (auto-gated off). */
+	WRITE_ONCE(sleep_usb_asleep, false);
+	fake_aon[T8132_PS_AON_ATC1_USB / sizeof(u32)] = PS_AUTO_ENABLE | 0x0f;
+	fake_aon[T8132_PS_AON_ATC1_USB_AON / sizeof(u32)] = PS_AUTO_ENABLE | 0x0f;
+	fake_ps[T8132_PS_ATC1_COMMON / sizeof(u32)] = PS_AUTO_ENABLE | 0x0f;
+
+	t8132_lower_atc1(s);
+	KUNIT_EXPECT_EQ(test, s->atc1_off_ret[0], 0);
+	KUNIT_EXPECT_EQ(test, s->atc1_off_ret[1], 0);
+	KUNIT_EXPECT_EQ(test, s->atc1_off_ret[2], 0);
+	KUNIT_EXPECT_EQ(test, fake_aon[T8132_PS_AON_ATC1_USB / sizeof(u32)] &
+			      (PS_AUTO_ENABLE | PS_TARGET), 0U);
+	KUNIT_EXPECT_EQ(test, fake_aon[T8132_PS_AON_ATC1_USB_AON / sizeof(u32)] &
+			      (PS_AUTO_ENABLE | PS_TARGET), 0U);
+	KUNIT_EXPECT_EQ(test, fake_ps[T8132_PS_ATC1_COMMON / sizeof(u32)] &
+			      (PS_AUTO_ENABLE | PS_TARGET), 0U);
+
+	t8132_restore_atc1(s);
+	KUNIT_EXPECT_EQ(test, fake_ps[T8132_PS_ATC1_COMMON / sizeof(u32)] &
+			      (PS_AUTO_ENABLE | PS_TARGET), PS_AUTO_ENABLE | 0x0fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[T8132_PS_AON_ATC1_USB_AON / sizeof(u32)] &
+			      (PS_AUTO_ENABLE | PS_TARGET), PS_AUTO_ENABLE | 0x0fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[T8132_PS_AON_ATC1_USB / sizeof(u32)] &
+			      (PS_AUTO_ENABLE | PS_TARGET), PS_AUTO_ENABLE | 0x0fU);
+
+	/* 2. With sleep_usb_asleep set, USB_AON stays untouched while USB and common lower. */
+	WRITE_ONCE(sleep_usb_asleep, true);
+	fake_aon[T8132_PS_AON_ATC1_USB / sizeof(u32)] = PS_AUTO_ENABLE | 0x0f;
+	fake_aon[T8132_PS_AON_ATC1_USB_AON / sizeof(u32)] = PS_AUTO_ENABLE | 0x0f;
+	fake_ps[T8132_PS_ATC1_COMMON / sizeof(u32)] = 0x0f;
+
+	t8132_lower_atc1(s);
+	KUNIT_EXPECT_EQ(test, s->atc1_off_ret[0], 0);
+	KUNIT_EXPECT_EQ(test, s->atc1_off_ret[1], 0);
+	KUNIT_EXPECT_EQ(test, s->atc1_off_ret[2], 0);
+	KUNIT_EXPECT_EQ(test, fake_aon[T8132_PS_AON_ATC1_USB_AON / sizeof(u32)],
+			PS_AUTO_ENABLE | 0x0fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[T8132_PS_AON_ATC1_USB / sizeof(u32)] & PS_TARGET, 0U);
+	KUNIT_EXPECT_EQ(test, fake_ps[T8132_PS_ATC1_COMMON / sizeof(u32)] & PS_TARGET, 0U);
+
+	/* 3. Domain stuck with ACTUAL != 0 reports timeout in atc1_off_ret. */
+	WRITE_ONCE(sleep_usb_asleep, false);
+	fake_aon[T8132_PS_AON_ATC1_USB / sizeof(u32)] = 0x0f;
+	fake_aon[T8132_PS_AON_ATC1_USB_AON / sizeof(u32)] = 0x0f;
+	fake_ps[T8132_PS_ATC1_COMMON / sizeof(u32)] = FIELD_PREP(PS_ACTUAL, 0xf) | 0x0f;
+
+	t8132_lower_atc1(s);
+	KUNIT_EXPECT_EQ(test, s->atc1_off_ret[0], 0);
+	KUNIT_EXPECT_EQ(test, s->atc1_off_ret[1], 0);
+	KUNIT_EXPECT_EQ(test, s->atc1_off_ret[2], -ETIMEDOUT);
+
+	WRITE_ONCE(sleep_usb_asleep, saved_usb_asleep);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -4003,6 +4102,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
+	KUNIT_CASE(apple_sleep_test_t8132_atc1_order),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
 	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
