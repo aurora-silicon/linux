@@ -2980,9 +2980,12 @@ static int dwc3_apple_suspend(struct device *dev)
 	      dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_ENTER) :
 	      apple_t6040_atcphy_sleep_enter(appledwc->usb2_phy);
 	if (ret) {
-		dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy ||
-					   appledwc->hw->usb2_no_susphy;
-		dwc3_enable_susphy(dwc, true);
+		/* T6050 can fail with the core held in reset. */
+		if (!appledwc->sleep_t6050) {
+			dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy ||
+						   appledwc->hw->usb2_no_susphy;
+			dwc3_enable_susphy(dwc, true);
+		}
 		dev_err(dev, "PHY did not take the host through the sleep: %d, refusing it\n", ret);
 		return ret;
 	}
