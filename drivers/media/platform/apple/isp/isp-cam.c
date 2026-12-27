@@ -207,8 +207,8 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		id = ISP_IMX913_7523_01;
 		break;
 	case 0x958:
-		/* M5 Pro: measured better on 2226_01XX. */
-		if (platform == 0xba)
+		/* J704 (M5) and M5 Pro: measured better on 2226_01XX. */
+		if (platform == 0x3a || platform == 0xba)
 			id = ISP_IMX958_2226_01;
 		else
 			id = ISP_IMX958_2224_01;
