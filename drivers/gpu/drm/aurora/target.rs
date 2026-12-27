@@ -770,37 +770,12 @@ impl GrownObj {
     }
 
     /// Allocate, charge and map a dynamic SKSM compute or render pool of `bytes` (page aligned)
-    /// in the unified SKSM pool arena (bottom-up for render pools, top-down for compute pools).
-    /// Reserves GPU VA before charging memory or allocating/zeroing pages so a full VA arena
-    /// fails with `ENOSPC` without touching RAM. The prefix `[0, table_bytes)` stays uncached
+    /// using a GPU VA already reserved via [`PoolVaGuard::reserve`] (bottom-up for render pools,
+    /// top-down for compute pools). The prefix `[0, table_bytes)` stays uncached
     /// (`PTE_GPU_SHARED_RW`) for CPU-seeded tables and the backing blocks `[table_bytes, bytes)`
     /// map GPU L2 + SLC write-back cached (`PTE_GPU_CACHED_RW`). On failure nothing stays mapped,
     /// reserved or charged.
-    pub(crate) fn new_sksm_pool(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Arc<Firmware>,
-        vm: &Vm,
-        bytes: u64,
-        table_bytes: usize,
-        render: bool,
-    ) -> Result<Self> {
-        let place = Place::Whole {
-            align: sksm_pool_align(fw),
-        };
-        Self::alloc_with_va(
-            ddev,
-            fw,
-            vm,
-            VaFrom::SksmPool { top_down: !render },
-            bytes,
-            GrownAccess::PoolSplit { table_bytes },
-            place,
-            None,
-        )
-    }
-
-    /// As [`Self::new_sksm_pool`], using a GPU VA already reserved via [`PoolVaGuard::reserve`].
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_sksm_pool_with_va(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -823,28 +798,6 @@ impl GrownObj {
             place,
             Some(va),
         )
-    }
-
-    /// Compute pool wrapper over [`Self::new_sksm_pool`].
-    pub(crate) fn new_pool(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Arc<Firmware>,
-        vm: &Vm,
-        bytes: u64,
-        table_bytes: usize,
-    ) -> Result<Self> {
-        Self::new_sksm_pool(ddev, fw, vm, bytes, table_bytes, false)
-    }
-
-    /// Render pool wrapper over [`Self::new_sksm_pool`].
-    pub(crate) fn new_render_pool(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Arc<Firmware>,
-        vm: &Vm,
-        bytes: u64,
-        table_bytes: usize,
-    ) -> Result<Self> {
-        Self::new_sksm_pool(ddev, fw, vm, bytes, table_bytes, true)
     }
 
     /// Allocate, charge and map an object of `bytes` (page aligned) at VA from `from`, placed as

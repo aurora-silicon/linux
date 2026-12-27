@@ -6229,14 +6229,9 @@ pub(crate) struct Firmware {
     first_graph_waits: AtomicU32,
     #[pin]
     render_sibling_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
-    #[pin]
-    g17p_comp_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
-    /// Open queues holding a wide G17P render pool (T6041,
-    /// `queue::vacate_open_g17p_render_pools`).
-    #[pin]
-    g17p_render_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
-    /// Open G17P queues, whose idle render graph or compute QID another client may park
-    /// (`queue::park_idle_queue`).
+    /// Open SKSM queues (M5/M6 and G17P), whose idle dynamic pools, render graph, or compute QID
+    /// another client may vacate or park under pressure (`queue::vacate_one_sksm_pool`,
+    /// `queue::park_idle_queue`).
     #[pin]
     sksm_park_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     /// Held by the client that parks an idle queue's graph or QID until its own checkout took
@@ -6937,8 +6932,6 @@ impl Firmware {
                 kill_beside_at: AtomicU64::new(0), sksm_queues: AtomicU32::new(0),
                 first_graph_waits: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(KVec::new()),
-                g17p_comp_pool_owners <- new_mutex!(KVec::new()),
-                g17p_render_pool_owners <- new_mutex!(KVec::new()),
                 sksm_park_owners <- new_mutex!(KVec::new()),
                 sksm_park_turn <- new_mutex!(()),
                 sksm_target_arena <- new_mutex!(VaArena::new(
@@ -6984,8 +6977,6 @@ impl Firmware {
             GFP_KERNEL,
         )?;
         fw.render_sibling_owners.lock().reserve(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
-        fw.g17p_comp_pool_owners.lock().reserve(SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL)?;
-        fw.g17p_render_pool_owners.lock().reserve(2 * SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
         fw.sksm_park_owners.lock().reserve(SKSM_QUEUE_LIMIT, GFP_KERNEL)?;
         let ctx = Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void;
         let put_ptr = |slot: &AtomicU64, p: *mut c_void| -> Result {
@@ -14310,14 +14301,6 @@ impl Firmware {
         &self.render_sibling_owners
     }
 
-    pub(crate) fn g17p_comp_pool_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
-        &self.g17p_comp_pool_owners
-    }
-
-    pub(crate) fn g17p_render_pool_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
-        &self.g17p_render_pool_owners
-    }
-
     pub(crate) fn sksm_park_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
         &self.sksm_park_owners
     }
@@ -14378,12 +14361,13 @@ impl Firmware {
         }
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn spec_is_g17p(spec: &ChipSpec) -> bool {
         !spec.is_classic_or_tier3() && !spec.is_m5_family()
     }
 
-    pub(crate) fn is_g17p(&self) -> bool {
-        Self::spec_is_g17p(self.spec)
+    pub(crate) fn is_sksm(&self) -> bool {
+        !self.spec.is_classic_or_tier3()
     }
 
     pub(crate) fn render_pair_demand(&self, siblings: usize) -> usize {
@@ -14610,16 +14594,21 @@ impl Firmware {
             }
         }
         next = next.map(|delay| delay.min(SKSM_GRAPH_IDLE_SHRINK));
-        if self.is_g17p()
-            && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
+        if self.is_sksm()
+            && !self.shutdown_done.load(Ordering::Acquire)
+            && self.is_healthy()
+            && !self.is_sleep_paused_or_parked()
+        {
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
-            if let Some(w) =
-                crate::queue::vacate_idle_open_g17p_compute_pools(self, None, !pressed).1
-            {
-                next = Some(next.map_or(w, |n| n.min(w)));
-            }
-            if let Some(w) = crate::queue::vacate_open_g17p_render_pools(self, None, true).1 {
-                next = Some(next.map_or(w, |n| n.min(w)));
+            if !self.is_sleep_paused_or_parked() {
+                if let Some(w) =
+                    crate::queue::vacate_idle_open_sksm_compute_pools(self, None, !pressed).1
+                {
+                    next = Some(next.map_or(w, |n| n.min(w)));
+                }
+                if let Some(w) = crate::queue::vacate_open_sksm_render_pools(self, None, true).1 {
+                    next = Some(next.map_or(w, |n| n.min(w)));
+                }
             }
         }
         if let Some(delay) = next { self.arm_sksm_idle_shrink(delay); }
