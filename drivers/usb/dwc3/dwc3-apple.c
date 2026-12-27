@@ -795,6 +795,22 @@ static int dwc3_apple_restart_resume(struct dwc3_apple *appledwc)
 	return ret;
 }
 
+static int dwc3_apple_pre_host_suspend(struct dwc3 *dwc)
+{
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+
+	/*
+	 * A host kept on a USB4 tunnel leaves the glue marked syscore.
+	 * On dark re-entry the PM core skips its prepare callback. If
+	 * xHCI failed to resume, let finish recover the host before
+	 * another suspend can touch the controller.
+	 */
+	if (READ_ONCE(appledwc->sleep_tunnel) && READ_ONCE(appledwc->sleep_xhci_pending))
+		return -EBUSY;
+
+	return 0;
+}
+
 /*
  * Runs before xHCI touches the core after a sleep in place. A core that may be unpowered must
  * be left alone, as an access could be an SError: dwc3_apple_sleep_kept() deals with it once
@@ -886,6 +902,7 @@ static int dwc3_apple_post_host_resume(struct dwc3 *dwc)
 static int dwc3_apple_usb3_host_route(struct dwc3 *dwc);
 
 static const struct dwc3_glue_ops dwc3_apple_glue_ops = {
+	.pre_host_suspend = dwc3_apple_pre_host_suspend,
 	.pre_host_resume = dwc3_apple_pre_host_resume,
 	.post_host_resume = dwc3_apple_post_host_resume,
 	.usb3_host_route = dwc3_apple_usb3_host_route,
@@ -3345,6 +3362,33 @@ dwc3_apple_pm_test_alloc(struct kunit *test)
 	return ctx;
 }
 
+static void dwc3_apple_pm_tunnel_reentry_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	const struct dwc3_glue_ops *ops = &dwc3_apple_glue_ops;
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+	struct dwc3 *dwc = &appledwc->dwc;
+
+	KUNIT_ASSERT_NOT_NULL(test, ops->pre_host_suspend);
+	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), 0);
+	appledwc->sleep_tunnel = true;
+	appledwc->sleep_tunnel_taken = true;
+	appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_KEPT;
+	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), 0);
+
+	/* A failed xHCI resume never calls post_host_resume. */
+	KUNIT_ASSERT_EQ(test, ops->pre_host_resume(dwc), 0);
+	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_xhci_pending);
+	KUNIT_ASSERT_EQ(test, ops->post_host_resume(dwc), 0);
+	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), 0);
+
+	/* Hosts without a tunnel use the glue's prepare callback. */
+	appledwc->sleep_tunnel = false;
+	appledwc->sleep_xhci_pending = true;
+	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), 0);
+}
+
 static void dwc3_apple_pm_restore_prepare_and_post_test(struct kunit *test)
 {
 	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
@@ -3493,6 +3537,7 @@ static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
 #endif
 
 static struct kunit_case dwc3_apple_pm_test_cases[] = {
+	KUNIT_CASE(dwc3_apple_pm_tunnel_reentry_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
 #ifdef CONFIG_BLOCK
