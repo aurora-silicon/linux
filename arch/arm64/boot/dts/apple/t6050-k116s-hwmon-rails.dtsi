@@ -5,7 +5,7 @@
  * Collected from /sys/kernel/debug/macsmc-hwmon/keys on Mac17,12 (16-inch M5 Pro),
  * following t6050-j714c-hwmon-rails.dtsi. Keys already in t6050-hwmon-laptop.dtsi
  * (PSTR, PDTR, PMVR, PHPC, VD0R, ID0R), non-rail keys (PHPB, PBUS), and keys absent
- * on K116s (such as PSVR, ISVR, VSVR, PH1R, VPdl, and *P2l/*P8l) are omitted.
+ * on K116s (such as PSVR, ISVR, VSVR, PH1R, VPdl, *P2l and *P8l) are omitted.
  *
  * Keys are labelled "PMU <key>" (main PMU), "Rail <key>" (the R and S families) and
  * "SMC <key>" until individually mapped by isolated load tests on K116s.
