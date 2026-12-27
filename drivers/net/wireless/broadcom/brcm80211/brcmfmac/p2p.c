@@ -3211,7 +3211,7 @@ static void brcmf_p2p_scan_common_channel_bounds_test(struct kunit *test)
 	init_completion(&cfg->p2p.afx_hdl.act_frm_scan);
 	set_bit(BRCMF_P2P_STATUS_FINDING_COMMON_CHANNEL, &cfg->p2p.status);
 	memcpy(cfg->p2p.afx_hdl.tx_dst_addr,
-	       (const u8[]){ 0x02, 0x11, 0x22, 0x00, 0x00, 0x00 }, ETH_ALEN);
+	       ((const u8[]){ 0x02, 0x11, 0x22, 0x00, 0x00, 0x00 }), ETH_ALEN);
 
 	buf = kunit_kzalloc(test, sizeof(*bi) + 64, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
