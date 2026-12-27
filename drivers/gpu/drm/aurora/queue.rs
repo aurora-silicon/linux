@@ -7128,7 +7128,8 @@ pub(crate) fn vacate_idle_open_sksm_compute_pools(
     }
     type Vacated = (GrownPool, Arc<Vm>);
     let mut vacated: KVec<Vacated> =
-        KVec::with_capacity(crate::fw::SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
+        KVec::with_capacity(crate::fw::SKSM_COMP_GRAPH_SLOTS * COMPUTE_CHANNELS_MAX, GFP_KERNEL)
+            .unwrap_or_default();
     let mut vacated_len = 0usize;
     let mut next_wait_ns: Option<u64> = None;
     let mut wait = |ns: u64| next_wait_ns = Some(next_wait_ns.map_or(ns, |w| w.min(ns)));
@@ -7158,12 +7159,12 @@ pub(crate) fn vacate_idle_open_sksm_compute_pools(
                 };
                 match g17p_open_compute_pool_vacate_due(state, now, last_pub, require_idle) {
                     OpenPoolVacate::VacateNow => {
+                        if vacated.len() == vacated.capacity() {
+                            if require_idle { wait(1_000_000_000); }
+                            return;
+                        }
                         if let Some(old) = sc.vacate_grown_pool() {
-                            if let Err(err) = vacated.push_within_capacity((old, q.vm.clone())) {
-                                let (old, vm) = err.0;
-                                vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
-                                drop(old);
-                            }
+                            let _ = vacated.push_within_capacity((old, q.vm.clone()));
                             vacated_len += 1;
                         }
                     }
@@ -7213,7 +7214,8 @@ pub(crate) fn vacate_open_sksm_render_pools(
     }
     type Vacated = (GrownPool, Arc<Vm>);
     let mut vacated: KVec<Vacated> =
-        KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
+        KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS * RENDER_PAIRS_MAX, GFP_KERNEL)
+            .unwrap_or_default();
     let mut vacated_len = 0usize;
     let mut next_wait_ns: Option<u64> = None;
     let mut wait = |ns: u64| next_wait_ns = Some(next_wait_ns.map_or(ns, |w| w.min(ns)));
@@ -7243,12 +7245,12 @@ pub(crate) fn vacate_open_sksm_render_pools(
                 };
                 match g17p_open_compute_pool_vacate_due(state, now, last_pub, require_idle) {
                     OpenPoolVacate::VacateNow => {
+                        if vacated.len() == vacated.capacity() {
+                            if require_idle { wait(1_000_000_000); }
+                            return;
+                        }
                         if let Some(old) = sr.vacate_plan_pool(require_idle) {
-                            if let Err(err) = vacated.push_within_capacity((old, q.vm.clone())) {
-                                let (old, vm) = err.0;
-                                vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
-                                drop(old);
-                            }
+                            let _ = vacated.push_within_capacity((old, q.vm.clone()));
                             vacated_len += 1;
                         }
                     }
@@ -7337,7 +7339,7 @@ fn vacate_one_sksm_pool(
         if siblings_only {
             if let Some(sib) = g.render_sibling.as_ref() {
                 let claimed = if is_caller { false } else { q.g17p_claimed(true) };
-                let has_backlog = g.kept_any() && (!sib.graph.is_m5 || !is_caller);
+                let has_backlog = g.kept_any();
                 if let Some((state, last_pub)) = sksm_render_pool_vacate_state(
                     fw, &sib.graph, &sib.slot, open, claimed, has_backlog,
                 ) {
@@ -7420,9 +7422,8 @@ fn vacate_one_sksm_pool(
     let (old, is_render) = match victim {
         SksmPoolVictim::SiblingRender(_) => {
             let claimed = if is_caller { false } else { q.g17p_claimed(true) };
-            let kept_any = g.kept_any();
+            let has_backlog = g.kept_any();
             let sib = g.render_sibling.as_mut()?;
-            let has_backlog = kept_any && (!sib.graph.is_m5 || !is_caller);
             let (state, last_pub) = sksm_render_pool_vacate_state(
                 fw, &sib.graph, &sib.slot, open, claimed, has_backlog,
             )?;
@@ -12630,22 +12631,24 @@ impl Queue {
         if self.render_pairs <= 1 {
             return Ok(0);
         }
-        let need_mesh = self.spec.is_m5_family()
-            && cmd.has_resources
-            && cmd.render_plan.mesh_class == resources::MESH_CLASS_TASK;
-        let m5_need = if self.spec.is_m5_family() {
-            Some(self.m5_render_need(cmd)?)
-        } else {
-            None
-        };
-        let g17p_need = if self.spec.is_m5_family() {
-            0
-        } else {
-            self.g17p_render_need()?
-        };
-        let sibling_ready = g.render_sibling.as_ref().is_some_and(|sib| {
+        let sibling_ready = if let Some(sib) = g.render_sibling.as_ref() {
+            let need_mesh = self.spec.is_m5_family()
+                && cmd.has_resources
+                && cmd.render_plan.mesh_class == resources::MESH_CLASS_TASK;
+            let m5_need = if self.spec.is_m5_family() {
+                Some(self.m5_render_need(cmd)?)
+            } else {
+                None
+            };
+            let g17p_need = if self.spec.is_m5_family() {
+                0
+            } else {
+                self.g17p_render_need()?
+            };
             sib.graph.ready_for_render(layout, need_mesh, m5_need.as_ref(), g17p_need)
-        });
+        } else {
+            false
+        };
         let join = self.find_sksm_render_join(g, cmd);
         let burst = independent_render_burst(cmds, ci);
         Ok(self
@@ -16818,8 +16821,8 @@ impl Queue {
                                             vm: Arc<Vm>,
                                             was_render: bool|
                  -> Result<Option<crate::target::PoolVaGuard>> {
-                    let _turn = self.fw.sksm_park_turn().lock();
                     vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
+                    let _turn = self.fw.sksm_park_turn().lock();
                     drop(old);
                     if was_render {
                         self.fw.note_render_pools_vacated(1, false);
