@@ -4502,12 +4502,21 @@ remove_links:
 	return ret;
 }
 
+static bool apple_cio_has_peer(struct apple_cio *acio, u64 *activity);
+
 static int apple_cio_check_connection(struct apple_cio *acio)
 {
 	struct platform_device *pdev;
+	u64 activity;
 	int ret;
 
 	lockdep_assert_held(&acio->lock);
+	/* A peer may have returned while the cable read was pending. */
+	if (acio->link_lost_restart && apple_cio_has_peer(acio, &activity)) {
+		acio->link_lost_restart = false;
+		acio->link_lost_cycles = 0;
+		acio->sleep_peer_wanted = false;
+	}
 	/* Ask CD321x to cycle ACIO and the PHY using a fresh cable snapshot. */
 	if (acio->resume_link_failed || acio->link_lost_restart ||
 	    READ_ONCE(acio->wake_restart_owed))

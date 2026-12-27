@@ -31,6 +31,7 @@
 /* A connector whose mode switch is the PHY, as on Apple machines */
 static const struct property_entry cd321x_mux_test_switch_props[] = {
 	PROPERTY_ENTRY_BOOL("mode-switch"),
+	PROPERTY_ENTRY_BOOL("thunderbolt-switch"),
 	{ }
 };
 
@@ -51,6 +52,7 @@ static const struct software_node_ref_args cd321x_mux_test_refs[] = {
 
 static const struct property_entry cd321x_mux_test_connector_props[] = {
 	PROPERTY_ENTRY_REF_ARRAY("mode-switch", cd321x_mux_test_refs),
+	PROPERTY_ENTRY_REF_ARRAY("thunderbolt-switch", cd321x_mux_test_refs),
 	{ }
 };
 
@@ -114,6 +116,11 @@ struct cd321x_mux_test_phy {
 struct cd321x_mux_test {
 	struct cd321x cd;
 	unsigned int stops;
+	struct typec_thunderbolt_switch_dev *router;
+	unsigned int router_stops;
+	bool link_lost;
+	bool needs_restart;
+	bool refuse_stop;
 	bool fail_status;
 	u64 latched;
 	u64 int_mask;
@@ -296,8 +303,12 @@ static void cd321x_mux_test_unregister_psy(void *psy)
 static void cd321x_mux_test_stop(void *data)
 {
 	struct cd321x *cd = data;
+	struct cd321x_mux_test *t = container_of(cd, struct cd321x_mux_test, cd);
 
 	cd321x_stop_work(cd);
+	typec_thunderbolt_switch_put(cd->tbt_switch);
+	if (!IS_ERR_OR_NULL(t->router))
+		typec_thunderbolt_switch_unregister(t->router);
 	if (cd->tps.partner_altmode_dp)
 		typec_unregister_altmode(cd->tps.partner_altmode_dp);
 	if (cd->tps.role_sw)
@@ -555,6 +566,100 @@ static int cd321x_mux_test_role(struct usb_role_switch *sw, enum usb_role role)
 	if (role == USB_ROLE_NONE)
 		t->stops++;
 	return 0;
+}
+
+static int cd321x_mux_router_set(struct typec_thunderbolt_switch_dev *sw,
+				 const struct typec_thunderbolt_switch_data *data)
+{
+	struct cd321x_mux_test *t = typec_thunderbolt_switch_get_drvdata(sw);
+
+	if (data->state == TYPEC_THUNDERBOLT_SWITCH_OFF) {
+		t->router_stops++;
+		if (t->refuse_stop)
+			return -EIO;
+		t->needs_restart = false;
+	}
+	if (data->state == TYPEC_THUNDERBOLT_SWITCH_USB4 &&
+	    (t->link_lost || t->needs_restart)) {
+		t->link_lost = false;
+		return -ENOLINK;
+	}
+	return 0;
+}
+
+static void cd321x_mux_late_peer_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_port(test, false);
+	struct typec_thunderbolt_switch_desc router = {
+		.fwnode = software_node_fwnode(&cd321x_mux_test_phy_node),
+		.set = cd321x_mux_router_set,
+	};
+	struct usb_role_switch_desc desc = {
+		.set = cd321x_mux_test_role,
+		.driver_data = t,
+	};
+	struct usb_role_switch *sw;
+	struct fwnode_handle *connector;
+
+	t->router = typec_thunderbolt_switch_register(t->cd.tps.dev, &router);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->router);
+	typec_thunderbolt_switch_set_drvdata(t->router, t);
+	connector = software_node_fwnode(&cd321x_mux_test_connector);
+	t->cd.tbt_switch = fwnode_typec_thunderbolt_switch_get(connector);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->cd.tbt_switch);
+	sw = usb_role_switch_register(t->cd.tps.dev, &desc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sw);
+	t->cd.tps.role_sw = sw;
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->data_status = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_USB2_CONNECTION |
+			 CD321X_DATA_STATUS_USB4_CONNECTION;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT |
+			      APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_ASSERT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_HOST);
+	KUNIT_ASSERT_EQ(test, t->cd.state.mode, TYPEC_MODE_USB4);
+	t->router_stops = 0;
+
+	/* The router reports a lost link once. The cable never changed. */
+	t->link_lost = true;
+	atomic_set(&t->cd.link_event, 1);
+	mod_delayed_work(system_freezable_wq, &t->cd.resume_work, 0);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_FALSE(test, t->link_lost);
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	KUNIT_EXPECT_EQ(test, t->router_stops, 0U);
+
+	/* A persistent loss needs one router restart, even with USB2 live. */
+	t->needs_restart = true;
+	atomic_set(&t->cd.link_event, 1);
+	mod_delayed_work(system_freezable_wq, &t->cd.resume_work, 0);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_FALSE(test, t->needs_restart);
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_MODE_USB4);
+	KUNIT_EXPECT_EQ(test, t->router_stops, 1U);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_HOST);
+
+	/* A failed restart must not turn into a USB2 disconnect. */
+	t->needs_restart = true;
+	t->refuse_stop = true;
+	atomic_set(&t->cd.link_event, 1);
+	mod_delayed_work(system_freezable_wq, &t->cd.resume_work, 0);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_FALSE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->router_stops, 2U);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_HOST);
+
+	t->refuse_stop = false;
+	t->status = 0;
+	t->data_status = 0;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_GT(test, t->stops, 0U);
+	KUNIT_EXPECT_GT(test, t->router_stops, 2U);
 }
 
 static void cd321x_mux_keep_host_test(struct kunit *test)
@@ -1402,6 +1507,7 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_boot_nontransient_test),
 	KUNIT_CASE(cd321x_mux_boot_defer_test),
 	KUNIT_CASE(cd321x_mux_keep_host_test),
+	KUNIT_CASE(cd321x_mux_late_peer_test),
 	KUNIT_CASE(cd321x_mux_held_past_budget_test),
 	KUNIT_CASE(cd321x_mux_held_backs_off_test),
 	KUNIT_CASE(cd321x_mux_held_event_takes_over_test),
