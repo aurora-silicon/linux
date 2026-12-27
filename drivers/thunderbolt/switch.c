@@ -17,6 +17,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string_helpers.h>
+#include <kunit/visibility.h>
 
 #include "tb.h"
 
@@ -2570,6 +2571,14 @@ struct tb_switch *tb_switch_alloc(struct tb *tb, struct device *parent,
 	if (ret)
 		goto err_free_sw_ports;
 
+	if (upstream_port > sw->config.max_port_number ||
+	    (route && !upstream_port)) {
+		tb_warn(tb, "%llx: invalid upstream port %d (max %u)\n",
+			route, upstream_port, sw->config.max_port_number);
+		ret = -EINVAL;
+		goto err_free_sw_ports;
+	}
+
 	if (route)
 		atomic64_inc(&tb->remote_activity);
 
@@ -2917,19 +2926,62 @@ static int tb_switch_add_dma_port(struct tb_switch *sw)
 	return -ESHUTDOWN;
 }
 
-static void tb_switch_default_link_ports(struct tb_switch *sw)
+/*
+ * The DROM may link lanes one-sided, with the same link_nr, or to an adapter
+ * that is disabled or not a lane. Unlink those on both sides and leave the
+ * rest of the DROM in use.
+ */
+static void tb_switch_validate_link_ports(struct tb_switch *sw)
 {
 	int i;
 
 	for (i = 1; i <= sw->config.max_port_number; i++) {
 		struct tb_port *port = &sw->ports[i];
+		struct tb_port *peer = port->dual_link_port;
+
+		if (!peer) {
+			port->link_nr = 0;
+			continue;
+		}
+
+		if (peer < &sw->ports[1] ||
+		    peer > &sw->ports[sw->config.max_port_number] ||
+		    peer == port ||
+		    port->disabled || !tb_port_is_null(port) ||
+		    peer->disabled || !tb_port_is_null(peer) ||
+		    peer->dual_link_port != port ||
+		    port->link_nr == peer->link_nr) {
+			tb_sw_warn(sw,
+				   "clearing invalid dual link pairing on port %d\n",
+				   port->port);
+			if (peer >= &sw->ports[1] &&
+			    peer <= &sw->ports[sw->config.max_port_number] &&
+			    peer->dual_link_port == port) {
+				peer->dual_link_port = NULL;
+				peer->link_nr = 0;
+			}
+			port->dual_link_port = NULL;
+			port->link_nr = 0;
+		}
+	}
+}
+
+VISIBLE_IF_KUNIT void tb_switch_default_link_ports(struct tb_switch *sw)
+{
+	int i;
+
+	tb_switch_validate_link_ports(sw);
+
+	for (i = 1; i <= sw->config.max_port_number; i++) {
+		struct tb_port *port = &sw->ports[i];
 		struct tb_port *subordinate;
 
-		if (!tb_port_is_null(port))
+		if (port->disabled || !tb_port_is_null(port))
 			continue;
 
 		/* Check for the subordinate port */
 		if (i == sw->config.max_port_number ||
+		    sw->ports[i + 1].disabled ||
 		    !tb_port_is_null(&sw->ports[i + 1]))
 			continue;
 
@@ -3586,6 +3638,8 @@ void tb_switch_remove(struct tb_switch *sw)
 		if (tb_port_has_remote(port)) {
 			tb_switch_remove(port->remote->sw);
 			port->remote = NULL;
+			if (port->dual_link_port)
+				port->dual_link_port->remote = NULL;
 		} else if (port->xdomain) {
 			port->xdomain->is_unplugged = true;
 			tb_xdomain_remove(port->xdomain);
