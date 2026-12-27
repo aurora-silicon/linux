@@ -3740,8 +3740,10 @@ static void v27_cursor_plane_opaque_x_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
 	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
 
-	/* Verified 27.2 panel offering XRGB with opaque-X (T6050): allowed. */
-	dcp->xrgb_alpha_only = false;
+	/* T6030 and T6050 keep XRGB and send opaque-X on 27.2. */
+	dcp->hw.fw27_xrgb_x_alpha = true;
+	dcp_set_xrgb_alpha(dcp, dcp->fw_compat);
+	KUNIT_EXPECT_FALSE(test, dcp->xrgb_alpha_only);
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
 	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
 
@@ -3754,7 +3756,7 @@ static void v27_cursor_plane_opaque_x_test(struct kunit *test)
 	dcp->xrgb_alpha_only = false;
 	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
 
-	/* 27.2 panel offering XRGB without opaque-X (T8132/T6030): withheld. */
+	/* 27.2 panel offering XRGB without opaque-X (T8132): withheld. */
 	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
 	dcp->xrgb_alpha_only = false;
 	dcp->xrgb_x_alpha = false;
@@ -3968,7 +3970,7 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
 	struct v27_overlay_test *t = v27_overlay_init(test);
 	struct apple_dcp *dcp;
 
-	/* A 27.2 panel without the property (T8132, T6030). */
+	/* A 27.2 panel without the property (T8132). */
 	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
 	dcp->dev = &t->pdev->dev;
 	dcp->xrgb_alpha_only = false;
@@ -3998,12 +4000,17 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
 			-EINVAL);
 
-	/* A panel that sends it on 27.2 (T6050); 27.0 has no id to send. */
+	/* T6030 and T6050 send it on 27.2; 27.0 has no id to send. */
 	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
 	dcp->dev = &t->pdev->dev;
-	dcp->xrgb_alpha_only = false;
+	dcp->hw.fw27_xrgb_x_alpha = true;
+	dcp_set_xrgb_alpha(dcp, dcp->fw_compat);
+	KUNIT_ASSERT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xr24, &t->ar24, false), 0);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xb24, &t->ar24, false), 0);
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false), 0);
 	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xb24, &t->ar24, false), -EINVAL);
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
 			-EINVAL);
 
