@@ -3936,7 +3936,12 @@ static int t6040_sleep_enter_locked(struct t6040_usb2_phy *tphy)
 			"USB changed for the sleep (USB3 %d, PIPE %d, DP %d/%d, CIO %d, because:%s): refusing it\n",
 			tphy->usb3_up, tphy->pipe_switched, tphy->dp_alt, tphy->dp_up,
 			tphy->cio_up, why);
-		tphy->sleep_ret = -EBUSY;
+		/*
+		 * Nothing in hardware was touched, so what sleep_ret says of the
+		 * controller still holds for the unwind's xHCI resume: 0 since the
+		 * prepare, or APPLE_ATCPHY_SLEEP_RESET since a dark wake, whose core
+		 * setup overwrote the glue's sleep marker.
+		 */
 		return -EBUSY;
 	}
 
@@ -4025,14 +4030,12 @@ static int t6040_sleep_enter_after_dp(struct t6040_usb2_phy *tphy)
 		return 0;
 	ret = t6040_sleep_enter_locked(tphy);
 	/*
-	 * Refused with nothing taken down: the controller, suspended by now, just
-	 * goes on. This link didn't leave as announced, a display processor that
-	 * has crashed for one: the host stops for further sleeps beside it.
+	 * The link did not leave as announced. Stop keeping the host beside
+	 * it on future sleeps. As for a direct refusal, leave the last wake
+	 * result intact for the controller that has already suspended.
 	 */
-	if (ret) {
-		tphy->sleep_ret = 0;
+	if (ret)
 		tphy->dp_leaves = false;
-	}
 	return ret;
 }
 
