@@ -33,7 +33,6 @@
 #include <linux/usb/gadget.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb/phy.h>
-#include <linux/usb/tipd.h>
 #include <linux/workqueue.h>
 
 #include "dwc3-apple-state.h"
@@ -253,7 +252,6 @@ struct dwc3_apple {
 	 */
 	bool sleep_t6050;
 	bool sleep_t6050_post_resume;
-	bool ss_diag_only;
 	/* Looks for the fixed hub once a host restarted after a sleep has had time to find it. */
 	struct delayed_work hub_check;
 	/* The core didn't come back from a sleep or a power cycle: nothing may touch it. */
@@ -1766,8 +1764,6 @@ static bool dwc3_apple_ss_seen(struct dwc3_apple *appledwc)
 	return ss;
 }
 
-static int dwc3_apple_disk_in_use(struct device *dev, void *data);
-
 /*
  * TEST (J714s, T6050 Type-C): the USB3 hub behind a DP alt mode port (Dell S2725QC: 0bda:5409
  * and 0bda:0409, PHY mode 3, DP2) brings its SuperSpeed side up 0.26 to 0.28 s after its USB2
@@ -1779,22 +1775,21 @@ static int dwc3_apple_disk_in_use(struct device *dev, void *data);
  * start that follows a sleep in which a SuperSpeed device was there: if none is back while a
  * USB2 device is, log the xHCI's PORTSC words and the core's LTSSM: which side gave up (the
  * device in Rx.Detect, or the host's link) decides the fix, which is then taken from what
- * macOS does on that port. A connector replug for recovery takes down both
- * sides of the hub and the display.
+ * macOS does on that port. Log only: nothing is reset, and neither the PHY nor the controller
+ * is touched (in mode 3 the USB3 PHY's power-off stops the whole mode with the PIPE, the
+ * display's link included, combo_quiesce()).
  */
 static void dwc3_apple_ss_check(struct dwc3_apple *appledwc)
 {
 	struct usb_device *usb2 = NULL;
 	u32 portsc[2] = {}, ltssm = 0;
 	unsigned int nports = 0;
-	bool ss = false, diag_only = false;
+	bool ss = false;
 
 	scoped_guard(mutex, &appledwc->lock) {
 		if (!appledwc->ss_retry)
 			return;
 		appledwc->ss_retry = false;
-		diag_only = appledwc->ss_diag_only;
-		appledwc->ss_diag_only = false;
 		if (appledwc->shutting_down || appledwc->sleep_dead || appledwc->sleep_stopped ||
 		    !appledwc->core_active || appledwc->core_exit_pending ||
 		    READ_ONCE(appledwc->sleep_phase) != DWC3_APPLE_SLEEP_IDLE ||
@@ -1808,58 +1803,22 @@ static void dwc3_apple_ss_check(struct dwc3_apple *appledwc)
 			usb_put_dev(usb2);
 			return;
 		}
-		/* Userspace can open a disk on a restarted host before this work runs. */
-		if (!diag_only && dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))
-			diag_only = true;
 		ltssm = dwc3_readl(&appledwc->dwc, DWC3_GDBGLTSSM);
 	}
 
-	/*
-	 * Leave a kept host or an in-use disk on the working USB2 side alone.
-	 */
-	if (diag_only) {
-		dev_warn(appledwc->dev,
-			 "SuperSpeed side of %04x:%04x not back after sleep, replug skipped (PORTSC %#010x %#010x (%u), LTSSM %#010x)\n",
-			 le16_to_cpu(usb2->descriptor.idVendor),
-			 le16_to_cpu(usb2->descriptor.idProduct),
-			 portsc[0], portsc[1], nports, ltssm);
-		usb_put_dev(usb2);
-		return;
-	}
-
-	/*
-	 * J714s: no host-side reset brings that SuperSpeed side back (a USB2 reset, a root port
-	 * warm reset or power cycle, a PIPE reset, xHCI rebuilt: 8 of 8 lost wakes, 11-18); a
-	 * replug does. Have the port controller replug the port, once: the display on it goes dark
-	 * for a few seconds, and both of the hub's sides enumerate again from the attach. The
-	 * replug runs on the port controller's work, after this check.
-	 */
-	{
-		int (*replug)(struct usb_role_switch *sw, u8 seconds) = symbol_get(tipd_port_replug);
-		int ret = -ENOENT;
-
-		if (replug) {
-			ret = replug(appledwc->role_sw, 1);
-			symbol_put(tipd_port_replug);
-		}
-		dev_warn(appledwc->dev,
-			 "SuperSpeed side of %04x:%04x not back after the sleep (PORTSC %#010x %#010x (%u), LTSSM %#010x): port replug requested (%d)\n",
-			 le16_to_cpu(usb2->descriptor.idVendor), le16_to_cpu(usb2->descriptor.idProduct),
-			 portsc[0], portsc[1], nports, ltssm, ret);
-	}
+	/* A replug would drop USB2 and any late SuperSpeed devices too. */
+	dev_warn(appledwc->dev,
+		 "SuperSpeed side of %04x:%04x missing after sleep (PORTSC %#010x %#010x (%u), LTSSM %#010x), leaving port up\n",
+		 le16_to_cpu(usb2->descriptor.idVendor), le16_to_cpu(usb2->descriptor.idProduct),
+		 portsc[0], portsc[1], nports, ltssm);
 	usb_put_dev(usb2);
 }
 
-/*
- * Once after a sleep: if the hub isn't there, stop the host and start it again, with the
- * hub's link down for a moment first, as unbinding and binding the driver does. This also
- * catches an xHCI that didn't come back after the core was set up again.
- */
+/* Diagnose a missing hub without disturbing either bus on the running host. */
 static void dwc3_apple_hub_check(struct work_struct *work)
 {
 	struct dwc3_apple *appledwc = container_of(to_delayed_work(work), struct dwc3_apple,
 						   hub_check);
-	int ret;
 
 	/* TEST (J714s): a Type-C host's SuperSpeed device after a sleep. */
 	if (!appledwc->fixed_hub) {
@@ -1874,23 +1833,8 @@ static void dwc3_apple_hub_check(struct work_struct *work)
 	    appledwc->state != DWC3_APPLE_HOST || dwc3_apple_hub_present(appledwc))
 		return;
 
-	/* Restarting xHCI also disconnects disks on its SuperSpeed root. */
-	if (dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL)) {
-		dev_warn(appledwc->dev, "hub still missing after sleep, disk in use, keeping host\n");
-		return;
-	}
-
-	dev_warn(appledwc->dev, "hub not back after the sleep: starting the host again\n");
-	ret = dwc3_apple_exit(appledwc);
-	if (ret) {
-		dev_err(appledwc->dev, "Failed to stop the host again, err=%d\n", ret);
-		return;
-	}
-	msleep(500);
-	appledwc->dwc.current_dr_role = 0;
-	ret = dwc3_apple_init(appledwc, DWC3_APPLE_HOST);
-	if (ret)
-		dev_err(appledwc->dev, "Failed to start the host again, err=%d\n", ret);
+	/* The fixed USB2 hub tells us nothing about SuperSpeed storage. */
+	dev_warn(appledwc->dev, "fixed hub missing after sleep, leaving host up\n");
 }
 
 static int dwc3_apple_exit(struct dwc3_apple *appledwc)
@@ -2008,7 +1952,6 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 		/* Nothing to do if no cable is connected */
 		appledwc->sleep_phy_pending = false;
 		appledwc->ss_retry = false;
-		appledwc->ss_diag_only = false;
 		return 0;
 	case USB_ROLE_HOST:
 	case USB_ROLE_DEVICE:
@@ -2018,10 +1961,8 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 		 * port controller tries again, without a line in the log.
 		 */
 		/* TEST (J714s): only the start after a sleep looks for its SuperSpeed device. */
-		if (!appledwc->sleep_phy_pending) {
+		if (!appledwc->sleep_phy_pending)
 			appledwc->ss_retry = false;
-			appledwc->ss_diag_only = false;
-		}
 		appledwc->sleep_phy_wait = appledwc->sleep_phy_pending;
 		ret = dwc3_apple_init(appledwc, dwc3_apple_state_for_role(role));
 		appledwc->sleep_phy_wait = false;
@@ -2560,10 +2501,8 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 		appledwc->sleep_guid = dwc3_readl(&appledwc->dwc, DWC3_GUID);
 		dwc3_writel(&appledwc->dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);
 		/* TEST (J714s): log if a SuperSpeed device does not return after kept sleep. */
-		if (t6050) {
+		if (t6050)
 			appledwc->ss_retry = dwc3_apple_ss_seen(appledwc);
-			appledwc->ss_diag_only = appledwc->ss_retry;
-		}
 		if (restart)
 			dwc3_apple_restart_begin(appledwc);
 		else
