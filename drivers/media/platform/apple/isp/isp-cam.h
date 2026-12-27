@@ -13,6 +13,7 @@
 /* The nominal capture rate, in frames per second */
 #define ISP_FRAME_RATE_DEFAULT 30
 
+int isp_add_call_sizes(struct apple_isp *isp);
 int apple_isp_detect_camera(struct apple_isp *isp);
 bool apple_isp_init_desk_view(struct apple_isp *isp);
 /* The faster rate a size may stream at, frames per second; 0: none */
