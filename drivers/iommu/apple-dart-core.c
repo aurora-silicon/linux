@@ -1943,8 +1943,9 @@ static void apple_dart_apply_own_tunables(struct apple_dart *dart)
 	}
 }
 
-static int __apple_dart_hw_finish_reset(struct apple_dart *dart,
-					bool ignore_tlb_timeout)
+static int __apple_dart_hw_finish_reset_sids(struct apple_dart *dart,
+					     bool ignore_tlb_timeout,
+					     bool skip_sid0)
 {
 	struct apple_dart_stream_map stream_map = { .dart = dart };
 	int ret;
@@ -1984,8 +1985,17 @@ static int __apple_dart_hw_finish_reset(struct apple_dart *dart,
 		}
 	}
 
-	bitmap_set(stream_map.sidmap, 0, dart->num_streams);
-	ret = dart->hw->invalidate_tlb(&stream_map);
+	if (skip_sid0) {
+		if (dart->num_streams > 1) {
+			bitmap_set(stream_map.sidmap, 1, dart->num_streams - 1);
+			ret = dart->hw->invalidate_tlb(&stream_map);
+		} else {
+			ret = 0;
+		}
+	} else {
+		bitmap_set(stream_map.sidmap, 0, dart->num_streams);
+		ret = dart->hw->invalidate_tlb(&stream_map);
+	}
 	if (ret) {
 		if (ret == -ETIMEDOUT && ignore_tlb_timeout &&
 		    dart->hw->type == DART_T8110 &&
@@ -2010,6 +2020,12 @@ static int __apple_dart_hw_finish_reset(struct apple_dart *dart,
 		apple_dart_t8110_enable_errors(dart);
 
 	return ret;
+}
+
+static int __apple_dart_hw_finish_reset(struct apple_dart *dart,
+					bool ignore_tlb_timeout)
+{
+	return __apple_dart_hw_finish_reset_sids(dart, ignore_tlb_timeout, false);
 }
 
 static int apple_dart_hw_finish_reset(struct apple_dart *dart)
@@ -2507,6 +2523,72 @@ static int apple_dart_hw_reset(struct apple_dart *dart)
 				   dart->hw->enable_streams + 4 * i);
 
 	return apple_dart_hw_finish_reset(dart);
+}
+
+/*
+ * Reset unused streams of a SEP DART while preserving Stage 2's live SID 0
+ * translation (TCR0, TTBR0, and stream-0 enable) across probe until
+ * apple_dart_setup_translation() atomically replaces TTBR0 with Linux's
+ * page tables carrying the same handoff direct mappings.
+ */
+static int apple_dart_hw_reset_keep_sid0(struct apple_dart *dart)
+{
+	struct apple_dart_stream_map stream_map;
+	int i;
+
+	if (dart->cold_gen3) {
+		u32 reset_sids = dart->cold_gen3_sids & ~BIT(0);
+
+		if (!reset_sids && !dart->cold_gen3_pcie)
+			return 0;
+		stream_map.dart = dart;
+		bitmap_zero(stream_map.sidmap, DART_MAX_STREAMS);
+		for (i = 1; i < 32; i++)
+			if (reset_sids & BIT(i))
+				__set_bit(i, stream_map.sidmap);
+		apple_dart_hw_disable_dma(&stream_map);
+		apple_dart_hw_clear_all_ttbrs(&stream_map);
+		apple_dart_writel(dart, apple_dart_readl(dart, dart->hw->enable_streams) |
+				  reset_sids, dart->hw->enable_streams);
+		return dart->hw->invalidate_tlb(&stream_map);
+	}
+
+	if (dart->isp_host || dart->managed_sids || dart->cold_ane)
+		return -EBUSY;
+
+	stream_map.dart = dart;
+	bitmap_zero(stream_map.sidmap, DART_MAX_STREAMS);
+	if (dart->num_streams > 1)
+		bitmap_set(stream_map.sidmap, 1, dart->num_streams - 1);
+
+	/* Before unused streams are configured; leave live SID 0 untouched. */
+	if (!dart->tunneled && dart->tunables)
+		apple_dart_apply_own_tunables(dart);
+
+	if (dart->num_streams > 1) {
+		apple_dart_hw_disable_dma(&stream_map);
+		apple_dart_hw_clear_all_ttbrs(&stream_map);
+	}
+	if (!test_bit(0, dart->remapped))
+		apple_dart_hw_apply_remaps(dart);
+
+	/* Streams that bypass translation for good, outside any domain. */
+	for_each_set_bit(i, dart->static_bypass, dart->num_streams) {
+		if (i == 0)
+			continue;
+		apple_dart_writel(dart, DART_T8110_TCR_BYPASS_DART, DART_TCR(dart, i));
+	}
+
+	/*
+	 * Enable all streams globally since TCR controls isolation. Writing
+	 * U32_MAX keeps bit 0 set without glitching SID 0 on both T8020/T6000
+	 * (read/write mask) and T8110 (write-1-to-set).
+	 */
+	for (i = 0; i < BITS_TO_U32(dart->num_streams); i++)
+		apple_dart_writel(dart, U32_MAX,
+				  dart->hw->enable_streams + 4 * i);
+
+	return __apple_dart_hw_finish_reset_sids(dart, false, true);
 }
 
 static int __apple_dart_dcp_domain_flush(struct apple_dart_domain *domain);
@@ -6617,6 +6699,33 @@ static bool apple_dart_cold_sep_handoff_valid(struct apple_dart *dart,
 	       (ttbr & dart->hw->ttbr_valid);
 }
 
+/*
+ * Stage 2 leaves the SEP running with SID 0 translating through handoff page
+ * tables and publishes /chosen/aurora,sep-handoff. Confirm that SID 0 is
+ * actually live in translation on an unlocked DART before skipping SID 0 in
+ * the probe-time reset.
+ */
+static bool apple_dart_sep_handoff_sid0_live(struct apple_dart *dart,
+					     bool has_handoff_node)
+{
+	u32 enabled, tcr;
+	int idx;
+
+	if (!has_handoff_node || dart->locked || !dart->num_streams)
+		return false;
+	enabled = apple_dart_readl(dart, dart->hw->enable_streams);
+	if (!(enabled & BIT(0)))
+		return false;
+	tcr = apple_dart_readl(dart, DART_TCR(dart, 0));
+	if ((tcr & ~dart->hw->tcr_4level) != dart->hw->tcr_enabled)
+		return false;
+	for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+		if (apple_dart_readl(dart, DART_TTBR(dart, 0, idx)) &
+		    dart->hw->ttbr_valid)
+			return true;
+	return false;
+}
+
 static void apple_dart_iounmap_np(void *data)
 {
 	iounmap((__force void __iomem *)data);
@@ -7187,6 +7296,29 @@ static bool apple_dart_serves_t8132_mtp(const struct device_node *np)
 	for_each_compatible_node_scoped(mtp, NULL, "apple,t8132-mtp")
 		if (of_device_is_available(mtp) && apple_dart_np_is_iommu_of(mtp, np))
 			return true;
+
+	return false;
+}
+
+/*
+ * Check whether @np serves an apple,sep node on SID 0. Do not require
+ * apple,sep to be enabled yet: on warm-attach platforms its DT node can still
+ * be disabled when apple-dart probes, while Stage 2 already left SEP DMA live.
+ */
+static bool apple_dart_serves_sep_sid0(const struct device_node *np)
+{
+	for_each_compatible_node_scoped(sep, NULL, "apple,sep") {
+		struct of_phandle_args args;
+
+		if (!of_parse_phandle_with_args(sep, "iommus", "#iommu-cells", 0, &args)) {
+			bool match = args.np == np && args.args_count >= 1 &&
+				     args.args[0] == 0;
+
+			of_node_put(args.np);
+			if (match)
+				return true;
+		}
+	}
 
 	return false;
 }
@@ -8385,7 +8517,20 @@ params_done:
 		   !dart->retained_mtp_translated &&
 		   !dart->retained_mtp_narrow && !dart->live_mtp &&
 		   !dart->preserve_display) {
-		ret = apple_dart_hw_reset(dart);
+		bool keep_sep_sid0 = false;
+
+		if (apple_dart_serves_sep_sid0(dev->of_node)) {
+			struct device_node *handoff __free(device_node) =
+				of_find_node_by_path("/chosen/aurora,sep-handoff");
+
+			keep_sep_sid0 = apple_dart_sep_handoff_sid0_live(dart, handoff);
+		}
+		if (keep_sep_sid0) {
+			dev_dbg(dev, "Preserving live Stage 2 SEP SID 0 translation across reset\n");
+			ret = apple_dart_hw_reset_keep_sid0(dart);
+		} else {
+			ret = apple_dart_hw_reset(dart);
+		}
 		if (ret)
 			goto err_clk_disable;
 	}

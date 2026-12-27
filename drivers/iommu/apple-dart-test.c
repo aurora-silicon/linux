@@ -4726,6 +4726,116 @@ static void apple_dart_test_cold_sep_handoff(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_dart_cold_sep_handoff_valid(dart, true));
 }
 
+static void apple_dart_test_sep_handoff_keep_sid0(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		const struct apple_dart_hw *hw;
+		u32 tcr0;
+		u32 ttbr0;
+		u32 num_streams;
+		bool cold_gen3;
+	} tests[] = {
+		{
+			.name = "t8020",
+			.hw = &apple_dart_hw_t8103,
+			.tcr0 = DART_T8020_TCR_TRANSLATE_ENABLE,
+			.ttbr0 = DART_T8020_TTBR_VALID | 0x4200U,
+			.num_streams = 16,
+		},
+		{
+			.name = "t6000",
+			.hw = &apple_dart_hw_t6000,
+			.tcr0 = DART_T8020_TCR_TRANSLATE_ENABLE,
+			.ttbr0 = DART_T8020_TTBR_VALID | 0x10008dc4U,
+			.num_streams = 16,
+		},
+		{
+			.name = "t8110",
+			.hw = &apple_dart_hw_t8110,
+			.tcr0 = DART_T8110_TCR_TRANSLATE_ENABLE,
+			.ttbr0 = DART_T8110_TTBR_VALID | 0x8077a4U,
+			.num_streams = 16,
+		},
+		{
+			.name = "t8110-4level",
+			.hw = &apple_dart_hw_t8110,
+			.tcr0 = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL,
+			.ttbr0 = DART_T8110_TTBR_VALID | 0x10000004U,
+			.num_streams = 16,
+		},
+		{
+			.name = "gen3-cold-sep",
+			.hw = &apple_dart_hw_gen3,
+			.tcr0 = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL,
+			.ttbr0 = DART_T8110_TTBR_VALID | 0x10000004U,
+			.num_streams = 3,
+			.cold_gen3 = true,
+		},
+	};
+	struct apple_dart *dart = apple_dart_test_tunnel(test);
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(tests); i++) {
+		int ret;
+
+		memset((__force void *)dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+		dart->tunneled = false;
+		dart->locked = false;
+		dart->hw = tests[i].hw;
+		dart->num_streams = tests[i].num_streams;
+		dart->cold_gen3 = tests[i].cold_gen3;
+		dart->cold_gen3_sids = tests[i].cold_gen3 ? BIT(0) : 0;
+		dart->version = tests[i].cold_gen3 ? 0x300 : 0x200;
+
+		/* Live Stage 2 SID 0 plus stale state on SID 1. */
+		writel(BIT(0) | BIT(1), dart->regs + dart->hw->enable_streams);
+		writel(tests[i].tcr0, dart->regs + DART_TCR(dart, 0));
+		writel(tests[i].ttbr0, dart->regs + DART_TTBR(dart, 0, 0));
+		writel(tests[i].tcr0, dart->regs + DART_TCR(dart, 1));
+		writel(tests[i].ttbr0, dart->regs + DART_TTBR(dart, 1, 0));
+
+		/* Missing /chosen/aurora,sep-handoff or locked DART must not match. */
+		KUNIT_EXPECT_FALSE_MSG(test, apple_dart_sep_handoff_sid0_live(dart, false),
+				       "%s without handoff", tests[i].name);
+		dart->locked = true;
+		KUNIT_EXPECT_FALSE_MSG(test, apple_dart_sep_handoff_sid0_live(dart, true),
+				       "%s when locked", tests[i].name);
+		dart->locked = false;
+
+		/* Valid live SID 0 matches handoff. */
+		KUNIT_EXPECT_TRUE_MSG(test, apple_dart_sep_handoff_sid0_live(dart, true),
+				      "%s live sid0", tests[i].name);
+
+		/* Reset must preserve SID 0 untouched while clearing unused SID 1. */
+		ret = apple_dart_hw_reset_keep_sid0(dart);
+		KUNIT_ASSERT_EQ_MSG(test, ret, 0, "%s reset_keep_sid0", tests[i].name);
+		KUNIT_EXPECT_NE_MSG(test,
+				    readl(dart->regs + dart->hw->enable_streams) & BIT(0), 0U,
+				    "%s sid0 stayed enabled", tests[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, readl(dart->regs + DART_TCR(dart, 0)), tests[i].tcr0,
+				    "%s sid0 TCR preserved", tests[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
+				    tests[i].ttbr0, "%s sid0 TTBR preserved", tests[i].name);
+		if (!tests[i].cold_gen3) {
+			KUNIT_EXPECT_EQ_MSG(test, readl(dart->regs + DART_TCR(dart, 1)),
+					    dart->hw->tcr_disabled,
+					    "%s sid1 TCR disabled", tests[i].name);
+			KUNIT_EXPECT_EQ_MSG(test, readl(dart->regs + DART_TTBR(dart, 1, 0)), 0U,
+					    "%s sid1 TTBR cleared", tests[i].name);
+		}
+
+		/* Bypass or cleared TTBR on SID 0 must be rejected. */
+		writel(dart->hw->tcr_bypass, dart->regs + DART_TCR(dart, 0));
+		KUNIT_EXPECT_FALSE_MSG(test, apple_dart_sep_handoff_sid0_live(dart, true),
+				       "%s bypass rejected", tests[i].name);
+		writel(tests[i].tcr0, dart->regs + DART_TCR(dart, 0));
+		writel(0, dart->regs + DART_TTBR(dart, 0, 0));
+		KUNIT_EXPECT_FALSE_MSG(test, apple_dart_sep_handoff_sid0_live(dart, true),
+				       "%s invalid ttbr rejected", tests[i].name);
+	}
+}
+
 static void apple_dart_test_retained_mtp_translated_ias(struct kunit *test)
 {
 	struct apple_dart *dart;
@@ -5812,6 +5922,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_t6000_locked_display_streams),
 	KUNIT_CASE(apple_dart_test_streams_translated),
 	KUNIT_CASE(apple_dart_test_cold_sep_handoff),
+	KUNIT_CASE(apple_dart_test_sep_handoff_keep_sid0),
 	KUNIT_CASE(apple_dart_test_retained_mtp_translated_ias),
 	KUNIT_CASE(apple_dart_test_piodma_window),
 	KUNIT_CASE(apple_dart_test_iova_to_dva_hw_ias),
