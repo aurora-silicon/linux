@@ -4,9 +4,21 @@
  * 15-inch one (J815) has too, next to a second pair of woofers of its own.
  */
 
+/ {
+	/* The shutdown line (SDZ, low = shutdown) that all speaker amps share. */
+	speaker_sdz: regulator-sn012776-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "sn012776-sdz";
+		gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
 /*
- * Four SN012776: left woofer (0x38, carries the shared shutdown and
- * interrupt lines), left tweeter, right woofer, right tweeter. The ADT
+ * Four SN012776: left woofer (0x38), left tweeter, right woofer, right
+ * tweeter. They share the shutdown line and the fault interrupt: a fault in
+ * one amplifier shuts the whole group down. The AOP keeps the speaker bus
+ * running for a while after a stream's end, so they shut down late. The ADT
  * speaker-config lists them as 0x38, then its speaker1..3 (right
  * woofer, left tweeter, right tweeter): playback slots 0-3 and V/I
  * sense in 8-bit slots 0/2, 4/6, 8/10, 12/14 in that order. The sense
@@ -20,7 +32,9 @@
 	speaker_left_woofer: codec@38 {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x38>;
-		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
 		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer";
@@ -32,7 +46,10 @@
 	speaker_left_tweeter: codec@39 {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x39>;
-		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Tweeter";
 		ti,imon-slot-no = <10>;
@@ -43,7 +60,10 @@
 	speaker_right_woofer: codec@3b {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3b>;
-		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer";
 		ti,imon-slot-no = <6>;
@@ -54,7 +74,10 @@
 	speaker_right_tweeter: codec@3c {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3c>;
-		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Tweeter";
 		ti,imon-slot-no = <14>;

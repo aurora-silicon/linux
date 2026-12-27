@@ -90,6 +90,8 @@ struct t8103_pmp {
 	int error;
 	bool sleep_registered;
 	bool rx_held;
+	unsigned int stop_step;
+	u32 stop_status;
 };
 
 static u32 asc_regs[0x20];
@@ -625,6 +627,7 @@ static void test_sleep_health_and_poll(void)
 	assert(t8103_pmp_commit_stop(&p) == -ENODEV);
 	assert(rtk.polled_end_calls == 1 && !rtk.polled && !p.sram_saved);
 	assert(p.error == -ENODEV && rtk.send_calls == 3 && rtk.poll_calls == 3);
+	assert(p.stop_step == 2);
 	/* Uncommitted abort resumes RX but keeps latched error for next suspend. */
 	sleep_stopped = false;
 	assert(t8103_pmp_resume_early(&dev) == 0);
@@ -639,10 +642,24 @@ static void test_sleep_health_and_poll(void)
 	assert(t8103_pmp_suspend_late(&dev) == 0);
 	assert(t8103_pmp_commit_stop(&p) == -ETIMEDOUT);
 	assert(p.error == -ETIMEDOUT && !p.sram_saved);
+	/* One past the 11 messages: the wait for the CPU. */
+	assert(p.stop_step == 11 && p.stop_status == 0);
 	sleep_stopped = false;
 	assert(t8103_pmp_resume_early(&dev) == 0);
 	assert(t8103_pmp_suspend_late(&dev) == -EIO);
 	assert(!sleep_ready);
+
+	/* 6b. The sleep happened although the stop timed out: the wake names the step. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	asc_regs[ASC_CPU_STATUS / sizeof(u32)] = 0x8;
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == -ETIMEDOUT);
+	sleep_stopped = true;
+	dev.errors = 0;
+	assert(t8103_pmp_resume_early(&dev) == -EPROTO);
+	assert(dev.errors == 1);
+	assert(p.stop_step == 11 && p.stop_status == 0x8 && p.error == -EPROTO);
+	assert(t8103_pmp_deep_vetoed(&dev));
 
 	/* 7. resume_early failure in SRAM restore latches error and blocks next suspend. */
 	setup_sleep_pmp(&dev, &rtk, &p, buf);

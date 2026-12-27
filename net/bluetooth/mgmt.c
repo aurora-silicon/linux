@@ -723,7 +723,7 @@ static u32 get_supported_phys(struct hci_dev *hdev)
 			supported_phys |= MGMT_PHY_LE_2M_RX;
 		}
 
-		if (hdev->le_features[1] & HCI_LE_PHY_CODED) {
+		if (le_coded_capable(hdev)) {
 			supported_phys |= MGMT_PHY_LE_CODED_TX;
 			supported_phys |= MGMT_PHY_LE_CODED_RX;
 		}

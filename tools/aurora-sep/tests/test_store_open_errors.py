@@ -116,6 +116,7 @@ struct block_device {
     struct gendisk *bd_disk;
     struct partition_meta_info *bd_meta_info;
     bool is_partition, read_only;
+    int invalidated;
 };
 struct inode { mode_t i_mode; };
 /* bdev is only meaningful on a block node, as in the kernel. */
@@ -135,6 +136,7 @@ static const char *dev_name(const struct device *dev) { return dev->name; }
 static struct inode *file_inode(struct file *f) { return &f->ino; }
 static struct block_device *file_bdev(struct file *f) { return f->bdev; }
 static void filp_close(struct file *f, void *id) { (void)id; f->closes++; }
+static void invalidate_bdev(struct block_device *bdev) { bdev->invalidated++; }
 static struct device *get_device(struct device *dev) { dev->refs++; return dev; }
 static void put_device(struct device *dev) { dev->refs--; }
 
@@ -260,13 +262,19 @@ static int unclosed(void)
     return part_node.opens + other_node.opens + decoy_node.opens + plain_node.opens -
            part_node.closes - other_node.closes - decoy_node.closes - plain_node.closes;
 }
+static int invalidated(void)
+{
+    return ans.disk.invalidated + ans.other.invalidated + ans.part.invalidated +
+           usb.disk.invalidated + usb.other.invalidated + usb.part.invalidated;
+}
 static void lose_label(void) { strcpy(ans.meta.volname, "Container"); }
 static void withdraw_ans_driver(void) { platform_drivers[1] = &usb_driver; }
 
-/* The open must fail with nothing left open or held. */
+/* The open must fail with nothing left open or held, and no cached page dropped. */
 #define REFUSED(writable, tried) do { \
     CHECK(sep_store_open_internal_block(LABEL, writable) == NULL); \
-    CHECK(opens == (tried)); CHECK(unclosed() == 0); CHECK(refs() == 0); } while (0)
+    CHECK(opens == (tried)); CHECK(unclosed() == 0); CHECK(refs() == 0); \
+    CHECK(invalidated() == 0); } while (0)
 
 int main(void)
 {
@@ -276,12 +284,17 @@ int main(void)
     CHECK(part_node.flags == (O_RDWR | O_LARGEFILE));
     CHECK(part_node.closes == 0);
     CHECK(refs() == 0);
+    /* The next read comes from the disk, on every open. */
+    CHECK(ans.part.invalidated == 1 && invalidated() == 1);
+    CHECK(sep_store_open_internal_block(LABEL, 1) == &part_node);
+    CHECK(ans.part.invalidated == 2 && invalidated() == 2);
 
     reset("read-only");
     ans.part.read_only = true;
     CHECK(sep_store_open_internal_block(LABEL, 0) == &part_node);
     CHECK(part_node.flags == (O_RDONLY | O_LARGEFILE));
     CHECK(refs() == 0);
+    CHECK(ans.part.invalidated == 1 && invalidated() == 1);
 
     reset("read-only partition opened for writing");
     ans.part.read_only = true;
@@ -347,6 +360,10 @@ BLOCK_MUTATIONS = {
         r'sep_store_open_block\(node, writable\)', 'sep_store_open_block(node, 1)', 1),
     'leaks the file': (r'filp_close\(f, NULL\);(\s+f = NULL;)', r'\1', 1),
     'leaks the device': (r'put_device\(part\.dev\);', '', 1),
+    'keeps the cached records': (r'if \(f\)\s+sep_store_drop_cached\(f\);', '', 1),
+    'drops the cache of an unverified node': (
+        r'(?s)(f = sep_store_open_block\(node, writable\);)(.*?)if \(f\)\s+sep_store_drop_cached\(f\);',
+        r'\1 if (f) sep_store_drop_cached(f);\2', 1),
 }
 
 

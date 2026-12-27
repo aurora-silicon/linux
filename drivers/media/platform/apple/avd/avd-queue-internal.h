@@ -38,6 +38,7 @@ static inline int avd_slot_reserve(struct avd_frame *f, struct avd_ctx *ctx,
 	f->status = 0;
 	f->vp_done = false;
 	f->vp_retired = false;
+	f->skip_vp_done = false;
 	f->dst_fence = NULL;
 	f->prog_words = 0;
 	f->codec_priv = NULL;
@@ -99,6 +100,40 @@ static inline bool avd_slot_submit_first(const struct avd_frame *pool,
 static inline bool avd_inbox_full(unsigned int producer, unsigned int consumer)
 {
 	return ((producer + 1) & 7) == consumer;
+}
+
+#define AVD_VP_OVERLAP_HOLD 4U
+
+/*
+ * Decide whether a queued frame can safely omit AVDQ_FLAG_VP_DONE.
+ * Single-frame non-pipelined playback skips the intermediate VP-done IRQ and
+ * runs ops->vp_done() on the single PP completion; pipelined, multi-stream, or
+ * recently overlapped contexts keep AVDQ_FLAG_VP_DONE armed so VP parsing
+ * continues overlapping PP reconstruction without throughput loss.
+ */
+static inline bool avd_slot_should_skip_vp_done(bool has_vp_done_cb,
+						unsigned int inflight,
+						unsigned int ready_src_bufs,
+						unsigned int *overlap_hold)
+{
+	if (!has_vp_done_cb)
+		return false;
+	if (inflight > 1 || ready_src_bufs > 1) {
+		*overlap_hold = AVD_VP_OVERLAP_HOLD;
+		return false;
+	}
+	if (*overlap_hold) {
+		(*overlap_hold)--;
+		return false;
+	}
+	return true;
+}
+
+static inline void avd_slot_note_retire_queue(unsigned int ready_src_bufs,
+					      unsigned int *overlap_hold)
+{
+	if (ready_src_bufs > 0)
+		*overlap_hold = AVD_VP_OVERLAP_HOLD;
 }
 
 #ifdef __KERNEL__

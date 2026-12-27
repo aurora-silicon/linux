@@ -177,7 +177,7 @@ static struct platform_device pdev;
 static struct apple_pcie pc;
 static struct apple_pcie_port port;
 static struct hw_info hw = { .port_perst = PORT_PERST };
-static const struct hw_info t6050_pciec_hw = { .port_perst = PORT_PERST };
+static const struct hw_info apple_pcie_t6050_pciec_hw = { .port_perst = PORT_PERST };
 static struct apple_dart_cio darts[2];
 static struct phy phy;
 static struct apple_cio cio;
@@ -229,7 +229,7 @@ static int apple_dart_cio_off(struct apple_dart_cio *d)
 	assert(d->active);
 	if (d->id) {
 		assert(reg[PORT_APPCLK / 4] & PORT_APPCLK_EN);
-		if (pc.hw == &t6050_pciec_hw && t6050_sleep)
+		if (pc.hw == &apple_pcie_t6050_pciec_hw && t6050_sleep)
 			assert(reg[PORT_PERST / 4] & PORT_PERST_OFF);
 		else
 			assert(!(reg[PORT_PERST / 4] & PORT_PERST_OFF));
@@ -1122,7 +1122,7 @@ int main(void)
 	 */
 	setup();
 	t6050_sleep = true;
-	pc.hw = &t6050_pciec_hw;
+	pc.hw = &apple_pcie_t6050_pciec_hw;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	u32 before[ARRAY_SIZE(reg)];
 
@@ -1143,7 +1143,7 @@ int main(void)
 	t6050_sleep = true;
 	memset(rp_win, 0, sizeof(rp_win));
 	pc.cfg = &rp_cfg;
-	pc.hw = &t6050_pciec_hw;
+	pc.hw = &apple_pcie_t6050_pciec_hw;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	assert(!apple_pcie_cio_suspend(&pc) && dart_checks == 1 && pc.cio_stopped);
 	assert(reg[PORT_T6050_PCIEC_PME_TURN_OFF / 4] == PORT_PME_TURN_OFF_BIT4);
@@ -1158,7 +1158,7 @@ int main(void)
 	 * does not touch PORT_T6050_PCIEC_PME_TURN_OFF or PORT_PME_TURN_OFF.
 	 */
 	setup();
-	pc.hw = &t6050_pciec_hw;
+	pc.hw = &apple_pcie_t6050_pciec_hw;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	assert(!apple_pcie_cio_suspend(&pc) && dart_checks == 0 && pc.cio_stopped);
 	assert(reg[PORT_T6050_PCIEC_PME_TURN_OFF / 4] == 0);

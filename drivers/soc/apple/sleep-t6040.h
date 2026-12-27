@@ -10,6 +10,7 @@
 #define PS_MIN			GENMASK(19, 16)
 #define APCIE_PORT_STATUS	0x804
 #define APCIE_PORT_STATUS_READY	BIT(0)
+#define APCIE_PORT_PERST_OFF	BIT(0)
 /* Set with the rest of the port's setup by the boot loader; its function is not known. */
 #define APCIE_PORT_APPCLK_SETUP	BIT(20)
 
@@ -198,6 +199,8 @@ static const struct {
 #define PS_APCIE_GP		0x100
 #define PS_APCIE_SYS_GP		0x390
 #define GP_PIN_DATA		BIT(0)
+#define APCIE_PORT_PHY_REFCLKCGEN	(BIT(30) | BIT(31))
+#define T6040_L2_WAIT_US	50000
 /* The PMC's DCP voters: the count of DCPs powered (+0) and a second voter (+4), both 0 at sleep */
 #define PMC_DCP_SIZE		12
 
@@ -314,6 +317,7 @@ struct t6040_sleep {
 	void __iomem *gp_pins;
 	int gp_perst[T6040_GP_PORTS];
 	bool gp_perst_low[T6040_GP_PORTS];
+	bool gp_perst_on_ap;
 	void __iomem *spmi0;
 	void __iomem *spmi_a0;
 	void __iomem *mastermini;
@@ -613,6 +617,40 @@ static void t6040_sio_ps_restore(struct t6040_sleep *s)
 			 failed, raised);
 }
 
+#define T6040_WAKE_LAST_WORD	0x00003fff
+
+/*
+ * Confirmed from live J616s ADT /arm-io/pmgr ap-wake-sources.
+ * Matches the 25 unmasked bits in t6040_wake_mask[].
+ */
+static const struct apple_sleep_wake_name t6040_wake_names[] = {
+	{ 13,  "AOP.GPIO.IRQ4" },
+	{ 15,  "AOP.GPIO.IRQ6" },
+	{ 25,  "AOP.Outbox0_NotEmpty" },
+	{ 27,  "AOP.Outbox1_NotEmpty" },
+	{ 28,  "AOP.CPUWakeupAP" },
+	{ 41,  "NUB.WakeupAP" },
+	{ 44,  "NUB.GPIO.IRQ2" },
+	{ 48,  "NUB.GPIO.IRQ6" },
+	{ 50,  "NUB.APWatchdog" },
+	{ 51,  "NUB.APWakeupTime" },
+	{ 52,  "NUB.SPMI0Sw0IRQ" },
+	{ 53,  "NUB.SPMI0Sw1IRQ" },
+	{ 55,  "NUB.SPMI0Sw3IRQ" },
+	{ 101, "SMC.CPUWakeupAP" },
+	{ 106, "SMC.OutboxNotEmpty" },
+	{ 126, "ATC0.PMGRCIOWakeup" },
+	{ 127, "ATC1.PMGRCIOWakeup" },
+	{ 128, "ATC2.PMGRCIOWakeup" },
+	{ 129, "ATC3.PMGRCIOWakeup" },
+	{ 130, "ATC0.PMGRUSBWakeup" },
+	{ 131, "ATC1.PMGRUSBWakeup" },
+	{ 132, "ATC2.PMGRUSBWakeup" },
+	{ 133, "ATC3.PMGRUSBWakeup" },
+	{ 155, "MTP.DOCK.CHANNELS.AP0.IRQ" },
+	{ 167, "MTP.OutboxNotEmpty" },
+};
+
 /*
  * The 9 AOP-global wake-source masks armed before an S2R
  * (the platform's AP wake sources).
@@ -883,11 +921,20 @@ static void t6040_axi2af_rearm(struct t6040_sleep *s)
 /* Arm the 9 AOP-global wake masks before the commit, saving the old words. */
 static void t6040_wake_arm(struct t6040_sleep *s)
 {
+	u32 mask[AOP_WAKE_WORDS];
 	int i;
 
+	if (s->core->wake_enable_count > 0)
+		sleep_wake_masks(s->core, mask);
+	else
+		memcpy(mask, t6040_wake_mask, sizeof(mask));
+
 	for (i = 0; i < AOP_WAKE_WORDS; i++) {
+		u32 valid = i == AOP_WAKE_WORDS - 1 ? T6040_WAKE_LAST_WORD : U32_MAX;
+
 		s->wake_mask_saved[i] = readl(s->aop_global + AOP_WAKE_MASK(i));
-		writel(t6040_wake_mask[i], s->aop_global + AOP_WAKE_MASK(i));
+		writel(mask[i], s->aop_global + AOP_WAKE_MASK(i));
+		s->core->wake_armed[i] = ~mask[i] & valid;
 	}
 	s->wake_mask_saved_valid = true;
 }
@@ -1437,21 +1484,43 @@ static void t6040_atc_lower(struct t6040_sleep *s)
 		}
 }
 
+/* A GP PCIe port is active if its PHY refclk and application clock are enabled. */
+static bool t6040_gp_port_active(u32 phy, u32 appclk)
+{
+	return (phy & APCIE_PHY_CTRL_CLK0REQ) && (appclk & APCIE_PORT_APPCLK_EN);
+}
+
+/*
+ * A GP PCIe port reports APCIE_PORT_STATUS_READY on wake only when controller
+ * PERST was deasserted before sleep (APCIE_PORT_PERST_OFF set). An empty card
+ * reader slot parked in controller reset by the PCIe host driver leaves its
+ * clocks enabled with PERST=0 and never asserts READY until reset is released.
+ */
+static bool t6040_gp_port_expect_ready(u32 perst)
+{
+	return !!(perst & APCIE_PORT_PERST_OFF);
+}
+
 /*
  * T8140's radio port stop, on the same t602x port block: the link into L2, the endpoint's
  * PERST# asserted, the PHY's clocks off. The endpoint keeps its power and comes back by its
- * host after the sleep.
+ * host after the sleep. Skip ports whose clocks are already off (such as an empty SD card
+ * reader slot powered down before sleep) so wake does not poll them for READY.
  */
 static void t6040_gp_port_stop(struct t6040_sleep *s, int p)
 {
 	void __iomem *port = s->gp_port[p];
 	void __iomem *phy = s->gp_phy[p];
-	u32 val;
+	u32 phy_val, app_val, val;
 
 	if (!port || !phy)
 		return;
-	s->gp_phy_saved[p] = readl(phy);
-	s->gp_appclk_saved[p] = readl(port + APCIE_PORT_APPCLK);
+	phy_val = readl(phy);
+	app_val = readl(port + APCIE_PORT_APPCLK);
+	if (!t6040_gp_port_active(phy_val, app_val))
+		return;
+	s->gp_phy_saved[p] = phy_val;
+	s->gp_appclk_saved[p] = app_val;
 	s->gp_perst_saved[p] = readl(port + APCIE_PORT_PERST);
 	for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
 		s->gp_words_saved[p][w] = readl(port + t6040_gp_port_words[w]);
@@ -1465,14 +1534,23 @@ static void t6040_gp_port_stop(struct t6040_sleep *s, int p)
 					      !(val & APCIE_PORT_L2_BUSY), 10,
 					      APCIE_PORT_STOP_US))
 			s->poll_timeouts++;
+		if (readl_poll_timeout_atomic(port + APCIE_PORT_LINKSTS, val,
+					      val & SLEEP_PCIE_PORT_LINKSTS_L2, 10,
+					      T6040_L2_WAIT_US))
+			s->poll_timeouts++;
 	}
 	if (s->gp_pins && s->gp_perst[p] >= 0) {
 		void __iomem *reg = s->gp_pins + 4 * s->gp_perst[p];
 
 		val = readl(reg);
-		writel(s->gp_perst_low[p] ? val & ~GP_PIN_DATA : val | GP_PIN_DATA, reg);
+		val = s->gp_perst_low[p] ? (val & ~GP_PIN_DATA) : (val | GP_PIN_DATA);
+		writel(val, reg);
+		if (s->gp_perst_on_ap && s->core && s->core->pins_saved_valid &&
+		    s->gp_perst[p] < s->core->npins &&
+		    !test_bit(s->gp_perst[p], s->core->pins_skip))
+			s->core->pins_saved[s->gp_perst[p]] = val;
 	}
-	writel(readl(phy) & ~APCIE_PORT_PHY_LINK, phy);
+	writel(readl(phy) & ~APCIE_PORT_PHY_REFCLKCGEN, phy);
 	/* PERST# held for 1 ms (CEM T_PERST is at least 100 us), as T8140's port stop does. */
 	udelay(T6040_PERST_HOLD_US);
 	/* The guard bit around the PERST write, as T8140's port stop in sleep.c sets it. */
@@ -1592,14 +1670,16 @@ static void t6040_gp_pcie_clk(struct t6040_sleep *s)
 		/*
 		 * The stop also wrote the controller's PERST register 0, and without it the
 		 * port does not report ready. Put it back as it was (the endpoint's PERST# pin
-		 * stays asserted), with the guard bit set around it.
+		 * stays asserted), with the guard bit set around it. Poll READY only when
+		 * PERST_OFF was set before sleep.
 		 */
 		writel(readl(port + APCIE_PORT_PERST_GUARD) | BIT(8),
 		       port + APCIE_PORT_PERST_GUARD);
 		writel(s->gp_perst_saved[i], port + APCIE_PORT_PERST);
 		writel(readl(port + APCIE_PORT_PERST_GUARD) & ~BIT(8),
 		       port + APCIE_PORT_PERST_GUARD);
-		if (readl_poll_timeout_atomic(port + APCIE_PORT_STATUS, val,
+		if (t6040_gp_port_expect_ready(s->gp_perst_saved[i]) &&
+		    readl_poll_timeout_atomic(port + APCIE_PORT_STATUS, val,
 					      val & APCIE_PORT_STATUS_READY, 1, 50000))
 			timeouts++;
 	}
@@ -2078,6 +2158,11 @@ static void t6040_sleep_map_gp(struct t6040_sleep *s)
 		of_node_put(args.np);
 	}
 	if (pins) {
+		struct device_node *ap_pins = of_parse_phandle(s->dev->of_node,
+							       "apple,pinctrl", 0);
+
+		s->gp_perst_on_ap = ap_pins && ap_pins == pins;
+		of_node_put(ap_pins);
 		if (!of_address_to_resource(pins, 0, &res))
 			s->gp_pins = t6040_ioremap_np(s->dev, res.start, resource_size(&res));
 		of_node_put(pins);
@@ -2174,6 +2259,12 @@ static int t6040_sleep_map_regs(struct apple_sleep *c)
 	s->afr_ps = t6040_sleep_map_min(dev, "gfx-ps", 4);
 	t6040_sleep_map_gp(s);
 	t6040_ed_map(dev);
+
+	if (of_property_present(dev->of_node, "apple,wake-enable")) {
+		ret = apple_sleep_read_wake_sources(c);
+		if (ret)
+			return ret;
+	}
 
 	s->mbox = c->mbox;
 	c->ps = s->soc_east;
@@ -2404,8 +2495,10 @@ static void t6040_sleep_wake(struct apple_sleep *c)
 	t6040_sleep_set_wd2(s, WDT_SUSPEND_SECS);
 	t6040_wake_sync();
 
-	for (i = 0; i < AOP_WAKE_WORDS; i++)
+	for (i = 0; i < AOP_WAKE_WORDS; i++) {
 		s->wake_status[i] = readl(s->aop_global + AOP_WAKE_STATUS(i));
+		c->wake_status[i] = s->wake_status[i];
+	}
 	s->returned = true;
 }
 
@@ -2456,6 +2549,10 @@ static const struct apple_sleep_soc t6040_sleep_soc = {
 	.early_context = true,
 	.own_wake = true,
 	.require_enclave = true,
+	.wake_words = AOP_WAKE_WORDS,
+	.wake_last_word = T6040_WAKE_LAST_WORD,
+	.wake_names = t6040_wake_names,
+	.nwake_names = ARRAY_SIZE(t6040_wake_names),
 	.ops = &t6040_sleep_ops,
 	.cpu_cluster_affinity = 1,
 	.cpu_clusters = 3,

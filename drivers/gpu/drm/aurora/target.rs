@@ -540,6 +540,18 @@ pub(crate) struct GrownObj {
     _charge: gem::MemReservation,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum GrownAccess {
+    /// GPU-only, uncached (`PTE_GPU_SHARED_RW`); safe for multi-cluster shared tilemaps/mesh.
+    GpuUncached,
+    /// GPU-only SKSM pool split at `table_bytes` (page-aligned): `[0, table_bytes)` uncached
+    /// (`PTE_GPU_SHARED_RW`, CPU-seeded directory/freelist) and `[table_bytes, bytes)` GPU L2 +
+    /// SLC write-back cached (`PTE_GPU_CACHED_RW`, GPU-only USC scratch & RT traversal blocks).
+    PoolSplit { table_bytes: usize },
+    /// CPU-mapped (`PinnedPages::new_mapped`) and GPU-uncached (`PTE_GPU_SHARED_RW`).
+    CpuUncached,
+}
+
 impl GrownObj {
     /// A G17P tiler heap extension: `blocks` blocks of `blk` bytes, one every `stride` bytes of
     /// GPU VA from the grown-target arena, on the 32 KiB compact page, as a render graph places
@@ -560,7 +572,7 @@ impl GrownObj {
             vm,
             VaFrom::Targets,
             bytes,
-            false,
+            GrownAccess::GpuUncached,
             Place::Blocks { blk, stride },
         )
     }
@@ -582,7 +594,7 @@ impl GrownObj {
             vm,
             VaFrom::Window,
             bytes,
-            false,
+            GrownAccess::GpuUncached,
             Place::Blocks { blk, stride },
         )
     }
@@ -601,7 +613,15 @@ impl GrownObj {
         let place = Place::Whole {
             align: MESH_STORAGE_CHUNK,
         };
-        Self::alloc(ddev, fw, vm, VaFrom::Window, bytes, false, place)
+        Self::alloc(
+            ddev,
+            fw,
+            vm,
+            VaFrom::Window,
+            bytes,
+            GrownAccess::GpuUncached,
+            place,
+        )
     }
 
     /// Remove the object from `vm`, the VM it is mapped in, give back its VA there if it is from
@@ -614,13 +634,16 @@ impl GrownObj {
     }
 
     /// Allocate, charge and map a compute pool of `bytes` (page aligned), grown for an M5 plan or
-    /// a G17P dispatch's ray-traversal scratch, at VA from the pools' arena. On failure nothing
-    /// stays mapped, reserved or charged.
+    /// a G17P dispatch's ray-traversal scratch, at VA from the pools' arena. The prefix
+    /// `[0, table_bytes)` stays uncached (`PTE_GPU_SHARED_RW`) for CPU-seeded tables and the
+    /// backing blocks `[table_bytes, bytes)` map GPU L2 + SLC write-back cached
+    /// (`PTE_GPU_CACHED_RW`). On failure nothing stays mapped, reserved or charged.
     pub(crate) fn new_pool(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
         vm: &Vm,
         bytes: u64,
+        table_bytes: usize,
     ) -> Result<Self> {
         let place = if fw.spec().is_hal400() {
             Place::Whole {
@@ -629,10 +652,19 @@ impl GrownObj {
         } else {
             WHOLE
         };
-        Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, place)
+        Self::alloc(
+            ddev,
+            fw,
+            vm,
+            VaFrom::Pools,
+            bytes,
+            GrownAccess::PoolSplit { table_bytes },
+            place,
+        )
     }
 
-    /// G17P: a compute or render pool grown for ray queries, at VA from the G17P pool window.
+    /// G17P: a compute or render pool grown for ray queries, at VA from the G17P pool window,
+    /// with `[0, table_bytes)` uncached and `[table_bytes, bytes)` GPU-cached.
     /// ENOSPC, with nothing allocated, while the window has no room for it: the caller waits for
     /// another pool to go, as stock's placement in its lower window is refused and waited for
     /// (`place_lower`, g17/freelist.rs:317-366). On any other failure nothing stays mapped,
@@ -642,8 +674,17 @@ impl GrownObj {
         fw: &Arc<Firmware>,
         vm: &Vm,
         bytes: u64,
+        table_bytes: usize,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, VaFrom::G17pPools, bytes, false, WHOLE)
+        Self::alloc(
+            ddev,
+            fw,
+            vm,
+            VaFrom::G17pPools,
+            bytes,
+            GrownAccess::PoolSplit { table_bytes },
+            WHOLE,
+        )
     }
 
     /// As `new_pool`, at VA from the render-pool arena, for an M5 render pool's backing.
@@ -652,8 +693,17 @@ impl GrownObj {
         fw: &Arc<Firmware>,
         vm: &Vm,
         bytes: u64,
+        table_bytes: usize,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, VaFrom::RenderPools, bytes, false, WHOLE)
+        Self::alloc(
+            ddev,
+            fw,
+            vm,
+            VaFrom::RenderPools,
+            bytes,
+            GrownAccess::PoolSplit { table_bytes },
+            WHOLE,
+        )
     }
 
     /// Allocate, charge and map an object of `bytes` (page aligned) at VA from `from`, placed as
@@ -664,9 +714,17 @@ impl GrownObj {
         vm: &Vm,
         from: VaFrom,
         bytes: u64,
-        cpu: bool,
+        access: GrownAccess,
         place: Place,
     ) -> Result<Self> {
+        if let GrownAccess::PoolSplit { table_bytes } = access {
+            if !matches!(place, Place::Whole { .. })
+                || table_bytes % PAGE_SIZE != 0
+                || (table_bytes as u64) > bytes
+            {
+                return Err(EINVAL);
+            }
+        }
         let (span, align) = match place {
             Place::Blocks { blk, stride } => {
                 if blk == 0
@@ -697,11 +755,16 @@ impl GrownObj {
             }
             e
         };
-        /* A kernel object: counted, never refused (`gem::Ledger`). */
-        let charge =
-            ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes));
+        let charge = match place {
+            /* Blocks of a tile heap: a render can't do without them, or the caller asked
+             * `Ledger::growth_fits`. The number of graphs bounds them. */
+            Place::Blocks { .. } => {
+                ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes))
+            }
+            Place::Whole { .. } => vm.charge_grown(bytes).map_err(release)?,
+        };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
-        let mem = if cpu {
+        let mem = if access == GrownAccess::CpuUncached {
             PinnedPages::new_mapped(bound_dev.as_raw(), size)
         } else {
             PinnedPages::new(bound_dev.as_raw(), size)
@@ -726,13 +789,23 @@ impl GrownObj {
             _charge: charge,
         };
         let pages = obj.mem.pages();
-        let map = |va: u64, pages: &[u64]| {
-            vm.map_internal_pages(va, pages).and_then(|()| {
-                if from == VaFrom::Window {
-                    return Ok(());
-                }
-                fw.map_lower_pages(va, pages)
-            })
+        let map = |va: u64, pages: &[u64]| match access {
+            GrownAccess::PoolSplit { table_bytes } => vm
+                .map_internal_split_pool_pages(va, pages, table_bytes)
+                .and_then(|()| {
+                    if from == VaFrom::Window {
+                        return Ok(());
+                    }
+                    fw.map_lower_split_pool_pages(va, pages, table_bytes)
+                }),
+            GrownAccess::GpuUncached | GrownAccess::CpuUncached => {
+                vm.map_internal_pages(va, pages).and_then(|()| {
+                    if from == VaFrom::Window {
+                        return Ok(());
+                    }
+                    fw.map_lower_pages(va, pages)
+                })
+            }
         };
         let mapped = match place {
             Place::Whole { .. } => map(gva, pages),
@@ -862,16 +935,16 @@ impl TargetGrowthPlan {
         };
         let retired_buf = KVec::with_capacity(self.cur_retired_len + 2, GFP_KERNEL)
             .map_err(|_| refuse(ENOMEM))?;
-        let alloc = |bytes, cpu| GrownObj::alloc(ddev, fw, vm, self.from, bytes, cpu, WHOLE);
+        let alloc = |bytes, access| GrownObj::alloc(ddev, fw, vm, self.from, bytes, access, WHOLE);
         let tpc = self
             .geometry
-            .map(|g| alloc(g.bytes(self.has_gtp), false))
+            .map(|g| alloc(g.bytes(self.has_gtp), GrownAccess::GpuUncached))
             .transpose()
             .map_err(refuse)?;
         let records = match self.stride {
             Some(stride) => {
                 let bytes = sat_mul(stride, sksm_render_slots(self.is_m5) as u64);
-                match alloc(bytes, true) {
+                match alloc(bytes, GrownAccess::CpuUncached) {
                     Ok(obj) => Some(obj),
                     Err(e) => {
                         if let Some(t) = tpc {
@@ -885,7 +958,7 @@ impl TargetGrowthPlan {
         };
         let meta = if self.meta {
             let bytes = sat_mul(META_SLOT_BYTES, sksm_render_slots(self.is_m5) as u64);
-            match alloc(bytes, true) {
+            match alloc(bytes, GrownAccess::CpuUncached) {
                 Ok(obj) => Some(obj),
                 Err(e) => {
                     for obj in Iterator::chain(tpc.into_iter(), records) {

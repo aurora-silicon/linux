@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t6002.dtsi"
+#include "t6002-aurora.dtsi"
 #include "t600x-j375.dtsi"
+#include "t600x-j375-aurora.dtsi"
 #include "mac-studio-sd.dtsi"
 
 / {

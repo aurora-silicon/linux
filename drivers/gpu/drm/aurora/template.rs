@@ -560,7 +560,9 @@ impl TemplateSlot {
     fn victim(&mut self) -> Option<usize> {
         if let Some(i) = (0..TEMPLATE_CACHE_ENTRIES).find(|&i| self.occupied & (1u128 << i) == 0) {
             if self.entries[i].is_none() {
-                let e = KVBox::<TemplateEntry>::new_uninit(GFP_KERNEL).ok()?;
+                // The backlog worker encodes too, so this must not reclaim. Without an entry the
+                // command is only encoded in full.
+                let e = KVBox::<TemplateEntry>::new_uninit(GFP_NOWAIT).ok()?;
                 let p = e.as_ptr().cast_mut();
                 // SAFETY: all fields except `state`/`slots` are valid zeroed; both written next.
                 let e = unsafe {
