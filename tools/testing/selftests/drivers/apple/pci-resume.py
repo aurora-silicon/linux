@@ -147,6 +147,7 @@ struct mmc_host {
 };
 struct sdhci_host {
   bool irq_requested;
+  int ier, tuning_mode;
   struct {
     int (*get_cd)(struct mmc_host *);
   } mmc_host_ops;
@@ -170,7 +171,21 @@ struct sdhci_pci_fixes {
   void (*remove_host)(struct sdhci_pci_slot *, int);
   void (*remove_slot)(struct sdhci_pci_slot *, int);
 };
-struct sdhci_pci_chip { struct pci_dev *pdev; struct sdhci_pci_fixes *fixes; };
+struct sdhci_pci_chip {
+  struct pci_dev *pdev;
+  struct sdhci_pci_fixes *fixes;
+  struct sdhci_pci_slot *slots[2];
+  int num_slots, pm_retune;
+};
+static struct sdhci_pci_fixes sdhci_gl9755;
+#define SDHCI_TUNING_MODE_3 3
+#define sdhci_pci_init_wakeup(c) ((void)0)
+#define mmc_retune_needed(m) ((void)0)
+#define sdhci_resume_host(h) assert(0)
+#define device_may_wakeup(d) false
+#define mmc_gpio_set_cd_wake(m, on) assert(0)
+#define mmc_retune_timer_stop(m) ((void)0)
+#define sdhci_enable_irq_wakeups(h) false
 struct device { struct sdhci_pci_chip *chip; };
 #define PM_SUSPEND_ON 0
 #define PM_SUSPEND_TO_IDLE 1
@@ -306,6 +321,31 @@ static int native_cd(struct mmc_host *mmc) {
   return !!status;
 }
 
+static void test_reader_resuspend(void) {
+  /* A failed IRQ request after host init still needs the interrupt mask cleared. */
+  for (int i = 0; i < 128; i++) {
+    struct sdhci_host h = {.irq_requested = i & 1, .ier = i & 2};
+    struct mmc_host mmc = {.host = &h, .card = i & 4, .ios.power_mode = !!(i & 8)};
+    struct sdhci_pci_chip chip = {.num_slots = 1 + !!(i & 16)};
+    struct sdhci_pci_slot slot = {&h, &chip};
+
+    t6050 = !(i & 32);
+    chip.fixes = i & 64 ? NULL : &sdhci_gl9755;
+    chip.slots[0] = &slot;
+    h.mmc = &mmc;
+    accesses = releases = 0;
+    assert(!sdhci_pci_suspend_host(&chip));
+    assert(!h.ier && accesses == (i ? 3 : 0) && releases == !!i);
+
+    /* Once the next resume has installed a handler, suspend normally. */
+    h.irq_requested = true;
+    accesses = releases = 0;
+    assert(!sdhci_pci_suspend_host(&chip));
+    assert(accesses == 3 && releases == 1);
+  }
+  puts("PASS 128 GL9755 repeat suspend cases");
+}
+
 static void test_reader_detect(void) {
   /* Completion can run even when resume never installed a handler. */
   for (int i = 0; i < 32; i++) {
@@ -422,6 +462,7 @@ static void test_empty_scan(void) {
 }
 
 int main(void) {
+  test_reader_resuspend();
   test_reader_detect();
   test_reader();
   ports[1].pcie = &host;
@@ -655,6 +696,9 @@ def main():
     core += function(mmc / "sdhci-pci-gli.c", "static void gl9755_init_card_detect(")
     core += function(mmc / "sdhci.c", "static void __sdhci_led_deactivate(")
     core += function(mmc / "sdhci.c", "void sdhci_remove_host(")
+    core += function(mmc / "sdhci.c", "int sdhci_suspend_host(")
+    core += function(mmc / "sdhci-pci-core.c", "static bool sdhci_pci_slot_quiesced(")
+    core += function(mmc / "sdhci-pci-core.c", "static int sdhci_pci_suspend_host(")
     core += function(mmc / "sdhci-pci-core.c", "static int sdhci_pci_runtime_suspend(")
     core += function(mmc / "sdhci-pci-core.c", "static int sdhci_pci_runtime_resume(")
     core += function(mmc / "sdhci-pci-core.c", "static void sdhci_pci_remove_slot(")
