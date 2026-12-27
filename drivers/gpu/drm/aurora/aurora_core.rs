@@ -22786,4 +22786,54 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_pending_fences_capture_take_and_clear() {
+        use kernel::dma_fence::RawDmaFence;
+        let comp_slot = stamp_slot!(26, 0);
+        let rend_slot = stamp_slot!(27, 0);
+        let foreign_slot = stamp_slot!(28, 0);
+        let (fc, sc) = ok!(comp_slot.push(true));
+        let (fr, sr) = ok!(rend_slot.push(false));
+        let (ff, sf) = ok!(foreign_slot.push(true));
+
+        let mut pf = queue::PendingFences::empty();
+        assert!(pf.take().is_none());
+
+        pf.capture(
+            [Some(fc.clone()), None, None],
+            [Some(fr.clone()), None],
+            [Some(ff.clone()), None, None],
+        );
+        let (comp, rend, foreign) = ok!(pf.take());
+        assert!(pf.take().is_none());
+        eqs!(
+            comp[0].as_ref().map(|f| f.raw()) => Some(fc.raw()),
+            rend[0].as_ref().map(|f| f.raw()) => Some(fr.raw()),
+            foreign[0].as_ref().map(|f| f.raw()) => Some(ff.raw()),
+        );
+        drop((comp, rend, foreign));
+
+        // Contrasting error/rollback path: clear() drops all captured references immediately.
+        pf.capture(
+            [Some(fc.clone()), None, None],
+            [Some(fr.clone()), None],
+            [Some(ff.clone()), None, None],
+        );
+        pf.clear();
+        assert!(pf.take().is_none());
+        eqs!(
+            comp_slot.retire_hardirq(sc, 1) => 1,
+            rend_slot.retire_hardirq(sr, 1) => 1,
+            foreign_slot.retire_hardirq(sf, 1) => 1,
+        );
+        // SAFETY: local `Fence` handles are live for the duration of this test.
+        unsafe {
+            eqs!(
+                (*fc.raw()).refcount.refcount.refs.counter => 1,
+                (*fr.raw()).refcount.refcount.refs.counter => 1,
+                (*ff.raw()).refcount.refcount.refs.counter => 1,
+            );
+        }
+    }
 }

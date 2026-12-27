@@ -2125,12 +2125,65 @@ impl DecodedRing {
     }
 }
 
+pub(crate) struct PendingFences {
+    comp: [Option<Fence>; COMPUTE_CHANNELS_MAX],
+    rend: [Option<Fence>; RENDER_PAIRS_MAX],
+    foreign: [Option<Fence>; FOREIGN_TS_MAX],
+    valid: bool,
+}
+
+impl PendingFences {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            comp: [const { None }; COMPUTE_CHANNELS_MAX],
+            rend: [const { None }; RENDER_PAIRS_MAX],
+            foreign: [const { None }; FOREIGN_TS_MAX],
+            valid: false,
+        }
+    }
+    pub(crate) fn capture(
+        &mut self,
+        comp: [Option<Fence>; COMPUTE_CHANNELS_MAX],
+        rend: [Option<Fence>; RENDER_PAIRS_MAX],
+        foreign: [Option<Fence>; FOREIGN_TS_MAX],
+    ) {
+        self.comp = comp;
+        self.rend = rend;
+        self.foreign = foreign;
+        self.valid = true;
+    }
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn take(
+        &mut self,
+    ) -> Option<(
+        [Option<Fence>; COMPUTE_CHANNELS_MAX],
+        [Option<Fence>; RENDER_PAIRS_MAX],
+        [Option<Fence>; FOREIGN_TS_MAX],
+    )> {
+        if !self.valid {
+            return None;
+        }
+        self.valid = false;
+        Some((
+            core::mem::replace(&mut self.comp, [const { None }; COMPUTE_CHANNELS_MAX]),
+            core::mem::replace(&mut self.rend, [const { None }; RENDER_PAIRS_MAX]),
+            core::mem::replace(&mut self.foreign, [const { None }; FOREIGN_TS_MAX]),
+        ))
+    }
+    pub(crate) fn clear(&mut self) {
+        if self.valid {
+            let _ = self.take();
+        }
+    }
+}
+
 struct KickScratch {
     cmd: KBox<DecodedCmd>,
     decoded: DecodedRing,
     render_targets: KVec<(SksmTargetLayout, uapi::drm_aurora_pkt_render)>,
     prepared_ts: KVec<(u32, KBox<TsDropNode>)>,
     in_fences: KVec<Fence>,
+    pending_fences: PendingFences,
 }
 
 impl KickScratch {
@@ -2144,6 +2197,7 @@ impl KickScratch {
                 render_targets: KVec::new(),
                 prepared_ts: KVec::new(),
                 in_fences: KVec::new(),
+                pending_fences: PendingFences::empty(),
             },
             GFP_KERNEL,
         )?)
@@ -2157,6 +2211,7 @@ impl KickScratch {
         }
     }
     fn clear_and_trim(&mut self) {
+        self.pending_fences.clear();
         self.decoded.clear();
         self.render_targets.clear();
         if self.render_targets.capacity() > RENDER_TARGETS_SCRATCH_CAP {
@@ -14097,6 +14152,11 @@ impl Queue {
                 return Ok(Next::Done);
             }
         }
+        if kept.is_none() && res.is_ok() {
+            if let Some(sc) = scratch.as_deref_mut() {
+                self.capture_pending(&mut g, &mut sc.pending_fences);
+            }
+        }
         unlock_then_ring(g, &mut db);
         if unclaim_sibling { self.unclaim_render_sibling_if_unclaimed(); }
         if let Some(kept) = kept {
@@ -14113,17 +14173,28 @@ impl Queue {
             return self.kick_failed(e, resumed || last_fence.is_some(), outputs, out)
                 .map(|()| Next::Done);
         }
-        self.kick_outputs(last_fence, last_was_compute, outputs, out)
+        let pre_pending = scratch.as_deref_mut().map(|sc| &mut sc.pending_fences);
+        self.kick_outputs(last_fence, last_was_compute, outputs, out, pre_pending)
+    }
+    #[inline(never)]
+    fn capture_pending(&self, g: &mut QueueInner, dst: &mut PendingFences) {
+        dst.capture(
+            self.compute_pending_of(g),
+            self.render_pending_of(g),
+            g.foreign_ts_writers.snapshot_pending(),
+        );
     }
     // Keep the pending fences and leaf arrays off the submission loop's stack frame.
     #[inline(never)]
     fn kick_outputs(
         &self, last_fence: Option<Fence>, last_was_compute: bool, outputs: &mut KickOutputs,
-        out: &mut OutFenceLease<'_>,
+        out: &mut OutFenceLease<'_>, pre_pending: Option<&mut PendingFences>,
     ) -> Result<Next> {
         outputs.published = false;
         if last_fence.is_some() { self.fw.arm_progress_watchdog(); }
-        let (mut pending, mut rend, foreign) = self.pending();
+        let (mut pending, mut rend, foreign) = pre_pending
+            .and_then(PendingFences::take)
+            .unwrap_or_else(|| self.pending());
         match last_fence {
             Some(lf) if last_was_compute => {
                 if pending.iter().all(Option::is_none) { pending[0] = Some(lf); }
@@ -15209,20 +15280,39 @@ impl Queue {
         if classic { plan.reserve_classic(cmd_count)?; }
         if publishes { plan.reserve_fences(cmd_count)?; }
         let min_room = cmd_count.max(1);
-        for l in 0..LANES {
-            let grow_cap = self.inner.lock().backlog[l].needs_grow(min_room);
-            if let Some(cap) = grow_cap {
-                let new_slots = KVVec::with_capacity(cap, GFP_KERNEL)?;
-                let old = {
-                    let mut g = self.inner.lock();
-                    if g.backlog[l].needs_grow(min_room).is_some() {
-                        Some(g.backlog[l].grow_into(new_slots))
-                    } else { Some(new_slots) }
-                };
-                drop(old);
-            }
-        }
         if classic {
+            let (grow_caps, mut backlog_renders) = {
+                let g = self.inner.lock();
+                let caps = [
+                    g.backlog[0].needs_grow(min_room),
+                    g.backlog[1].needs_grow(min_room),
+                ];
+                let br = if renders && caps.iter().all(Option::is_none) {
+                    Some(
+                        g.backlog
+                            .iter()
+                            .flat_map(Fifo::iter)
+                            .flat_map(|d| d.cmds.iter().skip(d.next))
+                            .filter(|c| c.pkt_type != compute_pkt)
+                            .count(),
+                    )
+                } else {
+                    None
+                };
+                (caps, br)
+            };
+            for (l, cap) in grow_caps.into_iter().enumerate() {
+                if let Some(cap) = cap {
+                    let new_slots = KVVec::with_capacity(cap, GFP_KERNEL)?;
+                    let old = {
+                        let mut g = self.inner.lock();
+                        if g.backlog[l].needs_grow(min_room).is_some() {
+                            Some(g.backlog[l].grow_into(new_slots))
+                        } else { Some(new_slots) }
+                    };
+                    drop(old);
+                }
+            }
             if scs.needed != 0 && self.vm.classic_scs_seeds() == 0 {
                 self.vm.ensure_classic_scs(ddev, &self.fw, scs.pool)?;
             }
@@ -15230,7 +15320,7 @@ impl Queue {
                 self.vm.ensure_classic_compute_mapped(ddev, &self.fw)?;
             }
             if renders {
-                let backlog_renders: usize = {
+                let backlog_renders = backlog_renders.take().unwrap_or_else(|| {
                     let g = self.inner.lock();
                     g.backlog
                         .iter()
@@ -15238,7 +15328,7 @@ impl Queue {
                         .flat_map(|d| d.cmds.iter().skip(d.next))
                         .filter(|c| c.pkt_type != compute_pkt)
                         .count()
-                };
+                });
                 let min_slots = render_count.saturating_add(backlog_renders);
                 self.vm.claim_classic_render_at_kick()?;
                 self.vm.ensure_classic_render_ready(
@@ -15256,6 +15346,27 @@ impl Queue {
                 }
             }
             return Ok(prepared_ts);
+        }
+        let g17p_rend_blocks = if renders { self.g17p_render_need()? } else { 0 };
+        if self.prepare_sksm_fast_check(
+            min_room, computes, renders, channels, is_m5, max_g18_comp, max_m5_comp,
+            max_g17p_comp, &render_targets, need_m5_mesh, need_g17p_mesh, large_m5_render,
+            max_m5_rend, g17p_rend_blocks,
+        ) {
+            return Ok(prepared_ts);
+        }
+        for l in 0..LANES {
+            let grow_cap = self.inner.lock().backlog[l].needs_grow(min_room);
+            if let Some(cap) = grow_cap {
+                let new_slots = KVVec::with_capacity(cap, GFP_KERNEL)?;
+                let old = {
+                    let mut g = self.inner.lock();
+                    if g.backlog[l].needs_grow(min_room).is_some() {
+                        Some(g.backlog[l].grow_into(new_slots))
+                    } else { Some(new_slots) }
+                };
+                drop(old);
+            }
         }
         #[inline(never)]
         fn update_bl_target(
@@ -15524,7 +15635,6 @@ impl Queue {
                 if large_m5_render { g.want_tvb_promote = true; }
                 if g.render_sibling.is_some() { 2 } else { 1 }
             };
-            let g17p_rend_blocks = self.g17p_render_need()?;
             for pair in 0..n_pairs {
                 self.ensure_sksm_render_bulk_unlocked(ddev, pair)?;
                 self.prepare_render_pair_unlocked(
@@ -15534,6 +15644,172 @@ impl Queue {
             }
         }
         Ok(prepared_ts)
+    }
+    /// Steady-state SKSM preparation fast path: verify backlog, graph, sibling, bulk, target,
+    /// mesh, TVB, and pool readiness under a single `Queue::inner` lock. Returns `false` if any
+    /// resource requires allocation, growth, target retirement sweep, or backlog scanning so the
+    /// caller runs the unlocked slow path.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_sksm_fast_check(
+        &self,
+        min_room: usize,
+        computes: bool,
+        renders: bool,
+        channels: usize,
+        is_m5: bool,
+        max_g18_comp: Option<hal400::ComputePoolHwm>,
+        max_m5_comp: Option<PoolGeometry>,
+        max_g17p_comp: usize,
+        render_targets: &[(SksmTargetLayout, uapi::drm_aurora_pkt_render)],
+        need_m5_mesh: bool,
+        need_g17p_mesh: bool,
+        large_m5_render: bool,
+        max_m5_rend: Option<PoolGeometry>,
+        g17p_rend_blocks: usize,
+    ) -> bool {
+        let mut g = self.inner.lock();
+        for l in 0..LANES {
+            if g.backlog[l].needs_grow(min_room).is_some() || !g.backlog[l].is_empty() {
+                return false;
+            }
+        }
+        if computes || renders {
+            let now = fence::now_ns();
+            if computes { g.last_use_ns[0] = now; }
+            if renders { g.last_use_ns[1] = now; }
+        }
+        if g.closed != Closed::Open || self.vm.is_faulted() {
+            return true;
+        }
+        if computes {
+            if g.sksm_compute.is_none() {
+                return false;
+            }
+            if channels > 1
+                && 1 + g.sksm_siblings.len() < channels
+                && self.stamp_slot.in_flight() > 0
+                && shim::timer_ns() >= g.sibling_backoff_until
+            {
+                return false;
+            }
+            let n_ch = 1 + g.sksm_siblings.len();
+            for ch in 0..n_ch {
+                let sc = if ch == 0 {
+                    g.sksm_compute.as_deref_mut()
+                } else {
+                    g.sksm_siblings.get_mut(ch - 1).map(|s| &mut *s.graph)
+                };
+                let Some(sc) = sc else { return false; };
+                if sc.bulk.is_none() {
+                    return false;
+                }
+                if self.spec.is_hal400() {
+                    if let Some(hwm) = max_g18_comp {
+                        if let Some(p) = sc.grown_pool.as_mut() { p.note_need(hwm.blocks); }
+                        if !sc.g18_hwm.is_some_and(|cur| {
+                            cur.covers(&hwm) && sc.pool_blocks() >= cur.blocks
+                        }) {
+                            return false;
+                        }
+                    }
+                } else if is_m5 {
+                    if let Some(geom) = max_m5_comp {
+                        if let Some(p) = sc.grown_pool.as_mut() { p.note_need(geom.blocks); }
+                        if sc.pool_blocks() < geom.blocks {
+                            return false;
+                        }
+                    }
+                } else if max_g17p_comp > 0 && ch == 0 {
+                    if let Some(p) = sc.grown_pool.as_mut() { p.note_need(max_g17p_comp); }
+                    if sc.pool_blocks() < max_g17p_comp {
+                        return false;
+                    }
+                }
+            }
+        }
+        if renders {
+            if g.sksm_render.is_none() {
+                return false;
+            }
+            if self.render_pairs > 1
+                && g.render_sibling.is_none()
+                && g.render_sibling_claimed
+                && shim::timer_ns() >= g.render_sibling_backoff_until
+            {
+                return false;
+            }
+            let want_tvb = g.want_tvb_promote || large_m5_render;
+            let n_pairs = if g.render_sibling.is_some() { 2 } else { 1 };
+            for pair in 0..n_pairs {
+                let in_flight = match pair {
+                    0 => self.render_stamp_slot.in_flight(),
+                    _ => g.render_sibling.as_ref().map_or(0, |s| s.slot.in_flight()),
+                };
+                let Ok(sr) = g.render_graph(pair) else { return false; };
+                if sr.bulk.is_none() || sr.targets.has_retired() {
+                    return false;
+                }
+                for (layout, _) in render_targets.iter() {
+                    if !sr.targets.holds(layout) {
+                        return false;
+                    }
+                }
+                if need_m5_mesh && sr.mesh_storage.is_none() {
+                    return false;
+                }
+                if is_m5 {
+                    if sr.submitted != 0 && in_flight == 0 {
+                        if sr.idle_heap_target().is_some() {
+                            return false;
+                        }
+                        let promo_target = 77usize.min(sr.pb_layout.slots / 3);
+                        let cur_grown = sr
+                            .tvb_growth
+                            .try_lock()
+                            .map_or(promo_target, |tg| tg.grown);
+                        let promoted = sr.tvb_blocks + cur_grown >= promo_target;
+                        if m5_tvb_should_promote(
+                            want_tvb,
+                            promoted,
+                            sr.submitted,
+                            in_flight,
+                            || {
+                                sr.tvb_deferred.is_some_and(|t| {
+                                    Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
+                                })
+                            },
+                            || sr.is_drained(),
+                        ) {
+                            return false;
+                        }
+                    }
+                } else if need_g17p_mesh {
+                    if sr.tvb_blocks + sr.tvb_growth.lock().grown < G17P_MESH_TVB_BLOCKS {
+                        return false;
+                    }
+                } else if sr.g17p_auto_tvb_target().is_some() {
+                    return false;
+                }
+                if is_m5 {
+                    if let Some(geom) = max_m5_rend {
+                        if let Some(p) = sr.plan_pool.as_mut() { p.note_need(geom.blocks); }
+                        if !sr.plan_pool_holds(&geom) {
+                            return false;
+                        }
+                    }
+                } else if g17p_rend_blocks > 0 {
+                    if let Some(p) = sr.plan_pool.as_mut() { p.note_need(g17p_rend_blocks); }
+                    if g17p_rend_blocks > sr.g17p_pool_blocks() {
+                        return false;
+                    }
+                }
+            }
+            if large_m5_render {
+                g.want_tvb_promote = true;
+            }
+        }
+        true
     }
     fn ensure_sksm_compute_bulk_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, ch: usize,
