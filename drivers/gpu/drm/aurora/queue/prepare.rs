@@ -1491,7 +1491,7 @@ impl Queue {
         }
         let has_old = {
             let g = self.inner.lock();
-            if g.closed != Closed::Open || g.destroyed || self.vm.is_faulted() {
+            if g.closed != Closed::Open || g.destroyed || g.kept_any() || self.vm.is_faulted() {
                 return None;
             }
             if render {
@@ -1530,7 +1530,7 @@ impl Queue {
             return None;
         }
         let mut g = self.inner.lock();
-        if g.closed != Closed::Open || g.destroyed || self.vm.is_faulted() {
+        if g.closed != Closed::Open || g.destroyed || g.kept_any() || self.vm.is_faulted() {
             return None;
         }
         let old = if render {
