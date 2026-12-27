@@ -2095,6 +2095,18 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 
 	/* A failed port restore can still reach the driver's resume callback. */
 	if (t6050 && !pci_device_is_present(chip->pdev)) {
+		/*
+		 * MMC queues card detection at complete, before the late
+		 * rescan can replace a permanently disconnected function.
+		 * An all-ones read would report a card in the old host.
+		 */
+		if (pci_dev_is_disconnected(chip->pdev)) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&host->lock, flags);
+			host->flags |= SDHCI_DEVICE_DEAD;
+			spin_unlock_irqrestore(&host->lock, flags);
+		}
 		pci_err(chip->pdev, "GL9755 inaccessible before resume setup\n");
 		return -ENODEV;
 	}
