@@ -1020,6 +1020,73 @@ static void dcpaud_sieve_takes_params_only(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sieve.nchans, 0U);
 }
 
+/* A converted stream advertises S32_LE to ALSA but selects the 16-bit link. */
+static void dcpaud_s16_stream_sieve(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
+	struct dcpaud_card *cpriv = dcpaud_substream_card(sub);
+	struct snd_pcm_hw_params *params = kunit_kzalloc(test, sizeof(*params), GFP_KERNEL);
+	struct dcp_sound_format_mask sieve;
+	struct snd_mask *m;
+	struct snd_interval *i;
+
+	KUNIT_ASSERT_NOT_NULL(test, params);
+	m = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+	snd_mask_set_format(m, SNDRV_PCM_FORMAT_S32_LE);
+	i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+	i->min = 2;
+	i->max = 2;
+	i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
+	i->min = 48000;
+	i->max = 48000;
+
+	sub->ops = &dcp_native_s16_ops;
+	dcpaud_link_sieve(cpriv, params, &sieve);
+	KUNIT_EXPECT_EQ(test, sieve.formats, SNDRV_PCM_FMTBIT_S16_LE);
+	KUNIT_EXPECT_EQ(test, sieve.rates, snd_pcm_rate_to_rate_bit(48000));
+	KUNIT_EXPECT_EQ(test, sieve.nchans, BIT(2));
+
+	sub->ops = &dcp_native_playback_ops;
+	dcpaud_link_sieve(cpriv, params, &sieve);
+	KUNIT_EXPECT_EQ(test, sieve.formats, SNDRV_PCM_FMTBIT_S32_LE);
+
+	snd_mask_none(m);
+	snd_mask_set_format(m, SNDRV_PCM_FORMAT_S24_LE);
+	sub->ops = &dcp_native_s16_ops;
+	dcpaud_link_sieve(cpriv, params, &sieve);
+	KUNIT_EXPECT_EQ(test, sieve.formats, 0ULL);
+}
+
+static void dcpaud_s16_stream_copy(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
+	__le32 src[] = { cpu_to_le32(0x7fffffff), cpu_to_le32(0x80000000),
+			 cpu_to_le32(0x0000ffff), cpu_to_le32(0xffff0000) };
+	__le32 dst[6] = {};
+	struct kvec vec = { .iov_base = src, .iov_len = sizeof(src) };
+	struct iov_iter iter;
+
+	sub->runtime->dma_area = (u8 *)dst;
+	iov_iter_kvec(&iter, ITER_SOURCE, &vec, 1, sizeof(src));
+	KUNIT_ASSERT_EQ(test, dcp_pcm_s16_copy(sub, 0, 4, &iter, sizeof(src)), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[0]), 0U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[1]), 32767U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[2]), (u32)-32768);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[3]), 0U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[4]), U32_MAX);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[5]), 0U);
+
+	/* A short copy must not put raw samples in the DMA ring. */
+	iov_iter_kvec(&iter, ITER_SOURCE, &vec, 1, 3);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_s16_copy(sub, 0, 0, &iter, 4), -EFAULT);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[0]), 0U);
+	sub->runtime->dma_area = NULL;
+}
+
 static void dcpaud_link_format_bounds(struct kunit *test)
 {
 	struct platform_device *pdev;
@@ -1107,6 +1174,8 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_eld_refresh_needs_connection),
 	KUNIT_CASE(dcpaud_eld_refresh_keeps_name_without_edid),
 	KUNIT_CASE(dcpaud_sieve_takes_params_only),
+	KUNIT_CASE(dcpaud_s16_stream_sieve),
+	KUNIT_CASE(dcpaud_s16_stream_copy),
 	KUNIT_CASE(dcpaud_link_format_bounds),
 	{}
 };

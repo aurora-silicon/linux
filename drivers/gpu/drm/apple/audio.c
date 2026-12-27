@@ -25,6 +25,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
+#include <linux/uio.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_eld.h>
 #include <linux/hdmi.h>
@@ -359,10 +360,34 @@ static void dcpaud_fill_fmt_sieve(struct snd_pcm_hw_params *params,
 	}
 }
 
-static void dcpaud_consult_elements(struct dcp_audio *dcpaud,
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+static const struct snd_pcm_ops dcp_native_s16_ops;
+#endif
+
+static bool dcpaud_converts_s16(struct dcpaud_card *cpriv)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	return cpriv->substream && cpriv->substream->ops == &dcp_native_s16_ops;
+#else
+	return false;
+#endif
+}
+
+/* Both refinement and final selection must ask for the same link element. */
+static void dcpaud_link_sieve(struct dcpaud_card *cpriv, struct snd_pcm_hw_params *params,
+			      struct dcp_sound_format_mask *sieve)
+{
+	dcpaud_fill_fmt_sieve(params, sieve);
+	if (dcpaud_converts_s16(cpriv))
+		sieve->formats = sieve->formats & SNDRV_PCM_FMTBIT_S32_LE ?
+				 SNDRV_PCM_FMTBIT_S16_LE : 0;
+}
+
+static void dcpaud_consult_elements(struct dcpaud_card *cpriv,
 				    struct snd_pcm_hw_params *params,
 				    struct dcp_sound_format_mask *hits)
 {
+	struct dcp_audio *dcpaud = cpriv->dcpaud;
 	struct dcp_sound_format_mask sieve;
 	struct dcp_parse_ctx elements = {
 		.dcp = dcpaud_get_dcp(dcpaud),
@@ -374,9 +399,11 @@ static void dcpaud_consult_elements(struct dcp_audio *dcpaud,
 #endif
 	};
 
-	dcpaud_fill_fmt_sieve(params, &sieve);
+	dcpaud_link_sieve(cpriv, params, &sieve);
 	dev_dbg(dcpaud->dev, "elements in: %llx %x %x\n", sieve.formats, sieve.nchans, sieve.rates);
 	parse_sound_constraints(&elements, &sieve, hits);
+	if (dcpaud_converts_s16(cpriv) && hits->formats)
+		hits->formats = SNDRV_PCM_FMTBIT_S32_LE;
 	dev_dbg(dcpaud->dev, "elements out: %llx %x %x\n", hits->formats, hits->nchans, hits->rates);
 }
 
@@ -432,7 +459,7 @@ static int dcpaud_select_cookie(struct dcpaud_card *cpriv,
 	};
 	int ret;
 
-	dcpaud_fill_fmt_sieve(params, &sieve);
+	dcpaud_link_sieve(cpriv, params, &sieve);
 	ret = parse_sound_mode(&elements, &sieve, &cpriv->selected_chmap,
 			       &cpriv->selected_cookie);
 	if (ret > 0)
@@ -443,12 +470,12 @@ static int dcpaud_select_cookie(struct dcpaud_card *cpriv,
 static int dcpaud_rule_channels(struct snd_pcm_hw_params *params,
 				struct snd_pcm_hw_rule *rule)
 {
-	struct dcp_audio *dcpaud = rule->private;
+	struct dcpaud_card *cpriv = rule->private;
 	struct snd_interval *c = hw_param_interval(params,
 				SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct dcp_sound_format_mask hits = {0, 0, 0};
 
-	dcpaud_consult_elements(dcpaud, params, &hits);
+	dcpaud_consult_elements(cpriv, params, &hits);
 
 	return dcpaud_interval_bitmask(c, hits.nchans);
 }
@@ -468,12 +495,12 @@ static int dcpaud_refine_fmt_mask(struct snd_mask *m, u64 mask)
 static int dcpaud_rule_format(struct snd_pcm_hw_params *params,
 			       struct snd_pcm_hw_rule *rule)
 {
-	struct dcp_audio *dcpaud = rule->private;
+	struct dcpaud_card *cpriv = rule->private;
 	struct snd_mask *f = hw_param_mask(params,
 				SNDRV_PCM_HW_PARAM_FORMAT);
 	struct dcp_sound_format_mask hits;
 
-	dcpaud_consult_elements(dcpaud, params, &hits);
+	dcpaud_consult_elements(cpriv, params, &hits);
 
 	return dcpaud_refine_fmt_mask(f, hits.formats);
 }
@@ -481,12 +508,12 @@ static int dcpaud_rule_format(struct snd_pcm_hw_params *params,
 static int dcpaud_rule_rate(struct snd_pcm_hw_params *params,
 			     struct snd_pcm_hw_rule *rule)
 {
-	struct dcp_audio *dcpaud = rule->private;
+	struct dcpaud_card *cpriv = rule->private;
 	struct snd_interval *r = hw_param_interval(params,
 				SNDRV_PCM_HW_PARAM_RATE);
 	struct dcp_sound_format_mask hits;
 
-	dcpaud_consult_elements(dcpaud, params, &hits);
+	dcpaud_consult_elements(cpriv, params, &hits);
 
 	return snd_interval_rate_bits(r, hits.rates);
 }
@@ -692,13 +719,13 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		goto err_release_dma;
 
 	snd_pcm_hw_rule_add(substream->runtime, 0, SNDRV_PCM_HW_PARAM_FORMAT,
-			    dcpaud_rule_format, dcpaud,
+			    dcpaud_rule_format, cpriv,
 			    SNDRV_PCM_HW_PARAM_CHANNELS, SNDRV_PCM_HW_PARAM_RATE, -1);
 	snd_pcm_hw_rule_add(substream->runtime, 0, SNDRV_PCM_HW_PARAM_CHANNELS,
-			    dcpaud_rule_channels, dcpaud,
+			    dcpaud_rule_channels, cpriv,
 			    SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_HW_PARAM_RATE, -1);
 	snd_pcm_hw_rule_add(substream->runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
-			    dcpaud_rule_rate, dcpaud,
+			    dcpaud_rule_rate, cpriv,
 			    SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_HW_PARAM_CHANNELS, -1);
 
 	hw = dcp_pcm_hw;
@@ -1190,8 +1217,9 @@ static const struct snd_pcm_ops dcp_playback_ops = {
  * (44.1 kHz music, 48 kHz video). macOS runs the link at one nominal rate
  * and format and converts the streams to it; so does this driver while it
  * holds links: the PCM offers one rate (48 kHz, else 44.1 or 32 kHz) and one
- * sample size (24 bits, else 16), both of one element that takes them in
- * stereo, and userspace resamples. Channel layouts stay free: a layout
+ * sample size (24 bits) when a stereo element takes both, and userspace
+ * resamples. A 16-bit-only sink keeps its own rates and uses a converted
+ * stream. Channel layouts stay free: a layout
  * change is heard.
  *
  * The pair covers every layout, not only the stereo that links are held in:
@@ -1200,10 +1228,10 @@ static const struct snd_pcm_ops dcp_playback_ops = {
  * ruled stereo out (PipeWire built no HDMI sink).
  */
 static int dcpaud_pin_rate_format(struct dcp_audio *dcpaud,
-				  struct snd_pcm_runtime *runtime)
+				  struct snd_pcm_runtime *runtime, bool *convert)
 {
 	static const unsigned int rates[] = { 48000, 44100, 32000 };
-	/* The 24-bit element only: a 16-bit one would need a widening path (see open). */
+	/* Prefer a direct 24-bit stereo element whenever available. */
 	static const snd_pcm_format_t formats[] = {
 		SNDRV_PCM_FORMAT_S24_LE,
 	};
@@ -1230,8 +1258,24 @@ static int dcpaud_pin_rate_format(struct dcp_audio *dcpaud,
 				rate = rates[i];
 				rate_bit = j;
 			}
-	if (!rate)
-		return 0;	/* no stereo LPCM element: the sink decides */
+	if (!rate) {
+		/* Leave every sink with a direct mode on the normal DMA path. */
+		sieve.formats = dcp_pcm_hw.formats;
+		sieve.nchans = GENMASK(dcp_pcm_hw.channels_max, dcp_pcm_hw.channels_min);
+		elements.pos = 0;
+		if (parse_sound_constraints(&elements, &sieve, &hits) ||
+		    hits.formats != SNDRV_PCM_FMTBIT_S16_LE)
+			return 0;
+
+		/* mmap would bypass the conversion in dcp_pcm_s16_copy(). */
+		runtime->hw.info &= ~(SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID);
+		ret = snd_pcm_hw_constraint_mask64(runtime, SNDRV_PCM_HW_PARAM_FORMAT,
+						   SNDRV_PCM_FMTBIT_S32_LE);
+		if (ret < 0)
+			return ret;
+		*convert = true;
+		return snd_pcm_hw_constraint_msbits(runtime, 0, 32, 16);
+	}
 
 	/* The sample size of an element that takes that rate in stereo */
 	sieve.rates = BIT(rate_bit);
@@ -1367,12 +1411,42 @@ static void dcpaud_stale_work(struct work_struct *work)
 		dcpaud_drop_stale(dcpaud);
 }
 
+static const struct snd_pcm_ops dcp_native_playback_ops;
+
+/*
+ * The DPA consumes one word per channel. Keep ALSA and DMA frame sizes
+ * identical, but put only the signed top 16 bits of each S32_LE sample
+ * in that word. Stage the input so DMA cannot see unconverted samples,
+ * even on a short copy.
+ */
+static int dcp_pcm_s16_copy(struct snd_pcm_substream *substream, int channel,
+			    unsigned long pos, struct iov_iter *iter, unsigned long bytes)
+{
+	__le32 samples[64];
+	__le32 *dst = (void *)(substream->runtime->dma_area + pos);
+
+	if (!IS_ALIGNED(pos | bytes, sizeof(*dst)))
+		return -EINVAL;
+
+	while (bytes) {
+		size_t len = min_t(size_t, bytes, sizeof(samples));
+		size_t i;
+
+		if (copy_from_iter(samples, len, iter) != len)
+			return -EFAULT;
+		for (i = 0; i < len / sizeof(*dst); i++)
+			*dst++ = cpu_to_le32((s32)le32_to_cpu(samples[i]) >> 16);
+		bytes -= len;
+	}
+	return 0;
+}
+
 static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
-	bool open_ok = false, had_dma = false;
+	bool open_ok = false, had_dma = false, convert = false;
 	bool live;
 	int ret;
 
@@ -1400,7 +1474,7 @@ static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
 			ret = 0;
 	}
 	if (!ret && live && !cpriv->open_unplugged) {
-		ret = dcpaud_pin_rate_format(dcpaud, substream->runtime);
+		ret = dcpaud_pin_rate_format(dcpaud, substream->runtime, &convert);
 		if (!ret)
 			ret = snd_pcm_hw_constraint_minmax(substream->runtime,
 							   SNDRV_PCM_HW_PARAM_PERIOD_TIME, 0,
@@ -1426,6 +1500,9 @@ static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
 			dcp_audiosrv_close(dcp_dev);
 		if (open_ok && had_dma)
 			dcp_audio_dma_put(dcp_dev);
+	} else if (convert) {
+		/* One playback substream per card. Close restores the normal ops. */
+		substream->ops = &dcp_native_s16_ops;
 	}
 
 	return ret;
@@ -1438,6 +1515,8 @@ static int dcp_pcm_native_close(struct snd_pcm_substream *substream)
 	bool had_dma = !!substream->runtime->private_data;
 	int ret = dcp_pcm_close(substream);
 	bool held;
+
+	substream->ops = &dcp_native_playback_ops;
 
 	/*
 	 * A held link keeps its service open. Closing the PCM terminated the
@@ -1532,6 +1611,22 @@ static int dcp_pcm_native_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	return dcp_pcm_hw_params(substream, params);
+}
+
+static int dcp_pcm_s16_hw_params(struct snd_pcm_substream *substream,
+				 struct snd_pcm_hw_params *params)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	int ret;
+
+	if (params_format(params) != SNDRV_PCM_FORMAT_S32_LE ||
+	    params_access(params) != SNDRV_PCM_ACCESS_RW_INTERLEAVED)
+		return -EINVAL;
+	ret = dcp_pcm_native_hw_params(substream, params);
+	/* ALSA skips its buffer clear for PCMs providing their own copy. */
+	if (!ret && runtime->dma_area)
+		memset(runtime->dma_area, 0, runtime->dma_bytes);
+	return ret;
 }
 
 static int dcp_pcm_native_hw_free(struct snd_pcm_substream *substream)
@@ -2051,6 +2146,18 @@ static const struct snd_pcm_ops dcp_native_playback_ops = {
 	.open = dcp_pcm_native_open,
 	.close = dcp_pcm_native_close,
 	.hw_params = dcp_pcm_native_hw_params,
+	.hw_free = dcp_pcm_native_hw_free,
+	.prepare = dcp_pcm_native_prepare,
+	.trigger = dcp_pcm_native_trigger,
+	.sync_stop = dcp_pcm_native_sync_stop,
+	.pointer = dcp_pcm_pointer,
+};
+
+static const struct snd_pcm_ops dcp_native_s16_ops = {
+	.open = dcp_pcm_native_open,
+	.close = dcp_pcm_native_close,
+	.hw_params = dcp_pcm_s16_hw_params,
+	.copy = dcp_pcm_s16_copy,
 	.hw_free = dcp_pcm_native_hw_free,
 	.prepare = dcp_pcm_native_prepare,
 	.trigger = dcp_pcm_native_trigger,
