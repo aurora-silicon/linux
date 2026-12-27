@@ -104,6 +104,7 @@ FUNCTIONS = [
     ('dcp', 'dcp_t8132_tunnel_gone'), ('dcp', 'dcp_dptx_release_locked'),
     ('dcp', 'dcp_dptx_disconnect'), ('dcp', 'dcp_dptx_drop_oob'),
     ('dcp', 'dcp_dptx_disconnect_oob'), ('dcp', 'dcp_dptx_unplug_oob'),
+    ('dcp', 'dcp_typec_wake_reconnect_locked'), ('dcp', 'dcp_dptx_recover_irq'),
     ('dcp', 'dcp_typec_crtc_turned_off'), ('dcp', 'dcp_typec_resume_locked'),
     ('dcp', 'dcp_t8132_port_work'),
     ('dcp', 'dcp_typec_attach_repeated'), ('dcp', 'dcp_sink_metadata'),
@@ -150,6 +151,7 @@ MUTATIONS = {
     'deferred-wakes-off-crtc': ('dcp', '\t */\n\tdcp->typec_reconnect_recovery = true;\n\tdcp_queue_typec_reconnect_locked(dcp, 0);',
                                 '\t */\n\tdcp_queue_typec_reconnect_locked(dcp, 0);'),
     # The new attempt still waits behind the parked worker.
+    'irq-lost-worker-wake': ('dcp', '\n\t\tdcp_typec_wake_reconnect_locked(dcp);', ''),
     'dpms-lost-worker-wake': ('dcp', 'complete(dcp->dptxport[i].reconnect_target);', '(void)0;'),
     # The worker can be training the other half of a tiled sink at detach or DPMS off.
     'detach-lost-tile-wake': ('dcp', 'complete(dcp->dptxport[1].reconnect_target);', '(void)0;'),
@@ -452,13 +454,13 @@ struct apple_epic_service { struct apple_dcp_afkep *ep; };
 struct dcp_fabric_session { u64 generation; u64 cookie; u64 tile_cookie; };
 struct dptx_port {
 	struct apple_epic_service *service;
-	bool connected, release_owed, release_timed_out, closed, tile_hint;
+	bool enabled, connected, release_owed, release_timed_out, closed, tile_hint;
 	u32 tunnel_drive_count;
 	u32 link_rate, pending_link_rate;
 	void *atcphy;
 	struct completion linkcfg_completion, reconnect_linkcfg, *reconnect_target;
 };
-struct apple_connector { struct platform_device *dcp; struct work_struct hotplug_wq; };
+struct apple_connector { bool connected; struct platform_device *dcp; struct work_struct hotplug_wq; };
 struct apple_dcp {
 	struct device *dev;
 	int fw_compat;
@@ -468,7 +470,7 @@ struct apple_dcp {
 	u64 dptx_gate_cookie;
 	void *phy, *avep, *relink_lock, *relink;
 	struct { bool ext_pipe_off; } *desktop;
-	struct apple_connector *connector;
+	struct apple_connector *connector, *typec_connector;
 	bool external, external_native, dptx_tunnel, typec_cable_connected, typec_crtc_off,
 	     typec_follow_retiring, typec_work_enabled, crashed, t8132_release_late,
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
@@ -761,6 +763,7 @@ static bool dcp_hdmi_port_attached(struct apple_dcp *d) { (void)d; return false;
 static void av_service_connect(struct apple_dcp *d) { (void)d; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_relink_link_up(void *r, u64 g, unsigned long j) { (void)r; (void)g; (void)j; }
+static void dcp_relink_probe_reattach(void *r, u64 g) { (void)r; (void)g; }
 static void dcp_relink_attach(void *r, u64 g) { (void)r; (void)g; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c) { (void)d; (void)g; (void)c; }
 static void dcp_announce_kick(struct apple_dcp *d) { (void)d; }
@@ -912,6 +915,43 @@ static void retry_tunnel(void)
 	link_comes = false;
 	dcp_queue_typec_reconnect(dcp, DPTX_RECONNECT_DELAY);
 	assert(!dcp->typec_reconnect_recovery);
+}
+
+/* A sink IRQ replaces the reconnect while the worker waits for lanes. */
+static void irq_during_reconnect(void)
+{
+	struct work_struct *old_work = running_work;
+	u64 generation = dcp->typec_generation;
+
+	running_work = NULL;
+	link_comes = true;
+	assert(!dcp_dptx_recover_irq(dcp));
+	assert(dcp->typec_generation == generation + 1);
+	assert(!dcp->dptxport[0].reconnect_target);
+	running_work = old_work;
+}
+
+static void irq_retry_cases(void)
+{
+	struct apple_connector connector = {};
+
+	setup(&other_27);
+	dcp->typec_connector = &connector;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptx_tunnel = false;
+	dcp->tb_generation = 0;
+	dcp->tb_dpin_ctx = NULL;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp_typec_attach_locked(dcp);
+	link_comes = false;
+	dcp_queue_typec_reconnect(dcp, DPTX_RECONNECT_DELAY);
+	at_link_wait = irq_during_reconnect;
+	run_work();
+	assert(link_waits == 2 && !link_wait_spent);
+	assert(rpc_count("request") == 2 && rpc_count("release") == 1);
+	assert(dcp->dptxport[0].connected && dcp->external_link_ready);
+	assert(!dcp->typec_reconnect_wq.pending);
+	puts("ok connect: a sink IRQ ends the old worker wait and the replacement stays up");
 }
 
 /* DPMS off then on before the old link wait expires, same cable and tunnel. */
@@ -2044,6 +2084,7 @@ static void compact_cases(void)
 int main(void)
 {
 	connect_cases();
+	irq_retry_cases();
 	dpms_retry_cases();
 	release_cases();
 	fence_cases();
