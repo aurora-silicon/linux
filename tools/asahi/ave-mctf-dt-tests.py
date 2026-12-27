@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Verify AVE MCTF DART stream wiring across T6030, T604x, T8122, and T8132 compiled DTBs."""
+"""Verify AVE MCTF DART stream wiring across T6030, T604x, T8122, T8132, and T8142 compiled DTBs."""
 
 import argparse
 from pathlib import Path
@@ -11,10 +11,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # (board, ave_label, dart0_label, dart1_label, expected_mctf_sid)
 # expected_mctf_sid is None where MCTF shares encoder stream 0 (T8122/T6030:
-# attaching stream 15 on dart_ave0 faults at 0x27f100000 on H.264 and MCTF).
+# attaching stream 15 on dart_ave0 faults at 0x27f100000 on H.264 and MCTF;
+# T8142: the output is the same with every other stream off).
 # - T6040 (J616s, J773s) & T6041 (J616c): stream 0 + stream 12
 # - T8132 (J713, J604, J773): stream 0 + stream 15
 # - T8122 (J615, J613, J504) & T6030 (J516s, J514s): stream 0 only
+# - T8142 (J704, J813, J815): stream 0 only
 CASES = (
     ("t6040-j616s", "ave", "ave0_dart0", "ave0_dart1", 12),
     ("t6040-j614s", "ave", "ave0_dart0", "ave0_dart1", 12),
@@ -28,6 +30,9 @@ CASES = (
     ("t8132-j713", "ave", "dart_ave0", "dart_ave1", 15),
     ("t8132-j604", "ave", "dart_ave0", "dart_ave1", 15),
     ("t8132-j773g", "ave", "dart_ave0", "dart_ave1", 15),
+    ("t8142-j704", "ave", "ave_dart0", "ave_dart1", None),
+    ("t8142-j813", "ave", "ave_dart0", "ave_dart1", None),
+    ("t8142-j815", "ave", "ave_dart0", "ave_dart1", None),
 )
 
 
