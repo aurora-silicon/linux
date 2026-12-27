@@ -515,9 +515,9 @@ pub(super) unsafe fn init_sksm_work_node_wc(
         core::ptr::write_volatile(wn_ptr.add(0x10).cast::<u32>(), 0x50u32.to_le());
         let wn_cnt = ctx_cpu.add(wn_cnt_off).cast::<u32>();
         core::ptr::write_volatile(wn_cnt, 0u32);
-        shim::dsb_sy();
+        shim::dsb_st();
         core::ptr::write_volatile(wn_cnt, kicks.to_le());
-        shim::dsb_sy();
+        shim::dsb_st();
     }
 }
 
@@ -536,7 +536,7 @@ pub(super) unsafe fn publish_sksm_work_node_wc(
         let wn_cnt = ctx_cpu.add(0x8200 + wn_idx * 0x40).cast::<u32>();
         core::ptr::write_volatile(wn_cnt, count.to_le());
     }
-    shim::dsb_sy();
+    shim::dsb_st();
 }
 
 /// # Safety

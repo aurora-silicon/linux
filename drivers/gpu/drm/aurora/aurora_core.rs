@@ -22786,4 +22786,157 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_pending_fences_capture_take_and_clear() {
+        use kernel::dma_fence::RawDmaFence;
+        let comp_slot = stamp_slot!(26, 0);
+        let rend_slot = stamp_slot!(27, 0);
+        let foreign_slot = stamp_slot!(28, 0);
+        let (fc, sc) = ok!(comp_slot.push(true));
+        let (fr, sr) = ok!(rend_slot.push(false));
+        let (ff, sf) = ok!(foreign_slot.push(true));
+
+        let mut pf = queue::PendingFences::empty();
+        assert!(pf.take().is_none());
+
+        pf.capture(
+            [Some(fc.clone()), None, None],
+            [Some(fr.clone()), None],
+            [Some(ff.clone()), None, None],
+        );
+        let (comp, rend, foreign) = ok!(pf.take());
+        assert!(pf.take().is_none());
+        eqs!(
+            comp[0].as_ref().map(|f| f.raw()) => Some(fc.raw()),
+            rend[0].as_ref().map(|f| f.raw()) => Some(fr.raw()),
+            foreign[0].as_ref().map(|f| f.raw()) => Some(ff.raw()),
+        );
+        drop((comp, rend, foreign));
+
+        // Contrasting error/rollback path: clear() drops all captured references immediately.
+        pf.capture(
+            [Some(fc.clone()), None, None],
+            [Some(fr.clone()), None],
+            [Some(ff.clone()), None, None],
+        );
+        pf.clear();
+        assert!(pf.take().is_none());
+        eqs!(
+            comp_slot.retire_hardirq(sc, 1) => 1,
+            rend_slot.retire_hardirq(sr, 1) => 1,
+            foreign_slot.retire_hardirq(sf, 1) => 1,
+        );
+        // SAFETY: local `Fence` handles are live for the duration of this test.
+        unsafe {
+            eqs!(
+                (*fc.raw()).refcount.refcount.refs.counter => 1,
+                (*fr.raw()).refcount.refcount.refs.counter => 1,
+                (*ff.raw()).refcount.refcount.refs.counter => 1,
+            );
+        }
+    }
+
+    #[test]
+    fn test_timeline_burst_gc_and_multileaf_progress_order() {
+        use kernel::dma_fence::{FenceChain, RawDmaFence};
+        let slot_a = stamp_slot!(29, 0);
+        let slot_b = stamp_slot!(30, 0);
+        let (w0, c0) = shim::out_waiters();
+
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+
+        // 1) Multi-leaf M5 anchor over final_fence: completed_timeline must already reflect
+        //    point 1 as soon as anchor_fence signals, without false waiter counting.
+        let (fa1, sa1) = ok!(slot_a.push(true));
+        let (fb1, sb1) = ok!(slot_b.push(false));
+        let leaves = [fa1.raw(), fb1.raw()];
+        let final_fence = ok!(shim::OutFence::new()).arm(&leaves, None);
+        let anchor_fence = ok!(shim::OutFence::new()).arm_exported(
+            &[final_fence.raw()], None, false,
+        );
+        so.add_point(ok!(FenceChain::new()), &anchor_fence, 1);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &anchor_fence, &final_fence, 1);
+        let prev_head = ok!(so.fence_get());
+        let scope_prev = ok!(tl.scope_prev(&prev_head));
+        let (fa2, sa2) = ok!(slot_a.push(true));
+        let scope_next = ok!(shim::OutFence::new()).arm_exported(
+            &[scope_prev.raw(), fa2.raw()], None, false,
+        );
+        eqs!(shim::out_waiters() => (w0, c0));
+        // SAFETY: `anchor_fence` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(anchor_fence.raw()) };
+        eqs!(shim::out_waiters() => (w0 + 1, c0 + 1));
+
+        eqs!(slot_a.retire_hardirq(sa1, 1) => 1);
+        assert!(!shim::fence_is_signaled(anchor_fence.raw()));
+        eqs!(slot_b.retire_hardirq(sb1, 1) => 1);
+        ok!(shim::fence_wait(anchor_fence.raw(), 1000));
+        eqs!(shim::out_waiters() => (w0, c0 + 1), page.completed_timeline => 1);
+        eqs!(slot_a.retire_hardirq(sa2, 1) => 1);
+        ok!(shim::fence_wait(scope_next.raw(), 1000));
+        drop((anchor_fence, final_fence, prev_head, scope_prev, scope_next, fa1, fb1, fa2));
+
+        // 2) Unsignaled submit burst (40 queued arms) followed by retirement: rate-limited GC
+        //    still collects every signaled inner_chain link on the next arm after completions.
+        let mut page_burst = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so_b = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page_burst` outlives `tl_b` and `tl_b.detach()` runs before `page_burst` drops.
+        let tl_b = ok!(unsafe {
+            shim::ProgressTimeline::new(&raw mut page_burst.completed_timeline)
+        });
+        let (f_first, _s_first) = ok!(slot_a.push(true));
+        let mut last_stamp = 0u64;
+        {
+            let a1 = ok!(shim::OutFence::new()).arm_exported(&[f_first.raw()], None, true);
+            so_b.add_point(ok!(FenceChain::new()), &a1, 1);
+            tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a1, &f_first, 1);
+        }
+        for pt in 2u64..=40 {
+            let (fk, sk) = ok!(slot_a.push(true));
+            last_stamp = sk;
+            let ak = ok!(shim::OutFence::new()).arm_exported(&[fk.raw()], None, true);
+            so_b.add_point(ok!(FenceChain::new()), &ak, pt);
+            tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &ak, &fk, pt);
+        }
+        eqs!(slot_a.retire_hardirq(last_stamp, 1) => 40);
+        eqs!(page_burst.completed_timeline => 40);
+        // One more arm after done_seq advanced must GC the entire signaled inner_chain.
+        let (f41, s41) = ok!(slot_a.push(true));
+        let a41 = ok!(shim::OutFence::new()).arm_exported(&[f41.raw()], None, true);
+        so_b.add_point(ok!(FenceChain::new()), &a41, 41);
+        tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a41, &f41, 41);
+        // SAFETY: `f_first` is a live `dma_fence` reference owned by this test.
+        let first_refs = unsafe { (*f_first.raw()).refcount.refcount.refs.counter };
+        eqs!(first_refs => 1);
+        eqs!(slot_a.retire_hardirq(s41, 1) => 1);
+        ok!(shim::fence_wait(a41.raw(), 1000));
+
+        // 3) Out-of-order completion (point 43 completes before point 42): done_seq advances on
+        //    the out-of-order completion and timeline completes cleanly once point 42 finishes.
+        let (f42, s42) = ok!(slot_b.push(false));
+        let (f43, s43) = ok!(slot_a.push(true));
+        let a42 = ok!(shim::OutFence::new()).arm_exported(&[f42.raw()], None, false);
+        so_b.add_point(ok!(FenceChain::new()), &a42, 42);
+        tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a42, &f42, 42);
+        let a43 = ok!(shim::OutFence::new()).arm_exported(&[f43.raw()], None, true);
+        so_b.add_point(ok!(FenceChain::new()), &a43, 43);
+        tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a43, &f43, 43);
+        eqs!(slot_a.retire_hardirq(s43, 1) => 1);
+        ok!(shim::fence_wait(a43.raw(), 1000));
+        eqs!(page_burst.completed_timeline => 41);
+        eqs!(slot_b.retire_hardirq(s42, 1) => 1);
+        ok!(shim::fence_wait(a42.raw(), 1000));
+        eqs!(page_burst.completed_timeline => 43);
+
+        tl_b.detach();
+        tl.detach();
+    }
 }

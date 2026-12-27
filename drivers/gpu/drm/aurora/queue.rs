@@ -76,7 +76,7 @@ mod tests;
 
 pub(crate) use backlog::*;
 pub(crate) use doorbell::*;
-pub(in crate::queue) use kick::*;
+pub(crate) use kick::*;
 pub(crate) use ordering::*;
 pub(crate) use reclaim::*;
 pub(crate) use sksm_compute::*;

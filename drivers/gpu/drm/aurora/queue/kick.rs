@@ -128,12 +128,65 @@ impl DecodedRing {
     }
 }
 
+pub(crate) struct PendingFences {
+    comp: [Option<Fence>; COMPUTE_CHANNELS_MAX],
+    rend: [Option<Fence>; RENDER_PAIRS_MAX],
+    foreign: [Option<Fence>; FOREIGN_TS_MAX],
+    valid: bool,
+}
+
+impl PendingFences {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            comp: [const { None }; COMPUTE_CHANNELS_MAX],
+            rend: [const { None }; RENDER_PAIRS_MAX],
+            foreign: [const { None }; FOREIGN_TS_MAX],
+            valid: false,
+        }
+    }
+    pub(crate) fn capture(
+        &mut self,
+        comp: [Option<Fence>; COMPUTE_CHANNELS_MAX],
+        rend: [Option<Fence>; RENDER_PAIRS_MAX],
+        foreign: [Option<Fence>; FOREIGN_TS_MAX],
+    ) {
+        self.comp = comp;
+        self.rend = rend;
+        self.foreign = foreign;
+        self.valid = true;
+    }
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn take(
+        &mut self,
+    ) -> Option<(
+        [Option<Fence>; COMPUTE_CHANNELS_MAX],
+        [Option<Fence>; RENDER_PAIRS_MAX],
+        [Option<Fence>; FOREIGN_TS_MAX],
+    )> {
+        if !self.valid {
+            return None;
+        }
+        self.valid = false;
+        Some((
+            core::mem::replace(&mut self.comp, [const { None }; COMPUTE_CHANNELS_MAX]),
+            core::mem::replace(&mut self.rend, [const { None }; RENDER_PAIRS_MAX]),
+            core::mem::replace(&mut self.foreign, [const { None }; FOREIGN_TS_MAX]),
+        ))
+    }
+    pub(crate) fn clear(&mut self) {
+        if self.valid {
+            let _ = self.take();
+        }
+    }
+}
+
 pub(super) struct KickScratch {
     pub(super) cmd: KBox<DecodedCmd>,
     pub(super) decoded: DecodedRing,
     pub(super) render_targets: KVec<(SksmTargetLayout, uapi::drm_aurora_pkt_render)>,
     pub(super) prepared_ts: KVec<(u32, KBox<TsDropNode>)>,
     pub(super) in_fences: KVec<Fence>,
+    pending_fences: PendingFences,
 }
 
 impl KickScratch {
@@ -147,6 +200,7 @@ impl KickScratch {
                 render_targets: KVec::new(),
                 prepared_ts: KVec::new(),
                 in_fences: KVec::new(),
+                pending_fences: PendingFences::empty(),
             },
             GFP_KERNEL,
         )?)
@@ -160,6 +214,7 @@ impl KickScratch {
         }
     }
     pub(super) fn clear_and_trim(&mut self) {
+        self.pending_fences.clear();
         self.decoded.clear();
         self.render_targets.clear();
         if self.render_targets.capacity() > RENDER_TARGETS_SCRATCH_CAP {
@@ -1762,6 +1817,11 @@ impl Queue {
                 return Ok(Next::Done);
             }
         }
+        if kept.is_none() && res.is_ok() {
+            if let Some(sc) = scratch.as_deref_mut() {
+                self.capture_pending(&mut g, &mut sc.pending_fences);
+            }
+        }
         unlock_then_ring(g, &mut db);
         if unclaim_sibling { self.unclaim_render_sibling_if_unclaimed(); }
         if let Some(kept) = kept {
@@ -1778,17 +1838,28 @@ impl Queue {
             return self.kick_failed(e, resumed || last_fence.is_some(), outputs, out)
                 .map(|()| Next::Done);
         }
-        self.kick_outputs(last_fence, last_was_compute, outputs, out)
+        let pre_pending = scratch.as_deref_mut().map(|sc| &mut sc.pending_fences);
+        self.kick_outputs(last_fence, last_was_compute, outputs, out, pre_pending)
+    }
+    #[inline(never)]
+    fn capture_pending(&self, g: &mut QueueInner, dst: &mut PendingFences) {
+        dst.capture(
+            self.compute_pending_of(g),
+            self.render_pending_of(g),
+            g.foreign_ts_writers.snapshot_pending(),
+        );
     }
     // Keep the pending fences and leaf arrays off the submission loop's stack frame.
     #[inline(never)]
     pub(super) fn kick_outputs(
         &self, last_fence: Option<Fence>, last_was_compute: bool, outputs: &mut KickOutputs,
-        out: &mut OutFenceLease<'_>,
+        out: &mut OutFenceLease<'_>, pre_pending: Option<&mut PendingFences>,
     ) -> Result<Next> {
         outputs.published = false;
         if last_fence.is_some() { self.fw.arm_progress_watchdog(); }
-        let (mut pending, mut rend, foreign) = self.pending();
+        let (mut pending, mut rend, foreign) = pre_pending
+            .and_then(PendingFences::take)
+            .unwrap_or_else(|| self.pending());
         match last_fence {
             Some(lf) if last_was_compute => {
                 if pending.iter().all(Option::is_none) { pending[0] = Some(lf); }
