@@ -1913,6 +1913,7 @@ impl Runtime {
             // restart this deadline on partial progress or infer retirement from time.
             let start = Instant::<Monotonic>::now();
             let mut kicked = false;
+            let mut snapshot = false;
             loop {
                 let phase = state.root.recovery_phase()?;
                 let expired = doomed.is_some()
@@ -1926,20 +1927,30 @@ impl Runtime {
                         if self.recover(state, ETIMEDOUT, -1)? { return Ok(true); }
                         return Err(ETIMEDOUT);
                     }
+                    RenderTimeout::Fail if phase == 0 && doomed.is_none() && !snapshot => {
+                        // Logging samples live queues and can take time. Check events, both
+                        // completions and the phase once more before declaring device loss.
+                        // Do not restart the budget or send another reminder.
+                        self.log_timeout_snapshot(state, "render");
+                        snapshot = true;
+                    }
                     RenderTimeout::Fail => {
+                        if !snapshot { self.log_timeout_snapshot(state, "render"); }
                         self.log_silent_hang(state, "render");
                         return Err(ETIMEDOUT);
                     }
-                    RenderTimeout::Recheck => {}
-                }
-                if !kicked {
-                    // The original submission is live even if the reminder fails.
-                    if let Err(err) = Self::kick_render(state) {
-                        dev_warn!(self.dev, "GPU: render doorbell retry failed: {:?}\n", err);
+                    RenderTimeout::Recheck => {
+                        if !kicked {
+                            // The original submission is live even if the reminder fails.
+                            if let Err(err) = Self::kick_render(state) {
+                                dev_warn!(self.dev, "GPU: render doorbell retry failed: {:?}\n",
+                                          err);
+                            }
+                            kicked = true;
+                        }
+                        fsleep(Delta::from_millis(1));
                     }
-                    kicked = true;
                 }
-                fsleep(Delta::from_millis(1));
                 if state.peer.is_crashed() { return Err(EIO); }
                 let _ = state.root.drain();
                 self.process_events(state)?;
@@ -2073,11 +2084,8 @@ impl Runtime {
         Ok(blamed)
     }
 
-    /// The last resort of a command timeout: the firmware has no recovery round open, so it
-    /// reported nothing the host can answer. Logs what a row needs to tell a silent hang from a
-    /// missed report: queue positions and recovery words (`log_timeout`), the MMU fault status,
-    /// and the last event ring kinds with the report and round counts.
-    fn log_silent_hang(&self, state: &State, work: &str) {
+    /// Sample queue positions, recovery state and faults before the final decision.
+    fn log_timeout_snapshot(&self, state: &State, work: &str) {
         state.root.log_timeout(&self.dev);
         let fender = state.asc.fender();
         state.fault.log(&self.dev, fender);
@@ -2087,6 +2095,10 @@ impl Runtime {
         // The Fender performance state: the operating point index in bits 3:0, bit 4 while a
         // change is pending.
         dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work, fender);
+    }
+
+    /// The terminal loss message is separate from the diagnostic snapshot.
+    fn log_silent_hang(&self, state: &State, work: &str) {
         let (events, seen) = state.recent_events();
         let (reports, answered) = state.ledger.counts();
         dev_err!(self.dev, "GPU: {} timed out with no recovery round open: last events {:?} ({} read), {} reports, {} rounds answered (last {:?}); failing all work\n",
@@ -2533,6 +2545,7 @@ impl Runtime {
                         }
                     }
                 }
+                self.log_timeout_snapshot(state, "compute");
                 self.log_silent_hang(state, "compute");
                 self.fail_all(state, ETIMEDOUT);
                 return;

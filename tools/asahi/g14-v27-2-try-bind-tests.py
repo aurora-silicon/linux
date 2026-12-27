@@ -1378,6 +1378,7 @@ impl Runtime {{
     fn fail_doomed(&self, _state: &mut State, _packet: &Arc<Packet>, _err: Error) {{}}
     fn keep<T>(&self, _list: &mut KVec<T>, _flight: T) {{}}
     fn recover(&self, _state: &mut State, _error: Error, _slot: i32) -> Result<bool> {{ Ok(false) }}
+    fn log_timeout_snapshot(&self, _state: &State, _work: &str) {{}}
     fn log_silent_hang(&self, _state: &State, _work: &str) {{}}
 
 {rt_body}
