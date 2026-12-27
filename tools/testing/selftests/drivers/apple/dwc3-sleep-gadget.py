@@ -272,6 +272,7 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step) { (void)a; (vo
 static bool dwc3_apple_t6050_prepare(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_ss_seen(struct dwc3_apple *a) { (void)a; return false; }
 static int apple_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
+static int apple_t6040_atcphy_sleep_recover(void *p) { (void)p; return -EOPNOTSUPP; }
 static int apple_t6040_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
 static void dwc3_apple_restart_begin(struct dwc3_apple *a) { (void)a; assert(0); }
 static unsigned long dwc3_apple_hub_wake_ports(struct dwc3_apple *a) { (void)a; return 0; }
