@@ -3066,6 +3066,8 @@ static bool dcp_connect_session_valid_locked(struct apple_dcp *dcp,
 	lockdep_assert_held(&dcp->hpd_mutex);
 	if (!session)
 		return true;
+	if (dcp->typec_reconnect_cancelled && current_work() == &dcp->typec_reconnect_wq.work)
+		return false;
 	return (!recovery || (dcp->typec_work_enabled &&
 			     !dcp->ext_idle_paused &&
 			     !READ_ONCE(dcp->typec_crtc_off) &&
@@ -3098,6 +3100,8 @@ void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp, unsigned long delay
 		if (!dcp->typec_cable_connected)
 			return;
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+		/* A new request cannot revive an older connect still in its wait. */
+		dcp->typec_reconnect_parked = false;
 	}
 	/* Each request owns its budget; retries re-arm the work directly. */
 	dcp->typec_reconnect_generation++;
@@ -3472,6 +3476,7 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 {
 	/* T8122 dcpext: HPD only after the link wait, see dcp_ext_dptx_607() */
 	bool late_hpd = dcp_ext_dptx_607(dcp);
+	bool reconnect = session && current_work() == &dcp->typec_reconnect_wq.work;
 	bool t8132 = dcp_is_t8132_ext(dcp);
 	/*
 	 * On the 13.5 firmware line, a DP2HDMI output's converter holds HPD on
@@ -3831,10 +3836,20 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 
 	if (dcp->connector_type == DRM_MODE_CONNECTOR_DisplayPort || late_hpd ||
 	    (dp2hdmi_13_5 && dcp->rtkit_adopted)) {
+		/* Serialize this assertion with DPMS just like the pre-wait one. */
+		if (reconnect) {
+			mutex_lock(&dcp->hpd_mutex);
+			if (!dcp_connect_session_valid_locked(dcp, session, cable, recovery)) {
+				mutex_unlock(&dcp->hpd_mutex);
+				return -ESTALE;
+			}
+		}
 		dcp_dptx_gate_open(dcp);
 		dcp_dptx_gate_arm(dcp, port ? NULL : session);
 		ret = dptxport_set_hpd(dcp->dptxport[port].service, true);
 		dcp_dptx_gate_close(dcp);
+		if (reconnect)
+			mutex_unlock(&dcp->hpd_mutex);
 		if (ret && late_hpd)
 			dev_err(dcp->dev,
 				"dcp_dptx_connect: failed to assert HPD after the link wait: %d\n",
@@ -3893,6 +3908,11 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 
 out_withdraw:
 	mutex_lock(&dcp->hpd_mutex);
+	/* DPMS can take the link between the wait's check and this lock. */
+	if (reconnect && dcp->typec_reconnect_cancelled) {
+		mutex_unlock(&dcp->hpd_mutex);
+		return -ESTALE;
+	}
 	/* Withdrawing is not gated: the release must go out. */
 	dcp_dptx_gate_open(dcp);
 	/*
@@ -4573,6 +4593,10 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 		/* A newer request is queued; leave its deadline and budget alone. */
 		if (delayed_work_pending(&dcp->typec_reconnect_wq))
 			return;
+		if (dcp->typec_reconnect_parked)
+			return;
+		/* The same work item cannot be executing its previous request now. */
+		dcp->typec_reconnect_cancelled = false;
 		generation = dcp->typec_reconnect_generation;
 		session = dcp->typec_reconnect_session;
 		/* T6020 attaches inline. Its retries must not undo a later DPMS off. */
@@ -4614,7 +4638,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	 */
 	limit = dcp_t8132_ext_hw(dcp) ? 1 : DPTX_RECONNECT_RETRIES;
 	scoped_guard(mutex, &dcp->hpd_mutex) {
-		if (generation != dcp->typec_reconnect_generation)
+		if (generation != dcp->typec_reconnect_generation || dcp->typec_reconnect_cancelled)
 			return;
 		tries = ++dcp->typec_reconnect_tries;
 		/* The last try starts no earlier than the time for late answers ends. */
@@ -5258,8 +5282,19 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 static void dcp_typec_crtc_turned_off(struct apple_dcp *dcp)
 {
 	scoped_guard(mutex, &dcp->hpd_mutex) {
-		if (dcp->typec_cable_connected)
+		if (dcp->typec_cable_connected) {
 			WRITE_ONCE(dcp->typec_crtc_off, true);
+			/*
+			 * Cancelling delayed work leaves a running connect in its
+			 * link wait. It must neither release the link of a later
+			 * power-on nor queue a retry that raises HPD while off.
+			 * Only a new run can clear this, not the wake itself.
+			 */
+			if (!dcp_typec_sessionless(dcp)) {
+				dcp->typec_reconnect_parked = true;
+				dcp->typec_reconnect_cancelled = true;
+			}
+		}
 	}
 	if (dcp->dptxep)
 		afk_late_replies_wake(dcp->dptxep);
