@@ -60,6 +60,14 @@ properties:
       Tell the controller the system's power state (SSPS) around a
       firmware-driven suspend, S3 before it and S0 after.
 
+  apple,sleep-at-prepare:
+    type: boolean
+    description:
+      Put an interrupt-driven controller into S3 and SPMI SLEEP together at
+      system sleep prepare and wake it into S0 at resume, instead of leaving
+      it awake until suspend. Polled controllers with apple,sleep-ssps follow
+      this path without this property.
+
   apple,cable-change-ssps:
     type: boolean
     description:

@@ -645,6 +645,10 @@ struct sn201202x {
 	bool entry_asleep;
 	/* ... and its suspend has run since: nothing sends SLEEP again before the wake */
 	bool entry_suspended;
+	/* Event interrupt disabled for system sleep (prepare or suspend), balanced with enable */
+	bool irq_disabled;
+	/* Runtime PM reference held across a macOS-style sleep entry (prepare..complete) */
+	bool entry_rpm_held;
 	/* Register accesses that reached it meanwhile */
 	unsigned int entry_strays;
 	/* J714s: macOS's USBw 0x09 after the PHYs' stop, handed back at the wake */
@@ -760,6 +764,9 @@ struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);
 int cd321x_tbt_watch_late(struct cd321x *cd321x, struct fwnode_handle *fwnode);
+bool sn201202x_macos_entry(struct sn201202x *sn);
+int sn201202x_prepare(struct device *dev);
+void sn201202x_complete(struct device *dev);
 int sn201202x_suspend(struct device *dev);
 int sn201202x_resume(struct device *dev);
 int sn201202x_runtime_suspend(struct device *dev);
