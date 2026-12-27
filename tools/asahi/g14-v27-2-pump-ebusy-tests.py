@@ -113,6 +113,10 @@ def build_harness(mutation=None):
         'log_silent_hang': extract_item(rt_impl, '    fn log_silent_hang('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
+        'arm_render_watchdog': extract_item(rt_impl, '    fn arm_render_watchdog('),
+        'service_inner': extract_item(rt_impl, '    fn service_inner('),
+        'handle_report': extract_item(rt_impl, '    fn handle_report('),
+        'drain_workers': extract_item(rt_impl, '    fn drain_workers('),
         'service_locked': extract_item(rt_impl, '    fn service_locked(&self, state: &mut State) {'),
         'sleep_prepare': extract_item(rt_impl, '    pub(crate) fn sleep_prepare(&self, deep: bool) -> Result {'),
         'sleep_complete': extract_item(rt_impl, '    pub(crate) fn sleep_complete(&self) {'),
@@ -205,6 +209,14 @@ def build_harness(mutation=None):
         old = '            self.waiting_ring = None;\n'
         assert pick.count(old) == 1
         state_impl = state_impl.replace(pick, pick.replace(old, ''), 1)
+    elif mutation == 'no-render-watchdog':
+        old = 'self.arm_render_watchdog(state);'
+        assert old in rt_methods['publish_render']
+        rt_methods['publish_render'] = rt_methods['publish_render'].replace(old, '', 1)
+    elif mutation == 'restart-render-budget':
+        old = 'head.started.elapsed().as_millis()'
+        assert old in rt_methods['arm_render_watchdog']
+        rt_methods['arm_render_watchdog'] = rt_methods['arm_render_watchdog'].replace(old, '0', 1)
     elif mutation == 'skip-render-deadline-recheck':
         old = 'let expired = doomed.is_some()'
         assert old in rt_methods['retire_render_head']
@@ -299,6 +311,7 @@ fn advance_ms(ms: i64) {{
 pub struct Delta(i64);
 impl Delta {{
     pub fn from_millis(ms: i64) -> Self {{ Self(ms * 1000) }}
+    pub fn as_millis(&self) -> i64 {{ self.0 / 1000 }}
     pub fn from_micros(us: i64) -> Self {{ Self(us) }}
 }}
 
@@ -581,6 +594,7 @@ mod gpu {{
         pub compute_retired: Arc<AtomicU32>,
         pub compute_stamp: Arc<AtomicU32>,
         pub phase_one_at: Option<i64>,
+        pub report_at: Option<i64>,
         pub render_done_at: Option<i64>,
         pub render_done_flags: Arc<[AtomicBool; 2]>,
         pub render_stamps: Arc<[AtomicU32; 2]>,
@@ -602,6 +616,7 @@ mod gpu {{
                 compute_retired: Arc::new(AtomicU32::new(0)),
                 compute_stamp: Arc::new(AtomicU32::new(0)),
                 phase_one_at: None,
+                report_at: None,
                 render_done_at: None,
                 render_done_flags: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
                 render_stamps: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
@@ -1027,6 +1042,7 @@ fn wait(_root: &RootV27_2, _ms: i64, mut done: impl FnMut() -> Result<bool>) -> 
 struct Notify {{
     wakes: AtomicUsize,
     retries: AtomicUsize,
+    render_delay: AtomicU32,
     detached: AtomicBool,
     messages: AtomicU64,
 }}
@@ -1035,6 +1051,7 @@ impl Notify {{
         Arc::new(Self {{
             wakes: AtomicUsize::new(0),
             retries: AtomicUsize::new(0),
+            render_delay: AtomicU32::new(0),
             detached: AtomicBool::new(false),
             messages: AtomicU64::new(0),
         }})
@@ -1043,6 +1060,11 @@ impl Notify {{
         if !self.detached.load(Ordering::SeqCst) {{
             self.wakes.fetch_add(1, Ordering::SeqCst);
         }}
+    }}
+    fn watch_render(&self, ms: u32) -> bool {{
+        if self.detached.load(Ordering::SeqCst) {{ return false; }}
+        assert_eq!(self.render_delay.swap(ms, Ordering::SeqCst), 0, "watchdog already armed");
+        true
     }}
     fn retry(&self) {{
         if !self.detached.load(Ordering::SeqCst) {{
@@ -1074,6 +1096,7 @@ impl DelayedWork {{
 {vm_failed_fn}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) fn render_watchdog_ms(')}
     {extract_item(abi, 'pub(crate) enum RenderTimeout', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn render_timeout(')}
 {clpc_ceiling_fn}
@@ -1190,6 +1213,7 @@ struct State {{
     capacity: u32,
     inflight: KVec<Inflight>,
     rendering: KVec<RenderFlight>,
+    render_watchdog_armed: bool,
     pending: KVec<Pending>,
     turn: u64,
     accepting: bool,
@@ -1224,6 +1248,7 @@ struct Runtime {{
     state: Mutex<Option<State>>,
     idle: CondVar,
     retry: DelayedWork,
+    render_watchdog: DelayedWork,
     render_recovery_logs: AtomicUsize,
 }}
 
@@ -1269,6 +1294,7 @@ impl Runtime {{
                 capacity: 64,
                 inflight: KVec::new(),
                 rendering: KVec::new(),
+                render_watchdog_armed: false,
                 pending: KVec::new(),
                 turn: 0,
                 accepting: true,
@@ -1285,11 +1311,19 @@ impl Runtime {{
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
+            render_watchdog: DelayedWork,
             render_recovery_logs: AtomicUsize::new(0),
         }})
     }}
 
-    fn process_events(&self, _state: &mut State) -> Result {{ Ok(()) }}
+    fn process_events(&self, state: &mut State) -> Result {{
+        if state.root.report_at.is_some_and(|at| NOW_US.load(Ordering::SeqCst) >= at) {{
+            state.root.report_at = None;
+            state.ledger.report();
+            state.firmware_error = Some((ETIMEDOUT, 1));
+        }}
+        Ok(())
+    }}
     fn fail_doomed(&self, _state: &mut State, _packet: &Arc<Packet>, _err: Error) {{}}
     fn keep<T>(&self, _list: &mut KVec<T>, _flight: T) {{}}
     fn recover(&self, state: &mut State, error: Error, slot: i32) -> Result<bool> {{
@@ -1799,20 +1833,76 @@ fn device_loss_reports() -> usize {{
         .count()
 }}
 
+fn fire_watchdog(rt: &Runtime, expected_ms: i64) {{
+    let ms = rt.notify.render_delay.swap(0, Ordering::SeqCst);
+    assert_eq!(i64::from(ms), expected_ms);
+    advance_ms(expected_ms);
+    rt.service_inner(true);
+}}
+
+fn test_render_watchdog_tracks_the_new_head() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let first = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
+    rt.submit(first.clone()).unwrap();
+    let done = rt.state.lock().as_ref().unwrap().root.render_done_flags.clone();
+    for flag in done.iter() {{ flag.store(true, Ordering::SeqCst); }}
+    advance_ms(1200);
+    rt.service();
+    assert_eq!(first.outcome(), Some(Ok(())));
+    for flag in done.iter() {{ flag.store(false, Ordering::SeqCst); }}
+    let second = Packet::render(mmu::Vm::new(2), render::QueueRender::new());
+    rt.submit(second.clone()).unwrap();
+    // The first timer is still armed, 1200 ms of its delay already spent.
+    assert_eq!(i64::from(rt.notify.render_delay.swap(0, Ordering::SeqCst)), COMMAND_TIMEOUT_MS);
+    advance_ms(COMMAND_TIMEOUT_MS - 1200);
+    rt.service_inner(true);
+    assert_eq!(second.outcome(), None);
+    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 0);
+    done[TILER].store(true, Ordering::SeqCst);
+    done[FRAGMENT].store(true, Ordering::SeqCst);
+    fire_watchdog(&rt, 1200);
+    assert_eq!(second.outcome(), Some(Ok(())));
+    assert_eq!(rt.notify.render_delay.load(Ordering::SeqCst), 0);
+    assert_eq!(rt.state.lock().as_ref().unwrap().peer.kicks.len(), 4);
+}}
+
+fn test_late_report(stale: bool) {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
+    rt.submit(pkt.clone()).unwrap();
+    {{
+        let mut guard = rt.state.lock();
+        let state = guard.as_mut().unwrap();
+        if stale {{ state.ledger.answered(7); }}
+        let at = NOW_US.load(Ordering::SeqCst) + (COMMAND_TIMEOUT_MS + 1) * 1000;
+        state.root.report_at = Some(at);
+        state.root.render_done_at = Some(at + 1000);
+    }}
+    fire_watchdog(&rt, COMMAND_TIMEOUT_MS);
+    assert_eq!(rt.healthy(), stale);
+    assert_eq!(pkt.outcome(), Some(if stale {{ Ok(()) }} else {{ Err(ETIMEDOUT) }}));
+    assert_eq!(rt.notify.render_delay.load(Ordering::SeqCst), 0);
+    let guard = rt.state.lock();
+    let state = guard.as_ref().unwrap();
+    assert_eq!(state.ledger.counts(), (1, u64::from(stale)));
+    assert_eq!(state.rendering.len(), usize::from(!stale));
+}}
+
 fn test_late_render_completion_without_interrupt(send_err: Option<Error>) {{
     reset_clock();
     let rt = Runtime::new();
     let pkt = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
     rt.submit(pkt.clone()).unwrap();
-    advance_ms(COMMAND_TIMEOUT_MS + 1);
     {{
         let mut guard = rt.state.lock();
         let state = guard.as_mut().unwrap();
-        state.root.render_done_at = Some(NOW_US.load(Ordering::SeqCst) + 2000);
+        state.root.render_done_at = Some(NOW_US.load(Ordering::SeqCst) + (COMMAND_TIMEOUT_MS + 2) * 1000);
         state.peer.send_err = send_err;
         state.peer.kicks.clear();
     }}
-    rt.service();
+    fire_watchdog(&rt, COMMAND_TIMEOUT_MS);
     assert_eq!(pkt.outcome(), Some(Ok(())));
     assert!(rt.healthy());
     assert_eq!(device_loss_reports(), 0);
@@ -1848,6 +1938,27 @@ fn test_phase_one_without_interrupt(delay_ms: i64) {{
     let state = guard.as_ref().unwrap();
     assert_eq!(state.peer.kicks.len(), if delay_ms == 0 {{ 0 }} else {{ 2 }});
     assert_eq!(state.rendering.len(), 1);
+}}
+
+fn test_silent_render_keeps_both_engines_owned() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
+    rt.submit(pkt.clone()).unwrap();
+    let start = NOW_US.load(Ordering::SeqCst);
+    fire_watchdog(&rt, COMMAND_TIMEOUT_MS);
+    assert_eq!(NOW_US.load(Ordering::SeqCst) - start, (COMMAND_TIMEOUT_MS + PHASE1_WAIT_MS) * 1000);
+    assert_eq!(pkt.outcome(), Some(Err(ETIMEDOUT)));
+    assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
+    assert_eq!(rt.notify.render_delay.load(Ordering::SeqCst), 0);
+    let guard = rt.state.lock();
+    let state = guard.as_ref().unwrap();
+    assert_eq!(state.rendering.len(), 1);
+    assert_eq!(state.busy.count_ones(), 2);
+    assert_eq!(state.retired, 0);
+    assert_eq!(state.root.render_published.load(Ordering::SeqCst), 2);
+    assert_eq!(state.peer.kicks.len(), 4);
+    assert_eq!(state.ledger.counts(), (0, 0));
 }}
 
 fn test_silent_fragment_timeout_reports_device_loss_once() {{
@@ -2288,10 +2399,14 @@ fn main() {{
     test_pre_publication_errors_do_not_poison_vm_status();
     test_multi_command_packet_inflight_prefix_defers_fail_packet();
     test_multi_command_packet_retired_prefix_then_tail_fails();
+    test_render_watchdog_tracks_the_new_head();
+    test_late_report(false);
+    test_late_report(true);
     test_late_render_completion_without_interrupt(None);
     test_late_render_completion_without_interrupt(Some(EIO));
     test_phase_one_without_interrupt(0);
     test_phase_one_without_interrupt(PHASE1_WAIT_MS);
+    test_silent_render_keeps_both_engines_owned();
     test_silent_fragment_timeout_reports_device_loss_once();
     test_multi_command_packet_inflight_prefix_hang_still_poisons_vm();
     test_withdraw_front_and_nonfront_during_ebusy_wait();
@@ -2302,7 +2417,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 25 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 29 cases passed");
 }}
 '''
 

@@ -208,6 +208,13 @@ pub(crate) const fn command_timeout_action(phase: u32) -> TimeoutAction {
     }
 }
 
+/// Elapsed time is truncated to milliseconds. Round the remaining
+/// budget up and never schedule an immediate loop for an expired head.
+pub(crate) fn render_watchdog_ms(elapsed_ms: i64, timeout_ms: i64) -> u32 {
+    let remaining = timeout_ms.saturating_sub(elapsed_ms.max(0)).max(1);
+    u32::try_from(remaining).unwrap_or(u32::MAX)
+}
+
 /// A doorbell can prompt a fresh queue scan but cannot prove a command stopped.
 /// Only the ordinary completion checks for both engines or phase 1 can do that.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2568,6 +2575,15 @@ mod tests {
         let mut a = Attribution::default();
         a.add(0x7, 0x7900, None, unretired);
         assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn render_watchdog_preserves_the_current_heads_deadline() {
+        assert_eq!(render_watchdog_ms(0, 5000), 5000);
+        assert_eq!(render_watchdog_ms(1234, 5000), 3766);
+        assert_eq!(render_watchdog_ms(4999, 5000), 1);
+        assert_eq!(render_watchdog_ms(5000, 5000), 1);
+        assert_eq!(render_watchdog_ms(i64::MAX, 5000), 1);
     }
 
     #[test]
