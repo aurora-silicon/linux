@@ -3376,6 +3376,70 @@ dwc3_apple_pm_test_alloc(struct kunit *test)
 	return ctx;
 }
 
+/*
+ * A failed post-sleep restart can leave sleep_stopped set after sleep_phase
+ * returns to IDLE. Once IDLE, role_get() keeps reporting the owed sleep_state
+ * while sleep_stopped is set so the port controller drives unplug cleanup, and
+ * role_set() runs teardown, restores wakeup, and clears sleep_stopped rather
+ * than silently swallowing every future role change.
+ */
+static void dwc3_apple_stale_sleep_stopped_role_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+
+	KUNIT_ASSERT_EQ(test, devm_device_init_wakeup(appledwc->dev), 0);
+	device_set_wakeup_enable(appledwc->dev, false);
+
+	appledwc->state = DWC3_APPLE_NO_CABLE;
+	appledwc->sleep_stopped = true;
+	appledwc->sleep_state = DWC3_APPLE_HOST;
+	appledwc->sleep_wakeup = true;
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_FINISHING;
+
+	/* While sleep is still active, role changes defer into sleep_state. */
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_HOST);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_DEVICE), 0);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_stopped);
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_state, DWC3_APPLE_DEVICE);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_DEVICE);
+	KUNIT_EXPECT_FALSE(test, device_may_wakeup(appledwc->dev));
+
+	/*
+	 * Once IDLE, role_get() still reports the owed sleep_state while
+	 * sleep_stopped is set so the port controller sends USB_ROLE_NONE on
+	 * unplug, and role_set() runs teardown, restores wakeup, and clears it.
+	 */
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_DEVICE);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_NONE), 0);
+	KUNIT_EXPECT_FALSE(test, appledwc->sleep_stopped);
+	KUNIT_EXPECT_FALSE(test, appledwc->sleep_role_pending);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_NONE);
+	KUNIT_EXPECT_TRUE(test, device_may_wakeup(appledwc->dev));
+
+	/*
+	 * When teardown fails (sleep_dead), role_set() still records the newer
+	 * requested role in sleep_state and does not short-circuit cleanup.
+	 */
+	appledwc->state = DWC3_APPLE_HOST;
+	appledwc->sleep_stopped = true;
+	appledwc->sleep_state = DWC3_APPLE_HOST;
+	appledwc->sleep_dead = true;
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_NONE), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_stopped);
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_state, DWC3_APPLE_NO_CABLE);
+
+	/* A same-role switch at IDLE clears any stale sleep_role_pending. */
+	appledwc->sleep_dead = false;
+	appledwc->sleep_stopped = false;
+	appledwc->sleep_role = DWC3_APPLE_NO_CABLE;
+	appledwc->sleep_role_pending = true;
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_HOST);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_HOST), 0);
+	KUNIT_EXPECT_FALSE(test, appledwc->sleep_role_pending);
+}
+
 static void dwc3_apple_pm_tunnel_reentry_test(struct kunit *test)
 {
 	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
@@ -3550,75 +3614,11 @@ static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
 }
 #endif
 
-/*
- * A failed post-sleep restart can leave sleep_stopped set after sleep_phase
- * returns to IDLE. Once IDLE, role_get() keeps reporting the owed sleep_state
- * while sleep_stopped is set so the port controller drives unplug cleanup, and
- * role_set() runs teardown, restores wakeup, and clears sleep_stopped rather
- * than silently swallowing every future role change.
- */
-static void dwc3_apple_stale_sleep_stopped_role_test(struct kunit *test)
-{
-	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
-	struct dwc3_apple *appledwc = &ctx->appledwc;
-
-	KUNIT_ASSERT_EQ(test, devm_device_init_wakeup(appledwc->dev), 0);
-	device_set_wakeup_enable(appledwc->dev, false);
-
-	appledwc->state = DWC3_APPLE_NO_CABLE;
-	appledwc->sleep_stopped = true;
-	appledwc->sleep_state = DWC3_APPLE_HOST;
-	appledwc->sleep_wakeup = true;
-	appledwc->sleep_phase = DWC3_APPLE_SLEEP_FINISHING;
-
-	/* While sleep is still active, role changes defer into sleep_state. */
-	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_HOST);
-	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_DEVICE), 0);
-	KUNIT_EXPECT_TRUE(test, appledwc->sleep_stopped);
-	KUNIT_EXPECT_EQ(test, appledwc->sleep_state, DWC3_APPLE_DEVICE);
-	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_DEVICE);
-	KUNIT_EXPECT_FALSE(test, device_may_wakeup(appledwc->dev));
-
-	/*
-	 * Once IDLE, role_get() still reports the owed sleep_state while
-	 * sleep_stopped is set so the port controller sends USB_ROLE_NONE on
-	 * unplug, and role_set() runs teardown, restores wakeup, and clears it.
-	 */
-	appledwc->sleep_phase = DWC3_APPLE_SLEEP_IDLE;
-	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_DEVICE);
-	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_NONE), 0);
-	KUNIT_EXPECT_FALSE(test, appledwc->sleep_stopped);
-	KUNIT_EXPECT_FALSE(test, appledwc->sleep_role_pending);
-	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_NONE);
-	KUNIT_EXPECT_TRUE(test, device_may_wakeup(appledwc->dev));
-
-	/*
-	 * When teardown fails (sleep_dead), role_set() still records the newer
-	 * requested role in sleep_state and does not short-circuit cleanup.
-	 */
-	appledwc->state = DWC3_APPLE_HOST;
-	appledwc->sleep_stopped = true;
-	appledwc->sleep_state = DWC3_APPLE_HOST;
-	appledwc->sleep_dead = true;
-	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_NONE), -ENODEV);
-	KUNIT_EXPECT_TRUE(test, appledwc->sleep_stopped);
-	KUNIT_EXPECT_EQ(test, appledwc->sleep_state, DWC3_APPLE_NO_CABLE);
-
-	/* A same-role switch at IDLE clears any stale sleep_role_pending. */
-	appledwc->sleep_dead = false;
-	appledwc->sleep_stopped = false;
-	appledwc->sleep_role = DWC3_APPLE_NO_CABLE;
-	appledwc->sleep_role_pending = true;
-	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_HOST);
-	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_HOST), 0);
-	KUNIT_EXPECT_FALSE(test, appledwc->sleep_role_pending);
-}
-
 static struct kunit_case dwc3_apple_pm_test_cases[] = {
+	KUNIT_CASE(dwc3_apple_stale_sleep_stopped_role_test),
 	KUNIT_CASE(dwc3_apple_pm_tunnel_reentry_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
-	KUNIT_CASE(dwc3_apple_stale_sleep_stopped_role_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
 #endif
