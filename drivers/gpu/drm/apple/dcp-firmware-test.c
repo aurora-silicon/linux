@@ -1700,6 +1700,15 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* T8152: as T6050. */
 		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.2.0", false, true, 0x4f },
 		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.0.0", false, true, 0 },
+		/* T6030 keeps XRGB and sends the property only on the 27.2 panel. */
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.2.0", false, true, 0x4f },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.0.0", false, true, 0 },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.3.0", false, true, 0 },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, DCP_FIRMWARE_V_14_7, NULL,
+		  false, false, 0 },
+		{ "t6030-ext", &apple_dcp_hw_t6030_dcpext, DEF, V27, "27.2.0",
+		  false, false, 0 },
+		{ "t6031", &apple_dcp_hw_t6031, DEF, V27, "27.2.0", false, false, 0 },
 		/* Other 27.2 panels: untouched. */
 		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, false, 0 },
 		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0 },
@@ -1715,7 +1724,8 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		dcp->hw = *rows[i].hw;
 		dcp->hw.iomfb_method_profile = rows[i].profile;
 		dcp->fw_compat = rows[i].fw;
-		dcp->v27_methods = rows[i].table ? iomfb_v27_methods(rows[i].table) : NULL;
+		dcp->v27_methods = rows[i].table ?
+			iomfb_v27_variant_methods(rows[i].table, dcp->hw.v27_variant) : NULL;
 		dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
 						    GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
