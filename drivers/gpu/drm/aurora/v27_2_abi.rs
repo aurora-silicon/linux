@@ -231,6 +231,31 @@ pub(crate) const fn command_timeout_action(phase: u32) -> TimeoutAction {
     }
 }
 
+/// Once the fast completion rechecks expire, hand the queue back to the
+/// normal event worker even if there was no interrupt or recovery report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WatchdogAction {
+    Idle,
+    Arm(u64),
+    Service,
+}
+
+pub(crate) fn watchdog_action(
+    progress: impl Iterator<Item = Option<u64>>,
+    now: u64,
+    timeout_ns: u64,
+) -> WatchdogAction {
+    let Some(since) = progress.flatten().min() else {
+        return WatchdogAction::Idle;
+    };
+    let elapsed = now.saturating_sub(since);
+    if elapsed >= timeout_ns {
+        WatchdogAction::Service
+    } else {
+        WatchdogAction::Arm(timeout_ns - elapsed)
+    }
+}
+
 /// A further recovery round while stopped work drains must carry a new generation; the same
 /// generation again means the host misread the handshake.
 pub(crate) const fn new_round(previous: Option<u64>, generation: u64) -> bool {
@@ -2646,6 +2671,18 @@ mod tests {
         let mut a = Attribution::default();
         a.add(0x7, 0x7900, None, unretired);
         assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn watchdog_services_stalled_queues_after_fast_rechecks_end() {
+        use WatchdogAction::*;
+        let action = |queues: [Option<u64>; 2], now| watchdog_action(queues.into_iter(), now, 10);
+        assert_eq!(action([None, None], 20), Idle);
+        assert_eq!(action([Some(18), Some(10)], 19), Arm(1));
+        assert_eq!(action([None, Some(10)], 20), Service);
+        assert_eq!(action([Some(18), Some(10)], 21), Service);
+        assert_eq!(action([Some(10), None], 21), Service);
+        assert_eq!(action([Some(u64::MAX - 2), None], u64::MAX - 1), Arm(9));
     }
 
     #[test]

@@ -13705,6 +13705,26 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_render_watchdog_handoff() {
+        use v27_2_abi::{watchdog_action, WatchdogAction};
+
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+        g.push_render(1, 2, 2);
+        let since = Some(100);
+        let now = 110;
+        let timeout = 10;
+        checks!(!v27_2_rt::tier3_recheck_due(true, g.render_outstanding(), since, now, timeout));
+        assert_eq!(watchdog_action([None, since].into_iter(), now, timeout),
+                   WatchdogAction::Service);
+        // Service may see the stamp before the fragment cursor. Only the second
+        // sample authorizes completion, even if neither generates an interrupt.
+        eqs!(g.completed_render(2, 1, 1) => (0, true));
+        checks!(g.render_outstanding());
+        eqs!(g.completed_render(2, 2, 1) => (1, false));
+        checks!(!g.render_outstanding());
+    }
+
+    #[test]
     fn test_tier3_compute_partial_wakeup_recheck() {
         let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
         checks!(!g.compute_outstanding());
