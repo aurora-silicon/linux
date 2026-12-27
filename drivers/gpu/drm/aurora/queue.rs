@@ -1978,7 +1978,7 @@ const _: () = {
     assert!(mbp.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
 };
 
-fn m5_dependency_class(is_m5: bool) -> u64 {
+fn render_wait_on_compute_class(is_m5: bool) -> u64 {
     if is_m5 && !crate::chip::m5_board().g17d_forms { 1 } else { 2 }
 }
 
@@ -10409,7 +10409,6 @@ impl Queue {
         let mut comp_prior_render = [None; RENDER_PAIRS_MAX];
         let mut through = [Through::Nothing; RENDER_PAIRS_MAX];
         if let Some(target) = ring::render_target(cmd) {
-            let dep_class = m5_dependency_class(self.spec.is_m5_family());
             let retired_pairs = self.render_retired(g);
             for (pair, (dep, at)) in comp_prior_render.iter_mut()
                 .zip(through.iter_mut()).enumerate() {
@@ -10420,7 +10419,7 @@ impl Queue {
                     }
                     *at = found;
                     *dep = fs_kick_through(g.last_fs_kick[pair], *at)
-                        .map(|(fqid, fts)| (fqid, fts, dep_class));
+                        .map(|(fqid, fts)| (fqid, fts, DEP_COMPLETION));
                 }
             }
         }
@@ -11209,7 +11208,7 @@ impl Queue {
                     CompThrough::At(m) => q.stamp_slot.pending_fence(m.stamp),
                     CompThrough::Newest => q.stamp_slot.latest_pending(),
                 });
-            let comp_dep_class = m5_dependency_class(is_m5_pre);
+            let comp_dep_class = render_wait_on_compute_class(is_m5_pre);
             let (ta_comp_n, fs_comp_n) = resolve_render_compute_deps(
                 &g.comp_log, &prior_comp_kicks, ta_comp_target, frag_comp_target,
                 promote_frag_compute_to_ta(is_m5_pre, q.render_pairs, other_busy),
