@@ -50,6 +50,7 @@ PREAMBLE = r'''
 static unsigned warns;
 #define dev_warn(...) ((void)warns++)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define container_of(p, type, member) ((type *)((char *)(p) - __builtin_offsetof(type, member)))
 #define spin_lock_irqsave(l, f) ((void)(f = 0), (void)(l))
 #define spin_unlock_irqrestore(l, f) ((void)(f), (void)(l))

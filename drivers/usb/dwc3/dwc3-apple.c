@@ -246,7 +246,7 @@ struct dwc3_apple {
 	 */
 	bool sleep_restart;
 	bool sleep_xhci_wakeup;
-	/* xHCI has started resume but has not confirmed success. */
+	/* Block suspend until the retained host resumes or is removed. */
 	bool sleep_xhci_pending;
 	/*
 	 * TEST (J714s): that restart is the T6050 combo PHY's (apple_t6050_phy_usb_sleep()). Kept
@@ -798,14 +798,11 @@ static int dwc3_apple_pre_host_suspend(struct dwc3 *dwc)
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
 
 	/*
-	 * A fixed hub or a host kept on a USB4 tunnel leaves the glue
-	 * marked syscore.
-	 * On dark re-entry the PM core skips its prepare callback. If
-	 * xHCI failed to resume, let finish recover the host before
-	 * another suspend can touch the controller.
+	 * Runtime suspend can race the finish worker even on a host whose
+	 * glue checks dark re-entry in prepare. Keep xHCI away from the
+	 * ports while the old host still needs recovery.
 	 */
-	if ((appledwc->fixed_hub || READ_ONCE(appledwc->sleep_tunnel)) &&
-	    READ_ONCE(appledwc->sleep_xhci_pending))
+	if (READ_ONCE(appledwc->sleep_xhci_pending))
 		return -EBUSY;
 
 	return 0;
@@ -1898,6 +1895,7 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 		break;
 	case DWC3_APPLE_HOST:
 		dwc3_apple_host_exit(appledwc);
+		WRITE_ONCE(appledwc->sleep_xhci_pending, false);
 		appledwc->state = DWC3_APPLE_NO_CABLE;
 		if (appledwc->sleep_ddr)
 			apple_sleep_usb_slp_ddr(false);
@@ -2204,11 +2202,10 @@ static void dwc3_apple_tunnel_done(struct dwc3_apple *appledwc)
 	 * Keep LOST until the worker can safely touch the core. Otherwise
 	 * record the failure so even a later HOST request needs a restart.
 	 */
-	if (READ_ONCE(appledwc->sleep_xhci_pending)) {
-		WRITE_ONCE(appledwc->sleep_xhci_pending, false);
-		if (appledwc->sleep_tunnel_result != APPLE_T6050_CIO_USB_LOST)
-			appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_XHCI_FAILED;
-	}
+	if (appledwc->sleep_tunnel_result == APPLE_T6050_CIO_USB_LOST)
+		WRITE_ONCE(appledwc->sleep_xhci_pending, true);
+	else if (READ_ONCE(appledwc->sleep_xhci_pending))
+		appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_XHCI_FAILED;
 	/* TEST (sv6t11) */
 	dev_info(appledwc->dev, "TEST sv6t11: USB host kept through the router's sleep, after the sleep: result %d (0 kept, 1 parked, 2 lost and not set up again, 3 set up again in place, 4 xHCI resume failed), the port controller's role meanwhile %d: %s\n",
 		 appledwc->sleep_tunnel_result, appledwc->sleep_tunnel_role,
@@ -2314,7 +2311,6 @@ static void dwc3_apple_sleep_finish(struct dwc3_apple *appledwc, bool kept)
 	struct platform_device *xhci = appledwc->dwc.xhci;
 
 	lockdep_assert_held(&appledwc->lock);
-	WRITE_ONCE(appledwc->sleep_xhci_pending, false);
 	if (!appledwc->sleep_restart) {
 		apple_atcphy_sleep_finish_async(appledwc->usb2_phy, kept);
 		return;
@@ -3388,9 +3384,12 @@ static void dwc3_apple_pm_tunnel_reentry_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ops->post_host_resume(dwc), 0);
 	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), 0);
 
-	/* Other hosts use the glue's prepare callback. */
+	/* Runtime suspend goes straight to the child on a Type-C port too. */
 	appledwc->fixed_hub = false;
+	appledwc->sleep_restart = true;
 	appledwc->sleep_xhci_pending = true;
+	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), -EBUSY);
+	KUNIT_ASSERT_EQ(test, ops->post_host_resume(dwc), 0);
 	KUNIT_EXPECT_EQ(test, ops->pre_host_suspend(dwc), 0);
 }
 

@@ -1096,6 +1096,7 @@ int main(void)
 #include <stdlib.h>
 #include <errno.h>
 #define BIT(n) (1U<<(n))
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define guard(x) fake_guard
 #define lockdep_assert_held(x) ((void)0)
 #define WARN_ON_ONCE(x) ((void)(x))
@@ -1121,6 +1122,7 @@ struct dwc3 {
     int lock,state; bool core_active,core_exit_pending,reset_pending,shutting_down,fixed_hub;
     unsigned usb2_power_off_pending,usb3_power_off_pending,hub_port;
     bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy, dt_dis_u2_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off,sleep_dead;
+    bool sleep_xhci_pending;
     int sleep_pm_lock,sleep_start_work,sleep_stop_work,hub_check;
 };
 #define to_dwc3_apple(d) ((struct dwc3_apple *)(d))
@@ -1229,7 +1231,9 @@ int main(void)
     init(&p,&a);a.state=DWC3_APPLE_HOST;a.core_active=a.reset_pending=true;
     a.usb3_power_off_pending=a.usb2_power_off_pending=1;
     atc.t8132_common_owned=atc.host_active=atc.dwc3_running=true;a.rpm_held=true;
+    a.sleep_xhci_pending=true;
     dwc3_apple_shutdown(&p);
+    assert(!a.sleep_xhci_pending);
     unsigned expected[]={1,2,3,4,5,6,7};
     assert(count==7 && !memcmp(stage,expected,sizeof(expected)));
     assert(!a.rpm_held && rpm_puts==1);
