@@ -118,6 +118,31 @@ fn exchange_settle_action(
     SettleAction::Advance
 }
 
+/// Run the post-discovery startup steps in strict order:
+/// 1. `stac` online report (OOL registration + `POWER_STATE_ONLINE`)
+/// 2. `pnon` boot-policy digest read (OOL registration + `OP_READ_BLESSED_DIGEST`)
+/// 3. `xars` availability record
+/// 4. Publish `PHASE_READY` (waking `aurora-sep-load` and SKS callers)
+/// 5. Arm the `PHASE_READY` settle timer (`hwrng` survey)
+///
+/// Running `stac` and `pnon` before publishing `PHASE_READY` removes the
+/// boot-time overlap between their control/OOL traffic and `aurora-sep-load`'s
+/// first key-store requests, and keeps a 2 s `pnon` timeout off the global
+/// `key_construction_mutex` (https://github.com/aurora-silicon/linux/issues/7193).
+fn finish_exchange_with(
+    stac_online: impl FnOnce(),
+    pnon_digest: impl FnOnce(),
+    xars_attach: impl FnOnce(),
+    publish_ready: impl FnOnce(),
+    arm_hwrng: impl FnOnce(),
+) {
+    stac_online();
+    pnon_digest();
+    xars_attach();
+    publish_ready();
+    arm_hwrng();
+}
+
 impl SepData {
     fn arm_settle_after(this: &Arc<SepData>, delay_ms: time::Msecs) {
         if this.shutting_down.load(Relaxed) {
@@ -240,16 +265,21 @@ impl SepData {
         // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
         // send nothing at boot on macOS; `skdl` has no Linux receipt or
         // Apple Pay/FairPlay consumer; `srep` has no Linux consumer). Reported before and after the
-        // `PHASE_READY` store, see `ready`. The summary reads the key-store
-        // state `finish_bringup()` sets, so it follows the store.
-        ready::publish(&**this, keystore_open, keystore_only, || {});
-        diag::log_summary(&this.dev);
-        // As macOS does once the enclave is up. The boot-policy digest read
-        // follows when it is done, see the work item.
-        Self::queue_stac_online(this.clone());
-        // Record xars availability; OOL is registered lazily at shutdown.
-        this.xars_attach();
-        Self::arm_settle(this);
+        // `PHASE_READY` store, see `ready`. Complete the `stac` online report
+        // and the `pnon` boot-policy digest read before publishing `PHASE_READY`
+        // so their OOL registrations and first requests never overlap with
+        // `aurora-sep-load`'s key-store traffic or `tick_ready()`'s `hwrng`
+        // survey.
+        finish_exchange_with(
+            || this.run_stac_online(),
+            || this.run_pnon_digest(),
+            || this.xars_attach(),
+            || {
+                ready::publish(&**this, keystore_open, keystore_only, || {});
+                diag::log_summary(&this.dev);
+            },
+            || Self::arm_settle(this),
+        );
     }
 
     /// Finalizes per-endpoint diagnostics when bring-up ends early (no
@@ -500,5 +530,31 @@ mod tests {
             exchange_settle_action(start, start + 10 * MS, start + 15_010 * MS, false, 200, 15000),
             SettleAction::Advance
         );
+    }
+
+    #[test]
+    fn exchange_completes_stac_and_pnon_before_publishing_ready() {
+        let order = [
+            core::cell::Cell::new(0u8),
+            core::cell::Cell::new(0u8),
+            core::cell::Cell::new(0u8),
+            core::cell::Cell::new(0u8),
+            core::cell::Cell::new(0u8),
+        ];
+        let n = core::cell::Cell::new(0usize);
+        let record = |step: u8| {
+            let idx = n.get();
+            order[idx].set(step);
+            n.set(idx + 1);
+        };
+        finish_exchange_with(
+            || record(1),
+            || record(2),
+            || record(3),
+            || record(4),
+            || record(5),
+        );
+        assert_eq!(n.get(), 5);
+        assert_eq!(order.map(core::cell::Cell::into_inner), [1, 2, 3, 4, 5]);
     }
 }
