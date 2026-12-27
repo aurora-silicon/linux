@@ -10917,6 +10917,54 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
 
+/*
+ * Processors switching from either 14.7 session or desktop 26 to native
+ * firmware 27 have two port services. Preserve a DMA width supplied by DT.
+ * Idle-only sessions keep their original layout and power management.
+ */
+static int dcp_configure_v27_external(struct apple_dcp *dcp)
+{
+	struct apple_dcp_hw_data *hw = &dcp->hw;
+	int ret;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !hw->external_processor)
+		return 0;
+	if (!hw->desktop_external && !hw->fw_14_7_endpoints &&
+	    !(hw->ext_session_14_7 && !dcp->external))
+		return 0;
+
+	if (!hw->firmware_dma_bits)
+		hw->firmware_dma_bits = 41;
+	hw->num_dptx_ports = 2;
+	hw->adopt_live_session = hw->desktop_external;
+
+	if (hw->desktop_external) {
+		hw->sink_metadata_edid = true;
+		hw->dptx_endpoint = DPTX_ENDPOINT_V2;
+		hw->dpavserv_endpoint = DPAVSERV_ENDPOINT_V2;
+		return 0;
+	}
+	if (hw->fw_14_7_endpoints) {
+		hw->fw_14_7_endpoints = false;
+		hw->s2r_ext = true;
+		hw->s2r_dart_save_restore = true;
+		return 0;
+	}
+
+	hw->afk_name_fallback = true;
+	hw->no_ext_idle = true;
+	if (!hw->ext_idle_power_required &&
+	    !of_property_present(dcp->dev->of_node, "apple,ext-idle-power"))
+		return 0;
+
+	ret = dcp_ext272_init_native(dcp);
+	if (ret == -EOPNOTSUPP) {
+		dev_info(dcp->dev, "ext272: deep sleep unavailable, continuing without external S2R\n");
+		return 0;
+	}
+	return ret;
+}
+
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
 	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
@@ -11121,80 +11169,14 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	 */
 	if (dcp->hw.v27_early_stop && fw_compat != DCP_FIRMWARE_V_27_0)
 		dcp->hw.s2r_layout = NULL;
-	/*
-	 * T8142 on firmware 27 runs as the T6050's firmware-27 instance, with
-	 * the default method profile: with H17G every swap fails with status 4.
-	 */
+	/* H17G numbering applies only to the older interface. */
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t8142-dcp"))
+	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G)
 		dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
-	/*
-	 * The T8122 external processor on firmware 27: the boot loader leaves
-	 * it unpowered (its DISPEXT domains are off at handoff), so Linux
-	 * starts it as on 14.7, with the firmware-27 endpoints and both DPTX
-	 * port services. Its DART window is the internal panel's, which the
-	 * display gate copied onto its DARTs (gate_t8122_dcpext_alias()):
-	 * 0x100_0000_0000 + 64 GiB, so 41-bit firmware DMA addressing as there.
-	 */
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t8122-dcpext")) {
-		if (!dcp->hw.firmware_dma_bits)
-			dcp->hw.firmware_dma_bits = 41;
-		dcp->hw.num_dptx_ports = 2;
-		dcp->hw.fw_14_7_endpoints = false;
-		dcp->hw.adopt_live_session = false;
-		/* Its stop and start are this firmware's, not 14.7's or 26.6's. */
-		dcp->hw.s2r_ext = true;
-		dcp->hw.s2r_dart_save_restore = true;
-	}
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t6030-dcpext") &&
-	    !dcp->external) {
-		if (!dcp->hw.firmware_dma_bits)
-			dcp->hw.firmware_dma_bits = 41;
-		dcp->hw.num_dptx_ports = 2;
-		dcp->hw.afk_name_fallback = true;
-		dcp->hw.fw_14_7_endpoints = false;
-		dcp->hw.adopt_live_session = false;
-		dcp->hw.no_ext_idle = true;
-		ret = dcp_ext272_init_native(dcp);
-		if (ret == -EOPNOTSUPP)
-			dev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\n");
-		else if (ret)
-			return ret;
-	}
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") &&
-	    !dcp->external) {
-		if (!dcp->hw.firmware_dma_bits)
-			dcp->hw.firmware_dma_bits = 41;
-		dcp->hw.num_dptx_ports = 2;
-		dcp->hw.fw_14_7_endpoints = false;
-		dcp->hw.adopt_live_session = false;
-		if (of_property_present(dev->of_node, "apple,ext-idle-power")) {
-			ret = dcp_ext272_init_native(dcp);
-			if (ret == -EOPNOTSUPP)
-				dev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\n");
-			else if (ret)
-				return ret;
-		}
-	}
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
-		if (!dcp->hw.firmware_dma_bits)
-			dcp->hw.firmware_dma_bits = 41;
-		dcp->hw.num_dptx_ports = 2;
-		dcp->hw.adopt_live_session = true;
-		dcp->hw.sink_metadata_edid = true;
-		/* Its ports where they have been opened so far, see dcp_v27_dptx_layout(). */
-		dcp->hw.dptx_endpoint = DPTX_ENDPOINT_V2;
-		/*
-		 * The DCPAV service, so HDR10 metadata and the sink's EDID, is on
-		 * the same endpoint as on T6050. Firmware 26.x keeps its own
-		 * start (dcp_start_desktop_external()).
-		 */
-		dcp->hw.dpavserv_endpoint = DPAVSERV_ENDPOINT_V2;
-	}
+
+	ret = dcp_configure_v27_external(dcp);
+	if (ret)
+		return ret;
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8140-dcpext")) {
 		dcp->hw = apple_dcp_hw_t8140_dcpext_v27;
@@ -19056,6 +19038,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031 = {
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
+	.ext_idle_power_required = true,
 	.v27_handoff = dcp_v27_external_handoff,
 	.external_processor = true,
 	.pinned_dual_stream = true,
@@ -19080,7 +19063,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.fw_14_7_endpoints = true,
-	/* For firmware 27's s2r_ext, see dcp_platform_probe_pipe(). */
+	/* For firmware 27's s2r_ext, see dcp_configure_v27_external(). */
 	.no_ext_idle = true,
 	.s2r_no_secure_port = true,
 	.s2r_disp_dart_with_dcp = true,

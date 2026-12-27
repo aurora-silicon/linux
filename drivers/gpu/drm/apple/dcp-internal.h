@@ -701,6 +701,8 @@ struct apple_dcp_hw_data {
 	bool desktop_external;
 	/* Non-native 14.7 / idle-only external session policy (T6030 dcpext). */
 	bool ext_session_14_7;
+	/* A native external session must map the retention window at probe. */
+	bool ext_idle_power_required;
 	/* Register windows that firmware maps by index; validated against DT at probe. */
 	const struct dcp_expected_reg *expected_regs;
 	size_t num_expected_regs;

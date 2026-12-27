@@ -118,6 +118,7 @@ def main():
         ('boot', 't8122-dcpext-v27-admission', boot.t8122_dcpext_v27_admission, ((),), ()),
         ('boot', 't6031-dcpext-v27-admission', boot.t6031_dcpext_v27_admission, ((),), ()),
         ('boot', 'v27-recorded-traffic', boot.v27_recorded_traffic, ((),), ()),
+        ('boot', 'v27-external-profile', boot.v27_external, ((),), ()),
         ('boot', 'v27-tag-translation', boot.v27_tag_translation, ((),), ()),
         ('edid', 'dpavserv-start', edid.startup, ((),), ()),
         ('edid', 'service-rebind', edid.rebind, ((),), ()),
