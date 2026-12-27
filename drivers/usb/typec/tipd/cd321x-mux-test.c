@@ -12,6 +12,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/usb/role.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_mux.h>
 
@@ -111,6 +112,8 @@ struct cd321x_mux_test_phy {
 
 struct cd321x_mux_test {
 	struct cd321x cd;
+	unsigned int stops;
+	bool fail_status;
 	u64 latched;
 	u64 int_mask;
 	u32 status;
@@ -151,6 +154,10 @@ static int cd321x_mux_test_read(void *context, const void *reg, size_t reg_size,
 		memcpy(val, &t->int_mask, min(val_size, sizeof(t->int_mask)));
 		break;
 	case TEST_REG_STATUS:
+		if (t->fail_status) {
+			t->fail_status = false;
+			return -EIO;
+		}
 		memcpy(val, &t->status, min(val_size, sizeof(t->status)));
 		break;
 	case TEST_REG_POWER_STATUS:
@@ -285,6 +292,10 @@ static void cd321x_mux_test_stop(void *data)
 	struct cd321x *cd = data;
 
 	cd321x_stop_work(cd);
+	if (cd->tps.partner_altmode_dp)
+		typec_unregister_altmode(cd->tps.partner_altmode_dp);
+	if (cd->tps.role_sw)
+		usb_role_switch_unregister(cd->tps.role_sw);
 	if (!IS_ERR_OR_NULL(cd->tps.partner))
 		typec_unregister_partner(cd->tps.partner);
 	cd->tps.partner = NULL;
@@ -302,6 +313,7 @@ static struct cd321x_mux_test *cd321x_mux_test_setup(struct kunit *test, bool tr
 	struct typec_mux_desc mux_desc = {
 		.set = cd321x_mux_test_set,
 		.transient_timeouts = transient,
+		.dp_joins_usb = !transient && !j700,
 	};
 	struct typec_mux_desc display_desc = {
 		.set = cd321x_mux_test_set,
@@ -528,6 +540,72 @@ static void cd321x_mux_test_expect_usb(struct kunit *test, struct cd321x_mux_tes
 	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_STATE_USB);
 	KUNIT_EXPECT_EQ(test, t->cd.pm.mux_retry_ms, 0);
 	KUNIT_EXPECT_NOT_NULL(test, t->cd.tps.partner);
+}
+
+static int cd321x_mux_test_role(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct cd321x_mux_test *t = usb_role_switch_get_drvdata(sw);
+
+	if (role == USB_ROLE_NONE)
+		t->stops++;
+	return 0;
+}
+
+static void cd321x_mux_keep_host_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_port(test, false);
+	struct tps6598x *tps = &t->cd.tps;
+	struct usb_role_switch_desc desc = {
+		.set = cd321x_mux_test_role,
+		.driver_data = t,
+	};
+	struct usb_role_switch *sw;
+
+	sw = usb_role_switch_register(tps->dev, &desc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sw);
+	tps->role_sw = sw;
+	cd321x_mux_test_attach(t);
+	cd321x_mux_test_settle(test, t);
+	cd321x_mux_test_expect_usb(test, t);
+	KUNIT_ASSERT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_HOST);
+
+	/* One failed snapshot, followed by an unchanged cable. */
+	t->fail_status = true;
+	scoped_guard(mutex, &tps->lock)
+		cd321x_revalidate(tps);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_FALSE(test, t->fail_status);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* Pin D joins the live host. The display mux refuses it. */
+	t->phy.held_ret = -EIO;
+	t->phy.held = true;
+	t->data_status |= TPS_DATA_STATUS_DP_CONNECTION |
+			  FIELD_PREP(TPS_DATA_STATUS_DP_PIN_ASSIGNMENT_MASK, 1);
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_GT(test, t->phy.refused, 0U);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_HOST);
+	t->data_status |= CD321X_DATA_STATUS_HPD_LEVEL;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	t->phy.held = false;
+	t->data_status &= ~CD321X_DATA_STATUS_HPD_LEVEL;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_DP_STATE_D);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+
+	/* A genuine removal must still stop the host. */
+	t->status = 0;
+	t->data_status = 0;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_GT(test, t->stops, 0U);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_NONE);
 }
 
 /*
@@ -1300,6 +1378,7 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_boot_ceiling_test),
 	KUNIT_CASE(cd321x_mux_boot_nontransient_test),
 	KUNIT_CASE(cd321x_mux_boot_defer_test),
+	KUNIT_CASE(cd321x_mux_keep_host_test),
 	KUNIT_CASE(cd321x_mux_held_past_budget_test),
 	KUNIT_CASE(cd321x_mux_held_backs_off_test),
 	KUNIT_CASE(cd321x_mux_held_event_takes_over_test),
