@@ -7656,8 +7656,31 @@ struct QueueInner {
 // SAFETY: pointers refer to pinned GEM shmem vmaps owned by `Queue` for its lifetime.
 unsafe impl Send for QueueInner {}
 
+/// Drop a parked `Behind` mesh ticket unless its `end_cons` still matches the command at the
+/// head of its lane's backlog.
+pub(crate) fn prune_mesh_ticket_slot(
+    slot: &mut Option<(u32, Ticket)>,
+    head_end_cons: Option<u32>,
+) {
+    let keep = slot
+        .as_ref()
+        .is_some_and(|(end, _)| head_end_cons == Some(*end));
+    if !keep {
+        *slot = None;
+    }
+}
+
 impl QueueInner {
     fn kept_any(&self) -> bool { self.backlog.iter().any(|b| !b.is_empty()) }
+    fn prune_mesh_tickets(&mut self) {
+        for lane in 0..LANES {
+            let head_end = self.backlog[lane]
+                .first()
+                .and_then(|d| d.cmds.get(d.next))
+                .map(|c| c.end_cons);
+            prune_mesh_ticket_slot(&mut self.mesh_ticket[lane], head_end);
+        }
+    }
     fn newest_seq(&self, lane: usize) -> Option<u64> {
         let held = self.backlog.get(lane).is_some_and(|b| !b.is_empty());
         held.then(|| self.lane_seq.get(lane).map_or(0, |s| s.saturating_sub(1)))
@@ -12235,6 +12258,7 @@ impl Queue {
         let first = slot.write(backlog.pop_front().ok_or(EINVAL)?);
         if first.failed {
             g.part_ended(&first);
+            g.prune_mesh_tickets();
             return Ok(Err((Next::Done, Some((first, ECANCELED)))));
         }
         if !first.replay.is_empty() {
@@ -12244,6 +12268,7 @@ impl Queue {
             } else if stalled { Some(ENODATA) } else { None };
             if let Some(e) = error {
                 g.part_ended(&first);
+                g.prune_mesh_tickets();
                 return Ok(Err((Next::Done, Some((first, e)))));
             }
         }
@@ -13374,7 +13399,7 @@ impl Queue {
                         if shim::fence_error(p.raw()) < 0 { return Err(ECANCELED); }
                     }
                 }
-                let fence = 'retry: loop {
+                let (fence, admitted_ticket) = 'retry: loop {
                     let prep_rgen = self.fw.reset_generation();
                     let prep_sleep_epoch = self.fw.sleep_epoch();
                     if !self.fw.is_healthy() { return Err(EIO); }
@@ -13957,7 +13982,7 @@ impl Queue {
                             prio: self.policy.prio,
                         };
                         let claim = if is_compute {
-                            let pipe = shim::fence_context_seqno(self.failed.raw()).0;
+                            let pipe = self.stamp_slot.fence_context();
                             match self.fw.classic_begin_compute(
                                 self.vm.id, pipe, turn, classic_rt,
                                 self.classic_compute.as_ref().map_or(0, |c| c.owner.ewma_us()),
@@ -14004,6 +14029,7 @@ impl Queue {
                             }
                         }
                     } else { None };
+                    let mut admitted_ticket: Option<Ticket> = None;
                     let exclusive = cmd.traces_rays() || (!is_compute && cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0);
                     if (exclusive || is_compute) && self.spec.sched_tier
@@ -14015,16 +14041,23 @@ impl Queue {
                             self.vm.id, exclusive, &mut ticket, wait_ms, ring_prod.is_some(),
                             || db.flush(),
                         );
-                        if let Some(slot) = g.mesh_ticket.get_mut(lane) {
-                            *slot = ticket.map(|t| (cmd.end_cons, t));
-                        }
                         match admitted {
                             Ok(MeshAdmission::Behind(f)) => {
+                                if let Some(slot) = g.mesh_ticket.get_mut(lane) {
+                                    *slot = ticket.map(|t| (cmd.end_cons, t));
+                                }
                                 blocked = Some((ci, tmp_cons, f, KeepReason::Room));
                                 continue 'cmds;
                             }
-                            Ok(MeshAdmission::Admitted) => {}
+                            Ok(MeshAdmission::Admitted) => {
+                                admitted_ticket = ticket;
+                            }
                             Err(e) => {
+                                /* Keep a retryable worker's place in line; `prune_mesh_tickets`
+                                 * drops it if this command is not requeued at the backlog head. */
+                                if let Some(slot) = g.mesh_ticket.get_mut(lane) {
+                                    *slot = ticket.map(|t| (cmd.end_cons, t));
+                                }
                                 if e == ENOMEM && head.is_some() { stamp_nowait_oom = true; }
                                 return Err(e);
                             }
@@ -14098,13 +14131,10 @@ impl Queue {
                             comp_slot.abort_all(EIO);
                         } else { rend_slot.abort_all(EIO); }
                     }
-                    break 'retry fence;
+                    break 'retry (fence, admitted_ticket);
                 };
-                let lane = self.lane(cmd);
-                if let Some(slot) = g.mesh_ticket.get_mut(lane) {
-                    if slot.as_ref().is_some_and(|(end, _)| *end == cmd.end_cons) {
-                        if let Some((_, ticket)) = slot.take() { ticket.commit(&fence); }
-                    }
+                if let Some(ticket) = admitted_ticket {
+                    ticket.commit(&fence);
                 }
                 last_fence = Some(fence);
                 clpc_submitted = clpc_submitted.saturating_add(1);
@@ -14194,11 +14224,11 @@ impl Queue {
             g.cmds_scratch = cmds_buf;
         }
         if let Err(e) = res.as_ref() {
-            if ![EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
-                g.mesh_ticket = [None, None];
-            } else if let Some(h) = head.take() {
-                Self::requeue_boxed(&mut g, h);
-                requeued = Some(Next::Retry);
+            if [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
+                if let Some(h) = head.take() {
+                    Self::requeue_boxed(&mut g, h);
+                    requeued = Some(Next::Retry);
+                }
             }
         }
         let last_was_compute = g.last_was_compute;
@@ -14209,11 +14239,16 @@ impl Queue {
                 });
                 if unclaim_sibling { self.unclaim_render_sibling_if_unclaimed(); }
             };
-            if let Some(next) = requeued { finish(g, &mut db); return Ok(next); }
+            if let Some(next) = requeued {
+                g.prune_mesh_tickets();
+                finish(g, &mut db);
+                return Ok(next);
+            }
             if let Some(mut h) = head.take() {
                 if matches!(res, Err(ENOMEM)) && stamp_nowait_oom && h.nowait_retries < 4 {
                     h.nowait_retries += 1;
                     Self::requeue_boxed(&mut g, h);
+                    g.prune_mesh_tickets();
                     finish(g, &mut db);
                     if self.spec.is_classic() {
                         self.fw.classic_forget_waiter(self.id);
@@ -14221,6 +14256,7 @@ impl Queue {
                     return Ok(Next::Later);
                 }
                 g.part_ended(&h);
+                g.prune_mesh_tickets();
                 finish(g, &mut db);
                 if self.spec.is_classic() && res.is_err() {
                     self.fw.classic_forget_waiter(self.id);
@@ -14234,6 +14270,7 @@ impl Queue {
                 self.capture_pending(&mut g, &mut sc.pending_fences);
             }
         }
+        g.prune_mesh_tickets();
         unlock_then_ring(g, &mut db);
         if unclaim_sibling { self.unclaim_render_sibling_if_unclaimed(); }
         if let Some(kept) = kept {
@@ -14884,6 +14921,7 @@ impl Queue {
         if lane == LANE_RENDER && self.render_pairs > 1 {
             order_render_replays(&mut g.backlog[lane]);
         }
+        g.prune_mesh_tickets();
         drop(g);
         if had_recov_cancelled {
             self.fw.note_recovery_drain(
@@ -14901,10 +14939,12 @@ impl Queue {
                 let mut g = self.inner.lock();
                 let next = g.backlog[0].pop_front().or_else(|| g.backlog[1].pop_front());
                 let Some(d) = next else {
+                    g.mesh_ticket = [None, None];
                     drop(g);
                     if self.spec.is_classic() { self.fw.classic_forget_waiter(self.id); }
                     return;
                 };
+                g.prune_mesh_tickets();
                 (
                     d, self.compute_pending_of(&g), self.render_pending_of(&g),
                     g.foreign_ts_writers.snapshot_pending(),
