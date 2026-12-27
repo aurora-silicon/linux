@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/platform_device.h>
+#include <linux/unaligned.h>
 
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_client.h>
@@ -9,6 +11,8 @@
 #include <drm/drm_modeset_lock.h>
 
 #include "connector.h"
+#include "dcp.h"
+#include "dcp-peer-v26_6.h"
 
 struct hotplug_fixture {
 	struct drm_device *drm;
@@ -479,6 +483,104 @@ static void hotplug_timeout_panel_recovers_after_restart(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fixture->notifications, 2U);
 }
 
+/* The J773s: HDMI on dcpext0, and dcpext1 and dcpext2 for the Type-C ports. */
+struct hotplug_peer_pipes {
+	struct apple_dcp dcp[3];
+	struct apple_crtc crtc[3];
+};
+
+static void hotplug_peer_pipes_unlist(void *data)
+{
+	struct hotplug_peer_pipes *pipes = data;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pipes->crtc); i++)
+		list_del(&pipes->crtc[i].base.head);
+}
+
+static struct hotplug_peer_pipes *hotplug_peer_pipes_init(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct hotplug_peer_pipes *pipes;
+	unsigned int i;
+
+	pipes = kunit_kzalloc(test, sizeof(*pipes), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pipes);
+	for (i = 0; i < ARRAY_SIZE(pipes->dcp); i++) {
+		struct apple_dcp *dcp = &pipes->dcp[i];
+		struct platform_device *pdev;
+
+		pdev = kunit_platform_device_alloc(test, "dcp-peer", PLATFORM_DEVID_AUTO);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+		KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+		platform_set_drvdata(pdev, dcp);
+		dcp->dev = &pdev->dev;
+		dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+		dcp->hw.external_processor = true;
+		dcp->active = true;
+		dcp->peer_endpoint = i + 1;
+		dcp->crtc = &pipes->crtc[i];
+		pipes->crtc[i].dcp = pdev;
+		pipes->crtc[i].base.dev = fixture->drm;
+		list_add_tail(&pipes->crtc[i].base.head,
+			      &fixture->drm->mode_config.crtc_list);
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, hotplug_peer_pipes_unlist,
+							pipes), 0);
+	return pipes;
+}
+
+/* The firmware asks for the pipes of a 7680x2160 display; the peer's endpoint. */
+static u32 hotplug_peer_hints(struct kunit *test, struct apple_dcp *dcp)
+{
+	struct dcp_display_hints *hints, *reply;
+
+	hints = kunit_kzalloc(test, sizeof(*hints), GFP_KERNEL);
+	reply = kunit_kzalloc(test, sizeof(*reply), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hints);
+	KUNIT_ASSERT_NOT_NULL(test, reply);
+	hints->hints[0] = 1;
+	put_unaligned_le32(7680, hints->hints + 0x38);
+	put_unaligned_le32(2160, hints->hints + 0x3c);
+	KUNIT_ASSERT_EQ(test, dcp_peer_hints_26_6(dcp, &dcp->dptxport[0], hints,
+						  sizeof(*hints), reply, sizeof(*reply)), 0);
+	if (!reply->extra_pipes)
+		return 0;
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(reply->primary_id), dcp->peer_endpoint);
+	return le32_to_cpu(reply->peer_id);
+}
+
+/* With every other pipe idle a wide display takes the lowest one as its peer. */
+static void hotplug_peer_lowest_idle(struct kunit *test)
+{
+	struct hotplug_peer_pipes *pipes = hotplug_peer_pipes_init(test);
+
+	KUNIT_EXPECT_EQ(test, hotplug_peer_hints(test, &pipes->dcp[0]), 2U);
+	KUNIT_EXPECT_PTR_EQ(test, pipes->dcp[0].peer_reserved, &pipes->dcp[1]);
+	KUNIT_EXPECT_PTR_EQ(test, pipes->dcp[1].peer_owner, &pipes->dcp[0]);
+	KUNIT_EXPECT_NULL(test, pipes->dcp[2].peer_owner);
+}
+
+/*
+ * A pipe that a Type-C display waiting for the DRM device to register is about
+ * to take is no peer: the wide display on HDMI takes the next idle one.
+ */
+static void hotplug_peer_skips_awaited(struct kunit *test)
+{
+	struct hotplug_peer_pipes *pipes = hotplug_peer_pipes_init(test);
+
+	WRITE_ONCE(pipes->dcp[1].typec_awaited, true);
+	KUNIT_EXPECT_EQ(test, hotplug_peer_hints(test, &pipes->dcp[0]), 3U);
+	KUNIT_EXPECT_PTR_EQ(test, pipes->dcp[0].peer_reserved, &pipes->dcp[2]);
+	KUNIT_EXPECT_PTR_EQ(test, pipes->dcp[2].peer_owner, &pipes->dcp[0]);
+	KUNIT_EXPECT_NULL(test, pipes->dcp[1].peer_owner);
+
+	/* The reservation stays when the display has taken its pipe. */
+	WRITE_ONCE(pipes->dcp[1].typec_awaited, false);
+	KUNIT_EXPECT_EQ(test, hotplug_peer_hints(test, &pipes->dcp[0]), 3U);
+	KUNIT_EXPECT_PTR_EQ(test, pipes->dcp[0].peer_reserved, &pipes->dcp[2]);
+}
+
 static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_route_failure_notify),
 	KUNIT_CASE(hotplug_coalesced_ready),
@@ -498,6 +600,8 @@ static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_forced_digital),
 	KUNIT_CASE(hotplug_forced_off),
 	KUNIT_CASE(hotplug_without_hpd),
+	KUNIT_CASE(hotplug_peer_lowest_idle),
+	KUNIT_CASE(hotplug_peer_skips_awaited),
 	{ }
 };
 

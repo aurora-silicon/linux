@@ -9,6 +9,8 @@
 #include <linux/usb/typec_dp.h>
 #include <linux/workqueue.h>
 
+#include <kunit/static_stub.h>
+
 #include <drm/drm_file.h>
 
 #include "dcp.h"
@@ -124,11 +126,12 @@ bool dcp_typec_keep_order(void)
  * join the device (an adopted T8132 dcpext, the manual T6030 external
  * session) has nothing to wait for and is routed at once.
  */
-static bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *port)
+bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *port)
 {
 	struct apple_dcp_typec_route *route;
 	struct drm_device *drm;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_awaits_drm, port);
 	list_for_each_entry(route, &port->routes, port_link) {
 		if (!apple_dcp_joins_drm(route->dcp->dev->of_node))
 			continue;
@@ -356,6 +359,47 @@ dcp_typec_free_route(struct apple_dcp_typec_port *port)
 	policy.recall = true;
 	route = dcp_fabric_real_route(dcp_fabric_free_route(&port->core, &policy));
 	return route && dcp_peer_recall_v27(route->dcp) ? route : NULL;
+}
+
+/*
+ * Mark the pipeline each display that waits for the DRM device to register
+ * (dcp_typec_awaits_drm()) takes once it has.  Such a pipeline has no route
+ * and nothing connected yet, so it reads as idle, but it is spoken for.  An
+ * HDMI display wider than one pipe that came up in the meantime would reserve
+ * it as its peer, lose the reservation again when the waiting display was
+ * routed (dcp_typec_route_activate()), and stay at one pipe's width with
+ * another processor idle: the J773s with a 7680x2160 display on HDMI and a
+ * display on a Type-C port, both connected at boot.
+ *
+ * Only a pipeline that is free now is marked: nothing is recalled for a
+ * display that is not routed yet (compare dcp_typec_free_route()).
+ */
+void dcp_typec_note_awaited(void)
+{
+	struct dcp_fabric_policy policy = {
+		.dual_stream = dcp_typec_ordered_dual_stream(),
+		.hybrid_first = dcp_typec_hybrid_first(),
+	};
+	struct apple_dcp_typec_port *port;
+	struct apple_dcp_typec_route *route;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+
+	list_for_each_entry(port, &dcp_typec_ports, link)
+		list_for_each_entry(route, &port->routes, port_link)
+			WRITE_ONCE(route->dcp->typec_awaited, false);
+
+	list_for_each_entry(port, &dcp_typec_ports, link) {
+		if (port->owner || !port->dp_wanted || !port->dp_hpd ||
+		    port->typec_yielded || !dcp_typec_awaits_drm(port) ||
+		    dcp_typec_port_handback(port))
+			continue;
+		policy.follow = dcp_typec_port_follows(port);
+		dcp_fabric_snapshot_port(port, false);
+		route = dcp_fabric_real_route(dcp_fabric_free_route(&port->core, &policy));
+		if (route)
+			WRITE_ONCE(route->dcp->typec_awaited, true);
+	}
 }
 
 /*
@@ -640,6 +684,8 @@ void dcp_typec_reorder(void)
 		dcp_typec_rebalance_locked(NULL, 0);
 	else
 		dcp_typec_route_waiting();
+	/* Nothing waits for the DRM device any more. */
+	dcp_typec_note_awaited();
 }
 
 static int dcp_typec_port_busy(struct apple_dcp_typec_port *port,
@@ -1135,6 +1181,8 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 
 		/* a Thunderbolt/USB4 DP tunnel is torn down by its own path */
 		if (dcp_typec_port_tunneled(port)) {
+			/* It waits for no pipeline any more. */
+			dcp_typec_note_awaited();
 			port->applied_valid = true;
 			return 0;
 		}
@@ -1158,6 +1206,8 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		}
 
 		port->safe_pending = false;
+		/* Gone before the DRM device registered: its pipeline is free again. */
+		dcp_typec_note_awaited();
 		/* Data-only USB4 changes do not invalidate other display routes. */
 		port->applied_valid = true;
 		return 0;
@@ -1194,6 +1244,8 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	 * for a free pipeline, and dcp_typec_reorder() routes it then.
 	 */
 	if (!port->owner && dcp_typec_awaits_drm(port)) {
+		/* Its pipeline is spoken for meanwhile, or no longer is. */
+		dcp_typec_note_awaited();
 		if (!hpd) {
 			port->applied_valid = true;
 			return 0;
