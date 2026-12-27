@@ -164,6 +164,7 @@ static void t6040_keep_running_cpu_awake(struct t6040_usb2_phy *t, bool noirq) {
 GLUE_MOCKS = r'''
 struct dwc3 {
     struct platform_device *xhci;
+    u32 current_dr_role;
     bool dis_u2_susphy_quirk, dis_u3_susphy_quirk;
 };
 struct work_struct { int unused; };
@@ -182,7 +183,8 @@ struct dwc3_apple {
     bool sleep_in_place, sleep_restart, sleep_t6050, sleep_t6050_post_resume, sleep_reinit;
     bool sleep_stopped, sleep_wakeup, sleep_xhci_wakeup, sleep_role_pending, ss_retry, ss_diag_only;
     bool dt_dis_u2_susphy, dt_dis_u3_susphy;
-    u32 sleep_guid;
+    u32 sleep_guid, hub_port;
+    struct work_struct hub_check;
     int sleep_phase, sleep_stop_ret;
     bool sleep_syscore;
     bool sleep_tunnel, sleep_tunnel_taken, sleep_tunnel_pending;
@@ -209,6 +211,8 @@ static struct usb_hcd primary, shared;
 #define platform_get_drvdata(p) dev_get_drvdata(&(p)->dev)
 static void device_lock(struct device *d) { assert(!d->locked); d->locked = true; }
 static void device_unlock(struct device *d) { assert(d->locked); d->locked = false; }
+#define to_delayed_work(w) (w)
+#define usb_hub_find_child(h,p) ((h)->children[p])
 #define usb_lock_device(u) device_lock(&(u)->dev)
 #define usb_unlock_device(u) device_unlock(&(u)->dev)
 #define usb_hub_for_each_child(root, port, child) \
@@ -677,7 +681,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..33");
+    puts("TAP version 13\n1..34");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1454,6 +1458,27 @@ int main(void)
         }
     }
     result(33, "native T6050 retention requires the latest marker and completed host resume");
+    /* A missing fixed USB2 hub says nothing about disks on the other root. */
+    for (int present = 0; present < 2; present++) {
+        for (int opened = 0; opened <= 2; opened++) {
+            plug_hub(false);
+            A.fixed_hub = A.core_active = true;
+            A.hub_port = 1;
+            A.sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+            block_disk.openers = opened;
+            if (!present) {
+                usb2_root.children[1] = NULL;
+                usb2_root.dev.child = NULL;
+            }
+            dwc3_apple_hub_check(&A.hub_check);
+            if (lost != (!present && !opened) || A.dwc.xhci != &xhci ||
+                A.lock || usb2_root.dev.locked || xhci.dev.locked) {
+                printf("# USB2 hub %d SS openers %d stops %u\n", present, opened, lost);
+                failed = true;
+            }
+        }
+    }
+    result(34, "fixed USB2 hub recovery leaves an open SuperSpeed disk alone");
     return any_failed;
 }
 '''
@@ -1526,6 +1551,8 @@ def main():
         "dwc3_apple_sleep_prepare_work", "dwc3_apple_pm_prepare", "dwc3_apple_suspend",
     ])
     program += functions(glue, ["dwc3_apple_ss_check"])
+    program += "#undef dwc3_apple_init\n#define dwc3_apple_init(a,s) dwc3_apple_start_after_sleep(a,s)\n"
+    program += functions(glue, ["dwc3_apple_hub_present", "dwc3_apple_hub_check"])
     program += DISPLAY_MOCKS
     program += functions(fabric, ["dcp_typec_route_phy_on", "dcp_typec_route_phy_off",
                                   "dcp_typec_phy_release"],
@@ -1586,6 +1613,8 @@ def main():
                                 "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
                                 "not ok 1 "),
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
+        "restart-fixed-hub": ("if (dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL)) {",
+                              "if (false) {", "not ok 34 "),
         "replug-open-disk": ("if (!diag_only && dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))",
                              "if (false)", "not ok 29 "),
         "forget-reset-owner": ("ret = apple_t6040_atcphy_sleep_recover(",
