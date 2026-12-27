@@ -304,6 +304,20 @@ static inline void drm_gem_shmem_sync_wc_page(struct drm_gem_shmem_object *shmem
 }
 #endif
 
+static void drm_gem_shmem_clear_bounded_reclaim_locked(struct drm_gem_shmem_object *shmem)
+{
+	struct drm_gem_object *obj = &shmem->base;
+
+	dma_resv_assert_held(obj->resv);
+
+	if (!shmem->pages_bounded_reclaim || !obj->filp)
+		return;
+
+	shmem->pages_bounded_reclaim = false;
+	mapping_set_gfp_mask(obj->filp->f_mapping,
+			     mapping_gfp_mask(obj->filp->f_mapping) | __GFP_IO | __GFP_FS);
+}
+
 static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 {
 	struct drm_gem_object *obj = &shmem->base;
@@ -320,6 +334,13 @@ static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 			    PTR_ERR(pages));
 		return PTR_ERR(pages);
 	}
+
+	/*
+	 * Bounded reclaim applies to initial population only. Once the backing
+	 * has been populated, restore __GFP_IO | __GFP_FS so post-eviction
+	 * restores under memory pressure can reclaim and swap normally.
+	 */
+	drm_gem_shmem_clear_bounded_reclaim_locked(shmem);
 
 	/*
 	 * TODO: Allocating WC pages which are correctly flushed is only
@@ -767,6 +788,7 @@ EXPORT_SYMBOL_GPL(drm_gem_shmem_idle_pages_releasable_locked);
 int drm_gem_shmem_release_idle_pages_locked(struct drm_gem_shmem_object *shmem)
 {
 	struct drm_gem_object *obj = &shmem->base;
+	bool released_cpu = false;
 
 	dma_resv_assert_held(obj->resv);
 
@@ -782,11 +804,15 @@ int drm_gem_shmem_release_idle_pages_locked(struct drm_gem_shmem_object *shmem)
 	/* Zap revocable PFNs under resv so no fault can reinsert them. */
 	if (shmem->reclaimable_cpu_mappings && refcount_read(&shmem->cpu_vma_count)) {
 		drm_vma_node_unmap(&obj->vma_node, obj->dev->anon_inode->i_mapping);
+		released_cpu = shmem->cpu_pages;
 		drm_gem_shmem_put_cpu_pages_locked(shmem);
 	}
 
-	if (!shmem->sgt)
+	if (!shmem->sgt) {
+		if (released_cpu)
+			drm_gem_shmem_clear_bounded_reclaim_locked(shmem);
 		return 0;
+	}
 
 	dma_unmap_sgtable(obj->dev->dev, shmem->sgt, DMA_BIDIRECTIONAL, 0);
 	sg_free_table(shmem->sgt);
@@ -795,6 +821,7 @@ int drm_gem_shmem_release_idle_pages_locked(struct drm_gem_shmem_object *shmem)
 
 	shmem->pages_mark_dirty_on_put = true;
 	drm_gem_shmem_put_pages_locked(shmem);
+	drm_gem_shmem_clear_bounded_reclaim_locked(shmem);
 
 	return 0;
 }
