@@ -5248,7 +5248,7 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 				dcp->missing_edid_retries = 0;
 				/* The next sink may reuse the same AV service. */
 				scoped_guard(mutex, &dcp->dcpavserv.lock)
-					dcpavserv_edid_retry_reset(dcp);
+					dcpavserv_edid_unplug(dcp);
 			}
 			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
 			/* Presents begun before this are the going display's. */
