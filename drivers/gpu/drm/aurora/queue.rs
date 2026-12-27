@@ -5898,6 +5898,7 @@ impl SksmRenderGraph {
         match quarantine_exit(stopped, || g.items_consumed()) {
             QuarantineExit::Free => {
                 fw.clear_idle_fl_slot(slot_id);
+                fw.clear_j813_last_fragment_qid(g.fs_qid);
                 fw.finish_slot(g.fs_qid);
                 g.unbind_pinned_vm();
                 drop(g);
@@ -5911,6 +5912,7 @@ impl SksmRenderGraph {
                     fw.quarantine_sksm_render_graph(slot_id, g);
                     return;
                 }
+                fw.clear_j813_last_fragment_qid(g.fs_qid);
                 fw.finish_slot(g.fs_qid);
                 g.reset_for_pool(fw);
                 g.unbind_pinned_vm();
@@ -10601,7 +10603,7 @@ impl Queue {
                 may_defer_doorbell(true, rend_busy, cmds.get(ci + 1), false),
             );
             if let Some(mut last) = last_fragment.take() {
-                *last = (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1));
+                *last = crate::fw::j813_fragment_token(sr.fs_qid, kick_ts);
             }
         } else {
             shim::dsb_sy();
@@ -15356,6 +15358,7 @@ impl Queue {
     ) -> bool {
         let drained = Self::wait_graph_drained(fw, || sr.is_drained());
         sr.unpublish_tvb();
+        fw.clear_j813_last_fragment_qid(sr.fs_qid);
         vm.release_sksm_wns_of(slot);
         sr.stamp_base = slot.current_stamp();
         let slot_id = sr.slot_id;
