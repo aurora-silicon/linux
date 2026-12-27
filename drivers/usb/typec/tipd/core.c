@@ -1891,10 +1891,10 @@ static void cd321x_update_work(struct work_struct *work)
 	}
 	ret = cd321x_typec_update_mode(tps, &st, &display_busy, &held);
 	/*
-	 * A provider failed the change with the role kept: stop the role and set the mode
-	 * again, as for any other mode change.
+	 * A peripheral may retry with its role stopped. Never do this
+	 * to a host: a disk may already be in use on either bus.
 	 */
-	if (ret && dp_joins && !display_busy && !held) {
+	if (ret && dp_joins && old_role != USB_ROLE_HOST && !display_busy && !held) {
 		ret = usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
 		if (ret)
 			goto retry;
@@ -1946,6 +1946,21 @@ static void cd321x_update_work(struct work_struct *work)
 	return;
 
 retry:
+	/*
+	 * A display joining an active host can fail while USB is still
+	 * usable. A later status update can try the mux again. Do not
+	 * let the generic recovery path cycle USB on this or a repeated
+	 * display update. A real cable or role change still takes priority.
+	 */
+	if (old_role == USB_ROLE_HOST && new_role == old_role && new_connected &&
+	    !was_disconnected && dp_connected && (dp_joins || !dp_mode_changed) &&
+	    !(st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
+				CD321X_DATA_STATUS_USB4_CONNECTION))) {
+		dev_warn_ratelimited(tps->dev,
+				     "display update failed (%d), keeping USB host active\n", ret);
+		cd321x_update_done(cd321x);
+		return;
+	}
 	/*
 	 * The Thunderbolt provider disabled the port for good after a failed
 	 * resume recovery (see apple_cio_tbt_switch_set()). Other errors,
