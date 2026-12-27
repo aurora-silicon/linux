@@ -6436,7 +6436,8 @@ static bool usb_dev_is_mass_storage(const struct usb_device *udev)
 }
 
 /* Caller holds usb_lock_device(udev); recurses strictly parent-to-child. */
-static bool usb_dev_has_mass_storage_locked(struct usb_device *udev)
+static bool usb_dev_has_mass_storage_locked(struct usb_device *udev,
+					    bool trylock)
 {
 	struct usb_device *child;
 	int port1;
@@ -6449,8 +6450,13 @@ static bool usb_dev_has_mass_storage_locked(struct usb_device *udev)
 	usb_hub_for_each_child(udev, port1, child) {
 		bool found;
 
-		usb_lock_device(child);
-		found = usb_dev_has_mass_storage_locked(child);
+		if (trylock) {
+			if (!usb_trylock_device(child))
+				return true;
+		} else {
+			usb_lock_device(child);
+		}
+		found = usb_dev_has_mass_storage_locked(child, trylock);
 		usb_unlock_device(child);
 		if (found)
 			return true;
@@ -6464,7 +6470,22 @@ static bool usb_dev_has_mass_storage(struct usb_device *udev)
 	bool found;
 
 	usb_lock_device(udev);
-	found = usb_dev_has_mass_storage_locked(udev);
+	found = usb_dev_has_mass_storage_locked(udev, false);
+	usb_unlock_device(udev);
+	return found;
+}
+
+/*
+ * Check the peer SuperSpeed hub without nesting its lock under the USB2
+ * parent hub lock; treat a busy lock conservatively as unsafe to power-cycle.
+ */
+static bool usb_dev_has_mass_storage_trylock(struct usb_device *udev)
+{
+	bool found;
+
+	if (!usb_trylock_device(udev))
+		return true;
+	found = usb_dev_has_mass_storage_locked(udev, true);
 	usb_unlock_device(udev);
 	return found;
 }
@@ -6501,9 +6522,10 @@ static bool hub_port_reconnect_ss(struct usb_hub *hub, int port1)
 	}
 	if (!reconnect)
 		goto out;
-	if (delayed && usb_dev_has_mass_storage(hs)) {
+	if (delayed && (usb_dev_has_mass_storage(hs) ||
+			usb_dev_has_mass_storage_trylock(ss))) {
 		dev_info(&port->dev,
-			 "skipping delayed USB2 hub reconnect with mass storage attached\n");
+			 "skipping delayed USB2 hub reconnect (mass storage or busy peer)\n");
 		goto out;
 	}
 
