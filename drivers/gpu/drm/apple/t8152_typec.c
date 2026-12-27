@@ -73,11 +73,33 @@ static DEFINE_SPINLOCK(t8152_typec_lock);
 static struct t8152_typec_port t8152_typec_ports[T8152_TYPEC_PORTS];
 static LIST_HEAD(t8152_typec_displays);
 
+static void t8152_typec_notify_locked(void)
+{
+	struct t8152_typec *typec;
+
+	lockdep_assert_held(&t8152_typec_lock);
+	list_for_each_entry(typec, &t8152_typec_displays, node)
+		dcp_iboot_hpd_event(container_of(typec->disp, struct dcp_iboot, disp));
+}
+
+static void t8152_typec_commit(struct typec_mux_dev *mux, struct typec_mux_state *state)
+{
+	/*
+	 * Our set callback can run before the PHY releases USB3.
+	 * Recheck parked ports after every provider has reached SAFE,
+	 * even if HPD was already low.
+	 */
+	if (state->mode != TYPEC_STATE_SAFE)
+		return;
+
+	guard(spinlock)(&t8152_typec_lock);
+	t8152_typec_notify_locked();
+}
+
 static int t8152_typec_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
 	struct t8152_typec_port *port = typec_mux_get_drvdata(mux);
 	struct typec_displayport_data *dp = NULL;
-	struct t8152_typec *typec;
 	bool flipped = false;
 	u32 lanes = 4;
 
@@ -103,8 +125,7 @@ static int t8152_typec_set(struct typec_mux_dev *mux, struct typec_mux_state *st
 	}
 	port->flipped = flipped;
 	port->lanes = lanes;
-	list_for_each_entry(typec, &t8152_typec_displays, node)
-		dcp_iboot_hpd_event(container_of(typec->disp, struct dcp_iboot, disp));
+	t8152_typec_notify_locked();
 	return 0;
 }
 
@@ -159,6 +180,7 @@ static int t8152_typec_port_register(struct device *dev, struct device_node *np)
 		return 0;
 	desc.fwnode = of_fwnode_handle(np);
 	desc.set = t8152_typec_set;
+	desc.commit = t8152_typec_commit;
 	desc.drvdata = port;
 	desc.name = kasprintf(GFP_KERNEL, "dcp-usb-c%u", index);
 	if (!desc.name)
