@@ -20,6 +20,47 @@ pub(crate) struct FirmwareMap {
     iova: u64,
 }
 
+/// Validate a non-zero, 4 KiB-aligned IOVA that fits in the 32-bit shifted
+/// wire field and encode a cold-boot / shared-memory control message.
+fn encode_cold_boot_msg(ep: u8, ty: u64, iova: u64) -> Result<Message> {
+    let align_mask = (1u64 << proto::IOVA_SHIFT) - 1;
+    if iova == 0 || (iova & align_mask) != 0 {
+        return Err(EINVAL);
+    }
+    let iova_field = iova >> proto::IOVA_SHIFT;
+    if iova_field > u64::from(u32::MAX) {
+        return Err(EINVAL);
+    }
+    Ok(Message {
+        msg0: u64::from(ep) | (ty << proto::MSG_TYPE_SHIFT) | (iova_field << proto::MSG_DATA_SHIFT),
+        msg1: 0,
+    })
+}
+
+/// Validate and encode both cold-boot handoff messages before transmitting
+/// either. `shm_iova` is checked before `map_fw()` is invoked, and any fresh
+/// firmware mapping whose IOVA fails validation is unmapped immediately.
+fn prepare_cold_boot_handoff<M, U>(
+    shm_iova: Option<u64>,
+    map_fw: M,
+    unmap_fw: U,
+) -> Result<(u64, Message, Message)>
+where
+    M: FnOnce() -> Result<u64>,
+    U: FnOnce(u64),
+{
+    let shm = shm_iova.ok_or(EINVAL)?;
+    let shmem_msg = encode_cold_boot_msg(proto::EP_SHMEM, proto::MSG_SET_SHMEM, shm)?;
+    let fw_iova = map_fw()?;
+    match encode_cold_boot_msg(proto::EP_BOOT, proto::MSG_BOOT_IMG4, fw_iova) {
+        Ok(img4_msg) => Ok((fw_iova, img4_msg, shmem_msg)),
+        Err(e) => {
+            unmap_fw(fw_iova);
+            Err(e)
+        }
+    }
+}
+
 impl SepData {
     /// Bring the shared-memory table to the SEP using the profile's bootstrap.
     pub(crate) fn attach(&self, sep_node: &dt::DtNode) -> Result<()> {
@@ -58,9 +99,10 @@ impl SepData {
             );
             return Err(e);
         }
+        let mbox_guard = self.mbox.lock();
+        let mbox = mbox_guard.as_ref().ok_or(EINVAL)?;
         self.registered.store(true, Relaxed);
-
-        Self::ring(self.mbox.lock().as_ref().ok_or(EINVAL)?, msg)?;
+        Self::ring(mbox, msg)?;
 
         // no ack on 0xFE; success is the discovery burst on 0xFD
         Ok(())
@@ -72,7 +114,12 @@ impl SepData {
         // The SEP stays booted after rmmod and Linux cannot reset it, so a
         // reload's TZ0 would go unanswered. Record the boot first, as the warm
         // path does, so a reload stops at probe and says to reboot instead.
-        let iova = self.shmem.lock().as_ref().map_or(0, |buf| buf.dma_address());
+        let iova = {
+            let guard = self.shmem.lock();
+            let buf = guard.as_ref().ok_or(EINVAL)?;
+            buf.dma_address()
+        };
+        encode_cold_boot_msg(proto::EP_SHMEM, proto::MSG_SET_SHMEM, iova)?;
         if let Err(e) = dt::mark_registration_sent(sep_node, iova) {
             dev_err_ratelimited!(
                 self.dev,
@@ -137,6 +184,7 @@ impl SepData {
             return Err(ENODEV);
         }
 
+        let shm_iova = self.shmem.lock().as_ref().map(|buf| buf.dma_address());
         let (phys, size) = dt::reserved_region(&self.dev, self.profile.firmware_region)?;
 
         // Hold the mapping lock across the teardown re-check, the map and the
@@ -150,48 +198,51 @@ impl SepData {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
-        // SAFETY: `self.dev` is live; the reserved region is owned by the
-        // firmware handoff and the mapping is retained until `remove()`.
-        let iova = unsafe {
-            let mapped = bindings::dma_map_resource(
-                self.dev.as_raw(),
-                phys,
-                size,
-                bindings::dma_data_direction::DMA_TO_DEVICE,
-                0,
-            );
-            if bindings::dma_mapping_error(self.dev.as_raw(), mapped) != 0 {
-                return Err(ENOMEM);
-            }
-            mapped
-        };
+        let (iova, img4_msg, shmem_msg) = prepare_cold_boot_handoff(
+            shm_iova,
+            || {
+                // SAFETY: `self.dev` is live; the reserved region is owned by
+                // the firmware handoff and the mapping is retained until
+                // `remove()` (or unmapped immediately if IOVA validation fails).
+                let mapped = unsafe {
+                    bindings::dma_map_resource(
+                        self.dev.as_raw(),
+                        phys,
+                        size,
+                        bindings::dma_data_direction::DMA_TO_DEVICE,
+                        0,
+                    )
+                };
+                // SAFETY: `self.dev` is live and `mapped` came from
+                // `dma_map_resource` above.
+                if unsafe { bindings::dma_mapping_error(self.dev.as_raw(), mapped) } != 0 {
+                    return Err(ENOMEM);
+                }
+                Ok(mapped)
+            },
+            |mapped| {
+                // SAFETY: `mapped` was returned by `dma_map_resource` above
+                // with `self.dev` and `size`, and has not been published.
+                unsafe {
+                    bindings::dma_unmap_resource(
+                        self.dev.as_raw(),
+                        mapped,
+                        size,
+                        bindings::dma_data_direction::DMA_TO_DEVICE,
+                        0,
+                    );
+                }
+            },
+        )?;
         *fw_map = Some(FirmwareMap { size, iova });
         drop(fw_map);
 
-        let msg = Message {
-            msg0: u64::from(proto::EP_BOOT)
-                | (proto::MSG_BOOT_IMG4 << proto::MSG_TYPE_SHIFT)
-                | ((iova >> proto::IOVA_SHIFT) << proto::MSG_DATA_SHIFT),
-            msg1: 0,
-        };
-        self.send(msg)?;
-
-        let shm = {
-            let guard = self.shmem.lock();
-            let buf = guard.as_ref().ok_or(EINVAL)?;
-            buf.dma_address()
-        };
-        let msg = Message {
-            msg0: u64::from(proto::EP_SHMEM)
-                | (proto::MSG_SET_SHMEM << proto::MSG_TYPE_SHIFT)
-                | ((shm >> proto::IOVA_SHIFT) << proto::MSG_DATA_SHIFT),
-            msg1: 0,
-        };
+        self.send(img4_msg)?;
         // The peer may know the address even if this send fails ambiguously, so
         // the buffer stays retained: `remove()` must never free shared memory
         // the SEP was handed.
         self.registered.store(true, Relaxed);
-        self.send(msg)?;
+        self.send(shmem_msg)?;
         Ok(())
     }
 
@@ -211,5 +262,117 @@ impl SepData {
                 );
             }
         }
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_boot_attach)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_cold_boot_msg_rejects_invalid_iovas_and_preserves_wire_format() -> Result {
+        // Zero, misaligned, and > 44-bit IOVAs must fail closed with EINVAL.
+        assert_eq!(
+            encode_cold_boot_msg(proto::EP_BOOT, proto::MSG_BOOT_IMG4, 0).err(),
+            Some(EINVAL)
+        );
+        assert_eq!(
+            encode_cold_boot_msg(proto::EP_SHMEM, proto::MSG_SET_SHMEM, 0x1001).err(),
+            Some(EINVAL)
+        );
+        assert_eq!(
+            encode_cold_boot_msg(proto::EP_BOOT, proto::MSG_BOOT_IMG4, 0x0fff).err(),
+            Some(EINVAL)
+        );
+        let overflow = (u64::from(u32::MAX) + 1) << proto::IOVA_SHIFT;
+        assert_eq!(
+            encode_cold_boot_msg(proto::EP_BOOT, proto::MSG_BOOT_IMG4, overflow).err(),
+            Some(EINVAL)
+        );
+        assert_eq!(
+            encode_cold_boot_msg(proto::EP_SHMEM, proto::MSG_SET_SHMEM, overflow).err(),
+            Some(EINVAL)
+        );
+
+        // Exact maximum 32-bit shifted IOVA and a typical aligned IOVA encode cleanly.
+        let max_iova = u64::from(u32::MAX) << proto::IOVA_SHIFT;
+        let max_msg = encode_cold_boot_msg(proto::EP_BOOT, proto::MSG_BOOT_IMG4, max_iova)?;
+        assert_eq!(
+            max_msg.msg0,
+            u64::from(proto::EP_BOOT)
+                | (proto::MSG_BOOT_IMG4 << proto::MSG_TYPE_SHIFT)
+                | (u64::from(u32::MAX) << proto::MSG_DATA_SHIFT)
+        );
+        assert_eq!(max_msg.msg1, 0);
+
+        let shm_msg = encode_cold_boot_msg(proto::EP_SHMEM, proto::MSG_SET_SHMEM, 0xdead_b000)?;
+        assert_eq!(
+            shm_msg.msg0,
+            u64::from(proto::EP_SHMEM)
+                | (proto::MSG_SET_SHMEM << proto::MSG_TYPE_SHIFT)
+                | ((0xdead_b000u64 >> proto::IOVA_SHIFT) << proto::MSG_DATA_SHIFT)
+        );
+        assert_eq!(shm_msg.msg1, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_cold_boot_handoff_validates_shmem_before_map_and_unmaps_bad_fw() -> Result {
+        // Missing or invalid shmem aborts before mapping firmware or emitting IMG4.
+        let mut mapped = false;
+        let mut unmapped = false;
+        let res = prepare_cold_boot_handoff(
+            None,
+            || {
+                mapped = true;
+                Ok(0x8000_0000)
+            },
+            |_| {
+                unmapped = true;
+            },
+        );
+        assert_eq!(res.err(), Some(EINVAL));
+        assert!(!mapped);
+        assert!(!unmapped);
+
+        let mut mapped = false;
+        let res = prepare_cold_boot_handoff(
+            Some(0x1004),
+            || {
+                mapped = true;
+                Ok(0x8000_0000)
+            },
+            |_| {},
+        );
+        assert_eq!(res.err(), Some(EINVAL));
+        assert!(!mapped);
+
+        // Invalid firmware IOVA after mapping unmaps it and emits neither message.
+        let bad_fw = (u64::from(u32::MAX) + 1) << proto::IOVA_SHIFT;
+        let mut unmapped_iova = 0u64;
+        let res = prepare_cold_boot_handoff(
+            Some(0x2000_0000),
+            || Ok(bad_fw),
+            |addr| {
+                unmapped_iova = addr;
+            },
+        );
+        assert_eq!(res.err(), Some(EINVAL));
+        assert_eq!(unmapped_iova, bad_fw);
+
+        // Valid shmem + firmware IOVA produces both ready-to-send messages.
+        let (iova, img4_msg, shmem_msg) =
+            prepare_cold_boot_handoff(Some(0x2000_0000), || Ok(0x8000_4000), |_| unreachable!())?;
+        assert_eq!(iova, 0x8000_4000);
+        assert_eq!(
+            img4_msg.msg0,
+            encode_cold_boot_msg(proto::EP_BOOT, proto::MSG_BOOT_IMG4, 0x8000_4000)?.msg0
+        );
+        assert_eq!(
+            shmem_msg.msg0,
+            encode_cold_boot_msg(proto::EP_SHMEM, proto::MSG_SET_SHMEM, 0x2000_0000)?.msg0
+        );
+        Ok(())
     }
 }
