@@ -2731,11 +2731,20 @@ VISIBLE_IF_KUNIT const u32 *apple_plane_primary_formats(bool supports_l10r,
 	return dcp_primary_formats_12_x;
 }
 
+/* The number of RGB formats in @fmts: every list has its YCbCr formats last. */
+static u32 apple_plane_num_rgb_formats(const u32 *fmts, u32 num_fmts)
+{
+	while (num_fmts && drm_format_info(fmts[num_fmts - 1])->is_yuv)
+		num_fmts--;
+	return num_fmts;
+}
+
 /*
  * @xrgb_is_alpha: the firmware blends XRGB's X byte as alpha.
  * @xrgb_opaque_x: the DCP sends the property that makes its pipe take X as
  * opaque, verified for its build (iomfb_v27_opaque_x_offers_xrgb()), so
  * XRGB is offered all the same.
+ * @rgb_only: the firmware refuses YCbCr surfaces, so none are offered.
  */
 struct drm_plane *apple_plane_init(struct drm_device *dev,
 				   unsigned long possible_crtcs,
@@ -2747,7 +2756,7 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 				   enum drm_plane_type type,
 				   bool interchange,
 				   bool premultiplied, bool native26,
-				   bool element_geometry)
+				   bool element_geometry, bool rgb_only)
 {
 	const struct drm_plane_funcs *funcs = element_geometry ?
 		&apple_plane_funcs_eg : &apple_plane_funcs;
@@ -2763,6 +2772,8 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 						   supports_xrgb2101010,
 						   xrgb_is_alpha, xrgb_opaque_x,
 						   native26, &num_fmts);
+		if (rgb_only)
+			num_fmts = apple_plane_num_rgb_formats(fmts, num_fmts);
 		plane = drmm_universal_plane_alloc(dev, struct apple_plane, base, possible_crtcs,
 				       funcs, fmts, num_fmts,
 				       interchange ? format_modifiers : format_modifiers_no_ix,
@@ -2777,6 +2788,8 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 			fmts = dcp_overlay_formats_12_x;
 			num_fmts = ARRAY_SIZE(dcp_overlay_formats_12_x);
 		}
+		if (rgb_only)
+			num_fmts = apple_plane_num_rgb_formats(fmts, num_fmts);
 		plane = drmm_universal_plane_alloc(dev, struct apple_plane, base, possible_crtcs,
 				       funcs, fmts, num_fmts,
 				       interchange ? format_modifiers : format_modifiers_no_ix,
