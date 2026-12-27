@@ -1844,8 +1844,10 @@ static struct usb_device *port_power_test_make_intf_dev(struct kunit *test,
 
 /*
  * A delayed late-SS reconnect must never power-cycle a USB2 hub while a mass
- * storage device hangs anywhere below it (including behind a nested hub or
- * plugged in during the wait). An immediate cold-plug reconnect still runs.
+ * storage device hangs below either the USB2 or SuperSpeed half of the dock
+ * (including behind a nested hub or plugged in during the wait), or while the
+ * peer SuperSpeed hub subtree is locked. An immediate cold-plug reconnect
+ * still runs.
  */
 static void port_power_test_late_ss_delayed_mass_storage(struct kunit *test)
 {
@@ -1853,22 +1855,24 @@ static void port_power_test_late_ss_delayed_mass_storage(struct kunit *test)
 	struct usb_hub *hs_hub = usb_get_intfdata(t->hs_root->actconfig->interface[0]);
 	struct usb_port *port = to_usb_port(t->hs_port);
 	struct usb_port *peer = to_usb_port(t->ss_port);
-	struct usb_hub *ss_hub = kunit_kzalloc(test, sizeof(*ss_hub), GFP_KERNEL);
 	struct usb_device *hs = kunit_kzalloc(test, sizeof(*hs), GFP_KERNEL);
 	struct usb_device *ss = kunit_kzalloc(test, sizeof(*ss), GFP_KERNEL);
 	struct usb_device *sub_hdev = kunit_kzalloc(test, sizeof(*sub_hdev), GFP_KERNEL);
+	struct usb_device *ss_sub_hdev = kunit_kzalloc(test, sizeof(*ss_sub_hdev), GFP_KERNEL);
 	struct device_node *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
 	struct deferred_retry_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
-	struct usb_hub *dock_hub, *sub_hub;
+	struct usb_hub *dock_hub, *sub_hub, *ss_hub, *ss_sub_hub;
 	struct usb_device *direct_drive, *nested_drive, *hid_dev;
+	struct usb_device *ss_direct_drive, *ss_nested_drive, *ss_eth_dev;
 	unsigned long saved_last;
+	bool consumed;
 	int ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, hs_hub);
-	KUNIT_ASSERT_NOT_NULL(test, ss_hub);
 	KUNIT_ASSERT_NOT_NULL(test, hs);
 	KUNIT_ASSERT_NOT_NULL(test, ss);
 	KUNIT_ASSERT_NOT_NULL(test, sub_hdev);
+	KUNIT_ASSERT_NOT_NULL(test, ss_sub_hdev);
 	KUNIT_ASSERT_NOT_NULL(test, connector);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
 
@@ -1881,14 +1885,25 @@ static void port_power_test_late_ss_delayed_mass_storage(struct kunit *test)
 	dock_hub->ports[0]->child = sub_hdev;
 	sub_hub->ports[0]->child = hid_dev;
 
-	device_initialize(&ss->dev);
+	ss_hub = port_power_test_init_fake_hub(test, ss, 2);
 	ss->parent = t->ss_root;
 	ss->portnum = 1;
-	ss->state = USB_STATE_CONFIGURED;
 	ss->speed = USB_SPEED_SUPER_PLUS;
-	ss->descriptor.bDeviceClass = USB_CLASS_HUB;
 	ss->descriptor.bDeviceProtocol = USB_HUB_PR_SS;
-	ss_hub->hdev = ss;
+
+	ss_sub_hub = port_power_test_init_fake_hub(test, ss_sub_hdev, 2);
+	ss_sub_hdev->speed = USB_SPEED_SUPER_PLUS;
+	ss_sub_hdev->descriptor.bDeviceProtocol = USB_HUB_PR_SS;
+
+	ss_direct_drive = port_power_test_make_intf_dev(test, USB_CLASS_MASS_STORAGE, true);
+	ss_direct_drive->speed = USB_SPEED_SUPER_PLUS;
+	ss_nested_drive = port_power_test_make_intf_dev(test, USB_CLASS_MASS_STORAGE, false);
+	ss_nested_drive->speed = USB_SPEED_SUPER_PLUS;
+	ss_eth_dev = port_power_test_make_intf_dev(test, USB_CLASS_VENDOR_SPEC, true);
+	ss_eth_dev->speed = USB_SPEED_SUPER;
+
+	ss_hub->ports[0]->child = ss_sub_hdev;
+	ss_sub_hub->ports[0]->child = ss_eth_dev;
 
 	ctx->t = t;
 	ctx->hs_hub = hs_hub;
@@ -1927,7 +1942,7 @@ static void port_power_test_late_ss_delayed_mass_storage(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
 	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
 
-	/* 2. Delayed by flap quiet window; drive arrives mid-wait behind a nested hub. */
+	/* 2. Delayed by flap quiet window; drive arrives mid-wait behind a nested USB2 hub. */
 	dock_hub->ports[1]->child = NULL;
 	port->ss_reconnect_attempted = true;
 	port->ss_reconnect_backoff = USB_SS_RECONNECT_MIN_BACKOFF;
@@ -1951,8 +1966,98 @@ static void port_power_test_late_ss_delayed_mass_storage(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
 	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
 
-	/* 3. Disconnected storage device (NOTATTACHED) does not block delayed retry. */
+	/* 3. Delayed by backoff with a USB3 drive directly below ss (hs has no storage). */
+	sub_hub->ports[1]->child = NULL;
+	ss_hub->ports[1]->child = ss_direct_drive;
+	peer->ss_disconnect_seen = false;
+	peer->ss_flap_count = 0;
+	port->ss_reconnect_attempted = true;
+	port->ss_reconnect_backoff = USB_SS_RECONNECT_MIN_BACKOFF;
+	saved_last = jiffies - USB_SS_RECONNECT_MIN_BACKOFF + msecs_to_jiffies(100);
+	port->ss_last_reconnect = saved_last;
+
+	hub_reconnect_ss_peer(ss_hub);
+	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(port->reconnect_ss), ss);
+	KUNIT_ASSERT_TRUE(test, port_power_test_wait_reconnect_consumed(hs_hub, port));
+	KUNIT_EXPECT_NULL(test, port->reconnect_hs);
+	KUNIT_EXPECT_NULL(test, port->reconnect_ss);
+	KUNIT_EXPECT_FALSE(test, port->reconnect_delayed);
+	KUNIT_EXPECT_EQ(test, port->ss_last_reconnect, saved_last);
+	KUNIT_EXPECT_EQ(test, port->ss_reconnect_backoff, USB_SS_RECONNECT_MIN_BACKOFF);
+	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
+
+	/* 4. Delayed by flap quiet window; USB3 drive arrives mid-wait behind a nested SS hub. */
+	ss_hub->ports[1]->child = NULL;
+	port->ss_reconnect_attempted = true;
+	port->ss_reconnect_backoff = USB_SS_RECONNECT_MIN_BACKOFF;
+	saved_last = jiffies - USB_SS_RECONNECT_STABLE_TIME;
+	port->ss_last_reconnect = saved_last;
+	peer->ss_disconnect_seen = true;
+	peer->ss_flap_count = USB_SS_FLAP_THRESHOLD;
+	peer->ss_last_disconnect = jiffies - USB_SS_FLAP_WINDOW + msecs_to_jiffies(200);
+
+	hub_reconnect_ss_peer(ss_hub);
+	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(port->reconnect_ss), ss);
+	usb_lock_device(ss_sub_hdev);
+	ss_sub_hub->ports[1]->child = ss_nested_drive;
+	usb_unlock_device(ss_sub_hdev);
+	KUNIT_ASSERT_TRUE(test, port_power_test_wait_reconnect_consumed(hs_hub, port));
+	KUNIT_EXPECT_NULL(test, port->reconnect_hs);
+	KUNIT_EXPECT_NULL(test, port->reconnect_ss);
+	KUNIT_EXPECT_FALSE(test, port->reconnect_delayed);
+	KUNIT_EXPECT_EQ(test, port->ss_last_reconnect, saved_last);
+	KUNIT_EXPECT_EQ(test, port->ss_reconnect_backoff, USB_SS_RECONNECT_MIN_BACKOFF);
+	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
+
+	/* 5. Busy ss hub lock during delayed retry is treated conservatively without blocking. */
+	ss_sub_hub->ports[1]->child = NULL;
+	peer->ss_disconnect_seen = false;
+	peer->ss_flap_count = 0;
+	port->ss_reconnect_attempted = true;
+	port->ss_reconnect_backoff = USB_SS_RECONNECT_MIN_BACKOFF;
+	saved_last = jiffies - USB_SS_RECONNECT_MIN_BACKOFF + msecs_to_jiffies(100);
+	port->ss_last_reconnect = saved_last;
+
+	usb_lock_device(ss);
+	hub_reconnect_ss_peer(ss_hub);
+	consumed = port_power_test_wait_reconnect_consumed(hs_hub, port);
+	usb_unlock_device(ss);
+	KUNIT_ASSERT_TRUE(test, consumed);
+	KUNIT_EXPECT_NULL(test, port->reconnect_hs);
+	KUNIT_EXPECT_NULL(test, port->reconnect_ss);
+	KUNIT_EXPECT_FALSE(test, port->reconnect_delayed);
+	KUNIT_EXPECT_EQ(test, port->ss_last_reconnect, saved_last);
+	KUNIT_EXPECT_EQ(test, port->ss_reconnect_backoff, USB_SS_RECONNECT_MIN_BACKOFF);
+	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
+
+	/* 6. Busy child lock below ss during delayed retry is also treated conservatively. */
+	port->ss_reconnect_backoff = USB_SS_RECONNECT_MIN_BACKOFF;
+	saved_last = jiffies - USB_SS_RECONNECT_MIN_BACKOFF + msecs_to_jiffies(100);
+	port->ss_last_reconnect = saved_last;
+
+	usb_lock_device(ss_sub_hdev);
+	hub_reconnect_ss_peer(ss_hub);
+	consumed = port_power_test_wait_reconnect_consumed(hs_hub, port);
+	usb_unlock_device(ss_sub_hdev);
+	KUNIT_ASSERT_TRUE(test, consumed);
+	KUNIT_EXPECT_NULL(test, port->reconnect_hs);
+	KUNIT_EXPECT_NULL(test, port->reconnect_ss);
+	KUNIT_EXPECT_FALSE(test, port->reconnect_delayed);
+	KUNIT_EXPECT_EQ(test, port->ss_last_reconnect, saved_last);
+	KUNIT_EXPECT_EQ(test, port->ss_reconnect_backoff, USB_SS_RECONNECT_MIN_BACKOFF);
+	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
+
+	/* 7. Disconnected storage devices (NOTATTACHED) under hs and ss do not block retry. */
+	sub_hub->ports[1]->child = nested_drive;
+	ss_sub_hub->ports[1]->child = ss_nested_drive;
 	nested_drive->state = USB_STATE_NOTATTACHED;
+	ss_nested_drive->state = USB_STATE_NOTATTACHED;
+	peer->ss_disconnect_seen = true;
+	peer->ss_flap_count = USB_SS_FLAP_THRESHOLD;
 	peer->ss_last_disconnect = jiffies - USB_SS_FLAP_WINDOW + msecs_to_jiffies(100);
 	hub_reconnect_ss_peer(ss_hub);
 	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(port->reconnect_ss), ss);
@@ -1961,9 +2066,11 @@ static void port_power_test_late_ss_delayed_mass_storage(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
 	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
 
-	/* 4. Immediate (non-delayed) cold-plug reconnect still runs with storage attached. */
+	/* 8. Immediate (non-delayed) cold-plug reconnect still runs with storage attached. */
 	sub_hub->ports[1]->child = NULL;
+	ss_sub_hub->ports[1]->child = NULL;
 	dock_hub->ports[1]->child = direct_drive;
+	ss_hub->ports[1]->child = ss_direct_drive;
 	peer->ss_disconnect_seen = false;
 	peer->ss_flap_count = 0;
 	port->ss_reconnect_attempted = false;
