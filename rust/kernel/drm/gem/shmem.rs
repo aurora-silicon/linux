@@ -832,13 +832,14 @@ impl<T: DriverObject> driver::AllocImpl for Object<T> {
         gem_prime_import: None,
         // The core creates imported and dumb objects through `gem_create_object`. Without it they
         // would be bare `drm_gem_shmem_object`s, which every handle lookup still treats as an
-        // `Object<T>`: offer them only to drivers that can allocate the whole object.
+        // `Object<T>`: offer imports only to drivers that can allocate the whole object, and
+        // dumb buffers only to drivers that additionally opt in via `HAS_DUMB_BUFFERS`.
         gem_prime_import_sg_table: if T::HAS_CORE_OBJECT_ARGS {
             Some(bindings::drm_gem_shmem_prime_import_sg_table)
         } else {
             None
         },
-        dumb_create: if T::HAS_CORE_OBJECT_ARGS {
+        dumb_create: if T::HAS_CORE_OBJECT_ARGS && T::HAS_DUMB_BUFFERS {
             Some(bindings::drm_gem_shmem_dumb_create)
         } else {
             None
@@ -2088,5 +2089,60 @@ mod tests {
         assert_eq!(obj.sgt_access.load(Ordering::Acquire), 0);
 
         Ok(())
+    }
+
+    #[test]
+    fn dumb_create_requires_opt_in() {
+        #[pin_data]
+        struct RenderOnlyCoreObj {}
+        #[pin_data]
+        struct DumbOptInCoreObj {}
+
+        #[vtable]
+        impl gem::DriverObject for RenderOnlyCoreObj {
+            type Driver = KunitDriver;
+            type Args = ();
+
+            fn new(
+                _dev: &drm::Device<KunitDriver>,
+                _size: usize,
+                _args: Self::Args,
+            ) -> impl PinInit<Self, Error> {
+                try_pin_init!(Self {})
+            }
+
+            fn core_object_args(_dev: &drm::Device<KunitDriver>, _size: usize) -> Result {
+                Ok(())
+            }
+        }
+
+        #[vtable]
+        impl gem::DriverObject for DumbOptInCoreObj {
+            type Driver = KunitDriver;
+            type Args = ();
+            const HAS_DUMB_BUFFERS: bool = true;
+
+            fn new(
+                _dev: &drm::Device<KunitDriver>,
+                _size: usize,
+                _args: Self::Args,
+            ) -> impl PinInit<Self, Error> {
+                try_pin_init!(Self {})
+            }
+
+            fn core_object_args(_dev: &drm::Device<KunitDriver>, _size: usize) -> Result {
+                Ok(())
+            }
+        }
+
+        let ro_ops = <Object<RenderOnlyCoreObj> as driver::AllocImpl>::ALLOC_OPS;
+        assert!(ro_ops.gem_create_object.is_some());
+        assert!(ro_ops.gem_prime_import_sg_table.is_some());
+        assert!(ro_ops.dumb_create.is_none());
+
+        let dumb_ops = <Object<DumbOptInCoreObj> as driver::AllocImpl>::ALLOC_OPS;
+        assert!(dumb_ops.gem_create_object.is_some());
+        assert!(dumb_ops.gem_prime_import_sg_table.is_some());
+        assert!(dumb_ops.dumb_create.is_some());
     }
 }

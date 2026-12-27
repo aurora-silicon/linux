@@ -786,11 +786,11 @@ impl DriverObject for AsahiObject {
         })
     }
 
-    /// Objects the DRM core allocates for us (dma-bufs imported from other devices and dumb
-    /// buffers) are shared user objects, like a GEM_CREATE object without flags.
+    /// Objects the DRM core allocates for us (dma-bufs imported from other devices)
+    /// are shared user objects, like a GEM_CREATE object without flags.
     ///
     /// Their memory is not counted: an import's backing belongs to, and is charged by, its
-    /// exporter, and the driver offers no dumb buffers (it has no KMS).
+    /// exporter, and the driver leaves `HAS_DUMB_BUFFERS` false (it has no KMS).
     fn core_object_args(_dev: &AsahiDrmDevice, _size: usize) -> Result<Self::Args> {
         Ok(AsahiObjConfig {
             flags: 0,

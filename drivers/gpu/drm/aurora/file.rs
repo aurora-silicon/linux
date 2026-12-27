@@ -739,6 +739,21 @@ impl drm::file::DriverFile for AuroraFile {
     }
 }
 
+/// Size of one queue's 32-bit-offset USC shader execution window (4 GiB).
+pub(crate) const USC_WINDOW_SIZE: u64 = 1u64 << 32;
+
+/// Validate that a queue's 4 GiB USC shader window is 4 GiB aligned and lies within
+/// `[vm_start, vm_end)` without wrapping or reaching TTB1 when 32-bit USC offsets are added.
+pub(crate) const fn usc_exec_base_valid(base: u64, vm_start: u64, vm_end: u64) -> bool {
+    if (base & (USC_WINDOW_SIZE - 1)) != 0 || base < vm_start || base >= vm_end {
+        return false;
+    }
+    match base.checked_add(USC_WINDOW_SIZE) {
+        Some(end) => end <= vm_end,
+        None => false,
+    }
+}
+
 impl AuroraFile {
     fn find_vm(&self, vm_id: u32) -> Result<Arc<Vm>> {
         let g = self.vms.lock();
@@ -1387,6 +1402,7 @@ impl AuroraFile {
          * master of an active KMS display (a compositor that opens the render node). */
         if args.flags != 0
             || args.priority >= uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_REALTIME
+            || !usc_exec_base_valid(args.usc_exec_base, reg.spec.vm_start, reg.spec.vm_end)
         {
             return Err(EINVAL);
         }
