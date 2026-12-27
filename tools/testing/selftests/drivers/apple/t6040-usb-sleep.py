@@ -389,6 +389,7 @@ static int dwc3_apple_exit(struct dwc3_apple *a)
     T.powered = T.usb3_on = T.usb3_pipe = T.dwc3_running = false;
     hw.usb2 = false; hw.core_reset = true;
     a->dwc.xhci = NULL; a->state = DWC3_APPLE_NO_CABLE;
+    a->sleep_xhci_pending = false;
     return 0;
 }
 static bool fail_start;
@@ -1311,6 +1312,7 @@ int main(void)
                 failed = true;
         }
         if (lost || A.dwc.xhci != &xhci || A.sleep_role_pending ||
+            dwc3_apple_pre_host_suspend(&A.dwc) != -EBUSY ||
             restarts != 1 || !A.sleep_tunnel_pending || A.sleep_tunnel_role != role)
             failed = true;
     }
@@ -1343,7 +1345,8 @@ int main(void)
             failed = true;
         /* A dark wake attempts device prepare again before finish runs. */
         A.sleep_phase = DWC3_APPLE_SLEEP_PREPARED;
-        if (dwc3_apple_pm_prepare(&glue_dev) != -EBUSY) {
+        if (dwc3_apple_pre_host_suspend(&A.dwc) != -EBUSY ||
+            dwc3_apple_pm_prepare(&glue_dev) != -EBUSY) {
             printf("# failed re-entry T6040 pass %d\n", pass);
             failed = true;
         }
@@ -1398,10 +1401,11 @@ int main(void)
         assert(dwc3_apple_sleep_kept(&A, &kept) == -ENODEV);
         dwc3_apple_sleep_finish(&A, kept);
         if (kept || T.sleep_armed || A.sleep_restart ||
+            dwc3_apple_pre_host_suspend(&A.dwc) != -EBUSY ||
             dwc3_apple_recover(&A) != -ENODEV || !A.sleep_dead || !hw.core_reset || lost)
             failed = true;
         hold_reset = false;
-        if (dwc3_apple_recover(&A) || A.sleep_dead ||
+        if (dwc3_apple_recover(&A) || A.sleep_dead || dwc3_apple_pre_host_suspend(&A.dwc) ||
             T.sleep_reset || hw.core_reset || lost != 1 || A.dwc.xhci != &xhci)
             failed = true;
     }
@@ -1447,11 +1451,14 @@ int main(void)
             A.sleep_phase = DWC3_APPLE_SLEEP_IDLE;
             if (change && dwc3_usb_role_switch_set(&sw, USB_ROLE_HOST))
                 failed = true;
+            if (dwc3_apple_pre_host_suspend(&A.dwc) != -EBUSY)
+                failed = true;
             if (restarts)
                 dwc3_apple_tunnel_work(&A.sleep_tunnel_work);
             tunnel_reset_error = 0;
             if (restarts != 1 || lost != (pass != 4) || A.sleep_dead != (pass == 4) ||
-                A.dwc.xhci != &xhci || A.sleep_tunnel_pending || A.sleep_xhci_pending ||
+                A.dwc.xhci != &xhci || A.sleep_tunnel_pending ||
+                dwc3_apple_pre_host_suspend(&A.dwc) != (pass == 4 ? -EBUSY : 0) ||
                 tunnel_reads != 1 + (pass == 2 || pass == 4)) {
                 printf("# USB4 pass %d role change %d queued %u stops %u\n",
                        pass, change, restarts, lost);
@@ -1490,7 +1497,8 @@ int main(void)
                 failed = true;
         }
         A.sleep_phase = DWC3_APPLE_SLEEP_PREPARED;
-        if (dwc3_apple_pm_prepare(&glue_dev) != (success || pass == 8 ? 0 : -EBUSY)) {
+        if (dwc3_apple_pre_host_suspend(&A.dwc) != (success || pass == 8 ? 0 : -EBUSY) ||
+            dwc3_apple_pm_prepare(&glue_dev) != (success || pass == 8 ? 0 : -EBUSY)) {
             printf("# failed re-entry T6050 pass %d\n", pass);
             failed = true;
         }
@@ -1782,8 +1790,11 @@ def main():
                                "else ret = apple_t6040_atcphy_sleep_recover(", "not ok 30 "),
         "skip-generic": ("ret = apple_atcphy_sleep_recover(appledwc->usb2_phy);",
                          "ret = -EOPNOTSUPP;", "not ok 31 "),
-        "ignore-tunnel-reset": ("if (appledwc->sleep_tunnel_result != APPLE_T6050_CIO_USB_LOST)",
-                                "if (true)", "not ok 32 "),
+        "unguarded-lost-tunnel": ("if (appledwc->sleep_tunnel_result == APPLE_T6050_CIO_USB_LOST)\n"
+                                  "\t\tWRITE_ONCE(appledwc->sleep_xhci_pending, true);",
+                                  "if (false) {}", "not ok 27 "),
+        "ignore-tunnel-reset": ("else if (READ_ONCE(appledwc->sleep_xhci_pending))",
+                                "if (READ_ONCE(appledwc->sleep_xhci_pending))", "not ok 32 "),
         "failed-tunnel-host": ("appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_XHCI_FAILED;",
                                "appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_KEPT;",
                                "not ok 32 "),
@@ -1799,8 +1810,12 @@ def main():
         "stale-reinit": ("if (ret == -ENODEV)\n\t\treturn dwc3_apple_recover(appledwc);",
                          "if (ret == -ENODEV) return dwc3_apple_recover(appledwc);\n"
                          "if (appledwc->sleep_restart) { *kept = true; return 0; }", "not ok 20 "),
-        "fixed-hub-unchecked": ("if ((appledwc->fixed_hub || READ_ONCE(appledwc->sleep_tunnel))",
-                                "if ((READ_ONCE(appledwc->sleep_tunnel))", "not ok 38 "),
+        "restart-unchecked": ("if (READ_ONCE(appledwc->sleep_xhci_pending))\n\t\treturn -EBUSY;",
+                              "if (!appledwc->sleep_restart && appledwc->sleep_xhci_pending) "
+                              "return -EBUSY;", "not ok 28 "),
+        "fixed-hub-unchecked": ("if (READ_ONCE(appledwc->sleep_xhci_pending))\n\t\treturn -EBUSY;",
+                                "if (!appledwc->fixed_hub && appledwc->sleep_xhci_pending) "
+                                "return -EBUSY;", "not ok 38 "),
         "fixed-hub-no-marker": ("if (!ret)\n\t\t\tdwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
                                 "", "not ok 38 "),
         "fixed-hub-early-success": ("WRITE_ONCE(appledwc->sleep_xhci_pending, true);\n"
