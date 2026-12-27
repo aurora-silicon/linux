@@ -481,6 +481,38 @@ void avd_pm_init(struct avd_dev *avd, const struct avd_backend_ops *backend,
 	avd->pm.queue = queue;
 }
 
+static int avd_pm_power_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	struct avd_pm *pm = container_of(nb, struct avd_pm, power_nb);
+
+	if (action == GENPD_NOTIFY_OFF)
+		WRITE_ONCE(pm->power_cycled, true);
+	return NOTIFY_OK;
+}
+
+static void avd_pm_unwatch_power(void *data)
+{
+	dev_pm_genpd_remove_notifier(data);
+}
+
+/* Call after the power domains are attached, so it is undone before them. */
+int avd_pm_watch_power(struct avd_dev *avd)
+{
+	struct device *dev = avd->pd_list ? avd->pd_list->pd_devs[0] : avd->dev;
+	int ret;
+
+	avd->pm.power_nb.notifier_call = avd_pm_power_notify;
+	ret = dev_pm_genpd_add_notifier(dev, &avd->pm.power_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(avd->dev, avd_pm_unwatch_power, dev);
+	if (ret)
+		return ret;
+	avd->pm.power_nb_registered = true;
+	return 0;
+}
+
 void avd_pm_enable(struct avd_dev *avd)
 {
 	pm_runtime_set_autosuspend_delay(avd->dev, AVD_AUTOSUSPEND_MS);
@@ -639,6 +671,7 @@ int avd_pm_park(struct avd_dev *avd)
 			goto out_perf;
 		}
 		dev_warn(avd->dev, "recover: block DMA\n");
+		WRITE_ONCE(avd->pm.power_cycled, false);
 		ret = iommu_attach_device(avd->empty_domain, avd->dev);
 		if (ret) {
 			dev_err(avd->dev, "recover: DART empty attach failed: %d\n", ret);
@@ -674,22 +707,34 @@ int avd_pm_recover(struct avd_dev *avd)
 	ret = avd_pm_park(avd);
 	if (ret)
 		return ret;
-	/*
-	 * On the J616C the machine hangs right after this reset, while the
-	 * decoder's DART domain is restored. The cause is not known yet, so
-	 * stay parked: players fall back to software. Tracked in
-	 * https://github.com/aurora-silicon/linux/issues/2450.
-	 */
 	if (avd->variant && avd->variant->quirks & AVD_QUIRK_NO_RECOVERY_RESET) {
-		dev_err(avd->dev, "recover: staying parked, no reset on this SoC\n");
-		return -EIO;
-	}
-	dev_warn(avd->dev, "recover: reset\n");
-	ret = reset_control_reset(avd->rstc);
-	if (ret) {
-		/* A failed reset must never restore the decoder's DMA mappings. */
-		dev_err(avd->dev, "recover: reset failed: %d\n", ret);
-		return ret;
+		/*
+		 * Band-aid: on the J616C the machine hangs right after the
+		 * reset, while the decoder's DART domain is restored, and the
+		 * cause is not known. The reset also covers the DART, whose
+		 * driver does not see it. An idle period power-cycles both, and
+		 * the DART driver sets its hardware up again on the way back.
+		 * So stay parked until that has happened. Return to the reset
+		 * once https://github.com/aurora-silicon/linux/issues/2450 is
+		 * understood.
+		 */
+		if (!avd->pm.power_nb_registered) {
+			dev_err(avd->dev, "recover: staying parked, no reset on this SoC\n");
+			return -EIO;
+		}
+		if (!READ_ONCE(avd->pm.power_cycled)) {
+			dev_warn(avd->dev, "recover: staying parked until powered off\n");
+			return -EAGAIN;
+		}
+		dev_warn(avd->dev, "recover: was powered off\n");
+	} else {
+		dev_warn(avd->dev, "recover: reset\n");
+		ret = reset_control_reset(avd->rstc);
+		if (ret) {
+			/* A failed reset must never restore the decoder's DMA mappings. */
+			dev_err(avd->dev, "recover: reset failed: %d\n", ret);
+			return ret;
+		}
 	}
 	if (avd->pm.dma_parked) {
 		dev_warn(avd->dev, "recover: restore DMA\n");

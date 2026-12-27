@@ -56,8 +56,8 @@
 /* H.264 co-located motion vectors take 128 bytes per macroblock, not 64. */
 #define AVD_QUIRK_H264_MV_128	BIT(4)
 /*
- * A reset after a timeout hangs the machine: stay parked and retire the
- * decoder. Cause unknown, see avd_pm_recover() and
+ * A reset after a timeout hangs the machine: recover through a power cycle
+ * instead. Cause unknown, see avd_pm_recover() and
  * https://github.com/aurora-silicon/linux/issues/2450.
  */
 #define AVD_QUIRK_NO_RECOVERY_RESET BIT(5)
