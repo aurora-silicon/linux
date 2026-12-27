@@ -955,6 +955,9 @@ struct State {
     /// Pool slots last published to the render queues (tiler/fragment), one bit each;
     /// clear bits belong to the compute queue.
     render_slots: u64,
+    /// Pool slots the firmware may still hold in a queue's tracking list, one bit each: set
+    /// when a command is published, cleared once `free_slots` has read the slot as unlinked.
+    linked: u64,
     /// Free slots passed over because the firmware still held them.
     skipped: u64,
     /// Retired slots whose cursor is not advanced yet: the firmware had not recorded the
@@ -1357,22 +1360,39 @@ impl Runtime {
     /// nor can linked slots on one queue exhaust the other's flush headroom. Within each
     /// budget, the last free slots are taken only once every other slot of that kind has
     /// settled (`g14_v27_2_abi::pool_admission`). Each budget also has its own wait deadline.
+    ///
+    /// Asking the firmware's list about a slot costs a cache clean and a read from memory, so
+    /// only the slots to be taken are always read. The others count as used while
+    /// `State::linked` names them, and are read only if that leaves too few.
     fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {
+        const ALL: u64 = u64::MAX >> (64 - POOL_SLOTS);
         let paired = count == 2;
         let budget = usize::from(paired);
+        let render_budget = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+        let own_budget = if paired { render_budget } else { POOL_SLOTS - render_budget };
+        let own_mask = ALL & if paired { state.render_slots } else { !state.render_slots };
+        let own_busy = state.busy & own_mask;
+        let own_unacked = state.unacked & own_mask;
+        let unsettled = (own_busy | own_unacked) != 0;
+        let taken = state.busy | state.unacked;
+        // Exact once every slot of `state.linked` has been read, and never too high before.
+        let own_free = |linked: u64| {
+            let used = taken | linked;
+            own_budget.saturating_sub((used & own_mask).count_ones() as usize)
+                .min((ALL & !used).count_ones() as usize)
+        };
         let mut slots = [0; 2];
         let mut found = 0;
-        let mut total_free = 0;
-        let mut own_used = 0;
         for k in 0..POOL_SLOTS {
             let slot = (state.next_slot + k) % POOL_SLOTS;
             let bit = 1u64 << slot;
-            let is_render = state.render_slots & bit != 0;
-            if (state.busy | state.unacked) & bit != 0 {
-                if is_render == paired {
-                    own_used += 1;
+            if taken & bit != 0 { continue; }
+            if found == count {
+                if matches!(g14_v27_2_abi::pool_admission(own_free(state.linked), count, unsettled),
+                            g14_v27_2_abi::PoolAdmission::Take) {
+                    break;
                 }
-                continue;
+                if state.linked & bit == 0 { continue; }
             }
             if state.pool.registered(slot)? {
                 // The firmware can count another record for a retired slot after its cursor
@@ -1381,24 +1401,16 @@ impl Runtime {
                 // its buffer, so an early unlink is harmless.
                 state.pool.retire(slot)?;
                 state.skipped += 1;
-                if is_render == paired {
-                    own_used += 1;
-                }
+                state.linked |= bit;
                 continue;
             }
+            state.linked &= !bit;
             if found < count {
                 slots[found] = slot;
                 found += 1;
             }
-            total_free += 1;
         }
-        let render_budget = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
-        let own_budget = if paired { render_budget } else { POOL_SLOTS - render_budget };
-        let own_free = own_budget.saturating_sub(own_used).min(total_free);
-        let own_mask = if paired { state.render_slots } else { !state.render_slots };
-        let own_busy = state.busy & own_mask;
-        let own_unacked = state.unacked & own_mask;
-        let unsettled = (own_busy | own_unacked) != 0;
+        let own_free = own_free(state.linked);
         match g14_v27_2_abi::pool_admission(own_free, count, unsettled) {
             g14_v27_2_abi::PoolAdmission::Take => {
                 state.waiting_unlink[budget] = None;
@@ -1690,6 +1702,7 @@ impl Runtime {
         state.sequence += 1;
         state.unacked &= !(1 << slot);
         state.render_slots &= !(1 << slot);
+        state.linked |= 1 << slot;
         state.busy |= 1 << slot;
         state.published = ordinal;
         state.next_slot = (slot + 1) % POOL_SLOTS;
@@ -1797,6 +1810,7 @@ impl Runtime {
         state.pool.mark_published(slots[TILER]);
         for slot in slots {
             state.render_slots |= 1 << slot;
+            state.linked |= 1 << slot;
             state.busy |= 1 << slot;
             state.unacked &= !(1 << slot);
         }
@@ -3030,6 +3044,7 @@ impl Backend {
             late: 0,
             busy: 0,
             render_slots: 0,
+            linked: 0,
             skipped: 0,
             unacked: 0,
             deferred: 0,

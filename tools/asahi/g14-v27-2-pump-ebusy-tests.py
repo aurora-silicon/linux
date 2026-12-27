@@ -212,6 +212,17 @@ def build_harness(mutation=None):
         old = 'let budget = usize::from(paired);'
         assert old in rt_methods['free_slots']
         rt_methods['free_slots'] = rt_methods['free_slots'].replace(old, 'let budget = 0;', 1)
+    elif mutation == 'read-every-slot':
+        old = 'if state.linked & bit == 0 { continue; }'
+        assert old in rt_methods['free_slots']
+        rt_methods['free_slots'] = rt_methods['free_slots'].replace(old, '', 1).replace(
+            'if matches!(g14_v27_2_abi::pool_admission(own_free(state.linked), count, unsettled),',
+            'if false && matches!(g14_v27_2_abi::pool_admission(own_free(state.linked), count, unsettled),', 1
+        )
+    elif mutation == 'trust-stale-links':
+        old = 'if state.linked & bit == 0 { continue; }'
+        assert old in rt_methods['free_slots']
+        rt_methods['free_slots'] = rt_methods['free_slots'].replace(old, 'continue;', 1)
     elif mutation == 'unlink-deadline-while-busy':
         old = 'g14_v27_2_abi::PoolAdmission::Settle | g14_v27_2_abi::PoolAdmission::Unlink\n                if own_busy != 0'
         assert old in rt_methods['free_slots']
@@ -529,6 +540,7 @@ mod gpu {{
         pub mark_published_calls: usize,
         pub published_mask: u64,
         pub registered_mask: u64,
+        pub registered_reads: std::cell::Cell<usize>,
         pub fail_encode_on_call: Option<(usize, Error)>,
     }}
     impl CommandPool {{
@@ -538,6 +550,7 @@ mod gpu {{
                 mark_published_calls: 0,
                 published_mask: 0,
                 registered_mask: 0,
+                registered_reads: std::cell::Cell::new(0),
                 fail_encode_on_call: None,
             }}
         }}
@@ -570,6 +583,7 @@ mod gpu {{
         }}
         pub fn retire(&self, _slot: usize) -> Result<bool> {{ Ok(true) }}
         pub fn registered(&self, slot: usize) -> Result<bool> {{
+            self.registered_reads.set(self.registered_reads.get() + 1);
             Ok(self.registered_mask & (1u64 << slot) != 0)
         }}
         pub fn describe(&self, _slot: usize) -> Result<(u32, u32, u32)> {{ Ok((0, 0, 0)) }}
@@ -1188,6 +1202,7 @@ struct State {{
     late: u64,
     busy: u64,
     render_slots: u64,
+    linked: u64,
     skipped: u64,
     unacked: u64,
     deferred: u64,
@@ -1268,6 +1283,7 @@ impl Runtime {{
                 late: 0,
                 busy: 0,
                 render_slots: 0,
+                linked: 0,
                 skipped: 0,
                 unacked: 0,
                 deferred: 0,
@@ -2189,6 +2205,7 @@ fn test_last_free_pool_slot_waits_for_the_rest_to_settle() {{
         let mut g = rt.state.lock();
         let s = g.as_mut().unwrap();
         s.pool.registered_mask = ((1u64 << compute_cap) - 1) & !(1u64 << last) & !(1u64 << running);
+        s.linked |= s.pool.registered_mask;
         s.busy = 1u64 << running;
     }}
     let pkt = Packet::compute(mmu::Vm::new(3), 1);
@@ -2229,6 +2246,7 @@ fn test_compute_burst_leaves_budget_for_paired_render() {{
         let s = g.as_mut().unwrap();
         // Every compute-budget slot is linked (settled) on the compute queue.
         s.pool.registered_mask = (1u64 << compute_cap) - 1;
+        s.linked |= s.pool.registered_mask;
     }}
     let vm = mmu::Vm::new(4);
     let rq = render::QueueRender::new();
@@ -2257,6 +2275,7 @@ fn test_taking_slots_leaves_the_other_budget_deadline_alone() {{
         s.render_slots = render_mask;
         // Every slot of the waiting budget is linked, the other budget is free.
         s.pool.registered_mask = if waiter == 2 {{ render_mask }} else {{ !render_mask & ((1u64 << POOL_SLOTS) - 1) }};
+        s.linked |= s.pool.registered_mask;
         assert!(matches!(rt.free_slots(s, waiter), Ok(None)));
         for _ in 0..4 {{
             advance_ms(1000);
@@ -2283,6 +2302,7 @@ fn test_a_budget_does_not_inherit_the_other_deadline() {{
     let s = g.as_mut().unwrap();
     s.render_slots = render_mask;
     s.pool.registered_mask = (1u64 << compute_cap) - 1;
+    s.linked |= s.pool.registered_mask;
     assert!(matches!(rt.free_slots(s, 1), Ok(None)));
     advance_ms(COMMAND_TIMEOUT_MS - 1);
     assert!(matches!(rt.free_slots(s, 1), Ok(None)));
@@ -2290,6 +2310,7 @@ fn test_a_budget_does_not_inherit_the_other_deadline() {{
     // Two free render slots, two waiting for their records, the rest linked.
     s.unacked = 0b11u64 << compute_cap;
     s.pool.registered_mask |= render_mask & !(0b1111u64 << compute_cap);
+    s.linked |= s.pool.registered_mask;
     assert!(matches!(rt.free_slots(s, 2), Ok(None)));
     advance_ms(1);
     assert!(matches!(rt.free_slots(s, 2), Ok(None)), "render must not take slots on compute's deadline");
@@ -2316,6 +2337,7 @@ fn test_a_full_budget_waits_for_its_running_work() {{
         s.busy = own_mask & (own_mask >> 2) ^ own_mask;
         assert_eq!(s.busy.count_ones(), 2);
         s.pool.registered_mask = own_mask & !s.busy;
+        s.linked |= s.pool.registered_mask;
         for _ in 0..3 {{
             assert!(matches!(rt.free_slots(s, count), Ok(None)));
             advance_ms(COMMAND_TIMEOUT_MS - 1);
@@ -2325,6 +2347,7 @@ fn test_a_full_budget_waits_for_its_running_work() {{
 
         // The work has retired, but its slots stay linked: the deadline starts now.
         s.pool.registered_mask = own_mask;
+        s.linked |= s.pool.registered_mask;
         s.busy = 0;
         assert!(matches!(rt.free_slots(s, count), Ok(None)));
         assert!(!s.peer.kicks.is_empty());
@@ -2332,6 +2355,71 @@ fn test_a_full_budget_waits_for_its_running_work() {{
         assert!(matches!(rt.free_slots(s, count), Ok(None)));
         advance_ms(1);
         assert_eq!(rt.free_slots(s, count).err(), Some(ETIMEDOUT));
+    }}
+}}
+
+fn test_slot_search_matches_a_full_scan() {{
+    // Reading only the slots that matter must decide the same and take the same slots as
+    // reading all of them, whatever the driver has not noticed yet (`linked` can name slots
+    // the firmware has unlinked, never the other way round).
+    const ALL: u64 = (1u64 << POOL_SLOTS) - 1;
+    let render_cap = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rand = || {{ x ^= x << 13; x ^= x >> 7; x ^= x << 17; x }};
+    let (mut some, mut none) = (0, 0);
+    let rt = Runtime::new();
+    for round in 0..200_000u32 {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        // Between nearly empty and nearly full pools.
+        let sparse = |a: u64, b: u64, c: u64, n: u32| match n % 4 {{
+            0 => a & b & c, 1 => a & b, 2 => a, _ => a | b,
+        }};
+        s.busy = sparse(rand(), rand(), rand(), round) & rand() & ALL;
+        s.unacked = rand() & rand() & rand() & rand() & ALL & !s.busy;
+        s.render_slots = sparse(rand(), rand(), rand(), round / 4) & ALL;
+        s.pool.registered_mask = sparse(rand(), rand(), rand(), round / 16) & ALL;
+        s.linked = (s.pool.registered_mask | rand() & rand() | s.busy) & ALL;
+        s.next_slot = rand() as usize % POOL_SLOTS;
+        s.waiting_unlink = [None, None];
+        let count = 1 + round as usize / 64 % 2;
+        let own = if count == 2 {{ s.render_slots }} else {{ ALL & !s.render_slots }};
+        let cap = if count == 2 {{ render_cap }} else {{ POOL_SLOTS - render_cap }};
+        let used = s.busy | s.unacked | s.pool.registered_mask;
+        let free = cap.saturating_sub((used & own).count_ones() as usize)
+            .min((ALL & !used).count_ones() as usize);
+        let take = matches!(
+            g14_v27_2_abi::pool_admission(free, count, (s.busy | s.unacked) & own != 0),
+            g14_v27_2_abi::PoolAdmission::Take);
+        let want: Vec<usize> = (0..POOL_SLOTS).map(|k| (s.next_slot + k) % POOL_SLOTS)
+            .filter(|slot| used & (1u64 << slot) == 0).take(count).collect();
+        let got = rt.free_slots(s, count).unwrap();
+        assert_eq!(got.is_some(), take);
+        assert_eq!(s.pool.registered_mask & !s.linked & !(s.busy | s.unacked), 0);
+        if let Some(got) = got {{ assert_eq!(&got[..count], &want[..]); some += 1; }} else {{ none += 1; }}
+    }}
+    assert!(some > 20_000 && none > 20_000, "some={{some}} none={{none}}");
+}}
+
+fn test_slot_search_reads_few_slots() {{
+    // Each read cleans a cache line and waits for memory. With commands that finish one after
+    // the other, a search must not read the whole pool.
+    for count in [1usize, 2] {{
+        let rt = Runtime::new();
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        for _ in 0..500 {{
+            s.pool.registered_reads.set(0);
+            let slots = rt.free_slots(s, count).unwrap().expect("nothing is in use");
+            let reads = s.pool.registered_reads.get();
+            assert!(reads <= 2 * count, "{{reads}} reads for {{count}} slots");
+            for slot in &slots[..count] {{
+                let bit = 1u64 << slot;
+                if count == 2 {{ s.render_slots |= bit; }} else {{ s.render_slots &= !bit; }}
+                s.linked |= bit;
+                s.next_slot = (slot + 1) % POOL_SLOTS;
+            }}
+        }}
     }}
 }}
 
@@ -2348,6 +2436,7 @@ fn test_unlink_deadline_ends_with_its_last_waiting_command() {{
             let s = g.as_mut().unwrap();
             s.render_slots = ((1u64 << render_cap) - 1) << compute_cap;
             s.pool.registered_mask = (1u64 << POOL_SLOTS) - 1;
+            s.linked |= s.pool.registered_mask;
         }}
         let vm = mmu::Vm::new(16);
         let first = Packet::render(vm.clone(), render::QueueRender::new());
@@ -2377,6 +2466,8 @@ fn main() {{
     test_taking_slots_leaves_the_other_budget_deadline_alone();
     test_a_budget_does_not_inherit_the_other_deadline();
     test_a_full_budget_waits_for_its_running_work();
+    test_slot_search_matches_a_full_scan();
+    test_slot_search_reads_few_slots();
     test_unlink_deadline_ends_with_its_last_waiting_command();
     test_last_free_pool_slot_waits_for_the_rest_to_settle();
     test_compute_burst_leaves_budget_for_paired_render();
@@ -2400,7 +2491,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 26 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 28 cases passed");
 }}
 '''
 
