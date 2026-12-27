@@ -1040,12 +1040,8 @@ impl SksmRenderGraph {
         spec: &ChipSpec, policy: &SksmPolicy, owner_pid: u32, ctx: &Arc<SksmContext>,
         render_stamp_slot: &Arc<StampSlot>, pair: usize,
     ) -> Result<KBox<Self>> {
-        let affinity = if spec.is_m5_family() {
-            render_cluster_affinity(pair, crate::chip::m5_board().clusters)
-        } else if pair > 0 {
-            let clusters = ddev.registration_data_with(|reg| reg.topo.num_clusters_total);
-            render_cluster_affinity(pair, clusters)
-        } else { 0 };
+        let clusters = ddev.registration_data_with(|reg| reg.topo.num_clusters_total);
+        let affinity = render_cluster_affinity(pair, clusters);
         let (slot_id, existing) = fw.checkout_sksm_render_slot()?;
         if let Some(mut sr) = existing {
             if !sr.bulk_scrub.usable() { sr.free_bulk(); }

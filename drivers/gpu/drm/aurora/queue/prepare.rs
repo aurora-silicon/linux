@@ -38,8 +38,8 @@ impl Queue {
         Ok(())
     }
     pub(super) fn g17p_render_blocks(&self, pages: [u16; 2]) -> Result<usize> {
-        let pairs = u8::try_from(self.render_pairs).map_err(|_| EINVAL)?;
-        crate::rt::g17p_render_blocks(self.num_cores, self.num_clusters, pages, pairs)
+        /* Each SksmRenderGraph owns its own freelist slot and plan pool (one pair per pool). */
+        crate::rt::g17p_render_blocks(self.num_cores, self.num_clusters, pages, 1)
     }
     pub(super) fn g17p_render_need(&self) -> Result<usize> {
         if self.spec.is_classic() || self.spec.is_m5_family() {

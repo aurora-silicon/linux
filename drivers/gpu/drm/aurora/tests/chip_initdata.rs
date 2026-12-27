@@ -82,22 +82,47 @@ mod suite {
     }
 
     #[test]
-    fn test_render_pairs_per_board() {
+    fn test_render_pairs_by_cmd_abi() {
         use queue::render_depth as rd;
         let pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
         let max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
-        eqs!(pro.render_pairs() => 1, max.render_pairs() => 2,
-            ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
-            ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
-            rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
-            rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
-        checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
-            !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
-        /* Every other command set takes exact counts, M5's and later only on two pairs. */
+        let m5 = ok!(chip::lookup_by_id(0x8142));
+        let m6 = ok!(chip::lookup_by_id(0x8152));
+        let a18_26 = ok!(chip::lookup_by_id(0x8140));
+        let a18_27 = chip::select_sksm_for_fw(a18_26, [27, 2, 0]);
+        for spec in [pro, max, m5, m6, a18_27] {
+            eqs!(spec.render_pairs() => 2, rd(spec.is_m5_family(), 2) => 32);
+            let lim = ring::RenderLimits::of(spec);
+            checks!(lim.attachments, lim.render_prior);
+        }
+        for id in [0x6040, 0x6041, 0x8140, 0x8122, 0x6030, 0x8132] {
+            let spec = ok!(chip::lookup_by_id(id));
+            eqs!(spec.render_pairs() => 1);
+        }
+        eqs!(
+            rd(true, 1) => queue::sksm_render_slots(true),
+            rd(false, 1) => 32
+        );
+        /* HAL300/HAL400 SKSM GPUs expose two render pairs with attachment tracking and exact
+         * render priors; HAL200 and Classic/Tier 3 expose one render pair here. */
         for spec in &chip::CHIPS {
-            let m5 = matches!(spec.cmd_abi, chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400);
+            let dual = matches!(
+                spec.cmd_abi,
+                chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400
+            );
+            let want_pairs = if dual { 2 } else { 1 };
+            eqs!(spec.render_pairs() => want_pairs);
             let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
-            eqs!(lim.render_prior => !m5 || spec.render_pairs() > 1);
+            eqs!(lim.render_prior => true);
+            if dual {
+                checks!(spec.has_flag(chip::CHIP_F_RENDER_ATTACHMENTS), lim.attachments);
+            }
+            let one = ring::RenderLimits::for_queue(spec, 1);
+            if spec.cmd_abi == chip::CmdAbi::SksmHal200 {
+                checks!(!one.attachments, one.render_prior);
+            } else if spec.m5.is_some() {
+                checks!(!one.render_prior);
+            }
         }
     }
 
@@ -1815,7 +1840,7 @@ mod suite {
                 => (0x8142, 'G' as u32, 24_240, 1),
             (j704.chip_id, j704.gpu_variant, j704.max_power_budget, j704.aon_ptd_records.len())
                 => (0x8142, 'G' as u32, 38_110, 4),
-            (j813.render_pairs(), j813.compute_channels()) => (1, 1),
+            (j813.render_pairs(), j813.compute_channels()) => (2, 1),
             chip::m5_operand(1) => chip::M5Operand { bank: 0xf000, tail: 0x1f000, size: 0x20000 },
             abi::root_version_word(j813, &abi::PROFILE_HAL300_27_0) => abi::ROOT_VER_COMMON26_27_0,
             abi::root_version_word(j704, &abi::PROFILE_HAL300_27_2) => abi::ROOT_VER_COMMON26_27_2,

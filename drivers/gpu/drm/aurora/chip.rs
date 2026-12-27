@@ -1592,17 +1592,6 @@ pub(crate) fn m5_board() -> &'static M5Board {
     M5_BOARDS[M5_BOARD.load(Ordering::Relaxed).min(M5_BOARDS.len() - 1)]
 }
 
-/// Render pairs an M5 board of `clusters` clusters gives one queue: two from four clusters, one
-/// below, as stock gives each owner (`pairs_for_clusters`, g17/pairs.rs:43-45; `RENDER_PAIRS_MAX`,
-/// hw/t8140.rs:445).
-pub(crate) const fn render_pairs_for_clusters(clusters: u32) -> usize {
-    if clusters >= 4 {
-        2
-    } else {
-        1
-    }
-}
-
 /// The operand state of the M5 board with `clusters` clusters (stock `CoreLayout::
 /// operand_state`), the M5 Pro's for any other count.
 pub(crate) fn m5_operand(clusters: u32) -> M5Operand {
@@ -1962,22 +1951,19 @@ impl ChipSpec {
         self.is_sksm_v26b123() && clusters >= 4 && cores <= 32
     }
 
-    /// A physical second pair needs both the firmware wait path and attachment
-    /// tracking. Keep the capability off until the complete graph is qualified.
-    pub(crate) fn queue_render_pairs(&self, clusters: u32, cores: u32) -> usize {
-        if self.cmd_abi == CmdAbi::SksmHal200 && self.firmware_render_cross_waits()
-            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS) && self.wide_pb(clusters, cores)
-            && cores == 32 && clusters == 4 {
-            2
-        } else {
-            self.render_pairs()
+    /// Render pairs one command queue may run its renders on.
+    ///
+    /// Every HAL300/HAL400 SKSM firmware exposes 32 independent TA/FS render queue pairs with
+    /// disjoint compact-VA slices and per-pair PB/freelist slots; queues claim their second
+    /// pair lazily on concurrency demand and return it under slot pressure. HAL200 (kept at
+    /// one pair pending investigation of multi-cluster J616s dual-pair hangs) and Classic/Tier
+    /// 3 use one render pair per queue here.
+    #[inline]
+    pub(crate) const fn render_pairs(&self) -> usize {
+        match self.cmd_abi {
+            CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => 2,
+            CmdAbi::SksmHal200 | CmdAbi::Classic => 1,
         }
-    }
-
-    /// Render pairs one command queue may run its renders on: its M5 board's
-    /// (`render_pairs_for_clusters`), one elsewhere.
-    pub(crate) fn render_pairs(&self) -> usize {
-        self.m5.map_or(1, |board| render_pairs_for_clusters(board.clusters))
     }
 }
 

@@ -595,8 +595,8 @@ pub(crate) fn render_scs_pages(
         crate::rt::classic::required_render_seeds(cores, clusters, &pages)?;
         return Ok(pages);
     }
-    let pairs = u8::try_from(spec.queue_render_pairs(clusters, cores)).map_err(|_| EINVAL)?;
-    let blocks = crate::rt::g17p_render_blocks(cores, clusters, pages, pairs)?;
+    /* Each SKSM render graph owns its own freelist slot and plan pool (one pair per pool). */
+    let blocks = crate::rt::g17p_render_blocks(cores, clusters, pages, 1)?;
     g17p_pool_fits(blocks)?;
     Ok(pages)
 }
@@ -718,7 +718,7 @@ impl Queue {
             core::ptr::write_bytes(ring_ptr, 0, total_ring_bo_size);
             core::ptr::write_bytes(prog_ptr.cast::<u8>(), 0, PAGE_SIZE);
         }
-        let render_pairs = spec.queue_render_pairs(num_clusters, num_cores);
+        let render_pairs = spec.render_pairs();
         let (render_live, render_scratch_fp) = if spec.is_m5_family() || render_pairs > 1 {
             let mut live = KVVec::new();
             live.resize(

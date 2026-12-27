@@ -263,13 +263,17 @@ mod suite {
             let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
             checks!(dr(&older, &one).is_ok());
         }
-        /* The M5 command set takes exact counts only on two render pairs. */
+        /* HAL300/HAL400 SKSM firmware exposes two render pairs; the M5/M6 command set accepts
+         * exact prior counts on two pairs and rejects >1 if explicitly restricted to 1. */
         let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
         let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
-        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, a18] {
-            eqs!(spec.render_pairs() => 1);
+        let m6 = ok!(chip::lookup_by_id(0x8152));
+        for spec in [ok!(chip::lookup_by_id(0x8142)), a18, m5_pro, m6] {
+            eqs!(spec.render_pairs() => 2);
+            let two = ring::RenderLimits::for_queue(spec, spec.render_pairs());
             let one = ring::RenderLimits::for_queue(spec, 1);
-            checks!(spec.m5.is_some(), dr(&prior, &one).is_ok());
+            checks!(spec.m5.is_some(), dr(&older, &two).is_ok(), dr(&prior, &two).is_ok(),
+                dr(&prior, &one).is_ok());
             eqs!(dr(&older, &one).err() => Some(EINVAL));
         }
         for bad in [
@@ -457,8 +461,9 @@ mod suite {
     #[test]
     fn test_render_exact_compute_prior_and_log() {
         use crate::queue::{
-            comp_kick_through as ckt, resolve_render_compute_deps as rdeps, CompThrough,
-            ComputeLog, ComputeMark, RenderLog, RenderMark, Through, COMPUTE_LOG, RENDER_LOG,
+            comp_kick_through as ckt, comp_kick_through_live as cktl,
+            resolve_render_compute_deps as rdeps, CompThrough, ComputeLog, ComputeMark, RenderLog,
+            RenderMark, Through, COMPUTE_LOG, RENDER_LOG,
         };
         let (mut renders, mut computes) = (0u64, 0u64);
         for _ in 0..4 {
@@ -477,19 +482,41 @@ mod suite {
         let mk = |seq, ch, kick| ComputeMark { seq, kick, stamp: seq, ch };
         for (s, c, k) in [(1, 0, 10), (2, 1, 20), (3, 0, 11), (4, 2, 30)] { log.note(mk(s, c, k)); }
         let pk = [Some((50u32, 11u64)), Some((51, 20)), Some((52, 30))];
+        let no_ret = [0u64; queue::COMPUTE_CHANNELS_MAX];
         eqs!(ckt(pk[0], log.through(2, 0)) => Some((50, 10)),
             ckt(pk[1], log.through(2, 1)) => Some((51, 20)),
-            ckt(pk[2], log.through(2, 2)) => None);
+            ckt(pk[2], log.through(2, 2)) => None,
+            cktl(pk[0], log.through(2, 0), 1) => None,
+            cktl(pk[0], log.through(2, 0), 0) => Some((50, 10)),
+            cktl(pk[0], CompThrough::Newest, 10) => Some((50, 11)));
         let (mut ta, mut fs) = ([(0u32, 0u64, 0u64); 8], [(0u32, 0u64, 0u64); 4]);
         type Dep = (u32, u64, u64);
-        type Case<'a> = (Option<u64>, Option<u64>, bool, &'a [Dep], &'a [Dep]);
-        let cases: [Case<'_>; 3] = [
-            (Some(2), Some(4), false, &[(50, 10, 1), (51, 20, 1)], &[(50, 11, 1), (52, 30, 1)]),
-            (None, Some(2), true, &[(50, 10, 1), (51, 20, 1)], &[]),
-            (Some(2), Some(4), true, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+        type Case<'a> = (
+            [u64; queue::COMPUTE_CHANNELS_MAX],
+            Option<u64>,
+            Option<u64>,
+            bool,
+            &'a [Dep],
+            &'a [Dep],
+        );
+        let cases: [Case<'_>; 6] = [
+            (
+                no_ret, Some(2), Some(4), false, &[(50, 10, 1), (51, 20, 1)],
+                &[(50, 11, 1), (52, 30, 1)],
+            ),
+            (no_ret, None, Some(2), true, &[(50, 10, 1), (51, 20, 1)], &[]),
+            (no_ret, Some(2), Some(4), true, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+            /* Channel 0 stamp 1 retired while stamp 3 is still in flight: skip retired TA dep
+             * (stamp 1) while preserving live FS dep (stamp 3) and sibling deps. */
+            ([1, 0, 0], Some(2), Some(4), false, &[(51, 20, 1)], &[(50, 11, 1), (52, 30, 1)]),
+            /* Both stamp 1 (ch0) and stamp 2 (ch1) retired: promoted frag dep skips both. */
+            ([1, 2, 0], None, Some(2), true, &[], &[]),
+            /* Stamp 1 retired on ch0 and stamp 2 on ch1; target 4 still waits on ch0 stamp 3
+             * and ch2 stamp 4. */
+            ([1, 2, 0], Some(2), Some(4), true, &[(50, 11, 1), (52, 30, 1)], &[]),
         ];
-        for (tt, ft, prom, wta, wfs) in cases {
-            let (tn, fn_) = rdeps(&log, &pk, tt, ft, prom, 1, &mut ta, &mut fs);
+        for (ret, tt, ft, prom, wta, wfs) in cases {
+            let (tn, fn_) = rdeps(&log, &pk, &ret, tt, ft, prom, 1, &mut ta, &mut fs);
             eqs!(tn => wta.len(), &ta[..tn] => wta, fn_ => wfs.len(), &fs[..fn_] => wfs);
         }
         let (mut long, n) = (ok!(ComputeLog::new()), COMPUTE_LOG as u64 + 3);
@@ -760,17 +787,20 @@ mod suite {
 
     #[test]
     fn test_hal200_render_topology() {
-        let mut wide = *ok!(chip::lookup_by_id(0x6041));
-        wide.flags |= chip::CHIP_F_RENDER_ATTACHMENTS;
-        for (clusters, cores, pairs) in [(4, 32, 2), (4, 40, 1), (2, 20, 1), (4, 0, 1)] {
-            eqs!(wide.queue_render_pairs(clusters, cores) => pairs);
-            let lim = ring::RenderLimits::for_queue(&wide, pairs);
-            eqs!(lim.render_prior => true, lim.attachments => pairs == 2);
+        for id in [0x6040, 0x6041, 0x8140] {
+            let spec = ok!(chip::lookup_by_id(id));
+            eqs!(spec.render_pairs() => 1);
+            let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
+            let of = ring::RenderLimits::of(spec);
+            eqs!(lim.render_prior => true, lim.attachments => false,
+                of.render_prior => true, of.attachments => false);
         }
-        wide.flags &= !chip::CHIP_F_RENDER_CROSS_WAITS;
-        eqs!(wide.queue_render_pairs(4, 32) => 1);
-        for id in [0x8122, 0x8132, 0x6040, 0x8140] {
-            eqs!(ok!(chip::lookup_by_id(id)).queue_render_pairs(4, 32) => 1);
+        /* Per-graph pool sizing keeps 40-core M4 Max ray-query scratch within pool limits. */
+        let m4_max = ok!(chip::lookup_by_id(0x6041));
+        eqs!(queue::render_scs_pages(m4_max, 40, 4, [0x0130_0000_6001_0070; 2])
+            => Ok([989, 989]));
+        for id in [0x8122, 0x8132] {
+            eqs!(ok!(chip::lookup_by_id(id)).render_pairs() => 1);
         }
     }
 

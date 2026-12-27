@@ -210,13 +210,16 @@ mod render_overlap_tests {
     }
     #[test]
     fn test_first_graph_outranks_second_ones() {
-        /* The M5 Max waits for a second graph to come back, the M5 Pro has none. */
-        let serves = |cores_id, core_id| {
-            let pairs = crate::chip::select_t6050(cores_id, core_id).unwrap().render_pairs();
-            [Park::Render, Park::Qid].map(|park| second_graph_serves(park, pairs))
-        };
-        assert_eq!(serves(0x0b04_1100, 0x0011_040a), [true, false]);
-        assert_eq!(serves(0x0b03_1100, 0x0011_020a), [false, false]);
+        /* HAL300/HAL400 SKSM GPUs have two render pairs and reclaim a second render graph first
+         * when another queue waits for its first; HAL200 and Classic/Tier 3 have one. */
+        let serves = |pairs| [Park::Render, Park::Qid].map(|park| second_graph_serves(park, pairs));
+        for spec in &crate::chip::CHIPS {
+            let dual = matches!(
+                spec.cmd_abi,
+                crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400
+            );
+            assert_eq!(serves(spec.render_pairs()), [dual, false]);
+        }
         /* While a queue waits, a busy client starts nothing on its second graph, so it runs dry.
          * It fills its first one as a queue does that never had a second. */
         let depth = render_depth(true, 2);

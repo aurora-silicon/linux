@@ -64,7 +64,7 @@ mod suite {
         );
         eqs!(
             (g18.chip_id, g18.gpu_variant, g18.hal_gen) => (0x8152, 0x47, 400),
-            (g18.render_pairs(), g18.compute_channels()) => (1, 1),
+            (g18.render_pairs(), g18.compute_channels()) => (2, 1),
             chip::M5_J873.operand.bank => 0x18400,
             chip::M5_J873.operand.tail => 0x31800,
             chip::M5_J873.operand.size => 0x34000,

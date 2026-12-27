@@ -347,8 +347,8 @@ pub(crate) fn independent_render_burst(cmds: &[DecodedCmd], ci: usize) -> bool {
     false
 }
 
-pub(super) fn promote_frag_compute_to_ta(is_m5: bool, pairs: usize, other_busy: bool) -> bool {
-    is_m5 && pairs > 1 && other_busy
+pub(super) fn promote_frag_compute_to_ta(ordered_partial: bool, pairs: usize, other_busy: bool) -> bool {
+    ordered_partial && pairs > 1 && other_busy
 }
 
 pub(super) const RENDER_SIBLING_BACKLOG: usize = 1;
@@ -796,9 +796,21 @@ pub(crate) fn comp_kick_through(
     }
 }
 
+pub(crate) fn comp_kick_through_live(
+    last: Option<(u32, u64)>, through: CompThrough, retired: u64,
+) -> Option<(u32, u64)> {
+    match through {
+        CompThrough::Nothing => None,
+        CompThrough::At(m) if m.stamp <= retired => None,
+        CompThrough::At(m) => last.map(|(qid, ts)| (qid, ts.min(m.kick))),
+        CompThrough::Newest => last,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_render_compute_deps(
     comp_log: &ComputeLog, prior_comp_kicks: &[Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
+    comp_retired: &[u64; COMPUTE_CHANNELS_MAX],
     ta_target: Option<u64>, frag_target: Option<u64>, promote_frag_to_ta: bool, dep_class: u64,
     ta_out: &mut [(u32, u64, u64)], fs_out: &mut [(u32, u64, u64)],
 ) -> (usize, usize) {
@@ -807,8 +819,10 @@ pub(crate) fn resolve_render_compute_deps(
     let mut fs_n = 0usize;
     for (ch, &last) in prior_comp_kicks.iter().enumerate() {
         let Some((qid, latest_ts)) = last else { continue; };
-        let ta_kick =
-            eff_ta.and_then(|t| comp_kick_through(Some((qid, latest_ts)), comp_log.through(t, ch)));
+        let retired = comp_retired[ch];
+        let ta_kick = eff_ta.and_then(|t| {
+            comp_kick_through_live(Some((qid, latest_ts)), comp_log.through(t, ch), retired)
+        });
         if let Some((cqid, cts)) = ta_kick {
             if let Some(slot) = ta_out.get_mut(ta_n) {
                 *slot = (cqid, cts, dep_class);
@@ -816,8 +830,9 @@ pub(crate) fn resolve_render_compute_deps(
             }
         }
         if !promote_frag_to_ta && frag_target > ta_target {
-            if let Some((cqid, cts)) = frag_target
-                .and_then(|t| comp_kick_through(Some((qid, latest_ts)), comp_log.through(t, ch))) {
+            if let Some((cqid, cts)) = frag_target.and_then(|t| {
+                comp_kick_through_live(Some((qid, latest_ts)), comp_log.through(t, ch), retired)
+            }) {
                 if ta_kick.is_none_or(|(_, tk)| cts > tk) {
                     if let Some(slot) = fs_out.get_mut(fs_n) {
                         *slot = (cqid, cts, dep_class);

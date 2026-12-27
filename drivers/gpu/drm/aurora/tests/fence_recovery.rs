@@ -2524,6 +2524,53 @@ mod suite {
     }
 
     #[test]
+    fn test_j813_last_fragment_cross_vm_multi_pair() {
+        let mut tracker = fw::J813LastFragment::new();
+        let mut out = [(0u32, 0u64); fw::J813_LAST_FRAG_MAX];
+        /* Empty tracker requires no wait. */
+        eqs!(tracker.waits_for(1, 10, 0, 1, &mut out) => 0, tracker.latest_token() => 0);
+        /* Same VM using two render pairs overlaps freely without cross-pair serialization. */
+        tracker.record(1, 10, 1, 100);
+        eqs!(tracker.waits_for(1, 10, 2, 3, &mut out) => 0);
+        tracker.record(1, 10, 3, 101);
+        eqs!(tracker.waits_for(1, 10, 0, 1, &mut out) => 0);
+        /* Updating an active pair updates its timestamp in place. */
+        tracker.record(1, 10, 1, 200);
+        /* Cross-VM switch waits on every active fragment pair of the previous VM. */
+        let n = tracker.waits_for(1, 20, 4, 5, &mut out);
+        eqs!(n => 2, out[0] => (1, 200), out[1] => (3, 101));
+        /* Clearing one QID via mask leaves the remaining live pair intact. */
+        checks!(tracker.clear_mask(1u128 << 1), !tracker.clear_mask(1u128 << 99));
+        let n = tracker.waits_for(1, 20, 4, 5, &mut out);
+        eqs!(n => 1, out[0] => (3, 101), tracker.latest_token() => fw::j813_fragment_token(3, 101));
+        /* Once VM 20 publishes, VM 10 waits only on VM 20's fragment kick. */
+        tracker.record(1, 20, 5, 300);
+        let n = tracker.waits_for(1, 10, 0, 1, &mut out);
+        eqs!(n => 1, out[0] => (5, 300));
+        /* Full clear drops tracked kicks. */
+        tracker.clear();
+        eqs!(tracker.waits_for(1, 10, 0, 1, &mut out) => 0, tracker.latest_token() => 0);
+        /* GPU reset invalidates pre-reset fragment kicks. */
+        tracker.record(1, 20, 5, 300);
+        eqs!(tracker.waits_for(2, 10, 0, 1, &mut out) => 0);
+        /* Overflow past J813_LAST_FRAG_MAX distinct QIDs in one VM folds the oldest slot
+         * transitively so a subsequent VM switch still orders behind every active kick. */
+        for i in 0..fw::J813_LAST_FRAG_MAX as u32 {
+            let fs = 2 * i + 1;
+            eqs!(tracker.waits_for(2, 30, 2 * i, fs, &mut out) => 0);
+            tracker.record(2, 30, fs, 500 + u64::from(i));
+        }
+        let extra_ta = 2 * fw::J813_LAST_FRAG_MAX as u32;
+        let extra_fs = extra_ta + 1;
+        let n = tracker.waits_for(2, 30, extra_ta, extra_fs, &mut out);
+        eqs!(n => 1, out[0] => (1, 500));
+        tracker.record(2, 30, extra_fs, 600);
+        let n = tracker.waits_for(2, 40, 64, 65, &mut out);
+        eqs!(n => fw::J813_LAST_FRAG_MAX, out[0] => (3, 501),
+            out[fw::J813_LAST_FRAG_MAX - 1] => (extra_fs, 600));
+    }
+
+    #[test]
     fn test_sksm_wedge_tracker() {
         use fw::{
             SksmWedgeAction, SksmWedgeTracker, SKSM_WEDGE_MAX_GAP_NS, SKSM_WEDGE_MIN_ASIDS,

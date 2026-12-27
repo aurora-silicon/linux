@@ -488,9 +488,16 @@ impl Queue {
             fs_comp_deps: &mut [(u32, u64, u64); COMPUTE_CHANNELS_MAX],
         ) -> (Option<Fence>, usize, usize) {
             let mut prior_comp_kicks = [None; COMPUTE_CHANNELS_MAX];
-            if q.stamp_slot.in_flight() > 0 { prior_comp_kicks[0] = g.last_comp_kick[0]; }
+            let mut comp_retired = [u64::MAX; COMPUTE_CHANNELS_MAX];
+            if q.stamp_slot.in_flight() > 0 {
+                prior_comp_kicks[0] = g.last_comp_kick[0];
+                comp_retired[0] = q.stamp_slot.retired_lockless();
+            }
             for (ch, sib) in g.sksm_siblings.iter().enumerate() {
-                if sib.slot.in_flight() > 0 { prior_comp_kicks[ch + 1] = g.last_comp_kick[ch + 1]; }
+                if sib.slot.in_flight() > 0 {
+                    prior_comp_kicks[ch + 1] = g.last_comp_kick[ch + 1];
+                    comp_retired[ch + 1] = sib.slot.retired_lockless();
+                }
             }
             let (ta_comp_target, frag_comp_target) = ring::render_compute_targets(cmd);
             let producer = (!is_m5_pre).then(|| ta_comp_target.max(frag_comp_target))
@@ -502,8 +509,10 @@ impl Queue {
                 });
             let comp_dep_class = render_wait_on_compute_class(is_m5_pre);
             let (ta_comp_n, fs_comp_n) = resolve_render_compute_deps(
-                &g.comp_log, &prior_comp_kicks, ta_comp_target, frag_comp_target,
-                promote_frag_compute_to_ta(is_m5_pre, q.render_pairs, other_busy),
+                &g.comp_log, &prior_comp_kicks, &comp_retired, ta_comp_target, frag_comp_target,
+                promote_frag_compute_to_ta(
+                    q.spec.ordered_partial_renders(), q.render_pairs, other_busy,
+                ),
                 comp_dep_class, ta_comp_deps, fs_comp_deps,
             );
             (producer, ta_comp_n, fs_comp_n)
@@ -985,11 +994,15 @@ impl Queue {
             hazards: &[Option<(u32, u64)>; RENDER_PAIRS_MAX], ta_comp_deps: &[(u32, u64, u64)],
             j813: bool, g17d: bool, prio: u8, kick_ts: u64, prev_ts: u64,
             ke_off: usize, ta_desc_fw_va: u64, ta_desc_low_va: u64, qos_slot: u32,
-            ta_rce: cmd::KickSlots, ray_scratch: bool, last: u64,
+            ta_rce: cmd::KickSlots, ray_scratch: bool,
+            last_fragment: Option<&crate::fw::J813LastFragment>, prep_rgen: u64, vm_id: u32,
         ) {
+            const TA_DEPS_CAP: usize =
+                2 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS
+                + crate::fw::J813_LAST_FRAG_MAX;
+            const _: () = assert!(TA_DEPS_CAP <= 30);
             let is_m5 = sr.is_m5;
-            let mut ta_deps = [(0u32, 0u64, 0u64);
-                1 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
+            let mut ta_deps = [(0u32, 0u64, 0u64); TA_DEPS_CAP];
             let mut ta_deps_len = 0usize;
             if let Some(wait_ts) = m5_order.ta_wait_ts {
                 ta_deps[ta_deps_len] = (sr.fs_qid, wait_ts, 2u64);
@@ -1016,15 +1029,15 @@ impl Queue {
             if j813 {
                 /*
                  * J813 common26: every TA/3D wait takes class 1, except
-                 * cross-pair TA wait (class 2).
+                 * cross-VM fragment serialization waits (class 2).
                  */
                 for dep in &mut ta_deps[..ta_deps_len] {
                     dep.2 = 1;
                 }
-                if last != 0 {
-                    let lqid = (last >> 40) as u32;
-                    let lts = last & ((1u64 << 40) - 1);
-                    if lqid != sr.fs_qid && lqid != sr.ta_qid {
+                if let Some(last) = last_fragment {
+                    let mut waits = [(0u32, 0u64); crate::fw::J813_LAST_FRAG_MAX];
+                    let n = last.waits_for(prep_rgen, vm_id, sr.ta_qid, sr.fs_qid, &mut waits);
+                    for &(lqid, lts) in &waits[..n] {
                         if let Some(slot) = (0..ta_deps_len).find(|&i| ta_deps[i].0 == lqid) {
                             if lts.wrapping_sub(ta_deps[slot].1) < (1u64 << 39) {
                                 ta_deps[slot].1 = lts;
@@ -1088,17 +1101,18 @@ impl Queue {
                 qos_share,
             );
         };
-        // The next render's tiling waits for this one's fragment kick, whoever submits it. Held from
-        // reading the last kick until this one is published, so that two queues cannot both wait
-        // for the same older kick and then overlap each other.
+        // Another VM's next tiling kick waits for every active fragment kick this VM published,
+        // while same-VM render pairs overlap freely. Held from reading the previous VM's kicks
+        // until this one is published, so two VMs cannot both wait for the same older kick and
+        // then overlap each other.
         let mut last_fragment = j813.then(|| self.fw.j813_last_fragment.lock());
-        let last = last_fragment.as_ref().map_or(0, |last| **last);
         if is_m5 {
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
-                cmd.render_ray[0].scratch.enabled(), last,
+                cmd.render_ray[0].scratch.enabled(), last_fragment.as_deref(), prep_rgen,
+                self.vm.id,
             );
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
@@ -1115,7 +1129,8 @@ impl Queue {
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
-                cmd.render_ray[0].scratch.enabled(), last,
+                cmd.render_ray[0].scratch.enabled(), last_fragment.as_deref(), prep_rgen,
+                self.vm.id,
             );
             publish_qos(sr);
             if sr.registered != Some(prio) {
@@ -1217,7 +1232,7 @@ impl Queue {
                 may_defer_doorbell(true, rend_busy, cmds.get(ci + 1), false),
             );
             if let Some(mut last) = last_fragment.take() {
-                *last = crate::fw::j813_fragment_token(sr.fs_qid, kick_ts);
+                last.record(prep_rgen, self.vm.id, sr.fs_qid, kick_ts);
             }
         } else {
             shim::dsb_st();

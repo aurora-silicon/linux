@@ -532,7 +532,7 @@ impl Firmware {
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
-                j813_last_fragment <- new_mutex!(0),
+                j813_last_fragment <- new_mutex!(J813LastFragment::new()),
                 sksm_last_retire_ns: AtomicU64::new(0),
                 sksm_wedge <- new_mutex!(SksmWedgeTracker::new()),
                 qids <- new_spinlock_irq!(QidPool {

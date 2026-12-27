@@ -1471,7 +1471,7 @@ impl Firmware {
             now_ns / 1_000_000
         };
         let last_frag = if self.spec.is_j813_forms() {
-            *self.j813_last_fragment.lock()
+            self.j813_last_fragment.lock().latest_token()
         } else {
             0
         };
