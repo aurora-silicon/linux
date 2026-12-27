@@ -18053,6 +18053,44 @@ mod tests {
     }
 
     #[test]
+    fn test_j813_last_fragment_lifecycle() {
+        let ts = 0x12_3456_789au64;
+        let tok = fw::j813_fragment_token(77, ts | (0xffu64 << 40));
+        eqs!(
+            tok => (77u64 << 40) | ts,
+            fw::j813_fragment_qid(0) => None,
+            fw::j813_fragment_qid(tok) => Some(77),
+        );
+
+        let mut last = 0u64;
+        checks!(!fw::j813_clear_last_fragment_mask(&mut last, u128::MAX));
+        eqs!(last => 0);
+
+        /* Unrelated QIDs never clear a live cross-pair barrier. */
+        last = tok;
+        checks!(!fw::j813_clear_last_fragment_mask(&mut last, (1u128 << 11) | (1u128 << 29)));
+        eqs!(last => tok);
+
+        /* Matching QID in mask clears the stale barrier. */
+        checks!(fw::j813_clear_last_fragment_mask(&mut last, (1u128 << 29) | (1u128 << 77)));
+        eqs!(last => 0);
+
+        /* QID 0 with non-zero kick_ts is encoded as non-zero and clears cleanly on bit 0. */
+        last = fw::j813_fragment_token(0, 1);
+        eqs!(fw::j813_fragment_qid(last) => Some(0));
+        checks!(
+            !fw::j813_clear_last_fragment_mask(&mut last, 1u128 << 1),
+            fw::j813_clear_last_fragment_mask(&mut last, 1u128 << 0),
+        );
+        eqs!(last => 0);
+
+        /* Out-of-range QID (>= 128) is ignored without shifting overflow. */
+        last = fw::j813_fragment_token(128, 5);
+        checks!(!fw::j813_clear_last_fragment_mask(&mut last, u128::MAX));
+        eqs!(last => fw::j813_fragment_token(128, 5));
+    }
+
+    #[test]
     fn test_t8152_g18g_spec_and_27_2_initdata() {
         let g18 = ok!(chip::lookup_by_id(0x8152));
         checks!(
