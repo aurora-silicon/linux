@@ -537,6 +537,45 @@ static void removal_and_generic(void)
 	puts("PASS: root-hub references, already-exited removal and ordinary generic core exit");
 }
 /* A host kept on its router's tunnel takes a new role only after the router's sleep. */
+/* A failed wake leaves the old host registered while its PHY holds reset. */
+static void late_role(void)
+{
+	const enum usb_role roles[] = { USB_ROLE_HOST, USB_ROLE_NONE, USB_ROLE_DEVICE };
+	struct fixture f;
+
+	for (int native = 0; native < 2; native++) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(roles); i++) {
+			enum usb_role target = roles[i];
+
+			initial(&f, 1, false, false);
+			f.apple.sleep_dead = true;
+			f.apple.sleep_t6050 = native;
+			f.apple.sleep_role_pending = true;
+			f.apple.sleep_role = DWC3_APPLE_NO_CABLE;
+			native_retries = 0;
+			phy_retries = 0;
+			reset_release = -ENODEV;
+			assert(role(&f, target) == -ENODEV);
+			assert(f.apple.sleep_dead && f.apple.sleep_t6050 == native &&
+			       !host_exits && !callback_calls && !starts && !f.apple.lock);
+			reset_release = 1;
+			assert(!role(&f, target));
+			assert(!f.apple.sleep_dead && !f.apple.sleep_t6050 &&
+			       !f.apple.sleep_role_pending && host_exits == 1);
+			assert(native_retries == (native ? 2 : 0) &&
+			       phy_retries == (native ? 0 : 2));
+			assert(f.apple.state == dwc3_apple_state_for_role(target));
+			if (target != USB_ROLE_NONE) {
+				assert(starts == 1 && !role(&f, target));
+				assert(starts == 1 && host_exits == 1);
+				assert(!role(&f, USB_ROLE_NONE));
+			}
+			clean(&f);
+		}
+	}
+	reset_release = 0;
+	puts("PASS: live roles wait for the owning PHY and retire the old host once");
+}
 static void tunnel_role(void)
 {
 	struct fixture f;
@@ -575,6 +614,7 @@ int main(int argc, char **argv)
 	retained_dp_restart();
 	removal_and_generic();
 	tunnel_role();
+	late_role();
 	puts("PASS: Apple teardown actual-function qualification");
 	return 0;
 }
