@@ -4,7 +4,7 @@
 
 use super::*;
 
-pub(super) const COMPUTE_CHANNELS_MAX: usize = 3;
+pub(crate) const COMPUTE_CHANNELS_MAX: usize = 3;
 pub(super) const RENDER_PAIRS_MAX: usize = 2;
 pub(super) const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX + FOREIGN_TS_MAX;
 const _: () = assert!(OUT_LEAVES == 8);
@@ -12,6 +12,37 @@ pub(super) const SIBLING_MIN_IN_FLIGHT: usize = 2;
 pub(super) const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
 pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
     (if is_m5 { shared } else { local }) as u32
+}
+
+pub(crate) enum ComputeChannelPick {
+    Channel(usize),
+    VisibilityBarrier(Fence),
+}
+
+#[inline]
+pub(crate) fn select_sksm_compute_channel<'a>(
+    spec: &ChipSpec, cmd: &DecodedCmd, has_siblings: bool,
+    vis: &[ComputeVisibility; COMPUTE_CHANNELS_MAX],
+    mut sibling_slot: impl FnMut(usize) -> Option<&'a StampSlot>,
+    pick: impl FnOnce() -> usize,
+) -> ComputeChannelPick {
+    if spec.is_classic() || !has_siblings {
+        return ComputeChannelPick::Channel(0);
+    }
+    if cmd.compute.prior_compute != 0 && spec.compute_visible_completion() {
+        for i in 0..COMPUTE_CHANNELS_MAX - 1 {
+            let Some(slot) = sibling_slot(i) else { break; };
+            if let Some(f) = vis[i + 1].pending(slot) {
+                return ComputeChannelPick::VisibilityBarrier(f);
+            }
+        }
+    }
+    let cost = cmd.compute.compute_flags & ring::COST_MASK;
+    if cost != 0 || spec.compute_channels() > 1 {
+        ComputeChannelPick::Channel(pick())
+    } else {
+        ComputeChannelPick::Channel(0)
+    }
 }
 
 pub(crate) fn pick_compute_channel(
