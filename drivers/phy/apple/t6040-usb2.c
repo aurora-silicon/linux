@@ -3970,8 +3970,12 @@ int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy)
 			"USB changed for the sleep (USB3 %d, PIPE %d, DP %d/%d, CIO %d, because:%s): refusing it\n",
 			tphy->usb3_up, tphy->pipe_switched, tphy->dp_alt, tphy->dp_up,
 			tphy->cio_up, why);
-		/* Nothing in hardware was touched; keep sleep_ret 0 so unwind resumes xHCI. */
-		tphy->sleep_ret = 0;
+		/*
+		 * Nothing in hardware was touched, so what sleep_ret says of the
+		 * controller still holds for the unwind's xHCI resume: 0 since the
+		 * prepare, or APPLE_ATCPHY_SLEEP_RESET since a dark wake, whose core
+		 * setup overwrote the glue's sleep marker.
+		 */
 		return -EBUSY;
 	}
 
