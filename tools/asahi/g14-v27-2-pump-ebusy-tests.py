@@ -110,6 +110,7 @@ def build_harness(mutation=None):
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
         'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
+        'log_timeout_snapshot': extract_item(rt_impl, '    fn log_timeout_snapshot('),
         'log_silent_hang': extract_item(rt_impl, '    fn log_silent_hang('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
@@ -223,6 +224,10 @@ def build_harness(mutation=None):
         rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(
             old, 'let expired = true', 1,
         )
+    elif mutation == 'skip-render-snapshot-check':
+        old = '&& doomed.is_none() && !snapshot'
+        assert old in rt_methods['retire_render_head']
+        rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(old, '&& false', 1)
     elif mutation is not None:
         raise ValueError(f'unknown mutation: {mutation}')
 
@@ -594,6 +599,7 @@ mod gpu {{
         pub compute_retired: Arc<AtomicU32>,
         pub compute_stamp: Arc<AtomicU32>,
         pub phase_one_at: Option<i64>,
+        pub snapshot_ms: i64,
         pub report_at: Option<i64>,
         pub render_done_at: Option<i64>,
         pub render_done_flags: Arc<[AtomicBool; 2]>,
@@ -616,6 +622,7 @@ mod gpu {{
                 compute_retired: Arc::new(AtomicU32::new(0)),
                 compute_stamp: Arc::new(AtomicU32::new(0)),
                 phase_one_at: None,
+                snapshot_ms: 0,
                 report_at: None,
                 render_done_at: None,
                 render_done_flags: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
@@ -706,7 +713,7 @@ mod gpu {{
             Ok(u32::from(self.phase_one_at.is_some_and(|at| super::NOW_US.load(Ordering::SeqCst) >= at)))
         }}
         pub fn firmware_running(&self) -> Result<u32> {{ Ok(0) }}
-        pub fn log_timeout(&self, _dev: &()) {{}}
+        pub fn log_timeout(&self, _dev: &()) {{ super::advance_ms(self.snapshot_ms); }}
     }}
 
     pub struct GpuManagerG14V13_5 {{
@@ -1917,6 +1924,31 @@ fn test_late_render_completion_without_interrupt(send_err: Option<Error>) {{
     assert!(state.rendering.is_empty());
 }}
 
+fn test_render_snapshot_completion(phase_one: bool) {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
+    rt.submit(pkt.clone()).unwrap();
+    let at = NOW_US.load(Ordering::SeqCst) + (COMMAND_TIMEOUT_MS + PHASE1_WAIT_MS + 1) * 1000;
+    {{
+        let mut guard = rt.state.lock();
+        let state = guard.as_mut().unwrap();
+        state.root.snapshot_ms = 1;
+        state.root.render_done_at = Some(at);
+        if phase_one {{ state.root.phase_one_at = Some(at); }}
+    }}
+    fire_watchdog(&rt, COMMAND_TIMEOUT_MS);
+    assert_eq!(NOW_US.load(Ordering::SeqCst), at);
+    // The stub returns EIO on entry into recovery. Phase 1 outranks both completions.
+    assert_eq!(pkt.outcome(), Some(if phase_one {{ Err(EIO) }} else {{ Ok(()) }}));
+    assert_eq!(device_loss_reports(), 0);
+    let guard = rt.state.lock();
+    let state = guard.as_ref().unwrap();
+    assert_eq!(state.peer.kicks.len(), 4);
+    assert_eq!(state.root.render_published.load(Ordering::SeqCst), 2);
+    assert_eq!(state.rendering.len(), usize::from(phase_one));
+}}
+
 fn test_phase_one_without_interrupt(delay_ms: i64) {{
     reset_clock();
     let rt = Runtime::new();
@@ -2406,6 +2438,8 @@ fn main() {{
     test_late_render_completion_without_interrupt(Some(EIO));
     test_phase_one_without_interrupt(0);
     test_phase_one_without_interrupt(PHASE1_WAIT_MS);
+    test_render_snapshot_completion(false);
+    test_render_snapshot_completion(true);
     test_silent_render_keeps_both_engines_owned();
     test_silent_fragment_timeout_reports_device_loss_once();
     test_multi_command_packet_inflight_prefix_hang_still_poisons_vm();
@@ -2417,7 +2451,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 29 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 31 cases passed");
 }}
 '''
 

@@ -1068,7 +1068,7 @@ ASAHI_TESTS = {
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
                                    'early-empty-retire', 'keep-ebusy-wait-on-urgent-front',
                                    'no-render-watchdog', 'restart-render-budget',
-                                   'skip-render-deadline-recheck'), out()),
+                                   'skip-render-deadline-recheck', 'skip-render-snapshot-check'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
