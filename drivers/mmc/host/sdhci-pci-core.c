@@ -2053,6 +2053,9 @@ static int sdhci_pci_runtime_suspend(struct device *dev)
 	if (!chip)
 		return 0;
 
+	if (pci_dev_is_disconnected(chip->pdev))
+		return -ENODEV;
+
 	if (chip->fixes && chip->fixes->runtime_suspend)
 		return chip->fixes->runtime_suspend(chip);
 
@@ -2065,6 +2068,9 @@ static int sdhci_pci_runtime_resume(struct device *dev)
 
 	if (!chip)
 		return 0;
+
+	if (pci_dev_is_disconnected(chip->pdev))
+		return -ENODEV;
 
 	if (chip->fixes && chip->fixes->runtime_resume)
 		return chip->fixes->runtime_resume(chip);
@@ -2261,13 +2267,20 @@ remove:
 
 static void sdhci_pci_remove_slot(struct sdhci_pci_slot *slot)
 {
-	int dead;
-	u32 scratch;
+	struct sdhci_host *host = slot->host;
+	bool dead;
 
-	dead = 0;
-	scratch = readl(slot->host->ioaddr + SDHCI_INT_STATUS);
-	if (scratch == (u32)-1)
-		dead = 1;
+	if (pci_dev_is_disconnected(slot->chip->pdev)) {
+		unsigned long flags;
+
+		/* A retrained link can already lead to a replacement device. */
+		spin_lock_irqsave(&host->lock, flags);
+		host->flags |= SDHCI_DEVICE_DEAD;
+		spin_unlock_irqrestore(&host->lock, flags);
+		dead = true;
+	} else {
+		dead = readl(host->ioaddr + SDHCI_INT_STATUS) == U32_MAX;
+	}
 
 	if (slot->chip->fixes && slot->chip->fixes->remove_host)
 		slot->chip->fixes->remove_host(slot, dead);
