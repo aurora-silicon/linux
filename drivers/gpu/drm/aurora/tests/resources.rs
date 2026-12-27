@@ -303,7 +303,8 @@ mod suite {
     fn test_process_pool_shares() {
         use file::{may_take as mt, share_reserve as sr, QuotaKind as Q};
         checks!(mt(0, 31, 32, false), mt(16, 16, 32, false), !mt(16, 28, 32, false),
-            mt(16, 20, 32, false), mt(27, 27, 32, true), !mt(28, 28, 32, true));
+            mt(16, 20, 32, false), mt(27, 27, 32, true), !mt(28, 28, 32, true),
+            mt(83, 83, 96, true), !mt(84, 84, 96, true));
         eqs!(sr(20) => 2, sr(4) => 1);
         let spec = ok!(chip::lookup_by_id(0x8132));
         let (quota, mut held) = (ok!(file::FileQuota::new(spec)), KVec::new());
@@ -315,11 +316,56 @@ mod suite {
         drop(q); drop(ok!(quota.claim(Q::Vm))); drop(held); eqs!(quota.held(Q::Vm) => 0);
         let mut qs = KVec::new();
         for _ in 0..chip::MAX_QUEUE_POOL { ok!(qs.push(ok!(quota.claim(Q::Queue)), GFP_KERNEL)); }
+        drop(qs);
+        let (proc_a, proc_b) = (1usize, 2usize);
+        let (mut qa, mut qb) = (KVec::new(), KVec::new());
+        for _ in 0..16 {
+            ok!(qa.push(ok!(quota.claim_as(proc_a, None, Q::Queue)), GFP_KERNEL));
+        }
+        for _ in 0..12 {
+            ok!(qb.push(ok!(quota.claim_as(proc_b, None, Q::Queue)), GFP_KERNEL));
+        }
+        eqs!(quota.claim_as(proc_a, None, Q::Queue).err() => Some(ENOSPC));
+        for _ in 0..4 {
+            ok!(qb.push(ok!(quota.claim_as(proc_b, None, Q::Queue)), GFP_KERNEL));
+        }
+        eqs!(quota.claim_as(proc_b, None, Q::Queue).err() => Some(ENOSPC));
+        drop(qb);
+        for _ in 0..16 {
+            ok!(qa.push(ok!(quota.claim_as(proc_a, None, Q::Queue)), GFP_KERNEL));
+        }
+        drop(qa);
+        let sqs = quota.pool(Q::SksmQueue);
+        eqs!(sqs as usize => fw::SKSM_QUEUE_LIMIT, sr(sqs) => 12);
+        let (mut sqa, mut sqb) = (KVec::new(), KVec::new());
+        while let Ok(c) = quota.claim_as(proc_a, None, Q::SksmQueue) {
+            ok!(sqa.push(c, GFP_KERNEL));
+        }
+        eqs!(sqa.len() as u32 => sqs - sr(sqs), sqa.len() as u32 => 84);
+        eqs!(quota.claim_as(proc_a, None, Q::SksmQueue).err() => Some(ENOSPC));
+        for _ in 0..sr(sqs) {
+            ok!(sqb.push(ok!(quota.claim_as(proc_b, None, Q::SksmQueue)), GFP_KERNEL));
+        }
+        eqs!(sqb.len() as u32 => 12);
+        eqs!(quota.claim_as(proc_a, None, Q::SksmQueue).err() => Some(ENOSPC));
+        for _ in sr(sqs)..(sqs / 2) {
+            ok!(sqb.push(ok!(quota.claim_as(proc_b, None, Q::SksmQueue)), GFP_KERNEL));
+        }
+        eqs!(sqb.len() as u32 => sqs / 2);
+        eqs!(quota.claim_as(proc_b, None, Q::SksmQueue).err() => Some(ENOSPC));
+        drop((sqa, sqb));
+        checks!(
+            queue::park_owner_matches(Some(10), None),
+            queue::park_owner_matches(None, None),
+            queue::park_owner_matches(Some(10), Some(10)),
+            !queue::park_owner_matches(Some(20), Some(10)),
+            !queue::park_owner_matches(None, Some(10)),
+        );
         let (pairs, mut held_p) = (quota.pool(Q::ClassicRenderPair), KVec::new());
         while let Ok(c) = quota.claim(Q::ClassicRenderPair) { ok!(held_p.push(c, GFP_KERNEL)); }
         eqs!(held_p.len() as u32 => pairs - sr(pairs));
-        checks!(Q::Vm.kept(), Q::ClassicRenderPair.kept(),
-            !Q::Queue.kept(), !Q::SksmRenderGraph.kept());
+        checks!(Q::Vm.kept(), Q::ClassicRenderPair.kept(), Q::VmObject.kept(), Q::SksmQueue.kept(),
+            !Q::Queue.kept(), !Q::SksmRenderGraph.kept(), !Q::SksmSecondGraph.kept());
     }
 
     #[test]
