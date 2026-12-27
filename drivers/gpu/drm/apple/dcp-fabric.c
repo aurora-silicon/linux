@@ -394,15 +394,8 @@ static bool dcp_typec_phy_leaves(struct apple_dcp *dcp)
 
 static void dcp_typec_phy_tell_leaves(struct apple_dcp_typec_route *route)
 {
-	typeof(apple_t6040_atcphy_dp_leaves) *fn;
-
-	if (!dcp_typec_phy_leaves(route->dcp))
-		return;
-	fn = symbol_get(apple_t6040_atcphy_dp_leaves);
-	if (!fn)
-		return;
-	fn(route->phy);
-	symbol_put(apple_t6040_atcphy_dp_leaves);
+	if (dcp_typec_phy_leaves(route->dcp))
+		apple_t6040_atcphy_dp_leaves(route->phy);
 }
 
 /*

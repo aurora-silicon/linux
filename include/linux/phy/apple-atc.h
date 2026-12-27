@@ -197,15 +197,15 @@ enum apple_t6050_usb_sleep {
 };
 int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step);
 
+#if IS_REACHABLE(CONFIG_PHY_APPLE_T6040_USB2)
 /*
  * From the display, for the DP phy of a T6040 Type-C port that it has just powered on: it powers
  * it off again in its system suspend, whatever the display then does. The port's USB host can
  * stay through a deep sleep beside such a link. Until the phy's power-off; for any other phy
- * nothing happens. Reached by symbol_get().
+ * nothing happens.
  */
 void apple_t6040_atcphy_dp_leaves(struct phy *dp_phy);
 
-#if IS_REACHABLE(CONFIG_PHY_APPLE_T6040_USB2)
 /*
  * The T6040 Type-C PHY's side of the same sleep, for a Type-C port in host mode with nothing
  * but USB on its lanes. It has no hibernation to take the controller through: it takes its
@@ -255,6 +255,10 @@ int apple_t6040_atcphy_sleep_recover(struct phy *usb2_phy);
  */
 void apple_t6040_atcphy_sleep_finish(struct phy *usb2_phy, bool kept);
 #else
+static inline void apple_t6040_atcphy_dp_leaves(struct phy *dp_phy)
+{
+}
+
 static inline int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
 	return -EOPNOTSUPP;
