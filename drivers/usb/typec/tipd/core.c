@@ -1956,6 +1956,15 @@ retry:
 		    !(st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
 					CD321X_DATA_STATUS_USB4_CONNECTION));
 	/*
+	 * Loss of the tunnel says nothing about USB2 on the same dock.
+	 * Recheck the provider in place while this host remains attached.
+	 */
+	if (ret == -ENOLINK && old_role == USB_ROLE_HOST && new_role == old_role &&
+	    new_connected && !was_disconnected && !dp_mode_changed &&
+	    (st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
+			       CD321X_DATA_STATUS_USB4_CONNECTION)))
+		keep_host = true;
+	/*
 	 * The Thunderbolt provider disabled the port for good after a failed
 	 * resume recovery (see apple_cio_tbt_switch_set()). Other errors,
 	 * including -ESHUTDOWN while the provider unbinds, are retried as before.
