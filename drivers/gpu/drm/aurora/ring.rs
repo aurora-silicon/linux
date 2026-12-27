@@ -535,6 +535,28 @@ pub(crate) struct Attachments {
     pub(crate) count: usize,
 }
 
+/// Most additional end-timestamp copy VAs one packet can carry in
+/// `DRM_AURORA_SUB_END_TIMESTAMP_COPIES`.
+pub(crate) const MAX_TIMESTAMP_COPIES: usize = uapi::DRM_AURORA_MAX_TIMESTAMP_COPIES as usize;
+
+/// Additional end-timestamp copy VAs decoded from one packet's
+/// `DRM_AURORA_SUB_END_TIMESTAMP_COPIES`, kept out of [`DecodedCmd`] so per-command rings and
+/// deferred queues do not grow past 1 KiB.
+#[derive(Clone)]
+pub(crate) struct TimestampCopies {
+    pub(crate) count: u8,
+    pub(crate) vas: [u64; MAX_TIMESTAMP_COPIES],
+}
+
+impl TimestampCopies {
+    pub(crate) const fn new() -> Self {
+        Self {
+            count: 0,
+            vas: [0; MAX_TIMESTAMP_COPIES],
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct DecodedCmd {
     pub(crate) pkt_type: u16,
@@ -572,6 +594,8 @@ pub(crate) struct DecodedCmd {
     /// (`render_compute_targets`).
     pub(crate) cseq: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<DecodedCmd>() <= 1024);
 
 impl DecodedCmd {
     /// The command traces rays: tables or scratch in its dispatch or either render stage (stock
@@ -802,12 +826,16 @@ struct RenderList {
 /// queue's planner when the device implements `DRM_AURORA_FEAT_COMPUTE_RESOURCES` and
 /// `DRM_AURORA_FEAT_RENDER_RESOURCES`.
 #[inline(never)]
-pub(crate) fn decode_packet_into(
+pub(crate) fn decode_packet_into_with_copies(
     pkt: &[u8],
     limits: &RenderLimits,
     resources: Option<&PlanResources<'_>>,
     out: &mut DecodedCmd,
+    mut ts_copies: Option<&mut TimestampCopies>,
 ) -> Result {
+    if let Some(tc) = ts_copies.as_deref_mut() {
+        tc.count = 0;
+    }
     if pkt.len() < HDR_SIZE || (pkt.len() & 7) != 0 {
         return Err(EINVAL);
     }
@@ -886,6 +914,7 @@ pub(crate) fn decode_packet_into(
     let mut compute_demand: Option<RenderDemand> = None;
     /* A render packet's, for the same reason. */
     let mut render_list: Option<RenderList> = None;
+    let mut seen_ts_copies = false;
     while off < pkt.len() {
         let rem = pkt.len() - off;
         if rem < SUB_SIZE {
@@ -907,6 +936,33 @@ pub(crate) fn decode_packet_into(
                     return Err(EINVAL);
                 }
                 out.timestamps = read_pod(pkt, pay_off).ok_or(EINVAL)?;
+                out.has_timestamps = true;
+            }
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_END_TIMESTAMP_COPIES => {
+                if seen_ts_copies {
+                    return Err(EINVAL);
+                }
+                let count = usize::from(sub.count);
+                if count == 0
+                    || count > MAX_TIMESTAMP_COPIES
+                    || pay_len != count * core::mem::size_of::<u64>()
+                {
+                    return Err(EINVAL);
+                }
+                for i in 0..count {
+                    let va: u64 = read_pod(pkt, pay_off + i * core::mem::size_of::<u64>())
+                        .ok_or(EINVAL)?;
+                    if va == 0 || (va & 7) != 0 || va.checked_add(8).is_none() {
+                        return Err(EINVAL);
+                    }
+                    if let Some(tc) = ts_copies.as_deref_mut() {
+                        tc.vas[i] = va;
+                    }
+                }
+                if let Some(tc) = ts_copies.as_deref_mut() {
+                    tc.count = count as u8;
+                }
+                seen_ts_copies = true;
                 out.has_timestamps = true;
             }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES => {
@@ -1153,13 +1209,25 @@ pub(crate) fn decode_packet_into(
 }
 
 #[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn decode_packet_with_copies(
+    pkt: &[u8],
+    limits: &RenderLimits,
+    resources: Option<&PlanResources<'_>>,
+) -> Result<(DecodedCmd, TimestampCopies)> {
+    let mut out = DecodedCmd::zeroed();
+    let mut copies = TimestampCopies::new();
+    decode_packet_into_with_copies(pkt, limits, resources, &mut out, Some(&mut copies))?;
+    Ok((out, copies))
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn decode_packet(
     pkt: &[u8],
     limits: &RenderLimits,
     resources: Option<&PlanResources<'_>>,
 ) -> Result<DecodedCmd> {
     let mut out = DecodedCmd::zeroed();
-    decode_packet_into(pkt, limits, resources, &mut out)?;
+    decode_packet_into_with_copies(pkt, limits, resources, &mut out, None)?;
     Ok(out)
 }
 
@@ -1229,7 +1297,8 @@ pub(crate) fn barrier_bits(cmd: &DecodedCmd) -> u8 {
 }
 
 #[inline(never)]
-pub(crate) fn read_next_into(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_next_into_with_copies(
     ring_data: RingView,
     ring_mask: u32,
     cons: &mut u32,
@@ -1238,6 +1307,7 @@ pub(crate) fn read_next_into(
     limits: &RenderLimits,
     resources: Option<&PlanResources<'_>>,
     out: &mut DecodedCmd,
+    ts_copies: Option<&mut TimestampCopies>,
 ) -> Result<Option<bool>> {
     let ring_size = ring_mask.wrapping_add(1);
     if ring_data.ptr.is_null() || ring_size == 0 || (ring_size as usize) > ring_data.len {
@@ -1274,12 +1344,28 @@ pub(crate) fn read_next_into(
     if hdr2.size_bytes != pkt_size {
         return Err(EINVAL);
     }
-    decode_packet_into(pkt, limits, resources, out)?;
+    decode_packet_into_with_copies(pkt, limits, resources, out, ts_copies)?;
 
     *cons = cons.wrapping_add(pkt_size);
     out.end_cons = *cons;
     let is_nop = u32::from(out.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP;
     Ok(Some(is_nop))
+}
+
+#[inline(never)]
+pub(crate) fn read_next_into(
+    ring_data: RingView,
+    ring_mask: u32,
+    cons: &mut u32,
+    prod: u32,
+    pkt_buf: &mut [u8],
+    limits: &RenderLimits,
+    resources: Option<&PlanResources<'_>>,
+    out: &mut DecodedCmd,
+) -> Result<Option<bool>> {
+    read_next_into_with_copies(
+        ring_data, ring_mask, cons, prod, pkt_buf, limits, resources, out, None,
+    )
 }
 
 #[cfg(CONFIG_KUNIT = "y")]

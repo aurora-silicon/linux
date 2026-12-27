@@ -411,22 +411,69 @@ impl Drop for OutFenceLease<'_> {
     }
 }
 
-impl Queue {
-    pub(super) fn resolve_timestamps(
-        &self, cmd: &ring::DecodedCmd, is_compute: bool,
-    ) -> Result<Option<KBox<TsDropNode>>> {
-        if !cmd.has_timestamps { return Ok(None); }
-        let ts = &cmd.timestamps;
-        let vas: [u64; 4] = if is_compute { [ts.compute_start_va, ts.compute_end_va, 0, 0] } else {
-            [ts.ta_start_va, ts.ta_end_va, ts.frag_start_va, ts.frag_end_va]
-        };
-        let mut out: KVec<TimestampWrite> = KVec::new();
-        for (which, &va) in vas.iter().enumerate() {
-            if va == 0 { continue; }
-            let (vmap, off) = self.vm.lookup_ts_vmap_at_va(va)?.ok_or(EINVAL)?;
-            out.push(TimestampWrite::from_vmap(vmap, off, which)?, GFP_KERNEL)?;
+#[inline]
+pub(crate) fn timestamp_targets(
+    cmd: &ring::DecodedCmd, ts_copies: Option<&ring::TimestampCopies>, is_compute: bool,
+    mut emit: impl FnMut(u64, usize) -> Result,
+) -> Result<usize> {
+    if !cmd.has_timestamps {
+        return Ok(0);
+    }
+    let ts = &cmd.timestamps;
+    let vas: [u64; 4] = if is_compute {
+        [ts.compute_start_va, ts.compute_end_va, 0, 0]
+    } else {
+        [ts.ta_start_va, ts.ta_end_va, ts.frag_start_va, ts.frag_end_va]
+    };
+    let mut count = 0usize;
+    for (which, &va) in vas.iter().enumerate() {
+        if va == 0 { continue; }
+        emit(va, which)?;
+        count += 1;
+    }
+    if let Some(copies) = ts_copies {
+        let copy_vas = copies.vas
+            .get(..usize::from(copies.count))
+            .ok_or(EINVAL)?;
+        let end_which = if is_compute { 1 } else { 3 };
+        for &va in copy_vas {
+            emit(va, end_which)?;
+            count += 1;
         }
-        if out.is_empty() { Ok(None) } else { Ok(Some(TsDropNode::new(out)?)) }
+    }
+    Ok(count)
+}
+
+impl Queue {
+    pub(crate) fn resolve_timestamp_writes(
+        cmd: &ring::DecodedCmd, ts_copies: Option<&ring::TimestampCopies>, is_compute: bool,
+        mut lookup: impl FnMut(u64) -> Result<(Arc<fence::TsVmap>, usize)>,
+    ) -> Result<Option<KBox<TsDropNode>>> {
+        let mut needed = 0usize;
+        let _ = timestamp_targets(cmd, ts_copies, is_compute, |_, _| {
+            needed += 1;
+            Ok(())
+        })?;
+        if needed == 0 {
+            return Ok(None);
+        }
+        let mut out: KVec<TimestampWrite> = KVec::with_capacity(needed, GFP_KERNEL)?;
+        timestamp_targets(cmd, ts_copies, is_compute, |va, which| {
+            let (vmap, off) = lookup(va)?;
+            out.push_within_capacity(TimestampWrite::from_vmap(vmap, off, which)?)
+                .map_err(|_| ENOMEM)?;
+            Ok(())
+        })?;
+        Ok(Some(TsDropNode::new(out)?))
+    }
+    #[inline]
+    pub(super) fn resolve_timestamps(
+        &self, cmd: &ring::DecodedCmd, ts_copies: Option<&ring::TimestampCopies>,
+        is_compute: bool,
+    ) -> Result<Option<KBox<TsDropNode>>> {
+        Self::resolve_timestamp_writes(cmd, ts_copies, is_compute, |va| {
+            self.vm.lookup_ts_vmap_at_va(va)?.ok_or(EINVAL)
+        })
     }
 
     pub(crate) fn kick(

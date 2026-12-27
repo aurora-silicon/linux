@@ -413,6 +413,7 @@ impl Queue {
         let compute_pkt = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
         let mut cons = cons_start;
         let KickScratch { cmd, decoded, render_targets, prepared_ts, .. } = scratch;
+        let mut ts_copies = ring::TimestampCopies::new();
         let mut prepared_ts = core::mem::take(prepared_ts);
         prepared_ts.clear();
         decoded.begin(cons_start, prod_bytes);
@@ -420,13 +421,18 @@ impl Queue {
         if self.spec.is_tier3() {
             /* Tier 3 plans nothing ahead: resolve timestamps and retain the decoded batch so
              * `kick_tier3` does not re-read the ring for kicks up to `KICK_BATCH` commands. */
-            while let Some(is_nop) = ring::read_next_into(
+            while let Some(is_nop) = ring::read_next_into_with_copies(
                 ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits, None,
-                cmd,
+                cmd, Some(&mut ts_copies),
             )? {
                 if is_nop { continue; }
-                if let Some(writes) = self.resolve_timestamps(cmd, cmd.pkt_type == compute_pkt)? {
-                    prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
+                if cmd.has_timestamps {
+                    let is_comp = cmd.pkt_type == compute_pkt;
+                    if let Some(writes) =
+                        self.resolve_timestamps(cmd, Some(&ts_copies), is_comp)?
+                    {
+                        prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
+                    }
                 }
                 decoded.push(cmd);
                 cmd_count += 1;
@@ -458,9 +464,9 @@ impl Queue {
         ) -> Result {
             dst.push((layout, *pkt), GFP_KERNEL).map_err(Into::into)
         }
-        while let Some(is_nop) = ring::read_next_into(
+        while let Some(is_nop) = ring::read_next_into_with_copies(
             ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits,
-            compute_resources.as_ref(), cmd,
+            compute_resources.as_ref(), cmd, Some(&mut ts_copies),
         )? {
             self.plan_fits(cmd)?;
             if is_nop { continue; }
@@ -468,7 +474,9 @@ impl Queue {
             cmd_count += 1;
             let is_compute = cmd.pkt_type == compute_pkt;
             if cmd.has_timestamps {
-                if let Some(writes) = self.resolve_timestamps(cmd, is_compute)? {
+                if let Some(writes) =
+                    self.resolve_timestamps(cmd, Some(&ts_copies), is_compute)?
+                {
                     prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
                 }
             }

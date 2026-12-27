@@ -2440,4 +2440,206 @@ mod suite {
             eqs!(decode_comp_ray(&mut buf, &bad_ray).err() => Some(EINVAL));
         }
     }
+
+    #[test]
+    fn test_sub_end_timestamp_copies() {
+        use uapi::{drm_aurora_pkt_compute as Comp, drm_aurora_pkt_render as Rend};
+
+        let feat = uapi::DRM_AURORA_FEAT_END_TIMESTAMP_COPIES as u64;
+        eqs!(
+            feat => 1u64 << 35,
+            feat & u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_GEM_MADVISE) => 0,
+            feat & u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE
+            ) => 0,
+            feat & (uapi::DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH as u64) => 0,
+            ring::MAX_TIMESTAMP_COPIES => 8,
+        );
+
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<Rend>();
+        let csz = core::mem::size_of::<Comp>();
+        let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let tsz = core::mem::size_of::<uapi::drm_aurora_sub_timestamps>();
+        let sub_ty = uapi::drm_aurora_sub_type_DRM_AURORA_SUB_END_TIMESTAMP_COPIES as u16;
+        let ts_ty = uapi::drm_aurora_sub_type_DRM_AURORA_SUB_TIMESTAMPS as u16;
+        let r_ty = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        let c_ty = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+
+        let base_r = Rend {
+            width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+            utile_width_px: 32, utile_height_px: 16,
+            vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+            ..Default::default()
+        };
+        let base_c = Comp {
+            cdm_ctrl_stream_base: 0x10_2000_0000, cdm_ctrl_stream_end: 0x10_2000_1000,
+            ..Default::default()
+        };
+
+        let decode_copies_into = |is_compute: bool, with_ts: bool, ts_first: bool,
+                                  count: u16, pay_len: usize, vas: &[u64]| {
+            let mut buf = [0u8; 512];
+            let ts_block = if with_ts { ssz + tsz } else { 0 };
+            let pkt_bytes = hsz + if is_compute { csz } else { rsz };
+            let total = pkt_bytes + ts_block + ssz + pay_len;
+            let ty = if is_compute { c_ty } else { r_ty };
+            let mut o = put_pod(&mut buf, 0, &pkt_hdr(ty, total));
+            o = if is_compute {
+                put_pod(&mut buf, o, &base_c)
+            } else {
+                put_pod(&mut buf, o, &base_r)
+            };
+            let prim = uapi::drm_aurora_sub_timestamps {
+                frag_end_va: if is_compute { 0 } else { 0x10_3000_0008 },
+                compute_end_va: if is_compute { 0x10_3000_0010 } else { 0 },
+                ..Default::default()
+            };
+            if with_ts && ts_first {
+                o = put_pod(&mut buf, o, &uapi::drm_aurora_sub_hdr {
+                    type_: ts_ty, count: 1, size_bytes: (ssz + tsz) as u32,
+                });
+                o = put_pod(&mut buf, o, &prim);
+            }
+            o = put_pod(&mut buf, o, &uapi::drm_aurora_sub_hdr {
+                type_: sub_ty, count, size_bytes: (ssz + pay_len) as u32,
+            });
+            for &va in vas {
+                o = put_pod(&mut buf, o, &va);
+            }
+            if pay_len > vas.len() * 8 {
+                o += pay_len - vas.len() * 8;
+            }
+            if with_ts && !ts_first {
+                o = put_pod(&mut buf, o, &uapi::drm_aurora_sub_hdr {
+                    type_: ts_ty, count: 1, size_bytes: (ssz + tsz) as u32,
+                });
+                o = put_pod(&mut buf, o, &prim);
+            }
+            ring::decode_packet_with_copies(&buf[..o], &ring::RenderLimits::KUNIT, None)
+        };
+
+        /* DecodedCmd must stay within 1 KiB so per-command rings stay compact. */
+        checks!(core::mem::size_of::<ring::DecodedCmd>() <= 1024);
+
+        let mut all_zero_ts = decoded_pkt(r_ty);
+        all_zero_ts.has_timestamps = true;
+        eqs!(ok!(queue::timestamp_targets(&all_zero_ts, None, false, |_, _| Ok(()))) => 0);
+
+        let all8: [u64; 8] = core::array::from_fn(|i| 0x10_4000_0000 + (i as u64) * 8);
+        for (is_compute, expect_which) in [(false, 3usize), (true, 1usize)] {
+            let (cmd1, copies1) =
+                ok!(decode_copies_into(is_compute, false, false, 1, 8, &all8[..1]));
+            let (cmd8, copies8) =
+                ok!(decode_copies_into(is_compute, false, false, 8, 64, &all8));
+            checks!(
+                cmd1.has_timestamps, cmd8.has_timestamps,
+                !queue::may_defer_doorbell(true, true, Some(&cmd1), true),
+                !queue::may_defer_doorbell(true, true, Some(&cmd8), true),
+            );
+            eqs!(
+                copies1.count => 1,
+                copies1.vas[0] => all8[0],
+                copies8.count => 8,
+                copies8.vas => all8,
+            );
+            let mut targets = KVec::new();
+            eqs!(ok!(queue::timestamp_targets(&cmd8, Some(&copies8), is_compute, |va, w| {
+                targets.push((va, w), GFP_KERNEL).map_err(Into::into)
+            })) => 8);
+            for (i, &va) in all8.iter().enumerate() {
+                eqs!(targets[i] => (va, expect_which));
+            }
+
+            /* Unmapped or failing VA lookup on a copy VA aborts timestamp resolution cleanly. */
+            let mut seen = KVec::new();
+            let err = queue::Queue::resolve_timestamp_writes(
+                &cmd1,
+                Some(&copies1),
+                is_compute,
+                |va| {
+                    seen.push(va, GFP_KERNEL).map_err(Error::from)?;
+                    Err(EINVAL)
+                },
+            );
+            eqs!(err.err() => Some(EINVAL), seen.as_slice() => &[all8[0]]);
+
+            let mut bad_copies = copies8.clone();
+            bad_copies.count = (ring::MAX_TIMESTAMP_COPIES + 1) as u8;
+            eqs!(
+                queue::timestamp_targets(&cmd8, Some(&bad_copies), is_compute, |_, _| Ok(())).err()
+                    => Some(EINVAL),
+                queue::Queue::resolve_timestamp_writes(
+                    &cmd8,
+                    Some(&bad_copies),
+                    is_compute,
+                    |_| Err(EIO),
+                )
+                .err()
+                    => Some(EINVAL),
+            );
+
+            /* Reusing a TimestampCopies across packets clears stale counts from prior packets. */
+            let mut plain_buf = [0u8; 512];
+            let plain_bytes = if is_compute {
+                let mut o = put_pod(&mut plain_buf, 0, &pkt_hdr(c_ty, hsz + csz));
+                o = put_pod(&mut plain_buf, o, &base_c);
+                o
+            } else {
+                let mut o = put_pod(&mut plain_buf, 0, &pkt_hdr(r_ty, hsz + rsz));
+                o = put_pod(&mut plain_buf, o, &base_r);
+                o
+            };
+            let mut reused_cmd = decoded_pkt(r_ty);
+            let mut reused_copies = copies8.clone();
+            ok!(ring::decode_packet_into_with_copies(
+                &plain_buf[..plain_bytes],
+                &ring::RenderLimits::KUNIT,
+                None,
+                &mut reused_cmd,
+                Some(&mut reused_copies),
+            ));
+            eqs!(reused_copies.count => 0, reused_cmd.has_timestamps => false);
+
+            for ts_first in [false, true] {
+                let (comb, comb_copies) =
+                    ok!(decode_copies_into(is_compute, true, ts_first, 2, 16, &all8[..2]));
+                let mut pairs = KVec::new();
+                eqs!(ok!(queue::timestamp_targets(&comb, Some(&comb_copies), is_compute, |va, w| {
+                    pairs.push((va, w), GFP_KERNEL).map_err(Into::into)
+                })) => 3);
+                let prim_va = if is_compute { 0x10_3000_0010 } else { 0x10_3000_0008 };
+                eqs!(
+                    pairs[0] => (prim_va, expect_which),
+                    pairs[1] => (all8[0], expect_which),
+                    pairs[2] => (all8[1], expect_which),
+                );
+            }
+        }
+
+        /* Invalid counts, mismatched lengths, zero/unaligned/wrapping VAs, and duplicates fail. */
+        eqs!(
+            decode_copies_into(false, false, false, 0, 0, &[]).err() => Some(EINVAL),
+            decode_copies_into(true, false, false, 0, 0, &[]).err() => Some(EINVAL),
+            decode_copies_into(false, false, false, 1, 16, &all8[..2]).err() => Some(EINVAL),
+            decode_copies_into(false, false, false, 2, 8, &all8[..1]).err() => Some(EINVAL),
+            decode_copies_into(false, false, false, 9, 72, &[0x10_4000_0000; 9]).err()
+                => Some(EINVAL),
+            decode_copies_into(false, false, false, 1, 8, &[0]).err() => Some(EINVAL),
+            decode_copies_into(true, false, false, 2, 16, &[all8[0], 0]).err() => Some(EINVAL),
+            decode_copies_into(false, false, false, 1, 8, &[0x10_4000_0004]).err() => Some(EINVAL),
+            decode_copies_into(true, false, false, 1, 8, &[u64::MAX - 7]).err() => Some(EINVAL),
+        );
+
+        let mut dup = [0u8; 256];
+        let mut o = put_pod(&mut dup, 0, &pkt_hdr(c_ty, hsz + csz + 2 * (ssz + 8)));
+        o = put_pod(&mut dup, o, &base_c);
+        for va in [all8[0], all8[1]] {
+            o = put_pod(&mut dup, o, &uapi::drm_aurora_sub_hdr {
+                type_: sub_ty, count: 1, size_bytes: (ssz + 8) as u32,
+            });
+            o = put_pod(&mut dup, o, &va);
+        }
+        eqs!(decode_kunit(&dup[..o]).err() => Some(EINVAL));
+    }
 }
