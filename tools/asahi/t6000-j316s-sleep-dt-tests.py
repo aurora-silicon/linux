@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Verify shared T6000 J314s/J316s sleep wiring in compiled DTBs."""
+"""Verify T600x sleep and wake wiring in compiled DTBs."""
 
 import argparse
 from pathlib import Path
@@ -9,6 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 BOARDS = ("t6000-j314s", "t6000-j316s")
+HPM_BOARDS = BOARDS + ("t6001-j314c", "t6001-j316c")
 EDAC_BOARDS = ("t6000-j314s", "t6000-j316s", "t6001-j316c", "t6002-j375d")
 SKIP_PINS = (114, 115, 119)
 HPM_LABELS = ("hpm0", "hpm1", "hpm2", "hpm5")
@@ -53,6 +54,10 @@ def compile_dtb(tree, output, dtc, board, mutation):
         text += "\n&sleep { /delete-property/ apple,pinctrl-skip-pins; };\n"
     elif mutation == "drop-hpm-ssps":
         text += "\n&hpm5 { /delete-property/ apple,sleep-ssps; };\n"
+    elif mutation == "drop-usbc-wake" and board == "t6001-j316c":
+        text += "\n&hpm2 { /delete-property/ wakeup-source; };\n"
+    elif mutation == "add-magsafe-wake" and board == "t6001-j314c":
+        text += "\n&hpm5 { wakeup-source; };\n"
     elif mutation == "drop-edac-wake-latched":
         text += "\n&soc_events { /delete-property/ apple,wake-latched-sources; };\n"
     elif mutation == "drop-edac-event-logs":
@@ -89,6 +94,14 @@ def check_dtb(dtb):
         hpm = symbol(dtb, label)
         if not has_prop(dtb, hpm, "apple,sleep-ssps"):
             raise AssertionError(f"{dtb.name}: {hpm} ({label}) missing apple,sleep-ssps")
+
+
+def check_hpm_wake(dtb):
+    # Three USB-C ports and MagSafe share a level interrupt.
+    for label in HPM_LABELS:
+        hpm = symbol(dtb, label)
+        if has_prop(dtb, hpm, "wakeup-source") != (label != "hpm5"):
+            raise AssertionError(f"{dtb.name}: {hpm} ({label}) wrong wakeup-source setting")
 
 
 def check_soc_events(dtb, label, expected_triples):
@@ -134,6 +147,8 @@ def main():
             "drop-sleep-status",
             "drop-pinctrl-skip",
             "drop-hpm-ssps",
+            "drop-usbc-wake",
+            "add-magsafe-wake",
             "drop-edac-wake-latched",
             "drop-edac-event-logs",
         ),
@@ -143,19 +158,17 @@ def main():
     tree = args.tree.resolve()
 
     try:
-        for board in BOARDS:
+        for board in dict.fromkeys(HPM_BOARDS + EDAC_BOARDS):
             dtb = compile_dtb(tree, args.output, args.dtc, board, args.mutation)
-            check_dtb(dtb)
-            check_soc_events(dtb, "soc_events", 32)
-            print(f"{board}: shared sleep/SMC/PMP/HPM/EDAC wiring PASS", flush=True)
-        for board in EDAC_BOARDS:
             if board in BOARDS:
-                continue
-            dtb = compile_dtb(tree, args.output, args.dtc, board, args.mutation)
-            check_soc_events(dtb, "soc_events", 32)
-            if board.startswith("t6002-"):
-                check_soc_events(dtb, "soc_events_die1", 30)
-            print(f"{board}: EDAC event-log/wake-latched wiring PASS", flush=True)
+                check_dtb(dtb)
+            if board in HPM_BOARDS:
+                check_hpm_wake(dtb)
+            if board in EDAC_BOARDS:
+                check_soc_events(dtb, "soc_events", 32)
+                if board.startswith("t6002-"):
+                    check_soc_events(dtb, "soc_events_die1", 30)
+            print(f"{board}: sleep and wake wiring PASS", flush=True)
     except AssertionError as exc:
         print(f"Assertion failed: {exc}", file=sys.stderr)
         return 1

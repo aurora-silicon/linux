@@ -351,6 +351,7 @@
 		interrupt-parent = <&pinctrl_ap>;
 		interrupts = <174 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
+		wakeup-source;
 
 		typec0: connector {
 			compatible = "usb-c-connector";
@@ -383,6 +384,7 @@
 		interrupt-parent = <&pinctrl_ap>;
 		interrupts = <174 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
+		wakeup-source;
 
 		typec1: connector {
 			compatible = "usb-c-connector";
@@ -415,6 +417,7 @@
 		interrupt-parent = <&pinctrl_ap>;
 		interrupts = <174 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
+		wakeup-source;
 
 		typec2: connector {
 			compatible = "usb-c-connector";
