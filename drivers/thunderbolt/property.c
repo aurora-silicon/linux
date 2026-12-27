@@ -39,9 +39,14 @@ struct tb_property_dir_entry {
 #define TB_PROPERTY_MAX_DEPTH		8
 #define TB_PROPERTY_MAX_DATA_SIZE	((size_t)U16_MAX * sizeof(u32))
 
+struct tb_property_parse_ctx {
+	size_t remaining_entries;
+	size_t remaining_dwords;
+};
+
 static struct tb_property_dir *__tb_property_parse_dir(const u32 *block,
 	size_t block_len, unsigned int dir_offset, size_t dir_len,
-	bool is_root, unsigned int depth);
+	bool is_root, unsigned int depth, struct tb_property_parse_ctx *ctx);
 static struct tb_property *tb_property_copy(const struct tb_property *property);
 
 static inline void parse_dwdata(void *dst, const void *src, size_t dwords)
@@ -104,11 +109,16 @@ tb_property_alloc(const char *key, enum tb_property_type type)
 
 static struct tb_property *tb_property_parse(const u32 *block, size_t block_len,
 					const struct tb_property_entry *entry,
-					unsigned int depth)
+					unsigned int depth,
+					struct tb_property_parse_ctx *ctx)
 {
 	char key[TB_PROPERTY_KEY_SIZE + 1];
 	struct tb_property *property;
 	struct tb_property_dir *dir;
+
+	if (!ctx->remaining_entries)
+		return NULL;
+	ctx->remaining_entries--;
 
 	if (!tb_property_entry_valid(entry, block_len))
 		return NULL;
@@ -125,7 +135,8 @@ static struct tb_property *tb_property_parse(const u32 *block, size_t block_len,
 	switch (property->type) {
 	case TB_PROPERTY_TYPE_DIRECTORY:
 		dir = __tb_property_parse_dir(block, block_len, entry->value,
-					      entry->length, false, depth + 1);
+					      entry->length, false, depth + 1,
+					      ctx);
 		if (!dir) {
 			kfree(property);
 			return NULL;
@@ -134,6 +145,11 @@ static struct tb_property *tb_property_parse(const u32 *block, size_t block_len,
 		break;
 
 	case TB_PROPERTY_TYPE_DATA:
+		if (entry->length > ctx->remaining_dwords) {
+			kfree(property);
+			return NULL;
+		}
+		ctx->remaining_dwords -= entry->length;
 		property->value.data = kcalloc(property->length, sizeof(u32),
 					       GFP_KERNEL);
 		if (!property->value.data) {
@@ -145,6 +161,11 @@ static struct tb_property *tb_property_parse(const u32 *block, size_t block_len,
 		break;
 
 	case TB_PROPERTY_TYPE_TEXT:
+		if (entry->length > ctx->remaining_dwords) {
+			kfree(property);
+			return NULL;
+		}
+		ctx->remaining_dwords -= entry->length;
 		property->value.text = kcalloc(property->length, sizeof(u32),
 					       GFP_KERNEL);
 		if (!property->value.text) {
@@ -171,7 +192,7 @@ static struct tb_property *tb_property_parse(const u32 *block, size_t block_len,
 
 static struct tb_property_dir *__tb_property_parse_dir(const u32 *block,
 	size_t block_len, unsigned int dir_offset, size_t dir_len, bool is_root,
-	unsigned int depth)
+	unsigned int depth, struct tb_property_parse_ctx *ctx)
 {
 	const struct tb_property_entry *entries;
 	size_t i, content_len, nentries;
@@ -209,6 +230,11 @@ static struct tb_property_dir *__tb_property_parse_dir(const u32 *block,
 			tb_property_free_dir(dir);
 			return NULL;
 		}
+		if (ctx->remaining_dwords < 4) {
+			tb_property_free_dir(dir);
+			return NULL;
+		}
+		ctx->remaining_dwords -= 4;
 		dir->uuid = kmemdup(&block[dir_offset], sizeof(*dir->uuid),
 				    GFP_KERNEL);
 		if (!dir->uuid) {
@@ -221,11 +247,16 @@ static struct tb_property_dir *__tb_property_parse_dir(const u32 *block,
 
 	entries = (const struct tb_property_entry *)&block[content_offset];
 	nentries = content_len / (sizeof(*entries) / 4);
+	if (nentries > ctx->remaining_entries) {
+		tb_property_free_dir(dir);
+		return NULL;
+	}
 
 	for (i = 0; i < nentries; i++) {
 		struct tb_property *property;
 
-		property = tb_property_parse(block, block_len, &entries[i], depth);
+		property = tb_property_parse(block, block_len, &entries[i],
+					     depth, ctx);
 		if (!property) {
 			tb_property_free_dir(dir);
 			return NULL;
@@ -257,6 +288,7 @@ struct tb_property_dir *tb_property_parse_dir(const u32 *block,
 {
 	const struct tb_property_rootdir_entry *rootdir =
 		(const struct tb_property_rootdir_entry *)block;
+	struct tb_property_parse_ctx ctx;
 
 	if (!block)
 		return NULL;
@@ -267,8 +299,11 @@ struct tb_property_dir *tb_property_parse_dir(const u32 *block,
 	if (rootdir->length > block_len)
 		return NULL;
 
+	ctx.remaining_entries = block_len / (sizeof(struct tb_property_entry) / 4);
+	ctx.remaining_dwords = min_t(size_t, block_len, SIZE_MAX / 2) * 2;
+
 	return __tb_property_parse_dir(block, block_len, 0, rootdir->length,
-				       true, 0);
+				       true, 0, &ctx);
 }
 
 /**
@@ -1079,6 +1114,10 @@ static void tb_property_test_add_validation_and_bounds(struct kunit *test)
 
 static void tb_property_test_parse_null_and_overflow(struct kunit *test)
 {
+	struct tb_property_parse_ctx ctx = {
+		.remaining_entries = 16,
+		.remaining_dwords = 64,
+	};
 	u32 dummy[4] = {};
 
 	KUNIT_EXPECT_NULL(test, tb_property_parse_dir(NULL, 16));
@@ -1086,13 +1125,101 @@ static void tb_property_test_parse_null_and_overflow(struct kunit *test)
 
 	/* Root content_offset(2) + content_len(SIZE_MAX - 1) wraps size_t. */
 	KUNIT_EXPECT_NULL(test, __tb_property_parse_dir(dummy, SIZE_MAX, 0,
-							SIZE_MAX - 1, true, 0));
+							SIZE_MAX - 1, true, 0,
+							&ctx));
 
 	/* Non-root dir_offset + dir_len wraps size_t. */
 	KUNIT_EXPECT_NULL(test, __tb_property_parse_dir(dummy, SIZE_MAX,
 							U32_MAX,
 							SIZE_MAX - U32_MAX + 1,
-							false, 1));
+							false, 1, &ctx));
+}
+
+static void tb_property_test_parse_dag_bomb(struct kunit *test)
+{
+	struct tb_property_entry *entries;
+	struct tb_property_dir *dir;
+	unsigned int lvl, i;
+	u32 *block;
+
+	/*
+	 * 9-level 13-way aliased directory DAG (498 dwords): without a global
+	 * entry/dword budget this expands to 13^8 directories and ~10^10
+	 * allocations.
+	 */
+	block = kunit_kcalloc(test, 498, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, block);
+	block[0] = TB_PROPERTY_ROOTDIR_MAGIC;
+	block[1] = 13 * 4;
+	entries = (struct tb_property_entry *)&block[2];
+	for (i = 0; i < 13; i++) {
+		entries[i].key_hi = cpu_to_be32(0x64303030 + i);
+		entries[i].length = 56;
+		entries[i].type = TB_PROPERTY_TYPE_DIRECTORY;
+		entries[i].value = 54;
+	}
+	for (lvl = 1; lvl <= 7; lvl++) {
+		unsigned int off = 54 + (lvl - 1) * 56;
+		unsigned int next_off = off + 56;
+		unsigned int next_len = (lvl == 7) ? 52 : 56;
+
+		entries = (struct tb_property_entry *)&block[off + 4];
+		for (i = 0; i < 13; i++) {
+			entries[i].key_hi = cpu_to_be32(0x64313030 + i);
+			entries[i].length = next_len;
+			entries[i].type = TB_PROPERTY_TYPE_DIRECTORY;
+			entries[i].value = next_off;
+		}
+	}
+	entries = (struct tb_property_entry *)&block[446 + 4];
+	for (i = 0; i < 12; i++) {
+		entries[i].key_hi = cpu_to_be32(0x62303030 + i);
+		entries[i].length = 498;
+		entries[i].type = TB_PROPERTY_TYPE_DATA;
+		entries[i].value = 0;
+	}
+
+	dir = tb_property_parse_dir(block, 498);
+	KUNIT_EXPECT_NULL(test, dir);
+	tb_property_free_dir(dir);
+
+	/* Single-level aliased DATA amplification exceeding 2x block_len dwords. */
+	memset(block, 0, 498 * sizeof(u32));
+	block[0] = TB_PROPERTY_ROOTDIR_MAGIC;
+	block[1] = 10 * 4;
+	entries = (struct tb_property_entry *)&block[2];
+	for (i = 0; i < 10; i++) {
+		entries[i].key_hi = cpu_to_be32(0x61303030 + i);
+		entries[i].length = 42;
+		entries[i].type = TB_PROPERTY_TYPE_DATA;
+		entries[i].value = 0;
+	}
+	dir = tb_property_parse_dir(block, 42);
+	KUNIT_EXPECT_NULL(test, dir);
+	tb_property_free_dir(dir);
+
+	/* Valid tightly-packed nested directory tree must still parse cleanly. */
+	memset(block, 0, 32 * sizeof(u32));
+	block[0] = TB_PROPERTY_ROOTDIR_MAGIC;
+	block[1] = 4; /* 1 root entry */
+	entries = (struct tb_property_entry *)&block[2];
+	entries[0].key_hi = cpu_to_be32(0x73756230); /* "sub0" */
+	entries[0].length = 12; /* 4-dword UUID + 2 entries */
+	entries[0].type = TB_PROPERTY_TYPE_DIRECTORY;
+	entries[0].value = 6;
+	entries = (struct tb_property_entry *)&block[6 + 4];
+	entries[0].key_hi = cpu_to_be32(0x76616c30); /* "val0" */
+	entries[0].length = 1;
+	entries[0].type = TB_PROPERTY_TYPE_VALUE;
+	entries[0].value = 42;
+	entries[1].key_hi = cpu_to_be32(0x74787430); /* "txt0" */
+	entries[1].length = 2;
+	entries[1].type = TB_PROPERTY_TYPE_TEXT;
+	entries[1].value = 18;
+	block[18] = cpu_to_be32(0x74657374); /* "test" */
+	dir = tb_property_parse_dir(block, 20);
+	KUNIT_ASSERT_NOT_NULL(test, dir);
+	tb_property_free_dir(dir);
 }
 
 static struct kunit_case tb_property_test_cases[] = {
@@ -1100,6 +1227,7 @@ static struct kunit_case tb_property_test_cases[] = {
 	KUNIT_CASE(tb_property_test_merge_null_uuids),
 	KUNIT_CASE(tb_property_test_add_validation_and_bounds),
 	KUNIT_CASE(tb_property_test_parse_null_and_overflow),
+	KUNIT_CASE(tb_property_test_parse_dag_bomb),
 	{}
 };
 
