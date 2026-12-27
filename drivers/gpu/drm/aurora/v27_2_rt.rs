@@ -340,6 +340,19 @@ pub(crate) struct Tier3CursorGate {
     render_retired_stamp: u64,
 }
 
+/// A new recovery round can open while the worker is sampling a late cursor.
+/// Service it through the next event pass even if the progress window closed.
+/// A blocked record must still wait for its resource before we retry it.
+pub(crate) fn tier3_service_again(
+    blocked: bool,
+    ring_more: bool,
+    healthy: bool,
+    phase: u32,
+    recent_pending: impl FnOnce() -> bool,
+) -> bool {
+    !blocked && (ring_more || (healthy && (phase == 1 || recent_pending())))
+}
+
 /// Whether a service pass that found no further stamp must look at compute or render again.
 ///
 /// Pipelined compute and render commands each share one notification slot, so a wakeup can
@@ -4894,29 +4907,31 @@ impl Tier3Runtime {
         }
         self.drain_retired_ts();
         self.drain_telemetry_rings();
-        let ring_more = {
+        let (ring_more, phase) = {
             let _ring_guard = self.event_ring_lock.lock();
             shim::dsb_ld();
-            rd32_vol(st.cpu, 0x20) != rd32_vol(st.cpu, 0x00)
+            let more = rd32_vol(st.cpu, 0x20) != rd32_vol(st.cpu, 0x00);
+            let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+            (more, phase)
         };
-        if blocked || ring_more {
-            return !blocked;
-        }
-        // A stopped DM can leave its stamp ahead of its cursor indefinitely.
-        // Limit self-requeues to the existing progress window for each queue.
-        // New IRQs and the recovery path can still service both queues.
-        if !(comp_pending || render_pending) || !self.healthy.load(Ordering::Acquire) {
-            return false;
-        }
-        let timeout_ms = crate::module_parameters::hang_timeout_ms.value().max(1);
-        let timeout_ns = u64::from(timeout_ms) * 1_000_000;
-        let now = crate::fence::now_ns();
-        let recent = |slot: &StampSlot| {
-            slot.progress_since()
-                .is_some_and(|since| now.saturating_sub(since) < timeout_ns)
-        };
-        (comp_pending && self.comp_slots.iter().any(|s| recent(s)))
-            || (render_pending && recent(&self.render_slot))
+        let healthy = self.healthy.load(Ordering::Acquire);
+        tier3_service_again(blocked, ring_more, healthy, phase, || {
+            // A stopped DM can leave its stamp ahead of its cursor indefinitely.
+            // Limit self-requeues to the existing progress window for each queue.
+            // New IRQs and the recovery path can still service both queues.
+            if !(comp_pending || render_pending) {
+                return false;
+            }
+            let timeout_ms = crate::module_parameters::hang_timeout_ms.value().max(1);
+            let timeout_ns = u64::from(timeout_ms) * 1_000_000;
+            let now = crate::fence::now_ns();
+            let recent = |slot: &StampSlot| {
+                slot.progress_since()
+                    .is_some_and(|since| now.saturating_sub(since) < timeout_ns)
+            };
+            (comp_pending && self.comp_slots.iter().any(|s| recent(s)))
+                || (render_pending && recent(&self.render_slot))
+        })
     }
 
     fn read_recovery_gen(&self) -> u64 {

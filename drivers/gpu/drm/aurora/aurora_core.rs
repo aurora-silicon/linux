@@ -13725,6 +13725,26 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_late_recovery_requeue() {
+        use v27_2_rt::{tier3_recheck_due, tier3_service_again};
+
+        // The stamp predated the cursor. Phase 1 opens without another event
+        // after the last recovery check, at or beyond the watchdog deadline.
+        for pending in [true, false] {
+            let expired = || tier3_recheck_due(true, pending, Some(100), 110, 10);
+            checks!(!tier3_service_again(false, false, true, 0, expired));
+            checks!(tier3_service_again(false, false, true, 1, expired));
+            checks!(!tier3_service_again(false, false, false, 1, expired));
+            checks!(!tier3_service_again(true, true, true, 1, expired));
+            for phase in [2, 3, u32::MAX] {
+                checks!(!tier3_service_again(false, false, true, phase, expired));
+            }
+        }
+        checks!(tier3_service_again(false, true, true, 0, || false));
+        checks!(tier3_service_again(false, false, true, 0, || true));
+    }
+
+    #[test]
     fn test_tier3_render_watchdog_handoff() {
         use v27_2_abi::{watchdog_action, WatchdogAction};
 
