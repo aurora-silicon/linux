@@ -77,25 +77,25 @@ wire = re.search(r'bool wire_v2 = (.*?);', init, re.S).group(1)
 pinned = {'apple_dcp_hw_t8142_dcpext': 'DPTX_ENDPOINT', 'apple_dcp_hw_t6050_dcpext': 'DPTX_ENDPOINT_V2'}
 for name, ep in pinned.items():
     assert f'.dptx_endpoint = {ep},' in table(name), name
-t6041 = function(dcp_c, 'static int dcp_platform_probe_pipe(')
-t6041 = t6041[t6041.index('"apple,t6041-dcpext")) {'):]
-t6041 = t6041[:t6041.index('\n\t}\n')]
-assert 'dcp->hw.dptx_endpoint = DPTX_ENDPOINT_V2;' in t6041
-# A firmware-27 T8132 dcpext (J773g, J713 on 27.2) has no apple,dcpext
-# fallback: the probe must still make it a dcpext, and its hardware data must
-# name no endpoint, so the advertisement decides.
-t8132 = function(dcp_c, 'static int dcp_platform_probe_pipe(')
-t8132 = t8132[t8132.index('if (fw_compat == DCP_FIRMWARE_V_27_0 &&\n'
-                          '\t    of_device_is_compatible(dev->of_node, "apple,t8132-dcpext")) {'):]
-t8132 = t8132[:t8132.index('\n\t}\n')]
-assert 'dcp->hw = apple_dcp_hw_t8132_dcpext_v27;' in t8132
-assert 'dcp->dcpext = true;' in t8132, 'a firmware-27 T8132 dcpext must be a dcpext'
-# ... after the compatible-based assignment, which would otherwise clear it.
 probe = function(dcp_c, 'static int dcp_platform_probe_pipe(')
 generic = probe.index('dcp->dcpext = of_device_is_compatible(dev->of_node, "apple,dcpext")')
-assert generic < probe.index('dcp->hw = apple_dcp_hw_t8132_dcpext_v27;'), \
-    'the T8132 firmware-27 dcpext block must come after the generic dcpext assignment'
+assert generic < probe.index('dcp_configure_v27_external(dcp)') < probe.index('dcp_apply_v27_profile(dcp)')
+
+# Desktop external processors pin their endpoint before RTKit starts.
+desktop = table('apple_dcp_hw_t6041_dcpext')
+assert '.desktop_external = true,' in desktop and '.external_processor = true,' in desktop
+configure = function(dcp_c, 'static int dcp_configure_v27_external(')
+assert 'hw->dptx_endpoint = DPTX_ENDPOINT_V2;' in function(configure, 'if (hw->desktop_external) {')
+
+# Without an apple,dcpext fallback, the selected profile supplies the role.
+# T8132 follows the advertisement. The H17P external port stays pinned.
+apply_profile = function(dcp_c, 'static void dcp_apply_v27_profile(')
+for name, profile in [('apple_dcp_hw_t8132_dcpext', 'apple_dcp_hw_t8132_dcpext_v27'),
+                      ('apple_dcp_hw_t8140_external', 'apple_dcp_hw_t8140_dcpext_v27')]:
+    assert f'.v27_profile = &{profile},' in table(name)
+    assert '.external_processor = true,' in table(profile)
 assert '.dptx_endpoint' not in table('apple_dcp_hw_t8132_dcpext_v27')
+assert '.dptx_endpoint = DPTX_ENDPOINT_V2,' in table('apple_dcp_hw_t8140_dcpext_v27')
 
 # dcpext, Type-C routes or a fixed PHY: the production helper.
 helper = function(internal_h, 'static inline bool dcp_has_external_output(')
@@ -121,15 +121,21 @@ enum { DCP_IOMFB_METHODS_DEFAULT, DCP_IOMFB_METHODS_H17P_EXTERNAL };
 #define DPTX_CONTROLLER_ENDPOINT 0x24
 #define DPTX_ENDPOINT 0x2a
 #define DPTX_ENDPOINT_V2 0x2c
+struct apple_dcp_hw_data {
+	const struct apple_dcp_hw_data *v27_profile;
+	u8 dptx_endpoint;
+	bool dptx_controller, external_processor;
+	int iomfb_method_profile;
+};
 struct apple_dcp { int fw_compat; bool dcpext, ext26; u32 nr_typec_routes; void *rtk, *dev, *fixed_phy;
- struct { u8 dptx_endpoint; bool dptx_controller; int iomfb_method_profile; } hw; };
+ struct apple_dcp_hw_data hw; };
 static u32 advertised;
 static bool apple_rtkit_has_endpoint(void *rtk, int ep) { return advertised & (1u << (ep - 0x20)); }
 static bool dcp_is_ext26(struct apple_dcp *dcp) { return dcp->ext26; }
 static int info_lines;
 #define dev_info(...) (info_lines++)
 #define dev_dbg(...) (info_lines++)
-''' + helper + '\n' + layout + r'''
+''' + apply_profile + '\n' + helper + '\n' + layout + r'''
 static u8 dptx_ep(struct apple_dcp *dcp)
 {
 	bool wire_v2 = ''' + wire + r''';
@@ -179,6 +185,22 @@ int main(void)
 		assert(d.hw.dptx_endpoint == before.hw.dptx_endpoint &&
 		       d.hw.dptx_controller == before.hw.dptx_controller);
 		cases++;
+	}
+
+	/* A profile can promote an external pipe only on firmware 27. */
+	for (unsigned f = 0; f < 4; f++)
+	for (unsigned p = 0; p < 3; p++) {
+		const struct apple_dcp_hw_data profile = {
+			.external_processor = true, .dptx_endpoint = pins[p],
+		};
+		struct apple_dcp pipe = { .fw_compat = fws[f], .hw.v27_profile = &profile };
+		bool native = fws[f] == DCP_FIRMWARE_V_27_0;
+
+		advertised = v27_ext;
+		dcp_apply_v27_profile(&pipe);
+		assert(pipe.dcpext == native);
+		dcp_v27_dptx_layout(&pipe);
+		assert(pipe.hw.dptx_endpoint == (native ? (pins[p] ?: DPTX_ENDPOINT) : 0));
 	}
 
 	/* A firmware-27 dcpext that advertises 0x2c only keeps the default 0x2c. */

@@ -15,16 +15,6 @@ resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def extract_if_block(source: str, header: str) -> str:
-    start = source.index(header)
-    opening = source.index("{", start)
-    depth, end = 1, opening + 1
-    while depth:
-        depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    return source[start:end] + "\n"
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -57,12 +47,14 @@ def main() -> int:
             "dcp_ext272_init_native",
         )
     )
-    dcp_block = extract_if_block(
-        dcp,
-        '\tif (fw_compat == DCP_FIRMWARE_V_27_0 &&\n'
-        '\t    of_device_is_compatible(dev->of_node, "apple,t6030-dcpext") &&\n'
-        '\t    !dcp->external) {',
-    )
+    configure = function(dcp, "dcp_configure_v27_external")
+    probe = function(dcp, "dcp_platform_probe_pipe")
+    assert "ret = dcp_configure_v27_external(dcp);" in probe
+    marker = "struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {"
+    profile = dcp.split(marker, 1)[1].split("};", 1)[0]
+    fields = ("external_processor", "ext_session_14_7", "ext_idle_power_required", "num_dptx_ports")
+    init = "\n".join(line for line in profile.splitlines()
+                     if line.strip().startswith(tuple(f".{field} =" for field in fields)))
 
     if args.mutation == "drop-has-node":
         old = (
@@ -79,18 +71,13 @@ def main() -> int:
         assert sleep_fns.count(old) == 1
         sleep_fns = sleep_fns.replace(old, "if (true) {")
     elif args.mutation == "drop-eopnotsupp-fallback":
-        old = (
-            '\t\tif (ret == -EOPNOTSUPP)\n'
-            '\t\t\tdev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\\n");\n'
-            '\t\telse if (ret)\n'
-            '\t\t\treturn ret;'
-        )
-        assert dcp_block.count(old) == 1
-        dcp_block = dcp_block.replace(old, "\t\tif (ret)\n\t\t\treturn ret;")
+        old = "if (ret == -EOPNOTSUPP)"
+        assert configure.count(old) == 1
+        configure = configure.replace(old, "if (false)")
     elif args.mutation == "swallow-defer":
         old = "if (ret == -EOPNOTSUPP)"
-        assert dcp_block.count(old) == 1
-        dcp_block = dcp_block.replace(
+        assert configure.count(old) == 1
+        configure = configure.replace(
             old, "if (ret == -EOPNOTSUPP || ret == -EPROBE_DEFER)"
         )
 
@@ -99,7 +86,8 @@ def main() -> int:
         fixture
         .replace("/* ACTUAL_SLEEP_FUNCTIONS */", sleep_fns)
         .replace("/* ACTUAL_EXT272_FUNCTIONS */", ext272_fns)
-        .replace("/* ACTUAL_DCP_T6030_BLOCK */", dcp_block)
+        .replace("/* ACTUAL_CONFIGURE */", configure)
+        .replace("/* ACTUAL_PROFILE */", init)
     )
     with tempfile.TemporaryDirectory(prefix="t6030-dcpext-optional-s2r-") as tmp:
         c, exe = Path(tmp) / "test.c", Path(tmp) / "test"
