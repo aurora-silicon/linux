@@ -1878,6 +1878,194 @@ static void apple_sleep_test_restore_ave_cycled(void *data)
 	apple_sleep_ave_boot_cycled = *saved;
 }
 
+struct apple_sleep_test_ave_boot {
+	struct device_node *nodes[9];
+	int lowers, raises, raise_error;
+};
+
+static int apple_sleep_test_ave_lower(struct apple_sleep *s)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_sleep_test_ave_boot *boot = test->priv;
+
+	KUNIT_EXPECT_FALSE(test, of_device_is_available(boot->nodes[1]));
+	boot->lowers++;
+	writel(0, s->cluster + CLUSTER_AVE);
+	return 0;
+}
+
+static int apple_sleep_test_ave_raise(struct apple_sleep *s)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_sleep_test_ave_boot *boot = test->priv;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(boot->nodes); i++)
+		KUNIT_EXPECT_FALSE(test, of_device_is_available(boot->nodes[i]));
+	KUNIT_EXPECT_EQ(test, readl(s->cluster + CLUSTER_AVE), 0U);
+	boot->raises++;
+	if (boot->raise_error)
+		return boot->raise_error;
+	writel(CLUSTER_ON | CLUSTER_UP_DONE, s->cluster + CLUSTER_AVE);
+	return 0;
+}
+
+/* DMA attaches to SYS before its probe. No provider may be visible during the cycle. */
+static void apple_sleep_test_ave_deferred_handoff(struct kunit *test)
+{
+	static const char * const names[] = {
+		"sys", "dma", "pipe4", "pipe5", "me0", "me1", "dart0", "dart1", "ave",
+	};
+	struct apple_sleep_test_ave_boot boot = {};
+	struct device_node **nodes = boot.nodes;
+	struct device_node *box, *enc;
+	struct apple_sleep_test_cs *tree, *tables, *enable;
+	struct apple_sleep_test_genpd *venc_sys;
+	struct apple_sleep *s;
+	struct platform_device *dma;
+	u32 ph[ARRAY_SIZE(names)], iommus[8];
+	u32 *cluster, *ps, *sys;
+	bool *saved;
+	int i;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	*saved = apple_sleep_ave_boot_cycled;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_restore_ave_cycled,
+							saved), 0);
+	apple_sleep_ave_boot_cycled = false;
+	test->priv = &boot;
+	tree = kunit_kzalloc(test, sizeof(*tree), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tree);
+	of_changeset_init(&tree->cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_cs_release,
+							tree), 0);
+	box = apple_sleep_test_node(test, &tree->cs, of_root, "kunit-ave-handoff");
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		nodes[i] = apple_sleep_test_node(test, &tree->cs, box, names[i]);
+		ph[i] = 0x7f410000 + i;
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, nodes[i], "status",
+					i < 6 ? "disabled" : "reserved"), 0);
+		if (i >= 6 && i < 8) {
+			KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, nodes[i],
+								"#iommu-cells", 1), 0);
+			KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, nodes[i],
+								"power-domains", ph[0]), 0);
+		}
+	}
+	enc = nodes[8];
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, enc,
+							"memory-region", ph[0]), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, nodes[0],
+							"#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, nodes[0], "reg",
+							t8140_ave_domains[1]), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, nodes[1], "power-domains",
+							ph[0]), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, enc, "power-domains",
+							      &ph[1], 5), 0);
+	for (i = 0; i < ARRAY_SIZE(iommus); i += 2) {
+		iommus[i] = ph[6 + i / 4];
+		iommus[i + 1] = i % 4 ? 12 : 0;
+	}
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, enc, "iommus",
+							      iommus, ARRAY_SIZE(iommus)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&tree->cs), 0);
+	tree->applied = true;
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		nodes[i]->phandle = ph[i];
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t8140_sleep_soc;
+	cluster = kunit_kzalloc(test, CLUSTER_AVE + sizeof(u32), GFP_KERNEL);
+	ps = kunit_kzalloc(test, t8140_ave_domains[1] + sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cluster);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	s->cluster = (void __force __iomem *)cluster;
+	s->ps = (void __force __iomem *)ps;
+	cluster += CLUSTER_AVE / sizeof(u32);
+	sys = &ps[t8140_ave_domains[1] / sizeof(u32)];
+
+	enable = kunit_kzalloc(test, sizeof(*enable), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, enable);
+	of_changeset_init(&enable->cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_cs_release,
+							enable), 0);
+	/* Reserved nodes alone do not grant access after an incomplete table copy. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_stage(s, enc, &enable->cs), -EINVAL);
+	tables = kunit_kzalloc(test, sizeof(*tables), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tables);
+	of_changeset_init(&tables->cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_cs_release,
+							tables), 0);
+	for (i = 6; i < 8; i++) {
+		u32 row[3] = {};
+
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tables->cs, nodes[i],
+							"apple,tunable", row, ARRAY_SIZE(row)), 0);
+	}
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&tables->cs), 0);
+	tables->applied = true;
+	KUNIT_ASSERT_EQ(test, apple_sleep_ave_stage(s, enc, &enable->cs), 0);
+
+	*cluster = CLUSTER_ON | CLUSTER_UP_DONE;
+	/* An active sibling must also veto lowering the shared complex. */
+	ps[t8140_ave_domains[0] / sizeof(u32)] = PS_ACTUAL;
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_activate(s, &enable->cs), -EBUSY);
+	ps[t8140_ave_domains[0] / sizeof(u32)] = 0;
+	*sys = PS_ACTUAL;
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_activate(s, &enable->cs), -EBUSY);
+	*sys = PS_BUSY;
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_activate(s, &enable->cs), -EBUSY);
+	*sys = PS_TARGET;
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_activate(s, &enable->cs), -EBUSY);
+	*sys = 0;
+	*cluster = CLUSTER_PENDING;
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_activate(s, &enable->cs), -EBUSY);
+	*cluster = CLUSTER_ON | CLUSTER_UP_DONE;
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_activate(s, &enable->cs), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycled);
+
+	kunit_activate_static_stub(test, apple_sleep_ave_boot_lower, apple_sleep_test_ave_lower);
+	kunit_activate_static_stub(test, apple_sleep_ave_complex_on, apple_sleep_test_ave_raise);
+	*cluster = CLUSTER_ON | CLUSTER_UP_DONE;
+	boot.raise_error = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_activate(s, &enable->cs), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycled);
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		KUNIT_EXPECT_FALSE(test, of_device_is_available(nodes[i]));
+
+	*cluster = CLUSTER_ON | CLUSTER_UP_DONE;
+	boot.raise_error = 0;
+	KUNIT_ASSERT_EQ(test, apple_sleep_ave_activate(s, &enable->cs), 0);
+	enable->applied = true;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_ave_boot_cycled);
+	KUNIT_EXPECT_EQ(test, boot.lowers, 2);
+	KUNIT_EXPECT_EQ(test, boot.raises, 2);
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		KUNIT_EXPECT_TRUE(test, of_device_is_available(nodes[i]));
+
+	/* The exact platform_probe() attach raises SYS, without any DMA probe. */
+	venc_sys = apple_sleep_test_add_genpd(test, nodes[0], "kunit-ps-venc1-sys", true);
+	dma = platform_device_register_simple("kunit-ps-venc1-dma", PLATFORM_DEVID_AUTO,
+					      NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dma);
+	device_lock(&dma->dev);
+	dma->dev.of_node = nodes[1];
+	KUNIT_EXPECT_EQ(test, dev_pm_domain_attach(&dma->dev, PD_FLAG_ATTACH_POWER_ON |
+						   PD_FLAG_DETACH_POWER_OFF), 0);
+	KUNIT_EXPECT_PTR_EQ(test, dma->dev.pm_domain, &venc_sys->pd.domain);
+	KUNIT_EXPECT_EQ(test, venc_sys->pd.status, GENPD_STATE_ON);
+	dev_pm_domain_detach(&dma->dev, true);
+	dma->dev.of_node = NULL;
+	device_unlock(&dma->dev);
+	platform_device_unregister(dma);
+}
+
 /*
  * Reproduces the T8140 probe order where PMGR domains (with ps_venc0_dma
  * already linked under ps_venc0_sys) are registered before apple-sleep probes,
@@ -3953,6 +4141,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
 	KUNIT_CASE(apple_sleep_test_ave_pd_quiesced_callbacks),
 #if IS_ENABLED(CONFIG_OF_DYNAMIC) && IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS_OF)
+	KUNIT_CASE(apple_sleep_test_ave_deferred_handoff),
 	KUNIT_CASE(apple_sleep_test_ave_pd_defer_no_uaf),
 #endif
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
