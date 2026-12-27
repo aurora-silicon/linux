@@ -2956,7 +2956,8 @@ static int dcpaud_probe(struct platform_device *pdev)
 		dcp_node = of_graph_get_remote_port_parent(endpoint);
 		of_node_put(endpoint);
 	}
-	if (dcp_node && of_device_is_compatible(dcp_node, "apple,t8152-dcp-iboot")) {
+	if (dcp_node && (of_device_is_compatible(dcp_node, "apple,t8152-dcp-iboot") ||
+			 av_m4_audio_node(dcp_node))) {
 		struct platform_device *dcp_pdev;
 		struct device_link *link;
 
@@ -2969,11 +2970,11 @@ static int dcpaud_probe(struct platform_device *pdev)
 		if (!dcp_pdev)
 			return -EPROBE_DEFER;
 		/*
-		 * Wait until the iBoot DCP is bound before upgrading the
+		 * Wait until the standalone DCP is bound before upgrading the
 		 * OF-graph fw_devlink cycle link; calling device_link_add()
 		 * while the supplier is unbound clears DL_FLAG_SYNC_STATE_ONLY
 		 * and triggers a WARN_ON in __device_links_no_driver() when
-		 * probe defers. Once bound, an iBoot DCP without a live AV
+		 * probe defers. Once bound, a standalone DCP without a live AV
 		 * audio service will not gain one later, so exit cleanly.
 		 */
 		if (!device_is_bound(&dcp_pdev->dev)) {

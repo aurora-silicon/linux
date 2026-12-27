@@ -14,6 +14,7 @@
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/t8132.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -24,6 +25,7 @@
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb_iboot.h"
+#include "iomfb_m4.h"
 #include "t8132_ext_drm.h"
 
 struct dcp_av_audio_cmds {
@@ -460,6 +462,11 @@ static bool av_desktop_audio_role(struct apple_dcp *dcp)
 	       dcp_is_v27_external(dcp);
 }
 
+static bool av_m4_audio_role(const struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_M4 && dcp->hw.external_processor;
+}
+
 static bool dcp_is_iboot_audio(const struct apple_dcp *dcp)
 {
 	return dcp && dcp->fw_compat == DCP_FIRMWARE_IBOOT;
@@ -478,7 +485,7 @@ bool dcp_audiosrv_native_link(struct device *dev)
 	struct apple_dcp *dcp = dev ? dev_get_drvdata(dev) : NULL;
 
 	return dcp && (dcp_is_v14_7_external(dcp) || av_desktop_audio_role(dcp) ||
-		       dcp_is_iboot_audio(dcp));
+		       av_m4_audio_role(dcp) || dcp_is_iboot_audio(dcp));
 }
 
 /* The 14.7 external role's audio service calls; KUnit stubs them. */
@@ -1219,6 +1226,38 @@ static int av_desktop_audio_prepare(struct apple_epic_service *service, const ch
 	return -EINVAL;
 }
 
+/*
+ * On the retained 26.6.2 external DCP, compact audio shares EP 0x29
+ * with video. Only admit the audio interface seen on both USB-C ports.
+ * An interface number can change at every hotplug.
+ */
+static int av_m4_audio_prepare(struct apple_epic_service *service, const char *name,
+			       const char *class, s64 unit)
+{
+	if (!av_m4_audio_role(service->ep->dcp) || service->ep->endpoint != AV_ENDPOINT ||
+	    !READ_ONCE(service->ep->compact) || unit != -1 || !name || !class ||
+	    strcmp(name, "dcpav-audio-interface-") || strcmp(name, class))
+		return -EINVAL;
+
+	return 0;
+}
+
+static const struct apple_epic_service_ops av_m4_ops[] = {
+	{
+		.name = "dcpav-audio-interface-epic",
+		.compact_full = "dcpav-audio-interface-epic:0",
+		.reusable = true,
+		.singleton = true,
+		.prepare = av_m4_audio_prepare,
+		.init = av_audiosrv_init,
+		.report = av_audiosrv_report,
+		.teardown = av_audiosrv_teardown,
+	},
+	/* Keep starting the other services as the probe endpoint does. */
+	{ .name = "*" },
+	{}
+};
+
 static const struct apple_epic_service_ops av_desktop_ops[] = {
 	{
 		.name = "dcpav-audio-interface-epic",
@@ -1378,14 +1417,16 @@ static bool av_audiosrv_published(struct audiosrv_data *asrv,
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 /*
- * Firmware 27 can publish audio while the primary display request is
+ * Firmware 27 and the retained M4 path can publish audio while the display request is
  * still provisional. Wait for the link handshake, including after wake.
  * A converter can pulse HPD low for an interrupt, so use the route and
  * the held port rather than sampling the pin.
  */
 static bool av_native_sink_present(struct apple_dcp *dcp)
 {
-	if (!dcp_is_v27_external(dcp))
+	bool m4 = av_m4_audio_role(dcp);
+
+	if (!m4 && !dcp_is_v27_external(dcp))
 		return true;
 	/* Pair with the handshake publication in dcp_dptx_connect_raw(). */
 	if (!smp_load_acquire(&dcp->external_link_ready) ||
@@ -1393,7 +1434,7 @@ static bool av_native_sink_present(struct apple_dcp *dcp)
 		return false;
 
 	return READ_ONCE(dcp->typec_cable_connected) ||
-	       (dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route));
+	       (!m4 && dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route));
 }
 #endif
 
@@ -2058,15 +2099,35 @@ void av_audiosrv_reports_restart(struct apple_dcp *dcp)
 	up_write(&asrv->srv_rwsem);
 }
 
+/*
+ * The retained endpoint survives reset, but the sink service does not.
+ * RX is paused until this returns. Drain the old work before a replacement
+ * can reuse its channel, leaving the endpoint ready for announcements.
+ */
+void av_m4_audio_reset(struct apple_dcp *dcp)
+{
+	struct audiosrv_data *asrv = READ_ONCE(dcp->audiosrv);
+
+	if (!asrv)
+		return;
+	if (asrv->works_live)
+		av_audiosrv_flush_owner(asrv);
+	av_audiosrv_drop_services(asrv, true);
+}
+
 bool av_audiosrv_ready(struct device *dcp_dev)
 {
 	struct apple_dcp *dcp = dcp_dev ? dev_get_drvdata(dcp_dev) : NULL;
 	struct audiosrv_data *asrv;
 
-	/* Pairs with smp_store_release() in avep_init() after afk_start(). */
+	/* An adopted but quarantined DCP stays bound without a usable link. */
+	if (dcp && dcp->fw_compat == DCP_FIRMWARE_M4 && !iomfb_m4_ext_route_ready(dcp))
+		return false;
+
+	/* Pairs with publication in av_start_endpoint() before afk_start(). */
 	asrv = dcp ? smp_load_acquire(&dcp->audiosrv) : NULL;
 
-	/* Pairs with smp_store_release() in avep_init() once started. */
+	/* Pairs with smp_store_release() in av_start_endpoint() once started. */
 	return asrv && smp_load_acquire(&asrv->ready);
 }
 
@@ -2102,7 +2163,7 @@ void av_detach_audio_dev(struct device *dcp_dev, struct platform_device *audio_p
 	}
 }
 
-int avep_init(struct apple_dcp *dcp)
+static int av_start_endpoint(struct apple_dcp *dcp, struct apple_dcp_afkep **m4_slot)
 {
 	struct audiosrv_data *audiosrv_data;
 	struct apple_dcp_afkep *avep;
@@ -2162,6 +2223,13 @@ int avep_init(struct apple_dcp *dcp)
 			goto unsupported;
 		audiosrv_data->cmds = dcp_av_audio_cmds_v13_5;
 		break;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	case DCP_FIRMWARE_M4:
+		if (!m4_slot || !av_m4_audio_role(dcp))
+			goto unsupported;
+		ops = av_m4_ops;
+		fallthrough;
+#endif
 	case DCP_FIRMWARE_V_13_5:
 	case DCP_FIRMWARE_V_14_7_TEMPLATE:
 	case DCP_FIRMWARE_V_26_6_DESKTOP:
@@ -2213,11 +2281,11 @@ unsupported:
 		return av_audiosrv_register_cleanup(dcp, audiosrv_data, NULL);
 	}
 	/*
-	 * iBoot DCPs have no component master, so the audio platform device
+	 * iBoot and retained M4 outputs have no component master. The audio device
 	 * creates its own managed consumer link and attaches once its own
 	 * probe finishes (av_attach_audio_dev()).
 	 */
-	if (dcp->fw_compat != DCP_FIRMWARE_IBOOT) {
+	if (!m4_slot && dcp->fw_compat != DCP_FIRMWARE_IBOOT) {
 		audiosrv_data->audio_dev = audio_pdev;
 		audiosrv_data->owned_audio_dev = audio_pdev;
 		audiosrv_data->audio_linked =
@@ -2259,8 +2327,15 @@ unsupported:
 		WRITE_ONCE(dcp->desktop->graph[av_endpoint - 0x20], avep);
 	/* Pairs with smp_load_acquire() in dcp_iboot_rtk_recv(). */
 	smp_store_release(&dcp->avep, avep);
+	if (m4_slot) {
+		/* Pairs with smp_load_acquire() in dcp_m4_receive_early(). */
+		smp_store_release(m4_slot, avep);
+	}
 	ret = afk_start(avep);
 	if (ret) {
+		/* Keep the retained endpoint for late RX, with no card. */
+		if (m4_slot)
+			return ret;
 		devm_release_action(dcp->dev, av_audiosrv_cleanup,
 				    &audiosrv_data->cleanup);
 		return ret;
@@ -2269,6 +2344,29 @@ unsupported:
 	smp_store_release(&audiosrv_data->ready, true);
 	return 0;
 }
+
+/* Only the retained USB-C route has this audio and hotplug contract. */
+bool av_m4_audio_node(const struct device_node *np)
+{
+	return IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132) &&
+	       IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) &&
+	       apple_t8132_dcpext_m4_ready(np) &&
+	       of_property_match_string(np, "apple,connector-type", "USB-C") == 0;
+}
+
+int avep_init(struct apple_dcp *dcp)
+{
+	return av_start_endpoint(dcp, NULL);
+}
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+int av_m4_init(struct apple_dcp *dcp, struct apple_dcp_afkep **slot)
+{
+	if (!slot || !av_m4_audio_role(dcp))
+		return -EOPNOTSUPP;
+	return av_start_endpoint(dcp, slot);
+}
+#endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 #include "av-v14-test.c"

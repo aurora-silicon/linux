@@ -1156,6 +1156,11 @@ static void m4_reattach(void)
 	afk_late_replies_wake(dcp->dptxep);
 }
 
+static void m4_provisional_link(void)
+{
+	assert(!dcp->external_link_ready);
+}
+
 static void fence_cases(void)
 {
 	/* The replug's connect is held; the answer, whenever it comes, connects it. */
@@ -1311,10 +1316,16 @@ static void fence_cases(void)
 	setup(&j713_26);
 	compact_orphans = true;
 	dcp->typec_cable_connected = true;
+	dcp->external_link_ready = true; /* Stale from the previous link. */
+	at_link_wait = m4_provisional_link;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
 	assert(orphans_dropped == 1 && hpd_high);
+	assert(!at_link_wait && dcp->external_link_ready);
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		assert(dcp_dptx_release_locked(dcp, 0) == 0);
+	assert(!dcp->external_link_ready);
 	/* A new attachment revokes the session and ends its wait at once. */
 	setup(&j713_26);
 	compact_orphans = true;

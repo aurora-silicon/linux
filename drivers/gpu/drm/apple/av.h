@@ -3,7 +3,9 @@
 
 #include "parser.h"
 
+struct apple_dcp_afkep;
 struct device;
+struct device_node;
 struct platform_device;
 
 //int avep_audiosrv_startlink(struct apple_dcp *dcp, struct dcp_sound_cookie *cookie);
@@ -23,10 +25,13 @@ void av_audiosrv_quiesce(struct apple_dcp *dcp);
 void av_audiosrv_hib_reset(struct apple_dcp *dcp);
 /* Pair of av_audiosrv_quiesce after a later successful bind. */
 void av_audiosrv_reports_restart(struct apple_dcp *dcp);
+bool av_m4_audio_node(const struct device_node *np);
+void av_m4_audio_reset(struct apple_dcp *dcp);
 bool av_audiosrv_ready(struct device *dcp_dev);
 void av_attach_audio_dev(struct device *dcp_dev, struct platform_device *audio_pdev);
 void av_detach_audio_dev(struct device *dcp_dev, struct platform_device *audio_pdev);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+int av_m4_init(struct apple_dcp *dcp, struct apple_dcp_afkep **slot);
 /* Before the display's mode is set, see dcpaud_before_modeset(). */
 void av_audio_before_modeset(struct apple_dcp *dcp);
 #else
@@ -40,6 +45,7 @@ static inline void av_audio_sink_changed(struct apple_dcp *dcp) { }
 static inline void av_audiosrv_quiesce(struct apple_dcp *dcp) { }
 static inline void av_audiosrv_hib_reset(struct apple_dcp *dcp) { }
 static inline void av_audiosrv_reports_restart(struct apple_dcp *dcp) { }
+static inline void av_m4_audio_reset(struct apple_dcp *dcp) { }
 static inline bool av_audiosrv_ready(struct device *dcp_dev) { return false; }
 static inline void av_attach_audio_dev(struct device *dcp_dev,
 				       struct platform_device *audio_pdev) { }

@@ -886,6 +886,8 @@ static void iomfb_m4_ext_afk_discard_rx(struct iomfb_m4 *d) { (void)d; trace("rx
 static void iomfb_m4_ext_afk_resume_rx(struct iomfb_m4 *d,bool replay) { (void)d; assert(replay); rx_open=true; }
 static void afk_compact_orphans_drop(struct apple_dcp_afkep *e) { (void)e; }
 static void afk_compact_rx_reset(struct apple_dcp_afkep *e) { (void)e; }
+static int audio_resets;
+static void av_m4_audio_reset(struct apple_dcp *d) { assert(d && !rx_open); audio_resets++; }
 static void afk_flush_rx(struct apple_dcp_afkep *e) { (void)e; }
 static int apple_rtkit_idle(struct apple_rtkit *r) { (void)r; trace("idle"); return 0; }
 static void apple_rtkit_hold_rx(struct apple_rtkit *r) { (void)r; }
@@ -963,6 +965,7 @@ int main(void)
         assert(owner.dptxport[0].enabled && owner.dptxport[0].service==&ep);
         steps[0]=0;
         assert(!iomfb_m4_ext_start(&dcp,runtime));
+        assert(audio_resets == 2 - runtime);
         assert(!strcmp(steps,"cpu-on dart-on dart-on rx-discard wake run "));
         assert(!dcp.ext_stopped && !dcp.gated && !dcp.ext_idle_stopped && !dcp.error);
         assert(owner.dptxport[0].enabled && owner.dptxport[0].service==&ep);
