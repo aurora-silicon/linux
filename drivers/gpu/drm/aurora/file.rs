@@ -1200,6 +1200,7 @@ impl AuroraFile {
             if unresident != 0 && reg.ledger.capacity != 0 {
                 gem::admit_private_with_reclaim(
                     &reg.ledger,
+                    &file.inner().mem,
                     unresident,
                     crate::shim::mem_headroom,
                     |adm| reg.idle.reclaim_shortfall(reg, Some(vm.uid()), adm),
@@ -1232,6 +1233,7 @@ impl AuroraFile {
         if unresident != 0 && reg.ledger.capacity != 0 {
             gem::admit_private_with_reclaim(
                 &reg.ledger,
+                &file.inner().mem,
                 unresident,
                 crate::shim::mem_headroom,
                 |adm| reg.idle.reclaim_shortfall(reg, Some(vm.uid()), adm),
@@ -1315,6 +1317,7 @@ impl AuroraFile {
                 // Check physical + swap-backed headroom; reclaim only on real shortfall.
                 gem::admit_private_with_reclaim(
                     &reg.ledger,
+                    &file.inner().mem,
                     aligned_size,
                     crate::shim::mem_headroom,
                     |adm| reg.idle.reclaim_shortfall(reg, vm_opt.as_ref().map(|v| v.uid()), adm),
@@ -1325,6 +1328,7 @@ impl AuroraFile {
         if private_uid.is_none() && bind_on_create && reg.ledger.capacity != 0 {
             gem::admit_private_with_reclaim(
                 &reg.ledger,
+                &file.inner().mem,
                 aligned_size,
                 crate::shim::mem_headroom,
                 |adm| reg.idle.reclaim_shortfall(reg, vm_opt.as_ref().map(|v| v.uid()), adm),
@@ -1418,9 +1422,10 @@ impl AuroraFile {
                 if reg.ledger.pressed() {
                     let _ = reg.fw.request_pressure_shrink();
                 }
+                let reserve = reg.ledger.client_headroom_reserve(&file.inner().mem, args.size);
                 let adm = reg.ledger.headroom_admission(
                     args.size,
-                    reg.ledger.reserve(),
+                    reserve,
                     crate::shim::mem_headroom,
                 );
                 if adm.shortfall > 0 {
