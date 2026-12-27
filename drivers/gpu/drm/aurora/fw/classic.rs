@@ -42,14 +42,12 @@ pub(crate) const CL_WORK_TOTAL_BYTES: usize = CL_WORK_SLOTS * CL_WORK_SLOT_STRID
 /// Maximum ring entries a single Classic compute submit can append (up to 2 barriers + 1 work).
 pub(crate) const CLASSIC_MAX_COMP_RING_ENTRIES: u32 = 3;
 
-/* Classic render pipe: uncached WC status/TA-notifier page vs ASC-cached (0x443) graph. */
+/* Classic render pipe: uncached WC status page vs ASC-cached (0x443) work/notifier graph. */
 pub(crate) const CL_R_GRAPH_BYTES: usize = 0x4000;
 
 pub(crate) const CL_R_TA_USER_STAMP_OFF: usize = 0x0000;
 
 pub(crate) const CL_R_FS_USER_STAMP_OFF: usize = 0x0040;
-
-pub(crate) const CL_R_TA_FW_STAMP_OFF: usize = 0x0080;
 
 pub(crate) const CL_R_THRESHOLD_OFF: usize = 0x0100;
 
@@ -57,11 +55,11 @@ pub(crate) const CL_R_TA_QSTATE_OFF: usize = 0x0140;
 
 pub(crate) const CL_R_FS_QSTATE_OFF: usize = 0x01c0;
 
-pub(crate) const CL_R_TA_NOTIFIER_OFF: usize = 0x2000;
-
 pub(crate) const CL_R_CACHED_BYTES: usize = 0x8000;
 
 pub(crate) const CL_R_FS_FW_STAMP_OFF: usize = 0x0000;
+
+pub(crate) const CL_R_TA_FW_STAMP_OFF: usize = 0x0040;
 
 pub(crate) const CL_R_TA_JOB_LIST_OFF: usize = 0x0100;
 
@@ -71,15 +69,23 @@ pub(crate) const CL_R_TA_RING_OFF: usize = 0x0800;
 
 pub(crate) const CL_R_FS_RING_OFF: usize = 0x1000;
 
-pub(crate) const CL_R_FS_NOTIFIER_OFF: usize = 0x2000;
+pub(crate) const CL_R_TA_NOTIFIER_OFF: usize = 0x2000;
+
+pub(crate) const CL_R_FS_NOTIFIER_OFF: usize = 0x2800;
 
 pub(crate) const CL_R_TA_QINFO_OFF: usize = 0x3000;
 
 pub(crate) const CL_R_FS_QINFO_OFF: usize = 0x5800;
 
-const _: () = assert!(CL_R_TA_NOTIFIER_OFF + 0x1000 <= CL_R_GRAPH_BYTES);
+const _: () = assert!(CL_R_FS_QSTATE_OFF + 0x80 <= CL_R_GRAPH_BYTES);
 
-const _: () = assert!(CL_R_FS_RING_OFF + 256 * 8 <= CL_R_FS_NOTIFIER_OFF);
+const _: () = assert!(CL_R_TA_FW_STAMP_OFF + 0x40 <= CL_R_TA_JOB_LIST_OFF);
+
+const _: () = assert!(CL_R_FS_RING_OFF + 256 * 8 <= CL_R_TA_NOTIFIER_OFF);
+
+const _: () = assert!(CL_R_TA_NOTIFIER_OFF + 0x600 <= CL_R_FS_NOTIFIER_OFF);
+
+const _: () = assert!(CL_R_FS_NOTIFIER_OFF + 0x600 <= CL_R_TA_QINFO_OFF);
 
 const _: () = assert!(CL_R_TA_QINFO_OFF + 0x24c0 <= CL_R_FS_QINFO_OFF);
 
@@ -2529,15 +2535,15 @@ impl Firmware {
                 put_u64(rs, CL_R_THRESHOLD_OFF + 8, 2);
                 put_u32(rs, CL_R_TA_QSTATE_OFF + 0x50, 256);
                 put_u32(rs, CL_R_FS_QSTATE_OFF + 0x50, 256);
-                for eng in 0..3usize {
-                    let off = CL_R_TA_NOTIFIER_OFF + eng * 0x200;
-                    crate::cmd::encode_classic_notifier(
-                        &mut rs[off..off + 0x118], r_thresh_va + (eng as u64) * 8, 1,
-                    );
-                }
                 let rc = core::slice::from_raw_parts_mut(rgraph_cached.cpu, CL_R_CACHED_BYTES);
                 put_u64(rc, CL_R_TA_JOB_LIST_OFF + 0x08, ta_jl_va);
                 put_u64(rc, CL_R_FS_JOB_LIST_OFF + 0x08, fs_jl_va);
+                for eng in 0..3usize {
+                    let off = CL_R_TA_NOTIFIER_OFF + eng * 0x200;
+                    crate::cmd::encode_classic_notifier(
+                        &mut rc[off..off + 0x118], r_thresh_va + (eng as u64) * 8, 1,
+                    );
+                }
                 for eng in 0..3usize {
                     let off = CL_R_FS_NOTIFIER_OFF + eng * 0x200;
                     crate::cmd::encode_classic_notifier(

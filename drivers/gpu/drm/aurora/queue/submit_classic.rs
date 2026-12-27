@@ -240,7 +240,7 @@ impl Queue {
             pipe.slot_head[cslot] = c_head;
             pipe.slot_used |= 1u64 << cslot;
             core::ptr::write_volatile(
-                scratch.cpu.add(CL_THRESHOLD_OFF).cast::<u32>(), (stamp_val as u32).to_le(),
+                scratch.cpu.add(CL_THRESHOLD_OFF).cast::<u64>(), stamp_val.to_le(),
             );
             shim::dsb_sy();
             core::ptr::write_volatile(
@@ -435,13 +435,13 @@ impl Queue {
         let ta_qinfo_va = rcbase + CL_R_TA_QINFO_OFF as u64;
         let fs_qinfo_va = rcbase + CL_R_FS_QINFO_OFF as u64;
         let rrefs = ClassicRenderRefs {
-            ta_notifier: rbase + CL_R_TA_NOTIFIER_OFF as u64,
+            ta_notifier: rcbase + CL_R_TA_NOTIFIER_OFF as u64,
             fs_notifier: rcbase + CL_R_FS_NOTIFIER_OFF as u64,
             qinfo: [ta_qinfo_va, fs_qinfo_va],
             user_stamp: [
                 rbase + CL_R_TA_USER_STAMP_OFF as u64, rbase + CL_R_FS_USER_STAMP_OFF as u64,
             ],
-            fw_stamp: [rbase + CL_R_TA_FW_STAMP_OFF as u64, rcbase + CL_R_FS_FW_STAMP_OFF as u64],
+            fw_stamp: [rcbase + CL_R_TA_FW_STAMP_OFF as u64, rcbase + CL_R_FS_FW_STAMP_OFF as u64],
             uma_mgr: acq.uma_mgr_fw,
             uma_aux: acq.uma_aux_fw,
             uma_gpu: acq.uma_gpu,
@@ -566,10 +566,10 @@ impl Queue {
             push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work);
             pipe.ta_head = ta_head;
             core::ptr::write_volatile(
-                rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u32>(), (stamp_val as u32).to_le(),
+                rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u64>(), stamp_val.to_le(),
             );
             core::ptr::write_volatile(
-                rg.cpu.add(CL_R_THRESHOLD_OFF + 8).cast::<u32>(), (stamp_val as u32).to_le(),
+                rg.cpu.add(CL_R_THRESHOLD_OFF + 8).cast::<u64>(), stamp_val.to_le(),
             );
             shim::dsb_sy();
             core::ptr::write_volatile(
@@ -616,13 +616,16 @@ impl Queue {
         }
         let ta_entries = ta_head.wrapping_sub(ta_head_before) & 0xff;
         let fs_entries = fs_head.wrapping_sub(fs_head_before) & 0xff;
-        // Coalesce consecutive busy same-pipe Classic render passes inside a kick batch into one
-        // FS + TA SubmitRecord, while enqueueing single kicks and batch tails inside `rp_guard`
-        // so concurrent queues sharing one VM render pipe never emit TX heads out of order.
-        let defer_doorbell = may_defer_classic_doorbell(
-            render_in_flight, false, is_first_r, cmds.get(ci + 1), drained,
-        );
-        let coalesce_tx = defer_doorbell && cmds.get(ci + 1).is_some();
+        // Coalesce consecutive same-pipe Classic render passes (including across `KICK_BATCH`
+        // chunks up to `CLASSIC_RENDER_COALESCE_MAX_CMDS`) into one FS + TA SubmitRecord, while
+        // enqueueing single kicks and batch tails inside `rp_guard` so concurrent queues sharing
+        // one VM render pipe never emit TX heads out of order.
+        let next_cmd = cmds.get(ci + 1);
+        let mid_wave_more =
+            !drained && next_cmd.is_none() && !is_first_r && !acq.init_buffer && !cmd.has_timestamps;
+        let defer_doorbell = mid_wave_more
+            || may_defer_classic_doorbell(render_in_flight, false, is_first_r, next_cmd, drained);
+        let coalesce_tx = defer_doorbell && (next_cmd.is_some() || mid_wave_more);
         let rec = ClassicRenderSubmit {
             fs_qinfo_va,
             ta_qinfo_va,
@@ -637,7 +640,7 @@ impl Queue {
             seq: pipe.submitted,
         };
         let ioctl_coalesce = !coalesce_tx
-            && cmds.get(ci + 1).is_none()
+            && next_cmd.is_none()
             && !db.is_pending()
             && crate::fw::classic_ioctl_coalesce_eligible(
                 pending_renders, is_first_r, acq.init_buffer, false,

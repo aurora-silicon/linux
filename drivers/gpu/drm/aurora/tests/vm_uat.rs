@@ -798,7 +798,11 @@ mod suite {
         checks!(
             fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
             fw::CL_QINFO_OFF + 0x24c0 <= fw::CL_PIPE_CACHED_BYTES,
-            fw::CL_R_TA_NOTIFIER_OFF + 0x1000 <= fw::CL_R_GRAPH_BYTES,
+            fw::CL_R_FS_QSTATE_OFF + 0x80 <= fw::CL_R_GRAPH_BYTES,
+            fw::CL_R_TA_FW_STAMP_OFF + 0x40 <= fw::CL_R_TA_JOB_LIST_OFF,
+            fw::CL_R_FS_RING_OFF + 256 * 8 <= fw::CL_R_TA_NOTIFIER_OFF,
+            fw::CL_R_TA_NOTIFIER_OFF + 0x600 <= fw::CL_R_FS_NOTIFIER_OFF,
+            fw::CL_R_FS_NOTIFIER_OFF + 0x600 <= fw::CL_R_TA_QINFO_OFF,
             fw::CL_R_FS_QINFO_OFF + 0x24c0 <= fw::CL_R_CACHED_BYTES
         );
     }
@@ -1918,9 +1922,13 @@ mod suite {
         let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
         let mut rc_ts = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
         rc_ts.has_timestamps = true;
-        // Idle or first-ever submit always rings immediately; busy same-engine chains coalesce.
+        // First-ever submit, idle single-pass render, and idle compute always ring immediately;
+        // warm idle multi-pass render chains and busy same-engine chains coalesce.
         checks!(
-            !defer(false, false, false, Some(&rc), true),
+            defer(false, false, false, Some(&rc), true),
+            !defer(false, false, false, None, true),
+            !defer(false, false, false, Some(&rc_ts), true),
+            !defer(false, true, false, Some(&cc), true),
             !defer(true, false, true, Some(&rc), true),
             defer(true, false, false, Some(&rc), false),
             !defer(true, false, false, Some(&rc_ts), true),
@@ -1933,8 +1941,8 @@ mod suite {
         let ta = DoorbellKey { compute: false, dm: 0, prio: 0 };
         let comp = DoorbellKey { compute: true, dm: 2, prio: 0 };
 
-        // 14-pass render.pass_chain from idle: pass 0 rings FS->TA immediately; passes 1..13
-        // coalesce into one FS->TA flush after unlock_then_ring (4 doorbells instead of 28).
+        // Warm 14-pass render.pass_chain from idle: passes 0..13 coalesce into one FS->TA flush
+        // after unlock_then_ring (2 doorbells instead of 28, zero solo pass-0 wave).
         let mb = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
@@ -1945,13 +1953,13 @@ mod suite {
                 db.publish_classic(0, d);
             }
             checks!(db.is_pending());
-            eqs!(mb.rh() => (2, 1), mb.rang(0) => Some((fs, 0)), mb.rang(1) => Some((ta, 0)));
+            eqs!(mb.rh() => (0, 1));
             queue::unlock_then_ring(g, &mut db);
-            checks!(!db.is_pending(), !mb.rang_locked(2), !mb.rang_locked(3));
+            checks!(!db.is_pending(), !mb.rang_locked(0), !mb.rang_locked(1));
             eqs!(
-                mb.rh() => (4, 0),
-                mb.rang(2) => Some((fs, 1)),
-                mb.rang(3) => Some((ta, 1))
+                mb.rh() => (2, 0),
+                mb.rang(0) => Some((fs, 1)),
+                mb.rang(1) => Some((ta, 1))
             );
         }
 
