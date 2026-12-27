@@ -8431,6 +8431,7 @@ impl Firmware {
         let gpu_ts = shim::timer_counter();
         let now_ns = crate::fence::now_ns();
         let mut remaining = self.active_slots.snapshot_without_u128(skip_mask).to_u128();
+        let mut retry = MAX_QIDS;
         let mut render_retired = false;
         let mut retired = 0u32;
         let mut drained = false;
@@ -8457,7 +8458,7 @@ impl Firmware {
                     let hw_stamp = Self::completion_stamp(ent);
                     let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
                         & 0x00ff_ffff;
-                    if delta == 0 || delta >= 0x0080_0000 {
+                    if ev != retry && (delta == 0 || delta >= 0x0080_0000) {
                         remaining &= !(1u128 << ev);
                         continue;
                     }
@@ -8469,12 +8470,16 @@ impl Firmware {
                     );
                     retired = retired.saturating_add(r);
                     if r != 0 && is_sksm_render_qid(ev) { render_retired = true; }
-                    if !more {
-                        if ent.slot.in_flight() == 0 {
-                            self.clear_slot_if_idle(ev, &ent.slot);
-                        }
-                        remaining &= !(1u128 << ev);
+                    if more {
+                        // The stamp already advanced, but some entries still need signalling.
+                        // Flush before retrying this slot, even if the next stamp is unchanged.
+                        retry = ev;
+                        break;
                     }
+                    if ent.slot.in_flight() == 0 {
+                        self.clear_slot_if_idle(ev, &ent.slot);
+                    }
+                    remaining &= !(1u128 << ev);
                     if batch.is_full() {
                         break;
                     }
