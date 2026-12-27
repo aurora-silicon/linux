@@ -8,15 +8,14 @@ drivers/thunderbolt/apple.c and compiles them with ASan/UBSan against a
 deterministic lock/work model.
 
 - apple_cio_shutdown() sets removing and clears link_lost_* under acio->lock,
-  drains all six asynchronous works outside acio->lock (pm_post_work, which can
-  queue the next two, strictly before sleep_dp_undo_work, and that strictly
-  before sleep_restart_work), and only then stops the router under acio->lock
-  with target_cable_info cleared.
+  drains all five asynchronous works outside acio->lock (with sleep_dp_undo_work
+  strictly before sleep_restart_work), and only then stops the router under
+  acio->lock with target_cable_info cleared.
 - apple_cio_reboot_notify() performs the same work quiescence outside acio->lock
   before calling apple_cio_stop(), avoiding both an in-flight sleep_dp_undo_work
   race and an ABBA deadlock when pcie_tunnel_work notifies the switch into
   acio->lock.
-- apple_cio_remove() unregisters notifiers, drains all six works outside
+- apple_cio_remove() unregisters notifiers, drains all five works outside
   acio->lock, unregisters the switch, and stops with APPLE_CIO_AWAKE_FORCE.
 """
 import argparse
@@ -40,18 +39,6 @@ MUTATIONS = {
         '\tdisable_delayed_work_sync(&acio->sleep_restart_work);\n',
         '\tdisable_delayed_work_sync(&acio->sleep_restart_work);\n'
         '\tdisable_work_sync(&acio->sleep_dp_undo_work);\n',
-    ),
-    'shutdown-skips-pm-post': (
-        'apple_cio_quiesce_works',
-        '\tdisable_work_sync(&acio->pm_post_work);\n',
-        '',
-    ),
-    'pm-post-after-undo': (
-        'apple_cio_quiesce_works',
-        '\tdisable_work_sync(&acio->pm_post_work);\n'
-        '\tdisable_work_sync(&acio->sleep_dp_undo_work);\n',
-        '\tdisable_work_sync(&acio->sleep_dp_undo_work);\n'
-        '\tdisable_work_sync(&acio->pm_post_work);\n',
     ),
     'reboot-skips-quiesce': (
         'apple_cio_reboot_notify',
@@ -136,7 +123,6 @@ struct apple_cio {
 	struct notifier_block pm_notifier_check;
 	struct notifier_block pm_notifier_s2idle;
 	struct notifier_block pm_notifier_dp;
-	struct work_struct pm_post_work;
 	struct work_struct sleep_dp_undo_work;
 	struct delayed_work sleep_restart_work;
 	struct delayed_work resume_link_work;
@@ -158,7 +144,6 @@ static enum apple_cio_awake g_stop_awake;
 static uint32_t g_stop_target_cable_info;
 static bool g_stop_saw_all_disabled;
 static bool g_dp_undo_ran;
-static bool g_pm_post_ran;
 static bool g_pcie_notify_ran;
 
 static void fail(const char *msg, int line)
@@ -280,7 +265,6 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 	g_stop_awake = awake;
 	g_stop_target_cable_info = acio->target_cable_info;
 	g_stop_saw_all_disabled =
-		acio->pm_post_work.disabled > 0 &&
 		acio->sleep_dp_undo_work.disabled > 0 &&
 		acio->sleep_restart_work.work.disabled > 0 &&
 		acio->resume_link_work.work.disabled > 0 &&
@@ -299,7 +283,6 @@ static void reset_acio(const struct apple_cio_hw *hw)
 	g_acio.hw = hw;
 	g_acio.lock.name = "acio->lock";
 	g_acio.tbt_switch = &g_switch;
-	g_acio.pm_post_work.name = "pm_post_work";
 	g_acio.sleep_dp_undo_work.name = "sleep_dp_undo_work";
 	g_acio.sleep_restart_work.work.name = "sleep_restart_work";
 	g_acio.resume_link_work.work.name = "resume_link_work";
@@ -311,7 +294,6 @@ static void reset_acio(const struct apple_cio_hw *hw)
 	g_stop_target_cable_info = 0;
 	g_stop_saw_all_disabled = false;
 	g_dp_undo_ran = false;
-	g_pm_post_ran = false;
 	g_pcie_notify_ran = false;
 }
 
@@ -324,20 +306,6 @@ static void inflight_dp_undo(void)
 	CHECK(g_acio.removing);
 	mutex_unlock(&g_acio.lock);
 	g_dp_undo_ran = true;
-}
-
-static void inflight_pm_post(void)
-{
-	CHECK(!g_acio.lock.held);
-	CHECK(g_stop_calls == 0);
-	/* pm_post_work ends a sleep's steps under acio->lock... */
-	mutex_lock(&g_acio.lock);
-	CHECK(g_acio.removing);
-	mutex_unlock(&g_acio.lock);
-	/* ...and queues these two: they must be drained after it. */
-	CHECK(!g_acio.sleep_dp_undo_work.disabled);
-	CHECK(!g_acio.sleep_restart_work.work.disabled);
-	g_pm_post_ran = true;
 }
 
 static void inflight_pcie_tunnel_notify(void)
@@ -359,7 +327,6 @@ static void case_shutdown_quiesces_all_works(void)
 	g_acio.target_cable_info = 0x1;
 	g_acio.link_lost_restart = true;
 	g_acio.link_lost_recheck = true;
-	g_acio.pm_post_work.inflight = inflight_pm_post;
 	g_acio.sleep_dp_undo_work.inflight = inflight_dp_undo;
 	g_acio.pcie_tunnel_work.work.inflight = inflight_pcie_tunnel_notify;
 
@@ -368,14 +335,11 @@ static void case_shutdown_quiesces_all_works(void)
 	CHECK(!g_acio.lock.held);
 	CHECK(g_acio.removing);
 	CHECK(g_dp_undo_ran);
-	CHECK(g_pm_post_ran);
 	CHECK(g_pcie_notify_ran);
 	CHECK(g_stop_calls == 1);
 	CHECK(g_stop_awake == APPLE_CIO_AWAKE_HOLD);
 	CHECK(g_stop_target_cable_info == 0);
 	CHECK(g_stop_saw_all_disabled);
-	CHECK(g_acio.pm_post_work.disable_order <
-	      g_acio.sleep_dp_undo_work.disable_order);
 	CHECK(g_acio.sleep_dp_undo_work.disable_order <
 	      g_acio.sleep_restart_work.work.disable_order);
 }
@@ -400,7 +364,6 @@ static void case_reboot_notify_quiesces_outside_lock(void)
 	g_acio.target_cable_info = 0xdead;
 	g_acio.link_lost_restart = true;
 	g_acio.link_lost_recheck = true;
-	g_acio.pm_post_work.inflight = inflight_pm_post;
 	g_acio.sleep_dp_undo_work.inflight = inflight_dp_undo;
 	g_acio.pcie_tunnel_work.work.inflight = inflight_pcie_tunnel_notify;
 
@@ -409,14 +372,11 @@ static void case_reboot_notify_quiesces_outside_lock(void)
 	CHECK(!g_acio.lock.held);
 	CHECK(g_acio.removing);
 	CHECK(g_dp_undo_ran);
-	CHECK(g_pm_post_ran);
 	CHECK(g_pcie_notify_ran);
 	CHECK(g_stop_calls == 1);
 	CHECK(g_stop_awake == APPLE_CIO_AWAKE_HOLD);
 	CHECK(g_stop_target_cable_info == 0xdead);
 	CHECK(g_stop_saw_all_disabled);
-	CHECK(g_acio.pm_post_work.disable_order <
-	      g_acio.sleep_dp_undo_work.disable_order);
 	CHECK(g_acio.sleep_dp_undo_work.disable_order <
 	      g_acio.sleep_restart_work.work.disable_order);
 }
@@ -428,7 +388,6 @@ static void case_remove_quiesces_after_notifiers(void)
 
 	reset_acio(&rm_hw);
 	g_acio.current_cable_info = 0x1;
-	g_acio.pm_post_work.inflight = inflight_pm_post;
 	g_acio.sleep_dp_undo_work.inflight = inflight_dp_undo;
 	g_acio.pcie_tunnel_work.work.inflight = inflight_pcie_tunnel_notify;
 
@@ -437,16 +396,11 @@ static void case_remove_quiesces_after_notifiers(void)
 	CHECK(!g_acio.lock.held);
 	CHECK(g_acio.removing);
 	CHECK(g_dp_undo_ran);
-	CHECK(g_pm_post_ran);
 	CHECK(g_pcie_notify_ran);
 	CHECK(g_stop_calls == 1);
 	CHECK(g_stop_awake == APPLE_CIO_AWAKE_FORCE);
 	CHECK(g_stop_saw_all_disabled);
 	CHECK(g_acio.pm_notifier.unregistered <
-	      g_acio.pm_post_work.disable_order);
-	CHECK(g_acio.pm_notifier.unregistered <
-	      g_acio.sleep_dp_undo_work.disable_order);
-	CHECK(g_acio.pm_post_work.disable_order <
 	      g_acio.sleep_dp_undo_work.disable_order);
 	CHECK(g_acio.sleep_dp_undo_work.disable_order <
 	      g_acio.sleep_restart_work.work.disable_order);

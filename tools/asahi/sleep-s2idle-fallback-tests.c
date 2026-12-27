@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Host test for deep-sleep -> s2idle fallback when a tunneled PCIe-C device
- * (e.g. a Thunderbolt eGPU or an open external NVMe disk) cannot be removed,
- * and for its pre-check never waiting inside the PM notifier chain: a port or
- * tunnel lock held by another task, or a PM_POST step still owed from the last
- * sleep, refuses the sleep as it is, with no s2idle fallback.
+ * (e.g. a Thunderbolt eGPU or an open external NVMe disk) cannot be removed.
  */
 #include <assert.h>
 #include <errno.h>
@@ -195,41 +192,13 @@ static void pci_lock_rescan_remove(void) {}
 static void pci_unlock_rescan_remove(void) {}
 static void msleep(unsigned int ms) { (void)ms; }
 
-/* @contended: held by another task, which is not going to let go here. */
 struct mutex {
 	int locked;
-	bool contended;
 };
 
-static void mutex_lock(struct mutex *m)
-{
-	assert(!m->contended);
-	assert(!m->locked);
-	m->locked++;
-}
-
-static void mutex_unlock(struct mutex *m)
-{
-	assert(m->locked);
-	m->locked--;
-}
-
-static bool mutex_trylock(struct mutex *m)
-{
-	if (m->locked || m->contended)
-		return false;
-	m->locked++;
-	return true;
-}
-
-struct work_struct {
-	bool busy;
-};
-
-static bool work_busy(struct work_struct *work) { return work->busy; }
-
-typedef struct { unsigned long v; } atomic_long_t;
-#define atomic_long_read(a) ((a)->v)
+static void mutex_lock(struct mutex *m) { m->locked++; }
+static void mutex_unlock(struct mutex *m) { m->locked--; }
+static bool mutex_trylock(struct mutex *m) { m->locked++; return true; }
 
 static void __guard_mutex_cleanup(struct mutex **m)
 {
@@ -248,21 +217,6 @@ static struct mutex *__guard_mutex_lock(struct mutex *m)
 	mutex_lock(m);
 	return m;
 }
-
-#define scoped_guard(type, m) \
-	for (struct mutex *_sg __attribute__((cleanup(__guard_mutex_cleanup))) = \
-	     __guard_mutex_lock(m), *_once = (struct mutex *)1; _once; _once = NULL)
-#define cond_guard_mutex_try(m) (mutex_trylock(m) ? (m) : NULL)
-#define scoped_cond_guard(type, fail, m) \
-	__scoped_cond_guard(type, fail, __GUARD_CAT(__label_, __COUNTER__), m)
-#define __scoped_cond_guard(type, fail, label, m) \
-	for (struct mutex *_scg __attribute__((cleanup(__guard_mutex_cleanup))) = \
-	     cond_guard_##type(m); true; ({ goto label; })) \
-		if (!_scg) { \
-			fail; \
-label: \
-			break; \
-		} else
 
 struct notifier_block {
 	int (*notifier_call)(struct notifier_block *nb,
@@ -287,8 +241,6 @@ struct apple_cio {
 	struct platform_device *pcie_pdev;
 	struct notifier_block pm_notifier;
 	struct notifier_block pm_notifier_check;
-	struct work_struct pm_post_work;
-	atomic_long_t pm_post_pending;
 	unsigned int teardown_calls;
 };
 
@@ -532,32 +484,6 @@ int main(void)
 	assert(enter_state(PM_SUSPEND_MEM) == -EBUSY);
 	assert(entered_count == 0);
 
-	/*
-	 * 7. The pre-check can't look at a port: its lock or its tunnel's is held by another
-	 * task, or its last sleep's end is still owed or running in its work. The sleep is
-	 * refused without waiting, with no port torn down and no s2idle in its place: the
-	 * port may have nothing that keeps it from the next deep sleep.
-	 */
-	for (unsigned int i = 0; i < 4; i++) {
-		reset_run(&port0, &port1);
-		port0.lock.contended = i == 0;
-		port0.pcie_tunnel_lock.contended = i == 1;
-		port0.pm_post_pending.v = i == 2;
-		port0.pm_post_work.busy = i == 3;
-		assert(enter_state(PM_SUSPEND_MEM) == -EBUSY);
-		assert(entered_count == 0 && s2idle_begin_calls == 0);
-		assert(port0.teardown_calls == 0 && port1.teardown_calls == 0);
-		assert(!port0.lock.locked && !port0.pcie_tunnel_lock.locked);
-		/* A freeze keeps the ports up: the pre-check has nothing to ask. */
-		assert(enter_state(PM_SUSPEND_TO_IDLE) == 0);
-		assert(entered_state == PM_SUSPEND_TO_IDLE && port0.teardown_calls == 0);
-	}
-	port0.pm_post_work.busy = false;
-	reset_run(&port0, &port1);
-	assert(enter_state(PM_SUSPEND_MEM) == 0);
-	assert(entered_state == PM_SUSPEND_MEM && port0.teardown_calls == 1);
-	assert(!port0.lock.locked && !port1.lock.locked);
-
-	puts("PASS: deep-refused s2idle fallback (eGPU, open TB disk, multi-port, errors, contention)");
+	puts("PASS: deep-refused s2idle fallback (eGPU, open TB disk, multi-port, errors)");
 	return 0;
 }

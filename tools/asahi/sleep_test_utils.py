@@ -25,13 +25,6 @@ def function(source, name):
     return source[start:end] + "\n"
 
 
-def enumeration(source, first):
-    """The anonymous enum whose first constant is @first."""
-    start = source.index("enum {\n\t" + first + ",")
-    end = source.index("\n};", start) + 3
-    return source[start:end] + "\n"
-
-
 def structure(source, name):
     start = source.index("struct " + name + " {")
     end = source.index("\n};", start) + 3

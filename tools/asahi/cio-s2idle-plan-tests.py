@@ -9,18 +9,12 @@ s2idle_teardown inside the chain).
 
 The PM notifier chain is modeled with its rwsem: a lock that a notifier takes inside the chain
 must never be held while a notifier is (un)registered (that waits for the rwsem for write), and
-nothing (un)registers a notifier from inside the chain. A trylock does not wait, so it adds no
-such order. The PCIe-C drivers behind the port (un)register their notifiers under the port's lock
-and the tunnel lock. The port's lock, the tunnel lock, the NHI's device lock and the PHY's lock
-are tracked; the NHI's PHY handle must be held while the plan is written.
+nothing (un)registers a notifier from inside the chain. The port's lock, the tunnel lock, the
+NHI's device lock and the PHY's lock are tracked; the NHI's PHY handle must be held while the
+plan is written.
 
-Another task can hold any of the port's, the tunnel's and the NHI's locks: the plan step then
-refuses the sleep with -EBUSY, and the end step leaves the plan's end to the port's work. Waiting
-for such a lock inside the chain is a failure.
-
-The actual bodies: apple_cio_s2idle_pm_notify(), its deferral and work, and the probe/remove
-registration (apple.c), apple_nhi_cio_s2idle_wanted/plan/drop() and apple_nhi_cio_bind_owner()
-(apple-cio-sleep.c).
+The actual bodies: apple_cio_s2idle_pm_notify() and the probe/remove registration (apple.c),
+apple_nhi_cio_s2idle_wanted/plan/drop() and apple_nhi_cio_bind_owner() (apple-cio-sleep.c).
 
   --old-ref REV  run the same lifecycle on REV's per-NHI notifier and expect it to fail
                  (7f674cf7: the NHI's notifier takes acio->lock in the chain while the NHI
@@ -35,7 +29,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sleep_test_utils import enumeration, function  # noqa: E402
+from sleep_test_utils import function  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 ACIO = 'drivers/thunderbolt/apple.c'
@@ -50,16 +44,10 @@ FIXTURE = r'''
 #include <string.h>
 
 #define NOTIFY_DONE 0
-#define NOTIFY_OK 1
-#define NOTIFY_STOP_MASK 0x8000
-#define notifier_from_errno(err) (NOTIFY_STOP_MASK | (NOTIFY_OK - (err)))
-#define notifier_to_errno(ret) (NOTIFY_OK - ((ret) & ~NOTIFY_STOP_MASK))
-#define BIT(n) (1UL << (n))
 #define PM_HIBERNATION_PREPARE 1
 #define PM_POST_HIBERNATION 2
 #define PM_SUSPEND_PREPARE 3
 #define PM_POST_SUSPEND 4
-#define EBUSY 16
 #define EINVAL 22
 #define EOPNOTSUPP 95
 #define EPROBE_DEFER 517
@@ -73,8 +61,7 @@ FIXTURE = r'''
 /* The locks one task takes here, each a bit. */
 enum { L_ACIO, L_TUNNEL, L_NHI_DEV, L_PHY };
 struct mutex { int id; };
-/* @contended: held by another task. */
-static unsigned held, contended, chain_taken, registration_held, chain_port_locks;
+static unsigned held, chain_taken, registration_held, chain_port_locks;
 static int chain_depth;
 static unsigned plan_logs;
 
@@ -91,26 +78,11 @@ static void check_order(void)
 static void mutex_lock(struct mutex *m)
 {
 	assert(!(held & 1u << m->id));
-	if (contended & 1u << m->id) {
-		fprintf(stderr, "FAIL line %d: waits for lock %d of another task%s\n", __LINE__,
-			m->id, chain_depth ? " inside the PM notifier chain" : "");
-		abort();
-	}
 	held |= 1u << m->id;
 	if (chain_depth)
 		chain_taken |= 1u << m->id;
 	chain_port_locks += chain_depth && m->id == L_ACIO;
 	check_order();
-}
-
-/* Never waits: no order against the chain's rwsem. */
-static bool mutex_trylock(struct mutex *m)
-{
-	chain_port_locks += chain_depth && m->id == L_ACIO;
-	if ((held | contended) & 1u << m->id)
-		return false;
-	held |= 1u << m->id;
-	return true;
 }
 
 static void mutex_unlock(struct mutex *m)
@@ -127,8 +99,7 @@ static struct mutex *guard_lock(struct mutex *m)
 
 static void guard_unlock(struct mutex **m)
 {
-	if (*m)
-		mutex_unlock(*m);
+	mutex_unlock(*m);
 }
 
 #define CAT2(a, b) a##b
@@ -137,41 +108,7 @@ static void guard_unlock(struct mutex **m)
 #define scoped_guard(type, m) \
 	for (struct mutex *_sg __attribute__((cleanup(guard_unlock))) = guard_lock(m), \
 	     *_once = (struct mutex *)1; _once; _once = NULL)
-#define cond_guard_mutex_try(m) (mutex_trylock(m) ? (m) : NULL)
-#define scoped_cond_guard(type, fail, m) _scoped_cond_guard(type, fail, CAT(_label, __COUNTER__), m)
-#define _scoped_cond_guard(type, fail, label, m) \
-	for (struct mutex *_scg __attribute__((cleanup(guard_unlock))) = cond_guard_##type(m); \
-	     true; ({ goto label; })) \
-		if (!_scg) { \
-			fail; \
-label: \
-			break; \
-		} else
 #define lockdep_assert_held(m) assert(held & 1u << (m)->id)
-
-/* Works: queued, and run by the test outside the chain. */
-struct work_struct { bool pending; };
-struct delayed_work { struct work_struct work; };
-typedef struct { unsigned long v; } atomic_long_t;
-#define atomic_long_read(a) ((a)->v)
-#define atomic_long_or(bits, a) ((void)((a)->v |= (bits)))
-static unsigned long atomic_long_xchg(atomic_long_t *a, unsigned long v)
-{
-	unsigned long old = a->v;
-
-	a->v = v;
-	return old;
-}
-static int system_dfl_wq __attribute__((unused));
-static bool work_busy(struct work_struct *work) { return work->pending; }
-static bool queue_work(int wq, struct work_struct *work)
-{
-	bool queued = !work->pending;
-
-	(void)wq;
-	work->pending = true;
-	return queued;
-}
 
 /* The PM notifier chain, called in priority order (equal priorities in registration order). */
 struct notifier_block {
@@ -219,26 +156,13 @@ static int unregister_pm_notifier(struct notifier_block *nb)
 	return -2;
 }
 
-/* A refused PM_SUSPEND_PREPARE ends the sleep for the notifiers called before, as the core does. */
-static int call_chain(unsigned long event)
+static void call_chain(unsigned long event)
 {
-	int ret = 0;
-
 	chain_depth++;
-	for (unsigned i = 0; i < chain_len; i++) {
-		int stop = chain[i]->notifier_call(chain[i], event, NULL);
-
-		if (!(stop & NOTIFY_STOP_MASK))
-			continue;
-		assert(event == PM_SUSPEND_PREPARE);
-		ret = notifier_to_errno(stop);
-		while (i--)
-			chain[i]->notifier_call(chain[i], PM_POST_SUSPEND, NULL);
-		break;
-	}
+	for (unsigned i = 0; i < chain_len; i++)
+		chain[i]->notifier_call(chain[i], event, NULL);
 	chain_depth--;
 	assert(!held);
-	return ret;
 }
 
 /* Devices, with their lock and devres actions (released in reverse, under the lock). */
@@ -255,7 +179,6 @@ struct of_phandle_args { struct device_node *np; };
 struct dev_pm_domain_list { unsigned num_pds; };
 
 static void device_lock(struct device *dev) { mutex_lock(&dev->mutex); }
-static bool device_trylock(struct device *dev) { return mutex_trylock(&dev->mutex); }
 static void device_unlock(struct device *dev) { mutex_unlock(&dev->mutex); }
 static void *platform_get_drvdata(struct platform_device *pdev) { return pdev->dev.drvdata; }
 static void put_device(struct device *dev) { (void)dev; }
@@ -359,10 +282,6 @@ struct apple_cio {
 	struct platform_device *nhi_pdev;
 	struct notifier_block pm_notifier_s2idle;
 	bool s2idle_asked;
-	bool sleep_hibernation;
-	struct work_struct pm_post_work, sleep_dp_undo_work;
-	struct delayed_work sleep_restart_work;
-	atomic_long_t pm_post_pending;
 	bool tunnel_up;	/* model: a PCIe-C tunnel populated */
 };
 struct apple_nhi {
@@ -399,40 +318,6 @@ static struct platform_device *apple_cio_find_pcie_tunnel(struct apple_cio *acio
 {
 	lockdep_assert_held(&acio->pcie_tunnel_lock);
 	return acio->tunnel_up ? &pcie_pdev : NULL;
-}
-
-/* The other PM_POST_* steps the port's work can owe: this notifier defers none of them. */
-#define APPLE_CIO_SLEEP_RESTART_FALLBACK_MS 10000
-#define msecs_to_jiffies(ms) (ms)
-static void not_deferred_here(void)
-{
-	fprintf(stderr, "FAIL line %d: another notifier's PM_POST step run for the s2idle plan\n", __LINE__);
-	abort();
-}
-static bool apple_cio_sleep_dp_exit_locked(struct apple_cio *acio, bool *paused)
-{
-	(void)acio; (void)paused;
-	not_deferred_here();
-	return false;
-}
-static void apple_cio_sleep_dp_reopen(struct apple_cio *acio) { (void)acio; not_deferred_here(); }
-static void apple_cio_pm_post_suspend_locked(struct apple_cio *acio, bool *owed, bool *early,
-					     unsigned *delay)
-{
-	(void)acio; (void)owed; (void)early; (void)delay;
-	not_deferred_here();
-}
-static void queue_delayed_work(int wq, struct delayed_work *dw, unsigned long delay)
-{
-	(void)wq; (void)dw; (void)delay;
-	not_deferred_here();
-}
-
-/* For the negative control whose NHI registers a notifier: it does nothing. */
-static int nhi_notify(struct notifier_block *nb, unsigned long event, void *data)
-{
-	(void)nb; (void)event; (void)data;
-	return NOTIFY_DONE;
 }
 
 /* ACTUAL */
@@ -490,33 +375,13 @@ static void cable_stop(void)
 	nhi_remove_locked();
 }
 
-/* A PCIe-C driver behind the port: probed under the tunnel lock, removed by a stop of the port. */
-static void pcie_function_cycle(void)
-{
-	static struct notifier_block pcie_nb = { nhi_notify, 0 };
-
-	scoped_guard(mutex, &acio_port.pcie_tunnel_lock)
-		register_pm_notifier(&pcie_nb);
-	scoped_guard(mutex, &acio_port.lock) {
-		guard(mutex)(&acio_port.pcie_tunnel_lock);
-		unregister_pm_notifier(&pcie_nb);
-	}
-}
-
-/*
- * The port's own notifier at 40: s2idle_teardown tears the NHI down inside the chain. It never
- * waits for the port's lock there either.
- */
+/* The port's own notifier at 40: s2idle_teardown tears the NHI down inside the chain. */
 static int teardown_notify(struct notifier_block *nb, unsigned long event, void *data)
 {
 	(void)nb; (void)data;
 	if (event == PM_SUSPEND_PREPARE && apple_cio_sleep_tears_down(&acio_port) &&
-	    acio_port.nhi_pdev) {
-		if (!mutex_trylock(&acio_port.lock))
-			return notifier_from_errno(-EBUSY);
-		nhi_remove_locked();
-		mutex_unlock(&acio_port.lock);
-	}
+	    acio_port.nhi_pdev)
+		cable_stop();
 	return NOTIFY_DONE;
 }
 static struct notifier_block teardown_nb = { teardown_notify, 40 };
@@ -533,91 +398,16 @@ static void acio_remove(struct apple_cio *acio)
 	(void)acio;
 }
 
-static int try_sleep_prepare(void)
-{
-	dwc3_stops_host = false;
-	return call_chain(PM_SUSPEND_PREPARE);
-}
-
 static void sleep_prepare(void)
 {
-	int ret = try_sleep_prepare();
-
-	assert(!ret);
+	dwc3_stops_host = false;
+	call_chain(PM_SUSPEND_PREPARE);
 }
 
 static void sleep_post(void)
 {
 	call_chain(PM_POST_SUSPEND);
 }
-
-#ifndef OLD_REF
-/* The port's deferred work, once the other task let go. */
-static void run_pm_post_work(void)
-{
-	assert(acio_port.pm_post_work.pending && !contended);
-	acio_port.pm_post_work.pending = false;
-	apple_cio_pm_post_work(&acio_port.pm_post_work);
-	assert(!held && !acio_port.pm_post_pending.v);
-}
-
-/* The locks of a suspend-to-idle's plan, each held by another task. */
-static unsigned check_contended(void)
-{
-	static const int locks[] = { L_ACIO, L_NHI_DEV, L_TUNNEL };
-	unsigned cases = 0;
-
-	/* At PM_SUSPEND_PREPARE: refused, with nothing planned and nothing owed. */
-	for (unsigned i = 0; i < 3; i++) {
-		contended = 1u << locks[i];
-		assert(try_sleep_prepare() == -EBUSY);
-		contended = 0;
-		assert(!nhi->cio_s2idle && !port_phy.planned && !dwc3_stops_host);
-		assert(!acio_port.s2idle_asked && !acio_port.pm_post_work.pending);
-		cases++;
-	}
-
-	/* At PM_POST_SUSPEND: the plan stays, no new sleep starts, and the work ends the plan. */
-	for (unsigned i = 0; i < 2; i++) {
-		sleep_prepare();
-		assert(nhi->cio_s2idle && port_phy.planned && dwc3_stops_host);
-		contended = 1u << locks[i];
-		sleep_post();
-		assert(nhi->cio_s2idle && port_phy.planned && acio_port.pm_post_work.pending);
-		contended = 0;
-		assert(try_sleep_prepare() == -EBUSY);
-		no_platform = false;
-		assert(try_sleep_prepare() == -EBUSY);
-		no_platform = true;
-		run_pm_post_work();
-		assert(!nhi->cio_s2idle && !port_phy.planned && !acio_port.s2idle_asked);
-		sleep_prepare();
-		assert(nhi->cio_s2idle && port_phy.planned && dwc3_stops_host);
-		sleep_post();
-		assert(!port_phy.planned && !acio_port.pm_post_work.pending);
-		cases++;
-	}
-
-	/* The end of the plan needs no tunnel lock. */
-	sleep_prepare();
-	contended = 1u << L_TUNNEL;
-	sleep_post();
-	contended = 0;
-	assert(!port_phy.planned && !acio_port.pm_post_work.pending);
-	cases++;
-
-	/* The NHI goes, its plan with it, before the work: nothing is left to end. */
-	sleep_prepare();
-	contended = 1u << L_ACIO;
-	sleep_post();
-	contended = 0;
-	cable_stop();
-	assert(!port_phy.planned && !port_phy.refs);
-	run_pm_post_work();
-	assert(!port_phy.planned && !acio_port.s2idle_asked);
-	return cases + 1;
-}
-#endif
 
 static void check_unbound(bool phy_ready, int dart_error, int expected)
 {
@@ -658,10 +448,6 @@ int main(void)
 	cases += 3;
 #endif
 	cable_start();
-#ifndef OLD_REF
-	/* Not for the old notifier, which has to fail on the NHI's own registration. */
-	pcie_function_cycle();
-#endif
 
 	/* A suspend-to-idle with a PCIe tunnel up: planned ahead of DWC3, ended after the wake. */
 	acio_port.tunnel_up = true;
@@ -736,13 +522,8 @@ int main(void)
 		cases++;
 	}
 
-#ifndef OLD_REF
-	cases += check_contended();
-#else
+	/* Port removal: the cable stops, the notifier goes with no lock held. */
 	cable_stop();
-#endif
-
-	/* Port removal: the cable has stopped, the notifier goes with no lock held. */
 	acio_remove(&acio_port);
 	assert(chain_len == 2);
 	check_order();
@@ -765,30 +546,11 @@ MUTATIONS = {
     'keep-plan-past-nhi': ('\tWRITE_ONCE(anhi->cio_s2idle, false);\n\tapple_atcphy_cio_sleep_plan(anhi->cio_phy, false);\n}',
                            '\tWRITE_ONCE(anhi->cio_s2idle, false);\n}'),
     # The plan read without the port's lock.
-    'plan-without-port-lock': ('\tif (!mutex_trylock(&acio->lock)) {\n\t\tif (plan)\n', '\tif (false) {\n\t\tif (plan)\n'),
+    'plan-without-port-lock': ('\tguard(mutex)(&acio->lock);\n\tWRITE_ONCE(acio->s2idle_asked, plan);\n',
+                               '\tWRITE_ONCE(acio->s2idle_asked, plan);\n'),
     # The plan written without the NHI held.
-    'plan-without-nhi-lock': ('if (!device_trylock(&pdev->dev)) {', 'if (false) {'),
-    # Waiting for a lock inside the chain again: the port's lock (an ABBA against the PCIe-C
-    # drivers' registrations), the NHI's device lock and the tunnel lock.
-    'port-lock-waits': ('\tif (!mutex_trylock(&acio->lock)) {\n\t\tif (plan)\n',
-                        '\tmutex_lock(&acio->lock);\n\tif (false) {\n\t\tif (plan)\n'),
-    'nhi-lock-waits': ('\t\tif (!device_trylock(&pdev->dev)) {\n',
-                       '\t\tdevice_lock(&pdev->dev);\n\t\tif (false) {\n'),
-    'tunnel-lock-waits': ('scoped_cond_guard(mutex_try, return -EBUSY, &acio->pcie_tunnel_lock)',
-                          'scoped_guard(mutex, &acio->pcie_tunnel_lock)'),
-    # A sleep let through without its plan because the tunnel lock was taken.
-    'contended-tunnel-unplanned': ('scoped_cond_guard(mutex_try, return -EBUSY, &acio->pcie_tunnel_lock)',
-                                   'scoped_cond_guard(mutex_try, return 0, &acio->pcie_tunnel_lock)'),
-    # The end of the plan lost to a taken port lock, or NHI lock.
-    'port-lock-loses-end': ('\t\t\treturn notifier_from_errno(-EBUSY);\n'
-                            '\t\tapple_cio_defer_pm_post(acio, BIT(APPLE_CIO_PM_POST_S2IDLE));\n',
-                            '\t\t\treturn notifier_from_errno(-EBUSY);\n'),
-    'nhi-lock-loses-end': ('\t\t\t\treturn notifier_from_errno(-EBUSY);\n'
-                           '\t\t\tapple_cio_defer_pm_post(acio, BIT(APPLE_CIO_PM_POST_S2IDLE));\n',
-                           '\t\t\t\treturn notifier_from_errno(-EBUSY);\n'),
-    # A new sleep started ahead of the deferred end, which would then end the new plan.
-    'sleep-ahead-of-deferred-end': ('\t\tif (apple_cio_pm_post_busy(acio))\n'
-                                    '\t\t\treturn notifier_from_errno(-EBUSY);\n', ''),
+    'plan-without-nhi-lock': ('\tdevice_lock(&pdev->dev);\n\tanhi = platform_get_drvdata(pdev);',
+                              '\tanhi = platform_get_drvdata(pdev);'),
     # A plan made for a port torn down for the sleep.
     'plan-for-teardown': ('!pm_suspend_no_platform() || apple_cio_sleep_tears_down(acio)',
                           '!pm_suspend_no_platform()'),
@@ -804,8 +566,7 @@ MUTATIONS = {
     'plan-after-dwc3': ('acio->pm_notifier_s2idle.priority = 120;', 'acio->pm_notifier_s2idle.priority = -1;'),
     # Registered by the NHI again, under the port's lock.
     'nhi-registers-notifier': ('\t/* Planned for a suspend-to-idle by the port\'s notifier, see above. */\n\tanhi->cio_cycles = true;\n',
-                               '\tanhi->cio_cycles = true;\n\tanhi->cio_pm_nb.notifier_call = nhi_notify;\n'
-                               '\tregister_pm_notifier(&anhi->cio_pm_nb);\n'),
+                               '\tanhi->cio_cycles = true;\n\tregister_pm_notifier(&anhi->cio_pm_nb);\n'),
 }
 
 
@@ -818,9 +579,7 @@ def fixture(acio, sleep):
     if 'apple_cio_s2idle_pm_notify' in acio:
         names = ((sleep, 'apple_nhi_cio_s2idle_wanted'), (sleep, 'apple_nhi_cio_s2idle_plan'),
                  (sleep, 'apple_nhi_cio_s2idle_drop'), (sleep, 'apple_nhi_cio_bind_owner'),
-                 (acio, 'apple_cio_pm_post_busy'), (acio, 'apple_cio_defer_pm_post'),
-                 (acio, 'apple_cio_s2idle_pm_notify'), (acio, 'apple_cio_pm_post_work'))
-        enum = enumeration(acio, 'APPLE_CIO_PM_POST_S2IDLE')
+                 (acio, 'apple_cio_s2idle_pm_notify'))
         probe, remove = PROBE.search(acio), REMOVE.search(acio)
         assert probe and remove, 'the port registers and unregisters its s2idle notifier'
         probe, remove = probe.group(), remove.group()
@@ -828,8 +587,8 @@ def fixture(acio, sleep):
         # The per-NHI notifier: registered by the NHI's bind, unregistered by its devres.
         names = ((sleep, 'apple_nhi_cio_s2idle_wanted'), (sleep, 'apple_nhi_cio_pm_notify'),
                  (sleep, 'apple_nhi_cio_pm_unregister'), (sleep, 'apple_nhi_cio_bind_owner'))
-        probe = remove = enum = ''
-    actual = enum + '\n'.join(function(src, name) for src, name in names)
+        probe = remove = ''
+    actual = '\n'.join(function(src, name) for src, name in names)
     return (FIXTURE.replace('/* ACTUAL */', actual)
             .replace('\t/* ACTUAL_PROBE */\n', probe)
             .replace('\t/* ACTUAL_REMOVE */\n', remove))

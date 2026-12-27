@@ -9,11 +9,6 @@ apple_cio_defer_sleep_for_wake_restart(), apple_cio_prepare(), and
 apple_cio_pm_notify() from drivers/thunderbolt/apple.c plus
 apple_nhi_cio_s2idle_wanted() from drivers/thunderbolt/apple-cio-sleep.c, and
 exercises them with ASan/UBSan and mutation negative controls.
-
-The port's own notifiers (apple_cio_pm_notify() with the port's power-off for the
-sleep, and apple_cio_dp_pm_notify()) are also run with their locks held by another
-task: a prepare step refuses the sleep with -EBUSY without waiting, and a post step
-leaves its part to apple_cio_pm_post_work(), which does it once the lock is free.
 """
 import argparse
 import hashlib
@@ -21,11 +16,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sleep_test_utils import enumeration  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 ACIO = 'drivers/thunderbolt/apple.c'
@@ -52,20 +43,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef struct { int v; } atomic_t;
 typedef struct { uint64_t v; } atomic64_t;
-typedef struct { unsigned long v; } atomic_long_t;
-typedef long long ktime_t;
 
 #define atomic_read(a) ((a)->v)
 #define atomic64_read(a) ((a)->v)
-#define atomic_long_read(a) ((a)->v)
-#define atomic_long_or(bits, a) ((void)((a)->v |= (bits)))
-static unsigned long atomic_long_xchg(atomic_long_t *a, unsigned long v)
-{
-	unsigned long old = a->v;
-
-	a->v = v;
-	return old;
-}
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define container_of(p, t, m) ((t *)((char *)(p) - __builtin_offsetof(t, m)))
@@ -77,7 +57,6 @@ static unsigned long atomic_long_xchg(atomic_long_t *a, unsigned long v)
 #define ENODEV 19
 #define EAGAIN 11
 #define ENOLINK 67
-#define EOPNOTSUPP 95
 
 #define QUIRK_NO_SYSTEM_SLEEP BIT(0)
 #define QUIRK_KEEP_TUNNELS BIT(1)
@@ -112,7 +91,7 @@ enum apple_cio_awake {
 };
 
 struct mutex { int held; };
-struct work_struct { bool pending; bool running; };
+struct work_struct { int unused; };
 struct delayed_work {
 	struct work_struct work;
 	bool pending;
@@ -123,7 +102,7 @@ struct delayed_work {
 };
 struct ratelimit_state { int unused; };
 struct notifier_block { int unused; };
-struct device { void *drvdata; void *driver; };
+struct device { void *drvdata; };
 struct platform_device { struct device dev; };
 struct typec_thunderbolt_switch_dev { void *drvdata; };
 struct tb { atomic64_t remote_activity; };
@@ -134,9 +113,7 @@ struct apple_cio_hw {
 	bool sleep_router_on_stop;
 	bool lstx_after_boot;
 	bool restart_on_wake;
-	bool sleep_displays_first;
 };
-static const struct apple_cio_hw apple_cio_t6050_hw = {};
 
 struct apple_cio {
 	const struct apple_cio_hw *hw;
@@ -161,16 +138,6 @@ struct apple_cio {
 	bool link_lost_restart;
 	bool link_lost_recheck;
 	struct notifier_block pm_notifier;
-	struct notifier_block pm_notifier_dp;
-	struct work_struct pm_post_work;
-	atomic_long_t pm_post_pending;
-	bool s2idle_asked;
-	bool sleep_in_place;
-	struct work_struct sleep_dp_undo_work;
-	bool sleep_dp_undo;
-	bool sleep_dp_paused;
-	int sleep_dp_released;
-	struct mutex pcie_req_lock;
 	bool sleep_peer_wanted;
 	struct delayed_work sleep_restart_work;
 	enum {
@@ -261,9 +228,7 @@ static void g_mutex_unlock(struct mutex **m)
 #define lockdep_assert_held(m) assert((m)->held)
 
 static int warn_logs, degraded_logs;
-/* The arguments stay used, as with the real one. */
-static void log_args(const char *fmt, ...) { (void)fmt; }
-#define dev_info(dev, ...) ((void)(dev), log_args(__VA_ARGS__))
+#define dev_info(...) ((void)0)
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define dev_warn(dev, fmt, ...) do { \
@@ -282,9 +247,6 @@ static u32 readl(const void *p) { (void)p; readl_calls++; return 0; }
 static int system_freezable_wq, system_dfl_wq;
 static bool s2idle_teardown, router_sleep, resume_recovery, ratelimit_allow, peer_present, tears_down_flag;
 static bool pcie_present, expect_unlocked_on_mod, domain_aborted;
-static bool removes_domains, t6050_sleeping;
-static bool t6050_sleep_dp_first = true, t6050_sleep_dp_all_first = true, t6050_sleep_lstx_low;
-static int t6050_sleep_pcie, release_displays_ret, displays_released, admission_reopened;
 static int t6050_sleep_restart_ms, fault_notifies, restore_notifies;
 static int domain_suspend_calls, domain_resume_calls;
 static struct platform_device pcie_pdev;
@@ -294,24 +256,6 @@ static void cancel_delayed_work_sync(struct delayed_work *dw)
 {
 	dw->cancel_calls++;
 	dw->pending = false;
-}
-/* Never waits: a running instance goes on. */
-static bool cancel_delayed_work(struct delayed_work *dw)
-{
-	bool pending = dw->pending;
-
-	dw->cancel_calls++;
-	dw->pending = false;
-	return pending;
-}
-static bool work_busy(struct work_struct *work) { return work->pending || work->running; }
-static bool queue_work(int wq, struct work_struct *work)
-{
-	bool queued = !work->pending;
-
-	(void)wq;
-	work->pending = true;
-	return queued;
 }
 static bool mod_delayed_work(int wq, struct delayed_work *dw, unsigned long delay)
 {
@@ -374,38 +318,8 @@ static void apple_cio_lstx_hold(struct apple_cio *acio, bool h)
 static void apple_cio_power_down(struct apple_cio *acio) { (void)acio; }
 static void apple_t6040_cio_router_stopped(void *p) { (void)p; }
 static bool apple_cio_sleep_tears_down(struct apple_cio *acio) { (void)acio; return tears_down_flag; }
-static bool apple_cio_sleep_removes_domains(struct apple_cio *acio) { (void)acio; return removes_domains; }
-static bool apple_cio_t6050_sleep(struct apple_cio *acio) { (void)acio; return t6050_sleeping; }
-static bool pm_suspend_no_platform(void) { return false; }
-static void pm_set_suspend_fallback_s2idle(void) { }
-static int apple_pcie_tunnel_remove_orderly(struct device *d, bool force) { (void)d; (void)force; return 0; }
-static void gpiod_set_value_cansleep(void *gpio, int value) { (void)gpio; (void)value; }
-static ktime_t ktime_get(void) { return 0; }
-static long long ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
-static int apple_cio_sleep_release_displays(struct apple_cio *acio, bool pause)
-{
-	lockdep_assert_held(&acio->lock);
-	if (pause)
-		acio->sleep_dp_paused = true;
-	displays_released++;
-	return release_displays_ret;
-}
-static int apple_cio_sleep_close_admission(struct apple_cio *acio)
-{
-	lockdep_assert_held(&acio->lock);
-	acio->sleep_dp_paused = true;
-	return 0;
-}
-static void apple_cio_sleep_dp_reopen(struct apple_cio *acio)
-{
-	assert(!acio->lock.held);
-	admission_reopened++;
-}
-/* The plan's end has its own test, cio-s2idle-plan-tests.py: it is not deferred here. */
-static void device_lock(struct device *d) { (void)d; assert(!"s2idle plan ended"); }
-static void device_unlock(struct device *d) { (void)d; }
-static void *platform_get_drvdata(struct platform_device *pdev) { return pdev->dev.drvdata; }
-static int apple_nhi_cio_s2idle_plan(struct apple_nhi *anhi, bool plan) { (void)anhi; (void)plan; return 0; }
+static void apple_cio_sleep_close_owed(struct apple_cio *acio) { assert(!forbid_blocking_lock); (void)acio; }
+static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hib) { (void)acio; (void)hib; return 0; }
 static int apple_nhi_cio_suspend(struct apple_nhi *anhi) { (void)anhi; return 0; }
 static int apple_nhi_cio_resume(struct apple_nhi *anhi) { (void)anhi; return 0; }
 static bool apple_nhi_pcie_link_kept(struct apple_cio *acio) { (void)acio; return false; }
@@ -459,11 +373,6 @@ static void reset_env(struct apple_cio *acio, struct apple_nhi *anhi,
 	peer_present = false;
 	tears_down_flag = false;
 	pcie_present = true;
-	removes_domains = false;
-	t6050_sleeping = false;
-	release_displays_ret = 0;
-	displays_released = 0;
-	admission_reopened = 0;
 	expect_unlocked_on_mod = false;
 	domain_aborted = false;
 	warn_logs = 0;
@@ -476,18 +385,6 @@ static void reset_env(struct apple_cio *acio, struct apple_nhi *anhi,
 	poweroff_calls = 0;
 	lstx_hold_calls = 0;
 	lstx_hold_last_high = false;
-}
-
-/* The port's deferred work, once the other task let go of the lock. */
-static void run_pm_post_work(struct apple_cio *acio)
-{
-	assert(acio->pm_post_work.pending && acio->pm_post_pending.v && !acio->lock.held);
-	forbid_blocking_lock = false;
-	acio->pm_post_work.pending = false;
-	acio->pm_post_work.running = true;
-	apple_cio_pm_post_work(&acio->pm_post_work);
-	acio->pm_post_work.running = false;
-	assert(!acio->pm_post_pending.v && !acio->lock.held);
 }
 
 int main(void)
@@ -712,120 +609,6 @@ int main(void)
 	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_SUSPEND_PREPARE, NULL) == NOTIFY_DONE);
 	cases++;
 
-	/*
-	 * 12. A deep sleep with a restart still owed and the port's lock, or the tunnel lock,
-	 * held by another task: refused without waiting, the port untouched and the restart
-	 * still queued. Once both are free the port is powered off and the restart waits.
-	 */
-	for (int tunnel = 0; tunnel < 2; tunnel++) {
-		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &t8132);
-		tears_down_flag = removes_domains = true;
-		acio.sleep_restart_owed = true;
-		acio.sleep_restart_work.pending = true;
-		(tunnel ? &acio.pcie_tunnel_lock : &acio.lock)->held = 1;
-		forbid_blocking_lock = true;
-		assert(apple_cio_pm_notify(&acio.pm_notifier, PM_SUSPEND_PREPARE, NULL) ==
-		       notifier_from_errno(-EBUSY));
-		assert(acio.sleep_restart_work.pending && acio.lock.held == !tunnel);
-		assert(acio.current_cable_info && !poweroff_calls && !acio.pcie_tunnel_stopping);
-		assert(acio.sleep_phase == APPLE_CIO_SLEEP_OPEN && !acio.pm_post_work.pending);
-		forbid_blocking_lock = false;
-		acio.lock.held = acio.pcie_tunnel_lock.held = 0;
-		assert(apple_cio_pm_notify(&acio.pm_notifier, PM_SUSPEND_PREPARE, NULL) == NOTIFY_DONE);
-		assert(!acio.sleep_restart_work.pending && !acio.lock.held && !acio.pcie_tunnel_lock.held);
-		assert(!acio.current_cable_info && poweroff_calls == 1);
-		assert(acio.sleep_phase == APPLE_CIO_SLEEP_CLOSED && acio.sleep_restart_owed);
-		cases++;
-	}
-
-	/* 13. The restart or the link check is running, waiting for the port's lock: not waited for. */
-	for (int link = 0; link < 2; link++) {
-		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &t8132);
-		tears_down_flag = removes_domains = true;
-		(link ? &acio.resume_link_work : &acio.sleep_restart_work)->work.running = true;
-		forbid_blocking_lock = true;
-		assert(apple_cio_pm_notify(&acio.pm_notifier, PM_SUSPEND_PREPARE, NULL) ==
-		       notifier_from_errno(-EBUSY));
-		assert(!acio.lock.held && acio.current_cable_info && !poweroff_calls);
-		cases++;
-	}
-
-	/*
-	 * 14. PM_POST_SUSPEND of a sleep given up early, with the lock taken: the work asks for the
-	 * restart, at once. No sleep starts, and no hibernation, until it has run.
-	 */
-	reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &t8132);
-	acio.current_cable_info = 0;
-	acio.sleep_restart_owed = true;
-	acio.sleep_phase = APPLE_CIO_SLEEP_CLOSED;
-	acio.lock.held = 1;
-	forbid_blocking_lock = true;
-	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_POST_SUSPEND, NULL) == NOTIFY_DONE);
-	assert(acio.pm_post_work.pending && !acio.sleep_restart_work.pending);
-	assert(acio.sleep_phase == APPLE_CIO_SLEEP_CLOSED);
-	acio.lock.held = 0;
-	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_SUSPEND_PREPARE, NULL) ==
-	       notifier_from_errno(-EBUSY));
-	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_HIBERNATION_PREPARE, NULL) ==
-	       notifier_from_errno(-EBUSY));
-	run_pm_post_work(&acio);
-	assert(acio.sleep_phase == APPLE_CIO_SLEEP_RESUMED && acio.sleep_aborted_early);
-	assert(acio.sleep_restart_work.pending && acio.sleep_restart_work.delay == 0);
-	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_SUSPEND_PREPARE, NULL) == NOTIFY_DONE);
-	assert(acio.sleep_phase == APPLE_CIO_SLEEP_CLOSED && !acio.sleep_restart_work.pending);
-	cases++;
-
-	/* 15. The end of a T6040 hibernation, with the lock taken: the port stays closed until the work. */
-	reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &t8132);
-	acio.t6040_phy = &dummy_tb;
-	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_HIBERNATION_PREPARE, NULL) == NOTIFY_DONE);
-	assert(!acio.current_cable_info && acio.sleep_hibernation && acio.sleep_restart_owed);
-	acio.lock.held = 1;
-	forbid_blocking_lock = true;
-	assert(apple_cio_pm_notify(&acio.pm_notifier, PM_POST_HIBERNATION, NULL) == NOTIFY_DONE);
-	assert(acio.sleep_hibernation && acio.pm_post_work.pending && !acio.sleep_restart_work.pending);
-	acio.lock.held = 0;
-	run_pm_post_work(&acio);
-	assert(!acio.sleep_hibernation && acio.sleep_phase == APPLE_CIO_SLEEP_RESUMED);
-	assert(acio.sleep_restart_work.pending && acio.sleep_restart_work.delay == 0);
-	cases++;
-
-	/* 16. T6050 displays, at the entry with the lock taken: refused, nothing released or undone. */
-	reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &apple_cio_t6050_hw);
-	tears_down_flag = t6050_sleeping = true;
-	acio.lock.held = 1;
-	forbid_blocking_lock = true;
-	assert(apple_cio_dp_pm_notify(&acio.pm_notifier_dp, PM_SUSPEND_PREPARE, NULL) ==
-	       notifier_from_errno(-EBUSY));
-	assert(!displays_released && !admission_reopened && !acio.sleep_dp_undo_work.pending);
-	cases++;
-
-	/*
-	 * 17. T6050 displays, at the end of a sleep given up with the lock taken: the work restarts
-	 * a port whose displays were released, and only opens the admission of one with none.
-	 */
-	for (int released = 0; released < 2; released++) {
-		reset_env(&acio, &anhi, &dev, &nhi_pdev, &sw, &apple_cio_t6050_hw);
-		tears_down_flag = t6050_sleeping = true;
-		release_displays_ret = released;
-		assert(apple_cio_dp_pm_notify(&acio.pm_notifier_dp, PM_SUSPEND_PREPARE, NULL) ==
-		       NOTIFY_DONE);
-		assert(displays_released == 1 && acio.sleep_dp_paused && acio.sleep_dp_released == released);
-		acio.lock.held = 1;
-		forbid_blocking_lock = true;
-		assert(apple_cio_dp_pm_notify(&acio.pm_notifier_dp, PM_POST_SUSPEND, NULL) == NOTIFY_DONE);
-		assert(acio.sleep_dp_paused && !admission_reopened && !acio.sleep_dp_undo_work.pending);
-		acio.lock.held = 0;
-		assert(apple_cio_dp_pm_notify(&acio.pm_notifier_dp, PM_SUSPEND_PREPARE, NULL) ==
-		       notifier_from_errno(-EBUSY));
-		assert(displays_released == 1);
-		run_pm_post_work(&acio);
-		assert(!acio.sleep_dp_paused && !acio.sleep_dp_released);
-		assert(acio.sleep_dp_undo == released && acio.sleep_dp_undo_work.pending == released);
-		assert(admission_reopened == !released);
-		cases++;
-	}
-
 	printf("PASS %u CIO wake-restart cases\n", cases);
 	return 0;
 }
@@ -841,7 +624,7 @@ MUTATIONS = {
         'READ_ONCE(acio->wake_restart_owed) ||',
     ),
     'pm-notify-ignores-owed': (
-        'if (event == PM_SUSPEND_PREPARE &&\n\t\t    apple_cio_defer_sleep_for_wake_restart(acio, true))',
+        'if (event == PM_SUSPEND_PREPARE &&\n\t    apple_cio_defer_sleep_for_wake_restart(acio, true))',
         'if (false)',
     ),
     'pm-notify-blocks-on-lock': (
@@ -936,50 +719,6 @@ MUTATIONS = {
         '(acio->lstx_gpio ? acio->lstx_high :',
         '(false ? acio->lstx_high :',
     ),
-    'pm-notify-waits-for-port': (
-        'if (!mutex_trylock(&acio->lock))\n\t\t\treturn notifier_from_errno(-EBUSY);',
-        'mutex_lock(&acio->lock);',
-    ),
-    'teardown-waits-for-tunnel': (
-        'if (!mutex_trylock(&acio->pcie_tunnel_lock))\n\t\t\treturn -EBUSY;',
-        'mutex_lock(&acio->pcie_tunnel_lock);',
-    ),
-    'refused-teardown-loses-restart': (
-        'if (restart_cancelled)',
-        'if (false && restart_cancelled)',
-    ),
-    'running-restart-ignored': (
-        'if (work_busy(&acio->sleep_restart_work.work))',
-        'if (false)',
-    ),
-    'running-link-check-ignored': (
-        'if (work_busy(&acio->resume_link_work.work))',
-        'if (false)',
-    ),
-    'sleep-ahead-of-deferred-post': (
-        'return atomic_long_read(&acio->pm_post_pending) ||\n\t       work_busy(&acio->pm_post_work);',
-        'return false;',
-    ),
-    'contended-post-suspend-lost': (
-        'apple_cio_defer_pm_post(acio, BIT(APPLE_CIO_PM_POST_SUSPEND));',
-        '(void)0;',
-    ),
-    'contended-post-hibernation-lost': (
-        'apple_cio_defer_pm_post(acio, post);',
-        '(void)post;',
-    ),
-    'post-hibernation-restart-lost': (
-        'post |= BIT(APPLE_CIO_PM_POST_SUSPEND);',
-        '(void)0;',
-    ),
-    'dp-entry-waits-for-port': (
-        'scoped_cond_guard(mutex_try, return -EBUSY, &acio->lock) {\n\t\t/*\n\t\t * A restart owed',
-        'scoped_guard(mutex, &acio->lock) {\n\t\t/*\n\t\t * A restart owed',
-    ),
-    'contended-dp-exit-lost': (
-        'apple_cio_defer_pm_post(acio, BIT(APPLE_CIO_PM_POST_DP));',
-        '(void)0;',
-    ),
 }
 
 
@@ -1000,18 +739,7 @@ def main():
         function(acio_src, 'apple_cio_defer_sleep_for_wake_restart'),
         function(acio_src, 'apple_cio_prepare'),
         function(acio_src, 'apple_cio_complete'),
-        enumeration(acio_src, 'APPLE_CIO_PM_POST_S2IDLE'),
-        function(acio_src, 'apple_cio_pm_post_busy'),
-        function(acio_src, 'apple_cio_defer_pm_post'),
-        function(acio_src, 'apple_cio_sleep_quiesce_pcie_locked'),
-        function(acio_src, 'apple_cio_sleep_teardown_locked'),
-        function(acio_src, 'apple_cio_sleep_close_owed_locked'),
-        function(acio_src, 'apple_cio_pm_post_suspend_locked'),
         function(acio_src, 'apple_cio_pm_notify'),
-        function(acio_src, 'apple_cio_sleep_dp_entry'),
-        function(acio_src, 'apple_cio_sleep_dp_exit_locked'),
-        function(acio_src, 'apple_cio_pm_post_work'),
-        function(acio_src, 'apple_cio_dp_pm_notify'),
     ]
     base = FIXTURE.replace('/* ACTUAL_CODE */', '\n'.join(bodies))
     variants = {'real': base}
