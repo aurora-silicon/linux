@@ -916,6 +916,7 @@
 &dwc3_3 {
 	phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
+	snps,usb3_lpm_capable;
 	apple,tunable-gbl-default = <0x64 0x2 0x0>, <0x10 0xfff80000 0x00680000>;
 	apple,tunable-dbg = <0x0 0x8 0x8>;
 	apple,tunable-link = <0x20 0x7ff00000 0x4e900000>, <0x24 0x001f8000 0x000b8000>, <0x60 0x0003ffff 0x00000600>;
