@@ -1376,6 +1376,16 @@ unsafe impl Send for SepData {}
 // SAFETY: see above.
 unsafe impl Sync for SepData {}
 
+/// Decides whether a failed xARM reply transmission must be counted in
+/// `diag/xarm_failures` and logged. Returns `(count_failure, log_warning)`.
+fn xarm_send_error_action(reply_status: u8, send_err: bool, shutting_down: bool) -> (bool, bool) {
+    if !send_err || shutting_down {
+        return (false, false);
+    }
+    // `STATUS_FAILED` replies were already counted before transmission.
+    (reply_status != xarm::STATUS_FAILED, true)
+}
+
 impl SepData {
     fn new(pdev: &platform::Device<device::Core<'_>>) -> Result<Arc<SepData>> {
         let profile = profile::detect()?;
@@ -3160,7 +3170,24 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        self.send_reply(msg)
+        let res = self.send_reply(msg);
+        if let Err(e) = res {
+            let (count_failure, log_warn) =
+                xarm_send_error_action(reply.status, true, self.shutting_down.load(Relaxed));
+            if count_failure {
+                diag::xarm_failed();
+            }
+            if log_warn {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "xART: failed to send reply (tag {:#04x}, status {:#04x}): {:?}\n",
+                    reply.tag,
+                    reply.status,
+                    e
+                );
+            }
+        }
+        res
     }
 
     fn release_deferred_query(&self) {
@@ -4546,7 +4573,13 @@ impl platform::Driver for SepDriver {
         if let Some(h) = &data.handoff {
             h.replay(|msg, fields| data.on_discovery(msg, fields));
         }
-        *data.mbox.lock() = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
+        // Hold `data.mbox` while starting the mailbox so an immediate Stage 2
+        // handoff RX IRQ cannot race `send_reply()` against `None` and drop
+        // the enclave's reply.
+        {
+            let mut mbox_slot = data.mbox.lock();
+            *mbox_slot = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
+        }
         // Once the mailbox is installed, `data.mbox` and the mailbox RX
         // callback form an `Arc<SepData>` cycle; any error return below must
         // run `data.remove()` to detach the mailbox, break the cycle, and
@@ -5066,5 +5099,28 @@ mod teardown_tests {
         live.remove();
         drop(live);
         assert_eq!(drops_ok.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn xarm_send_error_is_accounted_outside_shutdown() {
+        // Non-shutdown transport failure on a normal reply must both count and warn.
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_OK, true, false),
+            (true, true)
+        );
+        // STATUS_FAILED was already counted before send, but still logs a warning.
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_FAILED, true, false),
+            (false, true)
+        );
+        // Shutdown errors or successful sends do not count or warn.
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_OK, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_OK, false, false),
+            (false, false)
+        );
     }
 }
