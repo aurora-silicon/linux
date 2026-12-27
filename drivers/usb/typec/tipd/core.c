@@ -2252,7 +2252,7 @@ EXPORT_SYMBOL_GPL(cd321x_revalidate);
  * An attached cable need not generate an IRQ after sleep. Read a fresh
  * snapshot and reapply it with the mode cache invalidated, allowing the
  * provider to validate the resumed session. Preserve a healthy connection;
- * only a real cable change or a failed read/apply requests forced recovery.
+ * only a real cable change or a failed apply requests forced recovery.
  */
 static int cd321x_check_setup(struct cd321x *cd321x, u64 event);
 
