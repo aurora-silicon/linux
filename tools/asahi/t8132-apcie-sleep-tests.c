@@ -126,7 +126,7 @@ struct apple_pcie {
 	const struct hw_info *hw;
 	struct pci_config_window *cfg;
 	int nvecs;
-	bool t8132_sleep, t8132_sleep_down;
+	bool t8132_sleep, t8132_sleep_down, t8132_host_failed;
 };
 
 struct apple_pcie_port {
@@ -560,6 +560,7 @@ static void boot(void)
 	memset(ups, 0, sizeof(ups));
 	fail_port = -1;
 	pcie.t8132_sleep = true;
+	pcie.t8132_host_failed = false;
 	wake.napcie_ports = PORTS;
 	for (int i = 0; i < PORTS; i++) {
 		struct apple_pcie_port *p = &ports[i];
@@ -658,6 +659,19 @@ static void check_lost(int i)
 	assert(apple_pcie_t8132_port_lost(&pcie, &far_bus, 0));
 }
 
+/* A root bus scan also probes slots absent from the port list. */
+static void check_config_scan(bool shared_failure)
+{
+	for (int slot = 0; slot < 32; slot++) {
+		bool lost = shared_failure;
+
+		for (int i = 0; i < PORTS; i++)
+			if (ports[i].idx == slot && ports[i].link_failed)
+				lost = true;
+		assert(apple_pcie_t8132_port_lost(&pcie, &root_bus, PCI_DEVFN(slot, 0)) == lost);
+	}
+}
+
 /* Both shared domains are on. Only restored ports may be accessed. */
 static void check_next_stop(void)
 {
@@ -696,6 +710,7 @@ static void check_lost_then_raise_failure(int bad, bool deep)
 	sleep_and_wake();
 	check_lost(bad);
 	check_up(!bad);
+	check_config_scan(false);
 
 	fail_port = -1;
 	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
@@ -705,6 +720,7 @@ static void check_lost_then_raise_failure(int bad, bool deep)
 	s2idle_ans_failed = !deep;
 	wake.pcie_ans_on_ret = deep ? -ETIMEDOUT : 0;
 	assert(!apple_pcie_t8132_resume_noirq(&pcie));
+	check_config_scan(true);
 	for (int i = 0; i < PORTS; i++) {
 		check_lost(i);
 		check_disable(i, false);
@@ -812,6 +828,7 @@ int main(void)
 	boot();
 	for (unsigned int n = 1; n <= 3; n++) {
 		sleep_and_wake();
+		check_config_scan(false);
 		for (int i = 0; i < PORTS; i++) {
 			check_up(i);
 			assert(ups[i] == n);
@@ -898,6 +915,7 @@ int main(void)
 	wake.pcie_ans_stopped = true;
 	wake.pcie_ans_on_ret = -ETIMEDOUT;
 	sleep_and_wake();
+	check_config_scan(true);
 	for (int i = 0; i < PORTS; i++) {
 		check_lost(i);
 		check_disable(i, false);
@@ -926,6 +944,7 @@ int main(void)
 	s2idle_apcie_lowered = true;
 	s2idle_ans_failed = true;
 	assert(!apple_pcie_t8132_resume_noirq(&pcie));
+	check_config_scan(true);
 	check_next_stop();
 	for (int i = 0; i < PORTS; i++) {
 		check_lost(i);

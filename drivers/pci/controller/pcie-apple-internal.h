@@ -388,6 +388,7 @@ struct apple_pcie {
 	/* T8132 host without the managed radio: it sets its ports up again after a deep sleep */
 	bool			t8132_sleep;
 	bool			t8132_sleep_down;
+	bool			t8132_host_failed;
 	const struct hw_info	*hw;
 	unsigned long		*bitmap;
 	struct list_head	ports;

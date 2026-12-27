@@ -4904,6 +4904,10 @@ static bool apple_pcie_t8132_port_lost(struct apple_pcie *pcie, struct pci_bus *
 {
 	struct apple_pcie_port *port;
 
+	/* Even a probe of an empty root slot needs the shared config window. */
+	if (READ_ONCE(pcie->t8132_host_failed))
+		return true;
+
 	for (; !pci_is_root_bus(bus); bus = bus->parent) {
 		if (!bus->self)
 			return false;
@@ -6593,6 +6597,8 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 
 	if (apple_sleep_apcie_raise_failed() ||
 	    (s2idle_lowered && apple_sleep_s2idle_ans_failed())) {
+		/* No port can be used again until a restart. */
+		WRITE_ONCE(pcie->t8132_host_failed, true);
 		list_for_each_entry(port, &pcie->ports, entry) {
 			/* Even a previously lost port can still have a RID slot to release. */
 			port->sleep_clock_failed = true;
