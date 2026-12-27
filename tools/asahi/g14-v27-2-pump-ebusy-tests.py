@@ -201,9 +201,16 @@ def build_harness(mutation=None):
             1,
         )
     elif mutation == 'keep-ebusy-wait-on-urgent-front':
-        old = '        if at == 0 {\n            state.waiting_ring = None;\n        }\n'
-        assert old in rt_methods['submit']
-        rt_methods['submit'] = rt_methods['submit'].replace(old, '', 1)
+        pick = extract_item(state_impl, '    fn pick_pending(')
+        old = '            self.waiting_ring = None;\n'
+        assert pick.count(old) == 1
+        state_impl = state_impl.replace(pick, pick.replace(old, ''), 1)
+    elif mutation == 'skip-render-deadline-recheck':
+        old = 'let expired = doomed.is_some()'
+        assert old in rt_methods['retire_render_head']
+        rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(
+            old, 'let expired = true', 1,
+        )
     elif mutation is not None:
         raise ValueError(f'unknown mutation: {mutation}')
 
