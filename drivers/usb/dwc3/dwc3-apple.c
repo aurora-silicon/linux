@@ -2854,6 +2854,13 @@ static int dwc3_apple_pm_prepare(struct device *dev)
 	unsigned long flags;
 	int ret;
 
+	/*
+	 * Dark re-entry repeats device prepare without another notifier.
+	 * Let finish recover a failed host before xHCI suspends again.
+	 */
+	if (READ_ONCE(appledwc->sleep_phase) == DWC3_APPLE_SLEEP_PREPARED &&
+	    READ_ONCE(appledwc->sleep_xhci_pending))
+		return -EBUSY;
 	if (READ_ONCE(appledwc->sleep_phase) != DWC3_APPLE_SLEEP_PREPARING)
 		return 0;
 	if (!wait_for_completion_timeout(&appledwc->sleep_stop_done,

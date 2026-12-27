@@ -1313,6 +1313,12 @@ int main(void)
             failed = true;
         if (hw.guid != DWC3_APPLE_SLEEP_GUID)
             failed = true;
+        /* A dark wake attempts device prepare again before finish runs. */
+        A.sleep_phase = DWC3_APPLE_SLEEP_PREPARED;
+        if (dwc3_apple_pm_prepare(&glue_dev) != -EBUSY) {
+            printf("# failed re-entry T6040 pass %d\n", pass);
+            failed = true;
+        }
         scoped_guard(mutex, &A.lock) {
             assert(!dwc3_apple_sleep_kept(&A, &kept));
             dwc3_apple_sleep_finish(&A, kept);
@@ -1452,6 +1458,11 @@ int main(void)
                 failed = true;
             if (pass == 4 && dwc3_apple_post_host_resume(&A.dwc))
                 failed = true;
+        }
+        A.sleep_phase = DWC3_APPLE_SLEEP_PREPARED;
+        if (dwc3_apple_pm_prepare(&glue_dev) != (success || pass == 8 ? 0 : -EBUSY)) {
+            printf("# failed re-entry T6050 pass %d\n", pass);
+            failed = true;
         }
         if (pass == 8)
             hw.guid = 0;
@@ -1614,6 +1625,8 @@ def main():
                              "appledwc->sleep_tunnel_role = USB_ROLE_HOST;", "not ok 22 "),
         "post-freeze-unchecked": ("if (READ_ONCE(appledwc->sleep_tunnel)) {\n\t\tbool busy;",
                                   "if (false) {\n\t\tbool busy;", "not ok 23 "),
+        "reenter-failed-host": ("if (READ_ONCE(appledwc->sleep_phase) == DWC3_APPLE_SLEEP_PREPARED &&",
+                                "if (false &&", "not ok 28 "),
         "native-exempts-tunnel": ("if (READ_ONCE(appledwc->sleep_tunnel)) {\n\t\tbool busy;",
                                   "if (READ_ONCE(appledwc->sleep_tunnel) && "
                                   "!dwc3_apple_t6050_can_keep(appledwc)) {\n\t\tbool busy;",
