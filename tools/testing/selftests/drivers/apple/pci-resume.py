@@ -27,7 +27,7 @@ struct pci_bus {
 };
 struct pci_dev {
   struct pci_bus *bus;
-  int devfn;
+  int devfn, error_state;
 };
 struct apple_pcie_port {
   int idx;
@@ -108,11 +108,94 @@ static struct apple_pcie_port *apple_pcie_port_from_root(struct apple_pcie *p,
                                                          struct pci_dev *rp) {
   return PCI_SLOT(rp->devfn) < 2 ? &ports[PCI_SLOT(rp->devfn)] : 0;
 }
+/* Old SDHCI function after a failed link restore, before the rescan. */
+enum { pci_channel_io_normal = 1, pci_channel_io_frozen, pci_channel_io_perm_failure };
+#define U32_MAX UINT32_MAX
+#define SDHCI_DEVICE_DEAD BIT(3)
+#define SDHCI_QUIRK_NO_LED 1
+#define SDHCI_CTRL_LED 1
+typedef uint8_t u8;
+struct sdhci_host {
+  int lock, flags, quirks;
+  struct mmc_host *mmc;
+  bool sdhci_core_to_disable_vqmmc, use_external_dma;
+  void *align_buffer, *adma_table;
+};
+struct sdhci_pci_slot {
+  struct sdhci_host *host;
+  struct sdhci_pci_chip *chip;
+};
+struct sdhci_pci_fixes {
+  int (*runtime_suspend)(struct sdhci_pci_chip *);
+  int (*runtime_resume)(struct sdhci_pci_chip *);
+  void (*remove_host)(struct sdhci_pci_slot *, int);
+  void (*remove_slot)(struct sdhci_pci_slot *, int);
+};
+struct sdhci_pci_chip { struct pci_dev *pdev; struct sdhci_pci_fixes *fixes; };
+struct device { struct sdhci_pci_chip *chip; };
+static unsigned int accesses, errors, removals, releases, resets, runtime;
+static u32 status;
+static int runtime_op(struct sdhci_pci_chip *chip) { runtime++; return 0; }
+#define dev_get_drvdata(dev) ((dev)->chip)
+#define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l) = 1; (f) = 9; } while (0)
+#define spin_unlock_irqrestore(l, f) do { assert(*(l) && (f) == 9); *(l) = 0; } while (0)
+#define sdhci_pci_runtime_suspend_host runtime_op
+#define sdhci_pci_runtime_resume_host runtime_op
+#define readl(reg) (accesses++, status)
+#define sdhci_readb(h, reg) (accesses++, 0)
+#define sdhci_writeb(h, val, reg) do { assert(!((val) & SDHCI_CTRL_LED)); accesses++; } while (0)
+#define sdhci_writel(h, val, reg) accesses++
+#define sdhci_disable_card_detection(h) accesses++
+#define sdhci_led_unregister(h) __sdhci_led_deactivate(h)
+#define sdhci_has_requests(h) true
+#define sdhci_error_out_mrqs(h, e) do { assert((e) == -ENOMEDIUM); errors++; } while (0)
+#define pr_err(...)
+#define mmc_remove_host(m) do { assert(!(m)); removals++; } while (0)
+#define sdhci_reset_for_all(h) resets++
+#define sdhci_free_irq(h) releases++
+#define timer_delete_sync(...)
+#define destroy_workqueue(...)
+#define regulator_disable(...) assert(0)
+#define dma_free_coherent(...) assert(0)
+#define sdhci_external_dma_release(...) assert(0)
+
 """
 
 TESTS = r"""
 
+static void remove_reader(struct sdhci_pci_slot *slot, int dead) {
+  assert(dead == (pci_dev_is_disconnected(slot->chip->pdev) || status == U32_MAX));
+  sdhci_remove_host(slot->host, dead);
+}
+
+static void test_reader(void) {
+  struct sdhci_pci_fixes fixes = {runtime_op, runtime_op, remove_reader};
+  struct pci_dev pdev = {0};
+  struct sdhci_pci_chip chip = {&pdev};
+  struct device dev = {&chip};
+  for (int state = pci_channel_io_normal; state <= pci_channel_io_perm_failure; state++) {
+    bool gone = state == pci_channel_io_perm_failure;
+    pdev.error_state = state;
+    for (int mode = 0; mode < 4; mode++) {
+      struct sdhci_host h = {0};
+      struct sdhci_pci_slot slot = {&h, &chip};
+      chip.fixes = mode & 1 ? &fixes : NULL;
+      status = mode & 2 ? U32_MAX : 0;
+      accesses = errors = removals = releases = resets = runtime = 0;
+      assert(sdhci_pci_runtime_suspend(&dev) == (gone ? -ENODEV : 0));
+      assert(sdhci_pci_runtime_resume(&dev) == (gone ? -ENODEV : 0));
+      assert(runtime == (gone ? 0 : 2));
+      sdhci_pci_remove_slot(&slot);
+      assert(!h.lock && removals == 1 && releases == 1);
+      assert(errors == (gone || status == U32_MAX) && resets == !errors);
+      assert(gone ? !accesses : accesses >= 4);
+    }
+  }
+  puts("PASS 12 SDHCI runtime and removal cases");
+}
+
 int main(void) {
+  test_reader();
   struct pci_bus root = {0};
   struct pci_dev port = {&root, 0}, sd = {&root, 8}, other = {&root, 16};
   struct pci_bus radio = {&port}, card = {&sd};
@@ -296,6 +379,13 @@ def main():
     host += function(source, "static void apple_pcie_t6050_finish_removed(")
     host += function(source, "static void apple_pcie_t6050_unpark_kept(")
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
+    mmc = args.source / "drivers/mmc/host"
+    core += function(args.source / "include/linux/pci.h", "static inline bool pci_dev_is_disconnected(")
+    core += function(mmc / "sdhci.c", "static void __sdhci_led_deactivate(")
+    core += function(mmc / "sdhci.c", "void sdhci_remove_host(")
+    core += function(mmc / "sdhci-pci-core.c", "static int sdhci_pci_runtime_suspend(")
+    core += function(mmc / "sdhci-pci-core.c", "static int sdhci_pci_runtime_resume(")
+    core += function(mmc / "sdhci-pci-core.c", "static void sdhci_pci_remove_slot(")
     with tempfile.TemporaryDirectory() as directory:
         binary = Path(directory) / "resume"
         subprocess.run([args.cc, "-x", "c", "-std=c11", "-Wall", "-Werror", "-O2",
