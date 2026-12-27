@@ -432,10 +432,10 @@ impl SndSocT8140AopDriver {
         unsafe { mic::add_component(self.card, device, channels, rate) }
     }
 
-    /// A system sleep: stop the card's own streams, then whatever the firmware runs for them
-    /// and for the sound card's. Userspace prepares its streams again afterwards, since none
-    /// of them can resume.
-    pub(crate) fn sleep_stop(&self) {
+    /// Before any device suspends: stop the card's microphone PCMs and release
+    /// their display indicators ahead of async display suspend. Userspace
+    /// prepares its streams again afterwards, since none of them can resume.
+    pub(crate) fn sleep_stop_mics(&self) {
         for pcm in self.pcms.iter().copied().filter(|pcm| !pcm.is_null()) {
             // SAFETY: the PCMs live as long as the card, and the driver core keeps
             // unbind away from a system sleep.
@@ -444,7 +444,13 @@ impl SndSocT8140AopDriver {
                 dev_err!(self.data.dev, "unable to suspend a PCM: {}\n", ret);
             }
         }
-        self.data.sleep_stop();
+        self.data.sleep_stop_mics();
+    }
+
+    /// During device suspend: stop whatever the firmware runs for the sound
+    /// card's speaker and jack back-end streams.
+    pub(crate) fn sleep_stop_streams(&self) {
+        self.data.sleep_stop_streams();
     }
 
     /// Undo probe: stop the reports, unregister the ASoC component and free
