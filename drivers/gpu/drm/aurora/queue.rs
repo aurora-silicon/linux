@@ -1491,6 +1491,126 @@ pub(crate) trait DoorbellPort {
     fn refused_classic(&self, ch: u32, error: Error);
 }
 
+/// Per-KICK CLPC batching state: triggers one full `poke_clpc()` before the
+/// first command in a batch — and again if reset/sleep/quiesce epoch changes,
+/// half the 50 ms CLPC idle window elapses, or the prior poke's PMGR vote
+/// failed (`ready == false`) — while tracking additional published commands
+/// for lockless sequence accounting.
+pub(crate) struct ClpcBatchState {
+    poked_epoch: Option<(u64, u64, u64)>,
+    poked_tick: u64,
+    half_idle_ticks: u64,
+    published: u32,
+}
+
+impl ClpcBatchState {
+    #[inline]
+    pub(crate) const fn new(half_idle_ticks: u64) -> Self {
+        Self {
+            poked_epoch: None,
+            poked_tick: 0,
+            half_idle_ticks: if half_idle_ticks == 0 { 1 } else { half_idle_ticks },
+            published: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_prepare(
+        &mut self,
+        rgen: u64,
+        sleep_epoch: u64,
+        quiesce_gen: u64,
+        now_tick: u64,
+    ) -> (bool, u32) {
+        let epoch = (rgen, sleep_epoch, quiesce_gen);
+        let expired = self.poked_epoch != Some(epoch)
+            || now_tick.wrapping_sub(self.poked_tick) >= self.half_idle_ticks;
+        if expired {
+            let extra = self.take_extra();
+            self.poked_epoch = None;
+            (true, extra)
+        } else {
+            (false, 0)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish_poke(
+        &mut self,
+        rgen: u64,
+        sleep_epoch: u64,
+        quiesce_gen: u64,
+        now_tick: u64,
+        ready: bool,
+    ) {
+        if ready {
+            self.poked_epoch = Some((rgen, sleep_epoch, quiesce_gen));
+            self.poked_tick = now_tick;
+        } else {
+            self.poked_epoch = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_published(&mut self) {
+        self.published = self.published.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn take_extra(&mut self) -> u32 {
+        let n = core::mem::take(&mut self.published);
+        n.saturating_sub(1)
+    }
+}
+
+struct ClpcBatch<'a> {
+    fw: &'a crate::fw::Firmware,
+    state: ClpcBatchState,
+}
+
+impl<'a> ClpcBatch<'a> {
+    #[inline]
+    fn new(fw: &'a crate::fw::Firmware) -> Self {
+        // Refresh CLPC at half of AURORA_CLPC_IDLE_MS (50 ms / 2 = 25 ms).
+        let half_idle_ticks = (shim::timer_freq() / 40).max(1);
+        Self { fw, state: ClpcBatchState::new(half_idle_ticks) }
+    }
+
+    #[inline]
+    fn ensure_poked(&mut self, rgen: u64, sleep_epoch: u64) {
+        let qgen = self.fw.clpc_quiesce_gen();
+        let now_tick = shim::timer_counter();
+        let (need_poke, extra) = self.state.on_prepare(rgen, sleep_epoch, qgen, now_tick);
+        if extra != 0 {
+            self.fw.note_clpc_submissions(extra);
+        }
+        if need_poke {
+            let ready = self.fw.poke_clpc();
+            self.state.finish_poke(rgen, sleep_epoch, qgen, now_tick, ready);
+        }
+    }
+
+    #[inline]
+    fn note_published(&mut self) {
+        self.state.note_published();
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        let extra = self.state.take_extra();
+        if extra != 0 {
+            self.fw.note_clpc_submissions(extra);
+        }
+    }
+}
+
+impl Drop for ClpcBatch<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 pub(crate) struct DoorbellBatch<P: DoorbellPort> {
     port: P,
     state: DeferredDoorbell<P::Hold>,
@@ -13278,6 +13398,7 @@ impl Queue {
             }
             let scs = kick_scs;
             let render_scs = kick_render_scs;
+            let mut clpc_batch = ClpcBatch::new(&self.fw);
             'cmds: for (ci, cmd) in cmds.iter().enumerate() {
                 if let Some(b) = blocked.take() {
                     if head.is_some() { blocked = Some(b); return Err(EAGAIN); }
@@ -13990,7 +14111,7 @@ impl Queue {
                         db.flush();
                         continue 'retry;
                     }
-                    self.fw.poke_clpc();
+                    clpc_batch.ensure_poked(prep_rgen, prep_sleep_epoch);
                     let has_replay = replay.is_some();
                     let fence = if is_compute {
                         if self.spec.is_classic() {
@@ -14046,12 +14167,14 @@ impl Queue {
                         if let Some((_, ticket)) = slot.take() { ticket.commit(&fence); }
                     }
                 }
+                clpc_batch.note_published();
                 last_fence = Some(fence);
                 if let Some(h) = head.as_mut() { h.next += 1; continue; }
                 kick_index += 1;
                 g.took(cmd);
                 g.advance_cons(cmd.end_cons);
             }
+            clpc_batch.flush();
             if !drained { db.flush(); }
             if let Some(b) = blocked.take() {
                 if head.is_some() { blocked = Some(b); return Err(EAGAIN); }

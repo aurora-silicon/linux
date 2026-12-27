@@ -2982,7 +2982,7 @@ static void apple_clpc_gpu_noop_wake_test(struct kunit *test)
 	kref_init(&gpu->ref);
 	spin_lock_init(&gpu->lock);
 	spin_lock_init(&ane.lock);
-	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	INIT_DELAYED_WORK_ONSTACK(&wake.work, apple_clpc_wake_complete);
 	init_completion(&wake.done);
 
 	hw.gpu_busy[APPLE_CLPC_DCS][0] = 0;
@@ -3072,6 +3072,7 @@ static void apple_clpc_gpu_noop_wake_test(struct kunit *test)
 
 	gpu->wake = NULL;
 	cancel_delayed_work_sync(&wake.work);
+	destroy_delayed_work_on_stack(&wake.work);
 	apple_clpc_gpu_put(gpu);
 }
 
@@ -3268,6 +3269,69 @@ static void apple_clpc_slow_idle_queue_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+static void apple_clpc_gpu_note_active_fast_path_test(struct kunit *test)
+{
+	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
+	struct apple_clpc_wake_test wake;
+	u64 updated0, updated1, sequence;
+	unsigned int streak = 0;
+	u64 last = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	kref_init(&gpu->ref);
+	spin_lock_init(&gpu->lock);
+	INIT_DELAYED_WORK_ONSTACK(&wake.work, apple_clpc_wake_complete);
+	init_completion(&wake.done);
+	gpu->wake = &wake.work;
+	gpu->wake_delay = 0;
+
+	/* Cold active edge wakes sampler and advances sequence by 1. */
+	apple_clpc_gpu_note_active(gpu, 1);
+	KUNIT_EXPECT_TRUE(test, wait_for_completion_timeout(&wake.done, HZ) > 0);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_active(gpu, &updated0, &sequence));
+	KUNIT_EXPECT_EQ(test, sequence, 1ull);
+
+	/* Already-active !wake_delay fast path updates sequence/timestamp without re-waking. */
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_note_active(gpu, 3);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_active(gpu, &updated1, &sequence));
+	KUNIT_EXPECT_GE(test, updated1, updated0);
+	KUNIT_EXPECT_EQ(test, sequence, 4ull);
+
+	/* Lockless batch submission accounting advances sequence by exact count (0 is a no-op). */
+	apple_clpc_gpu_note_submissions(gpu, 0);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_active(gpu, &updated1, &sequence));
+	KUNIT_EXPECT_EQ(test, sequence, 4ull);
+	apple_clpc_gpu_note_submissions(gpu, 12);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_active(gpu, &updated1, &sequence));
+	KUNIT_EXPECT_EQ(test, sequence, 16ull);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_dense_step(&streak, &last, sequence, 16, false));
+	KUNIT_EXPECT_EQ(test, streak, 1u);
+
+	/* Transitioning idle then active again re-wakes the sampler. */
+	apple_clpc_gpu_set_active(gpu, false);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_active(gpu, &updated1, &sequence));
+	KUNIT_EXPECT_EQ(test, sequence, 17ull);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_note_active(gpu, 1);
+	KUNIT_EXPECT_TRUE(test, wait_for_completion_timeout(&wake.done, HZ) > 0);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_active(gpu, &updated1, &sequence));
+	KUNIT_EXPECT_EQ(test, sequence, 18ull);
+
+	/* Non-zero wake_delay queues once and avoids re-queueing while pending. */
+	gpu->wake_delay = msecs_to_jiffies(50);
+	apple_clpc_gpu_note_active(gpu, 2);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&wake.work));
+	apple_clpc_gpu_note_active(gpu, 2);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_active(gpu, &updated1, &sequence));
+	KUNIT_EXPECT_EQ(test, sequence, 22ull);
+
+	cancel_delayed_work_sync(&wake.work);
+	destroy_delayed_work_on_stack(&wake.work);
+	kref_put(&gpu->ref, apple_clpc_gpu_free);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -3297,6 +3361,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_gpu_noop_wake_test),
 	KUNIT_CASE(apple_clpc_slow_delay_test),
 	KUNIT_CASE(apple_clpc_slow_idle_queue_test),
+	KUNIT_CASE(apple_clpc_gpu_note_active_fast_path_test),
 	{}
 };
 

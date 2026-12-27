@@ -4062,6 +4062,22 @@ const M5_THERMAL_PERIOD_MS: u32 = 1000;
 const M5_THERMAL_IDLE_NS: u64 = 2_000_000_000;
 const M5_FAN_STEP_RPM: u32 = 100;
 
+/// Read-mostly fast path for M5 thermal governor activity tracking.
+///
+/// Pairs with `run_m5_thermal_tick()`, which clears `armed` with `Release`,
+/// executes `fence(SeqCst)`, and re-checks `active` with `Acquire` before
+/// going idle. When both flags are already `true` (steady-state active GPU),
+/// this performs only two shared loads without dirtying either cache line.
+/// Returns `true` when the caller must arm `m5_thermal_work`.
+#[inline]
+pub(crate) fn m5_thermal_note_activity(active: &AtomicBool, armed: &AtomicBool) -> bool {
+    if !active.load(Ordering::Relaxed) {
+        active.store(true, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+    !armed.load(Ordering::Acquire) && !armed.swap(true, Ordering::AcqRel)
+}
+
 fn m5_hotspot_temp_mc() -> Option<i32> {
     const DIE_ZONES: [&CStr; 8] = [
         c"smc-Tg08", c"smc-Tg12", c"smc-Tg0O", c"smc-Tg0X", c"smc-Tg29", c"smc-Tg2P", c"smc-Tg1U",
@@ -6025,6 +6041,7 @@ pub(crate) struct Firmware {
     m5_effort: SpinLockIrq<power::M5Effort>,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
+    clpc_quiesce_gen: AtomicU64,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
     #[pin]
     pmp_floor_busy: SpinLockIrq<bool>,
@@ -6803,6 +6820,7 @@ impl Firmware {
                 clpc_set_lock <- new_mutex!(()),
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
+                clpc_quiesce_gen: AtomicU64::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
                 feed: const { FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ) },
@@ -9693,8 +9711,7 @@ impl Firmware {
     #[inline]
     fn note_m5_thermal_activity(&self) {
         if !self.spec.has_m5_thermal_governor() || !self.is_healthy() { return; }
-        self.m5_thermal_active.store(true, Ordering::Relaxed);
-        if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
+        if m5_thermal_note_activity(&self.m5_thermal_active, &self.m5_thermal_armed) {
             shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
         }
     }
@@ -9760,7 +9777,7 @@ impl Firmware {
         self.clpc_poking.fetch_add(1, Ordering::SeqCst);
         let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
         if !raw.is_null() {
-            shim::clpc_poke_effort(raw, power::FULL_EFFORT, 0);
+            let _ = shim::clpc_poke_effort(raw, power::FULL_EFFORT, 0);
         }
         self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
@@ -11179,11 +11196,14 @@ impl Firmware {
         if let Some(prev) = prev {
             shim::clpc_set_power_mw(prev.raw(), 0);
             shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false);
-            shim::clpc_quiesce(prev.raw());
+            self.quiesce_clpc(prev.raw());
         }
         self.m5_effort.lock().reset();
         self.restore_clpc_effort();
-        if next_raw != 0 { self.clpc_raw.store(next_raw, Ordering::Release); }
+        if next_raw != 0 {
+            self.clpc_raw.store(next_raw, Ordering::Release);
+            self.clpc_quiesce_gen.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn restore_clpc_effort(&self) {
@@ -11397,13 +11417,24 @@ impl Firmware {
         (effort, waiters.1)
     }
 
+    #[inline]
+    pub(crate) fn clpc_quiesce_gen(&self) -> u64 {
+        self.clpc_quiesce_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn quiesce_clpc(&self, raw: *mut shim::ClpcCtx) {
+        shim::clpc_quiesce(raw);
+        self.clpc_quiesce_gen.fetch_add(1, Ordering::Release);
+    }
+
     fn refresh_sksm_clpc_active(&self) {
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
             if !raw.is_null() {
                 let (effort, seen_waits) = self.m5_desired_effort(true);
-                shim::clpc_poke_effort(raw, effort, seen_waits);
+                let _ = shim::clpc_poke_effort(raw, effort, seen_waits);
             }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
@@ -11411,17 +11442,32 @@ impl Firmware {
     }
 
     #[inline]
-    pub(crate) fn poke_clpc(&self) {
+    pub(crate) fn poke_clpc(&self) -> bool {
+        let mut ready = true;
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
             if !raw.is_null() {
                 let (effort, seen_waits) = self.m5_desired_effort(false);
-                shim::clpc_poke_effort(raw, effort, seen_waits);
+                ready = shim::clpc_poke_effort(raw, effort, seen_waits);
             }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
         self.note_m5_thermal_activity();
+        ready
+    }
+
+    #[inline]
+    pub(crate) fn note_clpc_submissions(&self, count: u32) {
+        if count == 0 || self.clpc_raw.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() {
+            shim::clpc_note_submissions(raw, count);
+        }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
 
     pub(crate) fn note_m5_submission_history(&self, submissions: u8) {
@@ -15659,7 +15705,7 @@ impl Firmware {
         }
         self.force_clear_pmp_gpu_busy();
         let ctx = self.clpc_ctx.lock().clone();
-        if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
+        if let Some(ctx) = ctx { self.quiesce_clpc(ctx.raw()); }
         if self.spec.is_tier3() {
             shim::work_disable(load_ptr(&self.tier3_event_work));
             shim::hrtimer_cancel(load_ptr(&self.tier3_recheck_timer));
@@ -15765,7 +15811,7 @@ impl Firmware {
                 shim::delayed_work_cancel(self.classic_power_work());
                 self.classic_power.lock().sksm_clpc_deadline_ns = None;
                 let ctx = self.clpc_ctx.lock().clone();
-                if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
+                if let Some(ctx) = ctx { self.quiesce_clpc(ctx.raw()); }
                 Ok(())
             }
             crate::sleep::PrepareAction::KeepParked => {

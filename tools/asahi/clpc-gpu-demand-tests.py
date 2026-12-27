@@ -355,6 +355,8 @@ def main():
         + ', '.join(f'{{{t}, {p}}}' for t, p in g17_paced_events) + '};\n')
     methods = '\n'.join(item(source, s) for s in [
         'static bool apple_clpc_gpu_wake_noop(',
+        'void apple_clpc_gpu_note_active(',
+        'void apple_clpc_gpu_note_submissions(',
         'void apple_clpc_gpu_set_active(',
         'void apple_clpc_gpu_set_busy(',
         'void apple_clpc_gpu_clear_busy(',
@@ -394,10 +396,16 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int atomic_t;
+typedef u64 atomic64_t;
 static void atomic_set(atomic_t *v, int i) { *v = i; }
 static int atomic_read(atomic_t *v) { return *v; }
 static int atomic_xchg_acquire(atomic_t *v, int i) { int old = *v; *v = i; return old; }
 static int atomic_cmpxchg_release(atomic_t *v, int o, int n) { int old = *v; if (old == o) *v = n; return old; }
+static void atomic64_add(u64 i, atomic64_t *v) { *v += i; }
+static void atomic64_inc(atomic64_t *v) { (*v)++; }
+static u64 atomic64_read(const atomic64_t *v) { return *v; }
+#define likely(x) (x)
+#define smp_mb__after_atomic() do {} while (0)
 struct device;
 struct timer_list { unsigned long expires; };
 #define __percpu
@@ -442,6 +450,7 @@ static bool wake_pending;
 static void mod_delayed_work(void *wq, void *w, unsigned long d) {
  (void)wq; (void)w; wake_mod_calls++; wake_last_delay = d; wake_pending = true;
 }
+static bool delayed_work_pending(void *w) { (void)w; return wake_pending; }
 static bool queue_delayed_work(void *wq, void *w, unsigned long d) {
  (void)wq; (void)w;
  if (wake_pending) return false;
@@ -455,13 +464,14 @@ enum apple_clpc_rail { APPLE_CLPC_DCS, APPLE_CLPC_SOC, APPLE_CLPC_RAILS };
 ''' + types + r'''
 struct apple_clpc_ane;
 struct apple_clpc_gpu {
- int lock; bool active; u64 updated_ns; u64 sequence;
+ int lock; bool active; u64 updated_ns; atomic64_t sequence;
  unsigned int busy; bool busy_valid; unsigned int level; unsigned long level_since;
  void *wake; unsigned int power_mw;
  unsigned long wake_delay;
  unsigned int wake_busy_mid; bool wake_zero_l0; struct apple_clpc_ane *ane;
 };
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define READ_ONCE(x) (x)
 struct apple_clpc_ane { int lock; bool active, pending; };
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
@@ -544,7 +554,7 @@ struct apple_clpc {
 };
 static unsigned long jiffies;
 static u64 ktime_get_mono_fast_ns(void) { return jiffies * 1000000ull; }
-static bool apple_clpc_gpu_active(struct apple_clpc_gpu *g, u64 *u, u64 *s) { *u=jiffies; *s=g->sequence; return g->active; }
+static bool apple_clpc_gpu_active(struct apple_clpc_gpu *g, u64 *u, u64 *s) { *u=jiffies; *s=atomic64_read(&g->sequence); return g->active; }
 static void *cpu_possible_mask;
 static u32 pmgr_status, pmp_floor, published;
 static int read_error, vote_error;
@@ -581,7 +591,6 @@ static void apple_clpc_cpg_keepalive_sync(struct apple_clpc *c, unsigned int dcs
 static void apple_clpc_queue_ex(struct apple_clpc *c, bool idle, unsigned long slow_delay) {
  (void)c; queued_idle=idle; queued_slow_delay=slow_delay;
 }
-#define READ_ONCE(x) (x)
 static void apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
 ''' + dense_samples + '\n' + reasons + '\n' + gpu_down + '\n' + power_ms + '\n' + adapter_step_ms + '\n' + busy_pct + '\n' + tables + '\n' + methods + '\n' + t6041_dt + r'''
 // Apply DT GPU busy-share properties through the driver's parsers: the CPU map
@@ -1579,8 +1588,8 @@ int main(void) {
                                               'if (true || gpu->busy >= hw->gpu_busy_top)')),
             ('gpu-no-share-uses-table', code.replace('if (!gpu->busy_valid || gpu->busy >= hw->gpu_busy_top)',
                                                      'if (gpu->busy >= hw->gpu_busy_top)')),
-            ('clpc-set-active-clears-busy', code.replace('\tgpu->active = active;\n',
-                                                         '\tgpu->active = active;\n\tif (!active)\n\t\tgpu->busy_valid = false;\n')),
+            ('clpc-set-active-clears-busy', code.replace('\tWRITE_ONCE(gpu->active, false);\n',
+                                                         '\tWRITE_ONCE(gpu->active, false);\n\tgpu->busy_valid = false;\n')),
             ('gpu-busy-without-dt', code.replace('bool has_busy = hw->gpu_busy[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1];',
                                                  'bool has_busy = true;')),
             ('board-ceiling-deferrable', code.replace('if (apple_clpc_board_limited(clpc) || apple_clpc_power_limited(clpc))',
