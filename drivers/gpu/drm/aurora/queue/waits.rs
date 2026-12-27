@@ -141,6 +141,11 @@ impl FwWaits {
         }
         n
     }
+    pub(crate) fn is_taken(&self, compute: bool, channel: usize, rgen: u64) -> bool {
+        self.adopted
+            && self.generation == rgen
+            && self.taken[usize::from(!compute)] & (1 << channel) != 0
+    }
     pub(crate) fn mark_classic_taken(&mut self, compute: bool, channel: usize) {
         if self.adopted {
             self.taken[usize::from(!compute)] |= 1 << channel;

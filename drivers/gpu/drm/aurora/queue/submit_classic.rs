@@ -117,10 +117,18 @@ impl Queue {
         }
         let local_bars =
             usize::from(prior_render_bar.is_some()) + usize::from(prior_render_ta_bar.is_some());
+        let has_own = self.spec.shares_vm_compute_pipe()
+            && fw_waits.own_fence(self.event_id).is_some();
         let max_cross = (crate::fw::CLASSIC_MAX_COMP_RING_ENTRIES as usize)
-            .saturating_sub(1 + local_bars);
+            .saturating_sub(1 + local_bars)
+            .min(2usize.saturating_sub(usize::from(has_own)));
         if cross_pins.iter().filter(|s| s.is_some()).count() > max_cross {
-            return Err(EAGAIN);
+            let blocker = cross_pins.iter_mut().find_map(|s| s.take().map(|(_, _, f)| f));
+            drop(cross_pins);
+            return match blocker {
+                Some(f) => Ok(ClassicComputeOutcome::Blocked(f)),
+                None => Err(EAGAIN),
+            };
         }
         let comp_in_flight_n = self.stamp_slot.in_flight();
         let comp_in_flight = comp_in_flight_n > 0;
@@ -223,7 +231,7 @@ impl Queue {
         let mut cross_bar_count = 0usize;
         for slot in cross_pins.iter_mut() {
             let Some((pin, src, prod_fence)) = slot.take() else { continue; };
-            let bar_off = bar_plan.cross_base_off + cross_bar_count * 0x40;
+            let bar_off = bar_plan.cross_off(cross_bar_count);
             let hold = is_g15_abi || initbm_live;
             // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
@@ -243,8 +251,10 @@ impl Queue {
                 self.stamp_slot.set_producer(stamp_val, &own);
             }
         }
-        if cross_bar_count != 0 || fw_waits.has_pending() {
-            fw_waits.mark_classic_taken(true, 0);
+        let had_fw_wait = cross_bar_count != 0
+            || (!fw_waits.is_taken(true, channel, prep_rgen) && fw_waits.has_pending());
+        if had_fw_wait {
+            fw_waits.mark_classic_taken(true, channel);
         }
         // Store rgen before vm_id (Release) so consumers loading vm_id (Acquire) see matching rgen.
         pipe.pin.rgen.store(cur_rgen, Ordering::Relaxed);
@@ -284,7 +294,7 @@ impl Queue {
             && crate::fw::classic_ioctl_coalesce_eligible(
                 comp_in_flight_n, is_first, false, classic_rt,
                 prior_render_bar.is_some() || prior_render_ta_bar.is_some(),
-                cross_bar_count != 0 || fw_waits.has_pending(),
+                had_fw_wait,
                 drained, self.fw.classic_waiter_count(),
             );
         if let Some(mut c_room) = room.take() {

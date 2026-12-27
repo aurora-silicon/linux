@@ -1208,8 +1208,16 @@ impl Queue {
                         let representable = if self.spec.is_m5_family() {
                             true
                         } else if self.spec.is_classic() {
-                            let foreign = fw_waits.live_foreign_count(g17p_own_qid);
-                            !is_compute || foreign <= 2
+                            if fw_waits.is_taken(is_compute, channel, prep_rgen) {
+                                true
+                            } else {
+                                let foreign = fw_waits.live_foreign_count(g17p_own_qid);
+                                let has_own = is_compute
+                                    && self.spec.shares_vm_compute_pipe()
+                                    && g17p_own_qid
+                                        .is_some_and(|qid| fw_waits.own_fence(qid).is_some());
+                                classic_fw_wait_representable(is_compute, foreign, has_own)
+                            }
                         } else {
                             let foreign = fw_waits.live_foreign_count(g17p_own_qid);
                             g17p_fw_wait_representable(foreign, primary || sibling)
@@ -1279,8 +1287,9 @@ impl Queue {
                                     m.stamp as u32, m.classic_target(), m.initbm,
                                 ),
                                 Through::Newest => {
-                                    fs_newest = true;
-                                    self.vm.classic_render_barrier_info()
+                                    let bar = self.vm.classic_render_barrier_info();
+                                    fs_newest = bar.is_some();
+                                    bar
                                 }
                             };
                         }

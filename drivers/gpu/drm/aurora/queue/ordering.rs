@@ -255,6 +255,34 @@ pub(crate) struct ClassicComputeBarrierPlan {
     pub(crate) cross_base_off: usize,
 }
 
+impl ClassicComputeBarrierPlan {
+    /// Byte offset in the compute work slot for the `index`-th cross-queue barrier (`0..2`).
+    #[inline]
+    pub(crate) const fn cross_off(&self, index: usize) -> usize {
+        self.cross_base_off + index * 0x40
+    }
+}
+
+/// Whether a Classic queue's cross-queue firmware waits fit in both the compute ring entry
+/// budget (`CLASSIC_MAX_COMP_RING_ENTRIES = 5`: 1 FS + 1 TA + up to 2 cross barriers + 1 work)
+/// and `StampEntry`'s 2-slot `producers` / `classic_pins` capacity.
+///
+/// On shared compute pipes (`shares_vm_compute_pipe()`), `submit_classic_compute` also records
+/// `fw_waits.own_fence(self.event_id)` in `StampEntry::producers` for failure cancellation,
+/// leaving at most `2 - usize::from(has_own_fence)` foreign producers.
+#[inline]
+pub(crate) fn classic_fw_wait_representable(
+    is_compute: bool,
+    live_foreign: usize,
+    has_own_fence: bool,
+) -> bool {
+    if is_compute {
+        live_foreign <= 2 - usize::from(has_own_fence)
+    } else {
+        live_foreign <= 2
+    }
+}
+
 /// Plan a Classic compute submission's local FS and TA barriers and the starting offset for
 /// cross-queue barriers inside the work slot (`cb_off`).
 pub(crate) fn classic_compute_barrier_plan(

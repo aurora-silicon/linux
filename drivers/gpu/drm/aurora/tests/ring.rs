@@ -2060,9 +2060,11 @@ mod suite {
             plan_both_g16.fs.map(|b| (b.off, b.hold)) => Some((0x3000, false)),
             plan_both_g16.ta.map(|b| (b.off, b.stamp_va, b.target, b.event, b.hold))
                 => Some((0x3040, ta_bar.0, 0x500, 6, false)),
-            plan_both_g16.cross_base_off => 0x3080
+            plan_both_g16.cross_base_off => 0x3080,
+            plan_both_g16.cross_off(0) => 0x3080,
+            plan_both_g16.cross_off(1) => 0x30c0
         );
-        checks!(plan_both_g16.cross_base_off + 2 * 0x40 <= fw::CL_WORK_SLOT_STRIDE);
+        checks!(plan_both_g16.cross_off(2) <= fw::CL_WORK_SLOT_STRIDE);
 
         /* Hold bit on TA barrier: 0 only on G16 without initbm; 1 on G15 or any initbm. */
         let word = |b: &[u8; 0x40], at: usize| {
@@ -2094,5 +2096,125 @@ mod suite {
                 word(&enc, 0x3c) => u32::from(want_hold)
             );
         }
+    }
+
+    #[test]
+    fn test_classic_fw_wait_representable_shared_compute_pipe() {
+        use queue::{classic_fw_wait_representable, FwWaits};
+        /* Shared compute pipes reserve one StampEntry::producers slot for own_fence, so
+         * foreign == 2 with has_own_fence == true must NOT be representable. */
+        for (is_compute, foreign, has_own, want) in [
+            (true, 0, true, true),
+            (true, 1, true, true),
+            (true, 2, true, false),
+            (true, 3, true, false),
+            (true, 0, false, true),
+            (true, 1, false, true),
+            (true, 2, false, true),
+            (true, 3, false, false),
+            (false, 0, false, true),
+            (false, 2, false, true),
+            (false, 2, true, true),
+            (false, 3, false, false),
+        ] {
+            eqs!(classic_fw_wait_representable(is_compute, foreign, has_own) => want);
+        }
+
+        const VM: u32 = 21;
+        const RGEN: u64 = 7;
+        const OWN_QID: u32 = 15;
+        let shared = ok!(chip::lookup_by_id(0x6031));
+        let unshared = ok!(chip::lookup_by_id(0x8132));
+        checks!(shared.shares_vm_compute_pipe(), !unshared.shares_vm_compute_pipe());
+
+        let (slot_own, slot_f1, slot_f2) = (stamp_slot!(OWN_QID), stamp_slot!(16), stamp_slot!(17));
+        let (f_own, s_own) = ok!(slot_own.push(false));
+        let (f_1, s_1) = ok!(slot_f1.push(false));
+        let (f_2, s_2) = ok!(slot_f2.push(false));
+        fence::export_source(&f_own, make_fw_src(OWN_QID, 0x100, false, VM, RGEN, false));
+        fence::export_source(&f_1, make_fw_src(16, 0x200, false, VM, RGEN, false));
+        fence::export_source(&f_2, make_fw_src(17, 0x300, false, VM, RGEN, false));
+
+        let mut waits = FwWaits::new();
+        checks!(
+            waits.adopt(&f_own, VM, false),
+            waits.adopt(&f_1, VM, false),
+            waits.adopt(&f_2, VM, false),
+            waits.settled(true, 0, RGEN),
+            !waits.is_taken(true, 0, RGEN)
+        );
+        let foreign = waits.live_foreign_count(Some(OWN_QID));
+        let own_present = waits.own_fence(OWN_QID).is_some();
+        eqs!(foreign => 2, own_present => true);
+        checks!(
+            !classic_fw_wait_representable(true, foreign, shared.shares_vm_compute_pipe() && own_present),
+            classic_fw_wait_representable(true, foreign, unshared.shares_vm_compute_pipe() && own_present)
+        );
+
+        /* Once one foreign producer retires, 1 foreign + 1 own fits in StampEntry::producers. */
+        eqs!(slot_f2.retire_hardirq(s_2, 1) => 1);
+        checks!(waits.settled(true, 0, RGEN));
+        let foreign_after = waits.live_foreign_count(Some(OWN_QID));
+        eqs!(foreign_after => 1);
+        checks!(
+            classic_fw_wait_representable(true, foreign_after, shared.shares_vm_compute_pipe() && own_present)
+        );
+
+        /* Marking compute channel 0 taken gates representability via is_taken() on the same rgen. */
+        waits.mark_classic_taken(true, 0);
+        checks!(
+            waits.is_taken(true, 0, RGEN),
+            !waits.is_taken(false, 0, RGEN),
+            !waits.is_taken(true, 1, RGEN),
+            !waits.is_taken(true, 0, RGEN + 1)
+        );
+
+        eqs!(slot_f1.retire_hardirq(s_1, 2) => 1, slot_own.retire_hardirq(s_own, 3) => 1);
+    }
+
+    #[test]
+    fn test_classic_render_ta_barrier_live() {
+        use vm::classic_render_ta_barrier_live as ta_live;
+        let reads = core::cell::Cell::new(0usize);
+        let reads_ref = &reads;
+        let poll = |val: u32| move || {
+            reads_ref.set(reads_ref.get() + 1);
+            val
+        };
+
+        /* Unsubmitted pipe never needs a barrier and skips reading the WC stamp. */
+        checks!(!ta_live(0, 0, true, 1, 1, poll(0), 0x100));
+        eqs!(reads.get() => 0);
+
+        /* In-flight render always emits a TA barrier without polling the WC stamp. */
+        checks!(ta_live(1, 1, true, 1, 1, poll(0x100), 0x100));
+        eqs!(reads.get() => 0);
+
+        /* FS retired StampSlot (in_flight == 0) while TA still lags on the same generation. */
+        checks!(ta_live(1, 0, true, 3, 3, poll(0x000), 0x100));
+        eqs!(reads.get() => 1);
+        checks!(
+            !ta_live(2, 0, true, 3, 3, poll(0x100), 0x100),
+            ta_live(2, 0, true, 3, 3, poll(0x100), 0x200),
+            !ta_live(2, 0, true, 3, 3, poll(0x200), 0x200),
+            !ta_live(2, 0, true, 3, 3, poll(0x300), 0x200)
+        );
+
+        /* 32-bit wrap-around across 0xffff_ff00 -> 0x0000_0000. */
+        checks!(
+            ta_live(10, 0, true, 3, 3, || 0xffff_ff00, 0x0000_0000),
+            !ta_live(10, 0, true, 3, 3, || 0x0000_0000, 0x0000_0000),
+            !ta_live(10, 0, true, 3, 3, || 0x0000_0000, 0xffff_ff00)
+        );
+
+        /* Reset generation mismatch or unhealthy firmware must NOT emit a stale pre-reset barrier. */
+        reads.set(0);
+        checks!(
+            !ta_live(1, 0, true, 3, 4, poll(0x000), 0x100),
+            !ta_live(1, 1, true, 3, 4, poll(0x000), 0x100),
+            !ta_live(1, 0, false, 4, 4, poll(0x000), 0x100),
+            !ta_live(1, 1, false, 4, 4, poll(0x000), 0x100)
+        );
+        eqs!(reads.get() => 0);
     }
 }
