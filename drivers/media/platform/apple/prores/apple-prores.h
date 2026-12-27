@@ -99,6 +99,8 @@
 #define APRI_T6041_STANDALONE_FIRMWARE_SIZE	1564
 #define APRI_T6050_FIRMWARE_NAME	"apple/prores-t6050-init.bin"
 #define APRI_T6050_FIRMWARE_SIZE	2880
+#define APRI_T6050_STANDALONE_FIRMWARE_NAME	"apple/prores-t6050-standalone-init.bin"
+#define APRI_T6050_STANDALONE_FIRMWARE_SIZE	1564
 #define APRI_T8132_FIRMWARE_NAME	"apple/prores-t8132-init.bin"
 #define APRI_T8132_FIRMWARE_SIZE	2560
 #define APRI_T8142_FIRMWARE_NAME	"apple/prores-t8142-init.bin"
@@ -118,6 +120,7 @@
 #define APRI_T6031_WRAPPER_COUNT	57
 #define APRI_T6031_STANDALONE_WRAPPER_COUNT	35
 #define APRI_T6041_STANDALONE_WRAPPER_COUNT	47
+#define APRI_T6050_STANDALONE_WRAPPER_COUNT	47
 /* T8132 brings up its AXI wrapper with fewer rows than T6041 */
 #define APRI_T8132_WRAPPER_COUNT	48
 /* T8142's AXI-to-fabric wrapper takes 38 rows where T6041 and T6050 take 62. */
@@ -296,6 +299,7 @@ extern const struct apri_layout apri_t6031_standalone;
 extern const struct apri_layout apri_t6041;
 extern const struct apri_layout apri_t6041_standalone;
 extern const struct apri_layout apri_t6050;
+extern const struct apri_layout apri_t6050_standalone;
 extern const struct apri_layout apri_t8132;
 extern const struct apri_layout apri_t8142;
 extern const struct apri_layout apri_t8152;
@@ -330,6 +334,10 @@ struct vb2_v4l2_buffer;
 void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct v4l2_pix_format_mplane;
+void apr_decode_fmts_kunit(struct v4l2_pix_format_mplane *coded,
+			   const struct apr_prores_info *info, unsigned int count,
+			   struct v4l2_pix_format_mplane *raw);
 struct apr_bounce;
 struct apr_dev;
 struct apr_job;

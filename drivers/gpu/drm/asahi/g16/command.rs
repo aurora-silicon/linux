@@ -96,6 +96,11 @@ pub(crate) struct Order {
 }
 
 impl Order {
+    /// Maximum span `sequence - completed[COMPUTE]` allowed to be published on one logical
+    /// queue: `completed + 1`, plus the 64 out-of-order bits in `QueueState::compute_ooo`
+    /// (`completed + 2 ..= completed + 65`).
+    pub(crate) const COMPUTE_OOO_MAX_SPAN: u64 = 1 + u64::BITS as u64;
+
     pub(crate) fn new(
         base: [u64; 2],
         preceding: [u16; 2],
@@ -152,7 +157,9 @@ impl Order {
         Ok(())
     }
 
-    /// A same-engine command cannot jump a hole in its queue's published frontier.
+    /// A same-engine command cannot jump a hole in its queue's published frontier, nor can a
+    /// compute command outrun `completed[COMPUTE]` beyond `QueueState::compute_ooo`'s 64-bit
+    /// out-of-order retirement window (`COMPUTE_OOO_MAX_SPAN`).
     /// Cross-engine dependencies may also follow published predecessors via hardware
     /// ring barriers (FS -> CDM and CDM -> TA) while same-VM work pipelines; cross-VM
     /// switches, InitBM and timestamp query accesses still drain to completion.
@@ -162,6 +169,8 @@ impl Order {
             published[COMPUTE].max(completed[COMPUTE]),
         ];
         frontier[self.engine].checked_add(1) == Some(self.sequence)
+            && (self.engine != COMPUTE
+                || self.sequence.saturating_sub(completed[COMPUTE]) <= Self::COMPUTE_OOO_MAX_SPAN)
             && self
                 .wait_through
                 .iter()

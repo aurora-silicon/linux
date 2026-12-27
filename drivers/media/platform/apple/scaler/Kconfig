@@ -3,6 +3,7 @@
 config VIDEO_APPLE_SCALER
 	tristate "Apple Silicon scaler and colour-space converter"
 	depends on VIDEO_DEV
+	depends on MEDIA_CONTROLLER
 	depends on ARCH_APPLE || (COMPILE_TEST && 64BIT)
 	depends on OF_ADDRESS && IOMMU_API && PM
 	select V4L2_MEM2MEM_DEV

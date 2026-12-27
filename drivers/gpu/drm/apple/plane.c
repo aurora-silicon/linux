@@ -410,6 +410,43 @@ static int apple_plane_map_scaled(const struct drm_plane_state *state,
 				      state->dst.x2, state->dst.y2, dst);
 }
 
+static int apple_plane_scaled_viewport(struct apple_dcp *target,
+				       const struct drm_crtc_state *crtc_state,
+				       struct drm_crtc *crtc,
+				       struct drm_atomic_commit *commit,
+				       const struct drm_display_mode **phys_out,
+				       struct dcp_scale_viewport *vp)
+{
+	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
+	unsigned int scaling_mode = dcp_commit_scaling_mode(target, crtc, commit);
+	u32 hborder, vborder;
+	int ret;
+
+	ret = dcp_scale_compute_viewport(crtc_state->mode.hdisplay,
+					 crtc_state->mode.vdisplay,
+					 phys->hdisplay, phys->vdisplay,
+					 scaling_mode, vp);
+	if (ret)
+		return ret;
+
+	if (apple_commit_underscan(target, crtc, commit, &hborder, &vborder)) {
+		hborder = dcp_scale_underscan_border(phys->hdisplay, hborder);
+		hborder = dcp_scale_limit_border(crtc_state->mode.hdisplay, vp->w,
+						 phys->hdisplay, hborder);
+		vborder = dcp_scale_underscan_border(phys->vdisplay, vborder);
+		vborder = dcp_scale_limit_border(crtc_state->mode.vdisplay, vp->h,
+						 phys->vdisplay, vborder);
+		ret = dcp_scale_inset_viewport(vp, phys->hdisplay, phys->vdisplay,
+					       hborder, vborder);
+		if (ret)
+			return ret;
+	}
+
+	if (phys_out)
+		*phys_out = phys;
+	return 0;
+}
+
 static int apple_plane_check_scaled(struct apple_dcp *target,
 				    struct drm_plane_state *new_plane_state,
 				    const struct drm_crtc_state *crtc_state,
@@ -544,8 +581,9 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	 * H17P's external pipe rejects scaling and requires the primary
 	 * to cover the frame. Check both here so a TEST_ONLY commit can
 	 * fall back to composition. A 1:1 crop covering the CRTC is fine.
+	 * The rule is the same on firmware 27 (hw.single_full_frame).
 	 */
-	if (target && dcp_is_external_h17p(target))
+	if (target && (dcp_is_external_h17p(target) || target->hw.single_full_frame))
 		ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
 							  DRM_PLANE_NO_SCALING,
 							  DRM_PLANE_NO_SCALING,
@@ -623,6 +661,35 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 }
 
 /*
+ * Whether @crtc_state shows an overlay together with an XRGB8888 or XBGR8888
+ * primary. Once a swap has a second surface, firmware 27 blends the primary as
+ * well and takes its fourth byte as straight alpha: with the X = R that AGX
+ * stores there, colours with little red turn black (linux#7089). DCP has no
+ * format that ignores that byte, and is_premultiplied, set for these formats,
+ * does not help. XRGB2101010 is not affected.
+ *
+ * Every plane is fixed to one CRTC, and a commit with @crtc_state holds that
+ * CRTC's lock, so the state of a plane outside the commit can be read here.
+ */
+bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *crtc_state)
+{
+	const struct drm_plane_state *state;
+	bool xrgb = false, overlay = false;
+	struct drm_plane *plane;
+
+	drm_atomic_crtc_state_for_each_plane_state(plane, state, crtc_state) {
+		if (!state->visible || !state->fb)
+			continue;
+		if (plane->type == DRM_PLANE_TYPE_PRIMARY)
+			xrgb = state->fb->format->format == DRM_FORMAT_XRGB8888 ||
+			       state->fb->format->format == DRM_FORMAT_XBGR8888;
+		else if (plane->type == DRM_PLANE_TYPE_OVERLAY)
+			overlay = true;
+	}
+	return xrgb && overlay;
+}
+
+/*
  * DRM specifies rectangles as start and end coordinates.  DCP specifies
  * rectangles as a start coordinate and a width/height. Convert a DRM rectangle
  * to a DCP rectangle.
@@ -645,9 +712,11 @@ static struct dcp_rect drm_to_dcp_rect_fp(const struct drm_rect *fp_rect)
 
 /*
  * Transparent border around a cursor shadow copy, the largest cursor, and
- * the least of a surface DCP takes on screen.
+ * the least of a surface DCP takes on screen. Up to DCP_SCALE_MAX_DOWNSCALE
+ * downscaling requires up to 2 * (APPLE_CURSOR_MIN - 1) = 62 source pixels
+ * of border per side to satisfy DCP's 32x32 minimum destination extent.
  */
-#define APPLE_CURSOR_PAD	32
+#define APPLE_CURSOR_PAD	64
 #define APPLE_CURSOR_MAX	256
 #define APPLE_CURSOR_MIN	32
 #define APPLE_CURSOR_PITCH	((APPLE_CURSOR_MAX + 2 * APPLE_CURSOR_PAD) * 4)
@@ -743,6 +812,57 @@ static struct apple_dcp *apple_cursor_dcp(struct drm_crtc *crtc)
 	return platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 }
 
+static bool apple_cursor_scaled_rects(const struct drm_plane_state *base,
+				      const struct drm_crtc_state *crtc_state,
+				      struct apple_dcp *target,
+				      const struct drm_display_mode *phys,
+				      const struct dcp_scale_viewport *vp,
+				      u32 split,
+				      struct dcp_rect *src_out,
+				      struct dcp_rect *dst_out)
+{
+	struct dcp_scale_limits lim = dcp_scale_limits_for_mode(target, phys);
+	u32 src_orig_x = base->src_x >> 16;
+	u32 src_orig_y = base->src_y >> 16;
+	u32 src_orig_w = base->src_w >> 16;
+	u32 src_orig_h = base->src_h >> 16;
+	struct drm_rect src_i;
+	u32 vis_ox, vis_oy, vis_w, vis_h;
+	bool clip_l, clip_r, clip_t, clip_b;
+
+	drm_rect_fp_to_int(&src_i, &base->src);
+	if (src_i.x1 < 0 || src_i.y1 < 0 ||
+	    drm_rect_width(&src_i) <= 0 || drm_rect_height(&src_i) <= 0)
+		return false;
+	if ((u32)src_i.x1 < src_orig_x || (u32)src_i.y1 < src_orig_y ||
+	    (u32)src_i.x2 > src_orig_x + src_orig_w ||
+	    (u32)src_i.y2 > src_orig_y + src_orig_h)
+		return false;
+
+	vis_w = (u32)drm_rect_width(&src_i);
+	vis_h = (u32)drm_rect_height(&src_i);
+	vis_ox = APPLE_CURSOR_PAD + ((u32)src_i.x1 - src_orig_x);
+	vis_oy = APPLE_CURSOR_PAD + ((u32)src_i.y1 - src_orig_y);
+	clip_l = (u32)src_i.x1 > src_orig_x;
+	clip_r = (u32)src_i.x2 < src_orig_x + src_orig_w;
+	clip_t = (u32)src_i.y1 > src_orig_y;
+	clip_b = (u32)src_i.y2 < src_orig_y + src_orig_h;
+
+	return dcp_scale_cursor_rects(vp,
+				      crtc_state->mode.hdisplay,
+				      crtc_state->mode.vdisplay,
+				      phys->hdisplay, phys->vdisplay,
+				      split, &lim,
+				      base->dst.x1, base->dst.y1,
+				      base->dst.x2, base->dst.y2,
+				      vis_ox, vis_oy, vis_w, vis_h,
+				      clip_l, clip_r, clip_t, clip_b,
+				      APPLE_CURSOR_PAD,
+				      src_orig_w + 2 * APPLE_CURSOR_PAD,
+				      src_orig_h + 2 * APPLE_CURSOR_PAD,
+				      src_out, dst_out);
+}
+
 /*
  * The cursor's rects for the engines that scan out its CRTC now: the
  * commit's mode set, which sets an engine pair up or tears it down as the
@@ -753,11 +873,24 @@ static struct apple_dcp *apple_cursor_dcp(struct drm_crtc *crtc)
  * this commit.
  */
 static bool apple_cursor_update_rects(struct apple_plane_state *as,
-				      const struct drm_display_mode *mode)
+				      const struct drm_crtc_state *crtc_state)
 {
 	struct drm_plane_state *base = &as->base;
-	u32 split = dcp_peer_split_width_v27(apple_cursor_dcp(base->crtc));
+	const struct drm_display_mode *mode = &crtc_state->mode;
+	struct apple_dcp *dcp = apple_cursor_dcp(base->crtc);
+	u32 split = dcp_peer_split_width_v27(dcp);
 	bool fits;
+
+	if (as->cursor_scaled) {
+		const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
+
+		if (apple_cursor_scaled_rects(base, crtc_state, dcp, phys,
+					      &as->cursor_vp, split,
+					      &as->src_rect, &as->dst_rect))
+			return true;
+		as->shadow_live = false;
+		return false;
+	}
 
 	if (apple_cursor_rects(base, mode, split, as->direct, &fits, &as->src_rect,
 			       &as->dst_rect) && (fits || !as->direct))
@@ -1015,7 +1148,7 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 			      drm_to_dcp_rect(&base->dst);
 	if (to_apple_plane(plane)->cursor && base->visible &&
 	    !apple_cursor_update_rects(new_state,
-				       &drm_atomic_get_new_crtc_state(commit, base->crtc)->mode)) {
+				       drm_atomic_get_new_crtc_state(commit, base->crtc))) {
 		memset(&new_state->surf, 0, sizeof(new_state->surf));
 		return;
 	}
@@ -2216,10 +2349,11 @@ static int apple_cursor_atomic_check(struct drm_plane *plane,
 	struct dcp_rect src, dst;
 	struct apple_dcp *dcp;
 	struct iosys_map map;
-	bool fits, f;
+	bool scaled, fits, f;
 	int ret;
 
 	as->direct = false;
+	as->cursor_scaled = false;
 	/* The helper would keep it: drm_gem_plane_helper_prepare_fb(). */
 	if (!state->fb && state->fence)
 		return -EINVAL;
@@ -2230,18 +2364,11 @@ static int apple_cursor_atomic_check(struct drm_plane *plane,
 	if (IS_ERR(crtc_state))
 		return PTR_ERR(crtc_state);
 
-	/*
-	 * The cursor is placed and padded in mode pixels, unscaled. A scaled
-	 * or inset picture maps those elsewhere on the panel, so refuse a
-	 * cursor image there and let the compositor draw the cursor itself.
-	 */
 	pdev = to_apple_crtc(state->crtc)->dcp;
 	target = pdev ? platform_get_drvdata(pdev) : NULL;
-	if (state->fb &&
-	    apple_plane_is_scaled(target, crtc_state,
-				  apple_commit_underscan(target, state->crtc, commit,
-							 NULL, NULL)))
-		return -EINVAL;
+	scaled = apple_plane_is_scaled(target, crtc_state,
+				       apple_commit_underscan(target, state->crtc,
+							      commit, NULL, NULL));
 
 	ret = drm_atomic_helper_check_plane_state(state, crtc_state,
 						  DRM_PLANE_NO_SCALING,
@@ -2271,6 +2398,28 @@ static int apple_cursor_atomic_check(struct drm_plane *plane,
 
 	if (!state->visible)
 		return 0;
+
+	/*
+	 * On a scaled or underscanned CRTC, map the cursor through the same
+	 * viewport as the primary and always scan out from the padded shadow
+	 * copy so DCP places and scales it in physical panel coordinates.
+	 */
+	if (scaled) {
+		const struct drm_display_mode *phys;
+		struct dcp_scale_viewport vp;
+
+		ret = apple_plane_scaled_viewport(target, crtc_state, state->crtc,
+						  commit, &phys, &vp);
+		if (ret)
+			return ret;
+		as->cursor_vp = vp;
+		as->cursor_scaled = true;
+		if (!apple_cursor_scaled_rects(state, crtc_state, target, phys,
+					       &vp, 0, &src, &dst))
+			state->visible = false;
+		return 0;
+	}
+
 	/* Nothing on screen that DCP can take: too small an output. */
 	mode = &crtc_state->mode;
 	if (!apple_cursor_rects(state, mode, 0, false, &fits, &src, &dst)) {
@@ -2356,6 +2505,8 @@ apple_plane_duplicate_state(struct drm_plane *plane)
 	apple_plane_state->shadow = old_apple_plane_state->shadow;
 	apple_plane_state->shadow_src = old_apple_plane_state->shadow_src;
 	apple_plane_state->shadow_rect = old_apple_plane_state->shadow_rect;
+	apple_plane_state->cursor_vp = old_apple_plane_state->cursor_vp;
+	apple_plane_state->cursor_scaled = old_apple_plane_state->cursor_scaled;
 	if (apple_plane_state->shadow)
 		drm_framebuffer_get(apple_plane_state->shadow);
 	if (apple_plane_state->shadow_src)

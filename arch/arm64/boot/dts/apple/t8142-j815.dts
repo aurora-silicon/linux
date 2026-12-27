@@ -134,6 +134,7 @@
 #include "t8142-j813-isp.dtsi"
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
+#include "t8142-speakers-quad.dtsi"
 #include "t8142-hwmon.dtsi"
 #include "t8142-j813-hwmon-rails.dtsi"
 
@@ -189,7 +190,10 @@
 	speaker_left_woofer_2: codec@3a {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3a>;
-		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 2";
 		ti,imon-slot-no = <18>;
@@ -200,7 +204,10 @@
 	speaker_right_woofer_2: codec@3d {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3d>;
-		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 2";
 		ti,imon-slot-no = <22>;

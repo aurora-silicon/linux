@@ -39,6 +39,7 @@
  */
 
 #include <dt-bindings/phy/phy.h>
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/cleanup.h>
@@ -1453,6 +1454,11 @@ static void t6040_usb3_pipe_park(struct t6040_usb2_phy *tphy)
 	t6040_usb3_pipe_unlock(tphy);
 }
 
+static bool t6040_dp_holds_usb3_lanes(const struct t6040_usb2_phy *tphy)
+{
+	return tphy->dp_up || (tphy->dp_alt && !tphy->dp_two_lanes);
+}
+
 /*
  * dwc3 powers this on in its core init, with the controller out of reset and
  * its PIPE on the dummy PHY. A failure here leaves the port at USB2, so it is
@@ -1473,8 +1479,9 @@ static void t6040_usb3_up_locked(struct t6040_usb2_phy *tphy)
 		return;
 	}
 	/* DP mode owns all four lanes; USB3 comes back in t6040_usb3_reclaim_locked(). */
-	if (tphy->dp_up) {
+	if (t6040_dp_holds_usb3_lanes(tphy)) {
 		dev_dbg(tphy->dev, "USB3: lanes held by DP, USB2 only for now\n");
+		tphy->usb3_lent = true;
 		return;
 	}
 	/*
@@ -1845,8 +1852,10 @@ static int t6040_dp_phy_init(struct t6040_usb2_phy *tphy, bool flip)
 	int ret;
 
 	ret = t6040_usb3_wake(tphy);
-	if (ret)
+	if (ret) {
+		t6040_usb3_sleep(tphy);
 		return ret;
+	}
 	for (i = 0; i < T6040_DP_NR_GENERIC_TUNABLES; i++)
 		apple_tunable_apply(tphy->regs[t6040_usb3_tunable_list[i].region],
 				    tphy->tunables[i]);
@@ -1970,6 +1979,8 @@ static int t6040_dp_set_rate(struct t6040_usb2_phy *tphy, int idx)
 	size_t nr_on = ARRAY_SIZE(dp_link_on);
 	size_t i;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(t6040_dp_set_rate, tphy, idx);
 
 	if (tphy->dp_mode_two_lanes) {
 		if (tphy->dp_mode_flip) {
@@ -2126,6 +2137,7 @@ static int t6040_dp_power_on(struct phy *phy)
 	ret = t6040_dp_phy_init(tphy, tphy->dp_flip);
 	if (ret) {
 		dev_err(tphy->dev, "DP PHY init failed: %d\n", ret);
+		t6040_usb3_reclaim_locked(tphy);
 		return ret;
 	}
 	t6040_dp_mode_setup(tphy, tphy->dp_flip);
@@ -2166,13 +2178,16 @@ static void t6040_dp_shutdown(struct t6040_usb2_phy *tphy)
 static int t6040_dp_power_off(struct phy *phy)
 {
 	struct t6040_usb2_phy *tphy = phy_get_drvdata(phy);
-	int ret = 0;
+	int ret;
 
 	guard(mutex)(&tphy->lock);
 	if (tphy->dp_up && tphy->dp_mode_two_lanes) {
 		ret = t6040_dp_set_rate(tphy, -1);
 		if (ret)
-			return ret;
+			dev_warn(tphy->dev,
+				 "DP pin D link not taken down before power off: %d\n",
+				 ret);
+		tphy->dp_rate = -1;
 	}
 	/*
 	 * DP on all four lanes held the common block and the TX lanes on by
@@ -2190,7 +2205,7 @@ static int t6040_dp_power_off(struct phy *phy)
 		t6040_usb3_down_locked(tphy);
 	tphy->dp_mode_two_lanes = false;
 	t6040_usb3_reclaim_locked(tphy);
-	return ret;
+	return 0;
 }
 
 /* GET_MAX_LANE_COUNT follows the negotiated pin assignment. */
@@ -3663,20 +3678,26 @@ static struct phy *t6040_usb2_xlate(struct device *dev,
 				    const struct of_phandle_args *args)
 {
 	struct t6040_usb2_phy *tphy = dev_get_drvdata(dev);
+	struct phy *phy;
 
 	if (args->args_count != 1)
 		return ERR_PTR(-ENODEV);
 
 	switch (args->args[0]) {
 	case PHY_TYPE_USB2:
-		return tphy->phy;
+		phy = tphy->phy;
+		break;
 	case PHY_TYPE_USB3:
-		return tphy->usb3;
+		phy = tphy->usb3;
+		break;
 	case PHY_TYPE_DP:
-		return tphy->dp;
+		phy = tphy->dp;
+		break;
 	default:
 		return ERR_PTR(-ENODEV);
 	}
+
+	return phy ? phy : ERR_PTR(-ENODEV);
 }
 
 /* An optional USB2 tunable from the boot loader, for the bank0 region. */
@@ -3883,6 +3904,18 @@ static void t6040_sleep_in_place_misses(const struct t6040_usb2_phy *tphy, char 
 	T6040_MISS(tphy->usb3_up != tphy->pipe_switched, "pipe_state");
 #undef T6040_MISS
 }
+
+bool apple_t6040_atcphy_can_sleep_in_place(struct phy *usb2_phy)
+{
+	struct t6040_usb2_phy *tphy = t6040_from_usb2_phy(usb2_phy);
+
+	if (!tphy)
+		return false;
+
+	guard(mutex)(&tphy->lock);
+	return t6040_can_sleep_in_place(tphy);
+}
+EXPORT_SYMBOL_GPL(apple_t6040_atcphy_can_sleep_in_place);
 
 int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
@@ -4214,8 +4247,8 @@ static int t6040_usb2_restore_early(struct device *dev)
 		 tphy->dp_mode_two_lanes);
 	tphy->usb3_up = false;
 	tphy->pipe_switched = false;
-	tphy->usb3_lent = false;
 	tphy->dp_up = false;
+	tphy->usb3_lent = t6040_dp_holds_usb3_lanes(tphy) || tphy->cio_elsewhere;
 	tphy->dp_mode_two_lanes = false;
 	tphy->dp_mode_flip = false;
 	tphy->dp_rate = -1;
@@ -4452,11 +4485,6 @@ static int t6040_cio_call(struct phy *phy,
 	return fn(tphy, arg);
 }
 
-static int t6040_cio_state_fn(struct t6040_usb2_phy *tphy, unsigned long arg)
-{
-	return tphy->cio_up ? 1 : 0;
-}
-
 static int t6040_cio_router_fn(struct t6040_usb2_phy *tphy, unsigned long running)
 {
 	if (running) {
@@ -4484,12 +4512,6 @@ static int t6040_cio_usb3_fn(struct t6040_usb2_phy *tphy, unsigned long on)
 	t6040_cio_pipe_update_locked(tphy);
 	return 0;
 }
-
-int apple_t6040_cio_state(struct phy *phy)
-{
-	return t6040_cio_call(phy, t6040_cio_state_fn, 0);
-}
-EXPORT_SYMBOL_GPL(apple_t6040_cio_state);
 
 int apple_t6040_cio_router_started(struct phy *phy)
 {

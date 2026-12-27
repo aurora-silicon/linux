@@ -192,6 +192,57 @@ static void ane_cold_t8152_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_fw_cold_engine_restartable(&s, &ane_cold_t8152));
 }
 
+/* What a quarantined engine still has on, by the power words alone. */
+static void ane_cold_left_on_test(struct kunit *test)
+{
+	struct ane_fw_cold_state s = {
+		.sys = 0x0f0000ff, .cpu = 0x0f000300, .subblock = 0x300,
+	};
+
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8140));
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	/* Off is off without the two history bits too. */
+	s.cpu = 0;
+	s.subblock = 0;
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8140));
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	/* The sub-block on, half on or told to go on. Off with BUSY latched is off. */
+	s.subblock = 0xff;
+	KUNIT_EXPECT_TRUE(test, ane_fw_words_left_on(&s, &ane_cold_t8140));
+	KUNIT_EXPECT_TRUE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	s.subblock = 0x340;
+	KUNIT_EXPECT_TRUE(test, ane_fw_words_left_on(&s, &ane_cold_t8140));
+	s.subblock = 0x30f;
+	KUNIT_EXPECT_TRUE(test, ane_fw_words_left_on(&s, &ane_cold_t8140));
+	s.subblock = 0xb00;
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8140));
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	s.subblock = 0x300;
+	/* The CPU off with BUSY latched is off too. */
+	s.cpu = 0x0f000b00;
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8140));
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	/* The CPU on: only T8152 has that with ANE_SYS on. */
+	s.cpu = 0x0f0000ff;
+	KUNIT_EXPECT_TRUE(test, ane_fw_words_left_on(&s, &ane_cold_t8140));
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	/* There, not with the auto-enable bit, and not half on. */
+	s.cpu = 0x1f0000ff;
+	KUNIT_EXPECT_TRUE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	s.cpu = 0x0f00034f;
+	KUNIT_EXPECT_TRUE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	/* Its target alone counts elsewhere, not there, whatever ANE_SYS does. */
+	s.cpu = 0x0f00030f;
+	KUNIT_EXPECT_TRUE(test, ane_fw_words_left_on(&s, &ane_cold_t8140));
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	s.sys = 0x2b4f;
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	s.sys = 0x0f000300;
+	KUNIT_EXPECT_FALSE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+	s.cpu = 0x0f0000ff;
+	KUNIT_EXPECT_TRUE(test, ane_fw_words_left_on(&s, &ane_cold_t8152));
+}
+
 static void ane_cold_command_policy_test(struct kunit *test)
 {
 	static const u16 forbidden[] = { 0x27, 0x28, 0x30, 0x31, 0x34 };
@@ -674,6 +725,7 @@ static struct kunit_case ane_cold_cases[] = {
 	KUNIT_CASE(ane_cold_warm_test),
 	KUNIT_CASE(ane_cold_dart_test),
 	KUNIT_CASE(ane_cold_t8152_test),
+	KUNIT_CASE(ane_cold_left_on_test),
 	KUNIT_CASE(ane_cold_command_policy_test),
 	{}
 };

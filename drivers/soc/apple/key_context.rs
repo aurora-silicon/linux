@@ -113,6 +113,31 @@ impl Scope {
     }
 }
 
+/// Whether a context's device domain is still live: driver not shutting down,
+/// not suspending, and still on the generation the context was created under.
+fn domain_admits(
+    shutting_down: bool,
+    suspending: bool,
+    generation: u64,
+    current_generation: u64,
+) -> Result {
+    if shutting_down || suspending || generation != current_generation {
+        return Err(ENODEV);
+    }
+    Ok(())
+}
+
+/// Outcome of checking whether an authorized context may admit or deliver work.
+/// When `Expired`, the context was transitioned to `Phase::Revoking` with
+/// `EKEYEXPIRED` and the caller must wake waiters and schedule cleanup after
+/// dropping `inner`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActiveCheck {
+    Active,
+    Denied(Error),
+    Expired,
+}
+
 struct Grant([u8; scrd::SCRD_ACM_HANDLE_LEN]);
 impl Drop for Grant {
     fn drop(&mut self) {
@@ -129,6 +154,105 @@ struct Inner {
     /// When the matched grant stops authorizing (monotonic ns); 0 never.
     expires_ns: u64,
     scope: Option<Scope>,
+}
+
+impl Inner {
+    fn new() -> Self {
+        Self {
+            life: State::new(),
+            grant: None,
+            deliveries: KVec::new(),
+            ids: keys::RequestIds::new(),
+            closing: false,
+            expires_ns: 0,
+            scope: None,
+        }
+    }
+
+    fn denial_reason(&self) -> Error {
+        self.life.reason.unwrap_or(EKEYREVOKED)
+    }
+
+    fn is_expired(&self, now_ns: u64) -> bool {
+        self.expires_ns != 0 && now_ns >= self.expires_ns
+    }
+
+    fn mark_revoke(&mut self, reason: Error) {
+        self.life.revoke(reason);
+        for delivery in &self.deliveries {
+            let _ = delivery.cancel(reason);
+        }
+    }
+
+    fn finish_auth(
+        &mut self,
+        result: Result<(Grant, Result)>,
+        domain: Result,
+        failed: bool,
+        is_live: impl FnOnce() -> bool,
+        now_ns: u64,
+        lifetime_ns: u64,
+        complete: impl FnOnce(Result<keys::Output>) -> bool,
+    ) {
+        let status = match result {
+            Ok((grant, status)) => {
+                self.grant = Some(grant);
+                if let Err(error) = domain {
+                    Err(error)
+                } else if failed {
+                    Err(EIO)
+                } else if is_live() {
+                    status
+                } else {
+                    Err(ECANCELED)
+                }
+            }
+            Err(error) => Err(error),
+        };
+        if self.life.authenticated(status) {
+            self.expires_ns = now_ns.saturating_add(lifetime_ns);
+            if !complete(Ok(keys::Output::Authenticated)) {
+                self.life.revoke(ECANCELED);
+            }
+        } else {
+            complete(Err(status
+                .err()
+                .or(self.life.reason)
+                .unwrap_or(EKEYREVOKED)));
+        }
+    }
+
+    fn check_active(&mut self, domain: Result, failed: bool, now_ns: u64) -> ActiveCheck {
+        if let Err(error) = domain {
+            return ActiveCheck::Denied(error);
+        }
+        if failed {
+            return ActiveCheck::Denied(EIO);
+        }
+        if !self.life.claim_allowed() {
+            return ActiveCheck::Denied(self.denial_reason());
+        }
+        if self.is_expired(now_ns) {
+            self.mark_revoke(EKEYEXPIRED);
+            return ActiveCheck::Expired;
+        }
+        ActiveCheck::Active
+    }
+
+    fn claim_delivery<T>(
+        &mut self,
+        domain: Result,
+        failed: bool,
+        now_ns: u64,
+        finish: impl FnOnce(Option<Error>) -> Result<T>,
+    ) -> (Result<T>, bool) {
+        let (veto, expired) = match self.check_active(domain, failed, now_ns) {
+            ActiveCheck::Active => (None, false),
+            ActiveCheck::Denied(error) => (Some(error), false),
+            ActiveCheck::Expired => (Some(EKEYEXPIRED), true),
+        };
+        (finish(veto), expired)
+    }
 }
 
 #[pin_data]
@@ -193,23 +317,14 @@ impl Context {
         }
         let lifetime_ns = lifetime_ns(lifetime_s)?;
         let owner = sep.clone();
-        let generation = sep.key_context_generation.load(Relaxed);
         let context = Arc::pin_init(
             try_pin_init!(Self {
                 sep: owner,
-                generation,
+                generation: expected_generation,
                 bag,
                 owner_euid,
                 lifetime_ns,
-                inner <- kernel::new_mutex!(Inner {
-                    life: State::new(),
-                    grant: None,
-                    deliveries: KVec::new(),
-                    ids: keys::RequestIds::new(),
-                    closing: false,
-                    expires_ns: 0,
-                    scope: None,
-                }),
+                inner <- kernel::new_mutex!(Inner::new()),
                 changed: Event::new()?,
                 work <- new_work!("sep_context_cleanup"),
             }),
@@ -220,13 +335,12 @@ impl Context {
     }
 
     pub(crate) fn check_domain(&self) -> Result {
-        if self.sep.shutting_down.load(Relaxed)
-            || self.sep.suspending.load(Relaxed)
-            || self.generation != self.sep.key_context_generation.load(Relaxed)
-        {
-            return Err(ENODEV);
-        }
-        Ok(())
+        domain_admits(
+            self.sep.shutting_down.load(Relaxed),
+            self.sep.suspending.load(Relaxed),
+            self.generation,
+            self.sep.key_context_generation.load(Relaxed),
+        )
     }
 
     fn schedule(self: &Arc<Self>) {
@@ -287,36 +401,36 @@ impl Context {
         result: Result<(Credential, Result)>,
     ) {
         let mut inner = self.inner.lock();
-        let status = match result {
-            Ok((credential, status)) => {
-                inner.grant = Some(Grant(credential.into_handle()));
-                inner.expires_ns = crate::shim::monotonic_ns().saturating_add(self.lifetime_ns);
-                if self.sep.key_context_failed.load(Relaxed) {
-                    Err(EIO)
-                } else if completion.is_live() {
-                    status
-                } else {
-                    Err(ECANCELED)
-                }
-            }
-            Err(error) => Err(error),
-        };
-        if inner.life.authenticated(status) {
-            if !completion.complete(Ok(keys::Output::Authenticated)) {
-                inner.life.revoke(ECANCELED);
-            }
-        } else {
-            completion.complete(Err(status.err().unwrap_or(EKEYREVOKED)));
-        }
+        let result = result.map(|(credential, status)| (Grant(credential.into_handle()), status));
+        inner.finish_auth(
+            result,
+            self.check_domain(),
+            self.sep.key_context_failed.load(Relaxed),
+            || completion.is_live(),
+            crate::shim::monotonic_ns(),
+            self.lifetime_ns,
+            |out| completion.complete(out),
+        );
         drop(inner);
         self.changed.wake();
         self.schedule();
     }
 
-    pub(crate) fn register(&self, completion: &Arc<Completion>) -> Result {
+    pub(crate) fn register(self: &Arc<Self>, completion: &Arc<Completion>) -> Result {
         let mut inner = self.inner.lock();
-        if !inner.life.claim_allowed() {
-            return Err(EKEYREVOKED);
+        match inner.check_active(
+            self.check_domain(),
+            self.sep.key_context_failed.load(Relaxed),
+            crate::shim::monotonic_ns(),
+        ) {
+            ActiveCheck::Active => {}
+            ActiveCheck::Denied(error) => return Err(error),
+            ActiveCheck::Expired => {
+                drop(inner);
+                self.changed.wake();
+                self.schedule();
+                return Err(EKEYEXPIRED);
+            }
         }
         if inner.deliveries.len() >= MAX_REQUESTS {
             return Err(EBUSY);
@@ -335,15 +449,20 @@ impl Context {
     }
 
     pub(crate) fn acquire(self: &Arc<Self>) -> Result<Lease<'_>> {
-        self.check_domain()?;
-        if self.sep.key_context_failed.load(Relaxed) {
-            return Err(EIO);
-        }
         let mut inner = self.inner.lock();
-        if inner.expires_ns != 0 && crate::shim::monotonic_ns() >= inner.expires_ns {
-            drop(inner);
-            self.revoke(EKEYEXPIRED);
-            return Err(EKEYEXPIRED);
+        match inner.check_active(
+            self.check_domain(),
+            self.sep.key_context_failed.load(Relaxed),
+            crate::shim::monotonic_ns(),
+        ) {
+            ActiveCheck::Active => {}
+            ActiveCheck::Denied(error) => return Err(error),
+            ActiveCheck::Expired => {
+                drop(inner);
+                self.changed.wake();
+                self.schedule();
+                return Err(EKEYEXPIRED);
+            }
         }
         let grant = Grant(inner.grant.as_ref().ok_or(EKEYREVOKED)?.0);
         inner.life.acquire()?;
@@ -353,30 +472,35 @@ impl Context {
         })
     }
 
-    pub(crate) fn claim(&self, completion: &Arc<Completion>) -> Result<keys::Output> {
+    pub(crate) fn claim(self: &Arc<Self>, completion: &Arc<Completion>) -> Result<keys::Output> {
         let mut inner = self.inner.lock();
         // Lock order is context then delivery. Nothing holds either at copyout.
-        if self.check_domain().is_err() {
-            let _ = completion.cancel(ENODEV);
-        }
-        if !inner.life.claim_allowed() {
-            let _ = completion.cancel(EKEYREVOKED);
-        }
-        if self.sep.key_context_failed.load(Relaxed) {
-            let _ = completion.cancel(EIO);
-        }
-        let result = completion.claim();
+        let (result, expired) = inner.claim_delivery(
+            self.check_domain(),
+            self.sep.key_context_failed.load(Relaxed),
+            crate::shim::monotonic_ns(),
+            |veto| {
+                if let Some(reason) = veto {
+                    let _ = completion.cancel(reason);
+                }
+                completion.claim()
+            },
+        );
         inner
             .deliveries
             .retain(|active| !Arc::ptr_eq(active, completion));
+        drop(inner);
+        if expired {
+            self.changed.wake();
+            self.schedule();
+        }
         result
     }
 
     pub(crate) fn mark_revoke(&self, reason: Error) {
-        let mut inner = self.inner.lock();
-        inner.life.revoke(reason);
-        for delivery in &inner.deliveries {
-            let _ = delivery.cancel(reason);
+        {
+            let mut inner = self.inner.lock();
+            inner.mark_revoke(reason);
         }
         self.changed.wake();
     }
@@ -553,7 +677,12 @@ mod tests {
     fn bind_comes_once_and_before_auth() {
         assert!(bind_admitted(Phase::New, false).is_ok());
         assert_eq!(bind_admitted(Phase::New, true), Err(EBUSY));
-        for phase in [Phase::Authenticating, Phase::Authorized, Phase::Revoking, Phase::Dead] {
+        for phase in [
+            Phase::Authenticating,
+            Phase::Authorized,
+            Phase::Revoking,
+            Phase::Dead,
+        ] {
             assert_eq!(bind_admitted(phase, false), Err(EBUSY));
         }
     }
@@ -572,7 +701,10 @@ mod tests {
     fn a_lifetime_is_bounded_and_never_zero() {
         assert!(lifetime_ns(0).is_err());
         assert_eq!(lifetime_ns(1).unwrap(), 1_000_000_000);
-        assert_eq!(lifetime_ns(LIFETIME_MAX_S).unwrap(), u64::from(LIFETIME_MAX_S) * 1_000_000_000);
+        assert_eq!(
+            lifetime_ns(LIFETIME_MAX_S).unwrap(),
+            u64::from(LIFETIME_MAX_S) * 1_000_000_000
+        );
         assert!(lifetime_ns(LIFETIME_MAX_S + 1).is_err());
     }
 
@@ -594,5 +726,272 @@ mod tests {
         let both = Scope::new(record(b"k"), SCOPE_SIGN | SCOPE_DECRYPT).unwrap();
         assert!(both.allows(b"k", SCOPE_SIGN) && both.allows(b"k", SCOPE_DECRYPT));
     }
-}
 
+    fn fake_grant() -> Grant {
+        Grant([0x5a; scrd::SCRD_ACM_HANDLE_LEN])
+    }
+
+    fn authorized_inner(now_ns: u64, lifetime_s: u32) -> Inner {
+        let mut inner = Inner::new();
+        assert_eq!(inner.life.authenticate(), Ok(()));
+        let mut delivered = None;
+        inner.finish_auth(
+            Ok((fake_grant(), Ok(()))),
+            Ok(()),
+            false,
+            || true,
+            now_ns,
+            lifetime_ns(lifetime_s).unwrap(),
+            |out| {
+                delivered = Some(out);
+                true
+            },
+        );
+        assert!(matches!(delivered, Some(Ok(keys::Output::Authenticated))));
+        assert!(inner.life.phase == Phase::Authorized);
+        inner
+    }
+
+    #[test]
+    fn domain_admits_only_live_matching_generation() {
+        assert_eq!(domain_admits(false, false, 3, 3), Ok(()));
+        assert_eq!(domain_admits(true, false, 3, 3), Err(ENODEV));
+        assert_eq!(domain_admits(false, true, 3, 3), Err(ENODEV));
+        assert_eq!(domain_admits(false, false, 3, 4), Err(ENODEV));
+    }
+
+    #[test]
+    fn finish_auth_refuses_dead_domain_failed_latch_and_revoked_context() {
+        // Domain invalidation during auth retains the grant for async cleanup,
+        // revokes with ENODEV, and never transitions to Authorized.
+        let mut inner = Inner::new();
+        assert_eq!(inner.life.authenticate(), Ok(()));
+        let mut live_checked = false;
+        let mut out = None;
+        inner.finish_auth(
+            Ok((fake_grant(), Ok(()))),
+            Err(ENODEV),
+            false,
+            || {
+                live_checked = true;
+                true
+            },
+            1_000,
+            1_000_000_000,
+            |res| {
+                out = Some(res);
+                true
+            },
+        );
+        assert!(!live_checked);
+        assert!(inner.grant.is_some());
+        assert!(inner.life.phase == Phase::Revoking);
+        assert_eq!(inner.life.reason, Some(ENODEV));
+        assert_eq!(inner.expires_ns, 0);
+        assert_eq!(out.unwrap().err(), Some(ENODEV));
+
+        // Latched key_context_failed revokes with EIO.
+        let mut inner = Inner::new();
+        assert_eq!(inner.life.authenticate(), Ok(()));
+        let mut out = None;
+        inner.finish_auth(
+            Ok((fake_grant(), Ok(()))),
+            Ok(()),
+            true,
+            || true,
+            1_000,
+            1_000_000_000,
+            |res| {
+                out = Some(res);
+                true
+            },
+        );
+        assert!(inner.grant.is_some());
+        assert!(inner.life.phase == Phase::Revoking);
+        assert_eq!(inner.life.reason, Some(EIO));
+        assert_eq!(inner.expires_ns, 0);
+        assert_eq!(out.unwrap().err(), Some(EIO));
+
+        // Context revoked mid-auth preserves its original revocation reason
+        // while keeping the grant for disposal.
+        let mut inner = Inner::new();
+        assert_eq!(inner.life.authenticate(), Ok(()));
+        inner.life.revoke(ENODEV);
+        let mut out = None;
+        inner.finish_auth(
+            Ok((fake_grant(), Ok(()))),
+            Ok(()),
+            false,
+            || true,
+            1_000,
+            1_000_000_000,
+            |res| {
+                out = Some(res);
+                true
+            },
+        );
+        assert!(inner.grant.is_some());
+        assert!(inner.life.phase == Phase::Revoking);
+        assert_eq!(inner.life.reason, Some(ENODEV));
+        assert_eq!(inner.expires_ns, 0);
+        assert_eq!(out.unwrap().err(), Some(ENODEV));
+
+        // Completion rejection on publish revokes the context with ECANCELED.
+        let mut inner = Inner::new();
+        assert_eq!(inner.life.authenticate(), Ok(()));
+        inner.finish_auth(
+            Ok((fake_grant(), Ok(()))),
+            Ok(()),
+            false,
+            || true,
+            1_000,
+            1_000_000_000,
+            |_| false,
+        );
+        assert!(inner.grant.is_some());
+        assert!(inner.life.phase == Phase::Revoking);
+        assert_eq!(inner.life.reason, Some(ECANCELED));
+    }
+
+    #[test]
+    fn active_check_enforces_domain_failed_expiry_and_revocation_reason() {
+        let mut fresh = Inner::new();
+        assert_eq!(
+            fresh.check_active(Ok(()), false, 100),
+            ActiveCheck::Denied(EKEYREVOKED)
+        );
+        assert_eq!(fresh.life.authenticate(), Ok(()));
+        assert_eq!(
+            fresh.check_active(Ok(()), false, 100),
+            ActiveCheck::Denied(EKEYREVOKED)
+        );
+
+        let start = 10_000;
+        let expiry = start + lifetime_ns(1).unwrap();
+        let mut inner = authorized_inner(start, 1);
+        assert_eq!(inner.expires_ns, expiry);
+
+        // Active right up to the nanosecond before expiry.
+        assert_eq!(
+            inner.check_active(Ok(()), false, expiry - 1),
+            ActiveCheck::Active
+        );
+        // Domain and latch checks fail closed without mutating lifecycle state.
+        assert_eq!(
+            inner.check_active(Err(ENODEV), false, expiry - 1),
+            ActiveCheck::Denied(ENODEV)
+        );
+        assert_eq!(
+            inner.check_active(Ok(()), true, expiry - 1),
+            ActiveCheck::Denied(EIO)
+        );
+        assert!(inner.life.phase == Phase::Authorized);
+
+        // At the expiry boundary, transitions to Revoking(EKEYEXPIRED).
+        assert_eq!(
+            inner.check_active(Ok(()), false, expiry),
+            ActiveCheck::Expired
+        );
+        assert!(inner.life.phase == Phase::Revoking);
+        assert_eq!(inner.life.reason, Some(EKEYEXPIRED));
+
+        // Subsequent checks keep EKEYEXPIRED rather than falling back to
+        // EKEYREVOKED, both while Revoking and once Dead.
+        assert_eq!(
+            inner.check_active(Ok(()), false, expiry + 1),
+            ActiveCheck::Denied(EKEYEXPIRED)
+        );
+        assert!(inner.life.claim_cleanup());
+        inner.life.disposed(Ok(()));
+        assert!(inner.life.phase == Phase::Dead);
+        assert_eq!(
+            inner.check_active(Ok(()), false, expiry + 2),
+            ActiveCheck::Denied(EKEYEXPIRED)
+        );
+
+        // A context revoked before expiry keeps its original reason even after
+        // its expiry timestamp passes.
+        let mut revoked = authorized_inner(start, 1);
+        revoked.mark_revoke(EIO);
+        assert_eq!(
+            revoked.check_active(Ok(()), false, expiry + 500),
+            ActiveCheck::Denied(EIO)
+        );
+        assert_eq!(revoked.life.reason, Some(EIO));
+    }
+
+    fn claim_state(
+        inner: &mut Inner,
+        res: &mut crate::key_result::State,
+        domain: Result,
+        failed: bool,
+        now_ns: u64,
+    ) -> (Result<keys::Output>, bool) {
+        inner.claim_delivery(domain, failed, now_ns, |veto| {
+            if let Some(reason) = veto {
+                let _ = res.cancel(reason);
+            }
+            res.claim()
+        })
+    }
+
+    #[test]
+    fn claim_delivery_enforces_expiry_reason_domain_and_failed_latch() {
+        let start = 50_000;
+        let expiry = start + lifetime_ns(1).unwrap();
+
+        // Active before expiry delivers the completed result.
+        let mut active = authorized_inner(start, 1);
+        let mut res = crate::key_result::State::Pending;
+        assert!(res.complete(Ok(keys::Output::Authenticated), false));
+        let (out, expired) = claim_state(&mut active, &mut res, Ok(()), false, expiry - 1);
+        assert!(!expired);
+        assert!(matches!(out, Ok(keys::Output::Authenticated)));
+
+        // Claiming at/after expiry revokes with EKEYEXPIRED and blocks output.
+        let mut expiring = authorized_inner(start, 1);
+        let mut res = crate::key_result::State::Pending;
+        assert!(res.complete(Ok(keys::Output::Authenticated), false));
+        let (out, expired) = claim_state(&mut expiring, &mut res, Ok(()), false, expiry);
+        assert!(expired);
+        assert_eq!(out.err(), Some(EKEYEXPIRED));
+        assert!(expiring.life.phase == Phase::Revoking);
+        assert_eq!(expiring.life.reason, Some(EKEYEXPIRED));
+
+        // Already-revoked context preserves its reason on claim veto.
+        for reason in [EKEYEXPIRED, ECANCELED, EIO, ENODEV, EKEYREVOKED] {
+            let mut revoked = authorized_inner(start, 1);
+            revoked.mark_revoke(reason);
+            let mut res = crate::key_result::State::Pending;
+            assert!(res.complete(Ok(keys::Output::Authenticated), false));
+            let (out, expired) = claim_state(&mut revoked, &mut res, Ok(()), false, start + 1);
+            assert!(!expired);
+            assert_eq!(out.err(), Some(reason));
+        }
+
+        // An existing terminal error on the completion is never overwritten.
+        let mut revoked = authorized_inner(start, 1);
+        revoked.mark_revoke(EKEYREVOKED);
+        let mut res = crate::key_result::State::Pending;
+        assert!(res.complete(Err(EACCES), false));
+        let (out, expired) = claim_state(&mut revoked, &mut res, Ok(()), false, start + 1);
+        assert!(!expired);
+        assert_eq!(out.err(), Some(EACCES));
+
+        // Domain loss and failed latch veto delivery without marking expired.
+        let mut live = authorized_inner(start, 1);
+        let mut res = crate::key_result::State::Pending;
+        assert!(res.complete(Ok(keys::Output::Authenticated), false));
+        let (out, expired) = claim_state(&mut live, &mut res, Err(ENODEV), false, start + 1);
+        assert!(!expired);
+        assert_eq!(out.err(), Some(ENODEV));
+        assert!(live.life.phase == Phase::Authorized);
+
+        let mut res = crate::key_result::State::Pending;
+        assert!(res.complete(Ok(keys::Output::Authenticated), false));
+        let (out, expired) = claim_state(&mut live, &mut res, Ok(()), true, start + 1);
+        assert!(!expired);
+        assert_eq!(out.err(), Some(EIO));
+        assert!(live.life.phase == Phase::Authorized);
+    }
+}
