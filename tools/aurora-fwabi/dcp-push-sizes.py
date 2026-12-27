@@ -346,7 +346,11 @@ def main():
     assert facts.get('kind') == 'dcp', f'{a.facts}: not a DCP facts file'
     assert a.interface in facts['interfaces'], f'{a.interface}: no such interface in {a.facts}'
     fw = {t: (i, o) for t, i, o in facts['interfaces'][a.interface]['methods']}
-    src = (DCP / (a.table_source or a.source)).read_text()
+    source = DCP / (a.table_source or a.source)
+    src = source.read_text()
+    shared = 'iomfb-methods-27_2.inc'
+    if f'#include "{shared}"' in src:
+        src = src.replace(f'#include "{shared}"', source.with_name(shared).read_text())
     body = {}
     for t in {a.table, a.tag_table or a.table}:
         m = re.search(rf'{t}\[\w+\]\s*=\s*\{{(.*?)\n\}};', src, re.S)

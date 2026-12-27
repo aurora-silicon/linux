@@ -214,6 +214,15 @@ int main(void)
 '''
 
 
+def _v27_tables(root):
+    apple = root / 'drivers/gpu/drm/apple'
+    source = (apple / 'iomfb_v27.c').read_text()
+    start = source.index('static const struct dcp_method_entry dcp_methods_27_0')
+    end = source.index("/* The template's calls resolve through", start)
+    shared = 'iomfb-methods-27_2.inc'
+    return source[start:end].replace(f'#include "{shared}"', (apple / shared).read_text())
+
+
 def _v27_prelude(root):
     """Host stand-ins for OF and legacy board checks, then the live selector."""
     display_h = (root / 'include/linux/soc/apple/display.h').read_text()
@@ -257,9 +266,7 @@ def _v27_prelude(root):
     iomfb_h = (root / 'drivers/gpu/drm/apple/iomfb.h').read_text()
     methods_decl = iomfb_h[iomfb_h.index('enum dcpep_method {'):
                            iomfb_h.index('#define IOMFB_MAX_CB')]
-    v27_c = (root / 'drivers/gpu/drm/apple/iomfb_v27.c').read_text()
-    v27_tables = v27_c[v27_c.index('static const struct dcp_method_entry dcp_methods_27_0'):
-                       v27_c.index('/* The template\'s calls resolve through')]
+    v27_tables = _v27_tables(root)
     apple = root / 'drivers/gpu/drm/apple'
     dcp_c = (apple / 'dcp.c').read_text()
     version_defs = '\n'.join(line for line in dcp_c.splitlines()
@@ -271,11 +278,22 @@ def _v27_prelude(root):
         'static int dcp_read_fw_version(',
         'static enum dcp_v27_variant dcp_v27_variant(',
         'static enum dcp_firmware_version dcp_v27_method_table(',
+        'static bool dcp_uses_v27(',
         'enum dcp_v27_admission dcp_v27_admission(',
         'static bool dcp_firmware_27(',
-        'static bool dcp_ext272_admitted(',
+        'static bool dcp_v27_external_handoff(',
         'static enum dcp_firmware_version dcp_check_firmware_version(',
     ))
+    # Load the actual match-data hooks, including the resources required by
+    # each pipe. The OF fixtures change the compatible between assertions.
+    matches = block(dcp_c, 'static const struct of_device_id of_match[]')
+    hooks = []
+    for compat, data in re.findall(r'\.compatible = "([^"]+)",\s*\.data = &(\w+)', matches):
+        profile = block(dcp_c, f'static const struct apple_dcp_hw_data {data} =')
+        hook = re.search(r'\.v27_handoff = (\w+)', profile)
+        if hook:
+            hooks.append(f'    if (of_device_is_compatible(dev->of_node, "{compat}"))'
+                         f' hw.v27_handoff = {hook[1]};')
     return r'''
 #include <assert.h>
 #include <errno.h>
@@ -287,7 +305,9 @@ def _v27_prelude(root):
 typedef uint32_t u32;
 ''' + version_defs + '\n' + version_enum + '\n' + admission_enum + r'''
 struct dcp_v14_board;
+struct device_node;
 struct apple_dcp_hw_data {
+    bool (*v27_handoff)(const struct device_node *np);
     enum dcp_firmware_version firmware_compat;
     int v27_variant; /* enum dcp_v27_variant, declared later with iomfb.h */
 };
@@ -392,10 +412,7 @@ static void *devm_kmemdup(struct device *dev, const void *src, size_t len, unsig
     (void)dev; (void)src; (void)len; (void)gfp;
     return NULL;
 }
-static const struct apple_dcp_hw_data *of_device_get_match_data(struct device *dev)
-{
-    return dev->hw;
-}
+static const struct apple_dcp_hw_data *of_device_get_match_data(struct device *dev);
 /* No internal board profile is present in these fixtures; handoff flags are per-node. */
 static bool of_property_present(const struct device_node *np, const char *name)
 {
@@ -441,7 +458,15 @@ static bool dcp_t6030_ext_native(const struct device_node *np)
 }
 static bool ext26;
 static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
-''' + helper + '\n' + methods_decl + '\n' + v27_tables + '\n' + selector + '\n'
+''' + helper + '\n' + methods_decl + '\n' + v27_tables + '\n' + selector + r'''
+static const struct apple_dcp_hw_data *of_device_get_match_data(struct device *dev)
+{
+    static struct apple_dcp_hw_data hw;
+    hw = *dev->hw;
+''' + '\n'.join(hooks) + r'''
+    return &hw;
+}
+'''
 
 
 def v27_panel_handoff(root):
@@ -449,6 +474,8 @@ def v27_panel_handoff(root):
     profiles = ('t6030', 't8122', 't6031', 't6041')
     match = '\n'.join(block(source, f'static const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
                       + ';' for soc in profiles)
+    # The ABI handoff is exercised in _v27_prelude, outside this DT profile test.
+    match = re.sub(r'\.v27_handoff = \w+,', '', match)
     profile = block(source, 'static void dcp_apply_dt_profile(')
     internal = (root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
     layouts = block(internal, 'struct dcp_s2r_layout {') + ';\n' + ''.join(
@@ -1012,9 +1039,7 @@ def v27_tag_translation(root):
     iomfb_h = (root / 'drivers/gpu/drm/apple/iomfb.h').read_text()
     methods_decl = iomfb_h[iomfb_h.index('enum dcpep_method {'):
                            iomfb_h.index('#define IOMFB_MAX_CB')]
-    v27_c = (root / 'drivers/gpu/drm/apple/iomfb_v27.c').read_text()
-    v27_tables = v27_c[v27_c.index('static const struct dcp_method_entry dcp_methods_27_0'):
-                       v27_c.index('/* The template\'s calls resolve through')]
+    v27_tables = _v27_tables(root)
     dcp_c = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     transport = block(dcp_c, 'static bool dcp_v27_sleep_transport_supported(')
     return r'''
@@ -1086,6 +1111,10 @@ int main(void)
     unsigned int missing_count;
 
     assert(m27_0 && m27_2 && m27_3 && j714s);
+    /* The long A407 serializer is never selected by either 27.2 table. */
+    assert(!iomfb_v27_methods_j714s(&dev, m27_2));
+    assert(!iomfb_v27_methods_j714s(&dev,
+           iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P)));
     assert(!iomfb_v27_methods_renumbered(NULL));
     assert(!iomfb_v27_methods_renumbered(m27_0));
     assert(!iomfb_v27_methods_renumbered(j714s));

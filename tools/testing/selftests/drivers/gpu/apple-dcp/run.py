@@ -226,7 +226,7 @@ def main():
     sources = {}
     for area in ('drivers/gpu/drm/apple', 'drivers/phy/apple', 'drivers/usb/dwc3', 'drivers/usb/typec/tipd'):
         for path in sorted((root / area).rglob('*')):
-            if path.is_file() and path.suffix in ('.c', '.h'):
+            if path.is_file() and path.suffix in ('.c', '.h', '.inc'):
                 sources[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
     (output / 'results.json').write_text(json.dumps({'source': str(root), 'sources': sources, 'results': results}, indent=2) + '\n')
     print('# Artifacts: ' + str(output), flush=True)
