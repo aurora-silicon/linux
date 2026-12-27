@@ -2101,8 +2101,11 @@ impl Runtime {
     /// memory (`RootV27_2::log_render_recovery`, the render queue's `log_recovery`).
     fn log_render_recovery(&self, state: &State) {
         for flight in state.rendering.iter() {
-            state.root.log_render_recovery(&self.dev, [flight.stamps[TILER].raw(),
-                                                       flight.stamps[FRAGMENT].raw()]);
+            let fragment = match flight.fragment {
+                FragmentFlight::Published(_) => Some(flight.stamps[FRAGMENT].raw()),
+                FragmentFlight::Pending(_) => None,
+            };
+            state.root.log_render_recovery(&self.dev, flight.stamps[TILER].raw(), fragment);
             if let Some(queue) = flight.packet.render_queue.as_ref() {
                 queue.log_recovery(&self.dev, &flight.scene);
             }
