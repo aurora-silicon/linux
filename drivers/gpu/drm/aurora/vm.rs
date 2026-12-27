@@ -939,8 +939,10 @@ pub(crate) const MAX_FOOTPRINT_OBJECTS: usize = 16;
 pub(crate) struct ObjectSpans {
     pub(crate) spans: [ObjSpan; MAX_FOOTPRINT_OBJECTS],
     pub(crate) count: usize,
+    pub(crate) alias_epoch: u64,
     pub(crate) any: bool,
     pub(crate) overflow: bool,
+    pub(crate) unresolved_fast: bool,
 }
 
 impl ObjectSpans {
@@ -948,8 +950,52 @@ impl ObjectSpans {
         Self {
             spans: [ObjSpan { object: 0, start: 0, end: 0 }; MAX_FOOTPRINT_OBJECTS],
             count: 0,
+            alias_epoch: 0,
             any: false,
             overflow: false,
+            unresolved_fast: false,
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) const fn unaliased(alias_epoch: u64) -> Self {
+        Self {
+            spans: [ObjSpan { object: 0, start: 0, end: 0 }; MAX_FOOTPRINT_OBJECTS],
+            count: 0,
+            alias_epoch,
+            any: false,
+            overflow: false,
+            unresolved_fast: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset_empty(&mut self) {
+        self.count = 0;
+        self.alias_epoch = 0;
+        self.any = false;
+        self.overflow = false;
+        self.unresolved_fast = false;
+    }
+
+    #[inline]
+    pub(crate) fn reset_unaliased(&mut self, alias_epoch: u64) {
+        self.count = 0;
+        self.alias_epoch = alias_epoch;
+        self.any = false;
+        self.overflow = false;
+        self.unresolved_fast = true;
+    }
+
+    #[inline]
+    pub(crate) fn copy_into(&self, dst: &mut Self) {
+        dst.count = self.count;
+        dst.alias_epoch = self.alias_epoch;
+        dst.any = self.any;
+        dst.overflow = self.overflow;
+        dst.unresolved_fast = self.unresolved_fast;
+        if self.any && !self.overflow && self.count != 0 {
+            dst.spans[..self.count].copy_from_slice(&self.spans[..self.count]);
         }
     }
 
@@ -971,10 +1017,29 @@ pub(crate) struct VmMapping {
     pub(crate) prot: u32,
     pub(crate) single_page: bool,
     pub(crate) evicted: bool,
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) kunit_bo_key: u16,
     pub(crate) _bo: Option<ARef<AuroraBo>>,
 }
 
+const _: () = assert!(core::mem::size_of::<VmMapping>() == 32);
+
 impl VmMapping {
+    #[inline]
+    fn bo_key(&self) -> usize {
+        if let Some(bo) = self._bo.as_ref() {
+            return bo.as_raw() as usize;
+        }
+        #[cfg(CONFIG_KUNIT = "y")]
+        {
+            return usize::from(self.kunit_bo_key);
+        }
+        #[cfg(not(CONFIG_KUNIT = "y"))]
+        {
+            0
+        }
+    }
+
     fn tail_from(&self, start: u64, end: u64, at: u64) -> Self {
         Self {
             size: end - at,
@@ -986,12 +1051,15 @@ impl VmMapping {
             prot: self.prot,
             single_page: self.single_page,
             evicted: self.evicted,
+            #[cfg(CONFIG_KUNIT = "y")]
+            kunit_bo_key: self.kunit_bo_key,
             _bo: self._bo.clone(),
         }
     }
 }
 
 type MapNode = RBTreeNodeReservation<u64, VmMapping>;
+type BoCountNode = RBTreeNodeReservation<usize, u32>;
 
 const SPARE_MAP_NODES: usize = 16;
 
@@ -1013,9 +1081,61 @@ fn reserve_map_nodes(nodes: &mut KVec<MapNode>, target: usize) -> Result {
     Ok(())
 }
 
+fn reserve_bo_count_nodes(nodes: &mut KVec<BoCountNode>, target: usize) -> Result {
+    if nodes.len() >= target {
+        return Ok(());
+    }
+    nodes.reserve(target - nodes.len(), GFP_KERNEL_ACCOUNT)?;
+    while nodes.len() < target {
+        if shim::cond_resched_or_fatal() {
+            return Err(EINTR);
+        }
+        let node = BoCountNode::new(GFP_KERNEL_ACCOUNT)?;
+        if let Err(PushError(node)) = nodes.push_within_capacity(node) {
+            drop(node);
+            return Err(ENOMEM);
+        }
+    }
+    Ok(())
+}
+
+fn note_mapping_removed(
+    bo_counts: &mut RBTree<usize, u32>,
+    bo_spare: &mut KVec<BoCountNode>,
+    aliased_bos: &mut u32,
+    single_page_maps: &mut u32,
+    bo_key: usize,
+    single_page: bool,
+) {
+    if single_page {
+        *single_page_maps = single_page_maps.saturating_sub(1);
+    }
+    if bo_key != 0 {
+        if let Some(mut cur) = bo_counts.cursor_lower_bound_mut(&bo_key) {
+            if *cur.current().0 == bo_key {
+                let next_cnt = cur.current().1.saturating_sub(1);
+                if next_cnt == 1 {
+                    *aliased_bos = aliased_bos.saturating_sub(1);
+                }
+                if next_cnt == 0 {
+                    let (_, node) = cur.remove_current();
+                    let _ = bo_spare.push_within_capacity(node.into_reservation());
+                } else {
+                    *cur.current_mut().1 = next_cnt;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct Mappings {
     tree: RBTree<u64, VmMapping>,
     spare: KVec<MapNode>,
+    bo_counts: RBTree<usize, u32>,
+    bo_spare: KVec<BoCountNode>,
+    aliased_bos: u32,
+    single_page_maps: u32,
+    fallback_alias: bool,
 }
 
 impl Mappings {
@@ -1095,6 +1215,11 @@ impl Mappings {
         Self {
             tree: RBTree::new(),
             spare: KVec::new(),
+            bo_counts: RBTree::new(),
+            bo_spare: KVec::new(),
+            aliased_bos: 0,
+            single_page_maps: 0,
+            fallback_alias: false,
         }
     }
 
@@ -1102,6 +1227,11 @@ impl Mappings {
         Ok(Self {
             tree: RBTree::new(),
             spare: KVec::with_capacity(cap, gfp)?,
+            bo_counts: RBTree::new(),
+            bo_spare: KVec::with_capacity(cap, gfp)?,
+            aliased_bos: 0,
+            single_page_maps: 0,
+            fallback_alias: false,
         })
     }
 
@@ -1110,27 +1240,122 @@ impl Mappings {
         self.spare.len()
     }
 
+    #[inline]
+    pub(crate) fn bo_spare_len(&self) -> usize {
+        self.bo_spare.len()
+    }
+
+    #[inline]
+    pub(crate) fn has_aliases(&self) -> bool {
+        self.fallback_alias || self.aliased_bos != 0 || self.single_page_maps != 0
+    }
+
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn reserve(&mut self, inserts: usize, gfp: kernel::alloc::Flags) -> Result {
-        if self.spare.len() >= inserts {
-            return Ok(());
+        if self.spare.len() < inserts {
+            self.spare.reserve(inserts.max(SPARE_MAP_NODES) - self.spare.len(), gfp)?;
+            while self.spare.len() < inserts {
+                let node = MapNode::new(gfp)?;
+                if let Err(PushError(node)) = self.spare.push_within_capacity(node) {
+                    drop(node);
+                    return Err(ENOMEM);
+                }
+            }
         }
-        self.spare.reserve(inserts.max(SPARE_MAP_NODES) - self.spare.len(), gfp)?;
-        while self.spare.len() < inserts {
-            let node = MapNode::new(gfp)?;
-            if let Err(PushError(node)) = self.spare.push_within_capacity(node) {
-                drop(node);
-                return Err(ENOMEM);
+        if self.bo_spare.len() < inserts {
+            self.bo_spare.reserve(inserts.max(SPARE_MAP_NODES) - self.bo_spare.len(), gfp)?;
+            while self.bo_spare.len() < inserts {
+                let node = BoCountNode::new(gfp)?;
+                if let Err(PushError(node)) = self.bo_spare.push_within_capacity(node) {
+                    drop(node);
+                    return Err(ENOMEM);
+                }
             }
         }
         Ok(())
     }
 
-    pub(crate) fn trim(&mut self) {
-        self.spare.truncate(SPARE_MAP_NODES);
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn reserve_map_only(&mut self, inserts: usize, gfp: kernel::alloc::Flags) -> Result {
+        if self.spare.len() < inserts {
+            self.spare.reserve(inserts.max(SPARE_MAP_NODES) - self.spare.len(), gfp)?;
+            while self.spare.len() < inserts {
+                let node = MapNode::new(gfp)?;
+                if let Err(PushError(node)) = self.spare.push_within_capacity(node) {
+                    drop(node);
+                    return Err(ENOMEM);
+                }
+            }
+        }
+        Ok(())
     }
 
-    pub(crate) fn absorb_spare(&mut self, extra: &mut KVec<MapNode>) {
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn kunit_simulate_map_only_refill_passes(n_maps: usize) -> Result<usize> {
+        let mut maps = Self::with_spare_capacity(SPARE_MAP_NODES, GFP_KERNEL)?;
+        let mut total_passes = 0usize;
+        for i in 0..n_maps {
+            let mut prep_nodes: KVec<MapNode> = KVec::new();
+            let mut prep_bo_nodes: KVec<BoCountNode> = KVec::new();
+            let mut attempt = 0u32;
+            loop {
+                total_passes += 1;
+                let inserts = 2usize;
+                let map_ops = 1usize;
+                let shared_nodes = if attempt == 0 { maps.spare_len() } else { 0 };
+                let shared_bo_nodes = if attempt == 0 { maps.bo_spare_len() } else { 0 };
+                let need_nodes = inserts.saturating_sub(shared_nodes);
+                let need_bo_nodes = map_ops.saturating_sub(shared_bo_nodes);
+                if prep_nodes.len() < need_nodes || prep_bo_nodes.len() < need_bo_nodes {
+                    let refill_spares = need_nodes > 0 || need_bo_nodes > 0;
+                    let target_map = if refill_spares {
+                        inserts.saturating_add(SPARE_MAP_NODES)
+                    } else {
+                        inserts
+                    };
+                    let target_bo = if refill_spares {
+                        map_ops.saturating_add(SPARE_MAP_NODES)
+                    } else {
+                        map_ops
+                    };
+                    reserve_map_nodes(&mut prep_nodes, target_map)?;
+                    reserve_bo_count_nodes(&mut prep_bo_nodes, target_bo)?;
+                    attempt += 1;
+                    continue;
+                }
+                maps.insert_from(
+                    (i as u64 + 1) * 0x4000,
+                    VmMapping {
+                        size: 0x4000,
+                        bo_offset: 0,
+                        prot: 0,
+                        single_page: false,
+                        evicted: false,
+                        kunit_bo_key: (i as u16) + 1,
+                        _bo: None,
+                    },
+                    &mut prep_nodes,
+                    &mut prep_bo_nodes,
+                );
+                maps.absorb_spare(&mut prep_nodes, &mut prep_bo_nodes);
+                maps.trim();
+                break;
+            }
+        }
+        assert!(!maps.has_aliases());
+        Ok(total_passes)
+    }
+
+    pub(crate) fn trim(&mut self) {
+        self.spare.truncate(SPARE_MAP_NODES);
+        self.bo_spare.truncate(SPARE_MAP_NODES);
+    }
+
+    pub(crate) fn absorb_spare(
+        &mut self,
+        extra: &mut KVec<MapNode>,
+        bo_extra: &mut KVec<BoCountNode>,
+    ) {
         while self.spare.len() < SPARE_MAP_NODES {
             let Some(node) = extra.pop() else {
                 break;
@@ -1140,6 +1365,46 @@ impl Mappings {
                 break;
             }
         }
+        while self.bo_spare.len() < SPARE_MAP_NODES {
+            let Some(node) = bo_extra.pop() else {
+                break;
+            };
+            if let Err(PushError(node)) = self.bo_spare.push_within_capacity(node) {
+                let _ = bo_extra.push_within_capacity(node);
+                break;
+            }
+        }
+    }
+
+    fn note_mapping_added(
+        &mut self,
+        bo_key: usize,
+        single_page: bool,
+        bo_extra: &mut KVec<BoCountNode>,
+    ) -> bool {
+        let mut alias_created = false;
+        if single_page {
+            self.single_page_maps = self.single_page_maps.saturating_add(1);
+            alias_created = true;
+        }
+        if bo_key != 0 {
+            if let Some(cnt) = self.bo_counts.get_mut(&bo_key) {
+                *cnt = cnt.saturating_add(1);
+                if *cnt == 2 {
+                    self.aliased_bos = self.aliased_bos.saturating_add(1);
+                    alias_created = true;
+                }
+            } else if let Some(node) = bo_extra.pop().or_else(|| self.bo_spare.pop()) {
+                self.bo_counts.insert(node.into_node(bo_key, 1));
+            } else {
+                kernel::pr_warn_once!(
+                    "drm_aurora: no reserved BO count node, falling back to full alias scans\n"
+                );
+                self.fallback_alias = true;
+                alias_created = true;
+            }
+        }
+        alias_created
     }
 
     fn last_at_or_before(&self, va: u64) -> Option<u64> {
@@ -1216,21 +1481,33 @@ impl Mappings {
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn insert(&mut self, va: u64, m: VmMapping) {
+    pub(crate) fn insert(&mut self, va: u64, m: VmMapping) -> bool {
         let mut empty = KVec::new();
-        self.insert_from(va, m, &mut empty);
+        let mut bo_empty = KVec::new();
+        self.insert_from(va, m, &mut empty, &mut bo_empty)
     }
 
-    pub(crate) fn insert_from(&mut self, va: u64, m: VmMapping, extra: &mut KVec<MapNode>) {
+    pub(crate) fn insert_from(
+        &mut self,
+        va: u64,
+        m: VmMapping,
+        extra: &mut KVec<MapNode>,
+        bo_extra: &mut KVec<BoCountNode>,
+    ) -> bool {
+        let bo_key = m.bo_key();
+        let single_page = m.single_page;
         match extra.pop().or_else(|| self.spare.pop()) {
             Some(node) => {
                 self.tree.insert(node.into_node(va, m));
+                self.note_mapping_added(bo_key, single_page, bo_extra)
             }
             None => {
                 kernel::pr_warn_once!(
                     "drm_aurora: no reserved mapping node, leaking a BO reference\n"
                 );
                 core::mem::forget(m);
+                self.fallback_alias = true;
+                true
             }
         }
     }
@@ -1238,7 +1515,8 @@ impl Mappings {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn clear(&mut self, va: u64, size: u64, dead: &mut KVVec<ARef<AuroraBo>>) -> bool {
         let mut empty = KVec::new();
-        self.clear_with(va, size, dead, &mut empty)
+        let mut bo_empty = KVec::new();
+        self.clear_with(va, size, dead, &mut empty, &mut bo_empty).0
     }
 
     pub(crate) fn clear_with(
@@ -1247,7 +1525,8 @@ impl Mappings {
         size: u64,
         dead: &mut KVVec<ARef<AuroraBo>>,
         extra: &mut KVec<MapNode>,
-    ) -> bool {
+        bo_extra: &mut KVec<BoCountNode>,
+    ) -> (bool, bool) {
         let end = va.saturating_add(size);
         let mut hit = false;
         if let Some(start) = self.start_before(va) {
@@ -1263,8 +1542,8 @@ impl Mappings {
                 }
             }
             if let Some(right) = split {
-                self.insert_from(end, right, extra);
-                return true;
+                let alias_created = self.insert_from(end, right, extra, bo_extra);
+                return (true, alias_created);
             }
         }
         let mut cur = self.tree.cursor_lower_bound_mut(&va);
@@ -1281,8 +1560,18 @@ impl Mappings {
                 self.tree.insert(node.into_reservation().into_node(end, tail));
                 break;
             }
+            let bo_key = c.current().1.bo_key();
+            let single_page = c.current().1.single_page;
             let bo = c.current_mut().1._bo.take();
             let (next, node) = c.remove_current();
+            note_mapping_removed(
+                &mut self.bo_counts,
+                &mut self.bo_spare,
+                &mut self.aliased_bos,
+                &mut self.single_page_maps,
+                bo_key,
+                single_page,
+            );
             if let Some(bo) = bo {
                 if let Err(PushError(bo)) = dead.push_within_capacity(bo) {
                     kernel::pr_warn_once!("drm_aurora: unbind list full, leaking a BO reference\n");
@@ -1292,7 +1581,7 @@ impl Mappings {
             let _ = self.spare.push_within_capacity(node.into_reservation());
             cur = next;
         }
-        hit
+        (hit, false)
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -1305,8 +1594,11 @@ impl Mappings {
         self.tree.is_empty()
     }
 
-    pub(crate) fn take_all(&mut self) -> RBTree<u64, VmMapping> {
-        core::mem::take(&mut self.tree)
+    pub(crate) fn take_all(&mut self) -> (RBTree<u64, VmMapping>, RBTree<usize, u32>) {
+        self.aliased_bos = 0;
+        self.single_page_maps = 0;
+        self.fallback_alias = false;
+        (core::mem::take(&mut self.tree), core::mem::take(&mut self.bo_counts))
     }
 }
 
@@ -2328,6 +2620,13 @@ pub(crate) struct Vm {
     /// Monotonic counter bumped whenever user mappings or their backing residency change, so
     /// a `lookup_ts_vmap_at_va` cache miss never inserts a stale VA entry after dropping `inner`.
     ts_vmaps_gen: AtomicU64,
+    /// True while any BO has >= 2 live mappings in this VM, any `single_page` mapping exists, or
+    /// the alias tracker fell back fail-closed. When false, VA overlap is identical to BO overlap
+    /// and `fill_attachment_objects()` skips `Vm::inner` and RBTree walks.
+    alias_active: AtomicBool,
+    /// Monotonically bumped whenever a new BO alias or `single_page` mapping is created (or when
+    /// mappings are evicted), so live renders spanning an alias transition fail closed.
+    alias_epoch: AtomicU64,
     classic_render_mapped_pair: AtomicU32,
     has_classic_render_ts: AtomicBool,
     #[pin]
@@ -2474,6 +2773,8 @@ impl Vm {
                 sksm_wn <- new_spinlock!(WnTable::new()),
                 ts_vmaps <- new_mutex!(ts_vmaps),
                 ts_vmaps_gen: AtomicU64::new(0),
+                alias_active: AtomicBool::new(false),
+                alias_epoch: AtomicU64::new(0),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 has_classic_render_ts: AtomicBool::new(false),
                 target_window <- new_mutex!(VaArena::new(
@@ -3304,9 +3605,11 @@ impl Vm {
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
         let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
         let mut evicted_ts: [Option<Arc<TsVmap>>; MAX_TS_VMAPS] = [const { None }; MAX_TS_VMAPS];
-        let (evicted, asid) = {
+        let (evicted, evicted_bo_counts, asid) = {
             let mut g = self.inner.lock();
-            let old = g.mappings.take_all();
+            let (old, old_bo_counts) = g.mappings.take_all();
+            self.alias_epoch.fetch_add(1, Ordering::AcqRel);
+            self.alias_active.store(false, Ordering::Release);
             {
                 let mut cache = self.ts_vmaps.lock();
                 self.ts_vmaps_gen.fetch_add(1, Ordering::AcqRel);
@@ -3334,9 +3637,10 @@ impl Vm {
             if !old.is_empty() {
                 let _ = g.pt.take_need_full_tlbi();
             }
-            (old, asid)
+            (old, old_bo_counts, asid)
         };
         drop(evicted_ts);
+        drop(evicted_bo_counts);
         if !evicted.is_empty() {
             self.tlbi_bound(asid);
             drop(evicted);
@@ -3530,13 +3834,16 @@ impl Vm {
             dropped.reserve(ops.len().saturating_add(map_ops), GFP_KERNEL)?;
         }
         let mut prep_nodes: KVec<MapNode> = KVec::new();
+        let mut prep_bo_nodes: KVec<BoCountNode> = KVec::new();
         let mut pt_prealloc = PtPrealloc::new(self.raw_dev, true, true);
         let mut evicted_ts: [Option<Arc<TsVmap>>; MAX_TS_VMAPS] = [const { None }; MAX_TS_VMAPS];
         let mut attempt = 0u32;
 
         let (res, mut freed_l3, deferred_tlbi) = loop {
             let mut need_dropped = 0usize;
+            let mut need_inserts = 0usize;
             let mut need_nodes = 0usize;
+            let mut need_bo_nodes = 0usize;
             let mut need_pt = PtAllocNeed::default();
             let mut need_alloc = false;
 
@@ -3610,6 +3917,7 @@ impl Vm {
                         /* Prepared tables can also be reclaimed on UNMAP or error rollback. */
                         need_pt.freed_pt = need_pt.freed_pt.saturating_add(need_pt.pages);
                         let inserts = ops.len().saturating_add(map_ops);
+                        need_inserts = inserts;
                         let later = if batch { inserts } else { 0 };
                         need_dropped = removable.saturating_add(later);
 
@@ -3620,12 +3928,18 @@ impl Vm {
                         } else {
                             0
                         };
+                        let shared_bo_nodes = if attempt == 0 {
+                            g.mappings.bo_spare_len()
+                        } else {
+                            0
+                        };
                         let shared_pages = if attempt == 0 {
                             g.pt.spare_pages()
                         } else {
                             0
                         };
                         need_nodes = inserts.saturating_sub(shared_nodes);
+                        need_bo_nodes = map_ops.saturating_sub(shared_bo_nodes);
                         let need_pre_pages = need_pt.pages.saturating_sub(shared_pages);
 
                         let have_freed_cap = g
@@ -3634,6 +3948,7 @@ impl Vm {
                             .max(pt_prealloc.freed_pt_capacity());
                         if dropped.capacity() < need_dropped
                             || prep_nodes.len() < need_nodes
+                            || prep_bo_nodes.len() < need_bo_nodes
                             || pt_prealloc.pages_len() < need_pre_pages
                             || pt_prealloc.l2_indices_len() < need_pt.l2_indices
                             || have_freed_cap < need_pt.freed_pt
@@ -3653,11 +3968,12 @@ impl Vm {
                                 scratch_pte,
                                 &mut dropped,
                                 &mut prep_nodes,
+                                &mut prep_bo_nodes,
                                 &mut pt_prealloc,
                                 &stage,
                             );
                             g.pt.trace_clean = false;
-                            g.mappings.absorb_spare(&mut prep_nodes);
+                            g.mappings.absorb_spare(&mut prep_nodes, &mut prep_bo_nodes);
                             g.mappings.trim();
                             if res.is_ok() {
                                 self.evict_ts_vmaps_locked(ops, &dropped, &mut evicted_ts);
@@ -3680,10 +3996,16 @@ impl Vm {
                                 && freed.is_empty();
                             if defer_tlbi {
                                 shim::dsb_sy();
+                                if !g.mappings.has_aliases() {
+                                    self.alias_active.store(false, Ordering::Release);
+                                }
                                 g.pt.absorb_prealloc_spare(&mut pt_prealloc);
                                 Some((res, freed, Some((asid, need_full))))
                             } else {
                                 tlbi_bind_batch(&self.uat, asid, ops, total_pages, need_full);
+                                if !g.mappings.has_aliases() {
+                                    self.alias_active.store(false, Ordering::Release);
+                                }
                                 stage(7, u64::from(asid), None);
                                 let excess = g.pt.keep_spare(freed);
                                 g.pt.absorb_prealloc_spare(&mut pt_prealloc);
@@ -3706,7 +4028,19 @@ impl Vm {
             if dropped.capacity() < need_dropped {
                 dropped.reserve(need_dropped - dropped.len(), GFP_KERNEL)?;
             }
-            reserve_map_nodes(&mut prep_nodes, need_nodes)?;
+            let refill_spares = need_nodes > 0 || need_bo_nodes > 0;
+            let target_map_nodes = if refill_spares {
+                need_inserts.saturating_add(SPARE_MAP_NODES)
+            } else {
+                need_inserts
+            };
+            let target_bo_nodes = if refill_spares {
+                map_ops.saturating_add(SPARE_MAP_NODES)
+            } else {
+                map_ops
+            };
+            reserve_map_nodes(&mut prep_nodes, target_map_nodes)?;
+            reserve_bo_count_nodes(&mut prep_bo_nodes, target_bo_nodes)?;
             pt_prealloc.reserve(need_pt)?;
             attempt = attempt.saturating_add(1);
         };
@@ -3717,6 +4051,7 @@ impl Vm {
         }
         self.free_reclaimed_l3(&mut freed_l3);
         drop(pt_prealloc);
+        drop(prep_bo_nodes);
         drop(prep_nodes);
         drop(evicted_ts);
         drop(dropped);
@@ -3791,6 +4126,7 @@ impl Vm {
         breaks: &mut BindBreaks,
         dropped: &mut KVVec<ARef<AuroraBo>>,
         prep_nodes: &mut KVec<MapNode>,
+        prep_bo_nodes: &mut KVec<BoCountNode>,
     ) {
         if let Some(bc) = *batch_cached {
             if self.downgrade_cached_ops(g, ops, asid, Some(bc)) {
@@ -3860,7 +4196,9 @@ impl Vm {
                 }
                 _ => None,
             };
-            g.mappings.clear_with(op.va, op.size, dropped, prep_nodes);
+            let (_, split_alias) =
+                g.mappings.clear_with(op.va, op.size, dropped, prep_nodes, prep_bo_nodes);
+            let mut alias_created = split_alias;
             if let Some((prot, single_page)) = mapped_bo {
                 if prot & cached_bit != 0 {
                     let op_end = op.va.saturating_add(op.size);
@@ -3869,7 +4207,7 @@ impl Vm {
                         None => (op.va, op_end),
                     });
                 }
-                g.mappings.insert_from(
+                alias_created |= g.mappings.insert_from(
                     op.va,
                     VmMapping {
                         size: op.size,
@@ -3877,10 +4215,17 @@ impl Vm {
                         prot,
                         single_page,
                         evicted: false,
+                        #[cfg(CONFIG_KUNIT = "y")]
+                        kunit_bo_key: 0,
                         _bo: bo_opt.clone(),
                     },
                     prep_nodes,
+                    prep_bo_nodes,
                 );
+            }
+            if alias_created {
+                self.alias_active.store(true, Ordering::SeqCst);
+                self.alias_epoch.fetch_add(1, Ordering::SeqCst);
             }
         }
     }
@@ -3897,6 +4242,7 @@ impl Vm {
         scratch_pte: u64,
         dropped: &mut KVVec<ARef<AuroraBo>>,
         prep_nodes: &mut KVec<MapNode>,
+        prep_bo_nodes: &mut KVec<BoCountNode>,
         pt_prealloc: &mut PtPrealloc,
         stage: &dyn Fn(u8, u64, Option<&Result>),
     ) -> (Result, bool) {
@@ -3945,6 +4291,7 @@ impl Vm {
                 &mut breaks,
                 dropped,
                 prep_nodes,
+                prep_bo_nodes,
             );
             run_start = run_end;
         }
@@ -6455,17 +6802,37 @@ impl Vm {
         Ok(Some((chosen, off)))
     }
 
-    /// Resolve backing GEM object byte spans covered by a render's attachment VA intervals so
-    /// same-VM aliases mapped at disjoint VAs still order (drm/asahi #5645).
+    /// Resolve backing GEM object byte spans covered by a render's attachment VA intervals into
+    /// `out` so same-VM aliases mapped at disjoint VAs still order (drm/asahi #5645).
+    ///
+    /// When the VM currently has no multi-VA BO aliases and no `single_page` mappings, VA overlap
+    /// within a stable mapping state is identical to BO overlap; skip locking `Vm::inner` and
+    /// walking the mapping RBTree and record the observed `alias_epoch` so `Footprint::overlaps()`
+    /// fails closed across any concurrent alias transition.
     #[inline(never)]
-    pub(crate) fn attachment_objects(&self, ranges: &[(u64, u64)]) -> ObjectSpans {
-        let mut out = ObjectSpans::empty();
-        if ranges.is_empty() { return out; }
+    pub(crate) fn fill_attachment_objects(&self, ranges: &[(u64, u64)], out: &mut ObjectSpans) {
+        if ranges.is_empty() {
+            out.reset_empty();
+            return;
+        }
+        let epoch = self.alias_epoch.load(Ordering::Acquire);
+        if !self.alias_active.load(Ordering::Acquire)
+            && self.alias_epoch.load(Ordering::Acquire) == epoch
+        {
+            out.reset_unaliased(epoch);
+            return;
+        }
         let mut g = self.inner.lock();
+        if !g.mappings.has_aliases() {
+            out.reset_unaliased(self.alias_epoch.load(Ordering::Acquire));
+            return;
+        }
+        out.reset_empty();
         for &(va_start, va_end) in ranges {
             if va_end <= va_start { continue; }
             g.mappings.for_each_overlapping(va_start, va_end - va_start, |m_va, m| {
-                let Some(bo) = m._bo.as_ref() else { return; };
+                let bo_key = m.bo_key();
+                if bo_key == 0 { return; }
                 let ov_start = va_start.max(m_va);
                 let ov_end = va_end.min(m_va.saturating_add(m.size));
                 if ov_end <= ov_start { return; }
@@ -6477,10 +6844,9 @@ impl Vm {
                         m.bo_offset.saturating_add(ov_end - m_va),
                     )
                 };
-                out.push(bo.as_raw() as usize, obj_start, obj_end);
+                out.push(bo_key, obj_start, obj_end);
             });
         }
-        out
     }
 
     #[allow(clippy::type_complexity)]
@@ -7033,6 +7399,7 @@ mod tests {
                 prot: cached,
                 single_page: false,
                 evicted: false,
+                kunit_bo_key: 0,
                 _bo: None,
             },
         );
@@ -7044,6 +7411,7 @@ mod tests {
                 prot: cached,
                 single_page: false,
                 evicted: false,
+                kunit_bo_key: 0,
                 _bo: None,
             },
         );
@@ -7506,6 +7874,7 @@ mod tests {
                     prot: vm_cached,
                     single_page: false,
                     evicted: false,
+                    kunit_bo_key: 0,
                     _bo: None,
                 },
             );
@@ -7522,6 +7891,7 @@ mod tests {
                     prot: VM_RW,
                     single_page: false,
                     evicted: false,
+                    kunit_bo_key: 0,
                     _bo: None,
                 },
             );
@@ -7537,6 +7907,7 @@ mod tests {
                 prot: VM_RW,
                 single_page: false,
                 evicted: false,
+                kunit_bo_key: 0,
                 _bo: None,
             },
         );

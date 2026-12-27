@@ -932,7 +932,8 @@ mod tests {
         for (start, pgs, prot) in [(0, 4, c_rw), (6, 2, VM_RW), (10, 2, c_ro)] {
             pt.write_user(base + start * PG, pgs * PG, prot, |i| phys(start + i as u64));
             maps.insert(base + start * PG, vm::VmMapping {
-                size: pgs * PG, bo_offset: 0, prot, single_page: false, evicted: false, _bo: None,
+                size: pgs * PG, bo_offset: 0, prot, single_page: false, evicted: false,
+                kunit_bo_key: 0, _bo: None,
             });
         }
         eqs!(maps.count_overlapping_cached(base + 5 * PG, 4 * PG) => (1, false),
@@ -1160,7 +1161,7 @@ mod tests {
     fn test_vm_mapping_trim_and_split() {
         const PG: u64 = 0x4000;
         let mk = |size, bo_offset, single_page| vm::VmMapping {
-            size, bo_offset, prot: VM_RW, single_page, evicted: false, _bo: None,
+            size, bo_offset, prot: VM_RW, single_page, evicted: false, kunit_bo_key: 0, _bo: None,
         };
         let span = |m: Option<(u64, &vm::VmMapping)>| m.map(|(s, m)| (s, m.size, m.bo_offset));
         let mut maps = vm::Mappings::new();
@@ -1211,7 +1212,8 @@ mod tests {
             if xorshift64(&mut seed, 3) != 0 {
                 let bo_offset = xorshift64(&mut seed, 64) * PG;
                 maps.insert(va, vm::VmMapping {
-                    size, bo_offset, prot: id, single_page: false, evicted: false, _bo: None,
+                    size, bo_offset, prot: id, single_page: false, evicted: false,
+                    kunit_bo_key: 0, _bo: None,
                 });
                 for p in first..first + len {
                     *ok!(model.get_mut(p as usize)) = Some((id, bo_offset + (p - first) * PG));
@@ -5127,7 +5129,8 @@ mod tests {
             let va = base + n * PG;
             pt.write_user(va, PG, prot, |_| data);
             maps.insert(va, vm::VmMapping {
-                size: PG, bo_offset: n * PG, prot, single_page: false, evicted: false, _bo: None,
+                size: PG, bo_offset: n * PG, prot, single_page: false, evicted: false,
+                kunit_bo_key: 0, _bo: None,
             });
         }
         let flushes = core::cell::Cell::new(0);
@@ -23022,5 +23025,112 @@ mod tests {
                 eqs!(decode_comp_ray(&bad_rq, lim).err() => Some(EINVAL));
             }
         }
+    }
+
+    #[test]
+    fn test_vm_alias_tracking_and_footprint_fast_path() {
+        const PG: u64 = 0x4000;
+        let mk = |size, bo_offset, single_page, key| vm::VmMapping {
+            size,
+            bo_offset,
+            prot: VM_RW,
+            single_page,
+            evicted: false,
+            kunit_bo_key: key,
+            _bo: None,
+        };
+        let mut maps = vm::Mappings::new();
+        let mut dead: KVVec<kernel::sync::aref::ARef<gem::AuroraBo>> = KVVec::new();
+        ok!(maps.reserve(16, GFP_KERNEL));
+        checks!(!maps.has_aliases());
+
+        // 1) Distinct single-VA mappings stay unaliased.
+        checks!(
+            !maps.insert(0x10_0000, mk(4 * PG, 0, false, 1)),
+            !maps.insert(0x20_0000, mk(4 * PG, 0, false, 2)),
+            !maps.has_aliases(),
+        );
+
+        // 2) Mapping BO 1 at a second VA transitions 1 -> 2 and trips has_aliases().
+        checks!(maps.insert(0x30_0000, mk(4 * PG, 0, false, 1)), maps.has_aliases());
+        // Removing one alias transitions 2 -> 1 and clears has_aliases().
+        checks!(maps.clear(0x30_0000, 4 * PG, &mut dead), !maps.has_aliases());
+
+        // 3) Partial unbind in the middle splits BO 1 into two mappings (1 -> 2 -> 1).
+        checks!(maps.clear(0x10_0000 + PG, PG, &mut dead), maps.has_aliases());
+        // Head-trimming the right split keeps count at 2.
+        checks!(maps.clear(0x10_0000 + 2 * PG, PG, &mut dead), maps.has_aliases());
+        // Removing the right split returns BO 1 to 1 mapping.
+        checks!(maps.clear(0x10_0000 + 3 * PG, PG, &mut dead), !maps.has_aliases());
+
+        // 4) Single-page mapping always enables alias resolution until unbound.
+        checks!(maps.insert(0x40_0000, mk(8 * PG, 0, true, 3)), maps.has_aliases());
+        checks!(maps.clear(0x40_0000, 8 * PG, &mut dead), !maps.has_aliases());
+
+        // 5) Missing BO-count reservation latches fail-closed fallback, and take_all() resets it.
+        let mut fb_maps = vm::Mappings::new();
+        ok!(fb_maps.reserve_map_only(2, GFP_KERNEL));
+        checks!(fb_maps.insert(0x10_0000, mk(4 * PG, 0, false, 7)), fb_maps.has_aliases());
+        let (_old_tree, _old_bo) = fb_maps.take_all();
+        checks!(!fb_maps.has_aliases());
+        checks!(maps.insert(0x50_0000, mk(4 * PG, 0, false, 2)), maps.has_aliases());
+        let (_old_tree2, _old_bo2) = maps.take_all();
+        checks!(!maps.has_aliases());
+
+        // 5b) Contrasting map-only stream (48 distinct BOs without unmaps): spare refills keep
+        //     average Vm::inner passes near 1 (at most 1 refill per SPARE_MAP_NODES maps).
+        let passes = ok!(vm::Mappings::kunit_simulate_map_only_refill_passes(48));
+        checks!(passes <= 48 + 4);
+
+        // 6) Footprint::overlaps() fast-path & fail-closed alias-transition matrix.
+        let att = |s, e| {
+            let mut a = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };
+            a.ranges[0] = (s, e);
+            a
+        };
+        let fast_e0_a = queue::Footprint::with_objects(
+            att(0x1_0000, 0x2_0000),
+            vm::ObjectSpans::unaliased(0),
+        );
+        let fast_e0_b = queue::Footprint::with_objects(
+            att(0x3_0000, 0x4_0000),
+            vm::ObjectSpans::unaliased(0),
+        );
+        let fast_e0_ov = queue::Footprint::with_objects(
+            att(0x1_8000, 0x2_8000),
+            vm::ObjectSpans::unaliased(0),
+        );
+        let fast_e1_b = queue::Footprint::with_objects(
+            att(0x3_0000, 0x4_0000),
+            vm::ObjectSpans::unaliased(1),
+        );
+        let mut resolved_b = vm::ObjectSpans::empty();
+        resolved_b.push(1, 0, PG);
+        let fp_resolved_b = queue::Footprint::with_objects(att(0x3_0000, 0x4_0000), resolved_b);
+        let fp_unmapped_b = queue::Footprint::with_objects(
+            att(0x3_0000, 0x4_0000),
+            vm::ObjectSpans::empty(),
+        );
+
+        checks!(
+            // Same unaliased epoch + disjoint VAs -> disjoint.
+            !fast_e0_a.overlaps(&fast_e0_b),
+            // Overlapping VAs still overlap on fast path.
+            fast_e0_a.overlaps(&fast_e0_ov),
+            // Different alias epochs (transient alias created in between) -> fail closed.
+            fast_e0_a.overlaps(&fast_e1_b),
+            // Mixed fast + resolved with backing objects -> fail closed in both directions.
+            fast_e0_a.overlaps(&fp_resolved_b),
+            fp_resolved_b.overlaps(&fast_e0_a),
+            // Mixed fast + resolved with zero backing objects -> no false hazard.
+            !fast_e0_a.overlaps(&fp_unmapped_b),
+        );
+
+        // 7) Footprint::copy_into() preserves both unaliased and resolved object spans.
+        let mut dst = queue::Footprint::empty();
+        fp_resolved_b.copy_into(&mut dst);
+        checks!(dst.overlaps(&fp_resolved_b), dst.overlaps(&fast_e0_a));
+        fast_e0_b.copy_into(&mut dst);
+        checks!(!dst.overlaps(&fast_e0_a), dst.overlaps(&fast_e1_b));
     }
 }
