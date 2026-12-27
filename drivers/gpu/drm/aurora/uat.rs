@@ -353,6 +353,7 @@ pub(crate) struct PtAllocNeed {
     pub(crate) pages: usize,
     pub(crate) l2_indices: usize,
     pub(crate) freed_pt: usize,
+    recent_l3: crate::bind_tables::RecentLeafTables,
 }
 
 type L2Index = (KVec<*mut u64>, KVec<u16>);
@@ -961,7 +962,9 @@ impl PgTable {
             if whole || start < va || end - start < slot {
                 let l3_missing =
                     l2_missing || self.l2[l1].as_ref().is_some_and(|e| e.l3_cpu[l2].is_null());
-                if l3_missing {
+                // All tables are prepared before any leaf is written or reclaimed.
+                // Only count requests for a private L3, never a whole shared slot.
+                if l3_missing && need.recent_l3.insert(start) {
                     need.pages = need.pages.saturating_add(1);
                 }
             }
@@ -1035,7 +1038,7 @@ impl PgTable {
                                 .is_some()),
                 ),
             };
-            if needs {
+            if needs && need.recent_l3.insert(start) {
                 if l2_missing && (*seen_l1 & (1u64 << l1)) == 0 {
                     *seen_l1 |= 1u64 << l1;
                     need.l2_indices = need.l2_indices.saturating_add(1);

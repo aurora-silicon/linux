@@ -5,6 +5,7 @@
 
 mod abi;
 mod admission;
+mod bind_tables;
 mod chip;
 mod cmd;
 mod driver;
