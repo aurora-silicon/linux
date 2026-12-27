@@ -1468,6 +1468,7 @@ def missing_edid_hpd_retry(root):
         block(dcp_c, 'static int dcp_dptx_drop_oob('),
         block(dcp_c, 'int dcp_dptx_disconnect_oob('),
         block(dcp_c, 'int dcp_dptx_unplug_oob('),
+        block(dcp_c, 'static void dcp_typec_wake_reconnect_locked('),
         block(dcp_c, 'VISIBLE_IF_KUNIT void dcp_disable_typec_work('),
     ])
 
@@ -1502,6 +1503,7 @@ struct mutex { bool locked; };
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = false; }
 #define lockdep_assert_held(m) assert((m)->locked)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 static void scoped_mutex_unlock(struct mutex **m) { if (*m) mutex_unlock(*m); }
 #define guard(kind) struct mutex *__guard_##__LINE__ __attribute__((cleanup(scoped_mutex_unlock))) = _guard_lock
 static struct mutex *_guard_lock(struct mutex *m) { mutex_lock(m); return m; }

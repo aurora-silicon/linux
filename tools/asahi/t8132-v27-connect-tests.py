@@ -995,6 +995,16 @@ static void park_before_hpd(void)
 	at_sleep = dpms_off;
 }
 
+static void disable_link_work(void)
+{
+	dcp_disable_typec_work(dcp, false);
+}
+
+static void unbind_link_work(void)
+{
+	dcp_disable_typec_work(dcp, true);
+}
+
 /* A tiled reconnect can still be training the second port. */
 static void tile_link_wait(void (*interrupt)(void))
 {
@@ -1108,6 +1118,7 @@ static void dpms_retry_cases(void)
 	tile_retry_cases();
 	tile_link_wait(dpms_off);
 	tile_link_wait(detach);
+	tile_link_wait(disable_link_work);
 	retry_tunnel();
 	at_link_wait = dpms_off;
 	run_work();
@@ -1283,6 +1294,22 @@ static void connect_cases(void)
 	assert(link_wait_spent == 0);
 	assert(!dcp->dptxport[0].connected && !dcp->typec_reconnect_wq.pending);
 	puts("ok connect: DP Alt Mode: a longer link wait in the work, ended at once by the detach");
+
+	/* Disabling the work drains it before the link is torn down. */
+	for (int release = 0; release < 2; release++) {
+		setup(&j713_27);
+		dcp->dptx_tunnel = false;
+		dcp_typec_attach_deferred(dcp);
+		link_comes = false;
+		at_link_wait = release ? unbind_link_work : disable_link_work;
+		run_work();
+		assert(link_waits == 1 && !link_wait_spent);
+		assert(!dcp->dptxport[0].linkcfg_completion.done);
+		assert(!dcp->external_link_ready && !dcp->typec_reconnect_wq.pending);
+		assert(dcp->dptxport[0].connected && !rpc_seen("release"));
+		assert(!dcp->typec_work_enabled && dcp->typec_cable_connected == !release);
+	}
+	puts("ok connect: disabling the work ends a direct reconnect wait");
 
 	/* DPMS off before the work starts, between calls, during the wait. */
 	setup(&j713_27);
