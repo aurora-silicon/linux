@@ -138,6 +138,8 @@
 			reg = <0xc>;
 			label = "pmp-isp-sys";
 			#power-domain-cells = <0>;
+			/* isp_dart0 is IRQ safe: without this the ISP stays powered */
+			apple,irq-safe;
 			power-domains = <&ps_isp_sys>;
 			status = "disabled";
 		};
@@ -653,6 +655,7 @@
 					     0x28e3d0000 0x28e3d3ffc>;
 		apple,dapf-r0 = <0x31 0x31 0x33 0x31 0x31 0x31 0x31
 				 0x31 0x31 0x31 0x31 0x31 0x31>;
+		apple,restore-on-power-up;
 		#iommu-cells = <5>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 574 IRQ_TYPE_LEVEL_HIGH>;

@@ -10,10 +10,10 @@ use kernel::prelude::*;
 
 mod clpc;
 pub(crate) use clpc::{
-    clpc_clear_busy, clpc_poke_effort, clpc_power_cap, clpc_power_cap_level, clpc_profile,
-    clpc_quiesce, clpc_set_busy, clpc_set_effort, clpc_set_power_mw, fans_request, feed_qos_alloc,
-    feed_qos_apply, feed_qos_begin_stop, feed_qos_destroy, zone_passive, zone_temp, ClpcCtx,
-    ClpcGuard, FeedQosCtx,
+    clpc_clear_busy, clpc_note_submissions, clpc_poke_effort, clpc_power_cap, clpc_power_cap_level,
+    clpc_profile, clpc_quiesce, clpc_set_busy, clpc_set_effort, clpc_set_power_mw, fans_request,
+    feed_qos_alloc, feed_qos_apply, feed_qos_begin_stop, feed_qos_destroy, zone_passive, zone_temp,
+    ClpcCtx, ClpcGuard, FeedQosCtx,
 };
 
 macro_rules! opaque_types {
@@ -381,6 +381,11 @@ extern "C" {
     fn aurora_trace_complete(
         qid: u32, stamp: u64, hw_stamp: u64, gpu_start: u64, gpu_end: u64,
         fence: *mut bindings::dma_fence,
+    );
+    fn aurora_shim_mem_headroom(
+        avail_out: *mut u64,
+        swap_free_out: *mut u64,
+        evictable_anon_out: *mut u64,
     );
     fn aurora_trace_memory_refused(
         bytes: u64,
@@ -2212,6 +2217,20 @@ pub(crate) fn trace_complete(
     });
     // SAFETY: `raw` is either null or a live `dma_fence` reference held by the caller.
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
+}
+
+#[inline]
+pub(crate) fn mem_headroom() -> crate::gem::MemHeadroom {
+    let mut avail = 0u64;
+    let mut swap_free = 0u64;
+    let mut evictable_anon = 0u64;
+    // SAFETY: All three out-pointers reference initialized stack `u64`s.
+    unsafe { aurora_shim_mem_headroom(&mut avail, &mut swap_free, &mut evictable_anon) };
+    crate::gem::MemHeadroom {
+        avail,
+        swap_free,
+        evictable_anon,
+    }
 }
 
 #[inline]

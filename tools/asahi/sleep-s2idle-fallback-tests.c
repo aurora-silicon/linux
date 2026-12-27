@@ -104,6 +104,7 @@ static void pr_warn(const char *fmt, ...) { (void)fmt; }
 static void pm_pr_dbg(const char *fmt, ...) { (void)fmt; }
 static void dev_info(const void *d, const char *fmt, ...) { (void)d; (void)fmt; }
 static void dev_warn(const void *d, const char *fmt, ...) { (void)d; (void)fmt; }
+static void dev_dbg(const void *d, const char *fmt, ...) { (void)d; (void)fmt; }
 static const char *TPS(const char *x) { return x; }
 static void trace_suspend_resume(const char *a, int b, bool c)
 {
@@ -189,7 +190,16 @@ static void pci_walk_bus(struct pci_bus *bus,
 }
 
 static void pci_lock_rescan_remove(void) {}
+static bool pci_trylock_rescan_remove(void) { return true; }
 static void pci_unlock_rescan_remove(void) {}
+static int apple_pcie_tunnel_settle_hotplug(struct pci_bus *bus, bool disconnect,
+					    bool trylock)
+{
+	(void)bus;
+	(void)disconnect;
+	(void)trylock;
+	return 0;
+}
 static void msleep(unsigned int ms) { (void)ms; }
 
 struct mutex {
@@ -198,7 +208,13 @@ struct mutex {
 
 static void mutex_lock(struct mutex *m) { m->locked++; }
 static void mutex_unlock(struct mutex *m) { m->locked--; }
-static bool mutex_trylock(struct mutex *m) { m->locked++; return true; }
+static bool mutex_trylock(struct mutex *m)
+{
+	if (m->locked)
+		return false;
+	m->locked++;
+	return true;
+}
 
 static void __guard_mutex_cleanup(struct mutex **m)
 {
@@ -247,6 +263,12 @@ struct apple_cio {
 static struct platform_device *apple_cio_find_pcie_tunnel(struct apple_cio *acio)
 {
 	return acio->pcie_tunnel_populated ? acio->pcie_pdev : NULL;
+}
+
+static bool apple_cio_pm_post_busy(struct apple_cio *acio)
+{
+	(void)acio;
+	return false;
 }
 
 /* ACTUAL_PCIE_FUNCTIONS */

@@ -47,6 +47,8 @@ mod clpc_ffi {
         fn apple_clpc_gpu_get(dev: *mut bindings::device, out: *mut *mut AppleClpcGpu) -> c_int;
         fn apple_clpc_gpu_has_demand(gpu: *const AppleClpcGpu) -> bool;
         fn apple_clpc_gpu_set_active(gpu: *mut AppleClpcGpu, active: bool);
+        fn apple_clpc_gpu_poke(gpu: *mut AppleClpcGpu, count: u64);
+        fn apple_clpc_gpu_note_submissions(gpu: *mut AppleClpcGpu, count: u64);
         fn apple_clpc_gpu_set_busy(gpu: *mut AppleClpcGpu, permille: c_uint);
         fn apple_clpc_gpu_clear_busy(gpu: *mut AppleClpcGpu);
         fn apple_clpc_gpu_set_power_mw(gpu: *mut AppleClpcGpu, power_mw: c_uint);
@@ -77,6 +79,18 @@ mod clpc_ffi {
     pub(super) fn set_active(gpu: *mut AppleClpcGpu, active: bool) {
         // SAFETY: caller ensures `gpu` is a live CLPC handle.
         unsafe { apple_clpc_gpu_set_active(gpu, active) };
+    }
+
+    #[inline]
+    pub(super) fn poke(gpu: *mut AppleClpcGpu, count: u64) {
+        // SAFETY: caller ensures `gpu` is a live CLPC handle.
+        unsafe { apple_clpc_gpu_poke(gpu, count) };
+    }
+
+    #[inline]
+    pub(super) fn note_submissions(gpu: *mut AppleClpcGpu, count: u64) {
+        // SAFETY: caller ensures `gpu` is a live CLPC handle.
+        unsafe { apple_clpc_gpu_note_submissions(gpu, count) };
     }
 
     #[inline]
@@ -138,6 +152,10 @@ mod clpc_ffi {
     }
     #[inline]
     pub(super) fn set_active(_gpu: *mut AppleClpcGpu, _active: bool) {}
+    #[inline]
+    pub(super) fn poke(_gpu: *mut AppleClpcGpu, _count: u64) {}
+    #[inline]
+    pub(super) fn note_submissions(_gpu: *mut AppleClpcGpu, _count: u64) {}
     #[inline]
     pub(super) fn set_busy(_gpu: *mut AppleClpcGpu, _permille: u32) {}
     #[inline]
@@ -893,12 +911,11 @@ pub(crate) fn clpc_poke_effort(ctx_ptr: *mut ClpcCtx, effort: u32, seen_waits: u
     if ctx.dying.load(Ordering::Relaxed) != 0 {
         return;
     }
-    if !ctx.gpu.is_null() {
-        clpc_ffi::set_active(ctx.gpu, true);
+    ctx.poke_seq.fetch_add(1, Ordering::Relaxed);
+    let now_jiffies = jiffies_now();
+    if ctx.last_poke_jiffies.load(Ordering::Relaxed) != now_jiffies {
+        ctx.last_poke_jiffies.store(now_jiffies, Ordering::Relaxed);
     }
-    ctx.poke_seq.fetch_add(1, Ordering::SeqCst);
-    ctx.last_poke_jiffies
-        .store(jiffies_now(), Ordering::Relaxed);
     // Pair with the idle worker's barrier after clearing `active`.
     fence(Ordering::SeqCst);
 
@@ -909,6 +926,9 @@ pub(crate) fn clpc_poke_effort(ctx_ptr: *mut ClpcCtx, effort: u32, seen_waits: u
     } else {
         false
     };
+    if !ctx.gpu.is_null() {
+        clpc_ffi::poke(ctx.gpu, 1);
+    }
 
     // On chips without a CLPC GPU input, confirm `apple-pmgr-misc` fabric,
     // DCS, and display rails synchronously before ringing the GPU doorbell
@@ -918,6 +938,19 @@ pub(crate) fn clpc_poke_effort(ctx_ptr: *mut ClpcCtx, effort: u32, seen_waits: u
     if ctx.pmgr_tracked && (need_wake || !ctx.pmgr_busy.load(Ordering::Acquire)) {
         clpc_poke_pmgr_confirm(ctx);
     }
+}
+
+#[inline]
+pub(crate) fn clpc_note_submissions(ctx_ptr: *mut ClpcCtx, count: u32) {
+    if ctx_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ctx_ptr` is held alive by the caller's `ClpcGuard`.
+    let ctx = unsafe { &*ctx_ptr };
+    if ctx.gpu.is_null() || count == 0 || ctx.dying.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    clpc_ffi::note_submissions(ctx.gpu, u64::from(count));
 }
 
 #[inline]
