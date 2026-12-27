@@ -8611,6 +8611,13 @@ static enum dcp_firmware_version dcp_v27_method_table(struct device *dev,
 	return DCP_FIRMWARE_V_27_0;
 }
 
+static bool dcp_uses_v27(const char *compat)
+{
+	unsigned int major;
+
+	return sscanf(compat, "%u.", &major) == 1 && major >= 27;
+}
+
 /*
  * Firmware 27 is selected by the ABI the DCP reports, the same on every SoC:
  * a DCP or dcpext whose firmware-compat is 27 or later runs the common
@@ -8624,12 +8631,10 @@ enum dcp_v27_admission dcp_v27_admission(const char *compat,
 					 const char **missing,
 					 unsigned int *num_missing)
 {
-	unsigned int major;
-
 	*methods = NULL;
 	*missing = NULL;
 	*num_missing = 0;
-	if (sscanf(compat, "%u.", &major) != 1 || major < 27)
+	if (!dcp_uses_v27(compat))
 		return DCP_V27_NOT_V27;
 	*methods = iomfb_v27_methods(compat);
 	if (!*methods)
@@ -8648,30 +8653,27 @@ static bool dcp_firmware_27(struct device *dev,
 			    enum dcp_firmware_version *version)
 {
 	char compat[DCP_FW_VERSION_STR_LEN];
-	const struct dcp_method_entry *methods;
-	unsigned int num_missing;
-	const char *missing;
 
-	if (dcp_read_fw_version(dev, "apple,firmware-compat", compat) < 0)
-		return false;
-	if (dcp_v27_admission(compat, &methods, &missing, &num_missing) ==
-	    DCP_V27_NOT_V27)
+	if (dcp_read_fw_version(dev, "apple,firmware-compat", compat) < 0 ||
+	    !dcp_uses_v27(compat))
 		return false;
 	/* Logs why a build without a complete table is not started. */
 	*version = dcp_v27_method_table(dev, compat);
 	return true;
 }
 
-/* TEST: a T6030 dcpext admitted on the 27.2 image for an idle-only session. */
-static bool dcp_ext272_admitted(struct device *dev)
+/* The external pipe may have only an idle session, without scanout. */
+static bool dcp_v27_external_handoff(const struct device_node *np)
 {
-	char compat[DCP_FW_VERSION_STR_LEN];
-	u32 marker;
+	u32 marker, compat[3];
 
-	return !of_property_read_u32(dev->of_node, "apple,t6030-dcpext-272-idle", &marker) &&
-	       marker == 1 && dcp_read_fw_version(dev, "apple,firmware-compat", compat) >= 0 &&
-	       iomfb_v27_methods(compat) &&
-	       iomfb_v27_methods(compat) == iomfb_v27_methods("27.2.0");
+	if (!of_property_read_u32(np, "apple,t6030-dcpext-272-idle", &marker) &&
+	    marker == 1)
+		return of_property_count_u32_elems(np, "apple,firmware-compat") == 3 &&
+		       !of_property_read_u32_array(np, "apple,firmware-compat", compat, 3) &&
+		       compat[0] == 27 && compat[1] == 2 && compat[2] == 0;
+
+	return apple_t6030_dcpext_v27_2(np) && dcp_t6030_ext_native(np);
 }
 
 static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
@@ -8684,87 +8686,37 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	int ret;
 
 	/*
-	 * T6050, T8142 dcpext, and T8152 internal DCP were introduced on
-	 * firmware 27 and have no older interface.
-	 */
-	if (hw->firmware_compat == DCP_FIRMWARE_V_27_0) {
-		ret = dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
-		if (ret < 0) {
-			dev_err(dev, "DCP firmware-compat missing has no 27.x method table\n");
-			return DCP_FIRMWARE_UNKNOWN;
-		}
-		return dcp_v27_method_table(dev, compat_str);
-	}
-
-	/*
-	 * T8142 (J813) on firmware 27 or later: the H17P interface written for
-	 * its 26.x firmware makes 27.x firmware panic right after the first
-	 * hotplug ("ap_link: callback failed with: 0x5"). Keep ahead of its
-	 * H17P match-data pin so known 27.x builds take the common firmware-27
-	 * backend and unknown 27.x builds are terminally refused.
-	 */
-	if (of_device_is_compatible(dev->of_node, "apple,t8142-dcp") &&
-	    dcp_firmware_27(dev, &version))
-		return version;
-
-	/*
-	 * T8132 external processors: the Mac mini's (J773g) on macOS 27.2
-	 * (26B123), handed over as the T6041's 27.2 ones are, run the
-	 * firmware-27 backend with the 27.2 method table, as on T6041; any
-	 * other is the M4 backend's (below). Both need
-	 * CONFIG_DRM_APPLE_DCP_T8132, which matches the T8132 nodes.
-	 *
-	 * ASSUMED, NOT TRACED: the T8132 26B123 image (B3BA603C) numbers its
-	 * IOMFB methods as the T6041 (964EDE5B) and T8142 26B123 images do
-	 * (dcp_methods_27_2), and calls the same D-callbacks. A trace of macOS
-	 * 27.2 driving the mini's dcpext0 has to confirm the A4xx/A5xx IDs
-	 * before this is relied on.
-	 */
-	if (apple_t8132_dcpext_v27_2(dev->of_node)) {
-		/* Checked by apple_t8132_dcpext_v27_2(). */
-		dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
-		return dcp_v27_method_table(dev, compat_str);
-	}
-
-	/*
-	 * The T8132 internal panel's processor on the macOS 27.2 stub, handed
-	 * over by the boot loader with the 26B123 image (see
-	 * apple_t8132_dcp_v27_2()): the firmware-27 backend with the 27.2
-	 * method table. That this image numbers its IOMFB methods as the
-	 * T6041 and T8142 26B123 images do is the same assumption the J773g
-	 * dcpext case above makes.
-	 */
-	if (apple_t8132_dcp_v27_2(dev->of_node)) {
-		/* Checked by apple_t8132_dcp_v27_2(). */
-		dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
-		return dcp_v27_method_table(dev, compat_str);
-	}
-
-	/*
-	 * The M4 backend (iomfb_m4.c) adopts a T8132 processor only when that
-	 * processor's own DT node carries a qualified 26.6.2 M4 retained
-	 * handoff (apple,t8132-dcp-firmware-ready=1 or absent marker for
-	 * internal; apple,t8132-dcpext-firmware-ready=1 for external, without
-	 * firmware-27 clocks). Leave an un-handed-over processor alone before
-	 * probe claims its IOMMU domain.
+	 * The compact retained session is qualified by its actual image and
+	 * clock ownership, independently of the compatibility property.
 	 */
 	if (hw->firmware_compat == DCP_FIRMWARE_M4 &&
-	    !apple_t8132_dcp_m4_ready(dev->of_node) &&
-	    !apple_t8132_dcpext_m4_ready(dev->of_node)) {
-		dev_info(dev, "T8132 display processor left alone without an M4 handoff\n");
+	    (apple_t8132_dcp_m4_ready(dev->of_node) ||
+	     apple_t8132_dcpext_m4_ready(dev->of_node)))
+		return DCP_FIRMWARE_M4;
+
+	/*
+	 * Check the advertised ABI before any older interface. An incomplete
+	 * table or handoff is terminal. Falling back can panic the firmware
+	 * on the first hotplug. Shared images, clock ownership and retained
+	 * windows may also need validation before the processor is adopted.
+	 */
+	if (dcp_firmware_27(dev, &version)) {
+		if (version == DCP_FIRMWARE_V_27_0 && hw->v27_handoff &&
+		    !hw->v27_handoff(dev->of_node)) {
+			dev_err(dev, "incomplete or unsupported firmware 27 display handoff\n");
+			return DCP_FIRMWARE_UNKNOWN;
+		}
+		return version;
+	}
+	if (hw->firmware_compat == DCP_FIRMWARE_V_27_0) {
+		dev_err(dev, "display processor requires firmware 27 compatibility\n");
 		return DCP_FIRMWARE_UNKNOWN;
 	}
 
-	/*
-	 * A processor whose match data names its firmware 27 method variant
-	 * (H17P: T8140) keeps its pinned interface for the firmware it was
-	 * written for, and runs firmware 27 with the variant's table on a 27 or
-	 * later build: the pinned interface makes that firmware panic, as on
-	 * T8142 above. A 27 build without a table for the variant is refused.
-	 */
-	if (hw->v27_variant != DCP_V27_VARIANT_COMMON &&
-	    dcp_firmware_27(dev, &version))
-		return version;
+	if (hw->firmware_compat == DCP_FIRMWARE_M4) {
+		dev_info(dev, "T8132 display processor left alone without an M4 handoff\n");
+		return DCP_FIRMWARE_UNKNOWN;
+	}
 
 	/*
 	 * The H17P interface is that of the 26.x firmware. The boot loader
@@ -8781,12 +8733,6 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		}
 	}
 
-	/*
-	 * SoCs introduced with M4 or H17-generation firmware pin their
-	 * interface; keep explicit match-data pins ahead of the generic
-	 * firmware-27 rule below so T8132 (but for the 27.2 dcpext above) and
-	 * T8140 stay on their pinned backend.
-	 */
 	if (hw->firmware_compat != DCP_FIRMWARE_UNKNOWN)
 		return hw->firmware_compat;
 
@@ -8796,10 +8742,7 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	/*
 	 * T6041 (M4 Pro/Max) uses its desktop IOMFB instance on 26.5.2 and
 	 * 26.6.2 firmware, where boot firmware and compatibility versions must
-	 * match. Firmware 27.2+ with 27.2.0 compatibility uses the firmware-27
-	 * backend on internal and external display processors. Keep ahead of
-	 * dcp_firmware_27() so other 27.x builds without a 27.2 handoff are
-	 * refused cleanly.
+	 * match.
 	 */
 	if (of_device_is_compatible(dev->of_node, "apple,t6041-dcp") ||
 	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
@@ -8809,58 +8752,11 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		if (ret >= 0 && compat_ret >= 0 && !strcmp(fw_str, compat_str) &&
 		    (!strcmp(fw_str, "26.5.2") || !strcmp(fw_str, "26.6.2")))
 			return DCP_FIRMWARE_V_26_6_DESKTOP;
-		if (apple_t6041_dcp_v27_2(dev->of_node) ||
-		    apple_t6041_dcpext_v27_2(dev->of_node))
-			return dcp_v27_method_table(dev, compat_str);
 		dev_err(dev, "T6041 display not started: unsupported DCP firmware %s (compat %s)\n",
 			ret >= 0 ? fw_str : "missing",
 			compat_ret >= 0 ? compat_str : "missing");
 		return DCP_FIRMWARE_UNKNOWN;
 	}
-
-	/*
-	 * T8122 (M3 MacBook Air) internal and external DCPs require a 27.2
-	 * firmware handoff on firmware 27.x: any other 27+ build is terminally
-	 * refused rather than falling through to generic firmware-27 or legacy
-	 * 14.x selection.
-	 */
-	if ((of_device_is_compatible(dev->of_node, "apple,t8122-dcp") ||
-	     of_device_is_compatible(dev->of_node, "apple,t8122-dcpext")) &&
-	    dcp_firmware_27(dev, &version)) {
-		if (apple_t8122_dcp_v27_2(dev->of_node) ||
-		    apple_t8122_dcpext_v27_2(dev->of_node))
-			return version;
-		dev_err(dev, "T8122 display not started: unsupported 27.x DCP firmware\n");
-		return DCP_FIRMWARE_UNKNOWN;
-	}
-
-	if (of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") &&
-	    dcp_firmware_27(dev, &version)) {
-		if (apple_t6031_dcpext_v27_2(dev->of_node))
-			return version;
-		dev_err(dev, "T6031 external display not started: unsupported 27.x DCP firmware\n");
-		return DCP_FIRMWARE_UNKNOWN;
-	}
-
-	/*
-	 * T6030 external processors on firmware 27 run either the native
-	 * firmware-27 pipe (when the boot loader published disp-0..5 and the
-	 * display gate enabled the display DART handoff) or the idle-only
-	 * fallback session when admitted with apple,t6030-dcpext-272-idle.
-	 */
-	if (of_device_is_compatible(dev->of_node, "apple,t6030-dcpext") &&
-	    dcp_firmware_27(dev, &version)) {
-		if (version == DCP_FIRMWARE_V_27_0 &&
-		    (dcp_ext272_admitted(dev) ||
-		     (apple_t6030_dcpext_v27_2(dev->of_node) &&
-		      dcp_t6030_ext_native(dev->of_node))))
-			return version;
-		dev_err(dev, "T6030 external display processor not started: incomplete or unsupported 27.x DCP handoff\n");
-		return DCP_FIRMWARE_UNKNOWN;
-	}
-
-	if (dcp_firmware_27(dev, &version))
-		return version;
 
 	ret = dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
 	if (ret < 0) {
@@ -19139,6 +19035,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
+	.v27_handoff = apple_t8122_dcp_v27_2,
 	.iboot_handoff = "apple,t8122-handoff",
 	.num_dptx_ports = 2,
 	.afk_name_fallback = true,
@@ -19159,6 +19056,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031 = {
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
+	.v27_handoff = dcp_v27_external_handoff,
 	.external_processor = true,
 	.pinned_dual_stream = true,
 	.num_dptx_ports = 1,
@@ -19167,6 +19065,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
+	.v27_handoff = apple_t6031_dcpext_v27_2,
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.afk_name_fallback = true,
@@ -19177,6 +19076,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
+	.v27_handoff = apple_t8122_dcpext_v27_2,
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.fw_14_7_endpoints = true,
@@ -19215,12 +19115,14 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6000_dcpext = {
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132 = {
+	.v27_handoff = apple_t8132_dcp_v27_2,
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_M4,
 };
 
 /* An external DCP: two DPTX port services, dcpdptx-port-epic units 0 and 1. */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
+	.v27_handoff = apple_t8132_dcpext_v27_2,
 	.external_processor = true,
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_M4,
@@ -19230,6 +19132,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
 
 /* T6041 (M4 Pro/Max), desktop 26.6 firmware */
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
+	.v27_handoff = apple_t6041_dcp_v27_2,
 	.iboot_handoff = "apple,t6041-handoff",
 	.num_dptx_ports = 2,
 	.ready_timeout_ms = 10000,
@@ -19240,6 +19143,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {
+	.v27_handoff = apple_t6041_dcpext_v27_2,
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.sink_metadata_edid = true,
