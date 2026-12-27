@@ -6535,7 +6535,8 @@ mod tests {
     fn test_process_pool_shares() {
         use file::{may_take as mt, share_reserve as sr, QuotaKind as Q};
         checks!(mt(0, 31, 32, false), mt(16, 16, 32, false), !mt(16, 28, 32, false),
-            mt(16, 20, 32, false), mt(27, 27, 32, true), !mt(28, 28, 32, true));
+            mt(16, 20, 32, false), mt(27, 27, 32, true), !mt(28, 28, 32, true),
+            mt(83, 83, 96, true), !mt(84, 84, 96, true));
         eqs!(sr(20) => 2, sr(4) => 1);
         let spec = ok!(chip::lookup_by_id(0x8132));
         let (quota, mut held) = (ok!(file::FileQuota::new(spec)), KVec::new());
@@ -6543,14 +6544,31 @@ mod tests {
         eqs!(vms as usize => spec.user_asid_count(), quota.pool(Q::Queue) => chip::MAX_QUEUE_POOL);
         while let Ok(c) = quota.claim(Q::Vm) { ok!(held.push(c, GFP_KERNEL)); }
         eqs!(held.len() as u32 => vms - sr(vms), quota.held(Q::Vm) => vms - sr(vms));
+        checks!(quota.would_refuse(Q::Vm));
         let q = ok!(held.pop()); eqs!(quota.claim(Q::Vm).err() => Some(ENOSPC));
-        drop(q); drop(ok!(quota.claim(Q::Vm))); drop(held); eqs!(quota.held(Q::Vm) => 0);
+        checks!(quota.would_refuse(Q::Vm));
+        drop(q); checks!(!quota.would_refuse(Q::Vm));
+        drop(ok!(quota.claim(Q::Vm))); drop(held); eqs!(quota.held(Q::Vm) => 0);
         let mut qs = KVec::new();
         for _ in 0..chip::MAX_QUEUE_POOL { ok!(qs.push(ok!(quota.claim(Q::Queue)), GFP_KERNEL)); }
+        checks!(!quota.would_refuse(Q::Queue));
+        let sqs = quota.pool(Q::SksmQueue);
+        eqs!(sqs as usize => fw::SKSM_QUEUE_LIMIT);
+        checks!(!quota.would_refuse(Q::SksmQueue));
+        let mut held_sq = KVec::new();
+        while let Ok(c) = quota.claim(Q::SksmQueue) { ok!(held_sq.push(c, GFP_KERNEL)); }
+        eqs!(held_sq.len() as u32 => sqs - sr(sqs), quota.held(Q::SksmQueue) => sqs - sr(sqs));
+        checks!(quota.would_refuse(Q::SksmQueue));
+        eqs!(quota.claim(Q::SksmQueue).err() => Some(ENOSPC));
+        drop(held_sq.pop());
+        checks!(!quota.would_refuse(Q::SksmQueue));
+        drop(ok!(quota.claim(Q::SksmQueue)));
+        drop(held_sq);
+        eqs!(quota.held(Q::SksmQueue) => 0);
         let (pairs, mut held_p) = (quota.pool(Q::ClassicRenderPair), KVec::new());
         while let Ok(c) = quota.claim(Q::ClassicRenderPair) { ok!(held_p.push(c, GFP_KERNEL)); }
         eqs!(held_p.len() as u32 => pairs - sr(pairs));
-        checks!(Q::Vm.kept(), Q::ClassicRenderPair.kept(),
+        checks!(Q::Vm.kept(), Q::ClassicRenderPair.kept(), Q::VmObject.kept(), Q::SksmQueue.kept(),
             !Q::Queue.kept(), !Q::SksmRenderGraph.kept());
     }
     #[test]

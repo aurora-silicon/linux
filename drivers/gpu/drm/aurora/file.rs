@@ -58,6 +58,8 @@ pub(crate) enum QuotaKind {
     ClassicRenderPair,
     /// A live `Vm` object created via `VM_CREATE` (bounds unqueued VM allocations).
     VmObject,
+    /// An open G17P SKSM queue (may stay open with `NO_QID` while idle QIDs are parked).
+    SksmQueue,
 }
 
 impl QuotaKind {
@@ -65,11 +67,14 @@ impl QuotaKind {
     /// Classic render pair, which a VM keeps until its last queue detaches (stock
     /// `queue_share.rs` `may_take_held`, :56-61).
     pub(crate) const fn kept(self) -> bool {
-        matches!(self, Self::Vm | Self::ClassicRenderPair | Self::VmObject)
+        matches!(
+            self,
+            Self::Vm | Self::ClassicRenderPair | Self::VmObject | Self::SksmQueue
+        )
     }
 }
 
-const QUOTA_KINDS: usize = 5;
+const QUOTA_KINDS: usize = 6;
 
 /// Entries of the device's pools one process holds.
 struct ProcessShare {
@@ -127,6 +132,7 @@ impl FileQuota {
                     crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                     crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
                     MAX_DEVICE_VMS,
+                    crate::fw::SKSM_QUEUE_LIMIT as u32,
                 ],
                 processes <- new_mutex!(KVec::new()),
             }),
@@ -149,6 +155,19 @@ impl FileQuota {
             .iter()
             .find(|p| p.key == key)
             .map_or(0, |p| p.held[kind as usize])
+    }
+
+    /// Whether `claim(kind)` would currently fail with `ENOSPC` for the calling process.
+    pub(crate) fn would_refuse(&self, kind: QuotaKind) -> bool {
+        let key = current_key().0;
+        let k = kind as usize;
+        let procs = self.processes.lock();
+        let total = procs.iter().map(|p| p.held[k]).sum::<u32>();
+        let held = procs
+            .iter()
+            .find(|p| p.key == key)
+            .map_or(0, |p| p.held[k]);
+        !may_take(held, total, self.pools[k], kind.kept())
     }
 
     /// Take one entry of `kind` for the current process, or fail with `ENOSPC` when `may_take`
@@ -1200,15 +1219,22 @@ impl AuroraFile {
             args.render_scs_layout,
         )?;
         let vm = file.inner().find_vm(args.vm_id)?;
-        /* The queue holds this claim for its compute QID; a quarantine takes it over. */
-        let claim = file.inner().quota.claim(QuotaKind::Queue)?;
+        /* G17P queues may stay open with `NO_QID` while idle QIDs are parked, so they hold a
+         * `SksmQueue` claim for their lifetime and claim `Queue` only while holding a QID.
+         * Classic, Tier 3, and M5 queues hold their `Queue` claim for their lifetime. */
+        let (qid_claim, sksm_queue_claim) = if reg.fw.is_g17p() {
+            (None, Some(file.inner().quota.claim(QuotaKind::SksmQueue)?))
+        } else {
+            (Some(file.inner().quota.claim(QuotaKind::Queue)?), None)
+        };
         let queue_id = alloc_nonzero_id(&reg.next_queue_id);
         let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;
         let q = Queue::new(
             dev,
             raw_file,
             file.inner().quota.clone(),
-            claim,
+            qid_claim,
+            sksm_queue_claim,
             reg.spec,
             reg.topo.num_clusters_total,
             reg.topo.num_cores_total,

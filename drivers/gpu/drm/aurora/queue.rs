@@ -5984,7 +5984,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
     let q = unsafe { &*qp };
     let Some(mut g) = q.inner.try_lock() else { return false; };
     if park_candidate(fw, q, &g, park).is_none() { return false; }
-    let quarantined = match park {
+    let (quarantined, claim) = match park {
         Park::Render => {
             if !g.sksm_render.as_deref_mut().is_some_and(|sr| sr.settle_for_park()) {
                 return false;
@@ -5999,30 +5999,31 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
             let kept = Queue::release_sksm_render_of(
                 &q.fw, &q.vm, sr, &q.render_stamp_slot, &mut claim, false,
             );
-            drop(claim);
-            kept
+            (kept, claim)
         }
         Park::Qid => {
             if !g.sksm_compute.as_deref_mut().is_none_or(|sc| sc.settle_for_park()) {
                 return false;
             }
             let qid = q.qid.swap(NO_QID, Ordering::AcqRel);
+            let mut claim = g.qid_claim.take();
             let kept = match g.sksm_compute.take() {
                 Some(sc) => {
                     g.last_comp_kick[0] = None;
                     g.comp_order[0] = 0;
-                    q.release_sksm_compute(sc, &q.stamp_slot, &mut None, false)
+                    q.release_sksm_compute(sc, &q.stamp_slot, &mut claim, false)
                 }
                 None => false,
             };
             /* A quarantined graph gives its QID back when it leaves the quarantine. */
             if !kept { fw.free_qid(qid); }
-            kept
+            (kept, claim)
         }
     };
     if quarantined { q.vm.note_quarantine(); }
     drop(g);
     drop(owners);
+    drop(claim);
     fw.note_queue_parked(park == Park::Render);
     /* A quarantined graph keeps its slot (and its QID) until it leaves the quarantine: nothing
      * came free for the caller. */
@@ -6392,6 +6393,7 @@ pub(crate) struct Queue {
     progress_bo: ARef<AuroraBo>,
     owner_file: *mut bindings::drm_file,
     quota: Arc<FileQuota>,
+    _sksm_queue_claim: Option<QuotaClaim>,
     _ring_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, 0>,
     _progress_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
     progress_timeline: shim::ProgressTimeline,
@@ -7422,7 +7424,8 @@ impl Queue {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>, owner_file: *mut bindings::drm_file,
-        quota: Arc<FileQuota>, qid_claim: QuotaClaim, spec: &'static ChipSpec, num_clusters: u32,
+        quota: Arc<FileQuota>, qid_claim: Option<QuotaClaim>,
+        sksm_queue_claim: Option<QuotaClaim>, spec: &'static ChipSpec, num_clusters: u32,
         num_cores: u32, compute_policy: Option<M5Policy>, fw: Arc<Firmware>, vm: Arc<Vm>, id: u32,
         usc_exec_base: u64, compute_timeout_ms: u32, render_scs: [u16; 2], priority: u32,
         usage: &Arc<EngineTime>, mem: &Arc<gem::FileMem>, req_ring_bytes: u32,
@@ -7488,14 +7491,29 @@ impl Queue {
                 .ok_or(ENOMEM)?;
         let render_log = RenderLog::new()?;
         let comp_log = ComputeLog::new()?;
-        /* A G17P queue opened while every compute QID is taken gets one at its first compute
-         * (`Queue::compute_qid`), so the device takes more open queues than QIDs. */
+        /* A G17P queue opened while every compute QID (or its quota share) is taken gets one at
+         * its first compute (`Queue::compute_qid`), so the device takes more open queues than
+         * QIDs. */
         let parkable = fw.is_g17p();
         if parkable && fw.sksm_queue_count() >= crate::fw::SKSM_QUEUE_LIMIT { return Err(ENOSPC); }
-        let qid = match fw.alloc_qid() {
-            Ok(qid) => qid,
-            Err(e) if e == ENOSPC && parkable => NO_QID,
-            Err(e) => return Err(e),
+        let (qid, qid_claim) = if parkable {
+            match quota.claim(QuotaKind::Queue) {
+                Ok(claim) => match fw.alloc_qid() {
+                    Ok(qid) => (qid, Some(claim)),
+                    Err(e) if e == ENOSPC => {
+                        drop(claim);
+                        (NO_QID, None)
+                    }
+                    Err(e) => {
+                        drop(claim);
+                        return Err(e);
+                    }
+                },
+                Err(e) if e == ENOSPC => (NO_QID, None),
+                Err(e) => return Err(e),
+            }
+        } else {
+            (fw.alloc_qid()?, qid_claim)
         };
         let (event_id, mut classic_comp, user_stamp_cpu, stamp_base) = if spec.is_classic() {
             let pipe = match fw.checkout_classic_comp_pipe(qid) {
@@ -7514,7 +7532,7 @@ impl Queue {
             Ok(s) => s,
             Err(e) => {
                 if let Some(pipe) = classic_comp.take() { fw.return_classic_comp_pipe(pipe); }
-                fw.free_qid(qid);
+                if qid != NO_QID { fw.free_qid(qid); }
                 return Err(e);
             }
         };
@@ -7523,7 +7541,7 @@ impl Queue {
             Ok(s) => s,
             Err(e) => {
                 if let Some(pipe) = classic_comp.take() { fw.return_classic_comp_pipe(pipe); }
-                fw.free_qid(qid);
+                if qid != NO_QID { fw.free_qid(qid); }
                 return Err(e);
             }
         };
@@ -7536,7 +7554,7 @@ impl Queue {
             Ok(f) => f,
             Err(e) => {
                 if let Some(pipe) = classic_comp.take() { fw.return_classic_comp_pipe(pipe); }
-                fw.free_qid(qid);
+                if qid != NO_QID { fw.free_qid(qid); }
                 return Err(e);
             }
         };
@@ -7569,6 +7587,7 @@ impl Queue {
                 progress_bo,
                 owner_file,
                 quota,
+                _sksm_queue_claim: sksm_queue_claim,
                 _ring_vmap: ring_vmap,
                 _progress_vmap: progress_vmap,
                 progress_timeline,
@@ -7591,7 +7610,7 @@ impl Queue {
                     comp_seq: 0, sksm_render: None, render_sibling: None, sibling_backoff_until: 0,
                     render_sibling_claimed: false, render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
-                    ring_computes: 0, computes_published: 0, comp_log, qid_claim: Some(qid_claim),
+                    ring_computes: 0, computes_published: 0, comp_log, qid_claim,
                     sksm_render_claim: None, last_use_ns: [0; 2], last_was_compute: true,
                     tier3_comp_fence: None, tier3_comp_qi: None, tier3_render_fence: None,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
@@ -7613,7 +7632,7 @@ impl Queue {
                 if let Some(pipe) = classic_comp.take() {
                     fw_for_err.return_classic_comp_pipe(pipe);
                 }
-                fw_for_err.free_qid(qid);
+                if qid != NO_QID { fw_for_err.free_qid(qid); }
                 return Err(e);
             }
         };
@@ -12599,10 +12618,19 @@ impl Queue {
                     && g.sksm_render.is_none() && g.sksm_render_claim.is_none()
             };
             if need_claim {
-                let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
+                let claim = self.park_retry(
+                    Park::Render,
+                    || {
+                        self.fw.sksm_render_slots_full()
+                            || self.quota.would_refuse(QuotaKind::SksmRenderGraph)
+                    },
+                    || self.quota.claim(QuotaKind::SksmRenderGraph),
+                )?;
                 let leftover = {
                     let mut g = self.inner.lock();
-                    if g.sksm_render.is_none() && g.sksm_render_claim.is_none() {
+                    if g.closed == Closed::Open && !self.vm.is_faulted()
+                        && g.sksm_render.is_none() && g.sksm_render_claim.is_none()
+                    {
                         g.sksm_render_claim = Some(claim);
                         None
                     } else { Some(claim) }
@@ -13320,23 +13348,41 @@ impl Queue {
     fn compute_qid(&self) -> Result<u32> {
         let held = self.qid();
         if held != NO_QID { return Ok(held); }
-        let qid = self.park_retry(Park::Qid, || true, || self.fw.alloc_qid())?;
+        let (claim, qid) = self.park_retry(Park::Qid, || true, || {
+            let claim = self.quota.claim(QuotaKind::Queue)?;
+            match self.fw.alloc_qid() {
+                Ok(qid) => Ok((claim, qid)),
+                Err(e) => {
+                    drop(claim);
+                    Err(e)
+                }
+            }
+        })?;
+        let mut claim = Some(claim);
         let published = {
-            let g = self.inner.lock();
+            let mut g = self.inner.lock();
             if g.closed != Closed::Open || self.vm.is_faulted() {
                 Err(if self.vm.is_faulted() { EIO } else { ENODEV })
             } else {
-                Ok(self.qid.compare_exchange(NO_QID, qid, Ordering::AcqRel, Ordering::Acquire))
+                match self.qid.compare_exchange(NO_QID, qid, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        g.qid_claim = claim.take();
+                        Ok(Ok(qid))
+                    }
+                    Err(held) => Ok(Err(held)),
+                }
             }
         };
         match published {
-            Ok(Ok(_)) => Ok(qid),
+            Ok(Ok(qid)) => Ok(qid),
             Ok(Err(held)) => {
                 self.fw.free_qid(qid);
+                drop(claim);
                 Ok(held)
             }
             Err(e) => {
                 self.fw.free_qid(qid);
+                drop(claim);
                 Err(e)
             }
         }
