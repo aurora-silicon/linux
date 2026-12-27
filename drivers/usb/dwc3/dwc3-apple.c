@@ -1764,6 +1764,8 @@ static bool dwc3_apple_ss_seen(struct dwc3_apple *appledwc)
 	return ss;
 }
 
+static int dwc3_apple_disk_in_use(struct device *dev, void *data);
+
 /*
  * TEST (J714s, T6050 Type-C): the USB3 hub behind a DP alt mode port (Dell S2725QC: 0bda:5409
  * and 0bda:0409, PHY mode 3, DP2) brings its SuperSpeed side up 0.26 to 0.28 s after its USB2
@@ -1775,9 +1777,8 @@ static bool dwc3_apple_ss_seen(struct dwc3_apple *appledwc)
  * start that follows a sleep in which a SuperSpeed device was there: if none is back while a
  * USB2 device is, log the xHCI's PORTSC words and the core's LTSSM: which side gave up (the
  * device in Rx.Detect, or the host's link) decides the fix, which is then taken from what
- * macOS does on that port. Log only: nothing is reset, and neither the PHY nor the controller
- * is touched (in mode 3 the USB3 PHY's power-off stops the whole mode with the PIPE, the
- * display's link included, combo_quiesce()).
+ * macOS does on that port. A connector replug for recovery takes down both
+ * sides of the hub and the display.
  */
 static void dwc3_apple_ss_check(struct dwc3_apple *appledwc)
 {
@@ -1805,16 +1806,18 @@ static void dwc3_apple_ss_check(struct dwc3_apple *appledwc)
 			usb_put_dev(usb2);
 			return;
 		}
+		/* Userspace can open a disk on a restarted host before this work runs. */
+		if (!diag_only && dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))
+			diag_only = true;
 		ltssm = dwc3_readl(&appledwc->dwc, DWC3_GDBGLTSSM);
 	}
 
 	/*
-	 * A kept native host may still have mounted storage on its working USB2 side: log
-	 * the PORTSC/LTSSM state without issuing a destructive connector replug.
+	 * Leave a kept host or an in-use disk on the working USB2 side alone.
 	 */
 	if (diag_only) {
 		dev_warn(appledwc->dev,
-			 "SuperSpeed side of %04x:%04x not back after kept sleep (PORTSC %#010x %#010x (%u), LTSSM %#010x)\n",
+			 "SuperSpeed side of %04x:%04x not back after sleep, replug skipped (PORTSC %#010x %#010x (%u), LTSSM %#010x)\n",
 			 le16_to_cpu(usb2->descriptor.idVendor),
 			 le16_to_cpu(usb2->descriptor.idProduct),
 			 portsc[0], portsc[1], nports, ltssm);
