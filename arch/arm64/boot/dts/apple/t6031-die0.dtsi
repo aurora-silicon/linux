@@ -628,6 +628,7 @@
 			<&ps_dprx>, <&ps_isp_secure>, <&ps_isp_be>,
 			<&ps_isp_clr>;
 		apple,dart-vm-size = <0x0 0xa0000000>;
+		apple,ane = <&ane0>;
 
 		status = "disabled";
 	};
