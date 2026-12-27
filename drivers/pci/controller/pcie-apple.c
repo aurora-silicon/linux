@@ -742,6 +742,8 @@ struct apple_pcie {
 	unsigned long		t6050_rescan;
 	/* Link back, but the old disconnected functions still need replacement. */
 	unsigned long		t6050_replace;
+	/* Replacement left an empty bus. Retry after a later kept wake. */
+	unsigned long		t6050_missing;
 	unsigned long		t6050_rp_restored;
 	/* This wake brought the radio's port back, its endpoint reset: the port stays up from here */
 	bool			t6050_woke;
@@ -6939,6 +6941,8 @@ static void apple_pcie_t6050_park_kept(struct apple_pcie *pcie)
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (!(pcie->t6050_keep & BIT(port->idx)) || (pcie->t6050_parked & BIT(port->idx)))
 			continue;
+		/* A dark wake may have queued a scan without a POST yet. */
+		pcie->t6050_rescan &= ~BIT(port->idx);
 		apple_pcie_t6050_park_port(pcie, port);
 		dev_dbg(pcie->dev, "port %d: parked for the sleep, its functions kept\n",
 			port->idx);
@@ -7110,7 +7114,7 @@ static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie
 			WRITE_ONCE(pcie->t6050_cold_lost,
 				   pcie->t6050_cold_lost & ~BIT(port->idx));
 		pcie->t6050_parked &= ~BIT(port->idx);
-		if (!kept)
+		if (!kept || (early && (pcie->t6050_missing & BIT(port->idx))))
 			pcie->t6050_rescan |= BIT(port->idx);
 	}
 	mutex_unlock(&pcie->lock);
@@ -7135,7 +7139,7 @@ static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie
 		return 0;
 	}
 	if (early && kept) {
-		/* No rescan calls enable_device() to undo the park on a kept link. */
+		/* Kept functions need their clock policy restored without a probe. */
 		mutex_lock(&pcie->lock);
 		apple_pcie_t6050_enable_cg(port);
 		mutex_unlock(&pcie->lock);
@@ -7202,6 +7206,8 @@ static void apple_pcie_t6050_cold_rescan(struct apple_pcie *pcie, struct apple_p
 	}
 	kfree(port->cold_rp_state);
 	port->cold_rp_state = NULL;
+	if (found)
+		pcie->t6050_missing &= ~BIT(port->idx);
 	pcie->t6050_rescan &= ~BIT(port->idx);
 	pcie->t6050_rp_restored &= ~BIT(port->idx);
 	dev_info(pcie->dev, "port %d: its functions %s after the sleep\n", port->idx,
@@ -7321,7 +7327,8 @@ static void apple_pcie_t6050_unpark_kept(struct apple_pcie *pcie,
 }
 
 /*
- * The late retry brought the link back. Replace the disconnected functions.
+ * After late training replace disconnected functions. On a later kept
+ * wake only scan an empty bus. A new child may already be active.
  * Radio recovery can take the recycle lock under the PCI rescan lock, so
  * finish training and drop the recycle lock before enumerating here.
  */
@@ -7350,21 +7357,29 @@ rescan:
 	     (pmcsr & PCI_PM_CTRL_STATE_MASK) != (__force u16)PCI_D0))
 		goto unlock;
 
-	if (!retry) {
+	if (pcie->t6050_replace & BIT(port->idx)) {
 		list_for_each_entry_safe_reverse(dev, tmp, &rp->subordinate->devices, bus_list) {
+			/* A scan after training may have added a live child. */
+			if (!pci_dev_is_disconnected(dev))
+				continue;
 			pci_stop_and_remove_bus_device(dev);
 			removed_any = true;
 		}
 		pcie->t6050_replace &= ~BIT(port->idx);
-		pci_restore_state(rp);
+		if (list_empty(&rp->subordinate->devices))
+			pci_restore_state(rp);
 	}
 	if (list_empty(&rp->subordinate->devices))
 		pci_rescan_bus(rp->subordinate);
 	found = !list_empty(&rp->subordinate->devices);
+	if (found)
+		pcie->t6050_missing &= ~BIT(port->idx);
+	else if (removed_any)
+		pcie->t6050_missing |= BIT(port->idx);
 	if (!found && removed_any && !retry) {
 		/*
-		 * A later successful keep won't scan this bus. Give the
-		 * missing endpoint one more link settling interval. Another
+		 * Give the missing endpoint one more link settling
+		 * interval before waiting for a later wake. Another
 		 * scan may populate the bus while the lock is dropped.
 		 */
 		pci_unlock_rescan_remove();
@@ -7397,7 +7412,14 @@ static void apple_pcie_t6050_unpark_cold(struct apple_pcie *pcie)
 		bool kept;
 
 		if (pcie->t6050_rescan & BIT(port->idx)) {
-			apple_pcie_t6050_cold_rescan(pcie, port);
+			if (pcie->t6050_keep & BIT(port->idx)) {
+				pcie->t6050_rescan &= ~BIT(port->idx);
+				if (!READ_ONCE(pcie->t6050_down) && !READ_ONCE(pcie->t6050_lost) &&
+				    !READ_ONCE(port->link_failed))
+					apple_pcie_t6050_kept_recover(pcie, port);
+			} else {
+				apple_pcie_t6050_cold_rescan(pcie, port);
+			}
 			continue;
 		}
 		if (!((pcie->t6050_parked | pcie->t6050_replace) & BIT(port->idx)))
