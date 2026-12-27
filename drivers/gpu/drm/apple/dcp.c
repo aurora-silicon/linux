@@ -9031,6 +9031,7 @@ void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
 	dcp_hdmi_disable(dcp);
 	disable_delayed_work_sync(&dcp->hdmi_settle_wq);
 	disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
+	disable_work_sync(&dcp->hdmi_reclaim_wq);
 	disable_delayed_work_sync(&dcp->link_recovery_wq);
 	disable_work_sync(&dcp->tb_event_work);
 	scoped_guard(mutex, &dcp->tb_event_lock) {
@@ -9056,6 +9057,7 @@ void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_delayed_work(&dcp->announce_wq);
 	enable_delayed_work(&dcp->hdmi_settle_wq);
 	enable_delayed_work(&dcp->hdmi_recheck_wq);
+	enable_work(&dcp->hdmi_reclaim_wq);
 	enable_delayed_work(&dcp->link_recovery_wq);
 	enable_work(&dcp->tb_event_work);
 	enable_work(&dcp->t8132_port_work);
@@ -11014,11 +11016,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * T8142 and T6041 run firmware 27 outside the H17G profile and blend
  * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
- * and cyans black on the panel): their primaries offer alpha formats only.
- * The T6050 panel blends it as alpha too but offers XRGB: the K114s blend
- * CRC of X = 0 is opaque black (linux#4453). The T8152 panel (J804) blends
- * it too and takes the property. These are the DCPs that send the opaque-X
- * property (iomfb_v27_opaque_x_id()).
+ * and cyans black on the panel): their primaries offer alpha formats only
+ * unless opaque-X is verified for the build. The T6050, T8152 (J804) and
+ * T8122 (J615) panels blend X as alpha too while offering XRGB (linux#4453,
+ * linux#7914) and are verified to accept A352 0x4f on firmware 27.2.
+ * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
+ * opt-in per verified chip.
  */
 VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 					 enum dcp_firmware_version fw_compat)
@@ -16330,6 +16333,18 @@ void dcp_dark_finish(struct platform_device *pdev)
 		dcp_s2r_dark_finish(dcp);
 }
 
+/* As at PM_POST_SUSPEND (dcp_s2r_pm_notify()), which then finds nothing left to do. */
+void dcp_dark_wake_end(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	if (!dcp)
+		return;
+	dcp_dark_finish(pdev);
+	if (!dcp->ext272)
+		dcp_v27_dark_replug_owed(dcp);
+}
+
 /*
  * A deep sleep powers a T8132 dcpext down whole (iomfb_m4_ext_stop()), and its
  * firmware starts again from reset after it. Firmware that starts with its
@@ -19159,6 +19174,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
 	.v27_early_stop = true,
 	.s2r_layout = &dcp_s2r_t8122,
 	.v27_idle_cache = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /* The internal panel only, through the 14.x or 27.2 IOMFB, as on T6030. */

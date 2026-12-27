@@ -432,6 +432,30 @@ bool pm_dark_wake_window(void)
 }
 EXPORT_SYMBOL_GPL(pm_dark_wake_window);
 
+static BLOCKING_NOTIFIER_HEAD(pm_dark_wake_end_chain);
+
+/**
+ * register_pm_dark_wake_end_notifier - Be told when a dark wake is given up.
+ * @nb: Notifier to call.
+ *
+ * The chain runs after the suspend that follows a dark wake failed, with every
+ * device resumed and user space still frozen. A driver whose resume left
+ * something out for the dark wake finishes it here if neither ->resume() nor
+ * ->complete() did, which is the case when the suspend failed before it
+ * prepared the device. User space then finds the same state as after any wake.
+ */
+int register_pm_dark_wake_end_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&pm_dark_wake_end_chain, nb);
+}
+EXPORT_SYMBOL_GPL(register_pm_dark_wake_end_notifier);
+
+int unregister_pm_dark_wake_end_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&pm_dark_wake_end_chain, nb);
+}
+EXPORT_SYMBOL_GPL(unregister_pm_dark_wake_end_notifier);
+
 void pm_consume_dark_wake(void)
 {
 	unsigned int irq;
@@ -717,6 +741,8 @@ static int enter_state(suspend_state_t state)
 		WRITE_ONCE(pm_dark_reentry, true);
 		error = suspend_devices_and_enter(state);
 		WRITE_ONCE(pm_dark_reentry, false);
+		if (error)
+			blocking_notifier_call_chain(&pm_dark_wake_end_chain, 0, NULL);
 	}
 
  Finish:
