@@ -7132,8 +7132,14 @@ static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie
 			 port->idx);
 		return 0;
 	}
-	if (early && !kept)
+	if (early && kept) {
+		/* No rescan calls enable_device() to undo the park on a kept link. */
+		mutex_lock(&pcie->lock);
+		apple_pcie_t6050_enable_cg(port);
+		mutex_unlock(&pcie->lock);
+	} else if (early) {
 		apple_pcie_t6050_restore_cold_root(pcie, port);
+	}
 	apple_pcie_port_enable_irq(port);
 	if (kept)
 		dev_info(pcie->dev, "port %d: link up again after the sleep in %lld ms, status %#x, in the %s resume, its functions kept\n",
