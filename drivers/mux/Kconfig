@@ -45,6 +45,7 @@ config MUX_ADGS1408
 config MUX_APPLE_DPXBAR
 	tristate "Apple Silicon Display Crossbar"
 	depends on ARCH_APPLE
+	select APPLE_DISPLAY_OPS
 	help
 	  Apple Silicon Display Crossbar multiplexer.
 

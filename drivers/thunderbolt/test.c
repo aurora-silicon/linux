@@ -6112,6 +6112,241 @@ static void tb_test_xdomain_resume_removed(struct kunit *test)
 	destroy_workqueue(tb->wq);
 }
 
+struct tb_test_switch_alloc_ctx {
+	struct tb_regs_switch_header config;
+	u8 upstream_port;
+};
+
+static struct tb_cfg_result tb_test_switch_alloc_sync(struct tb_ctl *ctl,
+						      struct tb_cfg_request *req,
+						      int timeout_msec)
+{
+	struct tb_test_switch_alloc_ctx *ctx = kunit_get_current_test()->priv;
+	const struct cfg_read_pkg *hdr = req->request;
+	struct cfg_write_pkg *reply = req->response;
+	struct tb_cfg_result res = {};
+
+	memset(reply, 0, req->response_size);
+	reply->header = hdr->header;
+	reply->addr = hdr->addr;
+	reply->addr.port = ctx->upstream_port;
+
+	if (hdr->addr.space == TB_CFG_SWITCH && hdr->addr.offset == 0 &&
+	    hdr->addr.length * 4 <= sizeof(ctx->config))
+		memcpy(reply->data, &ctx->config, hdr->addr.length * 4);
+
+	return res;
+}
+
+/*
+ * tb_switch_alloc() must reject upstream port numbers beyond max_port_number,
+ * and port 0 for non-root routers, before allocating or indexing sw->ports.
+ */
+static void tb_test_switch_alloc_upstream_port_bounds(struct kunit *test)
+{
+	struct tb_test_switch_alloc_ctx *ctx;
+	struct tb_switch *host, *sw;
+	struct tb_ctl *ctl;
+	struct tb_nhi *nhi;
+	struct device *dev;
+	struct tb *tb;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = kunit_device_register(test, "tb-test-sw-alloc");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	ctl = kunit_kzalloc(test, tb_test_ctl_size(), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctl);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	host = alloc_host(test);
+	KUNIT_ASSERT_NOT_NULL(test, host);
+
+	nhi->dev = dev;
+	tb->nhi = nhi;
+	tb->ctl = ctl;
+	host->tb = tb;
+	host->dev.type = &tb_switch_type;
+
+	ctx->config.vendor_id = 0x8086;
+	ctx->config.device_id = PCI_DEVICE_ID_INTEL_TITAN_RIDGE_2C_BRIDGE;
+	ctx->config.max_port_number = 4;
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, tb_cfg_request_sync,
+				   tb_test_switch_alloc_sync);
+
+	/* Device router with upstream_port > max_port_number is rejected. */
+	ctx->upstream_port = 5;
+	sw = tb_switch_alloc(tb, &host->dev, 0x1);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(sw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(sw), -EINVAL);
+
+	ctx->upstream_port = 63;
+	sw = tb_switch_alloc(tb, &host->dev, 0x1);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(sw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(sw), -EINVAL);
+
+	/* Device router with upstream_port == 0 is rejected. */
+	ctx->upstream_port = 0;
+	sw = tb_switch_alloc(tb, &host->dev, 0x1);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(sw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(sw), -EINVAL);
+
+	/* Root router with upstream_port > max_port_number is rejected. */
+	ctx->upstream_port = 5;
+	sw = tb_switch_alloc(tb, dev, 0);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(sw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(sw), -EINVAL);
+
+	/* Root router with upstream_port == 0 succeeds. */
+	ctx->upstream_port = 0;
+	sw = tb_switch_alloc(tb, dev, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(sw));
+	KUNIT_EXPECT_PTR_EQ(test, tb_upstream_port(sw), &sw->ports[0]);
+	tb_switch_put(sw);
+
+	/* Device router with valid upstream_port in 1..max_port_number succeeds. */
+	ctx->upstream_port = 1;
+	sw = tb_switch_alloc(tb, &host->dev, 0x1);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(sw));
+	KUNIT_EXPECT_PTR_EQ(test, tb_upstream_port(sw), &sw->ports[1]);
+	tb_switch_put(sw);
+
+	kunit_device_unregister(test, dev);
+}
+
+static struct tb_switch *tb_test_alloc_lane_switch(struct kunit *test,
+						   const char *name,
+						   u8 max_port)
+{
+	struct device *dev = kunit_device_register(test, name);
+	struct tb_switch *sw;
+	struct tb_nhi *nhi;
+	struct tb *tb;
+	int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+
+	nhi->dev = dev;
+	tb->nhi = nhi;
+	sw->tb = tb;
+	sw->config.max_port_number = max_port;
+	sw->config.upstream_port_number = 1;
+	sw->config.route_lo = 1;
+	sw->ports = kunit_kcalloc(test, max_port + 1, sizeof(*sw->ports),
+				  GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw->ports);
+
+	for (i = 0; i <= max_port; i++) {
+		sw->ports[i].sw = sw;
+		sw->ports[i].port = i;
+		if (i)
+			sw->ports[i].config.type = TB_TYPE_PORT;
+	}
+
+	return sw;
+}
+
+/*
+ * tb_switch_default_link_ports() must clear asymmetric, duplicate-link_nr,
+ * non-lane, or disabled dual-link pairings before applying default pairing,
+ * preventing upstream topology cycles and duplicate primary downstream lanes.
+ */
+static void tb_test_switch_default_link_ports_validation(struct kunit *test)
+{
+	struct tb_switch *sw;
+
+	/*
+	 * Asymmetric upstream pairing (port 1 -> port 2, port 2 unlinked) would
+	 * otherwise let default pairing link 2 <-> 3 and make port 2 look like
+	 * a downstream port, creating a parent -> sw -> parent cycle.
+	 */
+	sw = tb_test_alloc_lane_switch(test, "tb-link-asym", 4);
+	sw->ports[1].dual_link_port = &sw->ports[2];
+	sw->ports[1].link_nr = 0;
+	tb_switch_default_link_ports(sw);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[1].dual_link_port, &sw->ports[2]);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[2].dual_link_port, &sw->ports[1]);
+	KUNIT_EXPECT_EQ(test, (u8)sw->ports[1].link_nr, 0);
+	KUNIT_EXPECT_EQ(test, (u8)sw->ports[2].link_nr, 1);
+	KUNIT_EXPECT_TRUE(test, tb_is_upstream_port(&sw->ports[1]));
+	KUNIT_EXPECT_TRUE(test, tb_is_upstream_port(&sw->ports[2]));
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[3].dual_link_port, &sw->ports[4]);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[4].dual_link_port, &sw->ports[3]);
+	KUNIT_EXPECT_EQ(test, (u8)sw->ports[3].link_nr, 0);
+	KUNIT_EXPECT_EQ(test, (u8)sw->ports[4].link_nr, 1);
+
+	/*
+	 * Duplicate primary link_nr (both 0) on downstream pair 3 <-> 4 would
+	 * cause tb_port_has_remote() to match both lanes and double-remove.
+	 */
+	sw = tb_test_alloc_lane_switch(test, "tb-link-dup0", 4);
+	sw->ports[3].dual_link_port = &sw->ports[4];
+	sw->ports[3].link_nr = 0;
+	sw->ports[4].dual_link_port = &sw->ports[3];
+	sw->ports[4].link_nr = 0;
+	tb_switch_default_link_ports(sw);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[3].dual_link_port, &sw->ports[4]);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[4].dual_link_port, &sw->ports[3]);
+	KUNIT_EXPECT_NE(test, (u8)sw->ports[3].link_nr, (u8)sw->ports[4].link_nr);
+
+	/* Duplicate secondary link_nr (both 1) is also cleared and re-paired. */
+	sw = tb_test_alloc_lane_switch(test, "tb-link-dup1", 4);
+	sw->ports[3].dual_link_port = &sw->ports[4];
+	sw->ports[3].link_nr = 1;
+	sw->ports[4].dual_link_port = &sw->ports[3];
+	sw->ports[4].link_nr = 1;
+	tb_switch_default_link_ports(sw);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[3].dual_link_port, &sw->ports[4]);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[4].dual_link_port, &sw->ports[3]);
+	KUNIT_EXPECT_NE(test, (u8)sw->ports[3].link_nr, (u8)sw->ports[4].link_nr);
+
+	/* Pairing to a non-lane or disabled adapter is cleared, never re-linked. */
+	sw = tb_test_alloc_lane_switch(test, "tb-link-nonlane", 4);
+	sw->ports[2].config.type = TB_TYPE_PCIE_DOWN;
+	sw->ports[1].dual_link_port = &sw->ports[2];
+	sw->ports[1].link_nr = 0;
+	sw->ports[2].dual_link_port = &sw->ports[1];
+	sw->ports[2].link_nr = 1;
+	sw->ports[4].disabled = true;
+	sw->ports[3].dual_link_port = &sw->ports[4];
+	sw->ports[3].link_nr = 0;
+	sw->ports[4].dual_link_port = &sw->ports[3];
+	sw->ports[4].link_nr = 1;
+	tb_switch_default_link_ports(sw);
+	KUNIT_EXPECT_NULL(test, sw->ports[1].dual_link_port);
+	KUNIT_EXPECT_NULL(test, sw->ports[2].dual_link_port);
+	KUNIT_EXPECT_NULL(test, sw->ports[3].dual_link_port);
+	KUNIT_EXPECT_NULL(test, sw->ports[4].dual_link_port);
+	KUNIT_EXPECT_EQ(test, (u8)sw->ports[1].link_nr, 0);
+	KUNIT_EXPECT_EQ(test, (u8)sw->ports[3].link_nr, 0);
+
+	/* Valid non-adjacent symmetric DROM pairing is preserved. */
+	sw = tb_test_alloc_lane_switch(test, "tb-link-valid", 4);
+	sw->ports[1].dual_link_port = &sw->ports[4];
+	sw->ports[1].link_nr = 0;
+	sw->ports[4].dual_link_port = &sw->ports[1];
+	sw->ports[4].link_nr = 1;
+	sw->ports[2].dual_link_port = &sw->ports[3];
+	sw->ports[2].link_nr = 0;
+	sw->ports[3].dual_link_port = &sw->ports[2];
+	sw->ports[3].link_nr = 1;
+	tb_switch_default_link_ports(sw);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[1].dual_link_port, &sw->ports[4]);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[4].dual_link_port, &sw->ports[1]);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[2].dual_link_port, &sw->ports[3]);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[3].dual_link_port, &sw->ports[2]);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_apple_right_dpin_wiring),
 	KUNIT_CASE(tb_test_dp_reduce_bandwidth_shared),
@@ -6211,6 +6446,8 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_path_discover_hop_disabled),
 	KUNIT_CASE(tb_test_cfg_match),
 	KUNIT_CASE(tb_test_cfg_seq_roll),
+	KUNIT_CASE(tb_test_switch_alloc_upstream_port_bounds),
+	KUNIT_CASE(tb_test_switch_default_link_ports_validation),
 	{ }
 };
 
