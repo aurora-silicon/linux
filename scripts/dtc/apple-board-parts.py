@@ -53,7 +53,6 @@ KNOWN = {
     ("speakers", "j624"): "no speaker support on the iMacs yet",
     ("speakers", "j833ct"): "no speaker support on the iMacs yet",
     ("speakers", "j773s"): "described, but switched off until its protection is ready",
-    ("speakers", "j873s"): "not described yet",
     ("speakers", "j700"): "has a plain amplifier, described as audio-amplifier",
     ("speakers", "j804"): "not described yet, linux#7927",
     ("camera", "j804"): "not described yet, linux#7927",
