@@ -658,6 +658,7 @@ static int mt_set_mac_address(struct net_device *netdev, void *address)
 
 static const struct net_device_ops mt_net_ops = {
 	.ndo_open = mt_net_open, .ndo_stop = mt_net_stop, .ndo_start_xmit = mt_net_xmit,
+	.ndo_tx_timeout = mt_data_timeout,
 	.ndo_set_mac_address = mt_set_mac_address,
 };
 
