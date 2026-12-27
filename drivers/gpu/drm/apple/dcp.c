@@ -3295,16 +3295,6 @@ static bool dcp_connect_admitted_locked(struct apple_dcp *dcp,
 	return !session || !session->cookie || !dcp_tb_tunnel_withdrawn(dcp, 0);
 }
 
-static bool dcp_connect_admitted(struct apple_dcp *dcp,
-				 const struct dcp_fabric_session *session,
-				 bool cable, bool recovery)
-{
-	if (!session)
-		return true;
-	guard(mutex)(&dcp->hpd_mutex);
-	return dcp_connect_admitted_locked(dcp, session, cable, recovery);
-}
-
 /*
  * The DPTX calls of a Thunderbolt tunnel's connect go out only while the
  * provider admits the session's binding. The provider revokes a binding
@@ -3839,31 +3829,26 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 			goto out_withdraw;
 	}
 	/*
-	 * Still admitted: a binding revoked during the wait leaves the display
-	 * to its detach, which releases it.
+	 * Check the session and publish its handshake under the same lock.
+	 * DPMS can otherwise release this link and start another on the
+	 * same port before the old worker marks it ready for audio.
 	 */
-	if (!dcp_connect_admitted(dcp, session, cable, recovery))
-		return -ESTALE;
-	if (dcp->external) {
-		/*
-		 * The port must still have its display: a Type-C cable, or HPD
-		 * on the fixed HDMI output, which has no cable flag.
-		 */
-		mutex_lock(&dcp->hpd_mutex);
-		if (!dcp->dptxport[port].connected ||
-		    !(READ_ONCE(dcp->typec_cable_connected) || dcp_hdmi_port_attached(dcp)) ||
-		    READ_ONCE(dcp->crashed)) {
-			mutex_unlock(&dcp->hpd_mutex);
-			return -ENOLINK;
-		}
-		smp_store_release(&dcp->external_link_ready, true);
-		mutex_unlock(&dcp->hpd_mutex);
-	} else if (!port && dcp_is_v27_external(dcp)) {
-		/* The second port of a tiled display does not own the audio jack. */
-		guard(mutex)(&dcp->hpd_mutex);
-		if (dcp->dptxport[0].connected && !READ_ONCE(dcp->crashed)) {
-			/* Publish the handshake to av_native_sink_present(). */
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		if (!dcp_connect_admitted_locked(dcp, session, cable, recovery))
+			return -ESTALE;
+		if (dcp->external) {
+			/* A Type-C cable or, for fixed HDMI, an asserted HPD. */
+			if (!dcp->dptxport[port].connected ||
+			    !(READ_ONCE(dcp->typec_cable_connected) ||
+			      dcp_hdmi_port_attached(dcp)) ||
+			    READ_ONCE(dcp->crashed))
+				return -ENOLINK;
 			smp_store_release(&dcp->external_link_ready, true);
+		} else if (!port && dcp_is_v27_external(dcp)) {
+			if (dcp->dptxport[0].connected && !READ_ONCE(dcp->crashed)) {
+				/* Publish the primary handshake to av_native_sink_present(). */
+				smp_store_release(&dcp->external_link_ready, true);
+			}
 		}
 	}
 
