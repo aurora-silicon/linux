@@ -610,9 +610,14 @@ impl Drop for QidHold {
     }
 }
 
+/// The longest compute timeout a client can ask for.
+pub(crate) const COMPUTE_WAIT_MAX_MS: u32 = 60_000;
+
 fn compute_wait_ms(compute_timeout_ms: u32) -> u32 {
-    let base = crate::module_parameters::hang_timeout_ms.value().clamp(500, 60_000);
-    if compute_timeout_ms != 0 { compute_timeout_ms.clamp(500, 60_000) } else { base }
+    let base = crate::module_parameters::hang_timeout_ms.value().clamp(500, COMPUTE_WAIT_MAX_MS);
+    if compute_timeout_ms != 0 {
+        compute_timeout_ms.clamp(500, COMPUTE_WAIT_MAX_MS)
+    } else { base }
 }
 
 enum ClassicComputeOutcome {
