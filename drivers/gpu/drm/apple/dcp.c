@@ -8894,8 +8894,6 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	if (of_device_is_compatible(dev->of_node, "apple,t8122-dcpext")) {
 		if (dcp_ext26_admitted(dev->of_node))
 			return DCP_FIRMWARE_H17P;
-		if (apple_t8122_dcpext_v27_2(dev->of_node))
-			return dcp_v27_method_table(dev, compat_str);
 		if (!strcmp(compat_str, "14.7.0"))
 			return DCP_FIRMWARE_V_14_7_TEMPLATE;
 		dev_err(dev, "T8122 external display not started: DCP firmware-compat %s is neither 14.7.0 nor the 27.2 image\n",
@@ -8904,8 +8902,6 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	}
 
 	if (of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
-		if (apple_t6031_dcpext_v27_2(dev->of_node))
-			return dcp_v27_method_table(dev, compat_str);
 		if (!strcmp(compat_str, "14.7.0"))
 			return DCP_FIRMWARE_V_14_7;
 		dev_err(dev, "T6031 external display not started: DCP firmware-compat %s is neither 14.7.0 nor the 27.2 image\n",
@@ -8942,14 +8938,6 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	else if (strncmp(compat_str, "14.7.0", sizeof(compat_str)) == 0 &&
 		(strncmp(fw_str, "14.7.0", sizeof(compat_str)) == 0))
 		return DCP_FIRMWARE_V_14_7_TEMPLATE;
-
-	/*
-	 * The loader reports the method ABI for each DCP. Legacy match data
-	 * leaves the ABI to this property, so accept a complete table here
-	 * when the reported ABI has no legacy implementation.
-	 */
-	if (iomfb_v27_methods(compat_str))
-		return dcp_v27_method_table(dev, compat_str);
 
 	dev_err(dev, "DCP firmware-compat %s (FW: %s) is not supported\n",
 		compat_str, fw_str);
