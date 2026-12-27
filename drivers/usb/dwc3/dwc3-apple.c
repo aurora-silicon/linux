@@ -2165,12 +2165,14 @@ static int dwc3_apple_recover(struct dwc3_apple *appledwc)
 
 	lockdep_assert_held(&appledwc->lock);
 	/* TEST (J714s): the T6050 PHY's result tries the mode's start and the release again. */
-	if (appledwc->sleep_t6050)
+	if (appledwc->sleep_t6050) {
 		ret = dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_RESULT);
-	else if (appledwc->sleep_restart)
+	} else {
+		/* Finish clears sleep_restart even if the T6040 PHY still holds reset. */
 		ret = apple_t6040_atcphy_sleep_recover(appledwc->usb2_phy);
-	else
-		ret = apple_atcphy_sleep_recover(appledwc->usb2_phy);
+		if (ret == -EOPNOTSUPP)
+			ret = apple_atcphy_sleep_recover(appledwc->usb2_phy);
+	}
 	if (ret < 0) {
 		appledwc->sleep_dead = true;
 		dev_err(appledwc->dev, "USB host still unpowered: sleep refused (%d)\n", ret);
