@@ -1892,6 +1892,12 @@ static void dwc3_apple_hub_check(struct work_struct *work)
 	    appledwc->state != DWC3_APPLE_HOST || dwc3_apple_hub_present(appledwc))
 		return;
 
+	/* Restarting xHCI also disconnects disks on its SuperSpeed root. */
+	if (dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL)) {
+		dev_warn(appledwc->dev, "hub still missing after sleep, disk in use, keeping host\n");
+		return;
+	}
+
 	dev_warn(appledwc->dev, "hub not back after the sleep: starting the host again\n");
 	ret = dwc3_apple_exit(appledwc);
 	if (ret) {
