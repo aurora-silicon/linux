@@ -5779,6 +5779,17 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 	return __dcp_dptx_connect_oob(platform_get_drvdata(pdev), port, NULL);
 }
 
+/* Wake only the revoked worker, including a wait on the second tile. */
+static void dcp_typec_wake_reconnect_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->hpd_mutex);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(dcp->dptxport); i++) {
+		if (dcp->dptxport[i].reconnect_target)
+			complete(dcp->dptxport[i].reconnect_target);
+	}
+}
+
 /*
  * DPMS turns a Type-C output's CRTC off (dcp_poweroff()). Under hpd_mutex:
  * a connect of the reconnect work that must not wake the CRTC checks it
@@ -5800,11 +5811,7 @@ static void dcp_typec_crtc_turned_off(struct apple_dcp *dcp)
 			if (!dcp_typec_sessionless(dcp)) {
 				dcp->typec_reconnect_parked = true;
 				dcp->typec_reconnect_cancelled = true;
-				/* The worker may be waiting on the second tile. */
-				for (unsigned int i = 0; i < ARRAY_SIZE(dcp->dptxport); i++) {
-					if (dcp->dptxport[i].reconnect_target)
-						complete(dcp->dptxport[i].reconnect_target);
-				}
+				dcp_typec_wake_reconnect_locked(dcp);
 			}
 		}
 	}
@@ -6092,8 +6099,11 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 			dcp_relink_probe_reattach(&dcp->relink,
 						  dcp->typec_generation);
 	}
-	if (checked)
+	if (checked) {
+		/* The inline connect will redirect the link reply away from the worker. */
+		dcp_typec_wake_reconnect_locked(dcp);
 		session = dcp_session_locked(dcp);
+	}
 	cancel_delayed_work(&dcp->typec_reconnect_wq);
 	cancel_delayed_work(&dcp->placeholder_edid_wq);
 	if (dcp->avep)
