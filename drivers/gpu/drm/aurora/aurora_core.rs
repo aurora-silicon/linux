@@ -3433,8 +3433,8 @@ mod tests {
             let dir = board.dir_entries() as usize;
             for is_render in [true, false] {
                 let (gva, slot, blocks) = if is_render {
-                    (queue::M5_RENDER_POOL_ARENA.start, 131, 18)
-                } else { (0x84_0000_0000, 32, resources::DEFAULT_POOL_BLOCKS) };
+                    (target::M5_POOL_ARENA.start, 131, 18)
+                } else { (target::M5_DEFAULT_POOLS, 32, resources::DEFAULT_POOL_BLOCKS) };
                 let lay = queue::SksmPoolLayout::m5_with_blocks(board, is_render, gva, blocks);
                 eqs!(lay.blk_bytes => board.block_bytes(), (dir * 8) % chip::PAGE_SIZE => 0,
                     lay.table_bytes => dir * 8 + chip::PAGE_SIZE);
@@ -9310,11 +9310,11 @@ mod tests {
             empty.stages => [stg(0x54b, 122), stg(0x54b, 122)],
             (empty.minimum_bytes, empty.ideal_bytes) => (mib(44), mib(72)),
             (max_e.minimum_bytes, max_e.ideal_bytes) => (mib(88), mib(144)),
-            fits(&chip::M5_J716C, 1024) => Err(ENOMEM),
         );
         checks!(
             fits(&chip::M5_J714, 18).is_ok(), fits(&chip::M5_J714, 1024).is_ok(),
-            fits(&chip::M5_J716C, 18).is_ok(),
+            fits(&chip::M5_J716C, 18).is_ok(), fits(&chip::M5_J716C, 1024).is_ok(),
+            fits(&chip::M5_J775D, 1023).is_ok(),
         );
         let vtx = |p, s| Ok(RenderProgram::Vertex(FragmentStorage {
             primary_bytes: p, secondary_bytes: s, ..Default::default()

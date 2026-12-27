@@ -1833,6 +1833,21 @@ pub(crate) fn g17p_pool_window(
     }
 }
 
+/// Dynamic SKSM pool VA windows for `spec`: one 48 GiB unified arena on M5/M6
+/// (`target::M5_POOL_ARENA`), the two G17P lower-window gaps on G17P (`g17p_pool_window`), and
+/// empty ranges on Classic/Tier 3.
+pub(crate) fn sksm_pool_windows(
+    spec: &crate::chip::ChipSpec, clusters: u32,
+) -> [core::ops::Range<u64>; 2] {
+    if spec.is_m5_family() {
+        [crate::target::M5_POOL_ARENA, 0..0]
+    } else if spec.is_classic_or_tier3() {
+        [0..0, 0..0]
+    } else {
+        g17p_pool_window(spec, clusters)
+    }
+}
+
 pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
     let total = u64::try_from(SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total)
         .map_err(|_| E2BIG)?;
@@ -1980,14 +1995,11 @@ fn m5_render_usage(support: u64, slot: usize) -> (usize, [u64; 2]) {
 }
 
 const M5_RENDER_CTRL_END: u64 = 0x81_0000_0000 + 32 * 0x0800_0000;
-pub(crate) const M5_RENDER_POOL_ARENA: core::ops::Range<u64> = 0x82_0000_0000..0x84_0000_0000;
-const _: () = {
-    assert!(M5_RENDER_POOL_ARENA.start >= 0x81_0000_0000 + 32 * 0x0800_0000);
-    assert!(M5_RENDER_POOL_ARENA.end <= crate::target::M5_DEFAULT_POOLS);
-};
 
 pub(crate) fn m5_render_pool_fits(geometry: &PoolGeometry) -> Result {
-    if geometry.backing_bytes()? as u64 > M5_RENDER_POOL_ARENA.end - M5_RENDER_POOL_ARENA.start {
+    if geometry.backing_bytes()? as u64
+        > crate::target::M5_POOL_ARENA.end - crate::target::M5_POOL_ARENA.start
+    {
         return Err(ENOMEM);
     }
     Ok(())
@@ -1995,7 +2007,9 @@ pub(crate) fn m5_render_pool_fits(geometry: &PoolGeometry) -> Result {
 
 const _: () = {
     assert!(crate::target::M5_DEFAULT_POOLS >= M5_RENDER_CTRL_END);
-    assert!(crate::target::M5_POOL_ARENA_START < M5_CANONICAL_RESV_END);
+    assert!(crate::target::M5_POOL_ARENA.start == crate::target::M5_POOL_ARENA_START);
+    assert!(crate::target::M5_POOL_ARENA.end == M5_CANONICAL_RESV_END);
+    assert!(crate::target::M5_POOL_ARENA.start < crate::target::M5_POOL_ARENA.end);
     let max = SksmPoolLayout::m5_with_blocks(&crate::chip::M5_J716C, false, 0, DEFAULT_POOL_BLOCKS);
     let pro = SksmPoolLayout::m5_with_blocks(&crate::chip::M5_J714, false, 0, DEFAULT_POOL_BLOCKS);
     let ultra =
@@ -16340,13 +16354,17 @@ impl Queue {
             let pool0 = SksmPoolLayout::g17p_with_blocks(render, 0, blocks);
             let bytes = pool0.total as u64;
             let table_bytes = pool0.table_bytes;
-            let obj = match GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes) {
+            let obj = match GrownObj::new_sksm_pool(
+                ddev, &self.fw, &self.vm, bytes, table_bytes, render,
+            ) {
                 Ok(obj) => obj,
                 Err(e) if e == ENOSPC => {
                     let me = Some(core::ptr::from_ref(self));
                     let mut obj = Err(e);
                     if vacate_idle_open_g17p_compute_pools(&self.fw, me, false).0 > 0 {
-                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes);
+                        obj = GrownObj::new_sksm_pool(
+                            ddev, &self.fw, &self.vm, bytes, table_bytes, render,
+                        );
                     }
                     /* Then the render pools of other open clients, least recently used first,
                      * one at a time, until this placement fits, holding the park turn so that
@@ -16382,7 +16400,9 @@ impl Queue {
                             drop(turn.take());
                             fsleep(Delta::from_micros(500));
                         }
-                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes);
+                        obj = GrownObj::new_sksm_pool(
+                            ddev, &self.fw, &self.vm, bytes, table_bytes, render,
+                        );
                     }
                     drop(turn);
                     obj.map_err(trace_err)?

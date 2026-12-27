@@ -35,7 +35,7 @@ use crate::shim::{self, AppleMbox, IoRegion};
 use crate::t6040_v26b123 as v26;
 use crate::target::tvb::HeapHistory;
 use crate::target::{
-    target_arena_end, target_arena_start, tvb, PoolArenaStats, VaArena, M5_POOL_ARENA_START,
+    target_arena_end, target_arena_start, tvb, PoolArenaStats, VaArena,
 };
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW,
@@ -6246,9 +6246,7 @@ pub(crate) struct Firmware {
     #[pin]
     sksm_target_arena: Mutex<VaArena>,
     #[pin]
-    m5_pool_arena: Mutex<VaArena>,
-    #[pin]
-    sksm_render_pool_arena: Mutex<VaArena>,
+    sksm_pool_arenas: Mutex<[VaArena; 2]>,
     #[pin]
     sksm_tvb_queue: SpinLockIrq<KBox<TvbGrowQueue>>,
     #[pin]
@@ -6799,20 +6797,7 @@ impl Firmware {
         );
         let g18_dir_lanes = crate::hal400::sma_dir_lanes(g18_sma_masks);
         let g18_cores_per_cluster = topo.num_cores_per_cluster;
-        let (m5_pool_start, m5_pool_end, render_pool_start, render_pool_end) =
-            if spec.is_m5_family() {
-                (
-                    M5_POOL_ARENA_START,
-                    crate::vm::M5_CANONICAL_RESV_END,
-                    crate::queue::M5_RENDER_POOL_ARENA.start,
-                    crate::queue::M5_RENDER_POOL_ARENA.end,
-                )
-            } else if spec.is_classic_or_tier3() {
-                (0, 0, 0, 0)
-            } else {
-                let w = crate::queue::g17p_pool_window(spec, topo.num_clusters_total);
-                (w[0].start, w[0].end, w[1].start, w[1].end)
-            };
+        let pool_windows = crate::queue::sksm_pool_windows(spec, topo.num_clusters_total);
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
@@ -6960,10 +6945,10 @@ impl Firmware {
                     target_arena_start(spec.is_m5_family(), spec.is_g17p_silicon()),
                     target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon()),
                 )),
-                m5_pool_arena <- new_mutex!(VaArena::new(m5_pool_start, m5_pool_end)),
-                sksm_render_pool_arena <- new_mutex!(VaArena::new(
-                    render_pool_start, render_pool_end,
-                )),
+                sksm_pool_arenas <- new_mutex!([
+                    VaArena::new(pool_windows[0].start, pool_windows[0].end),
+                    VaArena::new(pool_windows[1].start, pool_windows[1].end),
+                ]),
                 sksm_tvb_queue <- new_spinlock_irq!(sksm_tvb_queue_init),
                 vacated_pools <- new_spinlock_irq!(vacated_pools_init),
                 classic_tx <- new_spinlock_irq!(classic_tx_init),
@@ -14413,35 +14398,33 @@ impl Firmware {
 
     pub(crate) fn free_target_va(&self, gva: u64) { self.sksm_target_arena.lock().free(gva); }
 
-    pub(crate) fn alloc_pool_va(&self, bytes: u64, align: u64) -> Result<u64> {
-        self.m5_pool_arena.lock().alloc(bytes, align)
-    }
-
-    pub(crate) fn free_pool_va(&self, gva: u64) { self.m5_pool_arena.lock().free(gva); }
-
-    pub(crate) fn alloc_render_pool_va(&self, bytes: u64, align: u64) -> Result<u64> {
-        self.sksm_render_pool_arena.lock().alloc(bytes, align)
-    }
-
-    pub(crate) fn free_render_pool_va(&self, gva: u64) {
-        self.sksm_render_pool_arena.lock().free(gva);
-    }
-
-    pub(crate) fn alloc_g17p_pool_va(&self, bytes: u64) -> Result<Option<u64>> {
-        if let Some(va) = self.m5_pool_arena.lock().try_alloc(bytes, PAGE_SIZE as u64)? {
-            return Ok(Some(va));
+    pub(crate) fn alloc_sksm_pool_va(
+        &self, bytes: u64, align: u64, top_down: bool,
+    ) -> Result<Option<u64>> {
+        let mut arenas = self.sksm_pool_arenas.lock();
+        for arena in arenas.iter_mut() {
+            let va = if top_down {
+                arena.try_alloc_top(bytes, align)?
+            } else {
+                arena.try_alloc(bytes, align)?
+            };
+            if va.is_some() {
+                return Ok(va);
+            }
         }
-        self.sksm_render_pool_arena.lock().try_alloc(bytes, PAGE_SIZE as u64)
+        Ok(None)
     }
 
-    pub(crate) fn free_g17p_pool_va(&self, gva: u64) {
-        let mut first = self.m5_pool_arena.lock();
-        if first.contains(gva) {
-            first.free(gva);
-        } else {
-            drop(first);
-            self.sksm_render_pool_arena.lock().free(gva);
+    pub(crate) fn free_sksm_pool_va(&self, gva: u64) {
+        let mut arenas = self.sksm_pool_arenas.lock();
+        for arena in arenas.iter_mut() {
+            if arena.contains(gva) {
+                arena.free(gva);
+                break;
+            }
         }
+        drop(arenas);
+        self.progress_notify();
         self.request_event_pass();
     }
 
@@ -14452,9 +14435,8 @@ impl Firmware {
     pub(crate) fn ledger(&self) -> &crate::gem::Ledger { &self.ledger }
 
     pub(crate) fn pool_arena_stats(&self) -> PoolArenaStats {
-        let first = self.m5_pool_arena.lock();
-        let second = self.sksm_render_pool_arena.lock();
-        PoolArenaStats::from_arenas(&[&*first, &*second])
+        let arenas = self.sksm_pool_arenas.lock();
+        PoolArenaStats::from_arenas(&[&arenas[0], &arenas[1]])
     }
 
     pub(crate) fn trace_pool_refused(
