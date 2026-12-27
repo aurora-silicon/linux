@@ -53,39 +53,29 @@ mod suite {
         v
     }
 
-    /// The fragment kick the tiling of each of a pair's renders waits for, on Classic and on a
-    /// HAL200 queue's only pair. A step is a render's `ta_prior_render` and `frag_prior_render`,
-    /// what the pair had retired by then and the wait, both as the render's place from 1. Kicks
-    /// start past `base`.
+    /// The fragment kick the tiling of each of a pair's renders waits for on a HAL200 queue's
+    /// only pair (which has no FS-ring fragment barrier and therefore inherits `TilingWaits`).
+    /// A step is a render's `ta_prior_render` and `frag_prior_render`, what the pair had retired
+    /// by then and the wait, both as the render's place from 1. Kicks start past `base`.
     fn check_tiling_waits(base: u64, steps: &[(u64, u64, u64, u64)]) {
         use queue::RenderMark;
-        for classic in [true, false] {
-            let mut log = ok!(queue::RenderLog::new());
-            let mut tiling = queue::TilingWaits::default();
-            let mut c = ring::DecodedCmd::zeroed();
-            for (seq, &(ta, frag, retired, want)) in (1u64..).zip(steps) {
-                c.rseq = seq;
-                c.render.ta_prior_render = ta;
-                c.render.frag_prior_render = frag;
-                /* A Classic kick is its stamp and the mark names the pipe. HAL200 has both. */
-                let stamp = if classic { 3 } else { 40 + seq };
-                let own = RenderMark { seq, kick: base + seq, stamp, pair: 0, initbm: false };
-                let at = |n: u64| (n != 0).then_some(base + n);
-                if classic {
-                    let got = queue::classic_ta_fs_wait(
-                        &log, &c, own, &mut tiling, base + retired, false,
-                    );
-                    eqs!(got => at(want).map(|kick| (kick as u32) << 8));
-                } else {
-                    let through = queue::hal200_ta_through(&log, &c, 0, 40 + retired);
-                    let newest = (own.kick - 1, stamp - 1);
-                    let got = queue::hal200_ta_fs_wait(
-                        &c, through, &mut tiling, newest, 40 + retired,
-                    );
-                    eqs!(got => at(want));
-                }
-                log.note(own);
-            }
+        let mut log = ok!(queue::RenderLog::new());
+        let mut tiling = queue::TilingWaits::default();
+        let mut c = ring::DecodedCmd::zeroed();
+        for (seq, &(ta, frag, retired, want)) in (1u64..).zip(steps) {
+            c.rseq = seq;
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            let stamp = 40 + seq;
+            let own = RenderMark { seq, kick: base + seq, stamp, pair: 0, initbm: false };
+            let at = |n: u64| (n != 0).then_some(base + n);
+            let through = queue::hal200_ta_through(&log, &c, 0, 40 + retired);
+            let newest = (own.kick - 1, stamp - 1);
+            let got = queue::hal200_ta_fs_wait(
+                &c, through, &mut tiling, newest, 40 + retired,
+            );
+            eqs!(got => at(want));
+            log.note(own);
         }
     }
 
@@ -2423,6 +2413,45 @@ mod suite {
             run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 1, 0), (0, 2, 1, 2), (0, 3, 2, 0)]);
             /* What it names still runs, but all that tiling could have waited for retired. */
             run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 1, 2, 0)]);
+        }
+    }
+
+    /// On Classic, `classic_ta_fs_wait` tracks only `ta_prior_render` without inheriting
+    /// `TilingWaits`, while `classic_fs_prior_wait` places `frag_prior_render` on `CL_R_FS_RING_OFF`.
+    #[test]
+    fn test_classic_split_ta_fs_sequence() {
+        use queue::RenderMark;
+        for base in [0u64, 0xff_fffe, 0xff_fffd, 0xff_fffc] {
+            let mut log = ok!(queue::RenderLog::new());
+            let mut c = ring::DecodedCmd::zeroed();
+            let steps: &[(u64, u64, u64, u64, u64)] = &[
+                /* (ta, frag, retired, want_ta_kick, want_fs_kick) */
+                (0, 0, 0, 0, 0),
+                (0, 0, 0, 0, 0),
+                /* Render 3 waits on render 1 in TA (which also covers frag=2). */
+                (2, 2, 0, 1, 0),
+                /* Render 4 has ta=0, frag=2: TA does not inherit render 3's wait; FS waits on 2. */
+                (0, 2, 0, 0, 2),
+                /* Render 5 has ta=4, frag=1: TA waits on 1, FS waits on 4 (full TA || 3D). */
+                (4, 1, 0, 1, 4),
+                /* Render 6 has ta=0, frag=1: TA runs free, FS waits on 5. */
+                (0, 1, 0, 0, 5),
+                /* Render 7 with render 2 retired: ta=5 -> retired (None), frag=1 -> FS waits on 6. */
+                (5, 1, 2, 0, 6),
+            ];
+            for (seq, &(ta, frag, retired, want_ta, want_fs)) in (1u64..).zip(steps) {
+                c.rseq = seq;
+                c.render.ta_prior_render = ta;
+                c.render.frag_prior_render = frag;
+                let own = RenderMark { seq, kick: base + seq, stamp: 3, pair: 0, initbm: false };
+                let at = |n: u64| (n != 0).then_some(((base + n) as u32) << 8);
+                let got_ta = queue::classic_ta_fs_wait(&log, &c, own, base + retired, false);
+                let got_fs = queue::classic_fs_prior_wait(
+                    &log, &c, own, got_ta, base + retired, false,
+                );
+                eqs!(got_ta => at(want_ta), got_fs => at(want_fs));
+                log.note(own);
+            }
         }
     }
 

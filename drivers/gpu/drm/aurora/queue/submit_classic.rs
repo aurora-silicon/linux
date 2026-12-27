@@ -393,7 +393,6 @@ impl Queue {
         if reset_changed {
             pipe.slot_target = [None; CLASSIC_RENDER_SLOTS];
             pipe.tilemaps = ClassicTilemaps::new();
-            pipe.tiling = TilingWaits::default();
             pipe.render_template.invalidate_all();
         }
         let ct_wait = if acq.ct_gva != 0 {
@@ -500,8 +499,7 @@ impl Queue {
         let mut ta_head = ta_head_before;
         let fs_wait = if render_in_flight && prev_submitted > 0 {
             classic_ta_fs_wait(
-                &g.render_log, cmd, mark, &mut pipe.tiling, st.stamp_slot.retired_lockless(),
-                initbm_live,
+                &g.render_log, cmd, mark, st.stamp_slot.retired_lockless(), initbm_live,
             )
         } else { None };
         if let Some(target) = fs_wait {

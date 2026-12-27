@@ -142,42 +142,42 @@ impl TilingWaits {
     }
 }
 
-/// The fragment stamp a Classic render's tiling waits for, if any. When the tiler heap overflows,
-/// a partial render runs this render's fragment work while it still tiles, so tiling that names a
-/// render waits for the later of the two stages' renders. A pair's fragment ring runs in order, so
-/// one stamp covers that render and those before it. InitBM takes the place of the wait of the
-/// render that carries it. `own` is this render and `retired` the last kick the pair retired.
+/// The fragment stamp a Classic render's tiling waits for, if any.
+///
+/// Classic 27.2 firmware serializes OOM partial renders behind active prior GPU work
+/// (`DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS`), and [`classic_fs_prior_wait`] carries
+/// fragment-stage dependencies on `CL_R_FS_RING_OFF`. Tiling therefore waits only for
+/// `ta_prior_render` so tiling can overlap earlier fragment passes that only feed later
+/// fragment stages. InitBM takes the place of the wait of the render that carries it.
+/// `own` is this render and `retired` the last kick the pair retired.
 pub(crate) fn classic_ta_fs_wait(
-    log: &RenderLog, cmd: &DecodedCmd, own: RenderMark, tiling: &mut TilingWaits, retired: u64,
-    initbm_live: bool,
+    log: &RenderLog, cmd: &DecodedCmd, own: RenderMark, retired: u64, initbm_live: bool,
 ) -> Option<u32> {
+    if cmd.render.ta_prior_render == 0 || own.initbm {
+        return None;
+    }
     let newest = own.kick.saturating_sub(1);
-    let target = if !render_covered(cmd) {
-        None
-    } else if initbm_live {
-        Some(newest)
+    let kick = if initbm_live {
+        (newest > retired).then_some(newest)
     } else {
-        let back = cmd.rseq.saturating_sub(render_prefix_target(cmd));
-        match same_pair_log_through(log, cmd.rseq, back, 0) {
+        match same_pair_log_through(log, cmd.rseq, cmd.render.ta_prior_render, 0) {
             Through::Nothing => None,
             // A mark of an earlier pipe names no stamp this one has to reach.
             Through::At(m) if m.initbm || m.stamp != own.stamp || m.kick >= own.kick => {
-                Some(newest)
+                (newest > retired).then_some(newest)
             }
             Through::At(m) => (m.kick > retired).then_some(m.kick),
-            Through::Newest => Some(newest),
+            Through::Newest => (newest > retired).then_some(newest),
         }
-    };
-    let named = cmd.render.ta_prior_render != 0 && !own.initbm;
-    tiling.next(named, target, (newest, newest), retired)
-        .map(|kick| RenderMark { kick, ..own }.classic_target())
+    }?;
+    Some(RenderMark { kick, ..own }.classic_target())
 }
 
 /// The fragment stamp a Classic render's fragment stage explicitly waits for on `CL_R_FS_RING_OFF`,
-/// if any. When `ta_prior_render == 0` and `frag_prior_render != 0`, tiling can overlap prior
-/// fragment work (`classic_ta_fs_wait` returns `None` or an older inherited stamp), so the fragment
-/// ring carries an explicit barrier on `rrefs.fw_stamp[1]` unless `fs_wait` already holds tiling at
-/// or past that render.
+/// if any. When `frag_prior_render` names a newer render than `ta_prior_render` (including when
+/// `ta_prior_render == 0`), tiling can overlap prior fragment work (`classic_ta_fs_wait` returns
+/// `None` or an older stamp), so the fragment ring carries an explicit barrier on
+/// `rrefs.fw_stamp[1]` unless `fs_wait` already holds tiling at or past that render.
 pub(crate) fn classic_fs_prior_wait(
     log: &RenderLog, cmd: &DecodedCmd, own: RenderMark, fs_wait: Option<u32>, retired: u64,
     initbm_live: bool,
@@ -232,10 +232,10 @@ pub(crate) fn hal200_ta_through(
     }
 }
 
-/// The fragment kick the tiling of a HAL200 render waits for on a queue's only pair, if any, as
-/// [`classic_ta_fs_wait`]. No dependency class of its kicks holds fragment work for the completion
-/// of the pair's previous fragment, so tiling carries that wait. `through` is what
-/// [`hal200_ta_through`] found and `newest` the kick and stamp of the pair's previous render.
+/// The fragment kick the tiling of a HAL200 render waits for on a queue's only pair, if any. No
+/// dependency class of its kicks holds fragment work for the completion of the pair's previous
+/// fragment, so tiling carries that wait. `through` is what [`hal200_ta_through`] found and
+/// `newest` the kick and stamp of the pair's previous render.
 pub(crate) fn hal200_ta_fs_wait(
     cmd: &DecodedCmd, through: Through, tiling: &mut TilingWaits, newest: (u64, u64), retired: u64,
 ) -> Option<u64> {
