@@ -384,6 +384,22 @@ static const struct apple_soc_cpufreq_info soc_t8112_info = {
 };
 
 /*
+ * T602x (M2 Pro/Max/Ultra) uses the T8112 layout, but the OPP table of its
+ * efficiency cores omits P-state 1, a dummy clone of P-state 2. That cluster
+ * reads back state 1 after a deep sleep.
+ */
+static const struct apple_soc_cpufreq_info soc_t6020_info = {
+	.has_ps2 = false,
+	.max_pstate = 31,
+	.pstate_alias_from = 1,
+	.pstate_alias_to = 2,
+	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8112,
+	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8112,
+	.ps1_mask = APPLE_DVFS_CMD_PS1,
+	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
+};
+
+/*
  * T8140 uses 5-bit PS1 state IDs starting at 1. The command register reads
  * back the last accepted request, not a measured frequency; each request is
  * verified. Voltage, PLL and firmware throttling configuration are left as
@@ -530,6 +546,10 @@ static const struct of_device_id apple_soc_cpufreq_of_match[] __maybe_unused = {
 	{
 		.compatible = "apple,t6041-cluster-cpufreq",
 		.data = &soc_t6030_info,
+	},
+	{
+		.compatible = "apple,t6020-cluster-cpufreq",
+		.data = &soc_t6020_info,
 	},
 	{
 		.compatible = "apple,t8112-cluster-cpufreq",
