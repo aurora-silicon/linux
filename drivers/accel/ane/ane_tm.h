@@ -16,6 +16,8 @@ int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req,
 int ane_tm_execute(struct ane_device *ane, struct ane_request *req);
 int ane_tm_kick(struct ane_device *ane, struct ane_request *req,
 		struct ane_request *match, int slot, u32 *ev);
+int ane_tm_submit_fail(struct ane_device *ane, struct ane_request *req,
+		       int err, u32 finished);
 int ane_tm_wait_pipe(struct ane_device *ane, struct ane_request *req,
 		     u32 *ev, u32 need, int slot, bool final);
 int ane_tm_recover(struct ane_device *ane);

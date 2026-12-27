@@ -222,9 +222,6 @@ u32 ane_tm_status(struct ane_device *ane)
 	return tm_read32(ane, TM_STATUS);
 }
 
-static int ane_tm_submit_fail(struct ane_device *ane, struct ane_request *req,
-			      int err, u32 finished);
-
 /* The hardware task queue holds two descriptor slots: the BAR1/NID1 bank
  * (slot 0) and the BAR2/NID2 bank (slot 1). Only slot 0 was ever used --
  * loading slot 1 and ringing the doorbell a second time lets the task
@@ -577,8 +574,8 @@ wedge:
  * the hung queue where the task manager still listens, then attempt the
  * one bounded engine recovery. Callers unmask the DART first.
  */
-static int ane_tm_submit_fail(struct ane_device *ane, struct ane_request *req,
-			      int err, u32 finished)
+int ane_tm_submit_fail(struct ane_device *ane, struct ane_request *req,
+		       int err, u32 finished)
 {
 	if (atomic_xchg(&ane->wedged, 1) == 0) {
 		__module_get(THIS_MODULE);
