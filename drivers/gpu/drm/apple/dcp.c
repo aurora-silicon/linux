@@ -3081,8 +3081,8 @@ void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp, unsigned long delay
 	/* Each request owns its budget; retries re-arm the work directly. */
 	dcp->typec_reconnect_generation++;
 	dcp->typec_reconnect_tries = 0;
-	if (time_after_eq(jiffies, dcp->typec_late_release.until))
-		dcp->typec_late_release.open = false;
+	if (time_after_eq(jiffies, dcp->typec_late_answer.until))
+		dcp->typec_late_answer.open = false;
 	mod_delayed_work(system_freezable_wq, &dcp->typec_reconnect_wq, delay);
 }
 
@@ -3093,41 +3093,50 @@ void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay)
 }
 
 /*
- * The firmware did not answer a release a connect sent, and may answer no
- * connect either until it has finished with it. Nothing else connects a
- * display that stays attached, so the reconnect work tries for longer. The
- * first such release of an attachment starts the time, later ones do not
- * extend it; a detach or the end of the firmware session ends it, as each
- * advances typec_generation. Once it is over, a connect made outside the
- * reconnect work starts it anew, but never a retry of that work.
+ * The firmware did not answer a connect's validate, connect or release call,
+ * on either port. It may still be busy with a release, also one of an
+ * attachment since replaced, and answer no connect until it is done. Nothing
+ * else connects a display that stays attached, so the reconnect work tries
+ * for longer. The first such call of an attachment starts the time, later
+ * ones do not extend it; a detach or the end of the firmware session ends it,
+ * as each advances typec_generation. Once it is over, a connect made outside
+ * the reconnect work starts it anew, but never a retry of that work.
  */
-static void dcp_typec_release_late_locked(struct apple_dcp *dcp, u32 port)
+static void dcp_typec_answer_late_locked(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->hpd_mutex);
-	if (port)
-		return;
-	if (dcp->typec_late_release.open &&
-	    dcp->typec_late_release.generation == dcp->typec_generation &&
+	if (dcp->typec_late_answer.open &&
+	    dcp->typec_late_answer.generation == dcp->typec_generation &&
 	    (current_work() == &dcp->typec_reconnect_wq.work ||
-	     time_before(jiffies, dcp->typec_late_release.until)))
+	     time_before(jiffies, dcp->typec_late_answer.until)))
 		return;
-	dcp->typec_late_release.open = true;
-	dcp->typec_late_release.generation = dcp->typec_generation;
-	dcp->typec_late_release.until = jiffies + DPTX_RECONNECT_LATE_WINDOW;
+	dcp->typec_late_answer.open = true;
+	dcp->typec_late_answer.generation = dcp->typec_generation;
+	dcp->typec_late_answer.until = jiffies + DPTX_RECONNECT_LATE_WINDOW;
 }
 
 /*
  * A connect of the attachment of @generation came through: with its display,
- * and both halves of a tiled one, connected, the late release is over. Not if
- * the display was released since: the time may be a newer connect's.
+ * and both halves of a tiled one, connected, the time for late answers is
+ * over. Not if the display was released since: the time may be a newer
+ * connect's. Nor while either port's last release is unanswered, which leaves
+ * that port connected.
  */
-static void dcp_typec_release_late_end(struct apple_dcp *dcp, u64 generation)
+static void dcp_typec_answer_late_end(struct apple_dcp *dcp, u64 generation)
 {
+	u32 port;
+
 	guard(mutex)(&dcp->hpd_mutex);
-	if (dcp->typec_generation == generation && dcp->dptxport[0].connected &&
-	    !dcp->dptxport[0].release_timed_out &&
-	    (!READ_ONCE(dcp->split.active) || dcp->dptxport[1].connected))
-		dcp->typec_late_release.open = false;
+	if (dcp->typec_generation != generation)
+		return;
+	for (port = 0; port < ARRAY_SIZE(dcp->dptxport); port++) {
+		bool used = !port || READ_ONCE(dcp->split.active);
+
+		if (dcp->dptxport[port].connected ?
+		    dcp->dptxport[port].release_timed_out : used)
+			return;
+	}
+	dcp->typec_late_answer.open = false;
 }
 
 /*
@@ -3583,7 +3592,7 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 			 port);
 		ret = dptxport_release_display(dcp->dptxport[port].service);
 		if (ret == -ETIMEDOUT)
-			dcp_typec_release_late_locked(dcp, port);
+			dcp_typec_answer_late_locked(dcp);
 		if (ret)
 			goto out_unlock;
 		dcp->dptxport[port].connected = false;
@@ -3642,6 +3651,8 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 			dev_err(dcp->dev,
 				"dcp_dptx_connect: failed to validate DPTX target %u:%u: %d\n",
 				dcp->dptx_die, dcp->dptx_phy, ret);
+			if (ret == -ETIMEDOUT)
+				dcp_typec_answer_late_locked(dcp);
 			goto out_unlock;
 		}
 	}
@@ -3660,6 +3671,8 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 		dev_err(dcp->dev,
 			"dcp_dptx_connect: failed to connect DPTX target %u:%u: %d\n",
 			dcp->dptx_die, dcp->dptx_phy, ret);
+		if (ret == -ETIMEDOUT)
+			dcp_typec_answer_late_locked(dcp);
 		goto out_unlock;
 	}
 
@@ -3854,7 +3867,7 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 				dcp_relink_link_up(&dcp->relink, generation, jiffies);
 		}
 	}
-	dcp_typec_release_late_end(dcp, generation);
+	dcp_typec_answer_late_end(dcp, generation);
 
 	return 0;
 
@@ -3917,7 +3930,7 @@ out_release:
 			*released_low = true;
 		/* Another attachment may have come before out_withdraw locked again. */
 		if (err == -ETIMEDOUT && dcp->typec_generation == generation)
-			dcp_typec_release_late_locked(dcp, port);
+			dcp_typec_answer_late_locked(dcp);
 		dcp->dptxport[port].connected = false;
 		goto out_unlock;
 	}
@@ -4583,17 +4596,17 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 		if (generation != dcp->typec_reconnect_generation)
 			return;
 		tries = ++dcp->typec_reconnect_tries;
-		/* The last try starts no earlier than the late release's time ends. */
+		/* The last try starts no earlier than the time for late answers ends. */
 		if (tries < limit ||
-		    (limit > 1 && dcp->typec_late_release.open &&
-		     dcp->typec_late_release.generation == dcp->typec_generation &&
+		    (limit > 1 && dcp->typec_late_answer.open &&
+		     dcp->typec_late_answer.generation == dcp->typec_generation &&
 		     dptx_service_available(&dcp->dptxport[0]) &&
-		     time_before(started, dcp->typec_late_release.until))) {
+		     time_before(started, dcp->typec_late_answer.until))) {
 			mod_delayed_work(system_freezable_wq, &dcp->typec_reconnect_wq,
 					 DPTX_RECONNECT_DELAY);
 			return;
 		}
-		dcp->typec_late_release.open = false;
+		dcp->typec_late_answer.open = false;
 	}
 
 	dev_err(dcp->dev, "Type-C DPTX reconnect failed after %u attempts: %d\n",

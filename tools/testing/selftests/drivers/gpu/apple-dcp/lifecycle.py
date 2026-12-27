@@ -31,7 +31,7 @@ struct apple_dcp {
  u32 typec_reconnect_generation, typec_reconnect_tries;
  struct dcp_fabric_session typec_reconnect_session;
  struct delayed_work typec_reconnect_wq;
- struct { bool open; uint64_t generation; unsigned long until; } typec_late_release;
+ struct { bool open; uint64_t generation; unsigned long until; } typec_late_answer;
  uint64_t typec_generation;
  struct { bool enabled; } dptxport[2];
 };
@@ -136,21 +136,21 @@ int main(void)
    assert(calls == 2 * limit + 1 && errors == 2);
 
    /*
-    * An unanswered release has this attachment's connect tried until its time
+    * An unanswered call has this attachment's connect tried until its time
     * ends, but no earlier attachment's, and never in a single-try flow.
     */
    for (unsigned old = 0; old < 2; old++) {
     unsigned late = old || flow ? limit : DPTX_RECONNECT_LATE_WINDOW / DPTX_RECONNECT_DELAY + 1;
     calls = errors = 0;
-    d.typec_late_release.open = true;
-    d.typec_late_release.generation = d.typec_generation - old;
-    d.typec_late_release.until = jiffies + DPTX_RECONNECT_LATE_WINDOW;
+    d.typec_late_answer.open = true;
+    d.typec_late_answer.generation = d.typec_generation - old;
+    d.typec_late_answer.until = jiffies + DPTX_RECONNECT_LATE_WINDOW;
     request(&d);
     for (unsigned n = 1; n <= late; n++) {
      run(&d);
      assert(d.typec_reconnect_wq.pending == (n < late));
     }
-    assert(calls == late && errors == 1 && !d.typec_late_release.open);
+    assert(calls == late && errors == 1 && !d.typec_late_answer.open);
    }
    errors = 2;
 
@@ -1070,10 +1070,10 @@ int main(void)
                      '  !(d->dptxport[port].connected || d->dptxport[port].release_owed)) return 0;\n'
                      '  r = dptxport_release_display(d->dptxport[port].service); if (r) return r;\n'
                      '  d->dptxport[port].connected = d->dptxport[port].release_owed = false; return 0; }\n')
-    if 'dcp_typec_release_late_locked(' in raw:
+    if 'dcp_typec_answer_late_locked(' in raw:
         # Read by the Type-C reconnect work only, which does not run here.
-        firmware += ('#define dcp_typec_release_late_locked(...) ((void)0)\n'
-                     '#define dcp_typec_release_late_end(...) ((void)0)\n')
+        firmware += ('#define dcp_typec_answer_late_locked(...) ((void)0)\n'
+                     '#define dcp_typec_answer_late_end(...) ((void)0)\n')
     if 'afk_service_pending_cmds(' in raw:
         # Every call is answered in this scenario: no connect is left to the reconnect work.
         swap(' struct { bool active; } split;',

@@ -53,7 +53,10 @@ firmware 27.2:
   connects once the firmware answers, 15 s after the release at the latest,
   however many tries failed before that release. Commands left unanswered
   never take the port's last slots, whoever connects: a connect refused for
-  them is left to the reconnect work. The detach, the end of the firmware
+  them is left to the reconnect work. A validate or connect call left
+  unanswered gives the same time, once per attachment, so a replacement tunnel
+  attached while the firmware is still busy with the one before connects too,
+  and so does a tiled display's second half. The detach, the end of the firmware
   session, a display connected and the end of that time leave later connects
   their usual budget; a connect made after that time starts it anew;
 - the DPTX service's publication, or the tunnel's repeated request, connects
@@ -100,8 +103,8 @@ FUNCTIONS = [
     ('dcp', 'dcp_session_locked'), ('dcp', 'dcp_session_valid_locked'),
     ('dcp', 'dcp_connect_session_valid_locked'), ('dcp', 'dcp_connect_session_valid'),
     ('dcp', 'dcp_typec_sessionless'), ('dcp', 'dcp_queue_typec_reconnect_locked'),
-    ('dcp', 'dcp_queue_typec_reconnect'), ('dcp', 'dcp_typec_release_late_locked'),
-    ('dcp', 'dcp_typec_release_late_end'),
+    ('dcp', 'dcp_queue_typec_reconnect'), ('dcp', 'dcp_typec_answer_late_locked'),
+    ('dcp', 'dcp_typec_answer_late_end'),
     ('dcp', 'dcp_t8132_wait_teardown_answers'),
     ('dcp', 'dcp_t8132_fw27'), ('dcp', 'dcp_t8132_port_held_locked'),
     ('dcp', 'dcp_t8132_settle_locked'), ('dcp', 'dcp_tb_tunnel_withdrawn'), ('dcp', 'dcp_connect_admitted_locked'),
@@ -160,31 +163,45 @@ MUTATIONS = {
     'blind-retries': ('dcp', '\tlimit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?',
                       '\tlimit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_is_t8132_ext(dcp) ?'),
     # The usual budget while the firmware does not answer a release, as before.
-    'late-release-short-budget': ('dcp', '\t\t    (limit > 1 && dcp->typec_late_release.open &&',
-                                  '\t\t    (false && dcp->typec_late_release.open &&'),
+    'late-release-short-budget': ('dcp', '\t\t    (limit > 1 && dcp->typec_late_answer.open &&',
+                                  '\t\t    (false && dcp->typec_late_answer.open &&'),
     # Ten tries from the first failure instead of a time from the release.
-    'late-release-counts-tries': ('dcp', '\t\t     time_before(started, dcp->typec_late_release.until))) {',
+    'late-release-counts-tries': ('dcp', '\t\t     time_before(started, dcp->typec_late_answer.until))) {',
                                   '\t\t     tries < 10)) {'),
     # A failed connect forgets that its release was not answered, as before.
     'late-release-forgotten': ('dcp', '\t\tif (err == -ETIMEDOUT && dcp->typec_generation == generation)\n'
-                               '\t\t\tdcp_typec_release_late_locked(dcp, port);\n', ''),
+                               '\t\t\tdcp_typec_answer_late_locked(dcp);\n', ''),
     # A connect whose attachment went meanwhile gives the next one the time.
     'late-release-wrong-attachment': ('dcp', '\t\tif (err == -ETIMEDOUT && dcp->typec_generation == generation)\n',
                                       '\t\tif (err == -ETIMEDOUT)\n'),
     # So does the release sent again for a display the detach did not get released.
-    'late-rerelease-forgotten': ('dcp', '\t\tif (ret == -ETIMEDOUT)\n\t\t\tdcp_typec_release_late_locked(dcp, port);\n', ''),
+    'late-rerelease-forgotten': ('dcp', '\t\tif (ret == -ETIMEDOUT)\n\t\t\tdcp_typec_answer_late_locked(dcp);\n\t\tif (ret)\n',
+                                 '\t\tif (ret)\n'),
+    # An unanswered validate or connect call leaves the usual budget, as before.
+    'late-validate-forgotten': ('dcp', '\t\t\tif (ret == -ETIMEDOUT)\n\t\t\t\tdcp_typec_answer_late_locked(dcp);\n\t\t\tgoto out_unlock;\n',
+                                '\t\t\tgoto out_unlock;\n'),
+    'late-connect-forgotten': ('dcp', '\t\tif (ret == -ETIMEDOUT)\n\t\t\tdcp_typec_answer_late_locked(dcp);\n\t\tgoto out_unlock;\n',
+                               '\t\tgoto out_unlock;\n'),
+    # Any failure of the validate or connect call gives the time, also one the firmware answered.
+    'late-validate-any-error': ('dcp', '\t\t\tif (ret == -ETIMEDOUT)\n\t\t\t\tdcp_typec_answer_late_locked(dcp);\n\t\t\tgoto out_unlock;\n',
+                                '\t\t\tdcp_typec_answer_late_locked(dcp);\n\t\t\tgoto out_unlock;\n'),
+    'late-connect-any-error': ('dcp', '\t\tif (ret == -ETIMEDOUT)\n\t\t\tdcp_typec_answer_late_locked(dcp);\n\t\tgoto out_unlock;\n',
+                               '\t\tdcp_typec_answer_late_locked(dcp);\n\t\tgoto out_unlock;\n'),
+    # Only the first port's unanswered calls give the time, as before.
+    'late-answer-first-port': ('dcp', '\t\t\tif (ret == -ETIMEDOUT)\n\t\t\t\tdcp_typec_answer_late_locked(dcp);\n\t\t\tgoto out_unlock;\n',
+                               '\t\t\tif (ret == -ETIMEDOUT && !port)\n\t\t\t\tdcp_typec_answer_late_locked(dcp);\n\t\t\tgoto out_unlock;\n'),
     # Every unanswered release starts the time again: the tries never end.
-    'late-release-extended': ('dcp', '\t     time_before(jiffies, dcp->typec_late_release.until)))\n\t\treturn;\n',
-                              '\t     time_before(jiffies, dcp->typec_late_release.until)))\n\t\t(void)0;\n'),
+    'late-release-extended': ('dcp', '\t     time_before(jiffies, dcp->typec_late_answer.until)))\n\t\treturn;\n',
+                              '\t     time_before(jiffies, dcp->typec_late_answer.until)))\n\t\t(void)0;\n'),
     # A retry whose release goes unanswered past the end of the time starts it again.
     'late-release-extended-by-retry': ('dcp', '\t    (current_work() == &dcp->typec_reconnect_wq.work ||\n'
-                                       '\t     time_before(jiffies, dcp->typec_late_release.until)))\n',
-                                       '\t    time_before(jiffies, dcp->typec_late_release.until))\n'),
+                                       '\t     time_before(jiffies, dcp->typec_late_answer.until)))\n',
+                                       '\t    time_before(jiffies, dcp->typec_late_answer.until))\n'),
     # A time that ran out keeps a connect outside the work from starting its own.
-    'late-release-expired-blocks': ('dcp', '\t    dcp->typec_late_release.generation == dcp->typec_generation &&\n'
+    'late-release-expired-blocks': ('dcp', '\t    dcp->typec_late_answer.generation == dcp->typec_generation &&\n'
                                     '\t    (current_work() == &dcp->typec_reconnect_wq.work ||\n'
-                                    '\t     time_before(jiffies, dcp->typec_late_release.until)))\n',
-                                    '\t    dcp->typec_late_release.generation == dcp->typec_generation)\n'),
+                                    '\t     time_before(jiffies, dcp->typec_late_answer.until)))\n',
+                                    '\t    dcp->typec_late_answer.generation == dcp->typec_generation)\n'),
     # The tries take command slots without a limit.
     'slots-unlimited': ('dcp', '\t    afk_service_pending_cmds(dcp->dptxport[port].service) >= DPTX_RECONNECT_MAX_PENDING) {',
                         '\t    false) {'),
@@ -212,26 +229,31 @@ MUTATIONS = {
     # The gate refuses a display already connected.
     'slots-held-connected': ('dcp', '\t    (!dcp->dptxport[port].connected || dcp->dptxport[port].release_timed_out) &&\n', ''),
     # The next attachment inherits the time.
-    'late-release-survives-detach': ('dcp', '\t\t     dcp->typec_late_release.generation == dcp->typec_generation &&\n'
+    'late-release-survives-detach': ('dcp', '\t\t     dcp->typec_late_answer.generation == dcp->typec_generation &&\n'
                                      '\t\t     dptx_service_available(&dcp->dptxport[0]) &&\n',
                                      '\t\t     dptx_service_available(&dcp->dptxport[0]) &&\n'),
     # A closed service is tried for as long as one that may answer.
     'late-release-survives-service': ('dcp', '\t\t     dptx_service_available(&dcp->dptxport[0]) &&\n\t\t     time_before(', '\t\t     time_before('),
     # A time that ran out unused keeps the next late release from starting its own.
-    'late-release-never-expires': ('dcp', '\tif (time_after_eq(jiffies, dcp->typec_late_release.until))\n'
-                                   '\t\tdcp->typec_late_release.open = false;\n', ''),
+    'late-release-never-expires': ('dcp', '\tif (time_after_eq(jiffies, dcp->typec_late_answer.until))\n'
+                                   '\t\tdcp->typec_late_answer.open = false;\n', ''),
     # A display connected keeps the time for a later, unrelated failure.
-    'late-release-survives-connect': ('dcp', '\tdcp_typec_release_late_end(dcp, generation);\n', ''),
+    'late-release-survives-connect': ('dcp', '\tdcp_typec_answer_late_end(dcp, generation);\n', ''),
     # A connect whose display was released since ends a newer connect's time.
-    'late-release-ended-by-stale-connect': ('dcp', '\tif (dcp->typec_generation == generation && dcp->dptxport[0].connected &&\n'
-                                            '\t    !dcp->dptxport[0].release_timed_out &&\n',
-                                            '\tif (dcp->typec_generation == generation &&\n'),
-    'late-release-ended-by-stale-release': ('dcp', '\t    !dcp->dptxport[0].release_timed_out &&\n\t    (!READ_ONCE', '\t    (!READ_ONCE'),
+    'late-release-ended-by-stale-connect': ('dcp', '\t\tif (dcp->dptxport[port].connected ?\n\t\t    dcp->dptxport[port].release_timed_out : used)\n',
+                                            '\t\tif (dcp->dptxport[port].release_timed_out || (port && used && !dcp->dptxport[port].connected))\n'),
+    'late-release-ended-by-stale-release': ('dcp', '\t\t    dcp->dptxport[port].release_timed_out : used)\n',
+                                            '\t\t    false : used)\n'),
+    # Only the first port's unanswered release keeps the time, not a tiled display's second, as before.
+    'late-release-ended-by-second-port': ('dcp', '\t\t    dcp->dptxport[port].release_timed_out : used)\n',
+                                          '\t\t    !port && dcp->dptxport[port].release_timed_out : used)\n'),
+    # The mark of a release whose session ended, its port no longer connected, keeps the time.
+    'late-release-kept-by-old-mark': ('dcp', '\t\tif (dcp->dptxport[port].connected ?\n\t\t    dcp->dptxport[port].release_timed_out : used)\n',
+                                      '\t\tif (dcp->dptxport[port].release_timed_out || (used && !dcp->dptxport[port].connected))\n'),
     # A connect of an earlier attachment ends the time of this one's.
-    'late-release-ended-by-old-attachment': ('dcp', '\tif (dcp->typec_generation == generation && dcp->dptxport[0].connected &&\n',
-                                             '\tif (dcp->dptxport[0].connected &&\n'),
+    'late-release-ended-by-old-attachment': ('dcp', '\tif (dcp->typec_generation != generation)\n\t\treturn;\n\tfor (port', '\tfor (port'),
     # The first half of a tiled display ends the time the second needs.
-    'late-release-ended-by-half': ('dcp', ' &&\n\t    (!READ_ONCE(dcp->split.active) || dcp->dptxport[1].connected))\n', ')\n'),
+    'late-release-ended-by-half': ('dcp', '\t\tbool used = !port || READ_ONCE(dcp->split.active);\n', '\t\tbool used = !port;\n'),
     # Any release error on firmware 27 taken as done, as before.
     'any-error-released': ('dcp', '} else if (ret == -ETIMEDOUT &&\n\t\t\t   ((ticket && owed) || dcp_t8132_tunnel_gone(dcp, port))) {',
                            '} else if (ret && dcp_t8132_ext_hw(dcp)) {'),
@@ -362,6 +384,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 /* AFK_TICKET */
 #define READ_ONCE(x) (x)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_store_release(p, v) (*(p) = (v))
 #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
@@ -548,7 +571,7 @@ struct apple_dcp {
 	unsigned int typec_reconnect_tries, typec_reconnect_generation;
 	bool typec_reconnect_recovery, typec_unplug_pending;
 	struct dcp_fabric_session typec_reconnect_session;
-	struct { bool open; u64 generation; unsigned long until; } typec_late_release;
+	struct { bool open; u64 generation; unsigned long until; } typec_late_answer;
 	struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq;
 	struct afk_ticket t8132_release;
 	struct work_struct t8132_port_work;
@@ -693,11 +716,12 @@ static int send(const char *what)
  * Firmware silent until @answers_at (jiffies): a call waits 1 s for its answer
  * and then keeps its service's command slot until the firmware answers. With
  * @display_silent only requests and releases of a display go unanswered, with
- * @silent_service only that service's calls.
+ * @silent_service only that service's calls, with @silent_call only that call.
  */
 static unsigned long answers_at;
 static bool display_silent;
 static struct apple_epic_service *silent_service;
+static const char *silent_call;
 static unsigned int most_pending;
 static unsigned int afk_service_pending_cmds(struct apple_epic_service *s)
 {
@@ -708,7 +732,8 @@ static unsigned int afk_service_pending_cmds(struct apple_epic_service *s)
 static int fw_answer(struct apple_epic_service *s, const char *what)
 {
 	if (time_after_eq(jiffies, answers_at) || (silent_service && s != silent_service) ||
-	    (display_silent && strcmp(what, "request") && strcmp(what, "release")))
+	    (display_silent && strcmp(what, "request") && strcmp(what, "release")) ||
+	    (silent_call && strcmp(what, silent_call)))
 		return 0;
 	/* No slot left: the transport would refuse the call with -ENOSPC. */
 	assert(s->pending < MAX_PENDING_CMDS);
@@ -721,11 +746,11 @@ static int fw_answer(struct apple_epic_service *s, const char *what)
 		most_pending = s->pending;
 	return -ETIMEDOUT;
 }
-static int validate_ret;
+static int validate_ret, connect_ret;
 static int dptxport_validate_connection(struct apple_epic_service *s, u8 a, u8 b, u8 c)
 { (void)a; (void)b; (void)c; return send("validate") ?: validate_ret ?: fw_answer(s, "validate"); }
 static int dptxport_connect(struct apple_epic_service *s, u8 a, u8 b, u8 c, bool d)
-{ (void)a; (void)b; (void)c; (void)d; return send("connect") ?: fw_answer(s, "connect"); }
+{ (void)a; (void)b; (void)c; (void)d; return send("connect") ?: connect_ret ?: fw_answer(s, "connect"); }
 static int dptxport_request_display(struct apple_epic_service *s)
 { return send("request") ?: fw_answer(s, "request"); }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on)
@@ -948,7 +973,7 @@ static void setup(struct device_node *node)
 	at_rpc = NULL; at_link_wait = at_fence_wait = NULL; waiter = NULL;
 	revoke_after_checks = gated_calls = 0;
 	revoked_at = -1;
-	validate_ret = 0;
+	validate_ret = connect_ret = 0; silent_call = NULL;
 	answers_at = jiffies; display_silent = fixed_output = t6020_flow = false; silent_service = NULL;
 	service.pending = tile_service.pending = most_pending = 0;
 	compact_mode = false; dptxep.compact = false; ring_full = fragments = space_waits = desyncs = 0;
@@ -1736,7 +1761,7 @@ static void late_release_cases(void)
 			assert(dcp->dptxport[0].connected == !!answers[i]);
 			/* A try that validates nothing requests and releases nothing. */
 			assert(rpc_count("release") == releases);
-			assert(!dcp->typec_late_release.open);
+			assert(!dcp->typec_late_answer.open);
 			/* Bounded: the last try starts within the delay after the time ends. */
 			assert(time_before(jiffies, until + DPTX_RECONNECT_DELAY + 2000));
 			assert(answers[i] || time_after_eq(jiffies, until));
@@ -1779,7 +1804,10 @@ static void late_release_cases(void)
 	answers_at = jiffies + 1000000;
 	dcp_typec_attach_deferred(dcp);
 	for (unsigned int i = 0; i < 4; i++) {
-		assert(run_tries() == DPTX_RECONNECT_RETRIES);
+		unsigned int tries = run_tries();
+
+		/* Its first unanswered call gives it the time as well; full, nothing is sent. */
+		assert(i ? tries == DPTX_RECONNECT_RETRIES : tries > DPTX_RECONNECT_RETRIES);
 		assert(dcp->dptxport[0].connected && !dcp->dptxport[1].connected);
 		dcp_queue_typec_reconnect(dcp, 0);
 	}
@@ -1952,7 +1980,7 @@ static void dpms_cycle(void)
 	/* The waiting connect sees a link all the same. */
 	complete(&dcp->dptxport[0].linkcfg_completion);
 }
-static void sync_connected(void) { assert(dcp_dptx_connect(dcp, 0) == 0 && dcp->typec_late_release.open); }
+static void sync_connected(void) { assert(dcp_dptx_connect(dcp, 0) == 0 && dcp->typec_late_answer.open); }
 static void sync_late_release_cases(void)
 {
 	unsigned long until;
@@ -1965,22 +1993,22 @@ static void sync_late_release_cases(void)
 	display_silent = true;
 	answers_at = jiffies + 13000;
 	assert(dcp_dptx_connect_attached(dcp, 0) == -ETIMEDOUT);
-	assert(dcp->typec_late_release.open && time_before(jiffies, dcp->typec_late_release.until));
+	assert(dcp->typec_late_answer.open && time_before(jiffies, dcp->typec_late_answer.until));
 	run_tries();
 	assert(dcp->dptxport[0].connected);
 	/* Within its time a connect does not extend it... */
 	late_release(0, 0);
-	until = dcp->typec_late_release.until;
+	until = dcp->typec_late_answer.until;
 	display_silent = true;
 	assert(dcp_dptx_connect_attached(dcp, 0) == -ETIMEDOUT);
-	assert(dcp->typec_late_release.open && dcp->typec_late_release.until == until);
+	assert(dcp->typec_late_answer.open && dcp->typec_late_answer.until == until);
 	/* ...nor does a retry whose release goes unanswered past its end. */
 	jiffies = until - DPTX_RECONNECT_DELAY - 500;
 	run_work();
-	assert(time_after_eq(jiffies, until) && dcp->typec_late_release.until == until);
+	assert(time_after_eq(jiffies, until) && dcp->typec_late_answer.until == until);
 	assert(rpc_count("release") == 3);
 	run_tries();
-	assert(dcp->typec_late_release.until == until && !dcp->typec_late_release.open);
+	assert(dcp->typec_late_answer.until == until && !dcp->typec_late_answer.open);
 	puts("ok sync connect: starts a time that is over anew, extends none, nor does a retry");
 
 	/* A replug as a connect withdraws: its unanswered release is not the new display's. */
@@ -1990,20 +2018,20 @@ static void sync_late_release_cases(void)
 	at_link_wait = replug_after_check;
 	dcp_dptx_connect(dcp, 0);
 	assert(!waiter && rpc_count("release") >= 2 && dcp->typec_generation == 43);
-	assert(!dcp->typec_late_release.open);
+	assert(!dcp->typec_late_answer.open);
 	puts("ok late release: not taken for the next attachment's");
 
 	/* Connected outside the work: over as well. */
 	late_release(0, 1500);
 	jiffies = answers_at;
 	cancel_delayed_work(&dcp->typec_reconnect_wq);
-	assert(dcp->typec_late_release.open && dcp_dptx_connect_attached(dcp, 0) == 0);
-	assert(dcp->dptxport[0].connected && !dcp->typec_late_release.open);
+	assert(dcp->typec_late_answer.open && dcp_dptx_connect_attached(dcp, 0) == 0);
+	assert(dcp->dptxport[0].connected && !dcp->typec_late_answer.open);
 	/* Not by a connect that finds another one still waiting for the link. */
 	late_release(0, 1500);
 	at_link_wait = sync_connected;
 	assert(run_tries() == 1 && !at_link_wait);
-	assert(dcp->dptxport[0].connected && !dcp->typec_late_release.open);
+	assert(dcp->dptxport[0].connected && !dcp->typec_late_answer.open);
 	/* Nor by one whose display DPMS released meanwhile, the release answered or not. */
 	for (unsigned int silent = 0; silent < 2; silent++) {
 		setup(&other_27);
@@ -2014,7 +2042,7 @@ static void sync_late_release_cases(void)
 		run_work();
 		assert(!at_link_wait && poweron_ret == -ETIMEDOUT);
 		assert(dcp->dptxport[0].connected == silent && dcp->dptxport[0].release_timed_out == silent);
-		assert(dcp->typec_late_release.open);
+		assert(dcp->typec_late_answer.open);
 	}
 	/* Nor by one of the attachment before. */
 	setup(&other_27);
@@ -2024,19 +2052,21 @@ static void sync_late_release_cases(void)
 	answers_at = jiffies;
 	assert(dcp_dptx_connect(dcp, 0) == 0);
 	scoped_guard(mutex, &dcp->hpd_mutex)
-		dcp_typec_release_late_locked(dcp, 0);
-	dcp_typec_release_late_end(dcp, before);
-	assert(dcp->typec_late_release.open);
-	dcp_typec_release_late_end(dcp, dcp->typec_generation);
-	assert(!dcp->typec_late_release.open);
+		dcp_typec_answer_late_locked(dcp);
+	dcp_typec_answer_late_end(dcp, before);
+	assert(dcp->typec_late_answer.open);
+	dcp_typec_answer_late_end(dcp, dcp->typec_generation);
+	assert(!dcp->typec_late_answer.open);
 	/* Nor by the first half of a tiled display: the second has the rest of the time. */
 	late_release(0, 1500);
 	jiffies = answers_at;
 	dcp->split.active = true;
 	dcp->dptxport[1].service = silent_service = &tile_service;
 	answers_at = jiffies + 11500;
+	until = dcp->typec_late_answer.until;
 	assert(run_tries() > DPTX_RECONNECT_RETRIES);
-	assert(dcp->dptxport[0].connected && dcp->dptxport[1].connected && !dcp->typec_late_release.open);
+	assert(dcp->dptxport[0].connected && dcp->dptxport[1].connected && !dcp->typec_late_answer.open);
+	assert(dcp->typec_late_answer.until == until);
 	puts("ok late release: ended by the connect that brings the display up, and by no other");
 }
 
@@ -2265,6 +2295,172 @@ static void compact_cases(void)
 	assert(space_waits == 1 && !desyncs && !dcp->tb_lock.held);
 	puts("ok compact: a live binding's calls go out, waiting for ring space outside the admission");
 }
+/* The provider hands over a replacement tunnel while the firmware is still silent. */
+static void silent_replacement(unsigned long ms)
+{
+	setup(&other_27);
+	dcp->typec_cable_connected = true;
+	dcp_typec_attach_deferred(dcp);
+	link_comes = false;
+	at_link_wait = revoke;
+	silent_ms = ms;
+	at_rpc = silent_at_release;
+	run_work();
+	/* The first tunnel withdrawn before its link, its release not answered. */
+	assert(!at_rpc && !at_link_wait && rpc_count("release") == 1 && service.pending == 1);
+	assert(dcp->typec_late_answer.open && dcp->typec_late_answer.generation == dcp->typec_generation);
+	link_comes = true;
+	replace();
+	assert(dcp->typec_late_answer.generation != dcp->typec_generation);
+	nrpcs = 0;
+}
+static void replacement_cases(void)
+{
+	static const unsigned int answers[] = { 5000, 12000, 13000, 14000, 15000, 0 };
+	struct dcp_fabric_session session;
+	unsigned long until, silent_end;
+	unsigned int tries;
+
+	/* It connects once the firmware answers, though its own tries request no display. */
+	for (unsigned int i = 0; i < 6; i++) {
+		silent_replacement(answers[i]);
+		run_work();
+		assert(!strcmp(rpcs[0], "validate") && nrpcs == 1);
+		assert(dcp->typec_late_answer.open &&
+		       dcp->typec_late_answer.generation == dcp->typec_generation);
+		until = dcp->typec_late_answer.until;
+		assert(until == jiffies + DPTX_RECONNECT_LATE_WINDOW);
+		while (dcp->typec_reconnect_wq.pending) {
+			run_work();
+			/* No try starts the time again, not even one that ends after it. */
+			assert(dcp->typec_late_answer.until == until);
+		}
+		assert(dcp->dptxport[0].connected == !!answers[i]);
+		assert(!dcp->typec_late_answer.open && !rpc_count("release"));
+		assert(time_before(jiffies, until + DPTX_RECONNECT_DELAY + 2000));
+		assert(answers[i] || time_after_eq(jiffies, until));
+		assert(most_pending <= DPTX_RECONNECT_MAX_PENDING + 1);
+		/* The late answer frees every slot. */
+		if (answers[i])
+			assert(!service.pending);
+	}
+	/* Given up: another request has the usual budget, and sends nothing while full. */
+	assert(service.pending == DPTX_RECONNECT_MAX_PENDING);
+	nrpcs = 0;
+	dcp_queue_typec_reconnect(dcp, 0);
+	assert(run_tries() == DPTX_RECONNECT_RETRIES && !nrpcs && !dcp->typec_late_answer.open);
+	puts("ok replacement: connects once the firmware is done with the tunnel before, in one bounded time");
+
+	/* The connect call unanswered after an answered validate: the same time. */
+	setup(&other_27);
+	new_attachment();
+	silent_call = "connect";
+	answers_at = silent_end = jiffies + 14000;
+	dcp_queue_typec_reconnect(dcp, 0);
+	run_work();
+	assert(nrpcs == 2 && service.pending == 1 && dcp->typec_late_answer.open);
+	until = dcp->typec_late_answer.until;
+	tries = 1 + run_tries();
+	assert(tries > DPTX_RECONNECT_RETRIES && dcp->dptxport[0].connected);
+	assert(time_after_eq(jiffies, silent_end) && dcp->typec_late_answer.until == until);
+	assert(!dcp->typec_late_answer.open && !service.pending);
+	/* ... and bounded too. */
+	setup(&other_27);
+	new_attachment();
+	silent_call = "connect";
+	answers_at = jiffies + 1000000;
+	dcp_queue_typec_reconnect(dcp, 0);
+	run_work();
+	until = dcp->typec_late_answer.until;
+	run_tries();
+	assert(dcp->typec_late_answer.until == until && !dcp->typec_late_answer.open);
+	assert(time_before(jiffies, until + DPTX_RECONNECT_DELAY + 2000));
+	assert(most_pending <= DPTX_RECONNECT_MAX_PENDING + 1);
+	puts("ok replacement: an unanswered connect call is waited out as an unanswered validate");
+
+	/* A failure the firmware did answer keeps the usual budget. */
+	for (unsigned int i = 0; i < 2; i++) {
+		setup(&other_27);
+		new_attachment();
+		*(i ? &connect_ret : &validate_ret) = -EIO;
+		dcp_queue_typec_reconnect(dcp, 0);
+		assert(run_tries() == DPTX_RECONNECT_RETRIES && !dcp->typec_late_answer.open);
+	}
+	puts("ok replacement: a refused validate or connect call keeps the usual budget");
+
+	/* A detach during the time waits for the try that runs, and ends the tries. */
+	silent_replacement(0);
+	run_work();
+	assert(dcp->typec_late_answer.open && dcp->typec_reconnect_wq.pending);
+	until = jiffies;
+	assert(dcp_dptx_unplug_oob(&pdev, 0) == 0);
+	assert(jiffies == until && !dcp->typec_reconnect_wq.pending);
+	assert(dcp->typec_late_answer.generation != dcp->typec_generation);
+	binding_live = true;
+	dcp_typec_attach_deferred(dcp);
+	usual_budget();
+	puts("ok replacement: a detach ends its time");
+
+	/* T8132 and T6020 tunnels are still connected once. */
+	for (unsigned int i = 0; i < 2; i++) {
+		setup(i ? &j713_27 : &other_27);
+		t6020_flow = !i;
+		new_attachment();
+		answers_at = jiffies + 1000000;
+		dcp_queue_typec_reconnect(dcp, 0);
+		assert(run_tries() == 1 && nrpcs == 1);
+	}
+	puts("ok replacement: a tunnel connected once is not tried again");
+
+	/*
+	 * A tiled display: port 1's last release unanswered, which leaves it
+	 * connected, while port 0 comes back. The time stays until port 1 is
+	 * released and connected as well.
+	 */
+	late_release(0, 1500);
+	dcp->split.active = true;
+	dcp->dptxport[1].service = silent_service = &tile_service;
+	dcp->dptxport[1].connected = dcp->dptxport[1].release_timed_out = true;
+	until = dcp->typec_late_answer.until;
+	jiffies = answers_at;
+	answers_at = until - 500;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		session = dcp_session_locked(dcp);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &session, true, true, false, NULL) == 0);
+	assert(dcp->dptxport[0].connected && dcp->typec_late_answer.open);
+	tries = run_tries();
+	assert(tries > DPTX_RECONNECT_RETRIES);
+	assert(dcp->dptxport[1].connected && !dcp->dptxport[1].release_timed_out);
+	assert(!dcp->typec_late_answer.open && dcp->typec_late_answer.until == until);
+	/* Port 1 silent for good: the time ends all the same. */
+	late_release(0, 1500);
+	dcp->split.active = true;
+	dcp->dptxport[1].service = silent_service = &tile_service;
+	dcp->dptxport[1].connected = dcp->dptxport[1].release_timed_out = true;
+	until = dcp->typec_late_answer.until;
+	jiffies = answers_at;
+	answers_at = jiffies + 1000000;
+	run_tries();
+	assert(dcp->dptxport[0].connected && dcp->dptxport[1].release_timed_out);
+	assert(!dcp->typec_late_answer.open && dcp->typec_late_answer.until == until);
+	assert(time_before(jiffies, until + DPTX_RECONNECT_DELAY + 2000));
+	assert(most_pending <= DPTX_RECONNECT_MAX_PENDING);
+	/* Port 1 alone silent, no time started before: its own validate starts it. */
+	setup(&other_27);
+	new_attachment();
+	dcp->split.active = true;
+	dcp->dptxport[1].service = silent_service = &tile_service;
+	answers_at = jiffies + 14000;
+	dcp_queue_typec_reconnect(dcp, 0);
+	assert(run_tries() > DPTX_RECONNECT_RETRIES);
+	assert(dcp->dptxport[0].connected && dcp->dptxport[1].connected && !dcp->typec_late_answer.open);
+	/* A mark left on port 1 by a session that ended is not an unanswered release. */
+	late_release(0, 1500);
+	dcp->dptxport[1].release_timed_out = true;
+	run_tries();
+	assert(dcp->dptxport[0].connected && !dcp->typec_late_answer.open);
+	puts("ok tiled: the time stays until neither port has an unanswered release");
+}
 
 int main(void)
 {
@@ -2276,6 +2472,7 @@ int main(void)
 	late_release_cases();
 	sync_slot_cases();
 	sync_late_release_cases();
+	replacement_cases();
 	resume_cases();
 	lifetime_cases();
 	compact_cases();
