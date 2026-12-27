@@ -189,23 +189,6 @@ VISIBLE_IF_KUNIT struct page *ane_dart_alloc_scratch_page(void)
 }
 EXPORT_SYMBOL_IF_KUNIT(ane_dart_alloc_scratch_page);
 
-/*
- * Where may a fault-drain page go? A fault is a missing PTE in one of two
- * places. In a hole of the allocator (a wild address), the drain reserves
- * a node for the page (@host stays NULL). Or in the range of a BO that is
- * not in the DART: ane_submit() takes every BO that another client created
- * and the job does not name out of the DART, so an access past the end of
- * a job's buffer, or a descriptor that points at another client's buffer,
- * can land there; the ranges are packed, so this is the common case. (An
- * access to a mapped BO of the same client does not fault.) The page then
- * goes into that BO's range and @host is the BO's node. That BO cannot get
- * its pages back into the DART, nor its range back to the allocator, while
- * the page is there (ane_dart_scratch_in()), so no scratch PTE outlives
- * the drain into a mapped BO. Anything else (a mapped BO, a scratch page,
- * a wedge-preserved range) has PTEs and cannot fault: refuse it.
- *
- * Callers hold iommu_lock.
- */
 static void ane_dart_retain_host_iova_locked(struct ane_device *ane, u64 iova)
 {
 	int count;
@@ -253,6 +236,23 @@ static bool ane_dart_retained_overlaps(const struct ane_device *ane,
 	return false;
 }
 
+/*
+ * Where may a fault-drain page go? A fault is a missing PTE in one of two
+ * places. In a hole of the allocator (a wild address), the drain reserves
+ * a node for the page (@host stays NULL). Or in the range of a BO that is
+ * not in the DART: ane_submit() takes every BO that another client created
+ * and the job does not name out of the DART, so an access past the end of
+ * a job's buffer, or a descriptor that points at another client's buffer,
+ * can land there; the ranges are packed, so this is the common case. (An
+ * access to a mapped BO of the same client does not fault.) The page then
+ * goes into that BO's range and @host is the BO's node. That BO cannot get
+ * its pages back into the DART, nor its range back to the allocator, while
+ * the page is there (ane_dart_scratch_in()), so no scratch PTE outlives
+ * the drain into a mapped BO. Anything else (a mapped BO, a scratch page,
+ * a wedge-preserved range) has PTEs and cannot fault: refuse it.
+ *
+ * Callers hold iommu_lock.
+ */
 VISIBLE_IF_KUNIT int ane_dart_scratch_slot(struct ane_device *ane, u64 iova,
 					   u64 size, struct drm_mm_node **host)
 {
@@ -303,7 +303,10 @@ VISIBLE_IF_KUNIT int ane_dart_scratch_slot(struct ane_device *ane, u64 iova,
 }
 EXPORT_SYMBOL_IF_KUNIT(ane_dart_scratch_slot);
 
-/* Does a drain page sit in the range of the BO that owns @host? */
+/*
+ * Does a drain page (or a retained failed host-backed scratch range) sit in
+ * the range of the BO that owns @host? Callers hold iommu_lock.
+ */
 bool ane_dart_scratch_in(struct ane_device *ane, struct drm_mm_node *host)
 {
 	int count;
@@ -434,7 +437,7 @@ void ane_dart_release_scratch(struct ane_device *ane,
 {
 	struct drm_mm_node *nodes_to_free[ANE_DART_SCRATCH_MAX];
 	struct page *to_free[ANE_DART_SCRATCH_MAX];
-	u64 host_iovas[ANE_DART_SCRATCH_MAX];
+	int host_slots[ANE_DART_SCRATCH_MAX];
 	int i, d, nnodes = 0, nfree = 0, nhosts = 0, inv_ret = 0;
 	u64 page_size;
 
@@ -454,15 +457,18 @@ void ane_dart_release_scratch(struct ane_device *ane,
 			 * Retain the backing page and any dedicated scratch
 			 * drm_mm node fail-closed so a live PTE cannot DMA
 			 * into freed RAM; for host-backed entries, record the
-			 * IOVA fail-closed since the host BO owns the node.
+			 * IOVA fail-closed before clearing scratch[i].host
+			 * since the host BO owns the node.
 			 */
 			dev_err(ane->dev,
 				"scratch unmap short at %#llx: %zu; retaining range\n",
 				scratch[i].iova, unmapped);
-			if (scratch[i].host)
-				ane_dart_retain_host_iova_locked(ane, scratch[i].iova);
+			if (scratch[i].host) {
+				ane_dart_retain_host_iova_locked(ane,
+								 scratch[i].iova);
+				scratch[i].host = NULL;
+			}
 			scratch[i].node = NULL;
-			scratch[i].host = NULL;
 			scratch[i].page = NULL;
 			continue;
 		}
@@ -470,10 +476,13 @@ void ane_dart_release_scratch(struct ane_device *ane,
 			nodes_to_free[nnodes++] = scratch[i].node;
 			scratch[i].node = NULL;
 		}
-		if (scratch[i].host) {
-			host_iovas[nhosts++] = scratch[i].iova;
-			scratch[i].host = NULL;
-		}
+		/*
+		 * Keep scratch[i].host populated across DART TLB invalidation
+		 * so concurrent checks stay fail-closed until invalidation
+		 * succeeds or retention is recorded under iommu_lock.
+		 */
+		if (scratch[i].host)
+			host_slots[nhosts++] = i;
 		if (scratch[i].page) {
 			to_free[nfree++] = scratch[i].page;
 			scratch[i].page = NULL;
@@ -489,8 +498,13 @@ void ane_dart_release_scratch(struct ane_device *ane,
 	if (inv_ret) {
 		if (nhosts) {
 			mutex_lock(&ane->iommu_lock);
-			for (i = 0; i < nhosts; i++)
-				ane_dart_retain_host_iova_locked(ane, host_iovas[i]);
+			for (i = 0; i < nhosts; i++) {
+				int slot = host_slots[i];
+
+				ane_dart_retain_host_iova_locked(ane,
+								 scratch[slot].iova);
+				scratch[slot].host = NULL;
+			}
 			mutex_unlock(&ane->iommu_lock);
 		}
 		dev_err(ane->dev,
@@ -498,10 +512,12 @@ void ane_dart_release_scratch(struct ane_device *ane,
 			inv_ret, nnodes, nhosts, nfree);
 		return;
 	}
-	if (nnodes) {
+	if (nnodes || nhosts) {
 		mutex_lock(&ane->iommu_lock);
 		for (i = 0; i < nnodes; i++)
 			drm_mm_remove_node(nodes_to_free[i]);
+		for (i = 0; i < nhosts; i++)
+			scratch[host_slots[i]].host = NULL;
 		mutex_unlock(&ane->iommu_lock);
 		for (i = 0; i < nnodes; i++)
 			kfree(nodes_to_free[i]);
