@@ -90,7 +90,7 @@ MUTATIONS = {
     ),
     'split-teardown-stale-phy': (
         '\t\tif (dcp->split.phy &&\n'
-        '\t\t    (dcp->split.ready || dcp->split.clock_held ||\n'
+        '\t\t    (ready || dcp->split.clock_held ||\n'
         '\t\t     dcp->split.clock_ok)) {\n'
         '\t\t\tif (dcp_phy_clocks_tunnel(dcp->split.phy)) {\n'
         '\t\t\t\tdcp_phy_tunnel_rate(dcp->split.phy, 1, 0);\n'
@@ -118,23 +118,23 @@ MUTATIONS = {
     ),
     'split-teardown-ungated': (
         '\t\tif (dcp->split.phy &&\n'
-        '\t\t    (dcp->split.ready || dcp->split.clock_held ||\n'
+        '\t\t    (ready || dcp->split.clock_held ||\n'
         '\t\t     dcp->split.clock_ok)) {',
         '\t\tif (dcp->split.phy) {',
     ),
     'split-teardown-ignore-clock-ok': (
         '\t\tif (dcp->split.phy &&\n'
-        '\t\t    (dcp->split.ready || dcp->split.clock_held ||\n'
+        '\t\t    (ready || dcp->split.clock_held ||\n'
         '\t\t     dcp->split.clock_ok)) {',
         '\t\tif (dcp->split.phy &&\n'
-        '\t\t    (dcp->split.ready || dcp->split.clock_held)) {',
+        '\t\t    (ready || dcp->split.clock_held)) {',
     ),
     'split-teardown-ignore-clock-held': (
         '\t\tif (dcp->split.phy &&\n'
-        '\t\t    (dcp->split.ready || dcp->split.clock_held ||\n'
+        '\t\t    (ready || dcp->split.clock_held ||\n'
         '\t\t     dcp->split.clock_ok)) {',
         '\t\tif (dcp->split.phy &&\n'
-        '\t\t    (dcp->split.ready || dcp->split.clock_ok)) {',
+        '\t\t    (ready || dcp->split.clock_ok)) {',
     ),
     'split-clock-held-clear-on-err': (
         '\t\t\tret = dcp_route_clock_rate(route, phy, 1, link_rate);\n'
@@ -245,7 +245,8 @@ struct apple_connector {
 	void *dcp;
 	bool edid_live;
 };
-struct dptx_port { bool enabled; bool connected; void *service; };
+struct dptx_port { bool enabled; bool connected; void *service; int *reconnect_target; };
+static void complete(int *done) { (*done)++; }
 struct dcp_split {
 	bool active;
 	bool ready;
@@ -265,7 +266,7 @@ struct apple_dcp {
 	void *dev;
 	int fw_compat;
 	bool clamshell;
-	struct mutex tb_lock;
+	struct mutex tb_lock, hpd_mutex;
 	struct phy *phy;
 	struct mux_control *xbar;
 	struct mux_control *fixed_xbar;
@@ -412,7 +413,7 @@ static int mock_split_preselect_ret;
 static int mock_phy_open_ret;
 static bool mock_phy_open_present;
 static int mock_try_select_ret;
-static int mock_split_disconnect_ret;
+static int mock_split_disconnect_ret, mock_split_hpd_ret;
 static int mock_clock_rate_ret;
 static unsigned int source_select_calls, source_reset_calls;
 static unsigned int split_source_reset_calls;
@@ -442,7 +443,11 @@ static void dcp_clamshell_attached(struct apple_dcp *dcp, struct device_node *np
 static void dcp_firmware_metadata_connection(struct apple_dcp *dcp, u64 g, bool b)
 { (void)dcp; (void)g; (void)b; }
 static int dcp_dptx_disconnect(struct apple_dcp *dcp, unsigned int p)
-{ (void)dcp; return p == 1 ? mock_split_disconnect_ret : 0; }
+{
+	assert(!dcp->hpd_mutex.held && !dcp->tb_lock.held);
+	assert(p != 1 || !dcp->split.ready);
+	return p == 1 ? mock_split_disconnect_ret : 0;
+}
 static bool dcp_t8132_late_release(struct apple_dcp *dcp, const char *what)
 { (void)dcp; (void)what; return false; }
 static int apple_dp_tunnel_t8132_pclk(unsigned int src, unsigned int dpin)
@@ -616,7 +621,7 @@ static int dptxport_set_hpd(void *service, bool hpd)
 {
 	(void)service;
 	(void)hpd;
-	return 0;
+	return mock_split_hpd_ret;
 }
 
 static bool mock_symbol_present(const void *fn)
@@ -1016,10 +1021,13 @@ int main(void)
 		CHECK(f.port.owner == &f.route && f.port.preferred_route == &f.route);
 		CHECK(f.dcp.active_typec_route == &f.route && f.route.selected && f.dcp.split.ready);
 
+		int wakes = 0;
+
+		f.dcp.dptxport[1].reconnect_target = &wakes;
 		/* Live teardown stops dpin1's clock on split.phy, never stale old_phy. */
 		f.dcp.phy = &f.old_phy;
 		ret = dcp_tb_split_teardown_locked(&f.port, false);
-		CHECK(ret == 0 && tunnel_rate_calls == 1 && old_phy_rate_calls == 0);
+		CHECK(ret == 0 && wakes == 1 && tunnel_rate_calls == 1 && old_phy_rate_calls == 0);
 		CHECK(last_rate_phy == &f.route_phy && last_rate_dpin == 1 && last_rate_val == 0);
 		CHECK(!f.port.split_dcp && !f.dcp.split.phy && !f.dcp.split.active &&
 		      !f.dcp.split.ready);
@@ -1063,8 +1071,17 @@ int main(void)
 		f.dcp.split.ready = true;
 
 		/* First detach fails before teardown clears state; finish_request retires it. */
-		mock_split_disconnect_ret = -ETIMEDOUT;
+		int wakes = 0;
+
+		f.dcp.dptxport[1].reconnect_target = &wakes;
+		f.dcp.dptxport[1].enabled = f.dcp.dptxport[1].connected = true;
+		mock_split_hpd_ret = -EIO;
 		ret = dcp_tb_split_teardown_locked(&f.port, false);
+		CHECK(ret == -EIO && f.dcp.split.ready && !wakes);
+		mock_split_hpd_ret = 0;
+		mock_split_disconnect_ret = -ETIMEDOUT;
+		ret = dcp_tb_split_release_locked(&f.port, false, true);
+		CHECK(!f.dcp.split.ready && !wakes);
 		CHECK(ret == -ETIMEDOUT && f.port.split_dcp == &f.dcp &&
 		      f.dcp.split.clock_held && tunnel_rate_calls == 1);
 		{
@@ -1076,7 +1093,12 @@ int main(void)
 				.binding = &f.binding_token,
 			};
 
+			detach_req.generation++;
 			dcp_tb_finish_request(&f.port, &detach_req);
+			CHECK(!wakes && f.dcp.split.generation == 92);
+			detach_req.generation--;
+			dcp_tb_finish_request(&f.port, &detach_req);
+			CHECK(wakes == 1);
 		}
 		CHECK(!f.dcp.split.generation && !f.dcp.split.ready &&
 		      !f.dcp.split.set_active && !f.dcp.split.binding &&
@@ -1239,6 +1261,7 @@ def main():
         function(fabric, 'dcp_tb_activate'),
         function(fabric, 'dcp_tb_rollback'),
         function(fabric, 'dcp_tb_claim'),
+        function(fabric, 'dcp_tb_split_release_locked'),
         function(fabric, 'dcp_tb_split_teardown_locked'),
         function(fabric, 'dcp_tb_split_join_locked'),
         function(fabric, 'dcp_tb_finish_request'),

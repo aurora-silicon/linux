@@ -8,6 +8,7 @@
 struct dcp_fabric_session {
 	u64 generation;
 	u64 cookie;
+	u64 tile_cookie; /* nonzero only while reconnecting the second tile */
 };
 
 /* The live binding is a lease, not a tombstone across TB module reloads. */

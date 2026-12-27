@@ -3086,6 +3086,12 @@ static struct dcp_fabric_session dcp_session_locked(struct apple_dcp *dcp)
 static bool dcp_session_valid_locked(struct apple_dcp *dcp,
 				     struct dcp_fabric_session session, bool cable)
 {
+	if (session.tile_cookie) {
+		guard(mutex)(&dcp->tb_lock);
+		if (!dcp->split.active || !dcp->split.ready ||
+		    session.tile_cookie != dcp->split.generation)
+			return false;
+	}
 	return dcp_fabric_session_valid(session, dcp_session_locked(dcp),
 					!cable || dcp->typec_cable_connected,
 					READ_ONCE(dcp->typec_follow_retiring));
@@ -3881,8 +3887,9 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 
 out_withdraw:
 	mutex_lock(&dcp->hpd_mutex);
-	/* DPMS can take the link between the wait's check and this lock. */
-	if (reconnect && dcp->typec_reconnect_cancelled) {
+	/* DPMS or split teardown can take the link before this lock. */
+	if (reconnect && (dcp->typec_reconnect_cancelled ||
+			  (port && !dcp_session_valid_locked(dcp, *session, cable)))) {
 		mutex_unlock(&dcp->hpd_mutex);
 		return -ESTALE;
 	}
@@ -4427,18 +4434,30 @@ int dcp_dptx_sink_irq(struct apple_dcp *dcp)
  * this pipeline. Bring it back whenever port 0 (re)connects, as DCP pairs
  * the tiles only while both ports are connected.
  */
-static int dcp_dptx_connect_tile(struct apple_dcp *dcp)
+static int dcp_dptx_connect_tile(struct apple_dcp *dcp,
+				 const struct dcp_fabric_session *primary, bool recovery)
 {
-	bool split;
+	struct dcp_fabric_session tile;
+	u64 cookie;
 	int ret;
 
 	scoped_guard(mutex, &dcp->tb_lock)
-		split = dcp->split.active && dcp->split.ready &&
-			dcp->split.generation;
-	if (!split)
+		cookie = dcp->split.active && dcp->split.ready ? dcp->split.generation : 0;
+	if (!cookie)
 		return 0;
-	ret = dcp_dptx_connect(dcp, 1);
-	if (ret)
+
+	if (primary) {
+		/* The worker runs without the fabric lock. Either stream can go. */
+		tile = *primary;
+		tile.tile_cookie = cookie;
+		ret = dcp_ext_idle_wake(dcp);
+		if (!ret)
+			ret = dcp_dptx_connect_raw(dcp, 1, NULL, &tile, true, recovery,
+						   false, NULL);
+	} else {
+		ret = dcp_dptx_connect(dcp, 1);
+	}
+	if (ret && ret != -ESTALE)
 		dev_warn(dcp->dev, "tiled: DPTX port 1 reconnect failed: %d\n", ret);
 	return ret;
 }
@@ -4645,7 +4664,7 @@ int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low)
 						   released_low);
 		}
 		if (!ret && !port)
-			ret = dcp_dptx_connect_tile(dcp);
+			ret = dcp_dptx_connect_tile(dcp, NULL, false);
 		return ret;
 	}
 	guard(mutex)(&dcp->external_lock);
@@ -5119,8 +5138,11 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 				return;
 		}
 		ret = dcp_dptx_connect_raw(dcp, 0, NULL, &session, true, recovery, false, NULL);
-		if (!ret)
-			ret = dcp_dptx_connect_tile(dcp);
+		if (!ret) {
+			ret = dcp_dptx_connect_tile(dcp, &session, recovery);
+			if (ret == -ESTALE)
+				return;
+		}
 		if (dcp_t8132_ext_hw(dcp) && ret && ret != -ESTALE)
 			dev_warn(dcp->dev, "DPTX connect for the DP tunnel failed: %d\n", ret);
 		scoped_guard(mutex, &dcp->hpd_mutex) {

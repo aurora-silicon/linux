@@ -4373,28 +4373,39 @@ static void dcp_tb_binding_retire(struct apple_dcp *dcp,
  * own pipeline the second tile is refused ("no single tile support").
  * Fabric lock held.
  */
-static int dcp_tb_split_teardown_locked(struct apple_dcp_typec_port *port,
-					bool force)
+static int dcp_tb_split_release_locked(struct apple_dcp_typec_port *port,
+				       bool force, bool detach)
 {
 	struct apple_dcp *dcp = port->split_dcp;
+	bool ready;
 	int ret;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
 	if (!dcp)
 		return 0;
+	/* Exclude the reconnect worker before dropping HPD on the second tile. */
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		guard(mutex)(&dcp->tb_lock);
+		ready = dcp->split.ready;
+		dcp->split.ready = false;
+	}
 	if (dcp->dptxport[1].enabled && dcp->dptxport[1].connected) {
 		ret = dptxport_set_hpd(dcp->dptxport[1].service, false);
 		if (ret && !force)
-			return ret;
+			goto restore;
 	}
 	ret = dcp_dptx_disconnect(dcp, 1);
 	if (ret && !force)
-		return ret;
+		goto restore;
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		if (dcp->dptxport[1].reconnect_target)
+			complete(dcp->dptxport[1].reconnect_target);
+	}
 	scoped_guard(mutex, &dcp->tb_lock) {
 		/* Retire the callback before dropping its clock reference. */
 		dcp->split.active = false;
 		if (dcp->split.phy &&
-		    (dcp->split.ready || dcp->split.clock_held ||
+		    (ready || dcp->split.clock_held ||
 		     dcp->split.clock_ok)) {
 			if (dcp_phy_clocks_tunnel(dcp->split.phy)) {
 				dcp_phy_tunnel_rate(dcp->split.phy, 1, 0);
@@ -4429,6 +4440,19 @@ static int dcp_tb_split_teardown_locked(struct apple_dcp_typec_port *port,
 	port->split_dcp = NULL;
 	dev_info(dcp->dev, "tiled: dpin1 released from DPTX port 1\n");
 	return 0;
+
+restore:
+	/* A matching detach retires even a refused release in dcp_tb_finish_request(). */
+	if (!detach) {
+		guard(mutex)(&dcp->tb_lock);
+		dcp->split.ready = ready;
+	}
+	return ret;
+}
+
+static int dcp_tb_split_teardown_locked(struct apple_dcp_typec_port *port, bool force)
+{
+	return dcp_tb_split_release_locked(port, force, false);
 }
 
 /*
@@ -4540,7 +4564,7 @@ static int dcp_tb_split_locked(struct apple_dcp_typec_port *port,
 			return ret;
 		if (req->active)
 			return dcp->split.ready ? 0 : -EAGAIN;
-		return dcp_tb_split_teardown_locked(port, false);
+		return dcp_tb_split_release_locked(port, false, true);
 	}
 	if (!req->active)
 		return -EOPNOTSUPP;
@@ -4776,6 +4800,7 @@ static void dcp_tb_finish_request(struct apple_dcp_typec_port *port,
 
 	if (request->dpin == 1 && port->split_dcp) {
 		dcp = port->split_dcp;
+		guard(mutex)(&dcp->hpd_mutex);
 		scoped_guard(mutex, &dcp->tb_lock) {
 			if (dcp->split.generation == request->generation &&
 			    (!request->active ||
@@ -4785,6 +4810,8 @@ static void dcp_tb_finish_request(struct apple_dcp_typec_port *port,
 				dcp->split.binding = NULL;
 				dcp->split.generation = 0;
 				dcp->split.ready = false;
+				if (dcp->dptxport[1].reconnect_target)
+					complete(dcp->dptxport[1].reconnect_target);
 			}
 		}
 	}
