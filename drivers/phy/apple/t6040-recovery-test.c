@@ -451,6 +451,49 @@ static void t6040_sleep_power_lost_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t6040_sleep_wake_usb3(tphy));
 }
 
+/*
+ * Refusing sleep_enter() after a state change touches no hardware and must
+ * leave sleep_ret untouched (0 on the first suspend, APPLE_ATCPHY_SLEEP_RESET
+ * on a dark-wake re-entry) so sleep_result() lets dwc3-apple resume xHCI on
+ * suspend unwind instead of failing with -EBUSY.
+ */
+static void t6040_sleep_enter_refused_result_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "t6040-sleep-refuse-test");
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	struct phy *usb2 = kunit_kzalloc(test, sizeof(*usb2), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, usb2);
+
+	pm_runtime_set_active(dev);
+	tphy->dev = dev;
+	mutex_init(&tphy->lock);
+	init_waitqueue_head(&tphy->sleep_wq);
+	usb2->ops = &t6040_usb2_phy_ops;
+	phy_set_drvdata(usb2, tphy);
+
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(usb2), 0);
+	/* Simulate DP coming up on pin D before dwc3_apple_suspend() runs. */
+	tphy->dp_up = true;
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(usb2), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(usb2), 0);
+
+	/* Dark-wake re-entry refusal must preserve APPLE_ATCPHY_SLEEP_RESET. */
+	tphy->sleep_ret = APPLE_ATCPHY_SLEEP_RESET;
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(usb2), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(usb2),
+			APPLE_ATCPHY_SLEEP_RESET);
+
+	apple_t6040_atcphy_sleep_finish(usb2, true);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_armed);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_no_keep);
+}
+
 static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_usb_test),
 	KUNIT_CASE(t6040_sleep_no_host_test),
@@ -461,6 +504,7 @@ static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_wake_usb3_test),
 	KUNIT_CASE(t6040_sleep_power_lost_test),
 	KUNIT_CASE(t6040_sleep_cio_wait_test),
+	KUNIT_CASE(t6040_sleep_enter_refused_result_test),
 	{}
 };
 
@@ -561,10 +605,102 @@ static void t6040_usb2_ctl_off_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t6040_usb2_ctl_off(U32_MAX));
 }
 
+static int t6040_usb2_off_fail_stub(struct t6040_usb2_phy *tphy)
+{
+	tphy->shutdown_failed = true;
+	return -EIO;
+}
+
+/*
+ * Idle power-down turns off bootloader-enabled USB2 PHYs, marks usb2_first for
+ * the next controller start, skips already-off or unclocked banks without
+ * poisoning shutdown_failed, recovers cleanly if idle power-off fails, and
+ * leaves fixed-hub ports alone during reset_assert.
+ */
+static void t6040_usb2_idle_off_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "t6040-idle-off-test");
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+	u32 *fake_usb2 = kunit_kzalloc(test, 0x20, GFP_KERNEL);
+	u32 *fake_ph = kunit_kzalloc(test, 0x20, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	KUNIT_ASSERT_NOT_NULL(test, fake_usb2);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ph);
+
+	pm_runtime_set_active(dev);
+	tphy->dev = dev;
+	mutex_init(&tphy->lock);
+	tphy->mode = PHY_MODE_USB_HOST;
+	tphy->usb2 = (void __force __iomem *)fake_usb2;
+	tphy->pipehandler = (void __force __iomem *)fake_ph;
+
+	/* Unclocked bank must be skipped without poisoning shutdown_failed. */
+	fake_usb2[T6040_USB2_CTL / sizeof(u32)] = U32_MAX;
+	scoped_guard(mutex, &tphy->lock)
+		t6040_usb2_idle_off_locked(tphy);
+	KUNIT_EXPECT_FALSE(test, tphy->shutdown_failed);
+	KUNIT_EXPECT_FALSE(test, tphy->usb2_first);
+
+	/* Bootloader-enabled USB2 PHY on a Type-C port powers off on reset_assert. */
+	fake_usb2[T6040_USB2_USBCTL / sizeof(u32)] = T6040_USB2_USBCTL_MODE_HOST;
+	fake_usb2[T6040_USB2_CTL / sizeof(u32)] = T6040_USB2_CTL_APB_RESET_N;
+	fake_usb2[T6040_USB2_MISCTUNE / sizeof(u32)] = 0;
+	fake_ph[T6040_PIPEHANDLER_AON_GEN / sizeof(u32)] =
+		T6040_PIPEHANDLER_AON_GEN_DWC3_RESET_N;
+
+	KUNIT_EXPECT_EQ(test, t6040_usb2_reset_assert(&tphy->rcdev, 0), 0);
+	KUNIT_EXPECT_FALSE(test, tphy->shutdown_failed);
+	KUNIT_EXPECT_TRUE(test, tphy->usb2_first);
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(fake_usb2[T6040_USB2_CTL / sizeof(u32)]));
+	KUNIT_EXPECT_EQ(test,
+			fake_usb2[T6040_USB2_USBCTL / sizeof(u32)] & T6040_USB2_USBCTL_MODE,
+			4U);
+	KUNIT_EXPECT_EQ(test,
+			fake_usb2[T6040_USB2_MISCTUNE / sizeof(u32)] &
+				(T6040_USB2_MISCTUNE_APBCLK_GATE_OFF |
+				 T6040_USB2_MISCTUNE_REFCLK_GATE_OFF),
+			(u32)(T6040_USB2_MISCTUNE_APBCLK_GATE_OFF |
+			      T6040_USB2_MISCTUNE_REFCLK_GATE_OFF));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, true));
+
+	/* A failed idle power-off must clear shutdown_failed and set usb2_first. */
+	tphy->usb2_first = false;
+	fake_usb2[T6040_USB2_CTL / sizeof(u32)] = T6040_USB2_CTL_APB_RESET_N;
+	kunit_activate_static_stub(test, t6040_usb2_off_locked,
+				   t6040_usb2_off_fail_stub);
+	scoped_guard(mutex, &tphy->lock)
+		t6040_usb2_idle_off_locked(tphy);
+	kunit_deactivate_static_stub(test, t6040_usb2_off_locked);
+	KUNIT_EXPECT_FALSE(test, tphy->shutdown_failed);
+	KUNIT_EXPECT_TRUE(test, tphy->usb2_first);
+
+	/* Fixed-hub ports keep USB2 running through probe's reset_assert. */
+	tphy->fixed_hub = true;
+	tphy->usb2_first = false;
+	fake_usb2[T6040_USB2_USBCTL / sizeof(u32)] = T6040_USB2_USBCTL_MODE_HOST;
+	fake_usb2[T6040_USB2_CTL / sizeof(u32)] = T6040_USB2_CTL_APB_RESET_N;
+	fake_usb2[T6040_USB2_MISCTUNE / sizeof(u32)] = 0;
+
+	KUNIT_EXPECT_EQ(test, t6040_usb2_reset_assert(&tphy->rcdev, 0), 0);
+	KUNIT_EXPECT_FALSE(test, tphy->usb2_first);
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_ctl_off(fake_usb2[T6040_USB2_CTL / sizeof(u32)]));
+
+	/* Actively powered PHY is never shut down by idle_off. */
+	tphy->fixed_hub = false;
+	tphy->powered = true;
+	scoped_guard(mutex, &tphy->lock)
+		t6040_usb2_idle_off_locked(tphy);
+	KUNIT_EXPECT_FALSE(test, tphy->usb2_first);
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_ctl_off(fake_usb2[T6040_USB2_CTL / sizeof(u32)]));
+}
+
 static struct kunit_case t6040_usb2_mode_test_cases[] = {
 	KUNIT_CASE(t6040_usb2_device_needs_tunables_test),
 	KUNIT_CASE(t6040_usb2_first_any_port_test),
 	KUNIT_CASE(t6040_usb2_ctl_off_test),
+	KUNIT_CASE(t6040_usb2_idle_off_test),
 	{}
 };
 
