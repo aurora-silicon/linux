@@ -1120,7 +1120,7 @@ int main(void)
     }
     result(22, "a dark router wake preserves the requested USB role");
     /* A userspace open after the worker but before the freezer. */
-    for (int scenario = 0; scenario < 6; scenario++) {
+    for (int scenario = 0; scenario < 10; scenario++) {
         plug_hub(false);
         A.hw = &ss;
         A.usb2_phy = &native;
@@ -1129,14 +1129,19 @@ int main(void)
         A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
         refuse_keep = false;
         restarts = tunnel_reads = 0;
+        /* Opt in before the worker, or only once the tunnel is kept. */
+        t6050_sleep_keep = scenario == 6 || scenario == 7 || scenario == 9;
+        block_disk.openers = scenario == 6;
+        other_disk.openers = scenario == 7;
         if (dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel)
             failed = true;
-        block_disk.openers = scenario == 1 || scenario == 4;
-        other_disk.openers = scenario == 2;
+        block_disk.openers |= scenario == 1 || scenario == 4;
+        other_disk.openers |= scenario == 2 || scenario == 8;
         A.lock = scenario == 3;
-        t6050_sleep_keep = scenario == 4;
+        t6050_sleep_keep |= scenario == 4 || scenario == 8;
         A.sleep_stop_ret = scenario == 5 ? -EIO : 0;
-        int want = scenario == 5 ? -EIO : scenario >= 1 && scenario <= 3 ? -EBUSY : 0;
+        bool busy = block_disk.openers || other_disk.openers;
+        int want = scenario == 5 ? -EIO : busy || A.lock ? -EBUSY : 0;
         int ret = dwc3_apple_pm_prepare(&glue_dev);
         if (ret != want || A.lock != (scenario == 3) ||
             A.sleep_phase != (want ? DWC3_APPLE_SLEEP_PREPARING : DWC3_APPLE_SLEEP_PREPARED))
@@ -1144,9 +1149,14 @@ int main(void)
         A.lock = 0;
         t6050_sleep_keep = false;
         /* On abort the router did not park. Finish consumes the PHY token. */
-        tunnel_result = APPLE_T6050_CIO_USB_KEPT;
+        tunnel_result = !ret && busy ? APPLE_T6050_CIO_USB_PARKED : APPLE_T6050_CIO_USB_KEPT;
         scoped_guard(mutex, &A.lock)
             dwc3_apple_tunnel_done(&A);
+        if (restarts) {
+            A.sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+            dwc3_apple_tunnel_work(&A.sleep_tunnel_work);
+            printf("# opt-in scenario %d: prepare %d, teardowns %u\n", scenario, ret, lost);
+        }
         if (A.sleep_tunnel || tunnel_reads != 1 || restarts || lost || A.dwc.xhci != &xhci)
             failed = true;
     }
@@ -1574,8 +1584,12 @@ def main():
         "empty-host-kept": ("attached = false;", "attached = true;", "not ok 12 "),
         "lost-tunnel-role": ("if (!appledwc->sleep_tunnel)\n\t\tappledwc->sleep_tunnel_role = USB_ROLE_HOST;",
                              "appledwc->sleep_tunnel_role = USB_ROLE_HOST;", "not ok 22 "),
-        "post-freeze-unchecked": ("if (READ_ONCE(appledwc->sleep_tunnel) && !dwc3_apple_t6050_can_keep(appledwc))",
-                                  "if (false)", "not ok 23 "),
+        "post-freeze-unchecked": ("if (READ_ONCE(appledwc->sleep_tunnel)) {\n\t\tbool busy;",
+                                  "if (false) {\n\t\tbool busy;", "not ok 23 "),
+        "native-exempts-tunnel": ("if (READ_ONCE(appledwc->sleep_tunnel)) {\n\t\tbool busy;",
+                                  "if (READ_ONCE(appledwc->sleep_tunnel) && "
+                                  "!dwc3_apple_t6050_can_keep(appledwc)) {\n\t\tbool busy;",
+                                  "not ok 23 "),
         "late-tunnel-unchecked": ("if (!dwc3_apple_t6050_can_keep(appledwc) && appledwc->dwc.xhci &&",
                                   "if (false &&", "not ok 21 "),
         "late-disk-unchecked": ("if (appledwc->state == DWC3_APPLE_HOST && appledwc->dwc.xhci &&",
