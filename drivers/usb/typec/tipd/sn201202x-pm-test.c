@@ -830,6 +830,74 @@ static void sn201202x_sleep_mask_not_armed_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
 }
 
+/*
+ * A T8132 port: wakeup-capable with wired sleep_event (irq_wake_armed stays
+ * false). Deep sleep masks INT_MASK1 and drains pending INT_EVENT1 before
+ * SPMI SLEEP, then restores INT_MASK1 on resume; s2idle keeps the full mask
+ * for the sleep event filter, and wakeup disabled leaves the mask untouched.
+ */
+static void sn201202x_sleep_mask_sleep_event_test(struct kunit *test)
+{
+	struct sn201202x_test *t = __sn201202x_test_port(test, true);
+
+	KUNIT_ASSERT_EQ(test, device_init_wakeup(t->dev, true), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_wakeup_off,
+							t->dev), 0);
+	t->saved_target = pm_suspend_target_state;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_restore_target,
+							t), 0);
+	t->sn.cd.tps.wakeup = true;
+	t->events = true;
+	t->mask = cpu_to_le64(SN201202X_TEST_MASK);
+	t->status = cpu_to_le32(TPS_STATUS_PLUG_PRESENT);
+	t->sn.cd.sleep_plug = true;
+	cd321x_pm_prepare(&t->sn.cd.pm);
+
+	/* Deep sleep: mask narrowed, pending events cleared, restored on resume */
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	t->event = cpu_to_le64(APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
+			       APPLE_CD_REG_INT_POWER_STATUS_UPDATE);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.irq_wake_armed);
+	KUNIT_EXPECT_FALSE(test, t->sn.sleep_watch);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.tps.sleep_masked);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->event), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+
+	t->event = cpu_to_le64(APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.sleep_masked);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->event), APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+
+	/* Failed SLEEP rolls back INT_MASK1 */
+	t->sleep_error = -EIO;
+	KUNIT_EXPECT_EQ(test, sn201202x_suspend(t->dev), -EIO);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.sleep_masked);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	t->sleep_error = 0;
+
+	/* Suspend-to-idle: keep full mask for sn201202x_sleep_event() */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.sleep_watch);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.sleep_masked);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	/* Wakeup disabled in sysfs: leave mask untouched */
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_ASSERT_EQ(test, device_set_wakeup_enable(t->dev, false), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.sleep_masked);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+}
+
 /* As read on a J713, the dock aside */
 static const struct cd321x_sleep_state sn201202x_test_charger_attach = {
 	/* Attached as a USB3 device, before the data role swap */
@@ -2319,6 +2387,7 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_mask_entry_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
+	KUNIT_CASE(sn201202x_sleep_mask_sleep_event_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
 	{}
 };

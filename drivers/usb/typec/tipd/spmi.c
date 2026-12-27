@@ -1553,8 +1553,17 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_suspend(struct device *dev)
 	}
 	/* Registered before xHCI, so its root port has suspended by now. */
 	tipd_usb_wake(tps, true);
-	/* Not with USB wake armed: what the controller raises for that isn't known. */
-	if (tps->irq_wake_armed && !tps->usbw_armed && !READ_ONCE(sn->entry_asleep)) {
+	/*
+	 * Narrow INT_MASK1 and drain pending INT_EVENT1 before SPMI SLEEP on
+	 * wakeup-capable ports, except when USB remote wake or the s2idle
+	 * event filter needs the full mask. Ports with tps->sleep_event keep
+	 * irq_wake_armed false (their IRQ uses IRQF_NO_SUSPEND for s2idle),
+	 * so during non-s2idle suspend they still need sleep masking.
+	 */
+	if ((tps->irq_wake_armed ||
+	     (tps->wakeup && tps->sleep_event && device_may_wakeup(dev) &&
+	      pm_suspend_target_state != PM_SUSPEND_TO_IDLE)) &&
+	    !tps->usbw_armed && !READ_ONCE(sn->entry_asleep)) {
 		bool moved = cd321x_sleep_mask(tps);
 
 		if (sn201202x_sleep_unmitigated(sn) || moved)
