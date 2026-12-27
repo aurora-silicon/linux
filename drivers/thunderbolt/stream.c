@@ -2177,28 +2177,27 @@ static void tbstream_group_attach_stream(struct tbstream *stream)
 	if (!sg)
 		return;
 
-	guard(mutex)(&sg->lock);
-	if (WARN_ON(sg->stream)) {
-		config_group_put(&sg->group);
-		return;
-	}
-	sg->stream = tbstream_get(stream);
-	/*
-	 * If there are existing stream devices, attach the stream to
-	 * them now.
-	 */
-	list_for_each_entry(sdev, &sg->dev_list, list) {
-		int ret;
+	scoped_guard(mutex, &sg->lock) {
+		if (WARN_ON(sg->stream))
+			goto put;
+		sg->stream = tbstream_get(stream);
+		/*
+		 * If there are existing stream devices, attach the stream to
+		 * them now.
+		 */
+		list_for_each_entry(sdev, &sg->dev_list, list) {
+			int ret;
 
-		tbstream_dev_get(sdev);
-		ret = tbstream_dev_attach_stream(sdev, sg);
-		if (ret)
-			dev_warn(&stream->svc->dev,
-				 "failed to attach stream to %s: %d\n",
-				 config_item_name(&sdev->group.cg_item), ret);
-		tbstream_dev_put(sdev);
+			tbstream_dev_get(sdev);
+			ret = tbstream_dev_attach_stream(sdev, sg);
+			if (ret)
+				dev_warn(&stream->svc->dev,
+					 "failed to attach stream to %s: %d\n",
+					 config_item_name(&sdev->group.cg_item), ret);
+			tbstream_dev_put(sdev);
+		}
 	}
-
+put:
 	config_group_put(&sg->group);
 }
 
@@ -2211,16 +2210,17 @@ static void tbstream_group_detach_stream(struct tbstream *stream)
 	if (!sg)
 		return;
 
-	guard(mutex)(&sg->lock);
-	if (sg->stream) {
-		/* Detach this stream from the stream devices */
-		list_for_each_entry_reverse(sdev, &sg->dev_list, list) {
-			tbstream_dev_get(sdev);
-			tbstream_dev_detach_stream(sdev);
-			tbstream_dev_put(sdev);
+	scoped_guard(mutex, &sg->lock) {
+		if (sg->stream) {
+			/* Detach this stream from the stream devices */
+			list_for_each_entry_reverse(sdev, &sg->dev_list, list) {
+				tbstream_dev_get(sdev);
+				tbstream_dev_detach_stream(sdev);
+				tbstream_dev_put(sdev);
+			}
+			tbstream_put(sg->stream);
+			sg->stream = NULL;
 		}
-		tbstream_put(sg->stream);
-		sg->stream = NULL;
 	}
 
 	config_group_put(&sg->group);
