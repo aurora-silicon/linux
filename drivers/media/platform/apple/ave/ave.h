@@ -891,6 +891,8 @@ void ave_write_surface(const struct ave_fw_layout *fw, u8 *cmd,
 		       const struct ave_surface_layout *l, unsigned int index,
 		       dma_addr_t addr, u32 size);
 int ave_build_start(struct ave_ctx *ctx, u8 *cmd, size_t len);
+u32 ave_process_bitrate(const struct ave_fw_layout *fw,
+			const struct ave_params *p, u32 bitrate);
 int ave_build_process_planes(struct ave_ctx *ctx, u8 *cmd, size_t len,
 			     unsigned int slot, dma_addr_t y, dma_addr_t uv,
 			     u32 bitrate, bool force_key, bool last);

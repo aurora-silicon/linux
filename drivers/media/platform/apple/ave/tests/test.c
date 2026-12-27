@@ -194,9 +194,16 @@ static void facts(void)
 
 		assert(ave_cmd_process(&ctx, 0, NULL, 0, 0, session.p.bitrate,
 				       true, false) == -EOPNOTSUPP);
-		assert(ave_cmd_process(&ctx, 0, NULL, 0, 0, 12000000, false, false) ==
-		       -EOPNOTSUPP);
 		assert(submissions == before);
+		/* No per-frame rate here: a new one waits, the frame still goes out. */
+		struct vb2_v4l2_buffer src = {};
+		struct ave_session kept = session;
+
+		assert(ave_cmd_process(&ctx, 3, &src, 0x10012340000ULL, 0, 12000000,
+				       false, false) == 0);
+		assert(submissions == before + 1);
+		assert(session.p.bitrate == 4000000);
+		session = kept;
 		dev.sessions[0] = &ctx;
 		put_unaligned_le64(session.client, reply + 0x10);
 		put_unaligned_le32(0x17, reply + 0x20);
