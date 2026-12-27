@@ -175,6 +175,16 @@ fn finish_xarm_reply_with(
     }
 }
 
+/// Decides whether a failed xARM reply transmission must be counted in
+/// `diag/xarm_failures` and logged. Returns `(count_failure, log_warning)`.
+fn xarm_send_error_action(reply_status: u8, send_err: bool, shutting_down: bool) -> (bool, bool) {
+    if !send_err || shutting_down {
+        return (false, false);
+    }
+    // `STATUS_FAILED` replies were already counted before transmission.
+    (reply_status != xarm::STATUS_FAILED, true)
+}
+
 impl SepData {
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&mut xart_store::Store) -> R) -> Option<R> {
         let mut guard = self.store.lock();
@@ -391,7 +401,24 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        self.send_reply(msg)
+        let res = self.send_reply(msg);
+        if let Err(e) = res {
+            let (count_failure, log_warn) =
+                xarm_send_error_action(reply.status, true, self.shutting_down.load(Relaxed));
+            if count_failure {
+                diag::xarm_failed();
+            }
+            if log_warn {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "xART: failed to send reply (tag {:#04x}, status {:#04x}): {:?}\n",
+                    reply.tag,
+                    reply.status,
+                    e
+                );
+            }
+        }
+        res
     }
 
     pub(crate) fn release_deferred_query(&self) {
@@ -801,5 +828,28 @@ mod tests {
         );
         assert!(failed.get());
         assert!(!delivered.get());
+    }
+
+    #[test]
+    fn xarm_send_error_is_accounted_outside_shutdown() {
+        // Non-shutdown transport failure on a normal reply must both count and warn.
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_OK, true, false),
+            (true, true)
+        );
+        // STATUS_FAILED was already counted before send, but still logs a warning.
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_FAILED, true, false),
+            (false, true)
+        );
+        // Shutdown errors or successful sends do not count or warn.
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_OK, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_OK, false, false),
+            (false, false)
+        );
     }
 }
