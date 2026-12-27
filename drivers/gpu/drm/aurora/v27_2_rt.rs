@@ -275,6 +275,8 @@ pub(crate) const fn tier3_recheck_next_epilogue(
 const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
 /// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.
 const TIER3_RECOVERY_DRAIN_MS: i64 = 500;
+/// How long the last queue of a VM waits for firmware to finish with the VM.
+pub(crate) const TIER3_VM_DRAIN: Delta = Delta::from_millis(2000);
 /// Maximum consecutive recovery rounds answered while stopped commands drain.
 const TIER3_MAX_RECOVERY_ROUNDS: u32 = 4;
 /// Power-of-two in-flight tracking ring sizes (> POOL_SLOTS and > RENDER_PASS_SLOTS).
@@ -2350,9 +2352,11 @@ impl Tier3Runtime {
     /// `vm_uid` has completed firmware retirement (`retired_cursor == head` when `vm_uid` was
     /// the last VM on that queue) and been reaped, so `Vm::note_queue_detached` never clears
     /// `TTBAT[asid]` while firmware or `gPM` is still finishing post-render teardown.
+    /// A zero `limit` only looks once: the VM may have a new queue that waits for its turn.
     pub(crate) fn drain_vm(
         &self,
         vm_uid: u64,
+        limit: Delta,
         mut retire: impl FnMut([u64; COMP_QUEUES], u64) -> u32,
     ) -> bool {
         let start = Instant::<Monotonic>::now();
@@ -2362,7 +2366,9 @@ impl Tier3Runtime {
             let _ = retire(cs, rs);
             let done = {
                 let mut s = self.submit.lock();
-                s.render.handover.remove(vm_uid);
+                if limit > Delta::ZERO {
+                    s.render.handover.remove(vm_uid);
+                }
                 self.reap_retired_locked(&mut s);
                 let comp_slot_busy = s
                     .comp_slot_vm
@@ -2386,9 +2392,7 @@ impl Tier3Runtime {
                 self.drain_retired_ts();
                 return true;
             }
-            if !self.healthy.load(Ordering::Acquire)
-                || start.elapsed() >= Delta::from_millis(2000)
-            {
+            if !self.healthy.load(Ordering::Acquire) || start.elapsed() >= limit {
                 return false;
             }
             fsleep(Delta::from_micros(200));
