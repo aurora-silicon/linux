@@ -710,7 +710,10 @@ impl Firmware {
             self.maybe_clear_pmp_gpu_busy();
             self.sksm_clpc_busy_drained();
         }
-        if retired != 0 { self.note_m5_busy(); }
+        if retired != 0 {
+            self.sksm_last_retire_ns.fetch_max(now_ns, Ordering::Release);
+            self.note_m5_busy();
+        }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
     }
 
@@ -1245,6 +1248,9 @@ impl Firmware {
                 }
                 self.classic_wake_next_waiter();
             }
+        }
+        if !classic && any_retired {
+            self.sksm_last_retire_ns.fetch_max(now_ns, Ordering::Release);
         }
         if drained {
             if classic { self.classic_power_drained(); }

@@ -415,6 +415,7 @@ impl Firmware {
         self.stage_a_hold_quarantine();
         self.clear_idle_fl_slots();
         self.clear_j813_last_fragment();
+        self.sksm_wedge.lock().reset();
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
         self.killed_sched_pages.lock().pages.clear();
