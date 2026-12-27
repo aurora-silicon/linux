@@ -311,7 +311,7 @@ static irqreturn_t ane_fw_irq(int irq, void *data)
 		}
 		WRITE_ONCE(b->irq_seq, b->irq_seq + 1);
 	}
-	wake_up(&b->irq_wq);
+	wake_up_all(&b->irq_wq);
 	if (READ_ONCE(b->peer_on))
 		queue_work(system_highpri_wq, &b->peer_work);
 	return IRQ_HANDLED;
@@ -2352,13 +2352,16 @@ static u64 ane_fw_now(void *ctx)
  * busy steps for the first 30 us, then short sleeps, backing off for long
  * waits such as a stalled request.
  */
-static void ane_fw_irq_pause(struct ane_fw_backend *b, u64 waited_ns)
+static void ane_fw_irq_pause(struct ane_fw_backend *b, u64 waited_ns,
+			     const bool *active)
 {
 	unsigned int min_us, max_us;
 	unsigned long seq = 0;
 	bool armed = false;
 	long ret;
 
+	if (!ane_fw_request_active(active))
+		return;
 	min_us = ane_fw_poll_sleep_us(waited_ns, &max_us);
 	scoped_guard(spinlock_irqsave, &b->irq_lock) {
 		if (b->irq_wait) {
@@ -2371,11 +2374,14 @@ static void ane_fw_irq_pause(struct ane_fw_backend *b, u64 waited_ns)
 		}
 	}
 	if (!armed) {
-		ane_fw_poll_pause(waited_ns);
+		if (ane_fw_request_active(active))
+			ane_fw_poll_pause(waited_ns);
 		return;
 	}
-	ret = wait_event_hrtimeout(b->irq_wq, READ_ONCE(b->irq_seq) != seq,
-				   us_to_ktime(min_us));
+	ret = wait_event_hrtimeout(b->irq_wq,
+				   READ_ONCE(b->irq_seq) != seq ||
+				   !ane_fw_request_active(active),
+				   us_to_ktime(max_t(u32, min_us, 1000)));
 	scoped_guard(spinlock_irqsave, &b->irq_lock) {
 		if (ret)
 			b->irq_timeouts++;
@@ -2384,15 +2390,24 @@ static void ane_fw_irq_pause(struct ane_fw_backend *b, u64 waited_ns)
 	}
 }
 
-static void ane_fw_pause(void *ctx, u64 waited_ns)
+static void ane_fw_pause(void *ctx, u64 waited_ns, const bool *active)
 {
 	struct ane_fw_backend *b = ctx;
 
+	if (!ane_fw_request_active(active))
+		return;
 	if (READ_ONCE(b->irq_wait) && waited_ns >= ANE_FW_POLL_SPIN_NS &&
 	    !READ_ONCE(b->transport.error))
-		ane_fw_irq_pause(b, waited_ns);
+		ane_fw_irq_pause(b, waited_ns, active);
 	else
 		ane_fw_poll_pause(waited_ns);
+}
+
+static void ane_fw_wake(void *ctx)
+{
+	struct ane_fw_backend *b = ctx;
+
+	wake_up_all(&b->irq_wq);
 }
 
 static int ane_fw_mbox_enqueue(void *ctx, u64 word0, u64 word1)
@@ -2526,10 +2541,15 @@ static int ane_fw_mbox_shutdown(struct ane_fw_backend *b)
 	return ane_fw_mbox_tx_wait(b, ANE_FW_RTK_TYPE(6) | 0x1, 0, 7, 0x1);
 }
 
-static void ane_fw_relax(void *ctx, u64 waited_ns)
+static void ane_fw_service(void *ctx)
 {
 	ane_fw_mbox_drain(ctx);
-	ane_fw_pause(ctx, waited_ns);
+}
+
+static void ane_fw_relax(void *ctx, u64 waited_ns)
+{
+	ane_fw_service(ctx);
+	ane_fw_pause(ctx, waited_ns, NULL);
 }
 
 static void ane_fw_refused(void *ctx, u64 word0, u64 word1, u64 word2, int error)
@@ -3015,7 +3035,8 @@ static const struct ane_fw_transport_ops ane_fw_ops = {
 	.load64 = ane_fw_load64, .store64 = ane_fw_store64,
 	.read_barrier = ane_fw_rmb, .write_barrier = ane_fw_wmb,
 	.read32 = ane_fw_read32, .write32 = ane_fw_write32,
-	.now_ns = ane_fw_now, .relax = ane_fw_relax, .pause = ane_fw_pause,
+	.now_ns = ane_fw_now, .relax = ane_fw_relax, .service = ane_fw_service,
+	.pause = ane_fw_pause, .wake = ane_fw_wake,
 	.alloc = ane_fw_alloc, .refused = ane_fw_refused,
 	.shared_note = ane_fw_cold_shared_note,
 	.peer_map = ane_fw_peer_map,
@@ -3792,11 +3813,12 @@ static void ane_fw_debugfs(struct ane_fw_backend *b)
 }
 
 /*
- * How long dynamic power gating stays off after the last EXECUTE, as on
- * H16: toggling it around every request costs the H17 engine about 70 us
- * (gate open plus gate close) of each back-to-back EXECUTE.
+ * How long dynamic power gating stays off after the last EXECUTE, matching H16:
+ * hold across idle gaps up to 50 ms (>= 20 FPS) to avoid per-frame dynamic gate
+ * close and ~70 us synchronous gate reopen/close RPCs while staying well below
+ * runtime autosuspend.
  */
-#define ANE_FW_GATE_HOLD_NS (2 * NSEC_PER_MSEC)
+#define ANE_FW_GATE_HOLD_NS (50 * NSEC_PER_MSEC)
 
 static int ane_fw_program_stage(struct ane_fw_backend *b)
 {

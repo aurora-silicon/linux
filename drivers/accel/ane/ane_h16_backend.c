@@ -1910,13 +1910,16 @@ static u64 ane_h16_now(void *ctx)
  * sleep therefore also ends on the channel IRQ, the way macOS drains the
  * rings from IRQ 1054; the timeout keeps the polled cadence as a bound.
  */
-static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns)
+static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns,
+			      const bool *active)
 {
 	unsigned int min_us, max_us;
 	unsigned long seq = 0;
 	bool armed = false;
 	long ret;
 
+	if (!ane_fw_request_active(active))
+		return;
 	min_us = ane_fw_poll_sleep_us(waited_ns, &max_us);
 	scoped_guard(spinlock_irqsave, &h->irq_lock) {
 		if (h->irq_wait) {
@@ -1929,10 +1932,13 @@ static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns)
 		}
 	}
 	if (!armed) {
-		ane_fw_poll_pause(waited_ns);
+		if (ane_fw_request_active(active))
+			ane_fw_poll_pause(waited_ns);
 		return;
 	}
-	ret = wait_event_hrtimeout(h->irq_wq, READ_ONCE(h->irq_seq) != seq,
+	ret = wait_event_hrtimeout(h->irq_wq,
+				   READ_ONCE(h->irq_seq) != seq ||
+				   !ane_fw_request_active(active),
 				   us_to_ktime(max_t(u32, min_us, 1000)));
 	scoped_guard(spinlock_irqsave, &h->irq_lock) {
 		if (ret)
@@ -1943,15 +1949,24 @@ static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns)
 }
 
 /* The waiting half of relax(); callers may hold no lock. */
-static void ane_h16_pause(void *ctx, u64 waited_ns)
+static void ane_h16_pause(void *ctx, u64 waited_ns, const bool *active)
 {
 	struct ane_h16_device *h = ctx;
 
+	if (!ane_fw_request_active(active))
+		return;
 	if (READ_ONCE(h->irq_wait) && waited_ns >= ANE_FW_POLL_SPIN_NS &&
 	    !READ_ONCE(h->boot.transport.error))
-		ane_h16_irq_pause(h, waited_ns);
+		ane_h16_irq_pause(h, waited_ns, active);
 	else
 		ane_fw_poll_pause(waited_ns);
+}
+
+static void ane_h16_wake(void *ctx)
+{
+	struct ane_h16_device *h = ctx;
+
+	wake_up_all(&h->irq_wq);
 }
 
 static int ane_h16_service_check(struct ane_h16_device *h,
@@ -1976,7 +1991,7 @@ static void ane_h16_service(void *ctx)
 static void ane_h16_relax(void *ctx, u64 waited_ns)
 {
 	ane_h16_service(ctx);
-	ane_h16_pause(ctx, waited_ns);
+	ane_h16_pause(ctx, waited_ns, NULL);
 }
 
 static int ane_h16_alloc_shared(void *ctx, size_t size, u32 tag, struct ane_fw_surface *out)
@@ -2660,6 +2675,7 @@ static const struct ane_fw_transport_ops ane_h16_transport_ops = {
 	.now_ns = ane_h16_now,
 	.relax = ane_h16_relax,
 	.pause = ane_h16_pause,
+	.wake = ane_h16_wake,
 	.service = ane_h16_service,
 	.alloc = ane_h16_alloc_shared,
 	.refused = ane_h16_refused,
@@ -2763,7 +2779,7 @@ static irqreturn_t ane_h16_irq(int irq, void *data)
 		}
 		WRITE_ONCE(h->irq_seq, h->irq_seq + 1);
 	}
-	wake_up(&h->irq_wq);
+	wake_up_all(&h->irq_wq);
 	if (READ_ONCE(h->peer_on))
 		queue_work(system_highpri_wq, &h->peer_work);
 	return IRQ_HANDLED;

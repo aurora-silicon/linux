@@ -3445,7 +3445,8 @@ static void ane_h16_external_surface_sync_serialize_test(struct kunit *test)
 	mutex_init(&n->s.own_lock);
 	n->s.lock = &n->s.own_lock;
 
-	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-ext-sync", 0);
+	n->a.sync_wq = alloc_workqueue("ane-h16-test-ext-sync",
+				       WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
 	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
 							n->a.sync_wq), 0);
@@ -3667,7 +3668,8 @@ static void ane_h16_external_surface_cancel_chain_test(struct kunit *test)
 	mutex_init(&n->s.own_lock);
 	n->s.lock = &n->s.own_lock;
 
-	n->a.sync_wq = alloc_ordered_workqueue("ane-ext-cancel", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	n->a.sync_wq = alloc_workqueue("ane-ext-cancel",
+				       WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
 	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
 							n->a.sync_wq), 0);
@@ -3830,6 +3832,643 @@ static void ane_h16_external_surface_cancel_chain_test(struct kunit *test)
 	mutex_unlock(n->s.lock);
 }
 
+#define ANE_PIPE_IPC_DVA	0x20000000ULL
+#define ANE_PIPE_POOL_DVA	0x30000000ULL
+#define ANE_PIPE_REPORTS	0x4000
+#define ANE_PIPE_RING_SLOTS	8
+
+struct ane_h16_pipe_fw;
+
+struct ane_h16_pipe_delay {
+	struct ane_h16_pipe_fw *fw;
+	struct ane_h16_request_key key;
+	struct delayed_work dwork;
+};
+
+struct ane_h16_pipe_fw {
+	struct ane_fw_platform soc;
+	struct ane_fw_surface ipc;
+	struct ane_fw_surface pool;
+	struct ane_fw_transport t;
+	struct ane_h16_session s;
+	u32 head[ANE_FW_CHANNELS];
+	u32 reports;
+	u32 exec_flags[16];
+	struct ane_h16_request_key exec_keys[16];
+	unsigned int execs;
+	unsigned int in_flight;
+	unsigned int max_in_flight;
+	unsigned int auto_complete_ms;
+	struct ane_h16_pipe_delay delays[8];
+	wait_queue_head_t exec_wq;
+	wait_queue_head_t pause_wq;
+	atomic_t pause_seq;
+	atomic_t pause_wakes;
+	atomic_t pause_timeouts;
+	atomic_t service_unlocked;
+};
+
+static u64 ane_pipe_load64(void *ctx, const void *p)
+{
+	return get_unaligned_le64(p);
+}
+
+static void ane_pipe_store64(void *ctx, void *p, u64 val)
+{
+	put_unaligned_le64(val, p);
+}
+
+static void ane_pipe_barrier(void *ctx)
+{
+}
+
+static u32 ane_pipe_read32(void *ctx, u32 reg)
+{
+	return 0;
+}
+
+static u64 ane_pipe_now(void *ctx)
+{
+	return ktime_get_ns();
+}
+
+static void ane_pipe_post_report(struct ane_h16_pipe_fw *fw,
+				 const struct ane_h16_request_key *key,
+				 u32 state)
+{
+	u32 offset = ANE_PIPE_REPORTS + (fw->reports++ % 16) * 0x60;
+	u8 *r = (u8 *)fw->ipc.cpu + offset;
+	u8 *slot = (u8 *)fw->ipc.cpu + fw->t.channels[ANE_FW_IO_T2H].offset +
+		   fw->head[ANE_FW_IO_T2H] * ANE_FW_SLOT_SIZE;
+
+	memset(r, 0, 0x60);
+	put_unaligned_le32(0xfe00 + (state == 1), r);
+	put_unaligned_le16(0x300, r + 4);
+	put_unaligned_le64(key->uuid, r + 8);
+	put_unaligned_le32(key->program, r + 0x10);
+	put_unaligned_le32(key->process, r + 0x14);
+	put_unaligned_le32(state, r + 0x1c);
+	put_unaligned_le64(0x60, slot + 8);
+	put_unaligned_le64(0, slot + 16);
+	put_unaligned_le64(fw->ipc.dva + offset, slot);
+	fw->head[ANE_FW_IO_T2H] =
+		(fw->head[ANE_FW_IO_T2H] + 1) % fw->t.channels[ANE_FW_IO_T2H].slots;
+	if (state == 1 && fw->in_flight)
+		fw->in_flight--;
+}
+
+static void ane_pipe_delay_work(struct work_struct *work)
+{
+	struct ane_h16_pipe_delay *d =
+		container_of(to_delayed_work(work), struct ane_h16_pipe_delay, dwork);
+	struct ane_h16_pipe_fw *fw = d->fw;
+
+	mutex_lock(fw->s.lock);
+	ane_pipe_post_report(fw, &d->key, 1);
+	mutex_unlock(fw->s.lock);
+	atomic_inc(&fw->pause_seq);
+	wake_up_all(&fw->pause_wq);
+}
+
+static void ane_pipe_command(struct ane_h16_pipe_fw *fw, unsigned int ch)
+{
+	u8 *slot, *cmd;
+	u64 dva, length;
+	u16 id;
+
+	slot = (u8 *)fw->ipc.cpu + fw->t.channels[ch].offset +
+	       fw->head[ch] * ANE_FW_SLOT_SIZE;
+	dva = get_unaligned_le64(slot);
+	length = get_unaligned_le64(slot + 8);
+	if (dva & 1)
+		return;
+	cmd = (u8 *)fw->pool.cpu + (dva - fw->pool.dva);
+	id = get_unaligned_le16(cmd + 4);
+	put_unaligned_le64(length, slot + 8);
+	put_unaligned_le64(0, slot + 16);
+	put_unaligned_le64(dva | 1, slot);
+	fw->head[ch] = (fw->head[ch] + 1) % fw->t.channels[ch].slots;
+
+	if (id == ANE_H16_EXECUTE) {
+		unsigned int idx = fw->execs;
+		struct ane_h16_request_key key = {
+			.uuid = get_unaligned_le64(cmd + 0x20),
+			.program = get_unaligned_le32(cmd + 8),
+			.process = get_unaligned_le32(cmd + 0xc),
+		};
+
+		if (idx < ARRAY_SIZE(fw->exec_flags)) {
+			fw->exec_flags[idx] =
+				get_unaligned_le32(cmd + ANE_H16_EXECUTE_FLAGS);
+			fw->exec_keys[idx] = key;
+		}
+		fw->in_flight++;
+		if (fw->in_flight > fw->max_in_flight)
+			fw->max_in_flight = fw->in_flight;
+		WRITE_ONCE(fw->execs, idx + 1);
+		wake_up_all(&fw->exec_wq);
+		if (fw->auto_complete_ms && idx < ARRAY_SIZE(fw->delays)) {
+			struct ane_h16_pipe_delay *d = &fw->delays[idx];
+
+			d->fw = fw;
+			d->key = key;
+			INIT_DELAYED_WORK(&d->dwork, ane_pipe_delay_work);
+			schedule_delayed_work(&d->dwork,
+					      msecs_to_jiffies(fw->auto_complete_ms));
+		}
+	}
+}
+
+static void ane_pipe_write32(void *ctx, u32 reg, u32 value)
+{
+	struct ane_h16_pipe_fw *fw = ctx;
+
+	if (reg != fw->soc.doorbell)
+		return;
+	if (value & BIT(ANE_FW_IO))
+		ane_pipe_command(fw, ANE_FW_IO);
+	if (value & BIT(ANE_FW_DATA_CHAIN))
+		ane_pipe_command(fw, ANE_FW_DATA_CHAIN);
+}
+
+static void ane_pipe_service(void *ctx)
+{
+	struct ane_h16_pipe_fw *fw = ctx;
+
+	if (fw->s.lock && !mutex_is_locked(fw->s.lock))
+		atomic_inc(&fw->service_unlocked);
+}
+
+static void ane_pipe_pause(void *ctx, u64 waited_ns, const bool *active)
+{
+	struct ane_h16_pipe_fw *fw = ctx;
+	int seq;
+	long ret;
+
+	if (!ane_fw_request_active(active))
+		return;
+	seq = atomic_read(&fw->pause_seq);
+	ret = wait_event_timeout(fw->pause_wq,
+				 atomic_read(&fw->pause_seq) != seq ||
+				 !ane_fw_request_active(active),
+				 msecs_to_jiffies(200));
+	if (!ret)
+		atomic_inc(&fw->pause_timeouts);
+}
+
+static void ane_pipe_relax(void *ctx, u64 waited_ns)
+{
+	ane_pipe_service(ctx);
+	ane_pipe_pause(ctx, waited_ns, NULL);
+}
+
+static void ane_pipe_wake(void *ctx)
+{
+	struct ane_h16_pipe_fw *fw = ctx;
+
+	atomic_inc(&fw->pause_wakes);
+	wake_up_all(&fw->pause_wq);
+}
+
+static int ane_pipe_alloc(void *ctx, size_t size, u32 tag, struct ane_fw_surface *s)
+{
+	return -ENOSPC;
+}
+
+static void ane_pipe_refused(void *ctx, u64 w0, u64 w1, u64 w2, int error)
+{
+}
+
+static const struct ane_fw_transport_ops ane_pipe_transport_ops = {
+	.load64 = ane_pipe_load64,
+	.store64 = ane_pipe_store64,
+	.read_barrier = ane_pipe_barrier,
+	.write_barrier = ane_pipe_barrier,
+	.read32 = ane_pipe_read32,
+	.write32 = ane_pipe_write32,
+	.now_ns = ane_pipe_now,
+	.relax = ane_pipe_relax,
+	.service = ane_pipe_service,
+	.pause = ane_pipe_pause,
+	.wake = ane_pipe_wake,
+	.alloc = ane_pipe_alloc,
+	.refused = ane_pipe_refused,
+};
+
+static void ane_h16_pipe_fw_cleanup(void *data)
+{
+	struct ane_h16_pipe_fw *fw = data;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(fw->delays); i++)
+		if (fw->delays[i].fw)
+			cancel_delayed_work_sync(&fw->delays[i].dwork);
+}
+
+static struct ane_h16_pipe_fw *ane_h16_pipe_fw_create(struct kunit *test)
+{
+	static const char *const names[] = {
+		"TERMINAL", "IO", "DEBUG", "BUF_H2T", "BUF_T2H",
+		"SHAREDMALLOC", "IO_T2H", "DATA_CHAIN_H2T",
+	};
+	struct ane_h16_pipe_fw *fw = kunit_kzalloc(test, sizeof(*fw), GFP_KERNEL);
+	unsigned int i;
+
+	if (!fw)
+		return NULL;
+	init_waitqueue_head(&fw->exec_wq);
+	init_waitqueue_head(&fw->pause_wq);
+	fw->soc.chip_family = DRM_ANE_CHIP_H17;
+	fw->soc.hwx_subtype = ANE_HWX_SUBTYPE_H17;
+	fw->soc.doorbell = 0x1884000;
+	fw->soc.irq_status = 0x188c000;
+	fw->soc.irq_ack = 0x1890000;
+	fw->ipc = (struct ane_fw_surface){
+		.cpu = kunit_kzalloc(test, SZ_64K, GFP_KERNEL),
+		.dva = ANE_PIPE_IPC_DVA,
+		.size = SZ_64K,
+	};
+	fw->pool = (struct ane_fw_surface){
+		.cpu = kunit_kzalloc(test, SZ_64K, GFP_KERNEL),
+		.dva = ANE_PIPE_POOL_DVA,
+		.size = SZ_64K,
+	};
+	if (!fw->ipc.cpu || !fw->pool.cpu)
+		return NULL;
+	for (i = 0; i < ANE_FW_CHANNELS; i++) {
+		u8 *p = (u8 *)fw->ipc.cpu + i * ANE_FW_DESCRIPTOR_SIZE;
+
+		strscpy((char *)p, names[i], 64);
+		put_unaligned_le32(i == 0 ? 2 : (i >= 4 && i <= 6), p + 0x40);
+		put_unaligned_le32(i, p + 0x44);
+		put_unaligned_le64(ANE_PIPE_RING_SLOTS, p + 0x48);
+		put_unaligned_le64(fw->ipc.dva + 0x800 + i * 0x200, p + 0x50);
+	}
+	if (ane_fw_transport_init(&fw->t, &fw->soc, &ane_pipe_transport_ops, fw,
+				  fw->ipc, fw->pool, SZ_16K, fw->ipc.dva,
+				  ANE_FW_TABLE_SIZE) ||
+	    ane_fw_transport_arm(&fw->t) ||
+	    ane_h16_session_init(&fw->s, &fw->t, &ane_h16_test_dummy_ops, fw,
+				 NSEC_PER_SEC))
+		return NULL;
+	fw->s.depth = 2;
+	if (kunit_add_action_or_reset(test, ane_h16_pipe_fw_cleanup, fw))
+		return NULL;
+	return fw;
+}
+
+static void ane_h16_test_init_exec_program(struct ane_h16_program *p,
+					   struct ane_h16_session *s,
+					   u64 generation, u32 prog_id,
+					   u64 base_dva, void *cpu_in,
+					   void *cpu_out)
+{
+	p->session = s;
+	p->created = true;
+	p->generation = generation;
+	p->key.program = prog_id;
+	p->key.process = 1;
+	p->hwx.surface_count = 2;
+	p->resource_count = 2;
+	p->exec_count = 2;
+	p->plan.count = 2;
+
+	p->hwx.surfaces[0].direction = 1;
+	p->hwx.surfaces[0].section.vm = 0x10000;
+	p->hwx.surfaces[0].section.size = SZ_16K;
+	p->hwx.surfaces[0].span = SZ_16K;
+	p->hwx.surfaces[0].allocation = SZ_16K;
+	p->regions[0] = (struct ane_fw_surface){
+		.cpu = cpu_in, .dva = base_dva, .size = SZ_16K,
+	};
+	p->surfaces[0] = &p->regions[0];
+	p->resources[0].hwx_vm = 0x10000;
+	p->resources[0].permissions = 1;
+	p->resources[0].buffer = (struct ane_h16_execute_buffer){
+		.class = 0, .index = 0, .mapping_dva = base_dva,
+		.mapping_size = SZ_16K, .size = SZ_16K,
+	};
+	p->exec_buffers[0] = p->resources[0].buffer;
+
+	p->hwx.surfaces[1].direction = 2;
+	p->hwx.surfaces[1].section.vm = 0x20000;
+	p->hwx.surfaces[1].section.size = SZ_16K;
+	p->hwx.surfaces[1].span = SZ_16K;
+	p->hwx.surfaces[1].allocation = SZ_16K;
+	p->regions[1] = (struct ane_fw_surface){
+		.cpu = cpu_out, .dva = base_dva + SZ_16K, .size = SZ_16K,
+	};
+	p->surfaces[1] = &p->regions[1];
+	p->resources[1].hwx_vm = 0x20000;
+	p->resources[1].permissions = 2;
+	p->resources[1].buffer = (struct ane_h16_execute_buffer){
+		.class = 1, .index = 0, .mapping_dva = base_dva + SZ_16K,
+		.mapping_size = SZ_16K, .size = SZ_16K,
+	};
+	p->exec_buffers[1] = p->resources[1].buffer;
+}
+
+/*
+ * An async EXEC_SYNC job blocked in ane_h16_session_acquire_sync_bank() for
+ * its own busy program must not head-of-line block an independent ready file
+ * on the real registered sync_wq.
+ */
+static void ane_h16_exec_sync_no_hol_block_test(struct kunit *test)
+{
+	struct ane_h16_pipe_fw *fw = ane_h16_pipe_fw_create(test);
+	struct ane_h16_program *p1, *p2;
+	struct ane_h16_accel *a;
+	struct platform_device *pdev;
+	struct inode *inode1, *inode2;
+	struct file *filp1, *filp2;
+	struct ane_h16_accel_file *af1, *af2;
+	struct dma_fence *out1 = NULL, *out2 = NULL;
+	void *b1_in, *b1_out, *b2_in, *b2_out;
+
+	KUNIT_ASSERT_NOT_NULL(test, fw);
+	p1 = kunit_kzalloc(test, sizeof(*p1), GFP_KERNEL);
+	p2 = kunit_kzalloc(test, sizeof(*p2), GFP_KERNEL);
+	inode1 = kunit_kzalloc(test, sizeof(*inode1), GFP_KERNEL);
+	inode2 = kunit_kzalloc(test, sizeof(*inode2), GFP_KERNEL);
+	filp1 = kunit_kzalloc(test, sizeof(*filp1), GFP_KERNEL);
+	filp2 = kunit_kzalloc(test, sizeof(*filp2), GFP_KERNEL);
+	b1_in = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	b1_out = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	b2_in = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	b2_out = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p1);
+	KUNIT_ASSERT_NOT_NULL(test, p2);
+	KUNIT_ASSERT_NOT_NULL(test, inode1);
+	KUNIT_ASSERT_NOT_NULL(test, inode2);
+	KUNIT_ASSERT_NOT_NULL(test, filp1);
+	KUNIT_ASSERT_NOT_NULL(test, filp2);
+	KUNIT_ASSERT_NOT_NULL(test, b1_in);
+	KUNIT_ASSERT_NOT_NULL(test, b1_out);
+	KUNIT_ASSERT_NOT_NULL(test, b2_in);
+	KUNIT_ASSERT_NOT_NULL(test, b2_out);
+
+	ane_h16_test_init_exec_program(p1, &fw->s, 1, 0x11, 0x40000000ULL, b1_in, b1_out);
+	ane_h16_test_init_exec_program(p2, &fw->s, 2, 0x12, 0x40010000ULL, b2_in, b2_out);
+
+	pdev = platform_device_register_simple("ane-h16-no-hol",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
+	a = ane_h16_accel_register_dev(&pdev->dev, &fw->s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
+
+	inode1->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp1->f_op = &ane_h16_fops;
+	filp1->f_flags = O_RDWR;
+	filp1->f_mode = FMODE_READ | FMODE_WRITE;
+	KUNIT_ASSERT_EQ(test, ane_h16_fops.open(inode1, filp1), 0);
+	af1 = ((struct drm_file *)filp1->private_data)->driver_priv;
+	af1->program = p1;
+
+	inode2->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp2->f_op = &ane_h16_fops;
+	filp2->f_flags = O_RDWR;
+	filp2->f_mode = FMODE_READ | FMODE_WRITE;
+	KUNIT_ASSERT_EQ(test, ane_h16_fops.open(inode2, filp2), 0);
+	af2 = ((struct drm_file *)filp2->private_data)->driver_priv;
+	af2->program = p2;
+
+	/* Hold p1 busy so af1's async job parks in ane_h16_session_acquire_sync_bank(). */
+	mutex_lock(fw->s.lock);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_acquire(&fw->s, p1, true), 0);
+	mutex_unlock(fw->s.lock);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(a, af1, 2, 0, false, NULL, &out1, NULL),
+			0);
+	KUNIT_ASSERT_TRUE(test, ane_h16_test_wait_for_waiter(&fw->s.wake));
+
+	/* Submit independent af2: must reach firmware and complete while p1 stays held. */
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(a, af2, 2, 0, false, NULL, &out2, NULL),
+			0);
+	KUNIT_ASSERT_GT(test, wait_event_timeout(fw->exec_wq, READ_ONCE(fw->execs) >= 1, HZ * 2),
+			0L);
+	KUNIT_EXPECT_EQ(test, fw->exec_keys[0].program, p2->key.program);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out1));
+
+	mutex_lock(fw->s.lock);
+	ane_pipe_post_report(fw, &fw->exec_keys[0], 1);
+	mutex_unlock(fw->s.lock);
+	atomic_inc(&fw->pause_seq);
+	wake_up_all(&fw->pause_wq);
+
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out2, false, HZ * 2), 0L);
+	KUNIT_EXPECT_EQ(test, out2->error, 0);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out1));
+
+	/* Releasing p1 unblocks af1's job, which now executes and signals cleanly. */
+	mutex_lock(fw->s.lock);
+	ane_h16_session_release_bank(&fw->s, p1, 0);
+	mutex_unlock(fw->s.lock);
+
+	KUNIT_ASSERT_GT(test, wait_event_timeout(fw->exec_wq, READ_ONCE(fw->execs) >= 2, HZ * 2),
+			0L);
+	KUNIT_EXPECT_EQ(test, fw->exec_keys[1].program, p1->key.program);
+	mutex_lock(fw->s.lock);
+	ane_pipe_post_report(fw, &fw->exec_keys[1], 1);
+	mutex_unlock(fw->s.lock);
+	atomic_inc(&fw->pause_seq);
+	wake_up_all(&fw->pause_wq);
+
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	KUNIT_EXPECT_EQ(test, out1->error, 0);
+	flush_workqueue(a->sync_wq);
+
+	dma_fence_put(out1);
+	dma_fence_put(out2);
+	af1->program = NULL;
+	af2->program = NULL;
+	ane_h16_fops.release(inode1, filp1);
+	ane_h16_fops.release(inode2, filp2);
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev);
+}
+
+/*
+ * Two independent async EXEC_SYNC submissions overlap in ANE firmware on the
+ * registered concurrent sync_wq (execute_depth = 2), complete out of order,
+ * and cut wall-clock latency compared to an ordered workqueue.
+ */
+static void ane_h16_exec_sync_pipeline_overlap_test(struct kunit *test)
+{
+	struct ane_h16_pipe_fw *fw = ane_h16_pipe_fw_create(test);
+	struct ane_h16_program *p1, *p2;
+	struct ane_h16_accel *a;
+	struct platform_device *pdev;
+	struct inode *inode1, *inode2;
+	struct file *filp1, *filp2;
+	struct ane_h16_accel_file *af1, *af2;
+	struct workqueue_struct *saved_wq, *ordered_wq;
+	struct dma_fence *out1 = NULL, *out2 = NULL;
+	void *b1_in, *b1_out, *b2_in, *b2_out;
+	unsigned int conc_max, ord_max;
+	s64 conc_us, ord_us;
+	ktime_t t0;
+
+	KUNIT_ASSERT_NOT_NULL(test, fw);
+	p1 = kunit_kzalloc(test, sizeof(*p1), GFP_KERNEL);
+	p2 = kunit_kzalloc(test, sizeof(*p2), GFP_KERNEL);
+	inode1 = kunit_kzalloc(test, sizeof(*inode1), GFP_KERNEL);
+	inode2 = kunit_kzalloc(test, sizeof(*inode2), GFP_KERNEL);
+	filp1 = kunit_kzalloc(test, sizeof(*filp1), GFP_KERNEL);
+	filp2 = kunit_kzalloc(test, sizeof(*filp2), GFP_KERNEL);
+	b1_in = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	b1_out = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	b2_in = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	b2_out = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p1);
+	KUNIT_ASSERT_NOT_NULL(test, p2);
+	KUNIT_ASSERT_NOT_NULL(test, inode1);
+	KUNIT_ASSERT_NOT_NULL(test, inode2);
+	KUNIT_ASSERT_NOT_NULL(test, filp1);
+	KUNIT_ASSERT_NOT_NULL(test, filp2);
+	KUNIT_ASSERT_NOT_NULL(test, b1_in);
+	KUNIT_ASSERT_NOT_NULL(test, b1_out);
+	KUNIT_ASSERT_NOT_NULL(test, b2_in);
+	KUNIT_ASSERT_NOT_NULL(test, b2_out);
+
+	ane_h16_test_init_exec_program(p1, &fw->s, 1, 0x21, 0x40020000ULL, b1_in, b1_out);
+	ane_h16_test_init_exec_program(p2, &fw->s, 2, 0x22, 0x40030000ULL, b2_in, b2_out);
+
+	pdev = platform_device_register_simple("ane-h16-pipe",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
+	a = ane_h16_accel_register_dev(&pdev->dev, &fw->s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
+
+	inode1->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp1->f_op = &ane_h16_fops;
+	filp1->f_flags = O_RDWR;
+	filp1->f_mode = FMODE_READ | FMODE_WRITE;
+	KUNIT_ASSERT_EQ(test, ane_h16_fops.open(inode1, filp1), 0);
+	af1 = ((struct drm_file *)filp1->private_data)->driver_priv;
+	af1->program = p1;
+
+	inode2->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp2->f_op = &ane_h16_fops;
+	filp2->f_flags = O_RDWR;
+	filp2->f_mode = FMODE_READ | FMODE_WRITE;
+	KUNIT_ASSERT_EQ(test, ane_h16_fops.open(inode2, filp2), 0);
+	af2 = ((struct drm_file *)filp2->private_data)->driver_priv;
+	af2->program = p2;
+
+	/* 1. Both independent async jobs reach firmware simultaneously and finish out of order. */
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(a, af1, 2, 0, false, NULL, &out1, NULL),
+			0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(a, af2, 2, 0, false, NULL, &out2, NULL),
+			0);
+	KUNIT_ASSERT_GT(test, wait_event_timeout(fw->exec_wq, READ_ONCE(fw->execs) >= 2, HZ * 2),
+			0L);
+	mutex_lock(fw->s.lock);
+	KUNIT_EXPECT_EQ(test, fw->s.active, 2U);
+	KUNIT_EXPECT_EQ(test, fw->s.running, 2U);
+	KUNIT_EXPECT_EQ(test, fw->max_in_flight, 2U);
+	mutex_unlock(fw->s.lock);
+	KUNIT_EXPECT_EQ(test, fw->exec_flags[1], ANE_H16_EXECUTE_FLAG_QUEUED);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out1));
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out2));
+
+	/* Complete the second-submitted command first. */
+	mutex_lock(fw->s.lock);
+	ane_pipe_post_report(fw, &fw->exec_keys[1], 1);
+	mutex_unlock(fw->s.lock);
+	atomic_inc(&fw->pause_seq);
+	wake_up_all(&fw->pause_wq);
+	if (fw->exec_keys[1].program == p2->key.program) {
+		KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out2, false, HZ * 2), 0L);
+		KUNIT_EXPECT_EQ(test, out2->error, 0);
+		KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out1));
+	} else {
+		KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+		KUNIT_EXPECT_EQ(test, out1->error, 0);
+		KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out2));
+	}
+
+	mutex_lock(fw->s.lock);
+	ane_pipe_post_report(fw, &fw->exec_keys[0], 1);
+	mutex_unlock(fw->s.lock);
+	atomic_inc(&fw->pause_seq);
+	wake_up_all(&fw->pause_wq);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out2, false, HZ * 2), 0L);
+	KUNIT_EXPECT_EQ(test, out1->error, 0);
+	KUNIT_EXPECT_EQ(test, out2->error, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&fw->pause_timeouts), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&fw->service_unlocked), 0);
+	flush_workqueue(a->sync_wq);
+	dma_fence_put(out1);
+	dma_fence_put(out2);
+	out1 = NULL;
+	out2 = NULL;
+
+	/* 2. Synthetic 2x20 ms replay comparing concurrent sync_wq vs ordered baseline. */
+	fw->auto_complete_ms = 20;
+	fw->in_flight = 0;
+	fw->max_in_flight = 0;
+	t0 = ktime_get();
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(a, af1, 2, 0, false, NULL, &out1, NULL),
+			0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(a, af2, 2, 0, false, NULL, &out2, NULL),
+			0);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out2, false, HZ * 2), 0L);
+	conc_us = ktime_us_delta(ktime_get(), t0);
+	conc_max = fw->max_in_flight;
+	KUNIT_EXPECT_EQ(test, out1->error, 0);
+	KUNIT_EXPECT_EQ(test, out2->error, 0);
+	KUNIT_EXPECT_EQ(test, conc_max, 2U);
+	flush_workqueue(a->sync_wq);
+	dma_fence_put(out1);
+	dma_fence_put(out2);
+	out1 = NULL;
+	out2 = NULL;
+
+	ordered_wq = alloc_ordered_workqueue("ane-h16-test-ord-base",
+					     WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	KUNIT_ASSERT_NOT_NULL(test, ordered_wq);
+	saved_wq = a->sync_wq;
+	a->sync_wq = ordered_wq;
+	fw->in_flight = 0;
+	fw->max_in_flight = 0;
+	t0 = ktime_get();
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(a, af1, 2, 0, false, NULL, &out1, NULL),
+			0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(a, af2, 2, 0, false, NULL, &out2, NULL),
+			0);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out2, false, HZ * 2), 0L);
+	ord_us = ktime_us_delta(ktime_get(), t0);
+	ord_max = fw->max_in_flight;
+	KUNIT_EXPECT_EQ(test, out1->error, 0);
+	KUNIT_EXPECT_EQ(test, out2->error, 0);
+	KUNIT_EXPECT_EQ(test, ord_max, 1U);
+	flush_workqueue(ordered_wq);
+	a->sync_wq = saved_wq;
+	destroy_workqueue(ordered_wq);
+	dma_fence_put(out1);
+	dma_fence_put(out2);
+
+	kunit_info(test,
+		   "EXEC_SYNC 2x20ms replay: ordered=%lld us (max_in_flight=%u) vs concurrent=%lld us (max_in_flight=%u)\n",
+		   ord_us, ord_max, conc_us, conc_max);
+	KUNIT_EXPECT_EQ(test, atomic_read(&fw->pause_timeouts), 0);
+
+	kunit_release_action(test, ane_h16_pipe_fw_cleanup, fw);
+	af1->program = NULL;
+	af2->program = NULL;
+	ane_h16_fops.release(inode1, filp1);
+	ane_h16_fops.release(inode2, filp2);
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev);
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
@@ -3861,6 +4500,8 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_external_surface_import_test),
 	KUNIT_CASE(ane_h16_external_surface_sync_serialize_test),
 	KUNIT_CASE(ane_h16_external_surface_cancel_chain_test),
+	KUNIT_CASE(ane_h16_exec_sync_no_hol_block_test),
+	KUNIT_CASE(ane_h16_exec_sync_pipeline_overlap_test),
 	{}
 };
 

@@ -57,7 +57,11 @@ struct ane_h16_accel {
 	 * resume rewrites the transport, so unlocked readers use this copy.
 	 */
 	const struct ane_fw_platform *soc;
-	/* Ordered queue for H16_EXEC_SYNC. */
+	/*
+	 * Concurrent queue for H16_EXEC_SYNC / H16_EXEC_TIMELINE. Per-bank and
+	 * shared-surface ordering is enforced by dma_fence dependencies before
+	 * queueing, while session->depth bounds concurrent firmware executions.
+	 */
 	struct workqueue_struct *sync_wq;
 	/* Async wake queued when an O_NONBLOCK request hits a parked engine. */
 	struct work_struct wake_work;
@@ -2847,7 +2851,8 @@ ane_h16_accel_register_dev(struct device *dev, struct ane_h16_session *session)
 		return a;
 	a->session = session;
 	a->soc = session->transport ? session->transport->soc : NULL;
-	a->sync_wq = alloc_ordered_workqueue("ane-h16-sync", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	a->sync_wq = alloc_workqueue("ane-h16-sync",
+				     WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
 	if (!a->sync_wq)
 		return ERR_PTR(-ENOMEM);
 	ret = drmm_add_action_or_reset(&a->drm, ane_h16_sync_wq_destroy, a->sync_wq);
