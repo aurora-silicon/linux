@@ -390,6 +390,11 @@ extern "C" {
         swap_free_out: *mut u64,
         evictable_anon_out: *mut u64,
     );
+    fn aurora_shim_gem_reclaim_state(
+        obj: *mut bindings::drm_gem_object,
+        bounded_out: *mut bool,
+        gfp_out: *mut u32,
+    );
     fn aurora_trace_memory_refused(
         bytes: u64,
         used: u64,
@@ -408,6 +413,13 @@ extern "C" {
         arena_count: u32,
         render: bool,
         sibling: bool,
+        err: i32,
+    );
+    fn aurora_trace_restore_failed(
+        bytes: u64,
+        vm_id: u32,
+        bounded_reclaim: bool,
+        gfp_mask: u32,
         err: i32,
     );
 }
@@ -441,7 +453,7 @@ shim_pass!(
     fn huge_mnt_create => aurora_shim_huge_mnt_create(ddev: *mut bindings::drm_device);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
-    fn available_bytes => aurora_shim_available_bytes() -> u64;
+    fn swap_free_bytes => aurora_shim_swap_free_bytes() -> u64;
     fn sys_ram_bytes => aurora_shim_sys_ram_bytes() -> u64;
     fn timer_freq => aurora_shim_timer_freq() -> u64;
     fn timer_counter => aurora_shim_timer_counter() -> u64;
@@ -2391,6 +2403,29 @@ pub(crate) fn trace_pool_refused(
             sibling,
             err,
         );
+    }
+}
+
+#[inline]
+pub(crate) fn gem_reclaim_state(obj: *mut bindings::drm_gem_object) -> (bool, u32) {
+    let mut bounded = false;
+    let mut gfp = 0u32;
+    // SAFETY: `obj` is a live shmem GEM object owned by the caller; out-pointers are stack locals.
+    unsafe { aurora_shim_gem_reclaim_state(obj, &mut bounded, &mut gfp) };
+    (bounded, gfp)
+}
+
+#[inline]
+pub(crate) fn trace_restore_failed(
+    bytes: u64,
+    vm_id: u32,
+    bounded_reclaim: bool,
+    gfp_mask: u32,
+    err: i32,
+) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe {
+        aurora_trace_restore_failed(bytes, vm_id, bounded_reclaim, gfp_mask, err);
     }
 }
 

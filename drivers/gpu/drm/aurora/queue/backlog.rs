@@ -1051,7 +1051,7 @@ impl Queue {
             return Next::Idle;
         };
         if let Some(next) = self.close_for_open_client() { return next; }
-        let _resident = match self.vm.enter_gpu(reg.as_ref().as_ref()) {
+        let _resident = match self.vm.enter_gpu(&reg) {
             Ok(lease) => lease,
             Err(e) => {
                 // Repopulating shmem can fail under sustained pressure.

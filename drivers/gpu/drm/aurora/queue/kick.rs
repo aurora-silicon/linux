@@ -450,7 +450,7 @@ impl Queue {
             }
             break kick_state;
         };
-        let _resident = self.vm.enter_gpu(ddev.as_ref().as_ref())?;
+        let _resident = self.vm.enter_gpu(ddev)?;
         let (mut outputs, mut out) = match kick_state.pending.take() {
             Some(saved) if saved.matches(args) => (
                 saved.outputs, OutFenceLease { queue: self, fence: saved.fence },

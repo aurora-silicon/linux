@@ -1634,7 +1634,11 @@ mod suite {
         let va_res: Result<u64> = arena.try_alloc_top(mib, pg).and_then(|v| v.ok_or(ENOSPC));
         let full_res: Result<gem::MemReservation> = va_res.and_then(|va| {
             charged_or_allocated = true;
-            let res = gem::MemReservation::grown(&ledger, mib, &file, || 64 * mib);
+            let res = gem::MemReservation::grown(&ledger, mib, &file, || gem::MemHeadroom {
+                avail: 64 * mib,
+                swap_free: 0,
+                evictable_anon: 0,
+            });
             if res.is_err() {
                 arena.free(va);
             }
@@ -1651,7 +1655,11 @@ mod suite {
         arena.free(held);
         let va = ok!(ok!(arena.try_alloc_top(mib, pg)));
         eqs!(arena.count() => 1, arena.used_bytes() => mib);
-        let over_charge = gem::MemReservation::grown(&ledger, 32 * mib, &file, || 64 * mib);
+        let over_charge = gem::MemReservation::grown(&ledger, 32 * mib, &file, || gem::MemHeadroom {
+            avail: 64 * mib,
+            swap_free: 0,
+            evictable_anon: 0,
+        });
         if over_charge.is_err() {
             arena.free(va);
         }

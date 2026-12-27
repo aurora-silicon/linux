@@ -35,16 +35,15 @@ mod suite {
             field("unreclaimable_limit ") => Some(gem::pct_of(ram, 67)),
         );
 
-        // Private commitments may exceed the fixed pin limit. Only resident
-        // pages contribute to the shrinker and IdleVms::reclaim scan target.
+        // Private commitments may exceed the fixed pin limit without triggering any
+        // 50%-RAM speculative scan; only real headroom shortfalls or OS shrinker demand reclaim.
         let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
         let page = chip::PAGE_SIZE as u64;
         let private = ok!(gem::MemReservation::private(&ledger, client, &file, 1));
         eqs!(gem::MemReservation::private(&ledger, page, &file, 1).err() => Some(ENOMEM),
-            ledger.scan_target(client) => 0);
+            ledger.held_bytes() => 0);
         private.update_held(ram / 2);
-        eqs!(ledger.held_bytes() => ram / 2, ledger.scan_target(0) => 0,
-            ledger.scan_target(page) => page);
+        eqs!(ledger.held_bytes() => ram / 2);
         private.set_madv_locked(1);
         eqs!(file.purgeable() => ram / 2);
         private.update_held(0);

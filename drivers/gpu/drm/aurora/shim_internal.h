@@ -165,7 +165,9 @@ void aurora_shim_tlbi_rvae1os_range_nodsb(u32 asid, u64 va, u64 size);
 void aurora_shim_tlbi_pages_nodsb(u32 asid, u64 va, u64 size);
 void aurora_shim_zero_wc(void *ptr, size_t len);
 u64 aurora_shim_sys_ram_bytes(void);
-u64 aurora_shim_available_bytes(void);
+u64 aurora_shim_swap_free_bytes(void);
+void aurora_shim_gem_reclaim_state(struct drm_gem_object *obj,
+				   bool *bounded_out, u32 *gfp_out);
 void aurora_shim_mem_headroom(u64 *avail_out, u64 *swap_free_out,
 			      u64 *evictable_anon_out);
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,

@@ -865,7 +865,7 @@ impl GrownObj {
             Place::Blocks { .. } => {
                 ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes))
             }
-            Place::Whole { .. } => vm.charge_grown(bytes)?,
+            Place::Whole { .. } => vm.charge_grown_with_reclaim(ddev, bytes)?,
         };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let mem = if access == GrownAccess::CpuUncached {
@@ -1340,6 +1340,21 @@ impl SksmTargets {
     /// or past a GPU recovery. Never allocates.
     pub(crate) fn release(&mut self, vm: &Vm) {
         self.take_all().discard(vm);
+    }
+
+    /// Bytes pinned by this graph's grown target objects (records, TPC, meta, retired).
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        for obj in [self.records.as_ref(), self.tpc.as_ref(), self.meta.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            bytes = bytes.saturating_add(obj.mem.size() as u64);
+        }
+        for (obj, _) in self.retired.iter() {
+            bytes = bytes.saturating_add(obj.mem.size() as u64);
+        }
+        bytes
     }
 
     /// Detach all grown target objects without allocating or acquiring `vm.inner`, resetting

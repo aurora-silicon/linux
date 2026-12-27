@@ -62,6 +62,7 @@ pub(crate) fn pick_qid(
 
 pub(crate) trait PooledGraph {
     fn warm(&self) -> bool;
+    fn warm_bytes(&self) -> u64 { 0 }
     fn named_asid(&self) -> u32 { 0 }
     fn firmware_done(&self) -> bool;
     fn shrink(&mut self);
@@ -71,6 +72,7 @@ pub(crate) trait PooledGraph {
 
 impl<T: PooledGraph> PooledGraph for KBox<T> {
     fn warm(&self) -> bool { (**self).warm() }
+    fn warm_bytes(&self) -> u64 { (**self).warm_bytes() }
     fn named_asid(&self) -> u32 { (**self).named_asid() }
     fn firmware_done(&self) -> bool { (**self).firmware_done() }
     fn shrink(&mut self) { (**self).shrink() }
@@ -160,6 +162,22 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
             next = Some(next.map_or(retry, |n| n.min(retry)));
         }
         ShrinkStep::Wait(next)
+    }
+
+    /// Sum of reclaimable warm bytes across unheld firmware-done graphs.
+    pub(crate) fn warm_bytes(&self, held: u64) -> u64 {
+        let mut rest = self.warm() & !held;
+        let mut bytes = 0u64;
+        while rest != 0 {
+            let i = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            if let Some(e) = self.slots.get(i).and_then(Option::as_ref) {
+                if e.graph.firmware_done() {
+                    bytes = bytes.saturating_add(e.graph.warm_bytes());
+                }
+            }
+        }
+        bytes
     }
 
     /// Shrinks every unheld warm graph whose firmware work has finished,

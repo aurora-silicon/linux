@@ -24,5 +24,7 @@ void aurora_trace_pool_refused(u64 req_bytes, u32 req_blocks, u64 old_bytes,
 			       u64 arena_used, u64 arena_largest_free,
 			       u32 arena_count, bool render, bool sibling,
 			       s32 err);
+void aurora_trace_restore_failed(u64 bytes, u32 vm_id, bool bounded_reclaim,
+				 u32 gfp_mask, s32 err);
 
 #endif
