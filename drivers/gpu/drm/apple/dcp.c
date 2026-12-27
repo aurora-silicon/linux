@@ -16329,6 +16329,18 @@ void dcp_dark_finish(struct platform_device *pdev)
 		dcp_s2r_dark_finish(dcp);
 }
 
+/* As at PM_POST_SUSPEND (dcp_s2r_pm_notify()), which then finds nothing left to do. */
+void dcp_dark_wake_end(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	if (!dcp)
+		return;
+	dcp_dark_finish(pdev);
+	if (!dcp->ext272)
+		dcp_v27_dark_replug_owed(dcp);
+}
+
 /*
  * A deep sleep powers a T8132 dcpext down whole (iomfb_m4_ext_stop()), and its
  * firmware starts again from reset after it. Firmware that starts with its
