@@ -162,6 +162,65 @@ impl Iterator for ActiveSlotIter {
     }
 }
 
+const _: () = assert!((MAX_QIDS as usize) < u8::MAX as usize);
+
+/// Lock-free auxiliary-QID to primary-slot alias table (e.g., render TA event ID -> registered
+/// FS slot). Updated under `Firmware::slots`, read locklessly in hardirq.
+pub(crate) struct AuxSlotAliases {
+    primary: [AtomicU8; MAX_QIDS as usize],
+}
+
+impl AuxSlotAliases {
+    pub(crate) const fn new() -> Self {
+        Self {
+            primary: [const { AtomicU8::new(u8::MAX) }; MAX_QIDS as usize],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, aux_qid: u32, primary_qid: u32) {
+        if aux_qid < MAX_QIDS && primary_qid < MAX_QIDS && aux_qid != primary_qid {
+            self.primary[aux_qid as usize].store(primary_qid as u8, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_for(&self, aux_qid: u32, primary_qid: u32) {
+        if aux_qid < MAX_QIDS && primary_qid < MAX_QIDS {
+            let cell = &self.primary[aux_qid as usize];
+            if cell.load(Ordering::Relaxed) == primary_qid as u8 {
+                cell.store(u8::MAX, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve(&self, ev: u32) -> u32 {
+        if ev < MAX_QIDS {
+            let alias = self.primary[ev as usize].load(Ordering::Acquire);
+            if alias != u8::MAX {
+                return u32::from(alias);
+            }
+        }
+        ev
+    }
+
+    #[inline]
+    pub(crate) fn resolve_mask(&self, mut raw: u128) -> u128 {
+        const_assert!(MAX_QIDS <= u128::BITS);
+        let mut resolved = 0u128;
+        while raw != 0 {
+            let ev = raw.trailing_zeros();
+            raw &= raw - 1;
+            let primary = self.resolve(ev);
+            if primary < MAX_QIDS {
+                resolved |= 1u128 << primary;
+            }
+        }
+        resolved
+    }
+}
+
 /// Wait-hint validity horizon in milliseconds: always short-horizon (`8 ms`) on
 /// submit, extended to `20 ms` while sustained feeder or GPU-bound work is active.
 #[inline]
@@ -740,7 +799,9 @@ impl Firmware {
                         let [w0, w1, w2, w3, ..] = words;
                         let events = [w0, w1, w2, w3];
                         self.fold_compute_records(&events);
-                        let mask = Self::event_mask_to_u128(events);
+                        let mask = self.aux_slot_aliases.resolve_mask(
+                            Self::event_mask_to_u128(events),
+                        );
                         if mask != 0 {
                             saw_stamp_event = true;
                             retired_mask |= self.retire_events_hardirq(mask, gpu_ts);
@@ -1044,7 +1105,7 @@ impl Firmware {
 
     fn completion_stamp(ent: &SlotEntry) -> u64 {
         let fs = ent.user_stamp_cpu as *mut u8;
-        let ta = ent.watch.as_ref().filter(|w| w.sksm.is_some()).map_or(0, |w| w.tiling_stamp_cpu);
+        let ta = ent.watch.as_ref().map_or(0, |w| w.tiling_stamp_cpu);
         if ta == 0 {
             // SAFETY: the slots lock pins the registered cell.
             return unsafe { Self::read_user_stamp(ent) };

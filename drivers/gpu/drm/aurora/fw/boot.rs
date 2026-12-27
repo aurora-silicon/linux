@@ -559,6 +559,7 @@ impl Firmware {
                 event7_logged: AtomicBool::new(false),
                 slots <- new_spinlock_irq!(slots_init),
                 active_slots: ActiveSlotMask::new(),
+                aux_slot_aliases: AuxSlotAliases::new(),
                 event_lock <- new_spinlock_irq!(()),
                 comp_records_cpu: AtomicU64::new(0),
                 comp_scan <- new_spinlock_irq!(CompScan::empty()),

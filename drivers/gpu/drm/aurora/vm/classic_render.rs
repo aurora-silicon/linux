@@ -1557,6 +1557,14 @@ impl Vm {
         (id != u32::MAX).then_some(id)
     }
 
+    pub(crate) fn classic_render_trace_info_trylock(&self) -> Option<(u32, usize)> {
+        if let Some(guard) = self.classic_render_pipe.try_lock() {
+            guard.as_ref().map(|st| (st.pipe.pair_id, st.stamp_slot.in_flight()))
+        } else {
+            self.classic_render_mapped_pair_id().map(|pair_id| (pair_id, 0))
+        }
+    }
+
     #[inline]
     pub(crate) fn note_classic_render_ts(&self) {
         self.has_classic_render_ts.store(true, Ordering::Release);
