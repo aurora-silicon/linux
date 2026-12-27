@@ -315,9 +315,8 @@ static void repeated_announcements(void)
         announce(13,name,forged[variant],13);assert(opens==before && !d.dcpavserv.service);
     }
     /*
-     * AFKV2 on the classic DPAV endpoint: the M3/M4 Air external DCPs announce
-     * DCPDP13Service with EPICUnit 0 and a dynamic interface-id. Only that
-     * generic class (and the MCDP29xx converters) is admitted there.
+     * AFKV2 on the classic DPAV endpoint: both native DP and USB-C to HDMI
+     * services use EPICUnit 0 with a dynamic interface-id.
      */
     ep.endpoint=0x28;
     assert(!prepare(1,1,name,native_class));assert(!prepare(5,5,name,native_class));
@@ -329,7 +328,9 @@ static void repeated_announcements(void)
         s=prepare(channel,0,name,"DCPDP2XService");
         assert(s && "EPICUnit-0 DCPDP2XService must be admitted");afk_service_discard(s);
         assert(!prepare(channel,1,name,"DCPDP2XService") && "nonzero unit DCPDP2XService stays refused");
-        assert(!prepare(channel,0,name,class) && "AppleDCPDP2HDMI stays refused on 0x28");
+        s=prepare(channel,0,name,class);
+        assert(s && "EPICUnit-0 AppleDCPDP2HDMI must be admitted");afk_service_discard(s);
+        assert(!prepare(channel,channel,name,class) && "DP2HDMI unit must be zero on 0x28");
     }
     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
     struct apple_epic_service *usbc=prepare(5,0,name,native_class); /* M4 Pro USB-C: unit 0 */
@@ -875,9 +876,9 @@ int main(void)
     mutex_lock(&d.dcpavserv.lock); assert(!dcpavserv_edid_service_current(&d,epoch)); mutex_unlock(&d.dcpavserv.lock);
     drm_edid_free(e); assert(d.typec_generation==3 && d.dcpavserv.epoch==5 && hdr_bound==&s && s.users==2);
     s.enabled=false; dcpavserv_teardown(&s); assert(!hdr_bound && !s.users);
-    /* Firmware 27 MCDP29xx / MCDP2900 AV services bind HDR metadata on EP 0x28 too. */
+    /* Firmware 27 DP-to-HDMI AV services bind HDR metadata on EP 0x28 too. */
     av.endpoint=0x28; d.hw.iomfb_method_profile=0; s.enabled=true;
-    const char *v27_classes[] = {"AppleDCPMCDP29XX", "AppleDCPMCDP2900"};
+    const char *v27_classes[] = {"AppleDCPMCDP29XX", "AppleDCPMCDP2900", "AppleDCPDP2HDMI"};
     for (size_t i = 0; i < sizeof(v27_classes) / sizeof(v27_classes[0]); i++) {
         assert(!dcpavserv_prepare(&s, name, v27_classes[i], 0));
         dcpavserv_init(&s, name, v27_classes[i], 0);
