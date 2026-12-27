@@ -5846,8 +5846,9 @@ impl SksmRenderGraph {
         }
     }
     fn is_drained(&self) -> bool {
-        if !self.queues_published() { return true; }
-        if !self.items_consumed() { return false; }
+        !self.queues_published() || (self.items_consumed() && self.stamps_drained())
+    }
+    fn stamps_drained(&self) -> bool {
         let Some(target) = self.last_target_stamp else { return true; };
         self.ta_support.sync_for_cpu(SKSM_SUPPORT_STAMP_OFF, 64);
         // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
@@ -6257,6 +6258,14 @@ pub(crate) fn vacate_open_g17p_render_pools(
 /// idle shrink unmapping them, outside the queue lock. Both hold the render claim (`claimed`).
 pub(crate) const fn render_sibling_pinned(has_bulk: bool, claimed: bool) -> bool {
     !has_bulk && claimed
+}
+
+/// An unpublished sibling can still have an install item in its rings. A published one
+/// also needs both completion stamps before we detach it for another client.
+fn render_sibling_vacatable(
+    items_consumed: bool, published: bool, stamps_drained: impl FnOnce() -> bool,
+) -> bool {
+    items_consumed && (!published || stamps_drained())
 }
 
 /// [`Queue::qid`] of a queue that holds no compute QID.
@@ -15076,10 +15085,13 @@ impl Queue {
                                     )
                                 })
                                 && (q.spec.is_m5_family() || !g.kept_any()) => {
-                            // The firmware may still have to read an install item of a graph that
-                            // has no work yet.
-                            if g.render_sibling.as_ref().is_some_and(|s| !s.graph.items_consumed())
-                            {
+                            // Skip a late stamp and try the next owner before waiting in release.
+                            if g.render_sibling.as_ref().is_some_and(|s| {
+                                !render_sibling_vacatable(
+                                    s.graph.items_consumed(), s.graph.queues_published(),
+                                    || s.graph.stamps_drained(),
+                                )
+                            }) {
                                 i += 1;
                                 continue;
                             }
@@ -15770,6 +15782,23 @@ mod render_overlap_tests {
                 .map(|(has_bulk, claimed)| render_sibling_pinned(has_bulk, claimed)),
             [true, false, false, false],
         );
+    }
+    #[test]
+    fn test_render_sibling_waits_for_completion() {
+        // No stamp read before the install is consumed, or without a submitted job.
+        let mut read = false;
+        for published in [false, true] {
+            assert!(!render_sibling_vacatable(false, published, || { read = true; true }));
+        }
+        assert!(render_sibling_vacatable(true, false, || { read = true; false }));
+        assert!(!read);
+        let ready = |ta, fs| render_sibling_vacatable(true, true, || {
+            target_stamp_drained(ta, Some(8), false) && target_stamp_drained(fs, Some(8), false)
+        });
+        assert!(!ready(7, 8));
+        assert!(!ready(8, 7));
+        assert!(ready(8, 8));
+        assert!(ready(9, 8));
     }
     #[test]
     fn test_tvb_defer_ignores_eagain_race() {
