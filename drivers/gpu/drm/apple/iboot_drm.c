@@ -719,6 +719,11 @@ static int iboot_dptx_set_hpd(struct t8152_display *disp, bool hpd)
 	return t8152_dptx_set_hpd(disp, 0, hpd);
 }
 
+static bool iboot_can_poll_sink(struct dcp_iboot *ib)
+{
+	return READ_ONCE(ib->ready) && (ib->connector.polled & DRM_CONNECTOR_POLL_HPD);
+}
+
 /*
  * The modes of a sink that was just plugged, -EAGAIN until they are there. A TV
  * in standby takes 6.5 s: its FRL training fails first. Waiting that long here
@@ -740,8 +745,7 @@ static int iboot_poll_sink(struct dcp_iboot *ib, bool again)
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 	KUNIT_STATIC_STUB_REDIRECT(iboot_poll_sink, ib, again);
 #endif
-	if ((ib->enabled && !recovering) || !READ_ONCE(ib->ready) ||
-	    !(ib->connector.polled & DRM_CONNECTOR_POLL_HPD))
+	if ((ib->enabled && !recovering) || !iboot_can_poll_sink(ib))
 		return dcp_iboot_wait_hpd(ib);
 	/* Userspace may ask in between. */
 	if (!again || time_after_eq(jiffies, ib->sink_next)) {
@@ -816,6 +820,26 @@ static void iboot_schedule_reprobe(struct dcp_iboot *ib, unsigned long delay)
 #endif
 	if (READ_ONCE(ib->ready))
 		mod_delayed_work(system_freezable_wq, &ib->hpd_work, delay);
+}
+
+/*
+ * After a failed HDR switch the firmware can return modes while AUX is
+ * still busy retraining. Give the sink one more poll before announcing
+ * firmware-only modes. A failed read clears the old EDID, so a second
+ * failure leaves the usual firmware modes available for SDR.
+ */
+static bool iboot_retry_edid(struct dcp_iboot *ib)
+{
+	unsigned long poll = msecs_to_jiffies(DCP_IBOOT_HPD_POLL_MS);
+	unsigned long next = jiffies + poll;
+
+	if (!ib->hdr_failed || ib->powered || !ib->disp.usbc || ib->disp.hdmi ||
+	    ib->disp.on_hdmi || !iboot_can_poll_sink(ib) || time_after_eq(next, ib->sink_deadline))
+		return false;
+	ib->sink_wait = true;
+	ib->sink_next = next;
+	iboot_schedule_reprobe(ib, poll);
+	return true;
 }
 
 static void iboot_hdmi_mark_reprobe(struct dcp_iboot *ib)
@@ -1184,13 +1208,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	if (ib->sink_wait) {
 		int ret = iboot_poll_sink(ib, again);
 
-		if (ret == -EAGAIN) {
-			ib->audio_closed = false;
-			mutex_unlock(&ib->lock);
-			if (link_changed)
-				iboot_hdcp_link_changed(dcp);
-			return connector_status_disconnected;
-		}
+		if (ret == -EAGAIN)
+			goto waiting;
 		ib->sink_wait = false;
 		/* A new sink: the firmware reads its EDID, take the new lists. */
 		if (hpd && (ret || iboot_get_modes(ib))) {
@@ -1219,7 +1238,11 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		 * while the firmware does no AUX.
 		 */
 		if (hpd && ib->nr_tmodes) {
+			bool had_edid = ib->edid;
+
 			iboot_update_edid(ib);
+			if (had_edid && !ib->edid && iboot_retry_edid(ib))
+				goto waiting;
 			if (disp->hdmi || disp->on_hdmi)
 				iboot_cec_poll_edid(dcp);
 		}
@@ -1249,6 +1272,14 @@ out:
 	else if (resume_audio)
 		av_service_connect(dcp);
 	return status;
+
+waiting:
+	/* The new link is still coming up. Do not close its audio service. */
+	ib->audio_closed = false;
+	mutex_unlock(&ib->lock);
+	if (link_changed)
+		iboot_hdcp_link_changed(dcp);
+	return connector_status_disconnected;
 }
 
 /* Snapshot for link diagnostics. A rate request is not proof of sink lock. */
@@ -4424,6 +4455,79 @@ static void iboot_test_dp_audio_unplug(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 1U);
 }
 
+static int iboot_test_retry_edid_read(struct t8152_display *disp, u8 *buf, size_t size)
+{
+	return disp->phy_priv ? -EIO : iboot_test_probe_edid(disp, buf, size);
+}
+
+/* Firmware can return modes before AUX works again after a failed HDR switch. */
+static void iboot_test_dp_hdr_edid_retry(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *ctx = iboot_hdmi_test_setup(test, "iboot-dp-edid", &st);
+	struct dcp_iboot *ib = ctx->ib;
+	struct t8152_phy_ops phy = iboot_hdmi_test_phy_ops;
+	struct t8152_display *d = &ib->disp;
+
+	kunit_deactivate_static_stub(test, iboot_update_edid);
+	phy.read_edid = iboot_test_retry_edid_read;
+	d->phy = &phy;
+	d->hdmi = false;
+	d->usbc = true;
+	d->hpd = 1;
+	d->hbr3 = T8152_HBR3_FAILED;
+	st->hpd_gpio_val = 1;
+	ib->connector.polled = DRM_CONNECTOR_POLL_HPD;
+	ib->dp_hdr = true;
+	ib->hdr_failed = true;
+	dcp_iboot_update_edid(ib);
+	KUNIT_ASSERT_NOT_NULL(test, ib->edid);
+
+	ib->sink_wait = true;
+	ib->sink_deadline = jiffies + msecs_to_jiffies(DCP_IBOOT_HPD_TIMEOUT_MS);
+	d->phy_priv = d;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_TRUE(test, ib->sink_wait);
+	KUNIT_EXPECT_NULL(test, ib->edid);
+	KUNIT_EXPECT_EQ(test, d->fec, 0);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 1U);
+	KUNIT_EXPECT_EQ(test, st->av_disconnects, 0U);
+
+	d->phy_priv = NULL;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_FALSE(test, ib->sink_wait);
+	KUNIT_EXPECT_NOT_NULL(test, ib->edid);
+	KUNIT_EXPECT_EQ(test, d->fec, DP_FEC_CAPABLE);
+	KUNIT_EXPECT_EQ(test, d->hbr3, T8152_HBR3_FAILED);
+	KUNIT_EXPECT_EQ(test, st->dptx_connects, 0U);
+
+	/* A persistent failure still exposes the firmware's SDR modes. */
+	d->phy_priv = d;
+	ib->sink_wait = true;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_FALSE(test, ib->sink_wait);
+	KUNIT_EXPECT_NULL(test, ib->edid);
+	KUNIT_EXPECT_EQ(test, d->fec, 0);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 2U);
+
+	/* Do not start a new wait past the original plug deadline. */
+	d->phy_priv = NULL;
+	dcp_iboot_update_edid(ib);
+	KUNIT_ASSERT_NOT_NULL(test, ib->edid);
+	d->phy_priv = d;
+	ib->sink_wait = true;
+	ib->sink_deadline = jiffies;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_FALSE(test, ib->sink_wait);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 2U);
+}
+
 static void iboot_test_hdmi_shared_sample(struct kunit *test)
 {
 	struct iboot_hdmi_test_state *st;
@@ -5033,6 +5137,7 @@ static struct kunit_case iboot_drm_test_cases[] = {
 #endif
 	KUNIT_CASE(iboot_test_dp_audio_release),
 	KUNIT_CASE(iboot_test_dp_audio_unplug),
+	KUNIT_CASE(iboot_test_dp_hdr_edid_retry),
 	KUNIT_CASE(iboot_test_hdmi_shared_sample),
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
 	KUNIT_CASE(iboot_test_hdmi_bounce),
