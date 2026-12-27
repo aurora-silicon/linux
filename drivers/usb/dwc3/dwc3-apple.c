@@ -1981,10 +1981,28 @@ static int dwc3_apple_role_set(struct dwc3_apple *appledwc, enum usb_role role)
 	 * USB-C port controller on M2 and M1/M2 Pro/Max/Ultra devices issues
 	 * additional interrupts which results in usb_role_switch_set_role()
 	 * calls with the current role.
-	 * Ignore those calls here to ensure the USB-C port controller and
+	 *
+	 * A failed wake can leave the old host registered with the core
+	 * still in reset. Even a repeated HOST request needs a restart.
+	 * Do not let teardown touch registers until the owning PHY agrees.
+	 */
+	if (appledwc->sleep_dead) {
+		ret = appledwc->sleep_t6050 ?
+			dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_RESULT) :
+			apple_t6040_atcphy_sleep_recover(appledwc->usb2_phy);
+		if (ret < 0)
+			return -ENODEV;
+		appledwc->sleep_dead = false;
+		appledwc->sleep_t6050 = false;
+		appledwc->sleep_role_pending = false;
+		goto restart;
+	}
+
+	/*
+	 * Ignore repeated requests for a live role here so the port controller and
 	 * appledwc are in a consistent state.
 	 * This matches the behaviour in __dwc3_set_mode().
-	 * Do no handle USB_ROLE_NONE for DWC3_APPLE_NO_CABLE and
+	 * Do not handle USB_ROLE_NONE for DWC3_APPLE_NO_CABLE and
 	 * DWC3_APPLE_PROBE_PENDING since that is no-op anyway.
 	 */
 	if (!appledwc->sleep_stopped) {
@@ -1994,19 +2012,7 @@ static int dwc3_apple_role_set(struct dwc3_apple *appledwc, enum usb_role role)
 			return 0;
 	}
 
-	/*
-	 * A core left dead by a failed T6050 sleep wake cannot be touched by teardown.
-	 * Try bringing it out of reset before retiring it; if that still fails, refuse
-	 * the switch without accessing DWC3 registers.
-	 */
-	if (appledwc->sleep_dead && appledwc->sleep_t6050) {
-		ret = dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_RESULT);
-		if (ret < 0)
-			return -ENODEV;
-		appledwc->sleep_dead = false;
-		appledwc->sleep_t6050 = false;
-	}
-
+restart:
 	/*
 	 * We need to tear all of dwc3 down and re-initialize it every time a cable is
 	 * connected or disconnected or when the mode changes. See the documentation for enum
