@@ -538,6 +538,15 @@ pub(crate) struct IdleFlEntry {
     pub(crate) fl_slot: u32,
     pub(crate) ta_prod: u32,
     pub(crate) fs_prod: u32,
+    pub(crate) stamp: u64,
+    pub(crate) rgen: u64,
+}
+
+#[inline]
+pub(crate) const fn idle_fl_entry_retired(
+    retired: u64, settled_unfinished: bool, stamp: u64, cur_rgen: u64, entry_rgen: u64,
+) -> bool {
+    stamp != 0 && cur_rgen == entry_rgen && !settled_unfinished && retired >= stamp
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -573,17 +582,32 @@ impl IdleFlTable {
         }
     }
 
-    pub(crate) fn queue_armed_if(&mut self, mut is_idle: impl FnMut(u32) -> bool) -> bool {
+    pub(crate) fn queue_armed_if(
+        &mut self, mut is_ready: impl FnMut(&IdleFlEntry) -> bool,
+    ) -> bool {
         let mut queued = false;
         for slot in &mut self.slots {
             if let IdleFlSlot::Armed(entry) = *slot {
-                if is_idle(entry.fs_qid) {
+                if is_ready(&entry) {
                     *slot = IdleFlSlot::Queued(entry);
                     queued = true;
                 }
             }
         }
         queued
+    }
+
+    pub(crate) fn cancel_fs_qid(&mut self, fs_qid: u32) {
+        for slot in &mut self.slots {
+            match *slot {
+                IdleFlSlot::Armed(entry) | IdleFlSlot::Queued(entry)
+                    if entry.fs_qid == fs_qid =>
+                {
+                    *slot = IdleFlSlot::Inactive;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn begin_next_queued(&mut self) -> Option<(u32, IdleFlEntry)> {
@@ -633,6 +657,14 @@ impl IdleFlTable {
 
     pub(crate) fn clear_all(&mut self) {
         self.slots = [IdleFlSlot::Inactive; SKSM_RENDER_GRAPH_SLOTS];
+    }
+
+    pub(crate) fn clear_non_posting(&mut self) {
+        for slot in &mut self.slots {
+            if !matches!(*slot, IdleFlSlot::Posting) {
+                *slot = IdleFlSlot::Inactive;
+            }
+        }
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -7973,13 +8005,34 @@ impl Firmware {
     }
 
     #[inline]
+    fn idle_fl_slot_retired_locked(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], entry: &IdleFlEntry,
+    ) -> bool {
+        if self.active_slots.is_set(entry.fs_qid) {
+            return false;
+        }
+        let Some(ent) = slots.get(entry.fs_qid as usize).and_then(Option::as_ref) else {
+            return false;
+        };
+        ent.slot.in_flight() == 0
+            && idle_fl_entry_retired(
+                ent.slot.retired_lockless(),
+                ent.slot.settled_unfinished(entry.stamp),
+                entry.stamp,
+                self.reset_generation(),
+                entry.rgen,
+            )
+    }
+
+    #[inline]
     fn maybe_queue_idle_fl_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
-        if !sksm_idle_render_freelist_release(self.spec) || self.any_render_in_flight_locked(slots)
+        if !sksm_idle_render_freelist_release(self.spec)
+            || self.is_classic_recovering()
+            || self.any_render_in_flight_locked(slots)
         {
             return false;
         }
-        let queued = self.idle_fl.lock().queue_armed_if(|q| !self.active_slots.is_set(q));
-        queued
+        self.idle_fl.lock().queue_armed_if(|entry| self.idle_fl_slot_retired_locked(slots, entry))
     }
     fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
         const_assert!(MAX_QIDS <= u128::BITS);
@@ -11614,8 +11667,18 @@ impl Firmware {
         }
     }
 
+    pub(crate) fn cancel_idle_fl_for_fs_qid(&self, fs_qid: u32) {
+        if sksm_idle_render_freelist_release(self.spec) {
+            self.idle_fl.lock().cancel_fs_qid(fs_qid);
+        }
+    }
+
     pub(crate) fn clear_idle_fl_slots(&self) {
         self.idle_fl.lock().clear_all();
+    }
+
+    pub(crate) fn clear_non_posting_idle_fl_slots(&self) {
+        self.idle_fl.lock().clear_non_posting();
     }
 
     fn sksm_render_queues_consumed(
@@ -11645,20 +11708,31 @@ impl Firmware {
     fn run_idle_fl_releases(&self) {
         if !sksm_idle_render_freelist_release(self.spec)
             || !self.is_healthy()
+            || self.is_classic_recovering()
             || self.sksm_parked.load(Ordering::Acquire)
         {
             return;
         }
         let _post = self.idle_fl_post.lock();
         loop {
-            if !self.is_healthy() || self.sksm_parked.load(Ordering::Acquire) { break; }
+            if !self.is_healthy()
+                || self.is_classic_recovering()
+                || self.sksm_parked.load(Ordering::Acquire)
+            {
+                break;
+            }
             let next = self.idle_fl.lock().begin_next_queued();
             let Some((slot_id, entry)) = next else { break; };
-            let ready = !self.active_slots.is_set(entry.fs_qid)
+            let retired = {
+                let slots = self.slots.lock();
+                self.idle_fl_slot_retired_locked(&slots, &entry)
+            };
+            let ready = retired
                 && self.sksm_render_queues_consumed(
                     entry.ta_qid, entry.fs_qid, entry.ta_prod, entry.fs_prod,
                 )
-                && !self.active_slots.is_set(entry.fs_qid);
+                && !self.active_slots.is_set(entry.fs_qid)
+                && !self.is_classic_recovering();
             let posted = if ready {
                 match self.sksm_devctl_publish_ring(false, |r| {
                     put_u32(r, 0x00, abi::DEVCTL_FREELIST_RELEASE);
@@ -12465,6 +12539,9 @@ impl Firmware {
                         self.classic_coalesce_err.store(0, Ordering::Release);
                     }
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    if !is_classic {
+                        self.clear_non_posting_idle_fl_slots();
+                    }
                     if let Some(dev) = self.dev() {
                         dev_warn!(
                             dev, "{} GPU recovery gen={} (reset={}) resumed\n", kind, fw_gen, r,
@@ -13969,7 +14046,7 @@ impl Firmware {
                 }
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
-            if let Some(t) = timed_out.as_mut() { Self::fail_sksm_vm(&slots, t); }
+            if let Some(t) = timed_out.as_mut() { self.fail_sksm_vm(&slots, t); }
         }
         self.post_held_kills();
         let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
@@ -14089,16 +14166,21 @@ impl Firmware {
         }
     }
 
-    fn fail_sksm_vm(slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
+    fn fail_sksm_vm(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
         let mut marked = false;
-        for o in slots.iter().flatten() {
-            if o.asid != t.asid || !o.watch.as_ref().is_some_and(|w| w.sksm.is_some()) { continue; }
+        for (qid, o) in slots.iter().enumerate() {
+            let Some(o) = o.as_ref() else { continue; };
+            let Some(sksm) = o.watch.as_ref().and_then(|w| w.sksm.as_ref()) else { continue; };
+            if o.asid != t.asid { continue; }
             if !marked {
                 o.slot.note_fault_errno_hardirq(
                     kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
                     ETIMEDOUT.to_errno(),
                 );
                 marked = true;
+            }
+            if sksm.render {
+                self.cancel_idle_fl_for_fs_qid(qid as u32);
             }
             t.failed_commands += o.slot.in_flight();
             o.slot.time_out_all(ETIMEDOUT);
