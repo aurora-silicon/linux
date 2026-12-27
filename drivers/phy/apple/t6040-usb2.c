@@ -4063,14 +4063,12 @@ static int t6040_sleep_enter_after_dp(struct t6040_usb2_phy *tphy)
 		return 0;
 	ret = t6040_sleep_enter_locked(tphy);
 	/*
-	 * Refused with nothing taken down: the controller, suspended by now, just
-	 * goes on. This link didn't leave as announced, a display processor that
-	 * has crashed for one: the host stops for further sleeps beside it.
+	 * The link did not leave as announced. Stop keeping the host beside
+	 * it on future sleeps. As for a direct refusal, leave the last wake
+	 * result intact for the controller that has already suspended.
 	 */
-	if (ret) {
-		tphy->sleep_ret = 0;
+	if (ret)
 		tphy->dp_leaves = false;
-	}
 	return ret;
 }
 
