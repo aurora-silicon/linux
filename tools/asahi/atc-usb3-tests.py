@@ -873,7 +873,7 @@ def generation_scope(source, root):
             ("t602x", "t602x-dieX.dtsi", "ATCPHY_GENERATION_T8103"),
             ("t8122", "t8122-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t6030", "t6030-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
-            ("t6031", "t6031-dieX.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t6031", "t6031-dieX-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t8140", "t8140-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t8142", "t8142-j813-usb.dtsi", "ATCPHY_GENERATION_T8122")):
         text = (root / "arch/arm64/boot/dts/apple" / filename).read_text()

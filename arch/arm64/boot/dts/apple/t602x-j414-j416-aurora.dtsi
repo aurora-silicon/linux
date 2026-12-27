@@ -8,6 +8,8 @@
  * Copyright The Asahi Linux Contributors
  */
 
+/* The SMC has other temperature keys: t602x-j414-j416-hwmon.dtsi */
+#define NO_T600X_HWMON
 #include "t600x-j314-j316-aurora.dtsi"
 
 / {

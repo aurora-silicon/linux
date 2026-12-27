@@ -41,7 +41,7 @@ use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW,
     PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
-use crate::vm::OpenPairStep;
+use crate::vm::{OpenPairStep, ParkVerdict, ParkedVms};
 
 const FW_ADDR_LOW44_MASK: u64 = 0x0000_0fff_ffff_ffff;
 /// Tier 3 (G13/G14, 39-bit TTB1) RTKit buffer IOVA window, above the 39-bit host VA base.
@@ -748,6 +748,14 @@ impl IdleFlTable {
 
     pub(crate) fn clear_all(&mut self) {
         self.slots = [IdleFlSlot::Inactive; SKSM_RENDER_GRAPH_SLOTS];
+    }
+
+    pub(crate) fn clear_non_posting(&mut self) {
+        for slot in &mut self.slots {
+            if !matches!(*slot, IdleFlSlot::Posting) {
+                *slot = IdleFlSlot::Inactive;
+            }
+        }
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -3983,8 +3991,14 @@ fw_work_cb! {
     tier3_event_work_cb => |fw| {
         let rt = fw.tier3.lock().clone();
         if let Some(rt) = rt {
-            let more = rt.service_events(|cs, rs| fw.retire_tier3_slots_values(cs, rs));
-            if more {
+            let more = rt.service_events(
+                |cs, rs| fw.retire_tier3_slots_values(cs, rs),
+                || fw.is_healthy(),
+            );
+            if !rt.healthy.load(Ordering::Acquire) {
+                /* The parked VMs below still need their verdict: no later event may come. */
+                fw.fail_stop("Tier 3 recovery failed");
+            } else if more {
                 queue_work(&fw.tier3_event_work);
             } else if rt.recheck_due() {
                 // A wakeup can cover a compute or render batch of which only a prefix
@@ -3998,6 +4012,7 @@ fw_work_cb! {
                 );
             }
         }
+        if fw.reclaim_parked_tier3() { fw.arm_progress_watchdog(); }
     };
 }
 
@@ -6126,6 +6141,9 @@ pub(crate) struct Firmware {
     tier3_recheck_step: AtomicU8,
     tier3_epilogue_tries: AtomicU8,
     tier3_open_queues: AtomicU32,
+    /// Tier 3 VMs whose last queue closed before firmware was done with them.
+    #[pin]
+    tier3_parked: ParkedVms<crate::vm::Vm>,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
     kick_in_flight: AtomicU32,
@@ -6158,7 +6176,8 @@ pub(crate) struct Firmware {
     m5_thermal: Mutex<KBox<M5ThermalState>>,
     render_release_pending: AtomicBool,
     sksm_pb_token: AtomicU64,
-    sksm_pblock_cpu: KBox<[AtomicU64; MAX_QIDS as usize]>,
+    #[pin]
+    sksm_pblock_cpu: Mutex<KBox<[usize; MAX_QIDS as usize]>>,
     sksm_queue_va: KBox<[AtomicU64; MAX_QIDS as usize]>,
 
     #[pin]
@@ -6647,7 +6666,7 @@ impl Firmware {
         let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
         let backlog_pool = Arc::new(shim::BacklogPool::new()?, GFP_KERNEL)?;
         let sksm_pblock_cpu_init =
-            KBox::init(pin_init::init_array_from_fn(|_| AtomicU64::new(0)), GFP_KERNEL)?;
+            KBox::init(pin_init::init_array_from_fn(|_| 0usize), GFP_KERNEL)?;
         let sksm_queue_va_init =
             KBox::init(pin_init::init_array_from_fn(|_| AtomicU64::new(0)), GFP_KERNEL)?;
         let qid_ts_init =
@@ -6716,6 +6735,7 @@ impl Firmware {
             }),
             GFP_KERNEL,
         )?;
+        let tier3_parked_list = KVec::with_capacity(crate::chip::MAX_ASIDS, GFP_KERNEL)?;
         let quarantined_classic_comp_init =
             KBox::init(pin_init::init_array_from_fn(|_| None), GFP_KERNEL)?;
         let quarantined_classic_render_init =
@@ -6889,6 +6909,7 @@ impl Firmware {
                 tier3_recheck_step: AtomicU8::new(0),
                 tier3_epilogue_tries: AtomicU8::new(0),
                 tier3_open_queues: AtomicU32::new(0),
+                tier3_parked <- ParkedVms::new(tier3_parked_list),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_fault_read_deferred: AtomicBool::new(false),
@@ -6907,7 +6928,7 @@ impl Firmware {
                 m5_thermal_last_activity_ns: AtomicU64::new(0),
                 m5_thermal <- new_mutex!(m5_thermal_init),
                 render_release_pending: AtomicBool::new(false), sksm_pb_token: AtomicU64::new(1),
-                sksm_pblock_cpu: sksm_pblock_cpu_init,
+                sksm_pblock_cpu <- new_mutex!(sksm_pblock_cpu_init),
                 sksm_queue_va: sksm_queue_va_init,
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
@@ -7616,6 +7637,11 @@ impl Firmware {
         self.tier3.lock().as_ref().map(|rt| rt.source_gen())
     }
 
+    /// Whether Tier 3 recovery holds submissions.
+    pub(crate) fn tier3_recovering(&self) -> bool {
+        self.tier3.lock().as_ref().is_some_and(|rt| rt.is_recovering())
+    }
+
     /// See `Tier3Runtime::render_waits_on_cpu`.
     pub(crate) fn tier3_render_waits_on_cpu(&self) -> bool {
         self.tier3.lock().as_ref().is_some_and(|rt| rt.render_waits_on_cpu())
@@ -7699,12 +7725,41 @@ impl Firmware {
         res
     }
 
-    pub(crate) fn drain_tier3_vm(&self, vm_uid: u64) -> bool {
+    fn drain_tier3_vm(&self, vm_uid: u64, limit: Delta) -> bool {
         let rt = self.tier3.lock().clone();
-        let Some(rt) = rt else {
-            return true;
-        };
-        rt.drain_vm(vm_uid, |cs, rs| self.retire_tier3_slots_values(cs, rs))
+        rt.is_some_and(|rt| {
+            rt.drain_vm(vm_uid, limit, |cs, rs| self.retire_tier3_slots_values(cs, rs))
+        })
+    }
+
+    fn tier3_park_verdict(&self, vm: &crate::vm::Vm) -> ParkVerdict {
+        let halted = self.halted.load(Ordering::Acquire);
+        let idle = !halted && self.drain_tier3_vm(vm.uid(), Delta::ZERO);
+        let rt_healthy = self.tier3.lock().as_ref()
+            .is_some_and(|rt| rt.healthy.load(Ordering::Acquire));
+        /* `shutdown` sets `shutdown_done` before it takes the health away: read it last. */
+        let healthy = rt_healthy && self.is_healthy();
+        let shutting_down = self.shutdown_done.load(Ordering::Acquire);
+        ParkVerdict::new(halted, idle, vm.is_quarantined(), healthy, shutting_down)
+    }
+
+    /// The last queue of `vm` closed. Waits a bounded time for firmware to finish with the VM,
+    /// and parks it, with its ASID and quota claims, if that is not enough.
+    pub(crate) fn settle_tier3_vm(&self, vm: &Arc<crate::vm::Vm>) {
+        let _ = self.drain_tier3_vm(vm.uid(), crate::v27_2_rt::TIER3_VM_DRAIN);
+        if self.tier3_parked.settle(vm, |vm| self.tier3_park_verdict(vm)) {
+            self.arm_progress_watchdog();
+        }
+    }
+
+    /// Releases the parked VMs firmware is done with. Returns whether any stay parked.
+    fn reclaim_parked_tier3(&self) -> bool {
+        if self.tier3_parked.is_empty() { return false; }
+        /* The page table handoff needs awake firmware. */
+        if !self.sleep_paused.load(Ordering::Acquire) {
+            self.tier3_parked.reclaim(|vm| self.tier3_park_verdict(vm));
+        }
+        !self.tier3_parked.is_empty()
     }
 
     pub(crate) fn tier3_vm_idle_trylock(&self, vm_uid: u64) -> bool {
@@ -8314,7 +8369,7 @@ impl Firmware {
                         crate::v27_2_rt::TIER3_RECHECK_STEPS_NS[0],
                     );
                 }
-                queue_ev = needs_work || telem;
+                queue_ev = needs_work || telem || !self.tier3_parked.is_empty();
             }
             if queue_ev {
                 let w = self.tier3_event_work.load(Ordering::Acquire) as usize
@@ -12468,21 +12523,27 @@ impl Firmware {
         self.idle_fl.lock().clear_all();
     }
 
+    pub(crate) fn clear_non_posting_idle_fl_slots(&self) {
+        self.idle_fl.lock().clear_non_posting();
+    }
+
     fn sksm_render_queues_consumed(
         &self, ta_qid: u32, fs_qid: u32, ta_prod: u32, fs_prod: u32,
     ) -> bool {
         if ta_qid >= MAX_QIDS || fs_qid >= MAX_QIDS {
             return false;
         }
-        let ta_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[ta_qid as usize]);
-        let fs_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[fs_qid as usize]);
+        let pblocks = self.sksm_pblock_cpu.lock();
+        let ta_pb = pblocks[ta_qid as usize] as *mut u8;
+        let fs_pb = pblocks[fs_qid as usize] as *mut u8;
         if ta_pb.is_null() || fs_pb.is_null() {
             return false;
         }
         shim::dsb_ld();
         // SAFETY: `sksm_pblock_cpu[qid]` points to the live 0x80-byte WC
         // `PointerBlock` owned by the render graph, kept alive across
-        // `Posting` because `clear_idle_fl_slot` waits for `idle_fl_post`.
+        // `Posting` by `idle_fl_post` and serialized against
+        // `unregister_sksm_queue()` by `sksm_pblock_cpu`.
         unsafe {
             let d_ta = u32::from_le(core::ptr::read_volatile(ta_pb.cast::<u32>()));
             let r_ta = u32::from_le(core::ptr::read_volatile(ta_pb.add(0x30).cast::<u32>()));
@@ -13022,13 +13083,13 @@ impl Firmware {
     pub(crate) fn register_sksm_queue(&self, qid: u32, queue_va: u64, pblock_cpu: usize) {
         if qid < MAX_QIDS {
             self.sksm_queue_va[qid as usize].store(queue_va, Ordering::Release);
-            self.sksm_pblock_cpu[qid as usize].store(pblock_cpu as u64, Ordering::Release);
+            self.sksm_pblock_cpu.lock()[qid as usize] = pblock_cpu;
         }
     }
 
     pub(crate) fn unregister_sksm_queue(&self, qid: u32) {
         if qid < MAX_QIDS {
-            self.sksm_pblock_cpu[qid as usize].store(0, Ordering::Release);
+            self.sksm_pblock_cpu.lock()[qid as usize] = 0;
             self.sksm_queue_va[qid as usize].store(0, Ordering::Release);
         }
     }
@@ -13198,12 +13259,15 @@ impl Firmware {
 
     fn publish_sksm_recovery_targets(&self) -> u32 {
         if self.spec.is_sksm_v26b123() { return 0; }
+        let pblocks = self.sksm_pblock_cpu.lock();
         let mut updated = 0u32;
-        for slot in self.sksm_pblock_cpu.iter() {
-            let ptr = load_ptr::<u8>(slot);
+        for &addr in pblocks.iter() {
+            let ptr = addr as *mut u8;
             if ptr.is_null() { continue; }
             shim::flush_inval_range(ptr, 0x80);
-            // SAFETY: `ptr` points to a retained 0x80-byte coherent SKSM `PointerBlock`.
+            // SAFETY: `ptr` points to a retained 0x80-byte coherent SKSM `PointerBlock`;
+            // holding `sksm_pblock_cpu` prevents `unregister_sksm_queue()` and
+            // `register_sksm_queue()` from releasing the owning `FwObj` while we access it.
             unsafe {
                 let prod = core::ptr::read_volatile(ptr.add(0x40).cast::<u32>());
                 core::ptr::write_volatile(ptr.add(0x50).cast::<u32>(), prod);
@@ -14961,11 +15025,13 @@ impl Firmware {
     }
 
     fn check_progress(&self) {
-        if !self.is_healthy() { return; }
         if self.spec.is_tier3() {
-            self.check_tier3_progress();
+            let parked = self.reclaim_parked_tier3();
+            if self.is_healthy() { self.check_tier3_progress(); }
+            if parked { self.arm_progress_watchdog(); }
             return;
         }
+        if !self.is_healthy() { return; }
         let now = crate::fence::now_ns();
         let recovering = self.is_classic_recovering();
         let mut stalled = None;
@@ -15244,7 +15310,7 @@ impl Firmware {
 
     pub(crate) fn fail_stop_with(&self, err: Error, why: &str) {
         if !self.healthy.swap(false, Ordering::AcqRel) { return; }
-        self.clear_idle_fl_slots();
+        self.clear_non_posting_idle_fl_slots();
         self.unpause_sleep();
         let dev = self.dev();
         if let Some(dev) = dev {
@@ -16314,13 +16380,17 @@ impl Firmware {
         let is_classic = self.spec.is_classic();
         /* Tier 3 owns its RTKit shutdown handshake and queue teardown. */
         if self.spec.is_tier3() {
-            self.finish_slot(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+            for &ev in crate::v27_2_rt::COMP_EVENT_SLOTS.iter() {
+                self.finish_slot(ev);
+            }
             self.finish_slot(crate::v27_2_rt::FS_EVENT_SLOT);
         }
-        let rt = self.tier3.lock().take();
-        if let Some(rt) = rt {
+        let tier3_rt = self.tier3.lock().take();
+        if let Some(rt) = tier3_rt.as_ref() {
             if was_healthy {
                 rt.shutdown(&self.crashed);
+            } else {
+                rt.abort_for_shutdown();
             }
         }
         let pri: *mut bindings::apple_rtkit = swap_ptr(&self.rtk_pri);
@@ -16410,8 +16480,10 @@ impl Firmware {
                 let _ = unsafe { KBox::from_raw(c) };
             }
         }
+        /* Free Tier 3 DMA allocations and UAT aliases only after ASC halt and RTKit free. */
+        drop(tier3_rt);
         self.clear_idle_fl_slots();
-        for slot in self.sksm_pblock_cpu.iter() { slot.store(0, Ordering::Release); }
+        self.sksm_pblock_cpu.lock().fill(0);
         self.sksm_comp_graphs.lock().clear();
         {
             let mut rg = self.sksm_render_graphs.lock();
@@ -16438,6 +16510,8 @@ impl Firmware {
             if next.is_none() { break; }
         }
         self.classic_quarantine_waiting.clear();
+        /* Not behind `is_empty`: only the list lock orders this with a queue that closes now. */
+        self.tier3_parked.reclaim(|vm| self.tier3_park_verdict(vm));
         for slot in self.classic_comp_pipes.lock().iter_mut() { let _ = slot.take(); }
         for slot in self.classic_producers.lock().iter_mut() { let _ = slot.take(); }
         {

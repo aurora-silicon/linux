@@ -5,6 +5,7 @@
 use kernel::prelude::*;
 use kernel::uapi;
 
+use crate::abi::{put_u32 as put32, put_u64 as put64};
 use crate::cmd::{self, KickSlots, SksmRenderArgs};
 
 pub(crate) const TA_BYTES: usize = 0x9a0;
@@ -302,16 +303,6 @@ impl FragOffsets {
             },
         })
     }
-}
-
-#[inline(always)]
-fn put32(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
-fn put64(out: &mut [u8], at: usize, value: u64) {
-    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 #[inline(always)]
