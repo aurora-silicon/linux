@@ -195,6 +195,7 @@ ASAHI_TESTS = {
                        'drop-wait-event', 'snapshot-after-poll',
                        'drop-post-event-fine-fallback',
                        'drop-acquire-barrier'], []),
+    'aurora-g17p-pool-tests.py': [([], PASS)],
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
