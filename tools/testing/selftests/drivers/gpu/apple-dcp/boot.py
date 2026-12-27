@@ -904,6 +904,110 @@ int main(void)
 '''
 
 
+def v27_recorded_traffic(root):
+    """Replay callback headers, plus the two 27.2 method numberings."""
+    apple = root / 'drivers/gpu/drm/apple'
+    source = (apple / 'iomfb_v27.c').read_text()
+    # Stand in for each callback by its name to distinguish misroutes
+    # from missing handlers. Keep the production designated indices.
+    handlers = block(source, 'static const iomfb_cb_handler cb_handlers[')
+    handlers = handlers.replace('iomfb_cb_handler', 'char *const')
+    handlers = re.sub(r'(\[\d+\]\s*=\s*)(\w+),', r'\1"\2",', handlers)
+    start = source.rindex('static const struct {', 0, source.index('} callback_sizes['))
+    sizes = source[start:source.index('\n};', start) + 3]
+    validate = block(source, 'bool iomfb_v27_callback_size_valid(')
+    external = block((apple / 'dcp.c').read_text(), 'bool dcp_h17p_external_v27(')
+    limits = '\n'.join(line for header in ('iomfb.h', 'dcp-external-bw.h')
+                       for line in (apple / header).read_text().splitlines()
+                       if line.startswith(('#define IOMFB_MAX_CB ', '#define DCP_EXTERNAL_FW_CELLS ')))
+    return _v27_prelude(root) + limits + r"""
+typedef uint16_t u16;
+""" + external + '\n' + handlers + ';\n' + sizes + '\n' + validate + r"""
+int main(void)
+{
+    /* Linux K114s, 27.2, December 3. Each distinct (tag, input, output)
+     * once, in first-seen order. Byte counts exclude the header.
+     * D005 was unhandled.
+     */
+    static const struct { unsigned int tag, in, out; } rx[] = {
+        {114,16,8}, {300,16,0}, {6,84,80}, {590,20,0}, {594,1840,0},
+        {406,72,0}, {121,0,4}, {209,0,8}, {5,8,0}, {2,0,0},
+        {596,20,0}, {572,4,4}, {576,4,0}, {563,76,4}, {106,64,0},
+        {575,88,76}, {565,72,4}, {104,68,0}, {124,100,36}, {561,4164,4},
+        {126,4,4}, {127,4104,4}, {128,64,4}, {567,128,4}, {109,0,4},
+        {401,80,12}, {107,0,4}, {408,8,8},
+    };
+    struct apple_dcp_hw_data hw = { .firmware_compat = DCP_FIRMWARE_H17P,
+                                    .v27_variant = DCP_V27_VARIANT_H17P };
+    struct device_node np = { .compatible = "apple,t8140-dcpext",
+                              .fw = {27,2,0}, .compat = {27,2,0},
+                              .fw_cells = 3, .compat_cells = 3 };
+    struct device dev = { .of_node = &np, .hw = &hw, .driver = &hw };
+    const struct dcp_method_entry *common = iomfb_v27_methods("27.2.0");
+    const struct dcp_method_entry *ext =
+        iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P);
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(rx); i++) {
+        unsigned int t = rx[i].tag, in = rx[i].in, out = rx[i].out;
+        assert(iomfb_v27_callback_size_valid(t, in, out) == (t != 5));
+        if (in)
+            assert(!iomfb_v27_callback_size_valid(t, in - 1, out));
+        if (out)
+            assert(!iomfb_v27_callback_size_valid(t, in, out - 1));
+    }
+    assert(!iomfb_v27_callback_size_valid(IOMFB_MAX_CB, 0, 0));
+    /* J615 and J713 callback traces. */
+    assert(!strcmp(cb_handlers[6], "trampoline_set_frame_sync_props_h17p"));
+    assert(!strcmp(cb_handlers[300], "trampoline_pr_publish"));
+    assert(!strcmp(cb_handlers[594], "trampoline_swap_complete"));
+    assert(!strcmp(cb_handlers[102], "trampoline_nop"));
+
+    assert(common && ext);
+    assert(dcp_h17p_external_v27(&np));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    np.fw[2] = 1;
+    assert(!dcp_h17p_external_v27(&np));
+    np.fw[2] = 0;
+    np.compat_cells = 2;
+    assert(!dcp_h17p_external_v27(&np));
+    np.compat_cells = 3;
+    np.fw[1] = np.compat[1] = 0;
+    assert(!dcp_h17p_external_v27(&np));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+
+    /* J473/K114s pending RPCs and Linux J713/J616s external pushes.
+     * For name-only events the expected IDs are from the baseline driver.
+     */
+    assert(!memcmp(common[dcpep_set_parameter_dcp].tag, "A500", 4));
+    assert(!memcmp(common[dcpep_set_digital_out_mode].tag, "A463", 4));
+    assert(!memcmp(common[iomfbep_set_matrix].tag, "A473", 4));
+    assert(!memcmp(common[iomfbep_set_brightness_correction].tag, "A478", 4));
+    assert(!memcmp(common[dcpep_swap_start].tag, "A456", 4));
+    assert(!memcmp(common[dcpep_swap_submit].tag, "A458", 4));
+    for (unsigned int i = 0; i < dcpep_num_methods; i++) {
+        const char *a = common[i].tag, *b = ext[i].tag;
+
+        switch (i) {
+        case dcpep_setup_video_limits:
+            assert(!memcmp(a, "A027", 4) && !memcmp(b, "A024", 4)); break;
+        case dcpep_pipe_cfg_031:
+            assert(!memcmp(a, "A033", 4) && !memcmp(b, "A030", 4)); break;
+        case dcpep_dfb_query:
+            assert(!memcmp(a, "A035", 4) && !memcmp(b, "A032", 4)); break;
+        case dcpep_get_dfb_info:
+            assert(!memcmp(a, "A036", 4) && !memcmp(b, "A033", 4)); break;
+        case dcpep_get_dfb_compression_info:
+            assert(!memcmp(a, "A037", 4) && !memcmp(b, "A034", 4)); break;
+        default:
+            assert(!memcmp(a, b, 4));
+        }
+    }
+    puts("PASS firmware 27.2 recorded callback headers, external admission and method IDs");
+    return 0;
+}
+"""
+
+
 def v27_tag_translation(root):
     iomfb_h = (root / 'drivers/gpu/drm/apple/iomfb.h').read_text()
     methods_decl = iomfb_h[iomfb_h.index('enum dcpep_method {'):
