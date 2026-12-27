@@ -19,14 +19,22 @@ pub(crate) const PB_BLOCK_SIZE: usize = PB_PAGE_SIZE * PB_PAGES_PER_BLOCK;
 /// Default maximum parameter-buffer sizes (matching macOS / drm/asahi).
 pub(crate) const PB_MAX_BYTES: usize = 862_322_688;
 pub(crate) const PB_MAX_BYTES_NOMEMLESS: usize = PB_MAX_BYTES / 3;
-pub(crate) const PB_MAX_BLOCKS: usize = PB_MAX_BYTES / PB_BLOCK_SIZE;
+/// Records in the block list, which the firmware reads as a ring.
+pub(crate) const PB_BLOCK_SLOTS: usize = PB_MAX_BYTES / PB_BLOCK_SIZE;
+/// The most blocks a parameter buffer can hold: one ring slot always stays empty.
+///
+/// The firmware takes blocks until its read index, which returns to 0 after the last record,
+/// equals `BlockControl` `wptr`. With every slot in use `wptr` would be `PB_BLOCK_SLOTS`, which
+/// the index never reaches, and the firmware would keep adding blocks to the page list, past its
+/// end, until it faults.
+pub(crate) const PB_MAX_BLOCKS: usize = PB_BLOCK_SLOTS - 1;
 pub(crate) const PB_MAX_BLOCKS_NOMEMLESS: usize = PB_MAX_BYTES_NOMEMLESS / PB_BLOCK_SIZE;
 pub(crate) const PB_MAX_PAGES: usize = PB_MAX_BLOCKS * PB_PAGES_PER_BLOCK;
 pub(crate) const PB_MAX_PAGES_NOMEMLESS: usize = PB_MAX_BLOCKS_NOMEMLESS * PB_PAGES_PER_BLOCK;
 
 /// Backing byte sizes for the parameter-buffer metadata and lists.
 pub(crate) const PB_PAGE_LIST_BYTES: usize = 4 * PB_MAX_PAGES;
-pub(crate) const PB_BLOCK_LIST_BYTES: usize = 8 * PB_MAX_BLOCKS;
+pub(crate) const PB_BLOCK_LIST_BYTES: usize = 8 * PB_BLOCK_SLOTS;
 pub(crate) const PB_BLOCK_CTL_BYTES: usize = 0x40;
 pub(crate) const PB_COUNTER_BYTES: usize = 0x40;
 pub(crate) const PB_STATS_BYTES: usize = 0x40;
@@ -145,7 +153,7 @@ pub(crate) const fn build_pb_info_params(
         slot,
         page_list: page_list_va,
         page_list_size: PB_PAGE_LIST_BYTES as u32,
-        max_blocks: PB_MAX_BLOCKS as u32,
+        max_blocks: PB_BLOCK_SLOTS as u32,
         block_list: block_list_va,
         block_control: block_control_va,
         block_size: PB_BLOCK_SIZE as u32,
@@ -484,6 +492,34 @@ mod tests {
         assert_eq!(plan_buffer_op(false, 0, 8), Some(BufferOp::Rebuild));
         assert_eq!(plan_buffer_op(true, 8, 12), Some(BufferOp::Grow));
         assert_eq!(plan_buffer_op(true, 12, 12), None);
+    }
+
+    /// Blocks a ring reader takes from `read` up to `wptr`, or `None` if it never gets there.
+    fn blocks_taken(slots: usize, mut read: usize, wptr: usize) -> Option<usize> {
+        for taken in 0..=slots {
+            if read == wptr {
+                return Some(taken);
+            }
+            read = (read + 1) % slots;
+        }
+        None
+    }
+
+    #[test]
+    fn full_block_list_has_an_end_and_fits_the_page_list() {
+        let info = build_pb_info_params(1, 0, 0, 0, 0);
+        let slots = info.max_blocks as usize;
+        assert_eq!(PB_BLOCK_LIST_BYTES, slots * 8);
+
+        assert_eq!(blocks_taken(slots, 0, PB_MAX_BLOCKS), Some(PB_MAX_BLOCKS));
+        let last = PB_MAX_BLOCKS - 1;
+        assert_eq!(blocks_taken(slots, last, PB_MAX_BLOCKS), Some(1));
+        // One more block and the reader goes round for ever.
+        assert_eq!(blocks_taken(slots, PB_MAX_BLOCKS, PB_MAX_BLOCKS + 1), None);
+
+        // The firmware stops asking for blocks where the driver stops granting them.
+        assert_eq!(info.max_pages as usize, PB_MAX_BLOCKS * PB_PAGES_PER_BLOCK);
+        assert_eq!(info.page_list_size as usize, info.max_pages as usize * 4);
     }
 
     #[test]

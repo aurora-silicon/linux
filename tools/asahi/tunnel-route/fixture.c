@@ -102,6 +102,13 @@ static bool iomfb_m4_ext_failed(struct apple_dcp *d)
 {
 	return ext_failed;
 }
+
+/* No pipeline here helps another one's display. */
+static bool dcp_peer_lent_v27(struct apple_dcp *d, bool *active)
+{
+	*active = false;
+	return false;
+}
 /* PRODUCTION_FUNCTIONS */
 int main(void)
 {

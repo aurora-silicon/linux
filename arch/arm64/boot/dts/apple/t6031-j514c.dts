@@ -15,12 +15,20 @@
 #include "t603x-j514-j516.dtsi"
 #include "t6031-j514-j516-sleep.dtsi"
 #include "qspi-nvram.dtsi"
+#include "t6031-spi1-nvram.dtsi"
 #include "t6031-j514c-j516c.dtsi"
+#include "t6031-hdmi.dtsi"
 
 / {
 	compatible = "apple,j514c", "apple,t6031", "apple,arm-platform";
 	model = "Apple MacBook Pro (14-inch, M3 Max, 16 CPU cores, Nov 2023)";
 
+};
+
+/* macOS's Low Power Mode limits. The boot loader replaces them with this Mac's ADT values. */
+&clpc {
+	apple,low-power-frequency-max-mhz = <2616>;
+	apple,low-power-mw = <23000>;
 };
 
 &mtp_mt {
@@ -63,6 +71,22 @@
 &sound {
 	compatible = "apple,j514-macaudio", "apple,j314-macaudio", "apple,macaudio";
 	model = "MacBook Pro J514";
+};
+
+&ane0_dart0 {
+	status = "okay";
+};
+
+&ane0_dart1 {
+	status = "okay";
+};
+
+&ane0_dart2 {
+	status = "okay";
+};
+
+&ane0 {
+	status = "okay";
 };
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"

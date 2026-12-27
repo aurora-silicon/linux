@@ -23,7 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 AFK_H = 'drivers/gpu/drm/apple/afk.h'
-AFK_C = 'drivers/gpu/drm/apple/afk.c'
+AFK_C = 'drivers/gpu/drm/apple/afk-compact.c'
+AFK_EPIC_C = 'drivers/gpu/drm/apple/afk-epic.c'
 DCP_C = 'drivers/gpu/drm/apple/dcp.c'
 DPAV_C = 'drivers/gpu/drm/apple/epic/dpavservep.c'
 DPTX_C = 'drivers/gpu/drm/apple/dptxep.c'
@@ -112,14 +113,14 @@ def block(text, start):
 
 def function(text, name):
     match = re.search(
-        r'\n((?:static\s+)?(?:inline\s+)?[^\n;{}]*\b' + name + r'\([^;{}]*\)\n)\{',
+        r'\n((?:(?:static|VISIBLE_IF_KUNIT)\s+)?(?:inline\s+)?[^\n;{}]*\b' + name + r'\([^;{}]*\)\n)\{',
         text,
     )
     assert match, name
     start = match.start(1)
     if text.startswith(name + '(', start):
         start = text.rindex('\n', 0, start - 1) + 1
-    return block(text, start) + '\n'
+    return re.sub(r'^VISIBLE_IF_KUNIT\s+', '', block(text, start)) + '\n'
 
 
 HARNESS = r'''
@@ -812,6 +813,7 @@ def main():
     sources = {
         AFK_H: (ROOT / AFK_H).read_text(),
         AFK_C: (ROOT / AFK_C).read_text(),
+        AFK_EPIC_C: (ROOT / AFK_EPIC_C).read_text(),
         DCP_C: (ROOT / DCP_C).read_text(),
         DPAV_C: (ROOT / DPAV_C).read_text(),
         DPTX_C: (ROOT / DPTX_C).read_text(),
@@ -848,7 +850,7 @@ def main():
         function(sources[DPTX_H], 'dptx_service_bind'),
         function(sources[DPTX_H], 'dptx_service_publish'),
         function(sources[DPTX_H], 'dptx_service_unbind'),
-        function(sources[AFK_C], 'afk_epic_find_service'),
+        function(sources[AFK_EPIC_C], 'afk_epic_find_service'),
         function(sources[AFK_C], 'afk_start_compact_service'),
         function(sources[AFK_C], 'afk_start_service'),
         function(sources[AFK_C], 'afk_compact_cut_of'),

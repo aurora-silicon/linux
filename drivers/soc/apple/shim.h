@@ -63,6 +63,8 @@ int sep_pm_register(void *dev, void (*event)(bool entering),
 		    void (*wake)(void), bool (*told)(void),
 		    void (*shutdown)(void));
 void sep_pm_unregister(void);
+int sep_pm_veto_register(void *dev, bool (*silent)(void));
+void sep_pm_veto_unregister(void);
 int sep_pm_keep_domains(void *dev);
 int sep_pm_wait_gated(void *dev, unsigned int timeout_ms);
 int sep_pm_clear_dev_disable(void *dev);
@@ -198,7 +200,6 @@ int sep_sensor_xfer2(const void *tx, size_t tx_len, void *rx, size_t rx_len);
  * wake the capture loop the instant a frame is ready instead of polling.
  */
 int sep_sensor_irq_setup(void);
-void sep_sensor_irq_teardown(void);
 int sep_sensor_irq_available(void);
 void sep_sensor_irq_arm(void);
 int sep_sensor_irq_wait(unsigned int timeout_ms);

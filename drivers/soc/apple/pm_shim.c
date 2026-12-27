@@ -17,6 +17,7 @@
 #include <linux/kexec.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/mfd/syscon.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -101,8 +102,11 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 		 * let go of the old session before the requests held over the sleep are released
 		 * to it. An in-place test_resume keeps the live enclave session intact.
 		 */
-		if (hib && pm_hibernate_restored_cold())
-			hib(2);
+		if (pm_hibernate_restored_cold()) {
+			apple_sleep_enclave_bound(false);
+			if (hib)
+				hib(2);
+		}
 		event(false);
 		sep_diag_sleep(false);
 		if (hib && !pm_hibernate_restored_cold())
@@ -151,6 +155,34 @@ static int sep_reboot_notify(struct notifier_block *nb, unsigned long action,
 static struct notifier_block sep_reboot_nb = {
 	.notifier_call = sep_reboot_notify,
 };
+
+/*
+ * Asked before a deep sleep starts, while it can still become s2idle. The lock keeps an unbind
+ * from freeing what @sep_pm_silent uses while it waits for the enclave.
+ */
+static bool (*sep_pm_silent)(void);
+static DEFINE_MUTEX(sep_pm_silent_lock);
+
+static bool sep_pm_deep_vetoed(struct device *dev)
+{
+	guard(mutex)(&sep_pm_silent_lock);
+	return sep_pm_silent && sep_pm_silent();
+}
+
+int sep_pm_veto_register(void *ptr, bool (*silent)(void))
+{
+	scoped_guard(mutex, &sep_pm_silent_lock)
+		sep_pm_silent = silent;
+
+	return devm_apple_sleep_deep_veto(ptr, sep_pm_deep_vetoed);
+}
+
+/* Returns only once the enclave isn't being asked any more. */
+void sep_pm_veto_unregister(void)
+{
+	guard(mutex)(&sep_pm_silent_lock);
+	sep_pm_silent = NULL;
+}
 
 /* The enclave's own domain is the first one its node lists. */
 static int sep_pm_domain(struct device *dev, struct regmap **regmap, u32 *offset)
@@ -676,6 +708,8 @@ int sep_pm_register(void *ptr, void (*event)(bool entering),
 		goto err_clear;
 	}
 
+	apple_sleep_enclave_bound(true);
+
 	return 0;
 
 err_clear:
@@ -691,6 +725,7 @@ err_clear:
 /* Returns only once no notifier call is still running. */
 void sep_pm_unregister(void)
 {
+	apple_sleep_enclave_bound(false);
 	unregister_reboot_notifier(&sep_reboot_nb);
 	unregister_pm_notifier(&sep_pm_nb);
 	WRITE_ONCE(sep_pm_event, NULL);

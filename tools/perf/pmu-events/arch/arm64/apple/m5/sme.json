@@ -1,0 +1,107 @@
+[
+    {
+        "EventCode": "0x0285",
+        "EventName": "MAP_INT_SME_UOP",
+        "BriefDescription": "Integer micro-ops mapped for instructions of the SME engine."
+    },
+    {
+        "EventCode": "0x0286",
+        "EventName": "SME_ENGINE_SM_ENABLE",
+        "BriefDescription": "Times streaming mode was turned on (PSTATE.SM from 0 to 1)."
+    },
+    {
+        "EventCode": "0x0287",
+        "EventName": "SME_ENGINE_SM_ZA_ENABLE",
+        "BriefDescription": "Times streaming mode and ZA were turned on together (PSTATE.SM and PSTATE.ZA from 0 to 1)."
+    },
+    {
+        "EventCode": "0x0288",
+        "EventName": "SME_ENGINE_ZA_ENABLED_SM_DISABLED",
+        "BriefDescription": "Cycles with ZA on and streaming mode off."
+    },
+    {
+        "EventCode": "0x028c",
+        "EventName": "LDST_UNIT_WAITING_SME_ENGINE_INST_QUEUE_FULL",
+        "BriefDescription": "Cycles in which the SME engine's instruction queue was full and the scheduler issued nothing."
+    },
+    {
+        "EventCode": "0x028e",
+        "EventName": "SCHEDULE_WAITING_SME_ENGINE_REG_DATA",
+        "BriefDescription": "Cycles in which the core waited for register, predicate or flag data of the SME engine and the scheduler issued nothing."
+    },
+    {
+        "EventCode": "0x028f",
+        "EventName": "LDST_UNIT_WAITING_SME_ENGINE_MEM_DATA",
+        "BriefDescription": "Cycles in which the core waited for memory data of the SME engine and the scheduler issued nothing."
+    },
+    {
+        "EventCode": "0x0295",
+        "EventName": "CORE_WAITING_SME_ENGINE_CYCLE",
+        "BriefDescription": "Cycles in which the core waited to send instructions to the SME engine or for data from it and the scheduler issued nothing."
+    },
+    {
+        "EventCode": "0x0508",
+        "EventName": "LDST_SME_XPG_UOP",
+        "BriefDescription": "SME engine loads and stores that crossed a 16 KiB page boundary."
+    },
+    {
+        "EventCode": "0x0529",
+        "EventName": "INST_SME_ENGINE_PACKING_FUSED",
+        "BriefDescription": "Retired SME engine instructions, loads and stores not included, that were sent to the engine packed with another one."
+    },
+    {
+        "EventCode": "0x052c",
+        "EventName": "LD_BLOCKED_BY_SME_LDST",
+        "BriefDescription": "Load micro-ops of the core blocked by SME engine accesses to the same 4 KiB."
+    },
+    {
+        "EventCode": "0x052e",
+        "EventName": "ST_BARRIER_BLOCKED_BY_SME_LDST",
+        "BriefDescription": "Store micro-ops of the core blocked by SME engine accesses to the same 4 KiB, and barriers and store-releases blocked by any SME engine access."
+    },
+    {
+        "EventCode": "0x0573",
+        "EventName": "LD_SME_NT_UOP",
+        "BriefDescription": "SME engine load micro-ops with a non-temporal hint."
+    },
+    {
+        "EventCode": "0x0574",
+        "EventName": "ST_SME_NT_UOP",
+        "BriefDescription": "SME engine store micro-ops with a non-temporal hint."
+    },
+    {
+        "EventCode": "0x0575",
+        "EventName": "LD_SME_NORMAL_UOP",
+        "BriefDescription": "SME engine load micro-ops to Normal memory."
+    },
+    {
+        "EventCode": "0x0576",
+        "EventName": "ST_SME_NORMAL_UOP",
+        "BriefDescription": "SME engine store micro-ops to Normal memory."
+    },
+    {
+        "EventCode": "0x0577",
+        "EventName": "LDST_SME_PRED_INACTIVE",
+        "BriefDescription": "SME engine load and store micro-ops with no active lane."
+    },
+    {
+        "EventCode": "0x08a0",
+        "EventName": "INST_SME_ENGINE_SCALARFP",
+        "BriefDescription": "Retired scalar floating-point instructions of the SME engine."
+    },
+    {
+        "EventCode": "0x08a1",
+        "EventName": "INST_SME_ENGINE_LD",
+        "BriefDescription": "Retired loads of the SME engine."
+    },
+    {
+        "EventCode": "0x08a2",
+        "EventName": "INST_SME_ENGINE_ST",
+        "BriefDescription": "Retired stores of the SME engine."
+    },
+    {
+        "EventCode": "0x08a3",
+        "EventName": "INST_SME_ENGINE_ALU",
+        "BriefDescription": "Retired SME engine instructions other than loads and stores."
+    }
+]

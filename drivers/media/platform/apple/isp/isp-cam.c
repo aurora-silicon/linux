@@ -1580,6 +1580,13 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
  */
 #define ISP_DEFAULT_SHARPNESS 0x80
 
+/* The sharpness control, applied when a stream starts; neutral without one. */
+static u32 isp_sharpness(struct apple_isp *isp)
+{
+	return isp->sharpness ? v4l2_ctrl_g_ctrl(isp->sharpness) :
+				ISP_DEFAULT_SHARPNESS;
+}
+
 #define ISP_H17_FD_MAX_FACES 10U
 
 /*
@@ -1626,13 +1633,13 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 	/* Firmware that kept running after the endpoint failed stays at 0x80. */
 	if (!isp_ane_mlvnr_usable(isp))
 		return isp->ane_failed ?
-			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
+			isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp)) : 0;
 	if (!enable) {
 		err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 0,
 							     0, 0, 0, 0);
 		if (err)
 			return err;
-		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+		return isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
 	}
 	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
 						     isp_get_stream_frame_rate(isp),
@@ -1640,7 +1647,7 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 	if (err)
 		return err;
 	isp->mlvnr_enabled = true;
-	return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+	return isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
@@ -1769,7 +1776,7 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 	if (err)
 		dev_warn(isp->dev, "H17 knob manual enable failed: %d\n", err);
 
-	err = isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+	err = isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
 	if (err)
 		dev_warn(isp->dev, "H17 sharpness failed: %d\n", err);
 
