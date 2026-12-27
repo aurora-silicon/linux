@@ -3051,6 +3051,41 @@ static void atcphy_test_t8152_dp_usb3_stop_port_off_fail(struct kunit *test)
 			ATCPHY_TEST_T8152_LANE0_UP);
 }
 
+static void atcphy_test_t8152_display_keeps_usb3(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy_set_drvdata(phy, atcphy);
+	mutex_init(&atcphy->lock);
+	atcphy->regs.pipehandler = atcphy->regs.core;
+	atcphy->display_owned = true;
+	atcphy->dp_lanes = 2;
+	atcphy->host_active = true;
+	atcphy->dp_usb3_wanted = true;
+	atcphy->dp_usb3_active = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+
+	/* Reaching the port power switch returns -EIO. */
+	kunit_activate_static_stub(test, atcphy_usb3_pm_get,
+				   atcphy_test_t8152_pm_get_ok);
+	kunit_activate_static_stub(test, atcphy_usb3_port_off,
+				   atcphy_test_t8152_port_off_fail);
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_set_mode(phy, PHY_MODE_INVALID, 0), -EBUSY);
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_set_mode(phy, PHY_MODE_DP, 4), -EBUSY);
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_power_off(phy), -EBUSY);
+	KUNIT_EXPECT_EQ(test, atcphy->dp_lanes, 2);
+	KUNIT_EXPECT_TRUE(test, atcphy->display_owned);
+	KUNIT_EXPECT_TRUE(test, atcphy->dp_usb3_active);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+
+	/* Once Type-C releases the lane the usual stop is allowed. */
+	atcphy->dp_usb3_wanted = false;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_set_mode(phy, PHY_MODE_INVALID, 0), -EIO);
+}
+
 /* A partially rolled-back Pin D USB3 route must retry rather than return false success. */
 static void atcphy_test_t8152_dp_usb3_sync_partial_rollback_retry(struct kunit *test)
 {
@@ -3115,6 +3150,7 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_pipe_pending_rollback),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_park_fail),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_port_off_fail),
+	KUNIT_CASE(atcphy_test_t8152_display_keeps_usb3),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_sync_partial_rollback_retry),
 	{}
 };

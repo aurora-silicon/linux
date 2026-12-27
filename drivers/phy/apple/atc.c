@@ -6790,11 +6790,26 @@ static int atcphy_cio_dp_power_on(struct phy *phy)
 	return ret;
 }
 
+/*
+ * Display deactivation is not a cable change. Let Type-C release the
+ * shared lane first: parking it powers off the SuperSpeed root port
+ * and disconnects the whole hub, including any mounted storage.
+ */
+static bool atcphy_cio_dp_keep_usb3(struct apple_atcphy *atcphy)
+{
+	lockdep_assert_held(&atcphy->lock);
+	return atcphy->dp_usb3_wanted && atcphy->dp_usb3_active;
+}
+
 static int atcphy_cio_dp_power_off(struct phy *phy)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
 	int ret;
 
+	scoped_guard(mutex, &atcphy->lock) {
+		if (atcphy_cio_dp_keep_usb3(atcphy))
+			return -EBUSY;
+	}
 	ret = atcphy_cio_dp_usb3_stop(atcphy);
 	if (ret)
 		return ret;
@@ -8204,21 +8219,19 @@ static int atcphy_cio_dp_set_mode(struct phy *phy, enum phy_mode mode, int submo
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
 
-	if (mode == PHY_MODE_DP) {
-		scoped_guard(mutex, &atcphy->lock)
-			atcphy->dp_lanes = submode;
-		if (submode == 2)
-			return atcphy_cio_dp_usb3_sync(atcphy);
-		return atcphy_cio_dp_usb3_stop(atcphy);
-	}
+	if (mode == PHY_MODE_INVALID)
+		submode = 0;
+	else if (mode != PHY_MODE_DP)
+		return -EOPNOTSUPP;
 
-	if (mode == PHY_MODE_INVALID) {
-		scoped_guard(mutex, &atcphy->lock)
-			atcphy->dp_lanes = 0;
-		return atcphy_cio_dp_usb3_stop(atcphy);
+	scoped_guard(mutex, &atcphy->lock) {
+		if (submode != 2 && atcphy_cio_dp_keep_usb3(atcphy))
+			return -EBUSY;
+		atcphy->dp_lanes = submode;
 	}
-
-	return -EOPNOTSUPP;
+	if (submode == 2)
+		return atcphy_cio_dp_usb3_sync(atcphy);
+	return atcphy_cio_dp_usb3_stop(atcphy);
 }
 
 static bool atcphy_cio_mode_uses_pipe(const struct apple_atcphy *atcphy, enum atcphy_mode mode)
