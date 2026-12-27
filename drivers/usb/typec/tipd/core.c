@@ -1613,6 +1613,7 @@ static void cd321x_update_work(struct work_struct *work)
 	struct typec_thunderbolt_switch_data tbt_switch_data = {
 		.state = TYPEC_THUNDERBOLT_SWITCH_OFF,
 	};
+	bool keep_host;
 	bool display_busy, held = false;
 	int ret;
 
@@ -1947,20 +1948,13 @@ static void cd321x_update_work(struct work_struct *work)
 
 retry:
 	/*
-	 * A display joining an active host can fail while USB is still
-	 * usable. A later status update can try the mux again. Do not
-	 * let the generic recovery path cycle USB on this or a repeated
-	 * display update. A real cable or role change still takes priority.
+	 * Retry an unchanged display on wake as well as a failed join.
+	 * Neither requires stopping a live host on this cable.
 	 */
-	if (old_role == USB_ROLE_HOST && new_role == old_role && new_connected &&
-	    !was_disconnected && dp_connected && (dp_joins || !dp_mode_changed) &&
-	    !(st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
-				CD321X_DATA_STATUS_USB4_CONNECTION))) {
-		dev_warn_ratelimited(tps->dev,
-				     "display update failed (%d), keeping USB host active\n", ret);
-		cd321x_update_done(cd321x);
-		return;
-	}
+	keep_host = old_role == USB_ROLE_HOST && new_role == old_role && new_connected &&
+		    !was_disconnected && dp_connected && (dp_joins || !dp_mode_changed) &&
+		    !(st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
+					CD321X_DATA_STATUS_USB4_CONNECTION));
 	/*
 	 * The Thunderbolt provider disabled the port for good after a failed
 	 * resume recovery (see apple_cio_tbt_switch_set()). Other errors,
@@ -2009,12 +2003,14 @@ retry:
 
 		cd321x_retry_held_mux(cd321x);
 		/* A provider that was not ready yet needs no SAFE first. */
-		if (ret == -EAGAIN)
+		if (ret == -EAGAIN || keep_host)
 			cd321x->pm.force_reconnect = force;
 		return;
 	}
 	/* A deferred PCIe activation is not evidence of a failed cable. */
 	cd321x_retry_revalidation(cd321x, ret != -EAGAIN);
+	if (keep_host)
+		cd321x->pm.force_reconnect = false;
 }
 
 static void cd321x_queue_status(struct cd321x *cd321x)
