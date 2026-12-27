@@ -773,9 +773,9 @@ static void __attribute__((unused)) dcp_relink_link_up(int *s, u64 generation, u
         end = ' printf("%d assertions, %d failures\\n", checks, failures); return !!failures;\n}\n'
         assert tests.count(end) == 1
         tests = tests.replace(end, r''' /*
-  * Pin D comes to a connection that runs USB 3. Joined, the role is set only once, to the
-  * host it already is; a provider that still fails the change gets the role stopped and the
-  * update retried; without the mux's word the role stops first, as for any mode change.
+  * Pin D joins a live USB 3 host. A failed join must leave the host
+  * running while the port is revalidated. Without mux support for
+  * the join, the usual mode change still stops the role first.
   */
  for (int t = 0; t < 3; t++) {
   init(); port.display_route_active = false; joins = t < 2;
@@ -787,9 +787,10 @@ static void __attribute__((unused)) dcp_relink_link_up(int *s, u64 generation, u
   cd321x_update_work(&port.update_work.work);
   if (t == 0)
    CHECK(roles == 1 && role == USB_ROLE_HOST && port.pm.phase == CD321X_PM_RUNNING);
-  else if (t == 1)
-   CHECK(roles == 1 && role == USB_ROLE_NONE && port.pm.phase == CD321X_PM_REVALIDATE);
-  else
+  else if (t == 1) {
+   CHECK(!roles && role == USB_ROLE_HOST && !safes);
+   CHECK(port.pm.phase == CD321X_PM_REVALIDATE && !port.pm.force_reconnect);
+  } else
    CHECK(roles == 2 && role == USB_ROLE_HOST && port.pm.phase == CD321X_PM_RUNNING);
  }
  joins = false;
