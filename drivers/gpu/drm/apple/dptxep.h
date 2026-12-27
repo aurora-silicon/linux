@@ -75,6 +75,9 @@ struct dptx_port {
 	bool staged;
 	struct completion enable_completion;
 	struct completion linkcfg_completion;
+	/* A DPMS wake can start before a cancelled reconnect returns. */
+	struct completion reconnect_linkcfg;
+	struct completion *reconnect_target;
 	u32 unit;
 	struct apple_epic_service *service;
 	union phy_configure_opts phy_ops;

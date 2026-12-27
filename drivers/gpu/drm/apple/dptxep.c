@@ -572,7 +572,7 @@ static int dptxport_call_set_active_lane_count(struct apple_epic_service *servic
 		 * dcp_dptx_connect() waits for this on alt-mode and tunnel
 		 * routes alike: DCP sends no FORCE_HOTPLUG_DETECT for a tunnel.
 		 */
-		complete(&dptx->linkcfg_completion);
+		complete(READ_ONCE(dptx->reconnect_target) ?: &dptx->linkcfg_completion);
 	}
 
 	return ret;
@@ -1167,7 +1167,7 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 	case DPTX_APCALL_FORCE_HOTPLUG_DETECT:
 		dev_dbg(service->ep->dcp->dev, "DPTXPort: FORCE_HOTPLUG_DETECT\n");
 		if (!dcp_t8132_link_report_late(service->ep->dcp, "ForceHotplugDetect"))
-			complete(&dptx->linkcfg_completion);
+			complete(READ_ONCE(dptx->reconnect_target) ?: &dptx->linkcfg_completion);
 		memcpy(reply, data, min(reply_size, data_size));
 		if (reply_size >= 4)
 			memset(reply, 0, 4);
@@ -1383,7 +1383,7 @@ static int dptxport_native26_call(struct apple_epic_service *service, u16 group,
 		port->lane_count = lanes;
 		put_unaligned_le64(lanes, reply + 16);
 		if (lanes)
-			complete(&port->linkcfg_completion);
+			complete(READ_ONCE(port->reconnect_target) ?: &port->linkcfg_completion);
 		return 0;
 	}
 	case DPTX_APCALL_GET_ACTIVE_LANE_COUNT:
@@ -1611,6 +1611,8 @@ int dptxep_init_desktop(struct apple_dcp *dcp, u32 endpoint)
 	init_completion(&dcp->dptxport[1].enable_completion);
 	init_completion(&dcp->dptxport[0].linkcfg_completion);
 	init_completion(&dcp->dptxport[1].linkcfg_completion);
+	init_completion(&dcp->dptxport[0].reconnect_linkcfg);
+	init_completion(&dcp->dptxport[1].reconnect_linkcfg);
 	for (port = 0; port < ARRAY_SIZE(dcp->dptxport); port++)
 		WRITE_ONCE(dcp->dptxport[port].staged, true);
 
@@ -1824,6 +1826,8 @@ int dptxep_init(struct apple_dcp *dcp)
 	init_completion(&dcp->dptxport[1].enable_completion);
 	init_completion(&dcp->dptxport[0].linkcfg_completion);
 	init_completion(&dcp->dptxport[1].linkcfg_completion);
+	init_completion(&dcp->dptxport[0].reconnect_linkcfg);
+	init_completion(&dcp->dptxport[1].reconnect_linkcfg);
 
 	ep = afk_init(dcp, dcp->hw.dptx_endpoint ?:
 		      (wire_v2 && !dcp_is_ext26(dcp) ? DPTX_ENDPOINT_V2 : DPTX_ENDPOINT),

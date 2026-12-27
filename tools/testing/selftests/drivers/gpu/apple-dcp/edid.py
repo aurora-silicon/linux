@@ -1564,7 +1564,7 @@ struct dcp_dptxport {
     bool connected;
     bool available;
     struct apple_epic_service *service;
-    struct completion linkcfg_completion;
+    struct completion linkcfg_completion, *reconnect_target;
 };
 struct dcpavserv {
     struct mutex lock;
@@ -1591,7 +1591,7 @@ struct apple_dcp {
     struct mutex relink_lock;
     struct mutex tb_event_lock;
     struct dcpavserv dcpavserv;
-    struct dcp_dptxport dptxport[1];
+    struct dcp_dptxport dptxport[2];
     struct dcp_announce announce;
     struct completion typec_iomfb_hpd_ready;
     struct delayed_work placeholder_edid_wq;

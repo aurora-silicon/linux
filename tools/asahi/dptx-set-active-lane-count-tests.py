@@ -115,7 +115,7 @@ struct dptx_port {
 	struct phy *atcphy;
 	union phy_configure_opts phy_ops;
 	u32 lane_count;
-	struct completion linkcfg_completion;
+	struct completion linkcfg_completion, *reconnect_target;
 };
 
 struct apple_epic_service {
@@ -142,6 +142,7 @@ static void record_err(const char *fmt, ...)
 		other_err_calls++;
 }
 
+#define READ_ONCE(x) (x)
 #define dev_err(dev, fmt, ...) record_err(fmt, ##__VA_ARGS__)
 #define dev_dbg(dev, fmt, ...) do { (void)(dev); } while (0)
 
@@ -258,6 +259,22 @@ int main(void)
 			       prev_done + (seq[i] > 0 ? 1u : 0u));
 			cases++;
 		}
+	}
+
+	/* Only the active waiter gets a lane-count reply. */
+	{
+		struct apple_dcp dcp = { .usb4_output = true };
+		struct apple_dcp_afkep ep = { .dcp = &dcp };
+		struct completion reconnect = { 0 };
+		struct dptx_port port = { .reconnect_target = &reconnect };
+		struct apple_epic_service svc = { .ep = &ep, .cookie = &port };
+
+		assert(!call_set_lanes(&svc, 4, &reply));
+		assert(reconnect.done == 1 && !port.linkcfg_completion.done);
+		port.reconnect_target = NULL;
+		assert(!call_set_lanes(&svc, 4, &reply));
+		assert(reconnect.done == 1 && port.linkcfg_completion.done == 1);
+		cases += 2;
 	}
 
 	/*
