@@ -9664,6 +9664,9 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 			dcp->missing_edid_retries = 0;
 		}
 		dcp->typec_generation++;
+		/* End the revoked link wait before draining the worker below. */
+		if (!dcp_typec_sessionless(dcp))
+			dcp_typec_wake_reconnect_locked(dcp);
 		/*
 		 * Sink-metadata processors (desktop 26.x / T6050 27.x) only
 		 * receive DisplayAttributes on a new sink. Pausing link work
