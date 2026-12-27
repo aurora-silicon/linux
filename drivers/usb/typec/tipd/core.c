@@ -1183,7 +1183,7 @@ static void cd321x_dp_sid_event(struct cd321x *cd321x)
 
 static int cd321x_typec_update_mode(struct tps6598x *tps,
 				    struct cd321x_status *st, bool *display_busy,
-				    bool *held)
+				    bool *held, bool *router_error)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 	struct typec_mux_state old_state = cd321x->state;
@@ -1199,6 +1199,7 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 
 	*display_busy = false;
 	*held = false;
+	*router_error = false;
 	/*
 	 * A power-only charger can set DATA_CONNECTION with no USB, DP, TBT
 	 * or USB4 link bits. Keep the mux in SAFE so the PHY can power down
@@ -1377,6 +1378,13 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 	}
 
 out:
+	/*
+	 * USB4 and TBT select a router state only after the mux succeeds.
+	 * The same errors from the mux still need normal recovery.
+	 */
+	if (tbt_switch_data.state != TYPEC_THUNDERBOLT_SWITCH_OFF &&
+	    (ret == -ENOLINK || ret == -EIO || ret == -ETIMEDOUT))
+		*router_error = true;
 	/* Clear data since it's no longer used after typec_mux_set and points to the stack */
 	cd321x->state.data = NULL;
 	cd321x->state_valid = !ret;
@@ -1416,6 +1424,7 @@ static int cd321x_dp_sid_replay(struct cd321x *cd321x,
 	struct device *dev = cd321x->tps.dev;
 	struct cd321x_status edge = *st;
 	u32 rx = le32_to_cpu(st->dp_sid_status.status_rx);
+	bool router_error;
 
 	if (!cd321x_uses_dp_sid(&cd321x->tps) || !cd321x->state_valid ||
 	    cd321x->state.alt != cd321x->port_altmode_dp ||
@@ -1432,7 +1441,7 @@ static int cd321x_dp_sid_replay(struct cd321x *cd321x,
 	}
 	/* The following update reports the HPD pulse once. */
 	edge.data_status_changed &= ~CD321X_DATA_STATUS_HPD_LEVEL;
-	return cd321x_typec_update_mode(&cd321x->tps, &edge, display_busy, held);
+	return cd321x_typec_update_mode(&cd321x->tps, &edge, display_busy, held, &router_error);
 }
 
 /*
@@ -1613,7 +1622,7 @@ static void cd321x_update_work(struct work_struct *work)
 	struct typec_thunderbolt_switch_data tbt_switch_data = {
 		.state = TYPEC_THUNDERBOLT_SWITCH_OFF,
 	};
-	bool keep_host, restarting_router = false;
+	bool keep_host, router_error = false;
 	bool display_busy, held = false;
 	int ret;
 
@@ -1896,18 +1905,18 @@ static void cd321x_update_work(struct work_struct *work)
 		if (ret && !display_busy)
 			goto retry;
 	}
-	ret = cd321x_typec_update_mode(tps, &st, &display_busy, &held);
+	ret = cd321x_typec_update_mode(tps, &st, &display_busy, &held, &router_error);
 	/*
 	 * Recheck a lost tunnel in place first. If the router still
 	 * needs a power cycle, restart just that provider on the current
 	 * PHY mapping. Leave one fresh read for a deferred start.
 	 */
-	if (ret == -ENOLINK && retry_router && !held &&
+	if (ret == -ENOLINK && retry_router && router_error &&
 	    cd321x->pm.phase == CD321X_PM_APPLY && cd321x->pm.attempts_left == 1) {
-		restarting_router = true;
 		ret = typec_thunderbolt_switch_set(cd321x->tbt_switch, &tbt_switch_data);
 		if (!ret)
-			ret = cd321x_typec_update_mode(tps, &st, &display_busy, &held);
+			ret = cd321x_typec_update_mode(tps, &st, &display_busy,
+						       &held, &router_error);
 	}
 	/*
 	 * A peripheral may retry with its role stopped. Never do this
@@ -1917,7 +1926,7 @@ static void cd321x_update_work(struct work_struct *work)
 		ret = usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
 		if (ret)
 			goto retry;
-		ret = cd321x_typec_update_mode(tps, &st, &display_busy, &held);
+		ret = cd321x_typec_update_mode(tps, &st, &display_busy, &held, &router_error);
 	}
 	if (ret && !display_busy)
 		goto retry;
@@ -1970,8 +1979,11 @@ retry:
 	 * Neither requires stopping a live host on this cable.
 	 */
 	keep_host = same_host && !tunnel && dp_connected && (dp_joins || !dp_mode_changed);
-	/* Loss of a tunnel says nothing about native USB2 on this dock. */
-	if (restarting_router || (ret == -ENOLINK && retry_router))
+	/*
+	 * A failed router start can outlast the last automatic read.
+	 * Keep the same host even when a later event resumes retries.
+	 */
+	if (retry_router && router_error)
 		keep_host = true;
 	/*
 	 * The Thunderbolt provider disabled the port for good after a failed

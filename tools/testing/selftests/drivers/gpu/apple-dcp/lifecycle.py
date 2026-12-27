@@ -660,6 +660,10 @@ int main(void)
         shim = shim.replace(old, 'static int cd321x_typec_update_mode(struct tps6598x *t, struct cd321x_status *s, bool *busy,\n'
                             ' bool *held)\n'
                             '{ (void)t; (void)s; *busy = mode_error == -EBUSY; *held = false; return mode_error; }')
+        if 'bool *router_error' in (r / core).read_text():
+            shim = shim.replace(' bool *held)\n', ' bool *held, bool *router_error)\n')
+            shim = shim.replace('*held = false; return mode_error;',
+                                '*held = false; *router_error = false; return mode_error;')
     # Reconnect sessions (TB binding cookies/generations): the raw connect
     # checks a session, and the Type-C retry goes through
     # dcp_queue_typec_reconnect().  An H17P external link is sessionless.
