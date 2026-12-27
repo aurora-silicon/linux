@@ -234,9 +234,10 @@ static void device_set_out_band_wakeup(struct device *d) { (void)d; }
 static u32 dwc3_readl(struct dwc3 *d, int reg) { (void)d; (void)reg; assert(!hw.core_reset); return hw.guid; }
 static void dwc3_writel(struct dwc3 *d, int reg, u32 v) { (void)d; (void)reg; assert(!hw.core_reset); hw.guid = v; }
 static void dwc3_enable_susphy(struct dwc3 *d, bool on) { (void)d; (void)on; assert(!hw.core_reset); }
-/* No T6050 PHY routing is expected on the T6040 post-resume path. */
-#define phy_set_mode(p, mode) (assert(0), -EIO)
-#define phy_reset(p) (assert(0), -EIO)
+static int native_result, route_error, port_error;
+static unsigned routes, pulses;
+#define phy_set_mode(p, mode) (assert(A.sleep_t6050), routes++, route_error)
+#define phy_reset(p) (assert(A.sleep_t6050), pulses++, port_error)
 static bool dwc3_apple_xhci_suspended(struct dwc3_apple *a) { (void)a; return true; }
 /* Exercise the post-freezer prepare callback after a completed host worker. */
 enum { DWC3_APPLE_SLEEP_PREPARING, DWC3_APPLE_SLEEP_PREPARED, DWC3_APPLE_SLEEP_IDLE };
@@ -319,6 +320,13 @@ static bool dwc3_apple_t6050_phy_can_sleep(struct dwc3_apple *a)
 { (void)a; return native_supported; }
 static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step)
 {
+    if (step == APPLE_T6050_USB_SLEEP_RESULT) {
+        int ret = native_result;
+        native_result = 0; /* The PHY releases reset only once. */
+        return ret;
+    }
+    if (step == APPLE_T6050_USB_SLEEP_FINISH)
+        return 0;
     assert(a == &A);
     if (step == APPLE_T6050_USB_SLEEP_SUPPORTED)
         return native_supported ? 0 : -EOPNOTSUPP;
@@ -326,7 +334,11 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step)
     native_prepares++;
     return -EBUSY;
 }
-static int dwc3_apple_t6050_reinit(struct dwc3_apple *a) { (void)a; assert(0); return 0; }
+static int dwc3_apple_t6050_reinit(struct dwc3_apple *a)
+{
+    assert(a == &A && a->sleep_t6050);
+    return 0;
+}
 static bool apple_atcphy_can_sleep_in_place(struct phy *p) { (void)p; return false; }
 static int apple_atcphy_sleep_prepare(struct phy *p) { (void)p; return -EOPNOTSUPP; }
 static int apple_atcphy_sleep_result(struct phy *p) { (void)p; assert(0); return 0; }
@@ -659,7 +671,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..30");
+    puts("TAP version 13\n1..31");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1367,6 +1379,49 @@ int main(void)
     }
     router_present = false;
     result(30, "a failed USB4 xHCI resume needs a restart even after a late HOST request");
+    /* T6050 can re-enter sleep without a new prepare or another glue suspend. */
+    for (int pass = 0; pass < 10; pass++) {
+        bool reset = pass >= 2 && pass <= 8;
+        bool success = pass == 1 || pass == 2 || pass == 4 || pass == 9;
+        bool kept = false;
+
+        plug_hub(false);
+        A.hw = &ss;
+        A.usb2_phy = &native;
+        A.sleep_deep = A.sleep_in_place = A.sleep_restart = A.sleep_t6050 = true;
+        A.sleep_guid = 0x1234;
+        hw.guid = DWC3_APPLE_SLEEP_GUID;
+        routes = pulses = 0;
+        route_error = pass == 6 ? -EIO : 0;
+        port_error = pass == 7 ? -EIO : 0;
+        native_result = reset ? APPLE_ATCPHY_SLEEP_RESET : 0;
+        /* Pass 9 aborts before xHCI. In 0 and 5 the post callback never runs. */
+        if (pass != 9 && dwc3_apple_restart_resume(&A) != reset)
+            failed = true;
+        if (pass != 9 && pass != 0 && pass != 5 &&
+            dwc3_apple_post_host_resume(&A.dwc) != (route_error ?: port_error))
+            failed = true;
+        if (pass == 3 || pass == 4) {
+            if (dwc3_apple_restart_resume(&A))
+                failed = true;
+            if (pass == 4 && dwc3_apple_post_host_resume(&A.dwc))
+                failed = true;
+        }
+        if (pass == 8)
+            hw.guid = 0;
+        scoped_guard(mutex, &A.lock) {
+            if (dwc3_apple_sleep_kept(&A, &kept))
+                failed = true;
+            dwc3_apple_sleep_finish(&A, kept);
+        }
+        if (kept != success || lost != !success || A.sleep_xhci_pending || A.sleep_reinit ||
+            A.sleep_t6050_post_resume || A.dwc.xhci != &xhci || (kept && hw.guid != 0x1234) ||
+            routes != (reset && pass != 5) || pulses != (routes && !route_error)) {
+            printf("# native pass %d kept %d stops %u\n", pass, kept, lost);
+            failed = true;
+        }
+    }
+    result(31, "native T6050 retention requires the latest marker and completed host resume");
     return any_failed;
 }
 '''
@@ -1510,6 +1565,14 @@ def main():
         "failed-tunnel-host": ("appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_XHCI_FAILED;",
                                "appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_KEPT;",
                                "not ok 30 "),
+        "native-latched": ("dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);\n\t"
+                           "WRITE_ONCE(appledwc->sleep_xhci_pending, false);",
+                           "dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID); "
+                           "appledwc->sleep_reinit = true;", "not ok 31 "),
+        "native-early-success": ("ret = phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);",
+                                 "appledwc->sleep_xhci_pending = false; ret = "
+                                 "phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);",
+                                 "not ok 31 "),
         "ignore-xhci": (" && !READ_ONCE(appledwc->sleep_xhci_pending)", "", "not ok 28 "),
         "stale-reinit": ("\t\t\t\tdwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
                          "dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID); "

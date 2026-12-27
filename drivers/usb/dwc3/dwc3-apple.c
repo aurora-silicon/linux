@@ -690,7 +690,7 @@ static bool dwc3_apple_t6050_prepare(struct dwc3_apple *appledwc)
  * TEST (J714s): the T6050 PHY let the core out of reset on its verified dummy PIPE producer:
  * reinitialize DWC3 with SUSPHY clear so xHCI runs USBCMD.HCRST on the dummy PIPE. Once
  * xhci_resume() succeeds, dwc3_apple_post_host_resume() enables SUSPHY, routes the live
- * USB3 PIPE, pulses the USB2 port reset, and marks sleep_reinit.
+ * USB3 PIPE, pulses the USB2 port reset, and restores the sleep marker.
  */
 static int dwc3_apple_t6050_reinit(struct dwc3_apple *appledwc)
 {
@@ -767,8 +767,7 @@ static int dwc3_apple_restart_resume(struct dwc3_apple *appledwc)
 	int ret;
 
 	/* xhci_resume() can still fail after the PHY and core came back. */
-	if (!appledwc->sleep_t6050)
-		WRITE_ONCE(appledwc->sleep_xhci_pending, true);
+	WRITE_ONCE(appledwc->sleep_xhci_pending, true);
 	ret = dwc3_apple_restart_result(appledwc);
 	if (!ret && dwc3_readl(dwc, DWC3_GUID) == DWC3_APPLE_SLEEP_GUID)
 		return 0;
@@ -854,17 +853,18 @@ static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
  * Confirm that xhci_resume() succeeded, including on a refused T6040 sleep.
  * On a T6050 host reinitialized from sleep this also enables SUSPHY,
  * routes the live USB3 PIPE after HCRST completed on the dummy PIPE, pulses the USB2 port
- * reset after the root hub is up, restores the sleep GUID marker for dark-wake re-entry, and
- * records sleep_reinit so finish only reports kept when xHCI actually came back.
+ * reset after the root hub is up and restores the sleep GUID marker. As on T6040,
+ * finish checks the marker from the last wake, including after a dark re-entry.
  */
 static int dwc3_apple_post_host_resume(struct dwc3 *dwc)
 {
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
 	int ret;
 
-	WRITE_ONCE(appledwc->sleep_xhci_pending, false);
-	if (!READ_ONCE(appledwc->sleep_t6050_post_resume))
+	if (!READ_ONCE(appledwc->sleep_t6050_post_resume)) {
+		WRITE_ONCE(appledwc->sleep_xhci_pending, false);
 		return 0;
+	}
 	WRITE_ONCE(appledwc->sleep_t6050_post_resume, false);
 
 	dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy || appledwc->hw->usb2_no_susphy;
@@ -881,7 +881,7 @@ static int dwc3_apple_post_host_resume(struct dwc3 *dwc)
 		return ret;
 	}
 	dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);
-	appledwc->sleep_reinit = true;
+	WRITE_ONCE(appledwc->sleep_xhci_pending, false);
 	return 0;
 }
 
@@ -2307,8 +2307,6 @@ static int dwc3_apple_sleep_kept(struct dwc3_apple *appledwc, bool *kept)
 		return dwc3_apple_recover(appledwc);
 	if (appledwc->sleep_reinit) {
 		appledwc->sleep_reinit = false;
-		if (appledwc->sleep_t6050)
-			dwc3_writel(dwc, DWC3_GUID, appledwc->sleep_guid);
 		*kept = true;
 		dwc3_apple_check_hub_later(appledwc);
 		return 0;
@@ -2962,10 +2960,8 @@ static int dwc3_apple_suspend(struct device *dev)
 	dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy;
 	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
 	dwc3_enable_susphy(dwc, true);
-	if (appledwc->sleep_t6050) {
-		appledwc->sleep_reinit = false;
+	if (appledwc->sleep_t6050)
 		WRITE_ONCE(appledwc->sleep_t6050_post_resume, false);
-	}
 	ret = appledwc->sleep_t6050 ?
 	      dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_ENTER) :
 	      apple_t6040_atcphy_sleep_enter(appledwc->usb2_phy);
