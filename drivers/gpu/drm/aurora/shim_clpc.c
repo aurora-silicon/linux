@@ -297,15 +297,15 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
 void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 				  u64 seen_waits)
 {
-	unsigned long flags;
+	unsigned long flags, now_jiffies;
 	bool need_wake = false;
 
 	if (!ctx || atomic_read(&ctx->dying))
 		return;
-	if (ctx->gpu)
-		apple_clpc_gpu_set_active(ctx->gpu, true);
-	atomic64_inc_return(&ctx->poke_seq);
-	WRITE_ONCE(ctx->last_poke_jiffies, jiffies);
+	atomic64_inc(&ctx->poke_seq);
+	now_jiffies = jiffies;
+	if (READ_ONCE(ctx->last_poke_jiffies) != now_jiffies)
+		WRITE_ONCE(ctx->last_poke_jiffies, now_jiffies);
 	/* Pair with the idle worker's barrier after clearing active. */
 	smp_mb();
 	if (unlikely(!atomic_read(&ctx->active) ||
@@ -344,6 +344,8 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 					 msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
 		}
 	}
+	if (ctx->gpu)
+		apple_clpc_gpu_poke(ctx->gpu, 1);
 
 	/*
 	 * On chips without a CLPC GPU input, confirm apple-pmgr-misc fabric,
@@ -363,6 +365,13 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 		}
 		mutex_unlock(&ctx->lock);
 	}
+}
+
+void aurora_shim_clpc_note_submissions(struct aurora_clpc_ctx *ctx, u32 count)
+{
+	if (!ctx || !ctx->gpu || !count || atomic_read(&ctx->dying))
+		return;
+	apple_clpc_gpu_note_submissions(ctx->gpu, count);
 }
 
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw)

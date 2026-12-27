@@ -589,6 +589,9 @@ shim_nonnull!(
     fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
         ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
     );
+    fn clpc_note_submissions => aurora_shim_clpc_note_submissions(
+        ctx: *mut ClpcCtx, count: u32,
+    );
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(

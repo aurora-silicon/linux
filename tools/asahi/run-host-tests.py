@@ -1830,7 +1830,8 @@ ASAHI_TESTS = {
     't8132-sleep-refuse-tests.py': [([], PASS)],
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
-                                   'fallback-any-error', 'drop-precheck-priority'), []),
+                                   'fallback-any-error', 'drop-precheck-priority',
+                                   'dark-end-after-thaw', 'dark-end-every-pass'), []),
     # Pending wakeups must not abort a hibernation restore in progress.
     'hibernate-restore-wakeup-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-loading-guard',), []),

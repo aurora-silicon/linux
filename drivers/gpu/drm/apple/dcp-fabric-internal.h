@@ -212,6 +212,7 @@ void dcp_hdmi_settle_work(struct work_struct *work);
 void dcp_hdmi_recheck_work(struct work_struct *work);
 void dcp_hdmi_converter_off_work(struct work_struct *work);
 void dcp_hybrid_work(struct work_struct *work);
+void dcp_typec_hdmi_reclaim_work(struct work_struct *work);
 bool dcp_hdmi_connect_fixed(void *ctx);
 void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq);
 

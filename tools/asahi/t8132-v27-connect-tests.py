@@ -122,6 +122,8 @@ MUTATIONS = {
         '\t\tdcp_relink_attach(&dcp->relink, dcp->typec_generation);\n\t}\n\t/*\n'
         '\t * The session started here',
     ),
+    # The HDMI reclaim work runs on after the Type-C work is disabled (unbind, suspend).
+    'reclaim-not-disabled': ('dcp', '\tdisable_work_sync(&dcp->hdmi_reclaim_wq);\n', ''),
     # The connect checks the session alone, not the provider's admission.
     'no-admission': ('dcp', 'return !session || !session->cookie || !dcp_tb_tunnel_withdrawn(dcp, 0);',
                      'return true;'),
@@ -470,6 +472,8 @@ struct apple_dcp {
 			    hdmi_recheck_wq, link_recovery_wq, hotplug_retrain_retry_wq, hybrid_wq,
 			    hdmi_converter_off_wq, peer_recall_wq;
 	struct work_struct external_stop_work, tb_event_work;
+	/* Takes a hybrid pipeline back for a fixed HDMI output (dcp_typec_hdmi_reclaim_work()) */
+	struct work_struct hdmi_reclaim_wq;
 	struct mutex tb_event_lock;
 	unsigned int tb_events;
 	void *tb_event_route;
@@ -1698,11 +1702,16 @@ static void resume_cases(void)
 static void lifetime_cases(void)
 {
 	held_replug();
+	dcp->hdmi_reclaim_wq.queued = 1;
 	dcp_disable_typec_work(dcp, true);
+	/* The HDMI reclaim stops with the Type-C work: nothing queued, nothing queues it. */
+	assert(dcp->hdmi_reclaim_wq.disabled == 1 && !dcp->hdmi_reclaim_wq.queued);
+	assert(!schedule_work(&dcp->hdmi_reclaim_wq));
 	answer();
 	dcp_typec_attach_repeated(dcp);
 	assert(!dcp->t8132_port_work.queued && dcp->t8132_release_late);
 	dcp_enable_typec_work(dcp);
+	assert(!dcp->hdmi_reclaim_wq.disabled);
 	run_port_work();
 	assert(!dcp->t8132_release_late && !dcp->dptxport[0].release_owed);
 	puts("ok lifetime: nothing queues the port work after unbind; the next bind takes the answer");
