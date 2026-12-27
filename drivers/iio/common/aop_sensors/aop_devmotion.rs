@@ -71,6 +71,11 @@ const FASTPATH_HEADER_LEN: usize = 64;
 const FASTPATH_PAGE_SIZE: usize = 4096;
 const MAX_REPORT_LEN: usize = 108;
 const Q_FRAC_BITS: i32 = 30;
+/// The value of one Q30 step, 2^-30, in units of 10^-15. The IIO core prints
+/// `IIO_VAL_FRACTIONAL_LOG2` with nine decimals, which turns 2^-30 into zero.
+const SCALE_FEMTO: i32 =
+    ((1_000_000_000_000_000i64 + (1 << (Q_FRAC_BITS - 1))) >> Q_FRAC_BITS) as i32;
+
 /// IEEE-754 single 1.0.
 const IDENTITY_W: u32 = 0x3f80_0000;
 
@@ -730,6 +735,12 @@ impl PinnedDrop for State {
 
 static SCAN_MASKS: [usize; 2] = [1, 0];
 
+/// Returns the scale as the low and high halves of a 64-bit value, and its IIO
+/// value type.
+fn scale() -> ([i32; 2], i32) {
+    ([SCALE_FEMTO, 0], bindings::IIO_VAL_DECIMAL64_FEMTO as i32)
+}
+
 /// # Safety
 ///
 /// The IIO core supplies the registered device, channel, and output arrays.
@@ -755,13 +766,14 @@ unsafe extern "C" fn read_raw_multi(
         if max_len < 2 {
             return EINVAL.to_errno();
         }
-        // SAFETY: The caller provided at least two elements.
+        let (scale, kind) = scale();
+        // SAFETY: The caller provided at least two elements. They may be
+        // uninitialized, so they are only written, never borrowed.
         unsafe {
-            *vals = 1;
-            *vals.add(1) = Q_FRAC_BITS;
+            vals.cast::<[i32; 2]>().write(scale);
             *val_len = 2;
         }
-        return bindings::IIO_VAL_FRACTIONAL_LOG2 as i32;
+        return kind;
     }
     if mask != bindings::BINDINGS_IIO_CHAN_INFO_RAW as isize || max_len < 4 {
         return EINVAL.to_errno();
@@ -1238,6 +1250,7 @@ module! {
 mod tests {
     use super::*;
     use core::mem::MaybeUninit;
+    use kernel::page::Page;
 
     /// The bytes the IIO core takes for a scan of `channels`, all enabled:
     /// each element at a multiple of its size, a repeated one counted to the
@@ -1275,5 +1288,24 @@ mod tests {
             let byte = unsafe { slot.as_ptr().cast::<u8>().add(at).read_volatile() };
             assert_eq!(byte, 0);
         }
+    }
+
+    /// Formats the scale as the IIO core does for `in_rot_quaternion_scale`.
+    #[test]
+    fn scale_is_not_printed_as_zero() -> Result {
+        let (mut vals, kind) = scale();
+        let page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
+        let want = b"0.000000000931323\n";
+        let mut got = [0u8; 18];
+        // SAFETY: The buffer is a whole page nobody else uses, as sysfs hands
+        // out, and `vals` holds the two values this type takes.
+        let len = page.with_page_mapped(|buf| unsafe {
+            let len = bindings::iio_format_value(buf.cast(), kind as u32, 2, vals.as_mut_ptr());
+            ptr::copy_nonoverlapping(buf, got.as_mut_ptr(), got.len());
+            len
+        });
+        assert_eq!(len, want.len() as isize);
+        assert_eq!(&got, want);
+        Ok(())
     }
 }

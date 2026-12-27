@@ -79,7 +79,8 @@ Device-motion fusion
 Enable ``CONFIG_IIO_AOP_SENSOR_DEVMOTION``. The device is named
 ``aop-sensors-devmotion6`` and exposes one ``IIO_ROT`` channel modified as a
 quaternion. Direct reads return four signed values in W, X, Y, Z order; their
-fixed scale is ``1 / 2^30``. The buffered channel uses the same four-value
+fixed scale is ``1 / 2^30``, which ``in_rot_quaternion_scale`` shows as
+0.000000000931323. The buffered channel uses the same four-value
 Q30 representation followed by an optional host timestamp. At rest the
 quaternion norm should be close to one, and tilting the laptop should move at
 least two components smoothly while the norm remains close to one.
