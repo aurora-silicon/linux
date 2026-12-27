@@ -8,6 +8,8 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include "t600x-j375-aurora.dtsi"
+
 #ifdef APPLE_T602X_NON_ULTRA
 / {
 	aliases {
@@ -160,8 +162,8 @@
 
 &typec1 {
 	/*
-	 * t600x-j375.dtsi guards this on APPLE_T600X_NON_ULTRA, which only
-	 * t6001.dtsi defines, so the legacy phandle survives on t602x.  The
+	 * t600x-j375-aurora.dtsi guards this on APPLE_T600X_NON_ULTRA, which only
+	 * t6001-aurora.dtsi defines, so the legacy phandle survives on t602x.  The
 	 * typec-routes provider owns hotplug notification here.
 	 */
 	/delete-property/ displayport;

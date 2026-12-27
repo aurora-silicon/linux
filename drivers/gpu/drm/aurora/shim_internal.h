@@ -321,6 +321,7 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
 				 bool demand_effort);
 void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 				  u64 seen_waits);
+void aurora_shim_clpc_note_submissions(struct aurora_clpc_ctx *ctx, u32 count);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
 u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx);

@@ -100,7 +100,7 @@ MUTATIONS = {
                              'mod_delayed_work('),
     # The quiesce removes the hierarchy without letting its hotplug threads finish.
     'no-hotplug-settle': ('apple_pcie_tunnel_quiesce',
-                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, true);', '(void)bridge;'),
+                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, true, false);', '(void)bridge;'),
     # A deauthorization leaves the hierarchy to the worker, after the paths are gone.
     'no-disapprove-begin': ('apple_nhi_pci_tunnel_disapprove_begin',
                             'if (tb_switch_depth(sw) != 1)\n\t\treturn false;',
@@ -144,9 +144,12 @@ MUTATIONS = {
                             'if (sw->is_unplugged) {'),
     # The deep-sleep and host removals no longer let hotplug threads finish.
     'orderly-no-settle': ('apple_pcie_tunnel_remove_orderly',
-                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, false);', '(void)bridge;'),
+                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, false, false);', '(void)bridge;'),
+    'orderly-trylock-no-settle': ('apple_pcie_tunnel_remove_orderly',
+                                  'ret = apple_pcie_tunnel_settle_hotplug(bridge->bus, false, true);',
+                                  'ret = 0;'),
     'remove-no-settle': ('apple_pcie_remove',
-                         'apple_pcie_tunnel_settle_hotplug(bridge->bus, true);', '(void)bridge;'),
+                         'apple_pcie_tunnel_settle_hotplug(bridge->bus, true, false);', '(void)bridge;'),
     # A teardown leaves the hierarchy in place.
     'teardown-keeps-hierarchy': ('apple_nhi_pci_tunnel_deactivate',
                                  'WRITE_ONCE(acio->pcie_quiesce_pending, true);', ''),
@@ -557,6 +560,13 @@ static void *krealloc_array(void *p, size_t n, size_t size, int gfp)
 
 static void kfree(void *p) { free(p); }
 static void pci_lock_rescan_remove(void) { mutex_lock(&rescan_lock); }
+static bool pci_trylock_rescan_remove(void)
+{
+	if (rescan_lock.m.held)
+		return false;
+	mutex_lock(&rescan_lock);
+	return true;
+}
 static void pci_unlock_rescan_remove(void) { mutex_unlock(&rescan_lock); }
 
 static void remove_subtree(struct pci_dev *pdev, bool by_ist)
@@ -601,6 +611,14 @@ static void synchronize_irq(unsigned int irq)
 	for (int i = 0; i < ndevs; i++)
 		if (devs[i]->irq == (int)irq && devs[i]->ist_running)
 			run_ist(devs[i]);
+}
+
+static bool synchronize_hardirq(unsigned int irq)
+{
+	for (int i = 0; i < ndevs; i++)
+		if (devs[i]->irq == (int)irq && devs[i]->ist_running)
+			return false;
+	return true;
 }
 
 static void apple_pcie_port_disable_irq(struct apple_pcie_port *port) { }
@@ -1364,9 +1382,27 @@ static void case_orderly_settles_hotplug(void)
 {
 	setup();
 	build_hierarchy();
+#ifdef HAS_ORDERLY_TRYLOCK
+	CHECK(!apple_pcie_tunnel_remove_orderly(&host_dev, false, false));
+#else
 	CHECK(!apple_pcie_tunnel_remove_orderly(&host_dev, false));
+#endif
 	CHECK(ist_removals == 1 && removals == 5 && bridge.priv.bus_stopped);
 	CHECK(!ds2.disconnected);	/* an orderly removal leaves them connected */
+
+#ifdef HAS_ORDERLY_TRYLOCK
+	/* Trylock mode refuses with -EAGAIN if a pciehp IRQ thread is active or rescan lock held. */
+	setup();
+	build_hierarchy();
+	CHECK(apple_pcie_tunnel_remove_orderly(&host_dev, false, true) == -EAGAIN);
+	CHECK(ist_removals == 0 && removals == 0 && !bridge.priv.bus_stopped);
+	CHECK(!rescan_lock.m.held);
+
+	pci_lock_rescan_remove();
+	CHECK(apple_pcie_tunnel_remove_orderly(&host_dev, false, true) == -EAGAIN);
+	pci_unlock_rescan_remove();
+	CHECK(ist_removals == 0 && removals == 0 && !bridge.priv.bus_stopped);
+#endif
 }
 
 static void case_remove_settles_hotplug(void)
@@ -1489,8 +1525,10 @@ def build(ref, mutation):
         'apple_nhi_pci_tunnel_disapprove_begin'])
     begin = ('#define BEGIN_CALL(nhi, sw) (apple_nhi_pci_tunnel_disapprove_begin(nhi, sw), true)\n'
              if begin_void else '#define BEGIN_CALL(nhi, sw) apple_nhi_pci_tunnel_disapprove_begin(nhi, sw)\n')
+    orderly_trylock = ('#define HAS_ORDERLY_TRYLOCK 1\n'
+                       if 'bool trylock' in funcs['apple_pcie_tunnel_remove_orderly'] else '')
     return (PREFIX + defines + '\n' + acio + PCI_PREFIX + pcie + SWITCH_PREFIX + switch + '\n'
-            + begin + MAIN)
+            + begin + orderly_trylock + MAIN)
 
 
 def main():

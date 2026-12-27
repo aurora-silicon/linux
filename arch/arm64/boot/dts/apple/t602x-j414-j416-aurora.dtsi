@@ -8,6 +8,8 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include "t600x-j314-j316-aurora.dtsi"
+
 / {
 	aliases {
 		dcp = &dcp;
@@ -51,6 +53,8 @@
 &framebuffer0 {
 	panel = <&panel>;
 	post-init-providers = <&panel>;
+	/* As in t602x-j414-j416.dtsi: t600x-j314-j316-aurora.dtsi replaces it. */
+	power-domains = <&ps_disp0_cpu0>, <&ps_dptx_phy_ps>;
 };
 
 &dcp {
@@ -231,6 +235,23 @@
 			};
 		};
 	};
+};
+
+/* As on J314 and J316: each port controller to S3 before the sleep, to S0 after it. */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&hpm2 {
+	apple,sleep-ssps;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
 };
 
 &typec0 {
@@ -527,7 +548,8 @@
 
 /*
  * The SMC PMU's event names (J414s/J416s/J414c/J416c ADTs, smc-pmu event_name-bitN): the SD
- * reader and the charger are not where the M1 Pro/Max's t600x-j314-j316.dtsi has them.
+ * reader and the charger are not where the M1 Pro/Max's t600x-j314-j316-aurora.dtsi has
+ * them.
  */
 &smc {
 	apple,wake-reasons = <0 8 9 10 11 12 17 40 41 42 43 44 45 48>;
