@@ -10828,6 +10828,7 @@ err:
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 /*
  * T8132 (Mac mini, J773g) external processor on firmware 27.2, admitted by
  * dcp_check_firmware_version(): what the T6041 dcpext gets on that firmware
@@ -10888,6 +10889,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.afk_name_fallback = true,
 	.v27_idle_cache = true,
 };
+#endif
 
 /*
  * Which primaries see XRGB's X byte blended as alpha (dcp->xrgb_alpha_only,
@@ -10915,7 +10917,18 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 		(fw27 && dcp->hw.fw27_xrgb_x_alpha);
 }
 
-static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
+static void dcp_apply_v27_profile(struct apple_dcp *dcp)
+{
+	const struct apple_dcp_hw_data *profile = dcp->hw.v27_profile;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !profile)
+		return;
+
+	dcp->hw = *profile;
+	/* A retained external pipe need not have the generic dcpext compatible. */
+	if (profile->external_processor)
+		dcp->dcpext = true;
+}
 
 /*
  * Processors switching from either 14.7 session or desktop 26 to native
@@ -11177,26 +11190,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	ret = dcp_configure_v27_external(dcp);
 	if (ret)
 		return ret;
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t8140-dcpext")) {
-		dcp->hw = apple_dcp_hw_t8140_dcpext_v27;
-		dcp->dcpext = true;
-	}
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t8132-dcpext")) {
-		dcp->hw = apple_dcp_hw_t8132_dcpext_v27;
-		/*
-		 * An external processor, though its node has no apple,dcpext: on
-		 * the M4 firmware it is adopted outside the DRM device, see
-		 * dcp_platform_probe_t8132_ext(). On firmware 27 it is an
-		 * ordinary external pipe, with its DPTX services where its
-		 * firmware advertises them (dcp_v27_dptx_layout()).
-		 */
-		dcp->dcpext = true;
-	}
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
-		dcp->hw = apple_dcp_hw_t8132_v27;
+	dcp_apply_v27_profile(dcp);
 	dcp_set_xrgb_alpha(dcp, fw_compat);
 	/* Without a static layout the stop needs a device tree power layout. */
 	if (dcp->hw.s2r && !dcp->hw.s2r_layout &&
@@ -18888,8 +18882,11 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140 = {
 	.surface_element_geometry = true,
 };
 
+static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
+
 /* Separate from the established internal-panel H17P profile. */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external = {
+	.v27_profile = &apple_dcp_hw_t8140_dcpext_v27,
 	.external_processor = true,
 	.num_dptx_ports = 1,
 	.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL,
@@ -19098,6 +19095,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6000_dcpext = {
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132 = {
+	.v27_profile = &apple_dcp_hw_t8132_v27,
 	.v27_handoff = apple_t8132_dcp_v27_2,
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_M4,
@@ -19105,6 +19103,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132 = {
 
 /* An external DCP: two DPTX port services, dcpdptx-port-epic units 0 and 1. */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
+	.v27_profile = &apple_dcp_hw_t8132_dcpext_v27,
 	.v27_handoff = apple_t8132_dcpext_v27_2,
 	.external_processor = true,
 	.adopt_live_session = true,

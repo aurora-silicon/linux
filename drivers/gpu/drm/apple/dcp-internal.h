@@ -504,6 +504,8 @@ struct apple_dcp_hw_data {
 	/* Method numbering and optional resource checks for the reported ABI. */
 	enum dcp_v27_variant v27_variant;
 	bool (*v27_handoff)(const struct device_node *np);
+	/* Replacement pipe description when firmware 27 changes the interface. */
+	const struct apple_dcp_hw_data *v27_profile;
 	/* Firmware-visible clock aperture, independent of the AP PMGR window. */
 	const struct resource *firmware_clock;
 	u32 firmware_display_windows;
