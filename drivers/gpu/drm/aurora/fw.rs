@@ -750,6 +750,14 @@ impl IdleFlTable {
         self.slots = [IdleFlSlot::Inactive; SKSM_RENDER_GRAPH_SLOTS];
     }
 
+    pub(crate) fn clear_non_posting(&mut self) {
+        for slot in &mut self.slots {
+            if !matches!(*slot, IdleFlSlot::Posting) {
+                *slot = IdleFlSlot::Inactive;
+            }
+        }
+    }
+
     pub(crate) fn has_pending(&self) -> bool {
         self.slots.iter().any(|s| matches!(s, IdleFlSlot::Queued(_) | IdleFlSlot::Posting))
     }
@@ -6110,7 +6118,8 @@ pub(crate) struct Firmware {
     m5_thermal: Mutex<KBox<M5ThermalState>>,
     render_release_pending: AtomicBool,
     sksm_pb_token: AtomicU64,
-    sksm_pblock_cpu: KBox<[AtomicU64; MAX_QIDS as usize]>,
+    #[pin]
+    sksm_pblock_cpu: Mutex<KBox<[usize; MAX_QIDS as usize]>>,
     sksm_queue_va: KBox<[AtomicU64; MAX_QIDS as usize]>,
 
     #[pin]
@@ -6599,7 +6608,7 @@ impl Firmware {
         let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
         let backlog_pool = Arc::new(shim::BacklogPool::new()?, GFP_KERNEL)?;
         let sksm_pblock_cpu_init =
-            KBox::init(pin_init::init_array_from_fn(|_| AtomicU64::new(0)), GFP_KERNEL)?;
+            KBox::init(pin_init::init_array_from_fn(|_| 0usize), GFP_KERNEL)?;
         let sksm_queue_va_init =
             KBox::init(pin_init::init_array_from_fn(|_| AtomicU64::new(0)), GFP_KERNEL)?;
         let qid_ts_init =
@@ -6858,7 +6867,7 @@ impl Firmware {
                 m5_thermal_last_activity_ns: AtomicU64::new(0),
                 m5_thermal <- new_mutex!(m5_thermal_init),
                 render_release_pending: AtomicBool::new(false), sksm_pb_token: AtomicU64::new(1),
-                sksm_pblock_cpu: sksm_pblock_cpu_init,
+                sksm_pblock_cpu <- new_mutex!(sksm_pblock_cpu_init),
                 sksm_queue_va: sksm_queue_va_init,
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
@@ -12170,21 +12179,27 @@ impl Firmware {
         self.idle_fl.lock().clear_all();
     }
 
+    pub(crate) fn clear_non_posting_idle_fl_slots(&self) {
+        self.idle_fl.lock().clear_non_posting();
+    }
+
     fn sksm_render_queues_consumed(
         &self, ta_qid: u32, fs_qid: u32, ta_prod: u32, fs_prod: u32,
     ) -> bool {
         if ta_qid >= MAX_QIDS || fs_qid >= MAX_QIDS {
             return false;
         }
-        let ta_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[ta_qid as usize]);
-        let fs_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[fs_qid as usize]);
+        let pblocks = self.sksm_pblock_cpu.lock();
+        let ta_pb = pblocks[ta_qid as usize] as *mut u8;
+        let fs_pb = pblocks[fs_qid as usize] as *mut u8;
         if ta_pb.is_null() || fs_pb.is_null() {
             return false;
         }
         shim::dsb_ld();
         // SAFETY: `sksm_pblock_cpu[qid]` points to the live 0x80-byte WC
         // `PointerBlock` owned by the render graph, kept alive across
-        // `Posting` because `clear_idle_fl_slot` waits for `idle_fl_post`.
+        // `Posting` by `idle_fl_post` and serialized against
+        // `unregister_sksm_queue()` by `sksm_pblock_cpu`.
         unsafe {
             let d_ta = u32::from_le(core::ptr::read_volatile(ta_pb.cast::<u32>()));
             let r_ta = u32::from_le(core::ptr::read_volatile(ta_pb.add(0x30).cast::<u32>()));
@@ -12724,13 +12739,13 @@ impl Firmware {
     pub(crate) fn register_sksm_queue(&self, qid: u32, queue_va: u64, pblock_cpu: usize) {
         if qid < MAX_QIDS {
             self.sksm_queue_va[qid as usize].store(queue_va, Ordering::Release);
-            self.sksm_pblock_cpu[qid as usize].store(pblock_cpu as u64, Ordering::Release);
+            self.sksm_pblock_cpu.lock()[qid as usize] = pblock_cpu;
         }
     }
 
     pub(crate) fn unregister_sksm_queue(&self, qid: u32) {
         if qid < MAX_QIDS {
-            self.sksm_pblock_cpu[qid as usize].store(0, Ordering::Release);
+            self.sksm_pblock_cpu.lock()[qid as usize] = 0;
             self.sksm_queue_va[qid as usize].store(0, Ordering::Release);
         }
     }
@@ -12900,12 +12915,15 @@ impl Firmware {
 
     fn publish_sksm_recovery_targets(&self) -> u32 {
         if self.spec.is_sksm_v26b123() { return 0; }
+        let pblocks = self.sksm_pblock_cpu.lock();
         let mut updated = 0u32;
-        for slot in self.sksm_pblock_cpu.iter() {
-            let ptr = load_ptr::<u8>(slot);
+        for &addr in pblocks.iter() {
+            let ptr = addr as *mut u8;
             if ptr.is_null() { continue; }
             shim::flush_inval_range(ptr, 0x80);
-            // SAFETY: `ptr` points to a retained 0x80-byte coherent SKSM `PointerBlock`.
+            // SAFETY: `ptr` points to a retained 0x80-byte coherent SKSM `PointerBlock`;
+            // holding `sksm_pblock_cpu` prevents `unregister_sksm_queue()` and
+            // `register_sksm_queue()` from releasing the owning `FwObj` while we access it.
             unsafe {
                 let prod = core::ptr::read_volatile(ptr.add(0x40).cast::<u32>());
                 core::ptr::write_volatile(ptr.add(0x50).cast::<u32>(), prod);
@@ -14946,7 +14964,7 @@ impl Firmware {
 
     pub(crate) fn fail_stop_with(&self, err: Error, why: &str) {
         if !self.healthy.swap(false, Ordering::AcqRel) { return; }
-        self.clear_idle_fl_slots();
+        self.clear_non_posting_idle_fl_slots();
         self.unpause_sleep();
         let dev = self.dev();
         if let Some(dev) = dev {
@@ -16109,7 +16127,7 @@ impl Firmware {
             }
         }
         self.clear_idle_fl_slots();
-        for slot in self.sksm_pblock_cpu.iter() { slot.store(0, Ordering::Release); }
+        self.sksm_pblock_cpu.lock().fill(0);
         self.sksm_comp_graphs.lock().clear();
         {
             let mut rg = self.sksm_render_graphs.lock();
