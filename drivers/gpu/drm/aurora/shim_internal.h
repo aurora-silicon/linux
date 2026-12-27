@@ -223,7 +223,7 @@ void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
 struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
 void *aurora_shim_timeline_alloc(u64 *completed_ptr);
 void aurora_shim_timeline_detach(void *timeline);
-void *aurora_shim_timeline_node_alloc(void);
+void *aurora_shim_timeline_node_alloc_opt(bool inner_chain);
 void aurora_shim_timeline_node_free(void *node);
 void aurora_shim_timeline_arm_syncobj(void *timeline, void *node,
 				      struct drm_syncobj *syncobj,

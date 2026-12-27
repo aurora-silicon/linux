@@ -199,7 +199,7 @@ extern "C" {
     ) -> *mut bindings::dma_fence;
     fn aurora_shim_timeline_alloc(completed_ptr: *mut u64) -> *mut c_void;
     fn aurora_shim_timeline_detach(timeline: *mut c_void);
-    fn aurora_shim_timeline_node_alloc() -> *mut c_void;
+    fn aurora_shim_timeline_node_alloc_opt(inner_chain: bool) -> *mut c_void;
     fn aurora_shim_timeline_node_free(node: *mut c_void);
     fn aurora_shim_timeline_arm_syncobj(
         timeline: *mut c_void, node: *mut c_void, syncobj: *mut bindings::drm_syncobj,
@@ -1214,9 +1214,15 @@ pub(crate) struct TimelineNode(core::ptr::NonNull<c_void>);
 unsafe impl Send for TimelineNode {}
 
 impl TimelineNode {
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Option<Self> {
+        Self::new_opt(true)
+    }
+
+    pub(crate) fn new_opt(inner_chain: bool) -> Option<Self> {
         // SAFETY: no preconditions; returns an owned allocation or null.
-        core::ptr::NonNull::new(unsafe { aurora_shim_timeline_node_alloc() }).map(Self)
+        core::ptr::NonNull::new(unsafe { aurora_shim_timeline_node_alloc_opt(inner_chain) })
+            .map(Self)
     }
 }
 

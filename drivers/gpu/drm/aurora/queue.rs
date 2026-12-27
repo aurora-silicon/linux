@@ -9986,7 +9986,8 @@ impl Queue {
         }
         if !resumed {
             *outputs = Self::prepare_outputs(
-                file, out_syncs, self.spec.is_m5_family(), &self.progress_timeline,
+                file, out_syncs, Self::needs_timeline_inner_chain(self.spec),
+                &self.progress_timeline,
             )?;
             *out = OutFenceLease::take(self);
         }
@@ -10046,6 +10047,10 @@ impl Queue {
             file.set_syncobj_wait_hint(util_min, duration_ms);
         }
         Ok(())
+    }
+    #[inline]
+    fn needs_timeline_inner_chain(spec: &'static ChipSpec) -> bool {
+        spec.is_m5_family()
     }
     fn prepare_outputs(
         file: &kernel::drm::File<AuroraFile>, out_syncs: &[uapi::drm_aurora_sync],
@@ -10116,7 +10121,7 @@ impl Queue {
             Some(shim::OutFence::new().ok_or(ENOMEM)?)
         } else { None };
         let tl_node = if anchor_idx.is_some() {
-            Some(shim::TimelineNode::new().ok_or(ENOMEM)?)
+            Some(shim::TimelineNode::new_opt(track_waiters).ok_or(ENOMEM)?)
         } else { None };
         Ok(KickOutputs {
             stack: stack_out, len: stack_out_len, heap: heap_out,
@@ -17986,6 +17991,72 @@ mod kick_output_tests {
         assert!(Queue::tier3_render_waits_prior_compute(&rend));
         rend.render.ta_prior_compute = 1;
         assert!(Queue::tier3_render_waits_prior_compute(&rend));
+    }
+    #[test]
+    fn test_timeline_node_opt_with_attach() {
+        let hal200_spec = crate::chip::lookup_by_id(0x6041).unwrap();
+        let m5_spec = crate::chip::lookup_by_id(0x6050).unwrap();
+        assert!(!Queue::needs_timeline_inner_chain(hal200_spec));
+        assert!(Queue::needs_timeline_inner_chain(m5_spec));
+
+        let timeline = SyncObj::new_kunit().unwrap();
+        let mut completed_no_chain = 0u64;
+        // SAFETY: `&raw mut completed_no_chain` outlives `ptl_no_chain` until `detach()`.
+        let ptl_no_chain =
+            unsafe { shim::ProgressTimeline::new(&raw mut completed_no_chain) }.unwrap();
+        let mut outputs_hal200 = KickOutputs::default();
+        outputs_hal200.stack[0] = Some((
+            timeline.clone(),
+            uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_CUMULATIVE,
+            1,
+            Some(FenceChain::new().unwrap()),
+        ));
+        outputs_hal200.len = 1;
+        outputs_hal200.anchor = Some(OutputAnchor {
+            index: 0,
+            scope: None,
+            anchor_out: None,
+            tl_node: Some(
+                shim::TimelineNode::new_opt(Queue::needs_timeline_inner_chain(hal200_spec))
+                    .unwrap(),
+            ),
+        });
+        assert!(outputs_hal200
+            .attach(shim::fence_stub(), Some(&ptl_no_chain), false, false, None)
+            .is_ok());
+        let head1 = timeline.fence_get().unwrap();
+        assert!(ptl_no_chain.scope_prev(&head1).is_none());
+        ptl_no_chain.detach();
+        assert_eq!(completed_no_chain, 1);
+
+        // M5 n == 0 kick: `prepare_outputs` allocates `TimelineNode::new_opt(true)` while
+        // `kick_outputs` passes `track_waiters = false` because no real hardware leaves exist.
+        let mut completed_m5_empty = 0u64;
+        // SAFETY: `&raw mut completed_m5_empty` outlives `ptl_m5` until `detach()`.
+        let ptl_m5 = unsafe { shim::ProgressTimeline::new(&raw mut completed_m5_empty) }.unwrap();
+        let mut outputs_m5 = KickOutputs::default();
+        outputs_m5.stack[0] = Some((
+            timeline.clone(),
+            uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_CUMULATIVE,
+            2,
+            Some(FenceChain::new().unwrap()),
+        ));
+        outputs_m5.len = 1;
+        outputs_m5.anchor = Some(OutputAnchor {
+            index: 0,
+            scope: None,
+            anchor_out: Some(shim::OutFence::new().unwrap()),
+            tl_node: Some(
+                shim::TimelineNode::new_opt(Queue::needs_timeline_inner_chain(m5_spec)).unwrap(),
+            ),
+        });
+        assert!(outputs_m5
+            .attach(shim::fence_stub(), Some(&ptl_m5), false, false, None)
+            .is_ok());
+        let head2 = timeline.fence_get().unwrap();
+        assert!(ptl_m5.scope_prev(&head2).is_some());
+        ptl_m5.detach();
+        assert_eq!(completed_m5_empty, 2);
     }
 }
 

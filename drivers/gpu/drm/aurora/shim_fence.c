@@ -548,16 +548,21 @@ void aurora_shim_timeline_detach(void *p)
 	kref_put(&tl->ref, aurora_timeline_release);
 }
 
-void *aurora_shim_timeline_node_alloc(void)
+/* Only `aurora_shim_timeline_scope_prev()` callers need `inner_chain_node`; passing `false`
+ * leaves `tl->inner_chain` NULL so `scope_prev()` safely returns NULL and callers fall back.
+ */
+void *aurora_shim_timeline_node_alloc_opt(bool inner_chain)
 {
 	struct aurora_timeline_node *node = kzalloc(sizeof(*node), GFP_KERNEL);
 
 	if (!node)
 		return NULL;
-	node->inner_chain_node = dma_fence_chain_alloc();
-	if (!node->inner_chain_node) {
-		kfree(node);
-		return NULL;
+	if (inner_chain) {
+		node->inner_chain_node = dma_fence_chain_alloc();
+		if (!node->inner_chain_node) {
+			kfree(node);
+			return NULL;
+		}
 	}
 	return node;
 }
@@ -1100,8 +1105,88 @@ static void aurora_backlog_arm_signalled_test(struct kunit *test)
 	dma_fence_put(first);
 }
 
+static void aurora_timeline_node_opt_test(struct kunit *test)
+{
+	struct aurora_timeline_node *no_chain_node, *no_chain_node2;
+	struct aurora_timeline_node *chain_node;
+	struct dma_fence_chain *chain1, *chain1b, *chain2;
+	struct dma_fence *f1, *f1b, *f2, *scoped;
+	u64 completed_no_chain = 0;
+	u64 completed_chain = 0;
+	struct aurora_timeline *tl1, *tl2;
+
+	no_chain_node = aurora_shim_timeline_node_alloc_opt(false);
+	KUNIT_ASSERT_NOT_NULL(test, no_chain_node);
+	KUNIT_EXPECT_NULL(test, no_chain_node->inner_chain_node);
+
+	no_chain_node2 = aurora_shim_timeline_node_alloc_opt(false);
+	KUNIT_ASSERT_NOT_NULL(test, no_chain_node2);
+	KUNIT_EXPECT_NULL(test, no_chain_node2->inner_chain_node);
+
+	chain_node = aurora_shim_timeline_node_alloc_opt(true);
+	KUNIT_ASSERT_NOT_NULL(test, chain_node);
+	KUNIT_EXPECT_NOT_NULL(test, chain_node->inner_chain_node);
+
+	tl1 = aurora_shim_timeline_alloc(&completed_no_chain);
+	KUNIT_ASSERT_NOT_NULL(test, tl1);
+	tl2 = aurora_shim_timeline_alloc(&completed_chain);
+	KUNIT_ASSERT_NOT_NULL(test, tl2);
+
+	f1 = aurora_backlog_test_fence(test, 10);
+	f1b = aurora_backlog_test_fence(test, 11);
+	f2 = aurora_backlog_test_fence(test, 20);
+	chain1 = dma_fence_chain_alloc();
+	chain1b = dma_fence_chain_alloc();
+	chain2 = dma_fence_chain_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, chain1);
+	KUNIT_ASSERT_NOT_NULL(test, chain1b);
+	KUNIT_ASSERT_NOT_NULL(test, chain2);
+	dma_fence_chain_init(chain1, NULL, dma_fence_get(f1), 1);
+	dma_fence_chain_init(chain1b, dma_fence_get(&chain1->base),
+			     dma_fence_get(f1b), 2);
+	dma_fence_chain_init(chain2, NULL, dma_fence_get(f2), 1);
+
+	aurora_timeline_arm_inner(tl1, no_chain_node, f1, NULL,
+				  &chain1->base, 1);
+	KUNIT_EXPECT_NULL(test, tl1->inner_chain);
+	KUNIT_EXPECT_NULL(test,
+			  aurora_shim_timeline_scope_prev(tl1, &chain1->base));
+
+	/* Steady-state point where prev == last_chain still skips inner_chain. */
+	aurora_timeline_arm_inner(tl1, no_chain_node2, f1b,
+				  dma_fence_get(&chain1->base),
+				  &chain1b->base, 2);
+	KUNIT_EXPECT_NULL(test, tl1->inner_chain);
+	KUNIT_EXPECT_NULL(test,
+			  aurora_shim_timeline_scope_prev(tl1, &chain1b->base));
+
+	aurora_timeline_arm_inner(tl2, chain_node, f2, NULL,
+				  &chain2->base, 1);
+	KUNIT_EXPECT_NOT_NULL(test, tl2->inner_chain);
+	scoped = aurora_shim_timeline_scope_prev(tl2, &chain2->base);
+	KUNIT_EXPECT_NOT_NULL(test, scoped);
+	dma_fence_put(scoped);
+
+	dma_fence_signal(f1b);
+	/* Point 2 cannot advance completed until point 1 also signals. */
+	KUNIT_EXPECT_EQ(test, smp_load_acquire(&completed_no_chain), 0ULL);
+	dma_fence_signal(f1);
+	dma_fence_signal(f2);
+	/* Pairs with smp_store_release() in aurora_timeline_mark_done(). */
+	KUNIT_EXPECT_EQ(test, smp_load_acquire(&completed_no_chain), 2ULL);
+	/* Pairs with smp_store_release() in aurora_timeline_mark_done(). */
+	KUNIT_EXPECT_EQ(test, smp_load_acquire(&completed_chain), 1ULL);
+
+	dma_fence_put(f2);
+	dma_fence_put(f1b);
+	dma_fence_put(f1);
+	aurora_shim_timeline_detach(tl2);
+	aurora_shim_timeline_detach(tl1);
+}
+
 static struct kunit_case aurora_backlog_cases[] = {
 	KUNIT_CASE(aurora_backlog_arm_signalled_test),
+	KUNIT_CASE(aurora_timeline_node_opt_test),
 	{}
 };
 
