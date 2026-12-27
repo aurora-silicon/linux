@@ -980,12 +980,15 @@ static int dcp_iboot_check_audio_dma_ready(struct apple_dcp *dcp)
  * post-probe autosuspend window lets dart-disp0-isoc's later runtime suspend
  * read registers from a powered-off block (synchronous external abort).
  */
-static bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp)
+bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp)
 {
 	struct device_node *ep, *audio, *dma, *dart_np;
 	struct platform_device *pdev;
 	bool busy = false;
 
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_audio_dma_busy, dcp);
+#endif
 	if (!dcp || !dcp->dev || !dcp->dev->of_node)
 		return false;
 
@@ -1816,6 +1819,7 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 			ib->powered = false;
 	}
 	ib->mode_set = false;
+	ib->dp_release_pending = false;
 	if (disp->phy && disp->phy->deactivate)
 		disp->phy->deactivate(disp);
 	/*

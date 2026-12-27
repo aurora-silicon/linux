@@ -129,6 +129,8 @@ struct dcp_iboot {
 	unsigned long sink_deadline;
 	/* detect() closed the audio service of a sink that is gone */
 	bool audio_closed;
+	/* A USB-C link still owned by firmware until audio DMA suspends. */
+	bool dp_release_pending;
 	/* USB-C: connect the sink anew when it stopped answering */
 	bool relink_pending;
 	struct work_struct relink_work;
@@ -176,6 +178,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp);
 void dcp_iboot_remove(struct apple_dcp *dcp);
 int dcp_iboot_suspend(struct apple_dcp *dcp);
 int dcp_iboot_resume(struct apple_dcp *dcp);
+bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp);
 int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
 int dcp_iboot_poll_hpd(struct dcp_iboot *ib, bool again);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);

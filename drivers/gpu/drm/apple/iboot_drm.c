@@ -804,11 +804,10 @@ static void iboot_av_disconnect(struct apple_dcp *dcp)
 	av_service_disconnect(dcp);
 }
 
-static void iboot_schedule_hdmi_reprobe(struct dcp_iboot *ib,
-					unsigned long delay)
+static void iboot_schedule_reprobe(struct dcp_iboot *ib, unsigned long delay)
 {
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
-	KUNIT_STATIC_STUB_REDIRECT(iboot_schedule_hdmi_reprobe, ib, delay);
+	KUNIT_STATIC_STUB_REDIRECT(iboot_schedule_reprobe, ib, delay);
 #endif
 	if (READ_ONCE(ib->ready))
 		mod_delayed_work(system_freezable_wq, &ib->hpd_work, delay);
@@ -823,8 +822,7 @@ static void iboot_hdmi_mark_reprobe(struct dcp_iboot *ib)
 	if (ib->hdmi_reprobe_count < IBOOT_HDMI_REPROBE_MAX) {
 		ib->hdmi_reprobe_count++;
 		if (ib->hdmi_reprobe_count < IBOOT_HDMI_REPROBE_MAX)
-			iboot_schedule_hdmi_reprobe(ib,
-						    IBOOT_HDMI_REPROBE_DELAY);
+			iboot_schedule_reprobe(ib, IBOOT_HDMI_REPROBE_DELAY);
 	}
 }
 
@@ -845,6 +843,27 @@ static bool iboot_queue_relink(struct dcp_iboot *ib)
 	return true;
 }
 
+/*
+ * Sending HPD low to DPTX can power down the PHY before SET_POWER.
+ * The display audio DART must finish saving its registers first. Let
+ * detect close audio outside ib->lock and poll again, even on a replug.
+ */
+static bool iboot_defer_dp_release(struct dcp_iboot *ib)
+{
+	lockdep_assert_held(&ib->lock);
+	if (!ib->disp.usbc || ib->disp.on_hdmi)
+		return false;
+	if ((ib->audio_closed || !ib->dcp->audiosrv) && !dcp_iboot_audio_dma_busy(ib->dcp))
+		return false;
+
+	ib->dp_release_pending = true;
+	ib->mode_set = false;
+	ib->restore_hbr3 = false;
+	iboot_cancel_swap_locked(ib);
+	iboot_schedule_reprobe(ib, msecs_to_jiffies(DCP_IBOOT_HPD_POLL_MS));
+	return true;
+}
+
 static enum drm_connector_status
 iboot_connector_detect(struct drm_connector *connector, bool force)
 {
@@ -855,6 +874,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	bool flipped = false;
 	bool link_changed = false;
 	bool hdmi_recover = false;
+	bool releasing;
 	bool close_audio;
 	bool again = true;
 	int prev_hpd;
@@ -862,7 +882,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	int hpd;
 
 	mutex_lock(&ib->lock);
-	shared_hpd = t8152_hdmi_port_poll(disp);
+	releasing = ib->dp_release_pending;
+	shared_hpd = releasing ? -EAGAIN : t8152_hdmi_port_poll(disp);
 	if (disp->hpd_gpio) {
 		/* A second read could see a different level after arbitration. */
 		hpd = disp->on_hdmi ? shared_hpd :
@@ -942,10 +963,17 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			goto out;
 		}
 	}
-	if (hpd != disp->hpd || hdmi_recover) {
+	if (hpd != disp->hpd || hdmi_recover || releasing) {
+		bool release = !hpd || ib->powered || releasing || (disp->hdmi && prev_hpd);
+
 		ib->relink_pending = false;
-		ib->restore_hbr3 = false;
 		t8152_hbr3_reset(disp, !hpd);
+		if (release && iboot_defer_dp_release(ib)) {
+			status = connector_status_disconnected;
+			goto out;
+		}
+		ib->dp_release_pending = false;
+		ib->restore_hbr3 = false;
 		iboot_clear_dp_caps(disp);
 		if (ib->dp_hdr) {
 			dcp_hdr_metadata_forget(dcp);
@@ -969,7 +997,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		 * PHY on plug or after deep sleep disconnected the link.
 		 */
 		if (disp->usbc || disp->hdmi) {
-			if (!hpd || ib->powered || (disp->hdmi && prev_hpd)) {
+			if (release) {
 				int pwret = 0;
 
 				iboot_cancel_swap_locked(ib);
@@ -1162,7 +1190,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 out:
 	/* Once per sink: with a HDMI port, hpd_work looks four times a second. */
 	close_audio = status == connector_status_disconnected &&
-		      (link_changed || !ib->audio_closed);
+		      (!ib->audio_closed || (link_changed && !releasing));
 	ib->audio_closed = status == connector_status_disconnected;
 	mutex_unlock(&ib->lock);
 	if (link_changed)
@@ -1772,7 +1800,7 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	conn = drm_atomic_get_new_connector_state(state, &ib->connector);
 	hdr = ib->dp_hdr && conn && conn->hdr_output_metadata;
 	mutex_lock(&ib->lock);
-	if (hdr && !READ_ONCE(dcp->hdr.service))
+	if (ib->dp_release_pending || (hdr && !READ_ONCE(dcp->hdr.service)))
 		goto out;
 	if (!hdr && ib->dp_hdr && !ib->disp.on_hdmi && iboot_dsc_timing(&new->mode)) {
 		iboot_mode_error(ib);
@@ -2095,6 +2123,10 @@ static void iboot_relink_work(struct work_struct *work)
 		return;
 	}
 	ib->relink_pending = false;
+	if (iboot_defer_dp_release(ib)) {
+		mutex_unlock(&ib->lock);
+		return;
+	}
 	dev_info(ib->dcp->dev, "USB-C sink does not answer, connecting it again\n");
 	iboot_cancel_swap_locked(ib);
 	ret = iboot_relink_release_hw(ib);
@@ -4206,7 +4238,7 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 				   iboot_hdmi_stub_hdcp_changed);
 	kunit_activate_static_stub(test, iboot_av_disconnect,
 				   iboot_hdmi_stub_av_disconnect);
-	kunit_activate_static_stub(test, iboot_schedule_hdmi_reprobe,
+	kunit_activate_static_stub(test, iboot_schedule_reprobe,
 				   iboot_hdmi_stub_schedule_reprobe);
 	kunit_activate_static_stub(test, dcp_iboot_s2r_suspend_via_firmware,
 				   iboot_hdmi_stub_via_fw);
@@ -4227,6 +4259,85 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_return,
 				   iboot_hdmi_stub_rtkit_return);
 	return tctx;
+}
+
+static bool iboot_test_audio_busy(struct apple_dcp *dcp)
+{
+	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
+
+	return st->audio_idle_ret == -EBUSY;
+}
+
+/* Firmware may stop the PHY as soon as DPTX sees HPD low. */
+static void iboot_test_dp_audio_release(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *ctx = iboot_hdmi_test_setup(test, "iboot-dp-audio", &st);
+	struct dcp_iboot *ib = ctx->ib;
+
+	kunit_activate_static_stub(test, dcp_iboot_audio_dma_busy, iboot_test_audio_busy);
+	ib->disp.hdmi = false;
+	ib->disp.usbc = true;
+	ib->disp.hpd = 1;
+	ib->powered = true;
+	ib->mode_set = true;
+	st->audio_idle_ret = -EBUSY;
+	st->hpd_gpio_val = 0;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->av_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, st->phy_deactivates, 0U);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 0U);
+	KUNIT_EXPECT_TRUE(test, ib->powered);
+	KUNIT_EXPECT_FALSE(test, ib->mode_set);
+
+	/* A replug cannot cancel the old release or start a second link. */
+	st->hpd_gpio_val = 1;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, true),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->av_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, st->phy_activates, 0U);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 2U);
+	st->audio_idle_ret = 0;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_connects, 1U);
+	KUNIT_EXPECT_EQ(test, st->phy_activates, 1U);
+	KUNIT_EXPECT_EQ(test, st->get_modes_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ib->dp_release_pending);
+}
+
+/* Close the service before it can start DMA while the old link goes away. */
+static void iboot_test_dp_audio_unplug(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *ctx = iboot_hdmi_test_setup(test, "iboot-dp-unplug", &st);
+	struct dcp_iboot *ib = ctx->ib;
+
+	/* Non-NULL sentinel, iboot_av_disconnect() is stubbed. */
+	ib->dcp->audiosrv = (struct audiosrv_data *)st;
+	ib->disp.hdmi = false;
+	ib->disp.usbc = true;
+	ib->disp.hpd = 1;
+	ib->powered = true;
+	st->hpd_gpio_val = 0;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 1U);
+	KUNIT_EXPECT_EQ(test, st->av_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->av_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, st->phy_deactivates, 1U);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 1U);
+	KUNIT_EXPECT_FALSE(test, ib->dp_release_pending);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 1U);
 }
 
 static void iboot_test_hdmi_shared_sample(struct kunit *test)
@@ -4836,6 +4947,8 @@ static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_hdcp_atomic_check),
 	KUNIT_CASE(iboot_test_hdcp_commit_before_hw_done),
 #endif
+	KUNIT_CASE(iboot_test_dp_audio_release),
+	KUNIT_CASE(iboot_test_dp_audio_unplug),
 	KUNIT_CASE(iboot_test_hdmi_shared_sample),
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
 	KUNIT_CASE(iboot_test_hdmi_bounce),
