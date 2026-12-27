@@ -1181,14 +1181,6 @@ impl Firmware {
         &self.render_sibling_owners
     }
 
-    pub(crate) fn g17p_comp_pool_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
-        &self.g17p_comp_pool_owners
-    }
-
-    pub(crate) fn g17p_render_pool_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
-        &self.g17p_render_pool_owners
-    }
-
     pub(crate) fn sksm_park_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
         &self.sksm_park_owners
     }
@@ -1249,12 +1241,13 @@ impl Firmware {
         }
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn spec_is_g17p(spec: &ChipSpec) -> bool {
         !spec.is_classic_or_tier3() && !spec.is_m5_family()
     }
 
-    pub(crate) fn is_g17p(&self) -> bool {
-        Self::spec_is_g17p(self.spec)
+    pub(crate) fn is_sksm(&self) -> bool {
+        !self.spec.is_classic_or_tier3()
     }
 
     pub(crate) fn render_pair_demand(&self, siblings: usize) -> usize {
@@ -1269,41 +1262,64 @@ impl Firmware {
 
     pub(crate) fn free_target_va(&self, gva: u64) { self.sksm_target_arena.lock().free(gva); }
 
-    pub(crate) fn alloc_pool_va(&self, bytes: u64, align: u64) -> Result<u64> {
-        self.m5_pool_arena.lock().alloc(bytes, align)
-    }
-
-    pub(crate) fn free_pool_va(&self, gva: u64) { self.m5_pool_arena.lock().free(gva); }
-
-    pub(crate) fn alloc_render_pool_va(&self, bytes: u64, align: u64) -> Result<u64> {
-        self.sksm_render_pool_arena.lock().alloc(bytes, align)
-    }
-
-    pub(crate) fn free_render_pool_va(&self, gva: u64) {
-        self.sksm_render_pool_arena.lock().free(gva);
-    }
-
-    pub(crate) fn alloc_g17p_pool_va(&self, bytes: u64) -> Result<Option<u64>> {
-        if let Some(va) = self.m5_pool_arena.lock().try_alloc(bytes, PAGE_SIZE as u64)? {
-            return Ok(Some(va));
+    pub(crate) fn alloc_sksm_pool_va(
+        &self, bytes: u64, align: u64, top_down: bool,
+    ) -> Result<Option<u64>> {
+        let mut arenas = self.sksm_pool_arenas.lock();
+        for arena in arenas.iter_mut() {
+            let va = if top_down {
+                arena.try_alloc_top(bytes, align)?
+            } else {
+                arena.try_alloc(bytes, align)?
+            };
+            if va.is_some() {
+                return Ok(va);
+            }
         }
-        self.sksm_render_pool_arena.lock().try_alloc(bytes, PAGE_SIZE as u64)
+        Ok(None)
     }
 
-    pub(crate) fn free_g17p_pool_va(&self, gva: u64) {
-        let mut first = self.m5_pool_arena.lock();
-        if first.contains(gva) {
-            first.free(gva);
-        } else {
-            drop(first);
-            self.sksm_render_pool_arena.lock().free(gva);
+    pub(crate) fn free_sksm_pool_va(&self, gva: u64) {
+        let mut arenas = self.sksm_pool_arenas.lock();
+        for arena in arenas.iter_mut() {
+            if arena.contains(gva) {
+                arena.free(gva);
+                break;
+            }
         }
+        drop(arenas);
+        self.progress_notify();
         self.request_event_pass();
     }
 
     pub(crate) fn target_arena_bytes(&self) -> u64 { self.sksm_target_arena.lock().bytes() }
 
     pub(crate) fn target_arena_free(&self) -> u64 { self.sksm_target_arena.lock().largest_free() }
+
+    pub(crate) fn ledger(&self) -> &crate::gem::Ledger { &self.ledger }
+
+    pub(crate) fn pool_arena_stats(&self) -> PoolArenaStats {
+        let arenas = self.sksm_pool_arenas.lock();
+        PoolArenaStats::from_arenas(&[&arenas[0], &arenas[1]])
+    }
+
+    pub(crate) fn trace_pool_refused(
+        &self, req_bytes: u64, req_blocks: usize, old_bytes: u64, render: bool, sibling: bool,
+        err: Error,
+    ) {
+        let stats = self.pool_arena_stats();
+        shim::trace_pool_refused(
+            req_bytes,
+            u32::try_from(req_blocks).unwrap_or(u32::MAX),
+            old_bytes,
+            stats.used,
+            stats.largest_free,
+            u32::try_from(stats.count).unwrap_or(u32::MAX),
+            render,
+            sibling,
+            err.to_errno(),
+        );
+    }
 
     pub(crate) fn return_sksm_render_graph(
         &self, slot_id: u32, g: Option<KBox<crate::queue::SksmRenderGraph>>,
@@ -1458,16 +1474,21 @@ impl Firmware {
             }
         }
         next = next.map(|delay| delay.min(SKSM_GRAPH_IDLE_SHRINK));
-        if self.is_g17p()
-            && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
+        if self.is_sksm()
+            && !self.shutdown_done.load(Ordering::Acquire)
+            && self.is_healthy()
+            && !self.is_sleep_paused_or_parked()
+        {
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
-            if let Some(w) =
-                crate::queue::vacate_idle_open_g17p_compute_pools(self, None, !pressed).1
-            {
-                next = Some(next.map_or(w, |n| n.min(w)));
-            }
-            if let Some(w) = crate::queue::vacate_open_g17p_render_pools(self, None, true).1 {
-                next = Some(next.map_or(w, |n| n.min(w)));
+            if !self.is_sleep_paused_or_parked() {
+                if let Some(w) =
+                    crate::queue::vacate_idle_open_sksm_compute_pools(self, None, !pressed).1
+                {
+                    next = Some(next.map_or(w, |n| n.min(w)));
+                }
+                if let Some(w) = crate::queue::vacate_open_sksm_render_pools(self, None, true).1 {
+                    next = Some(next.map_or(w, |n| n.min(w)));
+                }
             }
         }
         if let Some(delay) = next { self.arm_sksm_idle_shrink(delay); }

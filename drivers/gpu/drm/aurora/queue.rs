@@ -718,7 +718,7 @@ impl Queue {
         } else {
             None
         };
-        let parkable = fw.is_g17p();
+        let parkable = fw.is_sksm();
         if parkable && fw.sksm_queue_count() >= crate::fw::SKSM_QUEUE_LIMIT { return Err(ENOSPC); }
         let qid = if spec.is_tier3() {
             NO_QID
@@ -852,7 +852,7 @@ impl Queue {
             }
         }
         q.inner.lock().worker = Some(worker);
-        if q.fw.is_g17p() {
+        if q.fw.is_sksm() {
             /* The park list holds `SKSM_QUEUE_LIMIT` queues: it is the hard limit, as the count
              * checked above may let concurrent opens past it. A queue not on it could never
              * be parked. */

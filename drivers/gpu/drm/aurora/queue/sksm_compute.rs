@@ -1016,14 +1016,6 @@ impl SksmComputeGraph {
         owner_pid: u32, work_head_va: u64, scheduler_va: u64,
     ) -> Result {
         self.bulk = Some(SksmComputeBulk::new(ddev, &self.lay)?);
-        self._retained_charge = charge_retained(
-            ddev,
-            &[
-                &self.kick_ring, &self.descriptors, &self.graph, &self.support, &self.records,
-                &self.preempt, &self.usage, &self.operand, &self.fl_ctrl, &self.fl_state,
-            ],
-            &[self.context_high.as_ref(), self.cfg_records.as_ref()],
-        );
         // SAFETY: `support` is 16 KiB (M5) or 48 KiB (G17P).
         unsafe {
             let ss = core::slice::from_raw_parts_mut(self.support.cpu, self.support.size);
@@ -1064,7 +1056,7 @@ impl SksmComputeGraph {
         let sleep_epoch = fw.sleep_epoch();
         let zero_charge =
             ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, 0));
-        KBox::try_init(
+        let mut g = KBox::try_init(
             try_init!(Self {
                 kick_ring: {
                     let (gva, bytes) = lay.range(CompObj::KickRing);
@@ -1132,7 +1124,16 @@ impl SksmComputeGraph {
                 quarantine_claim: None, held_until_stop: false,
             }? Error),
             GFP_KERNEL,
-        )
+        )?;
+        g._retained_charge = charge_retained(
+            ddev,
+            &[
+                &g.kick_ring, &g.descriptors, &g.graph, &g.support, &g.records,
+                &g.preempt, &g.usage, &g.operand, &g.fl_ctrl, &g.fl_state,
+            ],
+            &[g.context_high.as_ref(), g.cfg_records.as_ref(), g.m5_ticks.as_ref()],
+        );
+        Ok(g)
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -1307,8 +1308,10 @@ impl SksmComputeGraph {
         Ok(old)
     }
     pub(super) fn vacate_grown_pool(&mut self) -> Option<GrownPool> {
-        if self.grown_pool.is_none() || self.is_m5 { return None; }
-        if !self.is_drained() || !self.pool_settled() { return None; }
+        if self.grown_pool.is_none() || self.bulk.is_none() { return None; }
+        if !self.is_drained() || !self.pool_settled() || self.m5_install_end.is_some() {
+            return None;
+        }
         if self.pool_used {
             if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) { return None; }
             self.fl_gen = next_freelist_gen(self.fl_gen);
@@ -1317,17 +1320,22 @@ impl SksmComputeGraph {
         }
         self.restore_default_pool();
         let old = self.grown_pool.take();
-        if let Some(ref p) = old {
-            self.fw.note_vacated_pool(
-                self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
-                crate::fw::VacatedPoolKind::ComputeVacate,
-            );
+        self.grown_pool_last_pub_ns = 0;
+        if !self.is_m5 {
+            if let Some(ref p) = old {
+                self.fw.note_vacated_pool(
+                    self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
+                    crate::fw::VacatedPoolKind::ComputeVacate,
+                );
+            }
         }
         old
     }
     /// As [`SksmRenderGraph::settle_for_park`], for a compute graph.
     pub(super) fn settle_for_park(&mut self) -> bool {
-        if !self.is_drained() || !self.pool_settled() { return false; }
+        if !self.is_drained() || !self.pool_settled() || self.m5_install_end.is_some() {
+            return false;
+        }
         if self.pool_used {
             if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) { return false; }
             self.fl_gen = next_freelist_gen(self.fl_gen);

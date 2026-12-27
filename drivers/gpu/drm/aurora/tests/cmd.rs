@@ -977,8 +977,8 @@ mod suite {
             let dir = board.dir_entries() as usize;
             for is_render in [true, false] {
                 let (gva, slot, blocks) = if is_render {
-                    (queue::M5_RENDER_POOL_ARENA.start, 131, 18)
-                } else { (0x84_0000_0000, 32, resources::DEFAULT_POOL_BLOCKS) };
+                    (target::M5_POOL_ARENA.start, 131, 18)
+                } else { (target::M5_DEFAULT_POOLS, 32, resources::DEFAULT_POOL_BLOCKS) };
                 let lay = queue::SksmPoolLayout::m5_with_blocks(board, is_render, gva, blocks);
                 eqs!(lay.blk_bytes => board.block_bytes(), (dir * 8) % chip::PAGE_SIZE => 0,
                     lay.table_bytes => dir * 8 + chip::PAGE_SIZE);

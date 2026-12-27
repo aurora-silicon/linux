@@ -1042,8 +1042,9 @@ impl Queue {
                             }
                         } else {
                             rend_pair = self.choose_sksm_render_pair(
-                                &mut g, cmd, &cmds, ci, ring_prod.is_some(), &mut unclaim_sibling,
-                            );
+                                &mut g, cmd, &layout, &cmds, ci, ring_prod.is_some(),
+                                &mut unclaim_sibling,
+                            )?;
                         }
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         if !sr.targets.holds(&layout) { return Err(ENOMEM); }

@@ -463,11 +463,11 @@ mod suite {
             empty.stages => [stg(0x54b, 122), stg(0x54b, 122)],
             (empty.minimum_bytes, empty.ideal_bytes) => (mib(44), mib(72)),
             (max_e.minimum_bytes, max_e.ideal_bytes) => (mib(88), mib(144)),
-            fits(&chip::M5_J716C, 1024) => Err(ENOMEM),
         );
         checks!(
             fits(&chip::M5_J714, 18).is_ok(), fits(&chip::M5_J714, 1024).is_ok(),
-            fits(&chip::M5_J716C, 18).is_ok(),
+            fits(&chip::M5_J716C, 18).is_ok(), fits(&chip::M5_J716C, 1024).is_ok(),
+            fits(&chip::M5_J775D, 1023).is_ok(),
         );
         let vtx = |p, s| Ok(RenderProgram::Vertex(FragmentStorage {
             primary_bytes: p, secondary_bytes: s, ..Default::default()

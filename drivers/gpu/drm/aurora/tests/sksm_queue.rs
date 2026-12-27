@@ -1509,4 +1509,375 @@ mod suite {
             .is_ok());
         assert_eq!(checks, 2);
     }
+
+    #[test]
+    fn test_va_arena_bottom_up_top_down_and_stats() {
+        use target::{PoolArenaStats, VaArena};
+        let pg = chip::PAGE_SIZE as u64;
+        let mib = 1u64 << 20;
+        let base = 0x84_0000_0000u64;
+        let span = 8 * mib;
+        let mut a = VaArena::new(base, base + span);
+        eqs!(
+            a.bytes() => span,
+            a.used_bytes() => 0,
+            a.count() => 0,
+            a.largest_free() => span,
+            a.try_alloc_top(0, pg) => Err(EINVAL),
+            a.try_alloc_top(pg + 1, pg) => Err(EINVAL),
+            a.try_alloc_top(pg, pg / 2) => Err(EINVAL),
+            a.try_alloc_top(pg, 3 * pg) => Err(EINVAL),
+        );
+
+        // Render pools allocate bottom-up; grown compute pools allocate top-down.
+        let r0 = ok!(ok!(a.try_alloc(mib, pg)));
+        let r1 = ok!(ok!(a.try_alloc(mib, pg)));
+        let c0 = ok!(ok!(a.try_alloc_top(2 * mib, pg)));
+        let c1 = ok!(a.alloc_top(mib, mib));
+        eqs!(
+            r0 => base,
+            r1 => base + mib,
+            c0 => base + 6 * mib,
+            c1 => base + 5 * mib,
+            a.used_bytes() => 5 * mib,
+            a.count() => 4,
+            a.largest_free() => 3 * mib,
+        );
+
+        // Fragmentation and non-page alignment when gap_end is not 1 MiB aligned.
+        let r2 = ok!(ok!(a.try_alloc(2 * mib, pg)));
+        eqs!(r2 => base + 2 * mib, a.largest_free() => mib);
+        let c_small = ok!(ok!(a.try_alloc_top(pg, pg)));
+        eqs!(c_small => base + 5 * mib - pg);
+        // Remaining gap is [base + 4 MiB, base + 5 MiB - pg): < 1 MiB, so 1 MiB alloc fails.
+        eqs!(
+            a.try_alloc(mib, pg) => Ok(None),
+            a.try_alloc_top(mib, pg) => Ok(None),
+            a.alloc(mib, pg) => Err(ENOMEM),
+            a.alloc_top(mib, pg) => Err(ENOMEM),
+            a.largest_free() => mib - pg,
+        );
+
+        // Freeing a middle block creates a 1 MiB hole; both allocators can claim it,
+        // and aligned top-down rounds down cleanly inside the hole.
+        a.free(r1);
+        eqs!(a.count() => 5, a.used_bytes() => 6 * mib + pg, a.largest_free() => mib);
+        let c_mid = ok!(ok!(a.try_alloc_top(mib, mib)));
+        eqs!(c_mid => base + mib, a.count() => 6, a.used_bytes() => 7 * mib + pg);
+
+        // Fill remaining space completely and confirm full-arena None.
+        let fill = ok!(ok!(a.try_alloc(mib - pg, pg)));
+        eqs!(
+            fill => base + 4 * mib,
+            a.used_bytes() => span,
+            a.largest_free() => 0,
+            a.try_alloc(pg, pg) => Ok(None),
+            a.try_alloc_top(pg, pg) => Ok(None),
+        );
+
+        // Multi-arena aggregation and sysfs formatting.
+        let mut b = VaArena::new(0x70_e000_0000, 0x70_e000_0000 + 4 * mib);
+        let _ = ok!(ok!(b.try_alloc(mib, pg)));
+        let stats = PoolArenaStats::from_arenas(&[&a, &b]);
+        eqs!(
+            stats.bytes => 12 * mib,
+            stats.used => 9 * mib,
+            stats.largest_free => 3 * mib,
+            stats.count => 8,
+        );
+        let mut buf = [0u8; 256];
+        let written = {
+            let mut fmt = kernel::str::Formatter::new(&mut buf);
+            ok!(stats.write(&mut fmt));
+            fmt.bytes_written()
+        };
+        let text = ok!(core::str::from_utf8(&buf[..written]));
+        checks!(
+            text.contains("pool_arena_bytes "),
+            text.contains("pool_arena_used "),
+            text.contains("pool_arena_largest_free "),
+            text.contains("pool_arena_count 8"),
+        );
+
+        // Empty arena (0..0) safely refuses allocations without underflow.
+        let mut empty = VaArena::new(0, 0);
+        eqs!(
+            empty.bytes() => 0,
+            empty.used_bytes() => 0,
+            empty.count() => 0,
+            empty.largest_free() => 0,
+            empty.try_alloc(pg, pg) => Ok(None),
+            empty.try_alloc_top(pg, pg) => Ok(None),
+        );
+    }
+
+    #[test]
+    fn test_va_before_pages_contract() {
+        use kernel::sync::Arc;
+        use target::VaArena;
+        let pg = chip::PAGE_SIZE as u64;
+        let mib = 1u64 << 20;
+        let ledger = ok!(Arc::new(
+            gem::Ledger::new(32 * mib, 16 * mib).with_private_heap(64 * mib),
+            GFP_KERNEL,
+        ));
+        let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let mut arena = VaArena::new(0x84_0000_0000, 0x84_0000_0000 + 2 * mib);
+
+        // Fill the VA arena completely.
+        let held = ok!(ok!(arena.try_alloc(2 * mib, pg)));
+        eqs!(arena.used_bytes() => 2 * mib, arena.count() => 1);
+
+        // Simulate GrownObj::alloc VA-before-pages ordering: VA reservation happens first,
+        // so a full arena returns ENOSPC without charging the ledger or allocating pages.
+        let mut charged_or_allocated = false;
+        let va_res: Result<u64> = arena.try_alloc_top(mib, pg).and_then(|v| v.ok_or(ENOSPC));
+        let full_res: Result<gem::MemReservation> = va_res.and_then(|va| {
+            charged_or_allocated = true;
+            let res = gem::MemReservation::grown(&ledger, mib, &file, || 64 * mib);
+            if res.is_err() {
+                arena.free(va);
+            }
+            res
+        });
+        eqs!(
+            full_res.err() => Some(ENOSPC),
+            charged_or_allocated => false,
+            ledger.totals() => (0, 0),
+            ledger.refused_count() => 0,
+        );
+
+        // Once VA is free, if charging fails (exceeds client_limit), the reserved VA is released.
+        arena.free(held);
+        let va = ok!(ok!(arena.try_alloc_top(mib, pg)));
+        eqs!(arena.count() => 1, arena.used_bytes() => mib);
+        let over_charge = gem::MemReservation::grown(&ledger, 32 * mib, &file, || 64 * mib);
+        if over_charge.is_err() {
+            arena.free(va);
+        }
+        eqs!(
+            over_charge.err() => Some(ENOMEM),
+            arena.count() => 0,
+            arena.used_bytes() => 0,
+            ledger.totals() => (0, 0),
+        );
+    }
+
+    #[test]
+    fn test_unified_m5_pool_window_and_fits() {
+        use resources::PoolGeometry;
+        let gib = 1u64 << 30;
+        eqs!(
+            target::M5_DEFAULT_POOLS => 0x82_0000_0000,
+            target::M5_DEFAULT_POOL_SLOT => 0x1000_0000,
+            target::M5_POOL_ARENA_START => 0x84_0000_0000,
+            target::M5_POOL_ARENA.start => 0x84_0000_0000,
+            target::M5_POOL_ARENA.end => vm::M5_CANONICAL_RESV_END,
+            target::M5_POOL_ARENA.end - target::M5_POOL_ARENA.start => 48 * gib,
+        );
+        checks!(
+            target::M5_DEFAULT_POOLS >= vm::M5_CANONICAL_RESV_START,
+            target::M5_POOL_ARENA.end <= vm::M5_CANONICAL_RESV_END,
+        );
+
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        let m6 = ok!(chip::lookup_by_id(0x8142));
+        let a18 = ok!(chip::lookup_by_id(0x8140));
+        let t6041 = ok!(chip::lookup_by_id(0x6041));
+        let classic = ok!(chip::lookup_by_id(0x8103));
+        eqs!(
+            queue::sksm_pool_windows(m5, 4) => [target::M5_POOL_ARENA, 0..0],
+            queue::sksm_pool_windows(m6, 2) => [target::M5_POOL_ARENA, 0..0],
+            queue::sksm_pool_windows(a18, 2) => target::G17P_POOL_WINDOW,
+            queue::sksm_pool_windows(t6041, 4) => target::G17P_WIDE_POOL_WINDOW,
+            queue::sksm_pool_windows(classic, 1) => [0..0, 0..0],
+        );
+
+        // Max block count on M5 Pro (1024), Max (1024), and Ultra (1023) all fit in 48 GiB.
+        for (board, max_blocks) in [
+            (&chip::M5_J714, 1024usize),
+            (&chip::M5_J716C, 1024usize),
+            (&chip::M5_J775D, 1023usize),
+        ] {
+            let g = ok!(PoolGeometry::g17s(board, max_blocks));
+            ok!(queue::m5_render_pool_fits(&g));
+        }
+        // A geometry larger than 48 GiB is cleanly rejected.
+        let too_big = PoolGeometry {
+            blocks: 4096,
+            block_bytes: 16 << 20, // 64 GiB > 48 GiB
+            directory_entries: 0x20_0000,
+            pages: 0,
+            directory_bytes: 0x100_0000,
+            freelist_bytes: 0x4000,
+        };
+        eqs!(queue::m5_render_pool_fits(&too_big) => Err(ENOMEM));
+    }
+
+    #[test]
+    fn test_sksm_exact_bulk_and_retained_accounting() {
+        use queue::{RendObj, SksmComputeLayout, SksmRenderLayout};
+        let pg = chip::PAGE_SIZE;
+
+        // Render bulk pinned_bytes() must equal the exact sum of every SksmRenderBulk allocation:
+        // state_obj + pb_aux + tvb + target_rec + target + optional fixed rpool.
+        for (pb, g17p_compact, has_gtp, is_hal400, expect_pool) in [
+            (cmd::PbLayout::new(false, 8 << 30), false, false, false, true),
+            (
+                cmd::PbLayout::new(false, 24 << 30).with_wide_render_pool(true),
+                false,
+                true,
+                false,
+                false,
+            ),
+            (cmd::PbLayout::new(true, 16 << 30), false, true, false, false),
+            (cmd::PbLayout::new(true, 24 << 30), false, true, true, false),
+        ] {
+            let lay = SksmRenderLayout::new_for_compact_hal(pb, g17p_compact, has_gtp, is_hal400, 0);
+            let state = lay.range(RendObj::State).1 as usize;
+            let target_rec = lay.range(RendObj::TargetRec).1 as usize;
+            let pool = lay.range(RendObj::Pool).1 as usize;
+            eqs!(pool != 0 => expect_pool);
+            let expected = state + 6 * pg + lay.tvb_bytes() + target_rec + lay.target_bytes() + pool;
+            eqs!(lay.pinned_bytes() => expected);
+            checks!(state > 0 && target_rec > 0);
+        }
+
+        // Compute retained_bytes() with m5_ticks (16 KiB) accounts for ticks exactly.
+        let retained_base = [0x20000usize, 0x100000, 0xc000, 0x4000, 0x80000];
+        let base_sum: u64 = retained_base.iter().map(|&s| s as u64).sum();
+        eqs!(
+            queue::retained_bytes(
+                retained_base.iter().copied(),
+                [None, Some(queue::SKSM_COMP_CFG_BYTES), Some(pg)].into_iter(),
+            ) => base_sum + queue::SKSM_COMP_CFG_BYTES as u64 + pg as u64,
+        );
+
+        // MemReservation::kernel tracks exact alloc and drop without underflow.
+        let ledger = ok!(kernel::sync::Arc::new(
+            gem::Ledger::new(1 << 30, 512 << 20).with_private_heap(2 << 30),
+            GFP_KERNEL,
+        ));
+        let m5_r = SksmRenderLayout::new(cmd::PbLayout::new(true, 16 << 30), 0);
+        let m5_c = SksmComputeLayout::new(true, 32);
+        {
+            let r_charge = gem::MemReservation::kernel(&ledger, m5_r.pinned_bytes() as u64);
+            let c_charge = gem::MemReservation::kernel(&ledger, m5_c.pinned_bytes() as u64);
+            let ticks_charge = gem::MemReservation::kernel(&ledger, pg as u64);
+            eqs!(
+                ledger.totals().1 => m5_r.pinned_bytes() as u64
+                    + m5_c.pinned_bytes() as u64
+                    + pg as u64,
+            );
+            drop(c_charge);
+            eqs!(ledger.totals().1 => m5_r.pinned_bytes() as u64 + pg as u64);
+            drop((r_charge, ticks_charge));
+        }
+        eqs!(ledger.totals() => (0, 0));
+    }
+
+    #[test]
+    fn test_render_pair_readiness_fallback_and_burst_demand() {
+        use queue::{
+            independent_render_burst as irb, render_pair, render_sibling_demand,
+            sksm_render_pair_ready, usable_render_pairs,
+        };
+
+        // Single readiness predicate checks every required render backing resource.
+        checks!(
+            sksm_render_pair_ready(true, true, false, false, true),
+            sksm_render_pair_ready(true, true, true, true, true),
+            !sksm_render_pair_ready(false, true, false, false, true),
+            !sksm_render_pair_ready(true, false, false, false, true),
+            !sksm_render_pair_ready(true, true, true, false, true),
+            !sksm_render_pair_ready(true, true, false, false, false),
+        );
+
+        // usable_render_pairs falls back to 1 whenever sibling is unready, unclaimed, or awaited.
+        eqs!(
+            usable_render_pairs(true, false, true) => 2,
+            usable_render_pairs(true, false, false) => 1,
+            usable_render_pairs(false, false, true) => 1,
+            usable_render_pairs(true, true, true) => 1,
+        );
+        let depth = queue::render_depth(true, 2);
+        let pairs = [(depth, 5, true), (0, 0, false)];
+        eqs!(
+            render_pair(&pairs[..usable_render_pairs(true, false, false)], depth, None, true) => 0,
+            render_pair(&pairs[..usable_render_pairs(true, false, false)], depth, Some(1), true) => 0,
+            render_pair(&pairs[..usable_render_pairs(true, false, true)], depth, None, true) => 1,
+        );
+
+        // Demand allocation: idle single render does not trigger pair 1, while an independent
+        // render burst triggers pair 1 immediately even while in_flight_0 == 0 (unbuilt pair 1).
+        let mk = |rseq: u64, prior: u64, att: u64| {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+            (c.rseq, c.render.ta_prior_render, c.render.frag_prior_render) = (rseq, prior, prior);
+            (c.attachments.ranges[0], c.attachments.count) = ((att, att + 0x1000), 1);
+            c
+        };
+        let single = [mk(11, 1, 0x10_0000)];
+        let burst = [mk(11, 1, 0x10_0000), mk(12, 2, 0x20_0000)];
+        checks!(
+            !irb(&single, 0),
+            !render_sibling_demand(0, false, irb(&single, 0)),
+            irb(&burst, 0),
+            irb(&burst, 1),
+            render_sibling_demand(0, false, irb(&burst, 0)),
+            render_sibling_demand(1, false, false),
+            render_sibling_demand(0, true, false),
+        );
+    }
+
+    #[test]
+    fn test_sksm_pool_reclaim_priority_and_self_vacate() {
+        use queue::{
+            sksm_pool_pressure_pick, sksm_pool_reclaim_action, SksmPoolCandidate,
+            SksmPoolReclaimAction,
+        };
+
+        // Idle siblings ALWAYS outrank idle primaries regardless of timestamp age;
+        // within each tier, the oldest (smallest last_pub_ns) pool wins.
+        let c = |sibling, last_pub_ns, target| SksmPoolCandidate {
+            sibling,
+            last_pub_ns,
+            target,
+        };
+        eqs!(
+            sksm_pool_pressure_pick([
+                c(false, 10, "old_primary"),
+                c(true, 900, "newer_sibling"),
+                c(true, 500, "older_sibling"),
+                c(false, 50, "mid_primary"),
+            ]) => Some("older_sibling"),
+            sksm_pool_pressure_pick([
+                c(false, 300, "primary_render"),
+                c(false, 100, "primary_compute_oldest"),
+                c(false, 200, "primary_render_mid"),
+            ]) => Some("primary_compute_oldest"),
+            sksm_pool_pressure_pick(core::iter::empty::<SksmPoolCandidate<&str>>()) => None,
+        );
+
+        // Unified reclaim action ladder:
+        // - Optional sibling (allow_vacate == false): always Refuse (never evicts primaries).
+        // - Primary (allow_vacate == true): VacateSibling > SelfVacate > VacatePrimary > Wait.
+        for (sib, own, pri) in [
+            (true, true, true),
+            (false, true, true),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            eqs!(
+                sksm_pool_reclaim_action(false, sib, own, pri) => SksmPoolReclaimAction::Refuse,
+            );
+        }
+        eqs!(
+            sksm_pool_reclaim_action(true, true, true, true) => SksmPoolReclaimAction::VacateSibling,
+            sksm_pool_reclaim_action(true, false, true, true) => SksmPoolReclaimAction::SelfVacate,
+            sksm_pool_reclaim_action(true, false, true, false) => SksmPoolReclaimAction::SelfVacate,
+            sksm_pool_reclaim_action(true, false, false, true) => SksmPoolReclaimAction::VacatePrimary,
+            sksm_pool_reclaim_action(true, false, false, false) => SksmPoolReclaimAction::Wait,
+        );
+    }
 }

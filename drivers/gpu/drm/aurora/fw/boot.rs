@@ -374,20 +374,7 @@ impl Firmware {
         );
         let g18_dir_lanes = crate::hal400::sma_dir_lanes(g18_sma_masks);
         let g18_cores_per_cluster = topo.num_cores_per_cluster;
-        let (m5_pool_start, m5_pool_end, render_pool_start, render_pool_end) =
-            if spec.is_m5_family() {
-                (
-                    M5_POOL_ARENA_START,
-                    crate::vm::M5_CANONICAL_RESV_END,
-                    crate::queue::M5_RENDER_POOL_ARENA.start,
-                    crate::queue::M5_RENDER_POOL_ARENA.end,
-                )
-            } else if spec.is_classic_or_tier3() {
-                (0, 0, 0, 0)
-            } else {
-                let w = crate::queue::g17p_pool_window(spec, topo.num_clusters_total);
-                (w[0].start, w[0].end, w[1].start, w[1].end)
-            };
+        let pool_windows = crate::queue::sksm_pool_windows(spec, topo.num_clusters_total);
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
@@ -527,18 +514,16 @@ impl Firmware {
                 kill_beside_at: AtomicU64::new(0), sksm_queues: AtomicU32::new(0),
                 first_graph_waits: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(KVec::new()),
-                g17p_comp_pool_owners <- new_mutex!(KVec::new()),
-                g17p_render_pool_owners <- new_mutex!(KVec::new()),
                 sksm_park_owners <- new_mutex!(KVec::new()),
                 sksm_park_turn <- new_mutex!(()),
                 sksm_target_arena <- new_mutex!(VaArena::new(
                     target_arena_start(spec.is_m5_family(), spec.is_g17p_silicon()),
                     target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon()),
                 )),
-                m5_pool_arena <- new_mutex!(VaArena::new(m5_pool_start, m5_pool_end)),
-                sksm_render_pool_arena <- new_mutex!(VaArena::new(
-                    render_pool_start, render_pool_end,
-                )),
+                sksm_pool_arenas <- new_mutex!([
+                    VaArena::new(pool_windows[0].start, pool_windows[0].end),
+                    VaArena::new(pool_windows[1].start, pool_windows[1].end),
+                ]),
                 sksm_tvb_queue <- new_spinlock_irq!(sksm_tvb_queue_init),
                 vacated_pools <- new_spinlock_irq!(vacated_pools_init),
                 classic_tx <- new_spinlock_irq!(classic_tx_init),
@@ -574,8 +559,6 @@ impl Firmware {
             GFP_KERNEL,
         )?;
         fw.render_sibling_owners.lock().reserve(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
-        fw.g17p_comp_pool_owners.lock().reserve(SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL)?;
-        fw.g17p_render_pool_owners.lock().reserve(2 * SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
         fw.sksm_park_owners.lock().reserve(SKSM_QUEUE_LIMIT, GFP_KERNEL)?;
         let ctx = Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void;
         let put_ptr = |slot: &AtomicU64, p: *mut c_void| -> Result {

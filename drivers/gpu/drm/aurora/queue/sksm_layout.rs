@@ -144,6 +144,21 @@ pub(crate) fn g17p_pool_window(
     }
 }
 
+/// Dynamic SKSM pool VA windows for `spec`: one 48 GiB unified arena on M5/M6
+/// (`target::M5_POOL_ARENA`), the two G17P lower-window gaps on G17P (`g17p_pool_window`), and
+/// empty ranges on Classic/Tier 3.
+pub(crate) fn sksm_pool_windows(
+    spec: &crate::chip::ChipSpec, clusters: u32,
+) -> [core::ops::Range<u64>; 2] {
+    if spec.is_m5_family() {
+        [crate::target::M5_POOL_ARENA, 0..0]
+    } else if spec.is_classic_or_tier3() {
+        [0..0, 0..0]
+    } else {
+        g17p_pool_window(spec, clusters)
+    }
+}
+
 pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
     let total = u64::try_from(SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total)
         .map_err(|_| E2BIG)?;
@@ -291,14 +306,11 @@ pub(super) fn m5_render_usage(support: u64, slot: usize) -> (usize, [u64; 2]) {
 }
 
 pub(super) const M5_RENDER_CTRL_END: u64 = 0x81_0000_0000 + 32 * 0x0800_0000;
-pub(crate) const M5_RENDER_POOL_ARENA: core::ops::Range<u64> = 0x82_0000_0000..0x84_0000_0000;
-const _: () = {
-    assert!(M5_RENDER_POOL_ARENA.start >= 0x81_0000_0000 + 32 * 0x0800_0000);
-    assert!(M5_RENDER_POOL_ARENA.end <= crate::target::M5_DEFAULT_POOLS);
-};
 
 pub(crate) fn m5_render_pool_fits(geometry: &PoolGeometry) -> Result {
-    if geometry.backing_bytes()? as u64 > M5_RENDER_POOL_ARENA.end - M5_RENDER_POOL_ARENA.start {
+    if geometry.backing_bytes()? as u64
+        > crate::target::M5_POOL_ARENA.end - crate::target::M5_POOL_ARENA.start
+    {
         return Err(ENOMEM);
     }
     Ok(())
@@ -306,7 +318,9 @@ pub(crate) fn m5_render_pool_fits(geometry: &PoolGeometry) -> Result {
 
 const _: () = {
     assert!(crate::target::M5_DEFAULT_POOLS >= M5_RENDER_CTRL_END);
-    assert!(crate::target::M5_POOL_ARENA_START < M5_CANONICAL_RESV_END);
+    assert!(crate::target::M5_POOL_ARENA.start == crate::target::M5_POOL_ARENA_START);
+    assert!(crate::target::M5_POOL_ARENA.end == M5_CANONICAL_RESV_END);
+    assert!(crate::target::M5_POOL_ARENA.start < crate::target::M5_POOL_ARENA.end);
     let max = SksmPoolLayout::m5_with_blocks(&crate::chip::M5_J716C, false, 0, DEFAULT_POOL_BLOCKS);
     let pro = SksmPoolLayout::m5_with_blocks(&crate::chip::M5_J714, false, 0, DEFAULT_POOL_BLOCKS);
     let ultra =
@@ -1036,8 +1050,12 @@ impl SksmRenderLayout {
     #[inline]
     pub(crate) fn tvb_bytes(&self) -> usize { let (n, blk, _) = self.tvb_geometry(); n * blk }
     pub(crate) fn pinned_bytes(&self) -> usize {
-        SKSM_PB_AUX_BYTES + self.tvb_bytes()
-            + self.target_bytes() + self.pool().map_or(0, |p| p.total)
+        self.range(RendObj::State).1 as usize
+            + SKSM_PB_AUX_BYTES
+            + self.tvb_bytes()
+            + self.range(RendObj::TargetRec).1 as usize
+            + self.target_bytes()
+            + self.pool().map_or(0, |p| p.total)
     }
     pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
         let mut ranges = table_ranges(&SKSM_RENDER_MAPS, self.is_m5, true, |o| self.range(o));

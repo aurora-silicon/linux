@@ -221,10 +221,19 @@ mod render_overlap_tests {
          * It fills its first one as a queue does that never had a second. */
         let depth = render_depth(true, 2);
         let busy = [(depth, 5, true), (1, 6, true)];
-        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false)], depth, None, true), 1);
-        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, None, true), 0);
-        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, Some(1), true), 0);
-        assert_eq!([usable_render_pairs(false, false), usable_render_pairs(false, true)], [1, 1]);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false, true)], depth, None, true), 1);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true, true)], depth, None, true), 0);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true, true)], depth, Some(1), true), 0);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false, false)], depth, None, true), 0);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false, false)], depth, Some(1), true), 0);
+        assert_eq!(
+            [
+                usable_render_pairs(false, false, true),
+                usable_render_pairs(false, true, true),
+                usable_render_pairs(true, false, false),
+            ],
+            [1, 1, 1],
+        );
         /* The idle shrink took a second graph's bulk memory, or a submit brings it back: the
          * graph stays for now. With nothing being mapped it goes back, also from a queue that
          * submits. */
@@ -1005,17 +1014,18 @@ mod sksm_base_mem_tests {
         assert_eq!(g17p_r.tvb_bytes(), 4 << 20);
         assert_eq!(g17p_r.target_bytes(), 512 << 10);
         assert_eq!(g17p_r.range(RendObj::TargetRec).1, 32 * 0x1_0000);
-        assert_eq!(g17p_r.pinned_bytes(), 51_872 * 1024);
+        assert_eq!(g17p_r.pinned_bytes(), 56_992 * 1024);
 
         // HAL300 (M5 / M5 Pro / M5 Max / J700 27.2): 16 base TVB blocks (8 MiB), 64 KiB target
-        // records (4 MiB), 4.75 MiB default TPC+GTP (512 KiB TPC + 64 * 64 KiB segs + 256 KiB).
+        // records (4 MiB), 4.75 MiB default TPC+GTP (512 KiB TPC + 64 * 64 KiB segs + 256 KiB),
+        // plus 6 MiB state slots and 4 MiB target records.
         let m5_pb = cmd::PbLayout::new(true, 16 << 30);
         let m5_r = SksmRenderLayout::new(m5_pb, 0);
         assert_eq!(m5_r.tvb_geometry(), (16, 0x80000, 0x88000));
         assert_eq!(m5_r.tvb_bytes(), 8 << 20);
         assert_eq!(m5_r.target_bytes(), 0x4c_0000);
         assert_eq!(m5_r.range(RendObj::TargetRec).1, 64 * 0x1_0000);
-        assert_eq!(m5_r.pinned_bytes(), 13_152 * 1024);
+        assert_eq!(m5_r.pinned_bytes(), 23_392 * 1024);
 
         // Bulk client ranges cover ONLY bulk objects and never touch retained control objects.
         for is_m5 in [false, true] {

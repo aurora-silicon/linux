@@ -18,86 +18,174 @@ pub(crate) fn for_each_pool_owner<T>(
     }
 }
 
-pub(crate) fn vacate_idle_open_g17p_compute_pools(
+/// Priority tier of an idle SKSM pool candidate during VA pressure reclaim:
+/// idle sibling pools are always reclaimed before primary pools, and within each tier the least
+/// recently used (oldest `last_pub_ns`) pool is reclaimed first.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SksmPoolCandidate<T> {
+    pub(crate) sibling: bool,
+    pub(crate) last_pub_ns: u64,
+    pub(crate) target: T,
+}
+
+pub(crate) fn sksm_pool_pressure_pick<T: Copy>(
+    candidates: impl IntoIterator<Item = SksmPoolCandidate<T>>,
+) -> Option<T> {
+    candidates
+        .into_iter()
+        .min_by_key(|c| (!c.sibling, c.last_pub_ns))
+        .map(|c| c.target)
+}
+
+/// Decision step for unified SKSM pool VA pressure reclaim.
+#[cfg(CONFIG_KUNIT = "y")]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SksmPoolReclaimAction {
+    /// Optional sibling allocation: never evict another client's pool.
+    Refuse,
+    /// Reclaim a drained idle sibling pool first.
+    VacateSibling,
+    /// Self-vacate caller's own drained old pool to avoid hold-and-wait deadlock.
+    SelfVacate,
+    /// Reclaim oldest drained idle primary pool from another open client.
+    VacatePrimary,
+    /// No pool can be vacated right now; perform bounded interruptible wait.
+    Wait,
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const fn sksm_pool_reclaim_action(
+    allow_vacate: bool,
+    has_idle_sibling: bool,
+    can_self_vacate: bool,
+    has_idle_primary: bool,
+) -> SksmPoolReclaimAction {
+    if !allow_vacate {
+        SksmPoolReclaimAction::Refuse
+    } else if has_idle_sibling {
+        SksmPoolReclaimAction::VacateSibling
+    } else if can_self_vacate {
+        SksmPoolReclaimAction::SelfVacate
+    } else if has_idle_primary {
+        SksmPoolReclaimAction::VacatePrimary
+    } else {
+        SksmPoolReclaimAction::Wait
+    }
+}
+
+fn sksm_comp_pool_vacate_state(
+    fw: &Firmware,
+    sc: &SksmComputeGraph,
+    slot: &StampSlot,
+    open: bool,
+    claimed: bool,
+    has_backlog: bool,
+) -> Option<(OpenComputePoolVacateState, u64)> {
+    if sc.grown_pool.is_none() || sc.bulk.is_none() {
+        return None;
+    }
+    let state = OpenComputePoolVacateState {
+        has_grown_pool: true,
+        open,
+        claimed,
+        has_backlog,
+        drained: slot.in_flight() == 0 && sc.is_drained() && sc.m5_install_end.is_none(),
+        pool_settled: sc.pool_settled(),
+        killed: sc.ctx.killed(),
+        channel_ack_pending: fw.channel_ack_pending(&[sc.qid], true),
+        traversal_running: !sc.is_m5 && slot.traversal_running(),
+        restart_pending: slot.kept_since().is_some(),
+    };
+    Some((state, sc.grown_pool_last_pub_ns))
+}
+
+fn sksm_render_pool_vacate_state(
+    fw: &Firmware,
+    sr: &SksmRenderGraph,
+    slot: &StampSlot,
+    open: bool,
+    claimed: bool,
+    has_backlog: bool,
+) -> Option<(OpenComputePoolVacateState, u64)> {
+    if !sr.holds_dynamic_plan_pool() || sr.bulk.is_none() {
+        return None;
+    }
+    let state = OpenComputePoolVacateState {
+        has_grown_pool: true,
+        open,
+        claimed,
+        has_backlog,
+        drained: slot.in_flight() == 0 && sr.is_drained() && sr.m5_install_end.is_none(),
+        pool_settled: sr.pool_settled(),
+        killed: sr.ctx.killed(),
+        channel_ack_pending: fw.channel_ack_pending(&sr.qids(), true),
+        traversal_running: !sr.is_m5 && slot.traversal_running(),
+        restart_pending: slot.kept_since().is_some(),
+    };
+    Some((state, sr.plan_pool_last_pub_ns))
+}
+
+pub(crate) fn vacate_idle_open_sksm_compute_pools(
     fw: &Firmware, exclude: Option<*const Queue>, require_idle: bool,
 ) -> (usize, Option<Delta>) {
-    if !fw.is_g17p() || !fw.is_healthy() || fw.is_classic_recovering() {
+    if !fw.is_sksm() || !fw.is_healthy() || fw.is_classic_recovering()
+        || fw.is_sleep_paused_or_parked()
+    {
         return (0, None);
     }
     type Vacated = (GrownPool, Arc<Vm>);
     let mut vacated: KVec<Vacated> =
-        KVec::with_capacity(crate::fw::SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
+        KVec::with_capacity(crate::fw::SKSM_COMP_GRAPH_SLOTS * COMPUTE_CHANNELS_MAX, GFP_KERNEL)
+            .unwrap_or_default();
     let mut vacated_len = 0usize;
     let mut next_wait_ns: Option<u64> = None;
+    let mut wait = |ns: u64| next_wait_ns = Some(next_wait_ns.map_or(ns, |w| w.min(ns)));
     let now = shim::coarse_now_ns();
     {
-        let mut owners = fw.g17p_comp_pool_owners().lock();
+        let mut owners = fw.sksm_park_owners().lock();
         for_each_pool_owner(&mut *owners, || fw.is_classic_recovering(), |owners, i| {
-            if exclude.is_some_and(|ex| core::ptr::eq(owners[i].0, ex)) {
+            let qp = owners[i].0;
+            if exclude.is_some_and(|ex| core::ptr::eq(qp, ex)) {
                 return true;
             }
-            // SAFETY: a queue in `g17p_comp_pool_owners` stays alive until it removes itself
-            // under this same lock in `Queue::drop` (`unclaim_g17p_pools`).
-            let q = unsafe { &*owners[i].0 };
+            // SAFETY: a queue in `sksm_park_owners` stays alive until it removes itself
+            // under this same lock in `Queue::drop` / `close_for_open_client`.
+            let q = unsafe { &*qp };
             let Some(mut g) = q.inner.try_lock() else {
-                if require_idle {
-                    let retry_ns = 1_000_000_000u64;
-                    next_wait_ns = Some(next_wait_ns.map_or(retry_ns, |w| w.min(retry_ns)));
-                }
+                if require_idle { wait(1_000_000_000); }
                 return true;
             };
             let open = g.closed == Closed::Open && !g.destroyed;
             let has_backlog = g.kept_any();
-            let Some(sc) = g.sksm_compute.as_mut() else {
-                drop(g);
-                owners.swap_remove(i);
-                return false;
-            };
-            if sc.grown_pool.is_none() {
-                drop(g);
-                owners.swap_remove(i);
-                return false;
-            }
-            let state = OpenComputePoolVacateState {
-                has_grown_pool: true,
-                open,
-                claimed: q.g17p_comp_pool_claimed.load(Ordering::Acquire) != 0,
-                has_backlog,
-                drained: sc.is_drained(),
-                pool_settled: sc.pool_settled(),
-                killed: sc.ctx.killed(),
-                channel_ack_pending: fw.channel_ack_pending(&[sc.qid], true),
-                traversal_running: !sc.is_m5 && q.stamp_slot.traversal_running(),
-                restart_pending: q.stamp_slot.kept_since().is_some(),
-            };
-            match g17p_open_compute_pool_vacate_due(
-                state, now, sc.grown_pool_last_pub_ns, require_idle,
-            ) {
-                OpenPoolVacate::VacateNow => {
-                    if let Some(old) = sc.vacate_grown_pool() {
-                        let vm = q.vm.clone();
-                        drop(g);
-                        owners.swap_remove(i);
-                        if let Err(err) = vacated.push_within_capacity((old, vm)) {
-                            let (old, vm) = err.0;
-                            vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
-                            drop(old);
+            let claimed = q.g17p_claimed(false);
+            let mut eval = |sc: &mut SksmComputeGraph, slot: &StampSlot| {
+                let Some((state, last_pub)) =
+                    sksm_comp_pool_vacate_state(fw, sc, slot, open, claimed, has_backlog)
+                else {
+                    return;
+                };
+                match g17p_open_compute_pool_vacate_due(state, now, last_pub, require_idle) {
+                    OpenPoolVacate::VacateNow => {
+                        if vacated.len() == vacated.capacity() {
+                            if require_idle { wait(1_000_000_000); }
+                            return;
                         }
-                        vacated_len += 1;
-                        return false;
+                        if let Some(old) = sc.vacate_grown_pool() {
+                            let _ = vacated.push_within_capacity((old, q.vm.clone()));
+                            vacated_len += 1;
+                        }
+                    }
+                    OpenPoolVacate::Wait(rem_ns) => wait(rem_ns),
+                    OpenPoolVacate::Skip => {
+                        if require_idle { wait(COMPUTE_OPEN_IDLE_NS); }
                     }
                 }
-                OpenPoolVacate::Wait(rem_ns) => {
-                    next_wait_ns = Some(next_wait_ns.map_or(rem_ns, |w| w.min(rem_ns)));
-                }
-                OpenPoolVacate::Skip => {
-                    if require_idle {
-                        next_wait_ns = Some(
-                            next_wait_ns
-                                .map_or(COMPUTE_OPEN_IDLE_NS, |w| w.min(COMPUTE_OPEN_IDLE_NS)),
-                        );
-                    }
-                }
+            };
+            if let Some(sc) = g.sksm_compute.as_deref_mut() {
+                eval(sc, &q.stamp_slot);
+            }
+            for sib in g.sksm_siblings.iter_mut() {
+                eval(&mut sib.graph, &sib.slot);
             }
             true
         });
@@ -110,131 +198,83 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
     (vacated_len, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
 }
 
-/// Where an open wide render pool stands for [`vacate_open_g17p_render_pools`], and when its
-/// graph last installed it or published a render on it; `None` when the queue holds no wide
-/// render pool (any more).
-pub(super) fn g17p_render_pool_vacate_state(
-    fw: &Firmware, q: &Queue, g: &QueueInner,
-) -> Option<(OpenComputePoolVacateState, u64)> {
-    let sr = g.sksm_render.as_deref().filter(|sr| sr.holds_wide_plan_pool())?;
-    let state = OpenComputePoolVacateState {
-        has_grown_pool: true,
-        open: g.closed == Closed::Open && !g.destroyed,
-        claimed: q.g17p_claimed(true),
-        has_backlog: g.kept_any(),
-        drained: sr.is_drained(),
-        pool_settled: sr.pool_settled(),
-        killed: sr.ctx.killed(),
-        channel_ack_pending: fw.channel_ack_pending(&sr.qids(), true),
-        traversal_running: q.render_stamp_slot.traversal_running(),
-        restart_pending: q.render_stamp_slot.kept_since().is_some(),
-    };
-    Some((state, sr.plan_pool_last_pub_ns))
-}
-
 /// The least recently used of `candidates` (last use, owner): the pool pressure reclaim gives
 /// back first.
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn g17p_render_pool_pressure_pick<T: Copy>(
     candidates: impl IntoIterator<Item = (u64, T)>,
 ) -> Option<T> {
     candidates.into_iter().min_by_key(|&(last_pub, _)| last_pub).map(|(_, owner)| owner)
 }
 
-/// Gives back the USC backing of open wide G17P render pools (T6041, 98 MiB each), as
-/// [`vacate_idle_open_g17p_compute_pools`] does for compute pools. Every open client that ever
-/// rendered otherwise keeps its pool in the shared G17P pool window until its queue closes, and
-/// about 30 such pools fill the window, after which new render pools fail with ENOSPC.
-///
-/// With `require_idle` (the idle-shrink pass) every pool whose graph has published no render
-/// for [`COMPUTE_OPEN_IDLE_NS`] goes back, and the result says when to look again. Without it (a
-/// G17P pool placement found the window full) only the least recently used pool that may go
-/// goes back, so the caller can retry its placement after each one. A pool goes back only from
-/// a drained, unclaimed graph with no backlog, no pending kill, channel ack or restart, and
-/// only after the firmware acknowledged the release of its free list
-/// ([`SksmRenderGraph::vacate_wide_plan_pool`]); the next render of that graph installs a fresh
-/// pool before it is published, under the same claim that keeps this pass away.
-pub(crate) fn vacate_open_g17p_render_pools(
+/// Gives back idle dynamic render pools across all SKSM chips (M5/M6 and G17P) during the
+/// periodic idle-shrink pass. A pool goes back only from a drained, unclaimed graph with no
+/// backlog, no pending kill, channel ack, install item, or restart, and only after firmware
+/// acknowledged the free-list release (`SksmRenderGraph::vacate_plan_pool`).
+pub(crate) fn vacate_open_sksm_render_pools(
     fw: &Firmware, exclude: Option<*const Queue>, require_idle: bool,
 ) -> (usize, Option<Delta>) {
-    if !fw.is_g17p() || !fw.is_healthy() || fw.is_classic_recovering() {
+    if !fw.is_sksm() || !fw.is_healthy() || fw.is_classic_recovering()
+        || fw.is_sleep_paused_or_parked()
+    {
         return (0, None);
     }
     type Vacated = (GrownPool, Arc<Vm>);
     let mut vacated: KVec<Vacated> =
-        KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
+        KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS * RENDER_PAIRS_MAX, GFP_KERNEL)
+            .unwrap_or_default();
     let mut vacated_len = 0usize;
     let mut next_wait_ns: Option<u64> = None;
     let mut wait = |ns: u64| next_wait_ns = Some(next_wait_ns.map_or(ns, |w| w.min(ns)));
     let now = shim::coarse_now_ns();
     {
-        let mut owners = fw.g17p_render_pool_owners().lock();
-        let mut take = |owners: &mut KVec<SiblingOwner>, i: usize, q: &Queue, g: &mut QueueInner| {
-            let Some(old) = g.sksm_render.as_deref_mut()
-                .and_then(|sr| sr.vacate_wide_plan_pool(require_idle))
-            else { return false; };
-            owners.swap_remove(i);
-            if let Err(err) = vacated.push_within_capacity((old, q.vm.clone())) {
-                let (old, vm) = err.0;
-                vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
-                drop(old);
-            }
-            vacated_len += 1;
-            true
-        };
-        let mut pressure: Option<(u64, *const Queue)> = None;
+        let mut owners = fw.sksm_park_owners().lock();
         for_each_pool_owner(&mut *owners, || fw.is_classic_recovering(), |owners, i| {
             let qp = owners[i].0;
             if exclude.is_some_and(|ex| core::ptr::eq(qp, ex)) {
                 return true;
             }
-            // SAFETY: a queue in `g17p_render_pool_owners` stays alive until it removes itself
-            // under this same lock in `Queue::drop` (`unclaim_g17p_pools`).
+            // SAFETY: a queue in `sksm_park_owners` stays alive until it removes itself
+            // under this same lock in `Queue::drop` / `close_for_open_client`.
             let q = unsafe { &*qp };
             let Some(mut g) = q.inner.try_lock() else {
                 if require_idle { wait(1_000_000_000); }
                 return true;
             };
-            let Some((state, last_pub)) = g17p_render_pool_vacate_state(fw, q, &g) else {
-                drop(g);
-                owners.swap_remove(i);
-                return false;
+            let open = g.closed == Closed::Open && !g.destroyed;
+            let has_backlog = g.kept_any();
+            let claimed = q.g17p_claimed(true);
+            let mut eval = |sr: &mut SksmRenderGraph, slot: &StampSlot| {
+                let Some((state, last_pub)) =
+                    sksm_render_pool_vacate_state(fw, sr, slot, open, claimed, has_backlog)
+                else {
+                    return;
+                };
+                match g17p_open_compute_pool_vacate_due(state, now, last_pub, require_idle) {
+                    OpenPoolVacate::VacateNow => {
+                        if vacated.len() == vacated.capacity() {
+                            if require_idle { wait(1_000_000_000); }
+                            return;
+                        }
+                        if let Some(old) = sr.vacate_plan_pool(require_idle) {
+                            let _ = vacated.push_within_capacity((old, q.vm.clone()));
+                            vacated_len += 1;
+                        }
+                    }
+                    OpenPoolVacate::Wait(rem_ns) => wait(rem_ns),
+                    OpenPoolVacate::Skip => {
+                        if require_idle { wait(COMPUTE_OPEN_IDLE_NS); }
+                    }
+                }
             };
-            match g17p_open_compute_pool_vacate_due(state, now, last_pub, require_idle) {
-                OpenPoolVacate::VacateNow if require_idle => {
-                    return !take(owners, i, q, &mut *g);
-                }
-                OpenPoolVacate::VacateNow => {
-                    pressure = g17p_render_pool_pressure_pick(
-                        Iterator::chain(
-                            pressure.map(|p| (p.0, p)).into_iter(),
-                            [(last_pub, (last_pub, qp))],
-                        ),
-                    );
-                }
-                OpenPoolVacate::Wait(rem_ns) => {
-                    wait(rem_ns);
-                }
-                OpenPoolVacate::Skip => {
-                    if require_idle { wait(COMPUTE_OPEN_IDLE_NS); }
-                }
+            if let Some(sr) = g.sksm_render.as_deref_mut() {
+                eval(sr, &q.render_stamp_slot);
+            }
+            if let Some(sib) = g.render_sibling.as_mut() {
+                eval(&mut sib.graph, &sib.slot);
             }
             true
         });
-        /* Pressure: look at the least recently used candidate again, under its lock. */
-        if let Some((_, qp)) = pressure {
-            if let Some(i) = owners.iter().position(|o| core::ptr::eq(o.0, qp)) {
-                // SAFETY: as above; `qp` is still in the list under its lock.
-                let q = unsafe { &*qp };
-                if let Some(mut g) = q.inner.try_lock() {
-                    let due = g17p_render_pool_vacate_state(fw, q, &g).map(|(state, last_pub)| {
-                        g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
-                    });
-                    if due == Some(OpenPoolVacate::VacateNow) {
-                        take(&mut *owners, i, q, &mut *g);
-                    }
-                }
-            }
-        }
     }
     for (old, vm) in vacated {
         vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
@@ -245,6 +285,207 @@ pub(crate) fn vacate_open_g17p_render_pools(
         fw.progress_notify();
     }
     (vacated_len, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SksmPoolVictim {
+    PrimaryRender(*const Queue),
+    PrimaryCompute(*const Queue),
+    SiblingRender(*const Queue),
+    SiblingCompute(*const Queue, usize),
+}
+
+/// Vacates a single drained idle SKSM pool (releasing its firmware freelist under the kick gate
+/// without holding `sksm_pool_arenas` or `sksm_park_turn`) and returns `(old_pool, vm, is_render)`
+/// so the caller can unmap, drop (freeing VA), and immediately reserve VA under `sksm_park_turn`.
+///
+/// When `siblings_only` is true, considers only optional sibling pools (render pair 1 and compute
+/// siblings), including the caller's own idle render sibling when the caller is preparing its
+/// mandatory primary render pair 0. When false, considers primary render and compute pools of
+/// other open clients, picking the oldest (least recently used) candidate first.
+pub(super) fn vacate_one_sksm_pool(
+    fw: &Firmware,
+    caller: *const Queue,
+    caller_render: bool,
+    siblings_only: bool,
+) -> Option<(GrownPool, Arc<Vm>, bool)> {
+    if !fw.is_sksm() || !fw.is_healthy() || fw.is_classic_recovering()
+        || fw.is_sleep_paused_or_parked()
+    {
+        return None;
+    }
+    let _gate = fw.try_enter_kick_gate()?;
+    if fw.is_sleep_paused_or_parked() {
+        return None;
+    }
+    let now = shim::coarse_now_ns();
+    let owners = fw.sksm_park_owners().lock();
+    let mut best: Option<SksmPoolCandidate<SksmPoolVictim>> = None;
+    let mut consider = |cand: SksmPoolCandidate<SksmPoolVictim>| {
+        if let Some(prev) = best {
+            if sksm_pool_pressure_pick([prev, cand]) == Some(cand.target) {
+                best = Some(cand);
+            }
+        } else {
+            best = Some(cand);
+        }
+    };
+    for o in owners.iter() {
+        if fw.is_classic_recovering() {
+            return None;
+        }
+        let qp = o.0;
+        let is_caller = core::ptr::eq(qp, caller);
+        if is_caller && !(siblings_only && caller_render) {
+            continue;
+        }
+        // SAFETY: `qp` stays alive until `Queue::drop` removes it under `owners`.
+        let q = unsafe { &*qp };
+        let Some(g) = q.inner.try_lock() else { continue; };
+        let open = g.closed == Closed::Open && !g.destroyed;
+        if siblings_only {
+            if let Some(sib) = g.render_sibling.as_ref() {
+                let claimed = if is_caller { false } else { q.g17p_claimed(true) };
+                let has_backlog = g.kept_any();
+                if let Some((state, last_pub)) = sksm_render_pool_vacate_state(
+                    fw, &sib.graph, &sib.slot, open, claimed, has_backlog,
+                ) {
+                    if g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
+                        == OpenPoolVacate::VacateNow
+                    {
+                        consider(SksmPoolCandidate {
+                            sibling: true,
+                            last_pub_ns: last_pub,
+                            target: SksmPoolVictim::SiblingRender(qp),
+                        });
+                    }
+                }
+            }
+            if !is_caller {
+                let claimed = q.g17p_claimed(false);
+                let has_backlog = g.kept_any();
+                for (si, sib) in g.sksm_siblings.iter().enumerate() {
+                    if let Some((state, last_pub)) = sksm_comp_pool_vacate_state(
+                        fw, &sib.graph, &sib.slot, open, claimed, has_backlog,
+                    ) {
+                        if g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
+                            == OpenPoolVacate::VacateNow
+                        {
+                            consider(SksmPoolCandidate {
+                                sibling: true,
+                                last_pub_ns: last_pub,
+                                target: SksmPoolVictim::SiblingCompute(qp, si),
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            let has_backlog = g.kept_any();
+            if let Some(sr) = g.sksm_render.as_deref() {
+                if let Some((state, last_pub)) = sksm_render_pool_vacate_state(
+                    fw, sr, &q.render_stamp_slot, open, q.g17p_claimed(true), has_backlog,
+                ) {
+                    if g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
+                        == OpenPoolVacate::VacateNow
+                    {
+                        consider(SksmPoolCandidate {
+                            sibling: false,
+                            last_pub_ns: last_pub,
+                            target: SksmPoolVictim::PrimaryRender(qp),
+                        });
+                    }
+                }
+            }
+            if let Some(sc) = g.sksm_compute.as_deref() {
+                if let Some((state, last_pub)) = sksm_comp_pool_vacate_state(
+                    fw, sc, &q.stamp_slot, open, q.g17p_claimed(false), has_backlog,
+                ) {
+                    if g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
+                        == OpenPoolVacate::VacateNow
+                    {
+                        consider(SksmPoolCandidate {
+                            sibling: false,
+                            last_pub_ns: last_pub,
+                            target: SksmPoolVictim::PrimaryCompute(qp),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let victim = best?.target;
+    let qp = match victim {
+        SksmPoolVictim::PrimaryRender(p)
+        | SksmPoolVictim::PrimaryCompute(p)
+        | SksmPoolVictim::SiblingRender(p)
+        | SksmPoolVictim::SiblingCompute(p, _) => p,
+    };
+    let is_caller = core::ptr::eq(qp, caller);
+    // SAFETY: `qp` is still in `owners` while we hold the lock.
+    let q = unsafe { &*qp };
+    let mut g = q.inner.try_lock()?;
+    let open = g.closed == Closed::Open && !g.destroyed;
+    let (old, is_render) = match victim {
+        SksmPoolVictim::SiblingRender(_) => {
+            let claimed = if is_caller { false } else { q.g17p_claimed(true) };
+            let has_backlog = g.kept_any();
+            let sib = g.render_sibling.as_mut()?;
+            let (state, last_pub) = sksm_render_pool_vacate_state(
+                fw, &sib.graph, &sib.slot, open, claimed, has_backlog,
+            )?;
+            if g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
+                != OpenPoolVacate::VacateNow
+            {
+                return None;
+            }
+            (sib.graph.vacate_plan_pool(false)?, true)
+        }
+        SksmPoolVictim::SiblingCompute(_, si) => {
+            let claimed = q.g17p_claimed(false);
+            let has_backlog = g.kept_any();
+            let sib = g.sksm_siblings.get_mut(si)?;
+            let (state, last_pub) = sksm_comp_pool_vacate_state(
+                fw, &sib.graph, &sib.slot, open, claimed, has_backlog,
+            )?;
+            if g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
+                != OpenPoolVacate::VacateNow
+            {
+                return None;
+            }
+            (sib.graph.vacate_grown_pool()?, false)
+        }
+        SksmPoolVictim::PrimaryRender(_) => {
+            let claimed = q.g17p_claimed(true);
+            let has_backlog = g.kept_any();
+            let sr = g.sksm_render.as_deref_mut()?;
+            let (state, last_pub) = sksm_render_pool_vacate_state(
+                fw, sr, &q.render_stamp_slot, open, claimed, has_backlog,
+            )?;
+            if g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
+                != OpenPoolVacate::VacateNow
+            {
+                return None;
+            }
+            (sr.vacate_plan_pool(false)?, true)
+        }
+        SksmPoolVictim::PrimaryCompute(_) => {
+            let claimed = q.g17p_claimed(false);
+            let has_backlog = g.kept_any();
+            let sc = g.sksm_compute.as_deref_mut()?;
+            let (state, last_pub) = sksm_comp_pool_vacate_state(
+                fw, sc, &q.stamp_slot, open, claimed, has_backlog,
+            )?;
+            if g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
+                != OpenPoolVacate::VacateNow
+            {
+                return None;
+            }
+            (sc.vacate_grown_pool()?, false)
+        }
+    };
+    let vm = q.vm.clone();
+    Some((old, vm, is_render))
 }
 
 /// Logs live G17P render/sibling/compute pools, their `page_pool_desc` rows, and recent vacated
@@ -444,15 +685,42 @@ pub(crate) const fn second_graph_serves(park: Park, pairs: usize) -> bool {
     matches!(park, Park::Render) && pairs > 1
 }
 
-/// The render graphs a queue starts work on: also its second one if it has it (`claimed`), unless
-/// a queue waits for its first (`awaited`). That lets the second ones run dry, so that
-/// [`Queue::reclaim_render_siblings`] finds an idle one also among queues that never rest.
-pub(crate) const fn usable_render_pairs(claimed: bool, awaited: bool) -> usize {
-    if claimed && !awaited { 2 } else { 1 }
+/// Single readiness predicate for an SKSM render pair before scheduling a render onto it.
+#[inline]
+pub(crate) const fn sksm_render_pair_ready(
+    has_bulk: bool,
+    targets_hold: bool,
+    need_mesh: bool,
+    has_mesh: bool,
+    pool_holds: bool,
+) -> bool {
+    has_bulk && targets_hold && (!need_mesh || has_mesh) && pool_holds
+}
+
+/// Whether parallel render demand warrants claiming and building optional render sibling pair 1.
+#[inline]
+pub(crate) const fn render_sibling_demand(
+    in_flight_0: usize,
+    render_backlog_nonempty: bool,
+    independent_burst: bool,
+) -> bool {
+    independent_burst || in_flight_0 > 0 || render_backlog_nonempty
+}
+
+/// The render graphs a queue starts work on: also its second one if it is claimed, ready for the
+/// current render (`sibling_ready`), and no queue waits for its first (`awaited`). That lets
+/// second graphs run dry under slot contention and cleanly falls back to pair 0 whenever an
+/// optional sibling's bulk, targets, mesh storage, or pool is not ready.
+pub(crate) const fn usable_render_pairs(
+    claimed: bool,
+    awaited: bool,
+    sibling_ready: bool,
+) -> usize {
+    if claimed && !awaited && sibling_ready { 2 } else { 1 }
 }
 
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
-/// back now: under the gates [`vacate_open_g17p_render_pools`] uses for a pool, on an open queue
+/// back now: under the gates [`vacate_open_sksm_render_pools`] uses for a pool, on an open queue
 /// with no submit claim and no backlog whose graph is drained and whose stamps all retired, with
 /// no pending kill, channel ack, timestamp query or restart, and no sibling of that engine.
 pub(super) fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Option<u64> {
@@ -467,7 +735,8 @@ pub(super) fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Par
             if g.render_sibling.is_some() || g.render_sibling_claimed { return None; }
             let sr = g.sksm_render.as_deref()?;
             (
-                idle && sr.is_drained() && sr.pool_settled(), sr.ctx.killed(),
+                idle && sr.is_drained() && sr.pool_settled() && sr.m5_install_end.is_none(),
+                sr.ctx.killed(),
                 fw.channel_ack_pending(&sr.qids(), true),
             )
         }
@@ -476,7 +745,8 @@ pub(super) fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Par
             match g.sksm_compute.as_deref() {
                 None => (idle, false, false),
                 Some(sc) => (
-                    idle && sc.is_drained() && sc.pool_settled(), sc.ctx.killed(),
+                    idle && sc.is_drained() && sc.pool_settled() && sc.m5_install_end.is_none(),
+                    sc.ctx.killed(),
                     fw.channel_ack_pending(&[sc.qid], true),
                 ),
             }
@@ -491,7 +761,7 @@ pub(super) fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Par
         pool_settled: true,
         killed,
         channel_ack_pending: acks,
-        traversal_running: slot.traversal_running(),
+        traversal_running: !q.spec.is_m5_family() && slot.traversal_running(),
         restart_pending: slot.kept_since().is_some(),
     };
     let last = g.last_use_ns[usize::from(park == Park::Render)];
@@ -513,7 +783,11 @@ pub(super) fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Par
 /// and its kick.
 /// The caller holds the kick gate. Returns whether a render graph slot or QID came free.
 pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) -> bool {
-    if !fw.is_g17p() || !fw.is_healthy() || fw.is_classic_recovering() { return false; }
+    if !fw.is_sksm() || !fw.is_healthy() || fw.is_classic_recovering()
+        || fw.is_sleep_paused_or_parked()
+    {
+        return false;
+    }
     let owners = fw.sksm_park_owners().lock();
     let mut pick: Option<(u64, *const Queue)> = None;
     for o in owners.iter() {
@@ -1149,25 +1423,11 @@ impl Queue {
         };
         // Discard reclaimed bulk objects and TVB extensions strictly outside `self.inner`
         // (while still holding `_kick_guard`) to preserve lock ordering with `self.vm.inner`.
-        let mut drop_g17p_comp_claim = false;
         for reclaimed in comp_reclaimed.into_iter().flatten() {
-            if reclaimed.grown_pool.is_some() && !self.spec.is_m5_family() {
-                drop_g17p_comp_claim = true;
-            }
             reclaimed.discard(&self.vm);
         }
-        if drop_g17p_comp_claim {
-            self.unclaim_g17p_comp_pool();
-        }
-        let mut drop_g17p_render_claim = false;
         for reclaimed in rend_reclaimed.into_iter().flatten() {
-            if reclaimed.plan_pool.is_some() && !self.spec.is_m5_family() {
-                drop_g17p_render_claim = true;
-            }
             reclaimed.discard(&self.vm);
-        }
-        if drop_g17p_render_claim {
-            self.unclaim_g17p_render_pool();
         }
         for exts in discarded.into_iter().flatten() {
             for ext in exts {

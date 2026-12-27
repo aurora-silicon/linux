@@ -35,7 +35,7 @@ use crate::shim::{self, AppleMbox, IoRegion};
 use crate::t6040_v26b123 as v26;
 use crate::target::tvb::HeapHistory;
 use crate::target::{
-    target_arena_end, target_arena_start, tvb, VaArena, M5_POOL_ARENA_START,
+    target_arena_end, target_arena_start, tvb, PoolArenaStats, VaArena,
 };
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW,
@@ -718,14 +718,9 @@ pub(crate) struct Firmware {
     first_graph_waits: AtomicU32,
     #[pin]
     render_sibling_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
-    #[pin]
-    g17p_comp_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
-    /// Open queues holding a wide G17P render pool (T6041,
-    /// `queue::vacate_open_g17p_render_pools`).
-    #[pin]
-    g17p_render_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
-    /// Open G17P queues, whose idle render graph or compute QID another client may park
-    /// (`queue::park_idle_queue`).
+    /// Open SKSM queues (M5/M6 and G17P), whose idle dynamic pools, render graph, or compute QID
+    /// another client may vacate or park under pressure (`queue::vacate_one_sksm_pool`,
+    /// `queue::park_idle_queue`).
     #[pin]
     sksm_park_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     /// Held by the client that parks an idle queue's graph or QID until its own checkout took
@@ -735,9 +730,7 @@ pub(crate) struct Firmware {
     #[pin]
     sksm_target_arena: Mutex<VaArena>,
     #[pin]
-    m5_pool_arena: Mutex<VaArena>,
-    #[pin]
-    sksm_render_pool_arena: Mutex<VaArena>,
+    sksm_pool_arenas: Mutex<[VaArena; 2]>,
     #[pin]
     sksm_tvb_queue: SpinLockIrq<KBox<TvbGrowQueue>>,
     #[pin]

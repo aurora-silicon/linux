@@ -511,24 +511,19 @@ impl SksmRenderGraph {
         self.plan_pool_last_pub_ns = shim::coarse_now_ns();
         Ok(old)
     }
-    /// Whether this graph holds a wide G17P render pool (`PbLayout::wide_render_pool`, T6041):
-    /// one placed in the shared G17P pool window with no fixed pool under it.
-    pub(super) fn holds_wide_plan_pool(&self) -> bool {
-        !self.is_m5 && self.pb_layout.wide_render_pool && self.plan_pool.is_some()
+    /// Whether this graph holds a dynamic render pool (`plan_pool`) placed in the shared SKSM
+    /// pool arena (M5/M6 render pools, wide G17P render pools, or grown G17P RT render pools).
+    pub(super) fn holds_dynamic_plan_pool(&self) -> bool {
+        self.plan_pool.is_some()
     }
-    /// Takes back a wide render pool from a drained graph, as the queue-close path gives it back
-    /// (`release_sksm_render`, `reset_for_pool`): the firmware acknowledges the release of the
-    /// free list the last render used before anything is unmapped, and the generation moves on
-    /// so the next render reconfigures the graph. The firmware keeps the page-pool row of this
-    /// free-list slot, as after a close, and reads it only for renders on this slot; the next
-    /// render first installs a fresh pool (`install_render_pool_unlocked`), as on the graph's
-    /// first render. The caller unmaps the returned pool.
     /// Before a park ([`park_idle_queue`]): releases the free list of this drained graph in
     /// place, as before a pool goes back, so its release at the park needs nothing more of the
     /// firmware and cannot end in a quarantine that kills the still-open client's context.
     /// False, and the graph stays with its queue, when the firmware did not acknowledge.
     pub(super) fn settle_for_park(&mut self) -> bool {
-        if !self.is_drained() || !self.pool_settled() { return false; }
+        if !self.is_drained() || !self.pool_settled() || self.m5_install_end.is_some() {
+            return false;
+        }
         if self.plan_pool_used {
             if !self.release_freelist_if_needed() { return false; }
             self.fl_gen = next_freelist_gen(self.fl_gen);
@@ -537,8 +532,18 @@ impl SksmRenderGraph {
         }
         true
     }
-    pub(super) fn vacate_wide_plan_pool(&mut self, idle: bool) -> Option<GrownPool> {
-        if !self.holds_wide_plan_pool() || !self.is_drained() || !self.pool_settled() {
+    /// Takes back a dynamic render pool from a drained graph across all SKSM chips (M5/M6 and
+    /// G17P): firmware acknowledges the free-list release before anything is unmapped, the
+    /// generation advances so the next render reconfigures the graph, and on non-wide G17P the
+    /// fixed default pool is reinstalled. The caller unmaps and drops the returned pool outside
+    /// the queue lock.
+    pub(super) fn vacate_plan_pool(&mut self, idle: bool) -> Option<GrownPool> {
+        if !self.holds_dynamic_plan_pool()
+            || self.bulk.is_none()
+            || !self.is_drained()
+            || !self.pool_settled()
+            || self.m5_install_end.is_some()
+        {
             return None;
         }
         if self.plan_pool_used {
@@ -547,21 +552,54 @@ impl SksmRenderGraph {
             self.needs_reconfig = true;
             self.plan_pool_used = false;
         }
+        self.fw.clear_idle_fl_slot(self.slot_id);
+        if !self.is_m5 && !self.pb_layout.wide_render_pool {
+            if let Some(pool) = self.layout().pool() {
+                pool.reinstall_g17p_submitted(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+                self.fl_synced_rgen = self.fw.reset_generation();
+                self.fw.sync_and_tlbi_fw();
+            }
+        }
         let old = self.plan_pool.take();
-        if let Some(ref p) = old {
-            let kind = if idle {
-                crate::fw::VacatedPoolKind::RenderIdleVacate
-            } else {
-                crate::fw::VacatedPoolKind::RenderPressureVacate
-            };
-            self.fw.note_vacated_pool(
-                self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes, kind,
-            );
+        self.plan_pool_last_pub_ns = 0;
+        if !self.is_m5 {
+            if let Some(ref p) = old {
+                let kind = if idle {
+                    crate::fw::VacatedPoolKind::RenderIdleVacate
+                } else {
+                    crate::fw::VacatedPoolKind::RenderPressureVacate
+                };
+                self.fw.note_vacated_pool(
+                    self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes, kind,
+                );
+            }
         }
         old
     }
     pub(super) fn plan_pool_holds(&self, geometry: &PoolGeometry) -> bool {
         self.plan_pool.as_ref().is_some_and(|p| p.blocks >= geometry.blocks)
+    }
+    /// Whether this render graph has every backing resource ready to execute a render with
+    /// `layout`, `need_mesh`, and pool requirement (`m5_need` on M5/M6, `g17p_need` on G17P).
+    pub(super) fn ready_for_render(
+        &self,
+        layout: &SksmTargetLayout,
+        need_mesh: bool,
+        m5_need: Option<&PoolGeometry>,
+        g17p_need: usize,
+    ) -> bool {
+        let pool_holds = if self.is_m5 {
+            m5_need.is_none_or(|g| self.plan_pool_holds(g))
+        } else {
+            g17p_need == 0 || self.g17p_pool_blocks() >= g17p_need
+        };
+        sksm_render_pair_ready(
+            self.bulk.is_some(),
+            self.targets.holds(layout),
+            need_mesh,
+            self.mesh_storage.is_some(),
+            pool_holds,
+        )
     }
     pub(super) fn note_heap(
         &self, kind: tvb::HeapEventKind, since: u64, blocks: usize, added: usize, granted: bool,
@@ -1172,8 +1210,7 @@ impl SksmRenderGraph {
     }
     #[inline(never)]
     pub(super) fn init_buffers(
-        &mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, spec: &ChipSpec,
-        policy: &SksmPolicy, owner_pid: u32, ctx: &Arc<SksmContext>,
+        &mut self, spec: &ChipSpec, policy: &SksmPolicy, owner_pid: u32, ctx: &Arc<SksmContext>,
     ) {
         let pb_bytes = self.pb_layout.bytes();
         let mut block_gvas = [0u64; 48];
@@ -1190,15 +1227,6 @@ impl SksmRenderGraph {
             );
         }
         self.pb_graph.clean_all();
-        self._retained_charge = charge_retained(
-            ddev,
-            &[
-                &self.ta_kick_ring, &self.fs_kick_ring, &self.descriptors, &self.queues,
-                &self.ta_support, &self.fs_support, &self.records, &self.pb_graph, &self.metrics,
-                &self.fl_ctrl, &self.fl_state,
-            ],
-            &[],
-        );
         self.ta_support.clean_all();
         self.fs_support.clean_all();
         let [ta_qva, fs_qva] = Self::seed_queues(
@@ -1234,7 +1262,7 @@ impl SksmRenderGraph {
         let fw_qids = fw.clone();
         let zero_charge =
             ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, 0));
-        let g = KBox::try_init(
+        let mut g = KBox::try_init(
             try_init!(Self {
                 ta_kick_ring: fw_ref.alloc_fw_obj_with_lower_wc_nosync(
                     ta_kick_bytes as usize, ta_kick_gva,
@@ -1307,6 +1335,15 @@ impl SksmRenderGraph {
             }? Error),
             GFP_KERNEL,
         )?;
+        g._retained_charge = charge_retained(
+            ddev,
+            &[
+                &g.ta_kick_ring, &g.fs_kick_ring, &g.descriptors, &g.queues,
+                &g.ta_support, &g.fs_support, &g.records, &g.pb_graph, &g.metrics,
+                &g.fl_ctrl, &g.fl_state,
+            ],
+            &[],
+        );
         Ok(g)
     }
     #[inline(never)]
@@ -1327,7 +1364,7 @@ impl SksmRenderGraph {
             self.template = Some(template::TemplateSlot::new_for_variant(variant)?);
         }
         self.bulk = Some(SksmRenderBulk::new(ddev, fw, lay)?);
-        self.init_buffers(ddev, spec, policy, owner_pid, ctx);
+        self.init_buffers(spec, policy, owner_pid, ctx);
         Ok(())
     }
     #[inline(never)]

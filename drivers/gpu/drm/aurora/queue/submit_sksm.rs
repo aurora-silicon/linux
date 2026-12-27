@@ -1367,14 +1367,43 @@ impl Queue {
         pair
     }
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn choose_sksm_render_pair(
-        &self, g: &mut QueueInner, cmd: &DecodedCmd, cmds: &[DecodedCmd], ci: usize,
-        from_ring: bool, unclaim_sibling: &mut bool,
-    ) -> usize {
-        if self.render_pairs <= 1 { return 0; }
+        &self,
+        g: &mut QueueInner,
+        cmd: &DecodedCmd,
+        layout: &SksmTargetLayout,
+        cmds: &[DecodedCmd],
+        ci: usize,
+        from_ring: bool,
+        unclaim_sibling: &mut bool,
+    ) -> Result<usize> {
+        if self.render_pairs <= 1 {
+            return Ok(0);
+        }
+        let sibling_ready = if let Some(sib) = g.render_sibling.as_ref() {
+            let need_mesh = self.spec.is_m5_family()
+                && cmd.has_resources
+                && cmd.render_plan.mesh_class == resources::MESH_CLASS_TASK;
+            let m5_need = if self.spec.is_m5_family() {
+                Some(self.m5_render_need(cmd)?)
+            } else {
+                None
+            };
+            let g17p_need = if self.spec.is_m5_family() {
+                0
+            } else {
+                self.g17p_render_need()?
+            };
+            sib.graph.ready_for_render(layout, need_mesh, m5_need.as_ref(), g17p_need)
+        } else {
+            false
+        };
         let join = self.find_sksm_render_join(g, cmd);
-        let spread = g.render_sibling.is_some() && independent_render_burst(cmds, ci);
-        self.pick_render_pair(g, join, spread, from_ring, unclaim_sibling).unwrap_or(0)
+        let burst = independent_render_burst(cmds, ci);
+        Ok(self
+            .pick_render_pair(g, join, burst, sibling_ready, from_ring, unclaim_sibling)
+            .unwrap_or(0))
     }
 
     pub(super) fn compute_pending_of(&self, g: &QueueInner) -> [Option<Fence>; COMPUTE_CHANNELS_MAX] {
@@ -1528,7 +1557,12 @@ impl Queue {
         )
     }
     pub(super) fn pick_render_pair(
-        &self, g: &mut QueueInner, join: Option<usize>, spread: bool, from_kick: bool,
+        &self,
+        g: &mut QueueInner,
+        join: Option<usize>,
+        burst: bool,
+        sibling_ready: bool,
+        from_kick: bool,
         unclaim_sibling: &mut bool,
     ) -> Option<usize> {
         let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
@@ -1536,22 +1570,25 @@ impl Queue {
         pairs[0] = (own.in_flight(), g.render_order[0], own.sustained());
         if let Some(sib) = g.render_sibling.as_ref() {
             pairs[1] = (sib.slot.in_flight(), g.render_order[1], sib.slot.sustained());
-        } else if !g.render_sibling_claimed && pairs[0].0 == 0 {
-            g.render_sibling_claimed = self.try_claim_render_sibling();
-        }
-        let held = usable_render_pairs(
-            g.render_sibling_claimed, self.fw.first_graph_waits().load(Ordering::Acquire) != 0,
-        );
-        let spread = spread && g.render_sibling.is_some();
-        let mut pair =
-            render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
-        if pair == 1 && g.render_sibling.is_none() {
-            if !from_kick {
+        } else if !from_kick {
+            if g.render_sibling_claimed {
                 *unclaim_sibling = true;
                 g.render_sibling_claimed = false;
             }
-            pair = 0;
+        } else if !g.render_sibling_claimed
+            && shim::timer_ns() >= g.render_sibling_backoff_until
+            && render_sibling_demand(pairs[0].0, !g.backlog[LANE_RENDER].is_empty(), burst)
+        {
+            g.render_sibling_claimed = self.try_claim_render_sibling();
         }
+        let held = usable_render_pairs(
+            g.render_sibling_claimed,
+            self.fw.first_graph_waits().load(Ordering::Acquire) != 0,
+            sibling_ready,
+        );
+        let spread = burst && held > 1;
+        let pair =
+            render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
         g.render_seq = g.render_seq.wrapping_add(1);
         g.render_order[pair] = g.render_seq;
         Some(pair)
