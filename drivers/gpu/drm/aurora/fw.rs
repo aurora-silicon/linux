@@ -57,6 +57,8 @@ mod submit;
 mod telemetry;
 mod tier3;
 
+pub(crate) use self::classic::CLASSIC_MAX_COMP_RING_ENTRIES;
+
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::boot::{
     sksm_j813_defer_eps, sksm_v26b123_defer_eps, SksmGatingClear, sksm_gating_clear_stage,
@@ -65,8 +67,7 @@ pub(crate) use self::boot::{
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic::{
     CL_PIPE_SCRATCH_BYTES, CL_PIPE_CACHED_BYTES, CL_WORK_BASE_GVA, CL_WORK_TOTAL_BYTES,
-    CLASSIC_MAX_COMP_RING_ENTRIES, CL_R_GRAPH_BYTES, CL_R_CACHED_BYTES, CL_R_TA_JOB_LIST_OFF,
-    CL_R_WORK_BASE_GVA,
+    CL_R_GRAPH_BYTES, CL_R_CACHED_BYTES, CL_R_TA_JOB_LIST_OFF, CL_R_WORK_BASE_GVA,
     CL_R_WORK_TOTAL_BYTES, CLASSIC_ACTIVITY_PAGE, classic_comp_ring_ready,
     CLASSIC_RENDER_TRIM_IDLE, classic_stamp_done, classic_pipe_reclaimable, PairLease,
     pair_lease, classic_pair_ready, classic_pair_pick, CachedPairStep, cached_pair_step_ex,
