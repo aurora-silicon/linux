@@ -216,6 +216,7 @@ pub(crate) fn service(
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct XarmRequest {
     pub(crate) tag: u8,
     pub(crate) opcode: u8,

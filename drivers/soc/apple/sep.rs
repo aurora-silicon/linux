@@ -110,7 +110,7 @@ pub(crate) use sep_ool::{
 pub(crate) use sep_scrd::{ScrdProbe, SCRD_TIMEOUT_MS};
 pub(crate) use sep_work::{
     cancel_arc_delayed_work, cancel_arc_work, publish_slot, ENROL_WORK_ID, LATE_ATTACH_WORK_ID,
-    PNON_WORK_ID, SETTLE_WORK_ID, STAC_WORK_ID, VERIFY_WORK_ID,
+    PNON_WORK_ID, SETTLE_WORK_ID, STAC_WORK_ID, VERIFY_WORK_ID, XARM_WORK_ID,
 };
 use sep_xarm::XarmState;
 
@@ -877,6 +877,9 @@ struct SepData {
     rx_work: Work<SepData>,
 
     #[pin]
+    xarm_work: Work<SepData, XARM_WORK_ID>,
+
+    #[pin]
     settle_work: DelayedWork<SepData, SETTLE_WORK_ID>,
 
     #[pin]
@@ -897,6 +900,7 @@ struct SepData {
 
 impl_has_work! {
     impl HasWork<Self, 0> for SepData { self.rx_work }
+    impl HasWork<Self, XARM_WORK_ID> for SepData { self.xarm_work }
     impl HasWork<Self, ENROL_WORK_ID> for SepData { self.enrol_work }
     impl HasWork<Self, VERIFY_WORK_ID> for SepData { self.verify_work }
     impl HasWork<Self, STAC_WORK_ID> for SepData { self.stac_work }
@@ -1268,6 +1272,7 @@ impl SepData {
                 deletion_unsaved: Atomic::new(false),
                 empty_context_prepared: Atomic::new(false),
                 rx_work <- new_work!("SepData::rx_work"),
+                xarm_work <- new_work!("SepData::xarm_work"),
                 enrol_work <- new_work!("SepData::enrol_work"),
                 verify_work <- new_work!("SepData::verify_work"),
                 settle_work <- new_delayed_work!("SepData::settle_work"),
@@ -1446,7 +1451,7 @@ impl SepData {
         let idle = control::wait_idle(
             proto::CONTROL_TIMEOUT_MS,
             10,
-            || self.control.lock().requests_in_flight(),
+            || self.control.lock().requests_in_flight() || self.xarm_busy(),
             |ms| kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(ms))),
         );
         if !idle {
@@ -1605,13 +1610,13 @@ impl SepData {
         mbox.send(msg, false)
     }
 
-    fn drain(&self) -> u32 {
+    fn drain(&self, this: &Arc<Self>) -> u32 {
         let mut n: u32 = 0;
         while let Some(msg) = self.rx.pop() {
             // Stamp before dispatch so a settle tick that observes an endpoint
             // registered by `dispatch` cannot pair it with a stale `last_rx_ns`.
             self.last_rx_ns.store(shim::monotonic_ns(), Release);
-            self.dispatch(msg);
+            self.dispatch(this, msg);
             n += 1;
         }
         if n > 0 {
@@ -1630,7 +1635,7 @@ impl SepData {
         self.endpoints.lock().eps.len()
     }
 
-    fn dispatch(&self, msg: Message) {
+    fn dispatch(&self, this: &Arc<Self>, msg: Message) {
         let f = proto::decode(&msg);
 
         match f.ep {
@@ -1640,7 +1645,7 @@ impl SepData {
 
             proto::EP_CONTROL => self.on_control(msg, f),
 
-            xarm::EP_XARM => self.on_xarm(msg),
+            xarm::EP_XARM => self.on_xarm(this, msg),
 
             xars::EP_XARS => self.on_xars(msg),
 
@@ -1781,10 +1786,10 @@ impl SepData {
         // Cancel and disable work items in producer -> consumer order so no
         // running work can re-queue a downstream item or publish a chardev /
         // hwrng after teardown:
-        //   mbox (dropped above) -> rx_work -> settle_work -> stac_work, pnon_work
+        //   mbox (dropped above) -> rx_work -> xarm_work, settle_work -> stac_work, pnon_work
         //   bio_dev (dropped above) -> enrol_work, verify_work, late_attach_work
         //   pm (unregistered above) -> stac_work
-        // SAFETY: all seven pointers refer to pinned work fields inside `self`
+        // SAFETY: all eight pointers refer to pinned work fields inside `self`
         // that are only enqueued with `Arc<SepData>`; the caller holds a live
         // `Arc<SepData>` across `remove()`.
         let owner = core::ptr::from_ref(self);
@@ -1792,6 +1797,10 @@ impl SepData {
             cancel_arc_work(
                 owner,
                 Work::raw_get(core::ptr::addr_of!(self.rx_work)).cast(),
+            );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.xarm_work)).cast(),
             );
             cancel_arc_delayed_work(
                 owner,
@@ -1962,7 +1971,15 @@ impl platform::Driver for SepDriver {
         if let Some(h) = &data.handoff {
             h.replay(|msg, fields| data.on_discovery(msg, fields));
         }
-        *data.mbox.lock() = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
+        // Select OS identity before enabling the mailbox so an immediately
+        // pending Stage 2 handoff xARM request already sees it, and hold
+        // `data.mbox` across mailbox start so `send_reply()` cannot observe
+        // `None` when the receive IRQ fires before probe stores `Some(mbox)`.
+        data.prepare_os_uuid();
+        {
+            let mut mbox_slot = data.mbox.lock();
+            *mbox_slot = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
+        }
         // Once the mailbox is installed, `data.mbox` and the mailbox RX
         // callback form an `Arc<SepData>` cycle; any error return below must
         // run `data.remove()` to detach the mailbox, break the cycle, and

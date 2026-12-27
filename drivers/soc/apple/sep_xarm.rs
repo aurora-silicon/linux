@@ -10,12 +10,14 @@ use kernel::{
     sync::{
         atomic::{Atomic, Relaxed},
         barrier::{dma_mb, Read},
+        Arc,
     },
+    workqueue,
 };
 
 use crate::{
     boottime_ms, diag, dt, module_parameters, os_identity, store, xarm, xart_store, SepData,
-    OOL_SIZE_XARM, OOL_WRITE_POLL_ATTEMPTS, OOL_WRITE_POLL_MS,
+    OOL_SIZE_XARM, OOL_WRITE_POLL_ATTEMPTS, OOL_WRITE_POLL_MS, XARM_WORK_ID,
 };
 
 const PROTECTED_DATA_AVAILABLE: bool = true;
@@ -25,11 +27,16 @@ const XARM_OP_SESSION_WRITE: u8 = 0x06;
 const XARM_ROOT_WRITE_MAX: usize = 0x7fef;
 const XARM_SESSION_HEADER_LEN: usize = 16;
 const XARM_DMA_LAND_BUDGET_MS: u64 = (OOL_WRITE_POLL_ATTEMPTS as u64) * (OOL_WRITE_POLL_MS as u64);
+const XARM_QUEUE_CAP: usize = 32;
 
 pub(crate) struct XarmState {
     pub(crate) deferred_query: Option<u8>,
     deferred_released: bool,
     pub(crate) os_uuid: Option<[u8; 16]>,
+    pending: [Option<xarm::XarmRequest>; XARM_QUEUE_CAP],
+    head: usize,
+    len: usize,
+    in_flight: bool,
 }
 
 impl XarmState {
@@ -38,7 +45,46 @@ impl XarmState {
             deferred_query: None,
             deferred_released: false,
             os_uuid: None,
+            pending: [None; XARM_QUEUE_CAP],
+            head: 0,
+            len: 0,
+            in_flight: false,
         }
+    }
+
+    fn enqueue_request(&mut self, req: xarm::XarmRequest) -> Result {
+        if self.len >= XARM_QUEUE_CAP {
+            return Err(ENOSPC);
+        }
+        let tail = (self.head + self.len) % XARM_QUEUE_CAP;
+        self.pending[tail] = Some(req);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop_request(&mut self) -> Option<xarm::XarmRequest> {
+        if self.len == 0 {
+            self.in_flight = false;
+            return None;
+        }
+        let req = self.pending[self.head].take();
+        self.head = (self.head + 1) % XARM_QUEUE_CAP;
+        self.len -= 1;
+        self.in_flight = true;
+        req
+    }
+
+    fn is_busy(&self) -> bool {
+        self.in_flight || self.len > 0
+    }
+
+    fn clear_pending(&mut self) {
+        for slot in self.pending.iter_mut() {
+            *slot = None;
+        }
+        self.head = 0;
+        self.len = 0;
+        self.in_flight = false;
     }
 }
 
@@ -175,6 +221,16 @@ fn finish_xarm_reply_with(
     }
 }
 
+/// Decides whether a failed xARM reply transmission must be logged and
+/// counted in `diag/xarm_failures`. Returns `(count_failure, log_warning)`.
+fn xarm_send_error_action(reply_status: u8, send_err: bool, shutting_down: bool) -> (bool, bool) {
+    if !send_err || shutting_down {
+        return (false, false);
+    }
+    // `STATUS_FAILED` replies were already counted before transmission.
+    (reply_status != xarm::STATUS_FAILED, true)
+}
+
 impl SepData {
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&mut xart_store::Store) -> R) -> Option<R> {
         let mut guard = self.store.lock();
@@ -225,29 +281,69 @@ impl SepData {
         }
     }
 
-    pub(crate) fn on_xarm(&self, msg: Message) {
+    pub(crate) fn on_xarm(&self, this: &Arc<Self>, msg: Message) {
         let req = crate::xarm::decode_xarm(&msg);
 
         if xarm::is_silent(req.opcode) {
             return;
         }
 
-        // Hold `self.xarm` across the `ool_xarm.registered` read and the
-        // `deferred_query` update (strict lock order `xarm -> ool_xarm`) so
-        // `release_deferred_query()` cannot run between the check and the
-        // store and strand `OP_QUERY_PROTECTED`.
+        // Hold `self.xarm` across the `ool_xarm.registered` read, the
+        // `deferred_query` update, and queueing (strict lock order
+        // `xarm -> ool_xarm`) so `release_deferred_query()` cannot strand
+        // `OP_QUERY_PROTECTED` and `service_xarm()` runs off `rx_work`.
+        let mut queue_full = false;
         let action = {
             let mut xarm = self.xarm.lock();
             let ready = self.ool_xarm.lock().as_ref().is_some_and(|b| b.registered);
-            decide_xarm_dispatch(&mut xarm, ready, xarm::needs_buffers(req.opcode), req.tag)
+            let dispatch =
+                decide_xarm_dispatch(&mut xarm, ready, xarm::needs_buffers(req.opcode), req.tag);
+            if dispatch == XarmDispatch::Service && xarm.enqueue_request(req).is_err() {
+                queue_full = true;
+            }
+            dispatch
         };
 
         match action {
-            XarmDispatch::Service => self.service_xarm(&req),
+            XarmDispatch::Service if queue_full => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "xART: request queue full; failing op 0x{:02x} (tag {:#04x})\n",
+                    req.opcode,
+                    req.tag
+                );
+                self.fail_xarm(req.tag);
+            }
+            XarmDispatch::Service => {
+                // Use the non-freezable default workqueue so xARM replies can
+                // still drain during suspend preparation (`SleepGate::Draining`).
+                let _ = workqueue::system_dfl().enqueue::<Arc<SepData>, XARM_WORK_ID>(this.clone());
+            }
             XarmDispatch::Deferred => {}
             XarmDispatch::ReplyProtected(tag) => self.reply_protected_available(tag),
             XarmDispatch::Fail(tag) => self.fail_xarm(tag),
         }
+    }
+
+    pub(crate) fn drain_xarm(&self) {
+        loop {
+            let next = {
+                let mut xarm = self.xarm.lock();
+                if self.shutting_down.load(Relaxed) {
+                    xarm.clear_pending();
+                    return;
+                }
+                xarm.pop_request()
+            };
+            let Some(req) = next else {
+                return;
+            };
+            self.service_xarm(&req);
+        }
+    }
+
+    pub(crate) fn xarm_busy(&self) -> bool {
+        self.xarm.lock().is_busy()
     }
 
     fn service_xarm(&self, req: &crate::xarm::XarmRequest) {
@@ -391,7 +487,24 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        self.send_reply(msg)
+        let res = self.send_reply(msg);
+        if let Err(e) = res {
+            let (count_failure, log_warn) =
+                xarm_send_error_action(reply.status, true, self.shutting_down.load(Relaxed));
+            if count_failure {
+                diag::xarm_failed();
+            }
+            if log_warn {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "xART: failed to send reply (tag {:#04x}, status {:#04x}): {:?}\n",
+                    reply.tag,
+                    reply.status,
+                    e
+                );
+            }
+        }
+        res
     }
 
     pub(crate) fn release_deferred_query(&self) {
@@ -801,5 +914,91 @@ mod tests {
         );
         assert!(failed.get());
         assert!(!delivered.get());
+    }
+
+    #[test]
+    fn xarm_queue_preserves_fifo_order_and_tracks_busy_state() -> Result {
+        let mut state = XarmState::new();
+        assert!(!state.is_busy());
+        assert!(state.pop_request().is_none());
+
+        for tag in 0x0cu8..=0x0fu8 {
+            state.enqueue_request(xarm::XarmRequest {
+                tag,
+                opcode: 0x05,
+                length: 16,
+                args: [0; 3],
+            })?;
+        }
+        assert!(state.is_busy());
+
+        for want in 0x0cu8..=0x0fu8 {
+            let got = state.pop_request().ok_or(EINVAL)?;
+            assert_eq!(got.tag, want);
+            // Still busy while the popped request is in flight, even on the last item.
+            assert!(state.is_busy());
+        }
+        assert!(state.pop_request().is_none());
+        assert!(!state.is_busy());
+        Ok(())
+    }
+
+    #[test]
+    fn xarm_queue_enforces_capacity_and_clears_on_shutdown() -> Result {
+        let mut state = XarmState::new();
+        for i in 0..XARM_QUEUE_CAP {
+            state.enqueue_request(xarm::XarmRequest {
+                tag: i as u8,
+                opcode: 0x05,
+                length: 16,
+                args: [0; 3],
+            })?;
+        }
+        assert_eq!(
+            state.enqueue_request(xarm::XarmRequest {
+                tag: 0xff,
+                opcode: 0x05,
+                length: 16,
+                args: [0; 3],
+            }),
+            Err(ENOSPC)
+        );
+        // Pop one, wrap around the ring, then verify clear_pending resets idle.
+        let first = state.pop_request().ok_or(EINVAL)?;
+        assert_eq!(first.tag, 0);
+        state.enqueue_request(xarm::XarmRequest {
+            tag: 0xaa,
+            opcode: 0x05,
+            length: 16,
+            args: [0; 3],
+        })?;
+        assert!(state.is_busy());
+        state.clear_pending();
+        assert!(!state.is_busy());
+        assert!(state.pop_request().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn xarm_send_error_is_accounted_outside_shutdown() {
+        // Non-shutdown transport failure on a normal reply must both count and warn.
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_OK, true, false),
+            (true, true)
+        );
+        // STATUS_FAILED was already counted before send, but still logs a warning.
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_FAILED, true, false),
+            (false, true)
+        );
+        // Shutdown errors or successful sends do not count or warn.
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_OK, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            xarm_send_error_action(xarm::STATUS_OK, false, false),
+            (false, false)
+        );
     }
 }

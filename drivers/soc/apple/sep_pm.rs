@@ -75,7 +75,7 @@ impl SepData {
         let idle = control::wait_idle(
             proto::CONTROL_TIMEOUT_MS,
             10,
-            || self.control.lock().requests_in_flight(),
+            || self.control.lock().requests_in_flight() || self.xarm_busy(),
             |ms| kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(ms))),
         );
         if !idle {

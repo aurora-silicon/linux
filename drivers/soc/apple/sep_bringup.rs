@@ -183,8 +183,6 @@ impl SepData {
         );
         diag::attach(true);
 
-        this.prepare_os_uuid();
-
         this.control_survey();
 
         if let Err(e) = this.register_ool(&this.ool_xarm) {

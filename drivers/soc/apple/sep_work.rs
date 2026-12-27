@@ -37,6 +37,12 @@ pub(crate) const PNON_WORK_ID: u64 = 6;
 static_assert!(PNON_WORK_ID != STAC_WORK_ID && PNON_WORK_ID != LATE_ATTACH_WORK_ID);
 static_assert!(PNON_WORK_ID != VERIFY_WORK_ID && PNON_WORK_ID != ENROL_WORK_ID);
 static_assert!(PNON_WORK_ID != SETTLE_WORK_ID && PNON_WORK_ID != 0);
+/// xARM / xART persistent-state servicing offloaded from `rx_work`.
+pub(crate) const XARM_WORK_ID: u64 = 7;
+static_assert!(XARM_WORK_ID != PNON_WORK_ID && XARM_WORK_ID != STAC_WORK_ID);
+static_assert!(XARM_WORK_ID != LATE_ATTACH_WORK_ID && XARM_WORK_ID != VERIFY_WORK_ID);
+static_assert!(XARM_WORK_ID != ENROL_WORK_ID && XARM_WORK_ID != SETTLE_WORK_ID);
+static_assert!(XARM_WORK_ID != 0);
 
 extern "C" {
     fn sep_cancel_work_sync(work: *mut c_void) -> bool;
@@ -108,9 +114,17 @@ impl WorkItem for SepData {
         if this.shutting_down.load(Relaxed) {
             return;
         }
-        if this.drain() > 0 {
+        if this.drain(&this) > 0 {
             SepData::arm_settle(&this);
         }
+    }
+}
+
+impl WorkItem<XARM_WORK_ID> for SepData {
+    type Pointer = Arc<SepData>;
+
+    fn run(this: Arc<SepData>) {
+        this.drain_xarm();
     }
 }
 
