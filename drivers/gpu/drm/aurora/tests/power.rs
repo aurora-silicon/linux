@@ -2717,6 +2717,182 @@ mod suite {
         }
     }
 
+    /// Warm profile upgrades and light-to-heavy GPU transitions on M5 Pro/Max/Ultra must not
+    /// stay trapped at a low 40 W ceiling once cooling or workload headroom increases.
+    #[test]
+    fn test_m5_thermal_ceiling_recovery() {
+        use fw::{M5PowerProfile::{Balanced, LowPower, Performance}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+        const MAX_MW: u32 = 196_098;
+
+        /* 1. Warm upgrade LowPower (25 W) -> Performance while temp = 98 C (< target):
+         *    budget unlocks to MAX_MW immediately instead of re-latching a 40 W ceiling. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=16u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, 25_000, false, 30_000, LowPower, Some(98_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(live <= 30_000);
+        let (upg_pub, upg_fan) = st.step(
+            TARGET, live, MAX_MW, 25_000, false, 0, Performance, Some(98_000), false, 17 * T,
+        );
+        eqs!(upg_pub => Some(MAX_MW));
+        checks!(upg_fan.is_some_and(|f| f.permille == 1000));
+        live = MAX_MW;
+        /* Next tick sees the real heavy draw (110 W): ceiling reflects 110 W, not 40 W. */
+        let (next_pub, _) = st.step(
+            TARGET, live, MAX_MW, 110_000, false, 0, Performance, Some(98_000), false, 18 * T,
+        );
+        let next_mw = ok!(next_pub);
+        checks!(st.ceiling_mw() >= 110_000, next_mw >= 66_000);
+
+        /* 2. Warm upgrade Balanced -> Performance while already above target (101 C):
+         *    ceiling unlocks to MAX_MW (never trapped at 60 W), and cooling below target
+         *    climbs smoothly past the old Balanced power. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=20u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, 60_000, false, 0, Balanced, Some(100_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        let pre_upg = live;
+        if let Some(b) = st.step(
+            TARGET, live, MAX_MW, 60_000, false, 0, Performance, Some(101_000), false, 21 * T,
+        ).0 {
+            live = b;
+        }
+        eqs!(st.ceiling_mw() => i64::from(MAX_MW));
+        for i in 22..=120u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(live > pre_upg + 30_000);
+
+        /* 3. CPU-heated die / light-to-heavy GPU transition (15 W draw hits 96 C -> latches
+         *    40 W ceiling, then GPU ramps heavy while die stays at 95 C >= 93 C release):
+         *    ceiling_mw and budget must climb past 80 W instead of pinning at 40 W. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=4u64 {
+            let _ = st.step(
+                TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(94_000), false, i * T,
+            );
+        }
+        if let Some(b) = st.step(
+            TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(96_000), false, 5 * T,
+        ).0 {
+            live = b;
+        }
+        eqs!(st.ceiling_mw() => 40_000);
+        for i in 6..=150u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(st.ceiling_mw() > 80_000, live > 80_000);
+        /* Dropping below target - 7 C (93 C) releases back to MAX_MW. */
+        let mut released = false;
+        for i in 151..=160u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(92_000), false, i * T,
+            ).0 {
+                live = b;
+                if live == MAX_MW {
+                    released = true;
+                    break;
+                }
+            }
+        }
+        checks!(released);
+    }
+
+    /// `M5EffortFastpath` serves steady-state queries lock-free and falls back on every
+    /// bound, waiter, hold-expiry, refresh, or invalidation edge.
+    #[test]
+    fn test_m5_effort_fastpath_transitions() {
+        use power::{
+            m5_submission_effort, M5Effort, M5EffortFastpath, EFFORT_FASTPATH_REFRESH_NS,
+            EFFORT_IDLE_HOLD_NS, FULL_EFFORT,
+        };
+
+        let mut st = M5Effort::new();
+        let fast = M5EffortFastpath::new();
+        let slow = |st: &mut M5Effort,
+                    fast: &M5EffortFastpath,
+                    now: u64,
+                    bound: bool,
+                    w: (u32, u64),
+                    cw: (u32, u64)| {
+            st.note_bound(bound);
+            st.note_waiters(now, w);
+            st.note_compute_waiters(now, cw);
+            let eff = m5_submission_effort(true, st);
+            st.note_published(eff);
+            let until = st.fastpath_valid_until(now, eff, w, cw);
+            fast.publish(eff, until, w.1, cw.1, bound);
+            (eff, w.1)
+        };
+
+        /* Cold cache misses. */
+        eqs!(fast.try_fast(1_000, false, (0, 0), (0, 0)) => None);
+
+        /* Light steady state (effort = 0): hits lock-free, misses on bound or any waiter. */
+        eqs!(slow(&mut st, &fast, 1_000, false, (0, 0), (0, 0)) => (0, 0));
+        eqs!(
+            fast.try_fast(2_000, false, (0, 0), (0, 0)) => Some((0, 0)),
+            fast.try_fast(2_000, true, (0, 0), (0, 0)) => None,
+            fast.try_fast(2_000, false, (1, 0), (0, 0)) => None,
+            fast.try_fast(2_000, false, (0, 1), (0, 0)) => None,
+            fast.try_fast(2_000, false, (0, 0), (1, 0)) => None,
+            fast.try_fast(2_000, false, (0, 0), (0, 1)) => None,
+        );
+
+        /* Sustained GPU bound steady state: hits until bound drops or a waiter appears. */
+        eqs!(slow(&mut st, &fast, 10_000, true, (0, 0), (0, 0)) => (FULL_EFFORT, 0));
+        eqs!(
+            fast.try_fast(1_000_000_000, true, (0, 0), (0, 0)) => Some((FULL_EFFORT, 0)),
+            fast.try_fast(1_000_000_000, false, (0, 0), (0, 0)) => None,
+            fast.try_fast(1_000_000_000, true, (0, 1), (0, 0)) => None,
+        );
+
+        /* Waiter hold window: hits strictly before expiry and misses at exact expiry. */
+        let t0 = 100_000_000u64;
+        eqs!(slow(&mut st, &fast, t0, false, (0, 1), (0, 0)) => (FULL_EFFORT, 1));
+        eqs!(
+            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS - 1, false, (0, 1), (0, 0))
+                => Some((FULL_EFFORT, 1)),
+            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => None,
+        );
+        eqs!(slow(&mut st, &fast, t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => (0, 1));
+
+        /* Continuous blocked waiter: hits for REFRESH_NS then misses to refresh last_wait_ns. */
+        let t1 = 200_000_000u64;
+        eqs!(slow(&mut st, &fast, t1, false, (1, 2), (0, 0)) => (FULL_EFFORT, 2));
+        eqs!(
+            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS - 1, false, (1, 2), (0, 0))
+                => Some((FULL_EFFORT, 2)),
+            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS, false, (1, 2), (0, 0)) => None,
+        );
+
+        /* Invalidation forces slow path. */
+        fast.invalidate();
+        eqs!(fast.try_fast(t1 + 1, false, (1, 2), (0, 0)) => None);
+    }
+
     #[test]
     fn test_debugfs_power_offsets_and_buffer_helpers() {
         eqs!(

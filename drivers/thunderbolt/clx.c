@@ -116,6 +116,29 @@ static int tb_port_pm_secondary_disable(struct tb_port *port)
 	return tb_port_pm_secondary_set(port, false);
 }
 
+/*
+ * USB4 CM Guide 1.0 section 8.1 allows CLx on a single-lane link and only
+ * disallows it when two unbonded single-lane links are active on the same
+ * dual-lane port. Fail closed if the partner lane adapter cannot be read.
+ */
+static bool tb_port_has_second_unbonded_link(struct tb_port *port)
+{
+	struct tb_port *dual = port->dual_link_port;
+	u32 val;
+	int state;
+
+	if (port->bonded || !dual)
+		return false;
+
+	if (!dual->cap_phy ||
+	    tb_clx_port_read(dual, &val, TB_CFG_PORT,
+			     dual->cap_phy + LANE_ADP_CS_1, 1))
+		return true;
+
+	state = FIELD_GET(LANE_ADP_CS_1_ADAPTER_STATE_MASK, val);
+	return state != TB_PORT_DISABLED && state != TB_PORT_UNPLUGGED;
+}
+
 /* Called for USB4 or Titan Ridge routers only */
 static u32 tb_port_clx_supported_mask(struct tb_port *port)
 {
@@ -123,7 +146,7 @@ static u32 tb_port_clx_supported_mask(struct tb_port *port)
 	int ret;
 
 	/* Don't enable CLx in case of two single-lane links */
-	if (!port->bonded && port->dual_link_port)
+	if (tb_port_has_second_unbonded_link(port))
 		return 0;
 
 	/* Don't enable CLx in case of inter-domain link */
@@ -910,7 +933,7 @@ struct tb_clx_test_port_regs {
 };
 
 struct tb_clx_test_state {
-	struct tb_clx_test_port_regs ports[2];
+	struct tb_clx_test_port_regs ports[4];
 	unsigned int total_writes;
 	unsigned int total_reads;
 	bool usb4_supported;
@@ -1238,12 +1261,89 @@ static void tb_clx_test_set_caller_sync(struct kunit *test)
 	spin_unlock_irqrestore(&tb_clx_test_lock, flags);
 }
 
+static void tb_clx_test_single_lane_on_dual_port(struct kunit *test)
+{
+	struct tb_switch *host, *dev_sw;
+	struct tb_clx_test_state st = { .usb4_supported = true };
+	struct tb_port *up, *down, *down_lane1;
+
+	tb_clx_test_setup_pair(test, 1, &host, &dev_sw);
+	up = tb_upstream_port(dev_sw);
+	down = tb_switch_downstream_port(dev_sw);
+	down_lane1 = &host->ports[2];
+
+	/* Dual-lane host port connected to a single-lane peripheral (unbonded). */
+	down->bonded = false;
+	down->dual_link_port = down_lane1;
+	down_lane1->bonded = false;
+	down_lane1->dual_link_port = down;
+	down_lane1->link_nr = 1;
+	up->bonded = false;
+	up->dual_link_port = NULL;
+
+	st.ports[0].port = up;
+	st.ports[0].cs0 = LANE_ADP_CS_0_CL0S_SUPPORT | LANE_ADP_CS_0_CL1_SUPPORT;
+	st.ports[1].port = down;
+	st.ports[1].cs0 = LANE_ADP_CS_0_CL0S_SUPPORT | LANE_ADP_CS_0_CL1_SUPPORT;
+	st.ports[2].port = down_lane1;
+	st.ports[2].cs1 = FIELD_PREP(LANE_ADP_CS_1_ADAPTER_STATE_MASK,
+				     TB_PORT_UNPLUGGED);
+	tb_clx_test_ctx = &st;
+
+	kunit_activate_static_stub(test, tb_clx_usb4_port_supported,
+				   tb_clx_test_usb4_supported_stub);
+	kunit_activate_static_stub(test, tb_clx_port_read,
+				   tb_clx_test_port_read_stub);
+	kunit_activate_static_stub(test, tb_clx_port_write,
+				   tb_clx_test_port_write_stub);
+
+	/* Unplugged or disabled Lane 1 is a single-lane link: CLx allowed. */
+	KUNIT_EXPECT_TRUE(test, tb_port_clx_supported(down, TB_CL0S | TB_CL1));
+	KUNIT_EXPECT_EQ(test, tb_switch_clx_enable(dev_sw, TB_CL0S | TB_CL1), 0);
+	KUNIT_EXPECT_EQ(test, dev_sw->clx, (unsigned int)(TB_CL0S | TB_CL1));
+
+	st.ports[2].cs1 = FIELD_PREP(LANE_ADP_CS_1_ADAPTER_STATE_MASK,
+				     TB_PORT_DISABLED);
+	KUNIT_EXPECT_TRUE(test, tb_port_clx_supported(down, TB_CL0S | TB_CL1));
+
+	/* Active or training Lane 1 means two single-lane links: CLx disallowed. */
+	st.ports[2].cs1 = FIELD_PREP(LANE_ADP_CS_1_ADAPTER_STATE_MASK, TB_PORT_UP);
+	KUNIT_EXPECT_FALSE(test, tb_port_clx_supported(down, TB_CL0S));
+
+	st.ports[2].cs1 = FIELD_PREP(LANE_ADP_CS_1_ADAPTER_STATE_MASK,
+				     TB_PORT_CONNECTING);
+	KUNIT_EXPECT_FALSE(test, tb_port_clx_supported(down, TB_CL0S));
+
+	st.ports[2].cs1 = FIELD_PREP(LANE_ADP_CS_1_ADAPTER_STATE_MASK, TB_PORT_CL1);
+	KUNIT_EXPECT_FALSE(test, tb_port_clx_supported(down, TB_CL0S));
+
+	/* Unreadable Lane 1 fails closed. */
+	st.ports[2].cs1 = FIELD_PREP(LANE_ADP_CS_1_ADAPTER_STATE_MASK,
+				     TB_PORT_UNPLUGGED);
+	st.ports[2].read_cs1_err = -EIO;
+	KUNIT_EXPECT_FALSE(test, tb_port_clx_supported(down, TB_CL0S));
+	st.ports[2].read_cs1_err = 0;
+
+	down_lane1->cap_phy = 0;
+	KUNIT_EXPECT_FALSE(test, tb_port_clx_supported(down, TB_CL0S));
+	down_lane1->cap_phy = 0x40;
+
+	/* Bonded dual-lane port skips Lane 1 state read and allows CLx. */
+	down->bonded = true;
+	st.ports[2].read_calls = 0;
+	KUNIT_EXPECT_TRUE(test, tb_port_clx_supported(down, TB_CL0S | TB_CL1));
+	KUNIT_EXPECT_EQ(test, st.ports[2].read_calls, 0U);
+
+	tb_clx_test_ctx = NULL;
+}
+
 static struct kunit_case tb_clx_test_cases[] = {
 	KUNIT_CASE(tb_clx_test_validate_mask),
 	KUNIT_CASE(tb_clx_test_port_support_all_vs_any),
 	KUNIT_CASE(tb_clx_test_negative_errno_handling),
 	KUNIT_CASE(tb_clx_test_enable_order_and_rollback),
 	KUNIT_CASE(tb_clx_test_set_caller_sync),
+	KUNIT_CASE(tb_clx_test_single_lane_on_dual_port),
 	{ }
 };
 

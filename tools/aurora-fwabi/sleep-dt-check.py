@@ -51,8 +51,8 @@ NAMED = [
     ('sleep-t6020.h', 'T6021_PSS_', 't602x-pmgr.dtsi', 'pmgr_south', True),
     ('sleep-t8122.h', 'T8122_PS_', ('t8122-pmgr.dtsi', 't8122-pmgr-aurora.dtsi'), 'pmgr', True),
     ('sleep-t8122.h', 'T8122_AON_', ('t8122-pmgr.dtsi', 't8122-pmgr-aurora.dtsi'), 'pmgr_mini', True),
-    ('sleep-t6030.h', 'T6030_PS_', 't6030-pmgr.dtsi', 'pmgr', False),
-    ('sleep-t6030.h', 'T6030_AON_', 't6030-pmgr.dtsi', 'pmgr_mini', False),
+    ('sleep-t6030.h', 'T6030_PS_', ('t6030-pmgr.dtsi', 't6030-pmgr-aurora.dtsi'), 'pmgr', False),
+    ('sleep-t6030.h', 'T6030_AON_', ('t6030-pmgr.dtsi', 't6030-pmgr-aurora.dtsi'), 'pmgr_mini', False),
 ]
 
 # defines with a NAMED prefix that are values written to a word, not word offsets

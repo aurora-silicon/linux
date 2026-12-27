@@ -480,22 +480,32 @@ static void ps_unicast_policy_test(struct kunit *test)
 
 	/* One-way keepalives amid incoming group traffic never start a hold. */
 	for (i = 0; i < 4; i++, now += HZ) {
-		KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 1, now, 4, false), 0);
-		KUNIT_EXPECT_EQ(test, ps_activity(&tx, &rx, 1, now, 1, true), 0);
+		KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 1, now, 4, false, false), 0);
+		KUNIT_EXPECT_EQ(test, centauri_ps_activity(&tx, &rx, 1, now, 1, true, true), 0);
 	}
 
 	/* Stale TX and a fresh group TX cannot pair with a unicast RX. */
-	KUNIT_EXPECT_EQ(test, ps_activity(&tx, &rx, 1, now, 1, false), 0);
-	KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 1, now, 1, true), 0);
-	KUNIT_EXPECT_EQ(test, ps_activity(&tx, &rx, 1, now + PS_WINDOW + 1, 1, true), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&tx, &rx, 1, now, 1, false, true), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 1, now, 1, true, false), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&tx, &rx, 1, now + PS_WINDOW + 1, 1, true, true), 0);
 
 	/* Either side can initiate an exchange, even across a window boundary. */
 	now += HZ;
-	KUNIT_EXPECT_EQ(test, ps_activity(&tx, &rx, 1, now, 1, true), 0);
-	KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 1, now + PS_WINDOW, 1, true), PS_EXCHANGE);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&tx, &rx, 1, now, 1, true, true), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 1, now + PS_WINDOW, 1, true, false), PS_EXCHANGE);
 	now += HZ;
-	KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 1, now, 1, true), 0);
-	KUNIT_EXPECT_EQ(test, ps_activity(&tx, &rx, 1, now, 1, true), PS_EXCHANGE);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 1, now, 1, true, false), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&tx, &rx, 1, now, 1, true, true), PS_EXCHANGE);
+
+	/* Two back-to-back outbound unicast TX trigger PS_EXCHANGE before a reply arrives. */
+	now += HZ;
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&tx, &rx, 1, now, 1, true, true), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&tx, &rx, 1, now + 1, 1, true, true), PS_EXCHANGE);
+
+	/* Unpaired unicast RX alone does not trigger TX-pair wake. */
+	now += HZ;
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 1, now, 1, true, false), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 1, now + 1, 1, true, false), 0);
 }
 
 static void ps_activity_test(struct kunit *test)
@@ -506,17 +516,17 @@ static void ps_activity_test(struct kunit *test)
 
 	/* Sparse incoming requests with prompt replies across jiffies wrap. */
 	for (i = 0; i < 3; i++, now += HZ) {
-		KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 1, now, 1, true), 0);
-		KUNIT_EXPECT_EQ(test, ps_activity(&tx, &rx, 1, now + 1, 1, true), PS_EXCHANGE);
+		KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 1, now, 1, true, false), 0);
+		KUNIT_EXPECT_EQ(test, centauri_ps_activity(&tx, &rx, 1, now + 1, 1, true, true), PS_EXCHANGE);
 	}
 
 	/* Volume alone still triggers a hold in a single window and generation. */
-	KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 1, now, PS_BUSY_FRAMES - 1, false), 0);
-	KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 2, now, 1, false), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 1, now, PS_BUSY_FRAMES - 1, false, false), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 2, now, 1, false, false), 0);
 	now += PS_WINDOW + 1;
-	KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 2, now, PS_BUSY_FRAMES - 1, false), 0);
-	KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 2, now, 1, false), PS_BURST);
-	KUNIT_EXPECT_EQ(test, ps_activity(&rx, &tx, 2, now, 1, false), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 2, now, PS_BUSY_FRAMES - 1, false, false), 0);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 2, now, 1, false, false), PS_BURST);
+	KUNIT_EXPECT_EQ(test, centauri_ps_activity(&rx, &tx, 2, now, 1, false, false), 0);
 }
 
 static void ps_burst_upgrade_test(struct kunit *test)
@@ -551,14 +561,19 @@ static void ps_delay_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ps_delay(wifi, next, 0, PS_EXCHANGE), 0UL);
 	wifi->ps_suppressed = true;
 
+	/* TX-pair with zero RX timestamp still computes age from TX safely across wrap. */
+	wifi->ps_rx.last_unicast = 0;
+	wifi->ps_tx.last_unicast = next - 1;
+	KUNIT_EXPECT_EQ(test, ps_delay(wifi, next, 0, PS_EXCHANGE), PS_EXCHANGE_TIME - 1);
+
 	/* A new exchange near expiry buys only the remaining time. */
 	wifi->ps_rx.last_unicast = next - 1;
 	KUNIT_EXPECT_EQ(test, ps_delay(wifi, next, 0, PS_EXCHANGE), PS_EXCHANGE_TIME - 1);
 	KUNIT_EXPECT_EQ(test, ps_delay(wifi, next, 0, PS_BURST | PS_EXCHANGE), PS_SAMPLE);
-	wifi->ps_sampled_at = next;
+	wifi->ps_hold.sampled_at = next;
 	wifi->ps_tx.last_unicast = next + PS_SAMPLE;
 	KUNIT_EXPECT_EQ(test, ps_delay(wifi, next + PS_SAMPLE, 2, PS_EXCHANGE), PS_SAMPLE);
-	KUNIT_EXPECT_EQ(test, wifi->ps_until, next + PS_IDLE_TIME);
+	KUNIT_EXPECT_EQ(test, wifi->ps_hold.until, next + PS_IDLE_TIME);
 	KUNIT_EXPECT_EQ(test, ps_delay(wifi, next + PS_IDLE_TIME, 2, 0), 0UL);
 }
 
@@ -570,16 +585,23 @@ static void ps_rate_renewal_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, wifi);
 	KUNIT_ASSERT_EQ(test, ps_delay(wifi, now, 0, PS_BURST), PS_SAMPLE);
 	wifi->ps_suppressed = true;
-	wifi->ps_sampled_at = now;
-	wifi->ps_frames = 10;
+	wifi->ps_hold.sampled_at = now;
+	wifi->ps_hold.frames = 10;
 	/* A second run in the same tick cannot establish a rate. */
 	KUNIT_EXPECT_EQ(test, ps_delay(wifi, now, 11, 0), PS_SAMPLE);
-	KUNIT_EXPECT_EQ(test, wifi->ps_until, now + PS_IDLE_TIME);
+	KUNIT_EXPECT_EQ(test, wifi->ps_hold.until, now + PS_IDLE_TIME);
+
+	/* Background chatter (60 fps < PS_IDLE_FRAMES) does not renew the burst hold. */
+	now += HZ;
+	KUNIT_EXPECT_EQ(test, ps_delay(wifi, now, 10 + 60, 0), PS_SAMPLE);
+	KUNIT_EXPECT_EQ(test, wifi->ps_hold.until, HZ + PS_IDLE_TIME);
 
 	/* Sustained traffic at the threshold renews a volume hold. */
+	wifi->ps_hold.sampled_at = now;
+	wifi->ps_hold.frames = 70;
 	now += HZ;
-	KUNIT_EXPECT_EQ(test, ps_delay(wifi, now, 10 + PS_IDLE_FRAMES, 0), PS_SAMPLE);
-	KUNIT_EXPECT_EQ(test, wifi->ps_until, now + PS_IDLE_TIME);
+	KUNIT_EXPECT_EQ(test, ps_delay(wifi, now, 70 + PS_IDLE_FRAMES, 0), PS_SAMPLE);
+	KUNIT_EXPECT_EQ(test, wifi->ps_hold.until, now + PS_IDLE_TIME);
 }
 
 static void ps_invalidate_test(struct kunit *test)
