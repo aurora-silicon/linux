@@ -884,6 +884,8 @@ impl Queue {
         let kick_start_cons = g.cons_bytes;
         let kick_start_renders = g.ring_renders;
         let kick_start_computes = g.ring_computes;
+        let mut clpc_poked = false;
+        let mut clpc_submitted = 0u32;
         let res: Result = (|| loop {
             let mut tmp_cons = g.cons_bytes;
             let mut drained = true;
@@ -1640,9 +1642,13 @@ impl Queue {
                         || self.fw.sleep_epoch() != prep_sleep_epoch
                     {
                         db.flush();
+                        clpc_poked = false;
                         continue 'retry;
                     }
-                    self.fw.poke_clpc();
+                    if !clpc_poked {
+                        self.fw.poke_clpc();
+                        clpc_poked = true;
+                    }
                     let has_replay = replay.is_some();
                     let fence = if is_compute {
                         if self.spec.is_classic() {
@@ -1699,6 +1705,7 @@ impl Queue {
                     }
                 }
                 last_fence = Some(fence);
+                clpc_submitted = clpc_submitted.saturating_add(1);
                 if let Some(h) = head.as_mut() { h.next += 1; continue; }
                 kick_index += 1;
                 g.took(cmd);
@@ -1713,6 +1720,9 @@ impl Queue {
             g.advance_cons(tmp_cons);
             if drained { return Ok(()); }
         })();
+        if clpc_submitted > 1 {
+            self.fw.note_clpc_submissions(clpc_submitted - 1);
+        }
         if res.is_err() || !plan.is_empty() { db.flush(); }
         drop(render_wn);
         drop(compute_wn);
