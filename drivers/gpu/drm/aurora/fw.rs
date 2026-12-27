@@ -8450,7 +8450,8 @@ impl Firmware {
                         remaining &= !(1u128 << ev);
                         continue;
                     };
-                    if ent.slot.in_flight() == 0 {
+                    // A retry may still have held QoS owners after the last fence.
+                    if ev != retry && ent.slot.in_flight() == 0 {
                         self.clear_slot_if_idle(ev, &ent.slot);
                         remaining &= !(1u128 << ev);
                         continue;
