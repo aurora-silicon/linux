@@ -153,12 +153,41 @@ impl Firmware {
         res
     }
 
-    pub(crate) fn drain_tier3_vm(&self, vm_uid: u64) -> bool {
+    fn drain_tier3_vm(&self, vm_uid: u64, limit: Delta) -> bool {
         let rt = self.tier3.lock().clone();
-        let Some(rt) = rt else {
-            return true;
-        };
-        rt.drain_vm(vm_uid, |cs, rs| self.retire_tier3_slots_values(cs, rs))
+        rt.is_some_and(|rt| {
+            rt.drain_vm(vm_uid, limit, |cs, rs| self.retire_tier3_slots_values(cs, rs))
+        })
+    }
+
+    pub(super) fn tier3_park_verdict(&self, vm: &crate::vm::Vm) -> ParkVerdict {
+        let halted = self.halted.load(Ordering::Acquire);
+        let idle = !halted && self.drain_tier3_vm(vm.uid(), Delta::ZERO);
+        let rt_healthy = self.tier3.lock().as_ref()
+            .is_some_and(|rt| rt.healthy.load(Ordering::Acquire));
+        /* `shutdown` sets `shutdown_done` before it takes the health away: read it last. */
+        let healthy = rt_healthy && self.is_healthy();
+        let shutting_down = self.shutdown_done.load(Ordering::Acquire);
+        ParkVerdict::new(halted, idle, vm.is_quarantined(), healthy, shutting_down)
+    }
+
+    /// The last queue of `vm` closed. Waits a bounded time for firmware to finish with the VM,
+    /// and parks it, with its ASID and quota claims, if that is not enough.
+    pub(crate) fn settle_tier3_vm(&self, vm: &Arc<crate::vm::Vm>) {
+        let _ = self.drain_tier3_vm(vm.uid(), crate::v27_2_rt::TIER3_VM_DRAIN);
+        if self.tier3_parked.settle(vm, |vm| self.tier3_park_verdict(vm)) {
+            self.arm_progress_watchdog();
+        }
+    }
+
+    /// Releases the parked VMs firmware is done with. Returns whether any stay parked.
+    pub(super) fn reclaim_parked_tier3(&self) -> bool {
+        if self.tier3_parked.is_empty() { return false; }
+        /* The page table handoff needs awake firmware. */
+        if !self.sleep_paused.load(Ordering::Acquire) {
+            self.tier3_parked.reclaim(|vm| self.tier3_park_verdict(vm));
+        }
+        !self.tier3_parked.is_empty()
     }
 
     pub(crate) fn tier3_vm_idle_trylock(&self, vm_uid: u64) -> bool {

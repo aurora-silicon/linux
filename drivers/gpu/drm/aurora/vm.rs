@@ -49,12 +49,12 @@ mod wn;
 mod kunit;
 
 pub(crate) use self::classic_compute::{
-    COMPUTE_LIST_BYTES, classic_compute_client_ranges, classic_compute_scratch_ranges,
-    CLASSIC_SCS_UNITS, ClassicScsFw, classic_scs_render_ranges, ClassicScsRender,
-    ClassicComputeLease, ComputeShare,
+    COMPUTE_LIST_BYTES, CLASSIC_SCS_UNITS, ClassicScsFw, ClassicScsRender, ClassicComputeLease,
+    ComputeShare,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic_compute::{
+    classic_compute_client_ranges, classic_compute_scratch_ranges, classic_scs_render_ranges,
     pick_classic_compute_scratch, CLASSIC_SCS_UMA_BASE, classic_scs_pool_gva,
     classic_scs_ranges_with_sizes, classic_scs_ranges_with_ctx, classic_scs_ranges,
     classic_scs_pte, encode_classic_compute_uma_manager,
@@ -163,6 +163,13 @@ impl AsidBinding {
 
     pub(crate) fn detach(&mut self, pinned: bool, unbind: impl FnOnce(u32) -> bool) -> Option<u32> {
         self.queues = self.queues.saturating_sub(1);
+        self.release(pinned, unbind)
+    }
+
+    /// Give the ASID back unless a queue or `pinned` still holds it.
+    pub(crate) fn release(
+        &mut self, pinned: bool, unbind: impl FnOnce(u32) -> bool,
+    ) -> Option<u32> {
         if self.queues != 0 || pinned || self.asid == 0 || !unbind(self.asid) {
             return None;
         }
@@ -170,12 +177,155 @@ impl AsidBinding {
     }
 }
 
-pub(crate) struct QueueAttach(Option<Arc<Vm>>);
+/// What to do with a Tier 3 VM whose last queue has closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParkVerdict {
+    /// Firmware is done with the VM: free everything.
+    Release,
+    /// Firmware may still use the VM: hold it and look again later.
+    Keep,
+    /// Firmware failed and can no longer say when it is done: `Vm`'s drop keeps the ASID, page
+    /// tables and internal pools for good.
+    Abandon,
+}
+
+impl ParkVerdict {
+    /// `quarantined`: a wait for this VM has expired. A failed firmware also clears its slots, so
+    /// `idle` proves nothing about such a VM then.
+    pub(crate) const fn new(
+        halted: bool, idle: bool, quarantined: bool, healthy: bool, shutting_down: bool,
+    ) -> Self {
+        if halted || (idle && (healthy || !quarantined)) {
+            Self::Release
+        } else if healthy || shutting_down {
+            Self::Keep
+        } else {
+            Self::Abandon
+        }
+    }
+}
+
+/// A VM as [`ParkedVms`] sees it.
+pub(crate) trait Parkable {
+    /// While set, the VM keeps its ASID after its last queue and when it is dropped.
+    fn set_quarantined(&self, on: bool);
+    /// Give the ASID and its quota claim back unless a queue holds them again.
+    fn release_binding(&self);
+}
+
+/// VMs that lost their last queue while firmware could still use them. Each keeps its ASID, page
+/// tables, pools and quota claims until firmware is done with it.
+///
+/// The list has room for every ASID from the start: the event worker takes its lock and also
+/// answers firmware recovery, so nothing may wait for memory under it.
+///
+/// The quarantine flag of a VM without queues changes only under `list`, together with its
+/// place in there.
+#[pin_data]
+pub(crate) struct ParkedVms<T: Parkable> {
+    #[pin]
+    list: Mutex<KVec<Arc<T>>>,
+    len: AtomicU32,
+}
+
+impl<T: Parkable> ParkedVms<T> {
+    /// `list` is empty, with room for `MAX_ASIDS` VMs.
+    pub(crate) fn new(list: KVec<Arc<T>>) -> impl PinInit<Self> {
+        pin_init!(Self { list <- new_mutex!(list), len: AtomicU32::new(0) })
+    }
+
+    /// Lockless.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len.load(Ordering::Relaxed) == 0
+    }
+
+    /// Apply `verdict` to `vm`, whose last queue is closing. Returns whether it is parked.
+    pub(crate) fn settle(&self, vm: &Arc<T>, verdict: impl FnOnce(&T) -> ParkVerdict) -> bool {
+        let mut list = self.list.lock();
+        let verdict = verdict(vm);
+        vm.set_quarantined(verdict != ParkVerdict::Release);
+        let at = list.iter().position(|v| Arc::ptr_eq(v, vm));
+        let left = match (verdict, at) {
+            (ParkVerdict::Keep, None) => {
+                /* Fails only without room. Then the VM stays quarantined, and its drop leaks it. */
+                let _ = list.push_within_capacity(vm.clone());
+                None
+            }
+            (ParkVerdict::Keep, Some(_)) | (_, None) => None,
+            (_, Some(i)) => Some(list.swap_remove(i)),
+        };
+        self.len.store(list.len() as u32, Ordering::Relaxed);
+        drop(list);
+        drop(left);
+        verdict == ParkVerdict::Keep
+    }
+
+    /// Let go of every parked VM that `verdict` does not keep. May drop the last reference to it.
+    pub(crate) fn reclaim(&self, verdict: impl Fn(&T) -> ParkVerdict) {
+        let mut next = 0;
+        loop {
+            let (vm, verdict) = {
+                let mut list = self.list.lock();
+                let Some(v) = list.get(next).map(|vm| verdict(vm)) else { return };
+                if v == ParkVerdict::Keep {
+                    next += 1;
+                    continue;
+                }
+                let vm = list.swap_remove(next);
+                if v == ParkVerdict::Release {
+                    vm.set_quarantined(false);
+                }
+                self.len.store(list.len() as u32, Ordering::Relaxed);
+                (vm, v)
+            };
+            if verdict == ParkVerdict::Release {
+                vm.release_binding();
+            }
+            drop(vm);
+        }
+    }
+}
+
+impl Parkable for Vm {
+    fn set_quarantined(&self, on: bool) {
+        self.quarantined.store(on, Ordering::Release);
+    }
+
+    fn release_binding(&self) {
+        self.drop_binding(false);
+    }
+}
+
+/// Count one queue of a VM out of `active`, and run `last` if no other is left. `quarantine`: a
+/// wait for its work expired.
+fn count_queue_out(
+    active: &AtomicU32,
+    quarantined: &AtomicBool,
+    quarantine: bool,
+    last: impl FnOnce(),
+) {
+    if quarantine {
+        quarantined.store(true, Ordering::Release);
+    }
+    if active.fetch_sub(1, Ordering::AcqRel) == 1 {
+        last();
+    }
+}
+
+/// A queue under construction. If that fails after the VM's other queues have closed, dropping
+/// this closes the VM's last queue and may wait for firmware, as `Queue`'s drop does.
+pub(crate) struct QueueAttach(Option<(Arc<Vm>, Arc<Firmware>)>);
 
 impl QueueAttach {
-    pub(crate) fn new(vm: Arc<Vm>, witnessed: u64, names: u64) -> Result<Self> {
+    pub(crate) fn new(
+        vm: Arc<Vm>,
+        fw: Arc<Firmware>,
+        witnessed: u64,
+        names: u64,
+    ) -> Result<Self> {
         vm.attach_queue(witnessed, names)?;
-        Ok(Self(Some(vm)))
+        Ok(Self(Some((vm, fw))))
     }
 
     pub(crate) fn keep(mut self) {
@@ -185,8 +335,8 @@ impl QueueAttach {
 
 impl Drop for QueueAttach {
     fn drop(&mut self) {
-        if let Some(vm) = self.0.take() {
-            Vm::note_queue_detached(&vm, false);
+        if let Some((vm, fw)) = self.0.take() {
+            Vm::note_queue_detached(&vm, &fw, false);
         }
     }
 }
@@ -520,14 +670,21 @@ impl Vm {
     }
 
     fn detach_binding(&self) {
+        self.drop_binding(true);
+    }
+
+    fn drop_binding(&self, queue_closed: bool) {
         let claim = {
             let mut g = self.inner.lock();
             let pinned = self.quarantined.load(Ordering::Acquire);
             let fence = self.asid_fence.load(Ordering::Acquire);
-            if g.binding
-                .detach(pinned, |asid| self.uat.free_asid(asid, fence))
-                .is_none()
-            {
+            let unbind = |asid| self.uat.free_asid(asid, fence);
+            let freed = if queue_closed {
+                g.binding.detach(pinned, unbind)
+            } else {
+                g.binding.release(pinned, unbind)
+            };
+            if freed.is_none() {
                 return;
             }
             g.pt.live_asid = 0;
@@ -537,31 +694,24 @@ impl Vm {
         drop(claim);
     }
 
-    pub(crate) fn note_queue_detached(vm: &Arc<Vm>, quarantine_vm: bool) {
-        Self::note_queue_detached_with(vm, quarantine_vm, || true);
-    }
-
-    pub(crate) fn note_queue_detached_with(
-        vm: &Arc<Vm>,
-        quarantine_vm: bool,
-        on_last_queue: impl FnOnce() -> bool,
-    ) {
-        if quarantine_vm {
-            vm.quarantined.store(true, Ordering::Release);
-        }
-        let prev = vm.active_queues.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            if !on_last_queue() {
-                vm.quarantined.store(true, Ordering::Release);
+    /// A queue of `vm` is gone. On Tier 3 the last one waits for firmware to finish with the VM.
+    pub(crate) fn note_queue_detached(vm: &Arc<Vm>, fw: &Firmware, quarantine_vm: bool) {
+        count_queue_out(&vm.active_queues, &vm.quarantined, quarantine_vm, || {
+            if vm.spec.is_tier3() {
+                fw.settle_tier3_vm(vm);
             }
             Self::release_classic_render(vm);
             vm.evict_if_abandoned();
-        }
+        });
         vm.detach_binding();
     }
 
     pub(crate) fn note_asid_fence(&self, fence: u64) {
         self.asid_fence.fetch_max(fence, Ordering::AcqRel);
+    }
+
+    pub(crate) fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Acquire)
     }
 
     pub(crate) fn note_quarantine(&self) {
@@ -828,11 +978,62 @@ impl Vm {
     }
 }
 
+#[inline]
+const fn should_keep_quarantined_vm_on_drop(is_tier3: bool, quarantined: bool) -> bool {
+    /* `ParkedVms` clears the flag of a Tier 3 VM once firmware is done with it, so one that is
+     * dropped with the flag set was abandoned with work still running. Classic and SKSM keep
+     * `vm.quarantined` set even after their quarantine containers finish draining and drop the
+     * last `Arc<Vm>`. */
+    is_tier3 && quarantined
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_vm_drop<I>(
+    uat: &Uat,
+    vm_id: u32,
+    is_tier3: bool,
+    quarantined: bool,
+    undrained_classic_render: bool,
+    asid: u32,
+    asid_fence: u64,
+    internal: I,
+    free_asid: impl FnOnce(&Uat, u32, u64) -> bool,
+    evict_user: impl FnOnce(),
+    destroy_pt: impl FnOnce(),
+) -> bool {
+    let mut keep_address_space =
+        should_keep_quarantined_vm_on_drop(is_tier3, quarantined) || undrained_classic_render;
+    if keep_address_space {
+        kernel::pr_warn_once!(
+            "drm_aurora: VM {} freed with GPU work still running; keeping its address space\n",
+            vm_id
+        );
+    } else if asid != 0 && !free_asid(uat, asid, asid_fence) {
+        kernel::pr_warn_once!(
+            "drm_aurora: could not detach ASID {} from its page tables; keeping them\n",
+            asid
+        );
+        keep_address_space = true;
+    }
+    if keep_address_space {
+        core::mem::forget(internal);
+        uat.note_address_space_leaked();
+        evict_user();
+        uat.note_vm_dropped();
+        return true;
+    }
+    destroy_pt();
+    drop(internal);
+    uat.note_vm_dropped();
+    false
+}
+
 #[pinned_drop]
 impl PinnedDrop for Vm {
     fn drop(self: Pin<&mut Self>) {
-        let mut keep_address_space = false;
-        let classic_render = self.classic_render_pipe.lock().take();
+        let vm = &*self;
+        let mut undrained_classic_render = false;
+        let classic_render = vm.classic_render_pipe.lock().take();
         if let Some(mut st) = classic_render {
             kernel::warn_on!(true);
             let drained = Self::classic_render_idle(&st);
@@ -845,108 +1046,52 @@ impl PinnedDrop for Vm {
                 fw, pipe, claim, ..
             } = st;
             if drained {
-                if self
+                if vm
                     .classic_render_mapped_pair
                     .swap(u32::MAX, Ordering::AcqRel)
                     != u32::MAX
                 {
-                    self.unmap_classic_render_ranges();
+                    vm.unmap_classic_render_ranges();
                 }
                 fw.return_classic_render_pipe(pipe);
                 drop(claim);
             } else {
-                keep_address_space = true;
+                undrained_classic_render = true;
                 core::mem::forget(claim);
                 let _ = KBox::into_raw(pipe);
             }
         }
-        let tier3_preempt = self.tier3_comp_preempt.lock().take();
-        if let Some((gva, mem)) = tier3_preempt {
-            self.unmap_internal_ranges(&[(gva, mem.size() as u64)]);
-            drop(mem);
-        }
-        let classic_comp = self.classic_compute_state.lock().take();
-        if let Some(comp) = classic_comp {
-            let seeds = self.spec.classic_compute_seeds();
-            let preempt_bytes = self.spec.classic_compute_preempt_bytes();
-            let ctx_bytes = self.spec.classic_compute_ctx_bytes();
-            let base = classic_compute_client_ranges(seeds, preempt_bytes, ctx_bytes);
-            const MAX_RANGES: usize = 3 + 3 * crate::chip::CLASSIC_VM_COMPUTE_PIPES;
-            let mut ranges = [(0u64, 0u64); MAX_RANGES];
-            ranges[0] = base[0];
-            ranges[1] = base[1];
-            ranges[2] = base[2];
-            let nslots = comp.scratch.len().min(crate::chip::CLASSIC_VM_COMPUTE_PIPES);
-            for s in 0..nslots {
-                let sr = classic_compute_scratch_ranges(seeds, preempt_bytes, ctx_bytes, s);
-                let off = 3 + 3 * s;
-                ranges[off] = sr[0];
-                ranges[off + 1] = sr[1];
-                ranges[off + 2] = sr[2];
-            }
-            self.unmap_internal_ranges(&ranges[..3 + 3 * nslots]);
-        }
-        let tier3_render_scratch = self.tier3_render_scratch.lock().take();
-        if let Some(sc) = tier3_render_scratch {
-            let mut ranges = [(0u64, 0u64); crate::v27_2_rt::RENDER_PASS_SLOTS * 6];
-            let n = crate::v27_2_rt::tier3_render_scratch_unmap_ranges(
-                sc.multi_cluster,
-                sc.mapped_slots,
-                &mut ranges,
-            );
-            self.unmap_internal_ranges(&ranges[..n]);
-            let mut large = [(0u64, 0u64); 2];
-            let mut nl = 0usize;
-            if let Some(ref p) = sc.large_tpc {
-                large[nl] = (crate::v27_2_rt::TIER3_RENDER_LARGE_TPC_VA, p.size() as u64);
-                nl += 1;
-            }
-            if let Some(ref p) = sc.large_tilemap {
-                large[nl] = (
-                    crate::v27_2_rt::TIER3_RENDER_LARGE_TILEMAP_VA,
-                    p.size() as u64,
+        crate::shim::vma_revoke(vm.status_bo.as_raw(), vm.owner_file);
+        let asid = vm.inner.lock().binding.asid();
+        let asid_fence = vm.asid_fence.load(Ordering::Acquire);
+        let internal = (
+            vm.tier3_comp_preempt.lock().take(),
+            vm.classic_compute_state.lock().take(),
+            vm.tier3_render_scratch.lock().take(),
+            vm.classic_scs.lock().take(),
+            vm.classic_scs_render.lock().take(),
+        );
+        complete_vm_drop(
+            &vm.uat,
+            vm.id,
+            vm.spec.is_tier3(),
+            vm.quarantined.load(Ordering::Acquire),
+            undrained_classic_render,
+            asid,
+            asid_fence,
+            internal,
+            Uat::free_asid,
+            || vm.evict_user_mappings_to_scratch(),
+            || {
+                // SAFETY: the ASID no longer points at the page tables and nothing else uses them.
+                unsafe { ManuallyDrop::drop(&mut vm.inner.lock().pt) };
+                shim::dma_free(
+                    vm.raw_dev,
+                    PAGE_SIZE,
+                    vm.scratch_page_cpu,
+                    vm.scratch_page_dma,
                 );
-                nl += 1;
-            }
-            if nl > 0 {
-                self.unmap_internal_ranges(&large[..nl]);
-            }
-        }
-        let classic_scs = self.classic_scs.lock().take();
-        if let Some(scs) = classic_scs {
-            self.unmap_classic_scs(scs.seeds);
-        }
-        let classic_scs_render = self.classic_scs_render.lock().take();
-        if let Some(scs) = classic_scs_render {
-            self.unmap_internal_ranges(&classic_scs_render_ranges(scs.seeds));
-        }
-        crate::shim::vma_revoke(self.status_bo.as_raw(), self.owner_file);
-        let asid = self.inner.lock().binding.asid();
-        if keep_address_space {
-            kernel::pr_warn_once!(
-                "drm_aurora: VM {} freed with GPU work still running; keeping its address space\n",
-                self.id
-            );
-        } else if asid != 0
-            && !self
-                .uat
-                .free_asid(asid, self.asid_fence.load(Ordering::Acquire))
-        {
-            kernel::pr_warn_once!(
-                "drm_aurora: could not detach ASID {} from its page tables; keeping them\n",
-                asid
-            );
-            keep_address_space = true;
-        }
-        if keep_address_space {
-            self.uat.note_address_space_leaked();
-            self.evict_user_mappings_to_scratch();
-            self.uat.note_vm_dropped();
-            return;
-        }
-        shim::dma_free(self.raw_dev, PAGE_SIZE, self.scratch_page_cpu, self.scratch_page_dma);
-        // SAFETY: the ASID no longer points at the page tables and nothing else uses them.
-        unsafe { ManuallyDrop::drop(&mut self.inner.lock().pt) };
-        self.uat.note_vm_dropped();
+            },
+        );
     }
 }

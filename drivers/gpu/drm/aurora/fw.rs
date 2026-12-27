@@ -41,7 +41,7 @@ use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW,
     PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
-use crate::vm::OpenPairStep;
+use crate::vm::{OpenPairStep, ParkVerdict, ParkedVms};
 
 
 mod boot;
@@ -396,6 +396,7 @@ fw_work_cb! {
                 );
             }
         }
+        if fw.reclaim_parked_tier3() { fw.arm_progress_watchdog(); }
     };
 }
 
@@ -617,6 +618,9 @@ pub(crate) struct Firmware {
     tier3_recheck_step: AtomicU8,
     tier3_epilogue_tries: AtomicU8,
     tier3_open_queues: AtomicU32,
+    /// Tier 3 VMs whose last queue closed before firmware was done with them.
+    #[pin]
+    tier3_parked: ParkedVms<crate::vm::Vm>,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
     kick_in_flight: AtomicU32,
@@ -649,7 +653,8 @@ pub(crate) struct Firmware {
     m5_thermal: Mutex<KBox<M5ThermalState>>,
     render_release_pending: AtomicBool,
     sksm_pb_token: AtomicU64,
-    sksm_pblock_cpu: KBox<[AtomicU64; MAX_QIDS as usize]>,
+    #[pin]
+    sksm_pblock_cpu: Mutex<KBox<[usize; MAX_QIDS as usize]>>,
     sksm_queue_va: KBox<[AtomicU64; MAX_QIDS as usize]>,
 
     #[pin]
@@ -1283,7 +1288,7 @@ impl Firmware {
             }
         }
         self.clear_idle_fl_slots();
-        for slot in self.sksm_pblock_cpu.iter() { slot.store(0, Ordering::Release); }
+        self.sksm_pblock_cpu.lock().fill(0);
         self.sksm_comp_graphs.lock().clear();
         {
             let mut rg = self.sksm_render_graphs.lock();
@@ -1310,6 +1315,8 @@ impl Firmware {
             if next.is_none() { break; }
         }
         self.classic_quarantine_waiting.clear();
+        /* Not behind `is_empty`: only the list lock orders this with a queue that closes now. */
+        self.tier3_parked.reclaim(|vm| self.tier3_park_verdict(vm));
         for slot in self.classic_comp_pipes.lock().iter_mut() { let _ = slot.take(); }
         for slot in self.classic_producers.lock().iter_mut() { let _ = slot.take(); }
         {

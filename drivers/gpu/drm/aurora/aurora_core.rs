@@ -4900,6 +4900,91 @@ mod tests {
         eqs!(slot.in_flight() => 1); slot.retire_hardirq(c, 0);
     }
 
+    #[test] fn test_m5_comp_visibility_barrier_when_cost_zero() {
+        use queue::{ComputeChannelPick, ComputeVisibility, COMPUTE_CHANNELS_MAX};
+
+        let m5_max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+        let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        let m5_j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        for spec in [m5_max, m5_j813, g18] {
+            eqs!(spec.compute_channels() => 1);
+            checks!(spec.compute_visible_completion());
+        }
+        eqs!(m5_pro.compute_channels() => 3);
+        checks!(m5_pro.compute_visible_completion(), !g17p.compute_visible_completion());
+
+        let sib = stamp_slot!(32);
+        let (_, s1) = ok!(sib.push(true));
+        let mut vis = [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX];
+        vis[1].publish(s1, false);
+
+        /* Dependent compute with cost == 0 on a compute_channels() == 1 M5/M6 chip
+         * must still hit the sibling visibility barrier without invoking channel pick. */
+        let mut cmd = ring::DecodedCmd::zeroed();
+        cmd.compute.prior_compute = 1;
+        eqs!(cmd.compute.compute_flags & ring::COST_MASK => 0);
+        for spec in [m5_max, m5_j813, g18] {
+            let mut picked = false;
+            let res = queue::select_sksm_compute_channel(
+                spec, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+                || { picked = true; 1 },
+            );
+            checks!(matches!(res, ComputeChannelPick::VisibilityBarrier(_)), !picked);
+        }
+
+        /* Single-channel fast path (no siblings): no barrier and no channel pick. */
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &cmd, false, &vis, |_| None,
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+
+        /* Independent compute (prior_compute == 0) with cost == 0: no barrier and stays on ch 0
+         * when compute_channels() == 1, while compute_channels() > 1 invokes channel pick. */
+        let mut indep = ring::DecodedCmd::zeroed();
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_pro, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
+
+        /* Independent heavy compute (cost != 0) invokes channel pick to fan out. */
+        indep.compute.compute_flags = ring::COST_HEAVY;
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
+
+        /* Non-visible-completion chip (G17P) does not trigger the M5 visibility barrier. */
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            g17p, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+
+        /* Once the sibling retires, dependent cost == 0 compute proceeds on ch 0 without pick. */
+        sib.retire_hardirq(s1, 0);
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+    }
+
     #[test] fn test_compute_channel() {
         use queue::compute_channel as pick;
         eqs!(pick(false, &[(5, 1), (0, 0)], true) => Some(0),
@@ -17009,23 +17094,23 @@ mod tests {
             V27_2PState {
                 freq_hz: 396_000_000,
                 pwr_mw: 1000,
-                volt_mv: [600, 600, 0, 0],
+                volt_mv: [600, 600, 0, 0, 0, 0, 0, 0],
                 volt_count: 2,
-                sram_mv: [750, 750, 0, 0],
+                sram_mv: [750, 750, 0, 0, 0, 0, 0, 0],
             },
             V27_2PState {
                 freq_hz: 660_000_000,
                 pwr_mw: 3000,
-                volt_mv: [680, 680, 0, 0],
+                volt_mv: [680, 680, 0, 0, 0, 0, 0, 0],
                 volt_count: 2,
-                sram_mv: [750, 750, 0, 0],
+                sram_mv: [750, 750, 0, 0, 0, 0, 0, 0],
             },
             V27_2PState {
                 freq_hz: 1_398_000_000,
                 pwr_mw: 11000,
-                volt_mv: [980, 980, 0, 0],
+                volt_mv: [980, 980, 0, 0, 0, 0, 0, 0],
                 volt_count: 2,
-                sram_mv: [980, 980, 0, 0],
+                sram_mv: [980, 980, 0, 0, 0, 0, 0, 0],
             },
         ];
         let pwr = V27_2PowerParams {
@@ -17286,16 +17371,16 @@ mod tests {
             v27_2_root::V27_2PState {
                 freq_hz: 396_000_000,
                 pwr_mw: 1000,
-                volt_mv: [600, 0, 0, 0],
+                volt_mv: [600, 0, 0, 0, 0, 0, 0, 0],
                 volt_count: 1,
-                sram_mv: [0; 4],
+                sram_mv: [0; v27_2_root::V27_2_MAX_VOLT_RAILS],
             },
             v27_2_root::V27_2PState {
                 freq_hz: 1_398_000_000,
                 pwr_mw: 11000,
-                volt_mv: [980, 0, 0, 0],
+                volt_mv: [980, 0, 0, 0, 0, 0, 0, 0],
                 volt_count: 1,
-                sram_mv: [0; 4],
+                sram_mv: [0; v27_2_root::V27_2_MAX_VOLT_RAILS],
             },
         ];
         let mut raw = [0u8; 16];
@@ -17312,6 +17397,239 @@ mod tests {
         /* Frequency mismatch rejects table. */
         raw[0..4].copy_from_slice(&400_000_000u32.to_le_bytes());
         assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750).is_err());
+    }
+
+    #[test]
+    fn test_tier3_opp_table_takes_8_rails() {
+        use v27_2_root::V27_2_MAX_VOLT_RAILS;
+
+        /* As `aurora_shim_of_read_v27_2_opps`: refuse a row wider than `max_cells`. */
+        let table = |rails: usize| {
+            v27_2_dt::read_opp_table(4, move |hz, pwr_mw, volt_mv, cells, max_cells| {
+                if rails > max_cells || volt_mv.len() < hz.len() * max_cells {
+                    return -22;
+                }
+                for i in 0..2 {
+                    hz[i] = 396_000_000 * (i as u64 + 1);
+                    pwr_mw[i] = 1000 * (i as u32 + 1);
+                    cells[i] = rails as u32;
+                    for rail in 0..rails {
+                        volt_mv[i * max_cells + rail] = (600 + 100 * i + rail) as u32;
+                    }
+                }
+                2
+            })
+        };
+        for rails in [1, 4, 8] {
+            let states = ok!(table(rails));
+            assert_eq!(states.len(), 2);
+            for (i, st) in states.iter().enumerate() {
+                assert_eq!(st.volt_count, rails);
+                for rail in 0..V27_2_MAX_VOLT_RAILS {
+                    let want = if rail < rails { (600 + 100 * i + rail) as u32 } else { 0 };
+                    assert_eq!(st.volt_mv[rail], want);
+                }
+            }
+        }
+        assert!(table(V27_2_MAX_VOLT_RAILS + 1).is_err());
+    }
+
+    #[test]
+    fn test_tier3_ultra_8_rail_voltage_and_sram() {
+        use v27_2_root::{
+            lookup_v27_2_soc, populate_v27_2_hwdata, put_shared2, SoftF32, V27_2BoardInput,
+            V27_2PState, V27_2PowerParams, HW_PERF_CORE_VOLTAGE_OFF, HW_PERF_LANES,
+            HW_PERF_ROW_STRIDE, HW_PERF_SRAM_VOLTAGE_OFF, SHARED2_BYTES, V27_2_MAX_VOLT_RAILS,
+        };
+
+        assert_eq!(V27_2_MAX_VOLT_RAILS, 8);
+        let freqs = [396_000_000u32, 660_000_000, 1_398_000_000];
+        let mut states = [
+            V27_2PState {
+                freq_hz: freqs[0],
+                pwr_mw: 1000,
+                volt_mv: [600, 604, 608, 612, 620, 624, 628, 636],
+                volt_count: V27_2_MAX_VOLT_RAILS,
+                sram_mv: [0; V27_2_MAX_VOLT_RAILS],
+            },
+            V27_2PState {
+                freq_hz: freqs[1],
+                pwr_mw: 4000,
+                volt_mv: [680, 684, 688, 692, 700, 704, 708, 720],
+                volt_count: V27_2_MAX_VOLT_RAILS,
+                sram_mv: [0; V27_2_MAX_VOLT_RAILS],
+            },
+            V27_2PState {
+                freq_hz: freqs[2],
+                pwr_mw: 20000,
+                volt_mv: [940, 945, 950, 955, 965, 970, 975, 995],
+                volt_count: V27_2_MAX_VOLT_RAILS,
+                sram_mv: [0; V27_2_MAX_VOLT_RAILS],
+            },
+        ];
+
+        /* Die-1 rail 7 carries the highest voltage and must drive max_volt_mv() and Shared2. */
+        assert_eq!(states[0].max_volt_mv(), 636);
+        assert_eq!(states[1].max_volt_mv(), 720);
+        assert_eq!(states[2].max_volt_mv(), 995);
+
+        /* Build an 8-rail ADT SRAM table with distinct die-0 (0..4) and die-1 (4..8) values. */
+        let mut raw = [0u8; V27_2_MAX_VOLT_RAILS * 3 * 8];
+        for rail in 0..V27_2_MAX_VOLT_RAILS {
+            for (i, st) in states.iter().enumerate() {
+                let at = (rail * states.len() + i) * 8;
+                let sram_mv = st.volt_mv[rail] + 40 + (rail as u32) * 5;
+                raw[at..at + 4].copy_from_slice(&st.freq_hz.to_le_bytes());
+                raw[at + 4..at + 8].copy_from_slice(&sram_mv.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            ok!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750)),
+            true
+        );
+        for st in &states {
+            for rail in 0..V27_2_MAX_VOLT_RAILS {
+                let expected = st.volt_mv[rail] + 40 + (rail as u32) * 5;
+                assert_eq!(st.sram_mv[rail], expected);
+            }
+        }
+
+        let pwr = V27_2PowerParams {
+            perf_states: &states,
+            perf_base_pstate: 1,
+            perf_max_pstate: 2,
+            min_sram_microvolt: 750_000,
+            max_power_mw: 20000,
+            max_freq_mhz: 1398,
+            power_sample_period: 1,
+            pwr_sample_period_aic_clks: 24_000,
+            pwr_controller_from_dt: true,
+            pwr_filter_time_constant: 20,
+            pwr_integral_gain: SoftF32::from_bits(0x3ca5_9586),
+            pwr_integral_min_clamp: -100,
+            pwr_proportional_gain: SoftF32::from_bits(0x40a9_0fdb),
+            pwr_min_duty_cycle: 40,
+            ppm_filter_time_constant_ms: 10,
+            ppm_ki: SoftF32::from_bits(0x3f00_0000),
+            ppm_kp: SoftF32::from_bits(0x3f80_0000),
+            perf_tgt_utilization: 80,
+            perf_boost_min_util: 90,
+            perf_boost_ce_step: 10,
+            perf_reset_iters: 4,
+            perf_filter_drop_threshold: 50,
+            perf_filter_time_constant: 8,
+            perf_filter_time_constant2: 16,
+            perf_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            perf_integral_gain2: SoftF32::from_bits(0x3e80_0000),
+            perf_integral_min_clamp: -50,
+            perf_proportional_gain: SoftF32::from_bits(0x3f80_0000),
+            perf_proportional_gain2: SoftF32::from_bits(0x3f40_0000),
+            fast_die0_release_temp_cc: 8000,
+            fast_die0_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            fast_die0_proportional_gain: SoftF32::from_bits(0x4000_0000),
+            avg_power_target_filter_tc: 4,
+            avg_power_filter_tc_ms: 10,
+            avg_power_ki_only: SoftF32::from_bits(0x3f00_0000),
+            avg_power_kp: SoftF32::from_bits(0x3f80_0000),
+            avg_power_min_duty_cycle: 40,
+            se_filter_time_constant: 4,
+            se_filter_time_constant_1: 8,
+            se_ki: SoftF32::from_bits(0x3f00_0000),
+            se_ki_1: SoftF32::from_bits(0x3e80_0000),
+            se_kp: SoftF32::from_bits(0x3f80_0000),
+            se_kp_1: SoftF32::from_bits(0x3f40_0000),
+            se_reset_criteria: 2,
+            power_zones: &[],
+            aux_cs: None,
+            aux_afr: None,
+        };
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+
+        for (chip_id, cores, wide, id18, id_cl) in [
+            (0x6002u32, 64u32, 0xffff_ffff_ffff_ffffu128, 0x0264_0200u32, 0x0080_2311u32),
+            (0x6022, 76, 0x0fff_ffff_ffff_ffff_ffffu128, 0x0224_2412, 0),
+        ] {
+            let soc = ok!(lookup_v27_2_soc(chip_id));
+            let hw_cfg = ok!(v27_2_hw::lookup_v27_2_hw(chip_id));
+            let board = V27_2BoardInput {
+                soc,
+                hw_cfg,
+                sgx_base_pa: 0x4_0400_0000,
+                sgx_size: 0x0200_0000,
+                uat_ttb_base: 0x8_0000_0000,
+                gpu_rev_id: v27_2_root::GPU_REV_B1,
+                num_clusters: 8,
+                num_frags: soc.max_num_cores,
+                total_active_cores: cores,
+                core_mask_wide: wide,
+                id_unk18: id18,
+                id_clusters: id_cl,
+                copy_bytes: 0x10000,
+                has_sram_table: true,
+                pwr: &pwr,
+            };
+            let mut hw: KVec<u8> =
+                ok!(KVec::with_capacity(soc.layout.hardware_bytes, GFP_KERNEL));
+            ok!(hw.resize(soc.layout.hardware_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_hwdata(&board, None, &mut hw).is_ok());
+
+            for (i, st) in states.iter().enumerate() {
+                for lane in 0..HW_PERF_LANES {
+                    let row = i * HW_PERF_ROW_STRIDE + lane * 4;
+                    let src = if lane < V27_2_MAX_VOLT_RAILS { lane } else { 0 };
+                    assert_eq!(
+                        rd32(&hw, HW_PERF_CORE_VOLTAGE_OFF + row),
+                        st.volt_mv[src]
+                    );
+                    assert_eq!(
+                        rd32(&hw, HW_PERF_SRAM_VOLTAGE_OFF + row),
+                        st.sram_mv[src]
+                    );
+                }
+            }
+
+            if chip_id == 0x6022 {
+                let mut s2: KVec<u8> = ok!(KVec::with_capacity(SHARED2_BYTES, GFP_KERNEL));
+                ok!(s2.resize(SHARED2_BYTES, 0, GFP_KERNEL));
+                let t1 = ok!(put_shared2(&mut s2, 0, soc, &states));
+                let curve_cfg = soc.shared2_curves.unwrap();
+                let exp_t1_top = 1_000_000_000u64 * u64::from(curve_cfg.t1_coef)
+                    / (u64::from(states[2].freq_hz / 1000) * u64::from(states[2].volt_mv[7]));
+                assert_eq!(t1[2], exp_t1_top as u16);
+            }
+        }
+
+        /* Reject out-of-range rail counts instead of silently truncating. */
+        let mut bad_states = states;
+        bad_states[0].volt_count = V27_2_MAX_VOLT_RAILS + 1;
+        assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut bad_states, 750).is_err());
+
+        let bad_pwr = V27_2PowerParams {
+            perf_states: &bad_states,
+            ..pwr
+        };
+        let soc = ok!(lookup_v27_2_soc(0x6022));
+        let hw_cfg = ok!(v27_2_hw::lookup_v27_2_hw(0x6022));
+        let bad_board = V27_2BoardInput {
+            soc,
+            hw_cfg,
+            sgx_base_pa: 0x4_0400_0000,
+            sgx_size: 0x0200_0000,
+            uat_ttb_base: 0x8_0000_0000,
+            gpu_rev_id: v27_2_root::GPU_REV_B1,
+            num_clusters: 8,
+            num_frags: soc.max_num_cores,
+            total_active_cores: 76,
+            core_mask_wide: 0x0fff_ffff_ffff_ffff_ffffu128,
+            id_unk18: 0x0224_2412,
+            id_clusters: 0,
+            copy_bytes: 0x10000,
+            has_sram_table: true,
+            pwr: &bad_pwr,
+        };
+        let mut hw: KVec<u8> = ok!(KVec::with_capacity(soc.layout.hardware_bytes, GFP_KERNEL));
+        ok!(hw.resize(soc.layout.hardware_bytes, 0, GFP_KERNEL));
+        assert!(populate_v27_2_hwdata(&bad_board, None, &mut hw).is_err());
     }
 
     #[test]
@@ -20619,9 +20937,57 @@ mod tests {
             tbl.slot(4) => IdleFlSlot::Inactive,
         );
 
+        /* clear_non_posting clears Armed/Queued/Posted while preserving Posting exclusion. */
+        let e5 = entry(10, 11, 15, 7, 9, 9);
+        let e6 = entry(12, 13, 17, 8, 12, 12);
+        let e7 = entry(14, 15, 19, 9, 15, 15);
+        let e8 = entry(16, 17, 21, 10, 18, 18);
+        tbl.arm(5, e5);
+        tbl.arm(6, e6);
+        tbl.arm(7, e7);
+        tbl.arm(8, e8);
+        checks!(tbl.queue_armed_if(|q| q == 11 || q == 13 || q == 15));
+        eqs!(
+            tbl.begin_next_queued() => Some((5, e5)),
+            tbl.begin_next_queued() => Some((6, e6)),
+        );
+        tbl.finish_posting(5, Some(77));
+        /* Slot 5: Posted, Slot 6: Posting, Slot 7: Queued, Slot 8: Armed. */
+        tbl.clear_non_posting();
+        eqs!(
+            tbl.slot(5) => IdleFlSlot::Inactive,
+            tbl.slot(6) => IdleFlSlot::Posting,
+            tbl.slot(7) => IdleFlSlot::Inactive,
+            tbl.slot(8) => IdleFlSlot::Inactive,
+            tbl.begin_next_queued() => None,
+            tbl.claim_fast(6) => IdleFlClaim::WaitPosting,
+            tbl.slot(6) => IdleFlSlot::Posting,
+        );
+        checks!(tbl.has_pending());
+        tbl.finish_posting(6, None);
+        checks!(!tbl.has_pending());
+        eqs!(
+            tbl.slot(6) => IdleFlSlot::Inactive,
+            tbl.claim_fast(6) => IdleFlClaim::StillActive,
+        );
+
+        /* Posting that published before fail-stop still clears cleanly via clear_slot. */
+        tbl.arm(6, e6);
+        checks!(tbl.queue_armed_if(|q| q == 13));
+        eqs!(tbl.begin_next_queued() => Some((6, e6)));
+        tbl.clear_non_posting();
+        eqs!(tbl.claim_fast(6) => IdleFlClaim::WaitPosting);
+        tbl.finish_posting(6, Some(99));
+        eqs!(tbl.slot(6) => IdleFlSlot::Posted { posted_seq: 99 });
+        tbl.clear_slot(6);
+        eqs!(
+            tbl.slot(6) => IdleFlSlot::Inactive,
+            tbl.claim_fast(6) => IdleFlClaim::StillActive,
+        );
+
         /* clear_slot and clear_all reset slots cleanly. */
         tbl.arm(1, entry(2, 3, 2, 1, 3, 3));
-        tbl.arm(5, entry(10, 11, 15, 7, 9, 9));
+        tbl.arm(5, e5);
         tbl.clear_slot(1);
         eqs!(tbl.slot(1) => IdleFlSlot::Inactive);
         tbl.clear_all();

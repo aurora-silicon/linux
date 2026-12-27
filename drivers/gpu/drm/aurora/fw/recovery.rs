@@ -543,12 +543,15 @@ impl Firmware {
 
     fn publish_sksm_recovery_targets(&self) -> u32 {
         if self.spec.is_sksm_v26b123() { return 0; }
+        let pblocks = self.sksm_pblock_cpu.lock();
         let mut updated = 0u32;
-        for slot in self.sksm_pblock_cpu.iter() {
-            let ptr = load_ptr::<u8>(slot);
+        for &addr in pblocks.iter() {
+            let ptr = addr as *mut u8;
             if ptr.is_null() { continue; }
             shim::flush_inval_range(ptr, 0x80);
-            // SAFETY: `ptr` points to a retained 0x80-byte coherent SKSM `PointerBlock`.
+            // SAFETY: `ptr` points to a retained 0x80-byte coherent SKSM `PointerBlock`;
+            // holding `sksm_pblock_cpu` prevents `unregister_sksm_queue()` and
+            // `register_sksm_queue()` from releasing the owning `FwObj` while we access it.
             unsafe {
                 let prod = core::ptr::read_volatile(ptr.add(0x40).cast::<u32>());
                 core::ptr::write_volatile(ptr.add(0x50).cast::<u32>(), prod);
@@ -1063,11 +1066,13 @@ impl Firmware {
     }
 
     pub(super) fn check_progress(&self) {
-        if !self.is_healthy() { return; }
         if self.spec.is_tier3() {
-            self.check_tier3_progress();
+            let parked = self.reclaim_parked_tier3();
+            if self.is_healthy() { self.check_tier3_progress(); }
+            if parked { self.arm_progress_watchdog(); }
             return;
         }
+        if !self.is_healthy() { return; }
         let now = crate::fence::now_ns();
         let recovering = self.is_classic_recovering();
         let mut stalled = None;
@@ -1319,7 +1324,7 @@ impl Firmware {
 
     pub(crate) fn fail_stop_with(&self, err: Error, why: &str) {
         if !self.healthy.swap(false, Ordering::AcqRel) { return; }
-        self.clear_idle_fl_slots();
+        self.clear_non_posting_idle_fl_slots();
         self.unpause_sleep();
         let dev = self.dev();
         if let Some(dev) = dev {

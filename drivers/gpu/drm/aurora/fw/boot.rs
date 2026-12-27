@@ -235,7 +235,7 @@ impl Firmware {
         let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
         let backlog_pool = Arc::new(shim::BacklogPool::new()?, GFP_KERNEL)?;
         let sksm_pblock_cpu_init =
-            KBox::init(pin_init::init_array_from_fn(|_| AtomicU64::new(0)), GFP_KERNEL)?;
+            KBox::init(pin_init::init_array_from_fn(|_| 0usize), GFP_KERNEL)?;
         let sksm_queue_va_init =
             KBox::init(pin_init::init_array_from_fn(|_| AtomicU64::new(0)), GFP_KERNEL)?;
         let qid_ts_init =
@@ -304,6 +304,7 @@ impl Firmware {
             }),
             GFP_KERNEL,
         )?;
+        let tier3_parked_list = KVec::with_capacity(crate::chip::MAX_ASIDS, GFP_KERNEL)?;
         let quarantined_classic_comp_init =
             KBox::init(pin_init::init_array_from_fn(|_| None), GFP_KERNEL)?;
         let quarantined_classic_render_init =
@@ -477,6 +478,7 @@ impl Firmware {
                 tier3_recheck_step: AtomicU8::new(0),
                 tier3_epilogue_tries: AtomicU8::new(0),
                 tier3_open_queues: AtomicU32::new(0),
+                tier3_parked <- ParkedVms::new(tier3_parked_list),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_fault_read_deferred: AtomicBool::new(false),
@@ -495,7 +497,7 @@ impl Firmware {
                 m5_thermal_last_activity_ns: AtomicU64::new(0),
                 m5_thermal <- new_mutex!(m5_thermal_init),
                 render_release_pending: AtomicBool::new(false), sksm_pb_token: AtomicU64::new(1),
-                sksm_pblock_cpu: sksm_pblock_cpu_init,
+                sksm_pblock_cpu <- new_mutex!(sksm_pblock_cpu_init),
                 sksm_queue_va: sksm_queue_va_init,
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),

@@ -506,7 +506,7 @@ impl Firmware {
                         crate::v27_2_rt::TIER3_RECHECK_STEPS_NS[0],
                     );
                 }
-                queue_ev = needs_work || telem;
+                queue_ev = needs_work || telem || !self.tier3_parked.is_empty();
             }
             if queue_ev {
                 let w = self.tier3_event_work.load(Ordering::Acquire) as usize

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! KUnit tests for VM_BIND batching and Classic SCS mappings.
+//! KUnit tests for VM_BIND batching, Classic SCS mappings, and VM drop.
 
 use super::*;
 
@@ -1053,6 +1053,519 @@ mod scs_map_tests {
                 PgTable::free_pt_pages(core::ptr::null_mut(), freed);
             }
         }
+        Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_vm_drop)]
+mod vm_drop_tests {
+    use super::{
+        complete_vm_drop, count_queue_out, AsidBinding, ParkVerdict, Parkable, ParkedVms,
+    };
+    use crate::file::{FileQuota, QuotaClaim, QuotaKind};
+    use crate::uat::{PgTable, Uat, PTE_GPU_SHARED_RW};
+    use core::mem::ManuallyDrop;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use kernel::prelude::*;
+    use kernel::sync::{new_mutex, Arc, Mutex};
+
+    struct DropOrder<'a> {
+        step: &'a AtomicU32,
+        dropped_at: &'a AtomicU32,
+    }
+
+    impl Drop for DropOrder<'_> {
+        fn drop(&mut self) {
+            let s = self.step.fetch_add(1, Ordering::AcqRel) + 1;
+            self.dropped_at.store(s, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn test_tier3_quarantined_vm_drop_preserves_asid_and_internal_pools() -> Result {
+        let spec = crate::chip::lookup_by_id(0x6022).ok_or(ENODEV)?;
+        assert!(spec.is_tier3());
+        /* `Uat::new(null, tier3)` rejects missing DT `shared-l2`; use a synthetic TTB1-sharing
+         * UAT controller while keeping Tier 3's 39-bit page table geometry and `is_tier3()`. */
+        let uat_spec = crate::chip::lookup_by_id(0x6050).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), uat_spec)?;
+        uat.note_vm_created();
+
+        let mut pt = ManuallyDrop::new(PgTable::new_user_with_l1(
+            core::ptr::null_mut(),
+            spec.uat_l1_entries(),
+        )?);
+        let internal_va = crate::v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE;
+        let internal_pa = 0x4000_0000u64;
+        pt.map_fw_pages(internal_va, &[internal_pa], PTE_GPU_SHARED_RW)?;
+
+        let (asid, _, _) = uat.alloc_asid(pt.l1_dma, 0, 0, 1)?;
+        assert!(uat.asid_is_live(asid));
+
+        let step = AtomicU32::new(0);
+        let internal_dropped_at = AtomicU32::new(0);
+        let pt_destroyed_at = AtomicU32::new(0);
+        let evicted = AtomicU32::new(0);
+
+        let kept = complete_vm_drop(
+            &uat,
+            1,
+            spec.is_tier3(),
+            true,
+            false,
+            asid,
+            0,
+            DropOrder {
+                step: &step,
+                dropped_at: &internal_dropped_at,
+            },
+            Uat::free_asid,
+            || {
+                evicted.fetch_add(1, Ordering::AcqRel);
+            },
+            || {
+                let s = step.fetch_add(1, Ordering::AcqRel) + 1;
+                pt_destroyed_at.store(s, Ordering::Release);
+            },
+        );
+
+        assert!(kept);
+        assert!(uat.address_space_leaked());
+        assert_eq!(uat.live_vms(), 0);
+        assert!(uat.asid_is_live(asid));
+        assert_eq!(evicted.load(Ordering::Acquire), 1);
+        assert_eq!(internal_dropped_at.load(Ordering::Acquire), 0);
+        assert_eq!(pt_destroyed_at.load(Ordering::Acquire), 0);
+        assert_eq!(pt.lookup(internal_va), internal_pa | PTE_GPU_SHARED_RW);
+
+        /* A subsequent allocation must not recycle the quarantined ASID. */
+        let (other_asid, _, _) = uat.alloc_asid(pt.l1_dma, 0, 0, 2)?;
+        assert_ne!(other_asid, asid);
+
+        /* Clean up test allocations so KUnit does not leak test pages. */
+        assert!(uat.free_asid(other_asid, 0));
+        assert!(uat.free_asid(asid, 0));
+        // SAFETY: `pt` was kept alive by `complete_vm_drop` and both test ASIDs are now detached.
+        unsafe { ManuallyDrop::drop(&mut pt) };
+        Ok(())
+    }
+
+    #[test]
+    fn test_vm_drop_retains_internal_pools_on_undrained_render_or_asid_fail() -> Result {
+        let spec = crate::chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
+        assert!(!spec.is_tier3());
+
+        for undrained_classic_render in [true, false] {
+            let uat = Uat::new(core::ptr::null_mut(), spec)?;
+            uat.note_vm_created();
+            let mut pt = ManuallyDrop::new(PgTable::new_user_with_l1(
+                core::ptr::null_mut(),
+                spec.uat_l1_entries(),
+            )?);
+            let internal_va = 0x70_d000_0000u64;
+            let internal_pa = 0x4100_0000u64;
+            pt.map_fw_pages(internal_va, &[internal_pa], PTE_GPU_SHARED_RW)?;
+
+            let (asid, _, _) = uat.alloc_asid(pt.l1_dma, 0, 0, 1)?;
+            let step = AtomicU32::new(0);
+            let internal_dropped_at = AtomicU32::new(0);
+            let pt_destroyed_at = AtomicU32::new(0);
+            let free_asid_called = AtomicU32::new(0);
+            let evicted = AtomicU32::new(0);
+
+            let kept = complete_vm_drop(
+                &uat,
+                2,
+                spec.is_tier3(),
+                false,
+                undrained_classic_render,
+                asid,
+                0,
+                DropOrder {
+                    step: &step,
+                    dropped_at: &internal_dropped_at,
+                },
+                |_, _, _| {
+                    free_asid_called.fetch_add(1, Ordering::AcqRel);
+                    false
+                },
+                || {
+                    evicted.fetch_add(1, Ordering::AcqRel);
+                },
+                || {
+                    let s = step.fetch_add(1, Ordering::AcqRel) + 1;
+                    pt_destroyed_at.store(s, Ordering::Release);
+                },
+            );
+
+            assert!(kept);
+            assert!(uat.address_space_leaked());
+            assert!(uat.asid_is_live(asid));
+            assert_eq!(
+                free_asid_called.load(Ordering::Acquire),
+                u32::from(!undrained_classic_render)
+            );
+            assert_eq!(evicted.load(Ordering::Acquire), 1);
+            assert_eq!(internal_dropped_at.load(Ordering::Acquire), 0);
+            assert_eq!(pt_destroyed_at.load(Ordering::Acquire), 0);
+            assert_eq!(pt.lookup(internal_va), internal_pa | PTE_GPU_SHARED_RW);
+
+            assert!(uat.free_asid(asid, 0));
+            // SAFETY: `pt` was kept alive by `complete_vm_drop` and `asid` is now detached.
+            unsafe { ManuallyDrop::drop(&mut pt) };
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_vm_drop_releases_drained_classic_quarantined_and_clean_tier3() -> Result {
+        for (chip_id, quarantined) in [(0x8132u32, true), (0x6002u32, false)] {
+            let spec = crate::chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            let uat_spec = if spec.is_tier3() {
+                crate::chip::lookup_by_id(0x6050).ok_or(ENODEV)?
+            } else {
+                spec
+            };
+            let uat = Uat::new(core::ptr::null_mut(), uat_spec)?;
+            uat.note_vm_created();
+            let mut pt = ManuallyDrop::new(PgTable::new_user_with_l1(
+                core::ptr::null_mut(),
+                spec.uat_l1_entries(),
+            )?);
+            let (asid, _, _) = uat.alloc_asid(pt.l1_dma, 0, 0, 1)?;
+            assert!(uat.asid_is_live(asid));
+
+            let step = AtomicU32::new(0);
+            let internal_dropped_at = AtomicU32::new(0);
+            let pt_destroyed_at = AtomicU32::new(0);
+            let evicted = AtomicU32::new(0);
+
+            let kept = complete_vm_drop(
+                &uat,
+                3,
+                spec.is_tier3(),
+                quarantined,
+                false,
+                asid,
+                0,
+                DropOrder {
+                    step: &step,
+                    dropped_at: &internal_dropped_at,
+                },
+                Uat::free_asid,
+                || {
+                    evicted.fetch_add(1, Ordering::AcqRel);
+                },
+                || {
+                    let s = step.fetch_add(1, Ordering::AcqRel) + 1;
+                    pt_destroyed_at.store(s, Ordering::Release);
+                    // SAFETY: `free_asid` already detached `asid`.
+                    unsafe { ManuallyDrop::drop(&mut pt) };
+                },
+            );
+
+            assert!(!kept);
+            assert!(!uat.address_space_leaked());
+            assert_eq!(uat.live_vms(), 0);
+            assert!(!uat.asid_is_live(asid));
+            assert_eq!(evicted.load(Ordering::Acquire), 0);
+            /* Page table must be torn down strictly before internal backing pools drop. */
+            assert_eq!(pt_destroyed_at.load(Ordering::Acquire), 1);
+            assert_eq!(internal_dropped_at.load(Ordering::Acquire), 2);
+        }
+        Ok(())
+    }
+
+    struct Counted(Arc<AtomicU32>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The parts of a Tier 3 `Vm` that its last queue and its drop release.
+    #[pin_data(PinnedDrop)]
+    struct TestVm {
+        uat: Arc<Uat>,
+        quarantined: AtomicBool,
+        active_queues: AtomicU32,
+        #[pin]
+        binding: Mutex<(AsidBinding, Option<QuotaClaim>)>,
+        #[pin]
+        pools: Mutex<Option<Counted>>,
+        tables_freed: Arc<AtomicU32>,
+    }
+
+    impl TestVm {
+        fn queue_opened(&self) -> Result<u32> {
+            let asid = self.binding.lock().0.attach(|| Err(EINVAL))?;
+            self.active_queues.fetch_add(1, Ordering::AcqRel);
+            Ok(asid)
+        }
+
+        fn queue_closed(&self) {
+            let pinned = self.quarantined.load(Ordering::Acquire);
+            let mut b = self.binding.lock();
+            if b.0.detach(pinned, |asid| self.uat.free_asid(asid, 0)).is_some() {
+                b.1 = None;
+            }
+        }
+    }
+
+    impl Parkable for TestVm {
+        fn set_quarantined(&self, on: bool) {
+            self.quarantined.store(on, Ordering::Release);
+        }
+
+        fn release_binding(&self) {
+            let pinned = self.quarantined.load(Ordering::Acquire);
+            let mut b = self.binding.lock();
+            if b.0.release(pinned, |asid| self.uat.free_asid(asid, 0)).is_some() {
+                b.1 = None;
+            }
+        }
+    }
+
+    #[pinned_drop]
+    impl PinnedDrop for TestVm {
+        fn drop(self: Pin<&mut Self>) {
+            let asid = self.binding.lock().0.asid();
+            let pools = self.pools.lock().take();
+            complete_vm_drop(
+                &self.uat,
+                1,
+                true,
+                self.quarantined.load(Ordering::Acquire),
+                false,
+                asid,
+                0,
+                pools,
+                Uat::free_asid,
+                || {},
+                || {
+                    self.tables_freed.fetch_add(1, Ordering::AcqRel);
+                },
+            );
+        }
+    }
+
+    struct ParkRig {
+        uat: Arc<Uat>,
+        quota: Arc<FileQuota>,
+        pt: PgTable,
+        parked: Pin<KBox<ParkedVms<TestVm>>>,
+        pools_freed: Arc<AtomicU32>,
+        tables_freed: Arc<AtomicU32>,
+    }
+
+    impl ParkRig {
+        fn new() -> Result<Self> {
+            let spec = crate::chip::lookup_by_id(0x6050).ok_or(ENODEV)?;
+            Ok(Self {
+                uat: Uat::new(core::ptr::null_mut(), spec)?,
+                quota: FileQuota::new(spec)?,
+                pt: PgTable::new_user_with_l1(core::ptr::null_mut(), spec.uat_l1_entries())?,
+                parked: KBox::pin_init(
+                    ParkedVms::new(KVec::with_capacity(crate::chip::MAX_ASIDS, GFP_KERNEL)?),
+                    GFP_KERNEL,
+                )?,
+                pools_freed: Arc::new(AtomicU32::new(0), GFP_KERNEL)?,
+                tables_freed: Arc::new(AtomicU32::new(0), GFP_KERNEL)?,
+            })
+        }
+
+        /// A VM with one queue. Returns its ASID too.
+        fn vm(&self) -> Result<(Arc<TestVm>, u32)> {
+            let mut binding = AsidBinding::new();
+            let claim = self.quota.claim(QuotaKind::Vm)?;
+            let asid = binding.attach(|| Ok(self.uat.alloc_asid(self.pt.l1_dma, 0, 0, 1)?.0))?;
+            self.uat.note_vm_created();
+            let vm = Arc::pin_init(
+                pin_init!(TestVm {
+                    uat: self.uat.clone(),
+                    quarantined: AtomicBool::new(false),
+                    active_queues: AtomicU32::new(1),
+                    binding <- new_mutex!((binding, Some(claim))),
+                    pools <- new_mutex!(Some(Counted(self.pools_freed.clone()))),
+                    tables_freed: self.tables_freed.clone(),
+                }),
+                GFP_KERNEL,
+            )?;
+            Ok((vm, asid))
+        }
+
+        fn claims(&self) -> u32 {
+            self.quota.held(QuotaKind::Vm)
+        }
+
+        fn freed(&self) -> (u32, u32) {
+            (
+                self.pools_freed.load(Ordering::Acquire),
+                self.tables_freed.load(Ordering::Acquire),
+            )
+        }
+    }
+
+    fn healthy(idle: bool) -> impl Fn(&TestVm) -> ParkVerdict {
+        move |vm| {
+            let quarantined = vm.quarantined.load(Ordering::Acquire);
+            ParkVerdict::new(false, idle, quarantined, true, false)
+        }
+    }
+
+    #[test]
+    fn test_park_verdict() {
+        use ParkVerdict::{Abandon, Keep, Release};
+        for (halted, idle, quarantined, healthy, shutting_down, want) in [
+            /* An expired wait does not matter once firmware is done. */
+            (false, true, false, true, false, Release),
+            (false, true, true, true, false, Release),
+            (false, false, false, true, false, Keep),
+            (false, false, true, true, false, Keep),
+            /* A failed firmware clears its slots, which looks idle. */
+            (false, true, true, false, false, Abandon),
+            (false, false, false, false, false, Abandon),
+            (false, true, false, false, false, Release),
+            /* The driver's shutdown frees what is parked once firmware has stopped. */
+            (false, true, true, false, true, Keep),
+            (false, false, false, false, true, Keep),
+            (true, false, true, false, true, Release),
+        ] {
+            assert_eq!(
+                ParkVerdict::new(halted, idle, quarantined, healthy, shutting_down),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn test_tier3_quarantined_then_drained_frees_everything() -> Result {
+        let rig = ParkRig::new()?;
+        /* More rounds than there are user ASIDs. */
+        for round in 1..=80 {
+            let (vm, asid) = rig.vm()?;
+            /* The queue's own wait expired, but the drain after it did not. */
+            vm.set_quarantined(true);
+            assert!(!rig.parked.settle(&vm, healthy(true)));
+            vm.queue_closed();
+            assert!(rig.parked.is_empty());
+            assert!(!rig.uat.asid_is_live(asid));
+            assert_eq!(rig.claims(), 0);
+            drop(vm);
+            assert_eq!(rig.freed(), (round, round));
+        }
+        assert_eq!(rig.uat.live_vms(), 0);
+        assert!(!rig.uat.address_space_leaked());
+        Ok(())
+    }
+
+    #[test]
+    fn test_tier3_busy_vm_parks_until_drained() -> Result {
+        let rig = ParkRig::new()?;
+        let (vm, asid) = rig.vm()?;
+        let (other, other_asid) = rig.vm()?;
+        for v in [&vm, &other] {
+            assert!(rig.parked.settle(v, healthy(false)));
+            v.queue_closed();
+        }
+        drop(other);
+
+        /* Both keep everything, their quota claims too, however often the worker looks. */
+        rig.parked.reclaim(healthy(false));
+        rig.parked.reclaim(healthy(false));
+        assert!(!rig.parked.is_empty());
+        assert!(rig.uat.asid_is_live(asid) && rig.uat.asid_is_live(other_asid));
+        assert_eq!(rig.claims(), 2);
+        assert_eq!(rig.freed(), (0, 0));
+
+        /* A second queue on a parked VM keeps the ASID it finds, and does not park it twice. */
+        let again = vm.queue_opened()?;
+        assert_eq!(again, asid);
+        assert!(rig.parked.settle(&vm, healthy(false)));
+        vm.queue_closed();
+
+        /* The VM userspace still has loses its ASID and claim, the other one goes for good. */
+        rig.parked.reclaim(healthy(true));
+        assert!(rig.parked.is_empty());
+        assert!(!rig.uat.asid_is_live(asid) && !rig.uat.asid_is_live(other_asid));
+        assert_eq!(rig.claims(), 0);
+        assert_eq!(rig.freed(), (1, 1));
+        drop(vm);
+        assert_eq!(rig.freed(), (2, 2));
+        assert_eq!(rig.uat.live_vms(), 0);
+        assert!(!rig.uat.address_space_leaked());
+        Ok(())
+    }
+
+    #[test]
+    fn test_tier3_reclaim_spares_vm_with_new_queue() -> Result {
+        let rig = ParkRig::new()?;
+        let (vm, asid) = rig.vm()?;
+        assert!(rig.parked.settle(&vm, healthy(false)));
+        vm.queue_closed();
+        vm.queue_opened()?;
+        rig.parked.reclaim(healthy(true));
+        assert!(rig.parked.is_empty());
+        assert!(rig.uat.asid_is_live(asid));
+        assert_eq!(rig.claims(), 1);
+
+        /* The last queue then finds it idle. */
+        assert!(!rig.parked.settle(&vm, healthy(true)));
+        vm.queue_closed();
+        assert!(!rig.uat.asid_is_live(asid));
+        assert_eq!(rig.claims(), 0);
+        Ok(())
+    }
+
+    /* A queue whose create fails can outlive the VM's other queues, and is then the last one. */
+    #[test]
+    fn test_tier3_failed_create_settles_vm() -> Result {
+        let rig = ParkRig::new()?;
+        for (timed_out, idle) in [(true, true), (true, false), (false, false)] {
+            let (vm, asid) = rig.vm()?;
+            vm.queue_opened()?;
+            let mut settled = 0;
+            let mut close = |timed_out: bool| {
+                count_queue_out(&vm.active_queues, &vm.quarantined, timed_out, || {
+                    settled += 1;
+                    rig.parked.settle(&vm, healthy(idle));
+                });
+                vm.queue_closed();
+                settled
+            };
+            assert_eq!(close(timed_out), 0);
+            assert_eq!(close(false), 1);
+            drop(vm);
+            assert_eq!(rig.parked.is_empty(), idle);
+            assert_eq!(rig.uat.asid_is_live(asid), !idle);
+            assert_eq!(rig.claims(), u32::from(!idle));
+            rig.parked.reclaim(healthy(true));
+            assert!(!rig.uat.asid_is_live(asid));
+            assert_eq!(rig.claims(), 0);
+        }
+        assert_eq!(rig.freed(), (3, 3));
+        assert!(!rig.uat.address_space_leaked());
+        Ok(())
+    }
+
+    #[test]
+    fn test_tier3_failed_firmware_abandons_parked_vm() -> Result {
+        let rig = ParkRig::new()?;
+        let (vm, asid) = rig.vm()?;
+        assert!(rig.parked.settle(&vm, healthy(false)));
+        vm.queue_closed();
+        drop(vm);
+        rig.parked.reclaim(|vm| {
+            let quarantined = vm.quarantined.load(Ordering::Acquire);
+            ParkVerdict::new(false, true, quarantined, false, false)
+        });
+        assert!(rig.parked.is_empty());
+        assert!(rig.uat.asid_is_live(asid));
+        assert!(rig.uat.address_space_leaked());
+        assert_eq!(rig.freed(), (0, 0));
+        /* Nothing frees the ASID of an abandoned VM: detach it before `rig` frees its tables. */
+        assert!(rig.uat.free_asid(asid, 0));
         Ok(())
     }
 }

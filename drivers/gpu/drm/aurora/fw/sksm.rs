@@ -244,6 +244,14 @@ impl IdleFlTable {
         self.slots = [IdleFlSlot::Inactive; SKSM_RENDER_GRAPH_SLOTS];
     }
 
+    pub(crate) fn clear_non_posting(&mut self) {
+        for slot in &mut self.slots {
+            if !matches!(*slot, IdleFlSlot::Posting) {
+                *slot = IdleFlSlot::Inactive;
+            }
+        }
+    }
+
     pub(crate) fn has_pending(&self) -> bool {
         self.slots.iter().any(|s| matches!(s, IdleFlSlot::Queued(_) | IdleFlSlot::Posting))
     }
@@ -824,21 +832,27 @@ impl Firmware {
         self.idle_fl.lock().clear_all();
     }
 
+    pub(crate) fn clear_non_posting_idle_fl_slots(&self) {
+        self.idle_fl.lock().clear_non_posting();
+    }
+
     fn sksm_render_queues_consumed(
         &self, ta_qid: u32, fs_qid: u32, ta_prod: u32, fs_prod: u32,
     ) -> bool {
         if ta_qid >= MAX_QIDS || fs_qid >= MAX_QIDS {
             return false;
         }
-        let ta_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[ta_qid as usize]);
-        let fs_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[fs_qid as usize]);
+        let pblocks = self.sksm_pblock_cpu.lock();
+        let ta_pb = pblocks[ta_qid as usize] as *mut u8;
+        let fs_pb = pblocks[fs_qid as usize] as *mut u8;
         if ta_pb.is_null() || fs_pb.is_null() {
             return false;
         }
         shim::dsb_ld();
         // SAFETY: `sksm_pblock_cpu[qid]` points to the live 0x80-byte WC
         // `PointerBlock` owned by the render graph, kept alive across
-        // `Posting` because `clear_idle_fl_slot` waits for `idle_fl_post`.
+        // `Posting` by `idle_fl_post` and serialized against
+        // `unregister_sksm_queue()` by `sksm_pblock_cpu`.
         unsafe {
             let d_ta = u32::from_le(core::ptr::read_volatile(ta_pb.cast::<u32>()));
             let r_ta = u32::from_le(core::ptr::read_volatile(ta_pb.add(0x30).cast::<u32>()));
@@ -919,13 +933,13 @@ impl Firmware {
     pub(crate) fn register_sksm_queue(&self, qid: u32, queue_va: u64, pblock_cpu: usize) {
         if qid < MAX_QIDS {
             self.sksm_queue_va[qid as usize].store(queue_va, Ordering::Release);
-            self.sksm_pblock_cpu[qid as usize].store(pblock_cpu as u64, Ordering::Release);
+            self.sksm_pblock_cpu.lock()[qid as usize] = pblock_cpu;
         }
     }
 
     pub(crate) fn unregister_sksm_queue(&self, qid: u32) {
         if qid < MAX_QIDS {
-            self.sksm_pblock_cpu[qid as usize].store(0, Ordering::Release);
+            self.sksm_pblock_cpu.lock()[qid as usize] = 0;
             self.sksm_queue_va[qid as usize].store(0, Ordering::Release);
         }
     }
