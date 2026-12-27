@@ -93,7 +93,7 @@ FUNCTIONS = [
     ('dcp', 'dcp_queue_typec_reconnect'), ('dcp', 'dcp_t8132_wait_teardown_answers'),
     ('dcp', 'dcp_t8132_fw27'), ('dcp', 'dcp_t8132_port_held_locked'),
     ('dcp', 'dcp_t8132_settle_locked'), ('dcp', 'dcp_tb_tunnel_withdrawn'), ('dcp', 'dcp_connect_admitted_locked'),
-    ('dcp', 'dcp_connect_admitted'), ('dcp', 'dcp_dptx_gate_open'),
+    ('dcp', 'dcp_dptx_gate_open'),
     ('dcp', 'dcp_dptx_gate_arm'), ('dcp', 'dcp_dptx_gate_disarm'),
     ('dcp', 'dcp_dptx_gate_close'), ('dcp', 'dcp_dptx_send_gated'),
     ('dcp', 'dcp_watches_tunnel_withdrawal'), ('dcp', 'dcp_dptx_wait_linkcfg'),
@@ -129,8 +129,14 @@ MUTATIONS = {
     'no-gate': ('dcp', '\tif (ep != dcp->dptxep || READ_ONCE(dcp->dptx_gate_task) != current)\n\t\treturn enqueue(arg);',
                 '\treturn enqueue(arg);'),
     # The connect reports success for a binding revoked during the link wait.
-    'no-recheck-after-wait': ('dcp', '\tif (!dcp_connect_admitted(dcp, session, cable, recovery))\n\t\treturn -ESTALE;\n\tif (dcp->external) {',
-                              '\tif (!dcp_connect_session_valid(dcp, session, cable, recovery))\n\t\treturn -ESTALE;\n\tif (dcp->external) {'),
+    'no-recheck-after-wait': ('dcp', '\t\tif (!dcp_connect_admitted_locked(dcp, session, cable, recovery))\n'
+                              '\t\t\treturn -ESTALE;\n\t\tif (dcp->external) {',
+                              '\t\tif (!dcp_connect_session_valid_locked(dcp, session, cable, recovery))\n'
+                              '\t\t\treturn -ESTALE;\n\t\tif (dcp->external) {'),
+    # Give DPMS a chance to replace the port before the earlier link is published.
+    'publish-after-unlock': ('dcp', '\t\t\treturn -ESTALE;\n\t\tif (dcp->external) {',
+                             '\t\t\treturn -ESTALE;\n\t\tmutex_unlock(&dcp->hpd_mutex);\n'
+                             '\t\tmutex_lock(&dcp->hpd_mutex);\n\t\tif (dcp->external) {'),
     # The detach leaves the link wait to run out.
     'detach-no-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))\n'
                             '\t\t\tcomplete(READ_ONCE(dcp->dptxport[0].reconnect_target) ?:\n\t\t\t\t &dcp->dptxport[0].linkcfg_completion);\n',
@@ -1045,6 +1051,18 @@ static void tile_retry_cases(void)
 	assert(nrpcs && link_waits == 1 && dcp->dptxport[1].connected);
 }
 
+/* Power off and start another connect as soon as admission drops hpd_mutex. */
+static void cycle_after_admission(void)
+{
+	waited_lock = &dcp->hpd_mutex;
+	waiter = dpms_cycle;
+}
+
+static void cycle_after_link(void)
+{
+	at_sleep = cycle_after_admission;
+}
+
 static void dpms_retry_cases(void)
 {
 	tile_retry_cases();
@@ -1094,6 +1112,15 @@ static void dpms_retry_cases(void)
 	at_link_wait = park_before_hpd;
 	run_work();
 	assert(dcp->typec_crtc_off && !hpd_raised_after_dpms() && !hpd_high);
+	assert(!dcp->typec_reconnect_wq.pending && !errs);
+
+	/* The previous reply cannot make a new, still training link ready for audio. */
+	retry_tunnel();
+	link_comes = true;
+	at_link_wait = cycle_after_link;
+	run_work();
+	assert(!at_link_wait && !at_sleep && !waiter && rpc_count("release") == 1);
+	assert(hpd_high && dcp->dptxport[0].connected && !dcp->external_link_ready);
 	assert(!dcp->typec_reconnect_wq.pending && !errs);
 
 	/* A timer already dispatched when power-off cancelled it. */
