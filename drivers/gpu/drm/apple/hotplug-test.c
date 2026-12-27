@@ -207,6 +207,27 @@ static void hotplug_hdmi_before_modeset(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
 }
 
+static void hotplug_retrain_typec_crtc_off(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+
+	fixture->connector.base.status = connector_status_connected;
+	fixture->connector.connected = true;
+	fixture->dcp.mode_state.valid = false;
+	fixture->dcp.typec_crtc_off = true;
+	fixture->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp_hotplug(&fixture->connector.hotplug_wq);
+	hotplug_expect_notification(test, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+
+	fixture->notifications = 0;
+	fixture->detects = 0;
+	fixture->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp_hotplug(&fixture->connector.hotplug_wq);
+	hotplug_expect_notification(test, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
+}
+
 static void hotplug_unrouted(struct kunit *test)
 {
 	struct hotplug_fixture *fixture = test->priv;
@@ -471,6 +492,7 @@ static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_timeout_panel_recovers_after_restart),
 	KUNIT_CASE(hotplug_retrain),
 	KUNIT_CASE(hotplug_hdmi_before_modeset),
+	KUNIT_CASE(hotplug_retrain_typec_crtc_off),
 	KUNIT_CASE(hotplug_unrouted),
 	KUNIT_CASE(hotplug_forced_on),
 	KUNIT_CASE(hotplug_forced_digital),
