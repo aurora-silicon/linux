@@ -545,6 +545,22 @@ static inline enum nl80211_band fwil_band_to_nl80211(u16 band)
 	return 0;
 }
 
+static inline enum nl80211_band chspec_band_to_nl80211(u16 band)
+{
+	switch (band) {
+	case WL_CHANSPEC_BAND_2G:
+		return NL80211_BAND_2GHZ;
+	case WL_CHANSPEC_BAND_5G:
+		return NL80211_BAND_5GHZ;
+	case WL_CHANSPEC_BAND_6G:
+		return NL80211_BAND_6GHZ;
+	default:
+		WARN_ON(1);
+		break;
+	}
+	return 0;
+}
+
 static inline struct wiphy *cfg_to_wiphy(struct brcmf_cfg80211_info *cfg)
 {
 	return cfg->wiphy;

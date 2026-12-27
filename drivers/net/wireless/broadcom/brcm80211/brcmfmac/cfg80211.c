@@ -4992,6 +4992,7 @@ static s32 brcmf_wowl_nd_results(struct brcmf_if *ifp,
 	u8 ssid[IEEE80211_MAX_SSID_LEN];
 	u8 ssid_len;
 	u32 result_count;
+	int err;
 
 	brcmf_dbg(SCAN, "Enter\n");
 
@@ -5015,8 +5016,13 @@ static s32 brcmf_wowl_nd_results(struct brcmf_if *ifp,
 		return -EINVAL;
 	}
 
-	drvr->pno_handler.get_result_info(data, 0, &ssid, &ssid_len, &channel,
-					 &band);
+	err = drvr->pno_handler.validate_pfn_results(data, e->datalen);
+	if (err)
+		return err;
+	err = drvr->pno_handler.get_result_info(data, 0, &ssid, &ssid_len,
+						&channel, &band);
+	if (err)
+		return err;
 	memcpy(cfg->wowl.nd->ssid.ssid, ssid, ssid_len);
 	cfg->wowl.nd->ssid.ssid_len = ssid_len;
 	cfg->wowl.nd->n_channels = 1;

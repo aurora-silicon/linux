@@ -1411,7 +1411,7 @@ struct brcmf_pno_net_info_le {
  */
 struct brcmf_pno_net_info_v3_le {
 	u8 bssid[6];
-	u16 chanspec;
+	__le16 chanspec;
 	u8 SSID_len;
 	u8 padding;
 	u16 flags;
@@ -1446,6 +1446,17 @@ struct brcmf_pno_scanresults_v3_le {
 	__le32 status;
 	__le32 count;
 	__le32 scan_ch_bucket;
+};
+
+/* PFN result v5 splits the first two words and keeps v3 network entries. */
+struct brcmf_pno_scanresults_v5_le {
+	__le16 version;
+	__le16 length;
+	__le16 status;
+	__le16 flags;
+	__le32 count;
+	__le32 scan_ch_bucket;
+	struct brcmf_pno_net_info_v3_le netinfo[];
 };
 
 /**
