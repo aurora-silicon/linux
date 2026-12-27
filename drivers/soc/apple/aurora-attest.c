@@ -85,6 +85,9 @@ struct aurora_attest_page_hdr {
 } __packed;
 
 static_assert(sizeof(struct aurora_attest_page_hdr) == AURORA_ATTEST_HDR_LEN);
+static_assert(sizeof(struct aurora_attest_info) == 16);
+static_assert(sizeof(struct aurora_attest_req) == 104);
+static_assert(offsetof(struct aurora_attest_req, ak_spki_len) == 100);
 
 struct aurora_attest_bundle {
 	const u8 *tpms;
@@ -394,6 +397,8 @@ static long aurora_attest_ioctl(struct file *file, unsigned int cmd, unsigned lo
 			return -EINVAL;
 		if (!req.tpms_ptr || !req.sig_ptr || !req.device_ptr)
 			return -EINVAL;
+		if (req.ak_spki_cap && !req.ak_spki_ptr)
+			return -EINVAL;
 		if (!memchr_inv(req.nonce, 0, AURORA_ATTEST_NONCE_LEN))
 			return -EINVAL;
 
@@ -422,6 +427,7 @@ static long aurora_attest_ioctl(struct file *file, unsigned int cmd, unsigned lo
 		req.tpms_len = bundle.tpms_len;
 		req.sig_len = bundle.sig_len;
 		req.device_len = bundle.device_len;
+		req.ak_spki_len = 0;
 
 		if (req.tpms_cap < bundle.tpms_len ||
 		    req.sig_cap < bundle.sig_len ||

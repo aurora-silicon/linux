@@ -218,7 +218,11 @@ static void aurora_attest_test_info_and_multichunk_collect(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, bounce);
 	init_mock_adev(test, &adev, &m, bounce);
 
-	/* INFO handshake matches v1 bounds (1, 16384, 66132). */
+	/* INFO handshake matches v1 bounds (1, 16384, 66132) and shared 0xB9 ABI. */
+	KUNIT_EXPECT_EQ(test, sizeof(struct aurora_attest_info), 16UL);
+	KUNIT_EXPECT_EQ(test, sizeof(struct aurora_attest_req), 104UL);
+	KUNIT_EXPECT_EQ(test, _IOC_TYPE(AURORA_ATTEST_IOC_INFO), 0xB9U);
+	KUNIT_EXPECT_EQ(test, _IOC_TYPE(AURORA_ATTEST_IOC_COLLECT), 0xB9U);
 	KUNIT_ASSERT_EQ(test, aurora_attest_query_info(&adev), 0);
 	KUNIT_EXPECT_EQ(test, adev.version, 1U);
 	KUNIT_EXPECT_EQ(test, adev.page_size, 16384U);
