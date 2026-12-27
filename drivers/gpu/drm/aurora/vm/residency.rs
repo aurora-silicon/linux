@@ -169,9 +169,10 @@ impl Vm {
 
         if displaced_bytes > 0 {
             ddev.registration_data_with(|reg| {
+                let reserve = reg.ledger.client_headroom_reserve(&self.file_mem, displaced_bytes);
                 let adm = reg.ledger.headroom_admission(
                     displaced_bytes,
-                    reg.ledger.reserve(),
+                    reserve,
                     shim::mem_headroom,
                 );
                 if adm.shortfall > 0 && reg.ledger.has_reclaimable_activity() {
