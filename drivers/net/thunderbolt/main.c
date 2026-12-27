@@ -18,6 +18,7 @@
 #include <linux/if_vlan.h>
 #include <linux/jhash.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/etherdevice.h>
 #include <linux/rtnetlink.h>
 #include <linux/sched.h>
@@ -1138,6 +1139,12 @@ static int tbnet_poll(struct napi_struct *napi, int budget)
 		rx_packets++;
 
 		if (last) {
+			if (unlikely(!pskb_may_pull(skb, ETH_HLEN))) {
+				dev_kfree_skb_any(skb);
+				net->skb = NULL;
+				net->stats.rx_length_errors++;
+				continue;
+			}
 			/* Before eth_type_trans() pulls the Ethernet header. */
 			net->stats.rx_packets++;
 			net->stats.rx_bytes += skb->len;
@@ -1283,37 +1290,120 @@ static int tbnet_stop(struct net_device *dev)
 	return 0;
 }
 
-static bool tbnet_xmit_csum_and_map(struct tbnet *net, struct sk_buff *skb,
-	struct tbnet_frame **frames, u32 frame_count)
+static int tbnet_prepare_non_gso_csum(struct sk_buff *skb)
+{
+	int csum_start;
+	unsigned int csum_end;
+
+	if (skb->ip_summed != CHECKSUM_PARTIAL || skb_is_gso(skb))
+		return 0;
+
+	csum_start = skb_checksum_start_offset(skb);
+	if (csum_start < 0 ||
+	    check_add_overflow((unsigned int)csum_start,
+			       (unsigned int)skb->csum_offset + sizeof(__sum16),
+			       &csum_end) ||
+	    csum_end > skb->len)
+		return -EINVAL;
+
+	/*
+	 * Normal packets fit their checksum field inside frame 0, so
+	 * tbnet_xmit_csum_frames() checksums the copied frames directly
+	 * without linearizing shared zero-copy pages. Only fall back to
+	 * skb_checksum_help() when headers exceed frame 0 (e.g. >4 KiB
+	 * of IPv6 extension headers).
+	 */
+	if (csum_end <= TBNET_MAX_PAYLOAD_SIZE)
+		return 0;
+
+	if (!pskb_may_pull(skb, csum_end))
+		return -EINVAL;
+
+	return skb_checksum_help(skb);
+}
+
+static bool tbnet_xmit_csum_frames(struct sk_buff *skb,
+				   struct tbnet_frame **frames,
+				   u32 frame_count)
 {
 	struct thunderbolt_ip_frame_header *hdr = page_address(frames[0]->page);
-	struct device *dma_dev = tb_ring_dma_device(net->tx_ring.ring);
-	unsigned int i, len, offset = skb_transport_offset(skb);
-	/* Remove payload length from checksum */
-	u32 paylen = skb->len - skb_transport_offset(skb);
-	__wsum wsum = (__force __wsum)htonl(paylen);
+	unsigned int frame0_size = le32_to_cpu(hdr->frame_size);
+	unsigned int headlen = skb_headlen(skb);
+	unsigned int limit = min(frame0_size, headlen);
+	unsigned int i, len, offset, net_off, trans_off, tucso_off;
+	unsigned int pos = 0;
+	int net_off_i, trans_off_i;
 	__be16 protocol = skb->protocol;
-	void *data = skb->data;
+	bool is_udp = false;
 	void *dest = hdr + 1;
 	__sum16 *tucso;
+	__wsum wsum;
+	u32 paylen;
 
-	if (skb->ip_summed != CHECKSUM_PARTIAL) {
-		/* No need to calculate checksum so we just update the
-		 * total frame count and sync the frames for DMA.
-		 */
+	if (!frame_count || frame0_size > TBNET_MAX_PAYLOAD_SIZE)
+		return false;
+
+	/*
+	 * For non-GSO CHECKSUM_PARTIAL packets, the networking stack already
+	 * seeded the pseudo-header checksum at csum_start + csum_offset. Sum
+	 * the copied frames directly from csum_start (handling IPv4, IPv6
+	 * with extension headers, VLAN/QinQ, and zero-copy shared pages
+	 * without linearizing skb).
+	 */
+	if (!skb_is_gso(skb)) {
+		int csum_start_i = skb_checksum_start_offset(skb);
+		unsigned int csum_start, csum_end;
+
+		if (csum_start_i < 0)
+			return false;
+		csum_start = csum_start_i;
+		if (csum_start > frame0_size || csum_start > skb->len)
+			return false;
+		if (check_add_overflow(csum_start,
+				       (unsigned int)skb->csum_offset,
+				       &tucso_off) ||
+		    check_add_overflow(tucso_off, (unsigned int)sizeof(__sum16),
+				       &csum_end) ||
+		    csum_end > frame0_size)
+			return false;
+
+		offset = csum_start;
+		tucso = dest + tucso_off;
+		wsum = 0;
+
 		for (i = 0; i < frame_count; i++) {
+			unsigned int fsize;
+
 			hdr = page_address(frames[i]->page);
+			fsize = le32_to_cpu(hdr->frame_size);
+			if (fsize > TBNET_MAX_PAYLOAD_SIZE || offset > fsize)
+				return false;
+			dest = (void *)(hdr + 1) + offset;
+			len = fsize - offset;
+			wsum = csum_block_add(wsum, csum_partial(dest, len, 0),
+					      pos);
+			pos += len;
 			hdr->frame_count = cpu_to_le32(frame_count);
 			trace_tbnet_tx_ip_frame(hdr->frame_size, hdr->frame_id,
-						hdr->frame_index, hdr->frame_count);
-			dma_sync_single_for_device(dma_dev,
-				frames[i]->frame.buffer_phy,
-				tb_ring_frame_size(&frames[i]->frame),
-						   DMA_TO_DEVICE);
+						hdr->frame_index,
+						hdr->frame_count);
+			offset = 0;
 		}
 
+		*tucso = csum_fold(wsum) ?: CSUM_MANGLED_0;
 		return true;
 	}
+
+	net_off_i = skb_network_offset(skb);
+	trans_off_i = skb_transport_offset(skb);
+	if (net_off_i < 0 || trans_off_i < 0 ||
+	    (unsigned int)trans_off_i > frame0_size ||
+	    (unsigned int)trans_off_i > skb->len)
+		return false;
+
+	net_off = net_off_i;
+	trans_off = trans_off_i;
+	offset = trans_off;
 
 	if (protocol == htons(ETH_P_8021Q)) {
 		struct vlan_hdr *vhdr, vh;
@@ -1325,50 +1415,84 @@ static bool tbnet_xmit_csum_and_map(struct tbnet *net, struct sk_buff *skb,
 		protocol = vhdr->h_vlan_encapsulated_proto;
 	}
 
-	/* Data points on the beginning of packet.
-	 * Check is the checksum absolute place in the packet.
-	 * ipcso will update IP checksum.
-	 * tucso will update TCP/UDP checksum.
+	/*
+	 * Validate that all GSO headers and checksum fields reside inside both
+	 * linear skb->data and frames[0]->page before updating checksums.
 	 */
 	if (protocol == htons(ETH_P_IP)) {
-		__sum16 *ipcso = dest + ((void *)&(ip_hdr(skb)->check) - data);
+		const struct iphdr *iph;
+		unsigned int ip_hdr_len, ipcso_off;
+		__sum16 *ipcso;
 
-		*ipcso = 0;
-		*ipcso = ip_fast_csum(dest + skb_network_offset(skb),
-				      ip_hdr(skb)->ihl);
-
-		if (ip_hdr(skb)->protocol == IPPROTO_TCP)
-			tucso = dest + ((void *)&(tcp_hdr(skb)->check) - data);
-		else if (ip_hdr(skb)->protocol == IPPROTO_UDP)
-			tucso = dest + ((void *)&(udp_hdr(skb)->check) - data);
-		else
+		if (net_off > limit || limit - net_off < sizeof(*iph))
 			return false;
 
-		*tucso = ~csum_tcpudp_magic(ip_hdr(skb)->saddr,
-					    ip_hdr(skb)->daddr, 0,
-					    ip_hdr(skb)->protocol, 0);
-	} else if (skb_is_gso(skb) && skb_is_gso_v6(skb)) {
-		tucso = dest + ((void *)&(tcp_hdr(skb)->check) - data);
-		*tucso = ~csum_ipv6_magic(&ipv6_hdr(skb)->saddr,
-					  &ipv6_hdr(skb)->daddr, 0,
+		iph = ip_hdr(skb);
+		if (iph->ihl < 5)
+			return false;
+		ip_hdr_len = iph->ihl * 4U;
+		if (ip_hdr_len > limit - net_off)
+			return false;
+
+		ipcso_off = net_off + offsetof(struct iphdr, check);
+		ipcso = dest + ipcso_off;
+		*ipcso = 0;
+		*ipcso = ip_fast_csum(dest + net_off, iph->ihl);
+
+		if (iph->protocol == IPPROTO_TCP) {
+			if (trans_off > limit ||
+			    limit - trans_off < sizeof(struct tcphdr))
+				return false;
+			tucso_off = trans_off + offsetof(struct tcphdr, check);
+		} else if (iph->protocol == IPPROTO_UDP) {
+			if (trans_off > limit ||
+			    limit - trans_off < sizeof(struct udphdr))
+				return false;
+			tucso_off = trans_off + offsetof(struct udphdr, check);
+			is_udp = true;
+		} else {
+			return false;
+		}
+
+		tucso = dest + tucso_off;
+		*tucso = ~csum_tcpudp_magic(iph->saddr, iph->daddr, 0,
+					    iph->protocol, 0);
+	} else if (skb_is_gso_v6(skb)) {
+		const struct ipv6hdr *ip6h;
+
+		if (net_off > limit || limit - net_off < sizeof(*ip6h))
+			return false;
+		if (trans_off > limit ||
+		    limit - trans_off < sizeof(struct tcphdr))
+			return false;
+
+		ip6h = ipv6_hdr(skb);
+		tucso_off = trans_off + offsetof(struct tcphdr, check);
+		tucso = dest + tucso_off;
+		*tucso = ~csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr, 0,
 					  IPPROTO_TCP, 0);
-	} else if (protocol == htons(ETH_P_IPV6)) {
-		tucso = dest + skb_checksum_start_offset(skb) + skb->csum_offset;
-		*tucso = ~csum_ipv6_magic(&ipv6_hdr(skb)->saddr,
-					  &ipv6_hdr(skb)->daddr, 0,
-					  ipv6_hdr(skb)->nexthdr, 0);
 	} else {
 		return false;
 	}
+
+	/* Remove payload length from checksum */
+	paylen = skb->len - offset;
+	wsum = (__force __wsum)htonl(paylen);
 
 	/* First frame was headers, rest of the frames contain data.
 	 * Calculate checksum over each frame.
 	 */
 	for (i = 0; i < frame_count; i++) {
+		unsigned int fsize;
+
 		hdr = page_address(frames[i]->page);
+		fsize = le32_to_cpu(hdr->frame_size);
+		if (fsize > TBNET_MAX_PAYLOAD_SIZE || offset > fsize)
+			return false;
 		dest = (void *)(hdr + 1) + offset;
-		len = le32_to_cpu(hdr->frame_size) - offset;
-		wsum = csum_partial(dest, len, wsum);
+		len = fsize - offset;
+		wsum = csum_block_add(wsum, csum_partial(dest, len, 0), pos);
+		pos += len;
 		hdr->frame_count = cpu_to_le32(frame_count);
 		trace_tbnet_tx_ip_frame(hdr->frame_size, hdr->frame_id,
 					hdr->frame_index, hdr->frame_count);
@@ -1377,13 +1501,49 @@ static bool tbnet_xmit_csum_and_map(struct tbnet *net, struct sk_buff *skb,
 	}
 
 	*tucso = csum_fold(wsum);
+	if (is_udp && !*tucso)
+		*tucso = CSUM_MANGLED_0;
+
+	return true;
+}
+
+static bool tbnet_xmit_csum_and_map(struct tbnet *net, struct sk_buff *skb,
+				    struct tbnet_frame **frames,
+				    u32 frame_count)
+{
+	struct thunderbolt_ip_frame_header *hdr;
+	struct device *dma_dev = tb_ring_dma_device(net->tx_ring.ring);
+	unsigned int i;
+
+	if (skb->ip_summed != CHECKSUM_PARTIAL) {
+		/* No need to calculate checksum so we just update the
+		 * total frame count and sync the frames for DMA.
+		 */
+		for (i = 0; i < frame_count; i++) {
+			hdr = page_address(frames[i]->page);
+			hdr->frame_count = cpu_to_le32(frame_count);
+			trace_tbnet_tx_ip_frame(hdr->frame_size, hdr->frame_id,
+						hdr->frame_index,
+						hdr->frame_count);
+			dma_sync_single_for_device(dma_dev,
+						   frames[i]->frame.buffer_phy,
+						   tb_ring_frame_size(&frames[i]->frame),
+						   DMA_TO_DEVICE);
+		}
+
+		return true;
+	}
+
+	if (!tbnet_xmit_csum_frames(skb, frames, frame_count))
+		return false;
 
 	/* Checksum is finally calculated and we don't touch the memory
 	 * anymore, so DMA sync the frames now.
 	 */
 	for (i = 0; i < frame_count; i++) {
 		dma_sync_single_for_device(dma_dev, frames[i]->frame.buffer_phy,
-			tb_ring_frame_size(&frames[i]->frame), DMA_TO_DEVICE);
+					   tb_ring_frame_size(&frames[i]->frame),
+					   DMA_TO_DEVICE);
 	}
 
 	return true;
@@ -1405,18 +1565,26 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 	struct tbnet_frame *frames[MAX_SKB_FRAGS];
 	u16 frame_id = atomic_read(&net->frame_id);
 	struct thunderbolt_ip_frame_header *hdr;
-	unsigned int len = skb_headlen(skb);
-	unsigned int data_len = skb->len;
-	unsigned int nframes, i;
+	unsigned int len, data_len, nframes, i;
+	unsigned int alloc_frames = 0;
 	unsigned int frag = 0;
-	void *src = skb->data;
 	u32 frame_index = 0;
 	bool unmap = false;
-	void *dest;
+	void *src, *dest;
 
 	trace_tbnet_tx_skb(skb);
 
+	if (tbnet_prepare_non_gso_csum(skb))
+		goto err_drop;
+
+	len = skb_headlen(skb);
+	data_len = skb->len;
+	src = skb->data;
+
 	nframes = DIV_ROUND_UP(data_len, TBNET_MAX_PAYLOAD_SIZE);
+	if (unlikely(!data_len || nframes > ARRAY_SIZE(frames)))
+		goto err_drop;
+
 	if (tbnet_available_buffers(&net->tx_ring) < nframes) {
 		netif_stop_queue(net->dev);
 		return NETDEV_TX_BUSY;
@@ -1425,6 +1593,7 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 	frames[frame_index] = tbnet_get_tx_buffer(net);
 	if (!frames[frame_index])
 		goto err_drop;
+	alloc_frames++;
 
 	hdr = page_address(frames[frame_index]->page);
 	dest = hdr + 1;
@@ -1475,6 +1644,7 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 		frames[frame_index] = tbnet_get_tx_buffer(net);
 		if (!frames[frame_index])
 			goto err_drop;
+		alloc_frames++;
 
 		hdr = page_address(frames[frame_index]->page);
 		dest = hdr + 1;
@@ -1530,7 +1700,7 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 
 err_drop:
 	/* We can re-use the buffers */
-	net->tx_ring.cons -= frame_index;
+	net->tx_ring.cons -= alloc_frames;
 
 	dev_kfree_skb_any(skb);
 	net->stats.tx_errors++;
@@ -1849,3 +2019,239 @@ MODULE_AUTHOR("Michael Jamet <michael.jamet@intel.com>");
 MODULE_AUTHOR("Mika Westerberg <mika.westerberg@linux.intel.com>");
 MODULE_DESCRIPTION("Thunderbolt/USB4 network driver");
 MODULE_LICENSE("GPL v2");
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <kunit/test.h>
+
+static void tbnet_test_rx_short_head_pull(struct kunit *test)
+{
+	struct page *p0, *p1;
+	struct sk_buff *skb;
+	u8 *buf0, *buf1;
+
+	/*
+	 * Multi-frame RX packet with first frame < ETH_HLEN (4 bytes) and
+	 * second frame in a page frag (16 bytes): pskb_may_pull(ETH_HLEN)
+	 * must pull the Ethernet header into linear space before
+	 * eth_type_trans() instead of triggering __skb_pull() BUG().
+	 */
+	p0 = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_COMP,
+			 TBNET_RX_PAGE_ORDER);
+	p1 = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_COMP,
+			 TBNET_RX_PAGE_ORDER);
+	KUNIT_ASSERT_NOT_NULL(test, p0);
+	KUNIT_ASSERT_NOT_NULL(test, p1);
+
+	buf0 = page_address(p0);
+	buf1 = page_address(p1);
+	buf1[sizeof(struct thunderbolt_ip_frame_header) + 8] = 0x08;
+	buf1[sizeof(struct thunderbolt_ip_frame_header) + 9] = 0x00;
+
+	skb = build_skb(buf0, TBNET_RX_PAGE_SIZE);
+	if (!skb) {
+		__free_pages(p0, TBNET_RX_PAGE_ORDER);
+		__free_pages(p1, TBNET_RX_PAGE_ORDER);
+		KUNIT_FAIL(test, "build_skb failed");
+		return;
+	}
+	skb_reserve(skb, sizeof(struct thunderbolt_ip_frame_header));
+	skb_put(skb, 4);
+	skb_add_rx_frag(skb, 0, p1, sizeof(struct thunderbolt_ip_frame_header),
+			16, TBNET_RX_PAGE_SIZE -
+			sizeof(struct thunderbolt_ip_frame_header));
+	KUNIT_EXPECT_EQ(test, skb_headlen(skb), 4U);
+	KUNIT_EXPECT_EQ(test, skb->len, 20U);
+	KUNIT_EXPECT_TRUE(test, pskb_may_pull(skb, ETH_HLEN));
+	KUNIT_EXPECT_GE(test, skb_headlen(skb), (unsigned int)ETH_HLEN);
+	kfree_skb(skb);
+
+	/* Single-frame runt packet (< ETH_HLEN) must fail pskb_may_pull. */
+	skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put(skb, 4);
+	KUNIT_EXPECT_FALSE(test, pskb_may_pull(skb, ETH_HLEN));
+	kfree_skb(skb);
+}
+
+static void tbnet_test_xmit_csum_bounds_and_mangled_zero(struct kunit *test)
+{
+	struct thunderbolt_ip_frame_header *hdr, *hdr1;
+	struct tbnet_frame tf0 = {}, tf1 = {};
+	struct tbnet_frame *frames[2] = { &tf0, &tf1 };
+	struct sk_buff *skb;
+	struct iphdr *iph;
+	struct tcphdr *th;
+	struct udphdr *uh;
+	struct page *page0, *page1, *zpage;
+	u8 *payload0, *payload1;
+
+	page0 = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	page1 = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	KUNIT_ASSERT_NOT_NULL(test, page0);
+	KUNIT_ASSERT_NOT_NULL(test, page1);
+	tf0.page = page0;
+	tf1.page = page1;
+	hdr = page_address(page0);
+	hdr1 = page_address(page1);
+	payload0 = (u8 *)(hdr + 1);
+	payload1 = (u8 *)(hdr1 + 1);
+
+	/* GSO transport offset > frame0_size must fail cleanly without underflow. */
+	skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, 64);
+	skb->protocol = htons(ETH_P_IP);
+	skb->ip_summed = CHECKSUM_PARTIAL;
+	skb_shinfo(skb)->gso_size = 1448;
+	skb_shinfo(skb)->gso_type = SKB_GSO_TCPV4;
+	skb_set_network_header(skb, ETH_HLEN);
+	skb_set_transport_header(skb, ETH_HLEN + sizeof(struct iphdr));
+	hdr->frame_size = cpu_to_le32(ETH_HLEN + 4);
+	KUNIT_EXPECT_FALSE(test, tbnet_xmit_csum_frames(skb, frames, 1));
+	kfree_skb(skb);
+
+	/* GSO IPv4 header with invalid ihl < 5 must be rejected. */
+	skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, 64);
+	skb->protocol = htons(ETH_P_IP);
+	skb->ip_summed = CHECKSUM_PARTIAL;
+	skb_shinfo(skb)->gso_size = 1448;
+	skb_shinfo(skb)->gso_type = SKB_GSO_TCPV4;
+	skb_set_network_header(skb, ETH_HLEN);
+	skb_set_transport_header(skb, ETH_HLEN + sizeof(struct iphdr));
+	iph = ip_hdr(skb);
+	iph->version = 4;
+	iph->ihl = 2;
+	iph->protocol = IPPROTO_TCP;
+	hdr->frame_size = cpu_to_le32(64);
+	memcpy(payload0, skb->data, 64);
+	KUNIT_EXPECT_FALSE(test, tbnet_xmit_csum_frames(skb, frames, 1));
+	kfree_skb(skb);
+
+	/* Non-GSO csum_start + csum_offset past frame0_size rejected in inline path. */
+	skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, 64);
+	skb->ip_summed = CHECKSUM_PARTIAL;
+	skb->csum_start = skb_headroom(skb) + 32;
+	skb->csum_offset = 40;
+	hdr->frame_size = cpu_to_le32(64);
+	KUNIT_EXPECT_FALSE(test, tbnet_xmit_csum_frames(skb, frames, 1));
+	KUNIT_EXPECT_LT(test, tbnet_prepare_non_gso_csum(skb), 0);
+	kfree_skb(skb);
+
+	/* Non-GSO IPv6 with >4 KiB extension headers falls back to skb_checksum_help. */
+	skb = alloc_skb(TBNET_MAX_PAYLOAD_SIZE + 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, TBNET_MAX_PAYLOAD_SIZE + 64);
+	skb->protocol = htons(ETH_P_IPV6);
+	skb->ip_summed = CHECKSUM_PARTIAL;
+	skb->csum_start = skb_headroom(skb) + TBNET_MAX_PAYLOAD_SIZE + 16;
+	skb->csum_offset = offsetof(struct udphdr, check);
+	KUNIT_EXPECT_EQ(test, tbnet_prepare_non_gso_csum(skb), 0);
+	KUNIT_EXPECT_EQ(test, (unsigned int)skb->ip_summed,
+			(unsigned int)CHECKSUM_NONE);
+	kfree_skb(skb);
+
+	/*
+	 * Non-GSO shared-frag (sendfile/MSG_ZEROCOPY) packet with headers in
+	 * frame 0 must NOT linearize in tbnet_prepare_non_gso_csum(), and
+	 * tbnet_xmit_csum_frames() must fold 0 to CSUM_MANGLED_0 across frames.
+	 */
+	zpage = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	KUNIT_ASSERT_NOT_NULL(test, zpage);
+	skb = alloc_skb(128, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, ETH_HLEN + sizeof(struct iphdr) + sizeof(struct udphdr));
+	skb_add_rx_frag(skb, 0, zpage, 0, 2, PAGE_SIZE);
+	skb_shinfo(skb)->flags |= SKBFL_SHARED_FRAG;
+	skb->protocol = htons(ETH_P_IP);
+	skb->ip_summed = CHECKSUM_PARTIAL;
+	skb_set_network_header(skb, ETH_HLEN);
+	skb_set_transport_header(skb, ETH_HLEN + sizeof(struct iphdr));
+	skb->csum_start = skb_transport_header(skb) - skb->head;
+	skb->csum_offset = offsetof(struct udphdr, check);
+	iph = ip_hdr(skb);
+	iph->version = 4;
+	iph->ihl = 5;
+	iph->tot_len = htons(sizeof(struct iphdr) + sizeof(struct udphdr) + 2);
+	iph->protocol = IPPROTO_UDP;
+	iph->saddr = htonl(0x0a000001);
+	iph->daddr = htonl(0x0a000002);
+	uh = udp_hdr(skb);
+	uh->source = htons(1234);
+	uh->dest = htons(5678);
+	uh->len = htons(sizeof(struct udphdr) + 2);
+	uh->check = ~csum_tcpudp_magic(iph->saddr, iph->daddr,
+				       sizeof(*uh) + 2, IPPROTO_UDP, 0);
+	/* Choose the 2-byte frag payload so full UDP checksum folds to 0x0000. */
+	{
+		__wsum s = csum_partial(uh, sizeof(*uh), 0);
+
+		*(__sum16 *)page_address(zpage) = csum_fold(s);
+	}
+	KUNIT_EXPECT_EQ(test, tbnet_prepare_non_gso_csum(skb), 0);
+	KUNIT_EXPECT_EQ(test, (unsigned int)skb->ip_summed,
+			(unsigned int)CHECKSUM_PARTIAL);
+	KUNIT_EXPECT_TRUE(test, skb_is_nonlinear(skb));
+
+	hdr->frame_size = cpu_to_le32(ETH_HLEN + sizeof(struct iphdr) +
+				      sizeof(struct udphdr));
+	memcpy(payload0, skb->data, le32_to_cpu(hdr->frame_size));
+	hdr1->frame_size = cpu_to_le32(2);
+	memcpy(payload1, page_address(zpage), 2);
+	KUNIT_EXPECT_TRUE(test, tbnet_xmit_csum_frames(skb, frames, 2));
+	uh = (struct udphdr *)(payload0 + ETH_HLEN + sizeof(struct iphdr));
+	KUNIT_EXPECT_EQ(test, (__force u16)uh->check,
+			(__force u16)CSUM_MANGLED_0);
+	kfree_skb(skb);
+
+	/* Valid IPv4 TCP GSO multi-frame checksum succeeds and computes ip/tcp csums. */
+	skb = alloc_skb(128, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, ETH_HLEN + sizeof(struct iphdr) + sizeof(struct tcphdr) + 4);
+	skb->protocol = htons(ETH_P_IP);
+	skb->ip_summed = CHECKSUM_PARTIAL;
+	skb_shinfo(skb)->gso_size = 1448;
+	skb_shinfo(skb)->gso_type = SKB_GSO_TCPV4;
+	skb_set_network_header(skb, ETH_HLEN);
+	skb_set_transport_header(skb, ETH_HLEN + sizeof(struct iphdr));
+	iph = ip_hdr(skb);
+	iph->version = 4;
+	iph->ihl = 5;
+	iph->tot_len = htons(sizeof(struct iphdr) + sizeof(struct tcphdr) + 4);
+	iph->protocol = IPPROTO_TCP;
+	iph->saddr = htonl(0x0a000001);
+	iph->daddr = htonl(0x0a000002);
+	th = tcp_hdr(skb);
+	th->source = htons(80);
+	th->dest = htons(443);
+	th->doff = 5;
+	hdr->frame_size = cpu_to_le32(ETH_HLEN + sizeof(struct iphdr) +
+				      sizeof(struct tcphdr));
+	memcpy(payload0, skb->data, le32_to_cpu(hdr->frame_size));
+	hdr1->frame_size = cpu_to_le32(4);
+	memcpy(payload1, "abcd", 4);
+	KUNIT_EXPECT_TRUE(test, tbnet_xmit_csum_frames(skb, frames, 2));
+	iph = (struct iphdr *)(payload0 + ETH_HLEN);
+	KUNIT_EXPECT_EQ(test, (__force u16)ip_fast_csum(iph, iph->ihl), 0U);
+	kfree_skb(skb);
+
+	__free_page(page0);
+	__free_page(page1);
+}
+
+static struct kunit_case tbnet_test_cases[] = {
+	KUNIT_CASE(tbnet_test_rx_short_head_pull),
+	KUNIT_CASE(tbnet_test_xmit_csum_bounds_and_mangled_zero),
+	{}
+};
+
+static struct kunit_suite tbnet_test_suite = {
+	.name = "thunderbolt_net",
+	.test_cases = tbnet_test_cases,
+};
+
+kunit_test_suite(tbnet_test_suite);
+#endif /* IS_ENABLED(CONFIG_USB4_KUNIT_TEST) */

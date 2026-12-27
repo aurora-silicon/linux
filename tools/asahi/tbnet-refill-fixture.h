@@ -174,6 +174,12 @@ static struct sk_buff *build_skb(void *mem,unsigned int size){assert(size==TBNET
 static void skb_mark_for_recycle(struct sk_buff *s){s->recycle=true;}static void skb_reserve(struct sk_buff *s,int n){}static void skb_put(struct sk_buff *s,int n){s->len+=n;}
 static struct skb_shared_info *skb_shinfo(struct sk_buff *s){return &s->sh;}
 static void skb_add_rx_frag(struct sk_buff *s,int n,struct page *p,int off,int len,int total){pause_poll(3);assert(!s->freed&&s->recycle&&p->owner==2&&n<MAX_SKB_FRAGS);s->frags[n]=p;p->owner=3;s->sh.nr_frags++;s->len+=len;}
+#define ETH_HLEN 14
+static bool pskb_may_pull(struct sk_buff *s, unsigned int n)
+{
+	assert(!s->freed);
+	return s->len >= n;
+}
 static int eth_type_trans(struct sk_buff *s,struct net_device *d){return 0;}
 static void dev_kfree_skb_any(struct sk_buff *s){if(!s)return;assert(!s->freed&&s->recycle);s->freed=true;page_pool_put_full_page(s->head->pool,s->head,false);for(unsigned int i=0;i<s->sh.nr_frags;i++)page_pool_put_full_page(s->frags[i]->pool,s->frags[i],false);/* A retained wrapper records whether a second release was attempted. */}
 static inline bool alloc_cpumask_var(cpumask_var_t *m,int gfp){return true;}
