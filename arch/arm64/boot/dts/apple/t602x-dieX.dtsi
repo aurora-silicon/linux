@@ -2,6 +2,9 @@
 /*
  * Nodes present on both dies of T6022 (M2 Ultra) and present on M2 Pro/Max.
  *
+ * On die 1 of the T6022, ATC2 and ATC3 are only connected on boards with eight
+ * Type-C ports. Those define APPLE_T6022_DIE1_ATC23 before including t6022.dtsi.
+ *
  * Copyright The Asahi Linux Contributors
  */
 
@@ -936,6 +939,7 @@
 		status = "disabled";
 	};
 
+#if DIE_NO == 0 || defined(APPLE_T6022_DIE1_ATC23)
 	DIE_NODE(usb4_2_mbox): mailbox@f01108000 {
 		compatible = "apple,t6020-asc-mailbox",
 			"apple,asc-mailbox-v4";
@@ -1030,6 +1034,7 @@
 			apple,thunderbolt-drom = [00];
 		};
 	};
+#endif
 
 	DIE_NODE(usb4_2_pcie_tunnel): usb4-pcie-tunnel-2 {
 		#address-cells = <2>;
@@ -1104,6 +1109,7 @@
 		};
 	};
 
+#if DIE_NO == 0 || defined(APPLE_T6022_DIE1_ATC23)
 	DIE_NODE(dwc3_2): usb@f02280000 {
 		compatible = "apple,t6020-dwc3", "apple,t8103-dwc3";
 		reg = <0xf 0x02280000 0x0 0xcd00>, <0xf 0x0228cd00 0x0 0x3200>;
@@ -1257,6 +1263,7 @@
 			apple,thunderbolt-drom = [00];
 		};
 	};
+#endif
 
 #ifdef APPLE_T602X_NON_ULTRA
 	DIE_NODE(usb4_3_pcie_tunnel): usb4-pcie-tunnel-3 {
@@ -1347,6 +1354,7 @@
 		};
 	};
 
+#if DIE_NO == 0 || defined(APPLE_T6022_DIE1_ATC23)
 	DIE_NODE(dwc3_3): usb@1302280000 {
 		compatible = "apple,t6020-dwc3", "apple,t8103-dwc3";
 		reg = <0x13 0x02280000 0x0 0xcd00>, <0x13 0x0228cd00 0x0 0x3200>;
@@ -1407,4 +1415,5 @@
 		power-domains = <&DIE_NODE(ps_atc3_usb)>;
 		status = "disabled";
 	};
+#endif
 };

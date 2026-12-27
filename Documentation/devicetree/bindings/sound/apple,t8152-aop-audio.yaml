@@ -30,7 +30,7 @@ properties:
       - const: apple,t8152-aop-audio
 
   dmas:
-    minItems: 3
+    minItems: 2
     maxItems: 5
     description:
       The ADMAC channels named in dma-names, in that order. "cout" is the
@@ -40,6 +40,11 @@ properties:
 
   dma-names:
     oneOf:
+      - description:
+          The headset jack alone, on a Mac whose speakers are not described
+        items:
+          - const: cout
+          - const: cin
       - description:
           The headset jack and internal speaker without V/I sense, on a Mac
           without microphones

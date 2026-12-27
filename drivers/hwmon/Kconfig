@@ -461,6 +461,7 @@ config SENSORS_APPLE_AON_PTD_KUNIT_TEST
 config SENSORS_APPLE_PMP_J613
 	tristate "Apple J613 (M3 MacBook Air) PMP sensor records"
 	depends on (ARCH_APPLE && OF) || COMPILE_TEST
+	depends on APPLE_T8122_FW26 || COMPILE_TEST
 	help
 	  Read-only temperature readout from the typed sensor records that
 	  the PMP firmware keeps in its SRAM on the J613 (M3 MacBook Air)

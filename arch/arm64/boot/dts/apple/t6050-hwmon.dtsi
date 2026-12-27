@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * SMC power, voltage and current sensors of the J873s and, through t6050-hwmon-laptop.dtsi, of the
+ * J714c, J714s, J716s, K114c, K114s, K116c and K116s. The nodes are copies of hwmon-common.dtsi's.
+ *
+ * No temperature channel is described: t6050-die0.dtsi has the driver discover every readable
+ * T* key (apple,discover-temperatures), which it refuses to do once one is.
+ */
+
+&smc_hwmon {
+	power-pstr {
+		apple,key-id = "PSTR";
+		label = "Total System Power";
+	};
+
+	power-pdtr {
+		apple,key-id = "PDTR";
+		label = "AC Input Power";
+	};
+
+	power-pmvr {
+		apple,key-id = "PMVR";
+		label = "3.8 V Rail Power";
+	};
+
+	voltage-vd0r {
+		apple,key-id = "VD0R";
+		label = "AC Input Voltage";
+	};
+
+	current-id0r {
+		apple,key-id = "ID0R";
+		label = "AC Input Current";
+	};
+};

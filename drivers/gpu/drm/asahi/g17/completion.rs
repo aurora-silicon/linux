@@ -617,7 +617,7 @@ impl Completion {
         clippy::too_many_arguments,
         reason = "Completion construction takes distinct queue, context, and lifetime owners."
     )]
-    pub(crate) fn new(
+    pub(super) fn new(
         dev: &AsahiDrmDevice,
         contexts: &FenceContexts,
         context: &Arc<Context>,
@@ -960,7 +960,7 @@ impl Completion {
         (error != 0).then(|| Error::from_errno(error))
     }
 
-    pub(crate) fn classify(&self, class: Class) {
+    pub(super) fn classify(&self, class: Class) {
         self.class.store(
             match class {
                 Class::Spared => 1,

@@ -46,7 +46,6 @@
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>; /* To be filled by loader */
-			power-domains = <&ps_disp_fe>, <&ps_dptx_phy>;
 			/* Format properties will be added by loader */
 			status = "disabled";
 		};
@@ -497,27 +496,16 @@
 };
 
 /*
- * The radio port. m1n1 trains the link; Linux owns only the radio's
- * streams (ADT mapper-apcie0-wlan and -bt), RID-to-SID routing and MSI.
+ * The radio port. m1n1 trains the link; Linux owns the radio's streams
+ * (ADT mapper-apcie0-wlan and -bt), RID-to-SID routing and MSI. Macs whose
+ * firmware keeps a stream of its own add t8132-managed-radio.dtsi.
  * Power is the SMC's gP13, reset AP GPIO 163.
  */
 &dart_apcie0 {
-	apple,managed-sids = <1 2>;
-	apple,dma-range = <0x100 0x00100000 0x0 0x3fe00000>;
-	/*
-	 * Limit the static SID16 stream to this SoC MMIO page instead of
-	 * keeping it in bypass. 0x381204000 sits 0x38000 bytes past aic's
-	 * core window (0x381000000 + 0x1cc000) and below DRAM; no DT node
-	 * claims it, so its owning SoC block is not identified in the DT yet.
-	 * Blocking SID16 on J713 faulted on writes to this page within
-	 * seconds, and J715 uses the same page with 0 faults.
-	 */
-	apple,sid16-page = /bits/ 64 <0x381204000>;
 	status = "okay";
 };
 
 &pcie0 {
-	apple,managed-sids = <1 2>;
 	iommu-map = <0x100 &dart_apcie0 1 2>;
 	iommu-map-mask = <0xffff>;
 	status = "okay";

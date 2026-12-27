@@ -80,20 +80,6 @@ pub(crate) struct V27_2DtConfig {
     pub(crate) se_reset_criteria: u32,
 }
 
-const EMPTY_PSTATE: V27_2PState = V27_2PState {
-    freq_hz: 0,
-    pwr_mw: 0,
-    volt_mv: [0; 4],
-    volt_count: 0,
-    sram_mv: [0; 4],
-};
-
-const EMPTY_ZONE: V27_2PowerZone = V27_2PowerZone {
-    target: 0,
-    target_offset: 0,
-    filter_tc: 0,
-};
-
 fn read_u32_opt(dev: *mut bindings::device, prop: &CStr) -> Option<u32> {
     let mut v = [0u32; 1];
     if shim::of_read_u32_array(dev, prop, &mut v) == 0 {
