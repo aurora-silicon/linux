@@ -38,6 +38,7 @@
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
+#include <asm/apple_gl2_ptmon.h>
 #include <asm/apple_sprr.h>
 #include <asm/cacheflush.h>
 #include <asm/pgtable.h>
@@ -1107,13 +1108,26 @@ static ssize_t unseal_show(struct device *dev, struct device_attribute *attr,
 /* The plaintext is for whoever could unseal it: not for every local user. */
 static DEVICE_ATTR_ADMIN_RW(unseal);
 
+static u64 gl2_ftpm_nv_gen(struct gl2_ftpm_priv *priv)
+{
+	u64 gen = (u64)atomic64_read(&priv->nv_dirty);
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON
+	u64 floor = apple_gl2_ptmon_sep_rev_floor();
+	u64 rev;
+
+	if (floor && !apple_sep_fv_xart_kind1_revision_noblock(&rev) &&
+	    rev != floor)
+		gen++;
+#endif
+	return gen;
+}
+
 static ssize_t nv_dirty_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%lld\n",
-			  (long long)atomic64_read(&priv->nv_dirty));
+	return sysfs_emit(buf, "%llu\n", gl2_ftpm_nv_gen(priv));
 }
 static DEVICE_ATTR_RO(nv_dirty);
 
@@ -1347,7 +1361,7 @@ static long gl2_ftpm_nv_ioctl(struct file *file, unsigned int cmd,
 
 		if (!priv)
 			return -ENODEV;
-		gen = (u64)atomic64_read(&priv->nv_dirty);
+		gen = gl2_ftpm_nv_gen(priv);
 		return copy_to_user(uarg, &gen, sizeof(gen)) ? -EFAULT : 0;
 	}
 	case APPLE_GL2_FTPM_NV_IOC_RATCHET_SEP:

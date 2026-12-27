@@ -164,6 +164,11 @@ struct apple_gl2_ftpm_nv_export_req {
 	_IOWR(APPLE_GL2_FTPM_NV_IOC_MAGIC, 0x01, struct apple_gl2_ftpm_nv_export_req)
 #define APPLE_GL2_FTPM_NV_IOC_GET_DIRTY \
 	_IOR(APPLE_GL2_FTPM_NV_IOC_MAGIC, 0x02, __u64)
+/*
+ * Call only after removing or replacing a persistent handle, and export and
+ * save the updated NV blob immediately afterward. Adding a handle does not
+ * require a ratchet and avoids opening a power-cut window before export.
+ */
 #define APPLE_GL2_FTPM_NV_IOC_RATCHET_SEP \
 	_IO(APPLE_GL2_FTPM_NV_IOC_MAGIC, 0x03)
 
