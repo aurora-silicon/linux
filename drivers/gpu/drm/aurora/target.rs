@@ -403,6 +403,46 @@ impl VaArena {
         }
         best.max(self.end - at)
     }
+
+    /// Total allocated bytes in the arena.
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used.iter().map(|&(s, e)| e - s).sum()
+    }
+
+    /// Number of active allocations in the arena.
+    #[inline]
+    pub(crate) fn count(&self) -> usize {
+        self.used.len()
+    }
+}
+
+/// Snapshot of SKSM dynamic pool arena occupancy for `gpu_memory` sysfs and refusal diagnostics.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolArenaStats {
+    pub(crate) bytes: u64,
+    pub(crate) used: u64,
+    pub(crate) largest_free: u64,
+    pub(crate) count: usize,
+}
+
+impl PoolArenaStats {
+    pub(crate) fn from_arenas(arenas: &[&VaArena]) -> Self {
+        let mut out = Self::default();
+        for a in arenas {
+            out.bytes = out.bytes.saturating_add(a.bytes());
+            out.used = out.used.saturating_add(a.used_bytes());
+            out.largest_free = out.largest_free.max(a.largest_free());
+            out.count = out.count.saturating_add(a.count());
+        }
+        out
+    }
+
+    pub(crate) fn write(&self, w: &mut impl core::fmt::Write) -> core::fmt::Result {
+        writeln!(w, "pool_arena_bytes {}", self.bytes)?;
+        writeln!(w, "pool_arena_used {}", self.used)?;
+        writeln!(w, "pool_arena_largest_free {}", self.largest_free)?;
+        writeln!(w, "pool_arena_count {}", self.count)
+    }
 }
 
 /// What a render graph's objects must grow to for one target.

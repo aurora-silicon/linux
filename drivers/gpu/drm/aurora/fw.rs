@@ -35,7 +35,7 @@ use crate::shim::{self, AppleMbox, IoRegion};
 use crate::t6040_v26b123 as v26;
 use crate::target::tvb::HeapHistory;
 use crate::target::{
-    target_arena_end, target_arena_start, tvb, VaArena, M5_POOL_ARENA_START,
+    target_arena_end, target_arena_start, tvb, PoolArenaStats, VaArena, M5_POOL_ARENA_START,
 };
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW,
@@ -14448,6 +14448,32 @@ impl Firmware {
     pub(crate) fn target_arena_bytes(&self) -> u64 { self.sksm_target_arena.lock().bytes() }
 
     pub(crate) fn target_arena_free(&self) -> u64 { self.sksm_target_arena.lock().largest_free() }
+
+    pub(crate) fn ledger(&self) -> &crate::gem::Ledger { &self.ledger }
+
+    pub(crate) fn pool_arena_stats(&self) -> PoolArenaStats {
+        let first = self.m5_pool_arena.lock();
+        let second = self.sksm_render_pool_arena.lock();
+        PoolArenaStats::from_arenas(&[&*first, &*second])
+    }
+
+    pub(crate) fn trace_pool_refused(
+        &self, req_bytes: u64, req_blocks: usize, old_bytes: u64, render: bool, sibling: bool,
+        err: Error,
+    ) {
+        let stats = self.pool_arena_stats();
+        shim::trace_pool_refused(
+            req_bytes,
+            u32::try_from(req_blocks).unwrap_or(u32::MAX),
+            old_bytes,
+            stats.used,
+            stats.largest_free,
+            u32::try_from(stats.count).unwrap_or(u32::MAX),
+            render,
+            sibling,
+            err.to_errno(),
+        );
+    }
 
     pub(crate) fn return_sksm_render_graph(
         &self, slot_id: u32, g: Option<KBox<crate::queue::SksmRenderGraph>>,

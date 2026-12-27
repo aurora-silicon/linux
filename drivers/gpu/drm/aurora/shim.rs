@@ -399,6 +399,17 @@ extern "C" {
         unreclaimable: bool,
         transfer: bool,
     );
+    fn aurora_trace_pool_refused(
+        req_bytes: u64,
+        req_blocks: u32,
+        old_bytes: u64,
+        arena_used: u64,
+        arena_largest_free: u64,
+        arena_count: u32,
+        render: bool,
+        sibling: bool,
+        err: i32,
+    );
 }
 
 shim_pass!(
@@ -2350,6 +2361,35 @@ pub(crate) fn trace_memory_refused(
             device,
             unreclaimable,
             transfer,
+        );
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trace_pool_refused(
+    req_bytes: u64,
+    req_blocks: u32,
+    old_bytes: u64,
+    arena_used: u64,
+    arena_largest_free: u64,
+    arena_count: u32,
+    render: bool,
+    sibling: bool,
+    err: i32,
+) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe {
+        aurora_trace_pool_refused(
+            req_bytes,
+            req_blocks,
+            old_bytes,
+            arena_used,
+            arena_largest_free,
+            arena_count,
+            render,
+            sibling,
+            err,
         );
     }
 }

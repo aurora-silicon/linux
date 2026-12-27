@@ -3015,8 +3015,12 @@ impl SksmRenderLayout {
     #[inline]
     pub(crate) fn tvb_bytes(&self) -> usize { let (n, blk, _) = self.tvb_geometry(); n * blk }
     pub(crate) fn pinned_bytes(&self) -> usize {
-        SKSM_PB_AUX_BYTES + self.tvb_bytes()
-            + self.target_bytes() + self.pool().map_or(0, |p| p.total)
+        self.range(RendObj::State).1 as usize
+            + SKSM_PB_AUX_BYTES
+            + self.tvb_bytes()
+            + self.range(RendObj::TargetRec).1 as usize
+            + self.target_bytes()
+            + self.pool().map_or(0, |p| p.total)
     }
     pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
         let mut ranges = table_ranges(&SKSM_RENDER_MAPS, self.is_m5, true, |o| self.range(o));
@@ -4683,14 +4687,6 @@ impl SksmComputeGraph {
         owner_pid: u32, work_head_va: u64, scheduler_va: u64,
     ) -> Result {
         self.bulk = Some(SksmComputeBulk::new(ddev, &self.lay)?);
-        self._retained_charge = charge_retained(
-            ddev,
-            &[
-                &self.kick_ring, &self.descriptors, &self.graph, &self.support, &self.records,
-                &self.preempt, &self.usage, &self.operand, &self.fl_ctrl, &self.fl_state,
-            ],
-            &[self.context_high.as_ref(), self.cfg_records.as_ref()],
-        );
         // SAFETY: `support` is 16 KiB (M5) or 48 KiB (G17P).
         unsafe {
             let ss = core::slice::from_raw_parts_mut(self.support.cpu, self.support.size);
@@ -4731,7 +4727,7 @@ impl SksmComputeGraph {
         let sleep_epoch = fw.sleep_epoch();
         let zero_charge =
             ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, 0));
-        KBox::try_init(
+        let mut g = KBox::try_init(
             try_init!(Self {
                 kick_ring: {
                     let (gva, bytes) = lay.range(CompObj::KickRing);
@@ -4799,7 +4795,16 @@ impl SksmComputeGraph {
                 quarantine_claim: None, held_until_stop: false,
             }? Error),
             GFP_KERNEL,
-        )
+        )?;
+        g._retained_charge = charge_retained(
+            ddev,
+            &[
+                &g.kick_ring, &g.descriptors, &g.graph, &g.support, &g.records,
+                &g.preempt, &g.usage, &g.operand, &g.fl_ctrl, &g.fl_state,
+            ],
+            &[g.context_high.as_ref(), g.cfg_records.as_ref(), g.m5_ticks.as_ref()],
+        );
+        Ok(g)
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -6316,8 +6321,7 @@ impl SksmRenderGraph {
     }
     #[inline(never)]
     fn init_buffers(
-        &mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, spec: &ChipSpec,
-        policy: &SksmPolicy, owner_pid: u32, ctx: &Arc<SksmContext>,
+        &mut self, spec: &ChipSpec, policy: &SksmPolicy, owner_pid: u32, ctx: &Arc<SksmContext>,
     ) {
         let pb_bytes = self.pb_layout.bytes();
         let mut block_gvas = [0u64; 48];
@@ -6334,15 +6338,6 @@ impl SksmRenderGraph {
             );
         }
         self.pb_graph.clean_all();
-        self._retained_charge = charge_retained(
-            ddev,
-            &[
-                &self.ta_kick_ring, &self.fs_kick_ring, &self.descriptors, &self.queues,
-                &self.ta_support, &self.fs_support, &self.records, &self.pb_graph, &self.metrics,
-                &self.fl_ctrl, &self.fl_state,
-            ],
-            &[],
-        );
         self.ta_support.clean_all();
         self.fs_support.clean_all();
         let [ta_qva, fs_qva] = Self::seed_queues(
@@ -6378,7 +6373,7 @@ impl SksmRenderGraph {
         let fw_qids = fw.clone();
         let zero_charge =
             ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, 0));
-        let g = KBox::try_init(
+        let mut g = KBox::try_init(
             try_init!(Self {
                 ta_kick_ring: fw_ref.alloc_fw_obj_with_lower_wc_nosync(
                     ta_kick_bytes as usize, ta_kick_gva,
@@ -6451,6 +6446,15 @@ impl SksmRenderGraph {
             }? Error),
             GFP_KERNEL,
         )?;
+        g._retained_charge = charge_retained(
+            ddev,
+            &[
+                &g.ta_kick_ring, &g.fs_kick_ring, &g.descriptors, &g.queues,
+                &g.ta_support, &g.fs_support, &g.records, &g.pb_graph, &g.metrics,
+                &g.fl_ctrl, &g.fl_state,
+            ],
+            &[],
+        );
         Ok(g)
     }
     #[inline(never)]
@@ -6471,7 +6475,7 @@ impl SksmRenderGraph {
             self.template = Some(template::TemplateSlot::new_for_variant(variant)?);
         }
         self.bulk = Some(SksmRenderBulk::new(ddev, fw, lay)?);
-        self.init_buffers(ddev, spec, policy, owner_pid, ctx);
+        self.init_buffers(spec, policy, owner_pid, ctx);
         Ok(())
     }
     #[inline(never)]
@@ -16257,42 +16261,65 @@ impl Queue {
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, render: bool, idx: usize,
         m5_geom: Option<PoolGeometry>, blocks: usize,
     ) -> Result {
-        let need = {
+        let (need, old_bytes) = {
             let mut g = self.inner.lock();
             if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
             if render {
                 let sr = if idx == 0 { g.sksm_render.as_deref_mut() } else {
                     g.render_sibling.as_mut().map(|s| &mut *s.graph)
                 };
-                sr.is_some_and(|sr| {
-                    if let Some(p) = sr.plan_pool.as_mut() { p.note_need(blocks); }
-                    m5_geom.map_or(blocks > sr.g17p_pool_blocks(), |gm| !sr.plan_pool_holds(&gm))
-                })
+                match sr {
+                    Some(sr) => {
+                        let old = sr.plan_pool.as_ref().map_or(0, |p| p.obj.bytes);
+                        if let Some(p) = sr.plan_pool.as_mut() { p.note_need(blocks); }
+                        (
+                            m5_geom
+                                .map_or(blocks > sr.g17p_pool_blocks(), |gm| !sr.plan_pool_holds(&gm)),
+                            old,
+                        )
+                    }
+                    None => (false, 0),
+                }
             } else {
                 let sc = if idx == 0 { g.sksm_compute.as_deref_mut() } else {
                     g.sksm_siblings.get_mut(idx - 1).map(|s| &mut *s.graph)
                 };
-                sc.is_some_and(|sc| {
-                    if let Some(p) = sc.grown_pool.as_mut() { p.note_need(blocks); }
-                    sc.pool_blocks() < blocks
-                })
+                match sc {
+                    Some(sc) => {
+                        let old = sc.grown_pool.as_ref().map_or(0, |p| p.obj.bytes);
+                        if let Some(p) = sc.grown_pool.as_mut() { p.note_need(blocks); }
+                        (sc.pool_blocks() < blocks, old)
+                    }
+                    None => (false, 0),
+                }
             }
         };
         if !need { return Ok(()); }
+        let req_bytes = if let Some(geom) = m5_geom {
+            geom.backing_bytes().unwrap_or(0) as u64
+        } else {
+            SksmPoolLayout::g17p_with_blocks(render, 0, blocks).total as u64
+        };
+        let trace_err = |e: Error| {
+            self.fw.trace_pool_refused(req_bytes, blocks, old_bytes, render, idx != 0, e);
+            e
+        };
         let (obj, pool) = if let Some(geom) = m5_geom {
-            if render { m5_render_pool_fits(&geom)?; }
-            let bytes = geom.backing_bytes()? as u64;
+            if render { m5_render_pool_fits(&geom).map_err(trace_err)?; }
+            let bytes = geom.backing_bytes().map_err(trace_err)? as u64;
             let dir_lanes = self.fw.g18_dir_lanes();
             let pool0 = SksmPoolLayout::for_spec(
                 self.spec, render, 0, geom.blocks, self.num_cores, dir_lanes,
-            )?;
+            ).map_err(trace_err)?;
             if pool0.total as u64 != bytes {
-                return Err(EINVAL);
+                return Err(trace_err(EINVAL));
             }
             let obj = if render {
-                GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?
+                GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)
+                    .map_err(trace_err)?
             } else {
-                GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?
+                GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)
+                    .map_err(trace_err)?
             };
             let pool = match SksmPoolLayout::for_spec(
                 self.spec, render, obj.gva, geom.blocks, self.num_cores, dir_lanes,
@@ -16358,9 +16385,9 @@ impl Queue {
                         obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes);
                     }
                     drop(turn);
-                    obj?
+                    obj.map_err(trace_err)?
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(trace_err(e)),
             };
             let pool = SksmPoolLayout::g17p_with_blocks(render, obj.gva, blocks);
             if let Err(e) = pool.seed_tables(obj.mem()) {
@@ -18678,17 +18705,18 @@ mod sksm_base_mem_tests {
         assert_eq!(g17p_r.tvb_bytes(), 4 << 20);
         assert_eq!(g17p_r.target_bytes(), 512 << 10);
         assert_eq!(g17p_r.range(RendObj::TargetRec).1, 32 * 0x1_0000);
-        assert_eq!(g17p_r.pinned_bytes(), 51_872 * 1024);
+        assert_eq!(g17p_r.pinned_bytes(), 56_992 * 1024);
 
         // HAL300 (M5 / M5 Pro / M5 Max / J700 27.2): 16 base TVB blocks (8 MiB), 64 KiB target
-        // records (4 MiB), 4.75 MiB default TPC+GTP (512 KiB TPC + 64 * 64 KiB segs + 256 KiB).
+        // records (4 MiB), 4.75 MiB default TPC+GTP (512 KiB TPC + 64 * 64 KiB segs + 256 KiB),
+        // plus 6 MiB state slots and 4 MiB target records.
         let m5_pb = cmd::PbLayout::new(true, 16 << 30);
         let m5_r = SksmRenderLayout::new(m5_pb, 0);
         assert_eq!(m5_r.tvb_geometry(), (16, 0x80000, 0x88000));
         assert_eq!(m5_r.tvb_bytes(), 8 << 20);
         assert_eq!(m5_r.target_bytes(), 0x4c_0000);
         assert_eq!(m5_r.range(RendObj::TargetRec).1, 64 * 0x1_0000);
-        assert_eq!(m5_r.pinned_bytes(), 13_152 * 1024);
+        assert_eq!(m5_r.pinned_bytes(), 23_392 * 1024);
 
         // Bulk client ranges cover ONLY bulk objects and never touch retained control objects.
         for is_m5 in [false, true] {
