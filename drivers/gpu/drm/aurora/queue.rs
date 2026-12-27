@@ -9159,6 +9159,39 @@ unsafe fn push_classic_barrier(
     unsafe { push_classic_ring(ring, ring_off, head, work.gpu_va + bar_off as u64) };
 }
 
+#[inline]
+pub(crate) fn timestamp_targets(
+    cmd: &ring::DecodedCmd, ts_copies: Option<&ring::TimestampCopies>, is_compute: bool,
+    mut emit: impl FnMut(u64, usize) -> Result,
+) -> Result<usize> {
+    if !cmd.has_timestamps {
+        return Ok(0);
+    }
+    let ts = &cmd.timestamps;
+    let vas: [u64; 4] = if is_compute {
+        [ts.compute_start_va, ts.compute_end_va, 0, 0]
+    } else {
+        [ts.ta_start_va, ts.ta_end_va, ts.frag_start_va, ts.frag_end_va]
+    };
+    let mut count = 0usize;
+    for (which, &va) in vas.iter().enumerate() {
+        if va == 0 { continue; }
+        emit(va, which)?;
+        count += 1;
+    }
+    if let Some(copies) = ts_copies {
+        let copy_vas = copies.vas
+            .get(..usize::from(copies.count))
+            .ok_or(EINVAL)?;
+        let end_which = if is_compute { 1 } else { 3 };
+        for &va in copy_vas {
+            emit(va, end_which)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 #[inline(always)]
 fn attach_cmd_timestamps(
     slot: &StampSlot, stamp_val: u64, cmd: &DecodedCmd, has_replay: bool,
@@ -9489,21 +9522,35 @@ impl Queue {
         }
         Ok(q)
     }
-    fn resolve_timestamps(
-        &self, cmd: &ring::DecodedCmd, is_compute: bool,
+    pub(crate) fn resolve_timestamp_writes(
+        cmd: &ring::DecodedCmd, ts_copies: Option<&ring::TimestampCopies>, is_compute: bool,
+        mut lookup: impl FnMut(u64) -> Result<(Arc<fence::TsVmap>, usize)>,
     ) -> Result<Option<KBox<TsDropNode>>> {
-        if !cmd.has_timestamps { return Ok(None); }
-        let ts = &cmd.timestamps;
-        let vas: [u64; 4] = if is_compute { [ts.compute_start_va, ts.compute_end_va, 0, 0] } else {
-            [ts.ta_start_va, ts.ta_end_va, ts.frag_start_va, ts.frag_end_va]
-        };
-        let mut out: KVec<TimestampWrite> = KVec::new();
-        for (which, &va) in vas.iter().enumerate() {
-            if va == 0 { continue; }
-            let (vmap, off) = self.vm.lookup_ts_vmap_at_va(va)?.ok_or(EINVAL)?;
-            out.push(TimestampWrite::from_vmap(vmap, off, which)?, GFP_KERNEL)?;
+        let mut needed = 0usize;
+        let _ = timestamp_targets(cmd, ts_copies, is_compute, |_, _| {
+            needed += 1;
+            Ok(())
+        })?;
+        if needed == 0 {
+            return Ok(None);
         }
-        if out.is_empty() { Ok(None) } else { Ok(Some(TsDropNode::new(out)?)) }
+        let mut out: KVec<TimestampWrite> = KVec::with_capacity(needed, GFP_KERNEL)?;
+        timestamp_targets(cmd, ts_copies, is_compute, |va, which| {
+            let (vmap, off) = lookup(va)?;
+            out.push_within_capacity(TimestampWrite::from_vmap(vmap, off, which)?)
+                .map_err(|_| ENOMEM)?;
+            Ok(())
+        })?;
+        Ok(Some(TsDropNode::new(out)?))
+    }
+    #[inline]
+    fn resolve_timestamps(
+        &self, cmd: &ring::DecodedCmd, ts_copies: Option<&ring::TimestampCopies>,
+        is_compute: bool,
+    ) -> Result<Option<KBox<TsDropNode>>> {
+        Self::resolve_timestamp_writes(cmd, ts_copies, is_compute, |va| {
+            self.vm.lookup_ts_vmap_at_va(va)?.ok_or(EINVAL)
+        })
     }
     #[inline]
     fn wait_timeout_ms(&self) -> u32 { compute_wait_ms(self.compute_timeout_ms) }
@@ -15079,6 +15126,7 @@ impl Queue {
         let compute_pkt = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
         let mut cons = cons_start;
         let KickScratch { cmd, decoded, render_targets, prepared_ts, .. } = scratch;
+        let mut ts_copies = ring::TimestampCopies::new();
         let mut prepared_ts = core::mem::take(prepared_ts);
         prepared_ts.clear();
         decoded.begin(cons_start, prod_bytes);
@@ -15086,13 +15134,18 @@ impl Queue {
         if self.spec.is_tier3() {
             /* Tier 3 plans nothing ahead: resolve timestamps and retain the decoded batch so
              * `kick_tier3` does not re-read the ring for kicks up to `KICK_BATCH` commands. */
-            while let Some(is_nop) = ring::read_next_into(
+            while let Some(is_nop) = ring::read_next_into_with_copies(
                 ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits, None,
-                cmd,
+                cmd, Some(&mut ts_copies),
             )? {
                 if is_nop { continue; }
-                if let Some(writes) = self.resolve_timestamps(cmd, cmd.pkt_type == compute_pkt)? {
-                    prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
+                if cmd.has_timestamps {
+                    let is_comp = cmd.pkt_type == compute_pkt;
+                    if let Some(writes) =
+                        self.resolve_timestamps(cmd, Some(&ts_copies), is_comp)?
+                    {
+                        prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
+                    }
                 }
                 decoded.push(cmd);
                 cmd_count += 1;
@@ -15124,9 +15177,9 @@ impl Queue {
         ) -> Result {
             dst.push((layout, *pkt), GFP_KERNEL).map_err(Into::into)
         }
-        while let Some(is_nop) = ring::read_next_into(
+        while let Some(is_nop) = ring::read_next_into_with_copies(
             ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits,
-            compute_resources.as_ref(), cmd,
+            compute_resources.as_ref(), cmd, Some(&mut ts_copies),
         )? {
             self.plan_fits(cmd)?;
             if is_nop { continue; }
@@ -15134,7 +15187,9 @@ impl Queue {
             cmd_count += 1;
             let is_compute = cmd.pkt_type == compute_pkt;
             if cmd.has_timestamps {
-                if let Some(writes) = self.resolve_timestamps(cmd, is_compute)? {
+                if let Some(writes) =
+                    self.resolve_timestamps(cmd, Some(&ts_copies), is_compute)?
+                {
                     prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
                 }
             }

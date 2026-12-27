@@ -284,6 +284,19 @@ enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_SKSM_HAL300	= 3, /* M5 Pro */
 };
 
+/*
+ * DRM_AURORA_FEAT_END_TIMESTAMP_COPIES (advertised in feat_compat; bit 32 is
+ * reserved): DRM_AURORA_PKT_RENDER and DRM_AURORA_PKT_COMPUTE packets accept
+ * one DRM_AURORA_SUB_END_TIMESTAMP_COPIES sub-block carrying up to
+ * DRM_AURORA_MAX_TIMESTAMP_COPIES 8-byte-aligned GPU VAs written at command
+ * completion with the fragment-end or compute-end timestamp.
+ */
+enum {
+	DRM_AURORA_FEAT_END_TIMESTAMP_COPIES	= 1ULL << 33,
+};
+
+#define DRM_AURORA_FEAT_END_TIMESTAMP_COPIES DRM_AURORA_FEAT_END_TIMESTAMP_COPIES
+
 struct drm_aurora_device_info {
 	/** Input: size of caller buffer. Output: bytes written by kernel. */
 	__u32 size;
@@ -621,6 +634,7 @@ enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_SCRATCH_HELPERS	= 6, /* Tier 3 shader spill helpers */
 	DRM_AURORA_SUB_G18_COMPUTE_RESOURCES = 7, /* HAL400 compute dispatch resources */
 	DRM_AURORA_SUB_G18_RENDER_RESOURCES = 8, /* HAL400 render scratch resources */
+	DRM_AURORA_SUB_END_TIMESTAMP_COPIES = 9, /* Additional end-timestamp GPU VAs */
 };
 
 /*
@@ -829,6 +843,19 @@ struct drm_aurora_sub_timestamps {
 	__u64 compute_start_va;
 	__u64 compute_end_va;
 };
+
+#define DRM_AURORA_MAX_TIMESTAMP_COPIES	8
+
+/*
+ * DRM_AURORA_SUB_END_TIMESTAMP_COPIES payload: an array the sub-block header's
+ * count long (at least 1 and at most DRM_AURORA_MAX_TIMESTAMP_COPIES) of __u64
+ * 8-byte-aligned GPU VAs, written at command completion with frag_end (for
+ * DRM_AURORA_PKT_RENDER) or compute_end (for DRM_AURORA_PKT_COMPUTE).
+ * At most one sub-block per packet; duplicate VAs within a packet are permitted
+ * and each is written on completion. Invalid counts, misaligned VAs, zero VAs,
+ * or wrapping ranges fail decode with EINVAL, and unmapped, read-only, or
+ * userptr VAs fail KICK with EINVAL.
+ */
 
 /*
  * DRM_AURORA_SUB_RESOURCES payload: an array the sub-block header's count long
