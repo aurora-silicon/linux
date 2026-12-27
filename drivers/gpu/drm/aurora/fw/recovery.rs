@@ -285,6 +285,7 @@ struct SksmTimeout {
     deferrals: u8,
     excused: u32,
     failed_commands: usize,
+    failed_render_mask: u128,
 }
 
 const SKSM_WATCHDOG_KILL: u64 = 1 << 63;
@@ -735,6 +736,7 @@ impl Firmware {
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     if !is_classic {
                         self.clear_non_posting_idle_fl_slots();
+                        self.clear_j813_last_fragment();
                     }
                     if let Some(dev) = self.dev() {
                         dev_warn!(
@@ -1243,7 +1245,7 @@ impl Firmware {
                     asid, ev: i as u32, render: w.is_some_and(|w| w.render),
                     kill_ctx: w.and_then(|w| w.kill_ctx.clone()), at_head_ms,
                     allowance_ms: allowance, shared: head.shared, deferrals: head.deferrals,
-                    excused: head.excused, failed_commands: 0,
+                    excused: head.excused, failed_commands: 0, failed_render_mask: 0,
                 })
             }
         };
@@ -1269,6 +1271,9 @@ impl Firmware {
             }
             if sksm.render {
                 self.cancel_idle_fl_for_fs_qid(qid as u32);
+                if qid < u128::BITS as usize {
+                    t.failed_render_mask |= 1u128 << qid;
+                }
             }
             t.failed_commands += o.slot.in_flight();
             o.slot.time_out_all(ETIMEDOUT);
@@ -1303,6 +1308,7 @@ impl Firmware {
     }
 
     fn report_sksm_timeout(&self, t: &SksmTimeout) {
+        self.clear_j813_last_fragment_mask(t.failed_render_mask);
         let dev = self.dev();
         if let Some(dev) = dev {
             dev_warn!(dev,

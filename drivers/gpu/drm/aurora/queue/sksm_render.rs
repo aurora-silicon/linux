@@ -1553,6 +1553,7 @@ impl SksmRenderGraph {
         match quarantine_exit(stopped, || g.items_consumed()) {
             QuarantineExit::Free => {
                 fw.clear_idle_fl_slot(slot_id);
+                fw.clear_j813_last_fragment_qid(g.fs_qid);
                 fw.finish_slot(g.fs_qid);
                 g.unbind_pinned_vm();
                 drop(g);
@@ -1569,6 +1570,7 @@ impl SksmRenderGraph {
                     fw.quarantine_sksm_render_graph(slot_id, g);
                     return;
                 }
+                fw.clear_j813_last_fragment_qid(g.fs_qid);
                 fw.finish_slot(g.fs_qid);
                 g.reset_for_pool(fw);
                 g.unbind_pinned_vm();

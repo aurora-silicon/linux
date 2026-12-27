@@ -147,11 +147,15 @@ use self::recovery::{CLASSIC_RECOVERY_PHASE_OFF, SKSM_LIVENESS_NS};
 pub(crate) use self::sksm::{
     VACATED_POOL_HISTORY, VacatedPoolKind, VacatedPoolRecord, VacatedPoolHistory,
     SKSM_RENDER_GRAPH_SLOTS, SKSM_QUEUE_LIMIT, sksm_render_pair_qids, sksm_render_pair_of,
-    sksm_idle_render_freelist_release, is_sksm_render_qid, IdleFlEntry, IdleFlSlot, IdleFlTable,
-    idle_fl_entry_retired, SKSM_GRAPH_IDLE_SHRINK, TvbGrowReq, TvbGrowQueue,
+    sksm_idle_render_freelist_release, is_sksm_render_qid, j813_fragment_token, IdleFlEntry,
+    IdleFlSlot, IdleFlTable, idle_fl_entry_retired, SKSM_GRAPH_IDLE_SHRINK, TvbGrowReq,
+    TvbGrowQueue,
 };
 #[cfg(CONFIG_KUNIT = "y")]
-pub(crate) use self::sksm::{IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now};
+pub(crate) use self::sksm::{
+    IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, j813_fragment_qid,
+    j813_clear_last_fragment_mask,
+};
 use self::sksm::{
     M5_GATING_IDLE_MS, HeldKill, ChannelAck, ChannelAckEntry, ChannelAcks, SksmRenderGraphPool,
     KilledCookies,

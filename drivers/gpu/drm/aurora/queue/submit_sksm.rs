@@ -1217,7 +1217,7 @@ impl Queue {
                 may_defer_doorbell(true, rend_busy, cmds.get(ci + 1), false),
             );
             if let Some(mut last) = last_fragment.take() {
-                *last = (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1));
+                *last = crate::fw::j813_fragment_token(sr.fs_qid, kick_ts);
             }
         } else {
             shim::dsb_st();

@@ -139,6 +139,28 @@ pub(crate) const fn is_sksm_render_qid(qid: u32) -> bool {
                     + 2 * (SKSM_RENDER_GRAPH_SLOTS as u32 - SKSM_LOW_RENDER_PAIRS))
 }
 
+#[inline]
+pub(crate) const fn j813_fragment_token(fs_qid: u32, kick_ts: u64) -> u64 {
+    ((fs_qid as u64) << 40) | (kick_ts & ((1u64 << 40) - 1))
+}
+
+#[inline]
+pub(crate) const fn j813_fragment_qid(token: u64) -> Option<u32> {
+    if token == 0 { None } else { Some((token >> 40) as u32) }
+}
+
+/// Clears `last` if it references a QID in `qid_mask`, returning whether it was cleared.
+#[inline]
+pub(crate) fn j813_clear_last_fragment_mask(last: &mut u64, qid_mask: u128) -> bool {
+    if let Some(qid) = j813_fragment_qid(*last) {
+        if qid < u128::BITS && (qid_mask & (1u128 << qid)) != 0 {
+            *last = 0;
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IdleFlEntry {
     pub(crate) ta_qid: u32,
@@ -849,6 +871,25 @@ impl Firmware {
         if claim == IdleFlClaim::WaitPosting {
             let _post = self.idle_fl_post.lock();
             self.idle_fl.lock().clear_slot(slot_id);
+        }
+    }
+
+    pub(crate) fn clear_j813_last_fragment(&self) {
+        if self.spec.is_j813_forms() {
+            *self.j813_last_fragment.lock() = 0;
+        }
+    }
+
+    pub(crate) fn clear_j813_last_fragment_mask(&self, qid_mask: u128) {
+        if self.spec.is_j813_forms() && qid_mask != 0 {
+            let mut last = self.j813_last_fragment.lock();
+            let _ = j813_clear_last_fragment_mask(&mut last, qid_mask);
+        }
+    }
+
+    pub(crate) fn clear_j813_last_fragment_qid(&self, fs_qid: u32) {
+        if fs_qid < u128::BITS {
+            self.clear_j813_last_fragment_mask(1u128 << fs_qid);
         }
     }
 
