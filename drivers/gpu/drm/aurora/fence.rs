@@ -630,6 +630,8 @@ struct StampEntry {
     /// Stays until the entry is reused, so retirement in hardirq never frees it.
     owner: Option<Arc<ComputeOwner>>,
     failed: Option<Error>,
+    /// Deferred error delivered when hardware retires the stamp (`mark_entry_failed`).
+    pending_err: Option<Error>,
     timestamps: Option<KBox<TsDropNode>>,
     is_compute: bool,
     fw_times: FwTimes,
@@ -671,6 +673,7 @@ impl StampEntry {
             fence: None,
             owner: None,
             failed: None,
+            pending_err: None,
             timestamps: None,
             is_compute: false,
             fw_times: FwTimes::None,
@@ -1350,6 +1353,7 @@ impl StampSlot {
                 fence: Some(fence.clone()),
                 owner: prep.owner.take(),
                 failed: None,
+                pending_err: None,
                 timestamps,
                 is_compute,
                 fw_times,
@@ -2222,7 +2226,7 @@ impl StampSlot {
         while i != g.head {
             let idx = i & STAMP_RING_MASK;
             if g.ring[idx].stamp_value == target {
-                g.ring[idx].failed = Some(err);
+                g.ring[idx].pending_err = Some(err);
                 return true;
             }
             i = i.wrapping_add(1);
@@ -2307,7 +2311,8 @@ impl StampSlot {
                         unsafe { shim::backlog_kick_raw(g.worker) };
                         break;
                     }
-                    let mut failed = g.ring[idx].failed.take();
+                    let pending_err = g.ring[idx].pending_err.take();
+                    let mut failed = g.ring[idx].failed.take().or(pending_err);
                     let recovery_cancelled = g.ring[idx].recovery_cancelled;
                     let fw_times = g.ring[idx].fw_times;
                     let words = if failed.is_none() && !recovery_cancelled {
@@ -2567,7 +2572,8 @@ impl StampSlot {
                     if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
                         g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
                     }
-                    let e = g.ring[idx].failed.take().unwrap_or(err);
+                    let pending_err = g.ring[idx].pending_err.take();
+                    let e = g.ring[idx].failed.take().or(pending_err).unwrap_or(err);
                     self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
                     if let Some(f) = g.ring[idx].fence.take() {
                         f.set_error(e);

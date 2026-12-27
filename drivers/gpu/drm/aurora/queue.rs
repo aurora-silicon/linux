@@ -9282,7 +9282,7 @@ unsafe extern "C" fn backlog_work(ctx: *mut core::ffi::c_void) {
     loop {
         let next = q.publish_backlog();
         match next {
-            Next::Retry => fsleep(Delta::from_micros(50)),
+            Next::Retry => fsleep(q.retry_delay()),
             Next::Later => fsleep(Delta::from_micros((ABANDON_GRACE_NS / 1000) as i64)),
             _ => {}
         }
@@ -9451,9 +9451,14 @@ impl Drop for QidHold {
     }
 }
 
+/// The longest compute timeout a client can ask for.
+pub(crate) const COMPUTE_WAIT_MAX_MS: u32 = 60_000;
+
 fn compute_wait_ms(compute_timeout_ms: u32) -> u32 {
-    let base = crate::module_parameters::hang_timeout_ms.value().clamp(500, 60_000);
-    if compute_timeout_ms != 0 { compute_timeout_ms.clamp(500, 60_000) } else { base }
+    let base = crate::module_parameters::hang_timeout_ms.value().clamp(500, COMPUTE_WAIT_MAX_MS);
+    if compute_timeout_ms != 0 {
+        compute_timeout_ms.clamp(500, COMPUTE_WAIT_MAX_MS)
+    } else { base }
 }
 
 enum ClassicComputeOutcome {
@@ -14728,6 +14733,17 @@ impl Queue {
         }
         shim::out_resolve(&out, &leaves, error);
     }
+
+    /// How long to wait before a retry. Tier 3 recovery holds submissions until the GPU has
+    /// drained, which can take seconds.
+    fn retry_delay(&self) -> Delta {
+        if self.spec.is_tier3() && self.fw.tier3_recovering() {
+            Delta::from_millis(5)
+        } else {
+            Delta::from_micros(50)
+        }
+    }
+
     fn publish_backlog(&self) -> Next {
         let Some(reg) = self.dev.registration_guard() else {
             self.cancel_backlog(ENODEV);
@@ -15061,7 +15077,8 @@ impl Queue {
                 Next::Wait(f) | Next::Wait2(f, _) => {
                     if shim::fence_wait(f.raw(), left_ms as u32).is_err() { break; }
                 }
-                Next::Retry | Next::Later | Next::Done => fsleep(Delta::from_micros(50)),
+                Next::Retry => fsleep(self.retry_delay()),
+                Next::Later | Next::Done => fsleep(Delta::from_micros(50)),
             }
         }
         self.cancel_backlog(ECANCELED);
