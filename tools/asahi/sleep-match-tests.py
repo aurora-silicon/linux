@@ -16,14 +16,15 @@ from sleep_test_utils import function, structure  # noqa: E402
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mutation", choices=["resample"])
+    parser.add_argument("--mutation", choices=["resample", "lower-idle"])
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     root = Path(__file__).resolve().parents[2]
     source = (root / "drivers/soc/apple/sleep.c").read_text()
     decls = re.findall(
-        r"^#define (?:PS_(?:AUTO_ENABLE|ACTUAL|TARGET|FLAGS|BUSY)|T8132_PS_AON_ON_STATE)\s+.*$",
+        r"^#define (?:PS_(?:AUTO_ENABLE|ACTUAL|TARGET|FLAGS|BUSY|RESET|UNLATCH|DEV_DISABLE|"
+        r"AUTO_STATE|PARENT_MISSING)|T8132_PS_AON_ON_STATE)\s+.*$",
         source, re.M,
     )
     decls.extend(structure(source, name) for name in ("apple_sleep_words", "apple_sleep_ps_keep"))
@@ -36,9 +37,14 @@ def main():
     functions = [function(source, name) for name in (
         "sleep_ps_lower_finish", "sleep_ps_wait_on", "sleep_ps_lower",
         "sleep_ps_raise_start", "sleep_ps_raise_finish", "sleep_ps_raise",
-        "sleep_ps_wait_off", "sleep_ps_on", "sleep_ps_find", "sleep_ps_kept",
+        "sleep_ps_wait_off", "sleep_ps_on", "sleep_ps_find", "sleep_ps_kept", "sleep_ps_restore",
     )]
-    functions.extend((match, function(source, "apple_sleep_match_undo")))
+    undo = function(source, "apple_sleep_match_undo")
+    if args.mutation == "lower-idle":
+        guard = "if (!actual && (val & PS_AUTO_ENABLE)"
+        assert undo.count(guard) == 1
+        undo = undo.replace(guard, "if (false && (val & PS_AUTO_ENABLE)")
+    functions.extend((match, undo))
     fixture = Path(__file__).with_suffix(".c").read_text()
     code = fixture.replace("/* DECLARATIONS */", "\n".join(decls))
     code = code.replace("/* FUNCTIONS */", "\n".join(functions))

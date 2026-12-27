@@ -1828,7 +1828,7 @@ ASAHI_TESTS = {
                                    'drop-port-words'), []),
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
-    'sleep-match-tests.py': [([], PASS)] + mutations('--mutation', ('resample',), []),
+    'sleep-match-tests.py': [([], PASS)] + mutations('--mutation', ('resample', 'lower-idle'), []),
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
                                    'fallback-any-error', 'drop-precheck-priority'), []),
