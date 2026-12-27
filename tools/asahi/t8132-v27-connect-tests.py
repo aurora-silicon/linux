@@ -98,7 +98,8 @@ FUNCTIONS = [
     ('dcp', 'dcp_dptx_gate_close'), ('dcp', 'dcp_dptx_send_gated'),
     ('dcp', 'dcp_watches_tunnel_withdrawal'), ('dcp', 'dcp_dptx_wait_linkcfg'),
     ('dcp', 'dcp_assert_hpd_before_link_wait'),
-    ('dcp', 'dcp_dptx_connect_raw'), ('dcp', 'dcp_typec_reconnect_work'),
+    ('dcp', 'dcp_dptx_connect_raw'), ('dcp', 'dcp_dptx_connect_tile'),
+    ('dcp', 'dcp_dptx_connect_report'), ('dcp', 'dcp_typec_reconnect_work'),
     ('dcp', 'dcp_typec_attach_locked'), ('dcp', 'dcp_typec_attach_deferred'),
     ('dcp', 'dcp_t8132_tunnel_gone'), ('dcp', 'dcp_dptx_release_locked'),
     ('dcp', 'dcp_dptx_disconnect'), ('dcp', 'dcp_dptx_drop_oob'),
@@ -148,6 +149,11 @@ MUTATIONS = {
     'detach-lost-tile-wake': ('dcp', 'complete(dcp->dptxport[1].reconnect_target);', '(void)0;'),
     'dpms-lost-tile-wake': ('dcp', 'if (dcp->dptxport[i].reconnect_target)',
                             'if (!i && dcp->dptxport[i].reconnect_target)'),
+    'tile-release-after-timeout': ('dcp', '(port && !dcp_session_valid_locked(dcp, *session, cable))', 'false'),
+    'tile-new-binding': ('dcp', 'session.tile_cookie != dcp->split.generation', 'false'),
+    'tile-in-teardown': ('dcp', '!dcp->split.active || !dcp->split.ready ||', '!dcp->split.active ||'),
+    'tile-fresh-primary': ('dcp', 'tile.tile_cookie = cookie;\n\t\tret = dcp_ext_idle_wake(dcp);',
+                           'tile.tile_cookie = cookie;\n\t\tret = dcp_ext_idle_wake(dcp); tile.cookie = dcp->tb_generation;'),
     # The wake leaves the parked worker as owner of the next reply.
     'dpms-old-reply-target': ('dcp', 'WRITE_ONCE(dcp->dptxport[port].reconnect_target, NULL);', '(void)0;'),
     # The old work releases the link of a CRTC that has powered back on.
@@ -437,7 +443,7 @@ struct apple_dcp_afkep {
 	struct mutex tx_lock;
 };
 struct apple_epic_service { struct apple_dcp_afkep *ep; };
-struct dcp_fabric_session { u64 generation; u64 cookie; };
+struct dcp_fabric_session { u64 generation; u64 cookie; u64 tile_cookie; };
 struct dptx_port {
 	struct apple_epic_service *service;
 	bool connected, release_owed, release_timed_out, closed, tile_hint;
@@ -451,7 +457,7 @@ struct apple_dcp {
 	struct device *dev;
 	int fw_compat;
 	struct { u32 num_dptx_ports; u8 dptx_endpoint; bool sink_metadata_edid, external_processor; } hw;
-	struct mutex hpd_mutex, tb_lock, dptx_gate_lock;
+	struct mutex hpd_mutex, tb_lock, dptx_gate_lock, external_lock;
 	struct task_struct *dptx_gate_task;
 	u64 dptx_gate_cookie;
 	void *phy, *avep, *relink_lock, *relink;
@@ -491,7 +497,7 @@ struct apple_dcp {
 	u64 tb_event_generation;
 	struct completion typec_iomfb_hpd_ready;
 	void *tb_dpin_ctx;
-	struct { void *binding; bool active; } split;
+	struct { void *binding; bool active, ready; u64 generation; } split;
 	struct apple_dcp_afkep *dptxep;
 	struct dptx_port dptxport[2];
 };
@@ -754,8 +760,25 @@ static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c)
 static void dcp_announce_kick(struct apple_dcp *d) { (void)d; }
 static void dcp_180hz_notify(struct apple_dcp *d) { (void)d; }
 static void dcp_hdr_metadata_replay(struct apple_dcp *d) { (void)d; }
-static int dcp_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
-static int dcp_dptx_connect_tile(struct apple_dcp *d) { (void)d; return 0; }
+static void (*at_wake)(void);
+static int dcp_ext_idle_wake(struct apple_dcp *d)
+{
+	if (at_wake) {
+		void (*hook)(void) = at_wake;
+
+		at_wake = NULL;
+		hook();
+	}
+	return 0;
+}
+static int dcp_desktop_dptx_connect(struct apple_dcp *d, u32 port) { abort(); }
+static bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *d) { abort(); }
+static int dcp_external_link_locked(struct apple_dcp *d) { abort(); }
+int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low);
+static int dcp_dptx_connect(struct apple_dcp *d, u32 port)
+{
+	return dcp_dptx_connect_report(d, port, NULL);
+}
 static void dcp_t8132_dptx_teardown_log(struct apple_dcp *d, u32 port, const char *what, int ret)
 { (void)d; (void)port; (void)what; if (ret) warns++; }
 static void dcp_t8132_hpd_low(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
@@ -945,8 +968,86 @@ static void tile_link_wait(void (*interrupt)(void))
 	assert(!dcp->dptxport[1].linkcfg_completion.done);
 }
 
+static void split_retry(void)
+{
+	static struct device_node tiled = { "apple,t6020-dcp", false };
+
+	setup(&tiled);
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp_typec_attach_locked(dcp);
+	dcp_queue_typec_reconnect(dcp, DPTX_RECONNECT_DELAY);
+	dcp->hw.num_dptx_ports = 2;
+	dcp->dptxport[0].connected = true;
+	dcp->dptxport[1].service = &service;
+	dcp->split.active = dcp->split.ready = true;
+	dcp->split.generation = 8;
+	link_comes = true;
+}
+
+static void retire_tile(void)
+{
+	dcp->split.ready = dcp->split.active = false;
+	dcp->split.generation = 0;
+}
+
+static void replace_tile(void) { dcp->split.generation++; }
+static void replace_tunnel(void) { dcp->tb_generation++; }
+static void stop_tile(void) { dcp->split.ready = false; }
+
+static void withdraw_tile(void)
+{
+	assert(dcp->dptxport[1].connected);
+	dcp->dptxport[1].connected = false;
+	complete(dcp->dptxport[1].reconnect_target);
+	retire_tile();
+}
+
+static void retire_after_check(void)
+{
+	waited_lock = &dcp->hpd_mutex;
+	waiter = withdraw_tile;
+}
+
+static void tile_retry_cases(void)
+{
+	/* Drop just DP IN 1 after the worker selects it, before it calls DPTX. */
+	void (*changes[])(void) = { retire_tile, replace_tile, stop_tile, replace_tunnel };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(changes); i++) {
+		split_retry();
+		at_wake = changes[i];
+		run_work();
+		assert(!at_wake && dcp->dptxport[0].connected);
+		assert(!nrpcs && !link_waits && !dcp->dptxport[1].connected);
+		assert(!dcp->typec_reconnect_wq.pending);
+	}
+
+	/* A wake from split teardown is neither a link nor a reason to retry. */
+	split_retry();
+	link_comes = false;
+	at_link_wait = withdraw_tile;
+	run_work();
+	assert(link_waits == 1 && !link_wait_spent && !rpc_count("release"));
+	assert(!dcp->typec_reconnect_wq.pending && dcp->dptxport[0].connected);
+	assert(!dcp->dptxport[1].connected && !errs);
+
+	/* A timeout loses its stream between the last check and cleanup. */
+	split_retry();
+	link_comes = false;
+	at_link_wait = retire_after_check;
+	run_work();
+	assert(!waiter && link_wait_spent && !rpc_count("release"));
+	assert(!dcp->typec_reconnect_wq.pending && dcp->dptxport[0].connected);
+
+	/* A live second stream still gets a link. */
+	split_retry();
+	run_work();
+	assert(nrpcs && link_waits == 1 && dcp->dptxport[1].connected);
+}
+
 static void dpms_retry_cases(void)
 {
+	tile_retry_cases();
 	tile_link_wait(dpms_off);
 	tile_link_wait(detach);
 	retry_tunnel();

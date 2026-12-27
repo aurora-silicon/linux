@@ -11,6 +11,7 @@
  * only what lies below them (join, connect, teardown, release, attach,
  * rebalance) is stubbed, and every stub call is recorded.
  */
+#include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -176,6 +177,13 @@ static int dcp_tb_split_teardown_locked(struct apple_dcp_typec_port *port, bool 
 		port->split_dcp = NULL;
 	}
 	return st.teardown_ret;
+}
+
+static int dcp_tb_split_release_locked(struct apple_dcp_typec_port *port,
+				       bool force, bool detach)
+{
+	assert(detach && !force);
+	return dcp_tb_split_teardown_locked(port, force);
 }
 
 static int dcp_tb_split_join_locked(struct apple_dcp_typec_port *port,
