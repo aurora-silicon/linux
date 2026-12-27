@@ -3577,6 +3577,18 @@ impl Uat {
         true
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn asid_is_live(&self, asid: u32) -> bool {
+        if asid < self.spec.first_user_asid || asid > self.spec.last_user_asid {
+            return false;
+        }
+        let slot = asid as usize;
+        let allocated = (self.asids.lock().bitmap & (1u64 << slot)) != 0;
+        // SAFETY: `slot < MAX_ASIDS` and `ttbat_cpu` is live for `&self`.
+        let ttb0 = unsafe { core::ptr::read_volatile(&raw const (*self.ttbat_cpu.add(slot)).ttb0) };
+        allocated && ttb0 != 0
+    }
+
     #[inline]
     pub(crate) fn tlbi_all(&self) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);

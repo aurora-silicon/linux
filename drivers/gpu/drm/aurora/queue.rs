@@ -9375,7 +9375,7 @@ impl Queue {
             return Err(EINVAL);
         }
         let (witnessed, names) = fw.asid_pick_state();
-        let attach = QueueAttach::new(vm.clone(), witnessed, names)?;
+        let attach = QueueAttach::new(vm.clone(), fw.clone(), witnessed, names)?;
         let budget = QueueBudget::new()?;
         let total_ring_bo_size = ring_bytes as usize;
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
@@ -17670,13 +17670,7 @@ impl PinnedDrop for Queue {
         self.vm.note_asid_fence(self.fw.control_fence());
         let quarantined =
             stray_quarantined || released.as_ref().is_some_and(|r| r.quarantined_vm);
-        if self.spec.is_tier3() {
-            Vm::note_queue_detached_with(&self.vm, quarantined, || {
-                self.fw.drain_tier3_vm(self.vm.uid())
-            });
-        } else {
-            Vm::note_queue_detached(&self.vm, quarantined);
-        }
+        Vm::note_queue_detached(&self.vm, &self.fw, quarantined);
         if let Some(released) = released { self.finish_held(released); }
     }
 }
