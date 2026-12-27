@@ -16,6 +16,7 @@
  */
 
 #include "t600x-j375.dtsi"
+#include "t600x-j375-aurora.dtsi"
 
 &framebuffer0 {
 	power-domains = <&ps_dispext0_cpu0>, <&ps_dptx_phy_ps>;
