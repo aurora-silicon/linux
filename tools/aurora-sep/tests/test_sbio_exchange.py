@@ -103,6 +103,7 @@ mod transfer {
 struct SepData {
     shutting_down: AtomicBool,
     sbio_ready: AtomicBool,
+    left_unanswered: AtomicBool,
     sbio_rx: Mutex<transfer::Reassembly>,
     sbio_wq: CondVar,
     sbio_exchange_lock: Mutex<()>,
@@ -122,6 +123,7 @@ fn main() {
     let sep: &'static SepData = Box::leak(Box::new(SepData {
         shutting_down: AtomicBool::new(false),
         sbio_ready: AtomicBool::new(true),
+        left_unanswered: AtomicBool::new(false),
         sbio_rx: Mutex::new(transfer::Reassembly { active: None, done: None }),
         sbio_wq: CondVar(std::sync::Condvar::new()),
         sbio_exchange_lock: Mutex::new(()),
