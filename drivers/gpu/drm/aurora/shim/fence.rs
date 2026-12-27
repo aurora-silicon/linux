@@ -1714,12 +1714,20 @@ unsafe fn to_dma_fence_chain(fence: *mut bindings::dma_fence) -> *mut bindings::
     unsafe { kernel::container_of!(fence, bindings::dma_fence_chain, base) }
 }
 
+/// Periodic fallback interval for walking `inner_chain` when no Aurora node has
+/// completed yet (e.g. an external non-Aurora prev fence signaled). Normal
+/// completions advance `done_seq` and trigger GC on the very next arm.
+const AURORA_TIMELINE_GC_INTERVAL: u32 = 32;
+
 #[repr(C)]
 struct AuroraTimeline {
     lock: bindings::spinlock_t,
     refcount: bindings::refcount_t,
     completed_ptr: *mut u64,
     completed: u64,
+    done_seq: u64,
+    last_gc_seq: u64,
+    arms_since_gc: u32,
     last_chain: *mut bindings::dma_fence,
     // Non-exported mirror chain of inner hardware fences for scope chaining.
     inner_chain: *mut bindings::dma_fence,
@@ -1784,6 +1792,7 @@ unsafe fn timeline_mark_done(node: *mut AuroraTimelineNode) {
     unsafe {
         let flags = bindings::spin_lock_irqsave(&raw mut (*tl).lock);
         (*node).done = true;
+        (*tl).done_seq = (*tl).done_seq.wrapping_add(1);
         let head = &raw mut (*tl).pending;
         let mut cur = (*head).next;
         while cur != head {
@@ -1875,6 +1884,7 @@ unsafe fn timeline_arm_inner(
     let mut drop_prev: *mut bindings::dma_fence = core::ptr::null_mut();
     let mut arm_prev: *mut bindings::dma_fence = core::ptr::null_mut();
     let mut drop_ic: *mut bindings::dma_fence_chain = core::ptr::null_mut();
+    let mut do_gc = false;
 
     // SAFETY: `tl` and `node` are valid; `fence` is live; `prev`/`chain_ref` are owned refs.
     unsafe {
@@ -1931,11 +1941,23 @@ unsafe fn timeline_arm_inner(
 
         let old_chain = (*tl).last_chain;
         (*tl).last_chain = chain_ref;
+        if !old_inner.is_null() {
+            let mut gc_due = (*tl).done_seq != (*tl).last_gc_seq;
+            if !gc_due {
+                (*tl).arms_since_gc = (*tl).arms_since_gc.wrapping_add(1);
+                gc_due = (*tl).arms_since_gc >= AURORA_TIMELINE_GC_INTERVAL;
+            }
+            if gc_due {
+                (*tl).last_gc_seq = (*tl).done_seq;
+                (*tl).arms_since_gc = 0;
+                do_gc = true;
+            }
+        }
         bindings::refcount_inc(&raw mut (*tl).refcount);
         list_add_tail(&raw mut (*node).link, &raw mut (*tl).pending);
         bindings::spin_unlock_irqrestore(&raw mut (*tl).lock, flags);
 
-        if !old_inner.is_null() {
+        if do_gc {
             // Walk the chain once to trigger garbage collection.
             bindings::dma_fence_get(old_inner);
             let mut iter = old_inner;

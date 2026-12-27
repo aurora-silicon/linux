@@ -73,6 +73,7 @@ static const char * const training_names[] = {
 };
 struct atc_domain {
 	struct device *dev;
+	struct device_link *link;
 	bool active;
 };
 enum combo_mode { COMBO_SAFE, COMBO_USB, COMBO_DP4, COMBO_DP2, COMBO_CIO };
@@ -188,7 +189,34 @@ static void atc_domain_release(void *data)
 
 	if (pd->active)
 		pm_runtime_put_sync_suspend(pd->dev);
+	if (pd->link)
+		device_link_del(pd->link);
 	dev_pm_domain_detach(pd->dev, true);
+}
+
+/*
+ * Attach a named power domain and add a stateless device link so system PM
+ * suspends the virtual genpd device after the PHY (and its consumers) and
+ * resumes it before the PHY, without interfering with manual runtime PM.
+ */
+static int atc_domain_attach(struct device *dev, struct atc_domain *pd,
+			     const char *name)
+{
+	int ret;
+
+	pd->dev = dev_pm_domain_attach_by_name(dev, name);
+	if (IS_ERR_OR_NULL(pd->dev)) {
+		ret = pd->dev ? PTR_ERR(pd->dev) : -ENODEV;
+		pd->dev = NULL;
+		return dev_err_probe(dev, ret, "cannot attach %s domain\n", name);
+	}
+	ret = devm_add_action_or_reset(dev, atc_domain_release, pd);
+	if (ret)
+		return ret;
+	pd->link = device_link_add(dev, pd->dev, DL_FLAG_STATELESS);
+	if (!pd->link)
+		return dev_err_probe(dev, -ENODEV, "cannot link %s domain\n", name);
+	return 0;
 }
 
 /* The bootloader preloads CIO80 firmware into local SRAM. The firmware's
@@ -1213,11 +1241,7 @@ static int t6050_dp_probe(struct platform_device *pdev)
 		return -EINVAL;
 	dp->ndomains = ndomains;
 	for (unsigned int i = 0; i < dp->ndomains; i++) {
-		dp->domain[i].dev = dev_pm_domain_attach_by_name(dev, domains[i]);
-		if (IS_ERR_OR_NULL(dp->domain[i].dev))
-			return dev_err_probe(dev, dp->domain[i].dev ? PTR_ERR(dp->domain[i].dev) : -ENODEV,
-					     "cannot attach %s domain\n", domains[i]);
-		ret = devm_add_action_or_reset(dev, atc_domain_release, &dp->domain[i]);
+		ret = atc_domain_attach(dev, &dp->domain[i], domains[i]);
 		if (ret)
 			return ret;
 	}
@@ -1225,12 +1249,7 @@ static int t6050_dp_probe(struct platform_device *pdev)
 		char name[4];
 
 		snprintf(name, sizeof(name), "dp%u", i);
-		dp->dp_gate[i].dev = dev_pm_domain_attach_by_name(dev, name);
-		if (IS_ERR_OR_NULL(dp->dp_gate[i].dev)) {
-			ret = dp->dp_gate[i].dev ? PTR_ERR(dp->dp_gate[i].dev) : -ENODEV;
-			return dev_err_probe(dev, ret, "cannot attach %s domain\n", name);
-		}
-		ret = devm_add_action_or_reset(dev, atc_domain_release, &dp->dp_gate[i]);
+		ret = atc_domain_attach(dev, &dp->dp_gate[i], name);
 		if (ret)
 			return ret;
 		dp->dp_gates = true;

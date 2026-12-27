@@ -331,6 +331,11 @@ extern "C" {
         qid: u32, stamp: u64, hw_stamp: u64, gpu_start: u64, gpu_end: u64,
         fence: *mut bindings::dma_fence,
     );
+    fn aurora_shim_mem_headroom(
+        avail_out: *mut u64,
+        swap_free_out: *mut u64,
+        evictable_anon_out: *mut u64,
+    );
     fn aurora_trace_memory_refused(
         bytes: u64,
         used: u64,
@@ -526,6 +531,9 @@ shim_nonnull!(
     fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
     fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
         ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
+    );
+    fn clpc_note_submissions => aurora_shim_clpc_note_submissions(
+        ctx: *mut ClpcCtx, count: u32,
     );
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
@@ -1833,6 +1841,20 @@ pub(crate) fn trace_complete(
     });
     // SAFETY: `raw` is either null or a live `dma_fence` reference held by the caller.
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
+}
+
+#[inline]
+pub(crate) fn mem_headroom() -> crate::gem::MemHeadroom {
+    let mut avail = 0u64;
+    let mut swap_free = 0u64;
+    let mut evictable_anon = 0u64;
+    // SAFETY: All three out-pointers reference initialized stack `u64`s.
+    unsafe { aurora_shim_mem_headroom(&mut avail, &mut swap_free, &mut evictable_anon) };
+    crate::gem::MemHeadroom {
+        avail,
+        swap_free,
+        evictable_anon,
+    }
 }
 
 #[inline]
