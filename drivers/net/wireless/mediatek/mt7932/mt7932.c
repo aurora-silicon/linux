@@ -1231,6 +1231,7 @@ static int mt_retire_dma(struct mt7932 *m)
 	if (!ret)
 		ret = mt_function_reset(m);
 	if (!ret) {
+		mt_data_reset(m);
 		m->dma_owned = false;
 		/* Probe/remove's framework reference still owns this callback. */
 		if (m->module_pinned) {
