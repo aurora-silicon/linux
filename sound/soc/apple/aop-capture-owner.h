@@ -344,30 +344,6 @@ static int aop_capture_gate(struct device *mic, const char *prop,
 	return 0;
 }
 
-/* The microphone's capture PCM, for a revoke to stop. */
-static inline void aop_capture_gate_pcm(struct device *mic, const char *prop, struct snd_pcm *pcm)
-{
-	struct aop_capture_gate_slot *slot;
-
-	guard(mutex)(&aop_capture_gate_lock);
-	slot = aop_capture_gate_slot(mic, prop);
-	if (slot)
-		WRITE_ONCE(slot->pcm, pcm);
-}
-
-static inline void aop_capture_gate_detach_pcm(struct aop_capture_gate_slot *slot)
-{
-	bool had_pcm;
-
-	scoped_guard(mutex, &aop_capture_gate_lock) {
-		had_pcm = slot->mic && slot->pcm;
-		if (had_pcm)
-			WRITE_ONCE(slot->pcm, NULL);
-	}
-	if (had_pcm)
-		cancel_work_sync(&slot->revoke);
-}
-
 struct aop_capture_gate_dev {
 	struct aop_capture_gate_slot *slot;
 	struct device *mic;
@@ -378,21 +354,18 @@ struct aop_capture_gate_dev {
 static void aop_capture_gate_detach_binding(struct aop_capture_gate_dev *gdev)
 {
 	struct aop_capture_gate_slot *slot = gdev->slot;
-	bool matched = false;
 
 	scoped_guard(mutex, &aop_capture_gate_lock) {
 		if (slot->mic == gdev->mic && slot->prop &&
 		    !strcmp(slot->prop, gdev->prop) &&
-		    slot->pcm == gdev->pcm) {
+		    slot->pcm == gdev->pcm)
 			WRITE_ONCE(slot->pcm, NULL);
-			matched = true;
-		}
 	}
-	if (matched)
-		cancel_work_sync(&slot->revoke);
 	/*
-	 * Drain any revoke worker that loaded gdev->pcm before concurrent
-	 * unbind teardown cleared slot->pcm.
+	 * Drain any revoke worker that loaded gdev->pcm before clearing
+	 * slot->pcm or before concurrent unbind teardown did. The devm
+	 * drop callback remains the sole owner of cancel_work_sync()
+	 * before zeroing *slot.
 	 */
 	guard(mutex)(&aop_capture_revoke_lock);
 }
@@ -460,7 +433,7 @@ static const struct attribute_group aop_capture_owner_group = {
 #define AOP_CAPTURE_OWNER_CORE_GROUPS 3
 static const struct attribute_group *aop_capture_owner_groups[AOP_CAPTURE_OWNER_CORE_GROUPS + 2];
 
-static int aop_capture_owner_groups_for(const struct attribute_group *const *core)
+static int aop_capture_owner_groups_check(const struct attribute_group *const *core)
 {
 	unsigned int n;
 
@@ -472,10 +445,16 @@ static int aop_capture_owner_groups_for(const struct attribute_group *const *cor
 	}
 	if (aop_capture_owner_groups[n] && aop_capture_owner_groups[n] != &aop_capture_owner_group)
 		return -EINVAL;
+	return 0;
+}
+
+static void aop_capture_owner_groups_install(const struct attribute_group *const *core)
+{
+	unsigned int n;
+
 	for (n = 0; core && core[n]; n++)
 		aop_capture_owner_groups[n] = core[n];
 	aop_capture_owner_groups[n] = &aop_capture_owner_group;
-	return 0;
 }
 
 /*
@@ -490,8 +469,7 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 	struct aop_capture_activity *slot = NULL;
 	struct device *kdev;
 	bool no_indicator_route;
-	bool gate_devm_added = false;
-	bool gate_snd_added = false;
+	unsigned int i;
 	int ret;
 
 	if (!dev || !pcm)
@@ -501,32 +479,9 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 	if (kdev && device_is_registered(kdev))
 		return -EBUSY;
 
-	/*
-	 * Validate activity slot capacity, duplicate registration, and attribute
-	 * group compatibility before registering devm or ALSA teardown hooks.
-	 */
-	if (kdev) {
-		scoped_guard(mutex, &aop_capture_owner_lock) {
-			unsigned int i;
-			bool has_free = false;
-
-			if (kdev->groups == aop_capture_owner_groups)
-				return 0;
-			for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++) {
-				if (!aop_capture_activity[i].mic) {
-					has_free = true;
-					break;
-				}
-			}
-			if (!has_free)
-				return -ENOSPC;
-			ret = aop_capture_owner_groups_for(kdev->groups);
-			if (ret)
-				return ret;
-		}
-	}
-
 	if (!no_indicator_route) {
+		bool gate_already_bound = false;
+
 		if (pcm->card) {
 			gdev = kzalloc_obj(*gdev, GFP_KERNEL);
 			if (!gdev)
@@ -539,85 +494,88 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 				kfree(gdev);
 				return -ENOSPC;
 			}
+			if (gate->closing) {
+				kfree(gdev);
+				return -ENODEV;
+			}
 			if (gate->pcm == pcm) {
 				kfree(gdev);
-				return 0;
+				gdev = NULL;
+				gate_already_bound = true;
+			} else {
+				if (gate->pcm) {
+					kfree(gdev);
+					return -EBUSY;
+				}
+				WRITE_ONCE(gate->pcm, pcm);
 			}
-			WRITE_ONCE(gate->pcm, pcm);
 		}
-		ret = devm_add_action_or_reset(dev, aop_capture_gate_drop, gate);
-		if (ret) {
-			kfree(gdev);
-			return ret;
-		}
-		gate_devm_added = true;
-		if (gdev) {
-			gdev->slot = gate;
-			gdev->mic = dev;
-			gdev->prop = prop;
-			gdev->pcm = pcm;
-			/*
-			 * Use SNDRV_DEV_JACK (> SNDRV_DEV_PCM, < SNDRV_DEV_CONTROL)
-			 * so both snd_device_disconnect_all() and Pass 1 of
-			 * snd_device_free_all() detach and drain revoke work before
-			 * snd_pcm_dev_disconnect() and snd_pcm_dev_free().
-			 */
-			ret = snd_device_new(pcm->card, SNDRV_DEV_JACK, gdev,
-					     &aop_capture_gate_dev_ops);
+		if (!gate_already_bound) {
+			ret = devm_add_action_or_reset(dev, aop_capture_gate_drop, gate);
 			if (ret) {
 				kfree(gdev);
-				goto err_unwind_gate;
+				return ret;
 			}
-			gate_snd_added = true;
+			if (gdev) {
+				gdev->slot = gate;
+				gdev->mic = dev;
+				gdev->prop = prop;
+				gdev->pcm = pcm;
+				/*
+				 * Use SNDRV_DEV_JACK (> SNDRV_DEV_PCM, < SNDRV_DEV_CONTROL)
+				 * so both snd_device_disconnect_all() and Pass 1 of
+				 * snd_device_free_all() detach and drain revoke work before
+				 * snd_pcm_dev_disconnect() and snd_pcm_dev_free().
+				 */
+				ret = snd_device_new(pcm->card, SNDRV_DEV_JACK, gdev,
+						     &aop_capture_gate_dev_ops);
+				if (ret) {
+					kfree(gdev);
+					devm_release_action(dev, aop_capture_gate_drop, gate);
+					return ret;
+				}
+			}
 		}
 	}
 
 	if (!kdev)
 		return 0;
 
-	scoped_guard(mutex, &aop_capture_owner_lock) {
-		unsigned int i;
-
-		if (kdev->groups == aop_capture_owner_groups) {
-			ret = 0;
-			goto err_unwind_gate;
+	/*
+	 * Keep the gate binding above even if advertising sysfs ownership fails:
+	 * callers only warn and keep operating the microphone, so privacy revoke
+	 * must still see gate->pcm to stop capture.
+	 */
+	guard(mutex)(&aop_capture_owner_lock);
+	if (kdev->groups == aop_capture_owner_groups)
+		return 0;
+	for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++) {
+		if (!aop_capture_activity[i].mic) {
+			slot = &aop_capture_activity[i];
+			break;
 		}
-		for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++) {
-			if (!aop_capture_activity[i].mic) {
-				slot = &aop_capture_activity[i];
-				break;
-			}
-		}
-		if (!slot) {
-			ret = -ENOSPC;
-			goto err_unwind_gate;
-		}
-		ret = aop_capture_owner_groups_for(kdev->groups);
-		if (ret)
-			goto err_unwind_gate;
-		/* Cleared when the microphone device unbinds. */
-		ret = devm_add_action(dev, aop_capture_activity_drop, slot);
-		if (ret)
-			goto err_unwind_gate;
-		*slot = (struct aop_capture_activity){
-			.mic = dev,
-			.prop = prop,
-			.pcm = get_device(kdev),
-			.no_indicator_route = no_indicator_route,
-			/* Put when the slot is dropped. */
-			.display = no_indicator_route ? NULL :
-				   of_parse_phandle(dev->of_node, prop, 0),
-		};
-		kdev->groups = aop_capture_owner_groups;
 	}
+	if (!slot)
+		return -ENOSPC;
+	ret = aop_capture_owner_groups_check(kdev->groups);
+	if (ret)
+		return ret;
+	/* Cleared when the microphone device unbinds. */
+	ret = devm_add_action(dev, aop_capture_activity_drop, slot);
+	if (ret)
+		return ret;
+	aop_capture_owner_groups_install(kdev->groups);
+	*slot = (struct aop_capture_activity){
+		.mic = dev,
+		.prop = prop,
+		.pcm = get_device(kdev),
+		.no_indicator_route = no_indicator_route,
+		/* Put when the slot is dropped. */
+		.display = no_indicator_route ? NULL :
+			   of_parse_phandle(dev->of_node, prop, 0),
+	};
+	kdev->groups = aop_capture_owner_groups;
 	return 0;
-
-err_unwind_gate:
-	if (gate_snd_added)
-		snd_device_free(pcm->card, gdev);
-	if (gate_devm_added)
-		devm_release_action(dev, aop_capture_gate_drop, gate);
-	return ret;
 }
 
 #endif /* _SOUND_SOC_APPLE_AOP_CAPTURE_OWNER_H */
