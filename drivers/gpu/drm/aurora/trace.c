@@ -94,3 +94,11 @@ void aurora_trace_memory_refused(u64 bytes, u64 used, u64 kernel, u64 limit,
 		trace_aurora_memory_refused(bytes, used, kernel, limit, device,
 					    unreclaimable, transfer);
 }
+
+void aurora_trace_restore_failed(u64 bytes, u32 vm_id, bool bounded_reclaim,
+				 u32 gfp_mask, s32 err)
+{
+	if (trace_aurora_restore_failed_enabled())
+		trace_aurora_restore_failed(bytes, vm_id, bounded_reclaim,
+					    gfp_mask, err);
+}

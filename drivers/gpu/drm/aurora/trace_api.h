@@ -20,5 +20,7 @@ void aurora_trace_complete(u32 qid, u64 stamp, u64 hw_stamp, u64 gpu_start,
 			   u64 gpu_end, struct dma_fence *fence);
 void aurora_trace_memory_refused(u64 bytes, u64 used, u64 kernel, u64 limit,
 				 bool device, bool unreclaimable, bool transfer);
+void aurora_trace_restore_failed(u64 bytes, u32 vm_id, bool bounded_reclaim,
+				 u32 gfp_mask, s32 err);
 
 #endif

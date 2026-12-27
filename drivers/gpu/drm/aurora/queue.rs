@@ -4492,8 +4492,19 @@ pub(crate) const fn compute_fault_pending(
     !(consumed && (target == 0 || witness.wrapping_sub(target) < 0x8000_0000))
 }
 
+impl SksmComputeGraph {
+    pub(super) fn reclaimable_scratch_bytes(&self) -> u64 {
+        let mut bytes = self.bulk.as_ref().map_or(0, |b| b._charge.bytes());
+        if let Some(ref p) = self.grown_pool {
+            bytes = bytes.saturating_add(p.obj.mem().size() as u64);
+        }
+        bytes
+    }
+}
+
 impl PooledGraph for SksmComputeGraph {
     fn warm(&self) -> bool { self.bulk.is_some() }
+    fn warm_bytes(&self) -> u64 { self.bulk.as_ref().map_or(0, |b| b._charge.bytes()) }
     fn named_asid(&self) -> u32 { self.mapped_asid }
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }
@@ -5146,7 +5157,9 @@ impl SksmRenderGraph {
         let deferred = self.tvb_deferred.is_some_and(|t| now - t < TVB_GROWTH_RETRY);
         let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
         let admitted = (idle && mandatory)
-            || ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes));
+            || ddev.registration_data_with(|reg| {
+                reg.ledger.growth_fits(bytes) && reg.ledger.fits(bytes, shim::mem_headroom)
+            });
         let step = if mandatory { tvb_step(blocks, required, idle, deferred, admitted) } else {
             tvb_auto_step(blocks, required, idle, deferred, admitted)
         };
@@ -5972,8 +5985,28 @@ impl SksmRenderGraph {
     }
 }
 
+impl SksmRenderGraph {
+    pub(super) fn reclaimable_scratch_bytes(&self) -> u64 {
+        let mut bytes = self.bulk.as_ref().map_or(0, |b| b._charge.bytes());
+        if let Some(ref p) = self.plan_pool {
+            bytes = bytes.saturating_add(p.obj.mem().size() as u64);
+        }
+        if let Some(ref m) = self.mesh_storage {
+            bytes = bytes.saturating_add(m.mem().size() as u64);
+        }
+        bytes = bytes.saturating_add(self.targets.pinned_bytes());
+        if let Some(tg) = self.tvb_growth.try_lock() {
+            bytes = bytes.saturating_add(
+                (tg.grown as u64).saturating_mul(self.tvb_blk_bytes as u64),
+            );
+        }
+        bytes
+    }
+}
+
 impl PooledGraph for SksmRenderGraph {
     fn warm(&self) -> bool { self.bulk.is_some() }
+    fn warm_bytes(&self) -> u64 { self.bulk.as_ref().map_or(0, |b| b._charge.bytes()) }
     fn named_asid(&self) -> u32 { self.mapped_asid }
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }
@@ -8547,8 +8580,9 @@ impl Queue {
         }
     }
 
-    /// Called only with the VM closed to new submissions. A signalled fence
-    /// alone cannot distinguish a successful drain from a reset.
+    /// Strictly read-only non-blocking check that this queue is drained and safe for VM idle
+    /// reclaim. Must never mutate state or schedule background teardown so shrinker `count` has
+    /// zero side effects.
     pub(crate) fn idle_for_reclaim(&self) -> bool {
         let Some(g) = self.inner.try_lock() else { return false };
         if !self.fw.is_healthy() || self.fw.stopped()
@@ -8575,28 +8609,76 @@ impl Queue {
                 && g.backlog.iter().all(|b| b.is_empty())
                 && self.fw.tier3_vm_idle_trylock(self.vm.uid());
         }
-        let idle = g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
+        g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
             && g.sksm_render.as_ref().is_none_or(|r| r.is_drained())
             && g.sksm_siblings.iter().all(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
             })
             && g.render_sibling.as_ref().is_none_or(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained()
-            });
-        if idle {
-            let reclaimable = g.sksm_compute.as_ref().is_some_and(|c| c.bulk.is_some())
-                || g.sksm_siblings.iter().any(|s| s.graph.bulk.is_some())
-                || g.sksm_render.as_ref().is_some_and(|r| {
-                    r.bulk.is_some() || r.grown_tvb_state_trylock().unwrap_or(false)
-                })
-                || g.render_sibling.as_ref().is_some_and(|s| {
-                    s.graph.bulk.is_some() || s.graph.grown_tvb_state_trylock().unwrap_or(false)
-                });
-            if reclaimable {
-                self.request_tvb_pressure_shrink();
+            })
+    }
+
+    /// Read-only non-blocking estimate of reclaimable idle SKSM scratch/pool bytes held by this
+    /// queue (bulk scratch, grown pools, mesh storage, grown targets, and TVB extensions).
+    /// Safe for shrinker `count` with zero side effects.
+    pub(crate) fn reclaimable_scratch_bytes_trylock(&self) -> u64 {
+        if self.spec.is_classic()
+            || self.spec.is_tier3()
+            || !self.fw.is_healthy()
+            || self.fw.stopped()
+            || self.fw.is_classic_recovering()
+            || self.fw.is_sleep_paused_or_parked()
+        {
+            return 0;
+        }
+        let Some(g) = self.inner.try_lock() else { return 0 };
+        if g.destroyed
+            || g.closed != Closed::Open
+            || g.kept_any()
+            || self.stamp_slot.in_flight() != 0
+            || self.render_stamp_slot.in_flight() != 0
+        {
+            return 0;
+        }
+        let mut bytes = 0u64;
+        if let Some(sc) = g.sksm_compute.as_deref() {
+            if sc.is_drained()
+                && sc.pool_settled()
+                && !sc.ctx.killed()
+                && sc.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sc.reclaimable_scratch_bytes());
             }
         }
-        idle
+        for sib in g.sksm_siblings.iter() {
+            if sib.slot.in_flight() == 0
+                && sib.graph.is_drained()
+                && sib.graph.pool_settled()
+                && !sib.graph.ctx.killed()
+                && sib.graph.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sib.graph.reclaimable_scratch_bytes());
+            }
+        }
+        if let Some(sr) = g.sksm_render.as_deref() {
+            if sr.is_drained()
+                && !sr.ctx.killed()
+                && sr.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sr.reclaimable_scratch_bytes());
+            }
+        }
+        if let Some(sib) = g.render_sibling.as_ref() {
+            if sib.slot.in_flight() == 0
+                && sib.graph.is_drained()
+                && !sib.graph.ctx.killed()
+                && sib.graph.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sib.graph.reclaimable_scratch_bytes());
+            }
+        }
+        bytes
     }
 
     pub(crate) fn kick(
@@ -8621,7 +8703,7 @@ impl Queue {
             }
             break kick_state;
         };
-        let _resident = self.vm.enter_gpu(ddev.as_ref().as_ref())?;
+        let _resident = self.vm.enter_gpu(ddev)?;
         let (mut outputs, mut out) = match kick_state.pending.take() {
             Some(saved) if saved.matches(args) => (
                 saved.outputs, OutFenceLease { queue: self, fence: saved.fence },
@@ -13010,7 +13092,7 @@ impl Queue {
             return Next::Idle;
         };
         if let Some(next) = self.close_for_open_client() { return next; }
-        let _resident = match self.vm.enter_gpu(reg.as_ref().as_ref()) {
+        let _resident = match self.vm.enter_gpu(&reg) {
             Ok(lease) => lease,
             Err(e) => {
                 // Repopulating shmem can fail under sustained pressure.
@@ -14776,79 +14858,144 @@ impl Queue {
         let is_m5 = self.spec.is_m5_family();
         let generation = self.fw.reset_generation();
         let (growth, token, blocks, want, blk_bytes, stride, before, strict) = {
-            let mut g = self.inner.lock();
-            let in_flight = match pair {
-                0 => self.render_stamp_slot.in_flight(),
-                _ => g.render_sibling.as_ref().map_or(0, |s| s.slot.in_flight()),
-            };
-            let want_tvb = g.want_tvb_promote;
-            let Ok(sr) = g.render_graph(pair) else { return Ok(()); };
-            let (target, idle) = if is_m5 {
-                if sr.submitted == 0 || in_flight != 0 { return Ok(()); }
-                let target = if let Some(target) = sr.idle_heap_target() {
-                    target
-                } else {
-                    let promo_target = 77usize.min(sr.pb_layout.slots / 3);
-                    let cur_grown = sr.tvb_growth.try_lock().map_or(promo_target, |tg| tg.grown);
-                    let promoted = sr.tvb_blocks + cur_grown >= promo_target;
-                    if m5_tvb_should_promote(
-                        want_tvb,
-                        promoted,
-                        sr.submitted,
-                        in_flight,
-                        || {
-                            sr.tvb_deferred.is_some_and(|t| {
-                                Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
-                            })
-                        },
-                        || sr.is_drained(),
-                    ) {
-                        promo_target
-                    } else { return Ok(()); }
-                };
-                (target, true)
-            } else {
-                let target = if mesh { G17P_MESH_TVB_BLOCKS } else if let Some(target) =
-                    sr.g17p_auto_tvb_target() {
-                    // Automatic growth never takes the device-wide grown-target arena (every
-                    // client's heap extensions and grown targets) below its reserve.
-                    let blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
-                    let room = g17p_tvb_host_room(
-                        target, blocks, self.fw.target_arena_bytes(),
-                        self.fw.target_arena_free(), sr.tvb_stride,
-                    );
-                    if room <= blocks {
-                        sr.tvb_deferred = Some(Instant::<Monotonic>::now());
-                        return Ok(());
+            let mut attempt = 0u8;
+            loop {
+                let reclaim_bytes = {
+                    let mut g = self.inner.lock();
+                    let in_flight = match pair {
+                        0 => self.render_stamp_slot.in_flight(),
+                        _ => g.render_sibling.as_ref().map_or(0, |s| s.slot.in_flight()),
+                    };
+                    let want_tvb = g.want_tvb_promote;
+                    let Ok(sr) = g.render_graph(pair) else { return Ok(()); };
+                    if is_m5 {
+                        if sr.submitted == 0 || in_flight != 0 { return Ok(()); }
+                        let target = if let Some(target) = sr.idle_heap_target() {
+                            target
+                        } else {
+                            let promo_target = 77usize.min(sr.pb_layout.slots / 3);
+                            let cur_grown =
+                                sr.tvb_growth.try_lock().map_or(promo_target, |tg| tg.grown);
+                            let promoted = sr.tvb_blocks + cur_grown >= promo_target;
+                            if m5_tvb_should_promote(
+                                want_tvb,
+                                promoted,
+                                sr.submitted,
+                                in_flight,
+                                || {
+                                    sr.tvb_deferred.is_some_and(|t| {
+                                        Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
+                                    })
+                                },
+                                || sr.is_drained(),
+                            ) {
+                                promo_target
+                            } else { return Ok(()); }
+                        };
+                        let guard = sr.tvb_growth.lock();
+                        let blocks = sr.tvb_blocks + guard.grown;
+                        if blocks >= target { return Ok(()); }
+                        let inventory = sr.m5_inventory();
+                        if target > sr.pb_layout.slots / 3
+                            || !sr.pb_layout.m5_idle_inventory(inventory, blocks) {
+                            return Ok(());
+                        }
+                        break (
+                            sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks,
+                            sr.tvb_blk_bytes, sr.tvb_stride, Some(inventory), false,
+                        );
                     }
-                    room
-                } else { return Ok(()); };
-                let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
-                    return Ok(());
+                    let target = if mesh { G17P_MESH_TVB_BLOCKS } else if let Some(target) =
+                        sr.g17p_auto_tvb_target() {
+                        // Automatic growth never takes the device-wide grown-target arena (every
+                        // client's heap extensions and grown targets) below its reserve.
+                        let blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
+                        let room = g17p_tvb_host_room(
+                            target, blocks, self.fw.target_arena_bytes(),
+                            self.fw.target_arena_free(), sr.tvb_stride,
+                        );
+                        if room <= blocks {
+                            sr.tvb_deferred = Some(Instant::<Monotonic>::now());
+                            return Ok(());
+                        }
+                        room
+                    } else { return Ok(()); };
+                    let cur_blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
+                    let need_bytes = target
+                        .saturating_sub(cur_blocks)
+                        .saturating_mul(sr.tvb_blk_bytes) as u64;
+                    if attempt == 0 && need_bytes > 0 {
+                        let need_reclaim = ddev.registration_data_with(|reg| {
+                            (!reg.ledger.growth_fits(need_bytes)
+                                || !reg.ledger.fits(need_bytes, shim::mem_headroom))
+                                && reg.ledger.has_reclaimable_activity()
+                        });
+                        if need_reclaim {
+                            Some(need_bytes)
+                        } else {
+                            let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
+                                return Ok(());
+                            };
+                            let guard = sr.tvb_growth.lock();
+                            let blocks = sr.tvb_blocks + guard.grown;
+                            if blocks >= target { return Ok(()); }
+                            break (
+                                sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks,
+                                sr.tvb_blk_bytes, sr.tvb_stride, None, mesh && idle,
+                            );
+                        }
+                    } else {
+                        let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
+                            return Ok(());
+                        };
+                        let guard = sr.tvb_growth.lock();
+                        let blocks = sr.tvb_blocks + guard.grown;
+                        if blocks >= target { return Ok(()); }
+                        break (
+                            sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks,
+                            sr.tvb_blk_bytes, sr.tvb_stride, None, mesh && idle,
+                        );
+                    }
                 };
-                (target, idle)
-            };
-            let guard = sr.tvb_growth.lock();
-            let blocks = sr.tvb_blocks + guard.grown;
-            if blocks >= target { return Ok(()); }
-            let before = if is_m5 {
-                let inventory = sr.m5_inventory();
-                if target > sr.pb_layout.slots / 3
-                    || !sr.pb_layout.m5_idle_inventory(inventory, blocks) {
-                    return Ok(());
+                if let Some(need_bytes) = reclaim_bytes {
+                    ddev.registration_data_with(|reg| {
+                        let adm = reg.ledger.headroom_admission(
+                            need_bytes,
+                            reg.ledger.reserve(),
+                            shim::mem_headroom,
+                        );
+                        reg.idle.reclaim_for_growth(reg, Some(self.vm.uid()), need_bytes, adm);
+                    });
+                    attempt += 1;
+                    continue;
                 }
-                Some(inventory)
-            } else { None };
-            (
-                sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks, sr.tvb_blk_bytes,
-                sr.tvb_stride, before, mesh && idle && !is_m5,
-            )
+                return Ok(());
+            }
         };
         let since = shim::timer_ns();
         let mut made = PendingExtensions { vm: &self.vm, exts: KVec::new() };
         let mut added = KVec::new();
-        let admitted = |bytes| {
-            ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes))
+        let admitted_with_reclaim = |bytes: u64| {
+            ddev.registration_data_with(|reg| {
+                let mut adm = reg.ledger.headroom_admission(
+                    bytes,
+                    reg.ledger.reserve(),
+                    shim::mem_headroom,
+                );
+                if reg.ledger.growth_fits(bytes) && adm.shortfall == 0 {
+                    return true;
+                }
+                if reg.ledger.has_reclaimable_activity() {
+                    reg.idle.reclaim_for_growth(reg, Some(self.vm.uid()), bytes, adm);
+                    adm = reg.ledger.headroom_admission(
+                        bytes,
+                        reg.ledger.reserve(),
+                        shim::mem_headroom,
+                    );
+                    return reg.ledger.growth_fits(bytes) && adm.shortfall == 0;
+                }
+                false
+            })
         };
         let prepared = (|| -> Result {
             let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
@@ -14858,7 +15005,7 @@ impl Queue {
             tvb_chunks(want, !strict, |n| {
                 let allocate = if is_m5 {
                     let bytes = (n * blk_bytes) as u64;
-                    if !admitted(bytes) { return Err(ENOMEM); }
+                    if !admitted_with_reclaim(bytes) { return Err(ENOMEM); }
                     GrownObj::new_m5_blocks
                 } else { GrownObj::new_blocks };
                 let ext = allocate(ddev, &self.fw, &self.vm, n, blk_bytes, stride)?;
@@ -14885,7 +15032,9 @@ impl Queue {
                 || sr.tvb_blocks + guard.grown != blocks {
                 return Err(EAGAIN);
             }
-            if !idle && !admitted(0) { return Err(ENOMEM); }
+            if !idle && !ddev.registration_data_with(|reg| reg.ledger.growth_fits(0)) {
+                return Err(ENOMEM);
+            }
             if let Some(inventory) = before {
                 if !idle || sr.m5_inventory() != inventory { return Err(EAGAIN); }
                 sr.install_idle_heap(blocks, added.iter().copied(), inventory[2] as usize);
@@ -14936,12 +15085,21 @@ impl Queue {
         }
         shim::delayed_work_arm(dwork, delay_ms.max(1));
     }
-    fn request_tvb_pressure_shrink(&self) {
-        self.tvb_pressure_shrink.store(true, Ordering::Release);
+    /// Non-blocking async trigger to reclaim idle SKSM scratch/bulk/TVB backing on this queue.
+    /// Returns `true` when this call newly armed pressure shrink (`false -> true`). Safe in
+    /// direct reclaim context (atomic flag + workqueue kick only, never waits on firmware).
+    pub(crate) fn try_request_tvb_pressure_shrink(&self) -> bool {
+        if self.tvb_pressure_shrink.swap(true, Ordering::AcqRel) {
+            return false;
+        }
         let dwork =
             self.tvb_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
         if !dwork.is_null() {
             shim::delayed_work_mod(dwork, 0);
+            true
+        } else {
+            self.tvb_pressure_shrink.store(false, Ordering::Release);
+            false
         }
     }
     fn ledger_pressed(&self) -> bool {

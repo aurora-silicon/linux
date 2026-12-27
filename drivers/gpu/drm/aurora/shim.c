@@ -35,6 +35,7 @@
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/overflow.h>
+#include <linux/pagemap.h>
 #include <linux/percpu.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -264,7 +265,9 @@ int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 				    const atomic_t *crashed);
 int aurora_shim_display_prepare(struct device *dev, const char *compat);
 u64 aurora_shim_sys_ram_bytes(void);
-u64 aurora_shim_available_bytes(void);
+u64 aurora_shim_swap_free_bytes(void);
+void aurora_shim_gem_reclaim_state(struct drm_gem_object *obj,
+				   bool *bounded_out, u32 *gfp_out);
 void aurora_shim_mem_headroom(u64 *avail_out, u64 *swap_free_out,
 			      u64 *evictable_anon_out);
 u64 aurora_shim_timer_freq(void);
@@ -3504,9 +3507,30 @@ int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 #endif
 }
 
-u64 aurora_shim_available_bytes(void)
+u64 aurora_shim_swap_free_bytes(void)
 {
-	return (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
+	return (u64)max_t(long, 0, get_nr_swap_pages()) << PAGE_SHIFT;
+}
+
+void aurora_shim_gem_reclaim_state(struct drm_gem_object *obj,
+				   bool *bounded_out, u32 *gfp_out)
+{
+	bool bounded = false;
+	u32 gfp = 0;
+
+	if (obj) {
+		struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+
+		dma_resv_lock(obj->resv, NULL);
+		bounded = shmem->pages_bounded_reclaim;
+		if (obj->filp && obj->filp->f_mapping)
+			gfp = (__force u32)mapping_gfp_mask(obj->filp->f_mapping);
+		dma_resv_unlock(obj->resv);
+	}
+	if (bounded_out)
+		*bounded_out = bounded;
+	if (gfp_out)
+		*gfp_out = gfp;
 }
 
 void aurora_shim_mem_headroom(u64 *avail_out, u64 *swap_free_out,

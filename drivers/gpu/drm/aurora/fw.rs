@@ -713,6 +713,7 @@ const M5_GATING_IDLE_MS: u32 = 16;
 
 pub(crate) trait PooledGraph {
     fn warm(&self) -> bool;
+    fn warm_bytes(&self) -> u64 { 0 }
     fn named_asid(&self) -> u32 { 0 }
     fn firmware_done(&self) -> bool;
     fn shrink(&mut self);
@@ -724,6 +725,7 @@ pub(crate) trait PooledGraph {
 
 impl<T: PooledGraph> PooledGraph for KBox<T> {
     fn warm(&self) -> bool { (**self).warm() }
+    fn warm_bytes(&self) -> u64 { (**self).warm_bytes() }
     fn named_asid(&self) -> u32 { (**self).named_asid() }
     fn firmware_done(&self) -> bool { (**self).firmware_done() }
     fn shrink(&mut self) { (**self).shrink() }
@@ -831,6 +833,22 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
             next = Some(next.map_or(retry, |n| n.min(retry)));
         }
         ShrinkStep::Wait(next)
+    }
+
+    /// Sum of reclaimable warm bytes across unheld firmware-done graphs.
+    pub(crate) fn warm_bytes(&self, held: u64) -> u64 {
+        let mut rest = self.warm() & !held;
+        let mut bytes = 0u64;
+        while rest != 0 {
+            let i = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            if let Some(e) = self.slots.get(i).and_then(Option::as_ref) {
+                if e.graph.firmware_done() {
+                    bytes = bytes.saturating_add(e.graph.warm_bytes());
+                }
+            }
+        }
+        bytes
     }
 
     /// Shrinks every unheld warm graph whose firmware work has finished,
@@ -13245,22 +13263,24 @@ impl Firmware {
 
     /// Ask the idle pool work item to drop even the last warm cached graph or
     /// Classic render pool immediately under memory pressure. Lockless and safe
-    /// to call from reclaim paths.
-    pub(crate) fn request_pressure_shrink(&self) {
+    /// to call from reclaim paths. Returns `true` when this call newly armed
+    /// pressure shrink (transitioned `false -> true`).
+    pub(crate) fn request_pressure_shrink(&self) -> bool {
         if self.spec.is_tier3()
             || self.shutdown_done.load(Ordering::Acquire)
             || !self.is_healthy()
         {
-            return;
+            return false;
         }
         if self.pressure_shrink.swap(true, Ordering::AcqRel) {
-            return;
+            return false;
         }
         if self.spec.is_classic() {
             shim::delayed_work_mod(self.classic_scrub_work(), 0);
         } else {
             shim::delayed_work_mod(self.sksm_shrink_work(), 0);
         }
+        true
     }
 
     /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones
@@ -13362,6 +13382,38 @@ impl Firmware {
         const_assert!(SKSM_COMP_QID_BASE as usize + SKSM_COMP_GRAPH_SLOTS <= u64::BITS as usize);
         let word = self.qids.lock().bitmap[0];
         (word >> SKSM_COMP_QID_BASE) & (u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS))
+    }
+
+    fn sksm_comp_qids_held_trylock(&self) -> Option<u64> {
+        const_assert!(SKSM_COMP_QID_BASE as usize + SKSM_COMP_GRAPH_SLOTS <= u64::BITS as usize);
+        let word = self.qids.try_lock()?.bitmap[0];
+        Some(
+            (word >> SKSM_COMP_QID_BASE)
+                & (u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS)),
+        )
+    }
+
+    /// Read-only non-blocking estimate of reclaimable warm SKSM cached graph scratch bytes.
+    /// Safe for shrinker `count` with zero side effects.
+    pub(crate) fn reclaimable_warm_scratch_bytes_trylock(&self) -> u64 {
+        if !self.is_sksm()
+            || self.shutdown_done.load(Ordering::Acquire)
+            || !self.is_healthy()
+            || self.stopped()
+        {
+            return 0;
+        }
+        let mut bytes = 0u64;
+        if let Some(held) = self.sksm_comp_qids_held_trylock() {
+            if let Some(pool) = self.sksm_comp_graphs.try_lock() {
+                bytes = bytes.saturating_add(pool.warm_bytes(held));
+            }
+        }
+        if let Some(pool) = self.sksm_render_graphs.try_lock() {
+            let held = u64::from(pool.in_use);
+            bytes = bytes.saturating_add(pool.graphs.warm_bytes(held));
+        }
+        bytes
     }
 
     fn foreign_work(&self, own: u128, now: u64) -> (bool, bool, bool) {
@@ -13557,6 +13609,14 @@ impl Firmware {
         Self::spec_is_g17p(self.spec)
     }
 
+    pub(crate) fn is_sksm(&self) -> bool {
+        !self.spec.is_classic_or_tier3()
+    }
+
+    pub(crate) fn is_sleep_paused_or_parked(&self) -> bool {
+        self.sleep_paused.load(Ordering::Acquire) || self.s2idle_paused.load(Ordering::Acquire)
+    }
+
     pub(crate) fn render_pair_demand(&self, siblings: usize) -> usize {
         let quarantined = self.quarantined_sksm_render.lock().iter()
             .filter(|g| g.is_some()).count();
@@ -13731,7 +13791,9 @@ impl Firmware {
             {
                 next = Some(next.map_or(w, |n| n.min(w)));
             }
-            if let Some(w) = crate::queue::vacate_open_g17p_render_pools(self, None, true).1 {
+            if let Some(w) =
+                crate::queue::vacate_open_g17p_render_pools(self, None, !pressed).1
+            {
                 next = Some(next.map_or(w, |n| n.min(w)));
             }
         }
