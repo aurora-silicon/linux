@@ -149,6 +149,7 @@ static u32 ecam[3 * 0x8000 / 4];
 static unsigned int reads[PORTS], writes[PORTS], dbi_writes[PORTS], ups[PORTS];
 /* The first poll of this number (from 1) that times out, on this port */
 static int fail_port, fail_poll, polls;
+static unsigned int reads_at_timeout, writes_at_timeout;
 static bool via_firmware;
 
 static struct device host, darts[PORTS];
@@ -257,8 +258,11 @@ static bool poll_fails(const char *p)
 
 	if (i != fail_port)
 		return false;
-	polls++;
-	return polls == fail_poll;
+	if (++polls != fail_poll)
+		return false;
+	reads_at_timeout = reads[i];
+	writes_at_timeout = writes[i];
+	return true;
 }
 
 #define readl_poll_timeout(p, v, cond, delay, us)                      \
@@ -329,8 +333,7 @@ static int gpiod_set_value(struct gpio_desc *g, int v)
 
 static int gpiod_direction_input(struct gpio_desc *g)
 {
-	(void)g;
-	return 0;
+	return g->stuck ? -EIO : 0;
 }
 
 static int apple_dart_host_resume(struct device *dart)
@@ -555,6 +558,7 @@ static void boot(void)
 	memset(ports, 0, sizeof(ports));
 	memset(darts, 0, sizeof(darts));
 	memset(perst, 0, sizeof(perst));
+	clkreq.stuck = false;
 	memset(rps, 0, sizeof(rps));
 	memset(fns, 0, sizeof(fns));
 	memset(ups, 0, sizeof(ups));
@@ -623,6 +627,7 @@ static void check_up(int i)
 {
 	struct apple_pcie_port *p = &ports[i];
 
+	assert(!p->sleep_clock_failed);
 	assert(!p->link_failed && !p->irq_disabled && !perst[i].asserted);
 	assert(darts[i].resumed && !darts[i].gated && rps[i].restored);
 	assert(!rps[i].disconnected && !fns[i].disconnected);
@@ -697,6 +702,38 @@ static void sleep_and_wake(void)
 	assert(!apple_pcie_t8132_resume_noirq(&pcie));
 	assert(!pcie.t8132_sleep_down);
 	check_next_stop();
+}
+
+/* A local clock failure in s2idle, a refused sleep, then a deep wake. */
+static void check_s2idle_clock_failure(int bad)
+{
+	boot();
+	wake.pcie_ans_on_ret = 0;
+	fail_port = bad;
+	fail_poll = 1;
+	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
+	lose_power();
+	via_firmware = false;
+	s2idle_apcie_lowered = true;
+	assert(!apple_pcie_t8132_resume_noirq(&pcie));
+	s2idle_apcie_lowered = false;
+	check_up(!bad);
+	check_lost(bad);
+	assert(ports[bad].sleep_clock_failed && darts[bad].gated);
+	assert(reads[bad] == reads_at_timeout && writes[bad] == writes_at_timeout);
+
+	fail_port = -1;
+	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
+	assert(!apple_pcie_t8132_resume_noirq(&pcie));
+	check_up(!bad);
+	check_lost(bad);
+	assert(reads[bad] == reads_at_timeout && writes[bad] == writes_at_timeout);
+
+	sleep_and_wake();
+	check_up(!bad);
+	check_lost(bad);
+	assert(!reads[bad] && !writes[bad] && !dbi_writes[bad]);
+	assert(ups[!bad] == 2 && !ups[bad]);
 }
 
 /* A shared power failure must also cover the port lost on the preceding cycle. */
@@ -873,6 +910,12 @@ int main(void)
 			assert(perst[bad].asserted && !ups[bad] && ups[!bad] == 1);
 			assert(darts[bad].resumed == (poll == 5));
 			assert(!!dbi_writes[bad] == (poll == 5));
+			assert(ports[bad].sleep_clock_failed == (poll < 5));
+			/* No cleanup access until clock setup has succeeded. */
+			if (poll < 5) {
+				assert(reads[bad] == reads_at_timeout);
+				assert(writes[bad] == writes_at_timeout);
+			}
 
 			/* Final disable must leave the disconnected function alone. */
 			check_disable(bad, false);
@@ -902,13 +945,22 @@ int main(void)
 	assert(perst[0].asserted && darts[0].gated);
 	check_disable(0, false);
 
-	/* PERST# that can't be driven */
+	/* Neither GPIO failure gets as far as touching the port. */
 	boot();
 	perst[1].stuck = true;
 	sleep_and_wake();
 	check_lost(1);
 	check_up(0);
+	assert(!reads[1] && !writes[1] && !dbi_writes[1]);
 	check_disable(1, false);
+
+	boot();
+	clkreq.stuck = true;
+	sleep_and_wake();
+	check_lost(0);
+	check_up(1);
+	assert(!reads[0] && !writes[0] && !dbi_writes[0]);
+	check_disable(0, false);
 
 	/* Deep wake failed before the shared block was ready for port MMIO. */
 	boot();
@@ -956,6 +1008,7 @@ int main(void)
 	s2idle_ans_failed = false;
 
 	for (int bad = 0; bad < PORTS; bad++) {
+		check_s2idle_clock_failure(bad);
 		check_lost_then_raise_failure(bad, true);
 		check_lost_then_raise_failure(bad, false);
 	}
