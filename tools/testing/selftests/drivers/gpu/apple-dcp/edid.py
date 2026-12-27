@@ -1462,6 +1462,7 @@ def missing_edid_hpd_retry(root):
     production = '\n'.join(defines + [
         block(av_c, 'bool dcpavserv_edid_retry('),
         block(av_c, 'void dcpavserv_edid_retry_reset('),
+        block(av_c, 'void dcpavserv_edid_unplug('),
         block(av_c, 'bool dcpavserv_edid_failed('),
         block(av_c, 'void dcpavserv_edid_record_failure('),
         block(dcp_c, 'void dcp_retry_missing_edid('),
@@ -1571,7 +1572,7 @@ struct dcp_dptxport {
 struct dcpavserv {
     struct mutex lock;
     struct delayed_work edid_retry_wq;
-    u64 edid_retry_epoch;
+    u64 edid_unplugs, edid_retry_epoch;
     unsigned int edid_retries;
     u64 edid_fail_epoch;
     unsigned int edid_failures;
@@ -1805,11 +1806,13 @@ int main(void)
     mutex_lock(&dcp.dcpavserv.lock);
     assert(dcpavserv_edid_failed(&dcp, 1));
     assert(!dcpavserv_edid_retry(&dcp, 1));
+    assert(dcp.dcpavserv.edid_unplugs == 0);
     mutex_unlock(&dcp.dcpavserv.lock);
     assert(!dcp_dptx_unplug_oob(&pdev, 0));
     reattach_link(&dcp);
     mutex_lock(&dcp.dcpavserv.lock);
     assert(!dcpavserv_edid_failed(&dcp, 1));
+    assert(dcp.dcpavserv.edid_unplugs == 1);
     assert(dcpavserv_edid_retry(&dcp, 1));
     mutex_unlock(&dcp.dcpavserv.lock);
 

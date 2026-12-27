@@ -43,6 +43,7 @@ struct av14_test {
 	unsigned int reads;
 	bool read_valid;
 	int read_err;
+	bool replug;
 };
 
 static struct av14_test *av14_current;
@@ -106,6 +107,14 @@ static const struct drm_edid *av14_read(struct apple_epic_service *service)
 	u8 sum = 0;
 
 	av14_current->reads++;
+	if (av14_current->replug) {
+		struct apple_dcp *dcp = av14_current->dcp;
+
+		/* Model the unplug reset while the AV service stays live. */
+		guard(mutex)(&dcp->dcpavserv.lock);
+		dcpavserv_edid_unplug(dcp);
+		av14_current->replug = false;
+	}
 	if (av14_current->read_err)
 		return ERR_PTR(av14_current->read_err);
 	block[18] = 1;	/* EDID 1.3 */
@@ -519,6 +528,7 @@ static const struct drm_connector_funcs av14_connector_funcs = {
 /* dcp_get_modes() caps repeated hard EDID failures per epoch without capping -ESTALE/-ENODEV. */
 static void av14_edid_failure_cap(struct kunit *test)
 {
+	static const int faults[] = { -EIO, -ENODATA, -EBADMSG, -ENODEV, -ESTALE, 0 };
 	struct av14_test *t = av14_setup(test, true);
 	struct drm_device *drm;
 	struct apple_connector *con;
@@ -561,12 +571,27 @@ static void av14_edid_failure_cap(struct kunit *test)
 	con->edid_live = true;
 	platform_set_drvdata(pdev, t->dcp);
 
+	/* The old read must neither populate the new EDID nor spend its retries. */
+	t->dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	t->dcp->typec_cable_connected = true;
+	mutex_lock(&drm->mode_config.mutex);
+	for (i = 0; i < ARRAY_SIZE(faults); i++) {
+		t->read_err = faults[i];
+		t->replug = true;
+		dcp_get_modes(&con->base);
+		KUNIT_EXPECT_FALSE(test, t->replug);
+		KUNIT_EXPECT_NULL(test, con->drm_edid);
+		KUNIT_EXPECT_EQ(test, t->reads, i + 1);
+		KUNIT_EXPECT_EQ(test, t->dcp->dcpavserv.edid_retries, 0U);
+		KUNIT_EXPECT_EQ(test, t->dcp->dcpavserv.edid_failures, 0U);
+	}
+
 	/* -ESTALE and -ENODEV must not trigger the per-epoch failure cap. */
 	t->read_err = -ESTALE;
-	mutex_lock(&drm->mode_config.mutex);
+	base_reads = t->reads;
 	for (i = 0; i < DCPAVSERV_EDID_RETRIES + 2; i++)
 		dcp_get_modes(&con->base);
-	KUNIT_EXPECT_EQ(test, t->reads, (unsigned int)(DCPAVSERV_EDID_RETRIES + 2));
+	KUNIT_EXPECT_EQ(test, t->reads - base_reads, (unsigned int)(DCPAVSERV_EDID_RETRIES + 2));
 
 	t->read_err = -ENODEV;
 	base_reads = t->reads;
@@ -600,7 +625,60 @@ static void av14_edid_failure_cap(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->reads, base_reads);
 }
 
+struct av14_retry_sink {
+	struct apple_connector con;
+	struct platform_device pdev;
+	unsigned int notifications;
+};
+
+static void av14_retry_notify(struct work_struct *work)
+{
+	struct av14_retry_sink *sink = container_of(work, struct av14_retry_sink, con.hotplug_wq);
+
+	sink->notifications++;
+}
+
+/* A Type-C replug can reuse both the pipeline and the AV service. */
+static void av14_retry_same_epoch(struct kunit *test)
+{
+	struct av14_test *t = av14_setup(test, true);
+	struct dcpavserv *av = &t->dcp->dcpavserv;
+	struct delayed_work *retry = &av->edid_retry_wq;
+	struct av14_retry_sink *sink;
+
+	sink = kunit_kzalloc(test, sizeof(*sink), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sink);
+	INIT_WORK(&sink->con.hotplug_wq, av14_retry_notify);
+	sink->con.dcp = &sink->pdev;
+	t->dcp->dev = &sink->pdev.dev;
+	t->dcp->connector = &sink->con;
+
+	/* The timer was dequeued, then unplug reset the retry budget. */
+	scoped_guard(mutex, &av->lock) {
+		KUNIT_EXPECT_TRUE(test, dcpavserv_edid_retry(t->dcp, av->epoch));
+		dcpavserv_edid_unplug(t->dcp);
+	}
+	dcpavserv_edid_retry_work(&retry->work);
+	flush_work(&sink->con.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, sink->notifications, 0U);
+
+	/* The new sink armed its own timer before the old callback ran. */
+	enable_delayed_work(retry);
+	scoped_guard(mutex, &av->lock) {
+		KUNIT_EXPECT_TRUE(test, dcpavserv_edid_retry(t->dcp, av->epoch));
+		mod_delayed_work(system_freezable_wq, retry, 60 * HZ);
+	}
+	dcpavserv_edid_retry_work(&retry->work);
+	flush_work(&sink->con.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, sink->notifications, 0U);
+
+	flush_delayed_work(retry);
+	flush_work(&sink->con.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, sink->notifications, 1U);
+}
+
 static struct kunit_case av14_cases[] = {
+	KUNIT_CASE(av14_retry_same_epoch),
 	KUNIT_CASE(av14_open_once),
 	KUNIT_CASE(av14_open_refused),
 	KUNIT_CASE(av14_other_role),

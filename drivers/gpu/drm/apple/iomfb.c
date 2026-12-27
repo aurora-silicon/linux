@@ -5201,7 +5201,9 @@ int dcp_get_modes(struct drm_connector *connector)
 	     dcp->ext26_edid_generation != edid_generation) &&
 	    (dcp->fw_compat != DCP_FIRMWARE_H17P ||
 	     (dcp->dcpavservep && dcp->dcpavservep->wire_v2))) {
+		u64 unplugs = dcp->dcpavserv.edid_unplugs;
 		const struct drm_edid *edid;
+
 		/* Let physical disconnect advance the generation during the request. */
 		mutex_unlock(&dcp->dcpavserv.lock);
 		if (physical_edid)
@@ -5223,9 +5225,12 @@ int dcp_get_modes(struct drm_connector *connector)
 				goto edid_done;
 			}
 		}
-		if (!IS_ERR_OR_NULL(edid) &&
-		    !dcpavserv_edid_service_current(dcp, service_epoch)) {
-			drm_edid_free(edid);
+		/* A replacement sink can reuse the service during the read. */
+		if (unplugs != dcp->dcpavserv.edid_unplugs ||
+		    (!IS_ERR_OR_NULL(edid) &&
+		     !dcpavserv_edid_service_current(dcp, service_epoch))) {
+			if (!IS_ERR_OR_NULL(edid))
+				drm_edid_free(edid);
 			dcp_clear_connector_edid(apple_connector);
 			goto edid_done;
 		}
