@@ -38,7 +38,6 @@
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
-#include <asm/apple_gl2_ptmon.h>
 #include <asm/apple_sprr.h>
 #include <asm/cacheflush.h>
 #include <asm/pgtable.h>
@@ -1111,14 +1110,10 @@ static DEVICE_ATTR_ADMIN_RW(unseal);
 static u64 gl2_ftpm_nv_gen(struct gl2_ftpm_priv *priv)
 {
 	u64 gen = (u64)atomic64_read(&priv->nv_dirty);
-#ifdef CONFIG_ARM64_APPLE_GL2_PTMON
-	u64 floor = apple_gl2_ptmon_sep_rev_floor();
 	u64 rev;
 
-	if (floor && !apple_sep_fv_xart_kind1_revision_noblock(&rev) &&
-	    rev != floor)
-		gen++;
-#endif
+	if (!apple_sep_fv_xart_kind1_revision_noblock(&rev))
+		gen += rev;
 	return gen;
 }
 
@@ -1129,7 +1124,7 @@ static ssize_t nv_dirty_show(struct device *dev, struct device_attribute *attr,
 
 	return sysfs_emit(buf, "%llu\n", gl2_ftpm_nv_gen(priv));
 }
-static DEVICE_ATTR_RO(nv_dirty);
+static DEVICE_ATTR_ADMIN_RO(nv_dirty);
 
 /* --- Root-only /dev/apple-gl2-ftpm-nv atomic persistent-NV export --- */
 
@@ -1199,7 +1194,7 @@ static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 	if (floor_out)
 		*floor_out = sep_xart_rev_floor;
 	if (dirty_gen_out)
-		*dirty_gen_out = dirty_gen;
+		*dirty_gen_out = dirty_gen + sep_xart_rev_floor;
 	return 0;
 }
 
