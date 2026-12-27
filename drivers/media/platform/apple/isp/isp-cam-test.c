@@ -1091,6 +1091,41 @@ static void isp_test_call_size_capabilities(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp->presets[8].output_dim.y, 1536);
 }
 
+/* A deferred start adds the call sizes at probe, then detects the camera. */
+static void isp_test_call_sizes_before_detection(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_sensor_config cached = {};
+	struct cmd_ch_camera_config *cfg = (void *)cached.reply;
+	struct isp_preset source = {
+		.input_dim = { 3040, 5760 },
+		.output_dim = { 1920, 1080 }, .crop_size = { 1920, 1080 },
+	};
+	const struct isp_preset *before;
+	int num;
+
+	isp->presets = &source;
+	isp->num_presets = 1;
+	KUNIT_ASSERT_EQ(test, isp_add_call_sizes(isp), 0);
+	before = isp->presets;
+	num = isp->num_presets;
+	KUNIT_EXPECT_GT(test, num, 1);
+
+	cfg->in_width = 3040;
+	cfg->in_height = 5760;
+	cfg->in_width2 = 3040;
+	cfg->in_height2 = 2880;
+	isp->sensor_configs = &cached;
+	isp->num_sensor_configs = 1;
+	KUNIT_ASSERT_EQ(test, isp_add_call_sizes(isp), 0);
+
+	/* Same sizes in the same order, and only the uncropped frame is new. */
+	KUNIT_ASSERT_EQ(test, isp->num_presets, num + 1);
+	KUNIT_EXPECT_MEMEQ(test, isp->presets, before, num * sizeof(*before));
+	KUNIT_EXPECT_EQ(test, isp->presets[num].output_dim.x, 3040);
+	KUNIT_EXPECT_EQ(test, isp->presets[num].output_dim.y, 2880);
+}
+
 static void isp_test_sensor_names(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
@@ -2205,6 +2240,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop_bounds),
 	KUNIT_CASE(isp_test_call_size_table),
 	KUNIT_CASE(isp_test_call_size_capabilities),
+	KUNIT_CASE(isp_test_call_sizes_before_detection),
 	KUNIT_CASE(isp_test_uncropped_frame_bounds),
 	KUNIT_CASE(isp_test_setfile_failure_stops_setup),
 	KUNIT_CASE(isp_test_optional_setfile_continues_setup),
