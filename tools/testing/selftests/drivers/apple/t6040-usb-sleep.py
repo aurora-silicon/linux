@@ -173,7 +173,7 @@ struct dwc3_apple {
     bool fixed_hub, shutting_down, sleep_dead, sleep_stay_stopped, sleep_hibernate, sleep_deep;
     bool sleep_xhci_pending;
     bool sleep_in_place, sleep_restart, sleep_t6050, sleep_t6050_post_resume, sleep_reinit;
-    bool sleep_stopped, sleep_wakeup, sleep_xhci_wakeup, sleep_role_pending, ss_retry, ss_diag_only;
+    bool sleep_stopped, sleep_wakeup, sleep_xhci_wakeup, sleep_role_pending, ss_retry;
     bool dt_dis_u2_susphy, dt_dis_u3_susphy;
     u32 sleep_guid, hub_port;
     struct work_struct hub_check;
@@ -277,7 +277,8 @@ static unsigned tunnel_reads, restarts;
 static void tunnel_log(void *dev, const char *fmt, ...) { }
 #define dev_info(d, ...) tunnel_log(d, __VA_ARGS__)
 #undef dev_warn
-#define dev_warn(d, ...) tunnel_log(d, __VA_ARGS__)
+static int warnings;
+#define dev_warn(d, ...) do { warnings++; tunnel_log(d, __VA_ARGS__); } while (0)
 #define DWC3_GDBGLTSSM 1
 static int replugs, puts_usb2;
 static int tipd_port_replug(struct usb_role_switch *role, u8 seconds)
@@ -296,7 +297,7 @@ static int dwc3_apple_ss_ports(struct dwc3_apple *a, struct usb_device **usb2, b
 {
     assert(a == &A && a->lock && a->dwc.xhci == &xhci);
     *usb2 = &usb2_hub;
-    *ss = false;
+    *ss = !!usb3_root.children[1];
     return 0;
 }
 #define pm_resume_via_firmware() true
@@ -1335,29 +1336,31 @@ int main(void)
         }
     }
     result(28, "a valid core marker cannot mask a failed xHCI resume");
-    /* Only the USB2 half returned. A disk may have opened since resume. */
-    for (int kept = 0; kept <= 1; kept++) {
+    /* An idle disk may open or a SuperSpeed device arrive after the check. */
+    for (int back = 0; back <= 1; back++) {
         for (int opened = 0; opened <= 2; opened++) {
             plug_hub(false);
             A.role_sw = &sw;
             A.core_active = A.ss_retry = true;
             A.sleep_phase = DWC3_APPLE_SLEEP_IDLE;
-            A.ss_diag_only = kept;
-            usb3_root.children[1] = NULL;
-            usb3_root.dev.child = NULL;
-            usb2_hub.dev.child = &disk.dev;
+            if (!back) {
+                usb3_root.children[1] = NULL;
+                usb3_root.dev.child = NULL;
+                usb2_hub.dev.child = &disk.dev;
+            }
             block_disk.openers = opened;
-            replugs = puts_usb2 = 0;
-            dwc3_apple_ss_check(&A);
-            dwc3_apple_ss_check(&A);
-            if (replugs != (!kept && !opened) || puts_usb2 != 1 || A.ss_retry ||
-                A.ss_diag_only || A.lock) {
-                printf("# kept %d, openers %d: %d replug requests\n", kept, opened, replugs);
+            replugs = puts_usb2 = warnings = 0;
+            dwc3_apple_hub_check(&A.hub_check);
+            dwc3_apple_hub_check(&A.hub_check);
+            if (replugs || lost || puts_usb2 != 1 || warnings != !back ||
+                A.ss_retry || A.lock || A.dwc.xhci != &xhci) {
+                printf("# SS back %d, openers %d: %d replug requests, %d warnings\n",
+                       back, opened, replugs, warnings);
                 failed = true;
             }
         }
     }
-    result(29, "a USB2 disk opened after wake blocks a SuperSpeed recovery replug");
+    result(29, "a missing SuperSpeed device is reported once without requesting a replug");
     /* A failed xHCI restore and fallback leave post_host_resume uncalled. */
     router_present = true;
     for (int pass = 0; pass < 5; pass++) {
@@ -1461,19 +1464,20 @@ int main(void)
             A.hub_port = 1;
             A.sleep_phase = DWC3_APPLE_SLEEP_IDLE;
             block_disk.openers = opened;
+            warnings = replugs = 0;
             if (!present) {
                 usb2_root.children[1] = NULL;
                 usb2_root.dev.child = NULL;
             }
             dwc3_apple_hub_check(&A.hub_check);
-            if (lost != (!present && !opened) || A.dwc.xhci != &xhci ||
+            if (lost || replugs || warnings != !present || A.dwc.xhci != &xhci ||
                 A.lock || usb2_root.dev.locked || xhci.dev.locked) {
                 printf("# USB2 hub %d SS openers %d stops %u\n", present, opened, lost);
                 failed = true;
             }
         }
     }
-    result(32, "fixed USB2 hub recovery leaves an open SuperSpeed disk alone");
+    result(32, "a missing fixed USB2 hub is reported without restarting either bus");
     plug_hub(true);
     A.hw = &ss;
     A.usb2_phy = &native;
@@ -1628,10 +1632,12 @@ def main():
                                 "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
                                 "not ok 1 "),
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
-        "restart-fixed-hub": ("if (dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL)) {",
-                              "if (false) {", "not ok 32 "),
-        "replug-open-disk": ("if (!diag_only && dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))",
-                             "if (false)", "not ok 29 "),
+        "restart-fixed-hub": ("|| dwc3_apple_hub_present(appledwc))\n\t\treturn;",
+                              "|| dwc3_apple_hub_present(appledwc))\n\t\treturn;\n\tdwc3_apple_exit(appledwc);",
+                              "not ok 32 "),
+        "replug-missing-ss": ("ltssm = dwc3_readl(&appledwc->dwc, DWC3_GDBGLTSSM);\n\t}",
+                              "ltssm = dwc3_readl(&appledwc->dwc, DWC3_GDBGLTSSM);\n\t}\n"
+                              "\ttipd_port_replug(appledwc->role_sw, 1);", "not ok 29 "),
         "ignore-tunnel-reset": ("if (appledwc->sleep_tunnel_result != APPLE_T6050_CIO_USB_LOST)",
                                 "if (true)", "not ok 30 "),
         "failed-tunnel-host": ("appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_XHCI_FAILED;",
