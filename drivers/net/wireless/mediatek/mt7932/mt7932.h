@@ -65,6 +65,7 @@ struct mt7932_ring {
 	u32 reg;
 	u16 count, head, tail, queued;
 	u16 slots, used;
+	bool partial;
 };
 
 struct mt7932 {
