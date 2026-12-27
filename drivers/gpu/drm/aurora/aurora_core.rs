@@ -4064,62 +4064,61 @@ mod tests {
         eqs!(pool.cached.desc_bytes => fw::FW_CACHED_DESC_MAX_BYTES);
     }
 
-    #[test] fn test_m5_comp_cfg_records_fw_cached() {
+    #[test] fn test_m5_comp_cfg_records_uncached() {
         use queue::{sksm_comp_cfg_at as at, CompCfgAt};
         let attr = |pte: u64| (pte >> 2) & 7;
-        let (cfg, recs, ticks) =
-            (fw::FW_OBJ_WC_FW_CACHED_PTE, fw::fw_obj_wc_pte(false), fw::fw_obj_wc_pte(true));
-        eqs!(cfg => uat::PTE_FW_CACHED_RW, recs => uat::PTE_FW_SHARED_RW,
-            ticks => uat::PTE_GPU_FW_SHARED_RW, attr(cfg) => 0, attr(recs) => 2,
-            attr(ticks) => 2, cfg ^ recs => 2 << 2);
+        let (recs, ticks) = (fw::fw_obj_wc_pte(false), fw::fw_obj_wc_pte(true));
+        eqs!(recs => uat::PTE_FW_SHARED_RW, ticks => uat::PTE_GPU_FW_SHARED_RW,
+            attr(recs) => 2, attr(ticks) => 2);
         for s in 0..64 {
-            eqs!(at(true, s) => CompCfgAt::Cached(s * 0x1000),
+            eqs!(at(true, s) => CompCfgAt::Records(s * 0x2000),
                 at(false, s) => CompCfgAt::Records(s * 0x2000));
         }
-        let mut pool = fw::FwPoolInner::default();
-        for _ in 0..fw::SKSM_COMP_GRAPH_SLOTS {
-            checks!(pool.reserve_cached(CachedFamily::Descriptor, queue::SKSM_COMP_CFG_BYTES));
-        }
-        eqs!(pool.cached.desc_bytes => fw::SKSM_COMP_GRAPH_SLOTS * queue::SKSM_COMP_CFG_BYTES);
-        checks!(pool.cached.desc_bytes <= fw::FW_CACHED_DESC_MAX_BYTES);
     }
 
     #[test] fn test_m5_comp_cfg_records_layout() {
         use queue::{
-            sksm_comp_cfg_at as at, CompCfgAt, SKSM_COMP_ANN_OFF, SKSM_COMP_CFG_BYTES,
-            SKSM_COMP_CFG_STRIDE, SKSM_COMP_PRED_OFF, SKSM_QUEUE_CONFIG_BYTES,
+            sksm_comp_cfg_at as at, CompCfgAt, SKSM_COMP_ANN_OFF, SKSM_COMP_PRED_OFF,
+            SKSM_QUEUE_CONFIG_BYTES,
         };
-        eqs!(SKSM_QUEUE_CONFIG_BYTES => 0xc0, SKSM_COMP_CFG_STRIDE => 0x1000,
-            SKSM_COMP_CFG_BYTES => 64 * 0x1000, SKSM_COMP_CFG_BYTES % chip::PAGE_SIZE => 0,
-            SKSM_COMP_PRED_OFF => 0x400, SKSM_COMP_ANN_OFF => 0x800);
-        let mut end = 0usize;
-        for slot in 0..64 {
-            let off = ok!(match at(true, slot) { CompCfgAt::Cached(o) => Some(o), _ => None });
-            eqs!(off % 0x100 => 0); checks!(off >= end);
-            end = off + SKSM_QUEUE_CONFIG_BYTES;
-            checks!(end <= (slot + 1) * SKSM_COMP_CFG_STRIDE, end <= SKSM_COMP_CFG_BYTES);
-            let rec = ok!(match at(false, slot) { CompCfgAt::Records(r) => Some(r), _ => None });
-            let regions = [(rec, SKSM_QUEUE_CONFIG_BYTES), (rec + SKSM_COMP_PRED_OFF, 0x40),
-                (rec + SKSM_COMP_ANN_OFF, 0x40), (rec + 0x1000, 0x10)];
-            for (i, &(a, alen)) in regions.iter().enumerate() {
-                checks!(a + alen <= (slot + 1) * 0x2000);
-                for &(b, blen) in &regions[i + 1..] { checks!(a + alen <= b || b + blen <= a); }
+        eqs!(SKSM_QUEUE_CONFIG_BYTES => 0xc0, SKSM_COMP_PRED_OFF => 0x400,
+            SKSM_COMP_ANN_OFF => 0x800);
+        for is_m5 in [true, false] {
+            for slot in 0..64 {
+                let CompCfgAt::Records(rec) = at(is_m5, slot);
+                eqs!(rec => slot * 0x2000, rec % 0x100 => 0);
+                let regions = [(rec, SKSM_QUEUE_CONFIG_BYTES), (rec + SKSM_COMP_PRED_OFF, 0x40),
+                    (rec + SKSM_COMP_ANN_OFF, 0x40), (rec + 0x1000, 0x10)];
+                for (i, &(a, alen)) in regions.iter().enumerate() {
+                    checks!(a + alen <= (slot + 1) * 0x2000);
+                    for &(b, blen) in &regions[i + 1..] { checks!(a + alen <= b || b + blen <= a); }
+                }
             }
         }
-        let last = ok!(match at(true, 63) { CompCfgAt::Cached(l) => Some(l), _ => None });
-        eqs!(last + SKSM_COMP_CFG_STRIDE => SKSM_COMP_CFG_BYTES);
     }
 
     #[test] fn test_retained_bytes_counts_cfg_records() {
         let objs = [0x20000usize, 0x100000, 0xc000, 0x4000, 0x80000];
         let base: u64 = objs.iter().map(|&s| s as u64).sum();
         eqs!(
-            queue::retained_bytes(objs.iter().copied(),
-                [None, Some(queue::SKSM_COMP_CFG_BYTES)].into_iter()) => base + 0x40000,
-            queue::retained_bytes(objs.iter().copied(),
-                [Some(0x20000), None].into_iter()) => base + 0x20000,
+            queue::retained_bytes(objs.iter().copied(), [None].into_iter()) => base,
+            queue::retained_bytes(objs.iter().copied(), [Some(0x20000)].into_iter())
+                => base + 0x20000,
             queue::retained_bytes(objs.iter().copied(), core::iter::empty()) => base,
         );
+    }
+
+    #[test] fn test_m5_compute_ksm_registration() {
+        use queue::{m5_compute_install_ksm_configure as inst, m5_compute_kick_ksm_configure as kick};
+        /* Fresh install programs KSM; recording registered = Some(prio) avoids a redundant
+         * double KSM invalidate/re-enable on kick #1. */
+        checks!(inst(false, None, 1), !kick(Some(1), 1));
+        /* Recycled QID reconfig at the same priority needs no KSM rewrite. */
+        checks!(!inst(true, Some(1), 1), !kick(Some(1), 1));
+        /* Sleep or GPU reset clears registered -> both install reconfig and kick reprogram KSM. */
+        checks!(inst(true, None, 1), kick(None, 1));
+        /* Priority change forces KSM reconfigure on install and kick. */
+        checks!(inst(false, Some(1), 2), inst(true, Some(1), 2), kick(Some(1), 2));
     }
 
     #[test] fn test_backlog_worker_rt_unbound() {

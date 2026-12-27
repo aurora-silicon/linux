@@ -546,14 +546,27 @@ const _: () = assert!(
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CompCfgAt {
-    Cached(usize),
     Records(usize),
 }
 
-pub(crate) const fn sksm_comp_cfg_at(is_m5: bool, rslot: usize) -> CompCfgAt {
-    if is_m5 {
-        CompCfgAt::Cached(rslot * SKSM_COMP_CFG_STRIDE)
-    } else { CompCfgAt::Records(rslot * SKSM_COMP_REC_STRIDE) }
+pub(crate) const fn sksm_comp_cfg_at(_is_m5: bool, rslot: usize) -> CompCfgAt {
+    CompCfgAt::Records(rslot * SKSM_COMP_REC_STRIDE)
+}
+
+/// Whether `install_m5_compute` must program the M5 KSM compute host-port
+/// configuration before ringing the install doorbell.
+#[inline]
+pub(crate) const fn m5_compute_install_ksm_configure(
+    reconfig: bool, registered: Option<u8>, prio: u8,
+) -> bool {
+    !reconfig || !matches!(registered, Some(p) if p == prio)
+}
+
+/// Whether an M5 compute kick must program the KSM compute host-port
+/// configuration before advancing.
+#[inline]
+pub(crate) const fn m5_compute_kick_ksm_configure(registered: Option<u8>, prio: u8) -> bool {
+    !matches!(registered, Some(p) if p == prio)
 }
 
 const COMPUTE_CHANNELS_MAX: usize = 3;
@@ -3002,7 +3015,6 @@ pub(crate) struct SksmComputeGraph {
     graph: FwObj,
     support: FwObj,
     records: FwObj,
-    cfg_records: Option<FwObj>,
     m5_ticks: Option<FwObj>,
     pub(crate) ctx: ContextBinding<Arc<SksmContext>>,
     preempt: FwObj,
@@ -3988,7 +4000,7 @@ impl SksmComputeGraph {
                 &self.kick_ring, &self.descriptors, &self.graph, &self.support, &self.records,
                 &self.preempt, &self.usage, &self.operand, &self.fl_ctrl, &self.fl_state,
             ],
-            &[self.context_high.as_ref(), self.cfg_records.as_ref()],
+            &[self.context_high.as_ref()],
         );
         // SAFETY: `support` is 16 KiB (M5) or 48 KiB (G17P).
         unsafe {
@@ -4047,9 +4059,6 @@ impl SksmComputeGraph {
                 )?,
                 m5_ticks: if is_m5 {
                     Some(fw.alloc_fw_obj_wc_nosync(SKSM_COMP_REC_SLOTS * 16, true)?)
-                } else { None },
-                cfg_records: if is_m5 {
-                    Some(fw.alloc_fw_obj_wc_fw_cached_nosync(SKSM_COMP_CFG_BYTES)?)
                 } else { None },
                 preempt: {
                     let (gva, bytes) = lay.range(CompObj::Preempt);
@@ -4186,13 +4195,9 @@ impl SksmComputeGraph {
         }
     }
     fn cfg_record(&self, rslot: usize) -> (*mut u8, u64) {
-        let (obj, off) = match (sksm_comp_cfg_at(self.is_m5, rslot), &self.cfg_records) {
-            (CompCfgAt::Cached(off), Some(cfg)) => (cfg, off),
-            (CompCfgAt::Records(off), _) => (&self.records, off),
-            (CompCfgAt::Cached(_), None) => (&self.records, rslot * SKSM_COMP_REC_STRIDE),
-        };
-        // SAFETY: `rslot < SKSM_COMP_REC_SLOTS`, so `off + SKSM_QUEUE_CONFIG_BYTES <= obj.size`.
-        (unsafe { obj.cpu.add(off) }, obj.gpu_va + off as u64)
+        let CompCfgAt::Records(off) = sksm_comp_cfg_at(self.is_m5, rslot);
+        // SAFETY: `rslot < SKSM_COMP_REC_SLOTS`, so `off + SKSM_QUEUE_CONFIG_BYTES <= records.size`.
+        (unsafe { self.records.cpu.add(off) }, self.records.gpu_va + off as u64)
     }
     fn pool_blocks(&self) -> usize {
         self.grown_pool.as_ref().map_or(self.layout().pool().blocks, |p| p.blocks)
@@ -8330,6 +8335,11 @@ impl Queue {
             let mut room = self.fw.reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 1)?;
             let _gate = self.fw.enter_kick_gate()?;
             if self.fw.reset_generation() != rgen { return Ok(Install::Recovered); }
+            let cur_sleep_epoch = self.fw.sleep_epoch();
+            if sc.registered_sleep_epoch != cur_sleep_epoch {
+                sc.registered = None;
+                sc.registered_sleep_epoch = cur_sleep_epoch;
+            }
             let (reconfig, cfg_va) = (sc.m5_installed, sc.records.gpu_va);
             // SAFETY: `records.cpu` covers `0xc0` bytes.
             unsafe {
@@ -8347,7 +8357,12 @@ impl Queue {
                 &mut room, sc.graph.gpu_va, qid, sc.item_prod as u16, !reconfig,
             );
             if !crate::chip::m5_board().j813_forms {
-                let _ = self.fw.sksm_submit_m5_compute(qid, sc.kick_gva, prio, !reconfig, false);
+                let configure = m5_compute_install_ksm_configure(reconfig, sc.registered, prio);
+                if self.fw.sksm_submit_m5_compute(qid, sc.kick_gva, prio, configure, false).is_ok()
+                    && configure
+                {
+                    sc.registered = Some(prio);
+                }
             }
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "M5 compute install doorbell refused",
@@ -9285,8 +9300,7 @@ impl Queue {
             scheduler_va, qos_class, qos_share,
         );
         let cur_sleep_epoch = self.fw.sleep_epoch();
-        let sleep_reconfig = sc.registered_sleep_epoch != cur_sleep_epoch;
-        if sleep_reconfig {
+        if sc.registered_sleep_epoch != cur_sleep_epoch {
             sc.registered = None;
             sc.registered_sleep_epoch = cur_sleep_epoch;
         }
@@ -9324,12 +9338,14 @@ impl Queue {
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "compute doorbell refused",
             );
         } else {
-            self.fw.published_or_lost(
-                self.fw.sksm_submit_m5_compute(
-                    comp_qid, sc.kick_gva, prio, is_first || sleep_reconfig, true,
-                ),
-                "M5 compute host port refused",
+            let configure = m5_compute_kick_ksm_configure(sc.registered, prio);
+            let host_res = self.fw.sksm_submit_m5_compute(
+                comp_qid, sc.kick_gva, prio, configure, true,
             );
+            if host_res.is_ok() && configure {
+                sc.registered = Some(prio);
+            }
+            self.fw.published_or_lost(host_res, "M5 compute host port refused");
             self.fw.note_m5_submission_history(1);
             db.publish(
                 DoorbellKey { compute: true, dm: 2, prio },

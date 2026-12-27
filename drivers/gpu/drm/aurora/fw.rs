@@ -2683,8 +2683,6 @@ pub(crate) const fn fw_obj_wc_pte(gpu_accessible: bool) -> u64 {
     if gpu_accessible { PTE_GPU_FW_SHARED_RW } else { PTE_FW_SHARED_RW }
 }
 
-pub(crate) const FW_OBJ_WC_FW_CACHED_PTE: u64 = PTE_FW_CACHED_RW;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CachedFamily {
     Context,
@@ -11153,13 +11151,6 @@ impl Firmware {
         }
         self.pool.inner.lock().stats.allocated(family, true);
         Ok(obj)
-    }
-
-    #[inline(never)]
-    pub(crate) fn alloc_fw_obj_wc_fw_cached_nosync(&self, size: usize) -> Result<FwObj> {
-        self.alloc_cached_wc_nosync(size, CachedFamily::Descriptor, None, |_| {
-            FW_OBJ_WC_FW_CACHED_PTE
-        })
     }
 
     #[inline(never)]
