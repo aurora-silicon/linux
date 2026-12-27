@@ -10085,8 +10085,8 @@ EXPORT_SYMBOL_GPL(apple_dart_set_pmp_sleep);
 /*
  * A firmware-driven sleep takes the DARTs in the noirq phase, which every device finishes
  * before any early resume: coprocessors such as the PMP and SIO restart their firmware in
- * their early resume, and its first DMA has to find the DART already restored. Any other
- * sleep keeps the normal phase, which the PCIe-C tunnel DARTs need: their host stops and
+ * their early resume, and its first DMA has to find the DART already restored. Suspend-to-idle
+ * normally uses the regular phase, which the PCIe-C tunnel DARTs need: their host stops and
  * restarts the port clock in its own noirq callbacks. The adopted J613 MTP stays live:
  * system s2idle must retain, never reset it.
  */
@@ -10127,6 +10127,18 @@ static int apple_dart_system_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * Suspend-to-idle can power-cycle APCIe after the device suspend callbacks.
+ * Gate its port DARTs before the host's noirq resume and balance the runtime
+ * suspend exactly once, even if the host could not bring the clocks back.
+ * The platform keeps the result until the end of the sleep transition.
+ */
+static bool apple_dart_resume_in_noirq(struct apple_dart *dart)
+{
+	return pm_suspend_via_firmware() ||
+	       (dart->host_resumes && apple_sleep_s2idle_apcie_lowered());
+}
+
 static int apple_dart_system_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -10137,7 +10149,7 @@ static int apple_dart_system_resume(struct device *dev)
 	if (READ_ONCE(dart->cio_sleep))
 		return 0;
 	if (!dart->live_mtp)
-		return pm_suspend_via_firmware() ? 0 : pm_runtime_force_resume(dev);
+		return apple_dart_resume_in_noirq(dart) ? 0 : pm_runtime_force_resume(dev);
 	if (!dart->live_mtp_sleep)
 		return 0;
 	dart->live_mtp_sleep = false;
@@ -10190,7 +10202,7 @@ static __maybe_unused int apple_dart_sys_resume_noirq(struct device *dev)
 		scoped_guard(spinlock_irqsave, &dart->lock)
 			WRITE_ONCE(dart->pmp_wake_gated, false);
 	}
-	return pm_suspend_via_firmware() ? apple_dart_resume_noirq(dev) : 0;
+	return apple_dart_resume_in_noirq(dart) ? apple_dart_resume_noirq(dev) : 0;
 }
 
 #ifdef CONFIG_HIBERNATION
