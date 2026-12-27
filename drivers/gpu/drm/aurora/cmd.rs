@@ -1330,7 +1330,9 @@ impl ClassicGeometry {
         let layer_mode = if l == 1 {
             0x8000
         } else {
-            0xc000 | (if empty { 0x2000 } else { 0x1000 }) | l.wrapping_sub(1)
+            0xc000
+                | (if empty || split_empty_tiles(r) { 0x2000 } else { 0x1000 })
+                | l.wrapping_sub(1)
         };
         let tilebuffer_control =
             ((u64::from(sample_sz) * u64::from(uw) * u64::from(uh) * u64::from(samples))
@@ -2816,7 +2818,8 @@ impl SksmRenderPassDerived {
         let mut layer_mode: u64 = (1 << 15) | (layers - 1);
         if layers > 1 {
             tile_config |= 1;
-            layer_mode |= (1 << 14) | if empty { 1 << 13 } else { 1 << 12 };
+            layer_mode |=
+                (1 << 14) | if empty || split_empty_tiles(pkt) { 1 << 13 } else { 1 << 12 };
         }
         if empty {
             tile_config |= 1 << 16;

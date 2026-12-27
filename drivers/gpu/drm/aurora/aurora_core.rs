@@ -2564,7 +2564,13 @@ mod tests {
             }
         }
         /* M1 and M2 refuse `SPLIT_EMPTY_TILES`; M3 and later and A18 Pro take it on every firmware.
-         * `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` is reported exactly where it is taken. */
+         * `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` and `DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS` are
+         * reported exactly where it is taken. */
+        const SPLIT_TILES_FEAT: u64 =
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES as u64;
+        const SPLIT_LAYERS_FEAT: u64 =
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS as u64;
+        eqs!(SPLIT_TILES_FEAT => 1u64 << 29, SPLIT_LAYERS_FEAT => 1u64 << 32);
         let refuse = [0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022];
         let take = [
             0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050, 0x8142,
@@ -2575,7 +2581,12 @@ mod tests {
             checks!(takes != refuse.contains(&spec.chip_id));
             let lim = ring::RenderLimits::of(spec);
             eqs!(render(SPLIT, &lim) => if takes { Ok(()) } else { Err(EINVAL) },
-                lim.takes_split_empty_tiles() => takes);
+                lim.takes_split_empty_tiles() => takes,
+                file::split_empty_tiles_feat(&lim) => if takes {
+                    SPLIT_TILES_FEAT | SPLIT_LAYERS_FEAT
+                } else {
+                    0
+                });
         }
     }
 
@@ -11709,12 +11720,14 @@ mod tests {
 
     /// Which segments of a split pass visit tiles without geometry on M3 and M4, for each
     /// combination of the two empty-tile flags. Nothing else in the fragment work changes with
-    /// them, and `SPLIT_EMPTY_TILES` doesn't change the tiler's work.
+    /// them, and in the tiler's work `SPLIT_EMPTY_TILES` changes only `layer_mode` bit 12 to
+    /// bit 13 for multi-layer passes (`layers > 1`).
     #[test]
     fn test_classic_render_segment_empty_tiles() {
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
         const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
         const TILE_MODE_REG: u32 = 0x10039;
+        const LAYER_MODE_REG: u32 = 0x10169;
         let (r, p) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default());
         let none = rt::StageRay::default();
         let check = |g15s: bool, layers: u16, samples: u16| {
@@ -11774,11 +11787,30 @@ mod tests {
                 cmd::encode_classic_ta_v26(
                     &mut ta_w, &mut ta_q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &none,
                 );
-                if flags & SPLIT == 0 {
+                let ta_v = desc_regs_at(&ta_w, 0x40, 0x748);
+                let want_layer_mode = if layers == 1 {
+                    0x8000
+                } else {
+                    0xc000 | (if first { 0x2000 } else { 0x1000 }) | u64::from(layers - 1)
+                };
+                eqs!(rt_reg(&ta_v, LAYER_MODE_REG) => Some(want_layer_mode));
+                if flags == 0 {
                     plain_ta_w.copy_from_slice(&ta_w);
                     plain_ta_q.copy_from_slice(&ta_q);
                 } else {
-                    checks!(ta_w[..] == plain_ta_w[..], ta_q[..] == plain_ta_q[..]);
+                    let ta_reg = ok!(ta_v.iter().position(|x| x.0 == LAYER_MODE_REG).ok_or(EINVAL));
+                    let mut ta_want = KVec::new();
+                    if layers > 1 {
+                        // Bit 12 (0x1000) -> bit 13 (0x2000) flips byte 1 by 0x30.
+                        ok!(ta_want.push((0x40 + 12 * ta_reg + 4 + 1, 0x30u8), GFP_KERNEL));
+                    }
+                    let mut ta_diffs = KVec::new();
+                    for (at, (a, b)) in ta_w.iter().zip(plain_ta_w.iter()).enumerate() {
+                        if a != b {
+                            ok!(ta_diffs.push((at, a ^ b), GFP_KERNEL));
+                        }
+                    }
+                    checks!(ta_diffs[..] == ta_want[..], ta_q[..] == plain_ta_q[..]);
                 }
             }
         };
@@ -11865,6 +11897,8 @@ mod tests {
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
         const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
         const TILE_MODE_REG: u32 = 0x10039;
+        const LAYER_MODE_REG: u32 = 0x10169;
+        const LAYER_MODE_MASK_REG: u32 = 0x1c9e8;
         const VISIT: u64 = 1 << 16;
         const Z: u64 = 0x5a_ff00_0000;
         /* Mesa leaves it out if a multisampled render loads a colour. */
@@ -11923,11 +11957,37 @@ mod tests {
                     let mut modes = regs.iter().filter(|r| r.0 == TILE_MODE_REG).map(|r| r.1);
                     eqs!(modes.next() => Some(want), modes.next() => None);
                 }
-                /* The tiler's commands don't change with the new flag. */
-                match render_flags {
-                    0 => plain_ta = Some(ta),
-                    SPLIT => { checks!(plain_ta.take() == Some(ta)); }
-                    _ => (),
+                /* For single-layer passes the tiler's commands don't change; for multi-layer
+                 * passes either flag flips `layer_mode` (0x10169) from bit 12 to bit 13 while
+                 * leaving the masked copy (0x1c9e8) and everything else in TA unchanged. */
+                let ta_regs = desc_regs_at(&ta, 0x060, 0x768);
+                let want_layer_mode = (1u64 << 15)
+                    | u64::from(layers - 1)
+                    | if layers > 1 {
+                        (1 << 14) | if render_flags != 0 { 1 << 13 } else { 1 << 12 }
+                    } else {
+                        0
+                    };
+                eqs!(
+                    rt_reg(&ta_regs, LAYER_MODE_REG) => Some(want_layer_mode),
+                    rt_reg(&ta_regs, LAYER_MODE_MASK_REG) => Some(want_layer_mode & 0x47ff),
+                );
+                if render_flags == 0 {
+                    plain_ta = Some(ta);
+                } else {
+                    let base_ta = ok!(plain_ta.as_ref().ok_or(EINVAL));
+                    let reg = ok!(ta_regs.iter().position(|r| r.0 == LAYER_MODE_REG).ok_or(EINVAL));
+                    let mut want = KVec::new();
+                    if layers > 1 {
+                        ok!(want.push((0x060 + 12 * reg + 4 + 1, 0x30u8), GFP_KERNEL));
+                    }
+                    let mut diffs = KVec::new();
+                    for (at, (a, b)) in ta.iter().zip(base_ta.iter()).enumerate() {
+                        if a != b {
+                            ok!(diffs.push((at, a ^ b), GFP_KERNEL));
+                        }
+                    }
+                    checks!(diffs[..] == want[..]);
                 }
             }
         };
@@ -14424,14 +14484,13 @@ mod tests {
             ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
         /* Every Classic G15 and G16 advertises and admits depth-only ZLS control bit 0. */
-        let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
+        let zls_bit = uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY as u64;
         let prior_bits =
-            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
-                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR)
-                | u64::from(
-                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
-                )
-                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
+            (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS as u64)
+                | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR as u64)
+                | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE
+                    as u64)
+                | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT as u64);
         eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
         let supported = [0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132];
         for spec in &chip::CHIPS {
@@ -21446,7 +21505,7 @@ mod tests {
         }
 
         eqs!(
-            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE)
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE as u64
                 => 1u64 << 31
         );
 
