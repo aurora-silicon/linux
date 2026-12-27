@@ -34,7 +34,7 @@ struct apple_pcie_port {
   bool cold_rp_state, powered, cold_dart, supports_clkreq;
   bool pme_irq, pme_irq_disabled, link_failed;
   struct apple_pcie *pcie;
-  unsigned int appclk, phy[1];
+  unsigned int appclk, phy[1], pwren_on_ms;
 };
 struct apple_pcie {
   struct apple_pcie_port *t6050_port;
@@ -68,9 +68,11 @@ static bool locked, waited;
 static unsigned int clock_writes;
 #define mutex_lock(x) do { assert(!locked); locked = true; } while (0)
 #define mutex_unlock(x) do { assert(locked); locked = false; } while (0)
+#define T6050_COLD_PWREN_ON_DEFAULT_MS 150
 static void wait_for_port(struct apple_pcie_port *p, unsigned int ms) {
   assert(!locked && p->link_failed);
-  assert(ms == 150 || ms == 100);
+  unsigned int delay = PER_PORT_DELAY && p->pwren_on_ms ? p->pwren_on_ms : 150;
+  assert(ms == delay || ms == 100);
   waited = ms == 100;
 }
 #define msleep(ms) wait_for_port(port, ms)
@@ -276,6 +278,7 @@ int main(void) {
     bool gate = kept && clkreq && !fail_link && phase != T6050_WAKE_LATE;
     host.t6050_keep = kept ? 2 : 0;
     host.t6050_parked = host.t6050_cold_lost = 2;
+    ports[1].pwren_on_ms = clkreq ? 180 : 0;
     ports[1].supports_clkreq = clkreq;
     ports[1].appclk = PORT_APPCLK_CGDIS | 1;
     ports[1].phy[0] = 2;
@@ -435,7 +438,10 @@ def main():
         host = function(source, "static bool apple_pcie_t6050_kept_unreachable(") + host
     host += function(source, "static void apple_pcie_t6050_enable_cg(")
     host += "\n#undef readl\n#define readl(reg) 1\n"
-    host += function(source, "static int apple_pcie_t6050_cold_up(")
+    cold_up = function(source, "static int apple_pcie_t6050_cold_up(")
+    per_port = "port->pwren_on_ms" in cold_up
+    prelude = f"#define PER_PORT_DELAY {int(per_port)}\n" + PRELUDE
+    host += cold_up
     host += "\n#undef readl\n#define readl(reg) (accesses++, status)\n"
     host += function(source, "static int apple_pcie_t6050_cold_wake(")
     host += function(source, "static void apple_pcie_t6050_train_removed(")
@@ -453,7 +459,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         binary = Path(directory) / "resume"
         subprocess.run([args.cc, "-x", "c", "-std=c11", "-Wall", "-Werror", "-O2",
-                        "-o", str(binary), "-"], input=PRELUDE + host + core + TESTS,
+                        "-o", str(binary), "-"], input=prelude + host + core + TESTS,
                        text=True, check=True)
         subprocess.run([str(binary)], check=True, timeout=10)
 
