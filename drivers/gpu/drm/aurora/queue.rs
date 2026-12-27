@@ -509,6 +509,7 @@ pub(crate) struct Queue {
     progress_bo: ARef<AuroraBo>,
     owner_file: *mut bindings::drm_file,
     quota: Arc<FileQuota>,
+    _sksm_queue_claim: Option<QuotaClaim>,
     _ring_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, 0>,
     _progress_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
     progress_timeline: shim::ProgressTimeline,
@@ -643,7 +644,8 @@ impl Queue {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>, owner_file: *mut bindings::drm_file,
-        quota: Arc<FileQuota>, qid_claim: QuotaClaim, spec: &'static ChipSpec, num_clusters: u32,
+        quota: Arc<FileQuota>, qid_claim: Option<QuotaClaim>,
+        sksm_queue_claim: Option<QuotaClaim>, spec: &'static ChipSpec, num_clusters: u32,
         num_cores: u32, compute_policy: Option<M5Policy>, fw: Arc<Firmware>, vm: Arc<Vm>, id: u32,
         usc_exec_base: u64, compute_timeout_ms: u32, render_scs: [u16; 2], priority: u32,
         usage: &Arc<EngineTime>, mem: &Arc<gem::FileMem>, req_ring_bytes: u32,
@@ -711,8 +713,9 @@ impl Queue {
                 .ok_or(ENOMEM)?;
         let render_log = RenderLog::new()?;
         let comp_log = ComputeLog::new()?;
-        /* A G17P queue opened while every compute QID is taken gets one at its first compute
-         * (`Queue::compute_qid`), so the device takes more open queues than QIDs. */
+        /* An SKSM queue opened while every compute QID (or its quota share) is taken gets one at
+         * its first compute (`Queue::compute_qid`), so the device takes more open queues than
+         * QIDs. */
         let tier3_lease = if spec.is_tier3() {
             Some(Tier3QueueLease::acquire(fw.clone())?)
         } else {
@@ -720,17 +723,29 @@ impl Queue {
         };
         let parkable = fw.is_sksm();
         if parkable && fw.sksm_queue_count() >= crate::fw::SKSM_QUEUE_LIMIT { return Err(ENOSPC); }
-        let qid = if spec.is_tier3() {
-            NO_QID
-        } else {
-            match fw.alloc_qid() {
-                Ok(qid) => qid,
-                Err(e) if e == ENOSPC && parkable => NO_QID,
+        let (qid, qid_claim) = if spec.is_tier3() {
+            (NO_QID, qid_claim)
+        } else if parkable {
+            match quota.claim(QuotaKind::Queue) {
+                Ok(claim) => match fw.alloc_qid() {
+                    Ok(qid) => (qid, Some(claim)),
+                    Err(e) if e == ENOSPC => {
+                        drop(claim);
+                        (NO_QID, None)
+                    }
+                    Err(e) => {
+                        drop(claim);
+                        return Err(e);
+                    }
+                },
+                Err(e) if e == ENOSPC => (NO_QID, None),
                 Err(e) => return Err(e),
             }
+        } else {
+            (fw.alloc_qid()?, qid_claim)
         };
         let mut hold =
-            QidHold { fw: fw.clone(), vm: vm.clone(), qid, claim: Some(qid_claim), lease: None };
+            QidHold { fw: fw.clone(), vm: vm.clone(), qid, claim: qid_claim, lease: None };
         let classic_compute = if spec.is_classic() {
             let timeout_ms = compute_wait_ms(compute_timeout_ms);
             let owner = ComputeOwner::new(timeout_ms)?;
@@ -780,6 +795,7 @@ impl Queue {
                 progress_bo,
                 owner_file,
                 quota,
+                _sksm_queue_claim: sksm_queue_claim,
                 _ring_vmap: ring_vmap,
                 _progress_vmap: progress_vmap,
                 progress_timeline,

@@ -719,12 +719,35 @@ pub(crate) const fn usable_render_pairs(
     if claimed && !awaited && sibling_ready { 2 } else { 1 }
 }
 
+/// Whether a park candidate holding a claim owned by `claim_key` matches an optional owner
+/// filter (`only_owner`). `None` matches any owner (global physical-slot parking); `Some(owner)`
+/// matches only that process's own claim (quota-refusal self-parking).
+#[inline]
+pub(crate) const fn park_owner_matches(
+    claim_key: Option<usize>, only_owner: Option<usize>,
+) -> bool {
+    match only_owner {
+        None => true,
+        Some(owner) => match claim_key {
+            Some(key) => key == owner,
+            None => false,
+        },
+    }
+}
+
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
 /// back now: under the gates [`vacate_open_sksm_render_pools`] uses for a pool, on an open queue
 /// with no submit claim and no backlog whose graph is drained and whose stamps all retired, with
 /// no pending kill, channel ack, timestamp query or restart, and no sibling of that engine.
-pub(super) fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Option<u64> {
+pub(super) fn park_candidate(
+    fw: &Firmware, q: &Queue, g: &QueueInner, park: Park, only_owner: Option<usize>,
+) -> Option<u64> {
     if q.vm.is_faulted() { return None; }
+    let claim_key = match park {
+        Park::Render => g.sksm_render_claim.as_ref().map(QuotaClaim::key),
+        Park::Qid => g.qid_claim.as_ref().map(QuotaClaim::key),
+    };
+    if !park_owner_matches(claim_key, only_owner) { return None; }
     let (slot, pending_ts) = match park {
         Park::Render => (&q.render_stamp_slot, g.pending_render_ts),
         Park::Qid => (&q.stamp_slot, g.pending_comp_ts),
@@ -782,7 +805,13 @@ pub(super) fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Par
 /// queue keeps its graph. The queue's submit claim keeps this away from it between a checkout
 /// and its kick.
 /// The caller holds the kick gate. Returns whether a render graph slot or QID came free.
-pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) -> bool {
+///
+/// When `only_owner` is `Some(owner)`, only queues whose claim for `park` belongs to `owner`
+/// are eligible (quota-refusal self-parking, so a process never evicts another process's queue
+/// to bypass `share_reserve`).
+pub(crate) fn park_idle_queue(
+    fw: &Firmware, exclude: *const Queue, park: Park, only_owner: Option<usize>,
+) -> bool {
     if !fw.is_sksm() || !fw.is_healthy() || fw.is_classic_recovering()
         || fw.is_sleep_paused_or_parked()
     {
@@ -796,7 +825,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
         // same lock in `Queue::drop` (`unclaim_g17p_pools`).
         let q = unsafe { &*o.0 };
         let Some(g) = q.inner.try_lock() else { continue; };
-        if let Some(last) = park_candidate(fw, q, &g, park) {
+        if let Some(last) = park_candidate(fw, q, &g, park, only_owner) {
             if pick.is_none_or(|(oldest, _)| last < oldest) { pick = Some((last, o.0)); }
         }
     }
@@ -804,8 +833,8 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
     // SAFETY: as above; `owners` is still locked.
     let q = unsafe { &*qp };
     let Some(mut g) = q.inner.try_lock() else { return false; };
-    if park_candidate(fw, q, &g, park).is_none() { return false; }
-    let quarantined = match park {
+    if park_candidate(fw, q, &g, park, only_owner).is_none() { return false; }
+    let (quarantined, claim) = match park {
         Park::Render => {
             if !g.sksm_render.as_deref_mut().is_some_and(|sr| sr.settle_for_park()) {
                 return false;
@@ -820,30 +849,31 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
             let kept = Queue::release_sksm_render_of(
                 &q.fw, &q.vm, sr, &q.render_stamp_slot, &mut claim, false,
             );
-            drop(claim);
-            kept
+            (kept, claim)
         }
         Park::Qid => {
             if !g.sksm_compute.as_deref_mut().is_none_or(|sc| sc.settle_for_park()) {
                 return false;
             }
             let qid = q.qid.swap(NO_QID, Ordering::AcqRel);
+            let mut claim = g.qid_claim.take();
             let kept = match g.sksm_compute.take() {
                 Some(sc) => {
                     g.last_comp_kick[0] = None;
                     g.comp_order[0] = 0;
-                    q.release_sksm_compute(sc, &q.stamp_slot, &mut None, false)
+                    q.release_sksm_compute(sc, &q.stamp_slot, &mut claim, false)
                 }
                 None => false,
             };
             /* A quarantined graph gives its QID back when it leaves the quarantine. */
             if !kept { fw.free_qid(qid); }
-            kept
+            (kept, claim)
         }
     };
     if quarantined { q.vm.note_quarantine(); }
     drop(g);
     drop(owners);
+    drop(claim);
     fw.note_queue_parked(park == Park::Render);
     /* A quarantined graph keeps its slot (and its QID) until it leaves the quarantine: nothing
      * came free for the caller. */
