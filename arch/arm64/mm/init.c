@@ -35,6 +35,7 @@
 #include <linux/kmemleak.h>
 #include <linux/execmem.h>
 #include <linux/arm-rsi-cmds.h>
+#include <linux/cpufeature.h>
 
 
 #include <asm/boot.h>
@@ -201,6 +202,66 @@ static int __init early_mem(char *p)
 }
 early_param("mem", early_mem);
 
+/*
+ * The MTE tag storage of an Apple SoC is ordinary DRAM that the boot loader
+ * leaves out of the memory map and describes with a no-map reservation. The
+ * CPUs only access it for allocation tags, so with MTE off (arm64.nomte or a
+ * kernel without MTE support) it can be used as RAM.
+ */
+static phys_addr_t mte_tag_storage_base __initdata;
+static phys_addr_t mte_tag_storage_size __initdata;
+
+static int __init find_mte_tag_storage(unsigned long node, const char *uname,
+				       void *data)
+{
+	u64 base, size;
+
+	if (!of_flat_dt_is_compatible(node, "apple,mte-tag-storage") ||
+	    !of_flat_dt_get_addr_size(node, "reg", &base, &size))
+		return 0;
+
+	mte_tag_storage_base = PAGE_ALIGN(base);
+	size -= min(size, mte_tag_storage_base - base);
+	mte_tag_storage_size = PAGE_ALIGN_DOWN(size);
+	return 1;
+}
+
+/* Called before the memory limits are applied, so that they cover it too. */
+static void __init mte_tag_storage_add(void)
+{
+	int node;
+
+	if (!initial_boot_params || cpu_has_mte())
+		return;
+
+	node = of_get_flat_dt_subnode_by_name(of_get_flat_dt_root(),
+					      "reserved-memory");
+	if (node < 0)
+		return;
+
+	of_scan_flat_dt_subnodes(node, find_mte_tag_storage, NULL);
+	if (!mte_tag_storage_size)
+		return;
+
+	memblock_add(mte_tag_storage_base, mte_tag_storage_size);
+	/*
+	 * U-Boot lists the reservation in the EFI memory map, so the range can
+	 * be there already as no-map memory, which the limits would skip.
+	 */
+	memblock_clear_nomap(mte_tag_storage_base, mte_tag_storage_size);
+	/* A crash kernel owns only its own part of the memory. */
+	early_init_dt_check_for_usable_mem_range();
+	pr_info("MTE is off: releasing its tag storage (%llu MiB at %pa)\n",
+		(u64)mte_tag_storage_size / SZ_1M, &mte_tag_storage_base);
+}
+
+/* Called after the reservations are scanned: undo the no-map of this one. */
+static void __init mte_tag_storage_map(void)
+{
+	if (mte_tag_storage_size)
+		memblock_clear_nomap(mte_tag_storage_base, mte_tag_storage_size);
+}
+
 void __init arm64_memblock_init(void)
 {
 	s64 linear_region_size = PAGE_END - _PAGE_OFFSET(vabits_actual);
@@ -218,6 +279,8 @@ void __init arm64_memblock_init(void)
 		pr_info("Capping linear region to 51 bits for KVM in nVHE mode on LVA capable hardware.\n");
 		linear_region_size = min_t(u64, linear_region_size, BIT(51));
 	}
+
+	mte_tag_storage_add();
 
 	/* Remove memory above our supported physical address size */
 	memblock_remove(1ULL << PHYS_MASK_SHIFT, ULLONG_MAX);
@@ -306,6 +369,7 @@ void __init arm64_memblock_init(void)
 	}
 
 	early_init_fdt_scan_reserved_mem();
+	mte_tag_storage_map();
 
 	ctxr_exec_reserve();
 }

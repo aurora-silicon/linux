@@ -1205,7 +1205,7 @@ static int sn201202x_init(struct sn201202x *sn)
 		cancel_delayed_work_sync(&sn->ldcm_work);
 	/*
 	 * A command still running when the probe left the boot power state (tipd_init():
-	 * tipd_boot_power_on()) is no reason to give the port up: try again later.
+	 * tipd_apple_boot_power_on()) is no reason to give the port up: try again later.
 	 */
 	return ret == -EBUSY ? -EPROBE_DEFER : ret;
 }
@@ -1480,10 +1480,14 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 	}
 	if (sn->macos_sleep)
 		sn201202x_wake_macos(sn, err);
+	cd321x_sleep_unmask(tps, !err);
 	if (!err) {
 		/* Registered before xHCI, so this is before the root port resumes. */
 		tipd_usb_wake(tps, false);
 		err = tipd_resume(tps);
+	} else {
+		/* It can't say whether a cable came or went. */
+		apple_sleep_plug_changed(dev);
 	}
 	/* The resume revalidation acknowledges events latched while asleep. */
 	if (tps->irq)
@@ -1492,6 +1496,23 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 	return err;
 }
 EXPORT_SYMBOL_IF_KUNIT(sn201202x_resume);
+
+/*
+ * A port whose result came during the entry and whose mitigation failed: the prepare's
+ * rule, no sleep without a dry result or an acknowledged mitigation. The retry is frozen.
+ * A controller that was reset since has forgotten the mitigation; the setup repeats it.
+ */
+static bool sn201202x_sleep_unmitigated(struct sn201202x *sn)
+{
+	struct tps6598x *tps = &sn->cd.tps;
+
+	guard(mutex)(&tps->lock);
+	if (!tps->contaminant_ops || tps->contaminant == TYPEC_CONTAMINANT_NONE ||
+	    (sn->ldcm_mitigated && !sn->cd.pm.setup_pending))
+		return false;
+	dev_warn(tps->dev, "connector not dry and not protected, not sleeping\n");
+	return true;
+}
 
 VISIBLE_IF_KUNIT int __maybe_unused sn201202x_suspend(struct device *dev)
 {
@@ -1536,6 +1557,13 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_suspend(struct device *dev)
 	}
 	/* Registered before xHCI, so its root port has suspended by now. */
 	tipd_usb_wake(tps, true);
+	/* Not with USB wake armed: what the controller raises for that isn't known. */
+	if (tps->irq_wake_armed && !tps->usbw_armed && !READ_ONCE(sn->entry_asleep)) {
+		bool moved = cd321x_sleep_mask(tps);
+
+		if (sn201202x_sleep_unmitigated(sn) || moved)
+			pm_wakeup_dev_event(dev, 0, true);
+	}
 	/* J714s: asleep since the prepare, as on macOS */
 	if (READ_ONCE(sn->entry_asleep)) {
 		WRITE_ONCE(sn->entry_suspended, true);
@@ -1563,7 +1591,9 @@ out_wake:
 	ret = sn201202x_wake(sn);
 	if (ret)
 		dev_err(dev, "failed to wake up after failed suspend: %d\n", ret);
+	cd321x_sleep_unmask(tps, !ret);
 out_resume:
+	cd321x_sleep_unmask(tps, true);
 	tipd_resume(tps);
 out_put:
 	pm_runtime_put_autosuspend(dev);
@@ -1845,4 +1875,6 @@ static struct spmi_driver sn201202x_driver = {
 module_spmi_driver(sn201202x_driver);
 
 MODULE_LICENSE("GPL");
+/* A T8152 port waits for its display switch: have initramfs generators include it */
+MODULE_SOFTDEP("pre: apple-t8152-typec");
 MODULE_DESCRIPTION("TI SN201202x USB Power Delivery Controller Driver");

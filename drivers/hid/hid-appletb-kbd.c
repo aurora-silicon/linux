@@ -708,6 +708,8 @@ static void appletb_kbd_test_hdev_cleanup(void *data)
 	struct hid_device *hdev = data;
 
 	device_del(&hdev->dev);
+	/* No driver is bound whose removal would close the report: rdesc is dev_rdesc. */
+	hdev->rdesc = NULL;
 	hid_destroy_device(hdev);
 }
 

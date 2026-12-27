@@ -198,15 +198,6 @@ int isp_cmd_print_enable(struct apple_isp *isp, u32 enable)
 	return CISP_SEND_INOUT(isp, args);
 }
 
-int isp_cmd_trace_enable(struct apple_isp *isp, u32 enable)
-{
-	struct cmd_trace_enable args = {
-		.opcode = CISP_OPCODE(CISP_CMD_TRACE_ENABLE),
-		.enable = enable,
-	};
-	return CISP_SEND_INOUT(isp, args);
-}
-
 /*
  * macOS asks for the key on the DEBUG channel. On IO, 0x1d is another
  * command, and the firmware answers neither it nor the STOP after it.
@@ -317,22 +308,6 @@ int isp_cmd_pmp_ctrl_set(struct apple_isp *isp, u64 clock_scratch,
 	return CISP_SEND_IN(isp, args);
 }
 
-int isp_cmd_fid_enter(struct apple_isp *isp)
-{
-	struct cmd_fid_enter args = {
-		.opcode = CISP_OPCODE(CISP_CMD_FID_ENTER),
-	};
-	return CISP_SEND_IN(isp, args);
-}
-
-int isp_cmd_fid_exit(struct apple_isp *isp)
-{
-	struct cmd_fid_exit args = {
-		.opcode = CISP_OPCODE(CISP_CMD_FID_EXIT),
-	};
-	return CISP_SEND_IN(isp, args);
-}
-
 int isp_cmd_ch_start(struct apple_isp *isp, u32 chan)
 {
 	KUNIT_STATIC_STUB_REDIRECT(isp_cmd_ch_start, isp, chan);
@@ -414,14 +389,6 @@ int isp_cmd_ch_camera_config_get(struct apple_isp *isp, u32 chan, u32 index,
 	args->config.opcode = CISP_OPCODE(CISP_CMD_CH_CAMERA_CONFIG_GET);
 	args->config.chan = chan;
 	args->config.preset = index;
-	return CISP_SEND_OUT(isp, args);
-}
-
-int isp_cmd_ch_camera_config_current_get(struct apple_isp *isp, u32 chan,
-					 struct cmd_ch_camera_config *args)
-{
-	args->opcode = CISP_OPCODE(CISP_CMD_CH_CAMERA_CONFIG_CURRENT_GET);
-	args->chan = chan;
 	return CISP_SEND_OUT(isp, args);
 }
 
@@ -552,15 +519,6 @@ int isp_cmd_ch_preview_stream_set(struct apple_isp *isp, u32 chan, u32 stream)
 	return CISP_SEND_IN(isp, args);
 }
 
-int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan)
-{
-	struct cmd_ch_als_disable args = {
-		.opcode = CISP_OPCODE(CISP_CMD_CH_ALS_DISABLE),
-		.chan = chan,
-	};
-	return CISP_SEND_IN(isp, args);
-}
-
 int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan)
 {
 	struct cmd_ch_cnr_start args = {
@@ -579,11 +537,6 @@ int isp_cmd_ch_face_detection_enable_mask(struct apple_isp *isp, u32 chan,
 		.arg = mask,
 	};
 	return CISP_SEND_IN(isp, args);
-}
-
-int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
-{
-	return isp_cmd_ch_face_detection_enable_mask(isp, chan, 0);
 }
 
 int isp_cmd_ch_face_detection_config_set(struct apple_isp *isp, u32 chan,
@@ -803,15 +756,6 @@ int isp_cmd_ch_buffer_pool_config_set_rendered(struct apple_isp *isp, u32 chan,
 	return CISP_SEND_INOUT(isp, args);
 }
 
-int isp_cmd_ch_buffer_pool_return(struct apple_isp *isp, u32 chan)
-{
-	struct cmd_ch_buffer_pool_return args = {
-		.opcode = CISP_OPCODE(CISP_CMD_CH_BUFFER_POOL_RETURN),
-		.chan = chan,
-	};
-	return CISP_SEND_IN(isp, args);
-}
-
 int isp_cmd_apple_ch_mlvnr_mode_config_set(struct apple_isp *isp, u32 chan,
 					   u32 mode, u32 enter_gain,
 					   u32 exit_gain, u32 fps,
@@ -971,14 +915,6 @@ int isp_cmd_ch_max_frame_rate_allow_set(struct apple_isp *isp, u32 chan,
 		.framerate = framerate,
 	};
 	return CISP_SEND_IN(isp, args);
-}
-
-int isp_cmd_ch_ae_frame_rate_max_get(struct apple_isp *isp, u32 chan,
-				     struct cmd_ch_ae_frame_rate_max_get *args)
-{
-	args->opcode = CISP_OPCODE(CISP_CMD_CH_AE_FRAME_RATE_MAX_GET);
-	args->chan = chan;
-	return CISP_SEND_OUT(isp, args);
 }
 
 int isp_cmd_ch_ae_frame_rate_max_set(struct apple_isp *isp, u32 chan,
@@ -1225,17 +1161,6 @@ int isp_cmd_ch_lpdp_hs_receiver_tuning_set(struct apple_isp *isp, u32 chan, u32 
 		.chan = chan,
 		.unk1 = unk1,
 		.unk2 = unk2,
-	};
-	return CISP_SEND_IN(isp, args);
-}
-
-int isp_cmd_ch_property_write(struct apple_isp *isp, u32 chan, u32 prop, u32 val)
-{
-	struct cmd_ch_property_write args = {
-		.opcode = CISP_OPCODE(CISP_CMD_CH_PROPERTY_WRITE),
-		.chan = chan,
-		.prop = prop,
-		.val = val,
 	};
 	return CISP_SEND_IN(isp, args);
 }

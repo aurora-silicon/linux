@@ -1043,6 +1043,60 @@ static void pmp_fast_die_t8152_test(struct kunit *test)
 }
 
 /*
+ * The T6041 report as its PMP's table of PTD entries gives it: PMP-STATUS 1,
+ * SOC-DEV-PS-REQ 480, SOC-DEV-PS-ACK 488, SOC-DEV-DVFS 496 to 543, and
+ * FAST-DIE-CE 600 (E, P0, P1). An entry is read in 16 bytes from the base and
+ * written in 8 bytes from the update aperture.
+ */
+static void pmp_fast_die_t6041_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t6041-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die, 600 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die_lanes, 3);
+	KUNIT_EXPECT_TRUE(test, offs->fast_die_wide);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 480 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 480 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 488 * 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 496);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 543);
+	KUNIT_EXPECT_TRUE(test, offs->running_any);
+	KUNIT_EXPECT_TRUE(test, offs->defer_requests);
+	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
+}
+
+static void pmp_fast_die_t6050_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t6050-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die, 600 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die_lanes, 3);
+	KUNIT_EXPECT_TRUE(test, offs->fast_die_wide);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 480 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 480 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 488 * 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 496);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 543);
+	KUNIT_EXPECT_TRUE(test, offs->running_any);
+	KUNIT_EXPECT_TRUE(test, offs->defer_requests);
+	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
+}
+
+/*
  * After apple_pmp_report_mark_crashed_list() marks a report crashed on an
  * isolated list, apple_pmp_report_running() returns false even while the SRAM
  * status word still reads ready, and apple_pmp_report_set_state() returns
@@ -1643,6 +1697,8 @@ static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_lookup_test),
 	KUNIT_CASE(pmp_fast_die_t6030_test),
 	KUNIT_CASE(pmp_fast_die_t6031_test),
+	KUNIT_CASE(pmp_fast_die_t6041_test),
+	KUNIT_CASE(pmp_fast_die_t6050_test),
 	KUNIT_CASE_PARAM(pmp_fast_die_status_test, pfd_fault_gen_params),
 	KUNIT_CASE(pmp_fast_die_t8132_test),
 	KUNIT_CASE(pmp_fast_die_t8142_test),

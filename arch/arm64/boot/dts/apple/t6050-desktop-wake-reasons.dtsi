@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The bits of the SMC's wake record on the M5 Mac Studios and the M5 Pro Mac mini (ADT smc-pmu,
+ * event_name-bitN): the same on each.
+ */
+
+&smc {
+	apple,wake-reasons = <0 9 12 13 35 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "sdconn", "enet", "wifibt", "usb3",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};

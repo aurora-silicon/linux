@@ -415,6 +415,8 @@ struct tipd_data {
 	int (*reset)(struct tps6598x *tps);
 	int (*connect)(struct tps6598x *tps, u32 status);
 	int (*prepare)(struct tps6598x *tps);
+	/* First in tipd_resume(), with the controller awake */
+	void (*resumed)(struct tps6598x *tps);
 	void (*complete)(struct tps6598x *tps);
 	/* Stop what sends the controller commands; tipd_shutdown() */
 	void (*shutdown)(struct tps6598x *tps);
@@ -463,6 +465,8 @@ struct tps6598x {
 
 	int wakeup;
 	bool irq_wake_armed;
+	/* INT_MASK1 lets only the wake events through, see cd321x_sleep_mask() */
+	bool sleep_masked;
 	/* Handles events while the system sleeps, if the variant can filter them */
 	bool (*sleep_event)(struct tps6598x *tps);
 	/* Wakes the controller, where its bus has a command for that */
@@ -480,7 +484,10 @@ struct tps6598x {
 	struct typec_altmode *partner_altmode_dp;
 	/* USB remote wake armed on this port for the sleep (USBw). */
 	bool usbw_armed;
-	/* An SN201202x's boot power state is left at the end of the probe: tipd_boot_power_on() */
+	/*
+	 * An SN201202x's boot power state is left at the end of the probe:
+	 * tipd_apple_boot_power_on()
+	 */
 	bool boot_s0_deferred;
 	bool boot_no_debounce;
 	bool boot_usbw_due;
@@ -545,6 +552,8 @@ struct cd321x {
 	struct typec_mux *mux;
 	struct typec_mux_state state;
 	bool state_valid;
+	/* A connection is to be taken down through SAFE before anything else is set */
+	bool safe_due;
 	u32 dp_status;
 	u32 dp_conf;
 	/* SN201202x: the partner's DP status is current for this DP connection */
@@ -577,6 +586,8 @@ struct cd321x {
 	/* A plug was in when the sleep began, and a wake's first port state is still to be applied */
 	bool sleep_plug;
 	bool wake_apply;
+	/* cd321x_wake_events() took a plug event, for cd321x_resumed() */
+	bool plug_moved;
 	/* J714s: macOS's USBw 0x00 after an attach is due at the next update */
 	bool macos_usbw_due;
 	/* ... and the controller is in macOS's no-partner state 0x02 since a detach */
@@ -673,6 +684,7 @@ int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd);
 
 /* Internal to tps6598x-core */
 int tps6598x_block_read(struct tps6598x *tps, u8 reg, void *val, size_t len);
+void tps6598x_unregister_partner_pd(struct tps6598x *tps);
 /* What the system-sleep event filter of a port reads */
 struct cd321x_sleep_state {
 	u32 data_status;
@@ -683,6 +695,8 @@ struct cd321x_sleep_state {
 };
 
 int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
+bool cd321x_sleep_mask(struct tps6598x *tps);
+void cd321x_sleep_unmask(struct tps6598x *tps, bool awake);
 /* INT_EVENT1 and INT_CLEAR1 as macOS reads and clears them at the wake: 13 bytes */
 #define CD321X_WAKE_EVENT_LEN	13
 int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u32 *status,
@@ -728,7 +742,6 @@ void tipd_decode_pd_contract(u16 pwr_status, u32 rdo, u32 pdo,
 unsigned int tipd_parse_rx_source_caps(const u8 *buf, size_t len,
 				       u32 pdos[PDO_MAX_OBJECTS]);
 int devm_tps6598_psy_register(struct tps6598x *tps);
-void tps6598x_unregister_partner_pd(struct tps6598x *tps);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);

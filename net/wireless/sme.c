@@ -18,6 +18,7 @@
 #include <net/iw_handler.h>
 #include <net/cfg80211.h>
 #include <net/rtnetlink.h>
+#include <kunit/visibility.h>
 #include "nl80211.h"
 #include "reg.h"
 #include "rdev-ops.h"
@@ -1449,8 +1450,8 @@ int cfg80211_connect(struct cfg80211_registered_device *rdev,
 		     const u8 *prev_bssid)
 {
 	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	u8 old_ssid_len;
 	int err;
-	u8 old_ssid_len = wdev->u.client.ssid_len;
 
 	lockdep_assert_wiphy(wdev->wiphy);
 
@@ -1460,6 +1461,7 @@ int cfg80211_connect(struct cfg80211_registered_device *rdev,
 	 * them before looking at it.
 	 */
 	cfg80211_process_rdev_events(rdev);
+	old_ssid_len = wdev->u.client.ssid_len;
 
 	/*
 	 * If we have an ssid_len, we're trying to connect or are
@@ -1561,6 +1563,7 @@ int cfg80211_connect(struct cfg80211_registered_device *rdev,
 
 	return 0;
 }
+EXPORT_SYMBOL_IF_CFG80211_KUNIT(cfg80211_connect);
 
 int cfg80211_disconnect(struct cfg80211_registered_device *rdev,
 			struct net_device *dev, u16 reason, bool wextev)

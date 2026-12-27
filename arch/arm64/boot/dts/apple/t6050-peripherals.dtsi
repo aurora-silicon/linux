@@ -7,70 +7,77 @@
  * states, and the video decoder's DART (dart-avd0). t6050-ultra.dtsi describes the same
  * nodes for the J775D; on a one-die part they stay disabled with the rest of the inventory.
  */
+#ifdef T6050_J775C
+/* The J775c's tree has this block on die 0's bus. */
+&die0 {
+#else
 / {
-	soc@2308000000 {
+	media_bus: soc@2308000000 {
 		compatible = "simple-bus";
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges = <0x23 0x08000000 0x23 0x08000000 0x0 0x1404000>,
 			 <0x23 0x80600000 0x23 0x80600000 0x0 0xc000>;
 		nonposted-mmio;
+	};
+};
 
-		pmgr4: power-management@2380600000 {
-			compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
-			reg = <0x23 0x80600000 0x0 0xc000>;
-			#address-cells = <1>;
-			#size-cells = <1>;
-			status = "disabled";
+&media_bus {
+#endif
+	pmgr4: power-management@2380600000 {
+		compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+		reg = <0x23 0x80600000 0x0 0xc000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		status = "disabled";
 
-			ps_fab1_soc: power-controller@1b0 {
-				compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-				reg = <0x1b0 4>;
-				label = "fab1_soc";
-				#power-domain-cells = <0>;
-				#reset-cells = <0>;
-				status = "disabled";
-			};
-
-			ps_avd_sys: power-controller@1d8 {
-				compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-				reg = <0x1d8 4>;
-				label = "avd_sys";
-				#power-domain-cells = <0>;
-				#reset-cells = <0>;
-				power-domains = <&ps_fab1_soc>;
-				status = "disabled";
-			};
-		};
-
-		/*
-		 * The video decoder (avd0): the M5's (T8142) Hibiscus layout. ADT reg[0]
-		 * 0x2108000000 + 0x1404000 at the arm-io offset; CM3 code and SRAM 0x14000
-		 * each, mailbox at +0x10a8000, ctrl at +0x1100000; IRQs 2417/2418.
-		 */
-		avd: avd@2309080000 {
-			compatible = "apple,t6050-avd", "apple,t8142-avd";
-			interrupts = <AIC_IRQ 0 2417 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 2418 IRQ_TYPE_LEVEL_HIGH>;
-			power-domains = <&ps_avd_sys>;
-			resets = <&ps_avd_sys>;
-			reg = <0x23 0x09080000 0x0 0x14000>,
-			      <0x23 0x09094000 0x0 0x14000>,
-			      <0x23 0x090a8000 0x0 0x4000>,
-			      <0x23 0x09100000 0x0 0x10000>;
-			reg-names = "code", "sram", "mbox", "ctrl";
-			iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+		ps_fab1_soc: power-controller@1b0 {
+			compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+			reg = <0x1b0 4>;
+			label = "fab1_soc";
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
 			status = "disabled";
 		};
 
-		avd_dart: iommu@2309020000 {
-			compatible = "apple,t6050-dart", "apple,t8110-dart";
-			reg = <0x23 0x09020000 0x0 0x20000>;
-			#iommu-cells = <1>;
-			interrupts = <AIC_IRQ 0 2424 IRQ_TYPE_LEVEL_HIGH>;
-			power-domains = <&ps_avd_sys>;
+		ps_avd_sys: power-controller@1d8 {
+			compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+			reg = <0x1d8 4>;
+			label = "avd_sys";
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			power-domains = <&ps_fab1_soc>;
 			status = "disabled";
 		};
+	};
+
+	/*
+	 * The video decoder (avd0): the M5's (T8142) Hibiscus layout. ADT reg[0]
+	 * 0x2108000000 + 0x1404000 at the arm-io offset; CM3 code and SRAM 0x14000
+	 * each, mailbox at +0x10a8000, ctrl at +0x1100000; IRQs 2417/2418.
+	 */
+	avd: avd@2309080000 {
+		compatible = "apple,t6050-avd", "apple,t8142-avd";
+		interrupts = <AIC_IRQ 0 2417 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 2418 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_avd_sys>;
+		resets = <&ps_avd_sys>;
+		reg = <0x23 0x09080000 0x0 0x14000>,
+		      <0x23 0x09094000 0x0 0x14000>,
+		      <0x23 0x090a8000 0x0 0x4000>,
+		      <0x23 0x09100000 0x0 0x10000>;
+		reg-names = "code", "sram", "mbox", "ctrl";
+		iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+		status = "disabled";
+	};
+
+	avd_dart: iommu@2309020000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x23 0x09020000 0x0 0x20000>;
+		#iommu-cells = <1>;
+		interrupts = <AIC_IRQ 0 2424 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_avd_sys>;
+		status = "disabled";
 	};
 };
 #endif
@@ -1573,17 +1580,6 @@
 		status = "disabled";
 	};
 #endif
-
-	acio_phy_cpu0: phy-coproc@2a3148000 {
-		compatible = "apple,t6050-phy-coproc", "apple,phy-coproc";
-		reg = <0x2 0xa3148000 0x0 0x4000>,
-		      <0x2 0xa3140000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 842 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 841 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 844 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 843 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
 
 	atc0_dpxbar: mux@2a324c000 {
 		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
@@ -3267,6 +3263,8 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xa30a0000 0x0 0xc000>,
 		      <0x23 0xa30b0000 0x0 0x4000>;
+		/* No apple,dapf-ranges: the driver leaves the DAPF page alone. */
+		reg-names = "dart", "dapf";
 		interrupts = <AIC_IRQ 0 2440 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
 		#iommu-cells = <1>;
@@ -3278,6 +3276,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xa3080000 0x0 0xc000>,
 		      <0x23 0xa3094000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2440 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
 		#iommu-cells = <1>;
@@ -3314,9 +3313,10 @@
 	/*
 	 * The second ProRes engine (ADT apr1, "apr,n1"). The ADT has it only in the children for
 	 * the M5 Max and Ultra die variants (:sotra_h17c, h17cr1, h17cr2, h17d), not for the M5
-	 * Pro (h17s); its DART, dart-apr1, is described above for every T6050 the same way. The
-	 * node stays disabled: unlike apr0 it has no SCODEC windows (aux, ctrl), which the T6050
-	 * ProRes variant needs.
+	 * Pro (h17s); its DART, dart-apr1, is described for every T6050 the same way. It is
+	 * outside the SCODEC block: engine and wrapper windows only, and the PRORES power domain,
+	 * which also resets it. The driver runs it only with its per-machine
+	 * apple/prores-t6050-standalone-init.bin. t6050-max-media.dtsi enables it.
 	 */
 	apr1: prores@230b000000 {
 		compatible = "apple,t6050-prores", "apple,prores";
@@ -3327,16 +3327,17 @@
 			     <AIC_IRQ 0 1762 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&apr1_dart 0>;
 		power-domains = <&ps_prores>;
+		resets = <&ps_prores>;
 		status = "disabled";
 	};
 
 	apr1_dart: iommu@230b020000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x23 0xb020000 0x0 0xc000>,
-		      <0x2 0x74000000 0x0 0x4000>;
+		reg = <0x23 0xb020000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1760 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_prores>;
 		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
 		status = "disabled";
 	};
 
@@ -3770,7 +3771,8 @@
  * cluster in its FAST-DIE-CE range (pmp0_report, three lanes), in the order of the ADT's
  * fast-die-ctrl-ce-map: MACC0, MACC1 and PACC_ANE (the P cluster). The ADT's CLPC node lists
  * the same range among its ptd-ranges. The firmware does not lower the clusters' states itself
- * (see the CPU OPP tables in t6050-base.dtsi): the OS enforces the effort as a frequency limit.
+ * (see the CPU OPP tables in t6050-cpu-opp.dtsi): the OS enforces the effort as a frequency
+ * limit.
  * The lanes are the SoC's, not a board's, so every T6050 board carries them. Die 1's clusters
  * on a two-die part have no lane in this range and stay unmapped.
  *

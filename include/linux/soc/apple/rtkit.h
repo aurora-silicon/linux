@@ -80,6 +80,10 @@ struct apple_rtkit_inherited_buffer {
  * under a raw_spinlock_t (no sleeping locks, no allocations, no non-raw
  * spinlocks), allowing a threaded mailbox such as G17 to drain normal
  * application notifications directly in the primary hard-IRQ handler.
+ *
+ * Without CONFIG_PREEMPT_RT a spinlock_t does not sleep. A client whose
+ * callback takes one may set this flag on such a kernel only, and has to tell
+ * lockdep so in the callback, with a DEFINE_WAIT_OVERRIDE_MAP().
  */
 #define APPLE_RTKIT_RECV_EARLY_RAW		BIT(5)
 
@@ -495,6 +499,14 @@ int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control);
  * @cpu_control: the ASC's CPU control register.
  */
 int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
+/*
+ * apple_rtkit_sleep_return() for a caller that knows by itself that the power was lost since
+ * the stop. After a dark wake the PM core clears pm_resume_via_firmware() for the next sleep,
+ * so when that one fails the flag says nothing about a co-processor the first sleep stopped.
+ */
+int apple_rtkit_slept_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
 /*
  * Same as apple_rtkit_sleep_return() for a coprocessor whose RX was held
  * across the sleep (via apple_rtkit_hold_rx()): arms warm restart and I2A
@@ -559,6 +571,8 @@ int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint);
  */
 void apple_rtkit_polled_begin(struct apple_rtkit *rtk);
 void apple_rtkit_polled_end(struct apple_rtkit *rtk);
+/* Between begin and end, drain pending echoes and send a message without waiting for a reply. */
+int apple_rtkit_polled_send(struct apple_rtkit *rtk, u8 ep, u64 msg);
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want);
 int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us);
 /* Then the IOP's IDLE, acknowledged: adds the time it took to *@us, which it does not zero */

@@ -39,7 +39,7 @@
 /cpus/cpu35 /cpus@0x1205 -> MISSING
 /hib-exclave-watchdog 0x2c836c000 -> MISSING
 /arm-io 0x210f00000 -> WAIVED: ADT SoC bus container; child hardware is inventoried separately.
-/arm-io/displaymanager - -> /soc/dcp@48ae00000
+/arm-io/displaymanager - -> /soc@200000000/dcp@2b2e00000
 /arm-io/i2c0 0x505010000 -> /soc/i2c@505010000
 /arm-io/i2c0/sync-hub-config /arm-io/i2c0@0x20 -> MISSING
 /arm-io/i2c1 0x505014000 -> /soc@200000000/i2c@505014000
@@ -72,8 +72,8 @@
 /arm-io/dart-apcie2/mapper-apcie2-piodma - -> /soc@200000000/iommu@412000000
 /arm-io/apcie2-piodma 0x412030000 -> /soc/dma-controller@412030000
 /arm-io/lan0-sync - -> MISSING
-/arm-io/acio-phy-cpu0 0x2a3148000 -> /soc/phy-coproc@2a3148000
-/arm-io/acio-phy-cpu0/iop-aciophy0-nub - -> /soc/phy-coproc@2a3148000
+/arm-io/acio-phy-cpu0 0x2a3148000 -> /soc@200000000/mailbox@2a3148000
+/arm-io/acio-phy-cpu0/iop-aciophy0-nub - -> /soc@200000000/mailbox@2a3148000
 /arm-io/acio-phy-cpu1 0x2ab148000 -> /soc@200000000/mailbox@2ab148000
 /arm-io/acio-phy-cpu1/iop-aciophy1-nub - -> /soc@200000000/mailbox@2ab148000
 /arm-io/acio-phy-cpu2 0x383148000 -> /soc@200000000/mailbox@383148000
@@ -182,7 +182,7 @@
 /arm-io/acio-cpu2/iop-acio2-nub - -> WAIVED: Firmware endpoint container; hosting coprocessor is inventoried separately.
 /arm-io/bluetooth - -> MISSING
 /arm-io/centauri - -> MISSING
-/arm-io/display-crossbar0 - -> /soc/dcp@48ae00000
+/arm-io/display-crossbar0 - -> /soc@200000000/dcp@2b2e00000
 /arm-io/atc0-dpxbar 0x2a324c000 -> /soc/mux@2a324c000
 /arm-io/atc0-dpphy - -> MISSING
 /arm-io/atc0-dpin0 0x2a1e50000 -> /soc/dpin@2a1e50000
@@ -1219,7 +1219,7 @@
 /arm-io/uart0/debug-console - -> /soc/serial@505200000
 /arm-io/dockchannel-uart 0x288e28000 -> MISSING
 /arm-io/qspi 0x505118000 -> /soc@200000000/spi@505118000
-/arm-io/qspi/spinor /arm-io/qspi@0x0 -> MISSING
+/arm-io/qspi/spinor /arm-io/qspi@0x0 -> /soc@200000000/spi@505118000/flash@0
 /arm-io/qspi/spinor/firmware - -> WAIVED: Firmware flash partition; parent flash hardware is inventoried separately.
 /arm-io/qspi/spinor/anvram - -> WAIVED: Firmware NVRAM partition; parent flash hardware is inventoried separately.
 /arm-io/qspi/spinor/syscfg - -> WAIVED: Firmware configuration partition; parent flash hardware is inventoried separately.
@@ -1280,15 +1280,15 @@
 /arm-io/dptx1-aux 0x29c264000 -> /soc/aux@29c264000
 /arm-io/dptx1-aux/dptx1-aux-core 0x29c264000 -> /soc/aux@29c264000
 /arm-io/dptx1-aux/dptx1-aux-ufp - -> MISSING
-/arm-io/disp0 0x488000000 -> /soc/dcp@48ae00000
+/arm-io/disp0 0x488000000 -> WAIVED: Internal display engine; it drives nothing on this Mac, so the board removes its node.
 /arm-io/dart-disp0 0x48a300000 -> /soc/iommu@48a300000
 /arm-io/dart-disp0/mapper-disp0 - -> /soc/iommu@48a300000
 /arm-io/dart-disp0/mapper-disp0-piodma - -> /soc/iommu@48a300000
 /arm-io/dart-disp0/mapper-disp0-scl - -> /soc/iommu@48a300000
 /arm-io/dart-disp0/mapper-disp0-sca - -> /soc/iommu@48a300000
 /arm-io/dcp0-expert 0x48a3ac058 -> /soc/dcp-expert@48a3ac058
-/arm-io/dcp 0x48ae00000 -> /soc/dcp@48ae00000
-/arm-io/dcp/iop-dcp-nub - -> /soc/dcp@48ae00000
+/arm-io/dcp 0x48ae00000 -> WAIVED: Internal display engine; it drives nothing on this Mac, so the board removes its node.
+/arm-io/dcp/iop-dcp-nub - -> WAIVED: Internal display engine; it drives nothing on this Mac, so the board removes its node.
 /arm-io/dart-dcp 0x48a340000 -> /soc/iommu@48a340000
 /arm-io/dart-dcp/mapper-dcp - -> /soc/iommu@48a340000
 /arm-io/dart-dcp/mapper-dcp-exclave - -> /soc/iommu@48a340000
@@ -1445,10 +1445,10 @@
 /arm-io/sgx/:sotra_h17s_0 - -> MISSING
 /arm-io/sgx/:sotra_h17cr1_0 - -> MISSING
 /arm-io/sgx/:sotra_h17cr2_0 - -> MISSING
-/arm-io/gfx-asc 0x2302600000 -> MISSING
+/arm-io/gfx-asc 0x2302600000 -> /soc/mailbox@2302600000
 /arm-io/gfx-asc/iop-gfx-nub - -> WAIVED: Firmware endpoint container; hosting coprocessor is inventoried separately.
-/arm-io/gfx1-asc 0x2302e00000 -> /soc/gpu-coproc@2302e00000
-/arm-io/gfx1-asc/iop-gfx1-nub - -> /soc/gpu-coproc@2302e00000
+/arm-io/gfx1-asc 0x2302e00000 -> /soc/mailbox@2302e00000
+/arm-io/gfx1-asc/iop-gfx1-nub - -> /soc/mailbox@2302e00000
 /arm-io/mapper-gfx-asc - -> WAIVED: GPU firmware IOMMU stream; represented by the GPU IOMMU relationship.
 /arm-io/sapt - -> WAIVED: Firmware audio performance policy, not an independent hardware block.
 /arm-io/sapt/:sotra_h17d_92 - -> MISSING
