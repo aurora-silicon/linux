@@ -139,12 +139,27 @@ enum { pci_channel_io_normal = 1, pci_channel_io_frozen, pci_channel_io_perm_fai
 #define SDHCI_QUIRK_NO_LED 1
 #define SDHCI_CTRL_LED 1
 typedef uint8_t u8;
+#define MMC_POWER_OFF 0
+struct mmc_host {
+  struct sdhci_host *host;
+  struct { int power_mode; } ios;
+  bool card;
+};
 struct sdhci_host {
+  bool irq_requested;
+  struct {
+    int (*get_cd)(struct mmc_host *);
+  } mmc_host_ops;
+  struct { int (*get_cd)(struct mmc_host *); } reader;
   int lock, flags, quirks;
   struct mmc_host *mmc;
   bool sdhci_core_to_disable_vqmmc, use_external_dma;
   void *align_buffer, *adma_table;
 };
+static bool t6050;
+#define mmc_priv(m) ((m)->host)
+#define gl9755_priv(h) (&(h)->reader)
+#define of_machine_is_compatible(s) t6050
 struct sdhci_pci_slot {
   struct sdhci_host *host;
   struct sdhci_pci_chip *chip;
@@ -286,6 +301,35 @@ static void remove_reader(struct sdhci_pci_slot *slot, int dead) {
   sdhci_remove_host(slot->host, dead);
 }
 
+static int native_cd(struct mmc_host *mmc) {
+  accesses++;
+  return !!status;
+}
+
+static void test_reader_detect(void) {
+  /* Completion can run even when resume never installed a handler. */
+  for (int i = 0; i < 32; i++) {
+    struct sdhci_host h = {0};
+    struct mmc_host mmc = {.host = &h, .card = i & 1, .ios.power_mode = !!(i & 2)};
+    t6050 = i & 4;
+    h.irq_requested = i & 8;
+    h.mmc = &mmc;
+    h.mmc_host_ops.get_cd = native_cd;
+    gl9755_init_card_detect(&h);
+    bool defer = t6050 && !h.irq_requested && !mmc.card && !mmc.ios.power_mode;
+    status = i & 16 ? U32_MAX : 0;
+    accesses = 0;
+    assert(h.mmc_host_ops.get_cd(&mmc) == (!defer && status));
+    assert(accesses == !defer);
+
+    /* The next successful resume can find an insertion without a new edge. */
+    h.irq_requested = true;
+    status = 1;
+    assert(h.mmc_host_ops.get_cd(&mmc) == 1 && accesses == 2 - defer);
+  }
+  puts("PASS 32 GL9755 card detection cases");
+}
+
 static void test_reader(void) {
   struct sdhci_pci_fixes fixes = {runtime_op, runtime_op, remove_reader};
   struct pci_dev pdev = {0};
@@ -378,6 +422,7 @@ static void test_empty_scan(void) {
 }
 
 int main(void) {
+  test_reader_detect();
   test_reader();
   ports[1].pcie = &host;
   test_replacement();
@@ -606,6 +651,8 @@ def main():
     host += function(source, "static int apple_pcie_t6050_pm_notify(")
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
     mmc = args.source / "drivers/mmc/host"
+    core += function(mmc / "sdhci-pci-gli.c", "static int gl9755_get_cd(")
+    core += function(mmc / "sdhci-pci-gli.c", "static void gl9755_init_card_detect(")
     core += function(mmc / "sdhci.c", "static void __sdhci_led_deactivate(")
     core += function(mmc / "sdhci.c", "void sdhci_remove_host(")
     core += function(mmc / "sdhci-pci-core.c", "static int sdhci_pci_runtime_suspend(")

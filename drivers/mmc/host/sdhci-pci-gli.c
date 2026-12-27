@@ -809,6 +809,7 @@ static void gl9755_set_ssc_pll_50mhz(struct pci_dev *pdev)
 #define GL9755_SDR104_SSC_MAX_ERRS	2
 
 struct gl9755_host {
+	int		(*get_cd)(struct mmc_host *mmc);
 	unsigned int	sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
 	bool		sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
 };
@@ -1727,6 +1728,32 @@ static int gli_probe_slot_gl9750(struct sdhci_pci_slot *slot)
 	return 0;
 }
 
+static int gl9755_get_cd(struct mmc_host *mmc)
+{
+	struct sdhci_host *host = mmc_priv(mmc);
+
+	/*
+	 * MMC queues a scan at PM completion even if resume failed before
+	 * reinstalling the IRQ. An inaccessible BAR can then look like a
+	 * card insertion. Leave an idle slot off until the host can handle
+	 * commands again. A successful resume schedules a fresh scan.
+	 */
+	if (!READ_ONCE(host->irq_requested) && !mmc->card &&
+	    mmc->ios.power_mode == MMC_POWER_OFF)
+		return 0;
+
+	return gl9755_priv(host)->get_cd(mmc);
+}
+
+static void gl9755_init_card_detect(struct sdhci_host *host)
+{
+	if (!of_machine_is_compatible("apple,t6050"))
+		return;
+
+	gl9755_priv(host)->get_cd = host->mmc_host_ops.get_cd;
+	host->mmc_host_ops.get_cd = gl9755_get_cd;
+}
+
 static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 {
 	struct sdhci_host *host = slot->host;
@@ -1734,6 +1761,7 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 	gl9755_hw_setting(slot, true);
 	gli_pcie_enable_msi(slot);
 	slot->host->mmc->caps2 |= MMC_CAP2_NO_SDIO;
+	gl9755_init_card_detect(host);
 	host->mmc_host_ops.execute_tuning = gl9755_execute_tuning;
 	sdhci_enable_v4_mode(host);
 	gl9755_vendor_init(host);
