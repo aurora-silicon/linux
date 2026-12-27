@@ -11151,7 +11151,9 @@ impl Queue {
         if let Some(page) = scs_page.as_ref() {
             *manager_freed = pipe.scs_bound.bind(page, &fence);
         }
-        if !self.fw.is_healthy() { st.stamp_slot.abort_all(EIO); }
+        if !self.fw.is_healthy() {
+            self.fw.with_event_lock(|| st.stamp_slot.abort_all(EIO));
+        }
         drop(rp_guard);
         if let Some(guard) = classic_guard {
             guard.finish_render(fence.clone(), acq.init_buffer);
@@ -13966,9 +13968,13 @@ impl Queue {
                         )?
                     };
                     if !self.fw.is_healthy() && (is_compute || !self.spec.is_classic()) {
-                        if is_compute {
-                            comp_slot.abort_all(EIO);
-                        } else { rend_slot.abort_all(EIO); }
+                        self.fw.with_event_lock(|| {
+                            if is_compute {
+                                comp_slot.abort_all(EIO);
+                            } else {
+                                rend_slot.abort_all(EIO);
+                            }
+                        });
                     }
                     break 'retry fence;
                 };
@@ -14562,7 +14568,7 @@ impl Queue {
             }
             g.replay_members = members;
             drop(g);
-            slot.release_kept(through, ring_drained);
+            self.fw.with_event_lock(|| slot.release_kept(through, ring_drained));
             return Some(Next::Later);
         }
         let timers = if engine == RETAINED_SIBLING {
@@ -14604,7 +14610,7 @@ impl Queue {
                                 "timed out waiting for ring drain", cursors, ring_count,
                             );
                         }
-                        slot.fail_kept_compute(ECANCELED);
+                        self.fw.with_event_lock(|| slot.fail_kept_compute(ECANCELED));
                         self.fw.maybe_clear_pmp_gpu_busy();
                         return Some(Next::Later);
                     }
@@ -14615,7 +14621,7 @@ impl Queue {
                             self.qid(), self.vm.asid(), what,
                             "timed out waiting for ring drain", cursors, ring_count,
                         );
-                        slot.fail_kept_recovery_cancelled(ECANCELED);
+                        self.fw.with_event_lock(|| slot.fail_kept_recovery_cancelled(ECANCELED));
                         self.fw.maybe_clear_pmp_gpu_busy();
                         return Some(Next::Later);
                     }
@@ -14626,7 +14632,7 @@ impl Queue {
                 *drain_since = 0;
                 g.replay_members = members;
                 drop(g);
-                slot.release_kept(u64::MAX, ring_drained);
+                self.fw.with_event_lock(|| slot.release_kept(u64::MAX, ring_drained));
                 return None;
             }
             ReplayDecision::Replay | ReplayDecision::Fail => {
@@ -14667,7 +14673,7 @@ impl Queue {
                     self.qid(), self.vm.asid(), what, "settled to fail", cursors, ring_count,
                 );
             }
-            slot.abort_all(ENODATA);
+            self.fw.with_event_lock(|| slot.abort_all(ENODATA));
             self.fw.maybe_clear_pmp_gpu_busy();
             let how = if exhausted { "were published again too often and fail" } else {
                 "cannot all run again in order and fail"
@@ -14678,7 +14684,7 @@ impl Queue {
             return None;
         }
         g.replay_members = members;
-        slot.take_set(&mut parked);
+        self.fw.with_event_lock(|| slot.take_set(&mut parked));
         for p in parked {
             let Some(r) = g.retained(engine, p.stamp) else {
                 p.fence.set_error(ENODATA);
@@ -14757,7 +14763,7 @@ impl Queue {
     fn close_backlog(&self) {
         for slot in [&self.stamp_slot, &self.render_stamp_slot] {
             slot.set_replay_worker(core::ptr::null_mut());
-            slot.release_kept(u64::MAX, false);
+            self.fw.with_event_lock(|| slot.release_kept(u64::MAX, false));
         }
         let (worker, sibling) = {
             let mut g = self.inner.lock();
@@ -14767,7 +14773,7 @@ impl Queue {
         };
         if let Some(slot) = sibling {
             slot.set_replay_worker(core::ptr::null_mut());
-            slot.release_kept(u64::MAX, false);
+            self.fw.with_event_lock(|| slot.release_kept(u64::MAX, false));
         }
         drop(worker);
         // Replay slots are released and the worker is joined. An empty

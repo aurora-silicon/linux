@@ -2301,9 +2301,15 @@ impl Tier3Runtime {
     }
 
     /// Retire any completed compute or render stamps whose DM `retired_cursor` and `fw_stamp`
-    /// have both advanced. Must run before `reap_retired_locked` so `StampSlot` reads hardware
-    /// timestamp buffers before any command/pass slot is reused.
-    pub(crate) fn retire_slots_if_ready(&self) -> bool {
+    /// have both advanced, serialized with hard-IRQ batched signaling via `fw_event_lock`.
+    /// Must run before `reap_retired_locked` so `StampSlot` reads hardware timestamp buffers
+    /// before any command/pass slot is reused.
+    pub(crate) fn retire_slots_if_ready(&self, fw_event_lock: &SpinLockIrq<()>) -> bool {
+        let _ev = fw_event_lock.lock();
+        self.retire_slots_if_ready_locked()
+    }
+
+    fn retire_slots_if_ready_locked(&self) -> bool {
         let gpu_ts = shim::timer_counter();
         let mut any = false;
         if self.comp_slots.iter().any(|s| s.in_flight() != 0) {
@@ -2567,15 +2573,18 @@ impl Tier3Runtime {
         self.render_slot.take_retired_timestamps(into);
     }
 
-    fn abort_in_flight(&self, err: Error) {
-        self.retire_slots_if_ready();
-        // Invalidate pre-recovery FwSource generations before aborting slots so
-        // concurrent submitters cannot adopt a soon-to-be-aborted stamp.
-        self.recovery_gen.fetch_add(1, Ordering::AcqRel);
-        for slot in self.comp_slots.iter() {
-            slot.abort_all(err);
+    fn abort_in_flight(&self, err: Error, fw_event_lock: &SpinLockIrq<()>) {
+        {
+            let _ev = fw_event_lock.lock();
+            self.retire_slots_if_ready_locked();
+            // Invalidate pre-recovery FwSource generations before aborting slots so
+            // concurrent submitters cannot adopt a soon-to-be-aborted stamp.
+            self.recovery_gen.fetch_add(1, Ordering::AcqRel);
+            for slot in self.comp_slots.iter() {
+                slot.abort_all(err);
+            }
+            self.render_slot.abort_all(err);
         }
-        self.render_slot.abort_all(err);
         {
             let mut s = self.submit.lock();
             let mut busy = s.comp_pool.state.busy_mask();
@@ -4768,6 +4777,7 @@ impl Tier3Runtime {
     /// `active_slots`, PMP busy state, and `progress_notify()`.
     pub(crate) fn service_events(
         &self,
+        fw_event_lock: &SpinLockIrq<()>,
         mut retire: impl FnMut([u64; COMP_QUEUES], u64) -> u32,
     ) -> bool {
         let _ev_guard = self.event_lock.lock();
@@ -5004,7 +5014,7 @@ impl Tier3Runtime {
          * matching drm/asahi's consume_event() + drain() ordering. */
         self.drain_telemetry_rings();
         if need_recovery || self.recovery_phase_open() {
-            self.answer_recovery_if_open(need_recovery);
+            self.answer_recovery_if_open(need_recovery, fw_event_lock);
         }
 
         // Sampling a cursor can consume the last flight. Always deliver the stamps
@@ -5091,7 +5101,7 @@ impl Tier3Runtime {
             && self.fs.pos_cpu.iter().all(|&p| drained(p))
     }
 
-    fn answer_recovery_if_open(&self, wait_for_phase1: bool) {
+    fn answer_recovery_if_open(&self, wait_for_phase1: bool, fw_event_lock: &SpinLockIrq<()>) {
         let mut rounds = 0u32;
         let mut answered_any = false;
         loop {
@@ -5125,11 +5135,11 @@ impl Tier3Runtime {
                     );
                 }
                 self.healthy.store(false, Ordering::Release);
-                self.abort_in_flight(EIO);
+                self.abort_in_flight(EIO, fw_event_lock);
                 return;
             }
             let generation = self.read_recovery_gen();
-            self.retire_slots_if_ready();
+            self.retire_slots_if_ready(fw_event_lock);
             for i in 0..v27_2_abi::RECOVERY_SNAPSHOT_ENTRIES {
                 let off = self.layout.recovery_snapshot + 8 * i;
                 let flags = rd32_vol(self.control.cpu, off);
@@ -5175,7 +5185,7 @@ impl Tier3Runtime {
                         );
                     }
                     self.healthy.store(false, Ordering::Release);
-                    self.abort_in_flight(EIO);
+                    self.abort_in_flight(EIO, fw_event_lock);
                     return;
                 }
                 fsleep(Delta::from_millis(1));
@@ -5213,7 +5223,7 @@ impl Tier3Runtime {
             }
         }
         if answered_any {
-            self.abort_in_flight(EIO);
+            self.abort_in_flight(EIO, fw_event_lock);
         }
     }
 
@@ -5259,13 +5269,17 @@ impl Tier3Runtime {
     }
 
     /// Called after the submission gate closes and the event worker is disabled.
-    pub(crate) fn sleep_prepare(&self, crashed: &AtomicI32) -> Result {
+    pub(crate) fn sleep_prepare(
+        &self,
+        crashed: &AtomicI32,
+        fw_event_lock: &SpinLockIrq<()>,
+    ) -> Result {
         // Only transition an idle policy that firmware acknowledged.
         if !self.has_pwr_controller || !self.idle_off_allowed.load(Ordering::Acquire) {
             return Err(EBUSY);
         }
         self.wait_cond(2000, crashed, || {
-            self.retire_slots_if_ready();
+            self.retire_slots_if_ready(fw_event_lock);
             self.comp_slots.iter().all(|s| s.in_flight() == 0)
                 && self.render_slot.in_flight() == 0
                 && self.all_dm_queues_drained()
@@ -5316,9 +5330,9 @@ impl Tier3Runtime {
         Ok(())
     }
 
-    pub(crate) fn shutdown(&self, crashed: &AtomicI32) {
+    pub(crate) fn shutdown(&self, crashed: &AtomicI32, fw_event_lock: &SpinLockIrq<()>) {
         self.healthy.store(false, Ordering::Release);
-        self.abort_in_flight(ENODEV);
+        self.abort_in_flight(ENODEV, fw_event_lock);
         let _ = self
             .submit
             .lock()

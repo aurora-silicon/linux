@@ -22786,4 +22786,150 @@ mod tests {
             }
         }
     }
+
+    #[test] fn test_signal_batch_overflow_and_drop() {
+        use kernel::dma_fence::RawDmaFence;
+        let cap = fence::SIGNAL_BATCH_CAP;
+        let total = cap + 10;
+        let slot = stamp_slot!(50);
+        let mut fences = ok!(KVec::with_capacity(total, GFP_KERNEL));
+        let mut last_stamp = 0u64;
+        for _ in 0..total {
+            let (f, s) = ok!(slot.push(true));
+            ok!(fences.push(f, GFP_KERNEL));
+            last_stamp = s;
+        }
+        // Retire through a shared SignalBatch and verify overflow flushes the first `cap`
+        // fences in FIFO order while keeping the trailing 10 queued until Drop.
+        {
+            let mut batch = fence::SignalBatch::new();
+            let (retired, left) =
+                slot.retire_hardirq_into(last_stamp, 10, &mut batch, |_, _, _| {});
+            eqs!(retired => total as u32, left => 0, slot.in_flight() => 0, batch.len() => 10);
+            for (i, f) in fences.iter().enumerate() {
+                eqs!(shim::fence_is_signaled(f.raw()) => i < cap);
+            }
+        }
+        for f in fences.iter() {
+            checks!(shim::fence_is_signaled(f.raw()));
+        }
+    }
+
+    #[test] fn test_retire_hardirq_into_multi_slot_and_qos_batch() {
+        use kernel::dma_fence::RawDmaFence;
+        use qos::{QosOwner, SksmQos};
+        let (qos, mut table) = (
+            ok!(kernel::sync::Arc::pin_init(SksmQos::new(), GFP_KERNEL)),
+            kbuf!(0x1000),
+        );
+        qos.set_table(table.as_mut_ptr());
+        let (s_comp, s_rend, s_idle) = (stamp_slot!(51), stamp_slot!(52), stamp_slot!(53));
+        let comp_o = [QosOwner { qid: 51, qos: 51, dm: 2 }];
+        let rend_o = [
+            QosOwner { qid: 52, qos: 52, dm: 1 },
+            QosOwner { qid: 53, qos: 52, dm: 0 },
+        ];
+
+        // Multi-QID burst: 2 entries on s_comp (retire 1, keep 1 in flight), 2 on s_rend
+        // (retire all), and 1 on s_idle (stale stamp -> 0 retired).
+        let (fc1, sc1) = ok!(s_comp.push(true));
+        checks!(qos.publish(&comp_o, 0x1000, 3, 0x2000), s_comp.set_qos(sc1, &qos, &comp_o));
+        let (fc2, sc2) = ok!(s_comp.push(true));
+        checks!(qos.publish(&comp_o, 0x1000, 3, 0x2000), s_comp.set_qos(sc2, &qos, &comp_o));
+        let (fr1, sr1) = ok!(s_rend.push(false));
+        checks!(qos.publish(&rend_o, 0x2000, 3, 0x2000), s_rend.set_qos(sr1, &qos, &rend_o));
+        let (fr2, sr2) = ok!(s_rend.push(false));
+        checks!(qos.publish(&rend_o, 0x2000, 3, 0x2000), s_rend.set_qos(sr2, &qos, &rend_o));
+        let (fi1, _si1) = ok!(s_idle.push(true));
+
+        let mut batch = fence::SignalBatch::new();
+        let (rc, lc) = s_comp.retire_hardirq_into(sc1, 100, &mut batch, |_, _, _| {});
+        let (rr, lr) = s_rend.retire_hardirq_into(sr2, 100, &mut batch, |_, _, _| {});
+        let (ri, li) = s_idle.retire_hardirq_into(0, 100, &mut batch, |_, _, _| {});
+        eqs!(rc => 1, lc => 1, rr => 2, lr => 0, ri => 0, li => 1, batch.len() => 3);
+        // QoS rows are updated before fence signaling; render rows cleared, compute still active.
+        eqs!(qos_row(&table, 51) => [51, 3], qos_row(&table, 52) => [0xff, 0],
+            qos_row(&table, 53) => [0xff, 0]);
+        checks!(!shim::fence_is_signaled(fc1.raw()), !shim::fence_is_signaled(fc2.raw()),
+            !shim::fence_is_signaled(fr1.raw()), !shim::fence_is_signaled(fr2.raw()),
+            !shim::fence_is_signaled(fi1.raw()));
+        batch.flush();
+        eqs!(batch.len() => 0);
+        checks!(shim::fence_is_signaled(fc1.raw()), !shim::fence_is_signaled(fc2.raw()),
+            shim::fence_is_signaled(fr1.raw()), shim::fence_is_signaled(fr2.raw()),
+            !shim::fence_is_signaled(fi1.raw()));
+
+        // Interleaved submit + retire on s_comp verifies ordering and final QoS clear.
+        let (fc3, sc3) = ok!(s_comp.push(true));
+        checks!(qos.publish(&comp_o, 0x1000, 3, 0x2000), s_comp.set_qos(sc3, &qos, &comp_o));
+        let (rc2, lc2) = s_comp.retire_hardirq_into(sc3, 200, &mut batch, |_, _, _| {});
+        eqs!(rc2 => 2, lc2 => 0, qos_row(&table, 51) => [0xff, 0]);
+        batch.flush();
+        checks!(shim::fence_is_signaled(fc2.raw()), shim::fence_is_signaled(fc3.raw()));
+
+        // Held-QoS overflow continuation: > QOS_BATCH / 2 (= 12) 2-owner render entries timed out
+        // and then retired together, requiring multiple take_held_qos loop iterations.
+        let mut last_held = 0u64;
+        for _ in 0..12 {
+            let (_f, s) = ok!(s_rend.push(false));
+            checks!(qos.publish(&rend_o, 0x2000, 3, 0x2000), s_rend.set_qos(s, &qos, &rend_o));
+            last_held = s;
+        }
+        s_rend.time_out_all(ETIMEDOUT);
+        eqs!(s_rend.in_flight() => 0, qos_row(&table, 52) => [52, 3],
+            qos_row(&table, 53) => [52, 3]);
+        let (rh, lh) = s_rend.retire_hardirq_into(last_held, 300, &mut batch, |_, _, _| {});
+        eqs!(rh => 0, lh => 0, qos_row(&table, 52) => [0xff, 0], qos_row(&table, 53) => [0xff, 0]);
+        s_idle.abort_all(ECANCELED);
+    }
+
+    #[test] fn test_event_qid_chunk_and_pending_retire_lockless() {
+        use kernel::dma_fence::RawDmaFence;
+        let mut out = [0u32; fw::RETIRE_SNAP_CAP];
+
+        // Empty mask yields 0.
+        let mut empty = [0u32; 4];
+        eqs!(fw::take_event_qid_chunk(&mut empty, &mut out) => 0);
+
+        // 25 set bits spanning all 4 words (> RETIRE_SNAP_CAP = 16): consumes 16 then 9 in order.
+        let mut rem = [0x0000_00ff, 0x0000_00ff, 0x0000_00ff, 0x8000_0000];
+        let n1 = fw::take_event_qid_chunk(&mut rem, &mut out);
+        eqs!(n1 => 16, out[0] => 0, out[7] => 7, out[8] => 32, out[15] => 39);
+        let n2 = fw::take_event_qid_chunk(&mut rem, &mut out);
+        eqs!(n2 => 9, out[0] => 64, out[7] => 71, out[8] => 127, rem => [0; 4]);
+
+        // All 128 bits set: 8 full chunks of 16, ascending 0..128 with zero gaps/duplicates.
+        let mut all = [u32::MAX; 4];
+        let mut expected = 0u32;
+        for _ in 0..8 {
+            let n = fw::take_event_qid_chunk(&mut all, &mut out);
+            eqs!(n => 16);
+            for &qid in &out[..n] {
+                eqs!(qid => expected);
+                expected += 1;
+            }
+        }
+        eqs!(expected => 128, all => [0; 4]);
+
+        // Lockless pending-retire predicate: false when unchanged, true on stamp advance,
+        // mark_entry_failed, or note_recovery_cancelled, and clears once retired.
+        let slot = stamp_slot!(54);
+        let (f1, s1) = ok!(slot.push(true));
+        let (f2, s2) = ok!(slot.push(true));
+        checks!(!slot.has_pending_retire_lockless(0), slot.has_pending_retire_lockless(s1));
+        checks!(slot.mark_entry_failed(s1, EIO));
+        checks!(slot.has_pending_retire_lockless(0));
+        let mut batch = fence::SignalBatch::new();
+        let (r1, l1) = slot.retire_hardirq_into(0, 10, &mut batch, |_, _, _| {});
+        batch.flush();
+        eqs!(r1 => 1, l1 => 1);
+        checks!(shim::fence_is_signaled(f1.raw()), !shim::fence_is_signaled(f2.raw()),
+            !slot.has_pending_retire_lockless(s1));
+        checks!(slot.note_recovery_cancelled(s2 as u32));
+        checks!(slot.has_pending_retire_lockless(s1));
+        let (r2, l2) = slot.retire_hardirq_into(s1, 20, &mut batch, |_, _, _| {});
+        batch.flush();
+        eqs!(r2 => 1, l2 => 0);
+        checks!(shim::fence_is_signaled(f2.raw()), !slot.has_pending_retire_lockless(s2));
+    }
 }
