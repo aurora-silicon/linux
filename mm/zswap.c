@@ -1013,6 +1013,7 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
 	struct folio *folio;
 	struct mempolicy *mpol;
 	struct swap_info_struct *si;
+	void *shadow;
 	int ret = 0;
 
 	/* try to allocate swap cache folio */
@@ -1032,18 +1033,18 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
 		folio = __swap_cache_alloc_folio(swpentry,
 						 GFP_NOWAIT | __GFP_NOWARN,
 						 BIT(0), NULL, mpol,
-						 NO_INTERLEAVE_INDEX, NULL);
+						 NO_INTERLEAVE_INDEX, &shadow);
 		if (folio == ERR_PTR(-ENOMEM)) {
 			swap_write_submit(io_ctx);
 			folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL,
 							 BIT(0), NULL, mpol,
 							 NO_INTERLEAVE_INDEX,
-							 NULL);
+							 &shadow);
 		}
 	} else {
 		folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0),
 						 NULL, mpol,
-						 NO_INTERLEAVE_INDEX, NULL);
+						 NO_INTERLEAVE_INDEX, &shadow);
 	}
 	put_swap_device(si);
 
@@ -1086,6 +1087,9 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
 		count_objcg_events(entry->objcg, ZSWPWB, 1);
 
 	zswap_entry_free(entry);
+
+	if (shadow)
+		workingset_restore_anon(folio, shadow);
 
 	/* folio is up to date */
 	folio_mark_uptodate(folio);

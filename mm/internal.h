@@ -66,6 +66,7 @@ void *workingset_eviction(struct folio *folio,
 			  struct mem_cgroup *target_memcg);
 void workingset_refault(struct folio *folio, void *shadow);
 void workingset_refault_in_ram(struct folio *folio, void *shadow);
+void workingset_restore_anon(struct folio *folio, void *shadow);
 void workingset_activation(struct folio *folio);
 
 #if IS_ENABLED(CONFIG_KUNIT) && defined(CONFIG_LRU_GEN)

@@ -561,6 +561,42 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
 	return refault_distance <= workingset_size;
 }
 
+/*
+ * Zswap writeback resumes an eviction, not a demand refault. Dropbehind
+ * builds a new shadow from this locked swap cache folio. Carry the recent
+ * shadow's history forward without activation or refault accounting.
+ */
+void workingset_restore_anon(struct folio *folio, void *shadow)
+{
+	bool workingset;
+
+#ifdef CONFIG_LRU_GEN
+	if (lru_gen_enabled()) {
+		struct lruvec *lruvec;
+		unsigned long token;
+		unsigned int refs;
+		bool recent;
+
+		rcu_read_lock();
+		recent = lru_gen_test_recent(shadow, &lruvec, &token, &workingset, false);
+		recent = recent && lruvec == folio_lruvec(folio);
+		rcu_read_unlock();
+		if (!recent)
+			return;
+
+		/* Zero encodes both zero and one access. Don't invent a hit. */
+		refs = token & (BIT(LRU_REFS_WIDTH) - 1);
+		if (refs)
+			folio_set_lru_refs(folio, refs + 1);
+		if (workingset)
+			folio_set_workingset(folio);
+		return;
+	}
+#endif
+	if (workingset_test_recent(shadow, false, &workingset, false) && workingset)
+		folio_set_workingset(folio);
+}
+
 static void __workingset_refault(struct folio *folio, void *shadow, bool in_ram)
 {
 	bool file = folio_is_file_lru(folio);
