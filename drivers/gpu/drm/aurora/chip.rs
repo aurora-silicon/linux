@@ -465,8 +465,8 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     power_alloc_bytes: 0xc000,
     power_skip_tail_ceiling: true,
     require_power_sampling: true,
-    max_mesh_workgroups: 0,
-    supports_render_scs: false,
+    max_mesh_workgroups: 128,
+    supports_render_scs: true,
     compute_seeds: 32768,
     render_seeds: 32768,
     compute_preempt_tail: 0x2980,
@@ -492,6 +492,8 @@ pub(crate) static CLASSIC_LAYOUT_G15D: ClassicLayout = ClassicLayout {
     compute_preempt_bytes: 0x8000,
     compute_ctx_offs: [0, 0x78400, 0xf0800, 0xf4800],
     compute_ctx_bytes: 0x10_0000,
+    max_mesh_workgroups: 0,
+    supports_render_scs: false,
     ..CLASSIC_LAYOUT_G15C
 };
 
@@ -2872,8 +2874,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         100,
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
-        /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
-        32768,
+        /* 48 KiB tiles (J516c 26B123, matching T6030/T8132). */
+        49152,
         CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
@@ -2906,7 +2908,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         100,
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
-        32768,
+        49152,
         CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
