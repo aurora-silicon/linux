@@ -1653,9 +1653,19 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
+	enum isp_temporal_filter filter = isp_setfiles[fmt->id].temporal_filter;
 	int err;
 
-	switch (isp_setfiles[fmt->id].temporal_filter) {
+	/*
+	 * The 1921_01 tuning stalls capture at strength one. An explicit
+	 * apple,temporal-filter of zero selects a working denoise sequence
+	 * on the same tuning. Keep the filter off if the property is absent.
+	 */
+	if (fmt->id == ISP_IMX558_1921_01 && isp->has_temporal_filter_strength &&
+	    !isp->temporal_filter)
+		filter = ISP_TEMPORAL_FILTER_START;
+
+	switch (filter) {
 	case ISP_TEMPORAL_FILTER_OFF:
 		/* The firmware keeps its state between streams; stop it. */
 		err = isp_cmd_apple_ch_temporal_filter_disable(isp, ch);
