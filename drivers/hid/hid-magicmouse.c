@@ -149,6 +149,10 @@ static const struct kernel_param_ops param_ops_haptic_press = {
 module_param_cb(haptic_press, &param_ops_haptic_press, &haptic_press, 0644);
 MODULE_PARM_DESC(haptic_press, "play click feedback from the host on physical press (default off: the actuator's firmware does it)");
 
+static bool haptic_silent;
+module_param(haptic_silent, bool, 0644);
+MODULE_PARM_DESC(haptic_silent, "mute host-driven clicks without changing button or Force Click reporting");
+
 static u8 haptic_press_pulses = 1;
 module_param(haptic_press_pulses, byte, 0644);
 MODULE_PARM_DESC(haptic_press_pulses, "pulses played on press (default 1)");
@@ -2231,6 +2235,20 @@ static int param_set_haptic_press(const char *val,
 }
 
 /*
+ * A zero module strength selects the normal waveform. Instead skip both
+ * downstrokes and terminate a gesture with the bare, zero-strength release
+ * header, even if silent mode was selected while the button was down.
+ */
+static int magicmouse_silent_click(struct hid_device *actuator, u16 usage,
+				   u8 softness)
+{
+	if (usage != (HID_HP_WAVEFORMRELEASE & HID_USAGE))
+		return 0;
+
+	return apple_taptic_send(actuator, usage, 0, softness);
+}
+
+/*
  * Play the waveform @pulses times, @haptic_pulse_gap_ms apart. A failure here
  * would leave host-controlled mode without any click feedback, so hand the
  * actuator back to the firmware and turn the feature off instead.
@@ -2280,8 +2298,13 @@ static void magicmouse_haptic_pulses(struct magicmouse_sc *msc, u16 usage,
 					   : haptic_pulse_gap_ms;
 
 	for (i = 0; i < pulses; i++) {
-		ret = magicmouse_taptic_play(msc, actuator, usage, strength,
-					     softness, level, use_fw);
+		bool silent = READ_ONCE(haptic_silent);
+
+		if (silent)
+			ret = magicmouse_silent_click(actuator, usage, softness);
+		else
+			ret = magicmouse_taptic_play(msc, actuator, usage, strength,
+						     softness, level, use_fw);
 		if (ret) {
 			hid_warn(msc->hdev,
 				 "click waveform failed (%d); returning click feedback to the firmware\n",
@@ -2290,6 +2313,8 @@ static void magicmouse_haptic_pulses(struct magicmouse_sc *msc, u16 usage,
 			magicmouse_haptic_release_mode_locked(msc);
 			return;
 		}
+		if (silent)
+			return;
 		hid_dbg(msc->hdev, "played %s pulse %u/%u at strength 0x%02x\n",
 			usage == (HID_HP_WAVEFORMRELEASE & HID_USAGE) ?
 				"release" : deep ? "deep" : "press",
@@ -3818,6 +3843,7 @@ struct magicmouse_lifecycle_state {
 	bool fake_waveform;
 	unsigned int waveform_reads;
 	size_t output_len;
+	u8 output_strength;
 	unsigned int stop_calls;
 
 	bool open_in_stop;
@@ -3935,6 +3961,8 @@ static int magicmouse_test_ll_raw_request(struct hid_device *hdev,
 	}
 	if (st->fake_waveform && reqtype == HID_REQ_SET_REPORT) {
 		st->output_len = len;
+		if (len >= 3)
+			st->output_strength = buf[2];
 		return len;
 	}
 	return st->raw_request_ret;
@@ -4309,6 +4337,31 @@ static void test_double_click_behind_busy_worker(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, ctx->seen[1], &msc->clicks[0].release);
 	KUNIT_EXPECT_PTR_EQ(test, ctx->seen[2], &msc->clicks[1].press);
 	KUNIT_EXPECT_PTR_EQ(test, ctx->seen[3], &msc->clicks[1].release);
+}
+
+static void test_silent_click(struct kunit *test)
+{
+	struct magicmouse_lifecycle_state *st;
+	const u16 press = HID_HP_WAVEFORMPRESS & HID_USAGE;
+	const u16 deep = APPLE_HP_WAVEFORMDEEPCLICK & HID_USAGE;
+	const u16 release = HID_HP_WAVEFORMRELEASE & HID_USAGE;
+	unsigned int before;
+
+	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
+					0, HID_TYPE_OTHER);
+	st->fake_waveform = true;
+	st->output_strength = 42;
+	before = st->raw_request_calls;
+	KUNIT_EXPECT_EQ(test, magicmouse_silent_click(st->hdev, press, 17), 0);
+	KUNIT_EXPECT_EQ(test, magicmouse_silent_click(st->hdev, deep, 17), 0);
+	KUNIT_EXPECT_EQ(test, st->raw_request_calls, before);
+	KUNIT_EXPECT_EQ(test, magicmouse_silent_click(st->hdev, release, 17), 0);
+	KUNIT_EXPECT_EQ(test, st->raw_request_calls, before + 1);
+	KUNIT_EXPECT_EQ(test, st->output_len, 4U);
+	KUNIT_EXPECT_EQ(test, st->output_strength, 0);
+	st->fake_waveform = false;
+	st->raw_request_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, magicmouse_silent_click(st->hdev, release, 17), -EIO);
 }
 
 static void test_waveform_cache_after_failed_read(struct kunit *test)
@@ -4901,6 +4954,7 @@ static void test_held_click_confirmed_palm(struct kunit *test)
 static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 #if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
 	KUNIT_CASE(test_double_click_behind_busy_worker),
+	KUNIT_CASE(test_silent_click),
 	KUNIT_CASE(test_waveform_cache_after_failed_read),
 #endif
 	KUNIT_CASE(test_remove_blocks_concurrent_open_work_rearm),
