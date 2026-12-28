@@ -72,6 +72,7 @@ FUNCTIONS = [
     "sio_rtkit_shutdown",
     "sio_free_v9_shmem",
     "sio_free_shmem",
+    "sio_has_sleep_engine_reset",
     "sio_can_runtime_suspend",
     "sio_remove",
     "sio_chan_busy",
