@@ -1332,6 +1332,7 @@ impl Firmware {
         self.sksm_quarantine_waiting.clear();
         self.pool.clear_quarantine_held();
         drop(core::mem::take(&mut *self.held_kills.lock()));
+        for slot in self.classic_producers.lock().iter_mut() { let _ = slot.take(); }
         loop {
             let next = self.quarantined_classic_comp.lock().iter_mut().find_map(Option::take);
             if next.is_none() { break; }
@@ -1344,7 +1345,6 @@ impl Firmware {
         /* Not behind `is_empty`: only the list lock orders this with a queue that closes now. */
         self.tier3_parked.reclaim(|vm| self.tier3_park_verdict(vm));
         for slot in self.classic_comp_pipes.lock().iter_mut() { let _ = slot.take(); }
-        for slot in self.classic_producers.lock().iter_mut() { let _ = slot.take(); }
         {
             let mut rp = self.classic_render_pipes.lock();
             for slot in rp.pipes.iter_mut() { let _ = slot.take(); }
