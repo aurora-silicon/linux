@@ -996,6 +996,21 @@ pub(crate) enum PoolAdmission {
     Unlink,
 }
 
+/// Pool slots reserved for paired renders (`tiler` + `fragment`); the rest belong to compute.
+///
+/// Compute (`count = 1`) and paired render (`count = 2`) share the command pool, while the
+/// firmware keeps separate retirement tracking lists per queue. Without disjoint budgets, a
+/// compute burst can leave 47 of 48 slots linked on the compute queue and strand a single free
+/// slot that a paired render cannot claim (`linux#7122`), or linked slots on one queue can
+/// exhaust the free slots the other queue needs to trigger its own retirement scan.
+///
+/// With 48 slots, 8 slots for render cover two overlapping paired renders (4 slots) plus
+/// retirement headroom, leaving 40 slots for compute. The pool must have more slots than this
+/// returns (at least 7), or nothing is left for compute.
+pub(crate) const fn render_pool_budget(pool_slots: usize) -> usize {
+    if pool_slots >= 16 { 8 } else { 6 }
+}
+
 /// Decides whether a command may take the pool's last free slots.
 ///
 /// The firmware unlinks a retired slot (tracking +0x94) only in a retirement scan, which runs
@@ -1011,10 +1026,13 @@ pub(crate) enum PoolAdmission {
 /// scan runs, and the pool is wedged for good (linux#7122: 48/48 linked, busy = unacked =
 /// inflight = 0). So the last free slots are taken only once every other slot has settled:
 /// the scan of that work then unlinks all of them.
+///
+/// While anything is unsettled, the slots left over must fit one more command of the same size.
+/// With three free slots a paired render would leave one, which no later pair can use.
 pub(crate) const fn pool_admission(free: usize, count: usize, unsettled: bool) -> PoolAdmission {
     if free < count {
         PoolAdmission::Unlink
-    } else if free > count || !unsettled {
+    } else if free >= 2 * count || !unsettled {
         PoolAdmission::Take
     } else {
         PoolAdmission::Settle
@@ -2030,6 +2048,85 @@ pub(crate) const POWER_RECORD_BYTES: usize = 0x6a0;
 pub(crate) const POWER_SEQUENCE: usize = 0x5c4;
 pub(crate) const POWER_LIMIT_LOSS: usize = 0x558;
 pub(crate) const POWER_AVERAGE_MW: usize = 0x5e4;
+
+/// How long the GPU must have had no work before its busy share is zero by itself. The power
+/// tick stops with the GPU, so the last period's words would otherwise stay for good. A
+/// display policy, not a hardware value: longer than the gaps between the frames of anything
+/// that draws at 10 Hz or more, whose share must not drop to zero in between, and short enough
+/// for a monitor that reads once a second.
+pub(crate) const USAGE_IDLE_NS: i64 = 100_000_000;
+
+/// What `agx_stats` shows of the last power tick, each `None` when its word is out of range.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Usage {
+    /// The GPU's busy share, percent.
+    pub(crate) busy: Option<u32>,
+    /// The performance state the firmware last set; 0 is off.
+    pub(crate) state: Option<u32>,
+    /// The operating point the firmware asked for, in hundredths of a state.
+    pub(crate) target: Option<u32>,
+    /// The firmware's GPU power of the last period, mW.
+    pub(crate) power_mw: u32,
+}
+
+impl Usage {
+    /// From the words of the last tick. A GPU that is off or `idle` (without work for
+    /// [`USAGE_IDLE_NS`]) is neither busy nor drawing: its words are left over.
+    pub(crate) fn new([busy_pct, state, target, power_mw]: [u32; 4], top: u32, idle: bool) -> Self {
+        let idle = idle || state == 0;
+        Self {
+            busy: if idle { Some(0) } else { (busy_pct <= 100).then_some(busy_pct) },
+            state: (state <= top).then_some(state),
+            target: (target <= top.saturating_mul(100)).then_some(target),
+            power_mw: if idle { 0 } else { power_mw },
+        }
+    }
+}
+
+/// Tells whether the power tick's words are of now, from its sequence count: a consistent copy
+/// says nothing about its age.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TickWatch {
+    /// The count when work began after a pause: that tick was before the work.
+    restart: Option<u32>,
+    /// The last count read, and when it was first read.
+    seen: Option<(u32, i64)>,
+}
+
+impl TickWatch {
+    /// Work begins after a pause, with the tick at `sequence`.
+    pub(crate) fn restart(&mut self, sequence: u32) {
+        *self = Self { restart: Some(sequence), seen: None };
+    }
+
+    /// Whether the tick at `sequence`, read at `now` (ns), ran since the work began and is not
+    /// one that a reader already saw [`USAGE_IDLE_NS`] ago.
+    pub(crate) fn fresh(&mut self, sequence: u32, now: i64) -> bool {
+        if self.restart == Some(sequence) {
+            return false;
+        }
+        self.restart = None;
+        match self.seen {
+            Some((seen, since)) if seen == sequence => now - since < USAGE_IDLE_NS,
+            _ => {
+                self.seen = Some((sequence, now));
+                true
+            }
+        }
+    }
+}
+
+/// The frequency of an operating point given in hundredths of a state: between two states the
+/// firmware alternates them by the fraction, so this is their time average. `hz` gives the
+/// frequency of a state.
+pub(crate) fn target_hz(target: u32, hz: impl Fn(u32) -> u64) -> u64 {
+    let (state, part) = (target / 100, u64::from(target % 100));
+    let low = hz(state);
+    if part == 0 {
+        return low;
+    }
+    (low * (100 - part) + hz(state + 1) * part) / 100
+}
 
 #[cfg_attr(not(test), kunit_tests(asahi_g14_fw_queues))]
 #[cfg_attr(test, allow(dead_code))]
@@ -3692,6 +3789,58 @@ mod tests {
     }
 
     #[test]
+    fn usage_is_zero_once_the_gpu_is_off_or_idle() {
+        let usage = |busy, state, idle| Usage::new([busy, state, 100, 900], 6, idle);
+        let u = usage(74, 1, false);
+        assert_eq!((u.busy, u.state, u.power_mw), (Some(74), Some(1), 900));
+        // Idle: the words are left over from the last tick.
+        let u = usage(74, 1, true);
+        assert_eq!((u.busy, u.state, u.power_mw), (Some(0), Some(1), 0));
+        // Off: as well, with work in flight or not.
+        for idle in [false, true] {
+            let u = usage(65, 0, idle);
+            assert_eq!((u.busy, u.state, u.power_mw), (Some(0), Some(0), 0));
+        }
+    }
+
+    #[test]
+    fn usage_drops_words_out_of_range() {
+        assert_eq!(Usage::new([100, 6, 600, 1], 6, false),
+                   Usage { busy: Some(100), state: Some(6), target: Some(600), power_mw: 1 });
+        assert_eq!(Usage::new([101, 7, 601, 1], 6, false),
+                   Usage { busy: None, state: None, target: None, power_mw: 1 });
+    }
+
+    #[test]
+    fn a_tick_counts_only_while_it_is_of_the_work_in_flight() {
+        let mut watch = TickWatch::default();
+        assert!(watch.fresh(8, 0));
+        // Read again soon: still the last tick. Much later: the tick has stopped.
+        assert!(watch.fresh(8, USAGE_IDLE_NS - 1));
+        assert!(!watch.fresh(8, USAGE_IDLE_NS));
+        assert!(watch.fresh(10, USAGE_IDLE_NS));
+        // Work after a pause: the tick from before it never counts, the next one does.
+        watch.restart(10);
+        for now in [USAGE_IDLE_NS, 10 * USAGE_IDLE_NS] {
+            assert!(!watch.fresh(10, now));
+        }
+        assert!(watch.fresh(12, 10 * USAGE_IDLE_NS));
+        // The count may wrap back to the value the work began at.
+        assert!(watch.fresh(10, 20 * USAGE_IDLE_NS));
+    }
+
+    #[test]
+    fn target_frequency_is_the_average_of_the_two_states() {
+        let table = [0, 388_800_000, 486_000_000, 648_000_000];
+        let hz = |state: u32| table.get(state as usize).copied().unwrap_or(0);
+        assert_eq!(target_hz(0, hz), 0);
+        assert_eq!(target_hz(50, hz), 194_400_000);
+        assert_eq!(target_hz(100, hz), 388_800_000);
+        assert_eq!(target_hz(150, hz), 437_400_000);
+        assert_eq!(target_hz(300, hz), 648_000_000);
+    }
+
+    #[test]
     fn power_record_words_are_inside_the_record() {
         for at in [POWER_SEQUENCE, POWER_LIMIT_LOSS, POWER_AVERAGE_MW] {
             assert_eq!(at % 4, 0);
@@ -3938,10 +4087,11 @@ mod tests {
         assert_eq!(pool_admission(0, 1, false), PoolAdmission::Unlink);
         assert_eq!(pool_admission(1, 2, false), PoolAdmission::Unlink);
         assert_eq!(pool_admission(2, 1, true), PoolAdmission::Take);
-        assert_eq!(pool_admission(3, 2, true), PoolAdmission::Take);
+        assert_eq!(pool_admission(4, 2, true), PoolAdmission::Take);
         // The last free slots: only once nothing else is running or waiting for its record.
         assert_eq!(pool_admission(1, 1, true), PoolAdmission::Settle);
         assert_eq!(pool_admission(2, 2, true), PoolAdmission::Settle);
+        assert_eq!(pool_admission(3, 2, true), PoolAdmission::Settle);
         assert_eq!(pool_admission(1, 1, false), PoolAdmission::Take);
         assert_eq!(pool_admission(2, 2, false), PoolAdmission::Take);
     }
@@ -3958,6 +4108,180 @@ mod tests {
         assert!(wedged_before > 0);
         for seed in 1..=64u64 {
             assert!(pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, 20_000).is_none());
+        }
+    }
+
+    /// Mixed compute (`count = 1`) and paired render (`count = 2`) sharing the 48-slot pool
+    /// with separate per-queue firmware retirement lists (linux#7122 follow-up: 47/48 linked).
+    fn mixed_pool_run(seed: u64, disjoint: bool, render_every: u64, steps: usize) -> Option<(usize, usize, usize)> {
+        const SLOTS: usize = 48;
+        let render_cap = render_pool_budget(SLOTS);
+        let compute_cap = SLOTS - render_cap;
+        let (mut linked_c, mut linked_r) = (0u64, 0u64);
+        let (mut busy_c, mut busy_r) = (0u64, 0u64);
+        let (mut fin_c, mut fin_r) = (0u64, 0u64);
+        let (mut unack_c, mut unack_r) = (0u64, 0u64);
+        let mut rec = 0u64;
+        let mut order_c = [0usize; 64];
+        let (mut hc, mut tc) = (0usize, 0usize);
+        let mut order_r = [(0usize, 0usize); 8];
+        let (mut hr, mut tr) = (0usize, 0usize);
+        let mut next_slot = 0usize;
+        let mut want_render = false;
+        let mut x = seed | 1;
+
+        let service = |want_r: bool,
+                       linked_c: &mut u64, linked_r: &mut u64,
+                       busy_c: &mut u64, busy_r: &mut u64,
+                       fin_c: &mut u64, fin_r: &mut u64,
+                       unack_c: &mut u64, unack_r: &mut u64,
+                       rec: &mut u64,
+                       order_c: &mut [usize; 64], hc: usize, tc: &mut usize,
+                       order_r: &mut [(usize, usize); 8], hr: usize, tr: &mut usize,
+                       next_slot: &mut usize| -> bool {
+            let mut d = *fin_c;
+            while d != 0 {
+                let s = d.trailing_zeros() as usize; d &= d - 1;
+                *busy_c &= !(1u64 << s);
+                if *rec & (1u64 << s) == 0 { *unack_c |= 1u64 << s; }
+            }
+            *fin_c = 0;
+            let mut d = *fin_r;
+            while d != 0 {
+                let s = d.trailing_zeros() as usize; d &= d - 1;
+                *busy_r &= !(1u64 << s);
+                if *rec & (1u64 << s) == 0 { *unack_r |= 1u64 << s; }
+            }
+            *fin_r = 0;
+            let mut u = *unack_c;
+            while u != 0 {
+                let s = u.trailing_zeros() as usize; u &= u - 1;
+                if *rec & (1u64 << s) != 0 { *unack_c &= !(1u64 << s); }
+            }
+            let mut u = *unack_r;
+            while u != 0 {
+                let s = u.trailing_zeros() as usize; u &= u - 1;
+                if *rec & (1u64 << s) != 0 { *unack_r &= !(1u64 << s); }
+            }
+            if want_r && (hc != *tc || (*tr - hr) >= 2) { return false; }
+            if !want_r && hr != *tr { return false; }
+            let taken_c = *busy_c | *unack_c | *linked_c;
+            let taken_r = *busy_r | *unack_r | *linked_r;
+            let taken = taken_c | taken_r;
+            let total_free = (0..SLOTS).filter(|s| taken & (1u64 << s) == 0).count();
+            let count = if want_r { 2 } else { 1 };
+            let adm = if disjoint {
+                if want_r {
+                    let free_r = render_cap.saturating_sub(taken_r.count_ones() as usize).min(total_free);
+                    pool_admission(free_r, 2, (*busy_r | *unack_r) != 0)
+                } else {
+                    let free_c = compute_cap.saturating_sub(taken_c.count_ones() as usize).min(total_free);
+                    pool_admission(free_c, 1, (*busy_c | *unack_c) != 0)
+                }
+            } else {
+                pool_admission(total_free, count, (*busy_c | *busy_r | *unack_c | *unack_r) != 0)
+            };
+            if adm != PoolAdmission::Take { return false; }
+            let mut picked = [0usize; 2];
+            let mut found = 0;
+            for k in 0..SLOTS {
+                let s = (*next_slot + k) % SLOTS;
+                if taken & (1u64 << s) == 0 {
+                    picked[found] = s;
+                    found += 1;
+                    if found == count { break; }
+                }
+            }
+            if want_r {
+                for s in picked {
+                    *linked_r |= 1u64 << s;
+                    *busy_r |= 1u64 << s;
+                    *rec &= !(1u64 << s);
+                }
+                order_r[*tr % 8] = (picked[0], picked[1]);
+                *tr += 1;
+                *next_slot = (picked[1] + 1) % SLOTS;
+            } else {
+                let s = picked[0];
+                *linked_c |= 1u64 << s;
+                *busy_c |= 1u64 << s;
+                *rec &= !(1u64 << s);
+                order_c[*tc % 64] = s;
+                *tc += 1;
+                *next_slot = (s + 1) % SLOTS;
+            }
+            true
+        };
+
+        for step in 0..steps {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            match x % 10 {
+                0..=3 => {
+                    if hc != tc {
+                        let s = order_c[hc % 64]; hc += 1;
+                        let settled = linked_c & !busy_c & !unack_c & !fin_c;
+                        linked_c &= !(settled & !(1u64 << s));
+                        fin_c |= 1u64 << s;
+                    }
+                    if hr != tr {
+                        let (s0, s1) = order_r[hr % 8]; hr += 1;
+                        let settled = linked_r & !busy_r & !unack_r & !fin_r;
+                        linked_r &= !(settled & !(1u64 << s0) & !(1u64 << s1));
+                        fin_r |= (1u64 << s0) | (1u64 << s1);
+                    }
+                }
+                4 | 5 => {
+                    let waiting = (((fin_c | unack_c) & linked_c) | ((fin_r | unack_r) & linked_r)) & !rec;
+                    if waiting != 0 {
+                        let mut bits = waiting;
+                        for _ in 0..((x >> 8) as usize % waiting.count_ones() as usize) { bits &= bits - 1; }
+                        rec |= 1u64 << bits.trailing_zeros();
+                    }
+                }
+                _ => {
+                    want_render = ((x >> 16) % render_every) == 0;
+                    for _ in 0..4 {
+                        if !service(want_render, &mut linked_c, &mut linked_r, &mut busy_c, &mut busy_r,
+                                    &mut fin_c, &mut fin_r, &mut unack_c, &mut unack_r, &mut rec,
+                                    &mut order_c, hc, &mut tc, &mut order_r, hr, &mut tr, &mut next_slot) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if hc == tc && hr == tr {
+                loop {
+                    let waiting = (((fin_c | unack_c) & linked_c) | ((fin_r | unack_r) & linked_r)) & !rec;
+                    if waiting == 0 { break; }
+                    rec |= 1u64 << waiting.trailing_zeros();
+                }
+                let progressed = service(want_render, &mut linked_c, &mut linked_r, &mut busy_c, &mut busy_r,
+                                         &mut fin_c, &mut fin_r, &mut unack_c, &mut unack_r, &mut rec,
+                                         &mut order_c, hc, &mut tc, &mut order_r, hr, &mut tr, &mut next_slot);
+                if !progressed && busy_c == 0 && busy_r == 0 && unack_c == 0 && unack_r == 0
+                    && fin_c == 0 && fin_r == 0 && hc == tc && hr == tr
+                {
+                    return Some((step, linked_c.count_ones() as usize, linked_r.count_ones() as usize));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn pool_admission_never_wedges_mixed_compute_and_render() {
+        let wedged_shared = (1..=64u64)
+            .filter(|seed| mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), false, 25, 20_000).is_some())
+            .count();
+        // The shared budget must reproduce the 47/48 mixed wedge.
+        assert!(wedged_shared > 0);
+        // One render in 25 commands (a compute burst beside a compositor), then every second
+        // one: tiler and fragment slots settle apart, which leaves odd free counts.
+        for render_every in [25, 2] {
+            let wedged = (1..=64u64)
+                .filter(|seed| mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, render_every, 20_000).is_some())
+                .count();
+            assert_eq!(wedged, 0);
         }
     }
 }

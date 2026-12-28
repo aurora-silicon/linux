@@ -237,6 +237,8 @@
 		clocks = <&clkref>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1250 IRQ_TYPE_LEVEL_HIGH>;
+		/* Only speaker amps here: fast mode, 24 MHz / (16 * 4). */
+		clock-frequency = <375000>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 		power-domains = <&ps_i2c3>;

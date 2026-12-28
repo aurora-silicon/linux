@@ -5,6 +5,8 @@
 
 mod alloc;
 mod binding;
+#[path = "../aurora/bind_tables.rs"]
+mod bind_tables;
 mod buffer;
 mod channel;
 mod cleanup;

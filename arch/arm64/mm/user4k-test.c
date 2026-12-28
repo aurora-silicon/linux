@@ -2310,6 +2310,76 @@ static void user4k_nonlinear_rmap_reuse_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mm_subpage_mapcount(c->slots[2]), 1);
 }
 
+static void user4k_nonlinear_referenced_single_vma_test(struct kunit *test)
+{
+	struct anon_slot_fixture *a = anon_slot_fixture_create(test);
+	struct anon_slot_fixture *b;
+	static const unsigned int phys_order[4] = { 0, 3, 1, 2 };
+	struct mm_subpage *slot;
+	struct folio *folio = NULL;
+	vma_flags_t flags;
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, a);
+	b = anon_slot_fixture_create_from(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	for (i = 0; i < 4; i++) {
+		slot = mm_subpage_alloc_at(a->pool, phys_order[i] * SZ_4K);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, slot);
+		if (!folio)
+			folio = mm_subpage_folio(slot);
+		KUNIT_EXPECT_PTR_EQ(test, mm_subpage_folio(slot), folio);
+		KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(a, i, slot), 0);
+	}
+	KUNIT_EXPECT_EQ(test, folio_mapcount(folio), 4);
+
+	/*
+	 * Multiple non-linear subpage slots mapped by the same VMA must count
+	 * as one referencing VMA so reclaim does not immediately activate
+	 * private COW-pooled folios on their first scan.
+	 */
+	folio_lock(folio);
+	ret = folio_referenced(folio, 1, NULL, &flags);
+	folio_unlock(folio);
+	KUNIT_EXPECT_EQ(test, ret, 1);
+
+	/* All four slots must still have their PTE young bits cleared. */
+	for (i = 0; i < 4; i++) {
+		spinlock_t *ptl;
+		pte_t *pte = test_mm_lookup(a->mm, TEST_VA + i * SZ_4K, &ptl);
+		bool young;
+
+		KUNIT_ASSERT_NOT_NULL(test, pte);
+		young = pte_young(ptep_get(pte));
+		pte_unmap_unlock(pte, ptl);
+		KUNIT_EXPECT_FALSE(test, young);
+	}
+
+	folio_lock(folio);
+	ret = folio_referenced(folio, 1, NULL, &flags);
+	folio_unlock(folio);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+
+	/* A second distinct VMA referencing the folio must still count >= 2. */
+	for (i = 0; i < 2; i++) {
+		unsigned long addr = TEST_VA + i * SZ_4K;
+		spinlock_t *ptl;
+		pte_t *pte = test_mm_lookup(a->mm, addr, &ptl);
+
+		KUNIT_ASSERT_NOT_NULL(test, pte);
+		set_pte_at(a->mm, addr, pte, pte_mkyoung(ptep_get(pte)));
+		pte_unmap_unlock(pte, ptl);
+	}
+	mm_subpage_get(a->slots[0]);
+	KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(b, 0, a->slots[0]), 0);
+
+	folio_lock(folio);
+	ret = folio_referenced(folio, 1, NULL, &flags);
+	folio_unlock(folio);
+	KUNIT_EXPECT_EQ(test, ret, 2);
+}
+
 static void user4k_dup_mmap_test(struct kunit *test)
 {
 	struct anon_slot_fixture *parent = anon_slot_fixture_create(test);
@@ -15549,6 +15619,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_anon_rmap_test),
 	KUNIT_CASE(user4k_anon_fork_rmap_test),
 	KUNIT_CASE(user4k_nonlinear_rmap_reuse_test),
+	KUNIT_CASE(user4k_nonlinear_referenced_single_vma_test),
 	KUNIT_CASE(user4k_dup_mmap_test),
 	KUNIT_CASE(user4k_anon_root_lifetime_test),
 	KUNIT_CASE(user4k_data_tlb_batch_test),

@@ -613,6 +613,31 @@ impl_has_work! {
     impl HasWork<Self> for SndSocAopData { self.resume_work }
 }
 
+/// Whether `resume_work` should re-gate the array under `power.lock()`: only
+/// while at least one PCM stream is still open and post-sleep re-gating is
+/// still pending. A racing `aop_pcm_close()` decrements `open_streams` under
+/// the same lock so closed microphones are never powered back on.
+fn should_resume_work_regate(open_streams: u32, regate: bool) -> bool {
+    open_streams != 0 && regate
+}
+
+/// Open streams that `sleep_stop()` must take to `'pw1 '` before AOP stops its
+/// AFK endpoints. A deferred open that never held the indicator has no active
+/// array, whereas an unconfirmed stop or retained indicator after a failed
+/// re-gate must still be taken to `'pw1 '` and marked for post-wake re-gating.
+fn sleep_stop_open_streams(
+    open_streams: u32,
+    deferred: bool,
+    stop_unconfirmed: bool,
+    indicator_held: bool,
+) -> u32 {
+    if deferred && !stop_unconfirmed && !indicator_held {
+        0
+    } else {
+        open_streams
+    }
+}
+
 impl WorkItem for SndSocAopData {
     type Pointer = Arc<Self>;
 
@@ -621,7 +646,7 @@ impl WorkItem for SndSocAopData {
     /// the array stays in `'pw1 '`, so the resumed DMA has no sample to move.
     fn run(this: Arc<Self>) {
         let _power = this.power.lock();
-        if !this.regate.load(Acquire) {
+        if !should_resume_work_regate(this.open_streams.load(Acquire), this.regate.load(Acquire)) {
             return;
         }
         let _ = this.regate_locked();
@@ -1193,14 +1218,22 @@ unsafe extern "C" fn aop_pcm_trigger(substream: *mut bindings::snd_pcm_substream
     // Read `regate` before `deferred`, pairing with `regate_locked()`'s store
     // of `deferred = true` before clearing `regate = false`.
     if data.regate.load(Acquire) || data.deferred.load(Acquire) {
-        // Its host channel never started: the stop after a refused START has
-        // nothing to stop.
-        return match cmd as u32 {
+        match cmd as u32 {
             bindings::SNDRV_PCM_TRIGGER_START
             | bindings::SNDRV_PCM_TRIGGER_RESUME
-            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE => EPERM.to_errno(),
-            _ => 0,
-        };
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE => return EPERM.to_errno(),
+            bindings::SNDRV_PCM_TRIGGER_STOP
+            | bindings::SNDRV_PCM_TRIGGER_SUSPEND
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_PUSH => {
+                // Forward stop/suspend/pause when DMA was already paused before
+                // gating so ADMAC does not stay paused with a stale dma_paused
+                // flag; otherwise the channel never started.
+                if !data.dma_paused.load(Acquire) {
+                    return 0;
+                }
+            }
+            _ => return 0,
+        }
     }
     // SAFETY: ALSA holds the stream lock and the runtime is live for this trigger.
     let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
@@ -1222,15 +1255,16 @@ unsafe extern "C" fn aop_pcm_trigger(substream: *mut bindings::snd_pcm_substream
 unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) -> i32 {
     let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
     // ALSA discards close's error and detaches the runtime. Its host DMA
-    // callbacks must be drained before a firmware RPC can fail or time out.
-    let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
+    // callbacks must be drained before a firmware RPC can fail or time out,
+    // and firmware power/indicator teardown must still run even if DMA close
+    // reports an error so open_streams and microphone power never leak.
+    let dma_ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
     data.dma_paused.store(false, Release);
-    if ret != 0 {
-        dev_err!(data.dev, "Unable to close channel");
-        return ret;
+    if dma_ret != 0 {
+        dev_err!(data.dev, "Unable to close channel: {}\n", dma_ret);
     }
-    data.open_streams.fetch_sub(1, Relaxed);
     let _power = data.power.lock();
+    data.open_streams.fetch_sub(1, Release);
     data.regate.store(false, Release);
     data.stop_unconfirmed.store(false, Release);
     if data.deferred.load(Acquire) {
@@ -1242,22 +1276,22 @@ unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) 
         if !data.indicator_held.load(Acquire) {
             if let Err(e) = data.set_audio_power(POWER_STATE_OFF, 0) {
                 dev_err!(data.dev, "Unable to enter 'idle' power state");
-                return e.to_errno();
+                return if dma_ret != 0 { dma_ret } else { e.to_errno() };
             }
-            return 0;
+            return dma_ret;
         }
     }
     // A failed power-down keeps the indicator: the array may still run.
     if let Err(e) = data.set_audio_power(POWER_STATE_IDLE, 1) {
         dev_err!(data.dev, "Unable to power mic off");
-        return e.to_errno();
+        return if dma_ret != 0 { dma_ret } else { e.to_errno() };
     }
     if let Err(e) = data.set_audio_power(POWER_STATE_OFF, 0) {
         dev_err!(data.dev, "Unable to enter 'idle' power state");
-        return e.to_errno();
+        return if dma_ret != 0 { dma_ret } else { e.to_errno() };
     }
     data.indicator_off();
-    0
+    dma_ret
 }
 
 unsafe extern "C" fn aop_pcm_free_private(pcm: *mut bindings::snd_pcm) {
@@ -1389,11 +1423,12 @@ impl SndSocAopDriver {
 }
 
 impl SndSocAopDriver {
-    /// Quiesces open PDM array and low-power microphone streams before AOP stops
-    /// its AFK endpoints during suspend-to-idle: stop the streams the ALSA way,
-    /// so userspace sees them suspended and prepares them again afterwards, take
-    /// an open array from `'pwrd'` to `'pw1 '` as a close does, and idle any
-    /// active LPAI capture and its privacy indicator.
+    /// Quiesces open PDM array and low-power microphone streams in `prepare`,
+    /// ahead of async display suspend and AOP AFK endpoint stop, for both
+    /// firmware-driven deep sleep and suspend-to-idle: stop the streams the
+    /// ALSA way, so userspace sees them suspended and prepares them again
+    /// afterwards, take an open array from `'pwrd'` to `'pw1 '` as a close
+    /// does, and idle any active LPAI capture and its privacy indicator.
     fn sleep_stop(&self) {
         let Some(data) = &self.data else { return };
         if !self.pcm.is_null() {
@@ -1404,12 +1439,14 @@ impl SndSocAopDriver {
                 dev_err!(data.dev, "unable to suspend the array PCM: {}\n", ret);
             }
             let _power = data.power.lock();
-            // A capture the display has not admitted has no firmware power state.
-            let open = if data.deferred.load(Acquire) {
-                0
-            } else {
-                data.open_streams.load(Relaxed)
-            };
+            // A capture the display has not admitted has no firmware power state
+            // unless a failed re-gate left an unconfirmed stop or held indicator.
+            let open = sleep_stop_open_streams(
+                data.open_streams.load(Acquire),
+                data.deferred.load(Acquire),
+                data.stop_unconfirmed.load(Acquire),
+                data.indicator_held.load(Acquire),
+            );
             self.slept_open.store(open, Relaxed);
             if open != 0 {
                 let idle = data.set_audio_power(POWER_STATE_IDLE, 1);
@@ -1418,9 +1455,10 @@ impl SndSocAopDriver {
                 }
                 if data.indicator_held.load(Acquire) {
                     // Release the indicator once the firmware confirmed 'pw1 '
-                    // so dcp_poweroff() during s2idle does not revoke an idled
-                    // capture under panel_off=revoke. If idle failed, keep it
-                    // until resume_work/prepare confirms the stop.
+                    // so async display suspend during system sleep (s2idle or
+                    // deep sleep) does not revoke an idled capture under
+                    // panel_off=revoke. If idle failed, keep it until
+                    // resume_work/prepare confirms the stop.
                     if idle.is_ok() {
                         data.indicator_off();
                     }
@@ -1442,8 +1480,9 @@ impl SndSocAopDriver {
         }
     }
 
-    /// After the wake: an array still open gets its `'pwrd'` state back before
-    /// userspace starts it again, as at open.
+    /// After a wake or an early-cancelled sleep (from `complete`): an array
+    /// still open gets its `'pwrd'` state back (or queues re-gating work)
+    /// before userspace starts it again, as at open.
     fn sleep_restore(&self) {
         let Some(data) = &self.data else { return };
         let _power = data.power.lock();
@@ -1547,25 +1586,30 @@ kernel::of_device_table!(
     ]
 );
 
-fn should_audio_sleep_stop(via_fw: bool, no_platform: bool, is_t8140: bool) -> bool {
-    if via_fw {
-        return is_t8140;
-    }
-    no_platform
+/// Both firmware-driven deep sleep (`pm_suspend_via_firmware`) and
+/// suspend-to-idle (`pm_suspend_no_platform`) turn the display off and stop
+/// AOP's AFK endpoints while the firmware stays alive, so open microphone
+/// streams must stop and release their privacy indicators first. Non-sleep
+/// transitions (such as hibernation snapshot freeze) leave both flags clear.
+fn should_audio_sleep_stop(via_fw: bool, no_platform: bool) -> bool {
+    via_fw || no_platform
 }
 
-/// A system sleep with a firmware behind it, or suspend-to-idle where AOP stops its endpoints.
-/// The firmware keeps running, so what it runs for the streams has to stop first.
+/// A system sleep (deep sleep or suspend-to-idle): stop open microphone
+/// captures and release their privacy indicators in `prepare`, before any
+/// device suspends. The display suspends asynchronously and takes the
+/// indicator down; a capture still holding the indicator then is revoked
+/// instead of suspended, forcing userspace to reopen the PCM after wake.
 ///
 /// # Safety
 ///
 /// Called by the PM core with a live device of this driver.
-unsafe extern "C" fn aop_audio_suspend(dev: *mut bindings::device) -> i32 {
+unsafe extern "C" fn aop_audio_prepare(dev: *mut bindings::device) -> i32 {
     // SAFETY: these helpers only read PM flags.
     let via_fw = unsafe { bindings::pm_suspend_via_firmware() };
     // SAFETY: these helpers only read PM flags.
     let no_platform = unsafe { bindings::pm_suspend_no_platform() };
-    if !via_fw && !no_platform {
+    if !should_audio_sleep_stop(via_fw, no_platform) {
         return 0;
     }
     // SAFETY: the PM core passes a live device, and keeps unbind away for this call.
@@ -1576,23 +1620,27 @@ unsafe extern "C" fn aop_audio_suspend(dev: *mut bindings::device) -> i32 {
     }
     // SAFETY: this driver stored it at probe, and it stays until unbind.
     match unsafe { &*driver } {
-        AopAudio::T8140(driver) if should_audio_sleep_stop(via_fw, no_platform, true) => {
-            driver.sleep_stop();
-        }
-        AopAudio::Pdm { driver } if should_audio_sleep_stop(via_fw, no_platform, false) => {
-            driver.sleep_stop();
-        }
-        AopAudio::T8140(_) | AopAudio::Pdm { .. } => {}
+        AopAudio::T8140(driver) => driver.sleep_stop_mics(),
+        AopAudio::Pdm { driver } => driver.sleep_stop(),
     }
     0
 }
 
-/// The wake after a sleep that quiesced an open PDM array: restore `'pwrd'`.
+/// Device suspend for T8140 speaker and jack back-ends linked into `macaudio`:
+/// kept in `suspend` rather than `prepare` so an aborted prepare never stops
+/// playback streams that `macaudio` did not suspend.
 ///
 /// # Safety
 ///
 /// Called by the PM core with a live device of this driver.
-unsafe extern "C" fn aop_audio_resume(dev: *mut bindings::device) -> i32 {
+unsafe extern "C" fn aop_audio_suspend(dev: *mut bindings::device) -> i32 {
+    // SAFETY: these helpers only read PM flags.
+    let via_fw = unsafe { bindings::pm_suspend_via_firmware() };
+    // SAFETY: these helpers only read PM flags.
+    let no_platform = unsafe { bindings::pm_suspend_no_platform() };
+    if !should_audio_sleep_stop(via_fw, no_platform) {
+        return 0;
+    }
     // SAFETY: the PM core passes a live device, and keeps unbind away for this call.
     let dev = unsafe { device::Device::<device::Normal>::from_raw(dev) };
     let driver = dev.get_drvdata::<AopAudio>();
@@ -1600,15 +1648,36 @@ unsafe extern "C" fn aop_audio_resume(dev: *mut bindings::device) -> i32 {
         return 0;
     }
     // SAFETY: this driver stored it at probe, and it stays until unbind.
-    if let AopAudio::Pdm { driver } = unsafe { &*driver } {
-        driver.sleep_restore();
+    if let AopAudio::T8140(driver) = unsafe { &*driver } {
+        driver.sleep_stop_streams();
     }
     0
 }
 
+/// Pairs with `aop_audio_prepare()`: restore `'pwrd'` (or enqueue re-gating
+/// work) for an open PDM array after a wake or an early-cancelled sleep where
+/// `resume` never runs.
+///
+/// # Safety
+///
+/// Called by the PM core with a live device of this driver.
+unsafe extern "C" fn aop_audio_complete(dev: *mut bindings::device) {
+    // SAFETY: the PM core passes a live device, and keeps unbind away for this call.
+    let dev = unsafe { device::Device::<device::Normal>::from_raw(dev) };
+    let driver = dev.get_drvdata::<AopAudio>();
+    if driver.is_null() {
+        return;
+    }
+    // SAFETY: this driver stored it at probe, and it stays until unbind.
+    if let AopAudio::Pdm { driver } = unsafe { &*driver } {
+        driver.sleep_restore();
+    }
+}
+
 static AOP_AUDIO_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
+    prepare: Some(aop_audio_prepare),
+    complete: Some(aop_audio_complete),
     suspend: Some(aop_audio_suspend),
-    resume: Some(aop_audio_resume),
     // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
     ..unsafe { core::mem::zeroed() }
 };
@@ -1810,16 +1879,45 @@ mod s2idle_tests {
 
     #[test]
     fn test_should_audio_sleep_stop() {
-        // Firmware-driven deep sleep preserves existing T8140/PDM gating.
-        assert!(should_audio_sleep_stop(true, false, true));
-        assert!(!should_audio_sleep_stop(true, false, false));
+        // Firmware-driven deep sleep stops open streams on both PDM and T8140.
+        assert!(should_audio_sleep_stop(true, false));
 
-        // s2idle stops open streams on both T8140 and PDM variants before AOP endpoints stop.
-        assert!(should_audio_sleep_stop(false, true, true));
-        assert!(should_audio_sleep_stop(false, true, false));
+        // s2idle stops open streams on both PDM and T8140 before AOP endpoints stop.
+        assert!(should_audio_sleep_stop(false, true));
+        assert!(should_audio_sleep_stop(true, true));
 
-        // Non-firmware, non-s2idle states do not stop streams.
-        assert!(!should_audio_sleep_stop(false, false, true));
-        assert!(!should_audio_sleep_stop(false, false, false));
+        // Non-firmware, non-s2idle states (e.g. hibernation freeze) do not stop streams.
+        assert!(!should_audio_sleep_stop(false, false));
+    }
+
+    #[test]
+    fn test_pm_ops_uses_prepare_and_complete() {
+        // Microphone sleep stop runs in prepare (before async display suspend)
+        // and PDM restore runs in complete (covering early-cancelled sleeps).
+        assert!(AOP_AUDIO_PM_OPS.prepare.is_some());
+        assert!(AOP_AUDIO_PM_OPS.complete.is_some());
+        assert!(AOP_AUDIO_PM_OPS.suspend.is_some());
+        assert!(AOP_AUDIO_PM_OPS.resume.is_none());
+    }
+
+    #[test]
+    fn test_should_resume_work_regate() {
+        assert!(should_resume_work_regate(1, true));
+        assert!(!should_resume_work_regate(0, true));
+        assert!(!should_resume_work_regate(1, false));
+        assert!(!should_resume_work_regate(0, false));
+    }
+
+    #[test]
+    fn test_sleep_stop_open_streams() {
+        // Pure deferred open without indicator or unconfirmed stop skips 'pw1 '.
+        assert_eq!(sleep_stop_open_streams(1, true, false, false), 0);
+        // Deferred stream after failed power-on + failed idle rollback still stops.
+        assert_eq!(sleep_stop_open_streams(1, true, true, true), 1);
+        assert_eq!(sleep_stop_open_streams(1, true, true, false), 1);
+        assert_eq!(sleep_stop_open_streams(1, true, false, true), 1);
+        // Normal admitted capture stops whenever open_streams > 0.
+        assert_eq!(sleep_stop_open_streams(1, false, false, true), 1);
+        assert_eq!(sleep_stop_open_streams(0, false, false, false), 0);
     }
 }
