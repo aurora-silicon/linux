@@ -527,6 +527,7 @@ ASAHI_TESTS = {
     'iomfb-startup-tests.py': [([], PASS)],
     'atc-dp-drive-tests.py': [([], PASS)] + mutations(
         '--mutation', ['eopnotsupp', 'accept-with-rate', 'refuse-drive'], []),
+    'j504-dptx-tests.py': [([], PASS)],
     'dcp-v27-dptx-layout-tests.py': [([], PASS)] + mutations(
         '--mutation', ['ignore-advertisement', 'ignore-pinned', 'ignore-dcpext',
                        'ignore-typec-routes', 'ignore-fixed-phy'], []),
@@ -1771,9 +1772,10 @@ ASAHI_TESTS = {
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
-                                   'sep-gate-ignored', 'cold-restore-keeps-enclave',
-                                   'acio-silent', 'gates-sep-any-node',
-                                   'gates-sep-leaks', 'sep-gated-unset'), []),
+                                   'panel-ignored', 'sep-gate-ignored',
+                                   'cold-restore-keeps-enclave', 'acio-silent',
+                                   'gates-sep-any-node', 'gates-sep-leaks',
+                                   'sep-gated-unset'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
