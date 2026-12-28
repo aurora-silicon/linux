@@ -455,6 +455,9 @@ static void dcpaud_legacy_unplugged_void_buffer(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_pcm_open(sub), 0);
 	KUNIT_EXPECT_TRUE(test, cpriv->open_unplugged);
 	KUNIT_EXPECT_EQ(test, (int)sub->managed_buffer_alloc, 0);
+	/* No limit of ALSA's applies to this buffer: the driver sets one. */
+	KUNIT_EXPECT_EQ(test, runtime->hw.buffer_bytes_max, (size_t)SZ_32M);
+	KUNIT_EXPECT_EQ(test, runtime->hw.period_bytes_max, (size_t)SZ_32M);
 
 	buf_bytes = hw_param_interval(params, SNDRV_PCM_HW_PARAM_BUFFER_BYTES);
 	buf_bytes->min = SZ_8K;
@@ -1045,6 +1048,8 @@ static void dcpaud_legacy_refine_fmt_mask_zeroes_upper_bits(struct kunit *test)
 	struct snd_mask m;
 	unsigned int i;
 
+	/* snd_mask_any() sets only the words that hold formats. */
+	snd_mask_none(&m);
 	snd_mask_any(&m);
 	dcpaud_legacy_poison_stack();
 	KUNIT_ASSERT_EQ(test, dcpaud_refine_fmt_mask(&m, mask), 1);

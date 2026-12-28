@@ -345,7 +345,11 @@
 		status = "disabled";
 	};
 
-	/* ADT /arm-io/nub-gpio; coprocessor/firmware ownership unqualified. */
+	/*
+	 * ADT /arm-io/nub-gpio, AIC 473-479; coprocessor/firmware ownership
+	 * unqualified. On the J700, the only board here, the AP takes none of
+	 * its interrupts, so they are left out.
+	 */
 	pinctrl_nub: pinctrl@3081f0000 {
 		compatible = "apple,t8140-pinctrl", "apple,t8103-pinctrl";
 		reg = <0x3 0x081f0000 0x0 0x4000>;
@@ -353,16 +357,7 @@
 		#gpio-cells = <2>;
 		gpio-ranges = <&pinctrl_nub 0 0 30>;
 		apple,npins = <30>;
-		interrupt-controller;
-		#interrupt-cells = <2>;
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 473 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 474 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 475 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 476 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 477 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 478 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 479 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_nub_gpio>;
 		status = "disabled";
 	};

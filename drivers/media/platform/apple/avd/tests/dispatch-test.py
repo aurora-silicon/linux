@@ -243,7 +243,7 @@ struct format { unsigned int fourcc; const struct avd_codec_frame_ops *frame_ops
 struct avd_ctx {
  struct avd_dev *dev; struct { struct fake_m2m *m2m_ctx; } fh;
  const struct format *coded_fmt_desc; struct work_struct submit_work;
- bool draining,broken; unsigned int hw_errors,max_frames; enum avd_frame_dep next_dep;
+ bool draining,broken; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
  bool session_started; u64 session_generation;
  u64 fence_context, fence_seqno;
  u32 width,height;
@@ -277,6 +277,7 @@ static void avd_pm_enable_irq(struct avd_dev *d) { (void)d;irq_enables++; }
 static u32 send_tags[64];static unsigned int send_count;
 static unsigned int capacity=1;
 static struct vb2_v4l2_buffer *v4l2_m2m_next_src_buf(struct fake_m2m *m) { return m->src; }
+static unsigned int v4l2_m2m_num_src_bufs_ready(struct fake_m2m *m) { return m->src ? 1U : 0U; }
 static struct vb2_v4l2_buffer *v4l2_m2m_next_dst_buf(struct fake_m2m *m) { return m->dst; }
 static struct vb2_v4l2_buffer *v4l2_m2m_src_buf_remove(struct fake_m2m *m) {
  struct vb2_v4l2_buffer *b=m->src;m->src=NULL;return b;
@@ -316,17 +317,16 @@ static void avd_pm_queue_changed(struct avd_dev *d) { (void)d; }
 static void avd_frame_put_refs(struct avd_frame *f) { (void)f; }
 static bool avd_dst_reuse_waits(struct avd_ctx *c, struct vb2_v4l2_buffer *b) { (void)c; (void)b; return false; }
 static unsigned int perf_starts,perf_idles;
-static const void *last_perf_stream;
 static u32 last_perf_width,last_perf_height;
-static unsigned int last_perf_inflight,last_perf_streams;
+static unsigned int last_perf_inflight;
 static u32 fmt_width(struct avd_ctx *c) { return c->width ? c->width : 1920; }
 static u32 fmt_height(struct avd_ctx *c) { return c->height ? c->height : 1080; }
-static void avd_pm_perf_frame_start(struct avd_dev *d,const void *stream_id,
- u32 width,u32 height,unsigned int inflight,unsigned int concurrent_streams)
+static void avd_pm_perf_frame_start(struct avd_dev *d,u32 width,u32 height,
+ unsigned int inflight)
 {
  assert(d && d->pm.perf_ops); perf_starts++;
- last_perf_stream=stream_id; last_perf_width=width; last_perf_height=height;
- last_perf_inflight=inflight; last_perf_streams=concurrent_streams;
+ last_perf_width=width; last_perf_height=height;
+ last_perf_inflight=inflight;
 }
 static void avd_pm_perf_idle(struct avd_dev *d) { assert(d && !d->inflight); perf_idles++; }
 static void mod_delayed_work(void *w,void *v,int t) { (void)w;(void)v;(void)t; }
@@ -810,11 +810,11 @@ int main(void) {
   d.pm.perf_ops=&fake_perf_ops;
   c[0].width=3840;c[0].height=2160;c[1].width=1920;c[1].height=1080;
   m[0].src=&perf_src[0];m[0].dst=&perf_dst[0];submit(&c[0]);
-  assert(perf_starts==1&&last_perf_stream==&c[0]&&last_perf_width==3840&&last_perf_height==2160);
-  assert(last_perf_inflight==1&&last_perf_streams==1&&perf_idles==old_idles);
+  assert(perf_starts==1&&last_perf_width==3840&&last_perf_height==2160);
+  assert(last_perf_inflight==1&&perf_idles==old_idles);
   m[1].src=&perf_src[1];m[1].dst=&perf_dst[1];submit(&c[1]);
-  assert(perf_starts==2&&last_perf_stream==&c[1]&&last_perf_width==1920&&last_perf_height==1080);
-  assert(last_perf_inflight==2&&last_perf_streams==2&&perf_idles==old_idles);
+  assert(perf_starts==2&&last_perf_width==1920&&last_perf_height==1080);
+  assert(last_perf_inflight==2&&perf_idles==old_idles);
   complete(&d,&c[0],0);assert(perf_idles==old_idles);
   complete(&d,&c[1],0);assert(perf_idles==old_idles+1&&!d.inflight&&!pm_refs);
   perf_src[2].flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
@@ -979,7 +979,7 @@ def main():
                     function(source, 'avd_reset_queue') +
                     function(source, 'avd_send_frame') +
                     function(source, 'avd_retire') +
-                    function(source, 'avd_active_stream_stats') +
+                    function(source, 'avd_active_inflight') +
                     function(source, 'avd_queue_submit_work') +
                     function(source, 'avd_frame_vp_complete') + function(source, 'avd_retire_vp') +
                     WORKER_BOUNDARY + function(source, 'avd_queue_worker') +

@@ -90,15 +90,18 @@ properties:
     minItems: 1
     maxItems: 4
     description: |
-      Type 7 SRAM parity interrupt, or interrupts of the router's DP IN
-      adapter blocks, one per DP IN adapter:
+      Type 7 SRAM parity interrupt, interrupts of the router's DP IN
+      adapter blocks, or both:
       a change of the HPD level the adapter receives over the tunnel, and
       IRQ_HPD from the sink.
 
   interrupt-names:
     oneOf:
-      - items:
+      - minItems: 1
+        items:
           - const: sram-parity
+          - const: dpin0
+          - const: dpin1
       - minItems: 1
         items:
           - const: dpin0
@@ -323,10 +326,14 @@ allOf:
     then:
       properties:
         interrupts:
-          maxItems: 1
+          minItems: 1
+          maxItems: 3
         interrupt-names:
+          minItems: 1
           items:
             - const: sram-parity
+            - const: dpin0
+            - const: dpin1
       required:
         - iommu@1a80000
         - nhi@1f00000

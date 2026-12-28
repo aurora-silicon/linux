@@ -19,8 +19,6 @@
 		/* The loader writes apple,notch-height into the "dcp" alias */
 		dcp = &dcp;
 		disp0 = &display;
-		/* The loader finds the GPU through this alias */
-		gpu = &sgx;
 	};
 
 	/* As on t6050-ultra.dtsi, with the internal display's DART (disp0, SID 0) */
@@ -28,45 +26,6 @@
 		compatible = "apple,display-subsystem";
 		iommus = <&disp0_dart 0>;
 		status = "disabled";
-	};
-
-	reserved-memory {
-		/* Filled and enabled by the loader from the ADT */
-		gpu_fw_text: gpu-fw-text {
-			reg = <0 0 0 0>;
-			no-map;
-			status = "disabled";
-		};
-
-		gpu_fw_data: gpu-fw-data {
-			reg = <0 0 0 0>;
-			no-map;
-			status = "disabled";
-		};
-
-		uat_ttbs: uat-ttbs {
-			reg = <0 0 0 0>;
-			no-map;
-			status = "disabled";
-		};
-
-		uat_pagetables: uat-pagetables {
-			reg = <0 0 0 0>;
-			no-map;
-			status = "disabled";
-		};
-
-		uat_l2_pagetables: uat-l2-pagetables {
-			reg = <0 0 0 0>;
-			no-map;
-			status = "disabled";
-		};
-
-		uat_handoff: uat-handoff {
-			reg = <0 0 0 0>;
-			no-map;
-			status = "disabled";
-		};
 	};
 };
 
@@ -79,58 +38,10 @@
 	apple,dma-range = <0x100 0x0 0x300 0x0>;
 };
 
-/* The inventory ASC nodes; the mailboxes below describe the same windows. */
-/delete-node/ &gfx_asc;
-/delete-node/ &gfx1_asc;
+#include "t6050-gpu.dtsi"
 
-&{/soc} {
-	/*
-	 * ADT gfx-asc and gfx1-asc at their physical windows: the wrapper, the
-	 * 8-byte iop-vbar, and their second and third interrupts (send-empty,
-	 * recv-not-empty), as T8140/T8142.
-	 */
-	gfx_mbox: mailbox@2302600000 {
-		compatible = "apple,t6050-j775d-ascwrap-v6";
-		reg = <0x23 0x2600000 0x0 0x88000>,
-		      <0x23 0x2050000 0x0 0x8>;
-		reg-names = "wrapper", "iop-vbar";
-		interrupts = <AIC_IRQ 0 2797 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 0 2800 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "recv-not-empty";
-		apple,firmware-role = "GFX";
-		power-domains = <&ps_gfx>;
-		#mbox-cells = <0>;
-		status = "disabled";
-	};
-
-	gfx1_mbox: mailbox@2302e00000 {
-		compatible = "apple,t6050-j775d-ascwrap-v6";
-		reg = <0x23 0x2e00000 0x0 0x88000>,
-		      <0x23 0x2850000 0x0 0x8>;
-		reg-names = "wrapper", "iop-vbar";
-		interrupts = <AIC_IRQ 0 2801 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 0 2804 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "recv-not-empty";
-		apple,firmware-role = "GFX1";
-		power-domains = <&ps_gfx>;
-		#mbox-cells = <0>;
-		status = "disabled";
-	};
-};
-
-/* The ADT marks GPX and AFR, GFX's parents, critical. */
-&ps_gpx {
-	apple,always-on;
-};
-
-&ps_afr {
-	apple,always-on;
-};
-
+/* The MMIO windows the GPU firmware maps through the UAT, checked by the GL2 monitor */
 &sgx {
-	compatible = "apple,agx-g17s";
-	apple,uat-oas = <42>;
-	apple,uat-secondary-root-offset = <0x40000>;
 	apple,fw-mmio-ranges = <0x2 0x80414000 0x0 0x4000>,
 			       <0x2 0x80468000 0x0 0x4000>,
 			       <0x2 0x84240000 0x0 0x4000>,
@@ -143,13 +54,29 @@
 			       <0x22 0x24104000 0x0 0x18000>,
 			       <0x22 0x26104000 0x0 0x18000>,
 			       <0x23 0x80300000 0x0 0x8000>;
-	/* ADT sgx reg[0]; the driver maps the first 16 MiB as "sgx" */
-	reg = <0x23 0x0 0x0 0x3fdc000>;
-	reg-names = "sgx";
-	/delete-property/ interrupts;
-	mboxes = <&gfx_mbox>, <&gfx1_mbox>;
-	memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
-			<&gpu_fw_data>, <&uat_l2_pagetables>, <&gpu_fw_text>;
-	memory-region-names = "ttbs", "pagetables", "handoff", "fw-data",
-			      "l2-pagetables", "fw-text";
+};
+
+/* Placeholders for the ranges the loader fills in */
+&gpu_fw_text {
+	reg = <0 0 0 0>;
+};
+
+&gpu_fw_data {
+	reg = <0 0 0 0>;
+};
+
+&uat_ttbs {
+	reg = <0 0 0 0>;
+};
+
+&uat_pagetables {
+	reg = <0 0 0 0>;
+};
+
+&uat_l2_pagetables {
+	reg = <0 0 0 0>;
+};
+
+&uat_handoff {
+	reg = <0 0 0 0>;
 };
