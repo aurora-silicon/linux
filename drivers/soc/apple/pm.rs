@@ -270,10 +270,19 @@ fn with_sep<R>(none: R, f: impl FnOnce(&SepData) -> R) -> R {
 /// # Safety
 /// Called by `pm_shim.c` from the device's suspend callback.
 unsafe extern "C" fn pm_sleep() -> c_int {
-    with_sep(0, |sep| match sep.sleep_enter() {
+    let ptr = SEP.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: as in `pm_event`.
+    let sep = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
+    match sep.sleep_enter() {
         Ok(()) => 0,
-        Err(e) => e.to_errno(),
-    })
+        Err(e) => {
+            sep.scrd_schedule_cleanup_if_open(|| sep.into());
+            e.to_errno()
+        }
+    }
 }
 
 /// # Safety
@@ -290,6 +299,7 @@ unsafe extern "C" fn pm_wake() {
         // again, as macOS does right after the wake.
         SepData::queue_stac_online(sep.into());
     }
+    sep.scrd_schedule_cleanup_if_open(|| sep.into());
 }
 
 /// # Safety

@@ -107,7 +107,7 @@ pub(crate) use sep_bio::{
 pub(crate) use sep_ool::{
     lock_until, OolPair, OOL_POISON_OUTBOUND, OOL_WRITE_POLL_ATTEMPTS, OOL_WRITE_POLL_MS,
 };
-pub(crate) use sep_scrd::{ScrdProbe, SCRD_TIMEOUT_MS};
+pub(crate) use sep_scrd::{ColdMatchContexts, ScrdProbe, SCRD_TIMEOUT_MS};
 pub(crate) use sep_work::{
     cancel_arc_delayed_work, cancel_arc_work, publish_slot, ENROL_WORK_ID, LATE_ATTACH_WORK_ID,
     PNON_WORK_ID, SCRD_CLEANUP_WORK_ID, SETTLE_WORK_ID, STAC_WORK_ID, VERIFY_WORK_ID,
@@ -497,7 +497,7 @@ struct SepData {
     // only a restart of the enclave dropped them. A re-arm now retires them
     // all before it sets up the new one, as a restart does.
     #[pin]
-    cold_match_contexts: Mutex<KVec<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    cold_match_contexts: Mutex<ColdMatchContexts>,
 
     // Per-user bags the 13.5 key store keeps loaded between import and
     // logout (see `userbag::LoadedBags`).
@@ -1125,7 +1125,7 @@ impl SepData {
                 match_context <- new_mutex!(None),
                 match_scope_subject <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
-                cold_match_contexts <- new_mutex!(KVec::new()),
+                cold_match_contexts <- new_mutex!(ColdMatchContexts::new()),
                 user_bags <- new_mutex!(userbag::LoadedBags::new()),
                 account_gates <- new_mutex!(userbag::AccountGates::new()),
                 bio_subject <- new_mutex!(None),
@@ -1782,7 +1782,7 @@ impl SepData {
         //   mbox (dropped above) -> rx_work -> settle_work -> stac_work, pnon_work
         //   mbox (dropped above) -> rx_work -> scrd_cleanup_work
         //   bio_dev (dropped above) -> enrol_work, verify_work, late_attach_work
-        //   pm (unregistered above) -> stac_work
+        //   pm (unregistered above) -> stac_work, scrd_cleanup_work
         // SAFETY: all eight pointers refer to pinned work fields inside `self`
         // that are only enqueued with `Arc<SepData>`; the caller holds a live
         // `Arc<SepData>` across `remove()`.
@@ -1822,6 +1822,7 @@ impl SepData {
             );
         }
         self.scrd_probe.lock().wipe_pending_deletes();
+        self.cold_match_contexts.lock().wipe_and_clear();
 
         // Unregister hwrng and any chardev that `settle_work` could have
         // published before `shutting_down` was observed; no producer can run

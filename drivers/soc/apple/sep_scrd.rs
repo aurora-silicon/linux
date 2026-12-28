@@ -19,6 +19,7 @@ use crate::{
 
 const SCRD_MAX_CAPTURE: usize = 8;
 const SCRD_MAX_PENDING_DELETES: usize = 32;
+const SCRD_MAX_REOPEN_RETRIES: u32 = 2;
 pub(crate) const SCRD_TIMEOUT_MS: time::Msecs = 2000;
 
 fn scrd_remaining_ms(deadline_ms: u64, now_ms: u64) -> time::Msecs {
@@ -94,6 +95,27 @@ enum ScrdDrainFailure {
     SendAgain,
     Unanswered,
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrdAgainAction {
+    RetryNow,
+    Queued,
+    Dropped,
+}
+
+fn scrd_should_schedule_cleanup_on_gate_change(
+    gate: crate::pm::SleepGate,
+    shutting_down: bool,
+    probe: &ScrdProbe,
+) -> bool {
+    gate.may_request() && !shutting_down && probe.has_ready_pending_deletes()
+}
+
+fn scrd_wipe_reply_and_status(res: Option<(i32, &mut [u8])>) -> Option<i32> {
+    let (status, out) = res?;
+    image::wipe(out);
+    Some(status)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,12 +256,13 @@ fn scrd_transact_with(
 
 fn scrd_drain_pending_deletes_with(
     mut pop_ready: impl FnMut() -> Option<[u8; scrd::SCRD_ACM_HANDLE_LEN]>,
-    mut requeue_front: impl FnMut(&[u8; scrd::SCRD_ACM_HANDLE_LEN]) -> bool,
+    mut on_send_again: impl FnMut(&[u8; scrd::SCRD_ACM_HANDLE_LEN], bool) -> ScrdAgainAction,
     mut delete_raw: impl FnMut(&[u8; scrd::SCRD_ACM_HANDLE_LEN]) -> ScrdTransactOutcome,
     mut shutting_down: impl FnMut() -> bool,
     mut on_failure: impl FnMut(ScrdDrainFailure),
 ) -> usize {
     let mut deleted = 0usize;
+    let mut reopen_retries = 0u32;
     loop {
         if shutting_down() {
             break;
@@ -247,7 +270,25 @@ fn scrd_drain_pending_deletes_with(
         let Some(mut handle) = pop_ready() else {
             break;
         };
-        let outcome = delete_raw(&handle);
+        let outcome = loop {
+            match delete_raw(&handle) {
+                ScrdTransactOutcome::SendAgain => {
+                    if shutting_down() {
+                        break ScrdTransactOutcome::SendAgain;
+                    }
+                    match on_send_again(&handle, reopen_retries < SCRD_MAX_REOPEN_RETRIES) {
+                        ScrdAgainAction::RetryNow => {
+                            reopen_retries += 1;
+                            continue;
+                        }
+                        ScrdAgainAction::Queued | ScrdAgainAction::Dropped => {
+                            break ScrdTransactOutcome::SendAgain;
+                        }
+                    }
+                }
+                other => break other,
+            }
+        };
         match outcome {
             ScrdTransactOutcome::Reply(reply, mut out) => {
                 image::wipe(&mut out);
@@ -259,9 +300,6 @@ fn scrd_drain_pending_deletes_with(
                 }
             }
             ScrdTransactOutcome::SendAgain => {
-                if !shutting_down() {
-                    let _ = requeue_front(&handle);
-                }
                 image::wipe(&mut handle);
                 on_failure(ScrdDrainFailure::SendAgain);
                 break;
@@ -287,8 +325,8 @@ fn scrd_drain_pending_deletes_with(
 fn scrd_delete_context_with(
     handle: &[u8; scrd::SCRD_ACM_HANDLE_LEN],
     prepare: impl FnOnce(&[u8; scrd::SCRD_ACM_HANDLE_LEN]) -> ScrdDeletePrep,
-    delete_raw: impl FnOnce(&[u8; scrd::SCRD_ACM_HANDLE_LEN]) -> ScrdTransactOutcome,
-    requeue_on_again: impl FnOnce(&[u8; scrd::SCRD_ACM_HANDLE_LEN]) -> bool,
+    mut delete_raw: impl FnMut(&[u8; scrd::SCRD_ACM_HANDLE_LEN]) -> ScrdTransactOutcome,
+    mut on_send_again: impl FnMut(&[u8; scrd::SCRD_ACM_HANDLE_LEN], bool) -> ScrdAgainAction,
     drain_pending: impl FnOnce(),
 ) -> core::result::Result<(), ScrdDeleteFailure> {
     match prepare(handle) {
@@ -300,22 +338,35 @@ fn scrd_delete_context_with(
             return Err(ScrdDeleteFailure::ShuttingDown);
         }
     }
-    match delete_raw(handle) {
-        ScrdTransactOutcome::Reply(reply, mut out) => {
-            image::wipe(&mut out);
-            drain_pending();
-            if reply.status == 0 {
-                Ok(())
-            } else {
-                Err(ScrdDeleteFailure::EnclaveStatus(reply.status))
+    let mut reopen_retries = 0u32;
+    loop {
+        match delete_raw(handle) {
+            ScrdTransactOutcome::Reply(reply, mut out) => {
+                image::wipe(&mut out);
+                drain_pending();
+                return if reply.status == 0 {
+                    Ok(())
+                } else {
+                    Err(ScrdDeleteFailure::EnclaveStatus(reply.status))
+                };
             }
+            ScrdTransactOutcome::SendAgain => {
+                match on_send_again(handle, reopen_retries < SCRD_MAX_REOPEN_RETRIES) {
+                    ScrdAgainAction::RetryNow => {
+                        reopen_retries += 1;
+                        continue;
+                    }
+                    ScrdAgainAction::Queued => {
+                        return Err(ScrdDeleteFailure::SendAgain { queued: true });
+                    }
+                    ScrdAgainAction::Dropped => {
+                        return Err(ScrdDeleteFailure::SendAgain { queued: false });
+                    }
+                }
+            }
+            ScrdTransactOutcome::Unanswered => return Err(ScrdDeleteFailure::Unanswered),
+            ScrdTransactOutcome::Failed => return Err(ScrdDeleteFailure::Failed),
         }
-        ScrdTransactOutcome::SendAgain => {
-            let queued = requeue_on_again(handle);
-            Err(ScrdDeleteFailure::SendAgain { queued })
-        }
-        ScrdTransactOutcome::Unanswered => Err(ScrdDeleteFailure::Unanswered),
-        ScrdTransactOutcome::Failed => Err(ScrdDeleteFailure::Failed),
     }
 }
 
@@ -418,6 +469,57 @@ fn retire_cold_match_handles_with(
     (deleted, refused)
 }
 
+/// Live cold-match ACM handles owned by [`SepData`].
+///
+/// Growth retires replaced slab buffers with volatile writes, and both
+/// [`Self::wipe_and_clear`] (called in `remove()`) and [`Drop`] volatile-wipe
+/// every remaining handle before its backing slab memory is freed.
+pub(crate) struct ColdMatchContexts {
+    handles: KVec<[u8; scrd::SCRD_ACM_HANDLE_LEN]>,
+}
+
+impl ColdMatchContexts {
+    pub(crate) fn new() -> Self {
+        Self {
+            handles: KVec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    fn push_wiped(
+        &mut self,
+        handle: [u8; scrd::SCRD_ACM_HANDLE_LEN],
+    ) -> core::result::Result<usize, usize> {
+        push_cold_match_handle_wiped(&mut self.handles, handle)
+    }
+
+    fn take_all(&mut self) -> Self {
+        Self {
+            handles: core::mem::replace(&mut self.handles, KVec::new()),
+        }
+    }
+
+    fn wipe_handles(&mut self) {
+        for entry in self.handles.iter_mut() {
+            image::wipe(entry);
+        }
+    }
+
+    pub(crate) fn wipe_and_clear(&mut self) {
+        self.wipe_handles();
+        self.handles.clear();
+    }
+}
+
+impl Drop for ColdMatchContexts {
+    fn drop(&mut self) {
+        self.wipe_and_clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrdRxAction {
     Wake,
@@ -481,6 +583,10 @@ impl ScrdProbe {
 
     fn has_unanswered(&self) -> bool {
         self.unanswered.is_some()
+    }
+
+    fn has_ready_pending_deletes(&self) -> bool {
+        !self.has_unanswered() && self.pending_deletes_len > 0
     }
 
     fn queue_pending_delete(&mut self, handle: &[u8; scrd::SCRD_ACM_HANDLE_LEN]) -> bool {
@@ -613,6 +719,49 @@ impl ScrdProbe {
 }
 
 impl SepData {
+    pub(crate) fn scrd_schedule_cleanup_if_open(&self, into_arc: impl FnOnce() -> Arc<Self>) {
+        let schedule = {
+            let probe = self.scrd_probe.lock();
+            scrd_should_schedule_cleanup_on_gate_change(
+                self.sleep_gate(),
+                self.shutting_down.load(Relaxed),
+                &probe,
+            )
+        };
+        if schedule {
+            let _ = workqueue::system_freezable()
+                .enqueue::<Arc<SepData>, SCRD_CLEANUP_WORK_ID>(into_arc());
+        }
+    }
+
+    fn scrd_handle_send_again(
+        &self,
+        handle: &[u8; scrd::SCRD_ACM_HANDLE_LEN],
+        front: bool,
+        allow_retry: bool,
+    ) -> ScrdAgainAction {
+        if self.shutting_down.load(Relaxed) {
+            return ScrdAgainAction::Dropped;
+        }
+        // Synchronize against `set_sleep_gate(Open)` -> `scrd_schedule_cleanup_if_open()`
+        // through `scrd_probe`: if the gate already reopened before we acquired
+        // `scrd_probe`, retry immediately instead of stranding `handle`.
+        let mut probe = self.scrd_probe.lock();
+        if allow_retry && self.sleep_gate().may_request() {
+            return ScrdAgainAction::RetryNow;
+        }
+        let queued = if front {
+            probe.requeue_pending_delete_front(handle)
+        } else {
+            probe.queue_pending_delete(handle)
+        };
+        if queued {
+            ScrdAgainAction::Queued
+        } else {
+            ScrdAgainAction::Dropped
+        }
+    }
+
     pub(crate) fn on_scrd(self: &Arc<Self>, msg: Message) {
         let action = {
             let mut probe = self.scrd_probe.lock();
@@ -765,7 +914,7 @@ impl SepData {
     fn scrd_drain_pending_deletes_locked(&self) {
         let deleted = scrd_drain_pending_deletes_with(
             || self.scrd_probe.lock().pop_pending_delete_if_ready(),
-            |h| self.scrd_probe.lock().requeue_pending_delete_front(h),
+            |h, allow_retry| self.scrd_handle_send_again(h, true, allow_retry),
             |h| {
                 let cmd = crate::scrd::scrd_context_delete(h);
                 self.scrd_transact_raw_locked(cmd.request(), cmd.payload(), SCRD_TIMEOUT_MS)
@@ -850,6 +999,11 @@ impl SepData {
         Some((reply.status, out))
     }
 
+    fn scrd_command_status(&self, cmd: &crate::scrd::ScrdCommand) -> Option<i32> {
+        let (status, mut out) = self.scrd_command(cmd)?;
+        scrd_wipe_reply_and_status(Some((status, &mut out)))
+    }
+
     pub(crate) fn establish_passcode_validated_context(
         &self,
         user: crate::sbio::UserId,
@@ -867,7 +1021,7 @@ impl SepData {
             (material.special, Secret(copy))
         };
 
-        let Some((status, _)) = self.scrd_command(&crate::scrd::scrd_initialize()) else {
+        let Some(status) = self.scrd_command_status(&crate::scrd::scrd_initialize()) else {
             dev_err_ratelimited!(self.dev, "enrol: SCRD initialize did not answer\n");
             return None;
         };
@@ -901,7 +1055,7 @@ impl SepData {
         let acm_handle = TrackedHandle::new(raw_handle, |h| self.close_unlock_evaluation(h));
         image::wipe(&mut raw_handle);
 
-        let Some((status, _)) = self.scrd_command(&crate::scrd::scrd_context_externalize(
+        let Some(status) = self.scrd_command_status(&crate::scrd::scrd_context_externalize(
             acm_handle.as_bytes(),
         )) else {
             dev_err_ratelimited!(self.dev, "enrol: SCRD context externalize did not answer\n");
@@ -971,7 +1125,7 @@ impl SepData {
         };
 
         let established = (|| -> Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]> {
-            let (status, _) = self.scrd_command(&crate::scrd::scrd_initialize())?;
+            let status = self.scrd_command_status(&crate::scrd::scrd_initialize())?;
             if status != 0 {
                 return None;
             }
@@ -982,7 +1136,7 @@ impl SepData {
             let mut raw_handle = created?;
             let acm_handle = TrackedHandle::new(raw_handle, |h| self.close_unlock_evaluation(h));
             image::wipe(&mut raw_handle);
-            let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(
+            let status = self.scrd_command_status(&crate::scrd::scrd_context_externalize(
                 acm_handle.as_bytes(),
             ))?;
             if status != 0 {
@@ -1010,10 +1164,7 @@ impl SepData {
         let (ok, live) = match established {
             Some(mut handle) => store_cold_match_handle_with(
                 &mut handle,
-                |h| {
-                    let mut contexts = self.cold_match_contexts.lock();
-                    push_cold_match_handle_wiped(&mut contexts, h)
-                },
+                |h| self.cold_match_contexts.lock().push_wiped(h),
                 |h| {
                     dev_warn_ratelimited!(
                         self.dev,
@@ -1036,8 +1187,8 @@ impl SepData {
     /// Deletes every cold-match credential this boot set up. Returns how many
     /// the enclave deleted and how many it refused. Logs counts only.
     pub(crate) fn retire_cold_match_contexts(&self) -> (usize, usize) {
-        let mut old = core::mem::replace(&mut *self.cold_match_contexts.lock(), KVec::new());
-        let (deleted, refused) = retire_cold_match_handles_with(&mut old, |handle| {
+        let mut old = self.cold_match_contexts.lock().take_all();
+        let (deleted, refused) = retire_cold_match_handles_with(&mut old.handles, |handle| {
             self.delete_unlock_evaluation(handle).is_ok()
         });
         dev_info_ratelimited!(
@@ -1061,7 +1212,7 @@ impl SepData {
             dev_err_ratelimited!(self.dev, "scrd: unlock evaluation: endpoint not ready\n");
             return None;
         }
-        let (status, _) = self.scrd_command(&crate::scrd::scrd_initialize())?;
+        let status = self.scrd_command_status(&crate::scrd::scrd_initialize())?;
         if status != 0 {
             dev_err_ratelimited!(
                 self.dev,
@@ -1087,8 +1238,8 @@ impl SepData {
         let handle = TrackedHandle::new(raw_handle, |h| self.close_unlock_evaluation(h));
         image::wipe(&mut raw_handle);
         let opened = (|| -> Option<()> {
-            let (status, _) =
-                self.scrd_command(&crate::scrd::scrd_context_externalize(handle.as_bytes()))?;
+            let status = self
+                .scrd_command_status(&crate::scrd::scrd_context_externalize(handle.as_bytes()))?;
             if status != 0 {
                 dev_err_ratelimited!(
                     self.dev,
@@ -1197,13 +1348,7 @@ impl SepData {
                 let cmd = crate::scrd::scrd_context_delete(h);
                 self.scrd_transact_raw_locked(cmd.request(), cmd.payload(), SCRD_TIMEOUT_MS)
             },
-            |h| {
-                if self.shutting_down.load(Relaxed) {
-                    false
-                } else {
-                    self.scrd_probe.lock().queue_pending_delete(h)
-                }
-            },
+            |h, allow_retry| self.scrd_handle_send_again(h, false, allow_retry),
             || self.scrd_drain_pending_deletes_locked(),
         );
         match res {
@@ -1924,7 +2069,7 @@ mod tests {
                             || now.get(),
                         )
                     },
-                    |_| panic!("unexpected requeue"),
+                    |_, _| panic!("unexpected requeue"),
                     || {},
                 );
                 delete_res.set(r.is_ok());
@@ -1977,7 +2122,7 @@ mod tests {
                 handle,
                 &mut prepare_defer,
                 |_| panic!("unexpected send while unanswered"),
-                |_| panic!("unexpected requeue"),
+                |_, _| panic!("unexpected requeue"),
                 || panic!("unexpected drain"),
             )
             .is_ok()
@@ -2012,7 +2157,13 @@ mod tests {
         let seen_again = core::cell::Cell::new(0u32);
         let drained = scrd_drain_pending_deletes_with(
             || probe.borrow_mut().pop_pending_delete_if_ready(),
-            |h| probe.borrow_mut().requeue_pending_delete_front(h),
+            |h, _| {
+                if probe.borrow_mut().requeue_pending_delete_front(h) {
+                    ScrdAgainAction::Queued
+                } else {
+                    ScrdAgainAction::Dropped
+                }
+            },
             |h| {
                 assert_eq!(*h, h2);
                 ScrdTransactOutcome::SendAgain
@@ -2032,7 +2183,13 @@ mod tests {
         let timed_out_h = core::cell::Cell::new([0u8; scrd::SCRD_ACM_HANDLE_LEN]);
         let drained = scrd_drain_pending_deletes_with(
             || probe.borrow_mut().pop_pending_delete_if_ready(),
-            |h| probe.borrow_mut().requeue_pending_delete_front(h),
+            |h, _| {
+                if probe.borrow_mut().requeue_pending_delete_front(h) {
+                    ScrdAgainAction::Queued
+                } else {
+                    ScrdAgainAction::Dropped
+                }
+            },
             |h| {
                 timed_out_h.set(*h);
                 probe.borrow_mut().arm(scrd::SCRD_REQUEST_COMMAND);
@@ -2065,7 +2222,13 @@ mod tests {
         let deleted_h = core::cell::Cell::new([0u8; scrd::SCRD_ACM_HANDLE_LEN]);
         let drained = scrd_drain_pending_deletes_with(
             || probe.borrow_mut().pop_pending_delete_if_ready(),
-            |h| probe.borrow_mut().requeue_pending_delete_front(h),
+            |h, _| {
+                if probe.borrow_mut().requeue_pending_delete_front(h) {
+                    ScrdAgainAction::Queued
+                } else {
+                    ScrdAgainAction::Dropped
+                }
+            },
             |h| {
                 deleted_h.set(*h);
                 ScrdTransactOutcome::Reply(scrd::decode_scrd_reply(&late), KVec::new())
@@ -2085,7 +2248,13 @@ mod tests {
             &h1,
             |_| ScrdDeletePrep::Ready,
             |_| ScrdTransactOutcome::SendAgain,
-            |h| probe.borrow_mut().queue_pending_delete(h),
+            |h, _| {
+                if probe.borrow_mut().queue_pending_delete(h) {
+                    ScrdAgainAction::Queued
+                } else {
+                    ScrdAgainAction::Dropped
+                }
+            },
             || panic!("unexpected drain on SendAgain"),
         );
         assert_eq!(res, Err(ScrdDeleteFailure::SendAgain { queued: true }));
@@ -2104,5 +2273,159 @@ mod tests {
         for slot in probe.borrow().pending_deletes {
             assert_eq!(slot, [0u8; scrd::SCRD_ACM_HANDLE_LEN]);
         }
+    }
+
+    #[test]
+    fn scrd_send_again_schedules_drain_on_sleep_gate_reopen() {
+        let probe = core::cell::RefCell::new(ScrdProbe::new());
+        let gate = core::cell::Cell::new(crate::pm::SleepGate::Told);
+        let h1 = [0x51u8; scrd::SCRD_ACM_HANDLE_LEN];
+        let h2 = [0x52u8; scrd::SCRD_ACM_HANDLE_LEN];
+        let ok_msg = reply_msg(scrd::SCRD_REQUEST_COMMAND, 0, 0);
+
+        // Nothing queued -> reopening the sleep gate does not schedule cleanup.
+        assert!(!scrd_should_schedule_cleanup_on_gate_change(
+            crate::pm::SleepGate::Open,
+            false,
+            &probe.borrow(),
+        ));
+
+        // Direct delete during closed sleep gate (EAGAIN) queues h1 and leaves
+        // no in-flight request to produce a LateAnswer.
+        let res = scrd_delete_context_with(
+            &h1,
+            |_| ScrdDeletePrep::Ready,
+            |_| ScrdTransactOutcome::SendAgain,
+            |h, allow_retry| {
+                if allow_retry && gate.get().may_request() {
+                    ScrdAgainAction::RetryNow
+                } else if probe.borrow_mut().queue_pending_delete(h) {
+                    ScrdAgainAction::Queued
+                } else {
+                    ScrdAgainAction::Dropped
+                }
+            },
+            || panic!("unexpected drain while sleep gate is closed"),
+        );
+        assert_eq!(res, Err(ScrdDeleteFailure::SendAgain { queued: true }));
+        assert_eq!(probe.borrow().pending_deletes_len, 1);
+
+        // Non-open gates and shutdown must not schedule cleanup work.
+        assert!(!scrd_should_schedule_cleanup_on_gate_change(
+            crate::pm::SleepGate::Draining,
+            false,
+            &probe.borrow(),
+        ));
+        assert!(!scrd_should_schedule_cleanup_on_gate_change(
+            crate::pm::SleepGate::Told,
+            false,
+            &probe.borrow(),
+        ));
+        assert!(!scrd_should_schedule_cleanup_on_gate_change(
+            crate::pm::SleepGate::Lost,
+            false,
+            &probe.borrow(),
+        ));
+        assert!(!scrd_should_schedule_cleanup_on_gate_change(
+            crate::pm::SleepGate::Open,
+            true,
+            &probe.borrow(),
+        ));
+
+        // Reopening the sleep gate on resume schedules scrd_cleanup_work.
+        gate.set(crate::pm::SleepGate::Open);
+        assert!(scrd_should_schedule_cleanup_on_gate_change(
+            gate.get(),
+            false,
+            &probe.borrow(),
+        ));
+
+        // Simulate scrd_cleanup_work draining h1 after resume.
+        let deleted_h = core::cell::Cell::new([0u8; scrd::SCRD_ACM_HANDLE_LEN]);
+        let drained = scrd_drain_pending_deletes_with(
+            || probe.borrow_mut().pop_pending_delete_if_ready(),
+            |_, _| panic!("unexpected SendAgain after resume"),
+            |h| {
+                deleted_h.set(*h);
+                ScrdTransactOutcome::Reply(scrd::decode_scrd_reply(&ok_msg), KVec::new())
+            },
+            || false,
+            |_| panic!("unexpected drain failure"),
+        );
+        assert_eq!(drained, 1);
+        assert_eq!(deleted_h.get(), h1);
+        assert_eq!(probe.borrow().pending_deletes_len, 0);
+
+        // If the gate reopens between send() -> EAGAIN and queueing under
+        // scrd_probe, direct delete retries immediately instead of stranding h2.
+        let attempts = core::cell::Cell::new(0u32);
+        let res = scrd_delete_context_with(
+            &h2,
+            |_| ScrdDeletePrep::Ready,
+            |h| {
+                assert_eq!(*h, h2);
+                let n = attempts.get();
+                attempts.set(n + 1);
+                if n == 0 {
+                    // Gate reopens right after EAGAIN before on_send_again runs.
+                    gate.set(crate::pm::SleepGate::Open);
+                    ScrdTransactOutcome::SendAgain
+                } else {
+                    ScrdTransactOutcome::Reply(scrd::decode_scrd_reply(&ok_msg), KVec::new())
+                }
+            },
+            |h, allow_retry| {
+                if allow_retry && gate.get().may_request() {
+                    ScrdAgainAction::RetryNow
+                } else if probe.borrow_mut().queue_pending_delete(h) {
+                    ScrdAgainAction::Queued
+                } else {
+                    ScrdAgainAction::Dropped
+                }
+            },
+            || {},
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(probe.borrow().pending_deletes_len, 0);
+    }
+
+    #[test]
+    fn cold_match_contexts_and_externalize_reply_wipe_handles() -> Result {
+        // ColdMatchContexts::wipe_handles() (called by wipe_and_clear() on
+        // remove() and Drop) volatile-wipes every stored handle in place.
+        let mut contexts = ColdMatchContexts::new();
+        let h1 = [0x91u8; scrd::SCRD_ACM_HANDLE_LEN];
+        let h2 = [0x92u8; scrd::SCRD_ACM_HANDLE_LEN];
+        assert_eq!(contexts.push_wiped(h1), Ok(1));
+        assert_eq!(contexts.push_wiped(h2), Ok(2));
+        assert_eq!(contexts.len(), 2);
+
+        contexts.wipe_handles();
+        assert!(contexts
+            .handles
+            .iter()
+            .all(|h| *h == [0u8; scrd::SCRD_ACM_HANDLE_LEN]));
+        contexts.wipe_and_clear();
+        assert_eq!(contexts.len(), 0);
+
+        // Re-populate and exercise take_all() + Drop guard cleanly.
+        assert_eq!(contexts.push_wiped(h1), Ok(1));
+        let taken = contexts.take_all();
+        assert_eq!(contexts.len(), 0);
+        assert_eq!(taken.len(), 1);
+        drop(taken);
+
+        // scrd_wipe_reply_and_status() wipes ignored reply payloads in place
+        // while preserving status for initialize/externalize callers.
+        let mut reply_buf = KVec::new();
+        reply_buf.extend_from_slice(&[0xaau8; 32], GFP_KERNEL)?;
+        assert_eq!(
+            scrd_wipe_reply_and_status(Some((0, &mut reply_buf))),
+            Some(0)
+        );
+        assert!(reply_buf.iter().all(|&b| b == 0));
+        assert_eq!(scrd_wipe_reply_and_status(None), None);
+        Ok(())
     }
 }
