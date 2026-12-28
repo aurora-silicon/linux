@@ -148,6 +148,17 @@ static struct apple_epic_service *dcp_hdcp_pin(struct dcp_hdcp *h,
 	return service;
 }
 
+/*
+ * Not the service of the display the boot loader left up, which is about to be
+ * released (dcp_hdcp_relay_work()).
+ */
+struct apple_epic_service *dcp_hdcp_dp_device_get(struct apple_dcp *dcp)
+{
+	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
+
+	return h && !READ_ONCE(h->relay_adopted) ? dcp_hdcp_pin(h, &h->relay) : NULL;
+}
+
 /* The DP device service: register access. */
 
 static int dcp_hdcp_reg_read(void *ctx, u32 addr, void *buf, size_t len)
@@ -1570,6 +1581,8 @@ void dcp_hdcp_commit(struct drm_atomic_commit *state)
 	struct drm_connector *conn;
 	int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_commit, state);
+
 	for_each_new_connector_in_state(state, conn, new, i) {
 		struct apple_connector *connector;
 		struct platform_device *pdev;
@@ -1595,6 +1608,8 @@ void dcp_hdcp_iboot_commit(struct drm_atomic_commit *state)
 	struct drm_connector_state *new;
 	struct drm_connector *conn;
 	int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_iboot_commit, state);
 
 	for_each_new_connector_in_state(state, conn, new, i) {
 		struct dcp_iboot *ib = to_dcp_iboot(conn->dev);

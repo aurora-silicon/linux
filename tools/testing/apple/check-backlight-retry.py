@@ -55,6 +55,7 @@ prefix = r'''
 #include <stdlib.h>
 #include <string.h>
 typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;
+#define U16_MAX 65535U
 #define READ_ONCE(x) (x)
 #define min(a,b) ((a)<(b)?(a):(b))
 #define max(a,b) ((a)>(b)?(a):(b))
@@ -144,12 +145,12 @@ int main(void) {
  d.iomfb.scanout = &scanout;
  reserve(&d,&t);reject(&d);
  assert(delay==100&&!d.iomfb.active&&!d.iomfb.backlight_queued&&released==1);
- assert(d.backlight.state.actual==36&&d.backlight.state.dirty&&!t.completed);
+ assert(d.backlight.state.actual_q16==36*DCP_BL_NIT&&d.backlight.state.dirty&&!t.completed);
  assert(d.iomfb.scanout == &scanout);
  /* The deferred worker retries on retained pixels, with NO new user request. */
  iomfb_backlight_retry(&d.iomfb.backlight_retry.work);assert(scheduled==1);
  reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d, 0, true));iomfb_queue_advance(&d);
- assert(d.backlight.state.actual==140&&!d.backlight.state.dirty&&!d.backlight.state.retries);
+ assert(d.backlight.state.actual_q16==140*DCP_BL_NIT&&!d.backlight.state.dirty&&!d.backlight.state.retries);
  /* A replay re-presents the retained scanout as it is, indicator slot included. */
  assert(d.iomfb.scanout == &scanout);
  init(&d);

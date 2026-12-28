@@ -253,7 +253,7 @@ struct mt7932 {
 	/* Lifetime host RX observations, protected by response_lock. */
 	u64 rx_integrity, rx_malformed, rx_unsupported;
 	u64 rx_wrong_peer, rx_unprotected, rx_duplicate, rx_no_memory;
-	u64 rx_retry, rx_amsdu;
+	u64 rx_retry, rx_amsdu, rx_amsdu_refused;
 	/* Lifetime transport observations for ethtool. The ring and cause
 	 * counters are written only by the interrupt thread; the BSS presence
 	 * counters are under response_lock, the data counters under data_lock.

@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t6001.dtsi"
+#include "t6001-aurora.dtsi"
 #include "t600x-j314-j316.dtsi"
+#include "t600x-j314-j316-aurora.dtsi"
 
 / {
 	compatible = "apple,j314c", "apple,t6001", "apple,arm-platform";
@@ -39,6 +41,18 @@
 	apple,sleep-pmvc = <0x100>;
 	/* The SD card reader's power enable (port01's pwren), off while asleep */
 	apple,sleep-low-pins = <26>;
+};
+
+/*
+ * Keep the SD card reader's link out of ASPM L1. With L1 on, large reads
+ * from the card log bad TLPs and DLLPs on this link, then a malformed TLP,
+ * and the reader stops responding until a restart, with or without a
+ * sleep. With L1 off, the same reads complete without a link error.
+ * The boot loader leaves L1 off here; the kernel's devicetree default
+ * turns it on.
+ */
+&sdhci0 {
+	aspm-no-l1;
 };
 
 &pmp {

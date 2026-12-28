@@ -17,6 +17,7 @@
 #include <linux/rcupdate.h>
 #include <linux/soc/apple/dockchannel.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -91,6 +92,7 @@ struct dockchannel_common {
 	int irq;
 
 	raw_spinlock_t lock;
+	bool frozen;
 	struct list_head channels;
 	void __iomem *irq_base;
 };
@@ -595,8 +597,10 @@ static void dockchannel_irq_unmask(struct irq_data *data)
 	u32 val;
 
 	raw_spin_lock_irqsave(&dcc->lock, flags);
-	val = readl_relaxed(dcc->irq_base + IRQ_MASK);
-	writel_relaxed(val | BIT(hwirq), dcc->irq_base + IRQ_MASK);
+	if (!dcc->frozen) {
+		val = readl_relaxed(dcc->irq_base + IRQ_MASK);
+		writel_relaxed(val | BIT(hwirq), dcc->irq_base + IRQ_MASK);
+	}
 	raw_spin_unlock_irqrestore(&dcc->lock, flags);
 }
 
@@ -690,6 +694,7 @@ static int dockchannel_restore_noirq(struct device *dev)
 	}
 
 	raw_spin_lock_irqsave(&dcc->lock, flags);
+	WRITE_ONCE(dcc->frozen, false);
 	list_for_each_entry(dc, &dcc->channels, node) {
 		WRITE_ONCE(dc->rx_spurious, 0);
 		/* Order rx_spurious reset before arming the restore window. */
@@ -700,7 +705,26 @@ static int dockchannel_restore_noirq(struct device *dev)
 	return 0;
 }
 
+static int dockchannel_freeze_noirq(struct device *dev)
+{
+	struct dockchannel_common *dcc = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	if (!pm_hibernate_is_loading())
+		return 0;
+
+	raw_spin_lock_irqsave(&dcc->lock, flags);
+	WRITE_ONCE(dcc->frozen, true);
+	writel_relaxed(0, dcc->irq_base + IRQ_MASK);
+	readl(dcc->irq_base + IRQ_MASK);
+	raw_spin_unlock_irqrestore(&dcc->lock, flags);
+	synchronize_hardirq(dcc->irq);
+	return 0;
+}
+
 static const struct dev_pm_ops dockchannel_pm_ops = {
+	.freeze_noirq = pm_sleep_ptr(dockchannel_freeze_noirq),
+	.thaw_noirq = pm_sleep_ptr(dockchannel_restore_noirq),
 	.restore_noirq = pm_sleep_ptr(dockchannel_restore_noirq),
 };
 
