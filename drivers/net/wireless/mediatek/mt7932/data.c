@@ -195,6 +195,7 @@ netdev_tx_t mt_net_xmit(struct sk_buff *skb, struct net_device *netdev)
 	mt_bss_tx_account(m);
 	m->station_tx_packets++;
 	m->station_tx_bytes += skb->len;
+	mt_power_note_tx(m, !is_multicast_ether_addr(payload));
 	if (!mt_bss_tx_allowed(m) || m->data_live[q->head] || q->queued >= q->count - 1)
 		netif_stop_queue(netdev);
 	if (!netdev_xmit_more() || netif_queue_stopped(netdev) ||
@@ -342,6 +343,7 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 		m->station_rx_rate_time = jiffies;
 	}
 	spin_unlock(&m->data_lock);
+	mt_power_note_rx(m, frame->unicast);
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	netif_rx(skb);
 	dev_dbg_ratelimited(&m->pdev->dev, "ETHERNET_RX: bytes=%zu peer=%u total=%llu\n",

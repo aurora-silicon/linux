@@ -61,6 +61,127 @@ struct mt7932_ring {
 	u16 slots, used;
 };
 
+/*
+ * Dynamic power-save hold policy.
+ *
+ * Firmware power save (CID05 modes 1 and 2) dozes between beacons, adding
+ * roughly one beacon interval (~95 ms at 100 TU) to sparse interactive
+ * traffic such as gateway pings or SSH keystrokes. Hold it off temporarily
+ * (mode 0, CAM) during:
+ *  - interactive exchanges: unicast traffic in both directions within
+ *    MT7932_PS_EXCHANGE_WINDOW (500 ms, wide enough to pair a beacon-delayed
+ *    reply with its request), or >= 2 outbound unicast TX frames within
+ *    MT7932_PS_WINDOW (250 ms, e.g. parallel DNS or TCP setup, without waking
+ *    on lone 1 Hz one-way keepalives), held for MT7932_PS_EXCHANGE_TIME
+ *    (1200 ms, spanning standard 1 Hz probes and typing cadences);
+ *  - volume bursts: MT7932_PS_BUSY_FRAMES (48) in one direction within
+ *    MT7932_PS_WINDOW (192 frames/s), held for MT7932_PS_IDLE_TIME (2 s) and
+ *    renewed while total traffic stays at or above MT7932_PS_IDLE_FRAMES
+ *    (128 frames/s).
+ */
+#define MT7932_PS_WINDOW		(HZ / 4)
+#define MT7932_PS_EXCHANGE_WINDOW	(HZ / 2)
+#define MT7932_PS_BUSY_FRAMES		48
+#define MT7932_PS_IDLE_FRAMES		128
+#define MT7932_PS_IDLE_TIME		(2 * HZ)
+#define MT7932_PS_SAMPLE		(HZ / 2)
+#define MT7932_PS_EXCHANGE_TIME		msecs_to_jiffies(1200)
+
+#define MT7932_PS_EXCHANGE		BIT(0)
+#define MT7932_PS_BURST			BIT(1)
+
+struct mt7932_ps_window {
+	unsigned long start, last_unicast;
+	unsigned int frames, gen;
+};
+
+struct mt7932_ps_hold {
+	unsigned long frames, sampled_at, until;
+	bool long_hold;
+};
+
+static inline int mt7932_ps_activity(struct mt7932_ps_window *window,
+				     const struct mt7932_ps_window *other,
+				     unsigned int gen, unsigned long now,
+				     unsigned int frames, bool unicast,
+				     bool tx_pair)
+{
+	unsigned long stamp = now ?: 1;
+	bool exchange = false;
+
+	if (unicast) {
+		unsigned long prev = window->last_unicast;
+		unsigned long last;
+
+		/*
+		 * Each direction owns its timestamp. A simultaneous unrelated
+		 * packet can be missed; this hint never nests the data and
+		 * response locks.
+		 */
+		WRITE_ONCE(window->last_unicast, stamp);
+		last = READ_ONCE(other->last_unicast);
+		exchange = (last && stamp - last <= MT7932_PS_EXCHANGE_WINDOW) ||
+			   (tx_pair && prev && stamp - prev <= MT7932_PS_WINDOW);
+	}
+	if (window->gen != gen ||
+	    time_after(now, window->start + MT7932_PS_WINDOW)) {
+		window->start = now;
+		window->frames = 0;
+		window->gen = gen;
+	}
+	window->frames += frames;
+	if (window->frames < MT7932_PS_BUSY_FRAMES)
+		return exchange ? MT7932_PS_EXCHANGE : 0;
+	window->frames = 0;
+	return MT7932_PS_BURST;
+}
+
+/*
+ * Hold off power save across interactive exchanges (MT7932_PS_EXCHANGE_TIME)
+ * and sustained bursts (MT7932_PS_IDLE_TIME). Only a volume burst enables
+ * rate-based renewal; a lone exchange never extends a two-second hold.
+ */
+static inline unsigned long
+mt7932_ps_delay(struct mt7932_ps_hold *hold, bool suppressed,
+		const struct mt7932_ps_window *rx,
+		const struct mt7932_ps_window *tx,
+		unsigned long now, unsigned long frames, int activity)
+{
+	unsigned long elapsed = now - hold->sampled_at;
+
+	if (!suppressed) {
+		hold->long_hold = false;
+		hold->until = now;
+	}
+	if ((activity & MT7932_PS_BURST) ||
+	    (hold->long_hold && elapsed &&
+	     (frames - hold->frames) * HZ >= MT7932_PS_IDLE_FRAMES * elapsed)) {
+		hold->long_hold = true;
+		hold->until = now + MT7932_PS_IDLE_TIME;
+	} else if (activity & MT7932_PS_EXCHANGE) {
+		unsigned long stamp = now ?: 1;
+		unsigned long rx_last = READ_ONCE(rx->last_unicast);
+		unsigned long tx_last = READ_ONCE(tx->last_unicast);
+		unsigned long age = MT7932_PS_EXCHANGE_TIME;
+
+		/* Include time spent waiting for the worker or the mutex. */
+		if (rx_last)
+			age = min(age, time_after(rx_last, stamp) ? 0UL :
+				       stamp - rx_last);
+		if (tx_last)
+			age = min(age, time_after(tx_last, stamp) ? 0UL :
+				       stamp - tx_last);
+		if (age < MT7932_PS_EXCHANGE_TIME &&
+		    time_after(now + MT7932_PS_EXCHANGE_TIME - age, hold->until)) {
+			hold->long_hold = false;
+			hold->until = now + MT7932_PS_EXCHANGE_TIME - age;
+		}
+	}
+	if (time_before(now, hold->until))
+		return min(MT7932_PS_SAMPLE, hold->until - now);
+	return 0;
+}
+
 struct mt7932 {
 	struct pci_dev *pdev;
 	void __iomem *bar;
@@ -171,9 +292,19 @@ struct mt7932 {
 	struct cfg80211_bss *connect_bss;
 	struct work_struct connect_work, disconnect_work;
 	struct work_struct power_work;
+	struct delayed_work power_hold_work;
 	/* Desired/submitted PS configuration uses command_mutex; TIM uses response_lock. */
 	u8 power_mode, power_applied;
 	bool power_applied_valid, power_tim;
+	bool ps_suppressed;
+	atomic_t ps_pending;
+	/*
+	 * Generation incremented whenever PS policy or association changes so
+	 * stale window counters and active holds drop cleanly.
+	 */
+	unsigned int ps_gen, ps_hold_gen;
+	struct mt7932_ps_window ps_rx, ps_tx;
+	struct mt7932_ps_hold ps_hold;
 	/* WoWLAN detectors cfg80211 asked for at this sleep; 0 leaves the network. */
 	u8 wow_detect;
 	/* response_lock; filtering also serialized with TX by data_lock.
@@ -426,6 +557,10 @@ void mt_cqm_signal(struct mt7932 *m, int signal);
 int mt_set_power_mgmt(struct wiphy *wiphy, struct net_device *netdev,
 		      bool enabled, int timeout);
 void mt_power_work(struct work_struct *work);
+void mt_power_hold_work(struct work_struct *work);
+void mt_power_note_tx(struct mt7932 *m, bool unicast);
+void mt_power_note_rx(struct mt7932 *m, bool unicast);
+void mt_power_suspend_hold(struct mt7932 *m);
 int mt_power_init(struct mt7932 *m);
 int mt_power_submit(struct mt7932 *m, u8 mode);
 #ifdef CONFIG_PM

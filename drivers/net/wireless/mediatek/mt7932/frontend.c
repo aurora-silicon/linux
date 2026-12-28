@@ -747,6 +747,7 @@ int mt_register_interface(struct mt7932 *m)
 	INIT_WORK(&m->connect_work, mt_connect_work);
 	INIT_WORK(&m->disconnect_work, mt_disconnect_work);
 	INIT_WORK(&m->power_work, mt_power_work);
+	INIT_DELAYED_WORK(&m->power_hold_work, mt_power_hold_work);
 	INIT_WORK(&m->wow_work, mt_wow_work);
 	init_completion(&m->assoc_start);
 	init_completion(&m->assoc_done);
@@ -920,7 +921,7 @@ void mt_packet_receive(struct mt7932 *m, const u8 *packet, size_t length)
 						 "RADAR_CHANNEL_SWITCH: AP announced a switch; leaving channel %u\n",
 						 m->connect_channel);
 				} else if (tim && tim->datalen >= 4 && !m->power_tim) {
-					m->power_tim = true;
+					WRITE_ONCE(m->power_tim, true);
 					if (!m->idle.requested)
 						schedule_work(&m->power_work);
 				}

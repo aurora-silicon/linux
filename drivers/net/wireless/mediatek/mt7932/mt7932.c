@@ -1535,6 +1535,7 @@ static int mt_hif_suspend(struct mt7932 *m)
 		flush_work(&m->disconnect_work);
 		flush_work(&m->cal_work);
 		flush_work(&m->power_work);
+		mt_power_suspend_hold(m);
 		mt_abort_scan(m->wiphy, &m->wdev);
 		ret = mt_scan_quiesce(m);
 		if (ret)
@@ -1634,6 +1635,7 @@ static int mt_idle_prepare(struct mt7932 *m)
 	flush_work(&m->disconnect_work);
 	flush_work(&m->cal_work);
 	flush_work(&m->power_work);
+	mt_power_suspend_hold(m);
 
 	mutex_lock(&m->command_mutex);
 	spin_lock_irqsave(&m->response_lock, flags);
