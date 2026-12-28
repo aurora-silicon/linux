@@ -1105,6 +1105,22 @@ typec_partner_usb_power_delivery_register(struct typec_partner *partner,
 }
 EXPORT_SYMBOL_GPL(typec_partner_usb_power_delivery_register);
 
+static void typec_port_notify_connector_locked(struct typec_port *port)
+{
+	enum usb_typec_connector_state state;
+
+	lockdep_assert_held(&port->partner_link_lock);
+	if (!port->dev.fwnode)
+		return;
+
+	if (port->partner_present && port->data_role == TYPEC_HOST)
+		state = USB_TYPEC_CONNECTOR_HOST_ACTIVE;
+	else
+		state = USB_TYPEC_CONNECTOR_IDLE;
+
+	usb_typec_connector_update(port->dev.fwnode, state);
+}
+
 /**
  * typec_register_partner - Register a USB Type-C Partner
  * @port: The USB Type-C Port the partner is connected to
@@ -1167,10 +1183,12 @@ struct typec_partner *typec_register_partner(struct typec_port *port,
 	}
 	device_enable_async_suspend(&partner->dev);
 
+	port->partner_present = true;
 	if (port->usb2_dev)
 		typec_partner_link_device(partner, port->usb2_dev);
 	if (port->usb3_dev)
 		typec_partner_link_device(partner, port->usb3_dev);
+	typec_port_notify_connector_locked(port);
 	mutex_unlock(&port->partner_link_lock);
 
 	return partner;
@@ -1202,7 +1220,9 @@ void typec_unregister_partner(struct typec_partner *partner)
 		port->usb3_dev = NULL;
 	}
 
+	port->partner_present = false;
 	device_unregister(&partner->dev);
+	typec_port_notify_connector_locked(port);
 	mutex_unlock(&port->partner_link_lock);
 }
 EXPORT_SYMBOL_GPL(typec_unregister_partner);
@@ -2299,10 +2319,15 @@ void typec_set_data_role(struct typec_port *port, enum typec_data_role role)
 {
 	struct typec_partner *partner;
 
-	if (port->data_role == role)
+	mutex_lock(&port->partner_link_lock);
+	if (port->data_role == role) {
+		mutex_unlock(&port->partner_link_lock);
 		return;
+	}
 
 	port->data_role = role;
+	typec_port_notify_connector_locked(port);
+	mutex_unlock(&port->partner_link_lock);
 	sysfs_notify(&port->dev.kobj, NULL, "data_role");
 	kobject_uevent(&port->dev.kobj, KOBJ_CHANGE);
 
@@ -2939,6 +2964,10 @@ struct typec_port *typec_register_port(struct device *parent,
 	if (ret)
 		dev_warn(&port->dev, "failed to create symlinks (%d)\n", ret);
 
+	mutex_lock(&port->partner_link_lock);
+	typec_port_notify_connector_locked(port);
+	mutex_unlock(&port->partner_link_lock);
+
 	return port;
 }
 EXPORT_SYMBOL_GPL(typec_register_port);
@@ -2952,6 +2981,9 @@ EXPORT_SYMBOL_GPL(typec_register_port);
 void typec_unregister_port(struct typec_port *port)
 {
 	if (!IS_ERR_OR_NULL(port)) {
+		mutex_lock(&port->partner_link_lock);
+		usb_typec_connector_unregister(port->dev.fwnode);
+		mutex_unlock(&port->partner_link_lock);
 		typec_unlink_ports(port);
 		typec_port_set_usb_power_delivery(port, NULL);
 		device_unregister(&port->dev);

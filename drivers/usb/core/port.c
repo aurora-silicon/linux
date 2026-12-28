@@ -812,6 +812,15 @@ static const struct component_ops connector_ops = {
 	.unbind = connector_unbind,
 };
 
+static void usb_port_typec_notify(struct usb_typec_connector_listener *listener,
+				  enum usb_typec_connector_state state)
+{
+	struct usb_port *port_dev = container_of(listener, struct usb_port,
+						 typec_listener);
+
+	usb_hub_port_typec_state_changed(port_dev->hub, port_dev, state);
+}
+
 int usb_hub_create_port_device(struct usb_hub *hub, int port1)
 {
 	struct usb_port *port_dev;
@@ -828,6 +837,8 @@ int usb_hub_create_port_device(struct usb_hub *hub, int port1)
 		return -ENOMEM;
 	}
 
+	port_dev->hub = hub;
+	INIT_LIST_HEAD(&port_dev->typec_listener.node);
 	port_dev->connect_type = usb_of_get_connect_type(hdev, port1);
 	port_dev->connector_node = usb_of_get_port_connector(hdev, port1);
 	hub->ports[port1 - 1] = port_dev;
@@ -871,6 +882,13 @@ int usb_hub_create_port_device(struct usb_hub *hub, int port1)
 	if (retval) {
 		dev_warn(&port_dev->dev, "failed to add component\n");
 		goto err_put_kn;
+	}
+
+	if (port_dev->connector_node) {
+		port_dev->typec_listener.fwnode =
+			of_fwnode_handle(port_dev->connector_node);
+		port_dev->typec_listener.notify = usb_port_typec_notify;
+		usb_typec_connector_register_listener(&port_dev->typec_listener);
 	}
 
 	find_and_link_peer(hub, port1);
@@ -926,6 +944,7 @@ void usb_hub_remove_port_device(struct usb_hub *hub, int port1)
 		unlink_peers(port_dev, peer);
 	if (port_dev->held_off)
 		pm_runtime_put_noidle(&port_dev->dev);
+	usb_typec_connector_unregister_listener(&port_dev->typec_listener);
 	component_del(&port_dev->dev, &connector_ops);
 	sysfs_put(port_dev->state_kn);
 	device_unregister(&port_dev->dev);

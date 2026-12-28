@@ -82,6 +82,10 @@ struct usb_hub {
 	bool			wakeup_primed;	/* next suspend wakes at once */
 	struct work_struct      events;
 	spinlock_t		irq_urb_lock;
+	spinlock_t		typec_pm_lock; /* serializes Type-C autosuspend hold */
+	bool			ports_ready;
+	bool			autosuspend_held;
+	bool			typec_disconnected;
 	struct timer_list	irq_urb_retry;
 	struct usb_port		**ports;
 	struct list_head        onboard_devs;
@@ -120,11 +124,14 @@ struct usb_hub {
  */
 struct usb_port {
 	struct usb_device *child;
+	struct usb_hub *hub;
 	struct device dev;
 	struct usb_dev_state *port_owner;
 	struct usb_port *peer;
 	struct typec_connector *connector;
 	struct device_node *connector_node;
+	struct usb_typec_connector_listener typec_listener;
+	enum usb_typec_connector_state typec_state;
 	struct usb_device *reconnect_hs;
 	struct usb_device *reconnect_ss;
 	struct dev_pm_qos_request *req;
@@ -258,6 +265,15 @@ static inline int hub_port_debounce_be_stable(struct usb_hub *hub,
 	return hub_port_debounce(hub, port1, false);
 }
 
+void usb_hub_port_typec_state_changed(struct usb_hub *hub,
+				      struct usb_port *port_dev,
+				      enum usb_typec_connector_state state);
+void usb_hub_typec_update_autosuspend(struct usb_hub *hub);
+
 #if IS_ENABLED(CONFIG_KUNIT)
 unsigned long usb_hub_id_quirks(struct usb_interface *intf);
+bool usb_hub_typec_want_autosuspend_hold(const struct usb_hub *hub);
+void usb_hub_typec_sync_autosuspend(struct usb_hub *hub,
+				    int (*get_fn)(struct usb_interface *),
+				    void (*put_fn)(struct usb_interface *));
 #endif

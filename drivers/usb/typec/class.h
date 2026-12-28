@@ -63,6 +63,7 @@ struct typec_port {
 	enum typec_contaminant		contaminant;
 	struct mutex			port_type_lock;
 	struct mutex			partner_link_lock;
+	bool				partner_present;
 
 	enum typec_orientation		orientation;
 	bool				mode_control;

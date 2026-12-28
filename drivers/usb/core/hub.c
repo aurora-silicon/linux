@@ -1545,6 +1545,99 @@ static int hub_post_reset(struct usb_interface *intf)
 	return 0;
 }
 
+static bool usb_hub_typec_want_autosuspend_hold_locked(const struct usb_hub *hub)
+{
+	int i;
+
+	if (!hub->ports_ready || !hub->hdev || !hub->hdev->maxchild)
+		return true;
+
+	for (i = 0; i < hub->hdev->maxchild; i++) {
+		struct usb_port *port_dev = hub->ports[i];
+
+		if (!port_dev)
+			return true;
+		if (port_dev->connect_type == USB_PORT_NOT_USED)
+			continue;
+		if (port_dev->typec_state != USB_TYPEC_CONNECTOR_IDLE ||
+		    READ_ONCE(port_dev->child))
+			return true;
+	}
+
+	return false;
+}
+
+static void usb_hub_typec_sync_locked(struct usb_hub *hub,
+				      int (*get_fn)(struct usb_interface *),
+				      void (*put_fn)(struct usb_interface *))
+{
+	struct usb_interface *intf;
+	bool want_hold;
+
+	if (!hub->quirk_disable_autosuspend || hub->typec_disconnected ||
+	    !hub->ports_ready)
+		return;
+
+	intf = to_usb_interface(hub->intfdev);
+	want_hold = usb_hub_typec_want_autosuspend_hold_locked(hub);
+	if (want_hold && !hub->autosuspend_held) {
+		if (!get_fn(intf))
+			hub->autosuspend_held = true;
+	} else if (!want_hold && hub->autosuspend_held) {
+		hub->autosuspend_held = false;
+		put_fn(intf);
+	}
+}
+
+void usb_hub_port_typec_state_changed(struct usb_hub *hub,
+				      struct usb_port *port_dev,
+				      enum usb_typec_connector_state state)
+{
+	unsigned long flags;
+
+	if (!hub)
+		return;
+
+	spin_lock_irqsave(&hub->typec_pm_lock, flags);
+	port_dev->typec_state = state;
+	usb_hub_typec_sync_locked(hub, usb_autopm_get_interface_async,
+				  usb_autopm_put_interface_async);
+	spin_unlock_irqrestore(&hub->typec_pm_lock, flags);
+}
+
+void usb_hub_typec_update_autosuspend(struct usb_hub *hub)
+{
+	unsigned long flags;
+
+	if (!hub || !hub->quirk_disable_autosuspend)
+		return;
+
+	spin_lock_irqsave(&hub->typec_pm_lock, flags);
+	usb_hub_typec_sync_locked(hub, usb_autopm_get_interface_async,
+				  usb_autopm_put_interface_async);
+	spin_unlock_irqrestore(&hub->typec_pm_lock, flags);
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+bool usb_hub_typec_want_autosuspend_hold(const struct usb_hub *hub)
+{
+	return usb_hub_typec_want_autosuspend_hold_locked(hub);
+}
+EXPORT_SYMBOL_IF_KUNIT(usb_hub_typec_want_autosuspend_hold);
+
+void usb_hub_typec_sync_autosuspend(struct usb_hub *hub,
+				    int (*get_fn)(struct usb_interface *),
+				    void (*put_fn)(struct usb_interface *))
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hub->typec_pm_lock, flags);
+	usb_hub_typec_sync_locked(hub, get_fn, put_fn);
+	spin_unlock_irqrestore(&hub->typec_pm_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(usb_hub_typec_sync_autosuspend);
+#endif
+
 static int hub_configure(struct usb_hub *hub,
 	struct usb_endpoint_descriptor *endpoint)
 {
@@ -1863,6 +1956,12 @@ static int hub_configure(struct usb_hub *hub,
 	usb_hub_adjust_deviceremovable(hdev, hub->descriptor);
 
 	hub_activate(hub, HUB_INIT);
+
+	spin_lock_irq(&hub->typec_pm_lock);
+	hub->ports_ready = true;
+	usb_hub_typec_sync_locked(hub, usb_autopm_get_interface_async,
+				  usb_autopm_put_interface_async);
+	spin_unlock_irq(&hub->typec_pm_lock);
 	return 0;
 
 fail:
@@ -1904,6 +2003,9 @@ static void hub_disconnect(struct usb_interface *intf)
 	 * will not try to remove any pending work item.
 	 */
 	hub->disconnected = 1;
+	spin_lock_irq(&hub->typec_pm_lock);
+	hub->typec_disconnected = true;
+	spin_unlock_irq(&hub->typec_pm_lock);
 
 	if (cancel_delayed_work_sync(&hub->prime_work))
 		hub_put(hub);
@@ -1937,8 +2039,10 @@ static void hub_disconnect(struct usb_interface *intf)
 
 	pm_suspend_ignore_children(&intf->dev, false);
 
-	if (hub->quirk_disable_autosuspend)
+	if (hub->autosuspend_held) {
+		hub->autosuspend_held = false;
 		usb_autopm_put_interface(intf);
+	}
 
 	onboard_dev_destroy_pdevs(&hub->onboard_devs);
 
@@ -2074,6 +2178,7 @@ static int hub_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	INIT_WORK(&hub->events, hub_event);
 	INIT_LIST_HEAD(&hub->onboard_devs);
 	spin_lock_init(&hub->irq_urb_lock);
+	spin_lock_init(&hub->typec_pm_lock);
 	timer_setup(&hub->irq_urb_retry, hub_retry_irq_urb, 0);
 	usb_get_intf(intf);
 	usb_get_dev(hdev);
@@ -2093,6 +2198,7 @@ static int hub_probe(struct usb_interface *intf, const struct usb_device_id *id)
 
 	if (id->driver_info & HUB_QUIRK_DISABLE_AUTOSUSPEND) {
 		hub->quirk_disable_autosuspend = 1;
+		hub->autosuspend_held = true;
 		usb_autopm_get_interface_no_resume(intf);
 	}
 
@@ -2662,6 +2768,8 @@ void usb_disconnect(struct usb_device **pdev)
 
 	if (port_dev && test_and_clear_bit(port1, hub->child_usage_bits))
 		pm_runtime_put(&port_dev->dev);
+	if (port_dev)
+		usb_hub_typec_update_autosuspend(hub);
 
 	hub_free_dev(udev);
 
@@ -6039,6 +6147,7 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
 			port_dev->child = udev;
 		spin_unlock_irq(&device_state_lock);
 		mutex_unlock(&usb_port_peer_mutex);
+		usb_hub_typec_update_autosuspend(hub);
 
 		/* Run it through the hoops (find a driver, etc) */
 		if (!status) {
@@ -6049,6 +6158,7 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
 				port_dev->child = NULL;
 				spin_unlock_irq(&device_state_lock);
 				mutex_unlock(&usb_port_peer_mutex);
+				usb_hub_typec_update_autosuspend(hub);
 			} else {
 				if (hcd->usb_phy && !hdev->parent)
 					usb_phy_notify_connect(hcd->usb_phy,

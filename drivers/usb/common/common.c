@@ -12,9 +12,11 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/of.h>
 #include <linux/usb/otg.h>
+#include <linux/usb/typec.h>
 #include <linux/of_platform.h>
 #include <linux/debugfs.h>
 #include "common.h"
@@ -425,6 +427,123 @@ struct device *usb_of_get_companion_dev(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(usb_of_get_companion_dev);
 #endif
+
+struct usb_typec_connector_entry {
+	struct fwnode_handle *fwnode;
+	enum usb_typec_connector_state state;
+	struct list_head node;
+};
+
+static DEFINE_MUTEX(usb_typec_connector_lock);
+static LIST_HEAD(usb_typec_connectors);
+static LIST_HEAD(usb_typec_listeners);
+
+static struct usb_typec_connector_entry *
+usb_typec_connector_find_locked(const struct fwnode_handle *fwnode)
+{
+	struct usb_typec_connector_entry *entry;
+
+	list_for_each_entry(entry, &usb_typec_connectors, node) {
+		if (entry->fwnode == fwnode)
+			return entry;
+	}
+
+	return NULL;
+}
+
+static void usb_typec_connector_notify_locked(const struct fwnode_handle *fwnode,
+					      enum usb_typec_connector_state state)
+{
+	struct usb_typec_connector_listener *listener;
+
+	list_for_each_entry(listener, &usb_typec_listeners, node) {
+		if (listener->fwnode == fwnode && listener->notify)
+			listener->notify(listener, state);
+	}
+}
+
+int usb_typec_connector_update(struct fwnode_handle *fwnode,
+			       enum usb_typec_connector_state state)
+{
+	struct usb_typec_connector_entry *entry;
+
+	if (!fwnode)
+		return 0;
+
+	mutex_lock(&usb_typec_connector_lock);
+	entry = usb_typec_connector_find_locked(fwnode);
+	if (!entry) {
+		entry = kzalloc_obj(*entry);
+		if (!entry) {
+			mutex_unlock(&usb_typec_connector_lock);
+			return -ENOMEM;
+		}
+		entry->fwnode = fwnode;
+		entry->state = state;
+		list_add_tail(&entry->node, &usb_typec_connectors);
+	} else {
+		if (entry->state == state) {
+			mutex_unlock(&usb_typec_connector_lock);
+			return 0;
+		}
+		entry->state = state;
+	}
+
+	usb_typec_connector_notify_locked(fwnode, state);
+	mutex_unlock(&usb_typec_connector_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(usb_typec_connector_update);
+
+void usb_typec_connector_unregister(struct fwnode_handle *fwnode)
+{
+	struct usb_typec_connector_entry *entry;
+
+	if (!fwnode)
+		return;
+
+	mutex_lock(&usb_typec_connector_lock);
+	entry = usb_typec_connector_find_locked(fwnode);
+	if (entry) {
+		list_del(&entry->node);
+		kfree(entry);
+		usb_typec_connector_notify_locked(fwnode,
+						  USB_TYPEC_CONNECTOR_UNBOUND);
+	}
+	mutex_unlock(&usb_typec_connector_lock);
+}
+EXPORT_SYMBOL_GPL(usb_typec_connector_unregister);
+
+void usb_typec_connector_register_listener(struct usb_typec_connector_listener *listener)
+{
+	struct usb_typec_connector_entry *entry;
+	enum usb_typec_connector_state state = USB_TYPEC_CONNECTOR_UNBOUND;
+
+	if (!listener || !listener->fwnode)
+		return;
+
+	mutex_lock(&usb_typec_connector_lock);
+	list_add_tail(&listener->node, &usb_typec_listeners);
+	entry = usb_typec_connector_find_locked(listener->fwnode);
+	if (entry)
+		state = entry->state;
+	if (listener->notify)
+		listener->notify(listener, state);
+	mutex_unlock(&usb_typec_connector_lock);
+}
+EXPORT_SYMBOL_GPL(usb_typec_connector_register_listener);
+
+void usb_typec_connector_unregister_listener(struct usb_typec_connector_listener *listener)
+{
+	if (!listener || !listener->fwnode)
+		return;
+
+	mutex_lock(&usb_typec_connector_lock);
+	if (!list_empty(&listener->node))
+		list_del_init(&listener->node);
+	mutex_unlock(&usb_typec_connector_lock);
+}
+EXPORT_SYMBOL_GPL(usb_typec_connector_unregister_listener);
 
 struct dentry *usb_debug_root;
 EXPORT_SYMBOL_GPL(usb_debug_root);
