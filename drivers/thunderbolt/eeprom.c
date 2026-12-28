@@ -1103,12 +1103,14 @@ static struct tb_switch *tb_eeprom_test_alloc_switch(struct kunit *test,
 	tb->nhi = nhi;
 	sw->tb = tb;
 	sw->cap_plug_events = TB_EEPROM_TEST_PLUG_CAP;
-	sw->config.max_port_number = 2;
-	sw->ports = kunit_kcalloc(test, 3, sizeof(*sw->ports), GFP_KERNEL);
+	sw->config.max_port_number = 4;
+	sw->ports = kunit_kcalloc(test, 5, sizeof(*sw->ports), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, sw->ports);
-	for (i = 0; i <= 2; i++) {
+	for (i = 0; i <= 4; i++) {
 		sw->ports[i].sw = sw;
 		sw->ports[i].port = i;
+		if (i)
+			sw->ports[i].config.type = TB_TYPE_PORT;
 	}
 
 	return sw;
@@ -1277,6 +1279,131 @@ static void tb_eeprom_test_strings_and_port_validation(struct kunit *test)
 	tb_eeprom_test_ctx = NULL;
 }
 
+/* USB4 DROM header: @len is the size of the entries that follow it */
+#define TB_EEPROM_TEST_V3(len) \
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, (len) + 3, 0
+/* Enabled lane adapter @port, linked to @peer as lane @nr */
+#define TB_EEPROM_TEST_LANE(port, peer, nr) \
+	8, 0x80 | (port), 0x80 | (nr) << 4, (peer), 0, 0, 0, 0
+#define TB_EEPROM_TEST_DISABLED(port)	2, 0xc0 | (port)
+
+/* Parse @drom on a new router, then link its lanes as tb_switch_add() does. */
+static struct tb_switch *tb_eeprom_test_link(struct kunit *test, const char *name,
+					     const u8 *drom, size_t size,
+					     int missing, int expected)
+{
+	struct tb_switch *sw = tb_eeprom_test_alloc_switch(test, name);
+
+	KUNIT_ASSERT_EQ(test, tb_switch_drom_alloc(sw, size), 0);
+	memcpy(sw->drom, drom, size);
+	KUNIT_EXPECT_EQ(test, tb_drom_parse(sw, size), expected);
+	KUNIT_EXPECT_EQ(test, !sw->drom, !!expected);
+	tb_switch_drom_free(sw);
+
+	/* tb_init_port() disables an adapter that is not implemented */
+	if (missing)
+		sw->ports[missing].disabled = true;
+	tb_switch_default_link_ports(sw);
+	return sw;
+}
+
+static void tb_eeprom_test_expect_pair(struct kunit *test, struct tb_switch *sw,
+				       int primary, int secondary)
+{
+	struct tb_port *a = &sw->ports[primary], *b = &sw->ports[secondary];
+
+	KUNIT_EXPECT_PTR_EQ(test, a->dual_link_port, b);
+	KUNIT_EXPECT_PTR_EQ(test, b->dual_link_port, a);
+	KUNIT_EXPECT_EQ(test, (u8)a->link_nr, 0);
+	KUNIT_EXPECT_EQ(test, (u8)b->link_nr, 1);
+}
+
+static void tb_eeprom_test_expect_single(struct kunit *test, struct tb_switch *sw,
+					 int port)
+{
+	KUNIT_EXPECT_NULL(test, sw->ports[port].dual_link_port);
+	KUNIT_EXPECT_EQ(test, (u8)sw->ports[port].link_nr, 0);
+}
+
+/*
+ * A lane pair that makes no sense costs only that pair: the DROM is accepted,
+ * no one-sided link is left, and ports it disables stay disabled.
+ */
+static void tb_eeprom_test_lane_pairs(struct kunit *test)
+{
+	static const u8 one_sided[] = {
+		TB_EEPROM_TEST_V3(8), TB_EEPROM_TEST_LANE(1, 2, 0),
+	};
+	/* Lane 1 is the secondary one here, unlike in the default pairing */
+	static const u8 same_nr0[] = {
+		TB_EEPROM_TEST_V3(32),
+		TB_EEPROM_TEST_LANE(1, 2, 1), TB_EEPROM_TEST_LANE(2, 1, 0),
+		TB_EEPROM_TEST_LANE(3, 4, 0), TB_EEPROM_TEST_LANE(4, 3, 0),
+	};
+	static const u8 same_nr1[] = {
+		TB_EEPROM_TEST_V3(32),
+		TB_EEPROM_TEST_LANE(1, 2, 1), TB_EEPROM_TEST_LANE(2, 1, 0),
+		TB_EEPROM_TEST_LANE(3, 4, 1), TB_EEPROM_TEST_LANE(4, 3, 1),
+	};
+	static const u8 disabled_peer[] = {
+		TB_EEPROM_TEST_V3(10),
+		TB_EEPROM_TEST_LANE(1, 2, 1), TB_EEPROM_TEST_DISABLED(2),
+	};
+	static const u8 missing_peer[] = {
+		TB_EEPROM_TEST_V3(8), TB_EEPROM_TEST_LANE(1, 2, 1),
+	};
+	/* The last entry is cut off, after a pair and a disabled port */
+	static const u8 truncated[] = {
+		TB_EEPROM_TEST_V3(19),
+		TB_EEPROM_TEST_LANE(1, 2, 0), TB_EEPROM_TEST_LANE(2, 1, 1),
+		TB_EEPROM_TEST_DISABLED(4), 1,
+	};
+	struct tb_eeprom_test_state st = { .port_type = TB_TYPE_PORT };
+	struct tb_switch *sw;
+
+	tb_eeprom_test_ctx = &st;
+	kunit_activate_static_stub(test, tb_eeprom_port_read,
+				   tb_eeprom_test_port_read_stub);
+
+	sw = tb_eeprom_test_link(test, "tb_ee_one_sided", one_sided,
+				 sizeof(one_sided), 0, 0);
+	tb_eeprom_test_expect_pair(test, sw, 1, 2);
+	tb_eeprom_test_expect_pair(test, sw, 3, 4);
+
+	sw = tb_eeprom_test_link(test, "tb_ee_same_nr0", same_nr0,
+				 sizeof(same_nr0), 0, 0);
+	tb_eeprom_test_expect_pair(test, sw, 2, 1);
+	tb_eeprom_test_expect_pair(test, sw, 3, 4);
+
+	sw = tb_eeprom_test_link(test, "tb_ee_same_nr1", same_nr1,
+				 sizeof(same_nr1), 0, 0);
+	tb_eeprom_test_expect_pair(test, sw, 2, 1);
+	tb_eeprom_test_expect_pair(test, sw, 3, 4);
+
+	sw = tb_eeprom_test_link(test, "tb_ee_disabled", disabled_peer,
+				 sizeof(disabled_peer), 0, 0);
+	KUNIT_EXPECT_FALSE(test, sw->ports[1].disabled);
+	KUNIT_EXPECT_TRUE(test, sw->ports[2].disabled);
+	tb_eeprom_test_expect_single(test, sw, 1);
+	tb_eeprom_test_expect_single(test, sw, 2);
+	tb_eeprom_test_expect_pair(test, sw, 3, 4);
+
+	sw = tb_eeprom_test_link(test, "tb_ee_missing", missing_peer,
+				 sizeof(missing_peer), 2, 0);
+	tb_eeprom_test_expect_single(test, sw, 1);
+	tb_eeprom_test_expect_single(test, sw, 2);
+	tb_eeprom_test_expect_pair(test, sw, 3, 4);
+
+	sw = tb_eeprom_test_link(test, "tb_ee_truncated", truncated,
+				 sizeof(truncated), 0, -EIO);
+	tb_eeprom_test_expect_pair(test, sw, 1, 2);
+	KUNIT_EXPECT_TRUE(test, sw->ports[4].disabled);
+	tb_eeprom_test_expect_single(test, sw, 3);
+	tb_eeprom_test_expect_single(test, sw, 4);
+
+	tb_eeprom_test_ctx = NULL;
+}
+
 static void tb_eeprom_test_short_rev3_property_and_uid(struct kunit *test)
 {
 	struct tb_switch *sw = tb_eeprom_test_alloc_switch(test, "tb_ee_prop");
@@ -1328,6 +1455,7 @@ static struct kunit_case tb_eeprom_test_cases[] = {
 	KUNIT_CASE(tb_eeprom_test_read_n_active_and_overflow),
 	KUNIT_CASE(tb_eeprom_test_copy_drom_12bit_mask),
 	KUNIT_CASE(tb_eeprom_test_strings_and_port_validation),
+	KUNIT_CASE(tb_eeprom_test_lane_pairs),
 	KUNIT_CASE(tb_eeprom_test_short_rev3_property_and_uid),
 	{ }
 };

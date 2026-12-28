@@ -317,9 +317,35 @@ static void apple_cio_lstx_hold(struct apple_cio *acio, bool h)
 }
 static void apple_cio_power_down(struct apple_cio *acio) { (void)acio; }
 static void apple_t6040_cio_router_stopped(void *p) { (void)p; }
+#define APPLE_CIO_PM_POST_S2IDLE	0
+#define APPLE_CIO_PM_POST_HIB_CLEAR	1
+#define APPLE_CIO_PM_POST_RESTART	2
+#define APPLE_CIO_PM_POST_DP		3
+
+static bool apple_cio_pm_post_busy(struct apple_cio *acio)
+{
+	(void)acio;
+	return false;
+}
+static void apple_cio_pm_post_defer(struct apple_cio *acio, unsigned int bit)
+{
+	(void)acio;
+	(void)bit;
+}
+static void apple_cio_pm_post_restart_locked(struct apple_cio *acio, bool *owed,
+					     bool *early, unsigned int *delay)
+{
+	*owed = acio->sleep_restart_owed;
+	*early = acio->sleep_aborted_early;
+	*delay = acio->sleep_t6050 ?
+		 READ_ONCE(t6050_sleep_restart_ms) :
+		 APPLE_CIO_SLEEP_RESTART_FALLBACK_MS;
+	acio->sleep_aborted_early = false;
+	acio->sleep_hibernation = false;
+}
 static bool apple_cio_sleep_tears_down(struct apple_cio *acio) { (void)acio; return tears_down_flag; }
-static void apple_cio_sleep_close_owed(struct apple_cio *acio) { assert(!forbid_blocking_lock); (void)acio; }
-static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hib) { (void)acio; (void)hib; return 0; }
+static int apple_cio_sleep_close_owed(struct apple_cio *acio) { assert(!forbid_blocking_lock); (void)acio; return 0; }
+static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hib, bool trylock) { (void)acio; (void)hib; (void)trylock; return 0; }
 static int apple_nhi_cio_suspend(struct apple_nhi *anhi) { (void)anhi; return 0; }
 static int apple_nhi_cio_resume(struct apple_nhi *anhi) { (void)anhi; return 0; }
 static bool apple_nhi_pcie_link_kept(struct apple_cio *acio) { (void)acio; return false; }
