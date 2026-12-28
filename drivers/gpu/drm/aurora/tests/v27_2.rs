@@ -2216,6 +2216,76 @@ mod suite {
     }
 
     #[test]
+    fn test_tier3_recovery_compute_bystander() {
+        use kernel::dma_fence::RawDmaFence;
+        use shim::fence_is_signaled as signaled;
+        use v27_2_rt::{
+            tier3_snapshot_failure as failure, Tier3CursorGate, COMP_EVENT_SLOTS, TIER3_DM_FS,
+        };
+        use vm::tier3_failure_status as status;
+
+        // A blamed fragment and an unfinished compute peer, as seen together on M2.
+        eqs!(
+            failure(0x27, 1, |_| 0) => Some((TIER3_DM_FS, EIO)),
+            failure(0x05, 1, |_| 0) => Some((0, ENODEV)),
+            failure(0x45, 1, |_| 0) => Some((2, ENODEV)),
+            failure(0x55, 1, |_| 0) => Some((3, ENODEV)),
+            failure(0x07, 1, |_| 0) => Some((0, EIO)),
+            failure(0x05, 1, |_| 1) => None,
+            failure(0x05, 0x00ff_ffff, |_| 0) => None,
+            failure(0x25, 1, |_| 0) => None,
+            failure(0x19, 1, |_| 0) => None,
+            failure(0x7f5, 1, |_| 0) => None,
+            failure(0, 1, |_| 0) => None
+        );
+        let fault = uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT;
+        let lost = uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST;
+        eqs!(
+            status(ENODEV, true) => Some(lost),
+            status(ENODEV, false) => None,
+            status(EIO, false) => Some(fault),
+            status(ETIMEDOUT, true) => Some(fault)
+        );
+
+        // A successful stamp after recovery must still deliver loss to just the named job.
+        let mut gate = ok!(Tier3CursorGate::new_boxed(0, 0));
+        let comp = stamp_slot!(COMP_EVENT_SLOTS[0]);
+        let peer = stamp_slot!(COMP_EVENT_SLOTS[1]);
+        let (a, sa) = ok!(comp.push(true));
+        let (b, sb) = ok!(peer.push(true));
+        let (c, sc) = ok!(comp.push(true));
+        gate.push_compute(0, sa, 1);
+        gate.push_compute(1, sb, 1);
+        gate.push_compute(0, sc, 2);
+        let (dm, err) = ok!(failure(0x05, sa, |_| 0));
+        let stamp = ok!(gate.compute_bystander_stamp(dm, sa));
+        checks!(comp.mark_entry_failed(stamp, err));
+        eqs!(
+            sa => sb,
+            gate.compute_bystander_stamp(dm, 3) => None,
+            gate.completed_compute_q(dm, 1, 0) => (0, false)
+        );
+        checks!(!signaled(a.raw()));
+        let (done, _) = gate.completed_compute_q(dm, 2, sc);
+        eqs!(comp.retire_hardirq(done, 1) => 2);
+        let (done, _) = gate.completed_compute_q(1, 1, sb);
+        eqs!(
+            peer.retire_hardirq(done, 1) => 1,
+            c4_fence_err(&a) => ENODEV.to_errno(),
+            c4_fence_err(&b) => 0,
+            c4_fence_err(&c) => 0,
+            gate.compute_bystander_stamp(dm, sa) => None
+        );
+        let wrapped = (1 << 24) + 1;
+        gate.push_compute(0, wrapped, 3);
+        eqs!(
+            gate.compute_bystander_stamp(0, 1) => Some(wrapped),
+            gate.mark_compute_flight_failed(0, 1) => Some(wrapped),
+            gate.compute_bystander_stamp(0, 1) => None
+        );
+    }
+
+    #[test]
     fn test_tier3_recovery_waits_for_peer_stamps() {
         use kernel::dma_fence::RawDmaFence;
         use shim::fence_is_signaled as signaled;

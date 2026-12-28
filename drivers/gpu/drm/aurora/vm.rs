@@ -977,12 +977,12 @@ impl Vm {
         let ptr = self.status_page_ptr();
         // SAFETY: `status_vmap` is valid for the lifetime of `Vm`.
         unsafe {
-            let _ = core::sync::atomic::AtomicI32::from_ptr(&raw mut (*ptr).error)
-                .compare_exchange(0, err.to_errno(), Ordering::Release, Ordering::Relaxed);
-            core::ptr::write_volatile(
-                &raw mut (*ptr).status,
-                uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-            );
+            let first = core::sync::atomic::AtomicI32::from_ptr(&raw mut (*ptr).error)
+                .compare_exchange(0, err.to_errno(), Ordering::Release, Ordering::Relaxed)
+                .is_ok();
+            if let Some(status) = tier3_failure_status(err, first) {
+                core::ptr::write_volatile(&raw mut (*ptr).status, status);
+            }
         }
     }
 
@@ -991,6 +991,16 @@ impl Vm {
         // SAFETY: `status_vmap` is valid for the lifetime of `Vm`.
         let st = unsafe { core::ptr::read_volatile(&raw const (*ptr).status) };
         st != uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK
+    }
+}
+
+/// One VM may have both the blamed command and a lost compute command.
+/// A later fault takes precedence, but a bystander must never erase a fault.
+pub(crate) fn tier3_failure_status(err: Error, first: bool) -> Option<u32> {
+    if err == ENODEV {
+        first.then_some(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST)
+    } else {
+        Some(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT)
     }
 }
 

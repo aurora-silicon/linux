@@ -430,6 +430,26 @@ pub(crate) fn tier3_dm_queue_for_slot(event_slot: u32) -> Option<usize> {
         .or_else(|| tier3_fs_queue_for_slot(event_slot).map(|qi| TIER3_DM_FS + qi))
 }
 
+/// A running compute job listed alongside the fault can return a completion stamp
+/// after recovery with its output missing. Report that loss without blaming its queue.
+/// There is no such evidence for an unattributed tiler or fragment job.
+pub(crate) fn tier3_snapshot_failure(
+    flags: u32,
+    target: u64,
+    completed: impl FnOnce(usize) -> u64,
+) -> Option<(usize, Error)> {
+    let detail = v27_2_abi::snapshot_detail(flags);
+    let dm = tier3_dm_queue_for_slot(detail.stamp_slot)?;
+    let err = if detail.attributed {
+        EIO
+    } else if dm < TIER3_DM_FS && !detail.tiler {
+        ENODEV
+    } else {
+        return None;
+    };
+    (flags & 1 != 0 && !Tier3CursorGate::covers(completed(dm), target)).then_some((dm, err))
+}
+
 /// A DM queue can be empty before its last stamp arrives. In particular, fragment stores
 /// are not visible until the user stamp advances. Only the normal retirement path knows
 /// which stopped commands can retire on cursor advance alone. Count remaining stamps
@@ -602,25 +622,28 @@ impl Tier3CursorGate {
         }
     }
 
+    fn compute_flight_index(&self, qi: usize, stamp: u64) -> Option<usize> {
+        (0..*self.comp_len.get(qi)?)
+            .map(|i| (self.comp_head[qi] + i) & (COMP_FLIGHT_RING - 1))
+            .find(|&idx| (self.comp_flights[qi][idx].stamp ^ stamp) & 0x00ff_ffff == 0)
+    }
+
     pub(crate) fn mark_compute_flight_failed(
         &mut self,
         qi: usize,
         stamp_val: u64,
     ) -> Option<u64> {
-        if qi >= COMP_QUEUES {
-            return None;
-        }
-        let mut i = 0;
-        while i < self.comp_len[qi] {
-            let idx = (self.comp_head[qi] + i) & (COMP_FLIGHT_RING - 1);
-            let f = &mut self.comp_flights[qi][idx];
-            if ((f.stamp as u32) & 0x00ff_ffff) == ((stamp_val as u32) & 0x00ff_ffff) {
-                f.failed = true;
-                return Some(f.stamp);
-            }
-            i += 1;
-        }
-        None
+        let idx = self.compute_flight_index(qi, stamp_val)?;
+        let f = &mut self.comp_flights[qi][idx];
+        f.failed = true;
+        Some(f.stamp)
+    }
+
+    /// A bystander still needs normal retirement. Keep any earlier ChannelError.
+    pub(crate) fn compute_bystander_stamp(&self, qi: usize, stamp: u64) -> Option<u64> {
+        let idx = self.compute_flight_index(qi, stamp)?;
+        let f = &self.comp_flights[qi][idx];
+        (!f.failed).then_some(f.stamp)
     }
 
     pub(crate) fn pop_back_compute(&mut self, qi: usize) {
@@ -5514,9 +5537,19 @@ impl Tier3Runtime {
     fn fail_command(&self, dm: usize, stamp: u64, err: Error) {
         let s = self.submit.lock();
         let vm = if dm < TIER3_DM_FS {
-            let flight = self.cursor_gate.lock().mark_compute_flight_failed(dm, stamp);
-            let stamp = flight.unwrap_or(stamp);
-            let _ = self.comp_slots[dm].mark_entry_failed(stamp, err);
+            let stamp = if err == ENODEV {
+                let flight = self.cursor_gate.lock().compute_bystander_stamp(dm, stamp);
+                let Some(stamp) = flight else { return };
+                if !self.comp_slots[dm].mark_entry_failed(stamp, err) {
+                    return;
+                }
+                stamp
+            } else {
+                let flight = self.cursor_gate.lock().mark_compute_flight_failed(dm, stamp);
+                let stamp = flight.unwrap_or(stamp);
+                let _ = self.comp_slots[dm].mark_entry_failed(stamp, err);
+                stamp
+            };
             tier3_compute_slot_of(&s.comp_slot_qi, &s.comp_slot_stamp, dm, stamp)
                 .and_then(|slot| s.comp_slot_vm[slot].as_ref())
         } else {
@@ -5537,23 +5570,13 @@ impl Tier3Runtime {
         }
     }
 
-    /// The DM queue whose command a recovery snapshot entry blames for the stop. The snapshot
-    /// lists all running work, so most entries name bystanders.
-    fn blamed_dm_queue(&self, flags: u32, target: u32) -> Option<usize> {
-        let detail = v27_2_abi::snapshot_detail(flags);
-        if !detail.attributed {
-            return None;
-        }
-        let dm = tier3_dm_queue_for_slot(detail.stamp_slot)?;
-        let fw_stamp_cpu = match dm {
+    fn completed_dm_stamp(&self, dm: usize) -> u64 {
+        let cpu = match dm {
             TIER3_DM_TA => self.ta_fw_stamp_cpu,
             _ if dm >= TIER3_DM_FS => self.fs.fw_stamp_cpu[dm - TIER3_DM_FS],
             _ => self.comp_user_stamp_cpu[dm],
         };
-        // A command that completed after all does not hold its queue.
-        let done = rd32_vol(fw_stamp_cpu as *mut u8, 0);
-        (!Tier3CursorGate::covers(Self::decode_tier3_stamp(done), u64::from(target >> 8)))
-            .then_some(dm)
+        Self::decode_tier3_stamp(rd32_vol(cpu as *mut u8, 0))
     }
 
     /// `blamed` holds the queues whose `ChannelError` was answered just before.
@@ -5630,10 +5653,14 @@ impl Tier3Runtime {
                 if (flags & 1) == 0 {
                     break;
                 }
-                let target = rd32_vol(self.control.cpu, off + 4);
-                if let Some(dm) = self.blamed_dm_queue(flags, target) {
-                    watch.blame(began.elapsed().as_millis(), dm, cursors[dm]);
-                    self.fail_command(dm, u64::from(target >> 8), EIO);
+                let target = Self::decode_tier3_stamp(rd32_vol(self.control.cpu, off + 4));
+                if let Some((dm, err)) =
+                    tier3_snapshot_failure(flags, target, |dm| self.completed_dm_stamp(dm))
+                {
+                    if err != ENODEV {
+                        watch.blame(began.elapsed().as_millis(), dm, cursors[dm]);
+                    }
+                    self.fail_command(dm, target, err);
                 }
                 if v27_2_abi::stopped_tiler(flags) && !tpc_zeroed {
                     let active_vm = self.submit.lock().render.active_render_vm.clone();
