@@ -582,9 +582,9 @@ static void t6041_from_dt(void) {
  u32 t6041_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
  u32 t6041_over_dcs6[8] = {1, 2, 4, 6, 0, 0, 0, 3};
  u32 t6041_over_soc[8] = {1, 2, 4, 5, 0, 0, 0, 4};
- u32 t6050_ok[8] = {1, 2, 4, 6, 0, 0, 0, 3};
- u32 t6050_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
- u32 t6050_over_soc[8] = {1, 2, 4, 6, 0, 0, 0, 4};
+ u32 t6050_ok[8] = {1, 4, 4, 6, 0, 2, 2, 3};
+ u32 t6050_over_dcs[8] = {1, 4, 4, 7, 0, 2, 2, 3};
+ u32 t6050_over_soc[8] = {1, 4, 4, 6, 0, 2, 2, 4};
  u32 busy[3] = {500, 160, 800};
 
  dt_warned = 0;
@@ -607,7 +607,9 @@ static void t6041_from_dt(void) {
  // T6050 rail max uses max(map[rail][top], gpu[rail], gpu_max[rail]): DCS 6 and fabric 3 from gpu_max[].
  assert(apple_clpc_dt_apply(NULL, &apple_clpc_hw_t6050, &out,
                             t6050_ok, 8, t6041_gpu_busy, 3));
- assert(dt_warned == 0 && out.gpu_busy[APPLE_CLPC_DCS][3] == 6 &&
+ assert(dt_warned == 0 && out.gpu_busy[APPLE_CLPC_DCS][1] == 4 &&
+        out.gpu_busy[APPLE_CLPC_SOC][1] == 2 &&
+        out.gpu_busy[APPLE_CLPC_DCS][3] == 6 &&
         out.gpu_busy[APPLE_CLPC_SOC][3] == 3);
  assert(!apple_clpc_dt_apply(NULL, &apple_clpc_hw_t6050, &out,
                              t6050_over_dcs, 8, t6041_gpu_busy, 3));
@@ -689,7 +691,7 @@ static void check_t8132_busy(void) {
 
 static struct apple_clpc_hw t6050_dt_hw;
 static void t6050_from_dt(void) {
- static const u8 cpu[2][4] = {{2, 4, 5, 5}, {1, 2, 2, 2}}, gpu[2][4] = {{1, 2, 4, 6}, {0, 0, 0, 3}};
+ static const u8 cpu[2][4] = {{2, 4, 5, 5}, {1, 2, 2, 2}}, gpu[2][4] = {{1, 4, 4, 6}, {0, 2, 2, 3}};
  int prev = dt_warned;
 
  dt_warned = 0;
@@ -713,10 +715,10 @@ static void check_t6050_busy(void) {
  gpu.active = false; jiffies = 6100; apple_clpc_sample(&c); assert(published == 0);
  gpu.active = true; gpu.busy_valid = true; gpu.busy = 159; jiffies = 6500;
  apple_clpc_sample(&c); assert(published == 0x01 && gpu.level == 0);
- gpu.busy = 160; jiffies = 6504; apple_clpc_sample(&c); assert(published == 0x02 && gpu.level == 1);
- gpu.busy = 499; jiffies = 6508; apple_clpc_sample(&c); assert(published == 0x02 && gpu.level == 1);
- gpu.busy = 500; jiffies = 6512; apple_clpc_sample(&c); assert(published == 0x04 && gpu.level == 2);
- gpu.busy = 799; jiffies = 6516; apple_clpc_sample(&c); assert(published == 0x04 && gpu.level == 2);
+ gpu.busy = 160; jiffies = 6504; apple_clpc_sample(&c); assert(published == 0x24 && gpu.level == 1);
+ gpu.busy = 499; jiffies = 6508; apple_clpc_sample(&c); assert(published == 0x24 && gpu.level == 1);
+ gpu.busy = 500; jiffies = 6512; apple_clpc_sample(&c); assert(published == 0x24 && gpu.level == 2);
+ gpu.busy = 799; jiffies = 6516; apple_clpc_sample(&c); assert(published == 0x24 && gpu.level == 2);
  gpu.busy = 800; jiffies = 6520; apple_clpc_sample(&c); assert(published == 0x36 && gpu.level == 3);
  gpu.busy = 100;
  for (jiffies = 6524; jiffies < 6920; jiffies += 4) {

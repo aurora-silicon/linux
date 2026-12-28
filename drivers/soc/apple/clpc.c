@@ -4997,9 +4997,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
  * 110 ns against 300 ns at state 0. Without a DT GPU busy-share ladder, the
  * fallback GPU floor holds DCS 6 and fabric 2 (matching macOS's PMP floor for
  * compute: bandwidth-bound GPU work runs about 11% slower at DCS 5). With the
- * DT ladder, saturated GPU work (>= 800 permille) lifts fabric to 3 (the top
- * T6050 fabric state, validated against @gpu_max) while lighter work stays at
- * fabric 0.
+ * DT ladder, very light work (< 160 permille) stays at DCS 1 / fabric 0,
+ * light-to-medium work (160-799 permille) uses DCS 4 / fabric 2, and
+ * saturated GPU work (>= 800 permille) lifts to DCS 6 / fabric 3 (the top
+ * T6050 fabric state, validated against @gpu_max).
  *
  * Sampling stays on time with no vote held. From a deferrable timer, a CPU
  * that went busy after an idle spell waited for the timer's own CPU to wake,
