@@ -448,6 +448,17 @@ impl Firmware {
             match step {
                 WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved, policy)?,
                 WakeStep::Bridge => {
+                    if !self.sgx_base.is_null() {
+                        self.stage_a.lock().fabric.restore(
+                            self.spec, self.sgx_size,
+                            // SAFETY: restore checks the fabric window in the bound SGX mapping.
+                            |off| unsafe { bindings::readl(self.sgx_base.add(off).cast()) },
+                            // SAFETY: the same checked offsets are used for the ordered writes.
+                            |off, val| unsafe {
+                                bindings::writel(val, self.sgx_base.add(off).cast())
+                            },
+                        );
+                    }
                     self.sksm_preboot_hw_setup()?;
                     for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
                         // SAFETY: stage_a_register_stop checked both SGX offsets.

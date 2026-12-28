@@ -818,26 +818,32 @@ mod suite {
         use sleep::FabricSnapshot;
         const BASE: usize = 0x0100_0000;
         const SIZE: u64 = 0x0100_1000;
-        let spec = ok!(chip::lookup_by_id(0x8132));
-        let (boot, mut captured) = (|off: usize| 0x8000_0000 | off as u32, 0);
-        let snap = FabricSnapshot::capture(spec, SIZE, |off| { captured += 1; boot(off) });
-        assert_eq!(captured, 29);
-        let run = |is_lost: &dyn Fn(usize) -> bool| {
-            let (mut w, mut n, mut r, last) = ([(0, 0); 5], 0, 0, Cell::new(None));
-            snap.restore(
-                spec, SIZE,
-                |o| { r += 1; last.set(Some(o)); if is_lost(o) { 0 } else { boot(o) } },
-                |o, v| { last.set(None); if let Some(s) = w.get_mut(n) { *s = (o, v); } n += 1; },
-            );
-            (r, n, w, last.get())
-        };
-        let lost = [BASE + 0x24c, BASE + 0x104, BASE + 0x600, BASE + 0xc00, BASE];
-        let (r1, n1, w1, l1) = run(&|o| lost.contains(&o));
-        let (r2, n2, w2, l2) = run(&|o| o == BASE + 0x600);
-        let (r3, n3, _, _) = run(&|_| false);
-        eqs!(n1 => lost.len(), w1 => lost.map(|o| (o, boot(o))), r1 => 30, l1 => Some(BASE),
-             n2 => 1, w2[0] => (BASE + 0x600, boot(BASE + 0x600)), r2 => 30, l2 => Some(BASE),
-             r3 => 29, n3 => 0);
+        let g17p_v27 = ok!(chip::CHIPS.iter().find(|s| s.chip_id == 0x8140 && s.is_g17p_silicon()));
+        for spec in [ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)), g17p_v27] {
+            let (boot, mut captured) = (|off: usize| 0x8000_0000 | off as u32, 0);
+            let snap = FabricSnapshot::capture(spec, SIZE, |off| { captured += 1; boot(off) });
+            assert_eq!(captured, 29);
+            let run = |is_lost: &dyn Fn(usize) -> bool| {
+                let (mut w, mut n, mut r, last) = ([(0, 0); 5], 0, 0, Cell::new(None));
+                snap.restore(
+                    spec, SIZE,
+                    |o| { r += 1; last.set(Some(o)); if is_lost(o) { 0 } else { boot(o) } },
+                    |o, v| {
+                        last.set(None);
+                        if let Some(s) = w.get_mut(n) { *s = (o, v); }
+                        n += 1;
+                    },
+                );
+                (r, n, w, last.get())
+            };
+            let lost = [BASE + 0x24c, BASE + 0x104, BASE + 0x600, BASE + 0xc00, BASE];
+            let (r1, n1, w1, l1) = run(&|o| lost.contains(&o));
+            let (r2, n2, w2, l2) = run(&|o| o == BASE + 0x600);
+            let (r3, n3, _, _) = run(&|_| false);
+            eqs!(n1 => lost.len(), w1 => lost.map(|o| (o, boot(o))), r1 => 30, l1 => Some(BASE),
+                 n2 => 1, w2[0] => (BASE + 0x600, boot(BASE + 0x600)), r2 => 30, l2 => Some(BASE),
+                 r3 => 29, n3 => 0);
+        }
     }
 
     #[test]
@@ -845,11 +851,14 @@ mod suite {
         use sleep::FabricSnapshot;
         let classic = ok!(chip::lookup_by_id(0x8132));
         let (g15s, g17p) = (ok!(chip::lookup_by_id(0x6030)), ok!(chip::lookup_by_id(0x8140)));
+        let m5 = ok!(chip::lookup_by_id(0x6050));
         let (size, mut reads, mut writes) = (0x0100_1000, 0, 0);
         let valid = FabricSnapshot::capture(classic, size, |_| 1);
         let (mut read, mut write) = (|_| { reads += 1; 0 }, |_, _| writes += 1);
         FabricSnapshot::EMPTY.restore(classic, size, &mut read, &mut write);
-        for (spec, len) in [(classic, size - 1), (g15s, 0x0100_0000), (g17p, size)] {
+        for (spec, len) in [
+            (classic, size - 1), (g15s, 0x0100_0000), (g17p, size - 1), (m5, size),
+        ] {
             let inv = FabricSnapshot::capture(spec, len, &mut read);
             inv.restore(classic, size, &mut read, &mut write);
             valid.restore(spec, len, &mut read, &mut write);

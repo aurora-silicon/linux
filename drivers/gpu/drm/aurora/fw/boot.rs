@@ -1533,6 +1533,16 @@ impl Firmware {
             )?)
         } else { None };
         self.sksm_preboot_hw_setup()?;
+        if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+            && !self.sgx_base.is_null()
+            && crate::sleep::FabricSnapshot::supported(self.spec, self.sgx_size)
+        {
+            self.stage_a.lock().fabric =
+                crate::sleep::FabricSnapshot::capture(self.spec, self.sgx_size, |off| {
+                    // SAFETY: capture checks the complete window in the live SGX mapping.
+                    unsafe { bindings::readl(self.sgx_base.add(off).cast()) }
+                });
+        }
         let rtk_pri = self.init_rtkit_instance(0, false, false)?;
         let rtk_sec = dual_asc.then(|| self.init_rtkit_instance(1, true, false)).transpose()?;
         if j813 {
