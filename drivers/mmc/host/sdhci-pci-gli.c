@@ -2133,8 +2133,9 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 	struct sdhci_host *host = slot->host;
 	struct pci_dev *pdev = chip->pdev;
 	bool skip = t6050_skip_resume_d3hot;
+	pci_bus_addr_t bus_addr;
 	u16 command, pmcsr;
-	u32 val;
+	u32 bar0 = ~0U, bar1 = ~0U, expected_bar0, val;
 	int ret;
 
 	/* A failed port restore can still reach the driver's resume callback. */
@@ -2184,6 +2185,26 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 	     (pmcsr & PCI_PM_CTRL_STATE_MASK))) {
 		gl9755_mark_dead_if_disconnected(host, pdev);
 		pci_err(pdev, "GL9755 D0 not confirmed on resume\n");
+		return -ENODEV;
+	}
+	bus_addr = pci_bus_address(pdev, 0);
+	expected_bar0 = lower_32_bits(bus_addr) & PCI_BASE_ADDRESS_MEM_MASK;
+	if (!pci_resource_len(pdev, 0) ||
+	    pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &bar0) ||
+	    PCI_POSSIBLE_ERROR(bar0) ||
+	    (bar0 & PCI_BASE_ADDRESS_MEM_MASK) != expected_bar0) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 BAR 0 unavailable on resume (%#x != %#x)\n",
+			bar0, expected_bar0);
+		return -ENODEV;
+	}
+	if ((bar0 & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64 &&
+	    (pci_read_config_dword(pdev, PCI_BASE_ADDRESS_1, &bar1) ||
+	     PCI_POSSIBLE_ERROR(bar1) ||
+	     bar1 != upper_32_bits(bus_addr))) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 BAR 0 high dword mismatch on resume (%#x != %#x)\n",
+			bar1, upper_32_bits(bus_addr));
 		return -ENODEV;
 	}
 
