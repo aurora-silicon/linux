@@ -116,6 +116,9 @@ def build_harness(mutation=None):
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
         'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
+        'reserve_kept': extract_item(rt_impl, '    fn reserve_kept('),
+        'quarantine_compute': extract_item(rt_impl, '    fn quarantine_compute('),
+        'blame': extract_item(rt_impl, '    fn blame('),
         'log_silent_hang': extract_item(rt_impl, '    fn log_silent_hang('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
@@ -249,6 +252,14 @@ def build_harness(mutation=None):
         rt_methods['withdraw'] = rt_methods['withdraw'].replace(old, '', 1)
     elif mutation == 'keep-unlink-wait-on-failed-packet':
         old = '        self.drop_unlink_waits();\n'
+        assert old in state_impl
+        state_impl = state_impl.replace(old, '', 1)
+    elif mutation == 'skip-interrupted-compute':
+        old = 'state.interrupted_compute()'
+        assert old in rt_methods['blame']
+        rt_methods['blame'] = rt_methods['blame'].replace(old, 'None::<Arc<Packet>>', 1)
+    elif mutation == 'pick-dependent-render':
+        old = '.filter(|(_, entry)| !self.computing(&entry.packet))'
         assert old in state_impl
         state_impl = state_impl.replace(old, '', 1)
     elif mutation is not None:
@@ -429,6 +440,7 @@ impl<T> KVec<T> {{
     }}
     pub fn len(&self) -> usize {{ self.0.len() }}
     pub fn is_empty(&self) -> bool {{ self.0.is_empty() }}
+    pub fn get(&self, i: usize) -> Option<&T> {{ self.0.get(i) }}
     pub fn first(&self) -> Option<&T> {{ self.0.first() }}
     pub fn last(&self) -> Option<&T> {{ self.0.last() }}
     pub fn push_within_capacity(&mut self, value: T) -> core::result::Result<(), kernel::alloc::AllocError> {{
@@ -454,10 +466,14 @@ mod mmu {{
     use super::*;
 
     pub struct VmStatus {{
+        pub guilty: AtomicBool,
         pub recorded: StdMutex<Vec<Error>>,
     }}
     impl VmStatus {{
-        pub fn new() -> Arc<Self> {{ Arc::new(Self {{ recorded: StdMutex::new(Vec::new()) }}) }}
+        pub fn new() -> Arc<Self> {{
+            Arc::new(Self {{ guilty: AtomicBool::new(false), recorded: StdMutex::new(Vec::new()) }})
+        }}
+        pub fn note_recovery_guilty(&self) {{ self.guilty.store(true, Ordering::SeqCst); }}
         pub fn record(&self, err: Error) {{ self.recorded.lock().unwrap().push(err); }}
         pub fn record_if_device_loss(&self, err: Error) {{
             if err == EIO || err == ETIMEDOUT || err == ENODEV {{
@@ -876,7 +892,10 @@ impl GpuVa {{
     fn get(&self) -> u64 {{ self.0 }}
 }}
 
+struct Blamed {{ owner: u64, stamps: [u32; 2], stopped: Option<u64> }}
+
 struct Packet {{
+    owner: u64,
     vm: mmu::Vm,
     commands: Vec<Command>,
     preempt: Option<Preempt>,
@@ -893,6 +912,7 @@ struct Packet {{
 impl Packet {{
     fn compute(vm: mmu::Vm, count: usize) -> Arc<Self> {{
         Arc::new(Self {{
+            owner: vm.id,
             vm,
             commands: vec![Command::Compute(Default::default()); count],
             preempt: Some(Preempt(0xdead_0000)),
@@ -909,6 +929,7 @@ impl Packet {{
     }}
     fn compute_no_preempt(vm: mmu::Vm) -> Arc<Self> {{
         Arc::new(Self {{
+            owner: vm.id,
             vm,
             commands: vec![Command::Compute(Default::default())],
             preempt: None,
@@ -928,6 +949,7 @@ impl Packet {{
     }}
     fn render_with_urgency(vm: mmu::Vm, rq: Arc<render::QueueRender>, urgency: u8) -> Arc<Self> {{
         Arc::new(Self {{
+            owner: vm.id,
             vm,
             commands: vec![Command::Render {{ command: Default::default(), usc: 0x1000 }}],
             preempt: None,
@@ -944,6 +966,7 @@ impl Packet {{
     }}
     fn compute_then_render(vm: mmu::Vm, rq: Arc<render::QueueRender>) -> Arc<Self> {{
         Arc::new(Self {{
+            owner: vm.id,
             vm,
             commands: vec![
                 Command::Compute(Default::default()),
@@ -1120,7 +1143,14 @@ impl DelayedWork {{
 {fw_wait}
 {vm_failed_fn}
 
+use g14_v27_2_abi::Stopped;
+{extract_item(g14_src, 'fn latch_guilty(')}
+
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) enum Stopped')}
+    {extract_item(abi, 'pub(crate) fn stopped_compute(')}
+    {extract_line(abi, 'pub(crate) const QUARANTINE_LIMIT:')}
+    {extract_item(abi, 'pub(crate) const fn quarantine_fits(')}
     {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
     pub const USAGE_IDLE_NS: i64 = 100_000_000;
@@ -2195,6 +2225,39 @@ fn test_compute_at_render_reset() {{
     assert!(s.interrupted_compute().is_none());
 }}
 
+fn test_render_timeout_with_compute() {{
+    for completed in [false, true] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let compute = Packet::compute(mmu::Vm::new(1), 1);
+        let queued = Packet::compute(mmu::Vm::new(2), 1);
+        let draw = Packet::render(mmu::Vm::new(3), render::QueueRender::new());
+        rt.submit(compute.clone()).unwrap();
+        rt.submit(queued.clone()).unwrap();
+        rt.submit(draw.clone()).unwrap();
+        let mut guard = rt.state.lock();
+        let s = guard.as_mut().unwrap();
+        s.kept.reserve(2, GFP_KERNEL).unwrap();
+        assert_eq!((s.inflight.len(), s.rendering.len()), (2, 1));
+        if completed {{
+            // The completion stamp reached memory just before the halt, ahead of the cursor.
+            s.root.compute_stamp.store(s.inflight[0].stamp.raw(), Ordering::SeqCst);
+        }}
+        let blamed = rt.blame(s, ETIMEDOUT, Stopped::Render, Some(0)).unwrap();
+        assert_eq!(blamed.owner, draw.owner);
+        assert!(s.kept(&draw));
+        assert_eq!(s.rendering[0].doomed, Some(ETIMEDOUT));
+        assert!(draw.vm.vm_status.guilty.load(Ordering::SeqCst));
+        assert_eq!(draw.vm.vm_status.errors(), [ETIMEDOUT]);
+        assert_eq!(s.kept(&compute), !completed);
+        assert_eq!(s.inflight[0].doomed, (!completed).then_some(EIO));
+        assert_eq!(compute.vm.vm_status.get(), if completed {{ 0 }} else {{ EIO.0 }});
+        assert!(!compute.vm.vm_status.guilty.load(Ordering::SeqCst));
+        assert!(!vm_failed(&queued) && !s.kept(&queued));
+        assert_eq!(s.inflight[1].doomed, None);
+    }}
+}}
+
 fn test_render_beside_compute() {{
     reset_clock();
     let rt = Runtime::new();
@@ -2246,12 +2309,18 @@ fn test_render_bypasses_only_unrelated_waiters() {{
         let a = mmu::Vm::new(1);
         let b = mmu::Vm::new(2);
         let cap = POOL_SLOTS - g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
-        rt.submit(Packet::compute(a, if empty {{ 1 }} else {{ cap - 1 }})).unwrap();
+        rt.submit(Packet::compute(a.clone(), if empty {{ 1 }} else {{ cap - 1 }})).unwrap();
         // Queue B has a sync-only packet or is waiting for a compute slot.
         let front = Packet::compute(b.clone(), usize::from(!empty));
         rt.submit(front.clone()).unwrap();
         let later = Packet::render(b, render::QueueRender::new());
         rt.submit(later.clone()).unwrap();
+        // A also has a render, but it cannot run while its own compute is live.
+        // Moving it to the front would displace the waiter without making progress.
+        let dependent = Packet::render(a, render::QueueRender::new());
+        rt.submit(dependent.clone()).unwrap();
+        assert!(!dependent.published.load(Ordering::SeqCst));
+        assert!(Arc::ptr_eq(&rt.state.lock().as_ref().unwrap().pending[0].packet, &front));
         let draw = Packet::render(mmu::Vm::new(3), render::QueueRender::new());
         rt.submit(draw.clone()).unwrap();
         assert!(draw.published.load(Ordering::SeqCst));
@@ -2745,6 +2814,7 @@ fn test_unlink_deadline_ends_with_its_last_waiting_command() {{
 }}
 
 fn main() {{
+    test_render_timeout_with_compute();
     test_compute_at_render_reset();
     test_render_beside_compute();
     test_render_bypasses_only_unrelated_waiters();
@@ -2780,7 +2850,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 34 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 35 cases passed");
 }}
 '''
 
