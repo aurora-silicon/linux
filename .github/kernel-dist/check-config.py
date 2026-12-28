@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Fail when Kconfig dropped or changed an option that a fragment sets.
+"""Fail when Kconfig dropped or changed an option that a fragment sets, or when
+the kernel lacks an option in REQUIRED.
 
 Usage: check-config.py <resolved .config> <fragment>...
 A later fragment wins over an earlier one.
 """
 import re
 import sys
+
+# What every published kernel promises its users, whatever the fragments say: the
+# microphone and camera indicator is on. Without these lines a fragment that
+# drops or changes the options would pass.
+REQUIRED = {
+    'CONFIG_CAPTURE_PRIVACY': 'y',
+    'CONFIG_CAPTURE_PRIVACY_DEFAULT_MODE': '1',
+    'CONFIG_CAPTURE_PRIVACY_PANEL_OFF_CONTINUE': 'y',
+}
 
 
 def load(path):
@@ -31,7 +41,11 @@ def mismatches(resolved, *fragments):
 
 
 if __name__ == '__main__':
-    bad = mismatches(*map(load, sys.argv[1:]))
+    resolved, *fragments = map(load, sys.argv[1:])
+    bad = mismatches(resolved, *fragments)
     if bad:
         sys.exit('::error::Kconfig did not keep these options:\n' + '\n'.join(bad))
+    bad = mismatches(resolved, REQUIRED)
+    if bad:
+        sys.exit('::error::a published kernel needs these options:\n' + '\n'.join(bad))
     print('All fragment options are set as written.')
