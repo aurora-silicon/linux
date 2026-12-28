@@ -206,11 +206,6 @@
 
 #include "t6050-kbd-backlight.dtsi"
 
-&kbd_led {
-	/* The J714s ADT pwm0/kbd-backlight brightness scale tops out at 35%. */
-	max-duty-cycle-bp = <3500>;
-};
-
 /* The MTP and its DockChannel FIFO, which carry the keyboard and trackpad */
 &mtp_mbox {
 	status = "okay";
@@ -280,6 +275,48 @@
 	apple,output-commands = /bits/ 64 <0x0019000000000000>;
 };
 
+/ {
+	aliases {
+		/* asahi-bless and the boot loader find the NVRAM partition by this alias */
+		nvram = &nvram;
+	};
+};
+
+/*
+ * The boot NOR's NVRAM partition, from the live J714s ADT: /arm-io/qspi ("qspi,qspimc",
+ * interrupt 1373, clock-ids 440, clock-gates 208, as in t6050-die0.dtsi), its spinor on CS0 at
+ * 25 MHz, and /arm-io/qspi/spinor/anvram at 0x700000, 0xc0000 bytes (12 banks of 64 KiB), the
+ * same as on the K114s, K116s and J716c. Only this partition is described, so the rest of the
+ * NOR has no device node. Single-wire, as on the K boards and the J775D: spi-nor then sends no
+ * quad-enable status write at probe.
+ *
+ * The partition is writable, as on the K boards, so aurora-bless can set the next boot.
+ * spi-apple-qspi still starts read-only and, once root opts in, admits only bounded, verified
+ * programs and 4 KiB erases of a known part inside it.
+ */
+&qspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		spi-rx-bus-width = <1>;
+		spi-tx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			nvram: partition@700000 {
+				label = "nvram";
+				reg = <0x700000 0xc0000>;
+			};
+		};
+	};
+};
+
 #include "t6050-peripherals.dtsi"
 
 /*
@@ -290,7 +327,7 @@
  *   hpm5 nub-spmi-a0 0x08 (MagSafe 3, power in only: no connector node)
  * There is no usb-drd3 and no nub-spmi-a2, so ATC3's USB chain and that bus stay
  * off. The left-front and right ports are wired as on J716s; the left-back port is in
- * t6050-j714s-left-back.dtsi.
+ * t6050-atc0-enable.dtsi.
  */
 &atc3_phy_mbox {
 	status = "disabled";
@@ -391,13 +428,13 @@
 /* Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel */
 #include "t6050-j714s-left-usb4.dtsi"
 
-/* Left-back port (ATC0) */
-#include "t6050-j714s-left-back.dtsi"
+/* Left-back port (ATC0): USB 2/3, hpm0, the USB4/Thunderbolt router and its tunnels */
+#include "t6050-atc0-enable.dtsi"
 #include "t6050-macbook-pro-14-rx-top.dtsi"
 
-/* Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. */
+/* The routers' LSTX pins: 77 (acio0), 79 (acio1) and 81 (acio2) */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 79>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
 };
 
 /*
@@ -452,6 +489,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,power-key-id = "PHPC";
 	/* macOS (J714sAP, 26A428) holds DCS 6 and fabric 2 for CPU memcpy */
 	apple,cpu-busy-floor = <6 2>;
 };
@@ -467,6 +505,7 @@
 #include "t6050-media.dtsi"
 
 #include "t6050-pro-pmp-tunables.dtsi"
+#include "t6050-pro-dram.dtsi"
 
 /* This board's own PMP properties, from the J714sAP 27.0 ADT */
 &pmp0 {
@@ -516,6 +555,8 @@
  * upscaling, so those two are listed as well.
  */
 &isp0 {
+	/* MLVNR (ispane-j714s.afpp) needs full-resolution config 7; on config 8 the stream hangs. */
+	apple,mlvnr-sensor-config = <8 7>;
 	/delete-node/ sensor-presets;
 
 	sensor-presets {
@@ -787,15 +828,7 @@
 	apple,display-method-sleep;
 };
 
-/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
-&smc {
-	apple,wake-reasons = <0 8 9 11 13 35 40 41 42 43 44 45 48>;
-	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "charger", "wifibt",
-				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
-				  "USB2_plug", "USB2_wake", "aupo", "rtc";
-	/* Woken for one of these alone, the system sleeps again without user space */
-	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
-};
+#include "t6050-laptop-wake-reasons.dtsi"
 
 /*
  * Sound through the AOP, as on J813: its audio service runs the serializers, the

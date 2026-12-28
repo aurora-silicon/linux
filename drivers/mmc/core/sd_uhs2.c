@@ -77,6 +77,10 @@ static int sd_uhs2_power_off(struct mmc_host *host)
 
 	/* For consistency, let's restore the initial timing. */
 	host->ios.timing = MMC_TIMING_LEGACY;
+
+	/* Let the slot discharge, as mmc_power_off() does */
+	mmc_delay_us(host->ios.power_off_delay_us);
+
 	return 0;
 }
 

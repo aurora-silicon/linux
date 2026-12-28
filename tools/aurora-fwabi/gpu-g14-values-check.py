@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check single values the M1/M2 27.2 GPU driver writes against macOS, and its 13.5 layout constants.
 
-drivers/gpu/drm/asahi/gpu-g14-values.json holds words the macOS 27.2 GPU driver
+tools/aurora-fwabi/facts/asahi/gpu-g14-values.json holds words the macOS 27.2 GPU driver
 writes. Each driver constant in WORDS must be the value macOS writes at the
 place the driver writes it, in an access of the same width.
 
@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DIR = 'drivers/gpu/drm/asahi'
-FACTS = f'{DIR}/gpu-g14-values.json'
+FACTS = 'tools/aurora-fwabi/facts/asahi/gpu-g14-values.json'
 ABI, RUN, RENDER = 'g14_v27_2_abi.rs', 'gpu/v27_2.rs', 'g14_v27_2_render.rs'
 FILES = (ABI, RUN, RENDER)
 

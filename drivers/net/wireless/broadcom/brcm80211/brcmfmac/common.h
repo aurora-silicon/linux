@@ -29,6 +29,7 @@ struct brcmf_mp_global_t {
 };
 
 extern struct brcmf_mp_global_t brcmf_mp_global;
+extern int brcmf_awdl_enable;
 
 /**
  * struct brcmf_mp_device - Device module parameters.
@@ -44,7 +45,6 @@ extern struct brcmf_mp_global_t brcmf_mp_global;
  */
 struct brcmf_mp_device {
 	bool		p2p_enable;
-	bool		awdl_enable;
 	unsigned int	feature_disable;
 	int		fcmode;
 	bool		roamoff;

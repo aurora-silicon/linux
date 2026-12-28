@@ -1601,9 +1601,33 @@ static void atcphy_test_t8132_system_suspend(struct kunit *test)
 	atcphy->t8132_ss = true;
 	dev_set_drvdata(atcphy->dev, atcphy);
 
+	/* A charger's cable sets an orientation and no mode: nothing to finish */
+	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	KUNIT_ASSERT_EQ(test, atcphy_set_orientation(atcphy, atcphy->swap_lanes ?
+						     TYPEC_ORIENTATION_NORMAL :
+						     TYPEC_ORIENTATION_REVERSE), 0);
+	KUNIT_ASSERT_TRUE(test, atcphy->mode_dirty);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+
+	/* A mode still to be entered, a PIPE failure or a powered block is */
 	atcphy->mode_dirty = true;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
 	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy->pipe_dirty = true;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	atcphy->pipe_dirty = false;
+	atcphy->t8132_common_owned = true;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, atcphy->t8132_suspended);
+	atcphy->t8132_common_owned = false;
 	atcphy->mode_dirty = false;
 
 	/* With DWC3 held in reset, nothing holds the domain */
@@ -2856,17 +2880,29 @@ static void atcphy_test_t8152_cio_idle(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy_cio_idle(atcphy));
 }
 
+static u32 atcphy_test_usb2_mode(struct apple_atcphy *atcphy)
+{
+	return readl(atcphy->regs.usb2phy + USB2PHY_USBCTL) & USB2PHY_USBCTL_USB_MODE;
+}
+
+/* Whether the eUSB2 PHY was reset since the last call. */
+static bool atcphy_test_usb2_was_reset(struct apple_atcphy *atcphy)
+{
+	u32 ctl = readl(atcphy->regs.usb2evt + ATCPHY_EVT_USB2_CTL);
+
+	writel(0, atcphy->regs.usb2evt + ATCPHY_EVT_USB2_CTL);
+	return ctl == (ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN);
+}
+
 /*
- * T8152 Type-C eUSB2 hotplug reset: leaves a live boot connection untouched,
- * resets the eUSB2 PHY after a disconnect->reconnect cycle, and resets on
- * initial attach when HOSTDISCONNECT is latched (port empty at boot).
+ * T8152 Type-C USB2 side: a host that starts without a partner sees nothing on
+ * USB2 until the mux is done with the lanes, the orientation alone does not let
+ * it go, and it is reset once per partner.
  */
-static void atcphy_test_t8152_usb2_hotplug_reset(struct kunit *test)
+static void atcphy_test_t8152_usb2_follows_mux(struct kunit *test)
 {
 	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
 	void *usb2phy_buf, *usb2evt_buf;
-	void __iomem *usb2phy;
-	void __iomem *usb2evt;
 	u32 sig_host = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
 		       USB2PHY_SIG_VBUSDET_FORCE_EN;
 
@@ -2874,38 +2910,100 @@ static void atcphy_test_t8152_usb2_hotplug_reset(struct kunit *test)
 	usb2evt_buf = kunit_kzalloc(test, 0x40, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, usb2phy_buf);
 	KUNIT_ASSERT_NOT_NULL(test, usb2evt_buf);
-	usb2phy = (__force void __iomem *)usb2phy_buf;
-	usb2evt = (__force void __iomem *)usb2evt_buf;
 	atcphy->cio_only = true;
-	atcphy->regs.usb2phy = usb2phy;
-	atcphy->regs.usb2evt = usb2evt;
+	atcphy->usb2_follows_mux = true;
+	atcphy->regs.usb2phy = (__force void __iomem *)usb2phy_buf;
+	atcphy->regs.usb2evt = (__force void __iomem *)usb2evt_buf;
 	mutex_init(&atcphy->lock);
+	writel(USB2PHY_USBCTL_RUN, atcphy->regs.usb2phy + USB2PHY_USBCTL);
+	writel(1, atcphy->regs.usb2evt + USB2EVT_UTMI_CNT);
 
-	/* Live boot connection (HOSTDISCONNECT clear): no reset on initial orientation */
-	writel(USB2PHY_USBCTL_RUN, usb2phy + USB2PHY_USBCTL);
-	writel(sig_host, usb2phy + USB2PHY_SIG);
-	writel(1, usb2evt + USB2EVT_UTMI_CNT);
+	/* The host starts before the partner is known: clocked, but isolated */
+	scoped_guard(mutex, &atcphy->lock)
+		atcphy_cio_usb2_host_start(atcphy);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb2_mode(atcphy), (u32)USB2PHY_USBCTL_ISOLATION);
+	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.usb2phy + USB2PHY_CTL),
+			(u32)USB2PHY_CTL_APB_RESET_N);
+
+	/* Neither the orientation nor a mux without a data partner lets it go */
 	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NORMAL), 0);
-	KUNIT_EXPECT_EQ(test, readl(usb2evt + ATCPHY_EVT_USB2_CTL), 0U);
+	atcphy_cio_usb2_mux_done(atcphy, false, true);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_usb2_was_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb2_mode(atcphy), (u32)USB2PHY_USBCTL_ISOLATION);
 
-	/* Unplug marks reset pending; replug re-initializes the eUSB2 PHY */
+	atcphy_cio_usb2_mux_done(atcphy, true, true);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb2_mode(atcphy), (u32)USB2PHY_USBCTL_RUN);
+	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.usb2phy + USB2PHY_SIG) & sig_host, sig_host);
+
+	/* A later mode of the same partner leaves a live connection alone */
+	atcphy_cio_usb2_mux_done(atcphy, true, true);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_usb2_was_reset(atcphy));
+
+	/* A new host with the partner still there: reset, and running at once */
+	scoped_guard(mutex, &atcphy->lock)
+		atcphy_cio_usb2_host_start(atcphy);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb2_mode(atcphy), (u32)USB2PHY_USBCTL_RUN);
+
+	/* Unplug and replug: isolated once, and let go when the mux is done, not before */
 	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NONE), 0);
-	KUNIT_EXPECT_TRUE(test, atcphy->usb2_need_reset);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb2_mode(atcphy), (u32)USB2PHY_USBCTL_ISOLATION);
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NONE), 0);
 	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_REVERSE), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_usb2_was_reset(atcphy));
+	atcphy_cio_usb2_mux_done(atcphy, true, true);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb2_mode(atcphy), (u32)USB2PHY_USBCTL_RUN);
 	KUNIT_EXPECT_FALSE(test, atcphy->usb2_need_reset);
-	KUNIT_EXPECT_EQ(test, readl(usb2phy + USB2PHY_USBCTL) & USB2PHY_USBCTL_USB_MODE,
-			(u32)USB2PHY_USBCTL_RUN);
-	KUNIT_EXPECT_EQ(test, readl(usb2phy + USB2PHY_CTL), (u32)USB2PHY_CTL_APB_RESET_N);
-	KUNIT_EXPECT_EQ(test, readl(usb2phy + USB2PHY_SIG) & sig_host, sig_host);
-	KUNIT_EXPECT_EQ(test, readl(usb2evt + ATCPHY_EVT_USB2_CTL),
-			(u32)(ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN));
 
-	/* First hotplug into a port that was empty at boot (HOSTDISCONNECT latched) */
-	writel(0, usb2evt + ATCPHY_EVT_USB2_CTL);
-	writel(sig_host | USB2PHY_SIG_HOSTDISCONNECT, usb2phy + USB2PHY_SIG);
-	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NORMAL), 0);
-	KUNIT_EXPECT_EQ(test, readl(usb2evt + ATCPHY_EVT_USB2_CTL),
-			(u32)(ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN));
+	/* A PHY that has latched a disconnect needs the reset as well */
+	writel(sig_host | USB2PHY_SIG_HOSTDISCONNECT, atcphy->regs.usb2phy + USB2PHY_SIG);
+	atcphy_cio_usb2_mux_done(atcphy, true, true);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	/* The PHY drops the latch in the reset, this memory does not */
+	writel(sig_host, atcphy->regs.usb2phy + USB2PHY_SIG);
+	/* This is how the display of an unplugged monitor is released: the port is empty */
+	atcphy_cio_usb2_mux_done(atcphy, false, true);
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NONE), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb2_mode(atcphy), (u32)USB2PHY_USBCTL_ISOLATION);
+
+	/* Lanes that fail do not hold USB2 back, nor reset it at every attempt */
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NONE), 0);
+	atcphy_cio_usb2_mux_done(atcphy, true, false);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	atcphy_cio_usb2_mux_done(atcphy, true, false);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_usb2_was_reset(atcphy));
+	/*
+	 * Once they are there, the partner is to look for SuperSpeed again. The
+	 * port driver takes the lanes through SAFE before it tries again.
+	 */
+	atcphy_cio_usb2_mux_done(atcphy, false, true);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_usb2_was_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_REVERSE), 0);
+	atcphy_cio_usb2_mux_done(atcphy, true, true);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	atcphy_cio_usb2_mux_done(atcphy, true, true);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_usb2_was_reset(atcphy));
+	/* The next partner is reset once, whatever became of the last one */
+	atcphy_cio_usb2_mux_done(atcphy, true, false);
+	atcphy_cio_usb2_mux_done(atcphy, false, true);
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NONE), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	atcphy_cio_usb2_mux_done(atcphy, true, true);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_usb2_was_reset(atcphy));
+	atcphy_cio_usb2_mux_done(atcphy, true, true);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_usb2_was_reset(atcphy));
+
+	/* No Type-C mux would ever let the USB2 side go */
+	atcphy->usb2_follows_mux = false;
+	atcphy->usb2_partner = false;
+	scoped_guard(mutex, &atcphy->lock)
+		atcphy_cio_usb2_host_start(atcphy);
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb2_mode(atcphy), (u32)USB2PHY_USBCTL_RUN);
 }
 
 static int atcphy_test_t8152_lock_ok(struct apple_atcphy *atcphy)
@@ -3111,7 +3209,7 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_tbt_and_usb4_pipe),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_lane),
 	KUNIT_CASE(atcphy_test_t8152_cio_idle),
-	KUNIT_CASE(atcphy_test_t8152_usb2_hotplug_reset),
+	KUNIT_CASE(atcphy_test_t8152_usb2_follows_mux),
 	KUNIT_CASE(atcphy_test_t8152_pipe_pending_rollback),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_park_fail),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_port_off_fail),
