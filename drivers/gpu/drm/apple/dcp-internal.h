@@ -122,8 +122,11 @@ struct iomfb_atomic_input {
 	u64 iova[SWAP_SURFACES];
 	/* The primary plane is in the commit, on the CRTC and visible with a framebuffer */
 	bool primary_shown;
-	/* Only the primary plane is attached to the CRTC (no overlays or cursor) */
-	bool primary_only;
+	/*
+	 * The primary plane is attached to the CRTC and any other attached
+	 * plane is a hardware cursor (no non-cursor overlays).
+	 */
+	bool primary_or_cursor_only;
 	/* Primary plane FB_DAMAGE_CLIPS present and smaller than a mini-LED zone */
 	bool primary_subzone_damage;
 	u32 primary_damage_px;
@@ -1629,6 +1632,11 @@ struct apple_dcp {
 	bool v27_idle_submitting;
 	bool v27_idle_dma_pinned;
 	bool v27_idle_swap_pending;
+	/*
+	 * True once a non-BLM idle-cache swap replaces slot 0 until a
+	 * displayed normal swap restores slot 0 (or firmware reset).
+	 */
+	bool v27_idle_slot0_dirty;
 	u64 v27_idle_release_seq;
 	bool v27_idle_unavailable;
 	bool v27_idle_in_flight;
@@ -2480,6 +2488,7 @@ const struct drm_edid *dcp_firmware_edid(struct apple_dcp *dcp, u64 *generation,
 bool iomfb_scanout_set_indicator_h17p(struct apple_dcp *dcp,
 				      struct dcp_indicator_frame *frame, bool *was_shown);
 void iomfb_prepare_cursor_h17p(struct apple_dcp *dcp);
+void iomfb_prepare_idle_exit_v27(struct apple_dcp *dcp);
 void iomfb_cursor_off_h17p(struct apple_dcp *dcp, bool off);
 void iomfb_overlay_off_h17p(struct apple_dcp *dcp, u32 slot, bool off);
 bool iomfb_scanout_keeps_surface_h17p(struct apple_dcp *dcp, u32 swap_enabled);
@@ -2785,7 +2794,9 @@ static inline u32 dcp_v27_prc_property(const struct apple_dcp *dcp)
 static inline bool dcp_v27_idle_edr_active(const struct apple_dcp *dcp)
 {
 	return READ_ONCE(dcp->output_edr) ||
-	       READ_ONCE(dcp->edr_hm) > DCP_EDR_UNITY;
+	       READ_ONCE(dcp->edr_hm) > DCP_EDR_UNITY ||
+	       READ_ONCE(dcp->edr_ramping) ||
+	       READ_ONCE(dcp->v27_blm_edr);
 }
 
 static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)

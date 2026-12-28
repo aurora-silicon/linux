@@ -260,7 +260,7 @@ void iomfb_v27_blm_clear_pending_skip(struct apple_dcp *dcp);
 void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode,
 			      const struct drm_display_mode *phys_mode,
-			      bool primary_only,
+			      bool primary_or_cursor_only,
 			      bool color_mgmt_changed,
 			      bool primary_subzone_damage,
 			      u32 primary_damage_px,

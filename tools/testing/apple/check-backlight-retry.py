@@ -56,6 +56,7 @@ prefix = r'''
 #include <string.h>
 typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;
 #define U16_MAX 65535U
+#define BIT(n) (1UL << (n))
 #define READ_ONCE(x) (x)
 #define min(a,b) ((a)<(b)?(a):(b))
 #define max(a,b) ((a)>(b)?(a):(b))
@@ -84,7 +85,7 @@ struct iomfb_transaction {
  void (*release)(struct iomfb_transaction *);
 };
 struct apple_dcp {
- bool crashed,ext26_control_pending;int fw_compat;void *dev;struct work_struct bl_update_wq,vblank_wq;
+ bool crashed,ext26_control_pending,v27_idle_slot0_dirty;int fw_compat,v27_idle_lock;void *dev;struct work_struct bl_update_wq,vblank_wq;
  struct {int lock;struct dcp_backlight_state state;} backlight;
  struct {bool pending;} present_state_h17p;
  struct {int lock;bool stopped,backlight_queued;struct iomfb_transaction *active;
