@@ -924,12 +924,13 @@ static void dcp_v27_hdmi_irq_disable(struct apple_dcp *dcp, struct dcp_v27_sleep
 	s->ext_hdmi_irq_disabled = true;
 }
 
-static void dcp_v27_hdmi_irq_enable(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
+static bool dcp_v27_hdmi_irq_enable(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
 {
 	if (!s || !dcp->hdmi_hpd_irq || !s->ext_hdmi_irq_disabled)
-		return;
+		return false;
 	s->ext_hdmi_irq_disabled = false;
 	enable_irq(dcp->hdmi_hpd_irq);
+	return true;
 }
 
 /*
@@ -963,7 +964,10 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	 */
 	if (!s || s->phase != V27_FAILED)
 		dcp_fabric_hdmi_converter_idle(dcp);
-	dcp_v27_hdmi_irq_enable(dcp, s);
+	/* An empty port had no link to restore. Sample it after unmasking HPD. */
+	if (dcp_v27_hdmi_irq_enable(dcp, s) && !hdmi && s->phase == V27_LIVE &&
+	    !dcp_ext_idle_failed_dark(dcp))
+		dcp_hdmi_replay_plug(dcp);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
