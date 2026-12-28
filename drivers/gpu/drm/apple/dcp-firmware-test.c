@@ -2107,6 +2107,47 @@ static void dcp_firmware_clock_disp_bases(struct kunit *test)
  * degradation, and the static DISPEXT0 S2R power layout so deep sleep can
  * stop and restart it cleanly.
  */
+static void dcp_firmware_27_t8142_idle_cache(struct kunit *test)
+{
+	static const char internal[] = "apple,t8142-dcp\0apple,dcp";
+	static const char external[] = "apple,t8142-dcpext\0apple,dcpext";
+	struct property compatible = {
+		.name = "compatible", .length = sizeof(internal), .value = (void *)internal,
+	};
+	struct device_node node = { .properties = &compatible };
+	struct device dev = {
+		.init_name = "dcp-firmware-test",
+		.of_node = &node,
+		.driver = &apple_platform_driver.driver,
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&dev);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	dcp->hw = *hw;
+	dcp->main_display = true;
+	dcp->panel.width_mm = 1;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_ASSERT_TRUE(test, dcp_has_panel(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+
+	/* A mini-LED panel without calibration or a known property stays off. */
+	dcp->panel.has_mini_led = true;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->panel.has_mini_led = false;
+
+	/* Firmware 26 has no such call. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+
+	compatible.length = sizeof(external);
+	compatible.value = (void *)external;
+	hw = of_device_get_match_data(&dev);
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	KUNIT_EXPECT_FALSE(test, hw->v27_idle_cache);
+}
+
 static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 {
 	static const char reg_names[] =
@@ -2343,6 +2384,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
 	KUNIT_CASE(dcp_firmware_27_h17p_variant),
 	KUNIT_CASE(dcp_firmware_h17p_pin_needs_26),
+	KUNIT_CASE(dcp_firmware_27_t8142_idle_cache),
 	KUNIT_CASE(dcp_firmware_27_t8140_external_profile),
 	KUNIT_CASE(dcp_firmware_clock_disp_bases),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
