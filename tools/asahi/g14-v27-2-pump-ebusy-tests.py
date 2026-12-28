@@ -2173,6 +2173,28 @@ fn test_urgent_packet_preempting_ring_wait_gets_own_deadline() {{
     assert!(pkt_c.outcome().is_none());
 }}
 
+fn test_compute_at_render_reset() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let a = Packet::compute(mmu::Vm::new(1), 1);
+    let b = Packet::compute(mmu::Vm::new(2), 1);
+    rt.submit(a.clone()).unwrap();
+    rt.submit(b.clone()).unwrap();
+    let mut guard = rt.state.lock();
+    let s = guard.as_mut().unwrap();
+    assert_eq!(s.inflight.len(), 2);
+    assert!(Arc::ptr_eq(&s.interrupted_compute().unwrap(), &a));
+    s.inflight[0].doomed = Some(ETIMEDOUT);
+    assert!(s.interrupted_compute().is_none(), "the next job has not started");
+    s.inflight[0].doomed = None;
+    s.root.compute_stamp.store(s.inflight[0].stamp.raw(), Ordering::SeqCst);
+    assert!(s.interrupted_compute().is_none(), "the queue cursor can lag completion");
+    s.retired_total = s.inflight[0].ordinal;
+    assert!(Arc::ptr_eq(&s.interrupted_compute().unwrap(), &b));
+    s.retired_total = s.inflight[1].ordinal;
+    assert!(s.interrupted_compute().is_none());
+}}
+
 fn test_render_beside_compute() {{
     reset_clock();
     let rt = Runtime::new();
@@ -2723,6 +2745,7 @@ fn test_unlink_deadline_ends_with_its_last_waiting_command() {{
 }}
 
 fn main() {{
+    test_compute_at_render_reset();
     test_render_beside_compute();
     test_render_bypasses_only_unrelated_waiters();
     test_cross_vm_only_in_both_directions();

@@ -1277,6 +1277,17 @@ impl State {
         }
     }
 
+    /// At phase 1 the firmware has stopped every queue. The compute queue runs
+    /// in order, so only its first unretired command can have lost writes. A
+    /// completion stamp already present before the restart is still valid.
+    fn interrupted_compute(&self) -> Option<Arc<Packet>> {
+        let head = self.inflight.iter().find(|f| f.ordinal > self.retired_total)?;
+        if head.doomed.is_some() || self.root.queue().1 >= head.stamp {
+            return None;
+        }
+        Some(head.packet.clone())
+    }
+
     fn computing(&self, packet: &Packet) -> bool {
         self.inflight.iter().any(|f| f.packet.vm.same_as(&packet.vm))
     }
@@ -2009,7 +2020,7 @@ impl Runtime {
 
     /// Copies a retired render's stamps from the kernel's pairs to its user destinations,
     /// before its slots can be reused, its fence signalled or anything published behind it
-    /// (a compute waits for every render to retire on the host, `pump`; a following render's
+    /// (a compute waits for renders in its VM to retire on the host, `pump`; a following render's
     /// fragment for its predecessor, `retire_render_head`).
     fn publish_render_stamps(&self, state: &State, flight: &RenderFlight) {
         let requested = flight.packet.render_timestamp_addresses(flight.index);
@@ -2149,7 +2160,7 @@ impl Runtime {
 
     /// Fails a packet the firmware stopped, once none of its commands is in a queue: its
     /// unpublished commands are withdrawn, and its VM records the error (the client sees a
-    /// lost context). Other clients' work is not touched.
+    /// lost context). This also applies to work interrupted by a full reset.
     ///
     /// A stopped command left its queue without a completion stamp: that proves queue progress,
     /// not that the GPU no longer reaches its memory (the G16 rule, `Retirement::Aborted`). So
@@ -2202,6 +2213,14 @@ impl Runtime {
         state.kept.push_within_capacity(packet.clone()).map_err(|_| EIO)
     }
 
+    fn quarantine_compute(&self, state: &mut State, packet: &Arc<Packet>, error: Error) -> Result {
+        self.reserve_kept(state, packet)?;
+        for flight in state.inflight.iter_mut().filter(|f| Arc::ptr_eq(&f.packet, packet)) {
+            flight.doomed.get_or_insert(error);
+        }
+        Ok(())
+    }
+
     /// Marks the work the firmware's snapshot named (`g14_v27_2_abi::Attribution`): the
     /// published render pair, or the compute command with that completion stamp and the rest of
     /// its packet. Err(EIO) if that work is no longer tracked: the caller then fails all work.
@@ -2209,6 +2228,14 @@ impl Runtime {
              render_index: Option<usize>) -> Result<Blamed> {
         let blamed = match work {
             Stopped::Render => {
+                // A fragment timeout can leave partial compute output even
+                // when the snapshot lists only the render and the compute
+                // stamp arrives after restart. Report the loss before resume.
+                // The interrupted client did not cause the reset.
+                if let Some(packet) = state.interrupted_compute() {
+                    self.quarantine_compute(state, &packet, EIO)?;
+                    if let Some(status) = packet.vm.status() { status.record(EIO); }
+                }
                 // The active renders share a DRM queue and buffer. On error,
                 // retain both scenes and report loss of their shared VM.
                 for index in 0..state.rendering.len() {
@@ -2227,11 +2254,7 @@ impl Runtime {
                 let Some((packet, stopped)) = g14_v27_2_abi::stopped_compute(flights, state.retired_total, stamp)
                     .map(|i| (state.inflight[i].packet.clone(), state.inflight[i].ordinal))
                     else { return Err(EIO); };
-                self.reserve_kept(state, &packet)?;
-                let owned = |f: &&mut Inflight| Arc::ptr_eq(&f.packet, &packet);
-                for flight in state.inflight.iter_mut().filter(owned) {
-                    flight.doomed.get_or_insert(error);
-                }
+                self.quarantine_compute(state, &packet, error)?;
                 latch_guilty(&packet, error);
                 Blamed { owner: packet.owner, stamps: [stamp, state.queue_stamp()],
                          stopped: Some(stopped) }
@@ -2725,7 +2748,7 @@ impl Runtime {
                 if g14_v27_2_abi::command_timeout_action(phase) == g14_v27_2_abi::TimeoutAction::Recover {
                     // The firmware has a round open whose event was not seen. Recovery blames
                     // the command it names by stamp, which need not be this front one, and
-                    // fails only that client; the others' work resumes after phase 0.
+                    // fails affected packets. Queued work resumes after phase 0.
                     match self.recover(state, ETIMEDOUT, -1) {
                         Ok(true) => continue,
                         Ok(false) => {}
