@@ -714,6 +714,34 @@ static void cp_core_panel_off_raise_dark(struct kunit *test)
 	capture_privacy_release(h);
 }
 
+/* Locking strict mode can revoke a stream kept across a blank. */
+static void cp_core_lock_after_blank(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *h;
+	unsigned int shows;
+
+	cp_lit(test, ctx);
+	h = cp_acq(ctx, CAPTURE_PRIVACY_MIC);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
+	capture_privacy_output_lost(&ctx->fake.p);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, CAPTURE_PRIVACY_MIC);
+	shows = ctx->fake.shows;
+
+	KUNIT_EXPECT_EQ(test, cp_mode_set("2", NULL), 0);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, shows + 1);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, 0U);
+	capture_privacy_output_ready(&ctx->fake.p);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, shows + 1);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, 0U);
+	capture_privacy_release(h);
+}
+
 /* The position hint moves the running indicator like a style change: same request, no gap. */
 static void cp_core_position_hint(struct kunit *test)
 {
@@ -1666,6 +1694,7 @@ static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_async_lost_during_wait),
 	KUNIT_CASE(cp_core_panel_off_knob),
 	KUNIT_CASE(cp_core_panel_off_raise_dark),
+	KUNIT_CASE(cp_core_lock_after_blank),
 	KUNIT_CASE(cp_core_style_flip_active),
 	KUNIT_CASE(cp_core_position_hint),
 	KUNIT_CASE(cp_core_dark_revoke_clears_continued),

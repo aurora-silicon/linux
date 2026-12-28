@@ -489,7 +489,7 @@ static void cp_event(struct work_struct *work)
 	unsigned int lost, ready, raise, policy, uncovered;
 	unsigned long flags;
 	u32 revoked;
-	bool lit, clear, raised = false, rearm = false;
+	bool lit, clear, rearm = false;
 
 	guard(mutex)(&panel->ctl);
 	if (cp_no_indicator(panel->provider)) {
@@ -543,10 +543,16 @@ static void cp_event(struct work_struct *work)
 	/* Defer a mode raise until any in-flight admission settles in cp_finish(). */
 	if (raise != panel->raise_done && !panel->sm.pending) {
 		panel->raise_done = raise;
-		raised = true;
 		/* Only captures admitted while the mode was off need a confirmation now. */
 		if (panel->sm.uncovered)
 			rearm |= cp_sm_mode_raised(&panel->sm);
+		/* A raise while dark can revoke the last kind. Check for a clear afterwards. */
+		if (!lit) {
+			spin_unlock_irqrestore(&panel->lock, flags);
+			cp_dark(panel, false);
+			wake_up_all(&panel->wq);
+			spin_lock_irqsave(&panel->lock, flags);
+		}
 	}
 	if (ready != panel->ready_done && lit) {
 		panel->ready_done = ready;
@@ -559,12 +565,6 @@ static void cp_event(struct work_struct *work)
 		return;
 	if (clear && panel->provider)
 		cp_show(panel, NULL);
-	/* Raised while dark: the captures it found are held only as the panel-off rule allows. */
-	if (raised && !lit) {
-		cp_dark(panel, false);
-		wake_up_all(&panel->wq);
-		return;
-	}
 	if (!rearm || !lit)
 		return;
 	/* Strict with nothing able to confirm: the running captures are not covered. */
