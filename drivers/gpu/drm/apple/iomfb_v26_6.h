@@ -8,6 +8,8 @@
 #ifndef __APPLE_IOMFB_V26_6_H__
 #define __APPLE_IOMFB_V26_6_H__
 
+#include <linux/errno.h>
+#include <linux/kconfig.h>
 #include <linux/types.h>
 
 struct apple_dcp;
@@ -18,6 +20,7 @@ struct drm_atomic_commit;
 struct drm_crtc;
 struct drm_crtc_state;
 
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
 /* Platform probe: firmware identity, boot loader handoff, PMP acknowledgment. */
 int iomfb_v26_6_probe(struct apple_dcp *dcp);
 /* Component bind: the running DCP's RTKit session. */
@@ -50,5 +53,63 @@ struct apple_rtkit *dcp_v26_rtkit(struct apple_dcp *dcp);
 int dcp_v26_sleep_suspend(struct apple_dcp *dcp);
 int dcp_v26_sleep_resume(struct apple_dcp *dcp);
 bool dcp_v26_sleep_stopped(struct apple_dcp *dcp);
+#else
+/* DCP_FIRMWARE_V_26_6 is never selected: see apple_t8122_25g83_firmware(). */
+static inline int iomfb_v26_6_probe(struct apple_dcp *dcp)
+{
+	return -ENODEV;
+}
+
+static inline int iomfb_v26_6_bind(struct apple_dcp *dcp)
+{
+	return -ENODEV;
+}
+
+static inline void iomfb_v26_6_unbind(struct apple_dcp *dcp) { }
+
+static inline int iomfb_v26_6_start(struct apple_dcp *dcp)
+{
+	return -ENODEV;
+}
+
+static inline int iomfb_v26_6_atomic_check(struct apple_dcp *dcp, struct drm_crtc *crtc,
+					   struct drm_atomic_commit *state)
+{
+	return -ENODEV;
+}
+
+static inline int iomfb_v26_6_modeset(struct apple_dcp *dcp,
+				      struct drm_crtc_state *crtc_state)
+{
+	return -ENODEV;
+}
+
+static inline void iomfb_v26_6_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
+				     struct drm_atomic_commit *state) { }
+
+static inline void iomfb_v26_6_poweron(struct apple_dcp *dcp) { }
+
+static inline void iomfb_v26_6_poweroff(struct apple_dcp *dcp) { }
+
+static inline struct apple_rtkit *dcp_v26_rtkit(struct apple_dcp *dcp)
+{
+	return NULL;
+}
+
+static inline int dcp_v26_sleep_suspend(struct apple_dcp *dcp)
+{
+	return -ENODEV;
+}
+
+static inline int dcp_v26_sleep_resume(struct apple_dcp *dcp)
+{
+	return -ENODEV;
+}
+
+static inline bool dcp_v26_sleep_stopped(struct apple_dcp *dcp)
+{
+	return false;
+}
+#endif
 
 #endif /* __APPLE_IOMFB_V26_6_H__ */

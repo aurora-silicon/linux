@@ -5,6 +5,7 @@
 #include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
+#include <linux/pm.h>
 #include <linux/workqueue.h>
 
 #define APPLE_SOC_EDAC_NAME	"apple_soc_edac"
@@ -82,9 +83,12 @@ struct apple_soc_edac_irq {
 	unsigned int retries;
 	unsigned int backoff_ms;
 	unsigned long armed_jiffies;
-	/* Protects irq_enabled and serializes enable_irq / disable_irq_nosync. */
+	/* Protects retries, backoff_ms, irq_enabled, suspended, rearm defer, and IRQ mask ops. */
 	struct mutex irq_lock;
 	bool irq_enabled;
+	bool suspended;
+	unsigned int pending_backoff_ms;
+	unsigned int deferred_backoff_ms;
 	struct delayed_work rearm;
 	/* The DT lists this source as latched by a wake from system sleep. */
 	bool wake_latched;
@@ -119,6 +123,7 @@ void apple_soc_edac_open_wake_windows(struct apple_soc_edac *edac);
 irqreturn_t apple_soc_edac_irq_thread(int irq, void *data);
 void apple_soc_edac_irq_teardown(struct apple_soc_edac_irq *irq_data);
 extern const struct of_device_id apple_soc_edac_of_match[];
+extern const struct dev_pm_ops apple_soc_edac_pm_ops;
 #endif
 
 #endif

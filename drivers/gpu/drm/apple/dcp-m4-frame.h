@@ -385,6 +385,12 @@ static inline u64 dcp_m4_nits_binary64(u32 nits)
 	return ((u64)(1023 + bit) << 52) | ((u64)(nits - (1U << bit)) << (52 - bit));
 }
 
+/* As dcp_m4_nits_binary64(), for 16.16 nits: the same with an exponent 16 less. */
+static inline u64 dcp_m4_level_binary64(u32 nits_q16)
+{
+	return nits_q16 ? dcp_m4_nits_binary64(nits_q16) - (16ULL << 52) : 0;
+}
+
 /* Largest external linear XRGB/ARGB scanout (5120x2880x4 = 56.25 MiB <= 64 MiB). */
 #define DCP_M4_EXT_MAX_WIDTH	5120U
 #define DCP_M4_EXT_MAX_HEIGHT	2880U
@@ -465,12 +471,13 @@ static inline int dcp_m4_upper_check(const struct dcp_m4_upper *u)
  * indices in keep while presenting (so a primary flip never removes a live
  * cursor), plus them when blanking. upper adds its own update bit: a swap
  * without primary leaves surface 0 untouched (bit 0 clear, null byte 1).
- * An upper surface must lie on the @width x @height output.
+ * An upper surface must lie on the @width x @height output.  The panel's level
+ * is in 16.16 nits.
  */
 static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id,
 					bool primary, const struct dcp_m4_frame *frame,
 					const struct dcp_m4_upper *upper, u32 keep,
-					bool brightness_change, u32 nits,
+					bool brightness_change, u32 nits_q16,
 					int (*check)(const struct dcp_m4_frame *frame),
 					u32 width, u32 height)
 {
@@ -480,7 +487,8 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 	if (!dcp_m4_abi)
 		return -ENODEV;
 	if (length != DCP_M4_SWAP_SIZE || !swap_id ||
-	    (brightness_change && (!dcp_m4_panel || nits > dcp_m4_panel->brightness_max)) ||
+	    (brightness_change &&
+	     (!dcp_m4_panel || nits_q16 > dcp_m4_panel->brightness_max << 16)) ||
 	    (!primary && !upper) || (keep & ~0xeU))
 		return -EINVAL;
 	if (primary && frame && check(frame))
@@ -502,7 +510,8 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 	data[dcp_m4_abi->swap_tail + 1] = 1;
 	if (brightness_change) {
 		data[0x354] = 1;
-		put_unaligned_le64(dcp_m4_nits_binary64(nits), data + dcp_m4_abi->swap_nits);
+		put_unaligned_le64(dcp_m4_level_binary64(nits_q16),
+				   data + dcp_m4_abi->swap_nits);
 	}
 	if (primary && frame) {
 		put_unaligned_le32(1, data + 0x9c);
@@ -536,7 +545,7 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 	return 0;
 }
 
-/* As dcp_m4_swap_encode_on(), on the panel. */
+/* As dcp_m4_swap_encode_on(), on the panel and with its level in whole nits. */
 static inline int dcp_m4_swap_encode_full(void *output, size_t length, u32 swap_id,
 					  bool primary, const struct dcp_m4_frame *frame,
 					  const struct dcp_m4_upper *upper, u32 keep,
@@ -546,7 +555,7 @@ static inline int dcp_m4_swap_encode_full(void *output, size_t length, u32 swap_
 	if (!dcp_m4_panel)
 		return -ENODEV;
 	return dcp_m4_swap_encode_on(output, length, swap_id, primary, frame, upper, keep,
-				     brightness_change, nits, check, DCP_M4_PANEL_WIDTH,
+				     brightness_change, nits << 16, check, DCP_M4_PANEL_WIDTH,
 				     DCP_M4_PANEL_HEIGHT);
 }
 
@@ -618,14 +627,14 @@ static inline void dcp_m4_swap_set_xfer_func(void *output, bool primary,
 #define DCP_M4_SWAP_EDR_HEADROOM	0x3e6U
 
 static inline void dcp_m4_swap_set_edr_abi(void *output, const struct dcp_m4_abi *abi,
-					   u32 bri_nits, u64 edr_scale_f64,
+					   u32 bri_q16, u64 edr_scale_f64,
 					   bool set_headroom, u64 edr_headroom_f64,
 					   bool set_limit, u64 bl_limit_f64)
 {
 	u8 *data = output;
 
 	data[DCP_M4_SWAP_BL_UPDATE] = 1;
-	put_unaligned_le64(dcp_m4_nits_binary64(bri_nits), data + abi->swap_nits);
+	put_unaligned_le64(dcp_m4_level_binary64(bri_q16), data + abi->swap_nits);
 	data[DCP_M4_SWAP_EDR_SCALE_FLAG] = 1;
 	put_unaligned_le64(edr_scale_f64, data + DCP_M4_SWAP_EDR_SCALE);
 	if (set_headroom) {
@@ -638,11 +647,11 @@ static inline void dcp_m4_swap_set_edr_abi(void *output, const struct dcp_m4_abi
 	}
 }
 
-static inline void dcp_m4_swap_set_edr(void *output, u32 bri_nits, u64 edr_scale_f64,
+static inline void dcp_m4_swap_set_edr(void *output, u32 bri_q16, u64 edr_scale_f64,
 				       bool set_headroom, u64 edr_headroom_f64,
 				       bool set_limit, u64 bl_limit_f64)
 {
-	dcp_m4_swap_set_edr_abi(output, dcp_m4_abi, bri_nits, edr_scale_f64,
+	dcp_m4_swap_set_edr_abi(output, dcp_m4_abi, bri_q16, edr_scale_f64,
 				set_headroom, edr_headroom_f64, set_limit, bl_limit_f64);
 }
 

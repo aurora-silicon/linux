@@ -9,6 +9,9 @@
 
 /dts-v1/;
 
+/* Eight Type-C ports: ATC2 and ATC3 are connected on die 1 as well */
+#define APPLE_T6022_DIE1_ATC23
+
 #include "t6022.dtsi"
 #include "t6022-jxxxd.dtsi"
 #include "t6022-pcie-ge.dtsi"
@@ -888,6 +891,11 @@
 	};
 };
 
+/*
+ * The Mac Pro does not use the PCIe controller of the other M2 Pro/Max/Ultra
+ * boards but slightly different ones with a single port, connected to a PM40100
+ * PCIe switch.
+ */
 &pcie_ge {
 	status = "okay";
 };
@@ -903,16 +911,6 @@
 &pcie_ge_dart_die1 {
 	status = "okay";
 };
-
-/*
- * Delete unused PCIe nodes, the Mac Pro uses slightly different PCIe
- * controllers with a single port connected to a PM40100 PCIe switch
- */
-/delete-node/ &pcie0;
-/delete-node/ &pcie0_dart_0;
-/delete-node/ &pcie0_dart_1;
-/delete-node/ &pcie0_dart_2;
-/delete-node/ &pcie0_dart_3;
 
 &nco_clkref {
 	clock-frequency = <1068000000>;

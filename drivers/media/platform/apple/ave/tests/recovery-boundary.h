@@ -129,6 +129,7 @@ struct ave_dev {
 	struct ave_reply last_reply;
 	u8 msg[256];
 	u32 msg_len;
+	int usage;
 };
 
 #include <stdarg.h>
@@ -173,7 +174,7 @@ static void ave_ipc_dump(struct ave_dev *ave, const char *why) {}
 static void ave_fw_dump_log(struct ave_dev *ave) {}
 static int halt_result, close_result, complete_result, settle_result;
 static unsigned int halts, closes, freed, suspends, resumes, schedules, barriers;
-static unsigned int completes, settles;
+static unsigned int completes, settles, perf_stops;
 static unsigned int polls, sleep_ms;
 static bool map_fail, ctrl_sticky, stopped_for_sleep;
 static const u64 *(*test_dart_map_tbl)(phys_addr_t phys);
@@ -476,4 +477,20 @@ static int ave_ipc_negotiate(struct ave_dev *ave, u32 hello[4])
 static int ave_cmd_config(struct ave_dev *ave)
 {
 	abort();
+}
+
+static inline void ave_usage_frame_begin(int *u) { (void)u; }
+static inline void ave_usage_frame_done(int *u) { (void)u; }
+static inline void ave_usage_session_begin(int *u) { (void)u; }
+static inline void ave_usage_session_end(int *u, unsigned int abandoned)
+{
+	(void)u;
+	(void)abandoned;
+}
+
+static inline void ave_usage_cancel_all(int *u) { (void)u; }
+
+static void ave_perf_stop(struct ave_dev *ave)
+{
+	perf_stops++;
 }

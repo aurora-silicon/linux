@@ -402,6 +402,13 @@ properties:
       T8122 display gate enables the internal display nodes only when this
       marker is present.
 
+  apple,display-mux-arbitration:
+    type: boolean
+    description:
+      Indicates that Type-C PD controllers sharing external display mux routes
+      with this display coprocessor defer route attachment until the coldplug
+      display changeset finishes or falls back.
+
   apple,t8122-dcpext-firmware-ready:
     $ref: /schemas/types.yaml#/definitions/uint32
     enum: [1, 2]

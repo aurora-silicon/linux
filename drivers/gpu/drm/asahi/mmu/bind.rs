@@ -207,6 +207,7 @@ impl Vm {
                         // SAFETY: As in `Vm::bind_object()`.
                         let dev = unsafe { self.dev.as_bound() };
                         let mut ctx = StepContext::new(Some(dev), map.prot, &mut map.resources)?;
+                        ctx.lifetime = self.lifetime.as_deref();
                         let result = inner.unique_gpuvm.sm_map(OpMapRequest {
                             addr: map.addr,
                             range: map.size,
@@ -231,6 +232,7 @@ impl Vm {
                     PreparedUserBindOp::Unmap(unmap) => {
                         let mut ctx =
                             StepContext::new(None, Prot::default(), &mut unmap.resources)?;
+                        ctx.lifetime = self.lifetime.as_deref();
                         let result =
                             inner
                                 .unique_gpuvm
@@ -249,6 +251,7 @@ impl Vm {
         drop(batch_mutation);
         drop(inner);
         drop(commit);
+        self.release_idle_holds();
         batch_result
     }
 }

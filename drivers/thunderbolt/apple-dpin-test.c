@@ -386,6 +386,8 @@ static void apple_dpin_m1_shared_rate_policy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->lazy_idle, m1->lazy_idle);
 	KUNIT_EXPECT_EQ(test, p->settle_ms, m1->settle_ms);
 	KUNIT_EXPECT_EQ(test, p->host_policy, m1->host_policy | TB_HOST_DP_SHARED_RATE);
+	/* One rate, and HBR2 for two: its DCPs train a shared HBR3 apart. */
+	KUNIT_EXPECT_FALSE(test, p->host_policy & TB_HOST_DP_SHARED_HBR3);
 	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, true, true), APPLE_DPIN_CHANGED);
 	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, true, false), APPLE_DPIN_DISABLED);
 	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, false, true), APPLE_DPIN_DISABLED);
@@ -405,7 +407,8 @@ static void apple_dpin_m4_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, p->t602x_handshake);
 	KUNIT_EXPECT_TRUE(test, p->defer_new_bringup);
 	KUNIT_EXPECT_TRUE(test, p->lazy_idle);
-	KUNIT_EXPECT_EQ(test, p->host_policy, TB_HOST_DP_NOTIFY | TB_HOST_DP_SHARED_RATE);
+	KUNIT_EXPECT_EQ(test, p->host_policy, TB_HOST_DP_NOTIFY | TB_HOST_DP_SHARED_RATE |
+					      TB_HOST_DP_SHARED_HBR3);
 	/* The hooks of the M3 flow: a queue and a display pipeline both. */
 	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, true, true), APPLE_DPIN_CHANGED);
 	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, true, false), APPLE_DPIN_DISABLED);
@@ -416,6 +419,12 @@ static void apple_dpin_m4_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_dpin_m3.host_policy & TB_HOST_DP_SHARED_RATE);
 	KUNIT_EXPECT_FALSE(test, apple_dpin_m2.host_policy & TB_HOST_DP_SHARED_RATE);
 	KUNIT_EXPECT_FALSE(test, apple_dpin_m1.host_policy & TB_HOST_DP_SHARED_RATE);
+	/* Only the M4 shares HBR3. */
+	KUNIT_EXPECT_FALSE(test, apple_dpin_m1_shared_rate.host_policy & TB_HOST_DP_SHARED_HBR3);
+	KUNIT_EXPECT_FALSE(test, apple_dpin_m5.host_policy & TB_HOST_DP_SHARED_HBR3);
+	KUNIT_EXPECT_FALSE(test, apple_dpin_m3.host_policy & TB_HOST_DP_SHARED_HBR3);
+	KUNIT_EXPECT_FALSE(test, apple_dpin_m2.host_policy & TB_HOST_DP_SHARED_HBR3);
+	KUNIT_EXPECT_FALSE(test, apple_dpin_m1.host_policy & TB_HOST_DP_SHARED_HBR3);
 }
 
 /*

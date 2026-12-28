@@ -217,6 +217,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 35 % duty */
+			max-duty-cycle-bp = <3500>;
 			default-state = "keep";
 		};
 	};
@@ -231,9 +233,8 @@
  * 2317..7826 rpm, mode keys F0md/F1md), power, voltage and current keys, plus
  * temperature key discovery in t6050-die0.dtsi.
  */
-#include "hwmon-common.dtsi"
-#include "hwmon-fan-dual.dtsi"
-#include "hwmon-laptop.dtsi"
+#include "t6050-hwmon-laptop.dtsi"
+#include "t6050-j714c-hwmon-rails.dtsi"
 
 &smc_hwmon {
 	/*
@@ -256,35 +257,19 @@
 	 * Fan guard, as on the J716s: the CPU cluster maximum (TCMb) and the
 	 * TVD* die sensors, all present on this SMC. Under Linux the J714cAP
 	 * SMC keeps both fans at about their 2317 rpm minimum even under a
-	 * sustained all-core load: TCMb reached 108 C while the CPU budget fell
-	 * from 77 W to 43 W. At the limit every fan runs at its maximum until
-	 * the hottest guard key is 10 C below it.
+	 * sustained all-core load, so the kernel's cooling device sets them and
+	 * its curve ends at this limit. At the limit every fan runs at its
+	 * maximum until the hottest guard key is 10 C below it. 90 C as the
+	 * limit made loads of a few seconds trip the guard again and again, and
+	 * did not keep a sustained load cooler or faster.
+	 *
+	 * A manual fan is not under the SMC thermal loop, so the driver also
+	 * ends a target set by userspace after fan_lease_s seconds without a
+	 * rewrite.
 	 */
 	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
-	apple,fan-guard-millicelsius = <90000>;
+	apple,fan-guard-millicelsius = <100000>;
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
-
-	/delete-node/ temperature-th0x;
-	/delete-node/ temperature-tb0t;
-	/delete-node/ temperature-tchp;
-	/delete-node/ temperature-tw0p;
-
-	/*
-	 * The T6050 SMC spells the fan mode keys F0md/F1md. The SMC drives the
-	 * fans; userspace may set a target speed for either, as on the J714s
-	 * and J716s, and writing 0 hands the fan back. A manual fan is not under
-	 * the SMC thermal loop, so the driver ends a target after fan_lease_s
-	 * seconds without a rewrite and applies the guard above.
-	 */
-	fan-f0ac {
-		apple,fan-mode = "F0md";
-		apple,fan-manual-control;
-	};
-
-	fan-f1ac {
-		apple,fan-mode = "F1md";
-		apple,fan-manual-control;
-	};
 };
 
 /*
@@ -366,6 +351,7 @@
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
 #include "t6050-touchid.dtsi"
 #include "t6050-media.dtsi"
+#include "t6050-max-media.dtsi"
 
 /* ADT dart-dcp and dart-disp0: 1 TiB vm-base, 3 TiB vm-size. */
 &dcp_dart {
@@ -572,6 +558,7 @@
 #include "t6050-j714s-left-usb4.dtsi"
 #include "t6050-atc1-dp-tunnel.dtsi"
 #include "t6050-atc0-enable.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
 
 /* HDMI HPD on pin 14, and router LSTX on 77 (acio0), 79 (acio1), 81 (acio2). */
 &pinctrl_aop {
@@ -582,6 +569,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,power-key-id = "PHPC";
 };
 
 &aop_accel {
@@ -601,34 +589,10 @@
  * External displays, on all three ports: the J714s's routes. The J714cAP ADT has the
  * J714sAP's dcpext0..3, display crossbars, atc0..2 DP IN controllers and PD controller
  * ports, so the J714s file applies for the Type-C routes (dcpext1..3). dcpext0 drives
- * the fixed HDMI port instead (below), which replaces its Type-C route. The engines stay
- * disabled until the boot loader hands them over.
+ * the fixed HDMI port instead (below). The engines stay disabled until the boot loader
+ * hands them over.
  */
 #include "t6050-j714s-display.dtsi"
-
-/*
- * The J714s file leaves the left-back port's DP crossbar and tunnel clock gates off; this
- * board enables them with the port (t6050-atc0-enable.dtsi), so keep them on.
- */
-&atc0_dpxbar {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_0 {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_1 {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_2 {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_3 {
-	status = "okay";
-};
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 
@@ -641,21 +605,15 @@
 #define T6050_DP2HDMI_PWREN_LINE		1
 #include "t6050-atc3-hdmi.dtsi"
 
-/* With no Type-C routes on this engine, aura hands off the fixed output. */
+/* With no Type-C routes on this engine, aura hands off the fixed output, on die 0's PHY. */
 &dcpext0 {
-	/delete-property/ apple,typec-dptx-phys;
-	/delete-property/ apple,typec-mux-indices;
-	/delete-node/ typec-routes;
+	apple,dptx-die = <0>;
 };
-
-/* These endpoints only connected to the removed dcpext0 routes. */
-/delete-node/ &hpm2_dp;
-/delete-node/ &typec1_dp0;
-/delete-node/ &typec2_dp0;
 
 /* The sleep overlays refer to the port controllers defined above. */
 #include "t6050-j714c-sleep.dtsi"
 #include "t6050-j714c-sleep-devices.dtsi"
+#include "t6050-laptop-wake-reasons.dtsi"
 
 /* Keep the 14-inch panel dimensions after the Max device overlay. */
 &panel {

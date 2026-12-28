@@ -242,6 +242,23 @@ static void stockholm_test_irq_base(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, stockholm_irq_base(true, true, 0x1b0, 0xa0), 0xa0);
 }
 
+/* Runtime PM wiring and parked-state callbacks do not touch hardware. */
+static void stockholm_test_runtime_pm(struct kunit *test)
+{
+	struct device dev = {};
+	struct stockholm st = { .powered = false };
+
+	dev_set_drvdata(&dev, &st);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)stockholm_driver.remove,
+			    (void *)stockholm_remove);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)stockholm_driver.driver.pm,
+			    (void *)pm_ptr(&stockholm_pm_ops));
+	KUNIT_EXPECT_EQ(test, stockholm_runtime_suspend(&dev), 0);
+	KUNIT_EXPECT_FALSE(test, st.powered);
+	KUNIT_EXPECT_EQ(test, stockholm_runtime_resume(&dev), 0);
+	KUNIT_EXPECT_FALSE(test, st.powered);
+}
+
 static struct kunit_case stockholm_test_cases[] = {
 	KUNIT_CASE(stockholm_test_reset),
 	KUNIT_CASE(stockholm_test_reset_errors),
@@ -254,6 +271,7 @@ static struct kunit_case stockholm_test_cases[] = {
 	KUNIT_CASE(stockholm_test_se_nfcee),
 	KUNIT_CASE(stockholm_test_follower_id),
 	KUNIT_CASE(stockholm_test_irq_base),
+	KUNIT_CASE(stockholm_test_runtime_pm),
 	{}
 };
 

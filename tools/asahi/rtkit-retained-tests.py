@@ -9,6 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/soc/apple/rtkit.c'
+INTERNAL = 'drivers/soc/apple/rtkit-internal.h'
 
 
 def function(source, name):
@@ -296,7 +297,7 @@ def main():
     parser.add_argument('--cc', default='cc')
     args = parser.parse_args()
     source = (ROOT / DRIVER).read_text()
-    code = PREFIX + constants(source)
+    code = PREFIX + constants((ROOT / INTERNAL).read_text() + source)
     # The IOP acknowledgment fails an ANS sleep transaction through it.
     code += function(source, 'apple_rtkit_ans_fail')
     code += function(source, 'apple_rtkit_management_rx_epmap_retained')

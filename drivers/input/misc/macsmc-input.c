@@ -7,7 +7,9 @@
  * This includes the lid open/close and power button notifications.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/apple-touchid.h>
+#include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/input.h>
 #include <linux/mfd/core.h>
@@ -19,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/reboot.h>
 #include <linux/suspend.h>
+#include <linux/workqueue.h>
 
 static int lid_wake_settle_ms = -1;
 module_param(lid_wake_settle_ms, int, 0444);
@@ -72,6 +75,40 @@ struct macsmc_input {
 #define BTN_TOUCHID		0x06 /* combined TouchID / power button on MacBooks pressed */
 #define BTN_POWER_HELD_SHORT	0xfe /* power button briefly held down */
 #define BTN_POWER_HELD_LONG	0x00 /* power button held down; sent just before forced poweroff */
+
+static atomic_t macsmc_power_held_triggered = ATOMIC_INIT(0);
+
+static enum system_states macsmc_input_system_state(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(macsmc_input_system_state);
+	return system_state;
+}
+
+static void macsmc_input_do_emergency_shutdown(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(macsmc_input_do_emergency_shutdown);
+
+	if (kernel_can_power_off())
+		kernel_power_off();
+	else /* Missing macsmc-reboot driver? */
+		kernel_restart("SMC power button triggered restart");
+}
+
+static void macsmc_input_power_held_work(struct work_struct *work)
+{
+	if (macsmc_input_system_state() > SYSTEM_RUNNING)
+		return;
+
+	macsmc_input_do_emergency_shutdown();
+}
+
+static DECLARE_WORK(macsmc_power_held_work, macsmc_input_power_held_work);
+
+static bool macsmc_input_schedule_power_held(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(macsmc_input_schedule_power_held);
+	return schedule_work(&macsmc_power_held_work);
+}
 
 static bool macsmc_input_is_wake_event(struct macsmc_input *smcin,
 				       const u64 *received_ns)
@@ -159,15 +196,18 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 		/*
 		 * If we get here the power button has been held down for a while and
 		 * we have about 4 seconds before forced power-off is triggered by SMC.
-		 * Try to do an emergency shutdown to make sure the NVMe cache is
-		 * flushed. macOS actually does this by panicing (!)...
+		 * Offload the emergency shutdown to system_percpu_wq rather than
+		 * running kernel_power_off() inside the SMC notifier chain: the
+		 * notifier runs on the ordered RTKit workqueue while holding
+		 * smc->event_handlers.rwsem for read, whereas device_shutdown()
+		 * acquires device_lock() and would deadlock against any concurrent
+		 * SMC child probe or unbind registering or unregistering its notifier.
+		 * macOS actually does this by panicing (!)...
 		 */
-		if (state) {
+		if (state && macsmc_input_system_state() <= SYSTEM_RUNNING &&
+		    atomic_cmpxchg(&macsmc_power_held_triggered, 0, 1) == 0) {
 			dev_crit(smcin->dev, "Triggering forced shutdown!\n");
-			if (kernel_can_power_off())
-				kernel_power_off();
-			else /* Missing macsmc-reboot driver? */
-				kernel_restart("SMC power button triggered restart");
+			macsmc_input_schedule_power_held();
 		}
 		break;
 	default:
@@ -214,11 +254,20 @@ static bool macsmc_input_lid_wake_ok(struct macsmc_input *smcin, unsigned long e
 	return true;
 }
 
-static void macsmc_input_event_lid(struct macsmc_input *smcin, unsigned long event)
+static void macsmc_input_event_lid(struct macsmc_input *smcin, unsigned long event,
+				   const u64 *received_ns)
 {
 	u8 lid_state = !!((event >> 8) & 0xff);
 
 	guard(mutex)(&smcin->lid_lock);
+
+	/*
+	 * A lid notification received before wakeup_mode closed is stale once
+	 * full resume has resynchronised SW_LID from live MSLD.
+	 */
+	if (!smcin->wakeup_mode &&
+	    macsmc_input_is_wake_event(smcin, received_ns))
+		return;
 
 	if (smcin->wakeup_mode && !lid_state &&
 	    !macsmc_input_lid_wake_ok(smcin, event)) {
@@ -246,7 +295,7 @@ static int macsmc_input_event(struct notifier_block *nb, unsigned long event, vo
 		macsmc_input_event_button(smcin, event, data);
 		return NOTIFY_OK;
 	case SMC_EV_LID:
-		macsmc_input_event_lid(smcin, event);
+		macsmc_input_event_lid(smcin, event, data);
 		return NOTIFY_OK;
 	default:
 		/* SMC event meant for another driver */
@@ -453,9 +502,9 @@ static int macsmc_input_pm_prepare(struct device *dev)
 			return -EBUSY;
 		}
 	}
-	smcin->sleep_start = ktime_get_boottime();
-	smcin->lid_held = false;
 	if (!smcin->wakeup_mode) {
+		smcin->sleep_start = ktime_get_boottime();
+		smcin->lid_held = false;
 		smcin->power_wake_held = false;
 		smcin->wake_end_ns = 0;
 	}
@@ -473,7 +522,8 @@ static void macsmc_input_pm_complete(struct device *dev)
 	guard(mutex)(&smcin->lid_lock);
 	/* Keep the wake window and held lid event through an automatic dark re-sleep. */
 	if (pm_dark_wake()) {
-		smcin->dark = apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &lid) < 0 || lid;
+		smcin->dark = apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &lid) < 0 ||
+			      lid || test_bit(SW_LID, smcin->input->sw);
 		return;
 	}
 	macsmc_input_end_wakeup(smcin);
@@ -506,7 +556,23 @@ static struct platform_driver macsmc_input_driver = {
 	},
 	.probe = macsmc_input_probe,
 };
-module_platform_driver(macsmc_input_driver);
+
+static int __init macsmc_input_init(void)
+{
+	return platform_driver_register(&macsmc_input_driver);
+}
+module_init(macsmc_input_init);
+
+static void __exit macsmc_input_exit(void)
+{
+	platform_driver_unregister(&macsmc_input_driver);
+	/*
+	 * Drain outside device_lock() after every device has unbound so an
+	 * in-flight emergency shutdown cannot deadlock in device_shutdown().
+	 */
+	cancel_work_sync(&macsmc_power_held_work);
+}
+module_exit(macsmc_input_exit);
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_LICENSE("Dual MIT/GPL");

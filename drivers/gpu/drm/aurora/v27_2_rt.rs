@@ -309,6 +309,8 @@ impl Tier3QueueCursor {
 #[derive(Copy, Clone, Debug)]
 struct Tier3RenderFlight {
     stamp: u64,
+    /// The stamp of its TA command, from the TA queue's own counter.
+    ta_stamp: u64,
     fs_qi: u8,
     failed: bool,
     q_stamp: u64,
@@ -391,12 +393,13 @@ impl Tier3CursorGate {
     }
 
     pub(crate) fn push_render(&mut self, fs_stamp: u64, ta_ordinal: u64, fs_ordinal: u64) {
-        self.push_render_q(fs_stamp, 0, fs_stamp, ta_ordinal, fs_ordinal);
+        self.push_render_q(fs_stamp, fs_stamp, 0, fs_stamp, ta_ordinal, fs_ordinal);
     }
 
     pub(crate) fn push_render_q(
         &mut self,
         fs_stamp: u64,
+        ta_stamp: u64,
         fs_qi: usize,
         q_stamp: u64,
         ta_ordinal: u64,
@@ -406,6 +409,7 @@ impl Tier3CursorGate {
             let idx = (self.render_head + self.render_len) & (RENDER_FLIGHT_RING - 1);
             self.render_flights[idx] = Tier3RenderFlight {
                 stamp: fs_stamp,
+                ta_stamp,
                 fs_qi: fs_qi as u8,
                 failed: false,
                 q_stamp,
@@ -430,6 +434,18 @@ impl Tier3CursorGate {
             i += 1;
         }
         None
+    }
+
+    /// Returns the render slot's stamp of the flight whose TA command carries `ta_stamp`.
+    ///
+    /// The two stamps differ once a submission has failed partway: it gives its render stamp
+    /// back, but not its TA stamp, because its TA command may already be in the queue. The
+    /// flight still waits for its 3D stamps, so this does not mark it `failed`.
+    pub(crate) fn render_stamp_of_ta(&self, ta_stamp: u64) -> Option<u64> {
+        (0..self.render_len)
+            .map(|i| &self.render_flights[(self.render_head + i) & (RENDER_FLIGHT_RING - 1)])
+            .find(|f| (f.ta_stamp ^ ta_stamp) & 0x00ff_ffff == 0)
+            .map(|f| f.stamp)
     }
 
     pub(crate) fn pop_back_render(&mut self) {
@@ -883,7 +899,11 @@ pub(crate) fn tier3_pick_comp_queue(
     queue_id: u32,
     sticky_qi: Option<usize>,
     in_flight: &[usize; COMP_QUEUES],
+    single: bool,
 ) -> usize {
+    if single {
+        return 0;
+    }
     if let Some(q) = sticky_qi {
         return q.min(COMP_QUEUES - 1);
     }
@@ -919,7 +939,7 @@ pub(crate) const TIER3_DB_TA: u8 = 1 << 2;
 /// Initial and maximum TVB blocks held by one Tier 3 parameter buffer.
 /// 64 blocks (8 MiB) prevents TA/FS pipelining stalls across 4 concurrent 1080p
 /// geometry scenes before overflow stats trigger proactive growth; maximum matches
-/// `PB_MAX_BLOCKS` (6579 blocks / ~822 MiB, sized by `PB_BLOCK_LIST_BYTES`).
+/// `PB_MAX_BLOCKS` (6578 blocks / ~822 MiB, one less than `PB_BLOCK_LIST_BYTES` has room for).
 const INITIAL_TVB_BLOCKS: u32 = 64;
 const MAX_TVB_BLOCKS: u32 = PB_MAX_BLOCKS as u32;
 
@@ -1446,6 +1466,126 @@ pub(crate) const fn tier3_render_needs_fs_barrier(
     frag_prior_render != 0 && active_scenes > 0 && last_fs_stamp.is_some()
 }
 
+/// Grace window (ns) a waiting Tier 3 render VM holds the render pipe after the previous VM
+/// finishes draining (`active_scenes == 0 && dm_drained`). Matches `CLASSIC_WAITER_GRACE_NS`:
+/// long enough for a woken deferred worker to enter `submit_render`, short enough that an
+/// abandoned waiter cannot wedge another VM once the pipe drains.
+pub(crate) const TIER3_HANDOVER_GRACE_NS: u64 = 20_000_000;
+const TIER3_HANDOVER_CAP: usize = 8;
+
+/// FIFO cross-VM handover queue for Tier 3 renders.
+///
+/// While `last_vm_uid` holds in-flight scenes or unread firmware DM cursors, a
+/// foreign VM is refused by `tier3_vm_switch_blocked` and registers here so the
+/// active VM drains its current in-flight batch instead of starving waiting VMs.
+/// The head waiter's grace timer (`TIER3_HANDOVER_GRACE_NS`) only ticks while
+/// the render pipe is idle (`active_scenes == 0 && dm_drained`), so a long
+/// in-flight frame never expires a waiter before it can enter.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Tier3RenderHandover {
+    waiters: [u64; TIER3_HANDOVER_CAP],
+    len: usize,
+    head_idle_since_ns: Option<u64>,
+}
+
+impl Tier3RenderHandover {
+    pub(crate) const fn new() -> Self {
+        Self {
+            waiters: [0; TIER3_HANDOVER_CAP],
+            len: 0,
+            head_idle_since_ns: None,
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn note_waiting(&mut self, vm_uid: u64) {
+        if vm_uid == 0 || self.waiters[..self.len].contains(&vm_uid) {
+            return;
+        }
+        if self.len < TIER3_HANDOVER_CAP {
+            self.waiters[self.len] = vm_uid;
+            self.len += 1;
+        }
+    }
+
+    fn pop_front(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        self.waiters.copy_within(1..self.len, 0);
+        self.len -= 1;
+        self.waiters[self.len] = 0;
+        self.head_idle_since_ns = None;
+    }
+
+    pub(crate) fn remove(&mut self, vm_uid: u64) {
+        let Some(pos) = self.waiters[..self.len].iter().position(|&u| u == vm_uid) else {
+            return;
+        };
+        self.waiters.copy_within(pos + 1..self.len, pos);
+        self.len -= 1;
+        self.waiters[self.len] = 0;
+        if pos == 0 {
+            self.head_idle_since_ns = None;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.waiters = [0; TIER3_HANDOVER_CAP];
+        self.len = 0;
+        self.head_idle_since_ns = None;
+    }
+
+    /// Returns true when `vm_uid` must yield to a queued render handover waiter.
+    /// `idle` is true only when both `active_scenes == 0` and all TA/FS DM cursors
+    /// have drained (`retired_cursor == head`).
+    pub(crate) fn should_yield(&mut self, vm_uid: u64, idle: bool, now_ns: u64) -> bool {
+        if self.len == 0 {
+            self.head_idle_since_ns = None;
+            return false;
+        }
+        if !idle {
+            self.head_idle_since_ns = None;
+            return self.waiters[0] != vm_uid;
+        }
+        if self.waiters[0] == vm_uid {
+            self.head_idle_since_ns = Some(now_ns);
+            return false;
+        }
+        match self.head_idle_since_ns {
+            None => {
+                self.head_idle_since_ns = Some(now_ns);
+                true
+            }
+            Some(since) if now_ns.saturating_sub(since) < TIER3_HANDOVER_GRACE_NS => true,
+            Some(_) => {
+                self.pop_front();
+                if self.len == 0 {
+                    false
+                } else if self.waiters[0] == vm_uid {
+                    self.head_idle_since_ns = Some(now_ns);
+                    false
+                } else {
+                    self.head_idle_since_ns = Some(now_ns);
+                    true
+                }
+            }
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) const fn head(&self) -> Option<u64> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.waiters[0])
+        }
+    }
+}
+
 /// Device-scoped Tier 3 parameter buffer and 16-slot render command pool (per-VM render
 /// scratch lives in `Vm::ensure_tier3_render_scratch` so VM switches never scrub).
 struct Tier3RenderState {
@@ -1466,6 +1606,7 @@ struct Tier3RenderState {
     counter_seq: u32,
     last_fs: Option<(usize, u32, bool)>,
     last_vm_uid: u64,
+    handover: Tier3RenderHandover,
     mapped_vms: KVec<(u64, u32)>,
     active_render_vm: Option<Arc<Vm>>,
     records_late_since: Option<Instant<Monotonic>>,
@@ -1539,6 +1680,7 @@ impl Tier3RenderState {
                 counter_seq: 0,
                 last_fs: None,
                 last_vm_uid: 0,
+                handover: Tier3RenderHandover::new(),
                 mapped_vms: KVec::new(),
                 active_render_vm: None,
                 records_late_since: None,
@@ -1909,7 +2051,7 @@ impl Tier3Runtime {
         for qi in 0..COMP_QUEUES {
             in_flight[qi] = self.comp_slots[qi].in_flight();
         }
-        tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight)
+        tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight, self.soc.single_compute_queue())
     }
 
     /// Decodes a Tier 3 firmware stamp word (`stamp_seq << 8`) into its `StampSlot` sequence.
@@ -2220,6 +2362,7 @@ impl Tier3Runtime {
             let _ = retire(cs, rs);
             let done = {
                 let mut s = self.submit.lock();
+                s.render.handover.remove(vm_uid);
                 self.reap_retired_locked(&mut s);
                 let comp_slot_busy = s
                     .comp_slot_vm
@@ -2416,6 +2559,14 @@ impl Tier3Runtime {
         self.render_slot.drain_retired_timestamps();
     }
 
+    /// [`StampSlot::take_retired_timestamps`] for every ring.
+    pub(crate) fn take_retired_ts(&self, into: &mut fence::TsDropList) {
+        for slot in self.comp_slots.iter() {
+            slot.take_retired_timestamps(into);
+        }
+        self.render_slot.take_retired_timestamps(into);
+    }
+
     fn abort_in_flight(&self, err: Error) {
         self.retire_slots_if_ready();
         // Invalidate pre-recovery FwSource generations before aborting slots so
@@ -2439,6 +2590,7 @@ impl Tier3Runtime {
             s.comp_tx_pending_mask = 0;
             s.comp_records_late_since = None;
             s.render.records_late_since = None;
+            s.render.handover.clear();
             for bidx in 0..RENDER_PASS_SLOTS {
                 if matches!(s.render.slot_state[bidx], RenderSlotState::InFlight { .. }) {
                     s.render.slot_state[bidx] = RenderSlotState::Free;
@@ -3261,6 +3413,13 @@ impl Tier3Runtime {
         ])
     }
 
+    /// Whether a render that waits for compute is held back on the CPU instead of being published
+    /// with a hardware wait. With one compute queue that wait can cover other programs' long jobs,
+    /// and a published render keeps their renders out (`tier3_vm_switch_blocked`).
+    pub(crate) const fn render_waits_on_cpu(&self) -> bool {
+        self.soc.single_compute_queue()
+    }
+
     #[inline]
     pub(crate) fn source_gen(&self) -> u64 {
         TIER3_SOURCE_GEN_TAG | u64::from(self.recovery_gen.load(Ordering::Acquire))
@@ -4077,19 +4236,46 @@ impl Tier3Runtime {
         }
         self.reap_retired_locked(&mut s);
 
-        if s.render.last_vm_uid != vm_uid
-            && tier3_vm_switch_blocked(
+        if s.render.last_vm_uid != vm_uid {
+            let dm_drained = s.ta_queue.retired_cursor() == s.ta_queue.head
+                && s.fs_queues.iter().all(|q| q.retired_cursor() == q.head);
+            if tier3_vm_switch_blocked(
                 s.render.last_vm_uid,
                 vm_uid,
                 s.render.active_scenes,
-                s.ta_queue.retired_cursor() == s.ta_queue.head
-                    && s.fs_queues.iter().all(|q| q.retired_cursor() == q.head),
-            )
-        {
-            return Ok(self
-                .render_slot
-                .latest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                dm_drained,
+            ) {
+                s.render.handover.note_waiting(vm_uid);
+                return Ok(self
+                    .render_slot
+                    .latest_pending()
+                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            }
+            if !s.render.handover.is_empty() {
+                let render_idle = s.render.active_scenes == 0 && dm_drained;
+                if s.render
+                    .handover
+                    .should_yield(vm_uid, render_idle, crate::fence::now_ns())
+                {
+                    return Ok(self
+                        .render_slot
+                        .latest_pending()
+                        .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                }
+            }
+        } else if !s.render.handover.is_empty() {
+            let render_idle = s.render.active_scenes == 0
+                && s.ta_queue.retired_cursor() == s.ta_queue.head
+                && s.fs_queues.iter().all(|q| q.retired_cursor() == q.head);
+            if s.render
+                .handover
+                .should_yield(vm_uid, render_idle, crate::fence::now_ns())
+            {
+                return Ok(self
+                    .render_slot
+                    .latest_pending()
+                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            }
         }
         if (need_large_tpc || need_large_tilemap) && s.render.active_scenes != 0 {
             return Ok(self
@@ -4319,9 +4505,12 @@ impl Tier3Runtime {
                 .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
         }
 
-        s.render.ensure_tvb_mapped(vm)?;
+        if let Err(e) = s.render.ensure_tvb_mapped(vm) {
+            s.render.handover.remove(vm_uid);
+            return Err(e);
+        }
         if need_large_tpc || need_large_tilemap {
-            vm.ensure_tier3_large_render_scratch(
+            if let Err(e) = vm.ensure_tier3_large_render_scratch(
                 if need_large_tpc {
                     scratch_layout.tpc_bytes
                 } else {
@@ -4332,7 +4521,10 @@ impl Tier3Runtime {
                 } else {
                     0
                 },
-            )?;
+            ) {
+                s.render.handover.remove(vm_uid);
+                return Err(e);
+            }
         }
         let prev_active_vm = s.render.active_render_vm.is_some();
         if !prev_active_vm {
@@ -4359,6 +4551,7 @@ impl Tier3Runtime {
                 if !prev_active_vm {
                     s.render.active_render_vm = None;
                 }
+                s.render.handover.remove(vm_uid);
                 return Err(ENOMEM);
             }
         }
@@ -4369,18 +4562,29 @@ impl Tier3Runtime {
                 if !prev_active_vm {
                     s.render.active_render_vm = None;
                 }
+                s.render.handover.remove(vm_uid);
                 return Err(EBUSY);
             };
             (tok, rebind, true)
         } else {
             let Some(tok) = s.render.pb_token else {
+                s.render.handover.remove(vm_uid);
                 return Err(EIO);
             };
             (tok, false, false)
         };
 
         let spare = render_spare_side(s.render.cmd_pub_side[cidx]);
-        let off = render_cmd_offsets(cidx, spare).ok_or(EIO)?;
+        let Some(off) = render_cmd_offsets(cidx, spare) else {
+            if acquired_tok {
+                s.render.pb_slots.release(tok);
+            }
+            if !prev_active_vm {
+                s.render.active_render_vm = None;
+            }
+            s.render.handover.remove(vm_uid);
+            return Err(EIO);
+        };
         slice_mut(&s.render.cmd_pool.stamps)[off.ta_stamps..off.ta_stamps + 16].fill(0);
         slice_mut(&s.render.cmd_pool.stamps)[off.fs_stamps..off.fs_stamps + 16].fill(0);
         // SAFETY: `off.{ta,fs}_stamps` lie within `cmd_pool.stamps`.
@@ -4400,6 +4604,7 @@ impl Tier3Runtime {
                 if !prev_active_vm {
                     s.render.active_render_vm = None;
                 }
+                s.render.handover.remove(vm_uid);
                 return Err(e);
             }
         };
@@ -4431,7 +4636,7 @@ impl Tier3Runtime {
                 .map_err(|_| EINVAL)?;
             }
 
-            let ta_stamp = s.ta_queue.next_stamp();
+            let (ta_stamp_val, ta_stamp_wire) = s.ta_queue.next_stamp_pair();
             let (q_stamp_val, q_stamp_wire) = s.fs_queues[bidx].next_stamp_pair();
             let mut ta_ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 2];
             let mut fs_ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 3];
@@ -4451,7 +4656,7 @@ impl Tier3Runtime {
                 tok.slot,
                 prev_fs.map(|(qi, st, _)| (qi, st)),
                 need_fs_barrier,
-                ta_stamp,
+                ta_stamp_wire,
                 q_stamp_wire,
                 &filtered_ta_waits[..n_ta_waits],
                 &filtered_fs_waits[..n_fs_waits],
@@ -4471,6 +4676,7 @@ impl Tier3Runtime {
             let (fs_head, fs_ord) = s.fs_queues[bidx].push_commands(&fs_ptrs[..fs_len])?;
             self.cursor_gate.lock().push_render_q(
                 fs_stamp_val,
+                ta_stamp_val,
                 bidx,
                 q_stamp_val,
                 ta_ord,
@@ -4530,10 +4736,12 @@ impl Tier3Runtime {
                     s.render.active_render_vm = None;
                     s.render.pb_slots.release(tok);
                 }
+                s.render.handover.remove(vm_uid);
                 return Err(e);
             }
         };
 
+        s.render.handover.remove(vm_uid);
         s.render.cmd_pub_side[cidx] = spare;
         s.render.cmd_state[cidx] = RenderCmdSlotState::InFlight {
             fs_stamp: fs_stamp_val,
@@ -4718,7 +4926,11 @@ impl Tier3Runtime {
                                 }
                             }
                         } else if pipe_type == 0 {
-                            let _ = self.render_slot.mark_entry_failed(stamp_val, err);
+                            let render_stamp =
+                                self.cursor_gate.lock().render_stamp_of_ta(stamp_val);
+                            if let Some(render_stamp) = render_stamp {
+                                let _ = self.render_slot.mark_entry_failed(render_stamp, err);
+                            }
                         }
                         self.recovery_gen.fetch_add(1, Ordering::AcqRel);
                         if queue_va != 0 {
