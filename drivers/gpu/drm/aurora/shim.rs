@@ -193,7 +193,11 @@ extern "C" {
     fn aurora_shim_out_mark_exported(fence: *mut bindings::dma_fence, compute_only: bool);
     fn aurora_shim_out_waiters(waiters_out: *mut u32, waits_out: *mut u64);
     fn aurora_shim_out_compute_waiters(waiters_out: *mut u32, waits_out: *mut u64);
+    #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_out_keep(fence: *mut bindings::dma_fence, vm: u32, backlog: u64, seq: u64);
+    fn aurora_shim_out_keep_lanes(
+        fence: *mut bindings::dma_fence, vm: u32, backlog: u64, lanes: u8, seq: u64,
+    );
     fn aurora_shim_out_published(
         fence: *mut bindings::dma_fence, vm: u32,
     ) -> *mut bindings::dma_fence;
@@ -1326,9 +1330,49 @@ pub(crate) fn out_resolve(
     }
 }
 
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn out_keep(fence: &kernel::dma_fence::Fence, vm: u32, backlog: u64, seq: u64) {
     // SAFETY: `fence` came from `OutFence::defer` and is not resolved yet; once per fence.
     unsafe { aurora_shim_out_keep(kernel::dma_fence::RawDmaFence::raw(fence), vm, backlog, seq) }
+}
+
+pub(crate) fn out_keep_lanes(
+    fence: &kernel::dma_fence::Fence,
+    vm: u32,
+    backlog: u64,
+    lanes: u8,
+    seq: u64,
+) {
+    // SAFETY: `fence` came from `OutFence::defer` and is not resolved yet; once per fence.
+    unsafe {
+        aurora_shim_out_keep_lanes(
+            kernel::dma_fence::RawDmaFence::raw(fence),
+            vm,
+            backlog,
+            lanes,
+            seq,
+        )
+    }
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+#[inline]
+pub(crate) const fn kept_backlog_dominates(
+    qa: u64,
+    la: u8,
+    sa: u64,
+    qb: u64,
+    lb: u8,
+    sb: u64,
+) -> bool {
+    if qa == 0 || qa != qb || sb <= sa {
+        return false;
+    }
+    if la == 0 || lb == 0 {
+        la == lb
+    } else {
+        (la & lb) == la
+    }
 }
 
 pub(crate) fn out_published(

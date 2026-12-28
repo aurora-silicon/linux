@@ -220,6 +220,8 @@ void aurora_shim_out_waiters(u32 *waiters_out, u64 *waits_out);
 void aurora_shim_out_compute_waiters(u32 *waiters_out, u64 *waits_out);
 void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
 			  u64 seq);
+void aurora_shim_out_keep_lanes(struct dma_fence *fence, u32 vm, u64 backlog,
+				u8 lanes, u64 seq);
 struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
 void *aurora_shim_timeline_alloc(u64 *completed_ptr);
 void aurora_shim_timeline_detach(void *timeline);
