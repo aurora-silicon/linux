@@ -12,14 +12,17 @@
 #define NO_DCP
 
 #include "t6022.dtsi"
+#include "t6022-aurora.dtsi"
 
 #define SOC_NODE die0
 #include "t602x-pcie.dtsi"
 #undef SOC_NODE
 
 #include "t602x-j474-j475.dtsi"
+#include "t602x-j474-j475-aurora.dtsi"
 #include "mac-studio-sd.dtsi"
 #include "t6022-jxxxd.dtsi"
+#include "t6022-jxxxd-aurora.dtsi"
 
 / {
 	compatible = "apple,j475d", "apple,t6022", "apple,arm-platform";

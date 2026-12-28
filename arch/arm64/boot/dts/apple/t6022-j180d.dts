@@ -13,9 +13,11 @@
 #define APPLE_T6022_DIE1_ATC23
 
 #include "t6022.dtsi"
+#include "t6022-aurora.dtsi"
 #include "t6022-jxxxd.dtsi"
-#include "t602x-desktop-pciec.dtsi"
+#include "t6022-jxxxd-aurora.dtsi"
 #include "t6022-pcie-ge.dtsi"
+#include "t602x-desktop-pciec.dtsi"
 
 / {
 	compatible = "apple,j180d", "apple,t6022", "apple,arm-platform";

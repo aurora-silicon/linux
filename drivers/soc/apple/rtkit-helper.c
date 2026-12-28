@@ -14,6 +14,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/rtkit-helper.h>
 #include <linux/soc/apple/sleep.h>
@@ -57,8 +58,10 @@ struct apple_rtkit_helper {
 	/* Ends a sleep whose .prepare failed, which gets no .complete. */
 	struct notifier_block pm_nb;
 	bool pm_registered;
-	/* Boot kernel of a resume from disk: RX held for the image. */
+	/* Hibernation freeze: mailbox RX held until thaw or restore readopt. */
 	bool rx_held;
+	/* Boot kernel of a resume from disk: hand-off record published. */
+	bool handoff_put;
 	/* This restore took over the session the boot kernel started. */
 	bool readopted;
 	/* This restore found the co-processor of our own session halted. */
@@ -290,6 +293,30 @@ static void apple_rtkit_helper_free_retaining(struct apple_rtkit *rtk)
 	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_free_retaining, rtk);
 #endif
 	apple_rtkit_free_retaining_buffers(rtk);
+}
+
+static void apple_rtkit_helper_hold_rx(struct apple_rtkit *rtk)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_hold_rx, rtk);
+#endif
+	apple_rtkit_hold_rx(rtk);
+}
+
+static void apple_rtkit_helper_flush_rx(struct apple_rtkit *rtk)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_flush_rx, rtk);
+#endif
+	apple_rtkit_flush_rx(rtk);
+}
+
+static void apple_rtkit_helper_resume_rx(struct apple_rtkit *rtk)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_resume_rx, rtk);
+#endif
+	apple_rtkit_resume_rx(rtk);
 }
 
 static void apple_rtkit_helper_release(void *data)
@@ -626,6 +653,9 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		apple_rtkit_helper_stop_own(helper);
 		return ret;
 	}
+	ret = apple_dart_hib_mark_live_consumer(dev);
+	if (ret)
+		dev_dbg(dev, "could not mark DART as live hibernation consumer: %d\n", ret);
 	device_enable_async_suspend(dev);
 	return 0;
 }
@@ -888,7 +918,6 @@ static int __maybe_unused apple_rtkit_helper_resume(struct device *dev)
  */
 struct apple_rtkit_helper_hib {
 	u32 count;
-	u32 reserved;
 	struct apple_rtkit_buffer_desc buf[APPLE_RTKIT_BUF_COUNT];
 };
 
@@ -927,15 +956,26 @@ static int apple_rtkit_helper_freeze(struct device *dev)
 
 	helper->readopted = false;
 	helper->halted_underneath = false;
-	if (helper->adopted || !apple_rtkit_hib_restoring())
+	if (helper->adopted)
 		return 0;
 	if (!apple_rtkit_helper_cpu_running(helper) ||
 	    !apple_rtkit_is_running(helper->rtk))
 		return 0;
 
-	apple_rtkit_hold_rx(helper->rtk);
-	apple_rtkit_flush_rx(helper->rtk);
-	helper->rx_held = true;
+	/*
+	 * Hold mailbox RX on both the image freeze and the resume boot kernel:
+	 * the mailbox IRQ is IRQF_NO_SUSPEND, so leaving it unmasked in the
+	 * image would let stale RTKit traffic run at local_irq_enable() before
+	 * apple_rtkit_helper_restore_own() takes the session over.
+	 */
+	if (!helper->rx_held) {
+		apple_rtkit_helper_hold_rx(helper->rtk);
+		apple_rtkit_helper_flush_rx(helper->rtk);
+		helper->rx_held = true;
+	}
+
+	if (!apple_rtkit_hib_restoring())
+		return 0;
 
 	n = apple_rtkit_describe_buffers(helper->rtk, rec.buf, ARRAY_SIZE(rec.buf));
 	if (n < 0) {
@@ -945,11 +985,13 @@ static int apple_rtkit_helper_freeze(struct device *dev)
 	rec.count = n;
 	apple_rtkit_helper_hib_tag(dev, tag, sizeof(tag));
 	ret = apple_rtkit_hib_handoff_put(tag, &rec, sizeof(rec));
-	if (ret)
+	if (ret) {
 		dev_warn(dev, "resume from disk: no hand-off record for the image: %d\n", ret);
-	else
+	} else {
+		helper->handoff_put = true;
 		dev_dbg(dev, "resume from disk: RTKit session left running for the image (%d buffers)\n",
 			n);
+	}
 	return 0;
 }
 
@@ -958,12 +1000,14 @@ static int apple_rtkit_helper_thaw(struct device *dev)
 	struct apple_rtkit_helper *helper = dev_get_drvdata(dev);
 	char tag[32];
 
-	/* The jump into the image failed: this kernel keeps the session. */
-	if (helper->rx_held) {
-		helper->rx_held = false;
+	if (helper->handoff_put) {
+		helper->handoff_put = false;
 		apple_rtkit_helper_hib_tag(dev, tag, sizeof(tag));
 		apple_rtkit_hib_handoff_drop(tag);
-		apple_rtkit_resume_rx(helper->rtk);
+	}
+	if (helper->rx_held) {
+		helper->rx_held = false;
+		apple_rtkit_helper_resume_rx(helper->rtk);
 	}
 	return 0;
 }
@@ -990,12 +1034,12 @@ static int apple_rtkit_helper_restore_own(struct apple_rtkit_helper *helper)
 			helper->halted_underneath = true;
 			dev_dbg(dev, "resume from disk: self-started RTKit session left for a reload\n");
 		}
-		return 0;
+		goto out_resume_rx;
 	}
 	if (!apple_rtkit_helper_cpu_running(helper)) {
 		helper->halted_underneath = true;
 		dev_warn(dev, "resume from disk: hand-off present but the co-processor is halted: not taken over\n");
-		return 0;
+		goto out_resume_rx;
 	}
 
 	n = apple_rtkit_describe_buffers(helper->rtk, own.buf, ARRAY_SIZE(own.buf));
@@ -1009,17 +1053,22 @@ static int apple_rtkit_helper_restore_own(struct apple_rtkit_helper *helper)
 		for (i = 0; i < own.count; i++)
 			dev_err(dev, "  image kind %u iova %#llx size %#llx\n",
 				own.buf[i].kind, own.buf[i].iova, own.buf[i].size);
-		return 0;
+		goto out_resume_rx;
 	}
 
 	ret = apple_rtkit_readopt(helper->rtk);
 	if (ret) {
 		dev_err(dev, "resume from disk: RTKit session not taken over: %d\n", ret);
-		return 0;
+		goto out_resume_rx;
 	}
 	helper->readopted = true;
 	dev_dbg(dev, "resume from disk: took over the RTKit session the boot kernel started (%d buffers at the same IOVAs)\n",
 		n);
+out_resume_rx:
+	if (helper->rx_held) {
+		helper->rx_held = false;
+		apple_rtkit_helper_resume_rx(helper->rtk);
+	}
 	return 0;
 }
 

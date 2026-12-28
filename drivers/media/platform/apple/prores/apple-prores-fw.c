@@ -54,6 +54,11 @@ static_assert(APRI_T6041_STANDALONE_FIRMWARE_SIZE ==
 	      (APRI_CORE_COUNT + APRI_T6041_STANDALONE_WRAPPER_COUNT) *
 	      APRI_ENTRY_SIZE);
 
+static_assert(APRI_T6050_STANDALONE_FIRMWARE_SIZE ==
+	      APRI_HEADER_SIZE + APRI_T6041_BLOCKS * APRI_BLOCK_HEADER_SIZE +
+	      (APRI_CORE_COUNT + APRI_T6050_STANDALONE_WRAPPER_COUNT) *
+	      APRI_ENTRY_SIZE);
+
 /*
  * T6031 and T6032 have T6041's three blocks and windows. Both chips, and both
  * T6032 dies, program the same tables, so one container serves them all.
@@ -112,6 +117,19 @@ const struct apri_layout apri_t6050 = {
 	.limits = { 0x4000, 0x4000, 0x1000000, 0x4000 },
 };
 EXPORT_SYMBOL_IF_KUNIT(apri_t6050);
+
+/*
+ * T6050 apr1 (M5 Max): no system or control rows, 80 core rows of its own and
+ * 47 wrapper rows.
+ */
+const struct apri_layout apri_t6050_standalone = {
+	.soc = 0x6050,
+	.blocks = APRI_T6041_BLOCKS,
+	.size = APRI_T6050_STANDALONE_FIRMWARE_SIZE,
+	.counts = { 0, APRI_CORE_COUNT, APRI_T6050_STANDALONE_WRAPPER_COUNT },
+	.limits = { 0x4000, 0x4000, 0x1000000 },
+};
+EXPORT_SYMBOL_IF_KUNIT(apri_t6050_standalone);
 
 /* T8132 has T6041's three blocks; its wrapper table is 48 rows. */
 const struct apri_layout apri_t8132 = {

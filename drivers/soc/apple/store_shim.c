@@ -113,6 +113,19 @@ void *sep_store_open_block(const char *path, int writable)
 	return f;
 }
 
+/*
+ * Makes the next read of the store come from the disk. The page cache is part
+ * of a hibernation image, and the store can change on disk after the image was
+ * made, for example when another system runs in between. Closing the old handle
+ * is not enough: a kernel thread's last fput() is deferred, and any other
+ * opener of the partition keeps the cached pages as well. Pages that are being
+ * written stay, so a write through another handle is never lost.
+ */
+static void sep_store_drop_cached(struct file *f)
+{
+	invalidate_bdev(file_bdev(f));
+}
+
 /* The platform driver of the SoC's embedded (ANS) NVMe controller. */
 #define SEP_STORE_ANS_DRIVER "nvme-apple"
 
@@ -203,6 +216,8 @@ void *sep_store_open_internal_block(const char *label, int writable)
 		filp_close(f, NULL);
 		f = NULL;
 	}
+	if (f)
+		sep_store_drop_cached(f);
 	put_device(part.dev);
 	return f;
 }

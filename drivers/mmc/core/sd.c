@@ -1186,7 +1186,8 @@ static int sd_parse_ext_reg_perf(struct mmc_card *card, u8 fno, u8 page,
 		card->ext_perf.feature_support |= SD_EXT_PERF_HOST_MAINT;
 
 	/* Cache support at bit 0. */
-	if ((reg_buf[4] & BIT(0)) && !mmc_card_broken_sd_cache(card))
+	if ((reg_buf[4] & BIT(0)) && !mmc_card_broken_sd_cache(card) &&
+	    !(card->host->caps2 & MMC_CAP2_NO_SD_CACHE))
 		card->ext_perf.feature_support |= SD_EXT_PERF_CACHE;
 
 	/* Command queue support indicated via queue depth bits (0 to 4). */

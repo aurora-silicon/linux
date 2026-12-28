@@ -192,6 +192,8 @@ static void dpavddc_plan(struct kunit *test)
 struct dpavddc_xfer_stub_state {
 	unsigned int calls;
 	struct apple_dcp *last_dcp;
+	struct platform_device *check_pdev;
+	unsigned int refcount_in_call;
 };
 
 static struct dpavddc_xfer_stub_state *dpavddc_stub_state;
@@ -201,6 +203,9 @@ static int dpavddc_stub_i2c(struct apple_dcp *dcp, bool read, u8 chip, u8 offset
 {
 	dpavddc_stub_state->calls++;
 	dpavddc_stub_state->last_dcp = dcp;
+	if (dpavddc_stub_state->check_pdev)
+		dpavddc_stub_state->refcount_in_call =
+			kref_read(&dpavddc_stub_state->check_pdev->dev.kobj.kref);
 	return 0;
 }
 
@@ -269,11 +274,13 @@ static void dpavddc_xfer_null_dcp(struct kunit *test)
 	/* Routed platform_device whose drvdata has been cleared on teardown. */
 	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	device_initialize(&pdev->dev);
 	platform_set_drvdata(pdev, NULL);
 	con->dcp = pdev;
 
 	KUNIT_EXPECT_EQ(test, adap->algo->xfer(adap, &ddcci_r, 1), -ENODEV);
 	KUNIT_EXPECT_EQ(test, state.calls, 0U);
+	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), 1U);
 }
 
 static void dpavddc_xfer_drm_unplug(struct kunit *test)
@@ -290,6 +297,7 @@ static void dpavddc_xfer_drm_unplug(struct kunit *test)
 
 	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	device_initialize(&pdev->dev);
 	fake_dcp = kunit_kzalloc(test, sizeof(*fake_dcp), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, fake_dcp);
 	platform_set_drvdata(pdev, fake_dcp);
@@ -302,6 +310,7 @@ static void dpavddc_xfer_drm_unplug(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, adap->algo->xfer(adap, &ddcci_r, 1), 1);
 	KUNIT_EXPECT_EQ(test, state.calls, 1U);
 	KUNIT_EXPECT_PTR_EQ(test, state.last_dcp, fake_dcp);
+	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), 1U);
 
 	/* Once unplugged, transfers bail with -ENODEV before touching DCP or EDID state. */
 	drm_dev_unplug(drm);
@@ -310,14 +319,86 @@ static void dpavddc_xfer_drm_unplug(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state.calls, 1U);
 }
 
+static void dpavddc_plan_null_buf(struct kunit *test)
+{
+	u8 byte = 0x51;
+	struct apple_ddc_xfer xfer;
+	struct i2c_msg rd_null = { .addr = 0x37, .flags = I2C_M_RD, .len = 12, .buf = NULL };
+	struct i2c_msg wr_null = { .addr = 0x37, .len = 4, .buf = NULL };
+	struct i2c_msg edid_off_null = { .addr = 0x50, .len = 1, .buf = NULL };
+	struct i2c_msg pair_m0_null[2] = {
+		{ .addr = 0x50, .len = 1, .buf = NULL },
+		{ .addr = 0x50, .flags = I2C_M_RD, .len = 1, .buf = &byte },
+	};
+	struct i2c_msg pair_m1_null[2] = {
+		{ .addr = 0x50, .len = 1, .buf = &byte },
+		{ .addr = 0x50, .flags = I2C_M_RD, .len = 8, .buf = NULL },
+	};
+
+	KUNIT_EXPECT_EQ(test, apple_ddc_plan(&rd_null, 1, 0, &xfer), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_ddc_plan(&wr_null, 1, 0, &xfer), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_ddc_plan(&edid_off_null, 1, 0, &xfer), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_ddc_plan(pair_m0_null, 2, 0, &xfer), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_ddc_plan(pair_m1_null, 2, 0, &xfer), -EOPNOTSUPP);
+}
+
+static void dpavddc_clear_stub_state(void *data)
+{
+	dpavddc_stub_state = NULL;
+}
+
+static void dpavddc_xfer_quiescing_and_refcount(struct kunit *test)
+{
+	struct dpavddc_xfer_stub_state *state;
+	struct drm_device *drm;
+	struct apple_connector *con;
+	struct i2c_adapter *adap = dpavddc_setup_adapter(test, &drm, &con);
+	struct platform_device *pdev;
+	struct apple_dcp *fake_dcp;
+	u8 rbuf[12] = {};
+	struct i2c_msg ddcci_r = { .addr = 0x37, .flags = I2C_M_RD, .len = 12, .buf = rbuf };
+
+	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	device_initialize(&pdev->dev);
+	fake_dcp = kunit_kzalloc(test, sizeof(*fake_dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_dcp);
+	platform_set_drvdata(pdev, fake_dcp);
+	con->dcp = pdev;
+
+	state->check_pdev = pdev;
+	dpavddc_stub_state = state;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dpavddc_clear_stub_state, NULL),
+			0);
+	kunit_activate_static_stub(test, dcpavserv_i2c, dpavddc_stub_i2c);
+
+	/* Live DCP: device refcount is held across dcpavserv_i2c() and dropped after. */
+	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), 1U);
+	KUNIT_EXPECT_EQ(test, adap->algo->xfer(adap, &ddcci_r, 1), 1);
+	KUNIT_EXPECT_EQ(test, state->calls, 1U);
+	KUNIT_EXPECT_EQ(test, state->refcount_in_call, 2U);
+	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), 1U);
+
+	/* Quiescing DCP: rejected with -ENODEV without calling dcpavserv_i2c() or leaking ref. */
+	WRITE_ONCE(fake_dcp->quiescing, true);
+	KUNIT_EXPECT_EQ(test, adap->algo->xfer(adap, &ddcci_r, 1), -ENODEV);
+	KUNIT_EXPECT_EQ(test, state->calls, 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), 1U);
+}
+
 static struct kunit_case dpavddc_test_cases[] = {
 	KUNIT_CASE(dpavddc_write_layout),
 	KUNIT_CASE(dpavddc_read_layout),
 	KUNIT_CASE(dpavddc_result),
 	KUNIT_CASE(dpavddc_plan),
+	KUNIT_CASE(dpavddc_plan_null_buf),
 	KUNIT_CASE(dpavddc_xfer_zero_msgs),
 	KUNIT_CASE(dpavddc_xfer_null_dcp),
 	KUNIT_CASE(dpavddc_xfer_drm_unplug),
+	KUNIT_CASE(dpavddc_xfer_quiescing_and_refcount),
 	{}
 };
 

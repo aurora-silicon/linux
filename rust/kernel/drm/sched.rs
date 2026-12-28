@@ -2,7 +2,7 @@
 
 //! DRM Scheduler
 //!
-//! C header: [`include/drm/gpu_scheduler.h`](../../../../include/drm/gpu_scheduler.h)
+//! C header: [`include/drm/gpu_scheduler.h`](srctree/include/drm/gpu_scheduler.h)
 
 use crate::{
     bindings, device,
@@ -66,8 +66,9 @@ pub trait JobImpl: Sized {
     /// Reconsider a timeout before stopping the scheduler or settling fences.
     /// Returning true asks the core to reinsert the retained job and rearm.
     /// The backend must not stop/start the scheduler from this hook.
-    fn false_timeout(_data: &mut Self::TimeoutData, _finished: bool) -> bool { false }
-
+    fn false_timeout(_data: &mut Self::TimeoutData, _finished: bool) -> bool {
+        false
+    }
 
     /// Called when the scheduler is considering scheduling this job next, to get another Fence
     /// for this job to block on. Once it returns None, run() may be called.
@@ -169,12 +170,14 @@ unsafe extern "C" fn free_job_cb<T: JobImpl>(sched_job: *mut bindings::drm_sched
     {
         // Use numeric identity: the fmt adapter borrows arguments, and
         // Pointer formatting of that reference can print a stack address.
-        pr_info!("DRM Rust scheduler: released timed-out job={:#x} context={} seqno={}\n",
+        pr_info!(
+            "DRM Rust scheduler: released timed-out job={:#x} context={} seqno={}\n",
             sched_job as usize,
             // SAFETY: The job retains its fence; context is immutable after initialization.
             unsafe { (*(*sched_job).s_fence).finished.context },
             // SAFETY: The job retains its fence; seqno is immutable after initialization.
-            unsafe { (*(*sched_job).s_fence).finished.seqno });
+            unsafe { (*(*sched_job).s_fence).finished.seqno }
+        );
     }
     // Convert the job back to a Box and drop it
     // SAFETY: All of our Job<T>s are created inside a box.
@@ -197,8 +200,11 @@ unsafe extern "C" fn cancel_job_cb<T: JobImpl>(sched_job: *mut bindings::drm_sch
         // SAFETY: run_job installed (or attempted to install on an already
         // signaled parent) this callback before fini synchronized submit work.
         unsafe { bindings::dma_fence_remove_callback(parent, addr_of_mut!((*sched_job).cb)) }
-    } else { false };
-    let finish_here = removed_parent_callback || (parent.is_null()
+    } else {
+        false
+    };
+    let finish_here = removed_parent_callback
+        || (parent.is_null()
         // SAFETY: The job retains its initialized finished fence; querying its
         // status supports concurrent signaling.
         && unsafe { bindings::dma_fence_get_status(addr_of_mut!((*s_fence).finished)) == 0 });
@@ -222,8 +228,10 @@ unsafe extern "C" fn cancel_job_cb<T: JobImpl>(sched_job: *mut bindings::drm_sch
         // work is stopped and the parent callback cannot account this job again.
         unsafe {
             if removed_parent_callback {
-                bindings::atomic_sub((*sched_job).credits as i32,
-                    addr_of_mut!((*sched).credit_count));
+                bindings::atomic_sub(
+                    (*sched_job).credits as i32,
+                    addr_of_mut!((*sched).credit_count),
+                );
             }
             bindings::atomic_sub(1, (*sched).score);
         }
@@ -290,15 +298,23 @@ pub struct PendingJob<'a, T: JobImpl>(KBox<Job<T>>, PhantomData<&'a T>);
 impl<'a, T: JobImpl> PendingJob<'a, T> {
     /// Add a fence as a dependency to the job
     pub fn add_dependency(&mut self, fence: Fence) -> Result {
-        // SAFETY: C call with correct arguments
+        // SAFETY: `self.0.job` was initialized by `drm_sched_job_init()` and has not yet been
+        // armed; `&mut self` ensures exclusive access. `fence.into_raw()` transfers one owned
+        // `struct dma_fence` reference, which `drm_sched_job_add_dependency()` consumes on both
+        // success and error.
         to_result(unsafe {
             bindings::drm_sched_job_add_dependency(&mut self.0.job, fence.into_raw())
         })
     }
 
-    /// Arm the job to make it ready for execution
+    /// Arm the job to make it ready for execution.
+    ///
+    /// Once armed, the caller must submit the returned [`ArmedJob`] via [`ArmedJob::push`];
+    /// dropping an armed job without pushing it violates `drm_sched_job_arm()`'s contract.
     pub fn arm(mut self) -> ArmedJob<'a, T> {
-        // SAFETY: C call with correct arguments
+        // SAFETY: `self.0.job` was initialized by `drm_sched_job_init()` on an entity kept live
+        // and exclusively borrowed for `'a`, and consuming `self` ensures `drm_sched_job_arm()` is
+        // called at most once before `push()`.
         unsafe { bindings::drm_sched_job_arm(&mut self.0.job) };
         ArmedJob(self.0, PhantomData)
     }
@@ -318,14 +334,17 @@ impl<'a, T: JobImpl> DerefMut for PendingJob<'a, T> {
     }
 }
 
-/// An armed DRM scheduler job (not yet submitted)
+/// An armed DRM scheduler job (not yet submitted).
+///
+/// Must be submitted via [`ArmedJob::push`] rather than dropped.
 pub struct ArmedJob<'a, T: JobImpl>(KBox<Job<T>>, PhantomData<&'a T>);
 
 impl<'a, T: JobImpl> ArmedJob<'a, T> {
     /// Returns the job fences
     pub fn fences(&mut self) -> JobFences<'_> {
-        // SAFETY: s_fence is always a valid drm_sched_fence pointer
-        JobFences(unsafe { &mut *self.0.job.s_fence })
+        // INVARIANT: `drm_sched_job_init()` allocated `s_fence`, `drm_sched_job_arm()`
+        // initialized its fences, and `self` holds a reference until `push()` or `Drop`.
+        JobFences(self.0.job.s_fence, PhantomData)
     }
 
     /// Push the job for execution into the scheduler
@@ -335,7 +354,9 @@ impl<'a, T: JobImpl> ArmedJob<'a, T> {
             ArmedJob(job, _) => KBox::<Job<T>>::into_raw(job),
         };
 
-        // SAFETY: We are passing in ownership of a valid Box raw pointer.
+        // SAFETY: `ptr` comes from `KBox::into_raw` on an armed `Job<T>` whose entity is still
+        // live (borrowed for `'a`). Ownership of the `KBox<Job<T>>` transfers to the DRM
+        // scheduler, which will return it to `free_job_cb()` to drop.
         unsafe { bindings::drm_sched_entity_push_job(addr_of_mut!((*ptr).job)) };
     }
 }
@@ -354,19 +375,27 @@ impl<'a, T: JobImpl> DerefMut for ArmedJob<'a, T> {
 }
 
 /// Reference to the bundle of fences attached to a DRM scheduler job
-pub struct JobFences<'a>(&'a mut bindings::drm_sched_fence);
+///
+/// # Invariants
+///
+/// `self.0` points to a valid, armed `struct drm_sched_fence` live for `'a`.
+pub struct JobFences<'a>(*mut bindings::drm_sched_fence, PhantomData<&'a mut ()>);
 
 impl<'a> JobFences<'a> {
     /// Returns a new reference to the job scheduled fence.
     pub fn scheduled(&mut self) -> Fence {
-        // SAFETY: self.0.scheduled is always a valid fence
-        unsafe { Fence::get_raw(&mut self.0.scheduled) }
+        // SAFETY: Per the type invariant, `self.0` points to an armed job's initialized
+        // `drm_sched_fence`, so `scheduled` is a valid `dma_fence` with a non-zero refcount;
+        // `Fence::get_raw` takes a new reference without requiring exclusive access.
+        unsafe { Fence::get_raw(addr_of_mut!((*self.0).scheduled)) }
     }
 
     /// Returns a new reference to the job finished fence.
     pub fn finished(&mut self) -> Fence {
-        // SAFETY: self.0.finished is always a valid fence
-        unsafe { Fence::get_raw(&mut self.0.finished) }
+        // SAFETY: Per the type invariant, `self.0` points to an armed job's initialized
+        // `drm_sched_fence`, so `finished` is a valid `dma_fence` with a non-zero refcount;
+        // `Fence::get_raw` takes a new reference without requiring exclusive access.
+        unsafe { Fence::get_raw(addr_of_mut!((*self.0).finished)) }
     }
 
     /// Marks the job's finished fence with `DRM_SCHED_FENCE_DONT_PIPELINE`.
@@ -376,12 +405,12 @@ impl<'a> JobFences<'a> {
     /// until it is handed to `run_job`. Same-entity dependencies still
     /// pipeline.
     pub fn set_dont_pipeline(&mut self) {
-        // SAFETY: `self.0` is an armed job's valid `drm_sched_fence` and
-        // `finished.flags` is atomically updated by `set_bit()`.
+        // SAFETY: Per the type invariant, `self.0` points to an armed job's valid
+        // `drm_sched_fence` and `finished.flags` is atomically updated by `set_bit()`.
         unsafe {
             bindings::set_bit(
                 bindings::DRM_SCHED_FENCE_DONT_PIPELINE as usize,
-                addr_of_mut!(self.0.finished.flags),
+                addr_of_mut!((*self.0).finished.flags),
             );
         }
     }
@@ -403,9 +432,14 @@ impl<T: JobImpl> Drop for EntityInner<T> {
     }
 }
 
-// SAFETY: TODO
+// SAFETY: `EntityInner` is private and uniquely owned by `Entity<T>`, which exposes no `&self`
+// access to `entity` or `guilty` (`sched` is an `Arc<SchedulerOwner<T>>`).
 unsafe impl<T: JobImpl> Sync for EntityInner<T> {}
-// SAFETY: TODO
+// SAFETY: `struct drm_sched_entity` and its `atomic_t` guilty flag have no thread-affine state;
+// operations are serialized by `&mut Entity<T>` or internal scheduler locks, and
+// `drm_sched_entity_destroy()` may run on any thread. Queued `T` jobs are executed and dropped on
+// scheduler workqueue threads (so `JobImpl` implementations must be safe to move across threads;
+// `JobImpl` currently does not enforce a `Send` bound).
 unsafe impl<T: JobImpl> Send for EntityInner<T> {}
 
 /// A DRM scheduler entity.
@@ -419,8 +453,12 @@ impl<T: JobImpl> Entity<T> {
 
         let mut sched_ptr = (&raw const sched.0.allocation.sched).cast_mut();
 
-        // SAFETY: The Box is allocated above and valid.
-        unsafe {
+        // SAFETY: `entity` is valid, zeroed storage for `EntityInner<T>` and `guilty` resides in
+        // the same pinned allocation. `sched_ptr` points to a valid initialized
+        // `drm_gpu_scheduler`; with `num_sched_list == 1`, `drm_sched_entity_init()` does not
+        // retain `&mut sched_ptr` and only reads `sched_list[0]`, which `sched.0.clone()` below
+        // keeps alive for the entity's lifetime.
+        to_result(unsafe {
             bindings::drm_sched_entity_init(
                 addr_of_mut!((*entity.as_mut_ptr()).entity),
                 priority as _,
@@ -428,12 +466,13 @@ impl<T: JobImpl> Entity<T> {
                 1,
                 addr_of_mut!((*entity.as_mut_ptr()).guilty),
             )
-        };
+        })?;
 
-        // SAFETY: The Box is allocated above and valid.
+        // SAFETY: `entity` is valid storage and `sched` has not yet been initialized.
         unsafe { addr_of_mut!((*entity.as_mut_ptr()).sched).write(sched.0.clone()) };
 
-        // SAFETY: entity is now initialized.
+        // SAFETY: `entity`, `sched`, and zeroed `guilty` are now initialized (`PhantomData` needs
+        // no initialization).
         Ok(Self(Pin::from(unsafe { entity.assume_init() })))
     }
 
@@ -444,11 +483,11 @@ impl<T: JobImpl> Entity<T> {
     /// this requires a mutable reference to the entity, ensuring that only one new job can be
     /// in flight at once.
     pub fn new_job(&mut self, credits: u32, inner: T) -> Result<PendingJob<'_, T>> {
-        let mut job: KBox<MaybeUninit<Job<T>>> = Box::new_uninit(GFP_KERNEL | __GFP_ZERO)?;
+        let mut job: KBox<MaybeUninit<Job<T>>> = KBox::new_uninit(GFP_KERNEL | __GFP_ZERO)?;
         let timeout_data = inner.timeout_data();
 
-        // SAFETY: We hold a reference to the entity (which is a valid pointer),
-        // and the job object was just allocated above.
+        // SAFETY: `self.0` holds a pinned, initialized `drm_sched_entity` borrowed for `'_`,
+        // `job` is valid zeroed storage for `Job<T>`, and `credits` is passed directly to C.
         to_result(unsafe {
             bindings::drm_sched_job_init(
                 addr_of_mut!((*job.as_mut_ptr()).job),
@@ -504,15 +543,20 @@ impl<T: JobImpl> Drop for SchedulerOwner<T> {
         // The C contract explicitly prohibits drm_sched_stop before fini.
         // Deferred entity-kill callbacks are on a different workqueue and may
         // survive this call. Their job guards retain allocation through cleanup.
-        unsafe {
-            bindings::drm_sched_fini(addr_of!(self.allocation.sched).cast_mut())
-        };
+        unsafe { bindings::drm_sched_fini(addr_of!(self.allocation.sched).cast_mut()) };
     }
 }
 
-// SAFETY: TODO
+// SAFETY: `struct drm_gpu_scheduler` synchronizes concurrent entity creation, job submission, and
+// workqueue execution internally. The only direct Rust mutations to `sched` after
+// `drm_sched_init()` are atomic decrements (`atomic_sub`) to `credit_count` and `score` in
+// `cancel_job_cb()`.
 unsafe impl<T: JobImpl> Sync for SchedulerInner<T> {}
-// SAFETY: TODO
+// SAFETY: `struct drm_gpu_scheduler` has no thread-affine state: `drm_sched_fini()` may run from
+// any thread when `SchedulerOwner` drops, and freeing `SchedulerInner` waits until all owners and
+// deferred entity-kill job callbacks have dropped their `Arc` references. Queued `T` jobs and
+// `T::TimeoutData` move to scheduler workqueue threads (`JobImpl` currently does not enforce a
+// `Send` bound).
 unsafe impl<T: JobImpl> Send for SchedulerInner<T> {}
 
 /// A DRM Scheduler
@@ -622,8 +666,12 @@ impl<T: JobImpl> Scheduler<T> {
 
         let init_ops = bindings::drm_sched_init_args {
             ops: &Self::OPS,
-            submit_wq: submit_wq.as_ref().map_or(core::ptr::null_mut(), |queue| queue.as_raw()),
-            timeout_wq: timeout_wq.as_ref().map_or(core::ptr::null_mut(), |queue| queue.as_raw()),
+            submit_wq: submit_wq
+                .as_ref()
+                .map_or(core::ptr::null_mut(), |queue| queue.as_raw()),
+            timeout_wq: timeout_wq
+                .as_ref()
+                .map_or(core::ptr::null_mut(), |queue| queue.as_raw()),
             num_rqs,
             credit_limit,
             hang_limit,
@@ -633,8 +681,10 @@ impl<T: JobImpl> Scheduler<T> {
             dev: device.as_raw(),
         };
 
-        // SAFETY: The drm_sched pointer is valid and pinned as it was just allocated above.
-        //         `device` is valid by its type invarants
+        // SAFETY: The `drm_gpu_scheduler` pointer is valid, zeroed, and pinned in `UniqueArc`.
+        // `device` is valid by its type invariants, `Self::OPS` and `name` are `'static`, and any
+        // supplied `submit_wq`/`timeout_wq` remain alive in `SchedulerOwner` until after
+        // `drm_sched_fini()` completes.
         to_result(unsafe {
             bindings::drm_sched_init(
                 addr_of_mut!((*sched.as_mut_ptr()).sched),
@@ -670,8 +720,8 @@ mod tests {
 
     static FENCE_KEY: Pin<&LockClassKey> = crate::static_lock_class!();
 
-    /// Every poll of a still-running job runs the timeout worker again, as the
-    /// G17 execution allowance and repeated-timeout recovery do.
+    /// Every poll of a still-running job runs the timeout worker again, exercising drivers that
+    /// rely on repeated watchdog polling with [`Status::NoHang`].
     const TIMEOUT_MS: time::Msecs = 5;
     const WAIT_MS: u32 = 2000;
 
@@ -726,8 +776,8 @@ mod tests {
         }
 
         fn timed_out(data: &mut TestTimeout, _finished: bool) -> Status {
-            // Like G17, keep the job and its parent callback. The hardware
-            // result still arrives later through the parent fence.
+            // Keep the job and its parent callback; the hardware result still
+            // arrives later through the parent fence.
             data.counters.timeouts.fetch_add(1, SeqCst);
             Status::NoHang
         }

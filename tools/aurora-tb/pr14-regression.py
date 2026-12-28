@@ -178,14 +178,14 @@ struct device { pthread_mutex_t lock; bool bound; void *driver, *data; };
 struct platform_device { struct device dev; };
 struct pd_list { unsigned int num_pds; void *pd_links[4]; };
 struct apple_cio {
-    pthread_mutex_t lock, pcie_tunnel_lock;
+    pthread_mutex_t lock, pcie_tunnel_lock, pcie_req_lock;
     struct device *dev;
     void *pcie_tunnel_np, *tbt_switch, *nhi_pdev, *rtk;
     bool pcie_tunnel_preinitialized, pcie_tunnel_populated;
     bool pcie_tunnel_stopping, pcie_pm_prepared, pcie_quiesce_pending;
     bool pcie_tunnel_requested, pcie_resume_expected;
-    bool resume_link_failed;
-    unsigned int pcie_bind_retries;
+    bool resume_link_failed, link_lost_restart, wake_restart_owed;
+    unsigned int pcie_bind_retries, pcie_tunnel_holds;
     struct pd_list *pd_list;
     struct delayed_work pcie_tunnel_work;
 };
@@ -204,6 +204,8 @@ static void mutex_lock(pthread_mutex_t *p) { pthread_mutex_lock(p); }
 static void mutex_unlock(pthread_mutex_t *p) { pthread_mutex_unlock(p); }
 static pthread_mutex_t *lock_device(struct device *d) { return lock_mutex(&d->lock); }
 static void unlock_device(pthread_mutex_t **p) { unlock_mutex(p); }
+static pthread_mutex_t *lock_spinlock(pthread_mutex_t *p) { return lock_mutex(p); }
+static void unlock_spinlock(pthread_mutex_t **p) { unlock_mutex(p); }
 static bool device_is_bound(struct device *d) { return d->bound; }
 static void *dev_get_drvdata(struct device *d) { return d->data; }
 static void *pci_host_bridge_priv(struct pci_host_bridge *b) { return &b->pcie; }
@@ -213,7 +215,8 @@ static struct platform_device *apple_cio_find_pcie_tunnel(struct apple_cio *c) {
     refs++; return &host;
 }
 static int apple_pcie_tunnel_stop(struct apple_pcie_port *p) { p->needs_stop=false; return 0; }
-static int apple_pcie_tunnel_start(struct apple_pcie_port *p) {
+static int apple_pcie_tunnel_start(struct apple_pcie_port *p, bool cold_restored) {
+    assert(!cold_restored);
     if (!start_error) p->started=true; return start_error;
 }
 static void apple_pcie_port_enable_irq(struct apple_pcie_port *p) { p->enabled=true; }
@@ -228,10 +231,11 @@ static void pci_rescan_bus(void *b) { (void)b; assert(port.enabled); scans++; }
 static int apple_pcie_tunnel_keep_d0;
 static void pci_walk_bus(void *b, int fn, void *p) { (void)b; (void)fn; (void)p; }
 static int apple_cio_populate_pcie_tunnel(struct apple_cio *c) { (void)c; populations++; return 0; }
+static void apple_cio_link_pcie_tunnel(struct apple_cio *c) { (void)c; }
 static int apple_cio_quiesce_pcie_tunnel_locked(struct apple_cio *c) { c->pcie_quiesce_pending=false; return 0; }
 static void *system_freezable_wq;
 static int msecs_to_jiffies(int x) { return x; }
-static void mod_delayed_work(void *q, struct delayed_work *w, int delay) {
+static void queue_delayed_work(void *q, struct delayed_work *w, int delay) {
     (void)q; (void)w; assert(delay==APPLE_CIO_PCIE_BIND_WAIT_MS); queued++;
 }
 static void typec_thunderbolt_switch_notify_ready(void *p) { (void)p; ready++; }
@@ -245,6 +249,7 @@ static void reset(struct apple_cio *c) {
     if (initialized) {
         assert(!pthread_mutex_destroy(&host.dev.lock));
         assert(!pthread_mutex_destroy(&c->pcie_tunnel_lock));
+        assert(!pthread_mutex_destroy(&c->pcie_req_lock));
     }
     initialized=true;
     memset(c, 0, sizeof(*c)); memset(&host,0,sizeof(host));
@@ -254,6 +259,7 @@ static void reset(struct apple_cio *c) {
     host.dev.bound=true; host.dev.driver=&hw; host.dev.data=&bridge;
     pthread_mutex_init(&host.dev.lock,NULL);
     pthread_mutex_init(&c->pcie_tunnel_lock,NULL);
+    pthread_mutex_init(&c->pcie_req_lock,NULL);
     c->pcie_tunnel_np=&pd; c->pcie_tunnel_requested=true;
     c->pcie_tunnel_preinitialized=true; c->pcie_bind_retries=20;
     c->pd_list=&pd; c->nhi_pdev=&host;
@@ -308,7 +314,7 @@ struct apple_pcie_port {
     int irq;
     void *domain;
     pthread_mutex_t irq_lock;
-    bool irq_disabled, clock_live, parent_masked;
+    bool irq_disabled, sleep_clock_failed, clock_live, parent_masked;
     unsigned long status, mask;
 };
 struct irq_chip { int unused; };
@@ -339,6 +345,8 @@ static unsigned long apple_pcie_port_readl(struct apple_pcie_port *p, int reg) {
     }
     return reg==PORT_INTSTAT ? p->status : p->mask;
 }
+/* The storm guard has its own test, tools/asahi/pcie-apple-storm-guard-tests.py. */
+static void apple_pcie_port_note_empty(struct apple_pcie_port *p) { (void)p; }
 static void generic_handle_domain_irq(void *d, int bit) {
     assert(d && bit==2); dispatched++;
 }
@@ -403,8 +411,10 @@ def main():
                         default=Path(__file__).resolve().parents[2])
     parser.add_argument('--negative-controls', action='store_true')
     args = parser.parse_args()
-    paths = ['drivers/usb/typec/mux.c', 'drivers/pci/controller/pcie-apple.c',
-             'drivers/thunderbolt/apple.c']
+    pcie = 'drivers/pci/controller/pcie-apple-core.c'
+    if not (args.source / pcie).exists():  # --source: a tree from before the driver was split
+        pcie = 'drivers/pci/controller/pcie-apple.c'
+    paths = ['drivers/usb/typec/mux.c', pcie, 'drivers/thunderbolt/apple.c']
     mux, pci, cio = [(args.source / p).read_text() for p in paths]
     switch = COMMON + SWITCH + '\n'.join(function(mux, n) for n in
         ['typec_thunderbolt_switch_set', 'typec_thunderbolt_switch_unregister',
@@ -423,7 +433,7 @@ def main():
              ('irq-clock-gate', irq, True)]
     if args.negative_controls:
         cases.extend([
-            ('disabled-mmio', irq.replace('if (port->irq_disabled)\n\t\tgoto out;',
+            ('disabled-mmio', irq.replace('if (port->irq_disabled) {\n\t\tapple_pcie_port_note_empty(port);\n\t\tgoto out;\n\t}',
                                          'if (false) goto out;'), False),
             ('ignored-event-mask', irq.replace('stat &= ~apple_pcie_port_readl(port, PORT_INTMSK);', '(void)stat;'), False),
             ('stale-callback', switch.replace('sw_dev->set = NULL;',
@@ -436,8 +446,8 @@ def main():
                 'return apple_cio_pcie_tunnel_ready_locked(acio);', 'return 0;'), False),
             ('unbounded-bind', readiness.replace('acio->pcie_bind_retries--;', ''), False),
             ('ignored-resume-failure', readiness.replace(
-                'if (acio->resume_link_failed)\n\t\treturn -ENOLINK;',
-                'if (false) return -ENOLINK;'), False),
+                'if (acio->resume_link_failed || acio->link_lost_restart ||',
+                'if (acio->link_lost_restart ||'), False),
             ('early-irq-open', readiness.replace(
                 'if (ret)\n\t\treturn ret;\n\n\tapple_pcie_tunnel_wait_ready(pcie);',
                 '(void)ret;\n\n\tapple_pcie_tunnel_wait_ready(pcie);'), False)])

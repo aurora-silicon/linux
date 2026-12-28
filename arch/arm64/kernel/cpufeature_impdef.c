@@ -273,6 +273,25 @@ static bool has_apple_actlr_virt(const struct arm64_cpu_capabilities *entry, int
 	return midr >= MIDR_APPLE_M2_BLIZZARD && midr <= MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, 0xfff);
 }
 
+static bool has_apple_wkdm(const struct arm64_cpu_capabilities *entry, int scope)
+{
+	WARN_ON(scope == SCOPE_LOCAL_CPU && preemptible());
+
+	if (read_cpuid_implementor() != ARM_CPU_IMP_APPLE)
+		return false;
+
+	/*
+	 * A hypervisor passes the AIDR_EL1 bit through without promising that
+	 * the instructions work in a guest, and no hypervisor service is
+	 * defined that says so.
+	 */
+	if (!is_kernel_in_hyp_mode() &&
+	    arm_smccc_1_1_get_conduit() == SMCCC_CONDUIT_HVC)
+		return false;
+
+	return cpufeature_matches(read_sysreg(aidr_el1), entry);
+}
+
 static const struct arm64_cpu_capabilities arm64_impdef_features[] = {
 #ifdef CONFIG_ARM64_MEMORY_MODEL_CONTROL
 	{
@@ -349,6 +368,17 @@ static const struct arm64_cpu_capabilities arm64_impdef_features[] = {
 		.max_field_value = 1,
 	},
 #endif
+	{
+		.desc = "Page compression instructions (Apple WKDM)",
+		.capability = ARM64_HAS_WKDM_APPLE,
+		.type = ARM64_CPUCAP_EARLY_LOCAL_CPU_FEATURE,
+		.matches = has_apple_wkdm,
+		.field_pos = AIDR_APPLE_WKDM_SHIFT,
+		.field_width = 1,
+		.sign = FTR_UNSIGNED,
+		.min_field_value = 1,
+		.max_field_value = 1,
+	},
 	{
 		.desc = "ACTLR virtualization (IMPDEF, Apple)",
 		.capability = ARM64_HAS_ACTLR_VIRT_APPLE,

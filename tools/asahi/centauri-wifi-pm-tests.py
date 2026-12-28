@@ -115,7 +115,8 @@ struct centauri_t6050_wifi {
     struct { unsigned long last_unicast; } ps_rx, ps_tx;
     unsigned long station_signal_at;
     bool irq_ready, rx_napi_on, ps_suppressed;
-    u16 rx_next[5];
+    u32 rx_seen[5];
+    u16 rx_next[5], rx_head[5];
 };
 static const u16 ring_size[5] = {0, 64};
 static unsigned int doorbells, drains, notifications, consumer, tx_drain_rounds, info_logs;
@@ -562,14 +563,26 @@ static void test_armed_s2idle(void)
     /* An event that came before the MSIs were armed refuses the sleep. */
     s2idle(true);
     window[2 * RING_SPAN + 15] = 4;
+    wifi.rx_head[3] = 1;
     assert(centauri_t6050_suspend(&pdev.dev) == -EBUSY);
     assert(!armed_irqs && host_state_sent() == 0 && !wifi.transport_paused);
 
-    /* A refused host sleep arms nothing and leaves the link in use. */
+    /* The old done flag of a slot that is not posted again yet is no event. */
+    s2idle(true);
+    window[2 * RING_SPAN + 15] = 4;
+    assert(centauri_t6050_suspend(&pdev.dev) == 0);
+    assert(armed_irqs == 7);
+    assert(centauri_t6050_resume(&pdev.dev) == 0);
+
+    /* A refused host sleep costs the wake, not the sleep, and leaves the link in use. */
     s2idle(true);
     firmware_status = 1;
-    assert(centauri_t6050_suspend(&pdev.dev) == -EREMOTEIO);
-    assert(!armed_irqs && !wifi.host_sleep_sent && !wifi.tx_paused && !wifi.data_paused);
+    assert(centauri_t6050_suspend(&pdev.dev) == 0);
+    assert(!armed_irqs && !awake_path && !wifi.host_sleep_sent);
+    assert(!wifi.tx_paused && !wifi.data_paused);
+    firmware_status = 0;
+    assert(centauri_t6050_resume(&pdev.dev) == 0);
+    assert(!recoveries && !wifi.pm_wowlan_armed && wifi.connected);
 
     /* A failed host wake restarts the N1. */
     s2idle(true);
@@ -808,7 +821,8 @@ def main():
              "centauri_t6050_wifi_mark_failed", "centauri_t6050_wifi_pm_complete",
              "alpha_host_power_send", "alpha_host_power", "country_set",
              "alpha_resume_locked", "wifi_regulatory", "wifi_suspend",
-             "control_pending", "centauri_t6050_alpha_irq",
+             "control_pending", "refill_ready", "refill_pending",
+             "centauri_t6050_alpha_irq",
              "centauri_t6050_wifi_event_pending", "data_tx_open", "ps_restart",
              "alpha_suspend",
              "centauri_t6050_wifi_suspend", "centauri_t6050_wifi_resume",
@@ -887,13 +901,17 @@ static int call_registered_resume(struct wiphy *wiphy)
         ("ordinary-command-given-up", "if (wifi->command_probe &&\n\t\t    time_after(",
          "if (time_after("),
         ("s2idle-host-awake",
-         "ret = centauri_t6050_wifi_suspend(c);\n\tif (ret)\n\t\treturn ret;\n", ""),
+         "ret = centauri_t6050_wifi_suspend(c);\n\tif (ret) {", "ret = 0;\n\tif (ret) {"),
         ("s2idle-transport-sleep", "if (pm_suspend_via_firmware()) {",
          "if (!pm_suspend_via_firmware()) {"),
         ("s2idle-paused-event-lost",
          "if (READ_ONCE(c->alpha_irq_wake))\n\t\tpm_wakeup_hard_event",
          "if (!wifi->transport_paused && READ_ONCE(c->alpha_irq_wake))\n\t\tpm_wakeup_hard_event"),
         ("s2idle-early-event-lost", "!ret && centauri_t6050_wifi_event_pending(c)", "false"),
+        ("s2idle-stale-done-flag", "slot != READ_ONCE(wifi->rx_head[ring]) &&", "true &&"),
+        ("s2idle-refused-host-sleep",
+         "s2idle without WoWLAN\\n\",\n\t\t\t ret);\n\t\treturn 0;",
+         "s2idle without WoWLAN\\n\",\n\t\t\t ret);\n\t\treturn ret;"),
         ("s2idle-failed-wake-kept", "apple_centauri_sleep_recovery_needed(c->pdev, ret);\n", ""),
     ]
     failures = {
@@ -913,6 +931,8 @@ static int call_registered_resume(struct wiphy *wiphy)
         's2idle-transport-sleep': 'wifi->lock && !asleep',
         's2idle-paused-event-lost': 'wake_events == 1',
         's2idle-early-event-lost': 'centauri_t6050_suspend(&pdev.dev) == -EBUSY',
+        's2idle-stale-done-flag': 'centauri_t6050_suspend(&pdev.dev) == 0',
+        's2idle-refused-host-sleep': 'centauri_t6050_suspend(&pdev.dev) == 0',
         's2idle-failed-wake-kept': 'recoveries == 1',
     }
     for name, before, after in negative_controls if args.negative_controls else []:
