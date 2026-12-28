@@ -430,6 +430,8 @@ void aj_kunit_set_dec_state(struct apple_jpeg_ctx *ctx, bool stalled,
 void aj_kunit_stop_streaming(struct vb2_queue *q);
 void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 			    bool *cap_restart, bool *change_last);
+int aj_kunit_queue_init(struct apple_jpeg_ctx *ctx, bool dec,
+			struct vb2_queue *src, struct vb2_queue *dst);
 #endif
 
 #endif /* APPLE_JPEG_HW_H */

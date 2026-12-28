@@ -693,7 +693,10 @@ ASAHI_TESTS = {
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
                                    'hwrunning-after-arm', 'no-wd1-adopt',
                                    'no-t6050-wake-restore', 'wd1-hib-no-arm',
-                                   'thaw-clobbers-backstop'), out()),
+                                   'thaw-clobbers-backstop',
+                                   'no-deadline-wd1-adopt', 'deadline-sleep-keeps-wd1',
+                                   'deadline-sleep-full-stop',
+                                   'deadline-sleep-no-ping'), out()),
     # 9250adf4c15e8 recycles busnum before USB_BUS_REMOVE and notifies outside usb_bus_idr_lock.
     'usb-bus-notify-order-tests.py': [(out(), PASS),
                                       (out() + ['--old-ref', '9250adf4c15e8'], KILL)]
@@ -911,6 +914,7 @@ ASAHI_TESTS = {
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-arena-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
+    'centauri-bt-poll-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-sco-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-recovery-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-physical-recovery-tests.py': [(out(), PASS)]
@@ -1766,7 +1770,8 @@ ASAHI_TESTS = {
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
-                                   'mbox-lost-ignored', 'acio-silent'), []),
+                                   'mbox-lost-ignored', 'enclave-missing-ignored',
+                                   'cold-restore-keeps-enclave', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',

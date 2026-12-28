@@ -6935,6 +6935,7 @@ impl SepData {
     }
 
     fn bio_attest(&self, arg: usize) -> Result<bio::Handled> {
+        bio::require_admin()?;
         let user = kernel::uaccess::UserPtr::from_addr(arg);
         let req: bio::Attest =
             kernel::uaccess::UserSlice::new(user, core::mem::size_of::<bio::Attest>())

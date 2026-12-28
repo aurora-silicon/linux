@@ -2320,6 +2320,28 @@ static void apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test(struct
 	KUNIT_EXPECT_FALSE(test, cap_restart);
 }
 
+/*
+ * The decoder reads from the picture it writes, so its CAPTURE buffers are mapped
+ * for both directions. The JPEGs it reads and both queues of the encoder keep the
+ * direction of the queue.
+ */
+static void apple_jpeg_queue_dma_dir_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx = aj_test_setup_dec_m2m(test, "aj-queue-dir", &m2m_ctx);
+	struct vb2_queue *q;
+
+	/* two queues each for the encoder and the decoder */
+	q = kunit_kcalloc(test, 4, sizeof(*q), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	KUNIT_ASSERT_EQ(test, aj_kunit_queue_init(ctx, false, &q[0], &q[1]), 0);
+	KUNIT_EXPECT_EQ(test, q[0].dma_dir, DMA_TO_DEVICE);
+	KUNIT_EXPECT_EQ(test, q[1].dma_dir, DMA_FROM_DEVICE);
+	KUNIT_ASSERT_EQ(test, aj_kunit_queue_init(ctx, true, &q[2], &q[3]), 0);
+	KUNIT_EXPECT_EQ(test, q[2].dma_dir, DMA_TO_DEVICE);
+	KUNIT_EXPECT_EQ(test, q[3].dma_dir, DMA_BIDIRECTIONAL);
+}
+
 static void apple_jpeg_low_quality_quant_job_test(struct kunit *test)
 {
 	static const u32 qualities[] = { 1, 38, 43 };
@@ -2455,6 +2477,7 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_reverse_streamoff_clears_drain_after_drc_test),
 	KUNIT_CASE(apple_jpeg_output_seek_clears_empty_drc_wedge_test),
 	KUNIT_CASE(apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test),
+	KUNIT_CASE(apple_jpeg_queue_dma_dir_test),
 	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
 	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
 	{ }

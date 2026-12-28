@@ -104,7 +104,38 @@ impl drm::driver::Driver for AuroraDrmDriver {
 
 pub(crate) struct AuroraPlatformDriver;
 
+/// Tells the firmware object when a system suspend has ended; unregistered on drop.
+struct PostSuspend {
+    ptr: *mut core::ffi::c_void,
+    _fw: Arc<Firmware>,
+}
+
+impl PostSuspend {
+    fn new(fw: &Arc<Firmware>) -> Result<Self> {
+        let data = Arc::as_ptr(fw).cast_mut().cast();
+        // SAFETY: `_fw` keeps the firmware object alive until `drop` has unregistered.
+        let ptr = unsafe { crate::shim::pm_post_register(post_suspend, data) }?;
+        Ok(Self { ptr, _fw: fw.clone() })
+    }
+}
+
+impl Drop for PostSuspend {
+    fn drop(&mut self) {
+        // SAFETY: registered in `new`, unregistered only here.
+        unsafe { crate::shim::pm_post_unregister(self.ptr) };
+    }
+}
+
+/// # Safety
+///
+/// `data` must be the firmware object `PostSuspend::new` registered.
+unsafe extern "C" fn post_suspend(data: *mut core::ffi::c_void) {
+    // SAFETY: `PostSuspend` holds a reference while the notifier is registered.
+    unsafe { &*data.cast::<Firmware>() }.stage_a_post_suspend();
+}
+
 pub(crate) struct AuroraPlatformData<'bound> {
+    post_suspend: Option<PostSuspend>,
     _drm_dev: ARef<AuroraDrmDevice>,
     reg: Option<drm::Registration<'bound, AuroraDrmDriver>>,
     fw: Arc<Firmware>,
@@ -123,6 +154,7 @@ impl Drop for AuroraPlatformData<'_> {
     fn drop(&mut self) {
         /* Unregister the DRM device first so no new ioctls can enter before firmware shutdown. */
         drop(self.reg.take());
+        drop(self.post_suspend.take());
         self.fw.set_cooling_ctx(core::ptr::null_mut());
         self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
@@ -216,6 +248,16 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
         Some(fw) => kernel::error::from_result(|| fw.stage_a_prepare().map(|()| 0)),
         None => EBUSY.to_errno(),
     }
+}
+
+/// A deep sleep that [`sleep_prepare`] would refuse goes to s2idle instead.
+///
+/// # Safety
+///
+/// `dev` must be the bound `AuroraPlatformDriver` device this was registered for.
+unsafe extern "C" fn sleep_vetoes_deep(dev: *mut bindings::device) -> bool {
+    // SAFETY: the sleep core asks only until the driver unbinds.
+    unsafe { bound_fw(dev) }.is_some_and(|fw| fw.stage_a_vetoes_deep())
 }
 
 /// # Safety
@@ -885,6 +927,9 @@ impl platform::Driver for AuroraPlatformDriver {
                     dev_warn!(dev, "Stage A controls unavailable: {:?}\n", e);
                 }
             }
+            if let Err(e) = crate::shim::sleep_deep_veto(raw_dev, sleep_vetoes_deep) {
+                dev_warn!(dev, "deep sleep has no s2idle fallback for this GPU: {:?}\n", e);
+            }
             let fw_ver = fw.fw_version();
             let mut dt_ver = [0u32; 3];
             let have_dt_ver =
@@ -914,7 +959,15 @@ impl platform::Driver for AuroraPlatformDriver {
                 );
             }
 
+            let post_suspend = PostSuspend::new(&fw)
+                .inspect_err(|e| {
+                    dev_warn!(
+                        dev, "no suspend notifier ({:?}): a failed re-sleep can stop the GPU\n", e
+                    )
+                })
+                .ok();
             Ok(AuroraPlatformData {
+                post_suspend,
                 _drm_dev: drm_aref,
                 reg: Some(reg),
                 fw,

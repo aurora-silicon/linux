@@ -522,7 +522,7 @@ static void v13_color_chain_non_edr_panel_noop_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->done_calls, 1U);
 
 	dcp->output_edr = false;
-	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100);
+	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100 * DCP_BL_NIT);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[0], 0U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[2], 0U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[4], 0U);
@@ -555,13 +555,13 @@ static void v13_edr_prepare_restart_across_off_swap_test(struct kunit *test)
 	dcp->panel.peak_nits = 1600;
 	dcp->output_edr = true;
 	dcp->edr_hm = 4000;
-	dcp->edr_sdr = 100;
+	dcp->edr_sdr = 100 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 	dcp->edr_restart = true;
 
 	/* Blank / backlight-off swaps must preserve edr_restart. */
 	dcp->brightness.off = true;
-	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100);
+	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100 * DCP_BL_NIT);
 	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[2], 0U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[4], 0U);
@@ -574,21 +574,23 @@ static void v13_edr_prepare_restart_across_off_swap_test(struct kunit *test)
 
 	/*
 	 * First lit swap consumes edr_restart and restarts the ramp from unity:
-	 * next = 1000 * 1047 / 1000 + 1 = 1048, bri = 100 * 1048 / 1000 = 104.
+	 * next = 1000 * 1047 / 1000 + 1 = 1048, bri = 100 * 1048 / 1000 = 104.8,
+	 * rounded down to a 2^-16 nit.
 	 */
 	memset(swap, 0, sizeof(*swap));
-	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100);
+	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 1048U);
-	KUNIT_EXPECT_EQ(test, dcp->edr_sdr, 100U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_sdr, 100 * DCP_BL_NIT);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[0], 1U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[1], 1U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[2], 1U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[4], 1U);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(&swap->bl_nits),
-			dcp_binary64_ratio(104, 1));
+			dcp_binary64_ratio(104 * DCP_BL_NIT + 52428, DCP_BL_NIT));
 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(&swap->bl_limit),
-			dcp_binary64_ratio(104 * 13, 10));
+			dcp_binary64_ratio((104 * DCP_BL_NIT + 52428) * 13ULL,
+					   10 * DCP_BL_NIT));
 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(&swap->edr_scale),
 			dcp_binary64_ratio(1000, 1048));
 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(&swap->edr_headroom),
@@ -689,15 +691,15 @@ static void v13_edr_prepare_carries_and_exit_test(struct kunit *test)
 	dcp->panel.peak_nits = 1600;
 	dcp->output_edr = true;
 	dcp->edr_hm = 16000;
-	dcp->edr_sdr = 100;
+	dcp->edr_sdr = 100 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 
 	/* Steady-state EDR with carries=false writes nothing; carries=true refreshes bri/scale. */
-	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100);
+	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100 * DCP_BL_NIT);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[0], 0U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[2], 0U);
 
-	iomfb_test_edr_prepare_v13_5(dcp, swap, true, 100);
+	iomfb_test_edr_prepare_v13_5(dcp, swap, true, 100 * DCP_BL_NIT);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[0], 1U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[1], 0U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[2], 1U);
@@ -709,7 +711,7 @@ static void v13_edr_prepare_carries_and_exit_test(struct kunit *test)
 	memset(swap, 0, sizeof(*swap));
 	dcp->output_edr = false;
 	dcp->edr_hm = 1020;
-	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100);
+	iomfb_test_edr_prepare_v13_5(dcp, swap, false, 100 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_sent);
 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
 	KUNIT_EXPECT_EQ(test, swap->bl_flags[4], 1U);

@@ -92,7 +92,7 @@
 		width-mm = <302>;
 		height-mm = <196>;
 		adj-height-mm = <189>;
-		apple,max-brightness = <1000>;
+		apple,max-brightness = <600>;
 	};
 };
 
@@ -513,6 +513,7 @@
 #include "hwmon-common.dtsi"
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan.dtsi"
+#include "t8132-fan-control.dtsi"
 #include "t8132-j604-hwmon-rails.dtsi"
 
 /*

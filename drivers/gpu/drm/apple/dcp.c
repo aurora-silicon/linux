@@ -6106,19 +6106,53 @@ bool dcp_caches_scanout(struct platform_device *pdev)
 	return dcp && (iomfb_is_m4(dcp) || dcp_v27_idle_cache_supported(dcp));
 }
 
+static int panel_hdr = -1;
+module_param(panel_hdr, int, 0444);
+MODULE_PARM_DESC(panel_hdr,
+		 "Offer HDR on the built-in panel: -1 on Macs where it is known to look right (default), 0 never, 1 on every panel with HDR headroom");
+
 /*
- * Whether @pdev's internal panel can show PQ content as EDR: the panel has
- * EDR headroom (the ADT's EDRPotentialHeadroom, see dcp_panel_read_adt()),
- * and the firmware interface is one whose swaps carry EDR, which the driver
- * implements for firmware 13.5, desktop 26.x and firmware 27
- * (dcp_panel_edr_supported()).
+ * Macs whose built-in panel someone has looked at with HDR on and found right.
+ * Software state and power readings don't count: with an SDR curve left on
+ * layer 0 everything reads back as expected, while the panel shows PQ content
+ * above about 10 nits as full white.
+ */
+static const char * const dcp_panel_hdr_seen[] = {
+	"apple,j516c",		/* firmware 27.2, linux#5675 */
+};
+
+/* A listed Mac on firmware that the driver can take that curve from. */
+static bool dcp_panel_hdr_known(const struct apple_dcp *dcp)
+{
+	if (!dcp->v27_methods || !dcp->v27_methods[dcpep_v27_get_block_a120].tag[0])
+		return false;
+	for (unsigned int i = 0; i < ARRAY_SIZE(dcp_panel_hdr_seen); i++)
+		if (of_machine_is_compatible(dcp_panel_hdr_seen[i]))
+			return true;
+	return false;
+}
+
+/*
+ * Whether to offer userspace HDR on @pdev's internal panel, shown as EDR.  The
+ * panel has to have EDR headroom (the ADT's EDRPotentialHeadroom, see
+ * dcp_panel_read_adt()), and the firmware interface has to be one whose swaps
+ * carry EDR, which the driver implements for firmware 13.5, 14.7, 26.x and 27
+ * (dcp_panel_edr_supported()).  Then the panel_hdr parameter and the list above
+ * decide.
  */
 bool dcp_panel_edr(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	bool able = dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
+		    dcp->panel.edr_ceiling;
+	bool offer = dcp_panel_hdr_offer(panel_hdr, able, dcp_panel_hdr_known(dcp));
 
-	return dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
-	       dcp->panel.edr_ceiling;
+	if (able && !offer)
+		dev_info(dcp->dev,
+			 "HDR on the built-in panel isn't offered: %s\n",
+			 panel_hdr ? "not checked on this Mac and firmware yet" :
+				     "panel_hdr=0");
+	return offer;
 }
 
 /* External connectors driven by iomfb_template support full colour selection. */
@@ -6694,6 +6728,13 @@ static void dcp_v27_dptx_layout(struct apple_dcp *dcp)
 }
 
 /*
+ * Firmware 27 external DCPs can hold an HPD-low answer for up to 10 s when a
+ * sink was not reported or its pipe is already off; share the 15 s bound with
+ * dcp-v27-sleep.inc's V27_EXT_WITHDRAW_MS.
+ */
+#define DCP_V27_EXT_WITHDRAW_MS	15000
+
+/*
  * A boot stage that handed this DCP over running (dcp-live-v1) left the port's
  * display up on a link it trained. Release it, so that the next connect trains
  * the link and reads the sink again: until then the firmware only has its
@@ -6704,7 +6745,14 @@ static void dcp_release_adopted_dptx(struct apple_dcp *dcp)
 {
 	int ret;
 
-	ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
+	KUNIT_STATIC_STUB_REDIRECT(dcp_release_adopted_dptx, dcp);
+	if (dcp->avep)
+		av_service_disconnect(dcp);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		ret = dptxport_set_hpd_timeout(dcp->dptxport[0].service, false,
+					       DCP_V27_EXT_WITHDRAW_MS);
+	else
+		ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
 	if (!ret)
 		ret = dptxport_release_display(dcp->dptxport[0].service);
 	if (ret)
@@ -7129,6 +7177,7 @@ int dcp_start(struct platform_device *pdev)
 	dcp_v27_dptx_layout(dcp);
 	/* Read once: a route binding while IOMFB starts must not skip both releases. */
 	WRITE_ONCE(dcp->adopted_dptx_release_pending, false);
+	WRITE_ONCE(dcp->adopted_dptx_up, false);
 	release_after_iomfb = dcp_adopted_release_after_iomfb(dcp);
 
 	/* Make the H17P allocator available before external service discovery. */
@@ -7179,6 +7228,8 @@ int dcp_start(struct platform_device *pdev)
 				 ret);
 		} else if (dcp->rtkit_adopted && !release_after_iomfb &&
 			   dptx_service_available(&dcp->dptxport[0])) {
+			/* Before the HDCP endpoints start, which announce its services. */
+			WRITE_ONCE(dcp->adopted_dptx_up, true);
 			WRITE_ONCE(dcp->adopted_dptx_release_pending, true);
 #ifdef DCP_DPTX_DISCONNECT_ON_INIT
 		/*
@@ -7486,6 +7537,8 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 	if (xchg(&dcp->adopted_dptx_release_pending, false) &&
 	    dptx_service_available(&dcp->dptxport[0]))
 		dcp_release_adopted_dptx(dcp);
+	/* What the firmware announces from here on is of a display connected here. */
+	WRITE_ONCE(dcp->adopted_dptx_up, false);
 
 	if (dcp_is_typec_output(dcp)) {
 		if (READ_ONCE(dcp->typec_cable_connected))
@@ -7715,11 +7768,12 @@ int dcp_poweron(struct platform_device *pdev)
 		if (dcp_has_panel(dcp) && !dcp_backlight_active(dcp))
 			queue_delayed_work(system_freezable_wq, &dcp->bl_fallback_wq,
 					   DCP_BL_FALLBACK_DELAY);
-		/* The loader report or fallback may initialize the policy later. */
-		if (!dcp_backlight_active(dcp))
-			return 0;
+		/*
+		 * The loader report or fallback may initialize the policy later. It has to know
+		 * that the panel is on again, after a power-off that came before it too.
+		 */
 		ret = dcp_backlight_dpms(dcp, true);
-		if (ret)
+		if (ret && ret != -ENODATA)
 			dev_warn(dcp->dev, "backlight restore unavailable: %d\n", ret);
 		return 0;
 	}
@@ -13788,13 +13842,6 @@ static int dcp_s2r_pmc_preflight(struct apple_dcp *dcp)
 	}
 	return 0;
 }
-
-/*
- * Firmware 27 external DCPs can hold an HPD-low answer for up to 10 s when a
- * sink was not reported or its pipe is already off; share the 15 s bound with
- * dcp-v27-sleep.inc's V27_EXT_WITHDRAW_MS.
- */
-#define DCP_V27_EXT_WITHDRAW_MS	15000
 
 static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
 {

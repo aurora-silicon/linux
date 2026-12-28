@@ -2470,6 +2470,7 @@ static const struct apple_sleep_soc t6040_sleep_soc = {
 	.wake_last_word = GENMASK(13, 0),
 	.wake_names = t6040_wake_names,
 	.nwake_names = ARRAY_SIZE(t6040_wake_names),
+	.require_enclave = true,
 	.ops = &t6040_sleep_ops,
 	.cpu_cluster_affinity = 1,
 	.cpu_clusters = 3,

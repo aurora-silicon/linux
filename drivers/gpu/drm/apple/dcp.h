@@ -21,6 +21,8 @@ struct apple_atomic_state {
 	struct drm_atomic_commit base;
 	/* Failed route transactions suppress both CRTC enables in this commit. */
 	u32 failed_routes;
+	/* Presents the standing frame at a new level (drm_crtc_set_brightness()) */
+	bool brightness_only;
 	/* Of its CRTCs whose flush has not taken them (dcp_reserve_scanout()) */
 	struct list_head reservations;
 };

@@ -1768,6 +1768,8 @@ static int tcp_set_skb_tso_segs(struct sk_buff *skb, unsigned int mss_now)
 	}
 	TCP_SKB_CB(skb)->tcp_gso_size = mss_now;
 	tso_segs = DIV_ROUND_UP(skb->len, mss_now);
+	/* TCP_SKB_CB(skb)->tcp_gso_segs is 16 bits. */
+	DEBUG_NET_WARN_ON_ONCE(skb->len > GSO_MAX_SIZE || tso_segs > U16_MAX);
 	tcp_skb_pcount_set(skb, tso_segs);
 	return tso_segs;
 }
@@ -2283,7 +2285,19 @@ static u32 tcp_tso_segs(struct sock *sk, unsigned int mss_now)
 			READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_min_tso_segs);
 
 	tso_segs = tcp_tso_autosize(sk, mss_now, min_tso);
-	return min_t(u32, tso_segs, sk->sk_gso_max_segs);
+	tso_segs = clamp_t(u32, tso_segs, 1, sk->sk_gso_max_segs);
+
+	/* tcp_min_tso_segs or ca_ops->min_tso_segs() can ask for more than
+	 * sk_gso_max_size bytes. Do not let callers build such skbs:
+	 * GSO_MAX_SIZE is 65535 * TCP_MIN_GSO_SIZE, so that tcp_gso_segs
+	 * (16 bits) can not overflow if MSS shrinks later.
+	 * Note: tso_segs * mss_now can not overflow, both fit in 16 bits.
+	 */
+	if (unlikely(tso_segs > 1 &&
+		     tso_segs * mss_now > sk->sk_gso_max_size))
+		tso_segs = max(sk->sk_gso_max_size / mss_now, 1U);
+
+	return tso_segs;
 }
 
 /* Returns the portion of skb which can be sent right away */
@@ -2646,10 +2660,12 @@ static int tcp_clone_payload(struct sock *sk, struct sk_buff *to,
 	}
 commit:
 	WARN_ON_ONCE(len != probe_size);
-	for (i = 0; i < nr_frags; i++)
-		skb_frag_ref(to, i);
-
 	skb_shinfo(to)->nr_frags = nr_frags;
+	if (!skb_frags_try_ref(to)) {
+		skb_shinfo(to)->nr_frags = 0;
+		return -ENOMEM;
+	}
+
 	to->truesize += probe_size;
 	to->len += probe_size;
 	to->data_len += probe_size;
@@ -2712,7 +2728,7 @@ static int tcp_mtu_probe(struct sock *sk)
 	mss_now = tcp_current_mss(sk);
 	probe_size = tcp_mtu_to_mss(sk, (icsk->icsk_mtup.search_high +
 				    icsk->icsk_mtup.search_low) >> 1);
-	size_needed = probe_size + (tp->reordering + 1) * (u64)tp->mss_cache;
+	size_needed = probe_size + ((u64)tp->reordering + 1) * tp->mss_cache;
 	interval = icsk->icsk_mtup.search_high - icsk->icsk_mtup.search_low;
 	/* When misfortune happens, we are reprobing actively,
 	 * and then reprobe timer has expired. We stick with current
@@ -4093,9 +4109,15 @@ static void tcp_ca_dst_init(struct sock *sk, const struct dst_entry *dst)
 	rcu_read_lock();
 	ca = tcp_ca_find_key(ca_key);
 	if (likely(ca && bpf_try_module_get(ca, ca->owner))) {
-		bpf_module_put(icsk->icsk_ca_ops, icsk->icsk_ca_ops->owner);
+		if (ca == icsk->icsk_ca_ops) {
+			bpf_module_put(ca, ca->owner);
+		} else {
+			tcp_cleanup_congestion_control(sk);
+			memset(icsk->icsk_ca_priv, 0,
+			       sizeof(icsk->icsk_ca_priv));
+			WRITE_ONCE(icsk->icsk_ca_ops, ca);
+		}
 		icsk->icsk_ca_dst_locked = tcp_ca_dst_locked(dst);
-		WRITE_ONCE(icsk->icsk_ca_ops, ca);
 	}
 	rcu_read_unlock();
 }
