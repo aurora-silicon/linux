@@ -35,6 +35,7 @@ PREFIX = r'''
 #include <stdio.h>
 #include <string.h>
 typedef uint8_t u8;
+typedef uint32_t u32;
 typedef int atomic_t;
 static void __attribute__((unused)) atomic_set(atomic_t *v, int i) { *v = i; }
 static int __attribute__((unused)) atomic_read(const atomic_t *v) { return *v; }
@@ -101,6 +102,8 @@ struct apple_clpc {
     enum platform_profile_option profile;
     unsigned long power_next, ane_until;
     unsigned low_power_khz, low_power_mw, ane_qos_khz, nr_clusters, agent, mask, saved_floor;
+    u32 last_floor, last_reason;
+    unsigned long update_errors;
     unsigned low_power_gpu_cap_mw, adapter_gpu_cap_mw;
     unsigned nr_energy_regs;
     /* the SMC's last power reading, -1 = none yet (reset on a low-power profile change) */
@@ -159,13 +162,17 @@ static void __attribute__((unused)) apple_clpc_cancel_slow_work_sync(struct appl
         assert(!active->qos_lock.held);
     c->slow_work.pending = false;
 }
-static void apple_pmc_floor_update(void *p, unsigned a, unsigned mask, unsigned saved) {
+static int __attribute__((unused)) apple_pmc_floor_update(void *p, unsigned a, unsigned mask, unsigned saved) {
     (void)p; (void)a; (void)mask; (void)saved;
     assert(cancels >= 4 && !active->work.pending && !active->idle_work.pending);
 #ifdef SLOW_WORK
     assert(!active->slow_work.pending);
 #endif
     floor_restored = true;
+    return 0;
+}
+static int __attribute__((unused)) apple_clpc_floor_update(struct apple_clpc *c, u32 floor) {
+    return apple_pmc_floor_update(c->pmc, c->agent, c->mask, floor);
 }
 static int freq_qos_update_request(struct freq_qos_request *q, int value) {
     assert(q == &active->ane_qos && value == FREQ_QOS_MIN_DEFAULT_VALUE);
@@ -405,10 +412,12 @@ def main():
         defines += '\n#define SLOW_WORK 1'
     # Older sources (--old-ref) have no lock-free poke, so nothing clears its work pointer.
     defines += f"\n#define GPU_CLPC_WORK(g) {'((g)->clpc_work)' if 'gpu->clpc_work' in source else 'NULL'}"
-    # Older sources (--old-ref) have no apple_clpc_power_limited(); newer profile_set calls it.
+    # Older sources (--old-ref) have no apple_clpc_power_limited() or apple_clpc_set_floor_idle().
     names = (['apple_clpc_power_limited'] if 'static bool apple_clpc_power_limited(' in source else []) + [
         'apple_clpc_send_mode' if notice else 'apple_clpc_send_high_power',
-        'apple_clpc_profile_set', 'apple_clpc_halt', 'apple_clpc_stop']
+        'apple_clpc_profile_set',
+    ] + (['apple_clpc_set_floor_idle'] if 'static void apple_clpc_set_floor_idle(' in source else []) + [
+        'apple_clpc_halt', 'apple_clpc_stop']
     body = '\n\n'.join(function(source, n) for n in names)
     with tempfile.TemporaryDirectory(prefix='clpc-high-power-') as tmp:
         out = args.out or Path(tmp)

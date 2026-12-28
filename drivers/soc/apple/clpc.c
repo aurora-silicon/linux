@@ -3840,8 +3840,22 @@ static void apple_clpc_free_clusters(struct apple_clpc *clpc)
 	free_cpumask_var(clpc->covered);
 }
 
-/* Stop sampling and give the floor back, before suspend and on removal. */
-static void apple_clpc_halt(struct apple_clpc *clpc)
+static void apple_clpc_set_floor_idle(struct apple_clpc *clpc, u32 floor)
+{
+	if (!clpc->has_pmc)
+		return;
+
+	WRITE_ONCE(clpc->last_floor, floor);
+	WRITE_ONCE(clpc->last_reason, 0);
+	if (apple_clpc_floor_update(clpc, floor))
+		clpc->update_errors++;
+}
+
+/*
+ * Stop sampling and either drop the PMC floor (system suspend) or restore the
+ * boot floor saved at probe (driver removal).
+ */
+static void apple_clpc_halt(struct apple_clpc *clpc, bool restore_saved)
 {
 	unsigned int rail, i, cpu;
 
@@ -3871,9 +3885,7 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 		cancel_delayed_work_sync(&clpc->idle_work);
 		apple_clpc_cancel_slow_work_sync(clpc);
 	}
-	if (clpc->has_pmc)
-		apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask,
-				       clpc->saved_floor);
+	apple_clpc_set_floor_idle(clpc, restore_saved ? clpc->saved_floor : 0);
 	apple_clpc_cpg_keepalive_set(clpc, false, true);
 	clpc->cpg_keepalive_synced = false;
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
@@ -3916,7 +3928,7 @@ static void apple_clpc_stop(void *data)
 						    &clpc->cpuhp_node);
 		clpc->cpuhp_added = false;
 	}
-	apple_clpc_halt(clpc);
+	apple_clpc_halt(clpc, true);
 	/*
 	 * The GPU's reference outlives this device: with the loop halted nothing
 	 * steps the cap again, so drop it rather than leave the last one held.
@@ -4689,6 +4701,20 @@ err_clusters:
 	return ret;
 }
 
+static void apple_clpc_start(struct apple_clpc *clpc)
+{
+	mutex_lock(&clpc->sample_lock);
+	/*
+	 * Drop any boot floor inherited from iBoot before entering the idle
+	 * path: idle_on_time SoCs arm per-CPU deferrable timers without
+	 * running an initial sample, so an uncleared boot floor would remain
+	 * pinned until a CPU exceeds the busy threshold.
+	 */
+	apple_clpc_set_floor_idle(clpc, 0);
+	apple_clpc_queue(clpc, true);
+	mutex_unlock(&clpc->sample_lock);
+}
+
 static int apple_clpc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -4835,20 +4861,19 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	list_add_tail(&clpc->list, &apple_clpc_providers);
 	mutex_unlock(&apple_clpc_clients_lock);
 	device_enable_async_suspend(dev);
-	mutex_lock(&clpc->sample_lock);
-	apple_clpc_queue(clpc, true);
-	mutex_unlock(&clpc->sample_lock);
+	apple_clpc_start(clpc);
 	return 0;
 }
 
 /*
  * Tasks are frozen before devices suspend, and with them the sampling, so
  * the floor would otherwise stay at whatever the last busy sample asked for
- * through the whole sleep.
+ * through the whole sleep. Drop the floor to 0 rather than restoring the boot
+ * floor, which would raise DCS/fabric above idle for the entire sleep.
  */
 static int apple_clpc_suspend(struct device *dev)
 {
-	apple_clpc_halt(dev_get_drvdata(dev));
+	apple_clpc_halt(dev_get_drvdata(dev), false);
 	return 0;
 }
 
@@ -4895,6 +4920,11 @@ static int apple_clpc_resume(struct device *dev)
 		clpc->low_power_gpu_cap_mw = clpc->low_power_mw;
 	apple_clpc_publish_gpu_cap(clpc);
 	clpc->power_next = jiffies;
+	/*
+	 * Clear any floor firmware re-seeded across sleep before arming the
+	 * idle path (no-op MMIO when PMC already holds 0).
+	 */
+	apple_clpc_set_floor_idle(clpc, 0);
 	clpc->cpg_keepalive_synced = false;
 	apple_clpc_cpg_keepalive_set(clpc, false, true);
 	WRITE_ONCE(clpc->stopped, false);
