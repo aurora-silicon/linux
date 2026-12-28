@@ -1251,6 +1251,89 @@ static void macsmc_sleep_pmvc_refused_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
 }
 
+static int macsmc_test_saved_write(struct apple_smc *smc, smc_key key,
+				   const void *buf, size_t size)
+{
+	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
+
+	KUNIT_EXPECT_TRUE(kunit_get_current_test(), mutex_is_locked(&smc->mutex));
+	ctx->calls++;
+	ctx->last_write_key = key;
+	ctx->last_write_size = size;
+	if (size <= sizeof(ctx->shmem))
+		memcpy(ctx->shmem, buf, size);
+	if (ctx->seen_count < ARRAY_SIZE(ctx->seen))
+		ctx->seen[ctx->seen_count++] = key;
+	/* Stop at MBSE=slpa so the test does not touch RTKit hardware. */
+	if (key == SMC_KEY(MBSE))
+		return -ETIME;
+	return ctx->result;
+}
+
+static void macsmc_sleep_after_peers_pmvc_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev = macsmc_test_attach_dev(test, ctx);
+	unsigned long flags;
+	u64 sent, ack;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP disabled");
+
+	kunit_activate_static_stub(test, apple_smc_saved_write, macsmc_test_saved_write);
+
+	/* Deferred-notice non-gen1 path (T8142): writes pmVC then MBSE=slpa (no WKTP). */
+	ctx->smc.sleep_pmvc_set = true;
+	ctx->smc.sleep_pmvc = 0x100;
+	ctx->smc.saved_scope = true;
+	ctx->smc.sleep_warned = true;
+	ctx->smc.ap_notified = false;
+	ctx->result = 0;
+	ctx->calls = 0;
+	ctx->seen_count = 0;
+	pm_suspend_clear_flags();
+
+	mutex_lock(&ctx->smc.mutex);
+	local_irq_save(flags);
+	KUNIT_EXPECT_EQ(test, apple_smc_sleep_after_peers(&ctx->smc, &sent, &ack), -ETIME);
+	local_irq_restore(flags);
+	mutex_unlock(&ctx->smc.mutex);
+
+	KUNIT_EXPECT_TRUE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, ctx->seen[1], SMC_KEY(MBSE));
+
+	/* Failed slpa rolls back pmVC to awake (0) in .complete(). */
+	ctx->smc.saved_scope = false;
+	ctx->smc.sleep_warned = false;
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
+
+	/* Without apple,sleep-pmvc, goes straight to MBSE=slpa. */
+	ctx->smc.sleep_pmvc_set = false;
+	ctx->smc.saved_scope = true;
+	ctx->smc.sleep_warned = true;
+	ctx->calls = 0;
+	ctx->seen_count = 0;
+
+	mutex_lock(&ctx->smc.mutex);
+	local_irq_save(flags);
+	KUNIT_EXPECT_EQ(test, apple_smc_sleep_after_peers(&ctx->smc, &sent, &ack), -ETIME);
+	local_irq_restore(flags);
+	mutex_unlock(&ctx->smc.mutex);
+
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(MBSE));
+}
+
 struct macsmc_noirq_worker_ctx {
 	struct kunit *test;
 	struct apple_smc *smc;
@@ -1367,6 +1450,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_sleep_warn_late_test),
 	KUNIT_CASE(macsmc_sleep_refused_test),
 	KUNIT_CASE(macsmc_sleep_pmvc_refused_test),
+	KUNIT_CASE(macsmc_sleep_after_peers_pmvc_test),
 	KUNIT_CASE(macsmc_notice_test),
 	KUNIT_CASE(macsmc_lid_wake_test),
 	KUNIT_CASE(macsmc_wake_reason_test),

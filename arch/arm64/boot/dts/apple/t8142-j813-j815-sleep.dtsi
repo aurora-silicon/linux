@@ -163,3 +163,8 @@
 &hpm1 {
 	apple,sleep-ssps;
 };
+
+&smc {
+	/* VDD_CIO: bit 8 applies the mask; t8142_lower_io lowers ATC0 and ATC1. */
+	apple,sleep-pmvc = <0x100>;
+};

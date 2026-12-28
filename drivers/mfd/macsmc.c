@@ -1681,6 +1681,9 @@ static int apple_smc_saved_write(struct apple_smc *smc, smc_key key, const void 
 	u64 msg;
 	int ret;
 
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_write, smc, key, buf, size);
+
 	/* The suspend task already owns this mutex; never acquire it here. */
 	lockdep_assert_held(&smc->mutex);
 	if (!smc->saved_scope || smc->atomic_mode || smc->ap_notified ||
@@ -2054,17 +2057,19 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 	if (ret)
 		goto out;
 	/*
-	 * Gen 1: WKTP between slpw and slpa. T8103's SMC has no pmVC; T6000's takes it
-	 * before WKTP (apple,sleep-pmvc).
+	 * pmVC (VDD_CIO rail mask, apple,sleep-pmvc) precedes WKTP and slpa on
+	 * both gen-1 (T6000) and deferred-notice M5 (T8142) platforms.
 	 */
+	if (smc->sleep_pmvc_set) {
+		ret = apple_smc_saved_write_u32(smc, SMC_KEY_PMVC, smc->sleep_pmvc);
+		if (ret)
+			goto out;
+		smc->sleep_pmvc_written = true;
+	}
+	/* Gen 1: WKTP between slpw and slpa. */
 	if (apple_sleep_smc_gen1_keys()) {
 		u8 wktp = 2;
 
-		if (smc->sleep_pmvc_set) {
-			ret = apple_smc_saved_write_u32(smc, SMC_KEY(pmVC), smc->sleep_pmvc);
-			if (ret)
-				goto out;
-		}
 		ret = apple_smc_saved_write(smc, SMC_KEY(WKTP), &wktp, sizeof(wktp));
 		if (ret)
 			goto out;
