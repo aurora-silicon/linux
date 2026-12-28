@@ -504,11 +504,10 @@ impl Queue {
          * idle graph, pool or QID meanwhile (`park_idle_queue`). */
         if !computes { pool_claim[0] = None; }
         if !renders { pool_claim[1] = None; }
-        if classic { plan.reserve_classic(cmd_count)?; }
         if publishes { plan.reserve_fences(cmd_count)?; }
         let min_room = cmd_count.max(1);
         if classic {
-            let (grow_caps, mut backlog_renders) = {
+            let (grow_caps, mut backlog_renders, waiting) = {
                 let g = self.inner.lock();
                 let caps = [
                     g.backlog[0].needs_grow(min_room),
@@ -526,8 +525,11 @@ impl Queue {
                 } else {
                     None
                 };
-                (caps, br)
+                (caps, br, !publishes || g.kept_any())
             };
+            // The worker may drain the backlog before kick_core takes the lock.
+            // Reserve space here but let kick_core decide whether to use it.
+            plan.reserve_classic(cmd_count, waiting)?;
             for (l, cap) in grow_caps.into_iter().enumerate() {
                 if let Some(cap) = cap {
                     let new_slots = KVVec::with_capacity(cap, GFP_KERNEL)?;

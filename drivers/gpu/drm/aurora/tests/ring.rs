@@ -1235,6 +1235,33 @@ mod suite {
     }
 
     #[test]
+    fn test_classic_keep_small_waiting_kick() {
+        use queue::{KeepPlan, KeepReason, LANE_RENDER};
+
+        let why = (KeepReason::Waits, 0);
+        let mut ready = KeepPlan::new([true, true]);
+        ok!(ready.reserve_classic(1, false));
+        checks!(ready.parts.capacity() == 0, ready.classic_cmds.is_none());
+
+        let mut empty = KeepPlan::new([true, true]);
+        ok!(empty.reserve_classic(0, true));
+        checks!(empty.parts.capacity() >= 1);
+        let parts = empty.parts.as_ptr();
+        ok!(empty.ensure_part(why));
+        checks!(parts == empty.parts.as_ptr(), ok!(empty.parts.first()).cmds.is_empty());
+
+        let mut plan = KeepPlan::new([true, true]);
+        ok!(plan.reserve_classic(1, true));
+        let parts = plan.parts.as_ptr();
+        let cmds = ok!(plan.classic_cmds.as_ref()).as_ptr();
+        let cmd = ok!(ring::DecodedCmd::new_boxed());
+        ok!(plan.keep(LANE_RENDER, &cmd, None, why, None));
+        checks!(parts == plan.parts.as_ptr(), cmds == ok!(plan.parts.first()).cmds.as_ptr());
+        eqs!(plan.keep(LANE_RENDER, &cmd, None, why, None).err() => Some(EINVAL));
+        eqs!(ok!(queue::drain_classic_for_test(ok!(plan.parts.pop()))) => (1, 1));
+    }
+
+    #[test]
     fn test_classic_keep_mixed_kick() {
         use queue::{KeepPlan, KeepReason, LANE_RENDER};
 
@@ -1248,7 +1275,7 @@ mod suite {
                 end += mixed_kick_packet(ok!(buf.get_mut(end..)), i < 2 * nr && i % 2 == 0);
             }
             let mut plan = KeepPlan::new([true, true]);
-            ok!(plan.reserve_classic(count));
+            ok!(plan.reserve_classic(count, false));
             let parts = plan.parts.as_ptr();
             let reserved = ok!(plan.classic_cmds.as_ref());
             let (ptr, cap) = (reserved.as_ptr(), reserved.capacity());

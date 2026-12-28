@@ -138,11 +138,12 @@ impl KeepPlan {
         }
         Ok(())
     }
-    // Both Classic engines share a single part. Reserve large kicks during the unlocked
-    // scan, before either a whole kick or a blocked suffix can be retained.
-    pub(crate) fn reserve_classic(&mut self, count: usize) -> Result {
+    // Both Classic engines share one part. Even an empty waiting kick needs that
+    // part. Growing it under the queue lock can reclaim against an older fence
+    // whose worker needs the same lock. Large kicks also reserve for a late stall.
+    pub(crate) fn reserve_classic(&mut self, count: usize, waiting: bool) -> Result {
         let per_page = kernel::page::PAGE_SIZE / core::mem::size_of::<DecodedCmd>();
-        if count > KICK_BATCH.min(per_page) {
+        if waiting || count > KICK_BATCH.min(per_page) {
             self.parts.reserve(1, GFP_KERNEL)?;
             self.classic_cmds = Some(KVVec::with_capacity(count, GFP_KERNEL)?);
         }
