@@ -1303,8 +1303,16 @@ VISIBLE_IF_KUNIT ktime_t dcp_flip_latch_v27(struct apple_dcp *dcp,
 	struct dcp_flip_latch *latch = &dcp->flip_latch;
 	u64 waited, frames, rem;
 
-	if (presented == KTIME_MIN || READ_ONCE(dcp->vrr_enabled))
+	if (presented == KTIME_MIN)
 		return presented;
+	if (READ_ONCE(dcp->vrr_enabled)) {
+		const struct dcp_vrr_floor *floor = &dcp->vrr_floor;
+
+		/* Live VRR stays armed even when the minimum pins the panel to fixed Hz. */
+		if (!dcp_has_panel(dcp) || !READ_ONCE(floor->on) ||
+		    READ_ONCE(floor->sent) != READ_ONCE(floor->off))
+			return presented;
+	}
 	if (dcp_has_panel(dcp))
 		return ktime_sub_ns(presented, DCP_PANEL_LATCH_NS);
 	if (!dcp_external_swap_stamps(dcp))
