@@ -3950,6 +3950,13 @@ static void apple_dart_test_display_scanout(struct kunit *test)
 		{ "/kunit-dart-scanout/disp-iommu", true, true },
 		{ "/kunit-dart-scanout/ext-disp-iommu", true, true },
 		{ "/kunit-dart-scanout/held-disp-iommu", true, false },
+		{ "/kunit-dart-scanout/t6030-iommu", true, true },
+		{ "/kunit-dart-scanout/t6031-iommu", true, true },
+		{ "/kunit-dart-scanout/t6034-iommu", true, false },
+		{ "/kunit-dart-scanout/t8122-iommu", true, true },
+		{ "/kunit-dart-scanout/t8132-iommu", true, true },
+		{ "/kunit-dart-scanout/native-iommu", true, true },
+		{ "/kunit-dart-scanout/legacy-iommu", true, true },
 		{ "/kunit-dart-scanout/fw-iommu", false, false },
 		{ "/kunit-dart-scanout/storage-iommu", false, false },
 	};

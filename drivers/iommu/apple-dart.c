@@ -37,6 +37,7 @@
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/dart-sleep.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/soc/apple/display-matches.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
@@ -1155,6 +1156,25 @@ static bool apple_dart_fw_handoff_enabled(const struct apple_dart *dart)
 		handoff == 1;
 }
 
+/* Whether @consumer names @dart_np in its iommus. */
+static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
+				      const struct device_node *dart_np)
+{
+	struct of_phandle_args args;
+
+	for (int i = 0; !of_parse_phandle_with_args(consumer, "iommus", "#iommu-cells", i, &args);
+	     i++) {
+		bool match = args.np == dart_np;
+
+		of_node_put(args.np);
+		if (match)
+			return true;
+	}
+	return false;
+}
+
+static const struct of_device_id apple_dart_display_matches[] = APPLE_DISPLAY_SUBSYSTEM_ALL;
+
 /*
  * Whether a display subsystem, the component master the DRM driver binds and
  * the loader walks for the scan-out DARTs it hands off, lists a stream of @np
@@ -1172,20 +1192,13 @@ static bool apple_dart_fw_handoff_enabled(const struct apple_dart *dart)
  */
 static bool apple_dart_display_scanout(struct device_node *np, bool available)
 {
-	struct of_phandle_args args;
-	bool match;
-	int i;
+	struct device_node *display __free(device_node) = NULL;
 
-	for_each_compatible_node_scoped(display, NULL, "apple,display-subsystem") {
+	for_each_matching_node(display, apple_dart_display_matches) {
 		if (available && !of_device_is_available(display))
 			continue;
-		for (i = 0; !of_parse_phandle_with_args(display, "iommus", "#iommu-cells",
-							i, &args); i++) {
-			match = args.np == np;
-			of_node_put(args.np);
-			if (match)
-				return true;
-		}
+		if (apple_dart_np_is_iommu_of(display, np))
+			return true;
 	}
 	return false;
 }
@@ -7488,23 +7501,6 @@ static bool apple_dart_is_available(struct device_node *np)
 	list_for_each_entry(a, &apple_dart_available_list, list)
 		if (a->np == np)
 			return true;
-	return false;
-}
-
-/* Whether @consumer names @dart_np in its iommus. */
-static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
-				      const struct device_node *dart_np)
-{
-	struct of_phandle_args args;
-
-	for (int i = 0; !of_parse_phandle_with_args(consumer, "iommus", "#iommu-cells", i, &args);
-	     i++) {
-		bool match = args.np == dart_np;
-
-		of_node_put(args.np);
-		if (match)
-			return true;
-	}
 	return false;
 }
 
