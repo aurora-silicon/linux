@@ -1905,6 +1905,21 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 	return dwc3_apple_core_stop(appledwc);
 }
 
+static int dwc3_apple_phy_sleep_recover(struct dwc3_apple *appledwc)
+{
+	int ret;
+
+	lockdep_assert_held(&appledwc->lock);
+	/* The T6050 PHY's result tries the mode's start and the release again. */
+	if (appledwc->sleep_t6050)
+		return dwc3_apple_t6050_sleep(appledwc,
+					      APPLE_T6050_USB_SLEEP_RESULT);
+	ret = apple_t6040_atcphy_sleep_recover(appledwc->usb2_phy);
+	if (ret == -EOPNOTSUPP)
+		ret = apple_atcphy_sleep_recover(appledwc->usb2_phy);
+	return ret;
+}
+
 static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role)
 {
 	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
@@ -1944,6 +1959,21 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	}
 
 	/*
+	 * A failed wake can leave the old host registered with the core
+	 * still in reset. Even a repeated HOST request needs a restart.
+	 * Do not let teardown touch registers until the owning PHY agrees.
+	 */
+	if (appledwc->sleep_dead) {
+		ret = dwc3_apple_phy_sleep_recover(appledwc);
+		if (ret < 0)
+			return -ENODEV;
+		appledwc->sleep_dead = false;
+		appledwc->sleep_t6050 = false;
+		appledwc->sleep_role_pending = false;
+		goto restart;
+	}
+
+	/*
 	 * Skip role switches if appledwc is already in the desired state. The
 	 * USB-C port controller on M2 and M1/M2 Pro/Max/Ultra devices issues
 	 * additional interrupts which results in usb_role_switch_set_role()
@@ -1951,7 +1981,7 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	 * Ignore those calls here to ensure the USB-C port controller and
 	 * appledwc are in a consistent state.
 	 * This matches the behaviour in __dwc3_set_mode().
-	 * Do no handle USB_ROLE_NONE for DWC3_APPLE_NO_CABLE and
+	 * Do not handle USB_ROLE_NONE for DWC3_APPLE_NO_CABLE and
 	 * DWC3_APPLE_PROBE_PENDING since that is no-op anyway.
 	 */
 	if (appledwc->state == DWC3_APPLE_HOST && role == USB_ROLE_HOST)
@@ -1959,18 +1989,7 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	if (appledwc->state == DWC3_APPLE_DEVICE && role == USB_ROLE_DEVICE)
 		return 0;
 
-	/*
-	 * A core left dead by a failed T6050 sleep wake cannot be touched by teardown.
-	 * Try bringing it out of reset before retiring it; if that still fails, refuse
-	 * the switch without accessing DWC3 registers.
-	 */
-	if (appledwc->sleep_dead && appledwc->sleep_t6050) {
-		ret = dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_RESULT);
-		if (ret < 0)
-			return -ENODEV;
-		appledwc->sleep_dead = false;
-		appledwc->sleep_t6050 = false;
-	}
+restart:
 
 	/*
 	 * We need to tear all of dwc3 down and re-initialize it every time a cable is
@@ -2116,13 +2135,7 @@ static int dwc3_apple_recover(struct dwc3_apple *appledwc)
 	int ret;
 
 	lockdep_assert_held(&appledwc->lock);
-	/* TEST (J714s): the T6050 PHY's result tries the mode's start and the release again. */
-	if (appledwc->sleep_t6050)
-		ret = dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_RESULT);
-	else if (appledwc->sleep_restart)
-		ret = apple_t6040_atcphy_sleep_recover(appledwc->usb2_phy);
-	else
-		ret = apple_atcphy_sleep_recover(appledwc->usb2_phy);
+	ret = dwc3_apple_phy_sleep_recover(appledwc);
 	if (ret < 0) {
 		appledwc->sleep_dead = true;
 		dev_err(appledwc->dev, "USB host still unpowered: sleep refused (%d)\n", ret);

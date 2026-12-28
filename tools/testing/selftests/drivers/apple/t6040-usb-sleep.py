@@ -353,6 +353,7 @@ static int dwc3_apple_t6050_reinit(struct dwc3_apple *a)
 }
 static bool apple_atcphy_can_sleep_in_place(struct phy *p) { (void)p; return false; }
 static int apple_atcphy_sleep_prepare(struct phy *p) { (void)p; return -EOPNOTSUPP; }
+static int apple_atcphy_sleep_recover(struct phy *p) { (void)p; return -EOPNOTSUPP; }
 /* Fixed USB2 hub. No separate PIPE status register in this fixture. */
 #define readl_poll_timeout(addr, val, cond, delay, timeout) ((val) = 0, (void)(val), 0)
 static int fixed_result, fixed_error;
@@ -1617,6 +1618,7 @@ def main():
     if "dwc3_apple_t6050_wants_keep(" in glue:
         program += functions(glue, ["dwc3_apple_t6050_wants_keep"])
     program += functions(glue, [
+        "dwc3_apple_phy_sleep_recover",
         "dwc3_usb_role_switch_set", "dwc3_apple_role_locked", "dwc3_usb_role_switch_get",
         "dwc3_apple_sleep_role",
         "dwc3_apple_tunnel_keep", "dwc3_apple_tunnel_resume",
