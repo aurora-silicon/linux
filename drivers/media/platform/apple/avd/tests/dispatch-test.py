@@ -243,7 +243,7 @@ struct format { unsigned int fourcc; const struct avd_codec_frame_ops *frame_ops
 struct avd_ctx {
  struct avd_dev *dev; struct { struct fake_m2m *m2m_ctx; } fh;
  const struct format *coded_fmt_desc; struct work_struct submit_work;
- bool draining,broken; unsigned int hw_errors,max_frames; enum avd_frame_dep next_dep;
+ bool draining,broken; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
  bool session_started; u64 session_generation;
  u64 fence_context, fence_seqno;
  u32 width,height;
@@ -277,6 +277,7 @@ static void avd_pm_enable_irq(struct avd_dev *d) { (void)d;irq_enables++; }
 static u32 send_tags[64];static unsigned int send_count;
 static unsigned int capacity=1;
 static struct vb2_v4l2_buffer *v4l2_m2m_next_src_buf(struct fake_m2m *m) { return m->src; }
+static unsigned int v4l2_m2m_num_src_bufs_ready(struct fake_m2m *m) { return m->src ? 1U : 0U; }
 static struct vb2_v4l2_buffer *v4l2_m2m_next_dst_buf(struct fake_m2m *m) { return m->dst; }
 static struct vb2_v4l2_buffer *v4l2_m2m_src_buf_remove(struct fake_m2m *m) {
  struct vb2_v4l2_buffer *b=m->src;m->src=NULL;return b;

@@ -1250,9 +1250,8 @@ static int tas2764_set_bclk_ratio(struct snd_soc_dai *dai, unsigned int ratio)
 	if (!tas2764->idle_slot_config.tx_mask)
 		return 0;
 
-	tas2764->idle_slot_config.tx_mask &= GENMASK((ratio / 8) - 1, 0);
-
-	return tas2764_write_sdout_idle_mask(tas2764, tas2764->idle_slot_config.tx_mask);
+	return tas2764_write_sdout_idle_mask(tas2764, tas2764->idle_slot_config.tx_mask &
+						      GENMASK((ratio / 8) - 1, 0));
 }
 
 static const u64 tas2764_selectable_formats =
