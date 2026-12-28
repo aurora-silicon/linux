@@ -23,3 +23,9 @@ __rust_helper bool rust_helper_in_hardirq(void)
 {
 	return in_hardirq() != 0;
 }
+
+__rust_helper void rust_helper_init_irq_work(struct irq_work *work,
+					     void (*func)(struct irq_work *))
+{
+	init_irq_work(work, func);
+}

@@ -126,3 +126,16 @@ const struct cpumask *rust_helper_cpu_online_mask(void)
 {
 	return cpu_online_mask;
 }
+
+__rust_helper
+unsigned int rust_helper_cpumask_weight_and(const struct cpumask *src1p,
+					    const struct cpumask *src2p)
+{
+	return cpumask_weight_and(src1p, src2p);
+}
+
+__rust_helper
+unsigned int rust_helper_num_online_cpus(void)
+{
+	return num_online_cpus();
+}

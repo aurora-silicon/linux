@@ -30,7 +30,7 @@ struct AppleClpcGpu {
     _opaque: [u8; 0],
 }
 
-// Host waiters on output fences, defined in `shim_fence.c`. The CLPC effort
+// Host waiters on output fences, defined in `shim/fence.rs`. The CLPC effort
 // code reads them with a barrier that pairs with `aurora_out_enable_signaling()`.
 extern "C" {
     static aurora_out_waiters: AtomicI32;
@@ -412,7 +412,7 @@ fn m5_sync_below_full(ctx: &ClpcCtx) {
     }
 }
 
-/// Called from `aurora_clpc_boost_for_waiter()` in `shim_fence.c` after finding effort below full.
+/// Called from `aurora_clpc_boost_for_waiter()` in `shim/fence.rs` after finding effort below full.
 #[no_mangle]
 pub(super) extern "C" fn __aurora_clpc_boost_for_waiter() {
     let lock = m5_effort_lock_ptr();
@@ -853,7 +853,7 @@ fn clpc_poke_effort_transition(ctx: &ClpcCtx, mut effort: u32, seen_waits: u64) 
             // Dekker pairing with `aurora_out_enable_signaling()`:
             // order `below_full = 1` before reading waiter counters.
             fence(Ordering::SeqCst);
-            // SAFETY: Static atomics in `shim_fence.c`.
+            // SAFETY: Static atomics in `shim/fence.rs`.
             let (waiters, waits) = unsafe {
                 (
                     aurora_out_waiters.load(Ordering::Relaxed),

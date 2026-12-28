@@ -156,7 +156,7 @@ fn for_each_cpu(mask: *const bindings::cpumask, mut f: impl FnMut(u32)) {
 /// Sets `mask` to the possible CPUs of the highest capacity. Returns whether that is a strict,
 /// non-empty subset of the possible CPUs: false where every CPU has the same capacity.
 ///
-/// Exposed with C linkage for the remaining C shim (`shim_fence.c`).
+/// Exposed with C linkage for `shim/fence.rs`.
 ///
 /// # Safety
 ///

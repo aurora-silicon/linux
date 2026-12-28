@@ -2,5 +2,5 @@
 
 obj-$(CONFIG_DRM_AURORA) += drm_aurora.o
 drm_aurora-y := aurora_core.o trace.o cooling.o
-drm_aurora-y += shim_fence.o shim_mem.o
+drm_aurora-y += shim_mem.o
 CFLAGS_trace.o := -I$(src)
