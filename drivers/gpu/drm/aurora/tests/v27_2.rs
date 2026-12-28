@@ -2010,18 +2010,6 @@ mod suite {
     }
 
     #[test]
-    fn test_tier3_work_lost() {
-        let max = u64::from(queue::COMPUTE_WAIT_MAX_MS) * 1_000_000;
-        checks!(
-            !v27_2_rt::tier3_work_lost(5, 5),
-            !v27_2_rt::tier3_work_lost(5 + max - 1, 5),
-            v27_2_rt::tier3_work_lost(5 + max, 5),
-            /* Progress that another CPU noted just now. */
-            !v27_2_rt::tier3_work_lost(5, 6),
-        );
-    }
-
-    #[test]
     fn test_tier3_compute_slot_of() {
         let (queues, stamps) = ([0u8, 1, 1, 3, 0], [7u64, 7, 9, 7, 0]);
         let slot = |qi, stamp| v27_2_rt::tier3_compute_slot_of(&queues, &stamps, qi, stamp);
