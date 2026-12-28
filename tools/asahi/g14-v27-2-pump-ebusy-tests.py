@@ -480,6 +480,9 @@ mod mmu {{
         pub fn new(id: u64) -> Self {{
             Self {{ id, vm_status: VmStatus::new() }}
         }}
+        pub fn same_as(&self, other: &Self) -> bool {{
+            Arc::ptr_eq(&self.vm_status, &other.vm_status)
+        }}
         pub fn status(&self) -> Option<&Arc<VmStatus>> {{ Some(&self.vm_status) }}
     }}
 
@@ -2170,6 +2173,93 @@ fn test_urgent_packet_preempting_ring_wait_gets_own_deadline() {{
     assert!(pkt_c.outcome().is_none());
 }}
 
+fn test_render_beside_compute() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let a = mmu::Vm::new(1);
+    let b = mmu::Vm::new(2);
+    let rq = render::QueueRender::new();
+    let mixed = Packet::compute_then_render(a.clone(), rq.clone());
+    let queued = Packet::render(a.clone(), rq);
+    let draw = Packet::render(b.clone(), render::QueueRender::new());
+    rt.submit(mixed.clone()).unwrap();
+    rt.submit(queued.clone()).unwrap();
+    rt.submit(draw.clone()).unwrap();
+    {{
+        let guard = rt.state.lock();
+        let s = guard.as_ref().unwrap();
+        assert_eq!(s.inflight.len(), 1);
+        assert_eq!(s.rendering.len(), 1, "an unrelated render must reach firmware");
+        assert!(Arc::ptr_eq(&s.rendering[0].packet, &draw));
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &mixed));
+        assert_eq!(s.pending[0].index, 1);
+        assert!(!queued.published.load(Ordering::SeqCst));
+        for dm in [TILER, FRAGMENT] {{
+            s.root.render_done_flags[dm].store(true, Ordering::SeqCst);
+        }}
+    }}
+    rt.service();
+    assert_eq!(draw.outcome(), Some(Ok(())));
+    assert_eq!(mixed.outcome(), None);
+    assert!(!mixed.guard_released.load(Ordering::SeqCst));
+    {{
+        let guard = rt.state.lock();
+        let s = guard.as_ref().unwrap();
+        assert!(s.rendering.is_empty());
+        s.root.compute_stamp.store(1, Ordering::SeqCst);
+        s.root.compute_retired.store(1, Ordering::SeqCst);
+    }}
+    rt.service();
+    let guard = rt.state.lock();
+    let s = guard.as_ref().unwrap();
+    assert!(s.inflight.is_empty());
+    assert!(Arc::ptr_eq(&s.rendering[0].packet, &mixed));
+    assert!(!queued.published.load(Ordering::SeqCst));
+}}
+
+fn test_render_bypasses_only_unrelated_waiters() {{
+    for empty in [false, true] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let a = mmu::Vm::new(1);
+        let b = mmu::Vm::new(2);
+        let cap = POOL_SLOTS - g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+        rt.submit(Packet::compute(a, if empty {{ 1 }} else {{ cap - 1 }})).unwrap();
+        // Queue B has a sync-only packet or is waiting for a compute slot.
+        let front = Packet::compute(b.clone(), usize::from(!empty));
+        rt.submit(front.clone()).unwrap();
+        let later = Packet::render(b, render::QueueRender::new());
+        rt.submit(later.clone()).unwrap();
+        let draw = Packet::render(mmu::Vm::new(3), render::QueueRender::new());
+        rt.submit(draw.clone()).unwrap();
+        assert!(draw.published.load(Ordering::SeqCst));
+        assert!(!later.published.load(Ordering::SeqCst));
+        assert_eq!(front.outcome(), None);
+        let guard = rt.state.lock();
+        let s = guard.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &front));
+        assert!(Arc::ptr_eq(&s.pending[1].packet, &later));
+    }}
+}}
+
+fn test_cross_vm_only_in_both_directions() {{
+    for render_first in [true, false] {{
+        for same in [true, false] {{
+            reset_clock();
+            let rt = Runtime::new();
+            let vm = mmu::Vm::new(1);
+            let compute = Packet::compute(vm.clone(), 1);
+            let render_vm = if same {{ vm }} else {{ mmu::Vm::new(2) }};
+            let render = Packet::render(render_vm, render::QueueRender::new());
+            let (first, second) = if render_first {{ (render, compute) }} else {{ (compute, render) }};
+            rt.submit(first).unwrap();
+            rt.submit(second.clone()).unwrap();
+            assert_eq!(second.published.load(Ordering::SeqCst), !same);
+            assert_eq!(second.outcome(), None);
+        }}
+    }}
+}}
+
 fn test_render_publishes_early_only_for_same_queue_fragment_waits() {{
     let fragment_barriers = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
     for (flags, same_queue, tiler_retired, flights) in [
@@ -2633,6 +2723,9 @@ fn test_unlink_deadline_ends_with_its_last_waiting_command() {{
 }}
 
 fn main() {{
+    test_render_beside_compute();
+    test_render_bypasses_only_unrelated_waiters();
+    test_cross_vm_only_in_both_directions();
     test_taking_slots_leaves_the_other_budget_deadline_alone();
     test_a_budget_does_not_inherit_the_other_deadline();
     test_a_full_budget_waits_for_its_running_work();
@@ -2664,7 +2757,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 31 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 34 cases passed");
 }}
 '''
 

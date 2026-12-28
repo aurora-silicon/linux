@@ -1277,6 +1277,29 @@ impl State {
         }
     }
 
+    fn computing(&self, packet: &Packet) -> bool {
+        self.inflight.iter().any(|f| f.packet.vm.same_as(&packet.vm))
+    }
+
+    /// A render waiting for its own compute must stay on the CPU. Let another
+    /// VM use the idle render queue without overtaking its own pending work.
+    fn pick_independent_render(&mut self) -> bool {
+        if self.inflight.is_empty() || !self.rendering.is_empty() {
+            return false;
+        }
+        let next = self.pending.iter().enumerate().skip(1)
+            .filter(|(_, entry)| matches!(entry.packet.commands.get(entry.index),
+                                           Some(Command::Render { .. })))
+            .filter(|(_, entry)| !self.computing(&entry.packet))
+            .filter(|(i, entry)| !self.pending.iter().take(*i)
+                .any(|prior| prior.packet.vm.same_as(&entry.packet.vm)))
+            .min_by_key(|(_, entry)| Self::pending_entry_rank(entry, self.turn));
+        let Some((i, _)) = next else { return false; };
+        self.pending.as_mut_slice()[..=i].rotate_right(1);
+        self.waiting_ring = None;
+        true
+    }
+
     fn note_served(&mut self, packet: &Packet) {
         self.turn = self.turn.saturating_add(1);
         if let Some(queue) = packet.render_queue.as_ref() {
@@ -1674,8 +1697,14 @@ impl Runtime {
             return;
         }
         state.apply_clpc_cap(&self.dev);
+        let mut render_only = false;
         while state.inflight.len() < POOL_SLOTS - 1 && !state.pending.is_empty() {
-            state.pick_pending();
+            if render_only {
+                if !state.pick_independent_render() { return; }
+                render_only = false;
+            } else {
+                state.pick_pending();
+            }
             let (packet, index) = (state.pending[0].packet.clone(), state.pending[0].index);
             if vm_failed(&packet) {
                 // Queued before its VM failed: none of it is published from now on.
@@ -1686,7 +1715,8 @@ impl Runtime {
             }
             if packet.commands.is_empty() {
                 if state.running() {
-                    return;
+                    render_only = true;
+                    continue;
                 }
                 state.waiting_bind = None;
                 state.waiting_ring = None;
@@ -1697,12 +1727,16 @@ impl Runtime {
             }
             let command = packet.commands[index];
             let paired = matches!(command, Command::Render { .. });
-            if paired && !state.inflight.is_empty() {
+            // Incoming fences have already been resolved by drm_sched. Keep
+            // cross-engine order within a VM, including multi-command packets.
+            if paired && state.computing(&packet) {
                 state.waiting_ring = None;
-                return;
+                render_only = true;
+                continue;
             }
-            let predecessor = if let Some(previous) = state.rendering.last() {
-                let Command::Render { command, .. } = command else { return; };
+            let predecessor = if let (Some(previous), Command::Render { command, .. }) =
+                (state.rendering.last(), command)
+            {
                 let fragment_barriers = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                 let same_queue = previous.packet.render_queue.as_ref()
                     .zip(packet.render_queue.as_ref())
@@ -1724,6 +1758,8 @@ impl Runtime {
                         return;
                     }
                 }
+            } else if state.rendering.last().is_some_and(|f| f.packet.vm.same_as(&packet.vm)) {
+                return;
             } else { None };
             let count = if paired { 2 } else { 1 };
             let slots = match self.free_slots(state, count) {
@@ -1731,6 +1767,10 @@ impl Runtime {
                 Ok(None) => {
                     state.waiting_bind = None;
                     state.waiting_ring = None;
+                    if !paired {
+                        render_only = true;
+                        continue;
+                    }
                     return;
                 }
                 Err(err) => {
