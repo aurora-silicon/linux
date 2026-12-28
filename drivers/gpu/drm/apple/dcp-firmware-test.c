@@ -1357,6 +1357,142 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 #endif
 }
 
+struct dcp_test_s2r_dark_ctx {
+	unsigned int domains_off_calls;
+	int domains_off_ret;
+	bool partial_power;
+};
+
+static struct dcp_test_s2r_dark_ctx *dcp_test_s2r_dark_cur;
+
+static void dcp_test_s2r_dark_clear(void *unused)
+{
+	dcp_test_s2r_dark_cur = NULL;
+}
+
+static int dcp_test_s2r_dark_domains_off(struct apple_dcp *dcp)
+{
+	struct dcp_test_s2r_dark_ctx *ctx = dcp_test_s2r_dark_cur;
+
+	ctx->domains_off_calls++;
+	dcp->s2r_domains_up = false;
+	dcp->ext_idle_domains_off = true;
+	if (ctx->domains_off_ret || ctx->partial_power)
+		dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+	else
+		dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	return ctx->domains_off_ret;
+}
+
+/*
+ * An s2r-capable external DCP (such as T8140 dcpext0) already powered down by
+ * runtime idle gating stays dark across s2idle and deep sleep instead of
+ * waking firmware only to run through s2idle or stop again for deep sleep.
+ */
+static void dcp_ext_idle_s2r_sleep_dark(struct kunit *test)
+{
+	struct property prop = { .name = "apple,display-power" };
+	struct device_node node = {
+		.name = "dcpext",
+		.full_name = "dcpext",
+		.properties = &prop,
+	};
+	struct device dev = {
+		.init_name = "dcp-s2r-sleep-dark-test",
+		.of_node = &node,
+	};
+	struct dcp_test_s2r_dark_ctx ctx = {};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	dcp->hw = apple_dcp_hw_t8140_dcpext_v27;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_variant_methods("27.2.0", dcp->hw.v27_variant);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	mutex_init(&dcp->ext_idle_lock);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+	dcp->ext_idle_initialized = true;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_ext_idle_cleanup, dcp),
+			0);
+	dcp_test_s2r_dark_cur = &ctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_s2r_dark_clear, NULL),
+			0);
+	kunit_activate_static_stub(test, dcp_s2r_domains_off,
+				   dcp_test_s2r_dark_domains_off);
+
+	dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->ext_idle_armed = true;
+	dcp->s2r_fw_down = true;
+
+	/* s2idle keeps the idle-off DCP dark with zero domain operations on resume. */
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_idle_try_sleep_dark(dcp, false));
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_armed);
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_internal(dcp, false), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_idle_sleep_dark_resume(dcp, false));
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_sleep_dark);
+	KUNIT_EXPECT_EQ(test, ctx.domains_off_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_power, (int)DCP_EXT_POWER_OFF);
+
+	/* Deep sleep keeps dark on suspend and re-gates layout domains on wake. */
+	dcp->s2r_pmc_off = true;
+	dcp->pmc_up = true;
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_idle_try_sleep_dark(dcp, true));
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_sleep_dark);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_idle_sleep_dark_resume(dcp, true));
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_pmc_off);
+	KUNIT_EXPECT_FALSE(test, dcp->pmc_up);
+	KUNIT_EXPECT_EQ(test, ctx.domains_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_power, (int)DCP_EXT_POWER_OFF);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+
+	/* Without a static/DT layout, deep sleep declines while s2idle still stays dark. */
+	dcp->hw.s2r_layout = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_ext_idle_try_sleep_dark(dcp, true));
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_sleep_dark);
+	dcp->hw.s2r_layout = &dcp_s2r_t8140_ext;
+
+	/* Uncertain power state or live firmware is never treated as dark. */
+	dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_ext_idle_try_sleep_dark(dcp, false));
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->s2r_fw_down = false;
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_ext_idle_try_sleep_dark(dcp, false));
+	dcp->s2r_fw_down = true;
+
+	/* Deep-wake domain re-gate failure latches FAILED + UNCERTAIN + crashed. */
+	ctx.domains_off_ret = -ETIMEDOUT;
+	KUNIT_ASSERT_TRUE(test, dcp_s2r_ext_idle_try_sleep_dark(dcp, true));
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_idle_sleep_dark_resume(dcp, true));
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_sleep_dark);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_err, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+
+	/* Partial re-gate (ret == 0, FE/SYS still on) also latches FAILED. */
+	ctx.domains_off_ret = 0;
+	ctx.partial_power = true;
+	dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->ext_idle_err = 0;
+	dcp->crashed = false;
+	KUNIT_ASSERT_TRUE(test, dcp_s2r_ext_idle_try_sleep_dark(dcp, true));
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_idle_sleep_dark_resume(dcp, true));
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_err, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+}
+
 struct dcp_test_legacy_wake_ctx {
 	struct apple_dcp dcp;
 	struct device dev;
@@ -2383,6 +2519,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),
+	KUNIT_CASE(dcp_ext_idle_s2r_sleep_dark),
 	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
 	KUNIT_CASE(dcp_ext_idle_fixed_phy_balance),
