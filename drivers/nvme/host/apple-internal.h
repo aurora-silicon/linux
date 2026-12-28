@@ -291,6 +291,8 @@ void apple_nvme_quarantine(struct apple_nvme *anv, int error);
 void apple_nvme_keep_link_powered(struct apple_nvme *anv);
 
 /* apple-m5-sleep.c */
+void apple_nvme_m5_freeze_admin(struct apple_nvme *anv);
+void apple_nvme_m5_unfreeze_admin(struct apple_nvme *anv);
 void apple_nvme_m5_fail_locked(struct apple_nvme *anv, int error);
 int apple_nvme_m5_prepare(struct apple_nvme *anv);
 int apple_nvme_m5_suspend_late(struct apple_nvme *anv);

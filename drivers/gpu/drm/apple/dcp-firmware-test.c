@@ -4,6 +4,8 @@
 #include <kunit/of.h>
 #include <kunit/test.h>
 
+#include "dcp-sleep-internal.h"
+
 static void dcp_firmware_13_5_compat(struct kunit *test)
 {
 	static const char primary[] = "apple,t8112-dcp\0apple,dcp";
@@ -1314,7 +1316,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		v27_dcp->ext_idle_err = 0;
 		v27_dcp->crashed = false;
 		v27_dcp->s2r_fw_down = true;
-		v27_dcp->sleep_v27->closed = GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0);
+		v27_dcp->sleep_v27->closed = GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0);
 
 		KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(v27_dcp));
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
@@ -1322,7 +1324,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, v27_dcp->sleep_v27->ext_idle_dark);
 		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_failed_dark);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
-				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_check(v27_dcp->sleep_v27, true), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_stop(v27_dcp->sleep_v27), 0);
@@ -1336,7 +1338,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_power, (int)DCP_EXT_POWER_OFF);
 		KUNIT_EXPECT_TRUE(test, v27_dcp->s2r_fw_down);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
-				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
 
 		/* Refused sleep before stop also resumes cleanly in idle-off state. */
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
@@ -1345,7 +1347,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
-				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
 	}
 #endif
 }
@@ -1692,15 +1694,23 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* T6041 on its desktop 26.x firmware: neither. */
 		{ "t6041", &apple_dcp_hw_t6041, DEF, DCP_FIRMWARE_V_26_6_DESKTOP, NULL,
 		  false, false, 0 },
-		/* T6050: XRGB offered, property sent on 27.2. */
+		/* Verified firmware 27 panels: XRGB offered, 0x4f sent on 27.2. */
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f },
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0 },
-		/* T8152: as T6050. */
 		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.2.0", false, true, 0x4f },
 		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.0.0", false, true, 0 },
-		/* Other 27.2 panels: untouched. */
-		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, false, 0 },
+		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, true, 0x4f },
+		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.0.0", false, true, 0 },
+		{ "t8122", &apple_dcp_hw_t8122, DEF, DCP_FIRMWARE_V_14_7, NULL,
+		  false, false, 0 },
+		/* Unverified or refusing (T8112/J493) panels and externals stay off. */
 		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0 },
+		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.2.0", false, false, 0 },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.2.0", false, false, 0 },
+		{ "t8122-ext", &apple_dcp_hw_t8122_dcpext, DEF, V27, "27.2.0",
+		  false, false, 0 },
+		{ "t6050-ext", &apple_dcp_hw_t6050_dcpext, DEF, V27, "27.2.0",
+		  false, false, 0 },
 #undef V27
 #undef DEF
 	};

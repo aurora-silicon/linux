@@ -386,6 +386,51 @@ static void apple_dart_test_before_attach(struct kunit *test)
 	free_io_pgtable_ops(ops);
 }
 
+/* U-Boot's keyboard entry is replaced in one write, and nothing else is. */
+static void apple_dart_test_boot_slot(struct kunit *test)
+{
+	const phys_addr_t tables = 0x1007f800000ULL;
+	const u64 boot = FIELD_PREP(GENMASK_ULL(37, 10), tables >> 14) | APPLE_DART_PTE_VALID;
+	const u64 next = boot + BIT(10), foreign = boot + BIT(11);
+	struct apple_dart dart = { .pgsize = SZ_16K, .ias = 42, .oas = 42 };
+	u64 live[] = { foreign, 0, boot, 0 };
+	u64 owned[ARRAY_SIZE(live)] = {};
+	u64 ours[ARRAY_SIZE(live)] = {};
+
+	/* No replacement yet: the firmware keeps the entry it runs on. */
+	KUNIT_EXPECT_FALSE(test, apple_dart_claim_boot_slot(&dart, live, owned, ours,
+							    ARRAY_SIZE(live), tables));
+	KUNIT_EXPECT_EQ(test, owned[2], 0ULL);
+
+	/* Unclaimed, the entry is somebody else's. */
+	ours[2] = next;
+	KUNIT_EXPECT_EQ(test, apple_dart_publish_root(&dart, live, owned, ours, NULL,
+						      ARRAY_SIZE(live), false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, live[2], boot);
+
+	KUNIT_EXPECT_TRUE(test, apple_dart_claim_boot_slot(&dart, live, owned, ours,
+							   ARRAY_SIZE(live), tables));
+	KUNIT_EXPECT_EQ(test, live[2], boot);
+	KUNIT_EXPECT_EQ(test, apple_dart_publish_root(&dart, live, owned, ours, NULL,
+						      ARRAY_SIZE(live), false), 0);
+	KUNIT_EXPECT_EQ(test, live[0], foreign);
+	KUNIT_EXPECT_EQ(test, live[1], 0ULL);
+	KUNIT_EXPECT_EQ(test, live[2], next);
+	KUNIT_EXPECT_EQ(test, owned[2], next);
+
+	/* The next attach finds nothing of the boot loader's. */
+	KUNIT_EXPECT_FALSE(test, apple_dart_claim_boot_slot(&dart, live, owned, ours,
+							    ARRAY_SIZE(live), tables));
+
+	/* Another firmware's entry in the way is still refused. */
+	ours[0] = next;
+	KUNIT_EXPECT_FALSE(test, apple_dart_claim_boot_slot(&dart, live, owned, ours,
+							    ARRAY_SIZE(live), tables));
+	KUNIT_EXPECT_EQ(test, apple_dart_publish_root(&dart, live, owned, ours, NULL,
+						      ARRAY_SIZE(live), false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, live[0], foreign);
+}
+
 static void apple_dart_test_locked_handoff(struct kunit *test)
 {
 	struct apple_dart_stream_map stream = {};
@@ -4459,6 +4504,13 @@ static void apple_dart_test_display_scanout(struct kunit *test)
 		{ "/kunit-dart-scanout/disp-iommu", true, true },
 		{ "/kunit-dart-scanout/ext-disp-iommu", true, true },
 		{ "/kunit-dart-scanout/held-disp-iommu", true, false },
+		{ "/kunit-dart-scanout/t6030-iommu", true, true },
+		{ "/kunit-dart-scanout/t6031-iommu", true, true },
+		{ "/kunit-dart-scanout/t6034-iommu", true, false },
+		{ "/kunit-dart-scanout/t8122-iommu", true, true },
+		{ "/kunit-dart-scanout/t8132-iommu", true, true },
+		{ "/kunit-dart-scanout/native-iommu", true, true },
+		{ "/kunit-dart-scanout/legacy-iommu", true, true },
 		{ "/kunit-dart-scanout/fw-iommu", false, false },
 		{ "/kunit-dart-scanout/storage-iommu", false, false },
 	};
@@ -4468,6 +4520,9 @@ static void apple_dart_test_display_scanout(struct kunit *test)
 		struct device_node *np __free(device_node) = of_find_node_by_path(darts[i].path);
 
 		KUNIT_ASSERT_NOT_NULL_MSG(test, np, "%s", darts[i].path);
+		if (darts[i].probe)
+			KUNIT_EXPECT_TRUE_MSG(test, apple_dart_display_only(np),
+					      "%s", darts[i].path);
 		KUNIT_EXPECT_EQ_MSG(test, apple_dart_display_scanout(np, false), darts[i].probe,
 				    "%s", darts[i].path);
 		KUNIT_EXPECT_EQ_MSG(test, apple_dart_display_scanout(np, true),
@@ -5714,6 +5769,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_remap_target),
 	KUNIT_CASE(apple_dart_test_independent_remap_roots),
 	KUNIT_CASE(apple_dart_test_before_attach),
+	KUNIT_CASE(apple_dart_test_boot_slot),
 	KUNIT_CASE(apple_dart_test_locked_handoff),
 	KUNIT_CASE(apple_dart_test_sync_unknown_roots),
 	KUNIT_CASE(apple_dart_test_firmware_roots),

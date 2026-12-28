@@ -634,8 +634,8 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 	}
 	if (asc->variant->fw_fronted) {
 		/* the builder's range: even sizes, 64 to 4096 */
-		w = clamp_t(u32, ALIGN(w, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
-		h = clamp_t(u32, ALIGN(h, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
+		w = ALIGN(clamp_t(u32, w, MSR23_MIN_SIZE, MSR23_MAX_WIDTH), 2);
+		h = ALIGN(clamp_t(u32, h, MSR23_MIN_SIZE, MSR23_MAX_WIDTH), 2);
 	} else if (ref && (f->lossless || (rf && rf->lossless))) {
 		w = ref->width;
 		h = ref->height;
@@ -648,8 +648,8 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 			h = clamp(h, DIV_ROUND_UP(ref->height, ASC_MAX_SCALE),
 				  ref->height * ASC_MAX_SCALE);
 		}
-		w = clamp_t(u32, ALIGN(w, f->hsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
-		h = clamp_t(u32, ALIGN(h, f->vsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
+		w = ALIGN(clamp_t(u32, w, ASC_MIN_SIZE, ASC_MAX_SIZE), f->hsub);
+		h = ALIGN(clamp_t(u32, h, ASC_MIN_SIZE, ASC_MAX_SIZE), f->vsub);
 	}
 
 	memset(pix, 0, sizeof(*pix));
@@ -965,12 +965,14 @@ static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selecti
 		return -EINVAL;
 	/* even: round outwards, or inwards when only V4L2_SEL_FLAG_LE is set */
 	le = (s->flags & (V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)) == V4L2_SEL_FLAG_LE;
-	r.width = clamp_t(u32, le ? ALIGN_DOWN(s->r.width, 2) : ALIGN(s->r.width, 2),
-			  MSR23_MIN_SIZE, pix->width);
-	r.height = clamp_t(u32, le ? ALIGN_DOWN(s->r.height, 2) : ALIGN(s->r.height, 2),
-			   MSR23_MIN_SIZE, pix->height);
-	r.left = clamp_t(s32, le ? ALIGN(s->r.left, 2) : s->r.left & ~1, 0, pix->width - r.width);
-	r.top = clamp_t(s32, le ? ALIGN(s->r.top, 2) : s->r.top & ~1, 0, pix->height - r.height);
+	r.width = clamp_t(u32, s->r.width, MSR23_MIN_SIZE, pix->width);
+	r.width = le ? ALIGN_DOWN(r.width, 2) : ALIGN(r.width, 2);
+	r.height = clamp_t(u32, s->r.height, MSR23_MIN_SIZE, pix->height);
+	r.height = le ? ALIGN_DOWN(r.height, 2) : ALIGN(r.height, 2);
+	r.left = clamp_t(s32, s->r.left, 0, pix->width - r.width);
+	r.left = le ? ALIGN(r.left, 2) : ALIGN_DOWN(r.left, 2);
+	r.top = clamp_t(s32, s->r.top, 0, pix->height - r.height);
+	r.top = le ? ALIGN(r.top, 2) : ALIGN_DOWN(r.top, 2);
 	streaming = vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 		    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
 	if (streaming) {

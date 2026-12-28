@@ -7,13 +7,7 @@ from common import block, source_defines, apple_function, internal_inline, firmw
 def rebind(root):
     base = root / 'drivers/gpu/drm/apple'
     def function(file,signature):
-        text=(base/file).read_text();start=text.index(signature);opening=text.index('{',start)
-        while ';' in text[start:opening]:
-            start=text.index(signature,start+1);opening=text.index('{',start)
-        end,depth=opening+1,1
-        while depth:
-            depth+=(text[end]=='{')-(text[end]=='}');end+=1
-        return text[start:end]
+        return block((base/file).read_text(), signature)
     prefix=r'''
 #undef NDEBUG
 #include <assert.h>
@@ -315,9 +309,8 @@ static void repeated_announcements(void)
         announce(13,name,forged[variant],13);assert(opens==before && !d.dcpavserv.service);
     }
     /*
-     * AFKV2 on the classic DPAV endpoint: the M3/M4 Air external DCPs announce
-     * DCPDP13Service with EPICUnit 0 and a dynamic interface-id. Only that
-     * generic class (and the MCDP29xx converters) is admitted there.
+     * AFKV2 on the classic DPAV endpoint: both native DP and USB-C to HDMI
+     * services use EPICUnit 0 with a dynamic interface-id.
      */
     ep.endpoint=0x28;
     assert(!prepare(1,1,name,native_class));assert(!prepare(5,5,name,native_class));
@@ -329,7 +322,9 @@ static void repeated_announcements(void)
         s=prepare(channel,0,name,"DCPDP2XService");
         assert(s && "EPICUnit-0 DCPDP2XService must be admitted");afk_service_discard(s);
         assert(!prepare(channel,1,name,"DCPDP2XService") && "nonzero unit DCPDP2XService stays refused");
-        assert(!prepare(channel,0,name,class) && "AppleDCPDP2HDMI stays refused on 0x28");
+        s=prepare(channel,0,name,class);
+        assert(s && "EPICUnit-0 AppleDCPDP2HDMI must be admitted");afk_service_discard(s);
+        assert(!prepare(channel,channel,name,class) && "DP2HDMI unit must be zero on 0x28");
     }
     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
     struct apple_epic_service *usbc=prepare(5,0,name,native_class); /* M4 Pro USB-C: unit 0 */
@@ -661,17 +656,7 @@ def admission(root):
     base = root / 'drivers/gpu/drm/apple'
 
     def function(file, signature):
-        source = (base / file).read_text()
-        start = source.index(signature)
-        opening = source.index('{', start)
-        while ';' in source[start:opening]:
-            start = source.index(signature, start + 1)
-            opening = source.index('{', start)
-        end, depth = opening + 1, 1
-        while depth:
-            depth += (source[end] == '{') - (source[end] == '}')
-            end += 1
-        return source[start:end]
+        return block((base / file).read_text(), signature)
 
     av = (base / 'epic/dpavservep.c').read_text()
     # The whole function: a fixed-size window stops short whenever the function grows.
@@ -806,7 +791,7 @@ static int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
              '/* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */\n'
              'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
              '{ (void)dcp; (void)endpoint; return NULL; }\n',
-             function('dcp.c', 'static struct apple_dcp_afkep *dcp_afkep('),
+             function('dcp.c', 'struct apple_dcp_afkep *dcp_afkep('),
              function('dcp.c', 'static void dcp_recv_msg('),
              function('epic/dpavservep.c', 'static bool dcpavserv_hdr_class('),
              function('epic/dpavservep.c', 'static bool dcpavserv_identity('),
@@ -875,9 +860,9 @@ int main(void)
     mutex_lock(&d.dcpavserv.lock); assert(!dcpavserv_edid_service_current(&d,epoch)); mutex_unlock(&d.dcpavserv.lock);
     drm_edid_free(e); assert(d.typec_generation==3 && d.dcpavserv.epoch==5 && hdr_bound==&s && s.users==2);
     s.enabled=false; dcpavserv_teardown(&s); assert(!hdr_bound && !s.users);
-    /* Firmware 27 MCDP29xx / MCDP2900 AV services bind HDR metadata on EP 0x28 too. */
+    /* Firmware 27 DP-to-HDMI AV services bind HDR metadata on EP 0x28 too. */
     av.endpoint=0x28; d.hw.iomfb_method_profile=0; s.enabled=true;
-    const char *v27_classes[] = {"AppleDCPMCDP29XX", "AppleDCPMCDP2900"};
+    const char *v27_classes[] = {"AppleDCPMCDP29XX", "AppleDCPMCDP2900", "AppleDCPDP2HDMI"};
     for (size_t i = 0; i < sizeof(v27_classes) / sizeof(v27_classes[0]); i++) {
         assert(!dcpavserv_prepare(&s, name, v27_classes[i], 0));
         dcpavserv_init(&s, name, v27_classes[i], 0);
@@ -1107,7 +1092,7 @@ rx_unused(apple_rtkit_oslog_rx)
               '/* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */\n'
               'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
               '{ (void)dcp; (void)endpoint; return NULL; }\n',
-              function(dcp,'static struct apple_dcp_afkep *dcp_afkep('),
+              function(dcp,'struct apple_dcp_afkep *dcp_afkep('),
               function(dcp,'static void dcp_recv_msg(')]
     # The RX work's dispatch, shared with the messages a firmware sleep holds.
     if 'static void apple_rtkit_rx_dispatch(' in rtkit:
@@ -1468,7 +1453,7 @@ def missing_edid_hpd_retry(root):
         block(dcp_c, 'static int dcp_dptx_drop_oob('),
         block(dcp_c, 'int dcp_dptx_disconnect_oob('),
         block(dcp_c, 'int dcp_dptx_unplug_oob('),
-        block(dcp_c, 'VISIBLE_IF_KUNIT void dcp_disable_typec_work('),
+        block(dcp_c, 'void dcp_disable_typec_work('),
     ])
 
     prefix = r"""
@@ -1611,6 +1596,7 @@ struct apple_dcp {
     struct work_struct t8132_port_work;
     struct work_struct external_stop_work;
     struct work_struct tb_event_work;
+    struct work_struct hdmi_reclaim_wq;
     int relink;
     u32 tb_events;
     void *tb_event_route;

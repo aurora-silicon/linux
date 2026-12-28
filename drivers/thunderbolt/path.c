@@ -437,8 +437,8 @@ static void __tb_path_deallocate_nfc(struct tb_path *path, int first_hop)
 	}
 }
 
-static int __tb_path_deactivate_hop(struct tb_port *port, int hop_index,
-				    bool clear_fc)
+int __tb_path_deactivate_hop(struct tb_port *port, int hop_index,
+			     bool clear_fc)
 {
 	struct tb_regs_hop hop;
 	ktime_t timeout;
@@ -545,8 +545,6 @@ void tb_path_deactivate(struct tb_path *path)
 	__tb_path_deallocate_nfc(path, 0);
 	path->activated = false;
 }
-
-#include "path-sleep.c"
 
 /**
  * tb_path_activate() - activate a path

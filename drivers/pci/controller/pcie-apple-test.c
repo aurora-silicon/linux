@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * KUnit tests for Apple PCIe host bridge sleep-recovery teardown and
- * quiesce ordering. Included by pcie-apple.c when CONFIG_PCIE_APPLE_KUNIT_TEST
+ * quiesce ordering. Included by pcie-apple-core.c when CONFIG_PCIE_APPLE_KUNIT_TEST
  * is enabled.
  */
 
@@ -538,6 +538,56 @@ static void apple_pcie_t8112_s2r_noirq_match_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8112->max_rid2sid, fallback->max_rid2sid);
 }
 
+static void apple_pcie_t6020_s2r_noirq_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t6020 = NULL;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		if (!strcmp(id->compatible, "apple,t6020-pcie")) {
+			t6020 = id->data;
+			break;
+		}
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t6020);
+	KUNIT_EXPECT_TRUE(test, t6020->s2r_noirq);
+	KUNIT_EXPECT_FALSE(test, t6020->host_resumes_dart);
+	KUNIT_EXPECT_EQ(test, t6020->port_perst, PORT_T602X_PERST);
+}
+
+static void apple_pcie_t8122_s2r_noirq_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8122 = NULL, *t602x = NULL;
+	int t8122_idx = -1, t602x_idx = -1, t8122_count = 0, i = 0;
+	struct hw_info expected;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++, i++) {
+		if (!strcmp(id->compatible, "apple,t8122-pcie")) {
+			t8122 = id->data;
+			t8122_idx = i;
+			t8122_count++;
+		} else if (!strcmp(id->compatible, "apple,t6020-pcie")) {
+			t602x = id->data;
+			t602x_idx = i;
+		}
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t8122);
+	KUNIT_ASSERT_NOT_NULL(test, t602x);
+	KUNIT_EXPECT_EQ(test, t8122_count, 1);
+	KUNIT_EXPECT_LT(test, t8122_idx, t602x_idx);
+	KUNIT_EXPECT_PTR_NE(test, t8122, t602x);
+	KUNIT_EXPECT_TRUE(test, t8122->s2r_noirq);
+	KUNIT_EXPECT_FALSE(test, t8122->host_resumes_dart);
+
+	/* Nothing else may differ from the fallback the T8122 used before. */
+	memcpy(&expected, t602x, sizeof(expected));
+	expected.s2r_noirq = true;
+	KUNIT_EXPECT_MEMEQ(test, t8122, &expected, sizeof(expected));
+}
+
 static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
 {
 	const struct of_device_id *id;
@@ -944,6 +994,31 @@ static void apple_pcie_l1ss_t6050_warm_reset_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_link_warm_reset(pcie, rp0, fn0));
 }
 
+static void apple_pcie_t6050_cold_timings_test(struct kunit *test)
+{
+	u32 off_ms, on_ms;
+
+	/* Absent DT properties preserve the warm-N1 defaults (250 ms / 150 ms). */
+	apple_pcie_t6050_resolve_timings(false, 0, false, 0, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 250U);
+	KUNIT_EXPECT_EQ(test, on_ms, 150U);
+
+	/* Explicit zero off-time and standard PCIe CEM Tpvperl (100 ms) on-time. */
+	apple_pcie_t6050_resolve_timings(true, 0, true, 100, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 0U);
+	KUNIT_EXPECT_EQ(test, on_ms, (u32)PCIE_T_PVPERL_MS);
+
+	/* Power-on timing below PCIe CEM Tpvperl is clamped to 100 ms. */
+	apple_pcie_t6050_resolve_timings(true, 10, true, 25, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 10U);
+	KUNIT_EXPECT_EQ(test, on_ms, (u32)PCIE_T_PVPERL_MS);
+
+	/* Longer explicit timings are honored verbatim. */
+	apple_pcie_t6050_resolve_timings(true, 300, true, 200, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 300U);
+	KUNIT_EXPECT_EQ(test, on_ms, 200U);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
 #ifdef CONFIG_BLOCK
@@ -960,12 +1035,15 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_pciec_posted_bars_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t6020_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t8122_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
 	KUNIT_CASE(apple_pcie_s2r_rc_setup_match_test),
 	KUNIT_CASE(apple_pcie_l1ss_rollback_resuspend_test),
 	KUNIT_CASE(apple_pcie_l1ss_t6050_warm_reset_test),
+	KUNIT_CASE(apple_pcie_t6050_cold_timings_test),
 	{}
 };
 

@@ -60,6 +60,8 @@ struct dcp_iboot {
 	bool untouched;
 	bool s2r_stopped;
 	bool s2r_was_ready;
+	/* The CRTC is off for a sleep that leaves the DCP running (s2idle). */
+	bool s2idle_off;
 	/*
 	 * The bootloader's picture stays on a USB-C monitor until the port
 	 * driver has reported it: dcp_iboot_start_work().
@@ -117,6 +119,8 @@ struct dcp_iboot {
 	bool sink_wait;
 	unsigned long sink_next;
 	unsigned long sink_deadline;
+	/* detect() closed the audio service of a sink that is gone */
+	bool audio_closed;
 	/* SET_MODE of cur_mode failed; the next plug sets it again */
 	bool mode_failed;
 	/* USB-C: connect the sink anew when it stopped answering */

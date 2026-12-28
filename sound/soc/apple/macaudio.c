@@ -470,10 +470,6 @@ struct macaudio_snd_data {
 	struct work_struct lock_fail_work;
 };
 
-static int please_blow_up_my_speakers;
-module_param(please_blow_up_my_speakers, int, 0644);
-MODULE_PARM_DESC(please_blow_up_my_speakers, "Deprecated: cannot bypass speaker admission or protection");
-
 /* "Speaker Protection" owns the speakers, not "Speaker Volume Unlock" */
 static bool macaudio_spk_leased(const struct macaudio_snd_data *ma)
 {
