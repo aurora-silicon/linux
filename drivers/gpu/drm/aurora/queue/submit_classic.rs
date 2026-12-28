@@ -127,16 +127,25 @@ impl Queue {
             // SAFETY: the ticks lie inside the work slot at `cw_off`.
             FwTimes::ClassicCompute(unsafe { pipe.work_obj.cpu.add(cw_off + CL_COMPUTE_TICKS_OFF) })
         };
+        if room.is_none() { return Err(ENODEV); }
+        let cur_rgen = self.fw.reset_generation();
+        let pipe_ctx = self.stamp_slot.fence_context();
+        if let Some(blocker) = self.vm.wait_classic_compute_slot(
+            &self.fw, pipe_ctx, cur_rgen, scs.needed != 0, || db.flush(),
+        )? {
+            drop(cross_pins);
+            return Ok(ClassicComputeOutcome::Blocked(blocker));
+        }
         stamp_prep.owner = Some(compute.owner.clone());
         let (fence, stamp_val) = self.stamp_slot.push_full(stamp_prep, None, fw_times)?;
         let rollback = StampRollback::new(&self.fw, self.event_id, &self.stamp_slot, stamp_val);
-        if room.is_none() { return Err(ENODEV); }
-        let cur_rgen = self.fw.reset_generation();
         let (pool, unit, manager) = if scs.needed != 0 {
-            let (refs, _seeds, k, page) = self.vm.commit_classic_scs()?;
+            let (refs, _seeds, k, page) =
+                self.vm.commit_classic_scs(&self.fw, &fence, self.event_id, cur_rgen)?;
             (refs, Some(k), page)
         } else {
-            let (refs, page) = self.vm.commit_classic_compute_pool(&fence, cur_rgen)?;
+            let (refs, page) =
+                self.vm.commit_classic_compute_pool(&self.fw, &fence, self.event_id, cur_rgen)?;
             (refs, None, page)
         };
         self.stamp_slot.set_ray(stamp_val, long, false);
@@ -144,10 +153,12 @@ impl Queue {
         g.own_compute.publish(stamp_val, cmd.has_timestamps);
         attach_cmd_timestamps(&self.stamp_slot, stamp_val, cmd, has_replay, head, prepared_ts);
         if pipe.last_rgen != cur_rgen { pipe.clear_slots(); }
+        let cslot = (pipe.submitted as usize) % CL_WORK_SLOTS;
+        let its_fw_va = pipe.slot_its_fw_va(cslot);
+        pipe.clear_slot_its(cslot);
         let cwork = &pipe.work_obj;
         let scratch = &pipe.fw_scratch;
         let cached = &pipe.fw_cached;
-        let cslot = (pipe.submitted as usize) % CL_WORK_SLOTS;
         let cw_off = cslot * CL_WORK_SLOT_STRIDE;
         let cs_off = cw_off + 0x2000;
         let cb_off = cw_off + 0x3000;
@@ -169,7 +180,7 @@ impl Queue {
             notifier_fw_va: notifier_va, fw_stamp_va,
             stats_fw_va: self.fw.classic_compute_activity_va(),
             descriptor_fw_va: pool.descriptor_fw, counter_fw_va: pool.counter_fw,
-            its_fw_va: pool.its_fw, aux_fw_va: pool.aux_fw, aux_gva: pool.aux_gva,
+            its_fw_va, aux_fw_va: pool.aux_fw, aux_gva: pool.aux_gva,
             context_store_gva: pool.context_store_gva, pool_state_gva: pool.pool_state_gva,
             page_list_gva: pool.page_list_gva, cdm_base_va: cmd.compute.cdm_ctrl_stream_base,
             cdm_end_va: cmd.compute.cdm_ctrl_stream_end, sampler_heap_va: cmd.compute.sampler_heap,
@@ -230,8 +241,10 @@ impl Queue {
         if cross_bar_count != 0 || fw_waits.has_pending() {
             fw_waits.mark_classic_taken(true, 0);
         }
-        // Store rgen before vm_id (Release) so consumers loading vm_id (Acquire) see matching rgen.
-        pipe.pin.rgen.store(cur_rgen, Ordering::Relaxed);
+        // Store fence_ctx and rgen before vm_id (Release) so consumers loading vm_id
+        // (Acquire) observe the matching context and reset generation.
+        pipe.pin.fence_ctx.store(pipe_ctx, Ordering::Relaxed);
+        pipe.pin.rgen.store(cur_rgen, Ordering::Release);
         pipe.pin.vm_id.store(self.vm.id, Ordering::Release);
         // SAFETY: ring lies inside `fw_cached`, threshold and qstate inside `fw_scratch`.
         unsafe {

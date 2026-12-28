@@ -54,10 +54,10 @@ pub(crate) use self::classic_compute::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic_compute::{
-    classic_compute_client_ranges, classic_compute_scratch_ranges, classic_scs_render_ranges,
-    pick_classic_compute_scratch, CLASSIC_SCS_UMA_BASE, classic_scs_pool_gva,
-    classic_scs_ranges_with_sizes, classic_scs_ranges_with_ctx, classic_scs_ranges,
-    classic_scs_pte, encode_classic_compute_uma_manager,
+    classic_compute_client_ranges, classic_compute_scratch_ranges, classic_compute_slot_busy,
+    classic_scs_render_ranges, pick_classic_compute_scratch, CLASSIC_SCS_UMA_BASE,
+    classic_scs_pool_gva, classic_scs_ranges_with_sizes, classic_scs_ranges_with_ctx,
+    classic_scs_ranges, classic_scs_pte, encode_classic_compute_uma_manager,
 };
 use self::classic_compute::{
     VmClassicComputeState, VmClassicScs, CLASSIC_SCS_RENDER_RECORDS_GVA, R_AUX_OFF,

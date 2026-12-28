@@ -92,6 +92,57 @@ pub(crate) const fn classic_compute_scratch_ranges(
     ]
 }
 
+/// Whether a Classic compute scratch slot or SCS unit last owned by `last_pipe` is still busy
+/// with respect to a new submission from `pipe`.
+///
+/// Same-pipe commands run FIFO in hardware, so a pipe may reuse its own slot immediately.
+/// Cross-pipe handovers must wait both for the prior command's user-stamp fence (`0x03`) to
+/// signal and for the prior pipe's firmware `COMPUTE_FINALIZE` (`0x0c`) to advance `qstate.dn`
+/// to `qstate.wr` (`qstate_quiescent`).
+#[inline]
+pub(crate) const fn classic_compute_slot_busy(
+    last_pipe: u64,
+    pipe: u64,
+    fence_signaled: bool,
+    qstate_quiescent: bool,
+) -> bool {
+    if last_pipe == 0 || last_pipe == pipe {
+        return false;
+    }
+    !fence_signaled || !qstate_quiescent
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ClassicComputeSlotState {
+    Free,
+    Finalizing,
+    Active,
+}
+
+#[inline]
+fn inspect_classic_compute_slot(
+    fw: &Firmware,
+    last_pipe: u64,
+    last_event_id: u32,
+    fence: Option<&Fence>,
+    pipe: u64,
+    rgen: u64,
+) -> ClassicComputeSlotState {
+    if last_pipe == 0 || last_pipe == pipe {
+        return ClassicComputeSlotState::Free;
+    }
+    let signaled = fence.is_none_or(|f| shim::fence_is_signaled(f.raw()));
+    if !signaled {
+        return ClassicComputeSlotState::Active;
+    }
+    let quiescent = fw.classic_comp_pipe_quiescent(last_event_id, last_pipe, rgen);
+    if classic_compute_slot_busy(last_pipe, pipe, true, quiescent) {
+        ClassicComputeSlotState::Finalizing
+    } else {
+        ClassicComputeSlotState::Free
+    }
+}
+
 /// Choose a Classic compute scratch slot for `pipe`. Reuses any slot already bound to `pipe`
 /// (same-pipe commands run FIFO in hardware), otherwise claims the first idle slot.
 pub(crate) fn pick_classic_compute_scratch(slots: &[(u64, bool)], pipe: u64) -> Option<usize> {
@@ -176,7 +227,6 @@ pub(crate) struct ClassicComputePoolRefs {
     pub(crate) aux_fw: u64,
     pub(crate) descriptor_fw: u64,
     pub(crate) counter_fw: u64,
-    pub(crate) its_fw: u64,
     pub(crate) uma_slot: u32,
 }
 
@@ -184,8 +234,8 @@ pub(super) struct ClassicComputeScratch {
     preempt: PinnedPages,
     context_store: PinnedPages,
     aux_fw: FwObj,
-    its_fw: FwObj,
     last_pipe: u64,
+    last_event_id: u32,
     fence: Option<Fence>,
 }
 
@@ -201,6 +251,8 @@ pub(super) struct VmClassicComputeState {
 }
 
 pub(crate) const CLASSIC_SCS_UNITS: usize = 2;
+
+const _: () = assert!(CLASSIC_SCS_UNITS >= crate::chip::CLASSIC_VM_COMPUTE_PIPES);
 
 /// Base compute uses hardware UMA slot 1; SCS units start at slot 2 so they never collide.
 pub(crate) const CLASSIC_SCS_UMA_BASE: u32 = 2;
@@ -261,6 +313,7 @@ pub(crate) const fn classic_scs_ranges_with_sizes(
 }
 
 /// Every client-VM range of SCS unit `k` with a pool of `seeds` and context store `ctx_bytes`.
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn classic_scs_ranges_with_ctx(
     k: usize,
     seeds: u32,
@@ -270,6 +323,7 @@ pub(crate) const fn classic_scs_ranges_with_ctx(
 }
 
 /// Every client-VM range of SCS unit `k` with a pool of `seeds` and the default 256 KiB context store.
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn classic_scs_ranges(k: usize, seeds: u32) -> [(u64, u64); 6] {
     classic_scs_ranges_with_ctx(k, seeds, COMPUTE_CTX_STORE_BYTES)
 }
@@ -321,7 +375,6 @@ pub(crate) struct ClassicScsFw {
 
 struct ClassicScsUnit {
     fw: Arc<ClassicScsFw>,
-    its_fw: FwObj,
     aux_fw: FwObj,
     pool: PinnedPages,
     freelist: PinnedPages,
@@ -329,13 +382,16 @@ struct ClassicScsUnit {
     preempt: PinnedPages,
     context_store: PinnedPages,
     submitted: u64,
+    last_pipe: u64,
+    last_event_id: u32,
+    fence: Option<Fence>,
 }
 
 pub(super) struct VmClassicScs {
     pub(super) _charge: gem::MemReservation,
     pub(super) seeds: u32,
+    last_rgen: u64,
     units: KVec<ClassicScsUnit>,
-    pub(super) next: usize,
 }
 
 pub(super) const CLASSIC_SCS_RENDER_POOL_GVA: u64 = 0x70_d000_0000;
@@ -567,14 +623,13 @@ impl Vm {
             let preempt = PinnedPages::new(dev, preempt_bytes)?;
             let context_store = PinnedPages::new(dev, ctx_bytes)?;
             let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
-            let its_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             scratch.push(
                 ClassicComputeScratch {
                     preempt,
                     context_store,
                     aux_fw,
-                    its_fw,
                     last_pipe: 0,
+                    last_event_id: 0,
                     fence: None,
                 },
                 GFP_KERNEL,
@@ -596,7 +651,6 @@ impl Vm {
         }
         desc.clean_range(0, 0x200);
         for sl in scratch.iter() {
-            sl.its_fw.clean_all();
             sl.aux_fw.clean_all();
         }
         shim::dsb_sy();
@@ -645,9 +699,127 @@ impl Vm {
         self.classic_compute_mapped.load(Ordering::Acquire)
     }
 
+    /// Wait for a Classic compute scratch slot (or SCS unit when `scs` is true) to become free
+    /// for `pipe`.
+    ///
+    /// Returns `Ok(None)` once a slot is available, `Ok(Some(blocker))` if all slots are still
+    /// held by unsignaled fences on other pipes (so the caller should park on `blocker`), or
+    /// `Err(EIO)`/`Err(EAGAIN)` if firmware becomes unhealthy, enters recovery/reset, or
+    /// `COMPUTE_FINALIZE` does not settle within the bounded poll window.
+    #[inline(never)]
+    pub(crate) fn wait_classic_compute_slot(
+        &self,
+        fw: &Firmware,
+        pipe: u64,
+        rgen: u64,
+        scs: bool,
+        mut on_wait: impl FnMut(),
+    ) -> Result<Option<Fence>> {
+        const MAX_FINALIZE_POLLS: u32 = 200;
+        let mut polls = 0u32;
+        loop {
+            let (finalizing, active) = if scs {
+                let guard = self.classic_scs.lock();
+                let set = (*guard).as_ref().ok_or(ENODEV)?;
+                if set.last_rgen != rgen {
+                    return Ok(None);
+                }
+                let mut unit_states = [(0u64, false); CLASSIC_SCS_UNITS];
+                let nunits = set.units.len().min(unit_states.len());
+                let mut finalizing = false;
+                let mut active: Option<Fence> = None;
+                for (dst, u) in unit_states[..nunits].iter_mut().zip(set.units.iter()) {
+                    let st = inspect_classic_compute_slot(
+                        fw,
+                        u.last_pipe,
+                        u.last_event_id,
+                        u.fence.as_ref(),
+                        pipe,
+                        rgen,
+                    );
+                    match st {
+                        ClassicComputeSlotState::Free => *dst = (u.last_pipe, false),
+                        ClassicComputeSlotState::Finalizing => {
+                            finalizing = true;
+                            *dst = (u.last_pipe, true);
+                        }
+                        ClassicComputeSlotState::Active => {
+                            if active.is_none() {
+                                active = u.fence.clone();
+                            }
+                            *dst = (u.last_pipe, true);
+                        }
+                    }
+                }
+                if pick_classic_compute_scratch(&unit_states[..nunits], pipe).is_some() {
+                    return Ok(None);
+                }
+                (finalizing, active)
+            } else {
+                let guard = self.classic_compute_state.lock();
+                let p = (*guard).as_ref().ok_or(ENODEV)?;
+                if p.last_rgen != rgen {
+                    return Ok(None);
+                }
+                let mut slot_states = [(0u64, false); crate::chip::CLASSIC_VM_COMPUTE_PIPES];
+                let nslots = p.scratch.len().min(slot_states.len());
+                let mut finalizing = false;
+                let mut active: Option<Fence> = None;
+                for (dst, sl) in slot_states[..nslots].iter_mut().zip(p.scratch.iter()) {
+                    let st = inspect_classic_compute_slot(
+                        fw,
+                        sl.last_pipe,
+                        sl.last_event_id,
+                        sl.fence.as_ref(),
+                        pipe,
+                        rgen,
+                    );
+                    match st {
+                        ClassicComputeSlotState::Free => *dst = (sl.last_pipe, false),
+                        ClassicComputeSlotState::Finalizing => {
+                            finalizing = true;
+                            *dst = (sl.last_pipe, true);
+                        }
+                        ClassicComputeSlotState::Active => {
+                            if active.is_none() {
+                                active = sl.fence.clone();
+                            }
+                            *dst = (sl.last_pipe, true);
+                        }
+                    }
+                }
+                if pick_classic_compute_scratch(&slot_states[..nslots], pipe).is_some() {
+                    return Ok(None);
+                }
+                (finalizing, active)
+            };
+            if !finalizing {
+                if let Some(f) = active {
+                    return Ok(Some(f));
+                }
+                return Err(EAGAIN);
+            }
+            if !fw.is_healthy() {
+                return Err(EIO);
+            }
+            if fw.is_classic_recovering() || fw.reset_generation() != rgen {
+                return Err(EAGAIN);
+            }
+            if polls >= MAX_FINALIZE_POLLS {
+                return Err(EAGAIN);
+            }
+            on_wait();
+            kernel::time::delay::fsleep(Delta::from_micros(50));
+            polls += 1;
+        }
+    }
+
+    #[inline(never)]
     pub(crate) fn commit_classic_compute_pool(
         &self,
+        fw: &Firmware,
         fence: &Fence,
+        event_id: u32,
         rgen: u64,
     ) -> Result<(ClassicComputePoolRefs, Arc<ClassicScsFw>)> {
         let (pipe, _) = shim::fence_context_seqno(fence.raw());
@@ -659,17 +831,16 @@ impl Vm {
         if p.last_rgen != rgen {
             for sl in p.scratch.iter_mut() {
                 sl.last_pipe = 0;
+                sl.last_event_id = 0;
                 sl.fence = None;
                 let _ = Self::zero_internal(&sl.preempt, preempt_bytes);
                 let _ = Self::zero_internal(&sl.context_store, ctx_bytes);
-                // SAFETY: `aux_fw.cpu` (`COMPUTE_AUX_BYTES`) and `its_fw.cpu` (`PAGE_SIZE`) are
-                // private WC DMA allocations serialized by `classic_compute_state`.
+                // SAFETY: `aux_fw.cpu` (`COMPUTE_AUX_BYTES`) is a private WC DMA allocation
+                // serialized by `classic_compute_state`.
                 unsafe {
                     core::ptr::write_bytes(sl.aux_fw.cpu, 0, COMPUTE_AUX_BYTES);
-                    core::ptr::write_bytes(sl.its_fw.cpu, 0, PAGE_SIZE);
                 }
                 sl.aux_fw.clean_all();
-                sl.its_fw.clean_all();
             }
             shim::dsb_sy();
             p.last_rgen = rgen;
@@ -677,25 +848,22 @@ impl Vm {
         let mut slot_states = [(0u64, false); crate::chip::CLASSIC_VM_COMPUTE_PIPES];
         let nslots = p.scratch.len().min(slot_states.len());
         for (dst, sl) in slot_states[..nslots].iter_mut().zip(p.scratch.iter()) {
-            let busy = sl
-                .fence
-                .as_ref()
-                .is_some_and(|f| !shim::fence_is_signaled(f.raw()));
+            let busy = inspect_classic_compute_slot(
+                fw,
+                sl.last_pipe,
+                sl.last_event_id,
+                sl.fence.as_ref(),
+                pipe,
+                rgen,
+            ) != ClassicComputeSlotState::Free;
             *dst = (sl.last_pipe, busy);
         }
-        let slot_idx = pick_classic_compute_scratch(&slot_states[..nslots], pipe).ok_or(EBUSY)?;
-        let was_busy = slot_states[slot_idx].1;
+        let slot_idx = pick_classic_compute_scratch(&slot_states[..nslots], pipe).ok_or(EAGAIN)?;
         let sl = p.scratch.get_mut(slot_idx).ok_or(ENODEV)?;
-        if !was_busy {
-            // SAFETY: no GPU command is active on this slot; clear the 16-byte ITS pair.
-            unsafe {
-                core::ptr::write_bytes(sl.its_fw.cpu, 0, 16);
-            }
-        }
         sl.last_pipe = pipe;
+        sl.last_event_id = event_id;
         sl.fence = Some(fence.clone());
         let aux_fw = sl.aux_fw.gpu_va;
-        let its_fw = sl.its_fw.gpu_va;
         p.submitted = p.submitted.wrapping_add(1);
         let counter = &p.manager.counter;
         // SAFETY: `counter.cpu` is a dedicated uncached WC page, serialized by this lock.
@@ -714,7 +882,6 @@ impl Vm {
                 aux_fw,
                 descriptor_fw: p.manager.desc.gpu_va,
                 counter_fw: counter.gpu_va,
-                its_fw,
                 uma_slot: 1,
             },
             p.manager.clone(),
@@ -764,7 +931,6 @@ impl Vm {
             let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
             let desc = fw.alloc_fw_obj_wb_fw_cached_nosync(PAGE_SIZE)?;
             let counter = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-            let its_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             fw.sync_and_tlbi_fw();
             // SAFETY: `desc.cpu` is a whole page of coherent DMA memory nothing else uses yet.
             unsafe {
@@ -781,12 +947,10 @@ impl Vm {
             }
             desc.clean_range(0, 0x200);
             aux_fw.clean_all();
-            its_fw.clean_all();
             shim::dsb_sy();
             units.push(
                 ClassicScsUnit {
                     fw: Arc::new(ClassicScsFw { desc, counter }, GFP_KERNEL)?,
-                    its_fw,
                     aux_fw,
                     pool,
                     freelist,
@@ -794,6 +958,9 @@ impl Vm {
                     preempt,
                     context_store,
                     submitted: 0,
+                    last_pipe: 0,
+                    last_event_id: 0,
+                    fence: None,
                 },
                 GFP_KERNEL,
             )?;
@@ -802,8 +969,8 @@ impl Vm {
             VmClassicScs {
                 _charge: charge,
                 seeds,
+                last_rgen: fw.reset_generation(),
                 units,
-                next: 0,
             },
             GFP_KERNEL,
         )?;
@@ -853,22 +1020,62 @@ impl Vm {
         self.unmap_internal_ranges(&ranges);
     }
 
+    #[inline(never)]
     pub(crate) fn commit_classic_scs(
         &self,
+        fw: &Firmware,
+        fence: &Fence,
+        event_id: u32,
+        rgen: u64,
     ) -> Result<(ClassicComputePoolRefs, u32, usize, Arc<ClassicScsFw>)> {
+        let (pipe, _) = shim::fence_context_seqno(fence.raw());
+        let preempt_bytes = self.spec.classic_compute_preempt_bytes();
+        let ctx_bytes = self.spec.classic_compute_ctx_bytes();
         let mut guard = self.classic_scs.lock();
         let set = (*guard).as_mut().ok_or(ENODEV)?;
+        if set.last_rgen != rgen {
+            for u in set.units.iter_mut() {
+                u.last_pipe = 0;
+                u.last_event_id = 0;
+                u.fence = None;
+                let _ = Self::zero_internal(&u.preempt, preempt_bytes);
+                let _ = Self::zero_internal(&u.context_store, ctx_bytes);
+                // SAFETY: `aux_fw.cpu` (`COMPUTE_AUX_BYTES`) is a private WC DMA allocation
+                // serialized by `classic_scs`.
+                unsafe {
+                    core::ptr::write_bytes(u.aux_fw.cpu, 0, COMPUTE_AUX_BYTES);
+                }
+                u.aux_fw.clean_all();
+            }
+            shim::dsb_sy();
+            set.last_rgen = rgen;
+        }
         let seeds = set.seeds;
-        let k = set.next % CLASSIC_SCS_UNITS;
-        set.next = (k + 1) % CLASSIC_SCS_UNITS;
+        let mut unit_states = [(0u64, false); CLASSIC_SCS_UNITS];
+        let nunits = set.units.len().min(unit_states.len());
+        for (dst, u) in unit_states[..nunits].iter_mut().zip(set.units.iter()) {
+            let busy = inspect_classic_compute_slot(
+                fw,
+                u.last_pipe,
+                u.last_event_id,
+                u.fence.as_ref(),
+                pipe,
+                rgen,
+            ) != ClassicComputeSlotState::Free;
+            *dst = (u.last_pipe, busy);
+        }
+        let k = pick_classic_compute_scratch(&unit_states[..nunits], pipe).ok_or(EAGAIN)?;
         let u = set.units.get_mut(k).ok_or(ENODEV)?;
+        u.last_pipe = pipe;
+        u.last_event_id = event_id;
+        u.fence = Some(fence.clone());
         u.submitted = u.submitted.wrapping_add(1);
         // SAFETY: `u.fw.counter.cpu` is a dedicated uncached WC page under this lock.
         unsafe {
             core::ptr::write_volatile(u.fw.counter.cpu.cast::<u64>(), u.submitted.to_le());
         }
         let [_, (state_gva, _), (list_gva, _), (preempt_gva, _), (ctx_gva, _), (aux_gva, _)] =
-            classic_scs_ranges(k, seeds);
+            classic_scs_ranges_with_sizes(k, seeds, preempt_bytes, ctx_bytes);
         Ok((
             ClassicComputePoolRefs {
                 pool_state_gva: state_gva,
@@ -879,7 +1086,6 @@ impl Vm {
                 aux_fw: u.aux_fw.gpu_va,
                 descriptor_fw: u.fw.desc.gpu_va,
                 counter_fw: u.fw.counter.gpu_va,
-                its_fw: u.its_fw.gpu_va,
                 uma_slot: CLASSIC_SCS_UMA_BASE + k as u32,
             },
             seeds,

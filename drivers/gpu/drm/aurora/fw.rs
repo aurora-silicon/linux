@@ -64,7 +64,8 @@ pub(crate) use self::boot::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic::{
-    CL_PIPE_SCRATCH_BYTES, CL_PIPE_CACHED_BYTES, CL_WORK_BASE_GVA, CL_WORK_TOTAL_BYTES,
+    CL_PIPE_SCRATCH_BYTES, CL_ITS_OFF, CL_ITS_STRIDE, CL_PIPE_CACHED_BYTES, CL_WORK_BASE_GVA,
+    CL_WORK_TOTAL_BYTES,
     CLASSIC_MAX_COMP_RING_ENTRIES, CL_R_GRAPH_BYTES, CL_R_CACHED_BYTES, CL_R_TA_JOB_LIST_OFF,
     CL_R_WORK_BASE_GVA,
     CL_R_WORK_TOTAL_BYTES, CLASSIC_ACTIVITY_PAGE, classic_comp_ring_ready,
@@ -78,6 +79,7 @@ pub(crate) use self::classic::{
     classic_compute_share_capped, classic_waiter_live, classic_outranked, vm_pipe_blocker,
     rt_compute_blocker, mesh_behind, admit_or_wait, KickGateStep, kick_gate_step, AtSleep,
     kick_gate_sleep_step, pin_classic_producer_in, clear_classic_producer_vm,
+    classic_producer_qstate_cpu_in,
 };
 pub(crate) use self::classic::{
     CL_USER_STAMP_OFF, CL_THRESHOLD_OFF, CL_QSTATE_OFF, CL_FW_STAMP_OFF, CL_RING_OFF,
@@ -1384,6 +1386,7 @@ impl Firmware {
         self.sksm_quarantine_waiting.clear();
         self.pool.clear_quarantine_held();
         drop(core::mem::take(&mut *self.held_kills.lock()));
+        for slot in self.classic_producers.lock().iter_mut() { let _ = slot.take(); }
         loop {
             let next = self.quarantined_classic_comp.lock().iter_mut().find_map(Option::take);
             if next.is_none() { break; }
@@ -1396,7 +1399,6 @@ impl Firmware {
         /* Not behind `is_empty`: only the list lock orders this with a queue that closes now. */
         self.tier3_parked.reclaim(|vm| self.tier3_park_verdict(vm));
         for slot in self.classic_comp_pipes.lock().iter_mut() { let _ = slot.take(); }
-        for slot in self.classic_producers.lock().iter_mut() { let _ = slot.take(); }
         {
             let mut rp = self.classic_render_pipes.lock();
             for slot in rp.pipes.iter_mut() { let _ = slot.take(); }
