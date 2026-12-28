@@ -906,6 +906,8 @@ struct RenderStamps {
 }
 
 const _: () = assert!(POOL_SLOTS * g14_v27_2_abi::RENDER_STAMP_PAIR <= RenderStamps::BYTES);
+// Both budgets of `free_slots` need slots.
+const _: () = assert!(g14_v27_2_abi::render_pool_budget(POOL_SLOTS) < POOL_SLOTS);
 
 impl RenderStamps {
     const BYTES: usize = mmu::UAT_PGSZ;
@@ -1011,7 +1013,9 @@ struct State {
     last: event::EventValue,
     sequence: u64,
     next_slot: usize,
-    waiting_unlink: Option<FirmwareWait>,
+    /// The unlink wait of each slot budget (`free_slots`), indexed by whether it is the
+    /// paired render one: a budget's deadline does not depend on the other's progress.
+    waiting_unlink: [Option<FirmwareWait>; 2],
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
@@ -1023,6 +1027,12 @@ struct State {
     late: u64,
     /// Pool slots holding a published command, one bit each.
     busy: u64,
+    /// Pool slots last published to the render queues (tiler/fragment), one bit each;
+    /// clear bits belong to the compute queue.
+    render_slots: u64,
+    /// Pool slots the firmware may still hold in a queue's tracking list, one bit each: set
+    /// when a command is published, cleared once `free_slots` has read the slot as unlinked.
+    linked: u64,
     /// Free slots passed over because the firmware still held them.
     skipped: u64,
     /// Retired slots whose cursor is not advanced yet: the firmware had not recorded the
@@ -1090,6 +1100,7 @@ impl State {
     /// Stop publishing this packet. Report failure only once any published prefix retires.
     fn fail_publication(&mut self, packet: &Arc<Packet>, err: Error) {
         let _ = self.pending.remove(0);
+        self.drop_unlink_waits();
         if let Some(last) = self.rendering.iter_mut().rev()
             .find(|flight| Arc::ptr_eq(&flight.packet, packet))
         {
@@ -1115,6 +1126,21 @@ impl State {
             *kind = self.events[at as usize];
         }
         (out, count)
+    }
+
+    /// Drops the unlink wait of each budget that no pending command needs any more, so that a
+    /// later command does not start with the deadline of one that was withdrawn or failed.
+    fn drop_unlink_waits(&mut self) {
+        for (paired, wait) in [false, true].into_iter().zip(self.waiting_unlink.iter_mut()) {
+            let wanted = self.pending.iter().any(|entry| {
+                entry.packet.commands.get(entry.index).is_some_and(|command| {
+                    matches!(command, Command::Render { .. }) == paired
+                })
+            });
+            if !wanted {
+                *wait = None;
+            }
+        }
     }
 
     /// Track a bounded wait when all UAT context slots are held externally while idle.
@@ -1403,6 +1429,7 @@ impl Runtime {
             let mut front_removed = false;
             if let Some(i) = state.pending.iter().position(|e| Arc::ptr_eq(&e.packet, packet)) {
                 let _ = state.pending.remove(i);
+                state.drop_unlink_waits();
                 front_removed = i == 0;
             }
             if !state.owns(packet) {
@@ -1413,7 +1440,6 @@ impl Runtime {
                 state.waiting_ring = None;
             }
             if state.pending.is_empty() {
-                state.waiting_unlink = None;
                 state.waiting_bind = None;
                 state.waiting_ring = None;
                 if !state.running() {
@@ -1468,18 +1494,46 @@ impl Runtime {
 
     /// Finds unlinked slots without moving any publication cursor.
     ///
-    /// The last free slots are taken only once every other slot has settled
-    /// (`g14_v27_2_abi::pool_admission`): otherwise the firmware's retirement scans can all run
-    /// before the other cursors advance, every slot stays linked, and with nothing left to
-    /// publish no scan ever unlinks them again.
+    /// Compute (`count == 1`) and paired render (`count == 2`) keep disjoint slot budgets
+    /// (`g14_v27_2_abi::render_pool_budget`) because the firmware's retirement lists are
+    /// per-queue: compute cannot strand a single free slot that a paired render cannot claim,
+    /// nor can linked slots on one queue exhaust the other's flush headroom. Within each
+    /// budget, the last free slots are taken only once every other slot of that kind has
+    /// settled (`g14_v27_2_abi::pool_admission`). Each budget also has its own wait deadline.
+    ///
+    /// Asking the firmware's list about a slot costs a cache clean and a read from memory, so
+    /// only the slots to be taken are always read. The others count as used while
+    /// `State::linked` names them, and are read only if that leaves too few.
     fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {
+        const ALL: u64 = u64::MAX >> (64 - POOL_SLOTS);
+        let paired = count == 2;
+        let budget = usize::from(paired);
+        let render_budget = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+        let own_budget = if paired { render_budget } else { POOL_SLOTS - render_budget };
+        let own_mask = ALL & if paired { state.render_slots } else { !state.render_slots };
+        let own_busy = state.busy & own_mask;
+        let own_unacked = state.unacked & own_mask;
+        let unsettled = (own_busy | own_unacked) != 0;
+        let taken = state.busy | state.unacked;
+        // Exact once every slot of `state.linked` has been read, and never too high before.
+        let own_free = |linked: u64| {
+            let used = taken | linked;
+            own_budget.saturating_sub((used & own_mask).count_ones() as usize)
+                .min((ALL & !used).count_ones() as usize)
+        };
         let mut slots = [0; 2];
         let mut found = 0;
-        // Free slots seen: one more than needed is enough to know these are not the last.
-        let mut free = 0;
         for k in 0..POOL_SLOTS {
             let slot = (state.next_slot + k) % POOL_SLOTS;
-            if (state.busy | state.unacked) & (1 << slot) != 0 { continue; }
+            let bit = 1u64 << slot;
+            if taken & bit != 0 { continue; }
+            if found == count {
+                if matches!(g14_v27_2_abi::pool_admission(own_free(state.linked), count, unsettled),
+                            g14_v27_2_abi::PoolAdmission::Take) {
+                    break;
+                }
+                if state.linked & bit == 0 { continue; }
+            }
             if state.pool.registered(slot)? {
                 // The firmware can count another record for a retired slot after its cursor
                 // was advanced, and keeps the slot listed until the cursor matches again:
@@ -1487,26 +1541,26 @@ impl Runtime {
                 // its buffer, so an early unlink is harmless.
                 state.pool.retire(slot)?;
                 state.skipped += 1;
+                state.linked |= bit;
                 continue;
             }
+            state.linked &= !bit;
             if found < count {
                 slots[found] = slot;
                 found += 1;
             }
-            free += 1;
-            if free > count {
-                break;
-            }
         }
-        let unsettled = (state.busy | state.unacked) != 0;
-        match g14_v27_2_abi::pool_admission(free, count, unsettled) {
+        let own_free = own_free(state.linked);
+        match g14_v27_2_abi::pool_admission(own_free, count, unsettled) {
             g14_v27_2_abi::PoolAdmission::Take => {
-                state.waiting_unlink = None;
+                state.waiting_unlink[budget] = None;
                 return Ok(Some(slots));
             }
-            g14_v27_2_abi::PoolAdmission::Settle if state.busy != 0 => {
+            g14_v27_2_abi::PoolAdmission::Settle | g14_v27_2_abi::PoolAdmission::Unlink
+                if own_busy != 0 =>
+            {
                 // Running work retires and notifies; its own command timeout bounds it.
-                state.waiting_unlink = None;
+                state.waiting_unlink[budget] = None;
                 self.notify.retry();
                 return Ok(None);
             }
@@ -1514,22 +1568,22 @@ impl Runtime {
                 // Only records are missing: they come with the firmware's post-processing.
                 // Kick as for an unlink wait, and if the records never come, take the slots
                 // anyway rather than fail the device.
-                match FirmwareWait::kick_due(&mut state.waiting_unlink) {
+                match FirmwareWait::kick_due(&mut state.waiting_unlink[budget]) {
                     Ok(_) => {
                         self.notify.retry();
                         return Ok(None);
                     }
                     Err(_) => {
                         dev_warn!(self.dev, "GPU: command pool records late (unacked={:#x}); using the last free slots\n",
-                                  state.unacked);
-                        state.waiting_unlink = None;
+                                  own_unacked);
+                        state.waiting_unlink[budget] = None;
                         return Ok(Some(slots));
                     }
                 }
             }
             g14_v27_2_abi::PoolAdmission::Unlink => {}
         }
-        if FirmwareWait::kick_due(&mut state.waiting_unlink)? {
+        if FirmwareWait::kick_due(&mut state.waiting_unlink[budget])? {
             state.peer.as_mut().send_message(EP_DOORBELL, gpu::COMPUTE_KICK)?;
             for dm in [TILER, FRAGMENT] {
                 if state.root.render_queue_announced(dm) {
@@ -1787,6 +1841,8 @@ impl Runtime {
         state.last = stamp;
         state.sequence += 1;
         state.unacked &= !(1 << slot);
+        state.render_slots &= !(1 << slot);
+        state.linked |= 1 << slot;
         state.busy |= 1 << slot;
         state.published = ordinal;
         state.next_slot = (slot + 1) % POOL_SLOTS;
@@ -1893,6 +1949,8 @@ impl Runtime {
         ta_post.publish();
         state.pool.mark_published(slots[TILER]);
         for slot in slots {
+            state.render_slots |= 1 << slot;
+            state.linked |= 1 << slot;
             state.busy |= 1 << slot;
             state.unacked &= !(1 << slot);
         }
@@ -2064,6 +2122,7 @@ impl Runtime {
         if state.live(packet) { return; }
         if let Some(i) = state.pending.iter().position(|e| Arc::ptr_eq(&e.packet, packet)) {
             let _ = state.pending.remove(i);
+            state.drop_unlink_waits();
             if i == 0 {
                 state.waiting_bind = None;
                 state.waiting_ring = None;
@@ -2362,6 +2421,7 @@ impl Runtime {
                     state.recoveries += 1;
                     // Work behind the stopped command waited out the recovery: restart its clocks.
                     let now = Instant::now();
+                    state.waiting_unlink = [None, None];
                     state.waiting_bind = None;
                     state.waiting_ring = None;
                     for flight in state.inflight.iter_mut() { flight.started = now; }
@@ -2891,7 +2951,7 @@ impl Runtime {
                 }
                 self.notify.set_deep_sleeping(self, false);
                 self.asleep.store(false, Ordering::Release);
-                state.waiting_unlink = None;
+                state.waiting_unlink = [None, None];
                 state.waiting_bind = None;
                 state.waiting_ring = None;
                 if self.healthy() {
@@ -2943,7 +3003,7 @@ impl Runtime {
             })();
             self.notify.set_deep_sleeping(self, false);
             self.asleep.store(false, Ordering::Release);
-            state.waiting_unlink = None;
+            state.waiting_unlink = [None, None];
             state.waiting_control = None;
             state.waiting_bind = None;
             state.waiting_ring = None;
@@ -2975,7 +3035,7 @@ impl Runtime {
         if !self.asleep.swap(false, Ordering::AcqRel) { return; }
         dev_info!(self.dev, "GPU released after sleep: running={:?} pending={}\n",
                   state.root.firmware_running(), state.pending.len());
-        state.waiting_unlink = None;
+        state.waiting_unlink = [None, None];
         state.waiting_bind = None;
         state.waiting_ring = None;
         if self.healthy() { self.pump(state); }
@@ -3183,7 +3243,7 @@ impl Backend {
             peer, root, pool, asc, fault, queue, last,
             sequence: u64::from(head),
             next_slot: 0,
-            waiting_unlink: None,
+            waiting_unlink: [None, None],
             waiting_control: None,
             waiting_bind: None,
             waiting_ring: None,
@@ -3191,6 +3251,8 @@ impl Backend {
             published: 0,
             late: 0,
             busy: 0,
+            render_slots: 0,
+            linked: 0,
             skipped: 0,
             unacked: 0,
             deferred: 0,
