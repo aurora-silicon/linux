@@ -12,6 +12,7 @@
 #include <linux/pci.h>
 #include <linux/mmc/mmc.h>
 #include <linux/delay.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/iopoll.h>
 #include "sdhci.h"
@@ -808,6 +809,7 @@ static void gl9755_set_ssc_pll_50mhz(struct pci_dev *pdev)
 #define GL9755_SDR104_SSC_MAX_ERRS	2
 
 struct gl9755_host {
+	int		(*get_cd)(struct mmc_host *mmc);
 	unsigned int	sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
 	bool		sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
 };
@@ -925,7 +927,12 @@ static void gl9755_request_done(struct sdhci_host *host,
 	mmc_request_done(host->mmc, mrq);
 }
 
-static void gl9755_hw_setting(struct sdhci_pci_slot *slot)
+static bool t6050_skip_resume_d3hot;
+module_param(t6050_skip_resume_d3hot, bool, 0444);
+MODULE_PARM_DESC(t6050_skip_resume_d3hot,
+		 "Skip the GL9755 L1.2 power cycle on T6050 system resume");
+
+static void gl9755_hw_setting(struct sdhci_pci_slot *slot, bool toggle_pm)
 {
 	struct pci_dev *pdev = slot->chip->pdev;
 	u32 value;
@@ -957,9 +964,11 @@ static void gl9755_hw_setting(struct sdhci_pci_slot *slot)
 			    GLI_9755_CFG2_L1DLY_VALUE);
 	pci_write_config_dword(pdev, PCI_GLI_9755_CFG2, value);
 
-	/* toggle PM state to allow GL9755 to enter ASPM L1.2 */
-	pci_set_power_state(pdev, PCI_D3hot);
-	pci_set_power_state(pdev, PCI_D0);
+	/* Toggle PM state to allow GL9755 to enter ASPM L1.2. */
+	if (toggle_pm) {
+		pci_set_power_state(pdev, PCI_D3hot);
+		pci_set_power_state(pdev, PCI_D0);
+	}
 
 	/* mask the replay timer timeout of AER */
 	sdhci_gli_mask_replay_timer_timeout(pdev);
@@ -1719,13 +1728,37 @@ static int gli_probe_slot_gl9750(struct sdhci_pci_slot *slot)
 	return 0;
 }
 
+static int gl9755_get_cd(struct mmc_host *mmc)
+{
+	struct sdhci_host *host = mmc_priv(mmc);
+
+	/*
+	 * MMC queues a scan at PM completion even if resume failed before
+	 * reinstalling the IRQ. An inaccessible BAR can then look like a
+	 * card insertion. Leave an idle slot off until the host can handle
+	 * commands again. A successful resume schedules a fresh scan.
+	 */
+	if (!READ_ONCE(host->irq_requested) && !mmc->card &&
+	    mmc->ios.power_mode == MMC_POWER_OFF)
+		return 0;
+
+	return gl9755_priv(host)->get_cd(mmc);
+}
+
+static void gl9755_init_card_detect(struct sdhci_host *host)
+{
+	gl9755_priv(host)->get_cd = host->mmc_host_ops.get_cd;
+	host->mmc_host_ops.get_cd = gl9755_get_cd;
+}
+
 static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 {
 	struct sdhci_host *host = slot->host;
 
-	gl9755_hw_setting(slot);
+	gl9755_hw_setting(slot, true);
 	gli_pcie_enable_msi(slot);
 	slot->host->mmc->caps2 |= MMC_CAP2_NO_SDIO;
+	gl9755_init_card_detect(host);
 	host->mmc_host_ops.execute_tuning = gl9755_execute_tuning;
 	sdhci_enable_v4_mode(host);
 	gl9755_vendor_init(host);
@@ -2076,20 +2109,112 @@ static int sdhci_pci_gli_resume(struct sdhci_pci_chip *chip)
 	return sdhci_pci_resume_host(chip);
 }
 
+/*
+ * MMC queues card detection at complete, before a late rescan can replace a
+ * permanently disconnected function. Mark the host dead so all-ones BAR reads
+ * never report a card or issue commands to a dead function.
+ */
+static void gl9755_mark_dead_if_disconnected(struct sdhci_host *host,
+					     struct pci_dev *pdev)
+{
+	unsigned long flags;
+
+	if (!pci_dev_is_disconnected(pdev))
+		return;
+
+	spin_lock_irqsave(&host->lock, flags);
+	host->flags |= SDHCI_DEVICE_DEAD;
+	spin_unlock_irqrestore(&host->lock, flags);
+}
+
 static int gl9755_resume(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
 	struct sdhci_host *host = slot->host;
-	u32 val;
+	struct pci_dev *pdev = chip->pdev;
+	bool skip = t6050_skip_resume_d3hot;
+	pci_bus_addr_t bus_addr;
+	u16 command, pmcsr;
+	u32 bar0 = ~0U, bar1 = ~0U, expected_bar0, val;
 	int ret;
+
+	/* A failed port restore can still reach the driver's resume callback. */
+	if (!pci_device_is_present(pdev)) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 inaccessible before resume setup\n");
+		return -ENODEV;
+	}
 
 	/*
 	 * A sleep that takes the reader's power resets its vendor configuration,
 	 * which the PCI core's state restore does not cover: set it up again as
 	 * at probe before the host resumes.
 	 */
-	gl9755_hw_setting(slot);
+	gl9755_hw_setting(slot, !skip);
+	if (!pci_device_is_present(pdev)) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 inaccessible after resume setup (D3hot %s)\n",
+			skip ? "skipped" : "requested");
+		return -ENODEV;
+	}
+	/*
+	 * A failed D0 readback can leave the PCI core in D3hot and
+	 * skip BAR restoration even if the next config read succeeds.
+	 */
+	if (!skip && pdev->pm_cap && pdev->current_state != PCI_D0) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 D0 not confirmed by PCI core after resume setup\n");
+		return -ENODEV;
+	}
 	gl9755_vendor_init(host);
+	if (!pci_device_is_present(pdev)) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 inaccessible after vendor init\n");
+		return -ENODEV;
+	}
+
+	/* A readable vendor ID alone does not mean the BAR can answer. */
+	if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+	    PCI_POSSIBLE_ERROR(command) || !(command & PCI_COMMAND_MEMORY)) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 memory decode unavailable on resume\n");
+		return -ENODEV;
+	}
+	if (pdev->pm_cap &&
+	    (pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr) ||
+	     (pmcsr & PCI_PM_CTRL_STATE_MASK))) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 D0 not confirmed on resume\n");
+		return -ENODEV;
+	}
+	bus_addr = pci_bus_address(pdev, 0);
+	expected_bar0 = lower_32_bits(bus_addr) & PCI_BASE_ADDRESS_MEM_MASK;
+	if (!pci_resource_len(pdev, 0) ||
+	    pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &bar0) ||
+	    PCI_POSSIBLE_ERROR(bar0) ||
+	    (bar0 & PCI_BASE_ADDRESS_MEM_MASK) != expected_bar0) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 BAR 0 unavailable on resume (%#x != %#x)\n",
+			bar0, expected_bar0);
+		return -ENODEV;
+	}
+	if ((bar0 & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64 &&
+	    (pci_read_config_dword(pdev, PCI_BASE_ADDRESS_1, &bar1) ||
+	     PCI_POSSIBLE_ERROR(bar1) ||
+	     bar1 != upper_32_bits(bus_addr))) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 BAR 0 high dword mismatch on resume (%#x != %#x)\n",
+			bar1, upper_32_bits(bus_addr));
+		return -ENODEV;
+	}
+
+	/* Check the BAR before host reset, even with an empty slot. */
+	val = sdhci_readl(host, SDHCI_PRESENT_STATE);
+	if (PCI_POSSIBLE_ERROR(val)) {
+		gl9755_mark_dead_if_disconnected(host, pdev);
+		pci_err(pdev, "GL9755 invalid present state before host reset\n");
+		return -ENODEV;
+	}
 
 	ret = sdhci_pci_gli_resume(chip);
 	if (ret)
@@ -2101,10 +2226,20 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 	 * right after resume would take the card that sat in the slot for
 	 * removed. Wait for that card to show up again.
 	 */
-	if (host->mmc->card)
-		read_poll_timeout(sdhci_readl, val, val & SDHCI_CARD_PRESENT,
-				  10000, 1500000, false, host,
-				  SDHCI_PRESENT_STATE);
+	if (host->mmc->card) {
+		ret = read_poll_timeout(sdhci_readl, val, val & SDHCI_CARD_PRESENT,
+					10000, 1500000, false, host, SDHCI_PRESENT_STATE);
+		/* A card may have been removed while asleep. Leave detection to MMC. */
+		if (ret)
+			pci_warn(pdev, "GL9755 card absent after resume wait\n");
+		/* An inaccessible reader can also report the card-present bit. */
+		if (PCI_POSSIBLE_ERROR(val)) {
+			gl9755_mark_dead_if_disconnected(host, pdev);
+			sdhci_suspend_host(host);
+			pci_err(pdev, "GL9755 invalid card status on resume\n");
+			return -ENODEV;
+		}
+	}
 
 	return 0;
 }

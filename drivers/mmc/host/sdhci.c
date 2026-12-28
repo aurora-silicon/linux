@@ -407,7 +407,7 @@ static void __sdhci_led_activate(struct sdhci_host *host)
 {
 	u8 ctrl;
 
-	if (host->quirks & SDHCI_QUIRK_NO_LED)
+	if ((host->quirks & SDHCI_QUIRK_NO_LED) || (host->flags & SDHCI_DEVICE_DEAD))
 		return;
 
 	ctrl = sdhci_readb(host, SDHCI_HOST_CONTROL);
@@ -419,7 +419,7 @@ static void __sdhci_led_deactivate(struct sdhci_host *host)
 {
 	u8 ctrl;
 
-	if (host->quirks & SDHCI_QUIRK_NO_LED)
+	if ((host->quirks & SDHCI_QUIRK_NO_LED) || (host->flags & SDHCI_DEVICE_DEAD))
 		return;
 
 	ctrl = sdhci_readb(host, SDHCI_HOST_CONTROL);
@@ -3824,15 +3824,21 @@ EXPORT_SYMBOL_GPL(sdhci_disable_irq_wakeups);
 
 int sdhci_suspend_host(struct sdhci_host *host)
 {
-	sdhci_disable_card_detection(host);
+	bool dead = READ_ONCE(host->flags) & SDHCI_DEVICE_DEAD;
+
+	if (!dead)
+		sdhci_disable_card_detection(host);
 
 	mmc_retune_timer_stop(host->mmc);
 
-	if (!host->irq_requested || !device_may_wakeup(mmc_dev(host->mmc)) ||
+	if (dead || !host->irq_requested ||
+	    !device_may_wakeup(mmc_dev(host->mmc)) ||
 	    !sdhci_enable_irq_wakeups(host)) {
 		host->ier = 0;
-		sdhci_writel(host, 0, SDHCI_INT_ENABLE);
-		sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
+		if (!dead) {
+			sdhci_writel(host, 0, SDHCI_INT_ENABLE);
+			sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
+		}
 		sdhci_free_irq(host);
 	}
 
@@ -4990,7 +4996,16 @@ EXPORT_SYMBOL_GPL(sdhci_add_host);
 void sdhci_remove_host(struct sdhci_host *host, int dead)
 {
 	struct mmc_host *mmc = host->mmc;
+	bool inaccessible = READ_ONCE(host->flags) & SDHCI_DEVICE_DEAD;
 	unsigned long flags;
+
+	/*
+	 * A host marked dead before removal has already lost its registers.
+	 * Some platform drivers pass dead just to skip the final reset and
+	 * still need their interrupt sources masked.
+	 */
+	if (inaccessible)
+		dead = 1;
 
 	if (dead) {
 		spin_lock_irqsave(&host->lock, flags);
@@ -5006,7 +5021,8 @@ void sdhci_remove_host(struct sdhci_host *host, int dead)
 		spin_unlock_irqrestore(&host->lock, flags);
 	}
 
-	sdhci_disable_card_detection(host);
+	if (!inaccessible)
+		sdhci_disable_card_detection(host);
 
 	mmc_remove_host(mmc);
 
@@ -5015,8 +5031,10 @@ void sdhci_remove_host(struct sdhci_host *host, int dead)
 	if (!dead)
 		sdhci_reset_for_all(host);
 
-	sdhci_writel(host, 0, SDHCI_INT_ENABLE);
-	sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
+	if (!inaccessible) {
+		sdhci_writel(host, 0, SDHCI_INT_ENABLE);
+		sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
+	}
 	sdhci_free_irq(host);
 
 	timer_delete_sync(&host->timer);

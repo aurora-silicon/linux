@@ -401,6 +401,7 @@ struct apple_pcie_port {
     bool pme_irq_disabled;
     bool link_failed;
     bool supports_clkreq;
+    void *pwren;
     u8 regs[0x900];
 };
 static void disable_irq(unsigned int irq) { (void)irq; }
@@ -414,6 +415,7 @@ struct apple_pcie {
     struct list_head hib_l1ss;
     struct list_head hib_l1ss_pending;
     struct list_head hib_l1ss_rpm;
+    struct mutex lock;
     struct mutex hib_l1ss_lock;
     struct mutex l1ss_hold_lock;
     unsigned int l1ss_hold_count;
@@ -431,7 +433,9 @@ struct apple_pcie {
     bool cio_prepared, neo_sleep_armed, t6050_down;
     unsigned int managed_sids;
     void *t6050_port, *t6050_dart, *piodma_supplier;
-    u32 t6050_parked;
+    unsigned long t6050_parked, t6050_keep, t6050_replace;
+    unsigned long t6050_cg_held, t6050_cold_lost;
+    bool t6050_early_tried;
 };
 static bool s2idle_keep_link = true;
 static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
@@ -486,6 +490,22 @@ static void apple_radio_complete(struct device *dev)
 {
     (void)dev;
     radio_complete_calls++;
+}
+static void apple_pcie_t6050_disable_cg(struct apple_pcie_port *port)
+{
+    (void)port;
+}
+static void apple_pcie_t6050_enable_cg(struct apple_pcie_port *port)
+{
+    (void)port;
+}
+static void apple_pcie_t6050_wake_kept_children(struct apple_pcie *pcie)
+{
+    (void)pcie;
+}
+static void apple_pcie_t6050_park_kept(struct apple_pcie *pcie)
+{
+    (void)pcie;
 }
 struct pci_host_bridge;
 struct pci_bus {
@@ -3799,10 +3819,16 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
         'drop-suspend-l1ss-recheck': (
             'if (pcie && apple_pcie_s2r_reinit(pcie) &&\n'
             '\t    pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&\n'
-            '\t    pm_suspend_target_state != PM_SUSPEND_ON)\n'
-            '\t\treturn apple_pcie_hib_recheck_l1ss(pcie);',
-            'if (false)\n'
-            '\t\treturn apple_pcie_hib_recheck_l1ss(pcie);'),
+            '\t    pm_suspend_target_state != PM_SUSPEND_ON) {\n'
+            '\t\tret = apple_pcie_hib_recheck_l1ss(pcie);\n'
+            '\t\tif (ret)\n'
+            '\t\t\treturn ret;\n'
+            '\t}',
+            'if (false) {\n'
+            '\t\tret = apple_pcie_hib_recheck_l1ss(pcie);\n'
+            '\t\tif (ret)\n'
+            '\t\t\treturn ret;\n'
+            '\t}'),
         'drop-recheck-aspm-restore': (
             '\tif (ret && hw->restore_aspm_on_err)\n'
             '\t\tapple_pcie_hib_restore_aspm(parent, saved);',

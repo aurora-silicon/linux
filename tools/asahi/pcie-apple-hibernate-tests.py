@@ -186,6 +186,7 @@ struct hw_info {
 	bool root_bus_only;
 	bool s2r_noirq;
 	bool pipe_rst;
+	bool adopt_link;
 	u32 port_perst;
 };
 
@@ -239,7 +240,18 @@ struct apple_pcie {
 	bool managed_sids;
 	void *piodma_supplier;
 	bool hib_saved;
+	bool t6050_early_tried;
+	unsigned long t6050_keep;
+	unsigned long t6050_parked;
 };
+
+enum apple_pcie_t6050_wake_phase { T6050_WAKE_NOIRQ, T6050_WAKE_EARLY, T6050_WAKE_LATE };
+static void apple_pcie_t6050_unpark_kept(struct apple_pcie *pcie,
+					 enum apple_pcie_t6050_wake_phase phase)
+{
+	(void)pcie;
+	(void)phase;
+}
 
 static struct apple_pcie *g_pcie;
 static uint8_t g_rc_regs[0x100];

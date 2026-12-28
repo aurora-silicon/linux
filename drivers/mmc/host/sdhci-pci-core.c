@@ -70,6 +70,22 @@ static int sdhci_pci_init_wakeup(struct sdhci_pci_chip *chip)
 	return 0;
 }
 
+/*
+ * A GL9755 reader can fail resume before SDHCI init, with its BAR still
+ * inaccessible. The last suspend already stopped detection, masked interrupts
+ * and freed the IRQ. Leave the empty slot alone until resume tries again. A
+ * failed IRQ request after init leaves interrupts enabled, so lack of a
+ * handler alone is insufficient.
+ */
+static bool sdhci_pci_slot_quiesced(struct sdhci_pci_slot *slot)
+{
+	struct sdhci_host *host = slot->host;
+
+	return slot->chip->fixes == &sdhci_gl9755 && slot->chip->num_slots == 1 &&
+	       !host->irq_requested && !host->ier && !host->mmc->card &&
+	       host->mmc->ios.power_mode == MMC_POWER_OFF;
+}
+
 static int sdhci_pci_suspend_host(struct sdhci_pci_chip *chip)
 {
 	int i, ret;
@@ -88,9 +104,11 @@ static int sdhci_pci_suspend_host(struct sdhci_pci_chip *chip)
 		if (chip->pm_retune && host->tuning_mode != SDHCI_TUNING_MODE_3)
 			mmc_retune_needed(host->mmc);
 
-		ret = sdhci_suspend_host(host);
-		if (ret)
-			goto err_pci_suspend;
+		if (!sdhci_pci_slot_quiesced(slot)) {
+			ret = sdhci_suspend_host(host);
+			if (ret)
+				goto err_pci_suspend;
+		}
 
 		if (device_may_wakeup(&chip->pdev->dev))
 			mmc_gpio_set_cd_wake(host->mmc, true);
@@ -2053,6 +2071,9 @@ static int sdhci_pci_runtime_suspend(struct device *dev)
 	if (!chip)
 		return 0;
 
+	if (pci_dev_is_disconnected(chip->pdev))
+		return -ENODEV;
+
 	if (chip->fixes && chip->fixes->runtime_suspend)
 		return chip->fixes->runtime_suspend(chip);
 
@@ -2065,6 +2086,9 @@ static int sdhci_pci_runtime_resume(struct device *dev)
 
 	if (!chip)
 		return 0;
+
+	if (pci_dev_is_disconnected(chip->pdev))
+		return -ENODEV;
 
 	if (chip->fixes && chip->fixes->runtime_resume)
 		return chip->fixes->runtime_resume(chip);
@@ -2261,13 +2285,20 @@ remove:
 
 static void sdhci_pci_remove_slot(struct sdhci_pci_slot *slot)
 {
-	int dead;
-	u32 scratch;
+	struct sdhci_host *host = slot->host;
+	bool dead;
 
-	dead = 0;
-	scratch = readl(slot->host->ioaddr + SDHCI_INT_STATUS);
-	if (scratch == (u32)-1)
-		dead = 1;
+	if (pci_dev_is_disconnected(slot->chip->pdev)) {
+		unsigned long flags;
+
+		/* A retrained link can already lead to a replacement device. */
+		spin_lock_irqsave(&host->lock, flags);
+		host->flags |= SDHCI_DEVICE_DEAD;
+		spin_unlock_irqrestore(&host->lock, flags);
+		dead = true;
+	} else {
+		dead = readl(host->ioaddr + SDHCI_INT_STATUS) == U32_MAX;
+	}
 
 	if (slot->chip->fixes && slot->chip->fixes->remove_host)
 		slot->chip->fixes->remove_host(slot, dead);
