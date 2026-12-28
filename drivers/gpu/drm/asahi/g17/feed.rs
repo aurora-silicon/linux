@@ -93,10 +93,6 @@ pub(crate) struct Policy {
     /// streak. Defaults to [`super::power::FIRMWARE_IDLE_OFF_MS`] (2 ms); T6041 tolerates
     /// short mid-frame ANE/sync pauses (< 10 ms) without dropping GPU effort or idle hold.
     busy_run_gap_ms: u32,
-    /// Treat host fence waiters (`Effort::waited()`) as GPU-bound for submission effort and
-    /// effective idle hold so frames resuming across short mid-frame ANE/sync pauses do not
-    /// drop to base effort.
-    waited_counts_as_bound: bool,
 }
 
 impl Policy {
@@ -118,7 +114,6 @@ impl Policy {
         // completion per 250 ms on single-submit heavy compute.
         gpu_bound_rx_util_min: Some(256),
         busy_run_gap_ms: super::power::FIRMWARE_IDLE_OFF_MS,
-        waited_counts_as_bound: false,
     };
 
     /// The M5 policy (M5 protocol firmware, J714/J716C/J775D/J813).
@@ -138,14 +133,13 @@ impl Policy {
         ..Self::DEFAULT
     };
 
-    /// The T6041 (M4 Max) policy: full refill floor, unclamped RT completion receive thread,
-    /// 10 ms BusyRuns gap tolerance, and host-waiter effort retention so mid-frame ANE/sync
-    /// pauses do not drop GPU effort or idle hold.
+    /// The T6041 (M4 Max) policy: full refill floor, unclamped RT completion receive thread and
+    /// 10 ms BusyRuns gap tolerance, so mid-frame ANE/sync pauses do not end a busy run. A host
+    /// waiter alone does not count as GPU-bound: a compositor has one on every frame.
     pub(crate) const T6041: Self = Self {
         floor_percent: 100,
         gpu_bound_rx_util_min: None,
         busy_run_gap_ms: 10,
-        waited_counts_as_bound: true,
         ..Self::DEFAULT
     };
 }
@@ -721,12 +715,6 @@ impl Feed {
         // SAFETY: Reads the system counter; plain value in and out.
         let now = unsafe { asahi_g17_firmware_clock(hz) };
         self.runs.lock().bound(now, hold_ticks, idle_ticks)
-    }
-
-    /// Whether this SoC's policy counts host fence waiters as GPU-bound for submission effort
-    /// and effective idle hold.
-    pub(crate) fn waited_counts_as_bound(&self) -> bool {
-        self.policy.waited_counts_as_bound
     }
 
     /// The effort was taken down after the hold: every client's next command begins a new run.
