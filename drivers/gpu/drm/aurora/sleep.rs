@@ -553,7 +553,7 @@ impl StageAController {
     /// Whether [`Self::begin_prepare_live`] would refuse every deep sleep, and s2idle not:
     /// `can_stop` is its `allow_auto_live` on a GPU that hasn't crashed, see [`can_stop_for_deep`].
     pub(crate) const fn vetoes_deep(&self, can_stop: bool) -> bool {
-        self.allows_open() && !can_stop
+        matches!(self.state, StageAState::Running | StageAState::FailedPinned { .. }) && !can_stop
     }
 
     /// Called from `.prepare`: when `allow_auto_live` is true on `Running` during genuine
@@ -616,6 +616,8 @@ impl StageAController {
                     Err(EBUSY)
                 }
             }
+            // The GPU is lost until the next boot. s2idle leaves it and its power domain alone.
+            StageAState::FailedPinned { .. } if !via_firmware => Ok(PrepareAction::SkipNonFirmware),
             StageAState::Quiesced { .. }
             | StageAState::Restarting { .. }
             | StageAState::FailedPinned { .. } => Err(EBUSY),
@@ -783,6 +785,39 @@ impl HibState {
 }
 
 /// Outcome decided for hibernation freeze/poweroff.
+/// How long a sleep waits for the work firmware already has. No new work goes there meanwhile, so
+/// the wait lasts as long as jobs keep finishing, up to a limit.
+pub(crate) struct DrainWait {
+    left: usize,
+    stalled_ms: u32,
+    waited_ms: u32,
+}
+
+impl DrainWait {
+    /// Without a finished job. A single job longer than this refuses the sleep.
+    pub(crate) const STALL_MS: u32 = 3_000;
+    /// In all: a full queue on M3 holds 64 jobs.
+    pub(crate) const LIMIT_MS: u32 = 10_000;
+
+    pub(crate) const fn new() -> Self {
+        Self { left: 0, stalled_ms: 0, waited_ms: 0 }
+    }
+
+    pub(crate) const fn waited_ms(&self) -> u32 { self.waited_ms }
+
+    /// `left` jobs are in flight `tick_ms` after the last call. False once the wait is over.
+    pub(crate) fn keep_waiting(&mut self, left: usize, tick_ms: u32) -> bool {
+        if left != self.left {
+            self.left = left;
+            self.stalled_ms = 0;
+        } else {
+            self.stalled_ms += tick_ms;
+        }
+        self.waited_ms += tick_ms;
+        self.stalled_ms < Self::STALL_MS && self.waited_ms < Self::LIMIT_MS
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HibFreezeAction {
     Noop,
