@@ -525,6 +525,10 @@ impl Session {
         self.open
     }
 
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed
+    }
+
     /// Fails an open session without changing `open` or `encrypting`, used
     /// when a command could not be sent due to a transient gate (`EAGAIN`)
     /// so only teardown can run once the enclave answers again.
@@ -824,6 +828,17 @@ pub(crate) fn step<T: Transport>(
         return Err(EINVAL);
     }
     let i = usize::from(slot);
+    // `apple_sep_hdcp_close()` returns void and mid-`Step::Open` failures leave
+    // callers believing the slot is closed. When a previous teardown was
+    // deferred by transient `EAGAIN` (`open && failed`), finish closing that
+    // stale enclave session before opening the new one instead of permanently
+    // wedging the channel with `-EPROTO`.
+    if step == Step::Open && state.sessions[i].is_open() && state.sessions[i].is_failed() {
+        if let Err(e) = close_inner(t, state, slot) {
+            crate::image::wipe(out);
+            return Err(e);
+        }
+    }
     let was_open = state.sessions[i].is_open();
     let r = step_inner(t, state, slot, step, inp, out);
     if r.is_err() {
@@ -926,26 +941,50 @@ fn step_inner<T: Transport>(
 /// The local session is reset on completion or permanent failure, but kept
 /// open and failed if a command could not be sent due to transient `EAGAIN`
 /// so teardown can complete once the sleep gate reopens.
-pub(crate) fn close<T: Transport>(t: &T, state: &mut State, slot: u8) {
+fn close_inner<T: Transport>(t: &T, state: &mut State, slot: u8) -> Result {
     if !state.has_channel(slot) {
-        return;
+        return Ok(());
     }
     let i = usize::from(slot);
     if !state.sessions[i].is_open() {
-        return;
+        return Ok(());
     }
     if !state.quarantined {
-        if state.sessions[i].encrypting()
-            && run(t, state, slot, Command::SetEncryption, 0, &[], &mut []) == Err(EAGAIN)
-        {
-            return;
+        if state.sessions[i].encrypting() {
+            match run(t, state, slot, Command::SetEncryption, 0, &[], &mut []) {
+                Err(e) if e == EAGAIN => return Err(EAGAIN),
+                Err(e) if e == ENODEV => {
+                    state.sessions[i] = Session::new();
+                    return Err(ENODEV);
+                }
+                _ => {}
+            }
         }
-        if !state.quarantined && run(t, state, slot, Command::Close, 0, &[], &mut []) == Err(EAGAIN)
-        {
-            return;
+        if !state.quarantined {
+            match run(t, state, slot, Command::Close, 0, &[], &mut []) {
+                Err(e) if e == EAGAIN => return Err(EAGAIN),
+                Err(e) if e == ENODEV => {
+                    state.sessions[i] = Session::new();
+                    return Err(ENODEV);
+                }
+                _ => {}
+            }
         }
     }
     state.sessions[i] = Session::new();
+    if state.quarantined {
+        Err(EIO)
+    } else {
+        Ok(())
+    }
+}
+
+/// Ends the session on `slot` from any state: encryption off, then close.
+/// The local session is reset on completion or permanent failure, but kept
+/// open and failed if a command could not be sent due to transient `EAGAIN`
+/// so teardown can complete once the sleep gate reopens.
+pub(crate) fn close<T: Transport>(t: &T, state: &mut State, slot: u8) {
+    let _ = close_inner(t, state, slot);
 }
 
 /// Updates local session state when `hdcp_close()` cannot issue commands
@@ -2248,6 +2287,164 @@ mod tests {
         close_not_ready(&mut st, SLOT, ENODEV);
         assert!(!st.sessions[SLOT as usize].is_open());
         assert!(st.sessions[SLOT as usize].allows(Command::Open, OPEN_ARG));
+        Ok(())
+    }
+
+    struct OpenThenEagain {
+        sent: RefCell<KVec<Command>>,
+    }
+
+    impl OpenThenEagain {
+        fn new() -> Self {
+            Self {
+                sent: RefCell::new(KVec::new()),
+            }
+        }
+
+        fn sent(&self) -> KVec<Command> {
+            let mut copy = KVec::new();
+            for &c in self.sent.borrow().iter() {
+                let _ = copy.push(c, GFP_KERNEL);
+            }
+            copy
+        }
+    }
+
+    impl Transport for OpenThenEagain {
+        fn exchange(
+            &self,
+            _slot: u8,
+            command: Command,
+            _arg: u32,
+            _input: &[u8],
+            _out: &mut [u8],
+        ) -> Result<Outcome> {
+            let _ = self.sent.borrow_mut().push(command, GFP_KERNEL);
+            if command == Command::Open {
+                Ok(Outcome::Done(0))
+            } else {
+                Err(EAGAIN)
+            }
+        }
+    }
+
+    #[test]
+    fn open_drains_deferred_close_after_close_eagain_and_mid_open_eagain() -> Result {
+        use Command::*;
+        // 1. Encrypting session whose close() hits EAGAIN:
+        //    - While gate stays closed, Step::Open returns EAGAIN (not EPROTO)
+        //      and wipes `out`.
+        //    - Once gate reopens, Step::Open drains SetEncryption(0) + Close
+        //      and opens a fresh session cleanly.
+        let mut replies = KVec::new();
+        for &(_, _, _, _, rx) in TRACE.iter() {
+            replies.push(rx, GFP_KERNEL)?;
+        }
+        let t = Fake::new(&replies);
+        let mut st = state_with_channels(9);
+        step(&t, &mut st, SLOT, Step::Open, &[], &mut [0; RTX_LEN])?;
+        step(
+            &t,
+            &mut st,
+            SLOT,
+            Step::AkeCert,
+            &[1; AKE_CERT_IN],
+            &mut [0; AKE_CERT_OUT],
+        )?;
+        step(&t, &mut st, SLOT, Step::HPrime, &[2; H_PRIME_IN], &mut [])?;
+        step(&t, &mut st, SLOT, Step::Pairing, &[3; EKH_KM_LEN], &mut [])?;
+        step(&t, &mut st, SLOT, Step::LcInit, &[], &mut [0; RN_LEN])?;
+        step(&t, &mut st, SLOT, Step::LPrime, &[4; L_PRIME_LEN], &mut [])?;
+        step(&t, &mut st, SLOT, Step::Ske, &[], &mut [0; SKE_OUT])?;
+        step(
+            &t,
+            &mut st,
+            SLOT,
+            Step::ReceiverList,
+            &[5; LIST_MIN + V_PRIME_LEN],
+            &mut [0; V_LEN],
+        )?;
+        step(&t, &mut st, SLOT, Step::Stream, &[6; STREAM_IN], &mut [])?;
+        step(&t, &mut st, SLOT, Step::Finish, &[], &mut [])?;
+        step(&t, &mut st, SLOT, Step::EncryptionOn, &[], &mut [])?;
+
+        close(&ErrTransport(EAGAIN), &mut st, SLOT);
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(st.sessions[SLOT as usize].encrypting());
+        assert!(st.sessions[SLOT as usize].is_failed());
+
+        let mut still_closed_rtx = [0xa5u8; RTX_LEN];
+        assert_eq!(
+            step(
+                &ErrTransport(EAGAIN),
+                &mut st,
+                SLOT,
+                Step::Open,
+                &[],
+                &mut still_closed_rtx
+            ),
+            Err(EAGAIN)
+        );
+        assert!(still_closed_rtx.iter().all(|&b| b == 0));
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(st.sessions[SLOT as usize].encrypting());
+
+        let mut reopen_replies = KVec::new();
+        for c in [SetEncryption, Close, Open, Prepare, Start, GetRtx] {
+            reopen_replies.push(ok_for(c), GFP_KERNEL)?;
+        }
+        let t_reopen = Fake::new(&reopen_replies);
+        let mut rtx = [0u8; RTX_LEN];
+        step(&t_reopen, &mut st, SLOT, Step::Open, &[], &mut rtx)?;
+        assert_eq!(
+            t_reopen.sent().as_slice(),
+            &[SetEncryption, Close, Open, Prepare, Start, GetRtx]
+        );
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(!st.sessions[SLOT as usize].encrypting());
+        assert!(!st.sessions[SLOT as usize].is_failed());
+
+        // 2. close_not_ready(EAGAIN) on non-encrypting open session:
+        //    post-resume Step::Open sends Close then opens cleanly.
+        close_not_ready(&mut st, SLOT, EAGAIN);
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(st.sessions[SLOT as usize].is_failed());
+        let mut reopen2_replies = KVec::new();
+        for c in [Close, Open, Prepare, Start, GetRtx] {
+            reopen2_replies.push(ok_for(c), GFP_KERNEL)?;
+        }
+        let t_reopen2 = Fake::new(&reopen2_replies);
+        step(&t_reopen2, &mut st, SLOT, Step::Open, &[], &mut rtx)?;
+        assert_eq!(
+            t_reopen2.sent().as_slice(),
+            &[Close, Open, Prepare, Start, GetRtx]
+        );
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(!st.sessions[SLOT as usize].is_failed());
+        close(&Fake::new(&[OK]), &mut st, SLOT);
+        assert!(!st.sessions[SLOT as usize].is_open());
+
+        // 3. Mid-Step::Open EAGAIN (Open succeeds, Prepare and cleanup Close
+        //    hit EAGAIN): post-resume Step::Open drains deferred Close and opens.
+        let t_mid = OpenThenEagain::new();
+        let mut mid_rtx = [0x5au8; RTX_LEN];
+        assert_eq!(
+            step(&t_mid, &mut st, SLOT, Step::Open, &[], &mut mid_rtx),
+            Err(EAGAIN)
+        );
+        assert!(mid_rtx.iter().all(|&b| b == 0));
+        assert_eq!(t_mid.sent().as_slice(), &[Open, Prepare, Close]);
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(st.sessions[SLOT as usize].is_failed());
+
+        let t_resume = Fake::new(&reopen2_replies);
+        step(&t_resume, &mut st, SLOT, Step::Open, &[], &mut rtx)?;
+        assert_eq!(
+            t_resume.sent().as_slice(),
+            &[Close, Open, Prepare, Start, GetRtx]
+        );
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(!st.sessions[SLOT as usize].is_failed());
         Ok(())
     }
 }
