@@ -8,6 +8,7 @@
 #include <linux/init.h>
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
+#include <linux/lockdep.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
@@ -89,6 +90,7 @@ static __cpuidle int apple_enter_wfi_rcu(struct cpuidle_device *dev,
  * time it idles: apple_cpuidle_park_sync() waits for that.
  */
 static const struct apple_cpuidle_park_ops *apple_park_ops;
+static bool apple_cpuidle_registered;
 static DEFINE_MUTEX(apple_park_lock);
 
 /*
@@ -140,7 +142,10 @@ static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
 /* STATE_PARK is useful only while parking hooks are registered. */
 static void apple_cpuidle_update_park_state(void)
 {
-	if (apple_idle_driver.cpumask && apple_idle_driver.state_count > STATE_PARK)
+	lockdep_assert_held(&apple_park_lock);
+
+	if (apple_cpuidle_registered &&
+	    apple_idle_driver.state_count > STATE_PARK)
 		cpuidle_driver_state_disabled(&apple_idle_driver, STATE_PARK,
 					      !apple_park_ops);
 }
@@ -368,6 +373,7 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 
 	/* Parking hooks may have been registered before this driver probed. */
 	guard(mutex)(&apple_park_lock);
+	apple_cpuidle_registered = true;
 	apple_cpuidle_update_park_state();
 	return 0;
 }

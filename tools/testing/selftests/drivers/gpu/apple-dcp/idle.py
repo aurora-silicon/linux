@@ -46,12 +46,16 @@ typedef uint64_t u64; typedef int64_t s64; typedef int64_t ktime_t;
 #define CPUIDLE_STATE_DISABLED_BY_DRIVER BIT(1)
 #define CPUIDLE_FLAG_UNUSABLE BIT(3)
 static int apple_park_lock, cpuidle_lock, cpuidle_driver_lock;
-#define mutex_lock(x) ((void)(x))
-#define mutex_unlock(x) ((void)(x))
-#define spin_lock(x) ((void)(x))
-#define spin_unlock(x) ((void)(x))
-#define guard(kind) (void)
-#define scoped_guard(kind,lock) for(int _g=((void)(lock),1);_g;_g=0)
+static void check(bool b);
+static void mock_unlock(int **lp){if(*lp){check(**lp==1);**lp=0;}}
+#define mutex_lock(x) do{check(*(x)==0);*(x)=1;}while(0)
+#define mutex_unlock(x) do{check(*(x)==1);*(x)=0;}while(0)
+#define spin_lock(x) do{check(*(x)==0);*(x)=1;}while(0)
+#define spin_unlock(x) do{check(*(x)==1);*(x)=0;}while(0)
+static inline int *mock_guard_lock(int *l){mutex_lock(l);return l;}
+#define guard(kind) int *_guard_lock __attribute__((cleanup(mock_unlock))) = mock_guard_lock
+#define scoped_guard(kind,lock) for(int *_sl __attribute__((cleanup(mock_unlock)))=mock_guard_lock(lock);_sl;mock_unlock(&_sl),_sl=NULL)
+#define lockdep_assert_held(x) check(*(x)==1)
 #define per_cpu(v,cpu) v[cpu]
 struct device_node;
 struct platform_device {struct {struct device_node *of_node;} dev;};
@@ -129,6 +133,7 @@ static const struct cpumask *sync_mask; static int sync_calls, sync_wait;
 static void on_each_cpu_mask(const struct cpumask *mask, smp_call_func_t func, void *info, bool wait){sync_mask=mask;sync_wait=wait;func(info);sync_calls++;}
 struct apple_cpuidle_park_ops {void *(*enter)(unsigned int cpu, ktime_t next_wake, s64 latency_limit_ns); void (*exit)(void *cookie);};
 static const struct apple_cpuidle_park_ops *apple_park_ops;
+static bool apple_cpuidle_registered;
 static bool park_take=true;
 static s64 cpuidle_governor_latency_req(unsigned int cpu){(void)cpu;return 123000;}
 '''
@@ -161,7 +166,8 @@ static void reset(const char *m){
     wfi=deep=pm=pm_fail=warnings=unregistered=0;reg_fail=-1;drv_fail=0;
     tick_freeze_depth=frozen=tk_suspend=tk_resume=local_suspend=local_resume=sched_suspend=sched_resume=0;
     fanout=faulty_irq=0;
-    apple_park_ops=NULL;park_enter=park_exit=wfi_rcu=wfi_irq=deep_rcu=deep_irq=deep_pm=0;park_take=true;
+    check(!apple_park_lock&&!cpuidle_lock&&!cpuidle_driver_lock);
+    apple_park_ops=NULL;apple_cpuidle_registered=false;park_enter=park_exit=wfi_rcu=wfi_irq=deep_rcu=deep_irq=deep_pm=0;park_take=true;
     sync_mask=NULL;sync_calls=sync_wait=0;
 }
 int main(void){
@@ -280,11 +286,50 @@ int main(void){
     check(cpuidle_dev[0].states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_DRIVER);
     check(cpuidle_dev[1].states_usage[2].disable==(CPUIDLE_STATE_DISABLED_BY_USER|CPUIDLE_STATE_DISABLED_BY_DRIVER));
     check(sync_calls==1&&sync_mask==cpu_possible_mask&&sync_wait==1);
+    /* Mismatched ops clear is a no-op and still releases apple_park_lock. */
+    {
+        static const struct apple_cpuidle_park_ops other_ops={mock_park_enter,mock_park_exit};
+        check(!apple_cpuidle_set_park_ops(&mock_park_ops));
+        apple_cpuidle_clear_park_ops(&other_ops);
+        check(!apple_park_lock&&apple_park_ops==&mock_park_ops&&cpuidle_dev[0].states_usage[2].disable==0);
+        apple_cpuidle_clear_park_ops(&mock_park_ops);
+        check(!apple_park_lock&&!apple_park_ops&&cpuidle_dev[0].states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_DRIVER);
+    }
     /* Reverse order: hooks registered before probe still enable STATE_PARK on probe. */
     reset("apple,t8103");
-    check(!apple_cpuidle_set_park_ops(&mock_park_ops));
+    check(!apple_cpuidle_registered&&!apple_cpuidle_set_park_ops(&mock_park_ops));
+    check(!apple_cpuidle_registered);
     check(!apple_cpuidle_probe(&pdev));
+    check(apple_cpuidle_registered);
     for(int i=0;i<6;i++)check(cpuidle_dev[i].states_usage[2].disable==0);
+    /* Failed mid-way probe leaves stale cpumask, but set/clear_park_ops must ignore unregistered driver. */
+    {
+        struct cpuidle_device foreign={.cpu=0};
+        reset("apple,t8103");reg_fail=3;
+        check(apple_cpuidle_probe(&pdev)==-5&&unregistered==1);
+        check(apple_idle_driver.cpumask==cpu_possible_mask&&!apple_cpuidle_registered);
+        foreign.states_usage[2].disable=CPUIDLE_STATE_DISABLED_BY_DRIVER;
+        cpuidle_devices[0]=&foreign;
+        check(!apple_cpuidle_set_park_ops(&mock_park_ops));
+        check(foreign.states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_DRIVER);
+        foreign.states_usage[2].disable=0;
+        apple_cpuidle_clear_park_ops(&mock_park_ops);
+        check(foreign.states_usage[2].disable==0);
+        cpuidle_devices[0]=NULL;
+    }
+    /* Failed driver registration keeps apple_cpuidle_registered false as well. */
+    {
+        struct cpuidle_device foreign={.cpu=0};
+        reset("apple,t8103");drv_fail=1;
+        check(apple_cpuidle_probe(&pdev)==-5&&unregistered==0&&!apple_cpuidle_registered);
+        foreign.states_usage[2].disable=CPUIDLE_STATE_DISABLED_BY_DRIVER;
+        cpuidle_devices[0]=&foreign;
+        check(!apple_cpuidle_set_park_ops(&mock_park_ops));
+        check(foreign.states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_DRIVER);
+        apple_cpuidle_clear_park_ops(&mock_park_ops);
+        check(foreign.states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_DRIVER);
+        cpuidle_devices[0]=NULL;
+    }
     /* M4+ keeps 2 states and set/clear park ops does not touch state 1. */
     reset("apple,t8140");check(!apple_cpuidle_probe(&pdev));
     check(apple_idle_driver.state_count==2&&!apple_cpuidle_set_park_ops(&mock_park_ops));
