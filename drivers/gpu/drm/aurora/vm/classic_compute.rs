@@ -809,9 +809,10 @@ impl Vm {
         let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
             for (k, u) in set.units.iter().enumerate() {
+                let ranges = classic_scs_ranges_with_sizes(k, seeds, preempt_bytes, ctx_bytes);
                 Self::map_ranges(
                     &mut g.pt,
-                    &classic_scs_ranges_with_sizes(k, seeds, preempt_bytes, ctx_bytes),
+                    &ranges,
                     &[
                         u.pool.pages(),
                         u.freelist.pages(),
@@ -822,6 +823,10 @@ impl Vm {
                     ],
                     classic_scs_pte,
                 )?;
+            }
+            for k in 0..set.units.len() {
+                let pool = classic_scs_ranges_with_sizes(k, seeds, preempt_bytes, ctx_bytes)[0];
+                g.cached_internal.record(pool.0, pool.1);
             }
             Ok(g.binding.asid())
         })();
@@ -975,14 +980,16 @@ impl Vm {
             },
             GFP_KERNEL,
         )?;
+        let ranges = classic_scs_render_ranges(seeds);
         self.map_internal_ranges(
-            &classic_scs_render_ranges(seeds),
+            &ranges,
             &[
                 set.pool.pages(), set.freelist.pages(),
                 set.page_list.pages(), set.aux_fw.pages.as_slice(),
             ],
             classic_scs_pte,
         )?;
+        self.record_cached_internal_ranges(&[ranges[0]]);
         *self.classic_scs_render.lock() = Some(set);
         self.classic_scs_render_seeds.store(seeds, Ordering::Release);
         Ok(())

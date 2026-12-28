@@ -2071,16 +2071,17 @@ impl PgTable {
         rewritten
     }
 
-    /// Downgrade any valid GPU-cached (`PTE_ATTR_CACHED`) leaves in `[va, va + size)` to
-    /// `PTE_ATTR_UNCACHED` before unmapping, matching `reprot_user`'s SLC teardown ordering.
-    pub(crate) fn downgrade_cached_range(&mut self, va: u64, size: u64) -> u64 {
+    fn rewrite_noncont_leaf_attr(
+        &mut self,
+        va: u64,
+        size: u64,
+        from_attr: u64,
+        to_attr: u64,
+    ) -> u64 {
         const ATTR_MASK: u64 = 3 << 2;
         let mask = (PAGE_SIZE as u64) - 1;
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return 0;
-        }
-        if self.cont_blocks != 0 {
-            return self.reprot_or_downgrade_cont(va, size, ContUpdate::DowngradeCached);
         }
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
@@ -2113,8 +2114,8 @@ impl PgTable {
                 // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
                 let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
                 if (old & PTE_VALID) != 0 {
-                    if (old & ATTR_MASK) == PTE_ATTR_CACHED {
-                        let pte = (old & !ATTR_MASK) | PTE_ATTR_UNCACHED;
+                    if (old & PTE_CONT) == 0 && (old & ATTR_MASK) == from_attr {
+                        let pte = (old & !ATTR_MASK) | to_attr;
                         // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
                         unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
                         if dirty_in_l3 == 0 {
@@ -2142,6 +2143,25 @@ impl PgTable {
             }
         }
         rewritten
+    }
+
+    /// Downgrade any valid GPU-cached (`PTE_ATTR_CACHED`) leaves in `[va, va + size)` to
+    /// `PTE_ATTR_UNCACHED` before unmapping, matching `reprot_user`'s SLC teardown ordering.
+    pub(crate) fn downgrade_cached_range(&mut self, va: u64, size: u64) -> u64 {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return 0;
+        }
+        if self.cont_blocks != 0 {
+            return self.reprot_or_downgrade_cont(va, size, ContUpdate::DowngradeCached);
+        }
+        self.rewrite_noncont_leaf_attr(va, size, PTE_ATTR_CACHED, PTE_ATTR_UNCACHED)
+    }
+
+    /// Restore GPU-cached (`PTE_ATTR_CACHED`) attributes on non-`PTE_CONT` leaves in
+    /// `[va, va + size)` that were downgraded to `PTE_ATTR_UNCACHED` on ASID detach.
+    pub(crate) fn upgrade_cached_range(&mut self, va: u64, size: u64) -> u64 {
+        self.rewrite_noncont_leaf_attr(va, size, PTE_ATTR_UNCACHED, PTE_ATTR_CACHED)
     }
 
     /// `unmap_range` without freeing empty tables: within a VM_BIND batch a later op may

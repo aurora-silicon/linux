@@ -131,11 +131,88 @@ const VALID_VM_PROT: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
     | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE
     | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
 
+const MAX_CACHED_INTERNAL_RANGES: usize =
+    1 + crate::v27_2_rt::RENDER_PASS_SLOTS + 1 + CLASSIC_SCS_UNITS + 1;
+
+struct CachedInternalRanges {
+    ranges: [(u64, u64); MAX_CACHED_INTERNAL_RANGES],
+    len: usize,
+    downgraded: bool,
+}
+
+impl CachedInternalRanges {
+    const fn new() -> Self {
+        Self {
+            ranges: [(0, 0); MAX_CACHED_INTERNAL_RANGES],
+            len: 0,
+            downgraded: false,
+        }
+    }
+
+    fn as_slice(&self) -> &[(u64, u64)] {
+        &self.ranges[..self.len]
+    }
+
+    fn record(&mut self, va: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        for entry in &mut self.ranges[..self.len] {
+            if entry.0 == va {
+                entry.1 = size;
+                return;
+            }
+        }
+        if self.len < MAX_CACHED_INTERNAL_RANGES {
+            self.ranges[self.len] = (va, size);
+            self.len += 1;
+        } else {
+            kernel::warn_on!(true);
+        }
+    }
+
+    fn remove(&mut self, va: u64) {
+        if let Some(i) = self.ranges[..self.len].iter().position(|r| r.0 == va) {
+            self.len -= 1;
+            self.ranges[i] = self.ranges[self.len];
+            self.ranges[self.len] = (0, 0);
+        }
+    }
+
+    fn downgrade_before_unbind(&mut self, pt: &mut PgTable, tlbi: impl FnOnce()) -> bool {
+        if self.downgraded
+            || !downgrade_cached_internal_ranges_for_drop(pt, self.as_slice())
+        {
+            return false;
+        }
+        let _ = pt.take_need_full_tlbi();
+        shim::dsb_sy();
+        self.downgraded = true;
+        tlbi();
+        true
+    }
+
+    fn restore_after_downgrade(&mut self, pt: &mut PgTable, tlbi: Option<impl FnOnce()>) -> bool {
+        if !self.downgraded {
+            return false;
+        }
+        let upgraded = upgrade_cached_internal_ranges(pt, self.as_slice());
+        if upgraded {
+            shim::dsb_sy();
+            if let Some(tlbi) = tlbi {
+                tlbi();
+            }
+        }
+        upgraded
+    }
+}
+
 struct VmInner {
     pt: ManuallyDrop<PgTable>,
     mappings: Mappings,
     binding: AsidBinding,
     binding_claim: Option<QuotaClaim>,
+    cached_internal: CachedInternalRanges,
 }
 
 #[derive(Debug)]
@@ -569,6 +646,7 @@ impl Vm {
                     mappings,
                     binding: AsidBinding::new(),
                     binding_claim: None,
+                    cached_internal: CachedInternalRanges::new(),
                 }),
             }),
             GFP_KERNEL,
@@ -649,17 +727,24 @@ impl Vm {
             pt,
             binding,
             binding_claim,
+            cached_internal,
             ..
         } = &mut *g;
         let mut generation = None;
         let asid = binding.attach(|| {
             let claim = self.quota.claim(QuotaKind::Vm)?;
+            let _ = cached_internal.restore_after_downgrade(pt, None::<fn()>);
             let (asid, asid_generation, binding_generation) =
                 self.uat.alloc_asid(pt.l1_dma, witnessed, names, self.uid)?;
+            cached_internal.downgraded = false;
             *binding_claim = Some(claim);
             generation = Some((asid_generation, binding_generation));
             Ok(asid)
         })?;
+        if cached_internal.downgraded {
+            let _ = cached_internal.restore_after_downgrade(pt, Some(|| self.uat.tlbi_asid(asid)));
+            cached_internal.downgraded = false;
+        }
         if let Some((asid_generation, binding_generation)) = generation {
             self.asid_generation.store(asid_generation, Ordering::Release);
             self.binding_generation.store(binding_generation, Ordering::Release);
@@ -677,20 +762,30 @@ impl Vm {
     fn drop_binding(&self, queue_closed: bool) {
         let claim = {
             let mut g = self.inner.lock();
+            let VmInner {
+                pt,
+                binding,
+                binding_claim,
+                cached_internal,
+                ..
+            } = &mut *g;
             let pinned = self.quarantined.load(Ordering::Acquire);
             let fence = self.asid_fence.load(Ordering::Acquire);
-            let unbind = |asid| self.uat.free_asid(asid, fence);
+            let unbind = |asid| {
+                let _ = cached_internal.downgrade_before_unbind(pt, || self.uat.tlbi_asid(asid));
+                self.uat.free_asid(asid, fence)
+            };
             let freed = if queue_closed {
-                g.binding.detach(pinned, unbind)
+                binding.detach(pinned, unbind)
             } else {
-                g.binding.release(pinned, unbind)
+                binding.release(pinned, unbind)
             };
             if freed.is_none() {
                 return;
             }
-            g.pt.live_asid = 0;
+            pt.live_asid = 0;
             self.asid.store(0, Ordering::Release);
-            g.binding_claim.take()
+            binding_claim.take()
         };
         drop(claim);
     }
@@ -937,11 +1032,25 @@ impl Vm {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_SHARED_RW | PTE_NG)
     }
 
+    pub(super) fn record_cached_internal_ranges(&self, ranges: &[(u64, u64)]) {
+        let mut g = self.inner.lock();
+        for &(va, size) in ranges {
+            g.cached_internal.record(va, size);
+        }
+    }
+
     /// Unmap internal driver VA ranges from this VM with one coalesced ASID TLBI
     /// and reclaim emptied L3 tables strictly after invalidation.
     pub(crate) fn unmap_internal_ranges(&self, ranges: &[(u64, u64)]) {
+        let mut removed = false;
         let mut freed_l3 = unmap_ranges(&self.uat, ranges, |step| {
             let mut g = self.inner.lock();
+            if !removed {
+                for &(va, _) in ranges {
+                    g.cached_internal.remove(va);
+                }
+                removed = true;
+            }
             step(&mut g.pt);
             g.binding.asid()
         });
@@ -1029,6 +1138,29 @@ fn complete_vm_drop<I>(
     false
 }
 
+fn downgrade_cached_internal_ranges_for_drop(
+    pt: &mut PgTable,
+    cached_ranges: &[(u64, u64)],
+) -> bool {
+    let mut downgraded = false;
+    for &(va, size) in cached_ranges {
+        if size != 0 && pt.downgrade_cached_range(va, size) != 0 {
+            downgraded = true;
+        }
+    }
+    downgraded
+}
+
+fn upgrade_cached_internal_ranges(pt: &mut PgTable, cached_ranges: &[(u64, u64)]) -> bool {
+    let mut upgraded = false;
+    for &(va, size) in cached_ranges {
+        if size != 0 && pt.upgrade_cached_range(va, size) != 0 {
+            upgraded = true;
+        }
+    }
+    upgraded
+}
+
 #[pinned_drop]
 impl PinnedDrop for Vm {
     fn drop(self: Pin<&mut Self>) {
@@ -1081,8 +1213,35 @@ impl PinnedDrop for Vm {
             asid,
             asid_fence,
             internal,
-            Uat::free_asid,
-            || vm.evict_user_mappings_to_scratch(),
+            |uat, a, fence| {
+                let downgraded = {
+                    let mut g = vm.inner.lock();
+                    let VmInner {
+                        pt,
+                        cached_internal,
+                        ..
+                    } = &mut *g;
+                    let d = !cached_internal.downgraded
+                        && downgrade_cached_internal_ranges_for_drop(
+                            pt,
+                            cached_internal.as_slice(),
+                        );
+                    if d {
+                        let _ = pt.take_need_full_tlbi();
+                        shim::dsb_sy();
+                        cached_internal.downgraded = true;
+                    }
+                    d
+                };
+                if downgraded {
+                    vm.tlbi_bound(a);
+                }
+                uat.free_asid(a, fence)
+            },
+            || {
+                core::mem::forget(vm.inner.lock().binding_claim.take());
+                vm.evict_user_mappings_to_scratch();
+            },
             || {
                 // SAFETY: the ASID no longer points at the page tables and nothing else uses them.
                 unsafe { ManuallyDrop::drop(&mut vm.inner.lock().pt) };
