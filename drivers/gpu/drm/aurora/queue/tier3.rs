@@ -284,7 +284,7 @@ impl Queue {
                         &mut fs_waits
                     };
                     if gen == 0
-                        || self.fw.tier3_render_waits_on_cpu()
+                        || self.fw.tier3_render_waits_on_cpu(self.vm.uid())
                         || !target.adopt_fence(f, self.vm.id, no_query_access, false)
                     {
                         if let Some(ts) = ts_node {
@@ -386,7 +386,7 @@ impl Queue {
         let d_no_query = deferred_no_query_access(d.no_query_access, &d.cmds[d.next..]);
         let (ext_waits, ext_fences) = match self.fw.tier3_source_gen().and_then(|gen| {
             let has_render = Self::tier3_has_render_cmd(&d.cmds[d.next..]);
-            if has_render && self.fw.tier3_render_waits_on_cpu() {
+            if has_render && self.fw.tier3_render_waits_on_cpu(self.vm.uid()) {
                 return None;
             }
             Self::try_adopt_tier3_waits(
@@ -653,7 +653,7 @@ impl Queue {
         if !must_defer && (!waits.is_empty() || !inputs.is_empty()) {
             match self.fw.tier3_source_gen().and_then(|gen| {
                 let has_render = Self::tier3_has_render_cmd(&cmds);
-                if has_render && self.fw.tier3_render_waits_on_cpu() {
+                if has_render && self.fw.tier3_render_waits_on_cpu(self.vm.uid()) {
                     return None;
                 }
                 Self::try_adopt_tier3_waits(
