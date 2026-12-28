@@ -188,68 +188,243 @@ static void mt_power_terminal_session_test(struct kunit *test)
 static void mt_power_ps_activity_test(struct kunit *test)
 {
 	struct mt7932_ps_window rx = {}, tx = {};
+	unsigned long last_exchange = 0;
 	unsigned long now = 10 * HZ;
 	unsigned int i;
 
-	/* Multicast and lone 1 Hz one-way traffic never trigger a hold. */
-	for (i = 0; i < 4; i++, now += HZ) {
-		KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&rx, &tx, 1, now, 4, false, false), 0);
-		KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&tx, &rx, 1, now, 1, true, true), 0);
-	}
-	now += HZ;
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&tx, &rx, 1, now, 1, false, true), 0);
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&rx, &tx, 1, now, 1, true, false), 0);
+	/*
+	 * Multicast/broadcast bursts (e.g. LAN SSDP/mDNS) must never increment
+	 * window->frames or trigger an exchange or burst hold.
+	 */
 	KUNIT_EXPECT_EQ(test,
-			mt7932_ps_activity(&tx, &rx, 1, now + MT7932_PS_EXCHANGE_WINDOW + 1,
-					   1, true, true),
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1, now,
+					   MT7932_PS_BUSY_FRAMES * 2, false,
+					   false, false),
+			0);
+	KUNIT_EXPECT_EQ(test, rx.frames, 0U);
+	KUNIT_EXPECT_EQ(test, rx.last_unicast, 0UL);
+	KUNIT_EXPECT_EQ(test, last_exchange, 0UL);
+
+	/* Lone 1 Hz one-way unicast and interleaved multicast never trigger a hold. */
+	for (i = 0; i < 4; i++, now += HZ) {
+		KUNIT_EXPECT_EQ(test,
+				mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+						   now, 4, false, false, false),
+				0);
+		KUNIT_EXPECT_EQ(test,
+				mt7932_ps_activity(&tx, &rx, &last_exchange, 1,
+						   now, 1, true, true, false),
+				0);
+	}
+	KUNIT_EXPECT_EQ(test, last_exchange, 0UL);
+
+	/*
+	 * Isolated background keepalives (Tailscale UDP 41641 and HTTPS TCP
+	 * 443 with trailing TCP ACK) every 1.5 s or 2.5 s must stay in PS
+	 * without waking CAM.
+	 */
+	now += 2 * HZ;
+	for (i = 0; i < 6; i++) {
+		unsigned long t = now + i * msecs_to_jiffies(1500);
+
+		/* Client TX -> beacon-delayed RX -> trailing TX ACK (1 ms later). */
+		KUNIT_EXPECT_EQ(test,
+				mt7932_ps_activity(&tx, &rx, &last_exchange, 1,
+						   t, 1, true, true, false),
+				0);
+		KUNIT_EXPECT_EQ(test,
+				mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+						   t + msecs_to_jiffies(90), 1,
+						   true, false, false),
+				0);
+		KUNIT_EXPECT_EQ(test,
+				mt7932_ps_activity(&tx, &rx, &last_exchange, 1,
+						   t + msecs_to_jiffies(91), 1,
+						   true, true, false),
+				0);
+		/* Extra trailing RX within MT7932_PS_EXCHANGE_MIN_GAP is debounced. */
+		KUNIT_EXPECT_EQ(test,
+				mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+						   t + msecs_to_jiffies(95), 1,
+						   true, false, false),
+				0);
+	}
+
+	/*
+	 * Server-initiated keepalive (RX -> TX ACK -> delayed RX ACK at 250 ms)
+	 * must not falsely confirm a second exchange by re-using the consumed TX.
+	 */
+	rx = (struct mt7932_ps_window) {};
+	tx = (struct mt7932_ps_window) {};
+	last_exchange = 0;
+	now = 40 * HZ;
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1, now, 1,
+					   true, false, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&tx, &rx, &last_exchange, 1, now + 1,
+					   1, true, true, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+					   now + msecs_to_jiffies(250), 1, true,
+					   false, false),
 			0);
 
 	/*
-	 * Bidirectional unicast pairs across the 500 ms exchange window so
-	 * even a beacon-delayed reply pairs with its request.
+	 * 1 Hz ping: ping #1 primes without waking CAM, ping #2 (including
+	 * worst-case beacon phase jitter) confirms a second distinct exchange
+	 * and enters CAM, and pings #3..N renew seamlessly while suppressed.
 	 */
-	now += 2 * HZ;
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&tx, &rx, 1, now, 1, true, true), 0);
-	KUNIT_EXPECT_EQ(test,
-			mt7932_ps_activity(&rx, &tx, 1, now + MT7932_PS_EXCHANGE_WINDOW,
-					   1, true, false),
-			MT7932_PS_EXCHANGE);
-	now += 2 * HZ;
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&rx, &tx, 1, now, 1, true, false), 0);
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&tx, &rx, 1, now + 1, 1, true, true),
-			MT7932_PS_EXCHANGE);
-
-	/* Outbound TX pairs within MT7932_PS_WINDOW; inbound RX pairs do not. */
-	now += 2 * HZ;
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&tx, &rx, 1, now, 1, true, true), 0);
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&tx, &rx, 1, now + MT7932_PS_WINDOW,
-						 1, true, true),
-			MT7932_PS_EXCHANGE);
-	now += 2 * HZ;
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&rx, &tx, 1, now, 1, true, false), 0);
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&rx, &tx, 1, now + 1, 1, true, false), 0);
-
-	/* Jiffies wraparound across 0 preserves exchange pairing. */
 	rx = (struct mt7932_ps_window) {};
 	tx = (struct mt7932_ps_window) {};
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&tx, &rx, 1, ULONG_MAX, 1, true, true), 0);
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&rx, &tx, 1, 0, 1, true, false),
-			MT7932_PS_EXCHANGE);
-
-	/* Generation bump resets the window; busy threshold returns burst. */
+	last_exchange = 0;
 	now = 50 * HZ;
 	KUNIT_EXPECT_EQ(test,
-			mt7932_ps_activity(&rx, &tx, 1, now, MT7932_PS_BUSY_FRAMES - 1,
-					   false, false),
+			mt7932_ps_activity(&tx, &rx, &last_exchange, 1, now, 1,
+					   true, true, false),
 			0);
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&rx, &tx, 2, now, 1, false, false), 0);
 	KUNIT_EXPECT_EQ(test,
-			mt7932_ps_activity(&rx, &tx, 2, now, MT7932_PS_BUSY_FRAMES - 2,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+					   now + msecs_to_jiffies(10), 1, true,
 					   false, false),
 			0);
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&rx, &tx, 2, now, 1, false, false),
+	KUNIT_EXPECT_NE(test, last_exchange, 0UL);
+	/* Ping #2 at +1000 ms with 200 ms beacon delay -> delta 1190 ms <= 1300 ms. */
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&tx, &rx, &last_exchange, 1,
+					   now + HZ, 1, true, true, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+					   now + HZ + msecs_to_jiffies(200), 1,
+					   true, false, false),
+			MT7932_PS_EXCHANGE);
+	/* Ping #3 while already suppressed renews immediately. */
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&tx, &rx, &last_exchange, 1,
+					   now + 2 * HZ, 1, true, true, true),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+					   now + 2 * HZ + 1, 1, true, false,
+					   true),
+			MT7932_PS_EXCHANGE);
+
+	/*
+	 * Interactive SSH typing: two distinct exchanges separated by 200 ms
+	 * escalate immediately on the second exchange.
+	 */
+	rx = (struct mt7932_ps_window) {};
+	tx = (struct mt7932_ps_window) {};
+	last_exchange = 0;
+	now = 60 * HZ;
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&tx, &rx, &last_exchange, 1, now, 1,
+					   true, true, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+					   now + msecs_to_jiffies(90), 1, true,
+					   false, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&tx, &rx, &last_exchange, 1,
+					   now + msecs_to_jiffies(200), 1, true,
+					   true, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+					   now + msecs_to_jiffies(290), 1, true,
+					   false, false),
+			MT7932_PS_EXCHANGE);
+
+	/*
+	 * Outbound unicast burst (>= MT7932_PS_TX_BURST_FRAMES within 250 ms)
+	 * escalates without waiting for a second RTT; fewer TX frames or
+	 * inbound-only RX bursts do not.
+	 */
+	rx = (struct mt7932_ps_window) {};
+	tx = (struct mt7932_ps_window) {};
+	last_exchange = 0;
+	now = 70 * HZ;
+	for (i = 0; i < MT7932_PS_TX_BURST_FRAMES - 1; i++)
+		KUNIT_EXPECT_EQ(test,
+				mt7932_ps_activity(&tx, &rx, &last_exchange, 1,
+						   now + i, 1, true, true,
+						   false),
+				0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&tx, &rx, &last_exchange, 1,
+					   now + MT7932_PS_WINDOW, 1, true,
+					   true, false),
+			MT7932_PS_EXCHANGE);
+	for (i = 0; i < MT7932_PS_TX_BURST_FRAMES; i++)
+		KUNIT_EXPECT_EQ(test,
+				mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+						   now + 2 * HZ + i, 1, true,
+						   false, false),
+				0);
+
+	/* Jiffies wraparound across 0 preserves priming and confirmation. */
+	rx = (struct mt7932_ps_window) {};
+	tx = (struct mt7932_ps_window) {};
+	last_exchange = 0;
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&tx, &rx, &last_exchange, 1,
+					   ULONG_MAX, 1, true, true, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1, 0, 1,
+					   true, false, false),
+			0);
+	KUNIT_EXPECT_EQ(test, last_exchange, 1UL);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&tx, &rx, &last_exchange, 1, HZ, 1,
+					   true, true, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1, HZ + 2,
+					   1, true, false, false),
+			MT7932_PS_EXCHANGE);
+
+	/* Cross-CPU slightly older stamp never clobbers a newer last_exchange. */
+	last_exchange = 80 * HZ;
+	tx.last_unicast = 80 * HZ - 2;
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1,
+					   80 * HZ - 1, 1, true, false, false),
+			0);
+	KUNIT_EXPECT_EQ(test, last_exchange, 80 * HZ);
+
+	/* Generation bump resets the unicast window; busy threshold returns burst. */
+	rx = (struct mt7932_ps_window) {};
+	tx = (struct mt7932_ps_window) {};
+	last_exchange = 0;
+	now = 90 * HZ;
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 1, now,
+					   MT7932_PS_BUSY_FRAMES - 1, true,
+					   false, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 2, now, 1,
+					   true, false, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 2, now,
+					   MT7932_PS_BUSY_FRAMES - 2, true,
+					   false, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 2, now, 1,
+					   true, false, false),
 			MT7932_PS_BURST);
-	KUNIT_EXPECT_EQ(test, mt7932_ps_activity(&rx, &tx, 2, now, 1, false, false), 0);
+	KUNIT_EXPECT_EQ(test,
+			mt7932_ps_activity(&rx, &tx, &last_exchange, 2, now, 1,
+					   true, false, false),
+			0);
 }
 
 static void mt_power_ps_delay_test(struct kunit *test)
@@ -324,6 +499,7 @@ static void mt_power_dynamic_hold_worker_test(struct kunit *test)
 	struct mt_power_test_context *ctx = test->priv;
 	struct mt7932 *m = ctx->m;
 	unsigned long flags;
+	unsigned int i;
 
 	m->power_mode = 2;
 	KUNIT_ASSERT_EQ(test, mt_power_test_prejoin(m), 0);
@@ -344,17 +520,41 @@ static void mt_power_dynamic_hold_worker_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->commands, 2U);
 	KUNIT_EXPECT_EQ(test, ctx->mode, 2);
 
-	/* Lone unicast TX + multicast RX must not wake from FAST_PSP. */
-	spin_lock_irqsave(&m->data_lock, flags);
-	mt_power_note_tx(m, true);
-	spin_unlock_irqrestore(&m->data_lock, flags);
+	/* Multicast bursts must never wake from FAST_PSP. */
 	spin_lock_irqsave(&m->response_lock, flags);
-	mt_power_note_rx(m, false);
+	for (i = 0; i < MT7932_PS_BUSY_FRAMES + 4; i++)
+		mt_power_note_rx(m, false);
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	KUNIT_EXPECT_EQ(test, atomic_read(&m->ps_pending), 0);
 	KUNIT_EXPECT_FALSE(test, m->ps_suppressed);
 
-	/* Matching unicast RX pairs into an exchange -> hold switches to CAM (mode 0). */
+	/*
+	 * Single keepalive exchange (TX -> RX -> trailing TX ACK) primes
+	 * ps_last_exchange but must stay in FAST_PSP without waking CAM.
+	 */
+	spin_lock_irqsave(&m->data_lock, flags);
+	mt_power_note_tx(m, true);
+	spin_unlock_irqrestore(&m->data_lock, flags);
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_power_note_rx(m, true);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	spin_lock_irqsave(&m->data_lock, flags);
+	mt_power_note_tx(m, true);
+	spin_unlock_irqrestore(&m->data_lock, flags);
+	KUNIT_EXPECT_EQ(test, atomic_read(&m->ps_pending), 0);
+	KUNIT_EXPECT_FALSE(test, m->ps_suppressed);
+	KUNIT_EXPECT_NE(test, READ_ONCE(m->ps_last_exchange), 0UL);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 2U);
+
+	/*
+	 * A second distinct exchange after MT7932_PS_EXCHANGE_MIN_GAP (such
+	 * as a 1 Hz ping or interactive SSH keystroke) switches to CAM (mode 0).
+	 */
+	WRITE_ONCE(m->ps_last_exchange,
+		   (jiffies - MT7932_PS_EXCHANGE_MIN_GAP) ?: 1);
+	spin_lock_irqsave(&m->data_lock, flags);
+	mt_power_note_tx(m, true);
+	spin_unlock_irqrestore(&m->data_lock, flags);
 	spin_lock_irqsave(&m->response_lock, flags);
 	mt_power_note_rx(m, true);
 	spin_unlock_irqrestore(&m->response_lock, flags);
@@ -379,36 +579,46 @@ static void mt_power_dynamic_hold_worker_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->commands, 4U);
 	KUNIT_EXPECT_EQ(test, ctx->mode, 2);
 
-	/* Successful retry restores mode 2 and releases the hold. */
+	/* Successful retry restores mode 2 and clears ps_last_exchange. */
 	cancel_delayed_work_sync(&m->power_hold_work);
 	ctx->error = 0;
 	mt_power_hold_work(&m->power_hold_work.work);
 	KUNIT_EXPECT_FALSE(test, m->ps_suppressed);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(m->ps_last_exchange), 0UL);
 	KUNIT_EXPECT_EQ(test, ctx->commands, 5U);
 	KUNIT_EXPECT_EQ(test, ctx->mode, 2);
 
-	/* Suspend cancels an active hold and restores mode 2 before sleep. */
+	/* A lone keepalive right after restoring PS stays in FAST_PSP. */
 	spin_lock_irqsave(&m->data_lock, flags);
+	m->ps_tx.frames = 0;
 	mt_power_note_tx(m, true);
 	spin_unlock_irqrestore(&m->data_lock, flags);
 	spin_lock_irqsave(&m->response_lock, flags);
 	mt_power_note_rx(m, true);
 	spin_unlock_irqrestore(&m->response_lock, flags);
+	KUNIT_EXPECT_EQ(test, atomic_read(&m->ps_pending), 0);
+	KUNIT_EXPECT_FALSE(test, m->ps_suppressed);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 5U);
+
+	/* Outbound unicast TX burst wakes CAM; suspend cancels hold and restores mode 2. */
+	spin_lock_irqsave(&m->data_lock, flags);
+	for (i = 0; i < MT7932_PS_TX_BURST_FRAMES; i++)
+		mt_power_note_tx(m, true);
+	spin_unlock_irqrestore(&m->data_lock, flags);
 	flush_delayed_work(&m->power_hold_work);
 	KUNIT_EXPECT_TRUE(test, m->ps_suppressed);
 	KUNIT_EXPECT_EQ(test, ctx->mode, 0);
 	WRITE_ONCE(m->idle.requested, true);
 	mt_power_suspend_hold(m);
 	KUNIT_EXPECT_FALSE(test, m->ps_suppressed);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(m->ps_last_exchange), 0UL);
 	KUNIT_EXPECT_EQ(test, ctx->mode, 2);
 
 	/* While s2idle is requested, incoming traffic must not re-arm a hold. */
 	spin_lock_irqsave(&m->data_lock, flags);
-	mt_power_note_tx(m, true);
+	for (i = 0; i < MT7932_PS_TX_BURST_FRAMES; i++)
+		mt_power_note_tx(m, true);
 	spin_unlock_irqrestore(&m->data_lock, flags);
-	spin_lock_irqsave(&m->response_lock, flags);
-	mt_power_note_rx(m, true);
-	spin_unlock_irqrestore(&m->response_lock, flags);
 	KUNIT_EXPECT_EQ(test, atomic_read(&m->ps_pending), 0);
 }
 

@@ -42,6 +42,7 @@ static void mt_power_invalidate(struct mt7932 *m)
 	m->ps_tx.frames = 0;
 	WRITE_ONCE(m->ps_tx.last_unicast, 0);
 	spin_unlock_irqrestore(&m->data_lock, flags);
+	WRITE_ONCE(m->ps_last_exchange, 0);
 	atomic_set(&m->ps_pending, 0);
 }
 
@@ -101,6 +102,7 @@ static int mt_power_apply(struct mt7932 *m, u8 mode)
 
 static void mt_power_end_hold(struct mt7932 *m)
 {
+	WRITE_ONCE(m->ps_last_exchange, 0);
 	WRITE_ONCE(m->ps_suppressed, false);
 	/*
 	 * Pair with atomic_fetch_or() in mt_power_note(). Either it sees the
@@ -118,15 +120,17 @@ static void mt_power_note(struct mt7932 *m, struct mt7932_ps_window *window,
 {
 	struct mt7932_ps_window *other =
 		window == &m->ps_tx ? &m->ps_rx : &m->ps_tx;
-	bool tx_pair = window == &m->ps_tx;
+	bool tx_dir = window == &m->ps_tx;
 	int activity;
 
 	if (!READ_ONCE(m->power_mode) || !READ_ONCE(m->power_tim) ||
 	    READ_ONCE(m->stopping) || READ_ONCE(m->idle.requested) ||
 	    READ_ONCE(m->hif_suspended))
 		return;
-	activity = mt7932_ps_activity(window, other, READ_ONCE(m->ps_gen),
-				      jiffies, frames, unicast, tx_pair);
+	activity = mt7932_ps_activity(window, other, &m->ps_last_exchange,
+				      READ_ONCE(m->ps_gen), jiffies, frames,
+				      unicast, tx_dir,
+				      READ_ONCE(m->ps_suppressed));
 	if (!activity || (atomic_read(&m->ps_pending) & activity))
 		return;
 	/* Publish before checking the hold, paired with mt_power_end_hold(). */

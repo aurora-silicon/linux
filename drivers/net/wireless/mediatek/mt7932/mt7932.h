@@ -66,21 +66,32 @@ struct mt7932_ring {
  *
  * Firmware power save (CID05 modes 1 and 2) dozes between beacons, adding
  * roughly one beacon interval (~95 ms at 100 TU) to sparse interactive
- * traffic such as gateway pings or SSH keystrokes. Hold it off temporarily
- * (mode 0, CAM) during:
- *  - interactive exchanges: unicast traffic in both directions within
- *    MT7932_PS_EXCHANGE_WINDOW (500 ms, wide enough to pair a beacon-delayed
- *    reply with its request), or >= 2 outbound unicast TX frames within
- *    MT7932_PS_WINDOW (250 ms, e.g. parallel DNS or TCP setup, without waking
- *    on lone 1 Hz one-way keepalives), held for MT7932_PS_EXCHANGE_TIME
- *    (1200 ms, spanning standard 1 Hz probes and typing cadences);
- *  - volume bursts: MT7932_PS_BUSY_FRAMES (48) in one direction within
- *    MT7932_PS_WINDOW (192 frames/s), held for MT7932_PS_IDLE_TIME (2 s) and
- *    renewed while total traffic stays at or above MT7932_PS_IDLE_FRAMES
- *    (128 frames/s).
+ * traffic such as gateway pings or SSH keystrokes, while background daemons
+ * (Tailscale, HTTPS/TLS keepalives, LAN SSDP/mDNS multicast) also emit
+ * isolated exchanges every few seconds. Hold PS off temporarily (mode 0,
+ * CAM) without thrashing on background keepalives or multicast noise:
+ *  - multicast/broadcast frames are ignored completely so LAN SSDP/mDNS
+ *    bursts never update exchange timestamps or burst counters;
+ *  - interactive exchanges: a first unicast TX/RX pair within
+ *    MT7932_PS_EXCHANGE_WINDOW (500 ms) primes the detector while staying
+ *    in PS, and trailing frames from that same transaction (e.g. a TCP
+ *    keepalive ACK within MT7932_PS_EXCHANGE_MIN_GAP = 150 ms, or a frame
+ *    re-using an already-paired peer timestamp) are debounced. A second
+ *    distinct unicast exchange within MT7932_PS_EXCHANGE_CONFIRM (1300 ms,
+ *    spanning 1 Hz pings with beacon jitter and interactive SSH typing),
+ *    or an outbound burst of MT7932_PS_TX_BURST_FRAMES (4) unicast TX
+ *    frames within MT7932_PS_WINDOW (250 ms), enters a 1200 ms CAM hold;
+ *    while already in CAM, any unicast exchange renews the hold;
+ *  - volume bursts: MT7932_PS_BUSY_FRAMES (48) unicast frames in one
+ *    direction within MT7932_PS_WINDOW (192 frames/s), held for
+ *    MT7932_PS_IDLE_TIME (2 s) and renewed while total traffic stays at
+ *    or above MT7932_PS_IDLE_FRAMES (128 frames/s).
  */
 #define MT7932_PS_WINDOW		(HZ / 4)
 #define MT7932_PS_EXCHANGE_WINDOW	(HZ / 2)
+#define MT7932_PS_EXCHANGE_MIN_GAP	msecs_to_jiffies(150)
+#define MT7932_PS_EXCHANGE_CONFIRM	msecs_to_jiffies(1300)
+#define MT7932_PS_TX_BURST_FRAMES	4
 #define MT7932_PS_BUSY_FRAMES		48
 #define MT7932_PS_IDLE_FRAMES		128
 #define MT7932_PS_IDLE_TIME		(2 * HZ)
@@ -102,27 +113,28 @@ struct mt7932_ps_hold {
 
 static inline int mt7932_ps_activity(struct mt7932_ps_window *window,
 				     const struct mt7932_ps_window *other,
+				     unsigned long *last_exchange,
 				     unsigned int gen, unsigned long now,
 				     unsigned int frames, bool unicast,
-				     bool tx_pair)
+				     bool tx_dir, bool suppressed)
 {
 	unsigned long stamp = now ?: 1;
-	bool exchange = false;
+	unsigned long last;
+	bool bidir, exchange = false;
 
-	if (unicast) {
-		unsigned long prev = window->last_unicast;
-		unsigned long last;
+	if (!unicast)
+		return 0;
 
-		/*
-		 * Each direction owns its timestamp. A simultaneous unrelated
-		 * packet can be missed; this hint never nests the data and
-		 * response locks.
-		 */
-		WRITE_ONCE(window->last_unicast, stamp);
-		last = READ_ONCE(other->last_unicast);
-		exchange = (last && stamp - last <= MT7932_PS_EXCHANGE_WINDOW) ||
-			   (tx_pair && prev && stamp - prev <= MT7932_PS_WINDOW);
-	}
+	/*
+	 * Each direction owns its timestamp. A simultaneous unrelated
+	 * packet can be missed; this hint never nests the data and
+	 * response locks.
+	 */
+	WRITE_ONCE(window->last_unicast, stamp);
+	last = READ_ONCE(other->last_unicast);
+	bidir = last && !time_before(stamp, last) &&
+		stamp - last <= MT7932_PS_EXCHANGE_WINDOW;
+
 	if (window->gen != gen ||
 	    time_after(now, window->start + MT7932_PS_WINDOW)) {
 		window->start = now;
@@ -130,10 +142,33 @@ static inline int mt7932_ps_activity(struct mt7932_ps_window *window,
 		window->gen = gen;
 	}
 	window->frames += frames;
-	if (window->frames < MT7932_PS_BUSY_FRAMES)
-		return exchange ? MT7932_PS_EXCHANGE : 0;
-	window->frames = 0;
-	return MT7932_PS_BURST;
+	if (window->frames >= MT7932_PS_BUSY_FRAMES) {
+		window->frames = 0;
+		WRITE_ONCE(*last_exchange, stamp);
+		return MT7932_PS_BURST;
+	}
+	if (tx_dir && window->frames >= MT7932_PS_TX_BURST_FRAMES) {
+		WRITE_ONCE(*last_exchange, stamp);
+		return MT7932_PS_EXCHANGE;
+	}
+	if (bidir) {
+		unsigned long prev = READ_ONCE(*last_exchange);
+
+		if (suppressed) {
+			WRITE_ONCE(*last_exchange, stamp);
+			exchange = true;
+		} else if (!prev ||
+			   time_after(stamp, prev + MT7932_PS_EXCHANGE_CONFIRM)) {
+			/* Isolated exchange: prime without waking from PS. */
+			WRITE_ONCE(*last_exchange, stamp);
+		} else if (time_after(last, prev) &&
+			   !time_before(stamp, prev + MT7932_PS_EXCHANGE_MIN_GAP)) {
+			/* Second distinct exchange within confirm window: hold CAM. */
+			WRITE_ONCE(*last_exchange, stamp);
+			exchange = true;
+		}
+	}
+	return exchange ? MT7932_PS_EXCHANGE : 0;
 }
 
 /*
@@ -303,6 +338,7 @@ struct mt7932 {
 	 * stale window counters and active holds drop cleanly.
 	 */
 	unsigned int ps_gen, ps_hold_gen;
+	unsigned long ps_last_exchange;
 	struct mt7932_ps_window ps_rx, ps_tx;
 	struct mt7932_ps_hold ps_hold;
 	/* WoWLAN detectors cfg80211 asked for at this sleep; 0 leaves the network. */
