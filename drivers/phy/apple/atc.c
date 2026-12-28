@@ -10313,6 +10313,9 @@ static bool atcphy_t8152_resume_fw(struct apple_atcphy *atcphy)
 static int atcphy_resume(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+	enum atcphy_mode mode;
+	bool restore_dp;
+	int ret;
 
 	guard(mutex)(&atcphy->lock);
 	if (atcphy->cio_sleep.prepared)
@@ -10340,13 +10343,29 @@ static int atcphy_resume(struct device *dev)
 	 */
 	if (atcphy->idle_rpm && pm_runtime_status_suspended(dev))
 		return 0;
-	{
-		int ret = atcphy_restore_after_pd_off(atcphy);
-		atcphy_apply_axi2af_tunables(atcphy);
 
-		atcphy_rpm_sync_locked(atcphy);
-		return ret;
-	}
+	/*
+	 * USB shutdown or suspend can leave the PHY off while the mux
+	 * still requests DisplayPort. The display resumes before the
+	 * port controller's freezable work can restore AUX. Bring it up
+	 * here, before the first link request. Fixed SuperSpeed ports
+	 * use the same lane mode but start with their USB controller.
+	 */
+	mode = atcphy->typec_mode;
+	if (atcphy->usb2_device)
+		mode = atcphy_usb2_device_mode(mode);
+	restore_dp = pm_suspend_target_state == PM_SUSPEND_MEM && !pm_dark_wake() &&
+		     !atcphy->fixed_ss && atcphy_modes[mode].enable_dp_aux &&
+		     !atcphy_rpm_busy(atcphy) && !atcphy->dwc3_running &&
+		     !atcphy->mode_dirty && !atcphy->usb_off_pending;
+
+	ret = atcphy_restore_after_pd_off(atcphy);
+	atcphy_apply_axi2af_tunables(atcphy);
+	if (!ret && restore_dp)
+		ret = atcphy_configure(atcphy, mode);
+
+	atcphy_rpm_sync_locked(atcphy);
+	return ret;
 }
 
 /* Consumer device links shut DWC3 down before this supplier is visited. */

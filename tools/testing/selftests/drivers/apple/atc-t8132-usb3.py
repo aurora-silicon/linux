@@ -111,7 +111,12 @@ struct atcphy_hw { int gen; bool usb2_only, has_usb2phy_reg, park_pipe_unlocked,
     u32 cfg_offset, sync_reset; };
 enum suspend_state { PM_SUSPEND_TO_IDLE = 1, PM_SUSPEND_MEM = 3 };
 static enum suspend_state pm_suspend_target_state;
-static bool rpm_suspended;
+static bool rpm_suspended, dark_wake;
+static bool pm_dark_wake(void) { return dark_wake; }
+static const struct { bool enable_dp_aux; } atcphy_modes[] = {
+    [APPLE_ATCPHY_MODE_USB3_DP] = { true },
+    [APPLE_ATCPHY_MODE_DP] = { true },
+};
 static unsigned tunnel_stops, dp_stops;
 struct device;
 struct atcphy_mode_configuration { u32 crossbar, crossbar_dp_single_pma; bool crossbar_dp_both_pma;
@@ -128,6 +133,7 @@ struct apple_atcphy {
     bool pd_hold_sleep, pd_hold_released;
     unsigned tunnel_users;
     struct { bool prepared, changed, restored; } cio_sleep;
+    bool aux;
     int mode, typec_mode, pipe_state, lock;
     struct { void *regs, *resource; struct apple_tunable *tunable; } t8132_banks[6];
     struct { struct apple_tunable *lane_usb3[2], *usb2phy_reg_dflt, *usb3_dp; } tunables;
@@ -245,13 +251,23 @@ static u32 core_read32(struct apple_atcphy *a, u32 off) { return readl(a->regs.c
     } poll_ret; })
 static int atcphy_disable_dp_aux(struct apple_atcphy *a) { (void)a; assert(0); return -1; }
 static int atcphy_j700_usb_restore(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
-/* No DP tunnel clock, DP alt mode or CIO runs on this port: the stops are no-ops. */
+/* Model AUX availability, leaving the electrical setup to hardware tests. */
 static int atc_t8122_tunnel_stop(struct apple_atcphy *a) { (void)a; tunnel_stops++; return 0; }
-static void atcphy_dp_stop_t8122(struct apple_atcphy *a) { (void)a; dp_stops++; }
-static int atcphy_dp_aux_on_t8122(struct apple_atcphy *a) { (void)a; assert(0); return 0; }
+static void atcphy_dp_stop_t8122(struct apple_atcphy *a) { a->aux = false; dp_stops++; }
+static int atcphy_dp_aux_on_t8122(struct apple_atcphy *a)
+{
+    assert(a->t8132_dp_alt && atcphy_modes[a->mode].enable_dp_aux);
+    a->aux = true;
+    return 0;
+}
 static void atcphy_t8132_cio_start(struct apple_atcphy *a) { (void)a; assert(0); }
 static const struct atcphy_mode_configuration *
-atcphy_get_mode_config(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
+atcphy_get_mode_config(struct apple_atcphy *a, enum atcphy_mode m)
+{
+    static const struct atcphy_mode_configuration config = {};
+    assert(a->t8132_dp_alt && m == APPLE_ATCPHY_MODE_DP);
+    return &config;
+}
 static inline bool pm_runtime_status_suspended(struct device *d) { (void)d; return rpm_suspended; }
 static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; return 0; }
 static inline bool atcphy_t8152_resume_fw(struct apple_atcphy *a) { (void)a; return false; }
@@ -274,7 +290,7 @@ static void apple_tunable_apply(void *regs, struct apple_tunable *t)
              "atcphy_t8132_full_stop",
              "atcphy_configure_t8132", "atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_t8132_bist_pulse",
              "atcphy_t8132_bist_ack", "atcphy_configure_pipehandler_usb3_host_t8132",
-             "atcphy_cio_can_hold", "atcphy_suspend", "atcphy_resume",
+             "atcphy_cio_can_hold", "atcphy_suspend", "atcphy_rpm_busy", "atcphy_resume",
              "atcphy_pd_hold_release", "atcphy_pd_hold_reclaim"]
     tests = r'''
 static struct atcphy_hw hw = { .gen=ATCPHY_GENERATION_T8132, .usb2_only=true,
@@ -1042,6 +1058,63 @@ int main(void)
         assert(!atcphy_configure_t8132(&a,APPLE_ATCPHY_MODE_USB3_DP));
         assert(!!(core[ATCPHY_MISC/4]&4)==!flipped);
     }
+    /* DCP resumes before the port worker can reapply the mux. */
+    struct device dev = { &a };
+    pm_suspend_target_state = PM_SUSPEND_MEM;
+    for (unsigned two = 0; two < 2; two++) {
+        int mode = two ? APPLE_ATCPHY_MODE_USB3_DP : APPLE_ATCPHY_MODE_DP;
+
+        mode4_init(&a, false);
+        expected_tunes = two ? 8 : 7;
+        a.t8132_dp_alt = true;
+        a.typec_mode = mode;
+        assert(!atcphy_configure(&a, mode) && a.aux);
+        stop_response = true;
+        assert(!atcphy_suspend(&dev) && !a.aux && a.mode == APPLE_ATCPHY_MODE_OFF);
+        stop_response = false;
+        tune_count = 0;
+        assert(!atcphy_resume(&dev));
+        assert(a.aux && a.mode == mode && !a.mode_dirty);
+
+        /* No display on a dark wake. A detach cancels the saved request. */
+        stop_response = true;
+        assert(!atcphy_suspend(&dev));
+        dark_wake = true;
+        assert(!atcphy_resume(&dev) && !a.aux);
+        dark_wake = false;
+        assert(!atcphy_suspend(&dev));
+        a.typec_mode = APPLE_ATCPHY_MODE_OFF;
+        assert(!atcphy_resume(&dev) && !a.aux);
+    }
+    /* A failed PHY restart must reach the PM core. */
+    mode4_init(&a, false);
+    a.t8132_dp_alt = true;
+    a.typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+    assert(!atcphy_suspend(&dev));
+    stall_rcal = true;
+    assert(atcphy_resume(&dev) == -ETIMEDOUT && !a.aux && a.t8132_failed);
+
+    /* Never switch lanes under a live host or during a pending PIPE change. */
+    mode4_init(&a, false);
+    a.t8132_dp_alt = true;
+    a.typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+    a.host_active = true;
+    assert(!atcphy_resume(&dev) && !writes);
+    a.host_active = false;
+    a.pipe_pending = true;
+    assert(!atcphy_resume(&dev) && !writes);
+    a.pipe_pending = false;
+    a.dwc3_running = true;
+    assert(!atcphy_resume(&dev) && !writes);
+    a.dwc3_running = false;
+    a.usb_off_pending = true;
+    assert(!atcphy_resume(&dev) && !writes);
+    a.usb_off_pending = false;
+    a.usb2_device = true;
+    assert(!atcphy_resume(&dev) && !writes);
+    a.usb2_device = false;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+    assert(!atcphy_resume(&dev) && !writes);
     /* Missing optional metadata never admits mode4, while mode1 stays usable. */
     init(&a);unsigned before=writes;
     assert(atcphy_configure_t8132(&a,APPLE_ATCPHY_MODE_USB3_DP)==-ENODEV && writes==before);
@@ -1066,7 +1139,7 @@ int main(void)
         assert(a.t8132_common_owned && a.t8132_failed);
         struct device d={&a};assert(atcphy_suspend(&d)==-EBUSY);
     }
-    puts("ok 10 - native mode4 ordered wake/full-off, flipped readmission and latched failures");
+    puts("ok 10 - DP AUX before display resume, mode4 wake/full-off, flipped readmission and latched failures");
     return 0;
 }
 '''
@@ -1074,7 +1147,7 @@ int main(void)
         for name in ["atcphy_generation", "atcphy_mode", "atcphy_pipehandler_state", "atcphy_t8132_bank"]:
             mode4_program += enum(source,name)
         mode4_names = [name for name in names if name not in
-                       {"atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_usb2_sig_host", "atcphy_resume", "atcphy_t8132_bist_pulse",
+                       {"atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_usb2_sig_host", "atcphy_t8132_bist_pulse",
                         "atcphy_t8132_bist_ack", "atcphy_configure_pipehandler_usb3_host_t8132"}]
         mode4_program += declarations + "\n".join(function(source,name) for name in mode4_names)
         mode4_program += function(source,"atcphy_usb3_exit") + mode4_tests
