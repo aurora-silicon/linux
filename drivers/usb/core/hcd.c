@@ -730,6 +730,13 @@ void usb_hcd_poll_rh_status(struct usb_hcd *hcd)
 	if (!hcd->uses_new_polling && !hcd->status_urb)
 		return;
 
+	/*
+	 * This look decides anew whether a change is waiting for the status
+	 * URB. Forget the last one before it, not after it: another CPU may
+	 * poll for a new change and set the flag again in between.
+	 */
+	clear_bit(HCD_FLAG_POLL_PENDING, &hcd->flags);
+	smp_mb__after_atomic();	/* clear it before the look, see above */
 	length = hcd->driver->hub_status_data(hcd, buffer);
 	if (length > 0) {
 

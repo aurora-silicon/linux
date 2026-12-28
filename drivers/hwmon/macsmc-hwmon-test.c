@@ -1025,6 +1025,16 @@ static void fan_test_key(struct macsmc_hwmon_sensor *sensor, const char *key, u3
 	sensor->info.flags = APPLE_SMC_READABLE | APPLE_SMC_WRITABLE;
 }
 
+/*
+ * The SMC model only answers in the test's own thread, so the watch must not run by itself,
+ * however long the test is stalled. Stay armed instead, as before the timer expired; the
+ * tests call macsmc_hwmon_fans_watch() directly.
+ */
+static void fan_test_watch_expired(struct work_struct *work)
+{
+	schedule_delayed_work(to_delayed_work(work), msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
+}
+
 static int macsmc_fan_test_init(struct kunit *test)
 {
 	static const char *const keys[2][5] = {
@@ -1059,7 +1069,7 @@ static int macsmc_fan_test_init(struct kunit *test)
 	t->hwmon.fan.unlock_readable = true;
 	mutex_init(&t->hwmon.fan.lock);
 	mutex_init(&t->hwmon.die_lock);
-	INIT_DELAYED_WORK(&t->hwmon.fan.watch, macsmc_hwmon_fans_watch);
+	INIT_DELAYED_WORK(&t->hwmon.fan.watch, fan_test_watch_expired);
 	fan_test_key(&t->temps[0], "TCMb", flt);
 	fan_test_key(&t->temps[1], "TVD0", flt);
 	t->hwmon.temp.sensors = t->temps;
@@ -1080,7 +1090,6 @@ static void macsmc_fan_test_exit(struct kunit *test)
 	if (!t)
 		return;
 
-	/* The SMC model only answers inside the test, so the watch never runs by itself. */
 	cancel_delayed_work_sync(&t->hwmon.fan.watch);
 	fan_lease_s = 120;
 	fan_guard_c = 0;
@@ -3148,7 +3157,7 @@ static void fan_test_run_retry(struct macsmc_fan_test *t)
 	struct delayed_work *watch = &t->hwmon.fan.watch;
 
 	KUNIT_ASSERT_TRUE(t->test, cancel_delayed_work_sync(watch));
-	watch->work.func(&watch->work);
+	macsmc_hwmon_fans_watch(&watch->work);
 }
 
 static void macsmc_fan_test_suspend_watch(struct kunit *test)
@@ -3450,6 +3459,64 @@ static void macsmc_fan_test_firmware_reclaim_reacquire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->refused, 0);
 }
 
+/* A fan that firmware reclaims while the guard holds it goes back to its maximum. */
+static void macsmc_fan_test_firmware_reclaim_guard(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	int writes;
+
+	fan_test_guard(t);
+	t->temp[0] = FAN_TEST_T95;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	fan_test_held(test, t);
+
+	/* A fan that is still ours is left alone. */
+	writes = t->writes;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	KUNIT_EXPECT_EQ(test, t->writes, writes);
+
+	/* Both fans back to SYSTEM and locked, below the limit but not yet released. */
+	t->temp[0] = FAN_TEST_T89;
+	t->ftst = 0;
+	t->mode[0] = MACSMC_FAN_MODE_SYSTEM;
+	t->mode[1] = MACSMC_FAN_MODE_SYSTEM;
+	t->target[0] = 0;
+	t->target[1] = 0;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	KUNIT_EXPECT_EQ(test, t->ftst, 1);
+
+	/* One fan back to AUTO while the guard temperature cannot be read. */
+	t->temp_fails = true;
+	t->mode[1] = MACSMC_FAN_MODE_AUTO;
+	t->target[1] = FAN_TEST_F1350;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp_fails = false;
+
+	/* A refused unlock leaves the fan with firmware, and the next tick tries again. */
+	t->mode[1] = MACSMC_FAN_MODE_SYSTEM;
+	t->target[1] = 0;
+	t->fail_unlock = true;
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_EXPECT_FALSE(test, t->fans[1].manual);
+	KUNIT_EXPECT_FALSE(test, t->fans[1].guard_held);
+	t->fail_unlock = false;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+
+	/* Cool: both go back to firmware as before. */
+	t->temp[0] = FAN_TEST_T79;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
+}
+
 /*
  * Taking a release_pending fan into guard hold must clear release_pending so a
  * sibling fan's unlock failure does not think no fans are active and relock Ftst.
@@ -3601,6 +3668,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_suspend_dual_sibling),
 	KUNIT_CASE(macsmc_fan_test_firmware_reclaim_release),
 	KUNIT_CASE(macsmc_fan_test_firmware_reclaim_reacquire),
+	KUNIT_CASE(macsmc_fan_test_firmware_reclaim_guard),
 	KUNIT_CASE(macsmc_fan_test_guard_pending_no_relock),
 	KUNIT_CASE(macsmc_fan_test_guard_blocks_kernel_partial),
 	{}

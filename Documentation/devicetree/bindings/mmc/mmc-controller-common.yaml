@@ -257,6 +257,14 @@ properties:
       Controller is limited to send MMC commands during
       initialization.
 
+  no-sd-cache:
+    $ref: /schemas/types.yaml#/definitions/flag
+    description:
+      The controller cannot carry the CMD49 writes that enable and flush
+      an SD card's cache reliably; the cache is left off for every card.
+      Other CMD49 writes, such as Power Off Notification, are not covered
+      by this property.
+
   fixed-emmc-driver-type:
     description:
       For non-removable eMMC, enforce this driver type. The value is

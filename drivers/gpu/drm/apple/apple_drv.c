@@ -26,6 +26,7 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <linux/soc/apple/dp-tunnel.h>
+#include <linux/soc/apple/pmgr-misc.h>
 #include <linux/soc/apple/display.h>
 #include <linux/soc/apple/t8132.h>
 
@@ -60,6 +61,7 @@
 
 #include "apple_boot_display.h"
 #include "apple_resume.h"
+#include "dcp-edr.h"
 #include "dcp-hdr-metadata.h"
 #include "dcp-scale.h"
 #include "dcp.h"
@@ -179,7 +181,8 @@ static void apple_drm_pm_resume_work(struct work_struct *work);
  * else is taken under it. At PM_POST_SUSPEND the notifier queues each
  * device's restore (pm_resume_work) on apple_drm_pm_wq under it; the restore
  * itself, which takes the hotplug, modeset and DCP locks, runs from the work.
- * PM_POST_SUSPEND comes after user space is thawed, as before. The next
+ * PM_POST_SUSPEND comes after user space is thawed, so a dark wake given up
+ * queues it earlier and waits for it (apple_drm_dark_wake_end()). The next
  * PM_SUSPEND_PREPARE flushes the queue, outside the lock, so a restore never
  * overlaps the next suspend, and apple_drm_uninit() cancels its device's
  * after taking it off the list.
@@ -663,28 +666,27 @@ static void apple_connector_oob_hotplug(struct drm_connector *connector,
 			":0x%x in oob_hotplug event\n", (u32)status);
 }
 
-/* The fabric hold is optional at link time, see dcp.h. */
+/* Without the PMGR fabric control there is nothing to hold. */
 static int apple_drm_fabric_hold(void)
 {
-	typeof(&apple_pmgr_fabric_hold) hold = symbol_get(apple_pmgr_fabric_hold);
+	const struct apple_pmgr_fabric_ops *ops = apple_pmgr_fabric_get_ops();
 	int ret;
 
-	if (!hold)
+	if (!ops)
 		return 0;
-	ret = hold();
-	symbol_put(apple_pmgr_fabric_hold);
+	ret = ops->hold();
+	apple_pmgr_fabric_put_ops();
 	return ret;
 }
 
 static void apple_drm_fabric_release(void)
 {
-	typeof(&apple_pmgr_fabric_release) release =
-		symbol_get(apple_pmgr_fabric_release);
+	const struct apple_pmgr_fabric_ops *ops = apple_pmgr_fabric_get_ops();
 
-	if (!release)
+	if (!ops)
 		return;
-	release();
-	symbol_put(apple_pmgr_fabric_release);
+	ops->release();
+	apple_pmgr_fabric_put_ops();
 }
 
 static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -2168,6 +2170,74 @@ static ssize_t capture_indicator_show(struct device *kdev,
 }
 static DEVICE_ATTR_RO(capture_indicator);
 
+/*
+ * Last ratio requested on the panel in thousandths of reference white.
+ * A submitted frame is not a measurement of the panel. Serialize the
+ * notification with removal even when the pipe is temporarily unrouted.
+ */
+static DEFINE_MUTEX(apple_headroom_lock);
+
+static ssize_t fp16_headroom_milli_show(struct device *kdev,
+					struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp || dcp != apple_connector_panel_dcp(connector))
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(dcp->fp16_hm) ?: DCP_EDR_UNITY);
+}
+static DEVICE_ATTR_RO(fp16_headroom_milli);
+
+void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled)
+{
+	u32 hm = DCP_EDR_UNITY;
+
+	if (!iomfb_v27_linear_fp16(dcp, true))
+		return;
+
+	if (dcp->output_edr && dcp->main_display && dcp->edr_sent &&
+	    !dcp->edr_restart && !READ_ONCE(dcp->edr_bl_off) &&
+	    dcp->edr_hm > DCP_EDR_UNITY && dcp->edr_hm <= dcp->panel.edr_ceiling) {
+		/* Cursor-only updates leave the standing PQ surface alone. */
+		if (!scaled)
+			return;
+		hm = dcp->edr_hm;
+	}
+	if ((READ_ONCE(dcp->fp16_hm) ?: DCP_EDR_UNITY) == hm)
+		return;
+
+	WRITE_ONCE(dcp->fp16_hm, hm);
+	mutex_lock(&apple_headroom_lock);
+	if (dcp->fp16_kdev)
+		sysfs_notify(&dcp->fp16_kdev->kobj, NULL, "fp16_headroom_milli");
+	mutex_unlock(&apple_headroom_lock);
+}
+
+static void apple_headroom_register(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp || device_create_file(connector->kdev, &dev_attr_fp16_headroom_milli))
+		return;
+	mutex_lock(&apple_headroom_lock);
+	dcp->fp16_kdev = connector->kdev;
+	mutex_unlock(&apple_headroom_lock);
+}
+
+static void apple_headroom_unregister(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp)
+		return;
+	mutex_lock(&apple_headroom_lock);
+	if (dcp->fp16_kdev == connector->kdev)
+		dcp->fp16_kdev = NULL;
+	mutex_unlock(&apple_headroom_lock);
+	device_remove_file(connector->kdev, &dev_attr_fp16_headroom_milli);
+}
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
@@ -2210,8 +2280,10 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		dcp_indicator_connector_register(dcp, connector->kdev);
 	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
-	if (!ret)
+	if (!ret) {
+		apple_headroom_register(connector);
 		return 0;
+	}
 	if (dcp && dcp->camera_ind.has_surf) {
 		dcp_indicator_connector_unregister(dcp);
 		device_remove_file(connector->kdev, &dev_attr_capture_indicator);
@@ -2235,6 +2307,7 @@ static void apple_connector_early_unregister(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
 
+	apple_headroom_unregister(connector);
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
 	if (dcp)
 		dcp_indicator_connector_unregister(dcp);
@@ -2642,6 +2715,25 @@ static const struct drm_encoder_helper_funcs apple_encoder_helper_funcs = {
  */
 #define DCP_EDR_PQ_REFERENCE_NITS	100
 
+/*
+ * On the 27.2 panel path DCP consumes half-float RGB as linear
+ * light for PQ output. 1.0 means PQ_REFERENCE_LUMINANCE, and values
+ * above 1.0 use the reserved headroom. This is an input convention
+ * of the panel, independent of the output EOTF. Integer planes still
+ * contain PQ codes. Leave the plane formats and calibration alone.
+ */
+static int apple_connector_attach_linear_fp16(struct drm_connector *connector)
+{
+	struct drm_property *prop;
+
+	prop = drm_property_create_range(connector->dev, DRM_MODE_PROP_IMMUTABLE,
+					 "FP16_LINEAR_IN_PQ", 0, 1);
+	if (!prop)
+		return -ENOMEM;
+	drm_object_attach_property(&connector->base, prop, 1);
+	return 0;
+}
+
 static int apple_connector_attach_pq_reference(struct drm_connector *connector)
 {
 	struct drm_property *prop;
@@ -2872,10 +2964,19 @@ static int apple_connector_create(struct drm_device *drm,
 		goto err_cleanup;
 	/* As apple_typec_port_rgb8_only(): no output contract on an RGB8 pipe. */
 	if (!dcp_v14_7_is_external(dcp)) {
-		ret = apple_connector_attach_hdr(&connector->base, dcp_panel_edr(dcp),
+		struct apple_dcp *data = platform_get_drvdata(dcp);
+		bool edr = dcp_panel_edr(dcp);
+
+		ret = apple_connector_attach_hdr(&connector->base, edr,
 						 dcp_ext_color_props_supported(dcp));
 		if (ret)
 			goto err_cleanup;
+		if (iomfb_v27_linear_fp16(data, edr)) {
+			ret = apple_connector_attach_linear_fp16(&connector->base);
+			if (ret)
+				goto err_cleanup;
+			connector->fp16_panel = data;
+		}
 	}
 	if (dcp_pdev_scaling_supported(dcp)) {
 		ret = apple_connector_attach_scaling_mode(&connector->base);
@@ -4300,18 +4401,35 @@ static int apple_platform_restore(struct device *dev)
 }
 #endif
 
+/*
+ * A dark wake is over without a resume. The DCPs take their ports back before
+ * the outputs are restored and before user space thaws: a port controller
+ * applies its state once right after the thaw, and a port still held for the
+ * sleep would drop it and leave the display off.
+ */
+static void apple_drm_dark_wake_restore(struct apple_drm_private *apple)
+{
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, &apple->drm)
+		if (!t8132_ext_crtc(crtc))
+			dcp_dark_wake_end(to_apple_crtc(crtc)->dcp);
+	apple_drm_resume_outputs(apple);
+}
+
 /* The suspend after a dark wake failed before it suspended this device. */
 static void apple_platform_complete(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	if (apple && apple->dark_held && !pm_dark_wake())
-		apple_drm_resume_outputs(apple);
+		apple_drm_dark_wake_restore(apple);
 }
 
 /*
- * Queued at PM_POST_SUSPEND: the sleep failed before ->prepare() reached this
- * device, so ->complete() didn't run either.
+ * The sleep failed before ->prepare() reached this device, so ->complete()
+ * didn't run either. Queued by apple_drm_dark_wake_end(), or at
+ * PM_POST_SUSPEND for what is still held then.
  */
 static void apple_drm_pm_resume_work(struct work_struct *work)
 {
@@ -4327,7 +4445,7 @@ static void apple_drm_pm_resume_work(struct work_struct *work)
 #endif
 	if (apple->dark_held) {
 		dev_warn(apple->drm.dev, "dark wake over without a resume: outputs back now\n");
-		apple_drm_resume_outputs(apple);
+		apple_drm_dark_wake_restore(apple);
 	}
 }
 
@@ -4355,6 +4473,26 @@ static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, 
 	return ret;
 }
 
+/*
+ * The suspend after a dark wake was given up. User space is still frozen, as in
+ * any resume, and stays so until the outputs are back. Restored after the thaw
+ * instead, the state from before the sleep, often all outputs off, could
+ * replace the one user space sets as it wakes.
+ */
+static int apple_drm_dark_wake_end(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_drm_private *apple;
+
+	mutex_lock(&apple_drm_pm_lock);
+	list_for_each_entry(apple, &apple_drm_pm_list, pm_node)
+		if (apple->dark_held)
+			queue_work(apple_drm_pm_wq, &apple->pm_resume_work);
+	mutex_unlock(&apple_drm_pm_lock);
+	flush_workqueue(apple_drm_pm_wq);
+
+	return NOTIFY_DONE;
+}
+
 static const struct dev_pm_ops apple_platform_pm_ops = {
 	.suspend	= apple_platform_suspend,
 	.resume		= apple_platform_resume,
@@ -4371,7 +4509,16 @@ static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, 
 {
 	return NOTIFY_DONE;
 }
+
+static int apple_drm_dark_wake_end(struct notifier_block *nb, unsigned long action, void *data)
+{
+	return NOTIFY_DONE;
+}
 #endif
+
+static struct notifier_block apple_drm_dark_wake_end_nb = {
+	.notifier_call = apple_drm_dark_wake_end,
+};
 
 static struct platform_driver apple_platform_driver = {
 	.driver	= {
@@ -4429,13 +4576,18 @@ static int __init appledrm_register(void)
 	ret = register_pm_notifier(&apple_drm_pm_nb);
 	if (ret)
 		goto destroy_cursor_wq;
-	ret = dcp_fabric_pm_register();
+	ret = register_pm_dark_wake_end_notifier(&apple_drm_dark_wake_end_nb);
 	if (ret)
 		goto unregister_pm;
+	ret = dcp_fabric_pm_register();
+	if (ret)
+		goto unregister_dark_wake_end;
 	ret = platform_driver_register(&apple_platform_driver);
 	if (!ret)
 		return 0;
 	dcp_fabric_pm_unregister();
+unregister_dark_wake_end:
+	unregister_pm_dark_wake_end_notifier(&apple_drm_dark_wake_end_nb);
 unregister_pm:
 	unregister_pm_notifier(&apple_drm_pm_nb);
 destroy_cursor_wq:
@@ -4466,6 +4618,7 @@ static void __exit appledrm_unregister(void)
 	dcp_unregister();
 	platform_driver_unregister(&apple_platform_driver);
 	dcp_fabric_pm_unregister();
+	unregister_pm_dark_wake_end_notifier(&apple_drm_dark_wake_end_nb);
 	unregister_pm_notifier(&apple_drm_pm_nb);
 	destroy_workqueue(apple_cursor_copy_wq);
 	destroy_workqueue(apple_commit_wq);

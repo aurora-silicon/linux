@@ -451,6 +451,101 @@ static void t6040_sleep_power_lost_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t6040_sleep_wake_usb3(tphy));
 }
 
+/* A USB2 phy of the port above, on a device with runtime PM, for the glue's sleep calls. */
+static struct phy *t6040_sleep_test_usb2_phy(struct kunit *test, struct t6040_usb2_phy *tphy)
+{
+	struct device *dev = kunit_device_register(test, "t6040-sleep-test");
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	pm_runtime_set_active(dev);
+	KUNIT_ASSERT_EQ(test, devm_pm_runtime_enable(dev), 0);
+
+	tphy->dev = dev;
+	mutex_init(&tphy->lock);
+	init_waitqueue_head(&tphy->sleep_wq);
+	phy->ops = &t6040_usb2_phy_ops;
+	phy_set_drvdata(phy, tphy);
+	return phy;
+}
+
+/*
+ * A sleep_enter() refused before touching hardware (for instance after DP
+ * comes up on a Pin D port between prepare and suspend) returns -EBUSY to
+ * abort the sleep, but must leave sleep_ret at 0 so the suspend unwind's
+ * apple_t6040_atcphy_sleep_result() lets dwc3-apple resume xHCI cleanly.
+ */
+static void t6040_sleep_enter_refused_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	struct phy *phy = t6040_sleep_test_usb2_phy(test, tphy);
+
+	/* The prepare drops what an earlier sleep left. */
+	tphy->sleep_ret = APPLE_ATCPHY_SLEEP_RESET;
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(phy), 0);
+	KUNIT_EXPECT_TRUE(test, tphy->sleep_armed);
+	KUNIT_EXPECT_EQ(test, tphy->sleep_ret, 0);
+
+	/* Port state changes before suspend so sleep-in-place is no longer valid. */
+	tphy->dp_up = true;
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(phy), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(phy), 0);
+
+	apple_t6040_atcphy_sleep_finish(phy, true);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_armed);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_no_keep);
+	KUNIT_EXPECT_EQ(test, tphy->sleep_ret, 0);
+}
+
+/*
+ * A dark wake sleeps again without a new prepare. Its core setup has replaced
+ * the marker dwc3-apple left in the core before the sleep, so a result of 0
+ * would read as a lost core. A sleep_enter() refused then must leave the
+ * dark wake's APPLE_ATCPHY_SLEEP_RESET, with which dwc3-apple sets the core
+ * up again, and the PHY that is up already has nothing more to do for it.
+ */
+static void t6040_sleep_enter_refused_dark_wake_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	struct phy *phy = t6040_sleep_test_usb2_phy(test, tphy);
+	u32 *fake_pipehandler = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 *fake_usb2 = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 *fake_evt = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, fake_pipehandler);
+	KUNIT_ASSERT_NOT_NULL(test, fake_usb2);
+	KUNIT_ASSERT_NOT_NULL(test, fake_evt);
+	tphy->pipehandler = (void __iomem *)fake_pipehandler;
+	tphy->usb2 = (void __iomem *)fake_usb2;
+	tphy->evt = (void __iomem *)fake_evt;
+
+	/* A sleep and its dark wake, in the order of dwc3-apple's calls. */
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(phy), 0);
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_enter(phy), 0);
+	KUNIT_EXPECT_TRUE(test, tphy->sleep_down);
+	KUNIT_EXPECT_TRUE(test, tphy->sleep_reset);
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_result(phy), APPLE_ATCPHY_SLEEP_RESET);
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_power_up(phy), 0);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+
+	/* DP comes up in the dark wake: the next sleep is refused. */
+	tphy->dp_up = true;
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(phy), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(phy), APPLE_ATCPHY_SLEEP_RESET);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_power_up(phy), 0);
+
+	apple_t6040_atcphy_sleep_finish(phy, true);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_armed);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_no_keep);
+	KUNIT_EXPECT_EQ(test, tphy->sleep_ret, 0);
+}
+
 static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_usb_test),
 	KUNIT_CASE(t6040_sleep_no_host_test),
@@ -461,6 +556,8 @@ static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_wake_usb3_test),
 	KUNIT_CASE(t6040_sleep_power_lost_test),
 	KUNIT_CASE(t6040_sleep_cio_wait_test),
+	KUNIT_CASE(t6040_sleep_enter_refused_test),
+	KUNIT_CASE(t6040_sleep_enter_refused_dark_wake_test),
 	{}
 };
 
@@ -609,9 +706,38 @@ static void t6040_usb3_regions_t6032_test(struct kunit *test)
 			T6040_USB3_CPU);
 }
 
+/*
+ * Four-lane DP alt mode (pin C/E) keeps the SuperSpeed lanes lent to DP even
+ * while DP is temporarily powered down across S2R or hibernation restore,
+ * whereas pin D (two-lane DP) shares the PHY with USB3.
+ */
+static void t6040_usb3_dp_four_lanes_held_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	mutex_init(&tphy->lock);
+	tphy->usb3_ok = true;
+
+	/* Four-lane DP alt mode with DP PHY still off after wake/restore. */
+	tphy->dp_alt = true;
+	tphy->dp_two_lanes = false;
+	tphy->dp_up = false;
+	KUNIT_EXPECT_TRUE(test, t6040_dp_holds_usb3_lanes(tphy));
+	scoped_guard(mutex, &tphy->lock)
+		t6040_usb3_up_locked(tphy);
+	KUNIT_EXPECT_FALSE(test, tphy->usb3_up);
+	KUNIT_EXPECT_TRUE(test, tphy->usb3_lent);
+
+	/* Pin D (two-lane DP) shares the lanes with USB3 when DP is off. */
+	tphy->dp_two_lanes = true;
+	KUNIT_EXPECT_FALSE(test, t6040_dp_holds_usb3_lanes(tphy));
+}
+
 static struct kunit_case t6040_usb3_region_test_cases[] = {
 	KUNIT_CASE(t6040_usb3_regions_full_test),
 	KUNIT_CASE(t6040_usb3_regions_t6032_test),
+	KUNIT_CASE(t6040_usb3_dp_four_lanes_held_test),
 	{}
 };
 
