@@ -984,12 +984,18 @@ impl Queue {
                     let mut classic_render = None;
                     if self.spec.is_classic() {
                         if is_compute {
+                            if db.has_classic_render_pending() {
+                                db.flush();
+                            }
                             if scs.needed != 0 {
                                 let have = self.vm.classic_scs_seeds();
                                 if have == 0 { return Err(ENOMEM); }
                                 if have < scs.needed { return Err(E2BIG); }
                             } else if !self.vm.classic_compute_ready() { return Err(ENOMEM); }
                         } else {
+                            if cmd.has_timestamps && db.has_classic_render_pending() {
+                                db.flush();
+                            }
                             self.check_classic_render_target(&cmd.render)?;
                             if render_scs.needed != 0 {
                                 let have = self.vm.classic_scs_render_seeds();
@@ -1711,7 +1717,7 @@ impl Queue {
                 g.took(cmd);
                 g.advance_cons(cmd.end_cons);
             }
-            if !drained { db.flush(); }
+            if !drained && (blocked.is_some() || !db.has_classic_render_pending()) { db.flush(); }
             if let Some(b) = blocked.take() {
                 if head.is_some() { blocked = Some(b); return Err(EAGAIN); }
                 db.flush();

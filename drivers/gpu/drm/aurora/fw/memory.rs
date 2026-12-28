@@ -488,6 +488,10 @@ impl FwPoolInner {
         let _ = self.free_list.push_within_capacity((va, size));
     }
 
+    pub(crate) fn all_cached_retained(&self) -> bool {
+        self.cached.total_objs == self.cached_retained.len()
+    }
+
     pub(crate) fn release_cached(&mut self) -> KVec<RetainedFwObj> {
         self.cached.mark_released();
         self.stats = FwCachedStats::default();
@@ -681,8 +685,7 @@ impl FwPool {
     }
 
     pub(crate) fn all_cached_retained(&self) -> bool {
-        let g = self.inner.lock();
-        g.cached.total_objs == g.cached_retained.len()
+        self.inner.lock().all_cached_retained()
     }
 
     pub(crate) fn reset_cached_released(&self) { self.inner.lock().cached.reset(); }
@@ -853,27 +856,14 @@ impl Firmware {
     }
 
     fn alloc_cached_wb_nosync(
-        &self, size: usize, family: CachedFamily, lower_gva: Option<u64>,
-        attr_for: impl FnMut(usize) -> u64,
+        &self, size: usize, family: CachedFamily, attr_for: impl FnMut(usize) -> u64,
     ) -> Result<FwObj> {
         if !self.pool.try_reserve_cached(family, size) {
             self.pool.inner.lock().stats.allocated(family, false);
-            return match lower_gva {
-                Some(va) => self.alloc_fw_obj_with_lower_nosync(size, va),
-                None => self.alloc_fw_obj_nosync(size, false),
-            };
+            return self.alloc_fw_obj_nosync(size, false);
         }
-        let mut obj = self.pool.alloc_raw_wb_with(size, family, false, attr_for)
+        let obj = self.pool.alloc_raw_wb_with(size, family, false, attr_for)
             .inspect_err(|_| self.pool.unreserve_cached(family, size))?;
-        if let Some(va) = lower_gva {
-            if let Err(e) = self.uat.map_lower_fw_pages(va, &obj.pages, PTE_GPU_FW_SHARED_RW) {
-                obj.cached = None;
-                drop(obj);
-                self.pool.unreserve_cached(family, size);
-                return Err(e);
-            }
-            obj.lower_va = va;
-        }
         self.pool.inner.lock().stats.allocated(family, true);
         Ok(obj)
     }
@@ -887,16 +877,30 @@ impl Firmware {
 
     #[inline(never)]
     pub(crate) fn alloc_fw_obj_wb_fw_cached_nosync(&self, size: usize) -> Result<FwObj> {
-        self.alloc_cached_wb_nosync(size, CachedFamily::Descriptor, None, |_| PTE_FW_CACHED_RW)
+        self.alloc_cached_wb_nosync(size, CachedFamily::Descriptor, |_| PTE_FW_CACHED_RW)
     }
 
+    /// Allocates a CPU-WB, ASC-cached (`PTE_FW_CACHED_RW`) device-lifetime firmware object.
+    ///
+    /// Callers must keep the object alive until [`Firmware::shutdown`] stops the ASC (or drop it
+    /// only on an error path before its `gpu_va` is ever exposed to firmware). Because it never
+    /// retires into `cached_retained` while the ASC runs, it bypasses [`FwCachedBudget`] so
+    /// ephemeral per-VM descriptors cannot starve persistent Classic engine pipes and managers.
     #[inline(never)]
-    pub(crate) fn alloc_fw_obj_with_lower_wb_fw_cached_nosync(
+    pub(crate) fn alloc_fw_obj_wb_fw_cached_device_nosync(&self, size: usize) -> Result<FwObj> {
+        self.pool.alloc_nosync(size, PTE_FW_CACHED_RW)
+    }
+
+    /// Like [`Self::alloc_fw_obj_wb_fw_cached_device_nosync`], plus an uncached lower GPU alias
+    /// (`PTE_GPU_FW_SHARED_RW`) at `lower_gva`.
+    #[inline(never)]
+    pub(crate) fn alloc_fw_obj_with_lower_wb_fw_cached_device_nosync(
         &self, size: usize, lower_gva: u64,
     ) -> Result<FwObj> {
-        self.alloc_cached_wb_nosync(
-            size, CachedFamily::Descriptor, Some(lower_gva), |_| PTE_FW_CACHED_RW,
-        )
+        let mut obj = self.pool.alloc_nosync(size, PTE_FW_CACHED_RW)?;
+        self.uat.map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
+        obj.lower_va = lower_gva;
+        Ok(obj)
     }
 
     pub(crate) fn alloc_sksm_context_page_nosync(&self) -> Result<FwObj> {

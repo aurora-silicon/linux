@@ -65,7 +65,8 @@ pub(crate) use self::boot::{
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic::{
     CL_PIPE_SCRATCH_BYTES, CL_PIPE_CACHED_BYTES, CL_WORK_BASE_GVA, CL_WORK_TOTAL_BYTES,
-    CLASSIC_MAX_COMP_RING_ENTRIES, CL_R_GRAPH_BYTES, CL_R_CACHED_BYTES, CL_R_WORK_BASE_GVA,
+    CLASSIC_MAX_COMP_RING_ENTRIES, CL_R_GRAPH_BYTES, CL_R_CACHED_BYTES, CL_R_TA_JOB_LIST_OFF,
+    CL_R_WORK_BASE_GVA,
     CL_R_WORK_TOTAL_BYTES, CLASSIC_ACTIVITY_PAGE, classic_comp_ring_ready,
     CLASSIC_RENDER_TRIM_IDLE, classic_stamp_done, classic_pipe_reclaimable, PairLease,
     pair_lease, classic_pair_ready, classic_pair_pick, CachedPairStep, cached_pair_step_ex,
@@ -106,7 +107,7 @@ pub(crate) use self::events::{
     SYNCOBJ_WAIT_HINT_LONG_MS, syncobj_wait_hint_ms, take_event,
 };
 pub(crate) use self::events::{
-    top_cpu_util_min, backlog_cpu_util_min, ActiveSlotMask, FeedDetector,
+    top_cpu_util_min, backlog_cpu_util_min, ActiveSlotMask, AuxSlotAliases, FeedDetector,
 };
 use self::events::{COMP_RECORDS, CompScan};
 pub(crate) use self::memory::{
@@ -766,6 +767,7 @@ pub(crate) struct Firmware {
     #[pin]
     slots: SpinLockIrq<KBox<[Option<SlotEntry>; MAX_QIDS as usize]>>,
     active_slots: ActiveSlotMask,
+    aux_slot_aliases: AuxSlotAliases,
     #[pin]
     event_lock: SpinLockIrq<()>,
     comp_records_cpu: AtomicU64,
@@ -926,7 +928,11 @@ impl Firmware {
         let ent = {
             let mut slots = self.slots.lock();
             self.active_slots.clear(ev);
-            slots[ev as usize].take()
+            let ent = slots[ev as usize].take();
+            if let Some(ref e) = ent {
+                self.aux_slot_aliases.clear_for(e.aux_qid, ev);
+            }
+            ent
         };
         let Some(ent) = ent else { return; };
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
@@ -1087,16 +1093,23 @@ impl Firmware {
         watch: Option<ProgressWatch>,
     ) {
         if ev < MAX_QIDS && user_stamp_cpu != 0 {
+            let alias_aux = watch.as_ref().is_some_and(|w| w.tiling_stamp_cpu != 0);
             let tiling_seen = watch.as_ref().filter(|w| w.tiling_stamp_cpu != 0)
                 // SAFETY: a watched tiling stamp cell lives as long as the registration.
                 .map_or(0, |w| unsafe { Self::read_stamp_word(w.tiling_stamp_cpu as *mut u8) });
             let mut slots = self.slots.lock();
+            if let Some(old) = slots[ev as usize].as_ref() {
+                self.aux_slot_aliases.clear_for(old.aux_qid, ev);
+            }
             let active = slot.in_flight() > 0;
             let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
             slots[ev as usize] = Some(SlotEntry {
                 slot, m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX, user_stamp_cpu,
                 asid, aux_qid, reg_gen, watch, tiling_seen, head: HeadWatch::default(),
             });
+            if alias_aux {
+                self.aux_slot_aliases.set(aux_qid, ev);
+            }
             if active {
                 self.active_slots.set(ev);
             } else {

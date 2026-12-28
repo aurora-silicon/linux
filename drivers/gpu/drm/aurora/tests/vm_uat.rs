@@ -798,9 +798,71 @@ mod suite {
         checks!(
             fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
             fw::CL_QINFO_OFF + 0x24c0 <= fw::CL_PIPE_CACHED_BYTES,
-            fw::CL_R_TA_NOTIFIER_OFF + 0x1000 <= fw::CL_R_GRAPH_BYTES,
+            fw::CL_R_FS_QSTATE_OFF + 0x80 <= fw::CL_R_GRAPH_BYTES,
+            fw::CL_R_FS_FW_STAMP_OFF + 0x80 <= fw::CL_R_TA_FW_STAMP_OFF,
+            fw::CL_R_TA_FW_STAMP_OFF + 0x80 <= fw::CL_R_TA_JOB_LIST_OFF,
+            fw::CL_R_FS_RING_OFF + 256 * 8 <= fw::CL_R_TA_NOTIFIER_OFF,
+            fw::CL_R_TA_NOTIFIER_OFF + 0x600 <= fw::CL_R_FS_NOTIFIER_OFF,
+            fw::CL_R_FS_NOTIFIER_OFF + 0x600 <= fw::CL_R_TA_QINFO_OFF,
             fw::CL_R_FS_QINFO_OFF + 0x24c0 <= fw::CL_R_CACHED_BYTES
         );
+    }
+
+    #[test] fn test_classic_device_cached_pipes_survive_budget_exhaustion() {
+        let mut pool = fw::FwPoolInner::default();
+        let desc = CachedFamily::Descriptor;
+        let pg = kernel::page::PAGE_SIZE;
+
+        // Reproduce short-lived compute/SCS VM churn exhausting `FW_CACHED_MAX_OBJS`.
+        for _ in 0..fw::FW_CACHED_MAX_OBJS {
+            checks!(pool.reserve_cached(desc, pg));
+            pool.stats.allocated(desc, true);
+            pool.retain(kunit_fw_obj(desc, 0, false));
+        }
+        eqs!(
+            pool.cached.total_objs => fw::FW_CACHED_MAX_OBJS,
+            pool.cached.desc_bytes => fw::FW_CACHED_MAX_OBJS * pg,
+            pool.stats.desc_retained => fw::FW_CACHED_MAX_OBJS
+        );
+        checks!(
+            !pool.reserve_cached(desc, pg),
+            !pool.reserve_cached(desc, fw::CL_R_CACHED_BYTES),
+            !pool.reserve_cached(desc, fw::CL_R_WORK_TOTAL_BYTES)
+        );
+
+        // Device-lifetime Classic render/compute pipe allocations bypass `FwCachedBudget`:
+        // their VA allocations succeed without consuming budget or blocking `all_cached_retained`.
+        let pair_sizes = [fw::CL_R_CACHED_BYTES, fw::CL_R_WORK_TOTAL_BYTES, 0x8000, 0x8000, 0x8000];
+        let mut vas = KVec::new();
+        for _ in 0..fw::CLASSIC_RENDER_MAX_PAIRS {
+            for sz in pair_sizes {
+                checks!(vas.push((ok!(pool.alloc_va(sz)), sz), GFP_KERNEL).is_ok());
+            }
+        }
+        for _ in 0..fw::CLASSIC_COMP_MAX_PIPES {
+            checks!(
+                vas.push((ok!(pool.alloc_va(fw::CL_PIPE_CACHED_BYTES)), fw::CL_PIPE_CACHED_BYTES),
+                    GFP_KERNEL).is_ok()
+            );
+        }
+        let render_pair_bytes = fw::CL_R_CACHED_BYTES + fw::CL_R_WORK_TOTAL_BYTES + 0x8000;
+        checks!(
+            fw::CLASSIC_RENDER_MAX_PAIRS * render_pair_bytes > fw::FW_CACHED_DESC_MAX_BYTES,
+            pool.all_cached_retained()
+        );
+        eqs!(
+            pool.cached.total_objs => fw::FW_CACHED_MAX_OBJS,
+            pool.cached.desc_bytes => fw::FW_CACHED_MAX_OBJS * pg,
+            vm::classic_pb_ext_index(512) => None,
+            vm::classic_pb_ext_index(vm::PB_HEAP_TIER1_BLOCKS) => Some(0),
+            vm::classic_pb_ext_index(vm::PB_HEAP_MAX_BLOCKS) => Some(1)
+        );
+
+        // Stage A sleep can release all retained ephemeral compute descriptors while device pipes
+        // remain live.
+        let retained = pool.release_cached();
+        eqs!(retained.len() => fw::FW_CACHED_MAX_OBJS, pool.cached.total_objs => 0);
+        for (va, sz) in vas { pool.return_va(va, sz); }
     }
 
     #[test] fn test_m5_comp_cfg_records_fw_cached() {
@@ -1918,9 +1980,13 @@ mod suite {
         let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
         let mut rc_ts = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
         rc_ts.has_timestamps = true;
-        // Idle or first-ever submit always rings immediately; busy same-engine chains coalesce.
+        // First-ever submit, idle single-pass render, and idle compute always ring immediately;
+        // warm idle multi-pass render chains and busy same-engine chains coalesce.
         checks!(
-            !defer(false, false, false, Some(&rc), true),
+            defer(false, false, false, Some(&rc), true),
+            !defer(false, false, false, None, true),
+            !defer(false, false, false, Some(&rc_ts), true),
+            !defer(false, true, false, Some(&cc), true),
             !defer(true, false, true, Some(&rc), true),
             defer(true, false, false, Some(&rc), false),
             !defer(true, false, false, Some(&rc_ts), true),
@@ -1933,8 +1999,8 @@ mod suite {
         let ta = DoorbellKey { compute: false, dm: 0, prio: 0 };
         let comp = DoorbellKey { compute: true, dm: 2, prio: 0 };
 
-        // 14-pass render.pass_chain from idle: pass 0 rings FS->TA immediately; passes 1..13
-        // coalesce into one FS->TA flush after unlock_then_ring (4 doorbells instead of 28).
+        // Warm 14-pass render.pass_chain from idle: passes 0..13 coalesce into one FS->TA flush
+        // after unlock_then_ring (2 doorbells instead of 28, zero solo pass-0 wave).
         let mb = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
@@ -1945,13 +2011,13 @@ mod suite {
                 db.publish_classic(0, d);
             }
             checks!(db.is_pending());
-            eqs!(mb.rh() => (2, 1), mb.rang(0) => Some((fs, 0)), mb.rang(1) => Some((ta, 0)));
+            eqs!(mb.rh() => (0, 1));
             queue::unlock_then_ring(g, &mut db);
-            checks!(!db.is_pending(), !mb.rang_locked(2), !mb.rang_locked(3));
+            checks!(!db.is_pending(), !mb.rang_locked(0), !mb.rang_locked(1));
             eqs!(
-                mb.rh() => (4, 0),
-                mb.rang(2) => Some((fs, 1)),
-                mb.rang(3) => Some((ta, 1))
+                mb.rh() => (2, 0),
+                mb.rang(0) => Some((fs, 1)),
+                mb.rang(1) => Some((ta, 1))
             );
         }
 

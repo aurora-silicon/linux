@@ -146,6 +146,51 @@ mod suite {
         );
     }
 
+    #[test]
+    fn test_aux_slot_aliases() {
+        let aliases = fw::AuxSlotAliases::new();
+        let both = (1u128 << 0x70) | (1u128 << 0x71);
+        eqs!(
+            aliases.resolve(0x70) => 0x70,
+            aliases.resolve(0x71) => 0x71,
+            aliases.resolve(chip::MAX_QIDS) => chip::MAX_QIDS,
+            aliases.resolve_mask(0) => 0,
+            aliases.resolve_mask(both) => both
+        );
+
+        aliases.set(0x70, 0x71);
+        eqs!(
+            aliases.resolve(0x70) => 0x71,
+            aliases.resolve(0x71) => 0x71,
+            aliases.resolve_mask(1u128 << 0x70) => 1u128 << 0x71,
+            aliases.resolve_mask(both) => 1u128 << 0x71,
+            aliases.resolve_mask((1u128 << 0x10) | both) => (1u128 << 0x10) | (1u128 << 0x71)
+        );
+
+        // Out-of-range and self aliases are ignored.
+        aliases.set(0x71, 0x71);
+        aliases.set(chip::MAX_QIDS, 0x71);
+        aliases.set(0x72, chip::MAX_QIDS);
+        aliases.set(u32::MAX, 0x71);
+        eqs!(aliases.resolve(0x71) => 0x71, aliases.resolve(0x72) => 0x72);
+
+        // Mismatched primary must not clear an active alias.
+        aliases.clear_for(0x70, 0x73);
+        eqs!(aliases.resolve(0x70) => 0x71);
+
+        // Overwrite with a new primary and clear with the matching primary.
+        aliases.set(0x70, 0x73);
+        eqs!(
+            aliases.resolve(0x70) => 0x73,
+            aliases.resolve_mask(1u128 << 0x70) => 1u128 << 0x73
+        );
+        aliases.clear_for(0x70, 0x73);
+        eqs!(
+            aliases.resolve(0x70) => 0x70,
+            aliases.resolve_mask(1u128 << 0x70) => 1u128 << 0x70
+        );
+    }
+
     /* The A18 Pro on 27.2 runs the M5 command layout over G17P's Gen1 register file (#5996):
      * its compute ray registers take the Gen1 table words, scratch size, tail, stack and window
      * (drm/asahi #6127), while every other M5 board keeps the M5 words. */
