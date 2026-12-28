@@ -1832,6 +1832,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
                                    'fallback-any-error', 'drop-precheck-priority',
                                    'dark-end-after-thaw', 'dark-end-every-pass'), []),
+    # Pending wakeups must not abort a hibernation restore in progress.
+    'hibernate-restore-wakeup-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-loading-guard',), []),
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',

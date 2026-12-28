@@ -906,6 +906,14 @@ static bool __pm_wakeup_pending(bool release)
  */
 bool pm_wakeup_pending(void)
 {
+	/*
+	 * A wakeup event must never abort restoring a hibernation image: the
+	 * system is already waking up, and aborting after the on-disk signature
+	 * has been cleared discards the saved session.
+	 */
+	if (pm_hibernate_is_loading())
+		return false;
+
 	return __pm_wakeup_pending(false);
 }
 EXPORT_SYMBOL_GPL(pm_wakeup_pending);
