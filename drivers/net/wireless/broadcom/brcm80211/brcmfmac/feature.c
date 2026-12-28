@@ -207,28 +207,12 @@ static void brcmf_feat_wlc_version_overrides(struct brcmf_pub *drv)
 	drv->feat_flags |= feat_flags;
 }
 
-static bool brcmf_feat_iovar_supported(int err)
+static bool brcmf_feat_iovar_supported(s32 err, s32 fwerr)
 {
-	if (err == 0)
+	if (err == 0 && fwerr == 0)
 		return true;
-	if (err > 0)
-		return false;
 
-	switch (err) {
-	case -BRCMF_FW_UNSUPPORTED:
-	case -EIO:
-	case -ETIMEDOUT:
-	case -ENOMEM:
-	case -EBADF:
-	case -EBADMSG:
-	case -ENODEV:
-	case -EINVAL:
-	case -EBADE:
-	case -EOPNOTSUPP:
-		return false;
-	default:
-		return true;
-	}
+	return err == -EBADE && fwerr < 0 && fwerr != -BRCMF_FW_UNSUPPORTED;
 }
 
 /**
@@ -242,6 +226,7 @@ static void brcmf_feat_iovar_int_get(struct brcmf_if *ifp,
 				     enum brcmf_feat_id id, char *name)
 {
 	u32 data = 0;
+	s32 fwerr = 0;
 	int err;
 
 	if (!ifp || !ifp->drvr || !ifp->drvr->bus_if || !name ||
@@ -254,20 +239,15 @@ static void brcmf_feat_iovar_int_get(struct brcmf_if *ifp,
 		return;
 	}
 
-	/* we need to know firmware error */
-	ifp->fwil_fwerr = true;
-
-	err = brcmf_fil_iovar_int_get(ifp, name, &data);
+	err = brcmf_fil_iovar_int_get_fwerr(ifp, name, &data, &fwerr);
 	if (ifp->drvr->bus_if->state == BRCMF_BUS_UP &&
-	    brcmf_feat_iovar_supported(err)) {
+	    brcmf_feat_iovar_supported(err, fwerr)) {
 		brcmf_dbg(INFO, "enabling feature: %s\n", brcmf_feat_names[id]);
 		ifp->drvr->feat_flags |= BIT(id);
 	} else {
-		brcmf_dbg(TRACE, "%s feature check failed: %d\n",
-			  brcmf_feat_names[id], err);
+		brcmf_dbg(TRACE, "%s feature check failed: err=%d fwerr=%d\n",
+			  brcmf_feat_names[id], err, fwerr);
 	}
-
-	ifp->fwil_fwerr = false;
 }
 
 static void brcmf_feat_iovar_data_set(struct brcmf_if *ifp,
@@ -289,9 +269,7 @@ static void brcmf_feat_iovar_data_set(struct brcmf_if *ifp,
 
 	err = brcmf_fil_iovar_data_set_fwerr(ifp, name, data, len, &fwerr);
 	if (ifp->drvr->bus_if->state == BRCMF_BUS_UP &&
-	    ((err == 0 && fwerr == 0) ||
-	     (err == -EBADE && fwerr < 0 &&
-	      fwerr != -BRCMF_FW_UNSUPPORTED))) {
+	    brcmf_feat_iovar_supported(err, fwerr)) {
 		brcmf_dbg(INFO, "enabling feature: %s\n", brcmf_feat_names[id]);
 		ifp->drvr->feat_flags |= BIT(id);
 	} else {
@@ -679,6 +657,16 @@ static int brcmf_feat_kunit_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 	return 0;
 }
 
+static int brcmf_feat_kunit_query_dcmd_len(struct brcmf_pub *drvr, int ifidx,
+					   uint cmd, void *buf, uint len,
+					   int *fwerr, u32 *ret_len)
+{
+	if (ret_len)
+		*ret_len = len;
+
+	return brcmf_feat_kunit_query_dcmd(drvr, ifidx, cmd, buf, len, fwerr);
+}
+
 static int brcmf_feat_kunit_set_dcmd(struct brcmf_pub *drvr, int ifidx,
 				     uint cmd, void *buf, uint len,
 				     int *fwerr)
@@ -824,51 +812,91 @@ static void brcmf_feat_is_enabled_bounds_test(struct kunit *test)
 static void brcmf_feat_transport_err_does_not_enable_test(struct kunit *test)
 {
 	static const int transport_errs[] = {
-		-EIO, -ETIMEDOUT, -ENOMEM, -EBADF, -EBADMSG,
-		-ENODEV, -EINVAL, -EBADE, -EOPNOTSUPP, 1,
+		-EPERM, -ENOENT, -EINTR, -EIO, -EBADF, -EAGAIN, -ENOMEM,
+		-EBUSY, -ENODEV, -EINVAL, -EPIPE, -EBADE, -ECOMM, -EPROTO,
+		-EBADMSG, -EOVERFLOW, -EOPNOTSUPP, -ENOBUFS, -ESHUTDOWN,
+		-ETIMEDOUT, 1,
+	};
+	/* Valid negative BCME_* codes that numerically collide with Linux errnos. */
+	static const s32 non_unsupported_fwerrs[] = {
+		-5,  /* BCME_NOTDOWN (-EIO) */
+		-9,  /* BCME_RADIOOFF (-EBADF) */
+		-12, /* BCME_BADRATESET (-ENOMEM) */
+		-14, /* BCME_BUFTOOSHORT */
+		-19, /* BCME_OUTOFRANGECHAN (-ENODEV) */
+		-22, /* BCME_NORESOURCE (-EINVAL) */
+		-52, /* BCME_IE_NOTFOUND (-EBADE) */
 	};
 	struct brcmf_pub *drvr;
 	struct brcmf_bus *bus;
 	struct brcmf_if *ifp;
 	struct device *dev;
 	u32 dummy = 0;
+	int use_len;
 	size_t i;
 
 	brcmf_feat_kunit_init_env(test, &drvr, &bus, &ifp, &dev);
 	brcmf_feat_kunit_state.override_query = true;
 
-	/* Transport/bus/positive errors must not enable int_get features. */
-	for (i = 0; i < ARRAY_SIZE(transport_errs); i++) {
+	for (use_len = 0; use_len < 2; use_len++) {
+		drvr->proto->query_dcmd_len = use_len ?
+					      brcmf_feat_kunit_query_dcmd_len :
+					      NULL;
+
+		/* Every transport/bus/positive error must not enable int_get features. */
+		for (i = 0; i < ARRAY_SIZE(transport_errs); i++) {
+			drvr->feat_flags = 0;
+			brcmf_feat_kunit_state.query_ret = transport_errs[i];
+			brcmf_feat_kunit_state.query_fwerr = -14;
+			brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_MFP, "mfp");
+			KUNIT_EXPECT_FALSE(test,
+					   brcmf_feat_is_enabled(ifp,
+								 BRCMF_FEAT_MFP));
+		}
+
+		/* Bus down must not enable features either. */
+		bus->state = BRCMF_BUS_DOWN;
 		drvr->feat_flags = 0;
-		brcmf_feat_kunit_state.query_ret = transport_errs[i];
+		brcmf_feat_kunit_state.query_ret = 0;
 		brcmf_feat_kunit_state.query_fwerr = 0;
 		brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_MFP, "mfp");
 		KUNIT_EXPECT_FALSE(test,
 				   brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFP));
+		bus->state = BRCMF_BUS_UP;
+
+		/* BCME_UNSUPPORTED and positive fwerr must not enable features. */
+		drvr->feat_flags = 0;
+		brcmf_feat_kunit_state.query_ret = 0;
+		brcmf_feat_kunit_state.query_fwerr = -BRCMF_FW_UNSUPPORTED;
+		brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_MFP, "mfp");
+		KUNIT_EXPECT_FALSE(test,
+				   brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFP));
+
+		drvr->feat_flags = 0;
+		brcmf_feat_kunit_state.query_fwerr = 5;
+		brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_MFP, "mfp");
+		KUNIT_EXPECT_FALSE(test,
+				   brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFP));
+
+		/* Non-unsupported negative BCME_* codes must enable even on errno collisions. */
+		for (i = 0; i < ARRAY_SIZE(non_unsupported_fwerrs); i++) {
+			drvr->feat_flags = 0;
+			brcmf_feat_kunit_state.query_ret = 0;
+			brcmf_feat_kunit_state.query_fwerr = non_unsupported_fwerrs[i];
+			brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_EVENT_MSGS_EXT,
+						 "event_msgs_ext");
+			KUNIT_EXPECT_TRUE(test,
+					  brcmf_feat_is_enabled(ifp,
+								BRCMF_FEAT_EVENT_MSGS_EXT));
+		}
 	}
-
-	/* Bus down must not enable features either. */
-	bus->state = BRCMF_BUS_DOWN;
-	drvr->feat_flags = 0;
-	brcmf_feat_kunit_state.query_ret = 0;
-	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_MFP, "mfp");
-	KUNIT_EXPECT_FALSE(test, brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFP));
-	bus->state = BRCMF_BUS_UP;
-
-	/* Non-unsupported firmware error (e.g. BCME_BUFTOOSHORT = -14) enables. */
-	drvr->feat_flags = 0;
-	brcmf_feat_kunit_state.query_ret = 0;
-	brcmf_feat_kunit_state.query_fwerr = -14;
-	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_EVENT_MSGS_EXT,
-				 "event_msgs_ext");
-	KUNIT_EXPECT_TRUE(test, brcmf_feat_is_enabled(ifp,
-						      BRCMF_FEAT_EVENT_MSGS_EXT));
+	drvr->proto->query_dcmd_len = NULL;
 
 	/* data_set: transport errors, UNSUPPORTED, and positive fwerr must not enable. */
 	for (i = 0; i < ARRAY_SIZE(transport_errs); i++) {
 		drvr->feat_flags = 0;
 		brcmf_feat_kunit_state.set_ret = transport_errs[i];
-		brcmf_feat_kunit_state.set_fwerr = 0;
+		brcmf_feat_kunit_state.set_fwerr = -2;
 		brcmf_feat_iovar_data_set(ifp, BRCMF_FEAT_GSCAN,
 					  "pfn_gscan_cfg", &dummy,
 					  sizeof(dummy));
