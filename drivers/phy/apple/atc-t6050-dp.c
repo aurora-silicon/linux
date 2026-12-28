@@ -2238,9 +2238,54 @@ static void t6050_dp_usb_sleep_prepare_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_FINISH), 0);
 }
 
+static void t6050_dp_check_usb_sleep(struct kunit *test, struct t6050_dp *dp, bool can)
+{
+	bool pending = dp->usb_sleep_down || dp->usb_sleep_reset_tried;
+	int expected = can ? 0 : -EBUSY;
+
+	/* CAN leaves the token alone. PREPARE must not cancel recovery. */
+	dp->usb_sleep = !can;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CAN),
+			expected);
+	KUNIT_EXPECT_EQ(test, dp->usb_sleep, !can);
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE),
+			expected);
+	KUNIT_EXPECT_EQ(test, dp->usb_sleep, pending || can);
+}
+
+static void t6050_dp_usb_sleep_admission_test(struct kunit *test)
+{
+	struct t6050_dp *dp = t6050_dp_test_alloc(test, "apple-t6050-dp-phy", true, true);
+	bool *conditions[] = {
+		&dp->usb_sleep_down, &dp->usb_sleep_reset_tried, &dp->s2idle_frozen,
+		&dp->faulted, &dp->usb_prepared, &dp->enabled, &dp->cio_prepared,
+		&dp->controller_active, &dp->pipe_tunnel, &dp->cio_sleep, &dp->cio_usb_kept,
+	};
+	unsigned int i;
+
+	kunit_activate_static_stub(test, t6050_usb_sleep_supported,
+				   t6050_dp_test_usb_sleep_supported);
+	dp->usb_prepared = true;
+	dp->controller_active = true;
+	dp->orientation = TYPEC_ORIENTATION_REVERSE;
+
+	for (i = COMBO_SAFE; i <= COMBO_CIO; i++) {
+		dp->combo_mode = i;
+		t6050_dp_check_usb_sleep(test, dp, i == COMBO_USB);
+	}
+	dp->combo_mode = COMBO_USB;
+	for (i = 0; i < ARRAY_SIZE(conditions); i++) {
+		*conditions[i] = !*conditions[i];
+		t6050_dp_check_usb_sleep(test, dp, false);
+		*conditions[i] = !*conditions[i];
+	}
+	t6050_dp_check_usb_sleep(test, dp, true);
+}
+
 static struct kunit_case t6050_dp_pm_test_cases[] = {
 	KUNIT_CASE(t6050_dp_hibernation_pm_test),
 	KUNIT_CASE(t6050_dp_usb_sleep_prepare_test),
+	KUNIT_CASE(t6050_dp_usb_sleep_admission_test),
 	{}
 };
 
