@@ -202,6 +202,14 @@ def build_harness(mutation=None):
         old = '        if at == 0 {\n            state.waiting_ring = None;\n        }\n'
         assert old in rt_methods['submit']
         rt_methods['submit'] = rt_methods['submit'].replace(old, '', 1)
+    elif mutation == 'no-compute-recheck':
+        old = '                recheck.arm(Delta::from_nanos(delay));\n'
+        assert old in rt_methods['service_locked']
+        rt_methods['service_locked'] = rt_methods['service_locked'].replace(old, '', 1)
+    elif mutation == 'keep-recheck-on-stop':
+        old = 'drop(state.recheck.take());'
+        assert old in rt_methods['stop']
+        rt_methods['stop'] = rt_methods['stop'].replace(old, 'let _ = state;', 1)
     elif mutation is not None:
         raise ValueError(f'unknown mutation: {mutation}')
 
@@ -291,6 +299,8 @@ pub struct Delta(i64);
 impl Delta {{
     pub fn from_millis(ms: i64) -> Self {{ Self(ms * 1000) }}
     pub fn from_micros(us: i64) -> Self {{ Self(us) }}
+    pub fn from_nanos(ns: i64) -> Self {{ Self(ns / 1000) }}
+    pub fn as_nanos(self) -> i64 {{ self.0 * 1000 }}
 }}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -570,6 +580,7 @@ mod gpu {{
         pub compute_published: Arc<AtomicUsize>,
         pub render_published: Arc<AtomicUsize>,
         pub compute_retired: Arc<AtomicU32>,
+        pub silent_tail: Option<(i64, u32)>,
         pub compute_stamp: Arc<AtomicU32>,
         pub render_done_flags: Arc<[AtomicBool; 2]>,
         pub render_stamps: Arc<[AtomicU32; 2]>,
@@ -589,6 +600,7 @@ mod gpu {{
                 compute_published: Arc::new(AtomicUsize::new(0)),
                 render_published: Arc::new(AtomicUsize::new(0)),
                 compute_retired: Arc::new(AtomicU32::new(0)),
+                silent_tail: None,
                 compute_stamp: Arc::new(AtomicU32::new(0)),
                 render_done_flags: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
                 render_stamps: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
@@ -616,6 +628,11 @@ mod gpu {{
             )
         }}
         pub fn progress(&self) -> Result<(u32, u32)> {{
+            if let Some((at, cursor)) = self.silent_tail {{
+                if NOW_US.load(Ordering::SeqCst) >= at {{
+                    self.compute_retired.store(cursor, Ordering::SeqCst);
+                }}
+            }}
             Ok((
                 self.compute_published.load(Ordering::SeqCst) as u32,
                 self.compute_retired.load(Ordering::SeqCst),
@@ -1056,11 +1073,13 @@ impl DelayedWork {{
 {vm_failed_fn}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     {extract_item(abi, 'pub(crate) enum TimeoutAction', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn command_timeout_action(')}
+    {extract_item(abi, 'pub(crate) fn compute_recheck_ns(')}
     pub fn guard_releasable(live: bool, kept: bool) -> bool {{
         !live && !kept
     }}
@@ -1140,6 +1159,25 @@ struct Pending {{
     entered: u64,
 }}
 
+/// The timer of a compute command that is still running: its delay in us, and how often it
+/// was armed.
+#[derive(Default)]
+struct Recheck {{
+    armed: Option<i64>,
+    count: usize,
+}}
+static RECHECKS_DROPPED: AtomicUsize = AtomicUsize::new(0);
+impl Drop for Recheck {{
+    fn drop(&mut self) {{ RECHECKS_DROPPED.fetch_add(1, Ordering::SeqCst); }}
+}}
+impl Recheck {{
+    fn arm(&mut self, delay: Delta) {{
+        self.armed = Some(delay.0);
+        self.count += 1;
+    }}
+    fn disarm(&mut self) {{ self.armed = None; }}
+}}
+
 struct State {{
     peer: Peer,
     root: RootV27_2,
@@ -1154,6 +1192,7 @@ struct State {{
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
+    recheck: Option<Recheck>,
     gpu_busy_held: bool,
     clpc: Option<ClpcCap>,
     perf_ceiling: u32,
@@ -1233,6 +1272,7 @@ impl Runtime {{
                 waiting_control: None,
                 waiting_bind: None,
                 waiting_ring: None,
+                recheck: Some(Recheck::default()),
                 gpu_busy_held: false,
                 clpc: None,
                 perf_ceiling: 8,
@@ -1428,6 +1468,29 @@ fn test_render_transient_ebusy_after_prepare_unwinds_cleanly() {{
     assert!(rt.healthy());
 }}
 
+fn test_partial_irq_wakes_service_before_retry_timer() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::compute(mmu::Vm::new(3), 2);
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    let start = NOW_US.load(Ordering::SeqCst);
+    {{
+        let mut guard = rt.state.lock();
+        let root = &mut guard.as_mut().unwrap().root;
+        root.compute_stamp.store(0x100, Ordering::SeqCst);
+        root.compute_retired.store(1, Ordering::SeqCst);
+        root.silent_tail = Some((start + 440, 2));
+    }}
+    let wakes = rt.notify.wakes.load(Ordering::SeqCst);
+    rt.service();
+    assert_eq!(rt.notify.wakes.load(Ordering::SeqCst), wakes + 1);
+    assert!(pkt.outcome().is_none(), "only the service may release the fence");
+    rt.service();
+    assert_eq!(pkt.outcome(), Some(Ok(())));
+    assert!(NOW_US.load(Ordering::SeqCst) - start < i64::from(RESOURCE_RETRY_MS) * 1000);
+    assert_eq!(rt.notify.wakes.load(Ordering::SeqCst), wakes + 1);
+}}
+
 fn test_compute_tail_retirement_without_another_notification() {{
     reset_clock();
     let rt = Runtime::new();
@@ -1439,37 +1502,58 @@ fn test_compute_tail_retirement_without_another_notification() {{
         (s.root.compute_retired.clone(), s.root.compute_stamp.clone())
     }};
 
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 0, "submission needs no timer");
+    let recheck = |rt: &Runtime| {{
+        let g = rt.state.lock();
+        let r = g.as_ref().unwrap().recheck.as_ref().unwrap();
+        (r.armed, r.count)
+    }};
+    assert_eq!(recheck(&rt), (None, 0), "submission needs no timer");
     // The only wakeup arrives before the second stamp or cursor update.
     stamp.store(0x100, Ordering::SeqCst);
     retired.store(1, Ordering::SeqCst);
     rt.service();
     assert_eq!(rt.state.lock().as_ref().unwrap().inflight.len(), 1);
     assert!(pkt.outcome().is_none(), "the first command cannot release the packet");
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 1, "late tail needs another service pass");
+    assert_eq!(recheck(&rt), (Some(RETIRE_WAIT_US), 1), "timer backs up the cursor watch");
+
+    // The cursor watch already advanced the fake clock by 2 ms.
+    rt.service();
+    assert_eq!(recheck(&rt), (Some(500), 2));
 
     // A delayed pass sees the second stamp but still cannot release the packet.
     stamp.store(0x200, Ordering::SeqCst);
-    advance_ms(RESOURCE_RETRY_MS as i64);
+    advance_ms(98);
     rt.service();
     assert!(pkt.outcome().is_none(), "a stamp alone cannot release the packet");
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 2);
+    let (armed, count) = recheck(&rt);
+    assert_eq!((armed, count), (Some(10_000), 3), "a long command is looked at every 10 ms");
 
     retired.store(2, Ordering::SeqCst);
-    advance_ms(RESOURCE_RETRY_MS as i64);
+    advance_ms(10);
     rt.service();
     assert_eq!(pkt.outcome(), Some(Ok(())));
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 2, "stop polling once drained");
+    assert_eq!(recheck(&rt), (None, 3), "stop polling once drained");
 
-    // A subsequent batch retires in one pass without arming more delayed work.
+    // A subsequent batch retires in one pass without arming the timer.
     let next = Packet::compute(mmu::Vm::new(4), 2);
     assert_eq!(rt.submit(next.clone()), Ok(()));
     stamp.store(0x400, Ordering::SeqCst);
     retired.store(4, Ordering::SeqCst);
     rt.service();
     assert_eq!(next.outcome(), Some(Ok(())));
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 2);
+    assert_eq!(recheck(&rt), (None, 3));
+    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 0);
     assert!(rt.healthy());
+
+    // Stopping with a command still running takes the timer away for good.
+    let hung = Packet::compute(mmu::Vm::new(5), 1);
+    assert_eq!(rt.submit(hung.clone()), Ok(()));
+    rt.service();
+    assert_eq!(recheck(&rt).1, 4);
+    let left = RECHECKS_DROPPED.load(Ordering::SeqCst);
+    rt.stop();
+    assert_eq!(RECHECKS_DROPPED.load(Ordering::SeqCst), left + 1);
+    assert_eq!(hung.outcome(), Some(Err(ENODEV)));
 }}
 
 fn test_compute_transient_ebusy_idle_and_running() {{
@@ -2194,6 +2278,7 @@ fn main() {{
     test_clpc_cap_holds_the_performance_ceiling();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
+    test_partial_irq_wakes_service_before_retry_timer();
     test_compute_tail_retirement_without_another_notification();
     test_compute_transient_ebusy_idle_and_running();
     test_render_persistent_ebusy_timeout_leaves_vm_and_runtime_healthy();
@@ -2211,7 +2296,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 21 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 22 cases passed");
 }}
 '''
 
