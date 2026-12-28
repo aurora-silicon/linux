@@ -9,6 +9,15 @@
 			#power-domain-cells = <0>;
 		};
 
+		other_pd: other-power {
+			#power-domain-cells = <0>;
+		};
+
+		sio_cpu_pd: sio-cpu-power {
+			#power-domain-cells = <0>;
+			power-domains = <&other_pd>, <&sio_pd>;
+		};
+
 		display_pd: display-power {
 			#power-domain-cells = <0>;
 		};
@@ -29,6 +38,12 @@
 			power-domains = <&sio_pd>;
 		};
 
+		sio-child {
+			compatible = "apple,t8140-sio", "apple,sio";
+			iommus = <&sio_dart 0>;
+			power-domains = <&sio_cpu_pd>;
+		};
+
 		admac {
 			compatible = "apple,t6050-display-admac";
 			iommus = <&display_dart 0>;
@@ -39,6 +54,12 @@
 			compatible = "apple,sio";
 			iommus = <&display_dart 0>;
 			power-domains = <&sio_pd>;
+		};
+
+		split-child {
+			compatible = "apple,t8140-sio", "apple,sio";
+			iommus = <&display_dart 0>;
+			power-domains = <&sio_cpu_pd>;
 		};
 
 		incomplete {
