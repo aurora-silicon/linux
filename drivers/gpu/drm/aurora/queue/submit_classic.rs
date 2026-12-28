@@ -10,10 +10,29 @@ pub(super) type ClassicRenderGuard<'a> = kernel::sync::lock::Guard<
     kernel::sync::lock::mutex::MutexBackend,
 >;
 
+/// Clean all entries appended by one command before publishing the head.
+/// The reserved command fits in at most five entries of a 256-entry ring.
+/// Adjacent entries usually share a cache line. Split only at the ring wrap.
+#[inline]
+fn clean_classic_ring(ring: &FwObj, ring_off: usize, start: u32, end: u32) {
+    let start = (start & 0xff) as usize;
+    let end = (end & 0xff) as usize;
+    if end > start {
+        ring.clean_range_nodsb(ring_off + start * 8, (end - start) * 8);
+    } else if end < start {
+        ring.clean_range_nodsb(ring_off + start * 8, (256 - start) * 8);
+        if end != 0 {
+            ring.clean_range_nodsb(ring_off, end * 8);
+        }
+    }
+}
+
+/// The caller cleans the appended span before publishing the new head.
+///
 /// # Safety
 /// `ring` must cover a 256-entry (`0x800` bytes) Classic work ring at `ring_off`.
 #[inline(always)]
-pub(super) unsafe fn push_classic_ring(ring: &FwObj, ring_off: usize, head: &mut u32, val: u64) {
+unsafe fn push_classic_ring(ring: &FwObj, ring_off: usize, head: &mut u32, val: u64) {
     let idx = (*head & 0xff) as usize;
     *head = (*head + 1) & 0xff;
     let off = ring_off + idx * 8;
@@ -21,14 +40,13 @@ pub(super) unsafe fn push_classic_ring(ring: &FwObj, ring_off: usize, head: &mut
     unsafe {
         core::ptr::write_volatile(ring.cpu.add(off).cast::<u64>(), val.to_le());
     }
-    ring.clean_range_nodsb(off, 8);
 }
 
 /// # Safety
 /// `bar_off + 0x40 <= work.size` and `ring` must cover a 256-entry ring at `ring_off`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn push_classic_barrier(
+unsafe fn push_classic_barrier(
     work: &FwObj, bar_off: usize, ring: &FwObj, ring_off: usize, head: &mut u32, wait_va: u64,
     wait_val: u32, wait_ev: u32, target_stamp: u32, initbm: bool,
 ) {
@@ -236,6 +254,7 @@ impl Queue {
         // SAFETY: ring lies inside `fw_cached`, threshold and qstate inside `fw_scratch`.
         unsafe {
             push_classic_ring(cached, CL_RING_OFF, &mut c_head, work_fw_va);
+            clean_classic_ring(cached, CL_RING_OFF, c_head_before, c_head);
             pipe.head = c_head;
             pipe.slot_head[cslot] = c_head;
             pipe.slot_used |= 1u64 << cslot;
@@ -606,6 +625,8 @@ impl Queue {
         unsafe {
             push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
             push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, prefs.fs_work);
+            clean_classic_ring(rgc, CL_R_TA_RING_OFF, ta_head_before, ta_head);
+            clean_classic_ring(rgc, CL_R_FS_RING_OFF, fs_head_before, fs_head);
             pipe.ta_head = ta_head;
             pipe.fs_head = fs_head;
             core::ptr::write_volatile(
