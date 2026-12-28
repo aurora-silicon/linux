@@ -2,6 +2,10 @@
 /* Included by macsmc.c; the command and SRAM transports are stubbed. */
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+#include <linux/sched/task.h>
 
 struct macsmc_test_context {
 	struct apple_smc smc;
@@ -10,6 +14,9 @@ struct macsmc_test_context {
 	int result;
 	unsigned int calls;
 	bool require_sram_lock;
+	bool require_polled;
+	atomic_t polled_missing;
+	unsigned int last_polled_count;
 	/* What the sleep tests saw, in order: keys read, values written, notices. */
 	u32 seen[8];
 	unsigned int seen_count;
@@ -29,6 +36,9 @@ static int macsmc_test_command(struct apple_smc *smc, u64 cmd, u64 arg,
 	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
 
 	KUNIT_EXPECT_TRUE(kunit_get_current_test(), mutex_is_locked(&smc->mutex));
+	ctx->last_polled_count = smc->polled_count;
+	if (ctx->require_polled && !smc->polled_count)
+		atomic_inc(&ctx->polled_missing);
 	ctx->calls++;
 	if (cmd == SMC_MSG_WRITE_KEY) {
 		ctx->last_write_key = arg;
@@ -52,6 +62,14 @@ static void macsmc_test_read_sram(struct apple_smc *smc, void *buf, size_t size)
 	memcpy(buf, ctx->shmem, size);
 }
 
+/* The J700's table */
+static const struct apple_smc_wake_reason macsmc_test_j700_reasons[] = {
+	{ 0, "pwrbtn" }, { 9, "ipd_touch" }, { 10, "lid" }, { 16, "ipd_kbd" },
+	{ 18, "charger" }, { 23, "wifibt" }, { 40, "acattach" }, { 41, "acdetach" },
+	{ 42, "USB-C_plug" }, { 43, "USB2_plug" }, { 44, "USB2_wake" }, { 45, "aupo" },
+	{ 48, "rtc" }, { }
+};
+
 static int macsmc_test_init(struct kunit *test)
 {
 	struct macsmc_test_context *ctx;
@@ -62,7 +80,7 @@ static int macsmc_test_init(struct kunit *test)
 	mutex_init(&ctx->smc.mutex);
 	ctx->smc.shmem.iomem = (void __iomem *)ctx->shmem;
 	ctx->smc.key_count = 3;
-	ctx->smc.wake_reasons = apple_smc_t8140_wake_reasons;
+	ctx->smc.wake_reasons = macsmc_test_j700_reasons;
 	test->priv = ctx;
 	kunit_activate_static_stub(test, apple_smc_cmd_locked, macsmc_test_command);
 	kunit_activate_static_stub(test, apple_smc_read_sram, macsmc_test_read_sram);
@@ -375,15 +393,16 @@ static void macsmc_wake_reason_test(struct kunit *test)
 				    sizeof(names));
 	KUNIT_EXPECT_STREQ(test, names, "wifibt USB-C_plug");
 
-	/* T8132's own numbering: its lid is bit 8, and bit 10 is nothing. */
-	ctx->smc.wake_reasons = apple_smc_t8132_wake_reasons;
-	apple_smc_wake_reason_names(&ctx->smc, BIT_ULL(8) | BIT_ULL(10) | BIT_ULL(13), names,
-				    sizeof(names));
-	KUNIT_EXPECT_STREQ(test, names, "lid wifibt");
-	KUNIT_EXPECT_EQ(test, apple_smc_wake_reason_bit(&ctx->smc, "lid"), 8);
-	KUNIT_EXPECT_EQ(test, apple_smc_wake_reason_bit(&ctx->smc, "ipd_touch"), -1);
+	/* A board that names none: nothing is recognised, and nothing guessed. */
+	ctx->smc.wake_reasons = apple_smc_no_wake_reasons;
+	KUNIT_EXPECT_EQ(test, apple_smc_wake_reason_names(&ctx->smc, ~0ULL, names, sizeof(names)),
+			0);
+	KUNIT_EXPECT_EQ(test, apple_smc_wake_reason_bit(&ctx->smc, "lid"), -1);
+	ctx->smc.wake_record = BIT_ULL(10);
+	KUNIT_EXPECT_FALSE(test, apple_smc_woken_for(&ctx->smc, "lid"));
+	KUNIT_EXPECT_FALSE(test, apple_smc_port_reasons_only(&ctx->smc, BIT_ULL(42)));
 
-	/* A device tree's own, here the J714s's: its SD reader at bit 9. */
+	/* Another board's numbering, here the J714s's: its lid at bit 8, its SD reader at bit 9. */
 	ctx->smc.wake_reasons = j714s;
 	apple_smc_wake_reason_names(&ctx->smc, BIT_ULL(8) | BIT_ULL(9) | BIT_ULL(10) | BIT_ULL(13),
 				    names, sizeof(names));
@@ -546,7 +565,6 @@ static void macsmc_dark_wake_no_policy_test(struct kunit *test)
 	kunit_activate_static_stub(test, apple_sleep_wake_smc_only,
 				   macsmc_test_wake_smc_only);
 	ctx->result = 4;
-	ctx->smc.dark_wake_mask = BIT_ULL(42) | BIT_ULL(23); /* USB-C_plug, wifibt */
 
 	/* Combined wake (PMGR reported non-SMC source too): must stay a full wake. */
 	macsmc_test_smc_woke_alone = false;
@@ -590,6 +608,156 @@ static void macsmc_dark_wake_no_policy_test(struct kunit *test)
 
 static const struct apple_sleep_smc_policy macsmc_test_policy;
 
+/* Only a number: nothing in these tests requests or consumes the interrupt. */
+static unsigned int macsmc_test_wake_irq(const struct apple_smc *smc)
+{
+	return 77;
+}
+
+/* The same rule on every board: only the bits' numbers come from its device tree. */
+static void macsmc_dark_wake_rule_test(struct kunit *test)
+{
+	static const struct apple_smc_wake_reason j775d[] = {
+		{ 0, "pwrbtn" }, { 9, "sdconn" }, { 12, "enet" }, { 13, "wifibt" }, { 35, "usb3" },
+		{ 40, "USB-C_plug" }, { 41, "USB2_plug" }, { 42, "USB2_wake" }, { 43, "aupo" },
+		{ 48, "rtc" }, { }
+	};
+	static const struct {
+		const struct apple_smc_wake_reason *reasons;
+		u64 record;
+		bool dark;
+	} cases[] = {
+		{ macsmc_test_j700_reasons, BIT_ULL(42), true },
+		{ macsmc_test_j700_reasons, BIT_ULL(23), true },
+		{ macsmc_test_j700_reasons, BIT_ULL(23) | BIT_ULL(42), false },
+		{ macsmc_test_j700_reasons, BIT_ULL(13), false },
+		{ macsmc_test_j700_reasons, BIT_ULL(0), false },
+		{ macsmc_test_j700_reasons, BIT_ULL(10), false },
+		{ macsmc_test_j700_reasons, BIT_ULL(18), false },
+		{ macsmc_test_j700_reasons, 0, false },
+		{ j775d, BIT_ULL(40), true },
+		{ j775d, BIT_ULL(13), true },
+		{ j775d, BIT_ULL(42), false },
+		{ j775d, BIT_ULL(23), false },
+		/* A board that names none: every wake is a full one. */
+		{ apple_smc_no_wake_reasons, BIT_ULL(42), false },
+		{ apple_smc_no_wake_reasons, BIT_ULL(23), false },
+	};
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev;
+	int i;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP or CONFIG_APPLE_SOC_SLEEP disabled");
+
+	dev = macsmc_test_attach_dev(test, ctx);
+	kunit_activate_static_stub(test, apple_sleep_wake_smc_only, macsmc_test_wake_smc_only);
+	kunit_activate_static_stub(test, apple_smc_wake_irq, macsmc_test_wake_irq);
+	macsmc_test_smc_woke_alone = true;
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		bool dark = cases[i].dark;
+
+		pm_suspend_clear_flags();
+		apple_sleep_reset_wake_state();
+		ctx->smc.dark_wakes = 0;
+		ctx->smc.radio_dark_wakes = 0;
+		ctx->smc.wake_reasons = cases[i].reasons;
+		ctx->smc.wake_record = cases[i].record;
+		apple_smc_dark_wake(&ctx->smc);
+		KUNIT_EXPECT_EQ_MSG(test, pm_dark_wake(), dark, "case %d", i);
+		KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, dark ? 1U : 0U);
+#ifdef CONFIG_SUSPEND
+		KUNIT_EXPECT_EQ(test, pm_dark_wake_irq, dark ? 77U : 0U);
+#endif
+	}
+
+	/* USB-C_plug's ends if a port reports a cable, the radio's doesn't. */
+	for (i = 0; i < 2; i++) {
+		pm_suspend_clear_flags();
+		pm_wakeup_clear(0);
+		apple_sleep_reset_wake_state();
+		ctx->smc.dark_wakes = 0;
+		ctx->smc.radio_dark_wakes = 0;
+		ctx->smc.wake_reasons = cases[i].reasons;
+		ctx->smc.wake_record = cases[i].record;
+		apple_smc_dark_wake(&ctx->smc);
+		KUNIT_EXPECT_EQ(test, ctx->smc.radio_dark_wakes, i == 1 ? 1U : 0U);
+		apple_sleep_plug_changed(dev);
+		pm_end_dark_wake();
+		KUNIT_EXPECT_EQ(test, pm_dark_wake(), i == 1);
+	}
+
+	/* With a radio wake armed, wifibt is a full wake and USB-C_plug still a dark one. */
+	pm_suspend_clear_flags();
+	pm_wakeup_clear(0);
+	apple_sleep_reset_wake_state();
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
+	ctx->smc.dark_wakes = 0;
+	ctx->smc.radio_dark_wakes = 0;
+	ctx->smc.wake_reasons = macsmc_test_j700_reasons;
+	ctx->smc.wake_record = BIT_ULL(23);
+	apple_smc_dark_wake(&ctx->smc);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
+	ctx->smc.wake_record = BIT_ULL(42);
+	apple_smc_dark_wake(&ctx->smc);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->smc.radio_dark_wakes, 0U);
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
+
+	/* The next wake in a row is a full one, also for the radio with its higher limit. */
+	pm_suspend_clear_flags();
+	ctx->smc.wake_record = BIT_ULL(23);
+	apple_smc_dark_wake(&ctx->smc);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+
+	macsmc_test_smc_woke_alone = false;
+	apple_sleep_reset_wake_state();
+	pm_wakeup_clear(0);
+	pm_suspend_clear_flags();
+}
+
+/*
+ * Another Mac on USB-C restarts twice in one sleep (J714s): the first wake is dark, the second a
+ * full one, and the next sleep starts at the first again. With the driver's own count throughout.
+ */
+static void macsmc_second_dark_wake_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev;
+	int sleep;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP or CONFIG_APPLE_SOC_SLEEP disabled");
+
+	dev = macsmc_test_attach_dev(test, ctx);
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
+	kunit_activate_static_stub(test, apple_sleep_wake_smc_only,
+				   macsmc_test_wake_smc_only);
+	ctx->result = 4;
+	ctx->record = BIT_ULL(42);
+	macsmc_test_smc_woke_alone = true;
+
+	for (sleep = 0; sleep < 2; sleep++) {
+		pm_suspend_clear_flags();
+		apple_smc_sleep_wake(&ctx->smc, false);
+		KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+		apple_smc_complete(dev);
+		KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 1U);
+
+		pm_suspend_clear_flags(); /* as before the sleep that follows a dark wake */
+		apple_smc_sleep_wake(&ctx->smc, false);
+		KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+		apple_smc_complete(dev);
+		KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
+	}
+
+	macsmc_test_smc_woke_alone = false;
+	pm_suspend_clear_flags();
+}
+
 /*
  * With an SMC sleep policy (T6030): an RTC alarm wake whose record still names the USB-C plug
  * of the wake before it stays a full wake; the SMC alone waking for the plug is still dark.
@@ -608,7 +776,6 @@ static void macsmc_dark_wake_policy_test(struct kunit *test)
 				   macsmc_test_wake_smc_only);
 	/* The policy path checks its writes (waka, pmVC): they answer 0. */
 	ctx->result = 0;
-	ctx->smc.dark_wake_mask = BIT_ULL(42); /* USB-C_plug */
 	ctx->smc.sleep_policy = &macsmc_test_policy;
 
 	/* The PMU's RTC alarm woke the SoC; MBSW still names USB-C_plug: a full wake. */
@@ -647,7 +814,6 @@ static void macsmc_stale_rtc_record_test(struct kunit *test)
 				   macsmc_test_wake_smc_only);
 	smc->saved_enabled = true;
 	smc->sleep_policy = &macsmc_test_policy;
-	smc->dark_wake_mask = BIT_ULL(23);
 	smc->wake_record = BIT_ULL(23);
 	smc->saved_wake = true;
 	smc->woken_done = true;
@@ -941,7 +1107,7 @@ static void macsmc_wifibt_wake_bit_test(struct kunit *test)
 							   BIT_ULL(63), "wifibt"));
 }
 
-/* Only a board's own table (apple,wake-reason-names) says the SMC relays the radio's wake. */
+/* The board's table says whether the SMC relays the radio's wake. */
 static void macsmc_radio_wake_relay_test(struct kunit *test)
 {
 	static const struct apple_smc_wake_reason no_wifibt[] = {
@@ -952,14 +1118,10 @@ static void macsmc_radio_wake_relay_test(struct kunit *test)
 	};
 	struct macsmc_test_context *ctx = test->priv;
 
-	/* The built-in fallback names wifibt (bit 23), but describes no board. */
-	ctx->smc.wake_reasons = apple_smc_t8140_wake_reasons;
-	ctx->smc.wake_reasons_described = false;
-	KUNIT_EXPECT_EQ(test, apple_smc_wake_reason_bit(&ctx->smc, "wifibt"), 23);
+	ctx->smc.wake_reasons = apple_smc_no_wake_reasons;
 	KUNIT_EXPECT_FALSE(test, apple_smc_radio_wake_relay(&ctx->smc));
 
 	ctx->smc.wake_reasons = no_wifibt;
-	ctx->smc.wake_reasons_described = true;
 	KUNIT_EXPECT_FALSE(test, apple_smc_radio_wake_relay(&ctx->smc));
 
 	ctx->smc.wake_reasons = with_wifibt;
@@ -1089,9 +1251,110 @@ static void macsmc_sleep_pmvc_refused_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
 }
 
+struct macsmc_noirq_worker_ctx {
+	struct kunit *test;
+	struct apple_smc *smc;
+	struct completion ready;
+	struct completion go;
+	struct completion done;
+	int err;
+};
+
+static int macsmc_noirq_worker_fn(void *data)
+{
+	struct macsmc_noirq_worker_ctx *w = data;
+	u8 val = 1;
+	int i;
+
+	current->kunit_test = w->test;
+	complete(&w->ready);
+	wait_for_completion(&w->go);
+	for (i = 0; i < 64; i++) {
+		int ret = apple_smc_write_noirq(w->smc, SMC_KEY(TEST), &val, sizeof(val));
+
+		if (ret < 0 && !w->err)
+			w->err = ret;
+	}
+	current->kunit_test = NULL;
+	complete(&w->done);
+	return 0;
+}
+
+static void macsmc_write_noirq_polled_refcount_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct macsmc_noirq_worker_ctx workers[2];
+	struct task_struct *tasks[2];
+	u8 val = 1;
+	int i;
+
+	ctx->result = sizeof(val);
+	ctx->require_polled = true;
+	atomic_set(&ctx->polled_missing, 0);
+
+	/*
+	 * Simulate two overlapping noirq writers: caller B enables polled mode
+	 * before caller A finishes and disables it. Caller B's subsequent write
+	 * must still execute in polled mode.
+	 */
+	apple_smc_set_polled(&ctx->smc, true);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 1U);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_smc_write_noirq(&ctx->smc, SMC_KEY(TEST), &val, sizeof(val)),
+			(int)sizeof(val));
+	KUNIT_EXPECT_EQ(test, ctx->last_polled_count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 1U);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_smc_write(&ctx->smc, SMC_KEY(TEST), &val, sizeof(val)),
+			(int)sizeof(val));
+	KUNIT_EXPECT_EQ(test, ctx->last_polled_count, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->polled_missing), 0);
+
+	apple_smc_set_polled(&ctx->smc, false);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
+
+	/* Exercise concurrent apple_smc_write_noirq() callers across threads. */
+	for (i = 0; i < ARRAY_SIZE(workers); i++) {
+		workers[i].test = test;
+		workers[i].smc = &ctx->smc;
+		workers[i].err = 0;
+		init_completion(&workers[i].ready);
+		init_completion(&workers[i].go);
+		init_completion(&workers[i].done);
+		tasks[i] = kthread_create(macsmc_noirq_worker_fn, &workers[i],
+					  "macsmc-noirq-%d", i);
+		KUNIT_ASSERT_FALSE(test, IS_ERR(tasks[i]));
+		get_task_struct(tasks[i]);
+		wake_up_process(tasks[i]);
+		KUNIT_ASSERT_NE(test,
+				wait_for_completion_timeout(&workers[i].ready,
+							    msecs_to_jiffies(1000)),
+				0UL);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(workers); i++)
+		complete(&workers[i].go);
+
+	for (i = 0; i < ARRAY_SIZE(workers); i++) {
+		KUNIT_EXPECT_NE(test,
+				wait_for_completion_timeout(&workers[i].done,
+							    msecs_to_jiffies(5000)),
+				0UL);
+		kthread_stop(tasks[i]);
+		put_task_struct(tasks[i]);
+		KUNIT_EXPECT_EQ(test, workers[i].err, 0);
+	}
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->polled_missing), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
+	KUNIT_CASE(macsmc_write_noirq_polled_refcount_test),
 	KUNIT_CASE(macsmc_key_index_test),
 	KUNIT_CASE(macsmc_key_error_test),
 	KUNIT_CASE(macsmc_short_value_test),
@@ -1115,6 +1378,8 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_post_suspend_test),
 	KUNIT_CASE(macsmc_dark_wake_no_policy_test),
+	KUNIT_CASE(macsmc_dark_wake_rule_test),
+	KUNIT_CASE(macsmc_second_dark_wake_test),
 	KUNIT_CASE(macsmc_dark_wake_policy_test),
 	KUNIT_CASE(macsmc_stale_rtc_record_test),
 	KUNIT_CASE(macsmc_dark_reentry_abort_test),

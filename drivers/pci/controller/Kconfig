@@ -91,6 +91,16 @@ config PCIE_APPLE_MSI
 	  MSIs for an Apple PCIe port that Linux drives as a generic ECAM
 	  host because the bootloader trained the link (T8142 Wi-Fi).
 
+config PCIE_APPLE_MSI_KUNIT_TEST
+	bool "KUnit tests for Apple PCIe MSI controller" if !KUNIT_ALL_TESTS
+	depends on PCIE_APPLE_MSI && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple PCIe MSI controller driver.
+	  Covers parent IRQ domain teardown for single- and multi-MSI
+	  vectors, invalid allocation counts, short fwspec rejection,
+	  and probe configuration bounds validation without hardware.
+
 config PCIE_APPLE_KUNIT_TEST
 	bool "KUnit tests for Apple PCIe host bridge" if !KUNIT_ALL_TESTS
 	depends on PCIE_APPLE && (KUNIT=y || (KUNIT=m && PCIE_APPLE=m))

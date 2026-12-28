@@ -1043,6 +1043,60 @@ static void pmp_fast_die_t8152_test(struct kunit *test)
 }
 
 /*
+ * The T6041 report as its PMP's table of PTD entries gives it: PMP-STATUS 1,
+ * SOC-DEV-PS-REQ 480, SOC-DEV-PS-ACK 488, SOC-DEV-DVFS 496 to 543, and
+ * FAST-DIE-CE 600 (E, P0, P1). An entry is read in 16 bytes from the base and
+ * written in 8 bytes from the update aperture.
+ */
+static void pmp_fast_die_t6041_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t6041-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die, 600 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die_lanes, 3);
+	KUNIT_EXPECT_TRUE(test, offs->fast_die_wide);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 480 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 480 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 488 * 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 496);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 543);
+	KUNIT_EXPECT_TRUE(test, offs->running_any);
+	KUNIT_EXPECT_TRUE(test, offs->defer_requests);
+	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
+}
+
+static void pmp_fast_die_t6050_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t6050-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die, 600 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die_lanes, 3);
+	KUNIT_EXPECT_TRUE(test, offs->fast_die_wide);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 480 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 480 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 488 * 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 496);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 543);
+	KUNIT_EXPECT_TRUE(test, offs->running_any);
+	KUNIT_EXPECT_TRUE(test, offs->defer_requests);
+	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
+}
+
+/*
  * After apple_pmp_report_mark_crashed_list() marks a report crashed on an
  * isolated list, apple_pmp_report_running() returns false even while the SRAM
  * status word still reads ready, and apple_pmp_report_set_state() returns
@@ -1576,12 +1630,75 @@ static void pmp_agx_lifecycle_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ctrl->state.timer_armed);
 }
 
+static void pmp_agx_pm_notify_restore_test(struct kunit *test)
+{
+	struct apple_pmp_agx_ctrl *ctrl;
+
+	ctrl = kunit_kzalloc(test, sizeof(*ctrl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+	spin_lock_init(&ctrl->lock);
+	mutex_init(&ctrl->lifecycle_mutex);
+	mutex_init(&ctrl->vote_mutex);
+	INIT_DELAYED_WORK(&ctrl->work, pmp_agx_noop_work);
+	ctrl->state.enabled = true;
+	ctrl->state.voted = true;
+	ctrl->state.idle_ms = AGX_VOTE_IDLE_MS_DEFAULT;
+	ctrl->state.users = 1;
+	ctrl->state.timer_armed = true;
+
+	/*
+	 * Hibernation restore prepare must withdraw the AGX vote, stop pending
+	 * reconcile work, and hold AGX_VOTE_STOP_PM before quiescing devices.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_agx_pm_notify_ctrl(ctrl, PM_RESTORE_PREPARE),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, ctrl->state.stop_mask, AGX_VOTE_STOP_PM);
+	KUNIT_EXPECT_FALSE(test, ctrl->state.voted);
+	KUNIT_EXPECT_FALSE(test, ctrl->state.timer_armed);
+
+	/*
+	 * An aborted restore delivers PM_POST_RESTORE, which must clear
+	 * AGX_VOTE_STOP_PM and re-arm reconcile work for active GPU users.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_agx_pm_notify_ctrl(ctrl, PM_POST_RESTORE),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, ctrl->state.stop_mask, 0U);
+	KUNIT_EXPECT_FALSE(test, agx_vote_stopped(&ctrl->state));
+	if (READ_ONCE(agx_vote)) {
+		KUNIT_EXPECT_TRUE(test, ctrl->state.timer_armed);
+		KUNIT_EXPECT_TRUE(test, ctrl->state.timer_immediate);
+	}
+
+	/* Independent GPU stop reason must remain active across PM_POST_RESTORE. */
+	scoped_guard(mutex, &ctrl->lifecycle_mutex)
+		apple_pmp_agx_release_locked(ctrl, AGX_VOTE_STOP_GPU);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_agx_pm_notify_ctrl(ctrl, PM_RESTORE_PREPARE),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, ctrl->state.stop_mask,
+			AGX_VOTE_STOP_GPU | AGX_VOTE_STOP_PM);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_agx_pm_notify_ctrl(ctrl, PM_POST_RESTORE),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, ctrl->state.stop_mask, AGX_VOTE_STOP_GPU);
+	KUNIT_EXPECT_FALSE(test, ctrl->state.timer_armed);
+
+	/* Drain isolated work before kunit frees ctrl. */
+	scoped_guard(mutex, &ctrl->lifecycle_mutex)
+		apple_pmp_agx_release_locked(ctrl, AGX_VOTE_STOP_GPU);
+	KUNIT_EXPECT_FALSE(test, ctrl->state.timer_armed);
+}
+
 static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_lanes_test),
 	KUNIT_CASE(pmp_fast_die_running_test),
 	KUNIT_CASE(pmp_fast_die_lookup_test),
 	KUNIT_CASE(pmp_fast_die_t6030_test),
 	KUNIT_CASE(pmp_fast_die_t6031_test),
+	KUNIT_CASE(pmp_fast_die_t6041_test),
+	KUNIT_CASE(pmp_fast_die_t6050_test),
 	KUNIT_CASE_PARAM(pmp_fast_die_status_test, pfd_fault_gen_params),
 	KUNIT_CASE(pmp_fast_die_t8132_test),
 	KUNIT_CASE(pmp_fast_die_t8142_test),
@@ -1589,6 +1706,7 @@ static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_report_mark_crashed_test),
 	KUNIT_CASE(pmp_agx_write_rep_test),
 	KUNIT_CASE(pmp_agx_lifecycle_test),
+	KUNIT_CASE(pmp_agx_pm_notify_restore_test),
 	KUNIT_CASE(pmp_report_crash_readers_test),
 	KUNIT_CASE(pmp_report_entry_rollback_test),
 	{}

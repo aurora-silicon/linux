@@ -156,6 +156,12 @@ SCHED_FEAT(UTIL_EST, true)
  */
 SCHED_FEAT(MISFIT_ROTATE, true)
 
+/*
+ * With energy aware scheduling, move a running task that its uclamp_max holds
+ * back from a big CPU to an idle smaller one that still reaches the cap.
+ */
+SCHED_FEAT(PUSH_CAPPED, true)
+
 SCHED_FEAT(LATENCY_WARN, false)
 
 /*

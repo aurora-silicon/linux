@@ -26,6 +26,23 @@ static struct device *pmp_device;
 static bool pmp_asleep;
 /* Terminal hibernation restore failure: keep the bridge failed closed. */
 static bool pmp_restore_failed;
+/* The firmware has crashed. Nothing restarts it before a reboot. */
+static bool pmp_crashed;
+
+/* From the RTKit crash callback, so without pmp_lock. */
+void apple_pmp_firmware_crashed(void)
+{
+	WRITE_ONCE(pmp_crashed, true);
+}
+
+/*
+ * A crashed PMP can't take part in a deep sleep: on T6050 the next one after a crash reset the
+ * SoC. Suspend-to-idle leaves the PMP alone, so the sleep goes there instead.
+ */
+static bool apple_pmp_vetoes_deep(struct device *dev)
+{
+	return READ_ONCE(pmp_crashed);
+}
 
 /*
  * After a hibernation restore the boot loader has cold-restarted the PMP
@@ -113,12 +130,21 @@ static struct notifier_block apple_pmp_pm_nb = {
 
 int apple_pmp_register(struct device *dev, const void *data)
 {
+	int ret;
+
 	scoped_guard(mutex, &pmp_lock) {
 		if (pmp_data)
 			return -EBUSY;
 		pmp_data = data;
 		pmp_device = dev;
 		pmp_restore_failed = false;
+	}
+	ret = devm_apple_sleep_deep_veto(dev, apple_pmp_vetoes_deep);
+	if (ret) {
+		guard(mutex)(&pmp_lock);
+		pmp_data = NULL;
+		pmp_device = NULL;
+		return ret;
 	}
 	/*
 	 * Outside pmp_lock: the notifier chain's lock is taken around the
@@ -386,7 +412,8 @@ static bool apple_pmp_commit_available(struct device *dev)
 	 * it sends the idle pair, disables mailbox receive, reads mailbox +0x0 once,
 	 * and lowers the PMP power word.
 	 */
-	if (!of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2")) {
+	if (!of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2") &&
+	    !of_device_is_compatible(dev->of_node, "apple,t6031-pmp-v2")) {
 		idx = of_property_match_string(dev->of_node, "reg-names", "asc");
 		asc = idx >= 0 ? of_iomap(dev->of_node, idx) : NULL;
 		if (!asc)
@@ -397,7 +424,8 @@ static bool apple_pmp_commit_available(struct device *dev)
 			iounmap(asc);
 		return false;
 	}
-	if (of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2")) {
+	if (of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2") ||
+	    of_device_is_compatible(dev->of_node, "apple,t6031-pmp-v2")) {
 		struct device_node *dart_np = of_parse_phandle(dev->of_node, "iommus", 0);
 
 		if (dart_np) {
@@ -425,7 +453,9 @@ static int apple_pmp_commit_prepare(struct device *dev)
 	 * Hold RX across T6030 sleep so an early HELLO stays queued until
 	 * apple-dart restores pmp_dart and RTKit is ready for a warm restart.
 	 */
-	if (of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2") && pmp_commit.rtk) {
+	if ((of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2") ||
+	     of_device_is_compatible(dev->of_node, "apple,t6031-pmp-v2")) &&
+	    pmp_commit.rtk) {
 		apple_rtkit_hold_rx(pmp_commit.rtk);
 		pmp_rx_held = true;
 	}
@@ -461,6 +491,9 @@ static int apple_pmp_suspend_late(struct device *dev)
 		return 0;
 	if (pmp_restore_failed)
 		return -EIO;
+	/* Crashed since the sleep began, or in the dark wake that this suspend follows. */
+	if (READ_ONCE(pmp_crashed))
+		return dev_err_probe(dev, -EIO, "firmware has crashed: refusing the sleep\n");
 	if (pmp_asleep)
 		return 0;
 	if (apple_pmp_stop_late(dev)) {

@@ -114,6 +114,17 @@
 			apple,thermal-pressure-key = "mTPL";
 			/* macsmc_soc_die: the SoC hotspot the SMC computes (TCMb, 47.8 C at idle) */
 			apple,soc-die-keys = "TCMb";
+			apple,fan-guard-keys = "TCMb";
+			apple,fan-guard-millicelsius = <100000>;
+			apple,fan-guard-hysteresis-millicelsius = <10000>;
+			/*
+			 * SoC die limits from the ADT /arm-io/pmp0/iop-pmp0-nub
+			 * (live J714s, J716c, K114s, K116s ADTs): fast-die-ctrl-ts-avg-temp
+			 * is 100 C (0x640000 in Q16.16) and lts-config carries the 110 C
+			 * hot limit (0x6e).
+			 */
+			apple,soc-die-passive-millicelsius = <100000>;
+			apple,soc-die-hot-millicelsius = <110000>;
 		};
 
 		/*
@@ -328,10 +339,10 @@
 			apple,smc = <&smc>;
 			/*
 			 * The ANE engine speed follows the P cluster (PACC_ANE),
-			 * plateauing from 3.648 GHz (higher OPPs add power with
+			 * plateauing from 4.188 GHz (higher OPPs add power with
 			 * no further ANE speedup).
 			 */
-			apple,ane-cpu-opp = <&t6050_p_opp_3648>;
+			apple,ane-cpu-opp = <&t6050_p_opp_4188>;
 			/*
 			 * T6050 GPU busy-share memory-state ladder (common across
 			 * M5 Pro/Max/Ultra die 0): DCS 1, 2, 4, 6 and fabric
@@ -810,8 +821,9 @@
 
 	/*
 	 * AUSS, ADT gate 63 (+0x248), parent FAB5_SOC: the shared parent of die 0's
-	 * router CIO_AUSS domains. Its other users are not described, so Linux never
-	 * turns it off under them.
+	 * router CIO_AUSS domains. The boot loader leaves it power-gated, and every
+	 * enabled consumer holds it through its CIO_AUSS subdomain, so genpd powers
+	 * it on only while a USB4 router is active.
 	 */
 	ps_auss: power-controller@248 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -819,7 +831,6 @@
 		label = "auss";
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
-		apple,always-on;
 	};
 
 	/*
@@ -996,31 +1007,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		power-domains = <&ps_atc3_common>, <&ps_atc3_usb_aon>;
-	};
-};
-
-/*
- * DisplayPort out through ATC2: die 0's dcpext0 route (crossbar index 0, typec-dptx-phys 2).
- * The board links the route to its connector.
- */
-&dcpext0 {
-	apple,connector-type = "USB-C";
-	apple,dptx-die = <0>;
-	apple,typec-dptx-phys = <2>;
-	apple,typec-mux-indices = <0>;
-	phys = <&atc2_phy 6>;
-	phy-names = "typec0";
-	mux-controls = <&atc2_xbar 0>;
-	mux-control-names = "typec0";
-
-	typec-routes {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		route@0 {
-			reg = <0>;
-			mode-switch;
-		};
 	};
 };
 

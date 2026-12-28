@@ -519,6 +519,16 @@ struct brcmf_fws_info {
 static int brcmf_fws_get_tlv_len(struct brcmf_fws_info *fws,
 				 enum brcmf_fws_tlv_type id)
 {
+	if (id == BRCMF_FWS_TYPE_TXSTATUS)
+		return BRCMF_FWS_TYPE_TXSTATUS_LEN +
+		       (BRCMF_FWS_MODE_GET_REUSESEQ(fws->mode) ?
+			BRCMF_FWS_TYPE_SEQ_LEN : 0);
+	if (id == BRCMF_FWS_TYPE_COMP_TXSTATUS)
+		return BRCMF_FWS_TYPE_TXSTATUS_LEN +
+		       (BRCMF_FWS_MODE_GET_REUSESEQ(fws->mode) ?
+			BRCMF_FWS_TYPE_SEQ_LEN : 0) +
+		       BRCMF_FWS_TYPE_COMP_TXSTATUS_LEN;
+
 	switch (id) {
 	BRCMF_FWS_TLV_DEFLIST
 	default:
@@ -633,11 +643,12 @@ static void brcmf_fws_psq_flush(struct brcmf_fws_info *fws, struct pktq *q,
 		skb = brcmu_pktq_pdeq_match(q, prec, matchfn, &ifidx);
 		while (skb) {
 			hslot = brcmf_skb_htod_tag_get_field(skb, HSLOT);
-			hi = &fws->hanger.items[hslot];
-			WARN_ON(skb != hi->pkt);
-			hi->state = BRCMF_FWS_HANGER_ITEM_STATE_FREE;
-			brcmf_fws_hanger_poppkt(&fws->hanger, hslot, &skb,
-						true);
+			if (hslot < BRCMF_FWS_HANGER_MAXITEMS) {
+				hi = &fws->hanger.items[hslot];
+				WARN_ON(skb != hi->pkt);
+				brcmf_fws_hanger_poppkt(&fws->hanger, hslot,
+							&skb, true);
+			}
 			brcmu_pkt_buf_free_skb(skb);
 			skb = brcmu_pktq_pdeq_match(q, prec, matchfn, &ifidx);
 		}
@@ -679,6 +690,7 @@ static void brcmf_fws_hanger_cleanup(struct brcmf_fws_info *fws,
 					brcmu_pkt_buf_free_skb(skb);
 				h->items[i].state =
 					BRCMF_FWS_HANGER_ITEM_STATE_FREE;
+				h->items[i].pkt = NULL;
 			}
 		}
 	}
@@ -823,9 +835,12 @@ static void brcmf_fws_bus_txq_cleanup(struct brcmf_fws_info *fws,
 		skb = brcmu_pktq_pdeq_match(txq, prec, fn, &ifidx);
 		while (skb) {
 			hslot = brcmf_skb_htod_tag_get_field(skb, HSLOT);
-			hi = &fws->hanger.items[hslot];
-			WARN_ON(skb != hi->pkt);
-			hi->state = BRCMF_FWS_HANGER_ITEM_STATE_FREE;
+			if (hslot < BRCMF_FWS_HANGER_MAXITEMS) {
+				hi = &fws->hanger.items[hslot];
+				WARN_ON(skb != hi->pkt);
+				brcmf_fws_hanger_poppkt(&fws->hanger, hslot,
+							&skb, true);
+			}
 			brcmu_pkt_buf_free_skb(skb);
 			skb = brcmu_pktq_pdeq_match(txq, prec, fn, &ifidx);
 		}
@@ -1121,9 +1136,10 @@ fail:
 }
 
 static int brcmf_fws_request_indicate(struct brcmf_fws_info *fws, u8 type,
-				      u8 *data)
+				      u8 *data, u8 len)
 {
 	struct brcmf_fws_mac_descriptor *entry;
+	u8 ac_bitmap;
 
 	entry = &fws->desc.nodes[data[1] & 0x1F];
 	if (!entry->occupied) {
@@ -1134,16 +1150,17 @@ static int brcmf_fws_request_indicate(struct brcmf_fws_info *fws, u8 type,
 		return -ESRCH;
 	}
 
+	ac_bitmap = len >= 3 ? data[2] : 0xff;
 	brcmf_dbg(TRACE, "%s (%d): %s cnt %d bmp %d\n",
 		  brcmf_fws_get_tlv_name(type), type, entry->name,
-		  data[0], data[2]);
+		  data[0], ac_bitmap);
 	brcmf_fws_lock(fws);
 	if (type == BRCMF_FWS_TYPE_MAC_REQUEST_CREDIT)
 		entry->requested_credit = data[0];
 	else
 		entry->requested_packet = data[0];
 
-	entry->ac_bitmap = data[2];
+	entry->ac_bitmap = ac_bitmap;
 	brcmf_fws_unlock(fws);
 	return BRCMF_FWS_RET_OK_SCHEDULE;
 }
@@ -1644,6 +1661,8 @@ static void brcmf_rxreorder_get_skb_list(struct brcmf_ampdu_rx_reorder *rfi,
 					 u8 start, u8 end,
 					 struct sk_buff_head *skb_list)
 {
+	unsigned int count = 0;
+
 	/* initialize return list */
 	__skb_queue_head_init(skb_list);
 
@@ -1651,6 +1670,9 @@ static void brcmf_rxreorder_get_skb_list(struct brcmf_ampdu_rx_reorder *rfi,
 		brcmf_dbg(INFO, "no packets in reorder queue\n");
 		return;
 	}
+
+	if (start > rfi->max_idx || end > rfi->max_idx)
+		return;
 
 	do {
 		if (rfi->pktslots[start]) {
@@ -1660,6 +1682,8 @@ static void brcmf_rxreorder_get_skb_list(struct brcmf_ampdu_rx_reorder *rfi,
 		start++;
 		if (start > rfi->max_idx)
 			start = 0;
+		if (++count > (unsigned int)rfi->max_idx + 1)
+			break;
 	} while (start != end);
 	rfi->pend_pkts -= skb_queue_len(skb_list);
 }
@@ -1723,6 +1747,10 @@ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
 		rfi->max_idx = max_idx;
 	}
 	if (flags & BRCMF_RXREORDER_NEW_HOLE)  {
+		max_idx = reorder_data[BRCMF_RXREORDER_MAXIDX_OFFSET];
+		cur_idx = reorder_data[BRCMF_RXREORDER_CURIDX_OFFSET];
+		exp_idx = reorder_data[BRCMF_RXREORDER_EXPIDX_OFFSET];
+
 		if (rfi->pend_pkts) {
 			brcmf_rxreorder_get_skb_list(rfi, rfi->exp_idx,
 						     rfi->exp_idx,
@@ -1731,9 +1759,33 @@ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
 		} else {
 			__skb_queue_head_init(&reorder_list);
 		}
-		rfi->cur_idx = reorder_data[BRCMF_RXREORDER_CURIDX_OFFSET];
-		rfi->exp_idx = reorder_data[BRCMF_RXREORDER_EXPIDX_OFFSET];
-		rfi->max_idx = reorder_data[BRCMF_RXREORDER_MAXIDX_OFFSET];
+		if (cur_idx > max_idx || exp_idx > max_idx) {
+			bphy_err(drvr, "flow-%d: invalid new hole indices cur=%u exp=%u max=%u\n",
+				 flow_id, cur_idx, exp_idx, max_idx);
+			__skb_queue_tail(&reorder_list, pkt);
+			goto netif_rx;
+		}
+		if (max_idx != rfi->max_idx) {
+			struct brcmf_ampdu_rx_reorder *new_rfi;
+
+			new_rfi = kzalloc_flex(*new_rfi, pktslots,
+					       max_idx + 1, GFP_ATOMIC);
+			if (!new_rfi) {
+				bphy_err(drvr, "failed to realloc buffer\n");
+				__skb_queue_tail(&reorder_list, pkt);
+				goto netif_rx;
+			}
+			kfree(rfi);
+			rfi = new_rfi;
+			ifp->drvr->reorder_flows[flow_id] = rfi;
+		}
+		rfi->cur_idx = cur_idx;
+		rfi->exp_idx = exp_idx;
+		rfi->max_idx = max_idx;
+		if (rfi->pktslots[rfi->cur_idx]) {
+			brcmu_pkt_buf_free_skb(rfi->pktslots[rfi->cur_idx]);
+			rfi->pend_pkts--;
+		}
 		rfi->pktslots[rfi->cur_idx] = pkt;
 		rfi->pend_pkts++;
 		brcmf_dbg(DATA, "flow-%d: new hole %d (%d), pending %d\n",
@@ -1742,6 +1794,13 @@ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
 		cur_idx = reorder_data[BRCMF_RXREORDER_CURIDX_OFFSET];
 		exp_idx = reorder_data[BRCMF_RXREORDER_EXPIDX_OFFSET];
 
+		if (cur_idx > rfi->max_idx || exp_idx > rfi->max_idx) {
+			bphy_err(drvr, "flow-%d: invalid indices cur=%u exp=%u max=%u\n",
+				 flow_id, cur_idx, exp_idx, rfi->max_idx);
+			brcmf_netif_rx(ifp, pkt);
+			return;
+		}
+
 		if ((exp_idx == rfi->exp_idx) && (cur_idx != rfi->exp_idx)) {
 			/* still in the current hole */
 			/* enqueue the current on the buffer chain */
@@ -1749,6 +1808,7 @@ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
 				brcmf_dbg(INFO, "HOLE: ERROR buffer pending..free it\n");
 				brcmu_pkt_buf_free_skb(rfi->pktslots[cur_idx]);
 				rfi->pktslots[cur_idx] = NULL;
+				rfi->pend_pkts--;
 			}
 			rfi->pktslots[cur_idx] = pkt;
 			rfi->pend_pkts++;
@@ -1766,6 +1826,7 @@ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
 				brcmf_dbg(INFO, "error buffer pending..free it\n");
 				brcmu_pkt_buf_free_skb(rfi->pktslots[cur_idx]);
 				rfi->pktslots[cur_idx] = NULL;
+				rfi->pend_pkts--;
 			}
 			rfi->pktslots[cur_idx] = pkt;
 			rfi->pend_pkts++;
@@ -1802,6 +1863,10 @@ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
 			if (exp_idx == ((cur_idx + 1) % (rfi->max_idx + 1))) {
 				__skb_queue_tail(&reorder_list, pkt);
 			} else {
+				if (rfi->pktslots[cur_idx]) {
+					brcmu_pkt_buf_free_skb(rfi->pktslots[cur_idx]);
+					rfi->pend_pkts--;
+				}
 				rfi->pktslots[cur_idx] = pkt;
 				rfi->pend_pkts++;
 			}
@@ -1811,6 +1876,12 @@ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
 	} else {
 		/* explicitly window move updating the expected index */
 		exp_idx = reorder_data[BRCMF_RXREORDER_EXPIDX_OFFSET];
+		if (exp_idx > rfi->max_idx) {
+			bphy_err(drvr, "flow-%d: invalid exp_idx=%u max=%u\n",
+				 flow_id, exp_idx, rfi->max_idx);
+			brcmf_netif_rx(ifp, pkt);
+			return;
+		}
 
 		brcmf_dbg(DATA, "flow-%d (0x%x): change expected: %d -> %d\n",
 			  flow_id, flags, rfi->exp_idx, exp_idx);
@@ -1847,13 +1918,13 @@ void brcmf_fws_hdrpull(struct brcmf_if *ifp, s16 siglen, struct sk_buff *skb)
 	brcmf_dbg(HDRS, "enter: ifidx %d, skblen %u, sig %d\n",
 		  ifp->ifidx, skb->len, siglen);
 
+	if (siglen <= 0)
+		return;
+
 	WARN_ON(siglen > skb->len);
 
 	if (siglen > skb->len)
 		siglen = skb->len;
-
-	if (!siglen)
-		return;
 	/* if flow control disabled, skip to packet data and leave */
 	if ((!fws) || (!fws->fw_signals)) {
 		skb_pull(skb, siglen);
@@ -1877,6 +1948,8 @@ void brcmf_fws_hdrpull(struct brcmf_if *ifp, s16 siglen, struct sk_buff *skb)
 			data_len -= 1;
 			continue;
 		}
+		if (data_len < 2)
+			break;
 		len = signal_data[1];
 		data = signal_data + 2;
 
@@ -1912,7 +1985,7 @@ void brcmf_fws_hdrpull(struct brcmf_if *ifp, s16 siglen, struct sk_buff *skb)
 			break;
 		case BRCMF_FWS_TYPE_MAC_REQUEST_CREDIT:
 		case BRCMF_FWS_TYPE_MAC_REQUEST_PACKET:
-			err = brcmf_fws_request_indicate(fws, type, data);
+			err = brcmf_fws_request_indicate(fws, type, data, len);
 			break;
 		case BRCMF_FWS_TYPE_TXSTATUS:
 		case BRCMF_FWS_TYPE_COMP_TXSTATUS:
@@ -2511,3 +2584,260 @@ void brcmf_fws_bus_blocked(struct brcmf_pub *drvr, bool flow_blocked)
 			fws->stats.bus_flow_block++;
 	}
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+
+static const struct brcmf_bus_ops brcmf_fws_kunit_bus_ops = {};
+
+static struct sk_buff *brcmf_fws_kunit_alloc_skb(struct kunit *test,
+						 const u8 *data, size_t len)
+{
+	struct sk_buff *skb = alloc_skb(max_t(size_t, len, 64), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	if (data && len)
+		skb_put_data(skb, data, len);
+	return skb;
+}
+
+static void brcmf_fws_tlv_len_and_hdrpull_test(struct kunit *test)
+{
+	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
+	struct brcmf_bus *bus;
+	struct brcmf_proto *proto;
+	struct brcmf_mp_device *settings;
+	struct brcmf_if *ifp;
+	struct brcmf_fws_info *fws;
+	struct sk_buff *skb;
+	/* Truncated COMP_TXSTATUS TLV (len=1) padded with safe trailing bytes. */
+	static const u8 trunc_comp_txs[] = {
+		BRCMF_FWS_TYPE_COMP_TXSTATUS, 1, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	};
+	/* 2-byte MAC_REQUEST_CREDIT TLV followed by sentinel byte 0x42. */
+	static const u8 req_credit_2b[] = {
+		BRCMF_FWS_TYPE_MAC_REQUEST_CREDIT, 2, 3, 1,
+		0x42, 0x00, 0x00, 0x00,
+	};
+	int err;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+
+	bus->ops = &brcmf_fws_kunit_bus_ops;
+	bus->drvr = drvr;
+	drvr->bus_if = bus;
+	drvr->proto = proto;
+	drvr->settings = settings;
+	drvr->wiphy = wiphy;
+	settings->fcmode = BRCMF_FWS_FCMODE_NONE;
+	ifp->drvr = drvr;
+	ifp->ifidx = 0;
+
+	err = brcmf_proto_bcdc_attach(drvr);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	err = drvr->proto->init_done(drvr);
+	KUNIT_ASSERT_EQ(test, err, 0);
+
+	fws = drvr_to_fws(drvr);
+	KUNIT_ASSERT_NOT_NULL(test, fws);
+	fws->fw_signals = true;
+
+	/* Verify required TLV lengths with and without REUSESEQ. */
+	fws->mode = 0;
+	KUNIT_EXPECT_EQ(test, brcmf_fws_get_tlv_len(fws, BRCMF_FWS_TYPE_TXSTATUS),
+			BRCMF_FWS_TYPE_TXSTATUS_LEN);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fws_get_tlv_len(fws, BRCMF_FWS_TYPE_COMP_TXSTATUS),
+			BRCMF_FWS_TYPE_TXSTATUS_LEN +
+			BRCMF_FWS_TYPE_COMP_TXSTATUS_LEN);
+
+	BRCMF_FWS_MODE_SET_REUSESEQ(fws->mode, 1);
+	KUNIT_EXPECT_EQ(test, brcmf_fws_get_tlv_len(fws, BRCMF_FWS_TYPE_TXSTATUS),
+			BRCMF_FWS_TYPE_TXSTATUS_LEN + BRCMF_FWS_TYPE_SEQ_LEN);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fws_get_tlv_len(fws, BRCMF_FWS_TYPE_COMP_TXSTATUS),
+			BRCMF_FWS_TYPE_TXSTATUS_LEN + BRCMF_FWS_TYPE_SEQ_LEN +
+			BRCMF_FWS_TYPE_COMP_TXSTATUS_LEN);
+	fws->mode = 0;
+
+	/* Truncated COMP_TXSTATUS must fail TLV parsing instead of OOB read. */
+	skb = brcmf_fws_kunit_alloc_skb(test, trunc_comp_txs,
+					sizeof(trunc_comp_txs));
+	fws->stats.tlv_parse_failed = 0;
+	brcmf_fws_hdrpull(ifp, 3, skb);
+	KUNIT_EXPECT_EQ(test, fws->stats.tlv_parse_failed, 1U);
+	kfree_skb(skb);
+
+	/* 2-byte MAC_REQUEST_CREDIT must not read sentinel byte 0x42 at data[2]. */
+	fws->desc.nodes[1].occupied = 1;
+	fws->desc.nodes[1].ac_bitmap = 0;
+	skb = brcmf_fws_kunit_alloc_skb(test, req_credit_2b,
+					sizeof(req_credit_2b));
+	brcmf_fws_hdrpull(ifp, 4, skb);
+	KUNIT_EXPECT_EQ(test, fws->desc.nodes[1].requested_credit, (u8)3);
+	KUNIT_EXPECT_NE(test, fws->desc.nodes[1].ac_bitmap, (u8)0x42);
+	KUNIT_EXPECT_EQ(test, fws->desc.nodes[1].ac_bitmap, (u8)0xff);
+	kfree_skb(skb);
+
+	brcmf_proto_bcdc_detach(drvr);
+}
+
+static void brcmf_fws_kunit_set_reorder(struct sk_buff *skb, u8 *buf,
+					u8 flow_id, u8 max_idx, u8 flags,
+					u8 cur_idx, u8 exp_idx)
+{
+	struct brcmf_skb_reorder_data *rd =
+		(struct brcmf_skb_reorder_data *)skb->cb;
+
+	memset(buf, 0, BRCMF_FWS_TYPE_HOST_REORDER_RXPKTS_LEN);
+	buf[BRCMF_RXREORDER_FLOWID_OFFSET] = flow_id;
+	buf[BRCMF_RXREORDER_MAXIDX_OFFSET] = max_idx;
+	buf[BRCMF_RXREORDER_FLAGS_OFFSET] = flags;
+	buf[BRCMF_RXREORDER_CURIDX_OFFSET] = cur_idx;
+	buf[BRCMF_RXREORDER_EXPIDX_OFFSET] = exp_idx;
+	rd->reorder = buf;
+}
+
+static void brcmf_fws_rxreorder_bounds_and_pend_pkts_test(struct kunit *test)
+{
+	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
+	struct brcmf_mp_device *settings;
+	struct brcmf_if *ifp;
+	struct net_device *ndev;
+	struct brcmf_ampdu_rx_reorder *rfi, *old_rfi;
+	struct sk_buff *pkt;
+	u8 rd_buf[BRCMF_FWS_TYPE_HOST_REORDER_RXPKTS_LEN];
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	ndev = kunit_kzalloc(test, sizeof(*ndev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+
+	drvr->settings = settings;
+	drvr->wiphy = wiphy;
+	ifp->drvr = drvr;
+	ifp->ndev = ndev;
+
+	/* Duplicate slot replacement must keep pend_pkts accurate. */
+	pkt = brcmf_fws_kunit_alloc_skb(test, NULL, 64);
+	brcmf_fws_kunit_set_reorder(pkt, rd_buf, 1, 7,
+				    BRCMF_RXREORDER_NEW_HOLE, 3, 1);
+	brcmf_fws_rxreorder(ifp, pkt);
+	KUNIT_ASSERT_NOT_NULL(test, drvr->reorder_flows[1]);
+	KUNIT_EXPECT_EQ(test, drvr->reorder_flows[1]->pend_pkts, (u8)1);
+
+	pkt = brcmf_fws_kunit_alloc_skb(test, NULL, 64);
+	brcmf_fws_kunit_set_reorder(pkt, rd_buf, 1, 7,
+				    BRCMF_RXREORDER_CURIDX_VALID, 3, 1);
+	brcmf_fws_rxreorder(ifp, pkt);
+	KUNIT_EXPECT_EQ(test, drvr->reorder_flows[1]->pend_pkts, (u8)1);
+
+	/* Clean up flow 1. */
+	pkt = brcmf_fws_kunit_alloc_skb(test, NULL, 64);
+	brcmf_fws_kunit_set_reorder(pkt, rd_buf, 1, 7,
+				    BRCMF_RXREORDER_DEL_FLOW, 0, 0);
+	brcmf_fws_rxreorder(ifp, pkt);
+	KUNIT_EXPECT_NULL(test, drvr->reorder_flows[1]);
+
+	/*
+	 * Pre-allocate extra guard slots so an unpatched OOB write to slot 5
+	 * fails the assertion cleanly without corrupting slab metadata.
+	 */
+	rfi = kzalloc_flex(*rfi, pktslots, 16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rfi);
+	rfi->max_idx = 3;
+	rfi->exp_idx = 1;
+	drvr->reorder_flows[2] = rfi;
+
+	/* Out-of-bounds cur_idx > max_idx must be rejected. */
+	pkt = brcmf_fws_kunit_alloc_skb(test, NULL, 64);
+	brcmf_fws_kunit_set_reorder(pkt, rd_buf, 2, 3,
+				    BRCMF_RXREORDER_CURIDX_VALID, 5, 1);
+	brcmf_fws_rxreorder(ifp, pkt);
+	KUNIT_EXPECT_NULL(test, rfi->pktslots[5]);
+	KUNIT_EXPECT_EQ(test, rfi->pend_pkts, (u8)0);
+	if (rfi->pktslots[5]) {
+		kfree_skb(rfi->pktslots[5]);
+		rfi->pktslots[5] = NULL;
+		rfi->pend_pkts = 0;
+	}
+
+	/* NEW_HOLE with larger max_idx must reallocate rfi instead of OOB. */
+	old_rfi = rfi;
+	pkt = brcmf_fws_kunit_alloc_skb(test, NULL, 64);
+	brcmf_fws_kunit_set_reorder(pkt, rd_buf, 2, 7,
+				    BRCMF_RXREORDER_NEW_HOLE, 6, 5);
+	brcmf_fws_rxreorder(ifp, pkt);
+	KUNIT_EXPECT_PTR_NE(test, drvr->reorder_flows[2], old_rfi);
+	KUNIT_ASSERT_NOT_NULL(test, drvr->reorder_flows[2]);
+	KUNIT_EXPECT_EQ(test, drvr->reorder_flows[2]->max_idx, (u8)7);
+
+	/* Clean up flow 2. */
+	pkt = brcmf_fws_kunit_alloc_skb(test, NULL, 64);
+	brcmf_fws_kunit_set_reorder(pkt, rd_buf, 2, 7,
+				    BRCMF_RXREORDER_DEL_FLOW, 0, 0);
+	brcmf_fws_rxreorder(ifp, pkt);
+	KUNIT_EXPECT_NULL(test, drvr->reorder_flows[2]);
+}
+
+static void brcmf_fws_psq_flush_hanger_pop_test(struct kunit *test)
+{
+	struct brcmf_fws_info *fws;
+	struct pktq q;
+	struct sk_buff *skb;
+	int err;
+
+	fws = kunit_kzalloc(test, sizeof(*fws), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fws);
+	brcmf_fws_hanger_init(&fws->hanger);
+	brcmu_pktq_init(&q, 2, 8);
+
+	skb = brcmf_fws_kunit_alloc_skb(test, NULL, 64);
+	err = brcmf_fws_hanger_pushpkt(&fws->hanger, skb, 0);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	brcmf_skb_htod_tag_set_field(skb, HSLOT, 0);
+	KUNIT_ASSERT_NOT_NULL(test, brcmu_pktq_penq(&q, 0, skb));
+
+	brcmf_fws_psq_flush(fws, &q, -1);
+	KUNIT_EXPECT_EQ(test, fws->hanger.failed_to_pop, 0U);
+	KUNIT_EXPECT_EQ(test, fws->hanger.popped, 1U);
+	KUNIT_EXPECT_EQ(test, fws->hanger.items[0].state,
+			BRCMF_FWS_HANGER_ITEM_STATE_FREE);
+	KUNIT_EXPECT_NULL(test, fws->hanger.items[0].pkt);
+}
+
+static struct kunit_case brcmf_fwsignal_kunit_cases[] = {
+	KUNIT_CASE(brcmf_fws_tlv_len_and_hdrpull_test),
+	KUNIT_CASE(brcmf_fws_rxreorder_bounds_and_pend_pkts_test),
+	KUNIT_CASE(brcmf_fws_psq_flush_hanger_pop_test),
+	{}
+};
+
+static struct kunit_suite brcmf_fwsignal_kunit_suite = {
+	.name = "brcmfmac-fwsignal",
+	.test_cases = brcmf_fwsignal_kunit_cases,
+};
+
+kunit_test_suite(brcmf_fwsignal_kunit_suite);
+#endif

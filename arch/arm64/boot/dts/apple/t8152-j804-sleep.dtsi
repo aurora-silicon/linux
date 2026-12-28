@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Opt-in suspend-to-RAM description for the 14-inch M6 MacBook Pro (J804 / T8152).
+ * Included at the end of t8152-j804.dts, after the nodes it refers to.
+ *
+ * The profile in drivers/soc/apple/sleep-t8152.h is marked untested: s2idle
+ * remains the default, deep sleep is only offered with apple_sleep.deep=1, and
+ * physical commit requires apple_sleep.untested_commit=1 until full commit/wake
+ * cycles are qualified on J804 hardware (no apple,sleep-tested).
+ */
+
+#include "t8152-sleep.dtsi"
+
+&sleep {
+	/*
+	 * J804 ADT /arm-io/soc-misc ap-wake-sources:
+	 * NUB.SPMI0.SW3 (165), SMC.CPUWakeupAP (181),
+	 * SMC.OutboxNotEmpty (237), MTP.OutboxNotEmpty (48).
+	 */
+	apple,wake-enable = <165 181 237 48>;
+	apple,display-coprocessors = <&dcp>, <&dcpext_iboot>, <&dcpext1_iboot>;
+	/* J804 ADT /arm-io/gpio0 no-restore-gpio-pins */
+	apple,pinctrl-skip-pins = <78 140 141 198 208>;
+};

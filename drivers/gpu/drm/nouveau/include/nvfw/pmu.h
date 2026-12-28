@@ -52,6 +52,8 @@ struct nv_pmu_args_gp102 {
 #define NV_PMU_UNIT_CLK                                                    0x0d
 #define NV_PMU_UNIT_VOLT                                                   0x0e
 #define NV_PMU_UNIT_INIT_DGPU                                              0x0f
+#define NV_PMU_UNIT_FAN                                                    0x12
+#define NV_PMU_UNIT_PERF                                                   0x13
 #define NV_PMU_UNIT_THERM                                                  0x14
 #define NV_PMU_UNIT_PMGR                                                   0x18
 
@@ -274,6 +276,28 @@ struct nv_pmu_acr_bootstrap_multiple_falcons_cmd {
 struct nv_pmu_acr_bootstrap_multiple_falcons_msg {
 	struct nv_pmu_acr_msg msg;
 	u32 falcon_mask;
+};
+
+/* PERF board-object group: VFE variables, exchanged in the super-surface. */
+#define NV_PMU_PERF_RPC_BOARD_OBJ_GRP_CMD                                  0x00
+#define NV_PMU_PERF_CLASS_VFE_VAR                                          0x19
+#define NV_PMU_BOARD_OBJ_GRP_CMD_SET                                          0
+#define NV_PMU_BOARD_OBJ_GRP_CMD_GET_STATUS                                   1
+#define NV_PMU_BOARD_OBJ_GRP_TYPE_E255                                        2
+
+#define NV_PMU_SS_OFF_VFE_VAR_SET                                      0x1a23b0U
+#define NV_PMU_SS_OFF_VFE_VAR_STATUS                                   0x1d9540U
+#define NV_PMU_VFE_VAR_HDR_SIZE                                           0x030U
+#define NV_PMU_VFE_VAR_SET_SIZE                                           0x1e0U
+#define NV_PMU_VFE_VAR_STATUS_SIZE                                        0x030U
+#define NV_PMU_VFE_VAR_TYPE_FUSE                                              7
+
+struct nv_pmu_rpc_perf_board_obj_grp_cmd {
+	struct nv_pmu_rpc_hdr hdr;
+	u8  class_id;
+	u8  command;
+	u16 rsvd;
+	u32 scratch[];
 };
 
 /*

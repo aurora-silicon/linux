@@ -5,7 +5,7 @@
 Extracts and compiles the production UAT binding, slot allocator, and G14 27.2
 runtime state-machine paths from:
   - drivers/gpu/drm/asahi/slotalloc.rs (`SlotAllocator::{get,get_inner,try_get,
-    get_inner_impl}`, `Drop for Guard`)
+    rollback_guard,get_inner_impl}`, `Drop for Guard`)
   - drivers/gpu/drm/asahi/mmu.rs (`Uat::{bind,try_bind,bind_inner}`,
     `Drop for VmBind`, `binding_wire_generation`, `application_ttb1`)
   - drivers/gpu/drm/asahi/g14_v27_2.rs (`COMMAND_TIMEOUT_MS`, `STOP_DRAIN_MS`,
@@ -67,8 +67,10 @@ def build_harness(mutation=None):
     mmu_src = (ASAHI / 'mmu.rs').read_text()
     slot_src = (ASAHI / 'slotalloc.rs').read_text()
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
+    pmgr_src = (ASAHI / 'pmgr.rs').read_text()
     # The CLPC cap's ceiling steps, as production computes them.
-    clpc_ceiling_fn = extract_item((ASAHI / 'g14_v27_2_abi.rs').read_text(),
+    abi = (ASAHI / 'g14_v27_2_abi.rs').read_text()
+    clpc_ceiling_fn = extract_item(abi,
                                    'pub(crate) const fn clpc_ceiling(').replace('pub(crate) ', 'pub ', 1)
 
     # Structural assertions on production sources.
@@ -83,6 +85,7 @@ def build_harness(mutation=None):
         extract_item(slot_src, '    pub(crate) fn get('),
         extract_item(slot_src, '    pub(crate) fn get_inner('),
         extract_item(slot_src, '    pub(crate) fn try_get('),
+        extract_item(slot_src, '    fn rollback_guard('),
         extract_item(slot_src, '    fn get_inner_impl('),
     ])
     slot_guard_drop = extract_item(slot_src, 'impl<T: SlotItem> Drop for Guard<T> {')
@@ -111,10 +114,11 @@ def build_harness(mutation=None):
     vm_failed_fn = extract_item(g14_src, 'fn vm_failed(packet: &Packet) -> bool {')
     # The fabric/DCS busy hooks: their apple-pmgr-misc calls are configured out on the host.
     pmgr_hooks = '\n'.join([
-        extract_item(g14_src, 'fn pmgr_gpu_tracking_start() {'),
-        extract_item(g14_src, 'fn pmgr_gpu_tracking_stop() {'),
-        extract_item(g14_src, 'fn pmgr_gpu_busy_get() -> Result {'),
-        extract_item(g14_src, 'fn pmgr_gpu_busy_put() {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_tracking_start() {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_tracking_stop() {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_busy_get() -> Result {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_busy_put() {'),
+        'fn pmp_floor_gpu_activity(_: bool) {}',
     ])
     fw_wait = '\n'.join([
         extract_item(g14_src, 'struct FirmwareWait {'),
@@ -322,6 +326,8 @@ pub struct Delta(i64);
 impl Delta {{
     pub fn from_millis(ms: i64) -> Self {{ Self(ms * 1000) }}
     pub fn from_micros(us: i64) -> Self {{ Self(us) }}
+    pub fn from_nanos(ns: i64) -> Self {{ Self(ns / 1000) }}
+    pub fn as_nanos(self) -> i64 {{ self.0 * 1000 }}
 }}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -697,7 +703,7 @@ mod event {{
 
 mod gpu {{
     use super::*;
-    pub const POOL_SLOTS: usize = 8;
+    pub const POOL_SLOTS: usize = 16;
     pub const TILER: usize = 0;
     pub const FRAGMENT: usize = 1;
     pub const COMPUTE_KICK: u64 = 1;
@@ -808,6 +814,7 @@ mod gpu {{
         }}
         pub fn drain(&self) -> Result {{ Ok(()) }}
         pub fn top_pstate(&self) -> u32 {{ 8 }}
+        pub fn tick_sequence(&self) -> Result<u32> {{ Ok(10) }}
         pub fn set_perf_ceiling(&self, state: u32) -> Result {{
             self.ceiling.store(state, Ordering::SeqCst);
             self.ceiling_writes.fetch_add(1, Ordering::SeqCst);
@@ -1133,12 +1140,20 @@ impl DelayedWork {{
 {pmgr_hooks}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
+    pub const USAGE_IDLE_NS: i64 = 100_000_000;
+    {extract_item(abi, 'pub(crate) struct TickWatch', attributes=True)}
+    {extract_item(abi, 'impl TickWatch')}
+    {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn render_pool_budget(')}
+    {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum TimeoutAction {{
         FailAll,
         Recover,
     }}
+    pub fn compute_recheck_ns(elapsed: i64) -> i64 {{ elapsed }}
     pub fn command_timeout_action(phase: u32) -> TimeoutAction {{
         if phase == 1 {{ TimeoutAction::Recover }} else {{ TimeoutAction::FailAll }}
     }}
@@ -1225,7 +1240,14 @@ struct Pending {{
     entered: u64,
 }}
 
+struct Recheck;
+impl Recheck {{
+    fn arm(&mut self, _: Delta) {{}}
+    fn disarm(&mut self) {{}}
+}}
+
 struct State {{
+    recheck: Option<Recheck>,
     peer: Peer,
     root: RootV27_2,
     pool: CommandPool,
@@ -1235,13 +1257,15 @@ struct State {{
     last: event::EventValue,
     sequence: u64,
     next_slot: usize,
-    waiting_unlink: Option<FirmwareWait>,
+    waiting_unlink: [Option<FirmwareWait>; 2],
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
     published: u64,
     late: u64,
     busy: u64,
+    render_slots: u64,
+    linked: u64,
     skipped: u64,
     unacked: u64,
     deferred: u64,
@@ -1266,6 +1290,8 @@ struct State {{
     hardware_unreachable: bool,
     idle_off_allowed: bool,
     gpu_busy_held: bool,
+    last_work: Option<Instant<Monotonic>>,
+    tick: g14_v27_2_abi::TickWatch,
     clpc: Option<ClpcCap>,
     perf_ceiling: u32,
 }}
@@ -1315,13 +1341,16 @@ impl Runtime {{
                 last,
                 sequence: 0,
                 next_slot: 0,
-                waiting_unlink: None,
+                waiting_unlink: [None, None],
                 waiting_control: None,
                 waiting_bind: None,
                 waiting_ring: None,
+                recheck: Some(Recheck),
                 published: 0,
                 late: 0,
                 busy: 0,
+                render_slots: 0,
+                linked: 0,
                 skipped: 0,
                 unacked: 0,
                 deferred: 0,
@@ -1346,6 +1375,8 @@ impl Runtime {{
                 hardware_unreachable: false,
                 idle_off_allowed: false,
                 gpu_busy_held: false,
+                last_work: None,
+                tick: Default::default(),
                 clpc: None,
                 perf_ceiling: 8,
             }})),

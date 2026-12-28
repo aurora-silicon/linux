@@ -46,6 +46,7 @@ int apple_pmp_report_entry_withdraw_polled(const struct device_node *entry);
  */
 int apple_pmp_report_set_request(const struct device_node *report_np, unsigned int id,
 				 bool enable, bool no_ack);
+bool apple_pmp_report_is_ready(const struct device_node *report_np);
 /*
  * T6001: the GPU driver reports each operation in flight. With the pmp_report.agx_vote parameter set, the AGX request (PS-REQ bit 9) is
  * set while any operation runs and cleared agx_vote_idle_ms after the last one ends. Parameter off: no effect. Both may be called from
@@ -170,6 +171,11 @@ static inline int apple_pmp_report_set_request(const struct device_node *report_
 					       unsigned int id, bool enable, bool no_ack)
 {
 	return -ENODEV;
+}
+
+static inline bool apple_pmp_report_is_ready(const struct device_node *report_np)
+{
+	return false;
 }
 
 static inline void apple_pmp_floor_gpu_activity(bool busy)

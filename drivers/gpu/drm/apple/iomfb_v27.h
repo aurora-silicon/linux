@@ -133,6 +133,10 @@ static_assert(offsetof(struct dcp_swap_v27, bl_limit) == 0x376);
 static_assert(offsetof(struct dcp_swap_v27, edr_scale) == 0x37e);
 static_assert(offsetof(struct dcp_swap_v27, edr_headroom) == 0x3e6);
 
+void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled);
+bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr);
+bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated);
+bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req);
 void iomfb_serialize_present_v27(struct dcp_swap_submit_req_v27 *wire,
 				const struct dcp_swap_submit_req_h17p *request);
 void iomfb_serialize_present_v27_a407(struct dcp_swap_submit_req_v27_a407 *wire,
@@ -159,6 +163,8 @@ void iomfb_firmware_state_cleanup_v27(void *data);
 int iomfb_modeset_v27(struct apple_dcp *dcp, struct drm_crtc_state *state);
 void iomfb_flush_v27(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		     struct drm_atomic_commit *commit);
+struct iomfb_atomic_input;
+void iomfb_flush_input_v27(struct apple_dcp *dcp, const struct iomfb_atomic_input *in);
 void iomfb_start_v27(struct apple_dcp *dcp);
 void iomfb_shutdown_v27(struct apple_dcp *dcp);
 void iomfb_poweron_v27(struct apple_dcp *dcp);
@@ -178,7 +184,9 @@ void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp);
 void iomfb_v27_idle_cache_retry(struct apple_dcp *dcp);
 void iomfb_v27_idle_cache_cancel(struct apple_dcp *dcp);
 void iomfb_v27_idle_cache_reset(struct apple_dcp *dcp);
+struct dcp_swap_submit_req_h17p;
 struct dentry;
+struct drm_crtc;
 struct drm_crtc_state;
 struct drm_device;
 struct drm_file;
@@ -198,6 +206,10 @@ apple_test_fb_create(struct drm_device *dev, struct drm_file *file,
 
 void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp);
 bool iomfb_v27_idle_cache_fb_eligible(const struct drm_framebuffer *fb);
+bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
+					 const struct drm_display_mode *phys,
+					 const struct dcp_rect *src_rect,
+					 const struct dcp_rect *dst_rect);
 bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
 					const struct dcp_rect *src_rect,
 					const struct dcp_rect *dst_rect);
@@ -218,6 +230,12 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 			      u32 refresh_hz, bool valid);
 void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp);
 void iomfb_v27_blm_kick(struct apple_dcp *dcp);
+void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+			      const struct drm_display_mode *mode,
+			      const struct drm_display_mode *phys_mode,
+			      bool primary_only,
+			      struct drm_framebuffer *primary_fb,
+			      const struct dcp_swap_submit_req_h17p *req);
 void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
 
 #endif

@@ -251,6 +251,9 @@ enum brcmf_netif_stop_reason {
  * @netif_stop_lock: spinlock for update netif_stop from multiple sources.
  * @pend_8021x_cnt: tracks outstanding number of 802.1x frames.
  * @pend_8021x_wait: used for signalling change in count.
+ * @ndoffload_lock: spinlock protecting @ipv6_addr_tbl and @ipv6addr_idx.
+ * @ipv6_addr_tbl: IPv6 addresses programmed for neighbor discovery offload.
+ * @ipv6addr_idx: number of active entries in @ipv6_addr_tbl.
  * @fwil_fwerr: flag indicating fwil layer should return firmware error codes.
  * @is_awdl: interface carries AWDL data frames (SNAP + AWDL data header).
  * @awdl_tx_seq: sequence number written into the AWDL data header on TX.
@@ -269,6 +272,8 @@ struct brcmf_if {
 	spinlock_t netif_stop_lock;
 	atomic_t pend_8021x_cnt;
 	wait_queue_head_t pend_8021x_wait;
+	/* Protects ipv6_addr_tbl and ipv6addr_idx */
+	spinlock_t ndoffload_lock;
 	struct in6_addr ipv6_addr_tbl[NDOL_MAX_ENTRIES];
 	u8 ipv6addr_idx;
 	bool fwil_fwerr;

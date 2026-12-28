@@ -781,6 +781,7 @@ enum gp100_clk_src_mode {
 	GP100_SRC_SPPLL0,
 	GP100_SRC_GPCPLL,
 	GP100_SRC_PMU_NAFLL,
+	GP100_SRC_UNKNOWN,
 };
 
 struct nvkm_clk { struct nvkm_subdev subdev; };
@@ -788,6 +789,7 @@ struct gp100_clk {
 	struct nvkm_clk base;
 	bool boot_saved;
 	bool gpc_writable;
+	bool gpcpll_dirty;
 	bool pmu_nafll;
 	bool nafll_dirty;
 	bool reclocked;

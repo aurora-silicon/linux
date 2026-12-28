@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The operating points of the M5 Max GPU's (G17C) AFR and CS clock domains, which the loader fills
+ * from the ADT, for the same three boards as the main table in t6050-g17c-gpu-opp.dtsi (J714c,
+ * J716c and J775c).
+ */
+
+/ {
+	gpu_afr_opp: opp-table-gpuafr {
+		compatible = "operating-points-v2";
+
+		opp00 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp01 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp02 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp03 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp04 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp05 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp06 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp07 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp08 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp09 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp10 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp11 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp12 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp13 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+	};
+
+	gpu_cs_opp: opp-table-gpucs {
+		compatible = "operating-points-v2";
+
+		opp00 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp01 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp02 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp03 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp04 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp05 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp06 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp07 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp08 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp09 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp10 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp11 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp12 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp13 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+	};
+};

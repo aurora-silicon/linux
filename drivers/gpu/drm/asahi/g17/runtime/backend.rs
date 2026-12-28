@@ -200,20 +200,23 @@ impl job::Backend for Backend {
         self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
     }
     fn firmware_render_sources(&self) -> bool {
-        // M5 queues of one VM share a single UAT execution context via exec_share
+        // M5 and T6041 queues of one VM share a single UAT execution context via exec_share
         // (execution_share_id() != 0), keeping fragment writes cache-coherent with compute
         // consumers in the same execution share across firmware kick barriers. Consumers still
         // verify matching non-zero execution_share_id (same_execution) before converting or
         // emitting any render firmware wait.
-        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+        (self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+            || self.shared.firmware_render_barriers)
             && self.context.execution_share_id() != 0
     }
     fn firmware_render_consumers(&self) -> bool {
-        // M5 render tiling kicks accept explicit cross-QID firmware barriers directly in
+        // M5 and T6041 render tiling kicks accept explicit cross-QID firmware barriers directly in
         // KickEntry without completion-wait records. Gate on M5 boards supporting
-        // firmware_cross_waits() and an active per-VM shared UAT execution context
-        // (execution_share_id() != 0) so producer and consumer share one cache-tag domain.
-        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+        // firmware_cross_waits() or SoCs with firmware_render_barriers enabled, plus an active
+        // per-VM shared UAT execution context (execution_share_id() != 0) so producer and consumer
+        // share one cache-tag domain.
+        (self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+            || self.shared.firmware_render_barriers)
             && self.context.execution_share_id() != 0
     }
     fn fence_queue(&self) -> Arc<kernel::workqueue::OwnedQueue> {
@@ -791,6 +794,7 @@ impl job::Backend for Backend {
         if result.is_err() {
             self.stop_after_error();
         }
+        self.shared.queue_events_for_quarantine();
     }
 
     fn release_owner(&self) {
@@ -832,7 +836,10 @@ impl job::Backend for Backend {
         }
         self.release_outer(packet.engine());
         self.release_backlog(&packet);
-        self.finish_publication(&packet, result, &mut deferred)
+        let fence = self.finish_publication(&packet, result, &mut deferred);
+        // A publication failure quarantines its queue (see `qos::note_quarantine`).
+        self.shared.queue_events_for_quarantine();
+        fence
     }
 
     fn timed_out(&self, packet: Arc<Packet>, again: bool) -> sched::Status {
@@ -854,6 +861,9 @@ impl job::Backend for Backend {
         if result.is_err() {
             self.stop_after_error();
         }
+        // The watchdog quarantined the queue: if its command was the last in flight, no
+        // completion runs an event pass to leave it out of the busy share.
+        self.shared.queue_events_for_quarantine();
         sched::Status::NoHang
     }
 
@@ -874,6 +884,7 @@ impl job::Backend for Backend {
         if result.is_err() {
             self.stop_after_error();
         }
+        self.shared.queue_events_for_quarantine();
         // drm_sched frees the job as soon as this returns while the job's
         // completion callback is still on its scheduler fence, so the fence
         // must be signalled by now even when the queue could not settle the
@@ -931,7 +942,10 @@ impl job::Backend for Backend {
     fn defer_timeout(&self, packet: &Arc<Packet>, renewals: u8, excused: u32)
         -> crate::g17::timeout::Decision {
         if packet.engine() == Engine::Compute {
-            return self.defer_compute_timeout(packet, renewals, excused);
+            let decision = self.defer_compute_timeout(packet, renewals, excused);
+            // As at the end of the render path below.
+            self.shared.queue_events_for_quarantine();
+            return decision;
         }
         use crate::g17::timeout::{self, Decision};
         // As for compute, a final retirement pass precedes the attribution, and all completion
@@ -1006,6 +1020,9 @@ impl job::Backend for Backend {
         if let Some(deferred) = deferred.as_mut() {
             deferred.finish();
         }
+        // Either engine's scan may quarantine the command and signal its fence, or decide
+        // Retire or Defer: then `timed_out()` does not run to queue this pass.
+        self.shared.queue_events_for_quarantine();
         result.unwrap_or(Decision::Own)
     }
 
@@ -1015,21 +1032,51 @@ impl job::Backend for Backend {
         doorbells: &mut Self::InlineDoorbell,
         defer_doorbell: bool,
     ) -> bool {
-        match packet.engine() {
+        let early = match packet.engine() {
             Engine::Render => self.try_render_early(packet, doorbells, defer_doorbell),
             Engine::Compute => self.try_compute_early(packet, doorbells, defer_doorbell),
-        }
+        };
+        // A direct publication failure, or a lent pair's deferred failure, quarantines.
+        self.shared.queue_events_for_quarantine();
+        early
     }
 
-    fn try_publish_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
-        match packet.engine() {
-            Engine::Render => self.try_render_queued(packet),
-            Engine::Compute => self.try_compute_queued(packet),
+    fn try_publish_queued(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
+        let queued = match packet.engine() {
+            Engine::Render => self.try_render_queued(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_queued(packet, doorbells, defer_doorbell),
+        };
+        // A direct publication failure, or a lent pair's deferred failure, quarantines.
+        self.shared.queue_events_for_quarantine();
+        queued
+    }
+
+    fn try_publish_queued_batch(
+        &self,
+        packets: &[&Arc<Packet>],
+        doorbells: &mut Self::InlineDoorbell,
+        drain_started: bool,
+        has_more_after_batch: bool,
+    ) -> Option<job::QueuedBatchOutcome> {
+        let first = packets.first()?;
+        match first.engine() {
+            Engine::Render => self.try_render_queued_batch(
+                packets,
+                doorbells,
+                drain_started,
+                has_more_after_batch,
+            ),
+            Engine::Compute => None,
         }
     }
 
     fn use_rt_scheduler(&self) -> bool {
-        self.context.is_m5()
+        true
     }
 
     fn count_backlog(&self, packet: &Packet) {

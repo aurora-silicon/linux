@@ -48,6 +48,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP = (ROOT / 'drivers/gpu/drm/apple/dcp.c').read_text()
+INTERNAL = (ROOT / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
 IOMFB = (ROOT / 'drivers/gpu/drm/apple/iomfb.c').read_text()
 H17P = (ROOT / 'drivers/gpu/drm/apple/iomfb_h17p.h').read_text()
 FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
@@ -254,6 +255,7 @@ static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; r
 static bool iomfb_channels_idle(struct apple_dcp *d) { (void)d; return true; }
 static void dcp_peer_record_retired_v27(struct apple_dcp *d, u32 id) { (void)d; (void)id; }
 static void iomfb_queue_advance(struct apple_dcp *d) { (void)d; advanced++; }
+static bool iomfb_dropped_add_h17p(struct apple_dcp *d, struct iomfb_scanout_h17p *s) { (void)d; (void)s; return true; }
 #define list_add_tail(a, b) ((void)(a), (void)(b))
 
 /* The CRTC's power-off, outside the watchdog. */
@@ -611,7 +613,7 @@ int main(void)
 
 
 def build(tmp, name, sources):
-    unit = PRE + define(sources['dcp'], 'DCP_SWAP_WATCHDOG_MS')
+    unit = PRE + define(INTERNAL, 'DCP_SWAP_WATCHDOG_MS')
     unit += define(sources['dcp'], 'DCP_SWAP_WATCHDOG_RETRAINS')
     for src, fn in FUNCTIONS:
         unit += function(sources[src], fn)

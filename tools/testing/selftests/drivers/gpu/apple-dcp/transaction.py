@@ -73,6 +73,7 @@ def controls(ROOT):
     struct apple_dcp;
     static bool dcp_is_t8132_ext(const struct apple_dcp *dcp) { (void)dcp; return false; }
     static bool dcp_t6041_ext_v27(const struct apple_dcp *dcp) { (void)dcp; return false; }
+    static bool __attribute__((unused)) dcp_is_v14_7_external(const struct apple_dcp *dcp) { (void)dcp; return false; }
     #define dcp_queue_typec_reconnect(dcp,delay) ((void)(dcp),(void)(delay))
     #define dev_info_once(...) ((void)0)
     #define USB_TYPEC_DP_SID 0xff01
@@ -92,6 +93,9 @@ def controls(ROOT):
     static struct mux_control *tunnel_source_reset_mux;
     static int dcp_dpxbar_tunnel_select_source(struct mux_control *m,int s) { if (s == -1) { tunnel_source_resets++; tunnel_source_reset_mux = m; } return 0; }
     static int __attribute__((unused)) apple_atc_dp_tunnel_rate(void *p,unsigned n,unsigned rate) { (void)p;(void)n;(void)rate;return 0; }
+    struct apple_atc_dp_ops { int (*tunnel_rate)(void *p,unsigned n,unsigned rate); };
+    static const struct apple_atc_dp_ops * __attribute__((unused)) apple_atc_dp_get_ops(void) { static const struct apple_atc_dp_ops ops={ .tunnel_rate=apple_atc_dp_tunnel_rate };return &ops; }
+    static void __attribute__((unused)) apple_atc_dp_put_ops(void) { }
     static int xbar_error __attribute__((unused)),xbar_calls;
 static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar_calls++;return xbar_error; }
     static int mux_control_select(struct mux_control *m,unsigned n) { (void)m;(void)n;return 0; }
@@ -102,6 +106,13 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static unsigned int __attribute__((unused)) dcp_hybrid_fails;
     static void dcp_firmware_metadata_connection(struct apple_dcp *d,unsigned n,bool c) { (void)d;(void)n;(void)c; }
     static bool dcp_typec_keep_order(void) { return false; }
+    /* The DRM device has registered, except in the drm-wait scenario. */
+    static bool drm_unregistered;
+    struct apple_dcp_typec_port;
+    static bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *p) { (void)p; return drm_unregistered; }
+    /* Which pipeline a waiting display will take is recomputed; counted here. */
+    static int awaited_notes;
+    static void dcp_typec_note_awaited(void) { awaited_notes++; }
     static __attribute__((unused)) struct apple_dcp_typec_route *dcp_typec_lowest_free(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     static struct apple_dcp_typec_route * __attribute__((unused)) dcp_typec_free_route(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     /* No panel pipe with a Type-C route among these: nothing is handed back or moved. */
@@ -144,6 +155,10 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static void __attribute__((unused)) dcp_bind_connector(struct apple_dcp *d,struct apple_connector *c) { WRITE_ONCE(d->connector,c); }
     '''+''.join(apple_function(ROOT,name) for name in ('apple_connector_invalidate_edid','apple_connector_set_pipeline','dcp_modes_end_typec','dcp_typec_port_busy','dcp_tb_events_retire'))
     pos=actual.index('static int dcp_typec_route_deactivate(')
+    deactivate_body=block(dcp,'static int dcp_typec_route_deactivate(')
+    if 'dcp_fabric_hdmi_converter_idle(' in deactivate_body:
+        # No pipeline in these scenarios has an HDMI converter to power down.
+        extra+='    static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d) { (void)d; }\n'
     actual=actual[:pos]+extra+actual[pos:]
     # The fabric core split: availability is the real dcp_fabric_available() over
     # the real ownership (SAFE lease included) and HDMI presence of the pipeline.
@@ -153,7 +168,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         'static bool dcp_typec_safe_held(struct apple_dcp *dcp)\n{', 'bool dcp_typec_dual_stream(void)\n{',
         'bool dcp_typec_ordered_dual_stream(void)\n{',
         'static bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp)\n{',
-        'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{') if marker in dcp)
+        'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{')
+        if marker in dcp or (marker.startswith('static ') and '\n' + marker[len('static '):] in dcp))
     # Route-follow: the fixed output, or a failed T6030 external processor, keeps the route busy.
     available+=apple_function(ROOT,'dcp_typec_route_busy')
     # Hybrid-first policy: the real helper over the module parameter's and the
@@ -169,7 +185,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int dcp_ordered_dual_stream_routes, dcp_pinned_dual_stream_routes;
     '''+available
     actual=actual.replace(block(actual,'static bool dcp_typec_route_available('), 'static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *r) { (void)r;return false; }\n'+available+block(dcp,'static bool dcp_typec_route_available('),1)
-    actual=actual.replace(block(actual,'static int dcp_typec_route_deactivate('),block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')),1)
+    actual=actual.replace(block(actual,'static int dcp_typec_route_deactivate('),deactivate_body,1)
     pos=actual.index('static struct typec_mux_dev phy_provider')
     # route_set asks whether a tunnel holds any of the port's slots: the real helper.
     tunneled='#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))\n#endif\n'+apple_function(ROOT,'dcp_typec_port_tunneled')
@@ -226,6 +242,37 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       assert(ret==0&&sink_irqs==1);
       puts("PASS a connected sink's IRQ_HPD is passed to the firmware's DPTX port");
      }
+     if(argv[1][0]=='w') {
+      /* Before the DRM device registers, a display waits unrouted, as for a busy pipeline; the wait is logged once. */
+      port.owner=NULL;route.selected=false;drm_unregistered=true;
+      struct typec_altmode alt={.svid=USB_TYPEC_DP_SID};
+      struct typec_displayport_data data={.status=0};
+      struct typec_mux_state dp={.alt=&alt,.mode=TYPEC_DP_STATE_A,.data=&data};
+      /* no sink yet: nothing to wait for, the state is applied */
+      int ret=typec_mux_set(&mux,&dp);
+      assert(ret==0&&!port.owner&&!route.selected&&connect_calls==0&&port.dp_wanted&&!port.dp_hpd&&!port.drm_wait_noted&&port.applied_valid);
+      data.status=DP_STATUS_HPD_STATE;
+      ret=typec_mux_set(&mux,&dp);
+      fprintf(stderr,"DP before registration: ret=%d owner=%p selected=%d connects=%d wanted=%d dp_hpd=%d noted=%d\n",ret,(void *)port.owner,route.selected,connect_calls,port.dp_wanted,port.dp_hpd,port.drm_wait_noted);
+      assert(ret==-ENOSPC&&!port.owner&&!route.selected&&connect_calls==0&&port.dp_wanted&&port.dp_hpd&&port.drm_wait_noted&&!port.applied_valid);
+      data.status=DP_STATUS_HPD_STATE|DP_STATUS_IRQ_HPD;
+      assert(typec_mux_set(&mux,&dp)==-ENOSPC&&!port.owner&&!route.selected&&connect_calls==0&&sink_irqs==0);
+      /* Unplugged while it waits: the pipeline it would have taken is no longer spoken for. */
+      int notes=awaited_notes;
+      struct typec_mux_state safe={.mode=TYPEC_STATE_SAFE};
+      ret=typec_mux_set(&mux,&safe);
+      fprintf(stderr,"unplugged before registration: ret=%d wanted=%d dp_hpd=%d notes=%d->%d\n",ret,port.dp_wanted,port.dp_hpd,notes,awaited_notes);
+      assert(ret==0&&!port.owner&&!port.dp_wanted&&!port.dp_hpd&&awaited_notes==notes+1);
+      /* Plugged in again, it waits as before. */
+      data.status=DP_STATUS_HPD_STATE;notes=awaited_notes;
+      assert(typec_mux_set(&mux,&dp)==-ENOSPC&&!port.owner&&port.dp_wanted&&port.dp_hpd&&awaited_notes==notes+1);
+      /* Registered: the next state routes it as before (connecting is not modeled: dcp_typec_port_attach() is a stub). */
+      drm_unregistered=false;data.status=DP_STATUS_HPD_STATE;
+      ret=typec_mux_set(&mux,&dp);
+      fprintf(stderr,"DP after registration: ret=%d owner=%p selected=%d connects=%d\n",ret,(void *)port.owner,route.selected,connect_calls);
+      assert(ret==0&&port.owner==&route&&route.selected&&port.hpd&&port.applied_valid);
+      puts("PASS a Type-C display waits for DRM registration, unrouted, and is routed after it");
+     }
      if(argv[1][0]=='a') {
       struct altmode alt={.mux=&mux,.adev={.svid=USB_TYPEC_DP_SID}};phy_error=-ETIMEDOUT;
       int ret=typec_altmode_set_mux(&alt,TYPEC_STATE_SAFE,NULL);
@@ -270,6 +317,7 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
     check('failed-safe-allows-new-dp-admission',actual,(('dp',),))
     check('altmode-safe-skips-quiescence',actual,(('altmode',),))
     check('connected-irq-hpd-to-firmware',actual,(('irq',),))
+    check('typec-display-waits-for-drm-registration',actual,(('wait-drm',),))
     check('never-activated-tunnel-idle-unselected',actual,(('tunnel-idle',),))
 
     # Exact production dcp_dptx_sink_irq(): passed-through, reconnect fallback,
@@ -348,6 +396,145 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     }
     '''
     check('dcp-sink-irq-fallback', sink_irq_unit)
+
+    # Exact production dcp_typec_awaits_drm() with dcp_typec_any_drm(), and the
+    # routing at registration: dcp_typec_reorder() -> dcp_typec_route_waiting()
+    # -> dcp_typec_port_attach(). Single-stream wiring (T6000): no pairing pass.
+    # Who joins the DRM device is production too: apple_dcp_joins_drm() with
+    # apple_dcp_id_tbl and apple_dcp_usable(), the add_dcp_components() match,
+    # on the compatibles of the DTS nodes; an adopted T8132 dcpext never joins.
+    fabric_core=(ROOT/'drivers/gpu/drm/apple/dcp-fabric-core.c').read_text()
+    drv=(ROOT/'drivers/gpu/drm/apple/apple_drv.c').read_text()
+    drm_wait_unit = r'''
+    #include <assert.h>
+    #include <errno.h>
+    #include <stdbool.h>
+    #include <stddef.h>
+    #include <stdio.h>
+    #include <string.h>
+    #define IS_ENABLED(x) 1
+    #define READ_ONCE(x) (x)
+    #define WRITE_ONCE(x,v) ((x)=(v))
+    #define guard(k) (void)
+    struct list_head { struct list_head *next,*prev; };
+    #define LIST_HEAD_INIT(h) { &(h), &(h) }
+    #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+    #define list_for_each_entry(pos,head,member) \
+     for (pos = container_of((head)->next, __typeof__(*pos), member); &pos->member != (head); \
+          pos = container_of(pos->member.next, __typeof__(*pos), member))
+    static void list_add_tail(struct list_head *n, struct list_head *h) { n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n; }
+    #define DCP_FABRIC_DPIN_MAX 4
+    struct dcp_fabric_route { int unused; };
+    struct dcp_fabric_port { struct dcp_fabric_route *owner[DCP_FABRIC_DPIN_MAX]; bool wanted, hpd; };
+    struct drm_device { bool registered; };
+    struct apple_crtc { struct { struct drm_device *dev; } base; };
+    /* compatibles as in the DTS; native: dcp_t6030_ext_native(); v27_2: on the 27.2 image */
+    struct device_node { const char *compat[2]; bool native, v27_2; };
+    struct of_device_id { const char *compatible; };
+    static bool of_device_is_available(const struct device_node *np) { (void)np; return true; }
+    static bool of_device_is_compatible(const struct device_node *np, const char *c) {
+     for (int i = 0; i < 2; i++) if (np->compat[i] && !strcmp(np->compat[i], c)) return true;
+     return false;
+    }
+    static const struct of_device_id *of_match_node(const struct of_device_id *t, const struct device_node *np) {
+     for (; t->compatible; t++) if (of_device_is_compatible(np, t->compatible)) return t;
+     return NULL;
+    }
+    static bool dcp_t6030_ext_native(const struct device_node *np) { return np->native; }
+    static bool dcp_h17p_external_supported(struct device_node *np) { (void)np; return false; }
+    static bool dcp_h17p_external_v27(struct device_node *np) { (void)np; return false; }
+    static bool dcp_t6041_ext_enabled(void) { return false; }
+    static bool apple_t8132_dcp_m4_ready(const struct device_node *np) { (void)np; return true; }
+    static bool apple_t8132_dcp_v27_2(const struct device_node *np) { return np->v27_2; }
+    static bool apple_t8132_dcpext_v27_2(const struct device_node *np) { return np->v27_2; }
+    ''' + block(drv, 'static const struct of_device_id apple_dcp_id_tbl[] = {') + ';\n' + \
+        block(drv, 'static bool apple_dcp_usable(') + '\n' + apple_function(ROOT, 'apple_dcp_joins_drm') + r'''
+    struct device { struct device_node *of_node; };
+    struct platform_device { struct device dev; };
+    struct apple_dcp { struct device *dev; struct apple_crtc *crtc; void *typec_connector; bool typec_cable_connected; };
+    struct apple_dcp_typec_route { struct list_head port_link; struct apple_dcp *dcp; void *xbar; struct dcp_fabric_route core; bool selected; };
+    struct apple_dcp_typec_port { struct list_head link, routes; struct apple_dcp_typec_route *owner; void *connector_np; bool dp_wanted, dp_hpd, hpd, typec_yielded, busy_noted; };
+    static struct list_head dcp_typec_ports = LIST_HEAD_INIT(dcp_typec_ports);
+    static int dcp_typec_fabric_lock;
+    static struct platform_device *to_platform_device(struct device *d) { return container_of(d, struct platform_device, dev); }
+    static struct device *connected[4]; static int connects;
+    static int dcp_dptx_connect_oob(struct platform_device *p, unsigned idx) { assert(idx == 0 && connects < 4); connected[connects++] = &p->dev; return 0; }
+    static int of_property_read_string(void *np, const char *name, const char **out) { (void)np; (void)name; (void)out; return -EINVAL; }
+    static int infos;
+    static void dev_info(struct device *d, const char *fmt, ...) { (void)d; (void)fmt; infos++; }
+    static bool dcp_typec_keep_order(void) { return false; }
+    #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+    /* The pipelines waiting displays will take are recomputed at registration; counted here. */
+    static int awaited_notes;
+    static void dcp_typec_note_awaited(void) { awaited_notes++; }
+    static void dcp_typec_rebalance_locked(struct apple_dcp_typec_port *p, unsigned dpin) { (void)p; (void)dpin; assert(!"no pairing pass on single-stream wiring"); }
+    /* the port's first route nobody has selected */
+    static struct apple_dcp_typec_route *dcp_typec_free_route(struct apple_dcp_typec_port *port) {
+     struct apple_dcp_typec_route *r;
+     list_for_each_entry(r, &port->routes, port_link) if (!r->selected) return r;
+     return NULL;
+    }
+    static int dcp_typec_route_activate(struct apple_dcp_typec_route *r, void *xbar) { (void)xbar; r->selected = true; return 0; }
+    ''' + '\n'.join((block(fabric_core, 'bool dcp_fabric_waiting('),
+                     apple_function(ROOT, 'dcp_typec_any_drm'),
+                     apple_function(ROOT, 'dcp_typec_awaits_drm'),
+                     apple_function(ROOT, 'dcp_typec_port_attach'),
+                     apple_function(ROOT, 'dcp_typec_route_waiting'),
+                     apple_function(ROOT, 'dcp_typec_reorder'))) + r'''
+    static struct drm_device drm;
+    static struct apple_crtc crtc = { .base = { .dev = &drm } };
+    /* t600x-j314-j316.dtsi dcpext1; t8132-j713-j715.dtsi dcpext0 on the M4 backend */
+    static struct device_node pipe_np = { { "apple,t6000-dcpext", "apple,dcpext" } };
+    static struct device_node adopted_np = { { "apple,t8132-dcpext" } };
+    static struct platform_device pipe_pdev = { .dev = { .of_node = &pipe_np } }, adopted_pdev = { .dev = { .of_node = &adopted_np } };
+    static int connector;
+    static struct apple_dcp pipe = { .dev = &pipe_pdev.dev, .typec_connector = &connector };
+    static struct apple_dcp adopted = { .dev = &adopted_pdev.dev };
+    static struct apple_dcp_typec_route pipe_route = { .dcp = &pipe }, adopted_route = { .dcp = &adopted };
+    static struct apple_dcp_typec_port pipe_port, adopted_port;
+    static void add(struct apple_dcp_typec_port *port, struct apple_dcp_typec_route *route) {
+     port->routes = (struct list_head)LIST_HEAD_INIT(port->routes);
+     list_add_tail(&route->port_link, &port->routes);
+     list_add_tail(&port->link, &dcp_typec_ports);
+     /* a display with HPD up that no pipeline drives yet */
+     port->dp_wanted = port->dp_hpd = true;
+    }
+    int main(void) {
+     /* Who joins: the add_dcp_components() match. */
+     struct device_node t8132_v27 = { { "apple,t8132-dcpext" }, .v27_2 = true };
+     struct device_node t6030_manual = { { "apple,t6030-dcpext", "apple,dcpext" } };
+     struct device_node t6030_native = { { "apple,t6030-dcpext", "apple,dcpext" }, .native = true };
+     struct device_node foreign = { { "apple,t8152-dcp" } };
+     assert(apple_dcp_joins_drm(&pipe_np) && !apple_dcp_joins_drm(&adopted_np));
+     assert(apple_dcp_joins_drm(&t8132_v27) && apple_dcp_joins_drm(&t6030_native));
+     assert(!apple_dcp_joins_drm(&t6030_manual) && !apple_dcp_joins_drm(&foreign));
+     add(&pipe_port, &pipe_route); add(&adopted_port, &adopted_route);
+     /* Before bind: no CRTC is linked yet. */
+     assert(dcp_typec_awaits_drm(&pipe_port) && !dcp_typec_awaits_drm(&adopted_port));
+     /* A pipeline freed before registration routes only the port that never joins. */
+     dcp_typec_route_waiting();
+     fprintf(stderr, "before bind: pipe owner=%p adopted owner=%p connects=%d\n", (void *)pipe_port.owner, (void *)adopted_port.owner, connects);
+     assert(!pipe_port.owner && !pipe_route.selected && adopted_port.owner == &adopted_route && adopted_port.hpd && connects == 0);
+     /* Bound (dcp_link()), not registered: still waits; registration routes it. */
+     pipe.crtc = &crtc;
+     assert(dcp_typec_awaits_drm(&pipe_port) && !dcp_typec_awaits_drm(&adopted_port));
+     dcp_typec_route_waiting();
+     assert(!pipe_port.owner && connects == 0);
+     drm.registered = true;
+     assert(!dcp_typec_awaits_drm(&pipe_port));
+     assert(awaited_notes == 0);
+     dcp_typec_reorder();
+     assert(awaited_notes == 1);
+     fprintf(stderr, "after registration: pipe owner=%p selected=%d hpd=%d connects=%d\n", (void *)pipe_port.owner, pipe_route.selected, pipe_port.hpd, connects);
+     assert(pipe_port.owner == &pipe_route && pipe_route.selected && pipe_port.hpd && connects == 1 && connected[0] == &pipe_pdev.dev && pipe.typec_cable_connected);
+     /* Nothing left waiting: a second pass does nothing. */
+     dcp_typec_reorder();
+     assert(connects == 1 && infos == 0);
+     puts("PASS a Type-C display waits only for a DRM device its pipeline joins, and is routed and connected at registration");
+     return 0;
+    }
+    '''
+    check('typec-drm-wait-predicate-and-registration', drm_wait_unit)
 
     # Real pthread fabric/consumer mutexes. Pause the SAFE actor after its actual
     # DCP prepare has returned and released its locks, before any set callback.
@@ -515,15 +702,15 @@ def probe(root):
 #define enable_irq_wake(...) ((void)0)
 #define dev_err_probe(...) (-EINVAL)
 struct fwnode_handle { int unused; };
-static int connect_error,irq_error,register_error,node_puts,mux_get_error,controller_mode;
+static int connect_error,irq_error,register_error,node_puts,mux_get_error,role_get_error,hw_reads,controller_mode;
 #define EPROBE_DEFER 517
 /* Real OF/profile combinations are covered by j613-mux-order-tests.py. */
 static bool gate_pending;
-static bool cd321x_display_gate_pending(struct tps6598x *tps) { return gate_pending; }
+static bool tipd_apple_display_gate_pending(struct tps6598x *tps) { return gate_pending; }
 static void *devm_gpiod_get_optional(void *d,const char *s,int v) { (void)d;(void)s;(void)v;return NULL; }
 static void msleep(unsigned ms) { (void)ms; }
 static bool device_is_compatible(void *d,const char *s) { (void)d;(void)s;return false; }
-static int tps6598x_read32(struct tps6598x *t,int reg,u32 *v) { (void)t;(void)reg;*v=1;return 0; }
+static int tps6598x_read32(struct tps6598x *t,int reg,u32 *v) { (void)t;(void)reg;hw_reads++;*v=1;return 0; }
 static int tps6598x_check_mode(struct tps6598x *t) { (void)t;return controller_mode; }
 static int apply_patch(struct tps6598x *t) { (void)t;return 0; }
 static int tps6598x_write64(struct tps6598x *t,int reg,unsigned v) { (void)t;(void)reg;(void)v;return 0; }
@@ -532,7 +719,7 @@ static bool tps6598x_read_power_status(struct tps6598x *t) { (void)t;return true
 static struct fwnode_handle node;
 static struct fwnode_handle *device_get_named_child_node(void *d,const char *s) { (void)d;(void)s;return &node; }
 static void fw_devlink_purge_absent_suppliers(struct fwnode_handle *f) { (void)f; }
-static void *fwnode_usb_role_switch_get(struct fwnode_handle *f) { (void)f;return (void *)1; }
+static void *fwnode_usb_role_switch_get(struct fwnode_handle *f) { (void)f;return role_get_error?(void *)(intptr_t)role_get_error:(void *)1; }
 static struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *f) { (void)f;return mux_get_error?(struct typec_mux *)(intptr_t)mux_get_error:&mux; }
 static void fwnode_handle_put(struct fwnode_handle *f) { (void)f;node_puts++; }
 static int devm_tps6598_psy_register(struct tps6598x *t) { (void)t;return 0; }
@@ -542,27 +729,27 @@ static unsigned msecs_to_jiffies(unsigned ms) { return ms; }
 static void queue_delayed_work(int wq,int *work,unsigned delay) { (void)wq;(void)work;(void)delay; }
 static bool device_property_read_bool(void *d,const char *p) { (void)d;(void)p;return false; }
 static void tipd_debugfs_register(struct tps6598x *t) { (void)t; }
-static void tipd_port_list_add(struct tps6598x *t) { (void)t; }
-static void cd321x_replug_kept_attach(struct tps6598x *t) { (void)t; }
+static void tipd_apple_port_add(struct tps6598x *t) { (void)t; }
 static int register_port(struct tps6598x *t,struct fwnode_handle *f) { (void)t;(void)f;return register_error; }
 static bool read_data_status(struct tps6598x *t) { (void)t;return true; }
 static int connect(struct tps6598x *t,u32 status) { (void)t;(void)status;return connect_error; }
-static int cd321x_reset_inherited_connection(struct tps6598x *t,u32 *s) { (void)t;(void)s;return 0; }
+static int tipd_apple_reset_inherited_connection(struct tps6598x *t,u32 *s) { (void)t;(void)s;return 0; }
 /* J714s only: this fixture's controller never keeps its boot power state. */
-static bool __attribute__((unused)) tipd_boot_power_kept(struct tps6598x *t) { (void)t;return false; }
-static int __attribute__((unused)) tipd_boot_power_on(struct tps6598x *t,u32 *s) { (void)t;(void)s;return 0; }
+static bool __attribute__((unused)) tipd_apple_boot_power_kept(struct tps6598x *t) { (void)t;return false; }
+static int __attribute__((unused)) tipd_apple_boot_power_on(struct tps6598x *t,u32 *s) { (void)t;(void)s;return 0; }
 """
     helpers += '\n#define of_machine_is_compatible(name) (!strcmp((name), \"apple,t8140\"))\n#define BIT_ULL(n) (1ULL << (n))\n#define SN201202X_INT_DP_SID_UPDATE BIT_ULL(37)\n'
-    helpers += block(core, 'static bool cd321x_uses_dp_sid(') + '\n' + block(core, 'static u64 cd321x_irq_mask(') + '\n'
+    helpers += block(core, 'static bool cd321x_uses_dp_sid(') + '\n' + block(core, 'u64 tipd_apple_irq_mask(') + '\n'
     helpers += ''.join(line + '\n' for line in core.splitlines() if line.startswith('#define TIPD_PROBE_READ_'))
     helpers += block(core, 'static int tipd_read_plug_state(') + '\n'
+    helpers += 'struct usb_role_switch;\n' + block(core, 'static int tipd_suppliers_ready(') + '\n'
     unit += helpers + block(core, 'int tipd_init(') + r"""
 static int power_reads_failing;
 static bool flaky_power_status(struct tps6598x *t) { (void)t;return !(power_reads_failing&&power_reads_failing--); }
 static void ready(struct tps6598x *t) { (void)t; }
 static void probe_initial(struct cd321x *c) {
  initial(c);ordinary_port=true;phy_provider.safe_after_role=true;c->tps.irq=1;data.register_port=register_port;data.read_data_status=read_data_status;data.read_power_status=tps6598x_read_power_status;data.connect=connect;
- connect_error=irq_error=register_error=node_puts=mux_get_error=0;
+ connect_error=irq_error=register_error=node_puts=mux_get_error=role_get_error=hw_reads=0;
  /* tipd_init() resets only a controller it patched (stable a2b95607926d, mainline c5df31f10880) */
  controller_mode=TPS_MODE_PTCH;data.init=apply_patch;
 }
@@ -572,7 +759,7 @@ int main(void) {
  assert(tipd_init(&c.tps)==-EPROBE_DEFER&&!node_puts&&!reset_calls&&!gpio_calls);
  gate_pending=false;
  probe_initial(&c);irq_error=-ENOSPC;phy_error=-ETIMEDOUT;
- assert(tipd_init(&c.tps)==-ENOSPC&&reset_calls==0&&gpio_calls==0&&port.owner==&route&&port.safe_pending&&unregisters==1&&node_puts==1);
+ assert(tipd_init(&c.tps)==-ENOSPC&&reset_calls==0&&gpio_calls==0&&port.owner==&route&&port.safe_pending&&unregisters==1&&node_puts==2);
  probe_initial(&c);connect_error=-EAGAIN;role_error=-EBUSY;
  assert(tipd_init(&c.tps)==-EAGAIN&&reset_calls==0&&gpio_calls==0&&phy_calls==0&&port.owner==&route&&port.safe_pending);
  probe_initial(&c);irq_error=-ENOSPC;
@@ -580,7 +767,12 @@ int main(void) {
  probe_initial(&c);irq_error=-ENOSPC;controller_mode=0;
  assert(tipd_init(&c.tps)==-ENOSPC&&reset_calls==0&&!port.owner&&!port.safe_pending&&unregisters==1);
  probe_initial(&c);mux_get_error=-ENODEV;
- assert(tipd_init(&c.tps)==-ENODEV&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0&&node_puts==1);
+ assert(tipd_init(&c.tps)==-ENODEV&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0&&node_puts==2);
+ /* A supplier that is not registered yet defers before the controller is touched or anything is registered */
+ probe_initial(&c);role_get_error=-EPROBE_DEFER;
+ assert(tipd_init(&c.tps)==-EPROBE_DEFER&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters);
+ probe_initial(&c);mux_get_error=-EPROBE_DEFER;
+ assert(tipd_init(&c.tps)==-EPROBE_DEFER&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters);
  probe_initial(&c);register_error=-EIO;
  assert(tipd_init(&c.tps)==-EIO&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0);
  /* A plug present at probe whose status reads fail: retried, then left to ->ready() where there is one */
@@ -591,7 +783,7 @@ int main(void) {
  probe_initial(&c);data.read_power_status=flaky_power_status;power_reads_failing=100;data.ready=ready;
  assert(!tipd_init(&c.tps)&&!(c.tps.status&TPS_STATUS_PLUG_PRESENT));
  data.ready=NULL;power_reads_failing=0;
- puts("PASS actual probe rollback preserves primary errors, blocks reset after SAFE/role/registration errors and resets only a patched controller");
+ puts("PASS actual probe rollback preserves primary errors, blocks reset after SAFE/role/registration errors, resets only a patched controller and defers on missing suppliers before touching it");
 }
 """
     return unit

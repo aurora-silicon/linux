@@ -78,6 +78,13 @@ def build_and_run_rust_tests(mutation: str | None = None):
     m5_render_registers = strip_kunit_blocks((G17 / 'fw/m5/render_registers.rs').read_text())
     m5_render_assembly = strip_kunit_blocks((G17 / 'fw/m5/render_assembly.rs').read_text())
     m5_render_template = strip_kunit_blocks((G17 / 'fw/m5/render_template.rs').read_text())
+    # M5 shares the render pass cache key with the G17P template: carry that one
+    # function from fw/render_template.rs (the rest of that file needs the G17P path).
+    fw_render_template = (G17 / 'fw/render_template.rs').read_text()
+    start = fw_render_template.index('pub(super) fn masked_pass(')
+    end = fw_render_template.index('\n}\n', start) + 3
+    fw_render_template = ('use super::render::{RenderPass, UscProgram};\n\n' +
+                          fw_render_template[start:end])
 
     for name, text in [
         ('fw_kick', fw_kick),
@@ -88,6 +95,7 @@ def build_and_run_rust_tests(mutation: str | None = None):
         ('m5_render_template', m5_render_template),
     ]:
         text = text.replace('use kernel::prelude::*;', 'use crate::kernel::prelude::*;')
+        text = text.replace('kernel::transmute::FromBytes', 'crate::kernel::transmute::FromBytes')
         if name == 'fw_kick':
             fw_kick = text
         elif name == 'fw_compute':
@@ -151,6 +159,9 @@ def build_and_run_rust_tests(mutation: str | None = None):
 #![allow(dead_code, unused_imports, unused_variables, unused_parens)]
 
 pub mod kernel {
+    pub mod transmute {
+        pub unsafe trait FromBytes {}
+    }
     pub mod prelude {
         pub type Error = i32;
         pub type Result<T = ()> = core::result::Result<T, Error>;
@@ -264,6 +275,8 @@ pub mod fw {
     pub(crate) mod compute;
     #[path = "render.rs"]
     pub(crate) mod render;
+    #[path = "render_template.rs"]
+    pub(crate) mod render_template;
 
     pub(crate) mod m5 {
         pub(crate) mod initdata {
@@ -973,6 +986,7 @@ mod tests {
         (fw_dir / 'kick.rs').write_text(fw_kick)
         (fw_dir / 'compute.rs').write_text(fw_compute)
         (fw_dir / 'render.rs').write_text(fw_render)
+        (fw_dir / 'render_template.rs').write_text(fw_render_template)
         (m5_dir / 'render.rs').write_text(m5_render)
         (m5_dir / 'render_tail.rs').write_text(m5_render_tail)
         (m5_dir / 'render_registers.rs').write_text(m5_render_registers)

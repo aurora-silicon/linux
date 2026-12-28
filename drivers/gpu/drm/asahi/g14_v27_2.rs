@@ -14,7 +14,9 @@
 //! consumes those rings (the firmware waits for space in them) and retires completed commands.
 //! Completion follows the queue's retired position, which the firmware advances in order. There
 //! is a delayed service run while waiting for firmware to free a pool slot or make room on
-//! a submission or device-control ring. These changes need not generate a notification.
+//! a submission or device-control ring. These changes need not generate a notification. Nor
+//! does the completion of a compute command while more are queued, so a service pass that
+//! leaves compute commands outstanding arms a timer (`Recheck`).
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,12 +24,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{
     device,
     drm::sched,
+    impl_has_hr_timer,
     new_condvar, new_delayed_work, new_mutex, new_spinlock, new_work,
     platform,
     prelude::*,
     soc::apple::rtkit,
     sync::{aref::ARef, Arc, ArcBorrow, CondVar, CondVarTimeoutResult, Mutex, SpinLock},
-    time::{delay::fsleep, msecs_to_jiffies, Delta, Instant, Monotonic},
+    time::{
+        delay::fsleep,
+        hrtimer::{ArcHrTimerHandle, HrTimer, HrTimerCallback, HrTimerCallbackContext,
+                  HrTimerPointer, HrTimerRestart, RelativeMode},
+        msecs_to_jiffies, Delta, Instant, Monotonic,
+    },
     uapi,
     workqueue::{impl_has_delayed_work, impl_has_work, DelayedWork, OwnedQueue, Work, WorkItem},
 };
@@ -36,9 +44,15 @@ use crate::{
     alloc, event, g14_v27_2_render as render, gem,
     gpu::{self, CommandPool, ComputeJob, GpuManagerG14V13_5, QueueInfo, RootV27_2, POOL_SLOTS},
     gpu::{FirmwareEvent, FRAGMENT, TILER},
+    g17::telemetry::{self, Readout},
     hw, mmu, queue,
     m3::m3_submit::{Command, Packet},
+    stats::{QualifiedReader, StatsSnapshot},
 };
+
+/// `Readout::util_source` for `sysfs.c`: the power controller's GPU-busy percentage, which has
+/// no split into tiler and renderer.
+const UTIL_SOURCE_POWER_TICK: u32 = 3;
 
 /// The recovery handshake is the one G16 answers: share its decisions (which phase the host may
 /// answer, how a snapshot entry decodes, the recovery-storm window) instead of restating them.
@@ -193,43 +207,12 @@ impl FirmwareWait {
     }
 }
 
-#[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-unsafe extern "C" {
-    fn apple_pmgr_gpu_tracking_start();
-    fn apple_pmgr_gpu_tracking_stop();
-    fn apple_pmgr_gpu_busy_get() -> kernel::ffi::c_int;
-    fn apple_pmgr_gpu_busy_put();
-}
-
-fn pmgr_gpu_tracking_start() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Exported symbol from reachable apple-pmgr-misc with no pointer arguments.
-    unsafe { apple_pmgr_gpu_tracking_start() };
-}
-
-fn pmgr_gpu_tracking_stop() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Matches `pmgr_gpu_tracking_start`.
-    unsafe { apple_pmgr_gpu_tracking_stop() };
-}
-
-fn pmgr_gpu_busy_get() -> Result {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    {
-        // SAFETY: Exported symbol from reachable apple-pmgr-misc; lock order is state -> pmgr_misc.
-        let ret = unsafe { apple_pmgr_gpu_busy_get() };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-    }
-    Ok(())
-}
-
-fn pmgr_gpu_busy_put() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Matches `pmgr_gpu_busy_get`.
-    unsafe { apple_pmgr_gpu_busy_put() };
-}
+use crate::pmgr::{
+    pmgr_gpu_busy_get,
+    pmgr_gpu_busy_put,
+    pmgr_gpu_tracking_start,
+    pmgr_gpu_tracking_stop,
+};
 
 extern "C" {
     fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void)
@@ -238,6 +221,13 @@ extern "C" {
     fn asahi_clpc_gpu_power_cap_level(gpu: *mut core::ffi::c_void,
                                       max_level: *mut core::ffi::c_uint) -> core::ffi::c_uint;
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
+}
+
+/// Reports an idle/busy edge of the GPU to the PMP memory-floor governor
+/// (`apple,cpu-memory-floor`), a no-op on a machine without one.
+fn pmp_floor_gpu_activity(busy: bool) {
+    // SAFETY: Callable in any context but NMI; takes no GPU state.
+    unsafe { kernel::bindings::apple_pmp_floor_gpu_activity(busy) };
 }
 
 /// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
@@ -382,13 +372,26 @@ impl FaultStatus {
         };
         u64::from(lo) | (u64::from(hi) << 32)
     }
-    fn log(&self, dev: &device::Device) {
+    fn read_if_powered(&self, fender: u32) -> Option<(u64, u64)> {
+        if !gpu_powered(fender) {
+            return None;
+        }
         let info = self.read64(self.info);
+        let addr = if info & 1 != 0 {
+            self.addr.map_or(info >> 30, |at| self.read64(at))
+        } else {
+            0
+        };
+        Some((info, addr))
+    }
+    fn log(&self, dev: &device::Device, fender: u32) {
+        let Some((info, addr)) = self.read_if_powered(fender) else {
+            return;
+        };
         if info & 1 == 0 {
             dev_err!(dev, "GPU: no MMU fault pending at the timeout (FAULT_INFO={:#x})\n", info);
             return;
         }
-        let addr = self.addr.map_or(info >> 30, |at| self.read64(at));
         dev_err!(dev, "GPU: MMU fault pending at the timeout: FAULT_INFO={:#x} {:?}\n", info,
                  crate::regs::decode_fault(info, addr, self.g14x));
     }
@@ -655,14 +658,14 @@ pub(crate) struct Started<'a> {
     pub(crate) resources: crate::regs::Resources<'a>,
 }
 
-/// The 27.2 record layout of the GPU family. G13G and G14G share one; G14X (the
-/// multi-cluster G14S and G14C) has its own.
+/// The 27.2 record layout of the GPU family. G13 and G14G share one; G14X (the
+/// multi-cluster G14S, G14C and G14D) has its own.
 pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi::Layout> {
     match (cfg.gpu_gen, cfg.gpu_variant) {
         (hw::GpuGen::G13, _) | (hw::GpuGen::G14, hw::GpuVariant::G) => {
             Ok(&g14_v27_2_abi::LAYOUT_G14G)
         }
-        (hw::GpuGen::G14, hw::GpuVariant::S | hw::GpuVariant::C) => {
+        (hw::GpuGen::G14, hw::GpuVariant::S | hw::GpuVariant::C | hw::GpuVariant::D) => {
             Ok(&g14_v27_2_abi::LAYOUT_G14X)
         }
         _ => Err(ENODEV),
@@ -691,7 +694,7 @@ pub(crate) fn start<'a>(
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
     let layout = family_layout(cfg)?;
-    if sgx.size() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
+    if sgx.size().into_raw() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
     let asc = AscControl::new(pdev.resource_by_name(c"asc").ok_or(EINVAL)?.start(),
                               sgx.start() + layout.fender_state as u64)?;
     let control = asc.read(ASC_CPU_CONTROL);
@@ -715,8 +718,9 @@ pub(crate) fn start<'a>(
     let copy_bytes: u32 = dev.fwnode().ok_or(ENODEV)?
         .property_read(c"apple,coredump-copy-buffer").required_by(dev)?;
     let board = gpu::BoardV27_2 {
-        sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
+        sgx: sgx.start(), sgx_size: sgx.size().into_raw(), copy_bytes, chip, layout,
         id_unk18: resources.id_unk18(),
+        id_clusters: resources.id_clusters(),
     };
 
     // SAFETY: the mask is the UAT's physical width.
@@ -781,9 +785,7 @@ pub(crate) fn start<'a>(
             if step == "boot job" {
                 root.log_boot_job(dev);
                 root.log_dispatch_state(dev);
-                if gpu_powered(asc.fender()) {
-                    fault.log(dev);
-                }
+                fault.log(dev, asc.fender());
             }
             halt_unowned(dev, peer, root, asc, booted);
             core::mem::forget(window);
@@ -904,6 +906,8 @@ struct RenderStamps {
 }
 
 const _: () = assert!(POOL_SLOTS * g14_v27_2_abi::RENDER_STAMP_PAIR <= RenderStamps::BYTES);
+// Both budgets of `free_slots` need slots.
+const _: () = assert!(g14_v27_2_abi::render_pool_budget(POOL_SLOTS) < POOL_SLOTS);
 
 impl RenderStamps {
     const BYTES: usize = mmu::UAT_PGSZ;
@@ -940,6 +944,59 @@ impl RenderStamps {
     }
 }
 
+/// Runs the service once when its timer expires.
+#[pin_data]
+struct RecheckTimer {
+    runtime: Arc<Runtime>,
+    #[pin]
+    timer: HrTimer<Self>,
+}
+
+impl HrTimerCallback for RecheckTimer {
+    type Pointer<'a> = Arc<Self>;
+
+    fn run(this: ArcBorrow<'_, Self>, _ctx: HrTimerCallbackContext<'_, Self>) -> HrTimerRestart {
+        let _ = this.runtime.queue.enqueue::<Arc<Runtime>, 0>(this.runtime.clone());
+        HrTimerRestart::NoRestart
+    }
+}
+
+impl_has_hr_timer! {
+    impl HasHrTimer<Self> for RecheckTimer {
+        mode: RelativeMode<Monotonic>, field: self.timer
+    }
+}
+
+/// The next look at a compute command that was still running after a service pass: the
+/// firmware reports the first completion of a busy queue, but not the ones after it.
+///
+/// Armed only by a service pass, under the state lock, and disarmed by the next one. `stop`
+/// drops it after the last pass that could arm it, with its reference to the runtime.
+struct Recheck {
+    timer: Arc<RecheckTimer>,
+    armed: Option<ArcHrTimerHandle<RecheckTimer>>,
+}
+
+impl Recheck {
+    fn new(runtime: Arc<Runtime>) -> Result<Self> {
+        let timer = Arc::pin_init(pin_init!(RecheckTimer {
+            runtime,
+            timer <- HrTimer::new(),
+        }), GFP_KERNEL)?;
+        Ok(Self { timer, armed: None })
+    }
+
+    fn arm(&mut self, delay: Delta) {
+        // Dropping a handle cancels the timer, so the old one has to go first.
+        self.disarm();
+        self.armed = Some(self.timer.clone().start(delay));
+    }
+
+    fn disarm(&mut self) {
+        self.armed = None;
+    }
+}
+
 struct Pending {
     packet: Arc<Packet>,
     index: usize,
@@ -956,16 +1013,26 @@ struct State {
     last: event::EventValue,
     sequence: u64,
     next_slot: usize,
-    waiting_unlink: Option<FirmwareWait>,
+    /// The unlink wait of each slot budget (`free_slots`), indexed by whether it is the
+    /// paired render one: a budget's deadline does not depend on the other's progress.
+    waiting_unlink: [Option<FirmwareWait>; 2],
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
+    /// `None` once `stop` has closed the runtime.
+    recheck: Option<Recheck>,
     /// Publications and retirements counted on the queue's position block.
     published: u64,
     /// Completion stamps seen before the retired position they precede.
     late: u64,
     /// Pool slots holding a published command, one bit each.
     busy: u64,
+    /// Pool slots last published to the render queues (tiler/fragment), one bit each;
+    /// clear bits belong to the compute queue.
+    render_slots: u64,
+    /// Pool slots the firmware may still hold in a queue's tracking list, one bit each: set
+    /// when a command is published, cleared once `free_slots` has read the slot as unlinked.
+    linked: u64,
     /// Free slots passed over because the firmware still held them.
     skipped: u64,
     /// Retired slots whose cursor is not advanced yet: the firmware had not recorded the
@@ -995,6 +1062,10 @@ struct State {
     auto_pm: g14_v27_2_abi::AutoPmState,
     /// Set while a PMGR fabric/DCS busy reference is held for active GPU work.
     gpu_busy_held: bool,
+    /// When the last command retired; `None` before the first one after a start or a sleep.
+    last_work: Option<Instant<Monotonic>>,
+    /// Whether the power tick's words are of the work in flight.
+    tick: g14_v27_2_abi::TickWatch,
     /// The CLPC low-power GPU cap, told when `gpu_busy_held` changes.
     clpc: Option<ClpcCap>,
     /// The performance state the Globals ceilings hold (the top state until the cap lowers it).
@@ -1029,6 +1100,7 @@ impl State {
     /// Stop publishing this packet. Report failure only once any published prefix retires.
     fn fail_publication(&mut self, packet: &Arc<Packet>, err: Error) {
         let _ = self.pending.remove(0);
+        self.drop_unlink_waits();
         if let Some(last) = self.rendering.iter_mut().rev()
             .find(|flight| Arc::ptr_eq(&flight.packet, packet))
         {
@@ -1056,6 +1128,21 @@ impl State {
         (out, count)
     }
 
+    /// Drops the unlink wait of each budget that no pending command needs any more, so that a
+    /// later command does not start with the deadline of one that was withdrawn or failed.
+    fn drop_unlink_waits(&mut self) {
+        for (paired, wait) in [false, true].into_iter().zip(self.waiting_unlink.iter_mut()) {
+            let wanted = self.pending.iter().any(|entry| {
+                entry.packet.commands.get(entry.index).is_some_and(|command| {
+                    matches!(command, Command::Render { .. }) == paired
+                })
+            });
+            if !wanted {
+                *wait = None;
+            }
+        }
+    }
+
     /// Track a bounded wait when all UAT context slots are held externally while idle.
     fn bind_wait_expired(&mut self) -> bool {
         let now = Instant::<Monotonic>::now();
@@ -1078,10 +1165,23 @@ impl State {
         !self.inflight.is_empty() || !self.rendering.is_empty()
     }
 
+    /// Whether the GPU has had no work for `USAGE_IDLE_NS`.
+    fn idle(&self) -> bool {
+        !self.gpu_busy_held && self.last_work.is_none_or(|at| {
+            at.elapsed() >= Delta::from_nanos(g14_v27_2_abi::USAGE_IDLE_NS)
+        })
+    }
+
     fn ensure_gpu_busy(&mut self) -> Result {
         if !self.gpu_busy_held {
+            // The words of the last tick are from before this work. A count that can't be
+            // read keeps `read_stats` from reading the words as well.
+            if let (true, Ok(sequence)) = (self.idle(), self.root.tick_sequence()) {
+                self.tick.restart(sequence);
+            }
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
+            pmp_floor_gpu_activity(true);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(true);
             }
@@ -1093,6 +1193,7 @@ impl State {
         if !self.running() && self.gpu_busy_held {
             pmgr_gpu_busy_put();
             self.gpu_busy_held = false;
+            pmp_floor_gpu_activity(false);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(false);
             }
@@ -1255,6 +1356,51 @@ impl PinnedDrop for Runtime {
 impl Runtime {
     pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Acquire) }
 
+    /// The busy share, performance state, target and power of the last power tick, and the
+    /// highest frequency (zero once the runtime has stopped).
+    fn read_stats(&self) -> (Readout, u64) {
+        let mut out = Readout {
+            util_source: UTIL_SOURCE_POWER_TICK,
+            busy_status: telemetry::UNSUPPORTED,
+            ..Readout::default()
+        };
+        let mut guard = self.state.lock();
+        let Some(state) = Option::as_mut(&mut *guard) else { return (out, 0) };
+        let top = state.root.top_pstate();
+        let max_hz = state.root.pstate_hz(top);
+        if !self.healthy() || self.asleep.load(Ordering::Acquire) || state.hardware_unreachable {
+            return (out, max_hz);
+        }
+        let Ok(tick) = state.root.usage_words() else { return (out, max_hz) };
+        let idle = state.idle();
+        let now = <Monotonic as kernel::time::ClockId>::ktime_get();
+        let words = match tick {
+            Some((sequence, words)) if idle || state.tick.fresh(sequence, now) => words,
+            _ => {
+                (out.util_status, out.pstate_status) = (telemetry::STALE, telemetry::STALE);
+                (out.power_status, out.requested_status) = (telemetry::STALE, telemetry::STALE);
+                return (out, max_hz);
+            }
+        };
+        let usage = g14_v27_2_abi::Usage::new(words, top, idle);
+        (out.power_status, out.power_mw) = (telemetry::VALID, usage.power_mw);
+        if let Some(busy) = usage.busy {
+            out.util_status = telemetry::VALID;
+            out.device = busy;
+        }
+        if let Some(pstate) = usage.state {
+            out.pstate_status = telemetry::VALID;
+            out.pstate = pstate;
+            out.achieved_frequency_hz = state.root.pstate_hz(pstate);
+        }
+        if let Some(target) = usage.target {
+            out.requested_status = telemetry::VALID;
+            out.requested_frequency_hz =
+                g14_v27_2_abi::target_hz(target, |s| state.root.pstate_hz(s));
+        }
+        (out, max_hz)
+    }
+
     /// Runs the service once more: the DRM scheduler's job timeout calls this, so a command the
     /// firmware never completes still reaches the command timeout.
     pub(crate) fn wake(&self) { self.notify.wake(); }
@@ -1283,6 +1429,7 @@ impl Runtime {
             let mut front_removed = false;
             if let Some(i) = state.pending.iter().position(|e| Arc::ptr_eq(&e.packet, packet)) {
                 let _ = state.pending.remove(i);
+                state.drop_unlink_waits();
                 front_removed = i == 0;
             }
             if !state.owns(packet) {
@@ -1293,7 +1440,6 @@ impl Runtime {
                 state.waiting_ring = None;
             }
             if state.pending.is_empty() {
-                state.waiting_unlink = None;
                 state.waiting_bind = None;
                 state.waiting_ring = None;
                 if !state.running() {
@@ -1325,6 +1471,8 @@ impl Runtime {
             if let Some(status) = f.packet.vm.status() { status.record(error); }
             f.packet.finish(Err(error));
         }
+        // That work never retires, so it must not hold the memory floor either.
+        pmp_floor_gpu_activity(false);
     }
 
     /// Advances the cursors of retired slots that were waiting for the firmware's record.
@@ -1345,12 +1493,47 @@ impl Runtime {
     }
 
     /// Finds unlinked slots without moving any publication cursor.
+    ///
+    /// Compute (`count == 1`) and paired render (`count == 2`) keep disjoint slot budgets
+    /// (`g14_v27_2_abi::render_pool_budget`) because the firmware's retirement lists are
+    /// per-queue: compute cannot strand a single free slot that a paired render cannot claim,
+    /// nor can linked slots on one queue exhaust the other's flush headroom. Within each
+    /// budget, the last free slots are taken only once every other slot of that kind has
+    /// settled (`g14_v27_2_abi::pool_admission`). Each budget also has its own wait deadline.
+    ///
+    /// Asking the firmware's list about a slot costs a cache clean and a read from memory, so
+    /// only the slots to be taken are always read. The others count as used while
+    /// `State::linked` names them, and are read only if that leaves too few.
     fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {
+        const ALL: u64 = u64::MAX >> (64 - POOL_SLOTS);
+        let paired = count == 2;
+        let budget = usize::from(paired);
+        let render_budget = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+        let own_budget = if paired { render_budget } else { POOL_SLOTS - render_budget };
+        let own_mask = ALL & if paired { state.render_slots } else { !state.render_slots };
+        let own_busy = state.busy & own_mask;
+        let own_unacked = state.unacked & own_mask;
+        let unsettled = (own_busy | own_unacked) != 0;
+        let taken = state.busy | state.unacked;
+        // Exact once every slot of `state.linked` has been read, and never too high before.
+        let own_free = |linked: u64| {
+            let used = taken | linked;
+            own_budget.saturating_sub((used & own_mask).count_ones() as usize)
+                .min((ALL & !used).count_ones() as usize)
+        };
         let mut slots = [0; 2];
         let mut found = 0;
         for k in 0..POOL_SLOTS {
             let slot = (state.next_slot + k) % POOL_SLOTS;
-            if state.busy & (1 << slot) != 0 { continue; }
+            let bit = 1u64 << slot;
+            if taken & bit != 0 { continue; }
+            if found == count {
+                if matches!(g14_v27_2_abi::pool_admission(own_free(state.linked), count, unsettled),
+                            g14_v27_2_abi::PoolAdmission::Take) {
+                    break;
+                }
+                if state.linked & bit == 0 { continue; }
+            }
             if state.pool.registered(slot)? {
                 // The firmware can count another record for a retired slot after its cursor
                 // was advanced, and keeps the slot listed until the cursor matches again:
@@ -1358,16 +1541,49 @@ impl Runtime {
                 // its buffer, so an early unlink is harmless.
                 state.pool.retire(slot)?;
                 state.skipped += 1;
+                state.linked |= bit;
                 continue;
             }
-            slots[found] = slot;
-            found += 1;
-            if found == count {
-                state.waiting_unlink = None;
-                return Ok(Some(slots));
+            state.linked &= !bit;
+            if found < count {
+                slots[found] = slot;
+                found += 1;
             }
         }
-        if FirmwareWait::kick_due(&mut state.waiting_unlink)? {
+        let own_free = own_free(state.linked);
+        match g14_v27_2_abi::pool_admission(own_free, count, unsettled) {
+            g14_v27_2_abi::PoolAdmission::Take => {
+                state.waiting_unlink[budget] = None;
+                return Ok(Some(slots));
+            }
+            g14_v27_2_abi::PoolAdmission::Settle | g14_v27_2_abi::PoolAdmission::Unlink
+                if own_busy != 0 =>
+            {
+                // Running work retires and notifies; its own command timeout bounds it.
+                state.waiting_unlink[budget] = None;
+                self.notify.retry();
+                return Ok(None);
+            }
+            g14_v27_2_abi::PoolAdmission::Settle => {
+                // Only records are missing: they come with the firmware's post-processing.
+                // Kick as for an unlink wait, and if the records never come, take the slots
+                // anyway rather than fail the device.
+                match FirmwareWait::kick_due(&mut state.waiting_unlink[budget]) {
+                    Ok(_) => {
+                        self.notify.retry();
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        dev_warn!(self.dev, "GPU: command pool records late (unacked={:#x}); using the last free slots\n",
+                                  own_unacked);
+                        state.waiting_unlink[budget] = None;
+                        return Ok(Some(slots));
+                    }
+                }
+            }
+            g14_v27_2_abi::PoolAdmission::Unlink => {}
+        }
+        if FirmwareWait::kick_due(&mut state.waiting_unlink[budget])? {
             state.peer.as_mut().send_message(EP_DOORBELL, gpu::COMPUTE_KICK)?;
             for dm in [TILER, FRAGMENT] {
                 if state.root.render_queue_announced(dm) {
@@ -1625,6 +1841,8 @@ impl Runtime {
         state.last = stamp;
         state.sequence += 1;
         state.unacked &= !(1 << slot);
+        state.render_slots &= !(1 << slot);
+        state.linked |= 1 << slot;
         state.busy |= 1 << slot;
         state.published = ordinal;
         state.next_slot = (slot + 1) % POOL_SLOTS;
@@ -1731,6 +1949,8 @@ impl Runtime {
         ta_post.publish();
         state.pool.mark_published(slots[TILER]);
         for slot in slots {
+            state.render_slots |= 1 << slot;
+            state.linked |= 1 << slot;
             state.busy |= 1 << slot;
             state.unacked &= !(1 << slot);
         }
@@ -1778,6 +1998,7 @@ impl Runtime {
         }
         state.busy &= !(1 << slot);
         state.retired += 1;
+        state.last_work = Some(Instant::<Monotonic>::now());
     }
 
     fn retire_render(&self, state: &mut State) -> Result {
@@ -1823,6 +2044,7 @@ impl Runtime {
         };
         let mut ta_done = done(&state.root, TILER)?;
         let mut fs_done = done(&state.root, FRAGMENT)?;
+        let mut late_retry = false;
         if !(ta_done && fs_done)
             && state.root.render_queue(TILER).1 >= stamps[TILER]
             && state.root.render_queue(FRAGMENT).1 >= stamps[FRAGMENT]
@@ -1835,6 +2057,7 @@ impl Runtime {
                 ta_done = done(&state.root, TILER)?;
                 fs_done = done(&state.root, FRAGMENT)?;
             }
+            late_retry = !(ta_done && fs_done);
         }
         if ta_done && fs_done {
             let flight = state.rendering.remove(0).map_err(|_| EIO)?;
@@ -1878,6 +2101,9 @@ impl Runtime {
             self.log_silent_hang(state, "render");
             return Err(ETIMEDOUT);
         }
+        if late_retry {
+            self.notify.retry();
+        }
         Ok(false)
     }
 
@@ -1896,6 +2122,7 @@ impl Runtime {
         if state.live(packet) { return; }
         if let Some(i) = state.pending.iter().position(|e| Arc::ptr_eq(&e.packet, packet)) {
             let _ = state.pending.remove(i);
+            state.drop_unlink_waits();
             if i == 0 {
                 state.waiting_bind = None;
                 state.waiting_ring = None;
@@ -1979,14 +2206,14 @@ impl Runtime {
     /// and the last event ring kinds with the report and round counts.
     fn log_silent_hang(&self, state: &State, work: &str) {
         state.root.log_timeout(&self.dev);
-        state.fault.log(&self.dev);
+        let fender = state.asc.fender();
+        state.fault.log(&self.dev, fender);
         if !state.rendering.is_empty() {
             self.log_render_recovery(state);
         }
         // The Fender performance state: the operating point index in bits 3:0, bit 4 while a
         // change is pending.
-        dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work,
-                 state.asc.fender());
+        dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work, fender);
         let (events, seen) = state.recent_events();
         let (reports, answered) = state.ledger.counts();
         dev_err!(self.dev, "GPU: {} timed out with no recovery round open: last events {:?} ({} read), {} reports, {} rounds answered (last {:?}); failing all work\n",
@@ -2083,7 +2310,7 @@ impl Runtime {
                 if rounds > 0 { return Err(EPROTO); }
                 return Ok(false);
             }
-            let now = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            let now = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
             if !recovery_logic::admit(now, &mut state.recovery_window, &mut state.recovery_count) {
                 dev_err!(self.dev, "GPU: {} recoveries in {} s; not answering more\n",
                          recovery_logic::WINDOW_LIMIT, recovery_logic::WINDOW_NS / 1_000_000_000);
@@ -2194,6 +2421,7 @@ impl Runtime {
                     state.recoveries += 1;
                     // Work behind the stopped command waited out the recovery: restart its clocks.
                     let now = Instant::now();
+                    state.waiting_unlink = [None, None];
                     state.waiting_bind = None;
                     state.waiting_ring = None;
                     for flight in state.inflight.iter_mut() { flight.started = now; }
@@ -2248,9 +2476,40 @@ impl Runtime {
     fn service(&self) {
         let mut guard = self.state.lock();
         let Some(state) = Option::as_mut(&mut *guard) else { return; };
+        let first = state.inflight.first().map(|flight| flight.ordinal);
+        let published = state.published;
         self.service_locked(state);
         if !state.running() && (state.pending.is_empty() || self.asleep.load(Ordering::Acquire)) {
             self.idle.notify_all();
+        }
+
+        // A partial completion may be the last interrupt for this batch.
+        // Watch the firmware's retired cursor, never a stamp alone. Leave
+        // the delayed retry armed for slow commands and missing updates.
+        let (Some(first), Some(front)) = (first, state.inflight.first()) else { return; };
+        let next = front.ordinal;
+        let retired = state.retired_raw;
+        drop(guard);
+
+        // Do not hold up submissions or suspend while waiting. A concurrent
+        // service can retire this flight. Revalidate under the lock before
+        // touching firmware memory and leave all retirement to service_locked.
+        let start = Instant::<Monotonic>::now();
+        if g14_v27_2_abi::compute_tail_ready(first, published, next, retired, || {
+            if start.elapsed() >= Delta::from_micros(RETIRE_WAIT_US) {
+                return None;
+            }
+            fsleep(Delta::from_micros(20));
+            let guard = self.state.lock();
+            let state = guard.as_ref()?;
+            if !self.healthy() || self.deep_sleeping.load(Ordering::Acquire)
+                || state.inflight.first()?.ordinal != next
+            {
+                return None;
+            }
+            Some(state.root.progress().ok()?.1)
+        }) {
+            self.notify.wake();
         }
     }
 
@@ -2291,15 +2550,13 @@ impl Runtime {
                     dev_err!(self.dev, "GPU firmware timed out a command (slot {})\n", slot);
                     // G14 27.2 reports page faults with this record too (it never posts kind
                     // 0), so the fault status tells a stall from a fault.
-                    if gpu_powered(state.asc.fender()) {
-                        state.fault.log(&self.dev);
-                    }
+                    state.fault.log(&self.dev, state.asc.fender());
                     state.firmware_error.get_or_insert((ETIMEDOUT, slot));
                     if !core::mem::replace(&mut reported, true) { state.ledger.report(); }
                 }
                 FirmwareEvent::Fault => {
                     dev_err!(self.dev, "GPU firmware reported a GPU fault\n");
-                    state.fault.log(&self.dev);
+                    state.fault.log(&self.dev, state.asc.fender());
                     state.firmware_error.get_or_insert((EIO, -1));
                     if !core::mem::replace(&mut reported, true) { state.ledger.report(); }
                 }
@@ -2312,6 +2569,8 @@ impl Runtime {
     }
 
     fn service_locked(&self, state: &mut State) {
+        // This pass does the look the timer was armed for.
+        if let Some(recheck) = &mut state.recheck { recheck.disarm(); }
         let _ = state.root.drain();
         if !self.healthy() { return; }
         if state.peer.is_crashed() {
@@ -2349,25 +2608,28 @@ impl Runtime {
         }
         if let Err(err) = self.retire_render(state) { self.fail_all(state, err); return; }
         if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
-        // The completion stamp is written before the firmware's post-processing advances the
-        // retired position, and that advance sends no message. If the front command's stamp
-        // is there but its position is not, the advance is imminent: wait for it, bounded,
-        // rather than for a notification that does not come.
-        if let Some((ordinal, stamp)) = state.inflight.first().map(|f| (f.ordinal, f.stamp)) {
+        let mut retired_prefix = false;
+        while !state.inflight.is_empty() {
+            let front = &state.inflight[0];
+            let (ordinal, started, stamp) = (front.ordinal, front.started, front.stamp);
+            let expected = stamp.raw();
+            // The completion stamp is written before the firmware's post-processing advances the
+            // retired position, and that advance sends no message. If the front command's stamp
+            // is there but its position is not, wait briefly, and if it still lags re-arm service
+            // so a coalesced notification cannot strand this or a subsequent overlapped flight.
             if state.retired_total < ordinal && state.root.queue().1 >= stamp {
                 state.late += 1;
                 let start = Instant::<Monotonic>::now();
-                while state.retired_total < ordinal && start.elapsed() < Delta::from_micros(RETIRE_WAIT_US) {
+                while state.retired_total < ordinal
+                    && start.elapsed() < Delta::from_micros(RETIRE_WAIT_US)
+                {
                     fsleep(Delta::from_micros(20));
                     if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
                 }
             }
-        }
-        while !state.inflight.is_empty() {
-            let front = &state.inflight[0];
-            let (ordinal, started, expected) = (front.ordinal, front.started, front.stamp.raw());
             if state.retired_total >= ordinal {
                 if let Ok(done) = state.inflight.remove(0) {
+                    retired_prefix = true;
                     // The next command only starts running now: compute commands run in
                     // queue order, so a backlog of slow commands is progress, not a hang.
                     if let Some(next) = state.inflight.first_mut() {
@@ -2414,6 +2676,20 @@ impl Runtime {
                 self.log_silent_hang(state, "compute");
                 self.fail_all(state, ETIMEDOUT);
                 return;
+            }
+            // While more than one compute command is queued, the firmware sends no
+            // notification for those after the first. Recheck the cursor until the queue
+            // drains or the command times out. Arm here, before pump publishes fresh work,
+            // to keep normal submissions and fully retired batches interrupt driven.
+            if let Some(recheck) = &mut state.recheck {
+                // After partial retirement service watches the cursor itself.
+                // Only ask the timer for help if that window expires.
+                let delay = if retired_prefix {
+                    Delta::from_micros(RETIRE_WAIT_US).as_nanos()
+                } else {
+                    g14_v27_2_abi::compute_recheck_ns(started.elapsed().as_nanos())
+                };
+                recheck.arm(Delta::from_nanos(delay));
             }
             break;
         }
@@ -2647,6 +2923,7 @@ impl Runtime {
             self.asleep.store(false, Ordering::Release);
             return;
         };
+        state.last_work = None;
         #[cfg(CONFIG_APPLE_SOC_SLEEP)]
         if let Some(commit) = state.commit_stop.take() {
             // SAFETY: `dev` was registered in `sleep_prepare`; `commit` stays live until after
@@ -2674,7 +2951,7 @@ impl Runtime {
                 }
                 self.notify.set_deep_sleeping(self, false);
                 self.asleep.store(false, Ordering::Release);
-                state.waiting_unlink = None;
+                state.waiting_unlink = [None, None];
                 state.waiting_bind = None;
                 state.waiting_ring = None;
                 if self.healthy() {
@@ -2726,7 +3003,7 @@ impl Runtime {
             })();
             self.notify.set_deep_sleeping(self, false);
             self.asleep.store(false, Ordering::Release);
-            state.waiting_unlink = None;
+            state.waiting_unlink = [None, None];
             state.waiting_control = None;
             state.waiting_bind = None;
             state.waiting_ring = None;
@@ -2758,7 +3035,7 @@ impl Runtime {
         if !self.asleep.swap(false, Ordering::AcqRel) { return; }
         dev_info!(self.dev, "GPU released after sleep: running={:?} pending={}\n",
                   state.root.firmware_running(), state.pending.len());
-        state.waiting_unlink = None;
+        state.waiting_unlink = [None, None];
         state.waiting_bind = None;
         state.waiting_ring = None;
         if self.healthy() { self.pump(state); }
@@ -2780,6 +3057,8 @@ impl Runtime {
             }
             // Serialize the last permitted publication with the transition to shutdown.
             self.healthy.store(false, Ordering::Release);
+            // Cancels the timer. No later service pass gets as far as arming it.
+            if let Some(state) = Option::as_mut(&mut *guard) { drop(state.recheck.take()); }
         }
         // Detach prevents new enqueues. Flush the delayed item before draining the queue,
         // since a pending timer may not have queued its work yet.
@@ -2864,9 +3143,28 @@ impl State {
     }
 }
 
+/// Reads the firmware's last power tick for `agx_stats`, without waking the GPU.
+pub(crate) struct StatsReader(Arc<Runtime>);
+
+impl StatsReader {
+    pub(crate) fn read(&self) -> Readout { self.0.read_stats().0 }
+
+    /// Nothing to end at a system sleep: `Runtime::sleep_complete` does it.
+    pub(crate) fn suspend(&self, _suspended: bool) {}
+
+    pub(crate) fn frequency(&self) -> Option<(Option<u64>, u64)> {
+        let (view, max_hz) = self.0.read_stats();
+        let current = (view.pstate_status == telemetry::VALID
+            && (view.achieved_frequency_hz != 0 || view.pstate == 0))
+            .then_some(view.achieved_frequency_hz);
+        (max_hz != 0).then_some((current, max_hz))
+    }
+}
+
 pub(crate) struct Backend {
     graph: Arc<GpuManagerG14V13_5>,
     runtime: Arc<Runtime>,
+    stats: Arc<StatsSnapshot>,
     ids: gpu::SequenceIDs,
     preempt_bytes: usize,
 }
@@ -2921,15 +3219,16 @@ impl Backend {
             }
         };
         let (queue, last) = root.queue();
-        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>, RenderStamps)> {
+        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>, Recheck, RenderStamps)> {
             let (head, retired) = root.progress()?;
             if head != retired { return Err(EBUSY); }
             let kept = KVec::with_capacity(g14_v27_2_abi::QUARANTINE_LIMIT, GFP_KERNEL)?;
             let capacity = root.capacity()?;
+            let recheck = Recheck::new(runtime.clone())?;
             // Last: nothing after it can fail and drop the binding.
-            Ok((head, capacity, kept, RenderStamps::new(drm, &graph)?))
+            Ok((head, capacity, kept, recheck, RenderStamps::new(drm, &graph)?))
         })();
-        let (head, capacity, kept, render_stamps) = match checked {
+        let (head, capacity, kept, recheck, render_stamps) = match checked {
             Ok(v) => v,
             Err(e) => {
                 halt_unowned(dev, peer, root, asc, true);
@@ -2944,13 +3243,16 @@ impl Backend {
             peer, root, pool, asc, fault, queue, last,
             sequence: u64::from(head),
             next_slot: 0,
-            waiting_unlink: None,
+            waiting_unlink: [None, None],
             waiting_control: None,
             waiting_bind: None,
             waiting_ring: None,
+            recheck: Some(recheck),
             published: 0,
             late: 0,
             busy: 0,
+            render_slots: 0,
+            linked: 0,
             skipped: 0,
             unacked: 0,
             deferred: 0,
@@ -2968,6 +3270,8 @@ impl Backend {
             idle_off_allowed,
             auto_pm,
             gpu_busy_held: false,
+            last_work: None,
+            tick: g14_v27_2_abi::TickWatch::default(),
             clpc,
             perf_ceiling,
             firmware_error: None,
@@ -2989,10 +3293,24 @@ impl Backend {
         notify.attach(runtime.clone());
         notify.wake();
         let preempt_bytes = cfg.compute_preempt1_size + 0x20;
+        let stats = match Arc::new(
+            StatsSnapshot {
+                qualified_reader: Some(QualifiedReader::G14(StatsReader(runtime.clone()))),
+                ..Default::default()
+            },
+            GFP_KERNEL,
+        ) {
+            Ok(stats) => stats,
+            Err(e) => {
+                runtime.stop();
+                return Err(e.into());
+            }
+        };
         let backend = match Arc::new(
             Self {
                 graph,
                 runtime: runtime.clone(),
+                stats,
                 ids: gpu::SequenceIDs::default(),
                 preempt_bytes,
             },
@@ -3031,7 +3349,7 @@ impl Drop for Backend {
 }
 
 impl gpu::Gpu for Backend {
-    fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> { None }
+    fn stats_snapshot(&self) -> Option<Arc<StatsSnapshot>> { Some(self.stats.clone()) }
     fn as_any(&self) -> &dyn core::any::Any { self }
     fn arc_as_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send> { self as Arc<dyn core::any::Any + Sync + Send> }
     fn manager(&self) -> Option<&dyn gpu::GpuManager> { None }
@@ -3094,5 +3412,89 @@ impl gpu::Gpu for Backend {
         // Initial tables were mirrored at start(), and any newly allocated L2 tables are
         // mirrored dynamically by the kernel UAT's attached firmware window.
         <GpuManagerG14V13_5 as gpu::Gpu>::map_timestamp_buffer(&self.graph, bo, range, window)
+    }
+}
+
+#[kernel::prelude::kunit_tests(asahi_g14_v27_2_hw)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t6002_and_t6022_have_dual_die_27_2_profiles() {
+        let t6002 = &hw::t600x::HWCONFIG_T6002;
+        let t6002_layout = family_layout(t6002).unwrap();
+        assert_eq!(t6002_layout.firmware_word, g14_v27_2_abi::LAYOUT_G14G.firmware_word);
+        let t6002_v27 = t6002.v27_2.as_ref().expect("T6002 v27_2 profile");
+        assert_eq!(t6002_v27.active_mccs, Some(0xffff));
+        assert_ne!(t6002_v27.writable & (1 << 7), 0);
+        assert_ne!(t6002_v27.writable & (1 << 13), 0);
+        let temp_t6002 = t6002_v27.registers.iter().find(|r| r.slot == 1).unwrap();
+        assert_eq!(temp_t6002.die_stride, hw::DIE_STRIDE_V27_2);
+        assert_eq!(temp_t6002.size, 0x4000);
+        assert!(t6002_v27.registers.iter().any(|r| r.slot == 7 && r.install == Some(0)));
+        assert!(g14_v27_2_abi::sensor_masks_valid(
+            t6002.fast_sensor_mask,
+            t6002.fast_sensor_mask_alt,
+            t6002_layout.sensor_entries,
+            t6002_layout.die1_words.is_some(),
+        ));
+
+        let t6022 = &hw::t602x::HWCONFIG_T6022;
+        let t6022_layout = family_layout(t6022).unwrap();
+        assert_eq!(t6022_layout.firmware_word, g14_v27_2_abi::LAYOUT_G14X.firmware_word);
+        let t6022_v27 = t6022.v27_2.as_ref().expect("T6022 v27_2 profile");
+        assert_eq!(t6022_v27.active_mccs, Some(0xffff));
+        assert_ne!(t6022_v27.writable & (1 << 13), 0);
+        assert_ne!(t6022_v27.writable & (1 << 18), 0);
+        let temp_t6022 = t6022_v27.registers.iter().find(|r| r.slot == 1).unwrap();
+        assert_eq!(temp_t6022.die_stride, hw::DIE_STRIDE_V27_2);
+        let afr_t6022 = t6022_v27.registers.iter().find(|r| r.slot == 18).unwrap();
+        assert_eq!(afr_t6022.die_stride, hw::DIE_STRIDE_V27_2);
+        assert!(g14_v27_2_abi::sensor_masks_valid(
+            t6022.fast_sensor_mask,
+            t6022.fast_sensor_mask_alt,
+            t6022_layout.sensor_entries,
+            t6022_layout.die1_words.is_some(),
+        ));
+    }
+
+    #[test]
+    fn fault_status_skips_mmio_when_gpu_not_powered() {
+        // Null page proves read_if_powered() never issues SGX MMIO reads when Fender says off or
+        // mid-transition; an unguarded readl(null) would fault immediately.
+        let unmapped = core::mem::ManuallyDrop::new(FaultStatus {
+            page: core::ptr::null_mut(),
+            info: 0,
+            addr: Some(8),
+            g14x: false,
+        });
+        assert_eq!(unmapped.read_if_powered(0x0), None);
+        assert_eq!(unmapped.read_if_powered(0x10), None);
+        assert_eq!(unmapped.read_if_powered(0x11), None);
+
+        // When Fender reports a settled nonzero state, read_if_powered() reads FAULT_INFO and
+        // FAULT_ADDR (when bit 0 is set).
+        let mut regs: [u32; 4] = [0x1234_5679, 0x0000_00ab, 0xdead_beef, 0x0000_0001];
+        let mapped = core::mem::ManuallyDrop::new(FaultStatus {
+            page: regs.as_mut_ptr().cast(),
+            info: 0,
+            addr: Some(8),
+            g14x: false,
+        });
+        assert_eq!(
+            mapped.read_if_powered(0x1),
+            Some((0x0000_00ab_1234_5679, 0x0000_0001_dead_beef)),
+        );
+
+        // When bit 0 is clear, no fault is pending and FAULT_ADDR is not read.
+        regs[0] = 0x0;
+        regs[1] = 0x0;
+        let no_addr = core::mem::ManuallyDrop::new(FaultStatus {
+            page: regs.as_mut_ptr().cast(),
+            info: 0,
+            addr: None,
+            g14x: false,
+        });
+        assert_eq!(no_addr.read_if_powered(0x2), Some((0, 0)));
     }
 }

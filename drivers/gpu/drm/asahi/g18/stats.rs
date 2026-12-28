@@ -19,7 +19,7 @@ use core::sync::atomic::{fence, Ordering};
 use kernel::{
     prelude::*,
     sync::{new_spinlock_irq, Arc, SpinLockIrq},
-    time::{ClockSource, Monotonic},
+    time::{ClockId, Monotonic},
 };
 
 use crate::g17::{
@@ -56,7 +56,7 @@ const _: () = {
 };
 
 fn now_ns() -> u64 {
-    <Monotonic as ClockSource>::ktime_get() as u64
+    <Monotonic as ClockId>::ktime_get() as u64
 }
 
 /// Telemetry protocol qualified for each admitted G18G firmware build.
@@ -364,7 +364,7 @@ impl G18Stats {
         self.inner.lock().read_qualified(frequencies)
     }
 
-    fn suspend(&self, suspended: bool) {
+    pub(crate) fn suspend(&self, suspended: bool) {
         let mut inner = self.inner.lock();
         inner.suspended = suspended;
         inner.invalidate();

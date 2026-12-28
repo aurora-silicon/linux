@@ -55,10 +55,14 @@ static int macaudio_test_iface_write(struct kunit *test, struct macaudio_test_if
 				     unsigned int item)
 {
 	struct snd_ctl_elem_value *uval = kunit_kzalloc(test, sizeof(*uval), GFP_KERNEL);
+	int ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, uval);
 	uval->value.enumerated.item[0] = item;
-	return macaudio_spk_iface_put(f->iface, uval);
+	down_read(&f->t.ma->card.snd_card->controls_rwsem);
+	ret = macaudio_spk_iface_put(f->iface, uval);
+	up_read(&f->t.ma->card.snd_card->controls_rwsem);
+	return ret;
 }
 
 /* The opt-out: an administrator selects the volume lock before its daemon starts */
@@ -495,12 +499,85 @@ static void macaudio_iface_lease_after_sleep(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macaudio_test_daemon_ping(test, &f), 0);
 }
 
+/*
+ * System sleep cancels spk_unowned_work outside spk_mutex so the unowned grace
+ * cannot fire while suspended, prevents re-arming while pm_quiesced is set,
+ * and re-arms the grace on PM_POST_SUSPEND only when leased and still unowned.
+ */
+static void macaudio_iface_sleep_cancels_and_rearms_unowned_work(struct kunit *test)
+{
+	struct macaudio_test_iface f;
+	struct macaudio_snd_data *ma;
+
+	macaudio_test_iface_card(test, &f);
+	ma = f.t.ma;
+	KUNIT_EXPECT_EQ(test, macaudio_test_iface_write(test, &f, MACAUDIO_SPK_IFACE_LEASE), 1);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&ma->spk_unowned_work));
+
+	macaudio_pm_notify(&ma->pm_nb, PM_SUSPEND_PREPARE, NULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ma->spk_unowned_work));
+	KUNIT_EXPECT_TRUE(test, macaudio_spk_leased(ma));
+
+	macaudio_pm_notify(&ma->pm_nb, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&ma->spk_unowned_work));
+	KUNIT_EXPECT_TRUE(test, macaudio_spk_leased(ma));
+
+	/* With an owner present, sleep does not arm spk_unowned_work. */
+	macaudio_test_take(test, &f.t);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ma->spk_unowned_work));
+	macaudio_pm_notify(&ma->pm_nb, PM_SUSPEND_PREPARE, NULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ma->spk_unowned_work));
+	macaudio_pm_notify(&ma->pm_nb, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ma->spk_unowned_work));
+
+	/* Owner closing during sleep prepare does not arm until PM_POST_SUSPEND. */
+	macaudio_pm_notify(&ma->pm_nb, PM_SUSPEND_PREPARE, NULL);
+	macaudio_spk_unlock(f.t.spk);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ma->spk_unowned_work));
+	macaudio_pm_notify(&ma->pm_nb, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&ma->spk_unowned_work));
+	macaudio_test_settle(ma);
+}
+
+/*
+ * spk_unowned_work reverting to the volume lock waits for SNDRV_CTL_POWER_D0
+ * before lowering the volume ceiling in macaudio_vlimit_unlock().
+ */
+static void macaudio_iface_leave_lease_waits_for_d0(struct kunit *test)
+{
+	struct macaudio_test_iface f;
+	struct macaudio_snd_data *ma;
+	struct snd_card *card;
+
+	macaudio_test_iface_card(test, &f);
+	ma = f.t.ma;
+	card = ma->card.snd_card;
+	KUNIT_EXPECT_EQ(test, macaudio_test_iface_write(test, &f, MACAUDIO_SPK_IFACE_LEASE), 1);
+	KUNIT_EXPECT_TRUE(test, macaudio_spk_leased(ma));
+
+	snd_power_change_state(card, SNDRV_CTL_POWER_D2);
+	mod_delayed_work(system_percpu_wq, &ma->spk_unowned_work, 0);
+	msleep(20);
+	KUNIT_EXPECT_TRUE(test, macaudio_spk_leased(ma));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ma->speaker_lock_failed));
+
+	snd_power_change_state(card, SNDRV_CTL_POWER_D0);
+	flush_delayed_work(&ma->spk_unowned_work);
+	macaudio_test_settle(ma);
+	KUNIT_EXPECT_FALSE(test, macaudio_spk_leased(ma));
+	macaudio_test_expect_limit(test, &f, 0, 1);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ma->speaker_lock_failed));
+	KUNIT_EXPECT_EQ(test, atomic_read(&card->power_ref.count), 0);
+}
+
 static struct kunit_case macaudio_iface_cases[] = {
 	KUNIT_CASE(macaudio_iface_volume_lock_from_binding),
 	KUNIT_CASE(macaudio_iface_switch_goes_through_the_floor),
 	KUNIT_CASE(macaudio_iface_revert_starts_at_the_floor),
 	KUNIT_CASE(macaudio_iface_lease_after_sleep),
 	KUNIT_CASE(macaudio_iface_unowned_lease_reverts),
+	KUNIT_CASE(macaudio_iface_sleep_cancels_and_rearms_unowned_work),
+	KUNIT_CASE(macaudio_iface_leave_lease_waits_for_d0),
 	KUNIT_CASE(macaudio_iface_protection_write_deselects),
 	KUNIT_CASE(macaudio_iface_needs_cap_sys_admin),
 	KUNIT_CASE(macaudio_iface_control_is_inactive),

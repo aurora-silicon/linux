@@ -96,6 +96,11 @@ pub(crate) struct Order {
 }
 
 impl Order {
+    /// Maximum span `sequence - completed[COMPUTE]` allowed to be published on one logical
+    /// queue: `completed + 1`, plus the 64 out-of-order bits in `QueueState::compute_ooo`
+    /// (`completed + 2 ..= completed + 65`).
+    pub(crate) const COMPUTE_OOO_MAX_SPAN: u64 = 1 + u64::BITS as u64;
+
     pub(crate) fn new(
         base: [u64; 2],
         preceding: [u16; 2],
@@ -152,7 +157,9 @@ impl Order {
         Ok(())
     }
 
-    /// A same-engine command cannot jump a hole in its queue's published frontier.
+    /// A same-engine command cannot jump a hole in its queue's published frontier, nor can a
+    /// compute command outrun `completed[COMPUTE]` beyond `QueueState::compute_ooo`'s 64-bit
+    /// out-of-order retirement window (`COMPUTE_OOO_MAX_SPAN`).
     /// Cross-engine dependencies may also follow published predecessors via hardware
     /// ring barriers (FS -> CDM and CDM -> TA) while same-VM work pipelines; cross-VM
     /// switches, InitBM and timestamp query accesses still drain to completion.
@@ -162,6 +169,8 @@ impl Order {
             published[COMPUTE].max(completed[COMPUTE]),
         ];
         frontier[self.engine].checked_add(1) == Some(self.sequence)
+            && (self.engine != COMPUTE
+                || self.sequence.saturating_sub(completed[COMPUTE]) <= Self::COMPUTE_OOO_MAX_SPAN)
             && self
                 .wait_through
                 .iter()
@@ -213,6 +222,11 @@ impl ComputeCommand {
     /// Whether this compute command uses ray-tracing or SCS-scratch state.
     pub(crate) fn is_rt(&self) -> bool {
         self.as_build || self.ray.intersection.enabled() || self.scs.needed != 0
+    }
+
+    /// Whether this compute command publishes CPU timestamp results on retirement.
+    pub(crate) fn has_timestamps(&self) -> bool {
+        !self.timestamp_outputs.is_empty()
     }
 }
 
@@ -1163,6 +1177,32 @@ fn compact(gva: u64) -> bool {
     (0x1000000000..0x9000000000).contains(&gva)
 }
 
+/// Bit 0 can suppress colour output. Check the depth-only pass properties
+/// visible in the command. Userspace tracks logical colours and shader writes.
+fn check_zls_control(cfg: &hw::Config, cmd: &uapi::drm_asahi_cmd_render) -> Result {
+    const DEPTH_ONLY: u64 = 1;
+    const DEPTH_TRANSFER: u64 = (1 << 15) | (1 << 19);
+
+    if cmd.zls_ctrl & !(0x060c_c1fe | DEPTH_ONLY) != 0
+        || (cmd.zls_ctrl & DEPTH_ONLY != 0
+            && (!cfg.supports_zls_depth_only()
+                || cmd.samples != 1
+                || cmd.sample_size_B != 0
+                || cmd.depth.base == 0
+                || cmd.stencil.base != 0
+                || cmd.zls_ctrl & DEPTH_TRANSFER == 0))
+        || cmd.isp_zls_pixels & 0xc0000000 != 0
+        || !matches!((cmd.zls_ctrl >> 25) & 3, 0 | 2)
+        || ((cmd.zls_ctrl >> 1) & 1) != ((cmd.zls_ctrl >> 5) & 1)
+        || ((cmd.zls_ctrl >> 2) & 1) != ((cmd.zls_ctrl >> 6) & 1)
+        || ((cmd.zls_ctrl >> 3) & 1) != ((cmd.zls_ctrl >> 7) & 1)
+        || ((cmd.zls_ctrl >> 4) & 1) != ((cmd.zls_ctrl >> 8) & 1)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 /// Validate Z/S register state (including compressed metadata) and coverage through each layer
 /// base. This is a minimum span check, not a complete plane-extent validation: the UAPI does
 /// not describe the complete ZLS surface layout. The encoded stride is a register word, not a
@@ -1266,16 +1306,10 @@ fn check_render_for(
         || cmd.sampler_heap != 0
         || cmd.sampler_count != 0
         || cmd.ppp_ctrl & !0x203 != 0
-        || cmd.zls_ctrl & !0x00000000060cc1fe != 0
-        || cmd.isp_zls_pixels & 0xc0000000 != 0
-        || !matches!((cmd.zls_ctrl >> 25) & 3, 0 | 2)
-        || ((cmd.zls_ctrl >> 1) & 1) != ((cmd.zls_ctrl >> 5) & 1)
-        || ((cmd.zls_ctrl >> 2) & 1) != ((cmd.zls_ctrl >> 6) & 1)
-        || ((cmd.zls_ctrl >> 3) & 1) != ((cmd.zls_ctrl >> 7) & 1)
-        || ((cmd.zls_ctrl >> 4) & 1) != ((cmd.zls_ctrl >> 8) & 1)
     {
         return Err(EINVAL);
     }
+    check_zls_control(context.cfg, cmd)?;
     // VDM: compact-addressable and readable; scissor: four-byte aligned.
     let vdm = cmd.vdm_ctrl_stream_base;
     let scissor = cmd.isp_scissor_base;

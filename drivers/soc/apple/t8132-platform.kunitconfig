@@ -1,0 +1,9 @@
+# ./tools/testing/kunit/kunit.py run --arch=arm64 --kunitconfig=drivers/soc/apple/t8132-platform.kunitconfig
+CONFIG_KUNIT=y
+CONFIG_ARCH_APPLE=y
+CONFIG_OF=y
+CONFIG_OF_DYNAMIC=y
+CONFIG_OF_OVERLAY=y
+CONFIG_OF_FLATTREE=y
+CONFIG_APPLE_T8132_PLATFORM_HANDOFF=y
+CONFIG_APPLE_T8132_PLATFORM_KUNIT_TEST=y

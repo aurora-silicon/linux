@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t6001.dtsi"
+#include "t6001-aurora.dtsi"
 #include "t600x-j314-j316.dtsi"
+#include "t600x-j314-j316-aurora.dtsi"
 
 / {
 	compatible = "apple,j314c", "apple,t6001", "apple,arm-platform";
@@ -21,6 +23,58 @@
 		rtc1 = &pmu_rtc;
 		sep = &sep;
 	};
+};
+
+/*
+ * The driver keeps this SoC's sleep untested: deep sleep needs
+ * apple_sleep.deep=1 and stops before the commit unless
+ * apple_sleep.untested_commit=1.
+ */
+&sleep {
+	/* J314c GPIO0 no-restore pins. */
+	apple,pinctrl-skip-pins = <114 115 119>;
+	status = "okay";
+};
+
+&smc {
+	/* VDD_CIO rail mask before the sleep notice: no port's rail kept up */
+	apple,sleep-pmvc = <0x100>;
+	/* The SD card reader's power enable (port01's pwren), off while asleep */
+	apple,sleep-low-pins = <26>;
+};
+
+/*
+ * Keep the SD card reader's link out of ASPM L1. With L1 on, large reads
+ * from the card log bad TLPs and DLLPs on this link, then a malformed TLP,
+ * and the reader stops responding until a restart, with or without a
+ * sleep. With L1 off, the same reads complete without a link error.
+ * The boot loader leaves L1 off here; the kernel's devicetree default
+ * turns it on.
+ */
+&sdhci0 {
+	aspm-no-l1;
+};
+
+&pmp {
+	/* T6000's extent, kept and written back across the sleep */
+	apple,sram-keep = <0x0 0x100000>;
+};
+
+/* macOS moves each port controller to S3 before the sleep and to S0 after it. */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&hpm2 {
+	apple,sleep-ssps;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
 };
 
 /*

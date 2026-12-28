@@ -56,12 +56,24 @@ impl QueueOwner {
     }
 }
 
+fn teardown_queue(
+    slot: &AtomicPtr<bindings::workqueue_struct>,
+    raw: NonNull<bindings::workqueue_struct>,
+    destroy: impl FnOnce(*mut bindings::workqueue_struct),
+) {
+    // Unpublish the queue before draining/destroying it so concurrent `get()`
+    // callers can never observe a pointer to a destroyed `workqueue_struct`.
+    slot.store(ptr::null_mut(), Ordering::Release);
+    destroy(raw.as_ptr());
+}
+
 impl Drop for QueueOwner {
     fn drop(&mut self) {
-        // Registration has already been dropped, so no callback can enqueue
-        // after this drain begins.
-        unsafe { bindings::destroy_workqueue(self.0.as_ptr()) };
-        QUEUE.store(ptr::null_mut(), Ordering::Release);
+        teardown_queue(&QUEUE, self.0, |wq| {
+            // SAFETY: Registration has already been dropped, so no callback can
+            // enqueue after this drain begins; `wq` was created in `new()`.
+            unsafe { bindings::destroy_workqueue(wq) };
+        });
     }
 }
 
@@ -99,5 +111,29 @@ impl Drop for UtilMinGuard {
             // hint contract.
             let _ = Self::set(-1);
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_legacy_rx)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teardown_unpublishes_queue_before_destroy() {
+        let mut sentinel = 0u8;
+        let raw = NonNull::new(ptr::from_mut(&mut sentinel).cast::<bindings::workqueue_struct>())
+            .unwrap();
+        let slot = AtomicPtr::new(raw.as_ptr());
+        let mut destroyed = ptr::null_mut();
+        let mut slot_was_null_during_destroy = false;
+
+        teardown_queue(&slot, raw, |wq| {
+            slot_was_null_during_destroy = slot.load(Ordering::Acquire).is_null();
+            destroyed = wq;
+        });
+
+        assert!(slot_was_null_during_destroy);
+        assert!(slot.load(Ordering::Acquire).is_null());
+        assert_eq!(destroyed, raw.as_ptr());
     }
 }

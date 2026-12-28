@@ -29,8 +29,10 @@
 		      <0x3 0x81100000 0x0 0x4000>;
 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1791 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "sram-parity";
+		interrupts = <AIC_IRQ 1791 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1786 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1787 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "sram-parity", "dpin0", "dpin1";
 		mboxes = <&usb4_0_mbox>;
 		resets = <&cio_reset 0>;
 		pinctrl-names = "lstx";
@@ -128,8 +130,10 @@
 		      <0x3 0x89100000 0x0 0x4000>;
 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1839 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "sram-parity";
+		interrupts = <AIC_IRQ 1839 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1835 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "sram-parity", "dpin0", "dpin1";
 		mboxes = <&usb4_1_mbox>;
 		resets = <&cio_reset 1>;
 		pinctrl-names = "lstx";
@@ -227,8 +231,10 @@
 		      <0x3 0x91100000 0x0 0x4000>;
 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1887 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "sram-parity";
+		interrupts = <AIC_IRQ 1887 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1882 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1883 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "sram-parity", "dpin0", "dpin1";
 		mboxes = <&usb4_2_mbox>;
 		resets = <&cio_reset 2>;
 		pinctrl-names = "lstx";
