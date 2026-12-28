@@ -1483,6 +1483,37 @@ pub(crate) mod asid_tests {
     }
 
     #[test]
+    fn test_parked_vm_lends_only_after_release() -> Result {
+        let mut rig = Rig::all_busy()?;
+        let parked = KBox::pin_init(
+            ParkedVms::new(KVec::with_capacity(crate::chip::MAX_ASIDS, GFP_KERNEL)?),
+            GFP_KERNEL,
+        )?;
+        let vm = rig.clients[0].vm.clone();
+        let asid = vm.asid();
+        /* The last queue closes before firmware has finished with the VM. */
+        assert!(parked.settle(&vm, |_| ParkVerdict::Keep));
+        rig.clients[0].attach = None;
+        rig.clients[0].busy_until.set(0);
+        assert_eq!(rig.submit(63, 0).err(), Some(ENOSPC));
+        assert_eq!((vm.asid(), rig.check()), (asid, 63));
+
+        /* A queue reopens before the parked list is scanned. */
+        rig.clients[0].attach = Some(TestQueue::new(&Process::fake(1), vm.clone(), u64::MAX, 0)?);
+        parked.reclaim(|_| ParkVerdict::Release);
+        assert!(parked.is_empty() && !vm.is_quarantined());
+        assert_eq!((vm.asid(), rig.check()), (asid, 63));
+
+        /* Now it can lend. Closing the old queue must leave the borrower's ASID live. */
+        rig.submit(63, 1)?;
+        assert_eq!(vm.inner.lock().pt.live_asid, 0);
+        rig.clients[0].attach = None;
+        assert_eq!((vm.asid(), rig.asid(63), rig.check()), (0, asid, 63));
+        assert!(rig.uat.asid_is_live(asid));
+        Ok(())
+    }
+
+    #[test]
     fn test_worker_takes_no_asid() -> Result {
         let mut rig = m1_rig()?;
         rig.open(1, 1)?;
