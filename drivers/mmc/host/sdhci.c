@@ -3824,15 +3824,21 @@ EXPORT_SYMBOL_GPL(sdhci_disable_irq_wakeups);
 
 int sdhci_suspend_host(struct sdhci_host *host)
 {
-	sdhci_disable_card_detection(host);
+	bool dead = READ_ONCE(host->flags) & SDHCI_DEVICE_DEAD;
+
+	if (!dead)
+		sdhci_disable_card_detection(host);
 
 	mmc_retune_timer_stop(host->mmc);
 
-	if (!host->irq_requested || !device_may_wakeup(mmc_dev(host->mmc)) ||
+	if (dead || !host->irq_requested ||
+	    !device_may_wakeup(mmc_dev(host->mmc)) ||
 	    !sdhci_enable_irq_wakeups(host)) {
 		host->ier = 0;
-		sdhci_writel(host, 0, SDHCI_INT_ENABLE);
-		sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
+		if (!dead) {
+			sdhci_writel(host, 0, SDHCI_INT_ENABLE);
+			sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
+		}
 		sdhci_free_irq(host);
 	}
 

@@ -434,8 +434,16 @@ static void test_reader_resuspend(void) {
     accesses = releases = 0;
     assert(!sdhci_pci_suspend_host(&chip));
     assert(accesses == 3 && releases == 1);
+
+    /* A dead host must release its IRQ without touching dead MMIO registers. */
+    h.flags = SDHCI_DEVICE_DEAD;
+    h.irq_requested = true;
+    h.ier = 1;
+    accesses = releases = 0;
+    assert(!sdhci_suspend_host(&h));
+    assert(!h.ier && accesses == 0 && releases == 1);
   }
-  puts("PASS 64 GL9755 repeat suspend cases");
+  puts("PASS 64 GL9755 repeat suspend cases (incl. dead host)");
 }
 
 static void test_reader_detect(void) {
