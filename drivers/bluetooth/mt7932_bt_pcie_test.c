@@ -171,6 +171,26 @@ static void bt7932_host_supported_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bt7932_host_supported(NULL));
 }
 
+static void bt7932_link_state_mask_test(struct kunit *test)
+{
+	/* ASPM L1 stays permitted while L0s, L1SS, and Clock PM stay disabled. */
+	KUNIT_EXPECT_EQ(test, MT7932_PCIE_LINK_STATE_DISABLE & PCIE_LINK_STATE_L1, 0);
+	KUNIT_EXPECT_EQ(test, MT7932_PCIE_LINK_STATE_DISABLE & PCIE_LINK_STATE_L0S,
+			PCIE_LINK_STATE_L0S);
+	KUNIT_EXPECT_EQ(test, MT7932_PCIE_LINK_STATE_DISABLE & PCIE_LINK_STATE_L1_1,
+			PCIE_LINK_STATE_L1_1);
+	KUNIT_EXPECT_EQ(test, MT7932_PCIE_LINK_STATE_DISABLE & PCIE_LINK_STATE_L1_2,
+			PCIE_LINK_STATE_L1_2);
+	KUNIT_EXPECT_EQ(test, MT7932_PCIE_LINK_STATE_DISABLE & PCIE_LINK_STATE_L1_1_PCIPM,
+			PCIE_LINK_STATE_L1_1_PCIPM);
+	KUNIT_EXPECT_EQ(test, MT7932_PCIE_LINK_STATE_DISABLE & PCIE_LINK_STATE_L1_2_PCIPM,
+			PCIE_LINK_STATE_L1_2_PCIPM);
+	KUNIT_EXPECT_EQ(test, MT7932_PCIE_LINK_STATE_DISABLE & PCIE_LINK_STATE_CLKPM,
+			PCIE_LINK_STATE_CLKPM);
+	KUNIT_EXPECT_EQ(test, MT7932_PCIE_LINK_STATE_DISABLE | PCIE_LINK_STATE_L1,
+			PCIE_LINK_STATE_ALL);
+}
+
 static struct kunit_case bt7932_test_cases[] = {
 	KUNIT_CASE(bt7932_hci_length_command_test),
 	KUNIT_CASE(bt7932_hci_length_event_test),
@@ -181,6 +201,7 @@ static struct kunit_case bt7932_test_cases[] = {
 	KUNIT_CASE(bt7932_flr_scope_test),
 	KUNIT_CASE(bt7932_release_dma_test),
 	KUNIT_CASE(bt7932_host_supported_test),
+	KUNIT_CASE(bt7932_link_state_mask_test),
 	{}
 };
 

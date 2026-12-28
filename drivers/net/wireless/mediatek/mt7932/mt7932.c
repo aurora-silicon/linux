@@ -1328,10 +1328,11 @@ static int mt_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 	/*
-	 * Station operation was tested with ASPM and clock PM off on this link,
-	 * and a remove/rescan may have restored them under the global policy.
+	 * Allow ASPM L1, which saves idle link power on this radio, while
+	 * keeping L0s, L1 PM Substates (L1.1/L1.2), and Clock PM disabled.
+	 * A remove/rescan may have restored them under the global policy.
 	 */
-	ret = pci_disable_link_state(pdev, PCIE_LINK_STATE_ALL);
+	ret = pci_disable_link_state(pdev, MT7932_PCIE_LINK_STATE_DISABLE);
 	if (ret)
 		return ret;
 	domain = iommu_get_domain_for_dev(&pdev->dev);
