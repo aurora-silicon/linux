@@ -126,9 +126,6 @@ int ane_perf_begin(struct ane_device *ane)
 	struct ane_perf *p = &ane->perf;
 	int ret = 0;
 
-	if (p->cpu_boost)
-		ane_boost_begin(ane);
-
 	/* The submit ioctl already holds a runtime PM reference. */
 	mutex_lock(&p->lock);
 	p->busy = true;
@@ -163,6 +160,8 @@ int ane_perf_begin(struct ane_device *ane)
 		}
 	}
 out:
+	if (ret)
+		p->busy = false;
 	WRITE_ONCE(p->error, ret);
 	/* Keep the windows powered until delayed release, including errors. */
 	if (!p->pinned && (p->clock_held || p->voted)) {
@@ -173,6 +172,8 @@ out:
 		p->pinned = false;
 	}
 	mutex_unlock(&p->lock);
+	if (!ret && p->cpu_boost)
+		ane_boost_begin(ane);
 	return ret;
 }
 
@@ -186,7 +187,8 @@ void ane_perf_end(struct ane_device *ane)
 	mutex_lock(&p->lock);
 	p->busy = false;
 	p->release_retries = 0;
-	ane_perf_schedule_idle(p);
+	if (p->clock_held || p->voted || p->pinned)
+		ane_perf_schedule_idle(p);
 	mutex_unlock(&p->lock);
 }
 
@@ -323,8 +325,9 @@ int ane_perf_exit(struct ane_device *ane)
 		ane_boost_exit(ane);
 		p->cpu_boost = false;
 	}
-	cancel_delayed_work_sync(&p->idle);
+	disable_delayed_work_sync(&p->idle);
 	mutex_lock(&p->lock);
+	p->busy = false;
 	ret = ane_perf_drop(ane);
 	WRITE_ONCE(p->error, ret);
 	if (ret)
@@ -353,10 +356,13 @@ int ane_perf_suspend(struct ane_device *ane)
 
 	cancel_delayed_work_sync(&p->idle);
 	mutex_lock(&p->lock);
-	if (p->busy && !ane->recovering) {
-		busy = true;
-		ret = -EBUSY;
-		goto out;
+	if (p->busy) {
+		if (!ane->recovering && !ane->sleep_wedged) {
+			busy = true;
+			ret = -EBUSY;
+			goto out;
+		}
+		p->busy = false;
 	}
 	ret = ane_perf_drop(ane);
 	WRITE_ONCE(p->error, ret);
@@ -761,6 +767,94 @@ static void ane_perf_suspend_drops_cpu_boost_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_perf_exit(ane), 0);
 }
 
+static void ane_perf_begin_error_clears_busy_and_skips_boost_test(struct kunit *test)
+{
+	struct ane_perf_test_ctx *ctx = ane_perf_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+
+	ane_perf_end(ane);
+	KUNIT_ASSERT_EQ(test, ane_boost_init(ane), 0);
+	ane->perf.cpu_boost = true;
+	ane->perf.voted = false;
+	ane->perf.clock_held = false;
+	ane->perf.pinned = false;
+	ctx->bw_ret = -EIO;
+
+	KUNIT_EXPECT_EQ(test, ane_perf_begin(ane), -EIO);
+	KUNIT_EXPECT_FALSE(test, ane->perf.busy);
+	KUNIT_EXPECT_FALSE(test, ane->boost.on);
+	KUNIT_EXPECT_FALSE(test, ane->boost.busy);
+
+	/* Subsequent suspend must not be vetoed by a stale busy flag. */
+	ctx->bw_ret = 0;
+	ctx->report_ret = 0;
+	KUNIT_EXPECT_EQ(test, ane_perf_suspend(ane), 0);
+	KUNIT_EXPECT_EQ(test, ane_perf_exit(ane), 0);
+}
+
+static void ane_perf_suspend_clears_busy_on_recover_and_sleep_wedged_test(struct kunit *test)
+{
+	struct ane_device *ane;
+
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	mutex_init(&ane->perf.lock);
+	ane->perf.initialized = true;
+	INIT_DELAYED_WORK(&ane->perf.idle, ane_perf_idle);
+	KUNIT_ASSERT_EQ(test, ane_boost_init(ane), 0);
+	ane->perf.cpu_boost = true;
+
+	/* Recovering clears both perf.busy and boost.busy. */
+	KUNIT_ASSERT_EQ(test, ane_perf_begin(ane), 0);
+	KUNIT_EXPECT_TRUE(test, ane->perf.busy);
+	ane->recovering = true;
+	KUNIT_EXPECT_EQ(test, ane_perf_suspend(ane), 0);
+	ane->recovering = false;
+	KUNIT_EXPECT_FALSE(test, ane->perf.busy);
+	KUNIT_EXPECT_FALSE(test, ane->boost.busy);
+	KUNIT_EXPECT_EQ(test, ane_perf_suspend(ane), 0);
+
+	/* sleep_wedged likewise permits suspend and clears perf.busy. */
+	KUNIT_ASSERT_EQ(test, ane_perf_begin(ane), 0);
+	KUNIT_EXPECT_TRUE(test, ane->perf.busy);
+	ane->sleep_wedged = true;
+	KUNIT_EXPECT_EQ(test, ane_perf_suspend(ane), 0);
+	ane->sleep_wedged = false;
+	KUNIT_EXPECT_FALSE(test, ane->perf.busy);
+	KUNIT_EXPECT_FALSE(test, ane->boost.busy);
+	KUNIT_EXPECT_EQ(test, ane_perf_suspend(ane), 0);
+
+	KUNIT_EXPECT_EQ(test, ane_perf_exit(ane), 0);
+}
+
+static void ane_perf_end_skips_idle_and_exit_clears_busy_test(struct kunit *test)
+{
+	struct ane_device *ane;
+
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	mutex_init(&ane->perf.lock);
+	ane->perf.initialized = true;
+	INIT_DELAYED_WORK(&ane->perf.idle, ane_perf_idle);
+	KUNIT_ASSERT_EQ(test, ane_boost_init(ane), 0);
+	ane->perf.cpu_boost = true;
+
+	/* With no clock, bandwidth, or RPM pin held, end() must not schedule idle. */
+	KUNIT_ASSERT_EQ(test, ane_perf_begin(ane), 0);
+	ane_perf_end(ane);
+	KUNIT_EXPECT_FALSE(test, ane->perf.busy);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ane->perf.idle));
+
+	/* exit() disables idle work and clears busy. */
+	KUNIT_ASSERT_EQ(test, ane_perf_begin(ane), 0);
+	KUNIT_EXPECT_TRUE(test, ane->perf.busy);
+	KUNIT_EXPECT_EQ(test, ane_perf_exit(ane), 0);
+	KUNIT_EXPECT_FALSE(test, ane->perf.busy);
+	KUNIT_EXPECT_FALSE(test, ane->perf.initialized);
+}
+
 static struct kunit_case ane_perf_test_cases[] = {
 	KUNIT_CASE(ane_perf_drop_clock_fail_keeps_level_and_releases_bw_test),
 	KUNIT_CASE(ane_perf_idle_unpins_when_error_leaves_nothing_held_test),
@@ -769,6 +863,9 @@ static struct kunit_case ane_perf_test_cases[] = {
 	KUNIT_CASE(ane_perf_exit_bw_fail_still_puts_unheld_report_test),
 	KUNIT_CASE(ane_perf_exit_clean_is_idempotent_test),
 	KUNIT_CASE(ane_perf_suspend_drops_cpu_boost_test),
+	KUNIT_CASE(ane_perf_begin_error_clears_busy_and_skips_boost_test),
+	KUNIT_CASE(ane_perf_suspend_clears_busy_on_recover_and_sleep_wedged_test),
+	KUNIT_CASE(ane_perf_end_skips_idle_and_exit_clears_busy_test),
 	{}
 };
 

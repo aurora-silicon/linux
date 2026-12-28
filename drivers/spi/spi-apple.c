@@ -386,14 +386,15 @@ static unsigned int apple_spi_pack_bytes(const struct spi_device *device,
 static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *t,
 				    unsigned int bits_per_word)
 {
+	unsigned long clk_rate = clk_get_rate(spi->clk);
 	u32 cr, fifo_threshold;
 
 	/* Calculate and program the clock rate */
-	cr = DIV_ROUND_UP(clk_get_rate(spi->clk), t->speed_hz);
+	cr = t->speed_hz ? DIV_ROUND_UP(clk_rate, t->speed_hz) : APPLE_SPI_CLKDIV_MAX;
 	cr = min_t(u32, cr, APPLE_SPI_CLKDIV_MAX);
 	cr = max(cr, 1U);
 	reg_write(spi, APPLE_SPI_CLKDIV, cr);
-	t->effective_speed_hz = clk_get_rate(spi->clk) / cr;
+	t->effective_speed_hz = clk_rate / cr;
 
 	/* Update bits per word */
 	reg_mask(spi, APPLE_SPI_SHIFTCFG, APPLE_SPI_SHIFTCFG_BITS,
@@ -409,10 +410,23 @@ static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *
 	return (200000U * bits_per_word * fifo_threshold) <= t->effective_speed_hz;
 }
 
+static bool apple_spi_start_prep(struct apple_spi *spi, struct spi_transfer *t,
+				 unsigned int bits_per_word)
+{
+#if IS_ENABLED(CONFIG_SPI_APPLE_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_spi_start_prep, spi, t, bits_per_word);
+#endif
+	return apple_spi_prep_transfer(spi, t, bits_per_word);
+}
+
 static int apple_spi_poll(struct apple_spi *spi, u32 fifo_bit, u32 xfer_bit)
 {
-	unsigned long timeout = jiffies + APPLE_SPI_TIMEOUT_MS * HZ / 1000;
+	unsigned long timeout = jiffies + msecs_to_jiffies(APPLE_SPI_TIMEOUT_MS);
 	u32 fifo, xfer;
+
+#if IS_ENABLED(CONFIG_SPI_APPLE_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_spi_poll, spi, fifo_bit, xfer_bit);
+#endif
 
 	do {
 		fifo = reg_read(spi, APPLE_SPI_IF_FIFO);
@@ -643,12 +657,15 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
 	unsigned int pack_bytes = apple_spi_pack_bytes(device, t);
 	unsigned int bits_per_word = pack_bytes ? pack_bytes * 8 : t->bits_per_word;
-	bool poll = apple_spi_prep_transfer(spi, t, bits_per_word);
 	unsigned int bytes_per_word;
 	unsigned long flags;
+	bool poll = false;
 	u32 words, fifo_flags;
 	int retries = 100;
 	int ret = 0;
+
+	if (!bits_per_word || bits_per_word > 32)
+		return -EINVAL;
 
 	if (bits_per_word > 16)
 		bytes_per_word = 4;
@@ -656,6 +673,17 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 		bytes_per_word = 2;
 	else
 		bytes_per_word = 1;
+
+	if (!t->speed_hz || (t->len % bytes_per_word))
+		return -EINVAL;
+
+	if (!t->len)
+		return 0;
+
+	if (!t->tx_buf && !t->rx_buf)
+		return -EINVAL;
+
+	poll = apple_spi_start_prep(spi, t, bits_per_word);
 
 	words = t->len / bytes_per_word;
 	spi->tx_ptr = t->tx_buf;
@@ -758,20 +786,39 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 	while (spi->remaining_rx && retries--)
 		apple_spi_rx(spi, &spi->rx_ptr, &spi->remaining_rx, bytes_per_word);
 
-	if (spi->remaining_tx)
+	if (spi->remaining_tx) {
 		dev_err(&ctlr->dev, "transfer completed with %d words left to transmit\n",
 			spi->remaining_tx);
-	if (spi->remaining_rx)
+		ret = -EIO;
+	}
+	if (spi->remaining_rx) {
 		dev_err(&ctlr->dev, "transfer completed with %d words left to receive\n",
 			spi->remaining_rx);
+		ret = -EIO;
+	}
 
 err:
 	fifo_flags = reg_read(spi, APPLE_SPI_IF_FIFO);
-	WARN_ON(fifo_flags & APPLE_SPI_FIFO_TXOVERFLOW);
-	WARN_ON(fifo_flags & APPLE_SPI_FIFO_RXUNDERRUN);
+	if (fifo_flags & APPLE_SPI_FIFO_TXOVERFLOW) {
+		dev_err(&ctlr->dev, "TX FIFO overflow\n");
+		if (!ret)
+			ret = -EIO;
+	}
+	if (fifo_flags & APPLE_SPI_FIFO_RXUNDERRUN) {
+		dev_err(&ctlr->dev, "RX FIFO underrun\n");
+		if (!ret)
+			ret = -EIO;
+	}
 
-	/* Stop transfer */
+	/* Stop transfer; on failure also reset FIFOs and clear stale flags. */
 	reg_write(spi, APPLE_SPI_CTRL, 0);
+	if (ret) {
+		reg_write(spi, APPLE_SPI_CTRL,
+			  APPLE_SPI_CTRL_RX_RESET | APPLE_SPI_CTRL_TX_RESET);
+		reg_write(spi, APPLE_SPI_IF_XFER, ~0U);
+		reg_write(spi, APPLE_SPI_IF_FIFO, ~0U);
+		apple_spi_irq_flush(spi);
+	}
 
 	return ret;
 }

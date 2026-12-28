@@ -484,7 +484,10 @@ struct tps6598x {
 	struct typec_altmode *partner_altmode_dp;
 	/* USB remote wake armed on this port for the sleep (USBw). */
 	bool usbw_armed;
-	/* An SN201202x's boot power state is left at the end of the probe: tipd_boot_power_on() */
+	/*
+	 * An SN201202x's boot power state is left at the end of the probe:
+	 * tipd_apple_boot_power_on()
+	 */
 	bool boot_s0_deferred;
 	bool boot_no_debounce;
 	bool boot_usbw_due;
@@ -681,6 +684,7 @@ int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd);
 
 /* Internal to tps6598x-core */
 int tps6598x_block_read(struct tps6598x *tps, u8 reg, void *val, size_t len);
+void tps6598x_unregister_partner_pd(struct tps6598x *tps);
 /* What the system-sleep event filter of a port reads */
 struct cd321x_sleep_state {
 	u32 data_status;
@@ -738,7 +742,6 @@ void tipd_decode_pd_contract(u16 pwr_status, u32 rdo, u32 pdo,
 unsigned int tipd_parse_rx_source_caps(const u8 *buf, size_t len,
 				       u32 pdos[PDO_MAX_OBJECTS]);
 int devm_tps6598_psy_register(struct tps6598x *tps);
-void tps6598x_unregister_partner_pd(struct tps6598x *tps);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);

@@ -198,6 +198,86 @@ static void mcc_test_dcs_counts(struct kunit *test)
 	mcc_test_put(mcc);
 }
 
+/* Counters another driver already configured the same way are shared, not owned. */
+static void mcc_test_dcs_shared(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc = mcc_test_dcs_pmu(test);
+	const struct dcs_layout *dcs = mcc->dcs;
+	unsigned int second = dcs->selector + dcs->stride;
+	void *before = kunit_kzalloc(test, MCC_TEST_REGS, GFP_KERNEL);
+	u32 enabled = (3U << dcs->first_slot) | BIT(0);
+
+	KUNIT_ASSERT_NOT_NULL(test, before);
+	*mcc_test_reg32(mcc, dcs->selector) = DCS_TRANSFER;
+	*mcc_test_reg32(mcc, dcs->selector + DCS_FILTER) = DCS_FILTER_RD;
+	*mcc_test_reg32(mcc, second) = DCS_TRANSFER;
+	*mcc_test_reg32(mcc, second + DCS_FILTER) = DCS_FILTER_WR;
+	*mcc_test_reg32(mcc, DCS_CONTROL) = dcs->control;
+	*mcc_test_reg32(mcc, DCS_ENABLE) = enabled;
+	memcpy(before, (__force void *)mcc->regs, MCC_TEST_REGS);
+
+	mcc_test_set_counts(mcc, 200, 300);
+	mcc_test_get(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_FALSE(test, mcc->failed);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_MEMEQ(test, (__force void *)mcc->regs, before, DCS_COUNT(0));
+
+	mcc_test_set_counts(mcc, 210, 305);
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 10ULL * mcc->scale);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_WRITE], 5ULL * mcc->scale);
+
+	/* Owner temporarily disables them: stop counting without clearing its config. */
+	*mcc_test_reg32(mcc, DCS_ENABLE) = BIT(0);
+	mcc_test_set_counts(mcc, 250, 350);
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, DCS_ENABLE), BIT(0));
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, DCS_CONTROL), dcs->control);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, dcs->selector), DCS_TRANSFER);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, second + DCS_FILTER), DCS_FILTER_WR);
+
+	/* Preconfigured but disabled counters are still refused on retry. */
+	mcc->retry = jiffies;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_TRUE(test, mcc->failed);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, DCS_ENABLE), BIT(0));
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, DCS_CONTROL), dcs->control);
+
+	/* Owner re-enables them: retry shares again without taking ownership. */
+	*mcc_test_reg32(mcc, DCS_ENABLE) = enabled;
+	mcc->retry = jiffies;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_FALSE(test, mcc->failed);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+
+	/* Suspend, resume, reboot, and last event removal all leave them intact. */
+	mcc_test_set_counts(mcc, 255, 353);
+	apple_mcc_pmu_pm(&mcc->pm, PM_SUSPEND_PREPARE, NULL);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 15ULL * mcc->scale);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_WRITE], 8ULL * mcc->scale);
+	KUNIT_EXPECT_MEMEQ(test, (__force void *)mcc->regs, before, DCS_COUNT(0));
+
+	mcc_test_set_counts(mcc, 400, 500);
+	apple_mcc_pmu_pm(&mcc->pm, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+
+	apple_mcc_pmu_reboot(&mcc->reboot, SYS_RESTART, NULL);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_MEMEQ(test, (__force void *)mcc->regs, before, DCS_COUNT(0));
+
+	mcc_test_put(mcc);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_MEMEQ(test, (__force void *)mcc->regs, before, DCS_COUNT(0));
+}
+
 /* Counters that something else has configured are not ours to take. */
 static void mcc_test_dcs_busy(struct kunit *test)
 {
@@ -748,9 +828,129 @@ static void mcc_test_events(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, mcc_test_regs_idle(test, mcc));
 }
 
+static void mcc_test_event_attrs(struct kunit *test, struct apple_mcc_pmu *mcc, bool two_dies)
+{
+	static const struct {
+		const char *name;
+		const char *value;
+	} attrs[] = {
+		{ "read_bytes", "event=0x0\n" },
+		{ "read_bytes.unit", "Bytes\n" },
+		{ "write_bytes", "event=0x1\n" },
+		{ "write_bytes.unit", "Bytes\n" },
+		{ "read_bytes_die0", "event=0x2\n" },
+		{ "read_bytes_die0.unit", "Bytes\n" },
+		{ "write_bytes_die0", "event=0x3\n" },
+		{ "write_bytes_die0.unit", "Bytes\n" },
+		{ "read_bytes_die1", "event=0x4\n" },
+		{ "read_bytes_die1.unit", "Bytes\n" },
+		{ "write_bytes_die1", "event=0x5\n" },
+		{ "write_bytes_die1.unit", "Bytes\n" },
+	};
+	const struct attribute_group *group = &apple_mcc_pmu_events_group;
+	char *buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_GT(test, format_attr_event.show(mcc->dev, &format_attr_event, buf), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "config:0-2\n");
+	KUNIT_ASSERT_NOT_NULL(test, group->is_visible);
+	dev_set_drvdata(mcc->dev, &mcc->pmu);
+	for (i = 0; i < ARRAY_SIZE(attrs); i++) {
+		struct attribute *attr = group->attrs[i];
+		struct device_attribute *da;
+		umode_t mode;
+
+		KUNIT_ASSERT_NOT_NULL(test, attr);
+		KUNIT_EXPECT_STREQ(test, attr->name, attrs[i].name);
+		mode = group->is_visible(&mcc->dev->kobj, attr, i);
+		KUNIT_EXPECT_EQ_MSG(test, mode, two_dies || i < 4 ? 0444 : 0, "%s", attr->name);
+		if (!mode)
+			continue;
+		da = container_of(attr, struct device_attribute, attr);
+		KUNIT_ASSERT_GT(test, da->show(mcc->dev, da, buf), 0);
+		KUNIT_EXPECT_STREQ(test, buf, attrs[i].value);
+	}
+	KUNIT_EXPECT_NULL(test, group->attrs[i]);
+}
+
+static void mcc_test_single_die_events(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc = mcc_test_pmu(test, NULL, 32);
+	unsigned int i;
+
+	mcc_test_event_attrs(test, mcc, false);
+	for (i = 0; i < MCC_PMU_EVENTS; i++) {
+		struct perf_event *event = mcc_test_event(test, mcc, i);
+
+		KUNIT_EXPECT_EQ(test, apple_mcc_pmu_event_init(event), i < 2 ? 0 : -ENOENT);
+	}
+	KUNIT_EXPECT_TRUE(test, mcc_test_regs_idle(test, mcc));
+}
+
+static void mcc_test_die_events(struct kunit *test)
+{
+	const u64 counts[] = { 10, 6, 3, 4, 7, 2 };
+	const u64 reset[] = { 10, 11, 5, 5, 7, 6 };
+	const u64 resumed[] = { 17, 14, 9, 7, 10, 7 };
+	struct perf_event *events[ARRAY_SIZE(counts)];
+	struct apple_mcc_pmu *mcc;
+	unsigned int i;
+	u64 *die1;
+
+	mcc = mcc_test_two_dies(test, &die1);
+	mcc_test_event_attrs(test, mcc, true);
+	mcc_test_set_counts(mcc, 100, 200);
+	die1[AMCC_COUNT(T6050_AMCC_SLOT) / 8] = 500;
+	for (i = 0; i < ARRAY_SIZE(events); i++) {
+		events[i] = mcc_test_event(test, mcc, i);
+		KUNIT_ASSERT_EQ(test, apple_mcc_pmu_event_init(events[i]), 0);
+		KUNIT_ASSERT_EQ(test, apple_mcc_pmu_event_add(events[i], PERF_EF_START), 0);
+	}
+
+	mcc_test_set_counts(mcc, 103, 204);
+	die1[AMCC_COUNT(T6050_AMCC_SLOT) / 8] = 507;
+	die1[AMCC_COUNT(T6050_AMCC_SLOT + 1) / 8] = 2;
+	for (i = 0; i < ARRAY_SIZE(events); i++) {
+		apple_mcc_pmu_event_read(events[i]);
+		KUNIT_EXPECT_EQ(test, local64_read(&events[i]->count), counts[i] * 64);
+	}
+
+	/* Die 1 reads reset. Only its reads and the sum went backwards. */
+	mcc_test_set_counts(mcc, 105, 205);
+	die1[AMCC_COUNT(T6050_AMCC_SLOT) / 8] = 1;
+	die1[AMCC_COUNT(T6050_AMCC_SLOT + 1) / 8] = 6;
+	mcc_test_update(mcc);
+	for (i = 0; i < ARRAY_SIZE(events); i++)
+		KUNIT_EXPECT_EQ(test, mcc->bytes[i], reset[i] * 64);
+
+	/* A bad count on either die invalidates the entire sample. */
+	mcc_test_set_counts(mcc, 115, 220);
+	die1[AMCC_COUNT(T6050_AMCC_SLOT) / 8] = 10;
+	die1[AMCC_COUNT(T6050_AMCC_SLOT + 1) / 8] = U64_MAX;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	for (i = 0; i < ARRAY_SIZE(events); i++)
+		KUNIT_EXPECT_EQ(test, mcc->bytes[i], reset[i] * 64);
+
+	/* Restart from a new baseline on both dies. */
+	die1[AMCC_COUNT(T6050_AMCC_SLOT + 1) / 8] = 20;
+	mcc->retry = jiffies;
+	mcc_test_update(mcc);
+	KUNIT_ASSERT_TRUE(test, mcc->running);
+	mcc_test_set_counts(mcc, 119, 222);
+	die1[AMCC_COUNT(T6050_AMCC_SLOT) / 8] = 13;
+	die1[AMCC_COUNT(T6050_AMCC_SLOT + 1) / 8] = 21;
+	for (i = 0; i < ARRAY_SIZE(events); i++) {
+		apple_mcc_pmu_event_del(events[i], 0);
+		KUNIT_EXPECT_EQ(test, local64_read(&events[i]->count), resumed[i] * 64);
+	}
+}
+
 static struct kunit_case mcc_test_cases[] = {
 	KUNIT_CASE_PARAM(mcc_test_dcs_start, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_dcs_counts, mcc_test_dcs_gen_params),
+	KUNIT_CASE_PARAM(mcc_test_dcs_shared, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_dcs_busy, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_dcs_takeover, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_dcs_disabled, mcc_test_dcs_gen_params),
@@ -767,6 +967,8 @@ static struct kunit_case mcc_test_cases[] = {
 	KUNIT_CASE(mcc_test_amcc_die1_unpowered),
 	KUNIT_CASE_PARAM(mcc_test_event_init, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_events, mcc_test_dcs_gen_params),
+	KUNIT_CASE(mcc_test_single_die_events),
+	KUNIT_CASE(mcc_test_die_events),
 	{}
 };
 

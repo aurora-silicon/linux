@@ -29,9 +29,8 @@ Configuration must precede any existing backlight registration; it returns
 The device exposes ``apple-panel-bl`` with platform type, linear scale and nits
 units. Its maximum is the supplied ceiling; the older 509-nit DAC cap does not
 apply to configured H17P policy. Consumer matching accepts the DCP device and its DRM device.
-Registration freezes takeover before publishing the backlight. A decoded
-powerlog value may seed the state through ``dcp_backlight_seed()`` before that
-point. All samples after Linux takes control, including per-frame zeros, are
+Registration freezes takeover before publishing the backlight.
+All samples after Linux takes control, including per-frame zeros, are
 ignored. The older property and powerlog parsers do not seed an active policy implicitly.
 Gather a sample before configuration and pass it as the inherited argument if
 asynchronous registration could otherwise win the race.

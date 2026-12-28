@@ -81,6 +81,9 @@ struct MsgProc;
         block(las, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum ProbeEvent"),
         block(las, "struct Stream<T>"),
         block(las, "impl<T> Stream<T>"),
+        block(las, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum FallbackPmEvent"),
+        block(las, "fn fallback_pm_prepare("),
+        block(las, "fn fallback_pm_post("),
         block(common, "pub trait MessageProcessor"),
         block(las, "impl MessageProcessor for MsgProc"),
         block(common, "impl<T: MessageProcessor, const N: usize> FakehidListener"),
@@ -355,6 +358,62 @@ fn probe_reconciliation_variants() {
     assert_eq!(s2.interval_us, None);
     assert_eq!(s2.restore_interval, None);
     assert_eq!(aop2.fw_interval.get(), 1_000_000);
+}
+
+#[test]
+fn parked_stream_never_arms_stop_retry() {
+    let mut s = Stream::<u64>::new();
+    s.interval_us = Some(1_000_000);
+    s.run_state = RunState::Unknown;
+    s.parked = true;
+    assert!(!s.arm_stop_retry(5_000));
+    assert_eq!(s.direct_until, None);
+
+    s.parked = false;
+    assert!(s.arm_stop_retry(5_000));
+    assert_eq!(s.direct_until, Some(5_000));
+}
+
+#[test]
+fn fallback_pm_saves_only_on_status_zero_and_invalidates_on_post() {
+    // Non-zero firmware refusal on stop must NOT save interval for restore.
+    let aop_refused = MockAop::new(
+        500_000,
+        vec![Ok(Some(500_000))],
+        vec![(false, Ok(0xe000_02bc))],
+    );
+    assert_eq!(
+        fallback_pm_prepare(&aop_refused),
+        (None, FallbackPmEvent::StopRefused(500_000, 0xe000_02bc))
+    );
+    let mut invalidated = 0;
+    assert_eq!(
+        fallback_pm_post(&aop_refused, 0, || invalidated += 1),
+        FallbackPmEvent::Noop
+    );
+    assert_eq!(invalidated, 1);
+    assert_eq!(*aop_refused.write_log.borrow(), vec![0]);
+
+    // Status 0 saves interval and post invalidates + restores it.
+    let aop_ok = MockAop::new(500_000, vec![Ok(Some(500_000))], vec![(true, Ok(0))]);
+    assert_eq!(
+        fallback_pm_prepare(&aop_ok),
+        (Some(500_000), FallbackPmEvent::Stopped(500_000))
+    );
+    assert_eq!(aop_ok.fw_interval.get(), 0);
+    assert_eq!(
+        fallback_pm_post(&aop_ok, 500_000, || invalidated += 1),
+        FallbackPmEvent::Restored(500_000, 0)
+    );
+    assert_eq!(invalidated, 2);
+    assert_eq!(aop_ok.fw_interval.get(), 500_000);
+
+    // Transport error on stop does not save interval.
+    let aop_err = MockAop::new(500_000, vec![Ok(Some(500_000))], vec![(false, Err(ETIMEDOUT))]);
+    assert_eq!(
+        fallback_pm_prepare(&aop_err),
+        (None, FallbackPmEvent::StopFailed(ETIMEDOUT))
+    );
 }
 ''']
     with tempfile.TemporaryDirectory(prefix="aop-las-") as tmp:

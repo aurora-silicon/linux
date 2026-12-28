@@ -2307,8 +2307,18 @@
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
 
+/*
+ * Guard manual fan speeds with TCMz (hottest CPU die sensor) and the four
+ * GPU die sensors wired to gpu0-thermal through gpu3-thermal above (each
+ * carries apple,no-data-below-millicelsius to skip powered-off GPU
+ * placeholders). The 100 C limit and 10 C hysteresis match the other
+ * MacBook Pro device trees.
+ */
 &smc_hwmon {
 	apple,thermal-pressure-key = "mTPL";
+	apple,fan-guard-keys = "TCMz", "Tg05", "Tg1V", "Tg2Q", "Tg3q";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
 
 	fan-f0ac {
 		apple,fan-manual-control;

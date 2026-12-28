@@ -21,6 +21,10 @@ import subprocess
 import sys
 import tempfile
 
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 FUNCTIONS = ('apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
              'apple_dart_t8110_tlb_wait', 'apple_dart_t8110_hw_tlb_command_range')
@@ -624,18 +628,17 @@ def check_scanout(tree, output):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--source', type=Path, help='an apple-dart.c to test (default: this tree)')
-    parser.add_argument('--ref', help='test drivers/iommu/apple-dart.c of this revision instead')
+    parser.add_argument('--source', type=Path, help='a driver source to test (default: this tree)')
+    parser.add_argument('--ref', help='test the driver of this revision instead')
     parser.add_argument('--case', action='append')
     parser.add_argument('--mutation', choices=('every-dart',),
                         help='every-dart: wait on every locked DART, not just the scan-out ones')
     parser.add_argument('--dtc', help="this kernel's built scripts/dtc/dtc: also check the J700 tree")
     args = parser.parse_args()
     if args.ref:
-        text = subprocess.check_output(['git', '-C', str(ROOT), 'show',
-                                        args.ref + ':drivers/iommu/apple-dart.c'], text=True)
+        text = dart_source(args.ref)
     else:
-        text = (args.source or ROOT / 'drivers/iommu/apple-dart.c').read_text()
+        text = args.source.read_text() if args.source else dart_source()
     if args.mutation == 'every-dart':
         cut = ' !dart->display_scanout ||'
         if text.count(cut) != 1:

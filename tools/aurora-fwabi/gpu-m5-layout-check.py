@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the M5 Pro/Max InitData offsets in drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs against
-drivers/gpu/drm/asahi/gpu-m5-layout.json.
+tools/aurora-fwabi/facts/asahi/gpu-m5-layout.json.
 
 The facts list the words the macOS 27.0 (26A428) and 27.2 (26B123) GPU drivers for the M5 Pro and Max use in the HW data,
 power policy, status B and status config objects. This check proves:
@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / 'drivers/gpu/drm/asahi'
-FACTS = DRIVER / 'gpu-m5-layout.json'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-m5-layout.json'
 SOURCE = 'g17/fw/m5/initdata.rs'
 BANDS = {'policy': 'M5_26B123_POLICY_BANDS', 'status_config': 'M5_26B123_STATUS_CONFIG_BANDS'}
 # The size constant the last band of each object must end at (the 26A428 size, which the bands map from).
