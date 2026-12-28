@@ -12860,10 +12860,36 @@ static bool dcp_island_dev_busy(struct device *dev)
 
 /*
  * SIO also serves non-display clients and can stay active until system
- * sleep. When its DART shares the SIO power domain, neither loses power
- * with the display. Open audio channels still pin the DCP through
- * ext_idle_audio_users.
+ * sleep. When its DART shares the SIO power domain, or sits in a parent
+ * domain of SIO's own power domain (such as ps_sio_cpu -> ps_sio on T8140,
+ * T8142, T6030, and T6050), neither loses power with the display. Open
+ * audio channels still pin the DCP through ext_idle_audio_users.
  */
+static bool dcp_pd_is_or_has_parent(struct device_node *pd,
+				    const struct device_node *target,
+				    unsigned int depth)
+{
+	struct of_phandle_args args;
+	int idx = 0;
+
+	if (!pd || !target)
+		return false;
+	if (pd == target)
+		return true;
+	if (!depth)
+		return false;
+
+	while (!of_parse_phandle_with_args(pd, "power-domains",
+					   "#power-domain-cells", idx++, &args)) {
+		bool match = dcp_pd_is_or_has_parent(args.np, target, depth - 1);
+
+		of_node_put(args.np);
+		if (match)
+			return true;
+	}
+	return false;
+}
+
 static bool dcp_audio_dma_on_sio(struct device_node *dma)
 {
 	struct device_node *dart __free(device_node) = NULL;
@@ -12880,7 +12906,7 @@ static bool dcp_audio_dma_on_sio(struct device_node *dma)
 
 	sio_pd = of_parse_phandle(dma, "power-domains", 0);
 	dart_pd = of_parse_phandle(dart, "power-domains", 0);
-	return sio_pd && sio_pd == dart_pd;
+	return dcp_pd_is_or_has_parent(sio_pd, dart_pd, 4);
 }
 
 /*

@@ -837,6 +837,7 @@ static void dcp_ext_idle_audio_domains(struct kunit *test)
 {
 	struct device_node *root __free(device_node) = NULL;
 	struct device_node *dma __free(device_node) = NULL;
+	struct device_node *dma_child __free(device_node) = NULL;
 
 	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_audio_idle_test), 0);
 	root = of_find_node_by_path("/dcp-audio-idle-test");
@@ -844,9 +845,13 @@ static void dcp_ext_idle_audio_domains(struct kunit *test)
 	dma = of_get_child_by_name(root, "sio");
 	KUNIT_ASSERT_NOT_NULL(test, dma);
 	KUNIT_EXPECT_TRUE(test, dcp_audio_dma_on_sio(dma));
+	dma_child = of_get_child_by_name(root, "sio-child");
+	KUNIT_ASSERT_NOT_NULL(test, dma_child);
+	KUNIT_EXPECT_TRUE(test, dcp_audio_dma_on_sio(dma_child));
 
 	for_each_child_of_node_scoped(root, child) {
-		if (child != dma && of_property_present(child, "compatible"))
+		if (child != dma && child != dma_child &&
+		    of_property_present(child, "compatible"))
 			KUNIT_EXPECT_FALSE_MSG(test, dcp_audio_dma_on_sio(child), "%pOF", child);
 	}
 }
