@@ -906,6 +906,7 @@ static void t6040_wake_arm(struct t6040_sleep *s)
 		writel(t6040_wake_mask[i], s->aop_global + AOP_WAKE_MASK(i));
 		s->core->wake_armed[i] = ~t6040_wake_mask[i];
 	}
+	s->core->wake_armed[AOP_WAKE_WORDS - 1] &= s->core->soc->wake_last_word;
 	s->wake_mask_saved_valid = true;
 }
 

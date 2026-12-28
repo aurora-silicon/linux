@@ -1318,6 +1318,7 @@ static void apple_sleep_test_t6040_wake_sources(struct kunit *test)
 		bool smc, lid;
 	} wakes[] = {
 		{ { 101 }, 1, true, true },		/* SMC.CPUWakeupAP */
+		{ { 101, AOP_WAKE_WORDS * 32 - 1 }, 2, true, true }, /* SMC and a reserved bit */
 		{ { 101, 106 }, 2, true, true },	/* and SMC.OutboxNotEmpty */
 		{ { 55 }, 1, false, false },		/* NUB.SPMI0Sw3IRQ: the PMU's alarm */
 		{ { 106, 55 }, 2, false, false },
@@ -1326,22 +1327,37 @@ static void apple_sleep_test_t6040_wake_sources(struct kunit *test)
 		{ { 0 }, 1, false, false },		/* a masked source */
 		{ {}, 0, false, false },
 	};
+	struct t6040_sleep *ts;
 	struct apple_sleep *s;
+	u32 *regs;
 	u32 armed[AOP_WAKE_WORDS] = {};
 	unsigned int i, j;
 
 	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, s);
 	s->soc = &t6040_sleep_soc;
+	ts = kunit_kzalloc(test, sizeof(*ts), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ts);
+	regs = kunit_kzalloc(test, AOP_WAKE_MASK(AOP_WAKE_WORDS), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ts->core = s;
+	ts->aop_global = (__force void __iomem *)regs;
+	for (i = 0; i < AOP_WAKE_WORDS; i++)
+		writel(i + 1, ts->aop_global + AOP_WAKE_MASK(i));
+	t6040_wake_arm(ts);
+
 	KUNIT_ASSERT_EQ(test, s->soc->wake_words, (unsigned int)AOP_WAKE_WORDS);
 	for (i = 0; i < s->soc->nwake_names; i++)
 		armed[s->soc->wake_names[i].id / 32] |= BIT(s->soc->wake_names[i].id % 32);
 	for (i = 0; i < AOP_WAKE_WORDS; i++) {
-		u32 valid = i == AOP_WAKE_WORDS - 1 ? s->soc->wake_last_word : U32_MAX;
-
-		s->wake_armed[i] = ~t6040_wake_mask[i];
-		KUNIT_EXPECT_EQ_MSG(test, armed[i], s->wake_armed[i] & valid, "word %u", i);
+		KUNIT_EXPECT_EQ(test, readl(ts->aop_global + AOP_WAKE_MASK(i)),
+				t6040_wake_mask[i]);
+		KUNIT_EXPECT_EQ_MSG(test, armed[i], s->wake_armed[i], "word %u", i);
 	}
+	t6040_wake_restore(ts);
+	for (i = 0; i < AOP_WAKE_WORDS; i++)
+		KUNIT_EXPECT_EQ(test, readl(ts->aop_global + AOP_WAKE_MASK(i)), i + 1);
+
 	for (i = 0; i < ARRAY_SIZE(wakes); i++) {
 		memset(s->wake_status, 0, sizeof(s->wake_status));
 		for (j = 0; j < wakes[i].count; j++)
