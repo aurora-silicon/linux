@@ -3494,6 +3494,7 @@ static void v27_flip_latch_test(struct kunit *test)
 	const ktime_t sent = ms_to_ktime(1000);
 	struct dcp_flip_clock swap = { .mono = sent, .period_ns = 16666667 };
 	ktime_t shown = ktime_add_us(sent, 5000);
+	u32 minimum;
 
 	/* A built-in panel: a fixed 2 ms, at any rate and from the first frame on. */
 	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2000));
@@ -3505,6 +3506,15 @@ static void v27_flip_latch_test(struct kunit *test)
 	/* Not with adaptive sync, and not without a scanout time. */
 	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, KTIME_MIN), KTIME_MIN);
 	dcp->vrr_enabled = true;
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+
+	/* A live 120 Hz mode can switch to fixed refresh without a mode set. */
+	dcp_vrr_floor_arm(&dcp->vrr_floor, 48 << 16, 120 << 16, 120 << 16);
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+	KUNIT_ASSERT_TRUE(test, dcp_vrr_floor_next(&dcp->vrr_floor, false, &minimum));
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2000));
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, KTIME_MIN), KTIME_MIN);
+	KUNIT_ASSERT_TRUE(test, dcp_vrr_floor_next(&dcp->vrr_floor, true, &minimum));
 	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
 	dcp->vrr_enabled = false;
 
