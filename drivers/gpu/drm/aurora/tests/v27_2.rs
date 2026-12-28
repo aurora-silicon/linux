@@ -2216,6 +2216,53 @@ mod suite {
     }
 
     #[test]
+    fn test_tier3_failed_space_wait_spares_peer() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{next_wait_gated, pending_gate};
+        use v27_2_rt::{Tier3Submit, COMP_EVENT_SLOTS, FS_EVENT_SLOT};
+
+        // Another VM owns the last render slot. Its fence is only a wakeup.
+        let render = stamp_slot!(FS_EVENT_SLOT);
+        let (owner, _) = ok!(render.push(false));
+        let Tier3Submit::Wait(space) = Tier3Submit::wait_for_space(owner.clone()) else {
+            checks!(false);
+            return;
+        };
+        let mut gate = Some(space.fence);
+        let mut failed = false;
+        eqs!(
+            pending_gate(&mut gate, space.gate_fails, &mut failed).map(|f| f.raw())
+                => Some(owner.raw())
+        );
+        render.abort_all(EIO);
+        checks!(
+            pending_gate(&mut gate, space.gate_fails, &mut failed).is_none(),
+            gate.is_none(),
+            !failed
+        );
+
+        // An explicit input still fails even if it also supplied the wakeup.
+        let mut inputs = KVec::new();
+        ok!(inputs.push(owner.clone(), GFP_KERNEL));
+        gate = Some(owner);
+        checks!(next_wait_gated(&mut gate, space.gate_fails, &mut inputs, &mut failed).is_none());
+        checks!(failed, inputs.is_empty());
+
+        // If a retry needs an actual producer, propagate its error.
+        let compute = stamp_slot!(COMP_EVENT_SLOTS[0]);
+        let (producer, _) = ok!(compute.push(true));
+        let Tier3Submit::Wait(dep) = Tier3Submit::wait_for_dependency(producer) else {
+            checks!(false);
+            return;
+        };
+        gate = Some(dep.fence);
+        failed = false;
+        checks!(pending_gate(&mut gate, dep.gate_fails, &mut failed).is_some());
+        compute.abort_all(ETIMEDOUT);
+        checks!(pending_gate(&mut gate, dep.gate_fails, &mut failed).is_none(), failed);
+    }
+
+    #[test]
     fn test_tier3_recovery_compute_bystander() {
         use kernel::dma_fence::RawDmaFence;
         use shim::fence_is_signaled as signaled;

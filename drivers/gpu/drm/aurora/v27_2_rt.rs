@@ -1205,17 +1205,34 @@ pub(crate) const TIER3_DB_TA: u8 = 1 << 2;
 const INITIAL_TVB_BLOCKS: u32 = 64;
 const MAX_TVB_BLOCKS: u32 = PB_MAX_BLOCKS as u32;
 
+/// A fence that blocks publication. A slot may belong to another VM, so waiting
+/// for space must not turn that VM's failure into a failed input to this command.
+pub(crate) struct Tier3Wait {
+    pub(crate) fence: Fence,
+    pub(crate) gate_fails: bool,
+}
+
 /// Outcome of a non-blocking Tier 3 submission attempt.
 pub(crate) enum Tier3Submit {
     /// Command was published to firmware; `Fence` signals on completion via `StampSlot`.
     Submitted(Fence),
-    /// Pool/render slot or VM-handover backpressure; caller should wait on `Fence` in `Backlog`.
-    Wait(Fence),
+    /// Defer the command and retry when the fence signals.
+    Wait(Tier3Wait),
     /// Unacked tracking slots need firmware scan before reuse; caller should retry from `Backlog`.
     Retry,
     /// Base render scratch slots are all in flight; caller should expand VM scratch outside
     /// the submit lock and retry immediately.
     ExpandRenderScratch,
+}
+
+impl Tier3Submit {
+    pub(crate) fn wait_for_space(fence: Fence) -> Self {
+        Self::Wait(Tier3Wait { fence, gate_fails: false })
+    }
+
+    pub(crate) fn wait_for_dependency(fence: Fence) -> Self {
+        Self::Wait(Tier3Wait { fence, gate_fails: true })
+    }
 }
 
 fn rd32_vol(base: *mut u8, off: usize) -> u32 {
@@ -3915,7 +3932,7 @@ impl Tier3Runtime {
             let wait_f = self.comp_slots[qi]
                 .oldest_pending()
                 .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
-            return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
         }
         const TIER3_RECORDS_LATE_TIMEOUT_MS: i64 = 5000;
         let busy_mask = s.comp_pool.state.busy_mask();
@@ -3971,7 +3988,7 @@ impl Tier3Runtime {
                 let wait_f = self.comp_slots[qi]
                     .oldest_pending()
                     .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
-                return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
             }
             v27_2_abi::PoolAdmission::Settle => {
                 let expired = match s.comp_records_late_since {
@@ -4009,7 +4026,7 @@ impl Tier3Runtime {
                 .oldest_pending()
                 .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
             if let Some(f) = wait_f {
-                return Ok(Tier3Submit::Wait(f));
+                return Ok(Tier3Submit::wait_for_space(f));
             }
             if s.compute_queues.iter().any(|q| q.announced) {
                 let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
@@ -4660,7 +4677,7 @@ impl Tier3Runtime {
                 return Ok(self
                     .render_slot
                     .latest_pending()
-                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                    .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
             }
             if !s.render.handover.is_empty() {
                 let render_idle = s.render.active_scenes == 0 && dm_drained;
@@ -4671,7 +4688,7 @@ impl Tier3Runtime {
                     return Ok(self
                         .render_slot
                         .latest_pending()
-                        .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                        .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
                 }
             }
         } else if !s.render.handover.is_empty() {
@@ -4685,14 +4702,14 @@ impl Tier3Runtime {
                 return Ok(self
                     .render_slot
                     .latest_pending()
-                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                    .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
             }
         }
         if (need_large_tpc || need_large_tilemap) && s.render.active_scenes != 0 {
             return Ok(self
                 .render_slot
                 .latest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
         }
 
         let mapped = vm
@@ -4716,7 +4733,7 @@ impl Tier3Runtime {
             return Ok(self
                 .render_slot
                 .oldest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
         };
 
         const TIER3_RECORDS_LATE_TIMEOUT_MS: i64 = 5000;
@@ -4806,7 +4823,7 @@ impl Tier3Runtime {
                 return Ok(self
                     .render_slot
                     .oldest_pending()
-                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                    .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
             }
             v27_2_abi::PoolAdmission::Settle => {
                 let expired = match s.render.records_late_since {
@@ -4840,7 +4857,7 @@ impl Tier3Runtime {
         };
         let Some(cidx) = cidx else {
             if let Some(f) = self.render_slot.oldest_pending() {
-                return Ok(Tier3Submit::Wait(f));
+                return Ok(Tier3Submit::wait_for_space(f));
             }
             if s.fs_queues.iter().any(|q| q.announced) {
                 let _ = self.send_doorbell(FS_DOORBELL);
@@ -4896,7 +4913,7 @@ impl Tier3Runtime {
                     return Ok(self
                         .render_slot
                         .oldest_pending()
-                        .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                        .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
                 }
             }
         }
@@ -4913,7 +4930,7 @@ impl Tier3Runtime {
             return Ok(self
                 .render_slot
                 .oldest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
         }
 
         if let Err(e) = s.render.ensure_tvb_mapped(vm) {
