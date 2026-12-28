@@ -435,6 +435,10 @@ impl Mem {
     }
 }
 
+// SAFETY: A `memremap()` mapping belongs to the kernel address space, not to the thread that made
+// it. Any thread may use it, and may remove it with `memunmap()`.
+unsafe impl Send for Mem {}
+
 impl Drop for Mem {
     fn drop(&mut self) {
         // SAFETY: By the type invariant, `self.ptr` is a value returned by a previous successful

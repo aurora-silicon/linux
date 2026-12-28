@@ -1246,10 +1246,15 @@ static void dwc3_set_incr_burst_type(struct dwc3 *dwc)
 
 static void dwc3_set_power_down_clk_scale(struct dwc3 *dwc)
 {
+	unsigned long rate;
 	u32 scale;
 	u32 reg;
 
-	if (!dwc->susp_clk)
+	if (dwc->susp_clk)
+		rate = clk_get_rate(dwc->susp_clk);
+	else if (dwc->susp_clk_rate)
+		rate = dwc->susp_clk_rate;
+	else
 		return;
 
 	/*
@@ -1265,7 +1270,7 @@ static void dwc3_set_power_down_clk_scale(struct dwc3 *dwc)
 	 * clk_get_rate() or if the default is questionably high
 	 * (3x or more) to be within the requirement.
 	 */
-	scale = DIV_ROUND_UP(clk_get_rate(dwc->susp_clk), 16000);
+	scale = DIV_ROUND_UP(rate, 16000);
 	reg = dwc3_readl(dwc, DWC3_GCTL);
 	if ((reg & DWC3_GCTL_PWRDNSCALE_MASK) < DWC3_GCTL_PWRDNSCALE(scale) ||
 	    (reg & DWC3_GCTL_PWRDNSCALE_MASK) > DWC3_GCTL_PWRDNSCALE(scale*3)) {
@@ -1738,6 +1743,8 @@ static void dwc3_get_software_properties(struct dwc3 *dwc,
 
 	if (properties->usb3_hub_no_u1)
 		dwc->usb3_hub_no_u1 = true;
+
+	dwc->susp_clk_rate = properties->susp_clk_rate;
 
 	dwc->gsbuscfg0_reqinfo = DWC3_GSBUSCFG0_REQINFO_UNSPECIFIED;
 

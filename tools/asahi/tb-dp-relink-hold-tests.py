@@ -658,7 +658,7 @@ static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
 static u64 next_generation = 1;
 static void tb_dp_tunnel_awaits(struct tb_tunnel *tunnel, void *data);
 static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data);
-static void tb_queue_dp_tunnels(struct tb *tb);
+void tb_queue_dp_tunnels(struct tb *tb);
 static void tb_dp_relink_unhold(struct tb *tb);
 static void tb_dp_relink_pair_again(struct tb *tb);
 static bool tb_dp_relink_wanted(struct tb_tunnel *tunnel);

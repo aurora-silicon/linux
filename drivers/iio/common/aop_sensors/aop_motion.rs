@@ -15,9 +15,9 @@
 //! processor 50 times a second per sensor.
 
 use core::{
-    ffi::{c_int, c_void},
+    ffi::{c_char, c_int, c_void},
     marker::PhantomPinned,
-    ptr,
+    mem, ptr,
 };
 
 use kernel::{
@@ -25,7 +25,7 @@ use kernel::{
     device::{self, Bound, Core},
     devres, module_platform_driver, new_delayed_work, new_mutex, new_spinlock, of, platform,
     prelude::*,
-    soc::apple::aop::{EPICService, FakehidListener, FakehidRegistration, AOP},
+    soc::apple::aop::{self, EPICService, FakehidListener, FakehidRegistration, AOP},
     sync::{
         aref::ARef,
         atomic::{Atomic, Relaxed},
@@ -46,15 +46,19 @@ const PROP_INTERVAL: u32 = 0;
 /// an M5 service takes the calibration and the interval and never reports.
 const PROP_MODE: u32 = 0x3d;
 const MODE_ON: u32 = 2;
+/// The batch interval, in microseconds: the firmware holds the reports back
+/// for this long and sends them together.
 const PROP_BATCH: u32 = 0x16;
 const PROP_RAW: u32 = 0x5c;
 
 /// A property write: the property and its value.
 type Write = (u32, u32);
 
-/// The M5's companion properties before the interval of a start, and before
-/// the zero interval of a stop.
-const START_COMPANIONS: [Write; 3] = [(PROP_MODE, MODE_ON), (PROP_BATCH, 1), (PROP_RAW, 0)];
+/// The most reports the firmware sends together. With a longer batch interval
+/// they still come 25 at a time, at 100 Hz as at 800 Hz (J714c).
+const BATCH_MAX: u32 = 25;
+
+/// The M5's companion properties before the zero interval of a stop.
 const STOP_COMPANIONS: [Write; 2] = [(PROP_BATCH, 0), (PROP_RAW, 0)];
 
 /// Makes the writes of a start with `set`: the companion properties, then
@@ -79,24 +83,38 @@ fn start_or_undo<E>(
 
 /// How a service's reports are started, chosen by its compatible.
 struct Protocol {
-    /// The report interval, in microseconds.
-    interval_us: u32,
+    /// The rates the reports can be started at, in Hz.
+    rates_hz: &'static [i32],
+    /// The rate until someone sets another one.
+    default_hz: i32,
     /// Send the companion properties around the interval.
     companions: bool,
+    /// The packets are known to give the time of the sample.
+    packet_time: bool,
 }
 
 /// Calibration, then the interval: 50 Hz.
 static PROTOCOL_V1: Protocol = Protocol {
-    interval_us: 20_000,
+    rates_hz: &[50],
+    default_hz: 50,
     companions: false,
+    packet_time: false,
 };
 
 /// The M5 (T8142) firmware: the companion properties, and 100 Hz, the
-/// interval macOS sends (10000 us, from the AOP message trace).
+/// interval macOS sends (10000 us, from the AOP message trace). The sensor
+/// runs at 800 Hz whatever the interval; the firmware passes on every sample
+/// or every second, fourth or eighth one.
 static PROTOCOL_T8142: Protocol = Protocol {
-    interval_us: 10_000,
+    rates_hz: &[100, 200, 400, 800],
+    default_hz: 100,
     companions: true,
+    packet_time: true,
 };
+/// The longest the reading of the two clocks may take to be used at once, and
+/// how often it is tried.
+const CLOCK_GAP_NS: i64 = 1_000;
+const CLOCK_TRIES: usize = 4;
 /// How long a direct read waits for the first report of a fresh start.
 const FIRST_SAMPLE_MS: i64 = 200;
 const FIRST_SAMPLE_POLL_MS: i64 = 5;
@@ -151,13 +169,6 @@ struct Kind {
     protocol: &'static Protocol,
 }
 
-impl Kind {
-    /// The rate the reports are started at, in Hz.
-    fn rate_hz(&self) -> i32 {
-        (1_000_000 / self.protocol.interval_us) as i32
-    }
-}
-
 /// 9.80665 / 65536 m/s^2 per count.
 static ACCEL: Kind = Kind {
     name: c"aop-sensors-accel",
@@ -187,6 +198,21 @@ static GYRO_T8142: Kind = Kind {
     scale_nano: 266,
     protocol: &PROTOCOL_T8142,
 };
+
+/// The report interval of a rate, in microseconds.
+fn interval_us(hz: i32) -> u32 {
+    1_000_000 / hz.unsigned_abs().max(1)
+}
+
+/// The batch interval for `reports` at a time, in microseconds. 1 is what
+/// macOS writes and sends every report by itself.
+fn batch_us(reports: u32, hz: i32) -> u32 {
+    if reports > 1 {
+        reports * interval_us(hz)
+    } else {
+        1
+    }
+}
 
 /// Decodes a sample report into its X, Y and Z counts.
 fn decode(report: &[u8]) -> Option<[i32; 3]> {
@@ -331,6 +357,11 @@ struct Control {
     packets: [KVec<u8>; 3],
     /// How the reports are started.
     protocol: &'static Protocol,
+    /// The rate of the next start, in Hz: one of the protocol's. Changed under the stream lock.
+    rate_hz: Atomic<i32>,
+    /// How many reports the next start for a buffer asks for at a time: the
+    /// buffer's watermark, at most `BATCH_MAX`, and 1 while no buffer is on.
+    batch: Atomic<u32>,
     /// Serializes starting and stopping the reports.
     #[pin]
     stream: Mutex<Stream<Instant<Monotonic>>>,
@@ -375,6 +406,8 @@ impl Control {
                 service,
                 packets,
                 protocol,
+                rate_hz: Atomic::new(protocol.default_hz),
+                batch: Atomic::new(1),
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
             }),
@@ -447,7 +480,7 @@ impl Control {
     }
 
     /// The companion properties this service takes around the interval.
-    fn companions(&self, writes: &'static [Write]) -> &'static [Write] {
+    fn companions<'a>(&self, writes: &'a [Write]) -> &'a [Write] {
         if self.protocol.companions {
             writes
         } else {
@@ -459,9 +492,15 @@ impl Control {
     /// silent, so it fails the start like a refused interval; a failed start
     /// is undone (see start_or_undo()).
     fn start_reports(&self) -> Result {
+        let hz = self.rate_hz.load(Relaxed);
+        let companions = [
+            (PROP_MODE, MODE_ON),
+            (PROP_BATCH, batch_us(self.batch.load(Relaxed), hz)),
+            (PROP_RAW, 0),
+        ];
         start_or_undo(
-            self.companions(&START_COMPANIONS),
-            (PROP_INTERVAL, self.protocol.interval_us),
+            self.companions(&companions),
+            (PROP_INTERVAL, interval_us(hz)),
             |(prop, value)| self.set(prop, &value.to_le_bytes()),
             || self.undo_start(),
         )
@@ -533,6 +572,24 @@ impl Control {
         }
     }
 
+    /// Sets the rate of the reports. A buffer keeps the rate it was enabled with; reports that
+    /// run for direct reads start again at the new one.
+    fn set_rate(&self, hz: i32) -> Result {
+        if !self.protocol.rates_hz.contains(&hz) {
+            return Err(EINVAL);
+        }
+        let mut s = self.stream.lock();
+        if s.buffer_on {
+            return Err(EBUSY);
+        }
+        if self.rate_hz.xchg(hz, Relaxed) == hz || !s.active {
+            return Ok(());
+        }
+        self.stop_reports()?;
+        s.active = false;
+        self.sync_locked(&mut s)
+    }
+
     fn schedule_idle(self: &Arc<Self>, delay_ms: u32) {
         let _ =
             workqueue::system_dfl().enqueue_delayed(self.clone(), time::msecs_to_jiffies(delay_ms));
@@ -564,11 +621,22 @@ impl Control {
         if on {
             s.direct_until = None;
             s.failed_until = None;
+        } else {
+            self.batch.store(1, Relaxed);
         }
-        let ret = self.sync_locked(&mut s);
+        // Reports that run for a direct read come one at a time.
+        let ret = if on && s.active && self.batch.load(Relaxed) > 1 {
+            self.stop_reports().and_then(|()| {
+                s.active = false;
+                self.sync_locked(&mut s)
+            })
+        } else {
+            self.sync_locked(&mut s)
+        };
         if on && ret.is_err() {
             // The IIO core does not call predisable after a failed enable.
             s.buffer_on = false;
+            self.batch.store(1, Relaxed);
         }
         ret
     }
@@ -715,12 +783,36 @@ unsafe impl Send for IioPtr {}
 // SAFETY: See above.
 unsafe impl Sync for IioPtr {}
 
-impl FakehidListener for State {
-    fn process_fakehid_report(&self, data: &[u8]) -> Result<()> {
+impl State {
+    /// The time on the clock the user chose for the device.
+    fn now(&self) -> i64 {
+        // SAFETY: The listener is removed before the IIO device is freed.
+        unsafe { bindings::iio_get_time_ns(self.iio.0) }
+    }
+
+    /// The time on that clock when the AOP's clock showed `then_us`, or now if that is no time
+    /// of it. An interrupt between reading the two clocks would add its length to the result,
+    /// so they are read again when that took long.
+    fn time_of(&self, then_us: u64) -> i64 {
+        let mut now = self.now();
+        for _ in 0..CLOCK_TRIES {
+            let Some(before) = aop::age_ns(then_us) else {
+                return now;
+            };
+            now = self.now();
+            let after = aop::age_ns(then_us).unwrap_or(before);
+            now -= after;
+            if after - before <= CLOCK_GAP_NS {
+                break;
+            }
+        }
+        now
+    }
+
+    /// Takes the sample of a report, taken at `timestamp`.
+    fn push(&self, data: &[u8], timestamp: i64) -> Result<()> {
         let xyz = decode(data).ok_or(EMSGSIZE)?;
         *self.sample.lock() = Sample { xyz, valid: true };
-        // SAFETY: The listener is removed before the IIO device is freed.
-        let timestamp = unsafe { bindings::iio_get_time_ns(self.iio.0) };
         let scan = Scan {
             xyz,
             pad: 0,
@@ -731,6 +823,24 @@ impl FakehidListener for State {
         // timestamp. The core copies what the enabled buffers take.
         unsafe { bindings::iio_push_to_buffers(self.iio.0, ptr::from_ref(&scan).cast()) };
         Ok(())
+    }
+}
+
+impl FakehidListener for State {
+    fn process_fakehid_report(&self, data: &[u8]) -> Result<()> {
+        self.push(data, self.now())
+    }
+
+    /// Stamps the sample with the time it was taken, on the clock the user chose for the
+    /// device. The AOP passes a sample on up to 9 ms later, and the report arrives with the
+    /// jitter of the interrupt and the worker. Without a packet time it is the arrival time.
+    fn process_timed_report(&self, data: &[u8], sampled_us: u64) -> Result<()> {
+        let timestamp = if self.kind.protocol.packet_time {
+            self.time_of(sampled_us)
+        } else {
+            self.now()
+        };
+        self.push(data, timestamp)
     }
 }
 
@@ -786,7 +896,11 @@ unsafe extern "C" fn motion_read_raw(
     } else if mask == bindings::BINDINGS_IIO_CHAN_INFO_SCALE as isize {
         (0, state.kind.scale_nano, bindings::IIO_VAL_INT_PLUS_NANO)
     } else if mask == bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ as isize {
-        (state.kind.rate_hz(), 0, bindings::IIO_VAL_INT)
+        (
+            state.control.rate_hz.load(Relaxed),
+            0,
+            bindings::IIO_VAL_INT,
+        )
     } else {
         return EINVAL.to_errno();
     };
@@ -796,6 +910,195 @@ unsafe extern "C" fn motion_read_raw(
         *val2 = frac;
     }
     ret as i32
+}
+
+/// The `read_avail` callback of both devices: the rates of the service's firmware.
+///
+/// # Safety
+///
+/// As [`motion_read_raw`]; `vals`, `val_type` and `len` are valid result pointers.
+unsafe extern "C" fn motion_read_avail(
+    indio_dev: *mut bindings::iio_dev,
+    _chan: *const bindings::iio_chan_spec,
+    vals: *mut *const i32,
+    val_type: *mut i32,
+    len: *mut i32,
+    mask: isize,
+) -> i32 {
+    if mask != bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ as isize {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: As in `motion_read_raw()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    let rates = state.kind.protocol.rates_hz;
+    // SAFETY: By the caller's contract; the list is static.
+    unsafe {
+        *vals = rates.as_ptr();
+        *val_type = bindings::IIO_VAL_INT as i32;
+        *len = rates.len() as i32;
+    }
+    bindings::iio_available_type_IIO_AVAIL_LIST as i32
+}
+
+/// The `write_raw` callback of both devices, which sets the rate.
+///
+/// # Safety
+///
+/// As [`motion_read_raw`].
+unsafe extern "C" fn motion_write_raw(
+    indio_dev: *mut bindings::iio_dev,
+    _chan: *const bindings::iio_chan_spec,
+    val: c_int,
+    val2: c_int,
+    mask: isize,
+) -> c_int {
+    if mask != bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ as isize || val2 != 0 {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: As in `motion_read_raw()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    match state.control.set_rate(val) {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+/// Takes the watermark of a buffer that is about to be enabled: the firmware
+/// gathers that many reports, as far as it can, so that the CPU wakes up once
+/// for all of them. Their times stay those of the samples.
+///
+/// # Safety
+///
+/// The IIO core calls it with a device registered by [`MotionIio`].
+unsafe extern "C" fn hwfifo_set_watermark(indio_dev: *mut bindings::iio_dev, val: u32) -> c_int {
+    // SAFETY: As in `buffer_postenable()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    state.control.batch.store(val.clamp(1, BATCH_MAX), Relaxed);
+    0
+}
+
+type ShowFn = unsafe extern "C" fn(
+    *mut bindings::device,
+    *mut bindings::device_attribute,
+    *mut c_char,
+) -> isize;
+
+/// A read-only attribute of the buffer.
+#[repr(transparent)]
+struct FifoAttr(bindings::iio_dev_attr);
+
+// SAFETY: The attributes are constant; the IIO core copies them.
+unsafe impl Sync for FifoAttr {}
+
+impl FifoAttr {
+    const fn new(name: &'static CStr, show: ShowFn) -> Self {
+        Self(bindings::iio_dev_attr {
+            dev_attr: bindings::device_attribute {
+                attr: bindings::attribute {
+                    name: name.as_ptr(),
+                    mode: 0o444,
+                    // SAFETY: Zeroes are valid for this C structure.
+                    ..unsafe { mem::zeroed() }
+                },
+                __bindgen_anon_1: bindings::device_attribute__bindgen_ty_1 { show: Some(show) },
+                // SAFETY: As above.
+                ..unsafe { mem::zeroed() }
+            },
+            // SAFETY: As above.
+            ..unsafe { mem::zeroed() }
+        })
+    }
+}
+
+/// The attributes that describe the FIFO, and the end of the list.
+struct FifoAttrs([*const bindings::iio_dev_attr; 5]);
+
+// SAFETY: The list and what it points to are constant.
+unsafe impl Sync for FifoAttrs {}
+
+static FIFO_WATERMARK: FifoAttr = FifoAttr::new(c"hwfifo_watermark", fifo_watermark_show);
+static FIFO_WATERMARK_MIN: FifoAttr = FifoAttr::new(c"hwfifo_watermark_min", fifo_min_show);
+static FIFO_WATERMARK_MAX: FifoAttr = FifoAttr::new(c"hwfifo_watermark_max", fifo_max_show);
+static FIFO_ENABLED: FifoAttr = FifoAttr::new(c"hwfifo_enabled", fifo_enabled_show);
+static FIFO_ATTRS: FifoAttrs = FifoAttrs([
+    &raw const FIFO_WATERMARK.0,
+    &raw const FIFO_WATERMARK_MIN.0,
+    &raw const FIFO_WATERMARK_MAX.0,
+    &raw const FIFO_ENABLED.0,
+    ptr::null(),
+]);
+
+/// Prints `value` into a sysfs page.
+///
+/// # Safety
+///
+/// `buf` is the page the driver core passed to a show function.
+unsafe fn emit(buf: *mut c_char, value: u32) -> isize {
+    // SAFETY: By the caller's contract; the format takes one unsigned int.
+    unsafe { bindings::sysfs_emit(buf, c"%u\n".as_char_ptr(), value) as isize }
+}
+
+/// How many reports the firmware gathers now.
+///
+/// # Safety
+///
+/// `dev` is the device of an IIO device registered by [`MotionIio`].
+unsafe fn batch_of(dev: *mut bindings::device) -> u32 {
+    // SAFETY: By the caller's contract `dev` is inside an `iio_dev`, whose
+    // private data is the `Arc<State>` stored by `MotionIio::new()`.
+    let state = unsafe {
+        let indio_dev = kernel::container_of!(dev, bindings::iio_dev, dev);
+        Arc::<State>::borrow((*indio_dev).priv_.cast())
+    };
+    state.control.batch.load(Relaxed)
+}
+
+/// # Safety
+///
+/// The driver core calls it for the buffer of a device registered by [`MotionIio`].
+unsafe extern "C" fn fifo_watermark_show(
+    dev: *mut bindings::device,
+    _attr: *mut bindings::device_attribute,
+    buf: *mut c_char,
+) -> isize {
+    // SAFETY: By the caller's contract.
+    unsafe { emit(buf, batch_of(dev)) }
+}
+
+/// # Safety
+///
+/// As [`fifo_watermark_show`].
+unsafe extern "C" fn fifo_enabled_show(
+    dev: *mut bindings::device,
+    _attr: *mut bindings::device_attribute,
+    buf: *mut c_char,
+) -> isize {
+    // SAFETY: By the caller's contract.
+    unsafe { emit(buf, (batch_of(dev) > 1).into()) }
+}
+
+/// # Safety
+///
+/// As [`fifo_watermark_show`].
+unsafe extern "C" fn fifo_min_show(
+    _dev: *mut bindings::device,
+    _attr: *mut bindings::device_attribute,
+    buf: *mut c_char,
+) -> isize {
+    // SAFETY: By the caller's contract.
+    unsafe { emit(buf, 1) }
+}
+
+/// # Safety
+///
+/// As [`fifo_watermark_show`].
+unsafe extern "C" fn fifo_max_show(
+    _dev: *mut bindings::device,
+    _attr: *mut bindings::device_attribute,
+    buf: *mut c_char,
+) -> isize {
+    // SAFETY: By the caller's contract.
+    unsafe { emit(buf, BATCH_MAX) }
 }
 
 /// Starts the reports for an enabled buffer.
@@ -851,6 +1154,7 @@ fn axis_channel(chan_type: u32, modifier: u32, index: i32) -> bindings::iio_chan
         info_mask_separate: 1usize << bindings::BINDINGS_IIO_CHAN_INFO_RAW,
         info_mask_shared_by_type: (1usize << bindings::BINDINGS_IIO_CHAN_INFO_SCALE)
             | (1usize << bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ),
+        info_mask_shared_by_type_available: 1usize << bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ,
         ..Default::default()
     };
     chan.set_modified(1);
@@ -935,6 +1239,14 @@ impl MotionIio {
                 ],
                 info: bindings::iio_info {
                     read_raw: Some(motion_read_raw),
+                    read_avail: Some(motion_read_avail),
+                    write_raw: Some(motion_write_raw),
+                    // Only the M5's firmware takes a batch interval.
+                    hwfifo_set_watermark: if kind.protocol.companions {
+                        Some(hwfifo_set_watermark)
+                    } else {
+                        None
+                    },
                     // The buffer fills from the AOP's reports, not from a
                     // trigger, so only the device's own trigger fits it.
                     validate_trigger: Some(bindings::iio_validate_own_trigger),
@@ -1035,7 +1347,11 @@ impl MotionIio {
                 Some(motion_trigger_handler),
                 bindings::iio_buffer_direction_IIO_BUFFER_DIRECTION_IN,
                 &BUFFER_OPS,
-                ptr::null_mut(),
+                if kind.protocol.companions {
+                    FIFO_ATTRS.0.as_ptr().cast_mut()
+                } else {
+                    ptr::null_mut()
+                },
             )
         };
         if ret < 0 {
@@ -1375,6 +1691,30 @@ mod tests {
         fn remove(&self) {}
     }
 
+    /// The default rate is one of the rates on offer, and every rate has the interval that the
+    /// firmware was seen to take for it.
+    #[test]
+    fn rates() {
+        for protocol in [&PROTOCOL_V1, &PROTOCOL_T8142] {
+            assert!(protocol.rates_hz.contains(&protocol.default_hz));
+        }
+        assert_eq!(interval_us(PROTOCOL_V1.default_hz), 20_000);
+        assert_eq!(interval_us(PROTOCOL_T8142.default_hz), 10_000);
+        assert_eq!(interval_us(200), 5_000);
+        assert_eq!(interval_us(400), 2_500);
+        assert_eq!(interval_us(800), 1_250);
+    }
+
+    /// One report at a time is macOS's value; more take as long as their samples.
+    #[test]
+    fn batches() {
+        assert_eq!(batch_us(0, 100), 1);
+        assert_eq!(batch_us(1, 100), 1);
+        assert_eq!(batch_us(2, 100), 20_000);
+        assert_eq!(batch_us(BATCH_MAX, 100), 250_000);
+        assert_eq!(batch_us(BATCH_MAX, 800), 31_250);
+    }
+
     /// A device resource registered after the IIO device is set up, so that
     /// it is released first: it notes whether the IIO device's private data
     /// was already freed when the release of the resources began.
@@ -1416,6 +1756,8 @@ mod tests {
                 },
                 packets: [KVec::new(), KVec::new(), KVec::new()],
                 protocol: ACCEL.protocol,
+                rate_hz: Atomic::new(ACCEL.protocol.default_hz),
+                batch: Atomic::new(1),
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
             }),

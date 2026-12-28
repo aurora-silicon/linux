@@ -306,6 +306,40 @@ fn may_have_reached(e: Error) -> bool {
     e != EAGAIN && e != ENOMEM
 }
 
+/// States in which the voice trigger engine is confirmed not running.
+fn is_stopped_state(state: u32) -> bool {
+    state == STATE_CONFIGURED || state == STATE_READY
+}
+
+/// Drives the reset step of `stop()` and `rearm_steps()` using injectable
+/// callbacks so unit tests exercise the exact production reset-confirmation
+/// transitions.
+///
+/// When `SUBTYPE_RESET` succeeds, wait for a stopped state (`STATE_CONFIGURED`
+/// or `STATE_READY`). When firmware refuses `SUBTYPE_RESET` (for instance on an
+/// engine that never took a model and is still in `STATE_READY`), read the
+/// engine state and accept a stopped state before failing. Transport errors on
+/// `SUBTYPE_RESET` propagate immediately without trusting a state read.
+fn confirm_reset_with(
+    send_reset: impl FnOnce() -> Result<u32>,
+    wait_stopped: impl FnOnce() -> Result,
+    read_state: impl FnOnce() -> Result<u32>,
+    on_refused: impl FnOnce(u32),
+) -> Result {
+    match send_reset()? {
+        0 => wait_stopped(),
+        retcode => {
+            if let Ok(state) = read_state() {
+                if is_stopped_state(state) {
+                    return Ok(());
+                }
+            }
+            on_refused(retcode);
+            Err(EIO)
+        }
+    }
+}
+
 /// The fields of a [`SUBTYPE_TRIGGER`] report this driver reads (little endian).
 struct TriggerReport;
 
@@ -398,17 +432,104 @@ impl EventQueue {
     }
 }
 
-/// What the engine holds while it listens.
-struct Engine {
+/// Core stop/reset state of the voice trigger engine, parameterized by model
+/// buffer type `M` so unit tests can exercise the production transitions
+/// without DMA allocations.
+struct EngineState<M> {
     /// The buffer the engine was configured with. It stays until the engine is reset, or for
     /// good when a reset fails: the firmware may still read it.
-    model: Option<Coherent<'static, [u8]>>,
+    model: Option<M>,
     listening: bool,
     /// The engine's input was asked to power on, and not since to power off.
     input_on: bool,
+    /// A firmware stop/reset has not yet been confirmed (after a failed reset or a configure
+    /// command that may have reached the firmware).
+    reset_pending: bool,
     /// The device unbound; nothing starts any more.
     gone: bool,
 }
+
+impl<M> EngineState<M> {
+    fn new() -> Self {
+        Self {
+            model: None,
+            listening: false,
+            input_on: false,
+            reset_pending: false,
+            gone: false,
+        }
+    }
+
+    /// Whether a previous stop left either the engine reset or input power-off unconfirmed.
+    fn stop_unconfirmed(&self) -> bool {
+        self.reset_pending || (!self.listening && self.input_on)
+    }
+
+    /// Whether capture privacy revocation still needs to drive a stop attempt.
+    fn needs_revoke_stop(&self) -> bool {
+        !self.gone && (self.listening || self.reset_pending || self.input_on)
+    }
+
+    fn on_configure_error(&mut self, buf: M, err: Error, leak_model: impl FnOnce(M)) {
+        if may_have_reached(err) {
+            leak_model(buf);
+            self.reset_pending = true;
+        }
+    }
+
+    fn on_rearm_configure_error(&mut self, err: Error, leak_model: impl FnOnce(M)) {
+        if may_have_reached(err) {
+            if let Some(buf) = self.model.take() {
+                leak_model(buf);
+            }
+            self.reset_pending = true;
+        }
+    }
+
+    fn stop_with(
+        &mut self,
+        clear_wake: impl FnOnce(),
+        power_off: impl FnOnce() -> Result,
+        reset_engine: impl FnOnce() -> Result,
+        release_privacy: impl FnOnce(),
+        leak_model: impl FnOnce(M),
+    ) {
+        // Unbinding stopped it last: past that the AOP may be gone.
+        if self.gone {
+            return;
+        }
+        let needs_reset = self.listening || self.model.is_some() || self.reset_pending;
+        if !needs_reset && !self.input_on {
+            release_privacy();
+            return;
+        }
+        self.listening = false;
+        clear_wake();
+        if self.input_on && power_off().is_ok() {
+            self.input_on = false;
+        }
+        if needs_reset {
+            match reset_engine() {
+                Ok(()) => {
+                    self.reset_pending = false;
+                    drop(self.model.take());
+                }
+                Err(_) => {
+                    self.reset_pending = true;
+                    if let Some(buf) = self.model.take() {
+                        leak_model(buf);
+                    }
+                }
+            }
+        }
+        if !self.input_on && !self.reset_pending {
+            release_privacy();
+        }
+    }
+}
+
+/// What the engine holds while it listens.
+type Engine = EngineState<Coherent<'static, [u8]>>;
 
 /// The shared state of the device, its open file and its report listener.
 #[pin_data]
@@ -449,11 +570,13 @@ impl WorkItem for VoiceTrigger {
         let mut eng = vt.engine.lock();
         if vt.revoked.xchg(false, Acquire) {
             vt.rearm_needed.store(false, Relaxed);
-            if !eng.gone && eng.listening {
+            if eng.needs_revoke_stop() {
+                let was_listening = eng.listening;
                 dev_info!(vt.dev, "capture privacy revoked: stopping\n");
                 vt.stop(&mut eng);
-                vt.queue.lock().revoked = true;
-                vt.queue_cv.notify_all();
+                if was_listening {
+                    vt.notify_revoked();
+                }
             }
             return;
         }
@@ -516,14 +639,66 @@ impl VoiceTrigger {
         }
     }
 
+    fn notify_revoked(&self) {
+        self.queue.lock().revoked = true;
+        self.queue_cv.notify_all();
+    }
+
+    /// Reads the engine's state until it is stopped ([`STATE_CONFIGURED`] or [`STATE_READY`]),
+    /// for up to [`STATE_WAIT_MS`].
+    fn wait_stopped_state(&self) -> Result {
+        let start = Instant::<Monotonic>::now();
+        loop {
+            let state = self.state()?;
+            if is_stopped_state(state) {
+                return Ok(());
+            }
+            if start.elapsed() >= Delta::from_millis(STATE_WAIT_MS) {
+                dev_err!(
+                    self.dev,
+                    "engine in state {:#010x}, not stopped ({:#010x}/{:#010x})\n",
+                    state,
+                    STATE_CONFIGURED,
+                    STATE_READY
+                );
+                return Err(ETIMEDOUT);
+            }
+            fsleep(Delta::from_millis(STATE_POLL_MS));
+        }
+    }
+
+    /// Sends start or reset and returns the firmware return code.
+    fn control_retcode(&self, subtype: u16) -> Result<u32> {
+        let (retcode, _) = self.call(subtype, &[0], REPLY_LEN)?;
+        Ok(retcode)
+    }
+
     /// Sends start or reset; both answer with a return code.
     fn control(&self, subtype: u16) -> Result {
-        let (retcode, _) = self.call(subtype, &[0], REPLY_LEN)?;
+        let retcode = self.control_retcode(subtype)?;
         if retcode != 0 {
             dev_err!(self.dev, "call {:#x} refused: {:#x}\n", subtype, retcode);
             return Err(EIO);
         }
         Ok(())
+    }
+
+    /// Resets the engine and confirms that it is in a stopped state
+    /// ([`STATE_CONFIGURED`] or [`STATE_READY`]).
+    fn reset_to_stopped(&self) -> Result {
+        confirm_reset_with(
+            || self.control_retcode(SUBTYPE_RESET),
+            || self.wait_stopped_state(),
+            || self.state(),
+            |retcode| {
+                dev_err!(
+                    self.dev,
+                    "call {:#x} refused: {:#x}\n",
+                    SUBTYPE_RESET,
+                    retcode
+                )
+            },
+        )
     }
 
     /// Hands the engine `buf`. `Ok(false)`: the engine refused the model, and has no hold on
@@ -578,43 +753,27 @@ impl VoiceTrigger {
     ///
     /// Also after a `listen` that failed past configure: the engine may hold the buffer then.
     fn stop(&self, eng: &mut Engine) {
-        // Unbinding stopped it last: past that the AOP may be gone.
-        if eng.gone {
-            return;
-        }
-        if !eng.listening && eng.model.is_none() && !eng.input_on {
-            self.privacy.release();
-            return;
-        }
-        eng.listening = false;
-        let _ = self.aop.set_sleep_wake(&self.service, None);
-        match self.input_power(AUDIO_POWER_OFF) {
-            Ok(()) => eng.input_on = false,
-            Err(e) => dev_warn!(self.dev, "input not powered off: {:?}\n", e),
-        }
-        let reset_ok = match self
-            .control(SUBTYPE_RESET)
-            .and_then(|()| self.wait_state(STATE_CONFIGURED))
-        {
-            Ok(()) => {
-                drop(eng.model.take());
-                true
-            }
-            Err(e) => {
-                dev_err!(
-                    self.dev,
-                    "engine not stopped ({:?}): its model buffer is kept\n",
-                    e
-                );
-                if let Some(buf) = eng.model.take() {
-                    core::mem::forget(buf);
-                }
-                false
-            }
-        };
-        if !eng.input_on && reset_ok {
-            self.privacy.release();
-        }
+        eng.stop_with(
+            || {
+                let _ = self.aop.set_sleep_wake(&self.service, None);
+            },
+            || {
+                self.input_power(AUDIO_POWER_OFF).inspect_err(|e| {
+                    dev_warn!(self.dev, "input not powered off: {:?}\n", e);
+                })
+            },
+            || {
+                self.reset_to_stopped().inspect_err(|e| {
+                    dev_err!(
+                        self.dev,
+                        "engine not stopped ({:?}): its model buffer is kept\n",
+                        e
+                    );
+                })
+            },
+            || self.privacy.release(),
+            core::mem::forget,
+        );
     }
 
     /// `model`, padded to the engine's buffer size.
@@ -665,15 +824,33 @@ impl VoiceTrigger {
         if eng.gone {
             return Err(ENODEV);
         }
+        let was_listening = eng.listening;
+        let revoked = self.revoked.xchg(false, Acquire);
+        let revoked_listener = was_listening && revoked;
+        if eng.stop_unconfirmed() || revoked {
+            self.stop(&mut eng);
+            if eng.stop_unconfirmed() {
+                if revoked {
+                    self.revoked.store(true, Release);
+                }
+                if revoked_listener {
+                    self.notify_revoked();
+                }
+                return Err(EBUSY);
+            }
+        }
         self.rearm_needed.store(false, Relaxed);
-        self.revoked.store(false, Release);
         {
             let mut q = self.queue.lock();
             q.failed = false;
             q.revoked = false;
         }
         if let Err(e) = self.privacy.acquire() {
+            let notify_revoked = revoked_listener || (was_listening && self.revoked.load(Acquire));
             self.stop(&mut eng);
+            if notify_revoked {
+                self.notify_revoked();
+            }
             return Err(e);
         }
         let buf = match self.prepare_configure(&contents) {
@@ -693,10 +870,9 @@ impl VoiceTrigger {
                 return Err(EINVAL);
             }
             Err(e) => {
-                if may_have_reached(e) {
-                    // The engine may still take this buffer: it is never freed.
-                    core::mem::forget(buf);
-                }
+                // If the command may have reached the engine, never free `buf` and require a
+                // confirmed reset before releasing privacy or re-listening.
+                eng.on_configure_error(buf, e, core::mem::forget);
                 self.stop(&mut eng);
                 return Err(e);
             }
@@ -707,6 +883,9 @@ impl VoiceTrigger {
         }
         if self.revoked.load(Acquire) {
             self.stop(&mut eng);
+            if was_listening {
+                self.notify_revoked();
+            }
             return Err(EPIPE);
         }
         dev_info!(self.dev, "listening ({} byte model)\n", model.len());
@@ -724,8 +903,7 @@ impl VoiceTrigger {
     }
 
     fn rearm_steps(&self, eng: &mut Engine) -> Result {
-        self.control(SUBTYPE_RESET)?;
-        self.wait_state(STATE_CONFIGURED)?;
+        self.reset_to_stopped()?;
         let configured = match eng.model.as_ref() {
             Some(buf) => self.configure(buf),
             None => return Err(EINVAL),
@@ -734,12 +912,9 @@ impl VoiceTrigger {
             Ok(true) => self.start(eng),
             Ok(false) => Err(EINVAL),
             Err(e) => {
-                if may_have_reached(e) {
-                    // The engine may still take this buffer: it is never freed.
-                    if let Some(buf) = eng.model.take() {
-                        core::mem::forget(buf);
-                    }
-                }
+                // If the command may have reached the engine, never free the model buffer and
+                // require a confirmed reset before releasing privacy or re-listening.
+                eng.on_rearm_configure_error(e, core::mem::forget);
                 Err(e)
             }
         }
@@ -1040,12 +1215,7 @@ impl platform::Driver for VtDriver {
                     dev: dev.into(),
                     aop: aop.clone(),
                     service,
-                    engine <- new_mutex!(Engine {
-                        model: None,
-                        listening: false,
-                        input_on: false,
-                        gone: false,
-                    }),
+                    engine <- new_mutex!(Engine::new()),
                     queue <- new_spinlock!(EventQueue {
                         events: [Event::default(); EVENT_QUEUE_LEN],
                         head: 0,
@@ -1200,5 +1370,404 @@ mod tests {
         assert!(drv.is_err());
         assert_eq!(init_log.borrow().as_slice(), &[2, 1]);
         assert_eq!(drop_log.borrow().as_slice(), &[2]);
+    }
+
+    struct DummyModel<'a> {
+        dropped: &'a RefCell<u32>,
+    }
+
+    impl Drop for DummyModel<'_> {
+        fn drop(&mut self) {
+            *self.dropped.borrow_mut() += 1;
+        }
+    }
+
+    #[test]
+    fn test_failed_reset_keeps_reset_pending_and_withholds_privacy() {
+        let dropped = RefCell::new(0u32);
+        let mut eng = EngineState::new();
+        eng.model = Some(DummyModel { dropped: &dropped });
+        eng.listening = true;
+        eng.input_on = true;
+        assert!(!eng.stop_unconfirmed());
+        assert!(eng.needs_revoke_stop());
+
+        let mut power_off_calls = 0u32;
+        let mut reset_calls = 0u32;
+        let mut release_calls = 0u32;
+        let mut leaked = 0u32;
+
+        // First stop powers off input, but SUBTYPE_RESET times out: model is leaked and
+        // reset_pending stays true so privacy is not released.
+        eng.stop_with(
+            || {},
+            || {
+                power_off_calls += 1;
+                Ok(())
+            },
+            || {
+                reset_calls += 1;
+                Err(ETIMEDOUT)
+            },
+            || release_calls += 1,
+            |m| {
+                leaked += 1;
+                core::mem::forget(m);
+            },
+        );
+        assert!(!eng.listening);
+        assert!(!eng.input_on);
+        assert!(eng.model.is_none());
+        assert!(eng.reset_pending);
+        assert!(eng.stop_unconfirmed());
+        assert!(eng.needs_revoke_stop());
+        assert_eq!((power_off_calls, reset_calls, release_calls, leaked), (1, 1, 0, 1));
+        assert_eq!(*dropped.borrow(), 0);
+
+        // Second stop (e.g. release(), invalid write(), or unbind) must NOT hit the idle
+        // fast-path and release privacy; it must retry reset without spurious power-off.
+        eng.stop_with(
+            || {},
+            || {
+                power_off_calls += 1;
+                Ok(())
+            },
+            || {
+                reset_calls += 1;
+                Err(EIO)
+            },
+            || release_calls += 1,
+            |m| {
+                leaked += 1;
+                core::mem::forget(m);
+            },
+        );
+        assert!(eng.reset_pending);
+        assert!(eng.stop_unconfirmed());
+        assert_eq!((power_off_calls, reset_calls, release_calls, leaked), (1, 2, 0, 1));
+
+        // Third stop confirms reset and finally releases privacy.
+        eng.stop_with(
+            || {},
+            || {
+                power_off_calls += 1;
+                Ok(())
+            },
+            || {
+                reset_calls += 1;
+                Ok(())
+            },
+            || release_calls += 1,
+            |m| {
+                leaked += 1;
+                core::mem::forget(m);
+            },
+        );
+        assert!(!eng.reset_pending);
+        assert!(!eng.stop_unconfirmed());
+        assert!(!eng.needs_revoke_stop());
+        assert_eq!((power_off_calls, reset_calls, release_calls, leaked), (1, 3, 1, 1));
+    }
+
+    #[test]
+    fn test_configure_timeout_sets_reset_pending_and_forces_reset() {
+        let dropped = RefCell::new(0u32);
+        let mut eng = EngineState::new();
+        let mut leaked = 0u32;
+        let mut power_off_calls = 0u32;
+        let mut reset_calls = 0u32;
+        let mut release_calls = 0u32;
+
+        // First listen: configure() times out (may_have_reached == true).
+        eng.on_configure_error(DummyModel { dropped: &dropped }, ETIMEDOUT, |m| {
+            leaked += 1;
+            core::mem::forget(m);
+        });
+        assert!(eng.reset_pending);
+        assert!(eng.stop_unconfirmed());
+        assert_eq!((leaked, *dropped.borrow()), (1, 0));
+
+        // Immediate stop() must issue SUBTYPE_RESET and withhold privacy if reset fails.
+        eng.stop_with(
+            || {},
+            || {
+                power_off_calls += 1;
+                Ok(())
+            },
+            || {
+                reset_calls += 1;
+                Err(ETIMEDOUT)
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(eng.reset_pending);
+        assert_eq!((power_off_calls, reset_calls, release_calls), (0, 1, 0));
+
+        // Confirmed retry clears reset_pending and releases privacy.
+        eng.stop_with(
+            || {},
+            || {
+                power_off_calls += 1;
+                Ok(())
+            },
+            || {
+                reset_calls += 1;
+                Ok(())
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(!eng.reset_pending);
+        assert_eq!((power_off_calls, reset_calls, release_calls), (0, 2, 1));
+
+        // Pre-ring error (EAGAIN): buffer drops normally, no reset needed, privacy releases.
+        eng.on_configure_error(DummyModel { dropped: &dropped }, EAGAIN, |m| {
+            leaked += 1;
+            core::mem::forget(m);
+        });
+        assert!(!eng.reset_pending);
+        assert_eq!((leaked, *dropped.borrow()), (1, 1));
+        eng.stop_with(
+            || {},
+            || {
+                power_off_calls += 1;
+                Ok(())
+            },
+            || {
+                reset_calls += 1;
+                Ok(())
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert_eq!((power_off_calls, reset_calls, release_calls), (0, 2, 2));
+    }
+
+    #[test]
+    fn test_rearm_configure_error_and_input_power_off_retry() {
+        let dropped = RefCell::new(0u32);
+        let mut eng = EngineState::new();
+        eng.model = Some(DummyModel { dropped: &dropped });
+        eng.listening = true;
+        eng.input_on = true;
+
+        let mut leaked = 0u32;
+        eng.on_rearm_configure_error(ETIMEDOUT, |m| {
+            leaked += 1;
+            core::mem::forget(m);
+        });
+        assert!(eng.reset_pending);
+        assert!(eng.model.is_none());
+        assert_eq!((leaked, *dropped.borrow()), (1, 0));
+
+        // Reset succeeds, but input power-off fails: privacy stays held and revoke/re-listen
+        // still see stop_unconfirmed.
+        let mut power_off_calls = 0u32;
+        let mut reset_calls = 0u32;
+        let mut release_calls = 0u32;
+        eng.stop_with(
+            || {},
+            || {
+                power_off_calls += 1;
+                Err(EIO)
+            },
+            || {
+                reset_calls += 1;
+                Ok(())
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(!eng.listening);
+        assert!(!eng.reset_pending);
+        assert!(eng.input_on);
+        assert!(eng.stop_unconfirmed());
+        assert!(eng.needs_revoke_stop());
+        assert_eq!((power_off_calls, reset_calls, release_calls), (1, 1, 0));
+
+        // Retry powers off input cleanly without redundant reset and releases privacy.
+        eng.stop_with(
+            || {},
+            || {
+                power_off_calls += 1;
+                Ok(())
+            },
+            || {
+                reset_calls += 1;
+                Ok(())
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(!eng.input_on);
+        assert!(!eng.stop_unconfirmed());
+        assert!(!eng.needs_revoke_stop());
+        assert_eq!((power_off_calls, reset_calls, release_calls), (2, 1, 1));
+    }
+
+    #[test]
+    fn test_unconfigured_engine_configure_error_recovers_in_state_ready() {
+        assert!(is_stopped_state(STATE_READY));
+        assert!(is_stopped_state(STATE_CONFIGURED));
+        assert!(!is_stopped_state(STATE_RUNNING));
+        assert!(!is_stopped_state(0));
+
+        let dropped = RefCell::new(0u32);
+        let mut eng = EngineState::new();
+        let mut leaked = 0u32;
+
+        // First configure() fails with EIO (e.g. AOP ring full before anything
+        // reached the firmware): engine has no model and stays in STATE_READY.
+        eng.on_configure_error(DummyModel { dropped: &dropped }, EIO, |m| {
+            leaked += 1;
+            core::mem::forget(m);
+        });
+        assert!(eng.reset_pending);
+        assert!(eng.stop_unconfirmed());
+        assert_eq!((leaked, *dropped.borrow()), (1, 0));
+
+        // Case 1: SUBTYPE_RESET succeeds and the engine remains in STATE_READY.
+        let mut release_calls = 0u32;
+        let mut refused_calls = 0u32;
+        eng.stop_with(
+            || {},
+            || Ok(()),
+            || {
+                confirm_reset_with(
+                    || Ok(0),
+                    || {
+                        if is_stopped_state(STATE_READY) {
+                            Ok(())
+                        } else {
+                            Err(ETIMEDOUT)
+                        }
+                    },
+                    || unreachable!(),
+                    |_| refused_calls += 1,
+                )
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(!eng.reset_pending);
+        assert!(!eng.stop_unconfirmed());
+        assert_eq!((release_calls, refused_calls), (1, 0));
+
+        // Case 2: firmware refuses SUBTYPE_RESET because no model was loaded,
+        // and follow-up state read reports STATE_READY.
+        eng.on_configure_error(DummyModel { dropped: &dropped }, EIO, |m| {
+            leaked += 1;
+            core::mem::forget(m);
+        });
+        assert!(eng.reset_pending);
+        eng.stop_with(
+            || {},
+            || Ok(()),
+            || {
+                confirm_reset_with(
+                    || Ok(0xe000_02c2),
+                    || unreachable!(),
+                    || Ok(STATE_READY),
+                    |_| refused_calls += 1,
+                )
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(!eng.reset_pending);
+        assert!(!eng.stop_unconfirmed());
+        assert_eq!((release_calls, refused_calls), (2, 0));
+
+        // Case 3: firmware refuses SUBTYPE_RESET when engine is already in
+        // STATE_CONFIGURED (stopped with a model): state read confirms stopped.
+        eng.on_configure_error(DummyModel { dropped: &dropped }, EIO, |m| {
+            leaked += 1;
+            core::mem::forget(m);
+        });
+        assert!(eng.reset_pending);
+        eng.stop_with(
+            || {},
+            || Ok(()),
+            || {
+                confirm_reset_with(
+                    || Ok(0xe000_02c2),
+                    || unreachable!(),
+                    || Ok(STATE_CONFIGURED),
+                    |_| refused_calls += 1,
+                )
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(!eng.reset_pending);
+        assert!(!eng.stop_unconfirmed());
+        assert_eq!((release_calls, refused_calls), (3, 0));
+
+        // Case 4: firmware refuses SUBTYPE_RESET while engine is still running;
+        // stop stays unconfirmed and privacy is withheld.
+        eng.on_configure_error(DummyModel { dropped: &dropped }, ETIMEDOUT, |m| {
+            leaked += 1;
+            core::mem::forget(m);
+        });
+        eng.stop_with(
+            || {},
+            || Ok(()),
+            || {
+                confirm_reset_with(
+                    || Ok(0xe000_02c2),
+                    || unreachable!(),
+                    || Ok(STATE_RUNNING),
+                    |_| refused_calls += 1,
+                )
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(eng.reset_pending);
+        assert!(eng.stop_unconfirmed());
+        assert_eq!((release_calls, refused_calls), (3, 1));
+
+        // Case 5: firmware refuses SUBTYPE_RESET and follow-up state read fails;
+        // stop stays unconfirmed and privacy is withheld.
+        eng.stop_with(
+            || {},
+            || Ok(()),
+            || {
+                confirm_reset_with(
+                    || Ok(0xe000_02c2),
+                    || unreachable!(),
+                    || Err(EIO),
+                    |_| refused_calls += 1,
+                )
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(eng.reset_pending);
+        assert!(eng.stop_unconfirmed());
+        assert_eq!((release_calls, refused_calls), (3, 2));
+
+        // Case 6: transport error on SUBTYPE_RESET never trusts a state read.
+        let mut state_reads = 0u32;
+        eng.stop_with(
+            || {},
+            || Ok(()),
+            || {
+                confirm_reset_with(
+                    || Err(ETIMEDOUT),
+                    || unreachable!(),
+                    || {
+                        state_reads += 1;
+                        Ok(STATE_READY)
+                    },
+                    |_| refused_calls += 1,
+                )
+            },
+            || release_calls += 1,
+            |m| core::mem::forget(m),
+        );
+        assert!(eng.reset_pending);
+        assert_eq!((release_calls, refused_calls, state_reads), (3, 2, 0));
     }
 }
