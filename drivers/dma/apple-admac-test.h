@@ -215,10 +215,10 @@ static struct kunit_suite admac_pos_suite = {
 kunit_test_suite(admac_pos_suite);
 
 /*
- * The paused-capture realignment (admac_cyclic_realign()) is the AOP audio
- * driver's alone: it passes the frame size in the peripheral config, for its
- * speaker sense capture. The MCA's PCM zeroes its slave config, so every MCA
- * channel, and every playback channel, resumes where it paused.
+ * Paused or parked capture realignment (admac_cyclic_realign() and
+ * admac_resume_lost_tx_locked()) uses a u32 frame size passed in the
+ * peripheral config (for example by AOP audio and MCA capture). Clients that
+ * omit peripheral_config, and all playback channels, resume where they stopped.
  */
 static void admac_realign_needs_a_frame_size(struct kunit *test)
 {
@@ -226,7 +226,7 @@ static void admac_realign_needs_a_frame_size(struct kunit *test)
 	u32 frame = 16;
 	u64 wrong = 16;
 
-	/* As mca_hw_params() configures a channel */
+	/* A client that leaves peripheral_config unset gets no realignment */
 	config.direction = DMA_DEV_TO_MEM;
 	config.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
 	config.src_port_window_size = 4;
@@ -1290,9 +1290,11 @@ static void admac_park_in_flight_sync_aba_and_lost_mmio(struct kunit *test)
 {
 	struct admac_test_clear_start_work clear_work;
 	struct dma_async_tx_descriptor *desc1, *desc2;
+	struct dma_tx_state txstate = {};
 	struct admac_data *ad;
 	struct admac_chan *adchan;
 	struct device *dev;
+	dma_cookie_t cookie2;
 
 	dev = kunit_device_register(test, "admac-park-races-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
@@ -1345,9 +1347,24 @@ static void admac_park_in_flight_sync_aba_and_lost_mmio(struct kunit *test)
 	desc2 = admac_prep_dma_cyclic(&adchan->chan, 0x300000, ADMAC_TEST_BUFFER,
 				      ADMAC_TEST_PERIOD, DMA_DEV_TO_MEM, 0);
 	KUNIT_ASSERT_NOT_NULL(test, desc2);
-	admac_tx_submit(desc2);
+	cookie2 = admac_tx_submit(desc2);
 	admac_issue_pending(&adchan->chan);
 	KUNIT_ASSERT_NOT_NULL(test, adchan->current_tx);
+	KUNIT_EXPECT_TRUE(test, adchan->lost);
+	KUNIT_EXPECT_EQ(test, adchan->current_tx->reported_pos, (size_t)0);
+
+	/*
+	 * Querying tx_status on replacement desc2 before park_end() must not
+	 * read tx1's stale hardware rings or corrupt desc2->reported_pos, and a
+	 * late completion IRQ from tx1 must not fault desc2.
+	 */
+	KUNIT_EXPECT_EQ(test, admac_tx_status(&adchan->chan, cookie2, &txstate),
+			DMA_IN_PROGRESS);
+	KUNIT_EXPECT_EQ(test, txstate.residue, (u32)ADMAC_TEST_BUFFER);
+	KUNIT_EXPECT_EQ(test, adchan->current_tx->reported_pos, (size_t)0);
+
+	admac_handle_status_desc_done(ad, 1);
+	KUNIT_EXPECT_FALSE(test, adchan->current_tx->error);
 	KUNIT_EXPECT_EQ(test, adchan->current_tx->reported_pos, (size_t)0);
 
 	apple_admac_chan_park_end(&adchan->chan);
@@ -1378,7 +1395,160 @@ static void admac_park_in_flight_sync_aba_and_lost_mmio(struct kunit *test)
 			(size_t)(ADMAC_TEST_PERIOD + 256));
 	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
 
+	/*
+	 * Idle-channel park_begin() (lost == false, current_tx == NULL) with
+	 * zeroed rings followed by issue_pending() + tx_status() before
+	 * park_end() must not read zeroed rings (no WARN_ON in ring slots).
+	 */
+	KUNIT_ASSERT_EQ(test, apple_admac_chan_unpark_begin(&adchan->chan), 1);
+	apple_admac_chan_unpark_end(&adchan->chan);
+	admac_terminate_all(&adchan->chan);
+	admac_synchronize(&adchan->chan);
+	KUNIT_ASSERT_FALSE(test, adchan->lost);
+	memset((__force void *)ad->base, 0, REG_CHAN_BASE(ad, 2) + 0x1000);
+	KUNIT_ASSERT_TRUE(test, apple_admac_chan_park_begin(&adchan->chan));
+	KUNIT_EXPECT_NULL(test, adchan->parking_tx);
+	desc2 = admac_prep_dma_cyclic(&adchan->chan, 0x380000, ADMAC_TEST_BUFFER,
+				      ADMAC_TEST_PERIOD, DMA_DEV_TO_MEM, 0);
+	KUNIT_ASSERT_NOT_NULL(test, desc2);
+	cookie2 = admac_tx_submit(desc2);
+	admac_issue_pending(&adchan->chan);
+	KUNIT_EXPECT_EQ(test, admac_tx_status(&adchan->chan, cookie2, &txstate),
+			DMA_IN_PROGRESS);
+	KUNIT_EXPECT_EQ(test, txstate.residue, (u32)ADMAC_TEST_BUFFER);
+	KUNIT_EXPECT_EQ(test, adchan->current_tx->reported_pos, (size_t)0);
+	apple_admac_chan_park_end(&adchan->chan);
+	KUNIT_EXPECT_EQ(test, adchan->park_state, ADMAC_PARK_PARKED);
+
 	admac_free_chan_resources(&adchan->chan);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
+}
+
+/*
+ * A transfer paused while parked (e.g. SNDRV_PCM_TRIGGER_SUSPEND across system
+ * sleep) or paused before parking must remain stopped with @lost set across
+ * apple_admac_chan_unpark_end() until admac_resume() explicitly restarts it.
+ * Conversely, admac_resume() called while still parked clears @paused so the
+ * subsequent unpark starts hardware cleanly.
+ */
+static void admac_park_paused_tx_stays_stopped_until_resume(struct kunit *test)
+{
+	u32 frame_bytes = 8;
+	struct dma_slave_config cfg = {
+		.direction = DMA_DEV_TO_MEM,
+		.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
+		.src_port_window_size = 2,
+		.peripheral_config = &frame_bytes,
+		.peripheral_size = sizeof(frame_bytes),
+	};
+	struct dma_async_tx_descriptor *desc;
+	struct dma_tx_state txstate = {};
+	struct admac_data *ad;
+	struct admac_chan *adchan;
+	struct device *dev;
+	dma_cookie_t cookie;
+
+	dev = kunit_device_register(test, "admac-park-paused-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ad = admac_test_sleep_alloc(test, dev);
+	ad->dma.device_issue_pending = admac_issue_pending;
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, admac_test_disable_rpm, dev), 0);
+
+	writel_relaxed(2 * SRAM_BLOCK, ad->base + REG_RX_SRAM_SIZE);
+	adchan = &ad->channels[1];
+	tasklet_setup(&adchan->tasklet, admac_test_tasklet_cb);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, admac_test_kill_tasklets_action, ad),
+			0);
+
+	KUNIT_ASSERT_EQ(test, admac_alloc_chan_resources(&adchan->chan), 0);
+	KUNIT_ASSERT_EQ(test, admac_device_config(&adchan->chan, &cfg), 0);
+
+	desc = admac_prep_dma_cyclic(&adchan->chan, 0x400000, ADMAC_TEST_BUFFER,
+				     ADMAC_TEST_PERIOD, DMA_DEV_TO_MEM, 0);
+	KUNIT_ASSERT_NOT_NULL(test, desc);
+	cookie = admac_tx_submit(desc);
+	admac_issue_pending(&adchan->chan);
+	KUNIT_ASSERT_NOT_NULL(test, adchan->current_tx);
+	KUNIT_EXPECT_FALSE(test, adchan->paused);
+
+	/* 1. Park while running, then pause while parked (S2R SUSPEND trigger). */
+	writel_relaxed(admac_test_ring(0, 1), ad->base + REG_REPORT_RING(ad, 1));
+	writel_relaxed(ADMAC_TEST_PERIOD - 1028, ad->base + REG_RESIDUE(ad, 1));
+	writel_relaxed(0, ad->base + REG_RX_START);
+
+	KUNIT_ASSERT_TRUE(test, apple_admac_chan_park_begin(&adchan->chan));
+	apple_admac_chan_park_end(&adchan->chan);
+	KUNIT_ASSERT_EQ(test, adchan->park_state, ADMAC_PARK_PARKED);
+	KUNIT_ASSERT_EQ(test, adchan->current_tx->reported_pos,
+			(size_t)(ADMAC_TEST_PERIOD + 1028));
+
+	memset((__force void *)ad->base, 0, REG_CHAN_BASE(ad, 2) + 0x1000);
+	KUNIT_EXPECT_EQ(test, admac_pause(&adchan->chan), 0);
+	KUNIT_EXPECT_TRUE(test, adchan->paused);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_RX_STOP), 0U);
+
+	/* Unparking a paused transfer must leave hardware stopped and lost=true. */
+	KUNIT_ASSERT_EQ(test, apple_admac_chan_unpark_begin(&adchan->chan), 1);
+	apple_admac_chan_unpark_end(&adchan->chan);
+	KUNIT_EXPECT_EQ(test, adchan->park_state, ADMAC_PARK_ACTIVE);
+	KUNIT_EXPECT_TRUE(test, adchan->paused);
+	KUNIT_EXPECT_TRUE(test, adchan->lost);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_RX_START), 0U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, 1, 0)), 0U);
+	KUNIT_EXPECT_EQ(test, admac_tx_status(&adchan->chan, cookie, &txstate),
+			DMA_IN_PROGRESS);
+	KUNIT_EXPECT_EQ(test, txstate.residue,
+			(u32)(ADMAC_TEST_BUFFER - (ADMAC_TEST_PERIOD + 1028)));
+
+	/* admac_resume() restores hardware and starts aligned to frame_bytes. */
+	KUNIT_EXPECT_EQ(test, admac_resume(&adchan->chan), 0);
+	KUNIT_EXPECT_FALSE(test, adchan->paused);
+	KUNIT_EXPECT_FALSE(test, adchan->lost);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_RX_START), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, 1, 0)),
+			(u32)(STATUS_DESC_DONE | STATUS_ERR));
+	KUNIT_EXPECT_EQ(test, adchan->current_tx->reported_pos,
+			(size_t)(ADMAC_TEST_PERIOD + 1032));
+
+	/* 2. Pause while active, then park: park_begin() must not re-stop HW. */
+	writel_relaxed(admac_test_ring(0, 0), ad->base + REG_REPORT_RING(ad, 1));
+	writel_relaxed(ADMAC_TEST_PERIOD - 1036, ad->base + REG_RESIDUE(ad, 1));
+	KUNIT_EXPECT_EQ(test, admac_pause(&adchan->chan), 0);
+	KUNIT_EXPECT_TRUE(test, adchan->paused);
+	KUNIT_EXPECT_EQ(test, adchan->current_tx->reported_pos,
+			(size_t)(ADMAC_TEST_PERIOD + 1036));
+
+	writel_relaxed(0, ad->base + REG_RX_STOP);
+	writel_relaxed(0, ad->base + REG_RX_START);
+	writel_relaxed(0, ad->base + REG_CHAN_INTMASK(ad, 1, 0));
+	KUNIT_ASSERT_TRUE(test, apple_admac_chan_park_begin(&adchan->chan));
+	KUNIT_EXPECT_NULL(test, adchan->parking_tx);
+	KUNIT_EXPECT_FALSE(test, adchan->parking_hw_stopped);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_RX_STOP), 0U);
+	KUNIT_EXPECT_EQ(test, admac_tx_status(&adchan->chan, cookie, &txstate),
+			DMA_IN_PROGRESS);
+	KUNIT_EXPECT_EQ(test, txstate.residue,
+			(u32)(ADMAC_TEST_BUFFER - (ADMAC_TEST_PERIOD + 1036)));
+	apple_admac_chan_park_end(&adchan->chan);
+	KUNIT_EXPECT_EQ(test, adchan->park_state, ADMAC_PARK_PARKED);
+	KUNIT_EXPECT_TRUE(test, adchan->paused);
+	KUNIT_EXPECT_TRUE(test, adchan->lost);
+
+	/* 3. Resume while parked clears @paused; subsequent unpark starts HW. */
+	KUNIT_EXPECT_EQ(test, admac_resume(&adchan->chan), 0);
+	KUNIT_EXPECT_FALSE(test, adchan->paused);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_RX_START), 0U);
+	KUNIT_ASSERT_EQ(test, apple_admac_chan_unpark_begin(&adchan->chan), 1);
+	apple_admac_chan_unpark_end(&adchan->chan);
+	KUNIT_EXPECT_EQ(test, adchan->park_state, ADMAC_PARK_ACTIVE);
+	KUNIT_EXPECT_FALSE(test, adchan->lost);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_RX_START), BIT(0));
+	KUNIT_EXPECT_EQ(test, adchan->current_tx->reported_pos,
+			(size_t)(ADMAC_TEST_PERIOD + 1040));
+
+	admac_free_chan_resources(&adchan->chan);
+	KUNIT_EXPECT_FALSE(test, adchan->paused);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
 }
 
@@ -1397,6 +1567,7 @@ static struct kunit_case admac_sleep_cases[] = {
 	KUNIT_CASE(admac_park_unpark_preserves_hw_ptr_and_rpm),
 	KUNIT_CASE(admac_parked_issue_and_free_without_mmio),
 	KUNIT_CASE(admac_park_in_flight_sync_aba_and_lost_mmio),
+	KUNIT_CASE(admac_park_paused_tx_stays_stopped_until_resume),
 	{}
 };
 
