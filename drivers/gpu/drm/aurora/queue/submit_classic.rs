@@ -417,6 +417,7 @@ impl Queue {
         let target_stamp = mark.classic_target();
         let is_first_r = !pipe.registered;
         let prev_submitted = pipe.submitted;
+        let prev_rgen = pipe.last_rgen;
         let draw_uuid = self.fw.classic_next_draw_uuid();
         pipe.submitted = pipe.submitted.wrapping_add(1);
         pipe.next_slot = (rslot + 1) % active_slots;
@@ -485,7 +486,17 @@ impl Queue {
             );
         }
         self.vm.mark_binding_published();
-        let (ta_comp_t, frag_comp_t) = ring::render_compute_targets(cmd);
+        let targets = ring::render_compute_targets(cmd);
+        let (ta_comp_t, frag_comp_t) = if db.has_classic_render_pending()
+            && render_in_flight
+            && !mode_changed
+            && prev_rgen == prepared_rgen
+            && !initbm_live
+        {
+            db.classic_render_compute_targets(pipe.pair_id, prev_submitted, targets)
+        } else {
+            targets
+        };
         let ta_comp_bar = ta_comp_t.and_then(|seq| {
             resolve_classic_comp_bar(
                 &g.comp_log, seq, comp_in_flight, comp_pipe_info, comp_retired,
@@ -638,6 +649,8 @@ impl Queue {
             fs_entries,
             pair_id: pipe.pair_id,
             seq: pipe.submitted,
+            ta_compute: targets.0.unwrap_or(0),
+            fs_compute: targets.1.unwrap_or(0),
         };
         let ioctl_coalesce = !coalesce_tx
             && next_cmd.is_none()
