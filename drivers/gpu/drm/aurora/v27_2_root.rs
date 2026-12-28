@@ -492,6 +492,12 @@ impl V27_2SocParams {
         self.gpu_core_id == GPU_CORE_G13S
     }
 
+    /// G14G runs the even and odd compute queues independently. See
+    /// `tier3_paired_comp_queue` for how the queue pairing was measured.
+    pub(crate) const fn paired_compute_queues(&self) -> bool {
+        self.gpu_core_id == GPU_CORE_G14G
+    }
+
     /// How long the firmware waits for compute to make way for other work before it kills it, as
     /// `populate_v27_2_globals()` sets it. This does not limit a command that nothing waits for.
     pub(crate) const fn compute_kill_ms(&self) -> u32 {
