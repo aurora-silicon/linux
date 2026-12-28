@@ -271,7 +271,8 @@ static struct mca_cluster *mca_dai_to_cluster(struct snd_soc_dai *dai)
 
 static bool mca_is_gated_consumer(const struct mca_cluster *cl, int stream)
 {
-	return !cl->clk_provider && stream == SNDRV_PCM_STREAM_CAPTURE;
+	return cl->fmt_set && !cl->clk_provider &&
+	       stream == SNDRV_PCM_STREAM_CAPTURE;
 }
 
 /*
@@ -725,7 +726,6 @@ static void mca_consumer_park_locked(struct mca_cluster *cl)
 	struct mca_data *mca = cl->host;
 	struct dma_chan *chan = NULL;
 	unsigned long flags;
-	void *stopped_tx = NULL;
 	bool parked_dma = false;
 
 	lockdep_assert_held(&mca->port_mutex);
@@ -742,11 +742,11 @@ static void mca_consumer_park_locked(struct mca_cluster *cl)
 			   SERDES_STATUS_EN, 0);
 	cl->consumer_hw_ready = false;
 	if (chan)
-		parked_dma = apple_admac_chan_park_begin(chan, &stopped_tx);
+		parked_dma = apple_admac_chan_park_begin(chan);
 	spin_unlock_irqrestore(&cl->lock, flags);
 
 	if (parked_dma)
-		apple_admac_chan_park_end(chan, stopped_tx);
+		apple_admac_chan_park_end(chan);
 
 	if (mca_fe_release_syncgen_locked(cl, SNDRV_PCM_STREAM_CAPTURE))
 		pm_runtime_suspend(cl->pd_dev);
@@ -767,7 +767,7 @@ static int mca_sync_consumer_locked(struct mca_cluster *cl)
 
 	lockdep_assert_held(&mca->port_mutex);
 
-	if (cl->clk_provider)
+	if (!mca_is_gated_consumer(cl, SNDRV_PCM_STREAM_CAPTURE))
 		return 0;
 	if (!cl->consumer_substream && !cl->consumer_hw_cfg.valid && !cl->consumer_prepared)
 		return 0;
@@ -894,6 +894,8 @@ static void mca_fe_shutdown(struct snd_pcm_substream *substream,
 		spin_unlock_irqrestore(&cl->lock, flags);
 		cl->consumer_prepared = false;
 		cl->consumer_hw_cfg.valid = false;
+		if (!cl->consumer_substream)
+			cl->consumer_parked = false;
 	}
 	mca_fe_release_syncgen_locked(cl, substream->stream);
 }
@@ -1106,11 +1108,21 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	if (!fpol_inv)
 		goto err;
 
-	cl->clk_provider = clk_provider;
-	cl->serdes_bclk_pol = serdes_conf;
-	cl->tx_bitstart = bitstart;
-	cl->rx_bitstart = bitstart;
-	cl->fmt_set = true;
+	scoped_guard(mutex, &mca->port_mutex) {
+		if (cl->fmt_set && cl->clk_provider != clk_provider &&
+		    (cl->consumer_substream || cl->consumer_parked ||
+		     cl->consumer_prepared || cl->consumer_hw_cfg.valid)) {
+			dev_err(mca->dev,
+				"cluster %d: cannot change clock role while consumer capture is active\n",
+				cl->no);
+			return -EBUSY;
+		}
+		cl->clk_provider = clk_provider;
+		cl->serdes_bclk_pol = serdes_conf;
+		cl->tx_bitstart = bitstart;
+		cl->rx_bitstart = bitstart;
+		cl->fmt_set = true;
+	}
 
 	return 0;
 
@@ -1459,6 +1471,7 @@ static int mca_be_prepare(struct snd_pcm_substream *substream,
 	 * or at time of DAPM widget power-up. We need to enable clocks
 	 * here at the latest (frontend prepare would be too late).
 	 */
+	bool prev_clocks_in_use = cl->clocks_in_use[substream->stream];
 	bool clocks_enabled = false;
 
 	if (!mca_fe_clocks_in_use_locked(fe_clk_cl)) {
@@ -1472,7 +1485,7 @@ static int mca_be_prepare(struct snd_pcm_substream *substream,
 
 	ret = mca_sync_consumers_locked(mca);
 	if (ret < 0) {
-		cl->clocks_in_use[substream->stream] = false;
+		cl->clocks_in_use[substream->stream] = prev_clocks_in_use;
 		if (clocks_enabled && !mca_fe_clocks_in_use_locked(fe_clk_cl))
 			mca_fe_disable_clocks(fe_clk_cl);
 		return ret;

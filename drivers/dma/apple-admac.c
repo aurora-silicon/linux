@@ -183,6 +183,12 @@
 struct admac_data;
 struct admac_tx;
 
+enum admac_park_state {
+	ADMAC_PARK_ACTIVE = 0,
+	ADMAC_PARK_PARKING,
+	ADMAC_PARK_PARKED,
+};
+
 struct admac_chan {
 	unsigned int no;
 	struct admac_data *host;
@@ -215,8 +221,12 @@ struct admac_chan {
 	bool cfg_valid;
 	/* A system sleep or idle park took the channel's registers; set it up before a transfer. */
 	bool lost;
-	/* Channel parked idle: runtime PM reference released, MMIO deferred until unpark. */
-	bool parked;
+	/* Idle parking state: PARKING drains in-flight DMA; PARKED drops runtime PM. */
+	enum admac_park_state park_state;
+	/* Transfer stopped by park_begin() and awaiting residue snapshot in park_end(). */
+	struct admac_tx *parking_tx;
+	/* Channel hardware was running when park_begin() stopped it. */
+	bool parking_hw_stopped;
 
 	/* Display ADMAC: the last descriptor's sequence number, the first report seen */
 	u8 seq;
@@ -997,7 +1007,7 @@ static void admac_issue_pending(struct dma_chan *chan)
 
 		adchan->current_tx = tx;
 		adchan->nperiod_acks = 0;
-		if (!adchan->parked)
+		if (adchan->park_state == ADMAC_PARK_ACTIVE)
 			admac_start_current_tx(adchan, 0);
 	}
 	spin_unlock_irqrestore(&adchan->lock, flags);
@@ -1009,7 +1019,7 @@ static int admac_pause(struct dma_chan *chan)
 	unsigned long flags;
 
 	spin_lock_irqsave(&adchan->lock, flags);
-	if (!adchan->parked) {
+	if (adchan->park_state == ADMAC_PARK_ACTIVE) {
 		admac_stop_chan(adchan);
 		if (adchan->current_tx && !adchan->current_tx->error && !adchan->lost)
 			admac_cyclic_read_residue(adchan->host, adchan->no, adchan->current_tx);
@@ -1122,8 +1132,8 @@ static int admac_resume(struct dma_chan *chan)
 	spin_lock_irqsave(&adchan->lock, flags);
 	if (adchan->current_tx && adchan->current_tx->error) {
 		ret = -EIO;
-	} else if (adchan->parked) {
-		/* Stays parked until apple_admac_chan_unpark_end(). */
+	} else if (adchan->park_state != ADMAC_PARK_ACTIVE) {
+		/* Stays parked/parking until apple_admac_chan_unpark_end(). */
 	} else if (adchan->lost && adchan->current_tx) {
 		admac_resume_lost_tx_locked(adchan);
 	} else if (admac_resume_realigns(adchan)) {
@@ -1158,7 +1168,7 @@ static int admac_terminate_all(struct dma_chan *chan)
 	unsigned long flags;
 
 	spin_lock_irqsave(&adchan->lock, flags);
-	if (!adchan->parked) {
+	if (adchan->park_state == ADMAC_PARK_ACTIVE) {
 		admac_stop_chan(adchan);
 		admac_reset_rings(adchan);
 		/* macOS stops a display ADMAC channel again once it is reset. */
@@ -1166,6 +1176,7 @@ static int admac_terminate_all(struct dma_chan *chan)
 			admac_stop_chan(adchan);
 	}
 
+	adchan->parking_tx = NULL;
 	if (adchan->current_tx) {
 		list_add_tail(&adchan->current_tx->node, &adchan->to_free);
 		adchan->current_tx = NULL;
@@ -1201,7 +1212,7 @@ static void admac_synchronize(struct dma_chan *chan)
 	rpm = pm_runtime_get_if_active(ad->dev);
 	if (rpm > 0 || rpm == -EINVAL) {
 		spin_lock_irqsave(&adchan->lock, flags);
-		parked = adchan->parked;
+		parked = adchan->park_state == ADMAC_PARK_PARKED;
 		spin_unlock_irqrestore(&adchan->lock, flags);
 		if (!parked)
 			admac_wait_stopped(adchan);
@@ -1280,13 +1291,15 @@ static void admac_free_chan_resources(struct dma_chan *chan)
 					 adchan->carveout);
 
 	spin_lock_irqsave(&adchan->lock, flags);
-	was_parked = adchan->parked;
+	was_parked = adchan->park_state == ADMAC_PARK_PARKED;
 	memset(&adchan->cfg, 0, sizeof(adchan->cfg));
 	adchan->cfg_valid = false;
 	adchan->carveout = 0;
 	adchan->realign_bytes = 0;
 	adchan->lost = false;
-	adchan->parked = false;
+	adchan->park_state = ADMAC_PARK_ACTIVE;
+	adchan->parking_tx = NULL;
+	adchan->parking_hw_stopped = false;
 	adchan->reported = false;
 	adchan->nperiod_acks = 0;
 	adchan->seq = 0;
@@ -1368,7 +1381,7 @@ static void admac_handle_status_err(struct admac_data *ad, int channo)
 	bool handled = false;
 
 	spin_lock_irqsave(&adchan->lock, flags);
-	if (!adchan->parked && adchan->current_tx) {
+	if (adchan->park_state == ADMAC_PARK_ACTIVE && adchan->current_tx) {
 		adchan->current_tx->error = true;
 		adchan->nperiod_acks = 0;
 		admac_stop_chan(adchan);
@@ -1424,7 +1437,8 @@ static void admac_handle_status_desc_done(struct admac_data *ad, int channo)
 		tx->reclaimed_pos += nreports * tx->period_len;
 		tx->reclaimed_pos %= 2 * tx->buf_len;
 
-		if (!adchan->parked && !admac_cyclic_write_desc(ad, channo, tx))
+		if (adchan->park_state == ADMAC_PARK_ACTIVE &&
+		    !admac_cyclic_write_desc(ad, channo, tx))
 			goto error;
 		if (nreports)
 			tasklet_schedule(&adchan->tasklet);
@@ -1570,9 +1584,10 @@ static void admac_chan_tasklet(struct tasklet_struct *t)
 }
 
 /*
- * The frame size a paused capture is restarted aligned to on resume (see
- * admac_cyclic_realign()): an optional u32 in bytes in the peripheral config.
- * A client that passes none, as the MCA's PCM does, gets 0: no realignment.
+ * The frame size a paused or parked capture is restarted aligned to on resume
+ * (see admac_cyclic_realign() and admac_resume_lost_tx_locked()): an optional
+ * u32 in bytes in the peripheral config. The MCA PCM passes the capture frame
+ * size; a client that passes none gets 0 (no realignment).
  */
 static u32 admac_config_realign_bytes(const struct dma_slave_config *config)
 {
@@ -1755,7 +1770,7 @@ static int admac_device_config(struct dma_chan *chan,
 		return ret;
 
 	spin_lock_irqsave(&adchan->lock, flags);
-	if (!adchan->parked) {
+	if (adchan->park_state == ADMAC_PARK_ACTIVE) {
 		ret = admac_program_config(adchan, config);
 		if (ret) {
 			spin_unlock_irqrestore(&adchan->lock, flags);
@@ -1880,27 +1895,26 @@ void apple_admac_chan_lost(struct dma_chan *chan)
 EXPORT_SYMBOL_GPL(apple_admac_chan_lost);
 
 /**
- * apple_admac_chan_park_begin() - atomically enter idle-parked state
+ * apple_admac_chan_park_begin() - atomically begin idle parking
  * @chan: a channel of this driver, held by the caller
- * @stopped_tx: receives the active transfer pointer to finalize in park_end()
  *
- * Marks @chan parked and lost, stops any running hardware transfer, and masks
- * its channel interrupt so subsequent DMA callbacks touch no MMIO. May be
- * called under a caller spinlock; when this returns true, the caller must
- * complete the park in process context with apple_admac_chan_park_end().
+ * Transitions @chan from active to PARKING, stops any running hardware transfer
+ * (when registers have not already been reset by system sleep), and masks its
+ * channel interrupt so subsequent DMA callbacks do not start new hardware
+ * transfers. May be called under a caller spinlock; when this returns true, the
+ * caller must complete the park in process context with
+ * apple_admac_chan_park_end().
  *
- * Return: true if this call transitioned @chan into parked state, false if
- * @chan was already parked or does not belong to apple-admac.
+ * Return: true if this call transitioned @chan into PARKING state, false if
+ * @chan was already parking/parked or does not belong to apple-admac.
  */
-bool apple_admac_chan_park_begin(struct dma_chan *chan, void **stopped_tx)
+bool apple_admac_chan_park_begin(struct dma_chan *chan)
 {
 	struct admac_chan *adchan;
 	struct admac_data *ad;
 	unsigned long flags;
 	bool parked_now = false;
 
-	if (stopped_tx)
-		*stopped_tx = NULL;
 	if (!chan || chan->device->device_issue_pending != admac_issue_pending)
 		return false;
 
@@ -1908,13 +1922,16 @@ bool apple_admac_chan_park_begin(struct dma_chan *chan, void **stopped_tx)
 	ad = adchan->host;
 
 	spin_lock_irqsave(&adchan->lock, flags);
-	if (!adchan->parked) {
-		adchan->parked = true;
-		adchan->lost = true;
+	if (adchan->park_state == ADMAC_PARK_ACTIVE) {
+		bool was_lost = adchan->lost;
+
+		adchan->park_state = ADMAC_PARK_PARKING;
+		adchan->parking_tx = NULL;
+		adchan->parking_hw_stopped = false;
 		parked_now = true;
-		if (adchan->current_tx) {
-			if (stopped_tx)
-				*stopped_tx = adchan->current_tx;
+		if (!was_lost && adchan->current_tx) {
+			adchan->parking_tx = adchan->current_tx;
+			adchan->parking_hw_stopped = true;
 			admac_stop_chan(adchan);
 			writel_relaxed(0, ad->base +
 				       REG_CHAN_INTMASK(ad, adchan->no, ad->irq_index));
@@ -1929,18 +1946,20 @@ EXPORT_SYMBOL_GPL(apple_admac_chan_park_begin);
 /**
  * apple_admac_chan_park_end() - finish parking and release runtime PM
  * @chan: a channel of this driver, held by the caller
- * @stopped_tx: opaque token returned by apple_admac_chan_park_begin()
  *
- * Waits for any stopped transfer burst and in-flight interrupt to finish,
- * snapshots the final reported position, drains the completion tasklet, and
- * drops the channel's runtime PM reference so ADMAC and its IOMMU/genpd chain
- * can suspend while the channel stays allocated to a waiting client.
+ * Waits for any stopped transfer burst, in-flight interrupt, and completion
+ * tasklet to drain, snapshots the final reported position if the same transfer
+ * is still current, marks the channel lost and PARKED, and drops the channel's
+ * runtime PM reference so ADMAC and its IOMMU/genpd chain can suspend while the
+ * channel stays allocated to a waiting client.
  */
-void apple_admac_chan_park_end(struct dma_chan *chan, void *stopped_tx)
+void apple_admac_chan_park_end(struct dma_chan *chan)
 {
 	struct admac_chan *adchan;
 	struct admac_data *ad;
 	unsigned long flags;
+	bool hw_stopped;
+	bool put_pm = false;
 
 	if (!chan || chan->device->device_issue_pending != admac_issue_pending)
 		return;
@@ -1948,20 +1967,37 @@ void apple_admac_chan_park_end(struct dma_chan *chan, void *stopped_tx)
 	adchan = to_admac_chan(chan);
 	ad = adchan->host;
 
-	if (stopped_tx) {
+	spin_lock_irqsave(&adchan->lock, flags);
+	if (adchan->park_state != ADMAC_PARK_PARKING) {
+		spin_unlock_irqrestore(&adchan->lock, flags);
+		return;
+	}
+	hw_stopped = adchan->parking_hw_stopped;
+	spin_unlock_irqrestore(&adchan->lock, flags);
+
+	if (hw_stopped) {
 		admac_wait_stopped(adchan);
 		if (ad->irq > 0)
 			synchronize_irq(ad->irq);
-
-		spin_lock_irqsave(&adchan->lock, flags);
-		if (adchan->current_tx == stopped_tx && !adchan->current_tx->error)
-			admac_cyclic_read_residue(ad, adchan->no, adchan->current_tx);
-		spin_unlock_irqrestore(&adchan->lock, flags);
-
 		tasklet_kill(&adchan->tasklet);
 	}
 
-	admac_pm_put(ad);
+	spin_lock_irqsave(&adchan->lock, flags);
+	if (adchan->park_state == ADMAC_PARK_PARKING) {
+		if (hw_stopped && adchan->parking_tx &&
+		    adchan->current_tx == adchan->parking_tx &&
+		    !adchan->current_tx->error && !adchan->lost)
+			admac_cyclic_read_residue(ad, adchan->no, adchan->current_tx);
+		adchan->parking_tx = NULL;
+		adchan->parking_hw_stopped = false;
+		adchan->lost = true;
+		adchan->park_state = ADMAC_PARK_PARKED;
+		put_pm = true;
+	}
+	spin_unlock_irqrestore(&adchan->lock, flags);
+
+	if (put_pm)
+		admac_pm_put(ad);
 }
 EXPORT_SYMBOL_GPL(apple_admac_chan_park_end);
 
@@ -1971,8 +2007,7 @@ EXPORT_SYMBOL_GPL(apple_admac_chan_park_end);
  *
  * Acquires the channel's runtime PM reference without yet starting hardware so
  * the caller can finish resetting its peripheral serializer before calling
- * apple_admac_chan_unpark_end(). On failure before unpark_end(), pair a >0
- * return with apple_admac_chan_unpark_abort().
+ * apple_admac_chan_unpark_end().
  *
  * Return: 1 if runtime PM was acquired for a parked channel, 0 if @chan was
  * not parked (or not an apple-admac channel), or a negative error code.
@@ -1992,7 +2027,7 @@ int apple_admac_chan_unpark_begin(struct dma_chan *chan)
 	ad = adchan->host;
 
 	spin_lock_irqsave(&adchan->lock, flags);
-	parked = adchan->parked;
+	parked = adchan->park_state == ADMAC_PARK_PARKED;
 	spin_unlock_irqrestore(&adchan->lock, flags);
 	if (!parked)
 		return 0;
@@ -2025,12 +2060,12 @@ void apple_admac_chan_unpark_end(struct dma_chan *chan)
 	adchan = to_admac_chan(chan);
 
 	spin_lock_irqsave(&adchan->lock, flags);
-	if (!adchan->parked) {
+	if (adchan->park_state != ADMAC_PARK_PARKED) {
 		spin_unlock_irqrestore(&adchan->lock, flags);
 		return;
 	}
 
-	adchan->parked = false;
+	adchan->park_state = ADMAC_PARK_ACTIVE;
 	if (adchan->current_tx) {
 		if (!adchan->current_tx->error)
 			admac_resume_lost_tx_locked(adchan);
@@ -2048,22 +2083,6 @@ void apple_admac_chan_unpark_end(struct dma_chan *chan)
 	spin_unlock_irqrestore(&adchan->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_admac_chan_unpark_end);
-
-/**
- * apple_admac_chan_unpark_abort() - drop runtime PM from an aborted unpark
- * @chan: a channel of this driver, after apple_admac_chan_unpark_begin() > 0
- */
-void apple_admac_chan_unpark_abort(struct dma_chan *chan)
-{
-	struct admac_chan *adchan;
-
-	if (!chan || chan->device->device_issue_pending != admac_issue_pending)
-		return;
-
-	adchan = to_admac_chan(chan);
-	admac_pm_put(adchan->host);
-}
-EXPORT_SYMBOL_GPL(apple_admac_chan_unpark_abort);
 
 /* Allocated channels must stay powered, including paused cyclic transfers. */
 static const struct dev_pm_ops admac_pm_ops = {

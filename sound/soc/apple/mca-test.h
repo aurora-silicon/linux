@@ -1994,6 +1994,7 @@ static void mca_consumer_park_on_fe_release_clocks_test(struct kunit *test)
 
 	be0->clk_provider = true;
 	sense->clk_provider = false;
+	sense->fmt_set = true;
 	play_fe_sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
 	play_be_sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
 	sense_fe_sub->stream = SNDRV_PCM_STREAM_CAPTURE;
@@ -2063,6 +2064,7 @@ static void mca_consumer_be_prepare_rollback_on_activate_fail_test(struct kunit 
 
 	be0->clk_provider = true;
 	sense->clk_provider = false;
+	sense->fmt_set = true;
 	play_be_sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
 	sense_fe_sub->stream = SNDRV_PCM_STREAM_CAPTURE;
 
@@ -2098,7 +2100,18 @@ static void mca_consumer_be_prepare_rollback_on_activate_fail_test(struct kunit 
 	KUNIT_EXPECT_NULL(test, sense->pd_link);
 	KUNIT_EXPECT_EQ(test, sense->syncgen_in_use, 0);
 
+	/*
+	 * Repeated prepare() (e.g. XRUN recovery without shutdown) enters with
+	 * clocks_in_use already true: rollback must preserve clocks_in_use so
+	 * shutdown still disables fe_clk_cl clocks instead of leaking them.
+	 */
+	be0->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK] = true;
+	KUNIT_EXPECT_EQ(test, mca_be_prepare(play_be_sub, &env->be_dai[0]), -EINVAL);
+	KUNIT_EXPECT_TRUE(test, be0->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK]);
+	KUNIT_EXPECT_TRUE(test, sense->consumer_parked);
+
 	mca_be_shutdown(play_be_sub, &env->be_dai[0]);
+	KUNIT_EXPECT_FALSE(test, be0->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK]);
 }
 #endif
 
@@ -2142,6 +2155,7 @@ static void mca_base_pd_decoupled_from_asoc_rpm_test(struct kunit *test)
 
 	be0->clk_provider = true;
 	sense->clk_provider = false;
+	sense->fmt_set = true;
 	play_be_sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
 	sense_fe_sub->stream = SNDRV_PCM_STREAM_CAPTURE;
 	mca_test_link_dpcm(env, 0, 0, 0, SNDRV_PCM_STREAM_PLAYBACK);
@@ -2194,6 +2208,69 @@ static void mca_base_pd_decoupled_from_asoc_rpm_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, mca->pd_dev);
 }
 
+/*
+ * Before mca_fe_set_fmt() commits a clock role, a capture stream must not be
+ * treated as a gated consumer. Once a consumer capture is configured/parked,
+ * mca_fe_set_fmt() must reject flipping clk_provider with -EBUSY.
+ */
+static void mca_consumer_fmt_set_and_role_change_guard_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_cluster *sense = &mca->clusters[1];
+	struct snd_pcm_substream *sense_fe_sub = &env->fe_sub[1];
+
+	sense->clk_provider = false;
+	sense->fmt_set = false;
+	sense_fe_sub->stream = SNDRV_PCM_STREAM_CAPTURE;
+	mca_test_link_dpcm(env, 1, 1, 0, SNDRV_PCM_STREAM_CAPTURE);
+
+	KUNIT_EXPECT_FALSE(test, mca_is_gated_consumer(sense, SNDRV_PCM_STREAM_CAPTURE));
+
+	/* Commit consumer clock role via set_fmt(). */
+	KUNIT_ASSERT_EQ(test,
+			mca_fe_set_fmt(&env->fe_dai[1],
+				       SND_SOC_DAIFMT_BC_FC |
+				       SND_SOC_DAIFMT_I2S |
+				       SND_SOC_DAIFMT_NB_IF),
+			0);
+	KUNIT_EXPECT_TRUE(test, mca_is_gated_consumer(sense, SNDRV_PCM_STREAM_CAPTURE));
+
+	/* Prepare/park consumer capture, then verify role flip is rejected with -EBUSY. */
+	KUNIT_ASSERT_EQ(test,
+			mca_test_fe_hw_params_sub(test, sense_fe_sub, &env->fe_dai[1],
+						  48000, SNDRV_PCM_FORMAT_S16_LE),
+			0);
+	KUNIT_ASSERT_EQ(test, mca_fe_prepare(sense_fe_sub, &env->fe_dai[1]), 0);
+	KUNIT_EXPECT_TRUE(test, sense->consumer_parked);
+
+	KUNIT_EXPECT_EQ(test,
+			mca_fe_set_fmt(&env->fe_dai[1],
+				       SND_SOC_DAIFMT_BP_FP |
+				       SND_SOC_DAIFMT_I2S |
+				       SND_SOC_DAIFMT_NB_IF),
+			-EBUSY);
+	KUNIT_EXPECT_FALSE(test, sense->clk_provider);
+	KUNIT_EXPECT_TRUE(test, sense->consumer_parked);
+
+	/* Same-role set_fmt() remains allowed; after hw_free() role flip succeeds. */
+	KUNIT_EXPECT_EQ(test,
+			mca_fe_set_fmt(&env->fe_dai[1],
+				       SND_SOC_DAIFMT_BC_FC |
+				       SND_SOC_DAIFMT_I2S |
+				       SND_SOC_DAIFMT_NB_IF),
+			0);
+	KUNIT_ASSERT_EQ(test, mca_fe_hw_free(sense_fe_sub, &env->fe_dai[1]), 0);
+	mca_fe_shutdown(sense_fe_sub, &env->fe_dai[1]);
+	KUNIT_EXPECT_EQ(test,
+			mca_fe_set_fmt(&env->fe_dai[1],
+				       SND_SOC_DAIFMT_BP_FP |
+				       SND_SOC_DAIFMT_I2S |
+				       SND_SOC_DAIFMT_NB_IF),
+			0);
+	KUNIT_EXPECT_TRUE(test, sense->clk_provider);
+}
+
 static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_rx_delay_of_ports),
 	KUNIT_CASE(mca_capture_lap_by_time),
@@ -2224,6 +2301,7 @@ static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_consumer_idle_park_and_be_clock_activation_test),
 	KUNIT_CASE(mca_consumer_park_on_fe_release_clocks_test),
 	KUNIT_CASE(mca_base_pd_decoupled_from_asoc_rpm_test),
+	KUNIT_CASE(mca_consumer_fmt_set_and_role_change_guard_test),
 #ifdef CONFIG_COMMON_CLK
 	KUNIT_CASE(mca_consumer_be_prepare_rollback_on_activate_fail_test),
 	KUNIT_CASE(mca_fe_hw_params_new_rate_test),
