@@ -200,8 +200,9 @@ static unsigned int aux_eeodb_extensions(const u8 *edid)
 /*
  * The EDID over DDC, the base block and its extensions; the sink answers
  * AUX only some time after the path is up, and a sink just plugged in a
- * little later still. A request can time out or fail later on, too: start
- * over then, whichever block it was for.
+ * little later still. A request can time out, fail or be deferred for longer
+ * than aux_xfer() asks again (-EBUSY) later on, too: start over then,
+ * whichever block it was for.
  */
 int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 			u8 *buf, size_t size)
@@ -213,7 +214,7 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 	if (size < EDID_LENGTH)
 		return -EINVAL;
 
-	for (int i = 0; i < 30 && (ret == -EIO || ret == -ETIMEDOUT); i++) {
+	for (int i = 0; i < 30 && (ret == -EIO || ret == -ETIMEDOUT || ret == -EBUSY); i++) {
 		msleep(i ? 100 : 20);
 		/*
 		 * A sink left in D3 (after an unplug) NACKs DDC: wake it
@@ -393,6 +394,7 @@ static void aux_edid_short_test(struct kunit *test)
 /* Whichever request of a read fails, the EDID is complete all the same. */
 static void aux_edid_survives_an_error_test(struct kunit *test)
 {
+	static const int errors[] = { -EIO, -ETIMEDOUT, -EBUSY };
 	struct aux_test_sink *sink = aux_test_sink_init(test, 1, 2);
 	unsigned int requests;
 
@@ -403,7 +405,7 @@ static void aux_edid_survives_an_error_test(struct kunit *test)
 	for (unsigned int i = 1; i <= requests; i++) {
 		sink->requests = 0;
 		sink->fail_at = i;
-		sink->error = i % 2 ? -EIO : -ETIMEDOUT;
+		sink->error = errors[i % ARRAY_SIZE(errors)];
 		aux_test_read(test, sink, 3 * EDID_LENGTH);
 	}
 }

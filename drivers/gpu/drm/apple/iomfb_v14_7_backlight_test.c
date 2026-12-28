@@ -142,6 +142,7 @@ static void v14_bl_boards(struct kunit *test)
 	static const char *const t6030_j514[] = { "apple,t6030-dcp", "apple,panel-j514" };
 	static const char *const j613[] = { "apple,t8122-dcp", "apple,panel-j613" };
 	static const char *const j615[] = { "apple,t8122-dcp", "apple,panel-j615" };
+	static const char *const j433[] = { "apple,t8122-dcp", "apple,panel-j433" };
 	static const char *const t8122_no_panel[] = { "apple,t8122-dcp", NULL };
 	static const char *const j504[] = { "apple,t8122-dcp", "apple,panel-j504" };
 	static const char *const j516c[] = { "apple,t6031-dcp", "apple,panel-j516" };
@@ -160,6 +161,9 @@ static void v14_bl_boards(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	board = v14_bl_board(j615, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j615);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
+	board = v14_bl_board(j433, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j433);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	board = v14_bl_board(j504, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j504);

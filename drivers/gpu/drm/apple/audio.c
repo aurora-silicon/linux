@@ -251,6 +251,9 @@ static inline bool dcpaud_native_link(struct dcp_audio *dcpaud)
 #endif
 }
 
+/* A display ADMAC channel's FIFO limit (DISPLAY_FIFOCTL in apple-admac.c) */
+#define DCPAUD_ADMAC_FIFO_BYTES	4096
+
 static const struct snd_pcm_hardware dcp_pcm_hw = {
 	.info	 = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 		   SNDRV_PCM_INFO_INTERLEAVED,
@@ -579,6 +582,26 @@ static void dcpaud_free_void_buffer(struct snd_pcm_substream *substream)
 	kfree(dmab);
 }
 
+static bool dcpaud_chan_is_sio(struct dma_chan *chan)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcpaud_chan_is_sio, chan);
+	return apple_sio_owns_chan(chan);
+}
+
+/*
+ * A display ADMAC fills its FIFO as soon as it starts, and the position counts
+ * what it fetched: a client that queued less underruns at once. BATCH tells
+ * clients that the position runs ahead: they queue a period more, which has to
+ * cover the FIFO.
+ */
+static void dcpaud_refine_read_ahead(struct dma_chan *chan, struct snd_pcm_hardware *hw)
+{
+	if (dcpaud_chan_is_sio(chan))
+		return;
+	hw->info |= SNDRV_PCM_INFO_BATCH;
+	hw->period_bytes_min = 2 * DCPAUD_ADMAC_FIFO_BYTES;
+}
+
 static int dcp_pcm_open(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
@@ -705,6 +728,7 @@ refine:
 								&hw, dcpaud->chan);
 		if (ret)
 			goto err_release_dma;
+		dcpaud_refine_read_ahead(dcpaud->chan, &hw);
 	}
 	/*
 	 * A system sleep ends the stream's link and DMA (dcpaud_sleep_quiesce()):
@@ -1133,7 +1157,8 @@ static const struct snd_pcm_ops dcp_playback_ops = {
  * built-in HDMI): the link lifecycle of the native audio driver:
  *
  *   prepare:   the DMA channel configured, then the link prepared, once;
- *   START:     the cyclic DMA issued, then the link started;
+ *   START:     the cyclic DMA issued, then the link started (the other way
+ *              round for a DMA controller other than SIO);
  *   STOP:      the DMA terminated, or for a held link (below) left playing
  *              the cleared buffer;
  *   sync_stop: the DMA drained, then the link stopped and completed, or the
@@ -1571,12 +1596,39 @@ static int dcp_pcm_native_prepare(struct snd_pcm_substream *substream)
 	return dcpaud_link_prepare(cpriv, substream);
 }
 
+/* START and the started notification, for a prepared link not started yet */
+static int dcpaud_link_start(struct dcp_audio *dcpaud)
+{
+	int ret;
+
+	lockdep_assert_held(&dcpaud->link_lock);
+	if (!dcpaud->link_prepared)
+		return -EBADFD;
+	if (dcpaud->link_started)
+		return 0;
+	ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_START,
+				&dcpaud->link_cookie);
+	if (ret)
+		return ret;
+	/* As macOS: START, then the started notification with the same link data. */
+	ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_DID_START,
+				&dcpaud->link_cookie);
+	if (ret) {
+		dev_err(dcpaud->dev, "audio link did-start failed: %d\n", ret);
+		dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_STOP,
+				  &dcpaud->link_cookie);
+		return ret;
+	}
+	dcpaud->link_started = true;
+	return 0;
+}
+
 static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	s64 up_ms;
-	bool held;
+	bool held, link_first;
 	int ret;
 
 	if (!dcpaud_connection_up(cpriv))
@@ -1621,29 +1673,29 @@ static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 		dev_dbg(dcpaud->dev, "stream follows the held link's silence\n");
 	}
 
-	/* The first period descriptor is issued before the link starts. */
+	/*
+	 * SIO: the first period descriptor is issued before the link starts,
+	 * which must not run dry. Any other controller (a display ADMAC) is
+	 * paced only while the link runs. Issued before that, it reads through
+	 * the buffer at memory speed and the stream underruns, so there the
+	 * link starts first.
+	 */
+	link_first = !dcpaud_chan_is_sio(dcpaud->chan);
+	if (link_first) {
+		ret = dcpaud_link_start(dcpaud);
+		if (ret)
+			return ret;
+	}
+
 	ret = snd_dmaengine_pcm_trigger(substream, cmd);
 	if (ret)
 		return ret;
 	WRITE_ONCE(dcpaud->stream_dma, true);
 
-	if (!dcpaud->link_prepared)
-		return -EBADFD;
-	if (!dcpaud->link_started) {
-		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_START,
-					&dcpaud->link_cookie);
+	if (!link_first) {
+		ret = dcpaud_link_start(dcpaud);
 		if (ret)
 			return ret;
-		/* As macOS: START, then the started notification with the same link data. */
-		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_DID_START,
-					&dcpaud->link_cookie);
-		if (ret) {
-			dev_err(dcpaud->dev, "audio link did-start failed: %d\n", ret);
-			dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_STOP,
-					  &dcpaud->link_cookie);
-			return ret;
-		}
-		dcpaud->link_started = true;
 	}
 	/* Firmware 27, as macOS: the link's state as the stream starts. */
 	ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_QUERY, &dcpaud->link_cookie);
@@ -1655,11 +1707,21 @@ static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	int ret;
+
+	/* STOP or SUSPEND without a sink; sync_stop waits for the work */
+	if (cpriv->void_running) {
+		cpriv->void_running = false;
+		return 0;
+	}
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		if (cpriv->open_unplugged)
+			return dcpaud_void_start(substream);
+
 		/*
 		 * Balanced by STOP, which the PCM core also sends after a
 		 * failed start; sync_stop then drains the DMA and completes
@@ -1701,7 +1763,13 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	int ret = 0;
+
+	cancel_delayed_work_sync(&cpriv->void_work);
+	/* Such a stream has no DMA or link: one held now is a later sink's. */
+	if (cpriv->open_unplugged)
+		return 0;
 
 	WRITE_ONCE(dcpaud->stream_dma, false);
 	if (READ_ONCE(dcpaud->dma_cleared)) {
