@@ -127,6 +127,13 @@ struct apple_dcp {
 static unsigned hpd_events, disconnects, fabric_unplugs, irq_off;
 static int dcp_typec_fabric_lock;
 static int gpiod_get_value_cansleep(struct gpio_desc *g) { return g->level; }
+#define KUNIT_STATIC_STUB_REDIRECT(...)
+static unsigned int replays;
+static void irq_wake_thread(int irq, struct apple_dcp *dcp)
+{
+	assert(irq == 7 && dcp->hdmi_hpd_irq == irq);
+	replays++;
+}
 static void disable_irq(int irq)
 {
 	assert(!dcp_typec_fabric_lock);
@@ -195,6 +202,22 @@ int main(void)
 	      !dcp_typec_fabric_lock);
 	dcp_hdmi_unplugged_in_sleep(&dcp);
 	CHECK(con.connected && !disconnects && !fabric_unplugs && !dcp_typec_fabric_lock);
+
+	dcp_hdmi_replay_plug(&dcp);
+	CHECK(!replays);
+
+	SETUP("plugged-in-sleep", 0, false);
+	con.connected = dcp.dptxport[0].connected = false;
+	dcp_hdmi_replay_plug(&dcp);
+	hpd.level = -1;
+	dcp_hdmi_replay_plug(&dcp);
+	hpd.level = 1;
+	dcp.active_typec_route = &route;
+	dcp_hdmi_replay_plug(&dcp);
+	CHECK(!replays);
+	dcp.active_typec_route = NULL;
+	dcp_hdmi_replay_plug(&dcp);
+	CHECK(replays == 1);
 
 	/* Unplugged during the sleep: released on resume, fabric told. */
 	SETUP("unplugged-in-sleep", 1, false);
@@ -317,10 +340,20 @@ def main():
         print('FAIL line 0 (resume: the release does not follow whether the 13.5 firmware runs)')
         sys.exit(1)
 
+    v27 = function((ROOT / 'drivers/gpu/drm/apple/dcp-v27-sleep.c').read_text(),
+                   'dcp_v27_sleep_resume')
+    replay = 'dcp_hdmi_replay_plug(dcp);'
+    if (resume.index('dcp_fabric_run_resume(') > resume.index(replay) or
+            'if (fw_runs)\n\t\t\t' + replay not in resume or
+            v27.index('dcp_v27_hdmi_irq_enable(') > v27.index(replay) or
+            replay not in block(v27, v27.index('if (!ret && idle_dark && dcp->hdmi_hpd_irq)'))):
+        sys.exit('HDMI insertion must be checked after IRQ enable on a live pipeline')
+
     suspend = function(parts['dcp'], 'dcp_platform_suspend')
     hdmi = block(suspend, suspend.index('\tif (dcp->hdmi_hpd_irq) {\n\t\tdisable_irq'))
     code = (HARNESS + parts['release'] + '\n' + parts['suspend'] + '\n' +
-            parts['resume'] + CHECKS.replace('SUSPEND', hdmi))
+            parts['resume'] + '\n' + function(fabric, 'dcp_hdmi_port_attached') +
+            '\n' + function(fabric, 'dcp_hdmi_replay_plug') + CHECKS.replace('SUSPEND', hdmi))
 
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'check.c'

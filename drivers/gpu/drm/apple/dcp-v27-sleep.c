@@ -2109,11 +2109,12 @@ int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 				dcp->sleep_v27->ext_dark_owed = true;
 			return ret;
 		}
+		dcp_v27_hdmi_irq_enable(dcp, dcp->sleep_v27);
 		if (!ret && idle_dark && dcp->hdmi_hpd_irq) {
 			dcp_fabric_hdmi_resume(dcp);
 			dcp_fabric_hdmi_converter_idle(dcp);
+			dcp_hdmi_replay_plug(dcp);
 		}
-		dcp_v27_hdmi_irq_enable(dcp, dcp->sleep_v27);
 		return ret;
 	}
 	/* Also when the restart failed: the port can go to another pipeline. */

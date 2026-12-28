@@ -186,6 +186,7 @@ void dcp_fabric_pmp_start(struct apple_dcp *dcp);
 int dcp_pmp_entry_request(const struct device_node *entry, bool on);
 #endif
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
+void dcp_hdmi_replay_plug(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
 void dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
 void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp);
