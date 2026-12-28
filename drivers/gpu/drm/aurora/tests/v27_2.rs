@@ -2216,13 +2216,112 @@ mod suite {
     }
 
     #[test]
+    fn test_tier3_recovery_waits_for_peer_stamps() {
+        use kernel::dma_fence::RawDmaFence;
+        use shim::fence_is_signaled as signaled;
+        use v27_2_rt::{
+            tier3_pending_stamps, Tier3DrainSample, Tier3DrainWatch, Tier3RecoveryDrainOutcome,
+            COMP_EVENT_SLOTS, FS_EVENT_SLOT, TIER3_DM_QUEUES,
+        };
+
+        let compute = [stamp_slot!(COMP_EVENT_SLOTS[0]), stamp_slot!(COMP_EVENT_SLOTS[1])];
+        let render = stamp_slot!(FS_EVENT_SLOT);
+        let mut gate = ok!(v27_2_rt::Tier3CursorGate::new_boxed(0, 0));
+        let (bad, a) = ok!(compute[0].push(true));
+        let (peer, b) = ok!(compute[1].push(true));
+        eqs!(tier3_pending_stamps(true, &compute, &render) => Some(2));
+        let (frame, c) = ok!(render.push(false));
+        gate.push_compute(0, a, 1);
+        gate.push_compute(1, b, 1);
+        gate.push_render(c, 1, 1);
+
+        // Only the first compute command stopped. All three stamps have the same value.
+        let kill_ms = v27_2_root::V27_2_SOC_PARAMS[0].compute_kill_ms();
+        let mut watch = Tier3DrainWatch::new(kill_ms, [0; TIER3_DM_QUEUES]);
+        watch.blame(0, 0, 0);
+        watch.begin_drain(0);
+        eqs!(a => b, a => c, gate.mark_compute_flight_failed(0, a) => Some(a));
+        checks!(compute[0].mark_entry_failed(a, ETIMEDOUT));
+
+        // All cursors caught up, but only the failed command can retire without its stamp.
+        let sample = || Tier3DrainSample {
+            cursors: [1; TIER3_DM_QUEUES],
+            pending_stamps: tier3_pending_stamps(true, &compute, &render),
+            reopened: false,
+            live: true,
+        };
+        let (done, _) = gate.completed_compute_q(0, 1, 0);
+        eqs!(compute[0].retire_hardirq(done, 1) => 1);
+        let (done, _) = gate.completed_compute_q(1, 1, 0);
+        eqs!(compute[1].retire_hardirq(done, 1) => 0);
+        let (done, _) = gate.completed_render_q(1, |_| (1, c, 0), |_, _| {});
+        eqs!(render.retire_hardirq(done, 1) => 0);
+        // As in recovery cleanup, a drained verdict aborts any remaining fences.
+        if watch.step(1, &sample()) == Some(Tier3RecoveryDrainOutcome::Drained) {
+            compute[1].abort_all(EIO);
+            render.abort_all(EIO);
+        }
+        eqs!((c4_fence_err(&peer), c4_fence_err(&frame)) => (0, 0));
+        checks!(signaled(bad.raw()), !signaled(peer.raw()), !signaled(frame.raw()));
+        eqs!(c4_fence_err(&bad) => ETIMEDOUT.to_errno());
+
+        // The render still needs its user stamp even after the other compute queue retires.
+        let (done, _) = gate.completed_compute_q(1, 1, b);
+        eqs!(compute[1].retire_hardirq(done, 2) => 1, watch.step(2, &sample()) => None);
+        checks!(signaled(peer.raw()), !signaled(frame.raw()));
+        let (done, _) = gate.completed_render_q(1, |_| (1, c, c), |_, _| {});
+        eqs!(
+            render.retire_hardirq(done, 3) => 1,
+            watch.step(3, &sample()) => Some(Tier3RecoveryDrainOutcome::Drained),
+            c4_fence_err(&peer) => 0,
+            c4_fence_err(&frame) => 0
+        );
+        checks!(signaled(frame.raw()));
+        eqs!(tier3_pending_stamps(false, &compute, &render) => None);
+    }
+
+    #[test]
+    fn test_tier3_recovery_missing_stamp() {
+        use v27_2_rt::{
+            tier3_pending_stamps, Tier3DrainSample as Sample, Tier3DrainWatch as Watch,
+            Tier3RecoveryDrainOutcome as Drain, COMP_EVENT_SLOTS, FS_EVENT_SLOT, TIER3_DM_QUEUES,
+        };
+
+        let compute = [stamp_slot!(COMP_EVENT_SLOTS[0])];
+        let render = stamp_slot!(FS_EVENT_SLOT);
+        let (peer, stamp) = ok!(compute[0].push(true));
+        let (lost, _) = ok!(render.push(false));
+        let cursors = [1; TIER3_DM_QUEUES];
+        let sample = || Sample {
+            cursors,
+            pending_stamps: tier3_pending_stamps(true, &compute, &render),
+            reopened: false,
+            live: true,
+        };
+        let mut w = Watch::new(1000, cursors);
+        w.begin_drain(0);
+        // Even at the queue idle deadline, an empty queue only waits for late stamps.
+        eqs!(w.step(59_900, &sample()) => None, w.step(60_399, &sample()) => None);
+        eqs!(compute[0].retire_hardirq(stamp, 1) => 1);
+        eqs!(
+            w.step(60_400, &sample()) => None,
+            w.step(60_899, &sample()) => None,
+            w.step(60_900, &sample()) => Some(Drain::Drained)
+        );
+        render.abort_all(EIO);
+        eqs!(c4_fence_err(&peer) => 0, c4_fence_err(&lost) => EIO.to_errno());
+    }
+
+    #[test]
     fn test_tier3_recovery_drain_watch() {
         use v27_2_rt::{
             tier3_dm_queue_for_slot, Tier3DrainSample as Sample, Tier3DrainWatch as Watch,
             Tier3RecoveryDrainOutcome as Drain, COMP_EVENT_SLOTS, FS_EVENT_SLOTS, FS_QUEUES,
             TA_EVENT_SLOT, TIER3_DM_FS, TIER3_DM_QUEUES, TIER3_DM_TA,
         };
-        let at = |cursors| Sample { cursors, drained: false, reopened: false, live: true };
+        let at = |cursors| Sample {
+            cursors, pending_stamps: None, reopened: false, live: true,
+        };
         let start = [7u32; TIER3_DM_QUEUES];
         let moved = |dm: usize, by: u32| {
             let mut cursors = start;
@@ -2241,7 +2340,8 @@ mod suite {
             for t in (0..59_000).step_by(1000) {
                 eqs!(w.step(t, &idle) => None);
             }
-            eqs!(w.step(59_000, &Sample { drained: true, ..idle }) => Some(Drain::Drained));
+            let empty = Sample { pending_stamps: Some(0), ..idle };
+            eqs!(w.step(59_000, &empty) => Some(Drain::Drained));
 
             // It is not aborted for running long after the stopped command left either.
             let mut w = Watch::new(kill, start);
@@ -2300,7 +2400,7 @@ mod suite {
 
         // A new round wins over everything, a drained queue over a stopped device.
         let mut w = Watch::new(3000, start);
-        let drained = Sample { drained: true, ..idle };
+        let drained = Sample { pending_stamps: Some(0), ..idle };
         eqs!(
             w.step(0, &Sample { reopened: true, ..drained }) => Some(Drain::Reopened),
             w.step(0, &Sample { live: false, ..drained }) => Some(Drain::Drained),

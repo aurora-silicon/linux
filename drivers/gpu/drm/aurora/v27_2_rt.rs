@@ -430,11 +430,24 @@ pub(crate) fn tier3_dm_queue_for_slot(event_slot: u32) -> Option<usize> {
         .or_else(|| tier3_fs_queue_for_slot(event_slot).map(|qi| TIER3_DM_FS + qi))
 }
 
+/// A DM queue can be empty before its last stamp arrives. In particular, fragment stores
+/// are not visible until the user stamp advances. Only the normal retirement path knows
+/// which stopped commands can retire on cursor advance alone. Count remaining stamps
+/// once the queues are empty. Submissions are gated, so only retirement changes the count.
+pub(crate) fn tier3_pending_stamps(
+    queues_empty: bool,
+    compute: &[Arc<StampSlot>],
+    render: &StampSlot,
+) -> Option<usize> {
+    queues_empty.then(|| render.in_flight() + compute.iter().map(|s| s.in_flight()).sum::<usize>())
+}
+
 /// What one look at the DM queues found during the drain wait.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Tier3DrainSample {
     pub(crate) cursors: [u32; TIER3_DM_QUEUES],
-    pub(crate) drained: bool,
+    /// None while any queue is still active.
+    pub(crate) pending_stamps: Option<usize>,
     pub(crate) reopened: bool,
     pub(crate) live: bool,
 }
@@ -455,6 +468,8 @@ pub(crate) struct Tier3DrainWatch {
     blamed_ms: i64,
     cursors: [u32; TIER3_DM_QUEUES],
     moved_at_ms: i64,
+    /// Stamps still missing after the last cursor caught up, and since when.
+    stamp_wait: Option<(usize, i64)>,
     /// The cursor of a queue with a stopped command, and since when it could have moved.
     blamed: [Option<(u32, i64)>; TIER3_DM_QUEUES],
     rounds: u32,
@@ -467,6 +482,7 @@ impl Tier3DrainWatch {
             blamed_ms: i64::from(kill_ms) + TIER3_RECOVERY_DRAIN_MS,
             cursors,
             moved_at_ms: 0,
+            stamp_wait: None,
             blamed: [None; TIER3_DM_QUEUES],
             rounds: 0,
             round_cursors: cursors,
@@ -490,6 +506,7 @@ impl Tier3DrainWatch {
 
     /// The firmware runs the queues again: stopped commands can leave from now on.
     pub(crate) fn begin_drain(&mut self, now_ms: i64) {
+        self.stamp_wait = None;
         for (_, since_ms) in self.blamed.iter_mut().flatten() {
             *since_ms = now_ms;
         }
@@ -517,14 +534,24 @@ impl Tier3DrainWatch {
         }
         if s.reopened {
             Some(Tier3RecoveryDrainOutcome::Reopened)
-        } else if s.drained {
+        } else if s.pending_stamps == Some(0) {
             Some(Tier3RecoveryDrainOutcome::Drained)
         } else if !s.live {
             Some(Tier3RecoveryDrainOutcome::Stopped)
-        } else if stuck || now_ms - self.moved_at_ms >= TIER3_RECOVERY_IDLE_MS {
-            Some(Tier3RecoveryDrainOutcome::TimedOutUnhealthy)
+        } else if let Some(pending) = s.pending_stamps {
+            // A killed command may never write its stamp. Once all queues are empty,
+            // give late stores a grace period after each retirement, then let cleanup
+            // fail just the missing fences. An empty queue cannot be stuck.
+            let wait = self.stamp_wait.get_or_insert((pending, now_ms));
+            if wait.0 != pending {
+                *wait = (pending, now_ms);
+            }
+            (now_ms - wait.1 >= TIER3_RECOVERY_DRAIN_MS)
+                .then_some(Tier3RecoveryDrainOutcome::Drained)
         } else {
-            None
+            self.stamp_wait = None;
+            (stuck || now_ms - self.moved_at_ms >= TIER3_RECOVERY_IDLE_MS)
+                .then_some(Tier3RecoveryDrainOutcome::TimedOutUnhealthy)
         }
     }
 
@@ -5682,9 +5709,18 @@ impl Tier3Runtime {
                 // A further stop opens phase 1 shortly after its record.
                 wait_for_phase1 |= events.need_recovery;
                 self.drain_telemetry_rings();
+                let cursors = self.retired_cursors();
+                let queues_empty = self.all_dm_queues_drained();
+                if queues_empty {
+                    self.retire_slots_if_ready();
+                }
                 let sample = Tier3DrainSample {
-                    cursors: self.retired_cursors(),
-                    drained: self.all_dm_queues_drained(),
+                    cursors,
+                    pending_stamps: tier3_pending_stamps(
+                        queues_empty,
+                        &self.comp_slots,
+                        &self.render_slot,
+                    ),
                     reopened: self.recovery_phase_open(),
                     live: live(),
                 };
@@ -5774,9 +5810,8 @@ impl Tier3Runtime {
         }
         self.wait_cond(2000, crashed, || {
             self.retire_slots_if_ready();
-            self.comp_slots.iter().all(|s| s.in_flight() == 0)
-                && self.render_slot.in_flight() == 0
-                && self.all_dm_queues_drained()
+            tier3_pending_stamps(self.all_dm_queues_drained(), &self.comp_slots, &self.render_slot)
+                == Some(0)
         })?;
         let mut submit = self.submit.lock();
         if submit.auto_pm.is_uncertain() {
