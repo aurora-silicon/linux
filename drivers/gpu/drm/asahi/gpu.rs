@@ -677,6 +677,43 @@ unsafe impl HasWork<GpuManager::ver> for GpuManager::ver {
     }
 }
 
+/// Runs coalesced RX polling until idle, yielding via `requeue` when a poll hits
+/// its per-pass budget with unread ring entries remaining and `can_requeue()` holds.
+///
+/// Leaves `RX_WORK_RUNNING` set across a successful self-requeue so concurrent
+/// doorbells coalesce into `RX_WORK_PENDING` and `hib_quiesce()` never observes a
+/// transient idle (`0`) state while continuation work is queued.
+fn run_rx_work<T>(
+    this: T,
+    state: impl Fn(&T) -> &AtomicU32,
+    mut poll: impl FnMut(&T) -> bool,
+    mut can_requeue: impl FnMut(&T) -> bool,
+    requeue: impl FnOnce(T) -> core::result::Result<(), T>,
+) {
+    loop {
+        state(&this).fetch_and(!RX_WORK_PENDING, Ordering::AcqRel);
+        let more_work = poll(&this);
+
+        if more_work && can_requeue(&this) {
+            if let Err(this) = requeue(this) {
+                state(&this).store(0, Ordering::Release);
+                drop(this);
+            }
+            return;
+        }
+
+        if state(&this).load(Ordering::Acquire) & RX_WORK_PENDING != 0 {
+            continue;
+        }
+        if state(&this)
+            .compare_exchange(RX_WORK_RUNNING, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
 #[versions(AGX)]
 impl WorkItem for GpuManager::ver {
     type Pointer = Arc<Self>;
@@ -685,22 +722,16 @@ impl WorkItem for GpuManager::ver {
         let _util_min =
             legacy_rx::UtilMinGuard::new(crate::module_parameters::legacy_rx_util_min.value());
 
-        loop {
-            this.rx_work_state
-                .fetch_and(!RX_WORK_PENDING, Ordering::AcqRel);
-            this.poll_rx_channels();
-
-            if this.rx_work_state.load(Ordering::Acquire) & RX_WORK_PENDING != 0 {
-                continue;
-            }
-            if this
-                .rx_work_state
-                .compare_exchange(RX_WORK_RUNNING, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break;
-            }
-        }
+        run_rx_work(
+            this,
+            |mgr| &mgr.rx_work_state,
+            |mgr| mgr.poll_rx_channels(),
+            |mgr| mgr.can_requeue_rx(),
+            |mgr| match legacy_rx::get() {
+                Some(queue) => queue.enqueue(mgr),
+                None => Err(mgr),
+            },
+        );
     }
 }
 
@@ -1045,7 +1076,10 @@ impl rtkit::Operations for GpuManager::ver {
             return;
         }
 
-        data.poll_rx_channels();
+        if data.poll_rx_channels() && data.can_requeue_rx() {
+            let manager = Arc::from(data);
+            let _ = manager.queue_rx_work();
+        }
     }
 
     fn recv_message_early(
@@ -1101,13 +1135,19 @@ impl rtkit::Operations for GpuManager::ver {
 
 #[versions(AGX)]
 impl GpuManager::ver {
-    fn poll_rx_channels(&self) {
+    fn poll_rx_channels(&self) -> bool {
         let mut ch = self.rx_channels.lock();
 
-        ch.fw_log.poll();
-        ch.ktrace.poll();
-        ch.stats.poll();
-        ch.event.poll();
+        let mut more_work = false;
+        more_work |= ch.fw_log.poll();
+        more_work |= ch.ktrace.poll();
+        more_work |= ch.stats.poll();
+        more_work |= ch.event.poll();
+        more_work
+    }
+
+    fn can_requeue_rx(&self) -> bool {
+        !self.crashed.load(Ordering::Acquire) && !self.sleep_sealed.load(Ordering::Acquire)
     }
 
     /// Coalesce doorbells without losing the one arriving as work returns.
@@ -2398,8 +2438,14 @@ impl Gpu for GpuManager::ver {
         }
 
         // No new `recv_message_early` callbacks can enqueue `rx_work` once `rtk` is dropped.
+        // Flush twice: the first waits for any in-flight run that may have checked
+        // `can_requeue_rx()` before `crashed`/`sleep_sealed` were stored and self-requeued
+        // once; the second drains that continuation run, which observes the flags and stops.
         // SAFETY: `self.rx_work` is initialized for the lifetime of `self`.
-        unsafe { kernel::bindings::flush_work(Work::raw_get(&self.rx_work)) };
+        unsafe {
+            kernel::bindings::flush_work(Work::raw_get(&self.rx_work));
+            kernel::bindings::flush_work(Work::raw_get(&self.rx_work));
+        }
 
         // Break the remaining `Arc<dyn GpuManager>` self-cycles on the RX channels
         // only when firmware shutdown was confirmed; otherwise keep `GpuManager`
@@ -3346,7 +3392,7 @@ impl GpuManager for GpuManager::ver {
             // already pending before invalidation cannot release it. A concurrent later
             // PowerOff cannot be handled until after the context has been queued here.
             let mut rxc = self.rx_channels.lock();
-            rxc.stats.poll();
+            let _ = rxc.stats.poll();
 
             let mut powered = self.powered_contexts.lock();
             if powered.reserve(1, GFP_KERNEL).is_err() {
@@ -3857,6 +3903,65 @@ mod tests {
         assert_eq!(sleep_gate_result(false, true), Err(EBUSY));
         assert_eq!(sleep_gate_result(true, false), Err(ENODEV));
         assert_eq!(sleep_gate_result(true, true), Err(ENODEV));
+    }
+
+    #[test]
+    fn rx_work_requeues_on_more_work_until_drained_and_stops_when_sealed() {
+        let state = AtomicU32::new(RX_WORK_PENDING | RX_WORK_RUNNING);
+        let mut polls = 0usize;
+        let mut requeues = 0usize;
+
+        // First two passes hit the RX poll budget (`more_work = true`) and requeue
+        // without transiently clearing `RX_WORK_RUNNING`; third pass drains cleanly.
+        let mut queued = true;
+        while queued {
+            queued = false;
+            run_rx_work(
+                &state,
+                |s| s,
+                |s| {
+                    polls += 1;
+                    if polls == 1 {
+                        // Simulate a concurrent doorbell arriving mid-poll.
+                        s.fetch_or(RX_WORK_PENDING, Ordering::AcqRel);
+                    }
+                    polls < 3
+                },
+                |_| true,
+                |_| {
+                    requeues += 1;
+                    queued = true;
+                    Ok(())
+                },
+            );
+            if queued {
+                assert_ne!(state.load(Ordering::Acquire) & RX_WORK_RUNNING, 0);
+            }
+        }
+        assert_eq!(polls, 3);
+        assert_eq!(requeues, 2);
+        assert_eq!(state.load(Ordering::Acquire), 0);
+
+        // Once crashed or sealed for sleep/hibernation, `more_work` does not requeue.
+        state.store(RX_WORK_PENDING | RX_WORK_RUNNING, Ordering::Release);
+        let mut sealed_requeues = 0usize;
+        run_rx_work(
+            &state,
+            |s| s,
+            |_| true,
+            |_| false,
+            |_| {
+                sealed_requeues += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(sealed_requeues, 0);
+        assert_eq!(state.load(Ordering::Acquire), 0);
+
+        // A failed requeue (queue torn down) clears `rx_work_state` cleanly.
+        state.store(RX_WORK_PENDING | RX_WORK_RUNNING, Ordering::Release);
+        run_rx_work(&state, |s| s, |_| true, |_| true, Err);
+        assert_eq!(state.load(Ordering::Acquire), 0);
     }
 
     #[test]

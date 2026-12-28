@@ -84,6 +84,24 @@ const fn rx_poll_budget(count: u32) -> usize {
     (count as usize).saturating_mul(2)
 }
 
+/// Drains up to `budget` messages via `pop`, returning `true` (`more_work`) if the
+/// budget was exhausted while `has_pending()` still reports unread entries.
+fn rx_poll_bounded<T>(
+    ctx: &mut T,
+    budget: usize,
+    mut pop: impl FnMut(&mut T) -> bool,
+    has_pending: impl FnOnce(&T) -> bool,
+) -> bool {
+    let mut drained = 0usize;
+    while drained < budget {
+        if !pop(ctx) {
+            return false;
+        }
+        drained += 1;
+    }
+    has_pending(ctx)
+}
+
 /// Outcome of checking whether a TX ring slot is available for enqueueing.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum TxSlotReady {
@@ -278,6 +296,17 @@ where
     /// Returns None if the channel is empty.
     pub(crate) fn peek(&mut self, index: usize) -> Option<U> {
         self.get_or_peek(index, true)
+    }
+
+    /// Returns `true` when the specified sub-channel has a valid unread entry (`wptr != rptr`).
+    pub(crate) fn has_pending(&self, index: usize) -> bool {
+        if index >= T::SUB_CHANNELS || index >= self.rptr.len() {
+            return false;
+        }
+        self.ring.state.with(|raw, _inner| {
+            let wptr = T::wptr(raw, index);
+            wptr < self.count && wptr != self.rptr[index]
+        })
     }
 
     /// Resets host and shared ring cursors to 0 before a cold firmware restart.
@@ -599,116 +628,128 @@ impl EventChannel::ver {
     }
 
     /// Polls for new Event messages on this ring.
-    pub(crate) fn poll(&mut self) {
+    ///
+    /// Returns `true` if the per-poll budget was reached with unread entries still
+    /// pending in the ring (`rptr != wptr`) so the caller can re-queue RX work.
+    pub(crate) fn poll(&mut self) -> bool {
         let budget = rx_poll_budget(self.ch.count);
-        let mut drained = 0usize;
 
-        while drained < budget {
-            let Some(msg) = self.ch.get(0) else {
-                break;
-            };
-            drained += 1;
-            // SAFETY: The raw view is always valid for all bit patterns.
-            let tag = unsafe { msg.raw.0 };
-            match tag {
-                0..=EVENT_MAX => {
-                    // SAFETY: Since we have checked the tag to be in range,
-                    // accessing the enum view is valid.
-                    let msg = unsafe { msg.msg };
+        let more_work = rx_poll_bounded(
+            self,
+            budget,
+            |this| {
+                let Some(msg) = this.ch.get(0) else {
+                    return false;
+                };
+                // SAFETY: The raw view is always valid for all bit patterns.
+                let tag = unsafe { msg.raw.0 };
+                match tag {
+                    0..=EVENT_MAX => {
+                        // SAFETY: Since we have checked the tag to be in range,
+                        // accessing the enum view is valid.
+                        let msg = unsafe { msg.msg };
 
-                    cls_dev_dbg!(EventCh, self.dev, "Event: {:?}\n", msg);
-                    match msg {
-                        EventMsg::Fault => match self.gpu.as_ref() {
-                            Some(gpu) => gpu.handle_fault(),
-                            None => {
-                                dev_crit!(
-                                    self.dev.as_ref(),
-                                    "EventChannel: No GPU manager available!\n"
-                                )
-                            }
-                        },
-                        EventMsg::Timeout {
-                            counter,
-                            unk_8,
-                            event_slot,
-                        } => match self.gpu.as_ref() {
-                            Some(gpu) => gpu.handle_timeout(counter, event_slot, unk_8),
-                            None => {
-                                dev_crit!(
-                                    self.dev.as_ref(),
-                                    "EventChannel: No GPU manager available!\n"
-                                )
-                            }
-                        },
-                        EventMsg::Flag { firing, .. } => {
-                            for (i, flags) in firing.iter().enumerate() {
-                                for j in 0..32 {
-                                    if flags & (1u32 << j) != 0 {
-                                        self.ev_mgr.signal((i * 32 + j) as u32);
+                        cls_dev_dbg!(EventCh, this.dev, "Event: {:?}\n", msg);
+                        match msg {
+                            EventMsg::Fault => match this.gpu.as_ref() {
+                                Some(gpu) => gpu.handle_fault(),
+                                None => {
+                                    dev_crit!(
+                                        this.dev.as_ref(),
+                                        "EventChannel: No GPU manager available!\n"
+                                    )
+                                }
+                            },
+                            EventMsg::Timeout {
+                                counter,
+                                unk_8,
+                                event_slot,
+                            } => match this.gpu.as_ref() {
+                                Some(gpu) => gpu.handle_timeout(counter, event_slot, unk_8),
+                                None => {
+                                    dev_crit!(
+                                        this.dev.as_ref(),
+                                        "EventChannel: No GPU manager available!\n"
+                                    )
+                                }
+                            },
+                            EventMsg::Flag { firing, .. } => {
+                                for (i, flags) in firing.iter().enumerate() {
+                                    for j in 0..32 {
+                                        if flags & (1u32 << j) != 0 {
+                                            this.ev_mgr.signal((i * 32 + j) as u32);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        EventMsg::GrowTVB {
-                            vm_slot,
-                            buffer_slot,
-                            counter,
-                        } => match self.gpu.as_ref() {
-                            Some(gpu) => {
-                                self.buf_mgr.grow(buffer_slot);
-                                gpu.ack_grow(buffer_slot, vm_slot, counter);
-                            }
-                            None => {
+                            EventMsg::GrowTVB {
+                                vm_slot,
+                                buffer_slot,
+                                counter,
+                            } => match this.gpu.as_ref() {
+                                Some(gpu) => {
+                                    this.buf_mgr.grow(buffer_slot);
+                                    gpu.ack_grow(buffer_slot, vm_slot, counter);
+                                }
+                                None => {
+                                    dev_crit!(
+                                        this.dev.as_ref(),
+                                        "EventChannel: No GPU manager available!\n"
+                                    )
+                                }
+                            },
+                            EventMsg::ChannelError {
+                                error_type,
+                                pipe_type,
+                                event_slot,
+                                event_value,
+                            } => match this.gpu.as_ref() {
+                                Some(gpu) => {
+                                    let error_type = match error_type {
+                                        0 => ChannelErrorType::MemoryError,
+                                        1 => ChannelErrorType::DMKill,
+                                        2 => ChannelErrorType::Aborted,
+                                        3 => ChannelErrorType::Unk3,
+                                        a => ChannelErrorType::Unknown(a),
+                                    };
+                                    gpu.handle_channel_error(
+                                        error_type,
+                                        pipe_type,
+                                        event_slot,
+                                        event_value,
+                                    );
+                                }
+                                None => {
+                                    dev_crit!(
+                                        this.dev.as_ref(),
+                                        "EventChannel: No GPU manager available!\n"
+                                    )
+                                }
+                            },
+                            msg => {
                                 dev_crit!(
-                                    self.dev.as_ref(),
-                                    "EventChannel: No GPU manager available!\n"
-                                )
-                            }
-                        },
-                        EventMsg::ChannelError {
-                            error_type,
-                            pipe_type,
-                            event_slot,
-                            event_value,
-                        } => match self.gpu.as_ref() {
-                            Some(gpu) => {
-                                let error_type = match error_type {
-                                    0 => ChannelErrorType::MemoryError,
-                                    1 => ChannelErrorType::DMKill,
-                                    2 => ChannelErrorType::Aborted,
-                                    3 => ChannelErrorType::Unk3,
-                                    a => ChannelErrorType::Unknown(a),
-                                };
-                                gpu.handle_channel_error(
-                                    error_type,
-                                    pipe_type,
-                                    event_slot,
-                                    event_value,
+                                    this.dev.as_ref(),
+                                    "Unknown event message: {:?}\n",
+                                    msg
                                 );
                             }
-                            None => {
-                                dev_crit!(
-                                    self.dev.as_ref(),
-                                    "EventChannel: No GPU manager available!\n"
-                                )
-                            }
-                        },
-                        msg => {
-                            dev_crit!(self.dev.as_ref(), "Unknown event message: {:?}\n", msg);
                         }
                     }
+                    _ => {
+                        // SAFETY: The raw view is always valid for all bit patterns.
+                        dev_warn!(this.dev.as_ref(), "Unknown event message: {:?}\n", unsafe {
+                            msg.raw
+                        });
+                    }
                 }
-                _ => {
-                    // SAFETY: The raw view is always valid for all bit patterns.
-                    dev_warn!(self.dev.as_ref(), "Unknown event message: {:?}\n", unsafe {
-                        msg.raw
-                    });
-                }
-            }
-        }
-        if drained == budget && self.ch.peek(0).is_some() {
+                true
+            },
+            |this| this.ch.has_pending(0),
+        );
+        if more_work {
             kernel::pr_warn_once!("EventChannel: poll hit {}-message budget\n", budget);
         }
+        more_work
     }
 
     /// Resets channel pointers to 0 before a cold firmware restart.
@@ -752,76 +793,86 @@ impl FwLogChannel {
     }
 
     /// Polls for new log messages on all sub-rings.
-    pub(crate) fn poll(&mut self) {
+    ///
+    /// Returns `true` if any sub-channel reached its per-poll budget with unread
+    /// entries still pending (`rptr != wptr`).
+    pub(crate) fn poll(&mut self) -> bool {
         let budget = rx_poll_budget(self.ch.count);
+        let mut more_work = false;
 
         for i in 0..FwLogChannelState::SUB_CHANNELS {
-            let mut drained = 0usize;
-            while drained < budget {
-                let Some(msg) = self.ch.peek(i) else {
-                    break;
-                };
-                drained += 1;
-                cls_dev_dbg!(FwLogCh, self.dev, "FwLog{}: {:?}\n", i, msg);
-                if msg.msg_type != 2 {
-                    dev_warn!(self.dev.as_ref(), "Unknown FWLog{} message: {:?}\n", i, msg);
-                    self.ch.get(i);
-                    continue;
-                }
-                let Some(payload) = copy_fwlog_payload(
-                    self.payload_buf.as_slice(),
-                    i,
-                    msg.msg_index.0,
-                    Self::BUF_SIZE,
-                ) else {
-                    dev_warn!(
-                        self.dev.as_ref(),
-                        "FWLog{} message index out of bounds: {:?}\n",
+            let sub_more = rx_poll_bounded(
+                self,
+                budget,
+                |this| {
+                    let Some(msg) = this.ch.peek(i) else {
+                        return false;
+                    };
+                    cls_dev_dbg!(FwLogCh, this.dev, "FwLog{}: {:?}\n", i, msg);
+                    if msg.msg_type != 2 {
+                        dev_warn!(this.dev.as_ref(), "Unknown FWLog{} message: {:?}\n", i, msg);
+                        this.ch.get(i);
+                        return true;
+                    }
+                    let Some(payload) = copy_fwlog_payload(
+                        this.payload_buf.as_slice(),
                         i,
-                        msg
-                    );
-                    self.ch.get(i);
-                    continue;
-                };
-                if payload.msg_type != 3 {
-                    dev_warn!(
-                        self.dev.as_ref(),
-                        "Unknown FWLog{} payload: {:?}\n",
-                        i,
-                        payload
-                    );
-                    self.ch.get(i);
-                    continue;
-                }
-                let Some(msg) = fwlog_cstr(&*payload.msg) else {
-                    dev_warn!(
-                        self.dev.as_ref(),
-                        "FWLog{} payload not NUL-terminated: {:?}\n",
-                        i,
-                        payload
-                    );
-                    self.ch.get(i);
-                    continue;
-                };
-                match i {
-                    0 => dev_dbg!(self.dev.as_ref(), "FWLog: {}\n", msg),
-                    1 => dev_info!(self.dev.as_ref(), "FWLog: {}\n", msg),
-                    2 => dev_notice!(self.dev.as_ref(), "FWLog: {}\n", msg),
-                    3 => dev_warn!(self.dev.as_ref(), "FWLog: {}\n", msg),
-                    4 => dev_err!(self.dev.as_ref(), "FWLog: {}\n", msg),
-                    5 => dev_crit!(self.dev.as_ref(), "FWLog: {}\n", msg),
-                    _ => (),
-                };
-                self.ch.get(i);
-            }
-            if drained == budget && self.ch.peek(i).is_some() {
+                        msg.msg_index.0,
+                        Self::BUF_SIZE,
+                    ) else {
+                        dev_warn!(
+                            this.dev.as_ref(),
+                            "FWLog{} message index out of bounds: {:?}\n",
+                            i,
+                            msg
+                        );
+                        this.ch.get(i);
+                        return true;
+                    };
+                    if payload.msg_type != 3 {
+                        dev_warn!(
+                            this.dev.as_ref(),
+                            "Unknown FWLog{} payload: {:?}\n",
+                            i,
+                            payload
+                        );
+                        this.ch.get(i);
+                        return true;
+                    }
+                    let Some(msg) = fwlog_cstr(&*payload.msg) else {
+                        dev_warn!(
+                            this.dev.as_ref(),
+                            "FWLog{} payload not NUL-terminated: {:?}\n",
+                            i,
+                            payload
+                        );
+                        this.ch.get(i);
+                        return true;
+                    };
+                    match i {
+                        0 => dev_dbg!(this.dev.as_ref(), "FWLog: {}\n", msg),
+                        1 => dev_info!(this.dev.as_ref(), "FWLog: {}\n", msg),
+                        2 => dev_notice!(this.dev.as_ref(), "FWLog: {}\n", msg),
+                        3 => dev_warn!(this.dev.as_ref(), "FWLog: {}\n", msg),
+                        4 => dev_err!(this.dev.as_ref(), "FWLog: {}\n", msg),
+                        5 => dev_crit!(this.dev.as_ref(), "FWLog: {}\n", msg),
+                        _ => (),
+                    };
+                    this.ch.get(i);
+                    true
+                },
+                |this| this.ch.has_pending(i),
+            );
+            if sub_more {
                 kernel::pr_warn_once!(
                     "FwLogChannel: sub-channel {} hit {}-message poll budget\n",
                     i,
                     budget
                 );
+                more_work = true;
             }
         }
+        more_work
     }
 
     /// Resets channel pointers to 0 before a cold firmware restart.
@@ -855,20 +906,28 @@ impl KTraceChannel {
     }
 
     /// Polls for new KTrace messages on this ring.
-    pub(crate) fn poll(&mut self) {
+    ///
+    /// Returns `true` if the per-poll budget was reached with unread entries still
+    /// pending in the ring (`rptr != wptr`).
+    pub(crate) fn poll(&mut self) -> bool {
         let budget = rx_poll_budget(self.ch.count);
-        let mut drained = 0usize;
 
-        while drained < budget {
-            let Some(msg) = self.ch.get(0) else {
-                break;
-            };
-            drained += 1;
-            cls_dev_dbg!(KTraceCh, self.dev, "KTrace: {:?}\n", msg);
-        }
-        if drained == budget && self.ch.peek(0).is_some() {
+        let more_work = rx_poll_bounded(
+            self,
+            budget,
+            |this| {
+                let Some(msg) = this.ch.get(0) else {
+                    return false;
+                };
+                cls_dev_dbg!(KTraceCh, this.dev, "KTrace: {:?}\n", msg);
+                true
+            },
+            |this| this.ch.has_pending(0),
+        );
+        if more_work {
             kernel::pr_warn_once!("KTraceChannel: poll hit {}-message budget\n", budget);
         }
+        more_work
     }
 
     /// Resets channel pointers to 0 before a cold firmware restart.
@@ -933,101 +992,111 @@ impl StatsChannel::ver {
     }
 
     /// Polls for new statistics messages on this ring.
-    pub(crate) fn poll(&mut self) {
+    ///
+    /// Returns `true` if the per-poll budget was reached with unread entries still
+    /// pending in the ring (`rptr != wptr`).
+    pub(crate) fn poll(&mut self) -> bool {
         let mut power = PowerTransitionBatch::default();
         let budget = rx_poll_budget(self.ch.count);
-        let mut drained = 0usize;
 
-        while drained < budget {
-            let Some(msg) = self.ch.get(0) else {
-                break;
-            };
-            drained += 1;
-            // SAFETY: The raw view is always valid for all bit patterns.
-            let tag = unsafe { msg.raw.0 };
-            match tag {
-                0..=STATS_MAX::ver => {
-                    // SAFETY: Since we have checked the tag to be in range,
-                    // accessing the enum view is valid.
-                    let msg = unsafe { msg.msg };
-                    cls_dev_dbg!(StatsCh, self.dev, "Stats: {:?}\n", msg);
-                    self.record_raw(&msg);
+        let mut ctx = (&mut *self, &mut power);
+        let more_work = rx_poll_bounded(
+            &mut ctx,
+            budget,
+            |(this, power)| {
+                let Some(msg) = this.ch.get(0) else {
+                    return false;
+                };
+                // SAFETY: The raw view is always valid for all bit patterns.
+                let tag = unsafe { msg.raw.0 };
+                match tag {
+                    0..=STATS_MAX::ver => {
+                        // SAFETY: Since we have checked the tag to be in range,
+                        // accessing the enum view is valid.
+                        let msg = unsafe { msg.msg };
+                        cls_dev_dbg!(StatsCh, this.dev, "Stats: {:?}\n", msg);
+                        this.record_raw(&msg);
 
-                    let export = module_parameters::stats_export.value() != 0;
-                    match &msg {
-                        StatsMsg::ver::Utilization {
-                            timestamp,
-                            util1,
-                            util2,
-                            util3,
-                            util4,
-                        } => {
-                            let util = [*util1, *util2, *util3, *util4]
-                                .into_iter()
-                                .max()
-                                .unwrap_or(0)
-                                .min(100);
-                            #[cfg(CONFIG_APPLE_PMP_REPORT)]
-                            let (start, hz) = self.busy.window_clock(timestamp.0);
-                            let busy = self.busy.utilization(timestamp.0, util);
-                            // SAFETY: both inputs describe the same completed window.
-                            #[cfg(CONFIG_APPLE_PMP_REPORT)]
-                            unsafe {
-                                kernel::bindings::apple_pmp_floor_gpu_account(
-                                    start, timestamp.0, hz, busy, util,
-                                )
-                            };
-                            if export {
-                                self.snap.util1.store(*util1, Ordering::Relaxed);
-                                self.snap.util2.store(*util2, Ordering::Relaxed);
-                                self.snap.util3.store(*util3, Ordering::Relaxed);
-                                self.snap.util4.store(*util4, Ordering::Relaxed);
-                                if busy != 0 {
-                                    self.snap.busy_ns.fetch_add(busy, Ordering::Relaxed);
+                        let export = module_parameters::stats_export.value() != 0;
+                        match &msg {
+                            StatsMsg::ver::Utilization {
+                                timestamp,
+                                util1,
+                                util2,
+                                util3,
+                                util4,
+                            } => {
+                                let util = [*util1, *util2, *util3, *util4]
+                                    .into_iter()
+                                    .max()
+                                    .unwrap_or(0)
+                                    .min(100);
+                                #[cfg(CONFIG_APPLE_PMP_REPORT)]
+                                let (start, hz) = this.busy.window_clock(timestamp.0);
+                                let busy = this.busy.utilization(timestamp.0, util);
+                                // SAFETY: both inputs describe the same completed window.
+                                #[cfg(CONFIG_APPLE_PMP_REPORT)]
+                                unsafe {
+                                    kernel::bindings::apple_pmp_floor_gpu_account(
+                                        start, timestamp.0, hz, busy, util,
+                                    )
+                                };
+                                if export {
+                                    this.snap.util1.store(*util1, Ordering::Relaxed);
+                                    this.snap.util2.store(*util2, Ordering::Relaxed);
+                                    this.snap.util3.store(*util3, Ordering::Relaxed);
+                                    this.snap.util4.store(*util4, Ordering::Relaxed);
+                                    if busy != 0 {
+                                        this.snap.busy_ns.fetch_add(busy, Ordering::Relaxed);
+                                    }
                                 }
                             }
-                        }
-                        StatsMsg::ver::PowerOn { .. } | StatsMsg::ver::PowerOff { .. } => {
-                            if matches!(&msg, StatsMsg::ver::PowerOn { .. }) {
-                                power.power_on();
-                            } else {
-                                power.power_off();
-                            }
-                            self.busy.power_changed();
-                            // SAFETY: a power transition closes the previous window.
-                            #[cfg(CONFIG_APPLE_PMP_REPORT)]
-                            unsafe { kernel::bindings::apple_pmp_floor_gpu_account(0, 0, 0, 0, 0) };
-                        }
-                        _ => {}
-                    }
-
-                    if export {
-                        match &msg {
-                            StatsMsg::ver::PowerState { pstate, .. } => {
-                                self.snap.pstate.store(*pstate, Ordering::Relaxed);
-                            }
-                            StatsMsg::ver::AvgPower { avg_power, .. } => {
-                                self.snap.avg_power_mw.store(*avg_power, Ordering::Relaxed);
-                            }
-                            StatsMsg::ver::Temperature {
-                                raw_value, scale, ..
-                            } => {
-                                self.snap
-                                    .temperature_raw
-                                    .store(*raw_value, Ordering::Relaxed);
-                                self.snap.temperature_scale.store(*scale, Ordering::Relaxed);
+                            StatsMsg::ver::PowerOn { .. } | StatsMsg::ver::PowerOff { .. } => {
+                                if matches!(&msg, StatsMsg::ver::PowerOn { .. }) {
+                                    power.power_on();
+                                } else {
+                                    power.power_off();
+                                }
+                                this.busy.power_changed();
+                                // SAFETY: a power transition closes the previous window.
+                                #[cfg(CONFIG_APPLE_PMP_REPORT)]
+                                unsafe {
+                                    kernel::bindings::apple_pmp_floor_gpu_account(0, 0, 0, 0, 0)
+                                };
                             }
                             _ => {}
                         }
+
+                        if export {
+                            match &msg {
+                                StatsMsg::ver::PowerState { pstate, .. } => {
+                                    this.snap.pstate.store(*pstate, Ordering::Relaxed);
+                                }
+                                StatsMsg::ver::AvgPower { avg_power, .. } => {
+                                    this.snap.avg_power_mw.store(*avg_power, Ordering::Relaxed);
+                                }
+                                StatsMsg::ver::Temperature {
+                                    raw_value, scale, ..
+                                } => {
+                                    this.snap
+                                        .temperature_raw
+                                        .store(*raw_value, Ordering::Relaxed);
+                                    this.snap.temperature_scale.store(*scale, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {
+                        // SAFETY: The raw view is always valid for all bit patterns.
+                        pr_warn!("Unknown stats message: {:?}\n", unsafe { msg.raw });
                     }
                 }
-                _ => {
-                    // SAFETY: The raw view is always valid for all bit patterns.
-                    pr_warn!("Unknown stats message: {:?}\n", unsafe { msg.raw });
-                }
-            }
-        }
-        if drained == budget && self.ch.peek(0).is_some() {
+                true
+            },
+            |(this, _)| this.ch.has_pending(0),
+        );
+        if more_work {
             kernel::pr_warn_once!("StatsChannel: poll hit {}-message budget\n", budget);
         }
 
@@ -1043,6 +1112,7 @@ impl StatsChannel::ver {
                 ),
             }
         }
+        more_work
     }
 
     /// Record one statistics message in the raw per-device snapshot.
@@ -1132,6 +1202,7 @@ mod tests {
     use super::{
         copy_fwlog_payload,
         fwlog_cstr,
+        rx_poll_bounded,
         rx_poll_budget,
         tx_put_slot,
         tx_wait_for_slot,
@@ -1279,6 +1350,94 @@ mod tests {
         assert_eq!(rx_poll_budget(0x100), 0x200);
         assert_eq!(rx_poll_budget(0x200), 0x400);
         assert!(rx_poll_budget(u32::MAX) > 0);
+    }
+
+    #[test]
+    fn rx_poll_bounded_signals_more_work_and_drains_burst_across_polls() {
+        struct SimRing {
+            count: u32,
+            rptr: u32,
+            wptr: u32,
+            produced: usize,
+            total_burst: usize,
+            consumed: usize,
+        }
+
+        let count = 0x100u32;
+        let budget = rx_poll_budget(count);
+        assert_eq!(budget, 512);
+
+        // Legitimate burst of 600 messages on a 256-entry ring where firmware
+        // keeps advancing wptr while the CPU drains and coalesces doorbells.
+        let mut ring = SimRing {
+            count,
+            rptr: 0,
+            wptr: 100,
+            produced: 100,
+            total_burst: 600,
+            consumed: 0,
+        };
+
+        let more1 = rx_poll_bounded(
+            &mut ring,
+            budget,
+            |r| {
+                if r.wptr >= r.count || r.wptr == r.rptr {
+                    return false;
+                }
+                r.rptr = (r.rptr + 1) % r.count;
+                r.consumed += 1;
+                if r.produced < r.total_burst {
+                    r.wptr = (r.wptr + 1) % r.count;
+                    r.produced += 1;
+                }
+                true
+            },
+            |r| r.wptr < r.count && r.wptr != r.rptr,
+        );
+        assert!(more1);
+        assert_eq!(ring.consumed, 512);
+        assert_ne!(ring.rptr, ring.wptr);
+
+        // Continuation poll drains the remaining 88 messages without stranding them.
+        let more2 = rx_poll_bounded(
+            &mut ring,
+            budget,
+            |r| {
+                if r.wptr >= r.count || r.wptr == r.rptr {
+                    return false;
+                }
+                r.rptr = (r.rptr + 1) % r.count;
+                r.consumed += 1;
+                true
+            },
+            |r| r.wptr < r.count && r.wptr != r.rptr,
+        );
+        assert!(!more2);
+        assert_eq!(ring.consumed, ring.total_burst);
+        assert_eq!(ring.rptr, ring.wptr);
+
+        // Exact budget-sized burst empties the ring and reports no more_work.
+        let mut remaining = budget;
+        let exact = rx_poll_bounded(
+            &mut remaining,
+            budget,
+            |rem| {
+                if *rem == 0 {
+                    return false;
+                }
+                *rem -= 1;
+                true
+            },
+            |rem| *rem > 0,
+        );
+        assert!(!exact);
+        assert_eq!(remaining, 0);
+
+        // Out-of-range firmware wptr after budget hit must not report more_work.
+        let mut bad_wptr = count;
+        let corrupt = rx_poll_bounded(&mut bad_wptr, budget, |_| true, |w| *w < count && *w != 0);
+        assert!(!corrupt);
     }
 
     #[test]
