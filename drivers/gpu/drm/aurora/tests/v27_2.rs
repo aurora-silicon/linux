@@ -2582,6 +2582,17 @@ mod suite {
             v27_2_rt::tier3_pick_comp_queue(2, None, &[1, 0, 0, 0], false) => 3,
             v27_2_rt::tier3_pick_comp_queue(0, None, &[2, 3, 1, 2], false) => 2
         );
+        // With one compute queue, only another VM's unfinished compute holds a render back.
+        let foreign = |flights: &[(u64, u64, u64)]| {
+            v27_2_rt::tier3_foreign_compute(7, flights.iter().copied())
+        };
+        checks!(
+            !foreign(&[]),
+            !foreign(&[(7, 5, 4), (7, 6, 4)]),
+            !foreign(&[(7, 6, 5), (8, 5, 5)]),
+            foreign(&[(7, 6, 4), (8, 5, 4)]),
+            foreign(&[(8, 0, 4)])
+        );
         // M1 Pro uses queue 0 whatever is in flight.
         eqs!(
             v27_2_rt::tier3_pick_comp_queue(1, None, &[9, 0, 0, 0], true) => 0,
