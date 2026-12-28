@@ -680,6 +680,7 @@ static void __xe_driver_flr(struct xe_device *xe)
 
 	/* Clear sticky completion status */
 	xe_mmio_write32(mmio, GU_DEBUG, DRIVERFLR_STATUS);
+	drm_info(&xe->drm, "Driver-FLR complete\n");
 }
 
 static void xe_driver_flr(struct xe_device *xe)
@@ -730,13 +731,22 @@ mask_err:
 	return err;
 }
 
-static void assert_lmem_ready(struct xe_device *xe)
+int xe_device_wait_for_lmem_ready(struct xe_device *xe)
 {
-	if (!IS_DGFX(xe) || IS_SRIOV_VF(xe))
-		return;
+	const unsigned int lmem_timeout = 20 * USEC_PER_SEC;
+	u32 gu_cntl = 0;
+	int err;
 
-	xe_assert(xe, xe_mmio_read32(xe_root_tile_mmio(xe), GU_CNTL) &
-		  LMEM_INIT);
+	if (!IS_DGFX(xe) || IS_SRIOV_VF(xe))
+		return 0;
+
+	err = xe_mmio_wait32(xe_root_tile_mmio(xe), GU_CNTL, LMEM_INIT,
+			     LMEM_INIT, lmem_timeout, &gu_cntl, false);
+	if (err)
+		drm_err(&xe->drm, "LMEM not initialized (GU_CNTL=0x%08x)\n",
+			gu_cntl);
+
+	return err;
 }
 
 static void vf_update_device_info(struct xe_device *xe)
@@ -824,10 +834,12 @@ int xe_device_probe_early(struct xe_device *xe)
 
 	/*
 	 * Make sure the lmem is initialized and ready to use. xe_pcode_ready()
-	 * is flagged after full initialization is complete. Assert if lmem is
-	 * not initialized.
+	 * is flagged after full initialization is complete; wait unconditionally
+	 * so non-debug builds also synchronize after Driver-FLR.
 	 */
-	assert_lmem_ready(xe);
+	err = xe_device_wait_for_lmem_ready(xe);
+	if (err)
+		return err;
 
 	xe->wedged.mode = xe_device_validate_wedged_mode(xe, xe_modparam.wedged_mode) ?
 			  XE_DEFAULT_WEDGED_MODE : xe_modparam.wedged_mode;
@@ -995,20 +1007,21 @@ int xe_device_probe(struct xe_device *xe)
 		if (XE_GT_WA(gt, 16029380221))
 			xe->info.has_cached_pt = false;
 
+	/*
+	 * Register before xe_ggtt_init_early() so LIFO devres teardown
+	 * clears XE_GGTT_FLAGS_ONLINE and drains ggtt->wq before Driver-FLR.
+	 */
+	err = devm_add_action_or_reset(xe->drm.dev, xe_driver_flr_fini, xe);
+	if (err)
+		return err;
+
 	for_each_tile(tile, xe, id) {
 		err = xe_ggtt_init_early(tile->mem.ggtt);
 		if (err)
 			return err;
 	}
 
-	/*
-	 * From here on, if a step fails, make sure a Driver-FLR is triggereed
-	 */
-	err = devm_add_action_or_reset(xe->drm.dev, xe_driver_flr_fini, xe);
-	if (err)
-		return err;
-
-	if (IS_DGFX(xe))
+	if (IS_DGFX(xe) && !IS_SRIOV_VF(xe))
 		xe->needs_flr_on_fini = true;
 
 	err = probe_has_flat_ccs(xe);

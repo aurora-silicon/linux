@@ -6,6 +6,7 @@
 #include "xe_guc.h"
 
 #include <linux/iopoll.h>
+#include <linux/pci.h>
 #include <drm/drm_managed.h>
 
 #include <generated/xe_wa_oob.h>
@@ -17,6 +18,7 @@
 #include "regs/xe_gtt_defs.h"
 #include "regs/xe_guc_regs.h"
 #include "regs/xe_irq_regs.h"
+#include "regs/xe_regs.h"
 #include "xe_bo.h"
 #include "xe_configfs.h"
 #include "xe_device.h"
@@ -1111,12 +1113,30 @@ static void print_load_status_err(struct xe_gt *gt, u32 status)
 	case XE_BOOTROM_STATUS_RSA_FAILED:
 		xe_gt_err(gt, "firmware signature verification failed\n");
 		break;
-	case XE_BOOTROM_STATUS_PROD_KEY_CHECK_FAILURE:
-		xe_gt_err(gt, "firmware production part check failure (header=0x%08X wopcm_off=0x%08X wopcm_size=0x%08X)\n",
+	case XE_BOOTROM_STATUS_PROD_KEY_CHECK_FAILURE: {
+		struct xe_guc *guc = &gt->uc.guc;
+		u64 ggtt_addr = guc->fw.bo ? xe_bo_ggtt_addr(guc->fw.bo) : 0;
+		u64 gsm_pte = ggtt_addr ?
+			readq(gt_to_tile(gt)->mmio.regs + SZ_8M +
+			      (ggtt_addr >> XE_PTE_SHIFT) * sizeof(u64)) : 0;
+		u32 cpu_dw31 = (guc->fw.bo && !iosys_map_is_null(&guc->fw.bo->vmap)) ?
+			xe_map_rd(gt_to_xe(gt), &guc->fw.bo->vmap,
+				  guc->fw.css_offset + 0x7c, u32) : 0;
+		u16 pci_cmd = 0;
+
+		pci_read_config_word(to_pci_dev(gt_to_xe(gt)->drm.dev),
+				     PCI_COMMAND, &pci_cmd);
+		xe_gt_err(gt, "firmware production part check failure (header=0x%08X wopcm_off=0x%08X wopcm_size=0x%08X gu_cntl=0x%08X ggtt=0x%llx pte=0x%llx dw31=0x%08X pat0=0x%08X tlb=0x%08X cmd=0x%04X)\n",
 			  xe_mmio_read32(mmio, GUC_HEADER_INFO),
 			  xe_mmio_read32(mmio, DMA_GUC_WOPCM_OFFSET),
-			  xe_mmio_read32(mmio, GUC_WOPCM_SIZE));
+			  xe_mmio_read32(mmio, GUC_WOPCM_SIZE),
+			  xe_mmio_read32(xe_root_tile_mmio(gt_to_xe(gt)), GU_CNTL),
+			  ggtt_addr, gsm_pte, cpu_dw31,
+			  xe_mmio_read32(mmio, XE_REG(0x4800)),
+			  xe_mmio_read32(mmio, GUC_TLB_INV_CR),
+			  pci_cmd);
 		break;
+	}
 	}
 
 	switch (ukernel) {
@@ -1254,6 +1274,7 @@ static int __xe_guc_upload(struct xe_guc *guc)
 	/* Raise GT freq to speed up HuC/GuC load */
 	xe_guc_pc_raise_unslice(&guc->pc);
 
+	xe_device_wmb(guc_to_xe(guc));
 	guc_write_params(guc);
 	guc_prepare_xfer(guc);
 

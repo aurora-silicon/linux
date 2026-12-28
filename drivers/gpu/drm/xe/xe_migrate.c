@@ -454,6 +454,21 @@ static int xe_migrate_lock_prepare_vm(struct xe_tile *tile, struct xe_migrate *m
 	return err;
 }
 
+static u64 xe_migrate_min_chunk_size(struct xe_device *xe)
+{
+	u64 chunk;
+
+	if (xe_migrate_needs_ccs_emit(xe))
+		/* min chunk size corresponds to a host page of CCS metadata */
+		chunk = (u64)PAGE_SIZE * SZ_64K /
+			xe_device_ccs_bytes(xe, SZ_64K);
+	else
+		/* Somewhat arbitrary to avoid a huge amount of blits */
+		chunk = SZ_64K;
+
+	return roundup_pow_of_two(chunk);
+}
+
 /**
  * xe_migrate_init() - Initialize a migrate context
  * @m: The migration context
@@ -519,14 +534,7 @@ int xe_migrate_init(struct xe_migrate *m)
 		return err;
 
 	if (IS_DGFX(xe)) {
-		if (xe_migrate_needs_ccs_emit(xe))
-			/* min chunk size corresponds to 4K of CCS Metadata */
-			m->min_chunk_size = SZ_4K * SZ_64K /
-				xe_device_ccs_bytes(xe, SZ_64K);
-		else
-			/* Somewhat arbitrary to avoid a huge amount of blits */
-			m->min_chunk_size = SZ_64K;
-		m->min_chunk_size = roundup_pow_of_two(m->min_chunk_size);
+		m->min_chunk_size = xe_migrate_min_chunk_size(xe);
 		drm_dbg(&xe->drm, "Migrate min chunk size is 0x%08llx\n",
 			(unsigned long long)m->min_chunk_size);
 	}

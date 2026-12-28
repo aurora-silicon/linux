@@ -247,7 +247,11 @@ int xe_pm_resume(struct xe_device *xe)
 
 	err = xe_pcode_ready(xe, true);
 	if (err)
-		return err;
+		goto err;
+
+	err = xe_device_wait_for_lmem_ready(xe);
+	if (err)
+		goto err;
 
 	xe_display_pm_resume_early(xe);
 
@@ -258,6 +262,12 @@ int xe_pm_resume(struct xe_device *xe)
 	err = xe_bo_restore_early(xe);
 	if (err)
 		goto err;
+
+	for_each_tile(tile, xe, id) {
+		xe_ggtt_clear_holes(tile->mem.ggtt);
+		xe_device_wmb(xe);
+		xe_ggtt_invalidate_tlb(tile->mem.ggtt);
+	}
 
 	xe_i2c_pm_resume(xe, true);
 
@@ -278,6 +288,9 @@ int xe_pm_resume(struct xe_device *xe)
 	xe_display_pm_resume(xe);
 	if (err)
 		goto err;
+
+	for_each_tile(tile, xe, id)
+		xe_ggtt_invalidate_tlb(tile->mem.ggtt);
 
 	err = xe_bo_restore_late(xe);
 	if (err)
@@ -666,6 +679,7 @@ out:
  */
 int xe_pm_runtime_resume(struct xe_device *xe)
 {
+	struct xe_tile *tile;
 	struct xe_gt *gt;
 	u8 id;
 	int err = 0;
@@ -684,6 +698,10 @@ int xe_pm_runtime_resume(struct xe_device *xe)
 		if (err)
 			goto out;
 
+		err = xe_device_wait_for_lmem_ready(xe);
+		if (err)
+			goto out;
+
 		xe_display_pm_resume_early(xe);
 
 		/*
@@ -693,6 +711,12 @@ int xe_pm_runtime_resume(struct xe_device *xe)
 		err = xe_bo_restore_early(xe);
 		if (err)
 			goto out;
+
+		for_each_tile(tile, xe, id) {
+			xe_ggtt_clear_holes(tile->mem.ggtt);
+			xe_device_wmb(xe);
+			xe_ggtt_invalidate_tlb(tile->mem.ggtt);
+		}
 	}
 
 	xe_i2c_pm_resume(xe, xe->d3cold.allowed);
@@ -719,6 +743,9 @@ int xe_pm_runtime_resume(struct xe_device *xe)
 		goto out;
 
 	if (xe->d3cold.allowed) {
+		for_each_tile(tile, xe, id)
+			xe_ggtt_invalidate_tlb(tile->mem.ggtt);
+
 		err = xe_bo_restore_late(xe);
 		if (err)
 			goto out;
