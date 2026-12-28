@@ -15,6 +15,14 @@ impl Firmware {
 
     #[inline(always)]
     pub(super) fn unpause_sleep(&self) {
+        // Monotonic time excludes system sleep. Discard the pre-sleep tick
+        // even when a new submission follows the return immediately.
+        if self.spec.is_tier3() {
+            let mut activity = self.pmp_floor_busy.lock();
+            if !activity.busy {
+                *activity = telemetry::GpuActivity::default();
+            }
+        }
         self.s2idle_paused.store(false, Ordering::Release);
         self.sleep_refused.store(false, Ordering::Release);
         self.sleep_paused.store(false, Ordering::Release);

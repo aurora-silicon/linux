@@ -180,7 +180,7 @@ pub(crate) use self::telemetry::{
 pub(crate) use self::telemetry::{
     PSTATE_UNAVAILABLE, PSTATE_VALID, PSTATE_STALE, PSTATE_GATED, FwPstateEpoch,
     STATS_UNAVAILABLE, STATS_VALID, STATS_STALE, STATS_UNSUPPORTED, pstate_report,
-    state_frequency,
+    state_frequency, AgxStatsSnapshot, GpuActivity, UtilSource,
 };
 use self::telemetry::{STATS_STATE_CAP, STATS_NO_CUTOFF, FwPstate};
 #[cfg(CONFIG_KUNIT = "y")]
@@ -577,7 +577,7 @@ pub(crate) struct Firmware {
     clpc_poking: AtomicU32,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
     #[pin]
-    pmp_floor_busy: SpinLockIrq<bool>,
+    pmp_floor_busy: SpinLockIrq<telemetry::GpuActivity>,
     feed: FeedDetector,
     feed_qos: AtomicU64,
     feed_work: AtomicU64,

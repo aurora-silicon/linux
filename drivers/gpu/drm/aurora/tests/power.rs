@@ -420,7 +420,7 @@ mod suite {
     #[test]
     fn test_agx_stats_telemetry() {
         use crate::fw::{
-            AgxStats, PSTATE_GATED, PSTATE_VALID, STATS_STALE, STATS_UNAVAILABLE,
+            AgxStats, AgxStatsSnapshot, PSTATE_GATED, PSTATE_VALID, STATS_STALE, STATS_UNAVAILABLE,
             STATS_UNSUPPORTED, STATS_UTIL_MAX_AGE_NS_8MS, STATS_UTIL_PERIOD_TICKS_8MS,
             STATS_VALID,
         };
@@ -521,12 +521,33 @@ mod suite {
         st.record_util(2_192_000, 101, 50, 50, 210_000_000, true);
         eqs!(st.snapshot(211_000_000, pv, mhz).util_status => STATS_UNAVAILABLE);
 
-        /* Tier 3 (unsupported) exports unsupported across all qualified fields. */
+        /* The statistics ring alone supplies nothing on Tier 3. */
         let unsup = AgxStats::new(false, 0, 0).snapshot(100_000_000, 0, &[]);
         eqs!(unsup.util_status => STATS_UNSUPPORTED);
         eqs!(unsup.pstate_status => STATS_UNSUPPORTED);
         eqs!(unsup.busy_status => STATS_UNSUPPORTED);
-        checks!(!unsup.util_supported);
+        eqs!(unsup.source => crate::fw::UtilSource::Unsupported);
+
+        let hz = |state: u32| [0u64, 388_800_000, 486_000_000][state as usize];
+        let tick = AgxStatsSnapshot::controller(Some([78, 1, 150, 500]), 2, hz);
+        eqs!(tick.clock(hz(2)) => Some((Some(hz(1)), hz(2))));
+        eqs!(tick.requested_frequency_hz => Some(437_400_000));
+        let mut buf = FixedBuf { buf: [0; 512], len: 0 };
+        checks!(tick.write(&mut buf).is_ok());
+        let text = core::str::from_utf8(&buf.buf[..buf.len]).unwrap_or("");
+        checks!(text.contains("utilisation_source firmware-power-controller\n"));
+        checks!(text.contains("util_device_percent 78\n"));
+        checks!(text.contains("util_tiler_percent unsupported\n"));
+        checks!(text.contains("util_renderer_percent unsupported\n"));
+        checks!(text.contains("power_mw 500\n"));
+
+        let stale = AgxStatsSnapshot::controller(None, 2, hz);
+        eqs!(stale.clock(hz(2)) => Some((None, hz(2))));
+        buf.len = 0;
+        checks!(stale.write(&mut buf).is_ok());
+        let text = core::str::from_utf8(&buf.buf[..buf.len]).unwrap_or("");
+        checks!(text.contains("power_mw stale\n"));
+        checks!(text.contains("requested_frequency_hz stale\n"));
 
         /* Verify populated power_mw and temperature_raw formatting. */
         let mut with_pt = snap;
@@ -539,6 +560,51 @@ mod suite {
         checks!(text.contains("requested_frequency_hz 1578000000\n"));
         checks!(text.contains("power_mw 14250\n"));
         checks!(text.contains("temperature_raw 48\n"));
+    }
+
+    #[test]
+    fn test_controller_tick() {
+        use crate::fw::{AgxStatsSnapshot, GpuActivity, STATS_UNAVAILABLE, STATS_VALID};
+        use crate::v27_2_abi::{LAYOUT_G14G, LAYOUT_G14X};
+
+        eqs!(LAYOUT_G14G.usage_offsets() => Some([0x6ac0, 0x38, 0x50, 0x218]));
+        eqs!(LAYOUT_G14X.usage_offsets() => Some([0x9ae0, 0x38, 0x50, 0x218]));
+
+        let mut activity = GpuActivity::default();
+        let words = [80, 2, 200, 970];
+        let tick = |seq| Some((seq, words));
+        let idle = Some([0, 2, 200, 0]);
+        eqs!(activity.sample(0, tick(2)) => idle);
+        activity.begin(0, || 2);
+        activity.busy = true;
+        eqs!(activity.sample(1, tick(2)) => None);
+        eqs!(activity.sample(2, None) => None);
+        eqs!(activity.sample(3, tick(4)) => Some(words));
+        eqs!(activity.sample(100_000_002, tick(4)) => Some(words));
+        eqs!(activity.sample(100_000_003, tick(4)) => None);
+        eqs!(activity.sample(100_000_004, tick(2)) => Some(words));
+        activity.busy = false;
+        activity.idle_since = Some(100_000_005);
+        eqs!(activity.sample(200_000_004, tick(2)) => None);
+        eqs!(activity.sample(200_000_005, tick(2)) => idle);
+        activity.begin(200_000_006, || 2);
+        activity.busy = true;
+        eqs!(activity.sample(200_000_007, tick(2)) => None);
+
+        let hz = |state: u32| [0u64, 388_800_000, 486_000_000][state as usize];
+        let view = AgxStatsSnapshot::controller(Some([101, 2, 201, 700]), 2, hz);
+        eqs!(view.util_status => STATS_UNAVAILABLE);
+        eqs!(view.pstate_status => STATS_VALID);
+        eqs!(view.requested_frequency_hz => None);
+        eqs!(view.power_mw => Some(700));
+        let view = AgxStatsSnapshot::controller(Some([100, 3, 200, 220]), 2, hz);
+        eqs!(view.pstate_status => STATS_UNAVAILABLE);
+        eqs!(view.device => 100);
+        eqs!(view.requested_frequency_hz => Some(hz(2)));
+        let view = AgxStatsSnapshot::controller(Some([80, 0, 0, 220]), 2, hz);
+        eqs!(view.clock(hz(2)) => Some((Some(0), hz(2))));
+        eqs!(view.device => 0);
+        eqs!(view.power_mw => Some(0));
     }
 
     #[test]

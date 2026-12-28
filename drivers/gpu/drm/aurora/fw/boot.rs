@@ -355,6 +355,7 @@ impl Firmware {
                 gov: Governor::new(power::FLOOR),
                 clpc_busy: power::ClpcBusyShare::new(),
                 sksm_clpc_deadline_ns: None,
+                tier3_cap: None,
                 effective: 1,
                 ready: false,
             },
@@ -414,7 +415,7 @@ impl Firmware {
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
                 m5_effort_fast: power::M5EffortFastpath::new(),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
-                pmp_floor_busy <- new_spinlock_irq!(false),
+                pmp_floor_busy <- new_spinlock_irq!(telemetry::GpuActivity::default()),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
                 feed: const { FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ) },
                 feed_qos: AtomicU64::new(0), feed_work: AtomicU64::new(0),

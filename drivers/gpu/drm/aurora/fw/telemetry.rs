@@ -120,6 +120,65 @@ fn stats_quality(status: u32) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UtilSource {
+    Unsupported,
+    Statistics,
+    Controller,
+}
+
+/// The firmware tick stops when the GPU idles. Use the same 100 ms reporting
+/// window as drm/asahi so we do not report zero between ordinary frames.
+const IDLE_NS: u64 = 100_000_000;
+
+/// Track the power tick under the existing PMP activity lock. All slot owners
+/// share the controller. There is no per-client or per-engine split.
+#[derive(Default)]
+pub(crate) struct GpuActivity {
+    pub(crate) busy: bool,
+    pub(crate) idle_since: Option<u64>,
+    restart: Option<u32>,
+    seen: Option<(u32, u64)>,
+}
+
+impl GpuActivity {
+    fn idle(&self, now: u64) -> bool {
+        !self.busy && self.idle_since.is_none_or(|at| now.saturating_sub(at) >= IDLE_NS)
+    }
+
+    pub(crate) fn begin(&mut self, now: u64, sequence: impl FnOnce() -> u32) {
+        if self.idle(now) {
+            self.restart = Some(sequence());
+            self.seen = None;
+        }
+    }
+
+    /// Reject a tick from before this burst, or one that stopped advancing.
+    pub(crate) fn sample(
+        &mut self, now: u64, tick: Option<(u32, [u32; 4])>,
+    ) -> Option<[u32; 4]> {
+        let (seq, mut words) = tick?;
+        if self.idle(now) {
+            words[0] = 0;
+            words[3] = 0;
+        } else {
+            if self.restart == Some(seq) {
+                return None;
+            }
+            self.restart = None;
+            match self.seen {
+                Some((prev, at)) if prev == seq => {
+                    if now.saturating_sub(at) >= IDLE_NS {
+                        return None;
+                    }
+                }
+                _ => self.seen = Some((seq, now)),
+            }
+        }
+        Some(words)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AgxStatsSnapshot {
     pub(crate) util_status: u32,
     pub(crate) tiler: u32,
@@ -133,21 +192,91 @@ pub(crate) struct AgxStatsSnapshot {
     pub(crate) busy_ns: u64,
     pub(crate) power_mw: Option<u32>,
     pub(crate) temperature_raw: Option<u32>,
-    pub(crate) util_supported: bool,
+    pub(crate) source: UtilSource,
     pub(crate) util_samples: u64,
     pub(crate) util_host_ns: u64,
 }
 
 impl AgxStatsSnapshot {
+    const UNSUPPORTED: Self = Self {
+        util_status: STATS_UNSUPPORTED,
+        tiler: 0,
+        renderer: 0,
+        device: 0,
+        pstate_status: STATS_UNSUPPORTED,
+        pstate: 0,
+        requested_frequency_hz: None,
+        achieved_frequency_hz: 0,
+        busy_status: STATS_UNSUPPORTED,
+        busy_ns: 0,
+        power_mw: None,
+        temperature_raw: None,
+        source: UtilSource::Unsupported,
+        util_samples: 0,
+        util_host_ns: 0,
+    };
+
+    /// The controller reports state and target independently. Its target is
+    /// a time-weighted average of adjacent operating points, in hundredths.
+    pub(crate) fn controller(
+        tick: Option<[u32; 4]>, top: u32, hz: impl Fn(u32) -> u64,
+    ) -> Self {
+        let mut out = Self { source: UtilSource::Controller, ..Self::UNSUPPORTED };
+        let Some([busy, state, target, mw]) = tick else {
+            out.util_status = STATS_STALE;
+            out.pstate_status = STATS_STALE;
+            return out;
+        };
+        out.power_mw = Some(if state == 0 { 0 } else { mw });
+        out.util_status = STATS_UNAVAILABLE;
+        out.pstate_status = STATS_UNAVAILABLE;
+        if state == 0 || busy <= 100 {
+            out.device = if state == 0 { 0 } else { busy };
+            out.util_status = STATS_VALID;
+        }
+        if state <= top {
+            out.pstate = state;
+            out.achieved_frequency_hz = hz(state);
+            out.pstate_status = STATS_VALID;
+        }
+        if target <= top.saturating_mul(100) {
+            let lo = target / 100;
+            let part = u64::from(target % 100);
+            let base = hz(lo);
+            out.requested_frequency_hz = Some(if part == 0 {
+                base
+            } else {
+                base + (hz(lo + 1) - base) * part / 100
+            });
+        }
+        out
+    }
+
+    pub(crate) fn clock(&self, max: u64) -> Option<(Option<u64>, u64)> {
+        let current = (self.pstate_status == STATS_VALID
+            && (self.achieved_frequency_hz != 0 || self.pstate == 0))
+            .then_some(self.achieved_frequency_hz);
+        (max != 0).then_some((current, max))
+    }
+
     pub(crate) fn write<W: core::fmt::Write>(&self, w: &mut W) -> core::fmt::Result {
         writeln!(w, "utilisation_status {}", stats_quality(self.util_status))?;
-        if self.util_status == STATS_VALID {
+        let controller = self.source == UtilSource::Controller;
+        let missing = if controller && self.util_status == STATS_STALE {
+            "stale"
+        } else {
+            "unsupported"
+        };
+        if self.util_status == STATS_VALID && !controller {
             writeln!(w, "util_tiler_percent {}", self.tiler)?;
             writeln!(w, "util_renderer_percent {}", self.renderer)?;
-            writeln!(w, "util_device_percent {}", self.device)?;
         } else {
             writeln!(w, "util_tiler_percent unsupported")?;
             writeln!(w, "util_renderer_percent unsupported")?;
+        }
+        if self.util_status == STATS_VALID {
+            writeln!(w, "util_device_percent {}", self.device)?;
+        } else {
             writeln!(w, "util_device_percent unsupported")?;
         }
         writeln!(w, "pstate_status {}", stats_quality(self.pstate_status))?;
@@ -159,7 +288,7 @@ impl AgxStatsSnapshot {
         if let Some(hz) = self.requested_frequency_hz {
             writeln!(w, "requested_frequency_hz {}", hz)?;
         } else {
-            writeln!(w, "requested_frequency_hz unsupported")?;
+            writeln!(w, "requested_frequency_hz {}", missing)?;
         }
         if self.pstate_status == STATS_VALID
             && (self.achieved_frequency_hz != 0 || self.pstate == 0)
@@ -180,7 +309,7 @@ impl AgxStatsSnapshot {
         if let Some(mw) = self.power_mw {
             writeln!(w, "power_mw {}", mw)?;
         } else {
-            writeln!(w, "power_mw unsupported")?;
+            writeln!(w, "power_mw {}", missing)?;
         }
         if let Some(raw) = self.temperature_raw {
             writeln!(w, "temperature_raw {}", raw)?;
@@ -190,10 +319,10 @@ impl AgxStatsSnapshot {
         writeln!(
             w,
             "utilisation_source {}",
-            if self.util_supported {
-                "firmware-statistics-tag-0x13"
-            } else {
-                "unsupported"
+            match self.source {
+                UtilSource::Statistics => "firmware-statistics-tag-0x13",
+                UtilSource::Controller => "firmware-power-controller",
+                UtilSource::Unsupported => "unsupported",
             }
         )?;
         writeln!(w, "utilisation_samples {}", self.util_samples)?;
@@ -362,23 +491,7 @@ impl AgxStats {
 
     pub(crate) fn snapshot(&self, now_ns: u64, pstate_view: u32, mhz: &[u32]) -> AgxStatsSnapshot {
         if !self.supported {
-            return AgxStatsSnapshot {
-                util_status: STATS_UNSUPPORTED,
-                tiler: 0,
-                renderer: 0,
-                device: 0,
-                pstate_status: STATS_UNSUPPORTED,
-                pstate: 0,
-                requested_frequency_hz: None,
-                achieved_frequency_hz: 0,
-                busy_status: STATS_UNSUPPORTED,
-                busy_ns: 0,
-                power_mw: None,
-                temperature_raw: None,
-                util_supported: false,
-                util_samples: 0,
-                util_host_ns: 0,
-            };
+            return AgxStatsSnapshot::UNSUPPORTED;
         }
         let limit = self.max_age_ns.saturating_add(self.delivery_slack());
         let expired = now_ns < self.window_ns || now_ns - self.window_ns >= limit;
@@ -424,7 +537,7 @@ impl AgxStats {
             busy_ns: self.busy_ns,
             power_mw: None,
             temperature_raw: None,
-            util_supported: true,
+            source: UtilSource::Statistics,
             util_samples,
             util_host_ns: self.util_host_ns,
         }
@@ -751,12 +864,31 @@ impl Firmware {
         (None, None, None)
     }
 
+    fn tier3_stats(&self) -> (AgxStatsSnapshot, u64) {
+        let unavailable = AgxStatsSnapshot::UNSUPPORTED;
+        let rt = self.tier3.lock().clone();
+        let Some(rt) = rt else { return (unavailable, 0) };
+        let top = rt.top_pstate();
+        let max = rt.pstate_hz(top);
+        let words = {
+            let mut activity = self.pmp_floor_busy.lock();
+            if self.sleep_paused.load(Ordering::Acquire) || !self.is_healthy() || self.stopped()
+                || !rt.healthy.load(Ordering::Acquire) || rt.is_recovering()
+            {
+                return (unavailable, max);
+            }
+            activity.sample(crate::fence::now_ns(), rt.usage_words())
+        };
+        let out = AgxStatsSnapshot::controller(words, top, |state| rt.pstate_hz(state));
+        (out, max)
+    }
+
     pub(crate) fn agx_stats_snapshot(&self) -> AgxStatsSnapshot {
+        if self.spec.is_tier3() {
+            return self.tier3_stats().0;
+        }
         let (mhz, len) = self.copy_state_mhz();
         let now_ns = crate::fence::now_ns();
-        if self.spec.is_tier3() {
-            return self.agx_stats.lock().snapshot(now_ns, 0, &[]);
-        }
         if !self.sleep_paused.load(Ordering::Acquire) {
             if !self.is_healthy() || self.stopped() {
                 let mut st = self.agx_stats.lock();
@@ -794,6 +926,10 @@ impl Firmware {
     }
 
     pub(crate) fn engine_frequency(&self) -> Option<(Option<u64>, u64)> {
+        if self.spec.is_tier3() {
+            let (out, max) = self.tier3_stats();
+            return out.clock(max);
+        }
         let (mhz, len) = self.copy_state_mhz();
         if len == 0 {
             return None;
