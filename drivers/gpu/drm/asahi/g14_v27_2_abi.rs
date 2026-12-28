@@ -160,11 +160,12 @@ pub(crate) enum Stopped {
     Compute(u32),
 }
 
-/// Attribution of one recovery round: every valid snapshot entry must name the same tracked,
-/// unretired work, else the round is ambiguous and the caller fails all work (fail-stop).
+/// A snapshot lists all busy slots. Only the slots blamed by firmware must agree.
+/// Without a firmware attribution, require the entire snapshot to agree as before.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Attribution {
     work: Option<Stopped>,
+    attributed: bool,
     ambiguous: bool,
 }
 
@@ -173,6 +174,15 @@ impl Attribution {
     /// `compute(stamp)` says whether an unretired compute command carries that stamp.
     pub(crate) fn add(&mut self, flags: u32, target: u32, render: Option<[u32; 2]>,
                       compute: impl Fn(u32) -> bool) {
+        // The first attributed entry supersedes any bystanders seen so far.
+        // Once present, only attributed entries can determine the result.
+        let attributed = snapshot_detail(flags).attributed;
+        if attributed && !self.attributed {
+            *self = Self { attributed, ..Self::default() };
+        } else if !attributed && self.attributed {
+            return;
+        }
+
         let as_render = render.is_some_and(|stamps| stamps.contains(&target));
         // A stopped tiler can only be the render pair.
         let as_compute = !stopped_tiler(flags) && compute(target);
@@ -191,7 +201,7 @@ impl Attribution {
         }
     }
 
-    /// The stopped work, if the round named exactly one tracked command.
+    /// The stopped work, if the relevant entries name one tracked command.
     pub(crate) fn result(self) -> Option<Stopped> {
         if self.ambiguous { None } else { self.work }
     }
@@ -2586,6 +2596,42 @@ mod tests {
         // A stopped tiler that matches no published pair is not pinned on compute.
         let mut a = Attribution::default();
         a.add(0x1f, 0x7a00, None, |s| s == 0x7a00);
+        assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn mixed_snapshot_blames_the_attributed_job_in_either_order() {
+        let pair = Some([0x2156600, 0x3156600]);
+        let compute = |s| s == 0x7a00;
+        for (ta, cdm, expected) in [
+            (0x19, 0x7, Some(Stopped::Compute(0x7a00))),
+            (0x1f, 0x1, Some(Stopped::Render)),
+            (0x19, 0x1, None),
+            (0x1f, 0x7, None),
+        ] {
+            let render = (ta, 0x2156600, pair);
+            let dispatch = (cdm, 0x7a00, None);
+            for entries in [[render, dispatch], [dispatch, render]] {
+                let mut a = Attribution::default();
+                for (flags, stamp, stamps) in entries {
+                    a.add(flags, stamp, stamps, compute);
+                }
+                assert_eq!(a.result(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_mark_replaces_only_unattributed_work() {
+        let mut a = Attribution::default();
+        a.add(0x1, 0x7900, None, |_| true);
+        assert_eq!(a.result(), Some(Stopped::Compute(0x7900)));
+        a.add(0x19, 0x2156600, Some([0x2156600, 0x3156600]), |_| false);
+        assert_eq!(a.result(), None);
+        a.add(0x7, 0x3156600, Some([0x2156600, 0x3156600]), |_| false);
+        assert_eq!(a.result(), Some(Stopped::Render));
+        a.add(0x7, 0x7a00, None, |_| false);
+        a.add(0x1f, 0x2156600, Some([0x2156600, 0x3156600]), |_| false);
         assert_eq!(a.result(), None);
     }
 
