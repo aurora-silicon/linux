@@ -118,6 +118,8 @@ struct cd321x_mux_test {
 	unsigned int stops;
 	struct typec_thunderbolt_switch_dev *router;
 	unsigned int router_stops;
+	unsigned int start_failures;
+	int start_error;
 	bool link_lost;
 	bool needs_restart;
 	bool refuse_stop;
@@ -584,12 +586,15 @@ static int cd321x_mux_router_set(struct typec_thunderbolt_switch_dev *sw,
 		t->link_lost = false;
 		return -ENOLINK;
 	}
+	if (data->state == TYPEC_THUNDERBOLT_SWITCH_USB4 && t->start_failures) {
+		t->start_failures--;
+		return t->start_error;
+	}
 	return 0;
 }
 
-static void cd321x_mux_late_peer_test(struct kunit *test)
+static void cd321x_mux_host_router(struct kunit *test, struct cd321x_mux_test *t)
 {
-	struct cd321x_mux_test *t = cd321x_mux_test_port(test, false);
 	struct typec_thunderbolt_switch_desc router = {
 		.fwnode = software_node_fwnode(&cd321x_mux_test_phy_node),
 		.set = cd321x_mux_router_set,
@@ -619,6 +624,15 @@ static void cd321x_mux_late_peer_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_HOST);
 	KUNIT_ASSERT_EQ(test, t->cd.state.mode, TYPEC_MODE_USB4);
 	t->router_stops = 0;
+}
+
+static void cd321x_mux_late_peer_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_port(test, false);
+	struct usb_role_switch *sw;
+
+	cd321x_mux_host_router(test, t);
+	sw = t->cd.tps.role_sw;
 
 	/* The router reports a lost link once. The cable never changed. */
 	t->link_lost = true;
@@ -660,6 +674,67 @@ static void cd321x_mux_late_peer_test(struct kunit *test)
 	cd321x_mux_test_settle(test, t);
 	KUNIT_EXPECT_GT(test, t->stops, 0U);
 	KUNIT_EXPECT_GT(test, t->router_stops, 2U);
+}
+
+static void cd321x_mux_router_error(struct kunit *test, int error)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_port(test, false);
+
+	cd321x_mux_host_router(test, t);
+
+	/* OFF succeeded. Neither start attempt brings the router back. */
+	t->needs_restart = true;
+	t->start_error = error;
+	t->start_failures = 2;
+	atomic_set(&t->cd.link_event, 1);
+	mod_delayed_work(system_freezable_wq, &t->cd.resume_work, 0);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_EQ(test, t->start_failures, 0U);
+	KUNIT_EXPECT_EQ(test, cd321x_mux_test_phase(t), CD321X_PM_STALE);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.force_reconnect);
+	KUNIT_EXPECT_EQ(test, t->router_stops, 1U);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+
+	/* On the same cable the next event can start the router in place. */
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_MODE_USB4);
+	KUNIT_EXPECT_EQ(test, t->router_stops, 1U);
+	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(t->cd.tps.role_sw), USB_ROLE_HOST);
+
+	/* The same error at the PHY still needs a full reconnect. */
+	t->phy.held_ret = error;
+	t->phy.fail_once = true;
+	atomic_set(&t->cd.link_event, 1);
+	mod_delayed_work(system_freezable_wq, &t->cd.resume_work, 0);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_FALSE(test, t->phy.fail_once);
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->router_stops, 2U);
+	KUNIT_EXPECT_EQ(test, t->stops, 1U);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(t->cd.tps.role_sw), USB_ROLE_HOST);
+}
+
+static void cd321x_mux_router_timeout_test(struct kunit *test)
+{
+	cd321x_mux_router_error(test, -ETIMEDOUT);
+}
+
+static void cd321x_mux_router_io_test(struct kunit *test)
+{
+	cd321x_mux_router_error(test, -EIO);
+}
+
+static void cd321x_mux_router_busy_test(struct kunit *test)
+{
+	cd321x_mux_router_error(test, -EBUSY);
+}
+
+static void cd321x_mux_router_nodev_test(struct kunit *test)
+{
+	cd321x_mux_router_error(test, -ENODEV);
 }
 
 static void cd321x_mux_keep_host_test(struct kunit *test)
@@ -1508,6 +1583,10 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_boot_defer_test),
 	KUNIT_CASE(cd321x_mux_keep_host_test),
 	KUNIT_CASE(cd321x_mux_late_peer_test),
+	KUNIT_CASE(cd321x_mux_router_timeout_test),
+	KUNIT_CASE(cd321x_mux_router_io_test),
+	KUNIT_CASE(cd321x_mux_router_busy_test),
+	KUNIT_CASE(cd321x_mux_router_nodev_test),
 	KUNIT_CASE(cd321x_mux_held_past_budget_test),
 	KUNIT_CASE(cd321x_mux_held_backs_off_test),
 	KUNIT_CASE(cd321x_mux_held_event_takes_over_test),
