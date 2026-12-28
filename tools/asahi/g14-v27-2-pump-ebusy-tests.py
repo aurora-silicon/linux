@@ -254,10 +254,10 @@ def build_harness(mutation=None):
         old = '        self.drop_unlink_waits();\n'
         assert old in state_impl
         state_impl = state_impl.replace(old, '', 1)
-    elif mutation == 'skip-interrupted-compute':
-        old = 'state.interrupted_compute()'
-        assert old in rt_methods['blame']
-        rt_methods['blame'] = rt_methods['blame'].replace(old, 'None::<Arc<Packet>>', 1)
+    elif mutation == 'ignore-overlap-flag':
+        old = 'state.overlap_render_compute'
+        assert old in rt_methods['pump']
+        rt_methods['pump'] = rt_methods['pump'].replace(old, 'true')
     elif mutation == 'pick-dependent-render':
         old = '.filter(|(_, entry)| !self.computing(&entry.packet))'
         assert old in state_impl
@@ -1308,6 +1308,7 @@ struct State {{
     kept_compute: KVec<Inflight>,
     kept_renders: KVec<RenderFlight>,
     hardware_unreachable: bool,
+    overlap_render_compute: bool,
 }}
 
 {state_impl}
@@ -1392,6 +1393,7 @@ impl Runtime {{
                 kept_compute: KVec::new(),
                 kept_renders: KVec::new(),
                 hardware_unreachable: false,
+                overlap_render_compute: true,
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
@@ -2203,59 +2205,67 @@ fn test_urgent_packet_preempting_ring_wait_gets_own_deadline() {{
     assert!(pkt_c.outcome().is_none());
 }}
 
-fn test_compute_at_render_reset() {{
-    reset_clock();
-    let rt = Runtime::new();
-    let a = Packet::compute(mmu::Vm::new(1), 1);
-    let b = Packet::compute(mmu::Vm::new(2), 1);
-    rt.submit(a.clone()).unwrap();
-    rt.submit(b.clone()).unwrap();
-    let mut guard = rt.state.lock();
-    let s = guard.as_mut().unwrap();
-    assert_eq!(s.inflight.len(), 2);
-    assert!(Arc::ptr_eq(&s.interrupted_compute().unwrap(), &a));
-    s.inflight[0].doomed = Some(ETIMEDOUT);
-    assert!(s.interrupted_compute().is_none(), "the next job has not started");
-    s.inflight[0].doomed = None;
-    s.root.compute_stamp.store(s.inflight[0].stamp.raw(), Ordering::SeqCst);
-    assert!(s.interrupted_compute().is_none(), "the queue cursor can lag completion");
-    s.retired_total = s.inflight[0].ordinal;
-    assert!(Arc::ptr_eq(&s.interrupted_compute().unwrap(), &b));
-    s.retired_total = s.inflight[1].ordinal;
-    assert!(s.interrupted_compute().is_none());
+fn test_overlap_disabled_keeps_strict_drain() {{
+    // On G14 (M2) and G13G (M1), overlap_render_compute is false and pump() must
+    // keep the original serialized path across different VMs.
+    for render_first in [true, false] {{
+        reset_clock();
+        let rt = Runtime::new();
+        rt.state.lock().as_mut().unwrap().overlap_render_compute = false;
+        let compute = Packet::compute(mmu::Vm::new(1), 1);
+        let render = Packet::render(mmu::Vm::new(2), render::QueueRender::new());
+        let (first, second) = if render_first {{ (render, compute) }} else {{ (compute, render) }};
+        rt.submit(first).unwrap();
+        rt.submit(second.clone()).unwrap();
+        assert!(!second.published.load(Ordering::SeqCst),
+                "disabled overlap must keep cross-VM render/compute serialized");
+        assert_eq!(second.outcome(), None);
+    }}
+
+    // Empty packet or compute pool pressure must also wait without bypassing into
+    // another VM's render when overlap is disabled.
+    for empty in [false, true] {{
+        reset_clock();
+        let rt = Runtime::new();
+        rt.state.lock().as_mut().unwrap().overlap_render_compute = false;
+        let a = mmu::Vm::new(1);
+        let b = mmu::Vm::new(2);
+        let cap = POOL_SLOTS - g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+        rt.submit(Packet::compute(a, if empty {{ 1 }} else {{ cap - 1 }})).unwrap();
+        let front = Packet::compute(b, usize::from(!empty));
+        let draw = Packet::render(mmu::Vm::new(3), render::QueueRender::new());
+        rt.submit(front).unwrap();
+        rt.submit(draw.clone()).unwrap();
+        assert!(!draw.published.load(Ordering::SeqCst),
+                "disabled overlap must not pick an independent render past a waiter");
+    }}
 }}
 
 fn test_render_timeout_with_compute() {{
-    for completed in [false, true] {{
-        reset_clock();
-        let rt = Runtime::new();
-        let compute = Packet::compute(mmu::Vm::new(1), 1);
-        let queued = Packet::compute(mmu::Vm::new(2), 1);
-        let draw = Packet::render(mmu::Vm::new(3), render::QueueRender::new());
-        rt.submit(compute.clone()).unwrap();
-        rt.submit(queued.clone()).unwrap();
-        rt.submit(draw.clone()).unwrap();
-        let mut guard = rt.state.lock();
-        let s = guard.as_mut().unwrap();
-        s.kept.reserve(2, GFP_KERNEL).unwrap();
-        assert_eq!((s.inflight.len(), s.rendering.len()), (2, 1));
-        if completed {{
-            // The completion stamp reached memory just before the halt, ahead of the cursor.
-            s.root.compute_stamp.store(s.inflight[0].stamp.raw(), Ordering::SeqCst);
-        }}
-        let blamed = rt.blame(s, ETIMEDOUT, Stopped::Render, Some(0)).unwrap();
-        assert_eq!(blamed.owner, draw.owner);
-        assert!(s.kept(&draw));
-        assert_eq!(s.rendering[0].doomed, Some(ETIMEDOUT));
-        assert!(draw.vm.vm_status.guilty.load(Ordering::SeqCst));
-        assert_eq!(draw.vm.vm_status.errors(), [ETIMEDOUT]);
-        assert_eq!(s.kept(&compute), !completed);
-        assert_eq!(s.inflight[0].doomed, (!completed).then_some(EIO));
-        assert_eq!(compute.vm.vm_status.get(), if completed {{ 0 }} else {{ EIO.0 }});
-        assert!(!compute.vm.vm_status.guilty.load(Ordering::SeqCst));
-        assert!(!vm_failed(&queued) && !s.kept(&queued));
-        assert_eq!(s.inflight[1].doomed, None);
-    }}
+    reset_clock();
+    let rt = Runtime::new();
+    let compute = Packet::compute(mmu::Vm::new(1), 1);
+    let queued = Packet::compute(mmu::Vm::new(2), 1);
+    let draw = Packet::render(mmu::Vm::new(3), render::QueueRender::new());
+    rt.submit(compute.clone()).unwrap();
+    rt.submit(queued.clone()).unwrap();
+    rt.submit(draw.clone()).unwrap();
+    let mut guard = rt.state.lock();
+    let s = guard.as_mut().unwrap();
+    s.kept.reserve(2, GFP_KERNEL).unwrap();
+    assert_eq!((s.inflight.len(), s.rendering.len()), (2, 1));
+    let blamed = rt.blame(s, ETIMEDOUT, Stopped::Render, Some(0)).unwrap();
+    assert_eq!(blamed.owner, draw.owner);
+    assert!(s.kept(&draw));
+    assert_eq!(s.rendering[0].doomed, Some(ETIMEDOUT));
+    assert!(draw.vm.vm_status.guilty.load(Ordering::SeqCst));
+    assert_eq!(draw.vm.vm_status.errors(), [ETIMEDOUT]);
+    assert!(!s.kept(&compute) && !vm_failed(&compute));
+    assert_eq!(s.inflight[0].doomed, None);
+    assert_eq!(compute.vm.vm_status.get(), 0);
+    assert!(!compute.vm.vm_status.guilty.load(Ordering::SeqCst));
+    assert!(!vm_failed(&queued) && !s.kept(&queued));
+    assert_eq!(s.inflight[1].doomed, None);
 }}
 
 fn test_render_beside_compute() {{
@@ -2815,7 +2825,7 @@ fn test_unlink_deadline_ends_with_its_last_waiting_command() {{
 
 fn main() {{
     test_render_timeout_with_compute();
-    test_compute_at_render_reset();
+    test_overlap_disabled_keeps_strict_drain();
     test_render_beside_compute();
     test_render_bypasses_only_unrelated_waiters();
     test_cross_vm_only_in_both_directions();

@@ -672,6 +672,20 @@ pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi
     }
 }
 
+/// Whether this chip allows an independent render and compute command to be in
+/// flight together on firmware 27.2.
+///
+/// Multi-cluster G13 (M1 Pro, Max, Ultra) preserves all concurrent compute
+/// writes across a forced fragment timeout. G14 (M2) drops pre-reset compute
+/// writes on full fragment recovery, and single-cluster G13G (M1) is not yet
+/// verified, so both keep the serialized queue path.
+pub(crate) const fn allow_render_compute_overlap(cfg: &hw::HwConfig) -> bool {
+    matches!(
+        (cfg.gpu_gen, cfg.gpu_variant),
+        (hw::GpuGen::G13, hw::GpuVariant::S | hw::GpuVariant::C | hw::GpuVariant::D)
+    )
+}
+
 /// Starts the firmware and retires the boot job.
 pub(crate) fn start<'a>(
     pdev: &'a platform::Device<device::Core<'_>>,
@@ -1092,6 +1106,8 @@ struct State {
     /// Set when a sleep/wake failure may have left the GPU domain unpowered or stopped so
     /// teardown skips live-hardware MMIO and RTKit operations.
     hardware_unreachable: bool,
+    /// Whether independent renders may run alongside compute on this chip.
+    overlap_render_compute: bool,
     #[cfg(CONFIG_APPLE_SOC_SLEEP)]
     commit_stop: Option<KBox<CommitStop>>,
 }
@@ -1275,17 +1291,6 @@ impl State {
             self.pending.as_mut_slice()[..=best].rotate_right(1);
             self.waiting_ring = None;
         }
-    }
-
-    /// At phase 1 the firmware has stopped every queue. The compute queue runs
-    /// in order, so only its first unretired command can have lost writes. A
-    /// completion stamp already present before the restart is still valid.
-    fn interrupted_compute(&self) -> Option<Arc<Packet>> {
-        let head = self.inflight.iter().find(|f| f.ordinal > self.retired_total)?;
-        if head.doomed.is_some() || self.root.queue().1 >= head.stamp {
-            return None;
-        }
-        Some(head.packet.clone())
     }
 
     fn computing(&self, packet: &Packet) -> bool {
@@ -1726,6 +1731,9 @@ impl Runtime {
             }
             if packet.commands.is_empty() {
                 if state.running() {
+                    if !state.overlap_render_compute {
+                        return;
+                    }
                     render_only = true;
                     continue;
                 }
@@ -1740,8 +1748,16 @@ impl Runtime {
             let paired = matches!(command, Command::Render { .. });
             // Incoming fences have already been resolved by drm_sched. Keep
             // cross-engine order within a VM, including multi-command packets.
-            if paired && state.computing(&packet) {
+            let blocked_by_compute = if state.overlap_render_compute {
+                state.computing(&packet)
+            } else {
+                !state.inflight.is_empty()
+            };
+            if paired && blocked_by_compute {
                 state.waiting_ring = None;
+                if !state.overlap_render_compute {
+                    return;
+                }
                 render_only = true;
                 continue;
             }
@@ -1769,7 +1785,9 @@ impl Runtime {
                         return;
                     }
                 }
-            } else if state.rendering.last().is_some_and(|f| f.packet.vm.same_as(&packet.vm)) {
+            } else if state.rendering.last().is_some_and(|f| {
+                !state.overlap_render_compute || f.packet.vm.same_as(&packet.vm)
+            }) {
                 return;
             } else { None };
             let count = if paired { 2 } else { 1 };
@@ -1778,7 +1796,7 @@ impl Runtime {
                 Ok(None) => {
                     state.waiting_bind = None;
                     state.waiting_ring = None;
-                    if !paired {
+                    if state.overlap_render_compute && !paired {
                         render_only = true;
                         continue;
                     }
@@ -2228,16 +2246,9 @@ impl Runtime {
              render_index: Option<usize>) -> Result<Blamed> {
         let blamed = match work {
             Stopped::Render => {
-                // A fragment timeout can leave partial compute output even
-                // when the snapshot lists only the render and the compute
-                // stamp arrives after restart. Report the loss before resume.
-                // The interrupted client did not cause the reset.
-                if let Some(packet) = state.interrupted_compute() {
-                    self.quarantine_compute(state, &packet, EIO)?;
-                    if let Some(status) = packet.vm.status() { status.record(EIO); }
-                }
                 // The active renders share a DRM queue and buffer. On error,
                 // retain both scenes and report loss of their shared VM.
+                // Concurrent compute on multi-cluster G13 completes intact.
                 for index in 0..state.rendering.len() {
                     let packet = state.rendering[index].packet.clone();
                     self.reserve_kept(state, &packet)?;
@@ -2627,6 +2638,11 @@ impl Runtime {
                     state.peer.as_mut().send_message(EP_DOORBELL, gpu::DEVICE_CONTROL_KICK)?;
                 }
                 FirmwareEvent::ChannelError(event) => {
+                    if !state.overlap_render_compute {
+                        dev_err!(self.dev, "GPU firmware rejected a channel record\n");
+                        state.root.consume_event(cursor)?;
+                        return Err(EIO);
+                    }
                     if let Err(err) = self.recover_channel(state, event) {
                         state.root.consume_event(cursor)?;
                         return Err(err);
@@ -3371,6 +3387,7 @@ impl Backend {
             kept_compute: KVec::new(),
             kept_renders: KVec::new(),
             hardware_unreachable: false,
+            overlap_render_compute: allow_render_compute_overlap(cfg),
             #[cfg(CONFIG_APPLE_SOC_SLEEP)]
             commit_stop: None,
         });
@@ -3504,6 +3521,18 @@ impl gpu::Gpu for Backend {
 #[kernel::prelude::kunit_tests(asahi_g14_v27_2_hw)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_compute_overlap_is_limited_to_multicluster_g13() {
+        assert!(allow_render_compute_overlap(&hw::t600x::HWCONFIG_T6000));
+        assert!(allow_render_compute_overlap(&hw::t600x::HWCONFIG_T6001));
+        assert!(allow_render_compute_overlap(&hw::t600x::HWCONFIG_T6002));
+        assert!(!allow_render_compute_overlap(&hw::t8103::HWCONFIG));
+        assert!(!allow_render_compute_overlap(&hw::t8112::HWCONFIG));
+        assert!(!allow_render_compute_overlap(&hw::t602x::HWCONFIG_T6020));
+        assert!(!allow_render_compute_overlap(&hw::t602x::HWCONFIG_T6021));
+        assert!(!allow_render_compute_overlap(&hw::t602x::HWCONFIG_T6022));
+    }
 
     #[test]
     fn t6002_and_t6022_have_dual_die_27_2_profiles() {

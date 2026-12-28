@@ -402,12 +402,11 @@ pub(crate) const fn event_kind(kind: u32) -> EventKind {
 /// them (`m3_power_26`, `g16/fw/initdata`), with the 13.5 names: 0x24 relaxed compute kill
 /// timeout (ms), 0x78 command submission enabled, 0x998/0x99c/0x9a0 progress-check intervals
 /// of 3D/TA/compute (firmware polls), 0x9c8/0x9cc compute context-switch and kill
-/// timeouts. Under render contention the switch timer expires in milliseconds
-/// on G13/G14. Use the G13 drm/aurora limits, below the 5 s host timeout.
-/// 0x9b8/0x9bc/0x9c0 are the compute back-off words (0x9bc is the G15
-/// layout's `cdm_backoff_timeout`), 0xe28. Left zero, the firmware's progress recovery (armed in
-/// HwDataB) times out TA and compute work that runs past a poll within a second or two. The TA
-/// interval is the 100 polls the M3 runtime uses for long vertex loops (`m3_config`), not 10.
+/// timeouts (raised from 40/50 to 750/800, ~3.0 s / 3.2 s on G14, matching `g16/fw/initdata`),
+/// 0x9b8/0x9bc/0x9c0 compute back-off words (0x9bc is the G15 layout's `cdm_backoff_timeout`),
+/// 0xe28. Left zero, the firmware's progress recovery (armed in HwDataB) times out TA and
+/// compute work that runs past a poll within a second or two. The TA interval is the 100 polls
+/// the M3 runtime uses for long vertex loops (`m3_config`), not 10.
 pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x24, 3000),
     (0x78, 1),
@@ -417,9 +416,18 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x9b8, 2),
     (0x9bc, 40),
     (0x9c0, 5),
+    (0x9c8, 750),
+    (0x9cc, 800),
+    (0xe28, 3),
+];
+
+/// On multi-cluster G13 with render/compute overlap enabled, the 27.2 compute
+/// switch and kill watchdogs tick in milliseconds; raise them to match
+/// drm/aurora's G13 limits so 1.5 s dispatches complete beside drawing while
+/// staying below the 5 s host command timeout.
+pub(crate) const G13_OVERLAP_COMPUTE_WATCHDOG: [(usize, u32); 2] = [
     (0x9c8, 2500),
     (0x9cc, 3000),
-    (0xe28, 3),
 ];
 
 /// Size of the 27.2 Globals object.
@@ -2818,11 +2826,16 @@ mod tests {
         for at in [0x998, 0x99c, 0x9a0] {
             assert!(GLOBALS_PROGRESS.iter().any(|&(o, v)| o == at && v != 0));
         }
-        // Allow a 1.5 s dispatch beside drawing. Both limits must expire
-        // before the host command timeout.
+        // DM2 compute progress watchdogs (~4 ms/tick on G14) keep the existing
+        // 750/800 limits; multi-cluster G13 with overlap overrides to 2500/3000 ms.
         let soft = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9c8).unwrap().1;
         let kill = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9cc).unwrap().1;
-        assert!(1500 < soft && soft < kill && kill < 5000);
+        assert_eq!(soft, 750);
+        assert_eq!(kill, 800);
+        assert!(soft < kill);
+        let g13_soft = G13_OVERLAP_COMPUTE_WATCHDOG.iter().find(|&&(o, _)| o == 0x9c8).unwrap().1;
+        let g13_kill = G13_OVERLAP_COMPUTE_WATCHDOG.iter().find(|&&(o, _)| o == 0x9cc).unwrap().1;
+        assert!(1500 < g13_soft && g13_soft < g13_kill && g13_kill < 5000);
     }
 
     #[test]
