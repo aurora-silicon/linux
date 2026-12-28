@@ -117,7 +117,6 @@ static const struct { bool enable_dp_aux; } atcphy_modes[] = {
     [APPLE_ATCPHY_MODE_USB3_DP] = { true },
     [APPLE_ATCPHY_MODE_DP] = { true },
 };
-static unsigned tunnel_stops, dp_stops;
 struct device;
 struct atcphy_mode_configuration { u32 crossbar, crossbar_dp_single_pma; bool crossbar_dp_both_pma;
     unsigned lane_mode[2]; bool set_swap; };
@@ -152,7 +151,7 @@ static struct apple_atcphy *dev_get_drvdata(struct device *d) { return d->atc; }
  */
 static struct device hold_dev;
 static struct apple_atcphy *pd_owner;
-static unsigned pd_suspended, pd_offs;
+static unsigned pd_suspended, pd_offs __attribute__((unused));
 static bool pd_off;
 static void pd_sync_off(void)
 {
@@ -252,8 +251,8 @@ static u32 core_read32(struct apple_atcphy *a, u32 off) { return readl(a->regs.c
 static int atcphy_disable_dp_aux(struct apple_atcphy *a) { (void)a; assert(0); return -1; }
 static int atcphy_j700_usb_restore(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 /* Model AUX availability, leaving the electrical setup to hardware tests. */
-static int atc_t8122_tunnel_stop(struct apple_atcphy *a) { (void)a; tunnel_stops++; return 0; }
-static void atcphy_dp_stop_t8122(struct apple_atcphy *a) { a->aux = false; dp_stops++; }
+static int atc_t8122_tunnel_stop(struct apple_atcphy *a) { (void)a; return 0; }
+static void atcphy_dp_stop_t8122(struct apple_atcphy *a) { a->aux = false; }
 static int atcphy_dp_aux_on_t8122(struct apple_atcphy *a)
 {
     assert(a->t8132_dp_alt && atcphy_modes[a->mode].enable_dp_aux);
@@ -561,7 +560,7 @@ struct dwc3 { int dr_mode, current_dr_role; unsigned int ip, revision, version_t
 static struct platform_device xhci_pdev;
 /* The xHCI model: its probe's progress, and what the PIPE and the controller do meanwhile. */
 static bool driver_registered = true, async_probe, async_race, hcrst_done, running, pipe_live, pipe_reset;
-static int phy_error, phy_calls, pre_host_phy_calls, probes, refused, host_calls, host_exits, gadget_calls;
+static int phy_error, phy_calls, pre_host_phy_calls, probes, refused, host_exits, gadget_calls;
 static int stops, syscore, pipe_resets, slp_votes, late_error;
 static bool susphy_on;
 static int validate_error, high_speed;
@@ -638,7 +637,6 @@ static int dwc3_host_init(struct dwc3 *d)
     struct dwc3_apple *a = to_dwc3_apple(d);
 
     pre_host_phy_calls = phy_calls;
-    host_calls++;
     if (!of_device_is_compatible(a->dev->of_node, "apple,t6040-dwc3")) {
         assert(!susphy_on);
         assert(!phy_calls);
@@ -837,7 +835,7 @@ int main(void)
         controls = {
             # The PIPE routed before dwc3_host_init() would meet xhci_reset().
             "dwc3-usb3-before-host": ("*mode = pipe_reset_before_host ? PHY_MODE_USB_HOST : PHY_MODE_INVALID;",
-                                      "*mode = PHY_MODE_USB_HOST;", "dwc3_host_init: Assertion"),
+                                      "*mode = PHY_MODE_USB_HOST;", "Assertion `!phy_calls'"),
             # The SuperSpeed root hub routing the PHY too, as its failure tears USB2 down.
             "dwc3-usb3-root-hub": ("static const bool skip_usb3_phy_init = true;",
                                    "static const bool skip_usb3_phy_init = false;", "phy_calls==1"),
@@ -846,7 +844,7 @@ int main(void)
             # A probe repeated after the PIPE moved, whose xhci_reset() then meets the live PIPE.
             "dwc3-usb3-reprobe-live": ("if (!bound && appledwc->usb3_host_ret == -EINPROGRESS)",
                                        "if (!bound && (appledwc->usb3_host_ret == -EINPROGRESS || !appledwc->usb3_host_ret))",
-                                       "xhci_plat_probe: Assertion `!pipe_live"),
+                                       "Assertion `!pipe_live"),
             # An asynchronous probe that routes without the glue lock.
             "dwc3-usb3-foreign-task": ("if (READ_ONCE(appledwc->host_start_task) != current)",
                                        "if (!READ_ONCE(appledwc->host_start_task))", "lock_owner == current"),
@@ -1110,6 +1108,9 @@ int main(void)
     a.usb_off_pending = true;
     assert(!atcphy_resume(&dev) && !writes);
     a.usb_off_pending = false;
+    a.mode_dirty = true;
+    assert(!atcphy_resume(&dev) && a.mode_dirty && !writes);
+    a.mode_dirty = false;
     a.usb2_device = true;
     assert(!atcphy_resume(&dev) && !writes);
     a.usb2_device = false;
@@ -1152,6 +1153,11 @@ int main(void)
         mode4_program += declarations + "\n".join(function(source,name) for name in mode4_names)
         mode4_program += function(source,"atcphy_usb3_exit") + mode4_tests
         run(Path(directory),"atc-native-mode4",mode4_program)
+        dirty = mode4_program.replace("!atcphy->mode_dirty && !atcphy->usb_off_pending",
+                                      "!atcphy->usb_off_pending", 1)
+        assert dirty != mode4_program
+        run(Path(directory), "resume-dirty-negative-control", dirty, expect_failure=True,
+            expect="a.mode_dirty && !writes")
         controls = {
             "missing-aux": mode4_program.replace(
                 "apple_tunable_apply(atcphy->regs.core, atcphy->tunables.usb3_dp);", "(void)0;",1),
