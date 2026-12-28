@@ -133,6 +133,11 @@ static void brcmf_feat_firmware_overrides(struct brcmf_pub *drv)
 	u32 feat_flags = 0;
 	int i;
 
+	/* This WCC build advertises idauth but stalls after association. */
+	if (drv->bus_if->fwvid == BRCMF_FWVENDOR_WCC &&
+	    !strcmp(drv->fwver, "01-875a2d8a"))
+		drv->feat_flags &= ~BIT(BRCMF_FEAT_FWAUTH);
+
 	for (i = 0; i < ARRAY_SIZE(brcmf_feat_fwfeat_map); i++) {
 		e = &brcmf_feat_fwfeat_map[i];
 		if (!strcmp(e->fwid, drv->fwver)) {
@@ -711,7 +716,34 @@ static void brcmf_feat_is_enabled_bounds_test(struct kunit *test)
 						       BRCMF_FEAT_QUIRK_LAST));
 }
 
+static void brcmf_feat_wcc_fwauth_test(struct kunit *test)
+{
+	u32 sta = BIT(BRCMF_FEAT_FWSUP) | BIT(BRCMF_FEAT_SAE);
+	u32 both = sta | BIT(BRCMF_FEAT_FWAUTH);
+	struct brcmf_pub *drvr;
+	struct brcmf_bus *bus;
+	struct brcmf_if *ifp;
+	struct device *dev;
+
+	brcmf_feat_kunit_init_env(test, &drvr, &bus, &ifp, &dev);
+	drvr->feat_flags = both;
+	bus->fwvid = BRCMF_FWVENDOR_CYW;
+	strscpy(drvr->fwver, "01-875a2d8a");
+	brcmf_feat_firmware_overrides(drvr);
+	KUNIT_EXPECT_EQ(test, drvr->feat_flags, both);
+
+	bus->fwvid = BRCMF_FWVENDOR_WCC;
+	strscpy(drvr->fwver, "01-875a2d8b");
+	brcmf_feat_firmware_overrides(drvr);
+	KUNIT_EXPECT_EQ(test, drvr->feat_flags, both);
+
+	strscpy(drvr->fwver, "01-875a2d8a");
+	brcmf_feat_firmware_overrides(drvr);
+	KUNIT_EXPECT_EQ(test, drvr->feat_flags, sta);
+}
+
 static struct kunit_case brcmf_feature_kunit_cases[] = {
+	KUNIT_CASE(brcmf_feat_wcc_fwauth_test),
 	KUNIT_CASE(brcmf_feat_fwcap_debugfs_reserves_nul_test),
 	KUNIT_CASE(brcmf_feat_iovar_get_zero_init_test),
 	KUNIT_CASE(brcmf_feat_is_enabled_bounds_test),

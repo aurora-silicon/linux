@@ -11713,6 +11713,14 @@ static void brcmf_parse_wpaie_bounds_test(struct kunit *test)
 		0x00, 0x0f, 0xac, 0x04,
 		0x01,
 	};
+	/* WPA2-PSK and CCMP from the hostapd beacon tail. */
+	static const u8 rsn_psk[] = {
+		WLAN_EID_RSN, 20, 0x01, 0x00,
+		0x00, 0x0f, 0xac, 0x04,
+		0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+		0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+		0x0c, 0x00,
+	};
 	/* Valid RSN IE with SHA256 PSK, MFPR, PMKID count 0, and BIP */
 	static const u8 rsn_valid[] = {
 		WLAN_EID_RSN, 26,
@@ -11765,6 +11773,12 @@ static void brcmf_parse_wpaie_bounds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test,
 			brcmf_parse_wpaie(drvr, (const struct brcmf_vs_tlv *)buf, true, &info),
 			-EINVAL);
+
+	KUNIT_ASSERT_EQ(test, brcmf_parse_wpaie(drvr, (const void *)rsn_psk, true, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.gval, (u32)AES_ENABLED);
+	KUNIT_EXPECT_EQ(test, info.pval, (u32)AES_ENABLED);
+	KUNIT_EXPECT_EQ(test, info.wpa_auth, (u32)WPA2_AUTH_PSK);
+	KUNIT_EXPECT_EQ(test, info.mfp, (u32)BRCMF_MFP_NONE);
 
 	buf = kunit_kmalloc(test, sizeof(rsn_valid), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
