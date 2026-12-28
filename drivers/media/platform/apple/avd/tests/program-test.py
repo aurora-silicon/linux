@@ -60,8 +60,8 @@ enum avd_image_fmt { AVD_IMG_FMT_ANY, AVD_IMG_FMT_420_8BIT, AVD_IMG_FMT_420_10BI
 #define AVD_FRAME_RESERVED 1
 #define AVD_FRAME_SUBMITTED 2
 #define AVD_FRAME_DONE 3
-#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
-#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
+#define spin_lock_irqsave(lock, flags) do { assert(*(lock) == 0); *(lock)=1; (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { assert(*(lock) == 1); *(lock)=0; (void)(flags); } while (0)
 #define IRQ_HANDLED 1
 #define system_dfl_wq NULL
 typedef int irqreturn_t;
@@ -261,6 +261,11 @@ int main(int argc, char **argv)
   .base={ .comp_out=0x200100000ULL, .y_out=0x200200000ULL, .uv_out=0x200400000ULL } };
  assert(argc==3);
  bool v5=!strncmp(argv[2],"v5",2);
+ bool j715=!strcmp(argv[2],"v5-t1");
+ if (j715) {
+  variant.vp_slots[3]=3;dev.capabilities=15;
+  q.aperture=0x1094000;info[8]=12;info[9]=15;pool[5]=0xe00;
+ }
  if (v5) {
   variant.quirks=0;variant.configure_stream=t8122_configure_stream;
   if (!strcmp(argv[2],"v5-t0")) { variant.fifo_slots=7;variant.vp_slot_base[1]=4; }
@@ -334,7 +339,7 @@ int main(int argc, char **argv)
     assert(!avd_qfw_submit(&dev,&frame));
     for(unsigned int other=0;other<variant.fifo_slots;other++)
      if(other!=idx)assert(readl(dev.ctrl+lo+other*4)==0xabc000+other);
-    assert(readl(dev.mbox+0x54)==0x1098000U+idx*64);
+    assert(readl(dev.mbox+0x54)==(j715 ? 0x109c000U : 0x1098000U)+idx*64);
     assert(readl(q.sram+0x7ffc)==frame.prog_words);
     assert(!readl(q.sram+0x8000+idx*64+D_PP_EXTRA));
     assert(readl(dev.ctrl+lo+idx*4)==(v5?(u32)frame.fifo_iova:frame.fifo_iova>>8));
@@ -398,13 +403,44 @@ int main(int argc, char **argv)
  assert(avd_qfw_irq(&dev)==IRQ_HANDLED);
  assert(!completed&&reset_requested&&dev.frames[0].state==AVD_FRAME_SUBMITTED);
  assert(dev.frames[0].deadline==jiffies);
+ /* Model an expired queue until the next firmware boot check. */
+ assert(q.failed && !dev.queue_lock && reports==1);
+ assert(readl(desc+D_STATE)==AVDQ_STATE_COMPLETE);
+ unsigned int pending_resets=reset_requested;
+ dev.frames[1].tag=0x11;dev.frames[1].state=AVD_FRAME_SUBMITTED;
+ writel(AVDQ_STATE_COMPLETE,desc+64+D_STATE);writel(0x11,desc+64+D_CTAG);
+ messages[0]=AVDQ_NOTIFY|0x11;msg_read=0;msg_count=1;
+ assert(avd_qfw_irq(&dev)==IRQ_HANDLED);
+ assert(q.failed && !completed && !dev.queue_lock && msg_read==1);
+ assert(dev.frames[1].state==AVD_FRAME_SUBMITTED && reset_requested==pending_resets);
+ assert(readl(desc+64+D_STATE)==AVDQ_STATE_COMPLETE);
+ info[1]=AVDQ_VERSION; info[4]=q.aperture; info[10]=variant.fifo_slots;
+ memcpy(q.sram+AVDQ_INFO,info,sizeof(info));
+ memcpy(q.sram+AVDQ_POOL_OFFSET,pool,sizeof(pool));
+ assert(avd_qfw_check(&dev) && !q.failed && !dev.queue_lock);
+ for(unsigned int kind=0;kind<2;kind++) {
+  dev.frames[0].deadline=dev.frames[1].deadline=jiffies+50;
+  /* A fatal mailbox indication or a firmware I/O error followed by one normal completion. */
+  messages[0]=kind?AVDQ_NOTIFY|0x10:0;
+  messages[1]=AVDQ_NOTIFY|0x11;msg_count=2;msg_read=0;
+  assert(avd_qfw_irq(&dev)==IRQ_HANDLED);
+  assert(msg_read==2 && !completed && !dev.queue_lock && q.failed);
+  assert(reset_requested==++pending_resets && reports==1+kind);
+  assert(dev.frames[0].deadline==jiffies && dev.frames[1].deadline==jiffies);
+  assert(readl(desc+D_STATE)==AVDQ_STATE_COMPLETE);
+  assert(readl(desc+64+D_STATE)==AVDQ_STATE_COMPLETE);
+  assert(dev.frames[0].state==AVD_FRAME_SUBMITTED && dev.frames[1].state==AVD_FRAME_SUBMITTED);
+  assert(avd_qfw_check(&dev) && !q.failed && !dev.queue_lock);
+ }
+ messages[0]=AVDQ_NOTIFY|0x10;
+ puts("PASS: decoder failure latches, trailing completions held, later interrupt held, normal boot clears latch");
  /* Drain both valid tagged words and reject a stale full tag. */
  q.failed=false;
  dev.frames[1].tag=0x11;dev.frames[1].state=AVD_FRAME_SUBMITTED;
  writel(0,desc+D_STATUS);
  writel(2,desc+64+D_STATE);writel(0x11,desc+64+D_CTAG);
  messages[1]=0x54530011;msg_count=2;msg_read=0;
- avd_qfw_irq(&dev);assert(completed==2&&msg_read==2);
+ avd_qfw_irq(&dev);assert(completed==2&&msg_read==2 && reports==2);
  dev.frames[0].state=AVD_FRAME_SUBMITTED;dev.frames[0].tag=0x20;
  writel(2,desc+D_STATE);messages[0]=0x54530010;msg_count=1;msg_read=0;
  avd_qfw_irq(&dev);assert(completed==2&&dev.frames[0].state==AVD_FRAME_SUBMITTED);
@@ -695,6 +731,7 @@ int main(void) {
   free(buf->lf_above.cpu);free(buf->lf_above_info.cpu);free(buf->mv_above_info.cpu);for(size_t s=0;s<hc.bank[b].alloc_slice_num;s++)free(hc.bank[b].slices[s].cpu);free(hc.bank[b].slices);free(programs[b].cpu);
  }
  free(ctx.job.segments);
+ assert(!vp_completed && completed==2 && !reset_requested);
  puts("PASS: production H.264 prepare: VALID/inactive count, two-bank HOLD/rejection/final submission, PP retirement ownership");
 }
 '''
@@ -878,6 +915,7 @@ int main(void)
   }
   if (avd_h264_num_refs(&dec) != count) return 3;
  }
+ assert(!jiffies && !vp_completed && !completed && !reset_requested);
  return 0;
 }
 
@@ -1023,6 +1061,7 @@ int main(void) {
    avd_hevc_done(&ctx,NULL,&dst[n-1].base.vb,VB2_BUF_STATE_ERROR);
   for(unsigned int n=0;n<hc.nbanks;n++)assert(!hc.bank[n].busy&&!dst[n].bank);
  }
+ assert(!jiffies && !vp_completed && !completed && !reset_requested);
  puts("PASS: production HEVC pool-sized banks, old firmware/legacy fallback, exhaustion, saved-bank PP and error retirement");
 }
 ''')
@@ -1060,14 +1099,19 @@ def main():
     inst = inst.replace('u32 offsets[4])\n{', 'u32 offsets[4])\n{\n assert(addr);')
     inst = inst.replace('push(ctx, (addr + offsets[i]) >> 7);', '{ record_dma(ctx,addr+offsets[i],7,1); push(ctx, (addr + offsets[i]) >> 7); }')
     helpers = re.sub(r'^#include.*\n', '', (ROOT / 'avd-h264-params.h').read_text(), flags=re.M)
-    code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config +
+    report_check = r'''
+#undef dev_err_ratelimited
+static unsigned int reports;
+#define dev_err_ratelimited(d,fmt,...) do { (void)(d); if(!strcmp((fmt),"queue: fatal completion, reset requested\n")) { assert(reset_requested && !avd->queue_lock); reports++; } } while (0)
+'''
+    code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config + report_check +
                     function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit') +
                     function(qfw, 'avd_qfw_fail_all') + function(qfw, 'avd_qfw_irq') + MAIN)
     exe = out / 'program-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
                     '-Werror', '-Wno-sign-compare', '-Wno-unused-function',
                     '-fsanitize=address,undefined', '-g', str(code), '-o', str(exe)], check=True)
-    for variant in ('v3-t0', 'v3-t1', 'v5-t0', 'v5-t2'):
+    for variant in ('v3-t0', 'v3-t1', 'v5-t0', 'v5-t1', 'v5-t2'):
         target = out / variant
         target.mkdir(exist_ok=True)
         subprocess.run([str(exe), str(target), variant], check=True)
