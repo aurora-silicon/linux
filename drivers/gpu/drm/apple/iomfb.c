@@ -1830,6 +1830,45 @@ bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
 	       src_rect->h == dst_rect->h;
 }
 
+/*
+ * The firmware fills the cache surface with the blended frame, after scaling:
+ * it has the size of the panel timing, whatever the size of the framebuffer.
+ * Turn a frame that fills a scaled mode into the surface and rectangles a
+ * native frame of that timing has.
+ */
+static bool iomfb_v27_idle_scaled_frame(const struct drm_display_mode *mode,
+					const struct drm_display_mode *phys,
+					u32 expected_dst_y,
+					struct dcp_surface *surf,
+					struct dcp_rect *src_rect,
+					struct dcp_rect *dst_rect)
+{
+	const struct dcp_rect panel = {
+		.y = expected_dst_y,
+		.w = phys->hdisplay,
+		.h = phys->vdisplay,
+	};
+
+	if (!panel.w || !panel.h ||
+	    (mode->hdisplay == panel.w && mode->vdisplay == panel.h))
+		return false;
+	if (surf->width != mode->hdisplay || surf->height != mode->vdisplay ||
+	    src_rect->x || src_rect->y ||
+	    src_rect->w != mode->hdisplay || src_rect->h != mode->vdisplay)
+		return false;
+	/* A mode of another shape has borders, which are part of the frame. */
+	if (dst_rect->y < panel.y ||
+	    (u64)dst_rect->x + dst_rect->w > panel.w ||
+	    (u64)dst_rect->y + dst_rect->h > (u64)panel.y + panel.h)
+		return false;
+
+	surf->width = panel.w;
+	surf->height = panel.h;
+	*src_rect = (struct dcp_rect){ .w = panel.w, .h = panel.h };
+	*dst_rect = panel;
+	return true;
+}
+
 bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
 					const struct dcp_surface *surf,
 					const struct dcp_rect *src_rect,
@@ -2103,19 +2142,21 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 							&req->swap.dst_rect[0],
 							false);
 		} else if (req->swap.swap_enabled & BIT(0)) {
-			const struct dcp_rect *src = &req->swap.src_rect[0];
-			const struct dcp_rect *dst = &req->swap.dst_rect[0];
+			struct dcp_surface surf = req->surf[0].base;
+			struct dcp_rect src = req->swap.src_rect[0];
+			struct dcp_rect dst = req->swap.dst_rect[0];
 			u32 expected_dst_y =
 				iomfb_v27_idle_expected_dst_y(dcp, phys_mode);
 			bool valid = !req->surf_null[0] &&
 				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
-				     iomfb_v27_idle_cache_modes_eligible(mode, phys_mode,
-									 &req->surf[0].base,
-									 src, dst,
-									 expected_dst_y);
+				     (iomfb_v27_idle_cache_modes_eligible(mode, phys_mode,
+									  &surf, &src, &dst,
+									  expected_dst_y) ||
+				      iomfb_v27_idle_scaled_frame(mode, phys_mode,
+								  expected_dst_y,
+								  &surf, &src, &dst));
 
-			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
-							src, dst, valid);
+			iomfb_v27_idle_cache_on_present(dcp, &surf, &src, &dst, valid);
 		} else {
 			iomfb_v27_idle_cache_kick(dcp);
 		}

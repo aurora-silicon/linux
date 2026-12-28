@@ -784,6 +784,75 @@ static void v27_blm_a407_replay_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
 }
 
+/* A scaled mode arms the cache with the panel's surface, not the framebuffer's. */
+static void v27_idle_flush_scaled_mode_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, true, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct drm_framebuffer *fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	struct dcp_swap_submit_req_h17p *req =
+		kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	const struct drm_display_mode panel = { .hdisplay = 64, .vdisplay = 64 };
+	struct drm_display_mode mode = { .hdisplay = 96, .vdisplay = 96 };
+	struct dcp_surface *surf;
+
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	kref_init(&fb->base.refcount);
+	dcp->panel.has_mini_led = false;
+	dcp->v27_idle_method_set = true;
+
+	surf = &req->surf[0].base;
+	*surf = v27_test_surf;
+	surf->width = 96;
+	surf->height = 96;
+	surf->stride = 96 * 4;
+	surf->buf_size = 96 * 96 * 4;
+	surf->planes[0].width = 96;
+	surf->planes[0].height = 96;
+	surf->planes[0].stride = 96 * 4;
+	surf->planes[0].size = 96 * 96 * 4;
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->surf_null[0] = 0;
+	req->swap.swap_enabled = BIT(0);
+	req->swap.src_rect[0] = (struct dcp_rect){ .w = 96, .h = 96 };
+
+	/* Part of the framebuffer, or output beyond the panel. */
+	req->swap.src_rect[0].w = 80;
+	req->swap.dst_rect[0] = v27_test_rect;
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	req->swap.src_rect[0].w = 96;
+	req->swap.dst_rect[0].x = 1;
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	req->swap.dst_rect[0] = v27_test_rect;
+	req->swap.dst_rect[0].y = U32_MAX;
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+
+	/* A letterboxed frame is cached with its borders. */
+	req->swap.dst_rect[0] = (struct dcp_rect){ .y = 8, .w = 64, .h = 48 };
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_MEMEQ(test, &dcp->v27_idle_pending_dst, &v27_test_rect,
+			   sizeof(v27_test_rect));
+
+	/* The full-screen frame goes out as the native replay does. */
+	req->swap.dst_rect[0] = v27_test_rect;
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_replay_drive_submit(t);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_idle_obj);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_obj_size, (size_t)v27_test_surf.buf_size);
+	v27_expect_replay_geometry(test, t, dcp->v27_idle_obj->dma_addr, 8, 2, true);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.buf_size, v27_test_surf.buf_size);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].width, v27_test_surf.width);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].size, v27_test_surf.buf_size);
+	drm_framebuffer_put(&t->replay_fb);
+}
+
 static void v27_idle_a407_replay_test(struct kunit *test)
 {
 	struct v27_idle_test *t = v27_replay_test_setup(test, true, false, false);
@@ -4829,6 +4898,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_notification_callbacks_test),
 	KUNIT_CASE(v27_idle_linear_element_geometry_test),
 	KUNIT_CASE(v27_idle_flush_notch_geometry_test),
+	KUNIT_CASE(v27_idle_flush_scaled_mode_test),
 	KUNIT_CASE(v27_clear_start_invalidates_slot0_test),
 	KUNIT_CASE(v27_primary_only_and_clear_flush_test),
 	KUNIT_CASE(v27_idle_edr_skip_test),
