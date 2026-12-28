@@ -2905,10 +2905,12 @@ mod suite {
             fw::debugfs_used_len(&[1, 2, 3]) => 3,
         );
         // The debugfs `power` file shows the effort word the driver publishes.
-        for id in [0x6050, 0x8142, 0x8152] {
-            let spec = ok!(chip::lookup_by_id(id));
-            eqs!(fw::debugfs_effort_offset(spec) => fw::region_c_effort_offset(spec));
+        for id in [0x6040, 0x6041, 0x6050, 0x8140, 0x8142, 0x8152] {
+            let spec = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(id)), [27, 2, 0]);
+            eqs!(fw::debugfs_effort_offset(spec) => 0xe8,
+                 fw::region_c_effort_offset(spec) => 0xe8);
         }
+        eqs!(fw::region_c_effort_offset(ok!(chip::lookup_by_id(0x8140))) => 0xe4);
         let mut bufs = fw::DebugfsBuffers::empty();
         checks!(!bufs.online);
         bufs.online = true;

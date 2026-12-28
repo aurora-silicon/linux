@@ -201,7 +201,9 @@ impl kernel::debugfs::Writer for PowerDebugView {
             u8::from(spec.is_j813_forms()),
             u8::from(self.0.gating_held.load(Ordering::Relaxed)),
         )?;
-        if !spec.is_m5_family() {
+        // Both 26B123 SKSM layouts publish effort. Only M5 has the status
+        // configuration and thermal policy decoded below.
+        if !spec.is_m5_family() && !spec.is_sksm_v26b123() {
             return Ok(());
         }
         let effort_off = debugfs_effort_offset(spec);
@@ -210,7 +212,7 @@ impl kernel::debugfs::Writer for PowerDebugView {
             let (budget_mw, effort) = unsafe {
                 if g.policy_cacheable {
                     // The budget (0x88) and the effort (0xe8) are in two cache lines.
-                    shim::flush_inval_range(g.policy_ptr.add(0x80), 128);
+                    shim::flush_inval_range(g.policy_ptr.add(0x80), effort_off + 4 - 0x80);
                 }
                 let budget_mw = u32::from_le(
                     g.policy_ptr.add(M5_REGION_C_POWER_BUDGET).cast::<u32>().read_volatile(),
@@ -220,6 +222,9 @@ impl kernel::debugfs::Writer for PowerDebugView {
                 (budget_mw, effort)
             };
             writeln!(f, "region_c_budget_mw={} region_c_effort={:#x}", budget_mw, effort)?;
+        }
+        if !spec.is_m5_family() {
+            return Ok(());
         }
         let [en_off, tgt_off, rsn_off] = m5_status_cfg_target_offsets(spec.is_j813_forms());
         if !g.status_cfg_ptr.is_null() && g.status_cfg_len >= rsn_off + 4 {
