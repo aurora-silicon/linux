@@ -435,6 +435,7 @@ struct apple_pcie {
     void *t6050_port, *t6050_dart, *piodma_supplier;
     unsigned long t6050_parked, t6050_keep, t6050_replace;
     unsigned long t6050_cg_held, t6050_cold_lost;
+    bool t6050_early_tried;
 };
 static bool s2idle_keep_link = true;
 static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
@@ -497,6 +498,14 @@ static void apple_pcie_t6050_disable_cg(struct apple_pcie_port *port)
 static void apple_pcie_t6050_enable_cg(struct apple_pcie_port *port)
 {
     (void)port;
+}
+static void apple_pcie_t6050_wake_kept_children(struct apple_pcie *pcie)
+{
+    (void)pcie;
+}
+static void apple_pcie_t6050_park_kept(struct apple_pcie *pcie)
+{
+    (void)pcie;
 }
 struct pci_host_bridge;
 struct pci_bus {

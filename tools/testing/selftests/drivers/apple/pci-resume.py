@@ -22,13 +22,17 @@ static int pm_suspend_target_state = PM_SUSPEND_MEM;
 #define PCI_SLOT(x) (((x) >> 3) & 31)
 #define PCI_FUNC(x) ((x) & 7)
 struct pci_dev;
+struct device { struct sdhci_pci_chip *chip; struct pci_dev *owner; };
 struct pci_bus {
   struct pci_dev *self;
+  struct pci_dev *slot_dev;
 };
 struct pci_dev {
   struct pci_bus *bus;
   int devfn, error_state, current_state, pm_cap;
   struct pci_bus *subordinate;
+  bool state_saved, present, rpm_resumed;
+  struct device dev;
 };
 struct apple_pcie_port {
   int idx;
@@ -40,11 +44,16 @@ struct apple_pcie_port {
   unsigned int saved_intmask, saved_rid2sid[4];
   unsigned long adopted_slots;
 };
+struct apple_pcie_hw_stub {
+  bool adopt_link;
+};
 struct apple_pcie {
+  const struct apple_pcie_hw_stub *hw;
+  bool managed_sids;
   struct apple_pcie_port *t6050_port;
   bool t6050_woke, t6050_warm_done, t6050_keep_alive, t6050_lost, t6050_down;
   unsigned long t6050_cold_lost, t6050_keep, t6050_parked, t6050_cg_held;
-  bool t6050_keep_early;
+  bool t6050_keep_early, t6050_early_tried;
   bool t8122_native, cio_dart, cio_prepared, t6050_dart, hib_l1ss_held;
   unsigned long t6050_cold_noirq, t6050_rescan, t6050_replace, t6050_missing;
   unsigned long t6050_rp_restored;
@@ -57,9 +66,49 @@ struct pci_host_bridge {
   struct pci_bus *bus;
   bool (*resume_config_unavailable)(struct pci_host_bridge *, struct pci_dev *);
 };
+static const struct apple_pcie_hw_stub adopted_hw = { .adopt_link = true };
 static struct apple_pcie_port ports[] = {{0, false}, {1, true}};
-static struct apple_pcie host;
+static struct apple_pcie host = { .hw = &adopted_hw };
 static struct pci_host_bridge bridge;
+static unsigned int kept_saves, kept_disconnects, kept_rpm_wakes, kept_slot_refs;
+static struct pci_host_bridge *pci_host_bridge_from_priv(struct apple_pcie *p) { return &bridge; }
+#define PCI_DEVFN(slot, fn) (((slot) << 3) | (fn))
+static struct pci_dev *pci_get_slot(struct pci_bus *b, unsigned int devfn) {
+  if (b && b->slot_dev && (unsigned int)b->slot_dev->devfn == devfn) {
+    kept_slot_refs++;
+    return b->slot_dev;
+  }
+  return NULL;
+}
+#define pci_dev_put(p) do { assert(kept_slot_refs > 0); kept_slot_refs--; } while (0)
+static void pci_walk_bus(struct pci_bus *b, int (*cb)(struct pci_dev *, void *), void *data) {
+  if (b && b->slot_dev)
+    cb(b->slot_dev, data);
+}
+static bool pci_device_is_present(struct pci_dev *d) {
+  return d && d->present && d->error_state != 3;
+}
+static int pci_dev_set_disconnected(struct pci_dev *d, void *unused) {
+  (void)unused;
+  d->error_state = 3;
+  kept_disconnects++;
+  return 0;
+}
+static int kept_pci_save_state(struct pci_dev *d) {
+  assert(d && d->present && !d->state_saved);
+  d->state_saved = true;
+  kept_saves++;
+  return 0;
+}
+#define pci_save_state(d) kept_pci_save_state(d)
+static int pm_runtime_resume(struct device *d) {
+  if (d && d->owner)
+    d->owner->rpm_resumed = true;
+  kept_rpm_wakes++;
+  return 0;
+}
+#define apple_pcie_hib_recheck_l1ss(p) 0
+#define apple_pcie_hib_resume(d, s, b) 0
 #define list_for_each_entry(p, head, field) for (p = ports; p < ports + 2; p++)
 #define dev_dbg(...) ((void)0)
 #define apple_pcie_t6050_park_port(p, port) do { \
@@ -202,7 +251,6 @@ static struct sdhci_pci_fixes sdhci_gl9755;
 #define mmc_gpio_set_cd_wake(m, on) assert(0)
 #define mmc_retune_timer_stop(m) ((void)0)
 #define sdhci_enable_irq_wakeups(h) false
-struct device { struct sdhci_pci_chip *chip; };
 #define PM_SUSPEND_ON 0
 #define PM_SUSPEND_TO_IDLE 1
 #define apple_pcie_lookup(d) (&host)
@@ -266,9 +314,9 @@ typedef uint16_t u16;
 #define PCI_D0 0
 #define PCI_PM_CTRL 4
 #define PCI_PM_CTRL_STATE_MASK 3
-static struct pci_host_bridge *pci_host_bridge_from_priv(struct apple_pcie *p) { return &bridge; }
 #define pci_get_domain_bus_and_slot(...) \
   ((void)bridge, fault == NO_ROOT ? NULL : (++refs, &root_port))
+#undef pci_dev_put
 #define pci_dev_put(p) assert(refs-- == 1)
 #define pm_runtime_resume_and_get(d) (fault == PM_ERROR ? -EIO : (holds++, 0))
 #define pm_runtime_put(d) assert(holds-- == 1)
@@ -337,6 +385,7 @@ COLD = r"""
 #define pm_runtime_put_sync_suspend(d) pm_runtime_put(d)
 #define pm_runtime_enable(d) assert(0)
 #define kfree(p) ((void)0)
+#undef pci_save_state
 #define pci_save_state(d) 0
 #define pci_store_saved_state(d) true
 #define pci_load_saved_state(d, s) ((void)0)
@@ -970,6 +1019,65 @@ int main(void) {
   printf("PASS %u routing cases, %u matching endpoints, opt-out default "
          "preserved\n",
          checked, matched);
+
+  /* Pre-SMC suspend park: save valid config before parking, skip dead config
+   * save, wake kept children in prepare, and recover on aborted suspend.
+   */
+  struct pci_bus k_root = {}, k_sub = {};
+  struct pci_dev k_rp = {.bus = &k_root, .devfn = PCI_DEVFN(1, 0),
+                         .subordinate = &k_sub, .present = true};
+  struct pci_dev k_ep = {.bus = &k_sub, .devfn = PCI_DEVFN(0, 0),
+                         .present = true};
+  k_ep.dev.owner = &k_ep;
+  k_rp.dev.owner = &k_rp;
+  k_root.slot_dev = &k_rp;
+  k_sub.slot_dev = &k_ep;
+  bridge.bus = &k_root;
+  host.hw = &adopted_hw;
+  ports[1].pwren = true;
+  ports[1].link_failed = false;
+  host.t6050_down = host.t6050_lost = false;
+  host.t6050_keep = BIT(1);
+  host.t6050_keep_early = true;
+  host.t6050_parked = host.t6050_cold_lost = host.t6050_replace = 0;
+  host.t6050_early_tried = false;
+  pm_suspend_target_state = PM_SUSPEND_MEM;
+  kept_saves = kept_disconnects = kept_rpm_wakes = kept_slot_refs = 0;
+  assert(apple_pcie_prepare(NULL) == 0);
+  assert(kept_rpm_wakes == 1 && k_ep.rpm_resumed && kept_slot_refs == 0);
+  /* s2idle must not park the kept port in apple_pcie_suspend(). */
+  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+  assert(apple_pcie_suspend(NULL) == 0);
+  assert(!host.t6050_parked && !kept_saves);
+  /* Deep sleep parks in suspend with valid config saved before SMC sleep. */
+  pm_suspend_target_state = PM_SUSPEND_MEM;
+  assert(apple_pcie_suspend(NULL) == 0);
+  assert(host.t6050_parked == BIT(1) && kept_saves == 2 && !kept_disconnects);
+  assert(k_ep.state_saved && k_rp.state_saved && !host.t6050_replace);
+  assert(kept_slot_refs == 0);
+  /* Aborted suspend (resume_early skipped): apple_pcie_resume() unparks once. */
+  wakes = failures = irqs = 0;
+  fail_link = false;
+  host.t6050_cold_lost = BIT(1);
+  assert(apple_pcie_resume(NULL) == 0);
+  assert(wakes == 1 && !failures && !host.t6050_parked && host.t6050_early_tried);
+  /* Second resume when early already ran and failed does not retry twice. */
+  host.t6050_parked = host.t6050_cold_lost = BIT(1);
+  wakes = failures = irqs = 0;
+  assert(apple_pcie_resume(NULL) == 0);
+  assert(wakes == 0 && !failures);
+  /* Dead function before park: do not save 0xffffffff, mark disconnected/replace. */
+  k_ep.state_saved = k_rp.state_saved = false;
+  k_ep.present = false;
+  k_ep.error_state = pci_channel_io_normal;
+  host.t6050_parked = host.t6050_cold_lost = host.t6050_replace = 0;
+  kept_saves = kept_disconnects = 0;
+  assert(apple_pcie_suspend(NULL) == 0);
+  assert(host.t6050_parked == BIT(1) && kept_saves == 1 && kept_disconnects == 1);
+  assert(!k_ep.state_saved && k_rp.state_saved && host.t6050_replace == BIT(1));
+  assert(pci_dev_is_disconnected(&k_ep) && kept_slot_refs == 0);
+  bridge.bus = &root;
+  puts("PASS pre-SMC kept-port save/park/wake/abort cases");
 }
 """
 
@@ -1003,9 +1111,14 @@ def main():
     host += function(source, "static int apple_pcie_t6050_cold_wake(")
     host += function(source, "static void apple_pcie_t6050_train_removed(")
     host += function(source, "static void apple_pcie_t6050_finish_removed(")
+    host += function(source, "static int apple_pcie_t6050_save_kept_dev(")
+    host += function(source, "static void apple_pcie_t6050_save_kept(")
+    host += function(source, "static void apple_pcie_t6050_wake_kept_children(")
     host += function(source, "static void apple_pcie_t6050_park_kept(")
     host += function(source, "static void apple_pcie_t6050_unpark_kept(")
     host += function(source, "static int apple_pcie_prepare(")
+    host += function(source, "static int apple_pcie_suspend(")
+    host += function(source, "static int apple_pcie_resume(")
     host += function(source, "static void apple_pcie_complete(")
     host += function(args.source / "include/linux/pci.h", "static inline bool pci_dev_is_disconnected(")
     host += REPLACEMENT

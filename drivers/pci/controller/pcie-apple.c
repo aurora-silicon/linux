@@ -736,6 +736,8 @@ struct apple_pcie {
 	unsigned long		t6050_cg_held;
 	/* Selected before the freeze for this sleep, even if the parameter changes */
 	bool			t6050_keep_early;
+	/* Early unpark already ran for this wake (avoids a second try in .resume) */
+	bool			t6050_early_tried;
 	/* Diagnostic: ports removed before the freeze, trained in noirq. */
 	unsigned long		t6050_cold_noirq;
 	/* Parked ports whose registers a firmware sleep has taken: not even their root port answers */
@@ -6973,11 +6975,84 @@ static void apple_pcie_t6050_park_port(struct apple_pcie *pcie, struct apple_pci
 	pcie->t6050_parked |= BIT(port->idx);
 }
 
+static int apple_pcie_t6050_save_kept_dev(struct pci_dev *dev, void *data)
+{
+	bool *lost = data;
+
+	if (dev->state_saved)
+		return 0;
+	if (!pci_device_is_present(dev)) {
+		pci_dev_set_disconnected(dev, NULL);
+		*lost = true;
+		return 0;
+	}
+	pci_save_state(dev);
+	return 0;
+}
+
+static void apple_pcie_t6050_save_kept(struct apple_pcie *pcie,
+				       struct apple_pcie_port *port)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct pci_dev *rp;
+	bool lost = false;
+
+	if (!bridge || !bridge->bus)
+		return;
+	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+	if (!rp)
+		return;
+	if (rp->subordinate)
+		pci_walk_bus(rp->subordinate, apple_pcie_t6050_save_kept_dev, &lost);
+	if (lost) {
+		pcie->t6050_replace |= BIT(port->idx);
+		dev_warn(pcie->dev,
+			 "port %d: kept function lost before park; skipping dead config save\n",
+			 port->idx);
+	}
+	if (!rp->state_saved && pci_device_is_present(rp))
+		pci_save_state(rp);
+	pci_dev_put(rp);
+}
+
+static void apple_pcie_t6050_wake_kept_children(struct apple_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct apple_pcie_port *port;
+
+	if (!bridge || !bridge->bus)
+		return;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		struct pci_dev *rp;
+		unsigned int devfn;
+
+		if (!(pcie->t6050_keep & BIT(port->idx)) ||
+		    (pcie->t6050_parked & BIT(port->idx)))
+			continue;
+		rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+		if (!rp)
+			continue;
+		if (rp->subordinate) {
+			for (devfn = 0; devfn < 8; devfn++) {
+				struct pci_dev *dev = pci_get_slot(rp->subordinate, devfn);
+
+				if (!dev)
+					continue;
+				pm_runtime_resume(&dev->dev);
+				pci_dev_put(dev);
+			}
+		}
+		pci_dev_put(rp);
+	}
+}
+
 /*
- * In this host's noirq suspend, before the radio's port goes down: the kept ports parked. The
- * PCI core's noirq suspend of their functions and root ports, which comes first (they are this
- * host's children), saved their config space and put them into D3hot with the link still up;
- * the PCI core restores that in its noirq resume, after apple_pcie_t6050_unpark_kept().
+ * Save config space of kept functions and their root port while the link is
+ * still live, then park the port before the SMC sleep policy runs in
+ * dpm_suspend() (with a fallback call in suspend_noirq). Marking state_saved
+ * here prevents pci_pm_suspend_noirq() from reading through the parked port or
+ * overwriting saved_config_space with all-ones, and the PCI core restores that
+ * saved state after apple_pcie_t6050_unpark_kept().
  */
 static void apple_pcie_t6050_park_kept(struct apple_pcie *pcie)
 {
@@ -6988,6 +7063,7 @@ static void apple_pcie_t6050_park_kept(struct apple_pcie *pcie)
 			continue;
 		/* A dark wake may have queued a scan without a POST yet. */
 		pcie->t6050_rescan &= ~BIT(port->idx);
+		apple_pcie_t6050_save_kept(pcie, port);
 		apple_pcie_t6050_park_port(pcie, port);
 		dev_dbg(pcie->dev, "port %d: parked for the sleep, its functions kept\n",
 			port->idx);
@@ -9626,6 +9702,7 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 		 * parked now, before the radio's, and from here a parked port's root port is not
 		 * read.
 		 */
+		pcie->t6050_early_tried = false;
 		apple_pcie_t6050_park_kept(pcie);
 		WRITE_ONCE(pcie->t6050_cold_lost, pcie->t6050_parked);
 		ret = apple_pcie_t6050_sleep_down(pcie);
@@ -10139,6 +10216,7 @@ static int apple_pcie_resume_early(struct device *dev)
 		apple_pcie_t6050_finish_removed(pcie);
 	/* T6050: the ports parked for the sleep, now that the SMC can power their endpoints */
 	if (pcie && pcie->t6050_parked) {
+		pcie->t6050_early_tried = true;
 		apple_pcie_t6050_unpark_kept(pcie, T6050_WAKE_EARLY);
 		apple_pcie_t6050_unpark_cold_early(pcie);
 		apple_pcie_t6050_hold_parked_pm(pcie);
@@ -12531,6 +12609,13 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 
 static int apple_pcie_resume(struct device *dev)
 {
+	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+
+	if (pcie && pcie->hw && pcie->hw->adopt_link && !pcie->t6050_early_tried &&
+	    (pcie->t6050_keep & pcie->t6050_parked)) {
+		pcie->t6050_early_tried = true;
+		apple_pcie_t6050_unpark_kept(pcie, T6050_WAKE_EARLY);
+	}
 	return apple_pcie_hib_resume(dev, "S2R", true);
 }
 
@@ -12781,6 +12866,9 @@ static int apple_pcie_prepare(struct device *dev)
 		}
 		mutex_unlock(&pcie->lock);
 	}
+	if (pcie && !pcie->managed_sids && pcie->hw && pcie->hw->adopt_link &&
+	    pm_suspend_via_firmware() && (pcie->t6050_keep & ~pcie->t6050_parked))
+		apple_pcie_t6050_wake_kept_children(pcie);
 	return 0;
 }
 
@@ -12788,6 +12876,11 @@ static int apple_pcie_suspend(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 
+	if (pcie && !pcie->managed_sids && pcie->hw && pcie->hw->adopt_link &&
+	    pm_suspend_via_firmware() && !READ_ONCE(pcie->t6050_down)) {
+		pcie->t6050_early_tried = false;
+		apple_pcie_t6050_park_kept(pcie);
+	}
 	if (pcie && apple_pcie_s2r_reinit(pcie) &&
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
 	    pm_suspend_target_state != PM_SUSPEND_ON)
