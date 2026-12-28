@@ -414,6 +414,11 @@ pub(crate) fn tier3_compute_slot_of(
         .position(|(&q, &s)| stamp != 0 && usize::from(q) == qi && s == stamp)
 }
 
+/// Whether work without progress since `since_ns` is lost, as firmware did not report a hang.
+pub(crate) const fn tier3_work_lost(now_ns: u64, since_ns: u64) -> bool {
+    now_ns.saturating_sub(since_ns) >= TIER3_RECOVERY_IDLE_MS as u64 * 1_000_000
+}
+
 /// Every DM queue: compute, then 3D, then TA.
 pub(crate) const TIER3_DM_QUEUES: usize = COMP_QUEUES + FS_QUEUES + 1;
 pub(crate) const TIER3_DM_FS: usize = COMP_QUEUES;

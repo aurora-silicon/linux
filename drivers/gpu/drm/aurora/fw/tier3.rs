@@ -289,7 +289,8 @@ impl Firmware {
     /// Hang-detection watchdog for Tier 3: logs a diagnostic snapshot if an in-flight
     /// compute or render stamp makes no progress past `hang_timeout_ms`, and queues
     /// `tier3_event_work` if firmware opened recovery phase 1, a recheck is due, or
-    /// telemetry rings need draining. Strictly diagnostic: never retires fences directly.
+    /// telemetry rings need draining. Never retires fences directly. Work that firmware neither
+    /// finishes nor reports for the longest time a client may ask for ends in a fail-stop.
     pub(super) fn check_tier3_progress(&self) {
         let rt = self.tier3.lock().clone();
         let Some(rt) = rt else { return; };
@@ -301,6 +302,7 @@ impl Firmware {
         let timeout_ns = u64::from(timeout_ms) * 1_000_000;
         let mut next: Option<u64> = None;
         let mut stalled = false;
+        let mut lost = false;
         for qi in 0..crate::v27_2_rt::COMP_QUEUES {
             let slot = rt.comp_slot(qi);
             let Some(since) = slot.progress_since() else {
@@ -309,6 +311,7 @@ impl Firmware {
             let deadline = since.saturating_add(timeout_ns);
             if now > deadline {
                 stalled = true;
+                lost |= crate::v27_2_rt::tier3_work_lost(now, since);
             } else {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
@@ -317,6 +320,7 @@ impl Firmware {
             let deadline = since.saturating_add(timeout_ns);
             if now > deadline {
                 stalled = true;
+                lost |= crate::v27_2_rt::tier3_work_lost(now, since);
             } else {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
@@ -328,6 +332,10 @@ impl Firmware {
             }
             if rt.recovery_phase_open() || rt.recheck_due() || rt.telemetry_rings_need_drain() {
                 queue_work(&self.tier3_event_work);
+            } else if lost && !rt.is_recovering() {
+                rt.abort_for_shutdown();
+                self.fail_stop("GPU work made no progress and firmware reported no hang");
+                return;
             }
             shim::delayed_work_arm(w, timeout_ms);
             return;
