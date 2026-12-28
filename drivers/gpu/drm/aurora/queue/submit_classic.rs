@@ -572,21 +572,8 @@ impl Queue {
                 ta_waited_kick = kick;
             }
         }
-        // SAFETY: `CL_R_TA_RING_OFF` lies in `rgc`; threshold & qstate lie inside `rg`.
-        unsafe {
-            push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work);
-            pipe.ta_head = ta_head;
-            core::ptr::write_volatile(
-                rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u64>(), stamp_val.to_le(),
-            );
-            core::ptr::write_volatile(
-                rg.cpu.add(CL_R_THRESHOLD_OFF + 8).cast::<u64>(), stamp_val.to_le(),
-            );
-            shim::dsb_sy();
-            core::ptr::write_volatile(
-                rg.cpu.add(CL_R_TA_QSTATE_OFF + 0x40).cast::<u32>(), ta_head.to_le(),
-            );
-        }
+        // SAFETY: `CL_R_TA_RING_OFF` covers a 256-entry ring in `rgc`.
+        unsafe { push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work) };
         let fs_head_before = pipe.fs_head;
         let mut fs_head = fs_head_before;
         if let Some((va, target, ev, kick)) = frag_comp_bar {
@@ -615,12 +602,25 @@ impl Queue {
                 );
             }
         }
-        // SAFETY: `CL_R_FS_RING_OFF` lies in `rgc`; `CL_R_FS_QSTATE_OFF` lies in `rg`.
+        // SAFETY: The FS ring lies in `rgc`. Both thresholds and queue states lie in `rg`.
         unsafe {
             push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
             push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, prefs.fs_work);
+            pipe.ta_head = ta_head;
             pipe.fs_head = fs_head;
+            core::ptr::write_volatile(
+                rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u64>(), stamp_val.to_le(),
+            );
+            core::ptr::write_volatile(
+                rg.cpu.add(CL_R_THRESHOLD_OFF + 8).cast::<u64>(), stamp_val.to_le(),
+            );
+            // Complete both rings' cache cleans before making either head visible.
             shim::dsb_sy();
+            core::ptr::write_volatile(
+                rg.cpu.add(CL_R_TA_QSTATE_OFF + 0x40).cast::<u32>(), ta_head.to_le(),
+            );
+            // Only the two write-combined head stores need ordering here.
+            shim::dsb_st();
             core::ptr::write_volatile(
                 rg.cpu.add(CL_R_FS_QSTATE_OFF + 0x40).cast::<u32>(), fs_head.to_le(),
             );
