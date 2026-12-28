@@ -2694,6 +2694,53 @@ mod suite {
     }
 
     #[test]
+    fn test_tier3_compute_turns() {
+        use v27_2_rt::{Tier3ComputeTurns, TIER3_COMPUTE_SHARED_NS, TIER3_HANDOVER_GRACE_NS};
+
+        let (long, draw, other) = (1u64, 2u64, 3u64);
+        let mut t = Tier3ComputeTurns::default();
+        checks!(!t.holds(long, 0, 0));
+
+        // The render waits for stamp 5. Only other VMs' long jobs make room for it.
+        t.note_waiting(draw, 5);
+        t.note_waiting(other, 9);
+        checks!(t.holds(long, 4, 0), t.holds(long, 4, TIER3_HANDOVER_GRACE_NS * 9));
+        checks!(!t.holds(draw, 4, 0), t.holds(long, 5, 100));
+
+        // One render, then one long job, even if the next render already waits again.
+        t.rendered(other);
+        checks!(t.holds(long, 5, 200));
+        t.rendered(draw);
+        t.note_waiting(draw, 6);
+        checks!(!t.holds(long, 5, 300));
+        t.computed(draw, false, 300);
+        checks!(!t.holds(long, 5, 300));
+        t.computed(long, true, 300);
+        checks!(t.holds(long, 5, 300));
+
+        // A render that never comes loses its turn after the grace time.
+        checks!(
+            t.holds(long, 6, 400),
+            t.holds(long, 6, 399 + TIER3_HANDOVER_GRACE_NS),
+            !t.holds(long, 6, 400 + TIER3_HANDOVER_GRACE_NS),
+            !t.holds(long, 6, 400)
+        );
+        t.note_waiting(draw, 7);
+        t.remove(draw);
+        checks!(!t.holds(long, 6, 500));
+
+        // One VM alone never shares the queue. Two do, until one of them is gone for a while.
+        let mut t = Tier3ComputeTurns::default();
+        t.computed(long, true, 10);
+        t.computed(long, true, 20);
+        checks!(!t.shared(20));
+        t.computed(draw, false, 30);
+        t.computed(long, true, 40);
+        checks!(t.shared(40), t.shared(39 + TIER3_COMPUTE_SHARED_NS));
+        checks!(!t.shared(40 + TIER3_COMPUTE_SHARED_NS));
+    }
+
+    #[test]
     fn test_tier3_render_handover_fairness() {
         use v27_2_rt::{Tier3RenderHandover, TIER3_HANDOVER_GRACE_NS};
 

@@ -474,6 +474,8 @@ pub(crate) struct Vm {
     last_submit: AtomicU64,
     /// When this VM's turn with its ASID began, by `fence::now_ns`.
     asid_since: AtomicU64,
+    /// Whether the last compute job to retire was a long one (`v27_2_rt::TIER3_LONG_COMPUTE_NS`).
+    pub(crate) long_compute: AtomicBool,
     ledger: Arc<gem::Ledger>,
     file_mem: Arc<gem::FileMem>,
     quarantined: AtomicBool,
@@ -627,6 +629,7 @@ impl Vm {
                 residency: Residency::new(),
                 last_submit: AtomicU64::new(0),
                 asid_since: AtomicU64::new(0),
+                long_compute: AtomicBool::new(false),
                 ledger: ledger.clone(),
                 file_mem: file_mem.clone(),
                 quarantined: AtomicBool::new(false),
