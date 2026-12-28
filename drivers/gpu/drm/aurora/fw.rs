@@ -13465,8 +13465,8 @@ impl Firmware {
         u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) })
     }
 
-    /// Arm the hang-detection watchdog. Strictly detects stalled/hung commands
-    /// (never retires fences or polls completion; completion is IRQ-only).
+    /// Arm the progress watchdog. For Tier 3, late completion checks run
+    /// in the event worker and use the same retirement gates as IRQ service.
     pub(crate) fn arm_progress_watchdog(&self) {
         let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
         if !w.is_null() && self.is_healthy() {
@@ -13477,11 +13477,12 @@ impl Firmware {
         }
     }
 
-    /// Hang-detection watchdog for Tier 3: logs a diagnostic snapshot if an in-flight
-    /// compute or render stamp makes no progress past `hang_timeout_ms`, and queues
-    /// `tier3_event_work` if firmware opened recovery phase 1, a recheck is due, or
-    /// telemetry rings need draining. Strictly diagnostic: never retires fences directly.
+    /// The fast recheck timer stops at the progress deadline. A late cursor
+    /// advance need not interrupt, so service expired queues even in phase 0.
+    /// Only the event worker may act on recovery records here.
     fn check_tier3_progress(&self) {
+        use crate::v27_2_abi::{watchdog_action, WatchdogAction};
+
         let rt = self.tier3.lock().clone();
         let Some(rt) = rt else { return; };
         if !rt.healthy.load(Ordering::Acquire) {
@@ -13490,42 +13491,38 @@ impl Firmware {
         let now = crate::fence::now_ns();
         let timeout_ms = crate::module_parameters::hang_timeout_ms.value().max(1);
         let timeout_ns = u64::from(timeout_ms) * 1_000_000;
-        let mut next: Option<u64> = None;
-        let mut stalled = false;
-        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
-            let slot = rt.comp_slot(qi);
-            let Some(since) = slot.progress_since() else {
-                continue;
-            };
-            let deadline = since.saturating_add(timeout_ns);
-            if now > deadline {
-                stalled = true;
-            } else {
-                next = Some(next.map_or(deadline, |n| n.min(deadline)));
-            }
-        }
-        if let Some(since) = rt.render_slot().progress_since() {
-            let deadline = since.saturating_add(timeout_ns);
-            if now > deadline {
-                stalled = true;
-            } else {
-                next = Some(next.map_or(deadline, |n| n.min(deadline)));
-            }
-        }
-        let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
-        if stalled {
-            if let Some(dev) = self.dev() {
-                rt.log_stall_diagnostics(dev, timeout_ms);
-            }
-            if rt.recovery_phase_open() || rt.recheck_due() || rt.telemetry_rings_need_drain() {
+        let compute = (0..crate::v27_2_rt::COMP_QUEUES)
+            .map(|qi| rt.comp_slot(qi).progress_since());
+        let progress = Iterator::chain(compute, [rt.render_slot().progress_since()]);
+        let delay_ns = match watchdog_action(progress, now, timeout_ns) {
+            WatchdogAction::Idle => return,
+            WatchdogAction::Arm(ns) => ns,
+            WatchdogAction::Service(ns) => {
+                if let Some(dev) = self.dev() {
+                    rt.log_stall_diagnostics(dev, timeout_ms);
+                }
+                if let Some(_gate) = self.try_enter_kick_gate() {
+                    if self.is_healthy() && !self.stopped() {
+                        let result = rt.remind_stalled_render(now, timeout_ns);
+                        if let (Err(err), Some(dev)) = (result, self.dev()) {
+                            dev_warn!(dev, "Tier 3 render doorbell retry failed: {:?}\n", err);
+                        }
+                    }
+                }
                 queue_work(&self.tier3_event_work);
+                ns
             }
-            shim::delayed_work_arm(w, timeout_ms);
-            return;
-        }
-        if let Some(deadline) = next {
-            let ms = deadline.saturating_sub(now).div_ceil(1_000_000).max(1);
-            shim::delayed_work_arm(w, u32::try_from(ms).unwrap_or(u32::MAX));
+        };
+        let work = load_ptr(&self.progress_watchdog);
+        if delay_ns < timeout_ns {
+            // Diagnostics and the reminder may have used part of the interval.
+            // A concurrent submit can already have queued a full timeout.
+            let spent = crate::fence::now_ns().saturating_sub(now);
+            let left = delay_ns.saturating_sub(spent).max(1);
+            let ms = u32::try_from(left.div_ceil(1_000_000)).unwrap_or(timeout_ms);
+            shim::delayed_work_mod(work, ms);
+        } else {
+            shim::delayed_work_arm(work, timeout_ms);
         }
     }
 

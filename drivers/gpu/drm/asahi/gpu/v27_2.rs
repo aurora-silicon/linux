@@ -873,8 +873,16 @@ impl RootV27_2 {
 
     pub(crate) fn log_timeout(&self, dev: &device::Device) {
         Self::log_queue(dev, "compute", &self.boot.positions, &self.boot.queue, &self.boot.event);
-        for (name, queue) in ["tiler", "fragment"].into_iter().zip(&self.render_queues) {
+        for (dm, name) in [(TILER, "tiler"), (FRAGMENT, "fragment")] {
+            let queue = &self.render_queues[dm];
             Self::log_queue(dev, name, &queue.positions, &queue.queue, &queue.event);
+            // Submission ring positions are distinct from the DM retirement cursor.
+            // The consumer can move while we sample them.
+            let indices = &self.channels[2 * (3 * RENDER_GROUP + dm)];
+            let consumer = Self::firmware_word(indices, 0);
+            let producer = Self::firmware_word(indices, 0x20);
+            dev_err!(dev, "GPU: {} submission ring consumer={:?} producer={:?} announced={}\n",
+                     name, consumer, producer, self.render_queue_announced(dm));
         }
         let (generation, phase) = (self.halt_count(), self.recovery_phase());
         let (snapshot, entries) = self.recovery_snapshot();
@@ -965,16 +973,24 @@ impl RootV27_2 {
     ///   stop words from +0x614; +0x25c: kick slots at +0x8 + 0x30 * slot, stop words from
     ///   +0xc40), and the recovery record (directory +0x26c: +0x0 state, +0x20..+0x2c the
     ///   attribution {valid, kick slot, flag, data master}, +0x40 the reason).
-    pub(crate) fn log_render_recovery(&self, dev: &device::Device, stamps: [u32; 2]) {
-        for (dm, name) in [(TILER, "tiler"), (FRAGMENT, "fragment")] {
+    pub(crate) fn log_render_recovery(
+        &self, dev: &device::Device, tiler: u32, fragment: Option<u32>,
+    ) {
+        for (dm, name, stamp) in [(TILER, "tiler", Some(tiler)), (FRAGMENT, "fragment", fragment)] {
+            // A reserved stamp has no firmware record until its work is published.
+            // The same index may still describe an older render.
+            let Some(stamp) = stamp else {
+                dev_err!(dev, "GPU: render recovery: fragment pending, unpublished\n");
+                continue;
+            };
             let queue = &self.render_queues[dm];
-            let index = ((stamps[dm] >> 8) & 0x7f) as usize;
+            let index = ((stamp >> 8) & 0x7f) as usize;
             let at = QUEUE_RECORDS + index * QUEUE_RECORD_BYTES;
             let (record, _) = Self::nonzero_words(&queue.queue, at, at + QUEUE_RECORD_BYTES, 22);
             dev_err!(dev, "GPU: render recovery: {} queue record {} {:x?}; stamp {:#x}, firmware \
                            stamp {:#x}, awaited {:#x}\n",
                      name, index, &record[..], queue.event.current_noncoherent().raw(),
-                     queue.event.current_fw_noncoherent().raw(), stamps[dm]);
+                     queue.event.current_fw_noncoherent().raw(), stamp);
         }
         let [ta, three_d, recovery] = self.render_records;
         for (name, owner, from, to) in [

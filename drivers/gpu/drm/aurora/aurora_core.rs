@@ -13705,6 +13705,79 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_render_reminder_once_per_stall() {
+        use v27_2_rt::tier3_render_reminder_due as due;
+
+        checks!(!due(10, None, 19, 10), due(10, None, 20, 10));
+        checks!(!due(10, Some(10), 30, 10), !due(25, Some(10), 30, 10));
+        checks!(due(25, Some(10), 35, 10), !due(36, Some(10), 35, 10));
+    }
+
+    #[test]
+    fn test_tier3_render_reminder_only_for_unread_submissions() {
+        use v27_2_rt::tier3_unread_submission as unread;
+
+        checks!(unread(0, 1, 0), unread(0, 0, 1), !unread(0, 3, 3));
+        checks!(!unread(0, u32::MAX, 0), !unread(0, 0, u32::MAX));
+        for phase in [1, 2, 3, u32::MAX] {
+            checks!(!unread(phase, 1, 0));
+        }
+    }
+
+    #[test]
+    fn test_tier3_recovery_generation_across_passes() {
+        use v27_2_rt::tier3_allow_round as allow;
+
+        // No prior answer on a fresh boot, even if firmware starts at zero.
+        checks!(allow(None, 0, 0), allow(None, u64::MAX, 0));
+        // Same worker during drain and a later pass with a fresh round budget.
+        checks!(!allow(Some(7), 7, 1), !allow(Some(7), 7, 0));
+        checks!(allow(Some(7), 8, 1), allow(Some(u64::MAX), 0, 0));
+        checks!(allow(Some(0), 1 << 32, 0), allow(Some(3), 4, 3));
+        checks!(!allow(Some(4), 5, 4));
+    }
+
+    #[test]
+    fn test_tier3_late_recovery_requeue() {
+        use v27_2_rt::{tier3_recheck_due, tier3_service_again};
+
+        // The stamp predated the cursor. Phase 1 opens without another event
+        // after the last recovery check, at or beyond the watchdog deadline.
+        for pending in [true, false] {
+            let expired = || tier3_recheck_due(true, pending, Some(100), 110, 10);
+            checks!(!tier3_service_again(false, false, true, 0, expired));
+            checks!(tier3_service_again(false, false, true, 1, expired));
+            checks!(!tier3_service_again(false, false, false, 1, expired));
+            checks!(!tier3_service_again(true, true, true, 1, expired));
+            for phase in [2, 3, u32::MAX] {
+                checks!(!tier3_service_again(false, false, true, phase, expired));
+            }
+        }
+        checks!(tier3_service_again(false, true, true, 0, || false));
+        checks!(tier3_service_again(false, false, true, 0, || true));
+    }
+
+    #[test]
+    fn test_tier3_render_watchdog_handoff() {
+        use v27_2_abi::{watchdog_action, WatchdogAction};
+
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+        g.push_render(1, 2, 2);
+        let since = Some(100);
+        let now = 110;
+        let timeout = 10;
+        checks!(!v27_2_rt::tier3_recheck_due(true, g.render_outstanding(), since, now, timeout));
+        assert_eq!(watchdog_action([None, since].into_iter(), now, timeout),
+                   WatchdogAction::Service(timeout));
+        // Service may see the stamp before the fragment cursor. Only the second
+        // sample authorizes completion, even if neither generates an interrupt.
+        eqs!(g.completed_render(2, 1, 1) => (0, true));
+        checks!(g.render_outstanding());
+        eqs!(g.completed_render(2, 2, 1) => (1, false));
+        checks!(!g.render_outstanding());
+    }
+
+    #[test]
     fn test_tier3_compute_partial_wakeup_recheck() {
         let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
         checks!(!g.compute_outstanding());

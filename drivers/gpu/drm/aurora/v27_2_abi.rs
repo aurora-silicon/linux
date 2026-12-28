@@ -231,6 +231,40 @@ pub(crate) const fn command_timeout_action(phase: u32) -> TimeoutAction {
     }
 }
 
+/// Once the fast completion rechecks expire, hand the queue back to the
+/// normal event worker even if there was no interrupt or recovery report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WatchdogAction {
+    Idle,
+    Arm(u64),
+    /// Service expired queues now and check again after this many nanoseconds.
+    Service(u64),
+}
+
+pub(crate) fn watchdog_action(
+    progress: impl Iterator<Item = Option<u64>>,
+    now: u64,
+    timeout_ns: u64,
+) -> WatchdogAction {
+    // Each queue has its own last progress time. Servicing a stalled queue
+    // must not restart the deadline of a younger one.
+    let mut expired = false;
+    let mut next = None;
+    for since in progress.flatten() {
+        let left = timeout_ns.saturating_sub(now.saturating_sub(since));
+        if left == 0 {
+            expired = true;
+        } else {
+            next = Some(next.map_or(left, |ns: u64| ns.min(left)));
+        }
+    }
+    if expired {
+        WatchdogAction::Service(next.unwrap_or(timeout_ns))
+    } else {
+        next.map_or(WatchdogAction::Idle, WatchdogAction::Arm)
+    }
+}
+
 /// A further recovery round while stopped work drains must carry a new generation; the same
 /// generation again means the host misread the handshake.
 pub(crate) const fn new_round(previous: Option<u64>, generation: u64) -> bool {
@@ -2646,6 +2680,32 @@ mod tests {
         let mut a = Attribution::default();
         a.add(0x7, 0x7900, None, unretired);
         assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn watchdog_services_stalled_queues_after_fast_rechecks_end() {
+        use WatchdogAction::*;
+        let action = |queues: [Option<u64>; 2], now| watchdog_action(queues.into_iter(), now, 10);
+        assert_eq!(action([None, None], 20), Idle);
+        assert_eq!(action([Some(18), Some(10)], 19), Arm(1));
+        assert_eq!(action([None, Some(10)], 20), Service(10));
+        assert_eq!(action([Some(18), Some(10)], 21), Service(7));
+        assert_eq!(action([Some(10), None], 21), Service(10));
+        assert_eq!(action([Some(u64::MAX - 2), None], u64::MAX - 1), Arm(9));
+    }
+
+    #[test]
+    fn watchdog_keeps_the_next_queue_deadline_after_service() {
+        use WatchdogAction::*;
+        let action = |queues: [Option<u64>; 5]| watchdog_action(queues.into_iter(), 20, 10);
+        // Four compute queues and the render queue. Queue order is immaterial.
+        assert_eq!(action([None, None, None, Some(10), Some(12)]), Service(2));
+        assert_eq!(action([Some(18), Some(11), None, Some(10), Some(15)]), Service(1));
+        assert_eq!(action([Some(12), None, Some(11), None, Some(9)]), Service(1));
+        assert_eq!(action([None, None, None, Some(9), Some(10)]), Service(10));
+        assert_eq!(action([Some(15), None, Some(12), None, None]), Arm(2));
+        // The progress timestamp may be sampled after the clock.
+        assert_eq!(action([None, None, None, Some(21), Some(10)]), Service(10));
     }
 
     #[test]
