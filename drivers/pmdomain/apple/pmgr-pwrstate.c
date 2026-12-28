@@ -5,6 +5,7 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitops.h>
 #include <linux/bitfield.h>
 #include <linux/debugfs.h>
@@ -159,22 +160,31 @@ static bool apple_pmgr_ps_linux_owned(const struct apple_pmgr_ps *ps)
 
 static void apple_pmgr_ps_iounmap(void *base)
 {
-	iounmap((void __iomem *)base);
+	iounmap((void __iomem __force *)base);
+}
+
+static bool apple_pmgr_is_t8103_machine(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmgr_is_t8103_machine);
+	return of_machine_is_compatible("apple,t8103");
 }
 
 /*
  * On T8103, neither the boot loader nor display firmware programs the AFC/AIU
  * fabric bridges of disp0 (reg[39], 0x232000000) and dispext (reg[44],
  * 0x272000000), and both reset to hardware defaults whenever ps_disp0_fe or
- * ps_dispext_fe power-gates. Map them non-posted because posted writes to
- * Apple fabric bridges can raise an SError.
+ * ps_dispext_fe power-gates. Gate strictly on apple,t8103 machine compatibility
+ * so newer SoCs carrying apple,t8103-pmgr-pwrstate as a fallback compatible
+ * never touch T8103 physical bridge windows, and map non-posted because posted
+ * writes to Apple fabric bridges can raise an SError.
  */
 static phys_addr_t apple_pmgr_t8103_idle_bridge_addr(struct device_node *node,
 						     u32 offset, const char *name)
 {
 	struct resource res;
 
-	if (!of_device_is_compatible(node, "apple,t8103-pmgr-pwrstate") ||
+	if (!apple_pmgr_is_t8103_machine() ||
+	    !of_device_is_compatible(node, "apple,t8103-pmgr-pwrstate") ||
 	    !node->parent || of_address_to_resource(node->parent, 0, &res) ||
 	    res.start != APPLE_PMGR_T8103_PMGR_BASE)
 		return 0;
@@ -186,15 +196,23 @@ static phys_addr_t apple_pmgr_t8103_idle_bridge_addr(struct device_node *node,
 }
 
 static void __iomem *apple_pmgr_ps_map_idle_bridge(struct device *dev,
-						   phys_addr_t pa)
+						   phys_addr_t pa,
+						   const char *name)
 {
-	void __iomem *base = ioremap_np(pa, APPLE_PMGR_T8103_BRIDGE_SIZE);
+	void __iomem *base;
 
-	if (!base)
+	if (!devm_request_mem_region(dev, pa, APPLE_PMGR_T8103_BRIDGE_SIZE, name))
 		return NULL;
+	base = ioremap_np(pa, APPLE_PMGR_T8103_BRIDGE_SIZE);
+	if (!base) {
+		devm_release_mem_region(dev, pa, APPLE_PMGR_T8103_BRIDGE_SIZE);
+		return NULL;
+	}
 	if (devm_add_action_or_reset(dev, apple_pmgr_ps_iounmap,
-				     (void __force *)base))
+				     (void __force *)base)) {
+		devm_release_mem_region(dev, pa, APPLE_PMGR_T8103_BRIDGE_SIZE);
 		return NULL;
+	}
 	return base;
 }
 
@@ -210,14 +228,18 @@ static void apple_pmgr_ps_init_idle_bridge(struct device *dev,
 	pa = apple_pmgr_t8103_idle_bridge_addr(node, ps->offset, name);
 	if (!pa)
 		return;
-	ps->idle_bridge = apple_pmgr_ps_map_idle_bridge(dev, pa);
+	ps->idle_bridge = apple_pmgr_ps_map_idle_bridge(dev, pa, name);
 	if (!ps->idle_bridge)
 		dev_warn(dev, "PS %s: failed to map idle bridge %pa\n", name, &pa);
 }
 
 static void apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 {
-	u32 reg, val;
+	const u32 active_mask = APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_PS_LEVELS |
+				APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET |
+				APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_BUSY;
+	bool restore_auto = false;
+	u32 reg, cur, val;
 
 	if (!ps->idle_bridge)
 		return;
@@ -228,6 +250,27 @@ static void apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 	    (reg & (APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET |
 		    APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_BUSY)))
 		return;
+	if (reg & APPLE_PMGR_AUTO_ENABLE) {
+		u32 hold = reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS |
+				   APPLE_PMGR_BUSY);
+
+		/*
+		 * Temporarily disable hardware auto-PM and wait for ALL_ON so
+		 * the domain cannot auto-gate during non-posted bridge MMIO.
+		 */
+		if (regmap_write(ps->regmap, ps->offset, hold))
+			return;
+		if (regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						    (cur & active_mask) ==
+							APPLE_PMGR_PS_ALL_ON,
+						    1, APPLE_PMGR_PS_SET_TIMEOUT)) {
+			regmap_write(ps->regmap, ps->offset,
+				     hold | APPLE_PMGR_AUTO_ENABLE);
+			return;
+		}
+		reg = hold;
+		restore_auto = true;
+	}
 
 	/* Enable the AFC/AIU idle masks before the master bridge gate (+0x400). */
 	val = readl(ps->idle_bridge + APPLE_PMGR_BRIDGE_IDLE_EN);
@@ -244,6 +287,14 @@ static void apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 	if ((val & APPLE_PMGR_BRIDGE_CTL_MASK) != APPLE_PMGR_BRIDGE_CTL_VAL)
 		writel((val & ~APPLE_PMGR_BRIDGE_CTL_MASK) | APPLE_PMGR_BRIDGE_CTL_VAL,
 		       ps->idle_bridge + APPLE_PMGR_BRIDGE_CTL);
+
+	if (restore_auto) {
+		/* Complete bridge writes before re-enabling hardware auto-PM. */
+		mb();
+		readl(ps->idle_bridge + APPLE_PMGR_BRIDGE_CTL);
+		regmap_write(ps->regmap, ps->offset,
+			     reg | APPLE_PMGR_AUTO_ENABLE);
+	}
 }
 
 /* Requires sleepable context; PMGR domains are leaf providers. */

@@ -2345,7 +2345,7 @@ static void pmgr_ps_idle_bridge_tune_test(struct kunit *test)
 	spin_lock_init(&ps->genpd.slock);
 	dev_set_drvdata(ps->dev, ps);
 	ps->genpd.status = GENPD_STATE_ON;
-	ps->idle_bridge = (void __iomem *)bridge;
+	ps->idle_bridge = (void __iomem __force *)bridge;
 
 	/* Power-on programs the AFC/AIU idle masks and master gate while keeping other bits. */
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
@@ -2357,11 +2357,19 @@ static void pmgr_ps_idle_bridge_tune_test(struct kunit *test)
 	apple_pmgr_ps_resync(ps->dev, true);
 	pmgr_ps_test_expect_bridge_tuned(test, bridge);
 
-	/* Resync also restores the bridge when the domain already reads ACTIVE. */
+	/*
+	 * Resync with AUTO_ENABLE set temporarily clears AUTO_ENABLE before
+	 * touching bridge MMIO and restores it afterwards.
+	 */
 	pmgr_ps_test_reset_idle_bridge(bridge);
 	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	r->nwrites = 0;
 	apple_pmgr_ps_resync(ps->dev, true);
 	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_EQ(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->writes[1] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->val & APPLE_PMGR_AUTO_ENABLE, 0U);
 
 	/* .complete restores the bridge after a consumer power-cycle (e.g. refused sleep). */
 	pmgr_ps_test_reset_idle_bridge(bridge);
@@ -2402,7 +2410,7 @@ static void pmgr_ps_idle_bridge_off_guard_test(struct kunit *test)
 	spin_lock_init(&ps->genpd.slock);
 	dev_set_drvdata(ps->dev, ps);
 	ps->genpd.status = GENPD_STATE_ON;
-	ps->idle_bridge = (void __iomem *)bridge;
+	ps->idle_bridge = (void __iomem __force *)bridge;
 
 	/* Never touch bridge MMIO unless the domain is cleanly active. */
 	r->stuck = true;
@@ -2448,9 +2456,34 @@ static void pmgr_ps_idle_bridge_off_guard_test(struct kunit *test)
 	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_RESET;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_deassert(&ps->rcdev, 0), 0);
 	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+
+	/* Fail closed if AUTO_ENABLE cannot be cleared or ALL_ON times out. */
+	ps->genpd.status = GENPD_STATE_ON;
+	r->stuck = false;
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	r->write_error = true;
+	apple_pmgr_ps_complete(ps->dev);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+
+	r->write_error = false;
+	r->latched = true;
+	r->nwrites = 0;
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	apple_pmgr_ps_complete(ps->dev);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_EQ(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->writes[1] & APPLE_PMGR_AUTO_ENABLE, 0U);
 }
 
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
+static bool pmgr_ps_test_is_t8103_true(void)
+{
+	return true;
+}
+
 static void pmgr_ps_t8103_idle_bridge_addr_test(struct kunit *test)
 {
 	static atomic_t instance = ATOMIC_INIT(0);
@@ -2492,6 +2525,19 @@ static void pmgr_ps_t8103_idle_bridge_addr_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_aon, "compatible",
 							   "apple,t8103-pmgr-pwrstate"), 0);
 	pmgr_ps_test_cs_apply(test, tree);
+
+	/* Non-T8103 machines with fallback apple,t8103-pmgr-pwrstate must return 0. */
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_t8103_idle_bridge_addr(n_disp0, APPLE_PMGR_T8103_DISP0_FE,
+							  "disp0_fe"),
+			(phys_addr_t)0);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_t8103_idle_bridge_addr(n_dispext, APPLE_PMGR_T8103_DISPEXT_FE,
+							  "dispext_fe"),
+			(phys_addr_t)0);
+
+	kunit_activate_static_stub(test, apple_pmgr_is_t8103_machine,
+				   pmgr_ps_test_is_t8103_true);
 
 	KUNIT_EXPECT_EQ(test,
 			apple_pmgr_t8103_idle_bridge_addr(n_disp0, APPLE_PMGR_T8103_DISP0_FE,
