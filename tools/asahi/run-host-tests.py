@@ -1092,6 +1092,18 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ignore-route', 'ignore-connected', 'no-mark-on-error', 'no-release-on-refusal',
                                      'no-fabric-lock', 'no-reconnect', 'no-reinit',
                                      'keep-mark', 'connect-when-down'), []),
+    'dcp-hdmi-hpd-notify-tests.py': [([], PASS)]
+        + mutations('--mutation', ('forget-on-error', 'no-connected-raise',
+                                     'drop-needs-connected', 'notify-in-irq', 'ignore-boot',
+                                     'raise-without-display', 'low-without-look',
+                                     'notice-not-noted', 'adopted-not-noted', 'unplug-not-noted',
+                                     'sleep-not-noted', 'hibernation-not-noted',
+                                     'note-before-call', 'keep-at-hibernation',
+                                     'forget-at-restart', 'probe-no-boot', 'resume-no-boot',
+                                     'hibernation-no-boot', 'restart-no-boot', 'always-boots',
+                                     'late-is-cold', 'drop-in-boot', 'high-on-live-link',
+                                     'retry-high-on-live-link', 'late-low-forgotten',
+                                     'high-on-released-port', 'no-high-after-resume'), []),
     'dcp-hdmi-sleep-unplug-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed',
                                      'suspend-ignore-borrowed', 'no-fabric',
