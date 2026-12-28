@@ -5034,13 +5034,16 @@ static bool apple_pcie_hib_config_blocked(struct apple_pcie *pcie,
  * An all-ones status is distinct from an armed or disarmed observation.
  */
 #define T6050_CFG_ARMED		(-1)
-#define T6050_CFG_LATCHED	BIT(12)
-#define T6050_CFG_LINK_DOWN	BIT(13)
+#define T6050_CFG_OFFSET	GENMASK_ULL(11, 0)
+#define T6050_CFG_LATCHED	BIT_ULL(12)
+#define T6050_CFG_LINK_DOWN	BIT_ULL(13)
+#define T6050_CFG_STATUS	GENMASK_ULL(63, 32)
 
 static void apple_pcie_t6050_note_cfg_failure(struct apple_pcie_port *port, int where,
-					      int reason, u32 status)
+					      u64 reason, u32 status)
 {
-	u64 failure = ((u64)status << 32) | reason | where;
+	u64 failure = FIELD_PREP(T6050_CFG_STATUS, status) | reason |
+		      FIELD_PREP(T6050_CFG_OFFSET, where);
 
 	atomic64_cmpxchg(&port->kept_cfg_failure, T6050_CFG_ARMED, failure);
 }
@@ -5130,9 +5133,10 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
  * the reader's root port independently of its endpoint link check.
  * A nonzero PMCSR offset arms the observation until PM_POST_SUSPEND.
  */
-#define T6050_RP_REFUSED	BIT(12)
-#define T6050_RP_ONES		BIT(13)
-#define T6050_RP_TIME_SHIFT	16
+#define T6050_RP_OFFSET		GENMASK_ULL(11, 0)
+#define T6050_RP_REFUSED	BIT_ULL(12)
+#define T6050_RP_ONES		BIT_ULL(13)
+#define T6050_RP_TIME		GENMASK_ULL(63, 16)
 
 static void apple_pcie_t6050_note_root_pmcsr(struct apple_pcie *pcie, unsigned int devfn,
 					     int where, int ret)
@@ -5149,8 +5153,10 @@ static void apple_pcie_t6050_note_root_pmcsr(struct apple_pcie *pcie, unsigned i
 
 		/* Publish the sample time and result together, even across a second failure. */
 		us = div_u64(ktime_get_mono_fast_ns(), NSEC_PER_USEC);
-		failure = where | (ret ? T6050_RP_REFUSED : T6050_RP_ONES);
-		atomic64_cmpxchg(&port->root_pmcsr, where, failure | (us << T6050_RP_TIME_SHIFT));
+		failure = FIELD_PREP(T6050_RP_OFFSET, where) |
+			  (ret ? T6050_RP_REFUSED : T6050_RP_ONES) |
+			  FIELD_PREP(T6050_RP_TIME, us);
+		atomic64_cmpxchg(&port->root_pmcsr, where, failure);
 		break;
 	}
 }
@@ -7543,14 +7549,14 @@ static void apple_pcie_t6050_report_kept(struct apple_pcie *pcie)
 
 	list_for_each_entry(port, &pcie->ports, entry) {
 		u64 failure = atomic64_xchg(&port->kept_cfg_failure, 0);
-		int offset = failure & (PCI_CFG_SPACE_EXP_SIZE - 1);
+		unsigned int offset = FIELD_GET(T6050_CFG_OFFSET, failure);
 		u64 root = atomic64_xchg(&port->root_pmcsr, 0);
 
 		if (root & (T6050_RP_REFUSED | T6050_RP_ONES))
 			dev_info(pcie->dev, "port %d: first root PMCSR read failure at %#x (%s), mono %llu us\n",
-				 port->idx, (int)root & (PCI_CFG_SPACE_EXP_SIZE - 1),
+				 port->idx, (unsigned int)FIELD_GET(T6050_RP_OFFSET, root),
 				 root & T6050_RP_REFUSED ? "config refused" : "read all ones",
-			 root >> T6050_RP_TIME_SHIFT);
+				 FIELD_GET(T6050_RP_TIME, root));
 		if (!failure || failure == (u64)T6050_CFG_ARMED)
 			continue;
 		if (failure & T6050_CFG_LATCHED)
@@ -7560,7 +7566,8 @@ static void apple_pcie_t6050_report_kept(struct apple_pcie *pcie)
 		else
 			dev_info(pcie->dev,
 				 "port %d: first config offset blocked by link check %#x (link status %#x, clkreq %d)\n",
-				 port->idx, offset, upper_32_bits(failure), port->supports_clkreq);
+				 port->idx, offset, (u32)FIELD_GET(T6050_CFG_STATUS, failure),
+				 port->supports_clkreq);
 	}
 }
 

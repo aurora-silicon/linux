@@ -494,7 +494,7 @@ static void apple_pcie_t6050_root_pmcsr_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, val, (u32)U16_MAX);
 
 	first = atomic64_read(&sd->root_pmcsr);
-	KUNIT_EXPECT_NE(test, first >> T6050_RP_TIME_SHIFT, 0);
+	KUNIT_EXPECT_NE(test, FIELD_GET(T6050_RP_TIME, first), 0ULL);
 	KUNIT_EXPECT_EQ(test, (u16)first, where | T6050_RP_ONES);
 
 	/* A later refusal cannot replace the mapped response. */
@@ -589,7 +589,7 @@ static void apple_pcie_t6050_first_cfg_failure_test(struct kunit *test)
 		apple_pcie_port_writel(sd, PORT_LINKSTS_UP, PORT_LINKSTS);
 		KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, 0));
 		failure = atomic64_read(&sd->kept_cfg_failure);
-		KUNIT_EXPECT_EQ(test, upper_32_bits(failure), status);
+		KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(T6050_CFG_STATUS, failure), status);
 		KUNIT_EXPECT_EQ(test, lower_32_bits(failure), T6050_CFG_LINK_DOWN | 0xffc);
 		apple_pcie_t6050_report_kept(pcie);
 		KUNIT_EXPECT_EQ(test, atomic64_read(&sd->kept_cfg_failure), 0);
