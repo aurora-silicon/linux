@@ -210,7 +210,11 @@ impl<T> Stream<T> {
     /// Arms a rate-limited idle-stop retry whenever an unacknowledged start or
     /// stop leaves an idle on-demand stream potentially running.
     fn arm_stop_retry(&mut self, deadline: T) -> bool {
-        if self.interval_us.is_some() && !self.want() && self.run_state != RunState::Stopped {
+        if self.interval_us.is_some()
+            && !self.parked
+            && !self.want()
+            && self.run_state != RunState::Stopped
+        {
             self.direct_until = Some(deadline);
             true
         } else {
@@ -311,6 +315,43 @@ impl<T> Stream<T> {
     }
 }
 
+/// Outcome of passive fallback PM transitions when on-demand gating is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FallbackPmEvent {
+    Noop,
+    Stopped(u32),
+    StopRefused(u32, u32),
+    StopFailed(Error),
+    NotReadable,
+    ReadFailed(Error),
+    Restored(u32, u32),
+    RestoreFailed(Error),
+}
+
+fn fallback_pm_prepare(io: &dyn IntervalIo) -> (Option<u32>, FallbackPmEvent) {
+    match io.get_interval() {
+        Ok(Some(0)) => (None, FallbackPmEvent::Noop),
+        Ok(Some(interval)) => match io.set_interval_status(0) {
+            Ok(0) => (Some(interval), FallbackPmEvent::Stopped(interval)),
+            Ok(status) => (None, FallbackPmEvent::StopRefused(interval, status)),
+            Err(e) => (None, FallbackPmEvent::StopFailed(e)),
+        },
+        Ok(None) => (None, FallbackPmEvent::NotReadable),
+        Err(e) => (None, FallbackPmEvent::ReadFailed(e)),
+    }
+}
+
+fn fallback_pm_post(io: &dyn IntervalIo, saved: u32, invalidate: impl FnOnce()) -> FallbackPmEvent {
+    invalidate();
+    if saved == 0 {
+        return FallbackPmEvent::Noop;
+    }
+    match io.set_interval_status(saved) {
+        Ok(status) => FallbackPmEvent::Restored(saved, status),
+        Err(e) => FallbackPmEvent::RestoreFailed(e),
+    }
+}
+
 #[pin_data]
 struct Control {
     dev: ARef<device::Device>,
@@ -369,10 +410,14 @@ impl Control {
     /// the service reports within `MAX_ONDEMAND_INTERVAL_US` and accepts
     /// `PROP_INTERVAL = 0`.
     fn probe_init(self: &Arc<Self>) {
-        let (event, retry) = {
+        let event = {
             let mut s = self.stream.lock();
             let retry_deadline = Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
-            s.probe_with(self.as_ref(), retry_deadline)
+            let (event, retry) = s.probe_with(self.as_ref(), retry_deadline);
+            if retry {
+                self.schedule_idle(DIRECT_IDLE_MS as u32);
+            }
+            event
         };
         match event {
             ProbeEvent::IdleStopped(interval) => dev_dbg!(
@@ -421,9 +466,6 @@ impl Control {
                 dev_warn!(self.dev, "interval read failed at probe: {:?}\n", e)
             }
         }
-        if retry {
-            self.schedule_idle(DIRECT_IDLE_MS as u32);
-        }
     }
 
     fn sync_locked(&self, s: &mut Stream<Instant<Monotonic>>) -> Result {
@@ -461,8 +503,13 @@ impl Control {
         }
     }
 
-    fn set_parked(self: &Arc<Self>, parked: bool, fw_reset: bool) -> Result {
-        let (ret, retry) = {
+    fn set_parked(
+        self: &Arc<Self>,
+        parked: bool,
+        fw_reset: bool,
+        invalidate: impl FnOnce(),
+    ) -> Result {
+        let ret = {
             let mut s = self.stream.lock();
             if s.interval_us.is_none() {
                 return Ok(());
@@ -471,19 +518,22 @@ impl Control {
             s.failed_until = None;
             if parked {
                 s.direct_until = None;
-            } else if fw_reset {
-                // Firmware sleep or hibernation may restart the AOP with its
-                // default streaming interval; stop it again while nobody reads.
-                s.run_state = RunState::Unknown;
+            } else {
+                invalidate();
+                if fw_reset {
+                    // Firmware sleep or hibernation may restart the AOP with its
+                    // default streaming interval; stop it again while nobody reads.
+                    s.run_state = RunState::Unknown;
+                }
             }
             let ret = self.sync_locked(&mut s);
-            let retry = !parked && ret.is_err() && self.arm_stop_retry_locked(&mut s);
-            (ret, retry)
+            if !parked && ret.is_err() && self.arm_stop_retry_locked(&mut s) {
+                self.schedule_idle(DIRECT_IDLE_MS as u32);
+            }
+            ret
         };
         if parked {
             self.stop_idle_sync(false);
-        } else if retry {
-            self.schedule_idle(DIRECT_IDLE_MS as u32);
         }
         ret
     }
@@ -504,30 +554,23 @@ impl WorkItem for Control {
     type Pointer = Arc<Control>;
 
     fn run(this: Arc<Control>) {
-        let retry = {
-            let mut s = this.stream.lock();
-            let Some(deadline) = s.direct_until else {
-                return;
-            };
-            let remaining_ms = (deadline - Instant::<Monotonic>::now()).as_millis_ceil();
-            match s.check_idle(remaining_ms) {
-                IdleStep::Ignore => None,
-                IdleStep::RearmMs(delay_ms) => Some(delay_ms),
-                IdleStep::Expire => match this.sync_locked(&mut s) {
-                    Ok(()) => None,
-                    Err(e) => {
-                        dev_warn!(this.dev, "reports not stopped after idle: {:?}\n", e);
-                        if this.arm_stop_retry_locked(&mut s) {
-                            Some(DIRECT_IDLE_MS as u32)
-                        } else {
-                            None
-                        }
-                    }
-                },
-            }
+        let mut s = this.stream.lock();
+        let Some(deadline) = s.direct_until else {
+            return;
         };
-        if let Some(delay_ms) = retry {
-            this.schedule_idle(delay_ms);
+        let remaining_ms = (deadline - Instant::<Monotonic>::now()).as_millis_ceil();
+        match s.check_idle(remaining_ms) {
+            IdleStep::Ignore => {}
+            IdleStep::RearmMs(delay_ms) => this.schedule_idle(delay_ms),
+            IdleStep::Expire => match this.sync_locked(&mut s) {
+                Ok(()) => {}
+                Err(e) => {
+                    dev_warn!(this.dev, "reports not stopped after idle: {:?}\n", e);
+                    if this.arm_stop_retry_locked(&mut s) {
+                        this.schedule_idle(DIRECT_IDLE_MS as u32);
+                    }
+                }
+            },
         }
     }
 }
@@ -538,7 +581,7 @@ impl WorkItem for Control {
 struct PmHook {
     /// First, so that the callback finds the hook from it.
     nb: Opaque<bindings::notifier_block>,
-    control: Arc<Control>,
+    state: Arc<State>,
     /// Fallback interval to restore after sleep when on-demand mode is not
     /// active; 0 when nothing was stopped on the fallback path.
     saved: Atomic<u32>,
@@ -557,70 +600,82 @@ unsafe extern "C" fn pm_event(
 ) -> c_int {
     // SAFETY: `nb` is the first field of a registered `PmHook`.
     let hook = unsafe { &*nb.cast::<PmHook>() };
-    let on_demand = hook.control.stream.lock().interval_us.is_some();
+    let control = &hook.state.control;
+    let invalidate = || hook.state.invalidate_sample();
+    let on_demand = control.stream.lock().interval_us.is_some();
     if on_demand {
         let ret = match action as u32 {
             bindings::PM_SUSPEND_PREPARE
             | bindings::PM_HIBERNATION_PREPARE
-            | bindings::PM_RESTORE_PREPARE => hook.control.set_parked(true, false),
+            | bindings::PM_RESTORE_PREPARE => control.set_parked(true, false, || {}),
             bindings::PM_POST_SUSPEND => {
                 // SAFETY: Reads the PM core's sleep-transition flag.
                 let fw_sleep = unsafe { bindings::pm_suspend_via_firmware() };
-                hook.control.set_parked(false, fw_sleep)
+                control.set_parked(false, fw_sleep, invalidate)
             }
             bindings::PM_POST_HIBERNATION | bindings::PM_POST_RESTORE => {
-                hook.control.set_parked(false, true)
+                control.set_parked(false, true, invalidate)
             }
             _ => return bindings::NOTIFY_DONE as c_int,
         };
         if let Err(e) = ret {
-            dev_warn!(
-                hook.control.dev,
-                "reports not switched for sleep: {:?}\n",
-                e
-            );
+            dev_warn!(control.dev, "reports not switched for sleep: {:?}\n", e);
         }
         return bindings::NOTIFY_OK as c_int;
     }
 
-    let aop = hook.control.aop.as_ref();
     match action as u32 {
-        bindings::PM_SUSPEND_PREPARE => match get_u32(aop, &hook.control.service, PROP_INTERVAL) {
-            Ok(Some(0)) => {}
-            Ok(Some(interval)) => match set_u32(aop, &hook.control.service, PROP_INTERVAL, 0) {
-                Ok(status) => {
-                    hook.saved.store(interval, Relaxed);
-                    dev_info!(
-                        hook.control.dev,
-                        "reports off for sleep (interval {} us): status {:#x}\n",
-                        interval,
-                        status
-                    );
+        bindings::PM_SUSPEND_PREPARE
+        | bindings::PM_HIBERNATION_PREPARE
+        | bindings::PM_RESTORE_PREPARE => {
+            let (saved, event) = fallback_pm_prepare(control.as_ref());
+            if let Some(interval) = saved {
+                hook.saved.store(interval, Relaxed);
+            }
+            match event {
+                FallbackPmEvent::Noop => {}
+                FallbackPmEvent::Stopped(interval) => dev_info!(
+                    control.dev,
+                    "reports off for sleep (interval {} us)\n",
+                    interval
+                ),
+                FallbackPmEvent::StopRefused(interval, status) => dev_warn!(
+                    control.dev,
+                    "reports stop for sleep refused (interval {} us): status {:#x}\n",
+                    interval,
+                    status
+                ),
+                FallbackPmEvent::StopFailed(e) => {
+                    dev_warn!(control.dev, "reports not stopped for sleep: {:?}\n", e)
                 }
-                Err(e) => dev_warn!(hook.control.dev, "reports not stopped for sleep: {:?}\n", e),
-            },
-            Ok(None) => dev_info!(
-                hook.control.dev,
-                "interval not readable: reports left on for sleep\n"
-            ),
-            Err(e) => dev_warn!(hook.control.dev, "interval read failed: {:?}\n", e),
-        },
-        bindings::PM_POST_SUSPEND => {
+                FallbackPmEvent::NotReadable => dev_info!(
+                    control.dev,
+                    "interval not readable: reports left on for sleep\n"
+                ),
+                FallbackPmEvent::ReadFailed(e) => {
+                    dev_warn!(control.dev, "interval read failed: {:?}\n", e)
+                }
+                FallbackPmEvent::Restored(_, _) | FallbackPmEvent::RestoreFailed(_) => {}
+            }
+        }
+        bindings::PM_POST_SUSPEND | bindings::PM_POST_HIBERNATION | bindings::PM_POST_RESTORE => {
             let interval = hook.saved.xchg(0, Relaxed);
-            if interval != 0 {
-                match set_u32(aop, &hook.control.service, PROP_INTERVAL, interval) {
-                    Ok(status) => dev_info!(
-                        hook.control.dev,
-                        "reports back after sleep (interval {} us): status {:#x}\n",
-                        interval,
-                        status
-                    ),
-                    Err(e) => dev_warn!(
-                        hook.control.dev,
-                        "reports not restarted after sleep: {:?}\n",
-                        e
-                    ),
+            match fallback_pm_post(control.as_ref(), interval, invalidate) {
+                FallbackPmEvent::Restored(interval, 0) => dev_info!(
+                    control.dev,
+                    "reports back after sleep (interval {} us)\n",
+                    interval
+                ),
+                FallbackPmEvent::Restored(interval, status) => dev_warn!(
+                    control.dev,
+                    "reports restart after sleep refused (interval {} us): status {:#x}\n",
+                    interval,
+                    status
+                ),
+                FallbackPmEvent::RestoreFailed(e) => {
+                    dev_warn!(control.dev, "reports not restarted after sleep: {:?}\n", e)
                 }
+                _ => {}
             }
         }
         _ => return bindings::NOTIFY_DONE as c_int,
@@ -669,7 +724,7 @@ unsafe impl Send for PmHook {}
 unsafe impl Sync for PmHook {}
 
 impl PmHook {
-    fn new(control: Arc<Control>) -> Result<Pin<KBox<Self>>> {
+    fn new(state: Arc<State>) -> Result<Pin<KBox<Self>>> {
         let hook = KBox::pin(
             Self {
                 nb: Opaque::new(bindings::notifier_block {
@@ -677,7 +732,7 @@ impl PmHook {
                     next: ptr::null_mut(),
                     priority: 0,
                 }),
-                control,
+                state,
                 saved: Atomic::new(0),
                 registered: Atomic::new(false),
             },
@@ -762,24 +817,20 @@ struct DirectReadGuard<'a>(&'a Arc<Control>);
 
 impl Drop for DirectReadGuard<'_> {
     fn drop(&mut self) {
-        let schedule = {
-            let mut s = self.0.stream.lock();
-            s.direct_readers = s.direct_readers.saturating_sub(1);
-            if s.interval_us.is_some() && !s.parked {
-                s.direct_until =
-                    Some(Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS));
-                true
-            } else {
-                false
-            }
-        };
-        if schedule {
+        let mut s = self.0.stream.lock();
+        s.direct_readers = s.direct_readers.saturating_sub(1);
+        if s.interval_us.is_some() && !s.parked {
+            s.direct_until = Some(Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS));
             self.0.schedule_idle(DIRECT_IDLE_MS as u32);
         }
     }
 }
 
 impl State {
+    fn invalidate_sample(&self) {
+        *self.sample.lock() = Sample::default();
+    }
+
     fn read_now(&self) -> Result<i32> {
         let (max_wait, guard) = {
             let mut s = self.control.stream.lock();
@@ -810,9 +861,7 @@ impl State {
                 s.direct_readers = s.direct_readers.saturating_sub(1);
                 let until = Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
                 s.failed_until = Some((until, e));
-                let retry = self.control.arm_stop_retry_locked(&mut s);
-                drop(s);
-                if retry {
+                if self.control.arm_stop_retry_locked(&mut s) {
                     self.control.schedule_idle(DIRECT_IDLE_MS as u32);
                 }
                 return Err(e);
@@ -1075,9 +1124,15 @@ impl platform::Driver for IIOAopLasDriver {
 
         let control = Control::new(dev, adata.clone(), service)?;
         let (iio, state) = LasIio::new(dev, control.clone())?;
-        let listener = FakehidRegistration::new(adata, service, state)?;
-        let pm = PmHook::new(control.clone())?;
+        let listener = FakehidRegistration::new(adata, service, state.clone())?;
         control.probe_init();
+        let pm = match PmHook::new(state) {
+            Ok(pm) => pm,
+            Err(e) => {
+                let _ = control.shutdown();
+                return Err(e);
+            }
+        };
         let drv = IIOAopLasDriver {
             iio,
             pm,

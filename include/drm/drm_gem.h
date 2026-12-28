@@ -505,11 +505,17 @@ struct drm_gem_object {
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 int drm_gem_huge_mnt_create(struct drm_device *dev, const char *value);
+void drm_gem_huge_mnt_set_compact_order(struct drm_device *dev,
+					unsigned int order);
 #else
 static inline int drm_gem_huge_mnt_create(struct drm_device *dev,
 					  const char *value)
 {
 	return 0;
+}
+static inline void drm_gem_huge_mnt_set_compact_order(struct drm_device *dev,
+						      unsigned int order)
+{
 }
 #endif
 
@@ -530,6 +536,23 @@ static inline struct vfsmount *drm_gem_get_huge_mnt(struct drm_device *dev)
 	return dev->huge_mnt;
 #else
 	return NULL;
+#endif
+}
+
+/**
+ * drm_gem_get_huge_compact_order - Get the target huge compaction order
+ * @dev: DRM device
+ *
+ * Returns:
+ * The configured target huge folio order when @dev uses a huge tmpfs mount,
+ * or 0 if disabled.
+ */
+static inline unsigned int drm_gem_get_huge_compact_order(struct drm_device *dev)
+{
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+	return !IS_ERR_OR_NULL(dev->huge_mnt) ? dev->huge_compact_order : 0;
+#else
+	return 0;
 #endif
 }
 
