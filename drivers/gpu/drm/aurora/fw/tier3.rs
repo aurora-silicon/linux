@@ -80,15 +80,18 @@ impl Firmware {
         self.tier3.lock().as_ref().is_some_and(|rt| rt.render_waits_on_cpu())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_tier3_compute(
         &self,
         queue_id: u32,
         sticky_qi: &mut Option<usize>,
+        uapi_prio: u8,
+        owner: Option<&Arc<crate::fence::ComputeOwner>>,
         vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
         ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
-        pending_db: &mut u8,
+        pending_db: &mut u16,
         hw_waits: &crate::v27_2_rt::Tier3HwWaits,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
@@ -100,6 +103,8 @@ impl Firmware {
         let res = rt.submit_compute(
             queue_id,
             sticky_qi,
+            uapi_prio,
+            owner,
             vm,
             usc_exec_base,
             decoded,
@@ -125,13 +130,15 @@ impl Firmware {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_tier3_render(
         &self,
+        uapi_prio: u8,
         vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
         ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
-        pending_db: &mut u8,
+        pending_db: &mut u16,
         allow_expand: bool,
         ta_waits: &crate::v27_2_rt::Tier3HwWaits,
         fs_waits: &crate::v27_2_rt::Tier3HwWaits,
@@ -141,6 +148,7 @@ impl Firmware {
         self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
         self.note_pmp_gpu_busy();
         let res = rt.submit_render(
+            uapi_prio,
             vm,
             usc_exec_base,
             decoded,
@@ -159,7 +167,7 @@ impl Firmware {
         res
     }
 
-    pub(crate) fn ring_tier3_doorbells(&self, mask: u8) -> Result {
+    pub(crate) fn ring_tier3_doorbells(&self, mask: u16) -> Result {
         if mask == 0 {
             return Ok(());
         }
@@ -234,12 +242,12 @@ impl Firmware {
         rs: u64,
     ) -> u32 {
         const SLOTS: usize = crate::v27_2_rt::COMP_QUEUES + 1;
-        const_assert!(SLOTS <= u8::BITS as usize);
+        const_assert!(SLOTS <= u32::BITS as usize);
         let gpu_ts = shim::timer_counter();
         let now_ns = crate::fence::now_ns();
         let mut total = 0u32;
         let mut drained = false;
-        let mut remaining: u8 = (1u8 << SLOTS) - 1;
+        let mut remaining: u32 = (1u32 << SLOTS) - 1;
         let mut batch = crate::fence::SignalBatch::new();
         while remaining != 0 {
             {
@@ -274,7 +282,7 @@ impl Firmware {
                         }
                     }
                     if !more {
-                        remaining &= !(1u8 << k);
+                        remaining &= !(1u32 << k);
                     }
                     if batch.is_full() {
                         break;
