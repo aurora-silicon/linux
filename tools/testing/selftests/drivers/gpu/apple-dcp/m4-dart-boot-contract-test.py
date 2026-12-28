@@ -19,7 +19,8 @@ parser.add_argument('--kernel-root', type=Path, default=ROOT,
                     help='kernel source whose production probe is checked')
 args = parser.parse_args()
 DTB, ROOT = args.dtb, args.kernel_root.resolve()
-source = (ROOT / 'drivers/iommu/apple-dart.c').read_text()
+source = ''.join((ROOT / 'drivers/iommu' / name).read_text()
+                 for name in ('apple-dart-internal.h', 'apple-dart-core.c'))
 
 
 def property(node, name, kind='s'):

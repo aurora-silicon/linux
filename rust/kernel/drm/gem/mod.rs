@@ -181,11 +181,12 @@ extern "C" fn close_callback<T: DriverObject>(
     raw_obj: *mut bindings::drm_gem_object,
     raw_file: *mut bindings::drm_file,
 ) {
-    // SAFETY: `open_callback` is only ever called with a valid pointer to a `struct drm_file`.
+    // SAFETY: `close_callback` is only ever called with a valid pointer to an open
+    // `struct drm_file`.
     let file = unsafe { DriverFile::<T>::from_raw(raw_file) };
 
-    // SAFETY: `close_callback` is specified in the AllocOps structure for `Object<T>`, ensuring
-    // that `raw_obj` is indeed contained within a `Object<T>`.
+    // SAFETY: `close_callback` is installed in `drm_gem_object_funcs` for `DriverAllocImpl<T>`,
+    // ensuring that `raw_obj` is contained within a `DriverAllocImpl<T>`.
     let obj: &DriverAllocImpl<T> = unsafe { IntoGEMObject::from_raw(raw_obj) };
 
     T::close(obj, file);
@@ -195,8 +196,8 @@ extern "C" fn export_callback<T: DriverObject>(
     raw_obj: *mut bindings::drm_gem_object,
     flags: i32,
 ) -> *mut bindings::dma_buf {
-    // SAFETY: `export_callback` is specified in the AllocOps structure for `Object<T>`, ensuring
-    // that `raw_obj` is contained within a `Object<T>`.
+    // SAFETY: `export_callback` is installed in `drm_gem_object_funcs` for `DriverAllocImpl<T>`,
+    // ensuring that `raw_obj` is contained within a `<T::Driver as drm::Driver>::Object`.
     let obj = unsafe { <<T::Driver as drm::Driver>::Object as IntoGEMObject>::from_raw(raw_obj) };
 
     match T::export(obj, flags as _) {
@@ -282,9 +283,9 @@ pub trait BaseObject: IntoGEMObject {
             from_err_ptr(unsafe { bindings::drm_gem_prime_export(self.as_raw(), flags as _) })?;
 
         // SAFETY:
-        // - We checked that dma_ptr is not an error, so it must point to an initialized dma_buf
-        // - We used drm_gem_prime_export(), so `dma_ptr` will remain valid until a call to
-        //   `drm_gem_prime_release()` which we don't call here.
+        // - We checked that `dma_ptr` is not an error, so it points to an initialized `dma_buf`.
+        // - `drm_gem_prime_export()` succeeded, so `dma_ptr` remains valid until released by
+        //   `DmaBuf::drop()` or transferred to the DRM core via `DmaBuf::into_raw()`.
         let dma_buf = unsafe { dma_buf::DmaBuf::as_ref(dma_ptr) };
 
         // INVARIANT: We used drm_gem_prime_export() to create this dma_buf, fulfilling the
@@ -300,31 +301,32 @@ pub trait BaseObject: IntoGEMObject {
         // SAFETY: The arguments are valid per the type invariant.
         Ok(unsafe { bindings::drm_vma_node_offset_addr(&raw mut (*self.as_raw()).vma_node) })
     }
-
-    /// Lock the gpuva lock
-    fn lock_gpuva(&self) {
-        unsafe {
-            bindings::mutex_lock(&raw mut (*self.as_raw()).gpuva.lock);
-        }
-    }
-
-    /// Lock the gpuva lock
-    fn unlock_gpuva(&self) {
-        unsafe {
-            bindings::mutex_unlock(&raw mut (*self.as_raw()).gpuva.lock);
-        }
-    }
 }
 
 impl<T: IntoGEMObject> BaseObject for T {}
 
 /// Crate-private base operations shared by all GEM object classes.
-#[cfg_attr(not(CONFIG_RUST_DRM_GEM_SHMEM_HELPER), expect(unused))]
+#[cfg_attr(
+    not(any(CONFIG_RUST_DRM_GEM_SHMEM_HELPER, CONFIG_RUST_DRM_GPUVM)),
+    expect(unused)
+)]
 pub(crate) trait BaseObjectPrivate: IntoGEMObject {
     /// Return a pointer to this object's dma_resv.
+    #[cfg_attr(not(CONFIG_RUST_DRM_GEM_SHMEM_HELPER), allow(unused))]
     fn raw_dma_resv(&self) -> *mut bindings::dma_resv {
         // SAFETY: `self.as_raw()` always returns a valid pointer to the base DRM GEM object.
         unsafe { (*self.as_raw()).resv }
+    }
+
+    /// Lock this object's `gpuva.lock` mutex, returning an RAII guard.
+    #[cfg_attr(not(CONFIG_RUST_DRM_GPUVM), allow(unused))]
+    fn lock_gpuva(&self) -> crate::sync::MutexGuard<'_, ()> {
+        // SAFETY: `self.as_raw()` is a valid initialized `struct drm_gem_object` whose
+        // `gpuva.lock` mutex was initialized by `drm_gem_private_object_init()`.
+        let ptr = unsafe { &raw mut (*self.as_raw()).gpuva.lock };
+        // SAFETY: `ptr` points to a valid initialized `struct mutex` live for `&self`.
+        let mutex = unsafe { crate::sync::Mutex::from_raw(ptr) };
+        mutex.lock()
     }
 }
 

@@ -46,6 +46,16 @@ static inline u32 dcp_edr_ceiling(u32 fixed)
 }
 
 /*
+ * Whether to offer HDR on a built-in panel that is @able to show it.  @mode is
+ * the panel_hdr parameter: 0 never, above 0 always, below 0 only on a Mac on
+ * which the picture was @seen to be right.
+ */
+static inline bool dcp_panel_hdr_offer(int mode, bool able, bool seen)
+{
+	return able && (mode > 0 || (mode < 0 && seen));
+}
+
+/*
  * The headroom the panel has above SDR white at @sdr: peak / sdr, both in one
  * unit, up to @ceiling.
  */

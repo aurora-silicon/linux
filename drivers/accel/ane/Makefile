@@ -26,5 +26,8 @@ ane_t6021-y := \
 	ane_h16_accel.o \
 	ane_fw_cold.o \
 	ane_t6021_rtclient_main.o \
+	ane_t6021_rtclient_transport.o \
+	ane_t6021_rtclient_drm.o \
+	ane_t6021_rtclient_pm.o \
 	ane_t6021_fwload.o \
 	ane_t6021_boot.o

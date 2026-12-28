@@ -29,6 +29,8 @@ CONFIG_APPLE_SOC_SLEEP=y
 # RTKit IOReport buffer parser and AP DPTX AUX controller framing.
 CONFIG_DRM_APPLE_M4_IOREPORT_KUNIT_TEST=y
 CONFIG_DRM_APPLE_DPTX_AUX_KUNIT_TEST=y
+# The fixed DP PHY's init and power counts in dcp-firmware-test.c.
+CONFIG_GENERIC_PHY=y
 # The scanout allocation cases in iomfb_iboot.c.
 CONFIG_TYPEC=y
 CONFIG_MFD_MACSMC=y
