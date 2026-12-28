@@ -887,7 +887,7 @@ report:
 		rcu_read_lock();
 		ies = rcu_dereference(response.links[0].bss->beacon_ies);
 		tim = ies ? cfg80211_find_elem(WLAN_EID_TIM, ies->data, ies->len) : NULL;
-		m->power_tim = tim && tim->datalen >= 4;
+		WRITE_ONCE(m->power_tim, tim && tim->datalen >= 4);
 		rcu_read_unlock();
 		spin_lock(&m->data_lock);
 		m->station_tx_bytes = m->station_rx_bytes = 0;

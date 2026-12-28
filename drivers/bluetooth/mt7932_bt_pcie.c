@@ -174,6 +174,7 @@ struct bt7932 {
 	bool pci_saved;		/* saved PCI state not yet restored */
 	bool wake_quiesced;	/* in host sleep with HCI set up to wake, deep sleep */
 	bool wake_expected;	/* the next wake report is what woke the host */
+	bool hci_quiesced;	/* in host sleep while HCI is closed */
 	enum bt7932_recovery recovery;
 	enum bt7932_pm_state pm_state;
 };
@@ -209,6 +210,7 @@ static void bt7932_fault_locked(struct bt7932 *bt, const char *reason)
 	if (bt->fault)
 		return;
 	WRITE_ONCE(bt->fault, true);
+	bt->hci_quiesced = false;
 	dev_err(&bt->pdev->dev, "terminal transport fault: %s; owned DMA retained, external reset required\n",
 		reason);
 	for (channel = 0; channel < BT7932_CHANNELS; channel++)
@@ -1075,9 +1077,13 @@ static void bt7932_channels(struct bt7932 *bt)
 	dev_dbg(&bt->pdev->dev, "BT_IPC_READY ten retained advertisements;127 RX offers per channel\n");
 }
 
+static int bt7932_quiesce(struct bt7932 *bt);
+static int bt7932_restore_transport(struct bt7932 *bt);
+
 static int bt7932_open(struct hci_dev *hdev)
 {
 	struct bt7932 *bt = hci_get_drvdata(hdev);
+	bool restore = false;
 	int ret = 0;
 
 	/*
@@ -1091,7 +1097,25 @@ static int bt7932_open(struct hci_dev *hdev)
 		   !READ_ONCE(bt->tx_blocked) || READ_ONCE(bt->fault) ||
 		   READ_ONCE(bt->stopping));
 	mutex_lock(&bt->lock);
-	if (bt->fault || !bt->ipc_ready || bt->stopping ||
+	if (!bt->fault && bt->ipc_ready && !bt->stopping && !bt->tx_blocked &&
+	    bt->hci_quiesced && bt->pm_state == BT7932_QUIESCED)
+		restore = true;
+	mutex_unlock(&bt->lock);
+
+	if (restore) {
+		ret = bt7932_restore_transport(bt);
+		if (ret) {
+			mutex_lock(&bt->lock);
+			bt->hci_quiesced = false;
+			mutex_unlock(&bt->lock);
+			return ret;
+		}
+	}
+
+	mutex_lock(&bt->lock);
+	if (restore)
+		bt->hci_quiesced = false;
+	if (bt->fault || !bt->ipc_ready || bt->stopping || bt->tx_blocked ||
 	    bt->pm_state != BT7932_RUNNING)
 		ret = -EHOSTDOWN;
 	else
@@ -1115,10 +1139,42 @@ static int bt7932_flush(struct hci_dev *hdev)
 static int bt7932_close(struct hci_dev *hdev)
 {
 	struct bt7932 *bt = hci_get_drvdata(hdev);
+	bool quiesce;
+	int ret;
 
 	WRITE_ONCE(bt->opened, false);
 	wake_up_all(&bt->wake_wait);
-	return bt7932_flush(hdev);
+	bt7932_flush(hdev);
+
+	mutex_lock(&bt->lock);
+	quiesce = bt->ipc_ready && !bt->fault && !bt->stopping &&
+		  !bt->tx_blocked && !bt->wake_armed &&
+		  bt->recovery != BT7932_RECOVERY_REOPENING &&
+		  bt->pm_state == BT7932_RUNNING;
+	mutex_unlock(&bt->lock);
+	if (!quiesce)
+		return 0;
+
+	ret = bt7932_quiesce(bt);
+	if (!ret) {
+		mutex_lock(&bt->lock);
+		if (!bt->fault && !bt->stopping &&
+		    bt->pm_state == BT7932_QUIESCED)
+			bt->hci_quiesced = true;
+		mutex_unlock(&bt->lock);
+		dev_dbg(&bt->pdev->dev, "HCI close quiesce acknowledged\n");
+		return 0;
+	}
+
+	dev_warn(&bt->pdev->dev, "HCI close quiesce failed: %d\n", ret);
+	/*
+	 * If the quiesce request was already sent, restore the transport so it
+	 * is not left in BT7932_QUIESCING for a later open or system sleep.
+	 */
+	if (!READ_ONCE(bt->fault) && !READ_ONCE(bt->stopping) &&
+	    READ_ONCE(bt->pm_state) == BT7932_QUIESCING)
+		bt7932_restore_transport(bt);
+	return 0;
 }
 
 static int bt7932_send(struct hci_dev *hdev, struct sk_buff *skb)
@@ -1730,6 +1786,13 @@ static int bt7932_quiesce(struct bt7932 *bt)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(bt7932_quiesce, bt);
+	mutex_lock(&bt->lock);
+	if (!bt->fault && !bt->stopping && bt->pm_state == BT7932_QUIESCED) {
+		mutex_unlock(&bt->lock);
+		return 0;
+	}
+	mutex_unlock(&bt->lock);
 	ret = bt7932_wake_and_lock(bt, false);
 	if (ret)
 		return ret;
@@ -1747,11 +1810,13 @@ static int bt7932_restore_transport(struct bt7932 *bt)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(bt7932_restore_transport, bt);
 	mutex_lock(&bt->lock);
 	if (bt->fault || bt->stopping) {
 		mutex_unlock(&bt->lock);
 		return -EIO;
 	}
+	bt->hci_quiesced = false;
 	WRITE_ONCE(bt->pm_state, BT7932_RESTORING);
 	bt->waking = false;
 	bt7932_request_sleep(bt, 0);
@@ -1759,7 +1824,7 @@ static int bt7932_restore_transport(struct bt7932 *bt)
 	ret = bt7932_wait_pm(bt, BT7932_RUNNING);
 	if (ret) {
 		mutex_lock(&bt->lock);
-		bt7932_fault_locked(bt, "system sleep restoration failed");
+		bt7932_fault_locked(bt, "transport sleep restoration failed");
 		mutex_unlock(&bt->lock);
 	}
 	return ret;
@@ -2134,6 +2199,17 @@ static int bt7932_resume(struct device *dev)
 	if (!bt->registered)
 		return 0;
 	if (READ_ONCE(bt->pm_state) != BT7932_RUNNING) {
+		bool keep_quiesced;
+
+		mutex_lock(&bt->lock);
+		keep_quiesced = bt->hci_quiesced &&
+				bt->pm_state == BT7932_QUIESCED &&
+				!wake_quiesced;
+		mutex_unlock(&bt->lock);
+		if (keep_quiesced) {
+			dev_dbg(dev, "transport kept quiesced while HCI is closed\n");
+			return 0;
+		}
 		ret = bt7932_restore_transport(bt);
 		if (ret) {
 			bt7932_track_wake(bt, false);
@@ -2175,6 +2251,7 @@ static void bt7932_shutdown(struct pci_dev *pdev)
 	mutex_lock(&bt->lock);
 	WRITE_ONCE(bt->stopping, true);
 	WRITE_ONCE(bt->opened, false);
+	bt->hci_quiesced = false;
 	mutex_unlock(&bt->lock);
 	wake_up_all(&bt->wake_wait);
 	cancel_work_sync(&bt->tx_work);
@@ -2209,6 +2286,7 @@ static void bt7932_remove(struct pci_dev *pdev)
 	mutex_lock(&bt->lock);
 	WRITE_ONCE(bt->stopping, true);
 	WRITE_ONCE(bt->opened, false);
+	bt->hci_quiesced = false;
 	mutex_unlock(&bt->lock);
 	wake_up_all(&bt->wake_wait);
 	cancel_work_sync(&bt->tx_work);

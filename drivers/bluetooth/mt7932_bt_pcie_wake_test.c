@@ -408,6 +408,209 @@ static void bt7932_resume_absent_disarms_wakeup_test(struct kunit *test)
 	}
 }
 
+static int bt7932_test_pci_present_read(struct pci_bus *bus, unsigned int devfn,
+					int where, int size, u32 *val)
+{
+	*val = (BT7932_PCI_DEVICE_ID << 16) | PCI_VENDOR_ID_MEDIATEK;
+	return PCIBIOS_SUCCESSFUL;
+}
+
+static struct pci_ops bt7932_test_pci_present_ops = {
+	.read = bt7932_test_pci_present_read,
+	.write = bt7932_test_pci_write,
+};
+
+struct bt7932_pm_stub_state {
+	unsigned int quiesce_calls;
+	unsigned int restore_calls;
+	int quiesce_ret;
+	int restore_ret;
+	enum bt7932_pm_state quiesce_fail_state;
+};
+
+static struct bt7932_pm_stub_state bt7932_test_pm_stub;
+
+static int bt7932_test_quiesce_stub(struct bt7932 *bt)
+{
+	bt7932_test_pm_stub.quiesce_calls++;
+	if (bt7932_test_pm_stub.quiesce_ret) {
+		WRITE_ONCE(bt->pm_state, bt7932_test_pm_stub.quiesce_fail_state);
+		return bt7932_test_pm_stub.quiesce_ret;
+	}
+	WRITE_ONCE(bt->pm_state, BT7932_QUIESCED);
+	WRITE_ONCE(bt->awake, false);
+	return 0;
+}
+
+static int bt7932_test_restore_stub(struct bt7932 *bt)
+{
+	bt7932_test_pm_stub.restore_calls++;
+	if (bt7932_test_pm_stub.restore_ret)
+		return bt7932_test_pm_stub.restore_ret;
+	mutex_lock(&bt->lock);
+	bt->hci_quiesced = false;
+	WRITE_ONCE(bt->pm_state, BT7932_RUNNING);
+	WRITE_ONCE(bt->awake, true);
+	mutex_unlock(&bt->lock);
+	return 0;
+}
+
+static void bt7932_close_open_quiesce_test(struct kunit *test)
+{
+	struct bt7932_open_test_ctx *ctx;
+	struct pci_dev *pdev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	pdev->dev.init_name = "bt7932-kunit";
+
+	ctx->hdev = hci_alloc_dev();
+	KUNIT_ASSERT_NOT_NULL(test, ctx->hdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bt7932_test_free_hdev,
+						  ctx->hdev),
+			0);
+	hci_set_drvdata(ctx->hdev, &ctx->bt);
+
+	mutex_init(&ctx->bt.lock);
+	init_waitqueue_head(&ctx->bt.wake_wait);
+	skb_queue_head_init(&ctx->bt.tx_queue);
+	INIT_WORK(&ctx->bt.tx_work, bt7932_tx_work);
+	ctx->bt.pdev = pdev;
+	ctx->bt.hdev = ctx->hdev;
+	ctx->bt.ipc_ready = true;
+	ctx->bt.opened = true;
+	ctx->bt.awake = true;
+	ctx->bt.pm_state = BT7932_RUNNING;
+
+	memset(&bt7932_test_pm_stub, 0, sizeof(bt7932_test_pm_stub));
+	kunit_activate_static_stub(test, bt7932_quiesce,
+				   bt7932_test_quiesce_stub);
+	kunit_activate_static_stub(test, bt7932_restore_transport,
+				   bt7932_test_restore_stub);
+
+	/* Closing an active HCI quiesces the firmware. */
+	KUNIT_EXPECT_EQ(test, bt7932_close(ctx->hdev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->bt.opened));
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.quiesce_calls, 1U);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.restore_calls, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->bt.pm_state), BT7932_QUIESCED);
+	KUNIT_EXPECT_TRUE(test, ctx->bt.hci_quiesced);
+
+	/* Real bt7932_quiesce() is idempotent once already quiesced. */
+	kunit_deactivate_static_stub(test, bt7932_quiesce);
+	KUNIT_EXPECT_EQ(test, bt7932_quiesce(&ctx->bt), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->bt.pm_state), BT7932_QUIESCED);
+	kunit_activate_static_stub(test, bt7932_quiesce,
+				   bt7932_test_quiesce_stub);
+
+	/* Reopening restores the transport before marking HCI open. */
+	KUNIT_EXPECT_EQ(test, bt7932_open(ctx->hdev), 0);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.restore_calls, 1U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->bt.pm_state), BT7932_RUNNING);
+	KUNIT_EXPECT_FALSE(test, ctx->bt.hci_quiesced);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->bt.opened));
+
+	/* Error recovery close skips quiesce so reopen can reset directly. */
+	ctx->bt.recovery = BT7932_RECOVERY_REOPENING;
+	KUNIT_EXPECT_EQ(test, bt7932_close(ctx->hdev), 0);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.quiesce_calls, 1U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->bt.pm_state), BT7932_RUNNING);
+	KUNIT_EXPECT_FALSE(test, ctx->bt.hci_quiesced);
+	ctx->bt.recovery = BT7932_RECOVERY_NONE;
+
+	/* Quiesce timeout after entering QUIESCING rolls back via restore. */
+	ctx->bt.opened = true;
+	bt7932_test_pm_stub.quiesce_ret = -ETIMEDOUT;
+	bt7932_test_pm_stub.quiesce_fail_state = BT7932_QUIESCING;
+	KUNIT_EXPECT_EQ(test, bt7932_close(ctx->hdev), 0);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.quiesce_calls, 2U);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.restore_calls, 2U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->bt.pm_state), BT7932_RUNNING);
+	KUNIT_EXPECT_FALSE(test, ctx->bt.hci_quiesced);
+
+	/* Early quiesce failure while still RUNNING skips rollback restore. */
+	ctx->bt.opened = true;
+	bt7932_test_pm_stub.quiesce_ret = -EHOSTDOWN;
+	bt7932_test_pm_stub.quiesce_fail_state = BT7932_RUNNING;
+	KUNIT_EXPECT_EQ(test, bt7932_close(ctx->hdev), 0);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.quiesce_calls, 3U);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.restore_calls, 2U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->bt.pm_state), BT7932_RUNNING);
+	KUNIT_EXPECT_FALSE(test, ctx->bt.hci_quiesced);
+
+	/* Failed restore on reopen clears hci_quiesced and returns the error. */
+	bt7932_test_pm_stub.quiesce_ret = 0;
+	KUNIT_EXPECT_EQ(test, bt7932_close(ctx->hdev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->bt.hci_quiesced);
+	bt7932_test_pm_stub.restore_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, bt7932_open(ctx->hdev), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.restore_calls, 3U);
+	KUNIT_EXPECT_FALSE(test, ctx->bt.hci_quiesced);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->bt.opened));
+}
+
+static void bt7932_resume_keeps_hci_quiesced_test(struct kunit *test)
+{
+	struct bt7932_resume_test_ctx *ctx;
+	struct hci_dev *hdev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hdev = hci_alloc_dev();
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bt7932_test_free_hdev,
+						  hdev),
+			0);
+	hci_set_drvdata(hdev, &ctx->bt);
+	hci_dev_set_flag(hdev, HCI_USER_CHANNEL);
+
+	ctx->bus.ops = &bt7932_test_pci_present_ops;
+	ctx->pdev.bus = &ctx->bus;
+	ctx->pdev.dev.init_name = "bt7932-kunit";
+	ctx->pdev.error_state = pci_channel_io_normal;
+	pci_set_drvdata(&ctx->pdev, &ctx->bt);
+
+	mutex_init(&ctx->bt.lock);
+	init_waitqueue_head(&ctx->bt.wake_wait);
+	skb_queue_head_init(&ctx->bt.tx_queue);
+	INIT_WORK(&ctx->bt.tx_work, bt7932_tx_work);
+	ctx->bt.pdev = &ctx->pdev;
+	ctx->bt.hdev = hdev;
+	ctx->bt.registered = true;
+	ctx->bt.ipc_ready = true;
+	ctx->bt.pm_state = BT7932_QUIESCED;
+	ctx->bt.hci_quiesced = true;
+
+	memset(&bt7932_test_pm_stub, 0, sizeof(bt7932_test_pm_stub));
+	atomic_set(&bt7932_test_recover_calls, 0);
+	kunit_activate_static_stub(test, bt7932_restore_transport,
+				   bt7932_test_restore_stub);
+	kunit_activate_static_stub(test, bt7932_radio_recover,
+				   bt7932_test_radio_recover_stub);
+
+	/* Suspend reuses the already-quiesced state without touching HW. */
+	KUNIT_EXPECT_EQ(test, bt7932_suspend(&ctx->pdev.dev), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->bt.pm_state), BT7932_QUIESCED);
+
+	/* Resume with HCI closed keeps the firmware quiesced. */
+	KUNIT_EXPECT_EQ(test, bt7932_resume(&ctx->pdev.dev), 0);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.restore_calls, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bt7932_test_recover_calls), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->bt.pm_state), BT7932_QUIESCED);
+	KUNIT_EXPECT_TRUE(test, ctx->bt.hci_quiesced);
+
+	/* A subsequent open restores the transport cleanly. */
+	KUNIT_EXPECT_EQ(test, bt7932_open(hdev), 0);
+	KUNIT_EXPECT_EQ(test, bt7932_test_pm_stub.restore_calls, 1U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->bt.pm_state), BT7932_RUNNING);
+	KUNIT_EXPECT_FALSE(test, ctx->bt.hci_quiesced);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->bt.opened));
+}
+
 static struct kunit_case bt7932_wake_test_cases[] = {
 	KUNIT_CASE(bt7932_wake_event_bredr_test),
 	KUNIT_CASE(bt7932_wake_event_le_test),
@@ -417,6 +620,8 @@ static struct kunit_case bt7932_wake_test_cases[] = {
 	KUNIT_CASE(bt7932_wake_name_le_test),
 	KUNIT_CASE(bt7932_open_unblocks_on_fault_test),
 	KUNIT_CASE(bt7932_resume_absent_disarms_wakeup_test),
+	KUNIT_CASE(bt7932_close_open_quiesce_test),
+	KUNIT_CASE(bt7932_resume_keeps_hci_quiesced_test),
 	{}
 };
 
