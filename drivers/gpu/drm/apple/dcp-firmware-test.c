@@ -2107,6 +2107,30 @@ static void dcp_firmware_clock_disp_bases(struct kunit *test)
  * degradation, and the static DISPEXT0 S2R power layout so deep sleep can
  * stop and restart it cleanly.
  */
+/* T8112's panel keeps still pictures on firmware 27; its external DCP does not. */
+static void dcp_firmware_27_t8112_idle_cache(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->hw = apple_dcp_hw_t8112;
+	dcp->main_display = true;
+	dcp->panel.width_mm = 1;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_ASSERT_TRUE(test, dcp_has_panel(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+
+	/* A Mac mini drives a monitor from this processor. */
+	dcp->panel.width_mm = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->panel.width_mm = 1;
+
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+
+	KUNIT_EXPECT_FALSE(test, apple_dcp_hw_t8112_dcpext.v27_idle_cache);
+}
+
 static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 {
 	static const char reg_names[] =
@@ -2343,6 +2367,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
 	KUNIT_CASE(dcp_firmware_27_h17p_variant),
 	KUNIT_CASE(dcp_firmware_h17p_pin_needs_26),
+	KUNIT_CASE(dcp_firmware_27_t8112_idle_cache),
 	KUNIT_CASE(dcp_firmware_27_t8140_external_profile),
 	KUNIT_CASE(dcp_firmware_clock_disp_bases),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
