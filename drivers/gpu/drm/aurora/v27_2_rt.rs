@@ -2150,6 +2150,18 @@ struct Tier3BootTables {
 }
 
 impl Tier3SubmitInner {
+    fn compute_vm(&self, qi: usize, stamp: u64) -> Option<&Arc<Vm>> {
+        let slot = tier3_compute_slot_of(&self.comp_slot_qi, &self.comp_slot_stamp, qi, stamp)?;
+        self.comp_slot_vm[slot].as_ref()
+    }
+
+    fn render_vm(&self, stamp: u64) -> Option<&Arc<Vm>> {
+        self.render.slot_state.iter().find_map(|st| match st {
+            RenderSlotState::InFlight { fs_stamp, _vm, .. } if *fs_stamp == stamp => Some(_vm),
+            _ => None,
+        })
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn new_boxed(
@@ -2947,10 +2959,20 @@ impl Tier3Runtime {
             // Invalidate pre-recovery FwSource generations before aborting slots so
             // concurrent submitters cannot adopt a soon-to-be-aborted stamp.
             self.recovery_gen.fetch_add(1, Ordering::AcqRel);
-            for slot in self.comp_slots.iter() {
-                slot.abort_all(err);
+            // A stamp can be missing even if firmware never named its command.
+            // A shared slot has no VM of its own. Report only the fences we abort.
+            for (qi, slot) in self.comp_slots.iter().enumerate() {
+                slot.abort_all_with(err, |stamp| {
+                    if let Some(vm) = s.compute_vm(qi, stamp) {
+                        vm.note_fault(ENODEV);
+                    }
+                });
             }
-            self.render_slot.abort_all(err);
+            self.render_slot.abort_all_with(err, |stamp| {
+                if let Some(vm) = s.render_vm(stamp) {
+                    vm.note_fault(ENODEV);
+                }
+            });
             let mut busy = s.comp_pool.state.busy_mask();
             while busy != 0 {
                 let slot = busy.trailing_zeros() as usize;
@@ -5567,8 +5589,7 @@ impl Tier3Runtime {
                 let _ = self.comp_slots[dm].mark_entry_failed(stamp, err);
                 stamp
             };
-            tier3_compute_slot_of(&s.comp_slot_qi, &s.comp_slot_stamp, dm, stamp)
-                .and_then(|slot| s.comp_slot_vm[slot].as_ref())
+            s.compute_vm(dm, stamp)
         } else {
             let flight = if dm == TIER3_DM_TA {
                 self.cursor_gate.lock().render_stamp_of_ta(stamp)
@@ -5577,10 +5598,7 @@ impl Tier3Runtime {
             };
             let Some(stamp) = flight else { return };
             let _ = self.render_slot.mark_entry_failed(stamp, err);
-            s.render.slot_state.iter().find_map(|st| match st {
-                RenderSlotState::InFlight { fs_stamp, _vm, .. } if *fs_stamp == stamp => Some(_vm),
-                _ => None,
-            })
+            s.render_vm(stamp)
         };
         if let Some(vm) = vm {
             vm.note_fault(err);

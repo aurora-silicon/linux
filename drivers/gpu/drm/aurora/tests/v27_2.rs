@@ -2399,6 +2399,8 @@ mod suite {
 
     #[test]
     fn test_tier3_recovery_missing_stamp() {
+        use kernel::dma_fence::RawDmaFence;
+        use shim::fence_is_signaled as signaled;
         use v27_2_rt::{
             tier3_pending_stamps, Tier3DrainSample as Sample, Tier3DrainWatch as Watch,
             Tier3RecoveryDrainOutcome as Drain, COMP_EVENT_SLOTS, FS_EVENT_SLOT, TIER3_DM_QUEUES,
@@ -2407,7 +2409,7 @@ mod suite {
         let compute = [stamp_slot!(COMP_EVENT_SLOTS[0])];
         let render = stamp_slot!(FS_EVENT_SLOT);
         let (peer, stamp) = ok!(compute[0].push(true));
-        let (lost, _) = ok!(render.push(false));
+        let (lost, missing) = ok!(render.push(false));
         let cursors = [1; TIER3_DM_QUEUES];
         let sample = || Sample {
             cursors,
@@ -2425,7 +2427,16 @@ mod suite {
             w.step(60_899, &sample()) => None,
             w.step(60_900, &sample()) => Some(Drain::Drained)
         );
-        render.abort_all(EIO);
+        // Only the owner of the missing stamp must hear about the abort, before its fence.
+        let mut notices = 0;
+        let mut notice = None;
+        compute[0].abort_all_with(EIO, |_| notices += 1);
+        render.abort_all_with(EIO, |value| {
+            notices += 1;
+            notice = Some((value, signaled(lost.raw())));
+        });
+        eqs!(notices => 1, notice => Some((missing, false)));
+        checks!(signaled(peer.raw()), signaled(lost.raw()));
         eqs!(c4_fence_err(&peer) => 0, c4_fence_err(&lost) => EIO.to_errno());
     }
 
