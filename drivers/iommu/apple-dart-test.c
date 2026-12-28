@@ -5670,6 +5670,194 @@ static void apple_dart_test_gl2_release_shared_sid(struct kunit *test)
 
 	pm_runtime_disable(dart->dev);
 }
+
+struct apple_dart_test_gl2_skip_wake {
+	struct apple_dart dart;
+	struct apple_dart_gl2_mock mock;
+	struct apple_dart_test_retire stuck;
+	unsigned int resume_calls;
+	unsigned int flush_calls;
+	int resume_err;
+};
+
+static int apple_dart_test_gl2_skip_wake_resume(struct device *dev)
+{
+	struct apple_dart_test_gl2_skip_wake *ctx = dev_get_drvdata(dev);
+
+	ctx->resume_calls++;
+	if (ctx->resume_err)
+		return ctx->resume_err;
+	WRITE_ONCE(ctx->dart.gl2_translation_off, false);
+	return 0;
+}
+
+static const struct dev_pm_ops apple_dart_test_gl2_skip_wake_pm = {
+	.runtime_resume = apple_dart_test_gl2_skip_wake_resume,
+};
+
+static int apple_dart_test_gl2_skip_wake_flush(struct apple_dart_stream_map *stream_map)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dart *dart = stream_map->dart;
+	struct apple_dart_test_gl2_skip_wake *ctx = dev_get_drvdata(dart->dev);
+
+	KUNIT_EXPECT_EQ(test, dart->display_writers, 1U);
+	KUNIT_EXPECT_EQ(test, dart->sleep_writers, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 1);
+	ctx->flush_calls++;
+	return 0;
+}
+
+static void apple_dart_test_gl2_pm_disable(void *dev)
+{
+	pm_runtime_disable(dev);
+}
+
+static void apple_dart_test_gl2_resuspend(struct kunit *test, struct apple_dart *dart)
+{
+	pm_runtime_disable(dart->dev);
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dart->dev), 0);
+	pm_runtime_enable(dart->dev);
+	WRITE_ONCE(dart->gl2_translation_off, true);
+	WRITE_ONCE(dart->gl2_tlbi_pending, false);
+}
+
+/*
+ * On a runtime-suspended GL2-mediated DART with gl2_translation_off set, a
+ * non-retiring flush may defer TLBI without waking the DART and must drop its
+ * writer admission via apple_dart_flush_writer_put(). Any retiring flush
+ * (direct with skip_wake=true, flush_iotlb_all on IOMMU_DOMAIN_DMA_FQ, or
+ * iotlb_sync) must wake the DART and invalidate before freed pages return to
+ * the allocator.
+ */
+static void apple_dart_test_gl2_suspended_flush_retire(struct kunit *test)
+{
+	struct iommu_iotlb_gather gather = { .start = 0, .end = SZ_16K - 1 };
+	struct apple_dart_hw hw = apple_dart_hw_t8110;
+	struct apple_dart_test_gl2_skip_wake *ctx;
+	struct apple_dart_retire retire = {};
+	struct apple_dart_domain *domain;
+	struct device_driver *drv;
+	struct apple_dart *dart;
+	struct io_pgtable *iop;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "CONFIG_PM disabled");
+	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "live GL2 DMA mediation active");
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dart = &ctx->dart;
+
+	drv = kunit_driver_create(test, "apple-dart-gl2-skip-wake");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	drv->pm = &apple_dart_test_gl2_skip_wake_pm;
+	dart->dev = kunit_device_register_with_driver(test, "apple-dart-gl2-skip-wake", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	dev_set_drvdata(dart->dev, ctx);
+
+	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_32K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
+	hw.invalidate_tlb = apple_dart_test_gl2_skip_wake_flush;
+	dart->hw = &hw;
+	dart->version = 0x0202;
+	dart->num_streams = 1;
+	dart->pgsize = SZ_16K;
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+	dart->cio = kunit_kzalloc(test, sizeof(*dart->cio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->cio);
+	dart->cio->dart = dart;
+	dart->cio->owner = dart->dev;
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dart->dev), 0);
+	pm_runtime_enable(dart->dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_dart_test_gl2_pm_disable,
+						  dart->dev), 0);
+	WRITE_ONCE(dart->gl2_translation_off, true);
+
+	iop = kunit_kzalloc(test, sizeof(*iop), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, iop);
+	iop->cfg.apple_dart_cfg.n_ttbrs = 1;
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	domain->pgtbl_ops = &iop->ops;
+	domain->domain.type = IOMMU_DOMAIN_DMA;
+	domain->stream_maps[0].dart = dart;
+	atomic_long_set(&domain->stream_maps[0].sidmap[0], BIT(0));
+
+	test->priv = &ctx->stuck;
+	kunit_activate_static_stub(test, apple_dart_retire_stuck, apple_dart_test_stuck);
+	apple_dart_gl2_active_mock = &ctx->mock;
+	KUNIT_ASSERT_EQ(test, apple_gl2_dma_ops_register(&apple_dart_mock_gl2_ops,
+							 true, false), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_dart_gl2_unregister_action,
+						  NULL), 0);
+
+	/* Non-retiring flush_iotlb_all on IOMMU_DOMAIN_DMA defers without waking. */
+	apple_dart_flush_iotlb_all(&domain->domain);
+	KUNIT_EXPECT_EQ(test, ctx->resume_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->flush_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->gl2_tlbi_pending));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->gl2_translation_off));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dart->dev));
+	KUNIT_EXPECT_EQ(test, ctx->stuck.calls, 0U);
+	KUNIT_EXPECT_FALSE(test, domain->retire_failed);
+	apple_dart_test_no_writers(test, dart);
+
+	/* Retiring flush overrides skip_wake=true, wakes the DART, and flushes. */
+	WRITE_ONCE(dart->gl2_tlbi_pending, false);
+	ret = apple_dart_domain_flush_tlb_range(domain, true, 0, SZ_16K - 1, &retire, true);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, retire.err, 0);
+	KUNIT_EXPECT_NULL(test, retire.stuck);
+	KUNIT_EXPECT_EQ(test, ctx->resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->flush_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->gl2_tlbi_pending));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->gl2_translation_off));
+	apple_dart_test_no_writers(test, dart);
+
+	/* Retiring flush_iotlb_all on IOMMU_DOMAIN_DMA_FQ wakes and flushes. */
+	apple_dart_test_gl2_resuspend(test, dart);
+	domain->domain.type = IOMMU_DOMAIN_DMA_FQ;
+	apple_dart_flush_iotlb_all(&domain->domain);
+	KUNIT_EXPECT_EQ(test, ctx->resume_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->flush_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->gl2_tlbi_pending));
+	KUNIT_EXPECT_EQ(test, ctx->stuck.calls, 0U);
+	KUNIT_EXPECT_FALSE(test, domain->retire_failed);
+	apple_dart_test_no_writers(test, dart);
+
+	/* Retiring iotlb_sync on IOMMU_DOMAIN_DMA wakes and flushes. */
+	apple_dart_test_gl2_resuspend(test, dart);
+	domain->domain.type = IOMMU_DOMAIN_DMA;
+	apple_dart_iotlb_sync(&domain->domain, &gather);
+	KUNIT_EXPECT_EQ(test, ctx->resume_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->flush_calls, 3U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->gl2_tlbi_pending));
+	KUNIT_EXPECT_EQ(test, ctx->stuck.calls, 0U);
+	KUNIT_EXPECT_FALSE(test, domain->retire_failed);
+	apple_dart_test_no_writers(test, dart);
+
+	/* A failing runtime resume during a retiring flush is reported, not deferred. */
+	apple_dart_test_gl2_resuspend(test, dart);
+	ctx->resume_err = -EIO;
+	retire = (struct apple_dart_retire){};
+	ret = apple_dart_domain_flush_tlb_range(domain, true, 0, SZ_16K - 1, &retire, true);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->resume_calls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->flush_calls, 3U);
+	KUNIT_EXPECT_EQ(test, retire.err, -EIO);
+	KUNIT_EXPECT_PTR_EQ(test, retire.stuck, dart);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->gl2_tlbi_pending));
+	apple_dart_test_no_writers(test, dart);
+}
 #endif
 
 static void apple_dart_test_mtp_narrow_dapf_range(struct kunit *test)
@@ -6368,6 +6556,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 #ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
 	KUNIT_CASE(apple_dart_test_gl2_dma_mediation),
 	KUNIT_CASE(apple_dart_test_gl2_release_shared_sid),
+	KUNIT_CASE(apple_dart_test_gl2_suspended_flush_retire),
 #endif
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_range),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_policy),
