@@ -154,22 +154,35 @@ struct SndSocT8140AopData {
     report_warnings: [AtomicFlag; 5],
     /// The back-end services: the jack's output and headset microphone,
     /// the speakers and their tap, and the microphone array.
+    #[pin]
     cout: Service,
+    #[pin]
     cin: Service,
+    #[pin]
     spkr: Service,
+    #[pin]
     tap: Service,
+    #[pin]
     hpai: Service,
-    /// The serializer leaves, runtime-powered around streams: audio_mca1_m
-    /// (jack), audio_mca0_m (tap and the LEAP's serializer), audio_leap_tx0
-    /// and audio_leap_mca (speakers), audio_leap_rx0 (microphone array).
+    /// The serializer and ADMAC leaves, runtime-powered around streams:
+    /// audio_mca1_m (jack), audio_mca0_m (tap and the LEAP's serializer),
+    /// audio_leap_tx0 and audio_leap_mca (speakers), audio_leap_rx0
+    /// (microphone array), and optionally the ADMAC leaves audio_base_ns_a,
+    /// audio_leap_ns_a, and audio_leap_s_a (absent on older DTBs where the
+    /// ADMAC nodes own them directly).
     pd_mca1: Option<PowerDomain>,
     pd_mca0: Option<PowerDomain>,
     pd_tx0: Option<PowerDomain>,
     pd_leap_mca: Option<PowerDomain>,
     pd_rx0: Option<PowerDomain>,
-    /// The speaker back-end holds the speaker leaves (from its startup to
-    /// its shutdown), see [`SndSocT8140AopData::spkr_leaves_up`].
-    spkr_be_up: AtomicFlag,
+    pd_base_ns: Option<PowerDomain>,
+    pd_leap_ns: Option<PowerDomain>,
+    pd_leap_s: Option<PowerDomain>,
+    /// Active service acquisitions whose audio fabric bring-up has completed:
+    /// 0 -> first open raises the fabric via `lpai` upfront to avoid a PMGR
+    /// timeout while AOP holds the fabric gated; > 0 -> leaves power up
+    /// directly with timeout fallback.
+    fabric_ready: Atomic<u32>,
     /// A speaker stream has been triggered and not yet stopped.
     spkr_want_run: AtomicFlag,
     /// A microphone-array stream has been triggered and not yet stopped.
@@ -526,23 +539,35 @@ impl SndSocT8140AopDriver {
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>())? };
         let ring = adata.source_ring(pdev.as_ref(), RING_BYTES)?;
 
-        // The serializer leaves.  A missing one only disables the paths that
-        // need it; those fail to open with ENODEV.
-        let mut pds: [Option<PowerDomain>; 5] = [None, None, None, None, None];
-        for (slot, (name, dt_name)) in pds.iter_mut().zip([
-            ("mca1", c"mca1"),
-            ("mca0", c"mca0"),
-            ("tx0", c"tx0"),
-            ("leap mca", c"mca"),
-            ("rx0", c"rx0"),
+        // The serializer and ADMAC leaves.  A missing serializer leaf only
+        // disables the paths that need it (failing to open with ENODEV); the
+        // ADMAC leaves are optional for older DTBs where the ADMAC nodes hold
+        // them directly.  All attached leaves sit behind AOP-owned audio
+        // fabric domains that stay off while idle, so mark them
+        // sleep-driver-owned even on DTBs that predate the property.
+        let mut pds: [Option<PowerDomain>; 8] = [None, None, None, None, None, None, None, None];
+        for (slot, (name, dt_name, optional)) in pds.iter_mut().zip([
+            ("mca1", c"mca1", false),
+            ("mca0", c"mca0", false),
+            ("tx0", c"tx0", false),
+            ("leap mca", c"mca", false),
+            ("rx0", c"rx0", false),
+            ("base-ns", c"base-ns", true),
+            ("leap-ns", c"leap-ns", true),
+            ("leap-s", c"leap-s", true),
         ]) {
             match PowerDomain::attach(&dev, name, dt_name) {
-                Ok(Some(pd)) => *slot = Some(pd),
+                Ok(Some(pd)) => {
+                    pd.set_sleep_driver_owned();
+                    *slot = Some(pd);
+                }
+                Ok(None) if optional => {}
                 Ok(None) => dev_warn!(dev, "no {} power domain\n", name),
                 Err(e) => dev_warn!(dev, "{} power domain attach failed: {:?}\n", name, e),
             }
         }
-        let [pd_mca1, pd_mca0, pd_tx0, pd_leap_mca, pd_rx0] = pds;
+        let [pd_mca1, pd_mca0, pd_tx0, pd_leap_mca, pd_rx0, pd_base_ns, pd_leap_ns, pd_leap_s] =
+            pds;
 
         let fwnode = pdev.as_ref().fwnode().ok_or(ENOENT)?;
         let mic = MicLid::new()?;
@@ -560,17 +585,20 @@ impl SndSocT8140AopDriver {
                 running: AtomicFlag::new(false),
                 hw_ptr_frames: Atomic::new(0),
                 report_warnings: [const { AtomicFlag::new(false) }; 5],
-                cout: Service::new(AUDIO_DEV_COUT, "cout"),
-                cin: Service::new(AUDIO_DEV_CIN, "cin"),
-                spkr: Service::new(AUDIO_DEV_SPKR, "spkr"),
-                tap: Service::new(AUDIO_DEV_TAP, "tap"),
-                hpai: Service::new(AUDIO_DEV_HPAI, "hpai"),
+                cout <- Service::new(AUDIO_DEV_COUT, "cout"),
+                cin <- Service::new(AUDIO_DEV_CIN, "cin"),
+                spkr <- Service::new(AUDIO_DEV_SPKR, "spkr"),
+                tap <- Service::new(AUDIO_DEV_TAP, "tap"),
+                hpai <- Service::new(AUDIO_DEV_HPAI, "hpai"),
                 pd_mca1,
                 pd_mca0,
                 pd_tx0,
                 pd_leap_mca,
                 pd_rx0,
-                spkr_be_up: AtomicFlag::new(false),
+                pd_base_ns,
+                pd_leap_ns,
+                pd_leap_s,
+                fabric_ready: Atomic::new(0),
                 spkr_want_run: AtomicFlag::new(false),
                 hpai_want_run: AtomicFlag::new(false),
                 lpai_gate: CaptureGate::new("lpai", apple_aop_lpai_indicator_set),

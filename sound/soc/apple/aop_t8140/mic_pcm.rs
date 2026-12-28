@@ -400,8 +400,12 @@ unsafe extern "C" fn hpai_pcm_open(substream: *mut bindings::snd_pcm_substream) 
     );
     if ret < 0 {
         // SAFETY: `chan` was requested above and is not attached to the
-        // substream when the open failed.
-        unsafe { bindings::dma_release_channel(chan) };
+        // substream when the open failed; mark it lost before `hpai_shutdown`
+        // idles the service and lets AOP gate the fabric.
+        unsafe {
+            bindings::apple_admac_chan_lost(chan);
+            bindings::dma_release_channel(chan);
+        }
         data.hpai_shutdown();
     }
     ret
@@ -416,6 +420,13 @@ unsafe extern "C" fn hpai_pcm_close(substream: *mut bindings::snd_pcm_substream)
     let data = unsafe { pcm_data(substream) };
     // SAFETY: the substream is live and its dmaengine runtime was set up by
     // `snd_dmaengine_pcm_open` in `hpai_pcm_open`.
+    let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+    if !chan.is_null() {
+        // SAFETY: the channel is stopped in close and may lose state when AOP
+        // powers down the audio fabric on `idle`.
+        unsafe { bindings::apple_admac_chan_lost(chan) };
+    }
+    // SAFETY: as above.
     let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
     data.hpai_shutdown();
     ret

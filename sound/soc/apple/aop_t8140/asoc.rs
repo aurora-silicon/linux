@@ -145,11 +145,11 @@ unsafe fn substream_is_playback(substream: *mut bindings::snd_pcm_substream) -> 
     stream == bindings::SNDRV_PCM_STREAM_PLAYBACK as i32
 }
 
-/// Front-end open: request the stream's ADMAC channel and set the substream
-/// up on it.  The speaker channel is on the LEAP ADMAC, whose channel
-/// registers only answer with the LEAP leaves powered, so those are held
-/// from here to close (the back-end holds its own references while the
-/// service runs).
+/// Front-end open: hold the AOP service and its ADMAC (and LEAP serializer)
+/// leaves powered, then request the stream's ADMAC channel and set the
+/// substream up on it.  The AOP fabric and ADMAC/LEAP leaves stay gated while
+/// idle, so every front-end holds a service reference from open to close (the
+/// back-end holds its own reference while the service runs).
 ///
 /// # Safety
 ///
@@ -178,11 +178,8 @@ unsafe extern "C" fn asoc_pcm_open(
     let Some(name) = FE_DMA_NAMES[fe][usize::from(!playback)] else {
         return ENODEV.to_errno();
     };
-    let leap = fe == FE_SPKR;
-    if leap {
-        if let Err(e) = data.spkr_leaves_up() {
-            return e.to_errno();
-        }
+    if let Err(e) = data.fe_open_power(fe, playback) {
+        return e.to_errno();
     }
     // SAFETY: the platform device is live and the channel name is
     // NUL-terminated.
@@ -198,9 +195,7 @@ unsafe extern "C" fn asoc_pcm_open(
                 name,
                 e
             );
-            if leap {
-                data.power_down(&data.spkr_domains());
-            }
+            data.fe_close_power(fe, playback);
             return e.to_errno();
         }
     };
@@ -217,11 +212,13 @@ unsafe extern "C" fn asoc_pcm_open(
     let ret = pcm_open_dmaengine(substream, chan, hw, formats);
     if ret < 0 {
         // SAFETY: `chan` was requested above and is not attached to the
-        // substream when the open failed.
-        unsafe { bindings::dma_release_channel(chan) };
-        if leap {
-            data.power_down(&data.spkr_domains());
+        // substream when the open failed; mark it lost in case
+        // `fe_close_power` idles the service and AOP gates the fabric.
+        unsafe {
+            bindings::apple_admac_chan_lost(chan);
+            bindings::dma_release_channel(chan);
         }
+        data.fe_close_power(fe, playback);
     }
     ret
 }
@@ -246,10 +243,18 @@ unsafe extern "C" fn asoc_pcm_close(
     }
     // SAFETY: the substream is live and its dmaengine runtime was set up by
     // `snd_dmaengine_pcm_open` in `asoc_pcm_open`.
+    let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+    if !chan.is_null() {
+        // SAFETY: the channel is stopped in close and may lose state when AOP
+        // powers down the audio fabric on `idle`.
+        unsafe { bindings::apple_admac_chan_lost(chan) };
+    }
+    // SAFETY: as above.
     let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
     // SAFETY: as for `rtd_is_be`.
-    if unsafe { fe_index(rtd) } == Some(FE_SPKR) {
-        data.power_down(&data.spkr_domains());
+    if let Some(fe) = unsafe { fe_index(rtd) } {
+        // SAFETY: the substream is live for the duration of the op.
+        data.fe_close_power(fe, unsafe { substream_is_playback(substream) });
     }
     ret
 }

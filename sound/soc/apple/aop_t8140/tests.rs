@@ -10,7 +10,7 @@ use kernel::{bindings, prelude::*};
 
 use super::{
     copy_str,
-    power::power_up_with_fallback,
+    power::{power_up_with_fallback, ServiceUsers},
     protocol::{
         le_u32, le_u64, producer_cursor_matches, producer_position, ProducerReportError,
         LPAI_FRAME_BYTES, LPAI_PERIOD_BYTES, REPORT_MIN_LEN, RING_BYTES,
@@ -321,5 +321,66 @@ mod parser_tests {
             assert_eq!(res, Err(err));
             assert!(!raised);
         }
+    }
+
+    #[test]
+    fn service_users_raises_on_first_and_idles_on_last() {
+        use core::cell::Cell;
+
+        let raises = Cell::new(0u32);
+        let idles = Cell::new(0u32);
+        let mut users = ServiceUsers::new();
+
+        // Unbalanced put on zero is a no-op and never requests `idle`.
+        assert!(!users.put(|| idles.set(idles.get() + 1)));
+        assert_eq!(idles.get(), 0);
+
+        // Failed initial raise leaves the count at zero so a later open retries.
+        assert_eq!(
+            users.get(|| {
+                raises.set(raises.get() + 1);
+                Err(EIO)
+            }),
+            Err(EIO)
+        );
+        assert_eq!(raises.get(), 1);
+        assert_eq!(users.count, 0);
+
+        // First holder raises `pw0 `; nested holders reuse it.
+        assert_eq!(
+            users.get(|| {
+                raises.set(raises.get() + 1);
+                Ok(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            users.get(|| {
+                raises.set(raises.get() + 1);
+                Ok(())
+            }),
+            Ok(false)
+        );
+        assert_eq!(raises.get(), 2);
+        assert_eq!(users.count, 2);
+
+        // Intermediate put keeps the fabric up; final put drops to `idle`.
+        assert!(users.put(|| idles.set(idles.get() + 1)));
+        assert_eq!(idles.get(), 0);
+        assert_eq!(users.count, 1);
+
+        assert!(users.put(|| idles.set(idles.get() + 1)));
+        assert_eq!(idles.get(), 1);
+        assert_eq!(users.count, 0);
+
+        // Subsequent open raises `pw0 ` again.
+        assert_eq!(
+            users.get(|| {
+                raises.set(raises.get() + 1);
+                Ok(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(raises.get(), 3);
     }
 }

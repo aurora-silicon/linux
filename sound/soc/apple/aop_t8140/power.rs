@@ -11,15 +11,22 @@ use kernel::{
     bindings,
     device,
     error::from_err_ptr,
+    new_mutex,
     prelude::*,
     regulator::{
         self,
         Regulator, //
     },
-    sync::atomic::{
-        Atomic,
-        AtomicFlag,
-        Relaxed, //
+    sync::{
+        atomic::{
+            Acquire,
+            Atomic,
+            AtomicFlag,
+            Full,
+            Relaxed,
+            Release, //
+        },
+        Mutex, //
     },
     workqueue::Work, //
 };
@@ -73,6 +80,13 @@ impl PowerDomain {
         Ok(ptr::NonNull::new(pd).map(|dev| PowerDomain { dev, name }))
     }
 
+    /// Marks the underlying PMGR domain as sleep-driver-owned so genpd noirq
+    /// resume does not try to power it up while AOP holds the audio fabric off.
+    pub(super) fn set_sleep_driver_owned(&self) {
+        // SAFETY: `self.dev` is live and attached to the power domain.
+        let _ = unsafe { bindings::apple_pmgr_ps_set_sleep_driver_owned(self.dev.as_ptr()) };
+    }
+
     /// Takes a runtime-PM reference on the domain.
     ///
     /// A single request: on the always-on fabric it succeeds at once; when it
@@ -118,11 +132,46 @@ impl Drop for PowerDomain {
     }
 }
 
+/// Power-state reference count of a firmware audio service: the first holder
+/// raises `pw0 `, and the last holder drops back to `idle`.
+pub(super) struct ServiceUsers {
+    pub(super) count: u32,
+}
+
+impl ServiceUsers {
+    pub(super) const fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    pub(super) fn get(&mut self, raise: impl FnOnce() -> Result<()>) -> Result<bool> {
+        let raised = if self.count == 0 {
+            raise()?;
+            true
+        } else {
+            false
+        };
+        self.count += 1;
+        Ok(raised)
+    }
+
+    pub(super) fn put(&mut self, idle: impl FnOnce()) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        self.count -= 1;
+        if self.count == 0 {
+            idle();
+        }
+        true
+    }
+}
+
 /// One firmware audio service driven as an ASoC back-end (or, for the
-/// microphone array, by its own PCM): attached once, requested into `pw0 `
-/// (idle) at startup and `pwrd` (running) when the stream starts, back to
-/// `pw0 ` at shutdown, with its serializer's PMGR leaves runtime-powered for
-/// the stream's lifetime.
+/// microphone array, by its own PCM): attached and raised to `pw0 ` for the
+/// first holder (front-end DMA open or back-end startup), `pwrd` while the
+/// stream runs, back to `pw0 ` on stop, and returned to `idle` once the last
+/// holder closes so AOP can power-gate the audio fabric.
+#[pin_data]
 pub(super) struct Service {
     dev_id: u32,
     name: &'static str,
@@ -130,16 +179,21 @@ pub(super) struct Service {
     sequence: Atomic<u32>,
     /// In `pwrd`.
     running: AtomicFlag,
+    /// Active holders requiring at least `pw0 `; `0 -> 1` raises `pw0 `,
+    /// `1 -> 0` drops back to `idle`.
+    #[pin]
+    users: Mutex<ServiceUsers>,
 }
 
 impl Service {
-    pub(super) const fn new(dev_id: u32, name: &'static str) -> Service {
-        Service {
+    pub(super) fn new(dev_id: u32, name: &'static str) -> impl PinInit<Service> {
+        pin_init!(Service {
             dev_id,
             name,
             sequence: Atomic::new(0),
             running: AtomicFlag::new(false),
-        }
+            users <- new_mutex!(ServiceUsers::new()),
+        })
     }
 }
 
@@ -153,10 +207,9 @@ pub(super) struct LpaiRun {
 
 /// Try powering serializer leaves directly before raising the fabric via `lpai`.
 ///
-/// The T8140 audio fabric parents (`audio_a`, `audio_fr`, `audio_p`,
-/// `audio_leap_a`, `audio_leap_c`) are marked `apple,always-on` in DT and
-/// restored on sleep wake by `apple-pmgr-pwrstate`, so ordinary opens find the
-/// fabric already up. Fall back to the `lpai` raise only when a leaf times out.
+/// While another service is already holding the AOP audio fabric up, ordinary
+/// opens find the fabric awake and direct leaf power-up succeeds immediately.
+/// Fall back to the `lpai` raise only when a leaf times out.
 pub(super) fn power_up_with_fallback(
     direct: impl FnOnce() -> Result<()>,
     raised: impl FnOnce() -> Result<()>,
@@ -217,7 +270,8 @@ impl SndSocT8140AopData {
     // ---- the back-end services ----
 
     /// Property 202 with the service's sequence and a 24 MHz timestamp;
-    /// `pw0 ` is confirmed through property 200 like the native host does.
+    /// `pw0 ` and `idle` are confirmed through property 200 like the native
+    /// host does.
     fn service_set_power(&self, svc: &Service, state: u32) -> Result<()> {
         let sequence = svc.sequence.fetch_add(1, Relaxed).wrapping_add(1);
         let req = PowerRequest::new(svc.dev_id, sequence, state, 0)?;
@@ -236,7 +290,7 @@ impl SndSocT8140AopData {
             );
             return Err(EIO);
         }
-        if state == SPKR_POWER_STATE_PW0 {
+        if state == SPKR_POWER_STATE_PW0 || state == POWER_STATE_IDLE {
             let ret = self
                 .epic_wrapped_call_ret(&AudioGetDeviceProp::new(svc.dev_id, PROP_POWER_STATE), 8)?;
             let now = le_u32(&ret, 4)?;
@@ -254,19 +308,42 @@ impl SndSocT8140AopData {
         Ok(())
     }
 
-    /// Runtime-power serializer leaves, parents first.  A leaf that fails to
-    /// power up fails the stream; recovering a domain from that state is the
-    /// power-domain driver's business, not a consumer's.
+    /// Takes a power reference on `svc`, attaching it and raising `pw0 ` on
+    /// the first holder.
+    fn service_get(&self, svc: &Service) -> Result<bool> {
+        svc.users.lock().get(|| {
+            self.attach_device(svc.dev_id, svc.name)?;
+            self.service_set_power(svc, SPKR_POWER_STATE_PW0)
+        })
+    }
+
+    /// Drops a power reference taken by [`Self::service_get`], taking `svc`
+    /// back to `idle` once the last holder is gone so AOP can gate the fabric.
+    fn service_put(&self, svc: &Service) {
+        if !svc.users.lock().put(|| {
+            if let Err(e) = self.service_set_power(svc, POWER_STATE_IDLE) {
+                dev_err!(self.dev, "{}: idle failed: {:?}\n", svc.name, e);
+            }
+        }) {
+            dev_warn!(self.dev, "{}: unbalanced service_put\n", svc.name);
+        }
+    }
+
+    /// Runtime-power required serializer leaves and optional ADMAC leaves,
+    /// parents first.  A missing required leaf fails with ENODEV; an absent
+    /// optional leaf (older DTB where the ADMAC node owns its own domain) is
+    /// skipped.
     fn power_up_leaves(
         &self,
         name: &str,
-        pds: &[&Option<PowerDomain>],
+        required: &[&Option<PowerDomain>],
+        optional: &[&Option<PowerDomain>],
         log_timeout: bool,
     ) -> Result<()> {
-        for (i, slot) in pds.iter().enumerate() {
+        for (i, slot) in required.iter().enumerate() {
             let Some(pd) = slot else {
                 dev_err!(self.dev, "{}: power domain not attached\n", name);
-                self.power_down(&pds[..i]);
+                self.power_down(&required[..i]);
                 return Err(ENODEV);
             };
             if let Err(e) = pd.get() {
@@ -279,15 +356,39 @@ impl SndSocT8140AopData {
                         e
                     );
                 }
-                self.power_down(&pds[..i]);
+                self.power_down(&required[..i]);
+                return Err(e);
+            }
+        }
+        for (i, slot) in optional.iter().enumerate() {
+            let Some(pd) = slot else {
+                continue;
+            };
+            if let Err(e) = pd.get() {
+                if log_timeout || e != ETIMEDOUT {
+                    dev_err!(
+                        self.dev,
+                        "{}: power domain {} did not power up: {:?}\n",
+                        name,
+                        pd.name,
+                        e
+                    );
+                }
+                self.power_down(&optional[..i]);
+                self.power_down(required);
                 return Err(e);
             }
         }
         Ok(())
     }
 
-    fn power_up(&self, name: &str, pds: &[&Option<PowerDomain>]) -> Result<()> {
-        self.power_up_leaves(name, pds, true)
+    fn power_up(
+        &self,
+        name: &str,
+        required: &[&Option<PowerDomain>],
+        optional: &[&Option<PowerDomain>],
+    ) -> Result<()> {
+        self.power_up_leaves(name, required, optional, true)
     }
 
     /// Release leaves powered by [`Self::power_up`], children first.
@@ -297,35 +398,72 @@ impl SndSocT8140AopData {
         }
     }
 
-    /// Back-end startup: attach the service, `pw0 `, then power its leaves.
+    /// Acquire a service power hold (`pw0 `) and power its AP leaves.
     ///
-    /// The firmware owns the audio fabric and power-gates it (`audio_p` and
-    /// the LEAP domains under it) whenever none of its services is held in
-    /// `pw0 ` or `pwrd`, for instance after a low-power microphone capture.
-    /// Requesting `pw0 ` first brings the fabric back; only then can the
-    /// serializer leaves under it be powered from the AP side, otherwise the
-    /// PMGR reports the parent off and the leaf request never completes.
-    fn service_startup(&self, svc: &Service, pds: &[&Option<PowerDomain>]) -> Result<()> {
-        self.attach_device(svc.dev_id, svc.name)?;
-        self.service_set_power(svc, SPKR_POWER_STATE_PW0)?;
-        self.power_up_raising(svc.name, pds)?;
+    /// When no service is currently holding the audio fabric awake
+    /// (`fabric_ready == 0`), raise the fabric through `lpai` upfront while
+    /// `svc` holds `pw0 ` so AP leaves power on cleanly without hitting a
+    /// PMGR timeout.  When another service or paired front/back-end already
+    /// holds the fabric up, power leaves directly and keep the `lpai` raise
+    /// as a timeout fallback.
+    fn service_acquire(
+        &self,
+        svc: &Service,
+        required: &[&Option<PowerDomain>],
+        optional: &[&Option<PowerDomain>],
+    ) -> Result<()> {
+        self.service_get(svc)?;
+        let res = if self.fabric_ready.load(Acquire) == 0 {
+            self.with_fabric_raised(|| self.power_up(svc.name, required, optional))
+        } else {
+            self.power_up_raising(svc.name, required, optional)
+        };
+        if let Err(e) = res {
+            self.service_put(svc);
+            return Err(e);
+        }
+        self.fabric_ready.fetch_add(1, Release);
+        Ok(())
+    }
+
+    /// Release AP leaves first (while the fabric is still held up by `svc`),
+    /// then drop the service power hold (transitioning to `idle` on the last
+    /// holder so AOP can gate the audio fabric).
+    fn service_release(
+        &self,
+        svc: &Service,
+        required: &[&Option<PowerDomain>],
+        optional: &[&Option<PowerDomain>],
+    ) {
+        self.fabric_ready.fetch_sub(1, Full);
+        self.power_down(optional);
+        self.power_down(required);
+        self.service_put(svc);
+    }
+
+    /// Back-end startup: acquire `pw0 ` and power the stream's leaves.
+    fn service_startup(
+        &self,
+        svc: &Service,
+        required: &[&Option<PowerDomain>],
+        optional: &[&Option<PowerDomain>],
+    ) -> Result<()> {
+        self.service_acquire(svc, required, optional)?;
         svc.running.store(false, Relaxed);
         Ok(())
     }
 
     /// [`Self::power_up`], falling back to raising the fabric through `lpai`
     /// only if a leaf times out.
-    ///
-    /// The audio fabric parents (`audio_a`, `audio_fr`, `audio_p`,
-    /// `audio_leap_a`, `audio_leap_c`) are marked `apple,always-on` in DT and
-    /// restored on sleep wake by `apple-pmgr-pwrstate`, so ordinary opens find
-    /// the fabric already up and direct leaf power-up succeeds immediately
-    /// without blocking ~70 ms on `lpai`'s first report. Keeping the `lpai`
-    /// raise on `ETIMEDOUT` preserves recovery if the fabric is ever gated.
-    fn power_up_raising(&self, name: &str, pds: &[&Option<PowerDomain>]) -> Result<()> {
+    fn power_up_raising(
+        &self,
+        name: &str,
+        required: &[&Option<PowerDomain>],
+        optional: &[&Option<PowerDomain>],
+    ) -> Result<()> {
         power_up_with_fallback(
-            || self.power_up_leaves(name, pds, false),
-            || self.with_fabric_raised(|| self.power_up(name, pds)),
+            || self.power_up_leaves(name, required, optional, false),
+            || self.with_fabric_raised(|| self.power_up(name, required, optional)),
         )
     }
 
@@ -368,15 +506,50 @@ impl SndSocT8140AopData {
         Ok(())
     }
 
-    /// Back-end shutdown: `pw0 ` if running, then the leaves.
-    fn service_shutdown(&self, svc: &Service, pds: &[&Option<PowerDomain>]) {
+    /// Back-end shutdown: `pw0 ` if running, then release the leaves and drop
+    /// the service hold (idling the service on the last holder).
+    fn service_shutdown(
+        &self,
+        svc: &Service,
+        required: &[&Option<PowerDomain>],
+        optional: &[&Option<PowerDomain>],
+    ) {
         if svc.running.load(Relaxed) {
             if let Err(e) = self.service_set_power(svc, SPKR_POWER_STATE_PW0) {
                 dev_err!(self.dev, "{}: pw0 failed: {:?}\n", svc.name, e);
             }
             svc.running.store(false, Relaxed);
         }
-        self.power_down(pds);
+        self.service_release(svc, required, optional);
+    }
+
+    /// Front-end open power hold: keeps the service in `pw0 ` and powers the
+    /// ADMAC (and, for speakers, LEAP serializer) leaves before requesting the
+    /// DMA channel.
+    pub(super) fn fe_open_power(&self, fe: usize, playback: bool) -> Result<()> {
+        match (fe, playback) {
+            (0, true) => self.service_acquire(&self.cout, &[], &[&self.pd_base_ns]),
+            (0, false) => self.service_acquire(&self.cin, &[], &[&self.pd_base_ns]),
+            (1, true) => {
+                self.service_acquire(&self.spkr, &self.spkr_domains(), &[&self.pd_leap_ns])
+            }
+            (2, false) => self.service_acquire(&self.tap, &[], &[&self.pd_base_ns]),
+            _ => Err(ENODEV),
+        }
+    }
+
+    /// Balances [`Self::fe_open_power`] after the front-end DMA channel has
+    /// been released.
+    pub(super) fn fe_close_power(&self, fe: usize, playback: bool) {
+        match (fe, playback) {
+            (0, true) => self.service_release(&self.cout, &[], &[&self.pd_base_ns]),
+            (0, false) => self.service_release(&self.cin, &[], &[&self.pd_base_ns]),
+            (1, true) => {
+                self.service_release(&self.spkr, &self.spkr_domains(), &[&self.pd_leap_ns])
+            }
+            (2, false) => self.service_release(&self.tap, &[], &[&self.pd_base_ns]),
+            _ => {}
+        }
     }
 
     // ---- 3.5 mm jack: cout (MCA1, base-ns TX2) and cin (the headset
@@ -391,7 +564,7 @@ impl SndSocT8140AopData {
     }
 
     pub(super) fn jack_startup(&self, playback: bool) -> Result<()> {
-        self.service_startup(self.jack_service(playback), &[&self.pd_mca1])
+        self.service_startup(self.jack_service(playback), &[&self.pd_mca1], &[])
     }
 
     /// pwrd starts the MCA1 clocks; the codec's PLL locks to them when ASoC
@@ -401,7 +574,7 @@ impl SndSocT8140AopData {
     }
 
     pub(super) fn jack_shutdown(&self, playback: bool) {
-        self.service_shutdown(self.jack_service(playback), &[&self.pd_mca1])
+        self.service_shutdown(self.jack_service(playback), &[&self.pd_mca1], &[])
     }
 
     // ---- speaker tap: the native SpeakerTap, base-ns RX1 under the tap
@@ -410,7 +583,7 @@ impl SndSocT8140AopData {
     // data after the copy-time gain, it senses no current or voltage. ----
 
     pub(super) fn sense_startup(&self) -> Result<()> {
-        self.service_startup(&self.tap, &[&self.pd_mca0])
+        self.service_startup(&self.tap, &[&self.pd_mca0], &[])
     }
 
     pub(super) fn sense_prepare(&self) -> Result<()> {
@@ -418,7 +591,7 @@ impl SndSocT8140AopData {
     }
 
     pub(super) fn sense_shutdown(&self) {
-        self.service_shutdown(&self.tap, &[&self.pd_mca0])
+        self.service_shutdown(&self.tap, &[&self.pd_mca0], &[])
     }
 
     // ---- the high-quality microphone array: the hpai service feeding
@@ -432,7 +605,7 @@ impl SndSocT8140AopData {
     }
 
     pub(super) fn hpai_startup(&self) -> Result<()> {
-        self.service_startup(&self.hpai, &self.hpai_domains())
+        self.service_startup(&self.hpai, &self.hpai_domains(), &[&self.pd_leap_s])
     }
 
     /// The array's start (`pwrd`), from the system workqueue right after
@@ -483,7 +656,7 @@ impl SndSocT8140AopData {
     pub(super) fn hpai_shutdown(&self) {
         self.flush_hpai_start();
         let stopped = self.hpai_stop();
-        self.service_shutdown(&self.hpai, &self.hpai_domains());
+        self.service_shutdown(&self.hpai, &self.hpai_domains(), &[&self.pd_leap_s]);
         // As macOS does: the stream's stop, then the rail.
         *self.hpai_supply.lock() = None;
         self.hpai_gate.release(&self.dev, stopped);
@@ -515,26 +688,7 @@ impl SndSocT8140AopData {
     }
 
     pub(super) fn spkr_startup(&self) -> Result<()> {
-        self.service_startup(&self.spkr, &self.spkr_domains())?;
-        self.spkr_be_up.store(true, Relaxed);
-        Ok(())
-    }
-
-    /// Powers the speaker leaves for the front-end.
-    ///
-    /// DPCM starts the back-end before it opens the front-end, both under
-    /// the card's PCM mutex.  While the back-end holds the leaves they are
-    /// up, and so is the fabric under them: prepare and trigger use them
-    /// without a raise.  So the front-end's references need no raise of
-    /// their own; raising again cost a second low-power microphone report
-    /// (about 70 ms) on every speaker open.  Without a started back-end,
-    /// raise as before.
-    pub(super) fn spkr_leaves_up(&self) -> Result<()> {
-        if self.spkr_be_up.load(Relaxed) {
-            self.power_up(self.spkr.name, &self.spkr_domains())
-        } else {
-            self.power_up_raising(self.spkr.name, &self.spkr_domains())
-        }
+        self.service_startup(&self.spkr, &self.spkr_domains(), &[])
     }
 
     /// A PCM underrun stops the DMA without closing the back-end, so the
@@ -623,13 +777,12 @@ impl SndSocT8140AopData {
     /// Speaker back-end shutdown: mute, then the service; the amplifier is
     /// already off (codec trigger STOP) and a queued start was flushed.
     pub(super) fn spkr_shutdown(&self) {
-        self.spkr_be_up.store(false, Relaxed);
         self.flush_spkr_start();
         if self.spkr.running.load(Relaxed) {
             if let Err(e) = self.spkr_set_mute(true) {
                 dev_err!(self.dev, "spkr: mute failed: {:?}\n", e);
             }
         }
-        self.service_shutdown(&self.spkr, &self.spkr_domains());
+        self.service_shutdown(&self.spkr, &self.spkr_domains(), &[]);
     }
 }
