@@ -1652,9 +1652,14 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 		return ret;
 	drm_plane_helper_add(&ib->plane, &iboot_plane_helper);
 	drm_plane_enable_fb_damage_clips(&ib->plane);
-	/* Frames go out opaque, ARGB8888 ones too. */
+	/*
+	 * Frames go out opaque, ARGB8888 ones too. With nothing below this
+	 * plane "Pre-multiplied" looks the same, and older KWin sets it
+	 * without checking that it is offered.
+	 */
 	ret = drm_plane_create_blend_mode_property(&ib->plane,
-						   BIT(DRM_MODE_BLEND_PIXEL_NONE));
+						   BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+						   BIT(DRM_MODE_BLEND_PREMULTI));
 	if (ret)
 		return ret;
 
