@@ -5637,7 +5637,7 @@ impl Tier3Runtime {
         live: impl Fn() -> bool,
     ) {
         let began = Instant::<Monotonic>::now();
-        let mut watch = Tier3DrainWatch::new(self.soc.compute_kill_ms(), self.retired_cursors());
+        let mut watch = Tier3DrainWatch::new(v27_2_abi::COMPUTE_KILL_MS, self.retired_cursors());
         let blame_all = |watch: &mut Tier3DrainWatch, blamed: [Option<u32>; TIER3_DM_QUEUES]| {
             for (dm, cursor) in blamed.into_iter().enumerate() {
                 if let Some(cursor) = cursor {
