@@ -1346,6 +1346,7 @@
 		phy-names = "usb2-phy", "usb3-phy";
 		/* usb-drd's USB_SLP_DDR-V clock gate in the ADT */
 		apple,sleep-ddr;
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 
