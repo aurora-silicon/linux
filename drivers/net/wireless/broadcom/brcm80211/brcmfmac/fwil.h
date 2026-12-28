@@ -87,6 +87,8 @@
 
 s32 brcmf_fil_cmd_data_set(struct brcmf_if *ifp, u32 cmd, void *data, u32 len);
 s32 brcmf_fil_cmd_data_get(struct brcmf_if *ifp, u32 cmd, void *data, u32 len);
+int brcmf_fil_cmd_data_get_len(struct brcmf_if *ifp, u32 cmd, void *data, u32 len,
+			       u32 *received);
 static inline
 s32 brcmf_fil_cmd_int_set(struct brcmf_if *ifp, u32 cmd, u32 data)
 {

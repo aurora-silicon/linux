@@ -183,6 +183,31 @@ brcmf_fil_cmd_data_get(struct brcmf_if *ifp, u32 cmd, void *data, u32 len)
 }
 BRCMF_EXPORT_SYMBOL_GPL(brcmf_fil_cmd_data_get);
 
+int brcmf_fil_cmd_data_get_len(struct brcmf_if *ifp, u32 cmd, void *data, u32 len,
+			       u32 *received)
+{
+	struct brcmf_pub *drvr = ifp->drvr;
+	int err, fwerr = 0;
+
+	if (!received)
+		return -EINVAL;
+	*received = 0;
+	if (!data || len > BRCMF_DCMD_MAXLEN)
+		return -EINVAL;
+
+	guard(mutex)(&drvr->proto_block);
+	if (drvr->bus_if->state != BRCMF_BUS_UP)
+		return -EIO;
+
+	err = brcmf_proto_query_dcmd_len(drvr, ifp->ifidx, cmd, data, len,
+					 &fwerr, received);
+	if (err)
+		return err;
+	if (fwerr)
+		return ifp->fwil_fwerr && fwerr < 0 ? fwerr : -EBADE;
+	return 0;
+}
+
 static u32
 brcmf_create_iovar(const char *name, const char *data, u32 datalen,
 		   char *buf, u32 buflen)

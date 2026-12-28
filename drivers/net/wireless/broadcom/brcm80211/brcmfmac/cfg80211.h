@@ -246,6 +246,7 @@ struct vif_saved_ie {
  * @profile: profile information.
  * @sme_state: SME state using enum brcmf_vif_status bits.
  * @saved_ie: saved IE info for a vif.
+ * @ap_rsn: RSN element added to this AP's beacon and probe response.
  * @list: linked list.
  * @mgmt_tx: completion for management frame transmit.
  * @link_down: completion for the link down event a disconnect before a suspend waits for.
@@ -268,6 +269,7 @@ struct brcmf_cfg80211_vif {
 	struct brcmf_cfg80211_profile profile;
 	unsigned long sme_state;
 	struct vif_saved_ie saved_ie;
+	struct brcmf_tlv *ap_rsn;
 	struct list_head list;
 	struct completion mgmt_tx;
 	struct completion link_down;

@@ -6874,7 +6874,8 @@ next:
 }
 
 static u32
-brcmf_vndr_ie(u8 *iebuf, s32 pktflag, u8 *ie_ptr, u32 ie_len, s8 *add_del_cmd)
+brcmf_vndr_ie(u8 *iebuf, s32 pktflag, const u8 *ie_ptr, u32 ie_len,
+	      const char *add_del_cmd)
 {
 	strscpy(iebuf, add_del_cmd, VNDR_IE_CMD_LEN);
 
@@ -7185,7 +7186,7 @@ brcmf_parse_configure_sae_pwe(struct brcmf_if *ifp,
 static s32
 brcmf_parse_configure_security(struct brcmf_if *ifp,
 			       struct cfg80211_ap_settings *settings,
-			       enum nl80211_iftype dev_role)
+			       const struct brcmf_tlv **ap_rsn)
 {
 	const struct brcmf_tlv *rsn_ie;
 	const struct brcmf_vs_tlv *wpa_ie;
@@ -7219,6 +7220,8 @@ brcmf_parse_configure_security(struct brcmf_if *ifp,
 			err = brcmf_parse_configure_sae_pwe(ifp, settings);
 			if (err < 0)
 				return err;
+			if (ap_rsn)
+				*ap_rsn = rsn_ie;
 		}
 	} else {
 		brcmf_dbg(TRACE, "No WPA(2) IEs found\n");
@@ -7227,6 +7230,105 @@ brcmf_parse_configure_security(struct brcmf_if *ifp,
 
 	return err;
 }
+
+/* A short reply or an empty IE list says nothing about the beacon. */
+static bool brcmf_ap_missing_rsn(const struct brcmf_bss_info_le *bi, size_t size,
+				 const u8 *bssid, const struct brcmf_ssid_le *ssid)
+{
+	const struct element *elem;
+	const u8 *ies;
+	u32 len;
+	bool found_ssid = false;
+
+	if (!brcmf_bss_info_valid(bi, size) ||
+	    !ether_addr_equal(bi->BSSID, bssid) ||
+	    !(le16_to_cpu(bi->capability) & WLAN_CAPABILITY_ESS) ||
+	    !(le16_to_cpu(bi->capability) & WLAN_CAPABILITY_PRIVACY))
+		return false;
+
+	ies = (const u8 *)bi + le16_to_cpu(bi->ie_offset);
+	len = le32_to_cpu(bi->ie_length);
+	for_each_element(elem, ies, len) {
+		if (elem->id == WLAN_EID_RSN)
+			return false;
+		if (elem->id == WLAN_EID_SSID) {
+			if (found_ssid || elem->datalen != le32_to_cpu(ssid->SSID_len) ||
+			    memcmp(elem->data, ssid->SSID, elem->datalen))
+				return false;
+			found_ssid = true;
+		}
+	}
+	return found_ssid && for_each_element_completed(elem, ies, len);
+}
+
+static int brcmf_ap_rsn_cmd(struct brcmf_if *ifp, const struct brcmf_tlv *rsn,
+			    const char *cmd)
+{
+	u8 buf[VNDR_IE_HDR_SIZE + TLV_HDR_LEN + U8_MAX];
+	u32 len;
+
+	len = brcmf_vndr_ie(buf, BRCMF_VNDR_IE_CUSTOM_FLAG |
+			    BRCMF_VNDR_IE_BEACON_FLAG | BRCMF_VNDR_IE_PRBRSP_FLAG,
+			    (const u8 *)rsn, TLV_HDR_LEN + rsn->len, cmd);
+	return brcmf_fil_bsscfg_data_set(ifp, "vndr_ie", buf, len);
+}
+
+/* Some WCC firmware sets Privacy but omits RSN. Check the running
+ * BSS before adding the exact element used to configure security.
+ */
+static int brcmf_ap_add_rsn(struct brcmf_if *ifp, const struct brcmf_tlv *rsn,
+			    const struct brcmf_ssid_le *ssid)
+{
+	u8 *buf __free(kfree) = NULL;
+	struct brcmf_tlv *copy __free(kfree) = NULL;
+	u32 received = 0;
+	int err;
+
+	if (!rsn || ifp->drvr->bus_if->fwvid != BRCMF_FWVENDOR_WCC)
+		return 0;
+
+	buf = kzalloc(WL_BSS_INFO_MAX, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	put_unaligned_le32(WL_BSS_INFO_MAX, buf);
+	err = brcmf_fil_cmd_data_get_len(ifp, BRCMF_C_GET_BSS_INFO, buf,
+					 WL_BSS_INFO_MAX, &received);
+	netdev_dbg(ifp->ndev, "AP RSN BSS query: err=%d bytes=%u\n", err, received);
+	if (err || received < sizeof(__le32) || received > WL_BSS_INFO_MAX ||
+	    !brcmf_ap_missing_rsn((void *)(buf + sizeof(__le32)),
+				  received - sizeof(__le32), ifp->ndev->dev_addr, ssid))
+		return 0;
+
+	copy = kmemdup(rsn, TLV_HDR_LEN + rsn->len, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+
+	err = brcmf_ap_rsn_cmd(ifp, copy, "add");
+	netdev_dbg(ifp->ndev, "AP RSN add: err=%d\n", err);
+	if (!err)
+		ifp->vif->ap_rsn = no_free_ptr(copy);
+	return err;
+}
+
+static int brcmf_ap_del_rsn(struct brcmf_if *ifp)
+{
+	int err;
+
+	if (!ifp->vif->ap_rsn)
+		return 0;
+
+	err = brcmf_ap_rsn_cmd(ifp, ifp->vif->ap_rsn, "del");
+	if (err)
+		return err;
+
+	kfree(ifp->vif->ap_rsn);
+	ifp->vif->ap_rsn = NULL;
+	return 0;
+}
+
+static int brcmf_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
+				  unsigned int link_id);
 
 static s32
 brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
@@ -7240,6 +7342,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 	struct cfg80211_crypto_settings *crypto = &settings->crypto;
 	const struct brcmf_tlv *ssid_ie;
 	const struct brcmf_tlv *country_ie;
+	const struct brcmf_tlv *ap_rsn = NULL;
 	struct brcmf_ssid_le ssid_le;
 	s32 err = -EPERM;
 	struct brcmf_join_params join_params;
@@ -7262,6 +7365,11 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 	mbss = ifp->vif->mbss;
 	/* Bring firmware into correct state for AP mode*/
 	if (dev_role == NL80211_IFTYPE_AP) {
+		/* Do not start another AP with a stale security element. */
+		err = brcmf_ap_del_rsn(ifp);
+		if (err)
+			return err;
+
 		brcmf_dbg(TRACE, "set AP mode\n");
 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_AP, 1);
 		if (err < 0) {
@@ -7415,8 +7523,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 		if (profile->use_fwauth == 0)
 			profile->use_fwauth = BIT(BRCMF_PROFILE_FWAUTH_NONE);
 
-		err = brcmf_parse_configure_security(ifp, settings,
-						     NL80211_IFTYPE_AP);
+		err = brcmf_parse_configure_security(ifp, settings, &ap_rsn);
 		if (err < 0) {
 			bphy_err(drvr, "brcmf_parse_configure_security error\n");
 			goto exit;
@@ -7448,6 +7555,13 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 			goto exit;
 		}
 
+		err = brcmf_ap_add_rsn(ifp, ap_rsn, &ssid_le);
+		if (err) {
+			bphy_err(drvr, "adding AP RSN element failed: %d\n", err);
+			brcmf_cfg80211_stop_ap(wiphy, ndev, 0);
+			return err;
+		}
+
 		brcmf_dbg(TRACE, "AP mode configuration complete\n");
 	} else if (dev_role == NL80211_IFTYPE_P2P_GO) {
 		err = brcmf_fil_iovar_int_set(ifp, "chanspec", chanspec);
@@ -7457,8 +7571,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 			goto exit;
 		}
 
-		err = brcmf_parse_configure_security(ifp, settings,
-						     NL80211_IFTYPE_P2P_GO);
+		err = brcmf_parse_configure_security(ifp, settings, NULL);
 		if (err < 0) {
 			brcmf_err("brcmf_parse_configure_security error\n");
 			goto exit;
@@ -7523,6 +7636,10 @@ static int brcmf_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
 				brcmf_fwvid_set_sae_password(ifp, &crypto);
 			profile->use_fwauth = BIT(BRCMF_PROFILE_FWAUTH_NONE);
 		}
+
+		err = brcmf_ap_del_rsn(ifp);
+		if (err)
+			bphy_err(drvr, "deleting AP RSN element failed: %d\n", err);
 
 		if (ifp->vif->mbss) {
 			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
@@ -8257,6 +8374,7 @@ struct brcmf_cfg80211_vif *brcmf_alloc_vif(struct brcmf_cfg80211_info *cfg,
 void brcmf_free_vif(struct brcmf_cfg80211_vif *vif)
 {
 	list_del(&vif->list);
+	kfree(vif->ap_rsn);
 	kfree(vif);
 }
 
@@ -12105,10 +12223,144 @@ static void brcmf_alloc_ie_with_ssid_test(struct kunit *test)
 	kfree(patched);
 }
 
+struct brcmf_ap_rsn_test {
+	struct brcmf_bss_info_le bi;
+	u8 ies[64];
+	u32 received;
+	unsigned int reads, writes;
+	int set_err;
+};
+
+static int brcmf_ap_test_get(struct brcmf_pub *drvr, int ifidx, uint cmd,
+			     void *buf, uint len, int *fwerr, u32 *received)
+{
+	struct brcmf_ap_rsn_test *fw = drvr->proto->pd;
+
+	if (cmd != BRCMF_C_GET_BSS_INFO || get_unaligned_le32(buf) != len)
+		return -EINVAL;
+
+	fw->reads++;
+	*received = sizeof(__le32) + fw->received;
+	memcpy(buf + sizeof(__le32), fw, fw->received);
+	return 0;
+}
+
+static int brcmf_ap_test_set(struct brcmf_pub *drvr, int ifidx, uint cmd,
+			     void *buf, uint len, int *fwerr)
+{
+	struct brcmf_ap_rsn_test *fw = drvr->proto->pd;
+
+	if (cmd != BRCMF_C_SET_VAR)
+		return -EINVAL;
+
+	fw->writes++;
+	return fw->set_err;
+}
+
+static void brcmf_ap_rsn_test(struct kunit *test)
+{
+	/* hostapd WPA2-PSK, CCMP, WMM, management frame protection off. */
+	static const u8 ie[] = {
+		WLAN_EID_RSN, 20, 1, 0, 0, 0x0f, 0xac, 4,
+		1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0x0c, 0,
+	};
+	const struct brcmf_tlv *rsn = (const void *)ie;
+	struct brcmf_ssid_le ssid = { .SSID_len = cpu_to_le32(1), .SSID = "x" };
+	struct brcmf_ap_rsn_test fw = {
+		.bi.version = cpu_to_le32(BRCMF_BSS_INFO_MIN_VERSION),
+		.bi.capability = cpu_to_le16(WLAN_CAPABILITY_ESS | WLAN_CAPABILITY_PRIVACY),
+		.bi.BSSID = { 0x02, 1, 2, 3, 4, 5 },
+		.bi.ie_offset = cpu_to_le16(sizeof(fw.bi)),
+		.ies = { WLAN_EID_SSID, 1, 'x' },
+	};
+	struct brcmf_proto proto = {
+		.query_dcmd_len = brcmf_ap_test_get,
+		.set_dcmd = brcmf_ap_test_set,
+		.pd = &fw,
+	};
+	struct brcmf_bus bus = { .state = BRCMF_BUS_UP, .fwvid = BRCMF_FWVENDOR_CYW };
+	struct parsed_vndr_ies parsed;
+	struct brcmf_if *ifp;
+	struct brcmf_pub *drvr;
+	const u8 *cmd;
+
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	ifp->ndev = kunit_kzalloc(test, sizeof(*ifp->ndev), GFP_KERNEL);
+	ifp->vif = kunit_kzalloc(test, sizeof(*ifp->vif), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ifp->ndev);
+	KUNIT_ASSERT_NOT_NULL(test, ifp->vif);
+	ifp->ndev->dev_addr = fw.bi.BSSID;
+	ifp->drvr = drvr;
+	drvr->bus_if = &bus;
+	drvr->proto = &proto;
+	mutex_init(&drvr->proto_block);
+
+	KUNIT_ASSERT_EQ(test, brcmf_parse_vndr_ies(ie, sizeof(ie), &parsed), 0);
+	KUNIT_EXPECT_EQ(test, parsed.count, 0);
+	KUNIT_EXPECT_EQ(test, brcmf_ap_add_rsn(ifp, rsn, &ssid), 0);
+	bus.fwvid = BRCMF_FWVENDOR_WCC;
+	KUNIT_EXPECT_EQ(test, brcmf_ap_add_rsn(ifp, NULL, &ssid), 0);
+	KUNIT_EXPECT_EQ(test, fw.reads, 0U);
+
+	memcpy(fw.ies + 3, ie, sizeof(ie));
+	fw.received = sizeof(fw.bi) + 3 + sizeof(ie);
+	fw.bi.length = cpu_to_le32(fw.received);
+	fw.bi.ie_length = cpu_to_le32(3 + sizeof(ie));
+	KUNIT_EXPECT_EQ(test, brcmf_ap_add_rsn(ifp, rsn, &ssid), 0);
+	fw.received = sizeof(fw.bi) + 3;
+	KUNIT_EXPECT_EQ(test, brcmf_ap_add_rsn(ifp, rsn, &ssid), 0);
+	fw.bi.length = cpu_to_le32(fw.received);
+	fw.bi.ie_length = cpu_to_le32(3);
+	fw.ies[1] = 2;
+	KUNIT_EXPECT_EQ(test, brcmf_ap_add_rsn(ifp, rsn, &ssid), 0);
+	fw.ies[1] = 1;
+	fw.ies[2] = 'y';
+	KUNIT_EXPECT_EQ(test, brcmf_ap_add_rsn(ifp, rsn, &ssid), 0);
+	KUNIT_EXPECT_EQ(test, fw.writes, 0U);
+
+	fw.ies[2] = 'x';
+	fw.bi.capability = cpu_to_le16(WLAN_CAPABILITY_ESS);
+	KUNIT_EXPECT_EQ(test, brcmf_ap_add_rsn(ifp, rsn, &ssid), 0);
+	KUNIT_EXPECT_EQ(test, fw.writes, 0U);
+	fw.bi.capability = cpu_to_le16(WLAN_CAPABILITY_ESS | WLAN_CAPABILITY_PRIVACY);
+	ifp->ndev->dev_addr = ifp->ndev->perm_addr;
+	KUNIT_EXPECT_EQ(test, brcmf_ap_add_rsn(ifp, rsn, &ssid), 0);
+	ifp->ndev->dev_addr = fw.bi.BSSID;
+	KUNIT_EXPECT_EQ(test, fw.writes, 0U);
+
+	fw.set_err = -EIO;
+	KUNIT_EXPECT_EQ(test, brcmf_ap_add_rsn(ifp, rsn, &ssid), -EIO);
+	KUNIT_EXPECT_NULL(test, ifp->vif->ap_rsn);
+	fw.set_err = 0;
+	KUNIT_ASSERT_EQ(test, brcmf_ap_add_rsn(ifp, rsn, &ssid), 0);
+	KUNIT_ASSERT_NOT_NULL(test, ifp->vif->ap_rsn);
+	KUNIT_EXPECT_MEMEQ(test, drvr->proto_buf, "vndr_ie", sizeof("vndr_ie"));
+	cmd = drvr->proto_buf + sizeof("vndr_ie");
+	KUNIT_EXPECT_MEMEQ(test, cmd, "add", VNDR_IE_CMD_LEN);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + VNDR_IE_COUNT_OFFSET), 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + VNDR_IE_PKTFLAG_OFFSET),
+			BRCMF_VNDR_IE_CUSTOM_FLAG | BRCMF_VNDR_IE_BEACON_FLAG |
+			BRCMF_VNDR_IE_PRBRSP_FLAG);
+	KUNIT_EXPECT_MEMEQ(test, cmd + VNDR_IE_VSIE_OFFSET, ie, sizeof(ie));
+	fw.set_err = -EIO;
+	KUNIT_EXPECT_EQ(test, brcmf_ap_del_rsn(ifp), -EIO);
+	KUNIT_ASSERT_NOT_NULL(test, ifp->vif->ap_rsn);
+	fw.set_err = 0;
+	KUNIT_EXPECT_EQ(test, brcmf_ap_del_rsn(ifp), 0);
+	KUNIT_EXPECT_NULL(test, ifp->vif->ap_rsn);
+	KUNIT_EXPECT_MEMEQ(test, cmd, "del", VNDR_IE_CMD_LEN);
+	KUNIT_EXPECT_MEMEQ(test, cmd + VNDR_IE_VSIE_OFFSET, ie, sizeof(ie));
+	KUNIT_EXPECT_EQ(test, fw.writes, 4U);
+}
+
 static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_rsn_mfp_pmkid_overflow_test),
 	KUNIT_CASE(brcmf_parse_vndr_ies_bounds_test),
 	KUNIT_CASE(brcmf_parse_wpaie_bounds_test),
+	KUNIT_CASE(brcmf_ap_rsn_test),
 	KUNIT_CASE(brcmf_mgmt_tx_short_frame_test),
 	KUNIT_CASE(brcmf_wowl_nd_results_version_test),
 	KUNIT_CASE(brcmf_owe_akm_rejected_test),
