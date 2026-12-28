@@ -847,16 +847,32 @@ mod suite {
         let mut sctx = [0u8; 0x40];
         assert!(init_v27_2_scheduler_context(&mut sctx, &v27_2_abi::LAYOUT_G14G).is_ok());
         assert_eq!(sctx[v27_2_abi::LAYOUT_G14G.scheduler_marker], 0xff);
-        let mut qhdr = [0u8; 0x90];
-        assert!(put_v27_2_queue_header(
-            &mut qhdr,
-            &v27_2_abi::LAYOUT_G14X,
-            [0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
-            2
-        )
-        .is_ok());
-        assert_eq!(rd64(&qhdr, v27_2_abi::LAYOUT_G14X.queue_scheduler), 0x5000);
-        assert_eq!(rd32(&qhdr, 0x30), 2);
+        let expected_class_c = [1u32, 0, 2, 3];
+        let expected_masks = [
+            0xffff_ffff_ffff_0000u64,
+            0xffff_ffff_0000_0000,
+            0xffff_0000_0000_0000,
+            0x0000_0000_0000_0000,
+        ];
+        for layout in [&v27_2_abi::LAYOUT_G14G, &v27_2_abi::LAYOUT_G14X] {
+            for prio in 0..4usize {
+                let mut qhdr = [0u8; 0x90];
+                assert!(put_v27_2_queue_header(
+                    &mut qhdr,
+                    layout,
+                    [0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
+                    prio
+                )
+                .is_ok());
+                assert_eq!(rd64(&qhdr, layout.queue_scheduler), 0x5000);
+                assert_eq!(rd32(&qhdr, 0x30), prio as u32);
+                assert_eq!(rd32(&qhdr, 0x34), prio as u32);
+                assert_eq!(rd64(&qhdr, 0x38), expected_masks[prio]);
+                assert_eq!(rd32(&qhdr, 0x40), u32::from(prio == 0));
+                assert_eq!(rd32(&qhdr, 0x44), expected_class_c[prio]);
+                assert_eq!(rd32(&qhdr, 0x48), u32::MAX);
+            }
+        }
     }
 
     #[test]
@@ -1451,7 +1467,10 @@ mod suite {
         assert!(tvb_max_end <= v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE);
         let mut ranges: [(u64, u64); 3 + 6 * v27_2_rt::RENDER_PASS_SLOTS] =
             [(0, 0); 3 + 6 * v27_2_rt::RENDER_PASS_SLOTS];
-        ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x20_0000);
+        ranges[0] = (
+            v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE,
+            (v27_2_rt::COMP_QUEUES as u64) * 0x5_0000,
+        );
         for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
             let off = (s as u64) * v27_2_rt::TIER3_RENDER_SLOT_STRIDE;
             ranges[1 + 6 * s] = (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA + off, 0x20_0000);
@@ -1896,9 +1915,15 @@ mod suite {
 
         // Recovery abort clears in-flight rings and preserves monotonic retired stamps.
         g.push_render(3, 4, 6);
+        let mut raw_comp = [0u32; v27_2_rt::COMP_QUEUES];
+        raw_comp[0] = 1;
+        raw_comp[1] = 1;
         let mut raw_fs = [0u32; v27_2_rt::FS_QUEUES];
         raw_fs[0] = 6;
-        g.reset_after_abort([1, 1, 0, 0], 4, raw_fs, [3, 1, 0, 0], 3);
+        let mut comp_ret = [0u64; v27_2_rt::COMP_QUEUES];
+        comp_ret[0] = 3;
+        comp_ret[1] = 1;
+        g.reset_after_abort(raw_comp, 4, raw_fs, comp_ret, 3);
         eqs!(g.completed_render(4, 6, 3) => (3, false));
         g.push_render(4, 5, 8);
         eqs!(g.completed_render(4, 6, 4) => (3, true));
@@ -2170,13 +2195,13 @@ mod suite {
 
         cslot.abort_all(EIO);
         rslot.abort_all(EIO);
-        g.reset_after_abort(
-            [1, 0, 0, 0],
-            1,
-            [1, 0, 0, 0, 0, 0, 0, 0],
-            [cslot.retired_lockless(), 0, 0, 0],
-            rslot.retired_lockless(),
-        );
+        let mut raw_comp = [0u32; v27_2_rt::COMP_QUEUES];
+        raw_comp[0] = 1;
+        let mut raw_fs = [0u32; v27_2_rt::FS_QUEUES];
+        raw_fs[0] = 1;
+        let mut comp_ret = [0u64; v27_2_rt::COMP_QUEUES];
+        comp_ret[0] = cslot.retired_lockless();
+        g.reset_after_abort(raw_comp, 1, raw_fs, comp_ret, rslot.retired_lockless());
         checks!(
             is_sig(fc1.raw()),
             is_sig(fr1.raw()),
@@ -2210,7 +2235,7 @@ mod suite {
         use v27_2_rt::{
             tier3_dm_queue_for_slot, Tier3DrainSample as Sample, Tier3DrainWatch as Watch,
             Tier3RecoveryDrainOutcome as Drain, COMP_EVENT_SLOTS, FS_EVENT_SLOTS, FS_QUEUES,
-            TA_EVENT_SLOT, TIER3_DM_FS, TIER3_DM_QUEUES, TIER3_DM_TA,
+            TA_EVENT_SLOT, TA_EVENT_SLOTS, TA_QUEUES, TIER3_DM_FS, TIER3_DM_QUEUES, TIER3_DM_TA,
         };
         let at = |cursors| Sample { cursors, drained: false, reopened: false, live: true };
         let start = [7u32; TIER3_DM_QUEUES];
@@ -2305,6 +2330,9 @@ mod suite {
         for qi in 0..FS_QUEUES {
             eqs!(tier3_dm_queue_for_slot(FS_EVENT_SLOTS[qi]) => Some(TIER3_DM_FS + qi));
         }
+        for ti in 0..TA_QUEUES {
+            eqs!(tier3_dm_queue_for_slot(TA_EVENT_SLOTS[ti]) => Some(TIER3_DM_TA + ti));
+        }
         eqs!(
             tier3_dm_queue_for_slot(TA_EVENT_SLOT) => Some(TIER3_DM_TA),
             tier3_dm_queue_for_slot(0x7f) => None
@@ -2336,19 +2364,25 @@ mod suite {
         // Sticky queue affinity preserves strict per-queue FIFO ordering while in flight.
         eqs!(
             v27_2_rt::tier3_pick_comp_queue(1, Some(2), &[0, 0, 4, 0], false) => 2,
-            v27_2_rt::tier3_pick_comp_queue(7, Some(99), &[0, 0, 0, 0], false) =>
-                v27_2_rt::COMP_QUEUES - 1
+            v27_2_rt::tier3_pick_comp_queue(7, Some(99), &[0, 0, 0, 0], false) => 3
         );
-        // Idle queue 0 is always picked first for single-queue locality.
-        eqs!(v27_2_rt::tier3_pick_comp_queue(5, None, &[0, 0, 0, 0], false) => 0);
-        // When queue 0 is busy, concurrent queues spread to the least-loaded queue in 1..4.
+        // Idle queues hash by queue_id without funneling unrelated queues onto queue 0.
+        eqs!(
+            v27_2_rt::tier3_pick_comp_queue(0, None, &[0, 0, 0, 0], false) => 0,
+            v27_2_rt::tier3_pick_comp_queue(1, None, &[0, 0, 0, 0], false) => 1,
+            v27_2_rt::tier3_pick_comp_queue(2, None, &[0, 0, 0, 0], false) => 2,
+            v27_2_rt::tier3_pick_comp_queue(3, None, &[0, 0, 0, 0], false) => 3,
+            v27_2_rt::tier3_pick_comp_queue(5, None, &[0, 0, 0, 0], false) => 1
+        );
+        // When a queue's hashed slot is busy, pick the first idle or least-loaded slot.
         eqs!(
             v27_2_rt::tier3_pick_comp_queue(0, None, &[1, 0, 0, 0], false) => 1,
-            v27_2_rt::tier3_pick_comp_queue(1, None, &[1, 0, 0, 0], false) => 2,
-            v27_2_rt::tier3_pick_comp_queue(2, None, &[1, 0, 0, 0], false) => 3,
+            v27_2_rt::tier3_pick_comp_queue(1, None, &[0, 1, 0, 0], false) => 2,
+            v27_2_rt::tier3_pick_comp_queue(2, None, &[0, 0, 1, 0], false) => 3,
+            v27_2_rt::tier3_pick_comp_queue(3, None, &[0, 1, 1, 1], false) => 0,
             v27_2_rt::tier3_pick_comp_queue(0, None, &[2, 3, 1, 2], false) => 2
         );
-        // M1 Pro uses queue 0 whatever is in flight.
+        // M1 Pro uses slot 0 whatever is in flight.
         eqs!(
             v27_2_rt::tier3_pick_comp_queue(1, None, &[9, 0, 0, 0], true) => 0,
             v27_2_rt::tier3_pick_comp_queue(1, Some(3), &[0, 0, 0, 1], true) => 0
@@ -2894,5 +2928,137 @@ mod suite {
                 shim::fence_is_signaled(same_merged[0].as_ref().map_or(core::ptr::null_mut(), |f| f.raw()))
             );
         }
+    }
+
+    #[test]
+    fn test_tier3_priority_groups_ewma_and_aging() {
+        use v27_2_rt::{
+            is_tier3_event_slot, tier3_comp_group_range, tier3_db_bit,
+            tier3_effective_compute_group, tier3_fs_group_range, tier3_group3_starving,
+            tier3_render_group, tier3_single_comp_check, tier3_ta_idx_for_group,
+            v27_2_tx_doorbell, v27_2_tx_ring, Tier3CursorGate, Tier3SingleCompCheck,
+            COMP_EVENT_SLOTS, COMP_GROUP_OF, COMP_QUEUES, FS_EVENT_SLOTS, FS_GROUP_OF, FS_QUEUES,
+            TA_EVENT_SLOTS, TA_GROUP_OF, TA_QUEUES, TIER3_COMP_PREEMPT_LOWER_BASE,
+            TIER3_DM_QUEUES, TIER3_GROUP3_AGE_NS, TIER3_GROUP3_AGE_RENDERS,
+            TIER3_LONG_COMPUTE_EWMA_US, TIER3_PRIO_GROUPS, TIER3_PRIO_HIGH, TIER3_PRIO_LOW,
+            TIER3_PRIO_MEDIUM, TIER3_RENDER_SCENE_SCRATCH_VA,
+        };
+
+        // UAPI render priority maps cleanly to FW groups 1..=3 with invalid falling back to 2.
+        eqs!(
+            tier3_render_group(1) => TIER3_PRIO_HIGH,
+            tier3_render_group(2) => TIER3_PRIO_MEDIUM,
+            tier3_render_group(3) => TIER3_PRIO_LOW,
+            tier3_render_group(0) => TIER3_PRIO_MEDIUM,
+            tier3_render_group(9) => TIER3_PRIO_MEDIUM
+        );
+
+        // Compute priority: explicit HIGH/LOW stay pinned; MEDIUM demotes to LOW once EWMA >= 10 ms
+        // and promotes back to MEDIUM once short dispatches pull EWMA below 10 ms.
+        eqs!(
+            tier3_effective_compute_group(1, 0) => TIER3_PRIO_HIGH,
+            tier3_effective_compute_group(1, 100_000) => TIER3_PRIO_HIGH,
+            tier3_effective_compute_group(3, 0) => TIER3_PRIO_LOW,
+            tier3_effective_compute_group(3, 1_000) => TIER3_PRIO_LOW,
+            tier3_effective_compute_group(2, 0) => TIER3_PRIO_MEDIUM,
+            tier3_effective_compute_group(2, TIER3_LONG_COMPUTE_EWMA_US - 1) => TIER3_PRIO_MEDIUM,
+            tier3_effective_compute_group(2, TIER3_LONG_COMPUTE_EWMA_US) => TIER3_PRIO_LOW,
+            tier3_effective_compute_group(2, 100_000) => TIER3_PRIO_LOW
+        );
+        let mut ewma = fence::note_compute_ewma_us(0, 400_000);
+        eqs!(tier3_effective_compute_group(2, ewma) => TIER3_PRIO_LOW);
+        for _ in 0..8 {
+            ewma = fence::note_compute_ewma_us(ewma, 1_000);
+        }
+        eqs!(tier3_effective_compute_group(2, ewma) => TIER3_PRIO_MEDIUM);
+
+        // Group index ranges, event slots, TX rings, and coalesced doorbells are consistent and distinct.
+        checks!(
+            TIER3_DM_QUEUES == COMP_QUEUES + FS_QUEUES + TA_QUEUES,
+            TIER3_DM_QUEUES <= 32,
+            TIER3_COMP_PREEMPT_LOWER_BASE + (COMP_QUEUES as u64) * 0x5_0000
+                <= TIER3_RENDER_SCENE_SCRATCH_VA
+        );
+        let mut seen_slots = 0u128;
+        for (qi, &slot) in COMP_EVENT_SLOTS.iter().enumerate() {
+            checks!(slot < 128, is_tier3_event_slot(slot), (seen_slots & (1u128 << slot)) == 0);
+            seen_slots |= 1u128 << slot;
+            let (s, e) = tier3_comp_group_range(COMP_GROUP_OF[qi]);
+            checks!(qi >= s && qi < e);
+        }
+        for (ti, &slot) in TA_EVENT_SLOTS.iter().enumerate() {
+            checks!(slot < 128, !is_tier3_event_slot(slot), (seen_slots & (1u128 << slot)) == 0);
+            seen_slots |= 1u128 << slot;
+            eqs!(tier3_ta_idx_for_group(TA_GROUP_OF[ti]) => ti);
+        }
+        for (qi, &slot) in FS_EVENT_SLOTS.iter().enumerate() {
+            checks!(slot < 128, is_tier3_event_slot(slot), (seen_slots & (1u128 << slot)) == 0);
+            seen_slots |= 1u128 << slot;
+            let (s, e) = tier3_fs_group_range(FS_GROUP_OF[qi]);
+            checks!(qi >= s && qi < e);
+        }
+        eqs!(seen_slots.count_ones() as usize => TIER3_DM_QUEUES);
+
+        let mut db_union = 0u16;
+        let mut ring_mask = 0u32;
+        for g in TIER3_PRIO_GROUPS {
+            for dm in 0..3usize {
+                let ring = v27_2_tx_ring(g, dm);
+                let bit = tier3_db_bit(g, dm);
+                let msg = v27_2_tx_doorbell(g, dm);
+                checks!(ring < 12, (ring_mask & (1u32 << ring)) == 0, (db_union & bit) == 0);
+                ring_mask |= 1u32 << ring;
+                db_union |= bit;
+                eqs!(msg => v27_2_root::V27_2_MSG_TX_DOORBELL | (4 * g + dm) as u64);
+            }
+        }
+        eqs!(db_union.count_ones() => 9, ring_mask.count_ones() => 9);
+
+        // Group-3 aging triggers only when group-3 compute is in flight AND both render count
+        // and elapsed age thresholds are met.
+        checks!(
+            !tier3_group3_starving(false, TIER3_GROUP3_AGE_RENDERS, TIER3_GROUP3_AGE_NS),
+            !tier3_group3_starving(true, TIER3_GROUP3_AGE_RENDERS - 1, TIER3_GROUP3_AGE_NS * 2),
+            !tier3_group3_starving(true, TIER3_GROUP3_AGE_RENDERS * 2, TIER3_GROUP3_AGE_NS - 1),
+            tier3_group3_starving(true, TIER3_GROUP3_AGE_RENDERS, TIER3_GROUP3_AGE_NS)
+        );
+
+        // M1 Pro single-compute-queue cross-group exclusivity blocks submissions across groups
+        // until every other compute DM queue is both idle and cursor-drained.
+        let mut in_flight = [0usize; COMP_QUEUES];
+        let mut drained = [true; COMP_QUEUES];
+        in_flight[0] = 2;
+        eqs!(tier3_single_comp_check(0, &in_flight, &drained) => Tier3SingleCompCheck::Allow);
+        eqs!(tier3_single_comp_check(6, &in_flight, &drained) => Tier3SingleCompCheck::WaitQueue(0));
+        in_flight[0] = 0;
+        drained[0] = false;
+        eqs!(tier3_single_comp_check(6, &in_flight, &drained) => Tier3SingleCompCheck::RetryUndrained);
+        drained[0] = true;
+        eqs!(tier3_single_comp_check(6, &in_flight, &drained) => Tier3SingleCompCheck::Allow);
+
+        // Multi-TA-group cursor gate retires flights across medium, high, and low TA/FS queues.
+        let mut mg = ok!(Tier3CursorGate::new_boxed(1, 0));
+        mg.push_render_multi(1, 10, 0, 0, 1, 2, 2);
+        mg.push_render_multi(2, 20, 1, 8, 1, 2, 2);
+        mg.push_render_multi(3, 30, 2, 12, 1, 2, 2);
+        eqs!(
+            mg.render_stamp_of_ta_q(0, 10) => Some(1),
+            mg.render_stamp_of_ta_q(1, 20) => Some(2),
+            mg.render_stamp_of_ta_q(2, 30) => Some(3),
+            mg.render_stamp_of_ta_q(0, 20) => None
+        );
+        let mut raw_tas = [0u32; TA_QUEUES];
+        let mut rfs = [(0u32, 0u64, 0u64); FS_QUEUES];
+        raw_tas[0] = 2;
+        rfs[0] = (2, 1, 1);
+        rfs[8] = (2, 1, 1);
+        rfs[12] = (2, 1, 1);
+        // High/low TA cursors have not moved yet: only flight 1 retires, epilogue pending.
+        eqs!(mg.completed_render_multi(raw_tas, |qi| rfs[qi], |_, _| {}) => (1, true));
+        raw_tas[1] = 2;
+        eqs!(mg.completed_render_multi(raw_tas, |qi| rfs[qi], |_, _| {}) => (2, true));
+        raw_tas[2] = 2;
+        eqs!(mg.completed_render_multi(raw_tas, |qi| rfs[qi], |_, _| {}) => (3, false));
+        checks!(!mg.render_outstanding());
     }
 }

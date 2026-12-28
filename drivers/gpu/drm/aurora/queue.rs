@@ -516,6 +516,7 @@ pub(crate) struct Queue {
     pub(crate) stamp_slot: Arc<StampSlot>,
     pub(crate) render_stamp_slot: Arc<StampSlot>,
     classic_compute: Option<ClassicCompute>,
+    tier3_compute_owner: Option<Arc<ComputeOwner>>,
     failed: Fence,
     #[pin]
     pending_kick: Mutex<KickState>,
@@ -738,6 +739,11 @@ impl Queue {
             hold.lease = Some(lease.clone());
             Some(ClassicCompute { lease, owner })
         } else { None };
+        let tier3_compute_owner = if spec.is_tier3() {
+            Some(ComputeOwner::new(compute_wait_ms(compute_timeout_ms))?)
+        } else {
+            None
+        };
         let allowance = crate::fw::sksm_allowance_ms(compute_timeout_ms);
         let new_slot = || -> Result<Arc<StampSlot>> {
             let slot = Arc::pin_init(StampSlot::new(qid, vm.status_page_ptr()), GFP_KERNEL)?;
@@ -786,6 +792,7 @@ impl Queue {
                 stamp_slot,
                 render_stamp_slot,
                 classic_compute,
+                tier3_compute_owner,
                 failed,
                 pending_kick <- new_mutex!(KickState {
                     pending: None, pkt_buf, scratch: kick_scratch,

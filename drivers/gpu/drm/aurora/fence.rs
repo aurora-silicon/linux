@@ -1459,7 +1459,7 @@ impl StampSlot {
         }
     }
 
-    fn prepare_in(&self, is_compute: bool, memory: StampMemory) -> Result<StampPrep> {
+    pub(crate) fn prepare_in(&self, is_compute: bool, memory: StampMemory) -> Result<StampPrep> {
         let fobj = self.fence_ctx.new_fence_in(0, AuroraFenceData::new(is_compute), memory)?;
         // SAFETY: `fobj` is a live, initialized fence.
         let ops = unsafe { (*fobj.raw()).ops };

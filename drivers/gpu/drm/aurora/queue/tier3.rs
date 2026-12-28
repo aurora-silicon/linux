@@ -164,9 +164,9 @@ impl Queue {
         g: &mut QueueInner,
         cmd: &DecodedCmd,
         ts_list: &mut KVec<(u32, KBox<TsDropNode>)>,
-        pending_db: &mut u8,
+        pending_db: &mut u16,
         ext_waits: &crate::v27_2_rt::Tier3HwWaits,
-        ext_applied_mask: &mut u8,
+        ext_applied_mask: &mut u128,
         no_query_access: bool,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         use crate::v27_2_rt::Tier3Submit;
@@ -205,8 +205,24 @@ impl Queue {
                 .as_ref()
                 .filter(|f| !shim::fence_is_signaled(f.raw()))
                 .and(g.tier3_comp_qi);
+            let ewma_us = self
+                .tier3_compute_owner
+                .as_ref()
+                .map_or(0, |owner| owner.ewma_us());
+            let target_group =
+                crate::v27_2_rt::tier3_effective_compute_group(self.policy.prio, ewma_us);
+            if let Some(old_qi) = sticky_qi {
+                if crate::v27_2_rt::COMP_GROUP_OF[old_qi] != target_group {
+                    if let Some(f) = g.tier3_comp_fence.as_ref() {
+                        if let Some(ts) = ts_node {
+                            let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
+                        }
+                        return Ok(Tier3Submit::Wait(f.clone()));
+                    }
+                }
+            }
             let already_covered = sticky_qi.is_some_and(|qi| {
-                (*ext_applied_mask & (1u8 << crate::v27_2_rt::COMP_EVENT_SLOTS[qi])) != 0
+                (*ext_applied_mask & (1u128 << crate::v27_2_rt::COMP_EVENT_SLOTS[qi])) != 0
             });
             let mut comp_waits = if !already_covered && !ext_waits.is_empty() {
                 *ext_waits
@@ -233,6 +249,8 @@ impl Queue {
             let r = self.fw.submit_tier3_compute(
                 self.id,
                 &mut sticky_qi,
+                self.policy.prio,
+                self.tier3_compute_owner.as_ref(),
                 &self.vm,
                 self.usc_exec_base,
                 cmd,
@@ -243,12 +261,14 @@ impl Queue {
             if matches!(r, Ok(Tier3Submit::Submitted(_))) {
                 g.tier3_comp_qi = sticky_qi;
                 if let Some(qi) = sticky_qi {
-                    *ext_applied_mask |= 1u8 << crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
+                    *ext_applied_mask |= 1u128 << crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
                 }
             }
             r
         } else {
-            let ta_bit = 1u8 << crate::v27_2_rt::TA_EVENT_SLOT;
+            let render_group = crate::v27_2_rt::tier3_render_group(self.policy.prio);
+            let ta_qi = crate::v27_2_rt::tier3_ta_idx_for_group(render_group);
+            let ta_bit = 1u128 << crate::v27_2_rt::TA_EVENT_SLOTS[ta_qi];
             let mut ta_waits = if (*ext_applied_mask & ta_bit) == 0 && !ext_waits.is_empty() {
                 *ext_waits
             } else {
@@ -297,6 +317,7 @@ impl Queue {
             let mut allow_expand = true;
             let r = loop {
                 let r = self.fw.submit_tier3_render(
+                    self.policy.prio,
                     &self.vm,
                     self.usc_exec_base,
                     cmd,
@@ -425,8 +446,8 @@ impl Queue {
             self.fw.poke_clpc();
             self.vm.mark_binding_published();
         }
-        let mut pending_db = 0u8;
-        let mut ext_applied_mask = 0u8;
+        let mut pending_db = 0u16;
+        let mut ext_applied_mask = 0u128;
         let mut last_fence: Option<Fence> = None;
         let mut clpc_submitted = 0u32;
         while d.next < d.cmds.len() {
@@ -642,12 +663,12 @@ impl Queue {
         let mut any_submitted = false;
         let mut last_fence: Option<Fence> = None;
         let mut exec_res: Result = Ok(());
-        let mut pending_db = 0u8;
+        let mut pending_db = 0u16;
 
         let mut ext_waits = crate::v27_2_rt::Tier3HwWaits::new(0);
         let mut ext_fences: [Option<Fence>; crate::v27_2_rt::TIER3_MAX_EXT_BARRIERS] =
             [const { None }; crate::v27_2_rt::TIER3_MAX_EXT_BARRIERS];
-        let mut ext_applied_mask = 0u8;
+        let mut ext_applied_mask = 0u128;
         let k_no_query = deferred_no_query_access(kick_no_query_access, &cmds);
         let mut must_defer = !g.backlog[0].is_empty();
         if !must_defer && (!waits.is_empty() || !inputs.is_empty()) {
