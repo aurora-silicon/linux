@@ -7646,8 +7646,12 @@ int dcp_poweron(struct platform_device *pdev)
 			if (dcp->connector)
 				disconnected_hpd_event(dcp->connector);
 			dcp_fabric_hdmi_converter_idle(dcp);
-			dcp_s2r_hdmi_irq_enable(dcp);
-			return 0;
+			/*
+			 * Still power on IOMFB below: ext272_pipe_off was
+			 * cleared above and the CRTC becomes active here, so a
+			 * delayed HPD rise that relinks via connectors_changed
+			 * does not call dcp_poweron() again.
+			 */
 		}
 		dcp_s2r_hdmi_irq_enable(dcp);
 	}
