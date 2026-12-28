@@ -675,15 +675,12 @@ pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi
 /// Whether this chip allows an independent render and compute command to be in
 /// flight together on firmware 27.2.
 ///
-/// Multi-cluster G13 (M1 Pro, Max, Ultra) preserves all concurrent compute
-/// writes across a forced fragment timeout. G14 (M2) drops pre-reset compute
-/// writes on full fragment recovery, and single-cluster G13G (M1) is not yet
-/// verified, so both keep the serialized queue path.
+/// Verified on M1 Pro (G13S), which preserves all concurrent compute writes
+/// across forced fragment timeouts. G14 (M2) drops pre-reset compute writes on
+/// full fragment recovery; G13G (M1), G13C (M1 Max) and G13D (M1 Ultra) are not
+/// yet measured and stay on the serialized queue path.
 pub(crate) const fn allow_render_compute_overlap(cfg: &hw::HwConfig) -> bool {
-    matches!(
-        (cfg.gpu_gen, cfg.gpu_variant),
-        (hw::GpuGen::G13, hw::GpuVariant::S | hw::GpuVariant::C | hw::GpuVariant::D)
-    )
+    matches!((cfg.gpu_gen, cfg.gpu_variant), (hw::GpuGen::G13, hw::GpuVariant::S))
 }
 
 /// Starts the firmware and retires the boot job.
@@ -2248,7 +2245,7 @@ impl Runtime {
             Stopped::Render => {
                 // The active renders share a DRM queue and buffer. On error,
                 // retain both scenes and report loss of their shared VM.
-                // Concurrent compute on multi-cluster G13 completes intact.
+                // Concurrent compute on G13S completes intact.
                 for index in 0..state.rendering.len() {
                     let packet = state.rendering[index].packet.clone();
                     self.reserve_kept(state, &packet)?;
@@ -3523,15 +3520,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_compute_overlap_is_limited_to_multicluster_g13() {
-        assert!(allow_render_compute_overlap(&hw::t600x::HWCONFIG_T6000));
-        assert!(allow_render_compute_overlap(&hw::t600x::HWCONFIG_T6001));
-        assert!(allow_render_compute_overlap(&hw::t600x::HWCONFIG_T6002));
-        assert!(!allow_render_compute_overlap(&hw::t8103::HWCONFIG));
-        assert!(!allow_render_compute_overlap(&hw::t8112::HWCONFIG));
-        assert!(!allow_render_compute_overlap(&hw::t602x::HWCONFIG_T6020));
-        assert!(!allow_render_compute_overlap(&hw::t602x::HWCONFIG_T6021));
-        assert!(!allow_render_compute_overlap(&hw::t602x::HWCONFIG_T6022));
+    fn render_compute_overlap_is_limited_to_g13s() {
+        let cases = [
+            (&hw::t600x::HWCONFIG_T6000, true, 2500u32, 3000u32),
+            (&hw::t600x::HWCONFIG_T6001, false, 750, 800),
+            (&hw::t600x::HWCONFIG_T6002, false, 750, 800),
+            (&hw::t8103::HWCONFIG, false, 750, 800),
+            (&hw::t8112::HWCONFIG, false, 750, 800),
+            (&hw::t602x::HWCONFIG_T6020, false, 750, 800),
+            (&hw::t602x::HWCONFIG_T6021, false, 750, 800),
+            (&hw::t602x::HWCONFIG_T6022, false, 750, 800),
+        ];
+        for (cfg, want_overlap, want_soft, want_kill) in cases {
+            let overlap = allow_render_compute_overlap(cfg);
+            assert_eq!(overlap, want_overlap);
+            let limits = g14_v27_2_abi::compute_watchdog_limits(overlap);
+            assert_eq!(limits, (want_soft, want_kill));
+        }
     }
 
     #[test]

@@ -421,14 +421,23 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0xe28, 3),
 ];
 
-/// On multi-cluster G13 with render/compute overlap enabled, the 27.2 compute
-/// switch and kill watchdogs tick in milliseconds; raise them to match
-/// drm/aurora's G13 limits so 1.5 s dispatches complete beside drawing while
-/// staying below the 5 s host command timeout.
+/// On G13S with render/compute overlap enabled, the 27.2 compute switch and
+/// kill watchdogs tick in milliseconds; raise them to match drm/aurora's G13
+/// limits so 1.5 s dispatches complete beside drawing while staying below the
+/// 5 s host command timeout.
 pub(crate) const G13_OVERLAP_COMPUTE_WATCHDOG: [(usize, u32); 2] = [
     (0x9c8, 2500),
     (0x9cc, 3000),
 ];
+
+/// Returns the `(0x9c8, 0x9cc)` compute watchdog pair used for a chip.
+pub(crate) const fn compute_watchdog_limits(overlap: bool) -> (u32, u32) {
+    if overlap {
+        (G13_OVERLAP_COMPUTE_WATCHDOG[0].1, G13_OVERLAP_COMPUTE_WATCHDOG[1].1)
+    } else {
+        (750, 800)
+    }
+}
 
 /// Size of the 27.2 Globals object.
 pub(crate) const GLOBALS_BYTES: usize = 0xe48;
