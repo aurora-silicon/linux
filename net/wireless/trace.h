@@ -3898,6 +3898,7 @@ TRACE_EVENT(cfg80211_scan_done,
 		MAC_ENTRY(tsf_bssid)
 	),
 	TP_fast_assign(
+		__entry->n_channels = request ? request->req.n_channels : 0;
 		if (request) {
 			memcpy(__get_dynamic_array(ie), request->req.ie,
 			       request->req.ie_len);
