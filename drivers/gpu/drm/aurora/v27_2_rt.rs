@@ -918,7 +918,7 @@ pub(crate) const TIER3_DB_TA: u8 = 1 << 2;
 /// Initial and maximum TVB blocks held by one Tier 3 parameter buffer.
 /// 64 blocks (8 MiB) prevents TA/FS pipelining stalls across 4 concurrent 1080p
 /// geometry scenes before overflow stats trigger proactive growth; maximum matches
-/// `PB_MAX_BLOCKS` (6579 blocks / ~822 MiB, sized by `PB_BLOCK_LIST_BYTES`).
+/// `PB_MAX_BLOCKS` (6578 blocks / ~822 MiB, one less than `PB_BLOCK_LIST_BYTES` has room for).
 const INITIAL_TVB_BLOCKS: u32 = 64;
 const MAX_TVB_BLOCKS: u32 = PB_MAX_BLOCKS as u32;
 
