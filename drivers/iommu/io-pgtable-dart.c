@@ -229,35 +229,11 @@ static int dart_init_pte(struct dart_io_pgtable *data,
 
 	pte |= APPLE_DART_PTE_VALID;
 
-	if (dart_gl2_mediated(data)) {
-		bool allow_mmio = !!(iommu_prot & IOMMU_MMIO);
-		int done = 0;
-
-		while (done < num_entries) {
-			u32 chunk = min_t(u32, num_entries - done,
-					  APPLE_GL2_DART_MAX_RANGE);
-			int ret;
-
-			ret = apple_gl2_dma_dart_write_range(
-				__pa(leaf_table), map_idx_start + done, chunk,
-				pte | paddr_to_iopte(paddr + done * sz, data),
-				sz, false, allow_mmio, NULL);
-			if (ret) {
-				while (done > 0) {
-					u32 rb = min_t(u32, done,
-						       APPLE_GL2_DART_MAX_RANGE);
-					done -= rb;
-					apple_gl2_dma_dart_write_range(
-						__pa(leaf_table),
-						map_idx_start + done, rb,
-						0, 0, true, false, NULL);
-				}
-				return ret;
-			}
-			done += chunk;
-		}
-		return 0;
-	}
+	if (dart_gl2_mediated(data))
+		return apple_gl2_dma_dart_write_range(
+			__pa(leaf_table), map_idx_start, num_entries,
+			pte | paddr_to_iopte(paddr, data), sz, false,
+			!!(iommu_prot & IOMMU_MMIO), NULL);
 
 	for (i = 0; i < num_entries; i++)
 		dart_write_pte(&ptep[i],
@@ -453,6 +429,13 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 	ias_entries = ((1ULL << cfg->ias) - (iova & ~(pgsize - 1))) >> __ffs(pgsize);
 	max_entries = min_t(size_t, DART_PTES_PER_TABLE(data) - map_idx_start,
 			    ias_entries);
+	/*
+	 * Report each successful GL2 write to the IOMMU core. If a later
+	 * write fails, the core rolls back the entire mapped prefix through
+	 * the normal unmap, quarantine retry and IOTLB sync paths.
+	 */
+	if (dart_gl2_mediated(data))
+		max_entries = min_t(size_t, max_entries, APPLE_GL2_DART_MAX_RANGE);
 	num_entries = min_t(size_t, pgcount, max_entries);
 	ret = dart_init_pte(data, iova, paddr, prot, iommu_prot, num_entries,
 			    ptep, map_idx_start);
