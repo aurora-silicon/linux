@@ -369,7 +369,7 @@ impl FwTimes {
         }
     }
 
-    fn words(self) -> Option<[u64; 4]> {
+    pub(crate) fn words(self) -> Option<[u64; 4]> {
         let read_pair = |p: *const u8| -> [u64; 2] {
             let mut out = [0u64; 2];
             for (v, o) in out.iter_mut().zip([0usize, 8]) {
