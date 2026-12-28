@@ -968,6 +968,33 @@ def main() -> int:
         raise RuntimeError('sleep_restore() must hold data.power.lock()')
     if 'if idle.is_ok() {' not in sleep_stop_src or 'data.indicator_off();' not in sleep_stop_src:
         raise RuntimeError('sleep_stop() must release indicator via data.indicator_off() when idle.is_ok()')
+    prepare_src = extract_fn(src, 'unsafe extern "C" fn aop_audio_prepare(')
+    complete_src = extract_fn(src, 'unsafe extern "C" fn aop_audio_complete(')
+    suspend_src = extract_fn(src, 'unsafe extern "C" fn aop_audio_suspend(')
+    should_stop_src = extract_fn(src, 'fn should_audio_sleep_stop(')
+    if 'driver.sleep_stop()' not in prepare_src or 'driver.sleep_stop_mics()' not in prepare_src:
+        raise RuntimeError('aop_audio_prepare() must stop both PDM and T8140 microphones')
+    if 'driver.sleep_restore()' not in complete_src:
+        raise RuntimeError('aop_audio_complete() must call driver.sleep_restore()')
+    if 'driver.sleep_stop()' in suspend_src or 'sleep_stop_mics()' in suspend_src:
+        raise RuntimeError(
+            'aop_audio_suspend() must not stop microphones (races async display suspend)'
+        )
+    if 'via_fw || no_platform' not in should_stop_src:
+        raise RuntimeError(
+            'should_audio_sleep_stop() must cover both deep sleep (via_fw) and s2idle (no_platform)'
+        )
+    pm_ops_start = src.index('static AOP_AUDIO_PM_OPS:')
+    pm_ops_end = src.index('};', pm_ops_start) + 2
+    pm_ops_src = src[pm_ops_start:pm_ops_end]
+    if 'prepare: Some(aop_audio_prepare)' not in pm_ops_src:
+        raise RuntimeError('AOP_AUDIO_PM_OPS must wire prepare: Some(aop_audio_prepare)')
+    if 'complete: Some(aop_audio_complete)' not in pm_ops_src:
+        raise RuntimeError('AOP_AUDIO_PM_OPS must wire complete: Some(aop_audio_complete)')
+    if 'resume:' in pm_ops_src:
+        raise RuntimeError(
+            'AOP_AUDIO_PM_OPS must use complete rather than resume so cancelled sleeps restore'
+        )
     code = (
         HARNESS.replace('__AOP_PCM_OPEN__', fn_src)
         .replace('__REGATE_LOCKED__', regate_src)

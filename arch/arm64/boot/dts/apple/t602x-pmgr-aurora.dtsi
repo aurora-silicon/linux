@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Aurora companion PMGR overlay for Apple T602x SoCs
+ *
+ * Included from t6021-aurora.dtsi and t6022-aurora.dtsi after upstream
+ * t602x-pmgr.dtsi to apply downstream power-domain flags, parent links,
+ * and T6022 die-1 ATC2/ATC3 pruning.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+#ifdef APPLE_T602X_NON_ULTRA
+&DIE_NODE(ps_atc0_pcie) {
+	apple,always-on;
+};
+
+&DIE_NODE(ps_atc1_pcie) {
+	apple,always-on;
+};
+
+&DIE_NODE(ps_atc2_pcie) {
+	apple,always-on;
+};
+
+&DIE_NODE(ps_atc3_pcie) {
+	apple,always-on;
+};
+#endif
+
+#if DIE_NO == 0
+/* PMP is only present on die 0 of the M2 Ultra */
+&DIE_NODE(ps_pmp) {
+	apple,always-on;
+};
+#endif
+
+&DIE_NODE(ps_pms_sram) {
+	apple,always-on;
+};
+
+&DIE_NODE(ps_sio_cpu) {
+	power-domains = <&DIE_NODE(ps_sio) &DIE_NODE(ps_uart_p) &DIE_NODE(ps_spi_p) &DIE_NODE(ps_audio_p)>;
+};
+
+&DIE_NODE(ps_aes) {
+	/delete-property/ apple,always-on;
+};
+
+&DIE_NODE(ps_mca0) {
+	apple,externally-clocked;
+};
+
+&DIE_NODE(ps_mca1) {
+	apple,externally-clocked;
+};
+
+&DIE_NODE(ps_mca2) {
+	apple,externally-clocked;
+};
+
+&DIE_NODE(ps_mca3) {
+	apple,externally-clocked;
+};
+
+&DIE_NODE(ps_isp_cpu) {
+	apple,force-disable;
+};
+
+#if DIE_NO != 0 && !defined(APPLE_T6022_DIE1_ATC23)
+/delete-node/ &DIE_NODE(ps_atc2_usb_aon);
+/delete-node/ &DIE_NODE(ps_atc3_usb_aon);
+/delete-node/ &DIE_NODE(ps_atc2_usb);
+/delete-node/ &DIE_NODE(ps_atc3_usb);
+#endif

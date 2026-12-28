@@ -12,11 +12,12 @@ import tempfile
 # python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sleep_test_utils as x  # noqa: E402
+from apple_dart_source import dart_source  # noqa: E402
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
 source = (root / "drivers/iommu/apple-dart-sleep.c").read_text()
-driver = (root / "drivers/iommu/apple-dart.c").read_text()
+driver = dart_source(root=root)
 constants = (
     "DART_T8110_TLB_CMD",
     "DART_T8110_TLB_CMD_BUSY",
