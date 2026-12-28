@@ -2435,7 +2435,7 @@ static void cft_cpu1_join(struct kunit *test, struct cft_cpu1 *t)
 static u64 cft_cmd_for(const struct apple_soc_cpufreq_info *info,
 		       unsigned int pstate)
 {
-	u64 cmd = APPLE_DVFS_CMD_SET | (pstate << info->ps1_shift);
+	u64 cmd = APPLE_DVFS_CMD_SET | ((u64)pstate << info->ps1_shift);
 
 	if (info->has_ps2)
 		FIELD_MODIFY(APPLE_DVFS_CMD_PS2, &cmd, pstate);
