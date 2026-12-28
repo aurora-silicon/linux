@@ -2284,6 +2284,11 @@ struct apple_dcp {
 	struct mutex hdmi_converter_lock;
 	struct delayed_work hdmi_converter_off_wq;
 	bool hdmi_converter_on;
+	ktime_t hdmi_converter_up;	/* hdmi_converter_lock: its last power-up, or 0 */
+	/* hpd_mutex: the driver told the 13.5 firmware low, and owes it a high. */
+	bool hdmi_fw_hpd_low;
+	ktime_t hdmi_fw_hpd_low_at;
+	struct delayed_work hdmi_hpd_high_wq;
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
 
@@ -2953,6 +2958,13 @@ static inline bool dcp_ext_dptx_607(const struct apple_dcp *dcp)
 	/* Not the generic M1/M2 DCPs this tree also runs on the template. */
 	return (dcp->fw_compat == DCP_FIRMWARE_V_14_7_TEMPLATE &&
 		dcp->hw.fw_14_7_endpoints) || dcp->clamshell;
+}
+
+/* A fixed DP2HDMI output on the 13.5 firmware, whose connect leaves HPD to the converter. */
+static inline bool dcp_is_dp2hdmi_13_5(struct apple_dcp *dcp)
+{
+	return dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5;
 }
 
 /*

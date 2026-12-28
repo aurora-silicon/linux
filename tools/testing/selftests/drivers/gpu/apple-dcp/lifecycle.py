@@ -832,7 +832,7 @@ def bounce(root):
          ' bool ext_idle_paused, ext272, dptx_tunnel;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
-         ' bool hdmi_hpd;')
+         ' bool hdmi_hpd;\n bool hdmi_fw_hpd_low;')
     old_raw = unit[unit.index('static int dcp_dptx_connect_raw('):]
     old_raw = old_raw[:old_raw.index('return raw_error; }') + len('return raw_error; }')]
     sessions = bool(SESSION_RAW.search(dcp))
@@ -882,6 +882,10 @@ static unsigned long wait_for_completion_timeout(int *c, unsigned long t)
 static unsigned jiffies_to_msecs(unsigned long t) { return t; }
 static void usleep_range(int a, int b) { (void)a; (void)b; }
 static void av_service_connect(struct apple_dcp *d) { (void)d; }
+static void dcp_fabric_hdmi_raise_hpd_locked(struct apple_dcp *d)
+{ (void)d; assert(!"HDMI converter in an H17P scenario"); }
+static void dcp_fabric_hdmi_waited_locked(struct apple_dcp *d)
+{ (void)d; assert(!"HDMI converter in an H17P scenario"); }
 static void dcp_hdr_metadata_replay(struct apple_dcp *d) { (void)d; }
 static int validate_error, connect_error, request_error;
 static int dptxport_validate_connection(void *s, int core, int atc, int die)
@@ -1023,6 +1027,8 @@ int main(void)
     if 'dcp_dp2hdmi_link_optional(' in raw:
         # The fixed DP2HDMI test as the driver has it; this Type-C scenario never passes it.
         firmware += internal_inline(root, 'dcp_dp2hdmi_link_optional')
+    if 'dcp_is_dp2hdmi_13_5(' in raw:
+        firmware += internal_inline(root, 'dcp_is_dp2hdmi_13_5')
     if 'dcp_is_t8132_ext(' in raw:
         # An H17P display is not a T8132 dcpext: no compact teardown answers to wait for.
         swap(' struct { bool active; } split;',
@@ -1387,9 +1393,11 @@ def converter(root):
         assert reinit_call in resume and irq_on in resume[resume.index(reinit_call):], \
             'dcp_ext272_resume'
         assert idle in resume[resume.index(irq_on):], 'dcp_ext272_resume'
-    names = ('dcp_hdmi_converter_managed', 'dcp_hdmi_converter_set',
+    names = ('dcp_hdmi_converter_managed', 'dcp_hdmi_converter_power_locked',
+             'dcp_hdmi_converter_set', 'dcp_hdmi_converter_booting',
              'dcp_fabric_hdmi_converter_wake', 'dcp_fabric_hdmi_converter_idle',
-             'dcp_hdmi_converter_down', 'dcp_hdmi_converter_off_work')
+             'dcp_hdmi_converter_down', 'dcp_fabric_hdmi_forget_hpd_locked',
+             'dcp_hdmi_converter_off_work')
     funcs = ''
     for name in names:
         func = apple_function(root, name)
@@ -1400,6 +1408,9 @@ def converter(root):
     fabric = (root / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
     delay = [d for d in source_defines(fabric) if d.startswith('#define DCP_HDMI_CONVERTER_OFF_MS')]
     assert len(delay) == 1, 'DCP_HDMI_CONVERTER_OFF_MS'
+    hdmi = (root / 'drivers/gpu/drm/apple/dcp-fabric-hdmi.c').read_text()
+    boot = [d for d in source_defines(hdmi) if d.startswith('#define DCP_HDMI_CONVERTER_BOOT_MS')]
+    assert len(boot) == 1, 'DCP_HDMI_CONVERTER_BOOT_MS'
     return r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -1407,9 +1418,15 @@ def converter(root):
 #include <stdint.h>
 #include <stdio.h>
 typedef uint32_t u32;
+typedef int64_t ktime_t;
+static ktime_t ktime_get(void) { return 1; }
+typedef int64_t s64;
+#define ktime_ms_delta(later, earlier) ((later) - (earlier))
 #define READ_ONCE(x) (x)
 #define guard(x) fake_guard
 #define fake_guard(x) ((void)(x))
+#define scoped_guard(x, y) for (int once = ((void)(y), 1); once; once = 0)
+#define lockdep_assert_held(x) ((void)(x))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
 #define msecs_to_jiffies(x) (x)
@@ -1422,8 +1439,9 @@ struct workqueue_struct;
 struct apple_dcp {
  void *dev;
  struct gpio *dp2hdmi_pwren, *hdmi_hpd;
- int hdmi_hpd_irq, fw_compat, hdmi_converter_lock;
- bool external_native, t6041_ext_idle, rtkit_adopted, typec, hdmi_converter_on;
+ int hdmi_hpd_irq, fw_compat, hdmi_converter_lock, hpd_mutex;
+ bool external_native, t6041_ext_idle, rtkit_adopted, typec, hdmi_converter_on, hdmi_fw_hpd_low;
+ ktime_t hdmi_converter_up;
  struct delayed_work hdmi_converter_off_wq;
  void *active_typec_route;
  struct { bool connected; } dptxport[1];
@@ -1458,7 +1476,7 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port)
 }
 bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp);
-''' + delay[0] + '\n' + link + funcs + r'''
+''' + delay[0] + '\n' + boot[0] + '\n' + link + funcs + r'''
 static struct gpio pwren, hpd;
 static struct apple_dcp dcp;
 /* As probe leaves it: converter powered, no display. */
@@ -1498,10 +1516,13 @@ int main(void)
 {
  /* 13.5: down after the delay, up again and reported cold at the next connect. */
  init(DCP_FIRMWARE_V_13_5, false);
+ dcp.hdmi_fw_hpd_low = true;
  dcp_fabric_hdmi_converter_idle(&dcp);
  assert(dcp.hdmi_converter_off_wq.pending && dcp.hdmi_converter_off_wq.delay == DCP_HDMI_CONVERTER_OFF_MS);
  run_off();
  assert(pwren.level == 0 && !dcp.hdmi_converter_on);
+ /* The converter raises HPD itself after its next boot: the driver owes none. */
+ assert(!dcp.hdmi_fw_hpd_low && !dcp.hdmi_converter_up);
  hpd.level = 1;
  assert(dcp_fabric_hdmi_converter_wake(&dcp));
  assert(pwren.level == 1 && dcp.hdmi_converter_on && !dcp.hdmi_converter_off_wq.pending);
@@ -1606,7 +1627,7 @@ int main(void)
  hpd.level = 1;
  assert(dcp_fabric_hdmi_converter_wake(&dcp) && pwren.level == 1);
  pwren.level = 0;
- dcp_fabric_hdmi_converter_wake(&dcp);
+ assert(dcp_fabric_hdmi_converter_wake(&dcp));
  assert(pwren.level == 1);
  puts("case sleep-writes complete");
  return 0;

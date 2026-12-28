@@ -533,6 +533,7 @@ static void systemep_comp_unbind_drains_work_test(struct kunit *test)
 	mutex_init(&dcp->dcpavserv.lock);
 	spin_lock_init(&dcp->metadata.lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, systemep_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->hdmi_hpd_high_wq, systemep_test_noop_work);
 	INIT_DELAYED_WORK(&dcp->peer_recall_wq, systemep_test_noop_work);
 	INIT_DELAYED_WORK(&dcp->bl_fallback_wq, systemep_test_noop_work);
 	INIT_DELAYED_WORK(&dcp->backlight.fade_work, systemep_test_noop_work);

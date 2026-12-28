@@ -1602,6 +1602,7 @@ struct apple_dcp {
     struct delayed_work hotplug_retrain_retry_wq;
     struct delayed_work hybrid_wq;
     struct delayed_work hdmi_converter_off_wq;
+    struct delayed_work hdmi_hpd_high_wq;
     struct delayed_work peer_recall_wq;
     struct work_struct t8132_port_work;
     struct work_struct external_stop_work;
@@ -1656,6 +1657,7 @@ static void apple_connector_queue_release_crtc(void *conn) { (void)conn; }
 static void av_service_disconnect(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_t8132_hpd_low(struct apple_dcp *dcp, u32 port) { (void)dcp; (void)port; }
 static bool dcp_t8132_tunnel_gone(struct apple_dcp *dcp, u32 port) { (void)dcp; (void)port; return false; }
+static void dcp_fabric_hdmi_note_low_locked(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_t8132_dptx_teardown_log(struct apple_dcp *dcp, u32 port, const char *op, int ret)
 { (void)dcp; (void)port; (void)op; (void)ret; }
 static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)

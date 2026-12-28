@@ -84,7 +84,11 @@ post_hpd = caller.index('dptxport_set_hpd(', wait)
 assert request < hpd < wait < post_hpd
 assert 'goto out_release;' in caller[hpd:wait]
 assert 'dcp_assert_hpd_before_link_wait(dcp, port, late_hpd, dp2hdmi_13_5,' in caller
-assert '(dp2hdmi_13_5 && dcp->rtkit_adopted)' in caller[wait:post_hpd]
+# A low the driver sent on 13.5 is raised after the wait, on the port it still holds.
+raised = caller.index('dcp_fabric_hdmi_waited_locked(dcp);', post_hpd)
+assert 'else if (!port && dp2hdmi_13_5) {' in caller[post_hpd:raised]
+assert 'guard(mutex)(&dcp->hpd_mutex);' in caller[post_hpd:raised]
+assert 'dcp->hdmi_fw_hpd_low' in caller[post_hpd:raised]
 with tempfile.TemporaryDirectory(prefix='dcp-hpd-') as tmp:
  p=Path(tmp);(p/'test.c').write_text(prefix+body+cases)
  for mode,flags in [('normal',[]),('sanitizer',['-fsanitize=address,undefined','-fno-sanitize-recover=all'])]:

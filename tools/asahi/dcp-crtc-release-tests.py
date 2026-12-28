@@ -261,6 +261,7 @@ static int dcp_desktop_dptx_disconnect_oob(struct apple_dcp *d, u32 p) { (void)d
 static int dcp_external_disconnect(struct apple_dcp *d, bool p) { (void)d; (void)p; return 0; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on) { (void)s; (void)on; wait_point(); return 0; }
+static void dcp_fabric_hdmi_note_low_locked(struct apple_dcp *d) { (void)d; }
 static int dptxport_sink_irq(struct apple_epic_service *s) { (void)s; return -EOPNOTSUPP; }
 static int dcp_dptx_disconnect(struct apple_dcp *d, u32 p)
 {
