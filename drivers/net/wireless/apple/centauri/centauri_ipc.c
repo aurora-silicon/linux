@@ -801,6 +801,46 @@ int centauri_alpha_set_irq_wake(struct centauri *c, bool enable)
 	return 0;
 }
 
+static u32 control_sleep_status(struct centauri *c)
+{
+	return le32_to_cpu(READ_ONCE(*(__le32 *)(c->ipc->control.buffer->cpu + 0x70)));
+}
+
+bool centauri_control_running(struct centauri *c)
+{
+	return c->ipc && c->ipc->control.buffer && c->bar &&
+	       readl(c->bar + 0x8000) == 2 && readl(c->bar + 0x8050) == 2;
+}
+
+int centauri_control_sleep(struct centauri *c, bool asleep)
+{
+	u32 status;
+	int ret;
+
+	if (!centauri_control_running(c))
+		return -EIO;
+	dma_wmb();
+	writel(asleep ? 3 : 0, c->bar + 0x9078);
+	ret = read_poll_timeout(control_sleep_status, status,
+				(asleep ? status == 3 : status <= 1) ||
+				readl(c->bar + 0x8000) != 2,
+				100, 2000000, false, c);
+	dma_rmb();
+	if (readl(c->bar + 0x8000) != 2)
+		ret = -EIO;
+	if (ret)
+		dev_err(&c->pdev->dev,
+			"Control ACIPC host %s failed: ret=%d status=%u exec=%u ipc=%u\n",
+			asleep ? "sleep" : "wake", ret, status,
+			readl(c->bar + 0x8000), readl(c->bar + 0x8050));
+	else
+		dev_dbg(&c->pdev->dev,
+			"Control ACIPC host %s: status=%u exec=%u ipc=%u\n",
+			asleep ? "sleep" : "wake", status,
+			readl(c->bar + 0x8000), readl(c->bar + 0x8050));
+	return ret;
+}
+
 int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *resources)
 {
 	struct centauri_ipc *ipc = c->ipc;
@@ -838,3 +878,57 @@ int centauri_alpha_log_buffer(struct centauri *c, void **cpu, dma_addr_t *dma, s
 	*size = ipc->alpha_log->size;
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
+#include <kunit/test.h>
+
+static void centauri_control_running_test(struct kunit *test)
+{
+	struct centauri *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	struct centauri_ipc *ipc = kunit_kzalloc(test, sizeof(*ipc), GFP_KERNEL);
+	struct cen_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	void *bar = kunit_kzalloc(test, 0x8054, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_NOT_NULL(test, ipc);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, bar);
+
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	c->ipc = ipc;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	ipc->control.buffer = buf;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	c->bar = (void __iomem *)bar;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	writel(2, c->bar + 0x8000);
+	writel(2, c->bar + 0x8050);
+	KUNIT_EXPECT_TRUE(test, centauri_control_running(c));
+
+	/* Firmware halted with IPC kept (e.g. after 3 restarts or stuck DMA). */
+	writel(3, c->bar + 0x8000);
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+	KUNIT_EXPECT_EQ(test, centauri_control_sleep(c, true), -EIO);
+
+	/* IPC stage not ready while exec stage is 2. */
+	writel(2, c->bar + 0x8000);
+	writel(0, c->bar + 0x8050);
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+}
+
+static struct kunit_case centauri_ipc_cases[] = {
+	KUNIT_CASE(centauri_control_running_test),
+	{}
+};
+
+static struct kunit_suite centauri_ipc_suite = {
+	.name = "apple-centauri-ipc",
+	.test_cases = centauri_ipc_cases,
+};
+
+kunit_test_suite(centauri_ipc_suite);
+#endif

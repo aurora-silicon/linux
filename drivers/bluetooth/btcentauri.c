@@ -21,6 +21,7 @@
 #include <linux/rculist.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -132,7 +133,8 @@ struct cen_bt {
 	u8 hrb_last_link_type;
 	u32 scan_dup_rewritten, accept_list_hidden;
 	bool dup_filter_fallback;
-	bool transport_paused, transport_sleep_sent;
+	bool transport_paused, transport_sleep_sent, deep_d3;
+	u32 saved_memswap[3];
 	/* MSI backed by a DMA buffer, outside the PCI core's IRQ allocation. */
 	struct {
 		u32 lo, hi;
@@ -1753,23 +1755,79 @@ static int cen_suspend(struct device *dev)
 	}
 	dev_dbg(dev, "Beta suspend exec=%x ipc=%x fallback MSI saved=%d\n",
 		readl(bt->bar + 0x18), readl(bt->bar), bt->sleep_msi.saved);
+	bt->deep_d3 = false;
+	if (pm_suspend_via_firmware()) {
+		u32 id = 0;
+
+		if (!pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) &&
+		    (id & 0xffff) == pdev->vendor && id != ~0U) {
+			pci_read_config_dword(pdev, 0xf88, &bt->saved_memswap[0]);
+			pci_read_config_dword(pdev, 0xf8c, &bt->saved_memswap[1]);
+			pci_read_config_dword(pdev, 0xf90, &bt->saved_memswap[2]);
+			bt->deep_d3 = true;
+		}
+	}
 	device_set_awake_path(dev);
 	ret = pci_save_state(pdev);
 	if (!ret)
 		return 0;
+	bt->deep_d3 = false;
 undo:
 	cen_resume(dev);
 	return ret;
 }
 
-static int cen_resume_noirq(struct device *dev)
+static int cen_suspend_noirq(struct device *dev)
 {
-	struct cen_bt *bt = pci_get_drvdata(to_pci_dev(dev));
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct cen_bt *bt = pci_get_drvdata(pdev);
+	u16 pmctrl;
+
+	if (!bt->deep_d3 || !pm_suspend_via_firmware())
+		return 0;
+	pci_clear_master(pdev);
+	if (pdev->pm_cap &&
+	    !pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmctrl)) {
+		pmctrl &= ~(PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE);
+		pmctrl |= (__force u16)PCI_D3hot;
+		if (device_may_wakeup(dev) && READ_ONCE(bt->running))
+			pmctrl |= PCI_PM_CTRL_PME_ENABLE;
+		pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, pmctrl);
+		mdelay(pdev->d3hot_delay);
+	}
+	return 0;
+}
+
+static void cen_restore_pci(struct cen_bt *bt)
+{
 	struct pci_dev *pdev = bt->pdev;
 	int cap = bt->sleep_msi.cap;
 
-	dev_dbg(dev, "Beta noirq exec=%x ipc=%x fallback MSI saved=%d\n",
-		readl(bt->bar + 0x18), readl(bt->bar), bt->sleep_msi.saved);
+	if (bt->deep_d3) {
+		u16 pmctrl;
+		u32 cur[3];
+
+		if (pdev->pm_cap &&
+		    !pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmctrl) &&
+		    (pmctrl & PCI_PM_CTRL_STATE_MASK) != (__force u16)PCI_D0) {
+			pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL,
+					      pmctrl & ~PCI_PM_CTRL_STATE_MASK);
+			mdelay(pdev->d3hot_delay);
+		}
+		if (bt->ipc_requested)
+			pci_set_master(pdev);
+		pci_read_config_dword(pdev, 0xf88, &cur[0]);
+		pci_read_config_dword(pdev, 0xf8c, &cur[1]);
+		pci_read_config_dword(pdev, 0xf90, &cur[2]);
+		if (cur[0] != bt->saved_memswap[0] || cur[1] != bt->saved_memswap[1] ||
+		    cur[2] != bt->saved_memswap[2]) {
+			pci_info(pdev, "Beta restoring memswap after sleep\n");
+			pci_write_config_dword(pdev, 0xf88, bt->saved_memswap[0]);
+			pci_write_config_dword(pdev, 0xf8c, bt->saved_memswap[1]);
+			pci_write_config_dword(pdev, 0xf90, bt->saved_memswap[2]);
+		}
+		bt->deep_d3 = false;
+	}
 	/*
 	 * PERST clears MSI. The PCI core only restores vectors it allocated;
 	 * Centauri's DMA-backed MSI mailbox is programmed directly by the
@@ -1782,15 +1840,46 @@ static int cen_resume_noirq(struct device *dev)
 		pci_write_config_dword(pdev, cap + PCI_MSI_ADDRESS_HI, bt->sleep_msi.hi);
 		pci_write_config_word(pdev, cap + PCI_MSI_DATA_64, bt->sleep_msi.data);
 		pci_write_config_word(pdev, cap + PCI_MSI_FLAGS, bt->sleep_msi.flags);
+		bt->sleep_msi.saved = false;
 	}
+}
+
+static int cen_resume_noirq(struct device *dev)
+{
+	struct cen_bt *bt = pci_get_drvdata(to_pci_dev(dev));
+	struct pci_dev *pdev = bt->pdev;
+	u32 id = 0;
+
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id == ~0U)
+		return 0;
+
+	cen_restore_pci(bt);
+	dev_dbg(dev, "Beta noirq exec=%x ipc=%x\n",
+		readl(bt->bar + 0x18), readl(bt->bar));
 	return 0;
 }
 
 static int cen_resume(struct device *dev)
 {
 	struct cen_bt *bt = pci_get_drvdata(to_pci_dev(dev));
+	u32 id = 0;
 	int ret;
 
+	if (pci_read_config_dword(bt->pdev, PCI_VENDOR_ID, &id) || id == ~0U) {
+		bt->deep_d3 = false;
+		bt->sleep_msi.saved = false;
+		bt->transport_sleep_sent = false;
+		mutex_lock(&bt->lock);
+		WRITE_ONCE(bt->transport_paused, false);
+		if (bt->running) {
+			bt->running = false;
+			cen_queue_fault_locked(bt);
+		}
+		mutex_unlock(&bt->lock);
+		return 0;
+	}
+	if (bt->deep_d3 || bt->sleep_msi.saved)
+		cen_restore_pci(bt);
 	if (bt->transport_sleep_sent) {
 		bt->transport_sleep_sent = false;
 		ret = cen_transport_state(bt, false);
@@ -1821,7 +1910,7 @@ static int cen_resume(struct device *dev)
 
 static const struct dev_pm_ops cen_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(cen_suspend, cen_resume)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, cen_resume_noirq)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(cen_suspend_noirq, cen_resume_noirq)
 };
 
 static const struct pci_device_id cen_ids[] = {
