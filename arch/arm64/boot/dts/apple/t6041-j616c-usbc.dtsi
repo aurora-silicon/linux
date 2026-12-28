@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * USB-C DisplayPort on the J614c's and J616c's three USB-C ports (typec0-2):
- * dcpext1, the ATC0-2 display crossbars and atcphy0-2 in DP alt mode, driven
- * by hpm0-2, as dcpext1 on the M4 Pro (t6040-j616s-extdisp-usbc.dtsi).
+ * USB-C DisplayPort on three USB-C ports (typec0-2) of the J614c, J616c and
+ * J575c: dcpext1, the ATC0-2 display crossbars and atcphy0-2 in DP alt mode,
+ * driven by hpm0-2, as dcpext1 on the M4 Pro (t6040-j616s-extdisp-usbc.dtsi).
+ * The J614c and J616c have just these ports; the J575c adds its fourth
+ * (t6041-j575c-usbc.dtsi).
  *
  * dcpext1, its DARTs, mailbox, crossbars and Type-C routes are disabled, as
  * for HDMI: the display gate enables them once the boot loader has filled

@@ -848,12 +848,15 @@ static void sart_test_suspend_resume(struct kunit *test)
 
 	sart_test_snapshot(test, t);
 	sart_test_check(test, t);
-	sart_test_power_loss(t);
 
-	/* A wake that the firmware did not carry out leaves the SART alone */
+	/* A non-firmware wake leaves the SART alone and clears saved_valid */
 	KUNIT_EXPECT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
-	KUNIT_EXPECT_EQ(test, sart_test_nonzero(t), 0);
-	KUNIT_EXPECT_TRUE(test, sart->saved_valid);
+	sart_test_check(test, t);
+	KUNIT_EXPECT_FALSE(test, sart->saved_valid);
+	KUNIT_EXPECT_FALSE(test, sart->replay_valid);
+
+	sart_test_snapshot(test, t);
+	sart_test_power_loss(t);
 
 	pm_set_resume_via_firmware();
 	KUNIT_EXPECT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
@@ -1196,7 +1199,269 @@ static void sart_test_replay_preserves_post_wake_add(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, 0, apple_sart_replay(sart));
 	sart_test_check(test, t);
 }
+
+/*
+ * An aborted suspend after apple_sart_save_now() before suspend_late() must
+ * not leave saved_early armed for a later firmware sleep.
+ */
+static void sart_test_aborted_save_now_complete_refreshes(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+
+	sart_test_preload(t, 0, t->ver->allow, 0x800000, 0x400);
+	sart->protected_entries = BIT(0);
+	KUNIT_ASSERT_EQ(test, 0,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x4000),
+						      SART_TEST_PG(4)));
+	sart_test_model(t, 1, t->ver->allow, 0x4000, 4);
+
+	apple_sart_save_now(sart);
+	KUNIT_ASSERT_TRUE(test, sart->saved_early);
+	KUNIT_ASSERT_TRUE(test, sart->early_pending);
+
+	/* Suspend aborted before suspend_late(): complete clears saved_early only. */
+	apple_sart_complete(sart->dev);
+	KUNIT_EXPECT_FALSE(test, sart->saved_early);
+	KUNIT_EXPECT_TRUE(test, sart->early_pending);
+
+	/* A new region added while awake must be captured by the next sleep. */
+	KUNIT_ASSERT_EQ(test, 0,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x7000),
+						      SART_TEST_PG(8)));
+	sart_test_model(t, 2, t->ver->allow, 0x7000, 8);
+
+	sart_test_snapshot(test, t);
+	sart_test_power_loss(t);
+	pm_set_resume_via_firmware();
+	KUNIT_ASSERT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
+	sart_test_check(test, t);
+}
+
+/*
+ * apple_sart_discard_early() drops a stale early snapshot without modifying
+ * live hardware or invalidating an existing replay_valid snapshot.
+ */
+static void sart_test_discard_early(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+
+	sart_test_preload(t, 0, t->ver->allow, 0x800000, 0x400);
+	sart->protected_entries = BIT(0);
+	KUNIT_ASSERT_EQ(test, 0,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x4000),
+						      SART_TEST_PG(4)));
+	sart_test_model(t, 1, t->ver->allow, 0x4000, 4);
+
+	apple_sart_save_now(sart);
+	KUNIT_ASSERT_EQ(test, 0,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x7000),
+						      SART_TEST_PG(8)));
+	sart_test_model(t, 2, t->ver->allow, 0x7000, 8);
+
+	apple_sart_discard_early(sart);
+	KUNIT_EXPECT_FALSE(test, sart->saved_early);
+	KUNIT_EXPECT_FALSE(test, sart->early_pending);
+
+	/* Subsequent early restores must be no-ops and preserve live entry 2. */
+	apple_sart_restore_early(sart);
+	apple_sart_restore(sart);
+	sart_test_check(test, t);
+
+	/* A later firmware sleep captures fresh hardware including entry 2. */
+	sart_test_snapshot(test, t);
+	sart_test_power_loss(t);
+	pm_set_resume_via_firmware();
+	KUNIT_ASSERT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
+	sart_test_check(test, t);
+	KUNIT_ASSERT_TRUE(test, sart->replay_valid);
+
+	/* Discarding when no early snapshot is pending keeps replay_valid set. */
+	apple_sart_discard_early(sart);
+	KUNIT_EXPECT_TRUE(test, sart->replay_valid);
+}
+
+/*
+ * An aborted firmware sleep that returns through resume_noirq() without
+ * firmware resume, or aborts after suspend_late() and runs complete(), must
+ * clear saved_valid so stale snapshots cannot survive to a later sleep/wake.
+ */
+static void sart_test_aborted_deep_sleep_clears_saved_valid(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+
+	sart_test_preload(t, 0, t->ver->allow, 0x800000, 0x400);
+	sart->protected_entries = BIT(0);
+	KUNIT_ASSERT_EQ(test, 0,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x4000),
+						      SART_TEST_PG(4)));
+	sart_test_model(t, 1, t->ver->allow, 0x4000, 4);
+
+	/* Case 1: resume_noirq() with !pm_resume_via_firmware() clears saved_valid. */
+	sart_test_snapshot(test, t);
+	KUNIT_ASSERT_TRUE(test, sart->saved_valid);
+	KUNIT_EXPECT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
+	KUNIT_EXPECT_FALSE(test, sart->saved_valid);
+	KUNIT_EXPECT_FALSE(test, sart->replay_valid);
+	KUNIT_EXPECT_EQ(test, -EOPNOTSUPP, apple_sart_sleep_validate(sart));
+
+	/* A later resume_noirq() cannot restore the discarded stale snapshot. */
+	sart_test_power_loss(t);
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
+	KUNIT_EXPECT_EQ(test, sart_test_nonzero(t), 0);
+
+	/* Case 2: suspend aborted after suspend_late() clears saved_valid in complete(). */
+	sart_test_preload(t, 0, t->ver->allow, 0x800000, 0x400);
+	sart_test_preload(t, 1, t->ver->allow, 0x4000, 4);
+	sart_test_snapshot(test, t);
+	KUNIT_ASSERT_TRUE(test, sart->saved_valid);
+	apple_sart_complete(sart->dev);
+	KUNIT_EXPECT_FALSE(test, sart->saved_valid);
+	KUNIT_EXPECT_FALSE(test, sart->saved_early);
+	KUNIT_EXPECT_EQ(test, -EOPNOTSUPP, apple_sart_sleep_validate(sart));
+
+	sart_test_power_loss(t);
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
+	KUNIT_EXPECT_EQ(test, sart_test_nonzero(t), 0);
+}
 #endif /* CONFIG_SUSPEND */
+
+struct sart_link_test_ctx {
+	struct apple_sart sart;
+	struct platform_device *supplier;
+	struct platform_device *consumer;
+	struct apple_sart *got;
+	int consumer_probe_ret;
+};
+
+static struct sart_link_test_ctx *sart_link_ctx;
+
+static int sart_test_supplier_probe(struct platform_device *pdev)
+{
+	platform_set_drvdata(pdev, &sart_link_ctx->sart);
+	return 0;
+}
+
+static struct platform_driver sart_test_supplier_drv = {
+	.driver = {
+		.name = "apple-sart-kunit-supplier",
+	},
+	.probe = sart_test_supplier_probe,
+};
+
+static int sart_test_consumer_probe(struct platform_device *pdev)
+{
+	struct apple_sart *sart;
+
+	sart = apple_sart_get_from_pdev(&pdev->dev, sart_link_ctx->supplier);
+	sart_link_ctx->got = sart;
+	if (IS_ERR(sart))
+		return PTR_ERR(sart);
+	return sart_link_ctx->consumer_probe_ret;
+}
+
+static struct platform_driver sart_test_consumer_drv = {
+	.driver = {
+		.name = "apple-sart-kunit-consumer",
+	},
+	.probe = sart_test_consumer_probe,
+};
+
+static void sart_test_pdev_unregister(void *data)
+{
+	platform_device_unregister(data);
+}
+
+static void sart_test_pdrv_unregister(void *data)
+{
+	platform_driver_unregister(data);
+}
+
+static void sart_test_link_ctx_clear(void *data)
+{
+	sart_link_ctx = NULL;
+}
+
+static void sart_test_devlink_consumer_autoremove(struct kunit *test)
+{
+	struct sart_link_test_ctx *ctx;
+	struct apple_sart *sart;
+
+	/* Prevent userspace sysfs unbind of a live SART provider. */
+	KUNIT_EXPECT_TRUE(test, apple_sart_driver.driver.suppress_bind_attrs);
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	sart_link_ctx = ctx;
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, sart_test_link_ctx_clear, NULL));
+
+	ctx->supplier = platform_device_register_simple("apple-sart-kunit-supplier",
+							PLATFORM_DEVID_NONE, NULL, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->supplier));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, sart_test_pdev_unregister,
+						  ctx->supplier));
+
+	ctx->consumer = platform_device_register_simple("apple-sart-kunit-consumer",
+							PLATFORM_DEVID_NONE, NULL, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->consumer));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, sart_test_pdev_unregister,
+						  ctx->consumer));
+
+	/* Unbound supplier must defer even if drvdata were populated. */
+	platform_set_drvdata(ctx->supplier, &ctx->sart);
+	sart = apple_sart_get_from_pdev(&ctx->consumer->dev, ctx->supplier);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(sart), -EPROBE_DEFER);
+	platform_set_drvdata(ctx->supplier, NULL);
+
+	/* Self-link must be rejected without self-deadlock. */
+	sart = apple_sart_get_from_pdev(&ctx->supplier->dev, ctx->supplier);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(sart), -EINVAL);
+
+	/* Bind supplier via real platform_driver. */
+	KUNIT_ASSERT_EQ(test, 0, platform_driver_register(&sart_test_supplier_drv));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, sart_test_pdrv_unregister,
+						  &sart_test_supplier_drv));
+	KUNIT_ASSERT_TRUE(test, device_is_bound(&ctx->supplier->dev));
+
+	/* Consumer probe deferral/failure must auto-remove the device link. */
+	ctx->consumer_probe_ret = -EPROBE_DEFER;
+	KUNIT_ASSERT_EQ(test, 0, platform_driver_register(&sart_test_consumer_drv));
+	KUNIT_EXPECT_PTR_EQ(test, ctx->got, &ctx->sart);
+	KUNIT_EXPECT_FALSE(test, device_is_bound(&ctx->consumer->dev));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
+	platform_driver_unregister(&sart_test_consumer_drv);
+
+	/* Consumer bind keeps link; consumer unbind auto-removes the link. */
+	ctx->got = NULL;
+	ctx->consumer_probe_ret = 0;
+	KUNIT_ASSERT_EQ(test, 0, platform_driver_register(&sart_test_consumer_drv));
+	KUNIT_EXPECT_PTR_EQ(test, ctx->got, &ctx->sart);
+	KUNIT_EXPECT_TRUE(test, device_is_bound(&ctx->consumer->dev));
+	KUNIT_EXPECT_FALSE(test, list_empty(&ctx->supplier->dev.links.consumers));
+
+	platform_driver_unregister(&sart_test_consumer_drv);
+	KUNIT_EXPECT_FALSE(test, device_is_bound(&ctx->consumer->dev));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
+
+	/* Supplier marked unbinding must defer and create no device link. */
+	device_lock(&ctx->supplier->dev);
+	ctx->supplier->dev.links.status = DL_DEV_UNBINDING;
+	device_unlock(&ctx->supplier->dev);
+	sart = apple_sart_get_from_pdev(&ctx->consumer->dev, ctx->supplier);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(sart), -EPROBE_DEFER);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
+	device_lock(&ctx->supplier->dev);
+	ctx->supplier->dev.links.status = DL_DEV_DRIVER_BOUND;
+	device_unlock(&ctx->supplier->dev);
+}
 
 static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE(sart_test_add_encoding),
@@ -1217,6 +1482,7 @@ static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE_PARAM(sart_test_shutdown, sart_test_ver_gen_params),
 	KUNIT_CASE(sart_test_of_match),
 	KUNIT_CASE(sart_test_get_no_phandle),
+	KUNIT_CASE(sart_test_devlink_consumer_autoremove),
 #ifdef CONFIG_SUSPEND
 	KUNIT_CASE_PARAM(sart_test_suspend_not_firmware, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_suspend_resume, sart_test_ver_gen_params),
@@ -1225,6 +1491,9 @@ static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE_PARAM(sart_test_replay, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_replay_after_remove, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_replay_preserves_post_wake_add, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_aborted_save_now_complete_refreshes, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_discard_early, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_aborted_deep_sleep_clears_saved_valid, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_sleep_validate_unsupported, sart_test_ver_gen_params),
 	KUNIT_CASE(sart_test_sleep_validate_changed),
 	KUNIT_CASE(sart_test_sleep_validate_flags_only),

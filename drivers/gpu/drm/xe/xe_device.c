@@ -666,7 +666,7 @@ mask_err:
 	return err;
 }
 
-static int wait_for_lmem_ready(struct xe_device *xe)
+int xe_device_wait_for_lmem_ready(struct xe_device *xe)
 {
 	const unsigned int lmem_timeout = 20 * USEC_PER_SEC;
 	u32 gu_cntl = 0;
@@ -781,7 +781,7 @@ int xe_device_probe_early(struct xe_device *xe)
 	 * is flagged after full initialization is complete; wait unconditionally
 	 * so non-debug builds also synchronize after Driver-FLR.
 	 */
-	err = wait_for_lmem_ready(xe);
+	err = xe_device_wait_for_lmem_ready(xe);
 	if (err)
 		return err;
 

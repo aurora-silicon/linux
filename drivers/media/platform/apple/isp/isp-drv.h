@@ -306,8 +306,11 @@ struct apple_isp_hw {
 	 */
 	unsigned int fw_idle_ms;
 
-	/* Expose Desk View (1920x1440 NV12, config 6 + tile GDC) as a second video device. */
+	/* Expose Desk View (1920x1440 NV12, config 6) as a second video device. */
 	bool desk_view;
+
+	/* Firmware has BesProc tile GDC hardware for Desk View dewarping. */
+	bool tile_gdc;
 
 	/* Offer 1080p60 / 720p60 / 480p60 from IMX958 sensor config 7 when fps60=Y. */
 	bool fps60;
@@ -452,6 +455,7 @@ struct apple_isp {
 	struct v4l2_ctrl *exposure_priority;
 	struct v4l2_ctrl *power_line_frequency;
 	struct v4l2_ctrl *face_detect;
+	struct v4l2_ctrl *sharpness;
 	/* read-only exposure report of the last frame, NULL without one */
 	struct v4l2_ctrl *gain;
 	struct v4l2_ctrl *exposure;
@@ -593,7 +597,8 @@ struct apple_isp {
 	bool ane_set;
 	/*
 	 * ane_untested: the endpoint was set and no stream has started since.
-	 * ane_failed: a stream failed that way, so no endpoint until reload.
+	 * ane_failed: a stream failed that way, or the firmware never answered
+	 * the endpoint command, so no endpoint until reload.
 	 */
 	bool ane_untested;
 	bool ane_failed;

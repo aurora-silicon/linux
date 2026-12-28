@@ -44,6 +44,26 @@ static bool apple_isp_stream_broken(struct apple_isp *isp)
 	       q->error;
 }
 
+/*
+ * A clean firmware halt for system sleep records -ESHUTDOWN so any receive
+ * thread exits while leaving fw_state at ISP_FW_OFF; apple_isp_firmware_boot()
+ * clears ipc_error on restart. Real IPC errors or a dead firmware still prevent
+ * restarting the stream.
+ */
+static bool apple_isp_resume_broken(struct apple_isp *isp)
+{
+	struct vb2_queue *q = isp->active_vbq ?: &isp->vbq;
+	int ipc_error = READ_ONCE(isp->ipc_error);
+
+	if (ipc_error == -ESHUTDOWN && isp->fw_state == ISP_FW_OFF)
+		ipc_error = 0;
+
+	return READ_ONCE(isp->privacy_revoked) ||
+	       ipc_error ||
+	       isp->ipc_failed ||
+	       q->error;
+}
+
 /* Capture rates offered to userspace, in frames per second */
 static const unsigned int isp_frame_rates[] = { 30, 25, 24, 20, 15 };
 
@@ -582,12 +602,18 @@ static void isp_vb2_release_buffers(struct apple_isp *isp,
 	unsigned long flags;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
+	if (isp->bufs_returned.next) {
+		list_for_each_entry(buf, &isp->bufs_returned, link)
+			vb2_buffer_done(&buf->vb.vb2_buf, state);
+		INIT_LIST_HEAD(&isp->bufs_returned);
+	}
 	list_for_each_entry(buf, &isp->bufs_submitted, link)
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	INIT_LIST_HEAD(&isp->bufs_submitted);
 	list_for_each_entry(buf, &isp->bufs_pending, link)
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	INIT_LIST_HEAD(&isp->bufs_pending);
+	isp->meta_returned = 0;
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 }
 
@@ -624,18 +650,13 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 	struct isp_buffer *buf =
 		container_of(vb, struct isp_buffer, vb.vb2_buf);
 	unsigned long flags;
-	bool empty;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
-	empty = list_empty(&isp->bufs_pending) &&
-		list_empty(&isp->bufs_submitted);
 	list_add_tail(&buf->link, &isp->bufs_pending);
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
-	/* Userspace can hold every vb2 buffer while the ISP uses the reserve. */
 	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
-	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue) &&
-	    (isp->discard[0] || isp_supports_p010(isp) || !empty)) {
+	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue)) {
 		if (isp->discard[0] && apple_isp_stream_broken(isp))
 			return;
 		if (isp_submit_buffers(isp, false)) {
@@ -669,6 +690,15 @@ static void isp_free_discard(struct apple_isp *isp)
 		return;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
+	if (isp->recycle.next) {
+		struct isp_surf *surf;
+
+		while ((surf = list_first_entry_or_null(&isp->recycle,
+							struct isp_surf, head))) {
+			list_del(&surf->head);
+			surf->submitted = false;
+		}
+	}
 	memcpy(surfs, isp->discard, sizeof(surfs));
 	memset(isp->discard, 0, sizeof(isp->discard));
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
@@ -781,6 +811,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 		isp->meta_surfs[i]->submitted = false;
 	for (int i = 0; i < isp_num_capmeta(isp); i++)
 		isp->capmeta_surfs[i]->submitted = false;
+	isp->meta_returned = 0;
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
 	err = isp_submit_buffers(isp, true);
@@ -866,6 +897,7 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	v4l2_ctrl_grab(isp->exposure_priority, true);
 	v4l2_ctrl_grab(isp->power_line_frequency, true);
 	v4l2_ctrl_grab(isp->face_detect, true);
+	v4l2_ctrl_grab(isp->sharpness, true);
 
 	err = apple_isp_start_streaming(isp);
 	if (err) {
@@ -875,6 +907,7 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		v4l2_ctrl_grab(isp->exposure_priority, false);
 		v4l2_ctrl_grab(isp->power_line_frequency, false);
 		v4l2_ctrl_grab(isp->face_detect, false);
+		v4l2_ctrl_grab(isp->sharpness, false);
 		isp_vb2_release_buffers(isp, VB2_BUF_STATE_QUEUED);
 	}
 
@@ -899,6 +932,7 @@ static void isp_vb2_stop_streaming(struct vb2_queue *q)
 	v4l2_ctrl_grab(isp->exposure_priority, false);
 	v4l2_ctrl_grab(isp->power_line_frequency, false);
 	v4l2_ctrl_grab(isp->face_detect, false);
+	v4l2_ctrl_grab(isp->sharpness, false);
 }
 
 int apple_isp_video_suspend(struct apple_isp *isp)
@@ -926,6 +960,9 @@ int apple_isp_video_suspend(struct apple_isp *isp)
 			/* Unreturned buffers can be resubmitted only after camera stop. */
 			spin_lock_irqsave(&isp->buf_lock, flags);
 			list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
+			if (isp->bufs_returned.next)
+				list_splice_init(&isp->bufs_returned, &isp->bufs_pending);
+			isp->meta_returned = 0;
 			spin_unlock_irqrestore(&isp->buf_lock, flags);
 		}
 	}
@@ -942,7 +979,7 @@ int apple_isp_video_resume(struct apple_isp *isp)
 	mutex_lock(&isp->video_lock);
 
 	if (test_and_clear_bit(ISP_STATE_SLEEPING, &isp->state)) {
-		if (apple_isp_stream_broken(isp)) {
+		if (apple_isp_resume_broken(isp)) {
 			isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
 			vb2_queue_error(isp->active_vbq ?: &isp->vbq);
 		} else {
@@ -1738,7 +1775,7 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	 * to 15 fps in low light rather than raise the gain, which lowers
 	 * the noise; clearing exposure priority holds the frame rate.
 	 */
-	v4l2_ctrl_handler_init(&isp->ctrl_handler, 5);
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 6);
 	isp->exposure_priority =
 		v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
 				  V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1,
@@ -1755,6 +1792,15 @@ int apple_isp_setup_video(struct apple_isp *isp)
 					       V4L2_CID_POWER_LINE_FREQUENCY_60HZ,
 					       BIT(V4L2_CID_POWER_LINE_FREQUENCY_DISABLED),
 					       V4L2_CID_POWER_LINE_FREQUENCY_50HZ);
+	/*
+	 * The H17 firmware's sharpening, applied when a stream starts. 0x80 is
+	 * neutral and the default; above it detail lost to the noise reduction
+	 * comes back, at the cost of some residual noise in low light.
+	 */
+	if (isp->hw->fw_abi == ISP_FW_ABI_H17)
+		isp->sharpness = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+						   V4L2_CID_SHARPNESS, 0, 255,
+						   1, 0x80);
 	if (isp->hw->meta_exposure)
 		isp_init_exposure_ctrls(isp);
 	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && isp->hw->peer_doorbell &&
@@ -1897,6 +1943,7 @@ void apple_isp_free_video(struct apple_isp *isp)
 	isp_free_meta_surfaces(isp);
 }
 
-#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST) && \
+	!defined(MODULE)
 #include "isp-v4l2-test.c"
 #endif

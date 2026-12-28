@@ -77,26 +77,10 @@
 		};
 
 		/*
-		 * iBoot loads the ISP firmware below the kernel's memory. Its
-		 * segments are the ADT's isp0 segment-ranges (macOS 26.6.2,
-		 * iBoot mBoot-18000.161.10), mapped where the firmware runs them:
-		 * 0x100_0000_0000 onwards, its 32 MiB main memory. The driver
-		 * checks that the coprocessor's reset vector is this text before
-		 * it starts the firmware.
+		 * The ISP firmware's segments (isp_fw_text and isp_fw_data) are
+		 * the board's. This is the firmware's main memory, the driver
+		 * allocates above it.
 		 */
-		isp_fw_text: isp-firmware-text@10000c44000 {
-			reg = <0x100 0x00c44000 0x0 0xca8000>;
-			iommu-addresses = <&isp 0x100 0x0 0x0 0xca8000>;
-			no-map;
-		};
-
-		isp_fw_data: isp-firmware-data@10001e7c000 {
-			reg = <0x100 0x01e7c000 0x0 0x1344000>;
-			iommu-addresses = <&isp 0x100 0xca8000 0x0 0x1344000>;
-			no-map;
-		};
-
-		/* the firmware's main memory, the driver allocates above it */
 		isp_heap: isp-heap {
 			iommu-addresses = <&isp 0x100 0x0 0x0 0x2000000>;
 		};
@@ -165,6 +149,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 35 % duty */
+			max-duty-cycle-bp = <3500>;
 		};
 	};
 };
@@ -260,6 +246,8 @@
 	status = "okay";
 };
 
+#include "t603x-t604x-laptop-wake-reasons.dtsi"
+
 &smc {
 	status = "okay";
 };
@@ -280,16 +268,8 @@
 	};
 };
 
-/*
- * The AP takes none of the always-on bank's interrupts: the AOP firmware
- * owns some of its pins and interrupt registers, and a chained handler here
- * would see their pending bits without a handler of ours.
- */
 &pinctrl_nub {
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 &fpwm0 {
@@ -383,11 +363,17 @@
 	status = "okay";
 };
 
+&smc_gpio_low {
+	apple,output-templates = <0xe 0x00800000>, <0x1c 0x00010000>;
+	apple,write-only-outputs = <0x1c>;
+};
+
 &mtp_hid {
 	/* SMC key gp1c powers the trackpad analog front end. */
-	apple,afe-smc = <&smc>;
+	apple,afe-reset-gpios = <&smc_gpio_low 0x1c GPIO_ACTIVE_HIGH>;
 
 	mtp_mt: multi-touch {
+		apple,power-method = <2>;
 	};
 
 	keyboard: keyboard {
@@ -410,12 +396,13 @@
 
 &smc_hwmon {
 	/*
-	 * Every key here and in the zone sensors is a readable float in the
-	 * J616s SMC key table (macOS 26.6.2); the J614s table has not been
-	 * read. Keys that only read a placeholder (Tz1*, Ta0*) or a fixed
-	 * limit (TVMx, TVmS, TVms, PHPB, PHPM) are left out. Tg*, Tp* and Te*
-	 * labels follow GPU and CPU load tests; the others follow the SMC key
-	 * groups. SBA1-3 are the cells of the 3S battery.
+	 * Every key here and in the zone sensors is a readable float verified
+	 * on both J616s and J614s; the five temperature keys present only on
+	 * J616s (TDCR, TDEC, TF2S, TPH3, TVm0) live in t6040-j616s.dts. Keys
+	 * that only read a placeholder (Tz1*, Ta0*) or a fixed limit (TVMx,
+	 * TVmS, TVms, PHPB, PHPM) are left out. Tg*, Tp* and Te* labels follow
+	 * GPU and CPU load tests; the others follow the SMC key groups. SBA1-3
+	 * are the cells of the 3S battery.
 	 */
 	temperature-TAOL {
 		apple,key-id = "TAOL";
@@ -517,16 +504,6 @@
 		label = "SMC TDBP";
 	};
 
-	temperature-TDCR {
-		apple,key-id = "TDCR";
-		label = "SMC TDCR";
-	};
-
-	temperature-TDEC {
-		apple,key-id = "TDEC";
-		label = "SMC TDEC";
-	};
-
 	temperature-TDEL {
 		apple,key-id = "TDEL";
 		label = "SMC TDEL";
@@ -555,11 +532,6 @@
 	temperature-TDeR {
 		apple,key-id = "TDeR";
 		label = "SMC TDeR";
-	};
-
-	temperature-TF2S {
-		apple,key-id = "TF2S";
-		label = "SMC TF2S";
 	};
 
 	temperature-TH0a {
@@ -660,11 +632,6 @@
 	temperature-TPDf {
 		apple,key-id = "TPDf";
 		label = "SMC TPDf";
-	};
-
-	temperature-TPH3 {
-		apple,key-id = "TPH3";
-		label = "SMC TPH3";
 	};
 
 	temperature-TPMP {
@@ -925,11 +892,6 @@
 	temperature-TVh1 {
 		apple,key-id = "TVh1";
 		label = "SMC TVh1";
-	};
-
-	temperature-TVm0 {
-		apple,key-id = "TVm0";
-		label = "SMC TVm0";
 	};
 
 	temperature-TVxx {
@@ -3196,13 +3158,24 @@
 	status = "okay";
 };
 
-#include "t6040-j616s-usb3.dtsi"
+/*
+ * No USB3 tables here: the PLL trims in them differ from Mac to Mac. The
+ * J616s has its own file. On a J614s the loader copies them from the ADT to
+ * the USB-C PHYs, their USB controllers and the HDMI PHY, and disables a port
+ * it can't tune.
+ */
 
 /* External display chain, all disabled: the gate in drivers/soc/apple/display-gate.c enables it. */
 #include "t604x-extdisp.dtsi"
+#include "t604x-atc3-dp.dtsi"
 #include "t6040-j616s-extdisp.dtsi"
 #include "t6040-j616s-extdisp-mem-loader.dtsi"
-#include "t6040-j616s-extdisp-hdmi.dtsi"
+/*
+ * dispext0's DART is not in the display node's iommus: the gate appends it
+ * when it enables the chain, so the internal display's DART domain stays as
+ * it is without the external displays.
+ */
+#include "t6040-dispext0.dtsi"
 #include "t6040-j616s-extdisp-usbc.dtsi"
 #include "t6040-j616s-dpaudio.dtsi"
 /* Additional Abbey PMICs on the two independent NUB SPMI buses. */
@@ -3345,6 +3318,11 @@
 	power-domains = <&ps_apcie_sys_gp>, <&ps_apcie_phy_sw>;
 };
 
+&smc_gpio {
+	/* SMC key gP13 (wifi0 pwren-gpios): output template 0x00800000 | level. */
+	apple,output-templates = <0x13 0x00800000>;
+};
+
 &t6040_sleep {
 	apple,gp-pcie = <&pcie0>;
 	status = "okay";
@@ -3359,6 +3337,11 @@
 	/* WLAN host wake (PCIe WAKE#), active high */
 	wake-gpios = <&pinctrl 39 GPIO_ACTIVE_HIGH>;
 	wakeup-source;
+	/*
+	 * The SMC relays the radio's wake across a firmware sleep on this
+	 * board (wifibt -> SMC.OutboxNotEmpty).
+	 */
+	apple,wowl-deep-hot-resume;
 };
 
 &bluetooth0 {

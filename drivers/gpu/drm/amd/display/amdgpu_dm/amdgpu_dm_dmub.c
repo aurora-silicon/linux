@@ -680,9 +680,11 @@ int dm_dmub_sw_init(struct amdgpu_device *adev)
 	/*
 	 * Behind a non-posted BAR the buffer lives in GTT. The backdoor loader of a directly
 	 * loaded firmware converts addresses as VRAM addresses and fills the buffer with plain
-	 * CPU copies, so only PSP firmware loading is supported there.
+	 * CPU copies, so only PSP firmware loading is supported there. The KUnit tests have no
+	 * PCI device.
 	 */
-	if (pci_resource_flags(adev->pdev, 0) & IORESOURCE_MEM_NONPOSTED) {
+	if (adev->pdev &&
+	    pci_resource_flags(adev->pdev, 0) & IORESOURCE_MEM_NONPOSTED) {
 		if (adev->firmware.load_type != AMDGPU_FW_LOAD_PSP) {
 			drm_err(adev_to_drm(adev),
 				"Direct DMUB firmware loading is not supported behind a non-posted BAR\n");

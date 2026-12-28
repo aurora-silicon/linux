@@ -43,6 +43,7 @@ if '--drop-h17p-park' in sys.argv:
     suspend = suspend.replace(park, '(void)dcp;')
 
 pre = r'''
+#define IS_ENABLED(x) 1
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>

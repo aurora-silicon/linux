@@ -136,6 +136,9 @@ static int send_tlb_inval_ggtt_full(struct xe_tlb_inval *tlb_inval, u32 seqno)
 	};
 	int ret;
 
+	if (!guc->submission_state.enabled)
+		return -ECANCELED;
+
 	ret = send_tlb_inval(guc, action, ARRAY_SIZE(action));
 
 	/*

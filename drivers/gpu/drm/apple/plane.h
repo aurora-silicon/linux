@@ -12,6 +12,7 @@
 
 #include <linux/types.h>
 
+#include "dcp-scale.h"
 #include "iomfb_plane.h"
 
 struct apple_plane {
@@ -35,6 +36,16 @@ struct drm_file;
 struct drm_format_info;
 struct drm_mode_fb_cmd2;
 
+struct apple_plane_layout {
+	struct dcp_image_layout image;
+	u32 width;
+	u32 height;
+	u32 offset;
+	u32 stride;
+	u32 size;
+	u32 tile_size;
+};
+
 struct apple_plane_state {
 	struct drm_plane_state base;
 	struct dcp_surface surf;
@@ -44,10 +55,23 @@ struct apple_plane_state {
 	bool has_scaled_dst;
 	u64 iova;
 	struct dcp_fb_reference *retirement;
+
+	/*
+	 * The layout atomic_check() validated for layout_fb, kept for
+	 * atomic_update() of the same state. Not carried to a duplicate.
+	 */
+	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
+	const struct drm_framebuffer *layout_fb;
+	u32 buf_size;
+	bool layout_element_geometry;
+	bool layout_valid;
 	/* Cursor only: the padded copy, and the fb and source rect it was made from. */
 	struct drm_framebuffer *shadow;
 	struct drm_framebuffer *shadow_src;
 	struct drm_rect shadow_rect;
+	/* Cursor only: viewport cached at atomic_check() for scaled/underscanned commits. */
+	struct dcp_scale_viewport cursor_vp;
+	bool cursor_scaled;
 	/* Cursor only: the shadow was ready when this state was committed. */
 	bool shadow_live;
 	/* Cursor only: DCP scans out the fb itself, no shadow needed. */
@@ -75,6 +99,7 @@ int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
 			   enum drm_color_encoding encoding, enum drm_color_range range,
 			   u32 surface_id, bool element_geometry,
 			   struct dcp_surface *surf, u64 *iova);
+bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *crtc_state);
 struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state);
 struct drm_framebuffer *apple_plane_reserve_fb(struct drm_plane_state *state);
 void apple_cursor_queue_job(struct drm_plane *plane,

@@ -55,12 +55,10 @@ static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), bl_limit) == 0x2f4);
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), edr_scale) == 0x2fc);
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), edr_headroom) == 0x363);
 
-static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits)
+static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits_q16)
 {
-	u64 bits = nits ? dcp_binary64_ratio(nits, 1) : 0;
-
 	swap->bl_flags[0] = 1;
-	put_unaligned_le64(bits, &swap->bl_nits);
+	put_unaligned_le64(dcp_nits_binary64(nits_q16), &swap->bl_nits);
 }
 
 /*
@@ -84,7 +82,7 @@ static void dcp_edr_prepare_v13_5(struct apple_dcp *dcp,
 		return;
 	dcp->edr_restart = false;
 	if (dcp->output_edr)
-		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
+		target = dcp_edr_target(peak * DCP_BL_NIT, sdr, dcp->panel.edr_ceiling);
 	if (restart && dcp->output_edr) {
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
@@ -110,7 +108,8 @@ static void dcp_edr_prepare_v13_5(struct apple_dcp *dcp,
 	}
 	if (next != target && next != cur) {
 		swap->bl_flags[1] = 1;
-		put_unaligned_le64(dcp_binary64_ratio(bri * 13, 10), &swap->bl_limit);
+		put_unaligned_le64(dcp_binary64_ratio((u64)bri * 13, 10 * DCP_BL_NIT),
+				   &swap->bl_limit);
 	}
 	dcp->edr_hm = (!dcp->output_edr && next == DCP_EDR_UNITY) ? 0 : next;
 }
@@ -201,23 +200,11 @@ static dcp_bool_arg_t dcp_bool_arg(bool value)
 	};
 }
 
-/*
- * Brightness and display-off swaps carry the level in nits, as a binary64.
- * Every u32 is exactly representable, so no kernel floating point is needed.
- */
-static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits)
+/* Brightness and display-off swaps carry the level in nits, as a binary64. */
+static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits_q16)
 {
-	u64 bits = 0;
-
-	if (nits) {
-		unsigned int exponent = fls(nits) - 1;
-
-		bits = (u64)(exponent + 1023) << 52;
-		bits |= ((u64)nits << (52 - exponent)) & GENMASK_ULL(51, 0);
-	}
-
 	swap->bl_update = 1;
-	put_unaligned_le64(bits, &swap->bl_nits);
+	put_unaligned_le64(dcp_nits_binary64(nits_q16), &swap->bl_nits);
 }
 
 /*
@@ -243,17 +230,17 @@ static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits
 	} while (0)
 
 /*
- * @nits is the level a swap carries itself (@carries: a brightness change
+ * @nits_q16 is the level a swap carries itself (@carries: a brightness change
  * or power on), else the current one stands.  A swap that turns the panel
  * off keeps its zero.  After a power off the ramp starts again from 1.0:
  * asking for the peak at once does not take after a power on, on macOS
  * either.
  */
 static void dcp_edr_prepare(struct apple_dcp *dcp, struct DCP_FW_NAME(dcp_swap) *swap,
-			    bool carries, u32 nits)
+			    bool carries, u32 nits_q16)
 {
 	u32 peak = READ_ONCE(dcp->panel.peak_nits);
-	u32 sdr = carries ? nits : dcp_backlight_desktop_nits(dcp);
+	u32 sdr = carries ? nits_q16 : dcp_backlight_desktop_level(dcp);
 	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, next, bri;
 	u32 prev_sdr = dcp->edr_sdr;
 	bool restart = dcp->edr_restart;
@@ -278,7 +265,7 @@ static void dcp_edr_prepare(struct apple_dcp *dcp, struct DCP_FW_NAME(dcp_swap) 
 		return;
 	}
 	if (dcp->output_edr)
-		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
+		target = dcp_edr_target(peak * DCP_BL_NIT, sdr, dcp->panel.edr_ceiling);
 	if (restart && dcp->output_edr) {
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
@@ -307,7 +294,8 @@ static void dcp_edr_prepare(struct apple_dcp *dcp, struct DCP_FW_NAME(dcp_swap) 
 	}
 	if (next != target && next != cur) {
 		swap->bl_flags[1] = 1;
-		put_unaligned_le64(dcp_binary64_ratio(bri * 13, 10), &swap->bl_limit);
+		put_unaligned_le64(dcp_binary64_ratio((u64)bri * 13, 10 * DCP_BL_NIT),
+				   &swap->bl_limit);
 	}
 	/* Back at 1.0 without EDR: leave the firmware's values alone again. */
 	dcp->edr_hm = (!dcp->output_edr && next == 1000) ? 0 : next;
@@ -525,7 +513,8 @@ static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
  * above 400 nits.  H follows macOS's ramp in time, up and down
  * (dcp_edr_next_timed()); short of its target, a still frame gets
  * brightness-only presents to carry it on (iomfb_edr_tick()).  @carries:
- * the swap already carries a brightness change; @sdr: its SDR white.
+ * the swap already carries a brightness change; @sdr: its SDR white, in 16.16
+ * nits.
  */
 VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 					  struct dcp_swap_v27 *swap,
@@ -547,7 +536,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		WRITE_ONCE(dcp->edr_wind_down, false);
 		WRITE_ONCE(dcp->v27_blm_edr, true);
 		swap->brightness_update = 1;
-		swap->brightness_nits = dcp_binary64_ratio(sdr, 1);
+		swap->brightness_nits = dcp_nits_binary64(sdr);
 		swap->bl_flags[2] = 1;
 		swap->edr_scale = dcp_binary64_ratio(1, 1);
 		swap->bl_flags[4] = 1;
@@ -572,7 +561,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	if (restart && (READ_ONCE(dcp->edr_bl_off) || dcp->output_edr)) {
 		WRITE_ONCE(dcp->v27_blm_edr, true);
 		swap->brightness_update = 1;
-		swap->brightness_nits = dcp_binary64_ratio(sdr, 1);
+		swap->brightness_nits = dcp_nits_binary64(sdr);
 		swap->bl_flags[2] = 1;
 		swap->edr_scale = dcp_binary64_ratio(1, 1);
 		swap->bl_flags[4] = 1;
@@ -584,7 +573,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		if (READ_ONCE(dcp->edr_bl_off)) {
 			dcp->edr_restart = true;
 		} else if (dcp->output_edr &&
-			   dcp_edr_target(READ_ONCE(dcp->panel.peak_nits), sdr,
+			   dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
 					  dcp->panel.edr_ceiling) > DCP_EDR_UNITY) {
 			WRITE_ONCE(dcp->edr_ramping, true);
 			mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
@@ -592,7 +581,8 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		}
 		return;
 	}
-	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits), sdr, dcp->panel.edr_ceiling);
+	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
+			     dcp->panel.edr_ceiling);
 	if (dcp->output_edr)
 		target = cap;
 	dcp->edr_sdr = sdr;
@@ -607,7 +597,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	/* No BLM settle for the frame this swap shows (iomfb_v27_blm_on_displayed()). */
 	WRITE_ONCE(dcp->v27_blm_edr, true);
 	swap->brightness_update = 1;
-	swap->brightness_nits = dcp_binary64_ratio(bri, 1);
+	swap->brightness_nits = dcp_binary64_ratio(bri, DCP_BL_NIT);
 	swap->bl_flags[2] = 1;
 	swap->edr_scale = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	/* macOS sends the headroom on the way down too. */
@@ -620,9 +610,9 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		swap->edr_headroom = dcp_binary64_ratio(1, 1);
 		dcp->edr_sent = false;
 	}
-	if (bri * 13 > 4000) {
+	if (bri * 13 > 4000 * DCP_BL_NIT) {
 		swap->bl_flags[1] = 1;
-		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10);
+		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10 * DCP_BL_NIT);
 	}
 	/* Back at 1.0 without EDR: leave the firmware's values alone again. */
 	dcp->edr_hm = (!dcp->output_edr && next == DCP_EDR_UNITY) ? 0 : next;
@@ -658,21 +648,22 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 #endif
 
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
-		iomfb_serialize_present_h17p(&dcp->present_h17p, request);
-		if (!iomfb_apply_backlight_h17p(dcp, request, &dcp->present_h17p)) {
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		u8 brightness_update;
+		u64 brightness_nits;
+
+		if (!iomfb_apply_backlight_v27(dcp, request, &brightness_update,
+					       &brightness_nits)) {
 			if (cb)
 				cb(dcp, NULL, cookie);
 			return;
 		}
 		iomfb_present_sent_h17p(dcp, request, NULL);
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (dcp->v27_a407) {
 			/* The statements below on the A407 record. */
 			iomfb_serialize_present_v27_a407(&dcp->present_v27_a407, request);
-			dcp->present_v27_a407.swap.brightness_update =
-				dcp->present_h17p.swap[0x354] & 1;
-			dcp->present_v27_a407.swap.brightness_nits =
-				get_unaligned_le64(dcp->present_h17p.swap + 0x35e);
+			dcp->present_v27_a407.swap.brightness_update = brightness_update;
+			dcp->present_v27_a407.swap.brightness_nits = brightness_nits;
 			dcp_external_stamp_submit(dcp, &dcp->present_v27_a407.swap);
 			if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request))
 				dcp_edr_prepare_v27(dcp, &dcp->present_v27_a407.swap,
@@ -686,19 +677,29 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 			return;
 		}
 		iomfb_serialize_present_v27(&dcp->present_v27, request);
-		dcp->present_v27.swap.brightness_update =
-			dcp->present_h17p.swap[0x354] & 1;
-		dcp->present_v27.swap.brightness_nits =
-			get_unaligned_le64(dcp->present_h17p.swap + 0x35e);
+		dcp->present_v27.swap.brightness_update = brightness_update;
+		dcp->present_v27.swap.brightness_nits = brightness_nits;
 		dcp_external_stamp_submit(dcp, &dcp->present_v27.swap);
-		/* A swap with no surface of its own carries no EDR step either. */
-		if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request))
-			dcp_edr_prepare_v27(dcp, &dcp->present_v27.swap,
-					    dcp->present_v27.swap.brightness_update,
-					    dcp->edr_present_sdr);
+		if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request)) {
+			struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+			bool scaled;
+
+			/* A partial update keeps the standing frame's headroom. */
+			if (dcp->edr_present_sdr)
+				dcp_edr_prepare_v27(dcp, &wire->swap, brightness_update,
+						    dcp->edr_present_sdr);
+			scaled = iomfb_v27_scale_pq(dcp, wire);
+			apple_panel_publish_headroom(dcp, scaled);
+		}
 		dcp_flip_clock_start(dcp, request->swap.swap_id);
 		data = &dcp->present_v27;
 #else
+		iomfb_serialize_present_h17p(&dcp->present_h17p, request);
+		if (!iomfb_apply_backlight_h17p(dcp, request, &dcp->present_h17p)) {
+			if (cb)
+				cb(dcp, NULL, cookie);
+			return;
+		}
 		data = &dcp->present_h17p;
 #endif
 	}
@@ -750,18 +751,15 @@ DCP_THUNK_INOUT(dcp_set_power_state, dcpep_set_power_state,
 
 /*
  * Firmware 27 changes a fixed internal panel's picture through the swap
- * geometry; the panel iBoot lit keeps its timing.  J815 rejects
- * set_digital_out_mode for its single timing (0x8000000b) and never scans out
- * afterwards, so keep the boot mode there (appledrm.fw27_panel_boot_mode).
+ * geometry; the panel iBoot lit keeps its timing.  J815 advertises a single
+ * fixed timing and rejects set_digital_out_mode for it (0x8000000b,
+ * "create_default_fb_surface failed"); the pipe then never scans out and the
+ * panel stays black.  So keep the boot mode on a panel with one timing.
  */
 static bool __maybe_unused DCP_FW_NAME(dcp_fw27_keep_panel_mode)(struct apple_dcp *dcp)
 {
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	int policy = READ_ONCE(fw27_panel_boot_mode);
-
-	if (policy == 0 || !dcp->main_display || !dcp_has_panel(dcp))
-		return false;
-	return policy > 0 || dcp_nr_timings(dcp) == 1;
+	return dcp->main_display && dcp_has_panel(dcp) && dcp_nr_timings(dcp) == 1;
 #else
 	return false;
 #endif
@@ -1116,14 +1114,12 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 	}
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
 		/* Only a displayed KMS swap that touched boot slot zero retires it. */
-		if (dcp->boot_surface_pending && shown && dcp->iomfb.next_scanout &&
+		if (READ_ONCE(dcp->boot_surface_pending) && shown &&
+		    dcp->iomfb.next_scanout &&
 		    !iomfb_present_brightness_only_h17p(dcp) &&
-		    (DCP_FW_SWAP(dcp).swap.swap_enabled & BIT(0))) {
-			WRITE_ONCE(dcp->boot_surface_pending, false);
+		    (DCP_FW_SWAP(dcp).swap.swap_enabled & BIT(0)) &&
+		    dcp_retire_boot_scanout(dcp))
 			dev_dbg(dcp->dev, "boot scanout retired by displayed swap %u\n", id);
-			if (dcp->boot_scanout_reserved)
-				apple_mcc_boot_scanout_retired(dcp->dev->of_node);
-		}
 		retire = iomfb_present_complete_h17p(dcp, id, shown);
 	}
 #endif
@@ -1483,7 +1479,7 @@ static void complete_dfb_surface(struct apple_dcp *dcp, void *out, void *cookie)
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	struct dcp_channel *ch = &dcp->ch_cb;
 
-	*(u8 *)ch->output[ch->depth - 1] = out && !get_unaligned_le32(out);
+	*(u8 *)ch->output[ch->depth - 1] = apple_dcp_dfb_register_ok(out);
 	dcp_ack(dcp, DCP_CONTEXT_CB);
 #else
 	dcp_ack_dfb_surface(dcp);
@@ -1788,6 +1784,36 @@ static void dcpep_cb_unmap_piodma(struct apple_dcp *dcp,
 {
 	dcpep_unmap_piodma(dcp, request);
 }
+
+#if DCP_FW_DESKTOP_26(DCP_FW_VER) || DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+/*
+ * unmap_piodma (D202): the buffer id, the id again, the DVA (unaligned) and a
+ * trailing word, on desktop 26.x and on 27.x. The older firmware and H17P 26.x
+ * send the DVA after a virtual address.
+ */
+struct dcp_unmap_buf_req_v26_6 {
+	__le64 buffer;
+	__le32 id;
+	__le64 dva;
+	__le32 unk;
+} __packed;
+static_assert(sizeof(struct dcp_unmap_buf_req_v26_6) == 24);
+
+static bool trampoline_unmap_piodma_v26_6(struct apple_dcp *dcp, int tag,
+					  void *out, void *in)
+{
+	const struct dcp_unmap_buf_req_v26_6 *wire = in;
+	struct dcp_unmap_buf_resp request = {
+		.buffer = get_unaligned_le64(&wire->buffer),
+		.dva = get_unaligned_le64(&wire->dva),
+	};
+
+	trace_iomfb_callback(dcp, tag, "dcpep_cb_unmap_piodma");
+	dcpep_unmap_piodma(dcp, &request);
+
+	return true;
+}
+#endif
 
 /*
  * Allocate an IOVA contiguous buffer mapped to the DCP. The buffer need not be
@@ -3928,6 +3954,7 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	apple_connector_edid_set_live(connector, !!(*connected));
 	action = dcp_mode_hotplug(&dcp->mode_state, !!(*connected),
 				  connector ? &connector->connected : NULL);
+	dcp_boot_scanout_fw_hotplug(dcp, !!(*connected));
 	/*
 	 * A Type-C sink can assert HPD only after a modeset has already failed,
 	 * as a TV behind a DP-to-HDMI converter does when it wakes from standby.
@@ -4327,16 +4354,16 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 	if (dcp_has_panel(dcp)) {
-		u32 nits = 0;
+		u32 nits_q16 = 0;
 		bool have_surface = false, carries;
 
 		for (unsigned int i = 0; i < SWAP_SURFACES; i++)
 			have_surface |= !DCP_FW_SWAP(dcp).surf_null[i];
 		carries = dcp_backlight_desktop_prepare(dcp, resp->swap_id,
-							have_surface, &nits);
+							have_surface, &nits_q16);
 		if (carries)
-			dcp_swap_set_brightness(&DCP_FW_SWAP(dcp).swap, nits);
-		dcp_edr_prepare(dcp, &DCP_FW_SWAP(dcp).swap, carries, nits);
+			dcp_swap_set_brightness(&DCP_FW_SWAP(dcp).swap, nits_q16);
+		dcp_edr_prepare(dcp, &DCP_FW_SWAP(dcp).swap, carries, nits_q16);
 	} else if (xchg(&dcp->brightness.update, false)) {
 		struct DCP_FW_NAME(dcp_swap) *swap = &DCP_FW_SWAP(dcp).swap;
 		u64 nits;
@@ -4567,7 +4594,7 @@ void iomfb_present_matrix_h17p(struct apple_dcp *dcp)
 		.location = 9,
 	};
 
-	dcp_ctm_to_fw(mat.matrix, NULL);
+	dcp_ctm_to_fw(mat.matrix, dcp->ctm_active ? &dcp->ctm_cached : NULL);
 	iomfb_set_matrix(dcp, false, &mat, dcp_set_matrix_done, NULL);
 }
 #endif
@@ -4767,7 +4794,7 @@ static void dcp_edr_wind_down(struct apple_dcp *dcp)
 	struct DCP_FW_NAME(dcp_swap_start_req) swap_req =
 		dcp_swap_start_request(dcp);
 	typeof(DCP_FW_SWAP(dcp)) *swap = &DCP_FW_SWAP(dcp);
-	u32 sdr = dcp_backlight_desktop_nits(dcp);
+	u32 sdr = dcp_backlight_desktop_level(dcp);
 	struct dcp_swap_cookie *cookie;
 
 	if (!dcp_has_panel(dcp) || dcp->edr_restart ||
@@ -5337,6 +5364,12 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		cookie->status = -EINVAL;
 		paired = true;
 		complete_set_digital_out_mode(dcp, NULL, cookie);
+	} else if ((ret = dcp_clear_pq_curves(dcp))) {
+		/* The PQ curves are for the mode they were set with. */
+		dev_warn(dcp->dev, "PQ output curves not cleared: %d\n", ret);
+		kref_put(&cookie->refcount, release_wait_cookie);
+		kref_put(&cookie->refcount, release_wait_cookie);
+		return ret;
 	} else
 #endif
 	if ((mode->vrr || dcp->vrr_enabled) &&
@@ -5467,21 +5500,25 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * mode and the surface tags together. H17G has no IOMFB queue for it
 	 * (-EOPNOTSUPP) and keeps the firmware's mode and the BT.2020 tag.
 	 *
-	 * The black picture was seen on the fixed HDMI output. A Type-C
-	 * DisplayPort output (native or tunnelled) showed PQ correctly in the
-	 * firmware's own mode and shows it over-exposed since A007(0) is
-	 * sent, so it keeps the firmware's mode and the BT.2020 tag.
+	 * Mode 0 clips a Type-C DisplayPort output (native or tunnelled) to
+	 * white. It keeps the firmware's mode and the BT.2020 tag, and gets
+	 * the PQ encoding as an output curve (dcp_set_pq_curves()).
 	 */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&
-	    !dcp_is_typec_output(dcp) &&
-	    dcp->output_pq && dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
-		ret = dcp_v27_set_cm_mode(dcp, 0);
-		if (ret && ret != -EOPNOTSUPP) {
-			dev_warn(dcp->dev, "PQ colour manager mode 0 not set: %d\n", ret);
-			return ret;
+	    dcp->output_pq) {
+		if (dcp_is_typec_output(dcp)) {
+			ret = dcp_set_pq_curves(dcp);
+			if (ret)
+				return ret;
+		} else if (dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
+			ret = dcp_v27_set_cm_mode(dcp, 0);
+			if (ret && ret != -EOPNOTSUPP) {
+				dev_warn(dcp->dev, "PQ colour manager mode 0 not set: %d\n", ret);
+				return ret;
+			}
+			if (!ret)
+				WRITE_ONCE(dcp->pq_cm_mode0, true);
 		}
-		if (!ret)
-			WRITE_ONCE(dcp->pq_cm_mode0, true);
 	}
 #endif
 	dcp_link_report(dcp, phys);
@@ -5635,17 +5672,18 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	req->swap.has_completion = 1;
 #endif
 
+	bool surfaces_cleared = dcp->surfaces_cleared;
+
 	/*
 	 * Clear all surfaces on startup. The boot framebuffer in surface 0
 	 * sticks around.
 	 */
-	if (!dcp->surfaces_cleared) {
+	if (!surfaces_cleared) {
 		req->swap.swap_enabled = IOMFB_SET_BACKGROUND | 0x7 |
 			(dcp->iomfb_surfaces[0] & GENMASK(DCP_MAX_PLANES - 1, 0));
 		if (dcp->camera_ind.has_surf)
 			req->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
 		req->swap.bg_color = 0xFF000000;
-		dcp->surfaces_cleared = true;
 	}
 
 #if DCP_FW_H17(DCP_FW_VER)
@@ -5668,6 +5706,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 		/* skip planes not for this crtc */
 		if (old_state->crtc != crtc && new_state->crtc != crtc)
+			continue;
+
+		if (surfaces_cleared && !old_state->fb && !new_state->fb)
 			continue;
 
 		l = apl_plane->iomfb_surf;
@@ -5721,7 +5762,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
 			dcp->fw_compat == DCP_FIRMWARE_V_27_0,
 			fb->format->is_yuv,
-			req->surf[l].base.colorspace);
+			req->surf[l].base.colorspace,
+			READ_ONCE(fw27_panel_p3_passthrough));
 
 		/*
 		 * On an HDR output the compositor has already encoded RGB
@@ -5837,7 +5879,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->surf[l].base.colorspace = dcp_panel_sdr_colorspace(
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
 			dcp->fw_compat == DCP_FIRMWARE_V_27_0, false,
-			req->surf[l].base.colorspace);
+			req->surf[l].base.colorspace,
+			READ_ONCE(fw27_panel_p3_passthrough));
 		has_surface = 1;
 		dcp_indicator_frame_put(ind);
 	} else if (ind_clear) {
@@ -5876,6 +5919,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		}
 	}
 
+	if (!surfaces_cleared)
+		dcp->surfaces_cleared = true;
+
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 	{
 		u64 deadline = dcp_desktop_present_deadline(has_surface, dcp->use_timestamps);
@@ -5912,37 +5958,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	req->swap.swap_completed = req->swap.swap_enabled;
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	if (dcp_v27_idle_cache_supported(dcp)) {
-		if (req->swap.swap_enabled & BIT(0)) {
-			bool valid = !req->surf_null[0] &&
-				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
-				     iomfb_v27_idle_cache_modes_eligible(&in->mode, phys_mode,
-									 &req->swap.src_rect[0],
-									 &req->swap.dst_rect[0]);
-
-			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
-							&req->swap.src_rect[0],
-							&req->swap.dst_rect[0],
-							valid);
-		} else {
-			iomfb_v27_idle_cache_kick(dcp);
-		}
-	}
-	if (dcp_v27_blm_settle_supported(dcp)) {
-		if (req->swap.swap_enabled & BIT(0)) {
-			bool valid = !req->surf_null[0] && primary_fb &&
-				     req->surf_iova[0];
-
-			iomfb_v27_blm_on_present(dcp, primary_fb, req->surf_iova[0],
-						 &req->surf[0].base,
-						 &req->swap.src_rect[0],
-						 &req->swap.dst_rect[0],
-						 drm_mode_vrefresh(&in->mode),
-						 valid);
-		} else {
-			iomfb_v27_blm_kick(dcp);
-		}
-	}
+	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only, primary_fb, req);
 #endif
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -5955,11 +5971,11 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		dcp->brightness.update = false;
 #else
 	/* update brightness if changed */
-	update_brightness = dcp_has_panel(dcp) && dcp->brightness.update;
+	update_brightness = dcp_has_panel(dcp) &&
 #if DCP_FW_H17(DCP_FW_VER)
-	update_brightness = update_brightness &&
-			    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
+			    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G &&
 #endif
+			    dcp_backlight_take(dcp);
 	if (update_brightness) {
 #if DCP_FW_H17(DCP_FW_VER)
 		/*
@@ -5967,15 +5983,19 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * same swap bytes as H17P. Without a requested or reported
 		 * level, send nothing rather than 0 nits.
 		 */
-		int nits = dcp->brightness.bl_dev ?
-			   dcp->brightness.bl_dev->props.brightness :
-			   dcp->brightness.nits;
+		u32 nits_q16 = dcp->brightness.level_q16;
 
-		if (nits > 0) {
-			iomfb_encode_backlight_swap_h17p((u8 *)&req->swap, nits,
+		/* The backlight core's 0 for a blank or suspend is not sent. */
+		if (!nits_q16)
+			nits_q16 = max(dcp->brightness.bl_dev ?
+				       dcp->brightness.bl_dev->props.brightness :
+				       dcp->brightness.nits, 0) * DCP_BL_NIT;
+
+		if (nits_q16) {
+			iomfb_encode_backlight_swap_h17p((u8 *)&req->swap, nits_q16,
 							 dcp->brightness.maximum,
 							 true);
-			dcp_backlight_presented(dcp, nits);
+			dcp_backlight_presented(dcp, nits_q16);
 		}
 #elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 		/*
@@ -5988,7 +6008,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		put_unaligned_le64(((u64)(dcp->brightness.off ? 0 : 0x40) << 56) |
 				   ((u64)dcp->brightness.dac << 24),
 				   &req->swap.bl_nits);
-		dcp_backlight_presented(dcp, dcp->brightness.level);
+		dcp_backlight_presented(dcp, dcp->brightness.level_q16);
 #else
 #if DCP_FW_LAYOUT_14_7(DCP_FW_VER)
 		req->swap.bl_update = 1;
@@ -5997,14 +6017,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 		req->swap.bl_value = dcp->brightness.dac;
 		req->swap.bl_power = dcp->brightness.off ? 0 : 0x40;
-		dcp_backlight_presented(dcp, dcp->brightness.level);
+		dcp_backlight_presented(dcp, dcp->brightness.level_q16);
 #endif
-		dcp->brightness.update = false;
 	}
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 	if (dcp_has_panel(dcp) && has_surface) {
-		u32 sdr = READ_ONCE(dcp->brightness.level) ?:
-			  max(READ_ONCE(dcp->brightness.nits), 0);
+		u32 sdr = READ_ONCE(dcp->brightness.level_q16) ?:
+			  max(READ_ONCE(dcp->brightness.nits), 0) * DCP_BL_NIT;
 
 		dcp_edr_prepare_v13_5(dcp, &req->swap, update_brightness, sdr);
 	}
@@ -6017,6 +6036,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			.location = 9,
 		};
 
+		dcp->ctm_active = !!ctm;
+		if (ctm)
+			dcp->ctm_cached = *ctm;
 		dcp_ctm_to_fw(mat.matrix, ctm);
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
@@ -6095,6 +6117,7 @@ static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 		WRITE_ONCE(dcp->pipe_off, true);
 		WRITE_ONCE(dcp->pipe_off_since_start, true);
 	}
+	dcp_boot_scanout_startup(dcp, result, dcp->nr_modes > 0);
 
 	dcp->active = true;
 	/*

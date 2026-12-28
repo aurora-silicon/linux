@@ -1011,6 +1011,13 @@ static void cis_cleanup(struct hci_conn *conn)
 	struct hci_dev *hdev = conn->hdev;
 	struct iso_list_data d;
 
+	/* A CIS whose Set CIG Parameters never succeeded was never assigned a
+	 * connection handle, so it has no CIG of its own to remove.  Any bound
+	 * CIS on the same CIG will remove it during their cleanup.
+	 */
+	if (HCI_CONN_HANDLE_UNSET(conn->handle))
+		return;
+
 	if (conn->iso_qos.ucast.cig == BT_ISO_QOS_CIG_UNSET)
 		return;
 
@@ -1024,6 +1031,8 @@ static void cis_cleanup(struct hci_conn *conn)
 	hci_conn_hash_list_state(hdev, find_cis, CIS_LINK, BT_CONNECT,
 				 &d);
 	hci_conn_hash_list_state(hdev, find_cis, CIS_LINK, BT_CONNECTED,
+				 &d);
+	hci_conn_hash_list_state(hdev, find_cis, CIS_LINK, BT_DISCONN,
 				 &d);
 	if (d.count)
 		return;
@@ -3338,11 +3347,12 @@ int hci_abort_conn(struct hci_conn *conn, u8 reason)
 
 	conn->abort_reason = reason;
 
-	/* Cancel the connect attempt. A return of 0 means the create command
-	 * was still queued and got dequeued, so there is nothing to disconnect.
+	/* Cancel the connect attempt. If the create command was still queued
+	 * and got dequeued, nothing reached the controller, but the connection
+	 * still has to be failed: abort_conn_sync() does that without sending
+	 * any HCI command.
 	 */
-	if (!hci_cancel_connect_sync(hdev, conn))
-		return 0;
+	hci_cancel_connect_sync(hdev, conn);
 
 	/* Run immediately if on cmd_sync_work since this may be called
 	 * as a result to MGMT_OP_DISCONNECT/MGMT_OP_UNPAIR which does

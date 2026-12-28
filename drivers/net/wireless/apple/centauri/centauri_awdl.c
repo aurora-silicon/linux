@@ -1403,7 +1403,6 @@ static void cen_awdl_queue_peer(struct centauri_awdl *awdl, const u8 *mac,
 {
 	unsigned long flags;
 	unsigned int i;
-	bool queued = false;
 
 	if (!awdl || !READ_ONCE(awdl->active) || !mac ||
 	    !is_valid_ether_addr(mac))
@@ -1412,6 +1411,8 @@ static void cen_awdl_queue_peer(struct centauri_awdl *awdl, const u8 *mac,
 		return;
 
 	spin_lock_irqsave(&awdl->peer_lock, flags);
+	if (!READ_ONCE(awdl->active))
+		goto out_unlock;
 	for (i = 0; i < CEN_AWDL_MAX_PEER_RINGS; i++) {
 		if (awdl->active_ring_valid[i] &&
 		    ether_addr_equal(awdl->active_ring_macs[i], mac))
@@ -1429,12 +1430,10 @@ static void cen_awdl_queue_peer(struct centauri_awdl *awdl, const u8 *mac,
 
 		ether_addr_copy(slot->mac, mac);
 		slot->want_ring = want_ring;
-		queued = true;
+		schedule_work(&awdl->peer_work);
 	}
 out_unlock:
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
-	if (queued)
-		schedule_work(&awdl->peer_work);
 }
 
 static void cen_awdl_close_ring_locked(struct centauri_awdl *awdl,
@@ -1536,6 +1535,7 @@ static int cen_awdl_query_defaults_locked(struct centauri_awdl *awdl)
 
 static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 {
+	unsigned long flags;
 	size_t start_size;
 	int ret;
 
@@ -1616,7 +1616,9 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 		}
 	}
 
+	spin_lock_irqsave(&awdl->peer_lock, flags);
 	WRITE_ONCE(awdl->active, true);
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
 	cen_awdl_push_chanseq_locked(awdl);
 	cen_awdl_push_fe0a_locked(awdl);
 	cen_awdl_push_extra_tlvs_locked(awdl);
@@ -1639,9 +1641,9 @@ static void cen_awdl_stop_locked(struct centauri_awdl *awdl)
 	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
 	if (!awdl->active)
 		return;
+	spin_lock_irqsave(&awdl->peer_lock, flags);
 	WRITE_ONCE(awdl->active, false);
 	WRITE_ONCE(awdl->following, false);
-	spin_lock_irqsave(&awdl->peer_lock, flags);
 	awdl->pending_peer_count = 0;
 	awdl->pending_election = false;
 	memset(awdl->active_ring_valid, 0, sizeof(awdl->active_ring_valid));
@@ -1955,16 +1957,15 @@ static u8 cen_awdl_idle_data_peers(struct cen_awdl_data_peer *peers,
 static void cen_awdl_data_seen(struct centauri_awdl *awdl, const u8 *mac)
 {
 	unsigned long flags;
-	bool start;
 
-	if (!is_valid_ether_addr(mac))
+	if (!awdl || !is_valid_ether_addr(mac))
 		return;
 	spin_lock_irqsave(&awdl->peer_lock, flags);
-	start = cen_awdl_note_data_peer(awdl->data_peers, mac, jiffies);
-	spin_unlock_irqrestore(&awdl->peer_lock, flags);
-	if (start)
+	if (READ_ONCE(awdl->active) &&
+	    cen_awdl_note_data_peer(awdl->data_peers, mac, jiffies))
 		queue_delayed_work(system_percpu_wq, &awdl->idle_work,
 				   CEN_AWDL_IDLE_POLL);
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
 }
 
 /*
@@ -2007,6 +2008,10 @@ static void cen_awdl_idle_work(struct work_struct *work)
 	u8 n, i;
 
 	spin_lock_irqsave(&awdl->peer_lock, flags);
+	if (!READ_ONCE(awdl->active)) {
+		spin_unlock_irqrestore(&awdl->peer_lock, flags);
+		return;
+	}
 	n = cen_awdl_idle_data_peers(awdl->data_peers, jiffies, due, &busy);
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
 	if (n) {
@@ -2017,9 +2022,13 @@ static void cen_awdl_idle_work(struct work_struct *work)
 				cen_awdl_reset_peer_locked(awdl, due[i]);
 		mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
 	}
-	if (busy)
-		queue_delayed_work(system_percpu_wq, &awdl->idle_work,
-				   CEN_AWDL_IDLE_POLL);
+	if (busy) {
+		spin_lock_irqsave(&awdl->peer_lock, flags);
+		if (READ_ONCE(awdl->active))
+			queue_delayed_work(system_percpu_wq, &awdl->idle_work,
+					   CEN_AWDL_IDLE_POLL);
+		spin_unlock_irqrestore(&awdl->peer_lock, flags);
+	}
 }
 
 static void cen_awdl_peer_work(struct work_struct *work)
@@ -2096,7 +2105,7 @@ static int cen_awdl_net_stop(struct net_device *netdev)
 {
 	struct centauri_awdl *awdl = *(struct centauri_awdl **)netdev_priv(netdev);
 
-	netif_stop_queue(netdev);
+	netif_tx_disable(netdev);
 	netif_carrier_off(netdev);
 	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
 	cen_awdl_stop_locked(awdl);
@@ -2266,7 +2275,6 @@ void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 	struct cen_awdl_parent parent;
 	size_t hdr = CEN_AWDL_RX_HDR_LEN;
 	unsigned long flags;
-	bool queue_el = false;
 	int ret;
 
 	if (!awdl || !READ_ONCE(awdl->active) || !payload)
@@ -2328,17 +2336,16 @@ void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 	if (ret)
 		return;
 	spin_lock_irqsave(&awdl->peer_lock, flags);
-	if (!awdl->pending_election ||
-	    cen_awdl_peer_wins_election(awdl->pending_parent.top_metric,
-					awdl->pending_parent.top_master,
-					parent.top_metric, parent.top_master)) {
+	if (READ_ONCE(awdl->active) &&
+	    (!awdl->pending_election ||
+	     cen_awdl_peer_wins_election(awdl->pending_parent.top_metric,
+					 awdl->pending_parent.top_master,
+					 parent.top_metric, parent.top_master))) {
 		awdl->pending_parent = parent;
 		awdl->pending_election = true;
-		queue_el = true;
+		schedule_work(&awdl->peer_work);
 	}
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
-	if (queue_el)
-		schedule_work(&awdl->peer_work);
 }
 
 bool centauri_awdl_tx_complete(struct centauri_awdl *awdl, u16 ring_id,
@@ -3139,7 +3146,7 @@ void centauri_awdl_unregister(struct centauri_awdl *awdl)
 	debugfs_remove(awdl->arpa_file);
 	debugfs_remove(awdl->svc_file);
 	if (awdl->netdev && awdl->netdev->reg_state == NETREG_REGISTERED)
-		netif_tx_disable(awdl->netdev);
+		unregister_netdev(awdl->netdev);
 	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
 	cen_awdl_stop_locked(awdl);
 	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
@@ -3148,9 +3155,123 @@ void centauri_awdl_unregister(struct centauri_awdl *awdl)
 	cancel_delayed_work_sync(&awdl->refresh_work);
 	cancel_delayed_work_sync(&awdl->idle_work);
 	skb_queue_purge(&awdl->tx_queue);
-	if (awdl->netdev && awdl->netdev->reg_state == NETREG_REGISTERED)
-		unregister_netdev(awdl->netdev);
 	if (awdl->netdev)
 		free_netdev(awdl->netdev);
 	kfree(awdl);
 }
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
+#include <kunit/test.h>
+
+static void cen_awdl_test_noop_work(struct work_struct *work)
+{
+}
+
+static struct centauri_awdl *cen_awdl_test_alloc(struct kunit *test)
+{
+	struct centauri_awdl *awdl;
+
+	awdl = kunit_kzalloc(test, sizeof(*awdl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, awdl);
+	spin_lock_init(&awdl->peer_lock);
+	INIT_WORK(&awdl->peer_work, cen_awdl_test_noop_work);
+	INIT_DELAYED_WORK(&awdl->idle_work, cen_awdl_test_noop_work);
+	return awdl;
+}
+
+/*
+ * Data frames observed after AWDL stopped must not repopulate data_peers
+ * or arm idle_work after cancel_delayed_work_sync().
+ */
+static void centauri_awdl_data_seen_ignores_inactive_test(struct kunit *test)
+{
+	static const u8 peer[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	struct centauri_awdl *awdl = cen_awdl_test_alloc(test);
+
+	WRITE_ONCE(awdl->active, false);
+	cen_awdl_data_seen(awdl, peer);
+
+	KUNIT_EXPECT_FALSE(test, awdl->data_peers[0].active);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&awdl->idle_work));
+
+	cancel_delayed_work_sync(&awdl->idle_work);
+}
+
+/*
+ * While AWDL is active, observing a unicast peer arms idle_work and records
+ * the peer in data_peers.
+ */
+static void centauri_awdl_data_seen_arms_when_active_test(struct kunit *test)
+{
+	static const u8 peer[ETH_ALEN] = { 0x02, 0x22, 0x33, 0x44, 0x55, 0x66 };
+	struct centauri_awdl *awdl = cen_awdl_test_alloc(test);
+
+	WRITE_ONCE(awdl->active, true);
+	cen_awdl_data_seen(awdl, peer);
+
+	KUNIT_EXPECT_TRUE(test, awdl->data_peers[0].active);
+	KUNIT_EXPECT_TRUE(test, ether_addr_equal(awdl->data_peers[0].mac, peer));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&awdl->idle_work));
+
+	cancel_delayed_work_sync(&awdl->idle_work);
+}
+
+/*
+ * An in-flight idle_work run that observes active == false must not re-arm
+ * itself on the system workqueue while AWDL is stopped or suspended.
+ */
+static void centauri_awdl_idle_work_stops_when_inactive_test(struct kunit *test)
+{
+	static const u8 peer[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+	struct centauri_awdl *awdl = cen_awdl_test_alloc(test);
+
+	WRITE_ONCE(awdl->active, false);
+	ether_addr_copy(awdl->data_peers[0].mac, peer);
+	awdl->data_peers[0].last = jiffies;
+	awdl->data_peers[0].active = true;
+
+	cen_awdl_idle_work(&awdl->idle_work.work);
+
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&awdl->idle_work));
+
+	cancel_delayed_work_sync(&awdl->idle_work);
+}
+
+/*
+ * Queueing a peer while inactive must neither populate pending_peers nor
+ * schedule peer_work; queueing while active records it and schedules work.
+ */
+static void centauri_awdl_queue_peer_respects_active_test(struct kunit *test)
+{
+	static const u8 peer[ETH_ALEN] = { 0x02, 0x10, 0x20, 0x30, 0x40, 0x50 };
+	struct centauri_awdl *awdl = cen_awdl_test_alloc(test);
+
+	WRITE_ONCE(awdl->active, false);
+	cen_awdl_queue_peer(awdl, peer, true);
+	KUNIT_EXPECT_EQ(test, awdl->pending_peer_count, 0);
+	KUNIT_EXPECT_FALSE(test, cancel_work_sync(&awdl->peer_work));
+
+	WRITE_ONCE(awdl->active, true);
+	cen_awdl_queue_peer(awdl, peer, true);
+	KUNIT_EXPECT_EQ(test, awdl->pending_peer_count, 1);
+	KUNIT_EXPECT_TRUE(test,
+			  ether_addr_equal(awdl->pending_peers[0].mac, peer));
+	KUNIT_EXPECT_TRUE(test, awdl->pending_peers[0].want_ring);
+	cancel_work_sync(&awdl->peer_work);
+}
+
+static struct kunit_case centauri_awdl_test_cases[] = {
+	KUNIT_CASE(centauri_awdl_data_seen_ignores_inactive_test),
+	KUNIT_CASE(centauri_awdl_data_seen_arms_when_active_test),
+	KUNIT_CASE(centauri_awdl_idle_work_stops_when_inactive_test),
+	KUNIT_CASE(centauri_awdl_queue_peer_respects_active_test),
+	{}
+};
+
+static struct kunit_suite centauri_awdl_test_suite = {
+	.name = "centauri_awdl",
+	.test_cases = centauri_awdl_test_cases,
+};
+
+kunit_test_suite(centauri_awdl_test_suite);
+#endif
