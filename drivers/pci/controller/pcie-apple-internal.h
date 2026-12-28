@@ -282,6 +282,12 @@ struct hw_info {
 	bool host_resumes_dart;
 	/* The root ports' setup is kept at probe and written again after a sleep */
 	bool s2r_rc_setup;
+	/*
+	 * Firmware wake restores the root ports' bootloader configuration across
+	 * S2R; keep L1.2 enabled after retraining when root-port link and L1SS
+	 * capabilities match their boot snapshot.
+	 */
+	bool s2r_keep_l1_2;
 };
 
 struct apple_pcie_pd {
@@ -449,9 +455,13 @@ struct apple_pcie_port {
 	bool			hib_link_up;
 	bool			hib_cold;
 	bool			hib_config_blocked;
-	/* Set up again after the sleep: its link keeps L1.2 off from then on */
+	/* Set up again after the sleep: its link keeps L1.2 off unless verified */
 	bool			hib_retrained;
 	bool			l1_2_off;
+	u32			s2r_rp_lnkcap;
+	u32			s2r_rp_lnkcap2;
+	u32			s2r_rp_l1ss_cap;
+	bool			s2r_rp_caps_valid;
 	bool			started;
 	bool			needs_stop;
 	bool			link_failed;

@@ -118,10 +118,29 @@ static const struct hw_info t8103_hw = {
 };
 
 /*
- * T8103, T8112 and T600x: the legacy layout, with ports set up again in the
- * noirq resume after a sleep.
+ * T8103: the legacy layout, with ports set up again in the noirq resume after
+ * a sleep. Firmware wake preserves the root ports' bootloader configuration,
+ * so L1.2 stays enabled after S2R once live root-port capabilities verify it.
  */
 static const struct hw_info t8103_s2r_hw = {
+	.phy_lane_ctl		= PHY_LANE_CTL,
+	.port_msiaddr		= PORT_MSIADDR,
+	.port_msiaddr_hi	= 0,
+	.port_refclk		= PORT_REFCLK,
+	.port_perst		= PORT_PERST,
+	.port_pme_turn_off	= PORT_T8103_PME_TURN_OFF,
+	.port_rid2sid		= PORT_RID2SID,
+	.port_msimap		= 0,
+	.max_rid2sid		= 64,
+	.s2r_noirq		= true,
+	.s2r_keep_l1_2		= true,
+};
+
+/*
+ * T8112 and T600x: the legacy layout, with ports set up again in the noirq
+ * resume after a sleep while keeping L1.2 off until verified on hardware.
+ */
+static const struct hw_info t6000_s2r_hw = {
 	.phy_lane_ctl		= PHY_LANE_CTL,
 	.port_msiaddr		= PORT_MSIADDR,
 	.port_msiaddr_hi	= 0,
@@ -458,6 +477,7 @@ static bool apple_pcie_deep_loses_disk(struct device *dev);
 static int apple_pcie_disk_check_register(struct apple_pcie *pcie);
 static int apple_pcie_disk_recheck(struct device *dev);
 static void apple_pcie_s2r_keep_rc_setup(struct apple_pcie_port *port);
+static int apple_pcie_s2r_save_rp_caps(struct pci_dev *rp, void *data);
 static void apple_pcie_pm_state_change(struct pci_host_bridge *bridge,
 				       struct pci_dev *pdev);
 static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
@@ -7694,6 +7714,8 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 			apple_pcie_adopted_configure_aspm(pcie, bridge);
 		else if (!pcie->hw->tunneled)
 			pci_walk_bus(bridge->bus, apple_pcie_configure_default_ltr, NULL);
+		if (pcie->hw->s2r_keep_l1_2 && bridge->bus)
+			pci_walk_bus(bridge->bus, apple_pcie_s2r_save_rp_caps, pcie);
 	}
 	return ret;
 }
@@ -12015,21 +12037,82 @@ static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie)
 	apple_pcie_hib_free_fns(pcie);
 }
 
+struct apple_pcie_l1_2_walk {
+	struct apple_pcie *pcie;
+	bool s2r;
+};
+
+static int apple_pcie_s2r_save_rp_caps(struct pci_dev *rp, void *data)
+{
+	struct apple_pcie *pcie = data;
+	struct apple_pcie_port *port;
+	u32 lnkcap, lnkcap2, l1ss_cap = 0;
+
+	if (!pci_is_root_bus(rp->bus) || !pci_is_pcie(rp) ||
+	    pci_pcie_type(rp) != PCI_EXP_TYPE_ROOT_PORT)
+		return 0;
+	port = apple_pcie_port_from_root(pcie, rp);
+	if (!port)
+		return 0;
+	if (pcie_capability_read_dword(rp, PCI_EXP_LNKCAP, &lnkcap) ||
+	    lnkcap == U32_MAX || !(lnkcap & PCI_EXP_LNKCAP_SLS) ||
+	    !(lnkcap & PCI_EXP_LNKCAP_MLW))
+		return 0;
+	if (pcie_capability_read_dword(rp, PCI_EXP_LNKCAP2, &lnkcap2) ||
+	    lnkcap2 == U32_MAX)
+		return 0;
+	if (rp->l1ss &&
+	    (pci_read_config_dword(rp, rp->l1ss + PCI_L1SS_CAP, &l1ss_cap) ||
+	     l1ss_cap == U32_MAX))
+		return 0;
+
+	port->s2r_rp_lnkcap = lnkcap;
+	port->s2r_rp_lnkcap2 = lnkcap2;
+	port->s2r_rp_l1ss_cap = l1ss_cap;
+	port->s2r_rp_caps_valid = true;
+	return 0;
+}
+
+static bool apple_pcie_s2r_rp_setup_preserved(struct apple_pcie *pcie,
+					      struct apple_pcie_port *port,
+					      struct pci_dev *rp)
+{
+	u32 lnkcap, lnkcap2, l1ss_cap = 0;
+
+	if (!pcie->hw->s2r_keep_l1_2 || !port->s2r_rp_caps_valid || !rp ||
+	    !pci_is_pcie(rp))
+		return false;
+	if (pcie_capability_read_dword(rp, PCI_EXP_LNKCAP, &lnkcap) ||
+	    lnkcap == U32_MAX || lnkcap != port->s2r_rp_lnkcap)
+		return false;
+	if (pcie_capability_read_dword(rp, PCI_EXP_LNKCAP2, &lnkcap2) ||
+	    lnkcap2 == U32_MAX || lnkcap2 != port->s2r_rp_lnkcap2)
+		return false;
+	if (rp->l1ss &&
+	    (pci_read_config_dword(rp, rp->l1ss + PCI_L1SS_CAP, &l1ss_cap) ||
+	     l1ss_cap == U32_MAX || l1ss_cap != port->s2r_rp_l1ss_cap))
+		return false;
+	return true;
+}
+
 /* The normal phase, after the SMC (the PWREN GPIOs are its) and before the functions. */
 /*
  * At boot the bootloader sets the root ports up, and a sleep takes that with the
- * complex's power. Without a copy to put back, a port set up again reads its link
- * capabilities as the hardware's defaults. The L1.2 exit on such a link isn't
- * reliable: the J616s' SD reader, idling into L1.2 after it, hangs the next suspend
- * when its driver touches it. Keep L1.2 off on the links set up again. L1, L1.1 and
- * Clock PM stay as they were.
+ * complex's power on newer SoCs. Without a copy to put back, a port set up again
+ * reads its link capabilities as the hardware's defaults. The L1.2 exit on such a
+ * link isn't reliable: the J616s' SD reader, idling into L1.2 after it, hangs the
+ * next suspend when its driver touches it. Keep L1.2 off on retrained links unless
+ * this SoC preserves the root port's bootloader setup across S2R (s2r_keep_l1_2)
+ * and the live root port's link and L1SS capabilities still match boot. L1, L1.1
+ * and Clock PM stay as they were.
  *
- * That includes ports with s2r_rc_setup: whether the setup they get back makes a
- * difference to L1.2 is not known.
+ * That still disables L1.2 on s2r_rc_setup ports and hibernation restores where
+ * keeping L1.2 has not been qualified.
  */
 static int apple_pcie_hib_no_l1_2(struct pci_dev *pdev, void *data)
 {
-	struct apple_pcie *pcie = data;
+	struct apple_pcie_l1_2_walk *walk = data;
+	struct apple_pcie *pcie = walk->pcie;
 	struct apple_pcie_port *port;
 	int ret;
 
@@ -12037,10 +12120,16 @@ static int apple_pcie_hib_no_l1_2(struct pci_dev *pdev, void *data)
 	if (pci_is_root_bus(pdev->bus) || !pci_is_pcie(pdev) || PCI_FUNC(pdev->devfn) ||
 	    !pdev->bus->self || !pci_is_root_bus(pdev->bus->self->bus))
 		return 0;
-	port = apple_pcie_get_port(pdev);
+	port = apple_pcie_port_from_root(pcie, pdev->bus->self);
 	if (!port || !port->hib_retrained ||
 	    (port->l1_2_off && !pcie->hw->host_resumes_dart))
 		return 0;
+	if (walk->s2r &&
+	    apple_pcie_s2r_rp_setup_preserved(pcie, port, pdev->bus->self)) {
+		port->hib_retrained = false;
+		pci_dbg(pdev, "S2R: root port setup intact, keeping L1.2\n");
+		return 0;
+	}
 	ret = pci_disable_link_state_locked(pdev, PCIE_LINK_STATE_L1_2 |
 					    PCIE_LINK_STATE_L1_2_PCIPM);
 	if (!ret)
@@ -12050,9 +12139,10 @@ static int apple_pcie_hib_no_l1_2(struct pci_dev *pdev, void *data)
 	return 0;
 }
 
-static void apple_pcie_hib_links_no_l1_2(struct apple_pcie *pcie)
+static void apple_pcie_hib_links_no_l1_2(struct apple_pcie *pcie, bool s2r)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct apple_pcie_l1_2_walk walk = { .pcie = pcie, .s2r = s2r };
 	struct apple_pcie_hib_l1ss *saved;
 	struct apple_pcie_port *port;
 	bool any = false;
@@ -12061,7 +12151,7 @@ static void apple_pcie_hib_links_no_l1_2(struct apple_pcie *pcie)
 		any |= port->hib_retrained &&
 		       (!port->l1_2_off || pcie->hw->host_resumes_dart);
 	if (any && bridge->bus)
-		pci_walk_bus(bridge->bus, apple_pcie_hib_no_l1_2, pcie);
+		pci_walk_bus(bridge->bus, apple_pcie_hib_no_l1_2, &walk);
 	/* .complete restores CTL1 from these pre-suspend snapshots. */
 	mutex_lock(&pcie->hib_l1ss_lock);
 	list_for_each_entry(saved, &pcie->hib_l1ss, entry) {
@@ -12234,7 +12324,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 	apple_pcie_hib_free_fns(pcie);
 	list_for_each_entry(port, &pcie->ports, entry)
 		port->hib_cold = false;
-	apple_pcie_hib_links_no_l1_2(pcie);
+	apple_pcie_hib_links_no_l1_2(pcie, require_fw_resume);
 	return 0;
 }
 
@@ -12529,9 +12619,9 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
 	{ .compatible = "apple,t8140-pcie",	.data = &t8140_hw },
 	{ .compatible = "apple,t6050-pcie",	.data = &t6050_hw },
-	{ .compatible = "apple,t8112-pcie",	.data = &t8103_s2r_hw },
+	{ .compatible = "apple,t8112-pcie",	.data = &t6000_s2r_hw },
 	{ .compatible = "apple,t8103-pcie",	.data = &t8103_s2r_hw },
-	{ .compatible = "apple,t6000-pcie",	.data = &t8103_s2r_hw },
+	{ .compatible = "apple,t6000-pcie",	.data = &t6000_s2r_hw },
 	{ .compatible = "apple,pcie",		.data = &t8103_hw },
 	{ }
 };

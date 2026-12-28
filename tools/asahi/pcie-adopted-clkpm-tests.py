@@ -59,17 +59,18 @@ struct pci_dev;
 struct pci_bus { bool root; struct pci_dev *slot_dev; };
 struct pci_dev { struct pci_bus *bus; struct pci_bus *subordinate; bool pcie; u16 vendor; u16 device; };
 struct platform_device { int unused; };
-struct hw_info { bool adopt_link; bool tunneled; };
+struct hw_info { bool adopt_link; bool tunneled; bool s2r_keep_l1_2; };
 struct apple_pcie_port { struct list_head entry; int idx; bool supports_clkreq; };
 struct apple_pcie { struct hw_info *hw; struct list_head ports; int lock; };
 struct pci_host_bridge { struct pci_bus *bus; struct apple_pcie *priv; bool no_reassign_bus; bool mps_performance; };
-static int reads, disables, enables, sleep_disables, cg_enables, locks, warnings, infos, walks, ltr_calls;
+static int reads, disables, enables, sleep_disables, cg_enables, locks, warnings, infos, walks, ltr_calls, save_rp_caps_calls;
 static int common_ret, disable_ret, read_ret, last_enable_mask, last_sleep_mask;
 static u32 cap;
 static int apple_pcie_cfg_ecam_ops;
 static void mutex_lock(int *m) { assert(!*m); *m = 1; }
 static void mutex_unlock(int *m) { assert(*m); *m = 0; }
 static int apple_pcie_configure_default_ltr(struct pci_dev *p, void *data) { ltr_calls++; return 0; }
+static int apple_pcie_s2r_save_rp_caps(struct pci_dev *p, void *data) { save_rp_caps_calls++; return 0; }
 static void apple_pcie_t6050_enable_cg(struct apple_pcie_port *port) { cg_enables++; }
 static bool pci_is_root_bus(struct pci_bus *b) { return b->root; }
 static bool pci_is_pcie(struct pci_dev *p) { return p->pcie; }
@@ -96,7 +97,7 @@ static void pci_walk_bus(struct pci_bus *b, int (*fn)(struct pci_dev *, void *),
 /*PRODUCTION*/
 static void reset(void)
 {
-	reads = disables = enables = sleep_disables = cg_enables = locks = warnings = infos = walks = ltr_calls = 0;
+	reads = disables = enables = sleep_disables = cg_enables = locks = warnings = infos = walks = ltr_calls = save_rp_caps_calls = 0;
 	common_ret = disable_ret = read_ret = last_enable_mask = last_sleep_mask = 0;
 	cap = PCI_EXP_LNKCAP_CLKPM;
 }
@@ -120,7 +121,7 @@ int main(void)
 	}
 
 	/* apple_pcie_host_init + apple_pcie_adopted_configure_aspm cases */
-	struct hw_info hw = { false, false };
+	struct hw_info hw = { false, false, false };
 	struct apple_pcie_port port = { .idx = 0, .supports_clkreq = false };
 	struct apple_pcie pcie = { .hw = &hw, .lock = 0 };
 	pcie.ports.next = &port.entry; pcie.ports.prev = &port.entry;
@@ -130,7 +131,12 @@ int main(void)
 
 	/* Non-adopted, non-tunneled: walks bus for default LTR */
 	reset(); assert(apple_pcie_host_init(&platform, &bridge) == 0);
-	assert(walks == 1 && ltr_calls == 1 && !disables && !enables && !sleep_disables && !bridge.mps_performance);
+	assert(walks == 1 && ltr_calls == 1 && !save_rp_caps_calls && !disables && !enables && !sleep_disables && !bridge.mps_performance);
+
+	/* Non-adopted with s2r_keep_l1_2: also snapshots root-port caps */
+	reset(); hw.s2r_keep_l1_2 = true; assert(apple_pcie_host_init(&platform, &bridge) == 0);
+	assert(walks == 2 && ltr_calls == 1 && save_rp_caps_calls == 1 && !disables && !enables && !sleep_disables && !bridge.mps_performance);
+	hw.s2r_keep_l1_2 = false;
 
 	/* Tunneled: sets mps_performance; neither walk nor adopted config */
 	reset(); hw.tunneled = true; assert(apple_pcie_host_init(&platform, &bridge) == 0);
