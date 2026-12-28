@@ -346,6 +346,17 @@ static int cp_show(struct cp_panel *panel, u64 *genp)
 	return ret;
 }
 
+/*
+ * A display can keep the last request for its first frame on relight.
+ * With no captures left there will be no re-arm to replace it. Withdraw
+ * that request even while dark, but never clear a pending admission.
+ */
+static bool cp_needs_clear(const struct cp_panel *panel)
+{
+	lockdep_assert_held(&panel->lock);
+	return panel->sm.shown && !cp_sm_want(&panel->sm);
+}
+
 /* ctl held. Tell the handles holding @kinds that they are revoked. */
 static void cp_revoke(struct cp_panel *panel, u32 kinds)
 {
@@ -478,7 +489,7 @@ static void cp_event(struct work_struct *work)
 	unsigned int lost, ready, raise, policy, uncovered;
 	unsigned long flags;
 	u32 revoked;
-	bool lit, raised = false, rearm = false;
+	bool lit, clear, raised = false, rearm = false;
 
 	guard(mutex)(&panel->ctl);
 	if (cp_no_indicator(panel->provider)) {
@@ -541,10 +552,13 @@ static void cp_event(struct work_struct *work)
 		panel->ready_done = ready;
 		rearm |= cp_sm_ready(&panel->sm);
 	}
+	clear = cp_needs_clear(panel);
 	spin_unlock_irqrestore(&panel->lock, flags);
 
 	if (cp_mode_now() == CP_MODE_OFF)
 		return;
+	if (clear && panel->provider)
+		cp_show(panel, NULL);
 	/* Raised while dark: the captures it found are held only as the panel-off rule allows. */
 	if (raised && !lit) {
 		cp_dark(panel, false);
@@ -948,6 +962,7 @@ void capture_privacy_release(struct capture_privacy_handle *h)
 		spin_lock_irqsave(&panel->lock, flags);
 		/* A revoked kind was already taken off the panel's mask. */
 		show = !h->revoked && cp_sm_release(&panel->sm, h->kind);
+		show |= cp_needs_clear(panel);
 		spin_unlock_irqrestore(&panel->lock, flags);
 		if (show && panel->provider)
 			cp_show(panel, NULL);

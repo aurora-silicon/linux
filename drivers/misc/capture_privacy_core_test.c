@@ -632,6 +632,7 @@ static void cp_core_blank_revoke_policy(struct kunit *test)
 	capture_privacy_output_lost(&ctx->fake.p);
 	cp_drain(ctx);
 	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, 0U);
 	capture_privacy_release(h);
 }
 
@@ -709,6 +710,7 @@ static void cp_core_panel_off_raise_dark(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cp_panel_off_set("revoke", NULL), 0);
 	cp_drain(ctx);
 	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, 0U);
 	capture_privacy_release(h);
 }
 
@@ -993,6 +995,32 @@ static void cp_core_lost_cover(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->cover, CAPTURE_PRIVACY_COVER_DESKTOP);
 	KUNIT_EXPECT_FALSE(test, capture_privacy_kernel_covers(ctx->fw));
 	capture_privacy_release(h);
+}
+
+/* A provider can keep the last request for its first frame on relight. */
+static void cp_core_last_release_dark(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *cam, *mic;
+	unsigned int shows;
+
+	cp_lit(test, ctx);
+	cam = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(cam));
+	mic = cp_acq(ctx, CAPTURE_PRIVACY_MIC);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(mic));
+	capture_privacy_output_lost(&ctx->fake.p);
+	cp_drain(ctx);
+	shows = ctx->fake.shows;
+	capture_privacy_release(cam);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, shows);
+	capture_privacy_release(mic);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, shows + 1);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, 0U);
+	capture_privacy_output_ready(&ctx->fake.p);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, shows + 1);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, 0U);
 }
 
 /* A lit panel whose re-arm keeps failing with -ENODEV is revoked at the deadline. */
@@ -1632,6 +1660,7 @@ static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_raise_dark_desktop),
 	KUNIT_CASE(cp_core_raise_locked_desktop),
 	KUNIT_CASE(cp_core_lost_cover),
+	KUNIT_CASE(cp_core_last_release_dark),
 	KUNIT_CASE(cp_core_rearm_enodev_lit),
 	KUNIT_CASE(cp_core_async_admit),
 	KUNIT_CASE(cp_core_async_lost_during_wait),
