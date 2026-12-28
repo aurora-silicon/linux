@@ -12875,16 +12875,20 @@ static int apple_pcie_prepare(struct device *dev)
 static int apple_pcie_suspend(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+	int ret;
 
+	if (pcie && apple_pcie_s2r_reinit(pcie) &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
+	    pm_suspend_target_state != PM_SUSPEND_ON) {
+		ret = apple_pcie_hib_recheck_l1ss(pcie);
+		if (ret)
+			return ret;
+	}
 	if (pcie && !pcie->managed_sids && pcie->hw && pcie->hw->adopt_link &&
 	    pm_suspend_via_firmware() && !READ_ONCE(pcie->t6050_down)) {
 		pcie->t6050_early_tried = false;
 		apple_pcie_t6050_park_kept(pcie);
 	}
-	if (pcie && apple_pcie_s2r_reinit(pcie) &&
-	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
-	    pm_suspend_target_state != PM_SUSPEND_ON)
-		return apple_pcie_hib_recheck_l1ss(pcie);
 	return 0;
 }
 

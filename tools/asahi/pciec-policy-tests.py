@@ -3819,10 +3819,16 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
         'drop-suspend-l1ss-recheck': (
             'if (pcie && apple_pcie_s2r_reinit(pcie) &&\n'
             '\t    pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&\n'
-            '\t    pm_suspend_target_state != PM_SUSPEND_ON)\n'
-            '\t\treturn apple_pcie_hib_recheck_l1ss(pcie);',
-            'if (false)\n'
-            '\t\treturn apple_pcie_hib_recheck_l1ss(pcie);'),
+            '\t    pm_suspend_target_state != PM_SUSPEND_ON) {\n'
+            '\t\tret = apple_pcie_hib_recheck_l1ss(pcie);\n'
+            '\t\tif (ret)\n'
+            '\t\t\treturn ret;\n'
+            '\t}',
+            'if (false) {\n'
+            '\t\tret = apple_pcie_hib_recheck_l1ss(pcie);\n'
+            '\t\tif (ret)\n'
+            '\t\t\treturn ret;\n'
+            '\t}'),
         'drop-recheck-aspm-restore': (
             '\tif (ret && hw->restore_aspm_on_err)\n'
             '\t\tapple_pcie_hib_restore_aspm(parent, saved);',

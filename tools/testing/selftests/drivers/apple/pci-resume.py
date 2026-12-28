@@ -107,7 +107,16 @@ static int pm_runtime_resume(struct device *d) {
   kept_rpm_wakes++;
   return 0;
 }
-#define apple_pcie_hib_recheck_l1ss(p) 0
+static bool s2r_reinit_on;
+static unsigned int hib_rechecks;
+static int hib_recheck_err;
+static int stub_hib_recheck_l1ss(struct apple_pcie *p) {
+  hib_rechecks++;
+  if (p->t6050_parked || p->t6050_cold_lost)
+    return -ENODEV;
+  return hib_recheck_err;
+}
+#define apple_pcie_hib_recheck_l1ss(p) stub_hib_recheck_l1ss(p)
 #define apple_pcie_hib_resume(d, s, b) 0
 #define list_for_each_entry(p, head, field) for (p = ports; p < ports + 2; p++)
 #define dev_dbg(...) ((void)0)
@@ -264,7 +273,7 @@ static unsigned int radio_prepares, radio_completes;
 #define apple_pcie_radio_prepare(d) apple_radio_prepare(d)
 #define apple_radio_complete(d) (radio_completes++)
 #define apple_pcie_radio_complete(d) apple_radio_complete(d)
-#define apple_pcie_s2r_reinit(p) false
+#define apple_pcie_s2r_reinit(p) (s2r_reinit_on)
 #define apple_pcie_l1ss_hold(p) 0
 #define apple_pcie_l1ss_release(p) assert(0)
 #define disable_irq(n) assert(0)
@@ -1049,12 +1058,27 @@ int main(void) {
   pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
   assert(apple_pcie_suspend(NULL) == 0);
   assert(!host.t6050_parked && !kept_saves);
-  /* Deep sleep parks in suspend with valid config saved before SMC sleep. */
+  /* Deep sleep rechecks L1SS while port is live, then saves and parks. */
   pm_suspend_target_state = PM_SUSPEND_MEM;
+  s2r_reinit_on = true;
+  hib_rechecks = 0;
+  hib_recheck_err = 0;
   assert(apple_pcie_suspend(NULL) == 0);
+  assert(hib_rechecks == 1);
   assert(host.t6050_parked == BIT(1) && kept_saves == 2 && !kept_disconnects);
   assert(k_ep.state_saved && k_rp.state_saved && !host.t6050_replace);
   assert(kept_slot_refs == 0);
+  /* L1SS recheck failure aborts suspend before parking the kept port. */
+  host.t6050_parked = host.t6050_cold_lost = 0;
+  k_ep.state_saved = k_rp.state_saved = false;
+  kept_saves = 0;
+  hib_rechecks = 0;
+  hib_recheck_err = -EIO;
+  assert(apple_pcie_suspend(NULL) == -EIO);
+  assert(hib_rechecks == 1 && !host.t6050_parked && !kept_saves);
+  hib_recheck_err = 0;
+  assert(apple_pcie_suspend(NULL) == 0);
+  assert(host.t6050_parked == BIT(1) && kept_saves == 2);
   /* Aborted suspend (resume_early skipped): apple_pcie_resume() unparks once. */
   wakes = failures = irqs = 0;
   fail_link = false;
@@ -1076,6 +1100,7 @@ int main(void) {
   assert(host.t6050_parked == BIT(1) && kept_saves == 1 && kept_disconnects == 1);
   assert(!k_ep.state_saved && k_rp.state_saved && host.t6050_replace == BIT(1));
   assert(pci_dev_is_disconnected(&k_ep) && kept_slot_refs == 0);
+  s2r_reinit_on = false;
   bridge.bus = &root;
   puts("PASS pre-SMC kept-port save/park/wake/abort cases");
 }
