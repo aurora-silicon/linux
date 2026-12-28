@@ -11017,9 +11017,10 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only
- * unless opaque-X is verified for the build. The T6050, T8152 (J804) and
- * T8122 (J615) panels blend X as alpha too while offering XRGB (linux#4453,
- * linux#7914) and are verified to accept A352 0x4f on firmware 27.2.
+ * unless opaque-X is verified for the build. The T6050, T8152 (J804),
+ * T8122 (J615) and T6030 panels blend X as alpha too while offering XRGB
+ * (linux#4453, linux#7914) and are verified to accept A352 0x4f on firmware
+ * 27.2.
  * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
  * opt-in per verified chip.
  */
@@ -19164,6 +19165,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 	.s2r_layout = &dcp_s2r_t6030,
 	/* Firmware 27: the boot timing only, as on T6050, see dcp_mode_settable(). */
 	.only_120hz_modes = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
