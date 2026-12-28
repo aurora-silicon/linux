@@ -1215,7 +1215,13 @@
 	status = "okay";
 };
 
+/*
+ * NUB OCLA is an on-chip logic analyzer with no consumer here. macOS keeps
+ * it off (t8140_ps_aon_macos_off); drop apple,always-on so genpd does not
+ * force it active at boot and can power-gate it when unused.
+ */
 &ps_nub_ocla {
+	/delete-property/ apple,always-on;
 	status = "okay";
 };
 
