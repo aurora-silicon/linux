@@ -491,20 +491,7 @@ impl V27_2SocParams {
     pub(crate) const fn single_compute_queue(&self) -> bool {
         self.gpu_core_id == GPU_CORE_G13S
     }
-
-    /// How long the firmware waits for compute to make way for other work before it kills it, as
-    /// `populate_v27_2_globals()` sets it. This does not limit a command that nothing waits for.
-    pub(crate) const fn compute_kill_ms(&self) -> u32 {
-        if self.is_g13 {
-            G13_COMPUTE_KILL_MS
-        } else {
-            v27_2_abi::COMPUTE_KILL_TICKS * v27_2_abi::COMPUTE_WATCHDOG_TICK_MS
-        }
-    }
 }
-
-/// G13 firmware counts its compute timeouts in 1 ms ticks.
-const G13_COMPUTE_KILL_MS: u32 = 3000;
 
 pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 8] = [
     V27_2SocParams {
@@ -1895,16 +1882,6 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
     for (off, val) in v27_2_abi::GLOBALS_PROGRESS {
         if let Some(target) = layout.globals_at(off) {
             put_u32(data, target, val);
-        }
-    }
-    /* On G13 firmware 27.2, Globals +0x9c8 (cl_context_switch_timeout_ms) and +0x9cc
-     * (cl_kill_timeout_ms) count in 1 ms ticks rather than 4 ms ticks, so 750 kills
-     * legitimate 1.5 s compute dispatches under contention (`compute.starve` / `mix.wedge`). */
-    if soc.is_g13 {
-        for (off, val) in [(0x9c8usize, 2500u32), (0x9cc, G13_COMPUTE_KILL_MS)] {
-            if let Some(target) = layout.globals_at(off) {
-                put_u32(data, target, val);
-            }
         }
     }
     Ok(())
