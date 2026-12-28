@@ -1,0 +1,69 @@
+[
+    {
+        "ArchStdEvent": "BR_MIS_PRED"
+    },
+    {
+        "ArchStdEvent": "BR_PRED"
+    },
+    {
+        "ArchStdEvent": "BR_RETIRED"
+    },
+    {
+        "ArchStdEvent": "BR_MIS_PRED_RETIRED"
+    },
+    {
+        "EventCode": "0x088e",
+        "EventName": "INST_BRANCH_CALL",
+        "BriefDescription": "Retired calls."
+    },
+    {
+        "EventCode": "0x088f",
+        "EventName": "INST_BRANCH_RET",
+        "BriefDescription": "Retired returns."
+    },
+    {
+        "EventCode": "0x0890",
+        "EventName": "INST_BRANCH_TAKEN",
+        "BriefDescription": "Retired branches that were taken."
+    },
+    {
+        "EventCode": "0x0891",
+        "EventName": "INST_BRANCH_CALL_INDIR",
+        "BriefDescription": "Retired indirect calls. A subset of INST_BRANCH_CALL."
+    },
+    {
+        "EventCode": "0x0893",
+        "EventName": "INST_BRANCH_INDIR",
+        "BriefDescription": "Retired indirect branches, indirect calls included."
+    },
+    {
+        "EventCode": "0x0894",
+        "EventName": "INST_BRANCH_COND",
+        "BriefDescription": "Retired conditional branches: B.cond, CBZ, CBNZ, TBZ and TBNZ."
+    },
+    {
+        "EventCode": "0x08c5",
+        "EventName": "BRANCH_COND_MISPRED_NONSPEC",
+        "BriefDescription": "Retired conditional branches that were mispredicted."
+    },
+    {
+        "EventCode": "0x08c6",
+        "EventName": "BRANCH_INDIR_MISPRED_NONSPEC",
+        "BriefDescription": "Retired indirect branches that were mispredicted, calls and returns included."
+    },
+    {
+        "EventCode": "0x08c7",
+        "EventName": "BRANCH_BR_INDIR_MISPRED_NONSPEC",
+        "BriefDescription": "Retired indirect branches that were mispredicted, calls and returns not included."
+    },
+    {
+        "EventCode": "0x08c8",
+        "EventName": "BRANCH_RET_INDIR_MISPRED_NONSPEC",
+        "BriefDescription": "Retired returns that were mispredicted."
+    },
+    {
+        "EventCode": "0x08ca",
+        "EventName": "BRANCH_CALL_INDIR_MISPRED_NONSPEC",
+        "BriefDescription": "Retired indirect calls that were mispredicted."
+    }
+]

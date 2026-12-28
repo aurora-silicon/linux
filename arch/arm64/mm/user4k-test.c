@@ -45,6 +45,7 @@
 #include <vdso/datapage.h>
 #include <linux/umh.h>
 #include <linux/userfaultfd_k.h>
+#include <linux/vmalloc.h>
 #include <linux/uio.h>
 #include <linux/syscalls.h>
 
@@ -2307,6 +2308,76 @@ static void user4k_nonlinear_rmap_reuse_test(struct kunit *test)
 	folio_unlock(folio);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, mm_subpage_mapcount(c->slots[2]), 1);
+}
+
+static void user4k_nonlinear_referenced_single_vma_test(struct kunit *test)
+{
+	struct anon_slot_fixture *a = anon_slot_fixture_create(test);
+	struct anon_slot_fixture *b;
+	static const unsigned int phys_order[4] = { 0, 3, 1, 2 };
+	struct mm_subpage *slot;
+	struct folio *folio = NULL;
+	vma_flags_t flags;
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, a);
+	b = anon_slot_fixture_create_from(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	for (i = 0; i < 4; i++) {
+		slot = mm_subpage_alloc_at(a->pool, phys_order[i] * SZ_4K);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, slot);
+		if (!folio)
+			folio = mm_subpage_folio(slot);
+		KUNIT_EXPECT_PTR_EQ(test, mm_subpage_folio(slot), folio);
+		KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(a, i, slot), 0);
+	}
+	KUNIT_EXPECT_EQ(test, folio_mapcount(folio), 4);
+
+	/*
+	 * Multiple non-linear subpage slots mapped by the same VMA must count
+	 * as one referencing VMA so reclaim does not immediately activate
+	 * private COW-pooled folios on their first scan.
+	 */
+	folio_lock(folio);
+	ret = folio_referenced(folio, 1, NULL, &flags);
+	folio_unlock(folio);
+	KUNIT_EXPECT_EQ(test, ret, 1);
+
+	/* All four slots must still have their PTE young bits cleared. */
+	for (i = 0; i < 4; i++) {
+		spinlock_t *ptl;
+		pte_t *pte = test_mm_lookup(a->mm, TEST_VA + i * SZ_4K, &ptl);
+		bool young;
+
+		KUNIT_ASSERT_NOT_NULL(test, pte);
+		young = pte_young(ptep_get(pte));
+		pte_unmap_unlock(pte, ptl);
+		KUNIT_EXPECT_FALSE(test, young);
+	}
+
+	folio_lock(folio);
+	ret = folio_referenced(folio, 1, NULL, &flags);
+	folio_unlock(folio);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+
+	/* A second distinct VMA referencing the folio must still count >= 2. */
+	for (i = 0; i < 2; i++) {
+		unsigned long addr = TEST_VA + i * SZ_4K;
+		spinlock_t *ptl;
+		pte_t *pte = test_mm_lookup(a->mm, addr, &ptl);
+
+		KUNIT_ASSERT_NOT_NULL(test, pte);
+		set_pte_at(a->mm, addr, pte, pte_mkyoung(ptep_get(pte)));
+		pte_unmap_unlock(pte, ptl);
+	}
+	mm_subpage_get(a->slots[0]);
+	KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(b, 0, a->slots[0]), 0);
+
+	folio_lock(folio);
+	ret = folio_referenced(folio, 1, NULL, &flags);
+	folio_unlock(folio);
+	KUNIT_EXPECT_EQ(test, ret, 2);
 }
 
 static void user4k_dup_mmap_test(struct kunit *test)
@@ -5816,6 +5887,68 @@ static void user4k_insert_range_test(struct kunit *test)
 		kunit_release_action(test, user4k_vma_mm_free, mm);
 		KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), 1);
 		KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), 1);
+	}
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(user4k_vfree, vfree, const void *);
+
+/*
+ * vmalloc memory mapped the way videobuf2 does it for webcams: every user page
+ * has to be there, also when start and length are only 4K aligned.
+ */
+static void user4k_remap_vmalloc_test(struct kunit *test)
+{
+	unsigned int native;
+
+	for (native = 0; native < 2; native++) {
+		struct mm_struct *mm = native ? mm_alloc() : test_vma_mm(test);
+		void *data = vmalloc_user(2 * PAGE_SIZE);
+		unsigned long size, start, length, i;
+		struct vm_area_struct *vma;
+		int ret, too_long, offset;
+
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, user4k_vfree, data), 0);
+		KUNIT_ASSERT_NOT_NULL(test, mm);
+		if (native)
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, user4k_vma_mm_free, mm), 0);
+		size = mm_page_size(mm);
+		start = pmd_size_mm(mm) - size;
+		length = 2 * PAGE_SIZE - (native ? 0 : size);
+		vma = test_vma_add(mm, start, length, (struct vm_page_offset) {},
+				   VM_READ | VM_MAYREAD | VM_SHARED);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
+		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+		mmap_write_lock(mm);
+		ret = remap_vmalloc_range(vma, data, 0);
+		mmap_write_unlock(mm);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		for (i = 0; i < length; i += size)
+			KUNIT_EXPECT_EQ(test, pte_phys_mm(mm, test_fault_entry(test, mm, start + i)),
+					page_to_phys(vmalloc_to_page(data + i)) + offset_in_page(i));
+		KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_FILEPAGES), length / size);
+
+		/* One user page too many, and an offset @pgoff cannot express. */
+		start += 4 * PAGE_SIZE;
+		vma = test_vma_add(mm, start, 2 * PAGE_SIZE + size, (struct vm_page_offset) {},
+				   VM_READ | VM_MAYREAD | VM_SHARED);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
+		mmap_write_lock(mm);
+		too_long = remap_vmalloc_range(vma, data, 0);
+		mmap_write_unlock(mm);
+		KUNIT_EXPECT_EQ(test, too_long, -EINVAL);
+		if (!native) {
+			start += 4 * PAGE_SIZE;
+			vma = test_vma_add(mm, start, size,
+					   (struct vm_page_offset) { .offset = size },
+					   VM_READ | VM_MAYREAD | VM_SHARED);
+			KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
+			mmap_write_lock(mm);
+			offset = remap_vmalloc_range(vma, data, 0);
+			mmap_write_unlock(mm);
+			KUNIT_EXPECT_EQ(test, offset, -EINVAL);
+		}
+		kunit_release_action(test, user4k_vma_mm_free, mm);
 	}
 }
 
@@ -12635,7 +12768,7 @@ static void user64k_shmem_cold_promoted_test(struct kunit *test)
 	test_coarse_cold_shmem(test, true);
 }
 
-#if defined(CONFIG_FAILSLAB) && defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
+#if defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
 static void test_coarse_injection_off(void *unused)
 {
 	test_swap_control("--coarse-injection-off");
@@ -12645,20 +12778,24 @@ static void test_coarse_injection_off(void *unused)
 
 static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 {
-#if defined(CONFIG_FAILSLAB) && defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
+#if defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
 	unsigned int mode;
 
 	if (!test_coarse_swap_enabled(test))
 		return;
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, test_coarse_injection_off, NULL), 0);
-	for (mode = 0; mode < 3; mode++) {
+	/*
+	 * Sub-PMD shmem promotion no longer slab-allocates a collapse_control;
+	 * cover page-allocation failure (mode 0) and memcg charge failure (mode 1).
+	 */
+	for (mode = 0; mode < 2; mode++) {
 		struct file *file = test_cache_file(test, SZ_64K, false);
 		struct vm_area_struct *vma;
 		struct folio *folio;
 		phys_addr_t original[SZ_64K / PAGE_SIZE];
 		unsigned char *buffer;
 		loff_t pos = 0;
-		unsigned int i, pending = 0;
+		unsigned int i;
 		vm_fault_t result;
 		bool prior_fail;
 		char operation[80];
@@ -12666,7 +12803,7 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
 		/* Make the zero-limit charge case nonblocking and avoid an OOM kill. */
-		if (mode == 2)
+		if (mode == 1)
 			mapping_set_gfp_mask(file->f_mapping,
 				mapping_gfp_mask(file->f_mapping) & ~__GFP_DIRECT_RECLAIM);
 		buffer = kunit_kmalloc(test, SZ_64K, GFP_KERNEL);
@@ -12682,9 +12819,8 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 			original[i] = page_to_phys(&folio->page);
 			folio_put(folio);
 		}
-		if (mode < 2) {
-			KUNIT_ASSERT_EQ(test, test_swap_control(mode ? "--coarse-page-on" :
-								"--coarse-slab-on"), 0);
+		if (mode == 0) {
+			KUNIT_ASSERT_EQ(test, test_swap_control("--coarse-page-on"), 0);
 		} else {
 			snprintf(operation, sizeof(operation), "--coarse-memcg-enter=%d",
 				 task_pid_nr(current));
@@ -12697,13 +12833,9 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 
 			mmap_read_lock(vma->vm_mm);
 			prior_fail = current->make_it_fail;
-			if (!mode)
-				WRITE_ONCE(current->fail_nth, 1);
-			else if (mode == 1)
+			if (mode == 0)
 				current->make_it_fail = true;
 			result = vma->vm_ops->fault(&vmf);
-			pending = READ_ONCE(current->fail_nth);
-			WRITE_ONCE(current->fail_nth, 0);
 			current->make_it_fail = prior_fail;
 			mmap_read_unlock(vma->vm_mm);
 			/* Keep unexpected success safe for test cleanup. */
@@ -12715,7 +12847,7 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 		} else {
 			result = 0;
 		}
-		if (mode == 2) {
+		if (mode == 1) {
 			snprintf(operation, sizeof(operation), "--coarse-memcg-leave=%d",
 				 task_pid_nr(current));
 			leave = test_swap_control(operation);
@@ -12724,7 +12856,6 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 		}
 		KUNIT_ASSERT_EQ(test, enter, 0);
 		KUNIT_ASSERT_EQ(test, leave, 0);
-		KUNIT_EXPECT_EQ(test, pending, 0U);
 		KUNIT_ASSERT_TRUE(test, result & VM_FAULT_OOM);
 		for (i = 0; i < SZ_64K / PAGE_SIZE; i++) {
 			folio = filemap_get_folio(file->f_mapping, i);
@@ -12747,7 +12878,7 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 		kunit_info(test, "coarse allocation failure mode %u preserved data and recovered", mode);
 	}
 #else
-	kunit_skip(test, "requires slab/page fault injection and memcg");
+	kunit_skip(test, "requires page fault injection and memcg");
 #endif
 }
 
@@ -13565,7 +13696,7 @@ static void user64k_anon_swap_extent_test(struct kunit *test)
 		{
 			struct swap_io_ctx ctx = {};
 
-			__swap_writepage(&ctx, folio);
+			__swap_writeout(&ctx, folio);
 			swap_write_submit(&ctx);
 		}
 		folio_wait_writeback(folio);
@@ -15488,6 +15619,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_anon_rmap_test),
 	KUNIT_CASE(user4k_anon_fork_rmap_test),
 	KUNIT_CASE(user4k_nonlinear_rmap_reuse_test),
+	KUNIT_CASE(user4k_nonlinear_referenced_single_vma_test),
 	KUNIT_CASE(user4k_dup_mmap_test),
 	KUNIT_CASE(user4k_anon_root_lifetime_test),
 	KUNIT_CASE(user4k_data_tlb_batch_test),
@@ -15550,6 +15682,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_insert_fragment_test),
 	KUNIT_CASE(user16k_insert_shared_test),
 	KUNIT_CASE(user4k_insert_range_test),
+	KUNIT_CASE(user4k_remap_vmalloc_test),
 	KUNIT_CASE(user4k_pfn_offset_test),
 	KUNIT_CASE(user4k_remap_pfn_range_test),
 	KUNIT_CASE(user4k_iomem_access_test),

@@ -21,6 +21,7 @@
 #include <media/videobuf2-dma-contig.h>
 
 #include "avd.h"
+#include "avd-apple-t6040.h"
 #include "avd-inst.h"
 #include "avd-h264-params.h"
 #include "avd-h264-parse.h"
@@ -79,6 +80,7 @@ struct avd_bank {
 	bool busy;		/* a picture of this bank is not retired yet */
 	struct avd_frame *submitted; /* frame owning the final slice */
 	struct avd_buf *slices;
+	u8 *native_fp;
 	size_t slice_num;
 	size_t alloc_slice_num;
 	/* allocated size of the held slices */
@@ -996,6 +998,8 @@ static void avd_h264_stop(struct avd_ctx *ctx)
 		avd_buf_free(dev, &bank->bufs.ip_above);
 		avd_buf_free(dev, &bank->bufs.mv_above_info);
 		avd_h264_free_bank_slices(ctx, bank);
+		kvfree(bank->native_fp);
+		bank->native_fp = NULL;
 		kfree(bank->slices);
 	}
 
@@ -1065,19 +1069,14 @@ err_free_ctx:
 	return ret;
 }
 
-static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
+static int avd_h264_copy_ctrls(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
 	u32 dst_len;
 
-	avd_run_preamble(ctx, &run->base);
-
 	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
 	run->addresses.mv_color = run->base.y_out +
 				  avd_h264_mv_offset(ctx, dst_len);
-
-	if (run->base.setup_err)
-		return run->base.setup_err;
 
 	/*
 	 * The checks in avd_h264_run() and the builders must see the same
@@ -1124,6 +1123,15 @@ static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 		return -EINVAL;
 
 	return 0;
+}
+
+static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
+{
+	avd_run_preamble(ctx, &run->base);
+	if (run->base.setup_err)
+		return run->base.setup_err;
+
+	return avd_h264_copy_ctrls(ctx, run);
 }
 
 static int avd_h264_realloc_slices(struct avd_ctx *ctx, size_t max_slices)
@@ -1861,6 +1869,697 @@ static void avd_h264_submit(struct avd_ctx *ctx)
 			AVD_OP_EXEC_FIFO_MASK(ctx->dev->variant->fifo_slots),
 		ctx->dev->ctrl + ctx->dev->variant->submit_offset);
 }
+
+static void avd_h264_t6040_fill_scaling(u8 *scl,
+					const struct v4l2_ctrl_h264_pps *pps,
+					const struct v4l2_ctrl_h264_scaling_matrix *s)
+{
+	static const u8 map[16] = {
+		0,  8,	16, 24,
+		4,  12, 20, 28,
+		32, 40, 48, 56,
+		36, 44, 52, 60,
+	};
+	size_t off = 4;
+
+	for (int i = 0; i < 6; i++)
+		for (int j = 0; j < 16; j += 4, off += 4)
+			avd_t6040_put_le32(scl, off,
+					   AVD_SCALING_I3(s->scaling_list_4x4[i][j + 0]) |
+					   AVD_SCALING_I2(s->scaling_list_4x4[i][j + 1]) |
+					   AVD_SCALING_I1(s->scaling_list_4x4[i][j + 2]) |
+					   AVD_SCALING_I0(s->scaling_list_4x4[i][j + 3]));
+
+	/*
+	 * H264_SCL_DIMS sets bit 6 (8x8 matrix 0, intra Y at +0x64) and
+	 * bit 9 (8x8 matrix 3, inter Y at +0x124) for chroma_format_idc < 3.
+	 */
+	if (pps->flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE) {
+		for (int j = 0; j < 16; j++) {
+			avd_t6040_put_le32(scl, 0x64 + j * 4,
+					   AVD_SCALING_I3(s->scaling_list_8x8[0][map[j] + 0]) |
+					   AVD_SCALING_I2(s->scaling_list_8x8[0][map[j] + 1]) |
+					   AVD_SCALING_I1(s->scaling_list_8x8[0][map[j] + 2]) |
+					   AVD_SCALING_I0(s->scaling_list_8x8[0][map[j] + 3]));
+			avd_t6040_put_le32(scl, 0x124 + j * 4,
+					   AVD_SCALING_I3(s->scaling_list_8x8[1][map[j] + 0]) |
+					   AVD_SCALING_I2(s->scaling_list_8x8[1][map[j] + 1]) |
+					   AVD_SCALING_I1(s->scaling_list_8x8[1][map[j] + 2]) |
+					   AVD_SCALING_I0(s->scaling_list_8x8[1][map[j] + 3]));
+		}
+	} else {
+		for (int j = 0; j < ARRAY_SIZE(default_8x8_intra); j++)
+			avd_t6040_put_le32(scl, 0x64 + j * 4,
+					   default_8x8_intra[j]);
+		for (int j = 0; j < ARRAY_SIZE(default_8x8_inter); j++)
+			avd_t6040_put_le32(scl, 0x124 + j * 4,
+					   default_8x8_inter[j]);
+	}
+}
+
+static void avd_h264_t6040_fill_hdr(struct avd_ctx *ctx,
+				    struct avd_h264_run *run, u8 *fp,
+				    u32 frame_num)
+{
+	const struct v4l2_ctrl_h264_sps *sps = run->sps;
+	const struct v4l2_ctrl_h264_pps *pps = run->pps;
+	const struct v4l2_ctrl_h264_decode_params *decode = run->decode_params;
+	const struct v4l2_h264_dpb_entry *dpb = decode->dpb;
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct avd_decoded_buffer *dst, *ref;
+	u32 width = (sps->pic_width_in_mbs_minus1 + 1) * 16;
+	u32 height = (sps->pic_height_in_map_units_minus1 + 1) * 16;
+	u32 bytesperline = ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+	bool intra_header = avd_h264_intra_header(run);
+	bool use_scaling = (pps->flags & V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT) &&
+			   !avd_h264_scaling_is_flat(pps, run->scaling_matrix);
+	u8 *dim, *hdr, *bufs;
+	unsigned int i;
+
+	memset(fp, 0, AVD_T6040_H264_SLICES_OFF);
+
+	avd_t6040_put_le32(fp, AVD_T6040_FP_CODEC, AVD_T6040_CODEC_H264);
+	avd_t6040_put_le32(fp, AVD_T6040_FP_FRAME_NUM, frame_num);
+	fp[AVD_T6040_FP_FLAG0] = 1;
+	avd_t6040_put_le32(fp, AVD_T6040_H264_WORK_OFF, AVD_T6040_H264_WORKS_OFF);
+
+	dim = fp + AVD_T6040_H264_DIM_OFF;
+	avd_t6040_put_le32(dim, 0x00,
+			   AVD_HDR_HEIGHT((height - 1) >> 3) |
+			   AVD_HDR_WIDTH((width - 1) >> 3));
+	avd_t6040_put_le32(dim, 0x04,
+			   AVD_HDR_COMMON_CHROMA_FORMAT(sps->chroma_format_idc) |
+			   AVD_HDR_COMMON_BIT_DEPTH_L(sps->bit_depth_luma_minus8) |
+			   AVD_HDR_COMMON_BIT_DEPTH_C(sps->bit_depth_chroma_minus8) |
+			   AVD_HDR_COMMON_MIN_LUMA_CBS(1) |
+			   AVD_HDR_COMMON_LUMA_CBS(1) |
+			   H264_TRANSFORM_8X8_MODE(pps->flags &
+						   V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE) |
+			   AVD_HDR_COMMON_FLAG0(sps->flags &
+						V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE));
+
+	hdr = fp + AVD_T6040_H264_HDR_OFF;
+	avd_t6040_put_le32(hdr, 0x00,
+			   AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(ctx->decomp) |
+			   AVD_OP_HDR_FLAG_INTRA(intra_header) |
+			   AVD_OP_HDR_CONST | AVD_OP_HDR_FLAG_PIPE_STATE(1));
+	avd_t6040_put_le32(hdr, 0x04, AVD_HDR_CODEC_MODE(AVD_CODEC_H264));
+	avd_t6040_put_le32(hdr, 0x08,
+			   AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1));
+	avd_t6040_put_le32(hdr, 0x10,
+			   H264_FLAG_ENTROPY_CODING_MODE(pps->flags &
+							 V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE) |
+			   H264_FLAG_NOT_IDR(!intra_header) |
+			   h264_FLAG_CI_PRED(pps->flags &
+					     V4L2_H264_PPS_FLAG_CONSTRAINED_INTRA_PRED));
+	avd_t6040_put_le32(hdr, 0x14,
+			   AVD_HDR_H26X_QP_OFFSET_CB(pps->chroma_qp_index_offset) |
+			   AVD_HDR_H26X_QP_OFFSET_CR(pps->second_chroma_qp_index_offset));
+	if (use_scaling) {
+		avd_t6040_put_le32(hdr, 0x18, H264_SCL_DIMS);
+		avd_h264_t6040_fill_scaling(fp + AVD_T6040_H264_SCL1_OFF, pps,
+					    run->scaling_matrix);
+	}
+	avd_t6040_put_le32(hdr, 0x20,
+			   AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1));
+	avd_t6040_put_le32(hdr, 0x24,
+			   AVD_HDR_FEAT_H26X | AVD_HDR_FEAT_COMMON |
+			   AVD_HDR_FEAT_H264 | AVD_HDR_FEAT_PIPE_STATE_EN(1));
+
+	bufs = fp + AVD_T6040_H264_BUFS_OFF;
+	for (i = 0; i < AVD_T6040_FIFO_SLOTS; i++)
+		avd_t6040_put_iova_split(bufs, i * 4, 0x20c + i * 4,
+					 h264_ctx->b->bufs.inst.addr);
+
+	avd_t6040_put_iova_split(bufs, 0x78, 0x248, h264_ctx->b->bufs.pipe_state.addr);
+	for (i = 0; i < 4; i++)
+		avd_t6040_put_iova_split(bufs, 0x7c + i * 4, 0x24c + i * 4,
+					 h264_ctx->b->bufs.above_info.addr);
+	avd_t6040_put_iova_split(bufs, 0x8c, 0x25c, h264_ctx->b->bufs.ip_above.addr);
+	avd_t6040_put_iova_split(bufs, 0x90, 0x260, h264_ctx->b->bufs.lf_above.addr);
+	avd_t6040_put_iova_split(bufs, 0x94, 0x264, h264_ctx->b->bufs.lf_above_info.addr);
+	avd_t6040_put_iova_split(bufs, 0xa4, 0x274, h264_ctx->b->bufs.mv_above_info.addr);
+	avd_t6040_put_iova_split(bufs, 0xa8, 0x278, run->addresses.mv_color);
+
+	for (i = 0; i < 4; i++)
+		avd_t6040_put_iova_split(bufs, 0xac + i * 4, 0x27c + i * 4,
+					 run->base.comp_out + ctx->comp.offsets[i]);
+
+	avd_t6040_put_iova_split(bufs, 0x1fc, 0x38c, run->base.y_out);
+	avd_t6040_put_iova_split(bufs, 0x200, 0x390, run->base.uv_out);
+	avd_t6040_put_le32(bufs, 0x204, bytesperline);
+	avd_t6040_put_le32(bufs, 0x208, bytesperline);
+
+	if (!intra_header) {
+		unsigned int ref_idx = 0;
+
+		dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+		for (i = 0; i < ARRAY_SIZE(decode->dpb); i++) {
+			dma_addr_t addr;
+
+			if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID))
+				continue;
+			ref = avd_get_ref_buf(ctx, &dst->base.vb,
+					      dpb[i].reference_ts);
+			addr = vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
+			       ref->comp.start_offset;
+			avd_t6040_put_le32(bufs, 0xbc + ref_idx * 4,
+					   AVD_REF_NUM(run->num_valid - 1) |
+					   AVD_REF_FLAG_CONST |
+					   AVD_REF_FLAG_LONG(dpb[i].flags &
+							     V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) |
+					   AVD_REF_DELTA_POC(run->cur_poc -
+							     dpb[i].top_field_order_cnt));
+			avd_t6040_put_iova_split(bufs, 0xfc + ref_idx * 4, 0x28c + ref_idx * 4,
+						 addr + ctx->comp.offsets[0]);
+			avd_t6040_put_iova_split(bufs, 0x13c + ref_idx * 4, 0x2cc + ref_idx * 4,
+						 addr + ctx->comp.offsets[1]);
+			avd_t6040_put_iova_split(bufs, 0x17c + ref_idx * 4, 0x30c + ref_idx * 4,
+						 addr + ctx->comp.offsets[2]);
+			avd_t6040_put_iova_split(bufs, 0x1bc + ref_idx * 4, 0x34c + ref_idx * 4,
+						 addr + ctx->comp.offsets[3]);
+			ref_idx++;
+		}
+	}
+}
+
+static int avd_h264_t6040_fill_weights(u8 *dst_sl,
+				       const struct v4l2_ctrl_h264_pps *pps,
+				       const struct v4l2_ctrl_h264_slice_params *sl,
+				       const struct v4l2_ctrl_h264_pred_weights *weights)
+{
+	bool b_slice = sl->slice_type == V4L2_H264_SLICE_TYPE_B;
+	bool pred_weight_req = V4L2_H264_CTRL_PRED_WEIGHTS_REQUIRED(pps, sl);
+	bool default_weights = pps->weighted_bipred_idc == 2 && !pred_weight_req;
+	u32 luma_l2 = default_weights ? 0 : weights->luma_log2_weight_denom;
+	u32 chroma_l2 = default_weights ? 0 : weights->chroma_log2_weight_denom;
+	int luma_denom, chroma_denom;
+	unsigned int wp = 0;
+
+	avd_t6040_put_le32(dst_sl, 0x8c,
+			   AVD_OP_WEIGHTS_HDR |
+			   AVD_OP_WEIGHTS_HDR_FLAG1(default_weights) |
+			   AVD_OP_WEIGHTS_HDR_FLAG0(pred_weight_req) |
+			   AVD_OP_WEIGHTS_HDR_LUMA(luma_l2) |
+			   AVD_OP_WEIGHTS_HDR_CHROMA(chroma_l2) |
+			   (default_weights ? DEFAULT_WEIGHT_DENOM : 0));
+	if (!pred_weight_req)
+		return 0;
+
+	luma_denom = 1 << weights->luma_log2_weight_denom;
+	chroma_denom = 1 << weights->chroma_log2_weight_denom;
+
+	for (int y = 0; y < (b_slice ? 2 : 1); y++) {
+		const struct v4l2_h264_weight_factors *f = &weights->weight_factors[y];
+		int to = y == 0 ? sl->num_ref_idx_l0_active_minus1 :
+				  sl->num_ref_idx_l1_active_minus1;
+
+		for (int i = 0; i < to + 1; i++) {
+			if (f->luma_weight[i] != luma_denom || f->luma_offset[i] != 0) {
+				if (wp >= AVD_T6040_H264_MAX_WEIGHTS)
+					return -EINVAL;
+				avd_t6040_put_le32(dst_sl, 0x90 + wp * 4,
+						   AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(1) |
+						   AVD_OP_WEIGHTS_LIST_IDX(y) |
+						   AVD_OP_WEIGHTS_INDEX(i) |
+						   AVD_OP_WEIGHTS_WEIGHT(f->luma_weight[i]));
+				avd_t6040_put_le32(dst_sl, 0x210 + wp * 4,
+						   AVD_OP_OFFSETS |
+						   AVD_OP_OFFSETS_OFFSET(f->luma_offset[i]));
+				wp++;
+			}
+			if (f->chroma_weight[i][0] != chroma_denom || f->chroma_offset[i][0] ||
+			    f->chroma_weight[i][1] != chroma_denom || f->chroma_offset[i][1]) {
+				if (wp + 2 > AVD_T6040_H264_MAX_WEIGHTS)
+					return -EINVAL;
+				avd_t6040_put_le32(dst_sl, 0x90 + wp * 4,
+						   AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(2) |
+						   AVD_OP_WEIGHTS_LIST_IDX(y) |
+						   AVD_OP_WEIGHTS_INDEX(i) |
+						   AVD_OP_WEIGHTS_WEIGHT(f->chroma_weight[i][0]));
+				avd_t6040_put_le32(dst_sl, 0x210 + wp * 4,
+						   AVD_OP_OFFSETS |
+						   AVD_OP_OFFSETS_OFFSET(f->chroma_offset[i][0]));
+				wp++;
+				avd_t6040_put_le32(dst_sl, 0x90 + wp * 4,
+						   AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(3) |
+						   AVD_OP_WEIGHTS_LIST_IDX(y) |
+						   AVD_OP_WEIGHTS_INDEX(i) |
+						   AVD_OP_WEIGHTS_WEIGHT(f->chroma_weight[i][1]));
+				avd_t6040_put_le32(dst_sl, 0x210 + wp * 4,
+						   AVD_OP_OFFSETS |
+						   AVD_OP_OFFSETS_OFFSET(f->chroma_offset[i][1]));
+				wp++;
+			}
+		}
+	}
+	avd_t6040_put_le32(dst_sl, 0x88, wp);
+	return 0;
+}
+
+static int avd_h264_t6040_fill_slice(struct avd_ctx *ctx,
+				     struct avd_h264_run *run, u8 *fp,
+				     unsigned int s, dma_addr_t data_dma,
+				     u32 data_len, u8 bit_off)
+{
+	const struct v4l2_ctrl_h264_decode_params *decode = run->decode_params;
+	const struct v4l2_ctrl_h264_pps *pps = run->pps;
+	const struct v4l2_ctrl_h264_slice_params *sl = run->slice_params;
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct vb2_buffer *col = NULL;
+	bool b_slice = sl->slice_type == V4L2_H264_SLICE_TYPE_B;
+	bool col_intra = false;
+	u8 *dst_sl, *w;
+
+	if (s >= AVD_T6040_H264_MAX_SLICES)
+		return -EINVAL;
+
+	if (sl->slice_type != V4L2_H264_SLICE_TYPE_I)
+		h264_ctx->b->pending_intra = false;
+	if (b_slice) {
+		u64 ts = decode->dpb[sl->ref_pic_list1[0].index].reference_ts;
+		u32 gen;
+
+		col = avd_find_ref_gen(ctx, ts, &gen);
+		col_intra = col && avd_h264_ref_is_intra(ctx, col, gen);
+	}
+
+	dst_sl = fp + AVD_T6040_H264_SLICES_OFF +
+		 s * AVD_T6040_H264_SLICE_STRIDE;
+	memset(dst_sl, 0, AVD_T6040_H264_SLICE_STRIDE);
+
+	avd_t6040_put_le32(dst_sl, 0x04,
+			   AVD_OP_SL_REF |
+			   AVD_OP_SL_REF_FLAG_CABAC(sl->cabac_init_idc == 1) |
+			   AVD_OP_SL_REF_FLAG0(col_intra) |
+			   AVD_OP_SL_REF_FLAG1(sl->cabac_init_idc == 2) |
+			   AVD_OP_SL_REF_FLAG2(b_slice &&
+					       !(sl->flags &
+						 V4L2_H264_SLICE_FLAG_DIRECT_SPATIAL_MV_PRED)) |
+			   AVD_OP_SL_REF_NUM_L0(sl->num_ref_idx_l0_active_minus1) |
+			   AVD_OP_SL_REF_NUM_L1(sl->num_ref_idx_l1_active_minus1) |
+			   AVD_OP_SL_REF_SLICE_P(sl->slice_type ==
+						 V4L2_H264_SLICE_TYPE_P) |
+			   AVD_OP_SL_REF_SLICE_I(sl->slice_type ==
+						 V4L2_H264_SLICE_TYPE_I) |
+			   AVD_OP_SL_REF_SLICE_B(b_slice && !col_intra));
+
+	if (sl->slice_type == V4L2_H264_SLICE_TYPE_P || b_slice) {
+		unsigned int ref_pos = 0;
+		int ret;
+
+		for (u32 i = 0; i < sl->num_ref_idx_l0_active_minus1 + 1; i++) {
+			u8 slot = avd_h264_ref_slot(decode, sl->ref_pic_list0[i].index);
+
+			if (ref_pos >= 32)
+				return -EINVAL;
+			avd_t6040_put_le32(dst_sl, 0x08 + ref_pos++ * 4,
+					   AVD_OP_REF | AVD_OP_REF_LIST_IDX(0) |
+					   AVD_OP_REF_LOOP_IDX(i) |
+					   AVD_OP_REF_DBP_IDX(slot));
+		}
+		if (b_slice) {
+			for (u32 i = 0; i < sl->num_ref_idx_l1_active_minus1 + 1; i++) {
+				u8 slot = avd_h264_ref_slot(decode, sl->ref_pic_list1[i].index);
+
+				if (ref_pos >= 32)
+					return -EINVAL;
+				avd_t6040_put_le32(dst_sl, 0x08 + ref_pos++ * 4,
+						   AVD_OP_REF | AVD_OP_REF_LIST_IDX(1) |
+						   AVD_OP_REF_LOOP_IDX(i) |
+						   AVD_OP_REF_DBP_IDX(slot));
+			}
+		}
+
+		ret = avd_h264_t6040_fill_weights(dst_sl, pps, sl, run->pred_weights);
+		if (ret)
+			return ret;
+	}
+
+	avd_t6040_put_le32(dst_sl, 0x390,
+			   AVD_OP_QP |
+			   AVD_OP_QP_VAL(26 + pps->pic_init_qp_minus26 +
+					 sl->slice_qp_delta));
+	avd_t6040_put_le32(dst_sl, 0x394,
+			   AVD_OP_DBLK |
+			   AVD_OP_DBLK_FLAG_FULL_EN(sl->disable_deblocking_filter_idc == 0) |
+			   AVD_OP_DBLK_FLAG_EN(sl->disable_deblocking_filter_idc != 1) |
+			   AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
+			   AVD_OP_DBLK_OFF0(sl->slice_alpha_c0_offset_div2));
+
+	if (b_slice && !col_intra) {
+		dma_addr_t mv_color_addr = run->addresses.mv_color;
+
+		if (col)
+			mv_color_addr = vb2_dma_contig_plane_dma_addr(col, 0) +
+					avd_h264_mv_offset(ctx, col->planes[0].length);
+		avd_t6040_put_iova_split(dst_sl, 0x398, 0x3b8, mv_color_addr);
+	}
+
+	avd_t6040_put_le32(dst_sl, 0x39c,
+			   AVD_OP_CODED_DATA |
+			   AVD_OP_CODED_DATA_BIT_OFF(bit_off) |
+			   AVD_OP_CODED_DATA_ADDR(avd_t6040_hi10(data_dma)));
+
+	w = fp + AVD_T6040_H264_WORKS_OFF + s * AVD_T6040_H264_WORK_STRIDE;
+	memset(w, 0, AVD_T6040_H264_WORK_STRIDE);
+	avd_t6040_put_le16(w, 0x04, s);
+	avd_t6040_put_le16(w, 0x08, s);
+	avd_t6040_put_le16(w, 0x0e, s == 0 ? 1 : 0);
+	avd_t6040_put_le16(w, 0x16, avd_t6040_hi10(data_dma));
+	avd_t6040_put_le32(w, 0x18, (u32)data_dma);
+	avd_t6040_put_le32(w, 0x1c, data_len);
+	avd_t6040_put_le32(w, 0x24, sl->first_mb_in_slice);
+	return 0;
+}
+
+static int avd_h264_frame_prepare_frame(struct avd_ctx *ctx, struct avd_frame *f,
+					struct avd_h264_run *run)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct v4l2_h264_reflist_builder reflist_builder;
+	struct avd_h264_nalu nalu;
+	size_t max_slices, num_slices = 0, slice_idx = 0;
+	u32 payload_len, cursor = 0, last_mb = 0;
+	const u8 *data;
+	u8 *fp = f->fp->cpu;
+	bool is_idr = false;
+	int ret;
+
+	avd_h264_discard_held(ctx, run->base.bufs.dst);
+
+	if (run->base.bufs.src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF)
+		return -EINVAL;
+
+	payload_len = vb2_get_plane_payload(&run->base.bufs.src->vb2_buf, 0);
+	data = vb2_plane_vaddr(&run->base.bufs.src->vb2_buf, 0);
+	if (!data || !payload_len)
+		return -EINVAL;
+
+	max_slices = min_t(size_t, avd_h264_max_slices(run->sps),
+			   AVD_T6040_H264_MAX_SLICES);
+	while ((ret = avd_h264_next_frame_nalu(data, payload_len,
+					       run->start_code,
+					       &cursor, &nalu)) > 0) {
+		num_slices++;
+		if (num_slices > max_slices)
+			return -EINVAL;
+	}
+	if (ret < 0 || !num_slices)
+		return -EINVAL;
+
+	ret = avd_h264_pick_bank(ctx, run->base.bufs.dst);
+	if (ret)
+		return ret;
+
+	h264_ctx->b->monochrome = run->sps->chroma_format_idc == 0;
+
+	v4l2_h264_init_reflist_builder(&reflist_builder, run->decode_params,
+				       run->sps, run->decode_params->dpb);
+	run->num_valid = avd_h264_num_refs(run->decode_params);
+	run->cur_poc = reflist_builder.cur_pic_order_count;
+
+	v4l2_h264_build_p_ref_list(&reflist_builder, h264_ctx->reflists.p);
+	v4l2_h264_build_b_ref_lists(&reflist_builder, h264_ctx->reflists.b0,
+				    h264_ctx->reflists.b1);
+
+	cursor = 0;
+	while ((ret = avd_h264_next_frame_nalu(data, payload_len,
+					       run->start_code,
+					       &cursor, &nalu)) > 0) {
+		u32 slice_data_off;
+		u8 slice_bit_off;
+
+		if (slice_idx == 0)
+			is_idr = nalu.nal_unit_type == 5;
+		else if ((nalu.nal_unit_type == 5) != is_idr)
+			return -EINVAL;
+
+		ret = avd_h264_parse_slice_header(data + nalu.off, nalu.len,
+						  nalu.nal_ref_idc,
+						  nalu.nal_unit_type,
+						  run->sps, run->pps,
+						  run->decode_params,
+						  reflist_builder.num_valid,
+						  h264_ctx->reflists.p,
+						  h264_ctx->reflists.b0,
+						  h264_ctx->reflists.b1,
+						  &h264_ctx->params.slice_params,
+						  &h264_ctx->params.pred_weights,
+						  &slice_data_off,
+						  &slice_bit_off);
+		if (ret)
+			return ret;
+
+		if (!avd_h264_slice_order_supported(slice_idx, last_mb,
+						    run->slice_params->first_mb_in_slice) ||
+		    !avd_h264_refs_valid(run) ||
+		    !avd_h264_refs_backed(ctx, run))
+			return -EINVAL;
+
+		if (slice_idx == 0)
+			avd_h264_t6040_fill_hdr(ctx, run, fp, f->frame_num);
+
+		ret = avd_h264_t6040_fill_slice(ctx, run, fp, slice_idx,
+						run->base.coded_in + nalu.off + slice_data_off,
+						nalu.len - slice_data_off,
+						slice_bit_off);
+		if (ret)
+			return ret;
+
+		last_mb = run->slice_params->first_mb_in_slice;
+		slice_idx++;
+	}
+	if (ret < 0 || slice_idx != num_slices)
+		return -EINVAL;
+
+	avd_t6040_put_le16(fp, AVD_T6040_H264_NUM_SLICES, num_slices);
+	avd_t6040_put_le16(fp, AVD_T6040_H264_NUM_WORKS, num_slices);
+	h264_ctx->b->submitted = f;
+	f->dep = AVD_DEP_PREV_DONE;
+	return 0;
+}
+
+static int avd_h264_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct v4l2_h264_reflist_builder reflist_builder;
+	struct avd_h264_run run = {};
+	struct avd_h264_pic_size pic;
+	size_t held = h264_ctx->b->busy && !h264_ctx->b->submitted ?
+		      h264_ctx->b->slice_num : 0;
+	bool hold_buf, cavlc;
+	u32 payload_len, slice_idx;
+	const u8 *data;
+	u8 *fp;
+	int ret;
+
+	if (!f->fp || !f->fp->cpu || f->fp->size < AVD_T6040_H264_END)
+		return -EOPNOTSUPP;
+
+	avd_frame_run_init(ctx, f, &run.base);
+	if (run.base.setup_err)
+		return run.base.setup_err;
+
+	ret = avd_h264_copy_ctrls(ctx, &run);
+	if (ret)
+		goto err_abort;
+
+	ret = avd_h264_validate_sps(ctx, run.sps);
+	if (!ret)
+		ret = avd_check_run_image_fmt(ctx,
+					      avd_h264_sps_image_fmt(run.sps));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx,
+					(run.sps->pic_width_in_mbs_minus1 + 1) * 16,
+					(run.sps->pic_height_in_map_units_minus1 + 1) * 16 *
+					(run.sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY ?
+					 1 : 2));
+	if (!ret)
+		ret = avd_h264_validate_pps(ctx, run.pps);
+	if (!ret && !avd_h264_mode_supported(run.decode_mode, run.start_code))
+		ret = -EINVAL;
+	if (ret)
+		goto err_abort;
+
+	if (run.decode_mode == V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED) {
+		ret = avd_h264_frame_prepare_frame(ctx, f, &run);
+		if (ret)
+			goto err_abort;
+		return 0;
+	}
+
+	ret = avd_h264_validate_slice(ctx, run.slice_params);
+	if (ret)
+		goto err_abort;
+
+	if (!avd_h264_slice_order_supported(held, h264_ctx->b->last_mb,
+					    run.slice_params->first_mb_in_slice)) {
+		ret = -EINVAL;
+		goto err_abort;
+	}
+
+	pic = avd_h264_pic_size(run.sps, run.decode_params);
+	if (!avd_h264_slice_in_picture(&pic, run.sps, run.decode_params,
+				       run.slice_params->first_mb_in_slice) ||
+	    (held && !avd_h264_same_pic_size(&pic, &h264_ctx->b->pic))) {
+		ret = -EINVAL;
+		goto err_abort;
+	}
+
+	if (is_new_frame(run.slice_params)) {
+		ret = avd_h264_pick_bank(ctx, run.base.bufs.dst);
+		if (ret)
+			goto err_abort;
+		h264_ctx->b->pic = pic;
+	}
+
+	if (!avd_h264_held_dst_kept(ctx, h264_ctx->b, run.base.bufs.dst,
+				    is_new_frame(run.slice_params))) {
+		avd_h264_discard_held(ctx, run.base.bufs.dst);
+		ret = -EINVAL;
+		goto err_abort;
+	}
+
+	payload_len = vb2_get_plane_payload(&f->src->vb2_buf, 0);
+	data = vb2_plane_vaddr(&f->src->vb2_buf, 0);
+	if (!data || !avd_h264_find_slice_data(data, payload_len,
+					       avd_h264_header_len(&run),
+					       &run.slice_data_off)) {
+		ret = -EINVAL;
+		goto err_abort;
+	}
+
+	if (h264_ctx->b->slice_num >= AVD_T6040_H264_MAX_SLICES ||
+	    !avd_h264_slice_fits(run.sps, h264_ctx->b->slice_num,
+				 h264_ctx->b->slice_bytes, payload_len,
+				 ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].sizeimage)) {
+		ret = -EINVAL;
+		goto err_abort;
+	}
+
+	if (h264_ctx->b->slice_num >= h264_ctx->b->alloc_slice_num) {
+		ret = avd_h264_realloc_slices(ctx, avd_h264_max_slices(run.sps));
+		if (ret)
+			goto err_abort;
+	}
+
+	hold_buf = !!(f->src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF);
+	if (hold_buf) {
+		struct avd_buf *slice_buf =
+			&h264_ctx->b->slices[h264_ctx->b->slice_num];
+
+		if (!slice_buf->cpu || slice_buf->size < payload_len) {
+			ret = avd_buf_alloc(ctx->dev, slice_buf, payload_len);
+			if (ret)
+				goto err_abort;
+		}
+		memcpy(slice_buf->cpu, data, payload_len);
+		run.slice_addr = slice_buf->addr;
+	} else {
+		run.slice_addr = run.base.coded_in;
+	}
+	run.slice_len = payload_len;
+
+	v4l2_h264_init_reflist_builder(&reflist_builder, run.decode_params,
+				       run.sps, run.decode_params->dpb);
+	run.num_valid = avd_h264_num_refs(run.decode_params);
+	run.cur_poc = reflist_builder.cur_pic_order_count;
+
+	v4l2_h264_build_p_ref_list(&reflist_builder, h264_ctx->reflists.p);
+	v4l2_h264_build_b_ref_lists(&reflist_builder, h264_ctx->reflists.b0,
+				    h264_ctx->reflists.b1);
+
+	if (!avd_h264_refs_valid(&run) ||
+	    !avd_h264_refs_backed(ctx, &run) ||
+	    !avd_h264_held_refs_kept(ctx, h264_ctx->b, &run,
+				     is_new_frame(run.slice_params))) {
+		ret = -EINVAL;
+		goto err_abort;
+	}
+
+	slice_idx = h264_ctx->b->slice_num;
+	h264_ctx->b->slice_num++;
+	h264_ctx->b->last_mb = run.slice_params->first_mb_in_slice;
+	h264_ctx->b->slice_bytes += PAGE_ALIGN((size_t)payload_len);
+	h264_ctx->b->monochrome = run.sps->chroma_format_idc == 0;
+
+	/*
+	 * Single-slice pictures build straight into f->fp->cpu. Held
+	 * multi-slice pictures accumulate in bank->native_fp across slices
+	 * because each OUTPUT buffer retires its own frame slot, then copy
+	 * into the final slice's f->fp->cpu.
+	 */
+	if (hold_buf || slice_idx > 0) {
+		if (!h264_ctx->b->native_fp) {
+			h264_ctx->b->native_fp = kvzalloc(AVD_T6040_H264_END,
+							  GFP_KERNEL);
+			if (!h264_ctx->b->native_fp) {
+				ret = -ENOMEM;
+				goto err_abort;
+			}
+		}
+		fp = h264_ctx->b->native_fp;
+	} else {
+		fp = f->fp->cpu;
+	}
+
+	if (slice_idx == 0)
+		avd_h264_t6040_fill_hdr(ctx, &run, fp, f->frame_num);
+
+	cavlc = !(run.pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE);
+	ret = avd_h264_t6040_fill_slice(ctx, &run, fp, slice_idx,
+					run.slice_addr + run.slice_data_off,
+					run.slice_len - run.slice_data_off,
+					cavlc ? (run.slice_params->header_bit_size % 8) : 0);
+	if (ret)
+		goto err_abort;
+
+	if (hold_buf)
+		return 0;
+
+	if (fp != f->fp->cpu) {
+		size_t n = h264_ctx->b->slice_num;
+
+		memcpy(f->fp->cpu, fp,
+		       AVD_T6040_H264_SLICES_OFF + n * AVD_T6040_H264_SLICE_STRIDE);
+		memcpy((u8 *)f->fp->cpu + AVD_T6040_H264_WORKS_OFF,
+		       fp + AVD_T6040_H264_WORKS_OFF,
+		       n * AVD_T6040_H264_WORK_STRIDE);
+		fp = f->fp->cpu;
+		avd_t6040_put_le32(fp, AVD_T6040_FP_FRAME_NUM, f->frame_num);
+	}
+
+	avd_t6040_put_le16(fp, AVD_T6040_H264_NUM_SLICES, h264_ctx->b->slice_num);
+	avd_t6040_put_le16(fp, AVD_T6040_H264_NUM_WORKS, h264_ctx->b->slice_num);
+	h264_ctx->b->submitted = f;
+	f->dep = AVD_DEP_PREV_DONE;
+	return 0;
+
+err_abort:
+	avd_h264_abort_picture(ctx, f->dst);
+	return ret;
+}
+
+static int avd_h264_frame_pack_cmd(struct avd_ctx *ctx, struct avd_frame *f)
+{
+	u32 work_seq = (f->cmd[1] >> 16) & 0x3fU;
+
+	return avd_t6040_pack_h264_cmd(f->fp->cpu, f->fp->size, f->fp->addr,
+				       work_seq, f->cmd);
+}
+
+static void avd_h264_frame_retire(struct avd_ctx *ctx, struct avd_frame *f,
+				  enum vb2_buffer_state result)
+{
+	avd_h264_done(ctx, f->src, f->dst, result);
+}
+
+const struct avd_codec_frame_ops avd_h264_frame_ops = {
+	.prepare = avd_h264_frame_prepare,
+	.pack_cmd = avd_h264_frame_pack_cmd,
+	.retire = avd_h264_frame_retire,
+};
 
 const struct avd_coded_fmt_ops avd_h264_fmt_ops = {
 	.adjust_decoded_fmt = avd_h264_adjust_decoded_fmt,

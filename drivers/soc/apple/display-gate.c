@@ -68,6 +68,10 @@
  * T6031 boot the gate also logs what the boot loader handed over, so that
  * a boot whose handoff is refused still records what was missing.
  *
+ * T6034 (the M3 Max with 14 CPU cores) is served as T6031 is, with the same
+ * nodes and marker, its PMP values in /chosen/aurora,t6034-pmp, and only on
+ * the 27.2 images. Its external displays stay off.
+ *
  * On T6041 (the display coprocessor of the M4 Pro, apple,t6040) aura hands
  * over the DCP that iBoot leaves running. It marks the DCP, the display
  * subsystem and the DCP's piodma child with apple,t6041-handoff and names
@@ -322,6 +326,36 @@ static const struct gate_soc gate_t6031 __initconst = {
 	.fw_uuids = "t6031-fw-uuids",
 };
 
+/*
+ * T6034 (M3 Max with 14 CPU cores): the T6031 display block, PMP and power
+ * states at the same addresses, described by the T6031 device tree nodes and
+ * marked with the T6031 marker. The boot loader names its PMP values and
+ * image list after the chip. Only the 27.2 PMP image is taken. External
+ * displays stay off: the boot loader does not mark their firmware.
+ */
+static const struct gate_soc gate_t6034 __initconst = {
+	.machine = "apple,t6034",
+	.prefix = "apple-t6034-display: ",
+	.name = "T6034",
+	.dcp_compat = "apple,t6031-dcp",
+	.display_compat = "apple,t6031-display-subsystem",
+	.marker = "apple,t6031-handoff",
+	.pwrstate_compat = "apple,t6031-pmgr-pwrstate",
+	.dcp_full_name = "dcp@386c00000",
+	.pmp_values = "t6034-pmp",
+	.pmp_uuid = gate_t6031_pmp_uuid_27_2,
+	.report_compat = "apple,t6031-pmp-v2-report",
+	.disp_entry = "report@10",
+	.reuse_pmp = true,
+	.pmp_compat = "apple,t6031-pmp-v2",
+	.ans_entry = "report@21",
+	.dispext_entry = "report@11",
+	.ps_chain = { PMP_PS_DISP_FE, PMP_PS_DISP_CPU, PMP_PS_DISP_SYS },
+	.pmp_ps_any_pmgr = true,
+	.describe = true,
+	.fw_uuids = "t6034-fw-uuids",
+};
+
 static void __init gate_t6041_run(void);
 
 /*
@@ -375,6 +409,7 @@ static const struct gate_soc *const gate_socs[] __initconst = {
 	&gate_t6030,
 	&gate_t8122,
 	&gate_t6031,
+	&gate_t6034,
 	&gate_t6041,
 	&gate_t6041_max,
 	&gate_t8132,
@@ -2133,7 +2168,7 @@ static void __init gate_describe(void)
 /* The changeset that enabled the dcpext; only the KUnit test reverts it. */
 static struct of_changeset *gate_t8122_dcpext_cs __initdata;
 
-/* The most display crossbars a dcpext's routes switch (2 on T8122, 3 on T6031). */
+/* The most display crossbars a dcpext's routes switch (2 on T8122, up to 4 on T6031). */
 #define GATE_T8122_XBARS	4
 
 /*
@@ -2310,6 +2345,43 @@ static const char *__init gate_t8122_dcp_routes_bad(struct device_node *dcp,
 	return NULL;
 }
 
+/*
+ * The J516c HDMI tree lists four direct outputs followed by the two
+ * Thunderbolt DP IN outputs of each Type-C crossbar. Only the direct
+ * outputs own power states. Check each extra selector against its named
+ * provider before allowing the gate to enable the four physical switches.
+ */
+static __always_inline bool gate_t6031_dpin_valid(struct device_node *np,
+						  struct device_node *const *xbar)
+{
+	struct of_phandle_args args;
+	char name[24];
+	int port, pin, index;
+	bool valid;
+
+	for (port = 0; port < 3; port++) {
+		snprintf(name, sizeof(name), "typec%d", port);
+		index = of_property_match_string(np, "mux-control-names", name);
+		if (index != port + 1 || gate_node_in(xbar, index, xbar[index]))
+			return false;
+
+		for (pin = 0; pin < 2; pin++) {
+			snprintf(name, sizeof(name), "typec%d-dpin%d", port, pin);
+			index = of_property_match_string(np, "mux-control-names", name);
+			if (index != 4 + 2 * port + pin ||
+			    of_parse_phandle_with_args(np, "mux-controls", "#mux-control-cells",
+						       index, &args))
+				return false;
+			valid = args.np == xbar[port + 1] && args.args_count == 1 &&
+				args.args[0] == pin + 1;
+			of_node_put(args.np);
+			if (!valid)
+				return false;
+		}
+	}
+	return of_property_match_string(np, "mux-control-names", "dp-xbar") == 0;
+}
+
 static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_node *dcp)
 {
 	struct device_node *dcp_routes = NULL;
@@ -2323,6 +2395,7 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	struct of_changeset *cs;
 	const char *label;
 	bool is_t6031 = gate_soc == &gate_t6031;
+	bool has_dpin;
 	const char *ready_prop = is_t6031 ? "apple,t6031-dcpext-firmware-ready"
 					  : "apple,t8122-dcpext-firmware-ready";
 	int share_dart, ret, i, nxbar = 0;
@@ -2366,6 +2439,9 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 		goto put;
 	}
 	ret = of_count_phandle_with_args(np, "mux-controls", "#mux-control-cells");
+	has_dpin = is_t6031 && ret == 10;
+	if (has_dpin)
+		ret = 4;
 	if (ret != -ENOENT && (ret < 0 || ret > GATE_T8122_XBARS)) {
 		gate_ext_refuse(np, "its display crossbars are not described");
 		goto put;
@@ -2383,7 +2459,7 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 		if (!common[i])
 			break;
 	}
-	if (i < ret) {
+	if (i < ret || (has_dpin && !gate_t6031_dpin_valid(np, xbar))) {
 		gate_ext_refuse(np,
 				"a display crossbar or its ATC power state is not described, or the crossbar is not disabled");
 		goto put;

@@ -115,9 +115,56 @@ static void ave_dma_irq_counts_faults_test(struct kunit *test)
 	apple_ave_dma_detach(&dma);
 }
 
+static void ave_dma_irq_storm_guards_test(struct kunit *test)
+{
+	struct device *dev;
+	struct device_node *pd;
+	struct apple_ave_dma dma = {};
+	u32 *regs;
+
+	dev = kunit_device_register(test, "ave-dma-storm-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	pd = kunit_kzalloc(test, sizeof(*pd), GFP_KERNEL);
+	regs = kunit_kcalloc(test, 32, sizeof(*regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pd);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	of_node_init(pd);
+
+	raw_spin_lock_init(&dma.lock);
+	dma.dev = dev;
+	dma.base = (void __iomem *)regs;
+	dma.powered = true;
+	dma.faults = apple_ave_dma_faults_get(pd);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(dma.faults));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_ave_dma_put_faults,
+						  dma.faults),
+			0);
+
+	/* 0xffffffff bus read returns IRQ_NONE without MMIO write or fault count. */
+	regs[AVE_DMA_ERROR_STATUS / 4] = U32_MAX;
+	KUNIT_EXPECT_EQ(test, apple_ave_dma_irq(0, &dma), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, regs[AVE_DMA_ERROR_STATUS / 4], U32_MAX);
+	KUNIT_EXPECT_EQ(test, apple_ave_dma_fault_count(dma.faults), 0ULL);
+
+	/* Pending bit outside ACK mask records fault, avoids 0-ack write, returns IRQ_NONE. */
+	regs[AVE_DMA_ERROR_STATUS / 4] = AVE_DMA_ERROR_PENDING | BIT(0);
+	KUNIT_EXPECT_EQ(test, apple_ave_dma_irq(0, &dma), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, regs[AVE_DMA_ERROR_STATUS / 4],
+			(u32)(AVE_DMA_ERROR_PENDING | BIT(0)));
+	KUNIT_EXPECT_EQ(test, apple_ave_dma_fault_count(dma.faults), 1ULL);
+
+	/* Subsequent ackable fault clears PENDING and returns IRQ_HANDLED. */
+	regs[AVE_DMA_ERROR_STATUS / 4] = AVE_DMA_ERROR_PENDING | 0x4;
+	KUNIT_EXPECT_EQ(test, apple_ave_dma_irq(0, &dma), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, regs[AVE_DMA_ERROR_STATUS / 4], 0x4U);
+	KUNIT_EXPECT_EQ(test, apple_ave_dma_fault_count(dma.faults), 2ULL);
+}
+
 static struct kunit_case ave_dma_irq_test_cases[] = {
 	KUNIT_CASE(ave_dma_faults_registry_test),
 	KUNIT_CASE(ave_dma_irq_counts_faults_test),
+	KUNIT_CASE(ave_dma_irq_storm_guards_test),
 	{}
 };
 
