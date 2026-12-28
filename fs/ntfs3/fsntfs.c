@@ -1513,10 +1513,10 @@ int ntfs_write_bh(struct ntfs_sb_info *sbi, struct NTFS_RECORD_HEADER *rhdr,
 }
 
 /*
- * ntfs_read_write_run - Read/Write disk's page cache.
+ * ntfs_read_run - Read through disk's page cache.
  */
-int ntfs_read_write_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
-			void *buf, u64 vbo, size_t bytes, int wr)
+int ntfs_read_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
+		  void *buf, u64 vbo, size_t bytes)
 {
 	struct super_block *sb = sbi->sb;
 	struct address_space *mapping = sb->s_bdev->bd_mapping;
@@ -1558,13 +1558,8 @@ int ntfs_read_write_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
 			op = bytes;
 
 		kaddr = kmap_local_folio(folio, 0);
-		if (wr) {
-			memcpy(kaddr + off, buf, op);
-			folio_mark_dirty(folio);
-		} else {
-			memcpy(buf, kaddr + off, op);
-			flush_dcache_folio(folio);
-		}
+		memcpy(buf, kaddr + off, op);
+		flush_dcache_folio(folio);
 		kunmap_local(kaddr);
 		folio_put(folio);
 
@@ -1593,6 +1588,55 @@ int ntfs_read_write_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
 		lbo = ((u64)lcn << cluster_bits);
 		len = ((u64)clen << cluster_bits);
 	}
+}
+
+/*
+ * ntfs_bio_write_pages - Write pages of a file straight to its clusters.
+ *
+ * Does not go through the page cache of the block device, so nothing is left
+ * there to be written over a later change, and nothing next to the clusters is
+ * touched.  @vbo is aligned to a page.
+ */
+int ntfs_bio_write_pages(struct ntfs_sb_info *sbi, const struct runs_tree *run,
+			 struct page **pages, u64 vbo, u32 bytes)
+{
+	struct block_device *bdev = sbi->sb->s_bdev;
+	u32 pos = 0, end = bytes;
+	int err = 0;
+
+	/* Only whole sectors can be written. Fill the last one with zeros. */
+	bytes = ALIGN(end, bdev_logical_block_size(bdev));
+	if (bytes > end)
+		memzero_page(pages[end >> PAGE_SHIFT], offset_in_page(end),
+			     bytes - end);
+
+	while (pos < bytes && !err) {
+		u32 nr = DIV_ROUND_UP(bytes, PAGE_SIZE) - (pos >> PAGE_SHIFT);
+		struct bio *bio;
+		u64 lbo, len;
+
+		err = ntfs_vbo_to_lbo(sbi, run, vbo + pos, &lbo, &len);
+		if (err)
+			break;
+		if (lbo == -1)
+			return -EINVAL;
+
+		len = min_t(u64, len, bytes - pos);
+		bio = bio_alloc(bdev, nr, REQ_OP_WRITE, GFP_NOFS);
+		bio->bi_iter.bi_sector = lbo >> SECTOR_SHIFT;
+		while (len) {
+			u32 off = offset_in_page(pos);
+			u32 add = min_t(u64, len, PAGE_SIZE - off);
+
+			__bio_add_page(bio, pages[pos >> PAGE_SHIFT], add, off);
+			pos += add;
+			len -= add;
+		}
+		err = submit_bio_wait(bio);
+		bio_put(bio);
+	}
+
+	return err;
 }
 
 /*
