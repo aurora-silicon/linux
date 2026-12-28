@@ -6788,11 +6788,34 @@ static int atcphy_cio_dp_power_on(struct phy *phy)
 	return ret;
 }
 
+static bool atcphy_suspend_via_firmware(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(atcphy_suspend_via_firmware);
+	return pm_suspend_via_firmware();
+}
+
+/*
+ * Display deactivation is not a cable change. Let Type-C release the
+ * shared lane first: parking it powers off the SuperSpeed root port
+ * and disconnects the whole hub, including any mounted storage.
+ */
+static bool atcphy_cio_dp_keep_usb3(struct apple_atcphy *atcphy)
+{
+	lockdep_assert_held(&atcphy->lock);
+	/* A firmware sleep loses the common block, so it cannot stay parked. */
+	return atcphy->dp_usb3_wanted && atcphy->dp_usb3_active &&
+	       !atcphy_suspend_via_firmware();
+}
+
 static int atcphy_cio_dp_power_off(struct phy *phy)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
 	int ret;
 
+	scoped_guard(mutex, &atcphy->lock) {
+		if (atcphy_cio_dp_keep_usb3(atcphy))
+			return -EBUSY;
+	}
 	ret = atcphy_cio_dp_usb3_stop(atcphy);
 	if (ret)
 		return ret;
@@ -8202,21 +8225,19 @@ static int atcphy_cio_dp_set_mode(struct phy *phy, enum phy_mode mode, int submo
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
 
-	if (mode == PHY_MODE_DP) {
-		scoped_guard(mutex, &atcphy->lock)
-			atcphy->dp_lanes = submode;
-		if (submode == 2)
-			return atcphy_cio_dp_usb3_sync(atcphy);
-		return atcphy_cio_dp_usb3_stop(atcphy);
-	}
+	if (mode == PHY_MODE_INVALID)
+		submode = 0;
+	else if (mode != PHY_MODE_DP)
+		return -EOPNOTSUPP;
 
-	if (mode == PHY_MODE_INVALID) {
-		scoped_guard(mutex, &atcphy->lock)
-			atcphy->dp_lanes = 0;
-		return atcphy_cio_dp_usb3_stop(atcphy);
+	scoped_guard(mutex, &atcphy->lock) {
+		if (submode != 2 && atcphy_cio_dp_keep_usb3(atcphy))
+			return -EBUSY;
+		atcphy->dp_lanes = submode;
 	}
-
-	return -EOPNOTSUPP;
+	if (submode == 2)
+		return atcphy_cio_dp_usb3_sync(atcphy);
+	return atcphy_cio_dp_usb3_stop(atcphy);
 }
 
 static bool atcphy_cio_mode_uses_pipe(const struct apple_atcphy *atcphy, enum atcphy_mode mode)
@@ -10747,9 +10768,11 @@ static int atcphy_suspend(struct device *dev)
 static bool atcphy_t8152_resume_fw(struct apple_atcphy *atcphy)
 {
 	if (atcphy->hw->gen != ATCPHY_GENERATION_T8152 ||
-	    !pm_resume_via_firmware() || !atcphy->regs.pipehandler)
+	    !atcphy_resume_via_firmware() || !atcphy->regs.pipehandler)
 		return false;
 
+	/* Keep Type-C demand, but the shared lane needs programming again. */
+	atcphy->dp_usb3_active = false;
 	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF) {
 		atcphy->mode = APPLE_ATCPHY_MODE_OFF;
 		atcphy->mode_dirty = true;

@@ -81,6 +81,8 @@ struct t8152_atc_port {
 	void __iomem *dp_clock;
 	bool swap;
 	bool active;
+	bool dp_parked;
+	bool parked_swap;
 	bool route_started;
 	u32 link_rate;
 	u32 lanes, next_lanes;
@@ -510,6 +512,7 @@ static int atc_power_down_common(struct t8152_display *disp,
 		return power_ret;
 	}
 	atc->active = false;
+	atc->dp_parked = false;
 	return ret;
 }
 
@@ -523,8 +526,17 @@ static int atc_activate(struct t8152_display *disp)
 
 	if (READ_ONCE(owners->owner[atc->index]) != disp->dev)
 		return -EBUSY;
-	if (atc->active)
-		return 0;
+	if (atc->active) {
+		if (!atc->dp_parked)
+			return 0;
+		/* The two-lane link kept the common block and AUX powered. */
+		if (atc->lanes != 2 || atc->swap != atc->parked_swap)
+			return -EBUSY;
+		ret = atc_dp_start(disp, atc, 1);
+		if (!ret)
+			atc->dp_parked = false;
+		return ret;
+	}
 	if (!atc->tunable[0] || !atc->tunable[1])
 		return -EOPNOTSUPP;
 	/* -EBUSY while the PHY runs USB4 */
@@ -614,6 +626,24 @@ static int atc_deactivate(struct t8152_display *disp)
 		return 0;
 	/* Park any Pin B/D/F USB3 lane before tearing down the common block. */
 	ret = atc_phy_set_mode_ext(atc->phy, PHY_MODE_INVALID, 0);
+	if (ret == -EBUSY && (atc->dp_parked || atc->lanes == 2)) {
+		if (atc->dp_parked)
+			return 0;
+
+		/*
+		 * USB3 still needs its PMA and the common block. Stop
+		 * only the display lanes, as for a link rate change.
+		 * Keep ownership until Type-C releases the shared PHY.
+		 */
+		if (atc->link_rate) {
+			ret = atc_dp_stop(disp, atc);
+			if (ret)
+				return ret;
+		}
+		atc->parked_swap = atc->swap;
+		atc->dp_parked = true;
+		return 0;
+	}
 	if (ret && ret != -EOPNOTSUPP) {
 		dev_err(disp->dev, "ATC%u: USB3 lane park failed: %d\n",
 			atc->index, ret);
@@ -799,6 +829,18 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 	struct t8152_atc_owners *owners = atc_get_owners(atc);
 	int ret = 0;
 
+	/*
+	 * A dock can leave after its monitor went dark. There is no
+	 * second HPD edge to drive KMS teardown. Retry while parked,
+	 * before taking the lock that deactivation takes on release.
+	 * The PHY keeps refusing shutdown while USB3 needs the port.
+	 */
+	if (atc->cur->dp_parked) {
+		ret = atc_deactivate(disp);
+		if (ret)
+			return ret;
+	}
+
 	mutex_lock(&owners->lock);
 	atc_release_pending_next_locked(disp, atc);
 	/* Keep a monitor on its controller, including while userspace blanks it. */
@@ -819,6 +861,9 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 			atc->cur->hpd_seq = seq;
 		}
 		if (ret)
+			goto out;
+		/* Leave other ports for a controller that can drive them. */
+		if (atc->cur->dp_parked)
 			goto out;
 		/* Unplug powers down in KMS; release on the next poll. */
 		if (!atc->cur->active)
@@ -860,6 +905,8 @@ static int atc_select(struct t8152_display *disp)
 		ret = atc_deactivate(disp);
 		if (ret)
 			return ret;
+		if (atc->cur->active)
+			return -EBUSY;
 	}
 	mutex_lock(&owners->lock);
 	if (owners->owner[atc->cur->index] == disp->dev)
@@ -1231,6 +1278,7 @@ struct t8152_atc_test_ctx {
 	int phy_mode_dp_calls;
 	int phy_mode_invalid_calls;
 	int phy_mode_dp_ret;
+	int phy_mode_invalid_ret;
 };
 
 static struct t8152_atc_test_ctx *atc_test_ctx(void)
@@ -1308,7 +1356,7 @@ static int atc_test_phy_set_mode_ext(struct phy *phy, enum phy_mode mode,
 
 	if (mode == PHY_MODE_INVALID) {
 		ctx->phy_mode_invalid_calls++;
-		return 0;
+		return ctx->phy_mode_invalid_ret;
 	}
 	if (mode == PHY_MODE_DP) {
 		ctx->phy_mode_dp_calls++;
@@ -1560,10 +1608,93 @@ static void t8152_atc_activate_failure_rollback_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 3);
 }
 
+static void t8152_atc_shared_usb3_test(struct kunit *test)
+{
+	struct t8152_atc_test_ctx *ctx = atc_test_setup(test);
+	struct t8152_display disp = {};
+	struct t8152_atc *atc;
+	bool flipped;
+	static const __be32 empty_tunable[1];
+
+	disp.dev = kunit_device_register(test, "t8152-atc-usb3");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, disp.dev);
+	atc = kunit_kzalloc(test, sizeof(*atc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, atc);
+	atc->owners = &ctx->owners;
+	atc->nports = 2;
+	atc->port[1].index = 1;
+	atc->cur = &atc->port[0];
+	atc->cur->lanes = 2;
+	atc->cur->active = true;
+	atc->cur->link_rate = atc_rates[1];
+	atc->next = atc->cur;
+	disp.phy_priv = atc;
+	ctx->owners.owner[0] = disp.dev;
+	ctx->phy_mode_invalid_ret = -EBUSY;
+
+	KUNIT_EXPECT_EQ(test, atc_deactivate(&disp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->dp_stop_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 0);
+	KUNIT_EXPECT_TRUE(test, atc->cur->active);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->owners.owner[0], disp.dev);
+	KUNIT_EXPECT_EQ(test, atc_deactivate(&disp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->dp_stop_calls, 1);
+	atc->cur->swap = true;
+	KUNIT_EXPECT_EQ(test, atc_activate(&disp), -EBUSY);
+	atc->cur->swap = false;
+	KUNIT_EXPECT_EQ(test, atc_activate(&disp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->dp_start_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_on_calls, 0);
+	KUNIT_EXPECT_EQ(test, atc->cur->link_rate, atc_rates[1]);
+
+	/* Switching ports must not abandon the old powered PHY. */
+	atc->next = &atc->port[1];
+	KUNIT_EXPECT_EQ(test, atc_select(&disp), -EBUSY);
+	KUNIT_EXPECT_PTR_EQ(test, atc->cur, &atc->port[0]);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 0);
+
+	/* Leave another monitor for a free controller while parked. */
+	KUNIT_ASSERT_TRUE(test, atc->cur->dp_parked);
+	ctx->sink[1] = 1;
+	KUNIT_EXPECT_EQ(test, atc_detect(&disp, &flipped), 0);
+	KUNIT_EXPECT_NULL(test, ctx->owners.owner[1]);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->owners.owner[0], disp.dev);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 0);
+
+	/* Orientation can publish four lanes before USB3 lets go. */
+	atc->cur->next_lanes = 4;
+	atc_set_orientation(&disp, atc->cur->swap);
+	KUNIT_EXPECT_EQ(test, atc_detect(&disp, &flipped), 0);
+	KUNIT_EXPECT_TRUE(test, atc->cur->dp_parked);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 0);
+
+	/* The dock leaves after HPD went low. No second falling edge. */
+	ctx->sink[1] = 0;
+	ctx->phy_mode_invalid_ret = 0;
+	for (int i = 0; i < 5; i++)
+		KUNIT_EXPECT_EQ(test, atc_detect(&disp, &flipped), 0);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 1);
+	KUNIT_EXPECT_FALSE(test, atc->cur->active);
+	KUNIT_EXPECT_FALSE(test, atc->cur->dp_parked);
+	KUNIT_EXPECT_NULL(test, ctx->owners.owner[0]);
+
+	/* Reconnect the two-lane dock with the plug reversed. */
+	ctx->sink[0] = 1;
+	KUNIT_ASSERT_EQ(test, atc_detect(&disp, &flipped), 1);
+	atc->cur->tunable[0] = empty_tunable;
+	atc->cur->tunable[1] = empty_tunable;
+	atc->cur->next_lanes = 2;
+	atc_set_orientation(&disp, true);
+	KUNIT_EXPECT_EQ(test, atc_activate(&disp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_on_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->dp_start_calls, 2);
+}
+
 static struct kunit_case t8152_atc_test_cases[] = {
 	KUNIT_CASE(t8152_atc_unbind_releases_owner_and_phy_test),
 	KUNIT_CASE(t8152_atc_pending_next_owner_release_test),
 	KUNIT_CASE(t8152_atc_activate_failure_rollback_test),
+	KUNIT_CASE(t8152_atc_shared_usb3_test),
 	{}
 };
 
