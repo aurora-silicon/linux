@@ -11,6 +11,7 @@
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 #include "centauri_t6050.h"
+#include "../centauri_ftab.h"
 
 struct cen_buffer {
 	struct list_head list;
@@ -57,40 +58,13 @@ static struct cen_buffer *buffer_alloc(struct centauri_t6050 *c, unsigned int fu
 	return buffer;
 }
 
-static int ftab_entry(const void *image, size_t size, const char tag[4],
-		     u32 *offset, u32 *length, bool sparse)
-{
-	u32 count, i, off, len;
-	const u8 *table = image;
-
-	if (size < 0x30 || memcmp(table + 0x24, "ftab", 4))
-		return -EINVAL;
-	count = get_unaligned_le32(table + 0x28);
-	if (!count || count > 256 || 0x30 + count * 16 > size)
-		return -EINVAL;
-	for (i = 0; i < count; i++) {
-		const u8 *entry = table + 0x30 + 16 * i;
-
-		if (memcmp(entry, tag, 4))
-			continue;
-		off = get_unaligned_le32(entry + 4);
-		len = get_unaligned_le32(entry + 8);
-		if (off < 0x30 + count * 16 || !len || (u64)off + len > (sparse ? SZ_64M : size))
-			return -EINVAL;
-		*offset = off;
-		*length = len;
-		return 0;
-	}
-	return -ENOENT;
-}
-
 static int secondary_init(struct centauri_t6050 *c)
 {
 	u32 offset, length, count, i, required;
 	const u8 *seed;
 	int ret;
 
-	ret = ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
+	ret = centauri_ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
 	if (ret)
 		return ret;
 	seed = c->firmware + offset;
@@ -286,7 +260,7 @@ static int memswap_handoff(struct centauri_t6050 *c, unsigned int function, cons
 	u32 offset, size;
 	int ret;
 
-	ret = ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
+	ret = centauri_ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
 	if (ret)
 		return ret;
 	working = buffer_alloc(c, function, size);

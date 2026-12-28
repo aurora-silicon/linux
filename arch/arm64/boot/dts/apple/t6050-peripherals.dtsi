@@ -7,70 +7,77 @@
  * states, and the video decoder's DART (dart-avd0). t6050-ultra.dtsi describes the same
  * nodes for the J775D; on a one-die part they stay disabled with the rest of the inventory.
  */
+#ifdef T6050_J775C
+/* The J775c's tree has this block on die 0's bus. */
+&die0 {
+#else
 / {
-	soc@2308000000 {
+	media_bus: soc@2308000000 {
 		compatible = "simple-bus";
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges = <0x23 0x08000000 0x23 0x08000000 0x0 0x1404000>,
 			 <0x23 0x80600000 0x23 0x80600000 0x0 0xc000>;
 		nonposted-mmio;
+	};
+};
 
-		pmgr4: power-management@2380600000 {
-			compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
-			reg = <0x23 0x80600000 0x0 0xc000>;
-			#address-cells = <1>;
-			#size-cells = <1>;
-			status = "disabled";
+&media_bus {
+#endif
+	pmgr4: power-management@2380600000 {
+		compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+		reg = <0x23 0x80600000 0x0 0xc000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		status = "disabled";
 
-			ps_fab1_soc: power-controller@1b0 {
-				compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-				reg = <0x1b0 4>;
-				label = "fab1_soc";
-				#power-domain-cells = <0>;
-				#reset-cells = <0>;
-				status = "disabled";
-			};
-
-			ps_avd_sys: power-controller@1d8 {
-				compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-				reg = <0x1d8 4>;
-				label = "avd_sys";
-				#power-domain-cells = <0>;
-				#reset-cells = <0>;
-				power-domains = <&ps_fab1_soc>;
-				status = "disabled";
-			};
-		};
-
-		/*
-		 * The video decoder (avd0): the M5's (T8142) Hibiscus layout. ADT reg[0]
-		 * 0x2108000000 + 0x1404000 at the arm-io offset; CM3 code and SRAM 0x14000
-		 * each, mailbox at +0x10a8000, ctrl at +0x1100000; IRQs 2417/2418.
-		 */
-		avd: avd@2309080000 {
-			compatible = "apple,t6050-avd", "apple,t8142-avd";
-			interrupts = <AIC_IRQ 0 2417 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 2418 IRQ_TYPE_LEVEL_HIGH>;
-			power-domains = <&ps_avd_sys>;
-			resets = <&ps_avd_sys>;
-			reg = <0x23 0x09080000 0x0 0x14000>,
-			      <0x23 0x09094000 0x0 0x14000>,
-			      <0x23 0x090a8000 0x0 0x4000>,
-			      <0x23 0x09100000 0x0 0x10000>;
-			reg-names = "code", "sram", "mbox", "ctrl";
-			iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+		ps_fab1_soc: power-controller@1b0 {
+			compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+			reg = <0x1b0 4>;
+			label = "fab1_soc";
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
 			status = "disabled";
 		};
 
-		avd_dart: iommu@2309020000 {
-			compatible = "apple,t6050-dart", "apple,t8110-dart";
-			reg = <0x23 0x09020000 0x0 0x20000>;
-			#iommu-cells = <1>;
-			interrupts = <AIC_IRQ 0 2424 IRQ_TYPE_LEVEL_HIGH>;
-			power-domains = <&ps_avd_sys>;
+		ps_avd_sys: power-controller@1d8 {
+			compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+			reg = <0x1d8 4>;
+			label = "avd_sys";
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			power-domains = <&ps_fab1_soc>;
 			status = "disabled";
 		};
+	};
+
+	/*
+	 * The video decoder (avd0): the M5's (T8142) Hibiscus layout. ADT reg[0]
+	 * 0x2108000000 + 0x1404000 at the arm-io offset; CM3 code and SRAM 0x14000
+	 * each, mailbox at +0x10a8000, ctrl at +0x1100000; IRQs 2417/2418.
+	 */
+	avd: avd@2309080000 {
+		compatible = "apple,t6050-avd", "apple,t8142-avd";
+		interrupts = <AIC_IRQ 0 2417 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 2418 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_avd_sys>;
+		resets = <&ps_avd_sys>;
+		reg = <0x23 0x09080000 0x0 0x14000>,
+		      <0x23 0x09094000 0x0 0x14000>,
+		      <0x23 0x090a8000 0x0 0x4000>,
+		      <0x23 0x09100000 0x0 0x10000>;
+		reg-names = "code", "sram", "mbox", "ctrl";
+		iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+		status = "disabled";
+	};
+
+	avd_dart: iommu@2309020000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x23 0x09020000 0x0 0x20000>;
+		#iommu-cells = <1>;
+		interrupts = <AIC_IRQ 0 2424 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_avd_sys>;
+		status = "disabled";
 	};
 };
 #endif
@@ -384,6 +391,10 @@
 	power-domains = <&ps_fab5_soc>;
 };
 
+&ps_auss {
+	power-domains = <&ps_fab5_soc>;
+};
+
 &pmgr1 {
 	ps_ispsens0: power-controller@100 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -399,7 +410,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "global-aux-hpd-0";
-		status = "disabled";
 	};
 	ps_global_aux_hpd_1: power-controller@110 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -407,7 +417,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "global-aux-hpd-1";
-		status = "disabled";
 	};
 	ps_apcie_gp: power-controller@118 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -669,8 +678,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c0";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c3: power-controller@2d8 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -687,8 +694,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c4";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c5: power-controller@2e8 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -696,8 +701,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c5";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c6: power-controller@2f0 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -705,8 +708,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c6";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c7: power-controller@2f8 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -714,8 +715,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c7";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c8: power-controller@300 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -723,8 +722,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c8";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_uart_p: power-controller@310 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -994,6 +991,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc0-usb";
+		/* Its USB controller and DARTs stay live through system sleep. */
+		apple,sleep-wakeup-path;
 		power-domains = <&ps_atc0_common>, <&ps_atc0_usb_aon>;
 		status = "disabled";
 	};
@@ -1008,8 +1007,28 @@
 	};
 };
 
-#ifdef T6050_J716C
+#ifdef T6050_GPU_BUS
+/*
+ * The GPU aperture (ADT sgx, gfx-asc, gfx1-asc and the GPU PMGR, 0x23_0000_0000) as its own
+ * bus, as on J716c (t6050-j716c.dts): the M5 Max GPU handoff (t6050-gpu-g17c.dtsi) finds the
+ * GPU, both mailboxes and the GPU power states under /soc@2300000000.
+ */
+/ {
+	gpu_bus: soc@2300000000 {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges = <0x23 0x0 0x23 0x0 0x0 0x4000000>;
+		interrupt-parent = <&aic>;
+		nonposted-mmio;
+	};
+};
+
+#endif
+#if defined(T6050_J716C)
 &j716c_gpu_bus {
+#elif defined(T6050_GPU_BUS)
+&gpu_bus {
 #else
 &{/soc} {
 #endif
@@ -1319,7 +1338,7 @@
 		      <0x23 0x88000000 0x0 0x8000>;
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr0>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
@@ -1362,10 +1381,9 @@
 		reg = <0x5 0x5024000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1380 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c5>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 #endif
 
@@ -1375,10 +1393,9 @@
 		reg = <0x5 0x502c000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1382 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c7>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 #endif
 
@@ -1387,10 +1404,9 @@
 		reg = <0x5 0x5010000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1375 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c0>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -1412,10 +1428,9 @@
 		reg = <0x5 0x5020000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1379 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c4>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 #endif
 
@@ -1424,10 +1439,9 @@
 		reg = <0x5 0x5028000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1381 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c6>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	i2c8: i2c@505030000 {
@@ -1435,10 +1449,9 @@
 		reg = <0x5 0x5030000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1383 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c8>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -1568,88 +1581,6 @@
 	};
 #endif
 
-	acio_phy_cpu0: phy-coproc@2a3148000 {
-		compatible = "apple,t6050-phy-coproc", "apple,phy-coproc";
-		reg = <0x2 0xa3148000 0x0 0x4000>,
-		      <0x2 0xa3140000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 842 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 841 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 844 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 843 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-
-
-
-
-
-/* Boards describing ATC0's USB4 router describe this DART with its PCIe tunnel instead. */
-#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC0_USB4_ROUTER)
-	apciec0_dart: iommu@2a4000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x2 0xa4000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1406 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-	apciec0_piodma: dma-controller@2a4068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x2 0xa4068000 0x0 0x4000>,
-		      <0x2 0xa406c000 0x0 0x4000>,
-		      <0x2 0xa4070000 0x0 0x4000>,
-		      <0x2 0xa403c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1407 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec0_dart 254>;
-		status = "disabled";
-	};
-
-/* Boards describing ATC1's USB4 router describe this DART with its PCIe tunnel instead. */
-#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC1_USB4_ROUTER)
-	apciec1_dart: iommu@2ac000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x2 0xac000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1438 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-	apciec1_piodma: dma-controller@2ac068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x2 0xac068000 0x0 0x4000>,
-		      <0x2 0xac06c000 0x0 0x4000>,
-		      <0x2 0xac070000 0x0 0x4000>,
-		      <0x2 0xac03c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1439 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec1_dart 254>;
-		status = "disabled";
-	};
-
-/* With ATC2's USB4 router, t6050-max.dtsi describes this DART with the router instead. */
-#ifndef T6050_ATC2_USB4_ROUTER
-	apciec2_dart: iommu@384000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x3 0x84000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1470 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-	apciec2_piodma: dma-controller@384068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x3 0x84068000 0x0 0x4000>,
-		      <0x3 0x8406c000 0x0 0x4000>,
-		      <0x3 0x84070000 0x0 0x4000>,
-		      <0x3 0x8403c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1471 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec2_dart 254>;
-		status = "disabled";
-	};
-
 	atc0_dpxbar: mux@2a324c000 {
 		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 		reg = <0x2 0xa324c000 0x0 0x4000>;
@@ -1663,28 +1594,24 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa1e50000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1603 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc0_dpin1: dpin@2a1e58000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa1e58000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1604 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc0_dpin2: dpin@2a1e68000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa1e68000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1609 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc0_dpin3: dpin@2a1e70000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa1e70000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1610 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpxbar: mux@2ab24c000 {
@@ -1700,28 +1627,24 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa9e50000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1635 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpin1: dpin@2a9e58000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa9e58000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1636 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpin2: dpin@2a9e68000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa9e68000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1641 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpin3: dpin@2a9e70000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa9e70000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1642 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 
@@ -1729,28 +1652,24 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x81e50000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1667 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc2_dpin1: dpin@381e58000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x81e58000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1668 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc2_dpin2: dpin@381e68000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x81e68000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1673 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc2_dpin3: dpin@381e70000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x81e70000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1674 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_J775C) || defined(T6050_J775D) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -1767,7 +1686,7 @@
 	aic_timebase: aic-timebase@280580000 {
 		compatible = "apple,t6050-aic-timebase", "apple,aic-timebase";
 		reg = <0x2 0x80580000 0x0 0x1000>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	error_handler: error-handler@2220000000 {
@@ -2558,6 +2477,7 @@
 		reg = <0x2 0xa2f00000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1423 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_atc0_usb>;
+		apple,keep-live-across-sleep;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -2567,6 +2487,7 @@
 		reg = <0x2 0xa2f80000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1423 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_atc0_usb>;
+		apple,keep-live-across-sleep;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -2679,16 +2600,20 @@
 		compatible = "apple,t6050-dptx-aux", "apple,dptx-aux";
 		reg = <0x2 0x9c260000 0x0 0x4000>,
 		      <0x2 0x9c260000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 0 2336 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_global_aux_hpd_0>;
-		status = "disabled";
+		resets = <&ps_global_aux_hpd_0>;
+		apple,ufp-endpoint = <5>;
 	};
 
 	dptx1_aux: aux@29c264000 {
 		compatible = "apple,t6050-dptx-aux", "apple,dptx-aux";
 		reg = <0x2 0x9c264000 0x0 0x4000>,
 		      <0x2 0x9c264000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 0 2337 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_global_aux_hpd_1>;
-		status = "disabled";
+		resets = <&ps_global_aux_hpd_1>;
+		apple,ufp-endpoint = <6>;
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_J775C) || defined(T6050_J873S) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -2759,6 +2684,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;
 		apple,hdcp-channels = <5>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		status = "disabled";
 
 		piodma {
@@ -2896,6 +2822,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
 		apple,hdcp-channels = <9 10>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x30000>;
 		apple,dcp-index = <2>;
 		apple,clock-ids;
@@ -2998,6 +2925,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 23>;
 		apple,hdcp-channels = <11 12>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x34000>;
 		apple,dcp-index = <3>;
 		apple,clock-ids;
@@ -3100,6 +3028,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 23>;
 		apple,hdcp-channels = <13 14>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x38000>;
 		apple,dcp-index = <4>;
 		apple,clock-ids;
@@ -3334,6 +3263,8 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xa30a0000 0x0 0xc000>,
 		      <0x23 0xa30b0000 0x0 0x4000>;
+		/* No apple,dapf-ranges: the driver leaves the DAPF page alone. */
+		reg-names = "dart", "dapf";
 		interrupts = <AIC_IRQ 0 2440 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
 		#iommu-cells = <1>;
@@ -3345,6 +3276,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xa3080000 0x0 0xc000>,
 		      <0x23 0xa3094000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2440 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
 		#iommu-cells = <1>;
@@ -3381,9 +3313,10 @@
 	/*
 	 * The second ProRes engine (ADT apr1, "apr,n1"). The ADT has it only in the children for
 	 * the M5 Max and Ultra die variants (:sotra_h17c, h17cr1, h17cr2, h17d), not for the M5
-	 * Pro (h17s); its DART, dart-apr1, is described above for every T6050 the same way. The
-	 * node stays disabled: unlike apr0 it has no SCODEC windows (aux, ctrl), which the T6050
-	 * ProRes variant needs.
+	 * Pro (h17s); its DART, dart-apr1, is described for every T6050 the same way. It is
+	 * outside the SCODEC block: engine and wrapper windows only, and the PRORES power domain,
+	 * which also resets it. The driver runs it only with its per-machine
+	 * apple/prores-t6050-standalone-init.bin. t6050-max-media.dtsi enables it.
 	 */
 	apr1: prores@230b000000 {
 		compatible = "apple,t6050-prores", "apple,prores";
@@ -3394,16 +3327,17 @@
 			     <AIC_IRQ 0 1762 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&apr1_dart 0>;
 		power-domains = <&ps_prores>;
+		resets = <&ps_prores>;
 		status = "disabled";
 	};
 
 	apr1_dart: iommu@230b020000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x23 0xb020000 0x0 0xc000>,
-		      <0x2 0x74000000 0x0 0x4000>;
+		reg = <0x23 0xb020000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1760 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_prores>;
 		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
 		status = "disabled";
 	};
 
@@ -3686,37 +3620,10 @@
 #endif
 
 #if defined(T6050_J775C) || defined(T6050_J775D)
-	apciec3_dart: iommu@38c000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x3 0x8c000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1502 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-#if defined(T6050_J775C) || defined(T6050_J775D)
-	apciec3_piodma: dma-controller@38c068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x3 0x8c068000 0x0 0x4000>,
-		      <0x3 0x8c06c000 0x0 0x4000>,
-		      <0x3 0x8c070000 0x0 0x4000>,
-		      <0x3 0x8c03c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1503 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec3_dart 254>;
-		status = "disabled";
-	};
-#endif
-
-
-
-
-#if defined(T6050_J775C) || defined(T6050_J775D)
 	atc3_dpin0: dpin@389e50000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x89e50000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1699 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 #endif
 
@@ -3725,7 +3632,6 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x89e58000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1700 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 #endif
 
@@ -3734,7 +3640,6 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x89e68000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1705 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 #endif
 
@@ -3743,7 +3648,6 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x89e70000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1706 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 #endif
 
@@ -3769,6 +3673,7 @@
 	/* iBoot hands over a running SEP; apple_sep enables it and its DART when it loads. */
 	sep: sep@502600000 {
 		compatible = "apple,t6050-sep", "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x5 0x2600000 0x0 0x88000>,
 		      <0x5 0x2050000 0x0 0x4000>;
 		mboxes = <&sep_mbox>;
@@ -3816,11 +3721,58 @@
 #include "t6050-ane.dtsi"
 
 /*
+ * Each of the first three PCIe-C hosts has a PIODMA engine on stream
+ * 254 of its own DART. Keep it behind the tunnel so it follows ACIO
+ * power and lifetime, including any handoff of the complete port.
+ */
+/ {
+	pcie-tunnel-0 {
+		apciec0_piodma: dma@2a4068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x2 0xa4068000 0x0 0x4000>,
+			      <0x2 0xa406c000 0x0 0x4000>,
+			      <0x2 0xa4070000 0x0 0x4000>,
+			      <0x2 0xa403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1407 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec0_dart 254>;
+		};
+	};
+
+	pcie-tunnel-1 {
+		apciec1_piodma: dma@2ac068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x2 0xac068000 0x0 0x4000>,
+			      <0x2 0xac06c000 0x0 0x4000>,
+			      <0x2 0xac070000 0x0 0x4000>,
+			      <0x2 0xac03c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1439 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec1_dart 254>;
+		};
+	};
+
+	pcie-tunnel-2 {
+		apciec2_piodma: dma@384068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x84068000 0x0 0x4000>,
+			      <0x3 0x8406c000 0x0 0x4000>,
+			      <0x3 0x84070000 0x0 0x4000>,
+			      <0x3 0x8403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1471 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec2_dart 254>;
+		};
+	};
+};
+
+/*
  * The PMP runs a control loop on die 0's hot-spot sensors and publishes an effort for each
  * cluster in its FAST-DIE-CE range (pmp0_report, three lanes), in the order of the ADT's
  * fast-die-ctrl-ce-map: MACC0, MACC1 and PACC_ANE (the P cluster). The ADT's CLPC node lists
  * the same range among its ptd-ranges. The firmware does not lower the clusters' states itself
- * (see the CPU OPP tables in t6050-base.dtsi): the OS enforces the effort as a frequency limit.
+ * (see the CPU OPP tables in t6050-cpu-opp.dtsi): the OS enforces the effort as a frequency
+ * limit.
  * The lanes are the SoC's, not a board's, so every T6050 board carries them. Die 1's clusters
  * on a two-die part have no lane in this range and stay unmapped.
  *

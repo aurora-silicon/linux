@@ -362,9 +362,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc0_pcie);
-#ifdef APPLE_T602X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc0_common)>;
 	};
 
@@ -383,9 +380,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc1_pcie);
-#ifdef APPLE_T602X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc1_common)>;
 	};
 
@@ -404,9 +398,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc2_pcie);
-#ifdef APPLE_T602X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc2_common)>;
 	};
 
@@ -425,9 +416,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc3_pcie);
-#ifdef APPLE_T602X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc3_common)>;
 	};
 
@@ -459,14 +447,12 @@
 		power-domains = <&DIE_NODE(ps_dispext0_sys)>;
 	};
 
-	/* PMP is only present on die 0 of the M2 Ultra */
 	DIE_NODE(ps_pmp): power-controller@2c8 {
 		compatible = "apple,t6020-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x2c8 4>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(pmp);
-		apple,always-on;
 	};
 
 	DIE_NODE(ps_pms_sram): power-controller@2d0 {
@@ -475,7 +461,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(pms_sram);
-		apple,always-on;
 	};
 
 	DIE_NODE(ps_dispext0_cpu0): power-controller@2d8 {
@@ -1274,7 +1259,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(sio_cpu);
-		power-domains = <&DIE_NODE(ps_sio) &DIE_NODE(ps_uart_p) &DIE_NODE(ps_spi_p) &DIE_NODE(ps_audio_p)>;
+		power-domains = <&DIE_NODE(ps_sio)>;
 	};
 
 	DIE_NODE(ps_fpwm0): power-controller@1e8 {
@@ -1690,7 +1675,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca0);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_mca1): power-controller@3a0 {
@@ -1700,7 +1684,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca1);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_mca2): power-controller@3a8 {
@@ -1710,7 +1693,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca2);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_mca3): power-controller@3b0 {
@@ -1720,7 +1702,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca3);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_dpa0): power-controller@3b8 {
@@ -1872,7 +1853,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(isp_cpu);
 		/* power-domains = <&DIE_NODE(ps_isp_sys)>; */
-		apple,force-disable;
 	};
 
 	DIE_NODE(ps_isp_fe): power-controller@4008 {

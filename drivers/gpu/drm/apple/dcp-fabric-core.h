@@ -50,6 +50,10 @@ struct dcp_fabric_pipeline {
 	bool fixed_busy;
 	bool fixed_recent;
 	bool owned;
+	/* it helps another pipeline drive a display too fast for one */
+	bool lent;
+	/* ... which shows such a mode now */
+	bool lent_active;
 	bool tunnel_held;
 	enum dcp_fabric_presence_state presence;
 	bool terminal;
@@ -76,6 +80,10 @@ struct dcp_fabric_plan {
 	bool second_yielded;
 	/* ... found none above it, and is planned on any */
 	bool second_any;
+	/* the first stream left the second's only pipeline (dcp_fabric_first_yields()) */
+	bool first_yielded;
+	/* ... found no other, and is planned on it */
+	bool first_any;
 };
 
 /* Input topology is immutable; only the separate plan records are written. */
@@ -103,6 +111,8 @@ struct dcp_fabric_policy {
 	bool follow;
 	/* a hybrid pipeline is not kept back for a fixed display */
 	bool hybrid_first;
+	/* no pipeline is free: consider the lent ones, to ask for one back */
+	bool recall;
 };
 
 enum dcp_fabric_wiring {

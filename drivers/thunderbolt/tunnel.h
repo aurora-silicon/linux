@@ -164,10 +164,12 @@ struct tb_tunnel *tb_tunnel_discover_dp(struct tb *tb, struct tb_port *in,
 					void (*callback)(struct tb_tunnel *, void *),
 					void *callback_data);
 void tb_dp_tunnel_cancel_dprx(struct tb_tunnel *tunnel);
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 int tb_tunnel_sleep_prepare(struct tb_tunnel *tunnel);
 int tb_tunnel_sleep(struct tb_tunnel *tunnel);
 int tb_tunnel_wake(struct tb_tunnel *tunnel);
 void tb_tunnel_sleep_complete(struct tb_tunnel *tunnel);
+#endif
 bool tb_apple_nhi_needs_bw_grant(struct tb_nhi *nhi);
 int tb_dp_cap_bandwidth(struct tb_tunnel *tunnel, int bw);
 unsigned int tb_dp_host_counted_bandwidth(u32 max_rate, u32 rate, u32 lanes);
@@ -349,6 +351,19 @@ void tb_tunnel_event(struct tb *tb, enum tb_tunnel_event event,
 		     enum tb_tunnel_type type,
 		     const struct tb_port *src_port,
 		     const struct tb_port *dst_port);
+
+static inline void tb_tunnel_set_active(struct tb_tunnel *tunnel, bool active)
+{
+	if (active) {
+		tunnel->state = TB_TUNNEL_ACTIVE;
+		tb_tunnel_event(tunnel->tb, TB_TUNNEL_ACTIVATED, tunnel->type,
+				tunnel->src_port, tunnel->dst_port);
+	} else {
+		tunnel->state = TB_TUNNEL_INACTIVE;
+		tb_tunnel_event(tunnel->tb, TB_TUNNEL_DEACTIVATED, tunnel->type,
+				tunnel->src_port, tunnel->dst_port);
+	}
+}
 
 const char *tb_tunnel_type_name(const struct tb_tunnel *tunnel);
 

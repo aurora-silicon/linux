@@ -66,6 +66,7 @@ static struct vb2_v4l2_buffer *buffer(enum vb2_memory memory, size_t length)
 
 	assert(b);
 	b->vb2_buf.memory = memory;
+	b->vb2_buf.num_planes = 1;
 	b->vb2_buf.planes[0].length = length;
 	/* Exactly @length bytes, so AddressSanitizer sees a read past the end. */
 	assert(!posix_memalign(&b->vb2_buf.planes[0].mem, SZ_16K_ALIGNED, length));
@@ -73,9 +74,27 @@ static struct vb2_v4l2_buffer *buffer(enum vb2_memory memory, size_t length)
 	return b;
 }
 
+static struct vb2_v4l2_buffer *buffer_2plane(enum vb2_memory memory,
+					     size_t y_len, size_t uv_len)
+{
+	struct vb2_v4l2_buffer *b = calloc(1, sizeof(*b));
+
+	assert(b);
+	b->vb2_buf.memory = memory;
+	b->vb2_buf.num_planes = 2;
+	b->vb2_buf.planes[0].length = y_len;
+	b->vb2_buf.planes[1].length = uv_len;
+	assert(!posix_memalign(&b->vb2_buf.planes[0].mem, SZ_16K_ALIGNED, y_len));
+	assert(!posix_memalign(&b->vb2_buf.planes[1].mem, SZ_16K_ALIGNED, uv_len));
+	memset(b->vb2_buf.planes[0].mem, 0x5a, y_len);
+	memset(b->vb2_buf.planes[1].mem, 0xa5, uv_len);
+	return b;
+}
+
 static void put(struct vb2_v4l2_buffer *b)
 {
-	free(b->vb2_buf.planes[0].mem);
+	for (unsigned int i = 0; i < b->vb2_buf.num_planes; i++)
+		free(b->vb2_buf.planes[i].mem);
 	free(b);
 }
 
@@ -92,15 +111,16 @@ static int submit(struct vb2_v4l2_buffer *b, unsigned int off, unsigned int used
 {
 	struct vb2_plane *pl = &b->vb2_buf.planes[0];
 	const struct ave_buf *bounce = &sess.slot[0].bounce;
-	dma_addr_t input = 0;
+	dma_addr_t input = 0, uv = 0;
 	int ret;
 
 	assert(off < used && used <= pl->length);
 	pl->data_offset = off;
 	pl->bytesused = used;
-	ret = ave_sess_input(&ctx, 0, b, &input);
+	ret = ave_sess_input(&ctx, 0, b, &input, &uv);
 	if (ret)
 		return ret;
+	assert(uv == input + (u64)sess.p.stride * sess.p.height);
 	if (!inside(input, encoder_extent(), pl->mem, pl->length) &&
 	    !inside(input, encoder_extent(), bounce->cpu, bounce->size)) {
 		fprintf(stderr,
@@ -148,12 +168,13 @@ static void offset_with_room(enum vb2_memory memory)
 {
 	unsigned int off = 4 * SZ_16K_ALIGNED;
 	struct vb2_v4l2_buffer *b = buffer(memory, off + sizeimage());
-	dma_addr_t input;
+	dma_addr_t input = 0, uv = 0;
 
 	b->vb2_buf.planes[0].data_offset = off;
 	b->vb2_buf.planes[0].bytesused = off + sizeimage();
-	assert(!ave_sess_input(&ctx, 0, b, &input));
+	assert(!ave_sess_input(&ctx, 0, b, &input, &uv));
 	assert(input == (uintptr_t)b->vb2_buf.planes[0].mem + off);
+	assert(uv == input + (u64)sess.p.stride * sess.p.height);
 	assert(!sess.slot[0].bounce.cpu);
 	put(b);
 }
@@ -208,6 +229,63 @@ static void packed_any_offset(enum vb2_memory memory)
 	put(b);
 }
 
+/* 2-plane NV12M / P010M input: independent Y and UV planes and strides. */
+static void two_plane(u32 width, u32 height, u32 sample_bytes, u32 uv_extra)
+{
+	u32 y_stride = ALIGN(width * sample_bytes, 64);
+	u32 uv_stride = ALIGN(y_stride + uv_extra, 64);
+	u32 ch = ALIGN(height, 16);
+	size_t y_bytes = (size_t)y_stride * ch;
+	size_t uv_bytes = (size_t)uv_stride * (ch / 2);
+	unsigned int y_off = 128, uv_off = 256;
+	struct vb2_v4l2_buffer *b = buffer_2plane(VB2_MEMORY_DMABUF,
+						  y_off + y_bytes,
+						  uv_off + uv_bytes);
+	dma_addr_t y = 0, uv = 0;
+	u8 sum = 0;
+
+	memset(&sess, 0, sizeof(sess));
+	sess.p.width = width;
+	sess.p.height = height;
+	sess.p.cw = ALIGN(width, 16);
+	sess.p.ch = ch;
+	sess.p.stride = y_stride;
+	sess.p.uv_stride = uv_stride;
+	sess.p.sample_bytes = sample_bytes;
+
+	/* Valid 64-byte aligned offsets with exact room succeed zero-copy. */
+	b->vb2_buf.planes[0].data_offset = y_off;
+	b->vb2_buf.planes[0].bytesused = y_off + y_bytes;
+	b->vb2_buf.planes[1].data_offset = uv_off;
+	b->vb2_buf.planes[1].bytesused = uv_off + uv_bytes;
+	assert(!ave_sess_input(&ctx, 0, b, &y, &uv));
+	assert(y == (uintptr_t)b->vb2_buf.planes[0].mem + y_off);
+	assert(uv == (uintptr_t)b->vb2_buf.planes[1].mem + uv_off);
+	assert(!sess.slot[0].bounce.cpu);
+	for (size_t i = 0; i < y_bytes; i++)
+		sum += ((const u8 *)(uintptr_t)y)[i];
+	for (size_t i = 0; i < uv_bytes; i++)
+		sum += ((const u8 *)(uintptr_t)uv)[i];
+	sink = sum;
+
+	/* Unaligned Y or UV offset is rejected. */
+	b->vb2_buf.planes[0].data_offset = y_off - 32;
+	assert(ave_sess_input(&ctx, 0, b, &y, &uv) == -EINVAL);
+	b->vb2_buf.planes[0].data_offset = y_off;
+	b->vb2_buf.planes[1].data_offset = uv_off - 32;
+	assert(ave_sess_input(&ctx, 0, b, &y, &uv) == -EINVAL);
+
+	/* Insufficient room after offset on either plane is rejected. */
+	b->vb2_buf.planes[1].data_offset = uv_off;
+	b->vb2_buf.planes[0].data_offset = y_off + 64;
+	assert(ave_sess_input(&ctx, 0, b, &y, &uv) == -EINVAL);
+	b->vb2_buf.planes[0].data_offset = y_off;
+	b->vb2_buf.planes[1].data_offset = uv_off + 64;
+	assert(ave_sess_input(&ctx, 0, b, &y, &uv) == -EINVAL);
+
+	put(b);
+}
+
 int main(void)
 {
 	static const u32 sizes[][2] = { { 128, 64 }, { 100, 60 }, { 320, 180 } };
@@ -227,7 +305,11 @@ int main(void)
 	packed(VB2_MEMORY_DMABUF, 128, false);
 	packed_any_offset(VB2_MEMORY_MMAP);
 	packed_any_offset(VB2_MEMORY_DMABUF);
+	two_plane(1920, 1080, 1, 0);
+	two_plane(1920, 1080, 1, 64);
+	two_plane(1920, 1080, 2, 0);
+	two_plane(1920, 1080, 2, 128);
 	assert(!dma_allocs && jiffies);
-	puts("ok: OUTPUT data_offset sweep (MMAP, DMABUF), offset with room, packed repack at any offset");
+	puts("ok: OUTPUT data_offset sweep (MMAP, DMABUF), offset with room, packed repack at any offset, 2-plane NV12M/P010M");
 	return 0;
 }

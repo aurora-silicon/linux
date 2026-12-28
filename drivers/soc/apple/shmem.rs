@@ -28,7 +28,22 @@ const FOURCC_TERM: &[u8; 4] = b"llun";
 const PROP_LOCAL_POLICY: &CStr = c"local-policy-manifest";
 const PROP_IBOOT: &CStr = c"iboot-manifest";
 
-pub(crate) type ShMem = dma::Coherent<[u8]>;
+pub(crate) type ShMem = dma::Coherent<'static, [u8]>;
+
+/// Extends the borrow of the bound SEP device to `'static`, for the DMA buffers
+/// that the driver data owns.
+///
+/// # Safety
+///
+/// Whatever is allocated with the result must be dropped or leaked before `dev`
+/// unbinds.
+pub(crate) unsafe fn bound_static(
+    dev: &device::Device<device::Bound>,
+) -> &'static device::Device<device::Bound> {
+    // SAFETY: `dev` is live and bound; the caller ends every use of the result
+    // before it unbinds.
+    unsafe { &*core::ptr::from_ref(dev) }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Region {
@@ -206,7 +221,9 @@ pub(crate) fn build(
 
     verify_layout(dev, &cinp, &opla, &ipis, used, capacity, first_item)?;
 
-    let mut buf = dma::Coherent::<u8>::zeroed_slice(dev, capacity, GFP_KERNEL)?;
+    // SAFETY: a failed probe drops the buffer, and `remove()` drops or leaks it.
+    let dma_dev = unsafe { bound_static(dev) };
+    let mut buf = dma::Coherent::<u8>::zeroed_slice(dma_dev, capacity, GFP_KERNEL)?;
 
     // Payloads before entries: a failure leaves an all-zero table, not a valid-looking one.
     write_at(

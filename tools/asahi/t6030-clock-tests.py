@@ -18,15 +18,17 @@ FUNCTIONS = {
         'dcp_fabric_callback_valid', 'dcp_fabric_clock_refused'],
     'drivers/phy/apple/atc.c': [
         'apple_atc_tunnel_t8122_clock', 'apple_atc_tunnel_pclk', 'atc_t8122_tunnel_apb',
-        'atc_t8122_tunnel_stop', 'atc_t8122_tunnel_pclk', 'atc_t8122_tunnel_start',
-        'apple_atc_dp_tunnel_rate_source'],
-    'drivers/gpu/drm/apple/dcp-fabric.c': [
+        'atc_t8122_tunnel_stop', 'atc_t8122_tunnel_pclk',
+        'atc_tunnel_rate_selector', 'atc_t8122_tunnel_start',
+        'atc_t8122_tunnel_release_stream', 'apple_atc_dp_tunnel_rate_source'],
+    'drivers/gpu/drm/apple/dcp-fabric-tunnel.c': [
         'dcp_phy_clocks_tunnel', 'dcp_phy_tunnel_rate', 'dcp_route_clock_rate', 'dcp_tunnel_set_rate'],
 }
 CASES = ['dual-start', 'reverse-start', 'stop-second', 'same-rate',
          'stale-owner', 'same-source', 'retune-one', 'busy-mode', 'busy-pll',
          'invalid-source', 'invalid-rate', 'wrong-generation', 'failed-cleanup', 'failed-final-stop',
          'stale-ack', 'unflagged-ack']
+CASES += ['retry-stop-0', 'retry-stop-1', 'retry-stop-timeout']
 CASES += ['fail-start-' + str(i) for i in range(4)]
 CASES += ['t6050-dpin-clocks', 't6040-tunnel-clock']
 
@@ -60,7 +62,7 @@ def main():
         bodies['atc_t8122_tunnel_pclk'] = args.pclk_function.read_text()
     # The tunnel pixel clock gates (APPLE_DP_TUNNEL_PCLK*) are dp-tunnel.h's.
     lines = iter([line for path in ('include/linux/soc/apple/dp-tunnel.h',
-                                    'drivers/phy/apple/atc.c')
+                                    'drivers/phy/apple/atc-internal.h', 'drivers/phy/apple/atc.c')
                   for line in (ROOT / path).read_text().splitlines(keepends=True)
                   if not line.startswith('#define _LINUX_')])
     defines = []
@@ -74,7 +76,7 @@ def main():
     code = (ROOT / 'tools/asahi/t6030-clock/fixture.c').read_text().replace(
         '/* REGISTER_DEFINES */', ''.join(defines) + re.search(
             r'enum atcphy_generation \{.*?\n\};',
-            (ROOT / 'drivers/phy/apple/atc.c').read_text(), re.S).group()).replace(
+            (ROOT / 'drivers/phy/apple/atc-internal.h').read_text(), re.S).group()).replace(
         '/* PRODUCTION_FUNCTIONS */', '\n'.join(bodies.values()))
     args.out.mkdir(parents=True, exist_ok=True)
     source = args.out / 'production.c'

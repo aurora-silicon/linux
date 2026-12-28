@@ -72,6 +72,7 @@
 
 &T6050_HDMI_DCPEXT {
 	apple,connector-type = "HDMI-A";
+	apple,hdmi-cec;
 	hdmi-hpd-gpios = <&pinctrl_aop 14 GPIO_ACTIVE_HIGH>;
 	hdmi-pwren-gpios = <&smc_pcio T6050_HDMI_PWREN_LINE GPIO_ACTIVE_HIGH>;
 	dp2hdmi-pwren-gpios = <&smc_pcio T6050_DP2HDMI_PWREN_LINE GPIO_ACTIVE_HIGH>;

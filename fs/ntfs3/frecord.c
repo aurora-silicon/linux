@@ -1984,7 +1984,7 @@ int ni_read_folio_cmpr(struct ntfs_inode *ni, struct folio *folio)
 	}
 
 	ni_lock(ni);
-	err = ni_read_frame(ni, frame_vbo, pages, pages_per_frame, 0);
+	err = ni_read_frame(ni, frame_vbo, pages, pages_per_frame);
 	ni_unlock(ni);
 
 out1:
@@ -2084,7 +2084,13 @@ int ni_decompress_file(struct ntfs_inode *ni)
 			pages[i] = &f->page;
 		}
 
-		err = ni_read_frame(ni, vbo, pages, pages_per_frame, 1);
+		err = ni_read_frame(ni, vbo, pages, pages_per_frame);
+		if (!err) {
+			down_read(&ni->file.run_lock);
+			err = ntfs_bio_write_pages(sbi, &ni->file.run, pages,
+						   vbo, bytes);
+			up_read(&ni->file.run_lock);
+		}
 
 		for (i = 0; i < pages_per_frame; i++) {
 			unlock_page(pages[i]);
@@ -2190,10 +2196,13 @@ remove_wof:
 
 	/* Clear cached flag. */
 	ni->ni_flags &= ~NI_FLAG_COMPRESSED_MASK;
+	/* offs_folio is accessed under run_lock in attr_wof_frame_info(). */
+	down_write(&ni->file.run_lock);
 	if (ni->file.offs_folio) {
 		folio_put(ni->file.offs_folio);
 		ni->file.offs_folio = NULL;
 	}
+	up_write(&ni->file.run_lock);
 	mapping->a_ops = &ntfs_aops;
 
 out:
@@ -2274,7 +2283,7 @@ out2:
  * Pages - Array of locked pages.
  */
 int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
-		  u32 pages_per_frame, int copy)
+		  u32 pages_per_frame)
 {
 	int err;
 	struct ntfs_sb_info *sbi = ni->mi.sbi;
@@ -2287,7 +2296,6 @@ int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
 	u64 vbo_disk;
 	size_t unc_size = 0;
 	u32 frame_size, i, ondisk_size;
-	struct page *pg;
 	struct ATTRIB *attr;
 	CLST frame, clst_data;
 
@@ -2508,20 +2516,13 @@ out1:
 #ifdef CONFIG_NTFS3_LZX_XPRESS
 	if (run != &ni->file.run)
 		run_free(run);
-	if (!err && copy) {
-		/* We are called from 'ni_decompress_file' */
-		/* Copy decompressed LZX or XPRESS data into new place. */
-		down_read(&ni->file.run_lock);
-		err = ntfs_write_run(sbi, &ni->file.run, frame_mem, frame_vbo,
-				     frame_size);
-		up_read(&ni->file.run_lock);
-	}
 #endif
 	vunmap(frame_mem);
 out:
-	for (i = 0; i < pages_per_frame; i++) {
-		pg = pages[i];
-		SetPageUptodate(pg);
+	if (!err) {
+		for (i = 0; i < pages_per_frame; i++) {
+			SetPageUptodate(pages[i]);
+		}
 	}
 
 	return err;
@@ -2569,9 +2570,8 @@ int ni_write_frame(struct ntfs_inode *ni, struct page **pages,
 
 	if (!attr->non_res) {
 		down_write(&ni->file.run_lock);
-		err = attr_make_nonresident(ni, attr, le, mi,
-					    le32_to_cpu(attr->res.data_size),
-					    &ni->file.run, &attr, pages[0]);
+		err = attr_make_nonresident(ni, attr, le, mi, &ni->file.run,
+					    &attr, pages[0]);
 		up_write(&ni->file.run_lock);
 		if (err)
 			goto out;
@@ -2646,10 +2646,10 @@ int ni_write_frame(struct ntfs_inode *ni, struct page **pages,
 		goto out2;
 
 	down_read(&ni->file.run_lock);
-	err = ntfs_write_run(sbi, &ni->file.run,
-			     ondisk_size < frame_size ? frame_ondisk :
-							frame_mem,
-			     frame_vbo, ondisk_size);
+	err = ntfs_sb_write_run(sbi, &ni->file.run, frame_vbo,
+				ondisk_size < frame_size ? frame_ondisk :
+							   frame_mem,
+				ondisk_size, 0);
 	up_read(&ni->file.run_lock);
 
 out2:

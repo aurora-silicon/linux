@@ -29,12 +29,16 @@ PREFIX = r"""
 #include <string.h>
 typedef uint8_t u8;
 typedef uint16_t u16;
+typedef uint32_t u32;
 typedef uint16_t __le16;
 #define BIT(n) (1U << (n))
 #define WARN_ON(condition) (condition)
 #define brcmf_dbg(...) ((void)0)
 #define bphy_err(context, ...) ((void)(context))
 #define BRCMF_FEAT_FWSUP 1
+#define WLAN_AKM_SUITE_PSK 0x000FAC02
+#define WLAN_AKM_SUITE_SAE 0x000FAC08
+#define WLAN_AKM_SUITE_FT_OVER_SAE 0x000FAC09
 enum {
 	NL80211_IFTYPE_STATION,
 	NL80211_IFTYPE_P2P_CLIENT,
@@ -44,6 +48,8 @@ enum {
 struct cfg80211_crypto_settings {
 	const u8 *sae_pwd, *psk;
 	u16 sae_pwd_len;
+	int n_akm_suites;
+	u32 akm_suites[2];
 };
 struct cfg80211_connect_params {
 	struct cfg80211_crypto_settings crypto;
@@ -211,6 +217,26 @@ int main(void)
 	assert(!offload_setup(&ifp, &params));
 	assert(count == 1 && commands[0] == SET_PMK);
 	controls++;
+
+	/* A PSK beside an SAE AKM must not select the WPA2 PSK offload. */
+	const u32 akms[] = { WLAN_AKM_SUITE_PSK, WLAN_AKM_SUITE_SAE,
+			     WLAN_AKM_SUITE_FT_OVER_SAE };
+	for (unsigned int i = 0; i < 3; i++) {
+		reset(&wcc, NL80211_IFTYPE_STATION);
+		vif.profile.use_fwsup = BRCMF_PROFILE_FWSUP_NONE;
+		params.crypto.psk = pmk;
+		params.crypto.n_akm_suites = 1;
+		params.crypto.akm_suites[0] = akms[i];
+		assert(!offload_setup(&ifp, &params));
+		if (!i) {
+			assert(vif.profile.use_fwsup == BRCMF_PROFILE_FWSUP_PSK);
+			assert(count == 1 && commands[0] == SET_PMK);
+		} else {
+			assert(vif.profile.use_fwsup == BRCMF_PROFILE_FWSUP_NONE);
+			assert(!count);
+		}
+		controls++;
+	}
 
 	reset(NULL, NL80211_IFTYPE_STATION);
 	assert(offload_setup(&ifp, &params) == -EOPNOTSUPP);

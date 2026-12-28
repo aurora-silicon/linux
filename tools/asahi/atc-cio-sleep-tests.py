@@ -17,7 +17,7 @@ def main():
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     path = ROOT / 'drivers/phy/apple/atc.c'
-    source = path.read_text()
+    source = path.with_name('atc-internal.h').read_text() + path.read_text()
     state = re.search(r'^struct atcphy_cio_sleep \{.*?\n\};', source, re.M | re.S).group()
     names = ['ATCPHY_POWER_CTRL', 'ATCPHY_POWER_STAT', 'ATCPHY_POWER_SLEEP_SMALL',
              'ATCPHY_POWER_SLEEP_BIG', 'ATCPHY_POWER_CLAMP_EN', 'ATCPHY_POWER_APB_RESET_N',
@@ -48,6 +48,9 @@ def main():
                                    'false'),
         'drop-s2idle-plan': ('WRITE_ONCE(atcphy->cio_sleep_planned, planned);',
                              'WRITE_ONCE(atcphy->cio_sleep_planned, false && planned);'),
+        'power-off-held-s2idle': ('if (atcphy->pd_hold_sleep)\n\t\treturn 0;',
+                                  'if (false)\n\t\treturn 0;'),
+        'leak-pd-hold-sleep': ('atcphy->pd_hold_sleep = false;', ''),
     }
     variants = {'real': methods}
     for name, (old, new) in mutations.items():

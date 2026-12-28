@@ -12,6 +12,7 @@
 
 #include "core.h"
 #include "fwil_types.h"
+#include "join_wedge.h"
 #include "p2p.h"
 
 #define	DOT11_MGMT_HDR_LEN		24	/* d11 management header len */
@@ -165,15 +166,24 @@ enum brcmf_mgmt_tx_status {
  * @bssid: bssid of joined/joining ibss.
  * @sec: security information.
  * @key: key information
+ * @is_okc: OKC is used for current connection.
+ * @link_bssid: BSS of the last link-up event.
+ * @link_keyed: the firmware finished the handshake with @link_bssid.
+ * @roam_unkeyed: the firmware roamed to @bssid, its handshake is not done yet.
  */
 struct brcmf_cfg80211_profile {
 	u8 bssid[ETH_ALEN];
+	u8 ssid[IEEE80211_MAX_SSID_LEN];
+	u32 ssid_len;
 	struct brcmf_cfg80211_security sec;
 	struct brcmf_wsec_key key[BRCMF_MAX_DEFAULT_KEYS];
 	enum brcmf_profile_fwsup use_fwsup;
 	u16 use_fwauth;
 	bool is_ft;
 	bool is_okc;
+	u8 link_bssid[ETH_ALEN];
+	bool link_keyed;
+	bool roam_unkeyed;
 };
 
 /**
@@ -186,6 +196,8 @@ struct brcmf_cfg80211_profile {
  * @BRCMF_VIF_STATUS_AP_CREATED: AP operation started.
  * @BRCMF_VIF_STATUS_EAP_SUCCESS: EAPOL handshake successful.
  * @BRCMF_VIF_STATUS_ASSOC_SUCCESS: successful SET_SSID received.
+ * @BRCMF_VIF_STATUS_FW_LINK: link is up in the firmware.
+ * @BRCMF_VIF_STATUS_OLD_LINK: firmware still has the link from before this join.
  */
 enum brcmf_vif_status {
 	BRCMF_VIF_STATUS_READY,
@@ -195,6 +207,8 @@ enum brcmf_vif_status {
 	BRCMF_VIF_STATUS_AP_CREATED,
 	BRCMF_VIF_STATUS_EAP_SUCCESS,
 	BRCMF_VIF_STATUS_ASSOC_SUCCESS,
+	BRCMF_VIF_STATUS_FW_LINK,
+	BRCMF_VIF_STATUS_OLD_LINK,
 };
 
 /**
@@ -381,34 +395,42 @@ struct brcmf_cfg80211_wowl {
 /**
  * struct brcmf_ps_nap - load-adaptive PM2 sleep return of the primary interface
  *
- * @work: deferrable sampler of the frame counters.
- * @lock: serialises the fields below and the sampler's firmware writes with
- *	power-save changes, interface up/down and resume.
- * @frames: rx + tx packets at the last sample.
+ * @work: deferrable sampler of the unicast frame counters.
+ * @lock: serialises the sampler state and firmware writes with power-save
+ *	changes, interface up/down and resume.
+ * @kick_lock: serialises @napping, @kicked, @paused, @last_tx and work
+ *	re-arming between the TX fast-wake hint and @lock holders.
+ * @unicast_rx: primary-STA unicast RX frame counter (excludes multicast/broadcast).
+ * @unicast_tx: primary-STA unicast TX frame counter (excludes multicast/broadcast).
+ * @frames: unicast rx + tx frames at the last sample.
  * @stamp: jiffies at the last sample.
+ * @last_tx: jiffies of the previous unicast TX while napping (0 if none).
  * @applied_ret_ms: last pm2_sleep_ret value written to firmware (0 if unknown).
- * @applied_bcn_ret_ms: last pm2_bcn_sleep_ret value written to firmware.
- * @applied_dtim: last bcn_li_dtim value written to firmware.
  * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
- * @dtim_unsupported: firmware rejected bcn_li_dtim/pm2_bcn_sleep_ret.
- * @dtim_prd_valid: AP DTIM period was queried for the current association.
  * @armed: power save is on with no user timeout, so the sampler runs. Kept
  *	while the primary interface is down.
  * @up: the primary interface is up.
+ * @napping: currently in the quiet PM2 tier; enables the lockless TX kick gate.
+ * @kicked: TX fast-wake hint requested an immediate jump out of the quiet tier.
+ * @paused: sampler paused for suspend or detach; suppresses re-arming and kicks.
  */
 struct brcmf_ps_nap {
 	struct delayed_work work;
 	struct mutex lock;
+	/* Serialises napping, kicked, paused, last_tx and work re-arming. */
+	spinlock_t kick_lock;
+	atomic_long_t unicast_rx;
+	atomic_long_t unicast_tx;
 	unsigned long frames;
 	unsigned long stamp;
+	unsigned long last_tx;
 	u32 applied_ret_ms;
-	u32 applied_bcn_ret_ms;
-	u8 applied_dtim;
 	u8 idle_ticks;
-	bool dtim_unsupported;
-	bool dtim_prd_valid;
 	bool armed;
 	bool up;
+	bool napping;
+	bool kicked;
+	bool paused;
 };
 
 /**
@@ -482,6 +504,24 @@ struct brcmf_cfg80211_info {
 	/* Protected by vif_event.vif_event_lock. */
 	bool awdl_pending;
 	bool awdl_attaching;
+	/* Protected by wedge_lock. */
+	struct brcmf_join_wedge wedge;
+	spinlock_t wedge_lock; /* Protects @wedge and @join_giving_up. */
+	/*
+	 * The join watchdog is giving a join up: set before it reports the
+	 * join failed and cleared once the link is down.
+	 */
+	bool join_giving_up;
+	/*
+	 * scan_request was refused as busy while idle and is waiting for
+	 * escan_timeout to report it aborted; the firmware has no scan to abort.
+	 */
+	bool scan_busy_deferred;
+	/*
+	 * Gives up a join on the primary interface the firmware never answers.
+	 * Runs under the wiphy mutex, like the connect op that arms it.
+	 */
+	struct wiphy_delayed_work join_watchdog;
 	struct brcmf_cfg80211_vif *awdl_vif;
 	struct brcmf_if *awdl_failed_ifp;
 	struct wiphy_delayed_work awdl_timeout;
@@ -510,14 +550,14 @@ struct brcmf_tlv {
 	u8 data[];
 };
 
-static inline enum nl80211_band fwil_band_to_nl80211(u16 band)
+static inline enum nl80211_band chspec_band_to_nl80211(u16 band)
 {
 	switch (band) {
-	case WLC_BAND_2G:
+	case WL_CHANSPEC_BAND_2G:
 		return NL80211_BAND_2GHZ;
-	case WLC_BAND_5G:
+	case WL_CHANSPEC_BAND_5G:
 		return NL80211_BAND_5GHZ;
-	case WLC_BAND_6G:
+	case WL_CHANSPEC_BAND_6G:
 		return NL80211_BAND_6GHZ;
 	default:
 		WARN_ON(1);
@@ -582,6 +622,12 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg);
 s32 brcmf_cfg80211_up(struct net_device *ndev);
 s32 brcmf_cfg80211_down(struct net_device *ndev);
+void brcmf_ps_nap_tx_kick(struct brcmf_cfg80211_info *cfg);
+static inline void brcmf_ps_nap_note_rx(struct brcmf_cfg80211_info *cfg)
+{
+	if (cfg)
+		atomic_long_inc(&cfg->ps_nap.unicast_rx);
+}
 struct cfg80211_ops *brcmf_cfg80211_get_ops(struct brcmf_mp_device *settings);
 
 struct brcmf_cfg80211_vif *brcmf_alloc_vif(struct brcmf_cfg80211_info *cfg,
@@ -601,6 +647,8 @@ void brcmf_cfg80211_arm_vif_event(struct brcmf_cfg80211_info *cfg,
 				  struct brcmf_cfg80211_vif *vif);
 bool brcmf_cfg80211_vif_event_armed(struct brcmf_cfg80211_info *cfg);
 void brcmf_cfg80211_awdl_stop(struct brcmf_cfg80211_info *cfg);
+void brcmf_cfg80211_join_watchdog_stop(struct brcmf_cfg80211_info *cfg);
+void brcmf_cfg80211_escan_stop(struct brcmf_cfg80211_info *cfg);
 int brcmf_awdl_add_vif(struct wiphy *wiphy, const char *name);
 void brcmf_cfg80211_awdl_attach_pending(struct brcmf_if *ifp);
 int brcmf_awdl_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev);

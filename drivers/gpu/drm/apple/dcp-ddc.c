@@ -20,6 +20,7 @@
  * The connector's pipeline is looked up per transfer: a Type-C port changes
  * pipelines, and an unrouted connector has no DDC.
  */
+#include <linux/device.h>
 #include <linux/i2c.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
@@ -27,6 +28,7 @@
 
 #include <drm/drm_connector.h>
 #include <drm/drm_device.h>
+#include <drm/drm_drv.h>
 
 #include "connector.h"
 #include "dcp-ddc.h"
@@ -40,6 +42,7 @@
 
 struct apple_ddc {
 	struct i2c_adapter adapter;
+	struct drm_device *drm;
 	struct apple_connector *connector;
 	/* One transfer at a time: the service answers them in order. */
 	struct mutex lock;
@@ -57,19 +60,23 @@ struct apple_ddc {
 int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 		   struct apple_ddc_xfer *xfer)
 {
-	const struct i2c_msg *m = &msgs[0];
+	const struct i2c_msg *m;
 
 	/* i2c-dev marks its buffers DMA-safe; no other flag is carried. */
-	if (num < 1 || num > 2 || (m->flags & ~(I2C_M_RD | I2C_M_DMA_SAFE)))
+	if (!msgs || num < 1 || num > 2)
+		return -EOPNOTSUPP;
+	m = &msgs[0];
+	if (m->flags & ~(I2C_M_RD | I2C_M_DMA_SAFE))
 		return -EOPNOTSUPP;
 	if (m->addr != DDC_CI_ADDR && m->addr != DDC_EDID_ADDR)
 		return -EOPNOTSUPP;
 	if (num == 2) {
 		const struct i2c_msg *r = &msgs[1];
 
-		if ((m->flags & I2C_M_RD) || m->len != 1 || r->addr != m->addr ||
+		if ((m->flags & I2C_M_RD) || m->len != 1 || !m->buf ||
+		    r->addr != m->addr ||
 		    (r->flags & ~I2C_M_DMA_SAFE) != I2C_M_RD || !r->len ||
-		    r->len > DCPAV_I2C_MAX_DATA)
+		    !r->buf || r->len > DCPAV_I2C_MAX_DATA)
 			return -EOPNOTSUPP;
 		*xfer = (struct apple_ddc_xfer) {
 			.read = true, .chip = m->addr, .offset = m->buf[0],
@@ -79,7 +86,7 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 	}
 	if (m->flags & I2C_M_RD) {
 		/* A DDC/CI reply's offset is the host address, the EDID's the counter. */
-		if (!m->len || m->len > DCPAV_I2C_MAX_DATA)
+		if (!m->len || !m->buf || m->len > DCPAV_I2C_MAX_DATA)
 			return -EOPNOTSUPP;
 		*xfer = (struct apple_ddc_xfer) {
 			.read = true, .chip = m->addr,
@@ -88,7 +95,7 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 		};
 		return 0;
 	}
-	if (!m->len || m->len - 1 > DCPAV_I2C_MAX_DATA)
+	if (!m->len || !m->buf || m->len - 1 > DCPAV_I2C_MAX_DATA)
 		return -EOPNOTSUPP;
 	if (m->addr == DDC_EDID_ADDR) {
 		/*
@@ -108,17 +115,22 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 	return 0;
 }
 
-static int apple_ddc_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int num)
+static int apple_ddc_xfer_locked(struct i2c_adapter *adapter,
+				 struct apple_ddc *ddc,
+				 struct i2c_msg *msgs, int num)
 {
-	struct apple_ddc *ddc = i2c_get_adapdata(adapter);
 	struct platform_device *pdev;
+	struct apple_dcp *dcp;
 	struct apple_ddc_xfer xfer;
 	int ret;
 
-	guard(mutex)(&ddc->lock);
 	ret = apple_ddc_plan(msgs, num, ddc->edid_offset, &xfer);
 	if (ret) {
-		dev_dbg(&adapter->dev, "%d message(s) to %#x not supported\n", num, msgs[0].addr);
+		if (num > 0 && msgs)
+			dev_dbg(&adapter->dev, "%d message(s) to %#x not supported\n",
+				num, msgs[0].addr);
+		else
+			dev_dbg(&adapter->dev, "%d message(s) not supported\n", num);
 		return ret;
 	}
 	if (xfer.none) {
@@ -128,8 +140,15 @@ static int apple_ddc_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int
 	pdev = READ_ONCE(ddc->connector->dcp);
 	if (!pdev)
 		return -ENODEV;
-	ret = dcpavserv_i2c(platform_get_drvdata(pdev), xfer.read, xfer.chip,
-			    xfer.offset, xfer.buf, xfer.len);
+	get_device(&pdev->dev);
+	dcp = platform_get_drvdata(pdev);
+	if (!dcp || READ_ONCE(dcp->quiescing)) {
+		put_device(&pdev->dev);
+		return -ENODEV;
+	}
+	ret = dcpavserv_i2c(dcp, xfer.read, xfer.chip, xfer.offset,
+			    xfer.buf, xfer.len);
+	put_device(&pdev->dev);
 	dev_dbg(&adapter->dev, "%s chip %#x offset %#x len %zu: %d\n",
 		xfer.read ? "read" : "write", xfer.chip, xfer.offset, xfer.len, ret);
 	if (ret)
@@ -138,6 +157,21 @@ static int apple_ddc_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int
 	if (xfer.chip == DDC_EDID_ADDR && xfer.read)
 		ddc->edid_offset = xfer.offset + xfer.len;
 	return num;
+}
+
+static int apple_ddc_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int num)
+{
+	struct apple_ddc *ddc = i2c_get_adapdata(adapter);
+	int idx, ret;
+
+	if (!drm_dev_enter(ddc->drm, &idx))
+		return -ENODEV;
+
+	scoped_guard(mutex, &ddc->lock)
+		ret = apple_ddc_xfer_locked(adapter, ddc, msgs, num);
+
+	drm_dev_exit(idx);
+	return ret;
 }
 
 static u32 apple_ddc_functionality(struct i2c_adapter *adapter)
@@ -160,6 +194,7 @@ struct i2c_adapter *apple_ddc_create(struct drm_device *drm,
 
 	if (!ddc)
 		return ERR_PTR(-ENOMEM);
+	ddc->drm = drm;
 	ddc->connector = connector;
 	mutex_init(&ddc->lock);
 	ddc->adapter.owner = THIS_MODULE;

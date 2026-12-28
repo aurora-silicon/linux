@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-/* hypercalls: Check the ARM64's psuedo-firmware bitmap register interface.
+/* hypercalls: Check the ARM64's pseudo-firmware bitmap register interface.
  *
  * The test validates the basic hypercall functionalities that are exposed
- * via the psuedo-firmware bitmap register. This includes the registers'
+ * via the pseudo-firmware bitmap register. This includes the registers'
  * read/write behavior before and after the VM has started, and if the
  * hypercalls are properly masked or unmasked to the guest when disabled or
- * enabled from the KVM userspace, respectively.
+ * enabled from the KVM userspace, respectively. It also checks the two
+ * SMCCC_ARCH_FEATURES queries whose answer SMCCC pins to SUCCESS.
  */
 #include <errno.h>
+#include <sys/auxv.h>
 #include <linux/arm-smccc.h>
+#include <linux/auxvec.h>
+#include <asm/hwcap.h>
 #include <asm/kvm.h>
 #include <kvm_util.h>
 
 #include "processor.h"
+
+#ifndef AT_HWCAP3
+#define AT_HWCAP3 29
+#endif
 
 #define FW_REG_ULIMIT_VAL(max_feat_bit) (GENMASK(max_feat_bit, 0))
 
@@ -97,6 +105,12 @@ static const struct test_hvc_info false_hvc_info[] = {
 	TEST_HVC_INFO(ARM_SMCCC_HV_PV_TIME_FEATURES, ARM_SMCCC_TRNG_RND64),
 };
 
+/* SMCCC pins the answer to SUCCESS, whatever the bitmaps hold. */
+static const struct test_hvc_info always_hvc_info[] = {
+	TEST_HVC_INFO(ARM_SMCCC_ARCH_FEATURES_FUNC_ID, ARM_SMCCC_VERSION_FUNC_ID),
+	TEST_HVC_INFO(ARM_SMCCC_ARCH_FEATURES_FUNC_ID, ARM_SMCCC_ARCH_FEATURES_FUNC_ID),
+};
+
 static void guest_test_hvc(const struct test_hvc_info *hc_info)
 {
 	unsigned int i;
@@ -128,6 +142,23 @@ static void guest_test_hvc(const struct test_hvc_info *hc_info)
 	}
 }
 
+static void guest_test_always_hvc(void)
+{
+	struct arm_smccc_res res;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(always_hvc_info); i++) {
+		memset(&res, 0, sizeof(res));
+		do_smccc(always_hvc_info[i].func_id, always_hvc_info[i].arg1,
+			 0, 0, 0, 0, 0, 0, &res);
+
+		__GUEST_ASSERT(res.a0 == SMCCC_RET_SUCCESS,
+			       "a0 = 0x%lx, func_id = 0x%x, arg1 = 0x%lx, stage = %u",
+			       res.a0, always_hvc_info[i].func_id,
+			       always_hvc_info[i].arg1, stage);
+	}
+}
+
 static void guest_code(void)
 {
 	while (stage != TEST_STAGE_END) {
@@ -137,6 +168,7 @@ static void guest_code(void)
 		case TEST_STAGE_HVC_IFACE_FEAT_DISABLED:
 		case TEST_STAGE_HVC_IFACE_FEAT_ENABLED:
 			guest_test_hvc(hvc_info);
+			guest_test_always_hvc();
 			break;
 		case TEST_STAGE_HVC_IFACE_FALSE_INFO:
 			guest_test_hvc(false_hvc_info);
@@ -162,7 +194,7 @@ struct st_time {
 
 static void steal_time_init(struct kvm_vcpu *vcpu)
 {
-	u64 st_ipa = (ulong)ST_GPA_BASE;
+	u64 st_ipa = (unsigned long)ST_GPA_BASE;
 	unsigned int gpages;
 
 	gpages = vm_calc_num_guest_pages(VM_MODE_DEFAULT, STEAL_TIME_SIZE);
@@ -170,6 +202,24 @@ static void steal_time_init(struct kvm_vcpu *vcpu)
 
 	vcpu_device_attr_set(vcpu, KVM_ARM_VCPU_PVTIME_CTRL,
 			     KVM_ARM_VCPU_PVTIME_IPA, &st_ipa);
+}
+
+static u64 fw_reg_reset_val(const struct kvm_fw_reg_info *reg_info)
+{
+	u64 reset_val = reg_info->reset_val;
+
+	if (reg_info->reg == KVM_REG_ARM_VENDOR_HYP_BMAP_2) {
+		unsigned long hwcap3 = getauxval(AT_HWCAP3);
+
+		if (hwcap3 & HWCAP3_APPLE_APFLG)
+			reset_val |= BIT(KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_ASPSR);
+		if (hwcap3 & HWCAP3_APPLE_AFP)
+			reset_val |= BIT(KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_AFPCR);
+		if (hwcap3 & HWCAP3_APPLE_AMX)
+			reset_val |= BIT(KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_AMX);
+	}
+
+	return reset_val;
 }
 
 static void test_fw_regs_before_vm_start(struct kvm_vcpu *vcpu)
@@ -180,15 +230,16 @@ static void test_fw_regs_before_vm_start(struct kvm_vcpu *vcpu)
 
 	for (i = 0; i < ARRAY_SIZE(fw_reg_info); i++) {
 		const struct kvm_fw_reg_info *reg_info = &fw_reg_info[i];
+		u64 reset_val = fw_reg_reset_val(reg_info);
 		u64 set_val;
 
 		/* First 'read' should be the reset value for the reg  */
 		val = vcpu_get_reg(vcpu, reg_info->reg);
-		TEST_ASSERT(val == reg_info->reset_val,
-			"Unexpected reset value for reg: 0x%lx; expected: 0x%lx; read: 0x%lx",
-			reg_info->reg, reg_info->reset_val, val);
+		TEST_ASSERT(val == reset_val,
+			    "Unexpected reset value for reg: 0x%lx; expected: 0x%lx; read: 0x%lx",
+			    reg_info->reg, reset_val, val);
 
-		if (reg_info->reset_val)
+		if (reset_val)
 			set_val = 0;
 		else
 			set_val = FW_REG_ULIMIT_VAL(reg_info->max_feat_bit);

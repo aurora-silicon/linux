@@ -12,8 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE_DIRECTORIES = (
     'drivers/soc/apple/', 'drivers/pmdomain/apple/', 'drivers/phy/apple/',
-    'drivers/gpu/drm/apple/', 'drivers/gpu/drm/asahi/', 'sound/soc/apple/',
-    'drivers/net/wireless/apple/',
+    'drivers/gpu/drm/apple/', 'drivers/gpu/drm/asahi/', 'drivers/gpu/drm/aurora/',
+    'sound/soc/apple/', 'drivers/net/wireless/apple/',
 )
 # Native options that stay off until their stated prerequisites ship; the fragment must say
 # so with "# CONFIG_<name> is not set".

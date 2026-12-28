@@ -309,20 +309,24 @@ static void platform_resume_finish(suspend_state_t state)
 
 static int platform_suspend_begin(suspend_state_t state)
 {
-	if (state == PM_SUSPEND_TO_IDLE && s2idle_ops && s2idle_ops->begin)
-		return s2idle_ops->begin();
-	else if (suspend_ops && suspend_ops->begin)
+	if (state == PM_SUSPEND_TO_IDLE) {
+		if (s2idle_ops && s2idle_ops->begin)
+			return s2idle_ops->begin();
+	} else if (suspend_ops && suspend_ops->begin) {
 		return suspend_ops->begin(state);
-	else
-		return 0;
+	}
+
+	return 0;
 }
 
 static void platform_resume_end(suspend_state_t state)
 {
-	if (state == PM_SUSPEND_TO_IDLE && s2idle_ops && s2idle_ops->end)
-		s2idle_ops->end();
-	else if (suspend_ops && suspend_ops->end)
+	if (state == PM_SUSPEND_TO_IDLE) {
+		if (s2idle_ops && s2idle_ops->end)
+			s2idle_ops->end();
+	} else if (suspend_ops && suspend_ops->end) {
 		suspend_ops->end();
+	}
 }
 
 static void platform_recover(suspend_state_t state)
@@ -412,6 +416,46 @@ void __weak arch_suspend_enable_irqs(void)
 	local_irq_enable();
 }
 
+/* Set while the system goes back to sleep after a dark wake, with user space still frozen. */
+static bool pm_dark_reentry;
+
+/**
+ * pm_dark_wake_window - Check if the system is in a dark wake or going back to sleep after one.
+ *
+ * True from a dark wake's classification until its re-entry into the sleep state ends, and
+ * through that re-entry's own resume. A wakeup that only matters there, as an RTC alarm the
+ * re-entry would otherwise go through, can report itself as a hard one then and nowhere else.
+ */
+bool pm_dark_wake_window(void)
+{
+	return pm_dark_wake() || READ_ONCE(pm_dark_reentry);
+}
+EXPORT_SYMBOL_GPL(pm_dark_wake_window);
+
+static BLOCKING_NOTIFIER_HEAD(pm_dark_wake_end_chain);
+
+/**
+ * register_pm_dark_wake_end_notifier - Be told when a dark wake is given up.
+ * @nb: Notifier to call.
+ *
+ * The chain runs after the suspend that follows a dark wake failed, with every
+ * device resumed and user space still frozen. A driver whose resume left
+ * something out for the dark wake finishes it here if neither ->resume() nor
+ * ->complete() did, which is the case when the suspend failed before it
+ * prepared the device. User space then finds the same state as after any wake.
+ */
+int register_pm_dark_wake_end_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&pm_dark_wake_end_chain, nb);
+}
+EXPORT_SYMBOL_GPL(register_pm_dark_wake_end_notifier);
+
+int unregister_pm_dark_wake_end_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&pm_dark_wake_end_chain, nb);
+}
+EXPORT_SYMBOL_GPL(unregister_pm_dark_wake_end_notifier);
+
 void pm_consume_dark_wake(void)
 {
 	unsigned int irq;
@@ -431,6 +475,22 @@ void pm_consume_dark_wake(void)
 		pm_wakeup_consume_irq(irq);
 	if (pm_wakeup_irq() || pm_wakeup_pending())
 		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+}
+
+/**
+ * pm_end_dark_wake - End a dark wake if a device found something for user space.
+ *
+ * To be called between the resume of all devices and their ->complete(), which
+ * then finishes what they left out, as after a failed sleep. The system does
+ * not go back to sleep, and the sleep has not failed.
+ */
+void pm_end_dark_wake(void)
+{
+	if (!pm_dark_wake() || !pm_wakeup_pending())
+		return;
+
+	pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+	WRITE_ONCE(pm_dark_wake_irq, 0);
 }
 
 /**
@@ -569,7 +629,9 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Resume_devices:
 	suspend_test_start();
-	dpm_resume_end(PMSG_RESUME);
+	dpm_resume(PMSG_RESUME);
+	pm_end_dark_wake();
+	dpm_resume_complete(PMSG_RESUME);
 	suspend_test_finish("resume devices");
 	trace_suspend_resume(TPS("console_resume_all"), state, true);
 	console_resume_all();
@@ -676,7 +738,11 @@ static int enter_state(suspend_state_t state)
 	while (!error && pm_dark_wake()) {
 		pr_info("dark wake: suspending again (%s)\n", mem_sleep_labels[state]);
 		pm_suspend_clear_flags();
+		WRITE_ONCE(pm_dark_reentry, true);
 		error = suspend_devices_and_enter(state);
+		WRITE_ONCE(pm_dark_reentry, false);
+		if (error)
+			blocking_notifier_call_chain(&pm_dark_wake_end_chain, 0, NULL);
 	}
 
  Finish:

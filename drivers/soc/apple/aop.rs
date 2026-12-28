@@ -49,6 +49,7 @@ use kernel::{
         from_fourcc,
         EPICService,
         FakehidListener,
+        MotionCalibration,
         ReportListener,
         SourceRing,
         AOP, //
@@ -382,11 +383,18 @@ struct EPICHeaderV4 {
 
 const _: () = assert!(mem::size_of::<EPICHeaderV4>() == mem::size_of::<EPICHeader>());
 
+/// Where a sensor report's sub-header of version 2 has the time of the sample: a report has no
+/// tag, and the low half of its sample count comes first.
+const REPORT_TIME_OFFSET: usize = mem::offset_of!(EPICHeader, _unk1);
+
 /// The EPIC header fields that message dispatch needs.
 struct EPICHeaderFields {
     category: u8,
     subtype: u16,
     tag: u16,
+    /// Of a sensor report: when the sample was taken, in microseconds of the AOP's clock. Seen
+    /// on the T6050; the listener decides whether its service has it.
+    sampled_us: u64,
 }
 
 impl EPICHeaderFields {
@@ -398,15 +406,20 @@ impl EPICHeaderFields {
             return None;
         }
         let (hdr, data) = msg.split_at(mem::size_of::<EPICHeader>());
-        let tag_offset = if hdr[mem::offset_of!(EPICHeader, sub_version)] >= 4 {
-            mem::offset_of!(EPICHeaderV4, tag)
+        let (tag_offset, time_offset) = if hdr[mem::offset_of!(EPICHeader, sub_version)] >= 4 {
+            (
+                mem::offset_of!(EPICHeaderV4, tag),
+                mem::offset_of!(EPICHeaderV4, sub_timestamp),
+            )
         } else {
-            mem::offset_of!(EPICHeader, tag)
+            (mem::offset_of!(EPICHeader, tag), REPORT_TIME_OFFSET)
         };
         let fields = EPICHeaderFields {
             category: hdr[mem::offset_of!(EPICHeader, category)],
             subtype: le_u16(hdr, mem::offset_of!(EPICHeader, subtype)),
             tag: le_u16(hdr, tag_offset),
+            sampled_us: u64::from(le_u32(hdr, time_offset))
+                | u64::from(le_u32(hdr, time_offset + 4)) << 32,
         };
         Some((fields, data))
     }
@@ -495,7 +508,7 @@ struct AFKEndpoint {
     index: u8,
     /// The AFK handshake was started; only such endpoints are shut down.
     started: bool,
-    iomem: Option<Coherent<[u8]>>,
+    iomem: Option<Coherent<'static, [u8]>>,
     txbuf: Option<AFKRingBuffer>,
     rxbuf: Option<AFKRingBuffer>,
     seq: u16,
@@ -696,8 +709,10 @@ impl AFKEndpoint {
         // is dropped by `AopData::remove()`, which runs from unbind or from a
         // failed probe while the device is still bound, and no callback runs
         // once that drop has returned. So the device is bound for as long as
-        // this callback runs.
-        let bound_dev = unsafe { dev.as_bound() };
+        // this callback runs. `AopData::remove()` then drops or leaks the
+        // buffer before the device unbinds, so `'static` does not outlive it.
+        let bound_dev: &'static device::Device<Bound> =
+            unsafe { &*core::ptr::from_ref(dev.as_bound()) };
         let iomem = Coherent::<u8>::zeroed_slice(bound_dev, size, GFP_KERNEL)?;
         let iova = iomem.dma_address();
         // Own the buffer before its address leaves the host: should the
@@ -809,16 +824,23 @@ impl AFKEndpoint {
         }
         Ok(())
     }
-    /// A reply with no matching call after a hibernation restore is leftover
-    /// firmware completion for a request that is not in this kernel. Drop it
-    /// without a warning. Any other unmatched reply is still an error.
-    fn stale_reply_after_restore() -> Result<()> {
-        // SAFETY: only reads a flag the PM core keeps until the next snapshot.
-        if unsafe { bindings::pm_hibernate_is_restored() } {
+    /// A reply with no matching call on a session restored from hibernation is
+    /// a leftover firmware completion for a request that is not in this
+    /// kernel. Drop it without a warning. Any other unmatched reply — including
+    /// one on a fresh post-restore session — is still an error.
+    fn stale_reply_result(hib_frozen: bool, hibernate_restored: bool) -> Result<()> {
+        if hib_frozen && hibernate_restored {
             Ok(())
         } else {
             Err(ENOENT)
         }
+    }
+
+    fn stale_reply_after_restore(client: ArcBorrow<'_, AopData>) -> Result<()> {
+        // SAFETY: only reads a flag the PM core keeps until the next snapshot.
+        Self::stale_reply_result(client.hib_frozen.load(Acquire), unsafe {
+            bindings::pm_hibernate_is_restored()
+        })
     }
 
     /// Counts a message the endpoint could not handle and logs it. The log
@@ -859,7 +881,7 @@ impl AFKEndpoint {
                 || subtype == EPIC_SUBTYPE_GYRO_REPORT
                 || subtype == EPIC_SUBTYPE_ACCEL_REPORT
             {
-                return client.process_fakehid_report(self, qhdr.channel, data);
+                return client.process_fakehid_report(self, qhdr.channel, data, ehdr.sampled_us);
             } else if client.process_report(self, qhdr.channel, subtype, data)? {
                 return Ok(());
             }
@@ -892,11 +914,11 @@ impl AFKEndpoint {
                     _ if client.epic_v4 => {
                         match self.calls.iter().position(|c| c.is_some()) {
                             Some(slot) => slot,
-                            None => return Self::stale_reply_after_restore(),
+                            None => return Self::stale_reply_after_restore(client),
                         }
                     }
                     _ if tag == 0 || tag > self.calls.len() => return Err(EINVAL),
-                    _ => return Self::stale_reply_after_restore(),
+                    _ => return Self::stale_reply_after_restore(client),
                 };
                 let tag = slot + 1;
                 let (future, ret) = match self.calls[slot].take() {
@@ -904,7 +926,7 @@ impl AFKEndpoint {
                     Some(CallSlot::Abandoned) => {
                         // The late reply to a call that timed out; its slot
                         // is free again.
-                        if Self::stale_reply_after_restore().is_err() {
+                        if Self::stale_reply_after_restore(client).is_err() {
                             dev_warn!(
                                 client.dev,
                                 "Late reply for tag {} on endpoint {}",
@@ -914,7 +936,7 @@ impl AFKEndpoint {
                         }
                         return Ok(());
                     }
-                    None => return Self::stale_reply_after_restore(),
+                    None => return Self::stale_reply_after_restore(client),
                 };
                 let extra_data = ret.map(|mut ret| {
                     let len = cmp::min(data.len() - 4, ret.len());
@@ -1190,7 +1212,7 @@ struct SetupEndpoint {
 struct SetupState {
     /// `None` until the port is opened and again once it is closed.
     mbox: Option<mailbox::Mailbox<SetupPortCallback>>,
-    arena: Option<Coherent<[u8]>>,
+    arena: Option<Coherent<'static, [u8]>>,
     /// The next unassigned page of the arena.
     next_page: usize,
     endpoints: [Option<SetupEndpoint>; SETUP_MAX_ENDPOINTS],
@@ -1383,10 +1405,13 @@ static HALTED_AT_UNBIND: Atomic<bool> = Atomic::new(false);
 /// ([`AopData::remap_fw_regions_cold`]).
 static COLD_REPROBE: Atomic<bool> = Atomic::new(false);
 
-/// The firmware regions mapped in the default domain now (phys, IOVA, size):
-/// -1 until the first probe takes them from the device tree; a cold probe
-/// replaces them with those of the boot that resumed the image.
-const FW_SET_MAX: usize = 8;
+/// Bound both the cold-resume scratch array and the saved set. The T8132
+/// AOP's memory-region list has 18 entries including MMIO windows. Round
+/// up to the next power of two, keeping the scratch array below 1 KiB.
+const FW_SET_MAX: usize = 32;
+
+/// Number of regions mapped in the default domain, or -1 to use the
+/// original device tree until the first successful cold remap.
 static FW_CUR_LEN: AtomicI32 = AtomicI32::new(-1);
 static FW_CUR: [[AtomicU64; 3]; FW_SET_MAX] =
     [const { [const { AtomicU64::new(0) }; 3] }; FW_SET_MAX];
@@ -1436,10 +1461,16 @@ struct AopData {
     /// once the queue drains. Never held across a drain.
     #[pin]
     registration_gate: Mutex<aop_services::Claims>,
+    motion: Arc<Mutex<MotionCalibration>>,
     /// Set once by the first teardown; later teardowns return at once.
     removing: Atomic<bool>,
     /// Set when the transport starts closing; no call is started after it.
     transport_closing: Atomic<bool>,
+    /// Set by `aop_freeze` before a hibernation snapshot (and reinforced by
+    /// `aop_restore`), cleared by `aop_thaw`. Carried into the restored image
+    /// so stale-reply suppression applies only to the pre-hibernation session,
+    /// not to a freshly reprobed `AopData` after restore.
+    hib_frozen: Atomic<bool>,
     /// The co-processor was started; only then is there anything to shut
     /// down and to retain.
     cpu_started: Atomic<bool>,
@@ -1453,6 +1484,9 @@ struct AopData {
     setup_queue: Option<OwnedQueue>,
     /// A setup-port message could not be queued from the interrupt handler.
     setup_lost: Atomic<bool>,
+    /// The ambient light sensor's calibration file is missing, so the sensor
+    /// cannot report until the AOP starts again.
+    als_uncalibrated: Atomic<bool>,
     #[pin]
     setup: Mutex<SetupState>,
     /// Signalled after every setup-port message.
@@ -1659,6 +1693,8 @@ impl AopData {
             None
         };
         let claims = aop_services::Claims::new()?;
+        let motion =
+            MotionCalibration::for_controller(dev.resource_by_index(1).ok_or(EINVAL)?.start())?;
         Arc::pin_init(
             pin_init!(
                 AopData {
@@ -1666,13 +1702,16 @@ impl AopData {
                     epic_v4: cfg.epic_v4,
                     registration_queue,
                     registration_gate <- new_mutex!(claims),
+                    motion,
                     removing: Atomic::new(false),
                     transport_closing: Atomic::new(false),
+                    hib_frozen: Atomic::new(false),
                     cpu_started: Atomic::new(false),
                     quiesce_on_unbind: cfg.quiesce_on_unbind,
                     required_endpoints: cfg.required_endpoints,
                     setup_queue,
                     setup_lost: Atomic::new(false),
+                    als_uncalibrated: Atomic::new(false),
                     setup <- new_mutex!(SetupState::new(
                         cfg.setup_epmap_endpoints,
                         cfg.setup_wait_system_endpoints
@@ -1785,6 +1824,11 @@ impl AopData {
         channel: u32,
         name: &[u8],
     ) -> Result<()> {
+        // A sensor that cannot report gets no device: userspace would offer
+        // automatic brightness and poll it for a first reading forever.
+        if name == b"als" && self.als_uncalibrated.load(Acquire) {
+            return Ok(());
+        }
         let svc = EPICService {
             channel,
             endpoint: ep.index,
@@ -1839,11 +1883,17 @@ impl AopData {
         Ok(false)
     }
 
-    fn process_fakehid_report(&self, ep: &AFKEndpoint, ch: u32, data: &[u8]) -> Result<()> {
+    fn process_fakehid_report(
+        &self,
+        ep: &AFKEndpoint,
+        ch: u32,
+        data: &[u8],
+        sampled_us: u64,
+    ) -> Result<()> {
         let guard = self.hid_listeners.lock();
         for entry in &*guard {
             if entry.svc.endpoint == ep.index && entry.svc.channel == ch {
-                return entry.listener.process_fakehid_report(data);
+                return entry.listener.process_timed_report(data, sampled_us);
             }
         }
         Ok(())
@@ -2353,9 +2403,8 @@ impl AopData {
     ///
     /// Nothing is stored: [`Self::fw_set_load`] returns the device tree's set
     /// until a resume from disk replaced it, so only
-    /// [`Self::remap_fw_regions_cold`] records a set. The device tree may list
-    /// more regions than [`FW_SET_MAX`] (18 on the T8132 AOP: the firmware
-    /// segments plus its MMIO windows), and the probe must not fail on that.
+    /// [`Self::remap_fw_regions_cold`] records a set. Normal probe must
+    /// remain independent of the cold-resume limit [`FW_SET_MAX`].
     fn check_fw_regions(
         dev: &device::Device,
         ec0p: u64,
@@ -2731,6 +2780,16 @@ impl AopData {
 }
 
 impl AOP for AopData {
+    fn calibrate_motion(&self, svc: &EPICService, write: &mut dyn FnMut() -> Result) -> Result {
+        if self.transport_closing.load(Acquire) {
+            return Err(ENODEV);
+        }
+        if self.sleeping.load(Acquire) {
+            return Err(EAGAIN);
+        }
+        self.motion.lock().calibrate(self, svc, write)
+    }
+
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32> {
         if self.transport_closing.load(Acquire) {
             return Err(ENODEV);
@@ -2873,6 +2932,11 @@ impl AOP for AopData {
             }
             return Ok(binding.ring.clone());
         }
+        // SAFETY: `dev` is a service device of this AOP, bound during the call.
+        // Its driver drops its reference when it unbinds, and `remove()` drops
+        // or leaks this one before it unregisters the device, so the ring is
+        // not freed after `dev` unbound.
+        let dev: &'static device::Device<Bound> = unsafe { &*core::ptr::from_ref(dev) };
         let buf = Coherent::<u8>::zeroed_slice(dev, size, GFP_KERNEL)?;
         let ring = Arc::new(SourceRing::new(buf), GFP_KERNEL)?;
         let iova = ring.iova;
@@ -2928,14 +2992,16 @@ impl AOP for AopData {
         let res = self.wait_call(ep_idx, svc, subtype, call)?;
         Ok((res.retcode, res.extra_data.ok_or(EIO)?))
     }
-    fn shared_buffer(&self, contents: &[u8]) -> Result<Coherent<[u8]>> {
+    unsafe fn shared_buffer(&self, contents: &[u8]) -> Result<Coherent<'static, [u8]>> {
         if self.transport_closing.load(Acquire) {
             return Err(ENODEV);
         }
         // SAFETY: The callers are the drivers of this device's service
         // children, while they are bound. `remove()` unregisters the children
-        // before this device unbinds, so it is bound during the call.
-        let bound = unsafe { self.dev.as_bound() };
+        // before this device unbinds, so it is bound during the call, and the
+        // caller drops the buffer before that.
+        let bound: &'static device::Device<Bound> =
+            unsafe { &*core::ptr::from_ref(self.dev.as_bound()) };
         Coherent::<u8>::from_slice(bound, contents, GFP_KERNEL)
     }
     fn has_epic_commands(&self) -> bool {
@@ -3080,7 +3146,8 @@ impl AopData {
         // SAFETY: Getting the mailbox added a device link from this device to
         // the provider, so the provider stays bound for as long as this device
         // is, and the arena is freed by `remove()` while this device is bound.
-        let bound = unsafe { mbox_dev.as_bound() };
+        let bound: &'static device::Device<Bound> =
+            unsafe { &*core::ptr::from_ref(mbox_dev.as_bound()) };
         let arena =
             Coherent::<u8>::zeroed_slice(bound, SETUP_ARENA_PAGES * SETUP_PAGE, GFP_KERNEL)?;
         let mut st = this.setup.lock();
@@ -3374,7 +3441,8 @@ impl AopData {
     /// node's firmware-name, before the AFK endpoints start. Without it the
     /// sensor answers property reads and accepts its reporting interval but
     /// never reports; the trusted side does not start it. A missing file is
-    /// not an error: the AOP's other services work without it.
+    /// not an error: the AOP's other services work without it, and the sensor
+    /// gets no device.
     ///
     /// Only firmware that asks for the ALS endpoint's setup buffer takes its
     /// calibration this way: T8140's fixed endpoint set includes it, and where
@@ -3411,6 +3479,7 @@ impl AopData {
                     &*name,
                     e
                 );
+                self.als_uncalibrated.store(true, Release);
                 return Ok(());
             }
         };
@@ -3660,9 +3729,12 @@ const HW_CFG_T6000: AopHwConfig = AopHwConfig {
     without_fw_regions: None,
     s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
+/// `nCal` keeps the firmware's own value, as on T8112 and T6000: with 0 the
+/// T6020 accelerometer, gyroscope and devmotion6 services bind but never
+/// report.
 const HW_CFG_T6020: AopHwConfig = AopHwConfig {
     ec0p: 0x0100_00000000,
-    ncal: Some(0),
+    ncal: None,
     aopt: 0,
     alig: 64,
     patch_bootargs: true,
@@ -3705,20 +3777,14 @@ const HW_CFG_T6040: AopHwConfig = AopHwConfig {
     without_fw_regions: None,
     s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
-/// T6040 (J616s) AFK sleep and wake order: the same endpoint sequence T6041
-/// uses. T6040 already used that order under the shared t604x compatible
-/// `apple,t6041-aop`. HW_CFG_T6040 itself stays empty so SoCs that copy it
-/// do not inherit a T604x-only sequence.
+/// T6040 (J616s) and T6041 (J616C) AFK sleep and wake order, as macOS 26.6.2
+/// uses it on the J616C (trace, 8 Nov 2026: sleep to these endpoints in this
+/// order, then the AP idle notice). T6040 already used that order under the
+/// shared t604x compatible `apple,t6041-aop`. HW_CFG_T6040 itself stays empty
+/// so SoCs that copy it do not inherit a T604x-only sequence.
 const HW_CFG_T6040_AFK: AopHwConfig = AopHwConfig {
     sleep_endpoints: &[0x2b, 0x2a, 0x24, 0x20, 0x27, 0x26, 0x28, 0x25, 0x21, 0x29, 0x23, 0x22],
     wake_endpoints: &[0x22, 0x23, 0x29, 0x21, 0x25, 0x28, 0x26, 0x27, 0x20, 0x24, 0x2a, 0x2b],
-    ..HW_CFG_T6040
-};
-/// T6041 (J616C): as T6040, with the AFK sleep and wake order macOS 26.6.2 uses on the J616C
-/// (trace, 8 Nov 2026: sleep to these endpoints in this order, then the AP idle notice).
-const HW_CFG_T6041: AopHwConfig = AopHwConfig {
-    sleep_endpoints: HW_CFG_T6040_AFK.sleep_endpoints,
-    wake_endpoints: HW_CFG_T6040_AFK.wake_endpoints,
     ..HW_CFG_T6040
 };
 /// T8132 (J713): as T6040. The bootloader hands the AOP over the same way, with
@@ -3871,6 +3937,11 @@ unsafe extern "C" fn aop_resume(dev: *mut bindings::device) -> c_int {
     0
 }
 
+/// Before taking a hibernation snapshot, mark this session as frozen so that
+/// if it is later resumed from disk, leftover replies arriving on the restored
+/// session before reprobe are dropped without warnings, whereas a newly
+/// reprobed session starts with `hib_frozen` clear.
+///
 /// The kernel that loads a hibernation image started this co-processor for
 /// its own boot, and its buffers are about to be overwritten by the image:
 /// shut the firmware down first, so that it stops writing into them. It
@@ -3881,12 +3952,29 @@ unsafe extern "C" fn aop_resume(dev: *mut bindings::device) -> c_int {
 ///
 /// Called by the PM core with a bound AOP device.
 unsafe extern "C" fn aop_freeze(dev: *mut bindings::device) -> c_int {
+    // SAFETY: by this function's contract.
+    let data = unsafe { aop_from_dev(dev) };
     // SAFETY: only reads a flag.
     if !unsafe { bindings::apple_rtkit_hib_restoring() } {
+        data.hib_frozen.store(true, Release);
         return 0;
     }
+    data.quiesce_for_image();
+    0
+}
+
+/// After the hibernation snapshot is taken (or if hibernation is aborted),
+/// this kernel continues running its live session: clear the freeze mark so
+/// unmatched replies are reported as errors again.
+///
+/// # Safety
+///
+/// Called by the PM core with a bound AOP device.
+unsafe extern "C" fn aop_thaw(dev: *mut bindings::device) -> c_int {
     // SAFETY: by this function's contract.
-    unsafe { aop_from_dev(dev) }.quiesce_for_image();
+    unsafe { aop_from_dev(dev) }
+        .hib_frozen
+        .store(false, Release);
     0
 }
 
@@ -3912,6 +4000,7 @@ unsafe extern "C" fn aop_restore(dev: *mut bindings::device) -> c_int {
     }
     // SAFETY: by this function's contract.
     let data = unsafe { aop_from_dev(dev) };
+    data.hib_frozen.store(true, Release);
     if !data.cpu_started.load(Acquire) || data.removing.load(Acquire) {
         return 0;
     }
@@ -3955,6 +4044,7 @@ static AOP_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
     suspend_late: Some(aop_suspend_late),
     resume: Some(aop_resume),
     freeze: Some(aop_freeze),
+    thaw: Some(aop_thaw),
     restore: Some(aop_restore),
     // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
     ..unsafe { core::mem::zeroed() }
@@ -3973,7 +4063,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t6020-aop")), &HW_CFG_T6020),
         (of::DeviceId::new(c_str!("apple,t8140-aop")), &HW_CFG_T8140),
         (of::DeviceId::new(c_str!("apple,t6040-aop")), &HW_CFG_T6040_AFK),
-        (of::DeviceId::new(c_str!("apple,t6041-aop")), &HW_CFG_T6041),
+        (of::DeviceId::new(c_str!("apple,t6041-aop")), &HW_CFG_T6040_AFK),
         (of::DeviceId::new(c_str!("apple,t8132-aop")), &HW_CFG_T8132),
         (of::DeviceId::new(c_str!("apple,t6050-aop")), &HW_CFG_T6050),
         (of::DeviceId::new(c_str!("apple,t8142-aop")), &HW_CFG_T8142),
@@ -3995,7 +4085,25 @@ impl platform::Driver for AopDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        // Do not start AOP firmware in a restore kernel while a resume-from-disk attempt
+        // is pending: firmware started by the loading boot cannot be restarted until reboot.
+        // SAFETY: Only reads a global hibernation state flag.
+        if unsafe { bindings::pm_hibernate_resume_pending() } {
+            return Err(EPROBE_DEFER);
+        }
         let matched: &'static AopHwConfig = info.ok_or(ENODEV)?;
+
+        // OF lists all children. Its fwnode iterator lists only available
+        // ones. Do not start the coprocessor when the board has explicitly
+        // disabled every service. A tree without any service descriptions
+        // still gets normal firmware discovery.
+        let dev = pdev.as_ref();
+        if dev.of_node().is_some_and(|n| n.children().next().is_some())
+            && dev.fwnode().is_some_and(|n| n.children().next().is_none())
+        {
+            return Err(ENODEV);
+        }
+
         let cfg = matched.for_regions(AopData::has_fw_regions(pdev.as_ref()));
         if !core::ptr::eq(cfg, matched) {
             dev_info!(
@@ -4075,6 +4183,8 @@ impl platform::Driver for AopDriver {
         if setup_port {
             AopData::setup_open(&data, pdev.as_ref())?;
         }
+        let halted = asc_mmio.read(ASC_CPU_CONTROL).cpu_run() == 0;
+        data.motion.lock().starting(halted);
         asc_mmio.update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<1>());
         data.cpu_started.store(true, Release);
         // The firmware runs from here on: a later unbind sees it running and
@@ -4103,6 +4213,7 @@ impl platform::Driver for AopDriver {
                 // nothing), then back to the halted state the bootloader
                 // left.
                 data.remove();
+                data.motion.lock().paused();
                 asc_mmio.update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<0>());
                 dev_err!(
                     pdev.as_ref(),
@@ -4169,11 +4280,42 @@ module_platform_driver! {
 mod tests {
     use super::*;
 
+    /// The packet of an accelerometer report of a J714c (T6050), without the report.
+    #[test]
+    fn test_report_header() {
+        const PACKET: [u8; 40] = [
+            0x02, 0x1e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0xe6, 0xe5, 0xc5, 0x00, 0x00,
+            0x00, 0x00, 0x16, 0x00, 0x00, 0x00, 0x02, 0x00, 0xc2, 0x00, 0xa0, 0xea, 0xd0, 0xc2,
+            0xe5, 0xc5, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        let Some((fields, data)) = EPICHeaderFields::decode(&PACKET) else {
+            panic!();
+        };
+        assert_eq!(fields.category, EPIC_CATEGORY_REPORT);
+        assert_eq!(fields.subtype, EPIC_SUBTYPE_ACCEL_REPORT);
+        // 9.2 ms before the packet's own time, 3320178346.
+        assert_eq!(fields.sampled_us, 3_320_169_168);
+        assert!(data.is_empty());
+    }
+
     #[test]
     fn test_should_sleep_enter() {
         assert!(should_sleep_enter(true, false));
         assert!(should_sleep_enter(false, true));
         assert!(should_sleep_enter(true, true));
         assert!(!should_sleep_enter(false, false));
+    }
+
+    #[test]
+    fn test_stale_reply_restore_scope() {
+        // Normal boot: unmatched reply is an error.
+        assert_eq!(AFKEndpoint::stale_reply_result(false, false), Err(ENOENT));
+        // Hibernating kernel between freeze and thaw: still an error.
+        assert_eq!(AFKEndpoint::stale_reply_result(true, false), Err(ENOENT));
+        // Restored pre-hibernation session: leftover reply silently dropped.
+        assert_eq!(AFKEndpoint::stale_reply_result(true, true), Ok(()));
+        // Freshly reprobed session after restore while sticky flag stays set: error.
+        assert_eq!(AFKEndpoint::stale_reply_result(false, true), Err(ENOENT));
     }
 }

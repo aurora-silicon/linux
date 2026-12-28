@@ -5,7 +5,7 @@
 Extracts and compiles the production UAT binding, slot allocator, and G14 27.2
 runtime state-machine paths from:
   - drivers/gpu/drm/asahi/slotalloc.rs (`SlotAllocator::{get,get_inner,try_get,
-    get_inner_impl}`, `Drop for Guard`)
+    rollback_guard,get_inner_impl}`, `Drop for Guard`)
   - drivers/gpu/drm/asahi/mmu.rs (`Uat::{bind,try_bind,bind_inner}`,
     `Drop for VmBind`, `binding_wire_generation`, `application_ttb1`)
   - drivers/gpu/drm/asahi/g14_v27_2.rs (`COMMAND_TIMEOUT_MS`, `STOP_DRAIN_MS`,
@@ -67,8 +67,10 @@ def build_harness(mutation=None):
     mmu_src = (ASAHI / 'mmu.rs').read_text()
     slot_src = (ASAHI / 'slotalloc.rs').read_text()
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
+    pmgr_src = (ASAHI / 'pmgr.rs').read_text()
     # The CLPC cap's ceiling steps, as production computes them.
-    clpc_ceiling_fn = extract_item((ASAHI / 'g14_v27_2_abi.rs').read_text(),
+    abi = (ASAHI / 'g14_v27_2_abi.rs').read_text()
+    clpc_ceiling_fn = extract_item(abi,
                                    'pub(crate) const fn clpc_ceiling(').replace('pub(crate) ', 'pub ', 1)
 
     # Structural assertions on production sources.
@@ -83,6 +85,7 @@ def build_harness(mutation=None):
         extract_item(slot_src, '    pub(crate) fn get('),
         extract_item(slot_src, '    pub(crate) fn get_inner('),
         extract_item(slot_src, '    pub(crate) fn try_get('),
+        extract_item(slot_src, '    fn rollback_guard('),
         extract_item(slot_src, '    fn get_inner_impl('),
     ])
     slot_guard_drop = extract_item(slot_src, 'impl<T: SlotItem> Drop for Guard<T> {')
@@ -111,10 +114,11 @@ def build_harness(mutation=None):
     vm_failed_fn = extract_item(g14_src, 'fn vm_failed(packet: &Packet) -> bool {')
     # The fabric/DCS busy hooks: their apple-pmgr-misc calls are configured out on the host.
     pmgr_hooks = '\n'.join([
-        extract_item(g14_src, 'fn pmgr_gpu_tracking_start() {'),
-        extract_item(g14_src, 'fn pmgr_gpu_tracking_stop() {'),
-        extract_item(g14_src, 'fn pmgr_gpu_busy_get() -> Result {'),
-        extract_item(g14_src, 'fn pmgr_gpu_busy_put() {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_tracking_start() {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_tracking_stop() {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_busy_get() -> Result {'),
+        extract_item(pmgr_src, 'fn pmgr_gpu_busy_put() {'),
+        'fn pmp_floor_gpu_activity(_: bool) {}',
     ])
     fw_wait = '\n'.join([
         extract_item(g14_src, 'struct FirmwareWait {'),
@@ -322,6 +326,8 @@ pub struct Delta(i64);
 impl Delta {{
     pub fn from_millis(ms: i64) -> Self {{ Self(ms * 1000) }}
     pub fn from_micros(us: i64) -> Self {{ Self(us) }}
+    pub fn from_nanos(ns: i64) -> Self {{ Self(ns / 1000) }}
+    pub fn as_nanos(self) -> i64 {{ self.0 * 1000 }}
 }}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -415,6 +421,7 @@ impl<T> KVec<T> {{
         }}
     }}
     pub fn pop(&mut self) -> Option<T> {{ self.0.pop() }}
+    pub fn as_mut_slice(&mut self) -> &mut [T] {{ &mut self.0 }}
     pub fn remove(&mut self, i: usize) -> Result<T> {{
         if i < self.0.len() {{ Ok(self.0.remove(i)) }} else {{ Err(EINVAL) }}
     }}
@@ -696,7 +703,7 @@ mod event {{
 
 mod gpu {{
     use super::*;
-    pub const POOL_SLOTS: usize = 8;
+    pub const POOL_SLOTS: usize = 16;
     pub const TILER: usize = 0;
     pub const FRAGMENT: usize = 1;
     pub const COMPUTE_KICK: u64 = 1;
@@ -807,6 +814,7 @@ mod gpu {{
         }}
         pub fn drain(&self) -> Result {{ Ok(()) }}
         pub fn top_pstate(&self) -> u32 {{ 8 }}
+        pub fn tick_sequence(&self) -> Result<u32> {{ Ok(10) }}
         pub fn set_perf_ceiling(&self, state: u32) -> Result {{
             self.ceiling.store(state, Ordering::SeqCst);
             self.ceiling_writes.fetch_add(1, Ordering::SeqCst);
@@ -880,6 +888,7 @@ mod render {{
         pub prepare_calls: AtomicUsize,
         pub published_calls: AtomicUsize,
         pub fail_prepare: StdMutex<Option<Error>>,
+        pub last_served: AtomicU64,
     }}
     impl QueueRender {{
         pub fn new() -> Arc<Self> {{
@@ -887,7 +896,14 @@ mod render {{
                 prepare_calls: AtomicUsize::new(0),
                 published_calls: AtomicUsize::new(0),
                 fail_prepare: StdMutex::new(None),
+                last_served: AtomicU64::new(0),
             }})
+        }}
+        pub fn last_served(&self) -> u64 {{
+            self.last_served.load(Ordering::Relaxed)
+        }}
+        pub fn note_served(&self, turn: u64) {{
+            self.last_served.store(turn, Ordering::Relaxed);
         }}
         pub fn prepare(&self, _cmd: &crate::m3::agx_uapi::UapiRenderCommand, _usc: u64, _buffer_busy: bool) -> Result<Option<Prep>> {{
             self.prepare_calls.fetch_add(1, Ordering::SeqCst);
@@ -1002,6 +1018,9 @@ impl Packet {{
             guard_quarantined: AtomicBool::new(false),
             result: StdMutex::new(None),
         }})
+    }}
+    fn preempt_gpu_va(&self) -> Option<u64> {{
+        self.preempt.as_ref().map(|p| p.gpu_va().get())
     }}
     fn timestamp_addresses(&self, _idx: usize) -> [u64; 2] {{ [0, 0] }}
     fn render_timestamp_addresses(&self, _idx: usize) -> [[u64; 2]; 2] {{ [[0, 0], [0, 0]] }}
@@ -1121,17 +1140,34 @@ impl DelayedWork {{
 {pmgr_hooks}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
+    pub const USAGE_IDLE_NS: i64 = 100_000_000;
+    {extract_item(abi, 'pub(crate) struct TickWatch', attributes=True)}
+    {extract_item(abi, 'impl TickWatch')}
+    {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn render_pool_budget(')}
+    {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum TimeoutAction {{
         FailAll,
         Recover,
     }}
+    pub fn compute_recheck_ns(elapsed: i64) -> i64 {{ elapsed }}
     pub fn command_timeout_action(phase: u32) -> TimeoutAction {{
         if phase == 1 {{ TimeoutAction::Recover }} else {{ TimeoutAction::FailAll }}
     }}
     pub fn guard_releasable(live: bool, kept: bool) -> bool {{
         !live && !kept
+    }}
+    pub const PENDING_AGE_TURNS: u64 = 64;
+    pub const fn pending_rank(urgency: u8, entered: u64, queue_served: u64, turn: u64) -> (u8, u64) {{
+        let base = 3u8.saturating_sub(urgency);
+        let since = if queue_served > entered {{ queue_served }} else {{ entered }};
+        let waited = turn.saturating_sub(since);
+        let boost = waited / PENDING_AGE_TURNS;
+        let effective = if boost >= base as u64 {{ 0 }} else {{ base - boost as u8 }};
+        (effective, queue_served)
     }}
     #[derive(Default, Debug)]
     pub struct RecoveryLedger;
@@ -1198,7 +1234,20 @@ impl ClpcCap {{
     fn level(&self) -> (u32, u32) {{ (self.level.load(Ordering::SeqCst), 6) }}
 }}
 
+struct Pending {{
+    packet: Arc<Packet>,
+    index: usize,
+    entered: u64,
+}}
+
+struct Recheck;
+impl Recheck {{
+    fn arm(&mut self, _: Delta) {{}}
+    fn disarm(&mut self) {{}}
+}}
+
 struct State {{
+    recheck: Option<Recheck>,
     peer: Peer,
     root: RootV27_2,
     pool: CommandPool,
@@ -1208,13 +1257,15 @@ struct State {{
     last: event::EventValue,
     sequence: u64,
     next_slot: usize,
-    waiting_unlink: Option<FirmwareWait>,
+    waiting_unlink: [Option<FirmwareWait>; 2],
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
     published: u64,
     late: u64,
     busy: u64,
+    render_slots: u64,
+    linked: u64,
     skipped: u64,
     unacked: u64,
     deferred: u64,
@@ -1223,7 +1274,8 @@ struct State {{
     capacity: u32,
     inflight: KVec<Inflight>,
     rendering: KVec<RenderFlight>,
-    pending: KVec<(Arc<Packet>, usize)>,
+    pending: KVec<Pending>,
+    turn: u64,
     accepting: bool,
     submitted: u64,
     retired: u64,
@@ -1238,6 +1290,8 @@ struct State {{
     hardware_unreachable: bool,
     idle_off_allowed: bool,
     gpu_busy_held: bool,
+    last_work: Option<Instant<Monotonic>>,
+    tick: g14_v27_2_abi::TickWatch,
     clpc: Option<ClpcCap>,
     perf_ceiling: u32,
 }}
@@ -1287,13 +1341,16 @@ impl Runtime {{
                 last,
                 sequence: 0,
                 next_slot: 0,
-                waiting_unlink: None,
+                waiting_unlink: [None, None],
                 waiting_control: None,
                 waiting_bind: None,
                 waiting_ring: None,
+                recheck: Some(Recheck),
                 published: 0,
                 late: 0,
                 busy: 0,
+                render_slots: 0,
+                linked: 0,
                 skipped: 0,
                 unacked: 0,
                 deferred: 0,
@@ -1303,6 +1360,7 @@ impl Runtime {{
                 inflight: KVec::new(),
                 rendering: KVec::new(),
                 pending: KVec::new(),
+                turn: 0,
                 accepting: true,
                 submitted: 0,
                 retired: 0,
@@ -1317,6 +1375,8 @@ impl Runtime {{
                 hardware_unreachable: false,
                 idle_off_allowed: false,
                 gpu_busy_held: false,
+                last_work: None,
+                tick: Default::default(),
                 clpc: None,
                 perf_ceiling: 8,
             }})),
@@ -1786,16 +1846,12 @@ fn test_urgency_reordering_and_fifo_order() {{
     assert_eq!(rt.submit(high_d.clone()), Ok(()));
     assert_eq!(rt.submit(high_e.clone()), Ok(()));
 
-    // Pending must be [high_d, high_e, med_a, med_b, low_c] (HIGH before MEDIUM before LOW, FIFO within ties).
+    // Pending holds all 5 queued renders, with high_d picked at index 0.
     {{
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
         assert_eq!(s.pending.len(), 5);
-        assert!(Arc::ptr_eq(&s.pending[0].0, &high_d));
-        assert!(Arc::ptr_eq(&s.pending[1].0, &high_e));
-        assert!(Arc::ptr_eq(&s.pending[2].0, &med_a));
-        assert!(Arc::ptr_eq(&s.pending[3].0, &med_b));
-        assert!(Arc::ptr_eq(&s.pending[4].0, &low_c));
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &high_d));
     }}
 
     // Retire each render in turn and confirm publication order and that lower priorities still complete.
@@ -1834,15 +1890,15 @@ fn test_urgency_preserves_partly_published_and_waiting_bind_front() {{
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
         assert_eq!(s.pending.len(), 1);
-        assert!(s.pending[0].1 > 0, "prefix of low_two should already be published");
+        assert!(s.pending[0].index > 0, "prefix of low_two should already be published");
     }}
     assert_eq!(rt.submit(high_new.clone()), Ok(()));
     {{
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
         assert_eq!(s.pending.len(), 2);
-        assert!(Arc::ptr_eq(&s.pending[0].0, &low_two), "partly-published packet must stay at front");
-        assert!(Arc::ptr_eq(&s.pending[1].0, &high_new));
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &low_two), "partly-published packet must stay at front");
+        assert!(Arc::ptr_eq(&s.pending[1].packet, &high_new));
     }}
 
     // 2. Packet at index 0 waiting on a context slot (waiting_bind.is_some()) must stay at index 0.
@@ -1860,8 +1916,8 @@ fn test_urgency_preserves_partly_published_and_waiting_bind_front() {{
         let g = rt2.state.lock();
         let s = g.as_ref().unwrap();
         assert_eq!(s.pending.len(), 2);
-        assert!(Arc::ptr_eq(&s.pending[0].0, &low_wait), "waiting_bind front packet must stay at front");
-        assert!(Arc::ptr_eq(&s.pending[1].0, &high_wait));
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &low_wait), "waiting_bind front packet must stay at front");
+        assert!(Arc::ptr_eq(&s.pending[1].packet, &high_wait));
     }}
 }}
 
@@ -1959,6 +2015,47 @@ fn test_clpc_cap_holds_the_performance_ceiling() {{
     }}
 }}
 
+fn test_urgency_aging_prevents_starvation() {{
+    reset_clock();
+    module_parameters::robust_isolation.set(0);
+    let rt = Runtime::new(4, mmu::UatFirmware::Handoff);
+    let vm = mmu::Vm::new(53);
+    let rq_high = render::QueueRender::new();
+    let rq_low = render::QueueRender::new();
+    let render_done = rt.state.lock().as_ref().unwrap().root.render_done_flags.clone();
+
+    // Hold state.rendering with an initial render so both HIGH and LOW queue in pending.
+    let seed = Packet::render_with_urgency(vm.clone(), rq_high.clone(), 2);
+    assert_eq!(rt.submit(seed), Ok(()));
+    let low = Packet::render_with_urgency(vm.clone(), rq_low.clone(), 0);
+    assert_eq!(rt.submit(low.clone()), Ok(()));
+
+    // Continuously submit HIGH packets every time one retires; LOW is 2 levels behind HIGH
+    // and must age to the front within 2 * PENDING_AGE_TURNS + 2 retirements.
+    let mut low_published_at = None;
+    for step in 0..(2 * g14_v27_2_abi::PENDING_AGE_TURNS as usize + 4) {{
+        let high = Packet::render_with_urgency(vm.clone(), rq_high.clone(), 2);
+        assert_eq!(rt.submit(high), Ok(()));
+        render_done[0].store(true, Ordering::SeqCst);
+        render_done[1].store(true, Ordering::SeqCst);
+        rt.service();
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        if let Some(flight) = s.rendering.first() {{
+            if Arc::ptr_eq(&flight.packet, &low) {{
+                low_published_at = Some(step);
+                break;
+            }}
+        }}
+    }}
+    assert!(low_published_at.is_some(), "LOW packet must not starve under sustained HIGH load");
+    // Drain the published LOW packet and confirm it completes cleanly.
+    render_done[0].store(true, Ordering::SeqCst);
+    render_done[1].store(true, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(low.outcome(), Some(Ok(())));
+}}
+
 fn main() {{
     test_clpc_cap_holds_the_performance_ceiling();
     test_try_bind_no_peer_guard();
@@ -1974,8 +2071,9 @@ fn main() {{
     test_stop_during_bind_wait_no_deadlock();
     test_urgency_reordering_and_fifo_order();
     test_urgency_preserves_partly_published_and_waiting_bind_front();
+    test_urgency_aging_prevents_starvation();
     test_cross_entity_dont_pipeline_low_to_medium_and_medium_to_high();
-    println!("g14-v27-2-try-bind-tests: all 15 cases passed");
+    println!("g14-v27-2-try-bind-tests: all 16 cases passed");
 }}
 '''
 

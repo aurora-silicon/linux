@@ -5,6 +5,7 @@
  * Copyright (C) The Asahi Linux Contributors
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
@@ -24,6 +25,8 @@
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/interrupt.h>
+
+#include <linux/dma/apple-admac.h>
 
 #include "dmaengine.h"
 
@@ -470,6 +473,8 @@ static void admac_write_hw_desc(struct admac_data *ad, int channo,
 {
 	u32 flags = FLAG_DESC_NOTIFY;
 
+	KUNIT_STATIC_STUB_REDIRECT(admac_write_hw_desc, ad, channo, addr, len);
+
 	if (ad->display) {
 		struct admac_chan *adchan = &ad->channels[channo];
 
@@ -498,26 +503,37 @@ static void admac_write_hw_desc(struct admac_data *ad, int channo,
 /*
  * Write one hardware descriptor for a dmaengine cyclic transaction.
  */
-static bool admac_cyclic_write_one_desc(struct admac_data *ad, int channo,
-					struct admac_tx *tx)
+static bool admac_cyclic_write_one_desc_at(struct admac_data *ad, int channo,
+					   struct admac_tx *tx, size_t offset)
 {
 	dma_addr_t addr;
+	size_t len;
 
 	if (tx->error)
 		return false;
 
-	addr = tx->buf_addr + (tx->submitted_pos % tx->buf_len);
+	if (WARN_ON_ONCE(offset >= tx->period_len))
+		offset = 0;
+
+	addr = tx->buf_addr + (tx->submitted_pos % tx->buf_len) + offset;
+	len = tx->period_len - offset;
 
 	/* If happens means we have buggy code */
-	WARN_ON_ONCE(addr + tx->period_len > tx->buf_end);
+	WARN_ON_ONCE(addr + len > tx->buf_end);
 
-	admac_write_hw_desc(ad, channo, addr, tx->period_len);
+	admac_write_hw_desc(ad, channo, addr, len);
 	/* Include a descriptor already consumed while the ring is refilled. */
 	tx->nperiods_outstanding++;
 
 	tx->submitted_pos += tx->period_len;
 	tx->submitted_pos %= 2 * tx->buf_len;
 	return true;
+}
+
+static bool admac_cyclic_write_one_desc(struct admac_data *ad, int channo,
+					struct admac_tx *tx)
+{
+	return admac_cyclic_write_one_desc_at(ad, channo, tx, 0);
 }
 
 /*
@@ -732,8 +748,12 @@ static enum dma_status admac_tx_status(struct dma_chan *chan, dma_cookie_t cooki
 
 	if (adtx && adtx->tx.cookie == cookie) {
 		ret = adtx->error ? DMA_ERROR : DMA_IN_PROGRESS;
-		residue = adtx->error ? adtx->buf_len :
-			admac_cyclic_read_residue(ad, adchan->no, adtx);
+		if (adtx->error)
+			residue = adtx->buf_len;
+		else if (adchan->lost)
+			residue = adtx->buf_len - adtx->reported_pos % adtx->buf_len;
+		else
+			residue = admac_cyclic_read_residue(ad, adchan->no, adtx);
 	} else {
 		ret = DMA_IN_PROGRESS;
 		residue = 0;
@@ -908,7 +928,8 @@ static void admac_restore_chan(struct admac_chan *adchan)
  * the channel configured and enabled, its first descriptor, then START,
  * then the rest.
  */
-static void admac_display_start_current_tx(struct admac_chan *adchan)
+static void admac_display_start_current_tx(struct admac_chan *adchan,
+					   size_t first_offset)
 {
 	struct admac_data *ad = adchan->host;
 	int ch = adchan->no, i;
@@ -924,7 +945,7 @@ static void admac_display_start_current_tx(struct admac_chan *adchan)
 		       ad->base + REG_CHAN_ENABLE(ad, ch));
 	writel_relaxed(T8132_CHAN_BURST_VAL, ad->base + REG_CHAN_BURST(ad, ch));
 
-	if (!admac_cyclic_write_one_desc(ad, ch, adchan->current_tx))
+	if (!admac_cyclic_write_one_desc_at(ad, ch, adchan->current_tx, first_offset))
 		return;
 	writel_relaxed(0, ad->base + REG_CHAN_UNK_A4(ad, ch));
 	admac_start_chan(adchan);
@@ -932,14 +953,15 @@ static void admac_display_start_current_tx(struct admac_chan *adchan)
 		admac_stop_chan(adchan);
 }
 
-static void admac_start_current_tx(struct admac_chan *adchan)
+static void admac_start_current_tx(struct admac_chan *adchan,
+				   size_t first_offset)
 {
 	struct admac_data *ad = adchan->host;
 	int ch = adchan->no;
 
 	admac_restore_chan(adchan);
 	if (ad->display) {
-		admac_display_start_current_tx(adchan);
+		admac_display_start_current_tx(adchan, first_offset);
 		return;
 	}
 	admac_reset_rings(adchan);
@@ -952,7 +974,7 @@ static void admac_start_current_tx(struct admac_chan *adchan)
 			       ad->base + REG_CHAN_ENABLE(ad, ch));
 	}
 
-	if (!admac_cyclic_write_one_desc(ad, ch, adchan->current_tx))
+	if (!admac_cyclic_write_one_desc_at(ad, ch, adchan->current_tx, first_offset))
 		return;
 	admac_start_chan(adchan);
 	if (!admac_cyclic_write_desc(ad, ch, adchan->current_tx))
@@ -973,7 +995,7 @@ static void admac_issue_pending(struct dma_chan *chan)
 
 		adchan->current_tx = tx;
 		adchan->nperiod_acks = 0;
-		admac_start_current_tx(adchan);
+		admac_start_current_tx(adchan, 0);
 	}
 	spin_unlock_irqrestore(&adchan->lock, flags);
 }
@@ -981,8 +1003,13 @@ static void admac_issue_pending(struct dma_chan *chan)
 static int admac_pause(struct dma_chan *chan)
 {
 	struct admac_chan *adchan = to_admac_chan(chan);
+	unsigned long flags;
 
+	spin_lock_irqsave(&adchan->lock, flags);
 	admac_stop_chan(adchan);
+	if (adchan->current_tx && !adchan->current_tx->error && !adchan->lost)
+		admac_cyclic_read_residue(adchan->host, adchan->no, adchan->current_tx);
+	spin_unlock_irqrestore(&adchan->lock, flags);
 
 	return 0;
 }
@@ -1065,15 +1092,31 @@ static int admac_resume(struct dma_chan *chan)
 		ret = -EIO;
 	} else if (adchan->lost && adchan->current_tx) {
 		struct admac_tx *tx = adchan->current_tx;
+		size_t span = 2 * tx->buf_len;
+		size_t offset = tx->reported_pos % tx->period_len;
+		size_t period_start = tx->reported_pos - offset;
 
-		/* The rings went with the registers: start again from the last period reclaimed. */
-		tx->submitted_pos = tx->reclaimed_pos;
+		if (offset && admac_resume_realigns(adchan))
+			offset = roundup(offset, adchan->realign_bytes);
+		if (offset >= tx->period_len) {
+			period_start = (period_start + tx->period_len) % span;
+			offset = 0;
+		}
+
+		/*
+		 * The rings went with the registers: resume from the last
+		 * reported position with a tail descriptor for the rest of the
+		 * current period so ALSA's hw_ptr never steps backward.
+		 */
+		tx->reclaimed_pos = period_start;
+		tx->submitted_pos = period_start;
+		tx->reported_pos = (period_start + offset) % span;
 		tx->nperiods_outstanding = 0;
 		adchan->nperiod_acks = 0;
-		admac_start_current_tx(adchan);
+		admac_start_current_tx(adchan, offset);
 	} else if (admac_resume_realigns(adchan)) {
 		admac_cyclic_realign(adchan);
-	} else {
+	} else if (adchan->current_tx) {
 		admac_start_chan(adchan);
 	}
 	spin_unlock_irqrestore(&adchan->lock, flags);
@@ -1134,6 +1177,22 @@ static void admac_synchronize(struct dma_chan *chan)
 	}
 }
 
+static void admac_pm_put(struct admac_data *ad)
+{
+	/*
+	 * Without a power domain here, the audio driver has the AOP firmware cut
+	 * the power as soon as its last channel is released or setup fails. The
+	 * interrupt has to be off by then, not after the autosuspend delay: the
+	 * handler reads registers first, and those reads fault without power.
+	 */
+	if (ad->dev->pm_domain) {
+		pm_runtime_mark_last_busy(ad->dev);
+		pm_runtime_put_autosuspend(ad->dev);
+	} else {
+		pm_runtime_put_sync_suspend(ad->dev);
+	}
+}
+
 static int admac_alloc_chan_resources(struct dma_chan *chan)
 {
 	struct admac_chan *adchan = to_admac_chan(chan);
@@ -1171,7 +1230,7 @@ static int admac_alloc_chan_resources(struct dma_chan *chan)
 						&adchan->carveout);
 	}
 	if (ret < 0) {
-		pm_runtime_put_autosuspend(ad->dev);
+		admac_pm_put(ad);
 		return ret;
 	}
 
@@ -1183,13 +1242,27 @@ static int admac_alloc_chan_resources(struct dma_chan *chan)
 static void admac_free_chan_resources(struct dma_chan *chan)
 {
 	struct admac_chan *adchan = to_admac_chan(chan);
+	unsigned long flags;
 
 	admac_terminate_all(chan);
 	admac_synchronize(chan);
 	if (!adchan->host->display)
 		admac_free_sram_carveout(adchan->host, admac_chan_direction(adchan->no),
 					 adchan->carveout);
-	pm_runtime_put_autosuspend(adchan->host->dev);
+
+	spin_lock_irqsave(&adchan->lock, flags);
+	memset(&adchan->cfg, 0, sizeof(adchan->cfg));
+	adchan->cfg_valid = false;
+	adchan->carveout = 0;
+	adchan->realign_bytes = 0;
+	adchan->lost = false;
+	adchan->reported = false;
+	adchan->nperiod_acks = 0;
+	adchan->seq = 0;
+	adchan->desc_id = 0;
+	spin_unlock_irqrestore(&adchan->lock, flags);
+
+	admac_pm_put(adchan->host);
 }
 
 static struct dma_chan *admac_dma_of_xlate(struct of_phandle_args *dma_spec,
@@ -1358,8 +1431,9 @@ static void admac_handle_chan_int(struct admac_data *ad, int no)
 {
 	u32 cause = readl_relaxed(ad->base + REG_CHAN_INTSTATUS(ad, no, ad->irq_index));
 
+	cause &= readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, no, ad->irq_index));
+
 	if (ad->display) {
-		cause &= readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, no, ad->irq_index));
 		admac_display_clear_status(ad, no);
 		if (cause & ~DISPLAY_STATUS_REPORT)
 			admac_display_handle_err(ad, no, cause & ~DISPLAY_STATUS_REPORT);
@@ -1368,8 +1442,13 @@ static void admac_handle_chan_int(struct admac_data *ad, int no)
 		return;
 	}
 
-	if (cause & STATUS_ERR)
+	if (cause & STATUS_ERR) {
+		if (cause & STATUS_DESC_DONE)
+			writel_relaxed(STATUS_DESC_DONE,
+				       ad->base + REG_CHAN_INTSTATUS(ad, no, ad->irq_index));
 		admac_handle_status_err(ad, no);
+		return;
+	}
 
 	if (cause & STATUS_DESC_DONE)
 		admac_handle_status_desc_done(ad, no);
@@ -1654,9 +1733,11 @@ static int admac_runtime_resume(struct device *dev)
 }
 
 /*
- * A firmware-driven sleep, refused or not, takes the registers of a channel a
- * client still holds (genpd gates the domain at noirq), and its client won't
- * configure it again: only a new hw_params does that.
+ * A firmware-driven sleep or a genpd power-down (such as ps_sio_adma at
+ * suspend_noirq, freeze_noirq, or poweroff_noirq) takes the registers of a
+ * channel a client still holds, and its client won't configure it again: only
+ * a new hw_params does that. Controllers without a pm_domain (such as
+ * aop_admac) keep their registers across s2idle and warm thaw/restore.
  */
 static void admac_mark_lost(struct admac_data *ad)
 {
@@ -1678,7 +1759,7 @@ static int admac_resume_early(struct device *dev)
 {
 	struct admac_data *ad = dev_get_drvdata(dev);
 
-	if (!pm_suspend_via_firmware())
+	if (!dev->pm_domain && !pm_suspend_via_firmware())
 		return 0;
 
 	admac_mark_lost(ad);
@@ -1690,11 +1771,39 @@ static int admac_restore_early(struct device *dev)
 {
 	struct admac_data *ad = dev_get_drvdata(dev);
 
-	if (pm_hibernate_restored_cold())
+	if (dev->pm_domain || pm_hibernate_restored_cold())
 		admac_mark_lost(ad);
 	return 0;
 }
 #endif
+
+/**
+ * apple_admac_chan_lost() - have a channel's registers programmed again
+ * @chan: a channel of this driver, held by the caller
+ *
+ * For a client whose firmware powered the controller down under its channel
+ * (an AOP serializer taken to idle): the channel's next start programs it
+ * from the configuration it was given, as after a system resume. Call it
+ * with the channel stopped.
+ */
+void apple_admac_chan_lost(struct dma_chan *chan)
+{
+	struct admac_chan *adchan;
+	unsigned long flags;
+
+	if (!chan || chan->device->device_issue_pending != admac_issue_pending)
+		return;
+	adchan = to_admac_chan(chan);
+
+	mutex_lock(&adchan->host->cache_alloc_lock);
+	adchan->host->ctl_programmed = false;
+	mutex_unlock(&adchan->host->cache_alloc_lock);
+
+	spin_lock_irqsave(&adchan->lock, flags);
+	adchan->lost = true;
+	spin_unlock_irqrestore(&adchan->lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_admac_chan_lost);
 
 /* Allocated channels must stay powered, including paused cyclic transfers. */
 static const struct dev_pm_ops admac_pm_ops = {
@@ -1716,14 +1825,34 @@ static void admac_kill_tasklets(struct admac_data *ad)
 		tasklet_kill(&ad->channels[i].tasklet);
 }
 
+static int admac_select_irq_from(const int irqs[IRQ_NOUTPUTS], int *irq_index)
+{
+	int err = -ENXIO;
+	int i;
+
+	for (i = 0; i < IRQ_NOUTPUTS; i++) {
+		if (irqs[i] >= 0) {
+			*irq_index = i;
+			return irqs[i];
+		}
+		if (irqs[i] == -EPROBE_DEFER)
+			err = -EPROBE_DEFER;
+		else if (err != -EPROBE_DEFER && irqs[i] != -ENXIO)
+			err = irqs[i];
+	}
+
+	return err;
+}
+
 static int admac_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct admac_data *ad;
 	struct dma_device *dma;
 	const struct admac_hw *hw;
+	int irqs[IRQ_NOUTPUTS];
 	u32 nchannels;
-	int err, irq, i;
+	int err, irq = -ENXIO, i;
 
 	err = of_property_read_u32(np, "dma-channels", &nchannels);
 	if (err || !nchannels || nchannels > NCHANNELS_MAX) {
@@ -1765,15 +1894,19 @@ static int admac_probe(struct platform_device *pdev)
 
 	/*
 	 * The controller has 4 IRQ outputs. Try them all until
-	 * we find one we can use.
+	 * we find one we can use, preserving -EPROBE_DEFER across
+	 * trailing absent slots.
 	 */
 	for (i = 0; i < IRQ_NOUTPUTS; i++) {
-		irq = platform_get_irq_optional(pdev, i);
-		if (irq >= 0) {
+		irqs[i] = platform_get_irq_optional(pdev, i);
+		if (irqs[i] >= 0) {
+			irq = irqs[i];
 			ad->irq_index = i;
 			break;
 		}
 	}
+	if (i == IRQ_NOUTPUTS)
+		irq = admac_select_irq_from(irqs, &ad->irq_index);
 
 	if (irq < 0)
 		return dev_err_probe(&pdev->dev, irq, "no usable interrupt\n");
@@ -1863,7 +1996,8 @@ static int admac_probe(struct platform_device *pdev)
 	}
 
 	dev_info(&pdev->dev, "Audio DMA Controller\n");
-	pm_runtime_put_autosuspend(ad->dev);
+	device_enable_async_suspend(ad->dev);
+	admac_pm_put(ad);
 
 	return 0;
 

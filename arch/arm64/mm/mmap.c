@@ -83,11 +83,14 @@ static bool devmem_pages_present(phys_addr_t start, size_t size)
 	return next > PHYS_PFN(last);
 }
 
+/*
+ * Do not allow /dev/mem mappings beyond the supported physical range.
+ */
 int valid_mmap_phys_addr_range(unsigned long pfn, size_t size)
 {
-	phys_addr_t start = PFN_PHYS(pfn);
+	const phys_addr_t limit = PHYS_MASK + 1;
 
-	if ((start + size) & ~PHYS_MASK)
+	if (size > limit || pfn > (limit - size) >> PAGE_SHIFT)
 		return 0;
 
 	/*
@@ -98,7 +101,7 @@ int valid_mmap_phys_addr_range(unsigned long pfn, size_t size)
 	 */
 	if (IS_ENABLED(CONFIG_ARCH_APPLE) && IS_ENABLED(CONFIG_STRICT_DEVMEM) &&
 	    of_machine_is_compatible("apple,arm-platform"))
-		return devmem_pages_present(start, size);
+		return devmem_pages_present(PFN_PHYS(pfn), size);
 
 	return 1;
 }
