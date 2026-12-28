@@ -403,6 +403,17 @@ pub(crate) enum Tier3RecoveryDrainOutcome {
     TimedOutUnhealthy,
 }
 
+/// The pool slot of the compute command with `stamp` on compute queue `qi`. Each queue counts its
+/// own stamps, so the stamp alone does not name a command.
+pub(crate) fn tier3_compute_slot_of(
+    queues: &[u8], stamps: &[u64], qi: usize, stamp: u64,
+) -> Option<usize> {
+    queues
+        .iter()
+        .zip(stamps)
+        .position(|(&q, &s)| stamp != 0 && usize::from(q) == qi && s == stamp)
+}
+
 /// Every DM queue: compute, then 3D, then TA.
 pub(crate) const TIER3_DM_QUEUES: usize = COMP_QUEUES + FS_QUEUES + 1;
 pub(crate) const TIER3_DM_FS: usize = COMP_QUEUES;
@@ -5257,39 +5268,17 @@ impl Tier3Runtime {
                         }
                         let err = if error_type == 1 { ETIMEDOUT } else { EIO };
                         let stamp_val = u64::from(event_value >> 8);
-                        if pipe_type == 2 {
-                            if let Some(comp_qi) = comp_qi_opt {
-                                let target = self
-                                    .cursor_gate
-                                    .lock()
-                                    .mark_compute_flight_failed(comp_qi, stamp_val)
-                                    .unwrap_or(stamp_val);
-                                let _ = self.comp_slots[comp_qi].mark_entry_failed(target, err);
-                            }
-                        } else if pipe_type == 1 {
-                            if let Some(fs_qi) = fs_qi_opt {
-                                let global_stamp = self
-                                    .cursor_gate
-                                    .lock()
-                                    .mark_render_flight_failed(fs_qi, stamp_val);
-                                if let Some(global_stamp) = global_stamp {
-                                    let _ = self.render_slot.mark_entry_failed(global_stamp, err);
-                                }
-                            }
-                        } else if pipe_type == 0 {
-                            let render_stamp =
-                                self.cursor_gate.lock().render_stamp_of_ta(stamp_val);
-                            if let Some(render_stamp) = render_stamp {
-                                let _ = self.render_slot.mark_entry_failed(render_stamp, err);
-                            }
+                        let dm = match pipe_type {
+                            0 => Some(TIER3_DM_TA),
+                            1 => fs_qi_opt.map(|qi| TIER3_DM_FS + qi),
+                            2 => comp_qi_opt,
+                            _ => None,
+                        };
+                        if let Some(dm) = dm {
+                            self.fail_command(dm, stamp_val, err);
                         }
                         self.recovery_gen.fetch_add(1, Ordering::AcqRel);
                         if queue_va != 0 {
-                            let dm = match pipe_type {
-                                0 => Some(TIER3_DM_TA),
-                                1 => fs_qi_opt.map(|qi| TIER3_DM_FS + qi),
-                                _ => comp_qi_opt,
-                            };
                             let cursors = self.retired_cursors();
                             let reply = v27_2_abi::encode_recover_channel(
                                 pipe_type,
@@ -5493,6 +5482,34 @@ impl Tier3Runtime {
         })
     }
 
+    /// Firmware stopped the command with `stamp` on DM queue `dm`: its fence gets `err` once the
+    /// command has left the queue, and its VM accepts no further work.
+    fn fail_command(&self, dm: usize, stamp: u64, err: Error) {
+        let s = self.submit.lock();
+        let vm = if dm < TIER3_DM_FS {
+            let flight = self.cursor_gate.lock().mark_compute_flight_failed(dm, stamp);
+            let stamp = flight.unwrap_or(stamp);
+            let _ = self.comp_slots[dm].mark_entry_failed(stamp, err);
+            tier3_compute_slot_of(&s.comp_slot_qi, &s.comp_slot_stamp, dm, stamp)
+                .and_then(|slot| s.comp_slot_vm[slot].as_ref())
+        } else {
+            let flight = if dm == TIER3_DM_TA {
+                self.cursor_gate.lock().render_stamp_of_ta(stamp)
+            } else {
+                self.cursor_gate.lock().mark_render_flight_failed(dm - TIER3_DM_FS, stamp)
+            };
+            let Some(stamp) = flight else { return };
+            let _ = self.render_slot.mark_entry_failed(stamp, err);
+            s.render.slot_state.iter().find_map(|st| match st {
+                RenderSlotState::InFlight { fs_stamp, _vm, .. } if *fs_stamp == stamp => Some(_vm),
+                _ => None,
+            })
+        };
+        if let Some(vm) = vm {
+            vm.note_fault(err);
+        }
+    }
+
     /// The DM queue whose command a recovery snapshot entry blames for the stop. The snapshot
     /// lists all running work, so most entries name bystanders.
     fn blamed_dm_queue(&self, flags: u32, target: u32) -> Option<usize> {
@@ -5589,6 +5606,7 @@ impl Tier3Runtime {
                 let target = rd32_vol(self.control.cpu, off + 4);
                 if let Some(dm) = self.blamed_dm_queue(flags, target) {
                     watch.blame(began.elapsed().as_millis(), dm, cursors[dm]);
+                    self.fail_command(dm, u64::from(target >> 8), EIO);
                 }
                 if v27_2_abi::stopped_tiler(flags) && !tpc_zeroed {
                     let active_vm = self.submit.lock().render.active_render_vm.clone();

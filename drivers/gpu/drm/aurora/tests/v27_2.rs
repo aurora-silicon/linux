@@ -2010,6 +2010,16 @@ mod suite {
     }
 
     #[test]
+    fn test_tier3_compute_slot_of() {
+        let (queues, stamps) = ([0u8, 1, 1, 3, 0], [7u64, 7, 9, 7, 0]);
+        let slot = |qi, stamp| v27_2_rt::tier3_compute_slot_of(&queues, &stamps, qi, stamp);
+        /* The queues count for themselves: the same stamp is another command on each. */
+        eqs!(slot(0, 7) => Some(0), slot(1, 7) => Some(1), slot(3, 7) => Some(3));
+        /* No such command, and a free slot, whose stamp is 0. */
+        eqs!(slot(2, 7) => None, slot(0, 9) => None, slot(0, 0) => None);
+    }
+
+    #[test]
     fn test_tier3_tiling_error_after_failed_submit() {
         use kernel::dma_fence::RawDmaFence;
         let slot = stamp_slot!(v27_2_rt::FS_EVENT_SLOT);

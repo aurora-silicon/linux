@@ -971,6 +971,21 @@ impl Vm {
     }
 
     #[inline]
+    /// Tells userspace that this VM's work failed with `err`, for good (`is_faulted`). Only the
+    /// first error stays.
+    pub(crate) fn note_fault(&self, err: Error) {
+        let ptr = self.status_page_ptr();
+        // SAFETY: `status_vmap` is valid for the lifetime of `Vm`.
+        unsafe {
+            let _ = core::sync::atomic::AtomicI32::from_ptr(&raw mut (*ptr).error)
+                .compare_exchange(0, err.to_errno(), Ordering::Release, Ordering::Relaxed);
+            core::ptr::write_volatile(
+                &raw mut (*ptr).status,
+                uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+            );
+        }
+    }
+
     pub(crate) fn is_faulted(&self) -> bool {
         let ptr = self.status_page_ptr();
         // SAFETY: `status_vmap` is valid for the lifetime of `Vm`.
