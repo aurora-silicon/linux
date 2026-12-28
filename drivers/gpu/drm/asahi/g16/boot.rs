@@ -1210,7 +1210,6 @@ pub(crate) fn start(
         built = Some(initdata::build(
             &d,
             &session.adt,
-            cfg,
             &session.regs,
             id.cores.count_ones(),
             session.idle_power_off(),

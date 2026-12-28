@@ -814,6 +814,7 @@ struct gl9755_host {
 	unsigned int	sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
 	bool		sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
 	bool		sdr104_off;		/* SDR104 taken off the host caps */
+	bool		sdr104_ssc_unsupported;	/* slot property: no 205 MHz SSC PLL for SDR104 */
 	bool		rpm_card_held;		/* runtime PM ref held while slot powered */
 	bool		rpm_card_present;	/* PRESENT_STATE snapshot before D3hot */
 };
@@ -877,8 +878,13 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 
 	clk = sdhci_calc_clk(host, clock, &host->mmc->actual_clock);
 	if (clock == 200000000 && ios->timing == MMC_TIMING_UHS_SDR104) {
-		/* Without the PLL setup the base clock gives 200 MHz flat */
-		if (!gl9755->sdr104_no_ssc) {
+		/*
+		 * Without the PLL setup the base clock gives 200 MHz flat:
+		 * 50 MHz base clock times the clock multiplier through the
+		 * SDR104 preset. A slot whose firmware description says the
+		 * 205 MHz spread-spectrum PLL clock fails there stays on it.
+		 */
+		if (!gl9755->sdr104_no_ssc && !gl9755->sdr104_ssc_unsupported) {
 			host->mmc->actual_clock = GL9755_SDR104_SSC_CLOCK;
 			gl9755_set_ssc_pll_205mhz(pdev);
 		}
@@ -889,6 +895,17 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 	}
 
 	sdhci_enable_clk(host, clk);
+}
+
+/*
+ * Start every tuning with the Sampling Clock Select cleared, as the GL9750
+ * path and sdhci_reset_tuning() do: a retune of this controller that starts
+ * with the previous sample selected ends one step away from it each time and
+ * costs CRC errors. sdhci_start_tuning() leaves the select as it finds it.
+ */
+static void gl9755_start_tuning(struct sdhci_host *host)
+{
+	sdhci_reset_tuning(host);
 }
 
 /*
@@ -918,6 +935,7 @@ static enum gl9755_tune_step gl9755_tune_once(struct mmc_host *mmc, u32 opcode,
 	struct sdhci_host *host = mmc_priv(mmc);
 
 	/* sdhci leaves it as it was when it does not tune */
+	gl9755_start_tuning(host);
 	host->tuning_err = 0;
 	*err = sdhci_execute_tuning(mmc, opcode);
 	if (*err)
@@ -1815,6 +1833,10 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 {
 	struct pci_dev *pdev = slot->chip->pdev;
 	struct sdhci_host *host = slot->host;
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+
+	gl9755->sdr104_ssc_unsupported =
+		device_property_read_bool(&pdev->dev, "genesys,sdr104-ssc-unsupported");
 
 	gl9755_hw_setting(slot);
 	gli_pcie_enable_msi(slot);

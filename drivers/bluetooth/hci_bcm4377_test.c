@@ -36,6 +36,8 @@ static int bcm4377_test_init(struct kunit *test)
 	ctx->bcm4377->bar0 = (void __iomem *)kunit_kzalloc(test, BCM4377_TEST_BAR0_SIZE,
 							   GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, (void __force *)ctx->bcm4377->bar0);
+	spin_lock_init(&ctx->bcm4377->sleep_lock);
+	init_waitqueue_head(&ctx->bcm4377->event);
 	test->priv = ctx;
 	return 0;
 }
@@ -1881,6 +1883,317 @@ static void bcm4377_completion_oob_transfer_ring_test(struct kunit *test)
 	}
 }
 
+/*
+ * Controllers with autonomous peripheral sleep acknowledge sleep requests
+ * in BAR0_SLEEP_CONTROL, defer doorbells while asleep, request wake with
+ * AWAKE once, and flush queued doorbells after returning to ACTIVE.
+ */
+static void bcm4377_periph_sleep_handshake_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ring = &bcm4377->hci_h2d_ring;
+	struct bcm4377_peripheral_info *pinfo;
+	u8 payload[8] = { 0x01, 0x02, 0x03, 0x04 };
+	u32 reg;
+
+	bcm4377->hw = &bcm4377_hw_variants[BCM4388];
+	pinfo = kunit_kzalloc(test, sizeof(*pinfo), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pinfo);
+	bcm4377->peripheral_info = pinfo;
+
+	ring->ring_id = BCM4377_XFER_RING_HCI_H2D;
+	ring->doorbell = BCM4377_DOORBELL_HCI_H2D;
+	ring->n_entries = 4;
+	ring->payload_size = 16;
+	spin_lock_init(&ring->lock);
+	ring->ring = kunit_kzalloc(test,
+				   ring->n_entries * (sizeof(struct bcm4377_xfer_ring_entry) +
+						      ring->payload_size),
+				   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->ring);
+
+	/* Active enqueue rings doorbell without pinning SLEEP_CONTROL to AWAKE. */
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	reg = ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	KUNIT_EXPECT_EQ(test, reg, (u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	reg = ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_IDX, reg),
+			(u32)BCM4377_DOORBELL_HCI_H2D);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_VALUE, reg), 1U);
+
+	/* Firmware requests peripheral sleep -> host acks with PERIPH_SLEEP (1). */
+	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	bcm4377_handle_sleep_state(bcm4377);
+	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+
+	/* Enqueue while asleep defers doorbell and writes AWAKE (2) once. */
+	iowrite32(0, bcm4377->bar0 + BCM4377_BAR0_DOORBELL);
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL), 0U);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	KUNIT_EXPECT_TRUE(test, bcm4377->periph_wake_pending);
+	KUNIT_EXPECT_EQ(test, bcm4377->pending_doorbells,
+			(u8)BIT(BCM4377_DOORBELL_HCI_H2D));
+	KUNIT_EXPECT_EQ(test, bcm4377->pending_doorbell_val[BCM4377_DOORBELL_HCI_H2D], 2U);
+
+	/* Second enqueue while wake is pending updates shadow value without clobbering. */
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL), 0U);
+	KUNIT_EXPECT_EQ(test, bcm4377->pending_doorbell_val[BCM4377_DOORBELL_HCI_H2D], 3U);
+
+	/* Firmware wakes to ACTIVE (0) -> host writes 0 and flushes deferred doorbell. */
+	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	bcm4377_handle_sleep_state(bcm4377);
+	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	KUNIT_EXPECT_FALSE(test, bcm4377->periph_wake_pending);
+	KUNIT_EXPECT_EQ(test, bcm4377->pending_doorbells, (u8)0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	reg = ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_IDX, reg),
+			(u32)BCM4377_DOORBELL_HCI_H2D);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_VALUE, reg), 3U);
+
+	/* Pinning AWAKE for s2idle remote wake blocks peripheral sleep until unpinned. */
+	bcm4377_sleep_pin_awake(bcm4377);
+	KUNIT_EXPECT_TRUE(test, bcm4377->periph_sleep_pinned);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	bcm4377_handle_sleep_state(bcm4377);
+	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	bcm4377_sleep_unpin_awake(bcm4377);
+	KUNIT_EXPECT_FALSE(test, bcm4377->periph_sleep_pinned);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+}
+
+/*
+ * Legacy BCM4377 does not advertise peripheral sleep and retains the original
+ * per-enqueue AWAKE poke.
+ */
+static void bcm4377_legacy_chip_keeps_awake_poke_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ring = &bcm4377->hci_h2d_ring;
+	struct bcm4377_peripheral_info *pinfo;
+	u8 payload[8] = { 0xaa };
+
+	bcm4377->hw = &bcm4377_hw_variants[BCM4377];
+	pinfo = kunit_kzalloc(test, sizeof(*pinfo), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pinfo);
+	bcm4377->peripheral_info = pinfo;
+
+	ring->ring_id = BCM4377_XFER_RING_HCI_H2D;
+	ring->doorbell = BCM4377_DOORBELL_HCI_H2D;
+	ring->n_entries = 4;
+	ring->payload_size = 16;
+	spin_lock_init(&ring->lock);
+	ring->ring = kunit_kzalloc(test,
+				   ring->n_entries * (sizeof(struct bcm4377_xfer_ring_entry) +
+						      ring->payload_size),
+				   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->ring);
+
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+
+	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	bcm4377_handle_sleep_state(bcm4377);
+	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+}
+
+/*
+ * While booting/starting RTI (!running), bcm4377_irq() reads BAR2 bootstage
+ * and RTI status to wake waiters. Once running, BAR2 reads are skipped on
+ * every IRQ; while runtime-suspended, the IRQ exits before touching hardware.
+ */
+static void bcm4377_irq_skips_bar2_when_running_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	size_t bar2_size = BCM4377_BAR2_RTI_STATUS + sizeof(u32);
+	void *bar2;
+
+	bcm4377->hw = &bcm4377_hw_variants[BCM4377];
+	init_waitqueue_head(&bcm4377->event);
+	bar2 = vzalloc(bar2_size);
+	KUNIT_ASSERT_NOT_NULL(test, bar2);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_vfree, bar2),
+			0);
+	bcm4377->bar2 = (void __iomem *)bar2;
+
+	/* Before running, IRQ samples BAR2 bootstage and RTI status. */
+	iowrite32(2, bcm4377->bar2 + BCM4377_BAR2_BOOTSTAGE);
+	iowrite32(1, bcm4377->bar2 + BCM4377_BAR2_RTI_STATUS);
+	KUNIT_EXPECT_EQ(test, bcm4377_irq(0, bcm4377), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bcm4377->irq_count), 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(bcm4377->bootstage), 2U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(bcm4377->rti_status), 1U);
+
+	/* Once running, BAR2 reads are skipped even if BAR2 changes. */
+	WRITE_ONCE(bcm4377->running, true);
+	iowrite32(9, bcm4377->bar2 + BCM4377_BAR2_BOOTSTAGE);
+	iowrite32(9, bcm4377->bar2 + BCM4377_BAR2_RTI_STATUS);
+	KUNIT_EXPECT_EQ(test, bcm4377_irq(0, bcm4377), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bcm4377->irq_count), 2);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(bcm4377->bootstage), 2U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(bcm4377->rti_status), 1U);
+
+	/* While runtime-suspended, IRQ returns without touching device state. */
+	WRITE_ONCE(bcm4377->rpm_suspended, true);
+	KUNIT_EXPECT_EQ(test, bcm4377_irq(0, bcm4377), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bcm4377->irq_count), 2);
+}
+
+/*
+ * Runtime PM is strictly gated on pci_d3_sleep (BCM4388+) and low-window
+ * radios: runtime suspend quiesces a live closed controller, saves PCI state,
+ * defers while power-lost boot is active, runtime resume restores drifted
+ * private PCI windows and detects a D3hot reset back to boot ROM or BAR2 read
+ * failure, and system suspend does not double-touch BAR0 when already quiesced.
+ */
+static void bcm4377_runtime_pm_and_suspend_interaction_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	struct hci_dev *hdev = bcm4377_test_attach_hci(test, bcm4377);
+	size_t bar2_sz = bcm4377->hw->bar2_offset + BCM4377_BAR2_RTI_STATUS +
+			 sizeof(u32);
+	void *bar2;
+
+	KUNIT_EXPECT_FALSE(test, bcm4377_hw_variants[BCM4377].pci_d3_sleep);
+	KUNIT_EXPECT_FALSE(test, bcm4377_hw_variants[BCM4378].pci_d3_sleep);
+	KUNIT_EXPECT_FALSE(test, bcm4377_hw_variants[BCM4387].pci_d3_sleep);
+	KUNIT_EXPECT_TRUE(test, bcm4377_hw_variants[BCM4388].pci_d3_sleep);
+
+	bar2 = vzalloc(bar2_sz);
+	KUNIT_ASSERT_NOT_NULL(test, bar2);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_vfree, bar2),
+			0);
+	bcm4377->bar2 = (void __iomem *)bar2;
+
+	device_initialize(&ctx->pdev->dev);
+	INIT_WORK(&bcm4377->power_lost_work, bcm4377_power_lost_work);
+	INIT_DELAYED_WORK(&bcm4377->setup_retry_work, bcm4377_setup_retry_work);
+	spin_lock_init(&bcm4377->resume_lock);
+	INIT_WORK(&bcm4377->resume_work, bcm4377_resume_recovery_work);
+
+	/* High-window radios stay out of runtime PM until D3hot retention is proven. */
+	bcm4377->dma_window_base = 0x100000000ULL;
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_suspend(&ctx->pdev->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->rpm_suspended));
+	bcm4377->dma_window_base = 0;
+
+	/* Active power-lost boot blocks runtime suspend with -EBUSY. */
+	WRITE_ONCE(bcm4377->power_lost_booting, true);
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_suspend(&ctx->pdev->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->rpm_suspended));
+	WRITE_ONCE(bcm4377->power_lost_booting, false);
+
+	/* Closed unquiesced controller quiesces and saves state on runtime suspend. */
+	WRITE_ONCE(bcm4377->running, true);
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_suspend(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_QUIESCE);
+	KUNIT_EXPECT_TRUE(test, bcm4377->hci_quiesced);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->rpm_suspended));
+	KUNIT_EXPECT_TRUE(test, ctx->pdev->state_saved);
+
+	/*
+	 * Runtime resume restores drifted private BAR windows and keeps
+	 * hci_quiesced when BAR2 confirms firmware stayed live.
+	 */
+	iowrite32(2, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_BOOTSTAGE);
+	iowrite32(2, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_RTI_STATUS);
+	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4] = 0;
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4],
+			bcm4377->hw->bar0_window1);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->rpm_suspended));
+	KUNIT_EXPECT_TRUE(test, bcm4377->hci_quiesced);
+	KUNIT_EXPECT_FALSE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->running));
+
+	/*
+	 * Drifted private BAR windows with BOOTSTAGE == 0 and RTI == 0 mean
+	 * D3hot soft-reset back into the boot ROM: flag reset and clear quiesce.
+	 */
+	iowrite32(0, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_BOOTSTAGE);
+	iowrite32(0, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_RTI_STATUS);
+	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4] = 0;
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_TRUE(test, bcm4377->rom_ready);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_quiesced);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->running));
+
+	/* Drifted windows with a failed BAR2 read mark needs_reset. */
+	bcm4377->needs_reset = false;
+	bcm4377->rom_ready = false;
+	bcm4377->hci_quiesced = true;
+	iowrite32(U32_MAX, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_BOOTSTAGE);
+	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4] = 0;
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
+	bcm4377->needs_reset = false;
+
+	/*
+	 * System suspend while awake in D0 still writes QUIESCE even when
+	 * hci_quiesced is already set, and system resume keeps hci_quiesced
+	 * without writing UNQUIESCE.
+	 */
+	iowrite32(0x12345678, bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	KUNIT_EXPECT_EQ(test, __bcm4377_suspend(&ctx->pdev->dev, false), 0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_QUIESCE);
+	KUNIT_EXPECT_TRUE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_TRUE(test, bcm4377->hci_quiesced);
+
+	/* System resume clears quiesced and leaves BAR0 untouched while hci_quiesced is true. */
+	KUNIT_EXPECT_EQ(test, bcm4377_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_QUIESCE);
+	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_TRUE(test, bcm4377->hci_quiesced);
+
+	/* System suspend while pm_runtime_suspended() must not touch BAR0 either. */
+	if (IS_ENABLED(CONFIG_PM)) {
+		bcm4377->hci_quiesced = false;
+		pm_runtime_set_suspended(&ctx->pdev->dev);
+		pm_runtime_enable(&ctx->pdev->dev);
+		KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(&ctx->pdev->dev));
+		iowrite32(0x87654321, bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		KUNIT_EXPECT_EQ(test, __bcm4377_suspend(&ctx->pdev->dev, false), 0);
+		KUNIT_EXPECT_EQ(test,
+				ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+				0x87654321U);
+		KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
+		pm_runtime_disable(&ctx->pdev->dev);
+	}
+	(void)hdev;
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -1916,6 +2229,10 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_reset_ring_state_clears_tails_test),
 	KUNIT_CASE(bcm4377_enqueue_preserves_reused_msgid_event_test),
 	KUNIT_CASE(bcm4377_completion_oob_transfer_ring_test),
+	KUNIT_CASE(bcm4377_periph_sleep_handshake_test),
+	KUNIT_CASE(bcm4377_legacy_chip_keeps_awake_poke_test),
+	KUNIT_CASE(bcm4377_irq_skips_bar2_when_running_test),
+	KUNIT_CASE(bcm4377_runtime_pm_and_suspend_interaction_test),
 	{}
 };
 
