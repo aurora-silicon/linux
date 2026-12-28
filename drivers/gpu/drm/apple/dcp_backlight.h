@@ -728,7 +728,6 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 			    bool inherited_valid, u32 inherited,
 			    bool default_valid, u32 default_nits,
 			    void (*kick)(struct apple_dcp *dcp));
-bool dcp_backlight_seed(struct apple_dcp *dcp, u32 nits);
 int dcp_backlight_dpms(struct apple_dcp *dcp, bool on);
 int dcp_panel_led_register(void);
 void dcp_panel_led_unregister(void);

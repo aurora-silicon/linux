@@ -108,7 +108,7 @@ struct dwc3_apple {
     bool sleep_deep, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
     bool sleep_role_pending, sleep_stopped, sleep_stay_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
     bool host_only, dt_dis_u3_susphy, dt_dis_u2_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
-    bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only, sleep_hibernate;
+    bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only, sleep_hibernate, sleep_wakeup;
     unsigned sleep_guid;
     struct work_struct sleep_tunnel_work, sleep_stop_work;
     struct delayed_work sleep_start_work, hub_check;
@@ -135,6 +135,7 @@ static unsigned long wait_for_completion_timeout(struct completion *c, unsigned 
 { (void)c; return t; }
 static long long ktime_ms_delta(long long a, long long b) { return a - b; }
 static void dev_pm_syscore_device(struct device *d, bool on) { (void)d; (void)on; }
+static int device_set_wakeup_enable(struct device *d, bool on) { (void)d; (void)on; return 0; }
 static void device_lock(struct device *d) { assert(!A.lock && !d->locked); d->locked = 1; }
 static void device_unlock(struct device *d) { assert(d->locked); d->locked = 0; }
 static void synchronize_irq(int irq) { (void)irq; }
@@ -472,11 +473,13 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     program = PREAMBLE + block(states, "enum dwc3_apple_state {")
     program += block(states, "enum dwc3_apple_sleep_phase {")
-    program += function(states, "dwc3_apple_state_for_role") + MOCKS
+    program += function(states, "dwc3_apple_state_for_role")
+    program += function(states, "dwc3_apple_s2idle_should_stop") + MOCKS
     for name in ["dwc3_gadget_pullup", "dwc3_err_recovery_work",
                  "dwc3_gadget_suspend", "dwc3_gadget_resume"]:
         program += function(gadget, name)
-    for name in ["dwc3_apple_exit", "dwc3_usb_role_switch_set", "dwc3_apple_sleep_gadget",
+    for name in ["dwc3_apple_exit", "dwc3_apple_role_set", "dwc3_usb_role_switch_set",
+                 "dwc3_apple_sleep_gadget",
                  "dwc3_apple_sleep_gadget_off", "dwc3_apple_sleep_gadget_back",
                  "dwc3_apple_sleep_prepare_work", "dwc3_apple_sleep_role",
                  "dwc3_apple_sleep_idle", "dwc3_apple_sleep_start_work",

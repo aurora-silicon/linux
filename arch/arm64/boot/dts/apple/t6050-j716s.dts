@@ -849,6 +849,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,power-key-id = "PHPC";
 };
 
 /* The GPU and the internal panel, for the boot loader's handoff */
@@ -856,6 +857,7 @@
 
 /* The PMP, with its values from the boot loader */
 #include "t6050-pmp.dtsi"
+#include "t6050-pro-dram.dtsi"
 
 &aop_accel {
 	label = "accel-base";

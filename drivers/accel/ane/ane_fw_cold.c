@@ -698,7 +698,7 @@ static int ane_fw_suspend_firmware(struct ane_fw_backend *b)
 static int ane_fw_boot(struct ane_fw_backend *b);
 static int ane_fw_startup(struct ane_fw_backend *b);
 static int ane_fw_first_bringup(struct ane_fw_backend *b);
-static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count);
+static ssize_t ane_fw_stage_action_locked(struct device *dev, const char *buf, size_t count);
 static int ane_fw_rvbar_ready(struct ane_fw_backend *b);
 static void ane_fw_mbox_reset(struct ane_fw_backend *b);
 static int ane_fw_mbox_shutdown(struct ane_fw_backend *b);
@@ -2853,9 +2853,20 @@ int ane_fw_cold_peer_attach(struct device *dev, const struct apple_ane_peer *pee
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
-	ret = ane_h16_session_enter(&b->session, false);
+	/*
+	 * Boot a parked engine, but never wait for a system sleep here: the peer
+	 * calls with its own locks held (the ISP its video lock), and a task
+	 * frozen in that wait would keep them across the sleep. A peer that
+	 * comes during one goes without.
+	 */
+	ret = ane_fw_session_wake(b, NULL);
 	if (ret)
 		goto put;
+	mutex_lock(b->session.lock);
+	if (b->session.asleep || b->session.parked || READ_ONCE(b->in_sleep)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
 	if (b->peer_on) {
 		ret = -EBUSY;
 		goto unlock;
@@ -3844,19 +3855,29 @@ static int ane_fw_register_parked(struct ane_fw_backend *b)
 	return 0;
 }
 
-/* The first request: what the boot used to do, map, boot and start-up, then admit it. */
+/*
+ * The first request: what the boot used to do, map, boot and start-up, then admit it.
+ *
+ * Not under lock_system_sleep(): the camera gets here with its video lock
+ * held, and its PM notifier takes that lock with the system sleep lock held.
+ * b->lock and in_sleep do the job. ane_fw_pm_event() sets in_sleep before
+ * ane_fw_sleep_prepare() takes b->lock, so either this sees in_sleep and
+ * refuses, or the sleep waits for a finished bring-up and then stops it. The
+ * backend was retained when the node was registered (ane_fw_register_parked()).
+ */
 static int ane_fw_first_bringup(struct ane_fw_backend *b)
 {
 	static const char *const steps[] = { "map", "boot", "startup" };
-	unsigned int flags, i;
+	unsigned int i;
 	ssize_t ret = 0;
 
-	flags = lock_system_sleep();
-	if (READ_ONCE(b->stage) != ANE_STAGE_PROBED)
-		goto out;
+	guard(mutex)(&b->lock);
+	if (b->stage != ANE_STAGE_PROBED)
+		return 0;
+	if (READ_ONCE(b->in_sleep))
+		return -EAGAIN;
 	for (i = 0; ret >= 0 && i < ARRAY_SIZE(steps); i++)
-		ret = ane_fw_stage_action(&b->pdev->dev, steps[i], strlen(steps[i]));
-	mutex_lock(&b->lock);
+		ret = ane_fw_stage_action_locked(&b->pdev->dev, steps[i], strlen(steps[i]));
 	if (ret >= 0) {
 		b->transport.allow_free = true;
 		b->stage = ANE_STAGE_PROGRAM;
@@ -3868,10 +3889,7 @@ static int ane_fw_first_bringup(struct ane_fw_backend *b)
 	WRITE_ONCE(b->parked, false);
 	WRITE_ONCE(b->session.parked, false);
 	ane_h16_session_sleep(&b->session, false);
-	mutex_unlock(&b->lock);
 	dev_info(&b->pdev->dev, "H17 ANE: first bring-up for a request: %zd\n", ret);
-out:
-	unlock_system_sleep(flags);
 	return ret;
 }
 
@@ -3885,13 +3903,13 @@ static ssize_t firmware_stage_show(struct device *dev, struct device_attribute *
 	return sysfs_emit(buf, "%s\n", names[READ_ONCE(b->stage)]);
 }
 
-static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count)
+static ssize_t ane_fw_stage_action_locked(struct device *dev, const char *buf, size_t count)
 {
 	struct ane_fw_backend *b = ane_backend;
 	enum ane_fw_stage next;
 	int ret = 0;
 
-	guard(mutex)(&b->lock);
+	lockdep_assert_held(&b->lock);
 	if (b->stage == ANE_STAGE_QUARANTINED)
 		return -EIO;
 	if (sysfs_streq(buf, "probe")) {
@@ -3949,6 +3967,12 @@ static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t c
 		return ane_fw_quarantine(b, ret);
 	b->stage = next;
 	return count;
+}
+
+static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count)
+{
+	guard(mutex)(&ane_backend->lock);
+	return ane_fw_stage_action_locked(dev, buf, count);
 }
 
 static ssize_t firmware_stage_store(struct device *dev, struct device_attribute *attr,
@@ -4938,7 +4962,189 @@ kunit_test_suite(ane_fw_sleep_test_suite);
 
 #if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
 	!defined(MODULE)
+
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+
+/* Every PMGR offset is 0: one word of plain memory stands in for the window. */
+static const struct ane_fw_platform ane_fw_test_soc = {
+	.chip_family = 17,
+	.macos_sleep = true,
+	.peer_doorbell = 0x10,
+	.peer_doorbell_value = 1,
+};
+
+struct ane_fw_test_attach {
+	struct ane_fw_backend *b;
+	struct completion done;
+	int ret;
+};
+
+static int ane_fw_test_get_surface(void *ctx, u32 id, struct sg_table **sgt, size_t *size)
+{
+	return -ENOENT;
+}
+
+static const struct apple_ane_peer_ops ane_fw_test_peer_ops = {
+	.get_surface = ane_fw_test_get_surface,
+};
+
+/* What the ISP does when a stream starts, with its video lock held. */
+static int ane_fw_test_attach_thread(void *data)
+{
+	struct ane_fw_test_attach *t = data;
+	struct sg_table ring = {};
+	const struct apple_ane_peer peer = {
+		.ops = &ane_fw_test_peer_ops,
+		.tx = &ring,
+		.rx = &ring,
+		.ring_size = SZ_16K,
+		.doorbell = 0x1000,
+	};
+	phys_addr_t doorbell;
+	u32 value;
+
+	t->ret = ane_fw_cold_peer_attach(&t->b->pdev->dev, &peer, &doorbell, &value);
+	complete_all(&t->done);
+	return 0;
+}
+
+static void ane_fw_test_start_attach(struct kunit *test, struct ane_fw_test_attach *t,
+				     struct ane_fw_backend *b)
+{
+	struct task_struct *task;
+
+	t->b = b;
+	init_completion(&t->done);
+	task = kthread_run(ane_fw_test_attach_thread, t, "ane-fw-attach");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+}
+
+static void ane_fw_test_backend_drop(void *data)
+{
+	struct platform_device *pdev = ane_backend->pdev;
+
+	ane_backend = NULL;
+	pm_runtime_disable(&pdev->dev);
+	platform_device_unregister(pdev);
+}
+
+/* A backend whose node is registered and whose engine was never started. */
+static struct ane_fw_backend *ane_fw_test_backend(struct kunit *test)
+{
+	static const struct resource engine = DEFINE_RES_MEM_NAMED(0x1000, SZ_4K, "engine");
+	struct platform_device *pdev;
+	struct ane_fw_backend *b;
+
+	if (ane_backend)
+		kunit_skip(test, "a real engine is bound");
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	b->pmgr = (void __iomem *)kunit_kzalloc(test, sizeof(u64), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, (void *)b->pmgr);
+	b->soc = &ane_fw_test_soc;
+	b->irq = -ENXIO;
+	b->stage = ANE_STAGE_PROBED;
+	b->retained = true;
+	b->parked = true;
+	mutex_init(&b->lock);
+	mutex_init(&b->window_lock);
+	mutex_init(&b->peer_stale_lock);
+	INIT_LIST_HEAD(&b->peer_maps);
+	INIT_LIST_HEAD(&b->peer_stale);
+	b->transport.soc = b->soc;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init_parked(&b->session, &b->transport,
+							  &ane_fw_session_ops, b,
+							  ANE_FW_TIMEOUT_NS), 0);
+	mutex_init(&b->session.own_lock);
+	b->session.lock = &b->session.own_lock;
+
+	pdev = platform_device_register_simple("ane-fw-attach-test", PLATFORM_DEVID_NONE,
+					       &engine, 1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	pm_runtime_enable(&pdev->dev);
+	b->pdev = pdev;
+	ane_backend = b;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_fw_test_backend_drop, NULL), 0);
+	return b;
+}
+
+/*
+ * A system sleep holds the system sleep lock while its notifiers wait for the
+ * camera's video lock. The first stream holds that lock and brings the engine
+ * up, so the bring-up must end without the system sleep lock. The empty PMGR
+ * window makes it end at its first step.
+ */
+static void ane_fw_first_bringup_sleep_lock_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_test_backend(test);
+	struct ane_fw_test_attach t = {};
+	unsigned int flags;
+
+	flags = lock_system_sleep();
+	ane_fw_test_start_attach(test, &t, b);
+	KUNIT_EXPECT_NE_MSG(test, wait_for_completion_timeout(&t.done, 2 * HZ), 0,
+			    "the bring-up waits for the system sleep lock");
+	unlock_system_sleep(flags);
+	wait_for_completion(&t.done);
+	KUNIT_EXPECT_EQ(test, t.ret, -EPERM);
+}
+
+/* Once the sleep notifier ran, the engine stays off until the sleep ends. */
+static void ane_fw_first_bringup_in_sleep_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_test_backend(test);
+
+	b->in_sleep = true;
+	KUNIT_EXPECT_EQ(test, ane_fw_first_bringup(b), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, b->stage, ANE_STAGE_PROBED);
+	KUNIT_EXPECT_TRUE(test, b->parked);
+	KUNIT_EXPECT_TRUE(test, b->session.asleep);
+	KUNIT_EXPECT_FALSE(test, b->session.quarantined);
+}
+
+/*
+ * The peer attaches with its video lock held, and its device suspend takes
+ * that lock: attaching during a system sleep must not wait for the sleep's end.
+ */
+static void ane_fw_attach_in_sleep_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_test_backend(test);
+	struct ane_fw_test_attach t = {};
+
+	b->stage = ANE_STAGE_PROGRAM;
+	b->in_sleep = true;
+	b->session.wake_blocked = true;
+	ane_fw_test_start_attach(test, &t, b);
+	KUNIT_EXPECT_NE_MSG(test, wait_for_completion_timeout(&t.done, 2 * HZ), 0,
+			    "the attach waits for the end of the system sleep");
+	/* End the sleep for an attach that waits; it then finds a peer. */
+	if (!completion_done(&t.done) && !t.ret) {
+		b->peer_on = true;
+		b->parked = false;
+		WRITE_ONCE(b->session.parked, false);
+		ane_h16_session_sleep(&b->session, false);
+		wait_for_completion(&t.done);
+	}
+	KUNIT_EXPECT_EQ(test, t.ret, -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(b->session.lock));
+	KUNIT_EXPECT_EQ(test, atomic_read(&b->pdev->dev.power.usage_count), 0);
+}
+
+static struct kunit_case ane_fw_cold_attach_cases[] = {
+	KUNIT_CASE(ane_fw_first_bringup_sleep_lock_test),
+	KUNIT_CASE(ane_fw_first_bringup_in_sleep_test),
+	KUNIT_CASE(ane_fw_attach_in_sleep_test),
+	{}
+};
+
+static struct kunit_suite ane_fw_cold_attach_suite = {
+	.name = "ane-fw-cold-attach",
+	.test_cases = ane_fw_cold_attach_cases,
+};
+
+kunit_test_suite(ane_fw_cold_attach_suite);
 
 static const struct ane_fw_platform ane_fw_stage_test_soc = {
 	.macos_sleep = true,

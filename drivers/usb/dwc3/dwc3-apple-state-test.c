@@ -117,6 +117,34 @@ static void dwc3_apple_sleep_cancel_start_test(struct kunit *test)
 							     false, true, false, false, true));
 }
 
+/* Empty Type-C ports (including never-used PROBE_PENDING) and idle hosts stop for s2idle. */
+static void dwc3_apple_s2idle_should_stop_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test,
+			  dwc3_apple_s2idle_should_stop(true, false,
+							DWC3_APPLE_PROBE_PENDING, false));
+	KUNIT_EXPECT_TRUE(test,
+			  dwc3_apple_s2idle_should_stop(true, false,
+							DWC3_APPLE_NO_CABLE, false));
+	KUNIT_EXPECT_TRUE(test,
+			  dwc3_apple_s2idle_should_stop(true, false,
+							DWC3_APPLE_HOST, false));
+
+	/* Hosts with devices, gadget controllers, fixed hubs, and s2idle_stop=0 stay up. */
+	KUNIT_EXPECT_FALSE(test,
+			   dwc3_apple_s2idle_should_stop(true, false,
+							 DWC3_APPLE_HOST, true));
+	KUNIT_EXPECT_FALSE(test,
+			   dwc3_apple_s2idle_should_stop(true, false,
+							 DWC3_APPLE_DEVICE, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dwc3_apple_s2idle_should_stop(true, true,
+							 DWC3_APPLE_PROBE_PENDING, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dwc3_apple_s2idle_should_stop(false, false,
+							 DWC3_APPLE_PROBE_PENDING, false));
+}
+
 static struct kunit_case dwc3_apple_state_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_host_left_to_xhci_test),
 	KUNIT_CASE(dwc3_apple_device_selected_before_reset_test),
@@ -125,6 +153,7 @@ static struct kunit_case dwc3_apple_state_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_usb3_host_left_to_xhci_test),
 	KUNIT_CASE(dwc3_apple_usb3_device_and_non_role_test),
 	KUNIT_CASE(dwc3_apple_sleep_cancel_start_test),
+	KUNIT_CASE(dwc3_apple_s2idle_should_stop_test),
 	{}
 };
 

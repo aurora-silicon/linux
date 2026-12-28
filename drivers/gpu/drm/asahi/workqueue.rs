@@ -908,7 +908,11 @@ impl<'a> Drop for JobSubmission::ver<'a> {
 
         let new_len = inner.pending.len() - self.command_count;
         // Job retains its guard until this submission drops the queue lock.
-        inner.pending.truncate(new_len);
+        // Defer dropping aborted commands off the queue lock and dma_fence
+        // signalling section so allocation teardown cannot deadlock or reclaim.
+        for cmd in inner.pending.drain(new_len..) {
+            workqueue::system_dfl().enqueue(cmd);
+        }
 
         let pipe_type = inner.pipe_type;
         let slot = inner
@@ -1230,19 +1234,18 @@ impl WorkQueue for WorkQueue::ver {
             Some(event) => event.current(),
         };
 
-        if let Some(lc) = inner.order.last_completed {
-            if value < lc {
-                pr_err!(
-                    "WorkQueue: event rolled back? cur {:#x?}, lc {:#x?}, ls {:#x?}",
-                    value,
-                    inner.order.last_completed,
-                    inner.order.last_submitted
-                );
-            }
-        } else {
+        if inner.order.last_completed.is_none() {
             pr_crit!("WorkQueue: signal() called with no last_completed.\n");
         }
-        inner.order.last_completed = Some(value);
+        if !accept_completed_stamp(&mut inner.order, value) {
+            pr_err!(
+                "WorkQueue: event rolled back? cur {:#x?}, lc {:#x?}, ls {:#x?}",
+                value,
+                inner.order.last_completed,
+                inner.order.last_submitted
+            );
+            return inner.pending.is_empty();
+        }
 
         mod_pr_debug!(
             "WorkQueue({:?}): Signaling event {:?} value {:#x?}\n",
@@ -1383,10 +1386,12 @@ impl WorkQueue for WorkQueue::ver {
 
         let mut cmds = KVec::new();
 
-        core::mem::swap(&mut inner.pending, &mut cmds);
+        if !inner.pending.is_empty() {
+            core::mem::swap(&mut inner.pending, &mut cmds);
+        }
 
-        // The GPU has failed, so the firmware will not touch any descriptor again: drop the held
-        // completed command along with the rest.
+        // The GPU has failed, so the firmware will not touch any descriptor again: defer
+        // releasing the held completed command off the lock and signalling path.
         let held = inner.last_completed_work.take();
 
         if inner.order.pending_jobs == 0 {
@@ -1395,18 +1400,38 @@ impl WorkQueue for WorkQueue::ver {
         }
 
         core::mem::drop(inner);
-        core::mem::drop(held);
+        if let Some(held) = held {
+            workqueue::system_dfl().enqueue(held);
+        }
 
         let pinned = !cmds.is_empty();
-        for mut cmd in cmds {
-            cmd.as_mut().inner_mut().quarantine_vm();
-            cmd.as_mut().inner_mut().mark_error(error);
-            cmd.as_mut().inner_mut().complete();
-            // No confirmed GPU stop exists after a firmware crash; retain command resources until reboot.
-            core::mem::forget(cmd);
+        if pinned {
+            let _signalling = dma_fence::SignallingGuard::new();
+            for mut cmd in cmds {
+                cmd.as_mut().inner_mut().quarantine_vm();
+                cmd.as_mut().inner_mut().mark_error(error);
+                cmd.as_mut().inner_mut().complete();
+                // No confirmed GPU stop exists after a firmware crash; retain
+                // command resources until reboot.
+                core::mem::forget(cmd);
+            }
         }
         pinned
     }
+}
+
+/// Records a firmware completion stamp into `order` unless it rolled back behind `last_completed`.
+///
+/// Returns `false` and preserves `order.last_completed` when `value < lc`, preventing a stale or
+/// corrupted stamp from inflating `busy_slots` and starving subsequent submissions.
+fn accept_completed_stamp(order: &mut WorkQueueOrder, value: EventValue) -> bool {
+    if let Some(lc) = order.last_completed {
+        if value < lc {
+            return false;
+        }
+    }
+    order.last_completed = Some(value);
+    true
 }
 
 /// Returns whether writing `count` ring entries from `wptr` would move the write pointer onto
@@ -1428,7 +1453,10 @@ fn ring_reaches_done(wptr: u32, count: usize, size: u32, doneptr: u32) -> bool {
 
 #[kunit_tests(asahi_legacy_inline_workqueue)]
 mod tests {
-    use super::{can_submit_inline, ring_reaches_done, WorkQueueOrder, MAX_JOB_SLOTS};
+    use super::{
+        accept_completed_stamp, can_submit_inline, ring_reaches_done, WorkQueueOrder,
+        MAX_JOB_SLOTS,
+    };
     use crate::event::EventValue;
 
     const BASE: EventValue = EventValue::from_raw(20 << 24);
@@ -1671,6 +1699,69 @@ mod tests {
         assert_eq!(pending.len(), RING_SIZE - 1);
         assert_eq!(pending.capacity(), cap);
         drop(signalling);
+        Ok(())
+    }
+
+    #[test]
+    fn signal_stamp_rollback_preserves_last_completed_and_free_slots() {
+        let mut q = WorkQueueOrder::default();
+        q.attach_event(BASE);
+
+        let (s1, _c1, e1) = q.new_job();
+        let v1 = s1.next();
+        assert_eq!(q.commit(s1, v1, 2, 1), Ok(()));
+        q.publish(2, v1, e1 + 1);
+
+        let (s2, _c2, e2) = q.new_job();
+        let v2 = s2.next();
+        assert_eq!(q.commit(s2, v2, 2, 1), Ok(()));
+        q.publish(2, v2, e2 + 1);
+
+        // Advance last_completed to v1: one job (v2) remains in flight.
+        assert!(accept_completed_stamp(&mut q, v1));
+        assert_eq!(q.last_completed, Some(v1));
+        assert_eq!(q.free_slots(), (MAX_JOB_SLOTS - 1) as usize);
+
+        // A rolled-back stamp (BASE < v1) must be rejected without clobbering last_completed.
+        assert!(!accept_completed_stamp(&mut q, BASE));
+        assert_eq!(q.last_completed, Some(v1));
+        assert_eq!(q.free_slots(), (MAX_JOB_SLOTS - 1) as usize);
+
+        // Equal and newer stamps are accepted normally.
+        assert!(accept_completed_stamp(&mut q, v1));
+        assert_eq!(q.last_completed, Some(v1));
+        assert!(accept_completed_stamp(&mut q, v2));
+        assert_eq!(q.last_completed, Some(v2));
+        assert_eq!(q.free_slots(), MAX_JOB_SLOTS as usize);
+    }
+
+    #[test]
+    fn drain_abort_tail_and_empty_fail_all_preserve_pending_capacity() -> kernel::error::Result {
+        const RING_SIZE: usize = 0x500;
+        let mut pending: kernel::alloc::KVec<u32> =
+            kernel::alloc::KVec::with_capacity(RING_SIZE, kernel::alloc::flags::GFP_KERNEL)?;
+        let cap = pending.capacity();
+
+        // Pushing 3 items and draining the tail of 2 preserves capacity and leaves item 0.
+        for v in [10u32, 20, 30] {
+            assert!(pending.push_within_capacity(v).is_ok());
+        }
+        let mut deferred = [0u32; 2];
+        for (dst, item) in deferred.iter_mut().zip(pending.drain(1..)) {
+            *dst = item;
+        }
+        assert_eq!(deferred, [20, 30]);
+        assert_eq!(pending.as_slice(), &[10]);
+        assert_eq!(pending.capacity(), cap);
+
+        // Emptying pending and skipping swap on empty preserves preallocated capacity.
+        let _ = pending.drain(..);
+        let mut cmds: kernel::alloc::KVec<u32> = kernel::alloc::KVec::new();
+        if !pending.is_empty() {
+            core::mem::swap(&mut pending, &mut cmds);
+        }
+        assert!(cmds.is_empty());
+        assert_eq!(pending.capacity(), cap);
         Ok(())
     }
 }

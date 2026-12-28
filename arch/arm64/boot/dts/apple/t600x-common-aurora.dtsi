@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Aurora companion device tree overlay for Apple T600x common definitions
+ *
+ * Included from t6001-aurora.dtsi and t6002-aurora.dtsi after upstream
+ * t600x-common.dtsi to add downstream-only nodes, per-cluster OPP tables,
+ * cooling cells, display clocks, and reserved-memory overrides.
+ */
+
+/ {
+	aliases {
+		#ifdef APPLE_USE_PMP
+		pmp = &pmp;
+		#endif
+	};
+
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and, where
+	 * the machine has one, its package power target from the ADT
+	 * (pmgr/clpc cpu-low-power-frequency-max and pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t6000-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+	};
+
+	icestorm_e0_opp: opp-table-e0 {
+		compatible = "operating-points-v2";
+		opp-shared;
+#include "t600x-icestorm-opp.dtsi"
+	};
+
+	firestorm_p0_opp: opp-table-p0 {
+		compatible = "operating-points-v2";
+		opp-shared;
+#include "t600x-firestorm-opp.dtsi"
+	};
+
+	firestorm_p1_opp: opp-table-p1 {
+		compatible = "operating-points-v2";
+		opp-shared;
+#include "t600x-firestorm-opp.dtsi"
+	};
+
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		/*
+		 * NOTE: The voltage and power values are device-specific and
+		 * must be filled in by the bootloader.
+		 */
+		opp00 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = GPU_REPEAT(400000);
+			opp-microwatt = <0>;
+		};
+		opp01 {
+			opp-hz = /bits/ 64 <388800000>;
+			opp-microvolt = GPU_REPEAT(634000);
+			opp-microwatt = <25011450>;
+		};
+		opp02 {
+			opp-hz = /bits/ 64 <486000000>;
+			opp-microvolt = GPU_REPEAT(650000);
+			opp-microwatt = <31681170>;
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <648000000>;
+			opp-microvolt = GPU_REPEAT(668000);
+			opp-microwatt = <41685750>;
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <777600000>;
+			opp-microvolt = GPU_REPEAT(715000);
+			opp-microwatt = <56692620>;
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <972000000>;
+			opp-microvolt = GPU_REPEAT(778000);
+			opp-microwatt = <83371500>;
+		};
+		opp06 {
+			opp-hz = /bits/ 64 <1296000000>;
+			opp-microvolt = GPU_REPEAT(903000);
+			opp-microwatt = <166743000>;
+		};
+	};
+
+	clk_disp0: clock-disp0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <237333328>;
+		clock-output-names = "clk_disp0";
+	};
+
+	clk_dispext0: clock-dispext0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext0";
+	};
+
+	clk_dispext0_die1: clock-dispext0_die1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext0_die1";
+	};
+
+	clk_dispext1: clock-dispext1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext1";
+	};
+
+	clk_dispext1_die1: clock-dispext1_die1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext1_die1";
+	};
+};
+
+/delete-node/ &icestorm_opp;
+/delete-node/ &firestorm_opp;
+
+&cpu_e00 {
+	operating-points-v2 = <&icestorm_e0_opp>;
+	#cooling-cells = <2>;
+};
+
+&cpu_e01 {
+	operating-points-v2 = <&icestorm_e0_opp>;
+	#cooling-cells = <2>;
+};
+
+&cpu_p00 {
+	operating-points-v2 = <&firestorm_p0_opp>;
+	#cooling-cells = <2>;
+};
+
+&cpu_p01 {
+	operating-points-v2 = <&firestorm_p0_opp>;
+	#cooling-cells = <2>;
+};
+
+&cpu_p02 {
+	operating-points-v2 = <&firestorm_p0_opp>;
+	#cooling-cells = <2>;
+};
+
+&cpu_p03 {
+	operating-points-v2 = <&firestorm_p0_opp>;
+	#cooling-cells = <2>;
+};
+
+&cpu_p10 {
+	operating-points-v2 = <&firestorm_p1_opp>;
+	#cooling-cells = <2>;
+};
+
+&cpu_p11 {
+	operating-points-v2 = <&firestorm_p1_opp>;
+	#cooling-cells = <2>;
+};
+
+&cpu_p12 {
+	operating-points-v2 = <&firestorm_p1_opp>;
+	#cooling-cells = <2>;
+};
+
+&cpu_p13 {
+	operating-points-v2 = <&firestorm_p1_opp>;
+	#cooling-cells = <2>;
+};
+
+/delete-node/ &uat_handoff;
+/delete-node/ &uat_pagetables;
+/delete-node/ &uat_ttbs;
+
+/ {
+	reserved-memory {
+		uat_handoff: uat-handoff@10 {
+			reg = <0 0x10 0 0>;
+		};
+
+		uat_pagetables: uat-pagetables@20 {
+			reg = <0 0x20 0 0>;
+		};
+
+		uat_ttbs: uat-ttbs@30 {
+			reg = <0 0x30 0 0>;
+		};
+	};
+};
