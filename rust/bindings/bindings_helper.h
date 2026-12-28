@@ -92,6 +92,7 @@
 #include <linux/jump_label.h>
 #include <linux/kthread.h>
 #include <linux/mdio.h>
+#include <linux/mfd/syscon.h>
 #include <linux/mm.h>
 #include <linux/miscdevice.h>
 #include <linux/of.h>
@@ -109,6 +110,7 @@
 #include <linux/random.h>
 #include <linux/refcount.h>
 #include <linux/reboot.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sched.h>
 #include <linux/security.h>
@@ -121,6 +123,7 @@
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/pmp.h>
 #include <linux/soc/apple/pmp-report.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/sys_soc.h>
 #include <linux/task_work.h>
@@ -173,6 +176,9 @@ const u32 RUST_CONST_HELPER_APPLE_RTKIT_NEEDS_COREANALYTICS = APPLE_RTKIT_NEEDS_
 const u32 RUST_CONST_HELPER_APPLE_RTKIT_FIRMWARE_OWNED_CRASHLOG = APPLE_RTKIT_FIRMWARE_OWNED_CRASHLOG;
 const u32 RUST_CONST_HELPER_APPLE_RTKIT_EARLY_CRASHLOG = APPLE_RTKIT_EARLY_CRASHLOG;
 const u32 RUST_CONST_HELPER_APPLE_RTKIT_SIGNED_IOVA = APPLE_RTKIT_SIGNED_IOVA;
+const u32 RUST_CONST_HELPER_DL_FLAG_STATELESS = DL_FLAG_STATELESS;
+const u32 RUST_CONST_HELPER_DL_FLAG_PM_RUNTIME = DL_FLAG_PM_RUNTIME;
+const u32 RUST_CONST_HELPER_DL_FLAG_RPM_ACTIVE = DL_FLAG_RPM_ACTIVE;
 
 const u64 BINDINGS_SNDRV_PCM_FMTBIT_FLOAT_LE = SNDRV_PCM_FMTBIT_FLOAT_LE;
 const u64 BINDINGS_SNDRV_PCM_FMTBIT_S16_LE = SNDRV_PCM_FMTBIT_S16_LE;

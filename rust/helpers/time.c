@@ -56,3 +56,8 @@ __rust_helper u64 rust_helper_hrtimer_forward_now(struct hrtimer *timer,
 {
 	return hrtimer_forward_now(timer, interval);
 }
+
+__rust_helper void rust_helper_usleep_range(unsigned long min, unsigned long max)
+{
+	usleep_range(min, max);
+}
