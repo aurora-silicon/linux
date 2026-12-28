@@ -1785,7 +1785,7 @@ impl RootV27_2 {
                 (0x26b0, 1), (0x26b4, 1), (0x26b8, 0), (0x26c0, 1), (0x26c4, 1),
                 (0x277c, 0x1_0000), (0x2780, 0x1_0000),
             ] {
-                put32(hw, at, v);
+                put32(hw, layout.hardware_at(at).ok_or(EINVAL)?, v);
             }
             put64(hw, 0x10a8, board.chip.active_mccs.unwrap_or(1));
             let g13_core_mask = if core_masks.len() > 1 {
@@ -1829,9 +1829,6 @@ impl RootV27_2 {
             // otherwise turn it on. Set, the firmware takes its host-assisted power-up path
             // (SGX +0x5958 and the GPC host interrupt enables), which G14X leaves off.
             put32(hw, at(0x1054)?, u32::from(layout.assisted_completion));
-            for &(offset, value) in layout.hardware_words {
-                put32(hw, offset, value);
-            }
             // The CS and AFR operating points, for GPUs with those clock domains. The firmware
             // caps its first operating-point request at the CS table's cap: left zero, it asks
             // for none and the clusters never power up.
@@ -1856,6 +1853,10 @@ impl RootV27_2 {
                 None => put64(hw, 0x267c, u64::from(core_masks[0])),
             }
             put32(hw, at(0x2684)?, id.total_active_cores);
+        }
+        // These words are already expressed in the destination layout.
+        for &(offset, value) in layout.hardware_words {
+            put32(hw, offset, value);
         }
         // Operating points, in the 13.5 HwDataB order the 27.2 block keeps: power above the
         // lowest state and frequency above the base state as f32 percentages, MHz, the per-lane

@@ -672,11 +672,24 @@ pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi
     }
 }
 
+/// Aura advertises 27.3 for the G13C image whose nub and segment layout it verified.
+/// G13D shares the G13C core type, so use the GPU variant here.
+pub(crate) fn g13c_27_3_layout(
+    cfg: &hw::HwConfig,
+    version: &[u32],
+) -> Result<&'static g14_v27_2_abi::Layout> {
+    match (cfg.gpu_gen, cfg.gpu_variant, version) {
+        (hw::GpuGen::G13, hw::GpuVariant::C, [27, 3, 0]) => Ok(&g14_v27_2_abi::LAYOUT_G13C_26C62),
+        _ => Err(ENODEV),
+    }
+}
+
 /// Starts the firmware and retires the boot job.
 pub(crate) fn start<'a>(
     pdev: &'a platform::Device<device::Core<'_>>,
     cfg: &'static hw::HwConfig,
     chip: &'static hw::HwConfigV27_2,
+    layout: &'static g14_v27_2_abi::Layout,
 ) -> Result<Started<'a>> {
     use kernel::dma::{Device as _, DmaMask};
     let dev: &device::Device = pdev.as_ref();
@@ -693,7 +706,6 @@ pub(crate) fn start<'a>(
     let geometry = mmu::UatGeometry { ias: cfg.uat_ias, oas: cfg.uat_oas };
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
-    let layout = family_layout(cfg)?;
     if sgx.size().into_raw() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
     let asc = AscControl::new(pdev.resource_by_name(c"asc").ok_or(EINVAL)?.start(),
                               sgx.start() + layout.fender_state as u64)?;
@@ -3418,6 +3430,22 @@ impl gpu::Gpu for Backend {
 #[kernel::prelude::kunit_tests(asahi_g14_v27_2_hw)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_g13c_takes_the_27_3_handoff() {
+        let cfg = &hw::t600x::HWCONFIG_T6001;
+        let version = [27, 3, 0];
+        let layout = g13c_27_3_layout(cfg, &version).unwrap();
+        assert_eq!(layout.firmware_word, g14_v27_2_abi::LAYOUT_G13C_26C62.firmware_word);
+        assert_eq!(family_layout(cfg).unwrap().firmware_word, g14_v27_2_abi::LAYOUT_G14G.firmware_word);
+        for other in [&hw::t600x::HWCONFIG_T6000, &hw::t600x::HWCONFIG_T6002,
+                      &hw::t602x::HWCONFIG_T6021] {
+            assert!(g13c_27_3_layout(other, &version).is_err());
+        }
+        for other in [&[27, 2, 0][..], &[27, 3, 1], &[27, 3], &[27, 3, 0, 1], &[]] {
+            assert!(g13c_27_3_layout(cfg, other).is_err());
+        }
+    }
 
     #[test]
     fn t6002_and_t6022_have_dual_die_27_2_profiles() {
