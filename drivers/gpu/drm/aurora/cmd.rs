@@ -2258,6 +2258,8 @@ impl PbLayout {
         )
     }
 
+    /// Whether a drained heap of `blocks` blocks can grow. Its inventory may hold fewer blocks than
+    /// the heap owns: [`Self::m5_idle_heap`] counts only those.
     pub(crate) fn m5_idle_inventory(
         self,
         [total, committed, read, reset]: [u32; 4],
@@ -2268,7 +2270,12 @@ impl PbLayout {
             && total == committed
             && total < slots
             && read < slots
-            && (total + slots - read) % slots <= blocks as u32
+            && self.m5_listed_blocks(total, read) <= blocks
+    }
+
+    /// The number of blocks in a heap's inventory. Both counters are below `slots`.
+    pub(crate) fn m5_listed_blocks(self, total: u32, read: u32) -> usize {
+        (total as usize + self.slots - read as usize) % self.slots
     }
 
     pub(crate) fn m5_idle_heap(
@@ -2295,7 +2302,8 @@ impl PbLayout {
                 page(i * M5_PB_BLOCK_PAGES + p, first + p as u32);
             }
         }
-        let pages = ((blocks + added) * M5_PB_BLOCK_PAGES) as u32;
+        // Only what the page list holds: entries past its end are 0 or left from an older list.
+        let pages = (available * M5_PB_BLOCK_PAGES) as u32;
         if blocks == 0 {
             for i in pages as usize..self.slots * M5_PB_BLOCK_PAGES {
                 page(i, 0);
@@ -2548,6 +2556,27 @@ pub(crate) fn encode_sksm_pb_graph(
         d 0x58 => block_bytes, q 0x64 => fw_va + counter_off as u64, d 0x7c => max_pages,
         d 0x80 => normal_pages, q 0x84 => discard_off,
     );
+}
+
+/// Size in bytes of one firmware scene entry in the SKSM `pb_graph` scene table.
+pub(crate) const SKSM_PB_SCENE_BYTES: usize = 0x80;
+
+/// Resets the firmware-mutable fields of one `0x80`-byte SKSM `pb_graph` scene
+/// entry while preserving the four host-initialized static pointers (`+0x00`
+/// `metric_client`, `+0x08` `metric_fw`, `+0x28` `scratch`, `+0x40` `stats_va`).
+///
+/// Firmware writes per-render state into `+0x10` (scene page count), `+0x48`
+/// (`used`), and `+0x54` (bit 3 = `0x08`, set on partial render). Leaving
+/// `+0x54` non-zero across slot reuse makes the next overflowing render on this
+/// scene slot skip `LOAD_OP_CLEAR` and dispatch the partial-reload register
+/// array on its first segment.
+#[inline]
+pub(crate) fn reset_sksm_pb_scene(scene: &mut [u8; SKSM_PB_SCENE_BYTES], generation: u64) {
+    scene[0x10..0x28].fill(0);
+    scene[0x30..0x40].fill(0);
+    scene[0x48..0x4c].fill(0);
+    scene[0x4c..0x54].copy_from_slice(&generation.to_le_bytes());
+    scene[0x54..0x80].fill(0);
 }
 
 #[inline(never)]

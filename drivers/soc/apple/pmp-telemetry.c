@@ -28,6 +28,15 @@ static LIST_HEAD(apple_pmp_telemetry_list);
 static DEFINE_MUTEX(apple_pmp_telemetry_lock);
 static atomic64_t apple_pmp_telemetry_generation = ATOMIC64_INIT(0);
 
+struct apple_pmp_temp_layout {
+	const struct apple_pmp_temp_record *records;
+	/* Every record counts towards the hotspot, @named have a channel too. */
+	unsigned int count;
+	unsigned int named;
+	/* The firmware may keep the records at their default offsets. */
+	bool defaults;
+};
+
 struct apple_pmp_telemetry {
 	struct device *dev;
 	struct device *hwmon;
@@ -42,9 +51,9 @@ struct apple_pmp_telemetry {
 	struct apple_pmp_gpu_lease gpu;
 	u64 generation;
 	size_t size;
+	const struct apple_pmp_temp_layout *layout;
 	/* Where the running firmware keeps each temperature record. */
 	struct apple_pmp_temp_map temps;
-	unsigned int temp_records;
 	struct delayed_work locate;
 	unsigned int locate_tries;
 };
@@ -70,9 +79,9 @@ static bool apple_pmp_temps_at(struct apple_pmp_telemetry *sensors,
 	u8 record[PMP_TEMP_RECORD_SIZE];
 	unsigned int i;
 
-	for (i = 0; i < PMP_TEMP_CHANNELS; i++) {
+	for (i = 0; i < map->count; i++) {
 		memcpy_fromio(record, sensors->sram + map->offset[i], sizeof(record));
-		if (!apple_pmp_temp_record_plausible(record, apple_pmp_temp_records[i].name))
+		if (!apple_pmp_temp_record_plausible(record, map->records[i].name))
 			return false;
 	}
 	return true;
@@ -83,6 +92,7 @@ static void apple_pmp_temps_locate(struct work_struct *work)
 {
 	struct apple_pmp_telemetry *sensors =
 		container_of(to_delayed_work(work), struct apple_pmp_telemetry, locate);
+	const struct apple_pmp_temp_layout *layout = sensors->layout;
 	struct apple_pmp_temp_map map;
 	size_t start = 0;
 	u32 data;
@@ -91,7 +101,7 @@ static void apple_pmp_temps_locate(struct work_struct *work)
 
 	if (!apple_pmp_telemetry_online(sensors))
 		return;
-	if (sensors->temp_records == PMP_TEMP_CHANNELS) {
+	if (layout->defaults) {
 		apple_pmp_temp_map_default(&map);
 		if (apple_pmp_temps_at(sensors, &map))
 			return;
@@ -99,25 +109,16 @@ static void apple_pmp_temps_locate(struct work_struct *work)
 	data = readl_relaxed(sensors->sram + PMP_TEMP_DATA_START_HDR);
 	if (!(data & 3) && data < sensors->size)
 		start = data;
-	ret = apple_pmp_temp_locate_count(sensors->sram, start, sensors->size,
-					  sensors->temp_records, &map);
+	ret = apple_pmp_temp_locate_records(sensors->sram, start, sensors->size,
+					    layout->records, layout->count, &map);
 	if (!apple_pmp_telemetry_online(sensors))
 		return;
 	if (!ret) {
-		for (i = 0; i < PMP_TEMP_CHANNELS; i++)
+		for (i = 0; i < map.count; i++)
 			WRITE_ONCE(sensors->temps.offset[i], map.offset[i]);
-		if (sensors->temp_records == PMP_TEMP_CHANNELS)
-			dev_info(sensors->dev,
-				 "temperature records at %#x %#x %#x %#x %#x %#x (data from %#zx)\n",
-				 map.offset[0], map.offset[1], map.offset[2],
-				 map.offset[3], map.offset[4], map.offset[5],
-				 start);
-		else
-			dev_info(sensors->dev,
-				 "temperature records (%u) at %#x %#x %#x %#x %#x (data from %#zx)\n",
-				 sensors->temp_records, map.offset[0],
-				 map.offset[1], map.offset[2], map.offset[3],
-				 map.offset[4], start);
+		dev_info(sensors->dev,
+			 "%u temperature records at %#x to %#x (data from %#zx)\n",
+			 map.count, map.offset[0], map.offset[map.count - 1], start);
 		return;
 	}
 	if (++sensors->locate_tries < PMP_TEMP_LOCATE_TRIES) {
@@ -313,7 +314,7 @@ static int apple_pmp_sensor_read(void *cookie, unsigned int channel,
 	struct apple_pmp_telemetry *sensors = cookie;
 	int ret;
 
-	if (channel >= PMP_TEMP_CHANNELS)
+	if (channel >= sensors->temps.count)
 		return -EINVAL;
 	if (!apple_pmp_telemetry_online(sensors))
 		return -ENODEV;
@@ -326,8 +327,10 @@ static umode_t apple_pmp_hwmon_visible(const void *data,
 				       enum hwmon_sensor_types type, u32 attr,
 				       int channel)
 {
+	const struct apple_pmp_telemetry *sensors = data;
+
 	return type == hwmon_temp && channel >= 0 &&
-			       channel < PMP_TEMP_CHANNELS &&
+			       channel <= sensors->layout->named &&
 			       (attr == hwmon_temp_input ||
 				attr == hwmon_temp_label) ?
 		       0444 :
@@ -342,11 +345,9 @@ static int apple_pmp_hwmon_read(struct device *dev,
 
 	if (type != hwmon_temp || attr != hwmon_temp_input)
 		return -EOPNOTSUPP;
-	if (channel < 0 || channel >= PMP_TEMP_CHANNELS)
+	if (channel < 0 || channel > sensors->layout->named)
 		return -EINVAL;
-	/* Preserve the original ABI: aggregate first, then five named records.
-	 * The sixth firmware record still contributes to the aggregate.
-	 */
+	/* Preserve the original ABI: aggregate first, then the named records. */
 	if (channel)
 		return apple_pmp_sensor_read(sensors, channel - 1, value);
 	return apple_pmp_telemetry_get_hotspot(sensors->dev->of_node, value);
@@ -356,10 +357,12 @@ static int apple_pmp_hwmon_label(struct device *dev,
 				 enum hwmon_sensor_types type, u32 attr,
 				 int channel, const char **label)
 {
+	struct apple_pmp_telemetry *sensors = dev_get_drvdata(dev);
+
 	if (type != hwmon_temp || attr != hwmon_temp_label || channel < 0 ||
-	    channel >= PMP_TEMP_CHANNELS)
+	    channel > sensors->layout->named)
 		return -EOPNOTSUPP;
-	*label = channel ? apple_pmp_temp_records[channel - 1].label :
+	*label = channel ? sensors->layout->records[channel - 1].label :
 			   "PMP aggregate die hotspot";
 	return 0;
 }
@@ -370,12 +373,18 @@ static const struct hwmon_ops apple_pmp_hwmon_ops = {
 	.read_string = apple_pmp_hwmon_label,
 };
 
+/* The aggregate and as many records as any layout names. */
+static const u32 apple_pmp_hwmon_temps[1 + PMP_TEMP_RECORDS_MAX + 1] = {
+	[0 ... PMP_TEMP_RECORDS_MAX] = HWMON_T_INPUT | HWMON_T_LABEL,
+};
+
+static const struct hwmon_channel_info apple_pmp_hwmon_temp = {
+	.type = hwmon_temp,
+	.config = apple_pmp_hwmon_temps,
+};
+
 static const struct hwmon_channel_info *const apple_pmp_hwmon_info[] = {
-	HWMON_CHANNEL_INFO(
-		temp, HWMON_T_INPUT | HWMON_T_LABEL,
-		HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL,
-		HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL,
-		HWMON_T_INPUT | HWMON_T_LABEL),
+	&apple_pmp_hwmon_temp,
 	NULL,
 };
 
@@ -390,15 +399,42 @@ bool apple_pmp_telemetry_supported(const struct device_node *np)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_telemetry_supported);
 
-static unsigned int apple_pmp_temp_record_count(const struct device_node *np)
+static const struct apple_pmp_temp_layout apple_pmp_t8132_temps = {
+	.records = apple_pmp_temp_records,
+	.count = PMP_TEMP_CHANNELS,
+	.named = PMP_TEMP_CHANNELS - 1,
+	.defaults = true,
+};
+
+/* No tp002m record. */
+static const struct apple_pmp_temp_layout apple_pmp_t8140_temps = {
+	.records = apple_pmp_temp_records,
+	.count = PMP_TEMP_CHANNELS - 1,
+	.named = PMP_TEMP_CHANNELS - 1,
+};
+
+static const struct apple_pmp_temp_layout apple_pmp_t8142_temps = {
+	.records = apple_pmp_t8142_temp_records,
+	.count = ARRAY_SIZE(apple_pmp_t8142_temp_records),
+	.named = ARRAY_SIZE(apple_pmp_t8142_temp_records),
+};
+
+/* T8142 nodes list the T8140 compatible as well: the first in the node wins. */
+static const struct of_device_id apple_pmp_temps_match[] = {
+	{ .compatible = "apple,t8142-pmp-v2", .data = &apple_pmp_t8142_temps },
+	{ .compatible = "apple,t8132-pmp-v2", .data = &apple_pmp_t8132_temps },
+	{ .compatible = "apple,t8122-pmp-v2", .data = &apple_pmp_t8132_temps },
+	{ .compatible = "apple,t6030-pmp-v2", .data = &apple_pmp_t8132_temps },
+	{ .compatible = "apple,t8140-pmp-v2", .data = &apple_pmp_t8140_temps },
+	{}
+};
+
+static const struct apple_pmp_temp_layout *
+apple_pmp_temps_layout(const struct device_node *np)
 {
-	if (apple_pmp_telemetry_supported(np) ||
-	    of_device_is_compatible(np, "apple,t8122-pmp-v2") ||
-	    of_device_is_compatible(np, "apple,t6030-pmp-v2"))
-		return PMP_TEMP_CHANNELS;
-	if (of_device_is_compatible(np, "apple,t8140-pmp-v2"))
-		return 5;
-	return 0;
+	const struct of_device_id *match = of_match_node(apple_pmp_temps_match, np);
+
+	return match ? match->data : NULL;
 }
 
 static void apple_pmp_telemetry_teardown(struct apple_pmp_telemetry *sensors)
@@ -444,14 +480,14 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 	struct apple_pmp_telemetry *sensors;
 	struct platform_device *child;
 	struct device *hwmon;
-	unsigned int i, records;
+	const struct apple_pmp_temp_layout *layout;
 	size_t min_size;
 	int ret;
 
-	records = apple_pmp_temp_record_count(dev->of_node);
-	if (!records)
+	layout = apple_pmp_temps_layout(dev->of_node);
+	if (!layout)
 		return 0;
-	min_size = records == PMP_TEMP_CHANNELS ?
+	min_size = layout->defaults ?
 			   apple_pmp_temp_records[PMP_TEMP_CHANNELS - 1].offset +
 				   PMP_TEMP_RECORD_SIZE :
 			   PMP_TEMP_DATA_START_HDR + sizeof(u32);
@@ -462,13 +498,11 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 		return -ENOMEM;
 	sensors->dev = dev;
 	sensors->size = size;
-	sensors->temp_records = records;
-	if (records == PMP_TEMP_CHANNELS) {
+	sensors->layout = layout;
+	if (layout->defaults)
 		apple_pmp_temp_map_default(&sensors->temps);
-	} else {
-		for (i = 0; i < PMP_TEMP_CHANNELS; i++)
-			sensors->temps.offset[i] = PMP_TEMP_OFFSET_NONE;
-	}
+	else
+		apple_pmp_temp_map_init(&sensors->temps, layout->records, layout->count);
 	INIT_DELAYED_WORK(&sensors->locate, apple_pmp_temps_locate);
 	INIT_LIST_HEAD(&sensors->list);
 	spin_lock_init(&sensors->gpu_lock);

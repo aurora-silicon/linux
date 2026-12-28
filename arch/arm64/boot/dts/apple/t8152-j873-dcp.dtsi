@@ -249,8 +249,8 @@
 		};
 
 		/*
-		 * ADT aop-gpio. Its interrupts are the AOP's, so it has no
-		 * interrupt controller here; the HDMI HPD line is polled.
+		 * ADT aop-gpio. Interrupt groups 3 to 6 are the AP's
+		 * (supported-int-groups), the others the AOP's.
 		 */
 		pinctrl_aop: pinctrl@310824000 {
 			compatible = "apple,t8152-pinctrl", "apple,t8103-pinctrl";
@@ -259,6 +259,14 @@
 			#gpio-cells = <2>;
 			gpio-ranges = <&pinctrl_aop 0 0 77>;
 			apple,npins = <77>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 576 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 578 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 579 IRQ_TYPE_LEVEL_HIGH>;
+			apple,irq-group-base = <3>;
 		};
 
 		dcp_mbox: mailbox@316020500 {

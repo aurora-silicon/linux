@@ -16,6 +16,7 @@ use kernel::mm::Mm;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::time::Delta;
 use kernel::uaccess::UserSlice;
 use kernel::uapi;
 
@@ -27,7 +28,7 @@ use crate::fence::{
 use crate::fw::Firmware;
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
-use crate::vm::Vm;
+use crate::vm::{OpenPairStep, Vm};
 
 const MAX_VM_BIND_OPS: usize = 1024;
 const MAX_KICK_SYNCS: usize = 4096;
@@ -35,6 +36,17 @@ const MAX_KICK_SYNCS: usize = 4096;
 const MAX_VMS_PER_FILE: usize = 64;
 /// Device-wide pool of live VM objects shared across processes (`QuotaKind::VmObject`).
 const MAX_DEVICE_VMS: u32 = 512;
+
+/// Return `DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS` when `spec`'s submission tier keeps every
+/// fragment pass (including tiler-heap OOM partial renders) ordered behind its fragment priors.
+#[inline]
+pub(crate) fn ordered_partial_renders_feat(spec: &ChipSpec) -> u64 {
+    if spec.ordered_partial_renders() {
+        u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS)
+    } else {
+        0
+    }
+}
 
 /// Allocate a non-zero u32 ID from `counter`, skipping `0` on wrap-around.
 #[inline]
@@ -61,6 +73,9 @@ pub(crate) enum QuotaKind {
     ClassicRenderPair,
     /// A live `Vm` object created via `VM_CREATE` (bounds unqueued VM allocations).
     VmObject,
+    /// A queue's second SKSM render graph, only there for speed: it has to fit into the share
+    /// beside the first ones, but never counts against one of them.
+    SksmSecondGraph,
 }
 
 impl QuotaKind {
@@ -72,7 +87,7 @@ impl QuotaKind {
     }
 }
 
-const QUOTA_KINDS: usize = 5;
+const QUOTA_KINDS: usize = 6;
 
 /// Entries of the device's pools one process holds.
 struct ProcessShare {
@@ -81,6 +96,17 @@ struct ProcessShare {
     /// Keeps the `mm_struct`, and with it `key`, from being reused while entries count.
     _mm: Option<ARef<Mm>>,
     held: [u32; QUOTA_KINDS],
+}
+
+impl ProcessShare {
+    /// The entries that count when a process asks for one more of `kind`.
+    fn counted(&self, kind: QuotaKind) -> u32 {
+        let first = match kind {
+            QuotaKind::SksmSecondGraph => self.held[QuotaKind::SksmRenderGraph as usize],
+            _ => 0,
+        };
+        self.held[kind as usize] + first
+    }
 }
 
 /// Entries kept free for the other processes once one process holds half of a `pool`.
@@ -130,6 +156,7 @@ impl FileQuota {
                     crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                     crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
                     MAX_DEVICE_VMS,
+                    crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                 ],
                 processes <- new_mutex!(KVec::new()),
             }),
@@ -158,11 +185,21 @@ impl FileQuota {
     /// refuses it. The entry is given back when the returned claim is dropped.
     pub(crate) fn claim(self: &Arc<Self>, kind: QuotaKind) -> Result<QuotaClaim> {
         let (key, mm) = current_key();
+        self.claim_as(key, mm, kind)
+    }
+
+    /// As [`FileQuota::claim`], for the process `key` names.
+    pub(crate) fn claim_as(
+        self: &Arc<Self>,
+        key: usize,
+        mm: Option<ARef<Mm>>,
+        kind: QuotaKind,
+    ) -> Result<QuotaClaim> {
         let k = kind as usize;
         let mut procs = self.processes.lock();
-        let total = procs.iter().map(|p| p.held[k]).sum::<u32>();
+        let total = procs.iter().map(|p| p.counted(kind)).sum::<u32>();
         let idx = procs.iter().position(|p| p.key == key);
-        let held = idx.map_or(0, |i| procs[i].held[k]);
+        let held = idx.map_or(0, |i| procs[i].counted(kind));
         if !may_take(held, total, self.pools[k], kind.kept()) {
             return Err(ENOSPC);
         }
@@ -196,6 +233,24 @@ pub(crate) struct QuotaClaim {
     kind: QuotaKind,
 }
 
+impl QuotaClaim {
+    /// The claim of a graph that goes into the quarantine. A second render graph cannot come back
+    /// for a first one from there, so it counts as one from now on.
+    pub(crate) fn quarantined(mut self) -> Self {
+        if self.kind == QuotaKind::SksmSecondGraph {
+            let mut procs = self.quota.processes.lock();
+            if let Some(p) = procs.iter_mut().find(|p| p.key == self.key) {
+                let second = &mut p.held[QuotaKind::SksmSecondGraph as usize];
+                *second = second.saturating_sub(1);
+                p.held[QuotaKind::SksmRenderGraph as usize] += 1;
+            }
+            drop(procs);
+            self.kind = QuotaKind::SksmRenderGraph;
+        }
+        self
+    }
+}
+
 impl Drop for QuotaClaim {
     fn drop(&mut self) {
         let gone = {
@@ -212,8 +267,8 @@ impl Drop for QuotaClaim {
     }
 }
 
-type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
-type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
+pub(crate) type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
+pub(crate) type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
 
 /// A scan borrows the list, but closing the file must still destroy its
 /// queues on the closing task, outside the list lock.
@@ -288,32 +343,83 @@ fn take_retired_timestamps(fw: &Firmware, vms: &[(Arc<Vm>, Queues)]) -> TsDropLi
     retired
 }
 
-/// Frees up to `target` bytes of GPU memory and returns the bytes freed: first objects userspace
-/// advised `DONTNEED`, on any VM, then idle objects of the idle VMs other than `requester`.
+/// Frees GPU memory in two stages: first objects userspace advised `DONTNEED` on any VM up to
+/// `purge_target`, then (if still short) idle objects of idle VMs other than `requester` up to
+/// `idle_after_purge(purged)`. Returns `(total_freed, target_met)`.
 /// Direct reclaim gets here with any lock held, so this only tries the locks it needs and drops
 /// no reference to a VM, a queue or an object. `release` gets the retired timestamp mappings
 /// before the second pass, and must leave them to a work item if it runs in reclaim.
-fn reclaim_vms(
+fn reclaim_vms_split(
     fw: &Firmware,
     vms: &[(Arc<Vm>, Queues)],
     requester: Option<&Arc<Vm>>,
-    target: u64,
+    purge_target: u64,
+    idle_after_purge: impl FnOnce(u64) -> u64,
+    reaper: Option<&TsReaper>,
     release: impl FnOnce(TsDropList),
-) -> u64 {
-    let purged = free_from(vms.iter(), target, |(vm, _), want| vm.purge_advised_pages(want));
-    if purged >= target {
-        return purged;
+) -> (u64, bool) {
+    let purged = free_from(vms.iter(), purge_target, |(vm, _), want| {
+        vm.purge_advised_pages(want, reaper)
+    });
+    if purged >= purge_target {
+        return (purged, true);
+    }
+    let idle_target = idle_after_purge(purged);
+    if idle_target == 0 {
+        return (purged, true);
     }
     release(take_retired_timestamps(fw, vms));
     let others = vms
         .iter()
         .filter(|(vm, _)| requester.is_none_or(|own| !Arc::ptr_eq(own, vm)));
-    let evicted = free_from(others, target - purged, |(vm, queues), want| {
+    let evicted = free_from(others, idle_target, |(vm, queues), want| {
         vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, |attached| {
             queues_drained(fw, vm, queues, attached)
         })
     });
-    purged.saturating_add(evicted)
+    (purged.saturating_add(evicted), evicted >= idle_target)
+}
+
+/// Frees up to `target` bytes of GPU memory and returns the bytes freed: first objects userspace
+/// advised `DONTNEED`, on any VM, then idle objects of the idle VMs other than `requester`.
+fn reclaim_vms(
+    fw: &Firmware,
+    vms: &[(Arc<Vm>, Queues)],
+    requester: Option<&Arc<Vm>>,
+    target: u64,
+    reaper: Option<&TsReaper>,
+    release: impl FnOnce(TsDropList),
+) -> u64 {
+    reclaim_vms_split(
+        fw,
+        vms,
+        requester,
+        target,
+        |purged| target.saturating_sub(purged),
+        reaper,
+        release,
+    )
+    .0
+}
+
+/// Frees the render pool of the first of `vms` that has submitted nothing for `idle`, or tells
+/// when to look again. Walks the list in place, as `IdleShrinker::scan` does: with a reference of
+/// its own, the work item could be left to free a VM, and with it the firmware it runs for.
+pub(crate) fn trim_idle_render_pool(
+    fw: &Firmware, vms: &Candidates, idle: Delta,
+) -> OpenPairStep {
+    let Some(list) = vms.try_lock() else { return OpenPairStep::Wait(idle) };
+    let mut next = OpenPairStep::Skip;
+    for (vm, queues) in list.iter() {
+        let step = vm.trim_idle_classic_render(idle, |attached| {
+            queues_drained(fw, vm, queues, attached)
+        });
+        if step == OpenPairStep::Trim {
+            return step;
+        }
+        next = next.earliest(step);
+    }
+    next
 }
 
 /// Device-wide OS memory shrinker reclaiming idle private GPU VMs under host/CPU pressure.
@@ -423,7 +529,14 @@ impl IdleShrinker {
             let Some(list) = owner.candidates.try_lock() else {
                 return SHRINK_STOP;
             };
-            reclaim_vms(&owner.fw, &list, None, target, |retired| owner.reaper.defer(retired))
+            reclaim_vms(
+                &owner.fw,
+                &list,
+                None,
+                target,
+                Some(&owner.reaper),
+                |retired| owner.reaper.defer(retired),
+            )
         };
         if total_freed < target {
             owner.fw.request_pressure_shrink();
@@ -455,7 +568,11 @@ pub(crate) struct IdleVms {
 impl IdleVms {
     pub(crate) fn new(fw: Arc<Firmware>, ledger: Arc<gem::Ledger>) -> Result<Self> {
         let candidates = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
+        /* Without a capacity, submits do not hold the VM's residency, which the trim relies on. */
         let shrinker = if ledger.capacity != 0 {
+            if fw.spec().is_classic() {
+                fw.set_idle_vms(candidates.clone());
+            }
             Some(IdleShrinker::new(candidates.clone(), fw, ledger)?)
         } else {
             None
@@ -466,23 +583,60 @@ impl IdleVms {
         })
     }
 
+    fn snapshot_candidates(&self) -> KVec<(Arc<Vm>, Queues)> {
+        /* An ioctl may free a VM, so it can work on references and leave the list unlocked. Wait
+         * for a shrinker scan that has the list: skipping the pass could refuse an allocation
+         * that idle memory still covers. */
+        let mut snapshot = KVec::new();
+        let list = self.candidates.lock();
+        for (vm, queues) in list.iter() {
+            if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() {
+                break;
+            }
+        }
+        snapshot
+    }
+
     fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, incoming: u64) {
         if reg.ledger.pressed() {
             reg.fw.request_pressure_shrink();
         }
         let target = reg.ledger.scan_target(incoming);
-        if target == 0 { return; }
-        /* An ioctl may free a VM, so it can work on references and leave the list unlocked. Wait
-         * for a shrinker scan that has the list: skipping the pass could refuse an allocation
-         * that idle memory still covers. */
-        let mut snapshot = KVec::new();
-        {
-            let list = self.candidates.lock();
-            for (vm, queues) in list.iter() {
-                if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
-            }
+        if target == 0 {
+            return;
         }
-        if reclaim_vms(&reg.fw, &snapshot, requester, target, drop) < target {
+        let snapshot = self.snapshot_candidates();
+        if reclaim_vms(&reg.fw, &snapshot, requester, target, None, drop) < target {
+            reg.fw.request_pressure_shrink();
+        }
+    }
+
+    /// Unthrottled fallback reclaim run once before rejecting a VM-private allocation for
+    /// insufficient headroom. First purges `DONTNEED` buffers up to `adm.shortfall` (freeing
+    /// RAM 1:1), then evicts idle VMs up to `adm.idle_target_after_purge(purged)`.
+    fn reclaim_shortfall(
+        &self,
+        reg: &AuroraRegData<'_>,
+        requester: Option<&Arc<Vm>>,
+        adm: gem::PrivateAdmission,
+    ) {
+        if reg.ledger.pressed() {
+            reg.fw.request_pressure_shrink();
+        }
+        if adm.shortfall == 0 || reg.ledger.held_bytes() == 0 {
+            return;
+        }
+        let snapshot = self.snapshot_candidates();
+        let (_freed, met) = reclaim_vms_split(
+            &reg.fw,
+            &snapshot,
+            requester,
+            adm.shortfall,
+            |purged| adm.idle_target_after_purge(purged),
+            None,
+            drop,
+        );
+        if !met {
             reg.fw.request_pressure_shrink();
         }
     }
@@ -647,8 +801,10 @@ impl AuroraFile {
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES,
             ) | u64::from(
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH,
+            ) | u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE,
             );
-            if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
+            if crate::ring::g18_ray_query(reg.spec, crate::ring::g18_ray_query_param()) {
                 args.feat_compat |= u64::from(
                     uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY,
                 );
@@ -718,6 +874,8 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
         }
+        /* Every fragment pass (including OOM partial renders) stays behind its fragment priors. */
+        args.feat_compat |= ordered_partial_renders_feat(reg.spec);
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
                 | u64::from(
@@ -1015,7 +1173,9 @@ impl AuroraFile {
             None
         };
 
-        let private_uid = vm_opt.as_ref().filter(|_| vm_private && reg.ledger.capacity != 0)
+        let private_uid = vm_opt
+            .as_ref()
+            .filter(|_| vm_private && reg.ledger.capacity != 0)
             .map(|vm| vm.uid());
         let bo = gem::create_user_bo(
             dev,
@@ -1025,17 +1185,21 @@ impl AuroraFile {
             private_uid,
             &reg.ledger,
             &file.inner().mem,
+            |aligned_size| {
+                // The new shmem object is committed but has no pages yet. Give other VMs
+                // a chance to shed backing before sampling physical + swap headroom, and
+                // run one unthrottled shortfall reclaim before refusing with ENOMEM.
+                gem::admit_private_with_reclaim(
+                    &reg.ledger,
+                    aligned_size,
+                    crate::shim::mem_headroom,
+                    || reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size),
+                    |adm| reg.idle.reclaim_shortfall(reg, vm_opt.as_ref(), adm),
+                )
+            },
         )?;
         let aligned_size = bo.size() as u64;
-        // The new shmem object is charged but has no pages yet. Give
-        // other VMs a chance to shed backing before sampling headroom,
-        // including for clients that bind in a separate ioctl.
-        if private_uid.is_some() {
-            reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size);
-            if !reg.ledger.fits(aligned_size, crate::shim::available_bytes) {
-                return Err(ENOMEM);
-            }
-        } else if bind_on_create {
+        if private_uid.is_none() && bind_on_create {
             // Fixed charges already contribute to device_used().
             reg.idle.reclaim(reg, vm_opt.as_ref(), 0);
         }
@@ -1460,5 +1624,25 @@ mod tests {
         slot.take_retired_timestamps(&mut retired);
         reaper.defer(retired);
         drop(reaper);
+    }
+
+    #[test]
+    fn test_ts_reaper_bo_slot_reservation() -> Result {
+        let reaper = TsReaper::new()?;
+        let mut slots = KVec::with_capacity(crate::fence::REAPER_BO_SLOTS, GFP_KERNEL)?;
+        for _ in 0..crate::fence::REAPER_BO_SLOTS {
+            let slot = reaper.try_reserve_bo().ok_or(ENOSPC)?;
+            slots.push(slot, GFP_KERNEL)?;
+        }
+        /* Capacity reached: further reservations fail without blocking or allocating. */
+        assert!(reaper.try_reserve_bo().is_none());
+        /* Dropping an unused slot immediately returns its reservation. */
+        drop(slots.pop());
+        let again = reaper.try_reserve_bo();
+        assert!(again.is_some());
+        drop(again);
+        drop(slots);
+        assert_eq!(reaper.flush(), 0);
+        Ok(())
     }
 }

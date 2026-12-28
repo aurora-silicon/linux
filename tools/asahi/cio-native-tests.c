@@ -47,14 +47,8 @@ typedef struct {
 	int counter;
 } atomic_t;
 #define atomic_read(v) ((v)->counter)
-/* TEST logging is still J714s-only; T6050 sleep selection follows apple,t6050-sleep. */
-static bool j714s, t6050_sleep;
-static bool of_machine_is_compatible(const char *compat)
-{
-	assert(!strcmp(compat, "apple,j714s"));
-	return j714s;
-}
-
+/* T6050 sleep selection follows apple,t6050-sleep. */
+static bool t6050_sleep;
 static bool apple_t6050_sleep_described(void)
 {
 	return t6050_sleep;
@@ -183,7 +177,7 @@ static struct platform_device pdev;
 static struct apple_pcie pc;
 static struct apple_pcie_port port;
 static struct hw_info hw = { .port_perst = PORT_PERST };
-static const struct hw_info t6050_pciec_hw = { .port_perst = PORT_PERST };
+static const struct hw_info apple_pcie_t6050_pciec_hw = { .port_perst = PORT_PERST };
 static struct apple_dart_cio darts[2];
 static struct phy phy;
 static struct apple_cio cio;
@@ -235,7 +229,7 @@ static int apple_dart_cio_off(struct apple_dart_cio *d)
 	assert(d->active);
 	if (d->id) {
 		assert(reg[PORT_APPCLK / 4] & PORT_APPCLK_EN);
-		if (pc.hw == &t6050_pciec_hw && t6050_sleep)
+		if (pc.hw == &apple_pcie_t6050_pciec_hw && t6050_sleep)
 			assert(reg[PORT_PERST / 4] & PORT_PERST_OFF);
 		else
 			assert(!(reg[PORT_PERST / 4] & PORT_PERST_OFF));
@@ -448,34 +442,6 @@ static void writel(u32 v, void *p)
 {
 	assert(t6050_sleep);
 	*(u32 *)p = v;
-}
-struct pci_bus;
-struct pci_host_bridge {
-	struct pci_bus *bus;
-};
-struct pci_dev {
-	int current_state;
-};
-static void *dev_get_drvdata(struct device *d)
-{
-	assert(t6050_sleep);
-	return NULL;
-}
-static void pci_walk_bus(struct pci_bus *b, int (*fn)(struct pci_dev *, void *), void *data)
-{
-	assert(false);
-}
-static const char *pci_name(struct pci_dev *p)
-{
-	return "";
-}
-static const char *pci_power_name(int state)
-{
-	return "";
-}
-static int scnprintf(char *buf, size_t size, const char *fmt, ...)
-{
-	return 0;
 }
 static unsigned int dart_checks;
 static int dart_check_error;
@@ -747,7 +713,6 @@ static void setup(void)
 	log_state_calls = 0;
 	phy_finish_calls = 0;
 	pending_fault = expect_panic = cpu_reset = false;
-	j714s = false;
 	t6050_sleep = false;
 	dart_checks = dart_check_error = 0;
 	port_setup = aperture = true;
@@ -1157,7 +1122,7 @@ int main(void)
 	 */
 	setup();
 	t6050_sleep = true;
-	pc.hw = &t6050_pciec_hw;
+	pc.hw = &apple_pcie_t6050_pciec_hw;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	u32 before[ARRAY_SIZE(reg)];
 
@@ -1178,7 +1143,7 @@ int main(void)
 	t6050_sleep = true;
 	memset(rp_win, 0, sizeof(rp_win));
 	pc.cfg = &rp_cfg;
-	pc.hw = &t6050_pciec_hw;
+	pc.hw = &apple_pcie_t6050_pciec_hw;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	assert(!apple_pcie_cio_suspend(&pc) && dart_checks == 1 && pc.cio_stopped);
 	assert(reg[PORT_T6050_PCIEC_PME_TURN_OFF / 4] == PORT_PME_TURN_OFF_BIT4);
@@ -1193,7 +1158,7 @@ int main(void)
 	 * does not touch PORT_T6050_PCIEC_PME_TURN_OFF or PORT_PME_TURN_OFF.
 	 */
 	setup();
-	pc.hw = &t6050_pciec_hw;
+	pc.hw = &apple_pcie_t6050_pciec_hw;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	assert(!apple_pcie_cio_suspend(&pc) && dart_checks == 0 && pc.cio_stopped);
 	assert(reg[PORT_T6050_PCIEC_PME_TURN_OFF / 4] == 0);
