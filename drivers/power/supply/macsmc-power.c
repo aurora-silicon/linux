@@ -302,13 +302,38 @@ static int macsmc_battery_charging_status(struct macsmc_power *power)
 	return POWER_SUPPLY_STATUS_CHARGING;
 }
 
+/* Only a lone BMS busy flag needs the charge limit to resolve status. */
+static bool macsmc_battery_at_limit(struct macsmc_power *power)
+{
+	int charge_limit = 0;
+	u8 buic;
+	bool flag;
+	int ret;
+
+	if (power->has_chls) {
+		u16 vu16;
+
+		scoped_guard(mutex, &power->charge_lock)
+			ret = apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &vu16);
+		if (ret == 0 && (vu16 & 0xff) >= CHLS_MIN_END_THRESHOLD)
+			charge_limit = (vu16 & 0xff) - CHWA_CHLS_FIXED_START_OFFSET;
+	} else if (power->has_chwa) {
+		scoped_guard(mutex, &power->charge_lock)
+			ret = apple_smc_read_flag(power->smc, SMC_KEY(CHWA), &flag);
+		if (ret == 0 && flag)
+			charge_limit = CHWA_FIXED_END_THRESHOLD - CHWA_CHLS_FIXED_START_OFFSET;
+	}
+
+	return charge_limit > 0 &&
+	       !apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &buic) &&
+	       buic >= charge_limit;
+}
+
 static int macsmc_battery_get_status(struct macsmc_power *power)
 {
 	u64 nocharge_flags;
 	u32 nopower_flags;
 	u16 ac_current;
-	int charge_limit = 0;
-	bool limited = false;
 	bool flag;
 	int ret;
 
@@ -351,29 +376,6 @@ static int macsmc_battery_get_status(struct macsmc_power *power)
 	if (flag)
 		return POWER_SUPPLY_STATUS_FULL;
 
-	/* Check for user-defined charge limits */
-	if (power->has_chls) {
-		u16 vu16;
-
-		scoped_guard(mutex, &power->charge_lock)
-			ret = apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &vu16);
-		if (ret == 0 && (vu16 & 0xff) >= CHLS_MIN_END_THRESHOLD)
-			charge_limit = (vu16 & 0xff) - CHWA_CHLS_FIXED_START_OFFSET;
-	} else if (power->has_chwa) {
-		scoped_guard(mutex, &power->charge_lock)
-			ret = apple_smc_read_flag(power->smc, SMC_KEY(CHWA), &flag);
-		if (ret == 0 && flag)
-			charge_limit = CHWA_FIXED_END_THRESHOLD - CHWA_CHLS_FIXED_START_OFFSET;
-	}
-
-	if (charge_limit > 0) {
-		u8 buic = 0;
-
-		if (apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &buic) >= 0 &&
-		    buic >= charge_limit)
-			limited = true;
-	}
-
 	/* Check charging inhibitors */
 	ret = apple_smc_read_u64(power->smc, SMC_KEY(CHNC), &nocharge_flags);
 	if (!ret) {
@@ -388,7 +390,7 @@ static int macsmc_battery_get_status(struct macsmc_power *power)
 		if (nocharge_flags & CHNC_BATTERY_FULL)
 			return POWER_SUPPLY_STATUS_FULL;
 		/* BMS busy shows up as inhibit, but we treat it as charging */
-		else if (nocharge_flags == CHNC_BMS_BUSY && !limited)
+		else if (nocharge_flags == CHNC_BMS_BUSY && !macsmc_battery_at_limit(power))
 			return macsmc_battery_charging_status(power);
 		else if (nocharge_flags)
 			return POWER_SUPPLY_STATUS_NOT_CHARGING;
