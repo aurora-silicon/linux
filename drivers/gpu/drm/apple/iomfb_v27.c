@@ -1147,6 +1147,7 @@ static bool dcpep_cb_idle_fence_create_v27(struct apple_dcp *dcp, int tag,
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	grant = (dcp->v27_idle_registered || dcp->v27_idle_submitting) &&
 		!dcp->v27_idle_closed && !READ_ONCE(dcp->pipe_off) &&
+		!dcp_v27_idle_edr_active(dcp) &&
 		(!dcp->v27_idle_fences || state == DCP_V27_IDLE_FENCE_REFRESH);
 	if (grant)
 		dcp->v27_idle_fences++;
@@ -1168,8 +1169,9 @@ static bool dcpep_cb_idle_fence_complete_v27(struct apple_dcp *dcp, int tag,
 	return true;
 }
 
-static bool dcpep_cb_idle_surface_release_v27(struct apple_dcp *dcp, int tag,
-					      void *out, void *in)
+VISIBLE_IF_KUNIT bool dcpep_cb_idle_surface_release_v27(struct apple_dcp *dcp,
+							int tag, void *out,
+							void *in)
 {
 	unsigned long flags;
 
@@ -1178,6 +1180,7 @@ static bool dcpep_cb_idle_surface_release_v27(struct apple_dcp *dcp, int tag,
 	dcp->v27_idle_registered = false;
 	dcp->v27_idle_submitting = false;
 	dcp->v27_idle_dma_pinned = false;
+	dcp->v27_idle_reg_valid = false;
 	dcp->v27_idle_fences = 0;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	iomfb_v27_idle_cache_retry(dcp);

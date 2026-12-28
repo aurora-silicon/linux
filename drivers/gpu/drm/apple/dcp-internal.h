@@ -39,6 +39,7 @@
 #include "dcp_backlight.h"
 #include "dcp-announce.h"
 #include "dcp-color.h"
+#include "dcp-edr.h"
 #include "dcp-display-metadata.h"
 #include "dcp-prc-cal.h"
 #include "dcp-metadata-epoch.h"
@@ -1594,6 +1595,10 @@ struct apple_dcp {
 	struct dcp_rect v27_idle_src_rect;
 	struct dcp_rect v27_idle_dst_rect;
 	bool v27_idle_template_valid;
+	struct dcp_surface v27_idle_reg_surf;
+	struct dcp_rect v27_idle_reg_src;
+	struct dcp_rect v27_idle_reg_dst;
+	bool v27_idle_reg_valid;
 	bool v27_idle_closed;
 	unsigned long v27_idle_deadline;
 	u64 v27_idle_gen;
@@ -2185,8 +2190,11 @@ struct apple_dcp {
 		 */
 		struct iomfb_atomic_input flush_input;
 	} iomfb;
-	/* Hardirq, resume and expiry share one generation under this lock. */
-	spinlock_t hdmi_presence_lock;
+	/*
+	 * Hardirq, resume and expiry share one generation under this lock.
+	 * Raw: the primary handler of an IRQF_ONESHOT interrupt takes it.
+	 */
+	raw_spinlock_t hdmi_presence_lock;
 	struct dcp_fabric_presence hdmi_presence;
 	/* The state before the current series of HPD edges began. */
 	enum dcp_fabric_presence_state hdmi_presence_prev;
@@ -2714,6 +2722,12 @@ static inline u32 dcp_v27_prc_property(const struct apple_dcp *dcp)
 	return iomfb_v27_prc_property(dcp->v27_methods);
 }
 
+static inline bool dcp_v27_idle_edr_active(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->output_edr) ||
+	       READ_ONCE(dcp->edr_hm) > DCP_EDR_UNITY;
+}
+
 static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)
 {
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
@@ -2914,8 +2928,9 @@ static inline void dcp_limit_iomfb_surfaces(struct apple_dcp *dcp)
 /*
  * Whether this DCP may advertise DRM_FORMAT_MOD_APPLE_INTERCHANGE on its
  * scanout planes. Non-H17P profiles support Interchange across multi-surface
- * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P firmware
- * (DCP_FIRMWARE_H17P), submitting any second swap surface (such as the
+ * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P pipes
+ * (DCP_FIRMWARE_H17P, and firmware 27 with the H17P method variant, which is a
+ * T8140 that was updated), submitting any second swap surface (such as the
  * reserved capture indicator slot) over an Interchange primary surface
  * triggers a per-frame display FIFO underrun (LTR monitor FIFO level 0) that
  * blanks most of the panel. Restrict H17P Interchange to single-surface
@@ -2926,7 +2941,8 @@ static inline bool dcp_supports_interchange(const struct apple_dcp *dcp)
 {
 	if (dcp->hw.linear_scanout_only)
 		return false;
-	if (dcp->fw_compat != DCP_FIRMWARE_H17P)
+	if (dcp->fw_compat != DCP_FIRMWARE_H17P &&
+	    dcp->hw.v27_variant != DCP_V27_VARIANT_H17P)
 		return true;
 	if (dcp->camera_ind.has_surf ||
 	    bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES) > 1)

@@ -53,10 +53,10 @@ MUTATIONS = {
                     '\t.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n'
                     '\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
     'set-no-round': ('(counter + BIT(APPLE_PMU_RTC_HZ_SHIFT - 1))', '(counter)'),
-    'set-negative': ('if (offset < 0 || offset', 'if (offset'),
+    'set-negative': ('if (offset <= 0 || offset', 'if (offset'),
     'validate-no-carry': ('now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;',
                           'now = (s64)(counter >> APPLE_PMU_RTC_HZ_SHIFT) + (off >> APPLE_PMU_RTC_HZ_SHIFT);'),
-    'init-disarm-on-io': ('if (error != -ETIME && error != -ERANGE)',
+    'init-disarm-on-io': ('if (error != -ETIME && error != -ERANGE && error != -EINVAL)',
                           'if (0)'),
     'init-sentinel': ('if (comparator >= APPLE_PMU_RTC_SENTINEL_MIN) {',
                       'if (0) {'),
