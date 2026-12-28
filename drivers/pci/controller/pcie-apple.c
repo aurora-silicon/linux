@@ -6968,6 +6968,7 @@ static void apple_pcie_t6050_park_port(struct apple_pcie *pcie, struct apple_pci
 		apple_dart_quiesce_commands(port->cold_dart);
 	}
 	apple_pcie_t6050_port_park(port, link_up);
+	WRITE_ONCE(pcie->t6050_cold_lost, pcie->t6050_cold_lost | BIT(port->idx));
 	mutex_unlock(&pcie->lock);
 	pcie->t6050_parked |= BIT(port->idx);
 }

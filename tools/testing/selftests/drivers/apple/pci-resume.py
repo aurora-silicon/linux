@@ -808,10 +808,14 @@ int main(void) {
            (hold && !restore ? 2 : (PHY_LANE_CFG_REFCLKCGEN_B31 | 2)));
   }
   puts("PASS 64 prepare/complete clock-gating hold cases");
-  /* park_port() must disable CG before reading port registers or saving DART. */
+  /* park_port() must disable CG before reading port registers or saving DART,
+   * and mark the port cold-lost as soon as its clocks stop.
+   */
   for (unsigned v = 0; v < 8; v++) {
     bool clkreq = v & 1, dart = v & 2, up = v & 4;
-    host.t6050_parked = 0;
+    host.t6050_parked = host.t6050_cold_lost = 0;
+    host.t6050_keep = 0;
+    ports[1].cold_rp_state = true;
     ports[1].supports_clkreq = clkreq;
     ports[1].cold_dart = dart;
     ports[1].adopted_slots = BIT(0) | BIT(2);
@@ -820,13 +824,16 @@ int main(void) {
     park_linksts = up ? PORT_LINKSTS_UP : 0;
     cg_enable_writes = cg_disable_writes = 0;
     park_reads = park_dart_saves = park_dart_quiesces = park_calls = 0;
+    assert(!pci_pm_config_unavailable(&sd));
     apple_pcie_t6050_park_port(&host, &ports[1]);
-    assert(!host.lock && host.t6050_parked == 2 && ports[1].link_failed);
+    assert(!host.lock && host.t6050_parked == 2 && host.t6050_cold_lost == 2);
+    assert(ports[1].link_failed && pci_pm_config_unavailable(&sd));
     assert(cg_disable_writes == (clkreq ? 2 : 0) && !cg_enable_writes);
     assert(park_reads == 4 && park_calls == 1);
     assert(park_dart_saves == dart && park_dart_quiesces == dart);
   }
-  puts("PASS 8 park_port clock-gating order cases");
+  ports[1].cold_rp_state = false;
+  puts("PASS 8 park_port clock-gating and cold-lost order cases");
   ports[1].pwren = false;
   ports[1].cold_dart = false;
   ports[1].link_failed = false;
