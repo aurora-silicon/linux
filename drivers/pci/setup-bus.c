@@ -1861,6 +1861,9 @@ static void adjust_bridge_window(struct pci_dev *bridge, struct resource *res,
 	if (resource_assigned(res))
 		return;
 
+	if (!res->flags || (res->flags & IORESOURCE_DISABLED))
+		return;
+
 	if (!new_size)
 		return;
 
@@ -1897,6 +1900,8 @@ static void adjust_bridge_window(struct pci_dev *bridge, struct resource *res,
 		}
 
 		dev_res = res_to_dev_res(add_list, res);
+		if (!dev_res)
+			return;
 		add_size = size - new_size;
 		if (add_size < dev_res->add_size) {
 			dev_res->add_size -= add_size;
@@ -1925,6 +1930,9 @@ static void remove_dev_resource(struct resource *avail, struct pci_dev *dev,
 {
 	resource_size_t size, align, tmp;
 
+	if (!res->flags || (res->flags & IORESOURCE_DISABLED))
+		return;
+
 	size = resource_size(res);
 	if (!size)
 		return;
@@ -1949,6 +1957,10 @@ static void remove_dev_resources(struct pci_dev *dev,
 		idx = pci_resource_num(dev->bus->self, b_win);
 		idx -= PCI_BRIDGE_RESOURCES;
 
+		if (!available[idx].flags ||
+		    (available[idx].flags & IORESOURCE_DISABLED))
+			continue;
+
 		remove_dev_resource(&available[idx], dev, res);
 	}
 }
@@ -1970,7 +1982,7 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 	unsigned int normal_bridges = 0, hotplug_bridges = 0;
 	struct pci_dev *dev, *bridge = bus->self;
 	resource_size_t per_bridge[PCI_P2P_BRIDGE_RESOURCE_NUM];
-	resource_size_t align;
+	resource_size_t align, win_align, new_size;
 	int i;
 
 	for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++) {
@@ -1978,6 +1990,9 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 			pci_resource_n(bridge, PCI_BRIDGE_RESOURCES + i);
 
 		available[i] = available_in[i];
+		if (!available[i].flags ||
+		    (available[i].flags & IORESOURCE_DISABLED))
+			continue;
 
 		/*
 		 * The alignment of this bridge is yet to be considered,
@@ -1990,12 +2005,19 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 						 available[i].end + 1);
 
 		/*
-		 * Now that we have adjusted for alignment, update the
-		 * bridge window resources to fill as much remaining
-		 * resource space as possible.
+		 * Now that we have adjusted for alignment, round the size
+		 * down to hardware bridge-window granularity and update the
+		 * bridge window resource to fill as much remaining space as
+		 * possible.
 		 */
-		adjust_bridge_window(bridge, res, add_list,
-				     resource_size(&available[i]));
+		new_size = resource_size(&available[i]);
+		if (!resource_assigned(res) && res->flags &&
+		    !(res->flags & IORESOURCE_DISABLED)) {
+			win_align = pci_min_window_alignment(bus, res->flags);
+			new_size = ALIGN_DOWN_IF_NONZERO(new_size, win_align);
+			resource_set_size(&available[i], new_size);
+		}
+		adjust_bridge_window(bridge, res, add_list, new_size);
 	}
 
 	/*
@@ -2033,6 +2055,11 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 	 * hotplug bridges below them to get the extra space as well.
 	 */
 	for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++) {
+		if (!available[i].flags ||
+		    (available[i].flags & IORESOURCE_DISABLED)) {
+			per_bridge[i] = 0;
+			continue;
+		}
 		per_bridge[i] = div64_ul(resource_size(&available[i]),
 					 hotplug_bridges ?: normal_bridges);
 	}
@@ -2048,6 +2075,10 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 			continue;
 
 		for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++) {
+			if (!available[i].flags ||
+			    (available[i].flags & IORESOURCE_DISABLED))
+				continue;
+
 			res = pci_resource_n(dev, PCI_BRIDGE_RESOURCES + i);
 
 			/*
@@ -2056,6 +2087,11 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 			 * avoid going above what is available).
 			 */
 			align = pci_resource_alignment(dev, res);
+			if (!align) {
+				unsigned long flags = available[i].flags;
+
+				align = pci_min_window_alignment(b, flags);
+			}
 			resource_set_size(&available[i],
 					  ALIGN_DOWN_IF_NONZERO(per_bridge[i],
 								align));
@@ -2067,13 +2103,18 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 			 * x.start down accordingly to cover the whole
 			 * space.
 			 */
-			available[i].start -= resource_size(res);
+			if (res->flags && !(res->flags & IORESOURCE_DISABLED))
+				available[i].start -= resource_size(res);
 		}
 
 		pci_bus_distribute_available_resources(b, add_list, available);
 
-		for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++)
-			available[i].start += available[i].end + 1;
+		for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++) {
+			if (!available[i].flags ||
+			    (available[i].flags & IORESOURCE_DISABLED))
+				continue;
+			available[i].start = available[i].end + 1;
+		}
 	}
 }
 
@@ -2109,13 +2150,13 @@ static bool pci_bridge_resources_not_assigned(struct pci_dev *dev)
 	 * do with the normal hotplug case.
 	 */
 	r = &dev->resource[PCI_BRIDGE_IO_WINDOW];
-	if (r->flags && !(r->flags & IORESOURCE_STARTALIGN))
+	if (r->flags && !(r->flags & (IORESOURCE_STARTALIGN | IORESOURCE_DISABLED)))
 		return false;
 	r = &dev->resource[PCI_BRIDGE_MEM_WINDOW];
-	if (r->flags && !(r->flags & IORESOURCE_STARTALIGN))
+	if (r->flags && !(r->flags & (IORESOURCE_STARTALIGN | IORESOURCE_DISABLED)))
 		return false;
 	r = &dev->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
-	if (r->flags && !(r->flags & IORESOURCE_STARTALIGN))
+	if (r->flags && !(r->flags & (IORESOURCE_STARTALIGN | IORESOURCE_DISABLED)))
 		return false;
 
 	return true;
