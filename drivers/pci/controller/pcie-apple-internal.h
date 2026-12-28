@@ -311,6 +311,7 @@ struct apple_pcie {
 	bool			t6050_smc_locked;
 	/* Ports Linux powers and trains, parked over a firmware sleep: their functions removed */
 	struct notifier_block	t6050_pm_nb;
+	struct notifier_block	t6050_check_nb;
 	/* The disk check again, just before the freeze: a disk opened after the veto */
 	struct notifier_block	disk_check_nb;
 	/* Those ports back, and their functions looked for, once the resume is over */
