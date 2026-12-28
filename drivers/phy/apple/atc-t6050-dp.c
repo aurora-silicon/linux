@@ -1835,6 +1835,22 @@ static bool t6050_usb_sleep_supported(void)
 	return of_machine_is_compatible("apple,j714s");
 }
 
+/*
+ * A native USB3 host that the steps above can take through a deep sleep: USB mode, nothing else
+ * on the lanes, the controller up, and none still down from an earlier sleep. CAN and PREPARE
+ * both answer with this, so that they cannot disagree.
+ */
+static bool t6050_usb_can_sleep(const struct t6050_dp *dp)
+{
+	lockdep_assert_held(&dp->lock);
+	return !dp->usb_sleep_down && !dp->usb_sleep_reset_tried &&
+	       !dp->s2idle_frozen && !dp->faulted &&
+	       dp->combo_mode == COMBO_USB && dp->usb_prepared && !dp->enabled &&
+	       !dp->cio_prepared && dp->controller_active && !dp->pipe_tunnel &&
+	       !dp->cio_sleep && !dp->cio_usb_kept &&
+	       dp->orientation != TYPEC_ORIENTATION_NONE;
+}
+
 int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step)
 {
 	struct t6050_dp *dp = t6050_dp_from_dev(dev);
@@ -1842,23 +1858,23 @@ int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep ste
 	if (!dp || !dp->combo)
 		return -EOPNOTSUPP;
 	switch (step) {
-	case APPLE_T6050_USB_SLEEP_SUPPORTED:
-		return t6050_usb_sleep_supported() ? 0 : -EOPNOTSUPP;
-	case APPLE_T6050_USB_SLEEP_PREPARE: {
+	case APPLE_T6050_USB_SLEEP_CAN: {
 		if (!t6050_usb_sleep_supported())
 			return -EOPNOTSUPP;
 		guard(mutex)(&dp->lock);
-		if (dp->usb_sleep_down || dp->usb_sleep_reset_tried)
-			return -EBUSY;
-		dp->usb_sleep = false;
-		if (dp->s2idle_frozen || dp->faulted || dp->combo_mode != COMBO_USB ||
-		    !dp->usb_prepared || dp->enabled || dp->cio_prepared ||
-		    !dp->controller_active || dp->pipe_tunnel || dp->cio_sleep ||
-		    dp->cio_usb_kept ||
-		    dp->orientation == TYPEC_ORIENTATION_NONE)
-			return -EBUSY;
-		dp->usb_sleep = true;
-		return 0;
+		return t6050_usb_can_sleep(dp) ? 0 : -EBUSY;
+	}
+	case APPLE_T6050_USB_SLEEP_PREPARE: {
+		bool can;
+
+		if (!t6050_usb_sleep_supported())
+			return -EOPNOTSUPP;
+		guard(mutex)(&dp->lock);
+		can = t6050_usb_can_sleep(dp);
+		/* A controller still down from an earlier sleep stays that sleep's, for RESULT. */
+		if (!dp->usb_sleep_down && !dp->usb_sleep_reset_tried)
+			dp->usb_sleep = can;
+		return can ? 0 : -EBUSY;
 	}
 	case APPLE_T6050_USB_SLEEP_ENTER:
 		return t6050_usb_sleep_enter(dp);
@@ -2188,7 +2204,7 @@ static void t6050_dp_usb_sleep_prepare_test(struct kunit *test)
 	dp->orientation = TYPEC_ORIENTATION_NORMAL;
 
 	dp->usb_sleep = true;
-	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_SUPPORTED),
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CAN),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE),
 			-EOPNOTSUPP);
@@ -2197,14 +2213,24 @@ static void t6050_dp_usb_sleep_prepare_test(struct kunit *test)
 
 	kunit_activate_static_stub(test, t6050_usb_sleep_supported,
 				   t6050_dp_test_usb_sleep_supported);
-	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_SUPPORTED),
-			0);
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CAN), 0);
 	KUNIT_EXPECT_FALSE(test, dp->usb_sleep);
 	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE), 0);
 	KUNIT_EXPECT_TRUE(test, dp->usb_sleep);
 
+	/* DisplayPort active on the lanes: CAN refuses without clearing usb_sleep. */
+	dp->enabled = true;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CAN),
+			-EBUSY);
+	KUNIT_EXPECT_TRUE(test, dp->usb_sleep);
+	dp->enabled = false;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CAN), 0);
+
 	/* The cable went away before a second prepare. */
 	dp->orientation = TYPEC_ORIENTATION_NONE;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CAN),
+			-EBUSY);
+	KUNIT_EXPECT_TRUE(test, dp->usb_sleep);
 	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE),
 			-EBUSY);
 	KUNIT_EXPECT_FALSE(test, dp->usb_sleep);
