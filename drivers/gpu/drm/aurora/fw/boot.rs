@@ -532,6 +532,8 @@ impl Firmware {
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
                 j813_last_fragment <- new_mutex!(0),
+                sksm_last_retire_ns: AtomicU64::new(0),
+                sksm_wedge <- new_mutex!(SksmWedgeTracker::new()),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
                 }),

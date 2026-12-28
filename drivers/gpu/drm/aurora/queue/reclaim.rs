@@ -1617,6 +1617,7 @@ impl Queue {
     ) -> bool {
         let drained = Self::wait_graph_drained(fw, || sr.is_drained() && sr.pool_settled());
         sr.unpublish_tvb();
+        fw.clear_j813_last_fragment_qid(sr.fs_qid);
         vm.release_sksm_wns_of(slot);
         sr.stamp_base = slot.current_stamp();
         let slot_id = sr.slot_id;

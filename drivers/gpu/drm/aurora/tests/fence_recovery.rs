@@ -2484,4 +2484,134 @@ mod suite {
         tl_b.detach();
         tl.detach();
     }
+
+    #[test]
+    fn test_j813_last_fragment_lifecycle() {
+        let ts = 0x12_3456_789au64;
+        let tok = fw::j813_fragment_token(77, ts | (0xffu64 << 40));
+        eqs!(
+            tok => (77u64 << 40) | ts,
+            fw::j813_fragment_qid(0) => None,
+            fw::j813_fragment_qid(tok) => Some(77),
+        );
+
+        let mut last = 0u64;
+        checks!(!fw::j813_clear_last_fragment_mask(&mut last, u128::MAX));
+        eqs!(last => 0);
+
+        /* Unrelated QIDs never clear a live cross-pair barrier. */
+        last = tok;
+        checks!(!fw::j813_clear_last_fragment_mask(&mut last, (1u128 << 11) | (1u128 << 29)));
+        eqs!(last => tok);
+
+        /* Matching QID in mask clears the stale barrier. */
+        checks!(fw::j813_clear_last_fragment_mask(&mut last, (1u128 << 29) | (1u128 << 77)));
+        eqs!(last => 0);
+
+        /* QID 0 with non-zero kick_ts is encoded as non-zero and clears cleanly on bit 0. */
+        last = fw::j813_fragment_token(0, 1);
+        eqs!(fw::j813_fragment_qid(last) => Some(0));
+        checks!(
+            !fw::j813_clear_last_fragment_mask(&mut last, 1u128 << 1),
+            fw::j813_clear_last_fragment_mask(&mut last, 1u128 << 0),
+        );
+        eqs!(last => 0);
+
+        /* Out-of-range QID (>= 128) is ignored without shifting overflow. */
+        last = fw::j813_fragment_token(128, 5);
+        checks!(!fw::j813_clear_last_fragment_mask(&mut last, u128::MAX));
+        eqs!(last => fw::j813_fragment_token(128, 5));
+    }
+
+    #[test]
+    fn test_sksm_wedge_tracker() {
+        use fw::{
+            SksmWedgeAction, SksmWedgeTracker, SKSM_WEDGE_MAX_GAP_NS, SKSM_WEDGE_MIN_ASIDS,
+            SKSM_WEDGE_MIN_SPAN_NS, SKSM_WEDGE_MIN_TIMEOUTS,
+        };
+        const S: u64 = 1_000_000_000;
+
+        /* 1. Single-client timeout and simultaneous multi-client cascade (< MIN_SPAN) never
+         *    trigger premature fail-stop. */
+        let mut tr = SksmWedgeTracker::new();
+        eqs!(
+            tr.note_timeout(18, 10 * S, 8 * S, 1) => SksmWedgeAction::Continue,
+            tr.note_timeout(38, 10 * S + 2_000_000, 8 * S, 1) => SksmWedgeAction::Continue,
+            tr.note_timeout(5, 10 * S + 50_000_000, 8 * S, 1) => SksmWedgeAction::Continue,
+            tr.note_timeout(9, 10 * S + SKSM_WEDGE_MIN_SPAN_NS - 1, 8 * S, 1)
+                => SksmWedgeAction::Continue,
+        );
+
+        /* 2. Reaching MIN_SPAN across >= MIN_ASIDS with zero completions escalates. */
+        eqs!(
+            tr.note_timeout(11, 10 * S + SKSM_WEDGE_MIN_SPAN_NS, 8 * S, 1)
+                => SksmWedgeAction::Escalate {
+                    distinct_asids: 5,
+                    timeouts: 5,
+                    elapsed_ms: SKSM_WEDGE_MIN_SPAN_NS / 1_000_000,
+                }
+        );
+
+        /* 3. Any GPU completion resets the wedge window immediately. */
+        tr.observe_progress(11 * S, 1);
+        eqs!(
+            tr.note_timeout(21, 20 * S, 11 * S, 1) => SksmWedgeAction::Continue,
+            tr.note_timeout(22, 20 * S + SKSM_WEDGE_MIN_SPAN_NS, 12 * S, 1)
+                => SksmWedgeAction::Continue,
+        );
+
+        /* 4. A GPU recovery (rgen advance) starts a fresh window instead of escalating. */
+        let mut tr_rgen = SksmWedgeTracker::new();
+        eqs!(
+            tr_rgen.note_timeout(1, 10 * S, 5 * S, 3) => SksmWedgeAction::Continue,
+            tr_rgen.note_timeout(2, 13 * S, 5 * S, 3) => SksmWedgeAction::Continue,
+            tr_rgen.note_timeout(3, 10 * S + SKSM_WEDGE_MIN_SPAN_NS, 5 * S, 4)
+                => SksmWedgeAction::Continue,
+        );
+
+        /* 5. Two unrelated buggy shaders separated by > MAX_GAP_NS on an idle GPU never stitch
+         *    into a false wedge. */
+        let mut tr_gap = SksmWedgeTracker::new();
+        eqs!(
+            tr_gap.note_timeout(1, 10 * S, 5 * S, 1) => SksmWedgeAction::Continue,
+            tr_gap.note_timeout(2, 12 * S, 5 * S, 1) => SksmWedgeAction::Continue,
+            tr_gap.note_timeout(3, 12 * S + SKSM_WEDGE_MAX_GAP_NS + 1, 5 * S, 1)
+                => SksmWedgeAction::Continue,
+        );
+
+        /* 6. Single restarting client reusing the same ASID escalates once MIN_TIMEOUTS and
+         *    MIN_SPAN are both met with zero completions. */
+        let mut tr_reuse = SksmWedgeTracker::new();
+        eqs!(
+            tr_reuse.note_timeout(7, 10 * S, 0, 0) => SksmWedgeAction::Continue,
+            tr_reuse.note_timeout(7, 12 * S, 0, 0) => SksmWedgeAction::Continue,
+            tr_reuse.note_timeout(7, 14 * S, 0, 0) => SksmWedgeAction::Continue,
+            tr_reuse.note_timeout(7, 10 * S + SKSM_WEDGE_MIN_SPAN_NS, 0, 0)
+                => SksmWedgeAction::Escalate {
+                    distinct_asids: 1,
+                    timeouts: SKSM_WEDGE_MIN_TIMEOUTS,
+                    elapsed_ms: SKSM_WEDGE_MIN_SPAN_NS / 1_000_000,
+                }
+        );
+
+        /* 7. Exact boundary: MIN_ASIDS distinct ASIDs at MIN_SPAN escalates (3 timeouts). */
+        let mut tr_exact = SksmWedgeTracker::new();
+        eqs!(
+            tr_exact.note_timeout(1, 100 * S, 50 * S, 2) => SksmWedgeAction::Continue,
+            tr_exact.note_timeout(2, 103 * S, 50 * S, 2) => SksmWedgeAction::Continue,
+            tr_exact.note_timeout(3, 100 * S + SKSM_WEDGE_MIN_SPAN_NS, 50 * S, 2)
+                => SksmWedgeAction::Escalate {
+                    distinct_asids: SKSM_WEDGE_MIN_ASIDS,
+                    timeouts: 3,
+                    elapsed_ms: SKSM_WEDGE_MIN_SPAN_NS / 1_000_000,
+                }
+        );
+
+        /* 8. Explicit reset (Stage A park / recovery) clears active state. */
+        tr_exact.reset();
+        eqs!(
+            tr_exact.note_timeout(4, 100 * S + SKSM_WEDGE_MIN_SPAN_NS + S, 50 * S, 2)
+                => SksmWedgeAction::Continue
+        );
+    }
 }

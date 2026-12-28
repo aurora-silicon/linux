@@ -261,6 +261,96 @@ pub(crate) fn g17p_progress_verdict(
     (v.suspects != 0).then_some(v)
 }
 
+pub(crate) const SKSM_WEDGE_MIN_ASIDS: u32 = 3;
+pub(crate) const SKSM_WEDGE_MIN_TIMEOUTS: u32 = 4;
+pub(crate) const SKSM_WEDGE_MIN_SPAN_NS: u64 = 6_000_000_000;
+pub(crate) const SKSM_WEDGE_MAX_GAP_NS: u64 = 60_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SksmWedgeAction {
+    Continue,
+    Escalate {
+        distinct_asids: u32,
+        timeouts: u32,
+        elapsed_ms: u64,
+    },
+}
+
+/// Tracks consecutive SKSM VM timeouts with zero intervening GPU completions across all queues.
+/// Preserves single-client fault isolation and bursts behind a single hung command while
+/// escalating confirmed GPU-wide timeout-only wedges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SksmWedgeTracker {
+    active: bool,
+    anchor_retired_at: u64,
+    anchor_rgen: u64,
+    first_timeout_ns: u64,
+    last_timeout_ns: u64,
+    asid_mask: u64,
+    timeouts: u32,
+}
+
+impl SksmWedgeTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            active: false,
+            anchor_retired_at: 0,
+            anchor_rgen: 0,
+            first_timeout_ns: 0,
+            last_timeout_ns: 0,
+            asid_mask: 0,
+            timeouts: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub(crate) fn observe_progress(&mut self, retired_at: u64, rgen: u64) {
+        if self.active && (retired_at > self.anchor_retired_at || rgen != self.anchor_rgen) {
+            self.reset();
+        }
+    }
+
+    pub(crate) fn note_timeout(
+        &mut self, asid: u32, now_ns: u64, retired_at: u64, rgen: u64,
+    ) -> SksmWedgeAction {
+        let stale = !self.active
+            || retired_at > self.anchor_retired_at
+            || rgen != self.anchor_rgen
+            || now_ns.saturating_sub(self.last_timeout_ns) > SKSM_WEDGE_MAX_GAP_NS;
+        let bit = 1u64 << (asid & 63);
+        if stale {
+            self.active = true;
+            self.anchor_retired_at = retired_at;
+            self.anchor_rgen = rgen;
+            self.first_timeout_ns = now_ns;
+            self.last_timeout_ns = now_ns;
+            self.asid_mask = bit;
+            self.timeouts = 1;
+            return SksmWedgeAction::Continue;
+        }
+        self.last_timeout_ns = now_ns;
+        self.asid_mask |= bit;
+        self.timeouts = self.timeouts.saturating_add(1);
+        let distinct_asids = self.asid_mask.count_ones();
+        let elapsed_ns = now_ns.saturating_sub(self.first_timeout_ns);
+        if elapsed_ns >= SKSM_WEDGE_MIN_SPAN_NS
+            && (distinct_asids >= SKSM_WEDGE_MIN_ASIDS
+                || self.timeouts >= SKSM_WEDGE_MIN_TIMEOUTS)
+        {
+            SksmWedgeAction::Escalate {
+                distinct_asids,
+                timeouts: self.timeouts,
+                elapsed_ms: elapsed_ns / 1_000_000,
+            }
+        } else {
+            SksmWedgeAction::Continue
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct RetireFacts {
     newest: u64,
@@ -285,6 +375,7 @@ struct SksmTimeout {
     deferrals: u8,
     excused: u32,
     failed_commands: usize,
+    failed_render_mask: u128,
 }
 
 const SKSM_WATCHDOG_KILL: u64 = 1 << 63;
@@ -733,6 +824,11 @@ impl Firmware {
                         self.classic_coalesce_err.store(0, Ordering::Release);
                     }
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    if !is_classic {
+                        self.clear_non_posting_idle_fl_slots();
+                        self.clear_j813_last_fragment();
+                        self.sksm_wedge.lock().reset();
+                    }
                     if let Some(dev) = self.dev() {
                         dev_warn!(
                             dev, "{} GPU recovery gen={} (reset={}) resumed\n", kind, fw_gen, r,
@@ -1065,6 +1161,20 @@ impl Firmware {
         }
     }
 
+    pub(super) fn sksm_recovery_phase(&self) -> u32 {
+        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        if priv_cpu.is_null() || self.spec.is_classic_or_tier3() {
+            return 0;
+        }
+        // SAFETY: `priv_cluster` covers `sksm_recovery_phase_off(self.spec) + 64` until
+        // `shutdown()`.
+        unsafe {
+            let p = priv_cpu.add(sksm_recovery_phase_off(self.spec));
+            shim::flush_inval_range(p, 64);
+            u32::from_le(core::ptr::read_volatile(p.cast::<u32>()))
+        }
+    }
+
     pub(super) fn check_progress(&self) {
         if self.spec.is_tier3() {
             let parked = self.reclaim_parked_tier3();
@@ -1075,9 +1185,16 @@ impl Firmware {
         if !self.is_healthy() { return; }
         let now = crate::fence::now_ns();
         let recovering = self.is_classic_recovering();
+        let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
+        if !self.spec.is_classic() && !recovering && self.sksm_recovery_phase() != 0 {
+            queue_work(&self.classic_recovery_work);
+            shim::delayed_work_arm(w, SKSM_POLL_MS);
+            return;
+        }
         let mut stalled = None;
         let mut timed_out = None;
         let mut next: Option<u64> = None;
+        let last_retire_ns;
         {
             let mut slots = self.slots.lock();
             let mut facts = RetireFacts::default();
@@ -1089,6 +1206,7 @@ impl Firmware {
                 }
                 facts.retired_at = facts.retired_at.max(at);
             }
+            last_retire_ns = self.sksm_last_retire_ns.load(Ordering::Acquire).max(facts.retired_at);
             for i in 0..slots.len() {
                 let is_sksm = match slots[i].as_ref().and_then(|e| e.watch.as_ref()) {
                     Some(w) => w.sksm.is_some(),
@@ -1130,14 +1248,26 @@ impl Firmware {
                 }
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
-            if let Some(t) = timed_out.as_mut() { Self::fail_sksm_vm(&slots, t); }
+            if let Some(t) = timed_out.as_mut() { self.fail_sksm_vm(&slots, t); }
         }
         self.post_held_kills();
-        let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
         if let Some(t) = timed_out {
             self.report_sksm_timeout(&t);
+            let action = self.sksm_wedge.lock().note_timeout(
+                t.asid, now, last_retire_ns, self.reset_generation(),
+            );
+            if let SksmWedgeAction::Escalate { distinct_asids, timeouts, elapsed_ms } = action {
+                if self.escalate_sksm_wedge(
+                    distinct_asids, timeouts, elapsed_ms, now, last_retire_ns,
+                ) {
+                    return;
+                }
+            }
             shim::delayed_work_arm(w, 1);
             return;
+        }
+        if !self.spec.is_classic() {
+            self.sksm_wedge.lock().observe_progress(last_retire_ns, self.reset_generation());
         }
         if let Some((watch, asid, in_flight)) = stalled {
             if self.is_classic_recovering() {
@@ -1240,7 +1370,7 @@ impl Firmware {
                     asid, ev: i as u32, render: w.is_some_and(|w| w.render),
                     kill_ctx: w.and_then(|w| w.kill_ctx.clone()), at_head_ms,
                     allowance_ms: allowance, shared: head.shared, deferrals: head.deferrals,
-                    excused: head.excused, failed_commands: 0,
+                    excused: head.excused, failed_commands: 0, failed_render_mask: 0,
                 })
             }
         };
@@ -1251,16 +1381,24 @@ impl Firmware {
         }
     }
 
-    fn fail_sksm_vm(slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
+    fn fail_sksm_vm(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
         let mut marked = false;
-        for o in slots.iter().flatten() {
-            if o.asid != t.asid || !o.watch.as_ref().is_some_and(|w| w.sksm.is_some()) { continue; }
+        for (qid, o) in slots.iter().enumerate() {
+            let Some(o) = o.as_ref() else { continue; };
+            let Some(sksm) = o.watch.as_ref().and_then(|w| w.sksm.as_ref()) else { continue; };
+            if o.asid != t.asid { continue; }
             if !marked {
                 o.slot.note_fault_errno_hardirq(
                     kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
                     ETIMEDOUT.to_errno(),
                 );
                 marked = true;
+            }
+            if sksm.render {
+                self.cancel_idle_fl_for_fs_qid(qid as u32);
+                if qid < u128::BITS as usize {
+                    t.failed_render_mask |= 1u128 << qid;
+                }
             }
             t.failed_commands += o.slot.in_flight();
             o.slot.time_out_all(ETIMEDOUT);
@@ -1295,6 +1433,7 @@ impl Firmware {
     }
 
     fn report_sksm_timeout(&self, t: &SksmTimeout) {
+        self.clear_j813_last_fragment_mask(t.failed_render_mask);
         let dev = self.dev();
         if let Some(dev) = dev {
             dev_warn!(dev,
@@ -1318,6 +1457,102 @@ impl Firmware {
                 t.ev, cookie, st,
             );
         }
+    }
+
+    #[inline(never)]
+    fn log_sksm_wedge_diagnostics(
+        &self, distinct_asids: u32, timeouts: u32, elapsed_ms: u64, now_ns: u64,
+        last_retire_ns: u64, phase: u32,
+    ) {
+        let Some(dev) = self.dev() else { return };
+        let retire_age_ms = if last_retire_ns != 0 {
+            now_ns.saturating_sub(last_retire_ns) / 1_000_000
+        } else {
+            now_ns / 1_000_000
+        };
+        let last_frag = if self.spec.is_j813_forms() {
+            *self.j813_last_fragment.lock()
+        } else {
+            0
+        };
+        let pri_ctrl = self.pri_ctrl_state();
+        let mut devctl_state = (0u32, 0u32, 0u32);
+        let mut busy_rings = [(0usize, 0u32, 0u32, 0u32); 4];
+        let mut busy_n = 0usize;
+        if self.is_healthy() && !self.sksm_parked.load(Ordering::Acquire) {
+            let tx = self.sksm_tx.lock();
+            if !self.sksm_parked.load(Ordering::Acquire) {
+                if !pri_ctrl.is_null() {
+                    shim::flush_inval_range(
+                        pri_ctrl.cast::<u8>(),
+                        core::mem::size_of::<FwRingState>(),
+                    );
+                    // SAFETY: `pri_ctrl` is a device-lifetime WC ring state owned by `init_store`.
+                    devctl_state = unsafe {
+                        (
+                            u32::from_le(core::ptr::read_volatile(&raw const (*pri_ctrl).producer)),
+                            u32::from_le(core::ptr::read_volatile(&raw const (*pri_ctrl).consumer)),
+                            u32::from_le(
+                                core::ptr::read_volatile(&raw const (*pri_ctrl).completion),
+                            ),
+                        )
+                    };
+                }
+                for (idx, &st) in tx.work_states.iter().enumerate() {
+                    if st.is_null() { continue; }
+                    // SAFETY: `work_states[idx]` points to a live WC `FwRingState` in `init_store`.
+                    let (prod, cons, done) = unsafe {
+                        (
+                            u32::from_le(core::ptr::read_volatile(&raw const (*st).producer)),
+                            u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
+                            u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
+                        )
+                    };
+                    if prod != cons || prod != done {
+                        if busy_n < busy_rings.len() {
+                            busy_rings[busy_n] = (idx, prod, cons, done);
+                        }
+                        busy_n += 1;
+                    }
+                }
+            }
+        }
+        dev_err!(dev,
+            "{} SKSM timeout-only global wedge: {} timeouts across {} ASIDs over {} ms with zero completions (last_retire_age={} ms, recovery_phase={}, j813_last_frag={:#x}, devctl p/c/d={}/{}/{}, stalled_work_rings={})\n",
+            self.spec.name, timeouts, distinct_asids, elapsed_ms, retire_age_ms, phase, last_frag,
+            devctl_state.0, devctl_state.1, devctl_state.2, busy_n,
+        );
+        for &(idx, prod, cons, done) in busy_rings.iter().take(busy_n.min(busy_rings.len())) {
+            dev_err!(dev,
+                "{} SKSM wedged work ring {}: prod={} cons={} done={}\n",
+                self.spec.name, idx, prod, cons, done,
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn escalate_sksm_wedge(
+        &self, distinct_asids: u32, timeouts: u32, elapsed_ms: u64, now_ns: u64,
+        last_retire_ns: u64,
+    ) -> bool {
+        if self.is_classic_recovering() {
+            return false;
+        }
+        let phase = self.sksm_recovery_phase();
+        if phase != 0 {
+            queue_work(&self.classic_recovery_work);
+            let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
+            shim::delayed_work_arm(w, SKSM_POLL_MS);
+            return true;
+        }
+        self.log_sksm_wedge_diagnostics(
+            distinct_asids, timeouts, elapsed_ms, now_ns, last_retire_ns, phase,
+        );
+        self.fail_stop_with(
+            ETIMEDOUT,
+            "SKSM GPU wedged: repeated multi-client timeouts with zero completions and no firmware recovery; retaining owners and fail-stop",
+        );
+        true
     }
 
     pub(crate) fn fail_stop(&self, why: &str) { self.fail_stop_with(EIO, why); }

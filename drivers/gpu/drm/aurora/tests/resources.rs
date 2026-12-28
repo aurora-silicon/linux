@@ -700,8 +700,20 @@ mod suite {
         );
 
         let entry = |ta_qid, fs_qid, fl_gen, fl_slot, ta_prod, fs_prod| IdleFlEntry {
-            ta_qid, fs_qid, fl_gen, fl_slot, ta_prod, fs_prod,
+            ta_qid, fs_qid, fl_gen, fl_slot, ta_prod, fs_prod, stamp: 1, rgen: 0,
         };
+
+        /* Unretired, timed-out (`settled_unfinished`), stale-rgen, or zero-stamp renders never
+         * release their freelist asynchronously. */
+        checks!(
+            fw::idle_fl_entry_retired(7, false, 7, 2, 2),
+            fw::idle_fl_entry_retired(9, false, 7, 2, 2),
+            !fw::idle_fl_entry_retired(6, false, 7, 2, 2),
+            !fw::idle_fl_entry_retired(7, true, 7, 2, 2),
+            !fw::idle_fl_entry_retired(9, true, 7, 2, 2),
+            !fw::idle_fl_entry_retired(7, false, 7, 3, 2),
+            !fw::idle_fl_entry_retired(7, false, 0, 2, 2),
+        );
 
         /* Armed -> Queued -> Cancelled in place before worker starts posting. */
         let mut tbl = IdleFlTable::new();
@@ -709,7 +721,7 @@ mod suite {
         tbl.arm(0, entry(0, 1, 0, 3, 6, 6));
         eqs!(tbl.slot(0) => IdleFlSlot::Inactive);
         tbl.arm(0, e0);
-        checks!(!tbl.has_pending(), tbl.queue_armed_if(|q| q == 1), tbl.has_pending());
+        checks!(!tbl.has_pending(), tbl.queue_armed_if(|e| e.fs_qid == 1), tbl.has_pending());
         eqs!(
             tbl.slot(0) => IdleFlSlot::Queued(e0),
             tbl.claim_fast(0) => IdleFlClaim::StillActive,
@@ -724,7 +736,7 @@ mod suite {
         tbl.arm(2, e2);
         tbl.arm(3, e3);
         /* Busy fs_qid=7 stays Armed while idle fs_qid=5 transitions to Queued. */
-        checks!(tbl.queue_armed_if(|q| q != 7));
+        checks!(tbl.queue_armed_if(|e| e.fs_qid != 7));
         eqs!(
             tbl.slot(2) => IdleFlSlot::Queued(e2),
             tbl.slot(3) => IdleFlSlot::Armed(e3),
@@ -768,7 +780,7 @@ mod suite {
         tbl.arm(6, e6);
         tbl.arm(7, e7);
         tbl.arm(8, e8);
-        checks!(tbl.queue_armed_if(|q| q == 11 || q == 13 || q == 15));
+        checks!(tbl.queue_armed_if(|e| e.fs_qid == 11 || e.fs_qid == 13 || e.fs_qid == 15));
         eqs!(
             tbl.begin_next_queued() => Some((5, e5)),
             tbl.begin_next_queued() => Some((6, e6)),
@@ -795,7 +807,7 @@ mod suite {
 
         /* Posting that published before fail-stop still clears cleanly via clear_slot. */
         tbl.arm(6, e6);
-        checks!(tbl.queue_armed_if(|q| q == 13));
+        checks!(tbl.queue_armed_if(|e| e.fs_qid == 13));
         eqs!(tbl.begin_next_queued() => Some((6, e6)));
         tbl.clear_non_posting();
         eqs!(tbl.claim_fast(6) => IdleFlClaim::WaitPosting);
@@ -806,6 +818,31 @@ mod suite {
             tbl.slot(6) => IdleFlSlot::Inactive,
             tbl.claim_fast(6) => IdleFlClaim::StillActive,
         );
+
+        /* cancel_fs_qid clears matching Armed/Queued entries while preserving Posting/Posted and
+         * unrelated QIDs. */
+        tbl.arm(5, e5);
+        tbl.arm(6, e6);
+        tbl.arm(7, e7);
+        tbl.arm(8, e8);
+        checks!(tbl.queue_armed_if(|e| e.fs_qid == 11 || e.fs_qid == 13 || e.fs_qid == 15));
+        eqs!(
+            tbl.begin_next_queued() => Some((5, e5)),
+            tbl.begin_next_queued() => Some((6, e6)),
+        );
+        tbl.finish_posting(5, Some(101));
+        tbl.cancel_fs_qid(11);
+        tbl.cancel_fs_qid(13);
+        tbl.cancel_fs_qid(15);
+        tbl.cancel_fs_qid(17);
+        eqs!(
+            tbl.slot(5) => IdleFlSlot::Posted { posted_seq: 101 },
+            tbl.slot(6) => IdleFlSlot::Posting,
+            tbl.slot(7) => IdleFlSlot::Inactive,
+            tbl.slot(8) => IdleFlSlot::Inactive,
+        );
+        tbl.finish_posting(6, None);
+        tbl.clear_all();
 
         /* clear_slot and clear_all reset slots cleanly. */
         tbl.arm(1, entry(2, 3, 2, 1, 3, 3));
