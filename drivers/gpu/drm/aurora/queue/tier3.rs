@@ -78,6 +78,7 @@ impl Queue {
     }
 
     pub(super) fn resolve_tier3_deferred_many(
+        deferred_ok: &AtomicU32,
         d: Deferred,
         active: &[Option<Fence>],
         err: Option<Error>,
@@ -93,7 +94,7 @@ impl Queue {
             leaves[n] = f.raw();
             n += 1;
         }
-        shim::out_resolve(&out, &leaves[..n], err);
+        resolve_deferred_output(deferred_ok, &out, &leaves[..n], err);
     }
 
     pub(super) fn tier3_compute_waits_prior_render(cmd: &DecodedCmd) -> bool {
@@ -356,6 +357,7 @@ impl Queue {
             g.backlog[0].trim();
             return Ok(TIER3_EMPTY_BACKLOG_NEXT);
         };
+        let deferred_ok = self.vm.deferred_ok();
         if g.destroyed || self.vm.is_faulted() || !self.fw.is_healthy() {
             let err = if g.destroyed {
                 ENODEV
@@ -365,7 +367,7 @@ impl Queue {
                 EIO
             };
             drop(g);
-            Self::resolve_tier3_deferred_many(d, &[], Some(err));
+            Self::resolve_tier3_deferred_many(deferred_ok, d, &[], Some(err));
             return Ok(Next::Done);
         }
         if let Some(f) = pending_gate(&mut d.gate, d.gate_fails, &mut d.failed) {
@@ -374,7 +376,7 @@ impl Queue {
         }
         if d.failed {
             drop(g);
-            Self::resolve_tier3_deferred_many(d, &[], Some(ECANCELED));
+            Self::resolve_tier3_deferred_many(deferred_ok, d, &[], Some(ECANCELED));
             return Ok(Next::Done);
         }
         let d_no_query = deferred_no_query_access(d.no_query_access, &d.cmds[d.next..]);
@@ -406,7 +408,7 @@ impl Queue {
                 }
                 if d.failed {
                     drop(g);
-                    Self::resolve_tier3_deferred_many(d, &[], Some(ECANCELED));
+                    Self::resolve_tier3_deferred_many(deferred_ok, d, &[], Some(ECANCELED));
                     return Ok(Next::Done);
                 }
                 (
@@ -471,7 +473,7 @@ impl Queue {
                         self.fw.arm_progress_watchdog();
                     }
                     drop(g);
-                    Self::resolve_tier3_deferred_many(d, &[], Some(e));
+                    Self::resolve_tier3_deferred_many(deferred_ok, d, &[], Some(e));
                     return Ok(Next::Done);
                 }
             }
@@ -485,7 +487,7 @@ impl Queue {
         }
         let (active, n) = Self::tier3_collect_out_fences(&g, last_fence, &ext_fences);
         drop(g);
-        Self::resolve_tier3_deferred_many(d, &active[..n], db_res.err());
+        Self::resolve_tier3_deferred_many(deferred_ok, d, &active[..n], db_res.err());
         Ok(Next::Done)
     }
 

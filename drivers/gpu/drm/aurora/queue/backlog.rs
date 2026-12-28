@@ -342,6 +342,20 @@ impl core::fmt::Write for RestartList {
     }
 }
 
+/// A cancelled kick can leave its VM healthy. Clear the success hint before
+/// resolving the output, which can signal immediately if there are no leaves.
+pub(super) fn resolve_deferred_output(
+    deferred_ok: &AtomicU32,
+    out: &Fence,
+    leaves: &[*mut bindings::dma_fence],
+    error: Option<Error>,
+) {
+    if error.is_some() {
+        deferred_ok.store(0, Ordering::Release);
+    }
+    shim::out_resolve(out, leaves, error);
+}
+
 impl Deferred {
     pub(super) fn copy_batch(&self, cmds: &mut KVVec<DecodedCmd>) -> Result<bool> {
         for cmd in self.cmds.iter().skip(self.next).take(KICK_BATCH) {
@@ -1023,16 +1037,7 @@ impl Queue {
         )) {
             *leaf = f.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
         }
-        if error.is_some() {
-            // SAFETY: the VM pins the status page. Other queues can clear this aligned
-            // word concurrently. Publish the failure before signaling any output.
-            unsafe {
-                core::sync::atomic::AtomicU32::from_ptr(
-                    &raw mut (*self.vm.status_page_ptr()).deferred_ok,
-                ).store(0, Ordering::Release);
-            }
-        }
-        shim::out_resolve(&out, &leaves, error);
+        resolve_deferred_output(self.vm.deferred_ok(), &out, &leaves, error);
     }
 
     /// How long to wait before a retry. Tier 3 recovery holds submissions until the GPU has

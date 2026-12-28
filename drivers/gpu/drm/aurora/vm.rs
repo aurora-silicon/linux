@@ -970,6 +970,11 @@ impl Vm {
             .cast::<uapi::drm_aurora_vm_status_page>()
     }
 
+    pub(crate) fn deferred_ok(&self) -> &AtomicU32 {
+        // SAFETY: the VM pins this aligned word. After setup all writers clear it atomically.
+        unsafe { AtomicU32::from_ptr(&raw mut (*self.status_page_ptr()).deferred_ok) }
+    }
+
     #[inline]
     /// Tells userspace that this VM's work failed with `err`, for good (`is_faulted`). Only the
     /// first error stays.
