@@ -20003,7 +20003,7 @@ err_unwind:
 			return ret;
 		}
 	}
-	if (!external && powered_off)
+	if (powered_off)
 		iomfb_opaque_x_restarted(dcp);
 	iomfb_pause_presentation(dcp, false);
 	if (idle_attempted) {
@@ -20911,6 +20911,7 @@ static int dcp_ext_start_one(struct device *dev, void *data)
 
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->ext_dead, false);
+	iomfb_opaque_x_restarted(dcp);
 	if (cold) {
 		dcp->t6041_ext_seen = false;
 		dcp_t6041_hib_handshake(dcp);
@@ -21113,6 +21114,7 @@ static int dcp_t6041_ext_idle_wake(struct apple_dcp *dcp)
 	if (ret)
 		return ret;
 
+	iomfb_opaque_x_restarted(dcp);
 	ret = apple_rtkit_power_cycled_return(dcp->rtk,
 					      dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
 	if (ret)

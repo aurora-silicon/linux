@@ -495,10 +495,11 @@ static void iomfb_opaque_x_start(struct apple_dcp *dcp,
 static void iomfb_opaque_x_release(struct iomfb_transaction *transaction);
 
 /*
- * The opaque-X property id of a firmware 27 panel DCP, 0 if this DCP does
- * not send one. The one predicate for the send and for offering XRGB on an
- * alpha-only primary (apple_drv.c): panels only, as on H17P, whose firmware
- * is known to blend X as alpha (dcp->xrgb_x_alpha), on a build whose id is
+ * The opaque-X property id of a firmware 27 DCP, 0 if this DCP does not
+ * send one. The one predicate for the send and for offering XRGB on an
+ * alpha-only primary (apple_drv.c): internal panels (dcp->panel_identity)
+ * or external processors (dcp->hw.external_processor) whose firmware is
+ * known to blend X as alpha (dcp->xrgb_x_alpha), on a build whose id is
  * known (iomfb_v27_opaque_x_property()) and whose table names A352. It is
  * sent on the IOMFB queue, so a queueless (H17G) pipe has none; no
  * firmware 27 DCP runs H17G (T8142 takes the default profile there).
@@ -506,7 +507,7 @@ static void iomfb_opaque_x_release(struct iomfb_transaction *transaction);
 u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp)
 {
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->xrgb_x_alpha ||
-	    !dcp->panel_identity ||
+	    (!dcp->panel_identity && !dcp->hw.external_processor) ||
 	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
 	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
 	    dcp_is_ext26(dcp) || !dcp->v27_methods ||
@@ -867,7 +868,7 @@ void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp)
  * iomfb_poweron() (warm restart, sleep wake, DPMS on the running
  * firmware): the property it had is gone, so it is sent again. A send
  * still out is left to its reply, which then no longer moves the state
- * (iomfb_opaque_x_complete()). Only firmware 27 panels that send the
+ * (iomfb_opaque_x_complete()). Only firmware 27 pipes that send the
  * property: H17P keeps its resend on iomfb_poweron() alone.
  */
 void iomfb_opaque_x_restarted(struct apple_dcp *dcp)
