@@ -871,6 +871,14 @@ impl ClpcBusyShare {
 /// Full firmware performance effort (16.16 fixed point, 1.0).
 pub(crate) const FULL_EFFORT: u32 = 0x10000;
 
+/// Map the CLPC busy share to a 16.16 floor using the same low and
+/// high utilization thresholds as Classic demand. A missing sample
+/// leaves the OPP floor and the immediate queue/waiter boosts intact.
+pub(crate) fn load_effort(action: ClpcBusyAction) -> u32 {
+    let ClpcBusyAction::Set(share) = action else { return 0 };
+    share.clamp(100, 700).saturating_sub(100) * FULL_EFFORT / 600
+}
+
 /// First active state above base as a fraction of top, rounded up in 16.16.
 /// Both tables have an off row and a base at index one. Some single-ASC
 /// tables omit the intermediate rung and jump at least 50% above base.

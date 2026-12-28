@@ -1194,6 +1194,7 @@ impl Firmware {
 
     pub(super) fn restore_clpc_effort(&self) {
         self.last_light_drain_ns.store(0, Ordering::Release);
+        self.sksm_load_effort.store(0, Ordering::Relaxed);
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(cur) = ctx {
             if !self.spec.is_classic() {
@@ -1295,6 +1296,14 @@ impl Firmware {
         }
     }
 
+    /// Record completed windows in order under classic_power. Do not take
+    /// the governor lock or divide on a steady-state submission.
+    fn record_sksm_load(&self, action: Option<power::ClpcBusyAction>) {
+        if let Some(sample) = action {
+            self.sksm_load_effort.store(power::load_effort(sample), Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn sksm_clpc_busy_publish(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         /* Pair with `sksm_clpc_busy_drained()`: order the caller's slot activation before
@@ -1310,6 +1319,7 @@ impl Firmware {
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_publish(now);
+            self.record_sksm_load(action);
             let mut next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), true);
             if self.spec.has_demand_effort() {
                 next = p.clpc_busy.ramp_check(now, next);
@@ -1347,6 +1357,7 @@ impl Firmware {
                 }
             }
             let action = p.clpc_busy.on_drain(now);
+            self.record_sksm_load(action);
             let next = p.clpc_busy.next_check(now);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
             action
@@ -1369,6 +1380,7 @@ impl Firmware {
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_service(now, active);
+            self.record_sksm_load(action);
             let mut next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), active);
             let boost = !p.clpc_busy.light_run(now);
             if active && self.spec.has_demand_effort() {
@@ -1395,6 +1407,7 @@ impl Firmware {
             let mut p = self.classic_power.lock();
             let _ = self.feed.take_clpc_exec();
             p.clpc_busy.clear_active();
+            self.sksm_load_effort.store(0, Ordering::Relaxed);
             p.sksm_clpc_deadline_ns = None;
             self.classic_power_steady.store(0, Ordering::Release);
         }
@@ -1403,8 +1416,13 @@ impl Firmware {
 
     fn sksm_desired_effort(&self, keepalive: bool, queued: bool) -> (u32, u64) {
         let (effort, waits) = self.sksm_demand(keepalive, queued);
-        // Apply the safety floor even on a cache hit or an active-work refresh.
-        (effort.max(self.sksm_light_effort.load(Ordering::Acquire)), waits)
+        if effort == power::FULL_EFFORT {
+            return (effort, waits);
+        }
+        // Apply both floors even on a cache hit or an active-work refresh.
+        let floor = self.sksm_light_effort.load(Ordering::Acquire);
+        let load = self.sksm_load_effort.load(Ordering::Relaxed);
+        (effort.max(floor).max(load), waits)
     }
 
     fn sksm_demand(&self, keepalive: bool, queued: bool) -> (u32, u64) {

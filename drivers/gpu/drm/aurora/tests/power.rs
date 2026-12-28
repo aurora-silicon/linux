@@ -1474,6 +1474,29 @@ mod suite {
     }
 
     #[test]
+    fn test_sksm_load_effort() {
+        use power::{load_effort, ClpcBusyAction::*, FULL_EFFORT};
+        eqs!(
+            load_effort(Clear) => 0,
+            load_effort(Set(0)) => 0,
+            load_effort(Set(100)) => 0,
+            load_effort(Set(400)) => FULL_EFFORT / 2,
+            load_effort(Set(700)) => FULL_EFFORT,
+            load_effort(Set(u32::MAX)) => FULL_EFFORT,
+        );
+        let mut tracker = power::ClpcBusyShare::new();
+        for i in 0..12 {
+            let start = i * 16_666_667;
+            tracker.on_publish(start);
+            tracker.record_exec(43_900, false);
+            tracker.on_drain(start + 900_000);
+        }
+        let action = tracker.on_service(power::CLPC_BUSY_WINDOW_NS, false);
+        assert_eq!(action, Some(Set(2)));
+        assert_eq!(load_effort(action.unwrap_or(Set(1000))), 0);
+    }
+
+    #[test]
     fn test_paced_render_and_refill() {
         let mut e = power::M5Effort::new();
         let mut share = power::ClpcBusyShare::new();

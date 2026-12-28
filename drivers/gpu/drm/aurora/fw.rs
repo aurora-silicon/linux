@@ -567,6 +567,7 @@ pub(crate) struct Firmware {
     m5_effort: SpinLockIrq<power::M5Effort>,
     m5_effort_fast: power::M5EffortFastpath,
     sksm_light_effort: AtomicU32,
+    sksm_load_effort: AtomicU32,
     last_light_drain_ns: AtomicU64,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
