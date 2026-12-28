@@ -32,72 +32,80 @@ recovery. The queue capability flags are never toggled around job_finish().
 This requires the matching V4L2 m2m detach API; an external-module deployment
 must install the matching m2m module as well as apple-avd.
 
-Apple Borage transport
-----------------------
+Apple firmware transport
+------------------------
 
-Only T6040 has Borage match data.  The Apple backend contains the 64-byte
-little-endian connection configuration, session command builders, decode
-prefix, eight-entry inbox publishing, a 64-entry completion shadow and bounded
-20-word result parsing.  Type 7 is VP/parsing completion and never releases a
-buffer.  The notification address rule has one definition,
-AVD_APPLE_NOTIFY_BASE, so a capture can correct it.
+T6040 and T6041 (hardware version ``0x40010``) use the Cortex-M3 firmware
+transport (``avd_t6040_apple_hw``) with IMEM at ``+0x01080000`` (72 KiB),
+DMEM at ``+0x01094000`` (72 KiB), eight-slot inbox at ``+0x01096cf8``
+(``0x60`` bytes per command), dedicated 20-word abort slot at ``+0x01096ff8``
+(notified on TX channel 1), M3 mailbox at ``+0x010a8000``, work-sequence
+modulus 6, and ``0x0b8950``-byte per-slot frame-parameter buffers.
 
-Boot checks a nonzero ITCM span and a nonzero/non-all-ones version word before
-accepting a preloaded image.  A separately installed firmware image can restore
-ITCM after power loss.  The last image word is zero padded without reading
-past the firmware object.  No Apple image is embedded in this source tree.
+Borage (hardware version ``0x40028``/``0x40038``, ``avd_borage_hw``) is a
+later generation using an Mx MCPU with IMEM at ``+0x01400000`` (64 KiB,
+version word at ``+0x01400400``), DMEM at ``+0x01480000`` (64 KiB), inbox at
+``+0x01482cf8``, abort slot at ``+0x01482ff8``, MCPU control/CTRR/ready
+registers at ``+0x01500000``, 128-bit mailbox apertures at ``+0x01558000``
+(128-bit RX/TX data at ``+0x00``/``+0x10``, FIFO status at ``+0x20``,
+aperture-1 link control/state at ``+0x80 + 0x44``), work-sequence modulus 4,
+and ``0x1130d0``-byte per-slot frame-parameter buffers.
 
-Activation remains disabled in match data: the supplied clean specification
-has no ITCM register offsets, link programming sequence, result-area address,
-result field layout or final-completion value.  It would be unsafe to invent
-these or reuse the different open-firmware mailbox.  The closest executable
-path is the open compatibility backend.  The Apple register description and
-reply layout must be completed together from clean facts; setting verified
-alone is insufficient.  The DT must then describe the complete Apple aperture
-as an owned named resource before probe can map it.
+Both generations share the same wire command and 20-word completion layout:
+all session and decode commands carry the 10-bit client ID in word 0 bits
+``[31:22]``.  Mailbox receive notifications carry the direct DMEM byte offset
+of the 20-word completion record (bounds- and alignment-checked against DMEM).
+In word 0 of a completion record, bits ``[4:0]`` hold the reply type
+(``0``/``1``/``2``/``6`` command ACKs, ``4`` final frame done, ``7`` VP/parse
+done which never releases buffer ownership), bits ``[8:5]`` hold the ACK
+status (``0`` success, nonzero error/fatal/discard), bits ``[31:22]`` hold
+the client ID, and word 1 holds the 32-bit frame number.  On 128-bit mailbox
+transports, inbox backpressure combines a host-tracked modulo-8 consumer
+index (advanced on command ACKs) with the hardware TX FIFO count; on the M3
+transport, the hardware TX FIFO full bit provides backpressure directly.
 
-Unresolved field ledger
------------------------
+Boot on the 128-bit mailbox generation checks a nonzero CTRR ITCM span and a
+nonzero/non-all-ones version word before accepting a retained image; a
+separately installed vendor firmware image can restore IMEM after power loss.
+No Apple firmware image is embedded in this source tree.
 
-This is the single ledger for fields marked [C] in the common transport.  No
-semantic names have been assigned to the unknown bits.  Codec-specific fields
-remain in their codec packers' ledgers.
+All four stateless codecs (H.264, HEVC, VP9, AV1) implement
+``struct avd_codec_frame_ops`` (``prepare``, ``pack_cmd``, ``retire``) for the
+T6040/T6041 (``0x40010``) ``0x0b8950``-byte native frame-parameter layout and
+42-bit IOVA command packing (``avd-apple-t6040.h``).  The queue selects
+``frame_ops`` only when the Apple backend is active (or when a codec defines no
+legacy ``ops``), so the existing open-queue path on T6040/T6041 is unchanged.
+
+Activation remains disabled (``.verified = false``) in match data until
+bit-exact hardware decode and power qualification are completed on T6040/T6041
+with a separately installed vendor firmware image; the open queued transport
+remains active by default.
+
+Remaining activation ledger
+---------------------------
 
 ==============================  ================================================
-Field                           Source and required evidence
+Item                            Status and remaining requirement
 ==============================  ================================================
-Config +00/+08/+10/+18/+20/      SPEC 3.2: exact values, meanings unproved;
-28/+2c/+30/+38                   capture connection construction and LinkUp
-ITCM start/end/clear/enable      SPEC 3.1: operations, offsets/values absent;
-                                clean per-SoC register ledger required
-IMEM version-word offset        SPEC 3.1: display format proved, offset absent
-Mailbox link register writes    SPEC 3.2: aperture 1, state 4, LinkUp proved;
-                                offsets and bit operations absent
-Mailbox ready register          SPEC 3.1: status 1, poll 10 us; offset absent
-Mailbox notification word       SPEC 4.2; expected inbox-entry address from MIT
-                                aura trace_avd.py V3 precedent; capture Borage
-Inbox consumption/full rule     SPEC 4.2: host positions modulo eight;
-                                hardware consumer register/doorbell absent
-Result-area base/indexing       SPEC 4.3: 64 entries, 20 words; base and mailbox
-                                notification interpretation absent
-Reply type/client/frame/status  SPEC 4.3: correlation proved, word layout absent;
-                                synthetic KUnit layout is not a hardware fact
-Final reply type/status values  SPEC 4.3: only VP done = 7 proved; capture final
-                                completion and error replies before activation
-Decode +00 bit 9                SPEC 5.2: boolean argument, meaning unproved;
-                                left zero until the producer is established
-Decode +50..+5f                 SPEC 5: Borage extension, nonzero use unproved;
-                                initialized to zero before codec packing
-Commands 3/4 and other values   SPEC 5.1: unproved; never sent
-PIODMA mapping stream binding   SPEC 7: three mapper roles proved, Linux binding
-                                and per-domain fp/program DVA ownership pending
-Retention and clock floors      SPEC 8: per-SoC capture required; no guessed knobs
+T6040/T6041 codec frame_ops     Implemented for H.264, HEVC, VP9 and AV1;
+                                host-tested for layout, PIO headers, 42-bit
+                                IOVA packing and validation bounds; awaits
+                                bit-exact framemd5 verification on silicon
+Borage (0x40028/0x40038)        ``0x1130d0``-byte native frame-parameter layout
+                                not yet implemented
+Decode +00 bit 9                Boolean per-submission flag; left zero for
+                                clear-stream decode
+Vendor firmware packaging       Separately installed firmware image required
+                                in vendorfw before hardware testing
+DT "apple" aperture & PM        T6040/T6041 M3 maps existing ``code``/``sram``/``mbox``
+                                windows and programs PIODMA base registers at
+                                boot; Borage still requires a DT ``apple``
+                                aperture and retention/clock floor qualification
 ==============================  ================================================
 
 Licensed implementation references: eiln/avd (MIT), avd_emu.py, and
 https://github.com/aurora-silicon/aura/blob/main/proxyclient/hv/trace_avd.py
-(MIT).  The Borage facts above come from the supplied clean SPEC sections 3-5;
-no binary or captured Apple command images are used.
+(MIT).
 
 Firmware-advertised multi-VP pools
 ---------------------------------

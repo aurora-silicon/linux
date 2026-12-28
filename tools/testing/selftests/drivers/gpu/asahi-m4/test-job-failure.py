@@ -817,9 +817,10 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-job-') as directory:
     directory=pathlib.Path(directory); test=directory/'test.rs'; test.write_text(harness)
     binary=directory/'test'
     subprocess.run(rustc() + ['--edition=2021','--test',str(test),'-o',str(binary)],check=True)
-    result=subprocess.run([str(binary),'--nocapture'],check=True,text=True,capture_output=True)
-    print(result.stdout,end='')
+    result=subprocess.run([str(binary),'--nocapture'],text=True,capture_output=True)
+    print(result.stdout+result.stderr,end='')
     (OUT/'job-failure-host.log').write_text(result.stdout+result.stderr)
+    result.check_returncode()
     (OUT/'job-failure-host.json').write_text(json.dumps({
         'source':str(SOURCE),'sha256':hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
         'result':'pass','test_groups':int(re.search(r'test result: ok\. (\d+) passed', result.stdout)[1]),
