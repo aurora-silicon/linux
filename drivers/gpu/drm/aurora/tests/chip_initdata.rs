@@ -92,12 +92,11 @@ mod suite {
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
             rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
-            !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
-        /* Every other command set takes exact counts, M5's and later only on two pairs. */
+            ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
+        /* Every chip and render-pair topology accepts exact render counts. */
         for spec in &chip::CHIPS {
-            let m5 = matches!(spec.cmd_abi, chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400);
             let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
-            eqs!(lim.render_prior => !m5 || spec.render_pairs() > 1);
+            checks!(lim.render_prior);
         }
     }
 
