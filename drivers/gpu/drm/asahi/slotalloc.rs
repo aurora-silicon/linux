@@ -194,7 +194,12 @@ impl<T: SlotItem> SlotAllocator<T> {
     /// this threshold.
     pub(crate) fn set_limit(&self, limit: Option<NonZeroUsize>) {
         let mut inner = self.0.inner.lock();
-        inner.slot_limit = limit.unwrap_or(NonZeroUsize::MAX).get();
+        let old_limit = inner.slot_limit;
+        let new_limit = limit.unwrap_or(NonZeroUsize::MAX).get();
+        inner.slot_limit = new_limit;
+        if new_limit > old_limit {
+            self.0.cond.notify_all();
+        }
     }
 
     /// Gets a fresh slot, optionally reusing a previous allocation if a `SlotToken` is provided.
@@ -252,10 +257,12 @@ impl<T: SlotItem> SlotAllocator<T> {
         let mut inner = self.0.inner.lock();
 
         if let Some(token) = token {
-            if (token.slot as usize) < inner.slot_limit {
-                let idx = token.slot as usize;
-                let matches = inner.slots[idx]
-                    .as_ref()
+            let idx = token.slot as usize;
+            if idx < inner.slot_limit {
+                let matches = inner
+                    .slots
+                    .get(idx)
+                    .and_then(Option::as_ref)
                     .is_some_and(|entry| entry.get_time == token.time);
                 if matches {
                     let entry = inner.slots[idx].take().unwrap();
@@ -486,5 +493,79 @@ mod tests {
         let reused = alloc.try_get(Some(token)).unwrap();
         assert!(!reused.changed());
         assert_eq!(reused.slot(), token.last_slot());
+    }
+
+    #[test]
+    fn test_get_inner_out_of_bounds_token_slot_no_panic() {
+        let alloc = make_allocator(2);
+        let oob_token = SlotToken { time: 1, slot: 99 };
+
+        let guard = alloc.try_get(Some(oob_token)).unwrap();
+        assert!(guard.changed());
+        assert!(guard.slot() < 2);
+        drop(guard);
+
+        let empty_alloc = make_allocator(0);
+        let zero_token = SlotToken { time: 1, slot: 0 };
+        assert!(empty_alloc.try_get(Some(zero_token)).is_err());
+    }
+
+    #[test]
+    fn test_set_limit_raise_wakes_blocked_waiter() -> Result {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use kernel::time::{delay::fsleep, Delta};
+        use kernel::workqueue;
+
+        let alloc = make_allocator(2);
+        alloc.set_limit(NonZeroUsize::new(1));
+
+        // Hold slot 0 so slot 1 is the only free slot, initially excluded by slot_limit == 1.
+        let held = alloc.get(None)?;
+        assert_eq!(held.slot(), 0);
+        assert!(alloc.try_get(None).is_err());
+
+        let started = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let acquired = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let got_slot = Arc::new(AtomicU32::new(u32::MAX), GFP_KERNEL)?;
+
+        let alloc_w = alloc.clone();
+        let started_w = started.clone();
+        let acquired_w = acquired.clone();
+        let got_slot_w = got_slot.clone();
+
+        workqueue::system_dfl()
+            .try_spawn(GFP_KERNEL, move || {
+                started_w.store(true, Ordering::Release);
+                if let Ok(guard) = alloc_w.get(None) {
+                    got_slot_w.store(guard.slot(), Ordering::Release);
+                    drop(guard);
+                    acquired_w.store(true, Ordering::Release);
+                }
+            })
+            .map_err(|_| ENOMEM)?;
+
+        // Wait until the worker has entered get() and parked on the condvar.
+        let mut waited_ms = 0u32;
+        while !started.load(Ordering::Acquire) && waited_ms < 500 {
+            fsleep(Delta::from_millis(1));
+            waited_ms += 1;
+        }
+        assert!(started.load(Ordering::Acquire));
+        fsleep(Delta::from_millis(20));
+        assert!(!acquired.load(Ordering::Acquire));
+
+        // Raising slot_limit while slot 0 is still held must wake the waiter for slot 1.
+        alloc.set_limit(None);
+
+        waited_ms = 0;
+        while !acquired.load(Ordering::Acquire) && waited_ms < 1000 {
+            fsleep(Delta::from_millis(1));
+            waited_ms += 1;
+        }
+        assert!(acquired.load(Ordering::Acquire));
+        assert_eq!(got_slot.load(Ordering::Acquire), 1);
+
+        drop(held);
+        Ok(())
     }
 }

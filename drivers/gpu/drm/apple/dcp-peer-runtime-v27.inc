@@ -487,7 +487,7 @@ int dcp_peer_stop_wait_v27(struct apple_dcp *dcp, unsigned int timeout_ms)
  * is waited out before giving up.
  * Returns 1 after a stop, 0 if no pair runs, or an error.
  */
-static int dcp_peer_unplug_v27(struct apple_dcp *dcp)
+int dcp_peer_unplug_v27(struct apple_dcp *dcp)
 {
 	return dcp_peer_stop_wait_v27(dcp, 1000);
 }

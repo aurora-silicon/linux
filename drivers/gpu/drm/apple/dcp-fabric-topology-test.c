@@ -677,6 +677,88 @@ static void topology_sleep_release_tunnel_test(struct kunit *test)
 	}
 }
 
+static bool topology_drm_registered;
+
+static bool topology_awaits_drm(struct apple_dcp_typec_port *port)
+{
+	return !topology_drm_registered;
+}
+
+static void topology_awaited_unlist(void *data)
+{
+	struct dcp_topology_test *t = data;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	list_del(&t->port[0].link);
+}
+
+/*
+ * A display that waits for the DRM device to register marks the pipeline it
+ * takes then, so that no wide display reserves that pipeline as its peer in
+ * the meantime; the mark goes when the display stops waiting.
+ */
+static void topology_awaited_pipeline_test(struct kunit *test)
+{
+	struct dcp_topology_test *t = topology_init(test);
+	struct apple_dcp_typec_port *port = &t->port[0];
+	struct apple_dcp *awaited;
+
+	topology_drm_registered = false;
+	kunit_activate_static_stub(test, dcp_typec_awaits_drm, topology_awaits_drm);
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		list_add_tail(&port->link, &dcp_typec_ports);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_awaited_unlist, t), 0);
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+
+	/* DP alt mode without a sink: nothing waits. */
+	port->dp_wanted = true;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+
+	/* The sink asserts HPD: the pipeline it will take is spoken for. */
+	port->dp_hpd = true;
+	dcp_typec_note_awaited();
+	KUNIT_ASSERT_NE(test, READ_ONCE(t->dcp[0].typec_awaited),
+			READ_ONCE(t->dcp[1].typec_awaited));
+	awaited = &t->dcp[READ_ONCE(t->dcp[1].typec_awaited)];
+
+	/* The sink goes before the DRM device registers. */
+	port->dp_hpd = false;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+
+	/* The cable leaves DP alt mode before the DRM device registers. */
+	port->dp_hpd = true;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(awaited->typec_awaited));
+	port->dp_wanted = false;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+	port->dp_wanted = true;
+
+	/* Registered: the display is routed, nothing waits. */
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(awaited->typec_awaited));
+	topology_drm_registered = true;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+
+	/* A routed display waits for nothing either. */
+	topology_drm_registered = false;
+	port->owner = &t->route[0][awaited - t->dcp];
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+	port->owner = NULL;
+	port->dp_wanted = false;
+	port->dp_hpd = false;
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -687,6 +769,7 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_route_disable_cleanup_test),
 	KUNIT_CASE(topology_rgb8_only_test),
 	KUNIT_CASE(topology_sleep_release_tunnel_test),
+	KUNIT_CASE(topology_awaited_pipeline_test),
 	{}
 };
 

@@ -12,6 +12,7 @@ use kernel::prelude::*;
 use crate::shim;
 use crate::v27_2_root::{
     SoftF32, V27_2PState, V27_2PowerParams, V27_2PowerZone, V27_2SocParams, HW_PERF_ROWS,
+    V27_2_MAX_VOLT_RAILS,
 };
 
 const MAX_ZONES: usize = 5;
@@ -111,24 +112,33 @@ fn read_f32_req(dev: *mut bindings::device, prop: &CStr) -> Result<SoftF32> {
     read_u32_req(dev, prop).map(SoftF32::from_bits)
 }
 
+#[inline(never)]
 fn load_opp_table(
     dev: *mut bindings::device,
     table: &CStr,
     cap: usize,
 ) -> Result<KVec<V27_2PState>> {
+    read_opp_table(cap, |hz, pwr_mw, volt_mv, cells, max_cells| {
+        shim::of_read_v27_2_opps(dev, table, hz, pwr_mw, volt_mv, cells, max_cells)
+    })
+}
+
+/// `read` fills one row per operating point, as [`shim::of_read_v27_2_opps`] does.
+pub(crate) fn read_opp_table(
+    cap: usize,
+    read: impl FnOnce(&mut [u64], &mut [u32], &mut [u32], &mut [u32], usize) -> i32,
+) -> Result<KVec<V27_2PState>> {
     let cap = cap.min(HW_PERF_ROWS);
     let mut hz = [0u64; HW_PERF_ROWS];
     let mut pwr_mw = [0u32; HW_PERF_ROWS];
-    let mut volt_mv = [0u32; HW_PERF_ROWS * 4];
+    let mut volt_mv = [0u32; HW_PERF_ROWS * V27_2_MAX_VOLT_RAILS];
     let mut cells = [0u32; HW_PERF_ROWS];
-    let n = shim::of_read_v27_2_opps(
-        dev,
-        table,
+    let n = read(
         &mut hz[..cap],
         &mut pwr_mw[..cap],
-        &mut volt_mv[..cap * 4],
+        &mut volt_mv[..cap * V27_2_MAX_VOLT_RAILS],
         &mut cells[..cap],
-        4,
+        V27_2_MAX_VOLT_RAILS,
     );
     if n <= 0 {
         return Err(EINVAL);
@@ -137,19 +147,21 @@ fn load_opp_table(
     let mut out = KVec::with_capacity(count, GFP_KERNEL)?;
     for i in 0..count {
         let freq_hz = u32::try_from(hz[i]).map_err(|_| EINVAL)?;
-        let vc = (cells[i] as usize).min(4);
-        if vc == 0 {
+        let vc = cells[i] as usize;
+        if vc == 0 || vc > V27_2_MAX_VOLT_RAILS {
             return Err(EINVAL);
         }
-        let mut vm = [0u32; 4];
-        vm[..vc].copy_from_slice(&volt_mv[i * 4..i * 4 + vc]);
+        let mut vm = [0u32; V27_2_MAX_VOLT_RAILS];
+        vm[..vc].copy_from_slice(
+            &volt_mv[i * V27_2_MAX_VOLT_RAILS..i * V27_2_MAX_VOLT_RAILS + vc],
+        );
         out.push(
             V27_2PState {
                 freq_hz,
                 pwr_mw: pwr_mw[i],
                 volt_mv: vm,
                 volt_count: vc,
-                sram_mv: [0; 4],
+                sram_mv: [0; V27_2_MAX_VOLT_RAILS],
             },
             GFP_KERNEL,
         )?;
@@ -178,7 +190,10 @@ pub(crate) fn apply_adt_sram_table(
         return Err(EINVAL);
     }
     for (i, st) in states.iter_mut().enumerate() {
-        for rail in 0..st.volt_count.min(4) {
+        if st.volt_count == 0 || st.volt_count > V27_2_MAX_VOLT_RAILS {
+            return Err(EINVAL);
+        }
+        for rail in 0..st.volt_count {
             let mv = st.volt_mv[rail];
             if rail < tables {
                 let at = (rail * count + i) * 8;
@@ -242,7 +257,10 @@ impl V27_2DtConfig {
                 return Err(EINVAL);
             }
             for st in &mut states[..state_count] {
-                for rail in 0..st.volt_count.min(4) {
+                if st.volt_count > V27_2_MAX_VOLT_RAILS {
+                    return Err(EINVAL);
+                }
+                for rail in 0..st.volt_count {
                     st.sram_mv[rail] = st.volt_mv[rail].max(min_sram_mv);
                 }
             }
@@ -254,7 +272,10 @@ impl V27_2DtConfig {
             let csafr_min_sram_mv = read_u32_opt(dev, c"apple,csafr-min-sram-microvolt")
                 .map_or(min_sram_mv, |uv| uv / 1000);
             for st in Iterator::chain(cs.iter_mut(), afr.iter_mut()) {
-                for rail in 0..st.volt_count.min(4) {
+                if st.volt_count > V27_2_MAX_VOLT_RAILS {
+                    return Err(EINVAL);
+                }
+                for rail in 0..st.volt_count {
                     st.sram_mv[rail] = st.volt_mv[rail].max(csafr_min_sram_mv);
                 }
             }

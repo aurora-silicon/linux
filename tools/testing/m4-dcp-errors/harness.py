@@ -235,7 +235,7 @@ struct apple_dart { u8 *regs; unsigned num_streams; u16 version; bool preserve_d
 static unsigned reads,writes;
 static u32 readl(const void *p) { u32 value;memcpy(&value,p,4);reads++;return value; }
 '''
-    if 'static bool apple_dart_fault_pending(' in dart:
+    if re.search(r'^(?:static )?bool apple_dart_fault_pending\(', dart, re.M):
         unit += block(dart,'apple_dart_t8110_v2_block_pending')
         unit += block(dart,'apple_dart_fault_pending')
     start=dart.index('/* Refuse an already pending inherited fault before joining the shared IRQ. */')
