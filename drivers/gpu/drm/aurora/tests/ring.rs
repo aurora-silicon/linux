@@ -263,8 +263,8 @@ mod suite {
             let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
             checks!(dr(&older, &one).is_ok());
         }
-        /* HAL300/HAL400 SKSM firmware exposes two render pairs; the M5/M6 command set accepts
-         * exact prior counts on two pairs and rejects >1 if explicitly restricted to 1. */
+        /* HAL300/HAL400 SKSM firmware exposes two render pairs; both dual-pair and explicitly
+         * single-pair M5/M6 queues accept exact prior counts. */
         let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
         let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
         let m6 = ok!(chip::lookup_by_id(0x8152));
@@ -272,9 +272,9 @@ mod suite {
             eqs!(spec.render_pairs() => 2);
             let two = ring::RenderLimits::for_queue(spec, spec.render_pairs());
             let one = ring::RenderLimits::for_queue(spec, 1);
-            checks!(spec.m5.is_some(), dr(&older, &two).is_ok(), dr(&prior, &two).is_ok(),
-                dr(&prior, &one).is_ok());
-            eqs!(dr(&older, &one).err() => Some(EINVAL));
+            checks!(spec.m5.is_some(), two.render_prior, one.render_prior,
+                dr(&older, &two).is_ok(), dr(&prior, &two).is_ok(),
+                dr(&prior, &one).is_ok(), dr(&older, &one).is_ok());
         }
         for bad in [
             Pkt { ta_prior_render: 1 << 32, ..good }, Pkt { ta_prior_compute: 1 << 32, ..good },

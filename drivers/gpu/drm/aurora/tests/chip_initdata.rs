@@ -103,8 +103,9 @@ mod suite {
             rd(true, 1) => queue::sksm_render_slots(true),
             rd(false, 1) => 32
         );
-        /* HAL300/HAL400 SKSM GPUs expose two render pairs with attachment tracking and exact
-         * render priors; HAL200 and Classic/Tier 3 expose one render pair here. */
+        /* HAL300/HAL400 SKSM GPUs expose two render pairs with attachment tracking; HAL200 and
+         * Classic/Tier 3 expose one render pair here. Every chip and render-pair topology accepts
+         * exact render counts. */
         for spec in &chip::CHIPS {
             let dual = matches!(
                 spec.cmd_abi,
@@ -113,15 +114,14 @@ mod suite {
             let want_pairs = if dual { 2 } else { 1 };
             eqs!(spec.render_pairs() => want_pairs);
             let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
-            eqs!(lim.render_prior => true);
+            checks!(lim.render_prior);
             if dual {
                 checks!(spec.has_flag(chip::CHIP_F_RENDER_ATTACHMENTS), lim.attachments);
             }
             let one = ring::RenderLimits::for_queue(spec, 1);
+            checks!(one.render_prior);
             if spec.cmd_abi == chip::CmdAbi::SksmHal200 {
-                checks!(!one.attachments, one.render_prior);
-            } else if spec.m5.is_some() {
-                checks!(!one.render_prior);
+                checks!(!one.attachments);
             }
         }
     }
