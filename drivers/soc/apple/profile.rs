@@ -108,11 +108,16 @@ pub(crate) struct SensorProfile {
 /// newer system firmware takes variant 5. Kept per profile so the T8103 path
 /// is correct without disturbing the proven T6020 encoding (hardware-verified
 /// for enrol, match, and reboot).
+///
+/// This is the first create sent; after a refusal [`crate::identity_create`]
+/// sends variant 5 once. If a 13.5 enclave only accepts versions 0-2, it
+/// refuses that one too and provisioning fails as it did before.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeybagCreate {
     /// First word: struct version (request variant), echoed back in the reply.
     pub(crate) variant: u32,
-    /// Third word: bag type. Identity is `0x400000` on 13.5; `0` on variant
-    /// 5, which distinguishes the bag by the variant word instead.
+    /// Third word: bag type. `0x400000` asks the enclave to keep the bag, as
+    /// macOS 13.5 does for an identity; `0` asks for one the host stores.
     pub(crate) bag_type: u32,
     /// Fourth word: create argument / parent handle.
     pub(crate) arg: i32,

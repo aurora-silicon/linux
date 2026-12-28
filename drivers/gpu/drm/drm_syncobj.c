@@ -212,6 +212,8 @@
 #include <drm/drm_syncobj.h>
 #include <drm/drm_timeout.h>
 
+#include <kunit/visibility.h>
+
 #include "drm_internal.h"
 
 static bool syncobj_timeline_direct_wait = true;
@@ -1134,17 +1136,35 @@ void drm_syncobj_set_wait_hint(struct drm_file *file, unsigned int util_min,
 	unsigned long flags;
 
 	spin_lock_irqsave(&file->table_lock, flags);
-	file->syncobj_wait_util_min = min(util_min, 1024u);
-	file->syncobj_wait_hint_until = jiffies +
-		msecs_to_jiffies(min(duration_ms, 1000u));
+	/* Pairs with the lockless checks in drm_syncobj_wait_hint(). */
+	WRITE_ONCE(file->syncobj_wait_util_min, min(util_min, 1024u));
+	WRITE_ONCE(file->syncobj_wait_hint_until,
+		   jiffies + msecs_to_jiffies(min(duration_ms, 1000u)));
 	spin_unlock_irqrestore(&file->table_lock, flags);
 }
 EXPORT_SYMBOL_GPL(drm_syncobj_set_wait_hint);
 
-static unsigned int drm_syncobj_wait_hint(struct drm_file *file)
+VISIBLE_IF_KUNIT unsigned int drm_syncobj_wait_hint(struct drm_file *file)
 {
 	unsigned long flags;
 	unsigned int value = 0;
+
+	/*
+	 * Files without a live hint, including every file of a driver that
+	 * never sets one, must not contend on table_lock here.
+	 *
+	 * Either field alone is enough to return 0, and each is one aligned
+	 * word that cannot tear, so mixing the fields of two updates is
+	 * harmless. No barrier is needed: a wait ordered after a
+	 * drm_syncobj_set_wait_hint() call sees that call's values or newer
+	 * ones by per-variable coherence. A wait racing with the call may miss
+	 * the new hint, as if it had started just before.
+	 *
+	 * A nonzero hint is only returned from the pair read under the lock.
+	 */
+	if (!READ_ONCE(file->syncobj_wait_util_min) ||
+	    !time_before(jiffies, READ_ONCE(file->syncobj_wait_hint_until)))
+		return 0;
 
 	spin_lock_irqsave(&file->table_lock, flags);
 	if (time_before(jiffies, file->syncobj_wait_hint_until))
@@ -1152,6 +1172,7 @@ static unsigned int drm_syncobj_wait_hint(struct drm_file *file)
 	spin_unlock_irqrestore(&file->table_lock, flags);
 	return value;
 }
+EXPORT_SYMBOL_IF_KUNIT(drm_syncobj_wait_hint);
 
 static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 						  void __user *user_points,

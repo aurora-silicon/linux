@@ -798,6 +798,77 @@ static void apple_pmgr_clk_test_ccf_live_ops(struct kunit *test)
 	clk_hw_unregister(&adt_clk->hw);
 }
 
+static void apple_pmgr_clk_test_calc_map_span(struct kunit *test)
+{
+	struct apple_pmgr_clk_aperture ap;
+	u64 start = 0, end = 0;
+
+	/* Reject aperture start + size u64 overflow. */
+	ap = (struct apple_pmgr_clk_aperture){
+		.start = U64_MAX - 0x1000ULL,
+		.size = 0x2000ULL,
+	};
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_clk_calc_map_span(&ap, ap.start,
+							      ap.start + 4,
+							      &start, &end));
+
+	/* Reject zero-size aperture and out-of-range/inverted spans. */
+	ap = (struct apple_pmgr_clk_aperture){
+		.start = 0x23b700000ULL,
+		.size = 0,
+	};
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_clk_calc_map_span(&ap, ap.start,
+							      ap.start + 4,
+							      &start, &end));
+
+	ap.size = 0x100000ULL;
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_clk_calc_map_span(&ap, ap.start + 8,
+							      ap.start + 8,
+							      &start, &end));
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_clk_calc_map_span(&ap, ap.start - 4,
+							      ap.start + 4,
+							      &start, &end));
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_clk_calc_map_span(&ap, ap.start,
+							      ap.start + ap.size + 4,
+							      &start, &end));
+
+	/* Guard round_up(max_end, PAGE_SIZE) overflow near U64_MAX. */
+	ap = (struct apple_pmgr_clk_aperture){
+		.start = U64_MAX - ((u64)PAGE_SIZE - 1),
+		.size = (u64)PAGE_SIZE - 1,
+	};
+	KUNIT_ASSERT_TRUE(test, apple_pmgr_clk_calc_map_span(&ap,
+							     U64_MAX - 0x40ULL,
+							     U64_MAX,
+							     &start, &end));
+	KUNIT_EXPECT_EQ(test, start, ap.start);
+	KUNIT_EXPECT_EQ(test, end, U64_MAX);
+
+	/* Valid T8103 PMGR aperture aligns to PAGE_SIZE within aperture bounds. */
+	ap = (struct apple_pmgr_clk_aperture){
+		.start = 0x23b700000ULL,
+		.size = 0x100000ULL,
+	};
+	KUNIT_ASSERT_TRUE(test, apple_pmgr_clk_calc_map_span(&ap,
+							     0x23b700200ULL,
+							     0x23b700204ULL,
+							     &start, &end));
+	KUNIT_EXPECT_EQ(test, start, 0x23b700000ULL);
+	KUNIT_EXPECT_EQ(test, end, 0x23b700000ULL + (u64)PAGE_SIZE);
+
+	/* Sub-page aperture clamps aligned span to [ap.start, ap.start + ap.size). */
+	ap = (struct apple_pmgr_clk_aperture){
+		.start = 0x23b044100ULL,
+		.size = 0x80ULL,
+	};
+	KUNIT_ASSERT_TRUE(test, apple_pmgr_clk_calc_map_span(&ap,
+							     0x23b044110ULL,
+							     0x23b044124ULL,
+							     &start, &end));
+	KUNIT_EXPECT_EQ(test, start, 0x23b044100ULL);
+	KUNIT_EXPECT_EQ(test, end, 0x23b044180ULL);
+}
+
 static struct kunit_case apple_pmgr_clk_test_cases[] = {
 	KUNIT_CASE(apple_pmgr_clk_test_parse_t8103),
 	KUNIT_CASE(apple_pmgr_clk_test_parse_dual_die_and_pmgr_child),
@@ -809,6 +880,7 @@ static struct kunit_case apple_pmgr_clk_test_cases[] = {
 	KUNIT_CASE(apple_pmgr_clk_test_xlate),
 	KUNIT_CASE(apple_pmgr_clk_test_sanitize_hint),
 	KUNIT_CASE(apple_pmgr_clk_test_ccf_live_ops),
+	KUNIT_CASE(apple_pmgr_clk_test_calc_map_span),
 	{}
 };
 

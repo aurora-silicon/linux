@@ -31,12 +31,13 @@ SUITES = [
     ('capture-privacy', 'drivers/misc/capture_privacy.kunitconfig', False,
      ['drivers/misc/capture_privacy*', 'include/linux/capture_privacy.h'], []),
     ('clpc', 'drivers/soc/apple/clpc.kunitconfig', False, ['drivers/soc/apple/clpc*', 'drivers/pmdomain/apple/pmc*'], []),
-    ('apple-mcc', 'drivers/soc/apple/mcc.kunitconfig', False,
-     ['drivers/soc/apple/mcc*', 'include/linux/soc/apple/mcc.h'], []),
+    ('apple-mcc', 'drivers/memory/apple/mcc.kunitconfig', False,
+     ['drivers/memory/apple/mcc*', 'include/linux/soc/apple/mcc.h'], []),
     ('panel-notch', 'drivers/soc/apple/panel-notch.kunitconfig', False,
      ['drivers/soc/apple/panel-notch*', 'include/linux/soc/apple/panel-notch.h', 'drivers/hid/hid-apple-mtp-kiwi.c'], []),
     ('display-gate', 'drivers/soc/apple/display-gate.kunitconfig', False,
      ['drivers/soc/apple/display-gate*', 'drivers/soc/apple/*-gate-test.dtso', 'drivers/soc/apple/*pmp.dtso'], []),
+    ('display-ops', 'drivers/soc/apple/display-ops.kunitconfig', False, ['drivers/soc/apple/display-ops*'], []),
     ('ane-pm', 'tools/testing/selftests/drivers/ane/pm.kunitconfig', False,
      ['drivers/accel/ane/', 'tools/testing/selftests/drivers/ane/'], []),
     ('ane-drv', 'drivers/accel/ane/drv.kunitconfig', False,
@@ -116,6 +117,8 @@ SUITES = [
     ('reset-apple-cio', 'drivers/reset/reset-apple-cio.kunitconfig', False, ['drivers/reset/reset-apple-cio*'], []),
     ('adt-sysfs', 'drivers/soc/apple/adt-sysfs.kunitconfig', False, ['drivers/soc/apple/adt-sysfs*'], []),
     ('apple-pmgr-misc', 'drivers/soc/apple/apple-pmgr-misc.kunitconfig', False, ['drivers/soc/apple/apple-pmgr-*'], []),
+    ('aura-hibernate', 'drivers/soc/apple/aura-hibernate.kunitconfig', False,
+     ['drivers/soc/apple/aura-hibernate*', 'include/linux/soc/apple/aura-hibernate.h'], []),
     ('aurora-boot-security', 'drivers/soc/apple/aurora-boot-security.kunitconfig', False,
      ['drivers/soc/apple/aurora-boot-security*'], []),
     ('dbgview', 'drivers/soc/apple/dbgview.kunitconfig', False, ['drivers/soc/apple/dbgview*'], []),
@@ -189,14 +192,18 @@ SUITES = [
       'arch/arm64/kernel/tpidrro*', 'kernel/dma/', 'kernel/power/', 'kernel/kexec*', 'drivers/bus/simple-pm-bus.c',
       'drivers/pci/pci-sysfs*', 'drivers/thermal/thermal_*', 'drivers/thermal/gov_power_allocator*', 'drivers/usb/core/',
       'drivers/usb/host/xhci*', 'drivers/usb/typec/mux.*', 'drivers/usb/typec/*mux-test*',
-      'drivers/md/dm-inlinecrypt*', 'drivers/mmc/host/sdhci-uhs2*'], []),
+      'drivers/md/dm-inlinecrypt*', 'drivers/mmc/host/sdhci-uhs2*', 'include/linux/suspend.h'], []),
     ('arm64-user4k', 'tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', False,
      ['tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', 'arch/arm64/mm/user4k*', 'mm/user-subpage*',
       'drivers/vfio/vfio_iommu_type1*'], []),
+    # The suite writes the live wakeup state, so Kconfig allows it on UML only. It gets a build dir of its own.
+    ('pm-wakeup', 'drivers/base/power/wakeup.kunitconfig', False,
+     ['drivers/base/power/wakeup*', 'kernel/power/suspend.c', 'include/linux/suspend.h'],
+     ['--arch=um', '--build_dir=.kunit-um']),
 ]
 SMOKE = ['dcp-topology', 'asahi']
 # Suites of generic files, which include almost any header.
-GENERIC = ['core', 'arm64-user4k']
+GENERIC = ['core', 'arm64-user4k', 'pm-wakeup']
 # Code every KUnit kernel builds: the smoke set covers it.
 SHARED = ['include/', 'rust/', 'arch/arm64/', 'tools/testing/kunit/', 'scripts/', 'kernel/', 'mm/', 'lib/',
           'init/', 'drivers/base/', 'drivers/of/', '*/Kconfig*', 'Kconfig*', '*/Makefile', 'Makefile']
@@ -280,24 +287,62 @@ def matrix(names, full):
     return {'include': [{'suite': ' '.join(g), 'rust': any(BY_NAME[n][2] for n in g)} for g in groups]}
 
 
+def print_kernel_log(path, head=2000, tail=1000):
+    """kunit.py shows only the results it can parse. Print what the kernel wrote."""
+    if not os.path.exists(path):
+        print(f'{path}: no such file, the kernel was not started')
+        return
+    with open(path, errors='replace') as fh:
+        lines = fh.read().splitlines()
+    if not lines:
+        print(f'{path}: empty, the kernel printed nothing')
+        return
+    print(f'::group::{path}: {len(lines)} lines')
+    cut = len(lines) - head - tail
+    if cut > 0:
+        lines[head:-tail] = [f'[{cut} lines left out]']
+    # The prefix keeps the runner from reading a line as a workflow command.
+    print('\n'.join(f'| {line}' for line in lines))
+    print('::endgroup::', flush=True)
+
+
+def counted_errors(path):
+    """kunit.py exits with 0 if it only counted errors, such as a missing result line. -> what is wrong, or ''."""
+    if not os.path.exists(path):
+        return 'kunit.py exited with 0 but wrote no results'
+    with open(path) as fh:
+        errors = json.load(fh)['misc']['errors']
+    return f'kunit.py exited with 0 but counted errors: {errors}. Look for [ERROR] in its output' if errors else ''
+
+
 def run(names, build_dir, jobs):
     failed, rows = [], []
     for n in names:
         _, kunitconfig, _, _, extra = BY_NAME[n]
         opts = [a for a in extra if a.startswith('--')]
         timeout = [] if any(a.startswith('--timeout') for a in opts) else ['--timeout=900']
+        out = ([build_dir] + [a.partition('=')[2] for a in opts if a.startswith('--build_dir=')])[-1]
+        log, results = f'{out}/test.log', f'{out}/results.json'
         cmd = ['./tools/testing/kunit/kunit.py', 'run', '--arch=arm64', '--make_options', 'LLVM=1',
-               f'--build_dir={build_dir}', f'--kunitconfig={kunitconfig}', f'--jobs={jobs}',
+               f'--build_dir={build_dir}', f'--kunitconfig={kunitconfig}', f'--jobs={jobs}', f'--json={results}',
                # The hardware memset of Ubuntu 24.04's QEMU 8.2.2 can write past its end (QEMU bab209af).
                '--kernel_args=arm64.nomops',
                *timeout, *opts, *[a for a in extra if not a.startswith('--')]]
         print(f'::group::KUnit {n}: {" ".join(cmd)}', flush=True)
+        # Remove the files of the suite before.
+        for path in log, results:
+            if os.path.exists(path):
+                os.remove(path)
+        # UML maps its memory file executable. It would put it in /dev/shm, which is noexec on our runners.
+        env = {**os.environ, 'TMPDIR': '/tmp'} if '--arch=um' in opts else None
         t = time.monotonic()
-        rc = subprocess.run(cmd).returncode
-        rows.append(f'| {n} | {"pass" if rc == 0 else "FAIL"} | {time.monotonic() - t:.0f} s |')
+        rc = subprocess.run(cmd, env=env).returncode
+        why = f'kunit.py exited with {rc}' if rc else counted_errors(results)
+        rows.append(f'| {n} | {"FAIL" if why else "pass"} | {time.monotonic() - t:.0f} s |')
         print('::endgroup::', flush=True)
-        if rc:
-            print(f'::error::KUnit {n} ({kunitconfig}) failed')
+        if why:
+            print(f'::error::KUnit {n} ({kunitconfig}) failed: {why}')
+            print_kernel_log(log)
             failed.append(n)
     summary = '\n'.join(['| suite | result | time |', '| --- | --- | --- |', *rows])
     print(summary)

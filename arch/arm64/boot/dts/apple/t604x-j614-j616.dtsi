@@ -3318,6 +3318,11 @@
 	power-domains = <&ps_apcie_sys_gp>, <&ps_apcie_phy_sw>;
 };
 
+&smc_gpio {
+	/* SMC key gP13 (wifi0 pwren-gpios): output template 0x00800000 | level. */
+	apple,output-templates = <0x13 0x00800000>;
+};
+
 &t6040_sleep {
 	apple,gp-pcie = <&pcie0>;
 	status = "okay";
@@ -3332,6 +3337,11 @@
 	/* WLAN host wake (PCIe WAKE#), active high */
 	wake-gpios = <&pinctrl 39 GPIO_ACTIVE_HIGH>;
 	wakeup-source;
+	/*
+	 * The SMC relays the radio's wake across a firmware sleep on this
+	 * board (wifibt -> SMC.OutboxNotEmpty).
+	 */
+	apple,wowl-deep-hot-resume;
 };
 
 &bluetooth0 {

@@ -16,10 +16,19 @@ Events
 
 + apple_mcc/read_bytes/
 + apple_mcc/write_bytes/
++ apple_mcc/read_bytes_die0/
++ apple_mcc/write_bytes_die0/
++ apple_mcc/read_bytes_die1/
++ apple_mcc/write_bytes_die1/
 
-Both count in bytes. They are system-wide: they cannot be attached to a
-task and they do not support sampling. Opening them needs the same privilege
-as any other system-wide event, that is ``CAP_PERFMON`` or a
+All count in bytes. The per-die ``_die0`` and ``_die1`` events are exposed
+only on two-die machines; single-die machines hide them from sysfs and reject
+their event selectors with ``ENOENT``. Totals and per-die events are sampled
+on separate perf event reads, and after a hardware counter reset on one die
+they can also diverge, so ``read_bytes`` / ``write_bytes`` need not equal the
+exact sum of ``die0`` and ``die1``. They are system-wide: they cannot be
+attached to a task and they do not support sampling. Opening them needs the
+same privilege as any other system-wide event, that is ``CAP_PERFMON`` or a
 ``kernel.perf_event_paranoid`` setting below 1. Unprivileged users must not
 see the counts, because they reveal the memory activity of other processes.
 

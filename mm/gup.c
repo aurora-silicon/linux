@@ -2311,6 +2311,12 @@ static void pofs_unpin_entry(struct pages_or_folios *pofs, long i)
 	unpin_folio(pofs_get_folio(pofs, i));
 }
 
+static void pofs_unpin_and_clear_entry(struct pages_or_folios *pofs, long i)
+{
+	pofs_unpin_entry(pofs, i);
+	pofs_clear_entry(pofs, i);
+}
+
 static struct folio *pofs_next_folio(struct folio *folio,
 		struct pages_or_folios *pofs, long *index_ptr)
 {
@@ -2417,8 +2423,7 @@ migrate_longterm_unpinnable_folios(struct list_head *movable_folio_list,
 			 * reference.
 			 */
 			folio_get(folio);
-			pofs_unpin_entry(pofs, i);
-			pofs_clear_entry(pofs, i);
+			pofs_unpin_and_clear_entry(pofs, i);
 
 			if (migrate_device_coherent_folio(folio)) {
 				ret = -EBUSY;
@@ -2435,8 +2440,7 @@ migrate_longterm_unpinnable_folios(struct list_head *movable_folio_list,
 		 * calling folio_isolate_lru() which takes a reference so the
 		 * folio won't be freed if it's migrating.
 		 */
-		pofs_unpin_entry(pofs, i);
-		pofs_clear_entry(pofs, i);
+		pofs_unpin_and_clear_entry(pofs, i);
 	}
 
 	if (!list_empty(movable_folio_list)) {
