@@ -722,7 +722,7 @@ struct ave_session {
 	bool handed; /* Start sent: the firmware knows the buffers */
 	bool nudged; /* Complete sent because input stopped */
 	unsigned long progress; /* jiffies of the last frame sent or answered */
-	unsigned long last_sent; /* jiffies of the last frame sent */
+	unsigned long answer_time; /* longest wait for an answer so far, in jiffies */
 };
 
 struct ave_ctx {

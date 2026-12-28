@@ -417,6 +417,20 @@ static void ave_recovery_complete_pending_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ave_complete_pending_consume(&cp, 999, 9));
 }
 
+/* However long a stream runs, early Completes leave room to drain it. */
+static void ave_recovery_complete_room_test(struct kunit *test)
+{
+	unsigned int unanswered = 0;
+
+	KUNIT_EXPECT_TRUE(test, ave_complete_early_room(0));
+	for (unsigned int frame = 0; frame < 100; frame++)
+		if (ave_complete_early_room(unanswered))
+			unanswered++;
+	KUNIT_EXPECT_GT(test, unanswered, 0U);
+	KUNIT_EXPECT_LE(test, unanswered + AVE_DRAIN_COMPLETES, (unsigned int)AVE_FW_COMPLETES);
+	KUNIT_EXPECT_FALSE(test, ave_complete_early_room(AVE_FW_COMPLETES));
+}
+
 static struct kunit_case ave_recovery_cases[] = {
 	KUNIT_CASE(ave_recovery_witness_dart_test),
 	KUNIT_CASE(ave_recovery_strict_dart_bank_test),
@@ -424,6 +438,7 @@ static struct kunit_case ave_recovery_cases[] = {
 	KUNIT_CASE(ave_recovery_t6031_translation_test),
 	KUNIT_CASE(ave_recovery_reply_freshness_test),
 	KUNIT_CASE(ave_recovery_complete_pending_test),
+	KUNIT_CASE(ave_recovery_complete_room_test),
 	KUNIT_CASE(ave_recovery_domain_test),
 	KUNIT_CASE(ave_recovery_limit_test),
 	KUNIT_CASE(ave_recovery_reset_test),

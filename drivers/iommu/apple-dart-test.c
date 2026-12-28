@@ -4504,6 +4504,13 @@ static void apple_dart_test_display_scanout(struct kunit *test)
 		{ "/kunit-dart-scanout/disp-iommu", true, true },
 		{ "/kunit-dart-scanout/ext-disp-iommu", true, true },
 		{ "/kunit-dart-scanout/held-disp-iommu", true, false },
+		{ "/kunit-dart-scanout/t6030-iommu", true, true },
+		{ "/kunit-dart-scanout/t6031-iommu", true, true },
+		{ "/kunit-dart-scanout/t6034-iommu", true, false },
+		{ "/kunit-dart-scanout/t8122-iommu", true, true },
+		{ "/kunit-dart-scanout/t8132-iommu", true, true },
+		{ "/kunit-dart-scanout/native-iommu", true, true },
+		{ "/kunit-dart-scanout/legacy-iommu", true, true },
 		{ "/kunit-dart-scanout/fw-iommu", false, false },
 		{ "/kunit-dart-scanout/storage-iommu", false, false },
 	};
@@ -4513,6 +4520,9 @@ static void apple_dart_test_display_scanout(struct kunit *test)
 		struct device_node *np __free(device_node) = of_find_node_by_path(darts[i].path);
 
 		KUNIT_ASSERT_NOT_NULL_MSG(test, np, "%s", darts[i].path);
+		if (darts[i].probe)
+			KUNIT_EXPECT_TRUE_MSG(test, apple_dart_display_only(np),
+					      "%s", darts[i].path);
 		KUNIT_EXPECT_EQ_MSG(test, apple_dart_display_scanout(np, false), darts[i].probe,
 				    "%s", darts[i].path);
 		KUNIT_EXPECT_EQ_MSG(test, apple_dart_display_scanout(np, true),

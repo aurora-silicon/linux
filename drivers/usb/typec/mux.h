@@ -8,8 +8,10 @@
 #include <linux/usb/typec_mux.h>
 
 struct typec_switch_dev {
+	struct module *owner;
 	struct device dev;
 	typec_switch_set_fn_t set;
+	bool removed;
 };
 
 struct typec_mux_dev {

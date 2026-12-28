@@ -2998,10 +2998,23 @@ static int sio_commit_stop(void *data)
 	return ret;
 }
 
-/* T6030's firmware doesn't come back from a runtime suspend. */
+/*
+ * Runtime resume relies on apple_sleep_engine_reset() to reset an idled SIO
+ * engine when a sibling domain keeps the shared SIO power switch on; without
+ * CONFIG_APPLE_SOC_SLEEP that helper is a -EOPNOTSUPP stub and the first
+ * resume times out (-ETIME). T6030/T6031 firmware also does not return from
+ * runtime suspend (commit_no_cpu_down).
+ */
+static bool sio_has_sleep_engine_reset(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_has_sleep_engine_reset);
+	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP);
+}
+
 static bool sio_can_runtime_suspend(const struct sio_data *sio)
 {
-	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
+	return sio_has_sleep_engine_reset() &&
+	       !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
 	       !sio->hw->commit_no_cpu_down;
 }
 
@@ -3380,11 +3393,12 @@ static __maybe_unused int sio_suspend(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!sio_can_runtime_suspend(sio) || sio->asleep || sio->rpm_stopped ||
-	    READ_ONCE(sio->hib_off))
+	if (sio->asleep || sio->rpm_stopped || READ_ONCE(sio->hib_off))
 		return 0;
 	if (READ_ONCE(sio->removing) || !sio->rtk || IS_ERR(sio->rtk))
 		return -EBUSY;
+	if (!sio_can_runtime_suspend(sio))
+		return 0;
 
 	for (i = 0; i < sio->nchannels; i++) {
 		if (sio_chan_busy(&sio->channels[i]))

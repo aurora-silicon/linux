@@ -39,6 +39,7 @@
 #include "dcp_backlight.h"
 #include "dcp-announce.h"
 #include "dcp-color.h"
+#include "dcp-edr.h"
 #include "dcp-display-metadata.h"
 #include "dcp-prc-cal.h"
 #include "dcp-metadata-epoch.h"
@@ -578,8 +579,9 @@ struct apple_dcp_hw_data {
 	/*
 	 * Firmware 27 blends the X byte of an XRGB primary as alpha
 	 * (linux#4453). fw27_xrgb_alpha_only: the primary offers alpha
-	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same. Either
-	 * sends the opaque-X property (iomfb_v27_opaque_x_id()).
+	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same and
+	 * has been verified to accept opaque-X on 27.2. Either sends the
+	 * opaque-X property (iomfb_v27_opaque_x_id()).
 	 */
 	bool fw27_xrgb_alpha_only;
 	bool fw27_xrgb_x_alpha;
@@ -1096,8 +1098,9 @@ struct apple_dcp {
 	bool xrgb_alpha_only;
 	/*
 	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
-	 * alpha-only primaries above, and the T6050 panel on firmware 27
-	 * (linux#4453). Where the opaque-X property is sent on firmware 27.
+	 * alpha-only primaries above, and panels verified to accept opaque-X
+	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914). Where
+	 * the opaque-X property is sent on firmware 27.
 	 */
 	bool xrgb_x_alpha;
 	bool external;
@@ -1592,6 +1595,10 @@ struct apple_dcp {
 	struct dcp_rect v27_idle_src_rect;
 	struct dcp_rect v27_idle_dst_rect;
 	bool v27_idle_template_valid;
+	struct dcp_surface v27_idle_reg_surf;
+	struct dcp_rect v27_idle_reg_src;
+	struct dcp_rect v27_idle_reg_dst;
+	bool v27_idle_reg_valid;
 	bool v27_idle_closed;
 	unsigned long v27_idle_deadline;
 	u64 v27_idle_gen;
@@ -1950,6 +1957,13 @@ struct apple_dcp {
 	bool fixed_phy_managed_by_typec;
 	bool typec_cable_connected;
 	/*
+	 * A direct DP-alt display that waits for the DRM device to register takes
+	 * this pipeline once it has (dcp_typec_note_awaited()): until then the
+	 * pipeline is nobody's peer (dcp_peer_reject_26_6()).  Written under the
+	 * Type-C fabric lock, read without it.
+	 */
+	bool typec_awaited;
+	/*
 	 * hpd_mutex for writes: the firmware refused the release of a display
 	 * unplugged; see dcp_fabric_unplug_pending().
 	 */
@@ -2176,8 +2190,11 @@ struct apple_dcp {
 		 */
 		struct iomfb_atomic_input flush_input;
 	} iomfb;
-	/* Hardirq, resume and expiry share one generation under this lock. */
-	spinlock_t hdmi_presence_lock;
+	/*
+	 * Hardirq, resume and expiry share one generation under this lock.
+	 * Raw: the primary handler of an IRQF_ONESHOT interrupt takes it.
+	 */
+	raw_spinlock_t hdmi_presence_lock;
 	struct dcp_fabric_presence hdmi_presence;
 	/* The state before the current series of HPD edges began. */
 	enum dcp_fabric_presence_state hdmi_presence_prev;
@@ -2205,6 +2222,7 @@ struct apple_dcp {
 	bool hdmi_edge_seen;
 	struct delayed_work hdmi_settle_wq;
 	struct delayed_work hdmi_recheck_wq;
+	struct work_struct hdmi_reclaim_wq;
 	/* The DP-to-HDMI converter is powered down while no display is attached. */
 	struct mutex hdmi_converter_lock;
 	struct delayed_work hdmi_converter_off_wq;
@@ -2524,6 +2542,9 @@ void dcp_work_register_backlight(struct work_struct *work);
 void dcp_comp_unbind(struct device *dev, struct device *main, void *data);
 void dcp_platform_shutdown(struct platform_device *pdev);
 void dcp_swap_watchdog(struct work_struct *work);
+#if IS_ENABLED(CONFIG_KUNIT)
+int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp);
+#endif
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
@@ -2699,6 +2720,12 @@ static inline u32 dcp_v27_prc_property(const struct apple_dcp *dcp)
 	    !dcp->v27_methods[dcpep_pipe_set_352].tag[0])
 		return 0;
 	return iomfb_v27_prc_property(dcp->v27_methods);
+}
+
+static inline bool dcp_v27_idle_edr_active(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->output_edr) ||
+	       READ_ONCE(dcp->edr_hm) > DCP_EDR_UNITY;
 }
 
 static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)

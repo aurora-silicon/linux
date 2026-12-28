@@ -858,7 +858,7 @@ pub(crate) fn memcg_active() -> *mut c_void {
 // UAT contiguous-PTE / huge-shmem module parameters, stats, and huge tmpfs mount
 // ---------------------------------------------------------------------------
 
-static UAT_CONT_PTE: AtomicU32 = AtomicU32::new(0);
+static UAT_CONT_PTE: AtomicU32 = AtomicU32::new(1);
 static UAT_HUGE_SHMEM: AtomicU32 = AtomicU32::new(0);
 static UAT_STATS: [AtomicI64; 6] = [
     AtomicI64::new(0),
@@ -1047,7 +1047,7 @@ aurora_uint_param!(
     "drm_aurora.uat_cont_pte",
     UAT_CONT_PTE,
     0o644,
-    "Enable 2 MiB ARM64 contiguous L3 PTE (PTE_CONT) user UAT mappings (0=off, 1=on)"
+    "Enable 2 MiB ARM64 contiguous L3 PTE (PTE_CONT) user UAT mappings (0=off, 1=on, default=1)"
 );
 aurora_uint_param!(
     __PARAM_UAT_HUGE_SHMEM,
@@ -1057,7 +1057,7 @@ aurora_uint_param!(
     "drm_aurora.uat_huge_shmem",
     UAT_HUGE_SHMEM,
     0o444,
-    "Enable huge=within_size shmem tmpfs mount for GEM BOs at probe (0=off, 1=on; also enabled when uat_cont_pte=1 at probe)"
+    "Enable huge=within_size shmem tmpfs mount for GEM BOs at probe (0=off, 1=on, default=0)"
 );
 
 aurora_uat_stat_param!(
@@ -1130,13 +1130,10 @@ pub(crate) fn uat_stat_get(id: u32) -> i64 {
 }
 
 /// Must be called single-threaded during device probe before `drm_dev_register()`.
-/// Creates a `huge=within_size` shmem tmpfs mount only when opted in via either
-/// `uat_huge_shmem=1` or `uat_cont_pte=1` at probe time.
+/// Creates a `huge=within_size` shmem tmpfs mount at probe only when explicitly
+/// opted in via `uat_huge_shmem=1`.
 pub(crate) fn huge_mnt_create(ddev: *mut bindings::drm_device) {
-    if ddev.is_null()
-        || (UAT_HUGE_SHMEM.load(Ordering::Relaxed) == 0
-            && UAT_CONT_PTE.load(Ordering::Relaxed) == 0)
-    {
+    if ddev.is_null() || UAT_HUGE_SHMEM.load(Ordering::Relaxed) == 0 {
         return;
     }
 

@@ -529,6 +529,7 @@ ASAHI_TESTS = {
     'iomfb-startup-tests.py': [([], PASS)],
     'atc-dp-drive-tests.py': [([], PASS)] + mutations(
         '--mutation', ['eopnotsupp', 'accept-with-rate', 'refuse-drive'], []),
+    'j504-dptx-tests.py': [([], PASS)],
     'dcp-v27-dptx-layout-tests.py': [([], PASS)] + mutations(
         '--mutation', ['ignore-advertisement', 'ignore-pinned', 'ignore-dcpext',
                        'ignore-typec-routes', 'ignore-fixed-phy'], []),
@@ -555,6 +556,7 @@ ASAHI_TESTS = {
             'skip-hold-raise-ps',
             'lower-domain-on-s2idle-while-held',
         ), out()),
+    't8122-dram-tests.py': [([], PASS)],
     't8122-apcie-wake-tests.py': [([], PASS)],
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
@@ -943,7 +945,8 @@ ASAHI_TESTS = {
                                    'store-keeps-active-ref', 'disapprove-trylock',
                                    'no-domain-ref', 'no-registered-check',
                                    'lock-ret-overwrites-einval', 'put-after-unbreak',
-                                   'orderly-no-settle', 'remove-no-settle'), out()),
+                                   'orderly-no-settle', 'orderly-trylock-no-settle',
+                                   'remove-no-settle'), out()),
     # 7f674cf7's NHI registers its s2idle plan notifier under acio->lock and takes acio->lock
     # in it: an ABBA against the PM chain's rwsem (linux#5332).
     'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
@@ -1736,8 +1739,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
-                                   'abbey-limit', 'sera-limit', 'set-no-round', 'set-negative',
-                                   'init-sentinel', 'init-wall-sentinel',
+                                   'abbey-limit', 'sera-limit', 'stowe-limit', 'set-no-round',
+                                   'set-negative', 'init-sentinel', 'init-wall-sentinel',
                                    'due-without-smc'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],
@@ -1829,13 +1832,15 @@ ASAHI_TESTS = {
     't8132-sleep-refuse-tests.py': [([], PASS)],
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
-                                   'fallback-any-error', 'drop-precheck-priority'), []),
+                                   'fallback-any-error', 'drop-precheck-priority',
+                                   'dark-end-after-thaw', 'dark-end-every-pass'), []),
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
                                    'panel-ignored',
-                                   'cold-restore-keeps-enclave', 'pmp-error-ignored',
+                                   'cold-restore-keeps-enclave', 'enclave-silent-ignored',
+                                   'pmp-error-ignored',
                                    'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]

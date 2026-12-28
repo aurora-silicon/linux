@@ -21,6 +21,7 @@ PRELUDE = r'''
 #define AVD_FRAME_FREE 0
 #define AVD_FRAME_SUBMITTED 2
 #define AVD_FRAME_DONE 3
+#define AVD_FRAME_PREPARING 4
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
@@ -54,6 +55,7 @@ struct queue {
 };
 struct avd_dev {
  void *dev,*domain,*empty_domain,*rstc,*compat_active;
+ bool compat_pp_kicked; struct avd_ctx *compat_ctx;
  const struct avd_backend_ops *backend;
  const struct avd_variant *variant;
  struct {
