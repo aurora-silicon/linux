@@ -2545,6 +2545,12 @@ mod suite {
             v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, false),
             !v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, true)
         );
+        /* The parameter buffer is rebuilt for another VM, and for the same one under a new ASID. */
+        checks!(
+            !v27_2_rt::tier3_render_binding_changed((7, 3), (7, 3)),
+            v27_2_rt::tier3_render_binding_changed((7, 3), (8, 3)),
+            v27_2_rt::tier3_render_binding_changed((7, 3), (7, 4))
+        );
         /* ASID teardown drain stays busy for the last VM until retired_cursor == head. */
         checks!(
             v27_2_rt::tier3_vm_busy(true, 9, 7, true),

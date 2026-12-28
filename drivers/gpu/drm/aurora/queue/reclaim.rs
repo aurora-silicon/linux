@@ -1091,6 +1091,13 @@ pub(super) unsafe extern "C" fn sksm_tvb_idle_work_cb(ctx: *mut core::ffi::c_voi
 }
 
 impl Queue {
+    /// Whether this queue's VM may lend its ASID. Until a partial KICK is resumed, it may not: with
+    /// no ASID left to go on with, the rest of that KICK would be lost.
+    pub(crate) fn idle_for_lending(&self) -> bool {
+        self.pending_kick.try_lock().is_some_and(|kick| kick.pending.is_none())
+            && self.idle_for_reclaim()
+    }
+
     /// Called only with the VM closed to new submissions. A signalled fence
     /// alone cannot distinguish a successful drain from a reset.
     pub(crate) fn idle_for_reclaim(&self) -> bool {

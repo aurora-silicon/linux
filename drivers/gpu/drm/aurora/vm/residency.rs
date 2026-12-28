@@ -5,7 +5,8 @@
 use super::*;
 
 /// Submitters take a counted lease before examining a queue. The high bit
-/// closes entry until the VM lock holder has restored every displaced alias.
+/// closes entry until the VM lock holder has restored every displaced alias
+/// and the VM has an ASID.
 /// One atomic modification order covers entry, idle selection and reopening.
 pub(crate) struct Residency(pub(super) AtomicU32);
 
@@ -54,10 +55,19 @@ impl Residency {
 impl Vm {
     /// The steady state needs no VM or device lock. If repopulation fails
     /// (e.g. memory pressure), a retry starts at the first unfinished mapping.
-    pub(crate) fn enter_gpu(&self, dev: &Device<Bound>) -> Result<Option<GpuLease<'_>>> {
+    /// A VM without an ASID takes one from `asids`, or fails with `ENOLINK` if there are none.
+    pub(crate) fn enter_gpu(
+        &self, dev: &Device<Bound>, asids: Option<&dyn AsidSource>,
+    ) -> Result<Option<GpuLease<'_>>> {
         if self.ledger.capacity == 0 { return Ok(None); }
         let lease = self.residency.enter(|| {
             let mut inner = self.inner.lock();
+            if self.residency.closed() && inner.binding.asid() == 0 {
+                drop(inner);
+                self.wait_asid(asids.ok_or(ENOLINK)?)?;
+                /* The lease held here keeps the VM from lending it (`Residency::close_idle`). */
+                inner = self.inner.lock();
+            }
             if !self.residency.closed() { return Ok(()); }
             let VmInner { pt, mappings, binding, .. } = &mut *inner;
             let asid = binding.asid();
@@ -102,6 +112,123 @@ impl Vm {
         })?;
         self.last_submit.store(shim::timer_counter(), Ordering::Relaxed);
         Ok(Some(lease))
+    }
+
+    /// Binds this VM to a free ASID, or to that of an idle VM. While no VM can lend one, waits as
+    /// long as `asids` allows, then fails with `ENOSPC`.
+    #[inline(never)]
+    fn wait_asid(&self, asids: &dyn AsidSource) -> Result {
+        let process = asids.process();
+        let wait_ns = u64::from(asids.wait_ms()) * 1_000_000;
+        let deadline = crate::fence::now_ns().saturating_add(wait_ns);
+        /* The claim of an ASID that another VM of the process gave back for this one. */
+        let mut claim = None;
+        let mut waiter = None;
+        loop {
+            let own_only = match self.bind_asid(&process, &mut claim, asids.pick_state()) {
+                Err(e) if e == ENOSPC => false,
+                Err(e) if e == EDQUOT => true,
+                bound => return bound,
+            };
+            /* VMs of other processes cannot help one that is at its share. */
+            if own_only {
+                waiter = None;
+            } else if waiter.is_none() {
+                waiter = Some(AsidWaiter::new(&self.uat.asid_waiters));
+            }
+            let high = self.high_queues.load(Ordering::Acquire) != 0;
+            if let Some(lent) = asids.lend(&AsidAsk { process: &process, high, own_only }) {
+                if lent.is_of(&process) { claim = Some(lent); }
+                continue;
+            }
+            asids.check()?;
+            if self.is_faulted() { return Err(EIO); }
+            if crate::fence::now_ns() >= deadline { return Err(ENOSPC); }
+            if kernel::current!().signal_pending() { return Err(ERESTARTSYS); }
+            fsleep(Delta::from_micros(500));
+        }
+    }
+
+    /// Whether the next submit should let this VM drain first (`yield_asid`).
+    #[inline]
+    pub(crate) fn asid_turn_over(&self) -> bool {
+        self.uat.asid_waiters.load(Ordering::Relaxed) != 0
+            && self.asid() != 0
+            && self.high_queues.load(Ordering::Acquire) == 0
+            && crate::fence::now_ns().saturating_sub(self.asid_since.load(Ordering::Relaxed))
+                >= ASID_TURN_NS
+    }
+
+    /// Holds a submit back while others wait for an ASID. A VM that keeps work queued is never
+    /// idle, so it could not lend its own. Ends once it has, or nobody waits. The caller holds no
+    /// lock or lease that would keep the VM from lending.
+    #[inline(never)]
+    pub(crate) fn yield_asid(&self, asids: &dyn AsidSource) -> Result {
+        let wait_ns = u64::from(asids.wait_ms()) * 1_000_000;
+        let deadline = crate::fence::now_ns().saturating_add(wait_ns);
+        while self.uat.asid_waiters.load(Ordering::Relaxed) != 0
+            && self.asid() != 0
+            && !self.is_faulted()
+            && crate::fence::now_ns() < deadline
+            /* Let KICK attach failed fences to out_syncs if the GPU stopped. */
+            && asids.check().is_ok()
+        {
+            if kernel::current!().signal_pending() { return Err(ERESTARTSYS); }
+            fsleep(Delta::from_micros(500));
+        }
+        self.asid_since.store(crate::fence::now_ns(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn bind_asid(
+        &self, process: &Process, claim: &mut Option<QuotaClaim>, pick: (u64, u64),
+    ) -> Result {
+        let mut inner = self.inner.lock();
+        let VmInner { pt, binding, binding_claim, .. } = &mut *inner;
+        binding.bind(|| self.take_asid(pt, binding_claim, process, claim, pick))?;
+        Ok(())
+    }
+
+    /// The order in which idle VMs lend their ASID: those without a HIGH queue first, then the one
+    /// that submitted longest ago. `None` if this VM has none. No two VMs have the same `uid`.
+    pub(crate) fn lend_order(&self) -> Option<(bool, u64, u64)> {
+        let high = self.high_queues.load(Ordering::Acquire) != 0;
+        (self.asid() != 0).then(|| (high, self.last_submit.load(Ordering::Relaxed), self.uid))
+    }
+
+    /// Gives this VM's ASID back for `ask`, if it may take it and the VM is idle, and returns the
+    /// claim on it. `drained` tells whether the given number of queues is attached and none has
+    /// work, `pick` is `Firmware::asid_pick_state`. The VM is left closed, so that its next submit
+    /// takes an ASID again (`enter_gpu`).
+    pub(crate) fn lend_asid(
+        &self, ask: &AsidAsk<'_>, pick: impl FnOnce() -> (u64, u64),
+        drained: impl FnOnce(u32) -> bool,
+    ) -> Option<QuotaClaim> {
+        let mut inner = self.inner.try_lock()?;
+        let own = inner.binding_claim.as_ref().is_some_and(|claim| claim.is_of(ask.process));
+        let high = self.high_queues.load(Ordering::Acquire) != 0;
+        if inner.binding.asid() == 0 || !ask.may_take(own, high) { return None; }
+        let newly_closed = self.residency.close_idle()?;
+        /* A queue that goes notes the fence, then a quarantine, and leaves the count last
+         * (`Queue::drop`). In the opposite order, what this reads is never older than the count,
+         * and a queue still in the count has to be in `drained`'s list too. */
+        let attached = self.active_queues.load(Ordering::Acquire);
+        let idle = drained(attached)
+            && !self.is_faulted()
+            && !self.user_released.load(Ordering::Acquire)
+            && !self.quarantined.load(Ordering::Acquire);
+        let fence = self.asid_fence.load(Ordering::Acquire);
+        let (witnessed, names) = pick();
+        let lent = idle && inner.binding.unbind(|asid| {
+            fence <= witnessed && names & (1u64 << asid) == 0 && self.uat.free_asid(asid, fence)
+        }).is_some();
+        if !lent {
+            if newly_closed { self.residency.reopen(); }
+            return None;
+        }
+        inner.pt.live_asid = 0;
+        self.asid.store(0, Ordering::Release);
+        inner.binding_claim.take()
     }
 
     /// Discard the backing of private BOs userspace advised DONTNEED in this VM,

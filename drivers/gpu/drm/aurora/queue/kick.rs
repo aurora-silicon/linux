@@ -247,6 +247,50 @@ pub(super) struct KickState {
 
 pub(super) fn retry_kick(e: Error) -> bool { matches!(e, EAGAIN | EINTR | ERESTARTSYS) }
 
+/// Errors that refuse a KICK as a whole, so that no out_sync changes.
+fn refuse_kick(e: Error) -> bool { matches!(e, ENOMEM | ENOSPC) }
+
+/// Ends a KICK that failed with `e`, after some of it was committed if `published`: its out_syncs
+/// get the fence `failed`, unless userspace is to call again or the KICK is refused as a whole.
+/// Returns the error for userspace.
+pub(super) fn fail_kick(
+    e: Error, published: bool, outputs: &mut KickOutputs, timeline: Option<&shim::ProgressTimeline>,
+    failed: impl FnOnce() -> Fence,
+) -> Result {
+    outputs.published = published && retry_kick(e);
+    if retry_kick(e) || (refuse_kick(e) && !published) { return Err(e); }
+    outputs.attach(failed(), timeline, false, false, None)?;
+    Err(if refuse_kick(e) { EIO } else { e })
+}
+
+/// Enters the GPU for the KICK `args`. An error that ends the KICK also reaches its out_syncs, as
+/// it does later on: `fail` (`Queue::kick_failed`) gets those of the partial KICK in `pending` that
+/// this one resumes, or else the ones that `prepare` looks up.
+#[inline(never)]
+pub(super) fn enter_kick<'a>(
+    vm: &'a Vm, dev: &Device<Bound>, asids: &dyn AsidSource, args: &uapi::drm_aurora_kick,
+    pending: &mut Option<PendingKick>, prepare: impl FnOnce() -> Result<KickOutputs>,
+    fail: impl Fn(Error, bool, &mut KickOutputs, Option<shim::OutFence>) -> Result,
+) -> Result<Option<GpuLease<'a>>> {
+    let e = match vm.enter_gpu(dev, Some(asids)) {
+        Err(e) => e,
+        entered => return entered,
+    };
+    let resumed = pending.as_ref().is_some_and(|saved| saved.matches(args));
+    if retry_kick(e) || (refuse_kick(e) && !resumed) { return Err(e); }
+    let (mut outputs, fence) = match pending.take() {
+        Some(saved) if resumed => (saved.outputs, saved.fence),
+        old => {
+            if let Some(mut old) = old {
+                let _ = fail(ECANCELED, true, &mut old.outputs, old.fence);
+            }
+            (prepare()?, None)
+        }
+    };
+    fail(e, resumed, &mut outputs, fence)?;
+    Err(e)
+}
+
 /// The fence a KICK in-sync waits for, or `None` if its timeline point has been reached. A syncobj
 /// that has no fence yet is refused, as by `drm_syncobj_find_fence()` and drm/asahi: running the
 /// packets without the wait would silently drop the dependency. Timelines start at point 0, so
@@ -448,9 +492,31 @@ impl Queue {
                     .wait_for_room_while(|| self.fw.is_healthy() && !self.vm.is_faulted())?;
                 continue;
             }
+            /* A partial KICK keeps the ASID it began with (`idle_for_lending`). */
+            if kick_state.pending.is_none() && self.vm.asid_turn_over() {
+                drop(kick_state);
+                self.vm.yield_asid(&KickAsids(self, ddev))?;
+                continue;
+            }
             break kick_state;
         };
-        let _resident = self.vm.enter_gpu(ddev.as_ref().as_ref())?;
+        let _resident = enter_kick(
+            &self.vm, ddev.as_ref().as_ref(), &KickAsids(self, ddev), args,
+            &mut kick_state.pending,
+            || {
+                let mut outputs = KickOutputs::default();
+                AuroraFile::with_kick_syncs(args, |_, signals| {
+                    outputs = Self::prepare_outputs(
+                        file, signals, self.spec.is_m5_family(), &self.progress_timeline,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(outputs)
+            },
+            |e, published, outputs, fence| {
+                self.kick_failed(e, published, outputs, &mut OutFenceLease { queue: self, fence })
+            },
+        )?;
         let (mut outputs, mut out) = match kick_state.pending.take() {
             Some(saved) if saved.matches(args) => (
                 saved.outputs, OutFenceLease { queue: self, fence: saved.fence },
@@ -519,7 +585,7 @@ impl Queue {
         pkt_buf: &mut [u8], scratch: &mut KickScratch, outputs: &mut KickOutputs,
         out: &mut OutFenceLease<'a>,
     ) -> Result {
-        if in_syncs.len() > MAX_IN_SYNCS || out_syncs.len() > MAX_OUT_SYNCS { return Err(EINVAL); }
+        if in_syncs.len() > MAX_IN_SYNCS { return Err(EINVAL); }
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         if self.spec.is_classic() { self.vm.drain_classic_render_timestamps(); }
@@ -626,6 +692,7 @@ impl Queue {
         file: &kernel::drm::File<AuroraFile>, out_syncs: &[uapi::drm_aurora_sync],
         track_waiters: bool, timeline: &shim::ProgressTimeline,
     ) -> Result<KickOutputs> {
+        if out_syncs.len() > MAX_OUT_SYNCS { return Err(EINVAL); }
         let mut stack_out: [Option<OutSync>; 4] = [const { None }; 4];
         let mut stack_out_len = 0usize;
         let mut heap_out: KVec<OutSync> = KVec::new();
@@ -1927,13 +1994,9 @@ impl Queue {
         &self, e: Error, published: bool, outputs: &mut KickOutputs, out: &mut OutFenceLease<'_>,
     ) -> Result {
         if published { self.fw.arm_progress_watchdog(); }
-        if retry_kick(e) { outputs.published = published; return Err(e); }
-        outputs.published = false;
-        let refusal = e == ENOMEM || e == ENOSPC;
-        if refusal && !published { return Err(e); }
-        let failed = self.failed_fence(published, out);
-        outputs.attach(failed, Some(&self.progress_timeline), false, false, None)?;
-        Err(if refusal { EIO } else { e })
+        fail_kick(e, published, outputs, Some(&self.progress_timeline), || {
+            self.failed_fence(published, out)
+        })
     }
     pub(super) fn failed_fence(&self, published: bool, out: &mut OutFenceLease<'_>) -> Fence {
         if !published { return self.failed.clone(); }

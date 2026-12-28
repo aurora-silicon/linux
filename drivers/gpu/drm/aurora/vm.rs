@@ -15,14 +15,14 @@ use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNodeReservation};
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, new_spinlock, Arc, Mutex, MutexGuard, SpinLock};
-use kernel::time::{Delta, Instant, Monotonic};
+use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::uapi;
 
 use crate::abi::{put_u32, put_u64};
 use crate::chip::{ChipSpec, PAGE_SIZE};
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{EngineTime, FwTimes, StampSlot, TsReaper, TsVmap};
-use crate::file::{FileQuota, QuotaClaim, QuotaKind};
+use crate::file::{FileQuota, Process, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicCompPipe, ClassicRenderPipe, Firmware, FwObj, ProgressWatch,
     CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
@@ -47,7 +47,10 @@ mod tier3;
 mod wn;
 #[cfg(CONFIG_KUNIT = "y")]
 mod kunit;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) use self::kunit::asid_tests;
 
+pub(crate) use self::residency::GpuLease;
 pub(crate) use self::classic_compute::{
     COMPUTE_LIST_BYTES, CLASSIC_SCS_UNITS, ClassicScsFw, ClassicScsRender, ClassicComputeLease,
     ComputeShare,
@@ -138,6 +141,10 @@ struct VmInner {
     binding_claim: Option<QuotaClaim>,
 }
 
+/// The ASID a VM is bound to (0: none), and the queues attached to it. A VM takes an ASID with its
+/// first queue and keeps it until its last one detaches. On Tier 3, more VMs can have a queue open
+/// than there are ASIDs: one that got none takes it with its next submit (`Vm::enter_gpu`), and
+/// loses it again when another VM needs one while this one is idle (`Vm::lend_asid`).
 #[derive(Debug)]
 pub(crate) struct AsidBinding {
     asid: u32,
@@ -155,10 +162,20 @@ impl AsidBinding {
     }
 
     pub(crate) fn attach(&mut self, bind: impl FnOnce() -> Result<u32>) -> Result<u32> {
+        let asid = self.bind(bind)?;
+        self.queues += 1;
+        Ok(asid)
+    }
+
+    /// Attach a queue to a VM that stays without an ASID for now.
+    fn attach_unbound(&mut self) {
+        self.queues += 1;
+    }
+
+    fn bind(&mut self, bind: impl FnOnce() -> Result<u32>) -> Result<u32> {
         if self.asid == 0 {
             self.asid = bind()?;
         }
-        self.queues += 1;
         Ok(self.asid)
     }
 
@@ -171,10 +188,85 @@ impl AsidBinding {
     pub(crate) fn release(
         &mut self, pinned: bool, unbind: impl FnOnce(u32) -> bool,
     ) -> Option<u32> {
-        if self.queues != 0 || pinned || self.asid == 0 || !unbind(self.asid) {
+        if self.queues != 0 || pinned {
+            return None;
+        }
+        self.unbind(unbind)
+    }
+
+    /// Give the ASID back, with the queues still attached.
+    fn unbind(&mut self, unbind: impl FnOnce(u32) -> bool) -> Option<u32> {
+        if self.asid == 0 || !unbind(self.asid) {
             return None;
         }
         Some(core::mem::replace(&mut self.asid, 0))
+    }
+}
+
+/// How a submit gets an ASID for a VM that has none (`Vm::enter_gpu`).
+pub(crate) trait AsidSource {
+    /// The process it counts against.
+    fn process(&self) -> Process;
+    /// `Firmware::asid_pick_state`.
+    fn pick_state(&self) -> (u64, u64);
+    /// Takes the ASID of an idle VM (`IdleVms::lend_asid`), and returns its claim.
+    fn lend(&self, ask: &AsidAsk<'_>) -> Option<QuotaClaim>;
+    /// Fails once there is no point in waiting for one.
+    fn check(&self) -> Result;
+    /// How long to wait while no VM can lend its ASID.
+    fn wait_ms(&self) -> u32;
+}
+
+/// A submit that needs the ASID of an idle VM.
+pub(crate) struct AsidAsk<'a> {
+    process: &'a Process,
+    /// Its own VM has a HIGH queue.
+    high: bool,
+    /// Its process is at its share of the ASIDs, so that only one of its own helps.
+    own_only: bool,
+}
+
+impl AsidAsk<'_> {
+    /// Whether it may take the ASID of a VM that the same process bound (`own`), or that has a
+    /// HIGH queue (`high`). A process needs a privilege to open one (`queue_create`): others must
+    /// not make a compositor wait for an ASID.
+    const fn may_take(&self, own: bool, high: bool) -> bool {
+        own || (!self.own_only && (self.high || !high))
+    }
+}
+
+/// How long a VM keeps its ASID while submits of others wait for one.
+const ASID_TURN_NS: u64 = 20_000_000;
+
+/// Counts a submit in `Uat::asid_waiters`.
+struct AsidWaiter<'a>(&'a AtomicU32);
+
+impl<'a> AsidWaiter<'a> {
+    fn new(waiters: &'a AtomicU32) -> Self {
+        waiters.fetch_add(1, Ordering::Relaxed);
+        Self(waiters)
+    }
+}
+
+impl Drop for AsidWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A HIGH queue of a VM (`AsidAsk::may_take`).
+pub(crate) struct HighQueue(Arc<Vm>);
+
+impl HighQueue {
+    pub(crate) fn new(vm: Arc<Vm>) -> Self {
+        vm.high_queues.fetch_add(1, Ordering::AcqRel);
+        Self(vm)
+    }
+}
+
+impl Drop for HighQueue {
+    fn drop(&mut self) {
+        self.0.high_queues.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -325,7 +417,7 @@ impl QueueAttach {
         witnessed: u64,
         names: u64,
     ) -> Result<Self> {
-        vm.attach_queue(witnessed, names)?;
+        vm.attach_queue(&Process::current(), witnessed, names)?;
         Ok(Self(Some((vm, fw))))
     }
 
@@ -377,8 +469,11 @@ pub(crate) struct Vm {
     _vm_claim: QuotaClaim,
     owner_file: *mut bindings::drm_file,
     active_queues: AtomicU32,
+    high_queues: AtomicU32,
     residency: Residency,
     last_submit: AtomicU64,
+    /// When this VM's turn with its ASID began, by `fence::now_ns`.
+    asid_since: AtomicU64,
     ledger: Arc<gem::Ledger>,
     file_mem: Arc<gem::FileMem>,
     quarantined: AtomicBool,
@@ -528,8 +623,10 @@ impl Vm {
                 _vm_claim: vm_claim,
                 owner_file,
                 active_queues: AtomicU32::new(0),
+                high_queues: AtomicU32::new(0),
                 residency: Residency::new(),
                 last_submit: AtomicU64::new(0),
+                asid_since: AtomicU64::new(0),
                 ledger: ledger.clone(),
                 file_mem: file_mem.clone(),
                 quarantined: AtomicBool::new(false),
@@ -606,7 +703,8 @@ impl Vm {
         self.uid
     }
 
-    /// The ASID this VM's work runs under: stable while a queue is attached (`attach_queue`).
+    /// The ASID this VM's work runs under: stable under a lease (`enter_gpu`), and until the work
+    /// submitted under it is done (`lend_asid`).
     #[inline]
     pub(crate) fn asid(&self) -> u32 {
         self.asid.load(Ordering::Acquire)
@@ -643,29 +741,44 @@ impl Vm {
         }
     }
 
-    pub(crate) fn attach_queue(&self, witnessed: u64, names: u64) -> Result {
-        let mut g = self.inner.lock();
-        let VmInner {
-            pt,
-            binding,
-            binding_claim,
-            ..
-        } = &mut *g;
-        let mut generation = None;
-        let asid = binding.attach(|| {
-            let claim = self.quota.claim(QuotaKind::Vm)?;
-            let (asid, asid_generation, binding_generation) =
-                self.uat.alloc_asid(pt.l1_dma, witnessed, names, self.uid)?;
-            *binding_claim = Some(claim);
-            generation = Some((asid_generation, binding_generation));
-            Ok(asid)
-        })?;
-        if let Some((asid_generation, binding_generation)) = generation {
-            self.asid_generation.store(asid_generation, Ordering::Release);
-            self.binding_generation.store(binding_generation, Ordering::Release);
-        }
+    /// An ASID for this VM, whose page tables are in `pt`, on `lent` or else on a new claim of
+    /// `process`. Fails with `EDQUOT` if the process is at its share, and with `ENOSPC` if no
+    /// ASID is free.
+    fn take_asid(
+        &self, pt: &mut PgTable, binding_claim: &mut Option<QuotaClaim>, process: &Process,
+        lent: &mut Option<QuotaClaim>, (witnessed, names): (u64, u64),
+    ) -> Result<u32> {
+        let new = match lent {
+            Some(_) => None,
+            None => Some(self.quota.claim_for(process, QuotaKind::Vm)
+                .map_err(|e| if e == ENOSPC { EDQUOT } else { e })?),
+        };
+        let (asid, asid_generation, binding_generation) =
+            self.uat.alloc_asid(pt.l1_dma, witnessed, names, self.uid)?;
+        *binding_claim = new.or_else(|| lent.take());
+        self.asid_generation.store(asid_generation, Ordering::Release);
+        self.binding_generation.store(binding_generation, Ordering::Release);
         pt.live_asid = asid as u8;
+        self.asid_since.store(crate::fence::now_ns(), Ordering::Relaxed);
         self.asid.store(asid, Ordering::Release);
+        Ok(asid)
+    }
+
+    fn attach_queue(&self, process: &Process, witnessed: u64, names: u64) -> Result {
+        let mut g = self.inner.lock();
+        let VmInner { pt, binding, binding_claim, .. } = &mut *g;
+        let pick = (witnessed, names);
+        match binding.attach(|| self.take_asid(pt, binding_claim, process, &mut None, pick)) {
+            Err(e) if e == ENOSPC || e == EDQUOT => {
+                /* The first submit takes one (`enter_gpu`). Only Tier 3 firmware allows that: it
+                 * knows an ASID from the commands alone, while a Classic pipe and an SKSM context
+                 * are registered under theirs. */
+                if !self.spec.is_tier3() || self.ledger.capacity == 0 { return Err(ENOSPC); }
+                binding.attach_unbound();
+                self.residency.note_evicted();
+            }
+            attached => { attached?; }
+        }
         self.active_queues.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
