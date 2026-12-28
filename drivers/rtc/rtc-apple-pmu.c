@@ -112,7 +112,7 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_sera = {
 
 /*
  * M2 (t8112, Stowe at 0xf800) and M3 (t8122): Baku's layout with the offset
- * in 1/32768 s.
+ * in 1/32768 s and firmware-driven deep sleep wakes via the PMU RTC.
  */
 static const struct apple_pmu_rtc_hw apple_pmu_rtc_stowe = {
 	.base = 0xf800,
@@ -123,7 +123,8 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_stowe = {
 	.event = 0x0c,
 	.event_bit = BIT(0),
 	.monitor_bit = BIT(0),
-	.max_delay = APPLE_PMU_RTC_MAX_DELAY,
+	/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */
+	.max_delay = U32_MAX,
 };
 
 /* M1 Pro, Max and Ultra (t600x), offset in 1/32768 s */

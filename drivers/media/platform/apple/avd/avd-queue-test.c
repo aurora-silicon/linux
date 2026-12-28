@@ -1040,6 +1040,105 @@ static void avd_qfw_vp_done_flag_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
 }
 
+static void avd_mixed_vp_count(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst)
+{
+	unsigned int *calls = ctx->priv;
+
+	(*calls)++;
+}
+
+/* Only the callback is replaced. The format and backend choices are real. */
+static void avd_mixed_vp_check(struct kunit *test, u32 fourcc)
+{
+	const struct avd_coded_fmt_desc *fmt;
+	struct avd_coded_fmt_desc desc;
+	struct avd_coded_fmt_ops ops;
+	struct avd_frame *f;
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	unsigned int calls = 0;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	spin_lock_init(&avd->queue_lock);
+	avd->backend = &avd_qfw_backend;
+	avd->capabilities = AVD_CAPABILITY_AV1 | AVD_CAPABILITY_VP9;
+	ctx->dev = avd;
+	ctx->priv = &calls;
+	fmt = avd_find_coded_fmt_desc(ctx, fourcc);
+	KUNIT_ASSERT_NOT_NULL(test, fmt);
+	KUNIT_ASSERT_NOT_NULL(test, fmt->ops);
+	KUNIT_ASSERT_NOT_NULL(test, fmt->frame_ops);
+	KUNIT_ASSERT_TRUE(test, !!fmt->ops->vp_done);
+	desc = *fmt;
+	ops = *fmt->ops;
+	ops.vp_done = avd_mixed_vp_count;
+	desc.ops = &ops;
+	ctx->coded_fmt_desc = &desc;
+	f = &avd->frames[0];
+
+	/* The VP event releases the dependency before final completion. */
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(f, ctx, 1), 0);
+	f->state = AVD_FRAME_SUBMITTED;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_FALSE(test, f->vp_retired);
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+	f->vp_done = true;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+	KUNIT_ASSERT_TRUE(test, avd_slot_complete(f, f->tag, 0));
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+
+	/* Solo PP completion also publishes once, even on a repeated visit. */
+	calls = 0;
+	f->state = AVD_FRAME_FREE;
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(f, ctx, 2), 0);
+	f->state = AVD_FRAME_SUBMITTED;
+	f->skip_vp_done = true;
+	KUNIT_ASSERT_TRUE(test, avd_slot_complete(f, f->tag, 0));
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+
+	/* Neither a failed frame nor a held partial picture may publish. */
+	calls = 0;
+	f->vp_retired = false;
+	f->status = -EIO;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+	f->vp_retired = false;
+	f->status = 0;
+	f->scheduler_held = true;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+
+	/* The native backend uses frame_ops, never the legacy VP callback. */
+	avd->backend = &avd_apple_backend;
+	f->scheduler_held = false;
+	f->vp_retired = false;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+}
+
+static void avd_mixed_vp_av1(struct kunit *test)
+{
+	avd_mixed_vp_check(test, V4L2_PIX_FMT_AV1_FRAME);
+}
+
+static void avd_mixed_vp_vp9(struct kunit *test)
+{
+	avd_mixed_vp_check(test, V4L2_PIX_FMT_VP9_FRAME);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_tag_wrap),
@@ -1059,6 +1158,8 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_apple_submit_validates_fp),
 	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
 	KUNIT_CASE(avd_qfw_vp_done_flag_test),
+	KUNIT_CASE(avd_mixed_vp_av1),
+	KUNIT_CASE(avd_mixed_vp_vp9),
 	{}
 };
 
