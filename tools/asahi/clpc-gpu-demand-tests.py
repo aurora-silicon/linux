@@ -362,6 +362,8 @@ def main():
         'void apple_clpc_gpu_set_busy(',
         'void apple_clpc_gpu_clear_busy(',
         'static unsigned int apple_clpc_vote(', 'static u32 apple_clpc_floor(',
+        'static bool apple_clpc_gpu_powered(',
+        'static bool apple_clpc_gpu_stream_step(',
         'static bool apple_clpc_gpu_streaming(',
         'static bool apple_clpc_gpu_dense_step(',
         'static bool apple_clpc_gpu_dense(',
@@ -468,11 +470,13 @@ struct apple_clpc_gpu {
  void *wake, *clpc_work; unsigned int power_mw;
  unsigned long wake_delay; bool wake_armed;
  unsigned int wake_busy_mid; bool wake_zero_l0; struct apple_clpc_ane *ane;
+ bool (*cores_powered)(void *data); void *core_data;
 };
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct apple_clpc_ane { int lock; bool active, pending; };
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define guard(kind) (void)
 struct apple_clpc_cluster {
  unsigned long cpus[1];
  u32 capacity_dmips;
@@ -519,7 +523,7 @@ struct apple_clpc {
  u64 gpu_sequence;
  unsigned int gpu_dense_streak;
  unsigned long gpu_floor_releases, gpu_floor_returns;
- unsigned long gpu_streaming_samples, gpu_dense_samples;
+ unsigned long gpu_streaming_samples, gpu_dense_samples, gpu_gated_samples;
  u64 last_vote_ns;
  struct apple_clpc_gpu *gpu;
  struct apple_clpc_ane *ane;

@@ -28,6 +28,73 @@ static void apple_clpc_gpu_request_lifetime_test(struct kunit *test)
 	kref_put(&gpu->ref, apple_clpc_gpu_free);
 }
 
+static bool apple_clpc_test_core_powered(void *data)
+{
+	unsigned int *reads = data;
+
+	/* First read gated, subsequent reads powered. */
+	return (*reads)++ != 0;
+}
+
+static void apple_clpc_gpu_core_probe_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu;
+	unsigned int reads = 0;
+	const u32 on = GENMASK(7, 4);
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_powered(clpc, 0, on));
+	gpu = kzalloc_obj(*gpu);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	kref_init(&gpu->ref);
+	spin_lock_init(&gpu->lock);
+	clpc->gpu = gpu;
+	kref_get(&gpu->ref);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_powered(clpc, 0, on));
+	apple_clpc_gpu_set_core_probe(gpu, apple_clpc_test_core_powered, &reads);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_powered(clpc, 0, 0));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_powered(clpc, -EIO, 0));
+	KUNIT_EXPECT_EQ(test, reads, 0u);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_powered(clpc, 0, on));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_powered(clpc, 0, on));
+	KUNIT_EXPECT_EQ(test, clpc->gpu_gated_samples, 1ul);
+	apple_clpc_gpu_set_core_probe(gpu, NULL, NULL);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_powered(clpc, 0, on));
+	apple_clpc_gpu_set_core_probe(gpu, apple_clpc_test_core_powered, &reads);
+	apple_clpc_gpu_put(gpu);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_powered(clpc, 0, on));
+	KUNIT_EXPECT_EQ(test, reads, 2u);
+	kref_put(&gpu->ref, apple_clpc_gpu_free);
+}
+
+static void apple_clpc_gpu_stream_gaps_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	unsigned long period = msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS);
+	unsigned long now = 0, start, sustain;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	clpc->hw = &apple_clpc_hw_t8140;
+	sustain = msecs_to_jiffies(clpc->hw->gpu_sustain_ms);
+
+	/* A gated sample every fourth tick breaks even a long run of frames. */
+	for (i = 0; i < 64; i++, now += period)
+		KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_stream_step(clpc, now, i % 4 != 3));
+	KUNIT_EXPECT_FALSE(test, clpc->gpu_on);
+
+	/* A continuous stream must still lift at the original deadline. */
+	start = now;
+	for (; now - start < sustain; now += period)
+		KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_stream_step(clpc, now, true));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_stream_step(clpc, now, true));
+	now += period;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_stream_step(clpc, now, false));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_stream_step(clpc, now + period, true));
+	KUNIT_EXPECT_EQ(test, clpc->gpu_on_since, now + period);
+}
+
 static void apple_clpc_gpu_provider_removal_test(struct kunit *test)
 {
 	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
@@ -1126,6 +1193,8 @@ static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_gpu_cold_wake_test),
 	KUNIT_CASE(apple_clpc_gpu_request_lifetime_test),
 	KUNIT_CASE(apple_clpc_gpu_provider_removal_test),
+	KUNIT_CASE(apple_clpc_gpu_core_probe_test),
+	KUNIT_CASE(apple_clpc_gpu_stream_gaps_test),
 	KUNIT_CASE(apple_clpc_low_power_roundup_test),
 	KUNIT_CASE(apple_clpc_gpu_cap_test),
 	KUNIT_CASE(apple_clpc_profile_choices_test),

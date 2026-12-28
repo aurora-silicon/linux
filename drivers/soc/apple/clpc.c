@@ -285,6 +285,8 @@ struct apple_clpc_gpu {
 	spinlock_t lock;
 	bool has_demand;
 	bool active;
+	bool (*cores_powered)(void *data);
+	void *core_data;
 	u64 updated_ns;
 	atomic64_t sequence;
 	/* Busy share of the last window in permille, if the GPU reports one */
@@ -393,6 +395,7 @@ struct apple_clpc {
 	unsigned long samples;
 	unsigned long update_errors;
 	unsigned long gpu_read_errors;
+	unsigned long gpu_gated_samples;
 	struct dentry *debugfs;
 	struct regmap *gpu_pmgr;
 	struct apple_clpc_gpu *gpu;
@@ -743,9 +746,32 @@ bool apple_clpc_gpu_has_demand(const struct apple_clpc_gpu *gpu)
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_has_demand);
 
+/**
+ * apple_clpc_gpu_set_core_probe() - Qualify a powered graphics domain
+ * @gpu: the sole GPU publisher, from apple_clpc_gpu_get()
+ * @powered: read the core power state, or NULL to return to PMGR alone
+ * @data: opaque argument to @powered
+ *
+ * The callback runs with the GPU input spinlock held and IRQs disabled. It
+ * must only read an always-on status word, without waking the GPU. Remove
+ * it before taking the register offline. Removal waits for any reader.
+ */
+void apple_clpc_gpu_set_core_probe(struct apple_clpc_gpu *gpu,
+				   bool (*powered)(void *data), void *data)
+{
+	if (!gpu)
+		return;
+
+	guard(spinlock_irqsave)(&gpu->lock);
+	gpu->cores_powered = powered;
+	gpu->core_data = data;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_core_probe);
+
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
 	if (gpu) {
+		apple_clpc_gpu_set_core_probe(gpu, NULL, NULL);
 		apple_clpc_gpu_set_active(gpu, false);
 		apple_clpc_gpu_clear_busy(gpu);
 		apple_clpc_gpu_set_power_mw(gpu, 0);
@@ -1771,6 +1797,29 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 }
 
 /*
+ * Firmware may retain the graphics domain across gaps between frames.
+ * Only call the GPU driver after a successful, powered PMGR sample.
+ */
+static bool apple_clpc_gpu_powered(struct apple_clpc *clpc, int err, u32 status)
+{
+	struct apple_clpc_gpu *gpu = clpc->gpu;
+
+	if (err)
+		return true;
+	if ((status & GENMASK(7, 4)) != GENMASK(7, 4))
+		return false;
+	if (!gpu)
+		return true;
+
+	guard(spinlock_irqsave)(&gpu->lock);
+	if (gpu->cores_powered && !gpu->cores_powered(gpu->core_data)) {
+		clpc->gpu_gated_samples++;
+		return false;
+	}
+	return true;
+}
+
+/*
  * Whether the GPU streams work: graphics has stayed powered for the SoC's
  * gpu_sustain_ms, with no sample in between that found it off and no gap in
  * sampling long enough to have missed that. The firmware powers graphics off
@@ -1779,22 +1828,14 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
  * read counts as powered, so read errors alone do not end a stream that is
  * already under way.
  */
-static bool apple_clpc_gpu_streaming(struct apple_clpc *clpc, unsigned long now)
+static bool apple_clpc_gpu_stream_step(struct apple_clpc *clpc, unsigned long now,
+				       bool powered)
 {
 	bool gap = time_after(now, clpc->gpu_sampled +
 				   msecs_to_jiffies(2 * APPLE_CLPC_SAMPLE_MS));
-	u32 status;
-	int err;
 
 	clpc->gpu_sampled = now;
-	err = regmap_read(clpc->gpu_pmgr, clpc->gpu_offset, &status);
-	if (err) {
-		clpc->gpu_read_errors++;
-		dev_warn_once(clpc->dev,
-			      "graphics power state read failed (%d); holding the GPU floor\n",
-			      err);
-	}
-	if (!err && (status & GENMASK(7, 4)) != GENMASK(7, 4)) {
+	if (!powered) {
 		clpc->gpu_on = false;
 		return false;
 	}
@@ -1804,6 +1845,21 @@ static bool apple_clpc_gpu_streaming(struct apple_clpc *clpc, unsigned long now)
 	clpc->gpu_on = true;
 	return time_after_eq(now, clpc->gpu_on_since +
 				  msecs_to_jiffies(clpc->hw->gpu_sustain_ms));
+}
+
+static bool apple_clpc_gpu_streaming(struct apple_clpc *clpc, unsigned long now)
+{
+	u32 status = 0;
+	int err;
+
+	err = regmap_read(clpc->gpu_pmgr, clpc->gpu_offset, &status);
+	if (err) {
+		clpc->gpu_read_errors++;
+		dev_warn_once(clpc->dev,
+			      "graphics power state read failed (%d); holding the GPU floor\n",
+			      err);
+	}
+	return apple_clpc_gpu_stream_step(clpc, now, apple_clpc_gpu_powered(clpc, err, status));
 }
 
 /* Samples in a row that light GPU work must stay dense for: one 60 Hz frame. */
@@ -3756,6 +3812,7 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 		seq_printf(s, "gpu floor samples: streaming %lu dense %lu\n",
 			   clpc->gpu_streaming_samples, clpc->gpu_dense_samples);
 		seq_printf(s, "gpu read errors: %lu\n", clpc->gpu_read_errors);
+		seq_printf(s, "gpu domain on, cores gated: %lu\n", clpc->gpu_gated_samples);
 	}
 	if (clpc->has_pmc) {
 		for (i = 0; i < clpc->nr_clusters; i++)
