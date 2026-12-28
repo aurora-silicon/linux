@@ -648,9 +648,9 @@ static int __tb_consumed_dp_bandwidth(struct tb *tb, struct tb_port *src_port,
 			group_reserved[group->index] = group->reserved;
 
 		/*
-		 * Ignore the DP tunnel between src_port and dst_port
-		 * because it is the same tunnel and we may be
-		 * re-calculating estimated bandwidth.
+		 * When skip_self is set, ignore the DP tunnel between
+		 * src_port and dst_port because it is the same tunnel
+		 * and we may be re-calculating estimated bandwidth.
 		 */
 		if (skip_self && tunnel->src_port == src_port &&
 		    tunnel->dst_port == dst_port)
@@ -5831,10 +5831,14 @@ static void tb_cm_test_configure_sym_consumed_bandwidth(struct kunit *test)
 	ctx->tunnel_offpath = tb_cm_test_alloc_dp_tunnel(test, tb, in_a, out_b,
 							 other_port, out_b);
 
-	list_add_tail(&ctx->tunnel_a->list, &tcm->tunnel_list);
-	list_add_tail(&ctx->tunnel_b->list, &tcm->tunnel_list);
+	/*
+	 * Insert invalid and off-path tunnels ahead of tunnel_a so
+	 * tb_configure_sym() also exercises filtering them out first.
+	 */
 	list_add_tail(&ctx->tunnel_invalid->list, &tcm->tunnel_list);
 	list_add_tail(&ctx->tunnel_offpath->list, &tcm->tunnel_list);
+	list_add_tail(&ctx->tunnel_a->list, &tcm->tunnel_list);
+	list_add_tail(&ctx->tunnel_b->list, &tcm->tunnel_list);
 
 	/* 1. Public wrapper skips the tunnel between src_port and dst_port. */
 	KUNIT_EXPECT_EQ(test, tb_consumed_dp_bandwidth(tb, in_a, out_a, up,
@@ -5877,17 +5881,23 @@ static void tb_cm_test_configure_sym_consumed_bandwidth(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->calls_invalid, 0U);
 	KUNIT_EXPECT_EQ(test, ctx->calls_offpath, 0U);
 
-	/* 5. Active asymmetric link counts both tunnels and stays asymmetric. */
-	tb_cm_test_sym_reset_calls(ctx);
-	dev->link_width = TB_LINK_WIDTH_ASYM_RX;
-	dev->is_unplugged = false;
-	dev->preferred_link_width = TB_LINK_WIDTH_DUAL;
-	KUNIT_EXPECT_EQ(test, tb_configure_sym(tb, in_a, out_a, true), 0);
-	KUNIT_EXPECT_EQ(test, ctx->calls_a, 1U);
-	KUNIT_EXPECT_EQ(test, ctx->calls_b, 1U);
-	KUNIT_EXPECT_EQ(test, ctx->calls_invalid, 0U);
-	KUNIT_EXPECT_EQ(test, ctx->calls_offpath, 0U);
-	KUNIT_EXPECT_EQ(test, dev->link_width, TB_LINK_WIDTH_ASYM_RX);
+	/*
+	 * 5. Active asymmetric link counts both tunnels and stays asymmetric.
+	 * Guard against custom thunderbolt.asym_threshold values so a mock
+	 * switch cannot hit tb->ctl == NULL when switching back to symmetric.
+	 */
+	if (asym_threshold && asym_threshold <= 50000) {
+		tb_cm_test_sym_reset_calls(ctx);
+		dev->link_width = TB_LINK_WIDTH_ASYM_RX;
+		dev->is_unplugged = false;
+		dev->preferred_link_width = TB_LINK_WIDTH_DUAL;
+		KUNIT_EXPECT_EQ(test, tb_configure_sym(tb, in_a, out_a, true), 0);
+		KUNIT_EXPECT_EQ(test, ctx->calls_a, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->calls_b, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->calls_invalid, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->calls_offpath, 0U);
+		KUNIT_EXPECT_EQ(test, dev->link_width, TB_LINK_WIDTH_ASYM_RX);
+	}
 
 	list_del(&ctx->tunnel_a->list);
 	list_del(&ctx->tunnel_b->list);
