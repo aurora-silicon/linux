@@ -594,6 +594,7 @@ struct apple_dcp {
 	/* Takes a hybrid pipeline back for a fixed HDMI output (dcp_typec_hdmi_reclaim_work()) */
 	struct work_struct hdmi_reclaim_wq;
 	/* A 13.5 HDMI output only: never set here */
+	struct work_struct hdmi_hpd_low_wq;
 	bool hdmi_fw_hpd_low;
 	struct mutex tb_event_lock;
 	unsigned int tb_events;

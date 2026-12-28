@@ -235,6 +235,8 @@ void dcp_hdmi_converter_off_work(struct work_struct *work);
 void dcp_hybrid_work(struct work_struct *work);
 int dcp_hdmi_send_hpd(struct apple_epic_service *service, bool hpd);
 void dcp_hdmi_hpd_high_work(struct work_struct *work);
+bool dcp_hdmi_hpd_notified(struct apple_dcp *dcp);
+void dcp_hdmi_hpd_low_work(struct work_struct *work);
 void dcp_typec_hdmi_reclaim_work(struct work_struct *work);
 bool dcp_hdmi_connect_fixed(void *ctx);
 void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq);

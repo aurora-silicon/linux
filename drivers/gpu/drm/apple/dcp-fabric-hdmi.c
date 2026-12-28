@@ -676,6 +676,65 @@ void dcp_hdmi_hpd_high_work(struct work_struct *work)
 }
 
 /*
+ * Fixed HDMI outputs behind a converter whose firmware is told when the
+ * display drops HPD: those whose connect leaves HPD to the converter, the
+ * 13.5 firmware line.
+ */
+bool dcp_hdmi_hpd_notified(struct apple_dcp *dcp)
+{
+	return dcp_is_dp2hdmi_13_5(dcp) && dcp->dp2hdmi_pwren &&
+	       !dcp->external_native && !READ_ONCE(dcp->active_typec_route);
+}
+
+/*
+ * The firmware finds out by itself that an HDMI display dropped HPD, but acts
+ * on it five seconds later, and for a pulse as for an unplug. A display that
+ * pulses HPD when it wakes from standby, a second or two after its first
+ * signal, so loses its link just as it shows the first picture, and stays dark
+ * for five more seconds. Told at once, the firmware drops the link at the
+ * pulse and has a new one up while the display is still waking.
+ *
+ * The firmware takes the low only once the display's pipe is off, which is up
+ * to whoever shows a picture: a compositor does that within some ten
+ * milliseconds of the hotplug event. Where none does, the firmware goes on
+ * five seconds later, as it does when it is not told at all. So nothing waits
+ * for its answer here.
+ *
+ * If HPD is back by the time this runs there is nothing to tell.
+ */
+static void dcp_hdmi_lower_hpd_locked(struct apple_dcp *dcp)
+{
+	int ret;
+
+	lockdep_assert_held(&dcp->hpd_mutex);
+	if (!dcp_hdmi_hpd_notified(dcp) || dcp->hdmi_fw_hpd_low ||
+	    !dcp->dptxport[0].connected ||
+	    !dptx_service_available(&dcp->dptxport[0]) ||
+	    dcp_hdmi_converter_booting(dcp) || dcp_hdmi_hpd_value(dcp) != 0)
+		return;
+	ret = dcp_hdmi_send_hpd(dcp->dptxport[0].service, false);
+	dcp_fabric_hdmi_note_low_locked(dcp);
+	if (ret)
+		dev_warn(dcp->dev, "HDMI: HPD low not passed to the firmware: %d\n", ret);
+}
+
+/*
+ * Runs right after the HPD interrupt, or after a connect that holds hpd_mutex:
+ * a display dropped during its connect is told then. dcp_pmp_work() may have
+ * withdrawn the PMP request by that time, and this is a call to the firmware.
+ */
+void dcp_hdmi_hpd_low_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, hdmi_hpd_low_wq);
+
+	if (!dcp_fabric_pmp_assert(dcp, "HDMI HPD low")) {
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			dcp_hdmi_lower_hpd_locked(dcp);
+	}
+	dcp_fabric_pmp_idle(dcp);
+}
+
+/*
  * Power the converter down for a firmware-driven sleep and record it as off,
  * so the connect on resume knows the converter is cold-booting and skips the
  * 2 s wait for link configuration.
@@ -1012,6 +1071,8 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 		WRITE_ONCE(dcp->hdmi_link_settled, false);
 		if (READ_ONCE(dcp->dptxport[0].connected))
 			WRITE_ONCE(dcp->hdmi_hpd_dropped, true);
+		if (dcp_hdmi_hpd_notified(dcp))
+			queue_work(system_freezable_wq, &dcp->hdmi_hpd_low_wq);
 	}
 	if (debounced)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", high);

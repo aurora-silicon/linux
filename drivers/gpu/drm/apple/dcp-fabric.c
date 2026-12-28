@@ -895,6 +895,7 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_hdmi_settle_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, dcp_hdmi_recheck_work);
 	INIT_WORK(&dcp->hdmi_reclaim_wq, dcp_typec_hdmi_reclaim_work);
+	INIT_WORK(&dcp->hdmi_hpd_low_wq, dcp_hdmi_hpd_low_work);
 	mutex_init(&dcp->hdmi_converter_lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_hpd_high_wq, dcp_hdmi_hpd_high_work);
@@ -903,6 +904,7 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
 	disable_work(&dcp->hdmi_reclaim_wq);
+	disable_work(&dcp->hdmi_hpd_low_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hdmi_hpd_high_wq);
 	disable_delayed_work(&dcp->hybrid_wq);

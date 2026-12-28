@@ -2289,6 +2289,7 @@ struct apple_dcp {
 	bool hdmi_fw_hpd_low;
 	ktime_t hdmi_fw_hpd_low_at;
 	struct delayed_work hdmi_hpd_high_wq;
+	struct work_struct hdmi_hpd_low_wq;
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
 
