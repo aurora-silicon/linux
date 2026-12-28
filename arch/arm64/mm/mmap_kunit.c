@@ -45,7 +45,8 @@ static void devmem_iomem_holes(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, devmem_pages_present(start + PAGE_SIZE, PAGE_SIZE));
 	KUNIT_EXPECT_TRUE(test, devmem_pages_present(start + PAGE_SIZE, 2 * PAGE_SIZE));
 
-	/* Unclaimed page, leading hole, interior hole and trailing hole. */
+	/* Zero-length range, unclaimed page, leading, interior and trailing holes. */
+	KUNIT_EXPECT_FALSE(test, devmem_pages_present(start + PAGE_SIZE, 0));
 	KUNIT_EXPECT_FALSE(test, devmem_pages_present(start, PAGE_SIZE));
 	KUNIT_EXPECT_FALSE(test, devmem_pages_present(start, 2 * PAGE_SIZE));
 	KUNIT_EXPECT_FALSE(test, devmem_pages_present(start + PAGE_SIZE, 4 * PAGE_SIZE));

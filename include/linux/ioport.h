@@ -422,6 +422,7 @@ extern void __devm_release_region(struct device *dev, struct resource *parent,
 				  resource_size_t start, resource_size_t n);
 extern int iomem_map_sanity_check(resource_size_t addr, unsigned long size);
 extern bool iomem_is_exclusive(u64 addr);
+bool iomem_strict_checks(void);
 extern bool resource_is_exclusive(struct resource *resource, u64 addr,
 				  resource_size_t size);
 

@@ -74,9 +74,12 @@ static int devmem_cover_pages(struct resource *res, void *arg)
 
 static bool devmem_pages_present(phys_addr_t start, size_t size)
 {
-	phys_addr_t last = start + size - 1;
+	phys_addr_t last;
 	unsigned long next = PHYS_PFN(start);
 
+	if (!size)
+		return false;
+	last = start + size - 1;
 	if (walk_iomem_res_desc(IORES_DESC_NONE, IORESOURCE_MEM, start, last,
 				&next, devmem_cover_pages))
 		return false;
@@ -96,10 +99,12 @@ int valid_mmap_phys_addr_range(unsigned long pfn, size_t size)
 	/*
 	 * On Apple platforms a read from an undecoded address can raise
 	 * an uncontainable SError. Require an iomem resource on each page
-	 * before installing the mapping. The usual strict /dev/mem checks
-	 * still exclude RAM and exclusive resources.
+	 * before installing the mapping unless relaxed via iomem=relaxed.
+	 * The usual strict /dev/mem checks still exclude RAM and exclusive
+	 * resources.
 	 */
 	if (IS_ENABLED(CONFIG_ARCH_APPLE) && IS_ENABLED(CONFIG_STRICT_DEVMEM) &&
+	    iomem_strict_checks() &&
 	    of_machine_is_compatible("apple,arm-platform"))
 		return devmem_pages_present(PFN_PHYS(pfn), size);
 
