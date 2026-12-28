@@ -380,12 +380,69 @@ static void apple_spmi_nvmem_pmic_id_only_match_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_spmi_pmic_id_only(NULL));
 }
 
+/*
+ * The full 16-bit register file spans 0x0000..=0xffff (65536 bytes), so
+ * register 0xffff must be readable and writable while 0x10000 is rejected,
+ * and zero-byte reads/writes must return -EINVAL rather than succeeding.
+ */
+static void apple_spmi_nvmem_size_and_zero_len_test(struct kunit *test)
+{
+	const struct attribute_group *group;
+	const struct bin_attribute *raw;
+	struct apple_spmi_nvmem_test *t;
+	struct nvmem_device *nvmem;
+	struct kobject *kobj;
+	u8 pair[2] = { 0x3c, 0xc3 };
+	u8 out[2] = {};
+	u8 byte = 0xa5;
+
+	nvmem = apple_spmi_nvmem_test_register(test, &t);
+	kobj = &nvmem->dev.kobj;
+	KUNIT_ASSERT_NOT_NULL(test, nvmem->dev.groups);
+	group = nvmem->dev.groups[0];
+	raw = group->bin_attrs[0];
+
+	KUNIT_EXPECT_EQ(test, nvmem->size, (size_t)0x10000);
+	KUNIT_EXPECT_EQ(test, group->bin_size(kobj, raw, 0), (size_t)0x10000);
+
+	/* Register 0xffff is accessible via both kernel API and sysfs read. */
+	KUNIT_EXPECT_EQ(test, nvmem_device_write(nvmem, 0xffff, 1, &byte), 1);
+	KUNIT_EXPECT_EQ(test, t->regs[0xffff], byte);
+	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 0xffff, 1, out), 1);
+	KUNIT_EXPECT_EQ(test, out[0], byte);
+
+	out[0] = 0;
+	KUNIT_EXPECT_EQ(test, raw->read(NULL, kobj, raw, (char *)out, 0xffff, 1),
+			(ssize_t)1);
+	KUNIT_EXPECT_EQ(test, out[0], byte);
+
+	/* Two-byte access ending at 0xffff succeeds; past 0xffff fails with -ERANGE. */
+	KUNIT_EXPECT_EQ(test, nvmem_device_write(nvmem, 0xfffe, sizeof(pair), pair),
+			(int)sizeof(pair));
+	KUNIT_EXPECT_MEMEQ(test, &t->regs[0xfffe], pair, sizeof(pair));
+	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 0xfffe, sizeof(out), out),
+			(int)sizeof(out));
+	KUNIT_EXPECT_MEMEQ(test, out, pair, sizeof(pair));
+
+	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 0x10000, 1, out), -ERANGE);
+	KUNIT_EXPECT_EQ(test, nvmem_device_write(nvmem, 0x10000, 1, &byte), -ERANGE);
+	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 0xffff, 2, out), -ERANGE);
+	KUNIT_EXPECT_EQ(test, nvmem_device_write(nvmem, 0xffff, 2, pair), -ERANGE);
+
+	/* Zero-byte reads and writes are rejected with -EINVAL. */
+	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 0, 0, out), -EINVAL);
+	KUNIT_EXPECT_EQ(test, nvmem_device_write(nvmem, 0, 0, &byte), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_spmi_nvmem_read(nvmem->priv, 0, out, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_spmi_nvmem_write(nvmem->priv, 0, &byte, 0), -EINVAL);
+}
+
 static struct kunit_case apple_spmi_nvmem_test_cases[] = {
 	KUNIT_CASE(apple_spmi_nvmem_sysfs_read_only_test),
 	KUNIT_CASE(apple_spmi_nvmem_cell_write_test),
 	KUNIT_CASE(apple_spmi_nvmem_device_write_read_only_test),
 	KUNIT_CASE(apple_spmi_nvmem_pmic_id_bounds_test),
 	KUNIT_CASE(apple_spmi_nvmem_pmic_id_only_match_test),
+	KUNIT_CASE(apple_spmi_nvmem_size_and_zero_len_test),
 	{}
 };
 

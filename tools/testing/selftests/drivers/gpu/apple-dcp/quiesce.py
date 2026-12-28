@@ -129,7 +129,7 @@ static void dcp_typec_pipeline_freed(void) { event('F'); }
 static void power_supply_changed(void *p) { (void)p; }
 static void tipd_debugfs_unregister(struct tps6598x *t) { (void)t; }
 /* The replug port list and its work (tipd_port_replug()) are outside these fixtures. */
-static void tipd_port_list_del(struct tps6598x *t) { (void)t; }
+static void tipd_apple_port_del(struct tps6598x *t) { (void)t; }
 static void cancel_delayed_work_sync(void *w) { (void)w; }
 static void devm_free_irq(void *d,int i,void *t) { (void)d;(void)i;(void)t; }
 static void typec_mux_put(struct typec_mux *m) { (void)m; }
@@ -141,8 +141,8 @@ static void gpiod_set_value_cansleep(void *p,int v) { (void)p;assert(v==1);gpio_
  functions=policy+'\n'.join(block(mux, marker) for marker in ('static void typec_mux_unlock(', 'void typec_mux_abort(', 'int typec_mux_begin(', 'int typec_mux_apply(', 'int typec_mux_end(', 'int typec_mux_prepare(')) if not parent else block((reference/'drivers/usb/typec/mux.c').read_text(),'int typec_mux_prepare(')+'\n'
  functions+=block(mux,'int typec_mux_set(')+'\n'+block(dcp,'static int dcp_typec_route_prepare(')+'\n'+block(dcp,'static int dcp_typec_route_finish(')+'\n'+block(dcp,'static void dcp_typec_route_commit(')+'\n'
  functions+=fabric_rebalance(dcp)
- if 'static bool tps6598x_safe_after_role(' in core:
-  functions+=block(core,'static bool tps6598x_safe_after_role(')+'\n'
+ if 'bool tps6598x_safe_after_role(' in core:
+  functions+=block(core,'bool tps6598x_safe_after_role(')+'\n'
  if not parent:functions+=block(core,'static void tps6598x_drop_partner(')+'\n'+block(core,'static int tps6598x_set_data_role(')+'\n'
  # The fixed-hub SuperSpeed handover moved the locked mux body to atcphy_mux_switch();
  # atcphy_mux_set_locked() also reports whether a SuperSpeed port may come back up.

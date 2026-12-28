@@ -352,11 +352,11 @@ static int hdmi_pcon_power(struct t8152_display *disp, struct t8152_hdmi *hdmi)
 }
 
 /*
- * After an FRL link to a sink that went away, the PS190 trains no FRL link any
- * more, until it is power cycled: the modes come 7.5 s after the next plug, for
- * TMDS only. So start it afresh for the next sink. The first entry is the
- * PS190 itself (dp2hdmi_pwr_en); the port's 5 V, the second, stays on, as the
- * sink may only be asking for the link anew.
+ * Start the PS190 afresh for the next sink. That clears whatever is left of the
+ * last link, also of one that failed to train, and the next FRL link is there
+ * 0.4 s after the plug instead of 0.9 s. The first entry is the PS190 itself
+ * (dp2hdmi_pwr_en); the port's 5 V, the second, stays on, as the sink may only
+ * be asking for the link anew.
  */
 static void hdmi_port_sink_gone(struct t8152_display *disp)
 {

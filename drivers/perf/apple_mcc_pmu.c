@@ -48,9 +48,14 @@
 /* Do not let a failing start touch the hardware on every read. */
 #define MCC_PMU_RETRY	HZ
 
+/* Each write event ID must immediately follow its matching read event ID. */
 enum {
 	MCC_PMU_READ,
 	MCC_PMU_WRITE,
+	MCC_PMU_READ_DIE0,
+	MCC_PMU_WRITE_DIE0,
+	MCC_PMU_READ_DIE1,
+	MCC_PMU_WRITE_DIE1,
 	MCC_PMU_EVENTS,
 };
 
@@ -152,8 +157,10 @@ static bool dcs_slots_match(struct apple_mcc_pmu *mcc, bool active)
 static bool dcs_counting(struct apple_mcc_pmu *mcc)
 {
 	const struct dcs_layout *dcs = mcc->dcs;
+	u32 enabled = readl(mcc->regs + DCS_ENABLE);
 
-	return readl(mcc->regs + DCS_ENABLE) == dcs_mask(dcs) &&
+	return enabled != U32_MAX &&
+	       (enabled & dcs_mask(dcs)) == dcs_mask(dcs) &&
 	       readl(mcc->regs + DCS_CONTROL) == dcs->control &&
 	       dcs_slots_match(mcc, true);
 }
@@ -197,6 +204,10 @@ static int dcs_start(struct apple_mcc_pmu *mcc)
 	const struct dcs_layout *dcs = mcc->dcs;
 	void __iomem *base = mcc->regs + dcs->selector;
 
+	/* Share counters another driver already configured the same way. */
+	if (dcs_counting(mcc))
+		return 0;
+
 	/* Leave preconfigured counters alone, even when disabled. */
 	if (readl(mcc->regs + DCS_ENABLE) || readl(mcc->regs + DCS_CONTROL) ||
 	    !dcs_slots_match(mcc, false))
@@ -224,10 +235,8 @@ static int dcs_read(struct apple_mcc_pmu *mcc, u64 *raw)
 {
 	const struct dcs_layout *dcs = mcc->dcs;
 
-	if (!dcs_counting(mcc)) {
-		dcs_stop(mcc, false);
+	if (!dcs_counting(mcc))
 		return -EBUSY;
-	}
 	raw[MCC_PMU_READ] = readq(mcc->regs + DCS_COUNT(dcs->first_slot));
 	raw[MCC_PMU_WRITE] = readq(mcc->regs + DCS_COUNT(dcs->first_slot + 1));
 	return 0;
@@ -307,8 +316,8 @@ static int amcc_read_die(struct apple_mcc_pmu *mcc, void __iomem *regs, u64 *raw
 	/* The sum over the dies would hide an unpowered register. */
 	if (rd == U64_MAX || wr == U64_MAX)
 		return -EIO;
-	raw[MCC_PMU_READ] += rd;
-	raw[MCC_PMU_WRITE] += wr;
+	raw[MCC_PMU_READ] = rd;
+	raw[MCC_PMU_WRITE] = wr;
 	return 0;
 }
 
@@ -316,12 +325,20 @@ static int amcc_read(struct apple_mcc_pmu *mcc, u64 *raw)
 {
 	int ret;
 
-	raw[MCC_PMU_READ] = 0;
-	raw[MCC_PMU_WRITE] = 0;
-	ret = amcc_read_die(mcc, mcc->regs, raw);
-	if (!ret && mcc->regs_die1)
-		ret = amcc_read_die(mcc, mcc->regs_die1, raw);
-	return ret;
+	if (!mcc->regs_die1)
+		return amcc_read_die(mcc, mcc->regs, raw);
+
+	ret = amcc_read_die(mcc, mcc->regs, &raw[MCC_PMU_READ_DIE0]);
+	if (ret)
+		return ret;
+	ret = amcc_read_die(mcc, mcc->regs_die1, &raw[MCC_PMU_READ_DIE1]);
+	if (ret)
+		return ret;
+
+	/* Keep the aggregate reset check on the sum of the raw counts. */
+	raw[MCC_PMU_READ] = raw[MCC_PMU_READ_DIE0] + raw[MCC_PMU_READ_DIE1];
+	raw[MCC_PMU_WRITE] = raw[MCC_PMU_WRITE_DIE0] + raw[MCC_PMU_WRITE_DIE1];
+	return 0;
 }
 
 static int apple_mcc_pmu_hw_read(struct apple_mcc_pmu *mcc, u64 *raw)
@@ -370,6 +387,11 @@ static void apple_mcc_pmu_hw_start(struct apple_mcc_pmu *mcc)
 	mcc->running = true;
 }
 
+static unsigned int apple_mcc_pmu_num_events(struct apple_mcc_pmu *mcc)
+{
+	return mcc->regs_die1 ? MCC_PMU_EVENTS : MCC_PMU_READ_DIE0;
+}
+
 /*
  * Fold the hardware counts into the byte totals. Counting starts here with
  * the first event, and again after a suspend or after something else took
@@ -394,7 +416,7 @@ static void apple_mcc_pmu_update(struct apple_mcc_pmu *mcc)
 		mcc->retry = jiffies + MCC_PMU_RETRY;
 		return;
 	}
-	for (i = 0; i < MCC_PMU_EVENTS; i++) {
+	for (i = 0; i < apple_mcc_pmu_num_events(mcc); i++) {
 		/* A count that went backwards was reset. Skip the interval. */
 		if (raw[i] >= mcc->last[i])
 			mcc->bytes[i] += (raw[i] - mcc->last[i]) * mcc->scale;
@@ -469,18 +491,22 @@ static void apple_mcc_pmu_event_del(struct perf_event *event, int flags)
 
 static int apple_mcc_pmu_event_init(struct perf_event *event)
 {
+	struct apple_mcc_pmu *mcc = to_mcc_pmu(event->pmu);
+
 	if (event->attr.type != event->pmu->type)
 		return -ENOENT;
 	if (is_sampling_event(event) || event->attach_state & PERF_ATTACH_TASK)
 		return -EOPNOTSUPP;
 	if (event->cpu < 0 || event->attr.config >= MCC_PMU_EVENTS)
 		return -EINVAL;
+	if (event->attr.config >= apple_mcc_pmu_num_events(mcc))
+		return -ENOENT;
 
 	event->hw.config = event->attr.config;
 	return 0;
 }
 
-PMU_FORMAT_ATTR(event, "config:0");
+PMU_FORMAT_ATTR(event, "config:0-2");
 
 static struct attribute *apple_mcc_pmu_format_attrs[] = {
 	&format_attr_event.attr,
@@ -492,22 +518,49 @@ static const struct attribute_group apple_mcc_pmu_format_group = {
 	.attrs = apple_mcc_pmu_format_attrs,
 };
 
-PMU_EVENT_ATTR_STRING(read_bytes, apple_mcc_pmu_read, "event=0x0");
-PMU_EVENT_ATTR_STRING(read_bytes.unit, apple_mcc_pmu_read_unit, "Bytes");
-PMU_EVENT_ATTR_STRING(write_bytes, apple_mcc_pmu_write, "event=0x1");
-PMU_EVENT_ATTR_STRING(write_bytes.unit, apple_mcc_pmu_write_unit, "Bytes");
+static ssize_t apple_mcc_pmu_event_show(struct device *dev, struct device_attribute *attr,
+					char *buf)
+{
+	struct perf_pmu_events_attr *event = container_of(attr, struct perf_pmu_events_attr, attr);
+
+	return sysfs_emit(buf, "event=0x%llx\n", event->id);
+}
+
+static ssize_t apple_mcc_pmu_unit_show(struct device *dev, struct device_attribute *attr,
+				       char *buf)
+{
+	return sysfs_emit(buf, "Bytes\n");
+}
 
 static struct attribute *apple_mcc_pmu_event_attrs[] = {
-	&apple_mcc_pmu_read.attr.attr,
-	&apple_mcc_pmu_read_unit.attr.attr,
-	&apple_mcc_pmu_write.attr.attr,
-	&apple_mcc_pmu_write_unit.attr.attr,
+	PMU_EVENT_ATTR_ID(read_bytes, apple_mcc_pmu_event_show, MCC_PMU_READ),
+	PMU_EVENT_ATTR_ID(read_bytes.unit, apple_mcc_pmu_unit_show, MCC_PMU_READ),
+	PMU_EVENT_ATTR_ID(write_bytes, apple_mcc_pmu_event_show, MCC_PMU_WRITE),
+	PMU_EVENT_ATTR_ID(write_bytes.unit, apple_mcc_pmu_unit_show, MCC_PMU_WRITE),
+	PMU_EVENT_ATTR_ID(read_bytes_die0, apple_mcc_pmu_event_show, MCC_PMU_READ_DIE0),
+	PMU_EVENT_ATTR_ID(read_bytes_die0.unit, apple_mcc_pmu_unit_show, MCC_PMU_READ_DIE0),
+	PMU_EVENT_ATTR_ID(write_bytes_die0, apple_mcc_pmu_event_show, MCC_PMU_WRITE_DIE0),
+	PMU_EVENT_ATTR_ID(write_bytes_die0.unit, apple_mcc_pmu_unit_show, MCC_PMU_WRITE_DIE0),
+	PMU_EVENT_ATTR_ID(read_bytes_die1, apple_mcc_pmu_event_show, MCC_PMU_READ_DIE1),
+	PMU_EVENT_ATTR_ID(read_bytes_die1.unit, apple_mcc_pmu_unit_show, MCC_PMU_READ_DIE1),
+	PMU_EVENT_ATTR_ID(write_bytes_die1, apple_mcc_pmu_event_show, MCC_PMU_WRITE_DIE1),
+	PMU_EVENT_ATTR_ID(write_bytes_die1.unit, apple_mcc_pmu_unit_show, MCC_PMU_WRITE_DIE1),
 	NULL
 };
+
+static umode_t apple_mcc_pmu_event_is_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	struct apple_mcc_pmu *mcc = to_mcc_pmu(dev_get_drvdata(kobj_to_dev(kobj)));
+	struct perf_pmu_events_attr *event;
+
+	event = container_of(attr, struct perf_pmu_events_attr, attr.attr);
+	return event->id < apple_mcc_pmu_num_events(mcc) ? attr->mode : 0;
+}
 
 static const struct attribute_group apple_mcc_pmu_events_group = {
 	.name = "events",
 	.attrs = apple_mcc_pmu_event_attrs,
+	.is_visible = apple_mcc_pmu_event_is_visible,
 };
 
 static const struct attribute_group *apple_mcc_pmu_groups[] = {

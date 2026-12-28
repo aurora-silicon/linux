@@ -624,13 +624,6 @@ dcp_privacy_dot_colour_palette(const struct dcp_privacy_dot *d,
 	}
 }
 
-static inline unsigned int dcp_privacy_dot_colour(const struct dcp_privacy_dot *d,
-						  unsigned int mask, int sx, int sy)
-{
-	return dcp_privacy_dot_colour_palette(d, mask, sx, sy,
-					      dcp_privacy_default_palette());
-}
-
 static inline unsigned int dcp_privacy_dot_pixel_palette(const struct dcp_privacy_dot *d,
 							 unsigned int mask, int x, int y,
 							 bool premultiplied,
