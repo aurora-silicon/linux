@@ -21,7 +21,7 @@ use kernel::uapi;
 
 use crate::abi::{put_u16, put_u32, put_u64};
 use crate::chip::{ChipSpec, Topology, PAGE_SIZE};
-use crate::fence::{FwSource, FwTimes, StampSlot, TsDropNode, self, COMMAND_TIMESTAMP_HZ};
+use crate::fence::{self, FwSource, FwTimes, StampSlot, TsDropNode, COMMAND_TIMESTAMP_HZ};
 use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
