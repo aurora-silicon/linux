@@ -923,7 +923,7 @@ static void apple_pcie_t6050_cg_hold_test(struct kunit *test)
 		writel(CORE_RC_CTL_RUN, pcie->base + CORE_RC_CTL);
 		writel(CORE_RC_STAT_READY, pcie->base + CORE_RC_STAT);
 
-		/* s2idle keeps clock gating enabled across sleep. */
+		/* s2idle also holds CG off in prepare() and restores it in complete(). */
 		apple_pcie_t6050_enable_cg(sd);
 		pm_suspend_clear_flags();
 		pm_set_suspend_no_platform();
@@ -935,11 +935,15 @@ static void apple_pcie_t6050_cg_hold_test(struct kunit *test)
 		apple_pcie_port_writel(sd, PORT_STATUS_READY, PORT_STATUS);
 		apple_pcie_port_writel(sd, PORT_LINKSTS_UP, PORT_LINKSTS);
 		KUNIT_EXPECT_EQ(test, apple_pcie_prepare(dev), 0);
+		KUNIT_EXPECT_EQ(test, pcie->t6050_cg_held, BIT(1));
+		KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK),
+				(u32)PORT_APPCLK_CGDIS);
+		KUNIT_EXPECT_EQ(test, readl(sd->phy + PHY_LANE_CFG), 0U);
+		apple_pcie_complete(dev);
 		KUNIT_EXPECT_EQ(test, pcie->t6050_cg_held, 0UL);
 		KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK), 0U);
 		KUNIT_EXPECT_EQ(test, readl(sd->phy + PHY_LANE_CFG),
 				(u32)PHY_LANE_CFG_REFCLKCGEN_B31);
-		apple_pcie_complete(dev);
 
 		/* Deep sleep holds CG off in prepare() and restores it in complete(). */
 		pm_suspend_clear_flags();
@@ -979,12 +983,71 @@ static void apple_pcie_t6050_cg_hold_test(struct kunit *test)
 #endif
 }
 
+static void apple_pcie_adopted_keep_d0_test(struct kunit *test)
+{
+	struct apple_pcie *pcie;
+	struct apple_pcie_port *radio, *sd;
+	struct pci_bus *root_bus, *radio_bus, *sd_bus;
+	struct pci_dev *radio_rp, *radio_ep, *sd_rp, *sd_ep;
+
+	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pcie);
+	pcie->hw = &t6050_hw;
+	INIT_LIST_HEAD(&pcie->ports);
+
+	radio = apple_pcie_test_add_port(test, pcie, 0);
+	sd = apple_pcie_test_add_port(test, pcie, 1);
+	sd->pwren = (struct gpio_desc *)sd;
+
+	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
+	radio_bus = kunit_kzalloc(test, sizeof(*radio_bus), GFP_KERNEL);
+	sd_bus = kunit_kzalloc(test, sizeof(*sd_bus), GFP_KERNEL);
+	radio_rp = kunit_kzalloc(test, sizeof(*radio_rp), GFP_KERNEL);
+	radio_ep = kunit_kzalloc(test, sizeof(*radio_ep), GFP_KERNEL);
+	sd_rp = kunit_kzalloc(test, sizeof(*sd_rp), GFP_KERNEL);
+	sd_ep = kunit_kzalloc(test, sizeof(*sd_ep), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sd_ep);
+
+	radio_rp->bus = root_bus;
+	radio_rp->devfn = PCI_DEVFN(0, 0);
+	radio_rp->pcie_cap = 0x40;
+	radio_rp->pcie_flags_reg = FIELD_PREP(PCI_EXP_FLAGS_TYPE, PCI_EXP_TYPE_ROOT_PORT);
+	radio_bus->parent = root_bus;
+	radio_bus->self = radio_rp;
+	radio_ep->bus = radio_bus;
+	radio_ep->devfn = PCI_DEVFN(0, 0);
+	radio_ep->pcie_cap = 0x40;
+	radio_ep->pcie_flags_reg = FIELD_PREP(PCI_EXP_FLAGS_TYPE, PCI_EXP_TYPE_ENDPOINT);
+
+	sd_rp->bus = root_bus;
+	sd_rp->devfn = PCI_DEVFN(1, 0);
+	sd_rp->pcie_cap = 0x40;
+	sd_rp->pcie_flags_reg = FIELD_PREP(PCI_EXP_FLAGS_TYPE, PCI_EXP_TYPE_ROOT_PORT);
+	sd_bus->parent = root_bus;
+	sd_bus->self = sd_rp;
+	sd_ep->bus = sd_bus;
+	sd_ep->devfn = PCI_DEVFN(0, 0);
+	sd_ep->pcie_cap = 0x40;
+	sd_ep->pcie_flags_reg = FIELD_PREP(PCI_EXP_FLAGS_TYPE, PCI_EXP_TYPE_ENDPOINT);
+
+	KUNIT_EXPECT_TRUE(test, apple_pcie_adopted_keep_d0(pcie, radio_rp));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_adopted_keep_d0(pcie, radio_ep));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_adopted_keep_d0(pcie, sd_rp));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_adopted_keep_d0(pcie, sd_ep));
+
+	/* Non-adopted controllers never force NO_D3 through this path. */
+	pcie->hw = &t8103_hw;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_adopted_keep_d0(pcie, radio_rp));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_adopted_keep_d0(pcie, sd_rp));
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
 	KUNIT_CASE(apple_pcie_shutdown_quiesces_sleep_works_test),
 	KUNIT_CASE(apple_pcie_radio_sleep_managed_test),
 	KUNIT_CASE(apple_pcie_adopted_link_up_test),
+	KUNIT_CASE(apple_pcie_adopted_keep_d0_test),
 	KUNIT_CASE(apple_pcie_is_t6050_n1_control_test),
 	KUNIT_CASE(apple_pcie_pme_turn_off_offset_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),

@@ -772,7 +772,7 @@ int main(void) {
     assert(ports[1].phy[0] == (defer_cg ? PHY_LANE_CFG_REFCLKCGEN_B31 | 2 : 2));
   }
   puts("PASS 24 port clock wake-to-complete cases");
-  /* prepare() disables CG only for live clkreq ports in firmware sleep;
+  /* prepare() disables CG for live clkreq ports in both s2idle and deep sleep;
    * complete() re-enables CG only if the port stayed up and healthy.
    */
   host.t6050_port = ports;
@@ -792,7 +792,7 @@ int main(void) {
     ports[1].appclk = 1;
     ports[1].phy[0] = PHY_LANE_CFG_REFCLKCGEN_B31 | 2;
     cg_enable_writes = cg_disable_writes = 0;
-    bool hold = mem && clkreq && !down && !parked && !failed;
+    bool hold = clkreq && !down && !parked && !failed;
     assert(apple_pcie_prepare(NULL) == 0);
     assert(!host.lock && host.t6050_cg_held == (hold ? 2 : 0));
     assert(cg_disable_writes == (hold ? 2 : 0) && !cg_enable_writes);

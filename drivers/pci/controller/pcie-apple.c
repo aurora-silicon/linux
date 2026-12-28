@@ -3272,13 +3272,24 @@ static int apple_pcie_t6050_port_l2(struct apple_pcie_port *port)
  */
 static void apple_pcie_t6050_port_park(struct apple_pcie_port *port, bool link_up)
 {
+	int ret;
+
 	apple_pcie_t6050_disable_cg(port);
-	if (link_up)
-		apple_pcie_t6050_port_l2(port);
+	if (link_up) {
+		ret = apple_pcie_t6050_port_l2(port);
+		if (ret)
+			dev_warn(port->pcie->dev,
+				 "port %d: L2 entry failed during park: %d\n",
+				 port->idx, ret);
+	}
 	WRITE_ONCE(port->link_failed, true);
 	apple_pcie_t6050_perst(port, true);
 	writel(readl(port->phy) & ~PHY_LANE_CFG_REFCLKCGEN_B31, port->phy);
-	apple_pcie_t6050_port_disable(port);
+	ret = apple_pcie_t6050_port_disable(port);
+	if (ret)
+		dev_warn(port->pcie->dev,
+			 "port %d: port disable failed during park: %d\n",
+			 port->idx, ret);
 	/* An endpoint Linux powered goes off, so the next boot finds it cold */
 	if (port->pwren)
 		gpiod_set_value_cansleep(port->pwren, 0);
@@ -4721,6 +4732,20 @@ static bool apple_pcie_adopted_link_trained_by(struct apple_pcie *pcie,
 }
 
 /*
+ * Keep boot-trained adopted links (port and endpoints) in D0 so firmware-owned
+ * power and s2idle stay accessible. Also keep Linux-trained adopted root ports
+ * in D0 while letting their endpoints enter D3hot normally, so noirq parking
+ * (PME_Turn_Off and DBI LTSSM polls in apple_pcie_t6050_port_disable()) never
+ * runs against a D3hot root port.
+ */
+static bool apple_pcie_adopted_keep_d0(struct apple_pcie *pcie, struct pci_dev *pdev)
+{
+	return apple_pcie_adopted_link_trained_by(pcie, pdev, true) ||
+	       (pci_is_root_bus(pdev->bus) &&
+		apple_pcie_adopted_link_trained_by(pcie, pdev, false));
+}
+
+/*
  * Default LTR Max Snoop / No-Snoop ceiling (scale=4 [1,048,576 ns], value=3
  * => 3,145,728 ns = 3.146 ms, matching drivers/pci/controller/vmd.c).
  * On DT platforms without ACPI _DSM LTR guidance, iBoot leaves the endpoint
@@ -4780,7 +4805,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 	 * requires the port and everything below it to stay accessible in D0.
 	 * Keep the PCI core's suspend paths from putting them in D3hot.
 	 */
-	if (apple_pcie_adopted_link_trained_by(pcie, pdev, true))
+	if (apple_pcie_adopted_keep_d0(pcie, pdev))
 		pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
 
 	/*
@@ -12740,8 +12765,7 @@ static int apple_pcie_prepare(struct device *dev)
 			}
 		}
 	}
-	if (pcie && pcie->t6050_port && pm_suspend_via_firmware() &&
-	    !READ_ONCE(pcie->t6050_down)) {
+	if (pcie && pcie->t6050_port && !READ_ONCE(pcie->t6050_down)) {
 		struct apple_pcie_port *port;
 
 		mutex_lock(&pcie->lock);
