@@ -140,6 +140,18 @@ impl TsDropList {
             head: self.head.take(),
         }
     }
+
+    fn append(&mut self, mut other: Self) {
+        while let Some(mut node) = other.head.take() {
+            other.head = node.next.take();
+            self.push(node);
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn len(&self) -> usize {
+        core::iter::successors(self.head.as_ref(), |node| node.next.as_ref()).count()
+    }
 }
 
 impl Drop for TsDropList {
@@ -150,6 +162,67 @@ impl Drop for TsDropList {
             drop(node);
         }
     }
+}
+
+/// Frees retired timestamp mappings from a work item, for memory reclaim. Unmapping one and
+/// dropping the last reference to its object both take the object's reservation, which the task in
+/// reclaim, or one waiting for memory, may hold.
+#[pin_data(PinnedDrop)]
+pub(crate) struct TsReaper {
+    #[pin]
+    retired: SpinLockIrq<TsDropList>,
+    work: AtomicPtr<shim::WorkCtx>,
+}
+
+impl TsReaper {
+    pub(crate) fn new() -> Result<Pin<KBox<Self>>> {
+        let reaper = KBox::pin_init(
+            pin_init!(Self {
+                retired <- new_spinlock_irq!(TsDropList::new()),
+                work: AtomicPtr::new(core::ptr::null_mut()),
+            }),
+            GFP_KERNEL,
+        )?;
+        let ctx = core::ptr::from_ref(&*reaper).cast_mut().cast();
+        let work = shim::work_alloc(ts_reaper_cb, ctx);
+        if work.is_null() {
+            return Err(ENOMEM);
+        }
+        reaper.work.store(work, Ordering::Release);
+        Ok(reaper)
+    }
+
+    /// Leaves `retired` to the work item. Neither sleeps nor allocates.
+    pub(crate) fn defer(&self, retired: TsDropList) {
+        if retired.head.is_none() {
+            return;
+        }
+        self.retired.lock().append(retired);
+        shim::work_queue(self.work.load(Ordering::Acquire));
+    }
+
+    /// Waits for the work item and returns the number of mappings it left.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn flush(&self) -> usize {
+        shim::work_flush(self.work.load(Ordering::Acquire));
+        self.retired.lock().len()
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for TsReaper {
+    fn drop(self: Pin<&mut Self>) {
+        /* Waits for a running pass. Mappings still queued are freed with `retired`. */
+        shim::work_destroy(self.work.load(Ordering::Acquire));
+    }
+}
+
+extern "C" fn ts_reaper_cb(ctx: *mut core::ffi::c_void) {
+    // SAFETY: `ctx` is the pinned `TsReaper` that owns this work item and destroys it, waiting for
+    // this callback, before it goes away.
+    let reaper = unsafe { &*ctx.cast::<TsReaper>() };
+    let retired = reaper.retired.lock().take_all();
+    drop(retired);
 }
 
 #[derive(Clone, Copy)]
@@ -1169,6 +1242,12 @@ impl StampSlot {
     pub(crate) fn drain_retired_timestamps(&self) {
         let drops = self.inner.lock().retired_ts.take_all();
         drop(drops);
+    }
+
+    /// Moves the retired timestamp mappings to `into` without freeing any, for memory reclaim.
+    pub(crate) fn take_retired_timestamps(&self, into: &mut TsDropList) {
+        let retired = self.inner.lock().retired_ts.take_all();
+        into.append(retired);
     }
 
     pub(crate) fn drain_retired_timestamps_pending(&self) -> bool {
