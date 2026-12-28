@@ -71,11 +71,11 @@ static int sdhci_pci_init_wakeup(struct sdhci_pci_chip *chip)
 }
 
 /*
- * A T6050 reader can fail resume before SDHCI init, with its BAR
- * still inaccessible. The last suspend already stopped detection,
- * masked interrupts and freed the IRQ. Leave the empty slot alone
- * until resume tries again. A failed IRQ request after init leaves
- * interrupts enabled, so lack of a handler alone is insufficient.
+ * A GL9755 reader can fail resume before SDHCI init, with its BAR still
+ * inaccessible. The last suspend already stopped detection, masked interrupts
+ * and freed the IRQ. Leave the empty slot alone until resume tries again. A
+ * failed IRQ request after init leaves interrupts enabled, so lack of a
+ * handler alone is insufficient.
  */
 static bool sdhci_pci_slot_quiesced(struct sdhci_pci_slot *slot)
 {
@@ -83,8 +83,7 @@ static bool sdhci_pci_slot_quiesced(struct sdhci_pci_slot *slot)
 
 	return slot->chip->fixes == &sdhci_gl9755 && slot->chip->num_slots == 1 &&
 	       !host->irq_requested && !host->ier && !host->mmc->card &&
-	       host->mmc->ios.power_mode == MMC_POWER_OFF &&
-	       of_machine_is_compatible("apple,t6050");
+	       host->mmc->ios.power_mode == MMC_POWER_OFF;
 }
 
 static int sdhci_pci_suspend_host(struct sdhci_pci_chip *chip)

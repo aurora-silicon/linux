@@ -175,10 +175,8 @@ struct sdhci_host {
   bool sdhci_core_to_disable_vqmmc, use_external_dma;
   void *align_buffer, *adma_table;
 };
-static bool t6050;
 #define mmc_priv(m) ((m)->host)
 #define gl9755_priv(h) (&(h)->reader)
-#define of_machine_is_compatible(s) t6050
 struct sdhci_pci_slot {
   struct sdhci_host *host;
   struct sdhci_pci_chip *chip;
@@ -418,14 +416,13 @@ static int native_cd(struct mmc_host *mmc) {
 
 static void test_reader_resuspend(void) {
   /* A failed IRQ request after host init still needs the interrupt mask cleared. */
-  for (int i = 0; i < 128; i++) {
+  for (int i = 0; i < 64; i++) {
     struct sdhci_host h = {.irq_requested = i & 1, .ier = i & 2};
     struct mmc_host mmc = {.host = &h, .card = i & 4, .ios.power_mode = !!(i & 8)};
     struct sdhci_pci_chip chip = {.num_slots = 1 + !!(i & 16)};
     struct sdhci_pci_slot slot = {&h, &chip};
 
-    t6050 = !(i & 32);
-    chip.fixes = i & 64 ? NULL : &sdhci_gl9755;
+    chip.fixes = i & 32 ? NULL : &sdhci_gl9755;
     chip.slots[0] = &slot;
     h.mmc = &mmc;
     accesses = releases = 0;
@@ -438,21 +435,20 @@ static void test_reader_resuspend(void) {
     assert(!sdhci_pci_suspend_host(&chip));
     assert(accesses == 3 && releases == 1);
   }
-  puts("PASS 128 GL9755 repeat suspend cases");
+  puts("PASS 64 GL9755 repeat suspend cases");
 }
 
 static void test_reader_detect(void) {
   /* Completion can run even when resume never installed a handler. */
-  for (int i = 0; i < 32; i++) {
+  for (int i = 0; i < 16; i++) {
     struct sdhci_host h = {0};
     struct mmc_host mmc = {.host = &h, .card = i & 1, .ios.power_mode = !!(i & 2)};
-    t6050 = i & 4;
-    h.irq_requested = i & 8;
+    h.irq_requested = i & 4;
     h.mmc = &mmc;
     h.mmc_host_ops.get_cd = native_cd;
     gl9755_init_card_detect(&h);
-    bool defer = t6050 && !h.irq_requested && !mmc.card && !mmc.ios.power_mode;
-    status = i & 16 ? U32_MAX : 0;
+    bool defer = !h.irq_requested && !mmc.card && !mmc.ios.power_mode;
+    status = i & 8 ? U32_MAX : 0;
     accesses = 0;
     assert(h.mmc_host_ops.get_cd(&mmc) == (!defer && status));
     assert(accesses == !defer);
@@ -462,7 +458,7 @@ static void test_reader_detect(void) {
     status = 1;
     assert(h.mmc_host_ops.get_cd(&mmc) == 1 && accesses == 2 - defer);
   }
-  puts("PASS 32 GL9755 card detection cases");
+  puts("PASS 16 GL9755 card detection cases");
 }
 
 static void test_reader(void) {
