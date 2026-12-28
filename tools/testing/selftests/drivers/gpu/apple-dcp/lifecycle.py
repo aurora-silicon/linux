@@ -225,8 +225,8 @@ def disconnect(root):
     # Whether a partner identity has been received, when the update checks that
     late = [n for n in ('cd321x_identity_known',)
             if re.search(r'^static \w+ ' + n + r'\(', (r / core).read_text(), re.M)]
-    # USB role selection from the debounced data_status snapshot, when factored out
-    usb_role = [n for n in ('cd321x_usb_role',)
+    # USB role selection and unchanged-host soft-wake preservation helpers, when factored out
+    usb_role = [n for n in ('cd321x_usb_role', 'cd321x_keep_unchanged_host')
                 if re.search(r'^(?:static|VISIBLE_IF_KUNIT) [\w ]+\b' + n + r'\(',
                              (r / core).read_text(), re.M)]
     # The DPTX withdrawal of an external stop, separate so that KUnit can stub it
@@ -300,6 +300,8 @@ typedef uint32_t u32; typedef uint64_t u64;
 #define CD321X_DEBOUNCE_DELAY_MS 500
 #define TPS_STATUS_PLUG_PRESENT (1U << 0)
 #define TPS_STATUS_PLUG_UPSIDE_DOWN (1U << 1)
+#define TPS_STATUS_CONN_STATE_MASK (7U << 2)
+#define TPS_STATUS_DATAROLE (1U << 5)
 #define TPS_DATA_STATUS_USB2_CONNECTION (1U << 0)
 #define TPS_DATA_STATUS_USB3_CONNECTION (1U << 1)
 #define TPS_DATA_STATUS_TBT_CONNECTION (1U << 2)
@@ -308,6 +310,12 @@ typedef uint32_t u32; typedef uint64_t u64;
 #define TPS_DATA_STATUS_USB_DATA_ROLE (1U << 6)
 #define CD321X_DATA_STATUS_USB4_CONNECTION (1U << 7)
 #define CD321X_DATA_STATUS_HPD_LEVEL (1U << 8)
+#define TPS_DATA_STATUS_DATA_CONNECTION (1U << 10)
+#define TPS_DATA_STATUS_UPSIDE_DOWN (1U << 11)
+#define TPS_DATA_STATUS_ACTIVE_CABLE (1U << 12)
+#define TPS_DATA_STATUS_USB3_GEN2 (1U << 13)
+#define TPS_DATA_STATUS_DP_SINK (1U << 14)
+#define CD321X_DATA_STATUS_ACTIVE_CABLE (1U << 15)
 #define TPS_POWER_STATUS_PWROPMODE(x) (x)
 #define TPS_STATUS_TO_UPSIDE_DOWN(x) ((x)&TPS_STATUS_PLUG_UPSIDE_DOWN)
 #define TPS_STATUS_TO_TYPEC_PORTROLE(x) 0

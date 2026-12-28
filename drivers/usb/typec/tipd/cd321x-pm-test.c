@@ -1179,6 +1179,74 @@ static void cd321x_probe_mux_held_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
 }
 
+static void cd321x_soft_reconnect_escalation_test(struct kunit *test)
+{
+	struct cd321x_pm_state pm = {
+		.phase = CD321X_PM_APPLY,
+		.force_reconnect = true,
+		.soft_reconnect = true,
+	};
+	struct cd321x_setup_fixture f = {
+		.state = 3,
+		.mask = 0,
+	};
+
+	/* Completing apply clears both force_reconnect and soft_reconnect. */
+	cd321x_pm_complete(&pm);
+	KUNIT_EXPECT_FALSE(test, pm.force_reconnect);
+	KUNIT_EXPECT_FALSE(test, pm.soft_reconnect);
+
+	/* A retry failure escalates a soft reconnect to a hard reconnect. */
+	pm.phase = CD321X_PM_APPLY;
+	pm.attempts_left = CD321X_RESUME_ATTEMPTS;
+	pm.force_reconnect = true;
+	pm.soft_reconnect = true;
+	KUNIT_EXPECT_TRUE(test, cd321x_pm_retry(&pm, true));
+	KUNIT_EXPECT_TRUE(test, pm.force_reconnect);
+	KUNIT_EXPECT_FALSE(test, pm.soft_reconnect);
+
+	/* A held mux timeout also escalates to a hard reconnect. */
+	pm.phase = CD321X_PM_APPLY;
+	pm.force_reconnect = true;
+	pm.soft_reconnect = true;
+	KUNIT_EXPECT_GT(test, cd321x_pm_mux_held(&pm, 0), 0U);
+	KUNIT_EXPECT_TRUE(test, pm.force_reconnect);
+	KUNIT_EXPECT_FALSE(test, pm.soft_reconnect);
+	cd321x_pm_mux_done(&pm);
+
+	/* Entering sleep clears unfinished soft_reconnect and setup_soft. */
+	pm.phase = CD321X_PM_APPLY;
+	pm.force_reconnect = true;
+	pm.soft_reconnect = true;
+	pm.setup_soft = true;
+	cd321x_pm_prepare(&pm);
+	KUNIT_EXPECT_TRUE(test, pm.force_reconnect);
+	KUNIT_EXPECT_FALSE(test, pm.soft_reconnect);
+	KUNIT_EXPECT_FALSE(test, pm.setup_soft);
+
+	/* cd321x_setup_restart() and unmasked events clear setup_soft and soft_reconnect. */
+	pm.phase = CD321X_PM_REVALIDATE;
+	pm.setup_pending = true;
+	pm.setup_soft = true;
+	pm.soft_reconnect = true;
+	pm.setup_attempts_left = CD321X_RESUME_ATTEMPTS;
+	cd321x_setup_restart(&pm);
+	KUNIT_EXPECT_TRUE(test, pm.setup_pending);
+	KUNIT_EXPECT_FALSE(test, pm.setup_soft);
+	KUNIT_EXPECT_FALSE(test, pm.soft_reconnect);
+
+	pm.setup_pending = true;
+	pm.setup_soft = true;
+	pm.soft_reconnect = true;
+	pm.setup_attempts_left = CD321X_RESUME_ATTEMPTS;
+	KUNIT_EXPECT_EQ(test,
+			cd321x_setup_run(&pm, BIT(2), 0x602,
+					 &cd321x_fake_setup_ops, &f),
+			1);
+	KUNIT_EXPECT_FALSE(test, pm.setup_soft);
+	KUNIT_EXPECT_FALSE(test, pm.soft_reconnect);
+}
+
 static struct kunit_case cd321x_pm_cases[] = {
 	KUNIT_CASE(cd321x_probe_mux_held_test),
 	KUNIT_CASE(cd321x_reset_first_irq_before_ready_test),
@@ -1232,6 +1300,7 @@ static struct kunit_case cd321x_pm_cases[] = {
 	KUNIT_CASE(cd321x_dp_sid_coalesced_hpd_low_test),
 	KUNIT_CASE(cd321x_restore_ignores_fault_budget_test),
 	KUNIT_CASE(cd321x_reset_by_driver_test),
+	KUNIT_CASE(cd321x_soft_reconnect_escalation_test),
 	{}
 };
 

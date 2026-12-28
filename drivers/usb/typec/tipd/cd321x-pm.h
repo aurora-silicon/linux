@@ -57,8 +57,12 @@ struct cd321x_pm_state {
 	/* When the change was first held up, in milliseconds. */
 	unsigned int mux_since_ms;
 	bool force_reconnect;
+	/* force_reconnect came only from a soft wake setup restore */
+	bool soft_reconnect;
 	bool provider_busy;
 	bool setup_pending;
+	/* setup_pending came only from cd321x_complete() with the plug in place */
+	bool setup_soft;
 	unsigned int setup_attempts_left;
 };
 
@@ -113,6 +117,8 @@ static inline void cd321x_pm_prepare(struct cd321x_pm_state *pm)
 	pm->attempts_left = 0;
 	/* The resume read applies the state afresh. */
 	cd321x_pm_mux_done(pm);
+	pm->soft_reconnect = false;
+	pm->setup_soft = false;
 	pm->setup_attempts_left = 0;
 	pm->provider_busy = false;
 }
@@ -233,6 +239,8 @@ static inline bool cd321x_pm_retry(struct cd321x_pm_state *pm, bool reconnect)
 	if (pm->phase == CD321X_PM_RUNNING) {
 		pm->provider_busy = !reconnect;
 		pm->force_reconnect |= reconnect;
+		if (reconnect)
+			pm->soft_reconnect = false;
 		pm->phase = CD321X_PM_REVALIDATE;
 		pm->attempts_left = CD321X_RESUME_ATTEMPTS;
 		return true;
@@ -241,6 +249,8 @@ static inline bool cd321x_pm_retry(struct cd321x_pm_state *pm, bool reconnect)
 		return false;
 	pm->provider_busy = !reconnect;
 	pm->force_reconnect |= reconnect;
+	if (reconnect)
+		pm->soft_reconnect = false;
 	if (pm->attempts_left) {
 		pm->phase = CD321X_PM_REVALIDATE;
 		return true;
@@ -326,6 +336,7 @@ static inline unsigned int cd321x_pm_mux_held(struct cd321x_pm_state *pm,
 					      unsigned int now_ms)
 {
 	pm->force_reconnect = true;
+	pm->soft_reconnect = false;
 	if (!pm->mux_retry_ms)
 		pm->mux_since_ms = now_ms;
 	if (now_ms - pm->mux_since_ms >= CD321X_MUX_HELD_MS ||
@@ -365,6 +376,7 @@ static inline void cd321x_pm_complete(struct cd321x_pm_state *pm)
 		pm->phase = CD321X_PM_RUNNING;
 		pm->attempts_left = 0;
 		pm->force_reconnect = false;
+		pm->soft_reconnect = false;
 		pm->provider_busy = false;
 	}
 }
