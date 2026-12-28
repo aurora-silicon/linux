@@ -2697,6 +2697,11 @@ mod suite {
     fn test_tier3_compute_turns() {
         use v27_2_rt::{Tier3ComputeTurns, TIER3_COMPUTE_SHARED_NS, TIER3_HANDOVER_GRACE_NS};
 
+        // 20 ms at 24 MHz. A record without a start or an end is not a long job.
+        let is_long = v27_2_rt::tier3_long_compute;
+        checks!(is_long(100, 480_100), !is_long(100, 480_099));
+        checks!(!is_long(0, 480_100), !is_long(100, 0), !is_long(100, 99));
+
         let (long, draw, other) = (1u64, 2u64, 3u64);
         let mut t = Tier3ComputeTurns::default();
         checks!(!t.holds(long, 0, 0));
