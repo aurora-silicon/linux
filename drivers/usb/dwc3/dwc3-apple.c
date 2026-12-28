@@ -668,7 +668,7 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *appledwc, enum apple_t6050_
 static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *appledwc)
 {
 	return READ_ONCE(t6050_sleep_keep) && !appledwc->fixed_hub && appledwc->role_sw &&
-	       appledwc->hw->ss_port && of_machine_is_compatible("apple,j714s");
+	       appledwc->hw->ss_port;
 }
 
 static bool dwc3_apple_t6050_prepare(struct dwc3_apple *appledwc)
@@ -2467,7 +2467,8 @@ static bool dwc3_apple_vetoes_deep(struct device *dev)
 	if (appledwc->fixed_hub)
 		keep = apple_atcphy_can_sleep_in_place(appledwc->usb2_phy);
 	else
-		keep = dwc3_apple_t6050_can_keep(appledwc) ||
+		keep = (dwc3_apple_t6050_can_keep(appledwc) &&
+			!dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_CHECK)) ||
 		       apple_t6040_atcphy_can_sleep_in_place(appledwc->usb2_phy);
 	if (!keep)
 		dev_info(dev, "a disk on this port is in use and would be lost in a deep sleep\n");
@@ -2526,14 +2527,16 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 		    apple_t6050_sleep_described()) {
 			/*
 			 * A parked tunnel restarts xHCI even after a refused
-			 * sleep. Repeat the default disk veto before asking
-			 * the PHY to keep the tunnel, while we can still abort.
+			 * sleep. Never park one under an open disk. Only
+			 * native USB can still try to keep this host below.
 			 */
-			if (!dwc3_apple_t6050_can_keep(appledwc) && appledwc->dwc.xhci &&
-			    dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))
-				return -EBUSY;
-			if (dwc3_apple_tunnel_keep(appledwc))
+			if (appledwc->dwc.xhci &&
+			    dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL)) {
+				if (!dwc3_apple_t6050_can_keep(appledwc))
+					return -EBUSY;
+			} else if (dwc3_apple_tunnel_keep(appledwc)) {
 				return 0;
+			}
 		}
 		restart = !in_place && appledwc->state == DWC3_APPLE_HOST;
 	}
