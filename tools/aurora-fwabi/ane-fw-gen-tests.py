@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The ANE facts file must generate exactly the hand-written ANE build table.
 
-Control: every entry of drivers/accel/ane/ane-fw-facts.json matches
+Control: every entry of tools/aurora-fwabi/facts/ane/ane-fw-facts.json matches
 ane_fw_platform.c (code pin, preload IOVAs and sizes, filled TEXT sections).
 Mutations prove the check reads each field: a flipped pin byte, a dropped
 env section, a wrong DATA size, a wrong TEXT IOVA, a flipped alt pin byte and
@@ -38,7 +38,7 @@ def main():
     ap.add_argument('--work')
     ap.add_argument('--mutation', choices=sorted(MUTATIONS))
     a = ap.parse_args()
-    facts = json.loads((ROOT / 'drivers/accel/ane/ane-fw-facts.json').read_text())
+    facts = json.loads((ROOT / 'tools/aurora-fwabi/facts/ane/ane-fw-facts.json').read_text())
     assert facts['builds'], 'no facts'
     if a.mutation:
         for e in facts['builds']:

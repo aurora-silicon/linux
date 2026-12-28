@@ -296,9 +296,9 @@ The module parameter ``stats=0`` removes ``ane_stats`` on H13 and H14. See
 Documentation/ABI/testing/sysfs-class-accel-ane and
 Documentation/ABI/testing/sysfs-driver-ane-performance.
 
-Do not write to ``firmware_stage`` while the accel node exists. It is never
-needed, and before the first request it breaks the start of the firmware,
-because the driver does not refuse it.
+While the accel node exists, the driver refuses a write to ``firmware_stage``
+with ``-EBUSY``. It is never needed then: the first request starts the
+firmware.
 
 In debugfs:
 
@@ -362,7 +362,7 @@ File                                            Content
 ==============================================  ===============================
 ``ane_drv.c``, ``ane_tm.c``, ``ane_dart.c``     H13
 ``ane_perf.c``, ``ane_boost.c``                 H13 clocks and CPU floor
-``ane_t6021_rtclient_main.c``                   choice of the path, and H14
+``ane_t6021_rtclient_*.c``                      choice of the path, and H14
 ``ane_t6021_fwload.c``, ``ane_t6021_boot.c``    H14 firmware file and start
 ``ane_fw_platform.c``                           chip data, hand-off checks
 ``ane_h16_backend.c``, ``ane_h16_boot.h``       preload path

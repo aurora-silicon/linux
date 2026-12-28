@@ -16,15 +16,6 @@
 
 #include "multi-die-cpp.h"
 
-#ifndef GPU_REPEAT
-# define GPU_REPEAT(x) <x x x x x x x x>
-#endif
-#ifndef GPU_DIE_REPEAT
-# define GPU_DIE_REPEAT(x) <x x>
-#endif
-
-#define APPLE_USE_PMP
-
 #include "t602x-common.dtsi"
 
 / {
@@ -93,7 +84,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_e11: cpu@801 {
@@ -108,7 +98,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_e12: cpu@802 {
@@ -123,7 +112,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_e13: cpu@803 {
@@ -138,7 +126,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p20: cpu@10900 {
@@ -153,7 +140,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p21: cpu@10901 {
@@ -168,7 +154,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p22: cpu@10902 {
@@ -183,7 +168,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p23: cpu@10903 {
@@ -198,7 +182,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p30: cpu@10a00 {
@@ -213,7 +196,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p31: cpu@10a01 {
@@ -228,7 +210,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p32: cpu@10a02 {
@@ -243,7 +224,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p33: cpu@10a03 {
@@ -258,7 +238,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1_die1>;
-			#cooling-cells = <2>;
 		};
 
 		l2_cache_3: l2-cache-3 {
@@ -340,15 +319,6 @@
 #undef DIE_NO
 #undef SOC_NODE
 
-&ane {
-	compatible = "apple,t6022-ane";
-};
-
-/* The T6022 ADT names its CLPC clpc,t6022 (T6020 and T6021: clpc,t6020). */
-&clpc {
-	compatible = "apple,t6022-clpc", "apple,clpc";
-};
-
 &aic {
 	affinities {
 		e-core-pmu-affinity {
@@ -367,103 +337,13 @@
 	};
 };
 
-&dcpext0_die1 {
-	apple,bw-scratch = <&pmgr_dcp 0 4 0x1240>;
-};
-
-&dcpext1_die1 {
-	apple,bw-scratch = <&pmgr_dcp 0 4 0x1248>;
-};
-
 &ps_gfx {
 	// On t6022, the die0 GPU power domain needs both AFR power domains
 	power-domains = <&ps_afr>, <&ps_afr_die1>;
 };
 
-/*
- * The PMP on die 0 serves both dies. Its request bits follow the order of the
- * records in the ADT's iop-pmp-nub soc-device table, not their IDs: records
- * 0x2d, 0x2e and 0x33 are DISPEXT4, DISPEXT5 and AVD1, die 1's first two
- * external display coprocessors and its video decoder.
- *
- * No M2 Ultra has run with the PMP yet, and its displays and video decoders work
- * without one: apple,no-ack makes their requests without waiting for the answer, so a
- * PMP that does not acknowledge them cannot keep one from starting. Only the GPU,
- * which needs the PMP's grant, waits.
- */
-&pmp_report_dispext0 {
-	apple,no-ack;
-};
-
-&pmp_report_dispext1 {
-	apple,no-ack;
-};
-
-&pmp_report_avd_sys {
-	apple,no-ack;
-};
-
-&pmp_report_afnc4_ioa {
-	apple,no-ack;
-};
-
-&pmp_report_afnc5_ioa {
-	apple,no-ack;
-};
-
-&pmp_report {
-	pmp_report_dispext0_die1: report@2d {
-		compatible = "apple,t6020-pmp-v2-report-entry",
-			"apple,t6000-pmp-v2-report-entry";
-		reg = <0x2d>;
-		label = "pmp-dispext0_die1";
-		#power-domain-cells = <0>;
-		apple,no-ack;
-		power-domains = <&ps_dispext0_cpu0_die1>;
-	};
-
-	pmp_report_dispext1_die1: report@2e {
-		compatible = "apple,t6020-pmp-v2-report-entry",
-			"apple,t6000-pmp-v2-report-entry";
-		reg = <0x2e>;
-		label = "pmp-dispext1_die1";
-		#power-domain-cells = <0>;
-		apple,no-ack;
-		power-domains = <&ps_dispext1_cpu0_die1>;
-	};
-
-	pmp_report_avd_sys_die1: report@33 {
-		compatible = "apple,t6020-pmp-v2-report-entry",
-			"apple,t6000-pmp-v2-report-entry";
-		reg = <0x33>;
-		label = "pmp-avd-sys_die1";
-		#power-domain-cells = <0>;
-		apple,no-ack;
-		power-domains = <&ps_avd_sys_die1>;
-	};
-};
-
 &gpu {
-	compatible = "apple,agx-t6022", "apple,agx-g14x", "apple,agx-g14d", "apple,agx-g14s";
-
-	apple,avg-power-filter-tc-ms = <302>;
-	apple,avg-power-ki-only = <1.0125>;
-	apple,avg-power-kp = <0.15>;
-	apple,fast-die0-integral-gain = <9.6>;
-	apple,fast-die0-proportional-gain = <24.0>;
-	apple,idleoff-standby-timer = <3000>;
-	apple,perf-base-pstate = <5>;
-	apple,perf-boost-ce-step = <100>;
-	apple,perf-boost-min-util = <75>;
-	apple,perf-tgt-utilization = <70>;
-	apple,ppm-ki = <11.0>;
-	apple,ppm-kp = <0.15>;
-};
-
-&pinctrl_ap_die1 {
-	pcie_ge_pins_die1: pcie-ge1-pins {
-		pinmux = <APPLE_PINMUX(8, 1)>;
-	};
+	compatible = "apple,agx-g14d", "apple,agx-g14s";
 };
 
 #include "hwmon-common.dtsi"
