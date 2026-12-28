@@ -17,11 +17,8 @@
 #include <asm/barrier.h>
 #endif
 
-#include "sleep.h"
-
 struct apple_mbox;
 struct apple_rtkit;
-struct aurora_clpc_ctx;
 struct aurora_sg_cursor;
 struct aurora_sg_seek_cache;
 struct cpumask;
@@ -43,7 +40,7 @@ struct sg_table;
 extern atomic_t aurora_out_waiters;
 extern atomic64_t aurora_out_waits;
 
-/* Set while the active context runs below full effort, in shim_clpc.c. */
+/* Set while the active context runs below full effort, in shim/clpc.rs. */
 extern atomic_t aurora_m5_below_full;
 
 void __aurora_clpc_boost_for_waiter(void);
@@ -223,30 +220,5 @@ int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
 void aurora_shim_progress_notify(void *progress);
 void aurora_shim_progress_free(void *progress);
 void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n);
-
-/* shim_clpc.c: CLPC, thermal zones, fans and CPU frequency floors */
-int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
-bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
-u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
-				     u32 *max_level);
-void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
-				 bool demand_effort);
-void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
-				  u64 seen_waits);
-void aurora_shim_clpc_note_submissions(struct aurora_clpc_ctx *ctx, u32 count);
-void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
-u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
-u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx);
-int aurora_shim_zone_temp(const char *name, int *temp);
-int aurora_shim_zone_passive(const char *name, int *temp);
-int aurora_shim_fans_request(struct device *dev, unsigned int permille,
-			     unsigned int min_step_rpm);
-void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
-void *aurora_shim_feed_qos_alloc(unsigned int floor_pct);
-bool aurora_shim_feed_qos_apply(void *ctx, bool enabled);
-void aurora_shim_feed_qos_begin_stop(void *ctx);
-void aurora_shim_feed_qos_destroy(void *ctx);
-void aurora_shim_clpc_set_busy(struct aurora_clpc_ctx *ctx, u32 permille);
-void aurora_shim_clpc_clear_busy(struct aurora_clpc_ctx *ctx);
 
 #endif /* DRM_AURORA_SHIM_INTERNAL_H */
