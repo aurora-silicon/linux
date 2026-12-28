@@ -39,6 +39,7 @@
 #include "dcp_backlight.h"
 #include "dcp-announce.h"
 #include "dcp-color.h"
+#include "dcp-edr.h"
 #include "dcp-display-metadata.h"
 #include "dcp-prc-cal.h"
 #include "dcp-metadata-epoch.h"
@@ -1594,6 +1595,10 @@ struct apple_dcp {
 	struct dcp_rect v27_idle_src_rect;
 	struct dcp_rect v27_idle_dst_rect;
 	bool v27_idle_template_valid;
+	struct dcp_surface v27_idle_reg_surf;
+	struct dcp_rect v27_idle_reg_src;
+	struct dcp_rect v27_idle_reg_dst;
+	bool v27_idle_reg_valid;
 	bool v27_idle_closed;
 	unsigned long v27_idle_deadline;
 	u64 v27_idle_gen;
@@ -2712,6 +2717,12 @@ static inline u32 dcp_v27_prc_property(const struct apple_dcp *dcp)
 	    !dcp->v27_methods[dcpep_pipe_set_352].tag[0])
 		return 0;
 	return iomfb_v27_prc_property(dcp->v27_methods);
+}
+
+static inline bool dcp_v27_idle_edr_active(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->output_edr) ||
+	       READ_ONCE(dcp->edr_hm) > DCP_EDR_UNITY;
 }
 
 static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)
