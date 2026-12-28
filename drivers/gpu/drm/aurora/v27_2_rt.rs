@@ -1092,30 +1092,31 @@ pub(crate) fn tier3_push_advance(
     Ok((next, published.wrapping_add(u64::from(count))))
 }
 
-/// Selects a Tier 3 hardware compute DM queue (`0..COMP_QUEUES`) for `queue_id`.
+/// Selects a Tier 3 hardware compute DM queue (`0..in_flight.len()`) for `queue_id`.
 /// Preserves sticky affinity while a userspace queue has an in-flight compute fence,
-/// uses queue 0 when idle (single-queue fast path), and spreads concurrent queues
-/// across `1..COMP_QUEUES` picking the least-loaded slot.
+/// otherwise hashes `queue_id` across the group's queues and picks the first idle or
+/// least-loaded slot without funneling unrelated queues onto queue 0.
 pub(crate) fn tier3_pick_comp_queue(
     queue_id: u32,
     sticky_qi: Option<usize>,
-    in_flight: &[usize; COMP_QUEUES],
+    in_flight: &[usize],
     single: bool,
 ) -> usize {
-    if single {
+    let n = in_flight.len();
+    if single || n <= 1 {
         return 0;
     }
     if let Some(q) = sticky_qi {
-        return q.min(COMP_QUEUES - 1);
+        return q.min(n - 1);
     }
-    if in_flight[0] == 0 {
-        return 0;
-    }
-    let base = 1 + ((queue_id as usize) % (COMP_QUEUES - 1));
+    let base = (queue_id as usize) % n;
     let mut best = base;
     let mut best_in_flight = in_flight[base];
-    for off in 1..(COMP_QUEUES - 1) {
-        let cand = 1 + ((queue_id as usize + off) % (COMP_QUEUES - 1));
+    if best_in_flight == 0 {
+        return best;
+    }
+    for off in 1..n {
+        let cand = (base + off) % n;
         let inf = in_flight[cand];
         if inf < best_in_flight {
             best = cand;
@@ -2284,14 +2285,6 @@ impl Tier3Runtime {
 
     pub(crate) fn fs_fw_stamp_cpu(&self) -> usize {
         self.fs.fw_stamp_cpu[0]
-    }
-
-    pub(crate) fn pick_comp_queue(&self, queue_id: u32, sticky_qi: Option<usize>) -> usize {
-        let mut in_flight = [0usize; COMP_QUEUES];
-        for qi in 0..COMP_QUEUES {
-            in_flight[qi] = self.comp_slots[qi].in_flight();
-        }
-        tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight, self.soc.single_compute_queue())
     }
 
     /// Decodes a Tier 3 firmware stamp word (`stamp_seq << 8`) into its `StampSlot` sequence.
@@ -3792,16 +3785,20 @@ impl Tier3Runtime {
     }
 
     /// Submit one decoded UAPI compute command asynchronously on Tier 3 firmware 27.2.
-    /// Signals the returned `Fence` via `comp_slots[qi]` from the firmware event IRQ.
+    /// Selects the compute DM queue atomically under `self.submit` and signals the
+    /// returned `Fence` via `comp_slots[qi]` from the firmware event IRQ.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_compute(
         &self,
-        qi: usize,
+        queue_id: u32,
+        sticky_qi: &mut Option<usize>,
         vm: &Arc<Vm>,
         usc_exec_base: u64,
         decoded: &DecodedCmd,
         ts_node: &mut Option<KBox<TsDropNode>>,
         pending_db: &mut u8,
         hw_waits: &Tier3HwWaits,
+        on_pick: impl FnOnce(usize),
     ) -> Result<Tier3Submit> {
         match tier3_submit_gate(
             self.healthy.load(Ordering::Acquire),
@@ -3811,7 +3808,7 @@ impl Tier3Runtime {
             Tier3SubmitGate::Retry => return Ok(Tier3Submit::Retry),
             Tier3SubmitGate::Allow => {}
         }
-        let mut prep = self.comp_slots[qi].prepare_with_flags(true, GFP_KERNEL)?;
+        let stamp_mem = fence::StampMemory::new(GFP_KERNEL)?;
         self.drain_retired_ts();
 
         let vm_asid = vm.asid();
@@ -3831,6 +3828,17 @@ impl Tier3Runtime {
             Tier3SubmitGate::Allow => {}
         }
         self.reap_retired_locked(&mut s);
+
+        let mut in_flight = [0usize; COMP_QUEUES];
+        for (q, slot) in in_flight.iter_mut().zip(self.comp_slots.iter()) {
+            *q = slot.in_flight();
+        }
+        let qi = tier3_pick_comp_queue(
+            queue_id,
+            *sticky_qi,
+            &in_flight,
+            self.soc.single_compute_queue(),
+        );
 
         let cur_gen = self.source_gen();
         if !hw_waits.is_empty() && (hw_waits.gen() != cur_gen || self.any_wait_aborted(hw_waits)) {
@@ -3979,6 +3987,14 @@ impl Tier3Runtime {
             &mut slice_mut(&s.comp_pool.cursors)[off.cursor..off.cursor + v27_2_abi::CURSOR_STRIDE],
         );
 
+        on_pick(qi);
+        let mut prep = match self.comp_slots[qi].prepare_in(true, stamp_mem) {
+            Ok(p) => p,
+            Err(e) => {
+                s.comp_pool.state.cancel(slot);
+                return Err(e);
+            }
+        };
         let (fence, stamp_val) = match self.comp_slots[qi].push_full(
             &mut prep,
             ts_node.take(),
@@ -4085,6 +4101,7 @@ impl Tier3Runtime {
         s.comp_in_flight += 1;
         s.comp_tx_pending_mask |= bit;
         *pending_db |= TIER3_DB_COMPUTE;
+        *sticky_qi = Some(qi);
         Ok(Tier3Submit::Submitted(fence))
     }
 

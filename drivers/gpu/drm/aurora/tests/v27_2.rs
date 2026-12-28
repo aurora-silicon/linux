@@ -2352,19 +2352,25 @@ mod suite {
         // Sticky queue affinity preserves strict per-queue FIFO ordering while in flight.
         eqs!(
             v27_2_rt::tier3_pick_comp_queue(1, Some(2), &[0, 0, 4, 0], false) => 2,
-            v27_2_rt::tier3_pick_comp_queue(7, Some(99), &[0, 0, 0, 0], false) =>
-                v27_2_rt::COMP_QUEUES - 1
+            v27_2_rt::tier3_pick_comp_queue(7, Some(99), &[0, 0, 0, 0], false) => 3
         );
-        // Idle queue 0 is always picked first for single-queue locality.
-        eqs!(v27_2_rt::tier3_pick_comp_queue(5, None, &[0, 0, 0, 0], false) => 0);
-        // When queue 0 is busy, concurrent queues spread to the least-loaded queue in 1..4.
+        // Idle queues hash by queue_id without funneling unrelated queues onto queue 0.
+        eqs!(
+            v27_2_rt::tier3_pick_comp_queue(0, None, &[0, 0, 0, 0], false) => 0,
+            v27_2_rt::tier3_pick_comp_queue(1, None, &[0, 0, 0, 0], false) => 1,
+            v27_2_rt::tier3_pick_comp_queue(2, None, &[0, 0, 0, 0], false) => 2,
+            v27_2_rt::tier3_pick_comp_queue(3, None, &[0, 0, 0, 0], false) => 3,
+            v27_2_rt::tier3_pick_comp_queue(5, None, &[0, 0, 0, 0], false) => 1
+        );
+        // When a queue's hashed slot is busy, pick the first idle or least-loaded slot.
         eqs!(
             v27_2_rt::tier3_pick_comp_queue(0, None, &[1, 0, 0, 0], false) => 1,
-            v27_2_rt::tier3_pick_comp_queue(1, None, &[1, 0, 0, 0], false) => 2,
-            v27_2_rt::tier3_pick_comp_queue(2, None, &[1, 0, 0, 0], false) => 3,
+            v27_2_rt::tier3_pick_comp_queue(1, None, &[0, 1, 0, 0], false) => 2,
+            v27_2_rt::tier3_pick_comp_queue(2, None, &[0, 0, 1, 0], false) => 3,
+            v27_2_rt::tier3_pick_comp_queue(3, None, &[0, 1, 1, 1], false) => 0,
             v27_2_rt::tier3_pick_comp_queue(0, None, &[2, 3, 1, 2], false) => 2
         );
-        // M1 Pro uses queue 0 whatever is in flight.
+        // M1 Pro uses slot 0 whatever is in flight.
         eqs!(
             v27_2_rt::tier3_pick_comp_queue(1, None, &[9, 0, 0, 0], true) => 0,
             v27_2_rt::tier3_pick_comp_queue(1, Some(3), &[0, 0, 0, 1], true) => 0

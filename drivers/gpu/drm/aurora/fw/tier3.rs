@@ -93,18 +93,33 @@ impl Firmware {
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let _ = self.retire_tier3_slots_hardirq(&rt);
-        let qi = rt.pick_comp_queue(queue_id, *sticky_qi);
-        let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
-        /* Mark the event slot and PMP memory-floor busy before publishing so a fast
-         * IRQ can neither miss active_slots nor race ahead of the busy edge. */
-        self.note_slot_active(ev);
+        /* Mark PMP memory-floor busy before publishing; the chosen compute event slot
+         * is marked active inside `rt.submit_compute` once selected under the submit lock. */
         self.note_pmp_gpu_busy();
-        let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db, hw_waits);
+        let mut picked_qi = None;
+        let res = rt.submit_compute(
+            queue_id,
+            sticky_qi,
+            vm,
+            usc_exec_base,
+            decoded,
+            ts_node,
+            pending_db,
+            hw_waits,
+            |qi| {
+                picked_qi = Some(qi);
+                self.note_slot_active(crate::v27_2_rt::COMP_EVENT_SLOTS[qi]);
+            },
+        );
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
-            *sticky_qi = Some(qi);
-            self.note_slot_active(ev);
+            if let Some(qi) = picked_qi {
+                self.note_slot_active(crate::v27_2_rt::COMP_EVENT_SLOTS[qi]);
+            }
         } else {
-            self.clear_slot_if_idle(ev, &rt.comp_slot(qi));
+            if let Some(qi) = picked_qi {
+                let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
+                self.clear_slot_if_idle(ev, &rt.comp_slot(qi));
+            }
             self.maybe_clear_pmp_gpu_busy();
         }
         res
