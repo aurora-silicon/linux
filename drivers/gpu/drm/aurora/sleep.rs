@@ -103,6 +103,12 @@ pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
     supported(spec)
 }
 
+/// Whether a GPU that is `supported` can be stopped for a deep sleep now. Firmware that crashed or
+/// was given up can't be drained, so `.prepare` refuses every deep sleep until a reboot.
+pub(crate) const fn can_stop_for_deep(supported: bool, healthy: bool, stopped: bool) -> bool {
+    supported && healthy && !stopped
+}
+
 /// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
 pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
     if spec.is_tier3() {
@@ -446,6 +452,13 @@ impl StageAController {
         matches!(self.state, StageAState::Running)
     }
 
+    /// Firmware is stopped and nothing has restarted it. After a system suspend has ended this
+    /// means a dark wake parked the GPU and the sleep after it failed before `.prepare`.
+    #[inline]
+    pub(crate) const fn is_parked(&self) -> bool {
+        matches!(self.state, StageAState::Stopped { .. })
+    }
+
     /// True while the current suspend cycle entered via automatic live-client Stage C.
     #[inline]
     pub(crate) const fn is_auto_live(&self) -> bool {
@@ -537,6 +550,12 @@ impl StageAController {
         self.begin_prepare_live(via_firmware, q, cur_resume_count, false)
     }
 
+    /// Whether [`Self::begin_prepare_live`] would refuse every deep sleep, and s2idle not:
+    /// `can_stop` is its `allow_auto_live` on a GPU that hasn't crashed, see [`can_stop_for_deep`].
+    pub(crate) const fn vetoes_deep(&self, can_stop: bool) -> bool {
+        matches!(self.state, StageAState::Running | StageAState::FailedPinned { .. }) && !can_stop
+    }
+
     /// Called from `.prepare`: when `allow_auto_live` is true on `Running` during genuine
     /// firmware-driven sleep, allow live clients/VMs once active work has drained.
     pub(crate) fn begin_prepare_live(
@@ -597,6 +616,8 @@ impl StageAController {
                     Err(EBUSY)
                 }
             }
+            // The GPU is lost until the next boot. s2idle leaves it and its power domain alone.
+            StageAState::FailedPinned { .. } if !via_firmware => Ok(PrepareAction::SkipNonFirmware),
             StageAState::Quiesced { .. }
             | StageAState::Restarting { .. }
             | StageAState::FailedPinned { .. } => Err(EBUSY),

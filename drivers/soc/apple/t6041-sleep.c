@@ -1804,12 +1804,29 @@ static int t6041_sleep_begin(suspend_state_t state)
 	/* The PM core also calls .begin for s2idle when no s2idle ops are installed. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
+	/* A sleep after a hibernation image doesn't ask .deep_vetoed. No device has suspended. */
+	if (apple_sleep_panel_not_handed_over()) {
+		dev_err(t6041_sleep->dev, "refused: the internal panel was not handed over\n");
+		return -EBUSY;
+	}
 	pm_set_suspend_via_firmware();
 	return 0;
 }
 
+/* Asked before anything is frozen: a deep sleep a driver would refuse goes to s2idle. */
+static bool t6041_sleep_deep_vetoed(void)
+{
+	if (apple_sleep_panel_not_handed_over()) {
+		dev_info(t6041_sleep->dev, "deep sleep vetoed: the internal panel was not handed over\n");
+		return true;
+	}
+
+	return apple_sleep_driver_vetoes_deep(t6041_sleep->dev);
+}
+
 static const struct platform_suspend_ops t6041_sleep_ops = {
 	.valid = suspend_valid_only_mem,
+	.deep_vetoed = t6041_sleep_deep_vetoed,
 	.begin = t6041_sleep_begin,
 	.wake = t6041_sleep_wake,
 	.end = t6041_sleep_end,
@@ -2792,6 +2809,7 @@ static int t6041_sleep_probe(struct platform_device *pdev)
 	static_assert(sizeof(struct t6041_s2r_mailbox) == 4 * sizeof(u64));
 	apple_sleep_set_external_resume_mailbox(s->mbox);
 	suspend_set_ops(&t6041_sleep_ops);
+	apple_sleep_panel_default(dev);
 	dev_info(dev, "T6041 deep sleep at EL2 through aura's S2R mailbox\n");
 	return 0;
 }

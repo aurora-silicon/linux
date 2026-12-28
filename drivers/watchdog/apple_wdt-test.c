@@ -568,6 +568,60 @@ static void apple_wdt_test_sleep_handoff_wd2(struct kunit *test)
 	apple_wdt_test_sleep_handoff_mode(test, true);
 }
 
+/*
+ * Next to an SMC deadline (T6040) the sleep owns WD2 while WD1 is the running
+ * watchdog: pings feed WD1 until .suspend stops it, .resume leaves it off, and
+ * the handback starts it again. WD2, its reset route and the deadline are not
+ * apple_wdt's to touch in between.
+ */
+static void apple_wdt_test_sleep_handoff_smc_deadline(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct watchdog_device *wdd = &ctx->wdt.wdd;
+	u32 *aon;
+
+	aon = kunit_kcalloc(test, 2, sizeof(*aon), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, aon);
+	aon[0] = 0x123400d8;
+	ctx->wdt.reconfig = (void __iomem __force *)&aon[0];
+	ctx->wdt.deadline = (void __iomem __force *)&aon[1];
+
+	ctx->sleep_owned = true;
+	kunit_activate_static_stub(test, apple_wdt_sleep_owned,
+				   apple_wdt_test_sleep_owned_stub);
+
+	/* A WD1 that probe adopted: running, and not opened by user space. */
+	set_bit(WDOG_HW_RUNNING, &wdd->status);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD1_CTRL, APPLE_WDT_CTRL_RESET_EN);
+
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.ping(wdd), 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CUR_TIME, 0);
+	apple_wdt_test_check(test);
+
+	KUNIT_EXPECT_EQ(test, apple_wdt_suspend(ctx->dev), 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CTRL, 0);
+	apple_wdt_test_check(test);
+	KUNIT_EXPECT_TRUE(test, watchdog_hw_running(wdd));
+
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.ping(wdd), 0);
+	KUNIT_EXPECT_EQ(test, apple_wdt_resume(ctx->dev), 0);
+	apple_wdt_test_check(test);
+
+	apple_wdt_sleep_restore(&ctx->wdt);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_BITE_TIME,
+			      APPLE_WDT_TIMEOUT_DEFAULT * APPLE_WDT_TEST_RATE);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CTRL, APPLE_WDT_CTRL_RESET_EN);
+	apple_wdt_test_check(test);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.get_timeleft(wdd),
+			APPLE_WDT_TIMEOUT_DEFAULT);
+	KUNIT_EXPECT_EQ(test, aon[0], 0x123400d8U);
+	KUNIT_EXPECT_EQ(test, aon[1], 0U);
+
+	kunit_deactivate_static_stub(test, apple_wdt_sleep_owned);
+	ctx->wdt.reconfig = NULL;
+	ctx->wdt.deadline = NULL;
+}
+
 /* Exercise WD2 simple-reconfig start, ping, timeout, timeleft, stop, restart. */
 static void apple_wdt_test_wd2_reconfig_ops(struct kunit *test)
 {
@@ -794,6 +848,7 @@ static struct kunit_case apple_wdt_test_cases[] = {
 	KUNIT_CASE(apple_wdt_test_wd1_sleep_restore_programs_bite_time),
 	KUNIT_CASE(apple_wdt_test_sleep_handoff_wd1),
 	KUNIT_CASE(apple_wdt_test_sleep_handoff_wd2),
+	KUNIT_CASE(apple_wdt_test_sleep_handoff_smc_deadline),
 	KUNIT_CASE(apple_wdt_test_wd2_reconfig_ops),
 	KUNIT_CASE(apple_wdt_test_route_reset),
 	KUNIT_CASE(apple_wdt_test_restore_smc_deadline_unflagged_idle),

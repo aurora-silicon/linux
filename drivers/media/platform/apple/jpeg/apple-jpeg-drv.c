@@ -1360,6 +1360,11 @@ static int aj_init_queue(struct apple_jpeg_ctx *ctx, struct vb2_queue *q, u32 ty
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	q->lock = &ctx->jpeg->lock;
 	q->dev = ctx->jpeg->dev;
+	/*
+	 * The decoder also reads from the picture it writes. An imported DMA-BUF
+	 * is mapped for the queue direction only, and the DART faults the read.
+	 */
+	q->bidirectional = ctx->dec && V4L2_TYPE_IS_CAPTURE(type);
 	return vb2_queue_init(q);
 }
 
@@ -1942,6 +1947,14 @@ void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 	spin_unlock_irqrestore(&ctx->drain_lock, flags);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_dec_state);
+
+int aj_kunit_queue_init(struct apple_jpeg_ctx *ctx, bool dec,
+			struct vb2_queue *src, struct vb2_queue *dst)
+{
+	ctx->dec = dec;
+	return aj_queue_init(ctx, src, dst);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_queue_init);
 #endif
 
 static const struct of_device_id aj_of_match[] = {

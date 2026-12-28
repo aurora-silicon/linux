@@ -8,6 +8,7 @@
  * contiguous allocation the size of the program (CMA, or the buddy
  * allocator's largest order).
  */
+#include <drm/drm_mm.h>
 #include <linux/err.h>
 #include <linux/gfp.h>
 #include <linux/minmax.h>
@@ -109,6 +110,27 @@ void ane_fw_pages_free(struct page **pages, size_t size)
 	kvfree(pages);
 }
 EXPORT_SYMBOL_GPL(ane_fw_pages_free);
+
+/*
+ * A device address range between @start and @end. *@next moves past it, so an
+ * address given back is not used again before the rest of the window was: the
+ * firmware can still have what it read there before, and DART invalidation
+ * does not reach that. *@next is @start at first.
+ */
+int ane_fw_window_insert(struct drm_mm *window, struct drm_mm_node *node, size_t size,
+			 u64 start, u64 end, u64 *next)
+{
+	int ret = drm_mm_insert_node_in_range(window, node, size, SZ_16K, 0, *next, end,
+					      DRM_MM_INSERT_LOW);
+
+	if (ret == -ENOSPC)
+		ret = drm_mm_insert_node_in_range(window, node, size, SZ_16K, 0, start, end,
+						  DRM_MM_INSERT_LOW);
+	if (!ret)
+		*next = node->start + node->size;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ane_fw_window_insert);
 
 MODULE_DESCRIPTION("Discontiguous page backing for Apple Neural Engine buffers");
 MODULE_LICENSE("Dual MIT/GPL");

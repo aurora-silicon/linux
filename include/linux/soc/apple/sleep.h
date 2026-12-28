@@ -229,6 +229,16 @@ u64 apple_sleep_resume_count(void);
  * @vetoes runs under a lock that the unbind also takes: it must not take device_lock(@dev).
  */
 int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev));
+/* For the sleep drivers' .deep_vetoed: asks each of those. */
+bool apple_sleep_driver_vetoes_deep(struct device *dev);
+
+/*
+ * For the sleep drivers: the Mac has an internal panel whose display was not handed over, so a
+ * deep sleep would wake with it dark. Asked before each deep sleep, as the handoff can come late.
+ */
+bool apple_sleep_panel_not_handed_over(void);
+/* At probe, after suspend_set_ops(): s2idle is the default there, not a deep sleep. */
+void apple_sleep_panel_default(struct device *dev);
 
 /*
  * For a registered coprocessor: the last of its stop that may still refuse the sleep, run

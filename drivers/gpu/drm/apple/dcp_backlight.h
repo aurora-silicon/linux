@@ -11,19 +11,143 @@
 #include <linux/types.h>
 
 /*
+ * Levels a fade passes through are 16.16 nits (_q16): in whole nits a change
+ * from 10 to 15 would be five visible steps.  Requests and reports are whole.
+ */
+#define DCP_BL_NIT		0x10000U
+
+static inline u32 dcp_bl_nits(u32 nits_q16)
+{
+	return (nits_q16 + DCP_BL_NIT / 2) >> 16;
+}
+
+/*
+ * A new level fades in over DCP_BL_FADE_US.  Every present takes the fade's
+ * level at that moment, so DCP_BL_STEP_US only bounds how often a still
+ * screen is presented for it.
+ */
+#define DCP_BL_FADE_US		250000U
+#define DCP_BL_STEP_US		8000U
+
+/*
+ * A fade is even in lightness, the cube root of the luminance (CIE L*): even
+ * in nits, the first 16 ms from 15 to 283 nits would hold a sixth of the
+ * change the eye sees.  Lightness is 16.16, up to the cube root of U16_MAX.
+ */
+struct dcp_bl_ramp {
+	u32 from;
+	u32 to;
+	/* Times in us */
+	u64 start;
+	u32 length;
+	bool running;
+	/* The last write that set the length, 0 for none, and its target. */
+	u64 written;
+	u32 written_to;
+};
+
+static inline u32 dcp_bl_lightness(u32 nits_q16)
+{
+	u64 rest = (u64)nits_q16 << 32;
+	u32 root = 0;
+	int shift;
+
+	/* The integer cube root, bit by bit */
+	for (shift = 63; shift >= 0; shift -= 3) {
+		u64 bit;
+
+		root *= 2;
+		bit = 3 * (u64)root * (root + 1) + 1;
+		if (rest >> shift >= bit) {
+			rest -= bit << shift;
+			root++;
+		}
+	}
+	return root;
+}
+
+static inline u32 dcp_bl_luminance(u32 lightness)
+{
+	return (u64)lightness * lightness * lightness >> 32;
+}
+
+/* The lightness of a running ramp at @now */
+static inline u32 dcp_bl_ramp_at(const struct dcp_bl_ramp *ramp, u64 now)
+{
+	u64 elapsed = now > ramp->start ? now - ramp->start : 0;
+
+	if (elapsed >= ramp->length)
+		return ramp->to;
+	if (ramp->to < ramp->from)
+		return ramp->from - div_u64((ramp->from - ramp->to) * elapsed, ramp->length);
+	return ramp->from + div_u64((ramp->to - ramp->from) * elapsed, ramp->length);
+}
+
+static inline u32 dcp_bl_distance(u32 a, u32 b)
+{
+	return a > b ? a - b : b - a;
+}
+
+/*
+ * A write at @now sends the panel, now at @level_q16, to @target_q16.  One on
+ * its own starts a fade of DCP_BL_FADE_US.  One of a series (a held key, a
+ * slider, or a desktop that fades by itself with a write per frame) only
+ * moves the target.  Another whole fade from there would hold the panel back
+ * until the writes end, and add its time to theirs.  Instead:
+ *  - a target that moved slower than the panel does leaves the panel's speed;
+ *  - else the panel gets there half an interval after the next write is due,
+ *    which settles at the speed of the writes;
+ *  - writes within one step count as one, and leave the end where it is;
+ *  - no write moves the panel faster than its whole range in DCP_BL_FADE_US.
+ */
+static inline void dcp_bl_ramp_to(struct dcp_bl_ramp *ramp, u32 level_q16,
+				  u32 target_q16, u32 maximum_q16, u64 now)
+{
+	u32 from = ramp->running ? dcp_bl_ramp_at(ramp, now) : dcp_bl_lightness(level_q16);
+	u32 to = dcp_bl_lightness(target_q16);
+	u32 fastest = div_u64((u64)dcp_bl_distance(from, to) * DCP_BL_FADE_US,
+			      dcp_bl_lightness(maximum_q16));
+	u64 since = now - ramp->written;
+	u64 end = ramp->start + ramp->length;
+	u32 length;
+
+	if (!ramp->written || since >= DCP_BL_FADE_US) {
+		length = DCP_BL_FADE_US;
+	} else if (since < DCP_BL_STEP_US) {
+		length = ramp->running && end > now ? end - now : 0;
+	} else {
+		u32 span = ramp->running ? dcp_bl_distance(ramp->from, ramp->to) : 0;
+
+		length = since * 3 / 2;
+		if ((u64)dcp_bl_distance(ramp->written_to, to) * ramp->length < since * span)
+			length = div_u64((u64)dcp_bl_distance(from, to) * ramp->length, span);
+		length = min(length, DCP_BL_FADE_US);
+	}
+	/* The first step of a fade is due at once. */
+	ramp->start = !ramp->written || since >= DCP_BL_FADE_US ? now - DCP_BL_STEP_US : now;
+	if (!ramp->written || since >= DCP_BL_STEP_US) {
+		ramp->written = now;
+		ramp->written_to = to;
+	}
+	ramp->from = from;
+	ramp->to = to;
+	ramp->length = length > fastest ? length : fastest;
+	ramp->running = true;
+}
+
+/*
  * Commanded nits, independent of firmware encoding.  target is the requested
- * level and level the one presented while the panel is lit.  They differ only
- * while a fade runs; the caller supplies the fade's clock.
+ * level and level_q16 the one presented while the panel is lit.  They differ
+ * only while a fade runs; dcp_bl_fade_step() supplies its clock.
  */
 struct dcp_backlight_state {
 	u32 maximum;
 	/* Lowest level a request can reach, 0 for none: dcp_bl_set_minimum(). */
 	u32 minimum;
 	u32 target;
-	u32 level;
-	u32 fade_from;
-	u32 actual;
-	u32 sent_nits;
+	u32 level_q16;
+	u32 actual_q16;
+	u32 sent_q16;
 	/* Firmware observations confirm output; they never become user requests. */
 	u32 reported;
 	u64 sequence;
@@ -46,8 +170,9 @@ struct dcp_backlight_state {
 	bool in_flight;
 	/* Fade between lit levels instead of jumping to them. */
 	bool fade;
-	/* A fade from fade_from to target is running. */
-	bool fading;
+	/* The fade to target, and the time of its last step. */
+	struct dcp_bl_ramp ramp;
+	u64 now;
 	/*
 	 * The panel shows a level Linux knows: the loader's reported level, or
 	 * one a completed present carried.  A default used for registration
@@ -57,8 +182,10 @@ struct dcp_backlight_state {
 	bool report_valid;
 };
 
+/* The level a present carries, and the same in whole nits for reports. */
 struct dcp_backlight_present {
 	u64 sequence;
+	u32 nits_q16;
 	u32 nits;
 };
 
@@ -104,7 +231,7 @@ static inline int dcp_bl_init(struct dcp_backlight_state *state, u32 maximum,
 {
 	u32 nits;
 
-	if (!maximum || maximum > INT_MAX)
+	if (!maximum || maximum > U16_MAX)
 		return -EINVAL;
 	if (!inherited_valid && !default_valid)
 		return -ENODATA;
@@ -115,8 +242,8 @@ static inline int dcp_bl_init(struct dcp_backlight_state *state, u32 maximum,
 	*state = (struct dcp_backlight_state) {
 		.maximum = maximum,
 		.target = nits,
-		.level = nits,
-		.actual = nits,
+		.level_q16 = nits * DCP_BL_NIT,
+		.actual_q16 = nits * DCP_BL_NIT,
 		.reported = nits,
 		.ready = true,
 		.level_known = inherited_valid,
@@ -143,8 +270,8 @@ static inline int dcp_bl_set_minimum(struct dcp_backlight_state *state, u32 mini
 	state->minimum = minimum;
 	if (!state->level_known && !state->controlled && state->target < minimum) {
 		state->target = minimum;
-		state->level = minimum;
-		state->actual = minimum;
+		state->level_q16 = minimum * DCP_BL_NIT;
+		state->actual_q16 = minimum * DCP_BL_NIT;
 	}
 	return 0;
 }
@@ -164,8 +291,8 @@ static inline bool dcp_bl_seed(struct dcp_backlight_state *state, u32 nits)
 	if (!state->ready || state->controlled || nits > state->maximum)
 		return false;
 	state->target = nits;
-	state->level = nits;
-	state->actual = nits;
+	state->level_q16 = nits * DCP_BL_NIT;
+	state->actual_q16 = nits * DCP_BL_NIT;
 	state->level_known = true;
 	return true;
 }
@@ -191,7 +318,7 @@ static inline int dcp_bl_actual(const struct dcp_backlight_state *state)
 {
 	if (!state->ready)
 		return -ENODATA;
-	return state->level_known ? state->actual : state->target;
+	return state->level_known ? dcp_bl_nits(state->actual_q16) : state->target;
 }
 
 static inline bool dcp_bl_lit(const struct dcp_backlight_state *state)
@@ -201,21 +328,22 @@ static inline bool dcp_bl_lit(const struct dcp_backlight_state *state)
 
 static inline u32 dcp_bl_effective(const struct dcp_backlight_state *state)
 {
-	return dcp_bl_lit(state) ? state->level : 0;
+	return dcp_bl_lit(state) ? dcp_bl_nits(state->level_q16) : 0;
 }
 
 /* Stop a running fade and present the target directly. */
 static inline void dcp_bl_jump(struct dcp_backlight_state *state)
 {
-	state->fading = false;
-	state->level = state->target;
+	state->ramp = (struct dcp_bl_ramp) {};
+	state->level_q16 = state->target * DCP_BL_NIT;
 	state->dirty = true;
 }
 
 /*
  * With fades enabled, a new level for a panel that stays lit at a known level
- * starts a fade from the level presented last; dcp_bl_fade_step() moves it.
- * Blanking, unblanking and a level the panel may not show still jump.
+ * starts a fade from the level presented last, or moves the target of the one
+ * that runs, at the time of the last dcp_bl_fade_step().  Blanking, unblanking
+ * and a level the panel may not show still jump.
  */
 static inline int dcp_bl_request(struct dcp_backlight_state *state, u32 nits,
 				 bool core_blank, bool suspended)
@@ -265,47 +393,60 @@ static inline int dcp_bl_request(struct dcp_backlight_state *state, u32 nits,
 		state->suspended = suspended;
 		/* With no hint, the reporting target is the first fade's origin. */
 		if (state->fade && (state->level_known || state->preserve_inherited) && was_lit &&
-		    dcp_bl_lit(state) && state->level != nits) {
-			state->fade_from = state->level;
-			state->fading = true;
-		} else {
+		    dcp_bl_lit(state) && state->level_q16 != nits * DCP_BL_NIT)
+			dcp_bl_ramp_to(&state->ramp, state->level_q16, nits * DCP_BL_NIT,
+				       state->maximum * DCP_BL_NIT, state->now);
+		else
 			dcp_bl_jump(state);
-		}
 	}
 	return 0;
 }
 
 /*
- * Move a running fade to @elapsed of @duration, in any one unit.  The level
- * follows a straight line from the level presented when the fade started,
- * and the last step is the target itself.  Returns true while the fade runs.
+ * The level of a fade to @target_q16 at @now, for a panel at @level_q16.  The
+ * last step is the target itself.  The others stay at a nit or more, as levels
+ * between 0 and 1 were never sent, and a step finer than any the panel's DAC
+ * takes (1/512, it has eight bits per octave) is left for the next one.
  */
-static inline bool dcp_bl_fade_step(struct dcp_backlight_state *state,
-				    u32 elapsed, u32 duration)
+static inline u32 dcp_bl_ramp_step(struct dcp_bl_ramp *ramp, u32 level_q16,
+				   u32 target_q16, u64 now)
 {
-	u32 from = state->fade_from, to = state->target, level;
+	u32 next;
 
-	if (!state->fading)
-		return false;
-	if (elapsed >= duration) {
-		level = to;
-		state->fading = false;
-	} else if (to >= from) {
-		level = from + div_u64(mul_u32_u32(to - from, elapsed), duration);
-	} else {
-		level = from - div_u64(mul_u32_u32(from - to, elapsed), duration);
+	if (now >= ramp->start + ramp->length) {
+		ramp->running = false;
+		return target_q16;
 	}
-	if (state->level != level) {
-		state->level = level;
+	next = dcp_bl_luminance(dcp_bl_ramp_at(ramp, now));
+	if (next < DCP_BL_NIT)
+		next = DCP_BL_NIT;
+	return dcp_bl_distance(next, level_q16) < level_q16 >> 9 ? level_q16 : next;
+}
+
+/* Move a running fade on to @now, in us.  Returns true while the fade runs. */
+static inline bool dcp_bl_fade_step(struct dcp_backlight_state *state, u64 now)
+{
+	u32 level;
+
+	state->now = now;
+	if (!state->ramp.running)
+		return false;
+	level = dcp_bl_ramp_step(&state->ramp, state->level_q16,
+				 state->target * DCP_BL_NIT, now);
+	if (state->level_q16 != level) {
+		state->level_q16 = level;
 		state->dirty = true;
 	}
-	return state->fading;
+	return state->ramp.running;
 }
 
 static inline int dcp_bl_dpms(struct dcp_backlight_state *state, bool on)
 {
-	if (!state->ready)
+	if (!state->ready) {
+		/* Kept for the registration: dcp_bl_start_off(). */
+		state->dpms_off = !on;
 		return -ENODATA;
+	}
 	state->controlled = true;
 	state->retries = 0;
 	if (state->dpms_off != !on) {
@@ -313,6 +454,19 @@ static inline int dcp_bl_dpms(struct dcp_backlight_state *state, bool on)
 		dcp_bl_jump(state);
 	}
 	return 0;
+}
+
+/*
+ * The CRTC went off before the level was registered, as at a start with the
+ * lid closed.  The panel is dark, and no present will say so: that needs the
+ * CRTC on.  So the level is known, 0, and the target waits for DPMS on.
+ */
+static inline void dcp_bl_start_off(struct dcp_backlight_state *state)
+{
+	state->controlled = true;
+	state->dpms_off = true;
+	state->actual_q16 = 0;
+	state->level_known = true;
 }
 
 /*
@@ -375,6 +529,13 @@ static inline bool dcp_bl_resend(struct dcp_backlight_state *state)
 	return true;
 }
 
+static inline void dcp_bl_present_level(struct dcp_backlight_present *present,
+					u32 nits_q16)
+{
+	present->nits_q16 = nits_q16;
+	present->nits = dcp_bl_nits(nits_q16);
+}
+
 /*
  * Called by the single outbound queue, with a pinned, accepted scanout or a
  * prepared replacement. Soft-off never releases it. A brightness-only present
@@ -394,8 +555,8 @@ static inline int dcp_bl_prepare(struct dcp_backlight_state *state,
 	state->controlled = true;
 	state->in_flight = true;
 	state->dirty = false;
-	state->sent_nits = dcp_bl_effective(state);
-	present->nits = state->sent_nits;
+	state->sent_q16 = dcp_bl_lit(state) ? state->level_q16 : 0;
+	dcp_bl_present_level(present, state->sent_q16);
 	present->sequence = ++state->sequence;
 	return 0;
 }
@@ -412,7 +573,7 @@ static inline bool dcp_bl_complete(struct dcp_backlight_state *state,
 		return false;
 	state->in_flight = false;
 	if (accepted) {
-		state->actual = state->sent_nits;
+		state->actual_q16 = state->sent_q16;
 		state->retries = 0;
 		state->level_known = true;
 	} else {
@@ -430,7 +591,7 @@ static inline int dcp_bl_reported_actual(const struct dcp_backlight_state *state
 {
 	if (strict && !state->level_known)
 		return -ENODATA;
-	return state->actual;
+	return dcp_bl_nits(state->actual_q16);
 }
 
 /* A refused level that has used up its deferred presents. */
@@ -544,12 +705,13 @@ static inline int dcp_bl_presented_actual(const struct dcp_bl_presented *present
 
 struct apple_dcp;
 
-void dcp_backlight_presented(struct apple_dcp *dcp, u32 nits);
+void dcp_backlight_presented(struct apple_dcp *dcp, u32 nits_q16);
+bool dcp_backlight_take(struct apple_dcp *dcp);
 
 void dcp_backlight_desktop_power(struct apple_dcp *dcp, bool on);
-u32 dcp_backlight_desktop_nits(struct apple_dcp *dcp);
+u32 dcp_backlight_desktop_level(struct apple_dcp *dcp);
 bool dcp_backlight_desktop_prepare(struct apple_dcp *dcp, u32 id,
-				   bool have_surface, u32 *nits);
+				   bool have_surface, u32 *nits_q16);
 void dcp_backlight_desktop_finish(struct apple_dcp *dcp, u32 id,
 				  bool reply, bool accepted);
 void dcp_backlight_s2r_restore(struct apple_dcp *dcp);

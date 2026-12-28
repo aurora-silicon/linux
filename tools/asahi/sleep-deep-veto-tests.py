@@ -17,11 +17,13 @@ MUTATIONS = {
     # The PM core takes deep sleep whatever the platform says.
     "core-ignores-veto": ("pm_suspend", "state = PM_SUSPEND_TO_IDLE;", ";"),
     # Only the sleep driver's own check counts, no driver's veto.
-    "drivers-ignored": ("apple_sleep_deep_vetoed", "veto->vetoes(veto->dev)", "false"),
+    "drivers-ignored": ("apple_sleep_driver_vetoes_deep", "veto->vetoes(veto->dev)", "false"),
     # Lost S2R mailbox after cold hibernate restore is not vetoed before .begin.
     "mbox-lost-ignored": ("apple_sleep_deep_vetoed", "READ_ONCE(s->mbox_lost)", "false"),
     # SoCs that require apple_sep skip the pre-freeze deep veto while unbound.
     "enclave-missing-ignored": ("sleep_enclave_missing_for", "!bound", "false"),
+    # An internal panel that was not handed over goes dark in a deep sleep all the same.
+    "panel-ignored": ("sleep_panel_refuses", "apple_sleep_panel_not_handed_over()", "false"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
     # A failed M1 PMP recovery is known before tasks freeze.
@@ -55,6 +57,8 @@ functions |= {
         "apple_sleep_enclave_bound",
         "apple_sleep_deep_veto_drop",
         "devm_apple_sleep_deep_veto",
+        "apple_sleep_driver_vetoes_deep",
+        "sleep_panel_refuses",
         "apple_sleep_deep_vetoed",
     )
 }
@@ -85,6 +89,17 @@ for table in ("apple_sleep_ops", "apple_sleep_early_ops"):
         re.M | re.S,
     )
     assert body and ".deep_vetoed = apple_sleep_deep_vetoed," in body[1], table
+
+# The M4 Max has a table of its own, which asks the same drivers.
+t6041 = (root / "drivers/soc/apple/t6041-sleep.c").read_text()
+body = re.search(
+    r"^static const struct platform_suspend_ops t6041_sleep_ops = \{(.*?)^\};", t6041, re.M | re.S
+)
+assert body and ".deep_vetoed = t6041_sleep_deep_vetoed," in body[1], "t6041_sleep_ops"
+assert "return apple_sleep_driver_vetoes_deep(" in function(t6041, "t6041_sleep_deep_vetoed")
+# It asks for the panel too, and again for a sleep that doesn't go through pm_suspend().
+for name in ("t6041_sleep_deep_vetoed", "t6041_sleep_begin"):
+    assert "if (apple_sleep_panel_not_handed_over()) {" in function(t6041, name), name
 
 # Only a port that a deep sleep takes down, and whose own driver stops it, asks.
 assert re.search(

@@ -11,6 +11,7 @@ struct apple_clpc_gpu;
 struct apple_clpc_ane;
 
 #if IS_REACHABLE(CONFIG_APPLE_CLPC)
+int apple_clpc_smc_profile(const struct device_node *smc, bool *high_power);
 int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out);
 bool apple_clpc_gpu_has_demand(const struct apple_clpc_gpu *gpu);
 void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active);
@@ -27,6 +28,11 @@ int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out);
 void apple_clpc_ane_set_active(struct apple_clpc_ane *ane, bool active);
 void apple_clpc_ane_put(struct apple_clpc_ane *ane);
 #else
+static inline int apple_clpc_smc_profile(const struct device_node *smc, bool *high_power)
+{
+	return -ENODEV;
+}
+
 static inline int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 {
 	*out = NULL;
