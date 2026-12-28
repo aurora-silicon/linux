@@ -133,33 +133,6 @@ config APPLE_MAILBOX
 
 	  Say Y here if you have an Apple SoC.
 
-config APPLE_MCC_BOOT_DMA
-	bool
-
-config APPLE_MCC
-	tristate "Apple T8140, T6040 and T6050 system level cache"
-	select APPLE_MCC_BOOT_DMA
-	depends on ARCH_APPLE || COMPILE_TEST
-	depends on OF
-	default ARCH_APPLE
-	help
-	  The boot firmware of the Apple T8140, T6040 and T6050 SoCs enables
-	  the system level cache without letting it allocate. This driver
-	  allows allocation once the devices that took over DMA from the
-	  bootloader are bound.
-
-	  Say 'y' or 'm' here if you have an Apple T8140, T6040 or T6050 SoC.
-
-config APPLE_MCC_KUNIT_TEST
-	bool "KUnit tests for Apple MCC allocation and unwind" if !KUNIT_ALL_TESTS
-	depends on APPLE_MCC=y && KUNIT=y
-	default KUNIT_ALL_TESTS
-	help
-	  Test allocation failure after a plane has been enabled, and cache
-	  handoff on shutdown, using simulated registers. Verify that failure
-	  also cleans up the plane whose state is uncertain. These tests do not
-	  access physical hardware and are only useful for kernel developers.
-
 config APPLE_PMGR_MISC
 	tristate "Apple SoC PMGR miscellaneous support"
 	depends on PM
@@ -193,16 +166,6 @@ config APPLE_PMGR_FABRIC_KUNIT_TEST
 	  tree lookup of the governor's bandwidth voters, on simulated
 	  registers and a test device tree fragment. No hardware is accessed;
 	  only useful for kernel developers.
-
-config APPLE_CLUSTER_PWRGATE
-	bool "Apple SoC CPU cluster power gates"
-	depends on OF
-	default ARCH_APPLE
-	help
-	  Sets the power-gate enable of each CPU cluster the device tree
-	  lists, early in boot. Without it, a core that the boot loader
-	  started and PMGR never powered on, such as the boot CPU, only
-	  clock-gates in WFI.
 
 config APPLE_SOC_SLEEP
 	bool "Apple SoC system sleep at EL2"

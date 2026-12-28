@@ -389,6 +389,11 @@
 #include "t8142-j704-usb4.dtsi"
 #include "t8142-j813-dpaudio.dtsi"
 
+&isp {
+	/* J704 ADT /arm-io/isp sensor-type */
+	apple,platform-id = <0x3a>;
+};
+
 /* Touch ID uses SPI2, with power on NUB GPIO 36 and data ready on AP GPIO 200. */
 &pmgr {
 	ps_spi2: power-controller@440 {

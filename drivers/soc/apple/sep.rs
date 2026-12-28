@@ -425,6 +425,11 @@ struct SepData {
     /// The enclave didn't answer a sleep request or a wake this boot: no deep sleep until a
     /// reboot, as a commit over a running enclave resets the SoC.
     sleep_unanswered: Atomic<bool>,
+    /// A key-store, Touch ID, boot-policy or control request got no answer this boot, so a deep
+    /// sleep asks first whether the enclave still answers.
+    left_unanswered: Atomic<bool>,
+    /// The enclave answered a NOP at bring-up.
+    nop_answered: Atomic<bool>,
 
     #[pin]
     ool_xarm: Mutex<Option<OolPair>>,
@@ -831,8 +836,8 @@ struct SepData {
     rx: rxring::RxRing,
 
     rx_count: Atomic<u64>,
-    settle_mark: Atomic<u64>,
-    settle_idle_ticks: Atomic<u64>,
+    last_rx_ns: Atomic<u64>,
+    settle_start_ns: Atomic<u64>,
 
     registered: Atomic<bool>,
 
@@ -1139,6 +1144,8 @@ impl SepData {
                 sleep_rx_held: Atomic::new(false),
                 sleep_at_suspend: Atomic::new(false),
                 sleep_unanswered: Atomic::new(false),
+                left_unanswered: Atomic::new(false),
+                nop_answered: Atomic::new(false),
                 ool_xarm <- new_mutex!(Some(ool_xarm)),
                 ool_sbio <- new_mutex!(Some(ool_sbio)),
                 ool_sks <- new_mutex!(Some(ool_sks)),
@@ -1248,8 +1255,8 @@ impl SepData {
                 rng_survey_attempts: Atomic::new(0),
                 rx: rxring::RxRing::new(),
                 rx_count: Atomic::new(0),
-                settle_mark: Atomic::new(0),
-                settle_idle_ticks: Atomic::new(0),
+                last_rx_ns: Atomic::new(0),
+                settle_start_ns: Atomic::new(shim::monotonic_ns()),
                 registered: Atomic::new(false),
                 shutting_down: Atomic::new(false),
                 capture_epoch: Atomic::new(0),
@@ -1601,6 +1608,9 @@ impl SepData {
     fn drain(&self) -> u32 {
         let mut n: u32 = 0;
         while let Some(msg) = self.rx.pop() {
+            // Stamp before dispatch so a settle tick that observes an endpoint
+            // registered by `dispatch` cannot pair it with a stale `last_rx_ns`.
+            self.last_rx_ns.store(shim::monotonic_ns(), Release);
             self.dispatch(msg);
             n += 1;
         }
@@ -1992,6 +2002,7 @@ impl platform::Driver for SepDriver {
         }
 
         if data.registered.load(Relaxed) {
+            data.settle_start_ns.store(shim::monotonic_ns(), Release);
             SepData::arm_settle(&data);
         }
 

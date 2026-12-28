@@ -65,7 +65,8 @@ impl Completion {
         accepted && !expired
     }
 
-    /// Success is deliverable only after the worker releases capture ownership.
+    /// A completed result is deliverable only after the worker releases its
+    /// capture ownership and queue state.
     pub(crate) fn retire(&self) {
         self.retired.store(true, Release);
         self.changed.wake();
@@ -92,20 +93,46 @@ impl Completion {
     pub(crate) fn wait_ready(&self) -> Result {
         loop {
             let sequence = self.changed.sequence();
-            {
+            let wait_deadline = {
                 let mut phase = self.phase.lock();
                 if crate::shim::monotonic_ns() >= self.deadline_ns {
                     phase.expire();
                 }
                 if phase.ready()
-                    && (!matches!(*phase, State::Complete(Ok(_))) || self.retired.load(Acquire))
+                    && (!matches!(*phase, State::Complete(_)) || self.retired.load(Acquire))
                 {
                     return Ok(());
                 }
-            }
-            if let Err(error) = self.changed.wait(sequence, self.deadline_ns) {
+                if matches!(*phase, State::Complete(Err(_))) {
+                    u64::MAX
+                } else {
+                    self.deadline_ns
+                }
+            };
+            if let Err(error) = self.changed.wait(sequence, wait_deadline) {
                 let _ = self.cancel(error);
                 return Ok(());
+            }
+        }
+    }
+
+    pub(crate) fn check_live(&self) -> Result {
+        let phase = self.phase.lock();
+        match *phase {
+            State::Pending => {
+                if crate::shim::monotonic_ns() >= self.deadline_ns {
+                    Err(ETIMEDOUT)
+                } else {
+                    Ok(())
+                }
+            }
+            State::Abandoned(reason) | State::Complete(Err(reason)) => Err(reason),
+            State::Complete(Ok(_)) | State::Claimed => {
+                if crate::shim::monotonic_ns() >= self.deadline_ns {
+                    Err(ETIMEDOUT)
+                } else {
+                    Err(ECANCELED)
+                }
             }
         }
     }
@@ -189,14 +216,7 @@ impl Request {
         self.completion.is_live()
     }
     pub(crate) fn check_live(&self) -> Result {
-        if self.is_live() {
-            return Ok(());
-        }
-        Err(if crate::shim::monotonic_ns() >= self.data.deadline_ns {
-            ETIMEDOUT
-        } else {
-            ECANCELED
-        })
+        self.completion.check_live()
     }
     pub(crate) fn complete(&self, result: Result<Output>) {
         self.completion.complete(result);
@@ -239,5 +259,62 @@ mod request_ids_tests {
         // An earlier, smaller cancel does not lower the mark.
         assert_eq!(ids.cancel_ahead(3), Ok(false));
         assert_eq!(ids.admit(6), Ok(()));
+    }
+
+    #[test]
+    fn check_live_preserves_abandon_and_error_reasons() {
+        let live = Completion::new(u64::MAX).unwrap();
+        assert_eq!(live.check_live(), Ok(()));
+
+        let expired = Completion::new(0).unwrap();
+        assert_eq!(expired.check_live(), Err(ETIMEDOUT));
+
+        for reason in [ENODEV, EKEYREVOKED, EKEYEXPIRED, ECANCELED] {
+            let abandoned = Completion::new(u64::MAX).unwrap();
+            assert_eq!(abandoned.cancel(reason), Ok(()));
+            assert_eq!(abandoned.check_live(), Err(reason));
+        }
+
+        // Terminal abandon reason survives even after deadline passes.
+        let abandoned_past = Completion::new(0).unwrap();
+        assert_eq!(abandoned_past.cancel(ENODEV), Ok(()));
+        assert_eq!(abandoned_past.check_live(), Err(ENODEV));
+
+        let failed = Completion::new(u64::MAX).unwrap();
+        assert!(failed.complete(Err(EACCES)));
+        assert_eq!(failed.check_live(), Err(EACCES));
+
+        let succeeded = Completion::new(u64::MAX).unwrap();
+        assert!(succeeded.complete(Ok(Output::Authenticated)));
+        assert_eq!(succeeded.check_live(), Err(ECANCELED));
+    }
+
+    #[test]
+    fn error_completion_waits_for_retire_while_claim_keeps_error() {
+        let queue = kernel::workqueue::OwnedQueue::new_ordered(c"sep_req_test").unwrap();
+
+        for deadline in [u64::MAX, 0] {
+            let done = Completion::new(deadline).unwrap();
+            assert_eq!(done.complete(Err(EACCES)), deadline == u64::MAX);
+            // Interrupted waiters calling claim() before retire() must still
+            // receive the terminal error rather than EAGAIN.
+            assert_eq!(done.claim().err(), Some(EACCES));
+
+            let observed_retire = Arc::new(Atomic::new(false), GFP_KERNEL).unwrap();
+            let done_w = done.clone();
+            let flag_w = observed_retire.clone();
+            queue
+                .try_spawn(GFP_KERNEL, move || {
+                    kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
+                    flag_w.store(true, Release);
+                    done_w.retire();
+                })
+                .unwrap();
+
+            assert_eq!(done.wait_ready(), Ok(()));
+            assert!(observed_retire.load(Acquire));
+            assert_eq!(done.claim().err(), Some(EACCES));
+        }
+        queue.drain();
     }
 }

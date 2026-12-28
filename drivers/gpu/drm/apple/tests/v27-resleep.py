@@ -6,8 +6,8 @@ import os
 import subprocess
 import tempfile
 
-source = (Path(__file__).resolve().parents[1] / "dcp-v27-sleep.inc").read_text()
-start = source.index("static int dcp_v27_early_suspend(")
+source = (Path(__file__).resolve().parents[1] / "dcp-v27-sleep.c").read_text()
+start = source.index("int dcp_v27_early_suspend(struct apple_dcp *dcp)\n{")
 body = source[source.index("\n\tunsigned int busy;", start):source.index("\nundo:", start)]
 # Skip the hardware-specific preconditions. The DCP is closed and A500 succeeded.
 body = body[:body.index("\n\t/*")] + body[body.index("\n\t/* What the firmware sends"):]
