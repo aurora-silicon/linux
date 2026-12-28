@@ -281,6 +281,13 @@ static void apple_pmp_critical_dump(const struct apple_pmp_snapshot *snapshot,
 	assert(0);
 }
 
+static void apple_pmp_note_zero(const struct apple_pmp_snapshot *s, bool held,
+				bool cpus_idle, bool die_idle)
+{
+	assert(pmp_thermal.lock.locked == 1);
+	(void)s; (void)held; (void)cpus_idle; (void)die_idle;
+}
+
 static void apple_pmp_gpu_publish(const void *s, u64 epoch, unsigned int level, u64 ns)
 {
 	(void)s; (void)epoch; (void)level;

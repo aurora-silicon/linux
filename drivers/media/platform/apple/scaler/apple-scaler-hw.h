@@ -285,6 +285,7 @@ int asc_kunit_msr23_prepare_job(struct apple_scaler_ctx *ctx,
 				struct msr23_job *job);
 void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool started);
 bool asc_kunit_msr23_started(struct apple_scaler *asc);
+bool asc_kunit_msr23_held(struct apple_scaler *asc);
 void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 #endif
 

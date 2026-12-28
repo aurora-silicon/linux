@@ -139,6 +139,28 @@ pub(crate) const fn is_sksm_render_qid(qid: u32) -> bool {
                     + 2 * (SKSM_RENDER_GRAPH_SLOTS as u32 - SKSM_LOW_RENDER_PAIRS))
 }
 
+#[inline]
+pub(crate) const fn j813_fragment_token(fs_qid: u32, kick_ts: u64) -> u64 {
+    ((fs_qid as u64) << 40) | (kick_ts & ((1u64 << 40) - 1))
+}
+
+#[inline]
+pub(crate) const fn j813_fragment_qid(token: u64) -> Option<u32> {
+    if token == 0 { None } else { Some((token >> 40) as u32) }
+}
+
+/// Clears `last` if it references a QID in `qid_mask`, returning whether it was cleared.
+#[inline]
+pub(crate) fn j813_clear_last_fragment_mask(last: &mut u64, qid_mask: u128) -> bool {
+    if let Some(qid) = j813_fragment_qid(*last) {
+        if qid < u128::BITS && (qid_mask & (1u128 << qid)) != 0 {
+            *last = 0;
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IdleFlEntry {
     pub(crate) ta_qid: u32,
@@ -147,6 +169,15 @@ pub(crate) struct IdleFlEntry {
     pub(crate) fl_slot: u32,
     pub(crate) ta_prod: u32,
     pub(crate) fs_prod: u32,
+    pub(crate) stamp: u64,
+    pub(crate) rgen: u64,
+}
+
+#[inline]
+pub(crate) const fn idle_fl_entry_retired(
+    retired: u64, settled_unfinished: bool, stamp: u64, cur_rgen: u64, entry_rgen: u64,
+) -> bool {
+    stamp != 0 && cur_rgen == entry_rgen && !settled_unfinished && retired >= stamp
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -182,17 +213,32 @@ impl IdleFlTable {
         }
     }
 
-    pub(crate) fn queue_armed_if(&mut self, mut is_idle: impl FnMut(u32) -> bool) -> bool {
+    pub(crate) fn queue_armed_if(
+        &mut self, mut is_ready: impl FnMut(&IdleFlEntry) -> bool,
+    ) -> bool {
         let mut queued = false;
         for slot in &mut self.slots {
             if let IdleFlSlot::Armed(entry) = *slot {
-                if is_idle(entry.fs_qid) {
+                if is_ready(&entry) {
                     *slot = IdleFlSlot::Queued(entry);
                     queued = true;
                 }
             }
         }
         queued
+    }
+
+    pub(crate) fn cancel_fs_qid(&mut self, fs_qid: u32) {
+        for slot in &mut self.slots {
+            match *slot {
+                IdleFlSlot::Armed(entry) | IdleFlSlot::Queued(entry)
+                    if entry.fs_qid == fs_qid =>
+                {
+                    *slot = IdleFlSlot::Inactive;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn begin_next_queued(&mut self) -> Option<(u32, IdleFlEntry)> {
@@ -828,6 +874,31 @@ impl Firmware {
         }
     }
 
+    pub(crate) fn clear_j813_last_fragment(&self) {
+        if self.spec.is_j813_forms() {
+            *self.j813_last_fragment.lock() = 0;
+        }
+    }
+
+    pub(crate) fn clear_j813_last_fragment_mask(&self, qid_mask: u128) {
+        if self.spec.is_j813_forms() && qid_mask != 0 {
+            let mut last = self.j813_last_fragment.lock();
+            let _ = j813_clear_last_fragment_mask(&mut last, qid_mask);
+        }
+    }
+
+    pub(crate) fn clear_j813_last_fragment_qid(&self, fs_qid: u32) {
+        if fs_qid < u128::BITS {
+            self.clear_j813_last_fragment_mask(1u128 << fs_qid);
+        }
+    }
+
+    pub(crate) fn cancel_idle_fl_for_fs_qid(&self, fs_qid: u32) {
+        if sksm_idle_render_freelist_release(self.spec) {
+            self.idle_fl.lock().cancel_fs_qid(fs_qid);
+        }
+    }
+
     pub(crate) fn clear_idle_fl_slots(&self) {
         self.idle_fl.lock().clear_all();
     }
@@ -865,20 +936,31 @@ impl Firmware {
     pub(super) fn run_idle_fl_releases(&self) {
         if !sksm_idle_render_freelist_release(self.spec)
             || !self.is_healthy()
+            || self.is_classic_recovering()
             || self.sksm_parked.load(Ordering::Acquire)
         {
             return;
         }
         let _post = self.idle_fl_post.lock();
         loop {
-            if !self.is_healthy() || self.sksm_parked.load(Ordering::Acquire) { break; }
+            if !self.is_healthy()
+                || self.is_classic_recovering()
+                || self.sksm_parked.load(Ordering::Acquire)
+            {
+                break;
+            }
             let next = self.idle_fl.lock().begin_next_queued();
             let Some((slot_id, entry)) = next else { break; };
-            let ready = !self.active_slots.is_set(entry.fs_qid)
+            let retired = {
+                let slots = self.slots.lock();
+                self.idle_fl_slot_retired_locked(&slots, &entry)
+            };
+            let ready = retired
                 && self.sksm_render_queues_consumed(
                     entry.ta_qid, entry.fs_qid, entry.ta_prod, entry.fs_prod,
                 )
-                && !self.active_slots.is_set(entry.fs_qid);
+                && !self.active_slots.is_set(entry.fs_qid)
+                && !self.is_classic_recovering();
             let posted = if ready {
                 match self.sksm_devctl_publish_ring(false, |r| {
                     put_u32(r, 0x00, abi::DEVCTL_FREELIST_RELEASE);

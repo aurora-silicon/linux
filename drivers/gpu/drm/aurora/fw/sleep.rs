@@ -414,6 +414,8 @@ impl Firmware {
         to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
         self.stage_a_hold_quarantine();
         self.clear_idle_fl_slots();
+        self.clear_j813_last_fragment();
+        self.sksm_wedge.lock().reset();
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
         self.killed_sched_pages.lock().pages.clear();

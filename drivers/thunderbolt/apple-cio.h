@@ -379,7 +379,6 @@ struct apple_nhi {
 	/* DP IN analog/AUX: poll adapter CS after the tunnel is up. */
 	struct delayed_work dp_aux_work;
 	u8 dp_in_port;
-	u32 analog_base;
 	u32 dp_in_cs[14];
 	bool dp_aux_armed;
 	unsigned int dp_aux_polls;

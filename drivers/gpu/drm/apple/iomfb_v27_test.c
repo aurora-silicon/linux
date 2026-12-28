@@ -1495,7 +1495,7 @@ static struct apple_dcp *v27_opaque_x_dcp(struct kunit *test, const char *compat
 	return dcp;
 }
 
-/* Only a firmware 27 panel with a known id and an A352 ID sends one. */
+/* Only a firmware 27 pipe with a known id and an A352 ID sends one. */
 static void v27_opaque_x_id_gate_test(struct kunit *test)
 {
 	struct apple_dcp *dcp;
@@ -1515,6 +1515,11 @@ static void v27_opaque_x_id_gate_test(struct kunit *test)
 	}
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
 	dcp->panel_identity = NULL;
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+	/* External processors flagged xrgb_x_alpha send 0x4f without panel_identity. */
+	dcp->hw.external_processor = true;
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+	dcp->xrgb_x_alpha = false;
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
 
 	/* Only panels whose firmware is known to blend X as alpha. */

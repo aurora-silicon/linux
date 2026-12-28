@@ -1268,6 +1268,7 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 			 slot, sess->done_count);
 		return;
 	}
+	sess->answer_time = max(sess->answer_time, jiffies - sess->progress);
 	sess->progress = jiffies;
 	s->status = reply->status;
 	if (apple_ave_dma_fault_sync(ave->dma_faults) != s->dma_faults) {
@@ -1850,16 +1851,23 @@ bool ave_sess_stalled(struct ave_session *sess)
 /*
  * With B-frames the firmware keeps frames until later ones arrive. A client
  * that waits for each coded frame before sending the next (ffmpeg's
- * v4l2m2m encoder does) would wait forever. When frames are held and no
- * input came for a while, a Complete makes the firmware code what it holds,
- * as macOS does after the first frame.
+ * v4l2m2m encoder does) would wait forever. When frames are held and nothing
+ * was sent or answered for a while, a Complete makes the firmware code what it
+ * holds, as macOS does after the first frame.
+ *
+ * A large frame can take longer than AVE_STARVE_MS to code. Wait for twice the
+ * longest answer so far, so that a firmware still coding is left alone.
  */
-#define AVE_STARVE_MS 50
+#define AVE_STARVE_MS		50
+#define AVE_STARVE_MAX_MS	250
 
 bool ave_sess_starved(struct ave_session *sess)
 {
-	return sess->busy && !sess->nudged && sess->handed &&
-	       time_after(jiffies, sess->last_sent + msecs_to_jiffies(AVE_STARVE_MS));
+	unsigned long wait = clamp(2 * sess->answer_time, msecs_to_jiffies(AVE_STARVE_MS),
+				   msecs_to_jiffies(AVE_STARVE_MAX_MS));
+
+	return sess->p.bframes && sess->busy && !sess->nudged && sess->handed &&
+	       time_after(jiffies, sess->progress + wait);
 }
 
 #if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_VIDEO_APPLE_AVE_KUNIT_TEST) && !defined(MODULE)
@@ -2248,7 +2256,40 @@ static void ave_sess_reply_done_fifo_cap_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->ready), AVE_MAX_SLOTS + 1);
 }
 
+/* Held frames are flushed after a pause, but not while a large one is coded. */
+static void ave_sess_starved_test(struct kunit *test)
+{
+	struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	sess->busy = 1;
+	sess->handed = true;
+	sess->p.bframes = 3;
+	sess->progress = jiffies - msecs_to_jiffies(2 * AVE_STARVE_MS);
+	KUNIT_EXPECT_TRUE(test, ave_sess_starved(sess));
+
+	/* Frames take 60 ms: 100 ms without an answer is no pause yet. */
+	sess->answer_time = msecs_to_jiffies(60);
+	KUNIT_EXPECT_FALSE(test, ave_sess_starved(sess));
+	sess->progress = jiffies - msecs_to_jiffies(3 * AVE_STARVE_MS);
+	KUNIT_EXPECT_TRUE(test, ave_sess_starved(sess));
+
+	/* One slow answer must not hold frames back for good. */
+	sess->answer_time = msecs_to_jiffies(5000);
+	KUNIT_EXPECT_FALSE(test, ave_sess_starved(sess));
+	sess->progress = jiffies - msecs_to_jiffies(2 * AVE_STARVE_MAX_MS);
+	KUNIT_EXPECT_TRUE(test, ave_sess_starved(sess));
+
+	/* One Complete per pause, and none when no frame can be held. */
+	sess->nudged = true;
+	KUNIT_EXPECT_FALSE(test, ave_sess_starved(sess));
+	sess->nudged = false;
+	sess->p.bframes = 0;
+	KUNIT_EXPECT_FALSE(test, ave_sess_starved(sess));
+}
+
 static struct kunit_case ave_sess_kunit_cases[] = {
+	KUNIT_CASE(ave_sess_starved_test),
 	KUNIT_CASE(ave_sess_dump_bounds_test),
 	KUNIT_CASE(ave_sess_output_bounds_test),
 	KUNIT_CASE(ave_sess_mctf_borrow_rollback_test),

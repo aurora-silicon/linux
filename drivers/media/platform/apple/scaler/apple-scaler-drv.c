@@ -1504,6 +1504,7 @@ static int asc_identify(struct apple_scaler *asc)
 #define MSR23_LOG_WPTR		(MSR23_DRAM + 0x80)
 #define MSR23_LOG		(MSR23_DRAM + 0x200)
 #define MSR23_CPU_START		0x100028
+#define MSR23_CPU_HOLD		0xe		/* CPU_START: hold the core, 0 lets it run */
 #define MSR23_STATUS		0x100124
 #define MSR23_A2I_CTRL		0x108110
 #define MSR23_I2A_CTRL		0x108114
@@ -1935,7 +1936,7 @@ static int msr23_s2(struct msr23 *m)
 		}
 	}
 	v = readl(w0 + MSR23_FW_STATE);
-	writel(0xe, w5 + MSR23_CPU_START);
+	writel(MSR23_CPU_HOLD, w5 + MSR23_CPU_START);
 	a = readl(w5 + 0x100058);
 	b = readl(w5 + 0x10005c);
 	writel(0, w0 + MSR23_FW_STATE);
@@ -2710,8 +2711,18 @@ VISIBLE_IF_KUNIT void msr23_restart(struct msr23 *m)
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_restart);
 
+/*
+ * Hold the core before its power goes off. MSR23_CPU_START keeps its value
+ * across a power-off: a core that is left running can start again by itself
+ * when the power returns, before msr23_s2() has prepared the engine. Then its
+ * power domain may not come up, or the engine reset in msr23_s2() hangs the
+ * whole machine.
+ */
 static void msr23_runtime_suspend(struct msr23 *m)
 {
+	writel(MSR23_CPU_HOLD, m->w[5] + MSR23_CPU_START);
+	/* The write has to arrive before the power domains go off. */
+	(void)readl(m->w[5] + MSR23_CPU_START);
 	m->started = false;
 }
 
@@ -3372,10 +3383,16 @@ EXPORT_SYMBOL_IF_KUNIT(asc_kunit_lock);
 struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc)
 {
 	struct msr23 *m;
+	void *core;
 
 	m = devm_kzalloc(asc->dev, sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return NULL;
+	/* Plain memory in place of the core's registers, for msr23_runtime_suspend(). */
+	core = devm_kzalloc(asc->dev, MSR23_CPU_START + sizeof(u32), GFP_KERNEL);
+	if (!core)
+		return NULL;
+	m->w[5] = (void __iomem __force *)core;
 	m->dev = asc->dev;
 	m->asc = asc;
 	INIT_WORK(&m->work, msr23_work);
@@ -3517,6 +3534,8 @@ void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool start
 {
 	if (!asc->msr)
 		return;
+	/* As msr23_s2() leaves it, also when the core then does not answer. */
+	writel(0, asc->msr->w[5] + MSR23_CPU_START);
 	asc->msr->probed = probed;
 	asc->msr->started = started;
 }
@@ -3527,6 +3546,12 @@ bool asc_kunit_msr23_started(struct apple_scaler *asc)
 	return asc->msr && asc->msr->started;
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_started);
+
+bool asc_kunit_msr23_held(struct apple_scaler *asc)
+{
+	return readl(asc->msr->w[5] + MSR23_CPU_START) == MSR23_CPU_HOLD;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_held);
 
 void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx)
 {

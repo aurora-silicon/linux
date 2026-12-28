@@ -529,6 +529,7 @@ ASAHI_TESTS = {
     'iomfb-startup-tests.py': [([], PASS)],
     'atc-dp-drive-tests.py': [([], PASS)] + mutations(
         '--mutation', ['eopnotsupp', 'accept-with-rate', 'refuse-drive'], []),
+    'j504-dptx-tests.py': [([], PASS)],
     'dcp-v27-dptx-layout-tests.py': [([], PASS)] + mutations(
         '--mutation', ['ignore-advertisement', 'ignore-pinned', 'ignore-dcpext',
                        'ignore-typec-routes', 'ignore-fixed-phy'], []),
@@ -1738,8 +1739,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
-                                   'abbey-limit', 'sera-limit', 'set-no-round', 'set-negative',
-                                   'init-sentinel', 'init-wall-sentinel',
+                                   'abbey-limit', 'sera-limit', 'stowe-limit', 'set-no-round',
+                                   'set-negative', 'init-sentinel', 'init-wall-sentinel',
                                    'due-without-smc'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],

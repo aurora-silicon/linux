@@ -1667,7 +1667,7 @@ static void dcp_ext_idle_legacy_domains_off(struct kunit *test)
 
 /*
  * The probe flags behind the opaque-X property: which primaries offer only
- * alpha formats and which panels send it, per SoC and firmware, the id
+ * alpha formats and which pipes send it, per SoC and firmware, the id
  * that follows from them (0x4f on 27.2, none on 27.0), and whether XRGB is
  * offered on the strength of a verified build.
  */
@@ -1707,6 +1707,13 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* T6041 on its desktop 26.x firmware: neither. */
 		{ "t6041", &apple_dcp_hw_t6041, DEF, DCP_FIRMWARE_V_26_6_DESKTOP, NULL,
 		  false, false, 0, false },
+		/* T6041 external: alpha-only on firmware 27, opaque-X on 27.2. */
+		{ "t6041-dcpext", &apple_dcp_hw_t6041_dcpext, DEF, V27, "27.2.0",
+		  true, true, 0x4f, true },
+		{ "t6041-dcpext", &apple_dcp_hw_t6041_dcpext, DEF, V27, "27.0.0",
+		  true, true, 0, false },
+		{ "t6041-dcpext", &apple_dcp_hw_t6041_dcpext, DEF,
+		  DCP_FIRMWARE_V_26_6_DESKTOP, NULL, false, false, 0, false },
 		/* Verified firmware 27 panels: XRGB offered, 0x4f sent on common 27.2. */
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f, true },
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0, false },
@@ -1745,9 +1752,12 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		dcp->fw_compat = rows[i].fw;
 		dcp->v27_methods = rows[i].table ?
 			iomfb_v27_variant_methods(rows[i].table, dcp->hw.v27_variant) : NULL;
-		dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
-						    GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
+		if (!dcp->hw.external_processor) {
+			dcp->panel_identity = kunit_kzalloc(test,
+							    sizeof(*dcp->panel_identity),
+							    GFP_KERNEL);
+			KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
+		}
 		dcp_set_xrgb_alpha(dcp, rows[i].fw);
 		KUNIT_EXPECT_EQ_MSG(test, dcp->xrgb_alpha_only, rows[i].alpha_only,
 				    "%s row %u", rows[i].name, i);
@@ -1758,9 +1768,11 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* Only a verified table can enable XRGB on an alpha-only primary. */
 		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_offers_xrgb(dcp),
 				    rows[i].offers_xrgb, "%s row %u", rows[i].name, i);
-		/* The panel is what sends it. */
-		dcp->panel_identity = NULL;
-		KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+		/* An internal pipe without a panel identity sends nothing. */
+		if (!dcp->hw.external_processor) {
+			dcp->panel_identity = NULL;
+			KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+		}
 	}
 }
 

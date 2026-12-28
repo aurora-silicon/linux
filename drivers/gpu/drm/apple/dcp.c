@@ -7022,7 +7022,7 @@ static const struct dcp_fabric_resume_ops dcp_resume_ops = {
 	.sample = dcp_resume_sample,
 };
 
-static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
+VISIBLE_IF_KUNIT int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_fixed_hdmi_hpd_level, dcp);
 	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
@@ -7689,12 +7689,16 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	 * below, where its own connection is left alone): a present in flight
 	 * for that display may never complete, and the power-off waits behind
 	 * it on the queue's firmware. Its watchdog retires it
-	 * (iomfb_present_lost()). Any other power-off stops the watchdog, as
-	 * the display that is still there completes its present.
+	 * (iomfb_present_lost()). The same goes for the fixed HDMI output,
+	 * where no unplug is counted but HPD is low. Any other power-off stops
+	 * the watchdog, as the display that is still there completes its
+	 * present.
 	 */
 	if (dcp_is_typec_output(dcp)) {
 		scoped_guard(mutex, &dcp->hpd_mutex)
 			display_gone = dcp->typec_unplugs != dcp->crtc_unplugs;
+	} else if (dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route)) {
+		display_gone = !dcp_fixed_hdmi_hpd_level(dcp);
 	}
 	if (display_gone)
 		iomfb_present_lost(dcp, true);
@@ -11020,7 +11024,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * unless opaque-X is verified for the build. Some panels offer XRGB
  * even without that verification. They can request opaque X on firmware
  * 27 (linux#4453, #7914, #8625). Some refuse it (T8112/J493), so keep
- * the request opt-in and scoped to panels.
+ * the request opt-in for each display processor.
  */
 VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 					 enum dcp_firmware_version fw_compat)
@@ -19998,7 +20002,7 @@ err_unwind:
 			return ret;
 		}
 	}
-	if (!external && powered_off)
+	if (powered_off)
 		iomfb_opaque_x_restarted(dcp);
 	iomfb_pause_presentation(dcp, false);
 	if (idle_attempted) {
@@ -20906,6 +20910,7 @@ static int dcp_ext_start_one(struct device *dev, void *data)
 
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->ext_dead, false);
+	iomfb_opaque_x_restarted(dcp);
 	if (cold) {
 		dcp->t6041_ext_seen = false;
 		dcp_t6041_hib_handshake(dcp);
@@ -21108,6 +21113,7 @@ static int dcp_t6041_ext_idle_wake(struct apple_dcp *dcp)
 	if (ret)
 		return ret;
 
+	iomfb_opaque_x_restarted(dcp);
 	ret = apple_rtkit_power_cycled_return(dcp->rtk,
 					      dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
 	if (ret)
