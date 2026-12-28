@@ -37,7 +37,7 @@ MUTATIONS: dict[str, tuple[str, str]] = {
         "\treturn !pm_runtime_status_suspended(dev);\n",
     ),
     "ignore-sio-domain": (
-        "return sio_pd && sio_pd == dart_pd;",
+        "return dcp_pd_is_or_has_parent(sio_pd, dart_pd, 4);",
         "return sio_pd && dart_pd;",
     ),
     "wait-for-shared-sio": (
@@ -60,6 +60,7 @@ HARNESS = r"""
 #define FAIL_IF(c) do { if (c) { printf("FAIL line %%d\n", __LINE__); return 1; } } while (0)
 
 struct device_node;
+struct of_phandle_args { struct device_node *np; };
 struct device { bool bound, suspended; int refs; struct device_node *of_node; };
 struct platform_device { struct device dev; };
 struct device_node {
@@ -110,6 +111,17 @@ static struct device_node *of_parse_phandle(struct device_node *np, const char *
 	assert(!strcmp(prop, "power-domains"));
 	return of_node_get(np->power_domain);
 }
+static int of_parse_phandle_with_args(struct device_node *np, const char *prop,
+				      const char *cells, int idx,
+				      struct of_phandle_args *out)
+{
+	assert(!strcmp(prop, "power-domains"));
+	assert(!strcmp(cells, "#power-domain-cells"));
+	if (idx != 0 || !np->power_domain)
+		return -2;
+	out->np = of_node_get(np->power_domain);
+	return 0;
+}
 static int of_property_count_u32_elems(struct device_node *np, const char *prop)
 {
 	assert(!strcmp(prop, "power-domains"));
@@ -130,7 +142,7 @@ static bool pm_runtime_status_suspended(struct device *dev) { return dev->suspen
 static struct platform_device admac_pdev, dart_pdev;
 static struct device_node audio = { .compat = "apple,dpaudio" };
 static struct device_node other = { .compat = "apple,dp-phy" };
-static struct device_node admac, dart, ep_audio, ep_other, sio_pd, display_pd;
+static struct device_node admac, dart, ep_audio, ep_other, sio_pd, sio_cpu_pd, display_pd;
 static struct device_node sio = {
 	.compat = "apple,sio", .iommus = &dart, .pdev = &admac_pdev,
 	.power_domain = &sio_pd, .power_cells = 1,
@@ -140,7 +152,7 @@ static int balanced(void)
 {
 	return !audio.refs && !other.refs && !admac.refs && !dart.refs &&
 	       !ep_audio.refs && !ep_other.refs &&
-	       !sio.refs && !sio_pd.refs && !display_pd.refs &&
+	       !sio.refs && !sio_pd.refs && !sio_cpu_pd.refs && !display_pd.refs &&
 	       !admac_pdev.dev.refs && !dart_pdev.dev.refs;
 }
 
@@ -209,6 +221,14 @@ int main(void)
 	FAIL_IF(dcp_audio_dma_busy(&dcp));
 	FAIL_IF(!balanced());
 
+	/* SIO in a child domain (e.g. ps_sio_cpu -> ps_sio) also matches its DART. */
+	sio_cpu_pd.power_domain = &sio_pd;
+	sio.power_domain = &sio_cpu_pd;
+	FAIL_IF(dcp_audio_dma_busy(&dcp));
+	FAIL_IF(!balanced());
+	sio.power_domain = &sio_pd;
+	sio_cpu_pd.power_domain = NULL;
+
 	/* A separate, ambiguous or missing domain keeps the suspend guard. */
 	dart.power_domain = &display_pd;
 	FAIL_IF(!dcp_audio_dma_busy(&dcp));
@@ -233,7 +253,7 @@ int main(void)
 
 
 def function(source: str, name: str) -> str:
-    match = re.search(rf"^(?:static )?[\w\s\*]+?[\s\*]{re.escape(name)}\([^\n]*\n\{{", source, re.M)
+    match = re.search(rf"^(?:static )?[\w\s\*]+?[\s\*]{re.escape(name)}\([^)]*\)\n\{{", source, re.M)
     assert match, f"missing function {name}"
     depth = 0
     for idx in range(match.start(), len(source)):
@@ -269,6 +289,7 @@ def main() -> int:
     extracted = "\n\n".join(
         function(source, name)
         for name in ("dcp_s2r_find_dart", "dcp_island_dev_busy",
+                     "dcp_pd_is_or_has_parent",
                      "dcp_audio_dma_on_sio", "dcp_audio_dma_busy")
     )
     if args.mutation:

@@ -12860,10 +12860,36 @@ static bool dcp_island_dev_busy(struct device *dev)
 
 /*
  * SIO also serves non-display clients and can stay active until system
- * sleep. When its DART shares the SIO power domain, neither loses power
- * with the display. Open audio channels still pin the DCP through
- * ext_idle_audio_users.
+ * sleep. When its DART shares the SIO power domain, or sits in a parent
+ * domain of SIO's own power domain (such as ps_sio_cpu -> ps_sio on T8140,
+ * T8142, T6030, and T6050), neither loses power with the display. Open
+ * audio channels still pin the DCP through ext_idle_audio_users.
  */
+static bool dcp_pd_is_or_has_parent(struct device_node *pd,
+				    const struct device_node *target,
+				    unsigned int depth)
+{
+	struct of_phandle_args args;
+	int idx = 0;
+
+	if (!pd || !target)
+		return false;
+	if (pd == target)
+		return true;
+	if (!depth)
+		return false;
+
+	while (!of_parse_phandle_with_args(pd, "power-domains",
+					   "#power-domain-cells", idx++, &args)) {
+		bool match = dcp_pd_is_or_has_parent(args.np, target, depth - 1);
+
+		of_node_put(args.np);
+		if (match)
+			return true;
+	}
+	return false;
+}
+
 static bool dcp_audio_dma_on_sio(struct device_node *dma)
 {
 	struct device_node *dart __free(device_node) = NULL;
@@ -12880,7 +12906,7 @@ static bool dcp_audio_dma_on_sio(struct device_node *dma)
 
 	sio_pd = of_parse_phandle(dma, "power-domains", 0);
 	dart_pd = of_parse_phandle(dart, "power-domains", 0);
-	return sio_pd && sio_pd == dart_pd;
+	return dcp_pd_is_or_has_parent(sio_pd, dart_pd, 4);
 }
 
 /*
@@ -15158,6 +15184,7 @@ static void dcp_ext_idle_open(struct apple_dcp *dcp)
 		return;
 	}
 	dcp->ext_idle_v27 = false;
+	dcp->ext_idle_sleep_dark = false;
 	dcp->ext_idle_disp_saved = false;
 	WRITE_ONCE(dcp->ext_idle_unsupported, false);
 	WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_ON);
@@ -15266,6 +15293,7 @@ static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake)
 	scoped_guard(mutex, &dcp->ext_idle_lock) {
 		if (wake && dcp->ext_idle_state == DCP_EXT_IDLE_OFF)
 			dcp_ext_idle_wake_locked(dcp);
+		dcp->ext_idle_sleep_dark = false;
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_CLOSED);
 	}
 	dcp_peer_idle_drain(dcp);
@@ -15304,6 +15332,81 @@ int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark)
 static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
 {
 	return dcp_ext_idle_suspend_v27(dcp, false);
+}
+
+static bool dcp_s2r_ext_idle_dark_locked(struct apple_dcp *dcp,
+					 bool firmware_sleep)
+{
+	lockdep_assert_held(&dcp->ext_idle_lock);
+	if (!dcp_s2r_ext_capable(dcp) || dcp->t6041_ext_idle ||
+	    dcp_v27_ext_idle_capable(dcp))
+		return false;
+	if (firmware_sleep && !dcp_s2r_ext_by_layout(dcp))
+		return false;
+	return dcp->ext_idle_state == DCP_EXT_IDLE_OFF &&
+	       dcp->ext_idle_domains_off &&
+	       dcp->ext_idle_power == DCP_EXT_POWER_OFF &&
+	       READ_ONCE(dcp->s2r_fw_down);
+}
+
+/*
+ * If an s2r-capable external DCP is already cleanly powered off by runtime
+ * idle gating, keep it dark across system sleep instead of waking its firmware
+ * only to run through s2idle or stop it again for deep sleep.
+ */
+static bool dcp_s2r_ext_idle_try_sleep_dark(struct apple_dcp *dcp,
+					    bool firmware_sleep)
+{
+	if (!dcp || !dcp->ext_idle_initialized || !dcp_s2r_ext_capable(dcp))
+		return false;
+	if (firmware_sleep && !dcp_s2r_ext_by_layout(dcp))
+		return false;
+	scoped_guard(mutex, &dcp->ext_idle_lock)
+		dcp->ext_idle_armed = false;
+	cancel_delayed_work_sync(&dcp->ext_idle_wq);
+
+	guard(mutex)(&dcp->ext_idle_lock);
+	if (!dcp_s2r_ext_idle_dark_locked(dcp, firmware_sleep))
+		return false;
+	dcp->ext_idle_sleep_dark = true;
+	return true;
+}
+
+static bool dcp_s2r_ext_idle_sleep_dark_resume(struct apple_dcp *dcp,
+					       bool firmware_wake)
+{
+	int ret;
+
+	if (!dcp || !dcp->ext_idle_initialized)
+		return false;
+	guard(mutex)(&dcp->ext_idle_lock);
+	if (!dcp->ext_idle_sleep_dark)
+		return false;
+	if (firmware_wake) {
+		/*
+		 * Deep sleep power-cycled the SoC and apple_pmgr_ps_resync()
+		 * may have re-raised non-driver-owned DISPEXT* FE/SYS domains
+		 * on wake. Re-gate the layout domains so the idle-off DCP
+		 * stays powered down until hotplug or audio wakes it.
+		 */
+		dcp->s2r_pmc_off = false;
+		dcp_fabric_pmp_resume(dcp);
+		ret = dcp_s2r_ext_domains_off(dcp);
+		dcp_pmc_forget(dcp);
+		if (ret || dcp->ext_idle_power != DCP_EXT_POWER_OFF) {
+			int err = ret ?: -ETIMEDOUT;
+
+			dev_warn(dcp->dev,
+				 "dcpext idle: failed to re-gate domains after deep sleep (%d)\n",
+				 err);
+			WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
+			dcp->ext_idle_err = err;
+			dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+			WRITE_ONCE(dcp->crashed, true);
+		}
+	}
+	dcp->ext_idle_sleep_dark = false;
+	return true;
 }
 
 void dcp_ext_idle_kick(struct apple_dcp *dcp)
@@ -15654,6 +15757,8 @@ static int dcp_ext_idle_wake_internal(struct apple_dcp *dcp, bool pin_audio)
 	cancel_delayed_work(&dcp->ext_idle_wq);
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_CLOSED)
 		return -ENODEV;
+	if (dcp->ext_idle_sleep_dark)
+		return -EBUSY;
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
 		return dcp->ext_idle_err ?: -EIO;
 	if (dcp->ext_idle_state != DCP_EXT_IDLE_ON) {
@@ -17150,8 +17255,18 @@ static int dcp_platform_suspend(struct device *dev)
 		return ret;
 	}
 	if (pm_suspend_via_firmware() && dcp_s2r_ext_capable(dcp)) {
-		int ret = dcp_fabric_pmp_assert(dcp, "system suspend");
+		int ret;
 
+		if (dcp_s2r_ext_idle_try_sleep_dark(dcp, true)) {
+			dcp_disable_typec_work(dcp, false);
+			dcp_s2r_hdmi_irq_disable(dcp);
+			dcp_fabric_pmp_withdraw(dcp, "ext idle sleep dark");
+			dcp_pmc_forget(dcp);
+			dcp->sleep_fw_runs = false;
+			device_set_wakeup_path(dev);
+			return 0;
+		}
+		ret = dcp_fabric_pmp_assert(dcp, "system suspend");
 		if (ret)
 			return ret;
 		ret = dcp_s2r_ext_suspend(dcp);
@@ -17160,8 +17275,17 @@ static int dcp_platform_suspend(struct device *dev)
 		return ret;
 	}
 	if (dcp->ext_idle_initialized) {
-		int idle_ret = dcp_ext_idle_suspend(dcp);
+		int idle_ret;
 
+		if (dcp_s2r_ext_idle_try_sleep_dark(dcp, false)) {
+			dcp_disable_typec_work(dcp, false);
+			dcp_s2r_hdmi_irq_disable(dcp);
+			dcp_fabric_pmp_withdraw(dcp, "ext idle sleep dark");
+			dcp->sleep_fw_runs = false;
+			device_set_wakeup_path(dev);
+			return 0;
+		}
+		idle_ret = dcp_ext_idle_suspend(dcp);
 		if (idle_ret)
 			return idle_ret;
 	}
@@ -17523,6 +17647,12 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_v27_sleep_resume(dcp);
 	if (dcp_v27_early_held(dcp))
 		return dcp_v27_early_resume(dcp);
+
+	if (dcp_s2r_ext_idle_sleep_dark_resume(dcp, pm_resume_via_firmware())) {
+		dcp_s2r_hdmi_irq_enable(dcp);
+		dcp_enable_typec_work(dcp);
+		return 0;
+	}
 
 	if (dcp->s2r_13_5_stopped) {
 		bool restarted = dcp_s2r_13_5_resume(dcp);
