@@ -110,6 +110,15 @@ config TYPEC_WUSB3801
 	  If you choose to build this driver as a dynamically linked module, the
 	  module will be called wusb3801.ko.
 
+config TYPEC_CLASS_KUNIT_TEST
+	bool "KUnit tests for Type-C partner and cable identity" if !KUNIT_ALL_TESTS
+	depends on TYPEC && KUNIT
+	depends on TYPEC=m || KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for Type-C partner and cable identity lifetime and
+	  late Discover Identity updates into the Type-C class driver.
+
 config TYPEC_MUX_KUNIT_TEST
 	tristate "KUnit tests for the Type-C mux lookup" if !KUNIT_ALL_TESTS
 	depends on KUNIT && OF

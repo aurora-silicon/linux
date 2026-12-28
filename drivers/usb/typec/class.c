@@ -6,6 +6,7 @@
  * Author: Heikki Krogerus <heikki.krogerus@linux.intel.com>
  */
 
+#include <linux/cleanup.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/property.h>
@@ -64,37 +65,48 @@ static const char * const product_type_cable[8] = {
 	[IDH_PTYPE_VPD]			= "vpd",
 };
 
-static struct usb_pd_identity *get_pd_identity(struct device *dev)
+static bool read_pd_identity(struct device *dev, struct usb_pd_identity *out)
 {
 	if (is_typec_partner(dev)) {
 		struct typec_partner *partner = to_typec_partner(dev);
 
-		return partner->identity;
+		if (!partner->has_identity)
+			return false;
+
+		guard(spinlock)(&partner->identity_lock);
+		*out = partner->identity;
+		return true;
 	} else if (is_typec_cable(dev)) {
 		struct typec_cable *cable = to_typec_cable(dev);
 
-		return cable->identity;
+		if (!cable->has_identity)
+			return false;
+
+		guard(spinlock)(&cable->identity_lock);
+		*out = cable->identity;
+		return true;
 	}
-	return NULL;
+	return false;
 }
 
 static const char *get_pd_product_type(struct device *dev)
 {
 	struct typec_port *port = to_typec_port(dev->parent);
-	struct usb_pd_identity *id = get_pd_identity(dev);
+	struct usb_pd_identity id;
+	bool has_id = read_pd_identity(dev, &id);
 	const char *ptype = NULL;
 
 	if (is_typec_partner(dev)) {
-		if (!id)
+		if (!has_id)
 			return NULL;
 
 		if (port->data_role == TYPEC_HOST)
-			ptype = product_type_ufp[PD_IDH_PTYPE(id->id_header)];
+			ptype = product_type_ufp[PD_IDH_PTYPE(id.id_header)];
 		else
-			ptype = product_type_dfp[PD_IDH_DFP_PTYPE(id->id_header)];
+			ptype = product_type_dfp[PD_IDH_DFP_PTYPE(id.id_header)];
 	} else if (is_typec_cable(dev)) {
-		if (id)
-			ptype = product_type_cable[PD_IDH_PTYPE(id->id_header)];
+		if (has_id)
+			ptype = product_type_cable[PD_IDH_PTYPE(id.id_header)];
 		else
 			ptype = to_typec_cable(dev)->active ?
 				product_type_cable[IDH_PTYPE_ACABLE] :
@@ -107,54 +119,72 @@ static const char *get_pd_product_type(struct device *dev)
 static ssize_t id_header_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
-	struct usb_pd_identity *id = get_pd_identity(dev);
+	struct usb_pd_identity id;
 
-	return sprintf(buf, "0x%08x\n", id->id_header);
+	if (!read_pd_identity(dev, &id))
+		return -ENODEV;
+
+	return sprintf(buf, "0x%08x\n", id.id_header);
 }
 static DEVICE_ATTR_RO(id_header);
 
 static ssize_t cert_stat_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
-	struct usb_pd_identity *id = get_pd_identity(dev);
+	struct usb_pd_identity id;
 
-	return sprintf(buf, "0x%08x\n", id->cert_stat);
+	if (!read_pd_identity(dev, &id))
+		return -ENODEV;
+
+	return sprintf(buf, "0x%08x\n", id.cert_stat);
 }
 static DEVICE_ATTR_RO(cert_stat);
 
 static ssize_t product_show(struct device *dev, struct device_attribute *attr,
 			    char *buf)
 {
-	struct usb_pd_identity *id = get_pd_identity(dev);
+	struct usb_pd_identity id;
 
-	return sprintf(buf, "0x%08x\n", id->product);
+	if (!read_pd_identity(dev, &id))
+		return -ENODEV;
+
+	return sprintf(buf, "0x%08x\n", id.product);
 }
 static DEVICE_ATTR_RO(product);
 
 static ssize_t product_type_vdo1_show(struct device *dev, struct device_attribute *attr,
 				      char *buf)
 {
-	struct usb_pd_identity *id = get_pd_identity(dev);
+	struct usb_pd_identity id;
 
-	return sysfs_emit(buf, "0x%08x\n", id->vdo[0]);
+	if (!read_pd_identity(dev, &id))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "0x%08x\n", id.vdo[0]);
 }
 static DEVICE_ATTR_RO(product_type_vdo1);
 
 static ssize_t product_type_vdo2_show(struct device *dev, struct device_attribute *attr,
 				      char *buf)
 {
-	struct usb_pd_identity *id = get_pd_identity(dev);
+	struct usb_pd_identity id;
 
-	return sysfs_emit(buf, "0x%08x\n", id->vdo[1]);
+	if (!read_pd_identity(dev, &id))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "0x%08x\n", id.vdo[1]);
 }
 static DEVICE_ATTR_RO(product_type_vdo2);
 
 static ssize_t product_type_vdo3_show(struct device *dev, struct device_attribute *attr,
 				      char *buf)
 {
-	struct usb_pd_identity *id = get_pd_identity(dev);
+	struct usb_pd_identity id;
 
-	return sysfs_emit(buf, "0x%08x\n", id->vdo[2]);
+	if (!read_pd_identity(dev, &id))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "0x%08x\n", id.vdo[2]);
 }
 static DEVICE_ATTR_RO(product_type_vdo3);
 
@@ -934,14 +964,17 @@ int typec_partner_set_identity(struct typec_partner *partner)
 {
 	u8 usb_capability = partner->usb_capability;
 	struct device *dev = &partner->dev;
-	struct usb_pd_identity *id;
+	struct usb_pd_identity id;
 
-	id = get_pd_identity(dev);
-	if (!id)
-		return -EINVAL;
+	scoped_guard(spinlock, &partner->identity_lock) {
+		if (!partner->has_identity || !partner->source_identity)
+			return -EINVAL;
+		partner->identity = *partner->source_identity;
+		id = partner->identity;
+	}
 
 	if (to_typec_port(dev->parent)->data_role == TYPEC_HOST)  {
-		u32 devcap = PD_VDO_UFP_DEVCAP(id->vdo[0]);
+		u32 devcap = PD_VDO_UFP_DEVCAP(id.vdo[0]);
 
 		if (devcap & (DEV_USB2_CAPABLE | DEV_USB2_BILLBOARD))
 			usb_capability |= USB_CAPABILITY_USB2;
@@ -950,7 +983,7 @@ int typec_partner_set_identity(struct typec_partner *partner)
 		if (devcap & DEV_USB4_CAPABLE)
 			usb_capability |= USB_CAPABILITY_USB4;
 	} else {
-		usb_capability = PD_VDO_DFP_HOSTCAP(id->vdo[0]);
+		usb_capability = PD_VDO_DFP_HOSTCAP(id.vdo[0]);
 	}
 
 	if (partner->usb_capability != usb_capability) {
@@ -1125,6 +1158,7 @@ struct typec_partner *typec_register_partner(struct typec_port *port,
 		return ERR_PTR(-ENOMEM);
 
 	ida_init(&partner->mode_ids);
+	spin_lock_init(&partner->identity_lock);
 	partner->usb_pd = desc->usb_pd;
 	partner->accessory = desc->accessory;
 	partner->num_altmodes = -1;
@@ -1140,7 +1174,9 @@ struct typec_partner *typec_register_partner(struct typec_port *port,
 		 * able to provide data to it.
 		 */
 		partner->dev.groups = usb_pd_id_groups;
-		partner->identity = desc->identity;
+		partner->source_identity = desc->identity;
+		partner->identity = *desc->identity;
+		partner->has_identity = 1;
 	}
 
 	partner->dev.class = &typec_class;
@@ -1201,6 +1237,9 @@ void typec_unregister_partner(struct typec_partner *partner)
 		typec_partner_unlink_device(partner, port->usb3_dev);
 		port->usb3_dev = NULL;
 	}
+
+	scoped_guard(spinlock, &partner->identity_lock)
+		partner->source_identity = NULL;
 
 	device_unregister(&partner->dev);
 	mutex_unlock(&port->partner_link_lock);
@@ -1453,6 +1492,7 @@ typec_cable_check_altmode_support(struct typec_cable *cable,
 				  struct typec_altmode *alt)
 {
 	struct typec_altmode *plug;
+	struct usb_pd_identity id;
 	u32 speed;
 
 	/*
@@ -1466,16 +1506,16 @@ typec_cable_check_altmode_support(struct typec_cable *cable,
 	}
 
 	/* The identity is not specified */
-	if (!cable->identity)
+	if (!read_pd_identity(&cable->dev, &id))
 		return CABLE_SUPPORT_UNKNOWN;
 
 	/* Non-e-marked cable */
-	if (!cable->identity->id_header)
+	if (!id.id_header)
 		return CABLE_NOT_SUPPORTED;
 
-	switch (PD_IDH_PTYPE(cable->identity->id_header)) {
+	switch (PD_IDH_PTYPE(id.id_header)) {
 	case IDH_PTYPE_PCABLE:
-		speed = VDO_TYPEC_CABLE_SPEED(cable->identity->vdo[0]);
+		speed = VDO_TYPEC_CABLE_SPEED(id.vdo[0]);
 		if (speed == CABLE_USB2_ONLY)
 			return CABLE_NOT_SUPPORTED;
 		return CABLE_SUPPORTED;
@@ -1522,8 +1562,11 @@ EXPORT_SYMBOL_GPL(typec_cable_altmode_unsupported);
  */
 int typec_cable_set_identity(struct typec_cable *cable)
 {
-	if (!cable->identity)
-		return -EINVAL;
+	scoped_guard(spinlock, &cable->identity_lock) {
+		if (!cable->has_identity || !cable->source_identity)
+			return -EINVAL;
+		cable->identity = *cable->source_identity;
+	}
 
 	typec_report_identity(&cable->dev);
 	return 0;
@@ -1550,6 +1593,7 @@ struct typec_cable *typec_register_cable(struct typec_port *port,
 	if (!cable)
 		return ERR_PTR(-ENOMEM);
 
+	spin_lock_init(&cable->identity_lock);
 	cable->type = desc->type;
 	cable->active = desc->active;
 	cable->pd_revision = desc->pd_revision;
@@ -1560,7 +1604,9 @@ struct typec_cable *typec_register_cable(struct typec_port *port,
 		 * able to provide data to it.
 		 */
 		cable->dev.groups = usb_pd_id_groups;
-		cable->identity = desc->identity;
+		cable->source_identity = desc->identity;
+		cable->identity = *desc->identity;
+		cable->has_identity = 1;
 	}
 
 	cable->dev.class = &typec_class;
@@ -1588,8 +1634,12 @@ EXPORT_SYMBOL_GPL(typec_register_cable);
  */
 void typec_unregister_cable(struct typec_cable *cable)
 {
-	if (!IS_ERR_OR_NULL(cable))
-		device_unregister(&cable->dev);
+	if (IS_ERR_OR_NULL(cable))
+		return;
+
+	scoped_guard(spinlock, &cable->identity_lock)
+		cable->source_identity = NULL;
+	device_unregister(&cable->dev);
 }
 EXPORT_SYMBOL_GPL(typec_unregister_cable);
 
@@ -2310,7 +2360,7 @@ void typec_set_data_role(struct typec_port *port, enum typec_data_role role)
 	if (!partner)
 		return;
 
-	if (partner->identity)
+	if (partner->has_identity)
 		typec_product_type_notify(&partner->dev);
 
 	put_device(&partner->dev);
@@ -3015,3 +3065,7 @@ module_exit(typec_exit);
 MODULE_AUTHOR("Heikki Krogerus <heikki.krogerus@linux.intel.com>");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("USB Type-C Connector Class");
+
+#if IS_ENABLED(CONFIG_TYPEC_CLASS_KUNIT_TEST)
+#include "class-test.c"
+#endif
