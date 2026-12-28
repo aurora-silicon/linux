@@ -414,17 +414,35 @@ impl Footprint {
 
     #[inline(never)]
     pub(crate) fn fill_empty(&mut self, ranges: ring::Attachments) {
-        self.ranges = ranges;
+        self.ranges.count = ranges.count;
+        if ranges.count != 0 {
+            self.ranges.ranges[..ranges.count].copy_from_slice(&ranges.ranges[..ranges.count]);
+        }
         self.whole = false;
-        self.objects = crate::vm::ObjectSpans::empty();
+        self.objects.reset_empty();
     }
 
     #[inline(never)]
     pub(crate) fn fill_in_vm(&mut self, cmd: &ring::DecodedCmd, vm: &Vm) {
-        self.ranges = cmd.attachments;
+        let count = cmd.attachments.count;
+        self.ranges.count = count;
+        if count != 0 {
+            self.ranges.ranges[..count].copy_from_slice(&cmd.attachments.ranges[..count]);
+        }
         self.whole = cmd.render.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0;
-        self.objects = vm.attachment_objects(&cmd.attachments.ranges[..cmd.attachments.count]);
+        vm.fill_attachment_objects(&cmd.attachments.ranges[..count], &mut self.objects);
+    }
+
+    #[inline]
+    pub(crate) fn copy_into(&self, dst: &mut Self) {
+        let count = self.ranges.count;
+        dst.ranges.count = count;
+        if count != 0 {
+            dst.ranges.ranges[..count].copy_from_slice(&self.ranges.ranges[..count]);
+        }
+        dst.whole = self.whole;
+        self.objects.copy_into(&mut dst.objects);
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -437,6 +455,19 @@ impl Footprint {
         let theirs = &other.ranges.ranges[..other.ranges.count];
         if mine.iter().any(|a| theirs.iter().any(|b| a.0 < b.1 && b.0 < a.1)) {
             return true;
+        }
+        if self.objects.unresolved_fast || other.objects.unresolved_fast {
+            if self.objects.unresolved_fast && other.objects.unresolved_fast {
+                return self.objects.alias_epoch != other.objects.alias_epoch;
+            }
+            // One footprint skipped object resolution while the other ran under an active alias
+            // window: fail closed whenever the resolved side carries backing object spans.
+            let resolved = if self.objects.unresolved_fast {
+                &other.objects
+            } else {
+                &self.objects
+            };
+            return resolved.any;
         }
         if self.objects.any && other.objects.any {
             if self.objects.overflow || other.objects.overflow { return true; }

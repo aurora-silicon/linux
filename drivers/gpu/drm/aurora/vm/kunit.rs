@@ -385,6 +385,7 @@ mod tests {
                 single_page: false,
                 allow_cont: false,
                 evicted: false,
+                kunit_bo_key: 0,
                 _bo: None,
             },
         );
@@ -397,6 +398,7 @@ mod tests {
                 single_page: false,
                 allow_cont: false,
                 evicted: false,
+                kunit_bo_key: 0,
                 _bo: None,
             },
         );
@@ -896,6 +898,7 @@ mod tests {
                     single_page: false,
                     allow_cont: false,
                     evicted: false,
+                    kunit_bo_key: 0,
                     _bo: None,
                 },
             );
@@ -913,6 +916,7 @@ mod tests {
                     single_page: false,
                     allow_cont: false,
                     evicted: false,
+                    kunit_bo_key: 0,
                     _bo: None,
                 },
             );
@@ -929,6 +933,7 @@ mod tests {
                 single_page: false,
                 allow_cont: false,
                 evicted: false,
+                kunit_bo_key: 0,
                 _bo: None,
             },
         );
@@ -1019,6 +1024,7 @@ mod tests {
                 single_page: false,
                 allow_cont: true,
                 evicted: false,
+                kunit_bo_key: 0,
                 _bo: None,
             },
         );
@@ -1031,6 +1037,7 @@ mod tests {
                 single_page: false,
                 allow_cont: false,
                 evicted: false,
+                kunit_bo_key: 0,
                 _bo: None,
             },
         );
@@ -1066,6 +1073,7 @@ mod tests {
                 single_page: false,
                 allow_cont: true,
                 evicted: false,
+                kunit_bo_key: 0,
                 _bo: None,
             },
         );
