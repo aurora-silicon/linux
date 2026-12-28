@@ -89,12 +89,15 @@ const _: () = assert!(V27_2_MAX_VOLT_RAILS <= HW_PERF_LANES);
 pub(crate) const HW_CHIP_ID_OFF: usize = 0xfb0;
 pub(crate) const HW_COREDUMP_COPY_BYTES_OFF: usize = 0xfa8;
 
-/// Firmware workqueue priority rows (indices 0..=3).
+/// Firmware workqueue priority rows (indices 0..=3):
+/// `(prio_0, prio_1, mask, unk_40, class_c)`.
+/// FW 26B123/27.2 dropped legacy 13.5 `unk_44`, shifting `class_c` (`[1, 0, 2, 3]`)
+/// to `+0x44` and `u32::MAX` to `+0x48`.
 pub(crate) const V27_2_PRIORITY_ROWS: [(u32, u32, u64, u32, u32); 4] = [
-    (0, 0, 0xffff_ffff_ffff_0000, 1, 0),
+    (0, 0, 0xffff_ffff_ffff_0000, 1, 1),
     (1, 1, 0xffff_ffff_0000_0000, 0, 0),
-    (2, 2, 0xffff_0000_0000_0000, 0, 0),
-    (3, 3, 0x0000_0000_0000_0000, 0, 0),
+    (2, 2, 0xffff_0000_0000_0000, 0, 2),
+    (3, 3, 0x0000_0000_0000_0000, 0, 3),
 ];
 
 /// GpuCore IDs carried in HwDataB +0x10d4.

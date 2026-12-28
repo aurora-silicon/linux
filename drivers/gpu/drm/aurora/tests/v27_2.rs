@@ -847,16 +847,32 @@ mod suite {
         let mut sctx = [0u8; 0x40];
         assert!(init_v27_2_scheduler_context(&mut sctx, &v27_2_abi::LAYOUT_G14G).is_ok());
         assert_eq!(sctx[v27_2_abi::LAYOUT_G14G.scheduler_marker], 0xff);
-        let mut qhdr = [0u8; 0x90];
-        assert!(put_v27_2_queue_header(
-            &mut qhdr,
-            &v27_2_abi::LAYOUT_G14X,
-            [0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
-            2
-        )
-        .is_ok());
-        assert_eq!(rd64(&qhdr, v27_2_abi::LAYOUT_G14X.queue_scheduler), 0x5000);
-        assert_eq!(rd32(&qhdr, 0x30), 2);
+        let expected_class_c = [1u32, 0, 2, 3];
+        let expected_masks = [
+            0xffff_ffff_ffff_0000u64,
+            0xffff_ffff_0000_0000,
+            0xffff_0000_0000_0000,
+            0x0000_0000_0000_0000,
+        ];
+        for layout in [&v27_2_abi::LAYOUT_G14G, &v27_2_abi::LAYOUT_G14X] {
+            for prio in 0..4usize {
+                let mut qhdr = [0u8; 0x90];
+                assert!(put_v27_2_queue_header(
+                    &mut qhdr,
+                    layout,
+                    [0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
+                    prio
+                )
+                .is_ok());
+                assert_eq!(rd64(&qhdr, layout.queue_scheduler), 0x5000);
+                assert_eq!(rd32(&qhdr, 0x30), prio as u32);
+                assert_eq!(rd32(&qhdr, 0x34), prio as u32);
+                assert_eq!(rd64(&qhdr, 0x38), expected_masks[prio]);
+                assert_eq!(rd32(&qhdr, 0x40), u32::from(prio == 0));
+                assert_eq!(rd32(&qhdr, 0x44), expected_class_c[prio]);
+                assert_eq!(rd32(&qhdr, 0x48), u32::MAX);
+            }
+        }
     }
 
     #[test]
