@@ -21,7 +21,7 @@ FUNCTIONS = {
         'atc_t8122_tunnel_stop', 'atc_t8122_tunnel_pclk',
         'atc_tunnel_rate_selector', 'atc_t8122_tunnel_start',
         'atc_t8122_tunnel_release_stream', 'apple_atc_dp_tunnel_rate_source'],
-    'drivers/gpu/drm/apple/dcp-fabric.c': [
+    'drivers/gpu/drm/apple/dcp-fabric-tunnel.c': [
         'dcp_phy_clocks_tunnel', 'dcp_phy_tunnel_rate', 'dcp_route_clock_rate', 'dcp_tunnel_set_rate'],
 }
 CASES = ['dual-start', 'reverse-start', 'stop-second', 'same-rate',

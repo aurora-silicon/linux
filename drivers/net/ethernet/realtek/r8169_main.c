@@ -32,6 +32,7 @@
 #include <linux/ipv6.h>
 #include <linux/unaligned.h>
 #include <linux/u64_stats_sync.h>
+#include <net/ip.h>
 #include <net/ip6_checksum.h>
 #include <net/netdev_queues.h>
 
@@ -73,10 +74,11 @@
 
 #define R8169_REGS_SIZE		256
 #define R8169_RX_BUF_SIZE	(SZ_16K - 1)
-#define NUM_TX_DESC	256	/* Number of Tx descriptor registers */
-#define NUM_RX_DESC	256	/* Number of Rx descriptor registers */
-#define R8169_TX_RING_BYTES	(NUM_TX_DESC * sizeof(struct TxDesc))
-#define R8169_RX_RING_BYTES	(NUM_RX_DESC * sizeof(struct RxDesc))
+#define R8169_DEFAULT_DESC	256
+/* Realtek r8127 advertises 256 to 1024 entries for both rings. */
+#define RTL8127_MAX_DESC	1024
+#define R8169_TX_RING_BYTES(tp)	((tp)->tx_entries * sizeof(struct TxDesc))
+#define R8169_RX_RING_BYTES(tp)	((tp)->rx_entries * sizeof(struct RxDesc))
 #define R8169_TX_STOP_THRS	(MAX_SKB_FRAGS + 1)
 #define R8169_TX_START_THRS	(2 * R8169_TX_STOP_THRS)
 #define R8169_MAX_RX_QUEUES	8
@@ -490,6 +492,10 @@ enum rtl8125_registers {
 	IMR_SET_VEC_MAP_REG	= 0x0d0c,
 };
 
+/* RTL8127A IntMiti v2, separate RX and TX bytes per queue. */
+#define RTL8127_RX_MITI(q)		(0xa00 + 8 * (q))
+#define RTL8127_TX_MITI(q)		(0xa02 + 8 * (q))
+
 #define MSIX_ID_VEC_MAP_LINKCHG	29
 #define LEDSEL_MASK_8125	0x23f
 
@@ -688,6 +694,22 @@ enum rtl_tx_desc_bit_1 {
 	TD1_UDP_CS	= (1 << 31),		/* Calculate UDP/IP checksum */
 };
 
+/* MAC OCP descriptor selector on RTL8127A. */
+#define RTL8127_TX_DESC_FORMAT		0xeb58
+#define RTL8127_TX_DESC_MASK		GENMASK(1, 0)
+#define RTL8127_TX_DESC_V3		BIT(1)
+
+/* RTL8127A v3 Tx descriptor. */
+enum rtl_tx_desc_bit_2 {
+	/* First doubleword. Realtek r8127 limits the TSO offset to 112. */
+#define RTL8127_GTTCPHO_MAX		0x70
+
+	/* Second doubleword. */
+	TD2_LSO		= (1 << 16),		/* Large Send Offload */
+	TD2_GTSENV4	= (1 << 29),		/* Giant Send for IPv4 */
+	TD2_GTSTCP	= (1 << 30),		/* Giant Send for TCP */
+};
+
 enum rtl_rx_desc_bit {
 	/* Rx private */
 	PID1		= (1 << 18), /* Protocol ID bit 1/2 */
@@ -821,12 +843,16 @@ enum rx_desc_type {
 	RX_DESC_TYPE_RSS,
 };
 
+struct rtl8169_rx_buffer {
+	struct page *page;
+	dma_addr_t dma;
+};
+
 struct rtl8169_rx_ring {
 	u32 cur_rx;
 	struct RxDesc *rx_desc_array;
-	dma_addr_t rx_buf_dma_addr[NUM_RX_DESC];
+	struct rtl8169_rx_buffer *buf;
 	dma_addr_t rx_phy_addr;
-	struct page *rx_databuff[NUM_RX_DESC];
 
 	struct {
 		u64 rx_errors;
@@ -862,13 +888,18 @@ struct rtl8169_private {
 	u32 dirty_tx;
 	struct TxDesc *TxDescArray;	/* 256-aligned Tx descriptor ring */
 	dma_addr_t TxPhyAddr;
-	struct ring_info tx_skb[NUM_TX_DESC];	/* Tx data buffers */
+	struct ring_info *tx_skb;
+	unsigned int tx_entries;
+	unsigned int rx_entries;
 	struct napi_struct *rtl8169_napi;
 	struct rtl8169_rx_ring *rx_ring;
 	unsigned int num_rx_rings;
 	u16 cp_cmd;
 	u16 tx_lpi_timer;
 	u32 irq_mask;
+	spinlock_t miti_lock;	/* serialize ethtool updates with timer restore */
+	u8 rx_miti;
+	u8 tx_miti;
 	unsigned int hw_supp_num_rx_queues;
 	struct rtl8169_rss_data *rss_data;
 	unsigned int irq_nvecs;
@@ -2027,7 +2058,8 @@ static int rtl8169_get_regs_len(struct net_device *dev)
 
 static bool rtl_supports_jumbo_tx_csum(enum mac_version ver)
 {
-	return ver <= RTL_GIGA_MAC_VER_06 || ver == RTL_GIGA_MAC_VER_65;
+	return ver <= RTL_GIGA_MAC_VER_06 || ver == RTL_GIGA_MAC_VER_65 ||
+	       ver == RTL_GIGA_MAC_VER_80;
 }
 
 static netdev_features_t rtl8169_fix_features(struct net_device *dev,
@@ -2035,15 +2067,17 @@ static netdev_features_t rtl8169_fix_features(struct net_device *dev,
 {
 	struct rtl8169_private *tp = netdev_priv(dev);
 
-	if (dev->mtu > TD_MSS_MAX)
-		features &= ~NETIF_F_ALL_TSO;
+	if (dev->mtu <= ETH_DATA_LEN)
+		return features;
 
-	if (dev->mtu > ETH_DATA_LEN) {
-		if (tp->mac_version > RTL_GIGA_MAC_VER_06)
-			features &= ~NETIF_F_ALL_TSO;
-		if (!rtl_supports_jumbo_tx_csum(tp->mac_version))
-			features &= ~NETIF_F_CSUM_MASK;
-	}
+	/* The v3 path checks the actual MSS in rtl8169_features_check().
+	 * Small-MSS connections can still use TSO on a jumbo interface.
+	 */
+	if (tp->mac_version != RTL_GIGA_MAC_VER_80 &&
+	    (dev->mtu > TD_MSS_MAX || tp->mac_version > RTL_GIGA_MAC_VER_06))
+		features &= ~NETIF_F_ALL_TSO;
+	if (!rtl_supports_jumbo_tx_csum(tp->mac_version))
+		features &= ~NETIF_F_CSUM_MASK;
 
 	return features;
 }
@@ -2328,6 +2362,79 @@ rtl_coalesce_info(struct rtl8169_private *tp)
 	return ERR_PTR(-ELNRNG);
 }
 
+/* The r8127 driver scales the timer by 512. Sustained MSI-X traffic
+ * on RTL8127A gives a minimum spacing of about 4.1 us per count.
+ * This limits the interrupt rate, without delaying an idle first IRQ.
+ */
+#define RTL8127_MITI_NS			4096U
+#define RTL8127_MITI_DEFAULT_US		16U
+
+static u32 rtl8127_miti_usecs(u8 ticks)
+{
+	return DIV_ROUND_CLOSEST(ticks * RTL8127_MITI_NS, NSEC_PER_USEC);
+}
+
+static u8 rtl8127_miti_ticks(u32 usecs)
+{
+	if (!usecs)
+		return 0;
+
+	return max_t(u32, 1, DIV_ROUND_CLOSEST(usecs * NSEC_PER_USEC,
+					       RTL8127_MITI_NS));
+}
+
+static void rtl8127_write_miti(struct rtl8169_private *tp)
+{
+	lockdep_assert_held(&tp->miti_lock);
+
+	for (int q = 0; q < tp->num_rx_rings; q++)
+		RTL_W8(tp, RTL8127_RX_MITI(q), tp->rx_miti);
+
+	/* The driver uses TX queue 0, even though its vector is 8. */
+	RTL_W8(tp, RTL8127_TX_MITI(0), tp->tx_miti);
+}
+
+static bool rtl8127_has_miti(struct rtl8169_private *tp)
+{
+	return tp->irq_nvecs > 1 && tp->pci_dev->msix_enabled;
+}
+
+static int rtl8127_get_coalesce(struct net_device *dev,
+				struct ethtool_coalesce *ec,
+				struct kernel_ethtool_coalesce *kernel_coal,
+				struct netlink_ext_ack *extack)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	guard(spinlock)(&tp->miti_lock);
+	ec->rx_coalesce_usecs = rtl8127_miti_usecs(tp->rx_miti);
+	ec->tx_coalesce_usecs = rtl8127_miti_usecs(tp->tx_miti);
+
+	return 0;
+}
+
+static int rtl8127_set_coalesce(struct net_device *dev,
+				struct ethtool_coalesce *ec,
+				struct kernel_ethtool_coalesce *kernel_coal,
+				struct netlink_ext_ack *extack)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	if (max(ec->rx_coalesce_usecs, ec->tx_coalesce_usecs) >
+	    rtl8127_miti_usecs(U8_MAX)) {
+		NL_SET_ERR_MSG_MOD(extack, "Requested interval exceeds the 8-bit timer range");
+		return -ERANGE;
+	}
+
+	guard(spinlock)(&tp->miti_lock);
+	tp->rx_miti = rtl8127_miti_ticks(ec->rx_coalesce_usecs);
+	tp->tx_miti = rtl8127_miti_ticks(ec->tx_coalesce_usecs);
+	if (netif_running(dev) && netif_device_present(dev))
+		rtl8127_write_miti(tp);
+
+	return 0;
+}
+
 static int rtl_get_coalesce(struct net_device *dev,
 			    struct ethtool_coalesce *ec,
 			    struct kernel_ethtool_coalesce *kernel_coal,
@@ -2521,10 +2628,46 @@ static void rtl8169_get_ringparam(struct net_device *dev,
 				  struct kernel_ethtool_ringparam *kernel_data,
 				  struct netlink_ext_ack *extack)
 {
-	data->rx_max_pending = NUM_RX_DESC;
-	data->rx_pending = NUM_RX_DESC;
-	data->tx_max_pending = NUM_TX_DESC;
-	data->tx_pending = NUM_TX_DESC;
+	struct rtl8169_private *tp = netdev_priv(dev);
+	unsigned int limit = tp->mac_version == RTL_GIGA_MAC_VER_80 ?
+			     RTL8127_MAX_DESC : R8169_DEFAULT_DESC;
+
+	data->rx_max_pending = limit;
+	data->rx_pending = tp->rx_entries;
+	data->tx_max_pending = limit;
+	data->tx_pending = tp->tx_entries;
+}
+
+static bool rtl8127_ring_size_valid(u32 entries)
+{
+	return entries >= R8169_DEFAULT_DESC && entries <= RTL8127_MAX_DESC &&
+	       is_power_of_2(entries);
+}
+
+static int rtl8127_set_ringparam(struct net_device *dev,
+				 struct ethtool_ringparam *data,
+				 struct kernel_ethtool_ringparam *kernel_data,
+				 struct netlink_ext_ack *extack)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	if (data->rx_mini_pending || data->rx_jumbo_pending)
+		return -EINVAL;
+	if (!rtl8127_ring_size_valid(data->rx_pending) ||
+	    !rtl8127_ring_size_valid(data->tx_pending)) {
+		NL_SET_ERR_MSG_MOD(extack, "Use 256, 512 or 1024 descriptors");
+		return -EINVAL;
+	}
+	if (netif_running(dev)) {
+		NL_SET_ERR_MSG_MOD(extack, "Bring the interface down before changing ring sizes");
+		return -EBUSY;
+	}
+
+	/* No outstanding mappings while down. Allocate on the next open. */
+	tp->rx_entries = data->rx_pending;
+	tp->tx_entries = data->tx_pending;
+
+	return 0;
 }
 
 static void rtl8169_get_pause_stats(struct net_device *dev,
@@ -2825,7 +2968,7 @@ static void rtl8169_rx_desc_init(struct rtl8169_private *tp)
 	for (int i = 0; i < tp->num_rx_rings; i++) {
 		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
 
-		memset(ring->rx_desc_array, 0x0, R8169_RX_RING_BYTES);
+		memset(ring->rx_desc_array, 0x0, R8169_RX_RING_BYTES(tp));
 	}
 }
 
@@ -2898,9 +3041,15 @@ static void rtl8169_init_rss(struct rtl8169_private *tp)
 
 static void rtl_setup_rx_params(struct rtl8169_private *tp)
 {
+	tp->rx_entries = R8169_DEFAULT_DESC;
+	tp->tx_entries = R8169_DEFAULT_DESC;
 	tp->num_rx_rings = 1;
 	switch (tp->mac_version) {
 	case RTL_GIGA_MAC_VER_80:
+		/* At 10 Gb/s, 512 descriptors cover about 630 us of
+		 * full-size standard Ethernet frames on a single queue.
+		 */
+		tp->rx_entries = 2 * R8169_DEFAULT_DESC;
 		tp->hw_supp_num_rx_queues = R8169_MAX_RX_QUEUES;
 		tp->rss_data->hw_supp_indir_tbl_entries = RTL_MAX_INDIRECTION_TABLE_ENTRIES;
 		break;
@@ -4374,6 +4523,14 @@ static void rtl_hw_start_8127a(struct rtl8169_private *tp)
 {
 	rtl_set_def_aspm_entry_latency(tp);
 	rtl_hw_start_8125_common(tp);
+
+	r8168_mac_ocp_modify(tp, RTL8127_TX_DESC_FORMAT, RTL8127_TX_DESC_MASK,
+			     RTL8127_TX_DESC_V3);
+
+	if (rtl8127_has_miti(tp)) {
+		guard(spinlock)(&tp->miti_lock);
+		rtl8127_write_miti(tp);
+	}
 }
 
 static void rtl_hw_config(struct rtl8169_private *tp)
@@ -4433,7 +4590,7 @@ static void rtl_hw_start_8125(struct rtl8169_private *tp)
 
 	RTL_W8(tp, INT_CFG0_8125, 0x00);
 
-	/* disable interrupt coalescing */
+	/* Clear stale timers before restoring active RTL8127A queues. */
 	switch (tp->mac_version) {
 	case RTL_GIGA_MAC_VER_61:
 	case RTL_GIGA_MAC_VER_64:
@@ -4598,7 +4755,7 @@ static struct page *rtl8169_alloc_rx_data(struct rtl8169_private *tp,
 		return NULL;
 	}
 
-	ring->rx_buf_dma_addr[index] = mapping;
+	ring->buf[index].dma = mapping;
 	if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS)
 		desc->rss_addr = cpu_to_le64(mapping);
 	else
@@ -4613,13 +4770,13 @@ static void rtl8169_rx_clear(struct rtl8169_private *tp,
 {
 	int i;
 
-	for (i = 0; i < NUM_RX_DESC && ring->rx_databuff[i]; i++) {
+	for (i = 0; i < tp->rx_entries && ring->buf[i].page; i++) {
 		dma_unmap_page(tp_to_dev(tp),
-			       ring->rx_buf_dma_addr[i],
+			       ring->buf[i].dma,
 			       R8169_RX_BUF_SIZE, DMA_FROM_DEVICE);
-		__free_pages(ring->rx_databuff[i], get_order(R8169_RX_BUF_SIZE));
-		ring->rx_databuff[i] = NULL;
-		ring->rx_buf_dma_addr[i] = 0;
+		__free_pages(ring->buf[i].page, get_order(R8169_RX_BUF_SIZE));
+		ring->buf[i].page = NULL;
+		ring->buf[i].dma = 0;
 		if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS) {
 			ring->rx_desc_array[i].rss_addr = 0;
 			ring->rx_desc_array[i].rss_opts1 = 0;
@@ -4646,7 +4803,7 @@ static int rtl8169_rx_fill(struct rtl8169_private *tp, struct rtl8169_rx_ring *r
 {
 	int i;
 
-	for (i = 0; i < NUM_RX_DESC; i++) {
+	for (i = 0; i < tp->rx_entries; i++) {
 		struct page *data;
 
 		data = rtl8169_alloc_rx_data(tp, ring, i);
@@ -4654,46 +4811,71 @@ static int rtl8169_rx_fill(struct rtl8169_private *tp, struct rtl8169_rx_ring *r
 			rtl8169_rx_clear(tp, ring);
 			return -ENOMEM;
 		}
-		ring->rx_databuff[i] = data;
+		ring->buf[i].page = data;
 	}
 
 	/* mark as last descriptor in the ring */
-	rtl8169_mark_as_last_descriptor(tp, &ring->rx_desc_array[NUM_RX_DESC - 1]);
+	rtl8169_mark_as_last_descriptor(tp, &ring->rx_desc_array[tp->rx_entries - 1]);
 
 	return 0;
 }
 
-static int rtl8169_alloc_rx_desc(struct rtl8169_private *tp)
+/* The device owns only the coherent descriptors. Keep the software
+ * bookkeeping separate so it need not be physically contiguous.
+ */
+static int rtl8169_alloc_desc(struct rtl8169_private *tp)
 {
-	struct pci_dev *pdev = tp->pci_dev;
-	struct rtl8169_rx_ring *ring;
+	struct device *dev = tp_to_dev(tp);
+
+	/* The hardware requires 256-byte alignment for both rings. */
+	tp->TxDescArray = dma_alloc_coherent(dev, R8169_TX_RING_BYTES(tp),
+					     &tp->TxPhyAddr, GFP_KERNEL);
+	if (!tp->TxDescArray)
+		return -ENOMEM;
+
+	tp->tx_skb = kvzalloc_objs(*tp->tx_skb, tp->tx_entries);
+	if (!tp->tx_skb)
+		return -ENOMEM;
 
 	for (int i = 0; i < tp->num_rx_rings; i++) {
-		ring = &tp->rx_ring[i];
-		ring->rx_desc_array = dma_alloc_coherent(&pdev->dev,
-							 R8169_RX_RING_BYTES,
-							 &ring->rx_phy_addr,
-							 GFP_KERNEL);
+		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
+
+		ring->buf = kvzalloc_objs(*ring->buf, tp->rx_entries);
+		if (!ring->buf)
+			return -ENOMEM;
+
+		ring->rx_desc_array = dma_alloc_coherent(dev, R8169_RX_RING_BYTES(tp),
+							 &ring->rx_phy_addr, GFP_KERNEL);
 		if (!ring->rx_desc_array)
 			return -ENOMEM;
 	}
+
 	return 0;
 }
 
-static void rtl8169_free_rx_desc(struct rtl8169_private *tp)
+/* Also used for a partially allocated set of rings on open failure. */
+static void rtl8169_free_desc(struct rtl8169_private *tp)
 {
-	struct pci_dev *pdev = tp->pci_dev;
-	struct rtl8169_rx_ring *ring;
+	struct device *dev = tp_to_dev(tp);
 
 	for (int i = 0; i < tp->num_rx_rings; i++) {
-		ring = &tp->rx_ring[i];
+		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
+
 		if (ring->rx_desc_array) {
-			dma_free_coherent(&pdev->dev,
-					  R8169_RX_RING_BYTES,
-					  ring->rx_desc_array,
-					  ring->rx_phy_addr);
+			dma_free_coherent(dev, R8169_RX_RING_BYTES(tp),
+					  ring->rx_desc_array, ring->rx_phy_addr);
 			ring->rx_desc_array = NULL;
 		}
+		kvfree(ring->buf);
+		ring->buf = NULL;
+	}
+
+	kvfree(tp->tx_skb);
+	tp->tx_skb = NULL;
+	if (tp->TxDescArray) {
+		dma_free_coherent(dev, R8169_TX_RING_BYTES(tp), tp->TxDescArray,
+				  tp->TxPhyAddr);
+		tp->TxDescArray = NULL;
 	}
 }
 
@@ -4704,12 +4886,9 @@ static int rtl8169_init_ring(struct rtl8169_private *tp)
 	rtl8169_init_ring_indexes(tp);
 	rtl8169_rx_desc_init(tp);
 
-	memset(tp->tx_skb, 0, sizeof(tp->tx_skb));
-
 	for (i = 0; i < tp->num_rx_rings; i++) {
 		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
 
-		memset(ring->rx_databuff, 0, sizeof(ring->rx_databuff));
 		ret = rtl8169_rx_fill(tp, ring);
 		if (ret < 0)
 			goto err_clear;
@@ -4733,13 +4912,19 @@ static void rtl8169_unmap_tx_skb(struct rtl8169_private *tp, unsigned int entry)
 	memset(tx_skb, 0, sizeof(*tx_skb));
 }
 
+/* Ring sizes are powers of two and stay fixed while the device is up. */
+static unsigned int rtl_tx_index(const struct rtl8169_private *tp, u32 index)
+{
+	return index & (tp->tx_entries - 1);
+}
+
 static void rtl8169_tx_clear_range(struct rtl8169_private *tp, u32 start,
 				   unsigned int n)
 {
 	unsigned int i;
 
 	for (i = 0; i < n; i++) {
-		unsigned int entry = (start + i) % NUM_TX_DESC;
+		unsigned int entry = rtl_tx_index(tp, start + i);
 		struct ring_info *tx_skb = tp->tx_skb + entry;
 		unsigned int len = tx_skb->len;
 
@@ -4755,7 +4940,7 @@ static void rtl8169_tx_clear_range(struct rtl8169_private *tp, u32 start,
 
 static void rtl8169_tx_clear(struct rtl8169_private *tp)
 {
-	rtl8169_tx_clear_range(tp, tp->dirty_tx, NUM_TX_DESC);
+	rtl8169_tx_clear_range(tp, tp->dirty_tx, tp->tx_entries);
 	netdev_reset_queue(tp->dev);
 }
 
@@ -4823,8 +5008,8 @@ static void rtl8169_rx_desc_reset(struct rtl8169_private *tp)
 	for (int i = 0; i < tp->num_rx_rings; i++) {
 		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
 
-		for (int j = 0; j < NUM_RX_DESC; j++) {
-			dma_addr_t phy_addr = ring->rx_buf_dma_addr[j];
+		for (int j = 0; j < tp->rx_entries; j++) {
+			dma_addr_t phy_addr = ring->buf[j].dma;
 
 			if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS)
 				ring->rx_desc_array[j].rss_addr = cpu_to_le64(phy_addr);
@@ -4873,7 +5058,7 @@ static int rtl8169_tx_map(struct rtl8169_private *tp, const u32 *opts, u32 len,
 	txd->opts2 = cpu_to_le32(opts[1]);
 
 	opts1 = opts[0] | len;
-	if (entry == NUM_TX_DESC - 1)
+	if (entry == tp->tx_entries - 1)
 		opts1 |= RingEnd;
 	if (desc_own)
 		opts1 |= DescOwn;
@@ -4895,7 +5080,7 @@ static int rtl8169_xmit_frags(struct rtl8169_private *tp, struct sk_buff *skb,
 		void *addr = skb_frag_address(frag);
 		u32 len = skb_frag_size(frag);
 
-		entry = (entry + 1) % NUM_TX_DESC;
+		entry = rtl_tx_index(tp, entry + 1);
 
 		if (unlikely(rtl8169_tx_map(tp, opts, len, addr, entry, true)))
 			goto err_out;
@@ -4960,6 +5145,10 @@ static unsigned int rtl_quirk_packet_padto(struct rtl8169_private *tp,
 					   struct sk_buff *skb)
 {
 	unsigned int padto = 0;
+
+	/* The v3 path needs padding only on actual short frames. */
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+		return skb->len < ETH_ZLEN ? ETH_ZLEN : 0;
 
 	switch (tp->mac_version) {
 	case RTL_GIGA_MAC_VER_61 ... RTL_GIGA_MAC_VER_63:
@@ -5069,9 +5258,120 @@ static bool rtl8169_tso_csum_v2(struct rtl8169_private *tp,
 	return true;
 }
 
+/* Realtek r8127 v3 encodes IPv4 explicitly and IPv6 implicitly. Only
+ * IPv6 needs the checksum offset, in word 0. The v2 encoding in word 1
+ * can stall Tx. Leave both words untouched on software fallback.
+ */
+static bool rtl8127_tx_csum(struct sk_buff *skb, u32 *opts)
+{
+	unsigned int start = skb_checksum_start_offset(skb);
+	unsigned int nhoff = skb_network_offset(skb);
+	u32 flags = 0;
+	u8 proto;
+
+	/* Software GSO can leave a short tail after ndo_features_check().
+	 * The NIC infers the checksum field from the protocol.
+	 */
+	if (skb->len < ETH_ZLEN || skb_csum_is_sctp(skb) ||
+	    !skb_transport_header_was_set(skb) || nhoff < ETH_HLEN ||
+	    start > TCPHO_MAX || start > skb_headlen(skb) || nhoff > start ||
+	    start != skb_transport_offset(skb))
+		return false;
+
+	switch (vlan_get_protocol(skb)) {
+	case htons(ETH_P_IP):
+		if (start - nhoff < sizeof(struct iphdr) || ip_hdr(skb)->version != 4 ||
+		    start - nhoff != ip_hdrlen(skb) || ip_is_fragment(ip_hdr(skb)))
+			return false;
+		flags = TD1_IPv4_CS;
+		proto = ip_hdr(skb)->protocol;
+		break;
+	case htons(ETH_P_IPV6):
+		if (start - nhoff != sizeof(struct ipv6hdr) || ipv6_hdr(skb)->version != 6)
+			return false;
+		proto = ipv6_hdr(skb)->nexthdr;
+		break;
+	default:
+		return false;
+	}
+
+	if (proto == IPPROTO_TCP && skb->csum_offset == offsetof(struct tcphdr, check) &&
+	    start + sizeof(struct tcphdr) <= skb_headlen(skb))
+		flags |= TD1_TCP_CS;
+	else if (proto == IPPROTO_UDP && skb->csum_offset == offsetof(struct udphdr, check) &&
+		 start + sizeof(struct udphdr) <= skb_headlen(skb))
+		flags |= TD1_UDP_CS;
+	else
+		return false;
+
+	if (!(flags & TD1_IPv4_CS))
+		opts[0] |= start << TCPHO_SHIFT;
+	opts[1] |= flags;
+
+	return true;
+}
+
+/* Validate before segmentation and again before encoding the descriptor.
+ * tcp_v6_gso_csum_prep() also needs both headers in the linear area.
+ */
+static bool rtl8127_tso_headers_valid(struct sk_buff *skb)
+{
+	unsigned int offset = skb_transport_offset(skb);
+	unsigned int nhoff = skb_network_offset(skb);
+	unsigned int iplen;
+
+	if (offset > RTL8127_GTTCPHO_MAX || !IS_ALIGNED(offset, 2) ||
+	    offset + sizeof(struct tcphdr) > skb_headlen(skb) ||
+	    nhoff < ETH_HLEN || nhoff > offset)
+		return false;
+
+	iplen = skb_shinfo(skb)->gso_type & SKB_GSO_TCPV6 ?
+		sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+	return offset - nhoff >= iplen;
+}
+
+static bool rtl8169_tso_csum_v3(struct sk_buff *skb, u32 *opts)
+{
+	struct skb_shared_info *shinfo = skb_shinfo(skb);
+	u32 mss = shinfo->gso_size;
+
+	if (!mss) {
+		if (skb->ip_summed == CHECKSUM_PARTIAL) {
+			if (rtl8127_tx_csum(skb, opts))
+				return true;
+			if (skb_csum_hwoffload_help(skb, 0))
+				return false;
+		}
+
+		/* Finish a software checksum before adding Ethernet padding. */
+		return !__skb_put_padto(skb, ETH_ZLEN, false);
+	}
+
+	if (unlikely(mss > TD_MSS_MAX || !rtl8127_tso_headers_valid(skb)))
+		return false;
+
+	if (shinfo->gso_type & SKB_GSO_TCPV4) {
+		opts[1] |= TD2_GTSENV4;
+	} else if (shinfo->gso_type & SKB_GSO_TCPV6) {
+		/* Hardware treats TD2_GTSENV4 == 0 as IPv6 */
+		if (skb_cow_head(skb, 0))
+			return false;
+
+		tcp_v6_gso_csum_prep(skb);
+	} else {
+		WARN_ON_ONCE(1);
+		return false;
+	}
+
+	opts[0] |= skb_transport_offset(skb) << GTTCPHO_SHIFT;
+	opts[1] |= TD2_LSO | TD2_GTSTCP | mss << TD1_MSS_SHIFT;
+
+	return true;
+}
+
 static unsigned int rtl_tx_slots_avail(struct rtl8169_private *tp)
 {
-	return READ_ONCE(tp->dirty_tx) + NUM_TX_DESC - READ_ONCE(tp->cur_tx);
+	return READ_ONCE(tp->dirty_tx) + tp->tx_entries - READ_ONCE(tp->cur_tx);
 }
 
 /* Versions RTL8102e and from RTL8168c onwards support csum_v2 */
@@ -5098,7 +5398,7 @@ static netdev_tx_t rtl8169_start_xmit(struct sk_buff *skb,
 				      struct net_device *dev)
 {
 	struct rtl8169_private *tp = netdev_priv(dev);
-	unsigned int entry = tp->cur_tx % NUM_TX_DESC;
+	unsigned int entry = rtl_tx_index(tp, tp->cur_tx);
 	struct TxDesc *txd_first, *txd_last;
 	bool stop_queue, door_bell;
 	unsigned int frags;
@@ -5114,10 +5414,14 @@ static netdev_tx_t rtl8169_start_xmit(struct sk_buff *skb,
 	opts[1] = rtl8169_tx_vlan_tag(skb);
 	opts[0] = 0;
 
-	if (!rtl_chip_supports_csum_v2(tp))
+	if (!rtl_chip_supports_csum_v2(tp)) {
 		rtl8169_tso_csum_v1(skb, opts);
-	else if (!rtl8169_tso_csum_v2(tp, skb, opts))
+	} else if (tp->mac_version == RTL_GIGA_MAC_VER_80) {
+		if (!rtl8169_tso_csum_v3(skb, opts))
+			goto err_dma_0;
+	} else if (!rtl8169_tso_csum_v2(tp, skb, opts)) {
 		goto err_dma_0;
+	}
 
 	if (unlikely(rtl8169_tx_map(tp, opts, skb_headlen(skb), skb->data,
 				    entry, false)))
@@ -5129,7 +5433,7 @@ static netdev_tx_t rtl8169_start_xmit(struct sk_buff *skb,
 	if (frags) {
 		if (rtl8169_xmit_frags(tp, skb, opts, entry))
 			goto err_dma_1;
-		entry = (entry + frags) % NUM_TX_DESC;
+		entry = rtl_tx_index(tp, entry + frags);
 	}
 
 	txd_last = tp->TxDescArray + entry;
@@ -5207,6 +5511,13 @@ static netdev_features_t rtl8169_features_check(struct sk_buff *skb,
 		if (tp->mac_version == RTL_GIGA_MAC_VER_34)
 			features = rtl8168evl_fix_tso(skb, features);
 
+		if (tp->mac_version == RTL_GIGA_MAC_VER_80 &&
+		    !rtl8127_tso_headers_valid(skb))
+			features &= ~NETIF_F_ALL_TSO;
+
+		if (skb_shinfo(skb)->gso_size > TD_MSS_MAX)
+			features &= ~NETIF_F_ALL_TSO;
+
 		if (skb_transport_offset(skb) > GTTCPHO_MAX &&
 		    rtl_chip_supports_csum_v2(tp))
 			features &= ~NETIF_F_ALL_TSO;
@@ -5259,7 +5570,7 @@ static unsigned int rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 	dirty_tx = tp->dirty_tx;
 
 	while (READ_ONCE(tp->cur_tx) != dirty_tx) {
-		unsigned int entry = dirty_tx % NUM_TX_DESC;
+		unsigned int entry = rtl_tx_index(tp, dirty_tx);
 		u32 status;
 
 		status = le32_to_cpu(READ_ONCE(tp->TxDescArray[entry].opts1));
@@ -5405,7 +5716,8 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp,
 	int count;
 
 	for (count = 0; count < budget; count++, ring->cur_rx++) {
-		unsigned int pkt_size, entry = ring->cur_rx % NUM_RX_DESC;
+		unsigned int entry = ring->cur_rx & (tp->rx_entries - 1);
+		unsigned int pkt_size;
 		struct RxDesc *desc = ring->rx_desc_array + entry;
 		struct sk_buff *skb;
 		const void *rx_buf;
@@ -5469,8 +5781,8 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp,
 			goto release_descriptor;
 		}
 
-		addr = ring->rx_buf_dma_addr[entry];
-		rx_buf = page_address(ring->rx_databuff[entry]);
+		addr = ring->buf[entry].dma;
+		rx_buf = page_address(ring->buf[entry].page);
 
 		dma_sync_single_for_cpu(d, addr, pkt_size, DMA_FROM_DEVICE);
 		prefetch(rx_buf);
@@ -5499,7 +5811,7 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp,
 		dev_sw_netstats_rx_add(dev, pkt_size);
 release_descriptor:
 		if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS)
-			desc->rss_addr = cpu_to_le64(ring->rx_buf_dma_addr[entry]);
+			desc->rss_addr = cpu_to_le64(ring->buf[entry].dma);
 		rtl8169_mark_to_asic(tp, desc);
 	}
 
@@ -5779,6 +6091,14 @@ static void rtl8169_down(struct rtl8169_private *tp)
 	rtl_pci_commit(tp);
 
 	rtl8169_cleanup(tp);
+
+	/* The v3 selector survives MAC reset. Clear it once DMA has
+	 * stopped so a subsequent legacy driver can transmit safely.
+	 */
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+		r8168_mac_ocp_modify(tp, RTL8127_TX_DESC_FORMAT,
+				     RTL8127_TX_DESC_MASK, 0);
+
 	rtl_disable_exit_l1(tp);
 	rtl_prepare_power_down(tp);
 
@@ -5817,10 +6137,7 @@ static int rtl8169_close(struct net_device *dev)
 
 	phylink_disconnect_phy(tp->phylink);
 
-	dma_free_coherent(&pdev->dev, R8169_TX_RING_BYTES, tp->TxDescArray,
-			  tp->TxPhyAddr);
-	tp->TxDescArray = NULL;
-	rtl8169_free_rx_desc(tp);
+	rtl8169_free_desc(tp);
 
 	pm_runtime_put_sync(&pdev->dev);
 
@@ -5846,31 +6163,23 @@ static int rtl_open(struct net_device *dev)
 {
 	struct rtl8169_private *tp = netdev_priv(dev);
 	struct pci_dev *pdev = tp->pci_dev;
-	int retval = -ENOMEM;
+	int retval;
 
 	pm_runtime_get_sync(&pdev->dev);
 
-	/*
-	 * Rx and Tx descriptors needs 256 bytes alignment.
-	 * dma_alloc_coherent provides more.
-	 */
-	tp->TxDescArray = dma_alloc_coherent(&pdev->dev, R8169_TX_RING_BYTES,
-					     &tp->TxPhyAddr, GFP_KERNEL);
-	if (!tp->TxDescArray)
-		goto out;
-
-	if (rtl8169_alloc_rx_desc(tp) < 0)
-		goto err_free_rx_1;
+	retval = rtl8169_alloc_desc(tp);
+	if (retval < 0)
+		goto err_free_desc;
 
 	retval = rtl8169_init_ring(tp);
 	if (retval < 0)
-		goto err_free_rx_1;
+		goto err_free_desc;
 
 	rtl_request_firmware(tp);
 
 	retval = rtl8169_request_irq(tp);
 	if (retval < 0)
-		goto err_release_fw_2;
+		goto err_release_fw;
 
 	if (tp->phydev) {
 		retval = r8169_phy_connect(tp);
@@ -5888,15 +6197,12 @@ out:
 
 err_free_irq:
 	rtl8169_free_irq(tp);
-err_release_fw_2:
+err_release_fw:
 	rtl_release_firmware(tp);
 	for (int i = 0; i < tp->num_rx_rings; i++)
 		rtl8169_rx_clear(tp, &tp->rx_ring[i]);
-err_free_rx_1:
-	rtl8169_free_rx_desc(tp);
-	dma_free_coherent(&pdev->dev, R8169_TX_RING_BYTES, tp->TxDescArray,
-			  tp->TxPhyAddr);
-	tp->TxDescArray = NULL;
+err_free_desc:
+	rtl8169_free_desc(tp);
 	goto out;
 }
 
@@ -6807,33 +7113,49 @@ static void rtl8169_get_channels(struct net_device *dev,
 	}
 }
 
+#define RTL8169_ETHTOOL_COMMON	\
+	.get_drvinfo		= rtl8169_get_drvinfo,		\
+	.get_regs_len		= rtl8169_get_regs_len,		\
+	.get_link		= ethtool_op_get_link,		\
+	.get_regs		= rtl8169_get_regs,		\
+	.get_wol		= rtl8169_get_wol,		\
+	.set_wol		= rtl8169_set_wol,		\
+	.get_strings		= rtl8169_get_strings,		\
+	.get_sset_count		= rtl8169_get_sset_count,	\
+	.get_ethtool_stats	= rtl8169_get_ethtool_stats,	\
+	.get_ts_info		= ethtool_op_get_ts_info,	\
+	.nway_reset		= rtl8169_nway_reset,		\
+	.get_eee		= rtl8169_get_eee,		\
+	.set_eee		= rtl8169_set_eee,		\
+	.get_channels		= rtl8169_get_channels,		\
+	.get_link_ksettings	= rtl8169_get_link_ksettings,	\
+	.set_link_ksettings	= rtl8169_set_link_ksettings,	\
+	.get_ringparam		= rtl8169_get_ringparam,	\
+	.get_pause_stats	= rtl8169_get_pause_stats,	\
+	.get_pauseparam		= rtl8169_get_pauseparam,	\
+	.set_pauseparam		= rtl8169_set_pauseparam,	\
+	.get_eth_mac_stats	= rtl8169_get_eth_mac_stats,	\
+	.get_eth_ctrl_stats	= rtl8169_get_eth_ctrl_stats
+
 static const struct ethtool_ops rtl8169_ethtool_ops = {
+	RTL8169_ETHTOOL_COMMON,
 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
 				     ETHTOOL_COALESCE_MAX_FRAMES,
-	.get_drvinfo		= rtl8169_get_drvinfo,
-	.get_regs_len		= rtl8169_get_regs_len,
-	.get_link		= ethtool_op_get_link,
 	.get_coalesce		= rtl_get_coalesce,
 	.set_coalesce		= rtl_set_coalesce,
-	.get_regs		= rtl8169_get_regs,
-	.get_wol		= rtl8169_get_wol,
-	.set_wol		= rtl8169_set_wol,
-	.get_strings		= rtl8169_get_strings,
-	.get_sset_count		= rtl8169_get_sset_count,
-	.get_ethtool_stats	= rtl8169_get_ethtool_stats,
-	.get_ts_info		= ethtool_op_get_ts_info,
-	.nway_reset		= rtl8169_nway_reset,
-	.get_eee		= rtl8169_get_eee,
-	.set_eee		= rtl8169_set_eee,
-	.get_channels		= rtl8169_get_channels,
-	.get_link_ksettings	= rtl8169_get_link_ksettings,
-	.set_link_ksettings	= rtl8169_set_link_ksettings,
-	.get_ringparam		= rtl8169_get_ringparam,
-	.get_pause_stats	= rtl8169_get_pause_stats,
-	.get_pauseparam		= rtl8169_get_pauseparam,
-	.set_pauseparam		= rtl8169_set_pauseparam,
-	.get_eth_mac_stats	= rtl8169_get_eth_mac_stats,
-	.get_eth_ctrl_stats	= rtl8169_get_eth_ctrl_stats,
+};
+
+static const struct ethtool_ops rtl8127_ethtool_ops = {
+	RTL8169_ETHTOOL_COMMON,
+	.set_ringparam		= rtl8127_set_ringparam,
+};
+
+static const struct ethtool_ops rtl8127_msix_ethtool_ops = {
+	RTL8169_ETHTOOL_COMMON,
+	.set_ringparam		= rtl8127_set_ringparam,
+	.supported_coalesce_params = ETHTOOL_COALESCE_USECS,
+	.get_coalesce		= rtl8127_get_coalesce,
+	.set_coalesce		= rtl8127_set_coalesce,
 };
 
 static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
@@ -6961,7 +7283,17 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	rtl_init_mac_address(tp);
 
-	dev->ethtool_ops = &rtl8169_ethtool_ops;
+	if (tp->mac_version != RTL_GIGA_MAC_VER_80) {
+		dev->ethtool_ops = &rtl8169_ethtool_ops;
+	} else if (rtl8127_has_miti(tp)) {
+		spin_lock_init(&tp->miti_lock);
+		/* Stay below the default 20 us software deferral window. */
+		tp->rx_miti = rtl8127_miti_ticks(RTL8127_MITI_DEFAULT_US);
+		tp->tx_miti = tp->rx_miti;
+		dev->ethtool_ops = &rtl8127_msix_ethtool_ops;
+	} else {
+		dev->ethtool_ops = &rtl8127_ethtool_ops;
+	}
 
 	dev->hw_features = NETIF_F_IP_CSUM | NETIF_F_RXCSUM |
 			   NETIF_F_HW_VLAN_CTAG_TX | NETIF_F_HW_VLAN_CTAG_RX;

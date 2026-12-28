@@ -482,11 +482,21 @@ void aurora_shim_out_compute_waiters(u32 *waiters_out, u64 *waits_out)
 		*waits_out = (u64)atomic64_read_acquire(&aurora_out_compute_waits);
 }
 
+/*
+ * Periodic fallback interval for walking inner_chain when no Aurora node has
+ * completed yet (e.g. an external non-Aurora prev fence signaled). Normal
+ * completions advance done_seq and trigger GC on the very next arm.
+ */
+#define AURORA_TIMELINE_GC_INTERVAL 32
+
 struct aurora_timeline {
 	spinlock_t lock;
 	struct kref ref;
 	u64 *completed_ptr;
 	u64 completed;
+	u64 done_seq;
+	u64 last_gc_seq;
+	u32 arms_since_gc;
 	struct dma_fence *last_chain;
 	/* Non-exported mirror chain of inner hardware fences for scope chaining. */
 	struct dma_fence *inner_chain;
@@ -581,6 +591,7 @@ static void aurora_timeline_mark_done(struct aurora_timeline_node *node)
 
 	spin_lock_irqsave(&tl->lock, flags);
 	node->done = true;
+	tl->done_seq++;
 	list_for_each_entry_safe(cur, tmp, &tl->pending, link) {
 		if (!cur->done)
 			break;
@@ -636,6 +647,7 @@ static void aurora_timeline_arm_inner(struct aurora_timeline *tl,
 	struct dma_fence *arm_prev = NULL;
 	struct dma_fence_chain *drop_ic = NULL;
 	unsigned long flags;
+	bool do_gc = false;
 
 	if (!tl || !node || !fence || !point) {
 		dma_fence_put(prev);
@@ -687,11 +699,19 @@ static void aurora_timeline_arm_inner(struct aurora_timeline *tl,
 	}
 	old_chain = tl->last_chain;
 	tl->last_chain = chain_ref;
+	if (old_inner) {
+		if (tl->done_seq != tl->last_gc_seq ||
+		    ++tl->arms_since_gc >= AURORA_TIMELINE_GC_INTERVAL) {
+			tl->last_gc_seq = tl->done_seq;
+			tl->arms_since_gc = 0;
+			do_gc = true;
+		}
+	}
 	kref_get(&tl->ref);
 	list_add_tail(&node->link, &tl->pending);
 	spin_unlock_irqrestore(&tl->lock, flags);
 
-	if (old_inner) {
+	if (do_gc) {
 		struct dma_fence *iter;
 
 		/* Walk the chain once to trigger garbage collection. */

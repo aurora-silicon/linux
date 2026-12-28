@@ -943,7 +943,8 @@ ASAHI_TESTS = {
                                    'store-keeps-active-ref', 'disapprove-trylock',
                                    'no-domain-ref', 'no-registered-check',
                                    'lock-ret-overwrites-einval', 'put-after-unbreak',
-                                   'orderly-no-settle', 'remove-no-settle'), out()),
+                                   'orderly-no-settle', 'orderly-trylock-no-settle',
+                                   'remove-no-settle'), out()),
     # 7f674cf7's NHI registers its s2idle plan notifier under acio->lock and takes acio->lock
     # in it: an ABBA against the PM chain's rwsem (linux#5332).
     'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
@@ -1829,13 +1830,15 @@ ASAHI_TESTS = {
     't8132-sleep-refuse-tests.py': [([], PASS)],
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
-                                   'fallback-any-error', 'drop-precheck-priority'), []),
+                                   'fallback-any-error', 'drop-precheck-priority',
+                                   'dark-end-after-thaw', 'dark-end-every-pass'), []),
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
                                    'panel-ignored',
-                                   'cold-restore-keeps-enclave', 'pmp-error-ignored',
+                                   'cold-restore-keeps-enclave', 'enclave-silent-ignored',
+                                   'pmp-error-ignored',
                                    'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
