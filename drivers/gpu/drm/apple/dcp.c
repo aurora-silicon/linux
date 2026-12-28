@@ -7199,6 +7199,7 @@ static bool dcp_t6041_dpms_capable(struct apple_dcp *dcp);
 static bool dcp_13_5_dpms_capable(struct apple_dcp *dcp);
 static bool dcp_dpms_power_off(struct apple_dcp *dcp);
 static bool dcp_dpms_power_on(struct apple_dcp *dcp);
+static void dcp_13_5_dpms_wake_for_unbind(struct apple_dcp *dcp);
 static void dcp_s2r_prewarm_work(struct work_struct *work);
 static void dcp_ext_link_work(struct work_struct *work);
 static void dcp_ext_plug_work(struct work_struct *work);
@@ -7961,6 +7962,7 @@ static void dcp_fb_unmirror_all(struct apple_dcp *dcp)
 
 static void dcp_release_piodma_iommu_dev(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_release_piodma_iommu_dev, dcp);
 	if (dcp->retain_dma) {
 		WRITE_ONCE(dcp->quiescing, true);
 		return;
@@ -10213,6 +10215,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	if (dcp_is_ext26(dcp))
 		cancel_work_sync(&dcp->ext26_blank_work);
 	iomfb_v27_idle_cache_cancel(dcp);
+	dcp_13_5_dpms_wake_for_unbind(dcp);
 	if (READ_ONCE(dcp->retain_dma)) {
 		/* No firmware stop is acknowledged: detach host users, never DMA. */
 		scoped_guard(mutex, &dcp->iomfb.lock)
@@ -12141,13 +12144,10 @@ static void dcp_platform_remove(struct platform_device *pdev)
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
 		cancel_delayed_work_sync(&dcp->dpms_ext_wq);
 		dcp_hdmi_off_hold_stop(dcp);
-		if (system_state == SYSTEM_RUNNING &&
-		    (dcp->sleep_host_stop || dcp_13_5_dpms_capable(dcp)) &&
-		    dcp->dpms_powered_off) {
+		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
+		    dcp->dpms_powered_off)
 			dcp_dpms_power_on(dcp);
-			if (dcp_13_5_dpms_capable(dcp) && READ_ONCE(dcp->s2r_fw_down))
-				WRITE_ONCE(dcp->retain_dma, true);
-		}
+		dcp_13_5_dpms_wake_for_unbind(dcp);
 		dcp_ext_idle_close(dcp, true);
 	}
 	/* Registration pins callback/provider lifetimes until same-task scope end. */
@@ -15999,15 +15999,16 @@ static void __dcp_dpms_power_off(struct apple_dcp *dcp)
 		if (system_state != SYSTEM_RUNNING || READ_ONCE(dcp->crashed))
 			return;
 		ret = dcp_13_5_dpms_off_locked(dcp);
-		if (ret) {
+		if (ret && !READ_ONCE(dcp->s2r_fw_down)) {
 			dev_warn(dcp->dev,
 				 "DPMS: T8103 13.5 display stop failed, pipe-off only: %d\n",
 				 ret);
 			return;
 		}
 		dcp->dpms_powered_off = true;
-		dev_dbg(dcp->dev, "DPMS: T8103 13.5 display powered off in %lld ms\n",
-			ktime_ms_delta(ktime_get(), start));
+		if (!ret)
+			dev_dbg(dcp->dev, "DPMS: T8103 13.5 display powered off in %lld ms\n",
+				ktime_ms_delta(ktime_get(), start));
 		return;
 	}
 
@@ -17003,7 +17004,8 @@ static int dcp_13_5_dpms_off_locked(struct apple_dcp *dcp)
 
 	ret = dcp_13_5_quiesce_and_halt(dcp, "DPMS");
 	if (ret) {
-		dcp_s2r_idle_undo(dcp);
+		if (!READ_ONCE(dcp->crashed) && !dcp_s2r_rtkit_crashed(dcp))
+			dcp_s2r_idle_undo(dcp);
 		dcp_s2r_put_darts(dcp);
 		return ret;
 	}
@@ -17067,6 +17069,32 @@ static int dcp_13_5_dpms_on_locked(struct apple_dcp *dcp)
 
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	return 0;
+}
+
+static bool dcp_13_5_dpms_off_state(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp->s2r_prewarm_lock);
+	return dcp->dpms_powered_off && READ_ONCE(dcp->s2r_fw_down);
+}
+
+/*
+ * At runtime, unbinding apple-drm or a sibling component calls
+ * dcp_comp_unbind() directly without dcp_platform_remove(). Wake a DPMS-off
+ * T8103 13.5 internal panel before endpoint/piodma/RTKit teardown; if waking
+ * fails (or the panel already crashed/cold-stopped while dark), retain the
+ * live session so DMA mappings are never detached against dark display DARTs.
+ */
+static void dcp_13_5_dpms_wake_for_unbind(struct apple_dcp *dcp)
+{
+	if (!dcp_system_running() || !dcp_13_5_dpms_capable(dcp) ||
+	    READ_ONCE(dcp->retain_dma) || !dcp_13_5_dpms_off_state(dcp))
+		return;
+	if (!READ_ONCE(dcp->crashed) && !READ_ONCE(dcp->sleep_cold_stopped))
+		dcp_dpms_power_on(dcp);
+	if (READ_ONCE(dcp->s2r_fw_down)) {
+		if (dcp_retain_live_session(dcp))
+			WRITE_ONCE(dcp->retain_dma, true);
+	}
 }
 
 /* True when the firmware is back; false leaves it crashed, the panel off until reboot. */
@@ -18857,8 +18885,7 @@ static int dcp_hib_prepare(struct apple_dcp *dcp)
 	/* Taken down at .freeze with the sleep's stop instead (apple_platform_freeze()). */
 	if (dcp_t6041_hib_capable())
 		return 0;
-	if (dcp_13_5_dpms_capable(dcp) && dcp->dpms_powered_off &&
-	    READ_ONCE(dcp->s2r_fw_down)) {
+	if (dcp_13_5_dpms_capable(dcp) && READ_ONCE(dcp->s2r_fw_down)) {
 		dcp_dpms_power_on(dcp);
 		if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->s2r_fw_down))
 			return -EIO;
