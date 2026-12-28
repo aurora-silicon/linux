@@ -11,6 +11,14 @@ pub(crate) const fn sksm_j813_defer_eps(spec: &ChipSpec) -> bool {
     spec.is_j813_forms()
 }
 
+/// Whether an SKSM chip powers up its GPU domain through T8142's in-SGX `PS_GFX` register
+/// (`SGX_T8142_PS_GFX`, `0x00e8_0110`). T8140 (J700) on 27.2 shares the Common 26B123 wire forms
+/// (`j813_forms`) but runs on G17P silicon (`g17p_regs`) whose `ps_gfx` lives in the main PMGR.
+#[inline]
+pub(crate) const fn sksm_uses_t8142_ps_gfx(spec: &ChipSpec) -> bool {
+    spec.is_j813_forms() && !spec.is_g17p_silicon()
+}
+
 /// Whether a v26B123 SKSM firmware defers `EP_FIRMWARE`/`EP_DOORBELL` start until after UAT
 /// root adoption and InitData publication (matching `drm/asahi` `g17/mod.rs` `Gpu::boot`).
 #[inline]
@@ -1428,7 +1436,7 @@ impl Firmware {
             }
             shim::psd_set(self.raw_dev, c"psd-gfx1-asc", 2)?;
             shim::psd_set(self.raw_dev, c"psd-gfx-asc", 2)?;
-        } else if self.spec.is_j813_forms() && !self.sgx_base.is_null() {
+        } else if sksm_uses_t8142_ps_gfx(self.spec) && !self.sgx_base.is_null() {
             self.t8142_power_on_gfx();
             if self.spec.has_flag(CHIP_F_M5_FW_PREP)
                 && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64 {

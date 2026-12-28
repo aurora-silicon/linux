@@ -2315,6 +2315,9 @@ mod suite {
         let t6050_max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         let t6050_ultra = ok!(chip::select_t6050(0x0b06_1100, 0x0002_040a));
         let t8140 = ok!(chip::lookup_by_id(0x8140));
+        let t8140_v27_2 = ok!(chip::CHIPS
+            .iter()
+            .find(|s| s.chip_id == 0x8140 && s.is_g17p_silicon()));
         let t6040 = ok!(chip::lookup_by_id(0x6040));
         let t6041 = ok!(chip::lookup_by_id(0x6041));
 
@@ -2326,8 +2329,20 @@ mod suite {
             fw::sksm_gating_clear_stage(t6050_max) => fw::SksmGatingClear::PostInit,
             fw::sksm_gating_clear_stage(t6050_ultra) => fw::SksmGatingClear::PostInit,
             fw::sksm_gating_clear_stage(t8140) => fw::SksmGatingClear::PostInit,
+            fw::sksm_gating_clear_stage(t8140_v27_2) => fw::SksmGatingClear::PostAsc,
             fw::sksm_gating_clear_stage(t6040) => fw::SksmGatingClear::None,
             fw::sksm_gating_clear_stage(t6041) => fw::SksmGatingClear::None,
+        );
+
+        /* T8142 in-SGX PS_GFX is T8142-only; T8140 27.2 shares j813_forms on G17P silicon. */
+        checks!(
+            fw::sksm_uses_t8142_ps_gfx(j813),
+            fw::sksm_uses_t8142_ps_gfx(j704),
+            !fw::sksm_uses_t8142_ps_gfx(t8140),
+            !fw::sksm_uses_t8142_ps_gfx(t8140_v27_2),
+            !fw::sksm_uses_t8142_ps_gfx(t6050_pro),
+            !fw::sksm_uses_t8142_ps_gfx(t6040),
+            !fw::sksm_uses_t8142_ps_gfx(t6041),
         );
 
         /* Region C power-assert tally offsets match drm/asahi across all SKSM families. */

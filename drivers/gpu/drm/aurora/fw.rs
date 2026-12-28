@@ -59,8 +59,8 @@ mod tier3;
 
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::boot::{
-    sksm_j813_defer_eps, sksm_v26b123_defer_eps, SksmGatingClear, sksm_gating_clear_stage,
-    rtkit_shmem_aligned_size,
+    sksm_j813_defer_eps, sksm_uses_t8142_ps_gfx, sksm_v26b123_defer_eps, SksmGatingClear,
+    sksm_gating_clear_stage, rtkit_shmem_aligned_size,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic::{
