@@ -21,7 +21,7 @@ use kernel::uapi;
 
 use crate::abi::{put_u16, put_u32, put_u64};
 use crate::chip::{ChipSpec, Topology, PAGE_SIZE};
-use crate::fence::{self, FwSource, FwTimes, StampSlot, TsDropNode};
+use crate::fence::{self, FwSource, FwTimes, StampSlot, TsDropNode, COMMAND_TIMESTAMP_HZ};
 use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
@@ -1105,6 +1105,14 @@ pub(crate) fn tier3_push_advance(
 pub(crate) const TIER3_LONG_COMPUTE_NS: u64 = 20_000_000;
 /// How long the single compute queue counts as shared after two VMs' jobs followed each other.
 pub(crate) const TIER3_COMPUTE_SHARED_NS: u64 = 1_000_000_000;
+
+/// Whether a compute job with these firmware timestamps was a long one. A job whose start or end
+/// is missing doesn't count.
+pub(crate) const fn tier3_long_compute(start: u64, end: u64) -> bool {
+    start != 0
+        && end >= start
+        && shim::counter_to_ns(end - start, COMMAND_TIMESTAMP_HZ) >= TIER3_LONG_COMPUTE_NS
+}
 
 /// Lets a render that waits for its own compute go ahead of another VM's next long compute job.
 ///
@@ -2759,10 +2767,8 @@ impl Tier3Runtime {
                         let ts = unsafe { s.comp_pool.stamps.cpu.add(off.stamps) };
                         FwTimes::Tier3Compute(ts.cast_const()).words()
                     });
-                    let ns = ran.map_or(0, |t| {
-                        shim::counter_to_ns(t[1].saturating_sub(t[0]), shim::timer_freq())
-                    });
-                    vm.long_compute.store(ns >= TIER3_LONG_COMPUTE_NS, Ordering::Relaxed);
+                    let long = ran.is_some_and(|t| tier3_long_compute(t[0], t[1]));
+                    vm.long_compute.store(long, Ordering::Relaxed);
                 }
             }
             s.comp_in_flight = s.comp_in_flight.saturating_sub(1);
