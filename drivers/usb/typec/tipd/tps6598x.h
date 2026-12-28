@@ -575,6 +575,8 @@ struct cd321x {
 	bool display_route_active;
 	/* The sleep's debug link cut reset this controller: its setup is expected. */
 	bool reset_by_cut;
+	/* INT_MASK1 was not ours when the current setup attempt read it: a reset cleared it. */
+	bool setup_mask_changed;
 	/* The debug link is still to be rearmed after a cut, and the tries so far */
 	bool rearm_pending;
 	unsigned int rearm_tries;
@@ -601,6 +603,7 @@ struct cd321x {
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
 	struct delayed_work resume_work;
+	unsigned long setup_retry_at;
 	struct delayed_work rearm_work;
 	struct cd321x_pm_state pm;
 	struct usb_pd_identity cur_partner_identity;
