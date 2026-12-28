@@ -8,16 +8,30 @@
 
 #include "avd-queue.h"
 
-/* Caller serializes the pool; tags are never recycled during device lifetime. */
+/*
+ * The next submission number. It never wraps, but a tag holds only its low 28
+ * bits, so skip the numbers whose tag would be 0 in slot 0.
+ */
+static inline u64 avd_seq_next(u64 *seq)
+{
+	if (!((u32)++*seq << 4))
+		++*seq;
+	return *seq;
+}
+
+/*
+ * Caller serializes the pool. A tag repeats only 2^28 submissions later, long
+ * after the frame that had it retired.
+ */
 static inline int avd_slot_reserve(struct avd_frame *f, struct avd_ctx *ctx,
 				   u64 seq)
 {
 	if (f->state != AVD_FRAME_FREE)
 		return -EBUSY;
-	if (!seq || seq > (U32_MAX >> 4))
-		return -EOVERFLOW;
+	if (!seq)
+		return -EINVAL;
 	f->seq = seq;
-	f->tag = (seq << 4) | f->idx;
+	f->tag = ((u32)seq << 4) | f->idx;
 	f->ctx = ctx;
 	f->state = AVD_FRAME_RESERVED;
 	f->dep = AVD_DEP_NONE;
