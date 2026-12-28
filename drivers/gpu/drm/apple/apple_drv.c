@@ -27,6 +27,7 @@
 #include <linux/xarray.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/display.h>
+#include <linux/soc/apple/display-matches.h>
 #include <linux/soc/apple/t8132.h>
 
 #include <drm/drm_atomic.h>
@@ -4073,19 +4074,11 @@ static void apple_platform_remove(struct platform_device *pdev)
 	component_master_del(&pdev->dev, &apple_drm_ops);
 }
 
-static const struct of_device_id of_match[] = {
-	{ .compatible = "apple,display-subsystem" },
-	{ .compatible = "apple,t6030-display-subsystem" },
-	{ .compatible = "apple,t8122-display-subsystem" },
-	{ .compatible = "apple,t6031-display-subsystem" },
-	{ .compatible = "apple,t6034-display-subsystem" },
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
-	{ .compatible = "apple,t8132-display-subsystem" },
-	/* Accept the qualified handoff emitted by the existing boot loader. */
-	{ .compatible = "apple,t8132-display-diagnostics" },
+static const struct of_device_id of_match[] = APPLE_DISPLAY_SUBSYSTEM_ALL;
+#else
+static const struct of_device_id of_match[] = APPLE_DISPLAY_SUBSYSTEM_MATCHES();
 #endif
-	{}
-};
 MODULE_DEVICE_TABLE(of, of_match);
 
 #ifdef CONFIG_PM_SLEEP
