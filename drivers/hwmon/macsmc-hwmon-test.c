@@ -286,6 +286,13 @@ static int die_test_sample(struct macsmc_hwmon *hwmon, int *temp)
 	return macsmc_hwmon_die_hottest(hwmon, temp);
 }
 
+/* A fatal KUnit assertion exits the test thread without unwinding guards. */
+static int die_test_guard_hottest(struct macsmc_hwmon *hwmon, long *val)
+{
+	guard(mutex)(&hwmon->fan.lock);
+	return macsmc_hwmon_guard_hottest(hwmon, val);
+}
+
 static void macsmc_hwmon_test_t8122_gpu_placeholder(struct kunit *test)
 {
 	struct {
@@ -333,8 +340,7 @@ static void macsmc_hwmon_test_t8122_gpu_placeholder(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
 						hwmon_temp_input, 0, &val), -ENODATA);
 	KUNIT_EXPECT_EQ(test, die_test_sample(hwmon, &temp), -ENODATA);
-	guard(mutex)(&hwmon->fan.lock);
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_hottest(hwmon, &val), -ENODATA);
+	KUNIT_EXPECT_EQ(test, die_test_guard_hottest(hwmon, &val), -ENODATA);
 
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
 						hwmon_temp_input, 1, &val), -ENODATA);
@@ -348,7 +354,7 @@ static void macsmc_hwmon_test_t8122_gpu_placeholder(struct kunit *test)
 		}
 		KUNIT_ASSERT_EQ(test, die_test_sample(hwmon, &temp), 0);
 		KUNIT_EXPECT_EQ(test, temp, cold[i].mc);
-		KUNIT_ASSERT_EQ(test, macsmc_hwmon_guard_hottest(hwmon, &val), 0);
+		KUNIT_ASSERT_EQ(test, die_test_guard_hottest(hwmon, &val), 0);
 		KUNIT_EXPECT_EQ(test, val, cold[i].mc);
 	}
 
@@ -356,12 +362,12 @@ static void macsmc_hwmon_test_t8122_gpu_placeholder(struct kunit *test)
 	ctx->sensor.has_no_data_below = true;
 	ctx->sensor.no_data_below = 12000;
 	die_test_gpu = 0x41380000; /* 11.5 C */
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_hottest(hwmon, &val), -ENODATA);
+	KUNIT_EXPECT_EQ(test, die_test_guard_hottest(hwmon, &val), -ENODATA);
 	die_test_gpu = 0x41400000; /* 12 C */
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_guard_hottest(hwmon, &val), 0);
+	KUNIT_ASSERT_EQ(test, die_test_guard_hottest(hwmon, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 12000L);
 	die_test_gpu = DIE_TEST_F50;
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_guard_hottest(hwmon, &val), 0);
+	KUNIT_ASSERT_EQ(test, die_test_guard_hottest(hwmon, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 50000L);
 }
 
