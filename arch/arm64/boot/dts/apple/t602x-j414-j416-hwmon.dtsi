@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Apple MacBook Pro (14-inch and 16-inch, M2 Max, 2023)
+ * Apple MacBook Pro (14-inch and 16-inch, M2 Pro and M2 Max, 2023)
  *
- * SMC temperature sensors and CPU thermal zones for the T6021 laptops
- * (J414c / J416c). Measured on a 16-inch M2 Max (J416c, 30 GPU cores);
- * shared with the 14-inch M2 Max (J414c, untested).
+ * SMC temperature sensors and CPU thermal zones for the T602x laptops
+ * (J414s / J416s / J414c / J416c). The M2 Max boards define T6021_GPU_HWMON
+ * for the sensors of their larger GPU. The clusters of the CPU sensors were
+ * measured on a 16-inch M2 Max (J416c, 30 GPU cores). The key list of a
+ * 14-inch M2 Pro (J414s, 10 CPU cores) has the same CPU keys.
  *
  * Copyright The Asahi Linux Contributors
  */
@@ -77,6 +79,7 @@
 		apple,no-data-below-millicelsius = <15000>;
 	};
 
+#ifdef T6021_GPU_HWMON
 	temperature-Tg2W {
 		apple,key-id = "Tg2W";
 		label = "GPU Tg2W";
@@ -112,17 +115,25 @@
 		label = "GPU Tg3Z";
 		apple,no-data-below-millicelsius = <15000>;
 	};
+#endif
 };
 
 /*
  * CPU temperatures, after hwmon-common (0: TH0x), hwmon-laptop (1-3: TB0T,
- * TCHP, TW0P) and the GPU channels above (4-19). Each sensor site has three
+ * TCHP, TW0P) and the GPU channels above (M2 Pro 4-13, M2 Max 4-19).
+ * SMC_CPU_CHANNEL() counts from TCMz (0). Each sensor site has three
  * keys: the reading, the same plus a fixed offset (4.6-6.7 C), and a hotspot
  * estimate above both. TCMz is the hottest of the hotspot keys. Under load on
  * one cluster at a time on J416c, Te04-Te06 follow the E cluster (CPUs 0-3),
  * Tp00-Tp0E and Tp0W-Tp0k follow the first P cluster (CPUs 4-7), and
  * Tp1A-Tp1O and Tp1g-Tp1u follow the second P cluster (CPUs 8-11).
  */
+#ifdef T6021_GPU_HWMON
+#define SMC_CPU_CHANNEL(n)	(20 + (n))
+#else
+#define SMC_CPU_CHANNEL(n)	(14 + (n))
+#endif
+
 &smc_hwmon {
 	#thermal-sensor-cells = <1>;
 
@@ -405,7 +416,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <1324>;
-			thermal-sensors = <&smc_hwmon 23>;	/* Te06 */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(3)>;	/* Te06 */
 
 			trips {
 				cpu_e0_switch_on: trip-switch-on {
@@ -437,7 +448,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 26>;	/* Tp02 */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(6)>;	/* Tp02 */
 
 			trips {
 				cpu_p00_switch_on: trip-switch-on {
@@ -469,7 +480,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 29>;	/* Tp06 */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(9)>;	/* Tp06 */
 
 			trips {
 				cpu_p01_switch_on: trip-switch-on {
@@ -501,7 +512,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 32>;	/* Tp0A */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(12)>;	/* Tp0A */
 
 			trips {
 				cpu_p02_switch_on: trip-switch-on {
@@ -533,7 +544,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 35>;	/* Tp0E */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(15)>;	/* Tp0E */
 
 			trips {
 				cpu_p03_switch_on: trip-switch-on {
@@ -565,7 +576,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 38>;	/* Tp0Y */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(18)>;	/* Tp0Y */
 
 			trips {
 				cpu_p04_switch_on: trip-switch-on {
@@ -597,7 +608,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 41>;	/* Tp0c */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(21)>;	/* Tp0c */
 
 			trips {
 				cpu_p05_switch_on: trip-switch-on {
@@ -629,7 +640,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 44>;	/* Tp0g */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(24)>;	/* Tp0g */
 
 			trips {
 				cpu_p06_switch_on: trip-switch-on {
@@ -661,7 +672,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 47>;	/* Tp0k */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(27)>;	/* Tp0k */
 
 			trips {
 				cpu_p07_switch_on: trip-switch-on {
@@ -693,7 +704,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 50>;	/* Tp1C */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(30)>;	/* Tp1C */
 
 			trips {
 				cpu_p10_switch_on: trip-switch-on {
@@ -725,7 +736,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 53>;	/* Tp1G */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(33)>;	/* Tp1G */
 
 			trips {
 				cpu_p11_switch_on: trip-switch-on {
@@ -757,7 +768,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 56>;	/* Tp1K */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(36)>;	/* Tp1K */
 
 			trips {
 				cpu_p12_switch_on: trip-switch-on {
@@ -789,7 +800,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 59>;	/* Tp1O */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(39)>;	/* Tp1O */
 
 			trips {
 				cpu_p13_switch_on: trip-switch-on {
@@ -821,7 +832,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 62>;	/* Tp1i */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(42)>;	/* Tp1i */
 
 			trips {
 				cpu_p14_switch_on: trip-switch-on {
@@ -853,7 +864,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 65>;	/* Tp1m */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(45)>;	/* Tp1m */
 
 			trips {
 				cpu_p15_switch_on: trip-switch-on {
@@ -885,7 +896,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 68>;	/* Tp1q */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(48)>;	/* Tp1q */
 
 			trips {
 				cpu_p16_switch_on: trip-switch-on {
@@ -917,7 +928,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			sustainable-power = <8864>;
-			thermal-sensors = <&smc_hwmon 71>;	/* Tp1u */
+			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(51)>;	/* Tp1u */
 
 			trips {
 				cpu_p17_switch_on: trip-switch-on {

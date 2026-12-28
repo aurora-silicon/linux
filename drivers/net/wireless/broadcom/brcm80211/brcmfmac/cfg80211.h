@@ -395,39 +395,42 @@ struct brcmf_cfg80211_wowl {
 /**
  * struct brcmf_ps_nap - load-adaptive PM2 sleep return of the primary interface
  *
- * @work: deferrable sampler of the frame counters.
- * @lock: serialises the fields below and the sampler's firmware writes with
- *	power-save changes, interface up/down and resume.
- * @frames: rx + tx packets at the last sample.
+ * @work: deferrable sampler of the unicast frame counters.
+ * @lock: serialises the sampler state and firmware writes with power-save
+ *	changes, interface up/down and resume.
+ * @kick_lock: serialises @napping, @kicked, @paused, @last_tx and work
+ *	re-arming between the TX fast-wake hint and @lock holders.
+ * @unicast_rx: primary-STA unicast RX frame counter (excludes multicast/broadcast).
+ * @unicast_tx: primary-STA unicast TX frame counter (excludes multicast/broadcast).
+ * @frames: unicast rx + tx frames at the last sample.
  * @stamp: jiffies at the last sample.
+ * @last_tx: jiffies of the previous unicast TX while napping (0 if none).
  * @applied_ret_ms: last pm2_sleep_ret value written to firmware (0 if unknown).
- * @applied_bcn_ret_ms: last pm2_bcn_sleep_ret value written to firmware.
- * @applied_dtim: last bcn_li_dtim value written to firmware.
  * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
- * @dtim_idle_ticks: consecutive quiet samples at or below
- *	BRCMF_PS_NAP_DTIM_IDLE_FPS.
- * @dtim_unsupported: firmware rejected bcn_li_bcn/bcn_li_dtim.
- * @bcn_ret_unsupported: firmware rejected pm2_bcn_sleep_ret.
- * @dtim_prd_valid: AP DTIM period was queried for the current association.
  * @armed: power save is on with no user timeout, so the sampler runs. Kept
  *	while the primary interface is down.
  * @up: the primary interface is up.
+ * @napping: currently in the quiet PM2 tier; enables the lockless TX kick gate.
+ * @kicked: TX fast-wake hint requested an immediate jump out of the quiet tier.
+ * @paused: sampler paused for suspend or detach; suppresses re-arming and kicks.
  */
 struct brcmf_ps_nap {
 	struct delayed_work work;
 	struct mutex lock;
+	/* Serialises napping, kicked, paused, last_tx and work re-arming. */
+	spinlock_t kick_lock;
+	atomic_long_t unicast_rx;
+	atomic_long_t unicast_tx;
 	unsigned long frames;
 	unsigned long stamp;
+	unsigned long last_tx;
 	u32 applied_ret_ms;
-	u32 applied_bcn_ret_ms;
-	u8 applied_dtim;
 	u8 idle_ticks;
-	u8 dtim_idle_ticks;
-	bool dtim_unsupported;
-	bool bcn_ret_unsupported;
-	bool dtim_prd_valid;
 	bool armed;
 	bool up;
+	bool napping;
+	bool kicked;
+	bool paused;
 };
 
 /**
@@ -619,6 +622,12 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg);
 s32 brcmf_cfg80211_up(struct net_device *ndev);
 s32 brcmf_cfg80211_down(struct net_device *ndev);
+void brcmf_ps_nap_tx_kick(struct brcmf_cfg80211_info *cfg);
+static inline void brcmf_ps_nap_note_rx(struct brcmf_cfg80211_info *cfg)
+{
+	if (cfg)
+		atomic_long_inc(&cfg->ps_nap.unicast_rx);
+}
 struct cfg80211_ops *brcmf_cfg80211_get_ops(struct brcmf_mp_device *settings);
 
 struct brcmf_cfg80211_vif *brcmf_alloc_vif(struct brcmf_cfg80211_info *cfg,

@@ -68,13 +68,14 @@ typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u6
 #define dev_warn_ratelimited(...) ((void)0)
 #define dev_err_ratelimited(...) ((void)0)
 #define EXPORT_SYMBOL_IF_KUNIT(...)
+#define VISIBLE_IF_KUNIT
 #define spin_lock_irqsave(l,f) ((f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(f))
 static void put_unaligned_le32(u32 v,void *p){memcpy(p,&v,4);}
 static u32 get_unaligned_le32(const void *p){u32 v;memcpy(&v,p,4);return v;}
 static u64 get_unaligned_le64(const void *p){u64 v;memcpy(&v,p,8);return v;}
 '''
-parser=(A/'parser.c').read_text();afk=(A/'afk.c').read_text();dptx=(A/'dptxep.c').read_text();dcp=(A/'dcp.c').read_text();h=(A/'afk.h').read_text()
+parser=(A/'parser.c').read_text();afk=(A/'afk-epic.c').read_text();dptx=(A/'dptxep.c').read_text();dcp=(A/'dcp.c').read_text();h=(A/'afk.h').read_text()
 codec=re.sub(r'^#include[^\n]*\n','',(A/'afkv2-codec.h').read_text(),flags=re.M)
 identity=pre+codec+r'''
 #define DCP_FIRMWARE_H17P 1

@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Aurora companion PMGR overlay for Apple T6031/T6032/T6034 SoCs
+ *
+ * Included per die after upstream t6031-pmgr.dtsi to apply downstream-only
+ * PMGR power-domain policy flags and property overrides.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+&DIE_NODE(ps_aes) {
+	/delete-property/ apple,always-on;
+};
+
+&DIE_NODE(ps_mca0) {
+	apple,externally-clocked;
+};
+
+&DIE_NODE(ps_mca1) {
+	apple,externally-clocked;
+};
+
+&DIE_NODE(ps_mca2) {
+	apple,externally-clocked;
+};
+
+&DIE_NODE(ps_mca3) {
+	apple,externally-clocked;
+};
+
+&DIE_NODE(ps_ane_sys) {
+	apple,no-auto-pm;
+};
+
+&DIE_NODE(ps_ane_cpu) {
+	apple,no-auto-pm;
+};
+
+&DIE_NODE(ps_aic) {
+	apple,always-on; /* Core device */
+};
+
+&DIE_NODE(ps_pmp) {
+	apple,always-on;
+};
+
+&DIE_NODE(ps_pms_sram) {
+	apple,always-on;
+};

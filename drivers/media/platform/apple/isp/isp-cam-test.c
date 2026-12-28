@@ -2018,6 +2018,8 @@ static void isp_test_setfile_platform_select(struct kunit *test)
 		{ &hw_h17,    0x558, 0x00, ISP_IMX558_1925_03 },
 		{ &hw_h17,    0x958, 0x05, ISP_IMX958_2224_01 },
 		{ &hw_h17,    0x958, 0x17, ISP_IMX958_2224_01 },
+		{ &hw_h17,    0x958, 0x3a, ISP_IMX958_2226_01 },
+		{ &hw_h17,    0x958, 0x71, ISP_IMX958_2224_01 },
 		{ &hw_h17,    0x958, 0xba, ISP_IMX958_2226_01 },
 		{ &hw_h17,    0x958, 0xb9, ISP_IMX958_2224_01 },
 		{ &hw_legacy, 0x364, 0x03, ISP_IMX364_8720_01 },

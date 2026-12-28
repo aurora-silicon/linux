@@ -146,7 +146,7 @@ int main(void){
 }
 ''')
 # Deferred OPEN executes only after A401, including ops without a prepare/revalidate hook.
-s=(R/'drivers/gpu/drm/apple/afk.c').read_text()
+s=(R/'drivers/gpu/drm/apple/afk-epic.c').read_text()
 pre3=pre[:pre.index('struct device {')]+r'''
 #define kfree(p) ((void)0)
 #define dev_err(...) ((void)0)
