@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * Included by apple-dart.c. J713 display coprocessors: the internal DCP's
+ * Included by apple-dart-core.c. J713 display coprocessors: the internal DCP's
  * firmware and frontend DARTs, and the external DCPs' firmware and display
  * DARTs. Foreign tables stay live.
  */

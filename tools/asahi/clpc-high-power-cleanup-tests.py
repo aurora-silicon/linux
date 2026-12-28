@@ -76,7 +76,7 @@ struct freq_qos_request { bool active; };
 struct device { void *data; };
 struct apple_smc { int unused; };
 struct device_node { int unused; };
-struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw, cap_level; enum platform_profile_option profile; };
+struct apple_clpc_gpu { int lock; struct delayed_work *wake, *clpc_work; bool wake_armed; unsigned cap_mw, cap_level; enum platform_profile_option profile; };
 struct apple_clpc_ane { struct delayed_work *wake; };
 struct cluster { struct freq_qos_request max_qos; bool max_qos_reset; unsigned max_khz, power_khz; bool all_core_held; };
 struct vote { unsigned state; };
@@ -88,7 +88,7 @@ struct apple_clpc {
     struct apple_clpc_gpu *gpu;
     struct apple_clpc_ane *ane;
     struct mutex sample_lock, qos_lock, idle_lock;
-    struct delayed_work work, idle_work;
+    struct delayed_work work, idle_work, slow_work;
     struct apple_clpc_idle_timer *idle_timers;
     struct hlist_node cpuhp_node;
     atomic_t idle_armed;
@@ -140,7 +140,7 @@ static void *dev_get_drvdata(struct device *d) { return d->data; }
 #define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 static void apple_clpc_ane_detach(struct apple_clpc_ane *a) {
-    assert(!active->dev->data && (!active->gpu || !active->gpu->wake));
+    assert(!active->dev->data && (!active->gpu || (!active->gpu->wake && !GPU_CLPC_WORK(active->gpu))));
     if (a) a->wake = NULL;
     detached = true;
 }
@@ -153,9 +153,18 @@ static void cancel_delayed_work_sync(struct delayed_work *w) {
     }
     w->pending = false; cancels++;
 }
+static void __attribute__((unused)) apple_clpc_cancel_slow_work_sync(struct apple_clpc *c) {
+    assert(active->stopped && debug_removed && !active->sample_lock.held);
+    if (notifier_removed)
+        assert(!active->qos_lock.held);
+    c->slow_work.pending = false;
+}
 static void apple_pmc_floor_update(void *p, unsigned a, unsigned mask, unsigned saved) {
     (void)p; (void)a; (void)mask; (void)saved;
     assert(cancels >= 4 && !active->work.pending && !active->idle_work.pending);
+#ifdef SLOW_WORK
+    assert(!active->slow_work.pending);
+#endif
     floor_restored = true;
 }
 static int freq_qos_update_request(struct freq_qos_request *q, int value) {
@@ -200,7 +209,7 @@ static int apple_smc_write(struct apple_smc *s, unsigned key, const u8 *p, unsig
     assert(active->sample_lock.held && !node_put && !freed);
     if (cleanup) {
         assert(detached && debug_removed && floor_restored && cancels >= 4);
-        assert(!active->dev->data && !active->gpu->wake && !active->ane->wake);
+        assert(!active->dev->data && !active->gpu->wake && !GPU_CLPC_WORK(active->gpu) && !active->ane->wake);
         assert(active->stopped && !notifier_removed && !qos_removed);
         assert(active->vote[0].state == 0 && active->vote[1].state == 0);
         assert(active->ane_qos_khz == 0 && active->ane_until == jiffies);
@@ -224,8 +233,11 @@ static struct apple_clpc c;
 static void reset(void) {
     memset(&c, 0, sizeof(c)); memset(&gpu, 0, sizeof(gpu)); memset(&ane, 0, sizeof(ane));
     active = &c; dev.data = &c; c.dev = &dev; c.smc = &smc; c.has_pmc = true;
-    c.gpu = &gpu; c.ane = &ane; gpu.wake = &c.work; ane.wake = &c.work;
+    c.gpu = &gpu; c.ane = &ane; gpu.wake = gpu.clpc_work = &c.work; ane.wake = &c.work;
     c.work.pending = c.idle_work.pending = true;
+#ifdef SLOW_WORK
+    c.slow_work.pending = true;
+#endif
     c.policy_nb_added = c.ane_qos.active = true;
     c.nr_clusters = 2; c.clusters[0].max_qos.active = c.clusters[1].max_qos.active = true;
     c.ane_qos_khz = 1000; c.vote[0].state = c.vote[1].state = 3;
@@ -389,6 +401,10 @@ def main():
         defines += '\n#define GPU_PROFILE 1'
     if 'Withdraw all QoS requests while policy_nb' in source:
         defines += '\n#define QOS_LOCKED_WITHDRAW 1'
+    if 'apple_clpc_cancel_slow_work_sync(' in source:
+        defines += '\n#define SLOW_WORK 1'
+    # Older sources (--old-ref) have no lock-free poke, so nothing clears its work pointer.
+    defines += f"\n#define GPU_CLPC_WORK(g) {'((g)->clpc_work)' if 'gpu->clpc_work' in source else 'NULL'}"
     # Older sources (--old-ref) have no apple_clpc_power_limited(); newer profile_set calls it.
     names = (['apple_clpc_power_limited'] if 'static bool apple_clpc_power_limited(' in source else []) + [
         'apple_clpc_send_mode' if notice else 'apple_clpc_send_high_power',

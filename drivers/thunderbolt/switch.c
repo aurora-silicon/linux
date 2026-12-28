@@ -16,8 +16,8 @@
 #include <linux/sched/signal.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
-#include <linux/soc/apple/sleep.h>
 #include <linux/string_helpers.h>
+#include <kunit/visibility.h>
 
 #include "tb.h"
 
@@ -2571,6 +2571,14 @@ struct tb_switch *tb_switch_alloc(struct tb *tb, struct device *parent,
 	if (ret)
 		goto err_free_sw_ports;
 
+	if (upstream_port > sw->config.max_port_number ||
+	    (route && !upstream_port)) {
+		tb_warn(tb, "%llx: invalid upstream port %d (max %u)\n",
+			route, upstream_port, sw->config.max_port_number);
+		ret = -EINVAL;
+		goto err_free_sw_ports;
+	}
+
 	if (route)
 		atomic64_inc(&tb->remote_activity);
 
@@ -2918,19 +2926,62 @@ static int tb_switch_add_dma_port(struct tb_switch *sw)
 	return -ESHUTDOWN;
 }
 
-static void tb_switch_default_link_ports(struct tb_switch *sw)
+/*
+ * The DROM may link lanes one-sided, with the same link_nr, or to an adapter
+ * that is disabled or not a lane. Unlink those on both sides and leave the
+ * rest of the DROM in use.
+ */
+static void tb_switch_validate_link_ports(struct tb_switch *sw)
 {
 	int i;
 
 	for (i = 1; i <= sw->config.max_port_number; i++) {
 		struct tb_port *port = &sw->ports[i];
+		struct tb_port *peer = port->dual_link_port;
+
+		if (!peer) {
+			port->link_nr = 0;
+			continue;
+		}
+
+		if (peer < &sw->ports[1] ||
+		    peer > &sw->ports[sw->config.max_port_number] ||
+		    peer == port ||
+		    port->disabled || !tb_port_is_null(port) ||
+		    peer->disabled || !tb_port_is_null(peer) ||
+		    peer->dual_link_port != port ||
+		    port->link_nr == peer->link_nr) {
+			tb_sw_warn(sw,
+				   "clearing invalid dual link pairing on port %d\n",
+				   port->port);
+			if (peer >= &sw->ports[1] &&
+			    peer <= &sw->ports[sw->config.max_port_number] &&
+			    peer->dual_link_port == port) {
+				peer->dual_link_port = NULL;
+				peer->link_nr = 0;
+			}
+			port->dual_link_port = NULL;
+			port->link_nr = 0;
+		}
+	}
+}
+
+VISIBLE_IF_KUNIT void tb_switch_default_link_ports(struct tb_switch *sw)
+{
+	int i;
+
+	tb_switch_validate_link_ports(sw);
+
+	for (i = 1; i <= sw->config.max_port_number; i++) {
+		struct tb_port *port = &sw->ports[i];
 		struct tb_port *subordinate;
 
-		if (!tb_port_is_null(port))
+		if (port->disabled || !tb_port_is_null(port))
 			continue;
 
 		/* Check for the subordinate port */
 		if (i == sw->config.max_port_number ||
+		    sw->ports[i + 1].disabled ||
 		    !tb_port_is_null(&sw->ports[i + 1]))
 			continue;
 
@@ -3587,6 +3638,8 @@ void tb_switch_remove(struct tb_switch *sw)
 		if (tb_port_has_remote(port)) {
 			tb_switch_remove(port->remote->sw);
 			port->remote = NULL;
+			if (port->dual_link_port)
+				port->dual_link_port->remote = NULL;
 		} else if (port->xdomain) {
 			port->xdomain->is_unplugged = true;
 			tb_xdomain_remove(port->xdomain);
@@ -3868,7 +3921,7 @@ static int tb_switch_sleep_cio_frames(struct tb_switch *sw)
 	if (ret)
 		return ret;
 	ret = usb4_switch_set_sleep(sw);
-	if (!ret && apple_t6050_sleep_described())
+	if (!ret)
 		msleep(TB_CIO_MACOS_HOST_AFTER_DOCK_MS);
 	return ret;
 }
@@ -4015,7 +4068,7 @@ int tb_switch_cio_pm_roles(struct tb_switch *sw)
 
 	if (!parent || tb_route(parent) || !(parent->quirks & QUIRK_NO_CLX) ||
 	    !(sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) || !tb_switch_is_usb4(parent) ||
-	    !tb_switch_is_usb4(sw) || !apple_t6050_sleep_described())
+	    !tb_switch_is_usb4(sw))
 		return 0;
 	/* TEST (sv6u3) */
 	tb_cio_test_roles_words(sw, &tb_cio_test_roles.down_was, &tb_cio_test_roles.up_was);
@@ -4053,7 +4106,7 @@ int tb_switch_suspend_cio(struct tb_switch *sw)
 	if (ret)
 		return ret;
 	if ((sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) && tb_switch_is_usb4(sw) &&
-	    !tb_route(sw) && apple_t6050_sleep_described()) {
+	    !tb_route(sw)) {
 		ret = tb_switch_cio_macos_host_state(sw);
 		if (ret)
 			return ret;

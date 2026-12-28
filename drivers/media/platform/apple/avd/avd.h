@@ -318,6 +318,8 @@ struct avd_dev {
 	const struct firmware *fw; /* separately installed open firmware */
 
 	void __iomem *code;
+	void __iomem *sram;
+	resource_size_t sram_size;
 	void __iomem *mbox;
 	void __iomem *ctrl;
 
@@ -431,6 +433,8 @@ struct avd_ctx {
 	int fifo_idx;
 	/* Pictures of this context the queue may hold at once (0 or 1: one). */
 	unsigned int max_frames;
+	/* Remaining frames to keep AVDQ_FLAG_VP_DONE armed after pipelined demand. */
+	unsigned int vp_overlap_hold;
 	/* VP to PP FIFO for the job being built; 0 means ctx->inst. */
 	dma_addr_t job_fifo;
 	struct avd_job job;
@@ -583,6 +587,14 @@ extern const struct avd_coded_fmt_ops avd_hevc_fmt_ops;
 extern const struct avd_coded_fmt_ops avd_vp9_fmt_ops;
 extern const struct avd_coded_fmt_ops avd_av1_fmt_ops;
 
+extern const struct avd_codec_frame_ops avd_h264_frame_ops;
+extern const struct avd_codec_frame_ops avd_hevc_frame_ops;
+extern const struct avd_codec_frame_ops avd_vp9_frame_ops;
+extern const struct avd_codec_frame_ops avd_av1_frame_ops;
+
+void avd_frame_run_init(struct avd_ctx *ctx, struct avd_frame *f,
+			struct avd_run *run);
+
 extern const struct v4l2_ctrl_ops avd_ctrl_ops;
 extern const struct v4l2_ioctl_ops avd_ioctl_ops;
 extern const struct vb2_ops avd_queue_ops;
@@ -641,6 +653,11 @@ void avd_qfw_debug(struct avd_dev *avd, struct avd_frame *f, const char *where);
 bool avd_backend_is_qfw(const struct avd_dev *avd);
 bool avd_backend_is_open(const struct avd_dev *avd);
 bool avd_qfw_has_vp_done(const struct avd_dev *avd);
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
+int avd_qfw_kunit_submit_flags(struct avd_dev *avd, struct avd_frame *f,
+			       bool qfw_vp_done, u32 *flags_out);
+void avd_queue_kunit_retire_vp(struct avd_dev *avd);
+#endif
 unsigned int avd_qfw_picture_banks(const struct avd_dev *avd, unsigned int codec);
 int avd_backend_select(struct avd_dev *avd);
 bool avd_mbox_pop(struct avd_dev *avd, u32 *msg);

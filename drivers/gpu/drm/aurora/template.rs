@@ -5,6 +5,7 @@
 use kernel::prelude::*;
 use kernel::uapi;
 
+use crate::abi::{put_u32 as put32, put_u64 as put64};
 use crate::cmd::{self, KickSlots, SksmRenderArgs};
 
 pub(crate) const TA_BYTES: usize = 0x9a0;
@@ -305,16 +306,6 @@ impl FragOffsets {
 }
 
 #[inline(always)]
-fn put32(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
-fn put64(out: &mut [u8], at: usize, value: u64) {
-    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
 fn put64_all(out: &mut [u8], offs: &[u16], value: u64) {
     for &o in offs {
         put64(out, usize::from(o), value);
@@ -560,7 +551,9 @@ impl TemplateSlot {
     fn victim(&mut self) -> Option<usize> {
         if let Some(i) = (0..TEMPLATE_CACHE_ENTRIES).find(|&i| self.occupied & (1u128 << i) == 0) {
             if self.entries[i].is_none() {
-                let e = KVBox::<TemplateEntry>::new_uninit(GFP_KERNEL).ok()?;
+                // The backlog worker encodes too, so this must not reclaim. Without an entry the
+                // command is only encoded in full.
+                let e = KVBox::<TemplateEntry>::new_uninit(GFP_NOWAIT).ok()?;
                 let p = e.as_ptr().cast_mut();
                 // SAFETY: all fields except `state`/`slots` are valid zeroed; both written next.
                 let e = unsafe {

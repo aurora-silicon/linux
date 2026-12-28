@@ -4453,6 +4453,28 @@ static void asc_test_prepare_vb2_padded(struct kunit *test)
 	}
 }
 
+/* A size above the maximum gets the maximum, up to the largest value. */
+static void asc_test_oversized_format(struct kunit *test)
+{
+	static const u32 sizes[] = { 16384, 16385, U32_MAX - 1, U32_MAX };
+
+	for (unsigned int i = 0; i < 2 * ARRAY_SIZE(sizes); i++) {
+		bool fw_fronted = i & 1;
+		u32 max = fw_fronted ? MSR23_MAX_WIDTH : 16384;
+		struct v4l2_pix_format_mplane pix = {
+			.width = sizes[i / 2],
+			.height = sizes[i / 2],
+			.pixelformat = V4L2_PIX_FMT_NV12,
+		};
+
+		KUNIT_ASSERT_EQ(test,
+				asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, fw_fronted),
+				0);
+		KUNIT_EXPECT_EQ(test, pix.width, max);
+		KUNIT_EXPECT_EQ(test, pix.height, max);
+	}
+}
+
 static void asc_test_msr23_live_selection(struct kunit *test)
 {
 	struct device *dev = kunit_device_register(test, "apple-scaler-sel");
@@ -4509,6 +4531,20 @@ static void asc_test_msr23_live_selection(struct kunit *test)
 		.target = V4L2_SEL_TGT_COMPOSE,
 		.r = { 0, 0, 1920, 1080 },
 	};
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+
+	/* A rectangle past the picture is cut to it, up to the largest values. */
+	s.r = (struct v4l2_rect){ 0, 0, U32_MAX, U32_MAX };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.width, 1920U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 1080U);
+	s.flags = V4L2_SEL_FLAG_LE;
+	s.r = (struct v4l2_rect){ S32_MAX, S32_MAX, 640, 480 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 1920 - 640);
+	KUNIT_EXPECT_EQ(test, s.r.top, 1080 - 480);
+	s.flags = 0;
+	s.r = (struct v4l2_rect){ 0, 0, 1920, 1080 };
 	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
 
 	/* Mark OUTPUT queue streaming: live crop updates must work. */
@@ -4614,6 +4650,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_prepare_output_rejects, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_vb2_padded, asc_prep_gen_params),
+	KUNIT_CASE(asc_test_oversized_format),
 	KUNIT_CASE(asc_test_msr23_live_selection),
 	{}
 };

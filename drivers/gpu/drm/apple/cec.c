@@ -1139,10 +1139,13 @@ void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
 			return;
 		cec->sleeping = false;
 		if (!cec->stopping && cec->adap) {
-			if (cec->srv && !cec->hpd_event_pending &&
+			bool fw_down = READ_ONCE(dcp->s2r_fw_down);
+
+			if (!fw_down && cec->srv && !cec->hpd_event_pending &&
 			    !cec->pa_event_pending)
 				cec->pa_reconcile_pending = true;
-			if (cec->srv || cec->pa_invalidate_pending ||
+			if ((!fw_down && cec->srv) ||
+			    cec->pa_invalidate_pending ||
 			    cec->hpd_event_pending || cec->pa_event_pending ||
 			    cec->la_sync_pending)
 				queue_work(system_dfl_wq, &cec->lifecycle_work);

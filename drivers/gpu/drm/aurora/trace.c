@@ -94,3 +94,14 @@ void aurora_trace_memory_refused(u64 bytes, u64 used, u64 kernel, u64 limit,
 		trace_aurora_memory_refused(bytes, used, kernel, limit, device,
 					    unreclaimable, transfer);
 }
+
+void aurora_trace_pool_refused(u64 req_bytes, u32 req_blocks, u64 old_bytes,
+			       u64 arena_used, u64 arena_largest_free,
+			       u32 arena_count, bool render, bool sibling,
+			       s32 err)
+{
+	if (trace_aurora_pool_refused_enabled())
+		trace_aurora_pool_refused(req_bytes, req_blocks, old_bytes,
+					  arena_used, arena_largest_free,
+					  arena_count, render, sibling, err);
+}
