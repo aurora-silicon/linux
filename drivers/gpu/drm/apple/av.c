@@ -140,6 +140,8 @@ struct audiosrv_data {
 	u64 open_gen;
 	/* Woken when gen changes: an Open waits there for a replacement. */
 	wait_queue_head_t gen_wq;
+	/* open_lock and gen_wq have been initialized. */
+	bool open_lock_live;
 	/* The instance the link was last prepared on (open_lock) */
 	u64 link_gen;
 	/* Firmware 27: the video interface (srv_rwsem), the instance its start calls went to */
@@ -152,6 +154,8 @@ struct audiosrv_data {
 	bool warned_get_elements;
 	bool warned_get_product_attrs;
 	bool is_open;
+	/* Published instance belongs to the boot loader's adopted display (plug_lock). */
+	bool srv_adopted;
 	bool ready;
 	/*
 	 * A classic Open the firmware refused (-EINVAL), judged once the
@@ -230,7 +234,7 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 	struct apple_dcp *dcp = service->ep->dcp;
 	struct audiosrv_data *asrv = READ_ONCE(dcp->audiosrv);
 	struct apple_epic_service *old;
-	bool queue_start, was_open;
+	bool adopted, queue_start, was_open;
 
 	if (!asrv)
 		return;
@@ -241,6 +245,13 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 		return;
 
 	mutex_lock(&asrv->plug_lock);
+
+	/*
+	 * A fixed-port adopted display is about to be released by
+	 * dcp_release_adopted_dptx(): do not open its audio service, or the
+	 * firmware holds the link until Close is sent and the release times out.
+	 */
+	adopted = READ_ONCE(dcp->adopted_dptx_up);
 
 	/*
 	 * A classic Open is its instance's: clear is_open before publishing
@@ -256,7 +267,7 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	WRITE_ONCE(asrv->gen, asrv->gen + 1);
 #endif
-	queue_start = !asrv->reports_stopped;
+	queue_start = !asrv->reports_stopped && !adopted;
 	up_write(&asrv->srv_rwsem);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	wake_up_all(&asrv->gen_wq);
@@ -278,7 +289,8 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 	if (old)
 		afk_service_put(old);
 
-	asrv->plugged = true;
+	asrv->srv_adopted = adopted;
+	asrv->plugged = !adopted;
 	/* A new instance, maybe a new sink: its catalog is asked for afresh. */
 	WRITE_ONCE(asrv->elements_empty, false);
 	mutex_unlock(&asrv->plug_lock);
@@ -310,6 +322,7 @@ static void av_audiosrv_teardown(struct apple_epic_service *service)
 	/* A stale generation must not unplug its successor. */
 	if (owned) {
 		asrv->plugged = false;
+		asrv->srv_adopted = false;
 		WRITE_ONCE(asrv->is_open, false);
 		if (asrv->audio_dev)
 			dcpaud_disconnect(asrv->audio_dev);
@@ -1284,9 +1297,7 @@ static void av_iboot_retire_previous(struct apple_epic_service *service)
 		if (!old->enabled || old->ops != service->ops ||
 		    old->cookie != service->cookie)
 			continue;
-		old->enabled = false;
-		old->torndown = true;
-		afk_service_abort_waiters_locked(old);
+		afk_service_replaced_locked(old);
 	}
 }
 
@@ -1408,11 +1419,15 @@ void av_service_connect(struct apple_dcp *dcp)
 			return;
 	}
 
-	/* open AV audio service */
-	dev_info(dcp->dev, "%s: starting audio service, plugged:%d\n", __func__,  asrv->plugged);
 	scoped_guard(mutex, &asrv->plug_lock) {
-		opened = asrv->is_open || asrv->closing_srv == service;
+		opened = asrv->is_open || asrv->closing_srv == service ||
+			 asrv->srv_adopted || READ_ONCE(dcp->adopted_dptx_up) ||
+			 !av_audiosrv_published(asrv, service);
 		commits = asrv->open_commits;
+		if (!opened)
+			dev_info(dcp->dev,
+				 "%s: starting audio service, plugged:%d\n",
+				 __func__, asrv->plugged);
 	}
 	if (opened)
 		goto out;
@@ -1842,6 +1857,79 @@ void av_audiosrv_quiesce(struct apple_dcp *dcp)
 	av_audiosrv_flush_owner(asrv);
 }
 
+static void av_audiosrv_drop_services(struct audiosrv_data *asrv,
+				      bool disconnect_card)
+{
+	struct apple_epic_service *srv = NULL, *replaced = NULL;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	struct apple_epic_service *open_srv = NULL, *video_srv = NULL;
+#endif
+	struct platform_device *audio_dev = NULL;
+	bool was_plugged = false;
+
+	if (!asrv)
+		return;
+
+	scoped_guard(rwsem_read, &asrv->audio_cb_rwsem) {
+		scoped_guard(mutex, &asrv->plug_lock) {
+			down_write(&asrv->srv_rwsem);
+			srv = asrv->srv;
+			WRITE_ONCE(asrv->srv, NULL);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+			video_srv = asrv->video_srv;
+			asrv->video_srv = NULL;
+			if (srv || video_srv)
+				WRITE_ONCE(asrv->gen, asrv->gen + 1);
+#endif
+			up_write(&asrv->srv_rwsem);
+
+			replaced = asrv->replaced;
+			asrv->replaced = NULL;
+			/*
+			 * closing_srv and closing are borrowed pointers whose
+			 * pins belong to __av_service_disconnect() and
+			 * av_audiosrv_close_replaced(); clear the tracking
+			 * fields here without dropping their callers' pins.
+			 */
+			asrv->closing_srv = NULL;
+			asrv->closing = NULL;
+			was_plugged = asrv->plugged;
+			asrv->plugged = false;
+			asrv->srv_adopted = false;
+			WRITE_ONCE(asrv->is_open, false);
+			audio_dev = asrv->audio_dev;
+		}
+		if (disconnect_card && was_plugged && audio_dev)
+			dcpaud_disconnect(audio_dev);
+	}
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	scoped_guard(mutex, &asrv->open_lock) {
+		open_srv = asrv->open_srv;
+		asrv->open_srv = NULL;
+		asrv->open_gen = 0;
+		asrv->link_gen = 0;
+	}
+	wake_up_all(&asrv->gen_wq);
+	if (open_srv) {
+		afk_service_retire(open_srv);
+		afk_service_put(open_srv);
+	}
+	if (video_srv) {
+		afk_service_retire(video_srv);
+		afk_service_put(video_srv);
+	}
+#endif
+	if (srv) {
+		afk_service_retire(srv);
+		afk_service_put(srv);
+	}
+	if (replaced) {
+		afk_service_retire(replaced);
+		afk_service_put(replaced);
+	}
+}
+
 static void av_audiosrv_cleanup(void *data)
 {
 	struct av_audiosrv_cleanup *cleanup = data;
@@ -1857,15 +1945,16 @@ static void av_audiosrv_cleanup(void *data)
 	}
 	afk_quiesce(cleanup->ep);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
-	    !IS_ERR_OR_NULL(cleanup->ep) &&
+	    dcp->desktop && !IS_ERR_OR_NULL(cleanup->ep) &&
 	    READ_ONCE(dcp->desktop->graph[cleanup->ep->endpoint - 0x20]) == cleanup->ep)
 		WRITE_ONCE(dcp->desktop->graph[cleanup->ep->endpoint - 0x20], NULL);
 	/* An old devres group must not unpublish a later session. */
 	if (dcp->audiosrv == asrv) {
 		if (dcp->avep == cleanup->ep)
-			dcp->avep = NULL;
-		dcp->audiosrv = NULL;
+			WRITE_ONCE(dcp->avep, NULL);
+		WRITE_ONCE(dcp->audiosrv, NULL);
 	}
+	av_audiosrv_drop_services(asrv, false);
 	if (asrv && (asrv->owned_audio_dev || asrv->audio_linked)) {
 		struct platform_device *audio_dev;
 		bool audio_linked;
@@ -1898,6 +1987,13 @@ static int av_audiosrv_register_cleanup(struct apple_dcp *dcp,
 					struct audiosrv_data *owner,
 					struct apple_dcp_afkep *ep)
 {
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	if (!owner->open_lock_live) {
+		mutex_init(&owner->open_lock);
+		init_waitqueue_head(&owner->gen_wq);
+		owner->open_lock_live = true;
+	}
+#endif
 	owner->cleanup = (struct av_audiosrv_cleanup) {
 		.dcp = dcp,
 		.owner = owner,
@@ -1909,20 +2005,16 @@ static int av_audiosrv_register_cleanup(struct apple_dcp *dcp,
 /*
  * Cold hibernation session drop: the previous firmware session died across the
  * S4 boot, and dcp_hib_restore_work() will call avep_init() again for the new
- * session. Drain owner works, disconnect any still-plugged audio card locally
- * without RPCs to dead endpoints, drop stale service pins, and release the
- * previous session's devres cleanup action so device links and references do
- * not accumulate across hibernation cycles.
+ * session. Drain owner works, quiesce the endpoint before clearing service
+ * state so its workqueue cannot republish a service and leak a pin, disconnect
+ * any still-plugged audio card locally without RPCs to dead endpoints, retire
+ * and drop owned service pins, and release the previous session's devres
+ * cleanup action so device links and references do not accumulate across
+ * hibernation cycles.
  */
 void av_audiosrv_hib_reset(struct apple_dcp *dcp)
 {
-	struct apple_epic_service *srv = NULL, *closing_srv = NULL, *closing = NULL;
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	struct apple_epic_service *open_srv = NULL, *video_srv = NULL;
-#endif
-	struct platform_device *audio_dev = NULL;
 	struct audiosrv_data *asrv;
-	bool was_plugged = false;
 
 	if (!dcp)
 		return;
@@ -1935,51 +2027,8 @@ void av_audiosrv_hib_reset(struct apple_dcp *dcp)
 		av_audiosrv_block_owner_restart(asrv);
 		av_audiosrv_drain_owner(asrv);
 	}
-
-	scoped_guard(rwsem_read, &asrv->audio_cb_rwsem) {
-		scoped_guard(mutex, &asrv->plug_lock) {
-			down_write(&asrv->srv_rwsem);
-			srv = asrv->srv;
-			asrv->srv = NULL;
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-			video_srv = asrv->video_srv;
-			asrv->video_srv = NULL;
-			WRITE_ONCE(asrv->gen, asrv->gen + 1);
-#endif
-			up_write(&asrv->srv_rwsem);
-
-			closing_srv = asrv->closing_srv;
-			asrv->closing_srv = NULL;
-			closing = asrv->closing;
-			asrv->closing = NULL;
-			was_plugged = asrv->plugged;
-			asrv->plugged = false;
-			WRITE_ONCE(asrv->is_open, false);
-			audio_dev = asrv->audio_dev;
-		}
-		if (was_plugged && audio_dev)
-			dcpaud_disconnect(audio_dev);
-	}
-
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	scoped_guard(mutex, &asrv->open_lock) {
-		open_srv = asrv->open_srv;
-		asrv->open_srv = NULL;
-		asrv->open_gen = 0;
-		asrv->link_gen = 0;
-	}
-	wake_up_all(&asrv->gen_wq);
-	if (open_srv)
-		afk_service_put(open_srv);
-	if (video_srv)
-		afk_service_put(video_srv);
-#endif
-	if (srv)
-		afk_service_put(srv);
-	if (closing_srv)
-		afk_service_put(closing_srv);
-	if (closing)
-		afk_service_put(closing);
+	afk_quiesce(asrv->cleanup.ep);
+	av_audiosrv_drop_services(asrv, true);
 
 	devm_release_action(dcp->dev, av_audiosrv_cleanup, &asrv->cleanup);
 }
@@ -2152,6 +2201,7 @@ unsupported:
 	INIT_WORK(&audiosrv_data->terminate_wq, av_work_service_terminate);
 	mutex_init(&audiosrv_data->open_lock);
 	init_waitqueue_head(&audiosrv_data->gen_wq);
+	audiosrv_data->open_lock_live = true;
 #endif
 	audiosrv_data->works_live = true;
 
@@ -2190,7 +2240,8 @@ unsupported:
 	if (IS_ERR(avep)) {
 		ret = PTR_ERR(avep);
 		if (!av_audiosrv_register_cleanup(dcp, audiosrv_data, avep))
-			av_audiosrv_cleanup(&audiosrv_data->cleanup);
+			devm_release_action(dcp->dev, av_audiosrv_cleanup,
+					    &audiosrv_data->cleanup);
 		return ret;
 	}
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
@@ -2210,7 +2261,8 @@ unsupported:
 	smp_store_release(&dcp->avep, avep);
 	ret = afk_start(avep);
 	if (ret) {
-		av_audiosrv_cleanup(&audiosrv_data->cleanup);
+		devm_release_action(dcp->dev, av_audiosrv_cleanup,
+				    &audiosrv_data->cleanup);
 		return ret;
 	}
 	/* Pairs with smp_load_acquire() in av_audiosrv_ready(). */
@@ -2233,6 +2285,8 @@ struct av_bounds_test_ctx {
 	struct audiosrv_data *asrv;
 	struct apple_dcp_afkep ep;
 	struct apple_epic_service svc;
+	struct apple_epic_service aux_svc;
+	struct apple_epic_service late_svc;
 	unsigned int transport_calls;
 	size_t last_bfr_len;
 	int transport_ret;
@@ -2241,7 +2295,38 @@ struct av_bounds_test_ctx {
 	unsigned int osobject_calls;
 	size_t prev_cap;
 	size_t target_maxsize;
+	unsigned int disconnects;
+	unsigned int quiesce_calls;
+	struct apple_epic_service *quiesce_saw_srv;
+	bool quiesce_saw_plugged;
+	bool publish_late_on_quiesce;
 };
+
+static void av_bounds_noop_work(struct work_struct *work)
+{
+}
+
+static void av_bounds_disconnect_stub(struct platform_device *pdev)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct av_bounds_test_ctx *ctx = test->priv;
+
+	ctx->disconnects++;
+}
+
+static void av_bounds_ep_quiesce_cb(struct apple_dcp_afkep *ep)
+{
+	struct av_bounds_test_ctx *ctx = ep->quiesce_data;
+
+	ctx->quiesce_calls++;
+	if (ctx->quiesce_calls == 1) {
+		ctx->quiesce_saw_srv = READ_ONCE(ctx->asrv->srv);
+		ctx->quiesce_saw_plugged = ctx->asrv->plugged;
+		if (ctx->publish_late_on_quiesce)
+			av_audiosrv_init(&ctx->late_svc, "DCPAVAudioInterface",
+					 "audio", 0);
+	}
+}
 
 static int av_bounds_transport_stub(struct apple_epic_service *service,
 				    u16 group, u32 command, void *bfr,
@@ -2323,13 +2408,29 @@ static struct av_bounds_test_ctx *av_bounds_setup(struct kunit *test,
 	init_rwsem(&ctx->asrv->srv_rwsem);
 	init_rwsem(&ctx->asrv->audio_cb_rwsem);
 	mutex_init(&ctx->asrv->plug_lock);
+	INIT_WORK(&ctx->asrv->start_av_service_wq, av_bounds_noop_work);
+	INIT_DELAYED_WORK(&ctx->asrv->open_check_wq, av_bounds_noop_work);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	INIT_WORK(&ctx->asrv->terminate_wq, av_bounds_noop_work);
+	mutex_init(&ctx->asrv->open_lock);
+	init_waitqueue_head(&ctx->asrv->gen_wq);
+	ctx->asrv->open_lock_live = true;
+#endif
+	ctx->asrv->works_live = true;
 	ctx->asrv->cmds = dcp_av_audio_cmds_v13_5;
 
+	afk_ep_init_state(&ctx->ep);
 	ctx->ep.dcp = ctx->dcp;
 	ctx->ep.compact = compact;
 	spin_lock_init(&ctx->svc.lock);
 	ctx->svc.ep = &ctx->ep;
 	ctx->svc.enabled = true;
+	spin_lock_init(&ctx->aux_svc.lock);
+	ctx->aux_svc.ep = &ctx->ep;
+	ctx->aux_svc.enabled = true;
+	spin_lock_init(&ctx->late_svc.lock);
+	ctx->late_svc.ep = &ctx->ep;
+	ctx->late_svc.enabled = true;
 	ctx->asrv->srv = &ctx->svc;
 
 	test->priv = ctx;
@@ -2409,11 +2510,252 @@ static void av_get_elements_null_buf_rejected_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->osobject_calls, 0U);
 }
 
+/*
+ * av_audiosrv_hib_reset() must drop only owned pins (srv, open_srv, video_srv)
+ * and leave borrowed closing_srv/closing pins for __av_service_disconnect()
+ * and av_audiosrv_close_replaced() so service->users never underflows.
+ */
+static void av_hib_reset_borrowed_closing_no_underflow_test(struct kunit *test)
+{
+	struct av_bounds_test_ctx *ctx = av_bounds_setup(test, false);
+	void *group;
+
+	ctx->ep.wq = alloc_ordered_workqueue("av-bounds-hib-ref", 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->ep.wq);
+	ctx->dcp->avep = &ctx->ep;
+	ctx->ep.quiesce = av_bounds_ep_quiesce_cb;
+	ctx->ep.quiesce_data = ctx;
+
+	group = devres_open_group(ctx->dcp->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test,
+			av_audiosrv_register_cleanup(ctx->dcp, ctx->asrv, &ctx->ep),
+			0);
+	devres_close_group(ctx->dcp->dev, group);
+
+	/*
+	 * svc holds 1 owner pin (asrv->srv) + 1 caller pin (borrowed in
+	 * closing_srv) [+ 1 open_srv pin under T6030_AUDIO]. aux_svc holds
+	 * 1 caller pin borrowed in closing (owned by close_replaced()).
+	 */
+	ctx->svc.channel = 3;
+	ctx->svc.users = 2;
+	ctx->asrv->srv = &ctx->svc;
+	ctx->asrv->closing_srv = &ctx->svc;
+	ctx->aux_svc.channel = 4;
+	ctx->aux_svc.users = 1;
+	ctx->asrv->closing = &ctx->aux_svc;
+	ctx->asrv->plugged = true;
+	ctx->asrv->srv_adopted = true;
+	ctx->asrv->is_open = true;
+	ctx->asrv->audio_dev = (struct platform_device *)ctx;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	ctx->svc.users++;
+	ctx->asrv->open_srv = &ctx->svc;
+	ctx->asrv->gen = 7;
+	ctx->asrv->open_gen = 7;
+	ctx->asrv->link_gen = 7;
+	ctx->late_svc.channel = 5;
+	ctx->late_svc.users = 1;
+	ctx->asrv->video_srv = &ctx->late_svc;
+#endif
+	kunit_activate_static_stub(test, dcpaud_disconnect,
+				   av_bounds_disconnect_stub);
+
+	av_audiosrv_hib_reset(ctx->dcp);
+
+	/* Owned pins dropped and retired; borrowed callers' pins stay at 1. */
+	KUNIT_EXPECT_EQ(test, ctx->svc.users, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->svc.enabled);
+	KUNIT_EXPECT_TRUE(test, ctx->svc.torndown);
+	KUNIT_EXPECT_EQ(test, ctx->aux_svc.users, 1U);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	KUNIT_EXPECT_EQ(test, ctx->late_svc.users, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->late_svc.enabled);
+	KUNIT_EXPECT_TRUE(test, ctx->late_svc.torndown);
+	KUNIT_EXPECT_NULL(test, ctx->asrv->open_srv);
+	KUNIT_EXPECT_NULL(test, ctx->asrv->video_srv);
+	KUNIT_EXPECT_EQ(test, ctx->asrv->open_gen, 0ULL);
+	KUNIT_EXPECT_EQ(test, ctx->asrv->link_gen, 0ULL);
+	KUNIT_EXPECT_EQ(test, ctx->asrv->gen, 8ULL);
+#endif
+	KUNIT_EXPECT_NULL(test, ctx->asrv->srv);
+	KUNIT_EXPECT_NULL(test, ctx->asrv->closing_srv);
+	KUNIT_EXPECT_NULL(test, ctx->asrv->closing);
+	KUNIT_EXPECT_FALSE(test, ctx->asrv->plugged);
+	KUNIT_EXPECT_FALSE(test, ctx->asrv->srv_adopted);
+	KUNIT_EXPECT_FALSE(test, ctx->asrv->is_open);
+	KUNIT_EXPECT_EQ(test, ctx->disconnects, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->ep.stopping);
+	KUNIT_EXPECT_NULL(test, ctx->ep.wq);
+	KUNIT_EXPECT_NULL(test, ctx->dcp->audiosrv);
+	KUNIT_EXPECT_NULL(test, ctx->dcp->avep);
+
+	/* Simulated borrowed callers finish and drop their own pins cleanly. */
+	afk_service_put(&ctx->svc);
+	afk_service_put(&ctx->aux_svc);
+	KUNIT_EXPECT_EQ(test, ctx->svc.users, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->aux_svc.users, 0U);
+
+	/* devm_release_action() already removed the cleanup action. */
+	ctx->quiesce_calls = 0;
+	devres_release_group(ctx->dcp->dev, group);
+	KUNIT_EXPECT_EQ(test, ctx->quiesce_calls, 0U);
+}
+
+/*
+ * av_audiosrv_hib_reset() must quiesce cleanup.ep before clearing asrv->srv
+ * and plugged so an external endpoint's workqueue cannot race to republish a
+ * service and leak its owner pin.
+ */
+static void av_hib_reset_quiesce_order_test(struct kunit *test)
+{
+	struct av_bounds_test_ctx *ctx = av_bounds_setup(test, false);
+	void *group;
+
+	ctx->ep.wq = alloc_ordered_workqueue("av-bounds-hib-ord", 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->ep.wq);
+	ctx->dcp->avep = &ctx->ep;
+	ctx->ep.quiesce = av_bounds_ep_quiesce_cb;
+	ctx->ep.quiesce_data = ctx;
+	ctx->publish_late_on_quiesce = true;
+
+	group = devres_open_group(ctx->dcp->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test,
+			av_audiosrv_register_cleanup(ctx->dcp, ctx->asrv, &ctx->ep),
+			0);
+	devres_close_group(ctx->dcp->dev, group);
+
+	ctx->svc.channel = 3;
+	ctx->svc.users = 1;
+	ctx->late_svc.channel = 9;
+	ctx->late_svc.users = 0;
+	ctx->asrv->srv = &ctx->svc;
+	ctx->asrv->plugged = true;
+	ctx->asrv->audio_dev = (struct platform_device *)ctx;
+	kunit_activate_static_stub(test, dcpaud_disconnect,
+				   av_bounds_disconnect_stub);
+
+	av_audiosrv_hib_reset(ctx->dcp);
+
+	/* Quiesce ran before state reset, and the late publication was dropped. */
+	KUNIT_EXPECT_PTR_EQ(test, ctx->quiesce_saw_srv, &ctx->svc);
+	KUNIT_EXPECT_TRUE(test, ctx->quiesce_saw_plugged);
+	KUNIT_EXPECT_NULL(test, ctx->asrv->srv);
+	KUNIT_EXPECT_FALSE(test, ctx->asrv->plugged);
+	KUNIT_EXPECT_EQ(test, ctx->svc.users, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->svc.torndown);
+	KUNIT_EXPECT_EQ(test, ctx->late_svc.users, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->late_svc.enabled);
+	KUNIT_EXPECT_TRUE(test, ctx->late_svc.torndown);
+	KUNIT_EXPECT_EQ(test, ctx->disconnects, 1U);
+	KUNIT_EXPECT_NULL(test, ctx->dcp->audiosrv);
+	KUNIT_EXPECT_NULL(test, ctx->dcp->avep);
+
+	devres_release_group(ctx->dcp->dev, group);
+}
+
+/*
+ * av_audiosrv_cleanup() must unpublish dcp->audiosrv/avep, clear, retire, and
+ * put all owned service pins (srv, replaced, and T6030 open_srv/video_srv) so
+ * unbind or failed afk_start() neither leaks pins nor leaves stale service
+ * pointers for concurrent ALSA callers, and repeated cleanup is idempotent.
+ */
+static void av_cleanup_drops_services_and_idempotent_test(struct kunit *test)
+{
+	struct av_bounds_test_ctx *ctx = av_bounds_setup(test, false);
+	struct dcp_sound_cookie cookie = {};
+	void *group;
+
+	ctx->ep.wq = alloc_ordered_workqueue("av-bounds-cleanup", 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->ep.wq);
+	ctx->dcp->avep = &ctx->ep;
+
+	group = devres_open_group(ctx->dcp->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test,
+			av_audiosrv_register_cleanup(ctx->dcp, ctx->asrv, &ctx->ep),
+			0);
+	devres_close_group(ctx->dcp->dev, group);
+
+	ctx->svc.channel = 3;
+	ctx->svc.users = 1;
+	ctx->aux_svc.channel = 4;
+	ctx->aux_svc.users = 1;
+	ctx->asrv->srv = &ctx->svc;
+	ctx->asrv->replaced = &ctx->aux_svc;
+	ctx->asrv->plugged = true;
+	ctx->asrv->srv_adopted = true;
+	ctx->asrv->is_open = true;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	ctx->svc.users++;
+	ctx->asrv->open_srv = &ctx->svc;
+	ctx->asrv->gen = 5;
+	ctx->asrv->open_gen = 5;
+	ctx->asrv->link_gen = 5;
+	ctx->late_svc.channel = 6;
+	ctx->late_svc.users = 1;
+	ctx->asrv->video_srv = &ctx->late_svc;
+#endif
+
+	devres_release_group(ctx->dcp->dev, group);
+
+	KUNIT_EXPECT_NULL(test, ctx->dcp->audiosrv);
+	KUNIT_EXPECT_NULL(test, ctx->dcp->avep);
+	KUNIT_EXPECT_TRUE(test, ctx->ep.stopping);
+	KUNIT_EXPECT_NULL(test, ctx->ep.wq);
+	KUNIT_EXPECT_NULL(test, ctx->asrv->srv);
+	KUNIT_EXPECT_NULL(test, ctx->asrv->replaced);
+	KUNIT_EXPECT_FALSE(test, ctx->asrv->plugged);
+	KUNIT_EXPECT_FALSE(test, ctx->asrv->srv_adopted);
+	KUNIT_EXPECT_FALSE(test, ctx->asrv->is_open);
+	KUNIT_EXPECT_EQ(test, ctx->svc.users, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->svc.enabled);
+	KUNIT_EXPECT_TRUE(test, ctx->svc.torndown);
+	KUNIT_EXPECT_EQ(test, ctx->aux_svc.users, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->aux_svc.enabled);
+	KUNIT_EXPECT_TRUE(test, ctx->aux_svc.torndown);
+	KUNIT_EXPECT_NULL(test, afk_service_get(&ctx->svc));
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	KUNIT_EXPECT_NULL(test, ctx->asrv->open_srv);
+	KUNIT_EXPECT_NULL(test, ctx->asrv->video_srv);
+	KUNIT_EXPECT_EQ(test, ctx->asrv->open_gen, 0ULL);
+	KUNIT_EXPECT_EQ(test, ctx->asrv->link_gen, 0ULL);
+	KUNIT_EXPECT_EQ(test, ctx->asrv->gen, 6ULL);
+	KUNIT_EXPECT_EQ(test, ctx->late_svc.users, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->late_svc.enabled);
+	KUNIT_EXPECT_TRUE(test, ctx->late_svc.torndown);
+#endif
+
+	/* Concurrent ALSA callers that observed asrv before unpublish fail cleanly. */
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_prepare(ctx->dcp->dev, &cookie), -ENODEV);
+	ctx->dcp->audiosrv = ctx->asrv;
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_prepare(ctx->dcp->dev, &cookie), -ENODEV);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	KUNIT_EXPECT_EQ(test, dcp_audiosrv_open(ctx->dcp->dev), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, dcp_audiosrv_link_live(ctx->dcp->dev));
+#endif
+	ctx->dcp->audiosrv = NULL;
+
+	/* Repeated cleanup must be an idempotent no-op without refcount underflow. */
+	av_audiosrv_cleanup(&ctx->asrv->cleanup);
+	KUNIT_EXPECT_EQ(test, ctx->svc.users, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->aux_svc.users, 0U);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	KUNIT_EXPECT_EQ(test, ctx->late_svc.users, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->asrv->gen, 6ULL);
+#endif
+}
+
 static struct kunit_case av_bounds_test_cases[] = {
 	KUNIT_CASE(av_osobject_call_size_overflow_test),
 	KUNIT_CASE(av_osobject_call_noncompact_used_bounds_test),
 	KUNIT_CASE(av_get_elements_cap_growth_no_overflow_test),
 	KUNIT_CASE(av_get_elements_null_buf_rejected_test),
+	KUNIT_CASE(av_hib_reset_borrowed_closing_no_underflow_test),
+	KUNIT_CASE(av_hib_reset_quiesce_order_test),
+	KUNIT_CASE(av_cleanup_drops_services_and_idempotent_test),
 	{}
 };
 

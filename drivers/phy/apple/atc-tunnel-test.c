@@ -2,7 +2,7 @@
 #include <kunit/test.h>
 #include <linux/soc/apple/dp-tunnel.h>
 
-#include "atc-tunnel.h"
+#include "atc-internal.h"
 
 static void atc_tunnel_phy_qualification(struct kunit *test)
 {
@@ -14,14 +14,14 @@ static void atc_tunnel_phy_qualification(struct kunit *test)
 	};
 	struct device_node np = { .properties = &compatible };
 
-	KUNIT_EXPECT_TRUE(test, apple_atc_t602x_phy(&np));
+	KUNIT_EXPECT_TRUE(test, atcphy_t602x_phy(&np));
 	compatible.value = (void *)t8103;
 	compatible.length = sizeof(t8103);
-	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(&np));
+	KUNIT_EXPECT_FALSE(test, atcphy_t602x_phy(&np));
 	compatible.value = (void *)root;
 	compatible.length = sizeof(root);
-	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(&np));
-	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(NULL));
+	KUNIT_EXPECT_FALSE(test, atcphy_t602x_phy(&np));
+	KUNIT_EXPECT_FALSE(test, atcphy_t602x_phy(NULL));
 }
 
 static void atc_tunnel_wiring_gate(struct kunit *test)
@@ -49,8 +49,8 @@ static void atc_tunnel_wiring_gate(struct kunit *test)
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++)
 		KUNIT_EXPECT_EQ(test,
-				apple_atc_t602x_gate(cases[i].own, cases[i].base,
-						     cases[i].size),
+				atcphy_t602x_gate(cases[i].own, cases[i].base,
+						  cases[i].size),
 				cases[i].expected);
 }
 

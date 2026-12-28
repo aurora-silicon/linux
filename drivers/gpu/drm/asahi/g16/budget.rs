@@ -71,8 +71,8 @@ impl Budget {
             remaining: count,
         })
     }
-    #[cfg(test)]
-    fn try_reserve(budget: &Arc<Self>, count: u32) -> Result<Reservation> {
+    /// [`Self::reserve`] without waiting.
+    pub(crate) fn try_reserve(budget: &Arc<Self>, count: u32) -> Result<Reservation> {
         Self::charge(&mut budget.used.lock(), count)?;
         Ok(Reservation {
             budget: budget.clone(),

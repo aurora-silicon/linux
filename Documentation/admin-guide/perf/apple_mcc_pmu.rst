@@ -8,18 +8,27 @@ The memory controller of Apple SoCs counts the transfers to and from DRAM.
 The ``apple_mcc`` PMU reports them as bytes read and bytes written, for the
 whole system: CPUs, GPU and every other device that uses the unified memory.
 
-The driver supports the T8103 (M1), T8132 (M4) and T6050 (M5 Pro, M5 Max and
-M5 Ultra) memory controllers.
+The driver supports the T8103 (M1), T8132 (M4), T8142 (M5) and T6050 (M5 Pro,
+M5 Max and M5 Ultra) memory controllers.
 
 Events
 ======
 
 + apple_mcc/read_bytes/
 + apple_mcc/write_bytes/
++ apple_mcc/read_bytes_die0/
++ apple_mcc/write_bytes_die0/
++ apple_mcc/read_bytes_die1/
++ apple_mcc/write_bytes_die1/
 
-Both count in bytes. They are system-wide: they cannot be attached to a
-task and they do not support sampling. Opening them needs the same privilege
-as any other system-wide event, that is ``CAP_PERFMON`` or a
+All count in bytes. The per-die ``_die0`` and ``_die1`` events are exposed
+only on two-die machines; single-die machines hide them from sysfs and reject
+their event selectors with ``ENOENT``. Totals and per-die events are sampled
+on separate perf event reads, and after a hardware counter reset on one die
+they can also diverge, so ``read_bytes`` / ``write_bytes`` need not equal the
+exact sum of ``die0`` and ``die1``. They are system-wide: they cannot be
+attached to a task and they do not support sampling. Opening them needs the
+same privilege as any other system-wide event, that is ``CAP_PERFMON`` or a
 ``kernel.perf_event_paranoid`` setting below 1. Unprivileged users must not
 see the counts, because they reveal the memory activity of other processes.
 
@@ -35,9 +44,10 @@ Accuracy
 ========
 
 The counts are estimates. The driver counts one DRAM channel on T8103 and
-T8132, or one controller plane per die on T6050, and multiplies by the number
-of channels or planes in the machine. Memory accesses are striped across the
-channels or planes of a die, so the estimate is close for sustained traffic.
+T8132, or one controller plane per die on T8142 and T6050, and multiplies by
+the number of channels or planes in the machine. Memory accesses are striped
+across the channels or planes of a die, so the estimate is close for sustained
+traffic.
 Short intervals and access patterns that favour some channels or planes can
 skew it.
 

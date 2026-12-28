@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Included by tb.c. Native CIO PM keeps tunnel allocations and host ownership. */
-static const struct tb_cm_ops tb_cm_ops;
-static void tb_restore_dp_resources(struct tb_switch *sw);
+/* Native CIO PM keeps tunnel allocations and host ownership. */
+#include <linux/delay.h>
+#include <linux/export.h>
+#include <linux/ktime.h>
+#include <linux/workqueue.h>
+
+#include "nhi.h"
+#include "tb.h"
+#include "tb-cm.h"
+#include "tunnel.h"
 
 static int tb_cio_check_topology(struct tb_switch *sw, bool wake)
 {
@@ -303,20 +310,25 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 		if (ret)
 			goto fail;
 	}
-	if (tcm->cio_router.valid) {
+	if (tcm->cio_router_saved) {
 		step = "router restore";
-		ret = apple_router_restore_sleep(tb->root_switch, &tcm->cio_router);
+		ret = tb->nhi->ops->router_sleep_restore ?
+		      tb->nhi->ops->router_sleep_restore(tb->nhi) : -EOPNOTSUPP;
 		if (ret && !(tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP))
 			goto fail;
 		if (ret) {
 			/* The wake goes on: the router then starts its link as from cold. */
 			tb_warn(tb, "CIO router state not taken back after the sleep (%d): the router starts as from cold\n",
 				ret);
-			tcm->cio_router.valid = false;
+			if (tb->nhi->ops->router_sleep_discard)
+				tb->nhi->ops->router_sleep_discard(tb->nhi);
+			tcm->cio_router_saved = false;
 		} else {
+			tcm->cio_router_saved = false;
 			tb_info(tb, "CIO router state given back after the sleep\n");
 		}
-	} else if (restarted && !(tb->nhi->quirks & QUIRK_CIO_NO_ROUTER_STATE)) {
+	} else if (restarted && !(tb->nhi->quirks & QUIRK_CIO_NO_ROUTER_STATE) &&
+		   tb->nhi->ops->router_sleep_save) {
 		tb_warn(tb, "CIO router restarted with no saved state to give back: it starts as from cold\n");
 	}
 	step = "host router UID";
@@ -408,12 +420,15 @@ int tb_cio_sleep(struct tb *tb)
 	 * cold start, and the wake enumerates and replays it the same way.
 	 */
 	tcm->cio_host_slept = true;
-	if (!(tb->nhi->quirks & QUIRK_CIO_NO_ROUTER_STATE)) {
-		ret = apple_router_save_sleep(tb->root_switch, &tcm->cio_router);
-		if (ret)
+	if (!(tb->nhi->quirks & QUIRK_CIO_NO_ROUTER_STATE) &&
+	    tb->nhi->ops->router_sleep_save) {
+		ret = tb->nhi->ops->router_sleep_save(tb->nhi);
+		if (ret) {
 			tb_warn(tb, "CIO router state not saved: %d\n", ret);
-		else
+		} else {
+			tcm->cio_router_saved = true;
 			tb_info(tb, "CIO router state saved for the sleep\n");
+		}
 	}
 	tb_ctl_stop(tb->ctl);
 	tcm->cio_ctl_stopped = true;
@@ -462,7 +477,9 @@ void tb_cio_wake_abort_to_lost(struct tb *tb)
 		if (tb_port_is_null(port) && tb_port_has_remote(port))
 			tb_cio_mark_unplugged(port->remote->sw);
 	}
-	tcm->cio_router.valid = false;
+	if (tcm->cio_router_saved && tb->nhi->ops->router_sleep_discard)
+		tb->nhi->ops->router_sleep_discard(tb->nhi);
+	tcm->cio_router_saved = false;
 	tcm->cio_host_slept = false;
 	tcm->cio_changed = false;
 	WRITE_ONCE(tcm->cio_wake_aborted, true);
@@ -485,7 +502,7 @@ void tb_cio_sleep_complete(struct tb *tb)
 	guard(mutex)(&tb->lock);
 	if (!tcm->cio_prepared)
 		return;
-	if (tcm->cio_changed || tcm->cio_ctl_stopped || tcm->cio_router.valid ||
+	if (tcm->cio_changed || tcm->cio_ctl_stopped || tcm->cio_router_saved ||
 	    tcm->cio_host_slept)
 		panic("Apple CIO: completing an unrestored router transaction");
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list)
