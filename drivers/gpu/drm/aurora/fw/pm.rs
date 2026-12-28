@@ -1200,10 +1200,13 @@ impl Firmware {
         }
     }
 
-    pub(crate) fn note_pmp_gpu_busy(&self) {
-        let mut busy = self.pmp_floor_busy.lock();
-        if !*busy && self.is_healthy() {
-            *busy = true;
+    pub(crate) fn note_pmp_gpu_busy(&self, rt: Option<&crate::v27_2_rt::Tier3Runtime>) {
+        let mut activity = self.pmp_floor_busy.lock();
+        if !activity.busy && self.is_healthy() {
+            if let Some(rt) = rt {
+                activity.begin(crate::fence::now_ns(), || rt.tick_sequence());
+            }
+            activity.busy = true;
             #[cfg(CONFIG_APPLE_PMP_REPORT)]
             // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
             // uses `spin_lock_irqsave` and is callable in any non-NMI context.
@@ -1213,9 +1216,12 @@ impl Firmware {
 
     /// Lock order: `pmp_floor_busy -> slots -> StampSlot::inner` (caller must not hold `slots`).
     pub(crate) fn maybe_clear_pmp_gpu_busy(&self) {
-        let mut busy = self.pmp_floor_busy.lock();
-        if *busy && !self.any_work_in_flight() {
-            *busy = false;
+        let mut activity = self.pmp_floor_busy.lock();
+        if activity.busy && !self.any_work_in_flight() {
+            activity.busy = false;
+            if self.spec.is_tier3() {
+                activity.idle_since = Some(crate::fence::now_ns());
+            }
             #[cfg(CONFIG_APPLE_PMP_REPORT)]
             // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
             // uses `spin_lock_irqsave` and is callable in any non-NMI context.
@@ -1224,9 +1230,9 @@ impl Firmware {
     }
 
     pub(super) fn force_clear_pmp_gpu_busy(&self) {
-        let mut busy = self.pmp_floor_busy.lock();
-        if *busy {
-            *busy = false;
+        let mut activity = self.pmp_floor_busy.lock();
+        if activity.busy {
+            *activity = telemetry::GpuActivity::default();
             #[cfg(CONFIG_APPLE_PMP_REPORT)]
             // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
             // uses `spin_lock_irqsave` and is callable in any non-NMI context.

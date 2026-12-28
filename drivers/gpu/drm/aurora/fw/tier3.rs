@@ -98,7 +98,7 @@ impl Firmware {
         /* Mark the event slot and PMP memory-floor busy before publishing so a fast
          * IRQ can neither miss active_slots nor race ahead of the busy edge. */
         self.note_slot_active(ev);
-        self.note_pmp_gpu_busy();
+        self.note_pmp_gpu_busy(Some(&rt));
         let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db, hw_waits);
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             *sticky_qi = Some(qi);
@@ -124,7 +124,7 @@ impl Firmware {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let _ = self.retire_tier3_slots_hardirq(&rt);
         self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
-        self.note_pmp_gpu_busy();
+        self.note_pmp_gpu_busy(Some(&rt));
         let res = rt.submit_render(
             vm,
             usc_exec_base,

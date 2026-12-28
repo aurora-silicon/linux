@@ -1944,6 +1944,28 @@ pub(crate) const fn clpc_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
 /// Size of the 27.2 power record (InitData +0xb8), the same on G14G and G14S.
 pub(crate) const POWER_RECORD_BYTES: usize = 0x6a0;
 
+/// The power controller marks the sequence odd while updating the current tick.
+/// Same host interface as drm/asahi g14_v27_2_abi::{POWER_SEQUENCE, PERF_WORDS}.
+pub(crate) const POWER_SEQUENCE: usize = 0x5c4;
+const BUSY_PERCENT: usize = 0x6ac0;
+const CURRENT_STATE: usize = 0x38;
+const TARGET_HUNDREDTHS: usize = 0x50;
+const POWER_MW: usize = 0x218;
+
+impl Layout {
+    /// Offsets within the family's controller allocation, in sampling order.
+    pub(crate) fn usage_offsets(&self) -> Option<[usize; 4]> {
+        let mut offsets = [BUSY_PERCENT, CURRENT_STATE, TARGET_HUNDREDTHS, POWER_MW];
+        for at in &mut offsets {
+            *at = self.controller_at(*at)?;
+            if *at % 4 != 0 || at.checked_add(4)? > self.controller_bytes {
+                return None;
+            }
+        }
+        Some(offsets)
+    }
+}
+
 #[cfg_attr(not(test), kunit_tests(aurora_v27_2_fw_queues))]
 #[cfg_attr(test, allow(dead_code))]
 mod tests {
