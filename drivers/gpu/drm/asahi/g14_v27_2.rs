@@ -2324,7 +2324,17 @@ impl Runtime {
         }
     }
 
-    /// The firmware recovery handshake after a fault or command timeout (the G16/M3 protocol).
+    /// Share the recovery limit between individual channels and full firmware stops.
+    fn admit_recovery(&self, state: &mut State) -> Result {
+        let now = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
+        if !recovery_logic::admit(now, &mut state.recovery_window, &mut state.recovery_count) {
+            dev_err!(self.dev, "GPU: {} recoveries in {} s; not answering more\n",
+                     recovery_logic::WINDOW_LIMIT, recovery_logic::WINDOW_NS / 1_000_000_000);
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
     /// The firmware stops every queue and publishes phase 1 with a generation and a snapshot of
     /// the stopped work; the host marks that work (`blame`), clears the tiler storage of a
     /// stopped tiler, answers 2, waits for 3 with the same generation and answers 0. The stopped
@@ -2350,12 +2360,7 @@ impl Runtime {
                 if rounds > 0 { return Err(EPROTO); }
                 return Ok(false);
             }
-            let now = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
-            if !recovery_logic::admit(now, &mut state.recovery_window, &mut state.recovery_count) {
-                dev_err!(self.dev, "GPU: {} recoveries in {} s; not answering more\n",
-                         recovery_logic::WINDOW_LIMIT, recovery_logic::WINDOW_NS / 1_000_000_000);
-                return Err(EIO);
-            }
+            self.admit_recovery(state)?;
             let generation = state.root.halt_count()?;
             if !g14_v27_2_abi::new_round(previous, generation) {
                 dev_err!(self.dev, "GPU: recovery generation {} repeated\n", generation);
@@ -2553,6 +2558,23 @@ impl Runtime {
         }
     }
 
+    /// A compute DMKill holds one queue without halting the firmware. Keep
+    /// the stopped packet pinned before allowing the queue to retire it.
+    fn recover_channel(&self, state: &mut State, event: [u32; 4]) -> Result {
+        let (queue, _) = state.root.queue();
+        dev_warn!(self.dev, "GPU: channel error {:x?}, compute slot {}\n", event, queue.slot);
+        let reply = g14_v27_2_abi::compute_kill_reply(event, queue.slot, queue.queue)
+            .ok_or(EIO)?;
+        self.admit_recovery(state)?;
+        self.advance(state)?;
+        let blamed = self.blame(state, ETIMEDOUT, Stopped::Compute(event[3]), None)?;
+        state.root.reserve_control_reply()?.ok_or(EBUSY)?.send(reply)?;
+        state.peer.as_mut().send_message(EP_DOORBELL, gpu::DEVICE_CONTROL_KICK)?;
+        dev_warn!(self.dev, "GPU: stopped compute {:#x} of {}[{}], channel acknowledged\n",
+                  event[3], blamed.owner.process(), blamed.owner.pid);
+        Ok(())
+    }
+
     fn process_events(&self, state: &mut State) -> Result {
         // A fault and a timeout read in one pass are one report (`RecoveryLedger`).
         let mut reported = false;
@@ -2578,13 +2600,14 @@ impl Runtime {
                         .find(|flight| flight.bind.slot() == request.vm && flight.scene.slot() == request.buffer)
                         .and_then(|flight| flight.packet.render_queue.as_ref())
                         .is_some_and(|queue| queue.grow().unwrap_or(false));
-                    reply.grow(request, granted)?;
+                    reply.send(request.reply(granted))?;
                     state.peer.as_mut().send_message(EP_DOORBELL, gpu::DEVICE_CONTROL_KICK)?;
                 }
-                FirmwareEvent::ChannelError => {
-                    dev_err!(self.dev, "GPU firmware rejected a channel record\n");
-                    state.root.consume_event(cursor)?;
-                    return Err(EIO);
+                FirmwareEvent::ChannelError(event) => {
+                    if let Err(err) = self.recover_channel(state, event) {
+                        state.root.consume_event(cursor)?;
+                        return Err(err);
+                    }
                 }
                 FirmwareEvent::Timeout { slot } => {
                     dev_err!(self.dev, "GPU firmware timed out a command (slot {})\n", slot);

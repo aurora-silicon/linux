@@ -107,6 +107,22 @@ impl GrowRequest {
     }
 }
 
+/// Event 7 stops a channel without opening a snapshot recovery round. Only
+/// acknowledge a compute DMKill on our queue, after matching the stopped stamp.
+/// Same DeviceControl record as drm/aurora's encode_recover_channel.
+pub(crate) fn compute_kill_reply(event: [u32; 4], slot: u32, queue: u64) -> Option<[u32; 16]> {
+    const DM_KILL: u32 = 1;
+    const COMPUTE: u32 = 2;
+    const RECOVER_CHANNEL: u32 = 9;
+    let [DM_KILL, COMPUTE, reported, stamp] = event else { return None; };
+    if reported != slot { return None; }
+    let mut record = [0; 16];
+    record[..5].copy_from_slice(&[
+        RECOVER_CHANNEL, COMPUTE, queue as u32, (queue >> 32) as u32, stamp,
+    ]);
+    Some(record)
+}
+
 /// Control-object recovery words (the recovery block G16 and M3 answer in their FirmwareData):
 /// the u64 recovery generation, which growth requests also carry; 0x10 on, the recovery phase
 /// (firmware 1 -> host 2 -> firmware 3 -> host 0); the snapshot of the work the firmware
@@ -360,7 +376,7 @@ pub(crate) enum EventKind {
     Timeout,
     /// 6: a buffer growth request.
     Grow,
-    /// 7: the firmware rejected a channel record.
+    /// 7: the firmware stopped one channel and expects a DeviceControl reply.
     ChannelError,
     /// Anything else (stage flags, statistics): nothing for the host to answer.
     Notification,
@@ -2495,6 +2511,18 @@ mod tests {
                 queue_head(capacity, write, read, count),
                 Err(QueueError::Geometry)
             );
+        }
+    }
+
+    #[test]
+    fn compute_kill_only_acknowledges_the_matching_channel() {
+        let reply = |event| compute_kill_reply(event, 3, 0x1234_5678_9abc_def0);
+        let record = reply([1, 2, 3, 0x7900]).unwrap();
+        assert_eq!(&record[..5], &[9, 2, 0x9abc_def0, 0x1234_5678, 0x7900]);
+        assert_eq!(record[5..], [0; 11]);
+        for event in [[0, 2, 3, 0x7900], [2, 2, 3, 0x7900],
+                      [1, 1, 3, 0x7900], [1, 2, 4, 0x7900]] {
+            assert_eq!(reply(event), None);
         }
     }
 
