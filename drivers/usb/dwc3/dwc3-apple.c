@@ -2008,7 +2008,6 @@ static int dwc3_apple_role_set(struct dwc3_apple *appledwc, enum usb_role role)
 			return -ENODEV;
 		appledwc->sleep_dead = false;
 		appledwc->sleep_t6050 = false;
-		appledwc->sleep_role_pending = false;
 		goto restart;
 	}
 
