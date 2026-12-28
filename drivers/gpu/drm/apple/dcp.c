@@ -19164,6 +19164,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 	.s2r_layout = &dcp_s2r_t6030,
 	/* Firmware 27: the boot timing only, as on T6050, see dcp_mode_settable(). */
 	.only_120hz_modes = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {

@@ -1716,10 +1716,17 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.0.0", false, true, 0, false },
 		{ "t8122", &apple_dcp_hw_t8122, DEF, DCP_FIRMWARE_V_14_7, NULL,
 		  false, false, 0, false },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.2.0", false, true, 0x4f, true },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.0.0", false, true, 0, false },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.3.0", false, true, 0, false },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, DCP_FIRMWARE_V_14_7, NULL,
+		  false, false, 0, false },
 		/* Unverified or refusing (T8112/J493) panels and externals stay off. */
 		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0, false },
 		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.2.0", false, false, 0, false },
-		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.2.0", false, false, 0, false },
+		{ "t6030-ext", &apple_dcp_hw_t6030_dcpext, DEF, V27, "27.2.0",
+		  false, false, 0, false },
+		{ "t6031", &apple_dcp_hw_t6031, DEF, V27, "27.2.0", false, false, 0, false },
 		{ "t8122-ext", &apple_dcp_hw_t8122_dcpext, DEF, V27, "27.2.0",
 		  false, false, 0, false },
 		{ "t6050-ext", &apple_dcp_hw_t6050_dcpext, DEF, V27, "27.2.0",
@@ -1737,8 +1744,7 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		dcp->hw.iomfb_method_profile = rows[i].profile;
 		dcp->fw_compat = rows[i].fw;
 		dcp->v27_methods = rows[i].table ?
-			iomfb_v27_variant_methods(rows[i].table, rows[i].hw->v27_variant) :
-			NULL;
+			iomfb_v27_variant_methods(rows[i].table, dcp->hw.v27_variant) : NULL;
 		dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
 						    GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);

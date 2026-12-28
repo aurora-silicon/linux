@@ -42,14 +42,12 @@ pub(crate) const CL_WORK_TOTAL_BYTES: usize = CL_WORK_SLOTS * CL_WORK_SLOT_STRID
 /// Maximum ring entries a single Classic compute submit can append (up to 2 barriers + 1 work).
 pub(crate) const CLASSIC_MAX_COMP_RING_ENTRIES: u32 = 3;
 
-/* Classic render pipe: uncached WC status/TA-notifier page vs ASC-cached (0x443) graph. */
+/* Classic render pipe: uncached WC status page vs ASC-cached (0x443) work/notifier graph. */
 pub(crate) const CL_R_GRAPH_BYTES: usize = 0x4000;
 
 pub(crate) const CL_R_TA_USER_STAMP_OFF: usize = 0x0000;
 
 pub(crate) const CL_R_FS_USER_STAMP_OFF: usize = 0x0040;
-
-pub(crate) const CL_R_TA_FW_STAMP_OFF: usize = 0x0080;
 
 pub(crate) const CL_R_THRESHOLD_OFF: usize = 0x0100;
 
@@ -57,11 +55,11 @@ pub(crate) const CL_R_TA_QSTATE_OFF: usize = 0x0140;
 
 pub(crate) const CL_R_FS_QSTATE_OFF: usize = 0x01c0;
 
-pub(crate) const CL_R_TA_NOTIFIER_OFF: usize = 0x2000;
-
 pub(crate) const CL_R_CACHED_BYTES: usize = 0x8000;
 
 pub(crate) const CL_R_FS_FW_STAMP_OFF: usize = 0x0000;
+
+pub(crate) const CL_R_TA_FW_STAMP_OFF: usize = 0x0080;
 
 pub(crate) const CL_R_TA_JOB_LIST_OFF: usize = 0x0100;
 
@@ -71,15 +69,25 @@ pub(crate) const CL_R_TA_RING_OFF: usize = 0x0800;
 
 pub(crate) const CL_R_FS_RING_OFF: usize = 0x1000;
 
-pub(crate) const CL_R_FS_NOTIFIER_OFF: usize = 0x2000;
+pub(crate) const CL_R_TA_NOTIFIER_OFF: usize = 0x2000;
+
+pub(crate) const CL_R_FS_NOTIFIER_OFF: usize = 0x2800;
 
 pub(crate) const CL_R_TA_QINFO_OFF: usize = 0x3000;
 
 pub(crate) const CL_R_FS_QINFO_OFF: usize = 0x5800;
 
-const _: () = assert!(CL_R_TA_NOTIFIER_OFF + 0x1000 <= CL_R_GRAPH_BYTES);
+const _: () = assert!(CL_R_FS_QSTATE_OFF + 0x80 <= CL_R_GRAPH_BYTES);
 
-const _: () = assert!(CL_R_FS_RING_OFF + 256 * 8 <= CL_R_FS_NOTIFIER_OFF);
+const _: () = assert!(CL_R_FS_FW_STAMP_OFF + 0x80 <= CL_R_TA_FW_STAMP_OFF);
+
+const _: () = assert!(CL_R_TA_FW_STAMP_OFF + 0x80 <= CL_R_TA_JOB_LIST_OFF);
+
+const _: () = assert!(CL_R_FS_RING_OFF + 256 * 8 <= CL_R_TA_NOTIFIER_OFF);
+
+const _: () = assert!(CL_R_TA_NOTIFIER_OFF + 0x600 <= CL_R_FS_NOTIFIER_OFF);
+
+const _: () = assert!(CL_R_FS_NOTIFIER_OFF + 0x600 <= CL_R_TA_QINFO_OFF);
 
 const _: () = assert!(CL_R_TA_QINFO_OFF + 0x24c0 <= CL_R_FS_QINFO_OFF);
 
@@ -2413,7 +2421,7 @@ impl Firmware {
         let event_id = 15 + qid;
         let work_gva = CL_WORK_BASE_GVA + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
         let fw_scratch = self.alloc_fw_obj_wc_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
-        let fw_cached = self.alloc_fw_obj_wb_fw_cached_nosync(CL_PIPE_CACHED_BYTES)?;
+        let fw_cached = self.alloc_fw_obj_wb_fw_cached_device_nosync(CL_PIPE_CACHED_BYTES)?;
         /* Keep compute work_obj upper alias uncached so host reads of CL_COMPUTE_TICKS_OFF
          * (0x7ec) always observe firmware-written ticks without ASC cache staleness (#5487). */
         let work_obj = self.alloc_fw_obj_with_lower_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
@@ -2504,11 +2512,12 @@ impl Firmware {
                 (0x70 + 2 * pair_id, 0x71 + 2 * pair_id)
             } else { (0x58 + 2 * (pair_id - 8), 0x59 + 2 * (pair_id - 8)) };
             let rgraph = self.alloc_fw_obj_wc_nosync(CL_R_GRAPH_BYTES, true)?;
-            let rgraph_cached = self.alloc_fw_obj_wb_fw_cached_nosync(CL_R_CACHED_BYTES)?;
+            let rgraph_cached = self.alloc_fw_obj_wb_fw_cached_device_nosync(CL_R_CACHED_BYTES)?;
             let rwork_gva = CL_R_WORK_BASE_GVA
                 + u64::from(pair_id) * (CL_R_WORK_TOTAL_BYTES as u64);
-            let rwork =
-                self.alloc_fw_obj_with_lower_wb_fw_cached_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
+            let rwork = self.alloc_fw_obj_with_lower_wb_fw_cached_device_nosync(
+                CL_R_WORK_TOTAL_BYTES, rwork_gva,
+            )?;
             self.sync_and_tlbi_fw();
             let rbase = rgraph.gpu_va;
             let rcbase = rgraph_cached.gpu_va;
@@ -2529,15 +2538,15 @@ impl Firmware {
                 put_u64(rs, CL_R_THRESHOLD_OFF + 8, 2);
                 put_u32(rs, CL_R_TA_QSTATE_OFF + 0x50, 256);
                 put_u32(rs, CL_R_FS_QSTATE_OFF + 0x50, 256);
-                for eng in 0..3usize {
-                    let off = CL_R_TA_NOTIFIER_OFF + eng * 0x200;
-                    crate::cmd::encode_classic_notifier(
-                        &mut rs[off..off + 0x118], r_thresh_va + (eng as u64) * 8, 1,
-                    );
-                }
                 let rc = core::slice::from_raw_parts_mut(rgraph_cached.cpu, CL_R_CACHED_BYTES);
                 put_u64(rc, CL_R_TA_JOB_LIST_OFF + 0x08, ta_jl_va);
                 put_u64(rc, CL_R_FS_JOB_LIST_OFF + 0x08, fs_jl_va);
+                for eng in 0..3usize {
+                    let off = CL_R_TA_NOTIFIER_OFF + eng * 0x200;
+                    crate::cmd::encode_classic_notifier(
+                        &mut rc[off..off + 0x118], r_thresh_va + (eng as u64) * 8, 1,
+                    );
+                }
                 for eng in 0..3usize {
                     let off = CL_R_FS_NOTIFIER_OFF + eng * 0x200;
                     crate::cmd::encode_classic_notifier(

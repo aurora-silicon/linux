@@ -75,6 +75,7 @@ pub(crate) use self::classic_render::{
 pub(crate) use self::classic_render::{
     PB_HEAP_TIER1_BLOCKS, PB_HEAP_MAX_BLOCKS, PB_HEAP_BYTES, PB_HEAP_MAX_BYTES,
     PB_HEAP_EXT_RANGES, PB_HEAP_TIER_BLOCKS, classic_pb_target_tier, classic_pb_tier_eligible,
+    classic_pb_ext_index,
     CLASSIC_CT_PTE, classic_gpu_only_pte, CLASSIC_PASS_SLOT_BYTES, classic_render_base_bytes,
     classic_render_pool_bytes, CLASSIC_RENDER_BASE_BYTES, CLASSIC_RENDER_POOL_BYTES,
     classic_render_target_slots, CLASSIC_RENDER_CLIENT_RANGES, CLASSIC_MAX_TA_RING_ENTRIES,

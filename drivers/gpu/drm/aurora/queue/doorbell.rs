@@ -239,16 +239,19 @@ impl ClassicTilemaps {
 pub(crate) fn may_defer_classic_doorbell(
     engine_busy: bool, is_compute: bool, is_first: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool {
-    if is_first || !engine_busy {
+    if is_first {
         return false;
     }
     match next {
         Some(cmd) => {
+            if !engine_busy && is_compute {
+                return false;
+            }
             let next_is_compute =
                 cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
             next_is_compute == is_compute && !cmd.has_timestamps
         }
-        None => ends_run,
+        None => engine_busy && ends_run,
     }
 }
 
@@ -257,8 +260,18 @@ pub(crate) fn unlock_then_ring<G, P: DoorbellPort>(g: G, db: &mut DoorbellBatch<
     db.flush();
 }
 
+/// Cap Classic render SubmitRecord coalescing at 24 passes (`3 x 8` TA/FS bursts): Classic 27.2
+/// firmware pipelines up to 24 active scenes per wave before spilling onto an internal FS wait,
+/// and `CLASSIC_RENDER_SLOTS = 48 = 2 x 24` double-buffers two full waves with zero slot stalls.
+pub(crate) const CLASSIC_RENDER_COALESCE_MAX_CMDS: u32 = 24;
 pub(crate) const CLASSIC_RENDER_COALESCE_MAX_RING_ENTRIES: u32 = 240;
 pub(crate) const CLASSIC_COMPUTE_COALESCE_MAX_RING_ENTRIES: u32 = 240;
+
+const _: () = {
+    assert!(CLASSIC_RENDER_COALESCE_MAX_CMDS > 0);
+    assert!(CLASSIC_RENDER_COALESCE_MAX_CMDS % 8 == 0);
+    assert!(CLASSIC_RENDER_COALESCE_MAX_CMDS <= CLASSIC_RENDER_SLOTS as u32);
+};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClassicComputeSubmit {
@@ -325,6 +338,7 @@ pub(super) struct PendingClassicRender<R> {
     pub(super) rec: ClassicRenderSubmit,
     pub(super) fs_room: R,
     pub(super) ta_room: R,
+    pub(super) cmds: u32,
 }
 
 pub(crate) trait DoorbellPort {
@@ -373,6 +387,9 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
         self.state.is_pending()
             || self.classic_render_pending.is_some()
             || self.classic_compute_pending.is_some()
+    }
+    pub(crate) fn has_classic_render_pending(&self) -> bool {
+        self.classic_render_pending.is_some()
     }
     pub(super) fn enqueue_pending_classic_render(&mut self, defer_doorbell: bool) {
         let Some(mut p) = self.classic_render_pending.take() else { return; };
@@ -519,15 +536,20 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
             self.flush();
         }
         if let Some(p) = self.classic_render_pending.as_mut() {
-            if can_coalesce_classic_render(&p.rec, &rec, init_buffer) {
+            if p.cmds < CLASSIC_RENDER_COALESCE_MAX_CMDS
+                && can_coalesce_classic_render(&p.rec, &rec, init_buffer)
+            {
                 p.rec.fs_head = rec.fs_head;
                 p.rec.ta_head = rec.ta_head;
                 p.rec.seq = rec.seq;
                 p.rec.ta_entries = p.rec.ta_entries.saturating_add(rec.ta_entries);
                 p.rec.fs_entries = p.rec.fs_entries.saturating_add(rec.fs_entries);
+                p.cmds = p.cmds.saturating_add(1);
                 drop(fs_room);
                 drop(ta_room);
-                if !coalesce_tx {
+                if p.cmds >= CLASSIC_RENDER_COALESCE_MAX_CMDS {
+                    self.enqueue_pending_classic_render(false);
+                } else if !coalesce_tx {
                     self.enqueue_pending_classic_render(defer_doorbell);
                 }
                 return;
@@ -539,7 +561,7 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
             if self.state.has_classic_hold() || hold.is_some() {
                 self.state.hold_classic(hold);
                 self.classic_render_pending =
-                    Some(PendingClassicRender { rec, fs_room, ta_room });
+                    Some(PendingClassicRender { rec, fs_room, ta_room, cmds: 1 });
                 return;
             }
         }

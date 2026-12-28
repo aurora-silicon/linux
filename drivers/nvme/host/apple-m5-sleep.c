@@ -483,6 +483,26 @@ static int apple_nvme_m5_rebuild_expired(struct apple_nvme *anv, int error)
 	return error;
 }
 
+/*
+ * M5 suspend runs on an async PM workqueue while resume runs on another task.
+ * Freeze the admin queue without a task owner, matching nvme_start_freeze()
+ * and nvme_unfreeze(), so lockdep does not see a workqueue lock leak across
+ * suspend-to-resume.
+ */
+void apple_nvme_m5_freeze_admin(struct apple_nvme *anv)
+{
+	blk_freeze_queue_start_non_owner(anv->ctrl.admin_q);
+	anv->m5.admin_frozen = true;
+}
+
+void apple_nvme_m5_unfreeze_admin(struct apple_nvme *anv)
+{
+	if (anv->m5.admin_frozen) {
+		blk_mq_unfreeze_queue_non_owner(anv->ctrl.admin_q);
+		anv->m5.admin_frozen = false;
+	}
+}
+
 /* The PM device lock serializes owner calls. No lock is held across the
  * completion wait, and publication's lock acquisition uses the same deadline.
  */
@@ -507,10 +527,7 @@ static int apple_nvme_m5_rebuild(struct apple_nvme *anv, bool warm)
 	WRITE_ONCE(anv->m5.rebuild_deadline, deadline);
 	WRITE_ONCE(anv->m5.rebuild_active, true);
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_REBUILDING);
-	if (anv->m5.admin_frozen) {
-		blk_mq_unfreeze_queue_nomemrestore(anv->ctrl.admin_q);
-		anv->m5.admin_frozen = false;
-	}
+	apple_nvme_m5_unfreeze_admin(anv);
 	mutex_unlock(&anv->disable_lock);
 	ret = nvme_ctrl_state(&anv->ctrl) == NVME_CTRL_RESETTING ?
 		nvme_try_sched_reset(&anv->ctrl) : nvme_reset_ctrl(&anv->ctrl);
@@ -579,10 +596,7 @@ static int apple_nvme_m5_unprepare(struct apple_nvme *anv)
 		mutex_unlock(&anv->disable_lock);
 		return apple_nvme_m5_rebuild(anv, false);
 	}
-	if (anv->m5.admin_frozen) {
-		blk_mq_unfreeze_queue_nomemrestore(anv->ctrl.admin_q);
-		anv->m5.admin_frozen = false;
-	}
+	apple_nvme_m5_unfreeze_admin(anv);
 	apple_nvme_enable_queue(&anv->adminq);
 	apple_nvme_enable_queue(&anv->ioq);
 	nvme_unquiesce_admin_queue(&anv->ctrl);
@@ -663,8 +677,7 @@ int apple_nvme_m5_prepare(struct apple_nvme *anv)
 	}
 	nvme_start_freeze(&anv->ctrl);
 	anv->m5.frozen = true;
-	blk_freeze_queue_start(anv->ctrl.admin_q);
-	anv->m5.admin_frozen = true;
+	apple_nvme_m5_freeze_admin(anv);
 	if (blk_mq_freeze_queue_wait_timeout(anv->ctrl.admin_q,
 				msecs_to_jiffies(p->drain_ms)) <= 0) {
 		blk_mq_free_request(flush);
