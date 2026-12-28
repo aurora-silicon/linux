@@ -698,6 +698,13 @@ def source_checks(read):
     # 2. start_drm initializes application_job; submit_application does not lazily construct it.
     start_drm = item(session, 'pub(crate) fn start_drm(')
     assert 'init_application_job' in start_drm, 'start_drm must pre-initialize application_job'
+    # Boot can enter reclaim. Hand off to the job lock only after boot.
+    boot = item(session, 'fn boot<F>(', optional=True)
+    assert 'Self::outcome(&init,' in boot and 'self.session' not in boot, \
+        'boot must not take the job session lock'
+    assert 'owner.boot(init.clone(),' in start_drm, 'use the boot lock for initialization'
+    assert start_drm.index('owner.boot(') < start_drm.index('init.lock().0.take()') < \
+        start_drm.index('owner.session.lock()'), 'move the live session only after boot'
     submit_app = item(session, 'fn submit_application(')
     assert 'ApplicationJob::new' not in submit_app, 'submit_application must not lazily allocate ApplicationJob'
 
@@ -784,6 +791,10 @@ def build(read):
 
 
 MUTATIONS = {
+    'boot-under-job-lock': (
+        SESSION,
+        sub('owner.boot(init.clone(),', 'owner.boot(owner.session.clone(),'),
+    ),
     'new-user-vm-holds-session-lock': (
         SESSION,
         sub(
