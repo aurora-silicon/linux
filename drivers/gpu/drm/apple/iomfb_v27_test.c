@@ -796,6 +796,10 @@ static void v27_idle_a407_replay_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_idle_obj);
 	v27_expect_replay_geometry(test, t, dcp->v27_idle_obj->dma_addr, 8, 2, true);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.has_comp, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_w, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_h, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_size, 4U);
 	KUNIT_EXPECT_EQ(test, t->submit_swap.timestamp[0], 0ULL);
 	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 1ULL);
 	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_registered);
@@ -912,105 +916,191 @@ static void v27_idle_skips_scaled_geometry_test(struct kunit *test)
 {
 	struct v27_idle_test *t = v27_idle_test_init(test, false);
 	struct apple_dcp *dcp = &t->dcp;
-	struct drm_crtc_state cs = {};
-	struct dcp_surface surf = {
-		.width = 64,
-		.height = 64,
-		.format = DCP_FORMAT_BGRA,
-		.pix_size = 4,
-		.pel_w = 1,
-		.pel_h = 1,
-		.stride = 256,
-		.buf_size = 64 * 256,
-		.plane_cnt = 1,
-		.plane_cnt2 = 1,
-		.has_planes = true,
-		.planes = { [0] = { .width = 64, .height = 64, .stride = 256, .size = 64 * 256 } },
-	};
+	struct drm_crtc_state *cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+	struct dcp_surface *surf = kunit_kzalloc(test, sizeof(*surf), GFP_KERNEL);
 	struct dcp_rect native_rect = { .w = 2560, .h = 1664 };
 	struct dcp_rect notch_rect = { .w = 2560, .h = 1600 };
 	struct dcp_rect small_rect = { .w = 2048, .h = 1332 };
 	struct dcp_rect big_rect = { .w = 5120, .h = 3328 };
 	struct dcp_rect center_rect = { .x = 320, .y = 292, .w = 1920, .h = 1080 };
 
-	/* Native 1:1 full-panel and notch-free modes are eligible. */
-	cs.mode.hdisplay = 2560;
-	cs.mode.vdisplay = 1664;
-	cs.adjusted_mode = cs.mode;
-	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &native_rect,
-								   &native_rect));
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+	KUNIT_ASSERT_NOT_NULL(test, surf);
 
-	cs.mode.vdisplay = 1600;
-	cs.adjusted_mode = cs.mode;
-	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &notch_rect,
-								   &notch_rect));
+	*surf = (struct dcp_surface){
+		.width = 2560,
+		.height = 1664,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
+		.stride = 2560 * 4,
+		.buf_size = 2560 * 1664 * 4,
+		.plane_cnt = 1,
+		.plane_cnt2 = 1,
+		.has_planes = true,
+		.planes = { [0] = { .width = 2560, .height = 1664,
+				    .stride = 2560 * 4, .size = 2560 * 1664 * 4 } },
+	};
+
+	/* Native 1:1 full-panel and notch-free modes are eligible. */
+	cs->mode.hdisplay = 2560;
+	cs->mode.vdisplay = 1664;
+	cs->adjusted_mode = cs->mode;
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								   &native_rect,
+								   &native_rect, 0));
+
+	surf->height = 1600;
+	surf->buf_size = 2560 * 1600 * 4;
+	surf->planes[0].height = 1600;
+	surf->planes[0].size = 2560 * 1600 * 4;
+	cs->mode.vdisplay = 1600;
+	cs->adjusted_mode = cs->mode;
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								   &notch_rect,
+								   &notch_rect, 0));
 
 	/* Upscaled (<1x), downscaled (>1x), and centered sub-panel virtual modes are skipped. */
-	cs.adjusted_mode.hdisplay = 2560;
-	cs.adjusted_mode.vdisplay = 1664;
-	cs.mode.hdisplay = 2048;
-	cs.mode.vdisplay = 1332;
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &small_rect,
-								    &native_rect));
+	cs->adjusted_mode.hdisplay = 2560;
+	cs->adjusted_mode.vdisplay = 1664;
+	cs->mode.hdisplay = 2048;
+	cs->mode.vdisplay = 1332;
+	surf->width = 2048;
+	surf->height = 1332;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &small_rect,
+								    &native_rect, 0));
 
-	cs.mode.hdisplay = 5120;
-	cs.mode.vdisplay = 3328;
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &big_rect,
-								    &native_rect));
+	cs->mode.hdisplay = 5120;
+	cs->mode.vdisplay = 3328;
+	surf->width = 5120;
+	surf->height = 3328;
+	surf->stride = 5120 * 4;
+	surf->buf_size = 5120 * 3328 * 4;
+	surf->planes[0].width = 5120;
+	surf->planes[0].height = 3328;
+	surf->planes[0].stride = 5120 * 4;
+	surf->planes[0].size = 5120 * 3328 * 4;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &big_rect,
+								    &native_rect, 0));
 
-	cs.mode.hdisplay = 1920;
-	cs.mode.vdisplay = 1080;
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &center_rect,
-								    &center_rect));
+	cs->mode.hdisplay = 1920;
+	cs->mode.vdisplay = 1080;
+	surf->width = 1920;
+	surf->height = 1080;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &center_rect,
+								    &center_rect, 0));
 
 	/* Plane scaling inside a native mode is also skipped. */
-	cs.mode = cs.adjusted_mode;
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &small_rect,
-								    &native_rect));
+	cs->mode = cs->adjusted_mode;
+	surf->width = 2048;
+	surf->height = 1332;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &small_rect,
+								    &native_rect, 0));
 
 	/* Presenting a scaled frame clears the template without latching unavailable. */
 	v27_idle_test_present_static(t);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
-	cs.mode.hdisplay = 5120;
-	cs.mode.vdisplay = 3328;
-	iomfb_v27_idle_cache_on_present(dcp, &surf, &big_rect, &native_rect,
-					iomfb_v27_idle_cache_geom_eligible(&cs, &big_rect,
-									   &native_rect));
+	cs->mode.hdisplay = 5120;
+	cs->mode.vdisplay = 3328;
+	surf->width = 5120;
+	surf->height = 3328;
+	surf->stride = 5120 * 4;
+	surf->buf_size = 5120 * 3328 * 4;
+	surf->planes[0].width = 5120;
+	surf->planes[0].height = 3328;
+	surf->planes[0].stride = 5120 * 4;
+	surf->planes[0].size = 5120 * 3328 * 4;
+	iomfb_v27_idle_cache_on_present(dcp, surf, &big_rect, &native_rect,
+					iomfb_v27_idle_cache_geom_eligible(cs, surf,
+									   &big_rect,
+									   &native_rect, 0));
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
 
 	/* Returning to native 1:1 re-arms idle caching cleanly. */
-	cs.mode = cs.adjusted_mode;
-	iomfb_v27_idle_cache_on_present(dcp, &surf, &native_rect, &native_rect,
-					iomfb_v27_idle_cache_geom_eligible(&cs, &native_rect,
-									   &native_rect));
+	cs->mode = cs->adjusted_mode;
+	surf->width = 2560;
+	surf->height = 1664;
+	surf->stride = 2560 * 4;
+	surf->buf_size = 2560 * 1664 * 4;
+	surf->planes[0].width = 2560;
+	surf->planes[0].height = 1664;
+	surf->planes[0].stride = 2560 * 4;
+	surf->planes[0].size = 2560 * 1664 * 4;
+	iomfb_v27_idle_cache_on_present(dcp, surf, &native_rect, &native_rect,
+					iomfb_v27_idle_cache_geom_eligible(cs, surf,
+									   &native_rect,
+									   &native_rect, 0));
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
 }
 
-/* KWin can put a cursor-sized framebuffer on the primary plane. */
+/* KWin can put a cursor-sized, cropped, or offset framebuffer on the primary plane. */
 static void v27_idle_skips_partial_surface_test(struct kunit *test)
 {
+	struct drm_crtc_state *cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+	struct dcp_surface *surf = kunit_kzalloc(test, sizeof(*surf), GFP_KERNEL);
 	struct dcp_rect full = { .w = 2560, .h = 1600 };
 	struct dcp_rect below_notch = { .y = 64, .w = 2560, .h = 1600 };
+	struct dcp_rect src_shift_x = { .x = 16, .w = 2560, .h = 1600 };
+	struct dcp_rect src_shift_y = { .y = 64, .w = 2560, .h = 1600 };
+	struct dcp_rect dst_shift_x = { .x = 16, .w = 2560, .h = 1600 };
+	struct dcp_rect dst_shift_y = { .y = 128, .w = 2560, .h = 1600 };
 	struct dcp_rect cursor_src = { .w = 55, .h = 55 };
 	struct dcp_rect cursor_dst = { .x = 1252, .y = 836, .w = 55, .h = 55 };
 	struct dcp_rect narrow = { .w = 2559, .h = 1600 };
 	struct dcp_rect low = { .w = 2560, .h = 1599 };
-	struct drm_crtc_state cs = {};
 
-	cs.mode.hdisplay = 2560;
-	cs.mode.vdisplay = 1600;
-	cs.adjusted_mode = cs.mode;
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+	KUNIT_ASSERT_NOT_NULL(test, surf);
 
-	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &full, &full));
-	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &full, &below_notch));
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &cursor_src,
-								    &cursor_dst));
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &narrow, &narrow));
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &low, &low));
+	cs->mode.hdisplay = 2560;
+	cs->mode.vdisplay = 1600;
+	cs->adjusted_mode = cs->mode;
+	surf->width = 2560;
+	surf->height = 1600;
+
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								   &full, &full, 0));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								   &full, &below_notch, 64));
+	/* Unexpected dst_rect.y or non-zero src/dst origin must be rejected. */
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &full, &below_notch, 0));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &full, &full, 64));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &full, &dst_shift_y, 64));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &src_shift_x, &full, 0));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &src_shift_y, &full, 0));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &full, &dst_shift_x, 0));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &narrow, &narrow, 0));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &low, &low, 0));
+	/* Cropped oversized framebuffers must be rejected even when rects match mode. */
+	surf->width = 2560;
+	surf->height = 1664;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &full, &below_notch, 64));
+	surf->width = 2564;
+	surf->height = 1600;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &full, &full, 0));
+	surf->width = 55;
+	surf->height = 55;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(cs, surf,
+								    &cursor_src, &cursor_dst, 0));
 }
 
 struct v27_dirtyfb_test {
@@ -1495,7 +1585,7 @@ static struct apple_dcp *v27_opaque_x_dcp(struct kunit *test, const char *compat
 	return dcp;
 }
 
-/* Only a firmware 27 panel with a known id and an A352 ID sends one. */
+/* Only a firmware 27 pipe with a known id and an A352 ID sends one. */
 static void v27_opaque_x_id_gate_test(struct kunit *test)
 {
 	struct apple_dcp *dcp;
@@ -1515,6 +1605,11 @@ static void v27_opaque_x_id_gate_test(struct kunit *test)
 	}
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
 	dcp->panel_identity = NULL;
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+	/* External processors flagged xrgb_x_alpha send 0x4f without panel_identity. */
+	dcp->hw.external_processor = true;
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+	dcp->xrgb_x_alpha = false;
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
 
 	/* Only panels whose firmware is known to blend X as alpha. */
@@ -3740,8 +3835,10 @@ static void v27_cursor_plane_opaque_x_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
 	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
 
-	/* Verified 27.2 panel offering XRGB with opaque-X (T6050): allowed. */
-	dcp->xrgb_alpha_only = false;
+	/* T6030 and T6050 keep XRGB and send opaque-X on 27.2. */
+	dcp->hw.fw27_xrgb_x_alpha = true;
+	dcp_set_xrgb_alpha(dcp, dcp->fw_compat);
+	KUNIT_EXPECT_FALSE(test, dcp->xrgb_alpha_only);
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
 	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
 
@@ -3754,7 +3851,7 @@ static void v27_cursor_plane_opaque_x_test(struct kunit *test)
 	dcp->xrgb_alpha_only = false;
 	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
 
-	/* 27.2 panel offering XRGB without opaque-X (T8132/T6030): withheld. */
+	/* 27.2 panel offering XRGB without opaque-X (T8132): withheld. */
 	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
 	dcp->xrgb_alpha_only = false;
 	dcp->xrgb_x_alpha = false;
@@ -3968,7 +4065,7 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
 	struct v27_overlay_test *t = v27_overlay_init(test);
 	struct apple_dcp *dcp;
 
-	/* A 27.2 panel without the property (T8132, T6030). */
+	/* A 27.2 panel without the property (T8132). */
 	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
 	dcp->dev = &t->pdev->dev;
 	dcp->xrgb_alpha_only = false;
@@ -3998,12 +4095,17 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
 			-EINVAL);
 
-	/* A panel that sends it on 27.2 (T6050); 27.0 has no id to send. */
+	/* T6030 and T6050 send it on 27.2; 27.0 has no id to send. */
 	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
 	dcp->dev = &t->pdev->dev;
-	dcp->xrgb_alpha_only = false;
+	dcp->hw.fw27_xrgb_x_alpha = true;
+	dcp_set_xrgb_alpha(dcp, dcp->fw_compat);
+	KUNIT_ASSERT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xr24, &t->ar24, false), 0);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xb24, &t->ar24, false), 0);
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false), 0);
 	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xb24, &t->ar24, false), -EINVAL);
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
 			-EINVAL);
 
@@ -4041,6 +4143,636 @@ static void v27_notification_callbacks_test(struct kunit *test)
 	/* D600: 4-byte gated console-mode notification, 0-byte reply. */
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_callback_size_valid(600, 0x4, 0x0));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(600, 0x2, 0x0));
+}
+
+/*
+ * FW 27 linear surfaces carry element-geometry metadata (has_comp = 1 and
+ * plane 0 tile_w/tile_h/tile_size), even when constructed from a compressed
+ * primary surface or 64-bpp FP16 input.
+ */
+static void v27_idle_linear_element_geometry_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct dcp_surface compressed = v27_test_surf;
+	struct dcp_surface fp16 = {
+		.width = 64,
+		.height = 64,
+		.format = DCP_FORMAT_AhGR,
+		.pix_size = 8,
+		.pel_w = 1,
+		.pel_h = 1,
+		.stride = 64 * 8,
+		.buf_size = 64 * 64 * 8,
+		.plane_cnt = 1,
+		.plane_cnt2 = 1,
+		.has_planes = 1,
+		.has_comp = 1,
+		.planes = {
+			[0] = {
+				.width = 64,
+				.height = 64,
+				.tile_w = 1,
+				.tile_h = 1,
+				.stride = 64 * 8,
+				.size = 64 * 64 * 8,
+				.tile_size = 8,
+				.address_fmt = DCP_ADDR_FMT_LINEAR,
+			},
+		},
+	};
+
+	dcp->panel.has_mini_led = false;
+	dcp->v27_idle_method_set = true;
+
+	compressed.has_compr_info = 1;
+	compressed.planes[0].address_fmt = DCP_ADDR_FMT_INTERCHANGE_TILED;
+	iomfb_v27_idle_cache_on_present(dcp, &compressed, &v27_test_rect,
+					&v27_test_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_replay_drive_submit(t);
+
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.has_comp, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.has_planes, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.has_compr_info, 0U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].address_fmt,
+			DCP_ADDR_FMT_LINEAR);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_w, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_h, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_size, 4U);
+
+	/* Release via D581, then verify 64-bpp FP16 sets tile_size = 8. */
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	dcpep_cb_idle_surface_release_v27(dcp, 581, NULL, NULL);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	t->saw_swap_submit = false;
+	iomfb_v27_idle_cache_on_present(dcp, &fp16, &v27_test_rect,
+					&v27_test_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_replay_drive_submit(t);
+
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.format, DCP_FORMAT_AhGR);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.has_comp, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_w, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_h, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_size, 8U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.stride, 512U);
+	drm_framebuffer_put(&t->replay_fb);
+}
+
+/*
+ * Dynamic-notch flush eligibility checks the exact expected notch offset and
+ * rejects cropped oversized framebuffers or shifted origins.
+ */
+static void v27_idle_flush_notch_geometry_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct drm_framebuffer *fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	struct dcp_swap_submit_req_h17p *req =
+		kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	struct drm_display_mode mode_hidden = { .hdisplay = 2560, .vdisplay = 1600 };
+	struct drm_display_mode mode_shown = { .hdisplay = 2560, .vdisplay = 1664 };
+
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	kref_init(&fb->base.refcount);
+	dcp->notch_rows = 64;
+	dcp->notch_panel_rows = 1664;
+
+	req->surf[0].base.width = 2560;
+	req->surf[0].base.height = 1600;
+	req->surf[0].base.format = DCP_FORMAT_BGRA;
+	req->surf[0].base.pix_size = 4;
+	req->surf[0].base.pel_w = 1;
+	req->surf[0].base.pel_h = 1;
+	req->surf[0].base.stride = 2560 * 4;
+	req->surf[0].base.buf_size = 2560 * 1600 * 4;
+	req->surf[0].base.plane_cnt = 1;
+	req->surf[0].base.plane_cnt2 = 1;
+	req->surf[0].base.has_planes = 1;
+	req->surf[0].base.planes[0].width = 2560;
+	req->surf[0].base.planes[0].height = 1600;
+	req->surf[0].base.planes[0].stride = 2560 * 4;
+	req->surf[0].base.planes[0].size = 2560 * 1600 * 4;
+	req->swap.src_rect[0] = (struct dcp_rect){ .w = 2560, .h = 1600 };
+	req->swap.dst_rect[0] = (struct dcp_rect){ .y = 64, .w = 2560, .h = 1600 };
+	req->swap.swap_enabled = BIT(0);
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->surf_null[0] = 0;
+
+	/* Notch-hidden 2560x1600 at y = 64 arms. */
+	iomfb_v27_flush_idle_blm(dcp, &mode_hidden, &mode_hidden, true, fb, req);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_pending_valid);
+
+	/* Notch-hidden at wrong y = 0 is rejected. */
+	req->swap.dst_rect[0].y = 0;
+	iomfb_v27_flush_idle_blm(dcp, &mode_hidden, &mode_hidden, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+
+	/* Cropped oversized 2560x1664 FB on a 2560x1600 mode is rejected. */
+	req->swap.dst_rect[0].y = 64;
+	req->surf[0].base.height = 1664;
+	req->surf[0].base.buf_size = 2560 * 1664 * 4;
+	req->surf[0].base.planes[0].height = 1664;
+	req->surf[0].base.planes[0].size = 2560 * 1664 * 4;
+	iomfb_v27_flush_idle_blm(dcp, &mode_hidden, &mode_hidden, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+
+	/* Notch-shown 2560x1664 at y = 0 arms; y = 64 is rejected. */
+	req->swap.src_rect[0] = (struct dcp_rect){ .w = 2560, .h = 1664 };
+	req->swap.dst_rect[0] = (struct dcp_rect){ .y = 0, .w = 2560, .h = 1664 };
+	iomfb_v27_flush_idle_blm(dcp, &mode_shown, &mode_shown, true, fb, req);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_pending_valid);
+
+	req->swap.dst_rect[0].y = 64;
+	iomfb_v27_flush_idle_blm(dcp, &mode_shown, &mode_shown, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+}
+
+static void v27_clear_start_arm_both(struct kunit *test, struct v27_idle_test *t)
+{
+	struct apple_dcp *dcp = &t->dcp;
+
+	iomfb_v27_idle_cache_on_present(dcp, &v27_test_surf,
+					&v27_test_rect, &v27_test_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_blm_arm_frame(t, 0x20000);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_fb, &t->replay_fb);
+}
+
+/*
+ * iomfb_clear_start() must invalidate idle cache and BLM settle when slot 0 is
+ * cleared to NULL (no retained scanout or s2r hold), and kick both otherwise.
+ */
+static void v27_clear_start_invalidates_slot0_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct iomfb_scanout_h17p *dropped;
+	struct iomfb_scanout_h17p *scanout;
+	struct drm_framebuffer *dummy_fbs;
+	unsigned int i;
+
+	dropped = kunit_kcalloc(test, IOMFB_DROPPED_MAX, sizeof(*dropped), GFP_KERNEL);
+	scanout = kunit_kzalloc(test, sizeof(*scanout), GFP_KERNEL);
+	dummy_fbs = kunit_kcalloc(test, IOMFB_DROPPED_MAX, sizeof(*dummy_fbs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dropped);
+	KUNIT_ASSERT_NOT_NULL(test, scanout);
+	KUNIT_ASSERT_NOT_NULL(test, dummy_fbs);
+
+	/* Fill both slot 0 and slot 1 dropped budgets so iomfb_clear_start() runs. */
+	for (i = 0; i < IOMFB_DROPPED_MAX; i++) {
+		dropped[i].fb[0] = &dummy_fbs[i];
+		dropped[i].fb[1] = &dummy_fbs[i];
+		list_add_tail(&dropped[i].link, &dcp->iomfb.dropped);
+	}
+	dcp->test_send = v27_idle_test_send_no_ack;
+
+	/* Slot 0 cleared with no scanout -> invalidates idle cache and BLM. */
+	v27_clear_start_arm_both(test, t);
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = NULL;
+	dcp->iomfb.clear_slots = BIT(0);
+	WRITE_ONCE(dcp->iomfb.owner, current);
+	iomfb_clear_start(dcp, NULL);
+	WRITE_ONCE(dcp->iomfb.owner, NULL);
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.surf_null[0]);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	dcp->ch_cmd.depth = 0;
+
+	/* Slot 0 cleared under s2r_scanout_hold -> invalidates idle cache and BLM. */
+	v27_clear_start_arm_both(test, t);
+	memset(scanout->request.surf_null, 1, sizeof(scanout->request.surf_null));
+	scanout->request.surf_null[0] = 0;
+	scanout->fb[0] = &t->replay_fb;
+	WRITE_ONCE(dcp->s2r_scanout_hold, true);
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = scanout;
+	dcp->iomfb.clear_slots = BIT(0);
+	WRITE_ONCE(dcp->iomfb.owner, current);
+	iomfb_clear_start(dcp, NULL);
+	WRITE_ONCE(dcp->iomfb.owner, NULL);
+	mutex_unlock(&dcp->iomfb.lock);
+	WRITE_ONCE(dcp->s2r_scanout_hold, false);
+	KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.surf_null[0]);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+	dcp->ch_cmd.depth = 0;
+
+	/* Retained slot 0 re-presented without hold -> kicks instead of invalidating. */
+	v27_clear_start_arm_both(test, t);
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = scanout;
+	dcp->iomfb.clear_slots = BIT(0);
+	WRITE_ONCE(dcp->iomfb.owner, current);
+	iomfb_clear_start(dcp, NULL);
+	WRITE_ONCE(dcp->iomfb.owner, NULL);
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_FALSE(test, dcp->swap.h17p.surf_null[0]);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_blm_fb, &t->replay_fb);
+	dcp->ch_cmd.depth = 0;
+
+	/* Slot 1 clear while slot 0 stands -> kicks instead of invalidating. */
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.clear_slots = BIT(1);
+	WRITE_ONCE(dcp->iomfb.owner, current);
+	iomfb_clear_start(dcp, NULL);
+	WRITE_ONCE(dcp->iomfb.owner, NULL);
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_blm_fb, &t->replay_fb);
+
+	/* Detach test scanout/dropped nodes before exit cleanup. */
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = NULL;
+	INIT_LIST_HEAD(&dcp->iomfb.dropped);
+	mutex_unlock(&dcp->iomfb.lock);
+	dcp->ch_cmd.depth = 0;
+	iomfb_v27_idle_cache_cancel(dcp);
+	drm_framebuffer_put(&t->replay_fb);
+}
+
+/*
+ * Zero-plane CRTC states must not set primary_only, and a background-clear
+ * flush lacking BIT(0) must invalidate idle cache and BLM rather than kick.
+ */
+static void v27_primary_only_and_clear_flush_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct drm_crtc *crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	struct drm_plane *primary = kunit_kzalloc(test, sizeof(*primary), GFP_KERNEL);
+	struct drm_plane *overlay = kunit_kzalloc(test, sizeof(*overlay), GFP_KERNEL);
+	struct drm_crtc_state *cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+	struct drm_atomic_commit *commit = kunit_kzalloc(test, sizeof(*commit), GFP_KERNEL);
+	struct __drm_crtcs_state *crtcs = kunit_kzalloc(test, sizeof(*crtcs), GFP_KERNEL);
+	struct __drm_planes_state *planes = kunit_kcalloc(test, 2, sizeof(*planes), GFP_KERNEL);
+	struct dcp_swap_submit_req_h17p *req =
+		kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	struct iomfb_atomic_input *in = kunit_kzalloc(test, sizeof(*in), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, crtc);
+	KUNIT_ASSERT_NOT_NULL(test, primary);
+	KUNIT_ASSERT_NOT_NULL(test, overlay);
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+	KUNIT_ASSERT_NOT_NULL(test, commit);
+	KUNIT_ASSERT_NOT_NULL(test, crtcs);
+	KUNIT_ASSERT_NOT_NULL(test, planes);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+
+	crtc->index = 0;
+	crtc->dev = &t->drm;
+	primary->index = 0;
+	overlay->index = 1;
+	crtc->primary = primary;
+	t->drm.mode_config.num_crtc = 1;
+	t->drm.mode_config.num_total_plane = 2;
+	commit->dev = &t->drm;
+	commit->crtcs = crtcs;
+	commit->planes = planes;
+	crtcs[0].ptr = crtc;
+	crtcs[0].new_state = cs;
+
+	/* plane_mask == 0 must evaluate primary_only == false. */
+	cs->plane_mask = 0;
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(in, crtc, commit), 0);
+	KUNIT_EXPECT_FALSE(test, in->primary_only);
+	iomfb_atomic_input_put(in);
+
+	/* Primary plane alone sets primary_only == true. */
+	cs->plane_mask = drm_plane_mask(primary);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(in, crtc, commit), 0);
+	KUNIT_EXPECT_TRUE(test, in->primary_only);
+	iomfb_atomic_input_put(in);
+
+	/* Primary + overlay and overlay-only both set primary_only == false. */
+	cs->plane_mask = drm_plane_mask(primary) | drm_plane_mask(overlay);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(in, crtc, commit), 0);
+	KUNIT_EXPECT_FALSE(test, in->primary_only);
+	iomfb_atomic_input_put(in);
+
+	cs->plane_mask = drm_plane_mask(overlay);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(in, crtc, commit), 0);
+	KUNIT_EXPECT_FALSE(test, in->primary_only);
+	iomfb_atomic_input_put(in);
+
+	/* Background clear without BIT(0) invalidates both idle cache and BLM. */
+	v27_clear_start_arm_both(test, t);
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->swap.swap_enabled = IOMFB_SET_BACKGROUND;
+	req->swap.bg_color = 0xFF000000;
+	req->clear = 1;
+	cs->mode.hdisplay = 64;
+	cs->mode.vdisplay = 64;
+	cs->adjusted_mode = cs->mode;
+
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 &t->replay_fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	drm_framebuffer_put(&t->replay_fb);
+}
+
+/*
+ * FW 27 idle cache must be skipped while EDR output is active or headroom
+ * remains above unity, and resume cleanly once EDR winds back to unity.
+ */
+static void v27_idle_edr_skip_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dcp->panel.has_mini_led = false;
+	dcp->v27_idle_method_set = true;
+
+	/* output_edr == true prevents arming on present. */
+	WRITE_ONCE(dcp->output_edr, true);
+	v27_idle_test_present_static(t);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
+
+	/* edr_hm > DCP_EDR_UNITY blocks both arming and worker entry. */
+	WRITE_ONCE(dcp->output_edr, false);
+	WRITE_ONCE(dcp->edr_hm, DCP_EDR_UNITY + 500);
+	v27_idle_test_present_static(t);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+
+	/* Even if armed before headroom rose, worker skips entry without latching unavailable. */
+	WRITE_ONCE(dcp->edr_hm, 0);
+	v27_idle_test_present_static(t);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	WRITE_ONCE(dcp->edr_hm, DCP_EDR_UNITY + 250);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
+
+	/* Returning to unity headroom allows idle cache entry again. */
+	WRITE_ONCE(dcp->edr_hm, DCP_EDR_UNITY);
+	v27_idle_test_present_static(t);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	v27_replay_drive_submit(t);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 1ULL);
+	drm_framebuffer_put(&t->replay_fb);
+}
+
+/*
+ * While firmware keeps surface ID 2 pinned, idle cache must not reuse it for a
+ * different pixel format (e.g. BGRA -> L10R at the same 32-bpp size), color
+ * tag, origin or geometry. Once D581 releases the pin, re-registration with
+ * the new format or reallocated backing size succeeds cleanly.
+ */
+static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct dcp_surface *surf = kunit_kzalloc(test, sizeof(*surf), GFP_KERNEL);
+	struct dcp_rect shifted_dst = { .y = 64, .w = 64, .h = 64 };
+	struct dcp_rect shorter_rect = { .w = 64, .h = 48 };
+	struct drm_gem_dma_object *orig_obj;
+	size_t orig_size;
+
+	KUNIT_ASSERT_NOT_NULL(test, surf);
+
+	dcp->panel.has_mini_led = false;
+	dcp->v27_idle_method_set = true;
+
+	/* Initial BGRA 64x64 registration pins surface ID 2. */
+	v27_idle_test_present_static(t);
+	v27_replay_drive_submit(t);
+	KUNIT_ASSERT_TRUE(test, t->saw_swap_submit);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_registered);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_reg_valid);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_idle_obj);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 1ULL);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	orig_obj = dcp->v27_idle_obj;
+	orig_size = dcp->v27_idle_obj_size;
+
+	/* Identical BGRA 64x64 descriptor can still re-enter while pinned. */
+	t->saw_swap_submit = false;
+	v27_idle_test_present_static(t);
+	v27_replay_drive_submit(t);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 2ULL);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+
+	/* Same-size 10-bit L10R format change must NOT reuse pinned surface ID 2. */
+	*surf = v27_test_surf;
+	surf->format = DCP_FORMAT_L10R;
+	t->saw_swap_submit = false;
+	iomfb_v27_idle_cache_on_present(dcp, surf, &v27_test_rect, &v27_test_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 2ULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, orig_obj);
+
+	/* Colorspace/transfer tag change must NOT reuse pinned surface ID 2. */
+	*surf = v27_test_surf;
+	surf->colorspace = DCP_COLORSPACE_BT2020;
+	surf->xfer_func = DCP_XFER_FUNC_PQ;
+	t->saw_swap_submit = false;
+	iomfb_v27_idle_cache_on_present(dcp, surf, &v27_test_rect, &v27_test_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+
+	/* Shifted dst_rect.y (notch origin change) must NOT reuse pinned surface ID 2. */
+	t->saw_swap_submit = false;
+	iomfb_v27_idle_cache_on_present(dcp, &v27_test_surf, &v27_test_rect,
+					&shifted_dst, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+
+	/* Smaller surface (needed < v27_idle_obj_size) must NOT reuse pinned surface ID 2. */
+	*surf = v27_test_surf;
+	surf->height = 48;
+	surf->buf_size = 48 * 256;
+	surf->planes[0].height = 48;
+	surf->planes[0].size = 48 * 256;
+	t->saw_swap_submit = false;
+	iomfb_v27_idle_cache_on_present(dcp, surf, &shorter_rect,
+					&shorter_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, orig_obj);
+
+	/* D581 release clears the pin and registered descriptor, allowing L10R. */
+	dcpep_cb_idle_surface_release_v27(dcp, 581, NULL, NULL);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_registered);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_dma_pinned);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_reg_valid);
+
+	*surf = v27_test_surf;
+	surf->format = DCP_FORMAT_L10R;
+	t->saw_swap_submit = false;
+	iomfb_v27_idle_cache_on_present(dcp, surf, &v27_test_rect, &v27_test_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_replay_drive_submit(t);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.format, DCP_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.has_comp, 1U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_size, 4U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 3ULL);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+
+	/*
+	 * After D581, larger FP16 (64 bpp) reallocates cleanly; then smaller
+	 * BGRA shrinks cleanly.
+	 */
+	dcpep_cb_idle_surface_release_v27(dcp, 581, NULL, NULL);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	*surf = v27_test_surf;
+	surf->format = DCP_FORMAT_AhGR;
+	surf->pix_size = 8;
+	surf->stride = 64 * 8;
+	surf->buf_size = 64 * 64 * 8;
+	surf->planes[0].stride = 64 * 8;
+	surf->planes[0].size = 64 * 64 * 8;
+	t->saw_swap_submit = false;
+	iomfb_v27_idle_cache_on_present(dcp, surf, &v27_test_rect, &v27_test_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_replay_drive_submit(t);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.format, DCP_FORMAT_AhGR);
+	KUNIT_EXPECT_GT(test, dcp->v27_idle_obj_size, orig_size);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 4ULL);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+
+	dcpep_cb_idle_surface_release_v27(dcp, 581, NULL, NULL);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	*surf = v27_test_surf;
+	surf->height = 48;
+	surf->buf_size = 48 * 256;
+	surf->planes[0].height = 48;
+	surf->planes[0].size = 48 * 256;
+	t->saw_swap_submit = false;
+	iomfb_v27_idle_cache_on_present(dcp, surf, &shorter_rect,
+					&shorter_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_replay_drive_submit(t);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.height, 48U);
+	KUNIT_EXPECT_LT(test, dcp->v27_idle_obj_size, orig_size);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 5ULL);
+	drm_framebuffer_put(&t->replay_fb);
+}
+
+/*
+ * Notch-twin fastsets (mode_changed == false) and phys_mode fastsets bypass
+ * dcp_crtc_modeset() and must invalidate armed idle cache and BLM settle
+ * state before planes commit.
+ */
+static void v27_fastset_invalidates_idle_and_blm_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct platform_device *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	struct drm_atomic_commit *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	struct __drm_crtcs_state *crtcs = kunit_kzalloc(test, sizeof(*crtcs), GFP_KERNEL);
+	struct drm_crtc_state *old_cs = kunit_kzalloc(test, sizeof(*old_cs), GFP_KERNEL);
+	struct drm_crtc_state *new_cs = kunit_kzalloc(test, sizeof(*new_cs), GFP_KERNEL);
+	struct drm_display_mode mode_hidden = {
+		.clock = 255590,
+		.hdisplay = 2560, .hsync_start = 2568, .hsync_end = 2600, .htotal = 2640,
+		.vdisplay = 1600, .vsync_start = 1604, .vsync_end = 1672, .vtotal = 1700,
+	};
+	struct drm_display_mode mode_shown = {
+		.clock = 255590,
+		.hdisplay = 2560, .hsync_start = 2568, .hsync_end = 2600, .htotal = 2640,
+		.vdisplay = 1664, .vsync_start = 1668, .vsync_end = 1672, .vtotal = 1700,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	KUNIT_ASSERT_NOT_NULL(test, crtcs);
+	KUNIT_ASSERT_NOT_NULL(test, old_cs);
+	KUNIT_ASSERT_NOT_NULL(test, new_cs);
+
+	platform_set_drvdata(pdev, dcp);
+	dcp->notch_rows = 64;
+	t->crtc.dcp = pdev;
+	t->crtc.base.index = 0;
+	t->drm.mode_config.num_crtc = 1;
+	state->dev = &t->drm;
+	state->crtcs = crtcs;
+
+	crtcs[0].ptr = &t->crtc.base;
+	crtcs[0].old_state = old_cs;
+	crtcs[0].new_state = new_cs;
+
+	/* Notch-twin fastset (1600 -> 1664 with mode_changed == false) invalidates. */
+	old_cs->active = true;
+	new_cs->active = true;
+	old_cs->mode = mode_hidden;
+	old_cs->adjusted_mode = mode_hidden;
+	new_cs->mode = mode_shown;
+	new_cs->adjusted_mode = mode_shown;
+	new_cs->mode_changed = false;
+
+	v27_clear_start_arm_both(test, t);
+	apple_v27_fastset_invalidate_idle(state);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+
+	/* Ordinary flip with identical mode/phys_mode preserves armed state. */
+	old_cs->mode = mode_shown;
+	old_cs->adjusted_mode = mode_shown;
+	v27_clear_start_arm_both(test, t);
+	apple_v27_fastset_invalidate_idle(state);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_blm_fb, &t->replay_fb);
+
+	/* Reverse notch-twin fastset (1664 -> 1600, mode_changed == false) also invalidates. */
+	new_cs->mode = mode_hidden;
+	new_cs->adjusted_mode = mode_hidden;
+	apple_v27_fastset_invalidate_idle(state);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	drm_framebuffer_put(&t->replay_fb);
 }
 
 static struct kunit_case v27_cases[] = {
@@ -4107,6 +4839,13 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_overlay_over_xrgb_test),
 	KUNIT_CASE(v27_dfb_register_reply_test),
 	KUNIT_CASE(v27_notification_callbacks_test),
+	KUNIT_CASE(v27_idle_linear_element_geometry_test),
+	KUNIT_CASE(v27_idle_flush_notch_geometry_test),
+	KUNIT_CASE(v27_clear_start_invalidates_slot0_test),
+	KUNIT_CASE(v27_primary_only_and_clear_flush_test),
+	KUNIT_CASE(v27_idle_edr_skip_test),
+	KUNIT_CASE(v27_idle_pinned_descriptor_change_test),
+	KUNIT_CASE(v27_fastset_invalidates_idle_and_blm_test),
 	{}
 };
 

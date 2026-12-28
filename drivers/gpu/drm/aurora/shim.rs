@@ -385,6 +385,11 @@ extern "C" {
         qid: u32, stamp: u64, hw_stamp: u64, gpu_start: u64, gpu_end: u64,
         fence: *mut bindings::dma_fence,
     );
+    fn aurora_shim_mem_headroom(
+        avail_out: *mut u64,
+        swap_free_out: *mut u64,
+        evictable_anon_out: *mut u64,
+    );
     fn aurora_trace_memory_refused(
         bytes: u64,
         used: u64,
@@ -393,6 +398,17 @@ extern "C" {
         device: bool,
         unreclaimable: bool,
         transfer: bool,
+    );
+    fn aurora_trace_pool_refused(
+        req_bytes: u64,
+        req_blocks: u32,
+        old_bytes: u64,
+        arena_used: u64,
+        arena_largest_free: u64,
+        arena_count: u32,
+        render: bool,
+        sibling: bool,
+        err: i32,
     );
 }
 
@@ -583,6 +599,9 @@ shim_nonnull!(
     fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
     fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
         ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
+    );
+    fn clpc_note_submissions => aurora_shim_clpc_note_submissions(
+        ctx: *mut ClpcCtx, count: u32,
     );
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
@@ -2309,6 +2328,20 @@ pub(crate) fn trace_complete(
 }
 
 #[inline]
+pub(crate) fn mem_headroom() -> crate::gem::MemHeadroom {
+    let mut avail = 0u64;
+    let mut swap_free = 0u64;
+    let mut evictable_anon = 0u64;
+    // SAFETY: All three out-pointers reference initialized stack `u64`s.
+    unsafe { aurora_shim_mem_headroom(&mut avail, &mut swap_free, &mut evictable_anon) };
+    crate::gem::MemHeadroom {
+        avail,
+        swap_free,
+        evictable_anon,
+    }
+}
+
+#[inline]
 pub(crate) fn trace_memory_refused(
     bytes: u64,
     used: u64,
@@ -2328,6 +2361,35 @@ pub(crate) fn trace_memory_refused(
             device,
             unreclaimable,
             transfer,
+        );
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trace_pool_refused(
+    req_bytes: u64,
+    req_blocks: u32,
+    old_bytes: u64,
+    arena_used: u64,
+    arena_largest_free: u64,
+    arena_count: u32,
+    render: bool,
+    sibling: bool,
+    err: i32,
+) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe {
+        aurora_trace_pool_refused(
+            req_bytes,
+            req_blocks,
+            old_bytes,
+            arena_used,
+            arena_largest_free,
+            arena_count,
+            render,
+            sibling,
+            err,
         );
     }
 }

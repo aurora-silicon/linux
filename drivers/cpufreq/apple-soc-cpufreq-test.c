@@ -216,6 +216,7 @@ static const struct cft_layout cft_layouts[] = {
 	{ "apple,t6030-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
 	{ "apple,t6031-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
 	{ "apple,t8122-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
+	{ "apple,t6020-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 0, 31, false },
 	{ "apple,t8112-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 0, 31, false },
 	{ "apple,t8132-cluster-cpufreq", GENMASK(4, 0), 0, 1, 31, false },
 	{ "apple,cluster-cpufreq", GENMASK(4, 0), 0, 0, 15, false },
@@ -4274,6 +4275,35 @@ static void cft_test_get(struct kunit *test)
 			g->freq);
 }
 
+/*
+ * After a deep sleep the efficiency cores of T602x read back P-state 1, which
+ * their table leaves out: it is a clone of 2. Performance cores have a real 1.
+ */
+static void cft_test_t6020_pstate1(struct kunit *test)
+{
+	struct cpufreq_frequency_table blizzard[] = {
+		{ .driver_data = 2, .frequency = 912000 },
+		{ .driver_data = 3, .frequency = 1284000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_frequency_table avalanche[] = {
+		{ .driver_data = 1, .frequency = 702000 },
+		{ .driver_data = 2, .frequency = 948000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	const struct apple_soc_cpufreq_info *info =
+		cft_match("apple,t6020-cluster-cpufreq");
+
+	KUNIT_ASSERT_NOT_NULL(test, info);
+	KUNIT_EXPECT_PTR_EQ(test, apple_soc_cpufreq_find_opp(info, blizzard, 1),
+			    &blizzard[0]);
+	KUNIT_EXPECT_PTR_EQ(test, apple_soc_cpufreq_find_opp(info, avalanche, 1),
+			    &avalanche[0]);
+	KUNIT_EXPECT_NULL(test, apple_soc_cpufreq_find_opp(info, blizzard, 4));
+	/* The plain M2, whose data T602x used before, has no such clone. */
+	KUNIT_EXPECT_NULL(test, apple_soc_cpufreq_find_opp(&soc_t8112_info, blizzard, 1));
+}
+
 /* A parked cluster reports the request it returns to. */
 static void cft_test_get_parked(struct kunit *test)
 {
@@ -5710,6 +5740,7 @@ static void cft_test_stats_idle_mismatch_discard(struct kunit *test)
 
 static struct kunit_case apple_soc_cpufreq_policy_test_cases[] = {
 	KUNIT_CASE_PARAM(cft_test_get, cft_get_gen_params),
+	KUNIT_CASE(cft_test_t6020_pstate1),
 	KUNIT_CASE(cft_test_get_parked),
 	KUNIT_CASE(cft_test_thermal_owner),
 	KUNIT_CASE(cft_test_thermal_owner_offline),

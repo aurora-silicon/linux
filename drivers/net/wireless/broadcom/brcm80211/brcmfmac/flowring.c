@@ -97,13 +97,15 @@ u32 brcmf_flowring_lookup(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 	}
 	if (sta && flow->tdls_active && brcmf_flowring_is_tdls_mac(flow, da))
 		sta = false;
+	if (sta)
+		mac = (u8 *)ALLFFMAC;
 
 	hash_idx = sta ? BRCMF_FLOWRING_HASH_STA(fifo, ifidx) :
 			 BRCMF_FLOWRING_HASH_AP(mac, fifo, ifidx);
 	hash_idx &= BRCMF_FLOWRING_HASHSIZE - 1;
 	hash = flow->hash;
 	for (i = 0; i < BRCMF_FLOWRING_HASHSIZE; i++) {
-		if ((sta || memcmp(hash[hash_idx].mac, mac, ETH_ALEN) == 0) &&
+		if (memcmp(hash[hash_idx].mac, mac, ETH_ALEN) == 0 &&
 		    hash[hash_idx].fifo == fifo &&
 		    hash[hash_idx].ifidx == ifidx) {
 			if (hash[hash_idx].flowid < flow->nrofrings &&
@@ -150,13 +152,15 @@ u32 brcmf_flowring_create(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 	}
 	if (sta && flow->tdls_active && brcmf_flowring_is_tdls_mac(flow, da))
 		sta = false;
+	if (sta)
+		mac = (u8 *)ALLFFMAC;
 
 	hash_idx = sta ? BRCMF_FLOWRING_HASH_STA(fifo, ifidx) :
 			 BRCMF_FLOWRING_HASH_AP(mac, fifo, ifidx);
 	hash_idx &= BRCMF_FLOWRING_HASHSIZE - 1;
 	hash = flow->hash;
 	for (i = 0; i < BRCMF_FLOWRING_HASHSIZE; i++) {
-		if ((sta || memcmp(hash[hash_idx].mac, mac, ETH_ALEN) == 0) &&
+		if (memcmp(hash[hash_idx].mac, mac, ETH_ALEN) == 0 &&
 		    hash[hash_idx].fifo == fifo &&
 		    hash[hash_idx].ifidx == ifidx) {
 			spin_unlock_irqrestore(&flow->block_lock, flags);
@@ -547,10 +551,10 @@ void brcmf_flowring_detach(struct brcmf_flowring *flow)
 
 /*
  * Delete rings of an interface, or only those to @peer. When @include_closed
- * is set, also delete RING_CLOSED rings so changing addr_mode does not leave
- * pending rings hashed under the previous mode. Deleting a ring sleeps, and
- * meanwhile another caller can delete the next one or its id can be reused.
- * So look at each hash entry only when its turn comes.
+ * is set, also delete RING_CLOSED rings so mode changes and peer disconnects
+ * do not leave pending rings awaiting CREATE_CMPLT. Deleting a ring sleeps,
+ * and meanwhile another caller can delete the next one or its id can be
+ * reused. So look at each hash entry only when its turn comes.
  */
 static void brcmf_flowring_delete_rings(struct brcmf_flowring *flow, int ifidx,
 					const u8 *peer, bool include_closed)
@@ -592,13 +596,10 @@ void brcmf_flowring_configure_addr_mode(struct brcmf_flowring *flow, int ifidx,
 		spin_unlock_irqrestore(&flow->block_lock, flags);
 		return;
 	}
+	flow->addr_mode[ifidx] = addr_mode;
 	spin_unlock_irqrestore(&flow->block_lock, flags);
 
 	brcmf_flowring_delete_rings(flow, ifidx, NULL, true);
-
-	spin_lock_irqsave(&flow->block_lock, flags);
-	flow->addr_mode[ifidx] = addr_mode;
-	spin_unlock_irqrestore(&flow->block_lock, flags);
 }
 
 void brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
@@ -638,7 +639,7 @@ void brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
 
 	kfree(search);
 
-	brcmf_flowring_delete_rings(flow, ifidx, sta ? NULL : peer, false);
+	brcmf_flowring_delete_rings(flow, ifidx, sta ? NULL : peer, true);
 }
 
 void brcmf_flowring_add_tdls_peer(struct brcmf_flowring *flow, int ifidx,
@@ -931,10 +932,218 @@ static void brcmf_flowring_addr_mode_deletes_closed_rings_test(struct kunit *tes
 	free_netdev(env->ndev);
 }
 
+static void brcmf_flowring_kunit_setup_msgbuf(struct kunit *test,
+					      struct brcmf_flowring_kunit_env *env,
+					      u16 max_flowrings)
+{
+	void *ring_buf;
+	unsigned int i;
+
+	for (i = 0; i < BRCMF_NROF_COMMON_MSGRINGS; i++) {
+		u16 depth = i == BRCMF_H2D_MSGRING_CONTROL_SUBMIT ? 32 : 4;
+		u16 item_len = 48;
+
+		ring_buf = kunit_kzalloc(test, depth * item_len, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, ring_buf);
+		brcmf_commonring_config(&env->common_rings[i], depth, item_len,
+					ring_buf);
+		brcmf_commonring_register_cb(&env->common_rings[i],
+					     brcmf_flowring_kunit_bell,
+					     NULL, NULL, NULL, NULL, env);
+		env->if_msgbuf.commonrings[i] = &env->common_rings[i];
+	}
+	for (i = 0; i < max_flowrings; i++)
+		env->flowring_ptrs[i] = &env->flow_rings[i];
+	env->if_msgbuf.flowrings = env->flowring_ptrs;
+	env->if_msgbuf.max_flowrings = max_flowrings;
+	env->if_msgbuf.max_rxbufpost = 1;
+
+	KUNIT_ASSERT_EQ(test, brcmf_proto_msgbuf_attach(&env->drvr), 0);
+	/* Keep newly created flowrings in RING_CLOSED deterministically. */
+	brcmf_msgbuf_suspend(&env->drvr);
+}
+
+static void brcmf_flowring_tdls_sta_hash_isolation_test(struct kunit *test)
+{
+	struct brcmf_flowring_kunit_env *env = brcmf_flowring_kunit_setup(test);
+	struct brcmf_flowring *flow;
+	u8 tdls_collide[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	u8 gw_mac[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x41 };
+	u8 other_mac[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x42 };
+	u8 promo_mac[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x43 };
+	u32 tdls_id, sta_id, sta2_id, promo_tdls_id;
+
+	flow = brcmf_flowring_attach(&env->pdev->dev, 8);
+	KUNIT_ASSERT_NOT_NULL(test, flow);
+
+	/*
+	 * TDLS peer with da[5] == 0x00 hashes to the same bucket as STA
+	 * indirect traffic on (ifidx=0, fifo=0). Non-TDLS STA lookup/create
+	 * must not alias the TDLS ring.
+	 */
+	brcmf_flowring_add_tdls_peer(flow, 0, tdls_collide);
+	tdls_id = brcmf_flowring_create(flow, tdls_collide, 0, 0);
+	KUNIT_ASSERT_NE(test, tdls_id, BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_lookup(flow, gw_mac, 0, 0),
+			BRCMF_FLOWRING_INVALID_ID);
+
+	sta_id = brcmf_flowring_create(flow, gw_mac, 0, 0);
+	KUNIT_ASSERT_NE(test, sta_id, BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_NE(test, sta_id, tdls_id);
+	KUNIT_EXPECT_MEMEQ(test, flow->hash[flow->rings[sta_id]->hash_id].mac,
+			   ALLFFMAC, ETH_ALEN);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_lookup(flow, tdls_collide, 0, 0),
+			tdls_id);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_lookup(flow, gw_mac, 0, 0),
+			sta_id);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_lookup(flow, other_mac, 0, 0),
+			sta_id);
+
+	/*
+	 * Reverse order on ifidx=1: STA ring created from a packet addressed
+	 * to promo_mac is keyed by ALLFFMAC, so promoting promo_mac to TDLS
+	 * must not reuse the STA ring.
+	 */
+	sta2_id = brcmf_flowring_create(flow, promo_mac, 0, 1);
+	KUNIT_ASSERT_NE(test, sta2_id, BRCMF_FLOWRING_INVALID_ID);
+	brcmf_flowring_add_tdls_peer(flow, 1, promo_mac);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_lookup(flow, promo_mac, 0, 1),
+			BRCMF_FLOWRING_INVALID_ID);
+
+	promo_tdls_id = brcmf_flowring_create(flow, promo_mac, 0, 1);
+	KUNIT_ASSERT_NE(test, promo_tdls_id, BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_NE(test, promo_tdls_id, sta2_id);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_lookup(flow, promo_mac, 0, 1),
+			promo_tdls_id);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_lookup(flow, gw_mac, 0, 1),
+			sta2_id);
+
+	brcmf_flowring_delete(flow, tdls_id);
+	brcmf_flowring_delete(flow, sta_id);
+	brcmf_flowring_delete(flow, sta2_id);
+	brcmf_flowring_delete(flow, promo_tdls_id);
+	brcmf_flowring_detach(flow);
+	free_netdev(env->ndev);
+}
+
+static void brcmf_flowring_delete_peer_deletes_closed_rings_test(struct kunit *test)
+{
+	struct brcmf_flowring_kunit_env *env = brcmf_flowring_kunit_setup(test);
+	u8 ap_mac[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x51 };
+	u8 tdls_mac[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x52 };
+	u8 gw_mac[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x53 };
+	struct sk_buff *skb1, *skb2, *skb3, *skb4;
+
+	brcmf_flowring_kunit_setup_msgbuf(test, env, 2);
+
+	/* STA disconnect must delete RING_CLOSED rings and finalize queued skbs. */
+	skb1 = brcmf_flowring_kunit_eth_skb(test, ap_mac, htons(ETH_P_IP), 0);
+	KUNIT_ASSERT_EQ(test,
+			env->drvr.proto->tx_queue_data(&env->drvr, 0, skb1), 0);
+	env->drvr.proto->delete_peer(&env->drvr, 0, ap_mac);
+	KUNIT_EXPECT_EQ(test, env->ndev->stats.tx_errors, 1UL);
+
+	/* TDLS peer delete removes only the RING_CLOSED TDLS ring, keeping STA. */
+	env->drvr.proto->add_tdls_peer(&env->drvr, 0, tdls_mac);
+	skb2 = brcmf_flowring_kunit_eth_skb(test, gw_mac, htons(ETH_P_IP), 0);
+	skb3 = brcmf_flowring_kunit_eth_skb(test, tdls_mac, htons(ETH_P_IP), 0);
+	KUNIT_ASSERT_EQ(test,
+			env->drvr.proto->tx_queue_data(&env->drvr, 0, skb2), 0);
+	KUNIT_ASSERT_EQ(test,
+			env->drvr.proto->tx_queue_data(&env->drvr, 0, skb3), 0);
+
+	env->drvr.proto->delete_peer(&env->drvr, 0, tdls_mac);
+	KUNIT_EXPECT_EQ(test, env->ndev->stats.tx_errors, 2UL);
+
+	/* One slot was freed by TDLS delete while STA ring still occupies the other. */
+	skb4 = brcmf_flowring_kunit_eth_skb(test, gw_mac, htons(ETH_P_IP), 6);
+	KUNIT_EXPECT_EQ(test,
+			env->drvr.proto->tx_queue_data(&env->drvr, 0, skb4), 0);
+
+	brcmf_proto_msgbuf_detach(&env->drvr);
+	free_netdev(env->ndev);
+}
+
+struct brcmf_flowring_kunit_addr_mode_ctx {
+	struct brcmf_flowring_kunit_env *env;
+	struct sk_buff *skb_a;
+	struct sk_buff *skb_b;
+	bool ran;
+	int ret_a;
+	int ret_b;
+};
+
+static struct brcmf_flowring_kunit_addr_mode_ctx *brcmf_flowring_kunit_am_ctx;
+
+static void brcmf_flowring_kunit_addr_mode_dtor(struct sk_buff *skb)
+{
+	struct brcmf_flowring_kunit_addr_mode_ctx *ctx =
+		brcmf_flowring_kunit_am_ctx;
+
+	if (!ctx || ctx->ran)
+		return;
+	ctx->ran = true;
+	ctx->ret_a = ctx->env->drvr.proto->tx_queue_data(&ctx->env->drvr, 0,
+							 ctx->skb_a);
+	if (ctx->ret_a)
+		brcmu_pkt_buf_free_skb(ctx->skb_a);
+	ctx->ret_b = ctx->env->drvr.proto->tx_queue_data(&ctx->env->drvr, 0,
+							 ctx->skb_b);
+	if (ctx->ret_b)
+		brcmu_pkt_buf_free_skb(ctx->skb_b);
+}
+
+static void brcmf_flowring_addr_mode_updates_before_delete_test(struct kunit *test)
+{
+	struct brcmf_flowring_kunit_env *env = brcmf_flowring_kunit_setup(test);
+	struct brcmf_flowring_kunit_addr_mode_ctx ctx = { .env = env };
+	u8 mac1[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x61 };
+	u8 mac_a[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x62 };
+	u8 mac_b[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x63 };
+	struct sk_buff *skb1;
+
+	brcmf_flowring_kunit_setup_msgbuf(test, env, 1);
+
+	skb1 = brcmf_flowring_kunit_eth_skb(test, mac1, htons(ETH_P_IP), 0);
+	ctx.skb_a = brcmf_flowring_kunit_eth_skb(test, mac_a, htons(ETH_P_IP), 0);
+	ctx.skb_b = brcmf_flowring_kunit_eth_skb(test, mac_b, htons(ETH_P_IP), 0);
+	skb1->destructor = brcmf_flowring_kunit_addr_mode_dtor;
+	brcmf_flowring_kunit_am_ctx = &ctx;
+
+	KUNIT_ASSERT_EQ(test,
+			env->drvr.proto->tx_queue_data(&env->drvr, 0, skb1), 0);
+
+	/*
+	 * Keep commonring uninitialized so brcmf_msgbuf_delete_flowring()
+	 * deletes the ring synchronously with IRQs enabled and dev_kfree_skb_any()
+	 * invokes skb1->destructor directly inside brcmf_flowring_delete_rings().
+	 */
+	env->flow_rings[0].inited = false;
+
+	/*
+	 * While configure_addr_mode() is deleting slot 0 (finalizing skb1),
+	 * addr_mode[0] must already be ADDR_DIRECT so a concurrent TX to mac_a
+	 * creates a DIRECT ring and a second TX to mac_b fails with -ENOMEM
+	 * instead of aliasing an ADDR_INDIRECT STA ring.
+	 */
+	env->drvr.proto->configure_addr_mode(&env->drvr, 0, ADDR_DIRECT);
+	brcmf_flowring_kunit_am_ctx = NULL;
+
+	KUNIT_EXPECT_TRUE(test, ctx.ran);
+	KUNIT_EXPECT_EQ(test, ctx.ret_a, 0);
+	KUNIT_EXPECT_EQ(test, ctx.ret_b, -ENOMEM);
+
+	brcmf_proto_msgbuf_detach(&env->drvr);
+	free_netdev(env->ndev);
+}
+
 static struct kunit_case brcmf_flowring_cases[] = {
 	KUNIT_CASE(brcmf_flowring_block_respects_closed_ring_test),
 	KUNIT_CASE(brcmf_flowring_reinsert_rejects_closing_test),
 	KUNIT_CASE(brcmf_flowring_addr_mode_deletes_closed_rings_test),
+	KUNIT_CASE(brcmf_flowring_tdls_sta_hash_isolation_test),
+	KUNIT_CASE(brcmf_flowring_delete_peer_deletes_closed_rings_test),
+	KUNIT_CASE(brcmf_flowring_addr_mode_updates_before_delete_test),
 	{}
 };
 

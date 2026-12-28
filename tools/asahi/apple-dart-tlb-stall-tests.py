@@ -26,10 +26,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from apple_dart_source import dart_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-FUNCTIONS = ('apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
+FUNCTIONS = ('apple_dart_np_is_iommu_of', 'apple_dart_display_scanout',
+             'apple_dart_t8110_tlb_settled',
              'apple_dart_t8110_tlb_wait', 'apple_dart_t8110_hw_tlb_command_range')
 # Older revisions have the command function only, or no scan-out predicate.
-OPTIONAL = {'apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
+OPTIONAL = {'apple_dart_np_is_iommu_of', 'apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
             'apple_dart_t8110_tlb_wait'}
 DEFINES = ('DART_T8110_TLB_CMD', 'DART_T8110_TLB_CMD_BUSY', 'DART_T8110_TLB_CMD_OP',
            'DART_T8110_TLB_CMD_OP_FLUSH_SID', 'DART_T8110_TLB_CMD_OP_FLUSH_UNLOCK',
@@ -178,19 +179,36 @@ static void of_node_put(struct device_node *np)
 	}
 }
 
-static struct device_node *of_find_compatible_node(struct device_node *from, const char *type,
-						   const char *compat)
+struct of_device_id { const char *compatible; };
+
+static struct device_node *of_find_matching_node(struct device_node *from,
+						const struct of_device_id *matches)
 {
 	int i = from ? (int)(from - dt_nodes) + 1 : 0;
 
-	assert(!type);
 	of_node_put(from);
 	for (; i < dt_count; i++)
-		if (dt_compatible(&dt_nodes[i], compat)) {
-			dt_refs++;
-			return &dt_nodes[i];
-		}
+		for (const struct of_device_id *m = matches; m->compatible; m++)
+			if (dt_compatible(&dt_nodes[i], m->compatible)) {
+				dt_refs++;
+				return &dt_nodes[i];
+			}
 	return NULL;
+}
+
+#define __free(type) __attribute__((cleanup(dt_node_cleanup)))
+#define for_each_matching_node(dn, matches) \
+	for ((dn) = of_find_matching_node(NULL, matches); (dn); \
+	     (dn) = of_find_matching_node(dn, matches))
+
+/* Previous revisions matched just one name. */
+static struct device_node *of_find_compatible_node(struct device_node *from, const char *type,
+						   const char *compat)
+{
+	const struct of_device_id matches[] = { { compat }, {} };
+
+	assert(!type);
+	return of_find_matching_node(from, matches);
 }
 
 static bool of_device_is_available(const struct device_node *np)
@@ -655,6 +673,13 @@ def main():
             print(f'FAIL line 0: {name} is missing')
             sys.exit(1)
     bodies = []
+    table = re.search(r'^static const struct of_device_id apple_dart_display_matches\[\][^;]+;',
+                      text, re.M)
+    if table:
+        header = 'include/linux/soc/apple/display-matches.h'
+        matches = (subprocess.check_output(['git', '-C', str(ROOT), 'show', f'{args.ref}:{header}'],
+                                           text=True) if args.ref else (ROOT / header).read_text())
+        bodies.extend((matches, table.group()))
     for name in FUNCTIONS:
         body = function(text, name)
         if body is None and name not in OPTIONAL:

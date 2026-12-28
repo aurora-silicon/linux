@@ -144,6 +144,25 @@ static const struct hw_info t602x_hw = {
 	.port_msimap		= PORT_T602X_MSIMAP,
 	/* 16 on t602x, guess for autodetect on future HW */
 	.max_rid2sid		= 512,
+	/* The sleep driver has the root complex powered again before the noirq resume */
+	.s2r_noirq		= true,
+};
+
+/*
+ * T8122: the T602x layout, with ports set up again in the noirq resume after a
+ * sleep. The sleep driver has the port clocks back before that phase, so the
+ * DARTs need no help from this host.
+ */
+static const struct hw_info t8122_hw = {
+	.phy_lane_ctl		= 0,
+	.port_msiaddr		= PORT_T602X_MSIADDR,
+	.port_msiaddr_hi	= PORT_T602X_MSIADDR_HI,
+	.port_refclk		= 0,
+	.port_perst		= PORT_T602X_PERST,
+	.port_rid2sid		= PORT_T602X_RID2SID,
+	.port_msimap		= PORT_T602X_MSIMAP,
+	.max_rid2sid		= 512,
+	.s2r_noirq		= true,
 };
 
 static const struct hw_info t6030_hw = {
@@ -4575,6 +4594,49 @@ static void apple_pcie_adopted_no_clkpm(struct pci_dev *pdev, bool log)
 		pci_info(pdev, "Clock PM off: the host does not handle CLKREQ#\n");
 }
 
+static int apple_pcie_disable_link_state_default(struct pci_dev *pdev, int state)
+{
+	return pci_disable_link_state(pdev, state);
+}
+
+static int (*apple_pcie_disable_link_state_fn)(struct pci_dev *pdev, int state) =
+	apple_pcie_disable_link_state_default;
+
+/*
+ * T8140 retains the bootloader clock policy and has no qualified runtime
+ * ASPM or Clock PM on its radio link. Disable all link power states as soon
+ * as the secondary bus is scanned, before drivers bind or userspace changes
+ * the global ASPM policy (e.g. to powersupersave before a late-bound or
+ * rescanned radio driver attaches).
+ */
+static void apple_pcie_neo_disable_link_pm_dev(struct pci_dev *pdev, bool log)
+{
+	int ret;
+
+	if (!pdev || pci_is_root_bus(pdev->bus) || !pci_is_pcie(pdev))
+		return;
+	ret = apple_pcie_disable_link_state_fn(pdev, PCIE_LINK_STATE_ALL);
+	if (ret == -EINVAL)	/* no ASPM link state on this link */
+		return;
+	if (ret)
+		pci_warn(pdev, "cannot turn link PM off: %d\n", ret);
+	else if (log)
+		pci_info(pdev, "ASPM and Clock PM off: host retains bootloader clocks\n");
+}
+
+static void apple_pcie_neo_disable_link_pm(struct pci_dev *root, bool log)
+{
+	struct pci_dev *ep;
+
+	if (!root || !root->subordinate)
+		return;
+	ep = pci_get_slot(root->subordinate, PCI_DEVFN(0, 0));
+	if (!ep)
+		return;
+	apple_pcie_neo_disable_link_pm_dev(ep, log);
+	pci_dev_put(ep);
+}
+
 static struct apple_pcie_port *apple_pcie_find_adopted_port(struct apple_pcie *pcie,
 							    struct pci_dev *pdev)
 {
@@ -4724,6 +4786,8 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 		mutex_unlock(&pcie->lock);
 		return err;
 	}
+	if (pcie->hw->retain_clocks)
+		apple_pcie_neo_disable_link_pm_dev(pdev, false);
 	mutex_lock(&port->pcie->lock);
 	if (apple_radio_writer_closed(port->pcie)) {
 		mutex_unlock(&port->pcie->lock);
@@ -5342,6 +5406,13 @@ static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 			}
 			break;
 		}
+		if (pcie->hw->retain_clocks) {
+			if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
+				pcie_aspm_remove_cap(pdev,
+						     PCI_EXP_LNKCAP_ASPM_L0S |
+						     PCI_EXP_LNKCAP_ASPM_L1);
+			break;
+		}
 		pm_runtime_get_noresume(&pdev->dev);
 		if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
 			pcie_aspm_remove_cap(pdev, PCI_EXP_LNKCAP_ASPM_L1);
@@ -5356,10 +5427,12 @@ static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 				pcie_aspm_sleep_disable(pdev,
 							PCIE_LINK_STATE_L0S |
 							PCIE_LINK_STATE_L1);
+		} else if (pcie->hw->retain_clocks && !pcie->hw->adopt_link) {
+			apple_pcie_neo_disable_link_pm_dev(pdev, false);
 		}
 		break;
 	case BUS_NOTIFY_DEL_DEVICE:
-		if (pcie->hw->adopt_link)
+		if (pcie->hw->adopt_link || pcie->hw->retain_clocks)
 			break;
 		if (pcie->hw->egpu_max_mrrs && pci_is_pcie(pdev) &&
 		    pci_is_display(pdev)) {
@@ -5631,6 +5704,7 @@ static int apple_pcie_neo_enumerate(struct pci_host_bridge *bridge)
 	 * pci_setup_bridge(). Publish children only after hardware validation.
 	 */
 	pci_scan_child_bus(root->subordinate);
+	apple_pcie_neo_disable_link_pm(root, true);
 	pci_assign_unassigned_bridge_resources(root);
 	ret = apple_pcie_neo_check_memory(root);
 	if (ret) {
@@ -7602,6 +7676,17 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 
 	if (pcie->hw->adopt_link)
 		bridge->no_reassign_bus = true;
+	/*
+	 * A tunnel root port leaves reset with a 128-byte MPS and every device
+	 * behind it would copy that. Let each hop run the largest payload it
+	 * and its upstream port support. On rows with mps_timers the root
+	 * port's link timers follow its MPS (apple_pcie_config_write()).
+	 * Display endpoints on rows with egpu_max_mrrs then get their MRRS
+	 * lowered further by the add notifier (apple_pcie_tunnel_tune_egpu()),
+	 * which runs after pci_configure_mps() set it to the MPS.
+	 */
+	if (pcie->hw->tunneled)
+		bridge->mps_performance = true;
 
 	ret = pci_host_common_init(pdev, bridge, &apple_pcie_cfg_ecam_ops);
 	if (!ret) {
@@ -7611,6 +7696,12 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 			pci_walk_bus(bridge->bus, apple_pcie_configure_default_ltr, NULL);
 	}
 	return ret;
+}
+
+static bool apple_pcie_needs_pci_notify(const struct apple_pcie *pcie)
+{
+	return pcie->tunnel_cold_init || pcie->hw->adopt_link ||
+	       pcie->hw->retain_clocks;
 }
 
 static int apple_pcie_probe(struct platform_device *pdev)
@@ -7778,7 +7869,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	}
 
 	/* Every function is added after this and removed before devres runs. */
-	if (pcie->tunnel_cold_init || pcie->hw->adopt_link) {
+	if (apple_pcie_needs_pci_notify(pcie)) {
 		pcie->tunnel_pci_nb.notifier_call = apple_pcie_tunnel_pci_notify;
 		ret = bus_register_notifier(&pci_bus_type, &pcie->tunnel_pci_nb);
 		if (ret)
@@ -7969,17 +8060,28 @@ static int apple_pcie_tunnel_add_bridge_irqs(struct pci_dev *pdev, void *data)
  * subordinate bus, so that no new one starts. The IRQ numbers are collected first:
  * those threads remove devices, which waits for pci_walk_bus() to end.
  */
-static void apple_pcie_tunnel_settle_hotplug(struct pci_bus *bus, bool disconnect)
+static int apple_pcie_tunnel_settle_hotplug(struct pci_bus *bus, bool disconnect,
+					    bool trylock)
 {
 	struct apple_pcie_tunnel_irqs irqs = {};
 	unsigned int i;
+	int ret = 0;
 
 	if (disconnect)
 		pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
 	pci_walk_bus(bus, apple_pcie_tunnel_add_bridge_irqs, &irqs);
-	for (i = 0; i < irqs.count; i++)
-		synchronize_irq(irqs.irq[i]);
+	for (i = 0; i < irqs.count; i++) {
+		if (trylock) {
+			if (!synchronize_hardirq(irqs.irq[i])) {
+				ret = -EAGAIN;
+				break;
+			}
+		} else {
+			synchronize_irq(irqs.irq[i]);
+		}
+	}
 	kfree(irqs.irq);
+	return ret;
 }
 
 int apple_pcie_tunnel_quiesce(struct device *dev)
@@ -8005,7 +8107,7 @@ int apple_pcie_tunnel_quiesce(struct device *dev)
 	 * apple_pcie_tunnel_restore() and apple_pcie_tunnel_remove_orderly().
 	 */
 	if (!pcie->bus_stopped)
-		apple_pcie_tunnel_settle_hotplug(bridge->bus, true);
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, true, false);
 	pci_lock_rescan_remove();
 	if (!pcie->bus_stopped) {
 		struct pci_dev *pdev, *tmp;
@@ -8218,14 +8320,17 @@ static int apple_pcie_tunnel_check_removable(struct device *dev,
  * apple_pcie_tunnel_can_remove_orderly - check if a tunnelled hierarchy can be removed for sleep
  * @dev: the tunnelled host
  * @in_use_too: also allow removal when a disk below it is open
+ * @trylock: avoid blocking on hotplug IRQ threads or pci_rescan_remove_lock
  *
  * Non-destructive pre-check run before any port is torn down for deep sleep.
  *
- * Returns 0 if the hierarchy can be removed (or is already stopped), -EBUSY when
- * a disk is open and @in_use_too is false, or -EOPNOTSUPP when a function has a
- * driver other than nvme, igc, or pcieport.
+ * Returns 0 if the hierarchy can be removed (or is already stopped), -EAGAIN
+ * when @trylock is true and a hotplug IRQ thread or pci_rescan_remove_lock is
+ * busy, -EBUSY when a disk is open and @in_use_too is false, or -EOPNOTSUPP
+ * when a function has a driver other than nvme, igc, or pcieport.
  */
-int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too)
+int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too,
+					 bool trylock)
 {
 	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
 	struct apple_pcie_tunnel_use use = { .bridge = bridge };
@@ -8238,12 +8343,19 @@ int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too)
 	if (!pcie->hw->tunneled)
 		return -EINVAL;
 
-	pci_lock_rescan_remove();
+	if (trylock) {
+		if (!pci_trylock_rescan_remove())
+			return -EAGAIN;
+	} else {
+		pci_lock_rescan_remove();
+	}
 	if (pcie->bus_stopped) {
 		pci_unlock_rescan_remove();
 		return 0;
 	}
 	ret = apple_pcie_tunnel_check_removable(dev, bridge, in_use_too, &use);
+	if (!ret && trylock)
+		ret = apple_pcie_tunnel_settle_hotplug(bridge->bus, false, true);
 	pci_unlock_rescan_remove();
 	return ret;
 }
@@ -8253,6 +8365,7 @@ EXPORT_SYMBOL_GPL(apple_pcie_tunnel_can_remove_orderly);
  * apple_pcie_tunnel_remove_orderly - remove a tunnelled hierarchy that is still reachable
  * @dev: the tunnelled host
  * @in_use_too: also when a disk below it is open
+ * @trylock: avoid blocking on hotplug IRQ threads or pci_rescan_remove_lock
  *
  * For a sleep that takes the tunnel's router down. Unlike apple_pcie_tunnel_quiesce(), which
  * marks the functions disconnected first (their drivers then treat them as gone), the
@@ -8262,11 +8375,13 @@ EXPORT_SYMBOL_GPL(apple_pcie_tunnel_can_remove_orderly);
  * to a disk that has no opener. apple_pcie_tunnel_quiesce() then takes the ports down and
  * apple_pcie_tunnel_restore() enumerates the hierarchy again.
  *
- * Returns 0 when the hierarchy is removed (or was already), -EBUSY when a disk is open and
+ * Returns 0 when the hierarchy is removed (or was already), -EAGAIN when @trylock is true
+ * and a hotplug IRQ thread or pci_rescan_remove_lock is busy, -EBUSY when a disk is open and
  * @in_use_too is false, -EOPNOTSUPP when a function has a driver other than nvme, igc, or
  * the PCIe port driver. Nothing is removed on an error.
  */
-int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
+int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too,
+				     bool trylock)
 {
 	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
 	struct apple_pcie_tunnel_use use = { .bridge = bridge };
@@ -8283,11 +8398,19 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 	/*
 	 * An orderly removal leaves the functions connected until they go, so
 	 * this only lets hotplug removals already under way finish: an event
-	 * after it can still start one.
+	 * after it can still start one. Under @trylock (PM notifier context),
+	 * never sleep on synchronize_irq() or pci_lock_rescan_remove() because
+	 * a pciehp IRQ thread removing a function may be waiting to unregister
+	 * a PM notifier.
 	 */
-	if (!pcie->bus_stopped)
-		apple_pcie_tunnel_settle_hotplug(bridge->bus, false);
-	pci_lock_rescan_remove();
+	if (trylock) {
+		if (!pci_trylock_rescan_remove())
+			return -EAGAIN;
+	} else {
+		if (!pcie->bus_stopped)
+			apple_pcie_tunnel_settle_hotplug(bridge->bus, false, false);
+		pci_lock_rescan_remove();
+	}
 	if (pcie->bus_stopped) {
 		pci_unlock_rescan_remove();
 		return 0;
@@ -8296,6 +8419,13 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 	if (ret) {
 		pci_unlock_rescan_remove();
 		return ret;
+	}
+	if (trylock) {
+		ret = apple_pcie_tunnel_settle_hotplug(bridge->bus, false, true);
+		if (ret) {
+			pci_unlock_rescan_remove();
+			return ret;
+		}
 	}
 	list_for_each_entry_safe(pdev, tmp, &bridge->bus->devices, bus_list)
 		pci_stop_and_remove_bus_device(pdev);
@@ -8700,7 +8830,7 @@ static void apple_pcie_remove(struct platform_device *pdev)
 	WRITE_ONCE(pcie->hib_l1ss_closing, true);
 	cancel_work_sync(&pcie->hib_l1ss_work);
 	if (!pcie->bus_stopped && pcie->hw->tunneled)
-		apple_pcie_tunnel_settle_hotplug(bridge->bus, true);
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, true, false);
 	pci_lock_rescan_remove();
 	apple_pcie_hib_free_l1ss(pcie);
 	if (!pcie->bus_stopped)
@@ -9498,6 +9628,7 @@ static void apple_pcie_neo_scan_functions(struct pci_dev *root)
 	pci_lock_rescan_remove();
 	if (root->subordinate) {
 		pci_scan_child_bus(root->subordinate);
+		apple_pcie_neo_disable_link_pm(root, false);
 		pci_assign_unassigned_bridge_resources(root);
 		pci_bus_add_devices(root->subordinate);
 	}
@@ -12394,6 +12525,7 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t6041-pcie",	.data = &t6041_hw },
 	{ .compatible = "apple,t6030-pcie",	.data = &t6030_hw },
 	{ .compatible = "apple,t6031-pcie",	.data = &t6030_hw },
+	{ .compatible = "apple,t8122-pcie",	.data = &t8122_hw },
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
 	{ .compatible = "apple,t8140-pcie",	.data = &t8140_hw },
 	{ .compatible = "apple,t6050-pcie",	.data = &t6050_hw },

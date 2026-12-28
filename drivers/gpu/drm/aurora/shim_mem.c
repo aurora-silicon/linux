@@ -22,7 +22,9 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/swap.h>
 #include <linux/vmalloc.h>
+#include <linux/vmstat.h>
 #include <drm/drm_device.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
@@ -587,6 +589,19 @@ void aurora_shim_zero_wc(void *ptr, size_t len)
 u64 aurora_shim_available_bytes(void)
 {
 	return (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
+}
+
+void aurora_shim_mem_headroom(u64 *avail_out, u64 *swap_free_out,
+			      u64 *evictable_anon_out)
+{
+	u64 avail = (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
+	u64 swap_free = (u64)max_t(long, 0, get_nr_swap_pages()) << PAGE_SHIFT;
+	u64 anon_pages = (u64)global_node_page_state(NR_ACTIVE_ANON) +
+			 (u64)global_node_page_state(NR_INACTIVE_ANON);
+
+	*avail_out = avail;
+	*swap_free_out = swap_free;
+	*evictable_anon_out = anon_pages << PAGE_SHIFT;
 }
 
 u64 aurora_shim_sys_ram_bytes(void)
@@ -1484,15 +1499,15 @@ void *aurora_shim_memcg_active(void)
 #endif
 }
 
-static unsigned int uat_cont_pte;
+static unsigned int uat_cont_pte = 1;
 module_param(uat_cont_pte, uint, 0644);
 MODULE_PARM_DESC(uat_cont_pte,
-		 "Enable 2 MiB ARM64 contiguous L3 PTE (PTE_CONT) user UAT mappings (0=off, 1=on)");
+		 "Enable 2 MiB ARM64 contiguous L3 PTE (PTE_CONT) user UAT mappings (0=off, 1=on, default=1)");
 
 static unsigned int uat_huge_shmem;
 module_param(uat_huge_shmem, uint, 0444);
 MODULE_PARM_DESC(uat_huge_shmem,
-		 "Enable huge=within_size shmem tmpfs mount for GEM BOs at probe (0=off, 1=on; also enabled when uat_cont_pte=1 at probe)");
+		 "Enable huge=within_size shmem tmpfs mount for GEM BOs at probe (0=off, 1=on, default=0)");
 
 static atomic64_t uat_stats[6];
 
@@ -1540,15 +1555,15 @@ s64 aurora_shim_uat_stat_get(u32 id)
 
 /*
  * Must be called single-threaded during device probe before drm_dev_register().
- * Creates a huge=within_size shmem tmpfs mount only when opted in via either
- * uat_huge_shmem=1 or uat_cont_pte=1 at probe time.
+ * Creates a huge=within_size shmem tmpfs mount at probe only when explicitly
+ * opted in via uat_huge_shmem=1.
  */
 void aurora_shim_huge_mnt_create(struct drm_device *ddev)
 {
 	struct vfsmount *mnt;
 	int ret;
 
-	if (!ddev || (!READ_ONCE(uat_huge_shmem) && !READ_ONCE(uat_cont_pte)))
+	if (!ddev || !READ_ONCE(uat_huge_shmem))
 		return;
 	if (drm_gem_get_huge_mnt(ddev))
 		return;

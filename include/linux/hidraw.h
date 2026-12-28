@@ -34,6 +34,7 @@ struct hidraw_list {
 	struct list_head node;
 	struct mutex read_mutex;
 	bool revoked;
+	bool wrote_output;
 };
 
 #ifdef CONFIG_HIDRAW
