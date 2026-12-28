@@ -168,3 +168,13 @@
 	/* VDD_CIO: bit 8 applies the mask; t8142_lower_io lowers ATC0 and ATC1. */
 	apple,sleep-pmvc = <0x100>;
 };
+
+/*
+ * Feature report 0x21 0x00 returns the trackpad actuator to device-controlled
+ * mode before MTP enters HOST_STATE_SLEEP (matching T6030, T6031 and T6050).
+ */
+&mtp_hid {
+	actuator {
+		apple,sleep-report = /bits/ 8 <0x21 0x00>;
+	};
+};
