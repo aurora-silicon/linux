@@ -9,6 +9,7 @@ import os
 import pty
 import re
 import resource
+import select
 import shutil
 import struct
 import subprocess
@@ -485,6 +486,86 @@ class Open(Case):
             pass
         self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0, said)
         self.assertNotIn(b"horse", said)
+        self.assertEqual(self.maps(), ["vol"])
+
+    def read_until_prompt(self, tty, needle, timeout=15):
+        said = b""
+        deadline = os.times().elapsed + timeout
+        while needle not in said:
+            rem = deadline - os.times().elapsed
+            if rem <= 0:
+                break
+            if not select.select([tty], [], [], rem)[0]:
+                break
+            try:
+                chunk = os.read(tty, 1024)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            said += chunk
+        return said
+
+    def test_passphrase_without_a_controlling_terminal(self):
+        """As in a mkinitcpio initramfs, where /dev/tty cannot be opened."""
+        tty, theirs = pty.openpty()
+        self.addCleanup(os.close, tty)
+        run = subprocess.Popen([TOOL, "open", self.disk, "vol"], stdin=theirs, stdout=theirs,
+                               stderr=theirs, start_new_session=True,
+                               env={**os.environ, "MOCK_DIR": self.mock})
+        os.close(theirs)
+        said = self.read_until_prompt(tty, b"Passphrase: ")
+        if b"Passphrase: " in said:
+            self.assertFalse(termios.tcgetattr(tty)[3] & termios.ECHO)
+            os.write(tty, b"wrong\n")
+            said += self.read_until_prompt(tty, b"Passphrase: ")
+            if said.count(b"Passphrase: ") >= 2:
+                self.assertFalse(termios.tcgetattr(tty)[3] & termios.ECHO)
+                os.write(tty, b"correct horse\n")
+            said += self.read_until_prompt(tty, b"\0")
+        self.assertEqual(run.wait(timeout=60), 0, said)
+        self.assertTrue(termios.tcgetattr(tty)[3] & termios.ECHO)
+        self.assertNotIn(b"horse", said)
+        self.assertEqual(self.maps(), ["vol"])
+        self.run_tool("close", "vol")
+
+        # EOF on stdin without a controlling terminal must still restore ECHO cleanly.
+        tty_eof, theirs_eof = pty.openpty()
+        self.addCleanup(os.close, tty_eof)
+        run_eof = subprocess.Popen([TOOL, "open", self.disk, "vol"], stdin=theirs_eof,
+                                   stdout=theirs_eof, stderr=theirs_eof,
+                                   start_new_session=True,
+                                   env={**os.environ, "MOCK_DIR": self.mock})
+        os.close(theirs_eof)
+        said_eof = self.read_until_prompt(tty_eof, b"Passphrase: ")
+        self.assertIn(b"Passphrase: ", said_eof)
+        self.assertFalse(termios.tcgetattr(tty_eof)[3] & termios.ECHO)
+        os.write(tty_eof, b"\x04")
+        said_eof += self.read_until_prompt(tty_eof, b"\0")
+        self.assertEqual(run_eof.wait(timeout=60), 3, said_eof)
+        self.assertTrue(termios.tcgetattr(tty_eof)[3] & termios.ECHO)
+        self.assertEqual(self.maps(), [])
+
+        # Read-only tty on stdin without a controlling terminal still prompts on stderr.
+        tty_ro, theirs_ro = pty.openpty()
+        self.addCleanup(os.close, tty_ro)
+        ro_in = os.open(os.ttyname(theirs_ro), os.O_RDONLY | os.O_NOCTTY)
+        run_ro = subprocess.Popen([TOOL, "open", self.disk, "vol"], stdin=ro_in,
+                                  stdout=theirs_ro, stderr=theirs_ro,
+                                  start_new_session=True,
+                                  env={**os.environ, "MOCK_DIR": self.mock})
+        os.close(ro_in)
+        os.close(theirs_ro)
+        said_ro = self.read_until_prompt(tty_ro, b"Passphrase: ")
+        self.assertIn(b"Passphrase: ", said_ro)
+        self.assertFalse(termios.tcgetattr(tty_ro)[3] & termios.ECHO)
+        os.write(tty_ro, b"correct horse\n")
+        said_ro += self.read_until_prompt(tty_ro, b"\0")
+        self.assertEqual(run_ro.wait(timeout=60), 0, said_ro)
+        self.assertTrue(termios.tcgetattr(tty_ro)[3] & termios.ECHO)
+        self.assertNotIn(b"horse", said_ro)
         self.assertEqual(self.maps(), ["vol"])
 
     def test_close_only_ours(self):

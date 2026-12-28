@@ -3,16 +3,20 @@
 stage-exec, Btrfs integrity, and power-cut crash recovery."""
 
 import ctypes
+import errno
 import hashlib
 import hmac
 import json
 import os
+import pty
 import resource
+import select
 import shutil
 import signal
 import struct
 import subprocess
 import tempfile
+import termios
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,7 +117,7 @@ class MigrateRootBase(unittest.TestCase):
             f.truncate(size)
         return p
 
-    def run_tool(self, *args, want=0, fault=None, extra_env=None):
+    def tool_env(self, fault=None, extra_env=None):
         env = {**os.environ, "MOCK_DIR": self.mock}
         env.pop("AURORA_TEST_OVERLAY_BOOT", None)
         if self.overlay:
@@ -122,8 +126,12 @@ class MigrateRootBase(unittest.TestCase):
             env["AURORA_TEST_FAULT"] = fault
         if extra_env:
             env.update(extra_env)
+        return env
+
+    def run_tool(self, *args, want=0, fault=None, extra_env=None):
         run = subprocess.run([TOOL, *args], capture_output=True, stdin=subprocess.DEVNULL,
-                             start_new_session=True, timeout=120, env=env)
+                             start_new_session=True, timeout=120,
+                             env=self.tool_env(fault=fault, extra_env=extra_env))
         if want is not None:
             self.assertEqual(run.returncode, want, (args, run.stdout.decode(errors="replace"),
                                                     run.stderr.decode(errors="replace")))
@@ -1034,6 +1042,57 @@ launch_interactive_shell() { echo "shell:$1"; return 1; }
                 self.execute()
                 self.assertEqual(self.read_bytes(disk)[:len(plain)], plain)
                 self.verify_btrfs_image(disk, len(plain))
+
+    def test_staged_job_passphrase_without_a_controlling_terminal(self):
+        """mkinitcpio stage-exec runs on /dev/console without /dev/tty."""
+        disk, plain, _ = self.make_btrfs_disk()
+        self.enable(disk, "sw")
+        self.execute()
+        self.stage("disable-root", disk)
+
+        tty, theirs = pty.openpty()
+        self.addCleanup(os.close, tty)
+        run = subprocess.Popen(
+            [TOOL, "stage-exec", "--boot-dir", self.boot_dir, "--root-dir", self.root_dir,
+             "--no-initramfs"],
+            stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True,
+            env=self.tool_env(),
+        )
+        os.close(theirs)
+        said = b""
+        deadline = os.times().elapsed + 15
+        while b"Passphrase: " not in said:
+            rem = deadline - os.times().elapsed
+            if rem <= 0 or not select.select([tty], [], [], rem)[0]:
+                break
+            try:
+                chunk = os.read(tty, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            said += chunk
+        if b"Passphrase: " in said:
+            self.assertFalse(termios.tcgetattr(tty)[3] & termios.ECHO)
+            os.write(tty, b"correct-horse-battery-staple\n")
+            while select.select([tty], [], [], 30)[0]:
+                try:
+                    chunk = os.read(tty, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                said += chunk
+        self.assertEqual(run.wait(timeout=60), 0, said)
+        self.assertTrue(termios.tcgetattr(tty)[3] & termios.ECHO)
+        self.assertNotIn(b"battery-staple", said)
+        self.assertFalse(os.path.exists(self.conf))
+        self.assertEqual(self.read_bytes(disk)[:len(plain)], plain)
+        self.verify_btrfs_image(disk, len(plain))
 
 
 if __name__ == "__main__":

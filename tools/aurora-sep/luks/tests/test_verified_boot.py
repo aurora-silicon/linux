@@ -15,6 +15,7 @@ import signal
 import struct
 import subprocess
 import tempfile
+import termios
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1000,6 +1001,77 @@ aurora-sep-luks() {{
             buf += os.read(tty, 4096)
         os.write(tty, b"correct horse battery staple\n")
         self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0, buf)
+
+    def _run_without_ctty(self, args, prompt, answer, want=0):
+        tty, theirs = pty.openpty()
+        self.addCleanup(os.close, tty)
+        run = subprocess.Popen(
+            [TOOL, *args], stdin=theirs, stdout=theirs, stderr=theirs,
+            start_new_session=True, env={**os.environ, "MOCK_DIR": self.mock},
+        )
+        os.close(theirs)
+        said = b""
+        deadline = os.times().elapsed + 15
+        while prompt not in said:
+            rem = deadline - os.times().elapsed
+            if rem <= 0 or not select.select([tty], [], [], rem)[0]:
+                break
+            try:
+                chunk = os.read(tty, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            said += chunk
+        if prompt in said:
+            self.assertFalse(termios.tcgetattr(tty)[3] & termios.ECHO)
+            os.write(tty, answer)
+            while select.select([tty], [], [], 10)[0]:
+                try:
+                    chunk = os.read(tty, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                said += chunk
+        self.assertEqual(run.wait(timeout=60), want, said)
+        self.assertTrue(termios.tcgetattr(tty)[3] & termios.ECHO)
+        return said
+
+    def test_passphrase_and_pin_without_a_controlling_terminal(self):
+        """mkinitcpio runs on /dev/console with no controlling terminal."""
+        disk = self.new_disk("no-ctty-vb.img")
+        self.format_sw(disk)
+        pin = self.write("no_ctty_pin", b"246810\n")
+        self.run_tool("enroll", "--banks", "kernel", "--pin-file", pin,
+                      "--key-file", self.pass_file, disk)
+
+        # 1. PIN-gated SEP verified-boot unlock without /dev/tty.
+        said_pin = self._run_without_ctty(
+            ["open", disk, "pinvol"], b"SEP Policy PIN: ", b"246810\n",
+        )
+        self.assertIn(b"SEP Policy PIN: ", said_pin)
+        self.assertNotIn(b"246810", said_pin)
+        self.assertNotIn(b"Passphrase: ", said_pin)
+        self.assertTrue(os.path.exists(self.mock_path("map-pinvol")))
+        self.remove_mock("map-pinvol")
+
+        # 2. Boot measurement mismatch falls back to interactive passphrase without /dev/tty.
+        orig_mbl = self.read_mbl()
+        self.write_mbl(tamper_mbl_event(orig_mbl, 5))
+        said_fb = self._run_without_ctty(
+            ["open", disk, "fbvol"], b"Passphrase: ", b"correct horse battery staple\n",
+        )
+        self.assertIn(b"falling back to passphrase/recovery", said_fb)
+        self.assertIn(b"Passphrase: ", said_fb)
+        self.assertNotIn(b"battery staple", said_fb)
+        self.assertTrue(os.path.exists(self.mock_path("map-fbvol")))
+        self.remove_mock("map-fbvol")
+        self.write_mbl(orig_mbl)
 
     def test_recovery_key_no_trailing_newline_when_redirected(self):
         disk = self.new_disk("rk-newline.img")

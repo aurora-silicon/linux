@@ -292,11 +292,18 @@ bool prompt_passphrase(const char *question, size_t max, struct passphrase *out)
 	size_t len = 0;
 	char c = 0;
 	int tty = open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY);
+	int flags, prompt_fd;
 
+	*out = (struct passphrase){};
+	/* PID 1 of an initramfs and its children have no controlling terminal. */
+	if (tty < 0 && isatty(STDIN_FILENO))
+		tty = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 0);
 	if (tty < 0 || tcgetattr(tty, &old)) {
 		complain("no terminal to ask on; use --key-file");
 		goto out;
 	}
+	flags = fcntl(tty, F_GETFL);
+	prompt_fd = (flags >= 0 && (flags & O_ACCMODE) == O_RDONLY) ? STDERR_FILENO : tty;
 	out->bytes = crypt_safe_alloc(max + 1);
 	if (!out->bytes)
 		goto out;
@@ -306,19 +313,25 @@ bool prompt_passphrase(const char *question, size_t max, struct passphrase *out)
 	sigaction(SIGTERM, &catch, &before[1]);
 	quiet = old;
 	quiet.c_lflag &= ~ECHO;
-	tcsetattr(tty, TCSAFLUSH, &quiet);
-	dprintf(tty, "%s", question);
-	while (len <= max && read(tty, &c, 1) == 1 && c != '\n')
-		out->bytes[len++] = c;
-	good = c == '\n' && len;
-	if (len > max)
-		dprintf(tty, "\nToo long; at most %zu bytes.", max);
-	c = 0;
-	tcsetattr(tty, TCSAFLUSH, &old);
-	dprintf(tty, "\n");
+	if (!tcsetattr(tty, TCSAFLUSH, &quiet)) {
+		dprintf(prompt_fd, "%s", question);
+		while (len <= max && read(tty, &c, 1) == 1 && c != '\n')
+			out->bytes[len++] = c;
+		good = c == '\n' && len;
+		if (len > max)
+			dprintf(prompt_fd, "\nToo long; at most %zu bytes.", max);
+		c = 0;
+		tcsetattr(tty, TCSAFLUSH, &old);
+		dprintf(prompt_fd, "\n");
+	}
 	sigaction(SIGINT, &before[0], NULL);
 	sigaction(SIGTERM, &before[1], NULL);
-	out->len = len;
+	if (good) {
+		out->len = len;
+	} else {
+		crypt_safe_free(out->bytes);
+		*out = (struct passphrase){};
+	}
 out:
 	if (tty >= 0)
 		close(tty);
