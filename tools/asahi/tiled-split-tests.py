@@ -16,16 +16,22 @@ import resource
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-FUNCTIONS = {
-    'drivers/gpu/drm/apple/dcp-fabric-core.h': ['dcp_fabric_dpin_slot', 'dcp_fabric_tunnel_owner'],
-    'drivers/gpu/drm/apple/dcp-fabric-session.h': ['dcp_fabric_binding_request'],
-    'drivers/gpu/drm/apple/dcp-fabric-core.c': ['dcp_fabric_tunnel_slot'],
-    'drivers/gpu/drm/apple/dcp-fabric.c': [
-        'dcp_t8132_ext_m4_node', 'dcp_is_t8132_ext', 'dcp_t8132_ext_hw',
-        'dcp_typec_route_no_dp_alt',
-        'dcp_typec_port_untileable',
-        'dcp_tb_slot', 'dcp_tb_split_locked', 'dcp_tb_dispatch_request'],
-}
+FUNCTIONS = [
+    ('drivers/gpu/drm/apple/dcp-fabric-core.h', 'dcp_fabric_dpin_slot'),
+    ('drivers/gpu/drm/apple/dcp-fabric-core.h', 'dcp_fabric_tunnel_owner'),
+    ('drivers/gpu/drm/apple/dcp-fabric-session.h', 'dcp_fabric_binding_request'),
+    ('drivers/gpu/drm/apple/dcp-fabric-core.c', 'dcp_fabric_tunnel_slot'),
+    ('drivers/gpu/drm/apple/dcp-fabric.c', 'dcp_t8132_ext_m4_node'),
+    ('drivers/gpu/drm/apple/dcp-fabric.c', 'dcp_is_t8132_ext'),
+    ('drivers/gpu/drm/apple/dcp-fabric.c', 'dcp_t8132_ext_hw'),
+    ('drivers/gpu/drm/apple/dcp-fabric.c', 'dcp_typec_route_no_dp_alt'),
+    ('drivers/gpu/drm/apple/dcp-fabric-tunnel.c', 'dcp_typec_tunnel_ctl'),
+    ('drivers/gpu/drm/apple/dcp-fabric-tunnel.c', 'dcp_typec_port_untileable'),
+    ('drivers/gpu/drm/apple/dcp-fabric.c', 'dcp_typec_port_has_alternate'),
+    ('drivers/gpu/drm/apple/dcp-fabric.c', 'dcp_tb_slot'),
+    ('drivers/gpu/drm/apple/dcp-fabric-tunnel.c', 'dcp_tb_split_locked'),
+    ('drivers/gpu/drm/apple/dcp-fabric-tunnel.c', 'dcp_tb_dispatch_request'),
+]
 CASES = ['t6030-dpin1-alone', 't6030-dpin1-alone-before-services',
          't6030-dpin1-with-external-owner', 't6030-dpin1-then-dpin0',
          't6030-dpin0-then-dpin1', 't6030-split-off', 't6030-inactive-dpin1',
@@ -35,10 +41,14 @@ CASES = ['t6030-dpin1-alone', 't6030-dpin1-alone-before-services',
          'mixed-routes-wait', 'no-routes-wait', 'internal-tile-hint-pending',
          'internal-tiled-join', 'internal-owner-without-port1',
          'split-retired-teardown-first', 'split-existing-release',
-         'split-existing-active', 't8132-dcpext-dpin1-alone',
+         'split-existing-active', 'single-route-alternate',
+         't8132-dcpext-dpin1-alone',
          't8132-dcpext-dpin1-with-tile-hint']
 # (name, old, new): valid C that changes the admission.
 MUTATIONS = [
+    ('alternate-clock', 'dcp_typec_tunnel_ctl(route, 1);', 'true;'),
+    ('alternate-fixed', '!route->dcp->fixed_phy && route->dpin[0]', 'route->dpin[0]'),
+    ('alternate-multi', '!list_is_singular(&port->routes)', 'false'),
     ('gate-removed', 'if (dcp_typec_port_untileable(port))',
      'if (false && dcp_typec_port_untileable(port))'),
     ('gate-before-split-handling',
@@ -124,14 +134,15 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     bodies = {}
-    for path, names in FUNCTIONS.items():
-        source = (ROOT / path).read_text()
-        for name in names:
-            bodies[name] = function(source, name)
-            if args.old_ref and name in ('dcp_tb_split_locked', 'dcp_tb_dispatch_request'):
-                old = subprocess.check_output(['git', 'show', f'{args.old_ref}:{path}'],
-                                              cwd=ROOT, text=True)
-                bodies[name] = function(old, name)
+    sources = {}
+    for path, name in FUNCTIONS:
+        source = sources.setdefault(path, (ROOT / path).read_text())
+        bodies[name] = function(source, name)
+        if args.old_ref and name in ('dcp_tb_split_locked', 'dcp_tb_dispatch_request'):
+            old_path = 'drivers/gpu/drm/apple/dcp-fabric.c'
+            old = subprocess.check_output(['git', 'show', f'{args.old_ref}:{old_path}'],
+                                          cwd=ROOT, text=True)
+            bodies[name] = function(old, name)
     results = run(build(args.out, bodies, 'production'))
     failed = [r for r in results if r['exit']]
     mutants = []

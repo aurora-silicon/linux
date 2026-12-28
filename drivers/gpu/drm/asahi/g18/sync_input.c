@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-unwrap.h>
+#include <linux/hrtimer.h>
+#include <linux/ktime.h>
+#include <linux/wait.h>
 #include "../g17/sync_scope.h"
 
 int asahi_g18_wait_foreign_fences(struct dma_fence *head,
 				  const struct dma_fence_ops *own);
 int asahi_g18_fence_error(struct dma_fence *head);
+void asahi_g18_event_wait_init(wait_queue_head_t *wq);
+void asahi_g18_event_wake(wait_queue_head_t *wq);
+void asahi_g18_event_wait_us(wait_queue_head_t *wq, const u64 *seq,
+			     u64 seen, s64 timeout_us);
 
 #define ASAHI_G18_SCOPE_WALK_DEPTH 16
 
@@ -127,4 +134,32 @@ static int fence_error_depth(struct dma_fence *head, unsigned int depth)
 int asahi_g18_fence_error(struct dma_fence *head)
 {
 	return fence_error_depth(head, 0);
+}
+
+/*
+ * IRQ-safe RTKit event waitqueue helpers for G18 job retirement.
+ *
+ * Callers publish an AcqRel increment to @seq before calling
+ * asahi_g18_event_wake() from hard-IRQ RTKit callbacks. Waiters snapshot @seq
+ * before polling the firmware rings and sleep until @seq advances or
+ * @timeout_us elapses.
+ */
+void asahi_g18_event_wait_init(wait_queue_head_t *wq)
+{
+	init_waitqueue_head(wq);
+}
+
+void asahi_g18_event_wake(wait_queue_head_t *wq)
+{
+	wake_up_all(wq);
+}
+
+void asahi_g18_event_wait_us(wait_queue_head_t *wq, const u64 *seq,
+			     u64 seen, s64 timeout_us)
+{
+	if (timeout_us <= 0)
+		return;
+	/* Pairs with AcqRel fetch_add in G18EventWait::wake() before wake_up_all(). */
+	wait_event_hrtimeout(*wq, smp_load_acquire(seq) != seen,
+			     ns_to_ktime((u64)timeout_us * NSEC_PER_USEC));
 }

@@ -61,6 +61,20 @@ static const u32 ane_t6030_power_words[] = {
 	0x498, 0xc008, 0xc000, 0xc010, 0xc018,
 };
 
+/* T6031 (M3 Max) H15: six ADT windows (engine, pmgr, aux-0/1/3/4). */
+static const char * const ane_t6031_reg_names[] = {
+	"engine", "pmgr", "aux-0", "aux-1", "aux-3", "aux-4",
+};
+
+static const u32 ane_t6031_reg_sizes[] = {
+	0x2000000, 0x10000, 0x4000, 0x30000, 0x2000000, 0x4000,
+};
+
+/* All five ANE domains sit in the 0x500 block of the T6031 PMGR. */
+static const u32 ane_t6031_power_words[] = {
+	0x520, 0x5a8, 0x5a0, 0x5b8, 0x5c0,
+};
+
 /* T8112 (M2): the legacy H14 windows: engine, PMGR, power gate set, fuse. */
 static const char * const ane_t8112_reg_names[] = {
 	"engine", "pmgr", "set", "fuse",
@@ -131,7 +145,6 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.chip_family = 15,
 	.ane_type = 0xb0,
 	.hwx_subtype = 6,
-	.task_generation = 15,
 	.interrupt_count = 1,
 	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_AP,
@@ -152,11 +165,7 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.build_name = "27.2 26B123",
 	.preload_dva = { 0x10000000000, 0x100000c8000 },
 	.preload_size = { 0xc8000, 0x2a4000 },
-	.stream_mask = BIT(0),
 	.sleep_cold = true,
-	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
 };
 
 /*
@@ -185,7 +194,6 @@ const struct ane_fw_platform ane_t8112_platform = {
 	.chip_family = 14,
 	.ane_type = 0x80,
 	.hwx_subtype = 5,
-	.task_generation = 14,
 	.interrupt_count = 1,
 	.irq_role = ANE_FW_IRQ_MAILBOX,
 	.owner = ANE_FW_OWNER_AP,
@@ -208,11 +216,7 @@ const struct ane_fw_platform ane_t8112_platform = {
 	.build_name = "27.2 26B123",
 	.preload_dva = { 0x800000000, 0x8000d8000 },
 	.preload_size = { 0xd8000, 0x614000 },
-	.stream_mask = BIT(0),
 	.sleep_cold = true,
-	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
 };
 
 /*
@@ -235,7 +239,6 @@ const struct ane_fw_platform ane_t6030_platform = {
 	.chip_family = 15,
 	.ane_type = 0xc0,
 	.hwx_subtype = 6,
-	.task_generation = 15,
 	.interrupt_count = 1,
 	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_AP,
@@ -260,21 +263,51 @@ const struct ane_fw_platform ane_t6030_platform = {
 	.build_name = "27.2 26B123",
 	.preload_dva = { 0x10000000000, 0x100000c8000 },
 	.preload_size = { 0xc8000, 0x2a4000 },
-	.stream_mask = BIT(0),
 	.sleep_cold = true,
-	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
 	.require_cold_boot = true,
 };
 
 /*
- * M3 Max (T6031, also the T6034 package and both dies of T6032): unqualified
- * until its preload pin, DAPF set and power sequencing are verified on
- * hardware.
+ * M3 Max (T6031): H15 engine running the macOS 27.2 (26B123) firmware on the
+ * shared H16 backend, with six ADT reg windows (engine, pmgr, aux-0, aux-1,
+ * aux-3, aux-4), all five ANE power words in the T6031 PMGR 0x500 block, DART
+ * rev 0x0200 (ane_h15_mmio_t8122), and five DAPF records at DART0 + 0x4000
+ * (the first two sharing the 16 KiB PMGR page 0x292280000). Cold restart +
+ * program replay across sleep.
  */
 const struct ane_fw_platform ane_t6031_platform = {
-	.soc = 0xe0,
+	.h16_profiles = ane_t6031_profiles_26b123,
+	.h16_profile_count = ARRAY_SIZE(ane_t6031_profiles_26b123),
+	.h16_mmio = ane_h15_mmio_t8122,
+	.h16_mmio_count = ARRAY_SIZE(ane_h15_mmio_t8122),
+	.dart_params = 0x8,
+	.dapf_dart = 0,
+	.dapf_offset = 0x4000,
+	.dapf_size = SZ_16K,
+	.dapf_count = 5,
+	.soc = 0x6031,
+	.chip_family = 15,
+	.ane_type = 0xe0,
+	.hwx_subtype = 6,
+	.interrupt_count = 1,
+	.irq_role = ANE_FW_IRQ_UNKNOWN,
+	.owner = ANE_FW_OWNER_AP,
+	.reg_names = ane_t6031_reg_names,
+	.reg_sizes = ane_t6031_reg_sizes,
+	.reg_count = ARRAY_SIZE(ane_t6031_reg_names),
+	.wrapper = 0x1400000,
+	.mailbox = 0x1408000,
+	.scratch = 0x1840050,
+	.doorbell = 0x1844000,
+	.irq_status = 0x184c000,
+	.irq_ack = 0x1850000,
+	.power_words = ane_t6031_power_words,
+	.power_count = ARRAY_SIZE(ane_t6031_power_words),
+	.build_name = "27.2 26B123",
+	.preload_dva = { 0x10000000000, 0x100000c8000 },
+	.preload_size = { 0xc8000, 0x2a4000 },
+	.sleep_cold = true,
+	.require_cold_boot = true,
 };
 
 const struct ane_fw_platform ane_h16_platform = {
@@ -293,7 +326,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	.chip_family = 16,
 	.ane_type = 0x110,
 	.hwx_subtype = 7,
-	.task_generation = 17,
 	.interrupt_count = 1,
 	/* J616s IRQ 1054 drains replies and events from all F2H channels. */
 	.irq_role = ANE_FW_IRQ_CHANNELS,
@@ -316,7 +348,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	.power_count = ARRAY_SIZE(ane_h16_power_words),
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
 	.preload_size = { 0xc0000, 0x2ac000 },
-	.stream_mask = BIT(0) | BIT(11),
 	/*
 	 * System sleep cycles the engine cold and replays every program.
 	 * The warm path stays off: on 25G83 the J616s firmware does not take
@@ -324,9 +355,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	 * EXCLAVE_MODE_STOP.
 	 */
 	.sleep_cold = true,
-	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
 	.pmp_report = "apple,t6041-pmp-v2-report",
 };
 
@@ -343,7 +371,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	.chip_family = 16,						\
 	.ane_type = 0x100,						\
 	.hwx_subtype = 7,						\
-	.task_generation = 17,						\
 	.interrupt_count = 2,						\
 	/* T8132 IRQ 0 (AIC 629) drains F2H channels, as on T6041. */	\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
@@ -367,12 +394,8 @@ const struct ane_fw_platform ane_h16_platform = {
 	.dapf_offset = 0x10000,						\
 	.dapf_size = SZ_16K,						\
 	.dapf_count = 5,						\
-	.stream_mask = BIT(0) | BIT(11),				\
 	/* System sleep cycles the engine cold and replays every program, as on T6041. */ \
 	.sleep_cold = true,						\
-	.boot_qualified = true,						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	.pmp_report = "apple,t8132-pmp-v2-report"
 
 /*
@@ -403,7 +426,6 @@ const struct ane_fw_platform ane_t8132_platform = {
 	.chip_family = 17,						\
 	.ane_type = 0x200,						\
 	.hwx_subtype = 9,						\
-	.task_generation = 19,						\
 	.interrupt_count = 2,						\
 	/* T8140 IRQ 0 drains replies and events from all F2H channels. */	\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
@@ -421,10 +443,6 @@ const struct ane_fw_platform ane_t8132_platform = {
 	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
-	.stream_mask = BIT(0),						\
-	.boot_qualified = true,						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	/* 25G83 boots this firmware in Exclave mode (SPEC-ANE-SLEEP-H17.md). */	\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
@@ -547,7 +565,6 @@ static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
 	.chip_family = 17,						\
 	.ane_type = 0x220,						\
 	.hwx_subtype = 9,						\
-	.task_generation = 19,						\
 	.interrupt_count = 2,						\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
@@ -565,10 +582,6 @@ static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
 	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
-	.stream_mask = BIT(0),						\
-	.boot_qualified = true,						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	/* Exclave mode at boot, cold sleep cycle and parked start. */	\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
@@ -732,7 +745,6 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.chip_family = 17,						\
 	.ane_type = 0x210,						\
 	.hwx_subtype = 9,						\
-	.task_generation = 19,						\
 	.interrupt_count = 2,						\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
@@ -749,9 +761,6 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
-	.stream_mask = BIT(0),						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	/* Exclave mode at boot, cold sleep cycle and parked start. */	\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
@@ -834,7 +843,6 @@ const struct ane_fw_platform ane_t8142_platform = {
 	.chip_family = 18,						\
 	.ane_type = 0x310,						\
 	.hwx_subtype = 11,						\
-	.task_generation = 20,						\
 	.interrupt_count = 2,						\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
@@ -847,10 +855,6 @@ const struct ane_fw_platform ane_t8142_platform = {
 	.doorbell = 0x18a4000,						\
 	.irq_status = 0x18ac000,					\
 	.irq_ack = 0x18b0000,						\
-	.stream_mask = BIT(0),						\
-	.boot_qualified = true,						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
 	.sleep_warm = false,						\
@@ -982,31 +986,35 @@ EXPORT_SYMBOL_GPL(ane_fw_platform_build);
 /*
  * Whether the boot loader handed this ANE's preloaded firmware over for the
  * driver to cold-start: two available firmware-text/firmware-data reserved
- * regions, their device addresses, the preload marker and the raw-boot
- * evidence in /chosen. Only the DT is read. A SoC whose ANE also has a legacy
- * path (T8112) takes the shared backend only with all of them.
+ * regions whose physical ranges and device addresses match @soc (or one of
+ * its next_build entries), the preload marker and the raw-boot evidence in
+ * /chosen. Only the DT and reserved-memory ranges are read. A SoC whose ANE
+ * also has a legacy path (T8112) takes the shared backend only when the
+ * handed-over layout matches a supported preload build; an older stub layout
+ * stays on the legacy H14 path.
  */
-bool ane_fw_preload_handoff(struct device_node *np)
+bool ane_fw_preload_handoff(struct device_node *np,
+			    const struct ane_fw_platform *soc)
 {
+	u64 phys[2], size[2], dva[2];
 	unsigned int i;
 
-	if (!np || !of_property_read_bool(np, "apple,firmware-preloaded") ||
+	if (!np || !soc || !of_property_read_bool(np, "apple,firmware-preloaded") ||
 	    of_property_count_u32_elems(np, "memory-region") != 2 ||
 	    of_property_count_strings(np, "memory-region-names") != 2 ||
 	    of_property_count_u64_elems(np, "apple,firmware-iovas") != 2 ||
+	    of_property_read_u64_array(np, "apple,firmware-iovas", dva, 2) ||
 	    !ane_fw_raw_boot())
 		return false;
 	for (i = 0; i < 2; i++) {
-		struct device_node *mem __free(device_node) =
-			of_parse_phandle(np, "memory-region", i);
 		const char *name;
 
-		if (!mem || !of_device_is_available(mem) ||
-		    of_property_read_string_index(np, "memory-region-names", i, &name) ||
-		    strcmp(name, i ? "firmware-data" : "firmware-text"))
+		if (of_property_read_string_index(np, "memory-region-names", i, &name) ||
+		    strcmp(name, i ? "firmware-data" : "firmware-text") ||
+		    ane_fw_preload_range(np, i, &phys[i], &size[i]))
 			return false;
 	}
-	return true;
+	return ane_fw_preload_layout_matches(soc, phys, size, dva);
 }
 EXPORT_SYMBOL_GPL(ane_fw_preload_handoff);
 
@@ -1056,22 +1064,7 @@ int ane_fw_platform_preflight(struct platform_device *pdev,
 
 	/* Check the build the loader preloaded (a no-op for a selected build). */
 	soc = ane_fw_platform_build(np, soc);
-	/* Refuse unqualified SoCs before resources, DMA, power or MMIO. */
-	if (!soc->boot_qualified)
-		return dev_err_probe(dev, -EOPNOTSUPP,
-			"ANE boot unqualified for SoC %#x; requires owner qualification and bootloader firmware preload support\n",
-			soc->soc);
-
-	/* No backend has acquired ownership, even if DT omits the marker.
-	 * Check before resources, firmware, power, IOMMU or engine access.
-	 */
-	/*
-	 * H17 is started (or left alone) by the staged path before the driver
-	 * registers; the platform probe never acquires it. -ENODEV keeps the
-	 * driver core quiet; the staged path already said why.
-	 */
-	if (soc->owner == ANE_FW_OWNER_EXCLAVE)
-		return -ENODEV;
+	/* Check before resources, firmware, power, IOMMU or engine access. */
 	if (of_property_read_bool(np, "apple,exclave-assigned")) {
 		dev_info(dev, "ANE: exclave-assigned device has no Linux ownership provider\n");
 		return -EOPNOTSUPP;

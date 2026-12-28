@@ -60,6 +60,7 @@ struct device { int unused; };
 struct dev_pm_domain_list;
 struct reset_control { int unused; };
 struct v4l2_device { int unused; };
+struct media_device { int unused; };
 struct v4l2_ctrl_handler { int unused; };
 struct video_device { int unused; };
 struct v4l2_m2m_dev { int unused; };
@@ -221,7 +222,7 @@ static void enable_irq(unsigned int irq) { (void)irq; hw.irq_depth--; hw.irq_on_
 /* Buffers: what the engine was doing when each went back. */
 static struct vb2_v4l2_buffer src_buf, dst_buf;
 static struct vb2_v4l2_buffer *src_q, *dst_q;
-static struct { int n; enum vb2_buffer_state state; bool running, line; int event; } done[4];
+static struct { bool capture; enum vb2_buffer_state state; bool running, line; int event; } done[4];
 static int ndone, job_finishes, job_finish_irq_depth;
 static struct vb2_v4l2_buffer *v4l2_m2m_src_buf_remove(struct v4l2_m2m_ctx *m) { struct vb2_v4l2_buffer *b = src_q; (void)m; src_q = NULL; return b; }
 static struct vb2_v4l2_buffer *v4l2_m2m_dst_buf_remove(struct v4l2_m2m_ctx *m) { struct vb2_v4l2_buffer *b = dst_q; (void)m; dst_q = NULL; return b; }
@@ -229,9 +230,8 @@ static void vb2_set_plane_payload(struct vb2_buffer *b, unsigned int p, unsigned
 static void v4l2_m2m_buf_copy_metadata(struct vb2_v4l2_buffer *s, struct vb2_v4l2_buffer *d) { (void)s; (void)d; }
 static void v4l2_m2m_buf_done(struct vb2_v4l2_buffer *b, enum vb2_buffer_state state)
 {
-	(void)b;
 	if (ndone < 4)
-		done[ndone] = (__typeof__(done[0])){ ndone, state, hw.running, line(), ++hw.events };
+		done[ndone] = (__typeof__(done[0])){ b == &dst_buf, state, hw.running, line(), ++hw.events };
 	ndone++;
 }
 static void v4l2_m2m_job_finish(struct v4l2_m2m_dev *m, struct v4l2_m2m_ctx *c)
@@ -289,6 +289,8 @@ static void start(bool running, u32 status, bool latched, int stuck)
 static void returned(enum vb2_buffer_state state)
 {
 	CHECK(ndone == 2);
+	/* OUTPUT completion may immediately wake a request waiter. */
+	CHECK(done[0].capture && !done[1].capture);
 	CHECK(job_finishes == 1);
 	CHECK(job_finish_irq_depth == 0);
 	for (int i = 0; i < ndone && i < 2; i++) {

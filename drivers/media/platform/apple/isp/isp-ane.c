@@ -44,6 +44,9 @@ static struct isp_surf *isp_ane_find(struct apple_isp *isp, struct list_head *li
 {
 	struct isp_surf *surf;
 
+	if (!id)
+		return NULL;
+
 	list_for_each_entry(surf, list, head)
 		if (surf->id == id)
 			return surf;
@@ -80,8 +83,13 @@ static void isp_ane_put_surface(void *ctx, u32 id)
 
 	guard(mutex)(&isp->gc_lock);
 	surf = isp_ane_find(isp, &isp->gc, id) ?: isp_ane_find(isp, &isp->gc_released, id);
-	if (!WARN_ON(!surf))
-		refcount_dec(&surf->refcount);
+	if (!surf || refcount_read(&surf->refcount) <= 1) {
+		dev_warn_ratelimited(isp->dev,
+				     "ANE put_surface for unmapped surface id %u\n",
+				     id);
+		return;
+	}
+	refcount_dec(&surf->refcount);
 }
 
 static const struct apple_ane_peer_ops isp_ane_ops = {
@@ -167,6 +175,22 @@ static void isp_ane_free_rings(struct apple_isp *isp)
 }
 
 /*
+ * A firmware that never answers the endpoint command fails its whole boot, and
+ * would fail every later one the same way: do not ask again until the driver
+ * is loaded again. A refusal is an answer and leaves the firmware running, and
+ * a stop during the command (-ESHUTDOWN) says nothing about the endpoint.
+ */
+static void isp_ane_set_failed(struct apple_isp *isp, int err)
+{
+	if (err != -ETIME) {
+		dev_warn(isp->dev, "firmware refused the ANE endpoint: %d\n", err);
+		return;
+	}
+	isp->ane_failed = true;
+	dev_warn(isp->dev, "firmware did not answer the ANE endpoint: no ANE endpoint (MLVNR) until the driver reloads\n");
+}
+
+/*
  * After START, before the first channel command, as macOS does. Without the
  * ANE (not described, disabled or not up yet) the firmware runs without
  * MLVNR, as it always has.
@@ -186,6 +210,9 @@ void isp_ane_attach(struct apple_isp *isp)
 		if (IS_ERR_OR_NULL(ane)) {
 			if (ane)
 				dev_info(isp->dev, "ANE not up yet: no MLVNR this time\n");
+			else
+				dev_warn_once(isp->dev,
+					      "DT missing apple,ane; ANE-accelerated MLVNR disabled\n");
 			return;
 		}
 		WRITE_ONCE(isp->ane, ane);
@@ -226,7 +253,7 @@ void isp_ane_attach(struct apple_isp *isp)
 					isp->ane_rings[1]->iova, ISP_ANE_RING_SIZE,
 					doorbell, value);
 	if (err) {
-		dev_warn(isp->dev, "firmware refused the ANE endpoint: %d\n", err);
+		isp_ane_set_failed(isp, err);
 		/* Nothing will use it: let the engine idle now, not at the halt. */
 		isp_ane_detach(isp);
 		return;

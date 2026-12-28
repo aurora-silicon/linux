@@ -37,15 +37,9 @@ EDITS = {
     'unordered-pm-notifier': ('.priority = -1,', '.priority = 0,'),
     'host-reset-reused': ('force_recycle || reset_used ||',
                           'force_recycle || (false && reset_used) ||'),
-    'host-reset-not-recorded': ('\tmutex_lock(&cen_recovery_lock);\n'
-                                '\trw->teardown_active = false;\n'
-                                '\trw->force_recycle = false;\n'
-                                '\trw->fault_only = false;\n'
-                                '\trw->host_reset_used = true;\n',
-                                '\tmutex_lock(&cen_recovery_lock);\n'
-                                '\trw->teardown_active = false;\n'
-                                '\trw->force_recycle = false;\n'
-                                '\trw->fault_only = false;\n'),
+    'host-reset-not-recorded': ('\trw->host_reset_used = true;\n'
+                                '\tmutex_unlock(&cen_recovery_lock);\n',
+                                '\tmutex_unlock(&cen_recovery_lock);\n'),
     'sleep-keeps-reset-used': ('\t\trw->host_reset_used = false;\n', '\t\t(void)rw;\n'),
 }
 MUTATIONS = ('bound-guard-reverted', 'owner-guard-reverted', *OMISSIONS, *EDITS)

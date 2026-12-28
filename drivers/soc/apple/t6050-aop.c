@@ -902,6 +902,7 @@ static int t6050_aop_probe(struct platform_device *pdev)
 		aop->registered = true;
 	if (aop->registered)
 		t6050_aop_order_before_aop(aop);
+	device_enable_async_suspend(dev);
 	dev_info(dev, "firmware started (control %#x), %u endpoints started\n",
 		 readl(aop->asc + AOP_CPU_CONTROL), started);
 
@@ -919,6 +920,7 @@ static struct platform_driver t6050_aop_driver = {
 		.name = "t6050-aop",
 		.of_match_table = t6050_aop_of_match,
 		.pm = pm_sleep_ptr(&t6050_aop_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.suppress_bind_attrs = true,
 	},
 	.probe = t6050_aop_probe,

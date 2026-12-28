@@ -77,7 +77,9 @@ static inline void enable_restore_image_protection(void) {}
 #endif /* CONFIG_STRICT_KERNEL_RWX */
 
 extern bool hibernation_in_progress(void);
+void hibernate_clear_restored(void);
 void hibernate_set_loading(bool loading);
+void hibernation_backstop_disarm(void);
 
 #else /* !CONFIG_HIBERNATION */
 
@@ -85,7 +87,9 @@ static inline void hibernate_reserved_size_init(void) {}
 static inline void hibernate_image_size_init(void) {}
 
 static inline bool hibernation_in_progress(void) { return false; }
+static inline void hibernate_clear_restored(void) {}
 static inline void hibernate_set_loading(bool loading) {}
+static inline void hibernation_backstop_disarm(void) {}
 #endif /* !CONFIG_HIBERNATION */
 
 #define power_attr(_name) \

@@ -33,7 +33,10 @@ def collect(directory, count, build, receipts):
             subprocess.run(['gh', 'api', f'repos/{os.environ["GITHUB_REPOSITORY"]}/actions/artifacts/{artifact}/zip'],
                            stdout=download, check=True)
             download.seek(0)
-            if hashlib.file_digest(download, 'sha256').hexdigest() != digest:
+            hasher = hashlib.sha256()
+            for chunk in iter(lambda: download.read(1 << 20), b''):
+                hasher.update(chunk)
+            if hasher.hexdigest() != digest:
                 raise ValueError(f'shard {i}: artifact {artifact} digest mismatch')
             download.seek(0)
             with zipfile.ZipFile(download) as archive:

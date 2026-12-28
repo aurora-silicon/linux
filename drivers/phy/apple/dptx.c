@@ -1664,7 +1664,55 @@ static void dptx_phy_valid_configure_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x8000 / 4] & 0x100U, 0x100U);
 }
 
+#ifdef CONFIG_PM
+static void dptx_phy_t6050_reuse_test(struct kunit *test)
+{
+	struct dptx_test_fixture *fx;
+	struct device *dev;
+	struct phy *phy;
+
+	if (IS_ENABLED(CONFIG_UML) && IS_ENABLED(CONFIG_INDIRECT_IOMEM))
+		kunit_skip(test, "the register fixture needs direct access to RAM");
+
+	fx = dptx_test_setup_phy(test, "apple-dptx-t6050-reuse", DPTX_PHY_T6050);
+	dev = fx->phy_priv.dev;
+	KUNIT_ASSERT_EQ(test, devm_pm_runtime_enable(dev), 0);
+	phy = devm_phy_create(dev, NULL, &apple_atc_dp_phy_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, phy);
+	phy_set_drvdata(phy, &fx->phy_priv);
+
+	/* Supply a completed impedance calibration and its first code. */
+	fx->dptx_regs[0x4204 / 4] = 1;
+	fx->dptx_regs[0x4210 / 4] = 1 << 18;
+	KUNIT_ASSERT_EQ(test, phy_set_mode_ext(phy, PHY_MODE_DP, 1), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&phy->dev.power.usage_count), 1);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x4228 / 4] >> 16, 1U);
+
+	/* Without DEACTIVATE, another ACTIVATE reuses the first setup. */
+	fx->dptx_regs[0x4210 / 4] = 2 << 18;
+	KUNIT_ASSERT_EQ(test, phy_set_mode_ext(phy, PHY_MODE_DP, 1), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&phy->dev.power.usage_count), 1);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x4228 / 4] >> 16, 1U);
+
+	/* A late DEACTIVATE and a duplicate must release just one reference. */
+	fx->dptx_regs[0x1014 / 4] = 1; /* PLL power-down acknowledgment */
+	KUNIT_ASSERT_EQ(test, phy_set_mode_ext(phy, PHY_MODE_INVALID, 0), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&phy->dev.power.usage_count), 0);
+	KUNIT_ASSERT_EQ(test, phy_set_mode_ext(phy, PHY_MODE_INVALID, 0), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&phy->dev.power.usage_count), 0);
+
+	KUNIT_ASSERT_EQ(test, phy_set_mode_ext(phy, PHY_MODE_DP, 1), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&phy->dev.power.usage_count), 1);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x4228 / 4] >> 16, 2U);
+	KUNIT_EXPECT_EQ(test, phy_set_mode_ext(phy, PHY_MODE_INVALID, 0), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&phy->dev.power.usage_count), 0);
+}
+#endif
+
 static struct kunit_case apple_dptx_phy_test_cases[] = {
+#ifdef CONFIG_PM
+	KUNIT_CASE(dptx_phy_t6050_reuse_test),
+#endif
 	KUNIT_CASE(dptx_phy_t6050_probe_order_test),
 	KUNIT_CASE(dptx_phy_probe_null_match_data_test),
 	KUNIT_CASE(dptx_phy_t6050_invalid_reconfigure_preserves_hw_test),

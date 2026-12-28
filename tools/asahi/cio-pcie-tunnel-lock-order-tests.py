@@ -37,8 +37,8 @@ sleeping call under the hand-off spinlock.
   back until every deauthorization in flight ends, and one that leaves the
   tunnel up brings it back then.
 
-The production apple_pcie_tunnel_quiesce() from drivers/pci/controller/pcie-apple.c
-then runs on a modeled tunneled hierarchy (root port, a dock's switch, its hotplug
+The production apple_pcie_tunnel_quiesce() from the PCIe driver then runs on a
+modeled tunneled hierarchy (root port, a dock's switch, its hotplug
 downstream ports and functions) whose first downstream port has a pciehp IRQ
 thread under way: the router behind the dock lost its tunnel first, as on a
 deauthorization. That thread takes pci_rescan_remove_lock to remove what is below
@@ -58,11 +58,15 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/thunderbolt/apple.c'
-PCIE = 'drivers/pci/controller/pcie-apple.c'
 SWITCH = 'drivers/thunderbolt/switch.c'
 FUNCTIONS = ('apple_cio_quiesce_pcie_tunnel_locked', 'apple_cio_pcie_tunnel_work',
              'apple_nhi_pci_tunnel_deactivate', 'apple_nhi_pci_tunnel_post_activate',
@@ -96,7 +100,7 @@ MUTATIONS = {
                              'mod_delayed_work('),
     # The quiesce removes the hierarchy without letting its hotplug threads finish.
     'no-hotplug-settle': ('apple_pcie_tunnel_quiesce',
-                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, true);', '(void)bridge;'),
+                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, true, false);', '(void)bridge;'),
     # A deauthorization leaves the hierarchy to the worker, after the paths are gone.
     'no-disapprove-begin': ('apple_nhi_pci_tunnel_disapprove_begin',
                             'if (tb_switch_depth(sw) != 1)\n\t\treturn false;',
@@ -140,9 +144,12 @@ MUTATIONS = {
                             'if (sw->is_unplugged) {'),
     # The deep-sleep and host removals no longer let hotplug threads finish.
     'orderly-no-settle': ('apple_pcie_tunnel_remove_orderly',
-                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, false);', '(void)bridge;'),
+                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, false, false);', '(void)bridge;'),
+    'orderly-trylock-no-settle': ('apple_pcie_tunnel_remove_orderly',
+                                  'ret = apple_pcie_tunnel_settle_hotplug(bridge->bus, false, true);',
+                                  'ret = 0;'),
     'remove-no-settle': ('apple_pcie_remove',
-                         'apple_pcie_tunnel_settle_hotplug(bridge->bus, true);', '(void)bridge;'),
+                         'apple_pcie_tunnel_settle_hotplug(bridge->bus, true, false);', '(void)bridge;'),
     # A teardown leaves the hierarchy in place.
     'teardown-keeps-hierarchy': ('apple_nhi_pci_tunnel_deactivate',
                                  'WRITE_ONCE(acio->pcie_quiesce_pending, true);', ''),
@@ -553,6 +560,13 @@ static void *krealloc_array(void *p, size_t n, size_t size, int gfp)
 
 static void kfree(void *p) { free(p); }
 static void pci_lock_rescan_remove(void) { mutex_lock(&rescan_lock); }
+static bool pci_trylock_rescan_remove(void)
+{
+	if (rescan_lock.m.held)
+		return false;
+	mutex_lock(&rescan_lock);
+	return true;
+}
 static void pci_unlock_rescan_remove(void) { mutex_unlock(&rescan_lock); }
 
 static void remove_subtree(struct pci_dev *pdev, bool by_ist)
@@ -599,6 +613,14 @@ static void synchronize_irq(unsigned int irq)
 			run_ist(devs[i]);
 }
 
+static bool synchronize_hardirq(unsigned int irq)
+{
+	for (int i = 0; i < ndevs; i++)
+		if (devs[i]->irq == (int)irq && devs[i]->ist_running)
+			return false;
+	return true;
+}
+
 static void apple_pcie_port_disable_irq(struct apple_pcie_port *port) { }
 static int apple_dart_quiesce_commands(struct device *dev) { return 0; }
 static int apple_pcie_walk_tunnel_darts(struct apple_pcie *pcie, apple_pcie_dart_fn fn, bool required)
@@ -625,6 +647,13 @@ static int apple_pcie_tunnel_check_removable(struct device *dev, struct pci_host
 
 /* apple_pcie_remove() */
 static struct pci_host_bridge *platform_get_drvdata(struct platform_device *pdev) { return drvdata; }
+static void apple_pcie_quiesce_sleep(struct apple_pcie *pcie, bool unregister_pm)
+{
+	might_sleep();
+	CHECK(pcie == pci_host_bridge_priv(drvdata));
+	CHECK(unregister_pm && !rescan_lock.m.held);
+}
+
 static void cancel_work_sync(int *work) { }
 static void apple_pcie_hib_free_l1ss(struct apple_pcie *pcie) { CHECK(rescan_lock.m.held); }
 
@@ -1353,9 +1382,27 @@ static void case_orderly_settles_hotplug(void)
 {
 	setup();
 	build_hierarchy();
+#ifdef HAS_ORDERLY_TRYLOCK
+	CHECK(!apple_pcie_tunnel_remove_orderly(&host_dev, false, false));
+#else
 	CHECK(!apple_pcie_tunnel_remove_orderly(&host_dev, false));
+#endif
 	CHECK(ist_removals == 1 && removals == 5 && bridge.priv.bus_stopped);
 	CHECK(!ds2.disconnected);	/* an orderly removal leaves them connected */
+
+#ifdef HAS_ORDERLY_TRYLOCK
+	/* Trylock mode refuses with -EAGAIN if a pciehp IRQ thread is active or rescan lock held. */
+	setup();
+	build_hierarchy();
+	CHECK(apple_pcie_tunnel_remove_orderly(&host_dev, false, true) == -EAGAIN);
+	CHECK(ist_removals == 0 && removals == 0 && !bridge.priv.bus_stopped);
+	CHECK(!rescan_lock.m.held);
+
+	pci_lock_rescan_remove();
+	CHECK(apple_pcie_tunnel_remove_orderly(&host_dev, false, true) == -EAGAIN);
+	pci_unlock_rescan_remove();
+	CHECK(ist_removals == 0 && removals == 0 && !bridge.priv.bus_stopped);
+#endif
 }
 
 static void case_remove_settles_hotplug(void)
@@ -1447,7 +1494,7 @@ PCI_FUNCTIONS = ('apple_pcie_tunnel_add_bridge_irqs', 'apple_pcie_tunnel_settle_
 
 def build(ref, mutation):
     source = show(ref, DRIVER)
-    pci = show(ref, PCIE)
+    pci = pcie_source(ref)
     funcs = {name: function(source, name) for name in FUNCTIONS}
     funcs.update({name: function(source, name) if name + '(' in source else stub
                   for name, stub in OPTIONAL.items()})
@@ -1478,8 +1525,10 @@ def build(ref, mutation):
         'apple_nhi_pci_tunnel_disapprove_begin'])
     begin = ('#define BEGIN_CALL(nhi, sw) (apple_nhi_pci_tunnel_disapprove_begin(nhi, sw), true)\n'
              if begin_void else '#define BEGIN_CALL(nhi, sw) apple_nhi_pci_tunnel_disapprove_begin(nhi, sw)\n')
+    orderly_trylock = ('#define HAS_ORDERLY_TRYLOCK 1\n'
+                       if 'bool trylock' in funcs['apple_pcie_tunnel_remove_orderly'] else '')
     return (PREFIX + defines + '\n' + acio + PCI_PREFIX + pcie + SWITCH_PREFIX + switch + '\n'
-            + begin + MAIN)
+            + begin + orderly_trylock + MAIN)
 
 
 def main():

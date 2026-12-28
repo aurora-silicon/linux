@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use kernel::error::to_result;
 use kernel::prelude::*;
+use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 use kernel::types::ForeignOwnable;
 
@@ -27,6 +28,21 @@ use crate::SepData;
 /// pointer while registered; `null` otherwise.
 static SEP: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
+// The restored device tree still describes the enclave from the saved
+// image. Invalidate it before rebind, including for deferred probe retries.
+// An aborted hibernation or an in-place test_resume keeps the same enclave.
+static HANDOFF_INVALIDATED_BY_HIBERNATION: Atomic<bool> = Atomic::new(false);
+
+fn note_hibernation_phase(invalidated: &Atomic<bool>, phase: c_int) {
+    if phase == 2 {
+        invalidated.store(true, Release);
+    }
+}
+
+pub(crate) fn handoff_invalidated() -> bool {
+    HANDOFF_INVALIDATED_BY_HIBERNATION.load(Acquire)
+}
+
 extern "C" {
     fn sep_pm_register(
         dev: *mut c_void,
@@ -35,8 +51,11 @@ extern "C" {
         sleep: unsafe extern "C" fn() -> c_int,
         wake: unsafe extern "C" fn(),
         told: unsafe extern "C" fn() -> bool,
+        shutdown: unsafe extern "C" fn(),
     ) -> c_int;
     fn sep_pm_unregister();
+    fn sep_pm_veto_register(dev: *mut c_void, silent: unsafe extern "C" fn() -> bool) -> c_int;
+    fn sep_pm_veto_unregister();
     fn sep_pm_keep_domains(dev: *mut c_void) -> c_int;
     fn sep_pm_clear_dev_disable(dev: *mut c_void) -> c_int;
     fn sep_pm_dart_restore(dev: *mut c_void);
@@ -187,6 +206,30 @@ pub(crate) fn keep_domains(dev: &kernel::device::Device) -> Result<()> {
     Ok(())
 }
 
+/// Whether a request ended without the answer it waited for. One that was held back for a
+/// sleep or ended by an unbind says nothing about the enclave.
+pub(crate) fn unanswered<T>(result: &Result<Option<T>>) -> bool {
+    match result {
+        Ok(reply) => reply.is_none(),
+        Err(e) => *e != EAGAIN && *e != ENODEV,
+    }
+}
+
+/// Whether a deep sleep would wait in vain for the enclave's answer to the sleep request, which
+/// is a panic once the request was sent.
+///
+/// Only an enclave that left a request unanswered in this boot (`suspect`) is asked, and only
+/// with a request that it answered at bring-up (`answered_before`). Its answer now decides, so
+/// one that was only late, or lost one service, still sleeps deeply.
+pub(crate) fn silent(
+    suspect: bool,
+    answered_before: bool,
+    gate: SleepGate,
+    ask: impl FnOnce() -> bool,
+) -> bool {
+    suspect && answered_before && gate.may_request() && !ask()
+}
+
 /// The holds a sleep event takes and releases, on [`SepData`].
 trait SleepHolds {
     /// Holds entropy requests, once any in flight is answered.
@@ -276,9 +319,22 @@ unsafe extern "C" fn pm_wake() {
 }
 
 /// # Safety
+/// Called by `pm_shim.c` before a deep sleep starts, in process context, under the lock that
+/// `sep_pm_veto_unregister` takes.
+unsafe extern "C" fn pm_silent() -> bool {
+    with_sep(false, SepData::silent_before_sleep)
+}
+
+/// # Safety
 /// Called by `pm_shim.c`, whether or not the device suspended.
 unsafe extern "C" fn pm_told() -> bool {
     with_sep(false, |sep| sep.sleep_gate() == SleepGate::Told)
+}
+
+/// # Safety
+/// Called by `pm_shim.c` from the blocking reboot notifier chain, in process context.
+unsafe extern "C" fn pm_shutdown() {
+    with_sep((), |sep| sep.xars_shutdown_barrier());
 }
 
 /// # Safety
@@ -286,6 +342,7 @@ unsafe extern "C" fn pm_told() -> bool {
 /// `phase`: 0 entering hibernation, 1 leaving it, 2 leaving it on a resume
 /// from a saved image (the enclave was re-booted by the boot loader).
 unsafe extern "C" fn pm_hibernation(phase: c_int) {
+    note_hibernation_phase(&HANDOFF_INVALIDATED_BY_HIBERNATION, phase);
     let ptr = SEP.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
@@ -328,10 +385,26 @@ pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
         return Err(EBUSY);
     }
 
-    // SAFETY: the shim stores the callback and registers a notifier block
-    // that lives for the module's lifetime.
-    let rc = unsafe { sep_pm_register(dev, pm_event, pm_hibernation, pm_sleep, pm_wake, pm_told) };
+    // SAFETY: `dev` is the device being bound; `unregister` takes the callback back.
+    let mut rc = unsafe { sep_pm_veto_register(dev, pm_silent) };
+    if rc == 0 {
+        // SAFETY: the shim stores the callbacks and registers notifier blocks
+        // that live for the module's lifetime.
+        rc = unsafe {
+            sep_pm_register(
+                dev,
+                pm_event,
+                pm_hibernation,
+                pm_sleep,
+                pm_wake,
+                pm_told,
+                pm_shutdown,
+            )
+        };
+    }
     if rc != 0 {
+        // SAFETY: no preconditions; the callback must not outlive the pointer below.
+        unsafe { sep_pm_veto_unregister() };
         let raw = SEP.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !raw.is_null() {
             // SAFETY: `raw` is the pointer we published; no notifier is wired.
@@ -350,6 +423,8 @@ pub(crate) fn unregister() {
     }
     // SAFETY: no preconditions; matched with `sep_pm_register` above.
     unsafe { sep_pm_unregister() };
+    // SAFETY: no preconditions; matched with `sep_pm_veto_register` above.
+    unsafe { sep_pm_veto_unregister() };
 
     let ptr = SEP.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !ptr.is_null() {
@@ -407,6 +482,19 @@ mod tests {
     }
 
     #[test]
+    fn only_cold_restore_invalidates_handoff_and_it_stays_invalid() {
+        let invalidated = Atomic::new(false);
+        for phase in [0, 1, 0] {
+            note_hibernation_phase(&invalidated, phase);
+            assert!(!invalidated.load(Acquire));
+        }
+        for phase in [2, 0, 1, 2] {
+            note_hibernation_phase(&invalidated, phase);
+            assert!(invalidated.load(Acquire));
+        }
+    }
+
+    #[test]
     fn the_gate_lets_replies_out_until_the_enclave_is_told() {
         assert!(SleepGate::Open.may_request());
         assert!(SleepGate::Open.may_reply());
@@ -424,6 +512,41 @@ mod tests {
         assert!(!SleepGate::Draining.needs_wake());
         assert!(SleepGate::Told.needs_wake());
         assert!(SleepGate::Lost.needs_wake());
+    }
+
+    #[test]
+    fn only_a_silent_enclave_vetoes_a_deep_sleep() {
+        assert!(silent(true, true, SleepGate::Open, || false));
+        // A late answer, or one service that is gone: the enclave itself answers.
+        assert!(!silent(true, true, SleepGate::Open, || true));
+    }
+
+    #[test]
+    fn a_healthy_enclave_is_not_even_asked() {
+        let asked = Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        assert!(!silent(false, true, SleepGate::Open, ask));
+        // This firmware never answered the question, so no answer now means nothing.
+        assert!(!silent(true, false, SleepGate::Open, ask));
+        // Asleep or lost already: the suspend callback decides, as before.
+        for gate in [SleepGate::Draining, SleepGate::Told, SleepGate::Lost] {
+            assert!(!silent(true, true, gate, ask));
+        }
+        assert_eq!(asked.get(), 0);
+    }
+
+    #[test]
+    fn a_held_or_ended_request_is_not_unanswered() {
+        assert!(!unanswered(&Ok(Some(()))));
+        assert!(!unanswered::<()>(&Err(EAGAIN)));
+        assert!(!unanswered::<()>(&Err(ENODEV)));
+        assert!(unanswered::<()>(&Ok(None)));
+        // No room in its mailbox, or every tag lost to requests it never answered.
+        assert!(unanswered::<()>(&Err(ETIMEDOUT)));
+        assert!(unanswered::<()>(&Err(EBUSY)));
     }
 
     #[test]

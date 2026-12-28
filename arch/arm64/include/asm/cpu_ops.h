@@ -55,6 +55,8 @@ struct cpu_operations {
  *		running, and stays coherent, until @cpu_off.
  * @cpu_off:	Power off the calling CPU, which must not return.
  * @cpu_on:	Start a CPU that @cpu_off powered off, at its reset vector.
+ * @cpu_killed:	Optional hook run in cpu_kill() after the CPU reaches the park.
+ * @cluster_on:	Optional hook run in cpu_boot() before @cpu_on for an off CPU.
  *
  * Each takes the CPU's MPIDR hardware ID.
  */
@@ -66,6 +68,8 @@ struct spin_table_power_ops {
 	void	(*cpu_stop)(u64 mpidr);
 	void	(*cpu_off)(u64 mpidr);
 	int	(*cpu_on)(u64 mpidr);
+	void	(*cpu_killed)(u64 mpidr);
+	int	(*cluster_on)(u64 mpidr);
 };
 
 struct cpumask;
@@ -85,6 +89,9 @@ void spin_table_unhold_parked(void);
 int spin_table_stop_parked(void);
 void spin_table_release_stopped(void);
 void spin_table_release_cpus(const struct cpumask *cpus);
+int spin_table_power_off_cpus(const struct cpumask *cpus);
+void spin_table_parked_mask(struct cpumask *dst);
+bool spin_table_cpu_penned(unsigned int cpu);
 void spin_table_pen_deep_arm(bool on);
 void spin_table_pen_deep_el1(bool on);
 void spin_table_stop_finished(void);
@@ -105,6 +112,18 @@ static inline int spin_table_stop_parked(void)
 
 static inline void spin_table_release_stopped(void) {}
 static inline void spin_table_release_cpus(const struct cpumask *cpus) {}
+static inline int spin_table_power_off_cpus(const struct cpumask *cpus)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void spin_table_parked_mask(struct cpumask *dst) {}
+
+static inline bool spin_table_cpu_penned(unsigned int cpu)
+{
+	return false;
+}
+
 static inline void spin_table_pen_deep_arm(bool on) {}
 static inline void spin_table_pen_deep_el1(bool on) {}
 static inline void spin_table_stop_finished(void) {}
