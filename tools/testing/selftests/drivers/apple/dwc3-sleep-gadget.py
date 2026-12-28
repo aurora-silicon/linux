@@ -274,6 +274,7 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step) { (void)a; (vo
 static bool dwc3_apple_t6050_prepare(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_ss_seen(struct dwc3_apple *a) { (void)a; return false; }
 static int apple_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
+static int apple_atcphy_sleep_recover(void *p) { (void)p; return -EOPNOTSUPP; }
 static int apple_t6040_atcphy_sleep_recover(void *p) { (void)p; return -EOPNOTSUPP; }
 static int apple_t6040_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
 static void dwc3_apple_restart_begin(struct dwc3_apple *a) { (void)a; assert(0); }
@@ -489,7 +490,8 @@ def main():
     for name in ["dwc3_gadget_pullup", "dwc3_err_recovery_work",
                  "dwc3_gadget_suspend", "dwc3_gadget_resume"]:
         program += function(gadget, name)
-    for name in ["dwc3_apple_exit", "dwc3_apple_role_set", "dwc3_usb_role_switch_set",
+    for name in ["dwc3_apple_exit", "dwc3_apple_phy_sleep_recover",
+                 "dwc3_apple_role_set", "dwc3_usb_role_switch_set",
                  "dwc3_apple_sleep_gadget",
                  "dwc3_apple_sleep_gadget_off", "dwc3_apple_sleep_gadget_back",
                  "dwc3_apple_sleep_prepare_work", "dwc3_apple_sleep_role",
