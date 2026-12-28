@@ -45,6 +45,7 @@ struct t8152_typec_port {
 	struct typec_mux_dev *mux;
 	/* below under t8152_typec_lock */
 	bool sink;
+	bool shared_at_commit;
 	bool flipped;
 	u32 lanes;
 	/* incremented each time HPD drops so active-stream bounces are observable */
@@ -84,16 +85,19 @@ static void t8152_typec_notify_locked(void)
 
 static void t8152_typec_commit(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
-	/*
-	 * Our set callback can run before the PHY releases USB3.
-	 * Recheck parked ports after every provider has reached SAFE,
-	 * even if HPD was already low.
-	 */
-	if (state->mode != TYPEC_STATE_SAFE)
-		return;
+	struct t8152_typec_port *port = typec_mux_get_drvdata(mux);
+	bool was_shared;
 
 	guard(spinlock)(&t8152_typec_lock);
-	t8152_typec_notify_locked();
+	was_shared = port->shared_at_commit;
+	port->shared_at_commit = port->lanes == 2;
+	/*
+	 * The display's set callback may run before the PHY releases
+	 * USB3. A switch to USB or four DP lanes can skip SAFE entirely.
+	 * Recheck after all providers finish, even with HPD already low.
+	 */
+	if (state->mode == TYPEC_STATE_SAFE || (was_shared && !port->shared_at_commit))
+		t8152_typec_notify_locked();
 }
 
 static int t8152_typec_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
@@ -186,6 +190,7 @@ static int t8152_typec_port_register(struct device *dev, struct device_node *np)
 	if (!desc.name)
 		return -ENOMEM;
 	port->lanes = 4;
+	port->shared_at_commit = false;
 	/* Under the shared owner, not @dev: the switch outlives any DCP's binding. */
 	mux = typec_mux_register(&t8152_typec_owner->dev, &desc);
 	kfree(desc.name);

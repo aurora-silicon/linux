@@ -626,7 +626,7 @@ static int atc_deactivate(struct t8152_display *disp)
 		return 0;
 	/* Park any Pin B/D/F USB3 lane before tearing down the common block. */
 	ret = atc_phy_set_mode_ext(atc->phy, PHY_MODE_INVALID, 0);
-	if (ret == -EBUSY && atc->lanes == 2) {
+	if (ret == -EBUSY && (atc->dp_parked || atc->lanes == 2)) {
 		if (atc->dp_parked)
 			return 0;
 
@@ -1659,6 +1659,13 @@ static void t8152_atc_shared_usb3_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atc_detect(&disp, &flipped), 0);
 	KUNIT_EXPECT_NULL(test, ctx->owners.owner[1]);
 	KUNIT_EXPECT_PTR_EQ(test, ctx->owners.owner[0], disp.dev);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 0);
+
+	/* Orientation can publish four lanes before USB3 lets go. */
+	atc->cur->next_lanes = 4;
+	atc_set_orientation(&disp, atc->cur->swap);
+	KUNIT_EXPECT_EQ(test, atc_detect(&disp, &flipped), 0);
+	KUNIT_EXPECT_TRUE(test, atc->cur->dp_parked);
 	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 0);
 
 	/* The dock leaves after HPD went low. No second falling edge. */
