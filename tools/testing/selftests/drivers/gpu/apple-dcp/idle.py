@@ -3,7 +3,7 @@
 """Actual cpuidle driver/registration/selector and tick suspension source replay."""
 import re
 def function(text, name):
-    match=re.search(r'^((?:static\s+)?(?:inline\s+)?(?:__cpuidle\s+|noinstr\s+)?(?:int|void)\s+'+re.escape(name)+r'\([^;{}]*?\))\s*\{',text,re.M)
+    match=re.search(r'^((?:static\s+)?(?:inline\s+)?(?:__cpuidle\s+|noinstr\s+)?(?:int|void)\s+\**'+re.escape(name)+r'\([^;{}]*?\))\s*\{',text,re.M)
     if not match: raise ValueError(name)
     start=match.start(); pos=match.end(); depth=1
     while depth:
@@ -40,7 +40,18 @@ typedef uint64_t u64; typedef int64_t s64; typedef int64_t ktime_t;
 #define lock_map_release(x) ((void)0)
 #define trace_suspend_resume(...) ((void)0)
 #define pr_err(...) ((void)0)
-#define for_each_cpu(cpu,mask) for(cpu=0;cpu<(mask)->count;cpu++)
+#define for_each_cpu(cpu,mask) for(cpu=0;(int)cpu<(mask)->count;cpu++)
+#define EBUSY 16
+#define CPUIDLE_STATE_DISABLED_BY_USER BIT(0)
+#define CPUIDLE_STATE_DISABLED_BY_DRIVER BIT(1)
+#define CPUIDLE_FLAG_UNUSABLE BIT(3)
+static int apple_park_lock, cpuidle_lock, cpuidle_driver_lock;
+#define mutex_lock(x) ((void)(x))
+#define mutex_unlock(x) ((void)(x))
+#define spin_lock(x) ((void)(x))
+#define spin_unlock(x) ((void)(x))
+#define guard(kind) (void)
+#define scoped_guard(kind,lock) for(int _g=((void)(lock),1);_g;_g=0)
 #define per_cpu(v,cpu) v[cpu]
 struct device_node;
 struct platform_device {struct {struct device_node *of_node;} dev;};
@@ -50,6 +61,7 @@ struct cpuidle_device; struct cpuidle_driver;
 struct cpuidle_device {int cpu; ktime_t next_hrtimer; struct cpuidle_state_usage states_usage[10];};
 static struct cpumask possible={6}; static const struct cpumask *cpu_possible_mask=&possible;
 static struct cpuidle_device cpuidle_dev[6];
+static struct cpuidle_device *cpuidle_devices[6];
 static int current, irq[6], warnings, wfi, deep, pm, pm_fail, reg_fail=-1, drv_fail;
 static bool warn_on(bool condition)
 {
@@ -102,24 +114,33 @@ struct of_device_id {const char *compatible;};
 struct platform_driver {struct {const char *name; const struct of_device_id *of_match_table;} driver; int (*probe)(struct platform_device *);};
 static int cpu_pm_enter(void){pm++;return pm_fail;}
 static void cpu_pm_exit(void){pm--;}
-static void apple_cpu_deep_wfi(void){deep++;}
+static int park_enter, park_exit, park_cookie, wfi_rcu, wfi_irq, deep_rcu, deep_irq, deep_pm;
+static void apple_cpu_deep_wfi(void){check(irq[current]);deep++;deep_rcu=rcu[current];deep_irq=irq[current];deep_pm=pm;}
 static void cpu_do_idle(void);
 static int cpuidle_register_driver(struct cpuidle_driver *drv);
-static int cpuidle_register_device(struct cpuidle_device *dev){if(dev->cpu==reg_fail)return -5; registered[dev->cpu]=1;return 0;}
-static void cpuidle_unregister(struct cpuidle_driver *drv){(void)drv;memset(registered,0,sizeof(registered));unregistered++;}
+static int cpuidle_register_device(struct cpuidle_device *dev);
+static void cpuidle_unregister(struct cpuidle_driver *drv){(void)drv;memset(registered,0,sizeof(registered));memset(cpuidle_devices,0,sizeof(cpuidle_devices));unregistered++;}
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
 #define smp_load_acquire(p) (*(p))
+#define smp_store_release(p,v) (*(p)=(v))
 typedef void (*smp_call_func_t)(void *info);
 static const struct cpumask *sync_mask; static int sync_calls, sync_wait;
 static void on_each_cpu_mask(const struct cpumask *mask, smp_call_func_t func, void *info, bool wait){sync_mask=mask;sync_wait=wait;func(info);sync_calls++;}
 struct apple_cpuidle_park_ops {void *(*enter)(unsigned int cpu, ktime_t next_wake, s64 latency_limit_ns); void (*exit)(void *cookie);};
 static const struct apple_cpuidle_park_ops *apple_park_ops;
-static int park_enter, park_exit, park_cookie, wfi_rcu, wfi_irq;
 static bool park_take=true;
 static s64 cpuidle_governor_latency_req(unsigned int cpu){(void)cpu;return 123000;}
 '''
 MAIN = r'''
 static int cpuidle_register_driver(struct cpuidle_driver *drv){if(drv_fail)return -5;__cpuidle_driver_init(drv);return 0;}
+static int cpuidle_register_device(struct cpuidle_device *dev){
+    if(dev->cpu==reg_fail)return -5;
+    for(int i=0;i<apple_idle_driver.state_count;i++)
+        if(apple_idle_driver.states[i].flags&CPUIDLE_FLAG_UNUSABLE)
+            dev->states_usage[i].disable|=CPUIDLE_STATE_DISABLED_BY_DRIVER;
+    cpuidle_devices[dev->cpu]=dev;registered[dev->cpu]=1;return 0;
+}
 static void cpu_do_idle(void){
     check(irq[current]);wfi++;wfi_rcu=rcu[current];wfi_irq=irq[current];
     if(fanout && current<5){int previous=current;current++;irq[current]=1;
@@ -135,12 +156,12 @@ static void mock_park_exit(void *cookie){check(irq[current]&&rcu[current]==0&&co
 static const struct apple_cpuidle_park_ops mock_park_ops={mock_park_enter,mock_park_exit};
 static void reset(const char *m){
     apple_idle_driver=original;machine=m; current=0;
-    memset(cpuidle_dev,0,sizeof(cpuidle_dev)); memset(registered,0,sizeof(registered));
+    memset(cpuidle_dev,0,sizeof(cpuidle_dev)); memset(cpuidle_devices,0,sizeof(cpuidle_devices)); memset(registered,0,sizeof(registered));
     for(int i=0;i<6;i++){irq[i]=1;rcu[i]=stopped[i]=0;}
     wfi=deep=pm=pm_fail=warnings=unregistered=0;reg_fail=-1;drv_fail=0;
     tick_freeze_depth=frozen=tk_suspend=tk_resume=local_suspend=local_resume=sched_suspend=sched_resume=0;
     fanout=faulty_irq=0;
-    apple_park_ops=NULL;park_enter=park_exit=wfi_rcu=wfi_irq=0;park_take=true;
+    apple_park_ops=NULL;park_enter=park_exit=wfi_rcu=wfi_irq=deep_rcu=deep_irq=deep_pm=0;park_take=true;
     sync_mask=NULL;sync_calls=sync_wait=0;
 }
 int main(void){
@@ -215,15 +236,61 @@ int main(void){
     reset("apple,t8140");apple_cpuidle_probe(&pdev);
     for(int i=0;i<apple_idle_driver.state_count;i++)check(apple_idle_driver.states[i].enter(&cpuidle_dev[0],&apple_idle_driver,i)==i);
     check(deep==0&&pm==0);
-    /* M1 to M3 keep CPU PD. */
-    reset("apple,t8103");apple_cpuidle_probe(&pdev);
-    check(apple_idle_driver.state_count==2&&apple_idle_driver.states[1].enter==apple_enter_idle);
-    check(apple_idle_driver.states[1].flags==CPUIDLE_FLAG_RCU_IDLE);
+    /* M1 to M3 keep fast CPU PD (100 us) and add a dedicated CPU PD+park state (1000 us). */
+    reset("apple,t8103");check(!apple_cpuidle_probe(&pdev));
+    check(apple_idle_driver.state_count==3);
+    check(apple_idle_driver.states[1].enter==apple_enter_idle&&apple_idle_driver.states[1].flags==CPUIDLE_FLAG_RCU_IDLE);
+    check(apple_idle_driver.states[1].exit_latency==30&&apple_idle_driver.states[1].target_residency==100);
+    check(apple_idle_driver.states[2].enter==apple_enter_idle_park&&apple_idle_driver.states[2].enter_s2idle==apple_enter_idle);
+    check(apple_idle_driver.states[2].exit_latency==80&&apple_idle_driver.states[2].target_residency==1000);
+    check(apple_idle_driver.states[2].flags==(CPUIDLE_FLAG_RCU_IDLE|CPUIDLE_FLAG_UNUSABLE));
+    /* Without parking hooks, STATE_PARK is driver-disabled and s2idle selects STATE_PWRDOWN. */
+    for(int i=0;i<6;i++)check(cpuidle_dev[i].states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_DRIVER);
     check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==1);
     check(apple_enter_idle(&cpuidle_dev[0],&apple_idle_driver,1)==1&&deep==1&&pm==0);
-    pm_fail=1;check(apple_enter_idle(&cpuidle_dev[0],&apple_idle_driver,1)==-1&&deep==1);pm=0;
+    pm_fail=1;check(apple_enter_idle(&cpuidle_dev[0],&apple_idle_driver,1)==-1&&deep==1);pm=0;pm_fail=0;
     check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
-    check(tick_freeze_depth==0&&cpuidle_dev[0].states_usage[1].s2idle_usage==1&&deep==1);pm=0;
+    check(tick_freeze_depth==0&&cpuidle_dev[0].states_usage[1].s2idle_usage==1&&deep==2&&park_enter==0);irq[0]=1;
+    /* Installing parking hooks enables STATE_PARK while preserving user disable bits. */
+    cpuidle_dev[1].states_usage[2].disable|=CPUIDLE_STATE_DISABLED_BY_USER;
+    check(!apple_cpuidle_set_park_ops(&mock_park_ops));
+    check(apple_cpuidle_set_park_ops(&mock_park_ops)==-EBUSY);
+    check(cpuidle_dev[0].states_usage[2].disable==0);
+    check(cpuidle_dev[1].states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_USER);
+    check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==2);
+    check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],50000,0,true)==1);
+    /* STATE_PARK runs hooks around deep WFI with RCU watching, IRQs off, and cpu_pm active. */
+    cpuidle_dev[0].next_hrtimer=777;
+    check(apple_idle_driver.states[2].enter(&cpuidle_dev[0],&apple_idle_driver,2)==2);
+    check(deep==3&&deep_rcu==1&&deep_irq==1&&deep_pm==1&&pm==0&&rcu[0]==0&&park_enter==1&&park_exit==1);
+    /* A CPU that does not participate still powers down and skips @exit. */
+    park_take=false;
+    check(apple_idle_driver.states[2].enter(&cpuidle_dev[0],&apple_idle_driver,2)==2);
+    check(deep==4&&deep_rcu==1&&pm==0&&park_enter==2&&park_exit==1);park_take=true;
+    /* A refused cpu_pm_enter() skips both hooks and deep WFI. */
+    pm_fail=1;check(apple_idle_driver.states[2].enter(&cpuidle_dev[0],&apple_idle_driver,2)==-1);
+    check(deep==4&&park_enter==2&&park_exit==1);pm=0;pm_fail=0;
+    /* WFI, plain CPU PD, and s2idle (via STATE_PARK) call no parking hooks and emit no warnings. */
+    check(apple_idle_driver.states[0].enter(&cpuidle_dev[0],&apple_idle_driver,0)==0);
+    check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
+    check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==2);irq[0]=1;
+    check(wfi==1&&deep==6&&pm==0&&park_enter==2&&park_exit==1&&rcu[0]==0&&!warnings);
+    /* Clearing hooks re-disables STATE_PARK and syncs CPUs. */
+    apple_cpuidle_clear_park_ops(&mock_park_ops);
+    check(cpuidle_dev[0].states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_DRIVER);
+    check(cpuidle_dev[1].states_usage[2].disable==(CPUIDLE_STATE_DISABLED_BY_USER|CPUIDLE_STATE_DISABLED_BY_DRIVER));
+    check(sync_calls==1&&sync_mask==cpu_possible_mask&&sync_wait==1);
+    /* Reverse order: hooks registered before probe still enable STATE_PARK on probe. */
+    reset("apple,t8103");
+    check(!apple_cpuidle_set_park_ops(&mock_park_ops));
+    check(!apple_cpuidle_probe(&pdev));
+    for(int i=0;i<6;i++)check(cpuidle_dev[i].states_usage[2].disable==0);
+    /* M4+ keeps 2 states and set/clear park ops does not touch state 1. */
+    reset("apple,t8140");check(!apple_cpuidle_probe(&pdev));
+    check(apple_idle_driver.state_count==2&&!apple_cpuidle_set_park_ops(&mock_park_ops));
+    check(!cpuidle_dev[0].states_usage[1].disable);
+    apple_cpuidle_clear_park_ops(&mock_park_ops);
+    check(!cpuidle_dev[0].states_usage[1].disable);
     /* A WFI-only M4 part that still probes (it has a cpuidle node): same states as T8140. */
     {
         const char *m="apple,t6041";
@@ -271,12 +338,16 @@ def s2idle(root):
     drvstruct = header[header.index('struct cpuidle_driver {'):header.index('#ifdef CONFIG_CPU_IDLE\n')]
     text = MOCKS.replace('struct cpuidle_device {int cpu;', structs + drvstruct + '\nstruct cpuidle_device {int cpu;')
     text += '\n' + function(driver, '__cpuidle_driver_init') + function(core, 'cpuidle_register')
+    text += function(driver, 'cpuidle_driver_state_disabled')
     text += apple[apple.index('enum idle_state {'):apple.index('asm(')]
     text += function(apple, 'apple_enter_wfi') + function(apple, 'apple_enter_wfi_rcu')
+    text += function(apple, 'apple_park_enter') + function(apple, 'apple_park_exit')
     text += function(apple, 'apple_enter_wfi_park') + function(apple, 'apple_enter_idle')
+    text += function(apple, 'apple_enter_idle_park')
     text += function(apple, 'apple_cpuidle_park_nop') + function(apple, 'apple_cpuidle_park_sync')
     text += apple[apple.index('static struct cpuidle_driver apple_idle_driver ='):apple.index('static int apple_cpuidle_probe')]
-    text += function(apple, 'apple_cpuidle_probe')
+    text += ''.join(function(apple, n) for n in ('apple_cpuidle_update_park_state', 'apple_cpuidle_set_park_ops',
+                                                 'apple_cpuidle_clear_park_ops', 'apple_cpuidle_probe'))
     text += apple[apple.index('static const struct of_device_id apple_cpuidle_of_match'):apple.index('device_initcall')]
     text += function(tick, 'tick_freeze') + function(tick, 'tick_unfreeze')
     text += function(core, 'find_deepest_state') + function(core, 'enter_s2idle_proper') + function(core, 'cpuidle_enter_s2idle')
