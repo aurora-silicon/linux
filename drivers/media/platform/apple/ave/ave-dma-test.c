@@ -49,6 +49,7 @@ static void ave_dma_test_setup_env(struct kunit *test, const char *name,
 
 	ave->dev = dev;
 	ave->layout = &ave_layout_6070_11_1;
+	ave_usage_init(&ave->usage);
 	ave->sessions[0] = ctx;
 	ctx->ave = ave;
 	ctx->sess = sess;

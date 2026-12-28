@@ -10,6 +10,8 @@
 
 #include "dcp-hdcp-tx.h"
 
+#define DCP_HDCP_MAX_CASCADE_DEPTH	4
+
 /* Each step names itself, so a failed attempt says where it stopped. */
 #define TX_READ(tx, reg, buf, len) \
 	((tx)->step = "read " #reg, (tx)->ops->read((tx)->ctx, reg, buf, len))
@@ -42,6 +44,11 @@ static int tx_wait(struct dcp_hdcp_tx *tx, enum dcp_hdcp_auth_op op,
 		return ret;
 	if (TX_READ(tx, DP_HDCP_2_2_REG_RXSTATUS_OFFSET, &status, 1))
 		return -ETIMEDOUT;
+	if (HDCP_2_2_DP_RXSTATUS_REAUTH_REQ(status) ||
+	    HDCP_2_2_DP_RXSTATUS_LINK_FAILED(status)) {
+		tx->step = "check RxStatus";
+		return -EIO;
+	}
 	switch (op) {
 	case DCP_HDCP_AUTH_H_PRIME:
 		return HDCP_2_2_DP_RXSTATUS_H_PRIME(status) ? 0 : -ETIMEDOUT;
@@ -222,7 +229,7 @@ static int tx_receiver_list(struct dcp_hdcp_tx *tx)
 	u8 seq_num_v[HDCP_2_2_SEQ_NUM_LEN];
 	u8 v_prime[HDCP_2_2_V_PRIME_HALF_LEN];
 	u8 v[2 * HDCP_2_2_V_PRIME_HALF_LEN];
-	unsigned int count;
+	unsigned int count, i;
 	int ret;
 
 	ret = tx_wait(tx, DCP_HDCP_AUTH_LIST, HDCP_2_2_RECVID_LIST_TIMEOUT_MS);
@@ -248,6 +255,14 @@ static int tx_receiver_list(struct dcp_hdcp_tx *tx)
 		return -E2BIG;
 	tx->device_count = count;
 	tx->depth = HDCP_2_2_DEPTH(rxinfo[0]);
+	if (tx->depth > DCP_HDCP_MAX_CASCADE_DEPTH) {
+		tx->step = "check repeater depth";
+		return -E2BIG;
+	}
+	if (!tx->depth) {
+		tx->step = "check repeater depth";
+		return -EPROTO;
+	}
 	tx->legacy_downstream = HDCP_2_2_HDCP1_DEVICE_CONNECTED(rxinfo[1]) ||
 				HDCP_2_2_HDCP_2_0_REP_CONNECTED(rxinfo[1]);
 	/* The first list of a session carries seq_num_V 0. */
@@ -258,6 +273,13 @@ static int tx_receiver_list(struct dcp_hdcp_tx *tx)
 		      count * HDCP_2_2_RECEIVER_ID_LEN);
 	if (ret)
 		return ret;
+	for (i = 0; i < count; i++) {
+		if (!dcp_hdcp_receiver_id_valid(tx->ids +
+						i * HDCP_2_2_RECEIVER_ID_LEN)) {
+			tx->step = "check Receiver ID list";
+			return -EPROTO;
+		}
+	}
 	ret = tx_revocation(tx, tx->ids, count);
 	if (ret)
 		return ret;

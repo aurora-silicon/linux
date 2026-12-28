@@ -52,6 +52,8 @@ static const char j516[] = "apple,panel-j516";	/* J516S, J516C, J516M */
 static const char j514[] = "apple,panel-j514";	/* J514S, J514C, J514M */
 static const char j613[] = "apple,panel-j613";
 static const char j615[] = "apple,panel-j615";
+static const char j433[] = "apple,panel-j433";
+static const char j434[] = "apple,panel-j434";
 static const char j504[] = "apple,panel-j504";
 
 static void v14_board_j516c(struct kunit *test)
@@ -199,6 +201,11 @@ static void v14_board_swap_timestamps(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t6030_b->swap_timestamps);
 	KUNIT_EXPECT_FALSE(test, j613_b->swap_timestamps);
 	KUNIT_EXPECT_TRUE(test, j504_b->swap_timestamps);
+	j613_b = board_for("apple,t8122-dcp", j433, &known);
+	KUNIT_ASSERT_NOT_NULL(test, j613_b);
+	KUNIT_EXPECT_FALSE(test, j613_b->swap_timestamps);
+	KUNIT_EXPECT_FALSE(test, j613_b->promotion);
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j613_b, false));
 
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j516c_b, false));
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j514c_b, false));
@@ -257,7 +264,7 @@ static void v14_swap_timestamps_encoding(struct kunit *test)
 /*
  * J504 (14" M3 MacBook Pro): the J613 image on the T8122 DCP, its own 3024x1964
  * ProMotion panel, the qualified level block (brightness) and stamped swaps, selected by
- * the DCP's panel node (apple,panel-j504). The other T8122 Macs (J433, J434) have no record.
+ * the DCP's panel node (apple,panel-j504).
  */
 static void v14_board_j504(struct kunit *test)
 {
@@ -283,10 +290,12 @@ static void v14_board_j504(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(b, false));
 
-	/* The T8122 iMacs (J433, J434) have no panel node under the DCP: no record. */
+	/* A missing panel child is still refused. J434 is a different panel. */
 	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", NULL, &known));
 	KUNIT_EXPECT_TRUE(test, known);
 	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", j514, &known));
+	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", j434, &known));
+	KUNIT_EXPECT_TRUE(test, known);
 	/* Each Air gets its own record by its panel. */
 	b = board_for("apple,t8122-dcp", j615, &known);
 	KUNIT_ASSERT_NOT_NULL(test, b);
@@ -336,8 +345,48 @@ static void v14_boot_panel_height(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1080, 0, 0, false), 1080);
 }
 
+/*
+ * J433 (24-inch M3 iMac): the J613 image, 4480x2520, 60 Hz, no timestamps.
+ * The live panel node is apple,panel-j433. J434 must not share it.
+ */
+static void v14_board_j433(struct kunit *test)
+{
+	const struct dcp_v14_board *b, *air;
+	bool known;
+
+	b = board_for("apple,t8122-dcp", j433, &known);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	KUNIT_EXPECT_TRUE(test, known);
+	air = board_for("apple,t8122-dcp", j613, &known);
+	KUNIT_ASSERT_NOT_NULL(test, air);
+	KUNIT_EXPECT_PTR_NE(test, b, air);
+	KUNIT_EXPECT_STREQ(test, b->name, "J433");
+	KUNIT_EXPECT_STREQ(test, b->panel, j433);
+	KUNIT_EXPECT_STREQ(test, b->debugfs, "dcp-j433");
+	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t8122-handoff");
+	KUNIT_EXPECT_STREQ(test, b->firmware_uuid, J613_DCP_IMAGE);
+	KUNIT_EXPECT_EQ(test, b->panel_width, 4480);
+	KUNIT_EXPECT_EQ(test, b->panel_height, 2520);
+	KUNIT_EXPECT_FALSE(test, b->promotion);
+	KUNIT_EXPECT_TRUE(test, b->log_bringup);
+	KUNIT_EXPECT_FALSE(test, b->swap_timestamps);
+	KUNIT_EXPECT_TRUE(test, b->panel_nits);
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J613_DCP_IMAGE));
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(b, false));
+	/* The 4x USB-C iMac names a different panel and stays refused. */
+	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", j434, &known));
+	KUNIT_EXPECT_TRUE(test, known);
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j433, &known));
+	/* No notch: the boot framebuffer height is the panel height. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(2520, 0, 2520, false), 2520);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(2520, 0, 2520, true), 2520);
+}
+
 static struct kunit_case v14_board_cases[] = {
 	KUNIT_CASE(v14_boot_panel_height),
+	KUNIT_CASE(v14_board_j433),
 	KUNIT_CASE(v14_board_j504),
 	KUNIT_CASE(v14_board_j516c),
 	KUNIT_CASE(v14_board_j514c),

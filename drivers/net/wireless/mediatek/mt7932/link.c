@@ -907,8 +907,9 @@ report:
 	outcome = mt7932_connect_report(roam, cancelled, ret, reason);
 	WRITE_ONCE(m->roam_moving, false);
 	WRITE_ONCE(m->roam_landed, outcome.landed);
-	if (roam && ret) {
-		netif_carrier_off(m->netdev);
+	if (ret) {
+		if (roam)
+			netif_carrier_off(m->netdev);
 		mt_reg_apply_deferred_locked(m);
 	}
 	m->connect_publishing = true;
