@@ -2654,6 +2654,38 @@ static void ave_fmt_hevc_8k_test(struct kunit *test)
 	ave_fmt_hevc_8k(test, ave_fmt_8k_variant(test->priv));
 }
 
+static void ave_fmt_hevc_8k_t8142_test(struct kunit *test)
+{
+	ave_fmt_hevc_8k(test, &ave_t8142);
+}
+
+/* A client that asks for the most of everything gets eight frames and two outputs. */
+static void ave_fmt_8k_buffers_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, 0, 0);
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_P010, 8192, 4352);
+	struct v4l2_m2m_ctx *m2m = t->ctx.fh.m2m_ctx;
+
+	t->ave.variant = &ave_t8142;
+	KUNIT_ASSERT_TRUE(test, ave_main10_supported(&t->ave));
+	ave_fmt_negotiate(test, &cap, 0);
+	out.fmt.pix_mp.plane_fmt[0].bytesperline = U32_MAX;
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_ASSERT_EQ(test, out.fmt.pix_mp.height, 4352);
+	KUNIT_EXPECT_EQ(test, out.fmt.pix_mp.plane_fmt[0].bytesperline, 16384);
+	cap.fmt.pix_mp.plane_fmt[0].sizeimage = U32_MAX;
+	ave_fmt_negotiate(test, &cap, 0);
+	KUNIT_ASSERT_EQ(test, cap.fmt.pix_mp.height, 4352);
+	KUNIT_EXPECT_EQ(test, roundup_pow_of_two(cap.fmt.pix_mp.plane_fmt[0].sizeimage), SZ_128M);
+
+	ave_fmt_reqbufs(test, out.type, VIDEO_MAX_FRAME);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(v4l2_m2m_get_vq(m2m, out.type)),
+			AVE_MAX_SLOTS + 1);
+	ave_fmt_reqbufs(test, cap.type, VIDEO_MAX_FRAME);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(v4l2_m2m_get_vq(m2m, cap.type)), 2);
+}
+
 /*
  * A client's padding must not take the DART window: whatever stride it asks
  * for, the OUTPUT buffers of one 8K stream stay within 1.5 GiB of it. A frame
@@ -2852,6 +2884,8 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_capture_size_test),
 	KUNIT_CASE(ave_fmt_oversized_test),
 	KUNIT_CASE(ave_fmt_hevc_8k_test),
+	KUNIT_CASE(ave_fmt_hevc_8k_t8142_test),
+	KUNIT_CASE(ave_fmt_8k_buffers_test),
 	KUNIT_CASE(ave_fmt_8k_stride_test),
 	KUNIT_CASE(ave_fmt_coded_room_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
