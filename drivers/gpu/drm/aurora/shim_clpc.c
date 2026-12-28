@@ -267,6 +267,13 @@ bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx)
 	return ctx && ctx->gpu;
 }
 
+void aurora_shim_clpc_set_core_probe(struct aurora_clpc_ctx *ctx,
+				     bool (*powered)(void *), void *data)
+{
+	if (ctx)
+		apple_clpc_gpu_set_core_probe(ctx->gpu, powered, data);
+}
+
 u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
 				     u32 *max_level)
 {

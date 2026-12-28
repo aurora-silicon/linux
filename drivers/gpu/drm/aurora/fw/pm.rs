@@ -567,6 +567,15 @@ impl Drop for AutoPmHold<'_> {
     }
 }
 
+/// # Safety
+///
+/// `data` points to the mapped, always-on SGX core P-state word.
+unsafe extern "C" fn cores_powered(data: *mut c_void) -> bool {
+    // SAFETY: registration checks the mapping and drains readers before taking it offline.
+    let word = unsafe { core::ptr::read_volatile(data.cast::<u32>()) };
+    word & regs::SGX_CORE_PSTATE_MASK != 0
+}
+
 impl Firmware {
     /// The always-on GPU performance state; zero while the GPU is powered off (or unmapped).
     pub(super) fn gpu_pstate(&self) -> u32 {
@@ -1179,6 +1188,7 @@ impl Firmware {
             core::mem::replace(&mut *slot, ctx)
         };
         if let Some(prev) = prev {
+            prev.clear_core_probe();
             shim::clpc_set_power_mw(prev.raw(), 0);
             shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false);
             shim::clpc_quiesce(prev.raw());
@@ -1207,6 +1217,16 @@ impl Firmware {
                         self.spec.light_effort(&mhz[..len]), Ordering::Release,
                     );
                     shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.has_demand_effort());
+                    if !self.sgx_base.is_null()
+                        && self.sgx_size >= (regs::SGX_CORE_PSTATE + 4) as u64
+                    {
+                        // SAFETY: same always-on word as gpu_pstate(). Stage A and
+                        // set_clpc_ctx() withdraw the probe before power loss or teardown.
+                        unsafe {
+                            let reg = self.sgx_base.add(regs::SGX_CORE_PSTATE);
+                            cur.set_core_probe(cores_powered, reg.cast());
+                        }
+                    }
                 }
             }
         }

@@ -319,6 +319,11 @@ extern "C" {
     ) -> c_int;
     fn aurora_shim_clpc_get(dev: *mut bindings::device, out: *mut *mut ClpcCtx) -> c_int;
     fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
+    fn aurora_shim_clpc_set_core_probe(
+        ctx: *mut ClpcCtx,
+        powered: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+        data: *mut c_void,
+    );
     fn aurora_shim_clpc_power_cap_level(ctx: *const ClpcCtx, max_level: *mut u32) -> u32;
     fn aurora_shim_clpc_power_cap(ctx: *mut ClpcCtx) -> u32;
     fn aurora_shim_clpc_profile(ctx: *const ClpcCtx) -> u32;
@@ -1897,6 +1902,24 @@ impl ClpcGuard {
         // SAFETY: `dev` is a valid platform device pointer during probe.
         to_result(unsafe { aurora_shim_clpc_get(dev, &mut ctx) })?;
         Ok(Self(ctx))
+    }
+
+    /// # Safety
+    ///
+    /// The callback runs with IRQs disabled. Its data must stay readable until
+    /// `clear_core_probe` returns or this guard is dropped.
+    pub(crate) unsafe fn set_core_probe(
+        &self,
+        powered: unsafe extern "C" fn(*mut c_void) -> bool,
+        data: *mut c_void,
+    ) {
+        // SAFETY: caller guarantees the callback lifetime. The shim accepts a null context.
+        unsafe { aurora_shim_clpc_set_core_probe(self.0, Some(powered), data) };
+    }
+
+    pub(crate) fn clear_core_probe(&self) {
+        // SAFETY: CLPC serializes removal with the last read of the status register.
+        unsafe { aurora_shim_clpc_set_core_probe(self.0, None, core::ptr::null_mut()) };
     }
 
     #[inline]

@@ -315,6 +315,8 @@ int aurora_shim_adt_read_gpu_opps(u32 *freq_mhz, u32 *aux_freq_mhz,
 /* shim_clpc.c: CLPC, thermal zones, fans and CPU frequency floors */
 int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_set_core_probe(struct aurora_clpc_ctx *ctx,
+				     bool (*powered)(void *), void *data);
 u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
 				     u32 *max_level);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,

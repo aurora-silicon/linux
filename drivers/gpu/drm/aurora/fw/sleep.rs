@@ -316,8 +316,10 @@ impl Firmware {
             st.reset();
             self.m5_effort_fast.invalidate();
         }
+        let _set_guard = self.clpc_set_lock.lock();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
+            ctx.clear_core_probe();
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
         }
     }
@@ -337,7 +339,10 @@ impl Firmware {
             self.classic_wake_all_waiters();
             return;
         }
-        self.restore_clpc_effort();
+        {
+            let _set_guard = self.clpc_set_lock.lock();
+            self.restore_clpc_effort();
+        }
         for work in [&self.feed_work, &self.sksm_event_work, &self.event_pass_work] {
             shim::work_enable(load_ptr(work));
         }
