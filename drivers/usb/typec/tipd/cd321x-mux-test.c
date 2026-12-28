@@ -727,6 +727,16 @@ static void cd321x_mux_router_io_test(struct kunit *test)
 	cd321x_mux_router_error(test, -EIO);
 }
 
+static void cd321x_mux_router_busy_test(struct kunit *test)
+{
+	cd321x_mux_router_error(test, -EBUSY);
+}
+
+static void cd321x_mux_router_nodev_test(struct kunit *test)
+{
+	cd321x_mux_router_error(test, -ENODEV);
+}
+
 static void cd321x_mux_keep_host_test(struct kunit *test)
 {
 	struct cd321x_mux_test *t = cd321x_mux_test_port(test, false);
@@ -1575,6 +1585,8 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_late_peer_test),
 	KUNIT_CASE(cd321x_mux_router_timeout_test),
 	KUNIT_CASE(cd321x_mux_router_io_test),
+	KUNIT_CASE(cd321x_mux_router_busy_test),
+	KUNIT_CASE(cd321x_mux_router_nodev_test),
 	KUNIT_CASE(cd321x_mux_held_past_budget_test),
 	KUNIT_CASE(cd321x_mux_held_backs_off_test),
 	KUNIT_CASE(cd321x_mux_held_event_takes_over_test),

@@ -1383,7 +1383,8 @@ out:
 	 * The same errors from the mux still need normal recovery.
 	 */
 	if (tbt_switch_data.state != TYPEC_THUNDERBOLT_SWITCH_OFF &&
-	    (ret == -ENOLINK || ret == -EIO || ret == -ETIMEDOUT))
+	    (ret == -ENOLINK || ret == -EIO || ret == -ETIMEDOUT ||
+	     ret == -ENODEV || ret == -EBUSY))
 		*router_error = true;
 	/* Clear data since it's no longer used after typec_mux_set and points to the stack */
 	cd321x->state.data = NULL;
