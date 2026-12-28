@@ -2479,6 +2479,11 @@ static void pmgr_ps_idle_bridge_off_guard_test(struct kunit *test)
 }
 
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
+static bool pmgr_ps_test_is_t8103_false(void)
+{
+	return false;
+}
+
 static bool pmgr_ps_test_is_t8103_true(void)
 {
 	return true;
@@ -2527,6 +2532,8 @@ static void pmgr_ps_t8103_idle_bridge_addr_test(struct kunit *test)
 	pmgr_ps_test_cs_apply(test, tree);
 
 	/* Non-T8103 machines with fallback apple,t8103-pmgr-pwrstate must return 0. */
+	kunit_activate_static_stub(test, apple_pmgr_is_t8103_machine,
+				   pmgr_ps_test_is_t8103_false);
 	KUNIT_EXPECT_EQ(test,
 			apple_pmgr_t8103_idle_bridge_addr(n_disp0, APPLE_PMGR_T8103_DISP0_FE,
 							  "disp0_fe"),

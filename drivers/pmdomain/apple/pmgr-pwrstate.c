@@ -239,6 +239,7 @@ static void apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 				APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET |
 				APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_BUSY;
 	bool restore_auto = false;
+	bool wrote = false;
 	u32 reg, cur, val;
 
 	if (!ps->idle_bridge)
@@ -274,27 +275,39 @@ static void apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 
 	/* Enable the AFC/AIU idle masks before the master bridge gate (+0x400). */
 	val = readl(ps->idle_bridge + APPLE_PMGR_BRIDGE_IDLE_EN);
-	if ((val & APPLE_PMGR_BRIDGE_IDLE_EN_MASK) != APPLE_PMGR_BRIDGE_IDLE_EN_MASK)
+	if ((val & APPLE_PMGR_BRIDGE_IDLE_EN_MASK) != APPLE_PMGR_BRIDGE_IDLE_EN_MASK) {
 		writel(val | APPLE_PMGR_BRIDGE_IDLE_EN_MASK,
 		       ps->idle_bridge + APPLE_PMGR_BRIDGE_IDLE_EN);
+		wrote = true;
+	}
 
 	val = readl(ps->idle_bridge + APPLE_PMGR_BRIDGE_CH_IDLE);
-	if (!(val & APPLE_PMGR_BRIDGE_CH_IDLE_EN))
+	if (!(val & APPLE_PMGR_BRIDGE_CH_IDLE_EN)) {
 		writel(val | APPLE_PMGR_BRIDGE_CH_IDLE_EN,
 		       ps->idle_bridge + APPLE_PMGR_BRIDGE_CH_IDLE);
+		wrote = true;
+	}
 
 	val = readl(ps->idle_bridge + APPLE_PMGR_BRIDGE_CTL);
-	if ((val & APPLE_PMGR_BRIDGE_CTL_MASK) != APPLE_PMGR_BRIDGE_CTL_VAL)
+	if ((val & APPLE_PMGR_BRIDGE_CTL_MASK) != APPLE_PMGR_BRIDGE_CTL_VAL) {
 		writel((val & ~APPLE_PMGR_BRIDGE_CTL_MASK) | APPLE_PMGR_BRIDGE_CTL_VAL,
 		       ps->idle_bridge + APPLE_PMGR_BRIDGE_CTL);
+		wrote = true;
+	}
 
-	if (restore_auto) {
-		/* Complete bridge writes before re-enabling hardware auto-PM. */
+	/*
+	 * Complete bridge MMIO writes at the bridge endpoint before either
+	 * this helper or its caller writes APPLE_PMGR_AUTO_ENABLE to the
+	 * separate PMGR MMIO peripheral.
+	 */
+	if (wrote) {
 		mb();
 		readl(ps->idle_bridge + APPLE_PMGR_BRIDGE_CTL);
+	}
+
+	if (restore_auto)
 		regmap_write(ps->regmap, ps->offset,
 			     reg | APPLE_PMGR_AUTO_ENABLE);
-	}
 }
 
 /* Requires sleepable context; PMGR domains are leaf providers. */
