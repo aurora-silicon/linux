@@ -170,8 +170,9 @@ impl Vm {
             && self.asid() != 0
             && !self.is_faulted()
             && crate::fence::now_ns() < deadline
+            /* Let KICK attach failed fences to out_syncs if the GPU stopped. */
+            && asids.check().is_ok()
         {
-            asids.check()?;
             if kernel::current!().signal_pending() { return Err(ERESTARTSYS); }
             fsleep(Delta::from_micros(500));
         }

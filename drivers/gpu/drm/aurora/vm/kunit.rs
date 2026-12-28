@@ -1066,6 +1066,8 @@ pub(crate) mod asid_tests {
         now: Cell<u64>,
         /// What ends the wait for an ASID (`AsidSource::check`).
         pub(crate) stopped: Cell<Option<Error>>,
+        wait_ms: u32,
+        checks: Cell<u32>,
         ddev: UnregisteredDevice<AuroraDrmDriver>,
         parent: Parent,
     }
@@ -1086,6 +1088,8 @@ pub(crate) mod asid_tests {
                 pick: Cell::new((u64::MAX, 0)),
                 now: Cell::new(1),
                 stopped: Cell::new(None),
+                wait_ms: 0,
+                checks: Cell::new(0),
                 ddev: UnregisteredDevice::new(parent.device(), Ok(()))?,
                 parent,
             })
@@ -1218,11 +1222,12 @@ pub(crate) mod asid_tests {
         }
 
         fn check(&self) -> Result {
+            self.0.checks.set(self.0.checks.get() + 1);
             self.0.stopped.get().map_or(Ok(()), Err)
         }
 
         fn wait_ms(&self) -> u32 {
-            0
+            self.0.wait_ms
         }
     }
 
@@ -1358,6 +1363,25 @@ pub(crate) mod asid_tests {
         assert!(vm.asid() != 0 && !vm.asid_turn_over());
         drop(waiter);
         assert_eq!(waiters.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_yield_on_stopped_gpu_leaves_error_to_kick() -> Result {
+        let mut rig = Rig::all_busy()?;
+        /* Give the wait a real deadline so the firmware check runs. */
+        rig.wait_ms = 1_000;
+        let vm = &rig.clients[0].vm;
+        let _waiter = AsidWaiter::new(&rig.uat.asid_waiters);
+        for stopped in [EIO, ENODEV] {
+            vm.asid_since.store(0, Ordering::Relaxed);
+            assert!(vm.asid_turn_over());
+            rig.stopped.set(Some(stopped));
+            /* Only KICK can report the error to the caller's out_syncs. */
+            assert_eq!(vm.yield_asid(&TestAsids(&rig, 1)).err(), None);
+            assert_eq!(rig.checks.replace(0), 1);
+            assert!(vm.asid_since.load(Ordering::Relaxed) != 0);
+        }
         Ok(())
     }
 
