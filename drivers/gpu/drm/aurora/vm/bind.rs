@@ -450,6 +450,9 @@ impl Vm {
         drop(prep_nodes);
         drop(evicted_ts);
         drop(dropped);
+        if res.is_ok() {
+            self.last_bind.store(shim::timer_counter(), Ordering::Relaxed);
+        }
         stage(8, 0, Some(&res));
         res
     }

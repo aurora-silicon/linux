@@ -43,6 +43,9 @@ mod classic_compute;
 mod classic_render;
 mod mappings;
 mod residency;
+pub(crate) use residency::ProactiveIdleStep;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) use residency::{idle_elapsed_ticks, proactive_idle_remaining_ms};
 mod tier3;
 mod wn;
 #[cfg(CONFIG_KUNIT = "y")]
@@ -379,6 +382,7 @@ pub(crate) struct Vm {
     active_queues: AtomicU32,
     residency: Residency,
     last_submit: AtomicU64,
+    last_bind: AtomicU64,
     ledger: Arc<gem::Ledger>,
     file_mem: Arc<gem::FileMem>,
     quarantined: AtomicBool,
@@ -530,6 +534,7 @@ impl Vm {
                 active_queues: AtomicU32::new(0),
                 residency: Residency::new(),
                 last_submit: AtomicU64::new(0),
+                last_bind: AtomicU64::new(shim::timer_counter()),
                 ledger: ledger.clone(),
                 file_mem: file_mem.clone(),
                 quarantined: AtomicBool::new(false),

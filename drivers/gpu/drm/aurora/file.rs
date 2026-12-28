@@ -8,7 +8,8 @@
 //!   - `KICK`: brief per-file lookup lock -> drop -> per-queue `Mutex`.
 //!   - ZERO global device mutex on any ioctl hot path.
 
-use core::sync::atomic::Ordering;
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::bindings;
 use kernel::drm;
 use kernel::drm::gem::BaseObject;
@@ -28,7 +29,7 @@ use crate::fence::{
 use crate::fw::Firmware;
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
-use crate::vm::{OpenPairStep, Vm};
+use crate::vm::{OpenPairStep, ProactiveIdleStep, Vm};
 
 const MAX_VM_BIND_OPS: usize = 1024;
 const MAX_KICK_SYNCS: usize = 4096;
@@ -559,28 +560,155 @@ impl Drop for IdleShrinker {
     }
 }
 
-/// The device's VMs whose memory can be reclaimed, by the OS shrinker or before an allocation.
+/// Inactivity window before proactively unpinning an idle VM's private GEM BOs off
+/// `Unevictable` LRU. Long enough that active games, compositors, and interactive apps
+/// never trip it, while idle boot daemons shed their pinned shmem pages promptly.
+const PROACTIVE_IDLE_UNPIN_MS: u64 = 10_000;
+/// Short continuation delay when an idle VM hits the per-pass victim cap (`MAX_VICTIMS_PER_VM`).
+const PROACTIVE_IDLE_CONTINUE_MS: u32 = 250;
+
+/// Proactive background idle-VM unpinner across all chip generations.
+struct IdleUnpinner {
+    candidates: Candidates,
+    fw: Arc<Firmware>,
+    ledger: Arc<gem::Ledger>,
+    armed: AtomicBool,
+    work: *mut crate::shim::DelayedWorkCtx,
+}
+
+// SAFETY: `work` points to a heap-allocated `aurora_dwork_ctx` cancelled and destroyed in `Drop`
+// before `self` is freed; all other fields are `Arc` or atomic.
+unsafe impl Send for IdleUnpinner {}
+// SAFETY: `arm` uses only atomics and thread-safe workqueue scheduling; callback reads immutable
+// `Arc`s and synchronized state.
+unsafe impl Sync for IdleUnpinner {}
+
+impl IdleUnpinner {
+    fn new(
+        candidates: Candidates,
+        fw: Arc<Firmware>,
+        ledger: Arc<gem::Ledger>,
+    ) -> Result<KBox<Self>> {
+        let mut owner = KBox::new(
+            Self {
+                candidates,
+                fw,
+                ledger,
+                armed: AtomicBool::new(false),
+                work: core::ptr::null_mut(),
+            },
+            GFP_KERNEL,
+        )?;
+        let ctx = core::ptr::from_ref(&*owner).cast_mut().cast::<c_void>();
+        let work = crate::shim::delayed_work_alloc(Self::run_work, ctx);
+        if work.is_null() {
+            return Err(ENOMEM);
+        }
+        owner.work = work;
+        Ok(owner)
+    }
+
+    #[inline]
+    fn arm(&self) {
+        if !self.armed.load(Ordering::Acquire) && !self.armed.swap(true, Ordering::AcqRel) {
+            let _ = crate::shim::delayed_work_arm(self.work, PROACTIVE_IDLE_UNPIN_MS as u32);
+        }
+    }
+
+    fn run(&self) {
+        self.armed.store(false, Ordering::Release);
+        if self.ledger.held_bytes() == 0 || !self.fw.is_healthy() || self.fw.stopped() {
+            return;
+        }
+        let mut snapshot = KVec::new();
+        {
+            let list = self.candidates.lock();
+            for (vm, queues) in list.iter() {
+                if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() {
+                    break;
+                }
+            }
+        }
+        let mut next_delay: Option<u32> = None;
+        for (vm, queues) in snapshot.iter() {
+            let step = vm.reclaim_proactive_idle(
+                PROACTIVE_IDLE_UNPIN_MS,
+                gem::SHRINK_BO_BYTES,
+                |attached| queues_drained(&self.fw, vm, queues, attached),
+            );
+            let step_delay = match step {
+                ProactiveIdleStep::Dormant => None,
+                ProactiveIdleStep::Continue => Some(PROACTIVE_IDLE_CONTINUE_MS),
+                ProactiveIdleStep::Wait(ms) => Some(ms),
+            };
+            if let Some(d) = step_delay {
+                next_delay = Some(next_delay.map_or(d, |cur| cur.min(d)));
+            }
+        }
+        if let Some(delay) = next_delay {
+            self.armed.store(true, Ordering::Release);
+            let _ = crate::shim::delayed_work_mod(self.work, delay);
+        }
+    }
+
+    /// Delayed work callback.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must point to this live `IdleUnpinner` allocation, kept valid until
+    /// `Drop` cancels and destroys `self.work`.
+    unsafe extern "C" fn run_work(ctx: *mut c_void) {
+        // SAFETY: `Drop` synchronously cancels the delayed work before freeing `IdleUnpinner`.
+        let owner = unsafe { &*(ctx as *const Self) };
+        owner.run();
+    }
+}
+
+impl Drop for IdleUnpinner {
+    fn drop(&mut self) {
+        if !self.work.is_null() {
+            crate::shim::delayed_work_cancel(self.work);
+            crate::shim::delayed_work_destroy(self.work);
+        }
+    }
+}
+
+/// The device's VMs whose memory can be reclaimed, by the OS shrinker, proactively when idle,
+/// or before an allocation.
 pub(crate) struct IdleVms {
     candidates: Candidates,
     _shrinker: Option<KBox<IdleShrinker>>,
+    unpinner: Option<KBox<IdleUnpinner>>,
 }
 
 impl IdleVms {
     pub(crate) fn new(fw: Arc<Firmware>, ledger: Arc<gem::Ledger>) -> Result<Self> {
         let candidates = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
         /* Without a capacity, submits do not hold the VM's residency, which the trim relies on. */
-        let shrinker = if ledger.capacity != 0 {
+        let (shrinker, unpinner) = if ledger.capacity != 0 {
             if fw.spec().is_classic() {
                 fw.set_idle_vms(candidates.clone());
             }
-            Some(IdleShrinker::new(candidates.clone(), fw, ledger)?)
+            let shrinker = IdleShrinker::new(candidates.clone(), fw.clone(), ledger.clone())?;
+            let unpinner = IdleUnpinner::new(candidates.clone(), fw, ledger)?;
+            (Some(shrinker), Some(unpinner))
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
             candidates,
             _shrinker: shrinker,
+            unpinner,
         })
+    }
+
+    /// Arm the background idle-VM unpinner after a VM binds or submits work.
+    /// Fast path is a single atomic load once armed.
+    #[inline]
+    pub(crate) fn note_activity(&self) {
+        if let Some(ref unpinner) = self.unpinner {
+            unpinner.arm();
+        }
     }
 
     fn snapshot_candidates(&self) -> KVec<(Arc<Vm>, Queues)> {
@@ -1083,6 +1211,7 @@ impl AuroraFile {
                 crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
             }
             vm.bind_batch(bound_dev, ops)?;
+            reg.idle.note_activity();
             return Ok(0);
         }
 
@@ -1115,6 +1244,7 @@ impl AuroraFile {
             crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
         }
         vm.bind_batch(bound_dev, &ops)?;
+        reg.idle.note_activity();
         Ok(0)
     }
 
@@ -1217,6 +1347,7 @@ impl AuroraFile {
                     args.bind_prot,
                     false,
                 )?;
+                reg.idle.note_activity();
             }
         }
 
@@ -1485,12 +1616,15 @@ impl AuroraFile {
     /* 11. DRM_IOCTL_AURORA_KICK (32-byte doorbell, zero global lock) */
     pub(crate) fn kick(
         dev: &AuroraDrmDevice<drm::Registered>,
-        _reg: &AuroraRegData<'_>,
+        reg: &AuroraRegData<'_>,
         args: &mut uapi::drm_aurora_kick,
         file: &drm::File<Self>,
     ) -> Result<u32> {
         crate::shim::trace_kick(0, args.queue_id, args.out_sync_count, 0);
         let res = Self::kick_inner(dev, args, file);
+        if res.is_ok() {
+            reg.idle.note_activity();
+        }
         let err = match &res {
             Ok(_) => 0,
             Err(e) => e.to_errno(),
@@ -1644,5 +1778,39 @@ mod tests {
         drop(slots);
         assert_eq!(reaper.flush(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn test_proactive_idle_elapsed_and_delay() {
+        use crate::vm::{idle_elapsed_ticks, proactive_idle_remaining_ms};
+        const FREQ: u64 = 24_000_000;
+        // Client that only bound BOs and never submitted (last_submit == 0) uses last_bind.
+        assert_eq!(idle_elapsed_ticks(10 * FREQ, 0, 2 * FREQ), 8 * FREQ);
+        // Client that submitted more recently than its last bind measures from last_submit.
+        assert_eq!(idle_elapsed_ticks(20 * FREQ, 18 * FREQ, 5 * FREQ), 2 * FREQ);
+        // Client that bound more recently than its last submit measures from last_bind.
+        assert_eq!(idle_elapsed_ticks(20 * FREQ, 5 * FREQ, 19 * FREQ), FREQ);
+
+        // Remaining delay clamps to [1_000, min_idle_ms] until threshold is reached, then 0.
+        assert_eq!(
+            proactive_idle_remaining_ms(0, FREQ, PROACTIVE_IDLE_UNPIN_MS),
+            10_000
+        );
+        assert_eq!(
+            proactive_idle_remaining_ms(6 * FREQ, FREQ, PROACTIVE_IDLE_UNPIN_MS),
+            4_000
+        );
+        assert_eq!(
+            proactive_idle_remaining_ms(9 * FREQ + FREQ / 2, FREQ, PROACTIVE_IDLE_UNPIN_MS),
+            1_000
+        );
+        assert_eq!(
+            proactive_idle_remaining_ms(10 * FREQ, FREQ, PROACTIVE_IDLE_UNPIN_MS),
+            0
+        );
+        assert_eq!(
+            proactive_idle_remaining_ms(25 * FREQ, FREQ, PROACTIVE_IDLE_UNPIN_MS),
+            0
+        );
     }
 }
