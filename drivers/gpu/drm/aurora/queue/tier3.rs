@@ -3,6 +3,7 @@
 //! Tier 3 (G13/G14 v27.2) command submission and deferred backlog.
 
 use super::*;
+use crate::v27_2_rt::Tier3Wait;
 
 impl Queue {
     #[inline(never)]
@@ -77,6 +78,7 @@ impl Queue {
     }
 
     pub(super) fn resolve_tier3_deferred_many(
+        deferred_ok: &AtomicU32,
         d: Deferred,
         active: &[Option<Fence>],
         err: Option<Error>,
@@ -92,7 +94,7 @@ impl Queue {
             leaves[n] = f.raw();
             n += 1;
         }
-        shim::out_resolve(&out, &leaves[..n], err);
+        resolve_deferred_output(deferred_ok, &out, &leaves[..n], err);
     }
 
     pub(super) fn tier3_compute_waits_prior_render(cmd: &DecodedCmd) -> bool {
@@ -198,7 +200,7 @@ impl Queue {
                 if let Some(ts) = ts_node {
                     let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
                 }
-                return Ok(Tier3Submit::Wait(wf));
+                return Ok(Tier3Submit::wait_for_dependency(wf));
             }
             let mut sticky_qi = g
                 .tier3_comp_fence
@@ -226,7 +228,7 @@ impl Queue {
                         if let Some(ts) = ts_node {
                             let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
                         }
-                        return Ok(Tier3Submit::Wait(f.clone()));
+                        return Ok(Tier3Submit::wait_for_dependency(f.clone()));
                     }
                 }
             }
@@ -269,7 +271,7 @@ impl Queue {
                     if let Some(ts) = ts_node {
                         let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
                     }
-                    return Ok(Tier3Submit::Wait(f.clone()));
+                    return Ok(Tier3Submit::wait_for_dependency(f.clone()));
                 }
             }
             if Self::tier3_render_waits_prior_compute(cmd) {
@@ -290,7 +292,7 @@ impl Queue {
                         if let Some(ts) = ts_node {
                             let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
                         }
-                        return Ok(Tier3Submit::Wait(f.clone()));
+                        return Ok(Tier3Submit::wait_for_dependency(f.clone()));
                     }
                 }
             }
@@ -355,6 +357,7 @@ impl Queue {
             g.backlog[0].trim();
             return Ok(TIER3_EMPTY_BACKLOG_NEXT);
         };
+        let deferred_ok = self.vm.deferred_ok();
         if g.destroyed || self.vm.is_faulted() || !self.fw.is_healthy() {
             let err = if g.destroyed {
                 ENODEV
@@ -364,23 +367,16 @@ impl Queue {
                 EIO
             };
             drop(g);
-            Self::resolve_tier3_deferred_many(d, &[], Some(err));
+            Self::resolve_tier3_deferred_many(deferred_ok, d, &[], Some(err));
             return Ok(Next::Done);
         }
-        if let Some(g_f) = d.gate.take() {
-            if shim::fence_is_signaled(g_f.raw()) {
-                if shim::fence_error(g_f.raw()) < 0 {
-                    d.failed = true;
-                }
-            } else {
-                d.gate = Some(g_f.clone());
-                g.backlog[0].put_back(d);
-                return Ok(Next::Wait(g_f));
-            }
+        if let Some(f) = pending_gate(&mut d.gate, d.gate_fails, &mut d.failed) {
+            g.backlog[0].put_back(d);
+            return Ok(Next::Wait(f));
         }
         if d.failed {
             drop(g);
-            Self::resolve_tier3_deferred_many(d, &[], Some(ECANCELED));
+            Self::resolve_tier3_deferred_many(deferred_ok, d, &[], Some(ECANCELED));
             return Ok(Next::Done);
         }
         let d_no_query = deferred_no_query_access(d.no_query_access, &d.cmds[d.next..]);
@@ -412,7 +408,7 @@ impl Queue {
                 }
                 if d.failed {
                     drop(g);
-                    Self::resolve_tier3_deferred_many(d, &[], Some(ECANCELED));
+                    Self::resolve_tier3_deferred_many(deferred_ok, d, &[], Some(ECANCELED));
                     return Ok(Next::Done);
                 }
                 (
@@ -452,9 +448,10 @@ impl Queue {
                     if pending_db != 0 {
                         self.fw.arm_progress_watchdog();
                     }
-                    d.gate = Some(wf.clone());
+                    d.gate = Some(wf.fence.clone());
+                    d.gate_fails = wf.gate_fails;
                     g.backlog[0].put_back(d);
-                    return Ok(Next::Wait(wf));
+                    return Ok(Next::Wait(wf.fence));
                 }
                 Ok(Tier3Submit::Retry | Tier3Submit::ExpandRenderScratch) => {
                     if clpc_submitted > 1 {
@@ -476,7 +473,7 @@ impl Queue {
                         self.fw.arm_progress_watchdog();
                     }
                     drop(g);
-                    Self::resolve_tier3_deferred_many(d, &[], Some(e));
+                    Self::resolve_tier3_deferred_many(deferred_ok, d, &[], Some(e));
                     return Ok(Next::Done);
                 }
             }
@@ -490,7 +487,7 @@ impl Queue {
         }
         let (active, n) = Self::tier3_collect_out_fences(&g, last_fence, &ext_fences);
         drop(g);
-        Self::resolve_tier3_deferred_many(d, &active[..n], db_res.err());
+        Self::resolve_tier3_deferred_many(deferred_ok, d, &active[..n], db_res.err());
         Ok(Next::Done)
     }
 
@@ -501,7 +498,7 @@ impl Queue {
         g: &mut QueueInner,
         cmds: &[DecodedCmd],
         start_idx: usize,
-        gate: Option<Fence>,
+        gate: Option<Tier3Wait>,
         mut waits: KVec<Fence>,
         inputs: KVec<Fence>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
@@ -525,8 +522,8 @@ impl Queue {
         let d = Deferred {
             waits,
             inputs: KVec::new(),
-            gate,
-            gate_fails: false,
+            gate_fails: gate.as_ref().is_some_and(|wait| wait.gate_fails),
+            gate: gate.map(|wait| wait.fence),
             failed: false,
             no_query_access: kick_no_query_access,
             cmds: rem_cmds,
@@ -638,7 +635,7 @@ impl Queue {
             None => scratch.decoded.cmds.as_slice(),
         };
 
-        let mut defer_from: Option<(usize, Option<Fence>)> = None;
+        let mut defer_from: Option<(usize, Option<Tier3Wait>)> = None;
         let mut any_submitted = false;
         let mut last_fence: Option<Fence> = None;
         let mut exec_res: Result = Ok(());
