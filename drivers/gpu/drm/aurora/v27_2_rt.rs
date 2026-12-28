@@ -5575,16 +5575,19 @@ impl Tier3Runtime {
     /// command has left the queue, and its VM accepts no further work.
     fn fail_command(&self, dm: usize, stamp: u64, err: Error) {
         let s = self.submit.lock();
+        // A failed flight can retire on the cursor alone. Keep IRQ retirement
+        // out until both the fence error and the VM status are visible.
+        let mut gate = self.cursor_gate.lock();
         let vm = if dm < TIER3_DM_FS {
             let stamp = if err == ENODEV {
-                let flight = self.cursor_gate.lock().compute_bystander_stamp(dm, stamp);
+                let flight = gate.compute_bystander_stamp(dm, stamp);
                 let Some(stamp) = flight else { return };
                 if !self.comp_slots[dm].mark_entry_failed(stamp, err) {
                     return;
                 }
                 stamp
             } else {
-                let flight = self.cursor_gate.lock().mark_compute_flight_failed(dm, stamp);
+                let flight = gate.mark_compute_flight_failed(dm, stamp);
                 let stamp = flight.unwrap_or(stamp);
                 let _ = self.comp_slots[dm].mark_entry_failed(stamp, err);
                 stamp
@@ -5592,9 +5595,9 @@ impl Tier3Runtime {
             s.compute_vm(dm, stamp)
         } else {
             let flight = if dm == TIER3_DM_TA {
-                self.cursor_gate.lock().render_stamp_of_ta(stamp)
+                gate.render_stamp_of_ta(stamp)
             } else {
-                self.cursor_gate.lock().mark_render_flight_failed(dm - TIER3_DM_FS, stamp)
+                gate.mark_render_flight_failed(dm - TIER3_DM_FS, stamp)
             };
             let Some(stamp) = flight else { return };
             let _ = self.render_slot.mark_entry_failed(stamp, err);
