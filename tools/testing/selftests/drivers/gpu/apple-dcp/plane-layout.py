@@ -130,6 +130,10 @@ static int warnings;
     for name in FORMATS:
         prefix += 'if (format == DRM_FORMAT_' + name + ') return &fmt_' + name + ';\n'
     prefix += 'return NULL; }\n'
+    prefix += r'''
+enum drm_color_range { DRM_COLOR_YCBCR_LIMITED_RANGE, DRM_COLOR_YCBCR_FULL_RANGE };
+enum drm_color_encoding { DRM_COLOR_YCBCR_BT601, DRM_COLOR_YCBCR_BT709, DRM_COLOR_YCBCR_BT2020 };
+'''
     prefix += '\n'.join(line for line in surface.splitlines() if not line.startswith('#include'))
     prefix += r'''
 struct drm_gem_object { size_t size; };
@@ -137,8 +141,6 @@ struct drm_gem_dma_object { struct drm_gem_object base; u64 dma_addr; };
 struct drm_framebuffer { const struct drm_format_info *format; u32 width,height,pitches[4],offsets[4];u64 modifier;struct drm_gem_object *obj[4]; };
 struct drm_mode_fb_cmd2 { u32 fb_id,width,height,pixel_format,flags,handles[4],pitches[4],offsets[4]; u64 modifier[4]; };
 struct drm_rect { int x1,y1,x2,y2; };
-enum drm_color_range { DRM_COLOR_YCBCR_LIMITED_RANGE, DRM_COLOR_YCBCR_FULL_RANGE };
-enum drm_color_encoding { DRM_COLOR_YCBCR_BT601, DRM_COLOR_YCBCR_BT709, DRM_COLOR_YCBCR_BT2020 };
 #define DRM_MODE_BLEND_PREMULTI 0
 #define DRM_MODE_BLEND_COVERAGE 1
 struct drm_display_mode { int clock,hdisplay,hsync_start,hsync_end,htotal,vdisplay,vsync_start,vsync_end,vtotal,vscan,width_mm,height_mm; unsigned int type,flags; };
@@ -316,10 +318,13 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
     for name in ('static int apple_plane_atomic_check(',
                  'static struct dcp_rect drm_to_dcp_rect(',
                  'static struct dcp_rect drm_to_dcp_rect_fp(',
-                 'static u32 drm_format_to_dcp(',
-                 'static enum dcp_xfer_func get_xfer_func(',
-                 'static enum dcp_colorspace get_colorspace('):
+                 'static u32 drm_format_to_dcp('):
         prefix += block(plane, name) + '\n'
+    # Older revisions derived the primaries and transfer function tags from COLOR_ENCODING.
+    for name in ('static enum dcp_xfer_func get_xfer_func(',
+                 'static enum dcp_colorspace get_colorspace('):
+        if name in plane:
+            prefix += block(plane, name) + '\n'
     # Planes and the kernel's indicator surface share the surface description.
     if 'static void apple_surface_describe_layout(' in plane:
         prefix += block(plane, 'static void apple_surface_describe_layout(') + '\n'
@@ -530,6 +535,20 @@ int main(int argc,char **argv) {
   puts("SKIP no framebuffer extent helper");
 #endif
   return 0;
+ }
+ if(!strcmp(test,"color-tags")) {
+  /* COLOR_ENCODING only selects the matrix: a YCbCr surface is tagged as an RGB one is. */
+  const struct drm_format_info *formats[]={&fmt_XRGB8888,&fmt_ABGR16161616F,&fmt_NV12,&fmt_NV16,&fmt_NV24,&fmt_P010,&fmt_P210,&fmt_P030};
+  static const u32 matrix[]={[DRM_COLOR_YCBCR_BT601]=6,[DRM_COLOR_YCBCR_BT709]=1,[DRM_COLOR_YCBCR_BT2020]=9};
+  for(unsigned f=0;f<sizeof(formats)/sizeof(*formats);f++)
+   for(unsigned e=0;e<3;e++)
+    for(unsigned r=0;r<2;r++) {
+     init(formats[f],64,64,DRM_FORMAT_MOD_LINEAR);state.base.color_encoding=e;state.base.color_range=r;
+     assert(check()==0);update();
+     assert(state.surf.ycbcr_matrix==(formats[f]->is_yuv?matrix[e]:0));
+     assert(state.surf.xfer_func==13&&state.surf.colorspace==12);
+    }
+  puts("PASS surface colour tags");return 0;
  }
  if(!strcmp(test,"overlay-xrgb")) {
 #ifdef HAS_OVERLAY_XRGB
@@ -762,7 +781,7 @@ CASES = ('matrix', 'format-advertisement', 'linear-only-framework', 'gem-short',
          'linear-short', 'p030-avd-128x64', 'p030-avd-4k', 'p030-avd-8k', 'p030-extent',
          'p030-no-element-geometry', 'p030-misaligned-plane', 'p030-misaligned-offset',
          'p030-misaligned-dma', 'p230-interchange', 'nonvisible-fractional',
-         'nonvisible-valid', 'invisible-disable', 'overlay-xrgb', 'h17p-external', 'scale-bounds', 'scaled-plane')
+         'nonvisible-valid', 'invisible-disable', 'color-tags', 'overlay-xrgb', 'h17p-external', 'scale-bounds', 'scaled-plane')
 MUTATIONS = {
     'callback-ignores-plane-modifiers': ('if (i == plane->modifier_count)', 'if (i == plane->modifier_count && false)'),
     'fractional-allowed': ('bits % block_pixels)', 'false)'),
@@ -780,6 +799,7 @@ MUTATIONS = {
     'p030-offset-align-removed': ('!IS_ALIGNED(offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-dma-align-removed': ('!IS_ALIGNED(first->dma_addr + fb->offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-pitch-as-stride': ('return planes[0].stride;', 'return fb->pitches[0];'),
+    'ycbcr-matrix-dropped': ('.ycbcr_matrix = dcp_surface_ycbcr_matrix(fmt->is_yuv, encoding),', ''),
     'overlay-over-xbgr-allowed': ('state->fb->format->format == DRM_FORMAT_XBGR8888;', 'false;'),
     'overlay-over-argb-refused': ('xrgb = state->fb->format->format == DRM_FORMAT_XRGB8888 ||', 'xrgb = true ||'),
     'hidden-overlay-refused': ('if (!state->visible || !state->fb) continue;', 'if (!state->fb) continue;'),
