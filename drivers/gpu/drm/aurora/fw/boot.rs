@@ -413,6 +413,8 @@ impl Firmware {
                 clpc_set_lock <- new_mutex!(()),
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
                 m5_effort_fast: power::M5EffortFastpath::new(),
+                sksm_light_effort: AtomicU32::new(power::FULL_EFFORT),
+                last_light_drain_ns: AtomicU64::new(0),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.

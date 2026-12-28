@@ -1457,6 +1457,72 @@ mod suite {
     }
 
     #[test]
+    fn test_sksm_effort_floor() {
+        use power::{active_effort, FULL_EFFORT};
+        for bad in [&[][..], &[0, 338, 492], &[0, 0, 492, 1470],
+                    &[0, 338, 338, 1470], &[0, 338, 492, 0]] {
+            assert_eq!(active_effort(bad, false), FULL_EFFORT);
+        }
+        let neo = &chip::J700_STATE_MHZ[..11];
+        let floor = active_effort(neo, false);
+        assert_eq!(floor, 0x55af);
+        assert!((floor - 1) * 1470 < 492 * FULL_EFFORT);
+        assert!(floor * 1470 >= 492 * FULL_EFFORT);
+        assert_eq!(active_effort(&[0, 338, 506, 1470], true), 22559);
+        assert_eq!(active_effort(&[0, 338, 507, 1470], true), 0);
+        assert_ne!(active_effort(&[0, 338, 507, 1470], false), 0);
+    }
+
+    #[test]
+    fn test_paced_render_and_refill() {
+        let mut e = power::M5Effort::new();
+        let mut share = power::ClpcBusyShare::new();
+        let mut now = 1_000_000_000;
+        let mut last = 0;
+        for frame in 0..120 {
+            assert_eq!(power::paced_redraw(now, last), frame != 0);
+            share.on_publish(now);
+            assert_eq!(share.ramp_check(now, Some(25_000_000)), Some(2_000_000));
+            e.note_waiters(now, (0, frame));
+            assert_eq!(e.paced_effort(0), 0);
+            assert_eq!(e.paced_effort(1), power::FULL_EFFORT);
+            last = now + 43_900;
+            assert!(share.light_run(last));
+            share.on_drain(last);
+            assert!(!share.light_run(last));
+            now += 16_666_667;
+        }
+        assert!(!power::paced_redraw(last + 1_999_999, last));
+        assert!(!power::paced_redraw(last + power::CLPC_BUSY_IDLE_RESET_NS, last));
+        e.note_compute_waiters(now, (0, 1));
+        assert_eq!(e.paced_effort(0), power::FULL_EFFORT);
+        e.reset();
+        e.note_bound(true);
+        assert_eq!(e.paced_effort(0), power::FULL_EFFORT);
+        share.on_publish(now);
+        assert_eq!(share.ramp_check(now + 1_500_000, None), Some(500_000));
+        assert_eq!(share.ramp_check(now + 2_000_000, Some(25_000_000)), Some(25_000_000));
+        assert!(!share.light_run(now + 2_000_000));
+        share.on_drain(now + 8_000_000);
+        share.on_publish(now + 8_100_000);
+        assert!(!share.light_run(now + 8_200_000));
+    }
+
+    #[test]
+    fn test_classic_queue_boost_is_capped() {
+        let mut g = power::Governor::new(10);
+        assert_eq!(g.publication_target(2, 10, true), 2);
+        g.busy(100);
+        assert_eq!(g.publication_target(2, 10, true), 10);
+        assert_eq!(g.publication_target(2, 4, true), 4);
+        assert_eq!(g.publication_target(2, 1, true), 1);
+        assert_eq!(g.publication_target(2, 10, false), 2);
+        g.idle(44_000);
+        assert_eq!(g.demand, power::FLOOR);
+        assert_eq!(g.publication_target(2, 10, true), 2);
+    }
+
+    #[test]
     fn test_m5_demand_effort() {
         use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
 

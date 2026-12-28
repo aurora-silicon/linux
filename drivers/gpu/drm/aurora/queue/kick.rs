@@ -1652,7 +1652,7 @@ impl Queue {
                         continue 'retry;
                     }
                     if !clpc_poked {
-                        self.fw.poke_clpc();
+                        self.fw.poke_clpc(long || !drained || cmds.len() > 1);
                         clpc_poked = true;
                     }
                     let has_replay = replay.is_some();

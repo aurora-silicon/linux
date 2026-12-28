@@ -407,6 +407,16 @@ impl Governor {
         self.demand.min(limit)
     }
 
+    /// A queued publication need not wait for a utilization window. Treat
+    /// the boost as transient so a short batch cannot pin the next frame.
+    pub(crate) fn publication_target(&self, target: u32, limit: u32, queued: bool) -> u32 {
+        if queued && self.is_busy() {
+            self.top.min(limit)
+        } else {
+            target.min(limit)
+        }
+    }
+
     /// When the next [`Governor::govern`] can change anything, in ns from `now`: stock polls a
     /// busy engine every pass (100 us) and its housekeeping every 5 ms, and an idle one once a
     /// window while it decays (g16/poll.rs:134-150). Here: busy below `limit`, each 1 ms from the
@@ -591,6 +601,7 @@ pub(crate) struct ClpcBusyShare {
     window_start: Option<u64>,
     busy_since: Option<u64>,
     continuous_since: Option<u64>,
+    isolated: bool,
     idle_since: Option<u64>,
     busy_ns: u64,
     exec_ns: u64,
@@ -605,6 +616,7 @@ impl ClpcBusyShare {
             window_start: None,
             busy_since: None,
             continuous_since: None,
+            isolated: false,
             idle_since: None,
             busy_ns: 0,
             exec_ns: 0,
@@ -618,6 +630,7 @@ impl ClpcBusyShare {
         self.window_start = None;
         self.busy_since = None;
         self.continuous_since = None;
+        self.isolated = false;
         self.idle_since = None;
         self.busy_ns = 0;
         self.exec_ns = 0;
@@ -662,8 +675,28 @@ impl ClpcBusyShare {
         }
     }
 
+    /// A short pass in a tight submit/wait loop is part of a burst. Only
+    /// let isolated runs give back the active vote early on the last fence.
+    pub(crate) fn light_run(&self, now: u64) -> bool {
+        self.isolated && self.continuous_since.is_some_and(|start| {
+            now.saturating_sub(start) < BURST_GAP_NS
+        })
+    }
+
+    /// Revisit a first unqueued pass once, before the ordinary keepalive.
+    /// Do not turn sustained work into a periodic two-millisecond poll.
+    pub(crate) fn ramp_check(&self, now: u64, next: Option<u64>) -> Option<u64> {
+        if self.light_run(now) {
+            let elapsed = now.saturating_sub(self.continuous_since.unwrap_or(now));
+            return classic_next_check(next, Some(BURST_GAP_NS - elapsed));
+        }
+        next
+    }
+
     fn busy(&mut self, now: u64) -> Option<u32> {
         if self.busy_since.is_none() {
+            self.isolated = self.idle_since
+                .is_none_or(|end| now.saturating_sub(end) >= BURST_GAP_NS);
             self.idle_since = None;
             if self.window_start.is_none() {
                 self.window_start = Some(now);
@@ -837,6 +870,22 @@ impl ClpcBusyShare {
 
 /// Full firmware performance effort (16.16 fixed point, 1.0).
 pub(crate) const FULL_EFFORT: u32 = 0x10000;
+
+/// First active state above base as a fraction of top, rounded up in 16.16.
+/// Both tables have an off row and a base at index one. Some single-ASC
+/// tables omit the intermediate rung and jump at least 50% above base.
+/// Let firmware choose the light state there, as in drm/asahi/g17.
+pub(crate) fn active_effort(mhz: &[u32], allow_coarse_base: bool) -> u32 {
+    let [0, base, active, .., top] = mhz else { return FULL_EFFORT };
+    if *base == 0 || active <= base || active > top {
+        return FULL_EFFORT;
+    }
+    if allow_coarse_base && active - base >= base.div_ceil(2) {
+        return 0;
+    }
+    (u64::from(*active) * u64::from(FULL_EFFORT)).div_ceil(u64::from(*top)) as u32
+}
+
 /// Hold window after the last host waiter before M5 effort drops back to 0 (40 ms).
 ///
 /// Spans 25–60+ FPS frame intervals so once-per-frame fence waits do not drop effort
@@ -844,6 +893,13 @@ pub(crate) const FULL_EFFORT: u32 = 0x10000;
 pub(crate) const EFFORT_IDLE_HOLD_NS: u64 = 40_000_000;
 /// Refresh cadence for `last_wait_ns` while a host waiter remains continuously blocked (5 ms).
 pub(crate) const EFFORT_FASTPATH_REFRESH_NS: u64 = 5_000_000;
+
+/// A recent isolated drain distinguishes a paced redraw from a refill.
+/// Discard old history along with the CLPC busy window.
+pub(crate) fn paced_redraw(now: u64, last_light: u64) -> bool {
+    last_light != 0 && (BURST_GAP_NS..CLPC_BUSY_IDLE_RESET_NS)
+        .contains(&now.saturating_sub(last_light))
+}
 
 /// Demand-based M5 firmware performance effort tracker.
 ///
@@ -924,6 +980,17 @@ impl M5Effort {
 
     pub(crate) fn desired_effort(&self) -> u32 {
         if self.waited || self.bound || self.compute_waited {
+            FULL_EFFORT
+        } else {
+            0
+        }
+    }
+
+    /// Ignore the previous frame's completed render fence only when that
+    /// frame was short, fully drained and followed by a real idle gap.
+    /// A current waiter or compute turnaround always keeps the full vote.
+    pub(crate) fn paced_effort(&self, waiters: u32) -> u32 {
+        if self.bound || self.compute_waited || waiters != 0 {
             FULL_EFFORT
         } else {
             0

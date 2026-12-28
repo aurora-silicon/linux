@@ -90,7 +90,6 @@ impl ActiveSlotMask {
             && (self.words[idx / 64].load(Ordering::Acquire) & (1u64 << (idx % 64))) != 0
     }
 
-    #[cfg(CONFIG_KUNIT = "y")]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.words.iter().all(|w| w.load(Ordering::Acquire) == 0)

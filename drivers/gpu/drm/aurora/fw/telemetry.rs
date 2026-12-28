@@ -490,7 +490,7 @@ impl Firmware {
         self.opp_mhz_len.store(n as u32, Ordering::Release);
     }
 
-    fn copy_state_mhz(&self) -> ([u32; STATS_STATE_CAP], usize) {
+    pub(super) fn copy_state_mhz(&self) -> ([u32; STATS_STATE_CAP], usize) {
         let mut out = [0u32; STATS_STATE_CAP];
         if let Some(mhz) = self.state_mhz {
             let n = mhz.len().min(STATS_STATE_CAP);

@@ -471,6 +471,8 @@ shim_pass!(
     fn pm_resume_via_firmware => aurora_shim_pm_resume_via_firmware() -> bool;
     fn pm_dark_wake => aurora_shim_pm_dark_wake() -> bool;
     fn sleep_resume_count => aurora_shim_sleep_resume_count() -> u64;
+    fn clpc_poke_seq => aurora_shim_clpc_poke_seq(ctx: *mut ClpcCtx) -> u64;
+    fn clpc_drained => aurora_shim_clpc_drained(ctx: *mut ClpcCtx, seq: u64);
     fn clpc_quiesce => aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
     fn clpc_set_busy => aurora_shim_clpc_set_busy(ctx: *mut ClpcCtx, permille: u32);
     fn clpc_clear_busy => aurora_shim_clpc_clear_busy(ctx: *mut ClpcCtx);

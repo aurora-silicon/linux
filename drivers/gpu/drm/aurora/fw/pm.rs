@@ -761,6 +761,21 @@ impl Firmware {
         self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
 
+    /// Called under classic_power after a verified last retirement. A new
+    /// kick can poke before installing its first stamp. Sample the sequence
+    /// first, then exclude both pre-publication and already published work.
+    fn clpc_light_drain(&self) {
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() {
+            let seq = shim::clpc_poke_seq(raw);
+            if self.kick_in_flight.load(Ordering::Acquire) == 0 && self.active_slots.is_empty() {
+                shim::clpc_drained(raw, seq);
+            }
+        }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
+    }
+
     fn refresh_classic_clpc_active(&self) {
         if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         self.clpc_poking.fetch_add(1, Ordering::SeqCst);
@@ -860,6 +875,7 @@ impl Firmware {
             let clpc_ceil = power::clpc_cap_ceiling(p.gov.top, cap_level, cap_max);
             let limit = p.gov.top.min(cooling_ceil).min(clpc_ceil).max(1);
             let target = p.gov.govern(now, limit, busy);
+            let target = p.gov.publication_target(target, limit, publishing);
             if target != p.effective {
                 self.classic_publish_pstate(target);
                 p.effective = target;
@@ -950,6 +966,15 @@ impl Firmware {
             p.gov.idle(now);
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
+            if p.clpc_busy.light_run(now) && p.gov.demand == power::FLOOR {
+                // Undo only the temporary queue boost. A thermal cap may
+                // have already brought the effective selector below FLOOR.
+                if p.effective > power::FLOOR {
+                    self.classic_publish_pstate(power::FLOOR);
+                    p.effective = power::FLOOR;
+                }
+                self.clpc_light_drain();
+            }
             let clpc_action = p.clpc_busy.on_drain(now);
             let next = power::classic_next_check(
                 p.gov.next_check(now, p.gov.top),
@@ -1168,6 +1193,7 @@ impl Firmware {
     }
 
     pub(super) fn restore_clpc_effort(&self) {
+        self.last_light_drain_ns.store(0, Ordering::Release);
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(cur) = ctx {
             if !self.spec.is_classic() {
@@ -1175,6 +1201,10 @@ impl Firmware {
                 if !pol.is_null() {
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(region_c_effort_offset(self.spec)) };
+                    let (mhz, len) = self.copy_state_mhz();
+                    self.sksm_light_effort.store(
+                        self.spec.light_effort(&mhz[..len]), Ordering::Release,
+                    );
                     shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.has_demand_effort());
                 }
             }
@@ -1280,7 +1310,10 @@ impl Firmware {
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_publish(now);
-            let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), true);
+            let mut next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), true);
+            if self.spec.has_demand_effort() {
+                next = p.clpc_busy.ramp_check(now, next);
+            }
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
             let steady = power::sksm_clpc_steady_until(
                 p.clpc_busy.steady_until(),
@@ -1305,6 +1338,14 @@ impl Firmware {
             let now = self.power_now();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
+            if self.spec.has_demand_effort() {
+                let end = crate::fence::now_ns();
+                let light = p.clpc_busy.light_run(now) && !self.feed.sustained(end);
+                self.last_light_drain_ns.store(if light { end } else { 0 }, Ordering::Release);
+                if light {
+                    self.clpc_light_drain();
+                }
+            }
             let action = p.clpc_busy.on_drain(now);
             let next = p.clpc_busy.next_check(now);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
@@ -1315,7 +1356,7 @@ impl Firmware {
 
     pub(super) fn sksm_clpc_busy_service(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let (active, action) = {
+        let (active, boost, action) = {
             let mut p = self.classic_power.lock();
             /* Dekker pair with `sksm_clpc_busy_publish()`: clear `classic_power_steady`
              * before sampling `any_work_in_flight()` so an early service tick cannot
@@ -1328,17 +1369,21 @@ impl Firmware {
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_service(now, active);
-            let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), active);
+            let mut next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), active);
+            let boost = !p.clpc_busy.light_run(now);
+            if active && self.spec.has_demand_effort() {
+                next = p.clpc_busy.ramp_check(now, next);
+            }
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, true);
             let steady = power::sksm_clpc_steady_until(
                 p.clpc_busy.steady_until(),
                 active && p.sksm_clpc_deadline_ns.is_some(),
             );
             self.classic_power_steady.store(steady, Ordering::Release);
-            (active, action)
+            (active, boost, action)
         };
         if active {
-            self.refresh_sksm_clpc_active();
+            self.refresh_sksm_clpc_active(boost);
         }
         self.apply_classic_clpc_busy(action);
     }
@@ -1356,15 +1401,24 @@ impl Firmware {
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
     }
 
-    fn m5_desired_effort(&self, keepalive: bool) -> (u32, u64) {
+    fn sksm_desired_effort(&self, keepalive: bool, queued: bool) -> (u32, u64) {
+        let (effort, waits) = self.sksm_demand(keepalive, queued);
+        // Apply the safety floor even on a cache hit or an active-work refresh.
+        (effort.max(self.sksm_light_effort.load(Ordering::Acquire)), waits)
+    }
+
+    fn sksm_demand(&self, keepalive: bool, queued: bool) -> (u32, u64) {
         if !self.spec.has_demand_effort() {
             return (power::FULL_EFFORT, 0);
         }
         let now = crate::fence::now_ns();
-        let bound = self.feed.sustained(now);
+        let bound = queued || self.feed.sustained(now);
+        let paced = !bound && power::paced_redraw(
+            now, self.last_light_drain_ns.load(Ordering::Acquire),
+        );
         let waiters = shim::out_waiters();
         let compute_waiters = shim::out_compute_waiters();
-        if !keepalive {
+        if !keepalive && !paced {
             if let Some(hit) = self.m5_effort_fast.try_fast(now, bound, waiters, compute_waiters) {
                 return hit;
             }
@@ -1374,7 +1428,15 @@ impl Firmware {
         st.note_waiters(now, waiters);
         st.note_compute_waiters(now, compute_waiters);
         let effort = if keepalive {
+            self.m5_effort_fast.invalidate();
             st.keepalive_effort()
+        } else if paced {
+            // The exception is for this frame only. Do not cache it across
+            // a subsequent kick which may be feeding a busy game.
+            self.m5_effort_fast.invalidate();
+            let eff = st.paced_effort(waiters.0);
+            st.note_published(eff);
+            eff
         } else {
             let eff = power::m5_submission_effort(true, &st);
             st.note_published(eff);
@@ -1385,12 +1447,12 @@ impl Firmware {
         (effort, waiters.1)
     }
 
-    fn refresh_sksm_clpc_active(&self) {
+    fn refresh_sksm_clpc_active(&self, boost: bool) {
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
             if !raw.is_null() {
-                let (effort, seen_waits) = self.m5_desired_effort(true);
+                let (effort, seen_waits) = self.sksm_desired_effort(true, boost);
                 shim::clpc_poke_effort(raw, effort, seen_waits);
             }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
@@ -1399,12 +1461,17 @@ impl Firmware {
     }
 
     #[inline]
-    pub(crate) fn poke_clpc(&self) {
+    pub(crate) fn poke_clpc(&self, batch: bool) {
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
             if !raw.is_null() {
-                let (effort, seen_waits) = self.m5_desired_effort(false);
+                // Before the first slot of this kick becomes visible, include other
+                // submitters at the gate as well as previously published work.
+                let queued = self.spec.has_demand_effort() && (batch
+                    || self.kick_in_flight.load(Ordering::Acquire) > 1
+                    || !self.active_slots.is_empty());
+                let (effort, seen_waits) = self.sksm_desired_effort(false, queued);
                 shim::clpc_poke_effort(raw, effort, seen_waits);
             }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
