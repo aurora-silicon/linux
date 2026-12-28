@@ -958,6 +958,18 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_runtime_suspend(struct device *dev
 	struct sn201202x *sn = tps_to_sn(tps);
 
 	/*
+	 * A command holds the port lock across register accesses, but each
+	 * access drops its own runtime PM reference. Do not put the port
+	 * to sleep in a gap, including before DBMa publishes its lease.
+	 * Never wait for the lock: its holder can be resuming this device.
+	 */
+	ACQUIRE(mutex_try, port)(&tps->lock);
+	if (ACQUIRE_ERR(mutex_try, &port)) {
+		pm_runtime_mark_last_busy(dev);
+		return -EAGAIN;
+	}
+
+	/*
 	 * A display, Thunderbolt or USB4 link keeps it awake: its events are
 	 * untested with the controller asleep. The next event, such as the
 	 * unplug, lets it sleep again. The data status is not read again
