@@ -647,13 +647,34 @@ impl Firmware {
     }
 
     #[inline]
+    pub(super) fn idle_fl_slot_retired_locked(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], entry: &IdleFlEntry,
+    ) -> bool {
+        if self.active_slots.is_set(entry.fs_qid) {
+            return false;
+        }
+        let Some(ent) = slots.get(entry.fs_qid as usize).and_then(Option::as_ref) else {
+            return false;
+        };
+        ent.slot.in_flight() == 0
+            && idle_fl_entry_retired(
+                ent.slot.retired_lockless(),
+                ent.slot.settled_unfinished(entry.stamp),
+                entry.stamp,
+                self.reset_generation(),
+                entry.rgen,
+            )
+    }
+
+    #[inline]
     fn maybe_queue_idle_fl_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
-        if !sksm_idle_render_freelist_release(self.spec) || self.any_render_in_flight_locked(slots)
+        if !sksm_idle_render_freelist_release(self.spec)
+            || self.is_classic_recovering()
+            || self.any_render_in_flight_locked(slots)
         {
             return false;
         }
-        let queued = self.idle_fl.lock().queue_armed_if(|q| !self.active_slots.is_set(q));
-        queued
+        self.idle_fl.lock().queue_armed_if(|entry| self.idle_fl_slot_retired_locked(slots, entry))
     }
 
     #[inline(never)]
@@ -748,7 +769,10 @@ impl Firmware {
             self.maybe_clear_pmp_gpu_busy();
             self.sksm_clpc_busy_drained();
         }
-        if retired != 0 { self.note_m5_busy(); }
+        if retired != 0 {
+            self.sksm_last_retire_ns.fetch_max(now_ns, Ordering::Release);
+            self.note_m5_busy();
+        }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
     }
 
@@ -1285,6 +1309,9 @@ impl Firmware {
                 }
                 self.classic_wake_next_waiter();
             }
+        }
+        if !classic && any_retired {
+            self.sksm_last_retire_ns.fetch_max(now_ns, Ordering::Release);
         }
         if drained {
             if classic { self.classic_power_drained(); }
