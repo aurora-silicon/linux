@@ -182,11 +182,83 @@ static void mt_power_terminal_session_test(struct kunit *test)
 	}
 }
 
+static void mt_power_test_free_wiphy(void *data)
+{
+	struct mt7932 *m = data;
+
+	free_netdev(m->netdev);
+	wiphy_free(m->wiphy);
+}
+
+static void mt_power_set_mgmt_defers_until_tim_test(struct kunit *test)
+{
+	static const struct cfg80211_ops ops = {};
+	struct mt_power_test_context *ctx = test->priv;
+	struct mt7932 *m = ctx->m;
+
+	m->wiphy = wiphy_new(&ops, sizeof(m));
+	KUNIT_ASSERT_NOT_NULL(test, m->wiphy);
+	*(struct mt7932 **)wiphy_priv(m->wiphy) = m;
+	m->netdev = alloc_etherdev(sizeof(m));
+	if (!m->netdev) {
+		wiphy_free(m->wiphy);
+		KUNIT_FAIL_AND_ABORT(test, "alloc_etherdev failed");
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, mt_power_test_free_wiphy, m), 0);
+
+	KUNIT_ASSERT_EQ(test, mt_power_test_prejoin(m), 0);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 1U);
+	m->connected = true;
+	m->power_tim = false;
+
+	/* Enabling PS before the first home TIM beacon succeeds and defers. */
+	KUNIT_EXPECT_EQ(test, mt_set_power_mgmt(m->wiphy, m->netdev, true, -1), 0);
+	KUNIT_EXPECT_EQ(test, m->power_mode, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 1U);
+	KUNIT_EXPECT_FALSE(test, m->power_applied_valid);
+
+	/* Updating the timeout before TIM updates the deferred target mode. */
+	KUNIT_EXPECT_EQ(test, mt_set_power_mgmt(m->wiphy, m->netdev, true, 100), 0);
+	KUNIT_EXPECT_EQ(test, m->power_mode, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 1U);
+
+	/* Once the first home TIM beacon arrives, power_work applies mode 1. */
+	m->power_tim = true;
+	mt_power_test_run(m);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->mode, 1U);
+	KUNIT_EXPECT_EQ(test, m->power_applied, 1U);
+	KUNIT_EXPECT_TRUE(test, m->power_applied_valid);
+
+	/* After TIM discovery, PS updates apply immediately. */
+	KUNIT_EXPECT_EQ(test, mt_set_power_mgmt(m->wiphy, m->netdev, true, -1), 0);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->mode, 2U);
+
+	/* Disabling PS pre-TIM still submits mode 0 immediately. */
+	m->power_tim = false;
+	KUNIT_EXPECT_EQ(test, mt_set_power_mgmt(m->wiphy, m->netdev, false, -1), 0);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->mode, 0U);
+	KUNIT_EXPECT_EQ(test, m->power_mode, 0U);
+
+	/* Disconnecting and idle sessions still reject updates with -EBUSY. */
+	m->disconnecting = true;
+	KUNIT_EXPECT_EQ(test, mt_set_power_mgmt(m->wiphy, m->netdev, true, -1), -EBUSY);
+	KUNIT_EXPECT_EQ(test, m->power_mode, 0U);
+	m->disconnecting = false;
+	m->idle.requested = true;
+	KUNIT_EXPECT_EQ(test, mt_set_power_mgmt(m->wiphy, m->netdev, true, -1), -EBUSY);
+	KUNIT_EXPECT_EQ(test, m->power_mode, 0U);
+}
+
 static struct kunit_case mt_power_test_cases[] = {
 	KUNIT_CASE(mt_power_awake_after_join_test),
 	KUNIT_CASE(mt_power_tim_gates_sleep_test),
 	KUNIT_CASE(mt_power_failed_submission_retry_test),
 	KUNIT_CASE(mt_power_terminal_session_test),
+	KUNIT_CASE(mt_power_set_mgmt_defers_until_tim_test),
 	{}
 };
 

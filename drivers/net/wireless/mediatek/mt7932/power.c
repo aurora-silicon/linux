@@ -68,6 +68,7 @@ int mt_set_power_mgmt(struct wiphy *wiphy, struct net_device *netdev,
 {
 	struct mt7932 *m = mt_from_wiphy(wiphy);
 	u8 mode = enabled ? (timeout == -1 ? 2 : 1) : 0;
+	bool deferred = false;
 	int ret = 0;
 
 	if (netdev != m->netdev)
@@ -76,15 +77,38 @@ int mt_set_power_mgmt(struct wiphy *wiphy, struct net_device *netdev,
 	if (timeout < -1)
 		return -EINVAL;
 	mutex_lock(&m->command_mutex);
-	if (READ_ONCE(m->stopping))
+	if (READ_ONCE(m->stopping)) {
 		ret = -ESHUTDOWN;
-	else if (READ_ONCE(m->disconnecting) || READ_ONCE(m->idle.requested))
+	} else if (READ_ONCE(m->disconnecting) || READ_ONCE(m->idle.requested)) {
 		ret = -EBUSY;
-	else if (READ_ONCE(m->connected))
+	} else if (READ_ONCE(m->connected)) {
 		ret = mt_power_apply(m, mode);
-	/* Disconnected desired policy is applied after association/TIM discovery. */
+		if (ret == -EAGAIN) {
+			/*
+			 * Associated before the first home TIM beacon: record
+			 * the policy so power_work submits it once TIM arrives,
+			 * instead of failing nl80211 and stranding CAM.
+			 */
+			deferred = true;
+			ret = 0;
+		}
+	}
+	/*
+	 * Disconnected or pre-TIM desired policy is applied after association
+	 * and TIM discovery complete.
+	 */
 	if (!ret)
 		m->power_mode = mode;
+	if (deferred) {
+		unsigned long flags;
+		bool ready;
+
+		spin_lock_irqsave(&m->response_lock, flags);
+		ready = m->power_tim && !m->idle.requested;
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		if (ready)
+			schedule_work(&m->power_work);
+	}
 	mutex_unlock(&m->command_mutex);
 	return ret;
 }
