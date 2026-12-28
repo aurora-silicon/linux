@@ -1189,6 +1189,13 @@ nouveau_drm_shutdown(struct pci_dev *pdev)
 	    drm->dev->switch_power_state == DRM_SWITCH_POWER_DYNAMIC_OFF)
 		return;
 
+	if (nvkm_device_is_gone(drm->nvkm) ||
+	    nvkm_rd32(drm->nvkm, 0x000000) == 0xffffffff) {
+		nvkm_device_mark_gone(drm->nvkm);
+		nouveau_drm_quiesce_pollers(drm);
+		return;
+	}
+
 	ret = nouveau_do_suspend(drm, false);
 	if (ret)
 		NV_ERROR(drm, "shutdown suspend failed with: %d\n", ret);
@@ -1329,12 +1336,16 @@ nouveau_drm_open(struct drm_device *dev, struct drm_file *fpriv)
 	struct nouveau_drm *drm = nouveau_drm(dev);
 	struct nouveau_cli *cli;
 	char name[32];
-	int ret;
+	int dev_index, ret;
+
+	if (!drm_dev_enter(dev, &dev_index))
+		return -ENODEV;
 
 	/* need to bring up power immediately if opening device */
 	ret = pm_runtime_get_sync(dev->dev);
 	if (ret < 0 && ret != -EACCES) {
 		pm_runtime_put_autosuspend(dev->dev);
+		drm_dev_exit(dev_index);
 		return ret;
 	}
 
@@ -1364,6 +1375,7 @@ done:
 
 	pm_runtime_mark_last_busy(dev->dev);
 	pm_runtime_put_autosuspend(dev->dev);
+	drm_dev_exit(dev_index);
 	return ret;
 }
 
