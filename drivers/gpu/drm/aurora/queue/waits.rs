@@ -15,11 +15,13 @@ pub(crate) fn fw_wait_merge(have: &mut [Option<FwSource>], src: FwSource) -> Opt
     Some((i, true))
 }
 
-pub(super) fn sksm_compute_watch(qid: u32, is_m5: bool, ctx: &Arc<SksmContext>) -> crate::fw::ProgressWatch {
+pub(super) fn sksm_compute_watch(
+    qid: u32, is_m5: bool, ctx: &Arc<SksmContext>,
+) -> crate::fw::ProgressWatch {
     crate::fw::ProgressWatch {
         timeout_ms: 0, tiling_stamp_cpu: 0, unit: qid,
         sksm: Some(crate::fw::SksmWatch {
-            render: false, ctx_va: ctx.scheduler_va(), kill_ctx: is_m5.then(|| ctx.clone()),
+            render: false, ctx: ctx.clone(), watchdog_kill: is_m5,
         }),
     }
 }
@@ -32,7 +34,7 @@ pub(super) fn sksm_render_watch(graph: &SksmRenderGraph) -> crate::fw::ProgressW
         } else { 0 },
         unit: graph.fs_qid,
         sksm: Some(crate::fw::SksmWatch {
-            render: true, ctx_va: graph.ctx.scheduler_va(), kill_ctx: None,
+            render: true, ctx: graph.ctx.current().clone(), watchdog_kill: false,
         }),
     }
 }
