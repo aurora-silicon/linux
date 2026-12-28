@@ -230,6 +230,19 @@ fn pmp_floor_gpu_activity(busy: bool) {
     unsafe { kernel::bindings::apple_pmp_floor_gpu_activity(busy) };
 }
 
+/// Reports an idle/busy edge of the GPU to the T6000/T6001 PMP AGX request
+/// (`pmp_report.agx_vote`), a no-op on machines without one.
+fn pmp_agx_activity(busy: bool) {
+    // SAFETY: Callable from any context; takes no GPU state.
+    unsafe {
+        if busy {
+            kernel::bindings::apple_pmp_agx_activity_begin();
+        } else {
+            kernel::bindings::apple_pmp_agx_activity_end();
+        }
+    }
+}
+
 /// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
 /// offers the cap (`apple,low-power-gpu-cap` with a Low Power mode ceiling). The runtime reports
 /// when work is in flight, which is when the cap may step down, and holds the firmware's
@@ -1062,6 +1075,8 @@ struct State {
     auto_pm: g14_v27_2_abi::AutoPmState,
     /// Set while a PMGR fabric/DCS busy reference is held for active GPU work.
     gpu_busy_held: bool,
+    /// Set while a `pmp_report` AGX activity reference is held for active GPU work.
+    pmp_agx_held: bool,
     /// When the last command retired; `None` before the first one after a start or a sleep.
     last_work: Option<Instant<Monotonic>>,
     /// Whether the power tick's words are of the work in flight.
@@ -1182,6 +1197,8 @@ impl State {
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
             pmp_floor_gpu_activity(true);
+            self.pmp_agx_held = true;
+            pmp_agx_activity(true);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(true);
             }
@@ -1189,11 +1206,19 @@ impl State {
         Ok(())
     }
 
+    fn release_pmp_agx(&mut self) {
+        if self.pmp_agx_held {
+            self.pmp_agx_held = false;
+            pmp_agx_activity(false);
+        }
+    }
+
     fn release_gpu_busy_if_idle(&mut self) {
         if !self.running() && self.gpu_busy_held {
             pmgr_gpu_busy_put();
             self.gpu_busy_held = false;
             pmp_floor_gpu_activity(false);
+            self.release_pmp_agx();
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(false);
             }
@@ -1471,8 +1496,9 @@ impl Runtime {
             if let Some(status) = f.packet.vm.status() { status.record(error); }
             f.packet.finish(Err(error));
         }
-        // That work never retires, so it must not hold the memory floor either.
+        // That work never retires, so it must not hold the memory floor or AGX vote either.
         pmp_floor_gpu_activity(false);
+        state.release_pmp_agx();
     }
 
     /// Advances the cursors of retired slots that were waiting for the firmware's record.
@@ -3270,6 +3296,7 @@ impl Backend {
             idle_off_allowed,
             auto_pm,
             gpu_busy_held: false,
+            pmp_agx_held: false,
             last_work: None,
             tick: g14_v27_2_abi::TickWatch::default(),
             clpc,

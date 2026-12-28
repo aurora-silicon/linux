@@ -119,6 +119,7 @@ def build_harness(mutation=None):
         extract_item(pmgr_src, 'fn pmgr_gpu_busy_get() -> Result {'),
         extract_item(pmgr_src, 'fn pmgr_gpu_busy_put() {'),
         'fn pmp_floor_gpu_activity(_: bool) {}',
+        'fn pmp_agx_activity(_: bool) {}',
     ])
     fw_wait = '\n'.join([
         extract_item(g14_src, 'struct FirmwareWait {'),
@@ -1290,6 +1291,7 @@ struct State {{
     hardware_unreachable: bool,
     idle_off_allowed: bool,
     gpu_busy_held: bool,
+    pmp_agx_held: bool,
     last_work: Option<Instant<Monotonic>>,
     tick: g14_v27_2_abi::TickWatch,
     clpc: Option<ClpcCap>,
@@ -1375,6 +1377,7 @@ impl Runtime {{
                 hardware_unreachable: false,
                 idle_off_allowed: false,
                 gpu_busy_held: false,
+                pmp_agx_held: false,
                 last_work: None,
                 tick: Default::default(),
                 clpc: None,
