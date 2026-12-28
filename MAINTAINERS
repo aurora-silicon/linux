@@ -8501,6 +8501,7 @@ F:	drivers/accel/ane/
 F:	include/uapi/drm/ane_accel.h
 F:	tools/accel/ane-bench.py
 F:	tools/asahi/ane-dart-cycle-tests.py
+F:	tools/asahi/ane-park-tests.py
 F:	tools/testing/selftests/drivers/ane/
 K:	\b(?:ane-run|test_ane_run)\.py\b
 

@@ -453,12 +453,22 @@ static int ane_h16_power_down(struct ane_h16_device *h)
 	ane_h16_irq_wait_set(h, false);
 	if (h->engine_on) {
 		if (cold_platform) {
-			h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
-					     h->boot.build->cpu_control, 0);
-			(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
-						  h->boot.build->cpu_control);
+			const struct ane_h16_build *f = h->boot.build;
+			u32 control;
+
+			h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE, f->cpu_control, 0);
+			control = h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
+						      f->cpu_control);
 			h->boot.transport_ops->write_barrier(h->boot.ctx);
 			usleep_range(50, 100);
+
+			/* A posted write can still show RUN on the first read. */
+			if ((control & f->run) &&
+			    (h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
+						 f->cpu_control) & f->run)) {
+				dev_err(h->dev, "H16 ANE: RUN still set, keeping domains powered\n");
+				return -EBUSY;
+			}
 		}
 		for (i = h->powered; i-- > 1; )
 			pm_runtime_put_sync(h->power[i]);
