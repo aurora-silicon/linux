@@ -37,6 +37,68 @@ const MAX_VMS_PER_FILE: usize = 64;
 /// Device-wide pool of live VM objects shared across processes (`QuotaKind::VmObject`).
 const MAX_DEVICE_VMS: u32 = 512;
 
+/// Stack-inline deduplicator for unique unresident BOs in a single `VM_BIND` ioctl.
+///
+/// Sparse tile binds commonly emit hundreds of MAP ops referencing the same tile-pool BO.
+/// Summing `bo.size()` without deduplicating inflates reclaim targets by `ops.len()x` (e.g.,
+/// 512 tiles into a 64 MiB pool would ask reclaim for 32 GiB and purge all idle BOs).
+struct UnresidentTracker {
+    stack: [usize; Self::STACK_CAP],
+    stack_len: usize,
+    heap: KVec<usize>,
+    total: u64,
+}
+
+impl UnresidentTracker {
+    const STACK_CAP: usize = 16;
+
+    fn new() -> Self {
+        Self {
+            stack: [0; Self::STACK_CAP],
+            stack_len: 0,
+            heap: KVec::new(),
+            total: 0,
+        }
+    }
+
+    fn record(&mut self, key: usize, size: u64) -> Result {
+        if self.heap.is_empty() {
+            if self.stack[..self.stack_len].contains(&key) {
+                return Ok(());
+            }
+            if self.stack_len < Self::STACK_CAP {
+                self.stack[self.stack_len] = key;
+                self.stack_len += 1;
+                self.total = self.total.saturating_add(size);
+                return Ok(());
+            }
+            self.heap.reserve(Self::STACK_CAP * 2, GFP_KERNEL)?;
+            for &seen in &self.stack[..self.stack_len] {
+                match self.heap.binary_search(&seen) {
+                    Ok(_) => {}
+                    Err(idx) => {
+                        self.heap.push(seen, GFP_KERNEL)?;
+                        self.heap[idx..].rotate_right(1);
+                    }
+                }
+            }
+        }
+        match self.heap.binary_search(&key) {
+            Ok(_) => Ok(()),
+            Err(idx) => {
+                self.heap.push(key, GFP_KERNEL)?;
+                self.heap[idx..].rotate_right(1);
+                self.total = self.total.saturating_add(size);
+                Ok(())
+            }
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.total
+    }
+}
+
 /// Return `DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS` when `spec`'s submission tier keeps every
 /// fragment pass (including tiler-heap OOM partial renders) ordered behind its fragment priors.
 #[inline]
@@ -1067,17 +1129,20 @@ impl AuroraFile {
             let mut ops: [(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>); STACK_OPS] =
                 core::array::from_fn(|i| (raw[i], None));
             let ops = ops.get_mut(..n).ok_or(EINVAL)?;
-            let mut unresident = 0u64;
+            let mut unresident = UnresidentTracker::new();
             for (op, bo) in ops.iter_mut() {
                 *bo = Self::bind_op_bo(file, &vm, op)?;
                 if let Some(ref b) = bo {
                     if b.resident_bytes() == 0 {
-                        unresident = unresident.saturating_add(b.size() as u64);
+                        unresident.record(
+                            core::ptr::from_ref::<AuroraBo>(&**b) as usize,
+                            b.size() as u64,
+                        )?;
                     }
                 }
             }
-            if unresident != 0 && reg.ledger.capacity != 0 {
-                reg.idle.reclaim(reg, Some(&vm), unresident);
+            if unresident.total() != 0 && reg.ledger.capacity != 0 {
+                reg.idle.reclaim(reg, Some(&vm), unresident.total());
             }
             if trace {
                 crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
@@ -1098,18 +1163,21 @@ impl AuroraFile {
 
         let mut ops: KVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)> =
             KVec::with_capacity(n, GFP_KERNEL)?;
-        let mut unresident = 0u64;
+        let mut unresident = UnresidentTracker::new();
         for op in raw_ops {
             let bo_opt = Self::bind_op_bo(file, &vm, &op)?;
             if let Some(ref b) = bo_opt {
                 if b.resident_bytes() == 0 {
-                    unresident = unresident.saturating_add(b.size() as u64);
+                    unresident.record(
+                        core::ptr::from_ref::<AuroraBo>(&**b) as usize,
+                        b.size() as u64,
+                    )?;
                 }
             }
             ops.push((op, bo_opt), GFP_KERNEL)?;
         }
-        if unresident != 0 && reg.ledger.capacity != 0 {
-            reg.idle.reclaim(reg, Some(&vm), unresident);
+        if unresident.total() != 0 && reg.ledger.capacity != 0 {
+            reg.idle.reclaim(reg, Some(&vm), unresident.total());
         }
         if trace {
             crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
@@ -1643,6 +1711,28 @@ mod tests {
         drop(again);
         drop(slots);
         assert_eq!(reaper.flush(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_unresident_tracker_dedups_repeated_bo_and_spills() -> Result {
+        let pool_size = 64u64 << 20;
+        let mut tracker = UnresidentTracker::new();
+        /* 512 sparse tile ops into one fresh 64 MiB tile pool must count 64 MiB, not 32 GiB. */
+        for _ in 0..512 {
+            tracker.record(0x1000, pool_size)?;
+        }
+        assert_eq!(tracker.total(), pool_size);
+
+        /* Spill past STACK_CAP (16) distinct BOs into the sorted heap set, with repeats. */
+        for i in 1..=32usize {
+            tracker.record(0x1000 + i * 0x100, 4u64 << 20)?;
+            tracker.record(0x1000 + i * 0x100, 4u64 << 20)?;
+        }
+        /* Re-recording keys from the initial stack slice must still deduplicate. */
+        tracker.record(0x1000, pool_size)?;
+        tracker.record(0x1100, 4u64 << 20)?;
+        assert_eq!(tracker.total(), pool_size + 32 * (4u64 << 20));
         Ok(())
     }
 }

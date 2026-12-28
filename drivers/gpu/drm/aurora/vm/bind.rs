@@ -174,6 +174,9 @@ impl Vm {
         }
         let trace = shim::trace_vm_bind_enabled();
         const STACK_OPS: usize = 8;
+        /* Declared before `stack`/`heap` so SG-table leases stay alive until all page cursors
+         * in `pages` have been dropped. */
+        let mut bo_leases = gem::BatchBoLeases::new();
         let mut stack: [Option<gem::BoPages<'_>>; STACK_OPS] = core::array::from_fn(|_| None);
         let mut heap: KVVec<Option<gem::BoPages<'_>>> = KVVec::new();
         let pages = if ops.len() <= STACK_OPS {
@@ -195,7 +198,14 @@ impl Vm {
                     Self::validate_user_prot(op.prot, true)?;
                     let bo = bo_opt.as_ref().ok_or(EINVAL)?;
                     Self::validate_bo_prot(bo, op.prot)?;
-                    Some(gem::bo_pages(bo, bound_dev, op.bo_offset, op.size, single_page)?)
+                    Some(gem::bo_pages_batched(
+                        bo,
+                        bound_dev,
+                        &mut bo_leases,
+                        op.bo_offset,
+                        op.size,
+                        single_page,
+                    )?)
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO
                 | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH
@@ -239,11 +249,19 @@ impl Vm {
             ))
         });
 
+        let inserts = ops.len().saturating_add(map_ops);
         let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
         if batch {
-            dropped.reserve(ops.len().saturating_add(map_ops), GFP_KERNEL)?;
+            /* Reserve for `later` (`inserts`) plus a 1:1 overwrite (`ops.len()`) so sparse
+             * tile remaps do not fail attempt 0 on `dropped.capacity() < need_dropped`. */
+            dropped.reserve(inserts.saturating_add(ops.len()), GFP_KERNEL)?;
         }
         let mut prep_nodes: KVec<MapNode> = KVec::new();
+        if inserts > SPARE_MAP_NODES {
+            /* Batches larger than `SPARE_MAP_NODES` (16) would otherwise always fail attempt 0,
+             * drop `Vm::inner`, allocate `prep_nodes`, and scan the whole batch a second time. */
+            reserve_map_nodes(&mut prep_nodes, inserts)?;
+        }
         let mut pt_prealloc = PtPrealloc::new(self.raw_dev, true, true);
         let mut evicted_ts: [Option<Arc<TsVmap>>; MAX_TS_VMAPS] = [const { None }; MAX_TS_VMAPS];
         let mut attempt = 0u32;
@@ -323,7 +341,6 @@ impl Vm {
                     } else {
                         /* Prepared tables can also be reclaimed on UNMAP or error rollback. */
                         need_pt.freed_pt = need_pt.freed_pt.saturating_add(need_pt.pages);
-                        let inserts = ops.len().saturating_add(map_ops);
                         let later = if batch { inserts } else { 0 };
                         need_dropped = removable.saturating_add(later);
 
@@ -434,6 +451,9 @@ impl Vm {
         drop(prep_nodes);
         drop(evicted_ts);
         drop(dropped);
+        drop(heap);
+        drop(stack);
+        drop(bo_leases);
         stage(8, 0, Some(&res));
         res
     }

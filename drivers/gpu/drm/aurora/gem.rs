@@ -1374,14 +1374,89 @@ impl PageStream {
     }
 }
 
-/// The pages of a `VM_BIND` map of `bo` (`BoPages`), checked to lie within the BO and its table.
-pub(crate) fn bo_pages<'a>(
-    bo: &'a AuroraBo,
-    bound_dev: &'a kernel::device::Device<kernel::device::Bound>,
+struct BatchBoLease<'a> {
+    key: usize,
+    _sgt: shmem::SGTable<'a, AuroraGemData>,
+    raw: *mut bindings::sg_table,
+    backing_gen: u64,
+}
+
+/// Per-batch cache of leased shmem SG tables keyed by `AuroraBo` identity.
+///
+/// Sparse `VM_BIND` batches commonly map hundreds of tiles from the same tile-pool BO.
+/// Acquiring `bo.sg_table()` once per unique BO instead of once per op eliminates repeated
+/// `sgt_lock` + `dma_resv_lock` + `sgt_access` churn while keeping every backing leased for
+/// the entire `bind_batch()` transaction.
+pub(crate) struct BatchBoLeases<'a> {
+    entries: KVec<BatchBoLease<'a>>,
+    last: Option<(usize, *mut bindings::sg_table, u64)>,
+}
+
+impl<'a> BatchBoLeases<'a> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: KVec::new(),
+            last: None,
+        }
+    }
+
+    fn lease(
+        &mut self,
+        bo: &'a AuroraBo,
+        bound_dev: &'a kernel::device::Device<kernel::device::Bound>,
+    ) -> Result<(*mut bindings::sg_table, u64)> {
+        let key = core::ptr::from_ref::<AuroraBo>(bo) as usize;
+        if let Some((last_key, raw, backing_gen)) = self.last {
+            if last_key == key {
+                return Ok((raw, backing_gen));
+            }
+        }
+        match self.entries.binary_search_by_key(&key, |e| e.key) {
+            Ok(idx) => {
+                let entry = &self.entries[idx];
+                self.last = Some((key, entry.raw, entry.backing_gen));
+                Ok((entry.raw, entry.backing_gen))
+            }
+            Err(idx) => {
+                if bo.is_purged() {
+                    return Err(EINVAL);
+                }
+                // A restore can use its own populated shmem, which MemAvailable does
+                // not include. Only check new commitments, in create_user_bo.
+                let sgt = bo.sg_table(bound_dev)?;
+                /* Private objects track all holders in pages_changed instead. */
+                bo.reservation.note_resident();
+                /* `scatterlist::SGTable` is a transparent `struct sg_table`, leased while `sgt`
+                 * lives inside `self.entries` (its deref points at C's heap `shmem->sgt`, so
+                 * moving `sgt` on `KVec` growth preserves `raw`). */
+                let raw = core::ptr::from_ref::<kernel::scatterlist::SGTable>(&sgt)
+                    .cast_mut()
+                    .cast::<bindings::sg_table>();
+                /* Read under the lease, which excludes release: a later release bumps it first. */
+                let backing_gen = bo.sg_backing_gen.load(Ordering::Acquire);
+                self.entries.push(
+                    BatchBoLease {
+                        key,
+                        _sgt: sgt,
+                        raw,
+                        backing_gen,
+                    },
+                    GFP_KERNEL,
+                )?;
+                self.entries[idx..].rotate_right(1);
+                self.last = Some((key, raw, backing_gen));
+                Ok((raw, backing_gen))
+            }
+        }
+    }
+}
+
+fn validate_bo_page_range(
+    bo: &AuroraBo,
     bo_offset: u64,
     size: u64,
     single_page: bool,
-) -> Result<BoPages<'a>> {
+) -> Result<(usize, usize)> {
     let mask = (PAGE_SIZE as u64) - 1;
     if size == 0 || (bo_offset & mask) != 0 || (size & mask) != 0 {
         return Err(EINVAL);
@@ -1399,6 +1474,18 @@ pub(crate) fn bo_pages<'a>(
     {
         return Err(EINVAL);
     }
+    Ok((start_page, count))
+}
+
+/// The pages of a `VM_BIND` map of `bo` (`BoPages`), checked to lie within the BO and its table.
+pub(crate) fn bo_pages<'a>(
+    bo: &'a AuroraBo,
+    bound_dev: &'a kernel::device::Device<kernel::device::Bound>,
+    bo_offset: u64,
+    size: u64,
+    single_page: bool,
+) -> Result<BoPages<'a>> {
+    let (start_page, count) = validate_bo_page_range(bo, bo_offset, size, single_page)?;
 
     if let Some(ref up) = bo.userptr {
         /* Pinned and mapped for the life of the BO. */
@@ -1430,6 +1517,39 @@ pub(crate) fn bo_pages<'a>(
         cursor,
         count,
         _lease: Some(sgt),
+    })
+}
+
+/// Batched counterpart to [`bo_pages`] that deduplicates SG-table leases across repeated maps of
+/// the same BO in a single `VM_BIND` ioctl.
+///
+/// The caller must keep `leases` alive for at least as long as the returned `BoPages` is read.
+pub(crate) fn bo_pages_batched<'a>(
+    bo: &'a AuroraBo,
+    bound_dev: &'a kernel::device::Device<kernel::device::Bound>,
+    leases: &mut BatchBoLeases<'a>,
+    bo_offset: u64,
+    size: u64,
+    single_page: bool,
+) -> Result<BoPages<'a>> {
+    let (start_page, count) = validate_bo_page_range(bo, bo_offset, size, single_page)?;
+
+    if let Some(ref up) = bo.userptr {
+        /* Pinned and mapped for the life of the BO. */
+        let cursor = bo.sg_seek.lock().cursor(up.sgt, 0, start_page, count)?;
+        return Ok(BoPages {
+            cursor,
+            count,
+            _lease: None,
+        });
+    }
+
+    let (raw, backing_gen) = leases.lease(bo, bound_dev)?;
+    let cursor = bo.sg_seek.lock().cursor(raw, backing_gen, start_page, count)?;
+    Ok(BoPages {
+        cursor,
+        count,
+        _lease: None,
     })
 }
 
