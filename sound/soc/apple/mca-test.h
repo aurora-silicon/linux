@@ -192,6 +192,7 @@ static struct mca_test_env *mca_test_env_alloc(struct kunit *test)
 		cl->base = (__force void __iomem *)regs;
 		cl->pd_dev = env->pd_dev[i];
 		cl->port_clk_driver = -1;
+		cl->consumer_syncgen_port = -1;
 		spin_lock_init(&cl->lock);
 
 		env->fe_dai[i].id = i;
@@ -2271,6 +2272,187 @@ static void mca_consumer_fmt_set_and_role_change_guard_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, sense->clk_provider);
 }
 
+/*
+ * If mca_fe_set_fmt(BC_FC) commits the consumer role after mca_pcm_open() left
+ * consumer_substream == NULL and the consumer subsequently activates
+ * (consumer_rpm_held == true), mca_fe_shutdown() must drop the extra base PD
+ * reference so mca_close() does not leak audio_p runtime PM.
+ */
+static void mca_consumer_late_set_fmt_shutdown_releases_rpm_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_cluster *be0 = &mca->clusters[0];
+	struct mca_cluster *sense = &mca->clusters[1];
+	struct snd_pcm_substream *play_be_sub = &env->be_sub[0];
+	struct snd_pcm_substream *sense_fe_sub = &env->fe_sub[1];
+	struct device *base_pd;
+	struct mca_probe_stub_state st = {};
+
+	base_pd = kunit_device_register(test, "mca-late-fmt-base-pd");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, base_pd);
+	KUNIT_ASSERT_EQ(test, devm_pm_runtime_enable(base_pd), 0);
+
+	st.pd_attach_ret = base_pd;
+	test->priv = &st;
+	kunit_activate_static_stub(test, mca_pd_attach_by_id, mca_test_pd_attach_stub);
+	kunit_activate_static_stub(test, mca_pd_detach, mca_test_pd_detach_stub);
+	kunit_activate_static_stub(test, mca_reset_control_reset, mca_test_reset_stub);
+	kunit_activate_static_stub(test, mca_reset_control_rearm, mca_test_rearm_stub);
+	kunit_activate_static_stub(test, mca_fe_enable_clocks, mca_test_noop_enable_clocks);
+	kunit_activate_static_stub(test, mca_fe_disable_clocks, mca_test_noop_disable_clocks);
+
+	mca->rstc = (struct reset_control *)0x1;
+	KUNIT_ASSERT_EQ(test, apple_mca_attach_base_pd_and_reset(mca), 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(base_pd), 0);
+	KUNIT_ASSERT_TRUE(test, pm_runtime_status_suspended(base_pd));
+
+	be0->clk_provider = true;
+	sense->clk_provider = false;
+	sense->fmt_set = false;
+	sense->consumer_substream = NULL;
+	play_be_sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
+	sense_fe_sub->stream = SNDRV_PCM_STREAM_CAPTURE;
+	mca_test_link_dpcm(env, 0, 0, 0, SNDRV_PCM_STREAM_PLAYBACK);
+	mca_test_link_dpcm(env, 1, 1, 0, SNDRV_PCM_STREAM_CAPTURE);
+
+	/* Commit BC_FC after open (consumer_substream remains NULL). */
+	KUNIT_ASSERT_EQ(test,
+			mca_fe_set_fmt(&env->fe_dai[1],
+				       SND_SOC_DAIFMT_BC_FC |
+				       SND_SOC_DAIFMT_I2S |
+				       SND_SOC_DAIFMT_NB_IF),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			mca_test_fe_hw_params_sub(test, sense_fe_sub, &env->fe_dai[1],
+						  48000, SNDRV_PCM_FORMAT_S16_LE),
+			0);
+	KUNIT_ASSERT_EQ(test, mca_fe_prepare(sense_fe_sub, &env->fe_dai[1]), 0);
+	KUNIT_ASSERT_TRUE(test, sense->consumer_parked);
+
+	/* Activate consumer via playback BE, then shut down FE while BE stays active. */
+	KUNIT_ASSERT_EQ(test, mca_be_startup(play_be_sub, &env->be_dai[0]), 0);
+	KUNIT_ASSERT_EQ(test, mca_be_prepare(play_be_sub, &env->be_dai[0]), 0);
+	KUNIT_ASSERT_FALSE(test, sense->consumer_parked);
+	KUNIT_ASSERT_TRUE(test, sense->consumer_rpm_held);
+	KUNIT_ASSERT_EQ(test, sense->consumer_syncgen_port, 0);
+
+	mca_fe_shutdown(sense_fe_sub, &env->fe_dai[1]);
+	KUNIT_EXPECT_FALSE(test, sense->consumer_rpm_held);
+	KUNIT_EXPECT_FALSE(test, sense->consumer_parked);
+	KUNIT_EXPECT_EQ(test, sense->consumer_portmask, 0);
+	KUNIT_EXPECT_EQ(test, sense->consumer_syncgen_port, -1);
+	KUNIT_EXPECT_NULL(test, sense->pd_link);
+
+	/* Once BE shuts down too, base_pd must suspend cleanly with zero leaked refs. */
+	mca_be_shutdown(play_be_sub, &env->be_dai[0]);
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(base_pd), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(base_pd));
+
+	mca->clusters[0].pd_dev = NULL;
+	mca->clusters[1].pd_dev = NULL;
+	apple_mca_release(mca);
+}
+
+/*
+ * When a gated clock-consumer capture FE is connected to multiple BE ports,
+ * stopping the currently programmed SYNCGEN BE port while another BE port in
+ * consumer_portmask still has active clocks must re-park and re-activate the
+ * consumer onto the remaining active BE port. Starting a second BE port while
+ * the programmed BE port is still active must not disturb the running consumer.
+ */
+static void mca_consumer_multi_be_syncgen_failover_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_cluster *be0 = &mca->clusters[0];
+	struct mca_cluster *sense = &mca->clusters[1];
+	struct snd_pcm_substream *play_be0_sub = &env->be_sub[0];
+	struct snd_pcm_substream *play_be1_sub = &env->be_sub[1];
+	struct snd_pcm_substream *sense_fe_sub = &env->fe_sub[1];
+	struct snd_soc_dpcm extra_dpcm[2] = {};
+	unsigned int reset_calls = 0;
+
+	be0->clk_provider = true;
+	sense->clk_provider = false;
+	sense->fmt_set = true;
+	play_be0_sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
+	play_be1_sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
+	sense_fe_sub->stream = SNDRV_PCM_STREAM_CAPTURE;
+
+	/* FE0 drives both BE0 and BE1 playback; consumer FE1 listens to both BE0 and BE1. */
+	mca_test_link_dpcm(env, 0, 0, 0, SNDRV_PCM_STREAM_PLAYBACK);
+	mca_test_link_dpcm(env, 1, 1, 0, SNDRV_PCM_STREAM_CAPTURE);
+
+	extra_dpcm[0].fe = env->fe_rtd[0];
+	extra_dpcm[0].be = env->be_rtd[1];
+	list_add_tail(&extra_dpcm[0].list_be,
+		      &env->fe_rtd[0]->dpcm[SNDRV_PCM_STREAM_PLAYBACK].be_clients);
+	list_add_tail(&extra_dpcm[0].list_fe,
+		      &env->be_rtd[1]->dpcm[SNDRV_PCM_STREAM_PLAYBACK].fe_clients);
+
+	extra_dpcm[1].fe = env->fe_rtd[1];
+	extra_dpcm[1].be = env->be_rtd[1];
+	list_add_tail(&extra_dpcm[1].list_be,
+		      &env->fe_rtd[1]->dpcm[SNDRV_PCM_STREAM_CAPTURE].be_clients);
+	list_add_tail(&extra_dpcm[1].list_fe,
+		      &env->be_rtd[1]->dpcm[SNDRV_PCM_STREAM_CAPTURE].fe_clients);
+
+	test->priv = &reset_calls;
+	kunit_activate_static_stub(test, mca_fe_enable_clocks, mca_test_noop_enable_clocks);
+	kunit_activate_static_stub(test, mca_fe_disable_clocks, mca_test_noop_disable_clocks);
+	kunit_activate_static_stub(test, mca_fe_early_trigger_cl, mca_test_count_early_trigger);
+
+	KUNIT_ASSERT_EQ(test,
+			mca_test_fe_hw_params_sub(test, sense_fe_sub, &env->fe_dai[1],
+						  48000, SNDRV_PCM_FORMAT_S16_LE),
+			0);
+	KUNIT_ASSERT_EQ(test, mca_fe_prepare(sense_fe_sub, &env->fe_dai[1]), 0);
+	KUNIT_ASSERT_TRUE(test, sense->consumer_parked);
+	KUNIT_EXPECT_EQ(test, sense->consumer_portmask, (int)(BIT(0) | BIT(1)));
+	KUNIT_EXPECT_EQ(test, sense->consumer_syncgen_port, -1);
+	sense->consumer_triggered = true;
+
+	/* Activate on BE1 first, then start BE0: must stay on BE1 without glitching. */
+	KUNIT_ASSERT_EQ(test, mca_be_startup(play_be1_sub, &env->be_dai[1]), 0);
+	KUNIT_ASSERT_EQ(test, mca_be_prepare(play_be1_sub, &env->be_dai[1]), 0);
+	KUNIT_EXPECT_FALSE(test, sense->consumer_parked);
+	KUNIT_EXPECT_EQ(test, sense->consumer_syncgen_port, 1);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(sense->base + REG_SYNCGEN_MCLK_SEL),
+			(u32)SYNCGEN_MCLK_BE_CLK(1));
+	KUNIT_EXPECT_EQ(test, reset_calls, 1U);
+
+	KUNIT_ASSERT_EQ(test, mca_be_startup(play_be0_sub, &env->be_dai[0]), 0);
+	KUNIT_ASSERT_EQ(test, mca_be_prepare(play_be0_sub, &env->be_dai[0]), 0);
+	KUNIT_EXPECT_EQ(test, sense->consumer_syncgen_port, 1);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(sense->base + REG_SYNCGEN_MCLK_SEL),
+			(u32)SYNCGEN_MCLK_BE_CLK(1));
+	KUNIT_EXPECT_EQ(test, reset_calls, 1U);
+
+	/* Shut down BE1 while BE0 stays active: SYNCGEN must fail over to BE0. */
+	mca_be_shutdown(play_be1_sub, &env->be_dai[1]);
+	KUNIT_EXPECT_FALSE(test, sense->consumer_parked);
+	KUNIT_EXPECT_TRUE(test, sense->consumer_hw_ready);
+	KUNIT_EXPECT_EQ(test, sense->consumer_syncgen_port, 0);
+	KUNIT_EXPECT_NOT_NULL(test, sense->pd_link);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(sense->base + REG_SYNCGEN_MCLK_SEL),
+			(u32)SYNCGEN_MCLK_BE_CLK(0));
+	KUNIT_EXPECT_EQ(test, readl_relaxed(sense->base + REG_SYNCGEN_STATUS),
+			(u32)SYNCGEN_STATUS_EN);
+	KUNIT_EXPECT_EQ(test,
+			readl_relaxed(sense->base + CLUSTER_RX_OFF + REG_SERDES_STATUS),
+			(u32)SERDES_STATUS_EN);
+	KUNIT_EXPECT_EQ(test, reset_calls, 2U);
+
+	/* Shut down last active BE0: consumer must park cleanly. */
+	mca_be_shutdown(play_be0_sub, &env->be_dai[0]);
+	KUNIT_EXPECT_TRUE(test, sense->consumer_parked);
+	KUNIT_EXPECT_EQ(test, sense->consumer_syncgen_port, -1);
+	KUNIT_EXPECT_NULL(test, sense->pd_link);
+
+	KUNIT_EXPECT_EQ(test, mca_fe_hw_free(sense_fe_sub, &env->fe_dai[1]), 0);
+}
+
 static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_rx_delay_of_ports),
 	KUNIT_CASE(mca_capture_lap_by_time),
@@ -2302,6 +2484,8 @@ static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_consumer_park_on_fe_release_clocks_test),
 	KUNIT_CASE(mca_base_pd_decoupled_from_asoc_rpm_test),
 	KUNIT_CASE(mca_consumer_fmt_set_and_role_change_guard_test),
+	KUNIT_CASE(mca_consumer_late_set_fmt_shutdown_releases_rpm_test),
+	KUNIT_CASE(mca_consumer_multi_be_syncgen_failover_test),
 #ifdef CONFIG_COMMON_CLK
 	KUNIT_CASE(mca_consumer_be_prepare_rollback_on_activate_fail_test),
 	KUNIT_CASE(mca_fe_hw_params_new_rate_test),
