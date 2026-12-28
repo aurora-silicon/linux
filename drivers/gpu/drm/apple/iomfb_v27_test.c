@@ -4775,6 +4775,50 @@ static void v27_fastset_invalidates_idle_and_blm_test(struct kunit *test)
 	drm_framebuffer_put(&t->replay_fb);
 }
 
+/*
+ * Repeated displayed flips and kicks advance v27_idle_deadline lazily without
+ * cancelling an already-pending timer, deferring idle-cache negotiation while
+ * the deadline stays in the future. A pending 10 s retry backoff is still
+ * shortened immediately when a new frame displays.
+ */
+static void v27_idle_lazy_arm_and_retry_shorten_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+	unsigned long flags;
+
+	/* Repeated flips arm once and keep the worker deferred past future deadline. */
+	v27_idle_test_present_static(t);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_retry_pending);
+	v27_idle_test_present_static(t);
+	iomfb_v27_idle_cache_kick(dcp);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+
+	/* Firing early before v27_idle_deadline re-arms without negotiating. */
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_deadline = jiffies + 60 * HZ;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
+	flush_delayed_work(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+
+	/*
+	 * After a 10 s retry backoff is queued, a fresh displayed frame clears
+	 * v27_idle_retry_pending and shortens the timer back to normal delay.
+	 */
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	iomfb_v27_idle_cache_retry(dcp);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_retry_pending);
+
+	v27_idle_test_present_static(t);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_retry_pending);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -4846,6 +4890,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_edr_skip_test),
 	KUNIT_CASE(v27_idle_pinned_descriptor_change_test),
 	KUNIT_CASE(v27_fastset_invalidates_idle_and_blm_test),
+	KUNIT_CASE(v27_idle_lazy_arm_and_retry_shorten_test),
 	{}
 };
 
