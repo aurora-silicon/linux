@@ -73,6 +73,8 @@ static void hci_sync_kunit_cleanup_dev(void *data)
 	hdev->req_skb = NULL;
 	kfree_skb(hdev->req_rsp);
 	hdev->req_rsp = NULL;
+	if (test_and_clear_bit(HCI_UP, &hdev->flags))
+		hci_dev_put(hdev);
 	hci_free_dev(hdev);
 }
 
