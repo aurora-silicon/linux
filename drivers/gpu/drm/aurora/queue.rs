@@ -236,8 +236,31 @@ struct QueueInner {
 // SAFETY: pointers refer to pinned GEM shmem vmaps owned by `Queue` for its lifetime.
 unsafe impl Send for QueueInner {}
 
+/// Drop a parked `Behind` mesh ticket unless its `end_cons` still matches the command at the
+/// head of its lane's backlog.
+pub(crate) fn prune_mesh_ticket_slot(
+    slot: &mut Option<(u32, Ticket)>,
+    head_end_cons: Option<u32>,
+) {
+    let keep = slot
+        .as_ref()
+        .is_some_and(|(end, _)| head_end_cons == Some(*end));
+    if !keep {
+        *slot = None;
+    }
+}
+
 impl QueueInner {
     fn kept_any(&self) -> bool { self.backlog.iter().any(|b| !b.is_empty()) }
+    fn prune_mesh_tickets(&mut self) {
+        for lane in 0..LANES {
+            let head_end = self.backlog[lane]
+                .first()
+                .and_then(|d| d.cmds.get(d.next))
+                .map(|c| c.end_cons);
+            prune_mesh_ticket_slot(&mut self.mesh_ticket[lane], head_end);
+        }
+    }
     fn newest_seq(&self, lane: usize) -> Option<u64> {
         let held = self.backlog.get(lane).is_some_and(|b| !b.is_empty());
         held.then(|| self.lane_seq.get(lane).map_or(0, |s| s.saturating_sub(1)))
