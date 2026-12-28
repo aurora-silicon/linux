@@ -1831,6 +1831,8 @@ ASAHI_RUST.append('wait-hint-tests.rs')
 # Python that runs on the host but imports its neighbours, so it keeps the
 # script directory on sys.path (-E -s instead of -I).
 SUITES = [
+    ('dcp-v27-resleep', ROOT / 'drivers/gpu/drm/apple/tests',
+     ['python3', '-I', '-B', 'v27-resleep.py']),
     ('apple-dcp', GPU / 'apple-dcp', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
     ('apple-dcp-plane-layout', GPU / 'apple-dcp',
      ['python3', '-E', '-s', '-B', 'plane-layout.py', '--mutations', '--output', '{out}']),
