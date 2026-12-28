@@ -3234,7 +3234,7 @@ static void apple_clpc_slow_idle_queue_test(struct kunit *test)
 	 * Use has_pmc=false around halt here because no real PMC device exists.
 	 */
 	clpc->has_pmc = false;
-	apple_clpc_halt(clpc);
+	apple_clpc_halt(clpc, false);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->idle_work));
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->slow_work));
@@ -3268,6 +3268,111 @@ static void apple_clpc_slow_idle_queue_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+static void apple_clpc_pmc_floor_lifecycle_test(struct kunit *test)
+{
+	struct apple_clpc_work_probe *probe =
+		kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	struct apple_clpc_cpg_test_state st = {};
+	struct apple_clpc *clpc;
+	struct device dev = {};
+	unsigned int cpu;
+
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+	clpc = &probe->clpc;
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	mutex_init(&clpc->sample_lock);
+	mutex_init(&clpc->qos_lock);
+	mutex_init(&clpc->idle_lock);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	INIT_DELAYED_WORK(&clpc->slow_work, apple_clpc_test_slow_work_run);
+	apple_clpc_cpg_test_ctx = &st;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_clpc_cpg_test_ctx_clear,
+						  NULL),
+			0);
+	kunit_activate_static_stub(test, apple_clpc_floor_update,
+				   apple_clpc_cpg_fake_floor_update);
+
+	clpc->hw = &apple_clpc_hw_t8140;
+	clpc->has_pmc = true;
+	clpc->saved_floor = 0x3;
+	clpc->last_floor = 0x3;
+	clpc->last_reason = APPLE_CLPC_REASON_CPU;
+	clpc->idle_timers = alloc_percpu(struct apple_clpc_idle_timer);
+	KUNIT_ASSERT_NOT_NULL(test, clpc->idle_timers);
+	for_each_possible_cpu(cpu) {
+		struct apple_clpc_idle_timer *t =
+			per_cpu_ptr(clpc->idle_timers, cpu);
+
+		t->clpc = clpc;
+		timer_setup(&t->timer, apple_clpc_idle_timer_fn,
+			    TIMER_DEFERRABLE | TIMER_PINNED);
+	}
+	cpumask_clear(&clpc->idle_online_cpus);
+	dev_set_drvdata(&dev, clpc);
+
+	/*
+	 * Probe start must drop iBoot's saved floor to 0 even when idle_on_time
+	 * arms deferrable per-CPU timers without queueing an initial sample.
+	 */
+	apple_clpc_start(clpc);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.last_floor, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clpc->last_floor), 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clpc->last_reason), 0U);
+	if (!tick_nohz_full_enabled())
+		KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed),
+				APPLE_CLPC_IDLE_ARMED);
+
+	/*
+	 * System suspend must clear any held floor to 0 instead of writing
+	 * saved_floor (0x3) back into PMC for the whole sleep.
+	 */
+	clpc->last_floor = 0x3;
+	clpc->last_reason = APPLE_CLPC_REASON_HOST_GPU;
+	clpc->vote[APPLE_CLPC_DCS].state = 3;
+	st.last_floor = 0x3;
+	KUNIT_EXPECT_EQ(test, apple_clpc_suspend(&dev), 0);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 2U);
+	KUNIT_EXPECT_EQ(test, st.last_floor, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clpc->last_floor), 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clpc->last_reason), 0U);
+	KUNIT_EXPECT_EQ(test, clpc->vote[APPLE_CLPC_DCS].state, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed), APPLE_CLPC_IDLE_OFF);
+
+	/*
+	 * Resume must also write 0 before re-arming idle timers so any floor
+	 * re-seeded by firmware across sleep does not stay pinned on wake.
+	 */
+	st.last_floor = 0x3;
+	KUNIT_EXPECT_EQ(test, apple_clpc_resume(&dev), 0);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 3U);
+	KUNIT_EXPECT_EQ(test, st.last_floor, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clpc->last_floor), 0U);
+	if (!tick_nohz_full_enabled())
+		KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed),
+				APPLE_CLPC_IDLE_ARMED);
+
+	/* Driver removal/unbind still restores the saved boot floor. */
+	apple_clpc_halt(clpc, true);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 4U);
+	KUNIT_EXPECT_EQ(test, st.last_floor, 0x3U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clpc->last_floor), 0x3U);
+
+	/* Failed floor write is accounted in update_errors. */
+	st.floor_ret = -EIO;
+	apple_clpc_halt(clpc, false);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 5U);
+	KUNIT_EXPECT_EQ(test, st.last_floor, 0U);
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 1UL);
+
+	free_percpu(clpc->idle_timers);
+	clpc->idle_timers = NULL;
+	free_cpumask_var(clpc->covered);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -3297,6 +3402,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_gpu_noop_wake_test),
 	KUNIT_CASE(apple_clpc_slow_delay_test),
 	KUNIT_CASE(apple_clpc_slow_idle_queue_test),
+	KUNIT_CASE(apple_clpc_pmc_floor_lifecycle_test),
 	{}
 };
 
