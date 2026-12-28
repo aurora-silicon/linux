@@ -6350,9 +6350,14 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
  * AppleT8142PCIe, the same class (APCIECoreRCGen4Port.cpp) the M5 Pro's AppleT6050PCIe
  * builds and pcie-apple-core.c's apple_pcie_t6050_port_disable() follows.
  */
+#define RADIO_PORT_PME_TURN_OFF	0x88
+#define RADIO_PORT_PME_SEND	BIT(0)
+#define RADIO_PORT_PME_BIT4	BIT(4)
 #define RADIO_PORT_INTSTAT	0x100
 #define RADIO_PORT_PERST_GUARD	0x13c
+#define RADIO_PORT_LINKSTS_L2	BIT(6)
 #define RADIO_PORT_LINKSTS_PHY_ALL0	BIT(12)
+#define RADIO_PORT_APPCLK_CGDIS	BIT(8)
 #define RADIO_PORT_OUTS_TRANS	0x820
 #define RADIO_PORT_STATUS_RESET	BIT(2)
 #define RADIO_LANE_CGEN		BIT(31)
@@ -6397,6 +6402,24 @@ static int sleep_radio_port_stop(struct apple_sleep *s)
 		s->radio_stop_step = "port not ready";
 		ret = -ENOLINK;
 		goto pin;
+	}
+
+	/*
+	 * Transition the N1 link to L2/L3 Ready via PME_Turn_Off before
+	 * asserting PERST#, matching apple_pcie_t6050_port_l2().
+	 */
+	if (readl(port + RADIO_PORT_LINKSTS) & RADIO_PORT_LINKSTS_UP) {
+		writel(readl(port + RADIO_PORT_APPCLK) | RADIO_PORT_APPCLK_CGDIS,
+		       port + RADIO_PORT_APPCLK);
+		writel(RADIO_PORT_PME_SEND | RADIO_PORT_PME_BIT4,
+		       port + RADIO_PORT_PME_TURN_OFF);
+		ret |= sleep_radio_poll(s, "PME_Turn_Off send",
+					port + RADIO_PORT_PME_TURN_OFF,
+					RADIO_PORT_PME_SEND, 0, 25000);
+		ret |= sleep_radio_poll(s, "PME_Turn_Off L2",
+					port + RADIO_PORT_LINKSTS,
+					RADIO_PORT_LINKSTS_L2,
+					RADIO_PORT_LINKSTS_L2, 25000);
 	}
 
 	ret |= sleep_radio_poll(s, "PORT_STS link reset", port + RADIO_PORT_STATUS,
