@@ -95,7 +95,7 @@ static struct xhci_hcd xhci_context;
 struct dwc3 { bool sys_wakeup, dis_u2_susphy_quirk, dis_u3_susphy_quirk, gadget_suspended; struct platform_device *xhci; };
 enum { DWC3_APPLE_PROBE_PENDING, DWC3_APPLE_NO_CABLE, DWC3_APPLE_HOST, DWC3_APPLE_DEVICE };
 /* pre_core_rpm is T8132 only: runtime PM before the first core probe; never set here. */
-struct dwc3_apple { struct dwc3 dwc; struct device *dev; int lock,state; void *role_sw; bool pre_core_rpm, dt_dis_u2_susphy, dt_dis_u3_susphy, shutting_down, sleep_ddr, sleep_gadget_off, sleep_dead; };
+struct dwc3_apple { struct dwc3 dwc; struct device *dev; int lock,state; void *role_sw; bool pre_core_rpm, dt_dis_u2_susphy, dt_dis_u3_susphy, shutting_down, sleep_ddr, sleep_gadget_off, sleep_dead, sleep_xhci_pending; };
 static void __attribute__((unused)) apple_sleep_usb_slp_ddr(bool on) { (void)on; }
 static struct dwc3_apple apple_context;
 #define to_dwc3_apple(d) container_of(d,struct dwc3_apple,dwc)

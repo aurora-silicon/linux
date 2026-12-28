@@ -420,6 +420,8 @@ static void t6040_sleep_after_dp_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(port.usb2),
 			APPLE_ATCPHY_SLEEP_RESET);
 	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_power_up(port.usb2), 0);
+	/* A second pass aborted before enter must not report the first reset. */
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(port.usb2), 0);
 	KUNIT_EXPECT_TRUE(test, t6040_sleep_test_runs(tphy));
 	apple_t6040_atcphy_sleep_finish(port.usb2, true);
 
@@ -801,7 +803,7 @@ static void t6040_sleep_enter_refused_dark_wake_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(phy), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
 	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
-	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(phy), APPLE_ATCPHY_SLEEP_RESET);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(phy), 0);
 	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_power_up(phy), 0);
 
 	apple_t6040_atcphy_sleep_finish(phy, true);

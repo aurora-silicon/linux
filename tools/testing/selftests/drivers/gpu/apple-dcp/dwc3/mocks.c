@@ -126,6 +126,7 @@ struct dwc3_apple {
 	enum dwc3_apple_state sleep_state;
 	/* Votes sleep DDR while the host is up; the fixtures leave it off. */
 	bool sleep_ddr;
+	bool sleep_xhci_pending;
 	bool rpm_held, host_only;
 	/* T8132 only: runtime PM before the first core probe; never set here. */
 	bool pre_core_rpm;
@@ -147,6 +148,7 @@ struct dwc3_apple {
 	 * router's sleep, and the role its port controller asked for meanwhile.
 	 */
 	bool sleep_tunnel;
+	bool sleep_tunnel_pending;
 	enum usb_role sleep_tunnel_role;
 	/* The controller maximum saved by a high-speed gadget clamp; UNKNOWN here. */
 	enum usb_device_speed maximum_speed;
