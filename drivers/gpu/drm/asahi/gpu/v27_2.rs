@@ -2075,11 +2075,12 @@ impl RootV27_2 {
                     put32(data, offset, value);
                 }
             }
-            if crate::g14_v27_2::allow_render_compute_overlap(cfg) {
-                for (offset, value) in g14_v27_2_abi::G13_OVERLAP_COMPUTE_WATCHDOG {
-                    if let Some(offset) = layout.globals_at(offset) {
-                        put32(data, offset, value);
-                    }
+            let (soft, kill) = g14_v27_2_abi::compute_watchdog_limits(
+                crate::g14_v27_2::allow_render_compute_overlap(cfg),
+            );
+            for (offset, value) in [(0x9c8usize, soft), (0x9cc, kill)] {
+                if let Some(offset) = layout.globals_at(offset) {
+                    put32(data, offset, value);
                 }
             }
             crate::pgtable::clean_poc(data.as_ptr(), data.len());
