@@ -483,9 +483,25 @@ static bool of_device_is_available(const struct device_node *n)
 {
 	return n && n->available;
 }
+
+struct of_device_id {
+	const char *compatible;
+};
+
 static bool of_device_is_compatible(const struct device_node *n, const char *s)
 {
 	return n && n->compatible && !strcmp(n->compatible, s);
+}
+
+static const struct of_device_id *
+of_match_node(const struct of_device_id *matches, const struct device_node *n)
+{
+	if (!matches || !n)
+		return NULL;
+	for (; matches->compatible && matches->compatible[0]; matches++)
+		if (of_device_is_compatible(n, matches->compatible))
+			return matches;
+	return NULL;
 }
 static bool of_property_read_bool(const struct device_node *n, const char *p)
 {

@@ -1191,10 +1191,11 @@ enum drm_asahi_bind_flags {
 	 * must be populated by the GPU (or before its first GPU read), and never
 	 * written by the CPU again while bound.
 	 *
-	 * Only firmware that qualifies a cache teardown accepts the flag
-	 * (G17 PublishedRoots and G18/T8152 is_no_peer: the PTEs are downgraded
-	 * to uncached and TLB-invalidated before unmap). Elsewhere the bind
-	 * fails with -EOPNOTSUPP.
+	 * The kernel accepts the flag where it can make the PTEs uncached and
+	 * invalidate them in every GPU context of the VM before it unmaps them:
+	 * on G16, G17 and G18, and on G15 depending on the firmware. Elsewhere
+	 * the bind fails with -EOPNOTSUPP. There is no feature bit; userspace
+	 * finds out by trying a bind.
 	 *
 	 * Where the flag is accepted, binding a userptr object
 	 * (DRM_IOCTL_ASAHI_GEM_USERPTR) or a PRIME-imported dma-buf with it

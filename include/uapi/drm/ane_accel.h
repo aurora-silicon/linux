@@ -21,9 +21,11 @@ extern "C" {
  * - ane_t6021 (H14 family: T6020, T6021, T6022, T8112) implements ABI
  *   version %DRM_ANE_ABI_V2: GET_CAPS, BO_INIT, BO_FREE, PROG_LOAD,
  *   PROC_CREATE and EXEC.
- * - ane_t6021 on H16 (T6041) and H17 (T8140) implements ABI version
- *   %DRM_ANE_ABI_V3: GET_CAPS, H16_LOAD and H16_EXEC. The node exists only
- *   after the staged opt-in reached its program stage. DRM_IOCTL_VERSION
+ * - ane_t6021 on H15 (T8122, T6030, T6031, T6034), H16 (T8132, T6040,
+ *   T6041), H17 (T8140, T8142, T6050) and H18 (T8152), and on a T8112 whose
+ *   boot loader handed over a firmware with a known layout, implements ABI
+ *   version %DRM_ANE_ABI_V3: GET_CAPS, H16_LOAD and H16_EXEC. The node exists
+ *   only with a boot loader hand-off the driver accepts. DRM_IOCTL_VERSION
  *   minor 1 adds surface mappings (%DRM_ANE_H16_MMAP_OFFSET) and
  *   %DRM_ANE_H16_EXEC_IN_PLACE. Minor 2 adds dma-buf surface export
  *   (%DRM_IOCTL_ANE_H16_EXPORT_DMABUF) and asynchronous fenced execution
@@ -42,9 +44,9 @@ extern "C" {
  *   %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES.
  *
  * The DRM_IOCTL_VERSION major and &drm_ane_get_caps.abi_version both give
- * the ABI version. The two versions share the ioctl numbers and the
+ * the ABI version. The versions share the ioctl numbers and the
  * structures, and a number is never given to a second ioctl. A driver
- * rejects the ioctls of the other version. A structure grows only at its
+ * rejects the ioctls of the other versions. A structure grows only at its
  * end; &drm_ane_get_caps.size tells which fields the driver filled in.
  *
  * Every pad and reserved field, and every flags field with no flags
@@ -407,10 +409,12 @@ struct drm_ane_h16_section {
  * The kernel validates the HWX, places every section in its own private
  * mapping, then loads the program and creates its process. The program
  * belongs to this file and is unloaded when the file closes. The HWX must
- * be compiled for the engine that GET_CAPS reports. On H17 a firmware boot
- * accepts any number of programs, one per file. On H16 a firmware boot
- * accepts one program: a second H16_LOAD fails with -EBUSY, also after the
- * first program closed, and a reboot starts a new firmware boot.
+ * be compiled for the engine that GET_CAPS reports. A file holds one
+ * program: a second H16_LOAD fails with -EBUSY, unless the first program was
+ * lost in a restart of the engine. Other files can load programs of their own
+ * until the firmware has no room, which fails with -ENOSPC. On a T8112 the
+ * driver does not refuse the program of a second file either, but it is not
+ * known to work there.
  */
 struct drm_ane_h16_load {
 	__u64 hwx_ptr;

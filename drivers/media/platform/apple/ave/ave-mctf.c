@@ -372,8 +372,11 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	/* M5 Pro/Max (T6050), other 27.2+ builds: not yet tested on hardware */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26B123, 12, false),
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26C5035, 12, false),
-	/* M5 (T8142), macOS 27.2 (26B123): not yet tested on hardware */
-	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8142_26B123, 12, false),
+	/*
+	 * M5 (T8142, J815), macOS 27.2 (26B123): runs on DART stream 0. With
+	 * stream 12 off on both encoder DARTs the output is byte-identical.
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8142_26B123, 0, true),
 	/* M6 (T8152, J873g), macOS 27.2 (26B123): 26B123 layout, stream 12 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8152_26B123, 12, true),
 	/* M6 (T8152, J804/J833ct), macOS 27.2 (26B7124): not yet tested on hardware */
@@ -686,6 +689,7 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	sess->progress = jiffies;
 	sess->last_sent = jiffies;
 	sess->busy++;
+	ave_usage_frame_begin(&ave->usage);
 	sess->frames++;
 	return 0;
 }

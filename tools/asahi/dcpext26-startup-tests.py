@@ -68,13 +68,14 @@ typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u6
 #define dev_warn_ratelimited(...) ((void)0)
 #define dev_err_ratelimited(...) ((void)0)
 #define EXPORT_SYMBOL_IF_KUNIT(...)
+#define VISIBLE_IF_KUNIT
 #define spin_lock_irqsave(l,f) ((f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(f))
 static void put_unaligned_le32(u32 v,void *p){memcpy(p,&v,4);}
 static u32 get_unaligned_le32(const void *p){u32 v;memcpy(&v,p,4);return v;}
 static u64 get_unaligned_le64(const void *p){u64 v;memcpy(&v,p,8);return v;}
 '''
-parser=(A/'parser.c').read_text();afk=(A/'afk.c').read_text();dptx=(A/'dptxep.c').read_text();dcp=(A/'dcp.c').read_text();h=(A/'afk.h').read_text()
+parser=(A/'parser.c').read_text();afk=(A/'afk-epic.c').read_text();dptx=(A/'dptxep.c').read_text();dcp=(A/'dcp.c').read_text();h=(A/'afk.h').read_text()
 codec=re.sub(r'^#include[^\n]*\n','',(A/'afkv2-codec.h').read_text(),flags=re.M)
 identity=pre+codec+r'''
 #define DCP_FIRMWARE_H17P 1
@@ -138,7 +139,7 @@ identity+=parser[parser.index('#define DCP_PARSE_HEADER'):parser.index('static i
 # Drop the audio-only helper region from the extracted prefix.
 identity=re.sub(r'#if IS_ENABLED\(CONFIG_DRM_APPLE_AUDIO\).*?#endif','',identity,flags=re.S)
 identity+=block(parser,'struct iterator {')+'\n'+fn(parser,'iterator_begin')+'\n'+fn(parser,'parse')+'\n'+fn(parser,'parse_epic_service_init')+'\n'
-for name in ['afk_service_reclaimable','afk_service_reinit','afk_service_discard','afk_service_publish','afk_service_matches','afk_service_supersede','afk_service_held']:
+for name in ['afk_service_reclaimable','afk_service_reinit','afk_service_discard','afk_service_publish','afk_service_matches','afk_service_replaced_locked','afk_service_supersede','afk_service_held']:
     identity+=fn(h,name)+'\n'
 identity+=fn(dptx,'dptx_native_controllers_ready')+'\n'+fn(dptx,'dptx_native_controller_prepare')+'\n'+fn(dptx,'dptx_controller_service_init')+'\n'
 # No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP.
@@ -226,7 +227,7 @@ int main(void){
 run('native AFK announcements through deferred OPEN',identity)
 # Compile the actual command allocator and ACK dispatch with the production D121
 # callback. A peer can write one Boolean byte or all four bytes, then nest D003.
-iom=(A/'iomfb.c').read_text();native=(A/'iomfb_h17p.c').read_text();ih=(A/'iomfb.h').read_text();internal=(A/'dcp-internal.h').read_text()
+iom=(A/'iomfb.c').read_text();native=(A/'iomfb_h17p.c').read_text()+(A/'iomfb_ext26.inc').read_text();ih=(A/'iomfb.h').read_text();internal=(A/'dcp-internal.h').read_text()
 transport=pre+r'''
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 27

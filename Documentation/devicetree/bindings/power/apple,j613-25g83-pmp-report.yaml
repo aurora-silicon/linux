@@ -17,7 +17,14 @@ description: |
 
 properties:
   compatible:
-    const: apple,j613-25g83-pmp-report
+    oneOf:
+      - const: apple,t8122-pmp-25g83-report
+      - items:
+          - const: apple,t8122-pmp-25g83-report
+          - const: apple,j613-25g83-pmp-report
+      - description: Legacy compatible in older device trees.
+        const: apple,j613-25g83-pmp-report
+        deprecated: true
 
   reg:
     maxItems: 1
@@ -114,7 +121,8 @@ examples:
         #size-cells = <2>;
 
         pmp_report: pmp-report@2d03c0000 {
-            compatible = "apple,j613-25g83-pmp-report";
+            compatible = "apple,t8122-pmp-25g83-report",
+                         "apple,j613-25g83-pmp-report";
             reg = <0x2 0xd03c0000 0x0 0x20000>;
             power-domains = <&ps_pms_sram>;
             apple,cpu-memory-floor = <0x21 2>, <0x25 4>;
