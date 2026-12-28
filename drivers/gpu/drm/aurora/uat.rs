@@ -2483,15 +2483,69 @@ impl Drop for PgTable {
         for c in self.const_l3.iter_mut().filter_map(Option::take) {
             shim::dma_free(self.dev, PAGE_SIZE, c.cpu.cast::<u8>(), c.dma);
         }
+        /* Pass 1: Clear host-owned L2 links out of any borrowed L1 root, then clean and TLBI
+         * strictly before freeing those host L2 pages (or their L3 children). */
+        if self.borrowed_l1 && !self.l1_cpu.is_null() {
+            let mut cleared_l1 = false;
+            for (idx, slot) in self.l2.iter().enumerate() {
+                if idx < self.l1_count
+                    && slot
+                        .as_ref()
+                        .is_some_and(|e| !e.borrowed && !e.cpu.is_null())
+                {
+                    // SAFETY: `idx < self.l1_count` and `l1_cpu` is a live borrowed L1 page.
+                    unsafe { core::ptr::write_volatile(self.l1_cpu.add(idx), 0) };
+                    cleared_l1 = true;
+                }
+            }
+            if cleared_l1 {
+                shim::clean_range(self.l1_cpu.cast::<u8>(), PAGE_SIZE);
+                shim::tlbi_vmalle1os();
+            }
+        }
+        /* Pass 2: For borrowed L2 tables, zero host-owned L3 links, clean, and TLBI in fixed
+         * stack batches (zero allocation) before calling `dma_free` on those L3 pages. */
         for slot in self.l2.iter_mut() {
             if let Some(entry) = slot.take() {
-                for (i, &tbl) in entry.l3_cpu.iter().enumerate() {
-                    if !tbl.is_null() {
-                        shim::dma_free(self.dev, PAGE_SIZE, tbl.cast::<u8>(), entry.l3_dma(i));
+                if entry.borrowed && !entry.cpu.is_null() {
+                    let mut batch = [(core::ptr::null_mut::<u8>(), 0u64); 32];
+                    let mut n = 0usize;
+                    let flush_batch = |dev: *mut bindings::device,
+                                       l2_cpu: *mut u64,
+                                       batch: &mut [(*mut u8, u64); 32],
+                                       n: &mut usize| {
+                        if *n == 0 {
+                            return;
+                        }
+                        shim::clean_range(l2_cpu.cast::<u8>(), PAGE_SIZE);
+                        shim::tlbi_vmalle1os();
+                        for &(cpu, dma) in batch[..*n].iter() {
+                            shim::dma_free(dev, PAGE_SIZE, cpu, dma);
+                        }
+                        *n = 0;
+                    };
+                    for (i, &tbl) in entry.l3_cpu.iter().enumerate() {
+                        if !tbl.is_null() {
+                            let l3_dma = entry.l3_dma(i);
+                            // SAFETY: `i < PT_ENTRIES` and `entry.cpu` is a live borrowed L2 page.
+                            unsafe { core::ptr::write_volatile(entry.cpu.add(i), 0) };
+                            batch[n] = (tbl.cast::<u8>(), l3_dma);
+                            n += 1;
+                            if n == batch.len() {
+                                flush_batch(self.dev, entry.cpu, &mut batch, &mut n);
+                            }
+                        }
                     }
-                }
-                if !entry.borrowed && !entry.cpu.is_null() {
-                    shim::dma_free(self.dev, PAGE_SIZE, entry.cpu.cast::<u8>(), entry.dma);
+                    flush_batch(self.dev, entry.cpu, &mut batch, &mut n);
+                } else {
+                    for (i, &tbl) in entry.l3_cpu.iter().enumerate() {
+                        if !tbl.is_null() {
+                            shim::dma_free(self.dev, PAGE_SIZE, tbl.cast::<u8>(), entry.l3_dma(i));
+                        }
+                    }
+                    if !entry.borrowed && !entry.cpu.is_null() {
+                        shim::dma_free(self.dev, PAGE_SIZE, entry.cpu.cast::<u8>(), entry.dma);
+                    }
                 }
             }
         }
@@ -3138,6 +3192,23 @@ impl Uat {
         Ok(uat)
     }
 
+    fn ensure_published_l2_for_range_locked(
+        &self,
+        kpt: &mut PgTable,
+        va_rel: u64,
+        size: u64,
+    ) -> Result<*mut u8> {
+        if self.spec.uat_mode == UatMode::PublishedRoots
+            && kpt.l1_count > 2
+            && !kpt.has_l2(2)
+            && range_touches_l1(va_rel, size, kpt.l1_count, 2)
+        {
+            let (_, remap) = self.adopt_published_l2_locked(kpt)?;
+            return Ok(remap);
+        }
+        Ok(core::ptr::null_mut())
+    }
+
     pub(crate) fn map_kernel_fw_range(
         &self,
         va_rel: u64,
@@ -3147,15 +3218,7 @@ impl Uat {
     ) -> Result {
         let (res, stale_remap) = {
             let mut kpt = self.kernel_pt.lock();
-            let mut stale_remap = core::ptr::null_mut();
-            if self.spec.uat_mode == UatMode::PublishedRoots
-                && kpt.l1_count > 2
-                && !kpt.has_l2(2)
-                && range_touches_l1(va_rel, size, kpt.l1_count, 2)
-            {
-                let (_, remap) = self.adopt_published_l2_locked(&mut kpt)?;
-                stale_remap = remap;
-            }
+            let stale_remap = self.ensure_published_l2_for_range_locked(&mut kpt, va_rel, size)?;
             (kpt.map_fw_range(va_rel, phys, size, attrs), stale_remap)
         };
         if !stale_remap.is_null() {
@@ -3165,7 +3228,16 @@ impl Uat {
     }
 
     pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
-        self.kernel_pt.lock().map_fw_pages(va_rel, pages, attrs)
+        let size = (pages.len() as u64).saturating_mul(PAGE_SIZE as u64);
+        let (res, stale_remap) = {
+            let mut kpt = self.kernel_pt.lock();
+            let stale_remap = self.ensure_published_l2_for_range_locked(&mut kpt, va_rel, size)?;
+            (kpt.map_fw_pages(va_rel, pages, attrs), stale_remap)
+        };
+        if !stale_remap.is_null() {
+            shim::mem_unmap(stale_remap, self.pagetables_wb);
+        }
+        res
     }
 
     pub(crate) fn map_kernel_fw_pages_with(
@@ -3174,9 +3246,16 @@ impl Uat {
         pages: &[u64],
         attr_for: impl FnMut(usize) -> u64,
     ) -> Result {
-        self.kernel_pt
-            .lock()
-            .map_fw_pages_with(va_rel, pages, attr_for)
+        let size = (pages.len() as u64).saturating_mul(PAGE_SIZE as u64);
+        let (res, stale_remap) = {
+            let mut kpt = self.kernel_pt.lock();
+            let stale_remap = self.ensure_published_l2_for_range_locked(&mut kpt, va_rel, size)?;
+            (kpt.map_fw_pages_with(va_rel, pages, attr_for), stale_remap)
+        };
+        if !stale_remap.is_null() {
+            shim::mem_unmap(stale_remap, self.pagetables_wb);
+        }
+        res
     }
 
     pub(crate) fn unmap_kernel_fw_range(&self, va_rel: u64, size: u64) {
@@ -3503,6 +3582,10 @@ impl Uat {
                         if mapped.is_null() {
                             return Err(ENOMEM);
                         }
+                        /* `aurora_shim_memremap` promotes System RAM remaps to `MEMREMAP_WB` even
+                         * when `pagetables_wb` is false, so always invalidate a freshly remapped
+                         * firmware L2 page before reading its entries. */
+                        shim::flush_inval_range(mapped, PAGE_SIZE);
                         new_remap = mapped;
                         mapped.cast::<u64>()
                     };
@@ -3824,6 +3907,26 @@ pub(crate) fn user_ttb1_entry(
 #[pinned_drop]
 impl PinnedDrop for Uat {
     fn drop(self: Pin<&mut Self>) {
+        /* Clear any host-owned L2 links mirrored into the borrowed secondary L1 root before
+         * `PgTable::drop` frees those L2 pages, so a subsequent probe cannot adopt freed RAM. */
+        if !self.secondary_l1_cpu.is_null() {
+            let kpt = self.kernel_pt.lock();
+            let mut cleared_sec = false;
+            for idx in 2..kpt.l1_count {
+                if kpt.l2[idx]
+                    .as_ref()
+                    .is_some_and(|e| !e.borrowed && !e.cpu.is_null())
+                {
+                    // SAFETY: `idx < kpt.l1_count` and `secondary_l1_cpu` is a live L1 page.
+                    unsafe { core::ptr::write_volatile(self.secondary_l1_cpu.add(idx), 0) };
+                    cleared_sec = true;
+                }
+            }
+            if cleared_sec {
+                shim::clean_range(self.secondary_l1_cpu.cast::<u8>(), PAGE_SIZE);
+                shim::tlbi_vmalle1os();
+            }
+        }
         shim::dma_free(
             self.dev,
             PAGE_SIZE,
@@ -4972,5 +5075,74 @@ mod tests {
         assert_eq!(pt.unmap_range(va, 2 * CONT_SIZE), CONT_PAGES as u64);
         assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS), base_blocks);
         free_pt(&mut pt);
+    }
+
+    #[test]
+    fn test_published_l2_pre_adopt_pages_and_borrowed_link_clear() {
+        use super::{Uat, L1_SHIFT, PTE_FW_SHARED_RW, PTE_TABLE};
+
+        let spec = crate::chip::lookup_by_id(0x8140).expect("PublishedRoots spec");
+        let va = 2u64 << L1_SHIFT;
+        let phys = 0x4200_0000u64;
+
+        /* Case 1: `map_kernel_fw_pages` and `map_kernel_fw_pages_with` pre-adopt a firmware-
+         * published L1[2] instead of clobbering it, and `Uat::drop` clears host-owned L3 links
+         * in that borrowed L2 while leaving firmware's own L3 slots intact. */
+        for use_with in [false, true] {
+            let (fw_l2_cpu, fw_l2_dma) = crate::shim::pt_alloc(core::ptr::null_mut()).unwrap();
+            let fw_l2_u64 = fw_l2_cpu.cast::<u64>();
+            let fw_sentinel = (0x5600_0000u64 & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
+            // SAFETY: `fw_l2_u64` is a freshly allocated 16 KiB L2 table page.
+            unsafe { core::ptr::write_volatile(fw_l2_u64.add(7), fw_sentinel) };
+            {
+                let uat = Uat::new(core::ptr::null_mut(), spec).unwrap();
+                {
+                    let kpt = uat.kernel_pt.lock();
+                    assert_eq!(kpt.l2_dma(2), 0);
+                    let pte = (fw_l2_dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
+                    // SAFETY: `l1_count > 2` on `PublishedRoots` and `l1_cpu` is a live L1 page.
+                    unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(2), pte) };
+                }
+                if use_with {
+                    assert!(uat
+                        .map_kernel_fw_pages_with(va, &[phys], |_| PTE_FW_SHARED_RW)
+                        .is_ok());
+                } else {
+                    assert!(uat
+                        .map_kernel_fw_pages(va, &[phys], PTE_FW_SHARED_RW)
+                        .is_ok());
+                }
+                {
+                    let kpt = uat.kernel_pt.lock();
+                    assert_eq!(kpt.l2_dma(2), fw_l2_dma);
+                    assert_eq!(kpt.lookup(va) & PTE_ADDR_MASK, phys);
+                    assert!(!uat.adopted_l2_remap.current().is_null());
+                }
+            }
+            /* Host L3 slot 0 was cleared on teardown; firmware's L3 slot 7 remains intact. */
+            // SAFETY: `fw_l2_u64` is still allocated until `dma_free` below.
+            unsafe {
+                assert_eq!(core::ptr::read_volatile(fw_l2_u64.add(0)), 0);
+                assert_eq!(core::ptr::read_volatile(fw_l2_u64.add(7)), fw_sentinel);
+                core::ptr::write_volatile(fw_l2_u64.add(7), 0);
+            }
+            crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_l2_cpu, fw_l2_dma);
+        }
+
+        /* Case 2: Dropping a `PgTable` with a borrowed L1 clears host-owned L2 links in that L1
+         * so a retry probe cannot adopt a freed host L2 page. */
+        let (borrowed_l1_u8, borrowed_l1_dma) =
+            crate::shim::pt_alloc(core::ptr::null_mut()).unwrap();
+        let borrowed_l1 = borrowed_l1_u8.cast::<u64>();
+        {
+            let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+            pt.adopt_l1(borrowed_l1, borrowed_l1_dma, false);
+            assert!(pt.map_fw_range(va, phys, PG, PTE_FW_SHARED_RW).is_ok());
+            // SAFETY: `borrowed_l1` is a live 16 KiB L1 page.
+            assert_ne!(unsafe { core::ptr::read_volatile(borrowed_l1.add(2)) }, 0);
+        }
+        // SAFETY: `borrowed_l1` is still allocated until `dma_free` below.
+        assert_eq!(unsafe { core::ptr::read_volatile(borrowed_l1.add(2)) }, 0);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, borrowed_l1_u8, borrowed_l1_dma);
     }
 }
