@@ -446,6 +446,13 @@ impl StageAController {
         matches!(self.state, StageAState::Running)
     }
 
+    /// Firmware is stopped and nothing has restarted it. After a system suspend has ended this
+    /// means a dark wake parked the GPU and the sleep after it failed before `.prepare`.
+    #[inline]
+    pub(crate) const fn is_parked(&self) -> bool {
+        matches!(self.state, StageAState::Stopped { .. })
+    }
+
     /// True while the current suspend cycle entered via automatic live-client Stage C.
     #[inline]
     pub(crate) const fn is_auto_live(&self) -> bool {
@@ -535,6 +542,12 @@ impl StageAController {
         cur_resume_count: u64,
     ) -> Result<PrepareAction> {
         self.begin_prepare_live(via_firmware, q, cur_resume_count, false)
+    }
+
+    /// Whether [`Self::begin_prepare_live`] would refuse every deep sleep, and s2idle not:
+    /// `can_stop` is its `allow_auto_live`.
+    pub(crate) const fn vetoes_deep(&self, can_stop: bool) -> bool {
+        self.allows_open() && !can_stop
     }
 
     /// Called from `.prepare`: when `allow_auto_live` is true on `Running` during genuine

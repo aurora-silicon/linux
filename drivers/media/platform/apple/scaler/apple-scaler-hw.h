@@ -232,6 +232,7 @@ struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 bool fw_fronted, void __iomem *regs,
 					 resource_size_t regs_size);
 void asc_kunit_free_dev(struct apple_scaler *asc);
+void asc_kunit_stay_on(struct apple_scaler *asc);
 struct v4l2_device *asc_kunit_v4l2_dev(struct apple_scaler *asc);
 struct mutex *asc_kunit_lock(struct apple_scaler *asc);
 struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc);

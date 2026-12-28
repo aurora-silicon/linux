@@ -217,6 +217,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 35 % duty */
+			max-duty-cycle-bp = <3500>;
 			default-state = "keep";
 		};
 	};
@@ -256,12 +258,14 @@
 	 * Fan guard, as on the J716s: the CPU cluster maximum (TCMb) and the
 	 * TVD* die sensors, all present on this SMC. Under Linux the J714cAP
 	 * SMC keeps both fans at about their 2317 rpm minimum even under a
-	 * sustained all-core load: TCMb reached 108 C while the CPU budget fell
-	 * from 77 W to 43 W. At the limit every fan runs at its maximum until
-	 * the hottest guard key is 10 C below it.
+	 * sustained all-core load, so the kernel's cooling device sets them and
+	 * its curve ends at this limit. At the limit every fan runs at its
+	 * maximum until the hottest guard key is 10 C below it. 90 C as the
+	 * limit made loads of a few seconds trip the guard again and again, and
+	 * did not keep a sustained load cooler or faster.
 	 */
 	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
-	apple,fan-guard-millicelsius = <90000>;
+	apple,fan-guard-millicelsius = <100000>;
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
 
 	/delete-node/ temperature-th0x;
@@ -605,30 +609,6 @@
  * disabled until the boot loader hands them over.
  */
 #include "t6050-j714s-display.dtsi"
-
-/*
- * The J714s file leaves the left-back port's DP crossbar and tunnel clock gates off; this
- * board enables them with the port (t6050-atc0-enable.dtsi), so keep them on.
- */
-&atc0_dpxbar {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_0 {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_1 {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_2 {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_3 {
-	status = "okay";
-};
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 

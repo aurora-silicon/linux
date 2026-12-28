@@ -32,6 +32,7 @@
 #include <linux/workqueue.h>
 
 #include "ane_fw_cold.h"
+#include "ane_fw_pages.h"
 #include "ane_fw_sleep.h"
 #include "ane_fw_platform.h"
 #include "ane_h16_accel.h"
@@ -133,6 +134,8 @@ struct ane_h16_device {
 	u64 shared_next;
 	/* Program sections and surfaces: [program_start, program_end). */
 	struct drm_mm program_window;
+	/* Where the next search for a range starts. Under window_lock. */
+	u64 program_next;
 	u64 program_start;
 	u64 program_end;
 	struct dentry *debugfs;
@@ -1759,9 +1762,8 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 		goto free;
 	mutex_lock(&h->window_lock);
 	if (dva == ANE_H16_PROGRAM_ANY) {
-		ret = drm_mm_insert_node_in_range(&h->program_window, &m->range, size,
-						  SZ_16K, 0, 0, ANE_H16_PROGRAM_WINDOW,
-						  DRM_MM_INSERT_LOW);
+		ret = ane_fw_window_insert(&h->program_window, &m->range, size, 0,
+					   ANE_H16_PROGRAM_WINDOW, &h->program_next);
 		if (ret) {
 			mutex_unlock(&h->window_lock);
 			sg_free_table(&sgt);

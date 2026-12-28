@@ -2050,6 +2050,30 @@ static void rtk_test_quiesce_cancels_crashlog_late(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, ctx->mbox.rx);
 }
 
+/* A dark wake, then a sleep that failed early: the flag is clear, yet the power was lost. */
+static void rtk_test_slept_return_without_flag(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u32 *cpu_control = kunit_kzalloc(test, sizeof(*cpu_control), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, cpu_control);
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	spin_lock_init(&ctx->mbox.rx_lock);
+	raw_spin_lock_init(&ctx->mbox.rx_hw_lock);
+	ctx->mbox.cookie = rtk;
+	ctx->mbox.removing = true;
+	rtk->mbox = &ctx->mbox;
+
+	pm_suspend_clear_flags();
+	/* Refused without touching the session. */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_sleep_return(rtk, (void __iomem *)cpu_control),
+			-EAGAIN);
+	/* Goes on to the restart, which this mailbox on its way out refuses. */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_slept_return(rtk, (void __iomem *)cpu_control),
+			-ENODEV);
+}
+
 struct rtk_test_sync_ack_hold_state {
 	struct completion started;
 	struct completion release;
@@ -2256,6 +2280,7 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_crashlog_no_mapping),
 	KUNIT_CASE(rtk_test_crashlog_header_valid),
 	KUNIT_CASE(rtk_test_quiesce_cancels_crashlog_late),
+	KUNIT_CASE(rtk_test_slept_return_without_flag),
 	KUNIT_CASE(rtk_test_ioreport_snapshot_ok),
 	KUNIT_CASE(rtk_test_ioreport_late_reply_rejected_until_drained),
 	KUNIT_CASE(rtk_test_ioreport_unsolicited_reply_and_send_error),

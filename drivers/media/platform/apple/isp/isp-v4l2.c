@@ -636,7 +636,9 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
 	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue) &&
 	    (isp->discard[0] || isp_supports_p010(isp) || !empty)) {
-		if (isp->discard[0] && apple_isp_stream_broken(isp))
+		/* A revoked stream gives the ISP no more buffers. */
+		if (READ_ONCE(isp->privacy_revoked) ||
+		    (isp->discard[0] && apple_isp_stream_broken(isp)))
 			return;
 		if (isp_submit_buffers(isp, false)) {
 			/*
@@ -741,6 +743,28 @@ err_free:
 	return -ENOMEM;
 }
 
+/*
+ * Enter the streaming state unless the start was overtaken by an error. Pairs
+ * with the receive thread's error notification and with the revoke callback:
+ * both set their flag first and fail the queue under buf_lock only once the
+ * state is set, so either they see the state or this sees the flag.
+ */
+static int isp_stream_set_running(struct apple_isp *isp)
+{
+	unsigned long flags;
+	int err;
+
+	spin_lock_irqsave(&isp->buf_lock, flags);
+	err = READ_ONCE(isp->ipc_error);
+	if (!err && isp->capture_indicator_asserted && READ_ONCE(isp->privacy_revoked))
+		err = -EIO;
+	if (!err)
+		set_bit(ISP_STATE_STREAMING, &isp->state);
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
+
+	return err;
+}
+
 static int apple_isp_start_streaming(struct apple_isp *isp)
 {
 	unsigned long flags;
@@ -806,14 +830,10 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 		}
 	}
 
-	/* Pair with the receive thread's error notification under buf_lock. */
-	spin_lock_irqsave(&isp->buf_lock, flags);
-	err = READ_ONCE(isp->ipc_error);
-	if (!err)
-		set_bit(ISP_STATE_STREAMING, &isp->state);
-	spin_unlock_irqrestore(&isp->buf_lock, flags);
+	err = isp_stream_set_running(isp);
 	if (err) {
-		isp_ane_stream_failed(isp);
+		if (READ_ONCE(isp->ipc_error))
+			isp_ane_stream_failed(isp);
 		apple_isp_stop_capture(isp);
 		goto stop_camera;
 	}

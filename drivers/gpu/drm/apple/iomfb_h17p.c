@@ -9,6 +9,7 @@
 #include "dcp-link.h"
 #include "dcpext26-wire.h"
 #include "dcpext26-lifecycle.h"
+#include "dcp-edr.h"
 #include "iomfb_h17p.h"
 #include "iomfb_v12_3.h"
 #include "iomfb_v13_3.h"
@@ -159,26 +160,12 @@ void iomfb_serialize_present_h17p(struct dcp_present_h17p *wire,
 	memset(wire->tail + tail_size, 0, sizeof(wire->tail) - tail_size);
 }
 
-/* Integer commanded nits are exact binary64 values; no kernel FP is needed. */
-static u64 iomfb_nits_binary64_h17p(u32 nits)
-{
-	u64 value = 0;
-	unsigned int exponent;
-
-	if (nits) {
-		exponent = fls(nits) - 1;
-		value = (u64)(exponent + 1023) << 52;
-		value |= ((u64)nits << (52 - exponent)) & GENMASK_ULL(51, 0);
-	}
-	return value;
-}
-
 /* @swap is the swap record of a present; H17G sends it unserialized. */
-void iomfb_encode_backlight_swap_h17p(u8 *swap, u32 nits, u32 maximum,
+void iomfb_encode_backlight_swap_h17p(u8 *swap, u32 nits_q16, u32 maximum,
 				      bool update)
 {
-	u64 ceiling = iomfb_nits_binary64_h17p(maximum);
-	u64 unity = iomfb_nits_binary64_h17p(1);
+	u64 ceiling = dcp_nits_binary64(maximum * DCP_BL_NIT);
+	u64 unity = dcp_nits_binary64(DCP_BL_NIT);
 
 	/* This profile does not use the older DAC/power words. */
 	memset(swap + 0x32f, 0, 0xd);
@@ -195,15 +182,15 @@ void iomfb_encode_backlight_swap_h17p(u8 *swap, u32 nits, u32 maximum,
 	swap[0x359] = 1;
 	swap[0x35a] = 1;
 	put_unaligned_le16(1, swap + 0x35c);
-	put_unaligned_le64(iomfb_nits_binary64_h17p(nits), swap + 0x35e);
+	put_unaligned_le64(dcp_nits_binary64(nits_q16), swap + 0x35e);
 	put_unaligned_le64(unity, swap + 0x37e);
 	put_unaligned_le64(unity, swap + 0x3e6);
 }
 
-void iomfb_encode_backlight_h17p(struct dcp_present_h17p *wire, u32 nits,
+void iomfb_encode_backlight_h17p(struct dcp_present_h17p *wire, u32 nits_q16,
 				 u32 maximum, bool update)
 {
-	iomfb_encode_backlight_swap_h17p(wire->swap, nits, maximum, update);
+	iomfb_encode_backlight_swap_h17p(wire->swap, nits_q16, maximum, update);
 }
 
 static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {

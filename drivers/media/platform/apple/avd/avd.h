@@ -487,11 +487,18 @@ struct v4l2_ctrl_av1_tile_group_entry *
 avd_av1_copy_tile_group(struct v4l2_ctrl *ctrl, unsigned int *entries);
 int avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame,
 			     u32 width, u32 height);
+bool avd_av1_ref_scale_valid(u32 ref_w, u32 ref_h, u32 frame_w,
+			     u32 upscaled_w, u32 dst_h);
 int avd_av1_check_tile_info(struct device *dev,
 			    const struct v4l2_ctrl_av1_sequence *seq,
 			    const struct v4l2_ctrl_av1_frame *frame);
 int avd_av1_kunit_preamble_addrs(u32 dst_len, dma_addr_t y_out,
 				 dma_addr_t *color);
+int avd_av1_kunit_preamble_ref_scale(u32 ref_w, u32 ref_h, u32 frame_w,
+				     u32 upscaled_w, u32 dst_h,
+				     enum v4l2_av1_frame_type frame_type,
+				     bool superres, u8 superres_denom,
+				     bool self_ref, bool missing_ref);
 struct avd_av1_kunit_state_result {
 	bool dst_cap_untouched;
 	bool probs_out_off_capture;

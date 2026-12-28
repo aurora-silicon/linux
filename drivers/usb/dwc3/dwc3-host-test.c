@@ -53,6 +53,7 @@ static void dwc3_host_no_run_in_s2idle_test(struct kunit *test)
 	KUNIT_EXPECT_LE(test, n, DWC3_XHCI_MAX_PROPERTIES);
 	KUNIT_EXPECT_NULL(test, t->props[n].name);
 	KUNIT_EXPECT_NULL(test, dwc3_host_test_find(t->props, "xhci-run-in-s2idle"));
+	KUNIT_EXPECT_NULL(test, dwc3_host_test_find(t->props, "xhci-usb3-hub-no-u1"));
 	KUNIT_EXPECT_NOT_NULL(test, dwc3_host_test_find(t->props, "xhci-sg-trb-cache-size-quirk"));
 }
 
@@ -84,6 +85,7 @@ static void dwc3_host_all_properties_test(struct kunit *test)
 	t->dwc->usb3_lpm_capable = true;
 	t->dwc->usb2_lpm_disable = true;
 	t->dwc->xhci_run_in_s2idle = true;
+	t->dwc->usb3_hub_no_u1 = true;
 	n = dwc3_host_xhci_properties(t->dwc, t->props);
 
 	KUNIT_EXPECT_EQ(test, n, DWC3_XHCI_MAX_PROPERTIES);
@@ -93,6 +95,7 @@ static void dwc3_host_all_properties_test(struct kunit *test)
 	KUNIT_EXPECT_NOT_NULL(test, dwc3_host_test_find(t->props, "quirk-broken-port-ped"));
 	KUNIT_EXPECT_NOT_NULL(test, dwc3_host_test_find(t->props, "num-hc-interrupters"));
 	KUNIT_EXPECT_NOT_NULL(test, dwc3_host_test_find(t->props, "xhci-run-in-s2idle"));
+	KUNIT_EXPECT_NOT_NULL(test, dwc3_host_test_find(t->props, "xhci-usb3-hub-no-u1"));
 }
 
 static struct kunit_case dwc3_host_test_cases[] = {

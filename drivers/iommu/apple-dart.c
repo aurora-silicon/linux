@@ -16,6 +16,7 @@
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/crash_dump.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/dev_printk.h>
@@ -7503,6 +7504,37 @@ static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
 }
 
 /*
+ * A display processor (a node named dcp, internal or external, whatever its
+ * compatible), one of its children such as PIODMA, or the display subsystem.
+ */
+static bool apple_dart_display_consumer(const struct device_node *np)
+{
+	struct device_node *parent __free(device_node) = of_get_parent(np);
+
+	return of_node_name_eq(np, "dcp") ||
+	       of_device_is_compatible(np, "apple,display-subsystem") ||
+	       (parent && of_node_name_eq(parent, "dcp"));
+}
+
+/* True if @dart_np has consumers and every one of them is a display consumer. */
+static bool apple_dart_display_only(const struct device_node *dart_np)
+{
+	struct device_node *np;
+	bool display = false;
+
+	for_each_node_with_property(np, "iommus") {
+		if (!apple_dart_np_is_iommu_of(np, dart_np))
+			continue;
+		if (!apple_dart_display_consumer(np)) {
+			of_node_put(np);
+			return false;
+		}
+		display = true;
+	}
+	return display;
+}
+
+/*
  * Older loaders can leave the MTP in bypass without an RTKit buffer
  * inventory. Identify its DART from the wiring in either handoff. The
  * stream state still decides whether there is a bypass to preserve.
@@ -7780,6 +7812,18 @@ static int apple_dart_probe(struct platform_device *pdev)
 	bool cold_isoc = of_device_is_compatible(dev->of_node, "apple,t8152-disp-isoc-dart");
 	bool cold_sep = of_device_is_compatible(dev->of_node, "apple,t8152-sep-dart");
 	bool cold_sio = of_device_is_compatible(dev->of_node, "apple,t8152-sio-dart");
+
+	/*
+	 * A crash kernel drives no display, and the crashed kernel may have left
+	 * a display processor's domains off: T6050 powers idle external ones off
+	 * a few seconds after boot. A display DART names no power-domains that
+	 * could bring it back, and on T6050 its probe then never finishes, so
+	 * leave every DART that serves only display processors alone.
+	 */
+	if (is_kdump_kernel() && apple_dart_display_only(dev->of_node)) {
+		dev_info(dev, "crash kernel: leaving a display DART alone\n");
+		return -ENODEV;
+	}
 
 	/*
 	 * Classify any T8132 display DART from the handoff of the DCP node

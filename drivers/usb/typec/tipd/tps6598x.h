@@ -546,6 +546,8 @@ struct cd321x {
 	struct typec_mux *mux;
 	struct typec_mux_state state;
 	bool state_valid;
+	/* A connection is to be taken down through SAFE before anything else is set */
+	bool safe_due;
 	u32 dp_status;
 	u32 dp_conf;
 	/* SN201202x: the partner's DP status is current for this DP connection */

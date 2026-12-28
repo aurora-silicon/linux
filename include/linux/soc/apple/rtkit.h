@@ -495,6 +495,14 @@ int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control);
  * @cpu_control: the ASC's CPU control register.
  */
 int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
+/*
+ * apple_rtkit_sleep_return() for a caller that knows by itself that the power was lost since
+ * the stop. After a dark wake the PM core clears pm_resume_via_firmware() for the next sleep,
+ * so when that one fails the flag says nothing about a co-processor the first sleep stopped.
+ */
+int apple_rtkit_slept_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
 /*
  * Same as apple_rtkit_sleep_return() for a coprocessor whose RX was held
  * across the sleep (via apple_rtkit_hold_rx()): arms warm restart and I2A

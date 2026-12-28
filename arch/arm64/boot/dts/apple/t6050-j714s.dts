@@ -206,11 +206,6 @@
 
 #include "t6050-kbd-backlight.dtsi"
 
-&kbd_led {
-	/* The J714s ADT pwm0/kbd-backlight brightness scale tops out at 35%. */
-	max-duty-cycle-bp = <3500>;
-};
-
 /* The MTP and its DockChannel FIFO, which carry the keyboard and trackpad */
 &mtp_mbox {
 	status = "okay";
@@ -290,7 +285,7 @@
  *   hpm5 nub-spmi-a0 0x08 (MagSafe 3, power in only: no connector node)
  * There is no usb-drd3 and no nub-spmi-a2, so ATC3's USB chain and that bus stay
  * off. The left-front and right ports are wired as on J716s; the left-back port is in
- * t6050-j714s-left-back.dtsi.
+ * t6050-atc0-enable.dtsi.
  */
 &atc3_phy_mbox {
 	status = "disabled";
@@ -391,12 +386,12 @@
 /* Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel */
 #include "t6050-j714s-left-usb4.dtsi"
 
-/* Left-back port (ATC0) */
-#include "t6050-j714s-left-back.dtsi"
+/* Left-back port (ATC0): USB 2/3, hpm0, the USB4/Thunderbolt router and its tunnels */
+#include "t6050-atc0-enable.dtsi"
 
-/* Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. */
+/* The routers' LSTX pins: 77 (acio0), 79 (acio1) and 81 (acio2) */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 79>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
 };
 
 /*

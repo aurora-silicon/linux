@@ -5,6 +5,7 @@
 #include <linux/module.h>
 #include <linux/sizes.h>
 #include <linux/vmalloc.h>
+#include <drm/drm_mm.h>
 
 #include "ane_fw_pages.h"
 
@@ -155,6 +156,40 @@ static void ane_pages_headroom_test(struct kunit *test)
 			-ENOMEM);
 }
 
+/* An address given back stays unused until the window has been used up. */
+static void ane_window_insert_test(struct kunit *test)
+{
+	const u64 start = SZ_1G, end = start + SZ_1M;
+	struct drm_mm_node *node, *kept;
+	struct drm_mm window;
+	u64 next = start, last;
+	unsigned int i;
+
+	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+	kept = kunit_kzalloc(test, sizeof(*kept), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	KUNIT_ASSERT_NOT_NULL(test, kept);
+	drm_mm_init(&window, start, end - start);
+	KUNIT_ASSERT_EQ(test, ane_fw_window_insert(&window, kept, SZ_16K, start, end, &next), 0);
+	KUNIT_EXPECT_EQ(test, kept->start, start);
+	last = kept->start;
+	for (i = 1; i < SZ_1M / SZ_16K; i++) {
+		KUNIT_EXPECT_EQ(test, ane_fw_window_insert(&window, node, SZ_16K, start, end,
+							   &next), 0);
+		KUNIT_EXPECT_EQ(test, node->start, last + SZ_16K);
+		last = node->start;
+		drm_mm_remove_node(node);
+	}
+	/* Then from the start again, around what is still mapped. */
+	KUNIT_EXPECT_EQ(test, ane_fw_window_insert(&window, node, SZ_16K, start, end, &next), 0);
+	KUNIT_EXPECT_EQ(test, node->start, start + SZ_16K);
+	drm_mm_remove_node(node);
+	KUNIT_EXPECT_EQ(test, ane_fw_window_insert(&window, node, SZ_1M, start, end, &next),
+			-ENOSPC);
+	drm_mm_remove_node(kept);
+	drm_mm_takedown(&window);
+}
+
 static struct kunit_case ane_pages_cases[] = {
 	KUNIT_CASE(ane_pages_order_test),
 	KUNIT_CASE(ane_pages_granule_test),
@@ -163,6 +198,7 @@ static struct kunit_case ane_pages_cases[] = {
 	KUNIT_CASE(ane_pages_clamp_test),
 	KUNIT_CASE(ane_pages_invalid_test),
 	KUNIT_CASE(ane_pages_headroom_test),
+	KUNIT_CASE(ane_window_insert_test),
 	{}
 };
 
