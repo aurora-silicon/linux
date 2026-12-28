@@ -2928,8 +2928,9 @@ static inline void dcp_limit_iomfb_surfaces(struct apple_dcp *dcp)
 /*
  * Whether this DCP may advertise DRM_FORMAT_MOD_APPLE_INTERCHANGE on its
  * scanout planes. Non-H17P profiles support Interchange across multi-surface
- * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P firmware
- * (DCP_FIRMWARE_H17P), submitting any second swap surface (such as the
+ * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P pipes
+ * (DCP_FIRMWARE_H17P, and firmware 27 with the H17P method variant, which is a
+ * T8140 that was updated), submitting any second swap surface (such as the
  * reserved capture indicator slot) over an Interchange primary surface
  * triggers a per-frame display FIFO underrun (LTR monitor FIFO level 0) that
  * blanks most of the panel. Restrict H17P Interchange to single-surface
@@ -2940,7 +2941,8 @@ static inline bool dcp_supports_interchange(const struct apple_dcp *dcp)
 {
 	if (dcp->hw.linear_scanout_only)
 		return false;
-	if (dcp->fw_compat != DCP_FIRMWARE_H17P)
+	if (dcp->fw_compat != DCP_FIRMWARE_H17P &&
+	    dcp->hw.v27_variant != DCP_V27_VARIANT_H17P)
 		return true;
 	if (dcp->camera_ind.has_surf ||
 	    bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES) > 1)
