@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* The battery cells of the J714c, J714s, J716s, K114c, K114s, K116c and K116s, in mV. */
+
+&smc_hwmon {
+	voltage-bc1v {
+		apple,key-id = "BC1V";
+		label = "Battery Cell 1 Voltage";
+	};
+
+	voltage-bc2v {
+		apple,key-id = "BC2V";
+		label = "Battery Cell 2 Voltage";
+	};
+
+	voltage-bc3v {
+		apple,key-id = "BC3V";
+		label = "Battery Cell 3 Voltage";
+	};
+};

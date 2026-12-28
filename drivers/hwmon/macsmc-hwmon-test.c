@@ -497,8 +497,11 @@ static int hwmon_test_info(struct apple_smc *smc, smc_key key, struct apple_smc_
 		info->flags = 0;
 	if (key == SMC_KEY(SBAV))
 		info->size = 2;
-	if (key == SMC_KEY(TB0T))
-		info->type_code = SMC_KEY(ui32);
+	/* An integer counts as mV on a voltage channel, and as a bad type on any other. */
+	if (key == SMC_KEY(TB0T) || key == SMC_KEY(BC1V)) {
+		info->type_code = SMC_KEY(ui16);
+		info->size = sizeof(u16);
+	}
 	if (key == _SMC_KEY("Tp01") && bus->function)
 		info->flags |= APPLE_SMC_FUNCTION;
 	if (bus->fixed && (key == SMC_KEY(PSTR) || key == SMC_KEY(VD0R) ||
@@ -522,6 +525,14 @@ static int hwmon_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t
 	else if (key == _SMC_KEY("Tg0f"))
 		value = bus->gpu;
 
+	if (key == SMC_KEY(BC1V)) {
+		u16 mv = 4350;
+
+		if (size != sizeof(mv))
+			return -EINVAL;
+		memcpy(buf, &mv, size);
+		return size;
+	}
 	if (size == sizeof(value))
 		memcpy(buf, &value, size);
 	else if (size == sizeof(bus->sample))
@@ -606,7 +617,7 @@ static void hwmon_test_electrical(struct kunit *test, struct hwmon_test_bus *bus
 	int i;
 
 	KUNIT_ASSERT_EQ(test, hwmon->power.count, 2);
-	KUNIT_ASSERT_EQ(test, hwmon->volt.count, 1);
+	KUNIT_ASSERT_EQ(test, hwmon->volt.count, 2);
 	KUNIT_ASSERT_EQ(test, hwmon->curr.count, 1);
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_label(dev, hwmon_power, hwmon_power_label,
 						      1, &label), 0);
@@ -662,6 +673,25 @@ static void macsmc_hwmon_test_electrical_scaling(struct kunit *test)
 	bus->fixed = true;
 	hwmon_test_electrical(test, bus);
 	KUNIT_EXPECT_EQ(test, bus->writes, 0);
+}
+
+static void macsmc_hwmon_test_cell_voltage(struct kunit *test)
+{
+	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
+	struct macsmc_hwmon *hwmon = hwmon_test_channels(test, bus);
+	struct device *dev = hwmon->hwmon_dev;
+	const char *label;
+	long value;
+
+	KUNIT_ASSERT_EQ(test, hwmon->volt.count, 2);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_label(dev, hwmon_in, hwmon_in_label, 1, &label), 0);
+	KUNIT_EXPECT_STREQ(test, label, "Cell");
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, hwmon_in, hwmon_in_input, 1, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 4350);
+	bus->error = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, hwmon_in, hwmon_in_input, 1, &value),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp, hwmon_temp_input, 1), 0);
 }
 
 static void macsmc_hwmon_test_groups_of(struct kunit *test)
@@ -726,6 +756,7 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 #endif
 #ifdef MACSMC_TEST_OF
 	KUNIT_CASE(macsmc_hwmon_test_electrical_scaling),
+	KUNIT_CASE(macsmc_hwmon_test_cell_voltage),
 	KUNIT_CASE(macsmc_hwmon_test_groups_of),
 #endif
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)

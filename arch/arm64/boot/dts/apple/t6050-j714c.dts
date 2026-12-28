@@ -236,6 +236,8 @@
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
+#include "t6050-hwmon-cells.dtsi"
+#include "t6050-j714c-hwmon-rails.dtsi"
 
 &smc_hwmon {
 	/*
