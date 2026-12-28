@@ -1616,6 +1616,28 @@ static void dcp_hib_release_memdescs_unmaps_piodma(struct kunit *test)
 }
 #endif
 
+static void dcp_t8140_v27_idle_cache_support(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->hw = apple_dcp_hw_t8140;
+	dcp->main_display = true;
+	dcp->panel.width_mm = 280;
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+
+	/* 26.x H17P firmware never enters the firmware-27 idle-cache path. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+
+	/* External T8140 processor stays off idle-cache even on 27.2. */
+	dcp->hw = apple_dcp_hw_t8140_dcpext_v27;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
@@ -1633,6 +1655,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),
 	KUNIT_CASE(dcp_s2r_t8142_dcpext_stop_rearms_hpd_ready),
 	KUNIT_CASE(dcp_s2r_t8140_retained_ext_stop_unchanged),
+	KUNIT_CASE(dcp_t8140_v27_idle_cache_support),
 	KUNIT_CASE(dcp_s2r_quiesce_refused_idle_no_retry),
 	KUNIT_CASE(dcp_s2r_quiesce_crashed_idle_skips_undo),
 	KUNIT_CASE(dcp_s2r_quiesce_idle_success),
