@@ -732,6 +732,8 @@ struct apple_pcie {
 	unsigned long		t6050_parked;
 	/* Of those, the ports parked in the noirq suspend with their functions kept */
 	unsigned long		t6050_keep;
+	/* Adopted cold ports whose clock gating is held off across deep sleep */
+	unsigned long		t6050_cg_held;
 	/* Selected before the freeze for this sleep, even if the parameter changes */
 	bool			t6050_keep_early;
 	/* Diagnostic: ports removed before the freeze, trained in noirq. */
@@ -3218,6 +3220,30 @@ static int apple_pcie_t6050_cold_train(struct apple_pcie_port *port)
 #define PORT_T6050_L2_TIMEOUT_US	25000
 
 /*
+ * Allow APPCLK and lane reference-clock gating on an adopted T6050 port whose
+ * board wires and muxes CLKREQ# (supports-clkreq in DT). Teardown paths
+ * (prepare, park_port, port_l2, port_park, port_disable, and firmware sleep)
+ * restore CGDIS and clear REFCLKCGEN_B31 before accessing or stopping the link.
+ */
+static void apple_pcie_t6050_enable_cg(struct apple_pcie_port *port)
+{
+	if (!port->supports_clkreq)
+		return;
+
+	apple_pcie_port_rmw_clear(port, PORT_APPCLK_CGDIS, PORT_APPCLK);
+	rmw_set(PHY_LANE_CFG_REFCLKCGEN_B31, port->phy + PHY_LANE_CFG);
+}
+
+static void apple_pcie_t6050_disable_cg(struct apple_pcie_port *port)
+{
+	if (!port->supports_clkreq)
+		return;
+
+	rmw_clear(PHY_LANE_CFG_REFCLKCGEN_B31, port->phy + PHY_LANE_CFG);
+	apple_pcie_port_rmw_set(port, PORT_APPCLK_CGDIS, PORT_APPCLK);
+}
+
+/*
  * PME_Turn_Off, then wait for L2: the clock gate disabled, the message sent, and the
  * link reported in L2. Both waits are made even when the first fails (the N1 may
  * clear the send bit and never reach L2, as under macOS); the first error is returned.
@@ -3246,6 +3272,7 @@ static int apple_pcie_t6050_port_l2(struct apple_pcie_port *port)
  */
 static void apple_pcie_t6050_port_park(struct apple_pcie_port *port, bool link_up)
 {
+	apple_pcie_t6050_disable_cg(port);
 	if (link_up)
 		apple_pcie_t6050_port_l2(port);
 	WRITE_ONCE(port->link_failed, true);
@@ -3315,21 +3342,6 @@ static inline bool apple_pcie_adopted_link_up(bool supports_clkreq, u32 linksts)
 	if (supports_clkreq)
 		return (linksts & (PORT_LINKSTS_UP | PORT_LINKSTS_L2)) == PORT_LINKSTS_UP;
 	return (linksts & (PORT_LINKSTS_UP | PORT_LINKSTS_BUSY)) == PORT_LINKSTS_UP;
-}
-
-/*
- * Allow APPCLK and lane reference-clock gating on an adopted T6050 port whose
- * board wires and muxes CLKREQ# (supports-clkreq in DT). Teardown paths
- * (port_l2, port_park, port_disable, and firmware sleep) restore CGDIS and
- * clear REFCLKCGEN_B31 before taking the link down.
- */
-static void apple_pcie_t6050_enable_cg(struct apple_pcie_port *port)
-{
-	if (!port->supports_clkreq)
-		return;
-
-	apple_pcie_port_rmw_clear(port, PORT_APPCLK_CGDIS, PORT_APPCLK);
-	rmw_set(PHY_LANE_CFG_REFCLKCGEN_B31, port->phy + PHY_LANE_CFG);
 }
 
 static bool apple_pcie_is_t6050_n1_control(const struct pci_dev *pdev)
@@ -6913,6 +6925,7 @@ static void apple_pcie_t6050_park_port(struct apple_pcie *pcie, struct apple_pci
 	int slot;
 
 	mutex_lock(&pcie->lock);
+	apple_pcie_t6050_disable_cg(port);
 	link_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
 	apple_pcie_port_disable_irq(port);
 	port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
@@ -7117,6 +7130,8 @@ static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie
 			WRITE_ONCE(pcie->t6050_cold_lost,
 				   pcie->t6050_cold_lost & ~BIT(port->idx));
 		pcie->t6050_parked &= ~BIT(port->idx);
+		if (early && kept && port->supports_clkreq)
+			pcie->t6050_cg_held |= BIT(port->idx);
 		if (!kept || (early && (pcie->t6050_missing & BIT(port->idx))))
 			pcie->t6050_rescan |= BIT(port->idx);
 	}
@@ -7141,14 +7156,8 @@ static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie
 			 port->idx);
 		return 0;
 	}
-	if (early && kept) {
-		/* Kept functions need their clock policy restored without a probe. */
-		mutex_lock(&pcie->lock);
-		apple_pcie_t6050_enable_cg(port);
-		mutex_unlock(&pcie->lock);
-	} else if (early) {
+	if (early && !kept)
 		apple_pcie_t6050_restore_cold_root(pcie, port);
-	}
 	apple_pcie_port_enable_irq(port);
 	if (kept)
 		dev_info(pcie->dev, "port %d: link up again after the sleep in %lld ms, status %#x, in the %s resume, its functions kept\n",
@@ -12724,6 +12733,22 @@ static int apple_pcie_prepare(struct device *dev)
 			}
 		}
 	}
+	if (pcie && pcie->t6050_port && pm_suspend_via_firmware() &&
+	    !READ_ONCE(pcie->t6050_down)) {
+		struct apple_pcie_port *port;
+
+		mutex_lock(&pcie->lock);
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (port == pcie->t6050_port || !port->pwren ||
+			    !port->supports_clkreq ||
+			    (pcie->t6050_parked & BIT(port->idx)) ||
+			    READ_ONCE(port->link_failed))
+				continue;
+			apple_pcie_t6050_disable_cg(port);
+			pcie->t6050_cg_held |= BIT(port->idx);
+		}
+		mutex_unlock(&pcie->lock);
+	}
 	return 0;
 }
 
@@ -12751,6 +12776,22 @@ static void apple_pcie_complete(struct device *dev)
 				enable_irq(port->pme_irq);
 			}
 		}
+	}
+	if (pcie && pcie->t6050_cg_held) {
+		struct apple_pcie_port *port;
+
+		mutex_lock(&pcie->lock);
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (!(pcie->t6050_cg_held & BIT(port->idx)))
+				continue;
+			pcie->t6050_cg_held &= ~BIT(port->idx);
+			if (!READ_ONCE(pcie->t6050_down) &&
+			    !(pcie->t6050_parked & BIT(port->idx)) &&
+			    !(READ_ONCE(pcie->t6050_cold_lost) & BIT(port->idx)) &&
+			    !READ_ONCE(port->link_failed))
+				apple_pcie_t6050_enable_cg(port);
+		}
+		mutex_unlock(&pcie->lock);
 	}
 	if (pcie && pcie->hib_l1ss_held) {
 		pcie->hib_l1ss_held = false;

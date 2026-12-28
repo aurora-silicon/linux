@@ -857,6 +857,128 @@ static void apple_pcie_l1ss_dark_resuspend_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, saved->cl_ctl2, 0x29U);
 }
 
+static void apple_pcie_t6050_cg_hold_test(struct kunit *test)
+{
+	struct pci_host_bridge *bridge;
+	struct apple_pcie_port *radio, *sd;
+	struct apple_pcie *pcie;
+	struct pci_bus *bus;
+	struct device *dev;
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	INIT_LIST_HEAD(&bus->devices);
+	bridge->bus = bus;
+	pcie = pci_host_bridge_priv(bridge);
+	pcie->hw = &t6050_hw;
+	mutex_init(&pcie->lock);
+	mutex_init(&pcie->l1ss_hold_lock);
+	mutex_init(&pcie->hib_l1ss_lock);
+	INIT_LIST_HEAD(&pcie->ports);
+	INIT_LIST_HEAD(&pcie->hib_l1ss);
+	INIT_LIST_HEAD(&pcie->hib_l1ss_pending);
+	INIT_LIST_HEAD(&pcie->hib_l1ss_rpm);
+	dev = kunit_device_register(test, "apple-pcie-cg");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev_set_drvdata(dev, bridge);
+	pcie->dev = dev;
+
+	radio = apple_pcie_test_add_port(test, pcie, 0);
+	sd = apple_pcie_test_add_port(test, pcie, 1);
+	sd->base = (__force void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	sd->phy = (__force void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sd->base);
+	KUNIT_ASSERT_NOT_NULL(test, sd->phy);
+	pcie->t6050_port = radio;
+	pcie->t6050_dart = (struct device *)dev;
+	sd->pwren = (struct gpio_desc *)sd;
+
+	/* Without supports_clkreq, CG helpers leave both registers untouched. */
+	apple_pcie_port_writel(sd, PORT_APPCLK_CGDIS, PORT_APPCLK);
+	writel(0, sd->phy + PHY_LANE_CFG);
+	apple_pcie_t6050_enable_cg(sd);
+	KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK), (u32)PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, readl(sd->phy + PHY_LANE_CFG), 0U);
+	apple_pcie_t6050_disable_cg(sd);
+	KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK), (u32)PORT_APPCLK_CGDIS);
+
+	/* With supports_clkreq, enable/disable toggle CGDIS and REFCLKCGEN_B31. */
+	sd->supports_clkreq = true;
+	apple_pcie_t6050_enable_cg(sd);
+	KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK), 0U);
+	KUNIT_EXPECT_EQ(test, readl(sd->phy + PHY_LANE_CFG), (u32)PHY_LANE_CFG_REFCLKCGEN_B31);
+	apple_pcie_t6050_disable_cg(sd);
+	KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK), (u32)PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, readl(sd->phy + PHY_LANE_CFG), 0U);
+
+#ifdef CONFIG_SUSPEND
+	{
+		suspend_state_t saved_state = pm_suspend_target_state;
+		unsigned int saved_flags = pm_suspend_global_flags;
+
+		pcie->base = (__force void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, pcie->base);
+		writel(CORE_RC_CTL_RUN, pcie->base + CORE_RC_CTL);
+		writel(CORE_RC_STAT_READY, pcie->base + CORE_RC_STAT);
+
+		/* s2idle keeps clock gating enabled across sleep. */
+		apple_pcie_t6050_enable_cg(sd);
+		pm_suspend_clear_flags();
+		pm_set_suspend_no_platform();
+		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+		radio->base = (__force void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, radio->base);
+		apple_pcie_port_writel(radio, PORT_STATUS_READY, PORT_STATUS);
+		apple_pcie_port_writel(radio, PORT_LINKSTS_UP, PORT_LINKSTS);
+		apple_pcie_port_writel(sd, PORT_STATUS_READY, PORT_STATUS);
+		apple_pcie_port_writel(sd, PORT_LINKSTS_UP, PORT_LINKSTS);
+		KUNIT_EXPECT_EQ(test, apple_pcie_prepare(dev), 0);
+		KUNIT_EXPECT_EQ(test, pcie->t6050_cg_held, 0UL);
+		KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK), 0U);
+		KUNIT_EXPECT_EQ(test, readl(sd->phy + PHY_LANE_CFG),
+				(u32)PHY_LANE_CFG_REFCLKCGEN_B31);
+		apple_pcie_complete(dev);
+
+		/* Deep sleep holds CG off in prepare() and restores it in complete(). */
+		pm_suspend_clear_flags();
+		pm_set_suspend_via_firmware();
+		pm_suspend_target_state = PM_SUSPEND_MEM;
+		KUNIT_EXPECT_EQ(test, apple_pcie_prepare(dev), 0);
+		KUNIT_EXPECT_EQ(test, pcie->t6050_cg_held, BIT(1));
+		KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK),
+				(u32)PORT_APPCLK_CGDIS);
+		KUNIT_EXPECT_EQ(test, readl(sd->phy + PHY_LANE_CFG), 0U);
+		apple_pcie_complete(dev);
+		KUNIT_EXPECT_EQ(test, pcie->t6050_cg_held, 0UL);
+		KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK), 0U);
+		KUNIT_EXPECT_EQ(test, readl(sd->phy + PHY_LANE_CFG),
+				(u32)PHY_LANE_CFG_REFCLKCGEN_B31);
+
+		/* If the port failed or stayed parked at complete(), leave CG off. */
+		KUNIT_EXPECT_EQ(test, apple_pcie_prepare(dev), 0);
+		sd->link_failed = true;
+		apple_pcie_complete(dev);
+		KUNIT_EXPECT_EQ(test, pcie->t6050_cg_held, 0UL);
+		KUNIT_EXPECT_EQ(test, apple_pcie_port_readl(sd, PORT_APPCLK),
+				(u32)PORT_APPCLK_CGDIS);
+		KUNIT_EXPECT_EQ(test, readl(sd->phy + PHY_LANE_CFG), 0U);
+		sd->link_failed = false;
+
+		/* A port already parked before prepare() is left alone. */
+		pcie->t6050_parked = BIT(1);
+		KUNIT_EXPECT_EQ(test, apple_pcie_prepare(dev), 0);
+		KUNIT_EXPECT_EQ(test, pcie->t6050_cg_held, 0UL);
+		apple_pcie_complete(dev);
+		pcie->t6050_parked = 0;
+
+		pm_suspend_global_flags = saved_flags;
+		pm_suspend_target_state = saved_state;
+	}
+#endif
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
@@ -874,6 +996,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_t6050_kept_config_test),
 	KUNIT_CASE(apple_pcie_t6050_root_pmcsr_test),
 	KUNIT_CASE(apple_pcie_t6050_first_cfg_failure_test),
+	KUNIT_CASE(apple_pcie_t6050_cg_hold_test),
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
 	{}

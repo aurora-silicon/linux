@@ -401,6 +401,7 @@ struct apple_pcie_port {
     bool pme_irq_disabled;
     bool link_failed;
     bool supports_clkreq;
+    void *pwren;
     u8 regs[0x900];
 };
 static void disable_irq(unsigned int irq) { (void)irq; }
@@ -414,6 +415,7 @@ struct apple_pcie {
     struct list_head hib_l1ss;
     struct list_head hib_l1ss_pending;
     struct list_head hib_l1ss_rpm;
+    struct mutex lock;
     struct mutex hib_l1ss_lock;
     struct mutex l1ss_hold_lock;
     unsigned int l1ss_hold_count;
@@ -431,7 +433,8 @@ struct apple_pcie {
     bool cio_prepared, neo_sleep_armed, t6050_down;
     unsigned int managed_sids;
     void *t6050_port, *t6050_dart, *piodma_supplier;
-    u32 t6050_parked;
+    unsigned long t6050_parked, t6050_keep, t6050_replace;
+    unsigned long t6050_cg_held, t6050_cold_lost;
 };
 static bool s2idle_keep_link = true;
 static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
@@ -486,6 +489,14 @@ static void apple_radio_complete(struct device *dev)
 {
     (void)dev;
     radio_complete_calls++;
+}
+static void apple_pcie_t6050_disable_cg(struct apple_pcie_port *port)
+{
+    (void)port;
+}
+static void apple_pcie_t6050_enable_cg(struct apple_pcie_port *port)
+{
+    (void)port;
 }
 struct pci_host_bridge;
 struct pci_bus {
