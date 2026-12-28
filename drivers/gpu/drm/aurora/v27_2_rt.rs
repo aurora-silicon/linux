@@ -2289,6 +2289,18 @@ impl Tier3Runtime {
         self.records.states.get(state as usize).map_or(0, |row| u64::from(row.freq_hz))
     }
 
+    /// Serialized by Firmware::classic_power, before ringing or on an active tick.
+    pub(crate) fn update_clpc_cap(&self, cached: &mut Option<u32>, cap: (u32, u32)) {
+        if self.is_recovering() || self.globals.size < self.layout.globals_bytes {
+            return;
+        }
+        if self.layout.apply_clpc_cap(cached, self.top_pstate(), cap, |at, value| {
+            wr32_vol(self.globals.cpu, at, value);
+        }) {
+            shim::dsb_st();
+        }
+    }
+
     pub(crate) fn tick_sequence(&self) -> u32 {
         const _: () = assert!(v27_2_abi::POWER_SEQUENCE + 4 <= V27_2_POWER_BYTES);
         rd32_vol(self.keepalive[self.records.power].cpu, v27_2_abi::POWER_SEQUENCE)

@@ -8,6 +8,8 @@ pub(crate) struct ClassicPower {
     pub(super) gov: Governor,
     pub(super) clpc_busy: power::ClpcBusyShare,
     pub(super) sksm_clpc_deadline_ns: Option<u64>,
+    /// Last reduced Tier 3 ceiling. The root starts at the full performance state.
+    pub(super) tier3_cap: Option<u32>,
     pub(super) effective: u32,
     pub(super) ready: bool,
 }
@@ -1271,6 +1273,27 @@ impl Firmware {
         }
     }
 
+    /// Sample the provider under the busy-share lock. It reads one level without
+    /// sleeping. Only a change in ceiling needs a write to the shared Globals.
+    fn refresh_tier3_cap(&self, cached: &mut Option<u32>) {
+        if !self.spec.is_tier3() || self.sleep_paused.load(Ordering::Acquire)
+            || !self.is_healthy() || self.stopped()
+        {
+            return;
+        }
+        let cap = {
+            let slot = self.clpc_ctx.lock();
+            let Some(ctx) = slot.as_ref() else { return };
+            shim::clpc_power_cap_level(ctx.raw().cast_const())
+        };
+        if cap.0 == 0 && cached.is_none() {
+            return;
+        }
+        if let Some(rt) = self.tier3.lock().as_ref() {
+            rt.update_clpc_cap(cached, cap);
+        }
+    }
+
     pub(super) fn sksm_clpc_busy_publish(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         /* Pair with `sksm_clpc_busy_drained()`: order the caller's slot activation before
@@ -1285,6 +1308,7 @@ impl Firmware {
             let now = self.power_now();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
+            self.refresh_tier3_cap(&mut p.tier3_cap);
             let action = p.clpc_busy.on_publish(now);
             let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), true);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
@@ -1333,6 +1357,9 @@ impl Firmware {
             let active = self.is_healthy() && self.any_work_in_flight();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
+            if active {
+                self.refresh_tier3_cap(&mut p.tier3_cap);
+            }
             let action = p.clpc_busy.on_service(now, active);
             let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), active);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, true);

@@ -355,6 +355,7 @@ impl Firmware {
                 gov: Governor::new(power::FLOOR),
                 clpc_busy: power::ClpcBusyShare::new(),
                 sksm_clpc_deadline_ns: None,
+                tier3_cap: None,
                 effective: 1,
                 ready: false,
             },
