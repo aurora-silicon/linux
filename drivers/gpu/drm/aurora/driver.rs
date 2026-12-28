@@ -104,7 +104,38 @@ impl drm::driver::Driver for AuroraDrmDriver {
 
 pub(crate) struct AuroraPlatformDriver;
 
+/// Tells the firmware object when a system suspend has ended; unregistered on drop.
+struct PostSuspend {
+    ptr: *mut core::ffi::c_void,
+    _fw: Arc<Firmware>,
+}
+
+impl PostSuspend {
+    fn new(fw: &Arc<Firmware>) -> Result<Self> {
+        let data = Arc::as_ptr(fw).cast_mut().cast();
+        // SAFETY: `_fw` keeps the firmware object alive until `drop` has unregistered.
+        let ptr = unsafe { crate::shim::pm_post_register(post_suspend, data) }?;
+        Ok(Self { ptr, _fw: fw.clone() })
+    }
+}
+
+impl Drop for PostSuspend {
+    fn drop(&mut self) {
+        // SAFETY: registered in `new`, unregistered only here.
+        unsafe { crate::shim::pm_post_unregister(self.ptr) };
+    }
+}
+
+/// # Safety
+///
+/// `data` must be the firmware object `PostSuspend::new` registered.
+unsafe extern "C" fn post_suspend(data: *mut core::ffi::c_void) {
+    // SAFETY: `PostSuspend` holds a reference while the notifier is registered.
+    unsafe { &*data.cast::<Firmware>() }.stage_a_post_suspend();
+}
+
 pub(crate) struct AuroraPlatformData<'bound> {
+    post_suspend: Option<PostSuspend>,
     _drm_dev: ARef<AuroraDrmDevice>,
     reg: Option<Pin<KBox<drm::Registration<'bound, AuroraDrmDriver>>>>,
     fw: Arc<Firmware>,
@@ -123,6 +154,7 @@ impl Drop for AuroraPlatformData<'_> {
     fn drop(&mut self) {
         /* Unregister the DRM device first so no new ioctls can enter before firmware shutdown. */
         drop(self.reg.take());
+        drop(self.post_suspend.take());
         self.fw.set_cooling_ctx(core::ptr::null_mut());
         self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
@@ -216,6 +248,16 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
         Some(fw) => kernel::error::from_result(|| fw.stage_a_prepare().map(|()| 0)),
         None => EBUSY.to_errno(),
     }
+}
+
+/// A deep sleep that [`sleep_prepare`] would refuse goes to s2idle instead.
+///
+/// # Safety
+///
+/// `dev` must be the bound `AuroraPlatformDriver` device this was registered for.
+unsafe extern "C" fn sleep_vetoes_deep(dev: *mut bindings::device) -> bool {
+    // SAFETY: the sleep core asks only until the driver unbinds.
+    unsafe { bound_fw(dev) }.is_some_and(|fw| fw.stage_a_vetoes_deep())
 }
 
 /// # Safety
@@ -331,15 +373,20 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
 
 /// # Safety
 ///
-/// Firmware holds the ledger until shutdown unregisters both attributes and
-/// drains their callbacks. Sysfs lends the callback an exclusive output page.
+/// `ctx` must point to a live `Firmware` throughout the callback; shutdown unregisters all
+/// sysfs attributes and drains their callbacks before `Firmware` drops. Sysfs lends the
+/// callback an exclusive output page.
 unsafe extern "C" fn memory_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usize) -> isize {
+    if ctx.is_null() || buf.is_null() || cap == 0 {
+        return EINVAL.to_errno() as isize;
+    }
     // SAFETY: See the registration and lifetime contract above.
-    let ledger = unsafe { &*ctx.cast::<crate::gem::Ledger>() };
+    let fw = unsafe { &*ctx.cast::<Firmware>() };
     // SAFETY: Sysfs supplies the output page and its length.
     let slice = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
     let mut w = BufWriter { buf: slice, pos: 0 };
-    let _ = ledger.snapshot(&mut w);
+    let _ = fw.ledger().snapshot(&mut w);
+    let _ = fw.pool_arena_stats().write(&mut w);
     w.pos as isize
 }
 
@@ -499,13 +546,40 @@ impl platform::Driver for AuroraPlatformDriver {
             #[inline(never)]
             fn select_and_validate_fw(
                 dev: &kernel::device::Device,
-                mut spec: &'static chip::ChipSpec,
+                spec: &'static chip::ChipSpec,
             ) -> Result<(&'static chip::ChipSpec, &'static crate::abi::AbiProfile)> {
                 let version = crate::fw_compat::read_os_fw_version(dev);
-                if let Some(ver) = version {
-                    spec = chip::select_sksm_for_fw(spec, ver);
+                let mut text = [0u8; 64];
+                let mut cells = [0u32; 3];
+                let reported =
+                    crate::shim::of_read_chosen_string(c"aurora,os-fw-version", &mut text) == 0
+                        || crate::shim::of_read_chosen_string(c"asahi,os-fw-version", &mut text)
+                            == 0
+                        || crate::shim::of_read_u32_array(
+                            dev.as_raw(),
+                            c"apple,firmware-version",
+                            &mut cells,
+                        ) == 0;
+                let Some((spec, prof)) = crate::abi::select_firmware(spec, version, reported)
+                else {
+                    dev_err!(
+                        dev,
+                        "Aurora GPU: T{:x}: no layout for boot firmware \"{}\" (version {:?}), GPU not started\n",
+                        spec.chip_id,
+                        core::str::from_utf8(&text).unwrap_or("").trim_end_matches('\0'),
+                        version,
+                    );
+                    return Err(ENODEV);
+                };
+                if !reported {
+                    dev_warn!(
+                        dev,
+                        "Aurora GPU: boot loader reported no firmware version, assuming {}.{}.{}\n",
+                        prof.major,
+                        prof.minor,
+                        prof.patch,
+                    );
                 }
-                let prof = crate::abi::select_profile(spec, version);
                 if let Some(fw_ver) = version {
                     if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
                         dev_info!(
@@ -829,6 +903,7 @@ impl platform::Driver for AuroraPlatformDriver {
             let reg_ledger = ledger.clone();
             let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, Pin<KBox<drm::Registration<'bound, AuroraDrmDriver>>>)> {
                 let drm_unreg = drm::UnregisteredDevice::<AuroraDrmDriver>::new(pdev, Ok(()))?;
+                crate::shim::huge_mnt_create(drm_unreg.as_raw());
                 let drm_aref: ARef<AuroraDrmDevice> = (&*drm_unreg).into();
                 let uat_reg = uat.clone();
                 let fw_reg = fw.clone();
@@ -864,7 +939,7 @@ impl platform::Driver for AuroraPlatformDriver {
             fw.set_wedge_target(drm_aref.clone());
             if ledger.capacity != 0 {
                 if let Err(e) = crate::shim::memory_sysfs_register(
-                    raw_dev, Arc::as_ptr(&ledger).cast::<c_void>().cast_mut(), memory_sysfs_show,
+                    raw_dev, Arc::as_ptr(&fw).cast::<c_void>().cast_mut(), memory_sysfs_show,
                 ) {
                     dev_warn!(dev, "GPU memory accounting unavailable: {:?}\n", e);
                 }
@@ -885,6 +960,9 @@ impl platform::Driver for AuroraPlatformDriver {
                 ) {
                     dev_warn!(dev, "Stage A controls unavailable: {:?}\n", e);
                 }
+            }
+            if let Err(e) = crate::shim::sleep_deep_veto(raw_dev, sleep_vetoes_deep) {
+                dev_warn!(dev, "deep sleep has no s2idle fallback for this GPU: {:?}\n", e);
             }
             let fw_ver = fw.fw_version();
             let mut dt_ver = [0u32; 3];
@@ -915,7 +993,15 @@ impl platform::Driver for AuroraPlatformDriver {
                 );
             }
 
+            let post_suspend = PostSuspend::new(&fw)
+                .inspect_err(|e| {
+                    dev_warn!(
+                        dev, "no suspend notifier ({:?}): a failed re-sleep can stop the GPU\n", e
+                    )
+                })
+                .ok();
             Ok(AuroraPlatformData {
+                post_suspend,
                 _drm_dev: drm_aref,
                 reg: Some(reg),
                 fw,

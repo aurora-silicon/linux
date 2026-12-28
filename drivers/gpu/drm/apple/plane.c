@@ -661,6 +661,35 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 }
 
 /*
+ * Whether @crtc_state shows an overlay together with an XRGB8888 or XBGR8888
+ * primary. Once a swap has a second surface, firmware 27 blends the primary as
+ * well and takes its fourth byte as straight alpha: with the X = R that AGX
+ * stores there, colours with little red turn black (linux#7089). DCP has no
+ * format that ignores that byte, and is_premultiplied, set for these formats,
+ * does not help. XRGB2101010 is not affected.
+ *
+ * Every plane is fixed to one CRTC, and a commit with @crtc_state holds that
+ * CRTC's lock, so the state of a plane outside the commit can be read here.
+ */
+bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *crtc_state)
+{
+	const struct drm_plane_state *state;
+	bool xrgb = false, overlay = false;
+	struct drm_plane *plane;
+
+	drm_atomic_crtc_state_for_each_plane_state(plane, state, crtc_state) {
+		if (!state->visible || !state->fb)
+			continue;
+		if (plane->type == DRM_PLANE_TYPE_PRIMARY)
+			xrgb = state->fb->format->format == DRM_FORMAT_XRGB8888 ||
+			       state->fb->format->format == DRM_FORMAT_XBGR8888;
+		else if (plane->type == DRM_PLANE_TYPE_OVERLAY)
+			overlay = true;
+	}
+	return xrgb && overlay;
+}
+
+/*
  * DRM specifies rectangles as start and end coordinates.  DCP specifies
  * rectangles as a start coordinate and a width/height. Convert a DRM rectangle
  * to a DCP rectangle.

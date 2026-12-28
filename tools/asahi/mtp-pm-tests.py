@@ -213,6 +213,9 @@ static void *dev_get_drvdata(struct device *d) { return d->data; }
 static bool firmware_sleep;
 static unsigned host_states[3], sleep_reports;
 static bool pm_suspend_via_firmware(void) { return firmware_sleep; }
+/* False in the freeze and poweroff of a hibernation, which use the same callback. */
+static bool hibernation;
+static bool pm_suspend_in_progress(void) { return !hibernation; }
 /* The host state and sleep reports are sent only in a firmware-driven suspend. */
 static int dchid_host_state(struct dockchannel_hid *d, int state) {
     (void)d; assert(firmware_sleep); host_states[state]++; return 0;
@@ -404,10 +407,11 @@ int main(void) {
     struct dchid_iface ik = {.hid = &h5, .name = "kiwi", .wq = &ik, .own_lines_fw = true,
         .ready = {true}, .restart_work = {.run = restart_kiwi}};
     kiwi = &ik; t.ifaces[5] = &ik; i0.ready.done = true;
+    unsigned flushed = i0.restart_work.flushes;     /* the s2idle cases above */
     firmware_sleep = true;
     assert(!dockchannel_hid_suspend(&d) && t.suspended && t.host_asleep);
     assert(ik.off_for_sleep && !ik.ready.done && ik.power_offs == 1 && ik.restart_work.flushes == 1);
-    assert(!i0.off_for_sleep && !i0.power_offs && i0.ready.done && i0.restart_work.flushes == 1);
+    assert(!i0.off_for_sleep && !i0.power_offs && i0.ready.done && i0.restart_work.flushes == flushed + 1);
     assert(suspends[5] == 1 && sleep_reports == 1 && host_states[HOST_STATE_SLEEP] == 1);
     /* The wake queues the restart on kiwi's workqueue; it does not start the chip inline. */
     assert(!dockchannel_hid_resume(&d) && !t.suspended && !t.host_asleep);
@@ -436,13 +440,23 @@ int main(void) {
     assert(!dockchannel_hid_suspend(&d) && !ik.off_for_sleep && ik.power_offs == 3);
     assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 3);
     ik.ready.done = true;
-    /* s2idle: the chip keeps its power; nothing is powered off or restarted. */
+    /* s2idle: kiwi would keep sending frames, so it is powered off and restarted
+     * too. The firmware is told nothing, and the others are left alone. */
     firmware_sleep = false;
-    unsigned flushed = ik.restart_work.flushes;
+    assert(!dockchannel_hid_suspend(&d) && t.suspended && !t.host_asleep);
+    assert(ik.off_for_sleep && !ik.ready.done && ik.power_offs == 4);
+    assert(!i0.off_for_sleep && !i0.power_offs && sleep_reports == 4);
+    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 4);
+    flush_work(&ik.restart_work);
+    assert(restarts == 4 && ik.ready.done && !ik.off_for_sleep);
+    /* Hibernation: the chip keeps its power; nothing is powered off or restarted. */
+    hibernation = true;
+    flushed = ik.restart_work.flushes;
     assert(!dockchannel_hid_suspend(&d) && !t.host_asleep && !ik.off_for_sleep);
-    assert(ik.power_offs == 3 && ik.restart_work.flushes == flushed && sleep_reports == 4);
-    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 3 && ik.ready.done);
-    puts("MTP PM: firmware-sleep power-off and restart of kiwi passed");
+    assert(ik.power_offs == 4 && ik.restart_work.flushes == flushed && sleep_reports == 4);
+    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 4 && ik.ready.done);
+    hibernation = false;
+    puts("MTP PM: power-off and restart of kiwi in both sleeps passed");
 #endif
     puts("MTP PM: HID notifications, rollback, all-interface resume, no request while suspended, haptic mode on resume and held enable work passed");
 }

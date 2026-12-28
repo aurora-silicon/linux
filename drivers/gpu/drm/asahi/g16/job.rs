@@ -259,6 +259,7 @@ impl Job {
     }
 
     /// Whether this job has already been handed to the engine (inline or by drm_sched).
+    #[cfg(test)]
     pub(crate) fn is_started(&self) -> bool {
         self.started.load(Ordering::Acquire)
     }

@@ -81,10 +81,10 @@ static inline int apple_qspi_mx_status_allows_write(unsigned int sr,
 #define APPLE_QSPI_MFR_GIGADEVICE	0xc8
 
 /*
- * GigaDevice GD25UF16E and GD25UF64E. SR1 holds WIP, WEL, five block-protect
- * bits BP[4:0] at bits 6:2 and SRP0. SR2 holds SRP1, QE, SUS2 at bit 2,
- * LB[3:1], CMP and SUS1 at bit 7. SR3 holds output drive, dummy-cycle and
- * low-power settings and has no write-protect selection. BUSY and WEL, both
+ * GigaDevice GD25UF80E, GD25UF16E and GD25UF64E. SR1 holds WIP, WEL, five
+ * block-protect bits BP[4:0] at bits 6:2 and SRP0. SR2 holds SRP1, QE, SUS2 at
+ * bit 2, LB[3:1], CMP and SUS1 at bit 7. SR3 holds output drive, dummy-cycle
+ * and low-power settings and has no write-protect selection. BUSY and WEL, both
  * suspend bits and CMP are always refused. BP[2:0] sit where they do on
  * Winbond parts and are tolerated only where bp_ok allows them; BP3 and BP4
  * move or shrink the protected range and are refused unless bp_ok names them.
@@ -174,6 +174,7 @@ struct apple_qspi_part {
 #define APPLE_QSPI_JEDEC_W25Q16		{ 0xef, 0x65, 0x15 }
 #define APPLE_QSPI_JEDEC_W25Q80		{ 0xef, 0x65, 0x14 }
 #define APPLE_QSPI_JEDEC_MX_2B27	{ 0xc2, 0x2b, 0x27 }
+#define APPLE_QSPI_JEDEC_GD25UF80E	{ 0xc8, 0x83, 0x14 }
 #define APPLE_QSPI_JEDEC_GD25UF16E	{ 0xc8, 0x83, 0x15 }
 #define APPLE_QSPI_JEDEC_GD25UF64E	{ 0xc8, 0x83, 0x17 }
 
@@ -194,6 +195,12 @@ static const struct apple_qspi_part apple_qspi_parts[] = {
 	 * factory SFDP BFPT reports 16 Mbit (0x00ffffff = 0x200000).
 	 */
 	{ APPLE_QSPI_JEDEC_W25Q80, 0x100000, 0, 0x200000 },
+	/*
+	 * Some J873g (Mac mini, M6): 1 MiB GigaDevice second-source boot NOR,
+	 * no BP bits (SR1 0x00, SR2 0x02, SR3 0x20), SFDP BFPT reports 8 Mbit
+	 * (0x007fffff = 0x100000).
+	 */
+	{ APPLE_QSPI_JEDEC_GD25UF80E, 0x100000, 0 },
 };
 
 static inline unsigned int

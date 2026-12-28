@@ -366,8 +366,8 @@ def source_checks(mmu):
 def harness(text):
     pt, acct, mmu = text['pgtable.rs'], text['memacct.rs'], text['mmu.rs']
     consts = '\n'.join(re.search(rf'^(?:pub\(crate\) )?const {name}: [^;]*;', pt, re.M).group(0) for name in (
-        'UAT_PGBIT', 'UAT_PGSZ', 'UAT_PGMSK', 'PTE_BIT', 'PTE_SIZE', 'UAT_NPTE', 'UAT_LVBIT', 'UAT_LVSZ',
-        'UAT_LVMSK', 'UAT_LEVELS', 'PTE_TYPE_BITS', 'PTE_TYPE_LEAF_TABLE'))
+        'UAT_PGBIT', 'UAT_PGSZ', 'UAT_PGMSK', 'PTE_BIT', 'PTE_SIZE', 'UAT_NPTE', 'UAT_LVBIT',
+        'UAT_LEAF_SHIFT', 'UAT_LVSZ', 'UAT_LVMSK', 'UAT_LEVELS', 'PTE_TYPE_BITS', 'PTE_TYPE_LEAF_TABLE'))
     # A tree without the driver path walks with a bool.
     missing = optional(pt, 'enum Missing {')
     if missing:

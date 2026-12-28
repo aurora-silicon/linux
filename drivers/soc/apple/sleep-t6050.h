@@ -753,6 +753,12 @@ static int t6050_sleep_pmu_xfer(struct apple_sleep *s, u8 opcode, u16 address,
 					 len);
 }
 
+/* The PMU's RTC alarm can fire: enabled, and its interrupt not masked. */
+static bool t6050_rtc_alarm_armed(u8 control, u8 mask)
+{
+	return (control & T6050_RTC_CTL_ARMED) && !(mask & BIT(0));
+}
+
 /* Before the shared last-stop/enclave boundary: failure must leave ANS running. */
 static int t6050_sleep_check_alarm(struct apple_sleep *s)
 {
@@ -765,7 +771,7 @@ static int t6050_sleep_check_alarm(struct apple_sleep *s)
 	if (!ret)
 		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_MASK, NULL, &mask, 1);
 	/* No armed alarm is no refusal: the SMC's wake sources (lid, keys) do not need it */
-	if (!ret && (!(control & T6050_RTC_CTL_ARMED) || (mask & BIT(0))))
+	if (!ret && !t6050_rtc_alarm_armed(control, mask))
 		return 0;
 	if (!ret)
 		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL,
@@ -5316,7 +5322,7 @@ static const struct apple_sleep_soc t6050_sleep_soc = {
 	.smc_policy = &t6050_smc_policy,
 	.early_context = true,
 	.own_wake = true,
-	.machine = "apple,j714s",
+	.check_cpu_inventory = true,
 	/* The interrupt mask every SPMI bus has through the sleep, as on T8140 and T8132 */
 	.spmi_notify_sleep = 0x2000001,
 	.boot_mpidr = 0x040000,
@@ -5452,7 +5458,7 @@ static const struct apple_sleep_soc t6050_j716c_sleep_soc = {
 	.pmp_unstarted = true,
 	.clusters_down_first = true,
 	.lower_venc0 = true,
-	.machine = "apple,j716c",
+	.check_cpu_inventory = true,
 	.spmi_notify_sleep = 0x2000001,
 	.boot_mpidr = 0x040000,
 	.cpu_count = 18,

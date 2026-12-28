@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Generate the GPU InitData interface tables from drivers/gpu/drm/asahi/gpu-fw-facts.json.
+"""Generate the GPU InitData interface tables from tools/aurora-fwabi/facts/asahi/gpu-fw-facts.json.
 
 Each fact entry (firmware build, GPU) gives the InitData allocation
 size table (indexed like the driver's ALLOC_* constants), the root version
@@ -37,6 +37,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ASAHI = ROOT / 'drivers/gpu/drm/asahi'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-fw-facts.json'
 
 # (file under drivers/gpu/drm/asahi, driver name, form, build, GPU, fact).
 # fact: 'sizes' (whole table), 'word', 'kind', or an allocation index name.
@@ -252,7 +253,7 @@ def check(index, builds, root, bindings=BINDINGS):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--facts', default=ASAHI / 'gpu-fw-facts.json')
+    ap.add_argument('--facts', default=FACTS)
     driver = ap.add_mutually_exclusive_group()
     driver.add_argument('--check', metavar='DIR')
     driver.add_argument('--check-aurora', metavar='DIR')

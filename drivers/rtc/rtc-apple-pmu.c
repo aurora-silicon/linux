@@ -801,6 +801,8 @@ disable_wakeup:
 }
 
 static const struct of_device_id apple_pmu_rtc_match[] = {
+	{ .compatible = "apple,t8140-pmu-rtc", .data = &apple_pmu_rtc_baku },
+	/* Older device trees have only this name */
 	{ .compatible = "apple,j700-pmu-rtc", .data = &apple_pmu_rtc_baku },
 	{ .compatible = "apple,t6041-pmu-rtc", .data = &apple_pmu_rtc_abbey },
 	{ .compatible = "apple,t8103-pmu-rtc", .data = &apple_pmu_rtc_sera },

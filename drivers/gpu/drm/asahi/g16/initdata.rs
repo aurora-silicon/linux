@@ -100,7 +100,6 @@ fn pair(graph: &[Arc<FwObject>], state: usize, ring: usize) -> Ring {
 pub(crate) fn build(
     dev: &device::Device,
     adt: &GpuAdt,
-    cfg: &super::Config,
     regs: &super::regs::Regs,
     enabled_cores: u32,
     allow_idle: bool,
@@ -241,12 +240,10 @@ pub(crate) fn build(
         for (name, table) in ["CS", "AFR"].into_iter().zip(aux) {
             dev_info!(
                 dev,
-                "G16: {} clock domain: {} states, top {} MHz at {} mV, SRAM floor {} mV\n",
+                "G16: {} clock domain: {} states, top {} MHz\n",
                 name,
                 table.count,
-                table.frequency[table.count - 1],
-                table.voltage[table.count - 1],
-                table.sram_floor
+                table.frequency[table.count - 1]
             );
         }
     }
