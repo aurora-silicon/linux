@@ -1313,8 +1313,12 @@ void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit)
 }
 
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <drm/drm_kunit_helpers.h>
 #include <kunit/device.h>
 #include <kunit/test.h>
+
+#include "iomfb.h"
+#include "iomfb_v27.h"
 
 static atomic_t dcp_ind_test_notify_runs;
 static atomic_t dcp_ind_test_kick_runs;
@@ -1481,6 +1485,7 @@ struct dcp_ind_swap_test_ctx {
 	unsigned int draw_calls;
 	unsigned int default_draw_calls;
 	unsigned int uncovered_calls;
+	unsigned int starts;
 };
 
 static void dcp_ind_test_frame_free(struct kref *kref)
@@ -1533,6 +1538,7 @@ dcp_ind_test_draw_stub(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 	frame->fb.funcs = &dcp_indicator_fb_funcs;
 	frame->shown = shown;
 	frame->geometry = geo;
+	frame->vis = (struct dcp_rect){ .w = plan->width, .h = plan->height };
 	frame->used_dot = plan->use_dot;
 	frame->used_custom = plan->use_custom;
 	return frame;
@@ -1969,7 +1975,232 @@ static void dcp_indicator_bind_replays_lit_and_serializes_events_test(struct kun
 	capture_privacy_theme_put(theme);
 }
 
+/*
+ * Stop at swap_start. Inspect what the real flush built, then feed the
+ * scanout holder the slot mask and the completion separately.
+ */
+static void dcp_ind_test_start(struct apple_dcp *dcp, const struct dcp_method_entry *call,
+			       dcp_callback_t cb, void *cookie)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
+
+	KUNIT_EXPECT_STREQ(test, call->name, "dcpep_swap_start");
+	ctx->starts++;
+}
+
+static void dcp_ind_test_drop_scanouts(void *data)
+{
+	struct apple_dcp *dcp = data;
+	struct iomfb_scanout_h17p *s, *tmp;
+
+	dcp_indicator_release(dcp);
+	iomfb_queue_stop(dcp);
+	guard(mutex)(&dcp->iomfb.lock);
+	list_for_each_entry_safe(s, tmp, &dcp->iomfb.dropped, link) {
+		list_del_init(&s->link);
+		iomfb_scanout_put_h17p(dcp, s);
+	}
+	iomfb_scanout_put_h17p(dcp, dcp->iomfb.next_scanout);
+	s = dcp->iomfb.scanout;
+	dcp->iomfb.scanout = NULL;
+	iomfb_scanout_put_h17p(dcp, s);
+}
+
+/* Queue input is immutable. The indicator request is sampled later. */
+static void dcp_ind_test_flush(struct kunit *test, struct apple_dcp *dcp, u32 mask)
+{
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
+	struct iomfb_atomic_input *in = &dcp->iomfb.flush_input;
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct iomfb_scanout_h17p *next;
+	struct dcp_indicator_frame *frame;
+	unsigned int before = ctx->starts;
+
+	next = kzalloc_obj(*next);
+	KUNIT_ASSERT_NOT_NULL(test, next);
+	INIT_LIST_HEAD(&next->link);
+	next->fb[0] = in->fb[0];
+	drm_framebuffer_get(next->fb[0]);
+	scoped_guard(mutex, &dcp->iomfb.lock) {
+		dcp->iomfb.next_scanout = next;
+		dcp->iomfb.owner = current;
+		iomfb_flush_input_v27(dcp, in);
+		dcp->iomfb.owner = NULL;
+		req->swap.swap_id = ctx->starts;
+		iomfb_present_sent_h17p(dcp, req, NULL);
+	}
+	KUNIT_ASSERT_EQ(test, ctx->starts, before + 1);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[0]);
+	KUNIT_EXPECT_EQ(test, req->surf_iova[0], in->iova[0]);
+	KUNIT_EXPECT_EQ(test, !!req->surf_null[1], !mask);
+	KUNIT_ASSERT_FALSE_MSG(test, req->surf[0].base.has_compr_info && !req->surf_null[1],
+			       "compressed primary with indicator mask %#x", mask);
+	frame = dcp_indicator_frame_of(next->fb[1]);
+	KUNIT_ASSERT_EQ(test, !!frame, !!mask);
+	if (frame) {
+		KUNIT_EXPECT_EQ(test, frame->shown.mask, mask);
+		KUNIT_EXPECT_EQ(test, frame->shown.gen, dcp->camera_ind.want.gen);
+	}
+}
+
+static void dcp_ind_test_shown(struct kunit *test, struct apple_dcp *dcp, bool shown)
+{
+	struct dcp_ind_swap_test_ctx *ctx = test->priv;
+	bool retire;
+
+	scoped_guard(mutex, &dcp->iomfb.lock)
+		retire = iomfb_present_complete_h17p(dcp, ctx->starts, shown);
+	KUNIT_ASSERT_TRUE(test, retire);
+	KUNIT_ASSERT_NULL(test, dcp->iomfb.next_scanout);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->iomfb.scanout);
+}
+
+static void dcp_ind_test_primary_free(struct kref *ref)
+{
+	KUNIT_FAIL(kunit_get_current_test(), "lost the test's primary framebuffer reference");
+}
+
+struct dcp_ind_test_display {
+	struct drm_device drm;
+	struct drm_framebuffer fb;
+	struct drm_gem_dma_object obj;
+};
+
+/*
+ * The capture can start before the primary flip, during its commit or
+ * after the indicator has been sampled. It may end and start again before
+ * the previous clear completes. An undisplayed clear still owes the panel
+ * a null slot even though the retained scanout has no indicator.
+ */
+static void dcp_indicator_h17p_scanout_test(struct kunit *test)
+{
+	static const u8 visible[] = {
+		DCP_IND_STATE_OFF, DCP_IND_STATE_CAMERA, DCP_IND_STATE_MIC, DCP_IND_STATE_BOTH,
+		DCP_IND_STATE_MIC, DCP_IND_STATE_BOTH, DCP_IND_STATE_MIC, DCP_IND_STATE_BOTH,
+	};
+	struct dcp_ind_test_display *display;
+	struct dcp_ind_swap_test_ctx ctx = {};
+	struct drm_plane *plane;
+	struct capture_privacy_look look = {};
+	struct dcp_camera_indicator *ci;
+	struct iomfb_atomic_input *in;
+	struct drm_gem_dma_object *obj;
+	struct drm_framebuffer *fb;
+	struct apple_dcp *dcp;
+	u64 gen = 0;
+	unsigned int i, j;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dcp_indicator_draw, dcp_ind_test_draw_stub);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+	dcp->connector = kunit_kzalloc(test, sizeof(*dcp->connector), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->connector);
+	dcp->connector->connected = true;
+	dcp->mode_state.valid = true;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.v27_variant = DCP_V27_VARIANT_H17P;
+	dcp->v27_methods = iomfb_v27_variant_methods("27.2.0", dcp->hw.v27_variant);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->hw.supports_interchange = true;
+	set_bit(0, dcp->iomfb_surfaces);
+	dcp->panel.width_mm = 286;
+	dcp->test_push = dcp_ind_test_start;
+	iomfb_queue_init(dcp);
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+	ci->surf = 1;
+	display = drm_kunit_helper_alloc_drm_device(test, dcp->dev, struct dcp_ind_test_display,
+						    drm, DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, display);
+	plane = apple_plane_init(&display->drm, 1, 0, true, true, false, false,
+				 DRM_PLANE_TYPE_PRIMARY, dcp_supports_interchange(dcp),
+				 true, false, true);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, plane);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_ind_test_drop_scanouts, dcp), 0);
+	fb = &display->fb;
+	kref_init(&fb->base.refcount);
+	fb->base.free_cb = dcp_ind_test_primary_free;
+	obj = &display->obj;
+	fb->format = drm_format_info(DRM_FORMAT_XRGB2101010);
+	fb->width = 1920;
+	fb->height = 1080;
+	fb->pitches[0] = fb->width * 4;
+	fb->obj[0] = &obj->base;
+	obj->base.size = SZ_16M;
+	obj->dma_addr = SZ_16M;
+	KUNIT_ASSERT_TRUE(test, drm_plane_has_format(plane, fb->format->format,
+						     DRM_FORMAT_MOD_LINEAR));
+	if (drm_plane_has_format(plane, fb->format->format, DRM_FORMAT_MOD_APPLE_INTERCHANGE))
+		fb->modifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+	in = &dcp->iomfb.flush_input;
+	in->mode.hdisplay = fb->width;
+	in->mode.vdisplay = fb->height;
+	in->phys_mode = in->mode;
+	in->enable = true;
+	in->active = true;
+	in->primary_only = true;
+	in->primary_shown = true;
+	in->slots = BIT(0);
+	in->shown = BIT(0);
+	in->fb[0] = fb;
+	in->src_rect[0] = (struct dcp_rect){ .w = fb->width, .h = fb->height };
+	in->dst_rect[0] = in->src_rect[0];
+	KUNIT_ASSERT_EQ(test, apple_surface_describe(fb, true, DRM_COLOR_YCBCR_BT709,
+						     DRM_COLOR_YCBCR_FULL_RANGE, 1, true,
+						     &in->surf[0], &in->iova[0]), 0);
+
+	static_assert(ARRAY_SIZE(visible) == CAPTURE_PRIVACY_KINDS + 1);
+	for (i = 0; i < ARRAY_SIZE(visible); i++) {
+		for (j = 0; j < ARRAY_SIZE(visible); j++) {
+			/* A request between the input snapshot and its flush. */
+			KUNIT_ASSERT_EQ(test, dcp_cp_show(&ci->cp, i, ++gen, &look), 0);
+			dcp_ind_test_flush(test, dcp, i);
+			/* A newer request cannot change the frame in flight. */
+			KUNIT_ASSERT_EQ(test, dcp_cp_show(&ci->cp, j, ++gen, &look), 0);
+			dcp_ind_test_shown(test, dcp, true);
+			KUNIT_EXPECT_EQ(test, ci->visible.state, visible[i]);
+			dcp_ind_test_flush(test, dcp, j);
+			if (i || j)
+				KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.swap.swap_enabled & BIT(1));
+			dcp_ind_test_shown(test, dcp, false);
+			KUNIT_EXPECT_EQ(test, ci->visible.state, visible[i]);
+
+			/* Retry the new image after a missed swap. */
+			dcp_ind_test_flush(test, dcp, j);
+			if (i || j)
+				KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.swap.swap_enabled & BIT(1));
+			dcp_ind_test_shown(test, dcp, true);
+			KUNIT_EXPECT_EQ(test, ci->visible.state, visible[j]);
+			KUNIT_EXPECT_TRUE(test, list_empty(&dcp->iomfb.dropped));
+
+			/* A dropped clear, then a request during the second clear. */
+			KUNIT_ASSERT_EQ(test, dcp_cp_show(&ci->cp, 0, 0, &look), 0);
+			dcp_ind_test_flush(test, dcp, 0);
+			dcp_ind_test_shown(test, dcp, false);
+			KUNIT_EXPECT_EQ(test, !list_empty(&dcp->iomfb.dropped), !!j);
+			dcp_ind_test_flush(test, dcp, 0);
+			KUNIT_EXPECT_EQ(test, !!(dcp->swap.h17p.swap.swap_enabled & BIT(1)), !!j);
+			KUNIT_ASSERT_EQ(test, dcp_cp_show(&ci->cp, i, ++gen, &look), 0);
+			dcp_ind_test_shown(test, dcp, true);
+			KUNIT_EXPECT_TRUE(test, list_empty(&dcp->iomfb.dropped));
+			KUNIT_EXPECT_EQ(test, ci->visible.state, DCP_IND_STATE_OFF);
+			KUNIT_EXPECT_PTR_EQ(test, dcp->iomfb.scanout->fb[0], fb);
+			/* One test reference and one held for scanout. */
+			KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(fb), 2);
+		}
+	}
+}
+
 static struct kunit_case dcp_indicator_release_test_cases[] = {
+	KUNIT_CASE(dcp_indicator_h17p_scanout_test),
 	KUNIT_CASE(dcp_indicator_release_blocks_late_work_test),
 	KUNIT_CASE(dcp_indicator_v3_validate_and_release_test),
 	KUNIT_CASE(dcp_indicator_v3_fallback_colour_check_test),
