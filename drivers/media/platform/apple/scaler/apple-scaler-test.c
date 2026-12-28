@@ -3106,8 +3106,10 @@ static void asc_test_msr23_rpm_lifecycle(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(dev), 0);
 	KUNIT_EXPECT_EQ(test, obs.restarts, 0U);
 	asc_kunit_msr23_set_state(asc, true, true);
+	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_held(asc));
 	pm_runtime_put_sync_suspend(dev);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
 
 	/* Job 1 from suspended: wakes, restarts the core, and stays active for autosuspend. */
@@ -3125,11 +3127,13 @@ static void asc_test_msr23_rpm_lifecycle(struct kunit *test)
 	asc_kunit_msr23_run_work(asc, ctx);
 	KUNIT_EXPECT_EQ(test, obs.restarts, 1U);
 	KUNIT_EXPECT_EQ(test, obs.msr_runs, 2U);
+	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_TRUE(test, obs.active_at_run);
 	KUNIT_EXPECT_EQ(test, obs.finish_err, 0);
 
-	/* Idle autosuspend powers the core off; Job 3 restarts it cleanly. */
+	/* Idle autosuspend holds the core and powers it off; Job 3 restarts it cleanly. */
 	KUNIT_ASSERT_TRUE(test, asc_test_wait_rpm_suspended(dev, 1000));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
 
 	asc_kunit_msr23_run_work(asc, ctx);
@@ -3219,6 +3223,7 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, obs.finish_powered_off);
 	KUNIT_EXPECT_TRUE(test, obs.suspended_at_complete);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	obs.msr_run_fault = false;
 	obs.msr_run_err = 0;
 
@@ -3231,6 +3236,7 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, obs.finish_powered_off);
 	KUNIT_EXPECT_TRUE(test, obs.suspended_at_complete);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	obs.restart_fail = false;
 
 	/* 3. System sleep while already runtime-suspended: stays suspended, no restart. */
@@ -3248,6 +3254,7 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 	pm_runtime_get_noresume(dev);	/* mirrors dpm_prepare() */
 	KUNIT_EXPECT_EQ(test, asc_suspend(dev), 0);
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_EQ(test, asc_resume(dev), 0);
 	pm_runtime_put_noidle(dev);	/* mirrors dpm_complete() */
 	KUNIT_EXPECT_EQ(test, obs.restarts, 4U);
@@ -3258,6 +3265,7 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, pm_runtime_active(dev));
 	asc_unbind(asc);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
 }
 
