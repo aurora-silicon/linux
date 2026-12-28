@@ -31,7 +31,7 @@ $afkv2_cc -std=c11 -Wall -Wextra -Werror -pedantic ${CFLAGS:-} $afkv2_sanitizers
 	"$afkv2_dir/codec.c" -o "$afkv2_tmp/codec"
 "$afkv2_tmp/codec"
 "$afkv2_python" "$afkv2_dir/extract-owned.py" \
-	"$afkv2_root/drivers/gpu/drm/apple/afk.c" "$afkv2_tmp/owned.c"
+	"$afkv2_root/drivers/gpu/drm/apple/afk-epic.c" "$afkv2_tmp/owned.c"
 # The extracted kernel function uses GNU C void-pointer arithmetic.
 # shellcheck disable=SC2086
 $afkv2_cc -std=gnu11 -Wall -Wextra -Werror ${CFLAGS:-} $afkv2_sanitizers \
@@ -46,7 +46,7 @@ $afkv2_cc -std=c11 -Wall -Wextra -Werror -pedantic ${CFLAGS:-} $afkv2_sanitizers
     "$afkv2_dir/inline-edid.c" -o "$afkv2_tmp/inline-edid"
 "$afkv2_tmp/inline-edid"
 "$afkv2_python" "$afkv2_dir/extract-service.py" \
-    "$afkv2_root/drivers/gpu/drm/apple/afk.c" "$afkv2_tmp/service.c"
+    "$afkv2_root/drivers/gpu/drm/apple/afk-cmd.c" "$afkv2_tmp/service.c"
 # shellcheck disable=SC2086
 $afkv2_cc -std=gnu11 -Wall -Wextra -Werror ${CFLAGS:-} $afkv2_sanitizers \
     -I"$afkv2_dir/host-include" -I"$afkv2_root/drivers/gpu/drm/apple" \
@@ -55,7 +55,7 @@ $afkv2_cc -std=gnu11 -Wall -Wextra -Werror ${CFLAGS:-} $afkv2_sanitizers \
 
 # The DPTX HPD request: only a complete reply carries the HPD echo.
 "$afkv2_python" "$afkv2_dir/extract-hpd.py" \
-    "$afkv2_root/drivers/gpu/drm/apple/afk.c" \
+    "$afkv2_root/drivers/gpu/drm/apple/afk-cmd.c" \
     "$afkv2_root/drivers/gpu/drm/apple/dptxep.c" "$afkv2_tmp/hpd.c"
 # shellcheck disable=SC2086
 $afkv2_cc -std=gnu11 -Wall -Wextra -Werror ${CFLAGS:-} $afkv2_sanitizers \
@@ -80,11 +80,11 @@ $afkv2_cc -std=gnu11 -Wall -Wextra -Werror ${CFLAGS:-} $afkv2_sanitizers \
 "$afkv2_tmp/edid"
 
 "$afkv2_python" "$afkv2_dir/extract-ring.py" \
-    "$afkv2_root/drivers/gpu/drm/apple/afk.c" "$afkv2_tmp/ring.c"
+    "$afkv2_root/drivers/gpu/drm/apple/afk-cmd.c" "$afkv2_tmp/ring.c"
 "$afkv2_python" "$afkv2_dir/extract-notify.py" \
     "$afkv2_root/drivers/gpu/drm/apple/epic/dpavservep.c" "$afkv2_tmp/notify.c"
 "$afkv2_python" "$afkv2_dir/extract-compact.py" \
-    "$afkv2_root/drivers/gpu/drm/apple/afk.c" "$afkv2_tmp/compact.c"
+    "$afkv2_root/drivers/gpu/drm/apple/afk-compact.c" "$afkv2_tmp/compact.c"
 for afkv2_test in ring notify compact; do
     # shellcheck disable=SC2086
     $afkv2_cc -std=gnu11 -Wall -Wextra -Werror ${CFLAGS:-} $afkv2_sanitizers \

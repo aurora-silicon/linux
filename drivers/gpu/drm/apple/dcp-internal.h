@@ -578,8 +578,9 @@ struct apple_dcp_hw_data {
 	/*
 	 * Firmware 27 blends the X byte of an XRGB primary as alpha
 	 * (linux#4453). fw27_xrgb_alpha_only: the primary offers alpha
-	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same. Either
-	 * sends the opaque-X property (iomfb_v27_opaque_x_id()).
+	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same and
+	 * has been verified to accept opaque-X on 27.2. Either sends the
+	 * opaque-X property (iomfb_v27_opaque_x_id()).
 	 */
 	bool fw27_xrgb_alpha_only;
 	bool fw27_xrgb_x_alpha;
@@ -1097,9 +1098,8 @@ struct apple_dcp {
 	bool xrgb_alpha_only;
 	/*
 	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
-	 * alpha-only primaries above, and the T6050/T8140/T8152 panels on
-	 * firmware 27 (linux#4453, linux#8625). Where the opaque-X property is
-	 * sent on firmware 27.
+	 * alpha-only primaries above and the panels that keep offering XRGB
+	 * while requesting opaque X on firmware 27 (linux#4453, #7914, #8625).
 	 */
 	bool xrgb_x_alpha;
 	bool external;
@@ -2207,6 +2207,7 @@ struct apple_dcp {
 	bool hdmi_edge_seen;
 	struct delayed_work hdmi_settle_wq;
 	struct delayed_work hdmi_recheck_wq;
+	struct work_struct hdmi_reclaim_wq;
 	/* The DP-to-HDMI converter is powered down while no display is attached. */
 	struct mutex hdmi_converter_lock;
 	struct delayed_work hdmi_converter_off_wq;

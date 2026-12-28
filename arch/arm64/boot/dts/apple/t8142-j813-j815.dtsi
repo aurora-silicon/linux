@@ -328,6 +328,19 @@
 
 &{/soc} {
 	/*
+	 * Temperature voltage margin of the SoC, DRAM and display rails (ADT
+	 * pmgr reg[37]; the pmgr node has soc-tvm, dcs-tvm and disp-tvm). iBoot
+	 * loads the tables and leaves the blocks disabled.
+	 */
+	tvm: voltage-controller@380760000 {
+		compatible = "apple,t8142-tvm";
+		reg = <0x3 0x80760000 0x0 0x400>,
+		      <0x3 0x80761000 0x0 0x400>,
+		      <0x3 0x80762000 0x0 0x400>;
+		reg-names = "soc", "dcs", "disp";
+	};
+
+	/*
 	 * The internal display's power words for a DCP firmware stop (DPMS off):
 	 * /arm-io/pmgr reg[34] (pwrgate: DISP_CPU's retention words 0x11cc and
 	 * 0x11f0, the pmgr's retention_config_ff/_mem) and reg[32] (ps: DISP_CPU
