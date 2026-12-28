@@ -212,14 +212,6 @@ struct net_device {
 
 struct centauri_wifi;
 
-static unsigned int test_station_channel;
-
-static unsigned int centauri_wifi_station_channel(const struct centauri_wifi *wifi)
-{
-	(void)wifi;
-	return test_station_channel;
-}
-
 struct centauri_awdl {
 	struct centauri_wifi *wifi;
 	struct net_device *netdev;
@@ -336,30 +328,24 @@ int main(void)
 		struct centauri_awdl st;
 
 		memset(&st, 0, sizeof(st));
-		test_station_channel = 149;
-		cen_awdl_follow_station_chanseq(&st);
+		cen_awdl_follow_station_chanseq(&st, 149);
 		assert(st.master_channel == 6);
 		for (unsigned int i = 0; i < 16; i++)	/* as traced: ch 6 in slot 8 only */
 			assert(le16_to_cpu(st.chanseq.channels[i]) ==
 			       (i == 8 ? ((81U << 8) | 6) : ((128U << 8) | 149)));
 		assert(st.chanseq.step_count == 3 && st.chanseq.encoding == 3);
-		test_station_channel = 11;
-		cen_awdl_follow_station_chanseq(&st);
+		cen_awdl_follow_station_chanseq(&st, 11);
 		assert(st.master_channel == 11);
 		assert(le16_to_cpu(st.chanseq.channels[8]) == ((81U << 8) | 11));
 		assert(st.chanseq.channels[4] == 0 && st.chanseq.channels[12] == 0);
-		test_station_channel = 0;
-		cen_awdl_follow_station_chanseq(&st);
+		cen_awdl_follow_station_chanseq(&st, 0);
 		assert(st.chanseq.channels[4] == 0);
 		assert(le16_to_cpu(st.chanseq.channels[12]) == ((128U << 8) | 149));
-		test_station_channel = 153;	/* upper channel of a pair */
-		cen_awdl_follow_station_chanseq(&st);
+		cen_awdl_follow_station_chanseq(&st, 153);	/* upper channel of a pair */
 		assert(le16_to_cpu(st.chanseq.channels[12]) == ((128U << 8) | 149));
-		test_station_channel = 44;
 		st.chanseq_written = true;
-		cen_awdl_follow_station_chanseq(&st);
+		cen_awdl_follow_station_chanseq(&st, 44);
 		assert(le16_to_cpu(st.chanseq.channels[12]) == ((128U << 8) | 149));
-		test_station_channel = 0;
 	}
 
 	/* 3c. A station joining later moves the sequence; the same channel does not. */
@@ -367,19 +353,14 @@ int main(void)
 		struct centauri_awdl st;
 
 		memset(&st, 0, sizeof(st));
-		test_station_channel = 0;
-		cen_awdl_follow_station_chanseq(&st);
-		assert(!cen_awdl_refollow_station(&st));
-		test_station_channel = 36;
-		assert(cen_awdl_refollow_station(&st));
+		cen_awdl_follow_station_chanseq(&st, 0);
+		assert(!cen_awdl_refollow_station(&st, 0));
+		assert(cen_awdl_refollow_station(&st, 36));
 		assert(le16_to_cpu(st.chanseq.channels[4]) == ((128U << 8) | 36));
-		assert(!cen_awdl_refollow_station(&st));
-		test_station_channel = 6;
-		assert(cen_awdl_refollow_station(&st) && st.master_channel == 6);
+		assert(!cen_awdl_refollow_station(&st, 36));
+		assert(cen_awdl_refollow_station(&st, 6) && st.master_channel == 6);
 		st.chanseq_written = true;
-		test_station_channel = 149;
-		assert(!cen_awdl_refollow_station(&st));
-		test_station_channel = 0;
+		assert(!cen_awdl_refollow_station(&st, 149));
 	}
 
 	/* 4. Host LLC/SNAP + AWDL data framing round-trip (TX encap / RX decap). */
@@ -1180,7 +1161,7 @@ def main():
                 "station-join-ignored",
                 "\treturn memcmp(&old, &awdl->chanseq, sizeof(old)) ||\n\t       old_master != awdl->master_channel;",
                 "\treturn false && (memcmp(&old, &awdl->chanseq, sizeof(old)) ||\n\t       old_master != awdl->master_channel);",
-                "cen_awdl_refollow_station(&st)",
+                "cen_awdl_refollow_station(&st, 36)",
             ),
             (
                 "station-chanseq-overrides-debugfs",
