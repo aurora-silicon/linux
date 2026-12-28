@@ -1636,7 +1636,9 @@ ASAHI_TESTS = {
                                    'noirq-port-failed-no-disconnect',
                                    'noirq-rc-stopped-keep-hib-saved',
                                    'skip-save-port-cfg',
-                                   'resume-port-up-noirq'), []),
+                                   'resume-port-up-noirq',
+                                   'irq-on-for-dead-port',
+                                   'irq-on-after-refusal'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
@@ -1773,7 +1775,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
                                    'panel-ignored', 'sep-gate-ignored',
-                                   'cold-restore-keeps-enclave', 'acio-silent',
+                                   'cold-restore-keeps-enclave', 'pmp-error-ignored',
+                                   'pmp-stopped-ignored', 'acio-silent',
                                    'gates-sep-any-node', 'gates-sep-leaks',
                                    'sep-gated-unset'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.

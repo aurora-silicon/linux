@@ -64,6 +64,7 @@ def build_production(src: str) -> str:
         "apple_pcie_hib_restore_noirq",
         "apple_pcie_hib_port_failed",
         "apple_pcie_hib_ports_up_noirq",
+        "apple_pcie_hib_enable_irqs",
         "apple_pcie_hib_resume",
         "apple_pcie_resume",
         "apple_pcie_freeze_noirq",
@@ -680,7 +681,7 @@ int main(void)
 	assert(port.hib_cold == false);
 	assert(port.hib_config_blocked == true);
 	assert(port.disconnect_calls == 1);
-	assert(port.irq_disabled == false);
+	assert(port.irq_disabled == true);
 
 	/* 8. T8103/T600x/T8112 S2R: RC ready via CORE_RC_STAT_READY with CORE_RC_CTL == 0 */
 	reset_globals();
@@ -886,10 +887,20 @@ int main(void)
 	assert(port.reg_intstat == ~0U);
 	assert(port.hib_config_blocked == true);
 	assert(port.disconnect_calls == 1);
-	assert(port.irq_disabled == false);
+	assert(port.irq_disabled == true);
 	/* Next suspend sees hib_config_blocked and keeps hib_link_up false */
 	apple_pcie_hib_save(&pcie);
 	assert(port.hib_link_up == false);
+	/* A sleep or snapshot called off leaves the dead port's interrupt off. */
+	assert(port.irq_disabled == true);
+	g_fw_resume = false;
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(pcie.hib_saved == false);
+	assert(port.irq_disabled == true);
+	assert(apple_pcie_freeze_noirq(&dev) == 0);
+	assert(apple_pcie_thaw_noirq(&dev) == 0);
+	assert(pcie.hib_saved == false);
+	assert(port.irq_disabled == true);
 
 	/*
 	 * 14. s2r_noirq=true cold port failure in noirq (phased path):
@@ -924,7 +935,7 @@ int main(void)
 	assert(port.reg_intmsk == ~0U);
 	assert(port.hib_config_blocked == true);
 	assert(port.disconnect_calls == 1);
-	assert(port.irq_disabled == false);
+	assert(port.irq_disabled == true);
 
 	printf("pcie-apple-hibernate-tests: all assertions passed\n");
 	return 0;
@@ -935,6 +946,14 @@ int main(void)
 def apply_mutation(src: str, mutation: str | None) -> str:
     if not mutation:
         return src
+    if mutation == "irq-on-for-dead-port":
+        old = "\t\t\tif (!READ_ONCE(port->hib_config_blocked))\n\t\t\t\tapple_pcie_port_enable_irq(port);"
+        assert old in src
+        return src.replace(old, "\t\t\tapple_pcie_port_enable_irq(port);", 1)
+    if mutation == "irq-on-after-refusal":
+        old = "\t\tif (!READ_ONCE(port->hib_config_blocked))\n\t\t\tapple_pcie_port_enable_irq(port);\n}"
+        assert old in src
+        return src.replace(old, "\t\tapple_pcie_port_enable_irq(port);\n}", 1)
     if mutation == "drop-pm-ops":
         old = "\t.restore_noirq = apple_pcie_restore_noirq,\n\t.restore = apple_pcie_restore,"
         assert old in src
