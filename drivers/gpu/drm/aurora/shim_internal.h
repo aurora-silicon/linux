@@ -21,7 +21,6 @@
 
 struct apple_mbox;
 struct apple_rtkit;
-struct aurora_adt_gpu_classic;
 struct aurora_clpc_ctx;
 struct aurora_pm_ctx;
 struct aurora_sg_cursor;
@@ -273,44 +272,6 @@ int aurora_shim_mbox_irq_selftest(void (*fn)(void *), void *ctx);
 bool aurora_shim_max_cap_selftest(const unsigned long *caps, unsigned int nr,
 				  u64 *mask_out);
 void aurora_shim_cpu_capacity_bounds(u32 *max_non_top_out, u32 *top_out);
-
-/* shim_of.c: device tree and ADT properties */
-int aurora_shim_of_mem_region(struct device *dev, const char *name,
-			      u64 *phys_out, u64 *size_out, void **cpu_out,
-			      bool *is_wb_out);
-int aurora_shim_of_mem_region_count(struct device *dev);
-int aurora_shim_of_mem_region_at(struct device *dev, int idx,
-				 u64 *phys_out, u64 *size_out);
-int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
-				  u32 *out, size_t count);
-int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
-					u32 *out, size_t count);
-int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
-					u64 *out, size_t count);
-int aurora_shim_of_read_chosen_string(const char *prop, char *out,
-				      size_t max_len);
-int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
-			     u32 *sram_mv, u32 *volt1_mv, u32 *sram1_mv,
-			     u32 *lanes_out, size_t max_count);
-int aurora_shim_of_read_aux_opps(struct device *dev, u32 *freq_mhz,
-				 u32 *volt0_mv, u32 *volt1_mv,
-				 u32 *sram_floor_mv_out, u32 *lanes_out,
-				 size_t max_count);
-int aurora_shim_of_read_opp_cells(struct device *dev, const char *table, u64 *hz,
-				  u32 *core_uv, u32 *sram_uv, u32 *cells,
-				  u32 *sram_cells, size_t max_cells,
-				  size_t max_count);
-int aurora_shim_of_read_v27_2_opps(struct device *dev, const char *table,
-				   u64 *hz, u32 *pwr_mw, u32 *volt_mv,
-				   u32 *cells, size_t max_cells,
-				   size_t max_count);
-int aurora_shim_of_read_adt_sram(u8 *out, size_t max_bytes);
-int aurora_shim_of_read_u32_var(struct device *dev, const char *prop,
-				u32 *out, size_t max_count);
-int aurora_shim_pmp_t602x_agx_vote(bool enable);
-int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out);
-int aurora_shim_adt_read_gpu_opps(u32 *freq_mhz, u32 *aux_freq_mhz,
-				  u32 *volt_mv, u32 *sram_mv, size_t max_count);
 
 /* shim_clpc.c: CLPC, thermal zones, fans and CPU frequency floors */
 int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
