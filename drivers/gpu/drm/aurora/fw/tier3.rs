@@ -85,6 +85,7 @@ impl Firmware {
         queue_id: u32,
         sticky_qi: &mut Option<usize>,
         vm: &Arc<crate::vm::Vm>,
+        usage: &Arc<crate::fence::EngineTime>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
         ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
@@ -99,7 +100,16 @@ impl Firmware {
          * IRQ can neither miss active_slots nor race ahead of the busy edge. */
         self.note_slot_active(ev);
         self.note_pmp_gpu_busy();
-        let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db, hw_waits);
+        let res = rt.submit_compute(
+            qi,
+            vm,
+            usage,
+            usc_exec_base,
+            decoded,
+            ts_node,
+            pending_db,
+            hw_waits,
+        );
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             *sticky_qi = Some(qi);
             self.note_slot_active(ev);
@@ -113,6 +123,7 @@ impl Firmware {
     pub(crate) fn submit_tier3_render(
         &self,
         vm: &Arc<crate::vm::Vm>,
+        usage: &Arc<crate::fence::EngineTime>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
         ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
@@ -127,6 +138,7 @@ impl Firmware {
         self.note_pmp_gpu_busy();
         let res = rt.submit_render(
             vm,
+            usage,
             usc_exec_base,
             decoded,
             ts_node,
