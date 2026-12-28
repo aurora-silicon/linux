@@ -51,6 +51,7 @@ pub(crate) struct VmMapping {
     pub(crate) bo_offset: u64,
     pub(crate) prot: u32,
     pub(crate) single_page: bool,
+    pub(crate) allow_cont: bool,
     pub(crate) evicted: bool,
     pub(crate) _bo: Option<ARef<AuroraBo>>,
 }
@@ -66,6 +67,7 @@ impl VmMapping {
             },
             prot: self.prot,
             single_page: self.single_page,
+            allow_cont: false,
             evicted: self.evicted,
             _bo: self._bo.clone(),
         }
@@ -145,7 +147,7 @@ impl Mappings {
             let _ = pt.take_need_full_tlbi();
             for &va in &vas[..n] {
                 if let Some(m) = self.tree.get_mut(&va) {
-                    pt.write_user(va, m.size, rw, |_| scratch);
+                    pt.write_user_with_cont(va, m.size, rw, false, |_| scratch);
                     m.evicted = true;
                 }
             }
@@ -163,7 +165,7 @@ impl Mappings {
         let _ = pt.take_need_full_tlbi();
         for (&va, m) in self.tree.iter_mut() {
             if !m.evicted && selected(m) {
-                pt.write_user(va, m.size, rw, |_| scratch);
+                pt.write_user_with_cont(va, m.size, rw, false, |_| scratch);
                 m.evicted = true;
             }
         }
@@ -341,6 +343,7 @@ impl Mappings {
                         split = Some(m.tail_from(start, m_end, end));
                     }
                     m.size = va - start;
+                    m.allow_cont = false;
                 }
             }
             if let Some(right) = split {
