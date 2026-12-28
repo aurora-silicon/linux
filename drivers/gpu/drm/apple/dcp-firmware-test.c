@@ -2077,6 +2077,8 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&fx->dcp.hw));
 	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140_external));
 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140));
+	/* dcp_supports_interchange() knows an updated T8140 by this. */
+	KUNIT_EXPECT_EQ(test, apple_dcp_hw_t8140.v27_variant, DCP_V27_VARIANT_H17P);
 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t6050_dcpext));
 	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(&fx->dcp));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(&fx->dcp), &dcp_s2r_t8140_ext);
