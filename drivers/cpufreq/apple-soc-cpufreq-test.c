@@ -583,8 +583,9 @@ static void cft_test_lazy_idle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->asked_pstate, 10);
 	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
 	KUNIT_EXPECT_FALSE(test, priv->waited);
+	KUNIT_EXPECT_EQ(test, soc_t8140_info.transition_timeout_us, 2000U);
 	KUNIT_EXPECT_EQ(test, ktime_us_delta(priv->verify_deadline, priv->write_time),
-			APPLE_DVFS_TRANSITION_TIMEOUT);
+			apple_soc_cpufreq_timeout(&soc_t8140_info));
 
 	/* The cluster accepted it: the timer has nothing to say or do. */
 	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
