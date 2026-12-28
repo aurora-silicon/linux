@@ -1845,6 +1845,28 @@ bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
 						   expected_dst_y);
 }
 
+/*
+ * Arm the idle-cache delayed work lazily on active frame flips: each flip
+ * advances v27_idle_deadline in place and lets the work handler re-arm once
+ * if the deadline moved forward, avoiding 60 Hz timer-wheel cancel/re-insert
+ * churn. Only shorten an already-pending timer when overriding a longer
+ * 10 s retry backoff.
+ */
+static void iomfb_v27_idle_cache_arm_locked(struct apple_dcp *dcp,
+					    unsigned long delay)
+{
+	lockdep_assert_held(&dcp->v27_idle_lock);
+
+	if (dcp->v27_idle_retry_pending) {
+		dcp->v27_idle_retry_pending = false;
+		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+				 delay);
+	} else {
+		queue_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+				   delay);
+	}
+}
+
 void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp)
 {
 	unsigned long delay = msecs_to_jiffies(DCP_V27_IDLE_CACHE_DELAY_MS);
@@ -1859,8 +1881,7 @@ void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp)
 	dcp->v27_idle_deadline = jiffies + delay;
 	if (!dcp->v27_idle_closed && dcp->v27_idle_template_valid &&
 	    !dcp_v27_idle_edr_active(dcp))
-		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
-				 delay);
+		iomfb_v27_idle_cache_arm_locked(dcp, delay);
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 }
 
@@ -1873,9 +1894,10 @@ void iomfb_v27_idle_cache_retry(struct apple_dcp *dcp)
 		return;
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	if (!dcp->v27_idle_closed && dcp->v27_idle_template_valid &&
-	    !dcp_v27_idle_edr_active(dcp))
-		queue_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
-				   msecs_to_jiffies(DCP_V27_IDLE_CACHE_RETRY_MS));
+	    !dcp_v27_idle_edr_active(dcp) &&
+	    queue_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+			       msecs_to_jiffies(DCP_V27_IDLE_CACHE_RETRY_MS)))
+		dcp->v27_idle_retry_pending = true;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 }
 
@@ -1929,9 +1951,7 @@ void iomfb_v27_idle_cache_on_displayed(struct apple_dcp *dcp)
 			dcp->v27_idle_gen++;
 			dcp->v27_idle_deadline = jiffies + delay;
 			if (!READ_ONCE(dcp->v27_idle_unavailable))
-				mod_delayed_work(system_dfl_wq,
-						 &dcp->v27_idle_cache_work,
-						 delay);
+				iomfb_v27_idle_cache_arm_locked(dcp, delay);
 		}
 	}
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
@@ -2045,8 +2065,7 @@ void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
 		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
 		dcp->v27_idle_gen++;
 		dcp->v27_idle_deadline = jiffies + delay;
-		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
-				 delay);
+		iomfb_v27_idle_cache_arm_locked(dcp, delay);
 	}
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	if (old_active)
@@ -2070,8 +2089,7 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp)
 	dcp->v27_idle_deadline = jiffies + delay;
 	if (!dcp->v27_idle_closed && dcp->v27_blm_valid && dcp->v27_blm_fb) {
 		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
-		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
-				 delay);
+		iomfb_v27_idle_cache_arm_locked(dcp, delay);
 	}
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	if (old_pending)
@@ -2153,6 +2171,7 @@ static void iomfb_v27_idle_invalidate_locked(struct apple_dcp *dcp,
 	dcp->v27_idle_gen++;
 	dcp->v27_idle_pending_valid = false;
 	dcp->v27_idle_template_valid = false;
+	dcp->v27_idle_retry_pending = false;
 	iomfb_v27_blm_detach_locked(dcp, refs);
 }
 
@@ -2224,9 +2243,11 @@ static void iomfb_v27_blm_rearm_locked(struct apple_dcp *dcp)
 	    (!dcp->v27_blm_rem && dcp_v27_idle_cache_supported(dcp) &&
 	     dcp->v27_idle_template_valid &&
 	     !dcp_v27_idle_edr_active(dcp) &&
-	     !READ_ONCE(dcp->v27_idle_unavailable)))
+	     !READ_ONCE(dcp->v27_idle_unavailable))) {
+		dcp->v27_idle_retry_pending = false;
 		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
 				 iomfb_v27_delay_until(dcp->v27_blm_next));
+	}
 }
 
 static void iomfb_v27_idle_unwind_pin_locked(struct apple_dcp *dcp,
@@ -2464,6 +2485,7 @@ static void iomfb_v27_blm_swap_started(struct apple_dcp *dcp, void *data, void *
 	}
 
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_retry_pending = false;
 	if (dcp->v27_idle_closed || !dcp->v27_blm_valid || !dcp->v27_blm_rem ||
 	    tx->gen != dcp->v27_idle_gen || dcp->v27_idle_swap_pending ||
 	    READ_ONCE(dcp->pipe_off) || !tx->blm_fb) {
@@ -2572,6 +2594,7 @@ static void iomfb_v27_idle_swap_started(struct apple_dcp *dcp, void *data, void 
 
 	/* D579 can arrive before the swap_submit reply. */
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_retry_pending = false;
 	if (dcp->v27_idle_closed || !dcp->v27_idle_template_valid ||
 	    tx->gen != dcp->v27_idle_gen || dcp->v27_idle_swap_pending ||
 	    READ_ONCE(dcp->pipe_off) || dcp_v27_idle_edr_active(dcp) ||
@@ -2742,6 +2765,7 @@ static void iomfb_v27_idle_tx_release(struct iomfb_transaction *transaction)
 		} else if (dcp->v27_idle_template_valid &&
 			   !dcp_v27_idle_edr_active(dcp) &&
 			   !READ_ONCE(dcp->v27_idle_unavailable)) {
+			dcp->v27_idle_retry_pending = false;
 			mod_delayed_work(system_dfl_wq,
 					 &dcp->v27_idle_cache_work,
 					 iomfb_v27_delay_until(dcp->v27_idle_deadline));
@@ -2836,6 +2860,7 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 		return;
 
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_retry_pending = false;
 	if (dcp->v27_idle_closed ||
 	    dcp->v27_idle_state != DCP_V27_IDLE_STATE_OFF ||
 	    dcp->v27_idle_fences || dcp->v27_idle_in_flight ||

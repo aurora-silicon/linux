@@ -1615,6 +1615,7 @@ struct apple_dcp {
 	u64 v27_idle_release_seq;
 	bool v27_idle_unavailable;
 	bool v27_idle_in_flight;
+	bool v27_idle_retry_pending;
 	u64 v27_idle_entries;
 	u64 v27_idle_replays;
 
