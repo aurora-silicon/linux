@@ -28,6 +28,7 @@
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include "../hid-ids.h"
 #include "dockchannel-hid-protocol.h"
 
@@ -2268,6 +2269,112 @@ static void dchid_scm_recv_msg(void *cookie, u8 endpoint, u64 message)
 	}
 }
 
+/* The boot loader's session keeps its own rings and buffers. */
+#define DCHID_SCM_HANDOFF		"mtp-scm-live-v1"
+#define DCHID_SCM_MAX_BUFFERS		4
+#define DCHID_SCM_BUFFER_CELLS		5
+
+static bool dchid_scm_handed_over(struct device_node *np)
+{
+	const char *handoff;
+
+	return !of_property_read_string(np, "apple,rtkit-handoff", &handoff) &&
+	       !strcmp(handoff, DCHID_SCM_HANDOFF);
+}
+
+/* Map one named part of the memory the boot loader reserved for the session. */
+static void *dchid_scm_map_region(struct dockchannel_hid *dchid, const char *name,
+				  size_t min_size, struct resource *res)
+{
+	int ret;
+
+	ret = of_reserved_mem_region_to_resource_byname(dchid->dev->of_node, name, res);
+	if (ret)
+		return ERR_PTR(ret);
+	if (resource_size(res) < min_size)
+		return ERR_PTR(-EINVAL);
+	return devm_memremap(dchid->dev, res->start, resource_size(res), MEMREMAP_WC);
+}
+
+/*
+ * Handle the announcements the boot loader received: a u32 byte count, a
+ * reserved u32, then whole frames in the order they arrived. Nothing is
+ * dispatched unless all of them are well formed.
+ */
+static int dchid_scm_replay(struct dockchannel_hid *dchid, const void *area, size_t size)
+{
+	u8 *frames __free(kfree) = NULL;
+	const u32 len = READ_ONCE(*(const u32 *)area);
+	struct dchid_hdr *hdr;
+	u32 checksum, pos;
+	int pass, frame;
+
+	if (len < sizeof(*hdr) || len > size - DCHID_RING_HEADER_SIZE)
+		return -EPROTO;
+	frames = kmemdup(area + DCHID_RING_HEADER_SIZE, len, GFP_KERNEL);
+	if (!frames)
+		return -ENOMEM;
+
+	for (pass = 0; pass < 2; pass++) {
+		for (pos = 0; pos < len; pos += frame) {
+			hdr = (void *)(frames + pos);
+			if (len - pos < sizeof(*hdr))
+				return -EPROTO;
+			frame = dchid_frame_size(hdr);
+			if (frame < 0 || frame > len - pos ||
+			    !dchid_verify_checksum(hdr, hdr + 1, &checksum))
+				return -EPROTO;
+			if (pass)
+				dchid_dispatch(dchid, hdr, hdr + 1, false);
+		}
+	}
+	return 0;
+}
+
+static int dchid_scm_inherit_buffers(struct dockchannel_hid *dchid, const struct resource *dram,
+				     struct apple_rtkit_inherited_buffer *bufs)
+{
+	u32 cells[DCHID_SCM_MAX_BUFFERS * DCHID_SCM_BUFFER_CELLS];
+	struct device_node *np = dchid->dev->of_node;
+	int count, i, ret;
+
+	count = of_property_count_u32_elems(np, "apple,rtkit-buffers");
+	if (count < 0)
+		return count;
+	if (count > ARRAY_SIZE(cells) || count % DCHID_SCM_BUFFER_CELLS)
+		return -EINVAL;
+	ret = of_property_read_u32_array(np, "apple,rtkit-buffers", cells, count);
+	if (ret)
+		return ret;
+
+	count /= DCHID_SCM_BUFFER_CELLS;
+	for (i = 0; i < count; i++) {
+		const u32 *cell = &cells[i * DCHID_SCM_BUFFER_CELLS];
+		struct apple_rtkit_shmem *b = &bufs[i].shmem;
+		struct resource res = { .flags = IORESOURCE_MEM };
+
+		bufs[i].endpoint = cell[0];
+		b->iova = (u64)cell[1] << 32 | cell[2];
+		b->size = cell[3];
+		b->is_mapped = cell[4];
+		res.start = b->iova;
+		res.end = res.start + b->size - 1;
+		if (!b->size || cell[4] > 1 || res.end < res.start)
+			return -EINVAL;
+
+		/* No kernel allocation backs either kind: nothing frees them. */
+		if (dchid->sram && resource_contains(dchid->sram, &res))
+			b->iomem = dchid->sram_base + (res.start - dchid->sram->start);
+		else if (resource_contains(dram, &res))
+			b->iomem = devm_ioremap_wc(dchid->dev, res.start, b->size);
+		else
+			return -EINVAL;
+		if (!b->iomem)
+			return -ENOMEM;
+	}
+	return count;
+}
+
 static const struct apple_rtkit_ops dchid_scm_rtkit_ops = {
 	.shmem_setup = dchid_scm_shmem_setup,
 	.shmem_destroy = dchid_scm_shmem_destroy,
@@ -2300,6 +2407,74 @@ static void dchid_scm_stop(struct dockchannel_hid *dchid)
 	apple_rtkit_free(rtk);
 }
 
+/*
+ * Take over the session U-Boot started for its boot menu. The MTP firmware
+ * crashes when it is started a second time, so it kept running, and its rings
+ * and buffers stay where they are for as long as it does.
+ */
+static int dchid_scm_adopt(struct dockchannel_hid *dchid)
+{
+	struct apple_rtkit_inherited_buffer bufs[DCHID_SCM_MAX_BUFFERS] = {};
+	struct resource startup_res, dram, res;
+	struct device *dev = dchid->dev;
+	struct apple_rtkit *rtk;
+	void *startup;
+	int count, ret;
+
+	if (!(readl_relaxed(dchid->asc_base + APPLE_ASC_CPU_CONTROL) & APPLE_ASC_CPU_CONTROL_RUN))
+		return dev_err_probe(dev, -ENODEV, "The MTP handed over is not running\n");
+
+	startup = dchid_scm_map_region(dchid, "startup", SZ_4K, &startup_res);
+	dchid->ring_size = DCHID_RING_SIZE;
+	dchid->ring = dchid_scm_map_region(dchid, "rx-immediate", DCHID_RING_SIZE, &res);
+	dchid->scm_opp_ring = dchid_scm_map_region(dchid, "rx-opportunistic",
+						   DCHID_SCM_OPP_RING_SIZE, &res);
+	dchid->scm_tx_ring = dchid_scm_map_region(dchid, "tx", DCHID_SCM_TX_RING_SIZE, &res);
+	ret = PTR_ERR_OR_ZERO(startup) ?: PTR_ERR_OR_ZERO(dchid->ring) ?:
+	      PTR_ERR_OR_ZERO(dchid->scm_opp_ring) ?: PTR_ERR_OR_ZERO(dchid->scm_tx_ring) ?:
+	      of_reserved_mem_region_to_resource_byname(dev->of_node, "rtkit", &dram);
+	if (ret)
+		return dev_err_probe(dev, ret, "Incomplete MTP handoff\n");
+	count = dchid_scm_inherit_buffers(dchid, &dram, bufs);
+	if (count < 0)
+		return dev_err_probe(dev, count, "Invalid MTP buffer inventory\n");
+
+	/* Carry on where U-Boot stopped. Each use checks these offsets again. */
+	dchid->ring_read = READ_ONCE(((u32 *)dchid->ring)[1]);
+	dchid->scm_opp_read = READ_ONCE(((u32 *)dchid->scm_opp_ring)[1]);
+	dchid->scm_tx_write = READ_ONCE(((u32 *)dchid->scm_tx_ring)[0]);
+	WRITE_ONCE(dchid->ring_registered, true);
+
+	/*
+	 * Interfaces come up on workqueues and answer over the session, so
+	 * hold back transmission until it is ours. Until RTKit receives, the
+	 * rings have no other reader: the frames are handled in order, and
+	 * later ones have their doorbell waiting in the mailbox.
+	 */
+	mutex_lock(&dchid->tx_mutex);
+	ret = dchid_scm_replay(dchid, startup, resource_size(&startup_res));
+	if (!ret)
+		ret = dchid_drain_ring(dchid);
+	if (!ret)
+		ret = dchid_drain_ring_buf(dchid, dchid->scm_opp_ring, DCHID_SCM_OPP_RING_SIZE,
+					   &dchid->scm_opp_read);
+	if (!ret) {
+		rtk = apple_rtkit_init_adopted_with_buffers(dev, dchid, NULL, 0,
+							    &dchid_scm_rtkit_ops, bufs, count);
+		ret = PTR_ERR_OR_ZERO(rtk);
+	}
+	if (!ret) {
+		apple_rtkit_adopt_ep(rtk, DCHID_SCM_EP);
+		dchid->rtk = rtk;
+	}
+	mutex_unlock(&dchid->tx_mutex);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to take over the MTP session\n");
+
+	dev_info(dev, "SCMMailbox HID session taken over from the boot loader\n");
+	return 0;
+}
+
 static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid *dchid)
 {
 	struct device *dev = dchid->dev;
@@ -2319,6 +2494,9 @@ static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid 
 			return dev_err_probe(dev, PTR_ERR(dchid->sram_base),
 					     "Failed to map SRAM region\n");
 	}
+
+	if (dchid_scm_handed_over(dev->of_node))
+		return dchid_scm_adopt(dchid);
 
 	dchid->ring_size = DCHID_RING_SIZE;
 	dchid->ring = dmam_alloc_coherent(dev, dchid->ring_size, &dchid->ring_dma, GFP_KERNEL);

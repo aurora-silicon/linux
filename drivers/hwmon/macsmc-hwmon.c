@@ -253,11 +253,13 @@ struct macsmc_hwmon {
 	int die_hot_mc;
 	bool die_limits_valid;
 	/*
-	 * The device tree die zone's latest reading, and the reading its
-	 * previous trend was taken from (die_lock).
+	 * The device tree die zone's latest reading, whether a trend was
+	 * taken from it, and the reading the trend before that was taken
+	 * from (die_lock).
 	 */
 	int die_sample;
 	bool die_sample_valid;
+	bool die_sample_judged;
 	int die_trend_ref;
 	bool die_trend_ref_valid;
 	/* CPU clusters (policy->cpu) whose higher states these zones own */
@@ -1026,6 +1028,21 @@ static bool macsmc_hwmon_fan_guarded(const struct macsmc_hwmon_fan *fan)
 	return fan->mode.macsmc_key && (fan->manual_control || fan->manual);
 }
 
+/*
+ * Whether a fan is in manual mode for us, as far as the SMC tells. Firmware can
+ * reclaim one on its own, and a pending release may have ended manual mode.
+ */
+static bool macsmc_hwmon_fan_held(struct macsmc_hwmon *hwmon, struct macsmc_hwmon_fan *fan)
+{
+	u8 mode;
+
+	if (!fan->manual || fan->release_pending)
+		return false;
+	return !(fan->mode.info.flags & APPLE_SMC_READABLE) ||
+	       macsmc_hwmon_fan_read_mode(hwmon, fan, &mode) ||
+	       mode == MACSMC_FAN_MODE_MANUAL;
+}
+
 /* One fan to its maximum for the guard. Called with the fan lock held. */
 static int macsmc_hwmon_fan_guard_max(struct macsmc_hwmon *hwmon,
 				      struct macsmc_hwmon_fan *fan)
@@ -1075,7 +1092,10 @@ static void macsmc_hwmon_fans_guard_hold(struct macsmc_hwmon *hwmon, int why)
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
 		int ret;
 
-		if (fan->guard_held || !macsmc_hwmon_fan_guarded(fan))
+		if (!macsmc_hwmon_fan_guarded(fan))
+			continue;
+		/* Firmware may have reclaimed a held fan: it ignores the maximum then. */
+		if (fan->guard_held && macsmc_hwmon_fan_held(hwmon, fan))
 			continue;
 		ret = macsmc_hwmon_fan_guard_max(hwmon, fan);
 		if (ret) {
@@ -1161,21 +1181,6 @@ static bool macsmc_hwmon_fan_ramping(const struct macsmc_hwmon *hwmon,
 	unsigned int wanted = macsmc_hwmon_fan_wanted(hwmon, fan);
 
 	return fan->kernel && (!wanted || fan->ramp_permille > wanted);
-}
-
-/*
- * Whether a fan is in manual mode for us, as far as the SMC tells. Firmware can
- * reclaim one on its own, and a pending release may have ended manual mode.
- */
-static bool macsmc_hwmon_fan_held(struct macsmc_hwmon *hwmon, struct macsmc_hwmon_fan *fan)
-{
-	u8 mode;
-
-	if (!fan->manual || fan->release_pending)
-		return false;
-	return !(fan->mode.info.flags & APPLE_SMC_READABLE) ||
-	       macsmc_hwmon_fan_read_mode(hwmon, fan, &mode) ||
-	       mode == MACSMC_FAN_MODE_MANUAL;
 }
 
 /* Called under fan.lock, only after resolving leases and guard ownership. */
@@ -2641,9 +2646,10 @@ static const struct thermal_zone_device_ops macsmc_hwmon_die_ops = {
  *    cooling states hold.
  *
  * The reading is the one the core took for this update: the zone lock spans
- * the core's get_temp and the governor's get_trend calls, and only get_trend
- * moves the reference, so reads of the zone from user space do not change the
- * trend.
+ * the core's get_temp and the governor's get_trend calls. The governor asks
+ * once per trip, and every trip has to see the same step, so a reading becomes
+ * the reference when the next one replaces it, and only if a trend was taken
+ * from it: reads of the zone from user space do not change the trend.
  */
 #define MACSMC_DIE_TREND_URGENT_MC	5000
 #define MACSMC_DIE_TREND_ABOVE_MC	1000
@@ -2665,17 +2671,40 @@ static enum thermal_trend macsmc_hwmon_die_trend_rule(int temp, int ref, bool re
 	return THERMAL_TREND_STABLE;
 }
 
+static void macsmc_hwmon_die_store(struct macsmc_hwmon *hwmon, int ret, int temp)
+{
+	guard(mutex)(&hwmon->die_lock);
+	hwmon->die_sample_valid = !ret;
+	if (ret)
+		return;
+	if (hwmon->die_sample_judged) {
+		hwmon->die_trend_ref = hwmon->die_sample;
+		hwmon->die_trend_ref_valid = true;
+		hwmon->die_sample_judged = false;
+	}
+	hwmon->die_sample = temp;
+}
+
+static int macsmc_hwmon_die_trend(struct macsmc_hwmon *hwmon, int trip,
+				  enum thermal_trend *trend)
+{
+	guard(mutex)(&hwmon->die_lock);
+	if (!hwmon->die_sample_valid)
+		return -ENODATA;
+
+	*trend = macsmc_hwmon_die_trend_rule(hwmon->die_sample, hwmon->die_trend_ref,
+					     hwmon->die_trend_ref_valid, trip);
+	hwmon->die_sample_judged = true;
+	return 0;
+}
+
 static int macsmc_hwmon_die_of_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
 	int ret;
 
 	ret = macsmc_hwmon_die_hottest(hwmon, temp);
-
-	guard(mutex)(&hwmon->die_lock);
-	hwmon->die_sample_valid = !ret;
-	if (!ret)
-		hwmon->die_sample = *temp;
+	macsmc_hwmon_die_store(hwmon, ret, ret ? 0 : *temp);
 	return ret;
 }
 
@@ -2683,17 +2712,7 @@ static int macsmc_hwmon_die_get_trend(struct thermal_zone_device *tz,
 				      const struct thermal_trip *trip,
 				      enum thermal_trend *trend)
 {
-	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
-
-	guard(mutex)(&hwmon->die_lock);
-	if (!hwmon->die_sample_valid)
-		return -ENODATA;
-
-	*trend = macsmc_hwmon_die_trend_rule(hwmon->die_sample, hwmon->die_trend_ref,
-					     hwmon->die_trend_ref_valid, trip->temperature);
-	hwmon->die_trend_ref = hwmon->die_sample;
-	hwmon->die_trend_ref_valid = true;
-	return 0;
+	return macsmc_hwmon_die_trend(thermal_zone_device_priv(tz), trip->temperature, trend);
 }
 
 static const struct thermal_zone_device_ops macsmc_hwmon_die_of_ops = {

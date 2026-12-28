@@ -1,5 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Included by pcie-apple.c. The NHI owns this system-sleep transaction. */
+/* The NHI owns this system-sleep transaction. */
+#include <linux/bitops.h>
+#include <linux/cleanup.h>
+#include <linux/export.h>
+#include <linux/iopoll.h>
+#include <linux/ktime.h>
+#include <linux/pci-apple.h>
+#include <linux/pci-ecam.h>
+#include <linux/soc/apple/dart-cio.h>
+#include <linux/soc/apple/sleep.h>
+#include <linux/suspend.h>
+
+#include "pcie-apple-internal.h"
+
 static void apple_pcie_cio_set_changed(struct apple_pcie *pcie, bool changed)
 {
 	/* Config cycles run under the lock, from map_bus() to the access. */
@@ -72,7 +85,7 @@ int apple_pcie_tunnel_cio_finish(struct device *dev)
 EXPORT_SYMBOL_GPL(apple_pcie_tunnel_cio_finish);
 
 /* All descendants are still suspended; the NHI has restored the router paths. */
-static int apple_pcie_cio_resume(struct apple_pcie *pcie)
+int apple_pcie_cio_resume(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
 	u32 stat;
@@ -329,14 +342,14 @@ unwind:
 	return ret;
 }
 
-static int apple_pcie_cio_suspend(struct apple_pcie *pcie)
+int apple_pcie_cio_suspend(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
 	bool idle;
 	u32 stat;
 	int i, ret, recover;
 
-	if (pcie->hw == &t6050_pciec_hw && apple_t6050_sleep_described())
+	if (pcie->hw == &apple_pcie_t6050_pciec_hw && apple_t6050_sleep_described())
 		return apple_pcie_cio_suspend_t6050(pcie);
 	port = list_first_entry(&pcie->ports, struct apple_pcie_port, entry);
 	dev_info(pcie->dev, "CIO PCIe-C drain and reset\n");

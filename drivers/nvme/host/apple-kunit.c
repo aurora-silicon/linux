@@ -1259,6 +1259,76 @@ static void apple_nvme_test_stop_crashed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_stop_ctrl(anv), 0);
 }
 
+/*
+ * Every readiness state, and what a probe or reset, a producer that hands ANS over
+ * disabled, and a hibernation restore each make of it.
+ */
+static void apple_nvme_test_readiness(struct kunit *test)
+{
+	static const struct {
+		u32 control, boot, cc, csts;
+		enum apple_nvme_readiness state;
+	} cases[] = {
+#define RUN	APPLE_ANS_COPROC_CPU_CONTROL_RUN
+#define BOOT_OK	APPLE_ANS_BOOT_STATUS_OK
+		{ 0, BOOT_OK, NVME_CC_ENABLE, NVME_CSTS_RDY, APPLE_NVME_NOT_BOOTED },
+		{ (u32)~RUN, BOOT_OK, 0, 0, APPLE_NVME_NOT_BOOTED },
+		{ RUN, 0, NVME_CC_ENABLE, NVME_CSTS_RDY, APPLE_NVME_NOT_BOOTED },
+		{ RUN, BOOT_OK ^ 1, 0, 0, APPLE_NVME_NOT_BOOTED },
+		{ 0, BOOT_OK, 0, NVME_CSTS_CFS, APPLE_NVME_NOT_BOOTED },
+		{ RUN, BOOT_OK, 0, NVME_CSTS_CFS, APPLE_NVME_FATAL },
+		{ RUN, BOOT_OK, NVME_CC_ENABLE, NVME_CSTS_CFS, APPLE_NVME_FATAL },
+		{ RUN, BOOT_OK, NVME_CC_ENABLE, NVME_CSTS_RDY | NVME_CSTS_CFS,
+		  APPLE_NVME_FATAL },
+		{ RUN, BOOT_OK, NVME_CC_ENABLE, 0, APPLE_NVME_CHANGING },
+		{ RUN, BOOT_OK, 0, NVME_CSTS_RDY, APPLE_NVME_CHANGING },
+		{ RUN, BOOT_OK, 0, 0, APPLE_NVME_DISABLED },
+		{ RUN, BOOT_OK, NVME_CC_ENABLE, NVME_CSTS_RDY, APPLE_NVME_ENABLED },
+		/* Bits other than the ones above don't count. */
+		{ ~0, BOOT_OK, ~NVME_CC_ENABLE, NVME_CSTS_SHST_CMPLT, APPLE_NVME_DISABLED },
+		{ ~0, BOOT_OK, ~0, NVME_CSTS_RDY | NVME_CSTS_SHST_CMPLT, APPLE_NVME_ENABLED },
+#undef BOOT_OK
+#undef RUN
+	};
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+	__le32 *coproc = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, coproc);
+	anv->mmio_nvme = anv->mmio_nvmmu;
+	anv->mmio_coproc = (__force void __iomem *)coproc;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		bool disabled = cases[i].state == APPLE_NVME_DISABLED;
+		bool enabled = cases[i].state == APPLE_NVME_ENABLED;
+
+		coproc[APPLE_ANS_COPROC_CPU_CONTROL / sizeof(*coproc)] =
+			cpu_to_le32(cases[i].control);
+		apple_nvme_test_set_reg(anv, APPLE_ANS_BOOT_STATUS, cases[i].boot);
+		apple_nvme_test_set_reg(anv, NVME_REG_CC, cases[i].cc);
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, cases[i].csts);
+
+		KUNIT_EXPECT_EQ_MSG(test, apple_nvme_readiness(anv), cases[i].state,
+				    "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, apple_nvme_can_adopt_restored_rtkit(anv), disabled,
+				    "case %u", i);
+
+		anv->hw = &apple_nvme_t6050_hw;
+		anv->handoff_disabled = false;
+		KUNIT_EXPECT_EQ_MSG(test, apple_nvme_can_adopt_rtkit(anv), enabled,
+				    "case %u", i);
+		anv->handoff_disabled = true;
+		KUNIT_EXPECT_EQ_MSG(test, apple_nvme_can_adopt_rtkit(anv), disabled,
+				    "case %u", i);
+
+		/* Pre-M4 is never adopted at probe, whatever its state. */
+		anv->hw = &apple_nvme_t8103_hw;
+		KUNIT_EXPECT_FALSE_MSG(test, apple_nvme_can_adopt_rtkit(anv), "case %u", i);
+		anv->handoff_disabled = false;
+		KUNIT_EXPECT_FALSE_MSG(test, apple_nvme_can_adopt_rtkit(anv), "case %u", i);
+	}
+}
+
 struct apple_nvme_test_range {
 	phys_addr_t sart_base;
 	size_t sart_size;
@@ -1861,11 +1931,61 @@ static void apple_nvme_test_remove_ioq_no_tag(struct kunit *test)
 	flush_work(&r->work);
 }
 
+struct apple_nvme_test_m5_freeze {
+	struct work_struct work;
+	struct apple_nvme *anv;
+	int depth_before;
+	int depth_after;
+};
+
+static void apple_nvme_test_m5_freeze_work(struct work_struct *work)
+{
+	struct apple_nvme_test_m5_freeze *f =
+		container_of(work, struct apple_nvme_test_m5_freeze, work);
+
+	f->depth_before = lockdep_depth(current);
+	apple_nvme_m5_freeze_admin(f->anv);
+	f->depth_after = lockdep_depth(current);
+}
+
+/*
+ * M5 suspend freezes admin_q inside an async PM workqueue and resume unfreezes
+ * it from another task. Freezing without an owner avoids leaking lockdep's
+ * queue usage lock out of the workqueue worker.
+ */
+static void apple_nvme_test_m5_admin_freeze_non_owner(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme_test_m5_freeze *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	ctx->anv->ctrl.admin_q = ctx->admin_q;
+	f->anv = ctx->anv;
+	INIT_WORK(&f->work, apple_nvme_test_m5_freeze_work);
+
+	queue_work(system_dfl_wq, &f->work);
+	flush_work(&f->work);
+
+	KUNIT_EXPECT_EQ(test, f->depth_after, f->depth_before);
+	KUNIT_EXPECT_EQ(test, ctx->admin_q->mq_freeze_depth, 1);
+#ifdef CONFIG_LOCKDEP
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+
+	apple_nvme_m5_unfreeze_admin(ctx->anv);
+	KUNIT_EXPECT_EQ(test, ctx->admin_q->mq_freeze_depth, 0);
+#ifdef CONFIG_LOCKDEP
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
 	KUNIT_CASE(apple_nvme_test_shn_poll),
 	KUNIT_CASE_SLOW(apple_nvme_test_stop_crashed),
+	KUNIT_CASE(apple_nvme_test_readiness),
 	KUNIT_CASE(apple_nvme_test_crashlog_nomap),
 	KUNIT_CASE(apple_nvme_test_crashlog_refused),
 	KUNIT_CASE(apple_nvme_test_crashlog_nomap_memory),
@@ -1890,6 +2010,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_suspend_waits_for_reset),
 	KUNIT_CASE(apple_nvme_test_refused_sleep_restarts),
 	KUNIT_CASE(apple_nvme_test_remove_ioq_no_tag),
+	KUNIT_CASE(apple_nvme_test_m5_admin_freeze_non_owner),
 	{}
 };
 

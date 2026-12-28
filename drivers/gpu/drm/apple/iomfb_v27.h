@@ -133,6 +133,10 @@ static_assert(offsetof(struct dcp_swap_v27, bl_limit) == 0x376);
 static_assert(offsetof(struct dcp_swap_v27, edr_scale) == 0x37e);
 static_assert(offsetof(struct dcp_swap_v27, edr_headroom) == 0x3e6);
 
+void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled);
+bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr);
+bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated);
+bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req);
 void iomfb_serialize_present_v27(struct dcp_swap_submit_req_v27 *wire,
 				const struct dcp_swap_submit_req_h17p *request);
 void iomfb_serialize_present_v27_a407(struct dcp_swap_submit_req_v27_a407 *wire,

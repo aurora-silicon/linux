@@ -3,9 +3,9 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
-use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
+use kernel::dma_fence::{Fence, FenceContexts, FenceMemory, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
@@ -57,8 +57,8 @@ impl TsVmap {
     }
 
     #[inline]
-    pub(crate) fn bo_raw(&self) -> *mut bindings::drm_gem_object {
-        self.bo.as_raw()
+    pub(crate) fn is_purged(&self) -> bool {
+        self.bo.is_purged()
     }
 }
 
@@ -164,21 +164,64 @@ impl Drop for TsDropList {
     }
 }
 
-/// Frees retired timestamp mappings from a work item, for memory reclaim. Unmapping one and
-/// dropping the last reference to its object both take the object's reservation, which the task in
-/// reclaim, or one waiting for memory, may hold.
+pub(crate) const REAPER_BO_SLOTS: usize = 64;
+
+struct ReaperState {
+    retired: TsDropList,
+    bos: KVec<ARef<AuroraBo>>,
+    reserved_bos: usize,
+}
+
+/// Reserved slot in [`TsReaper`]'s preallocated BO drop queue so direct reclaim can
+/// guarantee an infallible, zero-allocation deferred BO release before dropping VM locks.
+pub(crate) struct BoDropSlot<'a> {
+    reaper: &'a TsReaper,
+    armed: bool,
+}
+
+impl BoDropSlot<'_> {
+    /// Hands `bo` to the reaper work item without allocating or dropping it in caller context.
+    pub(crate) fn defer(mut self, bo: ARef<AuroraBo>) {
+        self.armed = false;
+        {
+            let mut st = self.reaper.state.lock();
+            st.reserved_bos = st.reserved_bos.saturating_sub(1);
+            let _ = st.bos.push_within_capacity(bo);
+        }
+        shim::work_queue(self.reaper.work.load(Ordering::Acquire));
+    }
+}
+
+impl Drop for BoDropSlot<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.reaper.state.lock();
+            st.reserved_bos = st.reserved_bos.saturating_sub(1);
+        }
+    }
+}
+
+/// Frees retired timestamp mappings and purged BO references from a work item, for memory
+/// reclaim. Unmapping one and dropping the last reference to an object both take locks
+/// (`dma_resv`, `vma_offset_manager`), which the task in reclaim, or one waiting for memory,
+/// may hold.
 #[pin_data(PinnedDrop)]
 pub(crate) struct TsReaper {
     #[pin]
-    retired: SpinLockIrq<TsDropList>,
+    state: SpinLockIrq<ReaperState>,
     work: AtomicPtr<shim::WorkCtx>,
 }
 
 impl TsReaper {
     pub(crate) fn new() -> Result<Pin<KBox<Self>>> {
+        let bos = KVec::with_capacity(REAPER_BO_SLOTS, GFP_KERNEL)?;
         let reaper = KBox::pin_init(
             pin_init!(Self {
-                retired <- new_spinlock_irq!(TsDropList::new()),
+                state <- new_spinlock_irq!(ReaperState {
+                    retired: TsDropList::new(),
+                    bos,
+                    reserved_bos: 0,
+                }),
                 work: AtomicPtr::new(core::ptr::null_mut()),
             }),
             GFP_KERNEL,
@@ -197,22 +240,37 @@ impl TsReaper {
         if retired.head.is_none() {
             return;
         }
-        self.retired.lock().append(retired);
+        self.state.lock().retired.append(retired);
         shim::work_queue(self.work.load(Ordering::Acquire));
     }
 
-    /// Waits for the work item and returns the number of mappings it left.
+    /// Reserve one preallocated slot for deferring an `ARef<AuroraBo>` drop out of reclaim.
+    /// Neither sleeps nor allocates.
+    pub(crate) fn try_reserve_bo(&self) -> Option<BoDropSlot<'_>> {
+        let mut st = self.state.lock();
+        if st.bos.len().saturating_add(st.reserved_bos) >= st.bos.capacity() {
+            return None;
+        }
+        st.reserved_bos += 1;
+        Some(BoDropSlot {
+            reaper: self,
+            armed: true,
+        })
+    }
+
+    /// Waits for the work item and returns the number of items it left.
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn flush(&self) -> usize {
         shim::work_flush(self.work.load(Ordering::Acquire));
-        self.retired.lock().len()
+        let st = self.state.lock();
+        st.retired.len() + st.bos.len()
     }
 }
 
 #[pinned_drop]
 impl PinnedDrop for TsReaper {
     fn drop(self: Pin<&mut Self>) {
-        /* Waits for a running pass. Mappings still queued are freed with `retired`. */
+        /* Waits for a running pass. Mappings and BOs still queued are freed with `state`. */
         shim::work_destroy(self.work.load(Ordering::Acquire));
     }
 }
@@ -221,8 +279,25 @@ extern "C" fn ts_reaper_cb(ctx: *mut core::ffi::c_void) {
     // SAFETY: `ctx` is the pinned `TsReaper` that owns this work item and destroys it, waiting for
     // this callback, before it goes away.
     let reaper = unsafe { &*ctx.cast::<TsReaper>() };
-    let retired = reaper.retired.lock().take_all();
-    drop(retired);
+    loop {
+        let mut bos: [Option<ARef<AuroraBo>>; 16] = [const { None }; 16];
+        let mut n = 0usize;
+        let retired = {
+            let mut st = reaper.state.lock();
+            while n < bos.len() {
+                let Some(bo) = st.bos.pop() else { break };
+                bos[n] = Some(bo);
+                n += 1;
+            }
+            st.retired.take_all()
+        };
+        let done = n == 0 && retired.head.is_none();
+        drop(retired);
+        drop(bos);
+        if done {
+            break;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -424,6 +499,9 @@ pub(crate) struct AuroraFenceData {
     source: [AtomicU64; 3],
 }
 
+/// Memory for the fence of one command.
+pub(crate) type StampMemory = FenceMemory<AuroraFenceData>;
+
 static AURORA_FENCE_OPS: AtomicPtr<bindings::dma_fence_ops> = AtomicPtr::new(core::ptr::null_mut());
 
 const SOURCE_VALID: u64 = 1 << 63;
@@ -552,6 +630,8 @@ struct StampEntry {
     /// Stays until the entry is reused, so retirement in hardirq never frees it.
     owner: Option<Arc<ComputeOwner>>,
     failed: Option<Error>,
+    /// Deferred error delivered when hardware retires the stamp (`mark_entry_failed`).
+    pending_err: Option<Error>,
     timestamps: Option<KBox<TsDropNode>>,
     is_compute: bool,
     fw_times: FwTimes,
@@ -560,6 +640,7 @@ struct StampEntry {
     /// Monotonic timestamp (`now_ns`) when the entry was committed to the slot.
     published_ns: u64,
     unstarted_at_restart: bool,
+    recovery_cancelled: bool,
     restart_suspect: bool,
     qos: [QosOwner; 2],
     qos_owners: u8,
@@ -592,6 +673,7 @@ impl StampEntry {
             fence: None,
             owner: None,
             failed: None,
+            pending_err: None,
             timestamps: None,
             is_compute: false,
             fw_times: FwTimes::None,
@@ -599,6 +681,7 @@ impl StampEntry {
             published: 0,
             published_ns: 0,
             unstarted_at_restart: false,
+            recovery_cancelled: false,
             restart_suspect: false,
             qos: [QosOwner::NONE; 2],
             qos_owners: 0,
@@ -741,12 +824,22 @@ pub(crate) fn consumed(mut group: ReplayGroup, consumer: bool) -> ReplayGroup {
     group
 }
 
+pub(crate) fn recovery_cancelled_group(mut group: ReplayGroup, cancelled: bool) -> ReplayGroup {
+    if cancelled && group.ran {
+        group.ran = false;
+        group.lost = true;
+    }
+    group
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SetMember {
     pub(crate) published: u64,
     pub(crate) stamp: u64,
     pub(crate) group: ReplayGroup,
     pub(crate) kept_compute: bool,
+    pub(crate) waiting_ring_drain: bool,
+    pub(crate) live_uncovered: bool,
     pub(crate) released: bool,
     pub(crate) words: Option<[u64; 2]>,
 }
@@ -822,6 +915,17 @@ impl Drop for StampSlotInner {
 }
 
 impl StampSlotInner {
+    fn any_recovery_cancelled(&self) -> bool {
+        let mut i = self.tail;
+        while i != self.head {
+            if self.ring[i & STAMP_RING_MASK].recovery_cancelled {
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
     fn leaves(&mut self, idx: usize) {
         self.ring[idx].restart_suspect = false;
         let n = core::mem::take(&mut self.ring[idx].qos_owners);
@@ -829,6 +933,19 @@ impl StampSlotInner {
             if let Some(qos) = self.qos.as_ref() {
                 qos.complete(&self.ring[idx].qos[..usize::from(n)]);
             }
+        }
+        if core::mem::take(&mut self.ring[idx].initbm) {
+            if let Some(live) = self.initbm_live.as_ref() {
+                live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn leaves_into(&mut self, idx: usize, batch: &mut SignalBatch) {
+        self.ring[idx].restart_suspect = false;
+        let n = core::mem::take(&mut self.ring[idx].qos_owners);
+        if n != 0 {
+            batch.push_qos(self.qos.as_ref(), &self.ring[idx].qos[..usize::from(n)]);
         }
         if core::mem::take(&mut self.ring[idx].initbm) {
             if let Some(live) = self.initbm_live.as_ref() {
@@ -873,6 +990,152 @@ impl StampSlotInner {
             if let (Some(slot), Some(last)) = (self.held_qos.get_mut(i), last) {
                 *slot = last;
             }
+        }
+    }
+
+    /// Move completed held QoS entries into `batch`. Returns `true` when all eligible entries
+    /// were drained, or `false` if `batch` ran out of QoS capacity.
+    fn drain_held_qos_into(&mut self, upto: Option<u64>, batch: &mut SignalBatch) -> bool {
+        let mut i = 0;
+        while i < self.held_qos_len {
+            let Some(h) = self.held_qos.get(i).copied() else {
+                break;
+            };
+            if upto.is_some_and(|s| h.stamp > s) {
+                i += 1;
+                continue;
+            }
+            if !batch.can_push_qos(self.qos.as_ref(), usize::from(h.n)) {
+                return false;
+            }
+            batch.push_qos(self.qos.as_ref(), &h.qos[..usize::from(h.n)]);
+            self.held_qos_len -= 1;
+            let last = self.held_qos.get(self.held_qos_len).copied();
+            if let (Some(slot), Some(last)) = (self.held_qos.get_mut(i), last) {
+                *slot = last;
+            }
+        }
+        true
+    }
+}
+
+pub(crate) const SIGNAL_BATCH_SIZE: usize = 32;
+const QOS_BATCH_SIZE: usize = SIGNAL_BATCH_SIZE * 3;
+
+/// Stack-buffered retired fences and SKSM QoS completions collected while `Firmware::slots` and
+/// `StampSlot::inner` are held, then flushed strictly outside both locks.
+pub(crate) struct SignalBatch {
+    fences: [Option<Fence>; SIGNAL_BATCH_SIZE],
+    len: usize,
+    qos: Option<Arc<SksmQos>>,
+    qos_owners: [QosOwner; QOS_BATCH_SIZE],
+    qos_len: usize,
+}
+
+impl SignalBatch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            fences: [const { None }; SIGNAL_BATCH_SIZE],
+            len: 0,
+            qos: None,
+            qos_owners: [QosOwner::NONE; QOS_BATCH_SIZE],
+            qos_len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_full(&self) -> bool {
+        self.len >= SIGNAL_BATCH_SIZE || self.qos_len + 2 > QOS_BATCH_SIZE
+    }
+
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    pub(crate) fn qos_len(&self) -> usize {
+        self.qos_len
+    }
+
+    #[inline]
+    fn can_push_qos(&self, qos: Option<&Arc<SksmQos>>, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let Some(q) = qos else {
+            return true;
+        };
+        if self.qos_len + n > QOS_BATCH_SIZE {
+            return false;
+        }
+        if self.qos_len != 0 {
+            if let Some(existing) = self.qos.as_ref() {
+                if !Arc::ptr_eq(existing, q) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn can_push_entry(&self, has_fence: bool, qos: Option<&Arc<SksmQos>>, qos_n: usize) -> bool {
+        (!has_fence || self.len < SIGNAL_BATCH_SIZE) && self.can_push_qos(qos, qos_n)
+    }
+
+    #[inline]
+    fn push_fence(&mut self, fence: Fence) -> usize {
+        let idx = self.len;
+        self.fences[idx] = Some(fence);
+        self.len = idx + 1;
+        idx
+    }
+
+    #[inline]
+    fn fence_at(&self, idx: usize) -> Option<&Fence> {
+        self.fences.get(idx).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn push_qos(&mut self, qos: Option<&Arc<SksmQos>>, owners: &[QosOwner]) {
+        if owners.is_empty() {
+            return;
+        }
+        let Some(q) = qos else {
+            return;
+        };
+        if self.qos.as_ref().is_none_or(|cur| !Arc::ptr_eq(cur, q)) {
+            self.qos = Some(Arc::clone(q));
+        }
+        let end = self.qos_len + owners.len();
+        self.qos_owners[self.qos_len..end].copy_from_slice(owners);
+        self.qos_len = end;
+    }
+
+    /// Complete all buffered SKSM QoS owners and signal all buffered fences.
+    /// Must be called strictly outside `Firmware::slots` and `StampSlot::inner`.
+    #[inline(never)]
+    pub(crate) fn flush(&mut self) {
+        let qn = core::mem::take(&mut self.qos_len);
+        if qn != 0 {
+            if let Some(qos) = self.qos.take() {
+                qos.complete(&self.qos_owners[..qn]);
+            }
+        } else {
+            self.qos = None;
+        }
+        let fn_len = core::mem::take(&mut self.len);
+        if fn_len != 0 {
+            shim::signal_draining(&mut self.fences[..fn_len]);
+        }
+    }
+}
+
+impl Drop for SignalBatch {
+    fn drop(&mut self) {
+        if self.len != 0 || self.qos_len != 0 {
+            self.flush();
         }
     }
 }
@@ -938,6 +1201,7 @@ pub(crate) struct StampSlot {
     running_mark: AtomicU64,
     newest_executed: AtomicU64,
     heavy_run: AtomicU8,
+    has_recovery_cancelled: AtomicBool,
 }
 
 /// Update a queue's compute execution duration EWMA (microseconds) using stock's symmetric 50%
@@ -1045,6 +1309,7 @@ impl StampSlot {
             running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
+            has_recovery_cancelled: AtomicBool::new(false),
         })
     }
 
@@ -1074,6 +1339,43 @@ impl StampSlot {
     #[inline]
     pub(crate) fn settled_unfinished(&self, stamp: u64) -> bool {
         self.settled_unfinished.load(Ordering::Acquire) >= stamp
+    }
+
+    #[inline]
+    pub(crate) fn has_recovery_cancelled(&self) -> bool {
+        self.has_recovery_cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_recovery_cancelled_through(&self, stamp: u64) -> bool {
+        if !self.has_recovery_cancelled() {
+            return false;
+        }
+        let g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if e.stamp_value > stamp {
+                break;
+            }
+            if e.recovery_cancelled {
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
+    pub(crate) fn latest_recovery_cancelled_fence(&self) -> Option<Fence> {
+        let g = self.inner.lock();
+        let mut i = g.head;
+        while i != g.tail {
+            i = i.wrapping_sub(1);
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if e.recovery_cancelled && e.fence.is_some() {
+                return e.fence.clone();
+            }
+        }
+        None
     }
 
     pub(crate) fn set_usage(&self, usage: Arc<EngineTime>) {
@@ -1140,8 +1442,25 @@ impl StampSlot {
         is_compute: bool,
         flags: kernel::alloc::Flags,
     ) -> Result<StampPrep> {
-        let fobj =
-            self.fence_ctx.new_fence_with_flags(0, AuroraFenceData::new(is_compute), flags)?;
+        self.prepare_in(is_compute, StampMemory::new(flags)?)
+    }
+
+    /// Prepares a stamp in memory from `reserve`. Callers hold the queue mutex, so once the
+    /// reserve is empty this allocates without reclaim and can fail.
+    #[inline(never)]
+    pub(crate) fn prepare_reserved(
+        &self,
+        is_compute: bool,
+        reserve: &mut KVVec<StampMemory>,
+    ) -> Result<StampPrep> {
+        match reserve.pop() {
+            Some(memory) => self.prepare_in(is_compute, memory),
+            None => self.prepare_with_flags(is_compute, GFP_NOWAIT),
+        }
+    }
+
+    fn prepare_in(&self, is_compute: bool, memory: StampMemory) -> Result<StampPrep> {
+        let fobj = self.fence_ctx.new_fence_in(0, AuroraFenceData::new(is_compute), memory)?;
         // SAFETY: `fobj` is a live, initialized fence.
         let ops = unsafe { (*fobj.raw()).ops };
         AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);
@@ -1193,6 +1512,7 @@ impl StampSlot {
                 fence: Some(fence.clone()),
                 owner: prep.owner.take(),
                 failed: None,
+                pending_err: None,
                 timestamps,
                 is_compute,
                 fw_times,
@@ -1200,6 +1520,7 @@ impl StampSlot {
                 published: PUBLICATIONS.fetch_add(1, Ordering::Relaxed) + 1,
                 published_ns: now_ns(),
                 unstarted_at_restart: false,
+                recovery_cancelled: false,
                 restart_suspect: false,
                 qos: [QosOwner::NONE; 2],
                 qos_owners: 0,
@@ -1374,7 +1695,7 @@ impl StampSlot {
         while i != g.tail {
             i = i.wrapping_sub(1);
             let e = &g.ring[i & STAMP_RING_MASK];
-            if e.failed.is_none() && e.unstarted_at_restart && e.kick != 0 {
+            if e.failed.is_none() && e.unstarted_at_restart && !e.recovery_cancelled && e.kick != 0 {
                 return Some(e.kick);
             }
         }
@@ -1453,13 +1774,14 @@ impl StampSlot {
         None
     }
 
-    pub(crate) fn restart_set(&self, out: &mut KVec<SetMember>) {
+    pub(crate) fn restart_set(&self, out: &mut KVec<SetMember>, ring_drained: bool) {
         let g = self.inner.lock();
         let mut i = g.tail;
         while i != g.head {
             let e = &g.ring[i & STAMP_RING_MASK];
             i = i.wrapping_add(1);
-            let covered = e.stamp_value <= g.retired_stamp;
+            let covered =
+                e.stamp_value <= g.retired_stamp || (e.recovery_cancelled && ring_drained);
             let record = match e.fw_times {
                 FwTimes::G17pRender(p) => RestartRecord::Render(g17p_pass(p)),
                 FwTimes::G17pCompute(_) if !e.ticks.is_null() => {
@@ -1468,6 +1790,13 @@ impl StampSlot {
                 _ => RestartRecord::None,
             };
             let kept = e.unstarted_at_restart && !e.released;
+            let waiting_ring_drain = e.recovery_cancelled
+                && e.stamp_value > g.retired_stamp
+                && !ring_drained
+                && kept
+                && e.failed.is_none();
+            let live_uncovered =
+                !e.recovery_cancelled && e.stamp_value > g.retired_stamp && e.failed.is_none();
             let words = match record {
                 RestartRecord::Compute(w) => Some(w),
                 _ => None,
@@ -1477,13 +1806,18 @@ impl StampSlot {
                 stamp: e.stamp_value,
                 words,
                 group: consumed(
-                    restart_group(record, covered, kept, e.failed.is_some(), e.replays),
+                    recovery_cancelled_group(
+                        restart_group(record, covered, kept, e.failed.is_some(), e.replays),
+                        e.recovery_cancelled,
+                    ),
                     e.firmware_consumer,
                 ),
                 kept_compute: kept
                     && !covered
                     && e.failed.is_none()
                     && matches!(e.fw_times, FwTimes::G17pCompute(_)),
+                waiting_ring_drain,
+                live_uncovered,
                 released: e.released,
             };
             if out.push_within_capacity(member).is_err() {
@@ -1492,7 +1826,7 @@ impl StampSlot {
         }
     }
 
-    pub(crate) fn release_kept(&self, through: u64) {
+    pub(crate) fn release_kept(&self, through: u64, ring_drained: bool) {
         {
             let mut g = self.inner.lock();
             let mut i = g.tail;
@@ -1504,14 +1838,17 @@ impl StampSlot {
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter(), &mut |_, _, _| {});
+        self.retire_to(None, shim::timer_counter(), ring_drained, &mut |_, _, _| {});
     }
 
     pub(crate) fn take_set(&self, out: &mut KVec<Parked>) {
         let mut g = self.inner.lock();
+        let mut cleared_cancelled = false;
         while g.tail != g.head {
             let idx = g.tail & STAMP_RING_MASK;
             let Some(fence) = g.ring[idx].fence.take() else {
+                cleared_cancelled |= g.ring[idx].recovery_cancelled;
+                g.ring[idx].recovery_cancelled = false;
                 g.leaves(idx);
                 g.tail = g.tail.wrapping_add(1);
                 continue;
@@ -1525,6 +1862,8 @@ impl StampSlot {
                 watch: e.watch,
             };
             e.unstarted_at_restart = false;
+            cleared_cancelled |= e.recovery_cancelled;
+            e.recovery_cancelled = false;
             e.released = false;
             g.leaves(idx);
             self.settled_unfinished.fetch_max(parked.stamp, Ordering::AcqRel);
@@ -1537,6 +1876,10 @@ impl StampSlot {
                 break;
             }
             g.tail = g.tail.wrapping_add(1);
+        }
+        if cleared_cancelled {
+            self.has_recovery_cancelled
+                .store(g.any_recovery_cancelled(), Ordering::Release);
         }
         g.kept_at = 0;
         if g.tail == g.head {
@@ -1680,7 +2023,7 @@ impl StampSlot {
                 },
                 _ => return None,
             };
-            if e.failed.is_none() && start != 0 && end == 0 {
+            if e.failed.is_none() && !e.recovery_cancelled && start != 0 && end == 0 {
                 return Some(start);
             }
             i = i.wrapping_add(1);
@@ -1698,7 +2041,7 @@ impl StampSlot {
                 return None;
             };
             i = i.wrapping_add(1);
-            if e.failed.is_some() {
+            if e.failed.is_some() || e.recovery_cancelled {
                 continue;
             }
             fresh = true;
@@ -1725,7 +2068,13 @@ impl StampSlot {
                 (true, _) => Err(EIO),
                 (false, FwTimes::G17pRender(p)) => match g17p_pass(p) {
                     [0, 0] => Ok(true),
-                    [s, e] if s != 0 && e != 0 => Ok(false),
+                    [s, end] if s != 0 && end != 0 => {
+                        if e.recovery_cancelled {
+                            Err(ECANCELED)
+                        } else {
+                            Ok(false)
+                        }
+                    }
                     _ => Err(ECANCELED),
                 },
                 (false, FwTimes::G17pCompute(_)) if !e.ticks.is_null() => {
@@ -1767,6 +2116,37 @@ impl StampSlot {
         (failed, kept)
     }
 
+    /// Marks an in-flight command listed as `VALID | CANCELLED` in the G17P recovery table.
+    /// Firmware may drain the item ring for these commands without advancing `user_stamp`;
+    /// `restart_set` treats them as covered so `settle_engine` settles them after the
+    /// abandon grace window instead of waiting forever until the watchdog times out.
+    pub(crate) fn note_recovery_cancelled(&self, stamp_seq: u32) -> bool {
+        let seq = stamp_seq & 0x00ff_ffff;
+        let mut g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &mut g.ring[i & STAMP_RING_MASK];
+            i = i.wrapping_add(1);
+            if ((e.stamp_value as u32) & 0x00ff_ffff) == seq {
+                let fresh = !e.recovery_cancelled;
+                e.recovery_cancelled = true;
+                if fresh {
+                    self.has_recovery_cancelled.store(true, Ordering::Release);
+                }
+                if fresh && e.unstarted_at_restart && !e.released && e.failed.is_none() {
+                    g.kept_at = now_ns();
+                    if !g.worker.is_null() {
+                        // SAFETY: a set `worker` is its queue's live backlog, cleared under this
+                        // lock before `close_backlog` joins it.
+                        unsafe { shim::backlog_kick_raw(g.worker) };
+                    }
+                }
+                return fresh;
+            }
+        }
+        false
+    }
+
     /// Marks the Classic compute commands still pending when a recovery starts. While it
     /// restarts, the firmware can move the stamps of compute commands it cancelled to their
     /// targets without running them, so for these a reached stamp does not prove the command
@@ -1806,7 +2186,30 @@ impl StampSlot {
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter(), &mut |_, _, _| {});
+        self.retire_to(None, shim::timer_counter(), false, &mut |_, _, _| {});
+    }
+
+    /// Fails kept recovery-cancelled entries whose item ring did not finish draining within the
+    /// settle deadline, without advancing `settled_unfinished` or replaying them.
+    pub(crate) fn fail_kept_recovery_cancelled(&self, err: Error) {
+        {
+            let mut g = self.inner.lock();
+            let retired = g.retired_stamp;
+            let mut i = g.tail;
+            while i != g.head {
+                let e = &mut g.ring[i & STAMP_RING_MASK];
+                i = i.wrapping_add(1);
+                if e.unstarted_at_restart
+                    && !e.released
+                    && e.failed.is_none()
+                    && e.recovery_cancelled
+                    && e.stamp_value > retired
+                {
+                    e.failed = Some(err);
+                }
+            }
+        }
+        self.retire_to(None, shim::timer_counter(), false, &mut |_, _, _| {});
     }
 
     pub(crate) fn note_collateral(&self) {
@@ -1959,13 +2362,24 @@ impl StampSlot {
     }
 
     pub(crate) fn retire_hardirq(&self, hw_stamp: u64, gpu_ts: u64) -> u32 {
-        self.retire_to(Some(hw_stamp), gpu_ts, &mut |_, _, _| {})
+        self.retire_to(Some(hw_stamp), gpu_ts, false, &mut |_, _, _| {})
     }
 
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
     pub(crate) fn retire_hardirq_with_feed(
         &self, hw_stamp: u64, gpu_ts: u64, mut on_pass: impl FnMut(u64, u64, bool),
     ) -> u32 {
-        self.retire_to(Some(hw_stamp), gpu_ts, &mut on_pass)
+        self.retire_to(Some(hw_stamp), gpu_ts, false, &mut on_pass)
+    }
+
+    pub(crate) fn retire_hardirq_into(
+        &self,
+        hw_stamp: u64,
+        gpu_ts: u64,
+        batch: &mut SignalBatch,
+        mut on_pass: impl FnMut(u64, u64, bool),
+    ) -> (u32, bool) {
+        self.retire_to_batch(Some(hw_stamp), gpu_ts, false, batch, &mut on_pass)
     }
 
     /// Mark the matching in-flight stamp entry failed without retiring it early, so callers
@@ -1982,7 +2396,7 @@ impl StampSlot {
         while i != g.head {
             let idx = i & STAMP_RING_MASK;
             if g.ring[idx].stamp_value == target {
-                g.ring[idx].failed = Some(err);
+                g.ring[idx].pending_err = Some(err);
                 return true;
             }
             i = i.wrapping_add(1);
@@ -2011,13 +2425,33 @@ impl StampSlot {
                 i = i.wrapping_add(1);
             }
         }
-        self.retire_to(None, 0, &mut |_, _, _| {});
+        self.retire_to(None, 0, false, &mut |_, _, _| {});
         true
     }
 
     fn retire_to(
-        &self, hw_stamp: Option<u64>, gpu_ts: u64, on_pass: &mut dyn FnMut(u64, u64, bool),
+        &self, hw_stamp: Option<u64>, gpu_ts: u64, ring_drained: bool,
+        on_pass: &mut dyn FnMut(u64, u64, bool),
     ) -> u32 {
+        let mut total = 0u32;
+        let mut apply_hw = hw_stamp;
+        let mut batch = SignalBatch::new();
+        loop {
+            let (retired, more) =
+                self.retire_to_batch(apply_hw.take(), gpu_ts, ring_drained, &mut batch, on_pass);
+            total = total.saturating_add(retired);
+            batch.flush();
+            if !more {
+                break;
+            }
+        }
+        total
+    }
+
+    fn retire_to_batch(
+        &self, hw_stamp: Option<u64>, gpu_ts: u64, ring_drained: bool,
+        batch: &mut SignalBatch, on_pass: &mut dyn FnMut(u64, u64, bool),
+    ) -> (u32, bool) {
         const RETIRE_BATCH: usize = 8;
         let trace_on = shim::trace_complete_enabled();
         let mut total_retired = 0u32;
@@ -2029,13 +2463,15 @@ impl StampSlot {
             let mut executed = 0u64;
             let retired_hw: u64;
             let mut more = false;
-            let mut to_signal: [Option<Fence>; RETIRE_BATCH] = [const { None }; RETIRE_BATCH];
+            let mut batch_full = false;
             let mut to_drop_pins: [Option<crate::fw::ClassicPipePinGuard>; RETIRE_BATCH * 2] =
                 [const { None }; RETIRE_BATCH * 2];
-            let mut to_trace: [(u64, u64, u64); RETIRE_BATCH] = [(0, 0, 0); RETIRE_BATCH];
+            let mut to_trace: [(u64, u64, u64, Option<usize>); RETIRE_BATCH] =
+                [(0, 0, 0, None); RETIRE_BATCH];
 
             {
                 let mut g = self.inner.lock();
+                let mut cleared_cancelled = false;
                 let prev_retired_ns = self.retired_at_ns.load(Ordering::Relaxed);
                 if let Some(hw) = apply_hw.take() {
                     let delta = (hw as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
@@ -2045,14 +2481,10 @@ impl StampSlot {
                 }
 
                 while g.tail != g.head {
-                    if retired as usize == RETIRE_BATCH {
-                        more = true;
-                        break;
-                    }
                     let idx = g.tail & STAMP_RING_MASK;
                     let stamp = g.ring[idx].stamp_value;
                     let e = &g.ring[idx];
-                    if e.failed.is_none() && stamp > g.retired_stamp {
+                    if e.failed.is_none() && !e.recovery_cancelled && stamp > g.retired_stamp {
                         break;
                     }
                     if e.failed.is_none()
@@ -2065,10 +2497,33 @@ impl StampSlot {
                         unsafe { shim::backlog_kick_raw(g.worker) };
                         break;
                     }
-                    let mut failed = g.ring[idx].failed.take();
+                    if retired as usize == RETIRE_BATCH {
+                        more = true;
+                        break;
+                    }
+                    if !batch.can_push_entry(
+                        e.fence.is_some(),
+                        g.qos.as_ref(),
+                        usize::from(e.qos_owners),
+                    ) {
+                        more = true;
+                        batch_full = true;
+                        break;
+                    }
+                    let pending_err = g.ring[idx].pending_err.take();
+                    let mut failed = g.ring[idx].failed.take().or(pending_err);
+                    let recovery_cancelled = g.ring[idx].recovery_cancelled;
                     let fw_times = g.ring[idx].fw_times;
-                    let words = if failed.is_none() { fw_times.words() } else { None };
+                    let words = if failed.is_none() && !recovery_cancelled {
+                        fw_times.words()
+                    } else {
+                        None
+                    };
                     let mut ticks = words.filter(|t| fw_times.valid(t));
+                    if recovery_cancelled && failed.is_none() {
+                        failed = Some(ECANCELED);
+                        ticks = None;
+                    }
                     if fw_times.unexecuted(ticks.as_ref())
                         || (failed.is_none() && ticks.is_none() && g.ring[idx].unstarted_at_restart)
                     {
@@ -2092,7 +2547,14 @@ impl StampSlot {
                         g.retired_stamp = stamp;
                     }
                     if failed.is_some() {
-                        g.failed_unsettled = stamp;
+                        if recovery_cancelled && ring_drained {
+                            self.settled_unfinished.fetch_max(stamp, Ordering::AcqRel);
+                            if g.failed_unsettled <= stamp {
+                                g.failed_unsettled = 0;
+                            }
+                        } else {
+                            g.failed_unsettled = stamp;
+                        }
                     } else if g.failed_unsettled != 0 && stamp > g.failed_unsettled {
                         self.settled_unfinished.fetch_max(g.failed_unsettled, Ordering::AcqRel);
                         g.failed_unsettled = 0;
@@ -2206,6 +2668,7 @@ impl StampSlot {
                     if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
                         f.set_error(err);
                     }
+                    let fence_idx = fence.map(|f| batch.push_fence(f));
                     if trace_on {
                         let (gs, ge) = match (is_compute, words.as_ref()) {
                             (true, Some(t)) => (t[0], t[1]),
@@ -2213,10 +2676,9 @@ impl StampSlot {
                             _ => (0, 0),
                         };
                         if let Some(slot) = to_trace.get_mut(retired as usize) {
-                            *slot = (stamp, gs, ge);
+                            *slot = (stamp, gs, ge, fence_idx);
                         }
                     }
-                    to_signal[retired as usize] = fence;
                     let pb = (retired as usize) * 2;
                     to_drop_pins[pb] = g.ring[idx].classic_pins[0].take();
                     to_drop_pins[pb + 1] = g.ring[idx].classic_pins[1].take();
@@ -2225,20 +2687,33 @@ impl StampSlot {
                         executed = executed.max(g.ring[idx].published);
                     }
                     g.ring[idx].unstarted_at_restart = false;
-                    g.leaves(idx);
+                    cleared_cancelled |= recovery_cancelled;
+                    g.ring[idx].recovery_cancelled = false;
+                    g.leaves_into(idx, batch);
                     g.tail = g.tail.wrapping_add(1);
                     retired += 1;
                 }
+                if cleared_cancelled {
+                    self.has_recovery_cancelled
+                        .store(g.any_recovery_cancelled(), Ordering::Release);
+                }
                 if !more && g.held_qos_len != 0 {
-                    let retired = g.retired_stamp;
-                    g.complete_held_qos(Some(retired));
+                    let retired_s = g.retired_stamp;
+                    if !g.drain_held_qos_into(Some(retired_s), batch) {
+                        more = true;
+                        batch_full = true;
+                    }
                 }
                 retired_hw = g.retired_stamp;
                 if !more && g.held_traversal != 0 && g.held_traversal <= g.retired_stamp {
                     g.held_traversal = 0;
                 }
                 self.retired_mirror.store(g.retired_stamp, Ordering::Release);
-                if (total_retired + retired) != 0 && !more && g.watch && !g.worker.is_null() {
+                if (total_retired + retired) != 0
+                    && (!more || batch_full)
+                    && g.watch
+                    && !g.worker.is_null()
+                {
                     // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
                     unsafe { shim::backlog_kick_raw(g.worker) };
                 }
@@ -2251,21 +2726,26 @@ impl StampSlot {
                     self.retired_at_ns.store(now, Ordering::Relaxed);
                 }
             }
+            drop(to_drop_pins);
 
             if trace_on && retired != 0 {
-                let n = retired as usize;
-                for (f, &(stamp, gs, ge)) in to_signal.iter().take(n).zip(to_trace.iter().take(n)) {
-                    shim::trace_complete(self.qid, stamp, retired_hw, gs, ge, f.as_ref());
+                for &(stamp, gs, ge, fi) in to_trace.iter().take(retired as usize) {
+                    shim::trace_complete(
+                        self.qid,
+                        stamp,
+                        retired_hw,
+                        gs,
+                        ge,
+                        fi.and_then(|i| batch.fence_at(i)),
+                    );
                 }
             }
 
-            shim::signal_draining(&mut to_signal[..retired as usize]);
             total_retired += retired;
-            if !more {
-                break;
+            if !more || batch_full {
+                return (total_retired, more);
             }
         }
-        total_retired
     }
 
     pub(crate) fn abort_all(&self, err: Error) {
@@ -2290,6 +2770,7 @@ impl StampSlot {
             let mut more = false;
             {
                 let mut g = self.inner.lock();
+                let mut cleared_cancelled = false;
                 while g.tail != g.head {
                     if count == ABORT_BATCH {
                         more = true;
@@ -2302,7 +2783,8 @@ impl StampSlot {
                     if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
                         g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
                     }
-                    let e = g.ring[idx].failed.take().unwrap_or(err);
+                    let pending_err = g.ring[idx].pending_err.take();
+                    let e = g.ring[idx].failed.take().or(pending_err).unwrap_or(err);
                     self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
                     if let Some(f) = g.ring[idx].fence.take() {
                         f.set_error(e);
@@ -2314,9 +2796,16 @@ impl StampSlot {
                     if hold_qos {
                         g.hold_qos(idx);
                     }
+                    g.ring[idx].unstarted_at_restart = false;
+                    cleared_cancelled |= g.ring[idx].recovery_cancelled;
+                    g.ring[idx].recovery_cancelled = false;
                     g.leaves(idx);
                     g.tail = g.tail.wrapping_add(1);
                     count += 1;
+                }
+                if cleared_cancelled {
+                    self.has_recovery_cancelled
+                        .store(g.any_recovery_cancelled(), Ordering::Release);
                 }
                 if !more {
                     self.progress_ns.store(0, Ordering::Relaxed);

@@ -634,8 +634,8 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 	}
 	if (asc->variant->fw_fronted) {
 		/* the builder's range: even sizes, 64 to 4096 */
-		w = clamp_t(u32, ALIGN(w, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
-		h = clamp_t(u32, ALIGN(h, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
+		w = ALIGN(clamp_t(u32, w, MSR23_MIN_SIZE, MSR23_MAX_WIDTH), 2);
+		h = ALIGN(clamp_t(u32, h, MSR23_MIN_SIZE, MSR23_MAX_WIDTH), 2);
 	} else if (ref && (f->lossless || (rf && rf->lossless))) {
 		w = ref->width;
 		h = ref->height;
@@ -648,8 +648,8 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 			h = clamp(h, DIV_ROUND_UP(ref->height, ASC_MAX_SCALE),
 				  ref->height * ASC_MAX_SCALE);
 		}
-		w = clamp_t(u32, ALIGN(w, f->hsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
-		h = clamp_t(u32, ALIGN(h, f->vsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
+		w = ALIGN(clamp_t(u32, w, ASC_MIN_SIZE, ASC_MAX_SIZE), f->hsub);
+		h = ALIGN(clamp_t(u32, h, ASC_MIN_SIZE, ASC_MAX_SIZE), f->vsub);
 	}
 
 	memset(pix, 0, sizeof(*pix));
@@ -965,12 +965,14 @@ static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selecti
 		return -EINVAL;
 	/* even: round outwards, or inwards when only V4L2_SEL_FLAG_LE is set */
 	le = (s->flags & (V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)) == V4L2_SEL_FLAG_LE;
-	r.width = clamp_t(u32, le ? ALIGN_DOWN(s->r.width, 2) : ALIGN(s->r.width, 2),
-			  MSR23_MIN_SIZE, pix->width);
-	r.height = clamp_t(u32, le ? ALIGN_DOWN(s->r.height, 2) : ALIGN(s->r.height, 2),
-			   MSR23_MIN_SIZE, pix->height);
-	r.left = clamp_t(s32, le ? ALIGN(s->r.left, 2) : s->r.left & ~1, 0, pix->width - r.width);
-	r.top = clamp_t(s32, le ? ALIGN(s->r.top, 2) : s->r.top & ~1, 0, pix->height - r.height);
+	r.width = clamp_t(u32, s->r.width, MSR23_MIN_SIZE, pix->width);
+	r.width = le ? ALIGN_DOWN(r.width, 2) : ALIGN(r.width, 2);
+	r.height = clamp_t(u32, s->r.height, MSR23_MIN_SIZE, pix->height);
+	r.height = le ? ALIGN_DOWN(r.height, 2) : ALIGN(r.height, 2);
+	r.left = clamp_t(s32, s->r.left, 0, pix->width - r.width);
+	r.left = le ? ALIGN(r.left, 2) : ALIGN_DOWN(r.left, 2);
+	r.top = clamp_t(s32, s->r.top, 0, pix->height - r.height);
+	r.top = le ? ALIGN(r.top, 2) : ALIGN_DOWN(r.top, 2);
 	streaming = vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 		    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
 	if (streaming) {
@@ -1502,6 +1504,7 @@ static int asc_identify(struct apple_scaler *asc)
 #define MSR23_LOG_WPTR		(MSR23_DRAM + 0x80)
 #define MSR23_LOG		(MSR23_DRAM + 0x200)
 #define MSR23_CPU_START		0x100028
+#define MSR23_CPU_HOLD		0xe		/* CPU_START: hold the core, 0 lets it run */
 #define MSR23_STATUS		0x100124
 #define MSR23_A2I_CTRL		0x108110
 #define MSR23_I2A_CTRL		0x108114
@@ -1933,7 +1936,7 @@ static int msr23_s2(struct msr23 *m)
 		}
 	}
 	v = readl(w0 + MSR23_FW_STATE);
-	writel(0xe, w5 + MSR23_CPU_START);
+	writel(MSR23_CPU_HOLD, w5 + MSR23_CPU_START);
 	a = readl(w5 + 0x100058);
 	b = readl(w5 + 0x10005c);
 	writel(0, w0 + MSR23_FW_STATE);
@@ -2708,8 +2711,18 @@ VISIBLE_IF_KUNIT void msr23_restart(struct msr23 *m)
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_restart);
 
+/*
+ * Hold the core before its power goes off. MSR23_CPU_START keeps its value
+ * across a power-off: a core that is left running can start again by itself
+ * when the power returns, before msr23_s2() has prepared the engine. Then its
+ * power domain may not come up, or the engine reset in msr23_s2() hangs the
+ * whole machine.
+ */
 static void msr23_runtime_suspend(struct msr23 *m)
 {
+	writel(MSR23_CPU_HOLD, m->w[5] + MSR23_CPU_START);
+	/* The write has to arrive before the power domains go off. */
+	(void)readl(m->w[5] + MSR23_CPU_START);
 	m->started = false;
 }
 
@@ -3370,10 +3383,16 @@ EXPORT_SYMBOL_IF_KUNIT(asc_kunit_lock);
 struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc)
 {
 	struct msr23 *m;
+	void *core;
 
 	m = devm_kzalloc(asc->dev, sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return NULL;
+	/* Plain memory in place of the core's registers, for msr23_runtime_suspend(). */
+	core = devm_kzalloc(asc->dev, MSR23_CPU_START + sizeof(u32), GFP_KERNEL);
+	if (!core)
+		return NULL;
+	m->w[5] = (void __iomem __force *)core;
 	m->dev = asc->dev;
 	m->asc = asc;
 	INIT_WORK(&m->work, msr23_work);
@@ -3515,6 +3534,8 @@ void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool start
 {
 	if (!asc->msr)
 		return;
+	/* As msr23_s2() leaves it, also when the core then does not answer. */
+	writel(0, asc->msr->w[5] + MSR23_CPU_START);
 	asc->msr->probed = probed;
 	asc->msr->started = started;
 }
@@ -3525,6 +3546,12 @@ bool asc_kunit_msr23_started(struct apple_scaler *asc)
 	return asc->msr && asc->msr->started;
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_started);
+
+bool asc_kunit_msr23_held(struct apple_scaler *asc)
+{
+	return readl(asc->msr->w[5] + MSR23_CPU_START) == MSR23_CPU_HOLD;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_held);
 
 void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx)
 {

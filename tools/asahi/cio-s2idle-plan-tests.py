@@ -44,10 +44,14 @@ FIXTURE = r'''
 #include <string.h>
 
 #define NOTIFY_DONE 0
+#define NOTIFY_OK 1
+#define NOTIFY_STOP_MASK 0x8000
+#define notifier_from_errno(err) (NOTIFY_STOP_MASK | (NOTIFY_OK - (err)))
 #define PM_HIBERNATION_PREPARE 1
 #define PM_POST_HIBERNATION 2
 #define PM_SUSPEND_PREPARE 3
 #define PM_POST_SUSPEND 4
+#define EBUSY 16
 #define EINVAL 22
 #define EOPNOTSUPP 95
 #define EPROBE_DEFER 517
@@ -57,6 +61,7 @@ FIXTURE = r'''
 #define IS_ERR(p) ((unsigned long)(p) > (unsigned long)-4096L)
 #define PTR_ERR(p) ((long)(p))
 #define dev_info(dev, ...) ((void)(dev), plan_logs++)
+#define dev_dbg(dev, ...) ((void)(dev))
 
 /* The locks one task takes here, each a bit. */
 enum { L_ACIO, L_TUNNEL, L_NHI_DEV, L_PHY };
@@ -83,6 +88,15 @@ static void mutex_lock(struct mutex *m)
 		chain_taken |= 1u << m->id;
 	chain_port_locks += chain_depth && m->id == L_ACIO;
 	check_order();
+}
+
+static bool mutex_trylock(struct mutex *m)
+{
+	if (held & 1u << m->id)
+		return false;
+	held |= 1u << m->id;
+	chain_port_locks += chain_depth && m->id == L_ACIO;
+	return true;
 }
 
 static void mutex_unlock(struct mutex *m)
@@ -179,6 +193,7 @@ struct of_phandle_args { struct device_node *np; };
 struct dev_pm_domain_list { unsigned num_pds; };
 
 static void device_lock(struct device *dev) { mutex_lock(&dev->mutex); }
+static bool device_trylock(struct device *dev) { return mutex_trylock(&dev->mutex); }
 static void device_unlock(struct device *dev) { mutex_unlock(&dev->mutex); }
 static void *platform_get_drvdata(struct platform_device *pdev) { return pdev->dev.drvdata; }
 static void put_device(struct device *dev) { (void)dev; }
@@ -274,6 +289,7 @@ struct apple_cio_hw { int unused; };
 static const struct apple_cio_hw apple_cio_t8132_hw, apple_cio_other_hw;
 struct apple_cio {
 	const struct apple_cio_hw *hw;
+	struct device *dev;
 	struct device_node *np;
 	struct dev_pm_domain_list *pd_list;
 	struct mutex lock, pcie_tunnel_lock;
@@ -291,18 +307,35 @@ struct apple_nhi {
 	void *tb;
 	void *cio_dart;
 	struct phy *cio_phy;
-	struct { int (*router_sleep)(struct tb_nhi *nhi); int (*router_wake)(struct tb_nhi *nhi); } ops;
+	struct {
+		int (*router_sleep)(struct tb_nhi *nhi);
+		int (*router_wake)(struct tb_nhi *nhi);
+		int (*router_sleep_save)(struct tb_nhi *nhi);
+		int (*router_sleep_restore)(struct tb_nhi *nhi);
+		void (*router_sleep_discard)(struct tb_nhi *nhi);
+	} ops;
 	bool cio_cycles, cio_s2idle;
 	struct notifier_block cio_pm_nb;	/* the per-NHI notifier (--old-ref) */
 };
 
 static int apple_nhi_cio_router_sleep(struct tb_nhi *nhi) { (void)nhi; return 0; }
 static int apple_nhi_cio_router_wake(struct tb_nhi *nhi) { (void)nhi; return 0; }
+static int apple_nhi_cio_router_sleep_save(struct tb_nhi *nhi) { (void)nhi; return 0; }
+static int apple_nhi_cio_router_sleep_restore(struct tb_nhi *nhi) { (void)nhi; return 0; }
+static void apple_nhi_cio_router_sleep_discard(struct tb_nhi *nhi) { (void)nhi; }
 static bool tb_cio_wake_aborted(void *tb) { (void)tb; return false; }
 
 static bool no_platform, s2idle_teardown;
 static bool pm_suspend_no_platform(void) { return no_platform; }
 static bool apple_cio_sleep_tears_down(struct apple_cio *acio) { (void)acio; return no_platform && s2idle_teardown; }
+
+#define APPLE_CIO_PM_POST_S2IDLE 0
+static bool apple_cio_pm_post_busy(struct apple_cio *acio) { (void)acio; return false; }
+static void apple_cio_pm_post_defer(struct apple_cio *acio, unsigned int bit)
+{
+	(void)acio;
+	(void)bit;
+}
 
 static struct platform_device pcie_pdev;
 static struct platform_device *apple_cio_find_pcie_tunnel(struct apple_cio *acio)
@@ -537,11 +570,26 @@ MUTATIONS = {
     'keep-plan-past-nhi': ('\tWRITE_ONCE(anhi->cio_s2idle, false);\n\tapple_atcphy_cio_sleep_plan(anhi->cio_phy, false);\n}',
                            '\tWRITE_ONCE(anhi->cio_s2idle, false);\n}'),
     # The plan read without the port's lock.
-    'plan-without-port-lock': ('\tguard(mutex)(&acio->lock);\n\tWRITE_ONCE(acio->s2idle_asked, plan);\n',
-                               '\tWRITE_ONCE(acio->s2idle_asked, plan);\n'),
+    'plan-without-port-lock': ('\tif (!mutex_trylock(&acio->lock)) {\n'
+                               '\t\tif (plan) {\n'
+                               '\t\t\tdev_dbg(acio->dev, "refusing s2idle plan: acio->lock contended\\n");\n'
+                               '\t\t\treturn notifier_from_errno(-EBUSY);\n'
+                               '\t\t}\n'
+                               '\t\tapple_cio_pm_post_defer(acio, APPLE_CIO_PM_POST_S2IDLE);\n'
+                               '\t\treturn NOTIFY_DONE;\n'
+                               '\t}\n',
+                               ''),
     # The plan written without the NHI held.
-    'plan-without-nhi-lock': ('\tdevice_lock(&pdev->dev);\n\tanhi = platform_get_drvdata(pdev);',
-                              '\tanhi = platform_get_drvdata(pdev);'),
+    'plan-without-nhi-lock': ('\t\tif (!device_trylock(&pdev->dev)) {\n'
+                              '\t\t\tmutex_unlock(&acio->lock);\n'
+                              '\t\t\tif (plan) {\n'
+                              '\t\t\t\tdev_dbg(acio->dev, "refusing s2idle plan: NHI device_lock contended\\n");\n'
+                              '\t\t\t\treturn notifier_from_errno(-EBUSY);\n'
+                              '\t\t\t}\n'
+                              '\t\t\tapple_cio_pm_post_defer(acio, APPLE_CIO_PM_POST_S2IDLE);\n'
+                              '\t\t\treturn NOTIFY_DONE;\n'
+                              '\t\t}\n',
+                              ''),
     # A plan made for a port torn down for the sleep.
     'plan-for-teardown': ('!pm_suspend_no_platform() || apple_cio_sleep_tears_down(acio)',
                           '!pm_suspend_no_platform()'),
@@ -550,7 +598,7 @@ MUTATIONS = {
     # Ended only if it was asked for at entry: forgetting that keeps the plan.
     'forget-asked': ('WRITE_ONCE(acio->s2idle_asked, plan);', '(void)0;'),
     # A deep sleep's entry or end waits for the port's lock (a port restart) in this notifier.
-    'deep-entry-takes-port-lock': ('\t\tif (!pm_suspend_no_platform() || apple_cio_sleep_tears_down(acio))\n\t\t\treturn NOTIFY_DONE;\n\t\tplan = true;\n',
+    'deep-entry-takes-port-lock': ('\t\tif (!pm_suspend_no_platform() || apple_cio_sleep_tears_down(acio))\n\t\t\treturn NOTIFY_DONE;\n\t\tif (apple_cio_pm_post_busy(acio))\n\t\t\treturn notifier_from_errno(-EBUSY);\n\t\tplan = true;\n',
                                    '\t\tplan = pm_suspend_no_platform() && !apple_cio_sleep_tears_down(acio);\n'),
     'deep-end-takes-port-lock': (POST, '\t\tplan = false;\n'),
     # Behind DWC3's notifier, which then keeps the host.

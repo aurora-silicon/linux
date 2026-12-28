@@ -127,7 +127,10 @@ def main():
     parser.add_argument("--cc", default="cc")
     args = parser.parse_args()
     pci = args.source / "drivers/pci"
-    host = function(pci / "controller/pcie-apple.c",
+    driver = pci / "controller/pcie-apple-core.c"
+    if not driver.exists():  # --source: a tree from before the driver was split
+        driver = pci / "controller/pcie-apple.c"
+    host = function(driver,
                     "static bool apple_pcie_t6050_config_unavailable(")
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
     with tempfile.TemporaryDirectory() as directory:

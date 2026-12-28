@@ -572,7 +572,9 @@ def main():
         "t6040_usb2_resume",
     ], ["__t6040_can_sleep_in_place", "t6040_sleep_enter_locked",
         "apple_t6040_atcphy_dp_leaves", "t6040_sleep_enter_after_dp"])
-    program += block(states, "enum dwc3_apple_state {") + GLUE_MOCKS + functions(glue, [
+    program += block(states, "enum dwc3_apple_state {") + functions(states, [
+        "dwc3_apple_s2idle_should_stop",
+    ]) + GLUE_MOCKS + functions(glue, [
         "dwc3_apple_restart_result", "dwc3_apple_restart_resume", "dwc3_apple_sleep_stop",
         "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
         "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
@@ -605,8 +607,8 @@ def main():
                          "hw.core_reset && !hw.usb2"),
         "hdmi-dcp-leaves": ("dcp_ext_relinks(dcp) && !dcp->hdmi_hpd_irq && ", "dcp_ext_relinks(dcp) && ",
                             "not ok 4 "),
-        "refusal-is-an-error": ("\t\t\ttphy->cio_up, why);\n\t\treturn -EBUSY;",
-                                "\t\t\ttphy->cio_up, why);\n\t\ttphy->sleep_ret = -EBUSY;\n\t\treturn -EBUSY;",
+        "refusal-is-an-error": ("\t\t * setup overwrote the glue's sleep marker.\n\t\t */\n\t\treturn -EBUSY;",
+                                "\t\t * setup overwrote the glue's sleep marker.\n\t\t */\n\t\ttphy->sleep_ret = -EBUSY;\n\t\treturn -EBUSY;",
                                 "not ok 5 "),
         "crashed-link-trusted": ("\tif (ret)\n\t\ttphy->dp_leaves = false;\n", "", "not ok 6 "),
         "link-stays-announced": ("\ttphy->dp_up = false;\n\ttphy->dp_leaves = false;\n",

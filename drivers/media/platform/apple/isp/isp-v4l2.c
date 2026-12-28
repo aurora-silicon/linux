@@ -650,18 +650,13 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 	struct isp_buffer *buf =
 		container_of(vb, struct isp_buffer, vb.vb2_buf);
 	unsigned long flags;
-	bool empty;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
-	empty = list_empty(&isp->bufs_pending) &&
-		list_empty(&isp->bufs_submitted);
 	list_add_tail(&buf->link, &isp->bufs_pending);
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
-	/* Userspace can hold every vb2 buffer while the ISP uses the reserve. */
 	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
-	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue) &&
-	    (isp->discard[0] || isp_supports_p010(isp) || !empty)) {
+	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue)) {
 		if (isp->discard[0] && apple_isp_stream_broken(isp))
 			return;
 		if (isp_submit_buffers(isp, false)) {

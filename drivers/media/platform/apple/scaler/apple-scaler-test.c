@@ -3222,8 +3222,10 @@ static void asc_test_msr23_rpm_lifecycle(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(dev), 0);
 	KUNIT_EXPECT_EQ(test, obs.restarts, 0U);
 	asc_kunit_msr23_set_state(asc, true, true);
+	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_held(asc));
 	pm_runtime_put_sync_suspend(dev);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
 
 	/* Job 1 from suspended: wakes, restarts the core, and stays active for autosuspend. */
@@ -3241,11 +3243,13 @@ static void asc_test_msr23_rpm_lifecycle(struct kunit *test)
 	asc_kunit_msr23_run_work(asc, ctx);
 	KUNIT_EXPECT_EQ(test, obs.restarts, 1U);
 	KUNIT_EXPECT_EQ(test, obs.msr_runs, 2U);
+	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_TRUE(test, obs.active_at_run);
 	KUNIT_EXPECT_EQ(test, obs.finish_err, 0);
 
-	/* Idle autosuspend powers the core off; Job 3 restarts it cleanly. */
+	/* Idle autosuspend holds the core and powers it off; Job 3 restarts it cleanly. */
 	KUNIT_ASSERT_TRUE(test, asc_test_wait_rpm_suspended(dev, 1000));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
 
 	asc_kunit_msr23_run_work(asc, ctx);
@@ -3454,6 +3458,7 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, obs.finish_powered_off);
 	KUNIT_EXPECT_TRUE(test, obs.suspended_at_complete);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	obs.msr_run_fault = false;
 	obs.msr_run_err = 0;
 
@@ -3466,6 +3471,7 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, obs.finish_powered_off);
 	KUNIT_EXPECT_TRUE(test, obs.suspended_at_complete);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	obs.restart_fail = false;
 
 	/* 3. System sleep while already runtime-suspended: stays suspended, no restart. */
@@ -3483,6 +3489,7 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 	pm_runtime_get_noresume(dev);	/* mirrors dpm_prepare() */
 	KUNIT_EXPECT_EQ(test, asc_suspend(dev), 0);
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_EQ(test, asc_resume(dev), 0);
 	pm_runtime_put_noidle(dev);	/* mirrors dpm_complete() */
 	KUNIT_EXPECT_EQ(test, obs.restarts, 4U);
@@ -3493,6 +3500,7 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, pm_runtime_active(dev));
 	asc_unbind(asc);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
 }
 
@@ -3578,6 +3586,7 @@ static void asc_test_msr23_stay_on(struct kunit *test)
 	asc_kunit_msr23_run_work(asc, ctx);
 	KUNIT_EXPECT_TRUE(test, obs.finish_powered_off);
 	KUNIT_EXPECT_TRUE(test, obs.suspended_at_complete);
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	obs.msr_run_fault = false;
 	obs.msr_run_err = 0;
 	asc_kunit_msr23_run_work(asc, ctx);
@@ -3589,6 +3598,7 @@ static void asc_test_msr23_stay_on(struct kunit *test)
 	pm_runtime_get_noresume(dev);	/* mirrors dpm_prepare() */
 	KUNIT_EXPECT_EQ(test, asc_suspend(dev), 0);
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 	KUNIT_EXPECT_EQ(test, asc_resume(dev), 0);
 	pm_runtime_put_noidle(dev);	/* mirrors dpm_complete() */
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
@@ -3600,6 +3610,7 @@ static void asc_test_msr23_stay_on(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, asc_test_wait_rpm_suspended(dev, 200));
 	asc_unbind(asc);
 	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_held(asc));
 }
 
 /*
@@ -4453,6 +4464,28 @@ static void asc_test_prepare_vb2_padded(struct kunit *test)
 	}
 }
 
+/* A size above the maximum gets the maximum, up to the largest value. */
+static void asc_test_oversized_format(struct kunit *test)
+{
+	static const u32 sizes[] = { 16384, 16385, U32_MAX - 1, U32_MAX };
+
+	for (unsigned int i = 0; i < 2 * ARRAY_SIZE(sizes); i++) {
+		bool fw_fronted = i & 1;
+		u32 max = fw_fronted ? MSR23_MAX_WIDTH : 16384;
+		struct v4l2_pix_format_mplane pix = {
+			.width = sizes[i / 2],
+			.height = sizes[i / 2],
+			.pixelformat = V4L2_PIX_FMT_NV12,
+		};
+
+		KUNIT_ASSERT_EQ(test,
+				asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, fw_fronted),
+				0);
+		KUNIT_EXPECT_EQ(test, pix.width, max);
+		KUNIT_EXPECT_EQ(test, pix.height, max);
+	}
+}
+
 static void asc_test_msr23_live_selection(struct kunit *test)
 {
 	struct device *dev = kunit_device_register(test, "apple-scaler-sel");
@@ -4509,6 +4542,20 @@ static void asc_test_msr23_live_selection(struct kunit *test)
 		.target = V4L2_SEL_TGT_COMPOSE,
 		.r = { 0, 0, 1920, 1080 },
 	};
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+
+	/* A rectangle past the picture is cut to it, up to the largest values. */
+	s.r = (struct v4l2_rect){ 0, 0, U32_MAX, U32_MAX };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.width, 1920U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 1080U);
+	s.flags = V4L2_SEL_FLAG_LE;
+	s.r = (struct v4l2_rect){ S32_MAX, S32_MAX, 640, 480 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 1920 - 640);
+	KUNIT_EXPECT_EQ(test, s.r.top, 1080 - 480);
+	s.flags = 0;
+	s.r = (struct v4l2_rect){ 0, 0, 1920, 1080 };
 	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
 
 	/* Mark OUTPUT queue streaming: live crop updates must work. */
@@ -4614,6 +4661,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_prepare_output_rejects, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_vb2_padded, asc_prep_gen_params),
+	KUNIT_CASE(asc_test_oversized_format),
 	KUNIT_CASE(asc_test_msr23_live_selection),
 	{}
 };
