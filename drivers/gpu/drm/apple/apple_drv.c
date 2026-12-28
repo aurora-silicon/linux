@@ -1722,6 +1722,48 @@ static bool apple_scaling_mode_changed(struct drm_atomic_commit *state)
 	return false;
 }
 
+/*
+ * A fastset (notch twins, paced rates, virtual modes) bypasses
+ * dcp_crtc_modeset(); drop any armed FW 27 idle-cache or BLM settle state
+ * before planes commit so a cached template is never replayed across a mode
+ * or notch-origin change.
+ */
+VISIBLE_IF_KUNIT void apple_v27_fastset_invalidate_idle(struct drm_atomic_commit *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *old_cs, *new_cs;
+	struct drm_connector *conn;
+	struct drm_connector_state *old_conn, *new_conn;
+	int i;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, i) {
+		struct platform_device *pdev;
+		struct apple_dcp *dcp;
+
+		if (t8132_ext_crtc(crtc) || !old_cs->active || !new_cs->active ||
+		    drm_atomic_crtc_needs_modeset(new_cs))
+			continue;
+		if (drm_mode_equal(&old_cs->mode, &new_cs->mode) &&
+		    drm_mode_equal(dcp_crtc_phys_mode(old_cs),
+				   dcp_crtc_phys_mode(new_cs)))
+			continue;
+		pdev = to_apple_crtc(crtc)->dcp;
+		dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+		if (dcp)
+			iomfb_v27_idle_cache_invalidate(dcp);
+	}
+
+	for_each_oldnew_connector_in_state(state, conn, old_conn, new_conn, i) {
+		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
+
+		if (!dcp)
+			continue;
+		if (to_apple_connector_state(new_conn)->notch !=
+		    to_apple_connector_state(old_conn)->notch)
+			iomfb_v27_idle_cache_invalidate(dcp);
+	}
+}
+
 static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_plane *plane;
@@ -1749,6 +1791,7 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 
 	drm_atomic_helper_commit_modeset_disables(state->dev, state);
 	drm_atomic_helper_commit_modeset_enables(state->dev, state);
+	apple_v27_fastset_invalidate_idle(state);
 	drm_atomic_helper_commit_planes(state->dev, state,
 					DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	/* What a CRTC's flush did not take for its present */
