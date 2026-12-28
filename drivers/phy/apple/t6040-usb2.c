@@ -4319,6 +4319,7 @@ static int t6040_usb2_restore_early(struct device *dev)
 	tphy->usb3_up = false;
 	tphy->pipe_switched = false;
 	tphy->dp_up = false;
+	tphy->dp_leaves = false;
 	tphy->usb3_lent = t6040_dp_holds_usb3_lanes(tphy) || tphy->cio_elsewhere;
 	tphy->dp_mode_two_lanes = false;
 	tphy->dp_mode_flip = false;
