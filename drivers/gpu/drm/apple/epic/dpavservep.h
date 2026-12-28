@@ -53,6 +53,8 @@ struct dcpavserv {
 	 * so repeated GETCONNECTOR probes cannot hammer a broken AV service.
 	 */
 	struct delayed_work edid_retry_wq;
+	/* Physical Type-C unplugs while this service slot is in use, under lock. */
+	u64 edid_unplugs;
 	u64 edid_retry_epoch;
 	unsigned int edid_retries;
 	u64 edid_fail_epoch;
@@ -83,6 +85,7 @@ void dpavservep_detach(struct apple_dcp *dcp);
 int dcpavserv_edid_retry_init(struct apple_dcp *dcp);
 bool dcpavserv_edid_retry(struct apple_dcp *dcp, u64 epoch);
 void dcpavserv_edid_retry_reset(struct apple_dcp *dcp);
+void dcpavserv_edid_unplug(struct apple_dcp *dcp);
 bool dcpavserv_edid_failed(struct apple_dcp *dcp, u64 epoch);
 void dcpavserv_edid_record_failure(struct apple_dcp *dcp, u64 epoch);
 
