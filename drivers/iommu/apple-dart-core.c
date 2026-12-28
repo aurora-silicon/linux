@@ -2948,10 +2948,7 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 				 * later RETYPE fails with -EBUSY.
 				 */
 				WRITE_ONCE(stream.dart->gl2_tlbi_pending, true);
-				apple_dart_sleep_writer_put(stream.dart, gate);
-				spin_lock_irqsave(&stream.dart->managed_lock, flags);
-				stream.dart->display_writers--;
-				spin_unlock_irqrestore(&stream.dart->managed_lock, flags);
+				apple_dart_flush_writer_put(stream.dart, gate, false);
 				continue;
 			}
 			ret = ret <= 0 ? pm_runtime_resume_and_get(stream.dart->dev) : 0;
