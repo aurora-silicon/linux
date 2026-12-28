@@ -379,6 +379,10 @@ static int l2cap_sock_accept(struct socket *sock, struct socket *newsock,
 	if (err)
 		goto done;
 
+	/* The incoming channel was allocated without a socket. Mirror
+	 * l2cap_sock_alloc() so its SO_PRIORITY changes also reach HCI.
+	 */
+	set_bit(SOCK_CUSTOM_SOCKOPT, &newsock->flags);
 	newsock->state = SS_CONNECTED;
 
 	BT_DBG("new socket %p", nsk);
