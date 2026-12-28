@@ -1931,6 +1931,22 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 	return dwc3_apple_core_stop(appledwc);
 }
 
+static int dwc3_apple_phy_sleep_recover(struct dwc3_apple *appledwc)
+{
+	int ret;
+
+	lockdep_assert_held(&appledwc->lock);
+	/* TEST (J714s): the T6050 PHY's result tries the mode's start and the release again. */
+	if (appledwc->sleep_t6050)
+		return dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_RESULT);
+
+	/* Finish clears sleep_restart even if the T6040 PHY still holds reset. */
+	ret = apple_t6040_atcphy_sleep_recover(appledwc->usb2_phy);
+	if (ret == -EOPNOTSUPP)
+		ret = apple_atcphy_sleep_recover(appledwc->usb2_phy);
+	return ret;
+}
+
 static int dwc3_apple_role_set(struct dwc3_apple *appledwc, enum usb_role role)
 {
 	int ret;
@@ -1987,9 +2003,7 @@ static int dwc3_apple_role_set(struct dwc3_apple *appledwc, enum usb_role role)
 	 * Do not let teardown touch registers until the owning PHY agrees.
 	 */
 	if (appledwc->sleep_dead) {
-		ret = appledwc->sleep_t6050 ?
-			dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_RESULT) :
-			apple_t6040_atcphy_sleep_recover(appledwc->usb2_phy);
+		ret = dwc3_apple_phy_sleep_recover(appledwc);
 		if (ret < 0)
 			return -ENODEV;
 		appledwc->sleep_dead = false;
@@ -2169,16 +2183,7 @@ static int dwc3_apple_recover(struct dwc3_apple *appledwc)
 {
 	int ret;
 
-	lockdep_assert_held(&appledwc->lock);
-	/* TEST (J714s): the T6050 PHY's result tries the mode's start and the release again. */
-	if (appledwc->sleep_t6050) {
-		ret = dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_RESULT);
-	} else {
-		/* Finish clears sleep_restart even if the T6040 PHY still holds reset. */
-		ret = apple_t6040_atcphy_sleep_recover(appledwc->usb2_phy);
-		if (ret == -EOPNOTSUPP)
-			ret = apple_atcphy_sleep_recover(appledwc->usb2_phy);
-	}
+	ret = dwc3_apple_phy_sleep_recover(appledwc);
 	if (ret < 0) {
 		appledwc->sleep_dead = true;
 		dev_err(appledwc->dev, "USB host still unpowered: sleep refused (%d)\n", ret);

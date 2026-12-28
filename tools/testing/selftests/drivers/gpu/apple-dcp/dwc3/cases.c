@@ -543,7 +543,10 @@ static void late_role(void)
 	const enum usb_role roles[] = { USB_ROLE_HOST, USB_ROLE_NONE, USB_ROLE_DEVICE };
 	struct fixture f;
 
-	for (int native = 0; native < 2; native++) {
+	for (int path = 0; path < 3; path++) {
+		bool native = path == 1;
+		bool classic = path == 2;
+
 		for (unsigned int i = 0; i < ARRAY_SIZE(roles); i++) {
 			enum usb_role target = roles[i];
 
@@ -552,8 +555,10 @@ static void late_role(void)
 			f.apple.sleep_t6050 = native;
 			f.apple.sleep_role_pending = true;
 			f.apple.sleep_role = DWC3_APPLE_NO_CABLE;
+			t6040_unsupported = classic;
 			native_retries = 0;
 			phy_retries = 0;
+			atc_retries = 0;
 			reset_release = -ENODEV;
 			assert(role(&f, target) == -ENODEV);
 			assert(f.apple.sleep_dead && f.apple.sleep_t6050 == native &&
@@ -563,7 +568,8 @@ static void late_role(void)
 			assert(!f.apple.sleep_dead && !f.apple.sleep_t6050 &&
 			       !f.apple.sleep_role_pending && host_exits == 1);
 			assert(native_retries == (native ? 2 : 0) &&
-			       phy_retries == (native ? 0 : 2));
+			       phy_retries == (native ? 0 : 2) &&
+			       atc_retries == (classic ? 2 : 0));
 			assert(f.apple.state == dwc3_apple_state_for_role(target));
 			if (target != USB_ROLE_NONE) {
 				assert(starts == 1 && !role(&f, target));
@@ -573,6 +579,7 @@ static void late_role(void)
 			clean(&f);
 		}
 	}
+	t6040_unsupported = false;
 	reset_release = 0;
 	puts("PASS: live roles wait for the owning PHY and retire the old host once");
 }
