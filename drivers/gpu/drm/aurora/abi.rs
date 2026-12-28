@@ -3,7 +3,7 @@
 //! Data-driven firmware ABI profiles, LayoutBand offset relocator, and
 //! compile-time-verified wire structures (zero proc-macro codegen).
 
-use crate::chip::{ChipSpec, ClassicHandoff};
+use crate::chip::{self, ChipSpec, ClassicHandoff};
 use crate::fw_compat::FIXED_PROFILE_MIN;
 use crate::shim;
 use kernel::bindings;
@@ -240,6 +240,33 @@ pub(crate) fn select_profile(spec: &ChipSpec, version: Option<[u32; 3]>) -> &'st
             )
         }
     }
+}
+
+/// The spec and ABI profile to start this GPU with, or `None` if the booted firmware has no
+/// known layout here and the GPU must stay off.
+///
+/// `version` is the parsed release. `reported` says whether the boot loader wrote one at all: it
+/// writes 0.0.0 and "unknown" for a release it does not know, and those must not pass for a
+/// missing property, which keeps the default layout.
+pub(crate) fn select_firmware(
+    spec: &'static ChipSpec,
+    version: Option<[u32; 3]>,
+    reported: bool,
+) -> Option<(&'static ChipSpec, &'static AbiProfile)> {
+    // The parts whose layout follows the release alone. The others have a fixed layout with its
+    // own handoff check, or a firmware receipt (T8152).
+    if matches!(spec.chip_id, 0x6050 | 0x8140 | 0x8142) {
+        match version {
+            None if reported => return None,
+            // Only the T6050 InitData has the 27.3 changes.
+            Some([major, minor, _]) if spec.chip_id != 0x6050 && (major, minor) >= (27, 3) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let spec = version.map_or(spec, |ver| chip::select_sksm_for_fw(spec, ver));
+    Some((spec, select_profile(spec, version)))
 }
 
 /// Only Classic and single-ASC SKSM have a fixed minimum release. Tier 3

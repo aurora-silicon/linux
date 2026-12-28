@@ -50,11 +50,9 @@ int apple_atcphy_sleep_recover(struct phy *usb2_phy);
 /*
  * Ends a sleep that prepare took on, with the SuperSpeed side back as the mux wants it.
  * Without @kept the host was restarted; only a failure of the PHY's own then makes the
- * controller stop for later sleeps.
+ * controller stop for later sleeps. The PHY's own work does it, after a wake; the flush
+ * waits for it.
  */
-void apple_atcphy_sleep_finish(struct phy *usb2_phy, bool kept);
-
-/* The same from the PHY's work, for after a wake; the flush waits for it. */
 void apple_atcphy_sleep_finish_async(struct phy *usb2_phy, bool kept);
 /* Nonblocking admission query; the caller serializes finish requests into epochs. */
 bool apple_atcphy_sleep_finish_done(struct phy *usb2_phy);
@@ -87,10 +85,6 @@ static inline int apple_atcphy_sleep_result(struct phy *usb2_phy)
 static inline int apple_atcphy_sleep_recover(struct phy *usb2_phy)
 {
 	return -EOPNOTSUPP;
-}
-
-static inline void apple_atcphy_sleep_finish(struct phy *usb2_phy, bool kept)
-{
 }
 
 static inline void apple_atcphy_sleep_finish_async(struct phy *usb2_phy, bool kept)
@@ -182,6 +176,8 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step);
  * reset; xHCI then starts over, and the USB core reset-resumes the devices. Process context
  * only: a mode's start boots the PHY's CPU.
  *
+ * SUPPORTED: 0 if this machine's PHY can do it at all, whatever its lanes run now. Changes
+ * nothing.
  * PREPARE, before any device suspends: 0 if the port can sleep so now.
  * ENTER, once xHCI has suspended: -EBUSY, with nothing touched, if the port changed since.
  * RESULT, before xHCI resumes: 0 if the PHY never took the controller down (or already
@@ -193,6 +189,7 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step);
  * FINISH ends what PREPARE took on; a controller still in reset stays for a later RESULT.
  */
 enum apple_t6050_usb_sleep {
+	APPLE_T6050_USB_SLEEP_SUPPORTED,
 	APPLE_T6050_USB_SLEEP_PREPARE,
 	APPLE_T6050_USB_SLEEP_ENTER,
 	APPLE_T6050_USB_SLEEP_RESULT,
@@ -200,15 +197,15 @@ enum apple_t6050_usb_sleep {
 };
 int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step);
 
+#if IS_REACHABLE(CONFIG_PHY_APPLE_T6040_USB2)
 /*
  * From the display, for the DP phy of a T6040 Type-C port that it has just powered on: it powers
  * it off again in its system suspend, whatever the display then does. The port's USB host can
  * stay through a deep sleep beside such a link. Until the phy's power-off; for any other phy
- * nothing happens. Reached by symbol_get().
+ * nothing happens.
  */
 void apple_t6040_atcphy_dp_leaves(struct phy *dp_phy);
 
-#if IS_REACHABLE(CONFIG_PHY_APPLE_T6040_USB2)
 /*
  * The T6040 Type-C PHY's side of the same sleep, for a Type-C port in host mode with nothing
  * but USB on its lanes. It has no hibernation to take the controller through: it takes its
@@ -259,6 +256,10 @@ int apple_t6040_atcphy_sleep_recover(struct phy *usb2_phy);
  */
 void apple_t6040_atcphy_sleep_finish(struct phy *usb2_phy, bool kept);
 #else
+static inline void apple_t6040_atcphy_dp_leaves(struct phy *dp_phy)
+{
+}
+
 static inline int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
 	return -EOPNOTSUPP;

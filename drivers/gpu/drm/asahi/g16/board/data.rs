@@ -46,14 +46,15 @@ const NINE_ROW_LAYOUT: Layout = Layout {
 
 use super::super::fw::initdata::{Performance, Voltages, PERF_STATES, VOLTAGE_TABLES};
 
-/// Allocation-free selection, also exercised directly by the host-side source-data tests.
+/// As [`select_named`], without the name, for the host-side source-data tests.
+#[cfg(test)]
 pub(crate) fn select(
     source: &super::super::adt::perf::Source,
 ) -> core::result::Result<Performance, super::super::adt::perf::Error> {
     select_named(source).map(|(performance, _)| performance)
 }
 
-/// As [`select`], with the name of the ADT shape that matched.
+/// Allocation-free selection, with the name of the ADT shape that matched.
 pub(crate) fn select_named(
     source: &super::super::adt::perf::Source,
 ) -> core::result::Result<(Performance, &'static str), super::super::adt::perf::Error> {

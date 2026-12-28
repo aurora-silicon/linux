@@ -43,6 +43,10 @@ struct dcp_iboot_dma {
  */
 #define DCP_IBOOT_SCANOUT_BUFS 3
 
+/* A new sink's modes: how long to wait for them, and how often to look. */
+#define DCP_IBOOT_HPD_TIMEOUT_MS	10000
+#define DCP_IBOOT_HPD_POLL_MS		100
+
 struct dcp_iboot {
 	struct drm_device drm;
 	struct apple_dcp *dcp;
@@ -52,8 +56,19 @@ struct dcp_iboot {
 	bool ready;
 	bool kms_work_ready;
 	bool dormant;
+	/* The main DCP as iBoot quiesced it: to be woken, not adopted */
+	bool untouched;
 	bool s2r_stopped;
 	bool s2r_was_ready;
+	/* The CRTC is off for a sleep that leaves the DCP running (s2idle). */
+	bool s2idle_off;
+	/*
+	 * The bootloader's picture stays on a USB-C monitor until the port
+	 * driver has reported it: dcp_iboot_start_work().
+	 */
+	bool start_pending;
+	unsigned long start_deadline;
+	struct delayed_work start_work;
 	void __iomem *coproc;
 	void __iomem *coproc_psd;
 
@@ -97,6 +112,15 @@ struct dcp_iboot {
 	unsigned int nr_cmodes;
 	struct iboot_timing_mode cur_mode;
 	bool mode_set;
+	/*
+	 * The sink's modes are awaited since a plug: hpd_work looks again at
+	 * sink_next, until sink_deadline.
+	 */
+	bool sink_wait;
+	unsigned long sink_next;
+	unsigned long sink_deadline;
+	/* detect() closed the audio service of a sink that is gone */
+	bool audio_closed;
 	/* SET_MODE of cur_mode failed; the next plug sets it again */
 	bool mode_failed;
 	/* USB-C: connect the sink anew when it stopped answering */
@@ -119,6 +143,9 @@ struct dcp_iboot {
 	 */
 	struct delayed_work av_work;
 	struct delayed_work hpd_work;
+	/* The HDMI port's HPD line; when it fell, for its interrupt only. */
+	struct gpio_desc *hpd_line;
+	ktime_t hpd_fell;
 
 	struct drm_plane plane;
 	struct drm_crtc crtc;
@@ -137,16 +164,13 @@ static inline struct dcp_iboot *to_dcp_iboot(struct drm_device *drm)
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
-/* t8152_typec.c */
-void t8152_typec_register(struct device *dev);
-void t8152_typec_unregister(void);
-
 /* iomfb_iboot.c */
 int dcp_iboot_probe(struct apple_dcp *dcp);
 void dcp_iboot_remove(struct apple_dcp *dcp);
 int dcp_iboot_suspend(struct apple_dcp *dcp);
 int dcp_iboot_resume(struct apple_dcp *dcp);
 int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
+int dcp_iboot_poll_hpd(struct dcp_iboot *ib, bool again);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);
 int dcp_iboot_get_modes(struct dcp_iboot *ib);
 
@@ -173,8 +197,6 @@ int dcp_iboot_s2r_rtkit_stop(struct apple_rtkit *rtk, void __iomem *ctrl);
 int dcp_iboot_s2r_rtkit_return(struct apple_rtkit *rtk, void __iomem *ctrl);
 #endif
 #else
-static inline void t8152_typec_register(struct device *dev) { }
-static inline void t8152_typec_unregister(void) { }
 static inline int dcp_iboot_probe(struct apple_dcp *dcp) { return -ENODEV; }
 static inline void dcp_iboot_remove(struct apple_dcp *dcp) { }
 static inline int dcp_iboot_suspend(struct apple_dcp *dcp) { return 0; }

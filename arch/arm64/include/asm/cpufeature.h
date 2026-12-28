@@ -1078,6 +1078,17 @@ static inline bool cpu_has_bti(void)
 					    &id_aa64pfr1_override);
 }
 
+static inline bool cpu_has_mte(void)
+{
+	if (!IS_ENABLED(CONFIG_ARM64_MTE))
+		return false;
+
+	return arm64_apply_feature_override(read_cpuid(ID_AA64PFR1_EL1),
+					    ID_AA64PFR1_EL1_MTE_SHIFT, 4,
+					    &id_aa64pfr1_override) >=
+	       ID_AA64PFR1_EL1_MTE_MTE2;
+}
+
 static inline bool cpu_has_pac(void)
 {
 	u64 isar1, isar2;

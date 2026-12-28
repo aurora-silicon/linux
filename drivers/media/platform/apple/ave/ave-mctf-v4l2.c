@@ -405,6 +405,8 @@ static int ave_mctf_submit(struct ave_ctx *ctx)
 	dst = v4l2_m2m_dst_buf_remove(m2m);
 	src->sequence = ctx->src_sequence++;
 	first = !sess->frames;
+	/* Paired MCTF frames run two full-frame passes. */
+	ave_perf_frame(ctx, first ? 1 : 2);
 	pair_faults = apple_ave_dma_fault_count(ctx->ave->dma_faults);
 	sess->mctf_companion_faulted = false;
 	ret = ave_mctf_cmd_process(ctx, 0, src, first ? dst : NULL, !first);

@@ -17,6 +17,7 @@
 #include <linux/kexec.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/mfd/syscon.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -38,8 +39,10 @@
 #include "shim.h"
 
 /* The state word of a PMGR power domain, as pmgr-pwrstate has it. */
+#define SEP_PS_AUTO_ENABLE	BIT(28)
 #define SEP_PS_DEV_DISABLE	BIT(10)
 #define SEP_PS_ACTUAL		GENMASK(7, 4)
+#define SEP_PS_TARGET		GENMASK(3, 0)
 
 /*
  * After its sleep request, the enclave has gone down: DEV_DISABLE where its firmware sets
@@ -153,6 +156,34 @@ static struct notifier_block sep_reboot_nb = {
 	.notifier_call = sep_reboot_notify,
 };
 
+/*
+ * Asked before a deep sleep starts, while it can still become s2idle. The lock keeps an unbind
+ * from freeing what @sep_pm_silent uses while it waits for the enclave.
+ */
+static bool (*sep_pm_silent)(void);
+static DEFINE_MUTEX(sep_pm_silent_lock);
+
+static bool sep_pm_deep_vetoed(struct device *dev)
+{
+	guard(mutex)(&sep_pm_silent_lock);
+	return sep_pm_silent && sep_pm_silent();
+}
+
+int sep_pm_veto_register(void *ptr, bool (*silent)(void))
+{
+	scoped_guard(mutex, &sep_pm_silent_lock)
+		sep_pm_silent = silent;
+
+	return devm_apple_sleep_deep_veto(ptr, sep_pm_deep_vetoed);
+}
+
+/* Returns only once the enclave isn't being asked any more. */
+void sep_pm_veto_unregister(void)
+{
+	guard(mutex)(&sep_pm_silent_lock);
+	sep_pm_silent = NULL;
+}
+
 /* The enclave's own domain is the first one its node lists. */
 static int sep_pm_domain(struct device *dev, struct regmap **regmap, u32 *offset)
 {
@@ -200,8 +231,8 @@ int sep_pm_wait_gated(void *ptr, unsigned int timeout_ms)
 int sep_pm_clear_dev_disable(void *ptr)
 {
 	struct regmap *regmap;
-	u32 offset, val;
-	int ret;
+	u32 offset, val, target;
+	int ret, poll_ret;
 
 	ret = sep_pm_domain(ptr, &regmap, &offset);
 	if (ret)
@@ -211,7 +242,23 @@ int sep_pm_clear_dev_disable(void *ptr)
 	if (ret || !(val & SEP_PS_DEV_DISABLE))
 		return ret;
 
-	return regmap_write(regmap, offset, val & ~SEP_PS_DEV_DISABLE);
+	target = FIELD_GET(SEP_PS_TARGET, val);
+	ret = regmap_write(regmap, offset, val & ~SEP_PS_DEV_DISABLE);
+	if (ret || !target || (val & SEP_PS_AUTO_ENABLE))
+		return ret;
+
+	poll_ret = read_poll_timeout(regmap_read, ret,
+				     ret || FIELD_GET(SEP_PS_ACTUAL, val) == target,
+				     10, 50 * USEC_PER_MSEC, false,
+				     regmap, offset, &val);
+	if (ret)
+		return ret;
+	if (poll_ret)
+		dev_warn(ptr,
+			 "SEP power domain stayed at %#x after clearing DEV_DISABLE\n",
+			 val);
+
+	return 0;
 }
 
 /* The enclave's DART, the first one its node lists, with a reference held. */

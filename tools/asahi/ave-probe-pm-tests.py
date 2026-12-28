@@ -43,17 +43,16 @@ struct dev_pm_domain_attach_data {
 #define DMA_BIT_MASK(x) ((UINT64_C(1) << (x)) - 1)
 #define IS_ERR(x) ((uintptr_t)(x) >= (uintptr_t)-4095)
 #define PTR_ERR(x) ((int)(intptr_t)(x))
-static const char *const ave_pd_names[] = {"dma", "pipe4", "pipe5", "me0", "me1", "perf"};
-static const char *const ave_core_pd_names[] = {"core", "perf"};
+static const char *const ave_pd_names[] = {"dma", "pipe4", "pipe5", "me0", "me1"};
+static const char *const ave_core_pd_names[] = {"core"};
 /* Whether the node lists "core" (T8152) and/or the optional "perf" domain. */
 static bool has_core, has_perf;
+static unsigned perf_attaches;
 static int of_property_match_string(const void *np, const char *prop, const char *str)
 {
     (void)np; (void)prop;
     if (!strcmp(str, "core"))
         return has_core ? 0 : -61;
-    if (!strcmp(str, "perf"))
-        return has_perf ? (has_core ? 1 : 5) : -61;
     return -61;
 }
 static struct ave_dev context;
@@ -76,13 +75,12 @@ static int dma_set_mask_and_coherent(struct device *d, uint64_t mask)
 static int devm_pm_domain_attach_list(struct device *d,
     const struct dev_pm_domain_attach_data *data, void **list)
 {
-    unsigned want = has_core ? (has_perf ? 2U : 1U) : (has_perf ? 6U : 5U);
+    unsigned want = has_core ? 1U : 5U;
     assert(!d->enabled && d->suspended);
     assert(data->num_pd_names == want && data->pd_flags == PD_FLAG_DEV_LINK_ON);
-    if (has_core)
-        assert(data->pd_names[0][0] == 'c' && (!has_perf || data->pd_names[1][0] == 'p'));
-    else
-        assert(data->num_pd_names < 6 || data->pd_names[5][0] == 'p');
+    /* A supplier is on whenever the encoder is, and the floor must not be. */
+    for (unsigned n = 0; n < want; n++)
+        assert(strcmp(data->pd_names[n], "perf"));
     assert(!*list);
     if (attach_error) return attach_error;
     /* One virtual device per domain plus the two preactivated DART supplier links. */
@@ -113,7 +111,7 @@ static int devm_pm_runtime_enable(struct device *d)
 }
 static int ave_fw_probe(struct ave_dev *a)
 {
-    unsigned pds = has_core ? (has_perf ? 2U : 1U) : (has_perf ? 6U : 5U);
+    unsigned pds = has_core ? 1U : 5U;
     unsigned want = a->dev->pm_domain ? 2U : (pds + 2U);
     assert(!a->dev->enabled && a->dev->supplier_refs == want);
     fw_probes++;
@@ -140,6 +138,13 @@ static void ave_debugfs_init(struct ave_dev *a) { (void)a; }
 static void device_enable_async_suspend(struct device *d) { (void)d; }
 static int ave_map_darts(struct ave_dev *a) { (void)a; return 0; }
 static int ave_attach_dma_faults(struct ave_dev *a) { (void)a; return 0; }
+static int ave_attach_perf(struct ave_dev *a)
+{
+    assert(!a->dev->enabled && !a->dev->pm_domain);
+    if (has_perf)
+        perf_attaches++;
+    return 0;
+}
 '''
 
 CASES = r'''
@@ -148,7 +153,7 @@ static void reset(struct platform_device *p)
     *p = (struct platform_device){.dev.suspended = true};
     context = (struct ave_dev){0};
     attach_error = state_error = enable_error = fw_error = register_error = 0;
-    registrations = fw_probes = fw_removes = state_updates = 0;
+    registrations = fw_probes = fw_removes = state_updates = perf_attaches = 0;
 }
 int main(void)
 {
@@ -156,7 +161,7 @@ int main(void)
     reset(&p);
     assert(ave_probe(&p) == 0);
     assert(state_updates == 1 && registrations == 1 && fw_probes == 1);
-    assert(p.dev.suspended && !p.dev.supplier_refs);
+    assert(p.dev.suspended && !p.dev.supplier_refs && !perf_attaches);
     reset(&p);
     attach_error = -EIO;
     assert(ave_probe(&p) == -EIO);
@@ -177,11 +182,11 @@ int main(void)
     register_error = -EIO;
     assert(ave_probe(&p) == -EIO);
     assert(!p.dev.supplier_refs && fw_removes == 1);
-    /* A node with the optional performance floor attaches it with the rest, and it is idle too. */
+    /* The optional performance floor is attached on its own, not as a supplier. */
     reset(&p);
     has_perf = true;
     assert(ave_probe(&p) == 0);
-    assert(!p.dev.supplier_refs);
+    assert(!p.dev.supplier_refs && perf_attaches == 1);
     has_perf = false;
     /* A single-domain node (T8152) already has dev->pm_domain attached by the core. */
     reset(&p);
@@ -189,12 +194,12 @@ int main(void)
     p.dev.supplier_refs = 2;
     assert(ave_probe(&p) == 0);
     assert(!context.pd_list && state_updates == 1 && !p.dev.supplier_refs);
-    /* A T8152 node with "core" + "perf" attaches both and starts suspended. */
+    /* The same for a T8152 node with "core" + "perf". */
     reset(&p);
     has_core = true;
     has_perf = true;
     assert(ave_probe(&p) == 0);
-    assert(context.pd_list && state_updates == 1 && !p.dev.supplier_refs);
+    assert(context.pd_list && state_updates == 1 && !p.dev.supplier_refs && perf_attaches == 1);
     has_core = false;
     has_perf = false;
     puts("AVE probe PM: idle suppliers, immediate use, 10 cycles, 5 error paths, perf, core+perf and single-domain passed");

@@ -61,6 +61,8 @@ struct avd_frame {
 	/* Tagged VP event and CPU codec callback, independent of PP retirement. */
 	bool vp_done;
 	bool vp_retired;
+	/* Omit AVDQ_FLAG_VP_DONE when no other frame can overlap VP with PP. */
+	bool skip_vp_done;
 	/* VP to PP instruction FIFO for this frame (open backends). */
 	dma_addr_t fifo_iova;
 	/*

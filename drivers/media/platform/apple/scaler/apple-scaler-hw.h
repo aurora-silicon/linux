@@ -251,6 +251,8 @@ int asc_runtime_resume(struct device *dev);
 int asc_force_suspend(struct device *dev);
 int asc_suspend(struct device *dev);
 int asc_resume(struct device *dev);
+unsigned int asc_ase_off_left_us(ktime_t off_at, ktime_t now);
+int asc_watch_ase(struct device *dev, struct device *ase_dev);
 int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	      const struct msr23_job *job,
 	      struct vb2_buffer *src, struct vb2_buffer *dst);
@@ -260,6 +262,7 @@ struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 bool fw_fronted, void __iomem *regs,
 					 resource_size_t regs_size);
 void asc_kunit_free_dev(struct apple_scaler *asc);
+void asc_kunit_stay_on(struct apple_scaler *asc);
 struct v4l2_device *asc_kunit_v4l2_dev(struct apple_scaler *asc);
 struct mutex *asc_kunit_lock(struct apple_scaler *asc);
 struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc);
@@ -282,6 +285,7 @@ int asc_kunit_msr23_prepare_job(struct apple_scaler_ctx *ctx,
 				struct msr23_job *job);
 void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool started);
 bool asc_kunit_msr23_started(struct apple_scaler *asc);
+bool asc_kunit_msr23_held(struct apple_scaler *asc);
 void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 #endif
 

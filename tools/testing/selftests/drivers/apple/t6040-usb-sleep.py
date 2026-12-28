@@ -1619,7 +1619,8 @@ def main():
         program += functions(glue, ["dwc3_apple_t6050_wants_keep"])
     program += functions(glue, [
         "dwc3_apple_phy_sleep_recover",
-        "dwc3_usb_role_switch_set", "dwc3_apple_role_locked", "dwc3_usb_role_switch_get",
+        "dwc3_apple_role_set", "dwc3_usb_role_switch_set",
+        "dwc3_apple_role_locked", "dwc3_apple_role_get", "dwc3_usb_role_switch_get",
         "dwc3_apple_sleep_role",
         "dwc3_apple_tunnel_keep", "dwc3_apple_tunnel_resume",
         "dwc3_apple_tunnel_host_live", "dwc3_apple_tunnel_done",
@@ -1632,7 +1633,7 @@ def main():
         "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
         "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
         "dwc3_apple_sleep_prepare_work", "dwc3_apple_pm_prepare", "dwc3_apple_suspend",
-    ], ["dwc3_apple_role_set", "dwc3_apple_role_get"])
+    ])
     program += functions(glue, ["dwc3_apple_ss_check"])
     program += "#undef dwc3_apple_init\n#define dwc3_apple_init(a,s) dwc3_apple_start_after_sleep(a,s)\n"
     program += functions(glue, ["dwc3_apple_hub_present", "dwc3_apple_hub_check"])
@@ -1771,8 +1772,8 @@ def main():
                          "hw.core_reset && !hw.usb2"),
         "hdmi-dcp-leaves": ("dcp_ext_relinks(dcp) && !dcp->hdmi_hpd_irq && ", "dcp_ext_relinks(dcp) && ",
                             "not ok 4 "),
-        "refusal-is-an-error": ("\t\t\ttphy->cio_up, why);\n\t\treturn -EBUSY;",
-                                "\t\t\ttphy->cio_up, why);\n\t\ttphy->sleep_ret = -EBUSY;\n\t\treturn -EBUSY;",
+        "refusal-is-an-error": ("\t\t * setup overwrote the glue's sleep marker.\n\t\t */\n\t\treturn -EBUSY;",
+                                "\t\t * setup overwrote the glue's sleep marker.\n\t\t */\n\t\ttphy->sleep_ret = -EBUSY;\n\t\treturn -EBUSY;",
                                 "not ok 5 "),
         "crashed-link-trusted": ("\tif (ret)\n\t\ttphy->dp_leaves = false;\n", "", "not ok 6 "),
         "link-stays-announced": ("\ttphy->dp_up = false;\n\ttphy->dp_leaves = false;\n",

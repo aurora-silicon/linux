@@ -1277,10 +1277,6 @@ impl Firmware {
     /// (`compute_interval()`). An aborted
     /// receipt omits only the writes firmware does not make for an aborted command,
     /// after the recovery grace period and its queue/pipe/stage passed proof.
-    pub(crate) fn retired(&mut self) -> Result<Retirement> {
-        self.retired_at(0)
-    }
-
     fn retired_at(&mut self, index: usize) -> Result<Retirement> {
         match self.retired_snapshot_at(index) {
             // A changing packed receipt is not an authenticated firmware failure.
@@ -1289,8 +1285,14 @@ impl Firmware {
         }
     }
 
-    /// Inspects the oldest compute flight per pipe and oldest render flight independently so any
-    /// pipe/class can retire as soon as its hardware receipt settles without waiting on another.
+    /// [`Self::retired_at`] for the oldest flight, for the host tests.
+    #[cfg(test)]
+    pub(crate) fn retired(&mut self) -> Result<Retirement> {
+        self.retired_at(0)
+    }
+
+    /// [`Self::retired_flight_classes`] over every pipe and class, for the host tests.
+    #[cfg(test)]
     pub(crate) fn retired_flight(&mut self) -> Result<Option<(usize, Retirement)>> {
         let (mut check_compute, mut check_render) = (
             [true; super::hw::sizes::COMPUTE_PIPES],
@@ -1299,8 +1301,10 @@ impl Firmware {
         self.retired_flight_classes(&mut check_compute, &mut check_render)
     }
 
-    /// Like [`Self::retired_flight`], skipping pipes/classes that are inactive or already known
-    /// pending in the current [`Self::retire_once`] pass and never polling a mixed flight twice.
+    /// Inspects the oldest compute flight per pipe and oldest render flight independently so any
+    /// pipe/class can retire as soon as its hardware receipt settles without waiting on another.
+    /// Skips pipes/classes that are inactive or already known pending in the current
+    /// [`Self::retire_once`] pass and never polls a mixed flight twice.
     fn retired_flight_classes(
         &mut self,
         check_compute: &mut [bool; super::hw::sizes::COMPUTE_PIPES],
@@ -1361,10 +1365,6 @@ impl Firmware {
             }
         }
         Ok(None)
-    }
-
-    fn retired_snapshot(&mut self) -> Result<Retirement> {
-        self.retired_snapshot_at(0)
     }
 
     fn retired_snapshot_at(&mut self, index: usize) -> Result<Retirement> {
