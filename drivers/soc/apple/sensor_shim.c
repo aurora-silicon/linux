@@ -767,9 +767,12 @@ static int sep_sensor_irq_available_locked(void)
 
 /* Clear any stale signal before a capture so the next wait reflects a fresh
  * data-ready edge, not a leftover from the previous frame. */
-static void sep_sensor_irq_arm_locked(struct sep_sensor_lifetime *sensor)
+static void sep_sensor_irq_arm_sensor(struct sep_sensor_lifetime *sensor,
+				      bool irq_ready)
 {
-	if (sep_drdy_irq >= 0)
+	if (sep_sensor_awake_locked(sensor))
+		return;
+	if (irq_ready)
 		sep_sensor_drdy_drain_locked(sensor);
 }
 
@@ -1004,7 +1007,7 @@ void sep_sensor_irq_arm(void)
 
 	if (!sensor)
 		return;
-	sep_sensor_irq_arm_locked(sensor);
+	sep_sensor_irq_arm_sensor(sensor, sep_drdy_irq >= 0);
 	sep_unlock_sensor(sensor);
 }
 
