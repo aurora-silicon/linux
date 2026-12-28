@@ -662,12 +662,63 @@ static void apple_mcc_test_turn_off_and_boot_dma_lost(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 4U);
 }
 
+static void apple_mcc_test_t6000_dcs_pg(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	unsigned int ch;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-t6000-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->dcs_amcc_pg = true;
+	mcc->nr_dcs_ctl = 16;
+	for (ch = 0; ch < 16; ch++)
+		ctx->dcs_ctl_val[ch] = 0x07070100U;
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+
+	apple_mcc_dcs_pg_enable(mcc, true);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < 16; ch++)
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07071100U);
+
+	/* Sleep/resume are no-ops because sleep-t6000 saves and restores DCS_CTL. */
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+
+#ifdef CONFIG_HIBERNATION
+	kunit_activate_static_stub(test, apple_mcc_restored_cold,
+				   apple_mcc_test_restored_cold);
+	ctx->restored_cold = 1;
+	ctx->dcs_ctl_val[15] = 0x07070100U;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[15], 0x07071100U);
+#endif
+
+	/* Unbind/shutdown restores only BIT(12), preserving other bits. */
+	ctx->dcs_ctl_val[0] |= BIT(4);
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070110U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[15], 0x07070100U);
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
 	KUNIT_CASE(apple_mcc_test_not_ready),
 	KUNIT_CASE(apple_mcc_test_t8103_dcs_lp),
 	KUNIT_CASE(apple_mcc_test_t8132_dcs_pg),
+	KUNIT_CASE(apple_mcc_test_t6000_dcs_pg),
 	KUNIT_CASE(apple_mcc_test_t8132_s2idle_slc),
 	KUNIT_CASE(apple_mcc_test_t8132_hibernation_restore),
 	KUNIT_CASE(apple_mcc_test_t6030_planes),
