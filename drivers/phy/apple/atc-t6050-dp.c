@@ -1844,20 +1844,23 @@ int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep ste
 	switch (step) {
 	case APPLE_T6050_USB_SLEEP_SUPPORTED:
 		return t6050_usb_sleep_supported() ? 0 : -EOPNOTSUPP;
+	case APPLE_T6050_USB_SLEEP_CHECK:
 	case APPLE_T6050_USB_SLEEP_PREPARE: {
 		if (!t6050_usb_sleep_supported())
 			return -EOPNOTSUPP;
 		guard(mutex)(&dp->lock);
 		if (dp->usb_sleep_down || dp->usb_sleep_reset_tried)
 			return -EBUSY;
-		dp->usb_sleep = false;
+		if (step == APPLE_T6050_USB_SLEEP_PREPARE)
+			dp->usb_sleep = false;
 		if (dp->s2idle_frozen || dp->faulted || dp->combo_mode != COMBO_USB ||
 		    !dp->usb_prepared || dp->enabled || dp->cio_prepared ||
 		    !dp->controller_active || dp->pipe_tunnel || dp->cio_sleep ||
 		    dp->cio_usb_kept ||
 		    dp->orientation == TYPEC_ORIENTATION_NONE)
 			return -EBUSY;
-		dp->usb_sleep = true;
+		if (step == APPLE_T6050_USB_SLEEP_PREPARE)
+			dp->usb_sleep = true;
 		return 0;
 	}
 	case APPLE_T6050_USB_SLEEP_ENTER:
@@ -2190,6 +2193,8 @@ static void t6050_dp_usb_sleep_prepare_test(struct kunit *test)
 	dp->usb_sleep = true;
 	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_SUPPORTED),
 			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CHECK),
+			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_TRUE(test, dp->usb_sleep);
@@ -2199,9 +2204,20 @@ static void t6050_dp_usb_sleep_prepare_test(struct kunit *test)
 				   t6050_dp_test_usb_sleep_supported);
 	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_SUPPORTED),
 			0);
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CHECK), 0);
 	KUNIT_EXPECT_FALSE(test, dp->usb_sleep);
+	dp->pipe_tunnel = true;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CHECK),
+			-EBUSY);
+	KUNIT_EXPECT_FALSE(test, dp->usb_sleep);
+	dp->pipe_tunnel = false;
 	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE), 0);
 	KUNIT_EXPECT_TRUE(test, dp->usb_sleep);
+	dp->pipe_tunnel = true;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_CHECK),
+			-EBUSY);
+	KUNIT_EXPECT_TRUE(test, dp->usb_sleep);
+	dp->pipe_tunnel = false;
 
 	/* The cable went away before a second prepare. */
 	dp->orientation = TYPEC_ORIENTATION_NONE;

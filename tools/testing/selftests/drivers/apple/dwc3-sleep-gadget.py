@@ -266,6 +266,7 @@ static bool s2idle_stop;
 #define dev_info(d, ...) ((void)(d))
 static bool mutex_trylock(int *l) { if (*l) return false; *l = 1; return true; }
 static bool apple_t6050_sleep_described(void) { return false; }
+static bool dwc3_apple_t6050_wants_keep(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *a) { (void)a; return false; }
 static int dwc3_apple_disk_in_use(struct device *d, void *data)
 { (void)d; (void)data; assert(0); return 0; }

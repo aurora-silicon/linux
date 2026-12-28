@@ -188,7 +188,7 @@ struct dwc3_apple {
 #define DWC3_APPLE_SLEEP_GUID 0x534c5045
 #define APPLE_ATCPHY_SLEEP_POWER_LOST 1
 enum { APPLE_T6050_USB_SLEEP_SUPPORTED, APPLE_T6050_USB_SLEEP_PREPARE, APPLE_T6050_USB_SLEEP_ENTER,
-       APPLE_T6050_USB_SLEEP_RESULT, APPLE_T6050_USB_SLEEP_FINISH };
+       APPLE_T6050_USB_SLEEP_RESULT, APPLE_T6050_USB_SLEEP_FINISH, APPLE_T6050_USB_SLEEP_CHECK };
 static const typeof(*((struct dwc3_apple *)0)->hw) t6040_hw;
 static struct platform_device xhci;
 static struct device glue_dev;
@@ -342,6 +342,10 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step)
     assert(a == &A);
     if (step == APPLE_T6050_USB_SLEEP_SUPPORTED)
         return native_supported ? 0 : -EOPNOTSUPP;
+    if (step == APPLE_T6050_USB_SLEEP_CHECK) {
+        assert(!a->lock);
+        return !native_supported ? -EOPNOTSUPP : router_present ? -EBUSY : 0;
+    }
     assert(step == APPLE_T6050_USB_SLEEP_PREPARE);
     native_prepares++;
     return -EBUSY;
@@ -1157,8 +1161,17 @@ int main(void)
         restarts = tunnel_reads = 0;
         /* Opt in before the worker, or only once the tunnel is kept. */
         t6050_sleep_keep = scenario == 6 || scenario == 7 || scenario == 9;
-        block_disk.openers = scenario == 6;
-        other_disk.openers = scenario == 7;
+        if (scenario == 6 || scenario == 7) {
+            block_disk.openers = scenario == 6;
+            other_disk.openers = scenario == 7;
+            tunnel_requests = 0;
+            if (!dwc3_apple_vetoes_deep(&glue_dev) ||
+                dwc3_apple_sleep_prepare_work(&A) != -EBUSY || tunnel_requests ||
+                A.sleep_tunnel || lost || A.dwc.xhci != &xhci)
+                failed = true;
+            t6050_sleep_keep = false;
+            continue;
+        }
         if (dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel)
             failed = true;
         block_disk.openers |= scenario == 1 || scenario == 4;
@@ -1696,10 +1709,13 @@ def main():
                                 "if (false &&", "not ok 28 "),
         "native-exempts-tunnel": ("if (READ_ONCE(appledwc->sleep_tunnel)) {\n\t\tbool busy;",
                                   "if (READ_ONCE(appledwc->sleep_tunnel) && "
-                                  "!dwc3_apple_t6050_can_keep(appledwc)) {\n\t\tbool busy;",
+                                  "!dwc3_apple_t6050_wants_keep(appledwc)) {\n\t\tbool busy;",
                                   "not ok 23 "),
-        "late-tunnel-unchecked": ("if (!dwc3_apple_t6050_can_keep(appledwc) && appledwc->dwc.xhci &&",
-                                  "if (false &&", "not ok 21 "),
+        "native-on-tunnel": ("!dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_CHECK)",
+                             "!dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_SUPPORTED)",
+                             "not ok 23 "),
+        "late-tunnel-unchecked": ("if (appledwc->dwc.xhci &&\n\t\t\t    dwc3_apple_disk_in_use(",
+                                  "if (false && dwc3_apple_disk_in_use(", "not ok 21 "),
         "late-disk-unchecked": ("if (appledwc->state == DWC3_APPLE_HOST && appledwc->dwc.xhci &&",
                                 "if (false &&", "not ok 10 "),
         # The veto asks whether the PHY could go down now, with the monitor still on.

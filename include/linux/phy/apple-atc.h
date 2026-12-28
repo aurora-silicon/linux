@@ -194,6 +194,8 @@ enum apple_t6050_usb_sleep {
 	APPLE_T6050_USB_SLEEP_ENTER,
 	APPLE_T6050_USB_SLEEP_RESULT,
 	APPLE_T6050_USB_SLEEP_FINISH,
+	/* Check native USB retention without taking a sleep token. */
+	APPLE_T6050_USB_SLEEP_CHECK,
 };
 int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step);
 
