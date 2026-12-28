@@ -1228,9 +1228,7 @@ next_iter:
 			fib6_nsiblings++;
 		}
 		BUG_ON(fib6_nsiblings != rt->fib6_nsiblings);
-		rcu_read_lock();
 		rt6_multipath_rebalance(temp_sibling);
-		rcu_read_unlock();
 	}
 
 	/*
@@ -1274,9 +1272,7 @@ add:
 						   sibling->fib6_nsiblings - 1);
 				WRITE_ONCE(rt->fib6_nsiblings, 0);
 				list_del_rcu(&rt->fib6_siblings);
-				rcu_read_lock();
 				rt6_multipath_rebalance(next_sibling);
-				rcu_read_unlock();
 				return err;
 			}
 		}
@@ -1442,6 +1438,13 @@ int fib6_add(struct fib6_node *root, struct fib6_info *rt,
 	}
 	if (!allow_create && !replace_required)
 		pr_warn("RTM_NEWROUTE with no NLM_F_CREATE or NLM_F_REPLACE\n");
+
+	if (!rt->nh &&
+	    dev_get_by_index_rcu(info->nl_net, rt->fib6_nh->fib_nh_oif) !=
+	    rt->fib6_nh->fib_nh_dev) {
+		NL_SET_ERR_MSG(extack, "Nexthop device has been removed");
+		return -ENODEV;
+	}
 
 	fn = fib6_add_1(info->nl_net, table, root,
 			&rt->fib6_dst.addr, rt->fib6_dst.plen,
