@@ -1,0 +1,135 @@
+[
+    {
+        "ArchStdEvent": "L1D_CACHE_REFILL"
+    },
+    {
+        "ArchStdEvent": "L1D_CACHE"
+    },
+    {
+        "ArchStdEvent": "L1I_CACHE"
+    },
+    {
+        "ArchStdEvent": "L1D_CACHE_LMISS_RD"
+    },
+    {
+        "ArchStdEvent": "L1D_CACHE_RD"
+    },
+    {
+        "ArchStdEvent": "L1I_CACHE_LMISS"
+    },
+    {
+        "EventCode": "0x05a2",
+        "EventName": "L1D_CACHE_MISS_ST",
+        "BriefDescription": "Stores that missed the L1 data cache."
+    },
+    {
+        "EventCode": "0x05a3",
+        "EventName": "L1D_CACHE_MISS_LD",
+        "BriefDescription": "Loads that missed the L1 data cache."
+    },
+    {
+        "EventCode": "0x05a8",
+        "EventName": "L1D_CACHE_WRITEBACK",
+        "BriefDescription": "Modified lines the L1 data cache wrote back towards the cluster's L2 cache."
+    },
+    {
+        "EventCode": "0x08af",
+        "EventName": "LD_SRC_STORE_NONSPEC",
+        "BriefDescription": "Retired loads that got at least part of their data from older stores not yet in the L1 data cache."
+    },
+    {
+        "EventCode": "0x08b0",
+        "EventName": "LD_SRC_PL2_CACHE_NONSPEC",
+        "BriefDescription": "Retired loads whose data came from the core's private L2 cache. Only some cores have one."
+    },
+    {
+        "EventCode": "0x08b1",
+        "EventName": "LD_SRC_LL_CACHE_NONSPEC",
+        "BriefDescription": "Retired loads whose data came from the cluster's shared L2 cache."
+    },
+    {
+        "EventCode": "0x08b2",
+        "EventName": "LD_SRC_CORE_SAMECLUSTER_NONSPEC",
+        "BriefDescription": "Retired loads whose data came from another core of the same cluster."
+    },
+    {
+        "EventCode": "0x08b3",
+        "EventName": "LD_SRC_OTHERCLUSTER_NONSPEC",
+        "BriefDescription": "Retired loads whose data came from another cluster."
+    },
+    {
+        "EventCode": "0x08b4",
+        "EventName": "LD_SRC_OTHERCLUSTER_OTHERDIE_NONSPEC",
+        "BriefDescription": "Retired loads whose data came from a cluster on the other die. A subset of LD_SRC_OTHERCLUSTER_NONSPEC."
+    },
+    {
+        "EventCode": "0x08b9",
+        "EventName": "LD_SRC_MEMSYS_NONSPEC",
+        "BriefDescription": "Retired loads whose data came from the system level cache or from DRAM."
+    },
+    {
+        "EventCode": "0x08ba",
+        "EventName": "LD_SRC_MEMSYS_OTHERDIE_NONSPEC",
+        "BriefDescription": "Retired loads whose data came from the system level cache or DRAM of the other die. A subset of LD_SRC_MEMSYS_NONSPEC."
+    },
+    {
+        "EventCode": "0x08bf",
+        "EventName": "L1D_CACHE_MISS_LD_NONSPEC",
+        "BriefDescription": "Retired loads that missed the L1 data cache."
+    },
+    {
+        "EventCode": "0x08c0",
+        "EventName": "L1D_CACHE_MISS_ST_NONSPEC",
+        "BriefDescription": "Retired stores that missed the L1 data cache."
+    },
+    {
+        "EventCode": "0x0916",
+        "EventName": "PL2_CACHE_ACCESS_MMU",
+        "BriefDescription": "Private L2 cache accesses by page table walks."
+    },
+    {
+        "EventCode": "0x0917",
+        "EventName": "PL2_CACHE_MISS_MMU",
+        "BriefDescription": "Private L2 cache misses by page table walks."
+    },
+    {
+        "EventCode": "0x0918",
+        "EventName": "PL2_CACHE_ACCESS_INSTRUCTION",
+        "BriefDescription": "Private L2 cache accesses by instruction fetches."
+    },
+    {
+        "EventCode": "0x0919",
+        "EventName": "PL2_CACHE_MISS_INSTRUCTION",
+        "BriefDescription": "Private L2 cache misses by instruction fetches."
+    },
+    {
+        "EventCode": "0x091a",
+        "EventName": "PL2_CACHE_ACCESS_LD",
+        "BriefDescription": "Private L2 cache accesses by loads."
+    },
+    {
+        "EventCode": "0x091b",
+        "EventName": "PL2_CACHE_MISS_LD",
+        "BriefDescription": "Private L2 cache misses by loads."
+    },
+    {
+        "EventCode": "0x091c",
+        "EventName": "PL2_CACHE_ACCESS_ST",
+        "BriefDescription": "Private L2 cache accesses by stores."
+    },
+    {
+        "EventCode": "0x091d",
+        "EventName": "PL2_CACHE_MISS_ST",
+        "BriefDescription": "Private L2 cache misses by stores."
+    },
+    {
+        "EventCode": "0x091e",
+        "EventName": "PL2_CACHE_ACCESS",
+        "BriefDescription": "Private L2 cache accesses of any kind."
+    },
+    {
+        "EventCode": "0x091f",
+        "EventName": "PL2_CACHE_MISS",
+        "BriefDescription": "Private L2 cache misses of any kind."
+    }
+]

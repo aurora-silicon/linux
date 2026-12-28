@@ -179,7 +179,8 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1752 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&cio_psd88>;
-			apple,dma-range = <0x100 0x80000000 0x0 0x7ff00000>;
+			/* Match ports 0, 1 and 3: keep DMA below 4 GiB. */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7ff00000>;
 		};
 
 		usb4_2_pcie: pcie@1c70000000 {

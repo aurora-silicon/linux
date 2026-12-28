@@ -486,7 +486,7 @@ static unsigned int run_case(const char *name, const char *live_path,
 	struct of_changeset cs = { 0 };
 	unsigned int changed = 0;
 
-	CHECK(t8132_pmgr_policy(&cs, &changed, !native) == 0);
+	CHECK(t8132_pmgr_policy(&cs, &changed) == 0);
 	CHECK(changed == cs.count);
 	unsigned int staged = cs.count;
 
@@ -512,7 +512,7 @@ static unsigned int run_case(const char *name, const char *live_path,
 }
 
 #ifdef CORRECTED
-static void run_acio(const char *path, bool legacy, bool explicit_status)
+static void run_acio(const char *path, bool explicit_status)
 {
 	struct of_changeset cs = { 0 };
 	unsigned int changed = 0;
@@ -551,19 +551,19 @@ static void run_acio(const char *path, bool legacy, bool explicit_status)
 	set_property(domains[0][0], "status", "okay", sizeof("okay"));
 	find_property(routers[1], "power-domains")->length -= sizeof(fdt32_t);
 	set_property(domains[1][1], "status", "disabled", sizeof("disabled"));
-	CHECK(t8132_pmgr_policy(&cs, &changed, legacy) == 0);
+	CHECK(t8132_pmgr_policy(&cs, &changed) == 0);
 	apply(&cs);
-	CHECK(of_device_is_available(domains[0][0]) == !legacy);
+	CHECK(of_device_is_available(domains[0][0]));
 	for (unsigned int i = 1; i < ARRAY_SIZE(domains[0]); i++)
-		CHECK(of_device_is_available(domains[0][i]) == (!legacy && explicit_status));
+		CHECK(of_device_is_available(domains[0][i]) == explicit_status);
 	CHECK(of_device_is_available(domains[1][0]));
 	CHECK(!of_device_is_available(domains[1][1]));
 	CHECK(of_device_is_available(domains[1][2]));
-	CHECK(of_device_is_available(domains[1][3]) == (!legacy && explicit_status));
+	CHECK(of_device_is_available(domains[1][3]) == explicit_status);
 	discard(&cs);
 	free_fixture();
-	printf("%s (%s status): disabled router, missing link and explicit disable passed\n",
-	       legacy ? "legacy" : "native", explicit_status ? "explicit" : "missing");
+	printf("%s status: disabled router, missing link and explicit disable passed\n",
+	       explicit_status ? "explicit" : "missing");
 }
 
 static void run_errors(const char *legacy)
@@ -574,7 +574,7 @@ static void run_errors(const char *legacy)
 	struct of_changeset cs = { 0 };
 	unsigned int changed = 0;
 
-	CHECK(t8132_pmgr_policy(&cs, &changed, true) == 0);
+	CHECK(t8132_pmgr_policy(&cs, &changed) == 0);
 	total = cs.count;
 	discard(&cs);
 	free_fixture();
@@ -584,7 +584,7 @@ static void run_errors(const char *legacy)
 
 		cs.fail_at = fail;
 		changed = 0;
-		CHECK(t8132_pmgr_policy(&cs, &changed, true) == -ENOMEM);
+		CHECK(t8132_pmgr_policy(&cs, &changed) == -ENOMEM);
 		CHECK(cs.count == fail - 1 && changed == cs.count);
 		CHECK(state_hash() ==
 		      before); /* Abort staging: caller must not apply it. */
@@ -605,7 +605,7 @@ static void run_errors(const char *legacy)
 
 		free(parent->full_name);
 		parent->full_name = strdup("power-management@deadbeef");
-		CHECK(t8132_pmgr_policy(&cs, &changed, true) == -EINVAL);
+		CHECK(t8132_pmgr_policy(&cs, &changed) == -EINVAL);
 		CHECK(state_hash() == before);
 		if (i == 0)
 			CHECK(cs.count == 0);
@@ -624,7 +624,7 @@ static void run_errors(const char *legacy)
 	const char compat[] = "apple,t8132-pmgr-pwrstate";
 
 	set_property(unknown, "compatible", compat, sizeof(compat));
-	CHECK(t8132_pmgr_policy(&cs, &changed, true) == 0);
+	CHECK(t8132_pmgr_policy(&cs, &changed) == 0);
 	apply(&cs);
 	CHECK(!of_device_is_available(unknown));
 	CHECK(of_device_is_available(by_path(
@@ -652,9 +652,8 @@ int main(int argc, char **argv)
 	failures += run_case("legacy", argv[2], false);
 	failures += run_case("native", argv[3], true);
 #ifdef CORRECTED
-	run_acio(argv[3], true, false);
-	run_acio(argv[3], false, false);
-	run_acio(argv[3], false, true);
+	run_acio(argv[3], false);
+	run_acio(argv[3], true);
 	run_errors(argv[2]);
 #endif
 	free(policy);

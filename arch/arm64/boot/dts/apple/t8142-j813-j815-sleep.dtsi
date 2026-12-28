@@ -125,7 +125,7 @@
 
 	/*
 	 * ANS's side of the shared PCIe block, which the sleep controller brings back after a
-	 * real sleep in AppleT8142PCIe's order (as aura's j813_n1.c at boot): ADT /arm-io/apcie
+	 * real sleep in AppleT8142PCIe's order (as aura's pcie_t8142.c at boot): ADT /arm-io/apcie
 	 * reg[1] (rc), [2] (phy-block; its PHY-PHY control words are reg[3], 0x20000 in), [4]
 	 * (phy-ip) and [5] (axi2af, as far as its tables reach). Then the radio's port 0, which
 	 * it trains again after the wake: reg[8] (radio-port), [10] (radio-lane) and the root

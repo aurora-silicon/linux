@@ -30,7 +30,8 @@ def main():
     args = parser.parse_args()
     root = args.source
     pmp = (root / 'drivers/soc/apple/pmp-display.c').read_text()
-    dart = (root / 'drivers/iommu/apple-dart.c').read_text()
+    dart = ''.join((root / 'drivers/iommu' / name).read_text()
+                   for name in ('apple-dart-internal.h', 'apple-dart-core.c'))
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     common = r'''
 #include <assert.h>

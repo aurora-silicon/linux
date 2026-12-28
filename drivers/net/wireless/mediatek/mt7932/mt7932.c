@@ -52,6 +52,56 @@ bool mt_rf_allowed(struct mt7932 *m)
 	       !READ_ONCE(m->hif_suspended);
 }
 
+/*
+ * response_lock held. RF is closed only for a regulatory pass that is queued
+ * or running, including the first one after a load: it ends by itself, within
+ * seconds, and calls mt_rf_settled(). A pass that failed doesn't settle.
+ */
+bool mt_rf_settling(struct mt7932 *m)
+{
+	lockdep_assert_held(&m->response_lock);
+	return m->reg_pending && m->interface_registered && m->interface_up &&
+	       !m->stopping && !m->policy_failed && !m->link_failed &&
+	       !m->cal_state.error && !READ_ONCE(m->hif_suspended) && !m->idle.requested &&
+	       !m->reg_retryable &&
+	       !(m->policy_choice.error &&
+		 m->policy_choice.generation == m->reg_generation);
+}
+
+/*
+ * command_mutex held, at the end of a regulatory pass. Start what was asked
+ * for meanwhile, unless another pass is due. After a failed pass both go
+ * ahead as well and report their failure.
+ */
+void mt_rf_settled(struct mt7932 *m)
+{
+	unsigned long flags;
+	bool connect;
+
+	lockdep_assert_held(&m->command_mutex);
+	spin_lock_irqsave(&m->response_lock, flags);
+	if (mt_rf_settling(m)) {
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		return;
+	}
+	mt_scan_start_held_locked(m, !mt_rf_allowed(m) || !m->bss_active);
+	connect = m->connect_held;
+	if (connect && !m->connect_error && (!mt_rf_allowed(m) || !m->bss_active))
+		m->connect_error = -EIO;
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	if (!connect)
+		return;
+	/* The connect worker is idle and command_mutex keeps it so. */
+	if (!m->connect_bss)
+		m->connect_bss = mt_connect_find_bss(m);
+	spin_lock_irqsave(&m->response_lock, flags);
+	if (m->connect_held) {
+		m->connect_held = false;
+		schedule_work(&m->connect_work);
+	}
+	spin_unlock_irqrestore(&m->response_lock, flags);
+}
+
 int mt_request_input(struct mt7932 *m, const struct firmware **fw, const char *name)
 {
 	int ret = request_firmware_direct(fw, name, &m->pdev->dev);
@@ -382,21 +432,39 @@ void mt_tx_clean(struct mt7932_ring *q)
 	}
 }
 
+/*
+ * Wait until at most @queued commands are left in the ring. A country with 6 GHz
+ * tables takes about twice as many commands as the ring has room for, and right
+ * after a connection ended the firmware can take more than 10 ms to read the
+ * next one. Every caller may sleep.
+ */
+int mt_tx_wait(struct mt7932 *m, struct mt7932_ring *q, unsigned int queued,
+	       unsigned int timeout_ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	bool last;
+
+	for (;;) {
+		last = time_after(jiffies, deadline) || READ_ONCE(m->stopping);
+		mt_tx_clean(q);
+		if (q->queued <= queued)
+			return 0;
+		if (last)
+			return -EBUSY;
+		usleep_range(100, 200);
+	}
+}
+
 static int mt_submit(struct mt7932 *m, struct mt7932_ring *q, size_t length)
 {
 	struct mt7932_desc *d;
-	unsigned int retry;
+	int ret;
 
 	if (q->used >= q->slots || length > STRIDE || !length)
 		return -ENOSPC;
-	for (retry = 0; retry < 50; retry++) {
-		mt_tx_clean(q);
-		if (q->queued < q->count - 1)
-			break;
-		usleep_range(100, 200);
-	}
-	if (q->queued == q->count - 1)
-		return -EBUSY;
+	ret = mt_tx_wait(m, q, q->count - 2, MT7932_TX_WAIT_MS);
+	if (ret)
+		return ret;
 	d = &q->desc[q->head];
 	d->address = cpu_to_le32(q->buffers_dma + q->used * STRIDE);
 	d->second = 0;
@@ -429,9 +497,9 @@ int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, boo
 		/* Command buffers can wrap only after every published descriptor has
 		 * retired. Never reclaim by elapsed time or by a reply alone.
 		 */
-		mt_tx_clean(q);
-		if (q->queued)
-			return -ENOSPC;
+		ret = mt_tx_wait(m, q, 0, MT7932_TX_WAIT_MS);
+		if (ret)
+			return ret;
 		q->used = 0;
 	}
 	if (!++m->seq)
