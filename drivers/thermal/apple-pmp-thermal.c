@@ -373,6 +373,68 @@ struct apple_pmp_snapshot {
 	int errors[PMP_TEMP_CHANNELS];
 };
 
+/*
+ * A successful zero hotspot can be read directly or retained across
+ * -ENODATA. Keep the direct scan behind the last such result, including
+ * its channel masks. A direct read does not establish firmware progress.
+ * Counts cover sensor decisions, even if a later QoS error prevents use.
+ */
+static struct apple_pmp_zero_report {
+	u64 direct, held;
+	u64 source_ns, last_ns;
+	unsigned int valid_mask, zero_mask;
+	int last_qos_error;
+	bool last_held, source_cpus_idle, source_die_idle;
+} pmp_zero;
+
+static void apple_pmp_note_zero(const struct apple_pmp_snapshot *s, bool held,
+				bool cpus_idle, bool die_idle)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&pmp_thermal.lock);
+	pmp_zero.last_ns = s->finished_ns;
+	pmp_zero.last_qos_error = pmp_thermal.cached_error;
+	pmp_zero.last_held = held;
+	if (held) {
+		pmp_zero.held++;
+		return;
+	}
+
+	pmp_zero.direct++;
+	pmp_zero.source_ns = s->finished_ns;
+	pmp_zero.source_cpus_idle = cpus_idle;
+	pmp_zero.source_die_idle = die_idle;
+	pmp_zero.valid_mask = 0;
+	pmp_zero.zero_mask = 0;
+	for (i = 0; i < PMP_TEMP_CHANNELS; i++) {
+		if (s->errors[i])
+			continue;
+		pmp_zero.valid_mask |= BIT(i);
+		if (!s->values[i])
+			pmp_zero.zero_mask |= BIT(i);
+	}
+}
+
+static int apple_pmp_zero_status(char *buffer, const struct kernel_param *kp)
+{
+	struct apple_pmp_zero_report z;
+
+	scoped_guard(mutex, &pmp_thermal.lock)
+		z = pmp_zero;
+	return scnprintf(buffer, PAGE_SIZE,
+		"direct=%llu held=%llu source_ns=%llu last_ns=%llu "
+		"valid_mask=%#x zero_mask=%#x source_cpus_idle=%u source_die_idle=%u "
+		"last_held=%u last_qos_error=%d\n",
+		z.direct, z.held, z.source_ns, z.last_ns,
+		z.valid_mask, z.zero_mask, z.source_cpus_idle, z.source_die_idle,
+		z.last_held, z.last_qos_error);
+}
+static const struct kernel_param_ops apple_pmp_zero_status_ops = {
+	.get = apple_pmp_zero_status,
+};
+module_param_cb(zero_status, &apple_pmp_zero_status_ops, NULL, 0400);
+
 static int apple_pmp_sample_all(struct apple_pmp_snapshot *snapshot,
 				  long *value)
 {
@@ -581,6 +643,8 @@ static int apple_pmp_sample(bool cpus_idle)
 			cooling->prediction, pmp_thermal.guard_level, guard_ret);
 	pmp_thermal.cached_mc = value;
 	pmp_thermal.cached_error = ret ?: guard_ret;
+	if (!ret && !value)
+		apple_pmp_note_zero(&snapshot, raw_ret == -ENODATA, cpus_idle, die_idle);
 	if (ret) {
 		if (!first_pending)
 			pr_warn_ratelimited("apple-pmp-thermal: sensor error %d; CPU minimum caps retained\n",
