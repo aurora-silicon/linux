@@ -433,7 +433,7 @@ fn main() {
 SCENARIOS = r'''
 fn new_aggregate(scoped: bool) -> Aggregate {
     let mut export = ExportFence {
-        source: Some(Submission::with_work(None, false).unwrap()),
+        source: Some(Submission::with_work_and_status(None, None, 0, false, 0, false).unwrap()),
         scoped,
         compute_only: false,
         waited: AtomicBool::new(false),

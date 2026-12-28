@@ -11,7 +11,7 @@
 enum brcmf_vndr_cmds {
 	BRCMF_VNDR_CMDS_UNSPEC,
 	BRCMF_VNDR_CMDS_DCMD,
-	/* Last in brcmf_vendor_cmds[]: not registered with awdl=0. */
+	/* Last in brcmf_vendor_cmds[]; CREATE is gated by brcmf_awdl_enable. */
 	BRCMF_VNDR_CMDS_AWDL,
 	BRCMF_VNDR_CMDS_LAST
 };

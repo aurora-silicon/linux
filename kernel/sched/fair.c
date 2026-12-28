@@ -13512,6 +13512,21 @@ out_balanced:
 }
 
 /*
+ * True if the cap of the tasks on @rq is what limits them, @rq's CPU reaches
+ * it, and @dst_cpu is bigger. Moving such a task to @dst_cpu gains it nothing,
+ * and push_capped_trigger() would move it down again at the next tick. As in
+ * util_fits_cpu(), capacity pressure does not count against uclamp_max.
+ */
+static inline bool rq_capped_task_fits(struct rq *rq, int dst_cpu)
+{
+	unsigned long cap = arch_scale_cpu_capacity(cpu_of(rq));
+
+	return sched_feat(PUSH_CAPPED) && uclamp_is_used() && sched_energy_enabled() &&
+	       cap < arch_scale_cpu_capacity(dst_cpu) &&
+	       uclamp_rq_get(rq, UCLAMP_MAX) <= cap;
+}
+
+/*
  * sched_balance_find_src_rq - find the busiest runqueue among the CPUs in the group.
  */
 static struct rq *sched_balance_find_src_rq(struct lb_env *env,
@@ -13584,6 +13599,10 @@ static struct rq *sched_balance_find_src_rq(struct lb_env *env,
 			 */
 			if (!smt_degraded_cap && !cluster_equal_cap &&
 			    !capacity_greater(capacity_of(env->dst_cpu), capacity))
+				continue;
+
+			/* The tick would push a capped task back down. */
+			if (rq_capped_task_fits(rq, env->dst_cpu))
 				continue;
 		}
 
@@ -15350,6 +15369,102 @@ static void misfit_rotate_trigger(struct rq *rq)
 }
 
 /*
+ * Moving capped tasks down.
+ *
+ * Energy aware placement honours a task's uclamp_max when the task wakes up.
+ * A task that is capped while it runs on a big CPU, and that never sleeps, is
+ * not placed again: misfit balancing only moves tasks up, and with one task
+ * on each CPU there is no imbalance to correct. The big CPU then runs at the
+ * task's capped performance level, which a smaller CPU reaches with less
+ * energy, and is taken from tasks that need its capacity.
+ *
+ * Have the tick push such a task to an idle smaller CPU that still reaches
+ * the cap. The cap stays the limit in both places, so this does not depend on
+ * the root domain being overutilized: a big CPU is then wanted all the more.
+ */
+static int capped_task_dst_cpu(struct task_struct *p, struct rq *rq)
+{
+	unsigned long dst_cap = arch_scale_cpu_capacity(cpu_of(rq));
+	unsigned long util_max = uclamp_eff_value(p, UCLAMP_MAX);
+	int cpu, dst_cpu = -1;
+
+	/* A task that the cap does not hold back sleeps, and wakeups place it. */
+	if (util_max >= dst_cap || task_util(p) <= util_max)
+		return -1;
+
+	for_each_cpu_and(cpu, p->cpus_ptr, rq->rd->span) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap >= dst_cap || cap < util_max)
+			continue;
+
+		if (!cpu_active(cpu) || !available_idle_cpu(cpu) ||
+		    lb_throttled_hierarchy(p, cpu))
+			continue;
+
+		dst_cap = cap;
+		dst_cpu = cpu;
+	}
+
+	return dst_cpu;
+}
+
+static bool capped_task_movable(struct task_struct *p, struct rq *rq)
+{
+	return task_rq(p) == rq && task_on_rq_queued(p) &&
+	       !p->se.sched_delayed && !task_is_blocked(p);
+}
+
+/*
+ * Called from push_cpu_stop() with p->pi_lock and the lock of @rq held.
+ * Returns with the lock of the returned rq held as well.
+ */
+static struct rq *find_lock_capped_rq(struct task_struct *p, struct rq *rq)
+	__no_context_analysis /* conditional locking */
+{
+	struct rq *dst_rq;
+	int cpu;
+
+	/* The task may have slept or lost its cap since the tick. */
+	if (!capped_task_movable(p, rq))
+		return NULL;
+
+	cpu = capped_task_dst_cpu(p, rq);
+	if (cpu < 0)
+		return NULL;
+
+	/* This can drop the lock of @rq, so look at both sides again. */
+	dst_rq = cpu_rq(cpu);
+	double_lock_balance(rq, dst_rq);
+	if (!capped_task_movable(p, rq) || dst_rq->nr_running || !cpu_active(cpu)) {
+		double_unlock_balance(rq, dst_rq);
+		return NULL;
+	}
+
+	return dst_rq;
+}
+
+/* Called from the tick on this CPU, so current is rq->curr. */
+static void push_capped_trigger(struct rq *rq)
+{
+	struct task_struct *p = current;
+
+	if (!sched_feat(PUSH_CAPPED) || !uclamp_is_used() || !sched_energy_enabled())
+		return;
+
+	/* With more tasks on this CPU, load balancing can move one of them. */
+	if (READ_ONCE(rq->nr_running) != 1 || !misfit_rotate_candidate(p) ||
+	    capped_task_dst_cpu(p, rq) < 0)
+		return;
+
+	scoped_guard (rq_lock, rq)
+		p = get_push_task(rq);
+
+	if (p)
+		stop_one_cpu_nowait(cpu_of(rq), push_cpu_stop, p, &rq->push_work);
+}
+
+/*
  * Trigger the SCHED_SOFTIRQ if it is time to do periodic load balancing.
  */
 void sched_balance_trigger(struct rq *rq)
@@ -15362,6 +15477,7 @@ void sched_balance_trigger(struct rq *rq)
 		return;
 
 	misfit_rotate_trigger(rq);
+	push_capped_trigger(rq);
 
 	if (time_after_eq(jiffies, rq->next_balance))
 		raise_softirq(SCHED_SOFTIRQ);
@@ -16213,6 +16329,8 @@ DEFINE_SCHED_CLASS(fair) = {
 
 	.select_task_rq		= select_task_rq_fair,
 	.migrate_task_rq	= migrate_task_rq_fair,
+
+	.find_lock_rq		= find_lock_capped_rq,
 
 	.rq_online		= rq_online_fair,
 	.rq_offline		= rq_offline_fair,

@@ -39,7 +39,7 @@ def main() -> int:
     args = parser.parse_args()
 
     sleep = (ROOT / "drivers/soc/apple/sleep.c").read_text()
-    ext272 = (ROOT / "drivers/gpu/drm/apple/dcp-t6030-ext272.inc").read_text()
+    ext272 = (ROOT / "drivers/gpu/drm/apple/dcp-t6030-ext272.c").read_text()
     dcp = (ROOT / "drivers/gpu/drm/apple/dcp.c").read_text()
 
     sleep_fns = "\n".join(

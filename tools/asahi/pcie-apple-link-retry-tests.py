@@ -8,8 +8,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / "drivers/pci/controller/pcie-apple.c").read_text()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
+
+SRC = pcie_source()
 
 
 def extract_function(src: str, name: str) -> str:

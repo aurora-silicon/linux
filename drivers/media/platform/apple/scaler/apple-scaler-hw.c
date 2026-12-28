@@ -93,12 +93,12 @@ static const struct asc_format asc_formats[] = {
 		.sampling = 0x46, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true, .lossless = true,
 	}, {
-		/* Apple Interchange 8-bit 4:2:0 (RDMA input only, MSR23). */
+		/* Apple Interchange 8-bit 4:2:0 (MSR23). */
 		.fourcc = V4L2_PIX_FMT_APPLE_AX12, .layout = 0xc, .code = 0x78,
 		.planes = 2, .bpp = { 1, 2 }, .hsub = 2, .vsub = 2,
 		.yuv = true, .msr23_only = true, .interchange = true,
 	}, {
-		/* Apple Interchange 10-bit 4:2:0 dense (RDMA input only, MSR23). */
+		/* Apple Interchange 10-bit 4:2:0 dense (MSR23). */
 		.fourcc = V4L2_PIX_FMT_APPLE_AX03, .layout = 0xc, .code = 0x7c,
 		.planes = 2, .bpp = { 2, 4 }, .hsub = 2, .vsub = 2,
 		.yuv = true, .wide = true, .msr23_only = true, .interchange = true,
