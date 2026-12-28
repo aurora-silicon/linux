@@ -38,6 +38,8 @@ PRELUDE = r'''
 #include <string.h>
 #include <limits.h>
 typedef uint32_t u32; typedef uint64_t u64;
+#define U16_MAX 65535U
+#define DCP_BL_NIT (1U << 16)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define min(a,b) ((a)<(b)?(a):(b))
@@ -58,12 +60,14 @@ enum { DCP_FIRMWARE_V_12_3, DCP_FIRMWARE_V_13_5,
 enum { DCP_IOMFB_METHODS_H17G, DCP_IOMFB_METHODS_PANEL };
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; };
+struct dcp_bl_ramp { bool running; };
 struct dcp_backlight_state {
- u32 maximum,target,level,fade_from,actual,sent_nits,reported;
+ u32 maximum,target,level_q16,actual_q16,sent_q16,reported;
  u64 sequence;
  unsigned retries;
  bool ready,controlled,preserve_inherited,dpms_off,core_blank,suspended,
- dirty,in_flight,fade,fading,level_known,report_valid;
+ dirty,in_flight,fade,level_known,report_valid;
+ struct dcp_bl_ramp ramp;
 };
 struct desktop { bool trial_powered,ext_pipe_off; };
 struct apple_dcp {
@@ -171,7 +175,7 @@ int main(void)
   dpms_calls=0;
   dcp_poweron(&p);
   assert(dpms_calls==1 && kicks==1 && warnings==0 && !d.backlight.state.dpms_off);
-  assert(d.backlight.state.target==120 && d.backlight.state.level==120 && d.backlight.state.dirty);
+  assert(d.backlight.state.target==120 && d.backlight.state.level_q16==120*DCP_BL_NIT && d.backlight.state.dirty);
 
   d=fresh(firmware);p.data=&d;d.pipe_enabled_h17p=true;
   dcp_poweron(&p);
@@ -188,7 +192,7 @@ int main(void)
   assert(!dcp_bl_dpms(&d.backlight.state,false));
   dcp_poweron(&p);
   assert(dpms_calls==1 && kicks==1 && fallbacks==0 && warnings==0);
-  assert(d.backlight.state.target==80 && d.backlight.state.level==80 && !d.backlight.state.dpms_off);
+  assert(d.backlight.state.target==80 && d.backlight.state.level_q16==80*DCP_BL_NIT && !d.backlight.state.dpms_off);
 
   for(int fault=0;fault<2;fault++) {
    d=fresh(firmware);p.data=&d;d.pipe_enabled_h17p=true;
@@ -220,7 +224,7 @@ def harness(tree, source):
                      'dcp_bl_report', 'dcp_bl_jump', 'dcp_bl_dpms'))
     active = '\n'.join(function(backlight, n) for n in
                        ('dcp_backlight_presents_nits', 'dcp_backlight_active', 'dcp_backlight_level_known'))
-    sleep = (tree / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc').read_text()
+    sleep = (tree / 'drivers/gpu/drm/apple/dcp-v27-sleep.c').read_text()
     prepare = function(sleep, 'dcp_v27_sleep_prepare')
     guard = re.search(r'^\tif \(!dcp_v27_external\(dcp\) && dcp_has_panel\(dcp\).*?^\t}', prepare, re.M | re.S)
     assert guard, 'missing production V27 backlight guard'

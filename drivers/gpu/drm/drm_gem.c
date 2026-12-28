@@ -31,6 +31,7 @@
 #include <linux/fs.h>
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 #include <linux/fs_context.h>
+#include <linux/huge_mm.h>
 #endif
 #include <linux/iosys-map.h>
 #include <linux/mem_encrypt.h>
@@ -138,6 +139,31 @@ int drm_gem_huge_mnt_create(struct drm_device *dev, const char *value)
 	return drmm_add_action_or_reset(dev, drm_gem_huge_mnt_free, NULL);
 }
 EXPORT_SYMBOL_GPL(drm_gem_huge_mnt_create);
+
+/**
+ * drm_gem_huge_mnt_set_compact_order - Configure target huge compaction order
+ * @dev: DRM device using a huge tmpfs mountpoint
+ * @order: Target folio order (0 disables compaction override)
+ *
+ * Configures the single folio order at which drm_gem_get_pages() permits
+ * bounded direct compaction and kswapd wakeup on @dev's huge tmpfs mount.
+ * Clamped to min(HPAGE_PMD_ORDER, pageblock_order) because memory compaction
+ * does not build free blocks larger than pageblock_order.
+ */
+void drm_gem_huge_mnt_set_compact_order(struct drm_device *dev,
+					unsigned int order)
+{
+	unsigned int max_order = min_t(unsigned int, HPAGE_PMD_ORDER,
+				       pageblock_order);
+
+	if (IS_ERR_OR_NULL(dev->huge_mnt) || !order) {
+		dev->huge_compact_order = 0;
+		return;
+	}
+
+	dev->huge_compact_order = min(order, max_order);
+}
+EXPORT_SYMBOL_GPL(drm_gem_huge_mnt_set_compact_order);
 #endif
 
 static void
@@ -672,6 +698,9 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 	struct folio *folio;
 	struct folio_batch fbatch;
 	unsigned long i, j, npages;
+	unsigned int compact_order = obj->dev ?
+		drm_gem_get_huge_compact_order(obj->dev) : 0;
+	unsigned int compact_misses = 0;
 
 	if (WARN_ON(!obj->filp))
 		return ERR_PTR(-EINVAL);
@@ -696,15 +725,26 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 	i = 0;
 	while (i < npages) {
 		unsigned long nr;
+		unsigned int req_order = 0;
 
 		if (fatal_signal_pending(current)) {
 			folio = ERR_PTR(-EINTR);
 			goto fail;
 		}
-		folio = shmem_read_folio_gfp(mapping, i,
-				mapping_gfp_mask(mapping));
+		if (compact_order &&
+		    IS_ALIGNED(i, 1UL << compact_order) &&
+		    npages - i >= (1UL << compact_order))
+			req_order = compact_order;
+		folio = shmem_read_folio_gfp_order(mapping, i,
+				mapping_gfp_mask(mapping), req_order);
 		if (IS_ERR(folio))
 			goto fail;
+		if (req_order) {
+			if (folio_order(folio) >= req_order)
+				compact_misses = 0;
+			else if (++compact_misses >= 2)
+				compact_order = 0;
+		}
 		nr = min(npages - i, folio_nr_pages(folio));
 		for (j = 0; j < nr; j++, i++)
 			pages[i] = folio_file_page(folio, i);

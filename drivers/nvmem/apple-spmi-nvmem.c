@@ -71,6 +71,9 @@ static int apple_spmi_nvmem_read(void *priv, unsigned int offset, void *val,
 {
 	struct regmap *map = priv;
 
+	if (!bytes)
+		return -EINVAL;
+
 	return regmap_bulk_read(map, offset, val, bytes);
 }
 
@@ -78,6 +81,9 @@ static int apple_spmi_nvmem_write(void *priv, unsigned int offset, void *val,
 				  size_t bytes)
 {
 	struct regmap *map = priv;
+
+	if (!bytes)
+		return -EINVAL;
 
 	return regmap_bulk_write(map, offset, val, bytes);
 }
@@ -95,7 +101,7 @@ static struct nvmem_device *apple_spmi_nvmem_register(struct device *dev, struct
 		.id = NVMEM_DEVID_AUTO,
 		.word_size = 1,
 		.stride = 1,
-		.size = 0xffff,
+		.size = apple_spmi_regmap_config.max_register + 1,
 		.root_only = true,
 		.sysfs_read_only = true,
 		.reg_read = apple_spmi_nvmem_read,
