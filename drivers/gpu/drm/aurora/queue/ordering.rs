@@ -105,6 +105,26 @@ pub(crate) fn same_pair_log_through(
     if prior > 1 && prior < rseq { log.through(rseq - prior, pair) } else { Through::Newest }
 }
 
+pub(crate) fn same_pair_log_through_live(
+    log: &RenderLog, rseq: u64, prior: u64, pair: usize, retired: u64,
+) -> Through {
+    if prior > 1 && prior < rseq {
+        log.through_live(rseq - prior, pair, retired)
+    } else {
+        Through::Newest
+    }
+}
+
+pub(crate) fn same_pair_log_through_live_kick(
+    log: &RenderLog, rseq: u64, prior: u64, pair: usize, retired_kick: u64,
+) -> Through {
+    if prior > 1 && prior < rseq {
+        log.through_live_kick(rseq - prior, pair, retired_kick)
+    } else {
+        Through::Newest
+    }
+}
+
 /// The fragment waits in a render pair's tiling ring. The ring runs in order, so tiling is also
 /// behind every wait that earlier tiling made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,7 +175,7 @@ pub(crate) fn classic_ta_fs_wait(
         Some(newest)
     } else {
         let back = cmd.rseq.saturating_sub(render_prefix_target(cmd));
-        match same_pair_log_through(log, cmd.rseq, back, 0) {
+        match same_pair_log_through_live_kick(log, cmd.rseq, back, 0, retired) {
             Through::Nothing => None,
             // A mark of an earlier pipe names no stamp this one has to reach.
             Through::At(m) if m.initbm || m.stamp != own.stamp || m.kick >= own.kick => {
@@ -186,7 +206,9 @@ pub(crate) fn classic_fs_prior_wait(
     let kick = if initbm_live {
         (newest > retired).then_some(newest)
     } else {
-        match same_pair_log_through(log, cmd.rseq, cmd.render.frag_prior_render, 0) {
+        match same_pair_log_through_live_kick(
+            log, cmd.rseq, cmd.render.frag_prior_render, 0, retired,
+        ) {
             Through::Nothing => None,
             // A mark of an earlier pipe names no stamp this one has to reach.
             Through::At(m) if m.initbm || m.stamp != own.stamp || m.kick >= own.kick => {
@@ -223,7 +245,7 @@ pub(crate) fn hal200_ta_through(
 ) -> Through {
     if !render_covered(cmd) { return Through::Nothing; }
     let back = cmd.rseq.saturating_sub(render_prefix_target(cmd));
-    match same_pair_log_through(log, cmd.rseq, back, pair) {
+    match same_pair_log_through_live(log, cmd.rseq, back, pair, retired) {
         Through::At(m) if m.stamp <= retired => Through::Nothing,
         through => through,
     }
@@ -602,24 +624,56 @@ pub(crate) enum Through {
     Newest,
 }
 
+#[derive(Clone, Copy)]
+struct EvictedLane {
+    seq: u64,
+    stamp: u64,
+    kick: u64,
+}
+
+impl EvictedLane {
+    const EMPTY: Self = Self { seq: 0, stamp: 0, kick: 0 };
+}
+
 pub(crate) struct RenderLog {
     pub(super) marks: KVec<RenderMark>,
     pub(super) newest: u64,
+    evicted: KBox<[EvictedLane; RENDER_PAIRS_MAX]>,
 }
 
 impl RenderLog {
+    #[inline(never)]
     pub(crate) fn new() -> Result<Self> {
         let mut marks = KVec::with_capacity(RENDER_LOG, GFP_KERNEL)?;
         for _ in 0..RENDER_LOG {
             marks.push_within_capacity(RenderMark::EMPTY).map_err(|_| ENOMEM)?;
         }
-        Ok(Self { marks, newest: 0 })
+        let evicted = KBox::new([EvictedLane::EMPTY; RENDER_PAIRS_MAX], GFP_KERNEL)?;
+        Ok(Self { marks, newest: 0, evicted })
+    }
+    fn note_evicted(&mut self, m: RenderMark) {
+        if let Some(ev) = self.evicted.get_mut(usize::from(m.pair)) {
+            ev.seq = ev.seq.max(m.seq);
+            ev.stamp = ev.stamp.max(m.stamp);
+            ev.kick = ev.kick.max(m.kick);
+        }
     }
     pub(crate) fn note(&mut self, m: RenderMark) {
         if m.seq == 0 { return; }
         let i = (m.seq % RENDER_LOG as u64) as usize;
-        if let Some(e) = self.marks.get_mut(i).filter(|e| e.seq <= m.seq) {
-            *e = m;
+        let displaced = if let Some(e) = self.marks.get_mut(i) {
+            if e.seq <= m.seq {
+                let old = *e;
+                *e = m;
+                (old.seq != 0 && (old.seq < m.seq || old.pair != m.pair)).then_some(old)
+            } else {
+                Some(m)
+            }
+        } else {
+            None
+        };
+        if let Some(old) = displaced {
+            self.note_evicted(old);
         }
         self.newest = self.newest.max(m.seq);
     }
@@ -635,16 +689,68 @@ impl RenderLog {
                 *m = RenderMark::EMPTY;
             }
         }
+        if let Some(ev) = self.evicted.get_mut(pair) {
+            *ev = EvictedLane::EMPTY;
+        }
+    }
+    fn has_hidden_pair(&self, pair: usize, floor: u64) -> (bool, u64, u64) {
+        let ev = self.evicted.get(pair).copied().unwrap_or(EvictedLane::EMPTY);
+        let mut hidden = ev.seq != 0;
+        let mut max_stamp = ev.stamp;
+        let mut max_kick = ev.kick;
+        for m in self.marks.iter() {
+            if m.seq != 0 && m.seq <= floor && usize::from(m.pair) == pair {
+                hidden = true;
+                max_stamp = max_stamp.max(m.stamp);
+                max_kick = max_kick.max(m.kick);
+            }
+        }
+        (hidden, max_stamp, max_kick)
     }
     pub(crate) fn through(&self, target: u64, pair: usize) -> Through {
+        if target == 0 { return Through::Nothing; }
         let floor = self.newest.saturating_sub(RENDER_LOG as u64);
         let at = self.marks
             .iter().filter(|m| m.seq > floor && m.seq <= target && usize::from(m.pair) == pair)
             .max_by_key(|m| m.seq);
         match at {
             Some(m) => Through::At(*m),
-            None if self.newest > RENDER_LOG as u64 => Through::Newest,
-            None => Through::Nothing,
+            None => {
+                let (hidden, _, _) = self.has_hidden_pair(pair, floor);
+                if hidden { Through::Newest } else { Through::Nothing }
+            }
+        }
+    }
+    pub(crate) fn through_live(&self, target: u64, pair: usize, retired: u64) -> Through {
+        if target == 0 { return Through::Nothing; }
+        let floor = self.newest.saturating_sub(RENDER_LOG as u64);
+        let at = self.marks
+            .iter().filter(|m| m.seq > floor && m.seq <= target && usize::from(m.pair) == pair)
+            .max_by_key(|m| m.seq);
+        match at {
+            Some(m) if m.stamp <= retired => Through::Nothing,
+            Some(m) => Through::At(*m),
+            None => {
+                let (hidden, max_stamp, _) = self.has_hidden_pair(pair, floor);
+                if hidden && max_stamp > retired { Through::Newest } else { Through::Nothing }
+            }
+        }
+    }
+    pub(crate) fn through_live_kick(
+        &self, target: u64, pair: usize, retired_kick: u64,
+    ) -> Through {
+        if target == 0 { return Through::Nothing; }
+        let floor = self.newest.saturating_sub(RENDER_LOG as u64);
+        let at = self.marks
+            .iter().filter(|m| m.seq > floor && m.seq <= target && usize::from(m.pair) == pair)
+            .max_by_key(|m| m.seq);
+        match at {
+            Some(m) if m.kick <= retired_kick => Through::Nothing,
+            Some(m) => Through::At(*m),
+            None => {
+                let (hidden, _, max_kick) = self.has_hidden_pair(pair, floor);
+                if hidden && max_kick > retired_kick { Through::Newest } else { Through::Nothing }
+            }
         }
     }
 }
@@ -693,23 +799,68 @@ pub(crate) enum CompThrough {
 pub(crate) struct ComputeLog {
     pub(super) marks: KVec<ComputeMark>,
     pub(super) newest: u64,
+    evicted: KBox<[EvictedLane; COMPUTE_CHANNELS_MAX]>,
 }
 
 impl ComputeLog {
+    #[inline(never)]
     pub(crate) fn new() -> Result<Self> {
         let mut marks = KVec::with_capacity(COMPUTE_LOG, GFP_KERNEL)?;
         for _ in 0..COMPUTE_LOG {
             marks.push_within_capacity(ComputeMark::EMPTY).map_err(|_| ENOMEM)?;
         }
-        Ok(Self { marks, newest: 0 })
+        let evicted = KBox::new([EvictedLane::EMPTY; COMPUTE_CHANNELS_MAX], GFP_KERNEL)?;
+        Ok(Self { marks, newest: 0, evicted })
+    }
+    fn note_evicted(&mut self, m: ComputeMark) {
+        if let Some(ev) = self.evicted.get_mut(usize::from(m.ch)) {
+            ev.seq = ev.seq.max(m.seq);
+            ev.stamp = ev.stamp.max(m.stamp);
+            ev.kick = ev.kick.max(m.kick);
+        }
     }
     pub(crate) fn note(&mut self, m: ComputeMark) {
         if m.seq == 0 { return; }
         let i = (m.seq % COMPUTE_LOG as u64) as usize;
-        if let Some(e) = self.marks.get_mut(i).filter(|e| e.seq <= m.seq) {
-            *e = m;
+        let displaced = if let Some(e) = self.marks.get_mut(i) {
+            if e.seq <= m.seq {
+                let old = *e;
+                *e = m;
+                (old.seq != 0 && (old.seq < m.seq || old.ch != m.ch)).then_some(old)
+            } else {
+                Some(m)
+            }
+        } else {
+            None
+        };
+        if let Some(old) = displaced {
+            self.note_evicted(old);
         }
         self.newest = self.newest.max(m.seq);
+    }
+    pub(crate) fn clear_ch(&mut self, ch: usize) {
+        for m in self.marks.iter_mut() {
+            if m.seq != 0 && usize::from(m.ch) == ch {
+                *m = ComputeMark::EMPTY;
+            }
+        }
+        if let Some(ev) = self.evicted.get_mut(ch) {
+            *ev = EvictedLane::EMPTY;
+        }
+    }
+    fn has_hidden_ch(&self, ch: usize, floor: u64) -> (bool, u64, u64) {
+        let ev = self.evicted.get(ch).copied().unwrap_or(EvictedLane::EMPTY);
+        let mut hidden = ev.seq != 0;
+        let mut max_stamp = ev.stamp;
+        let mut max_kick = ev.kick;
+        for m in self.marks.iter() {
+            if m.seq != 0 && m.seq <= floor && usize::from(m.ch) == ch {
+                hidden = true;
+                max_stamp = max_stamp.max(m.stamp);
+                max_kick = max_kick.max(m.kick);
+            }
+        }
+        (hidden, max_stamp, max_kick)
     }
     pub(crate) fn compute_prior(&self, seq: u64, back: u64, ch: usize) -> CompThrough {
         if back == 1 { return CompThrough::Newest; }
@@ -719,14 +870,58 @@ impl ComputeLog {
         }
     }
     pub(crate) fn through(&self, target: u64, ch: usize) -> CompThrough {
+        if target == 0 { return CompThrough::Nothing; }
         let floor = self.newest.saturating_sub(COMPUTE_LOG as u64);
         let at = self.marks
             .iter().filter(|m| m.seq > floor && m.seq <= target && usize::from(m.ch) == ch)
             .max_by_key(|m| m.kick);
         match at {
             Some(m) => CompThrough::At(*m),
-            None if self.newest > COMPUTE_LOG as u64 => CompThrough::Newest,
-            None => CompThrough::Nothing,
+            None => {
+                let (hidden, _, _) = self.has_hidden_ch(ch, floor);
+                if hidden { CompThrough::Newest } else { CompThrough::Nothing }
+            }
+        }
+    }
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn through_live(&self, target: u64, ch: usize, retired: u64) -> CompThrough {
+        if target == 0 { return CompThrough::Nothing; }
+        let floor = self.newest.saturating_sub(COMPUTE_LOG as u64);
+        let at = self.marks
+            .iter().filter(|m| m.seq > floor && m.seq <= target && usize::from(m.ch) == ch)
+            .max_by_key(|m| m.kick);
+        match at {
+            Some(m) if m.stamp <= retired => CompThrough::Nothing,
+            Some(m) => CompThrough::At(*m),
+            None => {
+                let (hidden, max_stamp, _) = self.has_hidden_ch(ch, floor);
+                if hidden && max_stamp > retired {
+                    CompThrough::Newest
+                } else {
+                    CompThrough::Nothing
+                }
+            }
+        }
+    }
+    pub(crate) fn through_live_kick(
+        &self, target: u64, ch: usize, retired_kick: u64,
+    ) -> CompThrough {
+        if target == 0 { return CompThrough::Nothing; }
+        let floor = self.newest.saturating_sub(COMPUTE_LOG as u64);
+        let at = self.marks
+            .iter().filter(|m| m.seq > floor && m.seq <= target && usize::from(m.ch) == ch)
+            .max_by_key(|m| m.kick);
+        match at {
+            Some(m) if m.kick <= retired_kick => CompThrough::Nothing,
+            Some(m) => CompThrough::At(*m),
+            None => {
+                let (hidden, _, max_kick) = self.has_hidden_ch(ch, floor);
+                if hidden && max_kick > retired_kick {
+                    CompThrough::Newest
+                } else {
+                    CompThrough::Nothing
+                }
+            }
         }
     }
 }
@@ -737,7 +932,7 @@ pub(crate) fn resolve_classic_comp_bar(
 ) -> Option<(u64, u32, u32, u64)> {
     if !in_flight { return None; }
     let (va, last_target, ev) = pipe_info?;
-    match comp_log.through(target_seq, 0) {
+    match comp_log.through_live_kick(target_seq, 0, retired_kick) {
         CompThrough::Nothing => None,
         CompThrough::At(m) => {
             (m.kick > retired_kick).then_some((va, m.classic_target(), ev, m.kick))

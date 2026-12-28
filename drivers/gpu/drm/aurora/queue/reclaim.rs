@@ -832,6 +832,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
                 Some(sc) => {
                     g.last_comp_kick[0] = None;
                     g.comp_order[0] = 0;
+                    g.comp_log.clear_ch(0);
                     q.release_sksm_compute(sc, &q.stamp_slot, &mut None, false)
                 }
                 None => false,
