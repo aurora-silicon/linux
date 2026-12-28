@@ -3,6 +3,7 @@
 """Execute production G16 inline submit retirement and EP 0x20 poll-step logic."""
 from common import kernel_root, output_dir, rustc, sha
 import json
+import re
 import subprocess
 
 production = kernel_root() / 'drivers/gpu/drm/asahi/g16/poll.rs'
@@ -2229,11 +2230,12 @@ for command in [
     (output / 'poll-retire.log').write_text(log)
     if result.returncode:
         raise SystemExit(result.returncode)
+tests = int(re.search(r'test result: ok\. (\d+) passed;', log)[1])
 (output / 'poll-retire.json').write_text(
     json.dumps(
         {
             'passed': True,
-            'tests': 26,
+            'tests': tests,
             'cpu_only': True,
             'hardware_execution': False,
             'scope': 'Verbatim production submit_locked inline retirement and poll_step TA-only non-spin logic.',

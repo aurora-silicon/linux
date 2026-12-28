@@ -35,7 +35,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ASAHI = 'drivers/gpu/drm/asahi'
-FACTS = f'{ASAHI}/gpu-regslot-facts.json'
+FACTS = 'tools/aurora-fwabi/facts/asahi/gpu-regslot-facts.json'
 
 # (file under drivers/gpu/drm/asahi, table constant, firmware build, GPU class, chip)
 BINDINGS = [

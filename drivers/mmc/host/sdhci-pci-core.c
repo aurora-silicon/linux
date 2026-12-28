@@ -2198,6 +2198,12 @@ static struct sdhci_pci_slot *sdhci_pci_probe_slot(
 				     &cd_debounce_delay_ms))
 		cd_debounce_delay_ms = 200;
 
+	/* Keeps the core's default when the firmware node does not say */
+	device_property_read_u32(&pdev->dev, "power-off-delay-us",
+				 &host->mmc->ios.power_off_delay_us);
+	if (device_property_read_bool(&pdev->dev, "no-sd-cache"))
+		host->mmc->caps2 |= MMC_CAP2_NO_SD_CACHE;
+
 	if (slot->cd_idx >= 0) {
 		struct gpiod_lookup_table *cd_gpio_lookup_table;
 

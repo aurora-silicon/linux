@@ -80,6 +80,10 @@ struct apple_rtkit_inherited_buffer {
  * under a raw_spinlock_t (no sleeping locks, no allocations, no non-raw
  * spinlocks), allowing a threaded mailbox such as G17 to drain normal
  * application notifications directly in the primary hard-IRQ handler.
+ *
+ * Without CONFIG_PREEMPT_RT a spinlock_t does not sleep. A client whose
+ * callback takes one may set this flag on such a kernel only, and has to tell
+ * lockdep so in the callback, with a DEFINE_WAIT_OVERRIDE_MAP().
  */
 #define APPLE_RTKIT_RECV_EARLY_RAW		BIT(5)
 

@@ -75,9 +75,9 @@ impl<T: DriverFile> File<T> {
     ///
     /// # Safety
     ///
-    /// `raw_file` must be a valid pointer to an open `struct drm_file`, opened through `T::open`.
+    /// `ptr` must be a valid pointer to an open `struct drm_file`, opened through `T::open`.
     pub unsafe fn from_raw<'a>(ptr: *mut bindings::drm_file) -> &'a File<T> {
-        // SAFETY: `raw_file` is valid by the safety requirements of this function.
+        // SAFETY: `ptr` is valid by the safety requirements of this function.
         unsafe { &*ptr.cast() }
     }
 
@@ -87,16 +87,10 @@ impl<T: DriverFile> File<T> {
 
     /// Whether this file holds the device's DRM master (the compositor or display server).
     pub fn is_current_master(&self) -> bool {
-        // SAFETY: By the type invariants of `Self`, `self.as_raw()` is a valid open `drm_file`.
+        // SAFETY: By the type invariants of `Self`, `self.as_raw()` is a valid open
+        // `struct drm_file`. `drm_is_current_master()` synchronizes access internally via
+        // `master_lookup_lock`.
         unsafe { bindings::drm_is_current_master(self.as_raw()) }
-    }
-
-    /// Tag recent feeder work for temporary capacity hints during syncobj waits.
-    /// User scheduling attributes and CPU affinity remain unchanged.
-    pub fn set_syncobj_wait_hint(&self, util_min: u32, duration_ms: u32) {
-        // SAFETY: this File keeps the opened drm_file alive; the C helper
-        // bounds both arguments and serializes the per-file hint internally.
-        unsafe { bindings::drm_syncobj_set_wait_hint(self.as_raw(), util_min, duration_ms) };
     }
 
     fn driver_priv(&self) -> *mut T {
@@ -116,16 +110,17 @@ impl<T: DriverFile> File<T> {
         raw_dev: *mut bindings::drm_device,
         raw_file: *mut bindings::drm_file,
     ) -> core::ffi::c_int {
-        // SAFETY: A callback from `struct drm_driver::open` guarantees that
-        // - `raw_dev` is valid pointer to a `struct drm_device`,
-        // - the corresponding `struct drm_device` has been registered.
-        let drm: &drm::Device<T::Driver> = unsafe { drm::Device::from_raw(raw_dev) };
-        let drm = unsafe { drm.assume_ctx::<crate::drm::Registered>() };
+        // SAFETY: A callback from `struct drm_driver::open` is only invoked after
+        // `drm_dev_register()` has published the device's minor, and `drm_minor_acquire()` holds a
+        // reference to `raw_dev` for the duration of `drm_open()`, satisfying `drm::Ioctl`.
+        let drm: &drm::Device<T::Driver, crate::drm::Ioctl> =
+            unsafe { drm::Device::from_raw(raw_dev) };
 
-        // SAFETY: `raw_file` is a valid pointer to a `struct drm_file`.
-        let file = unsafe { File::<T>::from_raw(raw_file) };
+        let Some(guard) = drm.registration_guard() else {
+            return ENODEV.to_errno();
+        };
 
-        let inner = match T::open(drm) {
+        let inner = match T::open(&guard) {
             Err(e) => {
                 return e.to_errno();
             }
@@ -136,8 +131,11 @@ impl<T: DriverFile> File<T> {
         // `postclose_callback()`.
         let driver_priv = KBox::into_raw(unsafe { Pin::into_inner_unchecked(inner) });
 
-        // SAFETY: By the type invariants of `Self`, `self.as_raw()` is always valid.
-        unsafe { (*file.as_raw()).driver_priv = driver_priv.cast() };
+        // SAFETY: `raw_file` is a valid `struct drm_file` allocated by `drm_file_alloc()`.
+        // Although `drm_debugfs_clients_add()` has already published `raw_file` to debugfs
+        // readers, those readers do not access `driver_priv`, so no concurrent access to
+        // `driver_priv` occurs before `open_callback()` returns.
+        unsafe { (*raw_file).driver_priv = driver_priv.cast() };
 
         0
     }
@@ -234,8 +232,39 @@ impl<T: DriverFile> File<T> {
 
 impl<T: DriverFile> super::private::Sealed for File<T> {}
 
-/// Returns whether the calling task holds DRM master on an active KMS display device.
-pub fn current_is_kms_master() -> bool {
-    // SAFETY: `drm_current_is_kms_master()` inspects `current->files` under its own lock.
-    unsafe { bindings::drm_current_is_kms_master() }
+/// Downstream DRM file extensions not yet upstream.
+///
+/// Kept isolated from the upstreamable core `File` implementation so the core bindings can be
+/// submitted cleanly without changing the public Rust API used by drivers.
+mod ext {
+    use super::{
+        bindings,
+        DriverFile,
+        File, //
+    };
+
+    impl<T: DriverFile> File<T> {
+        /// Tag recent feeder work for temporary capacity hints during syncobj waits.
+        ///
+        /// User scheduling attributes and CPU affinity remain unchanged.
+        ///
+        /// Downstream extension wrapping `drm_syncobj_set_wait_hint()`.
+        pub fn set_syncobj_wait_hint(&self, util_min: u32, duration_ms: u32) {
+            // SAFETY: By the type invariants of `Self`, `self.as_raw()` is a valid open
+            // `struct drm_file`. `drm_syncobj_set_wait_hint()` clamps both arguments and
+            // serializes the per-file hint internally via `file->table_lock`.
+            unsafe { bindings::drm_syncobj_set_wait_hint(self.as_raw(), util_min, duration_ms) };
+        }
+    }
+
+    /// Returns whether the calling task holds DRM master on an active KMS display device.
+    ///
+    /// Downstream extension wrapping `drm_current_is_kms_master()`.
+    pub fn current_is_kms_master() -> bool {
+        // SAFETY: `drm_current_is_kms_master()` inspects `current->files` via `iterate_fd()`,
+        // which handles a null `files` pointer and locks `files->file_lock` internally.
+        unsafe { bindings::drm_current_is_kms_master() }
+    }
 }
+
+pub use self::ext::current_is_kms_master;

@@ -1562,7 +1562,7 @@ static void ave_suspend_failure_resumes_mctf_test(struct kunit *test)
 {
 	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, true);
 
-	t->ave.fw_state = AVE_FW_RECOVERING;
+	t->ave.fw_state = AVE_FW_BROKEN;
 	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), -EBUSY);
 
 	t->enc_ready = true;
@@ -1586,10 +1586,28 @@ static void ave_suspend_without_mctf_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
 }
 
+/* Runtime recovery has stopped the firmware: sleep must work before the next encode. */
+static void ave_suspend_after_recovery_test(struct kunit *test)
+{
+	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, false);
+
+	t->ave.fw_state = AVE_FW_RECOVERING;
+	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), 0);
+	t->enc_ready = true;
+	v4l2_m2m_try_schedule(t->enc_ctx);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 0U);
+
+	KUNIT_ASSERT_EQ(test, ave_resume(t->dev), 0);
+	/* The next start still has to confirm the power cycle. */
+	KUNIT_EXPECT_EQ(test, t->ave.fw_state, AVE_FW_RECOVERING);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
+}
+
 static struct kunit_case ave_suspend_test_cases[] = {
 	KUNIT_CASE(ave_suspend_pauses_and_resumes_mctf_test),
 	KUNIT_CASE(ave_suspend_failure_resumes_mctf_test),
 	KUNIT_CASE(ave_suspend_without_mctf_test),
+	KUNIT_CASE(ave_suspend_after_recovery_test),
 	{}
 };
 

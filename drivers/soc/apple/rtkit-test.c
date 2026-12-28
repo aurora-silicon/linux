@@ -11,6 +11,7 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/soc/apple/dcp-v27-sleep.h>
 
 #define RTK_TEST_MAX_SENT 32
 #define RTK_TEST_IOVA_BASE 0x10000000
@@ -2436,6 +2437,183 @@ static void rtk_test_readopt_balances_saved_jobs_on_cancel(struct kunit *test)
 	rtk_test_sync_ack_state = NULL;
 }
 
+/* Expect @jobs reservations on each counter that is in use. */
+static void rtk_test_expect_jobs(struct kunit *test, struct apple_rtkit *rtk, int jobs)
+{
+	KUNIT_EXPECT_EQ(test, atomic_read(&rtk->m5_saved.jobs),
+			rtk->m5_saved.tracked ? jobs : 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rtk->v27_jobs),
+			IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) ? jobs : 0);
+}
+
+/*
+ * Queueing work that is already pending adds no run, so it must leave no
+ * reservation behind: one left over would keep the receive side from ever
+ * looking drained, one dropped too many would let it look drained early.
+ */
+static void rtk_test_saved_queue_duplicate(struct kunit *test, bool tracked)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	struct rtk_test_sync_ack_hold_state *st;
+	bool started;
+	int i;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	init_completion(&st->started);
+	init_completion(&st->release);
+
+	rtk->m5_saved.tracked = tracked;
+	rtk_test_sync_ack_state = st;
+	INIT_WORK(&rtk->sync_ack_work, rtk_test_sync_ack_block_fn);
+
+	/* The first run is held in its work function, the second stays pending. */
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	started = wait_for_completion_timeout(&st->started, HZ * 5) != 0;
+	KUNIT_EXPECT_TRUE(test, started);
+	rtk_test_expect_jobs(test, rtk, 1);
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	rtk_test_expect_jobs(test, rtk, 2);
+
+	for (i = 0; i < 3; i++) {
+		apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+		rtk_test_expect_jobs(test, rtk, 2);
+	}
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_v27_rx_drained(rtk));
+
+	complete_all(&st->release);
+	flush_workqueue(rtk->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&st->invocations), 2);
+	rtk_test_expect_jobs(test, rtk, 0);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_v27_rx_drained(rtk),
+			IS_ENABLED(CONFIG_APPLE_SOC_SLEEP));
+
+	/* Once idle, the work can be queued and completes as usual. */
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	flush_workqueue(rtk->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&st->invocations), 3);
+	rtk_test_expect_jobs(test, rtk, 0);
+	rtk_test_sync_ack_state = NULL;
+}
+
+static void rtk_test_saved_queue_duplicate_tracked(struct kunit *test)
+{
+	rtk_test_saved_queue_duplicate(test, true);
+}
+
+static void rtk_test_saved_queue_duplicate_untracked(struct kunit *test)
+{
+	rtk_test_saved_queue_duplicate(test, false);
+}
+
+struct rtk_test_blocker {
+	struct work_struct work;
+	struct completion release;
+};
+
+static void rtk_test_blocker_fn(struct work_struct *work)
+{
+	struct rtk_test_blocker *b = container_of(work, struct rtk_test_blocker, work);
+
+	wait_for_completion_timeout(&b->release, HZ * 5);
+}
+
+/* Teardown cancels an acknowledgment that never ran and drops its one reservation. */
+static void rtk_test_detach_balances_saved_jobs(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	struct rtk_test_blocker *b;
+
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	init_completion(&b->release);
+	INIT_WORK(&b->work, rtk_test_blocker_fn);
+
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	spin_lock_init(&ctx->mbox.rx_lock);
+	raw_spin_lock_init(&ctx->mbox.rx_hw_lock);
+	ctx->mbox.cookie = rtk;
+	ctx->mbox.rx = apple_rtkit_rx;
+	rtk->mbox = &ctx->mbox;
+	rtk->m5_saved.tracked = true;
+
+	/* The queue is ordered: the acknowledgment waits behind the blocker. */
+	queue_work(rtk->wq, &b->work);
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	KUNIT_EXPECT_TRUE(test, work_pending(&rtk->sync_ack_work));
+	rtk_test_expect_jobs(test, rtk, 1);
+
+	apple_rtkit_detach_rx(rtk);
+	KUNIT_EXPECT_FALSE(test, work_pending(&rtk->sync_ack_work));
+	KUNIT_EXPECT_NULL(test, ctx->mbox.rx);
+	rtk_test_expect_jobs(test, rtk, 0);
+
+	complete(&b->release);
+	flush_workqueue(rtk->wq);
+	rtk_test_expect_jobs(test, rtk, 0);
+}
+
+/* An OSLOG counter a refused sleep took from the mailbox is echoed when the sleep hands it back. */
+static void rtk_test_late_disarm_echoes_oslog(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 counter = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x10;
+	struct apple_mbox_msg msg = { .msg0 = counter, .msg1 = APPLE_RTKIT_EP_OSLOG };
+	struct apple_rtkit_v27_scope *s = kzalloc_obj(*s);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	ctx->mbox.dev = get_device(rtk->dev);
+	ctx->mbox.irq_recv_not_empty = -1;
+	rtk->mbox = &ctx->mbox;
+	rtk->oslog_echo = true;
+
+	/* As apple_rtkit_v27_arm() leaves it, with one message kept. */
+	mutex_lock(&ctx->mbox.lifecycle_lock);
+	s->rtk = rtk;
+	s->held = true;
+	INIT_KFIFO(s->deferred);
+	kfifo_put(&s->deferred, msg);
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_v27_disarm(s, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, counter);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, 0ULL);
+}
+
+/*
+ * The same for the saved scope, whose receive is live again as its work runs: a newer counter
+ * that is owed already keeps its place, and its own echo answers both.
+ */
+static void rtk_test_saved_work_echoes_oslog(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 counter = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x10;
+	struct apple_mbox_msg msg = { .msg0 = counter, .msg1 = APPLE_RTKIT_EP_OSLOG };
+
+	rtk->oslog_echo = true;
+	atomic_set(&rtk->v27_jobs, 2);
+
+	kfifo_put(&rtk->m5_saved.deferred, msg);
+	apple_rtkit_m5_saved_work(&rtk->m5_saved.work);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, counter);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, 0ULL);
+
+	rtk->oslog_owed = counter + 1;
+	kfifo_put(&rtk->m5_saved.deferred, msg);
+	apple_rtkit_m5_saved_work(&rtk->m5_saved.work);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, counter + 1);
+	rtk->oslog_owed = 0;
+	atomic_set(&rtk->v27_jobs, 0);
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_hello_accepts_supported),
 	KUNIT_CASE(rtk_test_hello_rejects_unsupported),
@@ -2499,6 +2677,11 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_polled_end_hands_off),
 	KUNIT_CASE(rtk_test_hold_rx_flushes_sync_ack_without_sync_syslog_ack),
 	KUNIT_CASE(rtk_test_readopt_balances_saved_jobs_on_cancel),
+	KUNIT_CASE(rtk_test_saved_queue_duplicate_tracked),
+	KUNIT_CASE(rtk_test_saved_queue_duplicate_untracked),
+	KUNIT_CASE(rtk_test_detach_balances_saved_jobs),
+	KUNIT_CASE(rtk_test_late_disarm_echoes_oslog),
+	KUNIT_CASE(rtk_test_saved_work_echoes_oslog),
 	{}
 };
 
