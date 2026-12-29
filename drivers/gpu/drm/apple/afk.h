@@ -142,6 +142,8 @@ struct apple_epic_service_ops {
 	bool singleton;
 	/* AFKV2: the provider sends this service's OPEN itself, afk_service_open(). */
 	bool open_later;
+	/* EPIC: recognize the announcement without allocating a slot or sending OPEN. */
+	bool announce_only;
 	/* Compact EPIC: do not send compact start (0x12) on announcement. */
 	bool defer_start;
 
