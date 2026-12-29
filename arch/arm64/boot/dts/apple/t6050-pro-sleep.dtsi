@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Deep sleep (suspend to RAM) on the J714s, K114s and K116s (M5 Pro): the sleep controller and
+ * Deep sleep on the J714s, J716s, K114s and K116s (M5 Pro): the sleep controller and
  * what it needs from the rest of the tree. The coprocessors it stops are bound by their drivers.
  * A board adds its port controllers' flags, its AP pins and its SoC values.
  */
@@ -32,6 +32,7 @@
 	apple,always-on;
 };
 
+/* Keep the GPU firmware powered through s2idle. Losing GFX here crashed both G17S coprocessors. */
 &ps_gfx {
 	apple,always-on;
 };
