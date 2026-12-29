@@ -127,6 +127,21 @@ pub(crate) const fn sksm_render_cfg_identity_update(is_first: bool, needs_reconf
     is_first || needs_reconfig
 }
 
+/// Whether an inline compute `QueueConfig` carries `qos_update` (`+0x52`).
+/// On M5 HAL300 (`is_m5 && !is_hal400`), every inline compute config updates QoS identity;
+/// on G17P (`!is_m5`) and M6 HAL400 (`is_hal400`), `qos_update` is set on initial install
+/// and whenever `needs_reconfig` is pending (context/owner/policy/VM rebind or recovery).
+#[inline]
+pub(crate) const fn sksm_compute_cfg_identity_update(
+    is_m5: bool, is_hal400: bool, is_first: bool, needs_reconfig: bool,
+) -> bool {
+    if is_m5 && !is_hal400 {
+        true
+    } else {
+        is_first || needs_reconfig
+    }
+}
+
 pub(crate) fn may_defer_doorbell(
     batch: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool {

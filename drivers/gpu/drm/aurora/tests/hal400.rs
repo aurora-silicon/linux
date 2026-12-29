@@ -280,6 +280,35 @@ mod suite {
         check_words!(rd32, &cfg_m6; 0x00 => 0x0f, 0x6e => 0, 0x8a => 2, 0x8e => 10);
         check_words!(rd64, &cfg_m6; 0x72 => 0, 0x7a => 0xffff_fc20_0004_0000, 0x82 => 7);
 
+        /* HAL400 compute tag-15 must set qos_update (+0x52) on needs_reconfig after reuse/reset. */
+        checks!(
+            queue::sksm_compute_cfg_identity_update(true, true, true, false),
+            queue::sksm_compute_cfg_identity_update(true, true, false, true),
+            !queue::sksm_compute_cfg_identity_update(true, true, false, false),
+            queue::sksm_compute_cfg_identity_update(true, false, false, false),
+            queue::sksm_compute_cfg_identity_update(false, false, true, false),
+            queue::sksm_compute_cfg_identity_update(false, false, false, true),
+            !queue::sksm_compute_cfg_identity_update(false, false, false, false),
+        );
+        let mut cfg_rebind = [0u8; 0xc0];
+        let rebind_upd = queue::sksm_compute_cfg_identity_update(true, true, false, true);
+        cmd::encode_sksm_queue_config_for(
+            &mut cfg_rebind, 0x80_0400_0000, 0xffff_fc20_0001_0000, 32, false, 2, 2, 2, 4,
+            0xffff_fc20_0002_0000, 2, 33, 0xffff_fc20_0003_0000, 1, rebind_upd, 99,
+            0, u64::MAX, u32::MAX, u32::MAX, None, true, true,
+        );
+        check_words!(rd16, &cfg_rebind; 0x1a => 0, 0x62 => 1);
+        check_words!(rd32, &cfg_rebind; 0x52 => 1);
+        let mut cfg_steady = [0u8; 0xc0];
+        let steady_upd = queue::sksm_compute_cfg_identity_update(true, true, false, false);
+        cmd::encode_sksm_queue_config_for(
+            &mut cfg_steady, 0x80_0400_0000, 0xffff_fc20_0001_0000, 32, false, 2, 2, 2, 4,
+            0xffff_fc20_0002_0000, 2, 33, 0xffff_fc20_0003_0000, 1, steady_upd, 99,
+            0, u64::MAX, u32::MAX, u32::MAX, None, true, true,
+        );
+        check_words!(rd16, &cfg_steady; 0x1a => 0, 0x62 => 1);
+        check_words!(rd32, &cfg_steady; 0x52 => 0);
+
         /* HAL400 compute command (0x1020 B) + kick entry (+0x138 event mask & exact ckpt0). */
         let mut cd = kbuf!(hal400::COMPUTE_CMD_BYTES);
         let cargs = cmd::SksmComputeArgs {
