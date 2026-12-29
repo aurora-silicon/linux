@@ -1800,14 +1800,18 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 						"Wi-Fi event: id=%#x status=%u size=%u\n",
 						command, status, size);
 			} else {
-				wifi->reply_valid = true;
-				wifi->reply_sequence = sequence;
-				wifi->reply_status = status;
-				wifi->reply_command = wire_command;
-				if (wifi->reply_buffer && sequence == wifi->reply_capture) {
-					wifi->reply_size = size - 24;
-					memcpy(wifi->reply_buffer, packet + 24,
-					       min(wifi->reply_size, wifi->reply_capacity));
+				/* A late reply must not hide the one the command is waiting for. */
+				if (sequence == wifi->reply_capture) {
+					wifi->reply_valid = true;
+					wifi->reply_sequence = sequence;
+					wifi->reply_status = status;
+					wifi->reply_command = wire_command;
+					if (wifi->reply_buffer) {
+						wifi->reply_size = size - 24;
+						memcpy(wifi->reply_buffer, packet + 24,
+						       min(wifi->reply_size,
+							   wifi->reply_capacity));
+					}
 				}
 				if (command == 10) {
 					wifi->country_valid = !status && size >= 27;
