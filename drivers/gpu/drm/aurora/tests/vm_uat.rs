@@ -661,7 +661,7 @@ mod suite {
                 }
             };
             for qid in 32..64u32 {
-                let lay = CLay::new(is_m5, qid);
+                let lay = ok!(CLay::new_for_spec(is_m5, false, false, 2, 0, 0, qid));
                 check(&lay.client_ranges(), &lay.lower_ranges());
                 eqs!(lay.pinned_bytes() => ckib * 1024);
             }
@@ -2286,13 +2286,14 @@ mod suite {
         let arena = vm::M5_CANONICAL_RESV_END - target::M5_POOL_ARENA_START;
         let bof = |b, n| ok!(ok!(PoolGeometry::g17s(b, n)).backing_bytes());
         let (full_pro, full_max, def_u) = (bof(j714, 0x400), bof(j716c, 0x400), bof(ultra, DEF_B));
+        let comp = ok!(queue::SksmComputeLayout::new_for_spec(true, false, false, 2, 0, 0, 32));
         eqs!(
             full_pro => 0x80_0000 + 0x4000 + 0x1_0000_0000,
             full_max => 0x100_0000 + 0x4000 + 0x2_0000_0000,
             bof(j714, DEF_B) => 0x80_0000 + 0x4000 + 8 * 0x40_0000,
             bof(j716c, DEF_B) => 0x100_0000 + 0x4000 + 8 * 0x80_0000,
             def_u => 0x3f_f000 * 8 + 0x4000 + 8 * 0x100_0000,
-            queue::SksmComputeLayout::new(true, 32).pinned_bytes() => bof(chip::m5_board(), DEF_B),
+            comp.pinned_bytes() => bof(chip::m5_board(), DEF_B),
         );
         checks!(
             full_pro as u64 * 8 <= arena, full_max as u64 * 4 <= arena,

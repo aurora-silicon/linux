@@ -386,14 +386,20 @@ pub(crate) struct Footprint {
 }
 
 impl Footprint {
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
-        (cmd.attachments.count != 0).then_some(Self {
-            ranges: cmd.attachments,
-            whole: cmd.render.render_flags
-                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0,
-            objects: crate::vm::ObjectSpans::empty(),
-        })
+    /// Fills `self` from `cmd`. `objects` populates `self.objects` for the named ranges.
+    #[inline]
+    fn fill_from_cmd(
+        &mut self, cmd: &ring::DecodedCmd,
+        objects: impl FnOnce(&[(u64, u64)], &mut crate::vm::ObjectSpans),
+    ) {
+        let count = cmd.attachments.count;
+        self.ranges.count = count;
+        if count != 0 {
+            self.ranges.ranges[..count].copy_from_slice(&cmd.attachments.ranges[..count]);
+        }
+        self.whole = cmd.render.render_flags
+            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0;
+        objects(&cmd.attachments.ranges[..count], &mut self.objects);
     }
 
     pub(crate) fn empty() -> Self {
@@ -424,14 +430,7 @@ impl Footprint {
 
     #[inline(never)]
     pub(crate) fn fill_in_vm(&mut self, cmd: &ring::DecodedCmd, vm: &Vm) {
-        let count = cmd.attachments.count;
-        self.ranges.count = count;
-        if count != 0 {
-            self.ranges.ranges[..count].copy_from_slice(&cmd.attachments.ranges[..count]);
-        }
-        self.whole = cmd.render.render_flags
-            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0;
-        vm.fill_attachment_objects(&cmd.attachments.ranges[..count], &mut self.objects);
+        self.fill_from_cmd(cmd, |ranges, objects| vm.fill_attachment_objects(ranges, objects));
     }
 
     #[inline]
@@ -443,6 +442,16 @@ impl Footprint {
         }
         dst.whole = self.whole;
         self.objects.copy_into(&mut dst.objects);
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
+        if cmd.attachments.count == 0 {
+            return None;
+        }
+        let mut fp = Self::empty();
+        fp.fill_from_cmd(cmd, |_, objects| objects.reset_empty());
+        Some(fp)
     }
 
     #[cfg(CONFIG_KUNIT = "y")]

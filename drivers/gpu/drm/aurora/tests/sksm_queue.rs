@@ -1787,7 +1787,7 @@ mod suite {
             GFP_KERNEL,
         ));
         let m5_r = SksmRenderLayout::new(cmd::PbLayout::new(true, 16 << 30), 0);
-        let m5_c = SksmComputeLayout::new(true, 32);
+        let m5_c = ok!(SksmComputeLayout::new_for_spec(true, false, false, 2, 0, 0, 32));
         {
             let r_charge = gem::MemReservation::kernel(&ledger, m5_r.pinned_bytes() as u64);
             let c_charge = gem::MemReservation::kernel(&ledger, m5_c.pinned_bytes() as u64);
