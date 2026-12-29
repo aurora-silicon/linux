@@ -4,6 +4,41 @@
 
 use super::*;
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn commit_cmd_submit_meta(
+    slot: &StampSlot, stamp_val: u64, kick: u64, long: bool, traversal: bool, ticks: *const u64,
+    cmd: &DecodedCmd, has_replay: bool, head: &mut Option<KBox<Deferred>>,
+    prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
+) {
+    let ts = if has_replay {
+        head.as_deref_mut()
+            .and_then(|h| {
+                let next = h.next;
+                h.replay.get_mut(next)
+            })
+            .and_then(|r| r.parked.timestamps.take())
+    } else if cmd.has_timestamps {
+        let src = match head.as_mut() { Some(h) => &mut h.ts_writes, None => prepared_ts };
+        src.iter().position(|(c, _)| *c == cmd.end_cons).map(|i| src.swap_remove(i).1)
+    } else {
+        None
+    };
+    if let Some(unattached) = slot.set_submit_meta(stamp_val, kick, long, traversal, ticks, ts) {
+        if has_replay {
+            if let Some(r) = head.as_deref_mut().and_then(|h| {
+                let next = h.next;
+                h.replay.get_mut(next)
+            }) {
+                r.parked.timestamps = Some(unattached);
+            }
+        } else if cmd.has_timestamps {
+            let src = match head.as_mut() { Some(h) => &mut h.ts_writes, None => prepared_ts };
+            let _ = src.push_within_capacity((cmd.end_cons, unattached));
+        }
+    }
+}
+
 impl Queue {
     #[inline(always)]
     pub(super) fn encode_render_configs(
@@ -48,7 +83,6 @@ impl Queue {
         let fw_times = g.comp_graph(comp_ch).map_or(FwTimes::None, |sc| {
             if sc.is_m5 { FwTimes::M5Compute([0; 2]) } else { FwTimes::G17pCompute([0; 2]) }
         });
-        let parent_retired = comp_slot.in_flight() == 0;
         let mut chan_deps = [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX];
         let mut chan_deps_len = 0;
         let back = cmd.compute.prior_compute;
@@ -66,7 +100,9 @@ impl Queue {
                 }
             }
         }
-        let (fence, stamp_val) = comp_slot.push_full(stamp_prep, None, fw_times)?;
+        let (fence, stamp_val, prev_in_flight) =
+            comp_slot.push_full_with_depth(stamp_prep, None, fw_times)?;
+        let parent_retired = prev_in_flight == 0;
         let rollback = StampRollback::new(&self.fw, comp_qid, comp_slot, stamp_val);
         let mut comp_prior_render = [None; RENDER_PAIRS_MAX];
         let mut through = [Through::Nothing; RENDER_PAIRS_MAX];
@@ -114,7 +150,6 @@ impl Queue {
         let dslot = (sc.submitted as usize) % sc.desc_slots;
         let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
         rollback.commit();
-        attach_cmd_timestamps(comp_slot, stamp_val, cmd, has_replay, head, prepared_ts);
         let (wn_held, wn_kicks) = wn_turn.commit(
             comp_slot, stamp_val, sc.ctx.cpu(), prep_rgen, cmd.has_timestamps, COMPUTE_WN_KICKS,
         );
@@ -126,8 +161,12 @@ impl Queue {
         sc.needs_reconfig = false;
         sc.needs_steady_cfg = cfg_update;
         let (prev_ts, kick_ts) = self.fw.qid_next_ts(comp_qid);
-        comp_slot.set_kick(stamp_val, kick_ts);
-        comp_slot.set_ray(stamp_val, long, !is_m5 && cmd.compute_ray.gen1.enabled());
+        let (ticks_cpu, ts_va) = sc.ticks(rslot);
+        commit_cmd_submit_meta(
+            comp_slot, stamp_val, kick_ts, long, !is_m5 && cmd.compute_ray.gen1.enabled(),
+            if !is_m5 { ticks_cpu.cast_const().cast() } else { core::ptr::null() },
+            cmd, has_replay, head, prepared_ts,
+        );
         let parent_ts = sc.kick_parent.take(prev_ts);
         let parent_pipelined = parent_ts == 0 || parent_retired;
         sc.submitted = sc.submitted.wrapping_add(1);
@@ -145,8 +184,6 @@ impl Queue {
         let (cfg_cpu, cfg_va) = sc.cfg_record(rslot);
         let pred_va = sc.records.gpu_va + (rec_off + SKSM_COMP_PRED_OFF) as u64;
         let ann_va = sc.records.gpu_va + (rec_off + SKSM_COMP_ANN_OFF) as u64;
-        let (ticks_cpu, ts_va) = sc.ticks(rslot);
-        if !is_m5 { comp_slot.set_ticks(stamp_val, ticks_cpu.cast_const().cast()); }
         let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
         sc.last_target_stamp = Some(target_stamp);
         let support_va = sc.support.gpu_va;
@@ -405,31 +442,37 @@ impl Queue {
         g.published_compute(
             cmd, ComputeMark { seq: cmd.cseq, kick: kick_ts, stamp: stamp_val, ch: comp_ch as u8 },
         );
-        if !is_m5 {
-            let mut retained_producers: [Option<Fence>; 2] = [None, None];
-            if let Some(p) = producer {
+        let comp_has_host_ts = if !is_m5 {
+            let p0 = if let Some(p) = producer {
                 self.render_stamp_slot.note_firmware_consumer(&p);
-                comp_slot.set_producer(stamp_val, &p);
-                retained_producers[0] = Some(p);
-            } else if let Some(pf) = fw_waits.first_foreign_fence(Some(comp_qid)) {
-                comp_slot.set_producer(stamp_val, &pf);
-                retained_producers[0] = Some(pf);
-            }
-            if let Some(p) = sibling_producer {
+                Some(p)
+            } else {
+                fw_waits.first_foreign_fence(Some(comp_qid))
+            };
+            if let Some(p) = sibling_producer.as_ref() {
                 if let Some(sib) = &g.render_sibling {
-                    sib.slot.note_firmware_consumer(&p);
+                    sib.slot.note_firmware_consumer(p);
                 }
-                comp_slot.set_producer(stamp_val, &p);
-                let index = usize::from(retained_producers[0].is_some());
-                retained_producers[index] = Some(p);
             }
-            if let Some(own) = fw_waits.own_fence(comp_qid) {
-                comp_slot.note_firmware_consumer(&own);
-                comp_slot.set_producer(stamp_val, &own);
-                retained_producers[1] = Some(own);
+            let own = fw_waits.own_fence(comp_qid);
+            let has_host_ts = comp_slot.finish_producers_and_ts_pending(
+                stamp_val,
+                &[p0.as_ref(), sibling_producer.as_ref(), own.as_ref()],
+                own.as_ref(),
+            );
+            let mut retained_producers: [Option<Fence>; 2] = [p0, None];
+            for p in [sibling_producer, own].into_iter().flatten() {
+                if !retained_producers.iter().flatten().any(|s| s.raw() == p.raw()) {
+                    if let Some(dst) = retained_producers.iter_mut().find(|slot| slot.is_none()) {
+                        *dst = Some(p);
+                    }
+                }
             }
             g.retain(RETAINED_COMPUTE, stamp_val, cmd, retained_producers);
-        }
+            Some(has_host_ts)
+        } else {
+            None
+        };
         g.comp_seq += 1;
         g.comp_order[comp_ch] = g.comp_seq;
         if self.spec.firmware_cross_waits() && fw_waits.has_host_ts() {
@@ -444,7 +487,8 @@ impl Queue {
                 &fence,
                 FwSource {
                     qid: comp_qid, ts: kick_ts, render: false, vm: self.vm.id, gen: prep_rgen,
-                    has_host_ts: comp_slot.host_timestamps_pending(),
+                    has_host_ts: comp_has_host_ts
+                        .unwrap_or_else(|| comp_slot.host_timestamps_pending()),
                 },
             );
         }
@@ -474,13 +518,13 @@ impl Queue {
             let p = unsafe { sr.records.cpu.add(at) }.cast::<u64>();
             (sr.fs_qid, if sr.is_m5 { FwTimes::M5Render(p) } else { FwTimes::G17pRender(p) })
         });
-        let rend_in_flight = rend_slot.in_flight();
-        let rend_busy = rend_in_flight > 0;
         let batch_renders = cmds.iter().filter(|c| {
                 c.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16
             }).count().min(u16::MAX as usize) as u16;
         let render_backlog = g.backlog[LANE_RENDER].len();
-        let (fence, stamp_val) = rend_slot.push_full(stamp_prep, None, fw_times)?;
+        let (fence, stamp_val, rend_in_flight) =
+            rend_slot.push_full_with_depth(stamp_prep, None, fw_times)?;
+        let rend_busy = rend_in_flight > 0;
         let rollback = StampRollback::new(&self.fw, fs_qid, rend_slot, stamp_val);
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
@@ -661,7 +705,6 @@ impl Queue {
         let pub_now = shim::coarse_now_ns();
         sr.tvb_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
-        attach_cmd_timestamps(rend_slot, stamp_val, cmd, has_replay, head, prepared_ts);
         let (wn_held, wn_kicks) = wn_turn.commit(
             rend_slot, stamp_val, sr.ctx.cpu(), prep_rgen, cmd.has_timestamps, RENDER_WN_KICKS,
         );
@@ -672,8 +715,10 @@ impl Queue {
         sr.needs_reconfig = false;
         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
         let _ = self.fw.qid_next_ts(sr.fs_qid);
-        rend_slot.set_kick(stamp_val, kick_ts);
-        rend_slot.set_ray(stamp_val, long, false);
+        commit_cmd_submit_meta(
+            rend_slot, stamp_val, kick_ts, long, false, core::ptr::null(),
+            cmd, has_replay, head, prepared_ts,
+        );
         let ancestor = (ordinal > 0).then(|| prev_ts.wrapping_sub(1) & ((1u64 << 40) - 1));
         let pass_seq = (kick_ts & 0xff) as u8;
         sr.submitted = sr.submitted.wrapping_add(1);
@@ -823,9 +868,13 @@ impl Queue {
             // wrote. The render window (`render_depth`, the 32 slots) has retired the slot's
             // previous render before this one is submitted.
             if let Some((_, cpu)) = render_meta {
-                // SAFETY: `render_meta` checked the slot lies in the copies' kernel mapping.
-                // Publication orders the WC stores with the commands.
-                unsafe { core::ptr::write_bytes(cpu, 0, crate::target::META_SLOT_BYTES as usize) };
+                let max_pb_pages = (sr.pb_layout.slots * sr.pb_layout.block_pages()) as u64;
+                for (off, len) in crate::target::meta_clear_ranges(num_clusters, max_pb_pages) {
+                    // SAFETY: `render_meta` checked `[0, META_SLOT_BYTES)` lies in the copies'
+                    // kernel mapping, and `meta_clear_ranges` bounds every `(off, len)` within it.
+                    // Publication orders the WC stores with the commands.
+                    unsafe { core::ptr::write_bytes(cpu.add(off), 0, len) };
+                }
             }
             let gtp_va = sr.targets.geometry()
                 .gtp_va_with_meta(tpc_va, sr.has_gtp, render_meta.map(|(gva, _)| gva));
@@ -1295,24 +1344,25 @@ impl Queue {
             rend_slot: &Arc<StampSlot>, rend_pair: usize, other_pair: usize,
             paired_hal200: bool, stamp_val: u64, producer: Option<Fence>,
             other_stamp: Option<u64>,
-        ) {
+        ) -> bool {
             let other = paired_hal200.then(|| {
                 if other_pair == 0 { Some(&*q.render_stamp_slot) } else {
                     g.render_sibling.as_ref().map(|s| &*s.slot)
                 }
             }).flatten();
-            let saved = collect_non_m5_render_producers(
+            let (saved, has_host_ts) = collect_non_m5_render_producers(
                 &q.stamp_slot, other, fw_waits, rend_slot, paired_hal200, stamp_val, producer,
                 other_stamp,
             );
             g.retain(render_engine(rend_pair), stamp_val, cmd, saved);
+            has_host_ts
         }
-        if !is_m5 {
+        let rend_has_host_ts = (!is_m5).then(|| {
             retain_non_m5_render_fences(
                 self, g, fw_waits, cmd, rend_slot, rend_pair, other_pair,
                 paired_hal200, stamp_val, producer, other_stamp,
-            );
-        }
+            )
+        });
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         fn record_sksm_render_live(
@@ -1359,7 +1409,8 @@ impl Queue {
                 &fence,
                 FwSource {
                     qid: fs_qid_rec, ts: kick_ts, render: true, vm: self.vm.id, gen: prep_rgen,
-                    has_host_ts: rend_slot.host_timestamps_pending(),
+                    has_host_ts: rend_has_host_ts
+                        .unwrap_or_else(|| rend_slot.host_timestamps_pending()),
                 },
             );
         }

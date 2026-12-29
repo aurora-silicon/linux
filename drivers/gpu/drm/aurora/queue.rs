@@ -82,7 +82,6 @@ pub(crate) use reclaim::*;
 pub(crate) use sksm_compute::*;
 pub(crate) use sksm_layout::*;
 pub(crate) use sksm_render::*;
-pub(in crate::queue) use submit_classic::*;
 pub(crate) use waits::*;
 
 const MAX_IN_SYNCS: usize = 2048;
