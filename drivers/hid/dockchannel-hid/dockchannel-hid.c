@@ -3135,12 +3135,6 @@ static int dockchannel_hid_suspend(struct device *dev)
 	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
 	int i, ret;
 
-	/* Drain any wake or cold-restore restart before suspending HID drivers. */
-	for (i = 0; i < MAX_INTERFACES; i++) {
-		if (dchid->ifaces[i])
-			flush_work(&dchid->ifaces[i]->restart_work);
-	}
-
 	/* HID drivers may still need the transport while preparing for sleep. */
 	for (i = 0; i < MAX_INTERFACES; i++) {
 		struct dchid_iface *iface = dchid->ifaces[i];
