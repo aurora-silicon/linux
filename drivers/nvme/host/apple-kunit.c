@@ -50,6 +50,41 @@ static void apple_nvme_test_set_reg(struct apple_nvme *anv, unsigned int off,
 	*(__force __le32 *)(anv->mmio_nvmmu + off) = cpu_to_le32(val);
 }
 
+static void apple_nvme_test_nvmmu_resource(struct kunit *test)
+{
+	struct resource regs[] = {
+		DEFINE_RES_MEM_NAMED(0, SZ_256K, "nvme"),
+		DEFINE_RES_MEM_NAMED(SZ_1M, SZ_16K, "ans"),
+		DEFINE_RES_MEM_NAMED(SZ_2M, SZ_256K, "nvmmu"),
+	};
+	struct platform_device pdev = { .resource = regs, .num_resources = 2 };
+	const struct apple_nvme_hw *hw = &apple_nvme_t8132_hw;
+
+	/* A shared window must include the last complete TCB register. */
+	regs[0].end = APPLE_NVMMU_TCB_STAT + sizeof(u32) - 1;
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs), &regs[0]);
+	regs[0].end--;
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs),
+			    ERR_PTR(-EINVAL));
+
+	/* Short legacy windows need the separate range, in either order. */
+	pdev.num_resources = 3;
+	regs[0].end = SZ_64K - 1;
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs), &regs[2]);
+	swap(regs[1], regs[2]);
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs), &regs[1]);
+
+	/* Only T8132 can use the alias in a full-sized split layout. */
+	regs[0].end = SZ_256K - 1;
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs), &regs[0]);
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, &apple_nvme_t8140_hw,
+							    regs), &regs[1]);
+	regs[1].name = "ans";
+	regs[2].name = "unnamed";
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs),
+			    ERR_PTR(-EINVAL));
+}
+
 /* The invalidation writes the tag and reports a non-zero status as -EIO. */
 static void apple_nvme_test_inval_status(struct kunit *test)
 {
@@ -1991,6 +2026,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_crashlog_nomap_memory),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_key_size),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_tcb),
+	KUNIT_CASE(apple_nvme_test_nvmmu_resource),
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
 	KUNIT_CASE(apple_nvme_test_stale_held_until_stop),
