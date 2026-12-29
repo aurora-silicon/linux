@@ -167,16 +167,22 @@ static void apple_sleep_test_words(struct kunit *test)
 					    soc->gate_off[i].offset);
 		for (i = 0; i < soc->ngate_coprocs; i++) {
 			const struct apple_sleep_gate_coproc *g = &soc->gate_coprocs[i];
+			const char *name = g->path ?: g->compatible;
 
-			KUNIT_EXPECT_TRUE(test, g->path[0] == '/');
+			KUNIT_ASSERT_NOT_NULL_MSG(test, name, "%s: gate %d lacks a selector",
+						  c, i);
+			if (g->path)
+				KUNIT_EXPECT_EQ(test, name[0], '/');
+			else
+				KUNIT_EXPECT_NE(test, name[0], '\0');
 			if (g->ps_ro) {
 				KUNIT_EXPECT_NE(test, g->ps, 0U);
 				KUNIT_EXPECT_EQ(test, g->ps % 4, 0U);
 				KUNIT_EXPECT_FALSE_MSG(test, apple_sleep_test_has(all, g->ps),
 						       "%s: %s read-only word %#x is in ps_all",
-						       c, g->path, g->ps);
+						       c, name, g->ps);
 			} else if (g->ps) {
-				apple_sleep_test_in(test, c, g->path, all, g->ps);
+				apple_sleep_test_in(test, c, name, all, g->ps);
 			}
 		}
 	}
