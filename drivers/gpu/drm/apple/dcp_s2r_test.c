@@ -2076,6 +2076,35 @@ static void dcp_s2r_t8103_13_5_dpms_sleep_guards(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_hib_prepare(dcp), -EIO);
 	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
 #endif
+
+	/* Repeated deep-sleep resume must not re-gate once cold-stopped or crashed. */
+	ctx->nops = 0;
+	ctx->put_darts_calls = 0;
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(dev), 0);
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 0U);
+
+	WRITE_ONCE(dcp->sleep_cold_stopped, false);
+	WRITE_ONCE(dcp->crashed, true);
+	ctx->nops = 0;
+	ctx->put_darts_calls = 0;
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(dev), 0);
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 0U);
+
+	WRITE_ONCE(dcp->sleep_cold_stopped, true);
+	WRITE_ONCE(dcp->crashed, false);
+	ctx->nops = 0;
+	ctx->put_darts_calls = 0;
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(dev), 0);
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 0U);
 }
 #endif
 

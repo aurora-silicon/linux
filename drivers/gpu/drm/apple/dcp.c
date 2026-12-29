@@ -17707,7 +17707,9 @@ static int dcp_platform_resume(struct device *dev)
 	if (dcp_13_5_dpms_capable(dcp)) {
 		guard(mutex)(&dcp->s2r_prewarm_lock);
 		if (dcp->dpms_powered_off && READ_ONCE(dcp->s2r_fw_down)) {
-			if (pm_resume_via_firmware()) {
+			if (pm_resume_via_firmware() &&
+			    !READ_ONCE(dcp->sleep_cold_stopped) &&
+			    !READ_ONCE(dcp->crashed)) {
 				int ret;
 
 				/*
