@@ -5,6 +5,7 @@
  * Copyright (C) 2016, Intel Corporation
  * Author: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
  */
+#include <linux/math64.h>
 #include <uapi/linux/sched/types.h>
 #include "sched.h"
 
@@ -429,6 +430,29 @@ static bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
 	return ret;
 }
 
+/*
+ * Ramp utilization linearly from 25% of peak performance at busy_boost_us / 4
+ * to 100% at busy_boost_us, compensating for the 25% DVFS headroom added by
+ * map_util_perf() (factor 4/5) so effective performance reaches max_cap
+ * smoothly at elapsed_ns == boost_ns rather than jumping straight to peak
+ * frequency on brief interactive bursts.
+ */
+static unsigned long sugov_busy_boost_util(s64 elapsed_ns, s64 boost_ns,
+					   unsigned long max_cap)
+{
+	if (boost_ns <= 0 || elapsed_ns <= 0 || !max_cap)
+		return 0;
+
+	if (elapsed_ns >= boost_ns)
+		return max_cap;
+
+	if (elapsed_ns < (boost_ns >> 2))
+		return 0;
+
+	return mul_u64_u64_div_u64((u64)max_cap * 4, (u64)elapsed_ns,
+				   (u64)boost_ns * 5);
+}
+
 /**
  * sugov_busy_boost() - Boost a CPU that has stayed busy.
  * @sg_cpu: the sugov data for the CPU
@@ -437,11 +461,12 @@ static bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
  * Frequency-invariant utilization grows in proportion to the frequency the
  * CPU runs at, so a task that starts running flat out on a CPU clocked down
  * by idle takes long to raise the frequency. A CPU that has not entered its
- * idle loop for busy_boost_us has more work than its utilization shows yet:
- * request its maximum capacity for it until it idles again. Work that idles
- * in between, however briefly, is not affected. 0 turns this off.
+ * idle loop for busy_boost_us / 4 has more work than its utilization shows
+ * yet: ramp its utilization floor linearly from 25% of peak performance at
+ * busy_boost_us / 4 to @max_cap at busy_boost_us until it idles again. Work
+ * that idles in between, however briefly, is not affected. 0 turns this off.
  *
- * Return: @max_cap for a CPU busy for at least busy_boost_us, 0 otherwise
+ * Return: ramped utilization floor up to @max_cap, or 0 if not eligible
  */
 static unsigned long sugov_busy_boost(struct sugov_cpu *sg_cpu,
 				      unsigned long max_cap)
@@ -469,7 +494,8 @@ static unsigned long sugov_busy_boost(struct sugov_cpu *sg_cpu,
 		return 0;
 	}
 
-	return (s64)(now - sg_cpu->busy_since) >= boost_ns ? max_cap : 0;
+	return sugov_busy_boost_util((s64)(now - sg_cpu->busy_since),
+				     boost_ns, max_cap);
 }
 #else /* !CONFIG_NO_HZ_COMMON: */
 static inline bool sugov_hold_freq(struct sugov_cpu *sg_cpu) { return false; }
@@ -718,10 +744,12 @@ static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
 /*
  * The slow ramp sugov_busy_boost() bounds comes from utilization that grows
  * with the frequency, so it only exists where utilization is
- * frequency-invariant. Bound it to about one tick there, if the frequency can
- * be switched from the scheduler context: short boosts are cheap only then.
+ * frequency-invariant. Enable a progressive ramp ending at 8 ms when the
+ * frequency can be switched from scheduler context: the 2 ms onset stays
+ * clear of brief interactive wakeups, moderate bursts walk through efficient
+ * intermediate OPPs, and sustained compute still reaches peak clock in 8 ms.
  */
-#define SUGOV_BUSY_BOOST_US	1000
+#define SUGOV_BUSY_BOOST_US	8000
 
 static void sugov_init_busy_boost(struct sugov_tunables *tunables,
 				  struct cpufreq_policy *policy)
@@ -1108,3 +1136,7 @@ bool sugov_is_governor(struct cpufreq_policy *policy)
 }
 
 cpufreq_governor_init(schedutil_gov);
+
+#if IS_ENABLED(CONFIG_CPU_FREQ_GOV_SCHEDUTIL_KUNIT_TEST)
+#include "cpufreq_schedutil_test.c"
+#endif

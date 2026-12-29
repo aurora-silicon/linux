@@ -202,6 +202,17 @@ config CPU_FREQ_GOV_SCHEDUTIL
 
 	  If in doubt, say N.
 
+config CPU_FREQ_GOV_SCHEDUTIL_KUNIT_TEST
+	bool "KUnit tests for the schedutil cpufreq governor" if !KUNIT_ALL_TESTS
+	depends on CPU_FREQ_GOV_SCHEDUTIL && NO_HZ_COMMON && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Test the progressive busy-boost utilization ramp in the schedutil
+	  cpufreq governor, including brief burst immunity, monotonic OPP
+	  progression, uclamp_max compliance, and edge-case arithmetic.
+
+	  Only useful for kernel developers; say N unless testing schedutil.
+
 comment "CPU frequency scaling drivers"
 
 config CPUFREQ_DT
