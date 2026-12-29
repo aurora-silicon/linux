@@ -90,7 +90,9 @@ mod suite {
             ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
-            rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
+            rd(true, max.render_pairs()) => 32,
+            rd(false, 1) => queue::sksm_render_slots(false),
+            queue::sksm_render_slots(false) => 36, rd(false, 2) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
             !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
         /* Every other command set takes exact counts, M5's and later only on two pairs. */

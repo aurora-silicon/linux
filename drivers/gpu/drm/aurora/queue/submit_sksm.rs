@@ -39,6 +39,19 @@ fn commit_cmd_submit_meta(
     }
 }
 
+pub(super) const fn sksm_render_ta_notify(
+    is_m5: bool, render_pairs: usize, ordinal: u64, in_flight: usize, batch_renders: u16,
+    backlog: usize,
+) -> bool {
+    if is_m5 {
+        true
+    } else {
+        cmd::ta_notify_for_depth(
+            ordinal, in_flight, batch_renders, backlog, render_depth(false, render_pairs),
+        )
+    }
+}
+
 impl Queue {
     #[inline(always)]
     pub(super) fn encode_render_configs(
@@ -849,7 +862,7 @@ impl Queue {
             let scene_end_va = pb_va + (scene_table_off as u64) + (SKSM_PB_SCENES as u64) * 0x80;
             let (scratch_slots, scratch_stride, metric_stride) = if is_m5 {
                 (SKSM_PB_SCENES, 64usize, 64usize)
-            } else { (0x24usize, 0x20usize, 4usize) };
+            } else { (SKSM_G17P_PB_SCRATCH_SLOTS, 0x20usize, 4usize) };
             let (pm_scratch, pm_metric) = cmd::sksm_scene_registers(
                 is_m5, scene_idx, sr.pb_scratch_gva, sr.metrics_client_gva, scratch_slots,
                 scratch_stride, metric_stride,
@@ -865,8 +878,8 @@ impl Queue {
             let tpc_va = sr.tpc_in_use();
             // Clustered tiling expects zeroed clustering metadata: give this render its slot's copy,
             // zeroed as its record is, never one an earlier or still-running render of the target
-            // wrote. The render window (`render_depth`, the 32 slots) has retired the slot's
-            // previous render before this one is submitted.
+            // wrote. The render window (`render_depth`) has retired the slot's previous render
+            // before this one is submitted.
             if let Some((_, cpu)) = render_meta {
                 let max_pb_pages = (sr.pb_layout.slots * sr.pb_layout.block_pages()) as u64;
                 for (off, len) in crate::target::meta_clear_ranges(num_clusters, max_pb_pages) {
@@ -927,12 +940,9 @@ impl Queue {
                 num_clusters,
                 fragment_busy,
                 fs_aux_control,
-                ta_notify: if is_m5 { true } else {
-                    cmd::ta_notify_for_depth(
-                        ordinal, rend_in_flight, batch_renders, render_backlog,
-                        sksm_render_slots(false),
-                    )
-                },
+                ta_notify: sksm_render_ta_notify(
+                    is_m5, q.render_pairs, ordinal, rend_in_flight, batch_renders, render_backlog,
+                ),
                 work_state_word: wn_word,
                 ta_ids,
                 fs_ids,
