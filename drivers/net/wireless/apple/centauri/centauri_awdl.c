@@ -128,6 +128,7 @@ struct centauri_awdl {
 	u32 scan_pauses;
 	int scan_restart_rc;
 	u32 station_follows;
+	u32 starts;		/* sessions begun, for whatever reason */
 	bool following;
 	unsigned long parent_seen;
 	unsigned long follow_retry_at;
@@ -1809,6 +1810,7 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 	spin_lock_irqsave(&awdl->peer_lock, flags);
 	WRITE_ONCE(awdl->active, true);
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+	awdl->starts++;
 	restart = awdl->scan_paused;
 	awdl->scan_paused = false;
 	cen_awdl_push_chanseq_locked(awdl);
@@ -2920,11 +2922,11 @@ static int cen_awdl_status_show(struct seq_file *s, void *unused)
 		   awdl->follow_rc, awdl->adopt_bad_sync,
 		   awdl->adopt_no_time, awdl->rx_root_us, awdl->rx_timed,
 		   awdl->rtap_len, awdl->rtap_present, awdl->rtap_fallbacks);
-	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u scan_pauses=%u scan_restart_rc=%d parent_moves=%u meets=%u meet_rc=%d meet=%pM\n",
+	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u scan_pauses=%u scan_restart_rc=%d starts=%u parent_moves=%u meets=%u meet_rc=%d meet=%pM\n",
 		   awdl->refreshes, awdl->refresh_rc, awdl->resumes,
 		   awdl->resume_rc, awdl->station_follows,
 		   awdl->scan_pauses, awdl->scan_restart_rc,
-		   awdl->parent_moves,
+		   awdl->starts, awdl->parent_moves,
 		   awdl->meets, awdl->meet_rc, awdl->meet.mac);
 	seq_printf(s, "peer_seq_adds=%u peer_seq_differs=%u\n",
 		   awdl->peer_seq_adds, awdl->peer_seq_differs);
