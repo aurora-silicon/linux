@@ -3226,6 +3226,93 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	cft_park_wake(ctx);
 }
 
+/*
+ * An isolated wake after being parked for at least APPLE_PARK_MIN_IDLE_NS does
+ * not arm the 1 ms restore dwell: verify_from_restore stays false, the lazy
+ * verify backstop is armed beyond one tick (TICK_NSEC + 1 ms) so cpuidle
+ * governors can stop the scheduler tick on CONFIG_HZ <= 250 kernels, and an
+ * immediate idle entry verifies inline, cancels verify_timer, and re-parks.
+ */
+static void cft_test_park_isolated_wake(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_park_setup(test);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned long flags;
+	bool parked, active, from_restore;
+	u64 delay_isolated, delay_burst;
+
+	local_irq_save(flags);
+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	KUNIT_ASSERT_TRUE(test, priv->parked);
+
+	/* Simulate a cluster that was parked for 2 ms before waking. */
+	raw_spin_lock(&priv->lock);
+	priv->park_time = ktime_sub_ns(ktime_get(), 2 * APPLE_PARK_MIN_IDLE_NS);
+	raw_spin_unlock(&priv->lock);
+
+	apple_soc_cpufreq_park_wake(priv);
+	apple_soc_cpufreq_park_wake(priv);
+	from_restore = priv->verify_from_restore;
+	delay_isolated = apple_soc_cpufreq_verify_delay_ns(priv);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_FALSE(test, from_restore);
+	KUNIT_EXPECT_GE(test, delay_isolated, (u64)TICK_NSEC + NSEC_PER_MSEC);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
+
+	/* Immediate idle re-entry must verify inline, cancel verify_timer, and park. */
+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	parked = priv->parked;
+	active = hrtimer_active(&priv->verify_timer);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_FALSE(test, active);
+	KUNIT_EXPECT_EQ(test, priv->parks, 2);
+
+	/* Contrasting rapid wake (< 1 ms after park): dwell engages at 1 ms. */
+	apple_soc_cpufreq_park_wake(priv);
+	apple_soc_cpufreq_park_wake(priv);
+	from_restore = priv->verify_from_restore;
+	delay_burst = apple_soc_cpufreq_verify_delay_ns(priv);
+	cft_thaw(ctx, flags);
+
+	KUNIT_EXPECT_TRUE(test, from_restore);
+	KUNIT_EXPECT_EQ(test, delay_burst, (u64)APPLE_DVFS_VERIFY_LAZY_NS);
+}
+
+static void cft_test_fast_die_tick_skip(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8112_info, 4);
+	struct apple_fast_die *fd = cft_fast_die(test, ctx);
+	struct apple_fast_die_timer ft = { .fd = fd };
+	unsigned long base = jiffies - 10 * HZ;
+
+	timer_setup(&ft.timer, apple_fast_die_tick,
+		    TIMER_DEFERRABLE | TIMER_PINNED);
+
+	/* Parked cluster: tick must re-arm without claiming or sampling. */
+	fd->last_poll = base;
+	WRITE_ONCE(ctx->priv->parked, true);
+	WRITE_ONCE(fd->polling, false);
+	apple_fast_die_tick(&ft.timer);
+	KUNIT_EXPECT_EQ(test, fd->last_poll, base);
+	timer_delete_sync(&ft.timer);
+
+	/* Active non-deferrable hrtimer: tick must also skip claiming. */
+	WRITE_ONCE(ctx->priv->parked, false);
+	WRITE_ONCE(fd->polling, true);
+	apple_fast_die_tick(&ft.timer);
+	KUNIT_EXPECT_EQ(test, fd->last_poll, base);
+	timer_delete_sync(&ft.timer);
+
+	/* Active unparked cluster with !polling: tick claims the window. */
+	WRITE_ONCE(fd->polling, false);
+	fd->suspended = true;
+	apple_fast_die_tick(&ft.timer);
+	KUNIT_EXPECT_NE(test, fd->last_poll, base);
+	timer_delete_sync(&ft.timer);
+}
+
 static int cft_arm_verify_remote_cpu1(void *data)
 {
 	struct cft_cpu1 *t = data;
@@ -4072,6 +4159,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_park_limit),
 	KUNIT_CASE(cft_test_park_restore_qos),
 	KUNIT_CASE(cft_test_park_min_floor),
+	KUNIT_CASE(cft_test_park_isolated_wake),
 	KUNIT_CASE(cft_test_park_inline_verify),
 	KUNIT_CASE(cft_test_park_restore_dwell),
 	KUNIT_CASE(cft_test_park_inline_remote_timer),
@@ -4089,6 +4177,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_fast_die_limit),
 	KUNIT_CASE(cft_test_fast_die_interval),
 	KUNIT_CASE(cft_test_fast_die_claim),
+	KUNIT_CASE(cft_test_fast_die_tick_skip),
 	KUNIT_CASE(cft_test_fast_die_arm),
 	KUNIT_CASE(cft_test_fast_die_cap),
 	KUNIT_CASE(cft_test_fast_die_cap_unverified),
