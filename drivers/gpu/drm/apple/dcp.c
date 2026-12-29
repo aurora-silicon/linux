@@ -9781,6 +9781,24 @@ static bool dcp_panel_handed_over(struct device_node *panel_np)
 	return lit;
 }
 
+/*
+ * Aura sets /chosen/apple,dcp-rtkit-running to 0 when its display setup
+ * quiesces the main DCP after RTKit has booted (leaving the ASC RUN bit set).
+ * Only an explicit 0 means quiesced; absence must keep adopting the running
+ * session because waking a running DCP can panic it.
+ */
+static bool dcp_handoff_quiesced(void)
+{
+	struct device_node *chosen __free(device_node) =
+		of_find_node_by_path("/chosen");
+	u32 running;
+
+	return chosen &&
+	       !of_property_read_u32(chosen, "apple,dcp-rtkit-running",
+				     &running) &&
+	       running == 0;
+}
+
 static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *data)
 {
 	struct device_node *panel_np;
@@ -10093,7 +10111,8 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	}
 	bool adopt_running = !live &&
 			     of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
-			     dcp->fixed_phy && dcp->hw.afk_adopt_endpoints;
+			     dcp->fixed_phy && dcp->hw.afk_adopt_endpoints &&
+			     !dcp_handoff_quiesced();
 
 	/* External H17P supplies shared-buffer addresses during RTKit startup. */
 	if (live)
