@@ -668,14 +668,17 @@ static void sta_mgmt_work(struct work_struct *work)
 		spin_unlock_irqrestore(&m->response_lock, flags);
 		if (old)
 			ieee80211_free_txskb(s->hw, old);
+		mutex_lock(&m->command_mutex);
 		mt7932_sta_build_txd(frame, frame + 32, length, pid, true, 0, 0,
 				     s->slot.wtbl, encrypt);
-		mutex_lock(&m->command_mutex);
 		/* It may have waited for the AP before this one. */
 		if (memcmp(frame + 32 + 4, s->bssid, ETH_ALEN)) {
 			ret = -EPERM;
 		} else if (encrypt && s->hw_keys[4] == MT_CIPHER_NONE) {
 			s->tx_no_key++;
+			ret = -EPERM;
+		} else if (!encrypt && note[1] & 0x40 && s->hw_keys[4] != MT_CIPHER_NONE) {
+			s->tx_soft++;	/* as in sta_send_data() */
 			ret = -EPERM;
 		} else {
 			ret = mt_submit_frame(m, frame, 32 + length);
@@ -867,7 +870,7 @@ out:
 void mt_sta_tx_token(struct mt7932 *m, unsigned int token, u16 tries,
 		     struct sk_buff_head *done)
 {
-	struct mt7932_sta *s = m->sta;
+	struct mt7932_sta *s = smp_load_acquire(&m->sta);
 
 	if (!s || token >= ARRAY_SIZE(s->out))
 		return;
@@ -887,7 +890,7 @@ void mt_sta_tx_token(struct mt7932 *m, unsigned int token, u16 tries,
 /* data_lock held: what a list of returned buffers has changed. */
 void mt_sta_tx_back(struct mt7932 *m, unsigned int returned)
 {
-	struct mt7932_sta *s = m->sta;
+	struct mt7932_sta *s = smp_load_acquire(&m->sta);
 
 	if (s && returned)
 		mt7932_sta_pace_back(&s->pace, returned,
@@ -902,7 +905,7 @@ void mt_sta_tx_back(struct mt7932 *m, unsigned int returned)
 void mt_sta_tx_sent(struct mt7932 *m, struct sk_buff_head *done)
 {
 	struct ieee80211_rate_status rate = { .try_count = 1 };
-	struct mt7932_sta *s = m->sta;
+	struct mt7932_sta *s = smp_load_acquire(&m->sta);
 	struct ieee80211_sta *sta;
 	unsigned long flags;
 	struct sk_buff *skb;
@@ -1204,7 +1207,7 @@ static void sta_late_work(struct work_struct *work)
 			__skb_queue_tail(&done, s->out[i]);
 			s->out[i] = NULL;
 		}
-	more = !s->closed && (s->tx_data - m->tx_released != s->late.lost ||
+	more = s->up && !s->closed && (s->tx_data - m->tx_released != s->late.lost ||
 			      (full && s->late.still));
 	spin_unlock(&m->data_lock);
 	if (late && !s->stuck++)
@@ -1338,7 +1341,7 @@ static void sta_data_work(struct work_struct *work)
 	sta_kick(s);
 	if (sta_is_drained(s))
 		complete(&s->drained);
-	else
+	else if (READ_ONCE(s->up))
 		queue_delayed_work(system_percpu_wq, &s->late_work, HZ);
 	if (skb_queue_len(&s->data_q) < STA_QUEUE / 2)
 		ieee80211_wake_queues(s->hw);
@@ -1460,6 +1463,7 @@ static void sta_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u32 qu
 				s->leave_late++;
 			sta_quiet_before_leaving(s);
 		}
+		ieee80211_wake_queues(hw);	/* what had filled ours is gone */
 		return;
 	}
 	flush_work(&s->mgmt_work);
@@ -1529,10 +1533,20 @@ static void sta_stop(struct ieee80211_hw *hw, bool suspend)
 	spin_lock_irqsave(&s->m->response_lock, flags);
 	s->stuck_ns = 0;
 	spin_unlock_irqrestore(&s->m->response_lock, flags);
+	/* The interface is down, sta_remove() has seen to that. Nothing starts them again. */
+	cancel_delayed_work_sync(&s->scan_work);
+	cancel_delayed_work_sync(&s->gap_work);
+	cancel_delayed_work_sync(&s->watch_work);
+	cancel_delayed_work_sync(&s->bar_work);
 	cancel_delayed_work_sync(&s->stall_work);
 	cancel_work_sync(&s->data_work);
+	/* These two queue each other. */
+	cancel_delayed_work_sync(&s->late_work);
+	cancel_work_sync(&s->data_work);
+	WRITE_ONCE(s->hold, false);
 	ieee80211_purge_tx_queue(hw, &s->mgmt_q);
 	ieee80211_purge_tx_queue(hw, &s->data_q);
+	ieee80211_wake_queues(hw);
 	sta_forget_out(s);
 	for (i = 0; i < ARRAY_SIZE(s->track); i++) {
 		spin_lock_irqsave(&s->m->response_lock, flags);
@@ -1774,12 +1788,14 @@ static void sta_ask(struct mt7932_sta *s)
 	if (skb) {
 		skb->priority = 7;
 		skb_set_queue_mapping(skb, IEEE80211_AC_VO);
+		local_bh_disable();
 		rcu_read_lock();
 		if (ieee80211_tx_prepare_skb(s->hw, s->vif, skb, s->sband->band, NULL)) {
 			skb_queue_tail(&s->data_q, skb);
 			queue_work(system_dfl_wq, &s->data_work);
 		}
 		rcu_read_unlock();
+		local_bh_enable();
 	}
 	mod_delayed_work(system_percpu_wq, &s->watch_work, msecs_to_jiffies(STA_ASK_MS));
 }
@@ -1819,6 +1835,7 @@ static void sta_knock(struct mt7932_sta *s)
 	skb->protocol = htons(ETH_P_802_2);
 	skb->priority = 7;
 	skb_set_queue_mapping(skb, IEEE80211_AC_VO);
+	local_bh_disable();
 	rcu_read_lock();
 	if (ieee80211_tx_prepare_skb(s->hw, vif, skb, s->sband->band, NULL)) {
 		WRITE_ONCE(s->knock, skb);
@@ -1827,6 +1844,7 @@ static void sta_knock(struct mt7932_sta *s)
 		queue_work(system_dfl_wq, &s->data_work);
 	}
 	rcu_read_unlock();
+	local_bh_enable();
 }
 
 /* Runs while the firmware watches the beacons or a question is open, and ends by itself.
@@ -2661,7 +2679,9 @@ static void sta_cancel_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	struct mt7932_sta *s = hw->priv;
 
 	/* At most a second. Let it end by itself, and nothing follow. */
+	mutex_lock(&s->m->command_mutex);
 	WRITE_ONCE(s->scan_cancel, true);
+	mutex_unlock(&s->m->command_mutex);
 	wait_for_completion_timeout(&s->scan_done, msecs_to_jiffies(2000));
 	mod_delayed_work(system_percpu_wq, &s->scan_work, 0);
 	flush_delayed_work(&s->scan_work);
@@ -2722,7 +2742,7 @@ static void sta_tell_ba(struct mt7932_sta *s, u8 tid, enum mt7932_sta_ba_do what
 /* response_lock held. True when the shared code has nothing left to do. */
 bool mt_sta_event(struct mt7932 *m, const struct mt7932_event *event)
 {
-	struct mt7932_sta *s = m->sta;
+	struct mt7932_sta *s = smp_load_acquire(&m->sta);
 	const u8 *body = event->packet + 36;
 	size_t n = event->length > 36 ? event->length - 36 : 0;
 	u32 ms;
@@ -2859,6 +2879,8 @@ void mt_sta_tx_free(struct mt7932 *m, const u8 *packet, size_t length)
 	if (s && s->frees++ < 48)
 		sta_trace(s, 'f', 0, length, packet, min_t(size_t, length, 40));
 	if (!s)
+		return;
+	if (!READ_ONCE(s->up))
 		return;
 	queue_work(system_dfl_wq, &s->data_work);
 	if (READ_ONCE(s->hole.open) && READ_ONCE(sta_bar)) {
@@ -3247,7 +3269,7 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 		 */
 		if (!eapol &&
 		    (hw ? f.length < i + 8 || memcmp(f.data + i + 6, "\x88\x8e", 2) :
-		     !(f.frame_control & IEEE80211_FCTL_PROTECTED) || !s->hw_keys[4])) {
+		     !(f.frame_control & IEEE80211_FCTL_PROTECTED) || !READ_ONCE(s->hw_keys[4]))) {
 			spin_lock_irqsave(&m->response_lock, flags);
 			sta_traffic(s, now);
 			spin_unlock_irqrestore(&m->response_lock, flags);
@@ -3277,7 +3299,7 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 bool mt_sta_rx_piece(struct mt7932 *m, unsigned int ring, const u8 *packet, size_t length,
 		     bool last)
 {
-	struct mt7932_sta *s = m->sta;
+	struct mt7932_sta *s = smp_load_acquire(&m->sta);
 	struct mt7932_sta_join *j;
 	int ret;
 
@@ -3611,7 +3633,7 @@ static int sta_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	if (!add && READ_ONCE(s->authorized) &&
 	    (!sta_drain(s, STA_DRAIN_MS) || READ_ONCE(s->late.lost))) {
 		s->drain_late++;
-		ieee80211_connection_loss(s->vif);
+		ieee80211_connection_loss(vif);
 	}
 	mutex_lock(&s->m->command_mutex);
 	/* Authorized, so this is a change of the key and the next one follows at once. It
