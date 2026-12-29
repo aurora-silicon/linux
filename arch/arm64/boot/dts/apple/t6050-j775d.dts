@@ -821,5 +821,6 @@
 	status = "okay";
 };
 
+#include "t6050-j775d-display-sleep.dtsi"
 #include "t6050-desktop-wake-reasons.dtsi"
 #include "t6050-j775d-sleep.dtsi"

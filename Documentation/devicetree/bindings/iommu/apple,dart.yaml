@@ -272,10 +272,12 @@ properties:
   apple,gapf-slice:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: >
-      T6050. Offset, a multiple of 4, of this DART's word in the GAPF bank,
-      the sleep controller's gapf region. The word protects the power state
-      of the coprocessor behind the DART; a deep sleep that stops the DART
-      changes it. Set by the boot loader.
+      T6050. Offset in bytes, a multiple of 4, of this DART's word in
+      the GAPF bank on the DART's own die. The sleep controller names
+      this region gapf on die 0 and gapf-die1 on die 1. The same offset
+      on two dies refers to two different words. The word protects the
+      power state of the coprocessor behind the DART. A deep sleep that
+      stops the DART changes it.
 
   apple,gapf-slice-values:
     $ref: /schemas/types.yaml#/definitions/uint32-array
