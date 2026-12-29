@@ -76,6 +76,13 @@ void apple_dpin_token_revoke(struct apple_dpin_tokens *tokens, u64 generation);
 bool apple_dpin_token_access(const struct apple_dpin_tokens *tokens, u64 generation);
 const char *apple_dpin_stale_binding(const struct apple_dpin_tokens *tokens, u64 generation);
 
+static inline bool apple_dpin_can_reoffer(const struct apple_dpin_state *s,
+					  const struct apple_dpin_tokens *t, u64 generation)
+{
+	return s->alive && s->handed && !s->rearm && !s->paused &&
+	       t->handed == generation && apple_dpin_token_access(t, generation);
+}
+
 enum apple_dpin_event {
 	APPLE_DPIN_UP,
 	APPLE_DPIN_REARM,

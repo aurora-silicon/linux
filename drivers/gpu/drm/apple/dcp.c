@@ -12630,7 +12630,7 @@ static int dcp_platform_prepare(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	const char *why;
 	bool deep = dcp && pm_suspend_via_firmware();
-	bool deep_v27 = deep && dcp_v27_sleep_selected(dcp);
+	bool deep_v27 = dcp && (deep || apple_sleep_v27_managed(dev)) && dcp_v27_sleep_selected(dcp);
 	int ret;
 
 #ifdef CONFIG_HIBERNATION
@@ -17412,7 +17412,7 @@ static int dcp_platform_suspend(struct device *dev)
 
 	iomfb_v27_idle_cache_cancel(dcp);
 
-	if (pm_suspend_via_firmware() && dcp_v27_sleep_selected(dcp))
+	if ((pm_suspend_via_firmware() || apple_sleep_v27_managed(dev)) && dcp_v27_sleep_selected(dcp))
 		return dcp_v27_sleep_suspend(dcp);
 	if (pm_suspend_via_firmware() && dcp_v27_early_selected(dcp))
 		return dcp_v27_early_suspend(dcp);
@@ -19321,7 +19321,7 @@ static __maybe_unused int dcp_platform_pm_prepare(struct device *dev)
 
 	if (ret >= 0 && dcp) {
 		dcp_cec_pm_sleep(dcp, true);
-		if (pm_suspend_via_firmware())
+		if (pm_suspend_via_firmware() || apple_sleep_v27_managed(dev))
 			dcp_hdcp_pm_sleep(dcp, true);
 	}
 	return ret;

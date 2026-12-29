@@ -179,14 +179,18 @@ static int combo_stop(struct t6050_dp *dp, bool keep_aon)
 	atc_dp_tunnels_stop(dp);
 	if (dp->controller_active || dp->pipe_active)
 		return -EBUSY;
+	if (dp->domain[0].active && dp->domain[1].active)
+		apple_sleep_atc_state(dp->port, dp->banks[39], false);
 	ret = combo_quiesce(dp);
+	if (!ret && dp->domain[0].active && dp->domain[1].active)
+		apple_sleep_atc_state(dp->port, dp->banks[39], true);
 	if (!ret && dp->usb2_active) {
 		ret = apple_t6050_usb2_stop(&dp->usb_platform);
 		if (!ret)
 			dp->usb2_active = false;
 	}
 	/* The mode's own shutdown drops the wrapper; it is still held only if that did not run. */
-	if (!ret && combo_sleep_board())
+	if (!ret && (combo_sleep_board() || apple_sleep_managed_device_pm()))
 		ret = atc_domain_set(&dp->domain[2], false);
 	if (!ret && dp->ndomains > 3)
 		ret = atc_domain_set(&dp->domain[3], false);

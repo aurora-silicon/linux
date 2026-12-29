@@ -5745,7 +5745,21 @@ static void apple_dart_test_fault(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 }
 
+static void apple_dart_test_v27_banks(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, apple_dart_v27_id(0x48a340000ULL, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x48a340000ULL, false, true));
+	KUNIT_EXPECT_TRUE(test, apple_dart_v27_id(0x2b2300000ULL, true, true));
+	KUNIT_EXPECT_TRUE(test, apple_dart_v27_id(0x42b2340000ULL, false, true));
+	KUNIT_EXPECT_TRUE(test, apple_dart_v27_id(0x4306300000ULL, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x42b2340000ULL, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x42b2340000ULL, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x42b2180000ULL, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x82b2340000ULL, false, true));
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
+	KUNIT_CASE(apple_dart_test_v27_banks),
 	KUNIT_CASE(apple_dart_test_dcp_adt_target),
 	KUNIT_CASE(apple_dart_test_client_links),
 	KUNIT_CASE(apple_dart_test_display_only),

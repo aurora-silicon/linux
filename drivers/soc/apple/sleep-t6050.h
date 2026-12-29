@@ -16,6 +16,8 @@ enum {
 	T6050_CLK1, T6050_AFR_CLK, T6050_MEDIA_CLK, T6050_PERF,
 	T6050_MEDIA_PERF, T6050_TABLE0, T6050_TABLE1, T6050_MEDIA_TABLE,
 	T6050_REGIONS,
+	T6050_PS0_DIE1 = T6050_REGIONS,
+	T6050_MAX_REGIONS,
 };
 
 /* The most power words apple,entry-off-domains may name */
@@ -176,8 +178,8 @@ struct t6050_cluster_rt {
 };
 
 struct apple_sleep_region_state {
-	void __iomem *base[T6050_REGIONS];
-	struct resource resource[T6050_REGIONS];
+	void __iomem *base[T6050_MAX_REGIONS];
+	struct resource resource[T6050_MAX_REGIONS];
 	u32 cluster_saved[5], complex_observed, complex_request;
 	u32 rails[6], floor[5], floor_changed;
 	u64 ptd_saved;
@@ -232,9 +234,9 @@ struct apple_sleep_region_state {
 	u32 pmc154[2];
 	u8 pmu_rd[16];
 	int after_ans_ret[4];
-	u16 disp_children_lowered[5];
+	u16 disp_children_lowered[SLEEP_DISPLAYS_MAX];
 	/* Each display child's word as it read before the stop lowered it */
-	u32 disp_child_saved[5][16];
+	u32 disp_child_saved[SLEEP_DISPLAYS_MAX][16];
 	u32 mcc_cycle[2][10];
 	void __iomem *spmi_bus[T6050_SPMI_BUSES];
 	/* nub-spmi0's controller: its driver's lock is held through a returning PMU exchange */
@@ -381,7 +383,7 @@ static int sleep_region_validate(const struct apple_sleep_region_profile *p)
 {
 	unsigned int i, j;
 
-	if (!p || !p->count || p->count > T6050_REGIONS || !p->power.count)
+	if (!p || !p->count || p->count > T6050_MAX_REGIONS || !p->power.count)
 		return -EINVAL;
 	for (i = 0; i < p->count; i++)
 		if (!p->region[i].name || p->region[i].size < sizeof(u32))
@@ -500,7 +502,7 @@ static bool t6050_v27_retained_display_word(struct apple_sleep *s, u32 word)
 
 	if (!apple_sleep_v27_late())
 		return false;
-	for (d = 1; d < s->soc->ndisp; d++)
+	for (d = !s->soc->external_displays_only; d < s->soc->ndisp; d++)
 		for (j = 1; j < 3; j++)
 			if (word == s->soc->ps.disp[d][j])
 				return true;
@@ -876,6 +878,17 @@ static bool t6050_sleep_cpu_valid(u64 mpidr)
 	return (c < 2 && type == 4) || (c == 2 && type == 1);
 }
 
+/* One PMGR bank covers four external display CPUs, front ends and systems. */
+#define T6050_EXTERNAL_DISPLAYS(bank) \
+	{ SLEEP_REGION_WORD(bank, 0x278), SLEEP_REGION_WORD(bank, 0x268), \
+	  SLEEP_REGION_WORD(bank, 0x200) }, \
+	{ SLEEP_REGION_WORD(bank, 0x2e0), SLEEP_REGION_WORD(bank, 0x2d0), \
+	  SLEEP_REGION_WORD(bank, 0x230) }, \
+	{ SLEEP_REGION_WORD(bank, 0x2b0), SLEEP_REGION_WORD(bank, 0x2a0), \
+	  SLEEP_REGION_WORD(bank, 0x220) }, \
+	{ SLEEP_REGION_WORD(bank, 0x2c8), SLEEP_REGION_WORD(bank, 0x2b8), \
+	  SLEEP_REGION_WORD(bank, 0x228) }
+
 /*
  * The two PMGRs repeat the same three clusters. In the CPU nodes of
  * t6050-ultra.dtsi Aff1[4] selects the die and Aff2 still names the core type.
@@ -888,6 +901,12 @@ static const struct apple_sleep_soc t6050_ultra_sleep_soc = {
 	.boot_mpidr = 0x040000,
 	.cpu_count = 36,
 	.cpu_die_bit = BIT_ULL(12),
+	.ndisp = 8,
+	.external_displays_only = true,
+	.ps.disp = {
+		T6050_EXTERNAL_DISPLAYS(T6050_PS0),
+		T6050_EXTERNAL_DISPLAYS(T6050_PS0_DIE1),
+	},
 	.cpu_cluster_affinity = 1,
 	.cpu_clusters = 3,
 	.cpu_cores_per_cluster = 6,
@@ -1869,6 +1888,7 @@ static void t6050_sleep_pins_low(struct apple_sleep *s)
 		t6050_pin_low(r->ap_gpio + 4 * r->pins_low[i]);
 }
 
+
 static int t6050_sleep_begin(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
@@ -2102,6 +2122,23 @@ static const u8 t6050_disp_children[5][16] = {
 };
 static const u8 t6050_disp_nchildren[5] = { 16, 7, 7, 7, 7 };
 
+/* Display zero on a desktop is external. Its local slot is one on either die. */
+static unsigned int t6050_display_slot(const struct apple_sleep_soc *soc, unsigned int d)
+{
+	return soc->external_displays_only ? 1 + d % 4 : d;
+}
+
+static u32 t6050_display_child(const struct apple_sleep_soc *soc, unsigned int d, unsigned int j)
+{
+	unsigned int slot = t6050_display_slot(soc, d);
+	u32 child = t6050_no_ps[t6050_disp_children[slot][j]].word;
+
+	/* External children share their parent's bank. Panel children span several banks. */
+	if (!slot)
+		return child;
+	return SLEEP_REGION_WORD(SLEEP_REGION(soc->ps.disp[d][0]), SLEEP_REGION_OFFSET(child));
+}
+
 static int t6050_sleep_entry_lower(struct apple_sleep *s);
 
 /*
@@ -2126,8 +2163,8 @@ static int t6050_sleep_display_off_one(struct apple_sleep *s, unsigned int d)
 	/*
 	 * The ADT's device-check-ps-b4-sleep children of this set: any that reads on goes down first.
 	 */
-	for (j = 0; j < t6050_disp_nchildren[d]; j++) {
-		u32 child = t6050_no_ps[t6050_disp_children[d][j]].word;
+	for (j = 0; j < t6050_disp_nchildren[t6050_display_slot(s->soc, d)]; j++) {
+		u32 child = t6050_display_child(s->soc, d, j);
 		u32 cv = readl(sleep_region_reg(s, child));
 
 		if (!FIELD_GET(PS_TARGET, cv) && !FIELD_GET(PS_ACTUAL, cv))
@@ -2148,7 +2185,7 @@ static int t6050_sleep_display_off_one(struct apple_sleep *s, unsigned int d)
 	}
 	val &= ~(PS_AUTO_ENABLE | PS_FLAGS);
 	writel(val, sleep_region_reg(s, cpu));
-	if (!d) {
+	if (!t6050_display_slot(s->soc, d)) {
 		/* Internal gate snapshot was taken before SEP: the DT's display gate sequence */
 		t6050_seq(s, T6050_SEQ_DISP_GATE);
 	}
@@ -2168,13 +2205,13 @@ static int t6050_sleep_display_off_one(struct apple_sleep *s, unsigned int d)
  * lower actual state. macOS's own stop of those words starts by
  * clearing AUTO_ENABLE, so that state is ready too.
  */
-static bool t6050_display_word_ready(unsigned int d, u32 value)
+static bool t6050_display_word_ready(unsigned int slot, u32 value)
 {
 	if (FIELD_GET(PS_TARGET, value) != 0xf || (value & PS_DEV_DISABLE))
 		return false;
 	if (FIELD_GET(PS_ACTUAL, value) == 0xf)
 		return true;
-	return d && (value & PS_AUTO_ENABLE) && FIELD_GET(PS_ACTUAL, value);
+	return slot && (value & PS_AUTO_ENABLE) && FIELD_GET(PS_ACTUAL, value);
 }
 
 static bool t6050_display_word_off(u32 value)
@@ -2199,18 +2236,21 @@ static int t6050_sleep_display_prepare(struct apple_sleep *s)
 		}
 		for (j = 0; j < 3; j++) {
 			u32 value = readl(sleep_region_reg(s, s->soc->ps.disp[d][j]));
-			bool off_ok = d && t6050_display_word_off(value) &&
+			unsigned int slot = t6050_display_slot(s->soc, d);
+			bool off_ok = slot && t6050_display_word_off(value) &&
 				      (!j || t6050_display_word_off(r->display_saved[d][0]));
 
-			if (!t6050_display_word_ready(d, value) && !off_ok) {
+			if (!t6050_display_word_ready(slot, value) && !off_ok) {
 				dev_info(s->dev, "display %u: word %u reads %#x\n", d, j, value);
 				return -EAGAIN;
 			}
 			r->display_saved[d][j] = value;
 		}
 	}
-	r->gate_saved[0] = readl(s->disp_gate + 0x51c);
-	r->gate_saved[1] = readl(s->disp_gate + 0x540);
+	if (!s->soc->external_displays_only) {
+		r->gate_saved[0] = readl(s->disp_gate + 0x51c);
+		r->gate_saved[1] = readl(s->disp_gate + 0x540);
+	}
 	memset(r->disp_children_lowered, 0, sizeof(r->disp_children_lowered));
 	sleep_region_snapshot(s);
 	return 0;
@@ -3291,12 +3331,8 @@ static int t6050_cpm_prop(struct apple_sleep *s, const char *name, u64 **ops, un
  * A stopped core after the commit, as macOS's parked cores: its interrupts opted out, the
  * deep-sleep bits set, then WFI, powered until the sleep engine takes the cluster down.
  */
-static void __noreturn t6050_cpu_down(struct apple_sleep *s, u64 mpidr)
+static void t6050_mask_cpu_down(void)
 {
-	unsigned int c = t6050_cluster_id(s, mpidr);
-
-	if (c < ARRAY_SIZE(s->region->cpus_down))
-		atomic_inc(&s->region->cpus_down[c]);
 	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntp_ctl_el0);
 	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntv_ctl_el0);
 	isb();
@@ -3304,8 +3340,22 @@ static void __noreturn t6050_cpu_down(struct apple_sleep *s, u64 mpidr)
 	isb();
 	write_sysreg_s(1, SYS_APL_S3_7_C15_C5_0);
 	isb();
+}
+
+static void t6050_arm_cpu_down(void)
+{
+	t6050_mask_cpu_down();
 	write_sysreg_s(read_sysreg_s(SYS_APL_DEEP_SLEEP) | DEEP_SLEEP_ENABLE, SYS_APL_DEEP_SLEEP);
 	isb();
+}
+
+static void __noreturn t6050_cpu_down(struct apple_sleep *s, u64 mpidr)
+{
+	unsigned int c = t6050_cluster_id(s, mpidr);
+
+	if (c < ARRAY_SIZE(s->region->cpus_down))
+		atomic_inc(&s->region->cpus_down[c]);
+	t6050_arm_cpu_down();
 	for (;;) {
 		write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
 		dsb(sy);
@@ -3739,7 +3789,7 @@ static void t6050_sleep_restore_display(struct apple_sleep *s)
 			PS_DEV_DISABLE | PS_FLAGS | PS_ACTUAL)) | (readl(cpu) & PS_AUTO_STATE);
 		/* SYS, FE, CPU target, saved gate A/B, actual-state poll, AUTO_ENABLE. */
 		writel(keep, cpu);
-		if (!d) {
+		if (!t6050_display_slot(s->soc, d)) {
 			writel(r->gate_saved[0], s->disp_gate + 0x51c);
 			writel(r->gate_saved[1], s->disp_gate + 0x540);
 			/* Restore result must reach the DCP's warm-start gate. */
@@ -3756,11 +3806,11 @@ static void t6050_sleep_restore_display(struct apple_sleep *s)
 		 * go back to what they read before: nothing else raises them, and the display firmware
 		 * stalls at its first link access without them.
 		 */
-		for (j = 0; j < t6050_disp_nchildren[d]; j++) {
+		for (j = 0; j < t6050_disp_nchildren[t6050_display_slot(s->soc, d)]; j++) {
 			if (!(r->disp_children_lowered[d] & BIT(j)))
 				continue;
 			r->late_errors += !!sleep_ps_restore(sleep_region_reg(s,
-				t6050_no_ps[t6050_disp_children[d][j]].word), r->disp_child_saved[d][j]);
+				t6050_display_child(s->soc, d, j)), r->disp_child_saved[d][j]);
 		}
 		r->disp_children_lowered[d] = 0;
 	}
@@ -5373,6 +5423,7 @@ static const struct apple_sleep_soc t6050_sleep_soc = {
 	.cpu_start_stride = 6,
 	.cpu_valid = t6050_sleep_cpu_valid,
 	.ndisp = 5,
+	.display_order = { 0, 1, 2, 4, 3 },
 	.regions = &t6050_region_profile,
 	.ps = {
 		.ans = SLEEP_REGION_WORD(T6050_PS1, 0x140),
@@ -5382,14 +5433,7 @@ static const struct apple_sleep_soc t6050_sleep_soc = {
 		.disp = {
 			{ SLEEP_REGION_WORD(T6050_PS1, 0x1a8), SLEEP_REGION_WORD(T6050_PS1, 0x198),
 			  SLEEP_REGION_WORD(T6050_PS1, 0x180) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x278), SLEEP_REGION_WORD(T6050_PS0, 0x268),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x200) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2e0), SLEEP_REGION_WORD(T6050_PS0, 0x2d0),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x230) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2b0), SLEEP_REGION_WORD(T6050_PS0, 0x2a0),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x220) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2c8), SLEEP_REGION_WORD(T6050_PS0, 0x2b8),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x228) },
+			T6050_EXTERNAL_DISPLAYS(T6050_PS0),
 		},
 	},
 };
@@ -5429,7 +5473,7 @@ static int t6050_j716c_apertures(struct apple_sleep *s)
 		struct resource res;
 		int index;
 
-		if (!np || !of_device_is_compatible(np, i ? "apple,t6050-dcpext" :
+		if (i >= ARRAY_SIZE(asc) || !np || !of_device_is_compatible(np, i ? "apple,t6050-dcpext" :
 							  "apple,t6050-dcp"))
 			return -EINVAL;
 		index = of_property_match_string(np, "reg-names", "coproc");
@@ -5508,6 +5552,7 @@ static const struct apple_sleep_soc t6050_j716c_sleep_soc = {
 	.cpu_start_stride = 6,
 	.cpu_valid = t6050_sleep_cpu_valid,
 	.ndisp = 5,
+	.display_order = { 0, 1, 2, 4, 3 },
 	.regions = &t6050_j716c_region_profile,
 	.ps = {
 		.ans = SLEEP_REGION_WORD(T6050_PS1, 0x140),
@@ -5517,14 +5562,7 @@ static const struct apple_sleep_soc t6050_j716c_sleep_soc = {
 		.disp = {
 			{ SLEEP_REGION_WORD(T6050_PS1, 0x1a8), SLEEP_REGION_WORD(T6050_PS1, 0x198),
 			  SLEEP_REGION_WORD(T6050_PS1, 0x180) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x278), SLEEP_REGION_WORD(T6050_PS0, 0x268),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x200) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2e0), SLEEP_REGION_WORD(T6050_PS0, 0x2d0),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x230) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2b0), SLEEP_REGION_WORD(T6050_PS0, 0x2a0),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x220) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2c8), SLEEP_REGION_WORD(T6050_PS0, 0x2b8),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x228) },
+			T6050_EXTERNAL_DISPLAYS(T6050_PS0),
 		},
 	},
 };

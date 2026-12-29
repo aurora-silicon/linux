@@ -28,6 +28,7 @@
 #include <linux/reset.h>
 #include <linux/sched.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
@@ -2784,7 +2785,8 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	 * does: the host stops as for one (planned by the router's owner, whose notifier runs
 	 * ahead of this one).
 	 */
-	appledwc->sleep_deep = (!pm_suspend_default_s2idle() && !pm_suspend_no_platform()) ||
+	appledwc->sleep_deep = apple_sleep_managed_owner() ||
+			       (!pm_suspend_default_s2idle() && !pm_suspend_no_platform()) ||
 			       apple_atcphy_cio_sleep_planned(appledwc->usb2_phy);
 	/*
 	 * A hibernation image is restored after a reboot, with the controller reset and set up

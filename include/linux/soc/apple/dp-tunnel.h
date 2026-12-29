@@ -48,6 +48,7 @@ int apple_dcp_tb_dp_tunnel(struct device_node *connector_np, unsigned int dpin,
  * as @set_active does; may sleep.
  */
 bool apple_dp_tunnel_binding_live(void *binding);
+int apple_dp_tunnel_sleep_release(void *binding);
 
 /*
  * Thunderbolt glue: run @call(@arg) while the tunnel handed to appledrm

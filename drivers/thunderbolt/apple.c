@@ -827,6 +827,27 @@ bool apple_dp_tunnel_binding_live(void *data)
 }
 EXPORT_SYMBOL_GPL(apple_dp_tunnel_binding_live);
 
+/* The fabric releases a display while the connection manager retains
+ * the tunnel. Remember only its generation, never the provider pointer.
+ */
+int apple_dp_tunnel_sleep_release(void *data)
+{
+	const struct apple_dpin_binding *binding = data;
+	struct apple_dpin_ctx *c;
+
+	if (!binding || pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return -EINVAL;
+	c = binding->ctx;
+	guard(mutex)(&c->lock);
+	if (!c->state.alive || !c->state.handed || !c->state.paused ||
+	    c->tokens.handed != binding->generation ||
+	    !apple_dpin_token_access(&c->tokens, binding->generation))
+		return -ESTALE;
+	c->sleep_reoffer = binding->generation;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_dp_tunnel_sleep_release);
+
 /*
  * The binding's revocation (apple_dpin_release_binding()) takes the same
  * lock, so it comes before @call, which then does not run, or after it.
@@ -1092,6 +1113,25 @@ static void apple_dpin_work_fn(struct work_struct *work)
 	unsigned int actions;
 	u64 generation;
 	int ret;
+
+	/* dp_wq serializes the binding with teardown. This is an existing
+	 * handoff with a held provider reference. No new request or token.
+	 */
+	binding = NULL;
+	scoped_guard(mutex, &c->lock) {
+		if (c->sleep_reoffer && !c->state.paused) {
+			generation = c->sleep_reoffer;
+			c->sleep_reoffer = 0;
+			if (apple_dpin_can_reoffer(&c->state, &c->tokens, generation) &&
+			    c->binding && c->binding->generation == generation &&
+			    apple_dpin_provider_held(c->binding))
+				binding = c->binding;
+		}
+	}
+	if (binding) {
+		ret = apple_dpin_provider_invoke(binding, true);
+		dev_dbg(c->acio->dev, "dpin%u retained tunnel reoffer %d\n", c->idx, ret);
+	}
 
 	for (;;) {
 		scoped_guard(mutex, &c->lock) {
@@ -2942,7 +2982,7 @@ static void apple_dpin_resume_retries(struct apple_cio *acio)
 		guard(mutex)(&c->lock);
 		actions = apple_dpin_step(&c->state, acio->dp,
 					  APPLE_DPIN_RESUME, !!c->regs, 0);
-		if (actions & APPLE_DPIN_QUEUE)
+		if ((actions & APPLE_DPIN_QUEUE) || c->sleep_reoffer)
 			queue_work(acio->dp_wq, &c->work);
 		if (actions & APPLE_DPIN_ARM_RETRY)
 			mod_delayed_work(acio->dp_wq, &c->retry,
@@ -4545,6 +4585,9 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 /* The T6050 firmware sleep, selected by the sleep driver's profile and mem_sleep. */
 static bool apple_cio_t6050_sleep(struct apple_cio *acio)
 {
+	if (apple_sleep_router_managed())
+		return acio->hw == &apple_cio_t6050_hw && READ_ONCE(t6050_sleep_teardown) &&
+		       READ_ONCE(t6050_sleep_pcie) == 1;
 	return apple_t6050_sleep_described() &&
 	       READ_ONCE(t6050_sleep_teardown) && acio->hw == &apple_cio_t6050_hw &&
 	       apple_sleep_v27_late() && !pm_suspend_default_s2idle() &&
@@ -4788,7 +4831,7 @@ static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hibernation,
 	 * reopens it.
 	 */
 	if (READ_ONCE(acio->pcie_tunnel_requested) || acio->pcie_tunnel_populated) {
-		mode = removes ? 1 : READ_ONCE(t6050_sleep_pcie);
+		mode = removes || apple_sleep_router_managed() ? 1 : READ_ONCE(t6050_sleep_pcie);
 		/*
 		 * The T6050 firmware sleep takes the router's power whatever is behind
 		 * it. The tunnelled functions go first and in order, while the tunnel
@@ -4961,6 +5004,8 @@ static bool apple_cio_sleep_tears_down(struct apple_cio *acio)
 {
 	if (READ_ONCE(s2idle_teardown) || apple_cio_sleep_removes_domains(acio))
 		return true;
+	if (apple_sleep_router_managed())
+		return apple_cio_t6050_sleep(acio) && !READ_ONCE(acio->sleep_in_place);
 	/* A "freeze" is a suspend-to-idle with deep as the default too: the port stays up. */
 	if (pm_suspend_no_platform())
 		return false;
@@ -5363,7 +5408,8 @@ static int apple_cio_sleep_dp_entry_locked(struct apple_cio *acio, bool *paused)
 		return -EBUSY;
 	acio->sleep_dp_undo = false;
 	acio->sleep_dp_released = 0;
-	if (!apple_cio_t6050_sleep(acio) || pm_suspend_no_platform() ||
+	if (!apple_cio_t6050_sleep(acio) ||
+	    (pm_suspend_no_platform() && !apple_sleep_router_managed()) ||
 	    acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
 		return 0;
 	if (!apple_cio_sleep_tears_down(acio)) {

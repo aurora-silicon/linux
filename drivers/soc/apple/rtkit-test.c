@@ -2614,7 +2614,75 @@ static void rtk_test_saved_work_echoes_oslog(struct kunit *test)
 	atomic_set(&rtk->v27_jobs, 0);
 }
 
+static void rtk_test_ans_managed_refuse(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u32 ap, iop, status;
+
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	KUNIT_EXPECT_EQ(test, -EIO, apple_rtkit_ans_managed_check(rtk, &ap, &iop, &status));
+	rtk->ans_hold = true;
+	rtk->iop_power_state |= BIT(8);
+	KUNIT_EXPECT_EQ(test, 0, apple_rtkit_ans_check(rtk));
+	KUNIT_EXPECT_EQ(test, -EPROTO, apple_rtkit_ans_managed_check(rtk, &ap, &iop, &status));
+	KUNIT_EXPECT_EQ(test, iop, rtk->iop_power_state);
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->ans_wake = true;
+	KUNIT_EXPECT_EQ(test, -EPROTO, apple_rtkit_ans_managed_check(rtk, &ap, &iop, &status));
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
+}
+
+static void rtk_test_ans_managed_idle_pair(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	unsigned long flags;
+	int first, second, duplicate;
+
+	rtk_test_polled_setup(test, -1);
+	rtk->ans_hold = true;
+	local_irq_save(flags);
+	apple_rtkit_polled_begin(rtk);
+	first = apple_rtkit_ans_managed_request(rtk, true);
+	second = apple_rtkit_ans_managed_request(rtk, false);
+	duplicate = apple_rtkit_ans_managed_request(rtk, false);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_EQ(test, first, 0);
+	KUNIT_EXPECT_EQ(test, second, 0);
+	KUNIT_EXPECT_EQ(test, duplicate, -EPROTO);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 2U);
+}
+
+static void rtk_test_ans_managed_stale(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	unsigned long flags;
+	int ret;
+
+	rtk_test_polled_setup(test, 0);
+	rtk->ans_hold = true;
+	rtk_test_i2a(ctx, 2, APPLE_RTKIT_EP_MGMT,
+		     rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK,
+				   FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE,
+					      APPLE_RTKIT_PWR_STATE_IDLE)));
+	ctx->tx_open_at = 2;
+	local_irq_save(flags);
+	apple_rtkit_polled_begin(rtk);
+	ret = apple_rtkit_ans_managed_request(rtk, true);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_EQ(test, ret, -EPROTO);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 0U);
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
+	KUNIT_CASE(rtk_test_ans_managed_idle_pair),
+	KUNIT_CASE(rtk_test_ans_managed_stale),
+	KUNIT_CASE(rtk_test_ans_managed_refuse),
 	KUNIT_CASE(rtk_test_hello_accepts_supported),
 	KUNIT_CASE(rtk_test_hello_rejects_unsupported),
 	KUNIT_CASE(rtk_test_hello_client_version),

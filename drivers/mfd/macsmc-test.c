@@ -87,6 +87,108 @@ static int macsmc_test_init(struct kunit *test)
 	return 0;
 }
 
+
+static void macsmc_managed_late_unarmed_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_late(smc, APPLE_MANAGED_OPEN, 0), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_late(smc, APPLE_MANAGED_CLOSE, 0), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_late(smc, APPLE_MANAGED_POWER, 0x303), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_late(smc, APPLE_MANAGED_NOTIFY, 0), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_late(smc, APPLE_MANAGED_AP_IDLE, 0), -EPERM);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 0U);
+}
+
+
+static void macsmc_managed_finish_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	smc->saved_enabled = true;
+	smc->managed_warned = true;
+	smc->managed_cio_used = true;
+	smc->saved_wake = true;
+	smc->waka_at = 123;
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_finish(smc, 0), -EIO);
+	smc->woken_mbsw = true;
+	smc->wake_record = 0x2000;
+	smc->saved_pmvc_sent = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_finish(smc, 0), -EIO);
+	smc->saved_pmvc_sent = false;
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_finish(smc, -ETIMEDOUT), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, smc->managed_warned);
+	KUNIT_EXPECT_TRUE(test, smc->managed_cio_used);
+	KUNIT_EXPECT_FALSE(test, smc->woken_done);
+
+	KUNIT_ASSERT_EQ(test, apple_smc_managed_finish(smc, 0), 0);
+	KUNIT_EXPECT_TRUE(test, smc->woken_done);
+	KUNIT_EXPECT_EQ(test, smc->wake_record, 0x2000ULL);
+	KUNIT_EXPECT_EQ(test, smc->waka_at, 0ULL);
+	KUNIT_EXPECT_FALSE(test, smc->managed_warned);
+	KUNIT_EXPECT_FALSE(test, smc->managed_cio_used);
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_cancel(smc, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_finish(smc, 0), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 0U);
+	KUNIT_ASSERT_EQ(test, apple_smc_managed_warn(smc, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(slpw));
+}
+
+static void macsmc_warning_retry_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	smc->saved_enabled = true;
+	KUNIT_ASSERT_EQ(test, apple_smc_managed_warn(smc, true), 0);
+	smc->managed_cio_used = true;
+	ctx->result = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_smc_unwind_warning(smc), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, smc->managed_cio_used);
+	ctx->result = 0;
+	KUNIT_ASSERT_EQ(test, apple_smc_unwind_warning(smc), 0);
+	KUNIT_EXPECT_FALSE(test, smc->managed_cio_used);
+	KUNIT_ASSERT_EQ(test, apple_smc_managed_warn(smc, true), 0);
+	smc->managed_cio_used = true;
+	smc->saved_scope = true;
+	KUNIT_ASSERT_EQ(test, apple_smc_unwind_warning(smc), 0);
+	KUNIT_EXPECT_TRUE(test, smc->managed_cio_used);
+}
+
+static void macsmc_managed_cancel_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_warn(smc, false), -EBUSY);
+	smc->saved_enabled = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_cancel(smc, true), -EINVAL);
+	KUNIT_ASSERT_EQ(test, apple_smc_managed_warn(smc, false), 0);
+	KUNIT_EXPECT_FALSE(test, smc->managed_warned);
+	KUNIT_ASSERT_EQ(test, ctx->seen_count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(slpw));
+	KUNIT_EXPECT_EQ(test, ctx->seen[1], SMC_KEY(waka));
+	KUNIT_ASSERT_EQ(test, apple_smc_managed_warn(smc, true), 0);
+	KUNIT_EXPECT_TRUE(test, smc->managed_warned);
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_warn(smc, true), -EBUSY);
+	ctx->result = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_cancel(smc, true), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, smc->polled_count, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->last_polled_count, 1U);
+	KUNIT_EXPECT_TRUE(test, smc->managed_warned);
+	ctx->result = 0;
+	KUNIT_EXPECT_EQ(test, apple_smc_managed_cancel(smc, false), 0);
+	KUNIT_EXPECT_FALSE(test, smc->managed_warned);
+	KUNIT_ASSERT_EQ(test, ctx->seen_count, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[2], SMC_KEY(slpw));
+	KUNIT_EXPECT_EQ(test, ctx->seen[3], SMC_KEY(waka));
+	KUNIT_EXPECT_EQ(test, ctx->seen[4], SMC_KEY(waka));
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(MBSE));
+}
+
 static void macsmc_value_test(struct kunit *test)
 {
 	struct macsmc_test_context *ctx = test->priv;
@@ -1486,6 +1588,10 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_key_error_test),
 	KUNIT_CASE(macsmc_short_value_test),
 	KUNIT_CASE(macsmc_fixed_value_short_reply_test),
+	KUNIT_CASE(macsmc_warning_retry_test),
+	KUNIT_CASE(macsmc_managed_cancel_test),
+	KUNIT_CASE(macsmc_managed_finish_test),
+	KUNIT_CASE(macsmc_managed_late_unarmed_test),
 	KUNIT_CASE(macsmc_value_test),
 	KUNIT_CASE(macsmc_request_bounds_test),
 	KUNIT_CASE(macsmc_sram_value_test),

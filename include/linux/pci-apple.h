@@ -8,6 +8,7 @@ struct device;
 struct device_node;
 struct notifier_block;
 struct pci_dev;
+struct apple_pcie_radio_managed;
 
 /* Atomic notification; data is the host's parent device, valid in callback. */
 #define APPLE_PCIE_TUNNEL_LINK_DOWN 1
@@ -42,6 +43,11 @@ int apple_pcie_tunnel_cio_finish(struct device *dev);
  * bring-up of the port had its link up, or 0.
  */
 #if IS_REACHABLE(CONFIG_PCIE_APPLE)
+struct apple_pcie_radio_managed *apple_pcie_radio_managed_get(struct pci_dev *bridge);
+/* A positive result holds all ports down until the matching return. */
+int apple_pcie_radio_managed_cycle(struct apple_pcie_radio_managed *managed);
+int apple_pcie_radio_managed_return(struct apple_pcie_radio_managed *managed);
+void apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *managed);
 bool apple_pcie_t6050_warm_reset_done(struct pci_dev *bridge);
 ktime_t apple_pcie_t6050_link_up_time(struct pci_dev *bridge);
 bool apple_pcie_t6050_can_recycle(struct pci_dev *bridge);
@@ -51,6 +57,19 @@ int apple_pcie_t6050_port_recycle(struct pci_dev *bridge);
 void apple_pcie_t6050_sleep_reset(struct pci_dev *control, u8 retired_fns);
 void apple_pcie_t6050_sleep_keep_alive(struct pci_dev *bridge);
 #else
+static inline struct apple_pcie_radio_managed *apple_pcie_radio_managed_get(struct pci_dev *bridge)
+{
+	return NULL;
+}
+static inline int apple_pcie_radio_managed_cycle(struct apple_pcie_radio_managed *managed)
+{
+	return -ENODEV;
+}
+static inline int apple_pcie_radio_managed_return(struct apple_pcie_radio_managed *managed)
+{
+	return -ENODEV;
+}
+static inline void apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *managed) { }
 static inline bool apple_pcie_t6050_warm_reset_done(struct pci_dev *bridge)
 {
 	return false;

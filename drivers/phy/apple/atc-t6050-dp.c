@@ -24,6 +24,7 @@
 #include <linux/phy/apple-atc.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_dp.h>
@@ -1330,11 +1331,11 @@ static int t6050_dp_suspend_late(struct device *dev)
 			return 0;
 		return t6050_dp_stop_fixed(dp);
 	}
-	if (pm_suspend_no_platform()) {
+	if (pm_suspend_no_platform() && !apple_sleep_managed_device_pm()) {
 		combo_s2idle_hold(dp);
 		return 0;
 	}
-	if (!pm_suspend_via_firmware())
+	if (!pm_suspend_via_firmware() && !apple_sleep_managed_device_pm())
 		return 0;
 	/* A router sleeping in place still uses the link: its host stops the PHY after it. */
 	scoped_guard(mutex, &dp->lock) {

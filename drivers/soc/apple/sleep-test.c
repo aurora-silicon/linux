@@ -1643,6 +1643,1092 @@ static void apple_sleep_test_disabled_gate(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
 }
 
+static void apple_sleep_test_ultra_retry(struct kunit *test)
+{
+	struct ultra_sleep prior = { .ans_halted = true, .ans_verified = true };
+
+	KUNIT_EXPECT_FALSE(test, ultra_retry_allowed(0, true, true, prior.ans_halted));
+	ultra_reset_storage(&prior);
+	KUNIT_EXPECT_FALSE(test, prior.ans_verified);
+	KUNIT_EXPECT_TRUE(test, ultra_retry_allowed(-EAGAIN, false, false, prior.ans_halted));
+	KUNIT_EXPECT_TRUE(test, ultra_retry_allowed(-EBUSY, false, false, false));
+	KUNIT_EXPECT_TRUE(test, ultra_retry_allowed(-EAGAIN, false, false, false));
+	KUNIT_EXPECT_FALSE(test, ultra_retry_allowed(-ENOLINK, false, false, false));
+	KUNIT_EXPECT_FALSE(test, ultra_retry_allowed(-EREMOTEIO, false, false, false));
+	KUNIT_EXPECT_FALSE(test, ultra_retry_allowed(0, true, false, false));
+	KUNIT_EXPECT_FALSE(test, ultra_retry_allowed(-EBUSY, false, true, false));
+	KUNIT_EXPECT_FALSE(test, ultra_retry_allowed(-EBUSY, false, false, true));
+}
+
+static void apple_sleep_test_ultra_siblings(struct kunit *test)
+{
+	unsigned int cpu;
+
+	for (cpu = 0; cpu < ARRAY_SIZE(ultra_cpus); cpu++)
+		KUNIT_EXPECT_EQ(test, ultra_decline_irqs(cpu), !!(ULTRA_BOOT_SIBLINGS & BIT(cpu)));
+	KUNIT_EXPECT_FALSE(test, ultra_saved_mask(0x3c));
+	KUNIT_EXPECT_TRUE(test, ultra_saved_mask(0x3e));
+}
+
+static void apple_sleep_test_ultra_tables(struct kunit *test)
+{
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(t6050_tables), 3U);
+	KUNIT_EXPECT_EQ(test, ultra_table_page(0), 0x2807ec000ULL);
+	KUNIT_EXPECT_EQ(test, ultra_table_page(1), 0x280950000ULL);
+	KUNIT_EXPECT_EQ(test, ultra_table_page(2), 0x23807dc000ULL);
+	for (i = 0; i < 3; i++) {
+		const struct apple_sleep_region_table *t = &t6050_tables[i];
+
+		KUNIT_EXPECT_EQ(test, ultra_table_page(i + 3), ultra_table_page(i) + BIT_ULL(38));
+		KUNIT_EXPECT_LT(test, t->count, 32U);
+		KUNIT_EXPECT_LT(test, t->count * t->stride, SZ_4K);
+	}
+	KUNIT_EXPECT_EQ(test, ultra_table_page(6), 0ULL);
+	KUNIT_EXPECT_EQ(test, ultra_table_page(UINT_MAX), 0ULL);
+}
+
+
+
+
+
+static void apple_sleep_test_ultra_stack(struct kunit *test)
+{
+	unsigned long base = THREAD_SIZE;
+	unsigned long last = 2 * THREAD_SIZE - sizeof(struct sleep_stack_data);
+
+	KUNIT_EXPECT_TRUE(test, ultra_stack_valid(base, base));
+	KUNIT_EXPECT_TRUE(test, ultra_stack_valid(base, last));
+	KUNIT_EXPECT_FALSE(test, ultra_stack_valid(base, last + 16));
+	KUNIT_EXPECT_FALSE(test, ultra_stack_valid(base, base - 16));
+	KUNIT_EXPECT_FALSE(test, ultra_stack_valid(base, base + 1));
+	KUNIT_EXPECT_FALSE(test, ultra_stack_valid(base, ULONG_MAX - 15));
+}
+
+static void apple_sleep_test_ultra_wake(struct kunit *test)
+{
+	u32 allowed[ULTRA_WAKE_WORDS] = {}, mask = 0;
+
+	KUNIT_EXPECT_EQ(test, ultra_wake_source(allowed, false, 76), 0);
+	KUNIT_EXPECT_EQ(test, allowed[2], (u32)BIT(12));
+	KUNIT_EXPECT_EQ(test, ultra_wake_source(allowed, false, 319), 0);
+	KUNIT_EXPECT_EQ(test, allowed[9], (u32)BIT(31));
+	KUNIT_EXPECT_LT(test, ultra_wake_source(allowed, false, 320), 0);
+	KUNIT_EXPECT_EQ(test, ultra_wake_source(allowed, true, 1), 0);
+	KUNIT_EXPECT_LT(test, ultra_wake_source(allowed, true, 32), 0);
+	KUNIT_EXPECT_EQ(test, allowed[10], (u32)BIT(1));
+	KUNIT_EXPECT_EQ(test, ultra_wake_plan(0x1f, allowed[10], 0, &mask), 0);
+	KUNIT_EXPECT_EQ(test, mask, 0x1dU);
+	KUNIT_EXPECT_LT(test, ultra_wake_plan(1, allowed[10], 0, &mask), 0);
+	KUNIT_EXPECT_LT(test, ultra_wake_plan(3, 0, 4, &mask), 0);
+	KUNIT_EXPECT_LT(test, ultra_wake_plan(3, 0, 3, &mask), 0);
+}
+
+static void apple_sleep_test_ultra_late(struct kunit *test)
+{
+	struct ultra_snapshot p[2] = {};
+	unsigned int d;
+
+	p[1].aop[0] = p[1].aop[1] = 0xff;
+	for (d = 0; d < 2; d++) {
+		p[d].mcps = p[d].mcps_after = d ? 12 : 8;
+		p[d].extended = true;
+		p[d].cpu30 = p[d].cpu34 = BIT(8);
+		p[d].sio = p[d].sio_cpu = 0xf0000ff;
+	}
+	p[0].sio |= PS_AUTO_ENABLE;
+	KUNIT_EXPECT_TRUE(test, ultra_sio_restore_ok(p, 0, 0x1f0000ff, 0x1400034f, 0xf000344));
+	KUNIT_EXPECT_TRUE(test, ultra_sio_restore_ok(p + 1, 1, 0xf0003ff, 0xf0003ff, 0xf000344));
+	KUNIT_EXPECT_FALSE(test, ultra_sio_restore_ok(p, 0, 0xf000300, 0x1400034f, 0xf000344));
+	KUNIT_EXPECT_FALSE(test, ultra_sio_restore_ok(p, 0, 0x1f0000ff, 0x14000b4f, 0xf000344));
+	KUNIT_EXPECT_FALSE(test, ultra_sio_restore_ok(p, 0, 0x1f0000ff, 0x1400034f, 0xf000300));
+	KUNIT_EXPECT_FALSE(test, ultra_sio_restore_ok(p + 1, 1, 0xff, 0x1400034f, 0xf000344));
+	for (d = 0; d < 2; d++) {
+		KUNIT_EXPECT_TRUE(test, ultra_late_ready(p));
+		p[d].extended = false;
+		KUNIT_EXPECT_FALSE(test, ultra_late_ready(p));
+		p[d].extended = true;
+		p[d].sio ^= PS_ACTUAL;
+		KUNIT_EXPECT_FALSE(test, ultra_late_ready(p));
+		p[d].sio ^= PS_ACTUAL;
+		p[d].sio_cpu |= PS_BUSY;
+		KUNIT_EXPECT_FALSE(test, ultra_late_ready(p));
+		p[d].sio_cpu &= ~PS_BUSY;
+		p[d].cpu34 = 0;
+		KUNIT_EXPECT_FALSE(test, ultra_late_ready(p));
+		p[d].cpu34 = BIT(8);
+		p[d].mcps_after ^= BIT(3);
+		KUNIT_EXPECT_FALSE(test, ultra_late_ready(p));
+		p[d].mcps_after = p[d].mcps;
+	}
+	KUNIT_EXPECT_TRUE(test, ultra_late_ready(p));
+}
+
+static void apple_sleep_test_ultra_gpio(struct kunit *test)
+{
+	struct ultra_snapshot p = { .mcps = 12, .mcps_after = 12, .aop = { 0xf0002ff, 0x2ff } };
+	unsigned int i;
+
+	KUNIT_EXPECT_TRUE(test, ultra_gpio_powered(&p));
+	for (i = 0; i < 2; i++) {
+		u32 saved = p.aop[i];
+
+		p.aop[i] = 0x244;
+		KUNIT_EXPECT_FALSE(test, ultra_gpio_powered(&p));
+		p.aop[i] = 0;
+		KUNIT_EXPECT_FALSE(test, ultra_gpio_powered(&p));
+		p.aop[i] = saved | PS_BUSY;
+		KUNIT_EXPECT_FALSE(test, ultra_gpio_powered(&p));
+		p.aop[i] = saved | PS_DEV_DISABLE;
+		KUNIT_EXPECT_FALSE(test, ultra_gpio_powered(&p));
+		p.aop[i] = saved & ~PS_TARGET;
+		KUNIT_EXPECT_FALSE(test, ultra_gpio_powered(&p));
+		p.aop[i] = saved;
+	}
+	p.mcps_after = 8;
+	KUNIT_EXPECT_FALSE(test, ultra_gpio_powered(&p));
+}
+
+static void apple_sleep_test_ultra_aura(struct kunit *test)
+{
+	struct aura_s2r_mailbox m = { .magic = AURA_S2R_MAGIC, .boot_mpidr = 42 };
+
+	KUNIT_EXPECT_TRUE(test, ultra_device_participant(true, false, false));
+	KUNIT_EXPECT_TRUE(test, ultra_device_participant(false, true, true));
+	KUNIT_EXPECT_FALSE(test, ultra_device_participant(false, true, false));
+	KUNIT_EXPECT_FALSE(test, ultra_device_participant(false, false, true));
+	KUNIT_EXPECT_FALSE(test, ultra_device_participant(false, false, false));
+	KUNIT_EXPECT_TRUE(test, ultra_epoch_valid(1, 1, false));
+	KUNIT_EXPECT_TRUE(test, ultra_epoch_valid(2, 1, true));
+	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(1, 1, true));
+	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(2, 0, true));
+	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(3, 1, true));
+	KUNIT_EXPECT_TRUE(test, ultra_epoch_valid(3, 2, true));
+	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(2, 2, true));
+	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(4, 2, true));
+	KUNIT_EXPECT_TRUE(test, ultra_epoch_valid(3, 3, false));
+	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(U32_MAX, U32_MAX, false));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(true, false, 162, 162, 100));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(true, false, 400, 400, 100));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_queued(true, false, 161, 161, 100));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(true, false, 720, 720, 100));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(true, false, 760, 760, 100));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(true, false, 86400, 86400, 100));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(false, false, 0, 0, 100));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_queued(true, false, 300, 0, 100));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_queued(false, true, 0, 0, 100));
+	KUNIT_EXPECT_TRUE(test, ultra_disk_safe(true, false));
+	KUNIT_EXPECT_TRUE(test, ultra_disk_safe(true, true));
+	KUNIT_EXPECT_TRUE(test, ultra_disk_safe(false, true));
+	KUNIT_EXPECT_FALSE(test, ultra_disk_safe(false, false));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_queued(true, false, 205, 206, 100));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_queued(true, true, 205, 205, 100));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_queued(false, false, 205, 205, 100));
+	KUNIT_EXPECT_TRUE(test, ultra_return_mailbox(&m, 42, false));
+	KUNIT_EXPECT_FALSE(test, ultra_return_mailbox(&m, 42, true));
+	m.resumes = 1;
+	KUNIT_EXPECT_TRUE(test, ultra_return_mailbox(&m, 42, true));
+	KUNIT_EXPECT_FALSE(test, ultra_return_mailbox(&m, 42, false));
+	KUNIT_EXPECT_FALSE(test, ultra_return_mailbox(&m, 43, true));
+	m.resume_pa = PAGE_SIZE;
+	KUNIT_EXPECT_FALSE(test, ultra_return_mailbox(&m, 42, true));
+	m.resume_pa = 0;
+	m.resumes = 2;
+	KUNIT_EXPECT_FALSE(test, ultra_return_mailbox(&m, 42, true));
+	m.resumes = 1;
+	m.magic = 0;
+	KUNIT_EXPECT_FALSE(test, ultra_return_mailbox(&m, 42, true));
+}
+
+static void apple_sleep_test_ultra_storage(struct kunit *test)
+{
+	struct ultra_storage_state p = {
+		.ans = 0x1f0003ff, .leaf = { 0x1f0003ff, 0x1f0003ff },
+		.parent = { 0x2ff, 0x2ff }, .gate = { 0x80070300, 0x80070300 },
+		.gp = 0xf000300, .gp_gate = 0xc0070300,
+	};
+
+	for (unsigned int n = 0; n <= 2; n++) {
+		for (unsigned int i = 0; i <= 3; i++)
+			KUNIT_EXPECT_EQ(test, ultra_storage_expected(&p, i), n == i);
+		for (unsigned int i = 0; i < sizeof(p); i++) {
+			struct ultra_storage_state bad = p;
+
+			((u8 *)&bad)[i] ^= 1;
+			KUNIT_EXPECT_FALSE(test, ultra_storage_expected(&bad, n));
+		}
+		if (n == 2)
+			break;
+		p.leaf[n] = 0xf000300;
+		KUNIT_EXPECT_FALSE(test, ultra_storage_expected(&p, n + 1));
+		p.gate[n] = 0xc0070300;
+	}
+}
+
+static void apple_sleep_test_ultra_loader(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, ultra_loader_enabled(1));
+	KUNIT_EXPECT_TRUE(test, ultra_loader_enabled(0x101));
+	KUNIT_EXPECT_FALSE(test, ultra_loader_enabled(0));
+	KUNIT_EXPECT_FALSE(test, ultra_loader_enabled(0x100));
+	KUNIT_EXPECT_FALSE(test, ultra_loader_enabled(U32_MAX));
+}
+
+static void apple_sleep_test_ultra_hold(struct kunit *test)
+{
+	u32 m = 0x8e010001, hz = WDT_TICKS_PER_S;
+
+	KUNIT_EXPECT_TRUE(test, ultra_hold_valid(m, 0x22, 5, 1, hz));
+	KUNIT_EXPECT_TRUE(test, ultra_hold_valid(0x8a010001, 0x22, 5, 0, 1));
+	KUNIT_EXPECT_FALSE(test, ultra_hold_valid(0x8f010001, 0x22, 5, 0, 1));
+	KUNIT_EXPECT_FALSE(test, ultra_hold_valid(0x0e010001, 0x22, 5, 0, 1));
+	KUNIT_EXPECT_FALSE(test, ultra_hold_valid(U32_MAX, 0x22, 5, 0, 1));
+	KUNIT_EXPECT_FALSE(test, ultra_hold_valid(m, 0x23, 5, 0, 1));
+	KUNIT_EXPECT_FALSE(test, ultra_hold_valid(m, 0x22, 1, 0, 1));
+	KUNIT_EXPECT_FALSE(test, ultra_hold_valid(m, 0x22, 5, 100, 1));
+	KUNIT_EXPECT_FALSE(test, ultra_hold_valid(m, 0x22, 5, 0, 2 * hz));
+}
+
+
+static void apple_sleep_test_ultra_engine(struct kunit *test)
+{
+	KUNIT_EXPECT_FALSE(test, apple_sleep_managed_owner());
+	KUNIT_EXPECT_TRUE(test, ultra_atc_off(0x300, 0, 0x200));
+	KUNIT_EXPECT_FALSE(test, ultra_atc_off(0x2ff, 0x2ff, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_atc_off(0, PS_TARGET, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_atc_off(PS_ACTUAL, 0, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_atc_off(0, 0, PS_BUSY));
+	KUNIT_EXPECT_FALSE(test, ultra_atc_off(~0U, 0, 0));
+	KUNIT_EXPECT_EQ(test, ultra_afr_gate(0x1000030f), 0x1004030fU);
+	KUNIT_EXPECT_EQ(test, ultra_afr_gate(0x0f0403ff), 0x40304U);
+	KUNIT_EXPECT_EQ(test, ultra_afr_gate(0x0f0400ff), 0x40304U);
+	KUNIT_EXPECT_EQ(test, ultra_afr_gate(0x0f040bff), 0U);
+	KUNIT_EXPECT_EQ(test, ultra_afr_gate(0x1000070f), 0U);
+	KUNIT_EXPECT_EQ(test, ultra_afr_gate(0x100000ff), 0U);
+	KUNIT_EXPECT_EQ(test, ultra_afr_gate(0), 0U);
+	KUNIT_EXPECT_EQ(test, ultra_afr_gate(~0U), 0U);
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, false, 132, 132, 100, true));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, false, 164, 164, 100, false));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_verified(true, false, 164, 164, 100, true));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_verified(true, false, 164, 164, 102, true));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, false, 164, 164, 103, true));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, false, 164, 164, 99, true));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, false, 163, 164, 100, true));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, true, 164, 164, 100, true));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(false, false, 164, 164, 100, true));
+	KUNIT_EXPECT_TRUE(test, ultra_boot_sequence(0x100, true));
+	KUNIT_EXPECT_FALSE(test, ultra_boot_sequence(0x104, true));
+	KUNIT_EXPECT_FALSE(test, ultra_boot_sequence(0x2100, true));
+	KUNIT_EXPECT_TRUE(test, ultra_worker_idle(0x89, 0x89, true));
+	KUNIT_EXPECT_FALSE(test, ultra_worker_idle(0x89, 0, true));
+	KUNIT_EXPECT_FALSE(test, ultra_worker_idle(0x89, 0x89, false));
+	KUNIT_EXPECT_FALSE(test, ultra_worker_idle(0x22, 0x22, true));
+	KUNIT_EXPECT_EQ(test, ultra_afr_gate(0x0f0003ff), 0x40304U);
+	KUNIT_EXPECT_TRUE(test, ultra_engine_state(false, 8, 12, 15, 0x104, 62));
+	KUNIT_EXPECT_TRUE(test, ultra_engine_state(true, 3, 12, 15, 0x104, 62));
+	KUNIT_EXPECT_FALSE(test, ultra_engine_state(false, 3, 12, 15, 0x104, 62));
+	KUNIT_EXPECT_FALSE(test, ultra_engine_state(true, 8, 12, 15, 0x104, 62));
+	KUNIT_EXPECT_FALSE(test, ultra_engine_state(true, 3, 8, 15, 0x104, 62));
+	KUNIT_EXPECT_FALSE(test, ultra_engine_state(true, 3, 12, 0, 0x104, 62));
+	KUNIT_EXPECT_FALSE(test, ultra_engine_state(true, 3, 12, 15, 0x100, 62));
+	KUNIT_EXPECT_FALSE(test, ultra_engine_state(true, 3, 12, 15, 0x104, 60));
+}
+
+static void apple_sleep_test_ultra_isolated(struct kunit *test)
+{
+	unsigned int d, i;
+
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_verified(true, false, 132, 132, 100, false));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_verified(true, false, 132, 132, 102, false));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, false, 132, 132, 103, false));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, false, 132, 132, 99, false));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, true, 132, 132, 100, false));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(false, false, 132, 132, 100, false));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_verified(true, false, 131, 132, 100, false));
+
+	for (d = 0; d < 2; d++) {
+		for (i = 0; i < ULTRA_WAKE_WORDS; i++) {
+			u32 implemented = 0xaffff, normal = 0x80000;
+			u32 mask = ultra_managed_wake_mask(true, d, i, implemented, normal);
+			u32 open = d ? 0 : i == 2 ? BIT(12) : i == 3 ? 0x84000000U : 0;
+
+			KUNIT_EXPECT_EQ(test, ultra_session_wake_mask(d, i, U32_MAX, 0, true), ~open);
+			KUNIT_EXPECT_EQ(test, ultra_session_wake_mask(d, i, U32_MAX, 0, false),
+					!d && i == ULTRA_SMC_WORD ? ~ULTRA_SMC_BITS : U32_MAX);
+			KUNIT_EXPECT_EQ(test, ultra_session_wake_mask(d, i, U32_MAX, U32_MAX, true),
+					U32_MAX);
+			KUNIT_EXPECT_EQ(test, ultra_session_wake_mask(d, i, 0, 0, true), 0U);
+
+			KUNIT_EXPECT_EQ(test, ultra_managed_wake_mask(false, d, i,
+								      implemented, normal),
+					normal);
+			KUNIT_EXPECT_EQ(test, mask, !d && i == 2 ? 0xaefffU : implemented);
+			KUNIT_EXPECT_EQ(test, ultra_managed_wake_mask(true, d, i, implemented,
+					implemented), implemented);
+		}
+	}
+}
+
+static void apple_sleep_test_ultra_restart(struct kunit *test)
+{
+	unsigned int i;
+
+	KUNIT_EXPECT_FALSE(test, apple_sleep_managed_notice_allowed());
+	KUNIT_EXPECT_TRUE(test, ultra_ans_stop_ready(3, 12, true, false));
+	KUNIT_EXPECT_FALSE(test, ultra_ans_stop_ready(8, 12, true, false));
+	KUNIT_EXPECT_FALSE(test, ultra_ans_stop_ready(3, 4, true, false));
+	KUNIT_EXPECT_FALSE(test, ultra_ans_stop_ready(3, 12, false, false));
+	KUNIT_EXPECT_FALSE(test, ultra_ans_stop_ready(3, 12, true, true));
+	KUNIT_EXPECT_TRUE(test, ultra_sep_ready(0x1000030f));
+	KUNIT_EXPECT_TRUE(test, ultra_sep_ready(0x1f0003ff));
+	KUNIT_EXPECT_FALSE(test, ultra_sep_ready(0x1000070f));
+	KUNIT_EXPECT_FALSE(test, ultra_sep_ready(0x1000034f));
+	KUNIT_EXPECT_FALSE(test, ultra_sep_ready(0x10000bff));
+	KUNIT_EXPECT_FALSE(test, ultra_sep_ready(0x10000300));
+	KUNIT_EXPECT_TRUE(test, ultra_cut_ready(1, 62, 255, 3, 8, 12));
+	for (i = 1; i < 6; i++)
+		KUNIT_EXPECT_FALSE(test, ultra_cut_ready(1, 62 ^ BIT(i), 255, 3, 8, 12));
+	for (i = 0; i < 8; i++)
+		KUNIT_EXPECT_FALSE(test, ultra_cut_ready(1, 62, 255 ^ BIT(i), 3, 8, 12));
+	KUNIT_EXPECT_FALSE(test, ultra_cut_ready(2, 62, 255, 3, 8, 12));
+	KUNIT_EXPECT_FALSE(test, ultra_cut_ready(1, 62, 255, 1, 8, 12));
+	KUNIT_EXPECT_FALSE(test, ultra_cut_ready(1, 62, 255, 2, 8, 12));
+	KUNIT_EXPECT_FALSE(test, ultra_cut_ready(1, 62, 255, 3, 8, 8));
+	KUNIT_EXPECT_FALSE(test, ultra_cut_ready(1, 62, 255, 3, 3, 12));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gpu_terminal());
+	KUNIT_EXPECT_FALSE(test, apple_sleep_sep_stop_allowed(false));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_sep_stop_allowed(true));
+}
+
+static void apple_sleep_test_ultra_vector(struct kunit *test)
+{
+	u64 v = 0x10000004001ULL;
+
+	KUNIT_EXPECT_TRUE(test, ultra_vector_valid(v, 0, 0));
+	KUNIT_EXPECT_TRUE(test, ultra_vector_valid(v, v, 0));
+	KUNIT_EXPECT_TRUE(test, ultra_vector_valid(v | BIT_ULL(52), 0, 0));
+	KUNIT_EXPECT_TRUE(test, ultra_vector_valid(v, v | BIT_ULL(52), v));
+	KUNIT_EXPECT_FALSE(test, ultra_vector_valid(v, v, v | BIT_ULL(52)));
+	KUNIT_EXPECT_FALSE(test, ultra_vector_valid(v + SZ_4K, v, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_vector_valid(v - 1, 0, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_vector_valid(v | BIT(1), 0, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_vector_valid(1, 0, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_vector_valid(U64_MAX, 0, 0));
+	KUNIT_EXPECT_TRUE(test, ultra_in_window(0x1000, 0x2000, 0x2000, 0x1000));
+	KUNIT_EXPECT_FALSE(test, ultra_in_window(0x1000, 0x2000, 0xfff, 4));
+	KUNIT_EXPECT_FALSE(test, ultra_in_window(0x1000, 0x2000, 0x2001, 0x1000));
+	KUNIT_EXPECT_FALSE(test, ultra_in_window(0x1000, 0x2000, 0x1000, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_in_window(U64_MAX - 3, 4, U64_MAX - 3, 4));
+}
+
+static void apple_sleep_test_ultra_floor_status(struct kunit *test)
+{
+	u32 saved = 0xc0000001;
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, ultra_floor_status(saved), 0);
+	KUNIT_EXPECT_EQ(test, ultra_floor_status(0x80000001), -EAGAIN);
+	for (i = 0; i < 32; i++)
+		KUNIT_EXPECT_EQ(test, ultra_floor_status(saved ^ BIT(i)),
+				i == 30 ? -EAGAIN : -EIO);
+	KUNIT_EXPECT_EQ(test, ultra_floor_status(1), -EIO);
+	KUNIT_EXPECT_EQ(test, ultra_floor_status(U32_MAX), -EIO);
+}
+
+static void apple_sleep_test_ultra_masked_floor(struct kunit *test)
+{
+	const u32 ok = ULTRA_PMC_SETTLED, busy = ok & ~BIT(30);
+	struct ultra_snapshot p = { .idle = 0xf, .stop_status = 0xc0000001 };
+	unsigned int d, i;
+
+	p.rails[5] = 0xb;
+	for (d = 0; d < 2; d++) {
+		p.rails[0] = p.rails[1] = d ? 0 : 0xa;
+		p.floor[0] = 0x15;
+		KUNIT_EXPECT_EQ(test, ultra_floor_state(&p, d, 0x15, ok, ok), 0);
+		KUNIT_EXPECT_LT(test, ultra_floor_state(&p, d, 0, ok, ok), 0);
+		p.floor[0] = 0;
+		KUNIT_EXPECT_EQ(test, ultra_floor_state(&p, d, 0, ok, ok), 0);
+		KUNIT_EXPECT_EQ(test, ultra_floor_state(&p, d, 0, busy, ok), -EAGAIN);
+		KUNIT_EXPECT_EQ(test, ultra_floor_state(&p, d, 0, ok, busy), -EAGAIN);
+		p.stop_status = busy;
+		KUNIT_EXPECT_EQ(test, ultra_floor_state(&p, d, 0, ok, ok), -EAGAIN);
+		KUNIT_EXPECT_EQ(test, ultra_floor_state(&p, d, 0, 1, ok), -EIO);
+		KUNIT_EXPECT_EQ(test, ultra_floor_state(&p, d, 0, ok, 1), -EIO);
+		p.status[0] = 1;
+		KUNIT_EXPECT_EQ(test, ultra_floor_state(&p, d, 0, busy, busy), -EBUSY);
+		p.status[0] = 0;
+		p.stop_status = 0xc0000001;
+		for (i = 0; i < 4; i++) {
+			p.rails[i] |= BIT(0);
+			KUNIT_EXPECT_LT(test, ultra_floor_state(&p, d, 0, ok, ok), 0);
+			p.rails[i] &= ~BIT(0);
+		}
+		for (i = 0; i < ARRAY_SIZE(p.status); i++) {
+			p.status[i] = 1;
+			KUNIT_EXPECT_LT(test, ultra_floor_state(&p, d, 0, ok, ok), 0);
+			p.status[i] = 0;
+		}
+		p.floor[0] = 0xffffffff;
+		KUNIT_EXPECT_LT(test, ultra_floor_state(&p, d, p.floor[0], ok, ok), 0);
+	}
+}
+
+static void apple_sleep_test_ultra_idle_pair(struct kunit *test)
+{
+	struct ultra_snapshot p[2] = {};
+	unsigned int d, i;
+
+	for (d = 0; d < 2; d++) {
+		p[d].mcps = d ? 0xc : 8;
+		p[d].idle = 0xf;
+		p[d].stop_status = 0xc0000001;
+		p[d].rails[5] = 0xb;
+		p[d].floor[0] = 0x15;
+		p[d].seq[0] = d ? 0x1a : 0x104;
+		p[d].seq[1] = 0x1a;
+		p[d].seq[2] = 0x1c01a;
+		p[d].seq[3] = 0x1c01e;
+		p[d].seq[4] = 0x1c00a;
+		p[d].valid = GENMASK(21, 0);
+		for (i = 0; i < ARRAY_SIZE(ultra_words); i++)
+			p[d].gates[i] = BIT(30);
+	}
+	p[0].req[0] = 0xf;
+	p[0].rails[0] = p[0].rails[1] = 0xa;
+	p[0].gates[7] = p[0].gates[12] = 0;
+	KUNIT_EXPECT_TRUE(test, ultra_idle_pair(p));
+	p[0].req[1] = 0x2f;
+	p[0].seq[1] = 0x100;
+	KUNIT_EXPECT_FALSE(test, ultra_idle_pair(p));
+	p[0].seq[1] = 0x1a;
+	p[0].req[1] = 0;
+	/* Neither die can supply the other die's exceptions. */
+	for (i = 0; i < ARRAY_SIZE(ultra_words); i++) {
+		p[1].gates[i] = 0;
+		KUNIT_EXPECT_FALSE_MSG(test, ultra_idle_pair(p), "die 1 gate %u", i + 1);
+		p[1].gates[i] = BIT(30);
+	}
+	for (d = 0; d < ARRAY_SIZE(p); d++) {
+		p[d].floor[0] = 0;
+		KUNIT_EXPECT_TRUE(test, ultra_idle_pair(p));
+		p[d].floor[0] = U32_MAX;
+		KUNIT_EXPECT_FALSE(test, ultra_idle_pair(p));
+		p[d].floor[0] = 0x15;
+		for (i = 0; i < 3; i++) {
+			p[d].req[i] ^= 0xf;
+			KUNIT_EXPECT_FALSE_MSG(test, ultra_idle_pair(p), "d%u cl%u", d, i);
+			p[d].req[i] ^= 0xf;
+			p[d].seq[i] ^= 1;
+			KUNIT_EXPECT_FALSE_MSG(test, ultra_idle_pair(p), "d%u seq%u", d, i);
+			p[d].seq[i] ^= 1;
+		}
+	}
+	KUNIT_EXPECT_TRUE(test, ultra_idle_pair(p));
+	p[1].status[3] = 1;
+	KUNIT_EXPECT_FALSE(test, ultra_idle_pair(p));
+	p[1].status[3] = 0;
+	p[1].rails[0] = 0xa;
+	KUNIT_EXPECT_FALSE(test, ultra_idle_pair(p));
+	p[1].rails[0] = 0;
+	p[0].gates[0] = 0;
+	KUNIT_EXPECT_FALSE(test, ultra_idle_pair(p));
+	p[0].gates[0] = BIT(30);
+	p[1].mcps = 8;
+	KUNIT_EXPECT_FALSE(test, ultra_idle_pair(p));
+	p[1].mcps = 0xc;
+	p[1].honoured[1] = 1;
+	KUNIT_EXPECT_FALSE(test, ultra_idle_pair(p));
+}
+
+static void apple_sleep_test_ultra_auss(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, ultra_auss_safe(0x3ff, 0x300));
+	KUNIT_EXPECT_TRUE(test, ultra_auss_safe(0x300, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_auss_safe(0x3ff, 0x30f));
+	KUNIT_EXPECT_FALSE(test, ultra_auss_safe(0x3ff, 0x3f0));
+	KUNIT_EXPECT_FALSE(test, ultra_auss_safe(0x3ff, PS_BUSY));
+	KUNIT_EXPECT_FALSE(test, ultra_auss_safe(0x3ff | PS_AUTO_ENABLE, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_auss_safe(0x30f, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_auss_safe(0xbff, 0));
+}
+
+static void apple_sleep_test_ultra_status(struct kunit *test)
+{
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(ultra_disp_status), 28U);
+	for (i = 0; i < ARRAY_SIZE(ultra_disp_status); i++) {
+		KUNIT_EXPECT_EQ(test, ultra_disp_status[i] % 128, 0x38);
+		KUNIT_EXPECT_LT(test, ultra_disp_status[i], 0x4000);
+		if (i)
+			KUNIT_EXPECT_GT(test, ultra_disp_status[i], ultra_disp_status[i - 1]);
+	}
+}
+
+static void apple_sleep_test_peripheral_layout(struct kunit *test)
+{
+	struct resource power = DEFINE_RES_MEM(0x280900000ULL, SZ_16K);
+	struct resource gates = DEFINE_RES_MEM(0x280920000ULL, SZ_16K);
+	u64 base = 0x280600000ULL;
+
+	KUNIT_ASSERT_TRUE(test, ultra_peripheral_layout(base, &power, &gates));
+	base += BIT_ULL(38);
+	KUNIT_EXPECT_FALSE(test, ultra_peripheral_layout(base, &power, &gates));
+	power.start += BIT_ULL(38);
+	power.end += BIT_ULL(38);
+	KUNIT_EXPECT_FALSE(test, ultra_peripheral_layout(base, &power, &gates));
+	gates.start += BIT_ULL(38);
+	gates.end += BIT_ULL(38);
+	KUNIT_EXPECT_TRUE(test, ultra_peripheral_layout(base, &power, &gates));
+	KUNIT_EXPECT_FALSE(test, ultra_peripheral_layout(base, &gates, &power));
+	gates.end--;
+	KUNIT_EXPECT_FALSE(test, ultra_peripheral_layout(base, &power, &gates));
+}
+
+static void apple_sleep_test_gp_quiet(struct kunit *test)
+{
+	struct ultra_gp_state g = {
+		.shared = { 0xfbc030dc, 0x10, 0x10 }, .root = { 1, 0x140, 1 },
+		.common = 0x80300001, .park = 8, .aon = 0x80024, .select = 0xb44, .slice = 2,
+	};
+	u32 p[] = { 0xff, 0xf0003ff, 0xf0002ff, 0x2ff, 0xf0003ff, 0x1000030f, 0x2ff,
+		    0x2ff, 0x1000030f, 0x1000030f, 0x2ff, 0x2ff, 0x1000030f, 0x1000030f };
+	u32 gate[] = { 0xc0070300, 0xc0070300, 0x80070300 };
+
+	struct ultra_gp_state after = g;
+
+	KUNIT_EXPECT_TRUE(test, ultra_gp_quiet(p, gate, &g));
+	p[0] = 0xff;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_quiet(p, gate, &g));
+	KUNIT_EXPECT_TRUE(test, ultra_gp_recoverable(&g, &after));
+	after.shared[2] |= 1;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_recoverable(&g, &after));
+	after.shared[2] &= ~BIT(4);
+	KUNIT_EXPECT_FALSE(test, ultra_gp_recoverable(&g, &after));
+	after = g;
+	after.shared[0] ^= BIT(27);
+	KUNIT_EXPECT_FALSE(test, ultra_gp_recoverable(&g, &after));
+	after = g;
+	after.root[2] = 0;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_recoverable(&g, &after));
+	after = g;
+	after.common &= ~BIT(31);
+	KUNIT_EXPECT_FALSE(test, ultra_gp_recoverable(&g, &after));
+	for (int i = 0; i < ARRAY_SIZE(p); i++) {
+		p[i] ^= PS_AUTO_ENABLE;
+		KUNIT_EXPECT_FALSE(test, ultra_gp_quiet(p, gate, &g));
+		p[i] ^= PS_AUTO_ENABLE;
+	}
+	gate[0] ^= BIT(30);
+	KUNIT_EXPECT_FALSE(test, ultra_gp_quiet(p, gate, &g));
+	gate[0] ^= BIT(30);
+	g.shared[2] |= 1;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_quiet(p, gate, &g));
+	g.shared[2] &= ~1;
+	g.park = 4;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_quiet(p, gate, &g));
+	g.park = 8;
+	g.slice = 0x12;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_quiet(p, gate, &g));
+}
+
+static void apple_sleep_test_ultra_latches(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, ultra_qspi_mux(0x4742c0));
+	KUNIT_EXPECT_TRUE(test, ultra_qspi_mux(0x476241));
+	KUNIT_EXPECT_FALSE(test, ultra_qspi_mux(0x474000));
+	KUNIT_EXPECT_FALSE(test, ultra_qspi_mux(0x474040));
+	KUNIT_EXPECT_FALSE(test, ultra_qspi_mux(0x476240 | PIN_LOCK));
+	KUNIT_EXPECT_FALSE(test, ultra_qspi_mux(0x476242));
+	KUNIT_EXPECT_FALSE(test, ultra_qspi_mux(0x476220));
+	KUNIT_EXPECT_TRUE(test, ultra_mailbox_wake(BIT(31), 1, 0, 0, BIT(13)));
+	KUNIT_EXPECT_TRUE(test, ultra_mailbox_wake(BIT(31), 1, 0, 0, BIT(0)));
+	KUNIT_EXPECT_FALSE(test, ultra_mailbox_wake(BIT(31), 1, BIT(12), 0, BIT(13)));
+	KUNIT_EXPECT_FALSE(test, ultra_mailbox_wake(BIT(31), 1, 0, 1, BIT(13)));
+	KUNIT_EXPECT_FALSE(test, ultra_mailbox_wake(BIT(31), 1, 0, 0, BIT(13) | BIT(0)));
+	KUNIT_EXPECT_FALSE(test, ultra_mailbox_wake(0, 0, BIT(12), 1, BIT(13)));
+	KUNIT_EXPECT_FALSE(test, ultra_mailbox_wake(BIT(31), 0, 0, 0, BIT(13)));
+	KUNIT_EXPECT_TRUE(test, ultra_old_mailbox(true, BIT(31), 1, BIT(31), BIT(31), 0));
+	KUNIT_EXPECT_FALSE(test, ultra_old_mailbox(false, BIT(31), 1, BIT(31), BIT(31), 0));
+	KUNIT_EXPECT_FALSE(test, ultra_old_mailbox(true, BIT(31), 0, BIT(31), BIT(31), 0));
+	KUNIT_EXPECT_FALSE(test, ultra_old_mailbox(true, BIT(31), 1, BIT(31), BIT(31), 1));
+	KUNIT_EXPECT_FALSE(test, ultra_old_mailbox(true, BIT(31), 1, 0, BIT(31), 0));
+	KUNIT_EXPECT_FALSE(test, ultra_old_mailbox(true, BIT(31), 1, BIT(31), BIT(31) | BIT(26), 0));
+	KUNIT_EXPECT_TRUE(test, ultra_prior_alarm(true, 0x1000, 0x1000, 0x1000, 0, true, true));
+	KUNIT_EXPECT_FALSE(test, ultra_prior_alarm(false, 0x1000, 0x1000, 0x1000, 0, true, true));
+	KUNIT_EXPECT_FALSE(test, ultra_prior_alarm(true, 0, 0x1000, 0x1000, 0, true, true));
+	KUNIT_EXPECT_FALSE(test, ultra_prior_alarm(true, 0x1000, 0, 0x1000, 0, true, true));
+	KUNIT_EXPECT_FALSE(test, ultra_prior_alarm(true, 0x1000, 0x1000, 0x1200, 0, true, true));
+	KUNIT_EXPECT_FALSE(test, ultra_prior_alarm(true, 0x1000, 0x1000, 0x1000, 1, true, true));
+	KUNIT_EXPECT_FALSE(test, ultra_prior_alarm(true, 0x1000, 0x1000, 0x1000, 0, false, true));
+	KUNIT_EXPECT_FALSE(test, ultra_prior_alarm(true, 0x1000, 0x1000, 0x1000, 0, true, false));
+	KUNIT_EXPECT_FALSE(test, ultra_prior_alarm(true, 0x1000, 0x1000, 0x1000, -EINVAL, true, true));
+	KUNIT_EXPECT_EQ(test, ultra_status_offset(0), 0x34);
+	KUNIT_EXPECT_EQ(test, ultra_status_offset(76 / 32), 0x3c);
+	KUNIT_EXPECT_EQ(test, ultra_status_offset(9), 0x58);
+	KUNIT_EXPECT_EQ(test, ultra_status_offset(10), 0x10);
+	KUNIT_EXPECT_EQ(test, ultra_status_offset(11), 0);
+}
+
+static void apple_sleep_test_bridge_baseline(struct kunit *test)
+{
+	u32 word = PS_AUTO_ENABLE | PS_TARGET | PS_ACTUAL;
+
+	KUNIT_EXPECT_TRUE(test, ultra_bridge_awake(0, word));
+	KUNIT_EXPECT_TRUE(test, ultra_bridge_awake(3, 0x1f0003ff));
+	KUNIT_EXPECT_FALSE(test, ultra_bridge_awake(3, 0xf0000ff));
+	KUNIT_EXPECT_TRUE(test, ultra_bridge_awake(4, 0xf0000ff));
+	KUNIT_EXPECT_TRUE(test, ultra_bridge_awake(11, 0xf0002ff));
+	KUNIT_EXPECT_FALSE(test, ultra_bridge_awake(4, word));
+	KUNIT_EXPECT_FALSE(test, ultra_bridge_awake(12, 0xf0000ff));
+	KUNIT_EXPECT_FALSE(test, ultra_bridge_awake(0, word & ~PS_ACTUAL));
+	KUNIT_EXPECT_FALSE(test, ultra_bridge_awake(0, word & ~PS_TARGET));
+	KUNIT_EXPECT_FALSE(test, ultra_bridge_awake(0, word | PS_BUSY));
+	KUNIT_EXPECT_FALSE(test, ultra_bridge_awake(0, word | PS_DEV_DISABLE));
+	KUNIT_EXPECT_FALSE(test, ultra_bridge_awake(0, word | BIT(19)));
+	KUNIT_EXPECT_FALSE(test, ultra_bridge_awake(0, U32_MAX));
+	KUNIT_EXPECT_EQ(test, ARRAY_SIZE(ultra_bridge_offsets), 12);
+	for (int i = 0; i < ARRAY_SIZE(ultra_bridge_offsets); i++) {
+		KUNIT_EXPECT_LT(test, ultra_bridge_offsets[i], 0x4000);
+		KUNIT_EXPECT_EQ(test, ultra_bridge_offsets[i] % 8, 0);
+		if (i)
+			KUNIT_EXPECT_GT(test, ultra_bridge_offsets[i], ultra_bridge_offsets[i - 1]);
+	}
+}
+
+static void apple_sleep_test_sync_idle(struct kunit *test)
+{
+	for (int i = 0; i < 6; i += 2) {
+		KUNIT_EXPECT_TRUE(test, ultra_sync_idle(i, 0x01050104));
+		KUNIT_EXPECT_FALSE(test, ultra_sync_idle(i, 0));
+		KUNIT_EXPECT_FALSE(test, ultra_sync_idle(i, 0x01050100));
+		KUNIT_EXPECT_TRUE(test, ultra_sync_idle(i + 1, 0));
+		KUNIT_EXPECT_FALSE(test, ultra_sync_idle(i + 1, U32_MAX));
+	}
+	KUNIT_EXPECT_FALSE(test, ultra_sync_idle(1, 1));
+	KUNIT_EXPECT_FALSE(test, ultra_sync_idle(5, 2));
+	KUNIT_EXPECT_TRUE(test, ultra_sync_idle(3, 0x10000));
+	KUNIT_EXPECT_FALSE(test, ultra_sync_idle(3, BIT(31)));
+	for (int i = 24; i < 28; i++)
+		KUNIT_EXPECT_FALSE(test, ultra_sync_idle(3, BIT(i)));
+	KUNIT_EXPECT_FALSE(test, ultra_sync_idle(6, 0x01050104));
+}
+
+static void apple_sleep_test_gp_hold(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, ultra_gp_is_off(0xf000300, 0xc0070300));
+	KUNIT_EXPECT_FALSE(test, ultra_gp_is_off(0xf000300, 0x80070300));
+	KUNIT_EXPECT_FALSE(test, ultra_gp_is_off(0xf0003ff, 0xc0070300));
+	KUNIT_EXPECT_FALSE(test, ultra_gp_is_off(0xf000300 | PS_BUSY, 0xc0070300));
+	KUNIT_EXPECT_FALSE(test, ultra_gp_is_off(0, 0xc0070300));
+	KUNIT_EXPECT_FALSE(test, ultra_gp_is_off(U32_MAX, U32_MAX));
+}
+
+static void apple_sleep_test_gp_leaf_power(struct kunit *test)
+{
+	u32 p[] = { 0xff, 0xf0003ff, 0xf0002ff, 0x2ff, 0xf0003ff, 0x1000030f, 0x2ff,
+		    0x2ff, 0x1000030f, 0x1000030f, 0x2ff, 0x2ff, 0x1000030f, 0x1000030f };
+	u32 gates[] = { 0xc0070300, 0xc0070300, 0x80070300 };
+
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(p), ARRAY_SIZE(ultra_gp_words));
+	KUNIT_ASSERT_EQ(test, ultra_gp_words[4], 0x280);
+	{
+		struct ultra_domains d = {
+			.ane = 0x300, .child = { 0x300, 0xf000300, 0x300 },
+			.gate = { 0xc0090300, 0xc0090300, 0xc00b0300, 0xc0090300 },
+		};
+		struct ultra_domains now = d;
+
+		KUNIT_EXPECT_FALSE(test, ultra_ane_can_drop(&d, &now));
+		now.ane = 0x3ff;
+		KUNIT_EXPECT_FALSE(test, ultra_ane_can_drop(&d, &now));
+		now.gate[0] = 0x80090300;
+		KUNIT_EXPECT_TRUE(test, ultra_ane_can_drop(&d, &now));
+		now.child[0] ^= BIT(8);
+		KUNIT_EXPECT_FALSE(test, ultra_ane_can_drop(&d, &now));
+		now.child[0] = 0x300;
+		now.gate[1] &= ~BIT(30);
+		KUNIT_EXPECT_FALSE(test, ultra_ane_can_drop(&d, &now));
+
+		KUNIT_EXPECT_TRUE(test, ultra_domain_manual(0xf000300, false));
+		KUNIT_EXPECT_TRUE(test, ultra_domain_manual(0xf0000ff, true));
+		KUNIT_EXPECT_FALSE(test, ultra_domain_manual(0x100003ff, true));
+		KUNIT_EXPECT_FALSE(test, ultra_domain_manual(PS_BUSY | 0x300, false));
+		KUNIT_EXPECT_FALSE(test, ultra_domain_manual(PS_DEV_DISABLE | 0xff, true));
+		KUNIT_EXPECT_FALSE(test, ultra_domain_manual(0x30f, false));
+		KUNIT_EXPECT_TRUE(test, ultra_ane_children_idle(&d));
+		d.child[1] = 0x3ff;
+		KUNIT_EXPECT_FALSE(test, ultra_ane_children_idle(&d));
+		d.child[1] = 0x300;
+		d.gate[3] = U32_MAX;
+		KUNIT_EXPECT_FALSE(test, ultra_ane_children_idle(&d));
+		d.gate[3] = 0;
+		KUNIT_EXPECT_FALSE(test, ultra_ane_children_idle(&d));
+	}
+	KUNIT_EXPECT_TRUE(test, ultra_remote_ok(0x1f0003ff, 0xf0000ff, 0x1000030f));
+	KUNIT_EXPECT_TRUE(test, ultra_remote_ok(0x1f0003ff, 0xf0003ff, 0x1f0003ff));
+	KUNIT_EXPECT_TRUE(test, ultra_remote_ok(0x1f0003ff, 0xf0003ff, 0xf0003ff));
+	KUNIT_EXPECT_FALSE(test, ultra_remote_ok(0x1000030f, 0xf0000ff, 0x1000030f));
+	KUNIT_EXPECT_FALSE(test, ultra_remote_ok(0x1f0003ff, 0x1f0000ff, 0x1000030f));
+	KUNIT_EXPECT_FALSE(test, ultra_remote_ok(0x1f0003ff, 0xf0000ff, 0x10000b0f));
+	KUNIT_EXPECT_FALSE(test, ultra_remote_ok(0x1f0003ff, 0xf0000ff, 0x1000034f));
+	KUNIT_EXPECT_TRUE(test, ultra_fabric_request(0xf0000ff));
+	KUNIT_EXPECT_TRUE(test, ultra_fabric_request(0xf0003ff));
+	KUNIT_EXPECT_FALSE(test, ultra_fabric_request(0xf0003ff | PS_BUSY));
+	KUNIT_EXPECT_FALSE(test, ultra_fabric_request(0xf0003ff | PS_DEV_DISABLE));
+	p[0] = 0x2ff;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_power_ok(p, gates, false));
+	p[0] |= PS_BUSY;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_power_ok(p, gates, false));
+	p[0] = 0xff;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_power_ok(p, gates, false));
+	KUNIT_EXPECT_FALSE(test, ultra_gp_power_ok(p, gates, true));
+	p[4] = 0x300;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_power_ok(p, gates, true));
+	KUNIT_EXPECT_FALSE(test, ultra_gp_power_ok(p, gates, false));
+	gates[2] = 0xc0070300;
+	gates[0] = 0x80070300;
+	p[12] = 0x1f0003ff;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_power_ok(p, gates, true));
+	for (int i = 0; i < ARRAY_SIZE(p); i++) {
+		p[i] ^= PS_BUSY;
+		KUNIT_EXPECT_FALSE(test, ultra_gp_power_ok(p, gates, true));
+		p[i] ^= PS_BUSY | PS_AUTO_ENABLE;
+		KUNIT_EXPECT_FALSE(test, ultra_gp_power_ok(p, gates, true));
+		p[i] ^= PS_AUTO_ENABLE;
+	}
+	p[4] = 0xf0003ff;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_power_ok(p, gates, false));
+	gates[2] = 0x80070300;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_power_ok(p, gates, false));
+	gates[1] = U32_MAX;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_power_ok(p, gates, false));
+}
+
+static void apple_sleep_test_gp_retained(struct kunit *test)
+{
+	struct ultra_gp_readback start = {
+		.gp = { .shared = { 0xfbc030dc, 0x10, 0x10 }, .common = 0x80300001,
+			.park = 8, .aon = 0x80024, .select = 0xb44, .slice = 2 },
+		.lane = { [0 ... 3] = 0x23000070 },
+	};
+	struct ultra_gp_readback now = start;
+
+	KUNIT_EXPECT_FALSE(test, ultra_gp_retained(&start, &now));
+	now.gp.shared[0] &= ~BIT(27);
+	now.gp.shared[1] = BIT(5);
+	now.gp.shared[2] = 0;
+	now.gp.common &= ~(BIT(31) | BIT(0));
+	now.gp.select |= BIT(5);
+	now.gp.aon &= ~BIT(2);
+	now.gp.park = 0xb;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_retained(&start, &now));
+	now.gp.shared[0] |= BIT(26);
+	now.lane[1] |= BIT(28);
+	KUNIT_EXPECT_TRUE(test, ultra_gp_retained(&start, &now));
+	now.lane[1] ^= BIT(29);
+	KUNIT_EXPECT_FALSE(test, ultra_gp_retained(&start, &now));
+	now = start;
+	now.gp.shared[0] &= ~BIT(27);
+	now.gp.shared[1] = BIT(5);
+	now.gp.shared[2] = 1;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_retained(&start, &now));
+	now.gp.shared[1] = 0;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_retained(&start, &now));
+	now.gp.shared[1] = BIT(5);
+	now.gp.slice = 0;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_retained(&start, &now));
+}
+
+static void apple_sleep_test_gp_reset_ready(struct kunit *test)
+{
+	struct ultra_gp_readback good = {
+		.gp = { .shared = { 0xfbc030dc, 0x10, 0x10 }, .common = 0x80300001,
+			.park = 8, .aon = 0x80024, .select = 0xb44 },
+		.lane = { [0 ... 3] = 0x23000070 },
+	};
+	struct ultra_gp_readback bad;
+
+	KUNIT_EXPECT_TRUE(test, ultra_gp_reset_ready(&good));
+	for (int i = 0; i < ARRAY_SIZE(good.lane); i++) {
+		bad = good;
+		bad.lane[i] ^= BIT(28);
+		KUNIT_EXPECT_FALSE(test, ultra_gp_reset_ready(&bad));
+	}
+	for (int i = 0; i < ARRAY_SIZE(good.gp.shared); i++) {
+		bad = good;
+		bad.gp.shared[i] ^= BIT(0);
+		KUNIT_EXPECT_FALSE(test, ultra_gp_reset_ready(&bad));
+	}
+	bad = good;
+	bad.gp.select = 0xb64;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_reset_ready(&bad));
+	bad = good;
+	bad.rc3c = 1;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_reset_ready(&bad));
+	bad = good;
+	bad.gp.common &= ~BIT(31);
+	KUNIT_EXPECT_FALSE(test, ultra_gp_reset_ready(&bad));
+	bad = good;
+	bad.gp.park = 4;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_reset_ready(&bad));
+	bad = good;
+	bad.gp.aon &= ~BIT(2);
+	KUNIT_EXPECT_FALSE(test, ultra_gp_reset_ready(&bad));
+}
+
+static void apple_sleep_test_gp_match(struct kunit *test)
+{
+	struct ultra_gp_readback a = { .gp = { .shared = { 0, 0, 0x10 }, .park = 8 } };
+	struct ultra_gp_readback b = a;
+
+	KUNIT_EXPECT_TRUE(test, ultra_gp_match(&a, &b));
+	b.gp.park = 4;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_match(&a, &b));
+	b.gp.shared[2] = 0x11;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_match(&a, &b));
+	for (int i = 0; i < ARRAY_SIZE(b.lane); i++) {
+		b.lane[i] ^= BIT(28);
+		KUNIT_EXPECT_FALSE(test, ultra_gp_match(&a, &b));
+		b.lane[i] ^= BIT(28);
+	}
+	b.rc3c = 1;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_match(&a, &b));
+}
+
+static void apple_sleep_test_gp_pair(struct kunit *test)
+{
+	struct ultra_gp_state g = { .shared = { 0, 0, 0x10 }, .park = 8 };
+
+	KUNIT_EXPECT_TRUE(test, ultra_gp_idle_pair(&g));
+	g.park = 4;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_idle_pair(&g));
+	g.shared[2] = 0x11;
+	KUNIT_EXPECT_TRUE(test, ultra_gp_idle_pair(&g));
+	g.park = 8;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_idle_pair(&g));
+	g.shared[2] = 0;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_idle_pair(&g));
+	g.shared[2] = 0x10;
+	g.park = 0xb;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_idle_pair(&g));
+}
+
+static void apple_sleep_test_gp_power(struct kunit *test)
+{
+	u32 v[] = { 0xff, 0x2ff, 0xf0002ff, 0x2ff, 0xf0003ff };
+
+	KUNIT_EXPECT_TRUE(test, ultra_gp_live(v));
+	for (int i = 0; i < ARRAY_SIZE(v); i++) {
+		u32 saved = v[i];
+
+		v[i] = saved | PS_BUSY;
+		KUNIT_EXPECT_FALSE(test, ultra_gp_live(v));
+		v[i] = saved & ~PS_ACTUAL;
+		KUNIT_EXPECT_FALSE(test, ultra_gp_live(v));
+		v[i] = U32_MAX;
+		KUNIT_EXPECT_FALSE(test, ultra_gp_live(v));
+		v[i] = saved;
+	}
+}
+
+static void apple_sleep_test_ultra_audit(struct kunit *test)
+{
+	struct ultra_snapshot snap = {};
+	unsigned int i, j;
+
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(ultra_words), 22U);
+	KUNIT_EXPECT_EQ(test, ultra_open(&snap), GENMASK(21, 0));
+	for (i = 0; i < ARRAY_SIZE(ultra_words); i++) {
+		KUNIT_EXPECT_LT(test, ultra_words[i].page, ULTRA_PAGES);
+		KUNIT_EXPECT_LT(test, ultra_words[i].gate, 0x4000);
+		KUNIT_EXPECT_EQ(test, ultra_words[i].gate & 3, 0);
+		for (j = 0; j < i; j++)
+			if (ultra_words[i].page == ultra_words[j].page)
+				KUNIT_EXPECT_NE(test, ultra_words[i].gate, ultra_words[j].gate);
+		snap.gates[i] = BIT(30);
+		snap.valid |= BIT(i);
+	}
+	KUNIT_EXPECT_EQ(test, ultra_open(&snap), 0U);
+	snap.gates[14] = ~BIT(30) & U32_MAX;
+	snap.valid &= ~BIT(21);
+	KUNIT_EXPECT_EQ(test, ultra_open(&snap), BIT(14) | BIT(21));
+}
+
+static void apple_sleep_test_ultra_plan(struct kunit *test)
+{
+	struct ultra_plan plan;
+	unsigned int mask = 0, i;
+
+	plan = ultra_cluster_plan();
+	KUNIT_ASSERT_EQ(test, plan.count, 5U);
+	mask = 0;
+	for (i = 0; i < plan.count; i++)
+		mask |= BIT(plan.order[i]);
+	KUNIT_EXPECT_EQ(test, mask, GENMASK(5, 1));
+	for (i = 0; i < plan.count; i++)
+		KUNIT_EXPECT_EQ(test, ultra_wake_id(&plan, 5, i), plan.order[4 - i]);
+	plan.confirmed = mask;
+	for (i = 0; i < plan.count; i++) {
+		unsigned int id = ultra_wake_id(&plan, 5, i);
+
+		KUNIT_EXPECT_EQ(test, id / 3, i < 2 ? 0U : 1U);
+		KUNIT_EXPECT_EQ(test, id % 3, (i + 1) % 3);
+	}
+	KUNIT_EXPECT_EQ(test, ultra_wake_id(&plan, 2, 0), plan.order[1]);
+}
+
+static void apple_sleep_test_ultra_sequence(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, ultra_down_pair(0, 0, 0x1a));
+	KUNIT_EXPECT_TRUE(test, ultra_down_pair(1, 0x20, 0x1a));
+	KUNIT_EXPECT_TRUE(test, ultra_down_pair(2, 0, 0x1c01a));
+	KUNIT_EXPECT_FALSE(test, ultra_down_pair(1, 0x10, 0x1a));
+	KUNIT_EXPECT_FALSE(test, ultra_down_pair(1, 0xf, 0x1a));
+	KUNIT_EXPECT_FALSE(test, ultra_down_pair(1, 0, 0x1c01a));
+	KUNIT_EXPECT_FALSE(test, ultra_down_pair(2, 0, 0x1a));
+	KUNIT_EXPECT_FALSE(test, ultra_down_pair(3, 0, 0x1a));
+	KUNIT_EXPECT_TRUE(test, ultra_request_on(0xf));
+	KUNIT_EXPECT_TRUE(test, ultra_request_on(0x2f));
+	KUNIT_EXPECT_FALSE(test, ultra_request_on(0x20));
+	KUNIT_EXPECT_FALSE(test, ultra_request_on(0x1f));
+	KUNIT_EXPECT_FALSE(test, ultra_request_on(0x3f));
+	KUNIT_EXPECT_FALSE(test, ultra_request_on(0x4f));
+	KUNIT_EXPECT_TRUE(test, ultra_seq_done(0x104, 0x100));
+	KUNIT_EXPECT_TRUE(test, ultra_seq_done(0x140, 0x100));
+	KUNIT_EXPECT_FALSE(test, ultra_seq_done(0x40, 0x100));
+	KUNIT_EXPECT_FALSE(test, ultra_seq_done(0x105, 0x100));
+	KUNIT_EXPECT_FALSE(test, ultra_seq_done(0x11b, 0x100));
+	KUNIT_EXPECT_TRUE(test, ultra_seq_done(0x5a, 0x1a));
+	KUNIT_EXPECT_TRUE(test, ultra_seq_done(0x1c01a, 0x1c01a));
+	KUNIT_EXPECT_FALSE(test, ultra_seq_done(0x1a, 0x1c01a));
+	KUNIT_EXPECT_FALSE(test, ultra_seq_done(0x1c01a, 0x1a));
+}
+
+static void apple_sleep_test_ultra_votes(struct kunit *test)
+{
+	u32 aon[2][4] = {};
+	struct ultra_ext_vote v;
+	unsigned int i;
+
+	for (i = 0; i < 8; i++) {
+		KUNIT_ASSERT_EQ(test, ultra_vote_for(i, &v), 0);
+		KUNIT_EXPECT_EQ(test, v.die, i / 4);
+		KUNIT_EXPECT_EQ(test, v.boost, BIT(2 + 2 * (i % 4)));
+		KUNIT_EXPECT_EQ(test, v.bwr, BIT(i + 3 + i / 4));
+	}
+	KUNIT_EXPECT_EQ(test, ultra_vote_for(8, &v), -EINVAL);
+
+	for (i = 0; i < 4; i++) {
+		aon[0][i] = 0x2f0;
+		KUNIT_EXPECT_EQ(test, ultra_cio_vote(aon), 0x300U);
+		aon[1][i] = 0x2ff;
+		KUNIT_EXPECT_EQ(test, ultra_cio_vote(aon), 0x302U);
+		aon[0][i] = 0xf;
+		KUNIT_EXPECT_EQ(test, ultra_cio_vote(aon), 0x303U);
+		aon[1][i] = 0;
+		KUNIT_EXPECT_EQ(test, ultra_cio_vote(aon), 0x301U);
+		aon[0][i] = 0;
+	}
+}
+
+
+static void apple_sleep_test_ultra_spmi(struct kunit *test)
+{
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(ultra_spmi_base), 13U);
+	for (i = 0; i < 5; i++) {
+		u64 base = 0x28a014000ULL + i * 0x40000;
+
+		KUNIT_EXPECT_TRUE(test, ultra_spmi_matches(i, base, 0x4000));
+		KUNIT_EXPECT_FALSE(test, ultra_spmi_matches(i + 8, base, 0x4000));
+		KUNIT_EXPECT_TRUE(test, ultra_spmi_matches(i + 8, base + BIT_ULL(38), 0x4000));
+	}
+	KUNIT_EXPECT_TRUE(test, ultra_spmi_matches(5, 0x28a188000, 0x4000));
+	KUNIT_EXPECT_FALSE(test, ultra_spmi_matches(6, 0x28a1a8000, 0x4000));
+	KUNIT_EXPECT_TRUE(test, ultra_spmi_matches(6, 0x28a1c8000, 0x4000));
+	KUNIT_EXPECT_TRUE(test, ultra_spmi_matches(7, 0x290914000, 0x4000));
+	KUNIT_EXPECT_FALSE(test, ultra_spmi_matches(0, 0x28a014000, 0x2000));
+	KUNIT_EXPECT_FALSE(test, ultra_spmi_matches(13, 0, 0x4000));
+}
+
+
+static void apple_sleep_test_ultra_group(struct kunit *test)
+{
+	unsigned int idx;
+
+	for (idx = 0; idx < 8; idx++) {
+		unsigned int bank = idx < 4 ? 0xf : 0xf0;
+
+		KUNIT_EXPECT_TRUE(test, ultra_last_engine(bank ^ BIT(idx), idx));
+		KUNIT_EXPECT_FALSE(test, ultra_last_engine(bank, idx));
+		KUNIT_EXPECT_FALSE(test, ultra_last_engine(bank ^ 0xff, idx));
+		KUNIT_EXPECT_FALSE(test, ultra_last_engine(bank ^ BIT(idx) ^ BIT(idx ^ 1), idx));
+	}
+	KUNIT_EXPECT_FALSE(test, ultra_last_engine(0xff, 8));
+	KUNIT_EXPECT_TRUE(test, ultra_disp_stopped(0, 0x1c00a));
+	KUNIT_EXPECT_FALSE(test, ultra_disp_stopped(0x10, 0x1c00a));
+	KUNIT_EXPECT_FALSE(test, ultra_disp_stopped(0, 0x101));
+	KUNIT_EXPECT_FALSE(test, ultra_disp_stopped(0, 0x1c01a));
+	KUNIT_EXPECT_FALSE(test, ultra_disp_stopped(0, 0x100));
+	KUNIT_EXPECT_FALSE(test, ultra_disp_stopped(0x10, 0x1a));
+	KUNIT_EXPECT_FALSE(test, ultra_disp_stopped(0xf, 0x1a));
+	KUNIT_EXPECT_FALSE(test, ultra_disp_stopped(0, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_disp_stopped(0, U32_MAX));
+}
+
+static void apple_sleep_test_t6050_external_banks(struct kunit *test)
+{
+	const struct apple_sleep_soc *max = &t6050_j716c_sleep_soc;
+	const struct apple_sleep_soc *ultra = &t6050_ultra_sleep_soc;
+	static const u8 stop[] = { 0, 1, 2, 4, 3 };
+	struct apple_sleep_soc *plan;
+	unsigned int i, j;
+
+	KUNIT_ASSERT_EQ(test, ultra->ndisp, 8U);
+	KUNIT_EXPECT_TRUE(test, sleep_v27_order_valid(max));
+	KUNIT_EXPECT_MEMEQ(test, max->display_order, stop, sizeof(stop));
+	KUNIT_EXPECT_FALSE(test, sleep_v27_order_valid(ultra));
+	KUNIT_EXPECT_FALSE(test, t6050_display_word_ready(t6050_display_slot(max, 0),
+							 0x1404024f));
+	for (i = 0; i < 8; i++) {
+		unsigned int slot = 1 + i % 4;
+		u32 bank = i < 4 ? T6050_PS0 : T6050_PS0_DIE1;
+
+		KUNIT_ASSERT_EQ(test, t6050_display_slot(ultra, i), slot);
+		KUNIT_EXPECT_TRUE(test, t6050_display_word_ready(slot, 0x1404024f));
+		KUNIT_EXPECT_EQ(test, t6050_disp_nchildren[slot], 7);
+		for (j = 0; j < 3; j++) {
+			u32 word = ultra->ps.disp[i][j];
+
+			KUNIT_EXPECT_EQ(test, SLEEP_REGION(word), bank);
+			KUNIT_EXPECT_EQ(test, SLEEP_REGION_OFFSET(word),
+					SLEEP_REGION_OFFSET(max->ps.disp[slot][j]));
+		}
+		for (j = 0; j < 7; j++) {
+			u32 word = t6050_display_child(ultra, i, j);
+			u32 ref = t6050_no_ps[t6050_disp_children[slot][j]].word;
+
+			KUNIT_EXPECT_EQ(test, SLEEP_REGION(word), bank);
+			KUNIT_EXPECT_EQ(test, SLEEP_REGION_OFFSET(word), SLEEP_REGION_OFFSET(ref));
+		}
+	}
+	/* Synthetic permutations only. The real profile has no qualified stop order. */
+	plan = kunit_kzalloc(test, sizeof(*plan), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, plan);
+	*plan = *ultra;
+	for (i = 0; i < 8; i++)
+		plan->display_order[i] = 7 - i;
+	KUNIT_EXPECT_TRUE(test, sleep_v27_order_valid(plan));
+	plan->display_order[7] = 4;
+	KUNIT_EXPECT_FALSE(test, sleep_v27_order_valid(plan));
+	plan->display_order[7] = 8;
+	KUNIT_EXPECT_FALSE(test, sleep_v27_order_valid(plan));
+}
+
 static void apple_sleep_test_t6050_ultra_topology(struct kunit *test)
 {
 	/* First CPU of each cluster in t6050-ultra.dtsi, in DT order. */
@@ -4725,7 +5811,47 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_plug_wake),
 	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
+	KUNIT_CASE(apple_sleep_test_ultra_votes),
+	KUNIT_CASE(apple_sleep_test_ultra_spmi),
+	KUNIT_CASE(apple_sleep_test_ultra_group),
+	KUNIT_CASE(apple_sleep_test_ultra_retry),
+	KUNIT_CASE(apple_sleep_test_ultra_siblings),
+	KUNIT_CASE(apple_sleep_test_ultra_tables),
+	KUNIT_CASE(apple_sleep_test_ultra_stack),
+	KUNIT_CASE(apple_sleep_test_ultra_wake),
+	KUNIT_CASE(apple_sleep_test_ultra_late),
+	KUNIT_CASE(apple_sleep_test_ultra_gpio),
+	KUNIT_CASE(apple_sleep_test_ultra_aura),
+	KUNIT_CASE(apple_sleep_test_ultra_storage),
+	KUNIT_CASE(apple_sleep_test_ultra_loader),
+	KUNIT_CASE(apple_sleep_test_ultra_hold),
+	KUNIT_CASE(apple_sleep_test_ultra_engine),
+	KUNIT_CASE(apple_sleep_test_ultra_isolated),
+	KUNIT_CASE(apple_sleep_test_ultra_restart),
+	KUNIT_CASE(apple_sleep_test_ultra_vector),
+	KUNIT_CASE(apple_sleep_test_ultra_floor_status),
+	KUNIT_CASE(apple_sleep_test_ultra_masked_floor),
+	KUNIT_CASE(apple_sleep_test_ultra_idle_pair),
+	KUNIT_CASE(apple_sleep_test_ultra_auss),
+	KUNIT_CASE(apple_sleep_test_ultra_status),
+	KUNIT_CASE(apple_sleep_test_peripheral_layout),
+	KUNIT_CASE(apple_sleep_test_gp_quiet),
+	KUNIT_CASE(apple_sleep_test_gp_leaf_power),
+	KUNIT_CASE(apple_sleep_test_gp_hold),
+	KUNIT_CASE(apple_sleep_test_gp_retained),
+	KUNIT_CASE(apple_sleep_test_gp_pair),
+	KUNIT_CASE(apple_sleep_test_gp_reset_ready),
+	KUNIT_CASE(apple_sleep_test_gp_power),
+	KUNIT_CASE(apple_sleep_test_gp_retained),
+	KUNIT_CASE(apple_sleep_test_gp_match),
+	KUNIT_CASE(apple_sleep_test_ultra_latches),
+	KUNIT_CASE(apple_sleep_test_bridge_baseline),
+	KUNIT_CASE(apple_sleep_test_sync_idle),
+	KUNIT_CASE(apple_sleep_test_ultra_audit),
+	KUNIT_CASE(apple_sleep_test_ultra_plan),
+	KUNIT_CASE(apple_sleep_test_ultra_sequence),
 	KUNIT_CASE(apple_sleep_test_t6050_ultra_topology),
+	KUNIT_CASE(apple_sleep_test_t6050_external_banks),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),

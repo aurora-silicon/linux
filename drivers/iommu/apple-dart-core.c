@@ -41,6 +41,7 @@
 #include <linux/soc/apple/display-matches.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -10614,11 +10615,20 @@ EXPORT_SYMBOL_GPL(apple_dart_display_restore);
  * Firmware-driven deep sleep and hibernation power off the SoC and wipe
  * the DART registers, so keep both on the normal save/restore path.
  */
+static bool apple_dart_pm_keep_live(struct apple_dart *dart)
+{
+	/* The terminal capture stops the USB controller before device
+	 * suspend. Save its DARTs as on the other stopped USB ports,
+	 * including on an unwind before handoff to firmware.
+	 */
+	return dart->keep_live && !pm_suspend_via_firmware() && !apple_sleep_managed_device_pm();
+}
+
 static int apple_dart_pm_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	if (!dart->keep_live || pm_suspend_via_firmware())
+	if (!apple_dart_pm_keep_live(dart))
 		return apple_dart_system_suspend(dev);
 
 	device_set_awake_path(dev);
@@ -10629,7 +10639,7 @@ static int apple_dart_pm_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+	return apple_dart_pm_keep_live(dart) ?
 		0 : apple_dart_system_resume(dev);
 }
 
@@ -10637,7 +10647,7 @@ static int apple_dart_pm_suspend_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+	return apple_dart_pm_keep_live(dart) ?
 		0 : apple_dart_sys_suspend_noirq(dev);
 }
 
@@ -10645,7 +10655,7 @@ static int apple_dart_pm_resume_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+	return apple_dart_pm_keep_live(dart) ?
 		0 : apple_dart_sys_resume_noirq(dev);
 }
 
@@ -11814,15 +11824,17 @@ static const struct {
 	{ 0x392340000ULL, 0x2803f0840ULL },	/* DCPEXT1 */
 	{ 0x302340000ULL, 0x2803f06c0ULL },	/* DCPEXT2 */
 	{ 0x306340000ULL, 0x2803f0780ULL },	/* DCPEXT3 */
+	{ 0x42b2340000ULL, 0x42803f0500ULL },	/* DCPEXT4 */
+	{ 0x4392340000ULL, 0x42803f0840ULL },	/* DCPEXT5 */
+	{ 0x4302340000ULL, 0x42803f06c0ULL },	/* DCPEXT6 */
+	{ 0x4306340000ULL, 0x42803f0780ULL },	/* DCPEXT7 */
 };
 static void __iomem *m5_dcp_slice[ARRAY_SIZE(m5_dcp_slices)];
 
-int apple_dart_m5_display_cycle(struct device *dev, bool on)
+static int m5_display_slice(struct device *dev, void __iomem **slice)
 {
 	struct apple_dart *dart;
 	void __iomem *gapf;
-	u32 status;
-	int ret = 0;
 
 	if (!dev || dev->driver != &apple_dart_driver.driver || !dev_get_drvdata(dev))
 		return -ENODEV;
@@ -11846,6 +11858,30 @@ int apple_dart_m5_display_cycle(struct device *dev, bool on)
 		if (!gapf)
 			return -ENOMEM;
 	}
+	*slice = gapf;
+	return 0;
+}
+
+/* Resolve the matching slice before a detached engine gives up its session. */
+int apple_dart_m5_display_ready(struct device *dev)
+{
+	void __iomem *slice;
+
+	return m5_display_slice(dev, &slice);
+}
+EXPORT_SYMBOL_GPL(apple_dart_m5_display_ready);
+
+int apple_dart_m5_display_cycle(struct device *dev, bool on)
+{
+	struct apple_dart *dart;
+	void __iomem *gapf;
+	u32 status;
+	int ret = 0;
+
+	ret = m5_display_slice(dev, &gapf);
+	if (ret)
+		return ret;
+	dart = dev_get_drvdata(dev);
 	if (on) {
 		scoped_guard(spinlock_irqsave, &dart->lock) {
 			writel(0x12, gapf);

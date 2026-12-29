@@ -165,6 +165,8 @@ struct apple_nvme_late_cqe_ops {
 #endif
 
 struct apple_nvme {
+	int shutdown_result;
+	int stop_result;
 	struct device *dev;
 	struct apple_nvme_m5_sleep m5;
 	struct kref ref;
@@ -296,6 +298,7 @@ void apple_nvme_m5_freeze_admin(struct apple_nvme *anv);
 void apple_nvme_m5_unfreeze_admin(struct apple_nvme *anv);
 void apple_nvme_m5_fail_locked(struct apple_nvme *anv, int error);
 int apple_nvme_m5_prepare(struct apple_nvme *anv);
+int apple_nvme_emergency_shutdown(struct apple_nvme *anv, u32 *status);
 int apple_nvme_m5_suspend_late(struct apple_nvme *anv);
 int apple_nvme_m5_resume_early(struct apple_nvme *anv);
 int apple_nvme_m5_resume(struct apple_nvme *anv);

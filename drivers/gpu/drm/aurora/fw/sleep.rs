@@ -642,7 +642,13 @@ impl Firmware {
     }
 
     pub(crate) fn stage_a_prepare(&self) -> Result {
-        let via_fw = shim::pm_suspend_via_firmware();
+        let managed = shim::gpu_managed();
+        if managed && (self.spec.sleep_stop != crate::chip::SleepStop::Commit
+            || !self.spec.has_flag(CHIP_F_DUAL_ASC) || !self.stage_a_available())
+        {
+            return Err(ENODEV);
+        }
+        let via_fw = shim::pm_suspend_via_firmware() || managed;
         let allow_auto_live = via_fw && crate::sleep::live_clients_supported(self.spec)
             && self.stage_a_available();
         let paused_live = if allow_auto_live && self.stage_a.lock().allows_open() {

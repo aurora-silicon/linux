@@ -8,6 +8,9 @@
 #include <linux/phy/phy.h>
 #include <linux/suspend.h>
 #include <linux/soc/apple/pmp-report.h>
+#include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/soc/apple/dp-tunnel.h>
+#include <linux/module.h>
 #include <linux/workqueue.h>
 
 #include <kunit/static_stub.h>
@@ -447,6 +450,18 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 		slot = dcp_tb_slot(port, dpin);
 		if (*slot != route)
 			return -EBUSY;
+		if (apple_sleep_v27_managed(dcp->dev)) {
+			typeof(apple_dp_tunnel_sleep_release) *release;
+
+			release = symbol_get(apple_dp_tunnel_sleep_release);
+			if (!release)
+				return -ENODEV;
+			scoped_guard(mutex, &dcp->tb_lock)
+				ret = release(dcp->tb_dpin_ctx);
+			symbol_put(apple_dp_tunnel_sleep_release);
+			if (ret)
+				return ret;
+		}
 		/*
 		 * The suspend's CRTC power-off releases the link but keeps the
 		 * display attached (dcp_poweroff()): the cable stays connected

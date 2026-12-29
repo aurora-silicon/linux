@@ -998,6 +998,11 @@ static void apple_pcie_t6050_cold_timings_test(struct kunit *test)
 {
 	u32 off_ms, on_ms;
 
+	KUNIT_EXPECT_FALSE(test, apple_pcie_refclk_delay_valid(99));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_refclk_delay_valid(100));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_refclk_delay_valid(200000));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_refclk_delay_valid(200001));
+
 	/* Absent DT properties preserve the warm-N1 defaults (250 ms / 150 ms). */
 	apple_pcie_t6050_resolve_timings(false, 0, false, 0, &off_ms, &on_ms);
 	KUNIT_EXPECT_EQ(test, off_ms, 250U);
@@ -1180,7 +1185,128 @@ static void apple_pcie_t8140_link_pm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rec.calls, 3U);
 }
 
+static void apple_pcie_sleep_route_test(struct kunit *test)
+{
+	u32 n1 = T6050_ROUTE(0x102, 3);
+	u32 eth = T6050_ROUTE(0x200, 1);
+
+	KUNIT_EXPECT_TRUE(test, apple_pcie_sleep_route(1, 3, 3, n1));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_sleep_route(2, 1, 1, eth));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_sleep_route(1, 1, 1, eth));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_sleep_route(1, 2, 3, n1));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_sleep_route(1, 3, 2, n1));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_sleep_route(1, 3, 3, n1 & ~PORT_RID2SID_VALID));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_sleep_route(0, 1, 1, T6050_ROUTE(0, 1)));
+}
+
+static void apple_pcie_managed_slot_set_test(struct kunit *test)
+{
+	for (unsigned int i = 0; i < 4; i++) {
+		unsigned long slots = i ? 2 : 14;
+
+		KUNIT_EXPECT_TRUE(test, apple_pcie_managed_slot_set(i, slots));
+		for (int j = 0; j < BITS_PER_LONG; j++)
+			KUNIT_EXPECT_FALSE(test, apple_pcie_managed_slot_set(i, slots ^ BIT(j)));
+	}
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_slot_set(4, 2));
+}
+
+static void apple_pcie_managed_owner_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_previous_wake(true, PM_SUSPEND_ON, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_previous_wake(false, PM_SUSPEND_ON, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_previous_wake(true, PM_SUSPEND_MEM, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_previous_wake(true, PM_SUSPEND_TO_IDLE,
+								true, true));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_previous_wake(true, PM_SUSPEND_ON, false, true));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_previous_wake(true, PM_SUSPEND_ON, true, false));
+
+	for (unsigned int i = 0; i < 4; i++) {
+		KUNIT_EXPECT_TRUE(test, apple_pcie_managed_owns_config(true, 15, 15, i));
+		KUNIT_EXPECT_FALSE(test, apple_pcie_managed_owns_config(false, 15, 15, i));
+		KUNIT_EXPECT_FALSE(test, apple_pcie_managed_owns_config(true, 15 ^ BIT(i), 15, i));
+		KUNIT_EXPECT_FALSE(test, apple_pcie_managed_owns_config(true, 15, 15 ^ BIT(i), i));
+	}
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_owns_config(true, ~0UL, ~0UL, 4));
+}
+
+static void apple_pcie_managed_order_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_order(0, 0, 0));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_parked(15, 15, 15));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_parked(15, 15, 7));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_parked(7, 7, 7));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_parked(15, 7, 15));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_order(1, 1, 1));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_order(2, 3, 3));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_order(3, 7, 7));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_order(1, 0, 0));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_order(2, 3, 1));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_order(3, 8, 8));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_order(4, 15, 15));
+}
+
+static void apple_pcie_managed_radio_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_radio_layout(0, 14, true, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_radio_layout(1, 14, true, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_radio_layout(0, 2, true, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_radio_layout(0, 14, false, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_radio_layout(0, 14, true, true, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_radio_layout(0, 14, true, false, true));
+}
+
+static void apple_pcie_managed_nic_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_nic_ready(2, 8, 0, 0x60));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_nic_ready(2, 8, 0, 0x62));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_nic_ready(2, 8, 0, 0xff));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_nic_ready(6, 8, 0, 0x60));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_nic_ready(0, 8, 0, 0x60));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_nic_ready(2, 0x10b, 0, 0x60));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_nic_ready(2, 8, PCI_EXP_DEVSTA_TRPND, 0x60));
+}
+
+static void apple_pcie_managed_pm_test(struct kunit *test)
+{
+	u16 value = 0;
+
+	KUNIT_EXPECT_EQ(test, apple_pcie_managed_pmcsr(0, 0x8008, true, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 0x10b);
+	KUNIT_EXPECT_EQ(test, apple_pcie_managed_pmcsr(0, 0x810b, false, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 8);
+	KUNIT_EXPECT_LT(test, apple_pcie_managed_pmcsr(PCI_COMMAND_MASTER, 0, true, &value), 0);
+	KUNIT_EXPECT_LT(test, apple_pcie_managed_pmcsr(0, 3, true, &value), 0);
+	KUNIT_EXPECT_LT(test, apple_pcie_managed_pmcsr(0, 0x100, true, &value), 0);
+	KUNIT_EXPECT_LT(test, apple_pcie_managed_pmcsr(0, 2, false, &value), 0);
+}
+
+static void apple_pcie_managed_port_test(struct kunit *test)
+{
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_endpoint(0, 0x106b, 0x1900));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_endpoint(2, 0x1b21, 0x2142));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_endpoint(1, 0x17a0, 0x9755));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_endpoint(2, 0x10ec, 0x8127));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_endpoint(3, 0x1b21, 0x2142));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_port(0, true, true, false, 0, 2));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_port(1, true, true, false, 0, 2));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_port(1, true, false, false, 0, 2));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_port(2, false, false, true, 100, 2));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_port(2, false, false, false, 100, 2));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_managed_port(3, false, false, true, 200000, 2));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_port(3, false, false, true, 100, 2));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_port(3, false, false, true, 200000, 6));
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
+	KUNIT_CASE(apple_pcie_managed_slot_set_test),
+	KUNIT_CASE(apple_pcie_managed_owner_test),
+	KUNIT_CASE(apple_pcie_managed_order_test),
+	KUNIT_CASE(apple_pcie_managed_radio_test),
+	KUNIT_CASE(apple_pcie_managed_nic_test),
+	KUNIT_CASE(apple_pcie_managed_pm_test),
+	KUNIT_CASE(apple_pcie_managed_port_test),
+	KUNIT_CASE(apple_pcie_sleep_route_test),
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(apple_pcie_disk_in_use_test),
