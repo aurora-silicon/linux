@@ -96,7 +96,8 @@ pub(crate) use self::mappings::{
     ObjectSpans, VmMapping, Mappings, TlbiSpans, BindBreaks, downgrade_cached_range_spans,
 };
 use self::mappings::{
-    BoCountNode, MapNode, SPARE_MAP_NODES, reserve_bo_count_nodes, reserve_map_nodes,
+    BoCountNode, MapNode, SPARE_MAP_NODES, bind_prealloc_deficits, bind_retry_node_targets,
+    reserve_bo_count_nodes, reserve_map_nodes,
     next_disjoint_run, reclaim_bind_batch_pt_noalloc, tlbi_bind_batch, unmap_ranges, MAX_TS_VMAPS,
     TsVmapCache,
 };
@@ -823,12 +824,15 @@ impl Vm {
                     Some((Err(e), KVec::new(), g.binding.asid()))
                 } else {
                     need_pt.freed_pt = need_pt.freed_pt.saturating_add(need_pt.pages);
-                    let shared_pages = if attempt == 0 {
-                        g.pt.spare_pages()
-                    } else {
-                        0
-                    };
-                    let need_pre_pages = need_pt.pages.saturating_sub(shared_pages);
+                    let (_, _, need_pre_pages) = bind_prealloc_deficits(
+                        attempt,
+                        0,
+                        0,
+                        0,
+                        0,
+                        need_pt.pages,
+                        g.pt.spare_pages(),
+                    );
                     let have_freed_cap = g
                         .pt
                         .freed_pt_capacity()
