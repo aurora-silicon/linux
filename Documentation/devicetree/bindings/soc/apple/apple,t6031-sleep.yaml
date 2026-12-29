@@ -65,50 +65,92 @@ properties:
       - description: PCIe-GE AXI bridge register block
 
   reg-names:
-    minItems: 3
-    maxItems: 41
-    items:
-      - const: commit
-      - const: cpu-start
-      - const: pwrgate
-      - const: cluster
-      - const: wdt
-      - const: spmi
-      - const: spmi-a0
-      - const: spmi1
-      - const: ptd
-      - const: wake
-      - const: ps0
-      - const: ps1
-      - const: ps-aon
-      - const: ps-gpu
-      - const: clk-mux
-      - const: pmgr-b48
-      - const: pmgr-ring
-      - const: pmgr-sw0
-      - const: pmgr-sw1
-      - const: pmgr-r3-perf
-      - const: pmgr-east
-      - const: pmgr-perf
-      - const: cpm-e
-      - const: cpm-p0
-      - const: cpm-p1
-      - const: pmp-mbox
-      - const: pcie-intr0
-      - const: pcie-intr1
-      - const: amcc0
-      - const: amcc1
-      - const: amcc2
-      - const: amcc3
-      - const: amcc4
-      - const: amcc5
-      - const: amcc6
-      - const: amcc7
-      - const: perf-soc
-      - const: aon-misc
-      - const: aon-gate0
-      - const: pmgr-aux
-      - const: ge-axi
+    # T6034 (14-core M3 Max) has six AMCCs: no amcc6 and amcc7.
+    oneOf:
+      - minItems: 3
+        items:
+          - const: commit
+          - const: cpu-start
+          - const: pwrgate
+          - const: cluster
+          - const: wdt
+          - const: spmi
+          - const: spmi-a0
+          - const: spmi1
+          - const: ptd
+          - const: wake
+          - const: ps0
+          - const: ps1
+          - const: ps-aon
+          - const: ps-gpu
+          - const: clk-mux
+          - const: pmgr-b48
+          - const: pmgr-ring
+          - const: pmgr-sw0
+          - const: pmgr-sw1
+          - const: pmgr-r3-perf
+          - const: pmgr-east
+          - const: pmgr-perf
+          - const: cpm-e
+          - const: cpm-p0
+          - const: cpm-p1
+          - const: pmp-mbox
+          - const: pcie-intr0
+          - const: pcie-intr1
+          - const: amcc0
+          - const: amcc1
+          - const: amcc2
+          - const: amcc3
+          - const: amcc4
+          - const: amcc5
+          - const: amcc6
+          - const: amcc7
+          - const: perf-soc
+          - const: aon-misc
+          - const: aon-gate0
+          - const: pmgr-aux
+          - const: ge-axi
+      - minItems: 35
+        items:
+          - const: commit
+          - const: cpu-start
+          - const: pwrgate
+          - const: cluster
+          - const: wdt
+          - const: spmi
+          - const: spmi-a0
+          - const: spmi1
+          - const: ptd
+          - const: wake
+          - const: ps0
+          - const: ps1
+          - const: ps-aon
+          - const: ps-gpu
+          - const: clk-mux
+          - const: pmgr-b48
+          - const: pmgr-ring
+          - const: pmgr-sw0
+          - const: pmgr-sw1
+          - const: pmgr-r3-perf
+          - const: pmgr-east
+          - const: pmgr-perf
+          - const: cpm-e
+          - const: cpm-p0
+          - const: cpm-p1
+          - const: pmp-mbox
+          - const: pcie-intr0
+          - const: pcie-intr1
+          - const: amcc0
+          - const: amcc1
+          - const: amcc2
+          - const: amcc3
+          - const: amcc4
+          - const: amcc5
+          - const: perf-soc
+          - const: aon-misc
+          - const: aon-gate0
+          - const: pmgr-aux
+          - const: ge-axi
 
   apple,pmgrs:
     $ref: /schemas/types.yaml#/definitions/phandle-array
