@@ -851,6 +851,43 @@ static void mt_credit_missing_reset_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, mt_restart_done(m));
 }
 
+/* A long absence with a full window isn't a stall. A real stall still is one. */
+static void mt_credit_absence_test(struct kunit *test)
+{
+	struct mt_link_loss_test *ctx = test->priv;
+	struct mt7932 *m = &ctx->m;
+	u8 packet[40] = {};
+	struct mt7932_event event = { .packet = packet, .length = sizeof(packet) };
+	unsigned long timeo = 5 * HZ;
+
+	mt_credit_setup(test, m);
+	mt_credit_fill(m);
+	mt_credit_submit(test, m, ETH_P_IP, false);
+	KUNIT_ASSERT_TRUE(test, netif_queue_stopped(m->netdev));
+	m->netdev->watchdog_timeo = timeo;
+	/* Full just before an absence that lasted longer than the watchdog's time. */
+	m->bss_absent = true;
+	m->bss_absent_since = jiffies - timeo - 1;
+	m->tx_progress = m->bss_absent_since;
+	spin_lock_bh(&m->response_lock);
+	mt_bss_presence(m, &event);
+	spin_unlock_bh(&m->response_lock);
+	mt_data_timeout(m->netdev, 0);
+	flush_work(&m->recover_work);
+	KUNIT_EXPECT_EQ(test, ctx->recovered, 0U);
+	/* No progress for longer than that, and only half a second of absence in it. */
+	m->bss_absent = true;
+	m->bss_absent_since = jiffies - HZ / 2;
+	m->tx_progress = jiffies - timeo - HZ;
+	spin_lock_bh(&m->response_lock);
+	mt_bss_presence(m, &event);
+	spin_unlock_bh(&m->response_lock);
+	mt_data_timeout(m->netdev, 0);
+	flush_work(&m->recover_work);
+	KUNIT_EXPECT_EQ(test, ctx->recovered, 1U);
+	KUNIT_EXPECT_TRUE(test, mt_restart_done(m));
+}
+
 static void mt_credit_wrap_test(struct kunit *test)
 {
 	struct mt_link_loss_test *ctx = test->priv;
@@ -883,6 +920,7 @@ static struct kunit_case mt_link_loss_test_cases[] = {
 	KUNIT_CASE(mt_credit_token_first_test),
 	KUNIT_CASE(mt_credit_late_test),
 	KUNIT_CASE(mt_credit_missing_reset_test),
+	KUNIT_CASE(mt_credit_absence_test),
 	KUNIT_CASE(mt_credit_wrap_test),
 	KUNIT_CASE(mt_beacon_loss_span_test),
 	KUNIT_CASE(mt_beacon_timeout_ends_connection_test),
