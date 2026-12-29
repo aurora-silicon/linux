@@ -189,6 +189,8 @@ struct mt7932_sta {
 	u64 known, active;		/* the AP's last data for us, the last data either way */
 	struct mt7932_sta_run run;	/* what kind of traffic there is, response_lock */
 	u64 back;			/* the last stray block ack frame */
+	u8 back_action;			/* its kind, response_lock like the next two */
+	u64 key_until;			/* a new key is being agreed on until then */
 	bool bye_secret, bye_left;	/* the goodbye is encrypted, and may still be in the chip */
 	bool listen_idle;		/* listening until there is traffic again */
 	u64 checks, idles, knocks, waits, left_behind;
@@ -710,12 +712,12 @@ static void sta_mgmt_work(struct work_struct *work)
 }
 
 /* Data for or from the AP. Listening makes room for the agreements of the firmware. */
-static void sta_traffic(struct mt7932_sta *s, u64 now)
+static void sta_traffic(struct mt7932_sta *s, u64 now, unsigned int class)
 {
 	bool room;
 
 	lockdep_assert_held(&s->m->response_lock);
-	room = mt7932_sta_run_data(&s->run, READ_ONCE(s->active), now);
+	room = mt7932_sta_run_data(&s->run, READ_ONCE(s->active), now, class);
 	WRITE_ONCE(s->active, now);
 	if (READ_ONCE(s->listen_idle) && (room || !READ_ONCE(sta_listen_busy)))
 		mod_delayed_work(system_percpu_wq, &s->gap_work, 0);
@@ -839,7 +841,7 @@ static int sta_send_data(struct mt7932_sta *s, struct sk_buff *skb)
 		WRITE_ONCE(s->knock, NULL);
 	} else if (!eapol && mt7932_sta_wants_answer(fc) &&
 		   !is_multicast_ether_addr(payload + 16)) {
-		sta_traffic(s, ktime_get_ns());
+		sta_traffic(s, ktime_get_ns(), (fc & 0xfc) == 0x88 ? payload[24] & 7 : 0);
 	}
 	mt7932_sta_pace_sent(&s->pace, ktime_get_ns());
 	/* Nobody has to answer what goes to a group, apart from ARP and DHCP. */
@@ -1989,8 +1991,8 @@ static void sta_gap_work(struct work_struct *work)
 	/* Nothing on an idle connection tells of a key frame that the firmware kept. */
 	if (live && READ_ONCE(sta_listen_gap) && READ_ONCE(sta_listen_idle)) {
 		idle = mt7932_sta_listen_left(READ_ONCE(s->active), &s->run,
-					      READ_ONCE(s->back), READ_ONCE(sta_listen_busy), now,
-					      &again);
+					      READ_ONCE(s->back), s->back_action, s->key_until,
+					      READ_ONCE(sta_listen_busy), now, &again);
 		if (!idle && !s->listen_idle && (!s->listen_until || now >= s->listen_until)) {
 			WRITE_ONCE(s->listen_idle, true);
 			s->idles++;
@@ -2446,6 +2448,7 @@ static int sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		memset(&s->quiet, 0, sizeof(s->quiet));
 		s->probe_ns = 0;
 		WRITE_ONCE(s->back, 0);
+		s->key_until = 0;
 		s->bye_left = false;
 		memset(&s->pn, 0, sizeof(s->pn));
 		memset(&s->rx_ba, 0, sizeof(s->rx_ba));
@@ -2493,8 +2496,7 @@ static int sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	if (s->authorized) {	/* and when it ends, the last data still counts */
 		s->known = ktime_get_ns();
 		s->active = s->known;
-		s->run = (struct mt7932_sta_run){ .burst = s->known, .since = s->known,
-						     .open = true };
+		s->run = (struct mt7932_sta_run){ .burst = s->known, .open = true };
 	}
 	if (s->proof_by || (s->authorized && READ_ONCE(sta_listen_gap)))
 		mod_delayed_work(system_percpu_wq, &s->gap_work,
@@ -3167,6 +3169,19 @@ static void sta_rx_monitor(struct mt7932_sta *s, const struct mt7932_rx_frame *f
 	sta_deliver(s, skb);
 }
 
+/* A key message of the AP on a connection that stands. Go on listening until the new key is
+ * in, or for a second, whatever else would need room.
+ */
+static void sta_key_begins(struct mt7932_sta *s)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&s->m->response_lock, flags);
+	s->key_until = ktime_get_ns() + MT7932_STA_KEY_NS;
+	spin_unlock_irqrestore(&s->m->response_lock, flags);
+	mod_delayed_work(system_percpu_wq, &s->gap_work, 0);
+}
+
 void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 {
 	struct mt7932_sta *s = smp_load_acquire(&m->sta);
@@ -3178,6 +3193,7 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 	bool from_ap, eapol = false, hw;
 	unsigned int i, stype;
 	int skipped = 0;
+	unsigned long irq;
 	u8 note[16];
 	u32 word;
 	int ret;
@@ -3291,6 +3307,9 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 		memcpy(note + 8, f.data + 24, i);
 		sta_trace(s, 'R', f.frame_control & 0xfc, f.length, note, 8 + i);
 	}
+	/* The next message follows in a few ms, and a block ack frame may come in between. */
+	if (eapol && READ_ONCE(s->authorized))
+		sta_key_begins(s);
 	/* Decrypted by the chip, with a key that it got from us. Without a packet
 	 * number replays can't be told.
 	 */
@@ -3333,7 +3352,10 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 		/* It was for the firmware. It will come again, so note it whatever
 		 * we listen for, and don't be in the way then.
 		 */
+		spin_lock_irqsave(&m->response_lock, irq);
 		WRITE_ONCE(s->back, ktime_get_ns());
+		s->back_action = f.length > i + 1 ? f.data[i + 1] : 0xff;
+		spin_unlock_irqrestore(&m->response_lock, irq);
 		if (READ_ONCE(sta_listen_busy) && READ_ONCE(s->listen_idle))
 			mod_delayed_work(system_percpu_wq, &s->gap_work, 0);
 		return;
@@ -3368,11 +3390,15 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 		/* A key frame on an idle connection: it may be repeated. One that comes
 		 * still encrypted although the chip has the key may be just that.
 		 */
+		if (hw && f.length >= i + 8 && !memcmp(f.data + i + 6, "\x88\x8e", 2) &&
+		    READ_ONCE(s->authorized))
+			sta_key_begins(s);
 		if (!eapol &&
 		    (hw ? f.length < i + 8 || memcmp(f.data + i + 6, "\x88\x8e", 2) :
 		     !(f.frame_control & IEEE80211_FCTL_PROTECTED) || !READ_ONCE(s->hw_keys[4]))) {
 			spin_lock_irqsave(&m->response_lock, flags);
-			sta_traffic(s, now);
+			sta_traffic(s, now, 16 | (stype & 8 && f.length >= 26 ?
+						  f.data[24] & 7 : 0));
 			spin_unlock_irqrestore(&m->response_lock, flags);
 		}
 	}
@@ -3741,6 +3767,12 @@ static int sta_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	 * wait for mac80211, which gets the new key when this returns.
 	 */
 	if (add && !ret) {
+		/* The agreements ended with the old key. */
+		spin_lock_irqsave(&s->m->response_lock, flags);
+		s->key_until = 0;
+		s->run.had = 0;
+		s->run.single = 0;
+		spin_unlock_irqrestore(&s->m->response_lock, flags);
 		synchronize_irq(pci_irq_vector(s->m->pdev, 0));
 		WRITE_ONCE(s->rx_old, READ_ONCE(s->rx_in));
 	}

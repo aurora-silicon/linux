@@ -842,47 +842,46 @@ static inline u64 mt7932_sta_watch_left(u64 heard, u64 now)
 /* No data for this long is an idle connection. */
 #define MT7932_STA_IDLE_NS	MT7932_STA_QUIET_NS
 
-/* The firmware agrees on block ack at the beginning of traffic. The frames for that
- * don't reach it while we listen, and the AP asks again after a second or so.
+/* The firmware agrees on block ack at the first frame of a traffic class, and the AP at its
+ * own first one. The frames for that don't reach the firmware while we listen, and while we
+ * don't, it keeps the AP's key frames. Request and answer are through within 10 ms, so a
+ * short room is enough, once for each class and direction. The agreement stands as long as
+ * there is traffic. The firmware ends it after 5 s without.
  */
-#define MT7932_STA_AGREE_NS	(3 * MT7932_STA_QUIET_NS)
-/* When the answer to its own request got lost, the firmware asks again only after
- * 5.0 s, measured. Until then it sends every frame alone.
- */
-#define MT7932_STA_RETRY_NS	(6 * MT7932_STA_QUIET_NS)
-
-/* Single packets need the agreement too, but only once: the firmware keeps it for 5 s, and
- * asks again after 5 s if the answer came to us. The AP repeats a key frame after 100 ms and
- * then every second, so one of the four at least has to find us listening.
- */
+#define MT7932_STA_AGREE_NS	(3 * MT7932_STA_QUIET_NS / 10)
+#define MT7932_STA_KEEP_NS	(4 * MT7932_STA_QUIET_NS)
+/* Data that comes closer together than this belongs together, and so many are a load. */
 #define MT7932_STA_SPARSE_NS	(3 * MT7932_STA_QUIET_NS / 10)
 #define MT7932_STA_LOAD		4
-/* Not more often, or an even beat of a few frames could hide every copy. */
+/* Not more often, or an even beat of a few frames could hide every copy of a key frame. */
 #define MT7932_STA_ROOM_NS	(5 * MT7932_STA_QUIET_NS / 2)
 #define MT7932_STA_AGAIN_NS	(5 * MT7932_STA_QUIET_NS)
-#define MT7932_STA_AGAIN_ROOM	(MT7932_STA_QUIET_NS / 10)	/* before and after */
+/* While a new key is being agreed on, listen whatever else happens. */
+#define MT7932_STA_KEY_NS	MT7932_STA_QUIET_NS
 
 struct mt7932_sta_run {
 	u64 burst;		/* when listening last made room */
 	u64 single;		/* the same, for a first frame. 0 after the login */
-	u64 since;		/* the first of those that came close together */
-	unsigned int frames;	/* so many, 4 and more are a load */
-	bool room, open;	/* made since it was quiet, and for these */
+	unsigned int frames;	/* so many came close together, 4 and more are a load */
+	u32 had;		/* the classes, from us and to us, that have had their room */
+	bool open;		/* made for the present ones */
 };
 
-/* One frame of data, the last one was at @active. True if listening has to make room. */
-static inline bool mt7932_sta_run_data(struct mt7932_sta_run *r, u64 active, u64 now)
+/* One frame of data, the last one was at @active. @class is its TID, plus 16 when it comes
+ * from the AP. True if listening has to make room.
+ */
+static inline bool mt7932_sta_run_data(struct mt7932_sta_run *r, u64 active, u64 now,
+				       unsigned int class)
 {
 	if (!mt7932_sta_left(active, MT7932_STA_SPARSE_NS, now)) {
 		r->frames = 0;
-		r->since = now;
 		r->open = false;
 	}
-	if (!mt7932_sta_left(active, MT7932_STA_IDLE_NS, now))
-		r->room = false;
+	if (!mt7932_sta_left(active, MT7932_STA_KEEP_NS, now))
+		r->had = 0;
 	if (r->frames < MT7932_STA_LOAD)
 		r->frames++;
-	if (r->room)
+	if (r->had & BIT(class & 31))
 		return false;
 	if (r->single && mt7932_sta_left(r->burst, MT7932_STA_ROOM_NS, now))
 		return false;
@@ -892,34 +891,53 @@ static inline bool mt7932_sta_run_data(struct mt7932_sta_run *r, u64 active, u64
 		return false;
 	r->burst = now;
 	r->open = true;
-	r->room = true;
+	r->had |= BIT(class & 31);
 	return true;
 }
 
+/* A block ack frame came to us instead of the firmware. The AP repeats its own request
+ * after a second. When it was the answer to the firmware's, the firmware asks again 5.0 s
+ * after the first time. An end is told again at once, as long as we send as before.
+ * The time until room is needed for that, or 0 and in @left what remains of it.
+ */
+static inline u64 mt7932_sta_back_room(u64 back, unsigned int action, u64 now, u64 *left)
+{
+	static const struct { u16 from, to; } ms[] = { { 900, 1400 }, { 4900, 5200 }, { 0, 300 } };
+	u64 from, to;
+
+	*left = 0;
+	if (!back || action >= ARRAY_SIZE(ms))
+		return 0;
+	from = back + ms[action].from * (MT7932_STA_QUIET_NS / 1000);
+	to = back + ms[action].to * (MT7932_STA_QUIET_NS / 1000);
+	if (now < from)
+		return from - now;
+	if (now < to)
+		*left = to - now;
+	return 0;
+}
+
 /* When to listen without being asked, 0 now, otherwise how long until then: on a
- * connection without data, and @busy also during traffic once its agreements stand.
- * @back is the last block ack frame that came to us instead of the firmware. Between
- * single packets make room only when the firmware asks again, @again is the time until then.
+ * connection without data, and @busy also during traffic. @back is the last block ack frame
+ * that came to us instead of the firmware, and @action its kind. @key is the end of the time
+ * for a new key. @again is the time until this has to be asked anew, or 0.
  */
 static inline u64 mt7932_sta_listen_left(u64 active, const struct mt7932_sta_run *r, u64 back,
-					 bool busy, u64 now, u64 *again)
+					 unsigned int action, u64 key, bool busy, u64 now,
+					 u64 *again)
 {
 	u64 left;
 
-	*again = 0;
+	*again = now < key ? key - now : 0;
+	if (*again)
+		return 0;
 	if (!busy)
 		return mt7932_sta_left(active, MT7932_STA_IDLE_NS, now);
-	left = !r->open ? 0 : min(mt7932_sta_left(active, MT7932_STA_SPARSE_NS, now),
-				  mt7932_sta_left(r->burst, MT7932_STA_AGREE_NS, now));
-	if (!back)
-		return left;
-	if (r->frames >= MT7932_STA_LOAD && !mt7932_sta_left(r->since, MT7932_STA_SPARSE_NS, now) &&
-	    mt7932_sta_left(active, MT7932_STA_SPARSE_NS, now))
-		return max(left, mt7932_sta_left(back, MT7932_STA_RETRY_NS, now));
-	*again = mt7932_sta_left(back, MT7932_STA_AGAIN_NS - MT7932_STA_AGAIN_ROOM, now);
-	if (*again || mt7932_sta_left(r->burst, MT7932_STA_ROOM_NS, now))
-		return left;
-	return max(left, mt7932_sta_left(back, MT7932_STA_AGAIN_NS + MT7932_STA_AGAIN_ROOM, now));
+	*again = mt7932_sta_back_room(back, action, now, &left);
+	if (r->open)
+		left = max(left, min(mt7932_sta_left(active, MT7932_STA_SPARSE_NS, now),
+				     mt7932_sta_left(r->burst, MT7932_STA_AGREE_NS, now)));
+	return left;
 }
 
 /* A received frame can span several buffers of a ring: an A-MSDU of 11454 bytes

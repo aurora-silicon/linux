@@ -471,22 +471,23 @@ static void edca(struct kunit *test)
 /* When to listen: ms since the last data, since the traffic began, since a stray block ack frame. */
 static void listen_when(struct kunit *test)
 {
-	static const struct { int active, burst, back; bool busy; int left; } t[] = {
-		{ 0, 9000, 0, false, 1000 },	/* traffic, without the switch */
-		{ 400, 9000, 0, false, 600 },
-		{ 1000, 9000, 0, false, 0 },	/* quiet */
-		{ 0, 100, 0, true, 300 },	/* it has just begun, or ends again */
-		{ 0, 2500, 0, true, 300 },
-		{ 0, 2800, 0, true, 200 },
-		{ 300, 400, 0, true, 0 },	/* a single packet */
-		{ 0, 3000, 0, true, 0 },	/* listens during the load */
-		{ 0, 9000, 200, true, 5800 },	/* someone will ask again */
-		{ 5000, 9000, 200, true, 0 },	/* not without traffic */
-		{ 5000, 9000, 4900, true, 200 },
-		{ 5000, 9000, 5100, true, 0 },
-		{ 0, 9000, 5100, true, 900 },	/* the firmware does so after 5 s */
-		{ 0, 9000, 6000, true, 0 },
-		{ 0, 9000, 200, false, 1000 },
+	static const struct { int active, burst, back, action, key; bool busy; int left; } t[] = {
+		{ 0, 9000, 0, 0, 0, false, 1000 },	/* traffic, without the switch */
+		{ 400, 9000, 0, 0, 0, false, 600 },
+		{ 1000, 9000, 0, 0, 0, false, 0 },	/* quiet */
+		{ 0, 100, 0, 0, 0, true, 200 },		/* it has just begun */
+		{ 0, 300, 0, 0, 0, true, 0 },		/* listens during the load */
+		{ 300, 400, 0, 0, 0, true, 0 },		/* a single packet */
+		{ 0, 9000, 100, 0, 0, true, 0 },	/* the AP's request, again after 1 s */
+		{ 0, 9000, 1000, 0, 0, true, 400 },
+		{ 0, 9000, 1500, 0, 0, true, 0 },
+		{ 0, 9000, 1000, 1, 0, true, 0 },	/* its answer, again after 5 s */
+		{ 0, 9000, 5000, 1, 0, true, 200 },
+		{ 0, 9000, 5200, 1, 0, true, 0 },
+		{ 0, 9000, 100, 2, 0, true, 200 },	/* an end, again at once */
+		{ 0, 9000, 100, 9, 0, true, 0 },	/* nothing we know */
+		{ 0, 100, 100, 2, 500, true, 0 },	/* a new key goes before all of that */
+		{ 0, 9000, 0, 0, 500, false, 0 },
 	};
 	const u64 now = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
 	struct mt7932_sta_run run = { .frames = MT7932_STA_LOAD, .open = true };
@@ -496,106 +497,115 @@ static void listen_when(struct kunit *test)
 		u64 back = t[i].back ? now - t[i].back * ms : 0, left, again;
 
 		run.burst = now - t[i].burst * ms;
-		left = mt7932_sta_listen_left(now - t[i].active * ms, &run,
-					      back, t[i].busy, now, &again);
+		left = mt7932_sta_listen_left(now - t[i].active * ms, &run, back, t[i].action,
+					      t[i].key ? now + t[i].key * ms : 0, t[i].busy, now,
+					      &again);
 		KUNIT_EXPECT_EQ_MSG(test, left, t[i].left * ms, "row %u", i);
+		if (t[i].key)
+			KUNIT_EXPECT_EQ(test, again, t[i].key * ms);
 	}
 }
 
-/* A packet every so many ms, and the AP starts to change the key at any time: 0, 100, 1100 and
- * 2100 ms after that it sends its first message. One of them has to find us listening, even
- * if the answers for the firmware always come to us.
+/* Traffic of one class for @on ms out of every @every, a frame each @step ms, in both directions.
+ * Fills in when we don't listen, and says how long the longest such time was after the first 5 s.
+ */
+static unsigned int deaf_times(bool *deaf, unsigned int n, unsigned int on, unsigned int every,
+			       unsigned int step)
+{
+	const u64 start = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
+	struct mt7932_sta_run r = { .burst = start, .open = true };
+	unsigned int at, run = 0, most = 0;
+	u64 active = start, again;
+
+	for (at = 0; at < n; at++) {
+		u64 now = start + at * ms;
+
+		if (at % every < on && !(at % every % step)) {
+			mt7932_sta_run_data(&r, active, now, 0);
+			active = now;
+			mt7932_sta_run_data(&r, active, now, 16);
+		}
+		deaf[at] = mt7932_sta_listen_left(active, &r, 0, 0, 0, true, now, &again);
+		run = deaf[at] ? run + 1 : 0;
+		if (at >= 5000)
+			most = max(most, run);
+	}
+	return most;
+}
+
+/* The AP may send a key message once only. Once the agreements stand, it has to find us
+ * listening at any time, in a load, in bursts and between single packets.
  */
 static void key_frames_heard(struct kunit *test)
 {
-	static const unsigned int every[] = { 1000, 1010, 1050, 1100, 1200, 1500, 1900, 2500, 4900,
-					      5100, 7000, 700, 500, 350 };
-	static const unsigned int tries[] = { 0, 100, 1100, 2100 };
-	const u64 start = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
-	unsigned int i, at, j, packets;
+	static const struct { unsigned int on, every, step; } t[] = {
+		{ 1000, 1000, 1 },	/* a load */
+		{ 3000, 5000, 20 },	/* as a video comes in, 11 of 11 missed before */
+		{ 500, 1500, 10 }, { 100, 3900, 10 },
+		{ 1, 1100, 1 }, { 1, 1200, 1 }, { 3, 2000, 1 }, { 7, 3500, 1 }, { 1, 350, 1 },
+	};
+	unsigned int i;
 	bool *deaf;
 
 	deaf = kunit_kzalloc(test, 63000, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, deaf);
-	for (i = 0; i < 3 * ARRAY_SIZE(every); i++) {
-		struct mt7932_sta_run r = { .burst = start, .since = start, .open = true };
-		unsigned int step = every[i / 3];
-		u64 active = start, back = 0, again;
-
-		packets = (i % 3) * (i % 3 + 1) + 1;	/* 1, 3 or 7 of them */
-		for (at = 0; at < 63000; at++) {
-			u64 now = start + at * ms;
-
-			if (at % step >= step - packets) {
-				mt7932_sta_run_data(&r, active, now);
-				active = now;
-				if (now - back >= 5000 * ms)
-					back = now + 2 * ms;
-			}
-			deaf[at] = mt7932_sta_listen_left(active, &r, back, true, now, &again);
-		}
-		/* The first 5 s belong to the login and what comes with it. */
-		for (at = 5000; at < 60000; at++) {
-			for (j = 0; j < ARRAY_SIZE(tries) && deaf[at + tries[j]]; j++)
-				;
-			if (j == ARRAY_SIZE(tries))
-				break;
-		}
-		KUNIT_EXPECT_EQ_MSG(test, at, 60000, "%u every %u ms", packets, step);
-	}
+	for (i = 0; i < ARRAY_SIZE(t); i++)
+		KUNIT_EXPECT_EQ_MSG(test, deaf_times(deaf, 63000, t[i].on, t[i].every, t[i].step),
+				    0, "%u of %u ms", t[i].on, t[i].every);
+	/* After 5 s of quiet the agreements are gone, and each burst needs its room. */
+	KUNIT_EXPECT_LE(test, deaf_times(deaf, 63000, 1000, 7000, 10), 300);
+	KUNIT_EXPECT_GT(test, deaf_times(deaf, 63000, 1000, 7000, 10), 200);
 }
 
-/* The first frame makes room, once in 5 s. The fourth does so in any case. */
+/* Room for a first frame, and one for each class and direction, but not all at once. */
 static void single_and_load(struct kunit *test)
 {
 	const u64 start = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
-	struct mt7932_sta_run r = { .burst = start, .since = start, .open = true };
+	struct mt7932_sta_run r = { .burst = start, .open = true };
 	u64 now = start + 50 * ms, active = start;
 	unsigned int i;
 
-	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, active, now));	/* after the login */
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, active, now, 0));	/* after the login */
 	KUNIT_EXPECT_EQ(test, r.burst, now);
-	for (i = 1; i < 100; i++)
-		KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now + i * ms, now + i * ms));
-	active = now + i * ms;
-	now = active + 1200 * ms;
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, active, now));
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + ms));
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 2 * ms));
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 3 * ms));	/* too soon */
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 1100 * ms));
-	now += 1300 * ms;
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + ms));
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 2 * ms));
-	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, now, now + 3 * ms));
-	KUNIT_EXPECT_EQ(test, r.burst, now + 3 * ms);
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 4 * ms));
-	active = now + 4 * ms;
-	now += 5000 * ms;
-	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, active, now));
+	for (i = 1; i < 2000; i++)
+		KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now + (i - 1) * ms, now + i * ms, 0));
+	/* A download begins, which is another direction. The time between rooms is kept. */
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now + i * ms, now + i * ms, 16));
+	active = now + 2600 * ms;
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, active - ms, active, 16));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, active, active + ms, 16));
+	/* The class of voice, by its fourth frame. */
+	now = active + 2600 * ms;
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, now - ms, now, 6));
+	/* Quiet for so long that the firmware ends them. */
+	active = now;
+	now += 4000 * ms;
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, active, active + 3900 * ms, 6));
+	r.had = BIT(6);
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, active, active + 8000 * ms, 6));
 }
 
-/* The firmware asks for block ack when traffic begins, and every 5 s until it gets the
- * answer. We listen for another reason at first, so the first one is lost.
+/* A lost answer: the firmware asks again 5 s after the first time, the AP after one. Each
+ * has to find room then, although it's a load, and we listen in between.
  */
 static void block_ack_retry(struct kunit *test)
 {
-	const u64 begin = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
-	unsigned int lost = 0;
-	struct mt7932_sta_run run = { .burst = begin, .frames = MT7932_STA_LOAD,
-				      .open = true };
-	u64 now, back = 0, again;
+	static const u16 after[] = { 1000, 5000, 5 };
+	const u64 back = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
+	struct mt7932_sta_run run = { .frames = MT7932_STA_LOAD, .open = true };
+	u64 now, again, deaf;
+	unsigned int i, at;
 
-	for (now = begin; now < begin + 60 * NSEC_PER_SEC; now += 5000 * ms) {
-		bool listens = now < begin + 4000 * ms ||
-			       !mt7932_sta_listen_left(now, &run, back, true, now, &again);
-
-		if (!listens)
-			break;
-		back = now;
-		lost++;
+	for (i = 0; i < ARRAY_SIZE(after); i++) {
+		for (at = 0, deaf = 0; at < 8000; at++) {
+			now = back + at * ms;
+			if (mt7932_sta_listen_left(now, &run, back, i, 0, true, now, &again))
+				deaf++;
+			else if (at >= after[i] && at < after[i] + 100)
+				KUNIT_FAIL(test, "kind %u: listens %u ms after it", i, at);
+		}
+		KUNIT_EXPECT_LE(test, deaf, 500);
 	}
-	KUNIT_EXPECT_EQ(test, lost, 1);
 }
 
 /* Only the numbers move, and the first ones are those of before. */
