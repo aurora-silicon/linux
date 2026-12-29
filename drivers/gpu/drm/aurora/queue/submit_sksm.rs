@@ -500,6 +500,11 @@ impl Queue {
                     CompThrough::At(m) => q.stamp_slot.pending_fence(m.stamp),
                     CompThrough::Newest => q.stamp_slot.latest_pending(),
                 });
+            let ta_comp_target = if sksm_ta_waits_all_queue_compute(q.spec) {
+                Some(u64::MAX)
+            } else {
+                ta_comp_target
+            };
             let comp_dep_class = render_wait_on_compute_class(is_m5_pre);
             let (ta_comp_n, fs_comp_n) = resolve_render_compute_deps(
                 &g.comp_log, &prior_comp_kicks, ta_comp_target, frag_comp_target,

@@ -483,15 +483,28 @@ mod suite {
         let (mut ta, mut fs) = ([(0u32, 0u64, 0u64); 8], [(0u32, 0u64, 0u64); 4]);
         type Dep = (u32, u64, u64);
         type Case<'a> = (Option<u64>, Option<u64>, bool, &'a [Dep], &'a [Dep]);
-        let cases: [Case<'_>; 3] = [
+        let cases: [Case<'_>; 5] = [
             (Some(2), Some(4), false, &[(50, 10, 1), (51, 20, 1)], &[(50, 11, 1), (52, 30, 1)]),
             (None, Some(2), true, &[(50, 10, 1), (51, 20, 1)], &[]),
             (Some(2), Some(4), true, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+            (Some(u64::MAX), None, false, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+            (Some(u64::MAX), Some(4), false, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
         ];
         for (tt, ft, prom, wta, wfs) in cases {
             let (tn, fn_) = rdeps(&log, &pk, tt, ft, prom, 1, &mut ta, &mut fs);
             eqs!(tn => wta.len(), &ta[..tn] => wta, fn_ => wfs.len(), &fs[..fn_] => wfs);
         }
+        // No in-flight compute yields zero deps even with the all-compute target;
+        // an empty ComputeLog still waits on every in-flight channel.
+        let empty_log = ok!(ComputeLog::new());
+        let (tn, fn_) = rdeps(
+            &empty_log, &[None, None, None], Some(u64::MAX), None, false, 1, &mut ta, &mut fs,
+        );
+        eqs!(tn => 0, fn_ => 0);
+        let (tn, fn_) = rdeps(
+            &empty_log, &pk, Some(u64::MAX), None, false, 1, &mut ta, &mut fs,
+        );
+        eqs!(tn => 3, &ta[..tn] => &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], fn_ => 0);
         let (mut long, n) = (ok!(ComputeLog::new()), COMPUTE_LOG as u64 + 3);
         for seq in 1..=n { long.note(mk(seq, 0, 500 + seq)); }
         eqs!(long.through(3, 0) => CompThrough::Newest,
