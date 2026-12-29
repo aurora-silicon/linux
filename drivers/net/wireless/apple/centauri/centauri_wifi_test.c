@@ -1364,7 +1364,54 @@ static void centauri_link_poll_delay_test(struct kunit *test)
 			LINK_MSI_WATCHDOG_INTERVAL);
 }
 
+
+/* An old reply behind the awaited reply must not replace its sequence. */
+static void centauri_late_reply_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	struct centauri_wifi *wifi = f->wifi;
+	u8 reply = 0;
+	unsigned int i;
+
+	wifi->a.window = vzalloc(CEN_ALPHA_WINDOW_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, wifi->a.window);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  centauri_pm_fixture_vfree,
+						  wifi->a.window), 0);
+	for (i = 0; i < ARRAY_SIZE(wifi->a.index); i++)
+		wifi->a.index[i] = i * SZ_1K;
+	wifi->reply_capture = 41;
+	wifi->reply_buffer = &reply;
+	wifi->reply_capacity = sizeof(reply);
+	wifi->rx_head[2] = ring_size[2] - 1;
+	for (i = 0; i < 2; i++) {
+		u8 *desc = wifi->a.window + TR_BASE + RING_SPAN + i * 16;
+		u8 *packet = wifi->a.window + rx_buffer[2] + i * BUFFER_SIZE;
+
+		put_unaligned_le16(i, packet + 0x0e);
+		put_unaligned_le16(25, packet + 0x10);
+		put_unaligned_le16(41 - i, packet + 0x12);
+		put_unaligned_le32((19 - i) | BIT(30), packet + 0x14);
+		packet[24] = 41 - i;
+		desc[15] = 4;
+	}
+	index_write(wifi, 1, 2, 2);
+	mutex_lock(&wifi->lock);
+	drain(wifi);
+	mutex_unlock(&wifi->lock);
+	wifi->reply_buffer = NULL;
+
+	KUNIT_EXPECT_EQ(test, wifi->rx_seen[2], 2U);
+	KUNIT_EXPECT_TRUE(test, wifi->reply_valid);
+	KUNIT_EXPECT_EQ(test, reply, 41);
+	KUNIT_EXPECT_EQ(test, wifi->reply_sequence, 41);
+	KUNIT_EXPECT_EQ(test, wifi->reply_status, 0);
+	KUNIT_EXPECT_EQ(test, wifi->reply_command, 19U | BIT(30));
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
+	KUNIT_CASE(centauri_late_reply_test),
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
 	KUNIT_CASE(centauri_connect_roam_state_test),
