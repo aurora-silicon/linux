@@ -12542,6 +12542,16 @@ static bool ultra_gp_power_ok(const u32 *power, const u32 *gates, bool off)
 	return off || gates[2] == 0x80070300;
 }
 
+/* ANS and its storage domains and gates can drain independently.
+ * Use the live power envelope only to wait, never to authorize parking.
+ */
+static bool ultra_gp_ans_draining(const u32 *power, const u32 *gate,
+				  const struct ultra_gp_state *gp)
+{
+	return ultra_gp_power_ok(power, gate, false) && ultra_gp_path_ready(gp) &&
+	       !ultra_gp_quiet(power, gate, gp);
+}
+
 /* Pinned by the same recovery worker across pm_suspend(). The four
  * empty bridges retain their PM references. Only the PMGR and switch
  * pages can be touched until the saved leaf is powered again.
@@ -12866,6 +12876,8 @@ int apple_sleep_managed_gp(void __iomem *rc, phys_addr_t phy_base)
 	u32 power[ARRAY_SIZE(ultra_gp_words)], after[ARRAY_SIZE(ultra_gp_words)];
 	u32 gate[3], later[3];
 	struct ultra_gp_state gp, final;
+	unsigned int polls = 0;
+	ktime_t start;
 	int ret = -ENOMEM;
 
 	if (ultra_gp_hold.owner || !apple_sleep_managed_owner() || !ultra.pending ||
@@ -12881,11 +12893,26 @@ int apple_sleep_managed_gp(void __iomem *rc, phys_addr_t phy_base)
 	gapf = ioremap(res.start, resource_size(&res));
 	if (!phy || !top || !gapf)
 		goto out;
+	start = ktime_get();
+resample:
 	ultra_gp_power(power, gate);
 	ret = -EBUSY;
 	if (!ultra_gp_live(power))
 		goto out;
 	ultra_gp_sample(phy, top, rc, gapf, &gp);
+	/* PCI and SMC locks are held. Do not flush or freeze a filesystem
+	 * here. Bound the wait, and re-read the entire hardware state after
+	 * each sleep. The normal stability and pre-write checks still apply.
+	 */
+	if (ultra_gp_ans_draining(power, gate, &gp) &&
+	    ktime_us_delta(ktime_get(), start) < 500000) {
+		polls++;
+		usleep_range(500, 1000);
+		goto resample;
+	}
+	if (polls)
+		dev_dbg(ultra.s->dev, "storage drain took %lld us (%u polls)\n",
+			ktime_us_delta(ktime_get(), start), polls);
 	ultra_gp_power(after, later);
 	ret = -EAGAIN;
 	if (memcmp(power, after, sizeof(power)))

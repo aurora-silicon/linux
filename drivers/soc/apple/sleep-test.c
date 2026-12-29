@@ -2199,6 +2199,33 @@ static void apple_sleep_test_gp_quiet(struct kunit *test)
 
 	struct ultra_gp_state after = g;
 
+	/* Repeated system suspend: only the ANS word is still active. */
+	KUNIT_ASSERT_EQ(test, ultra_gp_words[5], 0x140);
+	p[0] = 0x2ff;
+	p[5] = 0x1f0003ff;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_quiet(p, gate, &g));
+	KUNIT_EXPECT_TRUE(test, ultra_gp_ans_draining(p, gate, &g));
+	KUNIT_EXPECT_EQ(test, p[5], 0x1f0003ffU);
+	/* A direct SSD read also woke four other words and both gates. */
+	p[8] = p[9] = p[12] = p[13] = 0x1f0003ff;
+	gate[0] = gate[1] = 0x80070300;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_quiet(p, gate, &g));
+	KUNIT_EXPECT_TRUE(test, ultra_gp_ans_draining(p, gate, &g));
+	p[6] = 0x3ff;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_ans_draining(p, gate, &g));
+	p[6] = 0x2ff;
+	p[8] = p[9] = p[12] = p[13] = 0x1000030f;
+	gate[0] = gate[1] = 0xc0070300;
+	gate[2] ^= BIT(30);
+	KUNIT_EXPECT_FALSE(test, ultra_gp_ans_draining(p, gate, &g));
+	gate[2] ^= BIT(30);
+	g.park = 4;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_ans_draining(p, gate, &g));
+	g.park = 8;
+	p[5] = U32_MAX;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_ans_draining(p, gate, &g));
+	p[5] = 0x1000030f;
+	KUNIT_EXPECT_FALSE(test, ultra_gp_ans_draining(p, gate, &g));
 	KUNIT_EXPECT_TRUE(test, ultra_gp_quiet(p, gate, &g));
 	p[0] = 0xff;
 	KUNIT_EXPECT_TRUE(test, ultra_gp_quiet(p, gate, &g));
