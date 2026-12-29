@@ -575,6 +575,28 @@ static int ane_h16_import_external_surfaces(struct ane_h16_accel *a,
 /* LOAD refusals come from userspace input: log a burst, then stay quiet. */
 static DEFINE_RATELIMIT_STATE(h16_load_ioctl_reject_rs, 5 * HZ, 8);
 
+static int ane_h16_load_finish_import(struct ane_h16_accel *a, const struct ane_h16_hwx *hwx,
+				      u32 flags, int ret)
+{
+	const char *item = "LOAD rejected: import";
+	struct ane_h16_session *s;
+	int idx;
+
+	if (!ret && !(flags & DRM_ANE_H16_LOAD_SURFACES)) {
+		ret = ane_h16_load_legacy(hwx);
+		item = "LOAD rejected: legacy";
+	}
+
+	/* Import may have raced unplug. Only use a live session for diagnostics. */
+	if (ret != -ENOEXEC || !drm_dev_enter(&a->drm, &idx))
+		return ret;
+	s = a->session;
+	if (s && s->ops && s->ops->log && __ratelimit(&h16_load_ioctl_reject_rs))
+		s->ops->log(s->ctx, item, hwx->fail_at, (u64)-ret);
+	drm_dev_exit(idx);
+	return ret;
+}
+
 static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
@@ -638,17 +660,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	if (!ret)
 		ret = ane_h16_hwx_snapshot_from_user(u64_to_user_ptr(args->hwx_ptr),
 						     args->hwx_size, snapshot);
-	/* Import may have raced unplug. Only use a live session for diagnostics. */
-	if (snapshot && (ret == 0 || ret == -ENOEXEC) && drm_dev_enter(drm, &idx)) {
-		struct ane_h16_session *s = a->session;
-
-		if (s && s->ops && s->ops->log && __ratelimit(&h16_load_ioctl_reject_rs))
-			s->ops->log(s->ctx, "LOAD: hwx",
-				    snapshot->info.fail_at, (u64)-ret);
-		drm_dev_exit(idx);
-	}
-	if (!ret && !(args->flags & DRM_ANE_H16_LOAD_SURFACES))
-		ret = ane_h16_load_legacy(&snapshot->info);
+	ret = ane_h16_load_finish_import(a, &snapshot->info, args->flags, ret);
 	if (!ret && has_ext)
 		ret = ane_h16_import_external_surfaces(a, args, &snapshot->info,
 						       bank_count, &ext_surfaces,

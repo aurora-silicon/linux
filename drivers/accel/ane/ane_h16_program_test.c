@@ -8,7 +8,7 @@
 #include <linux/mutex.h>
 
 #include "ane_h16_boot.h"
-#include "ane_h16_program.h"
+#include "ane_h16_accel.h"
 #include "ane_h16_tasks.h"
 
 #include "ane_h16_hwx_test_fixture.h"
@@ -84,6 +84,7 @@ struct prog_fw {
 	u64 fail_step, fail_flags, fail_reports, fail_state, fail_other;
 	/* The reply header and ID words logged for a refused LOAD. */
 	u64 load_reply, load_reply_id;
+	const char *load_rejection;
 	/* EXECUTE of a program or process this firmware never created fails. */
 	bool strict;
 	unsigned int replay_failed;
@@ -107,6 +108,7 @@ struct prog_fw {
 	 */
 	u64 live, window;
 	unsigned int unmaps, map_fail_at;
+	int map_error;
 	/*
 	 * SHAREDMALLOC: with expp, CREATE asks for a 2 MiB EXPP pool and is
 	 * answered only once the host served it, and UNLOAD frees the pool
@@ -449,7 +451,7 @@ static int fw_map(void *ctx, size_t size, bool write, struct ane_fw_surface *s)
 		return -ENOSPC;
 	if (f->map_fail_at && f->maps + 1 == f->map_fail_at) {
 		f->map_fail_at = 0;
-		return -ENOMEM;
+		return f->map_error ?: -ENOMEM;
 	}
 	*s = (struct ane_fw_surface) {
 		.cpu = fw_zalloc(f->test, size),
@@ -491,6 +493,8 @@ static void fw_log(void *ctx, const char *item, u64 a, u64 b)
 		f->fail_other = a;
 	} else if (!strcmp(item, "PROGRAM REPLAY FAILED")) {
 		f->replay_failed++;
+	} else if (str_has_prefix(item, "LOAD rejected: ")) {
+		f->load_rejection = item;
 	} else if (!strcmp(item, "LOAD reply header, ID")) {
 		f->load_reply = a;
 		f->load_reply_id = b;
@@ -734,6 +738,55 @@ static int fw_load_snapshot(struct prog_fw *f, struct ane_h16_hwx_snapshot *snap
 static int fw_load_program(struct prog_fw *f, struct ane_h16_program **p)
 {
 	return fw_load_snapshot(f, fw_snapshot(f->test, false, false), p);
+}
+
+static void expect_load_rejection(struct kunit *test, struct prog_fw *f, const char *item)
+{
+	KUNIT_ASSERT_NOT_NULL(test, f->load_rejection);
+	KUNIT_EXPECT_STREQ(test, f->load_rejection, item);
+	KUNIT_EXPECT_TRUE(test, ane_h16_log_is_failure(f->load_rejection));
+	f->load_rejection = NULL;
+}
+
+static void program_load_rejection_test(struct kunit *test)
+{
+	struct ane_h16_hwx_snapshot *snapshot = fw_snapshot(test, false, false);
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+	u8 *bytes;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_EXPECT_FALSE(test, ane_h16_log_is_failure("LOAD: hwx"));
+
+	/* First fail the digest, then authenticate the malformed header. */
+	bytes = snapshot->bytes;
+	bytes[0] ^= 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_load(&f->s, snapshot, test_aux_ptr,
+						   test_aux_size, &p), -ENOEXEC);
+	expect_load_rejection(test, f, "LOAD rejected: snapshot");
+	sha256(bytes, snapshot->size, snapshot->digest);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_load(&f->s, snapshot, test_aux_ptr,
+						   test_aux_size, &p), -ENOEXEC);
+	expect_load_rejection(test, f, "LOAD rejected: hwx");
+
+	f->soc.hwx_subtype = ANE_HWX_SUBTYPE_H17;
+	KUNIT_EXPECT_EQ(test, fw_load_program(f, &p), -ENOEXEC);
+	expect_load_rejection(test, f, "LOAD rejected: subtype");
+	f->soc.hwx_subtype = ANE_HWX_SUBTYPE_H16;
+
+	f->map_fail_at = 1;
+	f->map_error = -ENOEXEC;
+	KUNIT_EXPECT_EQ(test, fw_load_program(f, &p), -ENOEXEC);
+	expect_load_rejection(test, f, "LOAD rejected: map");
+
+	snapshot = fw_snapshot(test, false, false);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	test_aux[ANE_H16_AUX_GENERIC][0] ^= 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_load(&f->s, snapshot, test_aux_ptr,
+						   test_aux_size, &p), -ENOEXEC);
+	test_aux[ANE_H16_AUX_GENERIC][0] ^= 1;
+	expect_load_rejection(test, f, "LOAD rejected: bind");
 }
 
 static void expect_slot(struct kunit *test, const u8 *load, unsigned int slot, u32 resource,
@@ -6726,6 +6779,7 @@ static void program_external_surface_headroom_reclaim_test(struct kunit *test)
 }
 
 static struct kunit_case program_cases[] = {
+	KUNIT_CASE(program_load_rejection_test),
 	KUNIT_CASE(program_endpoint_encode_test),
 	KUNIT_CASE(program_peer_endpoint_test),
 	KUNIT_CASE(program_peer_endpoint_refused_test),

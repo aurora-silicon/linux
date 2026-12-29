@@ -245,19 +245,6 @@ static void ane_h16_delay(void *ctx, unsigned int us)
 		usleep_range(us, us + 50);
 }
 
-static bool ane_h16_log_is_failure(const char *item)
-{
-	return strstr(item, "failed") || strstr(item, "FAILED") ||
-	       strstr(item, "refused") || strstr(item, "refusal") ||
-	       strstr(item, "quarantine") || strstr(item, "timeout") ||
-	       strstr(item, "no register table") ||
-	       strstr(item, "no process pool") ||
-	       strstr(item, "differs") ||
-	       strstr(item, "lost across sleep") ||
-	       strstr(item, "EXECUTE ") ||
-	       strstr(item, "fwlog");
-}
-
 static void ane_h16_log(void *ctx, const char *item, u64 a, u64 b)
 {
 	struct ane_h16_device *h = ctx;
