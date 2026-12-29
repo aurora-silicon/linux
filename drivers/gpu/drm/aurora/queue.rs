@@ -165,12 +165,22 @@ fn retained_index(engine: usize, stamp: u64) -> usize {
     stamp as usize % depth
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum SiblingDrop {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SiblingDrop {
     #[default]
     None,
     Idle,
     Pressure,
+}
+
+pub(super) const fn forget_live_watermark(cur: u64, through: u64) -> u64 {
+    if through == 0 {
+        0
+    } else if cur > through {
+        cur
+    } else {
+        through
+    }
 }
 
 struct QueueInner {
@@ -218,6 +228,9 @@ struct QueueInner {
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     render_live: Option<KVVec<Option<LiveRender>>>,
+    /// Per-pair stamp through which `render_live` footprints were cleared across a reset while
+    /// renders may still be in flight; reset to 0 on idle teardown.
+    render_live_forgotten: [u64; RENDER_PAIRS_MAX],
     render_scratch_fp: Option<KBox<Footprint>>,
     render_scratch_fp_valid: bool,
     render_live_seq: u64,
@@ -271,6 +284,13 @@ pub(crate) fn prune_mesh_ticket_slot(
 
 impl QueueInner {
     fn kept_any(&self) -> bool { self.backlog.iter().any(|b| !b.is_empty()) }
+    fn has_kept_sibling_render(&self) -> bool {
+        self.backlog[LANE_RENDER].iter().any(|d| {
+            d.replay
+                .get(d.next..)
+                .is_some_and(|rest| rest.iter().any(|r| r.sibling.is_some()))
+        })
+    }
     fn prune_mesh_tickets(&mut self) {
         for lane in 0..LANES {
             let head_end = self.backlog[lane]
@@ -368,8 +388,11 @@ impl QueueInner {
         self.comp_visibility[ch] = ComputeVisibility::default();
         self.comp_log.clear_channel(ch);
     }
-    fn forget_live(&mut self, pair: usize, pairs: usize) {
+    fn forget_live(&mut self, pair: usize, pairs: usize, through: u64) {
         if let Some(live) = self.render_live.as_mut() { clear_live_render_pair(live, pair, pairs); }
+        if let Some(slot) = self.render_live_forgotten.get_mut(pair) {
+            *slot = forget_live_watermark(*slot, through);
+        }
     }
     /// Forget the second render pair's kicks; returns whether a built one never took a render.
     fn forget_sibling(&mut self, pairs: usize) -> bool {
@@ -377,7 +400,7 @@ impl QueueInner {
         self.render_sibling_renders = 0;
         self.last_fs_kick[1] = None;
         self.render_order[1] = 0;
-        self.forget_live(1, pairs);
+        self.forget_live(1, pairs, 0);
         self.render_log.clear_pair(1);
         self.render_sibling_drop = SiblingDrop::None;
         unused
@@ -892,6 +915,7 @@ impl Queue {
                     tier3_comp_ts_fence: None, tier3_render_ts_fence: None,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX], render_live,
+                    render_live_forgotten: [0; RENDER_PAIRS_MAX],
                     render_scratch_fp, render_scratch_fp_valid: false, render_live_seq: 0,
                     pending_render_ts: false, pending_comp_ts: false,
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,

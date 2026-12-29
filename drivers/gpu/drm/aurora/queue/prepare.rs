@@ -19,6 +19,38 @@ fn merge_m5_render_need(cur: &mut Option<PoolGeometry>, need: PoolGeometry) {
     }
 }
 
+/// Whether the warm SKSM pre-kick fast check may proceed without running the unlocked slow path
+/// to build or drop the second render pair.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_sibling_fast_ready(
+    render_pairs: usize,
+    renders: bool,
+    is_m5: bool,
+    has_sibling: bool,
+    sibling_claimed: bool,
+    sibling_drop: SiblingDrop,
+    drop_tried: bool,
+    backoff_ok: bool,
+    pair0_in_flight: usize,
+    has_render_burst: impl FnOnce() -> bool,
+) -> bool {
+    if render_pairs <= 1 {
+        return true;
+    }
+    if !drop_tried && sibling_drop != SiblingDrop::None {
+        return false;
+    }
+    if renders
+        && !has_sibling
+        && backoff_ok
+        && (sibling_claimed
+            || (is_m5 && render_sibling_demand(pair0_in_flight, false, has_render_burst())))
+    {
+        return false;
+    }
+    true
+}
+
 impl Queue {
     pub(super) fn plan_fits(&self, cmd: &DecodedCmd) -> Result {
         if cmd.has_resources
@@ -382,6 +414,23 @@ impl Queue {
         })
     }
     #[inline(never)]
+    fn service_render_sibling_drop(&self) {
+        let should_drop = {
+            let mut g = self.inner.lock();
+            if g.destroyed || g.closed != Closed::Open || self.vm.is_faulted() {
+                return;
+            }
+            if g.render_sibling.is_none() {
+                g.render_sibling_drop = SiblingDrop::None;
+                return;
+            }
+            g.render_sibling_drop != SiblingDrop::None
+        };
+        if should_drop {
+            self.drop_idle_render_sibling(None);
+        }
+    }
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_kick_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, prod_bytes: u32,
@@ -395,14 +444,17 @@ impl Queue {
                 || self.vm.is_faulted() || prod_bytes.wrapping_sub(g.cons_bytes) > self.ring_bytes {
                 return Ok(KVec::new());
             }
-            (g.cons_bytes, g.ring_vmap_ptr, core::mem::take(&mut g.render_sibling_drop))
+            let drop_sibling = if g.render_sibling.is_some() {
+                g.render_sibling_drop
+            } else {
+                g.render_sibling_drop = SiblingDrop::None;
+                SiblingDrop::None
+            };
+            (g.cons_bytes, g.ring_vmap_ptr, drop_sibling)
         };
-        match drop_sibling {
-            SiblingDrop::None => {}
-            SiblingDrop::Idle => { self.drop_idle_render_sibling(None); }
-            SiblingDrop::Pressure => {
-                self.drop_idle_render_sibling(Some(RENDER_SIBLING_BACKOFF_NS));
-            }
+        let drop_tried = drop_sibling != SiblingDrop::None;
+        if drop_tried {
+            self.drop_idle_render_sibling(None);
         }
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
         // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
@@ -632,11 +684,14 @@ impl Queue {
                 && (0..decoded.cmds.len()).any(|ci| independent_render_burst(&decoded.cmds, ci))
         };
         if self.prepare_sksm_fast_check(
-            min_room, computes, renders, channels, is_m5, max_g18_comp, max_m5_comp,
+            min_room, computes, renders, channels, is_m5, drop_tried, max_g18_comp, max_m5_comp,
             max_g17p_comp, &render_targets, need_m5_mesh, need_g17p_mesh, large_m5_render,
             max_m5_rend, g17p_rend_blocks, &has_render_burst,
         ) {
             return Ok(prepared_ts);
+        }
+        if self.render_pairs > 1 && !drop_tried {
+            self.service_render_sibling_drop();
         }
         for l in 0..LANES {
             let grow_cap = self.inner.lock().backlog[l].needs_grow(min_room);
@@ -893,13 +948,15 @@ impl Queue {
             // other clients' pools or failing KICK.
             if self.render_pairs > 1 {
                 let now = shim::timer_ns();
-                let (need_build, has_sib, backoff_ok) = {
+                let (need_build, has_sib, backoff_ok, dropping_sib) = {
                     let mut g = self.inner.lock();
                     let ok = g.closed == Closed::Open
                         && !self.vm.is_faulted()
                         && g.sksm_render.is_some();
                     let backoff_ok = ok && now >= g.render_sibling_backoff_until;
                     let has_sib = ok && g.render_sibling.is_some();
+                    let dropping_sib = g.render_sibling_drop != SiblingDrop::None
+                        && !g.has_kept_sibling_render();
                     let need_build = backoff_ok
                         && !has_sib
                         && (g.render_sibling_claimed
@@ -912,7 +969,7 @@ impl Queue {
                     if need_build && !g.render_sibling_claimed {
                         g.render_sibling_claimed = self.try_claim_render_sibling();
                     }
-                    (need_build && g.render_sibling_claimed, has_sib, backoff_ok)
+                    (need_build && g.render_sibling_claimed, has_sib, backoff_ok, dropping_sib)
                 };
                 if need_build {
                     let g17p_blocks = if is_m5 { 0 } else { g17p_rend_blocks };
@@ -937,6 +994,8 @@ impl Queue {
                                     g.render_sibling = Some(sib);
                                     g.render_sibling_used_ns = shim::timer_ns();
                                     g.render_sibling_renders = 0;
+                                    g.render_sibling_drop = SiblingDrop::None;
+                                    g.render_live_forgotten[1] = 0;
                                     self.sync_has_sibling_stamps(&g);
                                     installed = true;
                                     if !is_m5 {
@@ -975,7 +1034,7 @@ impl Queue {
                     }
                     if !installed && !is_m5 { self.back_off_render_sibling(); }
                 }
-                let prepare_sib = (has_sib && backoff_ok)
+                let prepare_sib = (has_sib && backoff_ok && !dropping_sib)
                     || (need_build && self.inner.lock().render_sibling.is_some());
                 if prepare_sib {
                     let sib_res = self.ensure_sksm_render_bulk_unlocked(ddev, 1).and_then(|()| {
@@ -1012,6 +1071,7 @@ impl Queue {
         renders: bool,
         channels: usize,
         is_m5: bool,
+        drop_tried: bool,
         max_g18_comp: Option<hal400::ComputePoolHwm>,
         max_m5_comp: Option<PoolGeometry>,
         max_g17p_comp: usize,
@@ -1036,6 +1096,25 @@ impl Queue {
         }
         if g.closed != Closed::Open || self.vm.is_faulted() {
             return true;
+        }
+        let sib_backoff_ok = if renders && self.render_pairs > 1 {
+            shim::timer_ns() >= g.render_sibling_backoff_until
+        } else {
+            false
+        };
+        if !render_sibling_fast_ready(
+            self.render_pairs,
+            renders,
+            is_m5,
+            g.render_sibling.is_some(),
+            g.render_sibling_claimed,
+            g.render_sibling_drop,
+            drop_tried,
+            sib_backoff_ok,
+            self.render_stamp_slot.in_flight(),
+            has_render_burst,
+        ) {
+            return false;
         }
         if computes {
             if g.sksm_compute.is_none() {
@@ -1087,22 +1166,15 @@ impl Queue {
             if g.sksm_render.is_none() {
                 return false;
             }
-            let sib_backoff_ok = shim::timer_ns() >= g.render_sibling_backoff_until;
-            if self.render_pairs > 1
-                && g.render_sibling.is_none()
-                && sib_backoff_ok
-                && (g.render_sibling_claimed
-                    || (is_m5
-                        && render_sibling_demand(
-                            self.render_stamp_slot.in_flight(),
-                            false,
-                            has_render_burst(),
-                        )))
-            {
-                return false;
-            }
             let want_tvb = g.want_tvb_promote || large_m5_render;
-            let n_pairs = if g.render_sibling.is_some() && sib_backoff_ok { 2 } else { 1 };
+            let n_pairs = if g.render_sibling.is_some()
+                && g.render_sibling_drop == SiblingDrop::None
+                && sib_backoff_ok
+            {
+                2
+            } else {
+                1
+            };
             for pair in 0..n_pairs {
                 let in_flight = match pair {
                     0 => self.render_stamp_slot.in_flight(),

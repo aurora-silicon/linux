@@ -1433,6 +1433,166 @@ mod suite {
         drop(worker);
     }
 
+    #[test] fn test_g17p_post_reset_forgotten_overlap_fence() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{
+            g17p_uncovered_overlap_wait, render_depth, Footprint, LiveRender, RenderLog,
+            RenderMark,
+        };
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let slot = worker_slot!(33, worker);
+        let unrun = [0u64; 2];
+        let depth = render_depth(false, 2);
+        let mut live = KVVec::new();
+        ok!(live.resize(depth, None, GFP_KERNEL));
+        let mut log = ok!(RenderLog::new());
+
+        let mk_fp = |start, end, obj| {
+            let mut ranges = ring::Attachments {
+                ranges: [(0, 0); ring::MAX_ATTACHMENTS],
+                count: 1,
+            };
+            ranges.ranges[0] = (start, end);
+            let mut objects = vm::ObjectSpans::empty();
+            objects.push(obj, 0, end - start);
+            Footprint::with_objects(ranges, objects)
+        };
+        let fp_a = mk_fp(0x1000, 0x2000, 21);
+        let fp_b = mk_fp(0x5000, 0x6000, 22);
+
+        // Pre-reset surviving render R1 (attachment A) on pair 0 was cleared from `live` across
+        // reset (`live_forgotten = s1`) with no recovery cancellation and `last_kick = None`.
+        let (k1, k2) = (0x200_0000_0100u64, 0x200_0000_0200u64);
+        let (_f1, s1) = ok!(g17p_push_r(&slot, &unrun));
+        slot.set_kick(s1, k1);
+        log.note(RenderMark { seq: 1, kick: k1, stamp: s1, pair: 0, initbm: false });
+        let live_forgotten = slot.current_stamp();
+        eqs!(live_forgotten => s1);
+
+        // Post-reset disjoint render R2 (attachment B) lands on pair 0 while R1 is still
+        // unretired, making `has_live == true` even though R1's footprint is missing.
+        let (f2, s2) = ok!(g17p_push_r(&slot, &unrun));
+        slot.set_kick(s2, k2);
+        log.note(RenderMark { seq: 2, kick: k2, stamp: s2, pair: 0, initbm: false });
+        live[(s2 as usize) % depth] = Some(LiveRender {
+            stamp: s2, seq: 2, ord: 2, fs_kick: (33, k2), footprint: fp_b,
+        });
+
+        // Fresh render R3 (rseq=3, attachment A overlapping forgotten R1, disjoint from R2)
+        // must fall back to `render_log.through(2, 0)` and return `f2` without filling fp.
+        let mut scratch = fp_a;
+        let mut filled = false;
+        let dep = g17p_uncovered_overlap_wait(
+            &log, Some(&live), &slot, None, 3, 0, live_forgotten, Some(&mut scratch), |_| {
+                filled = true;
+            },
+        );
+        eqs!(dep.map(|f| f.raw()) => Some(f2.raw()));
+        checks!(!filled);
+
+        // When `last_kick` only covers R1 (`k1 < k2`), R2 is still uncovered so `f2` is returned.
+        let partial_kick = g17p_uncovered_overlap_wait(
+            &log, Some(&live), &slot, Some((33, k1)), 3, 0, live_forgotten, Some(&mut scratch),
+            |_| {},
+        );
+        eqs!(partial_kick.map(|f| f.raw()) => Some(f2.raw()));
+
+        // When `last_kick` covers R2 and nothing is recovery-cancelled, no host fence is needed.
+        let covered = g17p_uncovered_overlap_wait(
+            &log, Some(&live), &slot, Some((33, k2)), 3, 0, live_forgotten, Some(&mut scratch),
+            |_| {},
+        );
+        eqs!(covered.map(|f| f.raw()) => None);
+
+        // `rseq == 1` (`prior == 0`) has no prior renders to wait on.
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live), &slot, None, 1, 0, live_forgotten, Some(&mut scratch), |_| {},
+            )
+            .map(|f| f.raw())
+                => None
+        );
+
+        // Once R1 retires (`retired == live_forgotten`), fine-grained footprint check resumes:
+        // disjoint fp_a returns None while overlapping fp_b (or `fp = None`) returns Some(f2).
+        eqs!(slot.retire_hardirq(s1, 1) => 1);
+        let mut filled_disjoint = false;
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live), &slot, None, 3, 0, live_forgotten, Some(&mut scratch), |_| {
+                    filled_disjoint = true;
+                },
+            )
+            .map(|f| f.raw())
+                => None
+        );
+        checks!(filled_disjoint);
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live), &slot, None, 3, 0, live_forgotten, None, |_| {},
+            )
+            .map(|f| f.raw())
+                => Some(f2.raw())
+        );
+
+        let mut scratch_b = fp_b;
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live), &slot, None, 3, 0, live_forgotten, Some(&mut scratch_b), |_| {},
+            )
+            .map(|f| f.raw())
+                => Some(f2.raw())
+        );
+
+        // Mixed recovery-cancelled R3 + post-reset live R4 on pair 1: even when `last_kick` covers
+        // R4, `has_recovery_cancelled()` forces fallback to a host wait on `f4`.
+        let slot1 = worker_slot!(34, worker);
+        let mut live1 = KVVec::new();
+        ok!(live1.resize(depth, None, GFP_KERNEL));
+        let (k3, k4) = (0x200_0000_0300u64, 0x200_0000_0400u64);
+        let (_f3, s3) = ok!(g17p_push_r(&slot1, &unrun));
+        slot1.set_kick(s3, k3);
+        eqs!(slot1.mark_g17p_restart(false) => (0, 1));
+        checks!(slot1.note_recovery_cancelled(s3 as u32));
+        checks!(slot1.has_recovery_cancelled());
+        log.note(RenderMark { seq: 4, kick: k3, stamp: s3, pair: 1, initbm: false });
+        let (f4, s4) = ok!(g17p_push_r(&slot1, &unrun));
+        slot1.set_kick(s4, k4);
+        log.note(RenderMark { seq: 5, kick: k4, stamp: s4, pair: 1, initbm: false });
+        live1[(s4 as usize) % depth] = Some(LiveRender {
+            stamp: s4, seq: 5, ord: 5, fs_kick: (34, k4), footprint: fp_b,
+        });
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live1), &slot1, Some((34, k4)), 6, 1, s3, Some(&mut scratch), |_| {},
+            )
+            .map(|f| f.raw())
+                => Some(f4.raw())
+        );
+
+        // RenderLog overflow (`Through::Newest`) with `other_retired < live_forgotten` and
+        // `last_kick = None` falls back to `latest_pending()` (`f2`).
+        let mut overflow_log = ok!(RenderLog::new());
+        for seq in 1..=(queue::RENDER_LOG as u64 + 4) {
+            overflow_log.note(RenderMark {
+                seq, kick: seq * 10, stamp: seq, pair: 1, initbm: false,
+            });
+        }
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &overflow_log, Some(&live), &slot, None, 3, 0, s2, Some(&mut scratch), |_| {},
+            )
+            .map(|f| f.raw())
+                => Some(f2.raw())
+        );
+
+        slot1.abort_all(ECANCELED);
+        slot1.set_replay_worker(core::ptr::null_mut());
+        slot.abort_all(ECANCELED);
+        slot.set_replay_worker(core::ptr::null_mut());
+        drop(worker);
+    }
+
     #[test] fn test_compute_fault_pending() {
         let t = 7 * 0x100;
         for (f, c, st, tgt, exp) in [

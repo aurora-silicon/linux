@@ -1667,45 +1667,39 @@ impl Queue {
     fn g17p_uncovered_overlap_fence(
         &self, g: &mut QueueInner, cmd: &DecodedCmd, other_pair: usize, slot: &StampSlot,
     ) -> Option<Fence> {
-        let prior = cmd.rseq.saturating_sub(1);
-        if prior == 0 {
-            return None;
-        }
-        let other_retired = slot.retired_lockless();
         let depth = render_depth(false, self.render_pairs);
-        let has_live = g.render_live.as_ref().and_then(|live| {
-            live.get(other_pair * depth..(other_pair + 1) * depth)
-        }).is_some_and(|other_live| {
-            other_live.iter().flatten().any(|e| e.stamp > other_retired)
-        });
-        if slot.has_recovery_cancelled() || !has_live {
-            // `forget_live()` cleared `other_pair`'s footprints across a reset while
-            // `other_pair` still has in-flight renders, or an older recovery-cancelled
-            // render was cleared from `other_live` while a newer live render landed:
-            // bound the fallback by `cmd.rseq - 1` so a replayed older render never
-            // waits on a younger pending render on `other_pair`.
-            let through = g.render_log.through(prior, other_pair);
-            return g17p_uncovered_render_fence(slot, g.last_fs_kick[other_pair], through);
-        }
-        let Some(mut fp) = g.render_scratch_fp.take() else {
-            let through = g.render_log.through(prior, other_pair);
-            return g17p_uncovered_render_fence(slot, g.last_fs_kick[other_pair], through);
-        };
-        if !g.render_scratch_fp_valid {
-            if cmd.attachments.count != 0 {
-                fp.fill_in_vm(cmd, &self.vm);
-            } else {
-                fp.fill_empty(cmd.attachments);
-            }
-            g.render_scratch_fp_valid = true;
-        }
-        let wait = g.render_live.as_ref().and_then(|live| {
-            let other_live = live.get(other_pair * depth..(other_pair + 1) * depth)?;
-            hal200_fragment_wait(other_live, other_retired, 0, prior, &fp)
-        });
-        g.render_scratch_fp = Some(fp);
-        let (kick, stamp) = wait?;
-        g17p_uncovered_kick_fence(slot, g.last_fs_kick[other_pair], kick, stamp)
+        let QueueInner {
+            render_log,
+            render_live,
+            render_live_forgotten,
+            last_fs_kick,
+            render_scratch_fp,
+            render_scratch_fp_valid,
+            ..
+        } = g;
+        let other_live = render_live
+            .as_ref()
+            .and_then(|live| live.get(other_pair * depth..(other_pair + 1) * depth));
+        g17p_uncovered_overlap_wait(
+            render_log,
+            other_live,
+            slot,
+            last_fs_kick[other_pair],
+            cmd.rseq,
+            other_pair,
+            render_live_forgotten[other_pair],
+            render_scratch_fp.as_deref_mut(),
+            |fp| {
+                if !*render_scratch_fp_valid {
+                    if cmd.attachments.count != 0 {
+                        fp.fill_in_vm(cmd, &self.vm);
+                    } else {
+                        fp.fill_empty(cmd.attachments);
+                    }
+                    *render_scratch_fp_valid = true;
+                }
+            },
+        )
     }
     #[inline(never)]
     pub(super) fn g17p_missing_kick_wait(

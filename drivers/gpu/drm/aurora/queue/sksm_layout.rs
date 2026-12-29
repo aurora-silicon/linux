@@ -519,6 +519,39 @@ pub(super) fn g17p_fallback_cross_wait(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn g17p_cross_pair_overlap(
+    render_log: &RenderLog,
+    other_live: Option<&[Option<LiveRender>]>,
+    last: Option<(u32, u64)>,
+    other_newest_stamp: impl FnOnce() -> Option<u64>,
+    rseq: u64,
+    other_pair: usize,
+    other_busy: bool,
+    other_retired: u64,
+    live_forgotten: u64,
+    is_replay: bool,
+    fp: &Footprint,
+) -> (Option<(u32, u64)>, Option<u64>) {
+    let prior = rseq.saturating_sub(1);
+    if !other_busy || prior == 0 {
+        return (None, None);
+    }
+    if other_retired < live_forgotten {
+        return g17p_fallback_cross_wait(
+            render_log, last, other_newest_stamp, rseq, other_pair, other_busy, other_retired,
+            is_replay,
+        );
+    }
+    let Some(other_live) = other_live else {
+        return (None, None);
+    };
+    match hal200_fragment_wait(other_live, other_retired, 0, prior, fp) {
+        Some((kick, stamp)) => (Some(kick), Some(stamp)),
+        None => (None, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn g17p_cross_pair_waits(
     q: &Queue, g: &QueueInner, cmd: &DecodedCmd, other_pair: usize, other_busy: bool,
     other_retired: u64, is_replay: bool, fp: &Footprint,
@@ -547,16 +580,26 @@ pub(super) fn g17p_cross_pair_waits(
         note_stamp(st);
     }
     let partial = w.ta_fs[0].is_some() && ta_only.is_none();
-    if let Some(live) = g.render_live.as_ref() {
+    let other_live = g.render_live.as_ref().and_then(|live| {
         let depth = render_depth(false, q.render_pairs);
-        if let Some(other_live) = live.get(other_pair * depth..(other_pair + 1) * depth) {
-            if let Some((kick, stamp)) =
-                hal200_fragment_wait(other_live, other_retired, 0, prior, fp)
-            {
-                w.ta_fs[1] = Some(kick);
-                note_stamp(Some(stamp));
-            }
-        }
+        live.get(other_pair * depth..(other_pair + 1) * depth)
+    });
+    let (ov_kick, ov_stamp) = g17p_cross_pair_overlap(
+        &g.render_log,
+        other_live,
+        last,
+        || g17p_other_newest_stamp(q, g, other_pair, other_retired),
+        cmd.rseq,
+        other_pair,
+        other_busy,
+        other_retired,
+        g.render_live_forgotten[other_pair],
+        is_replay,
+        fp,
+    );
+    if let Some(kick) = ov_kick {
+        w.ta_fs[1] = Some(kick);
+        note_stamp(ov_stamp);
     }
     let s = &G17P_PAIR_STATS;
     if w.ta_fs[0].is_some() { bump(&s.ta_prefix); }

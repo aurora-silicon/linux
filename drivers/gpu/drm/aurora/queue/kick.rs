@@ -1371,8 +1371,20 @@ impl Queue {
                             g.last_sksm_reset_gen = prep_rgen;
                             self.keep_surviving_kicks(&mut g);
                             let pairs = self.render_pairs;
-                            g.forget_live(0, pairs);
-                            g.forget_live(1, pairs);
+                            let pair0_stamp = if self.render_stamp_slot.in_flight() > 0 {
+                                self.render_stamp_slot.current_stamp()
+                            } else {
+                                0
+                            };
+                            let sib_stamp = g.render_sibling.as_ref().map_or(0, |sib| {
+                                if sib.slot.in_flight() > 0 {
+                                    sib.slot.current_stamp()
+                                } else {
+                                    0
+                                }
+                            });
+                            g.forget_live(0, pairs, pair0_stamp);
+                            g.forget_live(1, pairs, sib_stamp);
                         }
                         if !self.spec.is_m5_family() {
                             if let Some(dep) = self.g17p_missing_kick_wait(

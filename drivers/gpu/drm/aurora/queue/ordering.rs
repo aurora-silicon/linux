@@ -1036,6 +1036,42 @@ pub(crate) fn g17p_uncovered_kick_fence(
     slot.pending_fence(stamp)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn g17p_uncovered_overlap_wait(
+    render_log: &RenderLog,
+    other_live: Option<&[Option<LiveRender>]>,
+    slot: &StampSlot,
+    last_kick: Option<(u32, u64)>,
+    rseq: u64,
+    other_pair: usize,
+    live_forgotten: u64,
+    mut fp: Option<&mut Footprint>,
+    fill_fp: impl FnOnce(&mut Footprint),
+) -> Option<Fence> {
+    let prior = rseq.saturating_sub(1);
+    if prior == 0 {
+        return None;
+    }
+    let other_retired = slot.retired_lockless();
+    let has_live = other_live
+        .is_some_and(|live| live.iter().flatten().any(|e| e.stamp > other_retired));
+    if slot.has_recovery_cancelled() || !has_live || other_retired < live_forgotten {
+        // `forget_live()` cleared `other_pair`'s footprints across a reset while
+        // `other_pair` still has in-flight renders, or an older recovery-cancelled
+        // render was cleared from `other_live` while a newer live render landed:
+        // bound the fallback by `rseq - 1`.
+        let through = render_log.through(prior, other_pair);
+        return g17p_uncovered_render_fence(slot, last_kick, through);
+    }
+    let Some(fp) = fp.as_deref_mut() else {
+        let through = render_log.through(prior, other_pair);
+        return g17p_uncovered_render_fence(slot, last_kick, through);
+    };
+    fill_fp(fp);
+    let (kick, stamp) = hal200_fragment_wait(other_live?, other_retired, 0, prior, fp)?;
+    g17p_uncovered_kick_fence(slot, last_kick, kick, stamp)
+}
+
 pub(crate) fn g17p_uncovered_compute_fence(
     slot: &StampSlot, last_kick: Option<(u32, u64)>, through: CompThrough,
 ) -> Option<Fence> {

@@ -827,7 +827,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
             let Some(sr) = g.sksm_render.take() else { return false; };
             g.last_fs_kick[0] = None;
             g.render_order[0] = 0;
-            g.forget_live(0, q.render_pairs);
+            g.forget_live(0, q.render_pairs, 0);
             g.render_log.clear_pair(0);
             /* The queue's render graph quota entry goes back with the graph: a parked queue
              * claims one again at its next render, as at its first. */
@@ -1161,6 +1161,25 @@ pub(super) unsafe extern "C" fn sksm_tvb_idle_work_cb(ctx: *mut core::ffi::c_voi
     // SAFETY: `ctx` is the live `Queue` owned until `delayed_work_destroy` finishes in `drop`.
     let q = unsafe { &*ctx.cast::<Queue>() };
     q.run_tvb_idle_shrink();
+}
+
+/// Resolve the backoff duration and updated idle-drop streak under `Queue::inner`,
+/// honoring an explicit `backoff` override first and `SiblingDrop::Pressure` second
+/// so an `Idle` -> `Pressure` upgrade before locking is never misclassified as idle.
+pub(super) fn resolve_sibling_drop_backoff(
+    explicit_backoff: Option<u64>,
+    drop_reason: SiblingDrop,
+    streak: u8,
+    renders: u32,
+) -> (u64, u8) {
+    if let Some(backoff) = explicit_backoff {
+        return (backoff, streak);
+    }
+    if drop_reason == SiblingDrop::Pressure {
+        return (RENDER_SIBLING_BACKOFF_NS, streak);
+    }
+    let next = g17p_sibling_drop_streak(streak, renders);
+    (g17p_sibling_drop_backoff(next.saturating_sub(1)), next)
 }
 
 impl Queue {
@@ -1751,27 +1770,40 @@ impl Queue {
         /* Releasing a render graph issues a firmware request: never while it sleeps. */
         let Some(_gate) = self.fw.try_enter_kick_gate() else { return false; };
         if !self.fw.is_healthy() { return false; }
-        let (taken, unused) = {
+        let (taken, unused, failure) = {
             let mut g = self.inner.lock();
+            if g.render_sibling.is_none() {
+                g.render_sibling_drop = SiblingDrop::None;
+                return false;
+            }
             if !self.render_sibling_vacatable(&g, true) { return false; }
             g.render_sibling_claimed = false;
-            let backoff = backoff.unwrap_or_else(|| {
-                let next = g17p_sibling_drop_streak(
-                    g.render_sibling_drop_streak,
-                    g.render_sibling_renders,
-                );
-                g.render_sibling_drop_streak = next;
-                g17p_sibling_drop_backoff(next.saturating_sub(1))
-            });
+            let (backoff, next_streak) = resolve_sibling_drop_backoff(
+                backoff,
+                g.render_sibling_drop,
+                g.render_sibling_drop_streak,
+                g.render_sibling_renders,
+            );
+            g.render_sibling_drop_streak = next_streak;
             g.render_sibling_backoff_until = shim::timer_ns().saturating_add(backoff);
             let unused = g.forget_sibling(self.render_pairs);
             let sib = g.take_render_sibling();
+            let failure = sksm_release_failure(
+                self.spec.is_m5_family(),
+                [],
+                sib.as_ref().map(|s| s.slot.timed_out()),
+                [
+                    self.stamp_slot.traversal_running(),
+                    g.sksm_siblings.iter().any(|s| s.slot.traversal_running()),
+                ],
+                self.sksm_ctx.as_ref().is_some_and(|c| c.traversal_spared()),
+            );
             self.sync_has_sibling_stamps(&g);
-            (sib, unused)
+            (sib, unused, failure)
         };
         self.unclaim_render_sibling_if_unclaimed();
         let Some(mut sib) = taken else { return false; };
-        if self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false) {
+        if self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, failure) {
             self.vm.note_quarantine();
         }
         sib.slot.drain_retired_timestamps();
