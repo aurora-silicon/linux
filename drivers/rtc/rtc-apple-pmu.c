@@ -609,14 +609,14 @@ static int apple_pmu_rtc_prepare(struct device *dev)
 	return 0;
 }
 
-static int apple_pmu_rtc_check_due(struct apple_pmu_rtc *rtc, unsigned int smc_ms)
+static int apple_pmu_rtc_check_due_locked(struct apple_pmu_rtc *rtc,
+					  unsigned int smc_ms)
 {
 	unsigned int control, mask;
 	__le32 comparator;
 	u64 counter, due, limit;
 	int error;
 
-	guard(mutex)(&rtc->transaction);
 	if (rtc->io_failed)
 		return -EBUSY;
 	error = regmap_read(rtc->map, apple_pmu_rtc_reg(rtc, rtc->hw->control), &control);
@@ -647,17 +647,14 @@ static int apple_pmu_rtc_check_due(struct apple_pmu_rtc *rtc, unsigned int smc_m
 static int apple_pmu_rtc_suspend(struct device *dev)
 {
 	struct apple_pmu_rtc *rtc = dev_get_drvdata(dev);
-	bool io_failed;
 	int error;
 
-	mutex_lock(&rtc->transaction);
-	io_failed = rtc->io_failed;
-	mutex_unlock(&rtc->transaction);
-	if (io_failed)
+	guard(mutex)(&rtc->transaction);
+	if (rtc->io_failed)
 		return -EBUSY;
 	if (!pm_suspend_via_firmware() || !device_may_wakeup(dev))
 		return 0;
-	error = apple_pmu_rtc_check_due(rtc, apple_sleep_smc_entry_ms());
+	error = apple_pmu_rtc_check_due_locked(rtc, apple_sleep_smc_entry_ms());
 	if (error == -EBUSY)
 		dev_info(dev, "sleep refused: the alarm may be due before it is entered\n");
 	return error;
@@ -1240,6 +1237,12 @@ static void apple_pmu_rtc_test_set_alarm(struct apple_pmu_rtc_test_ctx *ctx, u32
 	put_unaligned_le32(seconds, &ctx->regs[ctx->rtc->hw->compare]);
 }
 
+static int apple_pmu_rtc_check_due(struct apple_pmu_rtc *rtc, unsigned int smc_ms)
+{
+	guard(mutex)(&rtc->transaction);
+	return apple_pmu_rtc_check_due_locked(rtc, smc_ms);
+}
+
 static void apple_pmu_rtc_test_suspend_alarm_due(struct kunit *test)
 {
 	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
@@ -1474,6 +1477,58 @@ static void apple_pmu_rtc_test_hibernate_restore(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->reg_ops, 0U);
 }
 
+static void apple_pmu_rtc_test_hibernate_restore_nvmem(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx =
+		apple_pmu_rtc_test_setup_nvmem(test, &apple_pmu_rtc_baku);
+	const struct apple_pmu_rtc_hw *hw = ctx->rtc->hw;
+	const u64 offset_secs = 1700000000ULL;
+	const u32 wall_sentinel_cmp = 0xfffeae80U - (u32)offset_secs;
+
+	put_unaligned_le64(100ULL << APPLE_PMU_RTC_HZ_SHIFT,
+			   &ctx->regs[hw->counter]);
+	ctx->restored_cold = true;
+
+	/*
+	 * Cold restore with a valid NVMEM offset disarms firmware's
+	 * 0xfffeae80 wall-clock sentinel and clears latched events.
+	 */
+	put_unaligned_le64(offset_secs, ctx->nvmem);
+	apple_pmu_rtc_test_set_alarm(ctx, wall_sentinel_cmp);
+	ctx->regs[hw->control] = APPLE_PMU_RTC_ARM | hw->monitor_bit;
+	ctx->regs[hw->mask] = 0;
+	ctx->regs[hw->event] = hw->event_bit;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_pm.restore(ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->control] & APPLE_PMU_RTC_ARM, 0U);
+	KUNIT_EXPECT_NE(test, ctx->regs[hw->mask] & APPLE_PMU_RTC_ALARM, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->event] & hw->event_bit, 0U);
+
+	/*
+	 * Cold restore with a valid NVMEM offset preserves a genuine
+	 * >1h alarm outside both raw and wall-clock sentinel windows.
+	 */
+	apple_pmu_rtc_test_set_alarm(ctx, 100 + 7200);
+	ctx->regs[hw->control] = APPLE_PMU_RTC_ARM | hw->monitor_bit;
+	ctx->regs[hw->mask] = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_pm.restore(ctx->dev), 0);
+	KUNIT_EXPECT_NE(test, ctx->regs[hw->control] & APPLE_PMU_RTC_ARM, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->mask] & APPLE_PMU_RTC_ALARM, 0U);
+
+	/*
+	 * Cold restore with an unset zero NVMEM offset disarms a
+	 * firmware-armed sentinel instead of failing with -EINVAL.
+	 */
+	memset(ctx->nvmem, 0, sizeof(ctx->nvmem));
+	apple_pmu_rtc_test_set_alarm(ctx, 0xfffeae80U);
+	ctx->regs[hw->control] = APPLE_PMU_RTC_ARM | hw->monitor_bit;
+	ctx->regs[hw->mask] = 0;
+	ctx->regs[hw->event] = hw->event_bit;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_pm.restore(ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->control] & APPLE_PMU_RTC_ARM, 0U);
+	KUNIT_EXPECT_NE(test, ctx->regs[hw->mask] & APPLE_PMU_RTC_ALARM, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->event] & hw->event_bit, 0U);
+}
+
 static void apple_pmu_rtc_test_suspend_io_failed(struct kunit *test)
 {
 	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
@@ -1509,7 +1564,7 @@ static void apple_pmu_rtc_test_wall_range(struct kunit *test)
 	apple_pmu_rtc_test_set_alarm(ctx, 100);
 
 	/* Negative offset pushing wall-clock time below 0 -> -ERANGE. */
-	ctx->offset_ticks = -200LL << APPLE_PMU_RTC_HZ_SHIFT;
+	ctx->offset_ticks = -(200LL << APPLE_PMU_RTC_HZ_SHIFT);
 	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_time(ctx->dev, &tm), -ERANGE);
 	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_alarm(ctx->dev, &alarm), -ERANGE);
 
@@ -1536,6 +1591,7 @@ static struct kunit_case apple_pmu_rtc_test_cases[] = {
 	KUNIT_CASE(apple_pmu_rtc_test_unset_offset_tick),
 	KUNIT_CASE(apple_pmu_rtc_test_unset_offset_secs),
 	KUNIT_CASE(apple_pmu_rtc_test_hibernate_restore),
+	KUNIT_CASE(apple_pmu_rtc_test_hibernate_restore_nvmem),
 	KUNIT_CASE(apple_pmu_rtc_test_suspend_io_failed),
 	KUNIT_CASE(apple_pmu_rtc_test_wall_range),
 	{}
