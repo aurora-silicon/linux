@@ -2204,6 +2204,51 @@ mod suite {
         // Clear drops steady back to 0.
         s.clear_active();
         eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // Non-graded default (`idle_reset_below_top == false`): after a >= IDLE_RST idle gap,
+        // `on_service` and `on_publish` emit `Clear` and keep `below_top == false` so the next
+        // publish immediately arms `steady_until()` without bypassing the lockless fast path.
+        let mut s_plain = ClpcBusyShare::new();
+        eqs!(s_plain.on_publish(T0) => None);
+        eqs!(s_plain.on_drain(T0 + 5 * MS) => None);
+        let t_idle_plain = T0 + 5 * MS + power::CLPC_BUSY_IDLE_RESET_NS;
+        eqs!(s_plain.on_service(t_idle_plain, false) => Some(A::Clear));
+        let t_wake_plain = t_idle_plain + 50 * MS;
+        eqs!(s_plain.on_publish(t_wake_plain) => None);
+        checks!(s_plain.steady_until().is_some());
+
+        let mut s_plain2 = ClpcBusyShare::new();
+        eqs!(s_plain2.on_publish(T0) => None);
+        eqs!(s_plain2.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_plain2.on_publish(t_idle_plain) => Some(A::Clear));
+        checks!(s_plain2.steady_until().is_some());
+
+        // Graded mode (`set_idle_reset_below_top(true)`): `on_publish` / `on_service` idle reset
+        // emits `IdleReset` while keeping `below_top` armed so cold light frames stay at DCS 0
+        // and genuine sustained or high-duty cold bursts lift to 1000 at `CLPC_BUSY_LONG_NS`.
+        let mut s_gr = ClpcBusyShare::new();
+        s_gr.set_idle_reset_below_top(true);
+        eqs!(s_gr.on_publish(T0) => None);
+        eqs!(s_gr.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_gr.on_publish(t_idle_plain) => Some(A::IdleReset));
+        eqs!(s_gr.steady_until() => None);
+        eqs!(s_gr.on_service(t_idle_plain + power::CLPC_BUSY_LONG_NS, true) => Some(A::Set(1000)));
+        checks!(s_gr.steady_until().is_some());
+
+        // Idle reset via `on_service` also preserves `idle_reset_below_top` across `clear_active()`
+        // and lifts a cold high-duty burst to 1000.
+        let mut s_gr2 = ClpcBusyShare::new();
+        s_gr2.set_idle_reset_below_top(true);
+        s_gr2.clear_active();
+        eqs!(s_gr2.on_publish(T0) => None);
+        eqs!(s_gr2.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_gr2.on_service(t_idle_plain, false) => Some(A::IdleReset));
+        let t_hi = t_idle_plain + 50 * MS;
+        eqs!(s_gr2.on_publish(t_hi) => None);
+        eqs!(s_gr2.steady_until() => None);
+        eqs!(s_gr2.on_drain(t_hi + 25 * MS) => None);
+        eqs!(s_gr2.on_publish(t_hi + 27 * MS) => None);
+        eqs!(s_gr2.on_service(t_hi + power::CLPC_BUSY_LONG_NS, true) => Some(A::Set(1000)));
     }
 
     #[test]

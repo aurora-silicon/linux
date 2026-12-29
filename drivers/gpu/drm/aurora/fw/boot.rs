@@ -762,6 +762,7 @@ impl Firmware {
             0
         };
         self.clpc_light_effort.store(light_effort, Ordering::Release);
+        self.classic_power.lock().clpc_busy.set_idle_reset_below_top(light_effort != 0);
         let fill_aux = |out: &mut [v26::V26b123Opp], freq: &[u32], volt: &[u32]| {
             for (i, slot) in out.iter_mut().enumerate() {
                 slot.freq_hz = u64::from(freq[i]) * 1_000_000;

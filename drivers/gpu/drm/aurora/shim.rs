@@ -54,7 +54,7 @@ use kernel::prelude::*;
 
 mod clpc;
 pub(crate) use clpc::{
-    clpc_clear_busy, clpc_drained, clpc_note_submissions, clpc_poke_effort,
+    clpc_clear_busy, clpc_drained, clpc_idle_reset, clpc_note_submissions, clpc_poke_effort,
     clpc_poke_effort_forced, clpc_poke_seq, clpc_power_cap, clpc_power_cap_level, clpc_profile,
     clpc_quiesce, clpc_repoke_effort, clpc_set_busy_exec, clpc_set_effort, clpc_set_force_full,
     clpc_set_in_flight_cb, clpc_set_light_effort, clpc_set_power_mw, fans_managed, fans_request,

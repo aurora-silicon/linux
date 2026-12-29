@@ -781,6 +781,7 @@ impl Firmware {
                 power::ClpcBusyAction::Set(permille) => {
                     shim::clpc_set_busy_exec(raw, permille, exec_permille);
                 }
+                power::ClpcBusyAction::IdleReset => shim::clpc_idle_reset(raw),
                 power::ClpcBusyAction::Clear => shim::clpc_clear_busy(raw),
             }
         }
@@ -1381,9 +1382,11 @@ impl Firmware {
     const CLPC_COMPUTE_ONLY_LINGER_NS: u64 = 50_000_000;
 
     #[inline]
-    fn clpc_force_full(&self, now_ns: u64) -> bool {
-        self.feed.force_full_effort(now_ns)
-            || now_ns < self.clpc_compute_only_until.load(Ordering::Acquire)
+    fn clpc_force_full_state(&self, now_ns: u64) -> (bool, bool) {
+        let feed_boost = self.feed.force_full_effort(now_ns);
+        let force_full =
+            feed_boost || now_ns < self.clpc_compute_only_until.load(Ordering::Acquire);
+        (force_full, feed_boost)
     }
 
     #[inline]
@@ -1391,11 +1394,11 @@ impl Firmware {
         if !self.spec.is_sksm_v26b123() || self.clpc_raw.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let force_full = self.clpc_force_full(now_ns);
+        let (force_full, feed_boost) = self.clpc_force_full_state(now_ns);
         self.clpc_poking.fetch_add(1, Ordering::SeqCst);
         let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
         if !raw.is_null() {
-            shim::clpc_set_force_full(raw, force_full);
+            shim::clpc_set_force_full(raw, force_full, feed_boost);
         }
         self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
@@ -1528,7 +1531,7 @@ impl Firmware {
                     Ordering::AcqRel,
                 );
             }
-            Some(self.clpc_force_full(now_ns))
+            Some(self.clpc_force_full_state(now_ns))
         } else {
             None
         };
@@ -1538,8 +1541,14 @@ impl Firmware {
             if !raw.is_null() {
                 let (effort, seen_waits) = self.m5_desired_effort(false);
                 match force_override {
-                    Some(force_full) => {
-                        shim::clpc_poke_effort_forced(raw, effort, seen_waits, force_full);
+                    Some((force_full, boost_busy)) => {
+                        shim::clpc_poke_effort_forced(
+                            raw,
+                            effort,
+                            seen_waits,
+                            force_full,
+                            boost_busy,
+                        );
                     }
                     None => shim::clpc_poke_effort(raw, effort, seen_waits),
                 }
