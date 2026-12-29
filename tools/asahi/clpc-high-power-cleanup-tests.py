@@ -78,7 +78,7 @@ struct apple_smc { int unused; };
 struct device_node { int unused; };
 struct apple_clpc_gpu { int lock; struct delayed_work *wake, *clpc_work; bool wake_armed; unsigned cap_mw, cap_level; enum platform_profile_option profile; };
 struct apple_clpc_ane { struct delayed_work *wake; };
-struct cluster { struct freq_qos_request max_qos; bool max_qos_reset; unsigned max_khz, power_khz; bool all_core_held; };
+struct cluster { struct freq_qos_request max_qos; bool max_qos_reset; unsigned max_khz, power_khz; bool all_core_held; unsigned streak, heavy_streak; bool sustained, full_hold; };
 struct vote { unsigned state; };
 struct apple_clpc {
     struct list_head list;
