@@ -7985,6 +7985,88 @@ static void user16k_fragment_offset_test(struct kunit *test)
 	}
 }
 
+static void user4k_owner_free_inline_and_final(struct kunit *test)
+{
+	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, SZ_64K);
+	struct anon_slot_fixture *f;
+	struct mm_subpage *held, *probe;
+	struct anon_vma *root;
+	struct folio *folio;
+	struct mm_struct *mm;
+	phys_addr_t phys;
+	vm_fault_t fault;
+	unsigned int i;
+	int base_refs, after_fault;
+	int err;
+
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	mm = vma->vm_mm;
+	mmap_write_lock(mm);
+	err = anon_vma_prepare(vma);
+	mmap_write_unlock(mm);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_ASSERT_NOT_NULL(test, vma->anon_vma);
+	root = vma->anon_vma->root;
+	base_refs = atomic_read(&root->refcount);
+	KUNIT_ASSERT_GE(test, base_refs, 1);
+
+	mmap_read_lock(mm);
+	fault = handle_mm_fault(vma, TEST_VA,
+				FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
+	mmap_read_unlock(mm);
+	KUNIT_ASSERT_EQ(test, fault & (VM_FAULT_ERROR | VM_FAULT_RETRY),
+			(vm_fault_t)0);
+	after_fault = atomic_read(&root->refcount);
+	KUNIT_ASSERT_GT(test, after_fault, base_refs);
+
+	/*
+	 * While the VMA pins anon_vma->root, zapping the mapped subpages must
+	 * release every owner's non-final anon_vma reference inline without
+	 * waiting for system_dfl_wq.
+	 */
+	mmap_read_lock(mm);
+	zap_vma_range(vma, TEST_VA, SZ_64K);
+	mmap_read_unlock(mm);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 0L);
+	KUNIT_EXPECT_EQ(test, atomic_read(&root->refcount), base_refs);
+
+	/*
+	 * Final 1 -> 0 release: tear down an isolated mm while holding a single
+	 * subpage reference so the owner holds the last anon_vma reference,
+	 * then drop that slot to verify owner unbind, folio release, and
+	 * deferred sleeping teardown complete cleanly under KASAN and lockdep.
+	 */
+	f = anon_slot_fixture_create(test);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	for (i = 0; i < 4; i++) {
+		struct mm_subpage *slot = mm_subpage_alloc_at(f->pool, i * SZ_4K);
+
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, slot);
+		KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(f, i, slot), 0);
+	}
+	held = f->slots[0];
+	folio = mm_subpage_folio(held);
+	phys = mm_subpage_phys(held);
+	root = f->vma->anon_vma->root;
+	folio_get(folio);
+	mm_subpage_get(held);
+	mm_subpage_pool_close(f->pool);
+	mm_subpage_pool_put(f->pool);
+	mm = f->mm;
+	memset(f, 0, sizeof(*f));
+	mmput(mm);
+	KUNIT_ASSERT_EQ(test, atomic_read(&root->refcount), 1);
+	mm_subpage_put(held);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(folio), 1);
+	probe = mm_subpage_get_from_phys(phys);
+	KUNIT_EXPECT_PTR_EQ(test, probe, NULL);
+	if (probe)
+		mm_subpage_put(probe);
+	folio_put(folio);
+	msleep(20);
+	rcu_barrier();
+}
+
 static void user4k_anon_exit_test(struct kunit *test)
 {
 	struct anon_slot_fixture *f = anon_slot_fixture_create(test);
@@ -15200,6 +15282,72 @@ static void user4k_block_khugepaged(struct kunit *test)
 	block_check(test, mm, TEST_VA);
 	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 512L);
 }
+
+static void user4k_block_reclaim_empty_pte(struct kunit *test)
+{
+	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, SZ_2M);
+	struct mm_struct *mm;
+	unsigned long pgtables_before;
+	unsigned long tail = TEST_VA + SZ_2M - SZ_4K;
+	phys_addr_t tail_pa;
+	vm_fault_t fault;
+	pmd_t *pmd;
+
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	mm = vma->vm_mm;
+	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, BIT(get_order(SZ_2M)), 0));
+
+	/*
+	 * Establish a 2 MiB block, then demote and clear it in two 1 MiB halves
+	 * so an all-pte_none PTE table stays installed at the PMD even when
+	 * CONFIG_PT_RECLAIM is enabled.
+	 */
+	block_fault(test, vma, TEST_VA);
+	pgtables_before = mm_pgtables_bytes(mm);
+	mmap_read_lock(mm);
+	zap_vma_range(vma, TEST_VA, SZ_1M);
+	zap_vma_range(vma, TEST_VA + SZ_1M, SZ_1M);
+	mmap_read_unlock(mm);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 0L);
+	pmd = mm_find_pmd(mm, TEST_VA);
+	KUNIT_ASSERT_NOT_NULL(test, pmd);
+	KUNIT_ASSERT_TRUE(test, pmd_table(*pmd));
+
+	/* Write-refaulting must reclaim the empty table and restore a 2 MiB block. */
+	block_fault(test, vma, TEST_VA + SZ_512K);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 512L);
+	KUNIT_EXPECT_EQ(test, mm_pgtables_bytes(mm), pgtables_before);
+
+	/*
+	 * Contrasting case: keep a single populated PTE at slot 511 and write-fault
+	 * slot 0. The PMD must remain a table and leave slot 511 intact.
+	 */
+	mmap_read_lock(mm);
+	zap_vma_range(vma, TEST_VA, SZ_2M - SZ_4K);
+	mmap_read_unlock(mm);
+	KUNIT_ASSERT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 1L);
+	pmd = mm_find_pmd(mm, TEST_VA);
+	KUNIT_ASSERT_NOT_NULL(test, pmd);
+	KUNIT_ASSERT_TRUE(test, pmd_table(*pmd));
+	tail_pa = pte_phys_mm(mm, test_fault_entry(test, mm, tail));
+
+	mmap_read_lock(mm);
+	fault = handle_mm_fault(vma, TEST_VA,
+				FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
+	mmap_read_unlock(mm);
+	KUNIT_ASSERT_EQ(test, fault & (VM_FAULT_ERROR | VM_FAULT_RETRY),
+			(vm_fault_t)0);
+	KUNIT_EXPECT_TRUE(test, pmd_table(*mm_find_pmd(mm, TEST_VA)));
+	KUNIT_EXPECT_EQ(test, pte_phys_mm(mm, test_fault_entry(test, mm, tail)),
+			tail_pa);
+	KUNIT_EXPECT_GT(test, get_mm_counter_sum(mm, MM_ANONPAGES), 1L);
+
+	mmap_read_lock(mm);
+	zap_vma_range(vma, TEST_VA, SZ_2M);
+	mmap_read_unlock(mm);
+	rcu_barrier();
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 0L);
+}
 #endif
 
 static void user4k_contpte_anon_fault_basic(struct kunit *test)
@@ -16000,6 +16148,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_live_migration_test),
 	KUNIT_CASE(user4k_migration_wait_test),
 #endif
+	KUNIT_CASE(user4k_owner_free_inline_and_final),
 	KUNIT_CASE(user4k_anon_exit_test),
 	KUNIT_CASE(user4k_anon_remote_zap_test),
 #ifdef CONFIG_ARM64_CONTPTE
@@ -16018,6 +16167,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_block_collapse_refuse),
 	KUNIT_CASE(user4k_block_collapse_commit),
 	KUNIT_CASE_SLOW(user4k_block_khugepaged),
+	KUNIT_CASE(user4k_block_reclaim_empty_pte),
 #endif
 	KUNIT_CASE(user4k_contpte_anon_fault_basic),
 	KUNIT_CASE(user4k_contpte_anon_madvise_policy),
