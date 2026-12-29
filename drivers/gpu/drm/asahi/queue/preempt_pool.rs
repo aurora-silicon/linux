@@ -67,7 +67,7 @@ pub(crate) fn idle_trim_decision(
     }
 }
 
-/// Whether the memory-pressure shrinker may drain a queue's cached pools right now.
+/// Whether the memory-pressure shrinker may kick a queue's reclaimer right now.
 pub(crate) fn pressure_reclaim_eligible(
     closed: bool,
     in_flight: bool,
@@ -76,6 +76,37 @@ pub(crate) fn pressure_reclaim_eligible(
     last_active_ns: u64,
 ) -> bool {
     !closed && !in_flight && has_cached && now_ns.saturating_sub(last_active_ns) >= PRESSURE_IDLE_NS
+}
+
+/// Decides the workqueue action for a queue's reclaimer when an async memory-pressure kick may
+/// have shortened the trim threshold from `idle_ns` (30 s) to `pressure_idle_ns` (5 s).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reclaim_work_decision(
+    closed: bool,
+    in_flight: bool,
+    has_cached: bool,
+    pressure: bool,
+    now_ns: u64,
+    last_active_ns: u64,
+    idle_ns: u64,
+    pressure_idle_ns: u64,
+) -> IdleTrimDecision {
+    if pressure
+        && !closed
+        && !in_flight
+        && has_cached
+        && now_ns.saturating_sub(last_active_ns) >= pressure_idle_ns
+    {
+        return IdleTrimDecision::Trim;
+    }
+    idle_trim_decision(
+        closed,
+        in_flight,
+        has_cached,
+        now_ns,
+        last_active_ns,
+        idle_ns,
+    )
 }
 
 /// Required byte lengths of the GPU-mapped scratch buffers of a render scene.
@@ -612,5 +643,73 @@ mod tests {
             base + IDLE_TRIM_NS,
             base
         ));
+
+        // Async pressure kick trims once >= 5 s idle, but falls back to the 30 s schedule if the
+        // queue became active again or has in-flight work.
+        assert_eq!(
+            reclaim_work_decision(
+                false,
+                false,
+                true,
+                true,
+                base + PRESSURE_IDLE_NS,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Trim
+        );
+        assert_eq!(
+            reclaim_work_decision(
+                false,
+                false,
+                true,
+                true,
+                base + PRESSURE_IDLE_NS - 1,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Reschedule(IDLE_TRIM_NS - (PRESSURE_IDLE_NS - 1))
+        );
+        assert_eq!(
+            reclaim_work_decision(
+                false,
+                true,
+                true,
+                true,
+                base + IDLE_TRIM_NS,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Reschedule(IDLE_TRIM_NS)
+        );
+        assert_eq!(
+            reclaim_work_decision(
+                true,
+                false,
+                true,
+                true,
+                base + IDLE_TRIM_NS,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Done
+        );
+        assert_eq!(
+            reclaim_work_decision(
+                false,
+                false,
+                true,
+                false,
+                base + PRESSURE_IDLE_NS,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Reschedule(IDLE_TRIM_NS - PRESSURE_IDLE_NS)
+        );
     }
 }

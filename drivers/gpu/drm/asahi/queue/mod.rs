@@ -1429,6 +1429,8 @@ impl Queue::ver {
             )?,
         });
 
+        ret.pool_reclaimer.register()?;
+
         mod_dev_dbg!(dev, "[Queue {}] Queue created\n", id);
         Ok(ret)
     }
@@ -3170,16 +3172,18 @@ pub(crate) mod idle_pool {
     //! Each queue attaches a [`QueuePoolReclaimer`] that arms a one-shot delayed work lazily on
     //! submission and drains all cached pools plus unused `HeapAllocator` backing blocks once the
     //! queue has been idle for [`preempt_pool::IDLE_TRIM_NS`] (30 s). Once drained, the work stops
-    //! with zero periodic wakeups until the queue submits again. A single module-wide shrinker also
-    //! reclaims pools of queues idle for at least [`preempt_pool::PRESSURE_IDLE_NS`] (5 s) under
-    //! system memory pressure or `drop_caches`.
+    //! with zero periodic wakeups until the queue submits again. Under memory pressure or
+    //! `drop_caches`, a single module-wide shrinker expedites eligible queues' existing work items
+    //! to run immediately with the [`preempt_pool::PRESSURE_IDLE_NS`] (5 s) grace period so all
+    //! pool draining and VM backing unmaps happen asynchronously outside direct reclaim.
 
     use super::compute;
     use super::preempt_pool::{
         self,
         IdleTrimDecision,
         IDLE_TRIM_MS,
-        IDLE_TRIM_NS, //
+        IDLE_TRIM_NS,
+        PRESSURE_IDLE_NS, //
     };
     use crate::alloc::{
         self,
@@ -3202,11 +3206,13 @@ pub(crate) mod idle_pool {
     use kernel::time::{
         msecs_to_jiffies,
         ClockId,
+        Jiffies,
         Monotonic, //
     };
     use kernel::workqueue::{
         self,
         DelayedWork,
+        RawWorkItem,
         Work,
         WorkItem, //
     };
@@ -3216,6 +3222,18 @@ pub(crate) mod idle_pool {
         new_delayed_work, //
     };
 
+    /// Linux `SHRINK_STOP` (`~0UL`): end this shrinker pass without synchronous progress.
+    const SHRINK_STOP: kernel::ffi::c_ulong = kernel::ffi::c_ulong::MAX;
+
+    /// Required GFP flags before tearing down shmem-backed GEM buffers via the shrinker.
+    const GFP_FS_IO_MASK: bindings::gfp_t =
+        ((1 as bindings::gfp_t) << bindings::___GFP_FS_BIT)
+            | ((1 as bindings::gfp_t) << bindings::___GFP_IO_BIT);
+
+    fn reclaim_allows_fs_io(gfp_mask: bindings::gfp_t) -> bool {
+        (gfp_mask & GFP_FS_IO_MASK) == GFP_FS_IO_MASK
+    }
+
     fn now_ns() -> u64 {
         <Monotonic as ClockId>::ktime_get() as u64
     }
@@ -3223,7 +3241,8 @@ pub(crate) mod idle_pool {
     /// Lock-free activity tracker shared between a queue's pools and its [`QueuePoolReclaimer`].
     ///
     /// Pools hold only a reference to this counter (never back to [`QueuePoolReclaimer`]),
-    /// avoiding `Arc` reference cycles.
+    /// avoiding `Arc` reference cycles. `in_flight` uses `SeqCst` so the Dekker handoff with
+    /// `QueuePoolReclaimer::armed` cannot miss a concurrent submission or buffer return.
     pub(crate) struct PoolActivity {
         last_active_ns: AtomicU64,
         in_flight: AtomicUsize,
@@ -3241,13 +3260,13 @@ pub(crate) mod idle_pool {
         }
 
         pub(crate) fn note_acquire(&self) {
-            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
             self.last_active_ns.store(now_ns(), Ordering::Release);
         }
 
         pub(crate) fn note_release(&self) {
             self.last_active_ns.store(now_ns(), Ordering::Release);
-            let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            let prev = self.in_flight.fetch_sub(1, Ordering::SeqCst);
             debug_assert!(prev > 0);
         }
 
@@ -3256,7 +3275,7 @@ pub(crate) mod idle_pool {
         }
 
         pub(crate) fn in_flight(&self) -> usize {
-            self.in_flight.load(Ordering::Acquire)
+            self.in_flight.load(Ordering::SeqCst)
         }
 
         pub(crate) fn last_active_ns(&self) -> u64 {
@@ -3266,13 +3285,14 @@ pub(crate) mod idle_pool {
 
     /// Operations on the pools and allocator owned by one queue.
     pub(crate) trait IdlePoolTarget: Send + Sync {
+        /// Exact check for cached buffers (workqueue context, acquires pool locks).
         fn has_cached(&self) -> bool;
+        /// Non-blocking check for cached buffers (shrinker callbacks, strictly `try_lock`).
+        fn try_has_cached(&self) -> bool;
         /// Non-blocking estimate of cached bytes (safe for shrinker `count_objects`).
         fn cached_bytes(&self) -> usize;
         /// Drains cached pools and trims unused allocator backing blocks (workqueue context).
         fn trim_idle(&self) -> usize;
-        /// Non-blocking drain and trim for shrinker `scan_objects` (strictly `try_lock`).
-        fn try_trim_pressure(&self) -> usize;
         /// Closes all pools permanently and trims unused backing blocks on queue teardown.
         fn close_pools(&self);
     }
@@ -3291,6 +3311,12 @@ pub(crate) mod idle_pool {
                 || self.preempt_pool.has_cached()
         }
 
+        fn try_has_cached(&self) -> bool {
+            self.scene_pool.try_has_cached()
+                || self.aux_fb_pool.try_has_cached()
+                || self.preempt_pool.try_has_cached()
+        }
+
         fn cached_bytes(&self) -> usize {
             self.scene_pool
                 .cached_bytes()
@@ -3305,19 +3331,6 @@ pub(crate) mod idle_pool {
                 .saturating_add(self.aux_fb_pool.drain())
                 .saturating_add(self.preempt_pool.drain());
             let trimmed = self.ualloc.lock().trim_unused_blocks();
-            trimmed.max(drained)
-        }
-
-        fn try_trim_pressure(&self) -> usize {
-            let drained = self
-                .scene_pool
-                .try_drain()
-                .saturating_add(self.aux_fb_pool.try_drain())
-                .saturating_add(self.preempt_pool.try_drain());
-            let trimmed = match self.ualloc.try_lock() {
-                Some(mut alloc) => alloc.trim_unused_blocks(),
-                None => 0,
-            };
             trimmed.max(drained)
         }
 
@@ -3347,12 +3360,52 @@ pub(crate) mod idle_pool {
         IDLE_POOLS_READY.store(true, Ordering::Release);
     }
 
+    fn next_registry_capacity(cap: usize) -> Result<usize> {
+        if cap == 0 {
+            Ok(4)
+        } else {
+            cap.checked_mul(2).ok_or(ENOMEM)
+        }
+    }
+
+    /// Registers `pool` in `IDLE_POOLS` without allocating under `IDLE_POOLS`'s mutex.
     fn register_pool(pool: &Arc<QueuePoolReclaimer>) -> Result {
         if !IDLE_POOLS_READY.load(Ordering::Acquire) {
             return Ok(());
         }
-        IDLE_POOLS.lock().push(pool.clone(), GFP_KERNEL)?;
-        Ok(())
+        let mut need_cap = {
+            let mut pools = IDLE_POOLS.lock();
+            if pools.push_within_capacity(pool.clone()).is_ok() {
+                return Ok(());
+            }
+            next_registry_capacity(pools.capacity())?
+        };
+        loop {
+            let mut grown = KVec::with_capacity(need_cap, GFP_KERNEL)?;
+            let (done, next, old) = {
+                let mut pools = IDLE_POOLS.lock();
+                if pools.len() < grown.capacity() {
+                    let mut old = core::mem::take(&mut *pools);
+                    for entry in old.drain_all() {
+                        let res = grown.push_within_capacity(entry);
+                        debug_assert!(res.is_ok());
+                    }
+                    let res = grown.push_within_capacity(pool.clone());
+                    debug_assert!(res.is_ok());
+                    *pools = grown;
+                    (true, 0, Some(old))
+                } else if pools.push_within_capacity(pool.clone()).is_ok() {
+                    (true, 0, Some(grown))
+                } else {
+                    (false, next_registry_capacity(pools.capacity())?, Some(grown))
+                }
+            };
+            drop(old);
+            if done {
+                return Ok(());
+            }
+            need_cap = next;
+        }
     }
 
     fn unregister_pool(pool: &Arc<QueuePoolReclaimer>) {
@@ -3375,7 +3428,9 @@ pub(crate) mod idle_pool {
         target: KBox<dyn IdlePoolTarget>,
         activity: Arc<PoolActivity>,
         idle_ns: u64,
+        pressure_idle_ns: u64,
         armed: AtomicBool,
+        pressure_requested: AtomicBool,
         closed: AtomicBool,
         #[pin]
         work: DelayedWork<Self>,
@@ -3389,16 +3444,19 @@ pub(crate) mod idle_pool {
         type Pointer = Arc<Self>;
 
         fn run(this: Arc<Self>) {
-            let closed = this.closed.load(Ordering::Acquire);
+            let pressure = this.pressure_requested.swap(false, Ordering::SeqCst);
+            let closed = this.closed.load(Ordering::SeqCst);
             let in_flight = this.activity.in_flight() > 0;
             let has_cached = this.target.has_cached();
-            let decision = preempt_pool::idle_trim_decision(
+            let decision = preempt_pool::reclaim_work_decision(
                 closed,
                 in_flight,
                 has_cached,
+                pressure,
                 now_ns(),
                 this.activity.last_active_ns(),
                 this.idle_ns,
+                this.pressure_idle_ns,
             );
 
             match decision {
@@ -3406,11 +3464,14 @@ pub(crate) mod idle_pool {
                     let delay_ms = rem_ns
                         .div_ceil(1_000_000)
                         .clamp(1, u64::from(IDLE_TRIM_MS)) as u32;
-                    if let Err(this) =
-                        workqueue::system_dfl().enqueue_delayed(this, msecs_to_jiffies(delay_ms))
-                    {
-                        this.armed.store(false, Ordering::Release);
-                    }
+                    let delay = if this.pressure_requested.load(Ordering::SeqCst) {
+                        0
+                    } else {
+                        msecs_to_jiffies(delay_ms)
+                    };
+                    // If `enqueue_delayed` returns `Err`, the work is either already pending
+                    // (e.g., expedited concurrently by pressure reclaim) or disabled by `close()`.
+                    let _ = workqueue::system_dfl().enqueue_delayed(this, delay);
                     return;
                 }
                 IdleTrimDecision::Trim => {
@@ -3419,20 +3480,25 @@ pub(crate) mod idle_pool {
                 IdleTrimDecision::Done => {}
             }
 
-            // Release `armed` with SeqCst and recheck activity/cache so a concurrent submit or
-            // buffer return that saw `armed == true` never leaves cached buffers stranded.
+            // Release `armed` with SeqCst and recheck pressure/activity/cache so a concurrent
+            // submit, buffer return, or pressure kick that saw `armed == true` never strands
+            // cached buffers.
             this.armed.store(false, Ordering::SeqCst);
-            if !this.closed.load(Ordering::Acquire)
-                && (this.activity.in_flight() > 0 || this.target.has_cached())
-            {
-                this.arm_with_delay(this.idle_ms());
+            if !this.closed.load(Ordering::SeqCst) {
+                if this.pressure_requested.load(Ordering::SeqCst) {
+                    this.arm_with_delay_jiffies(0);
+                } else if this.activity.in_flight() > 0 || this.target.has_cached() {
+                    this.arm_with_delay(this.idle_ms());
+                }
             }
         }
     }
 
     impl QueuePoolReclaimer {
-        /// Creates a reclaimer for a legacy queue's scratch pools and registers it with the global
-        /// memory-pressure shrinker.
+        /// Creates an unregistered reclaimer for a legacy queue's scratch pools.
+        ///
+        /// Call [`Self::register`] only once the owning queue is fully constructed so partial
+        /// initialization errors cannot leak a registration in `IDLE_POOLS`.
         pub(crate) fn new(
             scene_pool: Arc<buffer::SceneScratchPool>,
             aux_fb_pool: Arc<compute::PreemptPool>,
@@ -3449,30 +3515,33 @@ pub(crate) mod idle_pool {
                 },
                 GFP_KERNEL,
             )?;
-            let reclaimer = Self::new_with_target(target, activity, IDLE_TRIM_NS)?;
-            if let Err(err) = register_pool(&reclaimer) {
-                reclaimer.close();
-                return Err(err);
-            }
-            Ok(reclaimer)
+            Self::new_with_target(target, activity, IDLE_TRIM_NS, PRESSURE_IDLE_NS)
         }
 
         fn new_with_target(
             target: KBox<dyn IdlePoolTarget>,
             activity: Arc<PoolActivity>,
             idle_ns: u64,
+            pressure_idle_ns: u64,
         ) -> Result<Arc<Self>> {
             Ok(Arc::pin_init(
                 pin_init!(Self {
                     target,
                     activity,
                     idle_ns,
+                    pressure_idle_ns,
                     armed: AtomicBool::new(false),
+                    pressure_requested: AtomicBool::new(false),
                     closed: AtomicBool::new(false),
                     work <- new_delayed_work!("QueuePoolReclaimer::work"),
                 }),
                 GFP_KERNEL,
             )?)
+        }
+
+        /// Registers this reclaimer with the module-wide memory-pressure shrinker.
+        pub(crate) fn register(self: &Arc<Self>) -> Result {
+            register_pool(self)
         }
 
         fn idle_ms(&self) -> u32 {
@@ -3481,38 +3550,37 @@ pub(crate) mod idle_pool {
                 .clamp(1, u64::from(u32::MAX)) as u32
         }
 
+        fn arm_with_delay_jiffies(self: &Arc<Self>, delay: Jiffies) {
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            self.armed.store(true, Ordering::SeqCst);
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = workqueue::system_dfl().enqueue_delayed(self.clone(), delay);
+        }
+
         fn arm_with_delay(self: &Arc<Self>, delay_ms: u32) {
-            if self.closed.load(Ordering::Acquire) {
-                return;
-            }
-            if self.armed.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            if self.closed.load(Ordering::Acquire) {
-                self.armed.store(false, Ordering::Release);
-                return;
-            }
-            if workqueue::system_dfl()
-                .enqueue_delayed(self.clone(), msecs_to_jiffies(delay_ms))
-                .is_err()
-            {
-                self.armed.store(false, Ordering::Release);
-            }
+            self.arm_with_delay_jiffies(msecs_to_jiffies(delay_ms));
         }
 
         /// Records a queue submission and lazily arms the one-shot idle trim work if not yet armed.
         pub(crate) fn note_submit(self: &Arc<Self>) {
             self.activity.note_submit();
-            if !self.armed.load(Ordering::Acquire) {
+            if !self.armed.load(Ordering::SeqCst) {
                 self.arm_with_delay(self.idle_ms());
             }
         }
 
         fn pressure_reclaimable_pages(&self, now: u64) -> usize {
+            if self.pressure_requested.load(Ordering::Acquire) {
+                return 0;
+            }
             if !preempt_pool::pressure_reclaim_eligible(
                 self.closed.load(Ordering::Acquire),
                 self.activity.in_flight() > 0,
-                self.target.has_cached(),
+                self.target.try_has_cached(),
                 now,
                 self.activity.last_active_ns(),
             ) {
@@ -3521,22 +3589,38 @@ pub(crate) mod idle_pool {
             self.target.cached_bytes().div_ceil(PAGE_SIZE)
         }
 
-        fn try_trim_for_pressure(&self, now: u64) -> usize {
-            if !preempt_pool::pressure_reclaim_eligible(
-                self.closed.load(Ordering::Acquire),
-                self.activity.in_flight() > 0,
-                self.target.has_cached(),
-                now,
-                self.activity.last_active_ns(),
-            ) {
-                return 0;
+        /// Expedites this queue's delayed work item to run immediately on `system_dfl_wq` with
+        /// the 5 s memory-pressure threshold.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure `self.work` has not been disabled by `disable_delayed_work_sync`
+        /// (e.g., by holding `IDLE_POOLS`, which mutually excludes `unregister_pool` in `close()`).
+        unsafe fn request_pressure_trim(self: &Arc<Self>) -> bool {
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
             }
-            let freed = self.target.try_trim_pressure();
-            if freed == 0 {
-                0
-            } else {
-                freed.div_ceil(PAGE_SIZE)
+            if self.pressure_requested.swap(true, Ordering::SeqCst) {
+                return false;
             }
+            self.armed.store(true, Ordering::SeqCst);
+            // SAFETY: Caller guarantees `self.work` is not disabled here, so
+            // `mod_delayed_work_on` returns `false` iff it newly queued `self.work` (consuming
+            // the cloned `Arc`) and `true` iff `self.work` was already pending and only had its
+            // timer moved to 0 (keeping the existing ref and dropping the temporary clone while
+            // the caller still retains a live reference).
+            let _ = unsafe {
+                <Arc<Self> as RawWorkItem<0>>::__enqueue(self.clone(), |work| {
+                    let dwork = kernel::container_of!(work, bindings::delayed_work, work);
+                    !bindings::mod_delayed_work_on(
+                        bindings::wq_misc_consts_WORK_CPU_UNBOUND as kernel::ffi::c_int,
+                        bindings::system_dfl_wq,
+                        dwork,
+                        0,
+                    )
+                })
+            };
+            true
         }
 
         /// Unregisters from the shrinker, cancels and joins any pending idle work, closes all pools
@@ -3545,8 +3629,9 @@ pub(crate) mod idle_pool {
             self.closed.store(true, Ordering::SeqCst);
             unregister_pool(self);
             // SAFETY: `self.work` is this pinned `Arc`'s initialized `DelayedWork` field.
-            // `disable_delayed_work_sync` prevents future enqueues, cancels any pending timer,
-            // and joins an in-flight callback.
+            // `unregister_pool` completed above, so `ShrinkerOwner::scan` can no longer call
+            // `mod_delayed_work_on` on this entry. `disable_delayed_work_sync` prevents future
+            // enqueues, cancels any pending timer, and joins an in-flight callback.
             let cancelled = unsafe {
                 let work = Work::raw_get(DelayedWork::raw_as_work(&self.work));
                 let delayed = kernel::container_of!(work, bindings::delayed_work, work);
@@ -3554,15 +3639,16 @@ pub(crate) mod idle_pool {
             };
             if cancelled {
                 // SAFETY: The cancelled pending callback owned exactly one `Arc` reference
-                // transferred by `enqueue_delayed` that can no longer run.
+                // transferred by `enqueue_delayed`/`mod_delayed_work_on` that can no longer run.
                 drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
             }
-            self.armed.store(false, Ordering::Release);
+            self.pressure_requested.store(false, Ordering::SeqCst);
+            self.armed.store(false, Ordering::SeqCst);
             self.target.close_pools();
         }
     }
 
-    /// Module-wide shrinker that reclaims idle queue scratch pools under memory pressure.
+    /// Module-wide shrinker that kicks idle queue scratch pool reclaimers under memory pressure.
     pub(crate) struct ShrinkerOwner {
         raw: *mut bindings::shrinker,
     }
@@ -3596,9 +3682,14 @@ pub(crate) mod idle_pool {
 
         unsafe extern "C" fn count(
             _raw: *mut bindings::shrinker,
-            _sc: *mut bindings::shrink_control,
+            sc: *mut bindings::shrink_control,
         ) -> kernel::ffi::c_ulong {
             if !IDLE_POOLS_READY.load(Ordering::Acquire) {
+                return 0;
+            }
+            // SAFETY: The shrinker core supplies a live initialized `shrink_control`.
+            let gfp_mask = unsafe { (*sc).gfp_mask };
+            if !reclaim_allows_fs_io(gfp_mask) {
                 return 0;
             }
             let Some(pools) = IDLE_POOLS.try_lock() else {
@@ -3616,59 +3707,37 @@ pub(crate) mod idle_pool {
             _raw: *mut bindings::shrinker,
             sc: *mut bindings::shrink_control,
         ) -> kernel::ffi::c_ulong {
-            const SCAN_BATCH: usize = 8;
-
             if !IDLE_POOLS_READY.load(Ordering::Acquire) {
-                return 0;
+                return SHRINK_STOP;
             }
             // SAFETY: The shrinker core supplies a live initialized `shrink_control`.
-            let target = unsafe { (*sc).nr_to_scan } as usize;
+            let (gfp_mask, target) = unsafe { ((*sc).gfp_mask, (*sc).nr_to_scan as usize) };
+            if !reclaim_allows_fs_io(gfp_mask) {
+                return SHRINK_STOP;
+            }
             if target == 0 {
                 return 0;
             }
 
+            // Walk `IDLE_POOLS` in place without taking out-of-lock `Arc` clones or freeing
+            // buffers synchronously inside direct reclaim: `IDLE_POOLS` keeps every entry alive
+            // (so the final `Arc` can never drop here) and mutually excludes `unregister_pool` in
+            // `close()` while we expedite eligible work items onto `system_dfl_wq`.
+            let Some(pools) = IDLE_POOLS.try_lock() else {
+                return SHRINK_STOP;
+            };
             let now = now_ns();
-            let mut freed = 0usize;
-            let mut cursor = 0usize;
-
-            while freed < target {
-                let mut batch: [Option<Arc<QueuePoolReclaimer>>; SCAN_BATCH] =
-                    [const { None }; SCAN_BATCH];
-                let mut batch_len = 0usize;
-                let mut exhausted = false;
-
-                {
-                    let Some(pools) = IDLE_POOLS.try_lock() else {
-                        break;
-                    };
-                    while cursor < pools.len() && batch_len < SCAN_BATCH {
-                        let entry = &pools[cursor];
-                        cursor += 1;
-                        if entry.pressure_reclaimable_pages(now) > 0 {
-                            batch[batch_len] = Some(entry.clone());
-                            batch_len += 1;
-                        }
-                    }
-                    if cursor >= pools.len() {
-                        exhausted = true;
-                    }
-                }
-
-                for slot in &mut batch[..batch_len] {
-                    if let Some(pool) = slot.take() {
-                        freed = freed.saturating_add(pool.try_trim_for_pressure(now));
-                        if freed >= target {
-                            break;
-                        }
-                    }
-                }
-
-                if exhausted || batch_len == 0 {
-                    break;
+            for pool in pools.iter() {
+                if pool.pressure_reclaimable_pages(now) > 0 {
+                    // SAFETY: Holding `IDLE_POOLS` prevents `unregister_pool` /
+                    // `disable_delayed_work_sync` in `close()` from starting on `pool`.
+                    unsafe { pool.request_pressure_trim() };
                 }
             }
 
-            freed as kernel::ffi::c_ulong
+            // Zero pages were freed synchronously; the expedited workqueue items drain pools and
+            // unmap backing blocks outside direct reclaim. Return `SHRINK_STOP` to end this pass.
+            SHRINK_STOP
         }
     }
 
@@ -3697,7 +3766,6 @@ pub(crate) mod idle_pool {
         struct MockState {
             cached_bytes: AtomicUsize,
             idle_trims: AtomicUsize,
-            pressure_trims: AtomicUsize,
             closed: AtomicBool,
             dropped: AtomicBool,
         }
@@ -3711,17 +3779,16 @@ pub(crate) mod idle_pool {
                 self.state.cached_bytes.load(Ordering::Acquire) > 0
             }
 
+            fn try_has_cached(&self) -> bool {
+                self.has_cached()
+            }
+
             fn cached_bytes(&self) -> usize {
                 self.state.cached_bytes.load(Ordering::Acquire)
             }
 
             fn trim_idle(&self) -> usize {
                 self.state.idle_trims.fetch_add(1, Ordering::AcqRel);
-                self.state.cached_bytes.swap(0, Ordering::AcqRel)
-            }
-
-            fn try_trim_pressure(&self) -> usize {
-                self.state.pressure_trims.fetch_add(1, Ordering::AcqRel);
                 self.state.cached_bytes.swap(0, Ordering::AcqRel)
             }
 
@@ -3739,12 +3806,12 @@ pub(crate) mod idle_pool {
 
         fn make_mock(
             idle_ns: u64,
+            pressure_idle_ns: u64,
         ) -> Result<(Arc<QueuePoolReclaimer>, Arc<PoolActivity>, Arc<MockState>)> {
             let state = Arc::new(
                 MockState {
                     cached_bytes: AtomicUsize::new(0),
                     idle_trims: AtomicUsize::new(0),
-                    pressure_trims: AtomicUsize::new(0),
                     closed: AtomicBool::new(false),
                     dropped: AtomicBool::new(false),
                 },
@@ -3757,19 +3824,24 @@ pub(crate) mod idle_pool {
                 },
                 GFP_KERNEL,
             )?;
-            let reclaimer = QueuePoolReclaimer::new_with_target(target, activity.clone(), idle_ns)?;
+            let reclaimer = QueuePoolReclaimer::new_with_target(
+                target,
+                activity.clone(),
+                idle_ns,
+                pressure_idle_ns,
+            )?;
             Ok((reclaimer, activity, state))
         }
 
         #[test]
         fn idle_timer_trims_stops_and_rearms_after_wakeup() -> Result {
-            let (reclaimer, activity, state) = make_mock(20_000_000)?;
+            let (reclaimer, activity, state) = make_mock(20_000_000, PRESSURE_IDLE_NS)?;
 
             // Simulate a submission that populates the cache and retires.
             activity.note_acquire();
             state.cached_bytes.store(512 * 1024, Ordering::Release);
             reclaimer.note_submit();
-            assert!(reclaimer.armed.load(Ordering::Acquire));
+            assert!(reclaimer.armed.load(Ordering::SeqCst));
 
             // While in_flight > 0, the timer must defer trimming.
             fsleep(Delta::from_millis(50));
@@ -3780,7 +3852,7 @@ pub(crate) mod idle_pool {
             activity.note_release();
             for _ in 0..40 {
                 if state.idle_trims.load(Ordering::Acquire) > 0
-                    && !reclaimer.armed.load(Ordering::Acquire)
+                    && !reclaimer.armed.load(Ordering::SeqCst)
                 {
                     break;
                 }
@@ -3788,7 +3860,7 @@ pub(crate) mod idle_pool {
             }
             assert_eq!(state.idle_trims.load(Ordering::Acquire), 1);
             assert_eq!(state.cached_bytes.load(Ordering::Acquire), 0);
-            assert!(!reclaimer.armed.load(Ordering::Acquire));
+            assert!(!reclaimer.armed.load(Ordering::SeqCst));
 
             // A later wakeup repopulates and trims cleanly a second time.
             activity.note_acquire();
@@ -3797,7 +3869,7 @@ pub(crate) mod idle_pool {
             activity.note_release();
             for _ in 0..40 {
                 if state.idle_trims.load(Ordering::Acquire) >= 2
-                    && !reclaimer.armed.load(Ordering::Acquire)
+                    && !reclaimer.armed.load(Ordering::SeqCst)
                 {
                     break;
                 }
@@ -3805,7 +3877,7 @@ pub(crate) mod idle_pool {
             }
             assert_eq!(state.idle_trims.load(Ordering::Acquire), 2);
             assert_eq!(state.cached_bytes.load(Ordering::Acquire), 0);
-            assert!(!reclaimer.armed.load(Ordering::Acquire));
+            assert!(!reclaimer.armed.load(Ordering::SeqCst));
 
             reclaimer.close();
             assert!(state.closed.load(Ordering::Acquire));
@@ -3817,16 +3889,16 @@ pub(crate) mod idle_pool {
         #[test]
         fn close_cancels_pending_work_without_leaking_arc() -> Result {
             // Long idle delay ensures work is still pending when close() runs.
-            let (reclaimer, activity, state) = make_mock(IDLE_TRIM_NS)?;
+            let (reclaimer, activity, state) = make_mock(IDLE_TRIM_NS, PRESSURE_IDLE_NS)?;
             activity.note_acquire();
             state.cached_bytes.store(512 * 1024, Ordering::Release);
             reclaimer.note_submit();
             activity.note_release();
-            assert!(reclaimer.armed.load(Ordering::Acquire));
+            assert!(reclaimer.armed.load(Ordering::SeqCst));
 
             reclaimer.close();
             assert!(state.closed.load(Ordering::Acquire));
-            assert!(!reclaimer.armed.load(Ordering::Acquire));
+            assert!(!reclaimer.armed.load(Ordering::SeqCst));
 
             // If disable_delayed_work_sync failed to release the queued Arc ref, MockPools would
             // leak and `state.dropped` would stay false here.
@@ -3836,45 +3908,82 @@ pub(crate) mod idle_pool {
         }
 
         #[test]
-        fn pressure_reclaim_respects_grace_period_and_in_flight() -> Result {
-            let (reclaimer, activity, state) = make_mock(IDLE_TRIM_NS)?;
+        fn pressure_kick_defers_trim_to_workqueue_and_respects_gfp_mask() -> Result {
+            let gfp_fs = (1 as bindings::gfp_t) << bindings::___GFP_FS_BIT;
+            let gfp_io = (1 as bindings::gfp_t) << bindings::___GFP_IO_BIT;
+            assert!(reclaim_allows_fs_io(bindings::GFP_KERNEL));
+            assert!(reclaim_allows_fs_io(gfp_fs | gfp_io));
+            assert!(!reclaim_allows_fs_io(gfp_io));
+            assert!(!reclaim_allows_fs_io(gfp_fs));
+            assert!(!reclaim_allows_fs_io(bindings::GFP_NOWAIT));
+
+            // 30 s normal idle timer, 20 ms pressure threshold so the async worker trims well
+            // before the normal timer fires.
+            let (reclaimer, activity, state) = make_mock(IDLE_TRIM_NS, 20_000_000)?;
             let t0 = activity.last_active_ns();
             state.cached_bytes.store(1024 * 1024, Ordering::Release);
 
-            // Before 5 s grace period: nothing countable or reclaimable.
+            // Before 5 s shrinker accounting grace period: nothing countable.
             assert_eq!(
-                reclaimer.pressure_reclaimable_pages(t0 + preempt_pool::PRESSURE_IDLE_NS - 1),
-                0
-            );
-            assert_eq!(
-                reclaimer.try_trim_for_pressure(t0 + preempt_pool::PRESSURE_IDLE_NS - 1),
+                reclaimer.pressure_reclaimable_pages(t0 + PRESSURE_IDLE_NS - 1),
                 0
             );
 
             // While in_flight > 0: ineligible even past 5 s.
             activity.note_acquire();
             assert_eq!(reclaimer.pressure_reclaimable_pages(t0 + IDLE_TRIM_NS), 0);
-            assert_eq!(reclaimer.try_trim_for_pressure(t0 + IDLE_TRIM_NS), 0);
             activity.note_release();
 
-            // Past 5 s with in_flight == 0: counted and reclaimed cleanly.
+            // Past 5 s with in_flight == 0: counted cleanly.
             let t1 = activity.last_active_ns();
             let expected_pages = (1024 * 1024usize).div_ceil(PAGE_SIZE);
             assert_eq!(
-                reclaimer.pressure_reclaimable_pages(t1 + preempt_pool::PRESSURE_IDLE_NS),
+                reclaimer.pressure_reclaimable_pages(t1 + PRESSURE_IDLE_NS),
                 expected_pages
             );
-            assert_eq!(
-                reclaimer.try_trim_for_pressure(t1 + preempt_pool::PRESSURE_IDLE_NS),
-                expected_pages
-            );
-            assert_eq!(state.pressure_trims.load(Ordering::Acquire), 1);
+
+            // Arm the 30 s idle timer, wait past the 20 ms mock pressure threshold, then kick via
+            // `request_pressure_trim` (expediting the existing 30 s delayed work to delay 0).
+            reclaimer.note_submit();
+            assert!(reclaimer.armed.load(Ordering::SeqCst));
+            fsleep(Delta::from_millis(30));
+            assert_eq!(state.idle_trims.load(Ordering::Acquire), 0);
+
+            // SAFETY: `reclaimer.close()` has not been called yet, so `work` is not disabled.
+            assert!(unsafe { reclaimer.request_pressure_trim() });
+            for _ in 0..40 {
+                if state.idle_trims.load(Ordering::Acquire) > 0
+                    && !reclaimer.armed.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                fsleep(Delta::from_millis(10));
+            }
+            assert_eq!(state.idle_trims.load(Ordering::Acquire), 1);
             assert_eq!(state.cached_bytes.load(Ordering::Acquire), 0);
-            assert_eq!(reclaimer.pressure_reclaimable_pages(t1 + IDLE_TRIM_NS), 0);
+            assert!(!reclaimer.pressure_requested.load(Ordering::SeqCst));
+            assert!(!reclaimer.armed.load(Ordering::SeqCst));
 
             reclaimer.close();
             drop(reclaimer);
             assert!(state.dropped.load(Ordering::Acquire));
+            Ok(())
+        }
+
+        #[test]
+        fn unregistered_reclaimer_drops_cleanly_without_close() -> Result {
+            // Simulates a partial Queue::ver::new() failure before QueuePoolReclaimer::register().
+            let (reclaimer, _activity, state) = make_mock(IDLE_TRIM_NS, PRESSURE_IDLE_NS)?;
+            drop(reclaimer);
+            assert!(state.dropped.load(Ordering::Acquire));
+
+            // Registered reclaimers are removed from IDLE_POOLS on close() without leaking.
+            let (reg_reclaimer, _reg_activity, reg_state) =
+                make_mock(IDLE_TRIM_NS, PRESSURE_IDLE_NS)?;
+            reg_reclaimer.register()?;
+            reg_reclaimer.close();
+            drop(reg_reclaimer);
+            assert!(reg_state.dropped.load(Ordering::Acquire));
             Ok(())
         }
     }

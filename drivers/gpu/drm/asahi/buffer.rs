@@ -659,7 +659,14 @@ impl SceneScratchPool {
     }
 
     /// Returns whether the pool currently caches at least one retired scene scratch set.
+    ///
+    /// Acquires the pool mutex so workqueue checks cannot misreport a contended pool as empty.
     pub(crate) fn has_cached(&self) -> bool {
+        !self.free.lock().is_empty()
+    }
+
+    /// Non-blocking check for cached scene scratch sets (safe for shrinker callbacks).
+    pub(crate) fn try_has_cached(&self) -> bool {
         self.free
             .try_lock()
             .is_some_and(|guard| !guard.is_empty())
@@ -678,20 +685,6 @@ impl SceneScratchPool {
     /// Frees all currently kept scene scratch sets outside the lock without closing the pool.
     pub(crate) fn drain(&self) -> usize {
         let kept = self.free.lock().drain();
-        let bytes = kept.iter().flatten().fold(0usize, |acc, item| {
-            acc.saturating_add(item.scratch.byte_len())
-        });
-        drop(kept);
-        bytes
-    }
-
-    /// Non-blocking [`Self::drain`] for memory-pressure shrinker callbacks.
-    pub(crate) fn try_drain(&self) -> usize {
-        let Some(mut guard) = self.free.try_lock() else {
-            return 0;
-        };
-        let kept = guard.drain();
-        drop(guard);
         let bytes = kept.iter().flatten().fold(0usize, |acc, item| {
             acc.saturating_add(item.scratch.byte_len())
         });

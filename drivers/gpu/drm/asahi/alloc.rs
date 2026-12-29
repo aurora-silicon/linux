@@ -779,37 +779,102 @@ fn block_map_guard(cpu_maps: bool, new_top: u64, range_end: u64, min_align: usiz
     cpu_maps && guard_node_size(new_top, range_end, min_align) >= mmu::UAT_PGSZ as u64
 }
 
+/// Computes the next backing capacity for a `KVec` grown outside a mutex.
+fn next_vec_capacity(cap: usize) -> Option<usize> {
+    if cap == 0 {
+        Some(4)
+    } else {
+        cap.checked_mul(2)
+    }
+}
+
+/// Moves all items from `dst` into pre-allocated `grown` (capacity > `dst.len()`) without
+/// allocating under a lock, swapping `grown` into `dst` and returning the empty old vector to be
+/// dropped outside the lock.
+fn swap_in_grown_vec<T>(dst: &mut KVec<T>, mut grown: KVec<T>) -> KVec<T> {
+    debug_assert!(grown.capacity() > dst.len());
+    let mut old = core::mem::take(dst);
+    for item in old.drain_all() {
+        let res = grown.push_within_capacity(item);
+        debug_assert!(res.is_ok());
+    }
+    *dst = grown;
+    old
+}
+
 impl Drop for HeapAllocation {
     fn drop(&mut self) {
         let node = self.0.take().unwrap();
         let size = node.size();
         let alloc = node.alloc_ref();
 
-        alloc.with(|a| {
-            if let Some(garbage) = a.garbage.as_mut() {
-                if let Some(node) = stash_garbage(
-                    garbage,
-                    &mut a.total_garbage,
-                    node,
-                    size as usize,
-                    |g| g.reserve(1, GFP_KERNEL),
-                ) {
-                    dev_err!(
-                        &a.dev.as_ref(),
-                        "HeapAllocation[{}]::drop: Failed to keep garbage\n",
-                        &*a.name,
-                    );
-                    // We need to ensure node survives this scope, since dropping it
-                    // will try to take the mm lock and deadlock us.
-                    return Some(node);
-                }
-                None
-            } else {
-                // We need to ensure node survives this scope, since dropping it
-                // will try to take the mm lock and deadlock us
-                Some(node)
+        // Try stashing without entering direct reclaim under `drm_mm`'s lock. If the garbage
+        // vector needs growth and `GFP_NOWAIT` fails, pre-allocate a larger backing vector
+        // outside `drm_mm`'s lock and retry once before falling back to immediate drop.
+        let retry = alloc.with(|a| {
+            let Some(garbage) = a.garbage.as_mut() else {
+                // Keep `node` alive past `alloc.with` so `mm::Node::drop` does not self-deadlock.
+                return Ok(Some(node));
+            };
+            match stash_garbage(
+                garbage,
+                &mut a.total_garbage,
+                node,
+                size as usize,
+                |g| g.reserve(1, GFP_NOWAIT),
+            ) {
+                None => Ok(None),
+                Some(returned) => Err((returned, next_vec_capacity(garbage.capacity()))),
             }
         });
+
+        let (node, next_cap) = match retry {
+            Ok(deferred) => {
+                drop(deferred);
+                return;
+            }
+            Err(pair) => pair,
+        };
+
+        let Some(spare) = next_cap.and_then(|cap| KVec::with_capacity(cap, GFP_KERNEL).ok()) else {
+            alloc.with(|a| {
+                dev_err!(
+                    &a.dev.as_ref(),
+                    "HeapAllocation[{}]::drop: Failed to keep garbage\n",
+                    &*a.name,
+                );
+            });
+            drop(node);
+            return;
+        };
+
+        let (deferred_node, old_vec) = alloc.with(|a| {
+            let Some(garbage) = a.garbage.as_mut() else {
+                return (Some(node), Some(spare));
+            };
+            let old = if spare.capacity() > garbage.len() {
+                swap_in_grown_vec(garbage, spare)
+            } else {
+                spare
+            };
+            let returned = stash_garbage(
+                garbage,
+                &mut a.total_garbage,
+                node,
+                size as usize,
+                |g| g.reserve(1, GFP_NOWAIT),
+            );
+            if returned.is_some() {
+                dev_err!(
+                    &a.dev.as_ref(),
+                    "HeapAllocation[{}]::drop: Failed to keep garbage\n",
+                    &*a.name,
+                );
+            }
+            (returned, Some(old))
+        });
+        drop(old_vec);
+        drop(deferred_node);
     }
 }
 
@@ -1135,8 +1200,20 @@ impl HeapAllocator {
         let map_guard = block_map_guard(self.cpu_maps, new_top, self.range.end, self.min_align);
         let storage = self.alloc_backing_storage(gpu_ptr, size_aligned, map_guard)?;
 
-        self.mm
-            .with_inner(|inner| inner.backing_objects.reserve(1, GFP_KERNEL))?;
+        // Grow `backing_objects` capacity outside `self.mm`'s lock so direct reclaim can never
+        // re-enter while `drm_mm`'s mutex is held.
+        let need_cap = self.mm.with_inner(|inner| {
+            (inner.backing_objects.len() == inner.backing_objects.capacity())
+                .then(|| next_vec_capacity(inner.backing_objects.capacity()))
+        });
+        if let Some(next_cap) = need_cap {
+            let cap = next_cap.ok_or(ENOMEM)?;
+            let grown = KVec::with_capacity(cap, GFP_KERNEL)?;
+            let old = self
+                .mm
+                .with_inner(|inner| swap_in_grown_vec(&mut inner.backing_objects, grown));
+            drop(old);
+        }
         if self.cpu_maps && guard_size > 0 {
             self.guard_nodes.reserve(1, GFP_KERNEL)?;
         }
@@ -2136,6 +2213,31 @@ mod tests {
         });
 
         drop(guard);
+        Ok(())
+    }
+
+    #[test]
+    fn test_swap_in_grown_vec_preserves_order_without_lock_alloc() -> Result {
+        assert_eq!(next_vec_capacity(0), Some(4));
+        assert_eq!(next_vec_capacity(4), Some(8));
+        assert_eq!(next_vec_capacity(usize::MAX), None);
+
+        let mut vec = KVec::new();
+        let grown = KVec::with_capacity(next_vec_capacity(vec.capacity()).unwrap(), GFP_KERNEL)?;
+        let old = swap_in_grown_vec(&mut vec, grown);
+        drop(old);
+        assert_eq!(vec.capacity(), 4);
+        for i in 0..4usize {
+            assert!(vec.push_within_capacity(i).is_ok());
+        }
+        assert!(vec.push_within_capacity(4).is_err());
+
+        let grown2 = KVec::with_capacity(next_vec_capacity(vec.capacity()).unwrap(), GFP_KERNEL)?;
+        let old2 = swap_in_grown_vec(&mut vec, grown2);
+        drop(old2);
+        assert_eq!(vec.capacity(), 8);
+        assert!(vec.push_within_capacity(4).is_ok());
+        assert_eq!(vec.as_slice(), &[0, 1, 2, 3, 4]);
         Ok(())
     }
 }

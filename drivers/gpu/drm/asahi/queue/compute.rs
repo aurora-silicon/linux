@@ -139,7 +139,14 @@ impl<B: PreemptBuffer> PreemptPool<B> {
     }
 
     /// Returns whether the pool currently caches at least one retired buffer.
+    ///
+    /// Acquires the pool mutex so workqueue checks cannot misreport a contended pool as empty.
     pub(crate) fn has_cached(&self) -> bool {
+        !self.free.lock().is_empty()
+    }
+
+    /// Non-blocking check for cached buffers (safe for shrinker callbacks).
+    pub(crate) fn try_has_cached(&self) -> bool {
         self.free
             .try_lock()
             .is_some_and(|guard| !guard.is_empty())
@@ -158,20 +165,6 @@ impl<B: PreemptBuffer> PreemptPool<B> {
     /// Frees all kept buffers outside the lock without closing the pool.
     pub(crate) fn drain(&self) -> usize {
         let kept = self.free.lock().drain();
-        let bytes = kept.iter().flatten().fold(0usize, |acc, item| {
-            acc.saturating_add(item.buf.byte_len())
-        });
-        drop(kept);
-        bytes
-    }
-
-    /// Non-blocking [`Self::drain`] for memory-pressure shrinker callbacks.
-    pub(crate) fn try_drain(&self) -> usize {
-        let Some(mut guard) = self.free.try_lock() else {
-            return 0;
-        };
-        let kept = guard.drain();
-        drop(guard);
         let bytes = kept.iter().flatten().fold(0usize, |acc, item| {
             acc.saturating_add(item.buf.byte_len())
         });
@@ -1042,11 +1035,13 @@ mod tests {
         assert_eq!(activity.in_flight(), 0);
         assert_eq!(drops.load(Ordering::Acquire), 0);
         assert!(pool.has_cached());
+        assert!(pool.try_has_cached());
         assert_eq!(pool.cached_bytes(), 0x8000);
 
         assert_eq!(pool.drain(), 0x8000);
         assert_eq!(drops.load(Ordering::Acquire), 1);
         assert!(!pool.has_cached());
+        assert!(!pool.try_has_cached());
         assert_eq!(pool.cached_bytes(), 0);
 
         // Next acquisition allocates fresh storage and caches it again on completion.
@@ -1056,9 +1051,11 @@ mod tests {
         done2.completed();
         drop(buf2);
         assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(pool.has_cached());
+        assert!(pool.try_has_cached());
         assert_eq!(pool.cached_bytes(), 0x8000);
 
-        assert_eq!(pool.try_drain(), 0x8000);
+        assert_eq!(pool.drain(), 0x8000);
         assert_eq!(drops.load(Ordering::Acquire), 2);
         assert!(!pool.has_cached());
         Ok(())
