@@ -684,8 +684,33 @@ static void isp_test_pm_async_resume(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_isp_resume(dev), 0);
 	flush_work(&isp->resume_work);
 	KUNIT_EXPECT_EQ(test, r->runs, 0);
+
+	/*
+	 * So does the firmware cycle after a cold restore, whether a stream ran
+	 * across the hibernation or not: its work restarts that stream.
+	 */
+	for (unsigned int i = 0; i < 2; i++) {
+		if (i)
+			clear_bit(ISP_STATE_SLEEPING, &isp->state);
+		r->runs = 0;
+		isp->pm_post_armed = true;
+		isp->fw_restore_cycle = true;
+		KUNIT_EXPECT_EQ(test, apple_isp_resume(dev), 0);
+		apple_isp_pm_notify(&isp->pm_nb, PM_POST_HIBERNATION, NULL);
+		flush_work(&isp->resume_work);
+		KUNIT_EXPECT_EQ_MSG(test, r->runs, 0, "stream %u", !i);
+		apple_isp_pm_post_notify(&isp->pm_post_nb, PM_POST_HIBERNATION, NULL);
+		flush_work(&isp->resume_work);
+		KUNIT_EXPECT_EQ_MSG(test, r->runs, 1, "stream %u", !i);
+	}
+
+	/* Without an ANE peer the cycle runs right after the resume. */
 	isp->ane = NULL;
-	clear_bit(ISP_STATE_SLEEPING, &isp->state);
+	r->runs = 0;
+	KUNIT_EXPECT_EQ(test, apple_isp_resume(dev), 0);
+	flush_work(&isp->resume_work);
+	KUNIT_EXPECT_EQ(test, r->runs, 1);
+	isp->fw_restore_cycle = false;
 
 	/* Sleep-stopped resident firmware clears fw_sleep_stopped via resume_work. */
 	isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
