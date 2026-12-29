@@ -1474,6 +1474,7 @@ static int mt_hif_tx_idle(struct mt7932 *m)
  */
 static int mt_hif_restart(struct mt7932 *m)
 {
+	unsigned long flags;
 	bool wow;
 	int ret;
 
@@ -1509,6 +1510,10 @@ static int mt_hif_restart(struct mt7932 *m)
 		mt_dma_stop(m);
 		return ret;
 	}
+	/* Packets get their full time to come back again after the sleep. */
+	spin_lock_irqsave(&m->data_lock, flags);
+	m->tx_progress = jiffies;
+	spin_unlock_irqrestore(&m->data_lock, flags);
 	WRITE_ONCE(m->hif_suspended, false);
 	/* What arrived or was asked for while stopped, now that it can run. */
 	if (READ_ONCE(m->cal_request_count))
@@ -1731,6 +1736,8 @@ static void mt_idle_finish(struct mt7932 *m, bool present)
 	spin_lock_irqsave(&m->response_lock, flags);
 	m->idle.match_enabled = false;
 	spin_lock(&m->data_lock);
+	/* Packets get their full time to come back again after the sleep. */
+	m->tx_progress = jiffies;
 	WRITE_ONCE(m->idle.filtering, false);
 	spin_unlock(&m->data_lock);
 	if (!present) {
