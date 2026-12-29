@@ -21,39 +21,34 @@
 	};
 };
 
-&{/soc} {
-	pmgr_nub: power-management@388280000 {
-		compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
-		reg = <3 0x88280000 0 0x4000>;
-		#address-cells = <1>;
-		#size-cells = <1>;
-
-		ps_nub_spmi_a0: power-controller@70 {
-			compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-			reg = <0x70 4>;
-			#power-domain-cells = <0>;
-			#reset-cells = <0>;
-			label = "nub-spmi-a0";
-		};
-
-		ps_atc0_usb_aon: power-controller@c8 {
-			compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-			reg = <0xc8 4>;
-			#power-domain-cells = <0>;
-			#reset-cells = <0>;
-			label = "atc0-usb-aon";
-		};
-
-		ps_atc0_usb: power-controller@d0 {
-			compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-			reg = <0xd0 4>;
-			#power-domain-cells = <0>;
-			#reset-cells = <0>;
-			power-domains = <&ps_atc0_common>, <&ps_atc0_usb_aon>;
-			label = "atc0-usb";
-		};
+&pmgr_nub {
+	ps_nub_spmi_a0: power-controller@70 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x70 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "nub-spmi-a0";
 	};
 
+	ps_atc0_usb_aon: power-controller@c8 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc0-usb-aon";
+	};
+
+	ps_atc0_usb: power-controller@d0 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xd0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_atc0_common>, <&ps_atc0_usb_aon>;
+		label = "atc0-usb";
+	};
+};
+
+&{/soc} {
 	nub_spmi_a0: spmi@388908000 {
 		compatible = "apple,t8142-spmi";
 		reg = <3 0x88908000 0 0x4000>,
