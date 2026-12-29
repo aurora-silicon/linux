@@ -158,6 +158,9 @@ impl Drop for AuroraPlatformData<'_> {
         self.fw.set_cooling_ctx(core::ptr::null_mut());
         self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
+        #[cfg(CONFIG_APPLE_PMP_REPORT)]
+        // SAFETY: process context on unbind after `fw.shutdown()` has cleared in-flight work.
+        unsafe { bindings::apple_pmp_agx_activity_release(); }
     }
 }
 
@@ -1000,6 +1003,10 @@ impl platform::Driver for AuroraPlatformDriver {
                     )
                 })
                 .ok();
+            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+            // SAFETY: process context right before returning bound `AuroraPlatformData`,
+            // whose `Drop` calls `apple_pmp_agx_activity_release()`.
+            unsafe { bindings::apple_pmp_agx_activity_resume(); }
             Ok(AuroraPlatformData {
                 post_suspend,
                 _drm_dev: drm_aref,
