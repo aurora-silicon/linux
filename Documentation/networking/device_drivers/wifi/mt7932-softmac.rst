@@ -75,7 +75,7 @@ With the headers of the running kernel installed, and its sources in
         make -C /lib/modules/$(uname -r)/build \
              M=$PWD/linux/drivers/net/wireless/mediatek/mt7932 modules
 
-The module is ``softmac/mt7932-softmac.ko`` in that directory. The sources
+The module is ``mt7932-softmac.ko`` in that directory. The sources
 have to be those of the running kernel, except for your own change.
 
 The limits above are in the source. Whoever changes them is responsible for
