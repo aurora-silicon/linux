@@ -1960,11 +1960,18 @@ pub(crate) fn encode_classic_fs_v26_for(
             d 0x68 => pkt.isp_merge_upper_x, d 0x6c => pkt.isp_merge_upper_y,
         );
     }
+    let partial_zls = crate::v27_2_render::partial_zls_control_raw(
+        pkt.zls_ctrl,
+        pkt.depth_base,
+        pkt.depth_comp_base,
+        pkt.stencil_base,
+        pkt.stencil_comp_base,
+    );
     wr!(w;
         d 0x78 => geo.tiles, q 0x780 => p.fs_work_gva + 0x80, w 0x788 => count,
         w 0x78a => count * 12, q 0x7a0 => pkt.isp_dbias_base, q 0x7b0 => pkt.isp_scissor_base,
         q 0x7c0 => pkt.isp_oclqry_base, q 0x8f8 => pkt.bg.rsrc_spec, q 0x900 => bg_va,
-        q 0x928 => pkt.partial_bg.rsrc_spec, q 0x930 => pbg_va, q 0x938 => pkt.zls_ctrl,
+        q 0x928 => pkt.partial_bg.rsrc_spec, q 0x930 => pbg_va, q 0x938 => partial_zls,
         q 0x940 => ZLS_MASK, q 0x948 => pkt.depth_base,
         q 0x950 => u64::from(pkt.depth_stride_bytes),
         q 0x958 => u64::from(pkt.depth_comp_stride_bytes), q 0x960 => pkt.depth_base,

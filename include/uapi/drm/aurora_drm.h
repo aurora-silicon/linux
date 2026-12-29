@@ -278,6 +278,17 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE	= 1ULL << 31,
 };
 
+/* Bit 32 is reserved for DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS. */
+/*
+ * DRM_AURORA_FEAT_PARTIAL_ZLS_STORE: the kernel preserves attached depth and
+ * stencil planes across firmware tiler-heap overflow (partial) renders even
+ * when the render packet's zls_ctrl clears Z_STORE/S_STORE or Z_LOAD/S_LOAD
+ * (for example STORE_OP_DONT_CARE or LOAD_OP_CLEAR). Unsplit renders execute
+ * with the caller's zls_ctrl untouched. Defined after enum
+ * drm_aurora_feat_compat_flags so the enum keeps its 32-bit type.
+ */
+#define DRM_AURORA_FEAT_PARTIAL_ZLS_STORE		((1ULL) << 33)
+
 enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_CLASSIC		= 1, /* M3 Pro, M4 (firmware 27.2) */
 	DRM_AURORA_TIER_SKSM_HAL200	= 2, /* A18 Pro */

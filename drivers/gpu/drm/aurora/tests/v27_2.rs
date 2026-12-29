@@ -2895,4 +2895,189 @@ mod suite {
             );
         }
     }
+
+    #[test]
+    fn test_tier3_partial_zls_control() {
+        use v27_2_abi::{FRAGMENT_STREAM_BYTES, G14X_FRAGMENT_REGISTERS, RENDER_G14G, RENDER_G14X};
+        use v27_2_render::{
+            encode_fragment, Common, GpuFamily, QueueInfo, RenderParams, RenderPrep, SceneRefs,
+            TileInfo, TilingParams, UscStage, ZlsBuffer, EMPTY_ATTACHMENTS,
+        };
+        const Z_COMP: u64 = (1 << 2) | (1 << 6);
+        const S_COMP: u64 = (1 << 4) | (1 << 8);
+        const Z_XFER: u64 = (1 << 15) | (1 << 19);
+        const S_XFER: u64 = (1 << 14) | (1 << 18);
+        const Z_TILE: u64 = (1 << 1) | (1 << 5);
+        const S_TILE: u64 = (1 << 3) | (1 << 7);
+        const Z_D16: u64 = 2 << 25;
+
+        let common = Common {
+            cmd_va: 0xfa00_1000_0000,
+            stream_va: 0xfa00_2000_0000,
+            tracking: 0xfa00_3000_0000,
+            timestamps: 0xfa00_4000_0000,
+            context: 7,
+            sequence: 0x100,
+            stamp_value: 0x42,
+        };
+        let queue = QueueInfo {
+            queue: 0xfa00_5000_0000,
+            stamp: 0xfa00_6000_0000,
+            fw_stamp: 0xfa00_7000_0000,
+            slot: 5,
+        };
+        let tile = TileInfo {
+            params: TilingParams { x_max: 639, y_max: 479, ..Default::default() },
+            utile_width: 32,
+            utile_height: 32,
+            tiles_x: 20,
+            tiles_y: 15,
+            tiles: 300,
+            tiles_per_mtile_x: 5,
+            tiles_per_mtile_y: 4,
+            utiles_per_mtile_x: 5,
+            utiles_per_mtile_y: 4,
+            tpc_size: 0x4000,
+            meta1_blocks: 5,
+            meta1_layer_stride: 2,
+        };
+        let mut cmd = kbuf!(0x1400);
+        let mut stream = kbuf!(FRAGMENT_STREAM_BYTES);
+
+        let cases = [
+            /* CLEAR + DONT_CARE uncompressed D32/S8 with twiddled tiling: main keeps 0 load/store,
+             * JP3 forces Z_STORE|Z_LOAD|S_STORE|S_LOAD and leaves compress bits clear. */
+            (Z_TILE | S_TILE, 0x30_0000_0000u64, 0u64, 0x32_0000_0000u64, 0u64,
+             Z_TILE | S_TILE | Z_XFER | S_XFER),
+            /* CLEAR + DONT_CARE compressed D16 + compressed S8 (caller omits compress bits):
+             * JP3 forces bits 2/6 and 4/8 (never flipping bit 3 S_LOAD_TILING) + load/store. */
+            (Z_D16, 0x30_0000_0000, 0x31_0000_0000, 0x32_0000_0000, 0x33_0000_0000,
+             Z_D16 | Z_XFER | Z_COMP | S_XFER | S_COMP),
+            /* Caller sets compress bits matching compressed buffers with CLEAR + DONT_CARE. */
+            (Z_COMP | S_COMP, 0x30_0000_0000, 0x31_0000_0000, 0x32_0000_0000, 0x33_0000_0000,
+             Z_XFER | Z_COMP | S_XFER | S_COMP),
+            /* Stale compress bits with compression_base == 0 are cleared in JP3. */
+            (Z_COMP | S_COMP, 0x30_0000_0000, 0, 0x32_0000_0000, 0, Z_XFER | S_XFER),
+            /* Absent depth (base == 0) must not force any depth store/load/compress bits. */
+            (0, 0, 0, 0x32_0000_0000, 0x33_0000_0000, S_XFER | S_COMP),
+            /* Absent stencil (base == 0) must not force any stencil store/load/compress bits. */
+            (Z_TILE, 0x30_0000_0000, 0x31_0000_0000, 0, 0, Z_TILE | Z_XFER | Z_COMP),
+            /* Neither depth nor stencil attached: JP3 leaves zls_control untouched. */
+            (0, 0, 0, 0, 0, 0),
+        ];
+
+        for family in [GpuFamily::G13, GpuFamily::G14, GpuFamily::G14X] {
+            let prep = RenderPrep {
+                scene: SceneRefs { slot: 3, ..Default::default() },
+                tile,
+                scene27_va: 0xfa00_9000_0000,
+                control_word_va: (family == GpuFamily::G14X).then_some(0xfa00_9100_0000),
+                info_va: 0xfa00_9200_0000,
+                aux_fb_va: 0xfa00_9300_0000,
+                usc_base: 0x10_0000_0000,
+                family,
+                layout: match family {
+                    GpuFamily::G13 | GpuFamily::G14 => &RENDER_G14G,
+                    GpuFamily::G14X => &RENDER_G14X,
+                },
+                tiling_control: 0xa040 | v27_2_render::TILECTL_DISABLE_CLUSTERING,
+                core_masks: [0xffff, 0],
+            };
+            let frag = &prep.layout.fragment;
+            let jp3_off = ok!(frag.at(0x650));
+            eqs!(jp3_off => if family == GpuFamily::G14X { 0x938 } else { 0x650 });
+
+            for &(zls, db, dcb, sb, scb, want_jp3) in &cases {
+                let render = RenderParams {
+                    width: 640,
+                    height: 480,
+                    layers: 1,
+                    samples: 4,
+                    sample_size: 4,
+                    utile_width: 32,
+                    utile_height: 32,
+                    zls_control: zls,
+                    background: UscStage { resource_spec: 0x11, usc: 0x3000 },
+                    end_of_tile: UscStage { resource_spec: 0x22, usc: 0x4000 },
+                    partial_background: UscStage { resource_spec: 0x33, usc: 0x5000 },
+                    partial_end_of_tile: UscStage { resource_spec: 0x44, usc: 0x6000 },
+                    depth: ZlsBuffer {
+                        base: db,
+                        stride: 0x1000,
+                        compression_base: dcb,
+                        compression_stride: 0x200,
+                    },
+                    stencil: ZlsBuffer {
+                        base: sb,
+                        stride: 0x800,
+                        compression_base: scb,
+                        compression_stride: 0x100,
+                    },
+                    ..Default::default()
+                };
+                cmd.fill(0);
+                stream.fill(0);
+                checks!(encode_fragment(
+                    &mut cmd,
+                    &mut stream,
+                    &common,
+                    &queue,
+                    0xfa00_b000_0000,
+                    &render,
+                    &prep,
+                    [0, 0],
+                    &EMPTY_ATTACHMENTS,
+                )
+                .is_ok());
+
+                /* Main pass (JP1 +0xd8 on G13/G14, reg 0x15319 on G14X) keeps caller zls_control. */
+                match frag.registers {
+                    None => {
+                        eqs!(rd64(&cmd, 0xd8) => zls);
+                    }
+                    Some(list) => {
+                        let idx = ok!(G14X_FRAGMENT_REGISTERS.iter().position(|&r| r == 0x15319));
+                        eqs!(rd64(&cmd, list + idx * 12 + 4) => zls);
+                    }
+                }
+                /* JP3 +0x650 (G13/G14) / +0x938 (G14X) forces partial-render preservation. */
+                eqs!(rd64(&cmd, jp3_off) => want_jp3);
+                /* Verify bit 3 (S_LOAD_TILING) was never flipped unless caller set it. */
+                eqs!((rd64(&cmd, jp3_off) >> 3) & 1 => (zls >> 3) & 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_partial_zls_store_feature_tiers() {
+        const BIT: u64 = uapi::DRM_AURORA_FEAT_PARTIAL_ZLS_STORE as u64;
+        const PRIOR: u64 =
+            (1u64 << 32) - 1 | (1u64 << 32); /* bits 0..=31 enum + bit 32 COMPUTE_TA_BARRIERS */
+        eqs!(BIT => 1u64 << 33, BIT & PRIOR => 0);
+
+        let (mut tier3, mut classic, mut hal200, mut hal300_400) = (0usize, 0usize, 0usize, 0usize);
+        for spec in &chip::CHIPS {
+            if spec.is_tier3() {
+                tier3 += 1;
+            } else if spec.is_classic() {
+                classic += 1;
+            } else if spec.cmd_abi == chip::CmdAbi::SksmHal200 {
+                hal200 += 1;
+            } else {
+                checks!(matches!(
+                    spec.cmd_abi,
+                    chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400
+                ));
+                hal300_400 += 1;
+            }
+            eqs!(
+                spec.partial_zls_store() => true,
+                file::partial_zls_store_feat(spec) => BIT,
+            );
+        }
+        checks!(tier3 >= 8, classic >= 6, hal200 >= 3, hal300_400 >= 7);
+        for id in [0x8103, 0x8112, 0x6020, 0x6030, 0x8132, 0x8140, 0x6050, 0x8152] {
+            eqs!(file::partial_zls_store_feat(ok!(chip::lookup_by_id(id))) => BIT);
+        }
+    }
 }

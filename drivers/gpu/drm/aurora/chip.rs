@@ -1738,6 +1738,19 @@ impl ChipSpec {
         }
     }
 
+    /// Whether partial renders (tiler-heap overflow splits) force depth/stencil store+load
+    /// preservation for attached planes even when the main pass's `zls_ctrl` omits them
+    /// (`DRM_AURORA_FEAT_PARTIAL_ZLS_STORE`): Tier 3 (`v27_2_render::partial_zls_control`),
+    /// Classic (`cmd::encode_classic_fs_v26` JP3 `0x938`), and SKSM HAL200/HAL300/HAL400
+    /// (`cmd::encode_sksm_render_g17p` / `cmd::encode_sksm_render_m5`).
+    #[inline]
+    pub(crate) const fn partial_zls_store(&self) -> bool {
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic_or_tier3(),
+            CmdAbi::SksmHal200 | CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
+    }
+
     /// Idle reclaim needs a drain check for every engine using the VM.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {

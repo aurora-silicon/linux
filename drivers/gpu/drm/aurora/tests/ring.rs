@@ -1920,4 +1920,56 @@ mod suite {
         checks!(tickets[1].is_none(), j_next.ended());
         checks!(adm.exclusive(4, &j4, Job::ended).is_none());
     }
+
+    #[test]
+    fn test_tier3_zls_store_dont_care_admission() {
+        let base = uapi::drm_aurora_pkt_render {
+            width_px: 1920,
+            height_px: 1080,
+            layers: 1,
+            samples: 4,
+            sample_size_bytes: 4,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000,
+            depth_base: 0x10_2000_0000,
+            depth_comp_base: 0x10_2100_0000,
+            stencil_base: 0x10_3000_0000,
+            stencil_comp_base: 0x10_3100_0000,
+            ..Default::default()
+        };
+
+        /* Every Tier 3 family (G13, G14G, G14X) admits STORE_OP_DONT_CARE (z_store=0, s_store=0)
+         * and LOAD_OP_CLEAR (z_load=0, s_load=0) for both uncompressed and compressed planes. */
+        let valid_zls = [
+            0u64,                                                    /* CLEAR + DONT_CARE D32/S8 */
+            (1 << 1) | (1 << 5) | (1 << 3) | (1 << 7),               /* twiddled, CLEAR + DONT_CARE */
+            (1 << 2) | (1 << 6) | (1 << 4) | (1 << 8),               /* compressed, CLEAR + DONT_CARE */
+            (1 << 15) | (1 << 14),                                   /* LOAD + DONT_CARE */
+            (2 << 25) | (1 << 2) | (1 << 6),                         /* D16 compressed, CLEAR + DONT_CARE */
+        ];
+        let invalid_zls = [
+            1u64 | (1 << 19),        /* bit 0 DEPTH_ONLY refused on Tier 3 */
+            1u64 << 2,               /* Z_COMPRESS_LOAD without Z_COMPRESS_STORE */
+            1u64 << 4,               /* S_COMPRESS_LOAD without S_COMPRESS_STORE */
+            1u64 << 1,               /* Z_LOAD_TILING without Z_STORE_TILING */
+            1u64 << 3,               /* S_LOAD_TILING without S_STORE_TILING */
+        ];
+
+        for id in [0x8103u32, 0x8112, 0x6020] {
+            let spec = ok!(chip::lookup_by_id(id));
+            checks!(spec.is_tier3());
+            let lim = ring::RenderLimits::of(spec);
+            checks!(lim.classic, !lim.zls_depth_only);
+            for zls in valid_zls {
+                let p = uapi::drm_aurora_pkt_render { zls_ctrl: zls, ..base };
+                checks!(pkt_decode_render(&p, &lim).is_ok());
+            }
+            for zls in invalid_zls {
+                let p = uapi::drm_aurora_pkt_render { zls_ctrl: zls, ..base };
+                eqs!(pkt_decode_render(&p, &lim).err() => Some(EINVAL));
+            }
+        }
+    }
 }
