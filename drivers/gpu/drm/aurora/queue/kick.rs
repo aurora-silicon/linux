@@ -1797,8 +1797,11 @@ impl Queue {
                         clpc_poked = false;
                         continue 'retry;
                     }
+                    if !is_compute {
+                        self.vm.note_render();
+                    }
                     if !clpc_poked {
-                        self.fw.poke_clpc();
+                        self.fw.poke_clpc_for(is_compute && !self.vm.has_render());
                         clpc_poked = true;
                     }
                     let has_replay = replay.is_some();

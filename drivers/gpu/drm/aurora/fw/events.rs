@@ -259,6 +259,7 @@ pub(crate) struct FeedDetector {
     streak: AtomicU32,
     pub(super) until: AtomicU64,
     bound_until: AtomicU64,
+    sustained_until: AtomicU64,
     pub(super) active: AtomicBool,
     pub(super) pending: AtomicBool,
     stopping: AtomicBool,
@@ -304,6 +305,7 @@ impl FeedDetector {
             streak: AtomicU32::new(0),
             until: AtomicU64::new(0),
             bound_until: AtomicU64::new(0),
+            sustained_until: AtomicU64::new(0),
             active: AtomicBool::new(false),
             pending: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -475,6 +477,10 @@ impl FeedDetector {
         };
         let ctx_sustained =
             ctx_streak >= Self::STREAK_ON && end.saturating_sub(ctx_run_start) >= self.min_run_ticks;
+        if ctx_sustained {
+            self.sustained_until
+                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
+        }
         let paced = global_prev == 0
             || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
         let pass = end - start;
@@ -549,6 +555,17 @@ impl FeedDetector {
     #[inline]
     pub(crate) fn sustained(&self, now_ns: u64) -> bool {
         self.bound(now_ns) || self.wanted(now_ns)
+    }
+
+    #[inline]
+    pub(crate) fn ctx_sustained(&self, now_ns: u64) -> bool {
+        !self.stopping.load(Ordering::Acquire)
+            && now_ns < self.sustained_until.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn force_full_effort(&self, now_ns: u64) -> bool {
+        self.sustained(now_ns) || self.ctx_sustained(now_ns)
     }
 
     #[inline]
@@ -1022,6 +1039,9 @@ impl Firmware {
                 }
             }
             batch.flush();
+        }
+        if retired != 0 && self.feed.force_full_effort(now_ns) {
+            self.sync_clpc_force_full(now_ns);
         }
         if drained {
             self.maybe_clear_pmp_gpu_busy();
@@ -1547,6 +1567,9 @@ impl Firmware {
                 }
                 self.classic_wake_next_waiter();
             }
+        }
+        if any_retired && self.feed.force_full_effort(now_ns) {
+            self.sync_clpc_force_full(now_ns);
         }
         if !classic && any_retired {
             self.sksm_last_retire_ns.fetch_max(now_ns, Ordering::Release);
