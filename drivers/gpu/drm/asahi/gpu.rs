@@ -82,6 +82,10 @@ use crate::fw::types::{
     U32,
     U64, //
 };
+use crate::pmgr::{
+    clpc_ceiling,
+    ClpcCap, //
+};
 use crate::{
     alloc,
     buffer,
@@ -645,6 +649,8 @@ pub(crate) struct GpuManager {
     dev: AsahiDevRef,
     cfg: &'static hw::HwConfig,
     dyncfg: hw::DynConfig,
+    /// The CLPC's GPU cap, told when `pmgr_active_jobs` leaves or reaches zero.
+    clpc: Option<ClpcCap>,
     pub(crate) initdata: fw::types::GpuObject<fw::initdata::InitData::ver>,
     uat: mmu::Uat,
     /// The firmware's timestamp aperture in the kernel VM, where timestamp buffers are bound.
@@ -1204,9 +1210,10 @@ impl GpuManager::ver {
         dev: &AsahiDrmDevice,
         res: &regs::Resources<'_>,
         cfg: &'static hw::HwConfig,
+        clpc: Option<ClpcCap>,
     ) -> Result<Arc<GpuManager::ver>> {
         let uat = Self::make_uat(dev, cfg)?;
-        let mgr = Self::build_graph(dev, res, cfg, uat, GraphProfile::Native)?;
+        let mgr = Self::build_graph(dev, res, cfg, uat, GraphProfile::Native, clpc)?;
         let rtkit =
             rtkit::RtKit::<GpuManager::ver>::new(dev.as_ref().as_ref(), None, 0, mgr.clone())?;
 
@@ -1229,6 +1236,7 @@ impl GpuManager::ver {
         cfg: &'static hw::HwConfig,
         uat: KBox<mmu::Uat>,
         profile: GraphProfile,
+        clpc: Option<ClpcCap>,
     ) -> Result<Arc<GpuManager::ver>> {
         let dyncfg = Self::make_dyncfg(dev, res, cfg, &uat)?;
         let (private_end, timestamp_range, shared_wc) = match profile {
@@ -1321,7 +1329,7 @@ impl GpuManager::ver {
                 false,
             )?);
 
-        let mut mgr = Self::make_mgr(dev, cfg, dyncfg, uat, alloc, event_manager, initdata,
+        let mut mgr = Self::make_mgr(dev, cfg, dyncfg, clpc, uat, alloc, event_manager, initdata,
                                      timestamp_range)?;
 
         {
@@ -1504,6 +1512,7 @@ impl GpuManager::ver {
         dev: &AsahiDrmDevice,
         cfg: &'static hw::HwConfig,
         dyncfg: KBox<hw::DynConfig>,
+        clpc: Option<ClpcCap>,
         uat: KBox<mmu::Uat>,
         mut alloc: KernelAllocators,
         event_manager: Arc<event::EventManager>,
@@ -1610,6 +1619,7 @@ impl GpuManager::ver {
                 dev: dev.into(),
                 cfg,
                 dyncfg: KBox::<hw::DynConfig>::into_inner(dyncfg),
+                clpc,
                 initdata: KBox::<fw::types::GpuObject<fw::initdata::InitData::ver>>::into_inner(initdata),
                 uat: KBox::<mmu::Uat>::into_inner(uat),
                 timestamp_range,
@@ -2089,15 +2099,31 @@ impl GpuManager::ver {
 
         // Count the job before confirming PMGR rails so concurrent sleep drain
         // never observes zero while `apple_pmgr_gpu_busy_get()` is in flight.
-        self.pmgr_active_jobs.fetch_add(1, Ordering::AcqRel);
+        if self.pmgr_active_jobs.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.report_clpc_activity();
+        }
         match crate::pmgr::GpuBusy::acquire() {
             Ok(busy) => Ok(PmgrBusyGuard {
                 busy: Some(busy),
                 mgr: self.clone(),
             }),
             Err(err) => {
-                self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
+                self.end_pmgr_busy();
                 Err(err)
+            }
+        }
+    }
+
+    /// Tells the CLPC whether any job is on the GPU, after `pmgr_active_jobs` left or reached
+    /// zero. Edges race on different CPUs, so the count is read again after each report: whoever
+    /// reports last reports the current state.
+    fn report_clpc_activity(&self) {
+        let Some(clpc) = &self.clpc else { return };
+        loop {
+            let active = self.pmgr_active_jobs.load(Ordering::Acquire) != 0;
+            clpc.set_active(active);
+            if (self.pmgr_active_jobs.load(Ordering::Acquire) != 0) == active {
+                return;
             }
         }
     }
@@ -3339,8 +3365,23 @@ impl GpuManager for GpuManager::ver {
             timeout = 5000;
         }
 
+        // The CLPC's cap as a performance ceiling, never below the base state. A change takes
+        // effect at the next submission.
+        let ceiling = self.clpc.as_ref().map(|clpc| {
+            let pwr = &self.dyncfg.pwr;
+            let (level, max_level) = clpc.level();
+            100 * clpc_ceiling(pwr.perf_max_pstate, level, max_level)
+                .max(pwr.perf_base_pstate)
+                .min(pwr.perf_max_pstate)
+        });
+
         self.initdata.globals.with(|raw, _inner| {
             raw.idle_off_delay_ms.store(timeout, Ordering::Relaxed);
+            if let Some(ceiling) = ceiling {
+                raw.max_pstate_scaled.store(ceiling, Ordering::Relaxed);
+                raw.max_pstate_scaled_2.store(ceiling, Ordering::Relaxed);
+                raw.max_pstate_scaled_3.store(ceiling, Ordering::Relaxed);
+            }
         });
     }
 
@@ -3732,7 +3773,9 @@ impl GpuManagerPriv for GpuManager::ver {
     }
 
     fn end_pmgr_busy(&self) {
-        self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
+        if self.pmgr_active_jobs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.report_clpc_activity();
+        }
     }
 
     fn end_sleep_admit(&self) {

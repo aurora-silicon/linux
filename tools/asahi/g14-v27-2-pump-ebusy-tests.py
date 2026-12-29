@@ -59,7 +59,7 @@ def extract_line(source, prefix):
 def build_harness(mutation=None):
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
     abi = (ASAHI / 'g14_v27_2_abi.rs').read_text()
-    clpc_ceiling_fn = extract_item(abi, 'pub(crate) const fn clpc_ceiling(')
+    clpc_ceiling_fn = extract_item((ASAHI / 'pmgr.rs').read_text(), 'pub(crate) const fn clpc_ceiling(')
     v27_2_src = (ASAHI / 'gpu/v27_2.rs').read_text()
 
     # Structural assertions on production sources.
@@ -1145,6 +1145,7 @@ impl DelayedWork {{
 
 use g14_v27_2_abi::Stopped;
 {extract_item(g14_src, 'fn latch_guilty(')}
+{clpc_ceiling_fn}
 
 mod g14_v27_2_abi {{
     {extract_item(abi, 'pub(crate) enum Stopped')}
@@ -1152,7 +1153,6 @@ mod g14_v27_2_abi {{
     {extract_line(abi, 'pub(crate) const QUARANTINE_LIMIT:')}
     {extract_item(abi, 'pub(crate) const fn quarantine_fits(')}
     {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
-{clpc_ceiling_fn}
     pub const USAGE_IDLE_NS: i64 = 100_000_000;
     {extract_item(abi, 'pub(crate) struct TickWatch', attributes=True)}
     {extract_item(abi, 'impl TickWatch')}
@@ -1222,7 +1222,7 @@ struct RenderFlight {{
 }}
 
 
-/// The CLPC low-power GPU cap (`ClpcCap` in g14_v27_2.rs), with its level set by the test.
+/// The CLPC low-power GPU cap (`ClpcCap` in pmgr.rs), with its level set by the test.
 struct ClpcCap {{
     active: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
