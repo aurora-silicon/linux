@@ -299,6 +299,9 @@ def main():
     adapter_step_ms = re.search(r'^#define APPLE_CLPC_ADAPTER_STEP_MS\s.*$', source, re.M).group(0)
     busy_pct = re.search(r'^#define APPLE_CLPC_BUSY_PCT\s.*$', source, re.M).group(0)
     busy_pct += '\n' + '\n'.join(re.findall(r'^#define APPLE_CLPC_IDLE_\w+\s.*$', source, re.M))
+    hold_params = '\n'.join(re.findall(
+        r'^#define APPLE_CLPC_(?:HOLD_INITIAL_MS|HOLD_STEP_MS|HEAVY_STREAK)\s.*$',
+        source, re.M))
     types = '\n'.join(item(source, s) + ';' for s in [
         'struct apple_clpc_hw {', 'struct apple_clpc_vote {', 'struct apple_clpc_idle_timer {'])
     tables = '\n'.join(item(source, 'static const struct apple_clpc_hw ' + n + ' =') + ';'
@@ -380,7 +383,9 @@ def main():
         'static unsigned long apple_clpc_slow_delay(',
         'static unsigned int apple_clpc_cpu_state(',
         'static unsigned int apple_clpc_busy_since(',
+        'static void apple_clpc_cluster_update_sustained(',
         'static void apple_clpc_cluster_step(',
+        'static unsigned int apple_clpc_cluster_level(',
         'static unsigned long apple_clpc_idle_step(',
         'static void apple_clpc_idle_timer_fn(',
         'static void apple_clpc_seed_wake(',
@@ -463,7 +468,7 @@ enum apple_clpc_rail { APPLE_CLPC_DCS, APPLE_CLPC_SOC, APPLE_CLPC_RAILS };
 ''' + types + r'''
 struct apple_clpc_ane;
 struct apple_clpc_gpu {
- int lock; bool active; u64 updated_ns; atomic64_t sequence;
+ int lock; bool active; u64 updated_ns; atomic64_t sequence, submissions;
  unsigned int busy; bool busy_valid; unsigned int level; unsigned long level_since;
  void *wake, *clpc_work; unsigned int power_mw;
  unsigned long wake_delay; bool wake_armed;
@@ -476,7 +481,8 @@ struct apple_clpc_ane { int lock; bool active, pending; };
 struct apple_clpc_cluster {
  unsigned long cpus[1];
  u32 capacity_dmips;
- unsigned int busy, streak, level;
+ unsigned int busy, streak, heavy_streak, level;
+ bool sustained, full_hold;
  unsigned int request[APPLE_CLPC_RAILS];
  unsigned int max_khz;
  unsigned int adapter_khz;
@@ -591,7 +597,7 @@ static void apple_clpc_queue_ex(struct apple_clpc *c, bool idle, unsigned long s
 }
 #define READ_ONCE(x) (x)
 static void apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
-''' + dense_samples + '\n' + reasons + '\n' + gpu_down + '\n' + power_ms + '\n' + adapter_step_ms + '\n' + busy_pct + '\n' + tables + '\n' + methods + '\n' + t6041_dt + r'''
+''' + dense_samples + '\n' + reasons + '\n' + gpu_down + '\n' + power_ms + '\n' + adapter_step_ms + '\n' + busy_pct + '\n' + hold_params + '\n' + tables + '\n' + methods + '\n' + t6041_dt + r'''
 // Apply DT GPU busy-share properties through the driver's parsers: the CPU map
 // stays untouched, valid GPU states/thresholds populate the ladder, states
 // above the compatible table's rail maximum are rejected, and any malformed
@@ -1161,17 +1167,58 @@ static void check_t8140_sustain(void) {
  struct apple_clpc c={.hw=&apple_clpc_hw_t8140,.has_pmc=true,.agent=1,.mask=3,
 		      .max_capacity_dmips=1024};
  struct apple_clpc_cluster cl={.capacity_dmips=712};
+ struct apple_clpc_cluster p_cl={.capacity_dmips=1024};
+ unsigned int i;
  assert(c.hw->sustain == 3);
- assert(c.hw->e_cluster_max_capacity == 0);
- /* Lower-half bursts need 3 consecutive busy samples to lift DCS. */
+ assert(c.hw->e_cluster_max_capacity == 720);
+ assert(c.hw->stepped_hold && c.hw->min_freq_q0 &&
+	c.hw->e_cluster_sustained_promote && c.hw->sustained_q2_dcs == 3);
+ /* Uncapped min-OPP E-cluster (816/2424 MHz = 33%) maps to quartile 0. */
+ assert(apple_clpc_cluster_level(&apple_clpc_hw_t8140, 816000, 816000, 2424000, 2424000) == 0);
+ assert(apple_clpc_cluster_level(&apple_clpc_hw_t8140, 816000, 816000, 816000, 2424000) == 33);
+ assert(apple_clpc_cluster_level(&apple_clpc_hw_t6040, 816000, 816000, 2424000, 2424000) == 33);
+ /* Lower-half E-cluster bursts need 3 samples and map to DCS 1 (q=0 stays 0). */
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
- apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 2);
- assert(cl.request[APPLE_CLPC_SOC] == 0);
- /* Top-quartile burst on T8140's 4-core E-cluster lifts on the first busy sample. */
- cl.streak = 0;
- apple_clpc_cluster_step(&c, &cl, 80, 75);
- assert(cl.request[APPLE_CLPC_DCS] == 4 && cl.request[APPLE_CLPC_SOC] == 0);
+ apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 1);
+ assert(cl.request[APPLE_CLPC_SOC] == 0 && !cl.full_hold);
+ /* Brief top-quartile E-cluster burst needs 3 samples and starts at DCS 3. */
+ memset(&cl, 0, sizeof(cl));
+ cl.capacity_dmips = 712;
+ for (i = 1; i <= APPLE_CLPC_HEAVY_STREAK; i++) {
+  apple_clpc_cluster_step(&c, &cl, 80, 75);
+  if (i < 3)
+   assert(cl.request[APPLE_CLPC_DCS] == 0 && !cl.full_hold);
+  else if (i < APPLE_CLPC_HEAVY_STREAK)
+   assert(cl.request[APPLE_CLPC_DCS] == 3 && !cl.full_hold);
+  else
+   assert(cl.request[APPLE_CLPC_DCS] == 4 && cl.full_hold && cl.sustained);
+  assert(cl.request[APPLE_CLPC_SOC] == 0);
+ }
+ /* Sustained q=2 promotes to DCS 3 + full hold. */
+ apple_clpc_cluster_step(&c, &cl, 80, 60);
+ assert(cl.request[APPLE_CLPC_DCS] == 3 && cl.full_hold);
+ /* Top-quartile P-cluster burst still lifts to DCS 4 + full hold on sample 1. */
+ apple_clpc_cluster_step(&c, &p_cl, 80, 75);
+ assert(p_cl.request[APPLE_CLPC_DCS] == 4 && p_cl.request[APPLE_CLPC_SOC] == 0 && p_cl.full_hold);
+ /* Non-peak CPU vote decays via stepped_hold (12 ms flat, -1 every 8 ms). */
+ cluster_live = false; read_error = vote_error = 0; pmgr_status = 0; published = ~0u;
+ c.nr_clusters = 1;
+ c.clusters[0].request[APPLE_CLPC_DCS] = 3;
+ c.clusters[0].full_hold = false;
+ jiffies = 100; apple_clpc_sample(&c); assert(published == 3 && c.last_reason == 1);
+ c.clusters[0].request[APPLE_CLPC_DCS] = 0;
+ jiffies = 108; apple_clpc_sample(&c); assert(published == 3 && c.last_reason == 16);
+ jiffies = 112; apple_clpc_sample(&c); assert(published == 2 && c.last_reason == 16);
+ jiffies = 120; apple_clpc_sample(&c); assert(published == 1 && c.last_reason == 16);
+ jiffies = 128; apple_clpc_sample(&c); assert(published == 0 && queued_idle);
+ /* Full-hold CPU vote stays flat for the entire 32 ms hold window. */
+ c.clusters[0].request[APPLE_CLPC_DCS] = 4;
+ c.clusters[0].full_hold = true;
+ jiffies = 200; apple_clpc_sample(&c); assert(published == 4 && c.last_reason == 1);
+ c.clusters[0].request[APPLE_CLPC_DCS] = 0;
+ jiffies = 228; apple_clpc_sample(&c); assert(published == 4 && c.last_reason == 16);
+ jiffies = 232; apple_clpc_sample(&c); assert(published == 0 && queued_idle);
 }
 
 static void check_t8140(void) {
@@ -1196,24 +1243,34 @@ static void check_t8140(void) {
 }
 // Dense light work: graphics powers off between submissions, so it never
 // streams, but 2+ submissions in each of 4 periods earn the GPU floor.
+// Isolated active+idle edges inside one period advance sequence by 2 but
+// must not trigger dense detection.
 static void check_t8140_dense(void) {
  struct apple_clpc_gpu gpu={0};
  struct apple_clpc c={.hw=&apple_clpc_hw_t8140,.has_pmc=true,.agent=1,.mask=3,.gpu_pmgr=(void *)1,.gpu=&gpu};
  read_error=vote_error=0; pmp_floor=4; pmgr_status=0; published=~0u;
  jiffies=100; apple_clpc_sample(&c); assert(published==0 && queued_idle);
- for (jiffies=104; jiffies<=116; jiffies+=4) {
-  gpu.sequence+=2; apple_clpc_sample(&c);
-  assert(published==(jiffies<116 ? 0 : 0x34));
+ // Repeated isolated active+idle edges never satisfy gpu_dense=2.
+ for (jiffies=104; jiffies<=128; jiffies+=4) {
+  apple_clpc_gpu_set_active(&gpu, true);
+  apple_clpc_gpu_set_active(&gpu, false);
+  apple_clpc_sample(&c);
+  assert(published==0 && c.gpu_dense_streak==0 && !c.gpu_dense_samples);
+ }
+ for (jiffies=132; jiffies<=144; jiffies+=4) {
+  apple_clpc_gpu_note_submissions(&gpu, 2); apple_clpc_sample(&c);
+  assert(published==(jiffies<144 ? 0 : 0x34));
  }
  assert(c.last_reason==8 && c.gpu_dense_samples==1 && !c.gpu_streaming_samples);
- // One sparse period ends the streak; the vote holds, then drops.
- jiffies=120; gpu.sequence+=1; apple_clpc_sample(&c);
+ // One sparse period ends the streak; the GPU vote keeps full 32 ms hold, then drops.
+ jiffies=148; apple_clpc_gpu_note_submissions(&gpu, 1); apple_clpc_sample(&c);
  assert(published==0x34 && c.last_reason==16);
- jiffies=148; apple_clpc_sample(&c); assert(published==0 && queued_idle);
+ jiffies=172; apple_clpc_sample(&c); assert(published==0x34 && c.last_reason==16);
+ jiffies=176; apple_clpc_sample(&c); assert(published==0 && queued_idle);
  // A sample more than one period late does not count as a dense period.
- for (jiffies=152; jiffies<=164; jiffies+=4) { gpu.sequence+=2; apple_clpc_sample(&c); }
+ for (jiffies=180; jiffies<=192; jiffies+=4) { apple_clpc_gpu_note_submissions(&gpu, 2); apple_clpc_sample(&c); }
  assert(published==0x34);
- jiffies=176; gpu.sequence+=40; apple_clpc_sample(&c);
+ jiffies=204; apple_clpc_gpu_note_submissions(&gpu, 40); apple_clpc_sample(&c);
  assert(c.last_reason==16);
 }
 
@@ -1656,8 +1713,16 @@ int main(void) {
             ('q2-needs-full-sustain', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
                                                    'if (q == APPLE_CLPC_LEVELS - 1 && !READ_ONCE(clpc->low_power))')),
             ('t8140-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,', '\t.gpu_demand = true,')),
-            ('t8140-ecluster-cap', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,',
-                                                '\t.e_cluster_max_capacity = 720,\n\t.sustain = 3,\n\t.gpu_demand = true,')),
+            ('t8140-no-ecluster-filter', code.replace('\t.e_cluster_max_capacity = 720,\n\t.sustain = 3,\n\t.gpu_demand = true,',
+                                                      '\t.sustain = 3,\n\t.gpu_demand = true,')),
+            ('t8140-no-ecluster-promote', code.replace('\t.e_cluster_sustained_promote = true,\n',
+                                                       '\t.e_cluster_sustained_promote = false,\n')),
+            ('t8140-no-stepped-hold', code.replace('\t.stepped_hold = true,\n',
+                                                   '\t.stepped_hold = false,\n')),
+            ('t8140-no-min-freq-q0', code.replace('\t.min_freq_q0 = true,\n',
+                                                  '\t.min_freq_q0 = false,\n')),
+            ('t8140-dense-counts-idle', code.replace('if (active)\n\t\tatomic64_add(count, &gpu->submissions);',
+                                                     'atomic64_add(count, &gpu->submissions);')),
             ('t8152-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*',
                                               '\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*')),
             ('t8152-no-idle-on-time', code.replace('\t.sustain = 3,\n\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*',
