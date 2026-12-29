@@ -79,7 +79,7 @@ impl Firmware {
         if self.spec.is_classic_or_tier3() { return; }
         let start = shim::timer_ns();
         while self.sksm_quarantine_waiting.sweep_due() || !self.held_kills.lock().is_empty() {
-            self.reclaim_quarantined_sksm();
+            self.reclaim_quarantined_sksm_inner(false);
             fsleep(Delta::from_millis(TICK_MS));
             if shim::timer_ns().saturating_sub(start) >= LIMIT_NS || !self.is_healthy() { return; }
         }

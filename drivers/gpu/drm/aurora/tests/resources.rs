@@ -1133,4 +1133,96 @@ mod suite {
         );
         checks!(sksm_quarantine_releases_bound_ctx(true, prev_q.is_none()));
     }
+
+    #[test]
+    fn test_sksm_context_page_pte_retention() {
+        for spec in chip::CHIPS.iter() {
+            if spec.is_classic() {
+                for pg in 0..3 {
+                    eqs!(fw::sksm_context_page_pte(spec, pg) => None);
+                }
+            } else if spec.is_m5_family() {
+                for pg in 0..3 {
+                    eqs!(fw::sksm_context_page_pte(spec, pg) => Some(uat::PTE_FW_SHARED_RW));
+                }
+            } else {
+                eqs!(
+                    fw::sksm_context_page_pte(spec, 0) => Some(uat::PTE_FW_SHARED_RW),
+                    fw::sksm_context_page_pte(spec, 1) => Some(uat::PTE_FW_CACHED_RW),
+                    fw::sksm_context_page_pte(spec, 2) => Some(uat::PTE_FW_SHARED_RW),
+                );
+            }
+        }
+        /* G18G (M6, T8152) and T8142 must participate in CachedFamily::Context with WC PTEs. */
+        for id in [0x8142u32, 0x8152] {
+            let spec = ok!(chip::lookup_by_id(id));
+            checks!(spec.is_m5_family());
+            eqs!(
+                fw::sksm_context_page_pte(spec, 0) => Some(uat::PTE_FW_SHARED_RW),
+                fw::sksm_context_page_pte(spec, 1) => Some(uat::PTE_FW_SHARED_RW),
+                fw::sksm_context_page_pte(spec, 2) => Some(uat::PTE_FW_SHARED_RW),
+            );
+        }
+    }
+
+    #[test]
+    fn test_sksm_sched_state_and_held_kill_validation() {
+        use fw::{sksm_held_kill_action as action, HeldKillAction as Act};
+        use queue::SksmSchedState;
+
+        let build = |slot: u8, qids: u128, killed: u32| -> SksmSchedState {
+            let mut raw = [0u8; 0x38];
+            raw[0x01] = slot;
+            raw[0x12..0x1a].copy_from_slice(&(qids as u64).to_le_bytes());
+            raw[0x1a..0x22].copy_from_slice(&((qids >> 64) as u64).to_le_bytes());
+            raw[0x34..0x38].copy_from_slice(&killed.to_le_bytes());
+            SksmSchedState::decode(&raw)
+        };
+
+        let q44 = 1u128 << 44;
+        let q94 = 1u128 << 94;
+
+        let live = build(3, q44, 0);
+        eqs!(live.slot => 3, live.qids => q44, live.killed => 0);
+        checks!(live.kill_valid(q44, 0));
+        eqs!(action(Some(live), q44, 0) => Act::Publish);
+
+        /* High QID in upper 64 bits of u128 decodes and validates properly. */
+        let high = build(7, q44 | q94, 0);
+        eqs!(high.qids => q44 | q94);
+        checks!(high.kill_valid(q44 | q94, 0));
+        eqs!(action(Some(high), q44 | q94, 0) => Act::Publish);
+
+        /* Post-recovery detached scheduler page must never publish ContextKill. */
+        let detached = build(0xff, 0, 0);
+        checks!(!detached.kill_valid(q44, 0));
+        eqs!(action(Some(detached), q44, 0) => Act::Detached);
+
+        /* Already-killed context must not publish a duplicate ContextKill. */
+        let already = build(3, q44, 1);
+        checks!(!already.kill_valid(q44, 0));
+        eqs!(action(Some(already), q44, 0) => Act::AlreadyKilled);
+
+        /* Stale slot=0xff with non-zero qids, recycled/foreign QID, reserved QID 0/1,
+         * empty own qids, or unreadable page must all refuse ContextKill. */
+        let stale_qids = build(0xff, q44, 0);
+        let foreign_listed = build(3, q44 | (1u128 << 45), 0);
+        let reserved_listed = build(3, q44 | 1u128, 0);
+        let no_qids = build(3, 0, 0);
+        checks!(
+            !stale_qids.kill_valid(q44, 0),
+            !foreign_listed.kill_valid(q44, 0),
+            !live.kill_valid(q44, q44),
+            !reserved_listed.kill_valid(q44 | 1u128, 0),
+            !no_qids.kill_valid(q44, 0),
+        );
+        eqs!(
+            action(Some(stale_qids), q44, 0) => Act::RefuseHold,
+            action(Some(foreign_listed), q44, 0) => Act::RefuseHold,
+            action(Some(live), q44, q44) => Act::RefuseHold,
+            action(Some(reserved_listed), q44 | 1u128, 0) => Act::RefuseHold,
+            action(Some(no_qids), q44, 0) => Act::RefuseHold,
+            action(None, q44, 0) => Act::RefuseHold,
+        );
+    }
 }
