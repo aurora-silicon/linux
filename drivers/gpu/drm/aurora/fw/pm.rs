@@ -1155,13 +1155,21 @@ impl Firmware {
         };
         if let Some(prev) = prev {
             shim::clpc_set_power_mw(prev.raw(), 0);
-            shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false);
+            shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false, false);
+            shim::clpc_set_in_flight_cb(prev.raw(), None, core::ptr::null_mut());
             shim::clpc_quiesce(prev.raw());
         }
         {
             let mut st = self.m5_effort.lock();
             st.reset();
             self.m5_effort_fast.invalidate();
+        }
+        if next_raw != 0 {
+            shim::clpc_set_in_flight_cb(
+                next_raw as usize as *mut shim::ClpcCtx,
+                Some(clpc_in_flight_cb),
+                core::ptr::from_ref(self).cast_mut().cast::<c_void>(),
+            );
         }
         self.restore_clpc_effort();
         if next_raw != 0 { self.clpc_raw.store(next_raw, Ordering::Release); }
@@ -1175,7 +1183,12 @@ impl Firmware {
                 if !pol.is_null() {
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(region_c_effort_offset(self.spec)) };
-                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.has_demand_effort());
+                    shim::clpc_set_effort(
+                        cur.raw(),
+                        effort_ptr,
+                        self.spec.has_demand_effort(),
+                        self.spec.has_split_effort_hold(),
+                    );
                 }
             }
         }
@@ -1292,7 +1305,19 @@ impl Firmware {
         self.apply_classic_clpc_busy(action);
     }
 
-    pub(super) fn sksm_clpc_busy_drained(&self) {
+    #[inline]
+    pub(super) fn clpc_poke_seq(&self) -> u64 {
+        if !self.spec.has_split_effort_hold() || self.clpc_raw.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *const shim::ClpcCtx;
+        let seq = if !raw.is_null() { shim::clpc_poke_seq(raw) } else { 0 };
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
+        seq
+    }
+
+    pub(super) fn sksm_clpc_busy_drained(&self, poke_seq: u64) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         let action = {
             let mut p = self.classic_power.lock();
@@ -1310,6 +1335,12 @@ impl Firmware {
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
             action
         };
+        if self.spec.has_split_effort_hold() && self.clpc_raw.load(Ordering::Relaxed) != 0 {
+            self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+            let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+            if !raw.is_null() { shim::clpc_drained(raw, poke_seq); }
+            self.clpc_poking.fetch_sub(1, Ordering::Release);
+        }
         self.apply_classic_clpc_busy(action);
     }
 
@@ -1410,6 +1441,17 @@ impl Firmware {
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
         self.note_m5_thermal_activity();
+    }
+
+    #[inline]
+    pub(crate) fn repoke_clpc_effort(&self) {
+        if !self.spec.has_split_effort_hold() || self.clpc_raw.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() { shim::clpc_repoke_effort(raw); }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
 
     #[inline]
