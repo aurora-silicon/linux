@@ -14701,7 +14701,8 @@ int apple_sleep_register_links(struct module *owner, apple_sleep_links_fn run)
 	if (!apple_sleep_managed_owner() || ultra_phase != ULTRA_PREPARING || !run)
 		return -EINVAL;
 	lockdep_assert_held(&system_transition_mutex);
-	if (ultra_links_run || !try_module_get(owner))
+	/* A notifier can be visible before module initialization succeeds. */
+	if (ultra_links_run || (owner && module_is_coming(owner)) || !try_module_get(owner))
 		return -EBUSY;
 	ultra_links_owner = owner;
 	ultra_links_run = run;

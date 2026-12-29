@@ -453,6 +453,12 @@ struct apple_dpin_binding {
 	typeof(apple_dcp_tb_dp_tunnel) *tunnel; /* owns the provider module reference */
 };
 
+static const struct apple_dpin_binding *
+apple_dpin_from_handoff(struct apple_dp_tunnel_binding *handoff)
+{
+	return container_of(handoff, struct apple_dpin_binding, handoff);
+}
+
 /*
  * The ATC's DP IN adapter blocks ("atcN-dpin0..3" in the Apple device tree).
  * Registers on t8103:
@@ -788,8 +794,7 @@ static bool apple_dpin_request(struct apple_dpin_ctx *c, u64 generation, bool ac
 /* Called by appledrm from DCP's Activate/Deactivate calls. */
 static int apple_dpin_dcp_set_active(void *data, bool active)
 {
-	const struct apple_dpin_binding *binding =
-		container_of((struct apple_dp_tunnel_binding *)data, struct apple_dpin_binding, handoff);
+	const struct apple_dpin_binding *binding = apple_dpin_from_handoff(data);
 	struct apple_dpin_ctx *c = binding->ctx;
 	int ret;
 
@@ -820,8 +825,7 @@ static int apple_dpin_dcp_set_active(void *data, bool active)
 
 bool apple_dp_tunnel_binding_live(void *data)
 {
-	const struct apple_dpin_binding *binding =
-		container_of((struct apple_dp_tunnel_binding *)data, struct apple_dpin_binding, handoff);
+	const struct apple_dpin_binding *binding = apple_dpin_from_handoff(data);
 	struct apple_dpin_ctx *c = binding->ctx;
 
 	guard(mutex)(&c->lock);
@@ -835,8 +839,7 @@ EXPORT_SYMBOL_GPL(apple_dp_tunnel_binding_live);
  */
 static int apple_dpin_sleep_release(struct apple_dp_tunnel_binding *handoff)
 {
-	const struct apple_dpin_binding *binding =
-		container_of(handoff, struct apple_dpin_binding, handoff);
+	const struct apple_dpin_binding *binding = apple_dpin_from_handoff(handoff);
 	struct apple_dpin_ctx *c;
 
 	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
@@ -857,8 +860,7 @@ static int apple_dpin_sleep_release(struct apple_dp_tunnel_binding *handoff)
  */
 int apple_dp_tunnel_binding_call(void *data, int (*call)(void *arg), void *arg)
 {
-	const struct apple_dpin_binding *binding =
-		container_of((struct apple_dp_tunnel_binding *)data, struct apple_dpin_binding, handoff);
+	const struct apple_dpin_binding *binding = apple_dpin_from_handoff(data);
 	struct apple_dpin_ctx *c = binding->ctx;
 
 	guard(mutex)(&c->lock);
