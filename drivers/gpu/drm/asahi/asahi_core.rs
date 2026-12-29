@@ -54,7 +54,6 @@ mod microseq;
 mod mmu;
 mod object;
 mod pgtable;
-#[cfg_attr(not(CONFIG_DRM_ASAHI_G14_V27_2), allow(dead_code))]
 mod pmgr;
 mod queue;
 mod queue_share;

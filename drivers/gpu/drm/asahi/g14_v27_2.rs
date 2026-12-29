@@ -687,7 +687,7 @@ pub(crate) fn start<'a>(
     let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
     let uat = mmu::Uat::new_adopted(&drm, geometry, &window.regions())?;
     let graph = GpuManagerG14V13_5::build_graph(&drm, &resources, cfg, KBox::new(uat, GFP_KERNEL)?,
-                                                gpu::GraphProfile::G14V27_2)?;
+                                                gpu::GraphProfile::G14V27_2, None)?;
     let root = RootV27_2::build(&graph, &board)?;
     let pool = CommandPool::new(&mut gpu::GpuManager::alloc(&*graph), cfg, layout)?;
     // Pre-link the timestamp aperture's tables before the initial boot-time mirror; once
