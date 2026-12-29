@@ -2114,6 +2114,77 @@ static void mca_consumer_be_prepare_rollback_on_activate_fail_test(struct kunit 
 	mca_be_shutdown(play_be_sub, &env->be_dai[0]);
 	KUNIT_EXPECT_FALSE(test, be0->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK]);
 }
+
+/*
+ * On shutdown/clock-release (rollback == false), a multi-BE failover error on
+ * consumer cluster 0 must not return early and skip parking consumer cluster 1
+ * whose last active BE clock just stopped.
+ */
+static void mca_consumer_shutdown_failover_error_parks_remaining_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_cluster *cl0 = &mca->clusters[0];
+	struct mca_cluster *cl1 = &mca->clusters[1];
+	struct clk_init_data init = {
+		.name = "mca-failover-err-clk",
+		.ops = &mca_test_fail_clk_ops,
+	};
+	struct mca_test_clk *fail_clk;
+	int ret;
+
+	/* Both clusters are active gated consumers initially clocked by BE0. */
+	cl0->clk_provider = false;
+	cl0->fmt_set = true;
+	cl0->consumer_prepared = true;
+	cl0->consumer_portmask = BIT(0) | BIT(1);
+	cl0->consumer_syncgen_port = 0;
+	cl0->consumer_parked = false;
+	cl0->syncgen_in_use = BIT(SNDRV_PCM_STREAM_CAPTURE);
+	cl0->consumer_hw_cfg.valid = true;
+	cl0->consumer_hw_cfg.samp_rate = 48000;
+	cl0->consumer_hw_cfg.width = 16;
+	cl0->consumer_hw_cfg.nchannels = 2;
+	cl0->consumer_hw_cfg.bclk_ratio = 64;
+	cl0->consumer_hw_cfg.tdm_slots = 2;
+	cl0->consumer_hw_cfg.tdm_slot_width = 16;
+	cl0->consumer_hw_cfg.tdm_mask = 0x3;
+	cl0->consumer_hw_cfg.portmask = BIT(0) | BIT(1);
+
+	cl1->clk_provider = false;
+	cl1->fmt_set = true;
+	cl1->consumer_prepared = true;
+	cl1->consumer_portmask = BIT(0);
+	cl1->consumer_syncgen_port = 0;
+	cl1->consumer_parked = false;
+	cl1->syncgen_in_use = BIT(SNDRV_PCM_STREAM_CAPTURE);
+	cl1->pd_link = device_link_add(mca->dev, cl1->pd_dev,
+				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+				       DL_FLAG_RPM_ACTIVE);
+	KUNIT_ASSERT_NOT_NULL(test, cl1->pd_link);
+
+	fail_clk = kunit_kzalloc(test, sizeof(*fail_clk), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fail_clk);
+	fail_clk->rate = 1;
+	fail_clk->hw.init = &init;
+	KUNIT_ASSERT_EQ(test, clk_hw_register_kunit(test, NULL, &fail_clk->hw), 0);
+	cl0->clk_parent = clk_hw_get_clk_kunit(test, &fail_clk->hw, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, cl0->clk_parent);
+
+	/* BE0 stops while BE1 stays active: cl0 fails failover, cl1 must still park. */
+	cl0->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK] = false;
+	cl1->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK] = true;
+
+	scoped_guard(mutex, &mca->port_mutex)
+		ret = mca_sync_consumers_locked(mca, false);
+
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, cl0->consumer_parked);
+	KUNIT_EXPECT_EQ(test, cl0->consumer_syncgen_port, -1);
+	KUNIT_EXPECT_TRUE(test, cl1->consumer_parked);
+	KUNIT_EXPECT_EQ(test, cl1->consumer_syncgen_port, -1);
+	KUNIT_EXPECT_NULL(test, cl1->pd_link);
+}
 #endif
 
 static void mca_base_pd_decoupled_from_asoc_rpm_test(struct kunit *test)
@@ -2488,6 +2559,7 @@ static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_consumer_multi_be_syncgen_failover_test),
 #ifdef CONFIG_COMMON_CLK
 	KUNIT_CASE(mca_consumer_be_prepare_rollback_on_activate_fail_test),
+	KUNIT_CASE(mca_consumer_shutdown_failover_error_parks_remaining_test),
 	KUNIT_CASE(mca_fe_hw_params_new_rate_test),
 	KUNIT_CASE(mca_fe_hw_params_other_freed_test),
 	KUNIT_CASE(mca_fe_hw_params_keeps_used_clocks_test),

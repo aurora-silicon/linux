@@ -523,7 +523,7 @@ static bool mca_fe_clocks_in_use_locked(struct mca_cluster *cl)
  * has its hw_params, even if none of its back ends uses the clocks now: its
  * registers could be lost.
  */
-static int mca_sync_consumers_locked(struct mca_data *mca);
+static int mca_sync_consumers_locked(struct mca_data *mca, bool rollback);
 
 static void mca_fe_release_clocks(struct mca_cluster *cl,
 				  struct snd_pcm_substream *substream)
@@ -571,7 +571,7 @@ static void mca_fe_release_clocks(struct mca_cluster *cl,
 			for_each_pcm_streams(stream)
 				mca->clusters[i].clocks_in_use[stream] = false;
 
-	mca_sync_consumers_locked(mca);
+	mca_sync_consumers_locked(mca, false);
 	mca_fe_disable_clocks(cl);
 	/* Do not leave the power-down pending while hw_params writes the registers */
 	pm_runtime_suspend(cl->pd_dev);
@@ -798,10 +798,10 @@ static int mca_sync_consumer_locked(struct mca_cluster *cl)
 	return 0;
 }
 
-static int mca_sync_consumers_locked(struct mca_data *mca)
+static int mca_sync_consumers_locked(struct mca_data *mca, bool rollback)
 {
 	unsigned long activated = 0;
-	int i, ret;
+	int i, ret, first_err = 0;
 
 	lockdep_assert_held(&mca->port_mutex);
 
@@ -811,16 +811,22 @@ static int mca_sync_consumers_locked(struct mca_data *mca)
 
 		ret = mca_sync_consumer_locked(cl);
 		if (ret < 0) {
-			while (--i >= 0)
-				if (activated & BIT(i))
-					mca_consumer_park_locked(&mca->clusters[i]);
-			return ret;
+			if (rollback) {
+				while (--i >= 0)
+					if (i < BITS_PER_LONG && (activated & BIT(i)))
+						mca_consumer_park_locked(&mca->clusters[i]);
+				return ret;
+			}
+			if (!first_err)
+				first_err = ret;
+			continue;
 		}
-		if (was_parked && !cl->consumer_parked)
+		if (rollback && was_parked && !cl->consumer_parked &&
+		    !WARN_ON_ONCE(i >= BITS_PER_LONG))
 			activated |= BIT(i);
 	}
 
-	return 0;
+	return first_err;
 }
 
 static int mca_fe_prepare(struct snd_pcm_substream *substream,
@@ -1513,7 +1519,7 @@ static int mca_be_prepare(struct snd_pcm_substream *substream,
 
 	cl->clocks_in_use[substream->stream] = true;
 
-	ret = mca_sync_consumers_locked(mca);
+	ret = mca_sync_consumers_locked(mca, true);
 	if (ret < 0) {
 		cl->clocks_in_use[substream->stream] = prev_clocks_in_use;
 		if (clocks_enabled && !mca_fe_clocks_in_use_locked(fe_clk_cl))
@@ -1618,7 +1624,7 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 			 * at the earliest (hw_free would be too early).
 			 */
 			cl->clocks_in_use[substream->stream] = false;
-			mca_sync_consumers_locked(mca);
+			mca_sync_consumers_locked(mca, false);
 
 			if (!mca_fe_clocks_in_use_locked(fe_clk_cl))
 				mca_fe_disable_clocks(fe_clk_cl);
@@ -2243,6 +2249,8 @@ static int apple_mca_probe(struct platform_device *pdev)
 	if (resource_size(res) < CLUSTER_STRIDE)
 		return -EINVAL;
 	nclusters = (resource_size(res) - CLUSTER_STRIDE) / CLUSTER_STRIDE + 1;
+	if (nclusters > BITS_PER_TYPE(clusters[0].consumer_portmask) - 1)
+		return -EINVAL;
 
 	mca = devm_kzalloc_flex(&pdev->dev, *mca, clusters, nclusters);
 	if (!mca)
