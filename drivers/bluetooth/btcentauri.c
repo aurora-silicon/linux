@@ -48,7 +48,10 @@
 #define CEN_POLL_GRACE_POLLS 25
 #define CEN_POLL_STEP_POLLS 4
 #define CEN_POLL_CONN_MAX_MS 8
-#define CEN_POLL_IDLE_MAX_MS 50
+#define CEN_POLL_ACTIVE_MAX_MS 50
+#define CEN_POLL_CONNECTABLE_MAX_MS 250
+#define CEN_POLL_QUIET_MAX_MS 1000
+#define CEN_POLL_MAX_SHIFT 10
 
 static bool accept_list;
 module_param(accept_list, bool, 0444);
@@ -900,22 +903,45 @@ static bool cen_has_conns(struct hci_dev *hdev)
 	return active;
 }
 
-static unsigned int cen_poll_delay_ms(unsigned int idle_polls, bool has_conns)
+static unsigned int cen_poll_max_ms(struct hci_dev *hdev)
 {
-	unsigned int max_ms = has_conns ? CEN_POLL_CONN_MAX_MS : CEN_POLL_IDLE_MAX_MS;
+	if (cen_has_conns(hdev))
+		return CEN_POLL_CONN_MAX_MS;
+	if (test_bit(HCI_INQUIRY, &hdev->flags) ||
+	    test_bit(HCI_ISCAN, &hdev->flags) ||
+	    hci_dev_test_flag(hdev, HCI_LE_SCAN) ||
+	    hci_dev_test_flag(hdev, HCI_ADVERTISING) ||
+	    hci_dev_test_flag(hdev, HCI_LE_ADV) ||
+	    hci_dev_test_flag(hdev, HCI_LE_PER_ADV) ||
+	    hci_dev_test_flag(hdev, HCI_PA_SYNC) ||
+	    hci_dev_test_flag(hdev, HCI_DISCOVERABLE) ||
+	    hci_dev_test_flag(hdev, HCI_PERIODIC_INQ) ||
+	    hci_dev_test_flag(hdev, HCI_CMD_PENDING) ||
+	    hci_dev_test_flag(hdev, HCI_USER_CHANNEL))
+		return CEN_POLL_ACTIVE_MAX_MS;
+	if (test_bit(HCI_PSCAN, &hdev->flags) ||
+	    hci_dev_test_flag(hdev, HCI_CONNECTABLE))
+		return CEN_POLL_CONNECTABLE_MAX_MS;
+	return CEN_POLL_QUIET_MAX_MS;
+}
+
+static unsigned int cen_poll_delay_ms(unsigned int idle_polls,
+				      unsigned int max_ms)
+{
 	unsigned int shift, delay_ms;
 
 	if (idle_polls < CEN_POLL_GRACE_POLLS)
 		return 1;
 	shift = (idle_polls - CEN_POLL_GRACE_POLLS) / CEN_POLL_STEP_POLLS + 1;
-	if (shift > 6)
-		shift = 6;
+	if (shift > CEN_POLL_MAX_SHIFT)
+		shift = CEN_POLL_MAX_SHIFT;
 	delay_ms = 1U << shift;
 	return delay_ms > max_ms ? max_ms : delay_ms;
 }
 
 static unsigned int cen_next_poll_delay_ms(struct cen_bt *bt, bool active,
-					   bool work_pending, bool has_conns)
+					   bool work_pending,
+					   unsigned int max_ms)
 {
 	if (work_pending) {
 		bt->idle_polls = 0;
@@ -927,7 +953,7 @@ static unsigned int cen_next_poll_delay_ms(struct cen_bt *bt, bool active,
 	}
 	if (bt->idle_polls < UINT_MAX)
 		bt->idle_polls++;
-	return cen_poll_delay_ms(bt->idle_polls, has_conns);
+	return cen_poll_delay_ms(bt->idle_polls, max_ms);
 }
 
 static void cen_queue_fault_locked(struct cen_bt *bt)
@@ -1107,7 +1133,7 @@ static void cen_poll(struct work_struct *work)
 	 * continuously when no Bluetooth traffic is flowing.
 	 */
 	delay_ms = cen_next_poll_delay_ms(bt, active, cen_work_pending(bt),
-					  cen_has_conns(hdev));
+					  cen_poll_max_ms(hdev));
 	mod_delayed_work(system_power_efficient_wq, &bt->poll,
 			 delay_ms ? msecs_to_jiffies(delay_ms) : 0);
 	goto unlock;
@@ -1552,8 +1578,10 @@ static int cen_status_show(struct seq_file *s, void *unused)
 		   skb_queue_len(&bt->sco_txq), skb_queue_len(&bt->iso_txq),
 		   bt->hdev->sco_mtu, bt->hdev->sco_pkts);
 	seq_printf(s, "messages=%u message_head=%u\n", bt->message_tag, bt->message_head);
-	seq_printf(s, "idle_polls=%u poll_delay_ms=%u\n", bt->idle_polls,
-		   cen_poll_delay_ms(bt->idle_polls, cen_has_conns(bt->hdev)));
+	seq_printf(s, "idle_polls=%u poll_delay_ms=%u poll_max_ms=%u\n",
+		   bt->idle_polls,
+		   cen_poll_delay_ms(bt->idle_polls, cen_poll_max_ms(bt->hdev)),
+		   cen_poll_max_ms(bt->hdev));
 	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++)
 		if (cen_aux_specs[i].receive && bt->aux[i].opened)
 			seq_printf(s, "aux_rx ring=%u packets=%u consumed=%u device_tail=%u\n",
