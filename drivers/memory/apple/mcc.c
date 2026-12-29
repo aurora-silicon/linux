@@ -615,10 +615,12 @@ static int apple_mcc_t8103_slc_set_ways(struct apple_mcc *mcc, u32 ways)
 
 /*
  * Flush and power off all four T8103 SLC planes across suspend-to-idle by
- * writing 0 to each plane's +0x1c00 way-count register directly (avoiding the
- * global broadcast switch while PMP remains running in s2idle) and waiting for
- * data and tag way counts in +0x1c04 to reach 0. On timeout, restore the saved
- * way count before refusing s2idle so no plane is left powered off.
+ * verifying each plane's +0x1c00 control register matches its active +0x1c04
+ * data and tag way counts, writing 0 to each plane's +0x1c00 register directly
+ * (avoiding the global broadcast switch while PMP remains running in s2idle),
+ * and waiting for data and tag way counts in +0x1c04 to reach 0. On timeout,
+ * restore the saved way count before refusing s2idle so no plane is left
+ * powered off.
  */
 static int apple_mcc_t8103_slc_off(struct apple_mcc *mcc)
 {
@@ -634,14 +636,15 @@ static int apple_mcc_t8103_slc_off(struct apple_mcc *mcc)
 		return 0;
 
 	for (p = 0; p < mcc->nr_planes; p++) {
+		u32 ctrl = apple_mcc_t8103_plane_readl(mcc, p, T8103_MCC_WAYS);
 		u32 status = apple_mcc_t8103_plane_readl(mcc, p, T8103_MCC_WAYS_STATUS);
 		u32 data = FIELD_GET(T8103_MCC_WAYS_DATA, status);
 		u32 tag = FIELD_GET(T8103_MCC_WAYS_TAG, status);
 
-		if (!data || data != tag || (p && data != ways)) {
+		if (!data || ctrl != data || data != tag || (p && data != ways)) {
 			dev_warn_ratelimited(mcc->dev,
-					     "skipping s2idle SLC power-off: plane %u status %#x\n",
-					     p, status);
+					     "skipping s2idle SLC power-off: plane %u ctrl %#x status %#x\n",
+					     p, ctrl, status);
 			return 0;
 		}
 		ways = data;

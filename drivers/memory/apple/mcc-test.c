@@ -95,6 +95,7 @@ static void __iomem *apple_mcc_test_ioremap_np(struct device *dev,
 	return (__force void __iomem *)ctx->dummy_io;
 }
 
+#ifdef CONFIG_SUSPEND
 static u32 apple_mcc_test_t8103_status(u32 data_ways, u32 tag_ways)
 {
 	return FIELD_PREP(T8103_MCC_WAYS_DATA, data_ways) |
@@ -143,6 +144,7 @@ static void apple_mcc_test_t8103_plane_writel(struct apple_mcc *mcc,
 	}
 	ctx->t8103_ways_status[plane] = apple_mcc_test_t8103_status(value, value);
 }
+#endif
 
 static void apple_mcc_test_write(struct apple_mcc *mcc, unsigned int plane,
 				 u32 val, u32 offset)
@@ -1002,7 +1004,7 @@ static void apple_mcc_test_t8103_s2idle_slc(struct kunit *test)
 	for (p = 0; p < T8103_MCC_NPLANES; p++)
 		KUNIT_EXPECT_EQ(test, ctx->t8103_plane_writes[p], 2U);
 
-	/* 4. Mismatched or inactive plane status skips s2idle SLC power-off without MMIO writes. */
+	/* 4. Mismatched plane control or status skips s2idle SLC power-off without MMIO writes. */
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 	ctx->t8103_ways_status[2] = apple_mcc_test_t8103_status(16, 8);
 	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
@@ -1011,6 +1013,22 @@ static void apple_mcc_test_t8103_s2idle_slc(struct kunit *test)
 	for (p = 0; p < T8103_MCC_NPLANES; p++)
 		KUNIT_EXPECT_EQ(test, ctx->t8103_plane_writes[p], 2U);
 	ctx->t8103_ways_status[2] = apple_mcc_test_t8103_status(16, 16);
+
+	/* Unexpected upper control bits or an in-flight ctrl!=data mismatch also fail closed. */
+	ctx->t8103_ways_ctrl[1] = 16U | BIT(16);
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	KUNIT_EXPECT_EQ(test, mcc->ways, 16U);
+	for (p = 0; p < T8103_MCC_NPLANES; p++)
+		KUNIT_EXPECT_EQ(test, ctx->t8103_plane_writes[p], 2U);
+
+	ctx->t8103_ways_ctrl[1] = 8U;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	KUNIT_EXPECT_EQ(test, mcc->ways, 16U);
+	for (p = 0; p < T8103_MCC_NPLANES; p++)
+		KUNIT_EXPECT_EQ(test, ctx->t8103_plane_writes[p], 2U);
+	ctx->t8103_ways_ctrl[1] = 16U;
 
 	/* 5. Drain timeout on plane 2 rolls back all planes to 16 ways and refuses s2idle. */
 	ctx->t8103_stuck_off_plane = 2;
@@ -1053,6 +1071,18 @@ static void apple_mcc_test_t8103_s2idle_slc(struct kunit *test)
 #endif
 }
 
+static struct platform_device *
+apple_mcc_test_t8103_planes_pdev(struct kunit *test, const char *name,
+				 const struct resource *res, unsigned int num)
+{
+	struct platform_device *pdev;
+
+	pdev = kunit_platform_device_alloc(test, name, PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, platform_device_add_resources(pdev, res, num), 0);
+	return pdev;
+}
+
 static void apple_mcc_test_t8103_map_planes(struct kunit *test)
 {
 	const resource_size_t min_size =
@@ -1071,9 +1101,6 @@ static void apple_mcc_test_t8103_map_planes(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
 	ctx->dummy_io = kunit_kzalloc(test, T8103_MCC_PLANE_LEN, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx->dummy_io);
-	pdev = kunit_platform_device_alloc(test, "apple-mcc-t8103-planes",
-					   PLATFORM_DEVID_NONE);
-	KUNIT_ASSERT_NOT_NULL(test, pdev);
 	mcc = &ctx->mcc;
 	test->priv = ctx;
 
@@ -1081,14 +1108,14 @@ static void apple_mcc_test_t8103_map_planes(struct kunit *test)
 				   apple_mcc_test_ioremap_np);
 
 	/* Missing reg[1] degrades cleanly without failing probe. */
-	KUNIT_ASSERT_EQ(test, platform_device_add_resources(pdev, res, 1), 0);
+	pdev = apple_mcc_test_t8103_planes_pdev(test, "apple-mcc-t8103-no-planes", res, 1);
 	KUNIT_EXPECT_EQ(test, apple_mcc_t8103_map_planes(pdev, &apple_mcc_t8103_hw, mcc), 0);
 	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, 0U);
 	KUNIT_EXPECT_EQ(test, mcc->nr_planes, 0U);
 	KUNIT_EXPECT_FALSE(test, mcc->s2idle_slc_off);
 
 	/* Undersized reg[1] (1 byte short) degrades cleanly without mapping. */
-	KUNIT_ASSERT_EQ(test, platform_device_add_resources(pdev, res, 3), 0);
+	pdev = apple_mcc_test_t8103_planes_pdev(test, "apple-mcc-t8103-short-planes", res, 3);
 	KUNIT_EXPECT_EQ(test, apple_mcc_t8103_map_planes(pdev, &apple_mcc_t8103_hw, mcc), 0);
 	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, 0U);
 	KUNIT_EXPECT_EQ(test, mcc->nr_planes, 0U);
@@ -1096,7 +1123,7 @@ static void apple_mcc_test_t8103_map_planes(struct kunit *test)
 
 	/* Mapping failure returns -ENOMEM without enabling s2idle_slc_off. */
 	res[1] = (struct resource)DEFINE_RES_MEM(0x200000000ULL, min_size);
-	KUNIT_ASSERT_EQ(test, platform_device_add_resources(pdev, res, 3), 0);
+	pdev = apple_mcc_test_t8103_planes_pdev(test, "apple-mcc-t8103-map-fail", res, 3);
 	ctx->ioremap_fail_on = 2;
 	KUNIT_EXPECT_EQ(test, apple_mcc_t8103_map_planes(pdev, &apple_mcc_t8103_hw, mcc), -ENOMEM);
 	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, 2U);
@@ -1107,6 +1134,7 @@ static void apple_mcc_test_t8103_map_planes(struct kunit *test)
 	memset(mcc, 0, sizeof(*mcc));
 	ctx->ioremap_calls = 0;
 	ctx->ioremap_fail_on = 0;
+	pdev = apple_mcc_test_t8103_planes_pdev(test, "apple-mcc-t8103-planes", res, 3);
 	KUNIT_EXPECT_EQ(test, apple_mcc_t8103_map_planes(pdev, &apple_mcc_t8103_hw, mcc), 0);
 	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, T8103_MCC_NPLANES);
 	KUNIT_EXPECT_EQ(test, ctx->last_ioremap_base,
