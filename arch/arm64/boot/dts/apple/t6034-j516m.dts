@@ -118,6 +118,11 @@
 	};
 };
 
+/* As on J514c/J516c: the 16-inch M3 Max has High Power mode via SMC zETM. */
+&clpc {
+	apple,high-power-mode;
+};
+
 /*
  * External display on any of the three USB-C ports, as on the J516C: dcpext0
  * is crossbar state 0 of each ATC and its DPTX target is the ATC index. The
