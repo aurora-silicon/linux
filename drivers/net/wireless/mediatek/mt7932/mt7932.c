@@ -18,12 +18,14 @@
 static int mt_ring_alloc(struct mt7932 *m, struct mt7932_ring *q,
 			 unsigned int n, bool rx, unsigned int count);
 static void mt_rx_post(struct mt7932_ring *q, unsigned int index);
-static void mt_receive(struct mt7932 *m, const u8 *packet, size_t length);
+static void mt_receive(struct mt7932 *m, const u8 *packet, size_t length,
+		       unsigned int ring);
 static void mt_rx_drain(struct mt7932 *m, struct mt7932_ring *q);
 static irqreturn_t mt_irq(int irq, void *data);
 static void mt_service(struct mt7932 *m);
 static irqreturn_t mt_irq_thread(int irq, void *data);
-static int mt_submit(struct mt7932 *m, struct mt7932_ring *q, size_t length);
+static int mt_submit(struct mt7932 *m, struct mt7932_ring *q, size_t length,
+		     u8 runtime_cid, bool wait, int eid);
 static int mt_command(struct mt7932 *m, u8 cid, const void *payload, size_t length);
 static int mt_ownership(struct mt7932 *m);
 static int mt_dma_setup(struct mt7932 *m);
@@ -183,7 +185,8 @@ static void mt_rx_post(struct mt7932_ring *q, unsigned int index)
 	d->address = cpu_to_le32(q->buffers_dma + index * RX_STRIDE);
 	d->second = 0;
 	d->info = 0;
-	d->control = cpu_to_le32(MT7932_RX_CAPACITY << 16);
+	/* mt_runtime_rx_pending() may look at it meanwhile. */
+	WRITE_ONCE(d->control, cpu_to_le32(MT7932_RX_CAPACITY << 16));
 }
 
 /*
@@ -192,9 +195,6 @@ static void mt_rx_post(struct mt7932_ring *q, unsigned int index)
  * traffic, suspend, with at least as many bytes.
  */
 #define MT7932_CID_HIF_CTRL	0xf6
-#define MT7932_HIF_PCIE		2
-#define MT7932_HIF_IDLE		2
-#define MT7932_HIF_LENGTH	36
 
 /* response_lock held. */
 static void mt_hif_event(struct mt7932 *m, const struct mt7932_event *event)
@@ -210,7 +210,19 @@ static void mt_hif_event(struct mt7932 *m, const struct mt7932_event *event)
 	complete(&m->hif_done);
 }
 
-static void mt_receive(struct mt7932 *m, const u8 *packet, size_t length)
+/* An unreadable event cannot establish an assert-free run. */
+static void mt_sta_rx_fault(struct mt7932 *m)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_rf_fail_locked(m, -EPROTO);
+	complete(&m->response);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+}
+
+static void mt_receive(struct mt7932 *m, const u8 *packet, size_t length,
+		       unsigned int ring)
 {
 	struct mt7932_event event;
 	unsigned long flags;
@@ -218,6 +230,8 @@ static void mt_receive(struct mt7932 *m, const u8 *packet, size_t length)
 
 	if (length >= 4 && (get_unaligned_le32(packet) >> 27) == 6) {
 		mt_data_complete(m, packet, length);
+		if (mt_sta_enabled(m))
+			mt_sta_tx_free(m, packet, length);
 		return;
 	}
 	ret = mt7932_event_parse(packet, length, &event);
@@ -225,14 +239,28 @@ static void mt_receive(struct mt7932 *m, const u8 *packet, size_t length)
 	m->packets++;
 	if (ret) {
 		if (ret == -ENOMSG) {
-			mt_packet_receive(m, packet, length);
+			if (mt_sta_enabled(m))
+				mt_sta_rx(m, packet, length);
+			else
+				mt_packet_receive(m, packet, length);
 			return;
+		}
+		if (mt_sta_enabled(m)) {
+			u32 word = length >= 4 ? get_unaligned_le32(packet) : 0;
+
+			/* Normal frames and software RXD frames take the data path. */
+			if (length < 4 || ((word >> 27) == 7 && ((word >> 16) & 15) != 1))
+				mt_sta_rx_fault(m);
 		}
 		dev_dbg_ratelimited(&m->pdev->dev, "RX framing result %d len %zu word %08x\n",
 				     ret, length, length >= 4 ? get_unaligned_le32(packet) : 0);
 		return;
 	}
+	if (mt_sta_enabled(m) && event.eid == 0x0f)
+		mt_sta_tx_done(m, packet, event.length);
 	spin_lock_irqsave(&m->response_lock, flags);
+	if (mt_sta_enabled(m) && mt_sta_event(m, &event))
+		goto unlock;
 	if (event.eid == MT7932_CID_HIF_CTRL) {
 		mt_hif_event(m, &event);
 		goto unlock;
@@ -294,16 +322,34 @@ static void mt_receive(struct mt7932 *m, const u8 *packet, size_t length)
 			memcpy(m->cal_requests[at], packet + 36, 16);
 			m->cal_request_seq[at] = event.seq;
 			m->cal_request_count++;
-			dev_dbg(&m->pdev->dev, "CAL_REQUEST: seq=%u words=%08x/%08x/%08x/%08x queued=%u\n",
-				event.seq, get_unaligned_le32(packet + 36),
-				get_unaligned_le32(packet + 40), get_unaligned_le32(packet + 44),
-				get_unaligned_le32(packet + 48), m->cal_request_count);
+			if (!mt_sta_enabled(m))
+				dev_dbg(&m->pdev->dev,
+					"CAL_REQUEST: seq=%u words=%08x/%08x/%08x/%08x queued=%u\n",
+					event.seq, get_unaligned_le32(packet + 36),
+					get_unaligned_le32(packet + 40),
+					get_unaligned_le32(packet + 44),
+					get_unaligned_le32(packet + 48), m->cal_request_count);
 			if (m->rf_ready && !m->idle.requested)
 				schedule_work(&m->cal_work);
 		}
 		goto unlock;
 	}
 	if (mt7932_event_matches(&event, m->waiting, m->waiting_eid) && !m->reply_length) {
+		/* The issuer can clear ram_config and waiting as soon as it
+		 * wakes. Acknowledge only a valid RX0 RAM status before that
+		 * wakeup and refill. Leave RX0 and the IRQ mask to mt_service.
+		 */
+		if (mt_sta_enabled(m) && READ_ONCE(m->ram_config)) {
+			/* A reply that cannot be acknowledged must not start TX16. */
+			if (ring || event.eid != 1 || event.option ||
+			    event.length < 33 || packet[32] != 1) {
+				mt_rf_fail_locked(m, -EPROTO);
+				complete(&m->response);
+				goto unlock;
+			}
+			mt_write(m, W + 0x200, 0x0c000000);
+			mt_write(m, W + 0x1f4, 0xffff);
+		}
 		memcpy(m->reply, packet, event.length);
 		m->reply_length = event.length;
 		complete(&m->response);
@@ -330,17 +376,32 @@ static void mt_rx_drain(struct mt7932 *m, struct mt7932_ring *q)
 		m->rx_ring_records[q - m->rx]++;
 		/* A packet can wrap the ring or continue in the next poll.
 		 * Repost every buffer, but skip the whole packet through
-		 * the descriptor with the last-segment bit set.
+		 * the descriptor with the last-segment bit set. The mac80211
+		 * station puts such packets together instead.
 		 */
-		if (q->partial || !(ctrl & BIT(30))) {
+		if (!mt_sta_enabled(m) && (q->partial || !(ctrl & BIT(30)))) {
 			q->partial = !(ctrl & BIT(30));
 			goto repost;
 		}
-		if (length <= MT7932_RX_CAPACITY)
-			mt_receive(m, q->buffers + q->tail * RX_STRIDE, length);
-		else
+		/* After a failed packet only refill this ring, don't parse it again. */
+		if (mt_sta_enabled(m) && q->rx_failed)
+			goto repost;
+		if (length <= MT7932_RX_CAPACITY &&
+		    mt_sta_rx_piece(m, q - m->rx, q->buffers + q->tail * RX_STRIDE, length,
+				    ctrl & BIT(30)))
+			goto repost;
+		if (length <= MT7932_RX_CAPACITY && (ctrl & BIT(30))) {
+			mt_receive(m, q->buffers + q->tail * RX_STRIDE, length, q - m->rx);
+		} else if (mt_sta_enabled(m)) {
+			q->rx_failed = true;
+			mt_sta_rx_fault(m);
+			dev_err(&m->pdev->dev, "RX%td invalid length=%u last=%u\n",
+				q - m->rx, length, !!(ctrl & BIT(30)));
+		} else {
 			dev_err_ratelimited(&m->pdev->dev, "RX length overflow %u\n", length);
-		if (READ_ONCE(m->ram_config) && length >= 33 && length <= MT7932_RX_CAPACITY) {
+		}
+		if (!mt_sta_enabled(m) && READ_ONCE(m->ram_config) &&
+		    length >= 33 && length <= MT7932_RX_CAPACITY) {
 			u8 *packet = q->buffers + q->tail * RX_STRIDE;
 
 			/*
@@ -416,6 +477,8 @@ static void mt_service(struct mt7932 *m)
 	for (i = 0; i < ARRAY_SIZE(m->rx); i++)
 		if (m->rx[i].count)
 			mt_rx_drain(m, &m->rx[i]);
+	if (mt_sta_enabled(m))
+		mt_sta_rx_end(m);
 	if (READ_ONCE(m->running))
 		mt_write(m, W + 0x204, m->irq_mask);
 }
@@ -451,23 +514,43 @@ void mt_tx_clean(struct mt7932_ring *q)
 int mt_tx_wait(struct mt7932 *m, struct mt7932_ring *q, unsigned int queued,
 	       unsigned int timeout_ms)
 {
-	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	unsigned long deadline;
+	unsigned int before = q->queued;
+	unsigned long flags;
 	bool last;
 
+	if (mt_sta_enabled(m) && READ_ONCE(m->interface_up) && q == &m->tx[17] &&
+	    timeout_ms >= MT7932_TX_WAIT_MS)
+		deadline = jiffies + msecs_to_jiffies(MT7932_STA_WAIT_MS);
+	else
+		deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	for (;;) {
 		last = time_after(jiffies, deadline) || READ_ONCE(m->stopping);
 		mt_tx_clean(q);
 		if (q->queued <= queued)
 			return 0;
 		if (last)
-			return -EBUSY;
+			break;
 		usleep_range(100, 200);
 	}
+	/* The short wait for a management frame can simply lose to traffic.
+	 * A full command wait with no retirement is different.
+	 */
+	if (mt_sta_enabled(m) && q == &m->tx[17] && timeout_ms >= MT7932_TX_WAIT_MS &&
+	    q->queued == before) {
+		spin_lock_irqsave(&m->response_lock, flags);
+		if (mt_rf_allowed(m) && m->interface_up)
+			mt_sta_broken_locked(m, "TX17 stopped retiring commands", -ETIMEDOUT);
+		spin_unlock_irqrestore(&m->response_lock, flags);
+	}
+	return -EBUSY;
 }
 
-static int mt_submit(struct mt7932 *m, struct mt7932_ring *q, size_t length)
+static int mt_submit(struct mt7932 *m, struct mt7932_ring *q, size_t length,
+		     u8 runtime_cid, bool wait, int eid)
 {
 	struct mt7932_desc *d;
+	unsigned long flags;
 	int ret;
 
 	if (q->used >= q->slots || length > STRIDE || !length)
@@ -475,6 +558,36 @@ static int mt_submit(struct mt7932 *m, struct mt7932_ring *q, size_t length)
 	ret = mt_tx_wait(m, q, q->count - 2, MT7932_TX_WAIT_MS);
 	if (ret)
 		return ret;
+	/* A terminal event or policy change may have won either ring wait. */
+	if (mt_sta_enabled(m)) {
+		spin_lock_irqsave(&m->response_lock, flags);
+		/* Check once more after both ring waits. An interrupt may
+		 * have been delayed after the runtime transition or at idle.
+		 * Refuse before admitting EC or the optional sensor query.
+		 * Once the interface is up, received data waits here all the
+		 * time and says nothing about the question to a silent chip.
+		 */
+		if (wait && m->runtime_epoch &&
+		    !(mt_rf_allowed(m) && READ_ONCE(m->interface_up)) &&
+		    (runtime_cid == 0x8a || runtime_cid == 0xca) &&
+		    mt_runtime_rx_pending(m)) {
+			spin_unlock_irqrestore(&m->response_lock, flags);
+			return -EBUSY;
+		}
+		if (!mt_sta_admit(m, runtime_cid, q->buffers + q->used * STRIDE, length)) {
+			spin_unlock_irqrestore(&m->response_lock, flags);
+			return -EIO;
+		}
+		/* Arm only after both ring waits. Keep the event lock through
+		 * publication so a reply cannot precede the doorbell.
+		 */
+		if (q == &m->tx[17]) {
+			reinit_completion(&m->response);
+			m->waiting = wait ? m->seq : 0;
+			m->waiting_eid = eid;
+			m->reply_length = 0;
+		}
+	}
 	d = &q->desc[q->head];
 	d->address = cpu_to_le32(q->buffers_dma + q->used * STRIDE);
 	d->second = 0;
@@ -486,8 +599,59 @@ static int mt_submit(struct mt7932 *m, struct mt7932_ring *q, size_t length)
 	q->queued++;
 	dma_wmb();
 	mt_write(m, q->reg + 8, q->head);
+	if (mt_sta_enabled(m))
+		spin_unlock_irqrestore(&m->response_lock, flags);
 	return 0;
 }
+
+#ifdef MT7932_SOFTMAC
+/*
+ * command_mutex held. A management frame with its descriptor in front goes
+ * inline into the command ring. The station's own gate is asked once more with
+ * response_lock held through the doorbell.
+ */
+int mt_submit_frame(struct mt7932 *m, const u8 *frame, size_t length)
+{
+	struct mt7932_ring *q = &m->tx[17];
+	struct mt7932_desc *d;
+	unsigned long flags;
+	int ret;
+
+	lockdep_assert_held(&m->command_mutex);
+	if (length <= 32 || length > STRIDE)
+		return -EMSGSIZE;
+	if (READ_ONCE(m->stopping) || READ_ONCE(m->link_failed))
+		return -ESHUTDOWN;
+	if (q->used >= q->slots) {
+		ret = mt_tx_wait(m, q, 0, MT7932_TX_WAIT_MS);
+		if (ret)
+			return ret;
+		q->used = 0;
+	}
+	ret = mt_tx_wait(m, q, q->count - 2, 100);
+	if (ret)
+		return ret;
+	memcpy(q->buffers + q->used * STRIDE, frame, length);
+	spin_lock_irqsave(&m->response_lock, flags);
+	if (!mt_sta_tx_ok_locked(m)) {
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		return -EPERM;
+	}
+	d = &q->desc[q->head];
+	d->address = cpu_to_le32(q->buffers_dma + q->used * STRIDE);
+	d->second = 0;
+	d->info = 0;
+	dma_wmb();
+	d->control = cpu_to_le32((length << 16) | BIT(30));
+	q->used++;
+	q->head = (q->head + 1) % q->count;
+	q->queued++;
+	dma_wmb();
+	mt_write(m, q->reg + 8, q->head);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	return 0;
+}
+#endif
 
 /* One caller, one outstanding command, no retry after uncertain completion. */
 int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, bool wait,
@@ -497,8 +661,12 @@ int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, boo
 	unsigned long flags;
 	int ret;
 
+	if (!mt_sta_command_ok(m, cid, ext, runtime, set))
+		return -EPERM;
 	if (READ_ONCE(m->stopping))
 		return -ESHUTDOWN;
+	if (mt_sta_enabled(m) && READ_ONCE(m->link_failed))
+		return -EIO;
 	/* With the host interface stopped only its own control may reach the BAR. */
 	if (READ_ONCE(m->idle.filtering) ||
 	    (READ_ONCE(m->hif_gate) && !READ_ONCE(m->hif_waiting)))
@@ -518,21 +686,42 @@ int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, boo
 			      cid, ext, m->seq, runtime, set, wait, payload, length);
 	if (ret < 0)
 		return ret;
-	reinit_completion(&m->response);
-	spin_lock_irqsave(&m->response_lock, flags);
-	m->waiting = wait ? m->seq : 0;
-	m->waiting_eid = mt7932_reply_eid(cid, runtime);
-	m->reply_length = 0;
-	spin_unlock_irqrestore(&m->response_lock, flags);
-	ret = mt_submit(m, q, ret);
-	if (!ret && wait &&
-	    !wait_for_completion_timeout(&m->response, msecs_to_jiffies(5000)))
-		ret = -ETIMEDOUT;
+	if (!mt_sta_enabled(m)) {
+		reinit_completion(&m->response);
+		spin_lock_irqsave(&m->response_lock, flags);
+		m->waiting = wait ? m->seq : 0;
+		m->waiting_eid = mt7932_reply_eid(cid, runtime);
+		m->reply_length = 0;
+		spin_unlock_irqrestore(&m->response_lock, flags);
+	}
+	ret = mt_submit(m, q, ret, runtime ? cid : 0, wait,
+			mt7932_reply_eid(cid, runtime));
+	if (!ret && wait) {
+		unsigned int ms = mt_sta_enabled(m) && READ_ONCE(m->interface_up) ?
+				  MT7932_STA_REPLY_MS : 5000;
+
+		if (!wait_for_completion_timeout(&m->response, msecs_to_jiffies(ms)))
+			ret = -ETIMEDOUT;
+	}
 	if (READ_ONCE(m->stopping))
 		ret = -ESHUTDOWN;
+	if (mt_sta_enabled(m) && READ_ONCE(m->link_failed))
+		ret = -EIO;
+	if (ret == -ETIMEDOUT && mt_sta_enabled(m)) {
+		spin_lock_irqsave(&m->response_lock, flags);
+		if (mt_rf_allowed(m) && m->interface_up)
+			mt_sta_broken_locked(m, "command reply timed out", ret);
+		spin_unlock_irqrestore(&m->response_lock, flags);
+	}
 	if (ret == -ETIMEDOUT) {
 		unsigned int i;
 
+		/* A diagnostic drain must not credit a late scan or beacon. */
+		if (mt_sta_enabled(m)) {
+			spin_lock_irqsave(&m->response_lock, flags);
+			mt_rf_fail_locked(m, ret);
+			spin_unlock_irqrestore(&m->response_lock, flags);
+		}
 		/*
 		 * Collect a reply that arrived without its interrupt, so that the
 		 * error below reports it. It does not turn the timeout into success.
@@ -591,6 +780,165 @@ static int mt_ownership(struct mt7932 *m)
 	return 0;
 }
 
+/* TX16 is retired by mt_runtime_rebuild() and never submitted at runtime.
+ * Restore only its empty register image, in the same order as at startup.
+ */
+static bool mt_restore_fwdl(struct mt7932 *m)
+{
+	const struct mt7932_ring *q = &m->tx[16];
+	u32 base = lower_32_bits(q->dma);
+
+	if (!m->runtime_epoch || READ_ONCE(m->running) || !base || !q->desc ||
+	    q->count != 256 || q->queued || q->head || q->tail || q->used)
+		return false;
+	/* Both DMA engines must still be disabled and idle. Confirm the reset
+	 * image again before writing anything. The device owns the last index.
+	 */
+	if ((mt_read(m, W + 0x208) & GENMASK(3, 0)) || mt_read(m, q->reg) ||
+	    mt_read(m, q->reg + 4) != 512 || mt_read(m, q->reg + 8) ||
+	    mt_read(m, q->reg + 12))
+		return false;
+	mt_write(m, q->reg, base);
+	mt_write(m, q->reg + 8, 0);
+	mt_write(m, q->reg + 4, q->count);
+	if (mt_read(m, q->reg) != base || mt_read(m, q->reg + 4) != q->count ||
+	    mt_read(m, q->reg + 8) || mt_read(m, q->reg + 12))
+		return false;
+	dev_info(&m->pdev->dev, "empty TX16 restored and checked before DMA restart\n");
+	return true;
+}
+
+/*
+ * For the mac80211 station: does each ring read back the way it was set? Names each
+ * mismatch and checks both indices against the allocated size. The closing
+ * line shows that it got to the end.
+ */
+static bool mt_rings_read(struct mt7932 *m, const char *when, bool resume)
+{
+	unsigned int i, all = 0, differ = 0;
+	bool fwdl_reset = false;
+
+	if (!mt_sta_enabled(m))
+		return true;
+	for (i = 0; i < ARRAY_SIZE(m->tx) + ARRAY_SIZE(m->rx); i++) {
+		bool rx = i >= ARRAY_SIZE(m->tx);
+		unsigned int n = rx ? i - ARRAY_SIZE(m->tx) : i;
+		struct mt7932_ring *q = rx ? &m->rx[n] : &m->tx[n];
+		u32 base, count, cpu, dma;
+		bool moved;
+
+		if (!q->desc)
+			continue;
+		base = mt_read(m, q->reg);
+		count = mt_read(m, q->reg + 4);
+		cpu = mt_read(m, q->reg + 8);
+		dma = mt_read(m, q->reg + 12);
+		all++;
+		/* Both engines stop before the last sample. Even an in-range
+		 * index is unsafe if it changed while they were stopped.
+		 */
+		moved = resume && (cpu != q->sleep_cpu || dma != q->sleep_dma);
+		if (!resume) {
+			q->sleep_cpu = cpu;
+			q->sleep_dma = dma;
+		}
+		if (!moved && base == lower_32_bits(q->dma) && count == q->count &&
+		    cpu < q->count && dma < q->count)
+			continue;
+		differ++;
+		if (!moved && q == &m->tx[16] && !base && count == 512 && !cpu && !dma)
+			fwdl_reset = true;
+		dev_info(&m->pdev->dev, "ring %s%u %s: base %#x set %#x, count %#x set %#x, cpu %#x dma %#x\n",
+			 rx ? "RX" : "TX", n, when, base, lower_32_bits(q->dma), count, q->count,
+			 cpu, dma);
+	}
+	dev_info(&m->pdev->dev, "rings %s: %u read, %u differ\n", when, all, differ);
+	if (resume && differ == 1 && fwdl_reset)
+		return mt_restore_fwdl(m);
+	return !differ;
+}
+
+/*
+ * The scheduler's map of queues, groups and quotas, set up by mt_dma_setup() and
+ * mt_runtime_scheduler(). Without it sending stops after a few hundred frames, long
+ * after a wake that looked good. So note it before a deep sleep and compare after it.
+ */
+static const u8 mt_sched_map[] = {0x0c, 0x1c, 0x60, 0x64, 0x68, 0x6c, 0x70, 0x74};
+
+#define MT_SCHED_QUOTA(n)	(ARRAY_SIZE(mt_sched_map) + (n))
+
+static u32 mt_sched_value(struct mt7932 *m, unsigned int i)
+{
+	if (i < ARRAY_SIZE(mt_sched_map))
+		return mt_read(m, H + mt_sched_map[i]);
+	/* The other bits of a quota aren't ours. */
+	return mt_read(m, H + 0x20 + 4 * (i - ARRAY_SIZE(mt_sched_map))) & 0x0fff0fff;
+}
+
+/* How many values differ, and the last one that does. */
+static unsigned int mt_sched_compare(struct mt7932 *m, unsigned int *which, u32 *is)
+{
+	unsigned int i, differ = 0;
+
+	for (i = 0; i < ARRAY_SIZE(m->sched); i++) {
+		u32 value = mt_sched_value(m, i);
+
+		if (value == m->sched[i])
+			continue;
+		differ++;
+		*which = i;
+		*is = value;
+		dev_info(&m->pdev->dev, "queue map %#x after the sleep: %#x, before %#x\n",
+			 i < ARRAY_SIZE(mt_sched_map) ? mt_sched_map[i] :
+			 0x20 + 4 * (i - (unsigned int)ARRAY_SIZE(mt_sched_map)),
+			 value, m->sched[i]);
+	}
+	dev_info(&m->pdev->dev, "queue map after the sleep: %u read, %u differ\n", i, differ);
+	return differ;
+}
+
+static void mt_sched_note(struct mt7932 *m)
+{
+	unsigned int i;
+
+	BUILD_BUG_ON(ARRAY_SIZE(m->sched) != MT_SCHED_QUOTA(16));
+	if (!mt_sta_enabled(m))
+		return;
+	for (i = 0; i < ARRAY_SIZE(m->sched); i++)
+		m->sched[i] = mt_sched_value(m, i);
+}
+
+/*
+ * DMA is still off. The Neo came back from a deep sleep with the quota of group 15 at
+ * 0x1ff0050, together with the registers of the ring that loads the firmware. Nothing
+ * uses that group, and mt_dma_setup() gives it 0. Put back exactly this one, and only
+ * go on when everything is as it was.
+ */
+static bool mt_sched_kept(struct mt7932 *m)
+{
+	unsigned int which = 0;
+	u32 is = 0;
+
+	if (!mt_sta_enabled(m))
+		return true;
+	switch (mt_sched_compare(m, &which, &is)) {
+	case 0:
+		return true;
+	case 1:
+		break;
+	default:
+		return false;
+	}
+	if (which != MT_SCHED_QUOTA(15) || m->sched[which] || is != 0x01ff0050 ||
+	    (mt_read(m, W + 0x208) & GENMASK(3, 0)))
+		return false;
+	mt_write(m, H + 0x20 + 4 * 15, 0);
+	if (mt_read(m, H + 0x20 + 4 * 15) & 0x0fff0fff)
+		return false;
+	dev_info(&m->pdev->dev, "quota of group 15 restored before DMA restart\n");
+	return !mt_sched_compare(m, &which, &is);
+}
+
 static int mt_dma_setup(struct mt7932 *m)
 {
 	static const u16 rx_counts[] = {32, 0, 512, 32, 32, 224, 128, 512, 64};
@@ -623,7 +971,7 @@ static int mt_dma_setup(struct mt7932 *m)
 		if ((mt_read(m, H + 0x20 + 4 * i) & 0x0fff0fff) != quota)
 			return -EIO;
 	}
-	mt_write(m, H + 0x60, 0x76543210);
+	mt_write(m, H + 0x60, MT7932_QUEUE_GROUPS);
 	mt_write(m, H + 0x64, 0xfedcba98);
 	mt_write(m, H + 0x68, 0x11111000);
 	mt_write(m, H + 0x6c, 0x11111000);
@@ -682,6 +1030,7 @@ static int mt_dma_setup(struct mt7932 *m)
 		mt_write(m, q->reg + 8, q->head);
 		mt_write(m, W + 0x680 + 4 * i, (rx_prefetch[i] << 16) | (i == 2 ? 8 : 4));
 	}
+	mt_rings_read(m, "set up", false);
 	mt_write(m, W + 0x20c, U32_MAX);
 	glo = (mt_read(m, W + 0x208) & ~(GENMASK(5, 4) | BIT(11) | BIT(13) | BIT(20))) |
 		BIT(6) | BIT(12) | BIT(15) | BIT(21) | BIT(28) | BIT(30);
@@ -765,7 +1114,7 @@ static int mt_scatter(struct mt7932 *m, const u8 *data, size_t length)
 		if (q->used >= q->slots)
 			return -ENOSPC;
 		memcpy(q->buffers + q->used * STRIDE, data, bytes);
-		ret = mt_submit(m, q, bytes);
+		ret = mt_submit(m, q, bytes, 0, false, 0);
 		if (ret)
 			return ret;
 		mt_tx_clean(q);
@@ -858,8 +1207,9 @@ static int mt_capability_gate(struct mt7932 *m)
 	count = mt7932_capabilities(body, m->reply_length - 36);
 	if (count < 0) {
 		dev_err(&m->pdev->dev, "invalid capability reply len=%zu parse=%d\n", m->reply_length, count);
-		print_hex_dump_debug("NIC_CAP_REJECTED: ", DUMP_PREFIX_OFFSET,
-				     16, 1, m->reply, m->reply_length, false);
+		if (!mt_sta_enabled(m))
+			print_hex_dump_debug("NIC_CAP_REJECTED: ", DUMP_PREFIX_OFFSET,
+					     16, 1, m->reply, m->reply_length, false);
 		return count;
 	}
 	for (i = 0; i < count; i++) {
@@ -869,7 +1219,8 @@ static int mt_capability_gate(struct mt7932 *m)
 
 		dev_dbg(&m->pdev->dev, "capability TLV type=%x bytes=%u\n", type, length);
 		if (type == 7) {
-			dev_dbg(&m->pdev->dev, "firmware MAC %pM\n", value);
+			if (!mt_sta_enabled(m))
+				dev_dbg(&m->pdev->dev, "firmware MAC %pM\n", value);
 			mac = true;
 		} else if (type == 8) {
 			if (!value[4] || value[4] > 4) {
@@ -897,8 +1248,9 @@ static int mt_capability_gate(struct mt7932 *m)
 		dev_err(&m->pdev->dev, "CAPABILITY_MISSING: MAC=%u PHY=%u\n", mac, phy);
 		return -ENODATA;
 	}
-	print_hex_dump_debug("NIC_CAP: ", DUMP_PREFIX_OFFSET, 16, 1,
-			     m->reply, m->reply_length, false);
+	if (!mt_sta_enabled(m))
+		print_hex_dump_debug("NIC_CAP: ", DUMP_PREFIX_OFFSET, 16, 1,
+				     m->reply, m->reply_length, false);
 	dev_dbg(&m->pdev->dev, "MCU_CAPABILITY_OK eid=%02x seq=%u (no calibration or RF yet)\n",
 		m->reply[28], m->seq);
 	return 0;
@@ -911,6 +1263,9 @@ static int mt_config_gate(struct mt7932 *m)
 	int ret;
 
 	mt7932_basic_config(basic);
+	/* The 5 GHz limit of the firmware's own station, which isn't used here. */
+	if (mt_sta_enabled(m))
+		basic[3] = 0;
 	mt7932_mlme_config(mlme);
 	ret = mt_request(m, 2, true, true, false, basic, sizeof(basic));
 	if (ret)
@@ -998,7 +1353,8 @@ static int mt_precal_gate(struct mt7932 *m)
 		dev_err(&m->pdev->dev, "PPR_SOURCE2_COMMAND_FAILED: %d\n", ret);
 		return ret;
 	}
-	if (m->reply_length < 44 || m->reply[28] != 0xed || m->reply[32]) {
+	if (m->reply_length < 44 || m->reply[28] != 0xed || m->reply[32] ||
+	    (mt_sta_enabled(m) && !mt7932_cal_echo(m->reply, m->reply_length))) {
 		dev_err(&m->pdev->dev, "PPR_SOURCE2_REPLY_REJECTED: length=%zu\n", m->reply_length);
 		return -EPROTO;
 	}
@@ -1244,8 +1600,14 @@ static int mt_retire_dma(struct mt7932 *m)
 	if (!m->dma_owned)
 		return 0;
 	ret = mt_ownership(m);
-	if (!ret)
+	if (!ret) {
 		ret = mt_dma_stop(m);
+		/* A crashed chip can keep its engine busy for good. The reset turns
+		 * bus mastering off and waits for open transfers itself, or refuses.
+		 */
+		if (ret == -ETIMEDOUT && mt_sta_enabled(m))
+			ret = 0;
+	}
 	if (!ret)
 		ret = mt_function_reset(m);
 	if (!ret) {
@@ -1306,11 +1668,15 @@ static void mt_remove(struct pci_dev *pdev)
 		free_netdev(m->netdev);
 		m->netdev = NULL;
 	}
-	mt_awdl_unregister(m);
-	if (m->wiphy_registered)
-		wiphy_unregister(m->wiphy);
-	if (m->wiphy)
-		wiphy_free(m->wiphy);
+	if (mt_sta_enabled(m)) {
+		mt_sta_free(m);
+	} else {
+		mt_awdl_unregister(m);
+		if (m->wiphy_registered)
+			wiphy_unregister(m->wiphy);
+		if (m->wiphy)
+			wiphy_free(m->wiphy);
+	}
 	if (m->vectors_allocated)
 		pci_free_irq_vectors(pdev);
 	dev_dbg(&pdev->dev, "REMOVE_COMPLETE: host users joined, PCI function reset, DMA retired\n");
@@ -1328,7 +1694,8 @@ static int mt_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	int ret;
 
 	/* The radio's DT node, behind a T8140 PCIe host. */
-	if (pdev->devfn != 0 ||
+	if (pdev->devfn != 0 || pdev->vendor != PCI_VENDOR_ID_MEDIATEK ||
+	    pdev->device != 0x7932 ||
 	    !of_device_is_compatible(pdev->dev.of_node, "pci14c3,7932") ||
 	    !bridge->dev.parent ||
 	    !of_device_is_compatible(bridge->dev.parent->of_node,
@@ -1365,7 +1732,8 @@ static int mt_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = of_get_mac_address(pdev->dev.of_node, m->mac);
 	if (ret || !is_valid_ether_addr(m->mac))
 		return dev_err_probe(&pdev->dev, ret ?: -EINVAL, "valid own-device DT MAC required\n");
-	dev_dbg(&pdev->dev, "ADT_WIFI_IDENTITY_OK MAC=%pM\n", m->mac);
+	if (!mt_sta_enabled(m))
+		dev_dbg(&pdev->dev, "ADT_WIFI_IDENTITY_OK MAC=%pM\n", m->mac);
 	m->bar = pcim_iomap_region(pdev, 0, "mt7932");
 	if (IS_ERR(m->bar))
 		return PTR_ERR(m->bar);
@@ -1397,8 +1765,10 @@ static int mt_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!ret)
 		ret = mt_register_regulatory_gate(m);
 	if (!ret) {
+		/* Bluetooth waits for this, whichever driver it is. */
 		WRITE_ONCE(m->ready, true);
-		mt_restart_done(m);
+		if (!mt_sta_enabled(m))
+			mt_restart_done(m);
 	}
 retain:
 	if (ret) {
@@ -1408,6 +1778,8 @@ retain:
 		ret = mt_retire_dma(m);
 		if (!ret) {
 			mt_remove(pdev);
+			if (mt_sta_enabled(m))
+				mt_sta_start_failed(m);
 			return dev_err_probe(&pdev->dev, error, "initialization failed; DMA retired\n");
 		}
 		dev_err(&pdev->dev, "initialization failed: %d, reset error %d; retaining binding and DMA\n", error, ret);
@@ -1470,25 +1842,57 @@ static int mt_hif_tx_idle(struct mt7932 *m)
 
 /*
  * Driver own again, DMA back on, then the firmware's host interface, and WoW
- * off if the sleep had it. Rings stay as they were.
+ * off if the sleep had it. Runtime rings stay as they were.
  */
 static int mt_hif_restart(struct mt7932 *m)
 {
 	unsigned long flags;
-	bool wow;
+	bool wow, kept;
 	int ret;
 
 	ret = mt_ownership(m);
 	if (ret)
 		return ret;
 	mt_write(m, 0x10188, 0xff);
+	/* Sampling the rings assumes both engines are still stopped. */
+	if (mt_sta_enabled(m)) {
+		u32 glo = mt_read(m, W + 0x208);
+
+		if (glo == U32_MAX)
+			return -ENODEV;
+		if (glo & GENMASK(3, 0)) {
+			dev_err(&m->pdev->dev, "DMA didn't stay stopped in the sleep: %#x\n", glo);
+			mt_dma_stop(m);
+			return -EIO;
+		}
+	}
+	kept = mt_rings_read(m, "after the sleep", true);
+	/* Every ring first: nothing else is touched when one is lost. */
+	if (kept)
+		kept = mt_sched_kept(m);
 	if (mt_read(m, m->rx[0].reg) != lower_32_bits(m->rx[0].dma) ||
 	    mt_read(m, m->tx[17].reg) != lower_32_bits(m->tx[17].dma)) {
 		dev_err(&m->pdev->dev, "DMA rings lost across the sleep: RX0 %#x, TX17 %#x\n",
 			mt_read(m, m->rx[0].reg), mt_read(m, m->tx[17].reg));
 		return -EIO;
 	}
+	/* Do not restart DMA on a ring that no longer matches its allocation. */
+	if (!kept) {
+		dev_err(&m->pdev->dev, "a DMA ring or the queue map was lost across the sleep\n");
+		return -EIO;
+	}
 	mt_write(m, W + 0x208, m->hif_glo);
+	/* As at runtime setup, ignore only the two live busy bits. */
+	if (mt_sta_enabled(m)) {
+		u32 glo = mt_read(m, W + 0x208);
+
+		if ((glo & ~(BIT(1) | BIT(3))) != m->hif_glo) {
+			dev_err(&m->pdev->dev, "DMA settings after the sleep: %#x, before %#x\n",
+				glo, m->hif_glo);
+			mt_dma_stop(m);
+			return -EIO;
+		}
+	}
 	WRITE_ONCE(m->running, true);
 	mt_write(m, W + 0x204, m->irq_mask);
 	mutex_lock(&m->command_mutex);
@@ -1537,9 +1941,11 @@ static int mt_hif_restart(struct mt7932 *m)
  */
 static int mt_hif_suspend(struct mt7932 *m)
 {
-	int ret;
+	int ret, first;
+	u32 glo;
 
-	if (!READ_ONCE(m->ready) || READ_ONCE(m->stopping) || READ_ONCE(m->hif_suspended))
+	if ((!READ_ONCE(m->ready) && !mt_sta_enabled(m)) || READ_ONCE(m->stopping) ||
+	    READ_ONCE(m->hif_suspended))
 		return 0;
 	/* New work waits from here, and what already runs finishes before the gate. */
 	WRITE_ONCE(m->hif_suspended, true);
@@ -1556,6 +1962,9 @@ static int mt_hif_suspend(struct mt7932 *m)
 		if (ret)
 			dev_warn(&m->pdev->dev, "scan still retiring at the sleep: %d\n", ret);
 	}
+	/* A country that is just being loaded: all of it, or the firmware holds a half. */
+	if (mt_sta_enabled(m))
+		flush_work(&m->startup_work);
 	mutex_lock(&m->command_mutex);
 	mt_wow_arm(m);
 	WRITE_ONCE(m->hif_gate, true);
@@ -1565,20 +1974,33 @@ static int mt_hif_suspend(struct mt7932 *m)
 	mutex_unlock(&m->command_mutex);
 	if (ret)
 		dev_err(&m->pdev->dev, "firmware did not stop its host interface: %d\n", ret);
+	first = ret;
 	WRITE_ONCE(m->running, false);
 	mt_write(m, W + 0x204, 0);
 	synchronize_irq(pci_irq_vector(m->pdev, 0));
 	mt_write(m, W + 0x204, 0);
-	m->hif_glo = mt_read(m, W + 0x208) & ~(BIT(1) | BIT(3));
+	glo = mt_read(m, W + 0x208);
+	m->hif_glo = glo & ~(BIT(1) | BIT(3));
+	/* mt_dma_stop() checks its own read, not the value saved here. */
+	if (mt_sta_enabled(m) && (glo == U32_MAX || !(glo & BIT(0)) || !(glo & BIT(2)))) {
+		dev_err(&m->pdev->dev, "DMA settings before the sleep: %#x\n", glo);
+		first = first ?: -EIO;
+	}
 	ret = mt_dma_stop(m);
 	if (ret)
 		dev_err(&m->pdev->dev, "DMA did not stop for the sleep: %d\n", ret);
+	first = first ?: ret;
+	mt_sched_note(m);
+	if (!mt_rings_read(m, "before the sleep", false) && !first)
+		first = -EIO;
 	mt_write(m, 0xe0010, 1);
 	ret = mt_poll(m, 0xe0010, BIT(2), BIT(2), 50000);
 	if (ret)
 		dev_err(&m->pdev->dev, "firmware did not take ownership for the sleep: %d\n", ret);
 	else
 		dev_dbg(&m->pdev->dev, "host interface stopped for the sleep, firmware kept\n");
+	/* The mac80211 station doesn't come back from any of these. */
+	m->hif_error = first ?: ret;
 	return 0;
 }
 
@@ -1765,6 +2187,26 @@ static int mt_suspend(struct device *dev)
 	struct mt7932 *m = pci_get_drvdata(pdev);
 	int ret;
 
+	if (mt_sta_enabled(m)) {
+		/* mac80211 has left the network and stopped the interface before this. Whatever
+		 * is wrong with the radio costs Wi-Fi after the wake, never the Mac its sleep.
+		 * The DMA of a failed one has to end here as well.
+		 */
+		if (!pm_suspend_no_platform()) {
+			if (pci_device_is_present(pdev)) {
+				mt_hif_suspend(m);
+			} else {
+				WRITE_ONCE(m->hif_suspended, true);
+				m->hif_error = -ENODEV;
+			}
+			mt_idle_irq_hold(m, true);
+			return 0;
+		}
+		ret = pci_save_state(pdev);
+		if (!ret)
+			device_set_awake_path(dev);
+		return ret;
+	}
 	if (!pm_suspend_no_platform()) {
 		ret = mt_hif_suspend(m);
 	} else {
@@ -1790,6 +2232,37 @@ static int mt_resume(struct device *dev)
 	unsigned long flags;
 	int ret;
 
+	if (mt_sta_enabled(m))
+		mt_idle_irq_hold(m, false);
+	if (mt_sta_enabled(m) && READ_ONCE(m->hif_suspended)) {
+		/* Failed in or before an earlier sleep and not reset since. Leave it alone. */
+		if (READ_ONCE(m->link_failed)) {
+			mt_sta_lost(m);
+			return 0;
+		}
+		ret = m->hif_error ?:
+		      pci_device_is_present(pdev) ? mt_hif_restart(m) : -ENODEV;
+		/* No second firmware load here: whoever wants the radio back restarts. */
+		if (!ret)
+			ret = mt_policy_again(m);
+		if (ret) {
+			dev_err(dev, "station closed, the radio did not come back whole: %d\n", ret);
+			mt_sta_lost(m);
+			spin_lock_irqsave(&m->response_lock, flags);
+			mt_sta_broken_locked(m, "not whole after a sleep", ret);
+			spin_unlock_irqrestore(&m->response_lock, flags);
+		}
+		return 0;
+	}
+	if (mt_sta_enabled(m)) {
+		if (pci_device_is_present(pdev))
+			return 0;
+		mt_sta_lost(m);
+		spin_lock_irqsave(&m->response_lock, flags);
+		mt_sta_broken_locked(m, "gone after a sleep", -ENODEV);
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		return 0;
+	}
 	if (m->idle.filtering) {
 		bool present;
 
@@ -1842,15 +2315,26 @@ static const struct dev_pm_ops mt_pm_ops = {
 	.poweroff = mt_freeze,
 };
 
+#ifdef MT7932_SOFTMAC
+#define MT7932_DRIVER_NAME	"mt7932-softmac"
+#else
+#define MT7932_DRIVER_NAME	"mt7932-fullmac"
 static const struct pci_device_id mt_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7932) },
 	{}
 };
 MODULE_DEVICE_TABLE(pci, mt_ids);
+#endif
 
 static struct pci_driver mt_driver = {
-	.name = "mt7932-fullmac",
+	.name = MT7932_DRIVER_NAME,
+#ifndef MT7932_SOFTMAC
+	/*
+	 * The optional driver has no table: nothing loads it, and it only binds to a
+	 * device whose driver_override names it.
+	 */
 	.id_table = mt_ids,
+#endif
 	.probe = mt_probe,
 	.remove = mt_remove,
 	.shutdown = mt_shutdown,
@@ -1865,6 +2349,24 @@ static struct pci_driver mt_driver = {
 	.driver.pm = pm_sleep_ptr(&mt_pm_ops),
 };
 
+static bool mt_ready(struct pci_dev *pdev)
+{
+	struct mt7932 *m;
+
+	if (!device_is_bound(&pdev->dev) || pdev->dev.driver != &mt_driver.driver)
+		return false;
+	m = pci_get_drvdata(pdev);
+	return m && READ_ONCE(m->ready) && !READ_ONCE(m->stopping);
+}
+
+#ifdef MT7932_SOFTMAC
+/* As mt7932_fullmac_ready(), for this driver. */
+bool mt7932_softmac_ready(struct pci_dev *pdev)
+{
+	return mt_ready(pdev);
+}
+EXPORT_SYMBOL_GPL(mt7932_softmac_ready);
+#else
 /**
  * mt7932_fullmac_ready() - check that the Wi-Fi function is up
  * @pdev: function 0 of the radio
@@ -1876,18 +2378,90 @@ static struct pci_driver mt_driver = {
  */
 bool mt7932_fullmac_ready(struct pci_dev *pdev)
 {
-	struct mt7932 *m;
-
-	if (!device_is_bound(&pdev->dev) || pdev->dev.driver != &mt_driver.driver)
-		return false;
-	m = pci_get_drvdata(pdev);
-	return m && READ_ONCE(m->ready) && !READ_ONCE(m->stopping);
+	return mt_ready(pdev);
 }
 EXPORT_SYMBOL_GPL(mt7932_fullmac_ready);
+#endif
 
+#ifdef MT7932_SOFTMAC
+static bool take;
+module_param(take, bool, 0444);
+MODULE_PARM_DESC(take, "take the radio from the normal driver, once, while loading");
+static atomic_t mt_taking = ATOMIC_INIT(0);
+static unsigned long mt_take_until;
+
+static bool mt_is_radio(const struct device *dev)
+{
+	const struct pci_dev *pdev = to_pci_dev(dev);
+
+	return pdev->vendor == PCI_VENDOR_ID_MEDIATEK && pdev->device == 0x7932;
+}
+
+/* The next radio that is found is for this driver, the one after it isn't. So after a
+ * fault, when the host finds it anew, the normal driver has it back. The same when the
+ * host took too long: what comes later is somebody else's restart. This is settled when
+ * the device is added, which is before any driver is asked.
+ */
+static int mt_take_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct device *dev = data;
+
+	if (action == BUS_NOTIFY_ADD_DEVICE && mt_is_radio(dev) && atomic_xchg(&mt_taking, 0) &&
+	    time_before(jiffies, mt_take_until) &&
+	    device_set_driver_override(dev, MT7932_DRIVER_NAME))
+		dev_err(dev, "can't be taken from the normal driver\n");
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block mt_take_nb = { .notifier_call = mt_take_notify };
+
+/* Without take=1 this binds to a radio that already names it, and else to nothing. */
+static int __init mt_soft_init(void)
+{
+	struct pci_dev *pdev;
+	int ret;
+
+	ret = bus_register_notifier(&pci_bus_type, &mt_take_nb);
+	if (ret)
+		return ret;
+	ret = pci_register_driver(&mt_driver);
+	if (ret) {
+		bus_unregister_notifier(&pci_bus_type, &mt_take_nb);
+		return ret;
+	}
+	if (!take)
+		return 0;
+	pdev = pci_get_device(PCI_VENDOR_ID_MEDIATEK, 0x7932, NULL);
+	if (pdev && pdev->dev.driver != &mt_driver.driver) {
+		/* The host stops both functions of the radio, resets it and finds them again,
+		 * as after a sleep that went wrong. The firmware is loaded anew.
+		 */
+		dev_info(&pdev->dev, "taking the radio from %s\n", dev_driver_string(&pdev->dev));
+		mt_take_until = jiffies + 10 * HZ;
+		/* Set here only, and this runs once for each time the module is loaded. */
+		atomic_set_release(&mt_taking, 1);
+		apple_piodma_radio_recover();
+	}
+	pci_dev_put(pdev);
+	return 0;
+}
+module_init(mt_soft_init);
+
+static void __exit mt_soft_exit(void)
+{
+	pci_unregister_driver(&mt_driver);
+	bus_unregister_notifier(&pci_bus_type, &mt_take_nb);
+}
+module_exit(mt_soft_exit);
+#else
 module_pci_driver(mt_driver);
+#endif
 MODULE_LICENSE("GPL");
+#ifdef MT7932_SOFTMAC
+MODULE_DESCRIPTION("Experimental mac80211 driver for the MT7932 of the MacBook Neo");
+#else
 MODULE_DESCRIPTION("J700 MT7932 firmware-owned cfg80211 station driver");
+#endif
 
 MODULE_FIRMWARE("mediatek/mt7932/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin");
 MODULE_FIRMWARE("mediatek/mt7932/IZUBA_W7932_2.bin");

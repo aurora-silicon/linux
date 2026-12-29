@@ -64,6 +64,15 @@ struct element {u8 id,datalen,data[];};
 #define dev_info(...) ((void)0)
 #define dev_dbg_ratelimited(...) ((void)0)
 #define dev_dbg(...) ((void)0)
+/* The normal driver: none of the mac80211 station's own ways is taken. */
+#define W 0
+#define mt_sta_enabled(m) false
+#define mt_sta_event(...) false
+#define mt_sta_rx(...) abort()
+#define mt_sta_rx_fault(...) abort()
+#define mt_sta_tx_done(...) abort()
+#define mt_sta_tx_free(...) abort()
+#define mt_write(...) abort()
 #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
 #define spin_lock(l) ((void)(l))
@@ -90,7 +99,7 @@ struct cfg80211_chan_def {struct ieee80211_channel *chan;int width,center_freq1;
 struct test_band {struct {bool ht_supported;}ht_cap;};
 struct test_wiphy {struct test_band *bands[NUM_NL80211_BANDS];};
 static struct test_wiphy wiphy;
-struct mt7932 {
+struct mt7932 { bool ram_config;
  void *pdev,*netdev;struct test_wiphy *wiphy;int response_lock,command_mutex,cal_work,disconnect_work,data_lock;
  bool data_ready,roam_moving;u32 station_rx_packets;unsigned long station_rx_time;u16 station_beacon_tu;
  struct completion assoc_start,assoc_done,discovery_done,disconnect_done,cal_response,response;
@@ -156,7 +165,7 @@ static void receive(struct mt7932*m,u8 eid,u8 seq,const u8*body,size_t n,u32 sel
  assert(total<=sizeof(packet));put_unaligned_le32((7U<<27)|total,packet);
  put_unaligned_le16(total-24,packet+24);packet[28]=eid;packet[29]=seq;
  if(eid==0xee)put_unaligned_le32(selector,packet+40);
- memcpy(packet+offset,body,n);mt_receive(m,packet,total);
+ memcpy(packet+offset,body,n);mt_receive(m,packet,total,0);
 }
 static void start(struct mt7932*m,u8 ch){u8 b[24]={};put_unaligned_le32(mt7932_channel_band(m->connect_band,ch),b+12);b[17]=ch;receive(m,0xee,0,b,sizeof(b),0x4d);}
 static void report(struct mt7932*m,bool valid){u8 b[52]={};b[11]=mt7932_channel_band(m->connect_band,m->connect_channel);b[12]=m->connect_channel;b[17]=m->peer_ids.wtbl[0];b[20]=valid?m->peer_ids.station[0]:12;b[21]=m->peer_ids.wtbl[1];put_unaligned_le32(0x000fac04,b+48);receive(m,0xee,0,b,sizeof(b),0x40);}

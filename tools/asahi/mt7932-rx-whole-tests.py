@@ -24,12 +24,13 @@ typedef uint32_t u32;
 #define dma_rmb() ((void)0)
 #define dma_wmb() ((void)0)
 #define dev_err_ratelimited(...) ((void)0)
+#define dev_err(...) ((void)0)
 #define W 0
 struct mt7932_ring {
 	struct { u32 control; } desc[4];
 	u8 buffers[4 * RX_STRIDE];
 	unsigned head, tail, count, reg;
-	bool partial;
+	bool partial, rx_failed;
 };
 struct mt7932 {
 	struct mt7932_ring rx[2];
@@ -39,9 +40,14 @@ struct mt7932 {
 static struct mt7932 m;
 static unsigned reposted, received, writes;
 
-static void mt_receive(struct mt7932 *dev, const u8 *data, unsigned length)
+/* The normal driver: none of the mac80211 station's own ways is taken. */
+#define mt_sta_enabled(dev) false
+#define mt_sta_rx_piece(...) false
+#define mt_sta_rx_fault(dev) assert(false)
+
+static void mt_receive(struct mt7932 *dev, const u8 *data, unsigned length, unsigned ring)
 {
-	assert(dev == &m && length == 64);
+	assert(dev == &m && length == 64 && ring < 2);
 	received++;
 }
 static void mt_rx_post(struct mt7932_ring *q, unsigned index)

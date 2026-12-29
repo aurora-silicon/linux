@@ -90,6 +90,8 @@ void mt_rf_fail_locked(struct mt7932 *m, int error)
 		dev_err(&m->pdev->dev,
 			"RF_FAILED: %d; host RF admission closed, ownership retained until checked reset\n",
 			error);
+	if (first && mt_sta_enabled(m))
+		mt_sta_fault_locked(m);
 	if (!m->interface_registered)
 		return;
 

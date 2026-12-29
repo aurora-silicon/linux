@@ -29,7 +29,7 @@ static int mt_tx_retire(struct mt7932 *m)
 static int mt_runtime_scheduler(struct mt7932 *m, bool publish)
 {
 	static const u32 offsets[] = {0x1c, 0x60, 0x64, 0x68, 0x6c, 0x70, 0x74, 0x0c};
-	static const u32 values[] = {1, 0x76543210, 0xfedcba98, 0x11111000,
+	static const u32 values[] = {1, MT7932_QUEUE_GROUPS, 0xfedcba98, 0x11111000,
 		0x11111000, 0x76543210, 0xfedcba98, 0x003d1000};
 	unsigned int i;
 
@@ -40,6 +40,22 @@ static int mt_runtime_scheduler(struct mt7932 *m, bool publish)
 			return -EIO;
 	}
 	return 0;
+}
+
+/* The bootstrap ring leaves exactly one unposted slot at head. With
+ * IRQs and both DMA engines off, no other slot may still hold a record
+ * when the runtime transition overwrites the descriptors.
+ */
+static bool mt_boot_rx_clean(struct mt7932_ring *q)
+{
+	unsigned int i;
+
+	if (q->head >= q->count || q->tail != (q->head + 1) % q->count)
+		return false;
+	for (i = 0; i < q->count; i++)
+		if (i != q->head && (le32_to_cpu(READ_ONCE(q->desc[i].control)) & DONE))
+			return false;
+	return true;
 }
 
 static int mt_runtime_rebuild(struct mt7932 *m)
@@ -70,6 +86,10 @@ static int mt_runtime_rebuild(struct mt7932 *m)
 		if (q->count != counts[i] || (q->count &&
 		    (!q->desc || !q->buffers || q->slots != q->count)))
 			return -EINVAL;
+		if (mt_sta_enabled(m) && q->count && !mt_boot_rx_clean(q)) {
+			dev_err(&m->pdev->dev, "RX%u pending at runtime transition\n", i);
+			return -EBUSY;
+		}
 	}
 	for (i = 0; i < ARRAY_SIZE(m->tx); i++)
 		for (j = 0; j < m->tx[i].count; j++)
@@ -174,6 +194,25 @@ static int mt_runtime_ack(struct mt7932 *m, u32 bit)
 	return 0;
 }
 
+/* Runtime posts every slot. The IRQ thread can be waiting for
+ * response_lock with an older event already in memory. Check for
+ * visible work without consulting the thread's moving ring cursors.
+ * This snapshot cannot exclude a subsequent DMA completion.
+ */
+bool mt_runtime_rx_pending(struct mt7932 *m)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(m->rx); i++) {
+		struct mt7932_ring *q = &m->rx[i];
+
+		for (j = 0; j < q->count; j++)
+			if (le32_to_cpu(READ_ONCE(q->desc[j].control)) & DONE)
+				return true;
+	}
+	return false;
+}
+
 int mt_recovery_gate(struct mt7932 *m)
 {
 	/* Original observed 25F84 CID6b bodies, not PL country tables.
@@ -266,6 +305,9 @@ int mt_recovery_gate(struct mt7932 *m)
 	mt_runtime_publish(m);
 	phase = 8;
 	ret = mt_runtime_scheduler(m, false);
+	/* The final status clear can cover work completed with IRQs off. */
+	if (!ret && mt_sta_enabled(m) && mt_runtime_rx_pending(m))
+		ret = -EBUSY;
 out:
 	if (ret) {
 		mt_write(m, W + 0x204, 0);

@@ -57,6 +57,9 @@ void mt_request_recovery(struct mt7932 *m, const char *why)
 void mt_request_recovery_locked(struct mt7932 *m, const char *why)
 {
 	lockdep_assert_held(&m->response_lock);
+	/* The mac80211 station has a way of its own, see mt_sta_broken_locked(). */
+	if (mt_sta_enabled(m))
+		return;
 	if (!READ_ONCE(m->ready) || READ_ONCE(m->stopping) || test_and_set_bit(0, &m->recovery))
 		return;
 	dev_warn(&m->pdev->dev, "%s, which only a reset settles: restarting the radio (restart %d)\n",
@@ -123,6 +126,8 @@ void mt_stop_host(struct mt7932 *m)
 	}
 	/* A service invocation already in flight may have re-enabled the mask. */
 	mt_write(m, W + 0x204, 0);
+	if (mt_sta_enabled(m))
+		mt_sta_stop_host(m);
 	if (!m->interface_registered) {
 		cancel_work_sync(&m->recover_work);
 		return;

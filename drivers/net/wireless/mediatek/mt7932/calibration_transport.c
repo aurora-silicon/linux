@@ -14,6 +14,8 @@ int mt_cal_procedure(struct mt7932 *m, struct mt7932_cal_piece *pieces,
 	reinit_completion(&m->cal_response);
 	spin_lock_irqsave(&m->response_lock, flags);
 	ret = mt7932_cal_begin(&m->cal_state, logical);
+	if (!ret && mt_sta_enabled(m))
+		m->cal_state.deadline = deadline;
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	if (ret)
 		return ret;
@@ -39,6 +41,8 @@ int mt_cal_procedure(struct mt7932 *m, struct mt7932_cal_piece *pieces,
 	}
 	spin_lock_irqsave(&m->response_lock, flags);
 	ret = m->cal_state.error ?: (m->cal_state.done ? 0 : -EPROTO);
+	if (!ret && mt_sta_enabled(m) && time_after_eq(jiffies, deadline))
+		ret = -ETIMEDOUT;
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	if (!ret)
 		return 0;
@@ -111,6 +115,34 @@ int mt_calibration_gate(struct mt7932 *m)
 			goto out;
 		}
 	}
+	if (mt_sta_enabled(m)) {
+		static const u8 five[] = { 36, 40, 44, 48, 149, 153, 157, 161, 165 };
+
+		m->cal_5g_verified = false;
+		memset(request, 0, sizeof(request));
+		put_unaligned_le32(0x1000, request + 4);
+		put_unaligned_le32(1, request + 8);
+		if (mt7932_cal_request_replies(request) != 3) {
+			ret = -EPROTO;
+			goto out;
+		}
+		for (at = 0; at < ARRAY_SIZE(five); at++) {
+			struct mt7932_cal_piece check[7];
+
+			put_unaligned_le32(five[at], request + 12);
+			ret = mt7932_cal_requested(oca->data, oca->size, request,
+						   sizeof(request), m->smart_version,
+						   m->module_byte, check, &input_tag);
+			if (ret < 0) {
+				mt_cal_input_error(m, ret, input_tag, "D7 5G plan");
+				goto out;
+			}
+			if (ret != 5) {
+				ret = -EPROTO;
+				goto out;
+			}
+		}
+	}
 	phase = "WCAL command/reply";
 	body[0] = 3;
 	body[1] = 0;
@@ -121,6 +153,7 @@ int mt_calibration_gate(struct mt7932 *m)
 	if (ret)
 		goto out;
 	if (m->reply_length < 44 || m->reply[28] != 0xed || m->reply[32] ||
+	    (mt_sta_enabled(m) && !mt7932_cal_echo(m->reply, m->reply_length)) ||
 	    get_unaligned_le32(m->reply + 40)) {
 		dev_err(&m->pdev->dev, "WCAL_REPLY_REJECTED: length=%zu eid=%02x ext=%02x\n",
 			m->reply_length, m->reply[28], m->reply[32]);
@@ -144,6 +177,8 @@ int mt_calibration_gate(struct mt7932 *m)
 	dev_dbg(&m->pdev->dev, "POWER_ON_CAL_COMPLETE: %u groups, %d fragments\n", group, planned);
 	phase = "queued D7 planning/command/completion";
 	ret = mt_cal_drain_requests(m, oca);
+	if (!ret && mt_sta_enabled(m))
+		m->cal_5g_verified = true;
 out:
 	if (ret)
 		dev_err(&m->pdev->dev, "CALIBRATION_FAILED: phase=%s error=%d\n", phase, ret);

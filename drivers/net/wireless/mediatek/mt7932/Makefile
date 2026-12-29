@@ -14,3 +14,5 @@ mt7932-fullmac-$(CONFIG_MT7932_KUNIT_TEST) += move-test.o
 mt7932-fullmac-$(CONFIG_MT7932_KUNIT_TEST) += wow-test.o
 
 mt7932-fullmac-$(CONFIG_MT7932_KUNIT_TEST) += pmf-lpi-test.o
+
+obj-$(CONFIG_MT7932_SOFTMAC) += softmac/

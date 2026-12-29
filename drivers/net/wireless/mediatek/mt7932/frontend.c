@@ -7,7 +7,6 @@ static int mt_scan_submit_next(struct mt7932 *m);
 static int mt_scan_admit(struct mt7932 *m);
 static int mt_set_bss(struct mt7932 *m, bool active);
 static int mt_net_stop(struct net_device *netdev);
-static void mt_cal_work(struct work_struct *work);
 
 /* Standard cfg80211 scan and station interface. */
 struct mt7932 *mt_from_wiphy(struct wiphy *wiphy)
@@ -666,14 +665,14 @@ static const struct net_device_ops mt_net_ops = {
 	.ndo_set_mac_address = mt_set_mac_address,
 };
 
-static void mt_cal_work(struct work_struct *work)
+void mt_cal_work(struct work_struct *work)
 {
 	struct mt7932 *m = container_of(work, struct mt7932, cal_work);
 	const struct firmware *oca;
 	struct mt7932_cal_piece pieces[7];
 	u8 request[16];
 	unsigned long flags;
-	unsigned int count, input_tag;
+	unsigned int count, input_tag, served = 0;
 	int ret;
 
 	mutex_lock(&m->command_mutex);
@@ -687,6 +686,12 @@ static void mt_cal_work(struct work_struct *work)
 	for (;;) {
 		spin_lock_irqsave(&m->response_lock, flags);
 		count = m->idle.requested ? 0 : m->cal_request_count;
+		/* Requests that never end must not keep a stop waiting for command_mutex. */
+		if (mt_sta_enabled(m) && count && served++ >= ARRAY_SIZE(m->cal_requests)) {
+			spin_unlock_irqrestore(&m->response_lock, flags);
+			ret = -EOVERFLOW;
+			break;
+		}
 		if (count) {
 			memcpy(request, m->cal_requests[m->cal_request_head], 16);
 			m->cal_request_head = (m->cal_request_head + 1) % ARRAY_SIZE(m->cal_requests);
