@@ -1034,6 +1034,8 @@ void iomfb_reset_transport(struct apple_dcp *dcp)
 	memset(dcp->ch_oobasync.cb_reply, 0, sizeof(dcp->ch_oobasync.cb_reply));
 	dcp->present_state_h17p.pending = false;
 	dcp->present_state_h17p.accepted = false;
+	dcp->iomfb.ind_waiting_linear = false;
+	dcp->iomfb.ind_transition_retries = 0;
 	mutex_unlock(&dcp->iomfb.lock);
 	iomfb_v27_idle_cache_reset(dcp);
 	iomfb_opaque_x_restarted(dcp);
@@ -2096,6 +2098,10 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 	for (l = 1; single_surface && l < SWAP_SURFACES; l++)
 		if (!req->surf_null[l])
 			single_surface = false;
+
+	if (dcp_interchange_yields_to_indicator(dcp) &&
+	    dcp_indicator_wanted(dcp))
+		single_surface = false;
 
 	if (dcp_v27_idle_cache_supported(dcp)) {
 		if (!single_surface) {
@@ -9069,6 +9075,60 @@ static void iomfb_retire_slot_h17p(struct apple_dcp *dcp,
 }
 
 /*
+ * Whether any dropped present still owned by this pipe may leave an
+ * Interchange primary surface in slot 0.
+ */
+static bool iomfb_dropped_primary_compressed_locked_h17p(struct apple_dcp *dcp)
+{
+	struct iomfb_scanout_h17p *dropped;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
+		if (!(dropped->peer_only & BIT(0)) &&
+		    dcp_fb_is_interchange(dropped->fb[0]))
+			return true;
+	return false;
+}
+
+/*
+ * Whether firmware may still scan out an Interchange primary surface on slot 0
+ * (this swap, the currently retained scanout, or an unsettled dropped swap).
+ */
+static bool iomfb_primary_compressed_locked_h17p(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (dcp->iomfb.next_scanout &&
+	    dcp_fb_is_interchange(dcp->iomfb.next_scanout->fb[0]))
+		return true;
+	if (dcp->iomfb.scanout &&
+	    dcp_fb_is_interchange(dcp->iomfb.scanout->fb[0]))
+		return true;
+	return iomfb_dropped_primary_compressed_locked_h17p(dcp);
+}
+
+static bool iomfb_indicator_live_locked_h17p(struct apple_dcp *dcp)
+{
+	unsigned int slot = dcp->camera_ind.surf;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (!dcp->camera_ind.has_surf)
+		return false;
+	if (dcp->iomfb.scanout && dcp->iomfb.scanout->fb[slot])
+		return true;
+	if (dcp->iomfb.next_scanout && dcp->iomfb.next_scanout->fb[slot])
+		return true;
+	return iomfb_dropped_holds_h17p(dcp, slot);
+}
+
+bool iomfb_indicator_live_h17p(struct apple_dcp *dcp)
+{
+	if (!dcp->camera_ind.has_surf || !iomfb_uses_queue(dcp))
+		return false;
+	guard(mutex)(&dcp->iomfb.lock);
+	return iomfb_indicator_live_locked_h17p(dcp);
+}
+
+/*
  * The swap being built carries @frame (NULL: no indicator) in the indicator
  * slot. The snapshot of this present takes the reference, so the image stays
  * alive while the firmware may scan it out, and replays (brightness) keep it.
@@ -9091,6 +9151,29 @@ bool iomfb_scanout_set_indicator_h17p(struct apple_dcp *dcp,
 		dcp_indicator_frame_put(frame);
 		return false;
 	}
+	if (frame && dcp_interchange_yields_to_indicator(dcp) &&
+	    iomfb_primary_compressed_locked_h17p(dcp)) {
+		/*
+		 * Never combine the indicator slot with an Interchange primary
+		 * on H17P. When no indicator is on screen yet, wait quietly
+		 * for a linear primary swap to retire slot 0 so capture_privacy
+		 * keeps its normal confirmation deadline; if an indicator was
+		 * somehow already live, clear the slot and report uncovered.
+		 */
+		if (next->fb[slot]) {
+			drm_framebuffer_put(next->fb[slot]);
+			next->fb[slot] = NULL;
+		}
+		dcp_indicator_frame_put(frame);
+		if (*was_shown) {
+			dcp->iomfb.ind_waiting_linear = false;
+			dcp_indicator_uncovered(dcp);
+		} else {
+			dcp->iomfb.ind_waiting_linear = true;
+		}
+		return false;
+	}
+	dcp->iomfb.ind_waiting_linear = false;
 	if (next->fb[slot])
 		drm_framebuffer_put(next->fb[slot]);
 	next->fb[slot] = frame ? &frame->fb : NULL;
@@ -9449,6 +9532,47 @@ static void iomfb_settle_dropped_h17p(struct apple_dcp *dcp, u32 slots,
 }
 
 /*
+ * Bounded self-kicks to settle a dropped compressed primary or dropped
+ * indicator slot after an unshown completion on single-plane H17P.
+ */
+#define IOMFB_IND_TRANSITION_RETRIES	3
+
+static void iomfb_indicator_transition_check_locked_h17p(struct apple_dcp *dcp,
+							 bool shown)
+{
+	struct iomfb_scanout_h17p *scanout = dcp->iomfb.scanout;
+	unsigned int slot = dcp->camera_ind.surf;
+	bool wanted;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (!dcp_interchange_yields_to_indicator(dcp))
+		return;
+	wanted = dcp_indicator_wanted(dcp);
+	if (shown) {
+		dcp->iomfb.ind_transition_retries = 0;
+		if (!wanted || (scanout && scanout->fb[slot])) {
+			dcp->iomfb.ind_waiting_linear = false;
+			return;
+		}
+		if (dcp->iomfb.ind_waiting_linear &&
+		    !iomfb_primary_compressed_locked_h17p(dcp)) {
+			dcp->iomfb.ind_waiting_linear = false;
+			dcp_indicator_kick_work(dcp);
+		}
+		return;
+	}
+	if (dcp->iomfb.ind_transition_retries >= IOMFB_IND_TRANSITION_RETRIES)
+		return;
+	if ((wanted && dcp->iomfb.ind_waiting_linear && scanout &&
+	     !dcp_fb_is_interchange(scanout->fb[0]) &&
+	     iomfb_dropped_primary_compressed_locked_h17p(dcp)) ||
+	    (!wanted && iomfb_indicator_live_locked_h17p(dcp))) {
+		dcp->iomfb.ind_transition_retries++;
+		dcp_indicator_kick_work(dcp);
+	}
+}
+
+/*
  * A present completed without @shown replaced nothing the firmware showed:
  * every framebuffer it may still read stays referenced, dropped ones and the
  * camera indicator's, until a displayed present replaces their slots.
@@ -9481,6 +9605,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 			for (i = 0; shown && i < SWAP_SURFACES; i++)
 				iomfb_retire_slot_h17p(dcp, scanout, i);
 			iomfb_settle_dropped_h17p(dcp, slots, peer);
+			iomfb_indicator_transition_check_locked_h17p(dcp, shown);
 			return false;
 		}
 	}
@@ -9489,6 +9614,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 			       IOMFB_OPAQUE_X_NEEDED);
 	iomfb_scanout_complete_h17p(dcp, shown);
 	iomfb_settle_dropped_h17p(dcp, slots, peer);
+	iomfb_indicator_transition_check_locked_h17p(dcp, shown);
 	return true;
 }
 

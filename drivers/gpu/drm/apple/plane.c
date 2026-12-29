@@ -553,6 +553,35 @@ VISIBLE_IF_KUNIT bool apple_overlay_blocked(struct apple_dcp *dcp,
 	return dcp_indicator_wanted(dcp);
 }
 
+/*
+ * A single-plane H17P pipe with a capture indicator cannot combine an
+ * Interchange primary surface with the indicator slot: refuse Interchange on
+ * the primary while the indicator is wanted or still live on firmware
+ * (scanout, next_scanout, or dropped), so userspace transitions to linear
+ * first and waits for the indicator to retire before re-enabling compression.
+ * While the indicator is not live, system resume and CRTC wake from DPMS off
+ * stay allowed so the display never stays dark; the swap builder withholds the
+ * indicator until a linear primary replaces slot 0.
+ */
+VISIBLE_IF_KUNIT bool apple_interchange_blocked(struct apple_dcp *dcp,
+						const struct drm_atomic_commit *commit,
+						const struct drm_crtc_state *old_crtc_state,
+						const struct drm_crtc_state *new_crtc_state,
+						const struct drm_plane_state *new)
+{
+	if (!dcp_interchange_yields_to_indicator(dcp) ||
+	    new->plane->type != DRM_PLANE_TYPE_PRIMARY ||
+	    !dcp_fb_is_interchange(new->fb))
+		return false;
+	if (iomfb_indicator_live_h17p(dcp))
+		return true;
+	if (commit->duplicated ||
+	    (old_crtc_state && !old_crtc_state->active &&
+	     new_crtc_state && new_crtc_state->active))
+		return false;
+	return dcp_indicator_wanted(dcp);
+}
+
 static int apple_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *commit)
 {
@@ -646,6 +675,13 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	    apple_overlay_blocked(target, commit,
 				  drm_atomic_get_old_plane_state(commit, plane),
 				  new_plane_state))
+		return -EINVAL;
+
+	if (target &&
+	    apple_interchange_blocked(target, commit,
+				      drm_atomic_get_old_crtc_state(commit,
+								    new_plane_state->crtc),
+				      crtc_state, new_plane_state))
 		return -EINVAL;
 
 	if (scaled)

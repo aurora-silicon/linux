@@ -10,6 +10,7 @@
 #include "dcp-notch.h"
 #include "dcp-scale.h"
 #include <linux/soc/apple/panel-notch.h>
+#include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
@@ -858,6 +859,8 @@ struct dcp_camera_indicator {
 	struct dcp_ind_visible visible;
 	/* What every swap must carry, as the capture privacy core asked. */
 	struct dcp_ind_presentation want;
+	/* Request generation last nudged to userspace for a linear transition. */
+	u64 linear_nudge_gen;
 	/* Active v3 validated theme reference (NULL: built-in default). */
 	struct capture_privacy_theme *want_theme;
 	unsigned int style;
@@ -2177,6 +2180,13 @@ struct apple_dcp {
 		 */
 		u32 clear_slots;
 		struct iomfb_transaction *clear;
+		/*
+		 * H17P Interchange primary waiting for linear slot 0 to retire
+		 * before attaching the capture indicator, and bounded retries
+		 * after unshown transition swaps (iomfb.lock).
+		 */
+		bool ind_waiting_linear;
+		unsigned int ind_transition_retries;
 		/* The swap ID and the slots of the last present sent (iomfb_present_sent_h17p()) */
 		u32 sent_swap_id;
 		u32 sent_slots;
@@ -2440,6 +2450,7 @@ const struct drm_edid *dcp_firmware_edid(struct apple_dcp *dcp, u64 *generation,
 
 bool iomfb_scanout_set_indicator_h17p(struct apple_dcp *dcp,
 				      struct dcp_indicator_frame *frame, bool *was_shown);
+bool iomfb_indicator_live_h17p(struct apple_dcp *dcp);
 void iomfb_prepare_cursor_h17p(struct apple_dcp *dcp);
 void iomfb_cursor_off_h17p(struct apple_dcp *dcp, bool off);
 void iomfb_overlay_off_h17p(struct apple_dcp *dcp, u32 slot, bool off);
@@ -2942,29 +2953,57 @@ static inline void dcp_limit_iomfb_surfaces(struct apple_dcp *dcp)
 	set_bit(0, dcp->iomfb_surfaces);
 }
 
+static inline bool dcp_fb_is_interchange(const struct drm_framebuffer *fb)
+{
+	return fb && fb->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+}
+
+static inline bool dcp_is_h17p_pipe(const struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_H17P ||
+	       (dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+		dcp->hw.v27_variant == DCP_V27_VARIANT_H17P);
+}
+
 /*
  * Whether this DCP may advertise DRM_FORMAT_MOD_APPLE_INTERCHANGE on its
  * scanout planes. Non-H17P profiles support Interchange across multi-surface
  * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P pipes
- * (DCP_FIRMWARE_H17P, and firmware 27 with the H17P method variant, which is a
- * T8140 that was updated), submitting any second swap surface (such as the
- * reserved capture indicator slot) over an Interchange primary surface
+ * (DCP_FIRMWARE_H17P, and firmware 27 with the H17P method variant),
+ * submitting any second swap surface over an Interchange primary surface
  * triggers a per-frame display FIFO underrun (LTR monitor FIFO level 0) that
- * blanks most of the panel. Restrict H17P Interchange to single-surface
- * pipelines that opt in via hw.supports_interchange. Profiles that set
+ * blanks most of the panel. Restrict H17P Interchange to single-plane
+ * pipelines that opt in via hw.supports_interchange. When a single-plane H17P
+ * pipe also owns a reserved capture indicator surface, Interchange stays
+ * advertised for idle scanout and yields to linear before the indicator slot
+ * is attached (dcp_interchange_yields_to_indicator()). Profiles that set
  * hw.linear_scanout_only never get it, whatever their firmware ABI.
  */
 static inline bool dcp_supports_interchange(const struct apple_dcp *dcp)
 {
 	if (dcp->hw.linear_scanout_only)
 		return false;
-	if (dcp->fw_compat != DCP_FIRMWARE_H17P &&
-	    dcp->hw.v27_variant != DCP_V27_VARIANT_H17P)
+	if (!dcp_is_h17p_pipe(dcp))
 		return true;
-	if (dcp->camera_ind.has_surf ||
-	    bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES) > 1)
+	if (bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES) > 1)
+		return false;
+	if (dcp->camera_ind.has_surf &&
+	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G)
 		return false;
 	return dcp->hw.supports_interchange;
+}
+
+/*
+ * Whether a single-plane H17P pipe that advertises Interchange must retire
+ * compressed slot 0 to linear before attaching its capture indicator surface,
+ * and refuse Interchange until the indicator slot has retired from firmware.
+ */
+static inline bool dcp_interchange_yields_to_indicator(const struct apple_dcp *dcp)
+{
+	return dcp_is_h17p_pipe(dcp) &&
+	       dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G &&
+	       dcp->camera_ind.has_surf &&
+	       dcp_supports_interchange(dcp);
 }
 
 /*
@@ -2992,6 +3031,7 @@ void dcp_indicator_release(struct apple_dcp *dcp);
 void dcp_indicator_bind(struct apple_dcp *dcp);
 void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit);
 bool dcp_indicator_wanted(struct apple_dcp *dcp);
+void dcp_indicator_kick_work(struct apple_dcp *dcp);
 struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 						     const struct drm_crtc_state *cs);
 void dcp_indicator_frame_put(struct dcp_indicator_frame *frame);
