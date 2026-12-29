@@ -17,7 +17,7 @@ MUTATIONS = {
     "wrong-display": ("<&dcpext0_die1>", "<&dcpext0>"),
     "wrong-pmic": ("<&nub_spmi0_die1>", "<&nub_spmi0>"),
     "alias-cpu": ("<0x42 0x80688000", "<0x02 0x80688000"),
-    "enable-sleep": ('&sleep { status = "okay"; };',),
+    "disable-sleep": ('&sleep { status = "disabled"; };',),
     "enable-pmic": ('&nub_spmi0_die1 { status = "okay"; };',),
     "drop-rtc": ("73 74 76 122", "73 74 122"),
 }
@@ -76,7 +76,7 @@ def inventory(dtb):
 
     check(get(SLEEP, "compatible"), ["apple,t6050-ultra-sleep"], "compatible")
     for node in (SLEEP, GATE):
-        check(get(node, "status"), ["disabled"], node)
+        check(get(node, "status"), ["okay"], node)
     check(ranges(GATE), [(0x28062c000, 4)], "boot CPU gate")
     # The two dies repeat the same three clusters of six CPUs.
     cpus = subprocess.check_output(["fdtget", "-l", str(dtb), "/cpus"], text=True)
