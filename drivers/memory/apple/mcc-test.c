@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Included by mcc.c to exercise allocation failure and cache handoff. */
 #include <kunit/device.h>
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
+#include <linux/ioport.h>
 #include <linux/sizes.h>
 #include <linux/vmalloc.h>
 
@@ -18,6 +20,10 @@ struct apple_mcc_test {
 	unsigned int t8132_enable_calls;
 	int t8132_disable_ret;
 	int restored_cold;
+	unsigned int ioremap_calls;
+	resource_size_t last_ioremap_base;
+	resource_size_t last_ioremap_size;
+	void *dummy_io;
 };
 
 static int apple_mcc_test_disable_t8132(struct apple_mcc *mcc)
@@ -65,6 +71,19 @@ static void apple_mcc_test_dcs_ctl_write(struct apple_mcc *mcc, unsigned int ch,
 
 	ctx->dcs_ctl_writes[ch]++;
 	ctx->dcs_ctl_val[ch] = val;
+}
+
+static void __iomem *apple_mcc_test_ioremap_np(struct device *dev,
+					       resource_size_t base,
+					       resource_size_t size)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->ioremap_calls++;
+	ctx->last_ioremap_base = base;
+	ctx->last_ioremap_size = size;
+	return (__force void __iomem *)ctx->dummy_io;
 }
 
 static void apple_mcc_test_write(struct apple_mcc *mcc, unsigned int plane,
@@ -662,12 +681,175 @@ static void apple_mcc_test_turn_off_and_boot_dma_lost(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 4U);
 }
 
+static void apple_mcc_test_t6000_dcs_pg(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	unsigned int saved_flags = pm_suspend_global_flags;
+#endif
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	unsigned int ch;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-t6000-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->dcs_amcc_pg = true;
+	mcc->nr_dcs_ctl = MCC_MAX_DCS_CH;
+	for (ch = 0; ch < MCC_MAX_DCS_CH; ch++)
+		ctx->dcs_ctl_val[ch] = 0x07070100U;
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+
+	apple_mcc_dcs_pg_enable(mcc, true);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < MCC_MAX_DCS_CH; ch++)
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07071100U);
+
+#ifdef CONFIG_SUSPEND
+	/* s2idle keeps DCS_CTL live without firmware intervention. */
+	pm_suspend_global_flags = 0;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[MCC_MAX_DCS_CH - 1], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[MCC_MAX_DCS_CH - 1], 1U);
+
+	/*
+	 * Firmware deep sleep does zero MMIO writes when BIT(12) survives, and
+	 * self-heals any channel whose BIT(12) was cleared.
+	 */
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	for (ch = 0; ch < MCC_MAX_DCS_CH; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 2U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 1U);
+	}
+
+	ctx->dcs_ctl_val[MCC_MAX_DCS_CH - 1] = 0x07070100U;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[MCC_MAX_DCS_CH - 1], 0x07071100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[MCC_MAX_DCS_CH - 1], 2U);
+#endif
+
+#ifdef CONFIG_HIBERNATION
+	kunit_activate_static_stub(test, apple_mcc_restored_cold,
+				   apple_mcc_test_restored_cold);
+	ctx->restored_cold = 1;
+	ctx->dcs_ctl_val[MCC_MAX_DCS_CH - 1] = 0x07070100U;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[MCC_MAX_DCS_CH - 1], 0x07071100U);
+#endif
+
+	/* Unbind/shutdown restores only BIT(12), preserving other bits. */
+	ctx->dcs_ctl_val[0] |= BIT(4);
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070110U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[MCC_MAX_DCS_CH - 1], 0x07070100U);
+
+#ifdef CONFIG_SUSPEND
+	/* Inactive controller stays untouched across deep-sleep resume. */
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070110U);
+	pm_suspend_global_flags = saved_flags;
+#endif
+}
+
+static void apple_mcc_test_t6000_probe_dcs_amcc_pg(struct kunit *test)
+{
+	const unsigned int max_amcc = MCC_MAX_DCS_CH / T6000_DCS_PER_AMCC;
+	struct resource small = DEFINE_RES_MEM(0x10000000U,
+					       T6000_AMCC_MIN_SIZE - 1);
+	struct platform_device *pdev;
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	struct resource *res;
+	unsigned int i;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->dummy_io = kunit_kzalloc(test, T6000_DCS_BLOCK_LEN, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->dummy_io);
+	res = kunit_kcalloc(test, max_amcc + 1, sizeof(*res), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, res);
+	pdev = kunit_platform_device_alloc(test, "apple-mcc-t6000-probe",
+					   PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	mcc = &ctx->mcc;
+	test->priv = ctx;
+
+	for (i = 0; i < MCC_MAX_DCS_CH; i++)
+		ctx->dcs_ctl_val[i] = 0x07070100U;
+	for (i = 0; i < max_amcc + 1; i++)
+		res[i] = (struct resource)DEFINE_RES_MEM(0x10000000U + i * SZ_16M,
+							 SZ_16M);
+
+	kunit_activate_static_stub(test, apple_mcc_ioremap_np,
+				   apple_mcc_test_ioremap_np);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+
+	/* Zero apertures must fail before any mapping or register access. */
+	KUNIT_EXPECT_EQ(test, apple_mcc_probe_dcs_amcc_pg(pdev, mcc), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+
+	/* Undersized aperture must fail before any mapping or register access. */
+	KUNIT_ASSERT_EQ(test, platform_device_add_resources(pdev, &small, 1), 0);
+	KUNIT_EXPECT_EQ(test, apple_mcc_probe_dcs_amcc_pg(pdev, mcc), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+
+	/* Exceeding MCC_MAX_DCS_CH must fail before modifying hardware. */
+	KUNIT_ASSERT_EQ(test, platform_device_add_resources(pdev, res, max_amcc + 1), 0);
+	KUNIT_EXPECT_EQ(test, apple_mcc_probe_dcs_amcc_pg(pdev, mcc), -EINVAL);
+	KUNIT_EXPECT_EQ(test, mcc->nr_dcs_ctl, 0U);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 0U);
+
+	/* 32-channel T6001/T6002 boundary with exact minimum aperture size. */
+	memset(mcc, 0, sizeof(*mcc));
+	ctx->ioremap_calls = 0;
+	res[0] = (struct resource)DEFINE_RES_MEM(0x10000000U, T6000_AMCC_MIN_SIZE);
+	KUNIT_ASSERT_EQ(test, platform_device_add_resources(pdev, res, max_amcc), 0);
+	KUNIT_EXPECT_EQ(test, apple_mcc_probe_dcs_amcc_pg(pdev, mcc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, MCC_MAX_DCS_CH);
+	KUNIT_EXPECT_EQ(test, ctx->last_ioremap_base,
+			res[max_amcc - 1].start +
+			T6000_DCS_BLOCK(T6000_DCS_PER_AMCC - 1));
+	KUNIT_EXPECT_EQ(test, ctx->last_ioremap_size,
+			(resource_size_t)T6000_DCS_BLOCK_LEN);
+	KUNIT_EXPECT_EQ(test, mcc->nr_dcs_ctl, MCC_MAX_DCS_CH);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_amcc_pg);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07071100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[MCC_MAX_DCS_CH - 1], 0x07071100U);
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
 	KUNIT_CASE(apple_mcc_test_not_ready),
 	KUNIT_CASE(apple_mcc_test_t8103_dcs_lp),
 	KUNIT_CASE(apple_mcc_test_t8132_dcs_pg),
+	KUNIT_CASE(apple_mcc_test_t6000_dcs_pg),
+	KUNIT_CASE(apple_mcc_test_t6000_probe_dcs_amcc_pg),
 	KUNIT_CASE(apple_mcc_test_t8132_s2idle_slc),
 	KUNIT_CASE(apple_mcc_test_t8132_hibernation_restore),
 	KUNIT_CASE(apple_mcc_test_t6030_planes),

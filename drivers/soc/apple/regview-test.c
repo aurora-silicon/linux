@@ -389,8 +389,6 @@ static void regview_test_tables_counts(struct kunit *test)
 	} want[] = {
 		/* 4 regions x start/end/enable + 4 planes */
 		{ "apple,t8112-mcc", 16, 2 },
-		/* the same on controller 0, plus 4 planes on the other three */
-		{ "apple,t6000-mcc", 28, 4 },
 		/* ten bus fault and seven queue fault counters */
 		{ "apple,t8112-spmi-sideband", 17, 1 },
 		/* sixteen fault counters of the primary bus */
@@ -558,8 +556,21 @@ static void regview_test_show_strided(struct kunit *test)
 /* Each range reads the window of its own reg entry. */
 static void regview_test_show_multi_entry(struct kunit *test)
 {
-	const struct apple_regview_hw *hw = regview_test_hw("apple,t6000-mcc");
-	struct regview_test_ctx *ctx = regview_test_setup(test, hw, 0);
+	static const struct apple_regview_range multi_ranges[] = {
+		{ 0, MCC_TZ_BASE + 0x0, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-start" },
+		{ 0, MCC_TZ_BASE + 0x4, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-end" },
+		{ 0, MCC_TZ_BASE + 0x8, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-enable" },
+		{ 0, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
+		{ 1, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
+		{ 2, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
+		{ 3, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
+	};
+	static const struct apple_regview_hw multi_hw = {
+		.ranges = multi_ranges,
+		.nr_ranges = ARRAY_SIZE(multi_ranges),
+		.nr_regs = 4,
+	};
+	struct regview_test_ctx *ctx = regview_test_setup(test, &multi_hw, 0);
 	char line[64];
 	unsigned int reg;
 
