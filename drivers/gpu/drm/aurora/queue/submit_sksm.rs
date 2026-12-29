@@ -895,6 +895,11 @@ impl Queue {
                 j813,
                 g17p_regs: is_m5 && crate::chip::m5_board().g17p_regs,
                 g18_has_resources: is_hal400 && cmd.has_resources,
+                g18_usc_required: if is_hal400 && cmd.has_resources {
+                    cmd.render_plan.g18_usc_required()
+                } else {
+                    hal400::RENDER_USC_REQUIRED
+                },
                 mesh_class: if cmd.has_resources { cmd.render_plan.mesh_class } else {
                     resources::MESH_CLASS_NONE
                 },

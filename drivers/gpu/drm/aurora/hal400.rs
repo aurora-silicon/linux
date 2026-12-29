@@ -251,6 +251,15 @@ pub(crate) struct ComputePlanFields {
     pub(crate) register_pair: [u32; 2],
 }
 
+/// Per-render HAL400 resource fields carried inside `RenderPlan`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct RenderPlanFields {
+    /// Combined TA + 3D per-USC chunk demand for HAL400 `PoolCtrl.chunks[1]`.
+    pub(crate) chunk_demand: u32,
+    /// Per-stage `[TA, 3D]` USC required budgets in 1 MiB UMA blocks (`0` = default).
+    pub(crate) usc_required_blocks: [u16; 2],
+}
+
 /// Monotonic high-water-mark for a HAL400 compute queue's private-memory pool.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct ComputePoolHwm {
@@ -794,8 +803,23 @@ fn render_scratch_descriptors(
     Some((ta, d3))
 }
 
-/// Validate a HAL400 graphics-scratch sub-block and select TA (`0xa5e9`) and
-/// 3D (`0xa5f1`) launch resource words that fit the owned render UMA pool.
+/// Combine `[TA, 3D]` stage UMA requirements into a shared render pool
+/// budget (total bytes and per-USC chunks), bounded by `UMA_MAX_BYTES`.
+fn combine_render_stages(stages: &[RenderStageSizing; 2], uscs: u32) -> Option<(u64, u32)> {
+    let uscs64 = u64::from(uscs);
+    let max_chunks = (UMA_MAX_BYTES / 0x1_0000 / uscs64) * 64;
+    let total_chunks = stages[0].chunks_per_usc.checked_add(stages[1].chunks_per_usc)?;
+    let total_bytes = stages[0].bytes.checked_add(stages[1].bytes)?;
+    if u64::from(total_chunks) > max_chunks || total_bytes == 0 || total_bytes > UMA_MAX_BYTES {
+        return None;
+    }
+    Some((total_bytes, total_chunks))
+}
+
+/// Validate a HAL400 graphics-scratch sub-block and derive TA (`0xa5e9`) and
+/// 3D (`0xa5f1`) launch resource words plus the render UMA pool sizing
+/// (selecting ideal when both stages fit within `UMA_MAX_BYTES`, otherwise
+/// falling back to native minimum).
 #[inline(never)]
 pub(crate) fn plan_render_scratch_uapi(
     raw: &uapi::drm_aurora_g18_render_resources,
@@ -877,31 +901,35 @@ pub(crate) fn plan_render_scratch_uapi(
     } else {
         0
     };
-    let ideal = [
-        size_render_stage(&ta_desc, false, uscs, 0)?,
-        size_render_stage(&d3_desc, false, uscs, fs_floor)?,
-    ];
+    let ideal = match (
+        size_render_stage(&ta_desc, false, uscs, 0),
+        size_render_stage(&d3_desc, false, uscs, fs_floor),
+    ) {
+        (Ok(ta), Ok(d3)) => Some([ta, d3]),
+        _ => None,
+    };
     let minimum = [
         size_render_stage(&ta_desc, true, uscs, 0)?,
         size_render_stage(&d3_desc, true, uscs, fs_floor)?,
     ];
-    let owned_bytes = (DEFAULT_RENDER_BLOCKS as u64) * (UMA_BLOCK_BYTES as u64);
-    let owned_chunks = RENDER_CHUNK_COUNTERS[1];
-    let fits = |stages: &[RenderStageSizing; 2]| {
-        stages
-            .iter()
-            .all(|s| s.bytes <= owned_bytes && s.chunks_per_usc <= owned_chunks)
+    let (min_bytes, min_chunks) = combine_render_stages(&minimum, uscs).ok_or(ENOSPC)?;
+    let (selected, selected_bytes, selected_chunks) = match ideal
+        .and_then(|stages| combine_render_stages(&stages, uscs).map(|c| (stages, c)))
+    {
+        Some((stages, (bytes, chunks))) => (stages, bytes, chunks),
+        None => (minimum, min_bytes, min_chunks),
     };
-    let selected = if fits(&ideal) {
-        ideal
-    } else if fits(&minimum) {
-        minimum
-    } else {
-        return Err(ENOSPC);
-    };
+    let default_bytes = (DEFAULT_RENDER_BLOCKS as u64) * (UMA_BLOCK_BYTES as u64);
+    let pool_bytes = selected_bytes.max(default_bytes);
+    let pool_chunks = selected_chunks.max(RENDER_CHUNK_COUNTERS[1]);
+    let blk = UMA_BLOCK_BYTES as u64;
+    let usc_required_blocks = [
+        u16::try_from(selected[0].bytes / blk).map_err(|_| ENOSPC)?,
+        u16::try_from(selected[1].bytes / blk).map_err(|_| ENOSPC)?,
+    ];
     Ok(crate::resources::RenderPlan {
-        minimum_bytes: minimum[0].bytes.max(minimum[1].bytes),
-        ideal_bytes: selected[0].bytes.max(selected[1].bytes),
+        minimum_bytes: min_bytes,
+        ideal_bytes: pool_bytes,
         stages: [
             crate::resources::StagePlan {
                 resource_flags: selected[0].resource_word,
@@ -913,5 +941,9 @@ pub(crate) fn plan_render_scratch_uapi(
             },
         ],
         mesh_class: crate::resources::MESH_CLASS_NONE,
+        g18: RenderPlanFields {
+            chunk_demand: pool_chunks,
+            usc_required_blocks,
+        },
     })
 }
