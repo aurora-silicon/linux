@@ -513,6 +513,9 @@ struct apple_sleep_gate_coproc {
 	u32 ps;
 	/* Read-only firmware-owned PS word (PMGR2 PSD): inspected at the gate, never in ps_all. */
 	bool ps_ro;
+	/* Coprocessor-owned PMGR2 PSD slot range (inclusive, non-zero when checked). */
+	u16 psd_start;
+	u16 psd_end;
 	/* Only with a proven-readable ASC RUN control, never an arbitrary status. */
 	bool allow_unstarted;
 	bool strict_unbound;
@@ -1223,6 +1226,8 @@ struct apple_sleep {
 		bool must_stop;
 		bool sep;
 		u32 ps;
+		u16 psd_start;
+		u16 psd_end;
 		bool allow_unstarted;
 		bool strict_unbound;
 		bool disabled;
@@ -1380,6 +1385,7 @@ static bool apple_sleep_unavailable;
 static DEFINE_MUTEX(apple_sleep_smc_lock);
 static bool apple_sleep_t6050_full(const struct apple_sleep *s);
 static int apple_sleep_profile_check(struct apple_sleep *s);
+static const char *sleep_gate_unbound_running(struct apple_sleep *s);
 static void __iomem *sleep_region_reg(struct apple_sleep *s, u32 word);
 static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd);
 static int sleep_region_domain_offset(struct apple_sleep *s, struct device_node *pd);
@@ -1816,6 +1822,7 @@ static bool sleep_panel_refuses(const struct apple_sleep *s)
 static bool apple_sleep_deep_vetoed(void)
 {
 	struct apple_sleep *s = apple_sleep;
+	const char *unbound;
 
 	/* No S2R mailbox for this boot after a cold hibernate restore: .begin would refuse. */
 	if (READ_ONCE(s->mbox_lost)) {
@@ -1837,6 +1844,12 @@ static bool apple_sleep_deep_vetoed(void)
 
 	if (sleep_panel_refuses(s)) {
 		dev_info(s->dev, "deep sleep vetoed: the internal panel was not handed over\n");
+		return true;
+	}
+
+	unbound = sleep_gate_unbound_running(s);
+	if (unbound) {
+		dev_info(s->dev, "deep sleep vetoed: %s runs unbound\n", unbound);
 		return true;
 	}
 
@@ -4252,6 +4265,29 @@ static bool sleep_asc_running(struct apple_sleep *s, u32 ps, void __iomem *asc)
 	       (readl(asc + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN);
 }
 
+#define SLEEP_PSD_STRIDE	0x100
+#define SLEEP_PSD_STATE		0x80
+#define SLEEP_PSD_OFF		6
+
+/*
+ * Whether any PMGR2 PSD slot in [start, end] is still active (< SLEEP_PSD_OFF).
+ * Coprocessor-owned display PSD slots can remain powered even when the CPU's
+ * own PMGR domain has auto-idled below full power; Awake-Exit Check rejects
+ * deep sleep until the coprocessor's driver drops them.
+ */
+static bool sleep_psd_range_active(struct apple_sleep *s, u16 start, u16 end)
+{
+	unsigned int slot;
+
+	if (!end || !s->psd || s->psd_len < (size_t)(end + 1) * SLEEP_PSD_STRIDE)
+		return false;
+	for (slot = start; slot <= end; slot++) {
+		if ((readl(s->psd + slot * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) & 7) < SLEEP_PSD_OFF)
+			return true;
+	}
+	return false;
+}
+
 /* @pd's word in "ps": a power controller node, child of the PMGR that "ps" maps. */
 static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd)
 {
@@ -4891,6 +4927,8 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
 		g->sep = of_node_name_eq(g->np, "sep");
 		g->must_stop = coprocs[i].must_stop;
 		g->ps = coprocs[i].ps;
+		g->psd_start = coprocs[i].psd_start;
+		g->psd_end = coprocs[i].psd_end;
 		g->allow_unstarted = coprocs[i].allow_unstarted;
 		g->strict_unbound = coprocs[i].strict_unbound;
 		g->disabled = !of_device_is_available(g->np);
@@ -4915,6 +4953,32 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
 	}
 	for (i = s->gate_count; i < prev_count; i++)
 		apple_sleep_gate_clear(&s->gate[i]);
+}
+
+/*
+ * A must_stop coprocessor that is unbound and still running (such as a disabled
+ * display coprocessor whose firmware a loader left running without hand-off)
+ * would fail apple_sleep_gate_failed() in .enter after displays and devices
+ * have already suspended. Veto deep sleep up front so pm_suspend() takes s2idle
+ * before anything is suspended.
+ */
+static const char *sleep_gate_unbound_running(struct apple_sleep *s)
+{
+	unsigned int i;
+
+	if (s->soc && s->soc->ngate_coprocs)
+		apple_sleep_gate_prepare(s);
+
+	for (i = 0; i < s->gate_count; i++) {
+		struct apple_sleep_gate *g = &s->gate[i];
+
+		if (g->bound || !g->must_stop || g->sep || g->allow_unstarted)
+			continue;
+		if (sleep_asc_running(s, g->ps, g->asc) ||
+		    sleep_psd_range_active(s, g->psd_start, g->psd_end))
+			return g->name;
+	}
+	return NULL;
 }
 
 /*
@@ -4962,6 +5026,11 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 				dev_err(s->dev, "%s runs unbound: control %#x status %#x\n", g->name,
 					readl(g->asc + ASC_CPU_CONTROL),
 					readl(g->asc + ASC_CPU_STATUS));
+				running++;
+			} else if (g->must_stop &&
+				   sleep_psd_range_active(s, g->psd_start, g->psd_end)) {
+				dev_err(s->dev, "%s holds active PSD slots %#x..%#x unbound\n",
+					g->name, g->psd_start, g->psd_end);
 				running++;
 			} else if (g->must_stop && s->soc->gate_fail_closed &&
 				   (!g->asc || !g->ps)) {

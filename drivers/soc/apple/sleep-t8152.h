@@ -89,10 +89,14 @@ static const struct apple_sleep_extra_off t8152_extra_off[] = {
 };
 
 static const struct apple_sleep_gate_coproc t8152_gate_coprocs[] = {
-	{ .path = "/soc/display@286e00000", .must_stop = true, .ps = 0x14000, .ps_ro = true },
-	{ .path = "/soc/dcp@286e00000", .must_stop = true, .ps = 0x14000, .ps_ro = true },
-	{ .path = "/soc/display@32ae00000", .must_stop = true, .ps = 0xe00, .ps_ro = true },
-	{ .path = "/soc/display@502e00000", .must_stop = true, .ps = 0xaa0, .ps_ro = true },
+	{ .path = "/soc/display@286e00000", .must_stop = true, .ps = 0x14000, .ps_ro = true,
+	  .psd_start = 0x74, .psd_end = 0x80 },
+	{ .path = "/soc/dcp@286e00000", .must_stop = true, .ps = 0x14000, .ps_ro = true,
+	  .psd_start = 0x74, .psd_end = 0x80 },
+	{ .path = "/soc/display@32ae00000", .must_stop = true, .ps = 0xe00, .ps_ro = true,
+	  .psd_start = 0x82, .psd_end = 0x87 },
+	{ .path = "/soc/display@502e00000", .must_stop = true, .ps = 0xaa0, .ps_ro = true,
+	  .psd_start = 0x8a, .psd_end = 0x8f },
 	{ .path = "/soc/pmp@300500000", .must_stop = true, .ps = T8152_PS_PMP },
 	{ "/soc/nvme@325cc0000" },
 	{ "/soc/input@314600000" },
