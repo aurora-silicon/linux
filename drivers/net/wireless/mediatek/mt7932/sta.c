@@ -136,6 +136,7 @@ struct mt7932_sta {
 	bool other;			/* this connection has the second pair */
 	bool key_kept;			/* command_mutex: the chip has a key that mac80211 took away */
 	u8 chip_key[8];			/* command_mutex: the cipher each entry of the chip got last */
+	u64 rx_in, rx_out, rx_old;	/* frames into and out of rx_q, dropped up to this one */
 	u8 hw_keys[5];	/* command_mutex: ciphers of group keys 0..3, then pairwise */
 	bool pm_linked;	/* command_mutex */
 	u64 beacon_lost, beacon_events;
@@ -1533,7 +1534,10 @@ static void sta_stop(struct ieee80211_hw *hw, bool suspend)
 	unsigned int i;
 
 	napi_disable(&s->napi);
-	skb_queue_purge(&s->rx_q);
+	while ((skb = skb_dequeue(&s->rx_q))) {
+		s->rx_out++;
+		dev_kfree_skb(skb);
+	}
 	cancel_work_sync(&s->mgmt_work);
 	spin_lock_irqsave(&s->m->response_lock, flags);
 	s->stuck_ns = 0;
@@ -2791,8 +2795,13 @@ static int sta_poll(struct napi_struct *napi, int budget)
 
 	s->rx_polls++;
 	while (done < budget && (skb = skb_dequeue(&s->rx_q))) {
-		ieee80211_rx_napi(s->hw, NULL, skb, napi);
 		done++;
+		/* Under the last key, and the new one would take its number for its own. */
+		if (s->rx_out++ < READ_ONCE(s->rx_old)) {
+			dev_kfree_skb(skb);
+			continue;
+		}
+		ieee80211_rx_napi(s->hw, NULL, skb, napi);
 	}
 	if (done < budget)
 		napi_complete_done(napi, done);
@@ -2803,6 +2812,7 @@ static void sta_deliver(struct mt7932_sta *s, struct sk_buff *skb)
 {
 	if (READ_ONCE(s->up) && skb_queue_len_lockless(&s->rx_q) < STA_RX_QUEUE) {
 		skb_queue_tail(&s->rx_q, skb);
+		WRITE_ONCE(s->rx_in, s->rx_in + 1);
 		return;
 	}
 	s->rx_full += READ_ONCE(s->up);
@@ -3284,7 +3294,7 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 	/* Decrypted by the chip, with a key that it got from us. Without a packet
 	 * number replays can't be told.
 	 */
-	hw = (f.frame_control & IEEE80211_FCTL_PROTECTED) && !f.cipher_mismatch &&
+	hw = from_ap && (f.frame_control & IEEE80211_FCTL_PROTECTED) && !f.cipher_mismatch &&
 	     f.sec_mode != MT_CIPHER_NONE &&
 	     f.sec_mode == READ_ONCE(s->hw_keys[f.data[4] & 1 ? f.key_id & 3 : 4]);
 	i = ieee80211_hdrlen(cpu_to_le16(f.frame_control));
@@ -3727,6 +3737,13 @@ static int sta_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	WRITE_ONCE(s->proved, false);
 	mutex_unlock(&s->m->command_mutex);
 	memzero_explicit(body, sizeof(body));
+	/* The chip has used the new key for a while. What it decrypted before that can still
+	 * wait for mac80211, which gets the new key when this returns.
+	 */
+	if (add && !ret) {
+		synchronize_irq(pci_irq_vector(s->m->pdev, 0));
+		WRITE_ONCE(s->rx_old, READ_ONCE(s->rx_in));
+	}
 	if (add && ret) {
 		sta_drop_kept_key(s);
 		if (s->vif && READ_ONCE(s->authorized))
