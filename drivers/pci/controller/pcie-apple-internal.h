@@ -158,6 +158,12 @@
 #define PCIEC_INTR2AXI_CTRL		0x00080
 #define   PCIEC_INTR2AXI_ENABLE		BIT(0)
 
+/* Shared APCIe / ANS AXI2AF idle fabric clock-gating enable registers */
+#define APPLE_PCIE_AXI2AF_EN0		0x00104
+#define APPLE_PCIE_AXI2AF_EN1		0x00108
+#define   APPLE_PCIE_AXI2AF_EN_BIT	BIT(0)
+#define APPLE_PCIE_AXI2AF_MIN_SIZE	(APPLE_PCIE_AXI2AF_EN1 + sizeof(u32))
+
 /* T602x (M2-pro and co) */
 #define PORT_T602X_MSIADDR	0x016c
 #define PORT_T602X_MSIADDR_HI	0x0170
@@ -233,6 +239,8 @@ struct hw_info {
 	u32 pwren_on_ms;
 	bool sid_indexed_rid2sid;
 	bool retain_clocks;
+	/* Clear PORT_APPCLK_CGDIS at port setup even when retain_clocks is set. */
+	bool allow_appclk_cg;
 	bool adopt_link;
 	bool root_bus_only;
 	bool tunneled;
@@ -282,6 +290,12 @@ struct hw_info {
 	bool host_resumes_dart;
 	/* The root ports' setup is kept at probe and written again after a sleep */
 	bool s2r_rc_setup;
+	/*
+	 * Arm shared APCIe/ANS AXI2AF idle fabric gating (+0x104/+0x108 bit 0)
+	 * at cold-boot probe when the bootloader leaves those enable bits
+	 * clear while bringing up the PCIe/ANS block.
+	 */
+	bool arm_axi2af_on_probe;
 };
 
 struct apple_pcie_pd {
