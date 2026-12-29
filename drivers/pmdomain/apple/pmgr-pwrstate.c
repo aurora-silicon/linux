@@ -65,6 +65,8 @@
 #define APPLE_PMGR_PS_PARENT_TIMEOUT 10000
 #define APPLE_PMGR_T8122_PMS_C1PPT 0x160
 #define APPLE_PMGR_T6030_ATC3_USB 0xf0
+/* T8140's always-on PMGR, the block the AOP shares */
+#define APPLE_PMGR_T8140_AON_BASE 0x308280000ULL
 #define APPLE_PMGR_RESET_TIME 1
 #define APPLE_PMGR_T8132_RESET_TIME 10
 
@@ -81,6 +83,8 @@ struct apple_pmgr_ps {
 	bool system_sleep;
 	/* Lowered as macOS lowers it, and unlatched even in a system sleep. */
 	bool macos_lower;
+	/* In T8140's AOP-shared always-on PMGR (pmgr_mini). */
+	bool in_aon;
 	bool firmware_owned;
 	/* apple,sleep-retained: kept on while the system sleeps */
 	bool sleep_retained;
@@ -128,6 +132,11 @@ struct apple_pmgr_ps {
 	u32 census_reg;
 	int census_ret;
 	struct list_head census_node;
+	/*
+	 * Exclusive reservation shared with attach_dev(), power_on(), and
+	 * late_initcall_sync() boot-CLKGATE cleanup under genpd.slock.
+	 */
+	bool boot_clkgate_claimed;
 };
 
 #define genpd_to_apple_pmgr_ps(_genpd) container_of(_genpd, struct apple_pmgr_ps, genpd)
@@ -489,6 +498,9 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
 	int ret;
 
+	/* Reserve against late boot-CLKGATE cleanup (caller holds genpd.slock). */
+	ps->boot_clkgate_claimed = true;
+
 	/* Its coprocessor's firmware owns the state; Linux only holds a vote. */
 	if (ps->firmware_owned)
 		return 0;
@@ -787,14 +799,11 @@ static int apple_pmgr_ps_resume_early(struct device *dev)
 	return 0;
 }
 
-/* T8140's always-on PMGR, the block the AOP shares */
-#define APPLE_PMGR_T8140_AON_BASE 0x308280000ULL
-
 static bool apple_pmgr_ps_in_aon(struct device_node *node)
 {
 	struct resource res;
 
-	return node->parent && !of_address_to_resource(node->parent, 0, &res) &&
+	return node && node->parent && !of_address_to_resource(node->parent, 0, &res) &&
 	       res.start == APPLE_PMGR_T8140_AON_BASE;
 }
 
@@ -1341,13 +1350,15 @@ static void apple_pmgr_ps_probe_auto_enable(struct apple_pmgr_ps *ps)
 }
 
 /*
- * Read-only census of domains the loader left clock gated (target and actual
- * CLKGATE). It classifies, it never lowers: no cleanup writer exists, so the
- * eligible set is empty whatever the census reports. A future writer needs an
- * exclusive reservation shared with attach, a complete dependency inventory
- * and a terminal hardware ACK (aurora-silicon/linux#4939 broke the J413 ISP by
- * raising set4 at attach). The census uses probe's own state word read and the
- * DT only: no MMIO and no genpd state at all.
+ * Census of domains the loader left clock gated (target and actual CLKGATE).
+ * Probe-time classification uses probe's own state word read and the DT only
+ * (no extra MMIO and no genpd state). On non-audited SoCs and T8140's
+ * AOP-shared always-on PMGR this stays read-only with eligible 0. On T8140's
+ * main PMGR, a late_initcall_sync() writer lowers only allowlisted unused leaf
+ * domains whose parents are powered on and that have no attached or absent
+ * consumers, sharing an exclusive reservation with attach_dev()/power_on() and
+ * waiting for terminal hardware ACK (aurora-silicon/linux#4939 broke the J413
+ * ISP by raising set4 at attach).
  */
 enum apple_pmgr_census {
 	APPLE_PMGR_CENSUS_CANDIDATE,
@@ -1389,6 +1400,76 @@ static const char *const apple_pmgr_census_veto[] = {
 #define APPLE_PMGR_CENSUS_HAS_CHILD	BIT(0)
 #define APPLE_PMGR_CENSUS_MULTI		BIT(1)
 
+static bool boot_clkgate_cleanup = true;
+module_param(boot_clkgate_cleanup, bool, 0444);
+MODULE_PARM_DESC(boot_clkgate_cleanup,
+		 "Lower audited unused boot-CLKGATE domains to PWRGATE at late_initcall_sync");
+
+static bool apple_pmgr_pd_ignore_unused;
+static int __init apple_pmgr_pd_ignore_unused_setup(char *__unused)
+{
+	apple_pmgr_pd_ignore_unused = true;
+	return 0;
+}
+early_param("pd_ignore_unused", apple_pmgr_pd_ignore_unused_setup);
+
+/*
+ * Audited unused leaf boot-CLKGATE labels in T8140's main PMGR (pmgr_main).
+ * Vetoed roots (pms_fpwm0..4, pmgr_soc_ocla), camera isp_dprx (auto-pm and
+ * multi-domain consumer), and AON PMGR (pmgr_mini) audio leaves shared with
+ * AOP are excluded by census classification and never lowered.
+ */
+static const char *const apple_pmgr_t8140_boot_clkgate_allowlist[] = {
+	"msg", "fpwm1", "fpwm2", "i2c1", "i2c3", "dpa0",
+};
+
+/*
+ * Restrict boot-CLKGATE lowering to audited T8140 main-PMGR domains via the
+ * block compatible (ps->macos_lower) and non-AON PMGR check, honoring both
+ * pmgr_pwrstate.boot_clkgate_cleanup=0 and pd_ignore_unused.
+ */
+static bool apple_pmgr_ps_boot_clkgate_soc_supported(const struct apple_pmgr_ps *ps)
+{
+	return boot_clkgate_cleanup && !apple_pmgr_pd_ignore_unused &&
+	       ps->macos_lower && !ps->in_aon;
+}
+
+static bool apple_pmgr_ps_boot_clkgate_eligible(const struct apple_pmgr_ps *ps)
+{
+	return apple_pmgr_ps_boot_clkgate_soc_supported(ps) &&
+	       ps->genpd.name &&
+	       match_string(apple_pmgr_t8140_boot_clkgate_allowlist,
+			    ARRAY_SIZE(apple_pmgr_t8140_boot_clkgate_allowlist),
+			    ps->genpd.name) >= 0;
+}
+
+static bool apple_pmgr_ps_word_is_clean_clkgate(u32 reg)
+{
+	return FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_CLKGATE &&
+	       FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) == APPLE_PMGR_PS_CLKGATE &&
+	       !(reg & (APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET | APPLE_PMGR_BUSY |
+			APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_AUTO_ENABLE |
+			APPLE_PMGR_PS_MIN));
+}
+
+/*
+ * Bookkeeping-only attach hook installed on audited domains: claims the domain
+ * under genpd.slock before genpd_add_device() increments device_count, with
+ * zero MMIO and zero power-on so ordered multi-domain consumers stay untouched.
+ */
+static int apple_pmgr_ps_attach_dev(struct generic_pm_domain *genpd,
+				    struct device *dev)
+{
+	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
+	unsigned long flags;
+
+	spin_lock_irqsave(&genpd->slock, flags);
+	ps->boot_clkgate_claimed = true;
+	spin_unlock_irqrestore(&genpd->slock, flags);
+
+	return 0;
+}
+
 /*
  * @nparents: its own power-domains count (-ENOENT if it has none);
  * @refs: APPLE_PMGR_CENSUS_* flags from the nodes naming it.
@@ -1408,7 +1489,7 @@ static enum apple_pmgr_census apple_pmgr_ps_census_classify(const struct apple_p
 	if (ps->auto_managed || ps->auto_pm_opt_in || ps->no_auto_pm || ps->no_auto_enable)
 		return APPLE_PMGR_CENSUS_AUTO_PM;
 	if (ps->sleep_retained || ps->sleep_driver_owned || ps->sleep_wakeup_path ||
-	    ps->force_disable || ps->force_reset || ps->macos_lower || ps->min_state)
+	    ps->force_disable || ps->force_reset || ps->in_aon || ps->min_state)
 		return APPLE_PMGR_CENSUS_POLICY;
 	if (match_string(apple_pmgr_census_veto, ARRAY_SIZE(apple_pmgr_census_veto),
 			 ps->genpd.name) >= 0)
@@ -1482,11 +1563,192 @@ static enum apple_pmgr_census apple_pmgr_ps_census(const struct apple_pmgr_ps *p
 		apple_pmgr_ps_census_refs(ps));
 }
 
+/*
+ * Return true if @ps has any absent fw_devlink consumer or any enabled DT
+ * consumer node referencing it, so late-loading drivers are never surprised.
+ */
+static bool apple_pmgr_ps_has_absent_consumer(const struct apple_pmgr_ps *ps)
+{
+	struct device_node *np;
+
+	if (ps->genpd.has_provider && ps->genpd.provider &&
+	    fw_devlink_count_absent_consumers(ps->genpd.provider) > 0)
+		return true;
+
+	if (!ps->dev->of_node)
+		return false;
+
+	for_each_node_with_property(np, "power-domains") {
+		struct of_phandle_iterator it;
+		int err;
+
+		if (of_property_present(np, "#power-domain-cells") ||
+		    !of_device_is_available(np))
+			continue;
+
+		of_for_each_phandle(&it, err, np, "power-domains", "#power-domain-cells", -1) {
+			if (it.node == ps->dev->of_node) {
+				of_node_put(it.node);
+				of_node_put(np);
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Verify the single parent domain (if any) is IRQ-safe and powered on, holding
+ * parent->slock across the child register write (child-then-parent, matching
+ * genpd's own lock order). Caller holds ps->genpd.slock and computed
+ * @has_dt_parent before disabling IRQs.
+ */
+static bool apple_pmgr_ps_lock_parent_if_on(const struct apple_pmgr_ps *ps,
+					    bool has_dt_parent,
+					    struct generic_pm_domain **locked_parent)
+{
+	struct generic_pm_domain *parent = NULL;
+	struct gpd_link *link;
+
+	*locked_parent = NULL;
+
+	if (has_dt_parent &&
+	    (!ps->genpd.child_links.next || list_empty(&ps->genpd.child_links)))
+		return false;
+
+	if (!ps->genpd.child_links.next)
+		return true;
+
+	list_for_each_entry(link, &ps->genpd.child_links, child_node) {
+		if (!link->parent || parent)
+			return false;
+		parent = link->parent;
+	}
+
+	if (!parent)
+		return true;
+
+	if (!(parent->flags & GENPD_FLAG_IRQ_SAFE))
+		return false;
+
+	spin_lock_nested(&parent->slock, SINGLE_DEPTH_NESTING);
+	if (!apple_pmgr_ps_parent_ready_locked(parent)) {
+		spin_unlock(&parent->slock);
+		return false;
+	}
+
+	*locked_parent = parent;
+	return true;
+}
+
+static int apple_pmgr_ps_lower_boot_clkgate_one(struct apple_pmgr_ps *ps,
+						enum apple_pmgr_census census)
+{
+	struct generic_pm_domain *parent = NULL;
+	bool has_dt_parent;
+	unsigned long flags;
+	u32 reg = 0, cur = 0;
+	int ret = 0;
+
+	if (census != APPLE_PMGR_CENSUS_CANDIDATE ||
+	    !apple_pmgr_ps_boot_clkgate_eligible(ps) ||
+	    apple_pmgr_ps_has_absent_consumer(ps))
+		return 0;
+
+	has_dt_parent = apple_pmgr_ps_has_dt_parent(ps);
+
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	if (ps->boot_clkgate_claimed || ps->in_aon ||
+	    ps->genpd.status != GENPD_STATE_OFF ||
+	    ps->genpd.device_count != 0 ||
+	    (ps->genpd.parent_links.next && !list_empty(&ps->genpd.parent_links)) ||
+	    !apple_pmgr_ps_lock_parent_if_on(ps, has_dt_parent, &parent))
+		goto unlock;
+
+	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	if (ret)
+		goto unlock;
+
+	if (!apple_pmgr_ps_word_is_clean_clkgate(reg)) {
+		ps->boot_clkgate_claimed = true;
+		goto unlock;
+	}
+
+	dev_info(ps->dev, "PS %s: lowering unused boot-CLKGATE (%#x) to PWRGATE\n",
+		 ps->genpd.name, reg);
+	ps->boot_clkgate_claimed = true;
+	reg &= ~(APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_PS_RESET |
+		 APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY |
+		 APPLE_PMGR_PS_TARGET);
+	reg |= FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_PWRGATE);
+	/* Writing the W1C history bits clears WAS_CLKGATED on T8140, matching macOS. */
+	if (ps->macos_lower)
+		reg |= APPLE_PMGR_FLAGS;
+
+	ret = regmap_write(ps->regmap, ps->offset, reg);
+	cur = reg;
+	if (!ret) {
+		ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						      FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) ==
+						      APPLE_PMGR_PS_PWRGATE &&
+						      !(cur & APPLE_PMGR_BUSY),
+						      1, APPLE_PMGR_PS_SET_TIMEOUT);
+	}
+	if (!ret)
+		ret = 1;
+unlock:
+	if (parent)
+		spin_unlock(&parent->slock);
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+
+	if (ret < 0)
+		dev_warn(ps->dev,
+			 "PS %s: boot-clkgate lower to PWRGATE failed: %d (now: %#x)\n",
+			 ps->genpd.name, ret, cur);
+	return ret;
+}
+
+static int __init apple_pmgr_boot_clkgate_cleanup(void)
+{
+	unsigned int lowered = 0, failed = 0;
+	struct apple_pmgr_ps *ps;
+
+	if (!boot_clkgate_cleanup || apple_pmgr_pd_ignore_unused)
+		return 0;
+
+	mutex_lock(&apple_pmgr_census_lock);
+	list_for_each_entry(ps, &apple_pmgr_census_list, census_node) {
+		enum apple_pmgr_census c;
+		int ret;
+
+		if (!apple_pmgr_ps_boot_clkgate_eligible(ps))
+			continue;
+
+		c = apple_pmgr_ps_census(ps);
+		ret = apple_pmgr_ps_lower_boot_clkgate_one(ps, c);
+		if (ret > 0)
+			lowered++;
+		else if (ret < 0)
+			failed++;
+	}
+	mutex_unlock(&apple_pmgr_census_lock);
+
+	if (lowered || failed)
+		pr_info("apple-pmgr-pwrstate: lowered %u unused boot-CLKGATE domains to PWRGATE (%u failed)\n",
+			lowered, failed);
+
+	return 0;
+}
+late_initcall_sync(apple_pmgr_boot_clkgate_cleanup);
+
 static int apple_pmgr_census_show(struct seq_file *m, void *v)
 {
 	const char *board = "unknown", *sysfw = "unknown", *osfw = "unknown";
 	struct list_head *domains = m->private;
 	unsigned int count[APPLE_PMGR_CENSUS_COUNT] = {};
+	unsigned int eligible = 0;
+	bool cleanup_on = false;
 	struct apple_pmgr_ps *ps;
 	int i;
 
@@ -1494,12 +1756,25 @@ static int apple_pmgr_census_show(struct seq_file *m, void *v)
 	of_property_read_string(of_chosen, "asahi,system-fw-version", &sysfw);
 	of_property_read_string(of_chosen, "asahi,os-fw-version", &osfw);
 	seq_printf(m, "# board %s system-fw %s os-fw %s\n", board, sysfw, osfw);
-	seq_puts(m, "# probe-time state words; read-only, no cleanup writer: eligible 0\n");
 	mutex_lock(&apple_pmgr_census_lock);
+	list_for_each_entry(ps, domains, census_node) {
+		if (apple_pmgr_ps_boot_clkgate_soc_supported(ps)) {
+			cleanup_on = true;
+			break;
+		}
+	}
+	if (cleanup_on)
+		seq_puts(m, "# probe-time state words; audited late boot-CLKGATE cleanup enabled\n");
+	else
+		seq_puts(m, "# probe-time state words; read-only, no cleanup writer: eligible 0\n");
 	list_for_each_entry(ps, domains, census_node) {
 		enum apple_pmgr_census c = apple_pmgr_ps_census(ps);
 
 		count[c]++;
+		if (c == APPLE_PMGR_CENSUS_CANDIDATE &&
+		    apple_pmgr_ps_boot_clkgate_eligible(ps) &&
+		    !apple_pmgr_ps_has_absent_consumer(ps))
+			eligible++;
 		seq_printf(m, "%pOF policy-floor=%u %s %s %#x ", ps->dev->of_node, ps->min_state,
 			   dev_name(ps->dev), ps->genpd.name, ps->offset);
 		if (ps->census_ret)
@@ -1511,7 +1786,7 @@ static int apple_pmgr_census_show(struct seq_file *m, void *v)
 	mutex_unlock(&apple_pmgr_census_lock);
 	for (i = 0; i < APPLE_PMGR_CENSUS_COUNT; i++)
 		seq_printf(m, "# %s: %u\n", apple_pmgr_census_names[i], count[i]);
-	seq_puts(m, "# eligible: 0\n");
+	seq_printf(m, "# eligible: %u\n", eligible);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(apple_pmgr_census);
@@ -1582,6 +1857,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	ps->reset_time_us = t8132 ? APPLE_PMGR_T8132_RESET_TIME : APPLE_PMGR_RESET_TIME;
 	ps->needs_reset_idle_wait = t8132;
 	ps->macos_lower = of_device_is_compatible(node, "apple,t8140-pmgr-pwrstate");
+	ps->in_aon = ps->macos_lower && apple_pmgr_ps_in_aon(node);
 	ps->strict_state = strict_state;
 	ps->census_ret = -ENODATA;
 
@@ -1604,6 +1880,8 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	ps->genpd.name = name;
 	ps->genpd.power_on = apple_pmgr_ps_power_on;
 	ps->genpd.power_off = apple_pmgr_ps_power_off;
+	if (apple_pmgr_ps_boot_clkgate_eligible(ps))
+		ps->genpd.attach_dev = apple_pmgr_ps_attach_dev;
 
 	/*
 	 * Firmware retains control of this domain across the handoff. Its state
