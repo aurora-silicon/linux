@@ -578,6 +578,7 @@ impl Firmware {
                 let mut p = self.classic_power.lock();
                 let _ = self.feed.take_clpc_exec();
                 p.clpc_busy.clear_active();
+                p.clpc_busy_last = None;
                 self.classic_power_steady.store(0, Ordering::Release);
             }
             shim::work_disable(load_ptr(&self.feed_work));

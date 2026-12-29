@@ -569,6 +569,7 @@ pub(crate) struct Firmware {
     sksm_light_effort: AtomicU32,
     sksm_load_effort: AtomicU32,
     last_light_drain_ns: AtomicU64,
+    clpc_busy_seq: AtomicU64,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.

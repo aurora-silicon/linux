@@ -27,7 +27,7 @@ pub(crate) const ZONE_POLL_FAST_NS: u64 = 250_000_000;
 pub(crate) const FLOOR: u32 = 2;
 /// Submissions closer than this count as one burst; four in a row count their gaps as busy
 /// (policy.rs:208-210).
-const BURST_GAP_NS: u64 = 2_000_000;
+pub(crate) const BURST_GAP_NS: u64 = 2_000_000;
 const BURST_STREAK_ON: u32 = 4;
 
 /// The board's top state, from its table's row count (row 0 is off) (policy.rs:46).
@@ -445,8 +445,8 @@ impl Governor {
 pub(crate) const CLPC_BUSY_WINDOW_NS: u64 = 200_000_000;
 /// Maximum window span before discarding a stale gap and clearing any cached share.
 pub(crate) const CLPC_BUSY_WINDOW_MAX_NS: u64 = 2_000_000_000;
-/// Idle gap after drain long enough to forget the prior busy share so a new burst
-/// after genuine idle starts at the top column, while paced streams preserve their window.
+/// Idle gap after drain long enough to forget the prior busy share so a new isolated
+/// redraw starts at the bottom ladder column, while paced streams preserve their window.
 pub(crate) const CLPC_BUSY_IDLE_RESET_NS: u64 = 100_000_000;
 /// Continuous busy run duration (or partial-window high-duty span) that lifts CLPC
 /// immediately to 1000 permille while below the top column.
@@ -595,8 +595,27 @@ pub(crate) fn sksm_clpc_steady_until(steady: Option<u64>, armed: bool) -> u64 {
     }
 }
 
-/// Per-window Classic GPU busy-share tracker (0..=1000 permille) driving CLPC's
-/// GPU memory/fabric ladder on publication, periodic service, drain, and fail-stop.
+/// Unmeasured cold-start state for [`ClpcBusyShare`].
+///
+/// After genuine idle (`>= CLPC_BUSY_IDLE_RESET_NS`), boot, or quiesce, no busy-share
+/// window has been measured yet. Instead of asking CLPC for the top memory step on
+/// every isolated desktop redraw, an unqueued cold kick starts at `Set(0)` (the bottom
+/// ladder column) and lifts back to `Clear` (top column) as soon as work is queued,
+/// batched, sustained, waited on, overlaps in flight, arrives back-to-back
+/// (`< BURST_GAP_NS`), or stays active for `>= BURST_GAP_NS`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ColdVote {
+    /// A measured busy-share window or an explicit top-column lift owns CLPC.
+    None,
+    /// No measured window yet; isolated short passes stay at `Set(0)`.
+    Low,
+    /// A cold pass exceeded `BURST_GAP_NS` and drained before service lifted;
+    /// avoid spiking CLPC while idle, but lift to top on the next publish in this window.
+    LiftOnPublish,
+}
+
+/// Per-window GPU busy-share tracker (0..=1000 permille) driving CLPC's
+/// GPU memory/fabric ladder on poke, publication, periodic service, drain, and fail-stop.
 pub(crate) struct ClpcBusyShare {
     window_start: Option<u64>,
     busy_since: Option<u64>,
@@ -608,6 +627,8 @@ pub(crate) struct ClpcBusyShare {
     has_measured_exec: bool,
     unmeasured_pass: bool,
     below_top: bool,
+    cold: ColdVote,
+    clpc_seeded_low: bool,
 }
 
 impl ClpcBusyShare {
@@ -622,11 +643,13 @@ impl ClpcBusyShare {
             exec_ns: 0,
             has_measured_exec: false,
             unmeasured_pass: false,
-            below_top: false,
+            below_top: true,
+            cold: ColdVote::Low,
+            clpc_seeded_low: false,
         }
     }
 
-    pub(crate) fn clear_active(&mut self) {
+    fn reset_window(&mut self) {
         self.window_start = None;
         self.busy_since = None;
         self.continuous_since = None;
@@ -636,7 +659,31 @@ impl ClpcBusyShare {
         self.exec_ns = 0;
         self.has_measured_exec = false;
         self.unmeasured_pass = false;
+        self.below_top = true;
+        self.cold = ColdVote::Low;
+    }
+
+    pub(crate) fn clear_active(&mut self) {
+        self.reset_window();
+        self.clpc_seeded_low = false;
+    }
+
+    fn lift_cold_to_top(&mut self) -> ClpcBusyAction {
+        self.cold = ColdVote::None;
         self.below_top = false;
+        self.clpc_seeded_low = false;
+        ClpcBusyAction::Clear
+    }
+
+    fn seed_cold_low(&mut self) -> Option<ClpcBusyAction> {
+        self.cold = ColdVote::Low;
+        self.below_top = true;
+        if self.clpc_seeded_low {
+            None
+        } else {
+            self.clpc_seeded_low = true;
+            Some(ClpcBusyAction::Set(0))
+        }
     }
 
     /// Accumulate hardware-measured GPU execution time for the active window.
@@ -668,7 +715,7 @@ impl ClpcBusyShare {
             return false;
         };
         if now.saturating_sub(since) >= CLPC_BUSY_IDLE_RESET_NS {
-            self.clear_active();
+            self.reset_window();
             true
         } else {
             false
@@ -709,7 +756,9 @@ impl ClpcBusyShare {
             self.continuous_since = Some(now);
         }
         if self.below_top && self.is_long_run(now) {
+            self.cold = ColdVote::None;
             self.below_top = false;
+            self.clpc_seeded_low = false;
             Some(1000)
         } else {
             None
@@ -734,13 +783,21 @@ impl ClpcBusyShare {
         let start = self.window_start?;
         let elapsed = now.saturating_sub(start);
         if elapsed < CLPC_BUSY_WINDOW_NS {
+            if active
+                && (self.cold == ColdVote::LiftOnPublish
+                    || (self.cold == ColdVote::Low && !self.light_run(now)))
+            {
+                return Some(self.lift_cold_to_top());
+            }
             if self.below_top && active {
                 let in_flight = self.busy_since.map_or(0, |s| now.saturating_sub(s));
                 let actual_busy = self.busy_ns.saturating_add(in_flight);
                 let high_duty = elapsed >= CLPC_BUSY_LONG_NS
                     && permille_of(actual_busy, elapsed) >= CLPC_BUSY_LIFT_PERMILLE;
                 if long_run || high_duty {
+                    self.cold = ColdVote::None;
                     self.below_top = false;
+                    self.clpc_seeded_low = false;
                     return Some(ClpcBusyAction::Set(1000));
                 }
             }
@@ -761,8 +818,7 @@ impl ClpcBusyShare {
         self.unmeasured_pass = false;
         self.window_start = Some(now);
         if elapsed > CLPC_BUSY_WINDOW_MAX_NS && !long_run {
-            self.below_top = false;
-            return Some(ClpcBusyAction::Clear);
+            return Some(self.lift_cold_to_top());
         }
         let wall = permille_of(busy, elapsed);
         let exec = permille_of(exec_ns, elapsed);
@@ -773,43 +829,96 @@ impl ClpcBusyShare {
         } else {
             wall.min(exec)
         };
+        self.cold = ColdVote::None;
         self.below_top = permille < 1000;
+        self.clpc_seeded_low = permille == 0;
         Some(ClpcBusyAction::Set(permille))
     }
 
-    /// Record a Classic work publication at `now`.
-    pub(crate) fn on_publish(&mut self, now: u64) -> Option<ClpcBusyAction> {
-        let cleared = self.resume_if_stale(now);
-        let lifted = self.busy(now).map(ClpcBusyAction::Set);
-        let sampled = self.sample(now, true);
-        sampled.or(lifted).or(cleared.then_some(ClpcBusyAction::Clear))
+    /// Prepare the CLPC busy-share input before waking CLPC on a new kick.
+    ///
+    /// Isolated unqueued cold kicks (`!urgent`) seed `Set(0)` before CLPC wakes so
+    /// unmeasured idle redraws never ask for the top memory step (and skip no-op wakes
+    /// where column 0 is zero). Queued, batched, sustained, waited (`urgent`),
+    /// overlapping, or back-to-back (`< BURST_GAP_NS`) kicks lift immediately back to
+    /// `Clear` (top column) before CLPC wakes.
+    pub(crate) fn on_poke(&mut self, now: u64, urgent: bool) -> Option<ClpcBusyAction> {
+        let stale = self.resume_if_stale(now);
+        if self.window_start.is_none() {
+            return if urgent {
+                if stale || self.cold != ColdVote::None || self.clpc_seeded_low {
+                    Some(self.lift_cold_to_top())
+                } else {
+                    None
+                }
+            } else {
+                self.seed_cold_low()
+            };
+        }
+        match self.cold {
+            ColdVote::None => None,
+            ColdVote::LiftOnPublish => Some(self.lift_cold_to_top()),
+            ColdVote::Low => {
+                let back_to_back = self
+                    .idle_since
+                    .is_some_and(|end| now.saturating_sub(end) < BURST_GAP_NS);
+                if urgent || self.busy_since.is_some() || back_to_back {
+                    Some(self.lift_cold_to_top())
+                } else {
+                    self.seed_cold_low()
+                }
+            }
+        }
     }
 
-    /// Record Classic drain at `now`.
+    /// Record a GPU work publication at `now`.
+    pub(crate) fn on_publish(&mut self, now: u64) -> Option<ClpcBusyAction> {
+        let _stale = self.resume_if_stale(now);
+        let overlapping = self.busy_since.is_some();
+        let lifted = self.busy(now).map(ClpcBusyAction::Set);
+        let cold_action = match self.cold {
+            ColdVote::None => None,
+            ColdVote::LiftOnPublish => Some(self.lift_cold_to_top()),
+            ColdVote::Low if overlapping || !self.isolated => Some(self.lift_cold_to_top()),
+            ColdVote::Low => self.seed_cold_low(),
+        };
+        let sampled = self.sample(now, true);
+        sampled.or(lifted).or(cold_action)
+    }
+
+    /// Record GPU work drain at `now`.
     pub(crate) fn on_drain(&mut self, now: u64) -> Option<ClpcBusyAction> {
+        if self.busy_since.is_some() && self.cold == ColdVote::Low && !self.light_run(now) {
+            self.cold = ColdVote::LiftOnPublish;
+        }
         self.idle(now);
         self.sample(now, false)
     }
 
-    /// Periodic Classic power-service tick at `now`.
+    /// Periodic power-service tick at `now`.
     pub(crate) fn on_service(&mut self, now: u64, active: bool) -> Option<ClpcBusyAction> {
         if !active
             && self
                 .idle_since
                 .is_some_and(|since| now.saturating_sub(since) >= CLPC_BUSY_IDLE_RESET_NS)
         {
-            self.clear_active();
-            return Some(ClpcBusyAction::Clear);
+            self.reset_window();
+            return self.seed_cold_low();
         }
         self.sample(now, active)
     }
 
-    /// Deadline in ns from `now` for the next window close, early lift, or idle clear.
+    /// Deadline in ns from `now` for the next window close, early lift, or idle reset.
     pub(crate) fn next_check(&self, now: u64) -> Option<u64> {
         if self.busy_since.is_some() {
             let start = self.window_start?;
             let elapsed = now.saturating_sub(start);
             let win_rem = CLPC_BUSY_WINDOW_NS.saturating_sub(elapsed).max(1_000_000);
+            if self.cold == ColdVote::Low {
+                let run_elapsed = now.saturating_sub(self.continuous_since.unwrap_or(now));
+                let cold_rem = BURST_GAP_NS.saturating_sub(run_elapsed).max(1_000_000);
+                return Some(win_rem.min(cold_rem));
+            }
             if self.below_top {
                 // If the window has already elapsed, `win_rem` is 1 ms (the floor), which
                 // dominates `win_rem.min(lift_rem)`. Short-circuiting here also guarantees

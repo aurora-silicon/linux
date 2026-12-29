@@ -273,32 +273,35 @@ mod suite {
             classic_next_check(None, None) => None
         );
 
-        // Light paced workload: 2 ms busy per 20 ms over 200 ms -> ~100 permille, then idle clear.
+        // Light paced workload: 2 ms busy per 20 ms over 200 ms -> ~100 permille, then idle reset.
         let mut s = ClpcBusyShare::new();
         let mut t = T0;
-        let mut got = None;
-        for _ in 0..10 {
-            if let Some(act) = s.on_publish(t) { got = Some(act); }
-            if let Some(act) = s.on_drain(t + 2_000_000) { got = Some(act); }
+        for i in 0..10 {
+            let want = match i {
+                0 => Some(A::Set(0)),
+                1 => Some(A::Clear),
+                _ => None,
+            };
+            eqs!(s.on_publish(t) => want);
+            eqs!(s.on_drain(t + 2_000_000) => None);
             t += 20_000_000;
         }
-        let act = got.or_else(|| s.on_service(T0 + WIN, false));
-        eqs!(act => Some(A::Set(100)));
-        // After drain, idle-clear timer is armed even if governor is at FLOOR.
+        eqs!(s.on_service(T0 + WIN, false) => Some(A::Set(100)));
+        // After drain, idle-reset timer is armed even if governor is at FLOOR.
         checks!(s.next_check(T0 + WIN).is_some());
-        // Once idle reaches CLPC_BUSY_IDLE_RESET_NS from last drain, emits Clear and stops timer.
+        // Once idle reaches CLPC_BUSY_IDLE_RESET_NS from last drain, seeds Set(0) and stops timer.
         let last_drain = T0 + 9 * 20_000_000 + 2_000_000;
         eqs!(
             s.on_service(last_drain + IDLE_RST - 1, false) => None,
-            s.on_service(last_drain + IDLE_RST, false) => Some(A::Clear),
+            s.on_service(last_drain + IDLE_RST, false) => Some(A::Set(0)),
             s.next_check(last_drain + IDLE_RST) => None
         );
 
         // Sustained continuous run while below top lifts immediately at CLPC_BUSY_LONG_NS.
         let mut s2 = ClpcBusyShare::new();
-        eqs!(s2.on_publish(T0) => None);
+        eqs!(s2.on_publish(T0) => Some(A::Set(0)));
         eqs!(s2.on_drain(T0 + 20_000_000) => None);
-        eqs!(s2.on_publish(T0 + 110_000_000) => None);
+        eqs!(s2.on_publish(T0 + 110_000_000) => Some(A::Clear));
         eqs!(s2.on_drain(T0 + 120_000_000) => None);
         eqs!(s2.on_service(T0 + WIN, false) => Some(A::Set(150)));
         // Next burst within idle-reset keeps below_top; running LONG_NS lifts to 1000.
@@ -308,18 +311,22 @@ mod suite {
         eqs!(s2.on_service(t_burst + LONG_NS, true) => Some(A::Set(1000)));
         checks!(s2.steady_until().is_some());
 
-        // Resume after >= IDLE_RST clears stale busy share so cold bursts start at top column.
+        // Resume after >= IDLE_RST resets the stale window: an isolated cold resume keeps
+        // CLPC at Set(0), while an urgent cold poke lifts immediately to Clear (top column).
         let mut s3 = ClpcBusyShare::new();
-        let _ = s3.on_publish(T0);
-        let _ = s3.on_drain(T0 + 5_000_000);
-        eqs!(s3.on_publish(T0 + 5_000_000 + IDLE_RST) => Some(A::Clear));
+        eqs!(s3.on_publish(T0) => Some(A::Set(0)));
+        eqs!(s3.on_drain(T0 + 5_000_000) => None);
+        let t_resume = T0 + 5_000_000 + IDLE_RST;
+        eqs!(s3.on_publish(t_resume) => None);
+        eqs!(s3.on_drain(t_resume + 1_000_000) => None);
+        eqs!(s3.on_poke(t_resume + 1_000_000 + IDLE_RST, true) => Some(A::Clear));
 
         // High-duty partial window (>= 800 permille over >= LONG_NS) lifts immediately to 1000
         // even with brief drain gaps that prevent a single unbroken LONG_NS run (SKSM/G18 #5366).
         let mut s4 = ClpcBusyShare::new();
-        eqs!(s4.on_publish(T0) => None);
+        eqs!(s4.on_publish(T0) => Some(A::Set(0)));
         eqs!(s4.on_drain(T0 + 20_000_000) => None);
-        eqs!(s4.on_publish(T0 + 110_000_000) => None);
+        eqs!(s4.on_publish(T0 + 110_000_000) => Some(A::Clear));
         eqs!(s4.on_drain(T0 + 120_000_000) => None);
         eqs!(s4.on_service(T0 + WIN, false) => Some(A::Set(150)));
         let t1 = T0 + WIN + 1_000_000;
@@ -1743,18 +1750,16 @@ mod suite {
         let mut s = ClpcBusyShare::new();
         let mut t = T0;
         let mut hw = 10_000_000u64;
-        let mut got = None;
-        for _ in 0..24 {
-            if let Some(act) = s.on_publish(t) { got = Some(act); }
+        for i in 0..24 {
+            eqs!(s.on_publish(t) => if i == 0 { Some(A::Set(0)) } else { None });
             det.note_pass(1, hw, hw + 500 * US_TICKS, t + 1_620_000, true);
             let (exec_ns, unmeasured) = det.take_clpc_exec();
             s.record_exec(exec_ns, unmeasured);
-            if let Some(act) = s.on_drain(t + 1_620_000) { got = Some(act); }
+            eqs!(s.on_drain(t + 1_620_000) => None);
             hw += 8_333 * US_TICKS;
             t += 8_333_333;
         }
-        let act = got.or_else(|| s.on_service(T0 + WIN, false));
-        eqs!(act => Some(A::Set(60)));
+        eqs!(s.on_service(T0 + WIN, false) => Some(A::Set(60)));
 
         // Overlapping in-order passes accumulate union (end - eff_start) without double-counting.
         let det_ov = fw::FeedDetector::new_gated(HZ);
@@ -1773,10 +1778,10 @@ mod suite {
         let (exec_end, unm_end) = det_ooo_end.take_clpc_exec();
         assert!(unm_end);
         let mut s_ooo_end = ClpcBusyShare::new();
-        eqs!(s_ooo_end.on_publish(T0) => None);
+        eqs!(s_ooo_end.on_publish(T0) => Some(A::Set(0)));
         s_ooo_end.record_exec(exec_end, unm_end);
         eqs!(s_ooo_end.on_drain(T0 + 40_000_000) => None);
-        eqs!(s_ooo_end.on_publish(T0 + 100_000_000) => None);
+        eqs!(s_ooo_end.on_publish(T0 + 100_000_000) => Some(A::Clear));
         eqs!(s_ooo_end.on_drain(T0 + 140_000_000) => None); // 80 ms / 200 ms = 400 permille wall
         eqs!(s_ooo_end.on_service(T0 + WIN, false) => Some(A::Set(400)));
 
@@ -1786,10 +1791,10 @@ mod suite {
         let (exec_start, unm_start) = det_ooo_start.take_clpc_exec();
         assert!(unm_start);
         let mut s_ooo_start = ClpcBusyShare::new();
-        eqs!(s_ooo_start.on_publish(T0) => None);
+        eqs!(s_ooo_start.on_publish(T0) => Some(A::Set(0)));
         s_ooo_start.record_exec(exec_start, unm_start);
         eqs!(s_ooo_start.on_drain(T0 + 40_000_000) => None);
-        eqs!(s_ooo_start.on_publish(T0 + 100_000_000) => None);
+        eqs!(s_ooo_start.on_publish(T0 + 100_000_000) => Some(A::Clear));
         eqs!(s_ooo_start.on_drain(T0 + 140_000_000) => None);
         eqs!(s_ooo_start.on_service(T0 + WIN, false) => Some(A::Set(400)));
 
@@ -1827,10 +1832,10 @@ mod suite {
         // Unmeasured pass forces wall fallback for that window, then next measured window
         // returns to honest exec share.
         let mut s_unm = ClpcBusyShare::new();
-        eqs!(s_unm.on_publish(T0) => None);
+        eqs!(s_unm.on_publish(T0) => Some(A::Set(0)));
         s_unm.record_exec(5_000_000, false);
         eqs!(s_unm.on_drain(T0 + 20_000_000) => None);
-        eqs!(s_unm.on_publish(T0 + 110_000_000) => None);
+        eqs!(s_unm.on_publish(T0 + 110_000_000) => Some(A::Clear));
         s_unm.record_exec(5_000_000, false); // total 10 ms -> 50 permille exec
         s_unm.record_exec(0, true); // synthetic/unmeasured pass in same window
         eqs!(s_unm.on_drain(T0 + 130_000_000) => None); // total 40 ms -> 200 permille wall
@@ -1847,9 +1852,9 @@ mod suite {
 
         // (c) Wall >= 500 permille guard: 499 permille wall uses exec, 500 permille uses wall.
         let mut s_499 = ClpcBusyShare::new();
-        eqs!(s_499.on_publish(T0) => None);
+        eqs!(s_499.on_publish(T0) => Some(A::Set(0)));
         eqs!(s_499.on_drain(T0 + 33_266_667) => None);
-        eqs!(s_499.on_publish(T0 + 60_000_000) => None);
+        eqs!(s_499.on_publish(T0 + 60_000_000) => Some(A::Clear));
         eqs!(s_499.on_drain(T0 + 93_266_667) => None);
         eqs!(s_499.on_publish(T0 + 120_000_000) => None);
         s_499.record_exec(20_000_000, false); // 100 permille exec
@@ -1858,9 +1863,9 @@ mod suite {
         eqs!(s_499.on_service(T0 + WIN, false) => Some(A::Set(100)));
 
         let mut s_500 = ClpcBusyShare::new();
-        eqs!(s_500.on_publish(T0) => None);
+        eqs!(s_500.on_publish(T0) => Some(A::Set(0)));
         eqs!(s_500.on_drain(T0 + 35_000_000) => None);
-        eqs!(s_500.on_publish(T0 + 60_000_000) => None);
+        eqs!(s_500.on_publish(T0 + 60_000_000) => Some(A::Clear));
         eqs!(s_500.on_drain(T0 + 95_000_000) => None);
         eqs!(s_500.on_publish(T0 + 120_000_000) => None);
         s_500.record_exec(20_000_000, false); // 100 permille exec
@@ -1871,15 +1876,15 @@ mod suite {
         // Long run (>= 50 ms) always reports 1000 even if measured exec was small, and
         // high-duty partial window (>= 800 permille wall over >= 50 ms) still fast-lifts to 1000.
         let mut s_long = ClpcBusyShare::new();
-        eqs!(s_long.on_publish(T0) => None);
+        eqs!(s_long.on_publish(T0) => Some(A::Set(0)));
         s_long.record_exec(2_000_000, false);
         eqs!(s_long.on_service(T0 + WIN, true) => Some(A::Set(1000)));
 
         let mut s_lift = ClpcBusyShare::new();
-        eqs!(s_lift.on_publish(T0) => None);
+        eqs!(s_lift.on_publish(T0) => Some(A::Set(0)));
         s_lift.record_exec(5_000_000, false);
         eqs!(s_lift.on_drain(T0 + 10_000_000) => None);
-        eqs!(s_lift.on_publish(T0 + 105_000_000) => None);
+        eqs!(s_lift.on_publish(T0 + 105_000_000) => Some(A::Clear));
         s_lift.record_exec(5_000_000, false);
         eqs!(s_lift.on_drain(T0 + 115_000_000) => None);
         eqs!(s_lift.on_service(T0 + WIN, false) => Some(A::Set(50)));
@@ -1893,10 +1898,10 @@ mod suite {
         // Straddling in-flight pass at window close is counted so active work is not
         // under-reported, and stale idle reset clears prior exec/unmeasured state.
         let mut s_inf = ClpcBusyShare::new();
-        eqs!(s_inf.on_publish(T0) => None);
+        eqs!(s_inf.on_publish(T0) => Some(A::Set(0)));
         s_inf.record_exec(1_000_000, false);
         eqs!(s_inf.on_drain(T0 + 2_000_000) => None);
-        eqs!(s_inf.on_publish(T0 + 90_000_000) => None);
+        eqs!(s_inf.on_publish(T0 + 90_000_000) => Some(A::Clear));
         eqs!(s_inf.on_drain(T0 + 91_000_000) => None);
         eqs!(s_inf.on_publish(T0 + 165_000_000) => None);
         // 35 ms still in flight at window close: exec_ns = 1 + 35 = 36 ms -> 180 permille.
@@ -1904,10 +1909,10 @@ mod suite {
         eqs!(s_inf.on_drain(T0 + WIN + 5_000_000) => None);
         s_inf.record_exec(1_000_000, true);
         let t_post = T0 + WIN + 5_000_000 + IDLE_RST;
-        eqs!(s_inf.on_publish(t_post) => Some(A::Clear));
+        eqs!(s_inf.on_publish(t_post) => Some(A::Set(0)));
         s_inf.record_exec(2_000_000, false);
         eqs!(s_inf.on_drain(t_post + 10_000_000) => None);
-        eqs!(s_inf.on_publish(t_post + 105_000_000) => None);
+        eqs!(s_inf.on_publish(t_post + 105_000_000) => Some(A::Clear));
         s_inf.record_exec(2_000_000, false);
         eqs!(s_inf.on_drain(t_post + 115_000_000) => None);
         eqs!(s_inf.on_service(t_post + WIN, false) => Some(A::Set(20)));
@@ -1926,9 +1931,9 @@ mod suite {
         // 1. Light 60 Hz paced workload (2 ms busy every 16 ms) while below_top:
         //    next_check() must NOT collapse to 1 ms during [LONG_NS, WIN).
         let mut s = ClpcBusyShare::new();
-        eqs!(s.on_publish(T0) => None);
+        eqs!(s.on_publish(T0) => Some(A::Set(0)));
         eqs!(s.on_drain(T0 + 2 * MS) => None);
-        eqs!(s.on_publish(T0 + 100 * MS) => None);
+        eqs!(s.on_publish(T0 + 100 * MS) => Some(A::Clear));
         eqs!(s.on_drain(T0 + 102 * MS) => None);
         eqs!(s.on_publish(T0 + 180 * MS) => None);
         eqs!(s.on_drain(T0 + 182 * MS) => None);
@@ -1953,9 +1958,9 @@ mod suite {
         // 2. Exact high_duty earliest-lift math boundaries:
         //    (a) elapsed = 50 ms, busy = 35 ms (70%): exact lift dt = 25 ms -> at 75 ms, 60/75 = 800 permille.
         let mut s_hd = ClpcBusyShare::new();
-        eqs!(s_hd.on_publish(T0) => None);
+        eqs!(s_hd.on_publish(T0) => Some(A::Set(0)));
         eqs!(s_hd.on_drain(T0 + 10 * MS) => None);
-        eqs!(s_hd.on_publish(T0 + 105 * MS) => None);
+        eqs!(s_hd.on_publish(T0 + 105 * MS) => Some(A::Clear));
         eqs!(s_hd.on_drain(T0 + 110 * MS) => None);
         eqs!(s_hd.on_service(T0 + WIN, false) => Some(A::Set(75)));
         let w = T0 + WIN;
@@ -1970,9 +1975,9 @@ mod suite {
 
         //    (b) elapsed = 40 ms, busy = 35 ms (87.5%): duty already >= 800, waits only 10 ms to reach LONG_NS.
         let mut s_early = ClpcBusyShare::new();
-        eqs!(s_early.on_publish(T0) => None);
+        eqs!(s_early.on_publish(T0) => Some(A::Set(0)));
         eqs!(s_early.on_drain(T0 + 10 * MS) => None);
-        eqs!(s_early.on_publish(T0 + 105 * MS) => None);
+        eqs!(s_early.on_publish(T0 + 105 * MS) => Some(A::Clear));
         eqs!(s_early.on_drain(T0 + 110 * MS) => None);
         eqs!(s_early.on_service(T0 + WIN, false) => Some(A::Set(75)));
         eqs!(s_early.on_publish(w) => None);
@@ -1985,9 +1990,9 @@ mod suite {
         //    high_duty reaches 800 permille after exactly 40 ms (40 / 50 = 800) < LONG_NS (50 ms).
         let mut s_max = ClpcBusyShare::new();
         let big = u64::MAX - 300 * MS;
-        eqs!(s_max.on_publish(big) => None);
+        eqs!(s_max.on_publish(big) => Some(A::Set(0)));
         eqs!(s_max.on_drain(big + 5 * MS) => None);
-        eqs!(s_max.on_publish(big + 100 * MS) => None);
+        eqs!(s_max.on_publish(big + 100 * MS) => Some(A::Clear));
         eqs!(s_max.on_drain(big + 105 * MS) => None);
         eqs!(s_max.on_publish(big + 180 * MS) => None);
         eqs!(s_max.on_drain(big + 185 * MS) => None);
@@ -1997,9 +2002,9 @@ mod suite {
         //    When elapsed >= WIN (both at the exact boundary and at u64::MAX), next_check()
         //    short-circuits to 1 ms cleanly without overflow.
         let mut s_over = ClpcBusyShare::new();
-        eqs!(s_over.on_publish(T0) => None);
+        eqs!(s_over.on_publish(T0) => Some(A::Set(0)));
         eqs!(s_over.on_drain(T0 + 5 * MS) => None);
-        eqs!(s_over.on_publish(T0 + 100 * MS) => None);
+        eqs!(s_over.on_publish(T0 + 100 * MS) => Some(A::Clear));
         eqs!(s_over.on_drain(T0 + 105 * MS) => None);
         eqs!(s_over.on_publish(T0 + 180 * MS) => None);
         eqs!(s_over.on_drain(T0 + 185 * MS) => None);
@@ -2046,9 +2051,9 @@ mod suite {
         let mut mod_count = 0u32;
         let mut arm_count = 0u32;
         // Put s_adv into below_top with an armed 100 ms idle timer.
-        eqs!(s_adv.on_publish(T0) => None);
+        eqs!(s_adv.on_publish(T0) => Some(A::Set(0)));
         eqs!(s_adv.on_drain(T0 + 5 * MS) => None);
-        eqs!(s_adv.on_publish(T0 + 100 * MS) => None);
+        eqs!(s_adv.on_publish(T0 + 100 * MS) => Some(A::Clear));
         eqs!(s_adv.on_drain(T0 + 105 * MS) => None);
         eqs!(s_adv.on_service(T0 + WIN, false) => Some(A::Set(50)));
         let (sc0, d0) = sksm_clpc_schedule(armed, T0 + WIN, s_adv.next_check(T0 + WIN), true);
@@ -2083,6 +2088,7 @@ mod suite {
         //    deadline must produce ZERO redundant ModMs calls.
         let mut s_phase = ClpcBusyShare::new();
         let p0 = T0 + 50_000; // 0.05 ms phase past integer ms
+        eqs!(s_phase.on_poke(p0, true) => Some(A::Clear));
         eqs!(s_phase.on_publish(p0) => None);
         let (sc_init, mut armed_p) = sksm_clpc_schedule(None, p0, s_phase.next_check(p0), false);
         eqs!(sc_init => S::ArmMs(200));
@@ -2104,9 +2110,9 @@ mod suite {
 
         // Same phase-wobble check while below_top on a lift deadline (50 ms).
         let mut s_lift_phase = ClpcBusyShare::new();
-        eqs!(s_lift_phase.on_publish(p0) => None);
+        eqs!(s_lift_phase.on_publish(p0) => Some(A::Set(0)));
         eqs!(s_lift_phase.on_drain(p0 + 5 * MS) => None);
-        eqs!(s_lift_phase.on_publish(p0 + 100 * MS) => None);
+        eqs!(s_lift_phase.on_publish(p0 + 100 * MS) => Some(A::Clear));
         eqs!(s_lift_phase.on_drain(p0 + 105 * MS) => None);
         eqs!(s_lift_phase.on_service(p0 + WIN, false) => Some(A::Set(50)));
         let lp0 = p0 + WIN + 50_000;
@@ -2141,6 +2147,7 @@ mod suite {
         );
         // A single 80 ms pass refreshes at 25 ms, 50 ms, 75 ms, then drains cleanly to 0 Hz.
         let mut s_ka = ClpcBusyShare::new();
+        eqs!(s_ka.on_poke(T0, true) => Some(A::Clear));
         eqs!(s_ka.on_publish(T0) => None);
         let (sc_k0, mut ka_armed) = sksm_clpc_schedule(
             None, T0, sksm_clpc_next_check(s_ka.next_check(T0), true), false,
@@ -2166,10 +2173,10 @@ mod suite {
             eqs!(sc => S::ArmMs(25), nd => Some(now + KEEPALIVE_NS));
             ka_armed = nd;
         }
-        // Drain at 80 ms, then idle service past IDLE_RST drops to None (0 Hz).
+        // Drain at 80 ms, then idle service past IDLE_RST seeds Set(0) and drops to None (0 Hz).
         eqs!(s_ka.on_drain(T0 + 80 * MS) => None);
         let idle_clear = T0 + 80 * MS + IDLE_RST;
-        eqs!(s_ka.on_service(idle_clear, false) => Some(A::Clear));
+        eqs!(s_ka.on_service(idle_clear, false) => Some(A::Set(0)));
         eqs!(
             sksm_clpc_schedule(
                 ka_armed, idle_clear, sksm_clpc_next_check(s_ka.next_check(idle_clear), false),
@@ -2182,7 +2189,7 @@ mod suite {
     fn test_sksm_clpc_steady_until_fast_path() {
         use power::{
             sksm_clpc_schedule, sksm_clpc_steady_until, ClpcBusyAction as A, ClpcBusyShare,
-            CLPC_BUSY_WINDOW_NS as WIN,
+            BURST_GAP_NS, CLPC_BUSY_WINDOW_NS as WIN,
         };
         const T0: u64 = 10_000_000_000;
         const MS: u64 = 1_000_000;
@@ -2190,11 +2197,18 @@ mod suite {
         let mut s = ClpcBusyShare::new();
         eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
 
-        // Initial publish starts a busy window at top; steady fast path arms only once the
-        // periodic service timer is armed.
-        eqs!(s.on_publish(T0) => None);
+        // Cold isolated publish seeds Set(0) and keeps steady_until() at None so the 2 ms
+        // cold-lift check is never bypassed.
+        eqs!(s.on_publish(T0) => Some(A::Set(0)));
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // Once active work crosses BURST_GAP_NS, service lifts back to top (Clear) and
+        // arms the steady fast path once the periodic service timer is armed.
+        eqs!(s.on_service(T0 + BURST_GAP_NS, true) => Some(A::Clear));
         eqs!(sksm_clpc_steady_until(s.steady_until(), false) => 0);
-        let (_, armed) = sksm_clpc_schedule(None, T0, s.next_check(T0), false);
+        let (_, armed) = sksm_clpc_schedule(
+            None, T0 + BURST_GAP_NS, s.next_check(T0 + BURST_GAP_NS), false,
+        );
         eqs!(sksm_clpc_steady_until(s.steady_until(), armed.is_some()) => T0 + WIN);
 
         // Window close at 100% busy (active) advances the steady deadline by another window;
@@ -2205,7 +2219,7 @@ mod suite {
 
         // Drain clears busy_since -> steady_until() drops to None -> 0. Keep the idle tail
         // below `CLPC_BUSY_IDLE_RESET_NS` (100 ms) so the window closes below top (55% busy)
-        // instead of clearing on idle.
+        // instead of resetting on idle.
         eqs!(s.on_drain(T0 + WIN + 110 * MS) => None);
         eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
 
@@ -2218,6 +2232,170 @@ mod suite {
         // Clear drops steady back to 0.
         s.clear_active();
         eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+    }
+
+    #[test]
+    fn test_clpc_busy_cold_unmeasured_vote_and_fast_ramp() {
+        use power::{
+            load_effort, ClpcBusyAction as A, ClpcBusyShare, BURST_GAP_NS,
+            CLPC_BUSY_IDLE_RESET_NS as IDLE_RST, CLPC_BUSY_WINDOW_NS as WIN,
+        };
+        const T0: u64 = 12_000_000_000;
+        const MS: u64 = 1_000_000;
+
+        // 1. Isolated 1 Hz idle desktop redraws: initial poke seeds Set(0); idle reset
+        //    stays seeded at 0 Hz; subsequent isolated redraws never spike to top step.
+        let mut s_idle = ClpcBusyShare::new();
+        eqs!(
+            s_idle.on_poke(T0, false) => Some(A::Set(0)),
+            s_idle.on_publish(T0) => None,
+            s_idle.next_check(T0) => Some(BURST_GAP_NS),
+            s_idle.steady_until() => None,
+            s_idle.on_drain(T0 + 500_000) => None,
+            s_idle.on_service(T0 + BURST_GAP_NS, false) => None,
+            s_idle.next_check(T0 + BURST_GAP_NS) => Some(IDLE_RST + 500_000 - BURST_GAP_NS),
+            s_idle.on_service(T0 + 500_000 + IDLE_RST, false) => None,
+            s_idle.next_check(T0 + 500_000 + IDLE_RST) => None
+        );
+        for k in 1..=5u64 {
+            let t = T0 + k * 1_000_000_000;
+            eqs!(
+                s_idle.on_poke(t, false) => None,
+                s_idle.on_publish(t) => None,
+                s_idle.on_drain(t + 500_000) => None,
+                s_idle.on_service(t + 500_000 + IDLE_RST, false) => None,
+                s_idle.next_check(t + 500_000 + IDLE_RST) => None
+            );
+        }
+
+        // 2. 60 fps light startup (vkcube-like 0.5 ms frames): starts at Set(0), never
+        //    spikes to top column, and closes the first 200 ms window at Set(30).
+        let mut s_vk = ClpcBusyShare::new();
+        for i in 0..12u64 {
+            let t = T0 + i * 16_666_667;
+            eqs!(s_vk.on_poke(t, false) => if i == 0 { Some(A::Set(0)) } else { None });
+            eqs!(s_vk.on_publish(t) => None);
+            s_vk.record_exec(500_000, false);
+            eqs!(s_vk.on_drain(t + 500_000) => None);
+        }
+        eqs!(s_vk.on_service(T0 + WIN, false) => Some(A::Set(30)));
+
+        // 3. Urgent cold kick (batched / queued / sustained / active waiter) lifts at 0 ms
+        //    before CLPC wakes: from boot, after idle-reset Set(0), and after stale light window.
+        let mut s_urg = ClpcBusyShare::new();
+        eqs!(
+            s_urg.on_poke(T0, true) => Some(A::Clear),
+            s_urg.on_publish(T0) => None,
+            s_urg.steady_until() => Some(T0 + WIN),
+            s_urg.on_drain(T0 + 10 * MS) => None,
+            s_urg.on_service(T0 + 10 * MS + IDLE_RST, false) => Some(A::Set(0)),
+            s_urg.on_poke(T0 + 10 * MS + IDLE_RST + 50 * MS, true) => Some(A::Clear)
+        );
+        let mut s_stale = ClpcBusyShare::new();
+        eqs!(
+            s_stale.on_poke(T0, false) => Some(A::Set(0)),
+            s_stale.on_publish(T0) => None,
+            s_stale.on_drain(T0 + MS) => None,
+            s_stale.on_publish(T0 + 100 * MS) => None,
+            s_stale.on_drain(T0 + 109 * MS) => None,
+            s_stale.on_service(T0 + WIN, false) => Some(A::Set(50)),
+            s_stale.on_poke(T0 + 109 * MS + IDLE_RST, true) => Some(A::Clear)
+        );
+
+        // 4. Tight back-to-back burst (gap < BURST_GAP_NS) lifts immediately on pass #2,
+        //    both via on_poke (pre-wake) and defensively via on_publish alone.
+        let mut s_b2b = ClpcBusyShare::new();
+        eqs!(
+            s_b2b.on_poke(T0, false) => Some(A::Set(0)),
+            s_b2b.on_publish(T0) => None,
+            s_b2b.on_drain(T0 + 300_000) => None,
+            s_b2b.on_poke(T0 + 600_000, false) => Some(A::Clear),
+            s_b2b.on_publish(T0 + 600_000) => None,
+            s_b2b.steady_until() => Some(T0 + WIN)
+        );
+        let mut s_b2b_pub = ClpcBusyShare::new();
+        eqs!(
+            s_b2b_pub.on_publish(T0) => Some(A::Set(0)),
+            s_b2b_pub.on_drain(T0 + 300_000) => None,
+            s_b2b_pub.on_publish(T0 + 600_000) => Some(A::Clear),
+            s_b2b_pub.steady_until() => Some(T0 + WIN)
+        );
+
+        // 5. Overlapping cold kick (busy_since already active) lifts immediately at 0 ms.
+        let mut s_ov = ClpcBusyShare::new();
+        eqs!(
+            s_ov.on_poke(T0, false) => Some(A::Set(0)),
+            s_ov.on_publish(T0) => None,
+            s_ov.on_poke(T0 + 200_000, false) => Some(A::Clear),
+            s_ov.steady_until() => Some(T0 + WIN)
+        );
+        let mut s_ov_pub = ClpcBusyShare::new();
+        eqs!(
+            s_ov_pub.on_publish(T0) => Some(A::Set(0)),
+            s_ov_pub.on_publish(T0 + 200_000) => Some(A::Clear),
+            s_ov_pub.steady_until() => Some(T0 + WIN)
+        );
+
+        // 6. Single unbatched cold heavy pass lifts at BURST_GAP_NS (2 ms) via Clear
+        //    (so SKSM load_effort is not falsely pinned to FULL_EFFORT for 200 ms).
+        let mut s_heavy = ClpcBusyShare::new();
+        eqs!(
+            s_heavy.on_poke(T0, false) => Some(A::Set(0)),
+            s_heavy.on_publish(T0) => None,
+            s_heavy.next_check(T0) => Some(BURST_GAP_NS),
+            s_heavy.on_service(T0 + 1_500_000, true) => None,
+            s_heavy.next_check(T0 + 1_500_000) => Some(MS),
+            s_heavy.on_service(T0 + BURST_GAP_NS, true) => Some(A::Clear),
+            load_effort(A::Clear) => 0,
+            s_heavy.steady_until() => Some(T0 + WIN)
+        );
+
+        // 7. Coarse-HZ cold pass draining >= BURST_GAP_NS before service enters LiftOnPublish:
+        //    no idle spike on drain; idle reset returns to Low; frame #2 lifts before wake.
+        let mut s_coarse_idle = ClpcBusyShare::new();
+        eqs!(
+            s_coarse_idle.on_poke(T0, false) => Some(A::Set(0)),
+            s_coarse_idle.on_publish(T0) => None,
+            s_coarse_idle.on_drain(T0 + 3 * MS) => None,
+            s_coarse_idle.on_service(T0 + 3 * MS + IDLE_RST, false) => None,
+            s_coarse_idle.on_poke(T0 + 3 * MS + IDLE_RST + 50 * MS, false) => None
+        );
+        let mut s_coarse_game = ClpcBusyShare::new();
+        eqs!(
+            s_coarse_game.on_poke(T0, false) => Some(A::Set(0)),
+            s_coarse_game.on_publish(T0) => None,
+            s_coarse_game.on_drain(T0 + 3 * MS) => None,
+            s_coarse_game.on_poke(T0 + 16 * MS, false) => Some(A::Clear),
+            s_coarse_game.on_publish(T0 + 16 * MS) => None,
+            s_coarse_game.steady_until() => Some(T0 + WIN)
+        );
+
+        // 8. Delayed idle-reset race after Set(1000): a !urgent cold poke past IDLE_RST
+        //    overwrites stale Set(1000) with Set(0) before waking CLPC.
+        let mut s_post = ClpcBusyShare::new();
+        eqs!(
+            s_post.on_poke(T0, true) => Some(A::Clear),
+            s_post.on_publish(T0) => None,
+            s_post.on_service(T0 + WIN, true) => Some(A::Set(1000)),
+            s_post.on_drain(T0 + WIN + 5 * MS) => None,
+            s_post.on_poke(T0 + WIN + 5 * MS + IDLE_RST + 5 * MS, false) => Some(A::Set(0))
+        );
+
+        // 9. Aborted urgent poke (never published) avoids redundant Clears and self-heals
+        //    back to Set(0) on the next isolated !urgent poke.
+        let mut s_abort = ClpcBusyShare::new();
+        eqs!(
+            s_abort.on_poke(T0, true) => Some(A::Clear),
+            s_abort.on_poke(T0 + MS, true) => None,
+            s_abort.on_poke(T0 + 50 * MS, false) => Some(A::Set(0))
+        );
+
+        // 10. clear_active() (suspend/quiesce/fail-stop) drops clpc_seeded_low so the
+        //     first isolated cold poke after resume re-emits Set(0).
+        let mut s_susp = ClpcBusyShare::new();
+        eqs!(s_susp.on_poke(T0, false) => Some(A::Set(0)));
+        s_susp.clear_active();
+        eqs!(s_susp.on_poke(T0 + 10 * MS, false) => Some(A::Set(0)));
     }
 
     #[test]
@@ -3127,7 +3305,13 @@ mod suite {
         eqs!(g3.steady_until(TOP) => Some(u64::MAX));
 
         let mut clpc = ClpcBusyShare::new();
+        eqs!(clpc.on_poke(near_max, true) => Some(power::ClpcBusyAction::Clear));
         eqs!(clpc.on_publish(near_max) => None);
         eqs!(clpc.steady_until() => Some(u64::MAX));
+
+        let mut clpc_cold = ClpcBusyShare::new();
+        eqs!(clpc_cold.on_publish(near_max) => Some(power::ClpcBusyAction::Set(0)));
+        eqs!(clpc_cold.steady_until() => None);
+        eqs!(clpc_cold.next_check(near_max) => Some(power::BURST_GAP_NS));
     }
 }

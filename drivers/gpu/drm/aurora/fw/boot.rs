@@ -362,6 +362,8 @@ impl Firmware {
             ClassicPower {
                 gov: Governor::new(power::FLOOR),
                 clpc_busy: power::ClpcBusyShare::new(),
+                clpc_busy_seq: 0,
+                clpc_busy_last: None,
                 sksm_clpc_deadline_ns: None,
                 effective: 1,
                 ready: false,
@@ -424,6 +426,7 @@ impl Firmware {
                 sksm_light_effort: AtomicU32::new(power::FULL_EFFORT),
                 sksm_load_effort: AtomicU32::new(0),
                 last_light_drain_ns: AtomicU64::new(0),
+                clpc_busy_seq: AtomicU64::new(0),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
@@ -1240,6 +1243,7 @@ impl Firmware {
             p.gov = Governor::new(top);
             let _ = self.feed.take_clpc_exec();
             p.clpc_busy.clear_active();
+            p.clpc_busy_last = None;
             p.ready = true;
         }
         if allow_idle {
