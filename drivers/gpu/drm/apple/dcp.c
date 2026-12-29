@@ -11054,7 +11054,9 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 		(fw27 && dcp->hw.fw27_xrgb_x_alpha);
 }
 
+#if !IS_ENABLED(CONFIG_KUNIT)
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
+#endif
 
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
@@ -19243,7 +19245,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8112_dcpext = {
 static const struct resource t8140_firmware_clock =
 	DEFINE_RES_MEM(0x302800000, 0xbc000);
 
-static const struct apple_dcp_hw_data apple_dcp_hw_t8140 = {
+VISIBLE_IF_KUNIT const struct apple_dcp_hw_data apple_dcp_hw_t8140 = {
 	.num_dptx_ports = 0,
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_H17P,
@@ -19254,12 +19256,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140 = {
 	.firmware_request = 0x68000,
 	.s2r = true,
 	.s2r_layout = &dcp_s2r_t8140,
+	/*
+	 * Firmware 27 static-frame idle caching ("replay") verified on J700
+	 * (MacBook Neo, LCD panel); firmware 26.x stays unaffected because
+	 * dcp_v27_idle_cache_supported() requires DCP_FIRMWARE_V_27_0.
+	 */
+	.v27_idle_cache = true,
 	.supports_interchange = true,
 	.surface_element_geometry = true,
 };
 
 /* Separate from the established internal-panel H17P profile. */
-static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external = {
+VISIBLE_IF_KUNIT const struct apple_dcp_hw_data apple_dcp_hw_t8140_external = {
 	.external_processor = true,
 	.num_dptx_ports = 1,
 	.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL,
@@ -19288,7 +19296,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external = {
  * (dcp_s2r_t8140_ext), and degrades failsafe if external init fails so the
  * internal display stays unaffected.
  */
-static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
+VISIBLE_IF_KUNIT const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
 	.external_processor = true,
 	.num_dptx_ports = 1,
 	.adopt_live_session = true,

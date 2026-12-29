@@ -1877,12 +1877,12 @@ def profile(root):
         return source[start:end]
 
 
-    clock = source[source.index("static const struct resource t8140_firmware_clock"):
-                   source.index("static const struct apple_dcp_hw_data apple_dcp_hw_t8140 =")]
+    clock_start = source.index("static const struct resource t8140_firmware_clock")
+    clock = source[clock_start:source.index(";", clock_start) + 1]
     profiles = clock + "\n" + "\n".join(block(marker) + ";" for marker in (
-        "static const struct apple_dcp_hw_data apple_dcp_hw_t8140 =",
-        "static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external =",
-        "static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 =",
+        "const struct apple_dcp_hw_data apple_dcp_hw_t8140 =",
+        "const struct apple_dcp_hw_data apple_dcp_hw_t8140_external =",
+        "const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 =",
     ))
     admission = block("static int dcp_get_disp_regs(")
     headers = "\n".join(line for name in ("dcp-external-bw.h", "dcp-link.h")
@@ -1950,7 +1950,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,linear_scanout_only,single_full_frame,surface_element_geometry;
+    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,v27_idle_cache,supports_interchange,linear_scanout_only,single_full_frame,surface_element_geometry;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -2005,13 +2005,13 @@ int main(void)
     assert(!apple_dcp_external_firmware_supported(NULL,3,fw,3));
     assert(!apple_dcp_external_firmware_supported(fw,3,NULL,3));
     assert(!apple_dcp_external_firmware_supported(unknown,3,fw,3));
-    assert(apple_dcp_hw_t8140.num_dptx_ports==0 && apple_dcp_hw_t8140.adopt_live_session);
+    assert(apple_dcp_hw_t8140.num_dptx_ports==0 && apple_dcp_hw_t8140.adopt_live_session && apple_dcp_hw_t8140.v27_idle_cache);
     assert(apple_dcp_hw_t8140.firmware_display_windows==5);
     assert(apple_dcp_hw_t8140.firmware_scratch==0x20000 && apple_dcp_hw_t8140.firmware_request==0x68000);
-    assert(apple_dcp_hw_t8140_external.num_dptx_ports==1 && !apple_dcp_hw_t8140_external.adopt_live_session);
+    assert(apple_dcp_hw_t8140_external.num_dptx_ports==1 && !apple_dcp_hw_t8140_external.adopt_live_session && !apple_dcp_hw_t8140_external.v27_idle_cache);
     assert(apple_dcp_hw_t8140_external.firmware_display_windows==4);
     assert(apple_dcp_hw_t8140_external.firmware_scratch==0x28000 && apple_dcp_hw_t8140_external.firmware_request==0x70000);
-    assert(apple_dcp_hw_t8140_dcpext_v27.external_processor && apple_dcp_hw_t8140_dcpext_v27.num_dptx_ports==1 && apple_dcp_hw_t8140_dcpext_v27.adopt_live_session);
+    assert(apple_dcp_hw_t8140_dcpext_v27.external_processor && apple_dcp_hw_t8140_dcpext_v27.num_dptx_ports==1 && apple_dcp_hw_t8140_dcpext_v27.adopt_live_session && !apple_dcp_hw_t8140_dcpext_v27.v27_idle_cache);
     assert(apple_dcp_hw_t8140_dcpext_v27.firmware_display_windows==4);
     assert(apple_dcp_hw_t8140_dcpext_v27.dptx_endpoint == DPTX_ENDPOINT_V2);
     assert(apple_dcp_hw_t8140_dcpext_v27.dpavserv_endpoint == DPAVSERV_ENDPOINT_V2);

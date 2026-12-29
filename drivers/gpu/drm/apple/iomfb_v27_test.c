@@ -5440,6 +5440,88 @@ static void v27_3plane_indicator_refuses_overlay_test(struct kunit *test)
 						       &f->new.base));
 }
 
+/*
+ * T8140 (MacBook Neo, J700) internal LCD panels on firmware 27.2 (H17P method
+ * table) enable static-frame idle caching with no mini-LED PRC calibration or
+ * BLM settle dependency, negotiate and enter idle replay cleanly on static
+ * single-surface frames, disarm on multi-surface presents, and keep idle
+ * caching off on non-FW27 firmware (H17P 26.x) and external displays.
+ */
+static void v27_idle_t8140_panel_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+	const struct dcp_method_entry *m272_h17p =
+		iomfb_v27_variant_methods("27.2.0", apple_dcp_hw_t8140.v27_variant);
+	unsigned int num_missing = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, m272_h17p);
+	KUNIT_ASSERT_NULL(test, iomfb_v27_missing_method(m272_h17p, &num_missing));
+	KUNIT_EXPECT_EQ(test, num_missing, 0U);
+
+	dcp->hw = apple_dcp_hw_t8140;
+	dcp->panel.has_mini_led = false;
+	dcp->v27_methods = m272_h17p;
+
+	KUNIT_EXPECT_TRUE(test, dcp->hw.v27_idle_cache);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_v27_prc_cal_needed(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_disable_prc(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_v27_blm_settle_supported(dcp));
+	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m272_h17p), 0U);
+
+	/* Static single-surface present negotiates and enters idle cache replay. */
+	v27_idle_test_present_static(t);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_ASSERT_TRUE(test, t->saw_negotiate);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_method_set);
+
+	v27_replay_drive_submit(t);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_idle_obj);
+	v27_expect_replay_geometry(test, t, dcp->v27_idle_obj->dma_addr,
+				   8, 2, false);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].address_fmt,
+			DCP_ADDR_FMT_LINEAR);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 1ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_registered);
+
+	/* Multi-surface present disarms idle cache cleanly. */
+	iomfb_v27_idle_cache_on_present(dcp, &v27_test_surf,
+					&v27_test_rect, &v27_test_rect, false);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+
+	/* Non-FW27 firmware (H17P 26.x) keeps firmware-27 idle caching off. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+
+	/* External displays (non-main, panel-less, or external hw profiles) stay off. */
+	dcp->main_display = false;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->main_display = true;
+
+	dcp->panel.width_mm = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->panel.width_mm = 300;
+
+	dcp->hw = apple_dcp_hw_t8140_external;
+	KUNIT_EXPECT_FALSE(test, dcp->hw.v27_idle_cache);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+
+	dcp->hw = apple_dcp_hw_t8140_dcpext_v27;
+	KUNIT_EXPECT_FALSE(test, dcp->hw.v27_idle_cache);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+
+	/* Uncalibrated mini-LED on H17P (no verified PRC property id) stays off. */
+	dcp->hw = apple_dcp_hw_t8140;
+	dcp->panel.has_mini_led = true;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->panel.has_mini_led = false;
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -5516,6 +5598,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_3plane_indicator_takes_layer_test),
 	KUNIT_CASE(v27_3plane_indicator_present_test),
 	KUNIT_CASE(v27_3plane_indicator_refuses_overlay_test),
+	KUNIT_CASE(v27_idle_t8140_panel_test),
 	{}
 };
 
