@@ -5883,6 +5883,36 @@ static void apple_dart_test_expect_rpm_usable(struct kunit *test, struct device 
 }
 #endif
 
+static void apple_dart_test_managed_pm_failed_restore(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	struct apple_dart_test_managed_pm_ctx *ctx;
+	struct device *dev;
+
+	apple_dart_test_pm_env_init(test, false, PM_SUSPEND_TO_IDLE);
+	ctx = apple_dart_test_managed_pm_create(test, "apple-dart-failed-restore");
+	dev = ctx->dart.dev;
+	ctx->dart.sleep_passthrough_failed = true;
+
+	/* An already suspended DART gets no runtime suspend callback. */
+	pm_runtime_disable(dev);
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dev), 0);
+	pm_runtime_enable(dev);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(dev), 0);
+	KUNIT_ASSERT_TRUE(test, pm_runtime_suspended(dev));
+
+	/* Managed deep sleep uses the same target, but must refuse the handoff. */
+	apple_dart_test_managed_pm_active = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_pm_suspend(dev), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)dev->power.disable_depth, 0U);
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
 static void apple_dart_test_managed_pm_display_sleep(struct kunit *test)
 {
 #ifdef CONFIG_SUSPEND
@@ -6183,6 +6213,7 @@ static void apple_dart_test_s2idle_and_single_die_pm_symmetry(struct kunit *test
 
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_v27_banks),
+	KUNIT_CASE(apple_dart_test_managed_pm_failed_restore),
 	KUNIT_CASE(apple_dart_test_managed_pm_display_sleep),
 	KUNIT_CASE(apple_dart_test_managed_pm_nondisplay_and_keep_live),
 	KUNIT_CASE(apple_dart_test_managed_pm_aborts),

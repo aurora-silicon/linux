@@ -10121,7 +10121,7 @@ static int apple_dart_system_suspend(struct device *dev)
 	dart->hib_live_restored = false;
 	dart->v27_noirq_skip = false;
 	if (READ_ONCE(dart->sleep_passthrough_failed) &&
-	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
+	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || apple_dart_pm_noirq_sleep())) {
 		dev_err(dev, "refusing sleep after failed narrowed translation restore\n");
 		return -EIO;
 	}
