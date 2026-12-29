@@ -671,6 +671,51 @@ static void centauri_suspend_cancels_active_scan_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, f->wifi->transport_paused);
 }
 
+/*
+ * Between a cold hibernation restore and the restart of the N1 user space runs
+ * already, but Alpha's function is not there: nothing may touch its registers.
+ * They are not mapped here, so an access would end the test.
+ */
+static void centauri_paused_registers_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	struct wiphy *wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(f->wifi),
+					    GFP_KERNEL);
+	struct cen_awdl_tx_clientdata cd = {};
+	struct cfg80211_connect_params params = {
+		.ssid = "test",
+		.ssid_len = 4,
+		.auth_type = NL80211_AUTHTYPE_OPEN_SYSTEM,
+	};
+	bool leave = true;
+
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	*(struct centauri_wifi **)wiphy_priv(wiphy) = f->wifi;
+	f->wifi->a.bar = NULL;
+	f->wifi->configured = true;
+	centauri_wifi_hib_quiesce_cold(f->c);
+	KUNIT_ASSERT_TRUE(test, f->wifi->transport_paused);
+	f->wifi->control = NULL; /* no device to print to */
+
+	/* A first connect, not only a roam, has to wait for the restart. */
+	KUNIT_EXPECT_EQ(test, connect_state_check(false, true, true, false,
+						  false, false, false, false,
+						  &leave),
+			-EBUSY);
+	KUNIT_EXPECT_FALSE(test, leave);
+	KUNIT_EXPECT_EQ(test, wifi_connect(wiphy, NULL, &params), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, f->wifi->connecting);
+	connect_worker(&f->wifi->connect_work);
+
+	mutex_lock(&f->wifi->lock);
+	KUNIT_EXPECT_EQ(test, data_probe_locked(f->wifi, 76, true), -EBUSY);
+	KUNIT_EXPECT_EQ(test, centauri_wifi_open_awdl_tx_ring(f->wifi, 26, 0,
+							      16, &cd),
+			-EIO);
+	mutex_unlock(&f->wifi->lock);
+	KUNIT_EXPECT_TRUE(test, scan_transport_stopped(f->wifi));
+}
+
 static void centauri_connect_roam_state_test(struct kunit *test)
 {
 	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
@@ -690,14 +735,16 @@ static void centauri_connect_roam_state_test(struct kunit *test)
 	*(struct centauri_wifi **)wiphy_priv(wiphy) = wifi;
 
 	/* Ordinary connect while connected still returns -EALREADY. */
-	KUNIT_EXPECT_EQ(test, connect_state_check(false, true, false, true,
-						  false, false, false, &leave),
+	KUNIT_EXPECT_EQ(test, connect_state_check(false, false, true, false,
+						  true, false, false, false,
+						  &leave),
 			-EALREADY);
 	KUNIT_EXPECT_FALSE(test, leave);
 
 	/* Roam (prev_bssid) while connected leaves the old AP first. */
-	KUNIT_EXPECT_EQ(test, connect_state_check(false, true, false, true,
-						  false, false, true, &leave),
+	KUNIT_EXPECT_EQ(test, connect_state_check(false, false, true, false,
+						  true, false, false, true,
+						  &leave),
 			0);
 	KUNIT_EXPECT_TRUE(test, leave);
 
@@ -1898,6 +1945,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
 	KUNIT_CASE(centauri_connect_roam_state_test),
+	KUNIT_CASE(centauri_paused_registers_test),
 	KUNIT_CASE(centauri_deauth_request_check_test),
 	KUNIT_CASE(centauri_suspend_precheck_unwedged_test),
 	KUNIT_CASE(centauri_suspend_after_restart_limit_test),
