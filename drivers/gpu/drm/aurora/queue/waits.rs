@@ -604,24 +604,26 @@ pub(crate) fn ts_barrier(prior: bool, writers: &[Option<Fence>]) -> TsBarrier {
 
 pub(crate) fn tier3_compute_ts_barrier(
     compute_flags: u32,
-    prior_render: u64,
-    prior_compute: u64,
-    render_ts_fence: &mut Option<Fence>,
-    comp_ts_fence: &mut Option<Fence>,
+    render_target: Option<u64>,
+    comp_target: Option<u64>,
+    renders: &mut Tier3FenceHistory,
+    computes: &mut Tier3FenceHistory,
     foreign_ts_writers: &mut ForeignTsWriters,
 ) -> Option<Fence> {
     if !compute_needs_ts_barrier(true, compute_flags) {
         return None;
     }
-    match ts_barrier(prior_render != 0, core::slice::from_ref(render_ts_fence)) {
-        TsBarrier::Clear => *render_ts_fence = None,
-        TsBarrier::Pass => {}
-        TsBarrier::Wait(rf) => return Some(rf),
+    renders.prune_signaled();
+    if let Some(target) = render_target {
+        if let Some(rf) = renders.ts_unsignaled_through(target) {
+            return Some(rf);
+        }
     }
-    match ts_barrier(prior_compute != 0, core::slice::from_ref(comp_ts_fence)) {
-        TsBarrier::Clear => *comp_ts_fence = None,
-        TsBarrier::Pass => {}
-        TsBarrier::Wait(cf) => return Some(cf),
+    computes.prune_signaled();
+    if let Some(target) = comp_target {
+        if let Some(cf) = computes.ts_unsignaled_through(target) {
+            return Some(cf);
+        }
     }
     foreign_ts_writers.first_pending()
 }

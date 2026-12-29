@@ -1106,16 +1106,8 @@ impl Queue {
             return self.classic_compute.as_ref().is_some_and(|c| c.lease.idle_trylock(&self.fw));
         }
         if self.spec.is_tier3() {
-            let comp_idle = g
-                .tier3_comp_fence
-                .as_ref()
-                .is_none_or(|f| shim::fence_is_signaled(f.raw()));
-            let rend_idle = g
-                .tier3_render_fence
-                .as_ref()
-                .is_none_or(|f| shim::fence_is_signaled(f.raw()));
-            return comp_idle
-                && rend_idle
+            let idle = g.tier3.as_deref().is_none_or(Tier3QueueState::is_idle);
+            return idle
                 && g.backlog.iter().all(|b| b.is_empty())
                 && self.fw.tier3_vm_idle_trylock(self.vm.uid());
         }
@@ -1697,18 +1689,15 @@ impl Queue {
         let mut keep_qid_quarantined = false;
         let mut quarantined_vm = false;
         if self.spec.is_tier3() {
-            let (cf, rf) = {
-                let mut g = self.inner.lock();
-                g.tier3_comp_ts_fence = None;
-                g.tier3_render_ts_fence = None;
-                (g.tier3_comp_fence.take(), g.tier3_render_fence.take())
-            };
+            let t3 = self.inner.lock().tier3.take();
             let mut quarantined = false;
-            for f in [cf, rf].into_iter().flatten() {
-                if !shim::fence_is_signaled(f.raw())
-                    && shim::fence_wait_uninterruptible(f.raw(), 2000).is_err()
-                {
-                    quarantined = true;
+            if let Some(t3) = t3 {
+                for f in t3.iter_active_fences() {
+                    if !shim::fence_is_signaled(f.raw())
+                        && shim::fence_wait_uninterruptible(f.raw(), 2000).is_err()
+                    {
+                        quarantined = true;
+                    }
                 }
             }
             return Released {

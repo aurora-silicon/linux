@@ -1615,25 +1615,29 @@ mod suite {
     }
 
     #[test]
-    fn test_tier3_render_needs_fs_barrier() {
-        /* Independent renders (frag_prior_render == 0) never emit a prior-FS barrier. */
-        checks!(
-            !v27_2_rt::tier3_render_needs_fs_barrier(0, 0, None),
-            !v27_2_rt::tier3_render_needs_fs_barrier(0, 1, Some(0x100)),
-            !v27_2_rt::tier3_render_needs_fs_barrier(0, 2, Some(0x200))
+    fn test_tier3_render_prior_render_target() {
+        /* Independent renders (prior == 0) or first render of a queue (rseq <= 1) wait for none. */
+        eqs!(
+            queue::tier3_render_prior_render_target(0, 0) => None,
+            queue::tier3_render_prior_render_target(1, 0) => None,
+            queue::tier3_render_prior_render_target(1, 1) => None,
+            queue::tier3_render_prior_render_target(1, 5) => None,
+            queue::tier3_render_prior_render_target(4, 0) => None,
         );
-        /* Dependent renders require an in-flight prior render with a recorded stamp (including 0 on wrap). */
-        checks!(
-            !v27_2_rt::tier3_render_needs_fs_barrier(1, 0, None),
-            !v27_2_rt::tier3_render_needs_fs_barrier(1, 0, Some(0x100)),
-            !v27_2_rt::tier3_render_needs_fs_barrier(1, 1, None),
-            v27_2_rt::tier3_render_needs_fs_barrier(1, 1, Some(0)),
-            v27_2_rt::tier3_render_needs_fs_barrier(1, 1, Some(0x100)),
-            v27_2_rt::tier3_render_needs_fs_barrier(3, 2, Some(0x200))
+        /* Exact distance resolution (1 <= prior < rseq) and full-wait clamp (prior >= rseq). */
+        eqs!(
+            queue::tier3_render_prior_render_target(2, 1) => Some(1),
+            queue::tier3_render_prior_render_target(2, 2) => Some(1),
+            queue::tier3_render_prior_render_target(2, 9) => Some(1),
+            queue::tier3_render_prior_render_target(4, 1) => Some(3),
+            queue::tier3_render_prior_render_target(4, 2) => Some(2),
+            queue::tier3_render_prior_render_target(4, 3) => Some(1),
+            queue::tier3_render_prior_render_target(4, 4) => Some(3),
+            queue::tier3_render_prior_render_target(4, 99) => Some(3),
         );
         checks!(
-            v27_2_render::FS_BARRIER_AT >= v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE,
-            v27_2_render::FS_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
+            v27_2_render::OWN_BARRIER_AT >= v27_2_render::INITBUF_AT + 0x40,
+            v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
                 <= v27_2_abi::COMMAND_STRIDE
         );
     }
@@ -1980,27 +1984,72 @@ mod suite {
         );
         eqs!(nret => 2, retired_q[0] => (2, 1), retired_q[1] => (3, 1));
 
-        // Uncovered prior-FS barrier planning: pure dependent chains add 0 extra barriers;
-        // mixed independent + dependent streams cover every other active 3D queue.
-        let mut ext = [v27_2_rt::Tier3HwWait { event_slot: 0, stamp: 0 }; v27_2_rt::TIER3_MAX_EXT_BARRIERS];
-        let mut n_ext = 0usize;
-        checks!(
-            v27_2_rt::tier3_collect_uncovered_fs_waits(1, true, &[(0, 5), (1, 6)], &mut ext, &mut n_ext).is_ok()
-        );
-        eqs!(n_ext => 0);
-        checks!(
-            v27_2_rt::tier3_collect_uncovered_fs_waits(1, false, &[(0, 5), (1, 6), (2, 3)], &mut ext, &mut n_ext).is_ok()
-        );
+        // Per-queue uncovered prior-FS barrier adoption across FS_EVENT_SLOTS:
+        // independent renders adopt every uncovered slot, dependent renders prune covered ones,
+        // exact distance target=1 skips render 2, and > TIER3_MAX_EXT_BARRIERS falls back to Wait.
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let gen = v27_2_rt::TIER3_SOURCE_GEN_TAG | 1;
+        let mut hist = ok!(queue::Tier3FenceHistory::new(queue::TIER3_RENDER_HISTORY));
+        let slots = [
+            stamp_slot!(v27_2_rt::FS_EVENT_SLOTS[0]),
+            stamp_slot!(v27_2_rt::FS_EVENT_SLOTS[1]),
+            stamp_slot!(v27_2_rt::FS_EVENT_SLOTS[2]),
+            stamp_slot!(v27_2_rt::FS_EVENT_SLOTS[3]),
+            stamp_slot!(v27_2_rt::FS_EVENT_SLOTS[4]),
+            stamp_slot!(v27_2_rt::FS_EVENT_SLOTS[5]),
+        ];
+        let mut fs_fences: [Option<Fence>; 6] = [const { None }; 6];
+        let mut fs_stamps = [0u64; 6];
+        for i in 0..6 {
+            let (f, st) = ok!(slots[i].push(false));
+            fence::export_source(
+                &f,
+                fence::FwSource {
+                    qid: v27_2_rt::FS_EVENT_SLOTS[i],
+                    ts: (i + 1) as u64,
+                    render: true,
+                    vm: 7,
+                    gen,
+                    has_host_ts: false,
+                },
+            );
+            fs_fences[i] = Some(f);
+            fs_stamps[i] = st;
+        }
+        hist.record(1, fs_fences[0].clone().unwrap(), 0, false);
+        hist.record(2, fs_fences[1].clone().unwrap(), 0, false);
+        hist.record(3, fs_fences[2].clone().unwrap(), 1, false);
+        // target=2 adopts uncovered renders <= 2 (slots 0 & 1); target=3 adopts slots 1 & 2 (slot 0 covered by 3).
+        let mut w_prefix = v27_2_rt::Tier3HwWaits::new(gen);
+        checks!(queue::adopt_tier3_history_through(&hist, 2, &mut w_prefix, 7, gen, true, true).is_ok());
         eqs!(
-            n_ext => 2,
-            ext[0] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[0], stamp: 5 },
-            ext[1] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[2], stamp: 3 }
+            w_prefix.as_slice() => [
+                v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[0], stamp: 1 },
+                v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[1], stamp: 2 },
+            ].as_slice()
         );
-        // Overflow (> TIER3_MAX_EXT_BARRIERS) returns Err so submit_render waits on oldest_pending.
-        let mut n_full = v27_2_rt::TIER3_MAX_EXT_BARRIERS;
+        let mut w_all = v27_2_rt::Tier3HwWaits::new(gen);
+        checks!(queue::adopt_tier3_history_through(&hist, 3, &mut w_all, 7, gen, true, true).is_ok());
+        eqs!(
+            w_all.as_slice() => [
+                v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[1], stamp: 2 },
+                v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[2], stamp: 3 },
+            ].as_slice()
+        );
+        // Overflow (> TIER3_MAX_EXT_BARRIERS = 5) returns Err(oldest uncovered fence).
+        let mut full_hist = ok!(queue::Tier3FenceHistory::new(queue::TIER3_RENDER_HISTORY));
+        for i in 0..6 {
+            full_hist.record((i + 1) as u64, fs_fences[i].clone().unwrap(), 0, false);
+        }
+        let mut w_overflow = v27_2_rt::Tier3HwWaits::new(gen);
+        let err_f = queue::adopt_tier3_history_through(&full_hist, 6, &mut w_overflow, 7, gen, true, true);
         checks!(
-            v27_2_rt::tier3_collect_uncovered_fs_waits(1, false, &[(4, 9)], &mut ext, &mut n_full).is_err()
+            err_f.is_err(),
+            err_f.err().as_ref().is_some_and(|wf| wf.raw() == fs_fences[0].as_ref().unwrap().raw())
         );
+        for i in 0..6 {
+            slots[i].retire_hardirq(fs_stamps[i], 0);
+        }
         // Per-queue aborted stamp check: retired stamps and post-abort stamps are not aborted.
         checks!(
             !v27_2_rt::tier3_fs_q_stamp_aborted(4, 4, 5),
@@ -2665,11 +2714,9 @@ mod suite {
             base >= v27_2_abi::RENDER_G14X.fragment.bytes,
             base + max_n * rec_sz <= v27_2_render::INITBUF_AT,
             v27_2_render::INITBUF_AT + 0x40 <= v27_2_render::OWN_BARRIER_AT,
-            v27_2_render::OWN_BARRIER_AT + rec_sz <= v27_2_render::FS_BARRIER_AT,
-            v27_2_render::FS_BARRIER_AT + rec_sz <= v27_2_abi::COMMAND_STRIDE,
-            // Max FS queue push count: up to max_n external barriers + optional FS_BARRIER_AT
-            // + OWN_BARRIER_AT + fs_cmd_va.
-            (max_n + 3) as u32 <= v27_2_rt::QUEUE_CAPACITY
+            v27_2_render::OWN_BARRIER_AT + rec_sz <= v27_2_abi::COMMAND_STRIDE,
+            // Max FS queue push count: up to max_n external barriers + OWN_BARRIER_AT + fs_cmd_va.
+            (max_n + 2) as u32 <= v27_2_rt::QUEUE_CAPACITY
         );
 
         let mut short = [0u8; v27_2_render::OWN_BARRIER_SIZE - 1];
@@ -2830,7 +2877,7 @@ mod suite {
         checks!(ext_fences[0].is_some());
 
         let (merged, n_merged) =
-            queue::Queue::tier3_merge_out_fences(&[&Some(fb1.clone())], &ext_fences, None);
+            queue::Queue::tier3_merge_out_fences(&[Some(fb1.clone())], &ext_fences, None);
         eqs!(n_merged => 2);
         checks!(merged[0].is_some(), merged[1].is_some());
         if let (Some(m0), Some(m1)) = (&merged[0], &merged[1]) {
@@ -2873,7 +2920,7 @@ mod suite {
             );
             checks!(st_late > st_early);
             let (same_merged, n_same) = queue::Queue::tier3_merge_out_fences(
-                &[&Some(fa_early.clone())],
+                &[Some(fa_early.clone())],
                 &[Some(fa_late.clone())],
                 None,
             );

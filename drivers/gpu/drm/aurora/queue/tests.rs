@@ -1439,3 +1439,326 @@ mod kick_scratch_tests {
         assert_eq!(scratch.prepared_ts.capacity(), 0);
     }
 }
+
+#[kernel::macros::kunit_tests(aurora_tier3_fence_history)]
+mod tier3_fence_history_tests {
+    use super::super::*;
+    use crate::v27_2_rt::{
+        Tier3HwWait, Tier3HwWaits, COMP_EVENT_SLOTS, FS_EVENT_SLOTS, TIER3_SOURCE_GEN_TAG,
+    };
+
+    fn make_slot(qid: u32) -> Arc<StampSlot> {
+        Arc::pin_init(StampSlot::new_with_base(qid, 0, core::ptr::null_mut()), GFP_KERNEL).unwrap()
+    }
+
+    fn push_with_src(
+        slot: &StampSlot,
+        qid: u32,
+        ts: u64,
+        render: bool,
+        vm: u32,
+        gen: u64,
+        has_host_ts: bool,
+    ) -> (Fence, u64) {
+        let (f, st) = slot.push(has_host_ts).unwrap();
+        fence::export_source(
+            &f,
+            FwSource {
+                qid,
+                ts,
+                render,
+                vm,
+                gen,
+                has_host_ts,
+            },
+        );
+        (f, st)
+    }
+
+    #[test]
+    fn test_tier3_multi_render_out_of_order_no_clobber() {
+        let gen = TIER3_SOURCE_GEN_TAG | 1;
+        let mut hist = Tier3FenceHistory::new(TIER3_RENDER_HISTORY).unwrap();
+        let slots: [Arc<StampSlot>; 8] = core::array::from_fn(|i| make_slot(FS_EVENT_SLOTS[i]));
+        let mut fences: [Option<Fence>; 8] = [const { None }; 8];
+        let mut stamps = [0u64; 8];
+
+        // 8 overlapping independent renders across all 8 FS_EVENT_SLOTS.
+        for i in 0..8 {
+            let (f, st) = push_with_src(&slots[i], FS_EVENT_SLOTS[i], (i + 1) as u64, true, 11, gen, false);
+            hist.record((i + 1) as u64, f.clone(), 0, false);
+            fences[i] = Some(f);
+            stamps[i] = st;
+        }
+        assert!(!hist.is_idle());
+        assert_eq!(hist.count_uncovered(true), 8);
+
+        // OutFence composition retains all 8 active overlapping renders.
+        let mut own: [Option<Fence>; OUT_LEAVES] = [const { None }; OUT_LEAVES];
+        let (n_own, truncated) = hist.uncovered_all(true, &mut own);
+        assert!(!truncated);
+        assert_eq!(n_own, 8);
+        let (merged, n_merged) = Queue::tier3_merge_out_fences(&own[..n_own], &[], None);
+        assert_eq!(n_merged, 8);
+        for i in 0..8 {
+            assert_eq!(
+                merged[i].as_ref().unwrap().raw(),
+                fences[i].as_ref().unwrap().raw()
+            );
+        }
+
+        // Complete shorter even-indexed renders (seq 2, 4, 6, 8) out-of-order.
+        for i in [1usize, 3, 5, 7] {
+            slots[i].retire_hardirq(stamps[i], 0);
+        }
+        // Longer odd-indexed renders (seq 1, 3, 5, 7) MUST NOT be clobbered or lost.
+        assert!(!hist.is_idle());
+        assert_eq!(hist.count_uncovered(true), 4);
+        assert_eq!(
+            hist.latest_unsignaled_through(8).unwrap().raw(),
+            fences[6].as_ref().unwrap().raw()
+        );
+        let mut rem: [Option<Fence>; OUT_LEAVES] = [const { None }; OUT_LEAVES];
+        let (n_rem, trunc_rem) = hist.uncovered_all(true, &mut rem);
+        assert!(!trunc_rem);
+        assert_eq!(n_rem, 4);
+        for (slot_idx, expected_i) in [0usize, 2, 4, 6].into_iter().enumerate() {
+            assert_eq!(
+                rem[slot_idx].as_ref().unwrap().raw(),
+                fences[expected_i].as_ref().unwrap().raw()
+            );
+        }
+
+        // Compute prior_render=1 (target=8) adopts all 4 remaining uncovered FS_EVENT_SLOTS.
+        let mut comp_waits = Tier3HwWaits::new(gen);
+        assert!(adopt_tier3_history_through(&hist, 8, &mut comp_waits, 11, gen, true, true).is_ok());
+        assert_eq!(
+            comp_waits.as_slice(),
+            [
+                Tier3HwWait { event_slot: FS_EVENT_SLOTS[0], stamp: 1 },
+                Tier3HwWait { event_slot: FS_EVENT_SLOTS[2], stamp: 3 },
+                Tier3HwWait { event_slot: FS_EVENT_SLOTS[4], stamp: 5 },
+                Tier3HwWait { event_slot: FS_EVENT_SLOTS[6], stamp: 7 },
+            ]
+            .as_slice()
+        );
+
+        // Retiring 7, 5, 3 still leaves 1 active (#7123 CPU wait keeps waiting for 1).
+        for i in [6usize, 4, 2] {
+            slots[i].retire_hardirq(stamps[i], 0);
+        }
+        assert!(!hist.is_idle());
+        assert_eq!(
+            hist.latest_unsignaled_through(8).unwrap().raw(),
+            fences[0].as_ref().unwrap().raw()
+        );
+        slots[0].retire_hardirq(stamps[0], 0);
+        assert!(hist.is_idle());
+        assert!(hist.latest_unsignaled_through(8).is_none());
+    }
+
+    #[test]
+    fn test_tier3_exact_prior_distance_and_7123_cpu_gate() {
+        let gen = TIER3_SOURCE_GEN_TAG | 2;
+        let mut renders = Tier3FenceHistory::new(TIER3_RENDER_HISTORY).unwrap();
+        let mut computes = Tier3FenceHistory::new(TIER3_COMP_HISTORY).unwrap();
+        let rslot0 = make_slot(FS_EVENT_SLOTS[0]);
+        let rslot1 = make_slot(FS_EVENT_SLOTS[1]);
+        let cslot = make_slot(COMP_EVENT_SLOTS[0]);
+
+        let (fr1, sr1) = push_with_src(&rslot0, FS_EVENT_SLOTS[0], 10, true, 5, gen, false);
+        let (fr2, sr2) = push_with_src(&rslot1, FS_EVENT_SLOTS[1], 20, true, 5, gen, false);
+        renders.record(1, fr1.clone(), 0, false);
+        renders.record(2, fr2.clone(), 0, false);
+
+        // Render 3 with ta_prior_render=2 (target=1) waits on R1 (not R2).
+        let ta_t2 = tier3_render_prior_render_target(3, 2).unwrap();
+        assert_eq!(ta_t2, 1);
+        assert_eq!(renders.latest_unsignaled_through(ta_t2).unwrap().raw(), fr1.raw());
+
+        // Render 3 with frag_prior_render=2 (target=1) adopts ONLY R1's FS_EVENT_SLOTS[0].
+        let mut fs_waits = Tier3HwWaits::new(gen);
+        assert!(adopt_tier3_history_through(&renders, ta_t2, &mut fs_waits, 5, gen, true, true).is_ok());
+        assert_eq!(
+            fs_waits.as_slice(),
+            [Tier3HwWait { event_slot: FS_EVENT_SLOTS[0], stamp: 10 }].as_slice()
+        );
+
+        // Compute after 2 renders: prior_render=2 -> target=1 (R1 only); prior_render=3 -> None.
+        let mut c_cmd = DecodedCmd::zeroed();
+        c_cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        c_cmd.rseq = 2;
+        c_cmd.compute.prior_render = 2;
+        assert_eq!(ring::render_target(&c_cmd), Some(1));
+        let mut c_waits = Tier3HwWaits::new(gen);
+        assert!(adopt_tier3_history_through(&renders, 1, &mut c_waits, 5, gen, true, true).is_ok());
+        assert_eq!(
+            c_waits.as_slice(),
+            [Tier3HwWait { event_slot: FS_EVENT_SLOTS[0], stamp: 10 }].as_slice()
+        );
+        c_cmd.compute.prior_render = 3;
+        assert_eq!(ring::render_target(&c_cmd), None);
+
+        // #7123 safety invariant + exact skip: when R1 completes while R2 is still active,
+        // ta_prior_render=2 (target=1) skips CPU wait, while ta_prior_render=1 (target=2)
+        // and out-of-range ta_prior_render=99 (clamped to 2) still CPU-wait on R2.
+        rslot0.retire_hardirq(sr1, 0);
+        assert!(renders.latest_unsignaled_through(1).is_none());
+        assert_eq!(
+            renders.latest_unsignaled_through(tier3_render_prior_render_target(3, 1).unwrap()).unwrap().raw(),
+            fr2.raw()
+        );
+        assert_eq!(
+            renders.latest_unsignaled_through(tier3_render_prior_render_target(3, 99).unwrap()).unwrap().raw(),
+            fr2.raw()
+        );
+        rslot1.retire_hardirq(sr2, 0);
+        assert!(renders.is_idle());
+
+        // Exact render->compute distance: C1 (stamp 100) and C2 (stamp 200, covers=1) active.
+        let (fc1, sc1) = push_with_src(&cslot, COMP_EVENT_SLOTS[0], 100, false, 5, gen, false);
+        let (fc2, sc2) = push_with_src(&cslot, COMP_EVENT_SLOTS[0], 200, false, 5, gen, false);
+        computes.record(1, fc1.clone(), 0, false);
+        computes.record(2, fc2.clone(), 1, false);
+
+        // Render with ta_prior_compute=2 (target=1), frag_prior_compute=1 (target=2):
+        // TA adopts C1's stamp (100), FS adopts C2's stamp (200).
+        let mut r_cmd = DecodedCmd::zeroed();
+        r_cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        r_cmd.cseq = 2;
+        r_cmd.render.ta_prior_compute = 2;
+        r_cmd.render.frag_prior_compute = 1;
+        let (ta_ct, frag_ct) = ring::render_compute_targets(&r_cmd);
+        assert_eq!((ta_ct, frag_ct), (Some(1), Some(2)));
+        let mut ta_w = Tier3HwWaits::new(gen);
+        let mut fs_w = Tier3HwWaits::new(gen);
+        assert!(adopt_tier3_history_through(&computes, 1, &mut ta_w, 5, gen, true, false).is_ok());
+        assert!(adopt_tier3_history_through(&computes, 2, &mut fs_w, 5, gen, true, false).is_ok());
+        assert_eq!(
+            ta_w.as_slice(),
+            [Tier3HwWait { event_slot: COMP_EVENT_SLOTS[0], stamp: 100 }].as_slice()
+        );
+        assert_eq!(
+            fs_w.as_slice(),
+            [Tier3HwWait { event_slot: COMP_EVENT_SLOTS[0], stamp: 200 }].as_slice()
+        );
+
+        // Once C1 retires while C2 is still active, ta_prior_compute=2 needs zero barriers
+        // and zero CPU wait (even on single-compute-queue M1 Pro).
+        cslot.retire_hardirq(sc1, 0);
+        assert!(computes.latest_unsignaled_through(1).is_none());
+        let mut ta_w2 = Tier3HwWaits::new(gen);
+        assert!(adopt_tier3_history_through(&computes, 1, &mut ta_w2, 5, gen, true, false).is_ok());
+        assert!(ta_w2.is_empty());
+        assert_eq!(computes.latest_unsignaled_through(2).unwrap().raw(), fc2.raw());
+        cslot.retire_hardirq(sc2, 0);
+        assert!(computes.is_idle());
+    }
+
+    #[test]
+    fn test_tier3_covers_before_prefix_and_ooo_uncovering() {
+        let mut hist = Tier3FenceHistory::new(TIER3_RENDER_HISTORY).unwrap();
+        let s1 = make_slot(FS_EVENT_SLOTS[0]);
+        let s2 = make_slot(FS_EVENT_SLOTS[1]);
+        let s3 = make_slot(FS_EVENT_SLOTS[2]);
+        let (f1, st1) = s1.push(true).unwrap();
+        let (f2, st2) = s2.push(false).unwrap();
+        let (f3, st3) = s3.push(false).unwrap();
+
+        // R1 (has_ts=true), R2 (independent), R3 (covers_before=1, has_ts=false).
+        hist.record(1, f1.clone(), 0, true);
+        hist.record(2, f2.clone(), 0, false);
+        hist.record(3, f3.clone(), 1, false);
+
+        // OutFence (preserve_ts=true) keeps R1 (has_ts=true), R2 (uncovered), R3.
+        let mut out: [Option<Fence>; OUT_LEAVES] = [const { None }; OUT_LEAVES];
+        let (n_ts, _) = hist.uncovered_all(true, &mut out);
+        assert_eq!(n_ts, 3);
+
+        // Hardware wait (preserve_ts=false): R3 covers R1, R2 stays uncovered -> [R2, R3].
+        let (n_hw, _) = hist.uncovered_through(3, &mut out);
+        assert_eq!(n_hw, 2);
+        assert_eq!(out[0].as_ref().unwrap().raw(), f2.raw());
+        assert_eq!(out[1].as_ref().unwrap().raw(), f3.raw());
+
+        // Prefix query target=2 MUST NOT let R3 (seq=3 > 2) cover R1 -> [R1, R2].
+        let (n_pre, _) = hist.uncovered_through(2, &mut out);
+        assert_eq!(n_pre, 2);
+        assert_eq!(out[0].as_ref().unwrap().raw(), f1.raw());
+        assert_eq!(out[1].as_ref().unwrap().raw(), f2.raw());
+
+        // TS query ignores covers_before and returns R1.
+        assert_eq!(hist.ts_unsignaled_through(3).unwrap().raw(), f1.raw());
+
+        // Out-of-order: retiring R3 before R1 immediately uncovers R1 again!
+        s3.retire_hardirq(st3, 0);
+        let (n_ooo, _) = hist.uncovered_through(3, &mut out);
+        assert_eq!(n_ooo, 2);
+        assert_eq!(out[0].as_ref().unwrap().raw(), f1.raw());
+        assert_eq!(out[1].as_ref().unwrap().raw(), f2.raw());
+
+        s1.retire_hardirq(st1, 0);
+        s2.retire_hardirq(st2, 0);
+        assert!(hist.is_idle());
+    }
+
+    #[test]
+    fn test_tier3_history_overflow_fallback_and_out_leaves_budget() {
+        let mut hist = Tier3FenceHistory::new(4).unwrap();
+        let slots: [Arc<StampSlot>; 5] = core::array::from_fn(|i| make_slot(FS_EVENT_SLOTS[i]));
+        let mut fences: [Option<Fence>; 5] = [const { None }; 5];
+        let mut stamps = [0u64; 5];
+        for i in 0..5 {
+            let (f, st) = slots[i].push(i == 0).unwrap();
+            fences[i] = Some(f);
+            stamps[i] = st;
+        }
+        for i in 0..4 {
+            hist.record((i + 1) as u64, fences[i].clone().unwrap(), 0, i == 0);
+        }
+        // At full unsignaled capacity, full_wait_fence returns oldest unsignaled fence (seq 1).
+        assert_eq!(hist.full_wait_fence().unwrap().raw(), fences[0].as_ref().unwrap().raw());
+
+        // Forced eviction (seq 5) moves seq 1 to overflow_fence and sets evicted_max_seq = 1.
+        hist.record(5, fences[4].clone().unwrap(), 0, false);
+        assert_eq!(hist.count_uncovered(true), 5);
+        // Querying target=1 (<= evicted_max_seq) conservatively falls back to ALL active + overflow.
+        let mut out: [Option<Fence>; OUT_LEAVES] = [const { None }; OUT_LEAVES];
+        let (n_fb, trunc) = hist.uncovered_through(1, &mut out);
+        assert!(!trunc);
+        assert_eq!(n_fb, 5);
+        assert_eq!(out[0].as_ref().unwrap().raw(), fences[0].as_ref().unwrap().raw());
+        // Querying target=2 (> evicted_max_seq) stays exact (only seq 2).
+        let (n_exact, _) = hist.uncovered_through(2, &mut out);
+        assert_eq!(n_exact, 1);
+        assert_eq!(out[0].as_ref().unwrap().raw(), fences[1].as_ref().unwrap().raw());
+        // TS query targeting <= evicted_ts_max_seq falls back conservatively to oldest unsignaled.
+        assert_eq!(hist.ts_unsignaled_through(1).unwrap().raw(), fences[0].as_ref().unwrap().raw());
+        // CPU wait targeting <= evicted_max_seq walks newest down to overflow_fence.
+        assert_eq!(hist.latest_unsignaled_through(1).unwrap().raw(), fences[4].as_ref().unwrap().raw());
+        for i in (1..5).rev() {
+            slots[i].retire_hardirq(stamps[i], 0);
+        }
+        assert_eq!(hist.latest_unsignaled_through(1).unwrap().raw(), fences[0].as_ref().unwrap().raw());
+        slots[0].retire_hardirq(stamps[0], 0);
+        assert!(hist.is_idle());
+        assert!(hist.latest_unsignaled_through(1).is_none());
+
+        // OUT_LEAVES budget check: 8 independent renders fit; a 9th triggers wait unless covering.
+        let mut big = Tier3FenceHistory::new(TIER3_RENDER_HISTORY).unwrap();
+        let rslots: [Arc<StampSlot>; 8] = core::array::from_fn(|i| make_slot(FS_EVENT_SLOTS[i]));
+        let mut rstamps = [0u64; 8];
+        for i in 0..8 {
+            let (f, st) = rslots[i].push(false).unwrap();
+            rstamps[i] = st;
+            big.record((i + 1) as u64, f, 0, false);
+        }
+        assert_eq!(big.count_uncovered(true), OUT_LEAVES);
+        assert_eq!(big.count_uncovered_after_push(0, false, true), OUT_LEAVES + 1);
+        assert_eq!(big.count_uncovered_after_push(8, false, true), 1);
+        for i in 0..8 {
+            rslots[i].retire_hardirq(rstamps[i], 0);
+        }
+        assert!(big.is_idle());
+    }
+}

@@ -164,9 +164,9 @@ enum drm_aurora_cap_flags {
  * pair while fragment dependencies and overlapping attachment writes remain
  * ordered on the fragment stage. On the other pair, overlapping attachment
  * writes remain ordered. From HAL300 on, a queue with one render pair does
- * not report this bit. On Tier 3, tiling waits for the previous render when
- * ta_prior_render is not 0, whatever the count, and for no render when it is
- * 0.
+ * not report this bit. On Tier 3, tiling waits on the CPU through the render
+ * ta_prior_render names (and for no render when it is 0), while fragment
+ * barriers wait on the uncovered active renders through frag_prior_render.
  *
  * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
  * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)

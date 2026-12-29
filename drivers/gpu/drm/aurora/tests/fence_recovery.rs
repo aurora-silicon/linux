@@ -2277,16 +2277,26 @@ mod suite {
     #[test]
     fn test_tier3_query_access_ts_barrier() {
         use kernel::dma_fence::RawDmaFence;
-        use queue::{tier3_compute_ts_barrier, ForeignTsWriters};
+        use queue::{tier3_compute_ts_barrier, ForeignTsWriters, Tier3FenceHistory};
         let no_qa = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
-        let (comp_slot, rend_slot, foreign_slot) =
-            (stamp_slot!(52), stamp_slot!(53), stamp_slot!(54));
-        let (f_comp, s_comp) = ok!(comp_slot.push(true));
-        let (f_rend, s_rend) = ok!(rend_slot.push(true));
+        let (comp_slot, rend_slot, rend_slot2, foreign_slot) = (
+            stamp_slot!(52),
+            stamp_slot!(53),
+            stamp_slot!(55),
+            stamp_slot!(54),
+        );
+        let (f_comp1, s_comp1) = ok!(comp_slot.push(true));
+        let (f_comp2, s_comp2) = ok!(comp_slot.push(true));
+        let (f_rend1, s_rend1) = ok!(rend_slot.push(true));
+        let (f_rend2, s_rend2) = ok!(rend_slot2.push(true));
         let (f_for, s_for) = ok!(foreign_slot.push(true));
         fence::export_source(&f_for, make_fw_src(54, 0x500, false, 7, 1, true));
-        let mut rend_ts = Some(f_rend.clone());
-        let mut comp_ts = Some(f_comp.clone());
+        let mut rends = ok!(Tier3FenceHistory::new(4));
+        rends.record(1, f_rend1.clone(), 0, true);
+        rends.record(2, f_rend2.clone(), 1, true);
+        let mut comps = ok!(Tier3FenceHistory::new(4));
+        comps.record(1, f_comp1.clone(), 0, true);
+        comps.record(2, f_comp2.clone(), 1, true);
         let mut foreign = ForeignTsWriters::new();
         let ext = [Some(f_for.clone()), None];
         checks!(foreign.can_record_fences(&ext));
@@ -2294,40 +2304,53 @@ mod suite {
 
         /* NO_QUERY_ACCESS compute bypasses all host-TS barriers. */
         checks!(
-            tier3_compute_ts_barrier(no_qa, 1, 1, &mut rend_ts, &mut comp_ts, &mut foreign)
+            tier3_compute_ts_barrier(no_qa, Some(2), Some(2), &mut rends, &mut comps, &mut foreign)
                 .is_none()
         );
 
         /* Query-access compute waits on prior render TS, then prior compute TS, then foreign TS. */
         checks!(
-            tier3_compute_ts_barrier(0, 1, 1, &mut rend_ts, &mut comp_ts, &mut foreign)
-                .as_ref().is_some_and(|f| f.raw() == f_rend.raw()),
-            tier3_compute_ts_barrier(0, 0, 1, &mut rend_ts, &mut comp_ts, &mut foreign)
-                .as_ref().is_some_and(|f| f.raw() == f_comp.raw()),
-            tier3_compute_ts_barrier(0, 0, 0, &mut rend_ts, &mut comp_ts, &mut foreign)
+            tier3_compute_ts_barrier(0, Some(2), Some(2), &mut rends, &mut comps, &mut foreign)
+                .as_ref().is_some_and(|f| f.raw() == f_rend1.raw()),
+            tier3_compute_ts_barrier(0, None, Some(2), &mut rends, &mut comps, &mut foreign)
+                .as_ref().is_some_and(|f| f.raw() == f_comp1.raw()),
+            tier3_compute_ts_barrier(0, None, None, &mut rends, &mut comps, &mut foreign)
                 .as_ref().is_some_and(|f| f.raw() == f_for.raw()),
         );
 
-        /* Retiring render clears rend_ts and advances barrier to comp_ts. */
-        eqs!(rend_slot.retire_hardirq(s_rend, 0) => 1);
+        /* Retiring render 1 lets exact target=1 skip active render 2 (no false CPU TS stall). */
+        eqs!(rend_slot.retire_hardirq(s_rend1, 0) => 1);
         checks!(
-            tier3_compute_ts_barrier(0, 1, 1, &mut rend_ts, &mut comp_ts, &mut foreign)
-                .as_ref().is_some_and(|f| f.raw() == f_comp.raw()),
-            rend_ts.is_none(),
-        );
-
-        /* Retiring compute clears comp_ts and advances barrier to foreign TS. */
-        eqs!(comp_slot.retire_hardirq(s_comp, 0) => 1);
-        checks!(
-            tier3_compute_ts_barrier(0, 1, 1, &mut rend_ts, &mut comp_ts, &mut foreign)
+            tier3_compute_ts_barrier(0, Some(1), None, &mut rends, &mut comps, &mut foreign)
                 .as_ref().is_some_and(|f| f.raw() == f_for.raw()),
-            comp_ts.is_none(),
+            tier3_compute_ts_barrier(0, Some(2), Some(2), &mut rends, &mut comps, &mut foreign)
+                .as_ref().is_some_and(|f| f.raw() == f_rend2.raw()),
         );
 
-        /* Retiring foreign TS clears the barrier completely. */
+        /* Retiring render 2 advances barrier to comp 1; retiring comp 1 lets target=1 skip comp 2. */
+        eqs!(rend_slot2.retire_hardirq(s_rend2, 0) => 1);
+        checks!(
+            tier3_compute_ts_barrier(0, Some(2), Some(2), &mut rends, &mut comps, &mut foreign)
+                .as_ref().is_some_and(|f| f.raw() == f_comp1.raw()),
+        );
+        eqs!(comp_slot.retire_hardirq(s_comp1, 0) => 1);
+        checks!(
+            tier3_compute_ts_barrier(0, Some(2), Some(1), &mut rends, &mut comps, &mut foreign)
+                .as_ref().is_some_and(|f| f.raw() == f_for.raw()),
+            tier3_compute_ts_barrier(0, Some(2), Some(2), &mut rends, &mut comps, &mut foreign)
+                .as_ref().is_some_and(|f| f.raw() == f_comp2.raw()),
+        );
+
+        /* Retiring comp 2 advances to foreign TS; retiring foreign clears completely. */
+        eqs!(comp_slot.retire_hardirq(s_comp2, 0) => 1);
+        checks!(
+            tier3_compute_ts_barrier(0, Some(2), Some(2), &mut rends, &mut comps, &mut foreign)
+                .as_ref().is_some_and(|f| f.raw() == f_for.raw()),
+        );
         eqs!(foreign_slot.retire_hardirq(s_for, 0) => 1);
         checks!(
-            tier3_compute_ts_barrier(0, 1, 1, &mut rend_ts, &mut comp_ts, &mut foreign).is_none(),
+            tier3_compute_ts_barrier(0, Some(2), Some(2), &mut rends, &mut comps, &mut foreign)
+                .is_none(),
             foreign.first_pending().is_none(),
         );
     }
