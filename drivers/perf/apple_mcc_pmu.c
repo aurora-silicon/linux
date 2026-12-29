@@ -44,6 +44,7 @@
 #define DCS_FILTER	0x8
 #define DCS_FILTER_RD	0x31
 #define DCS_FILTER_WR	0x32
+#define T8112_DCS_CHANNELS	8
 
 /* Do not let a failing start touch the hardware on every read. */
 #define MCC_PMU_RETRY	HZ
@@ -113,6 +114,7 @@ static struct platform_device *apple_mcc_pmu_pdev;
 static const struct of_device_id apple_mcc_pmu_of_match[] = {
 	{ .compatible = "apple,t6050-mcc" },
 	{ .compatible = "apple,t8103-mcc" },
+	{ .compatible = "apple,t8112-mcc" },
 	{ .compatible = "apple,t8132-mcc" },
 	{ .compatible = "apple,t8142-mcc" },
 	{}
@@ -663,17 +665,31 @@ static void dcs_unmap(void *data)
 	iounmap(mcc->regs);
 }
 
+static int dcs_range_channels(bool t8112, resource_size_t size)
+{
+	if (t8112)
+		return size == SZ_32M ? T8112_DCS_CHANNELS : -ENODEV;
+	return size == 8 * PLANE_STRIDE ? 8 : -ENODEV;
+}
+
 static int dcs_map(struct apple_mcc_pmu *mcc, struct device_node *np)
 {
 	struct resource res;
 	int channels;
 
-	if (of_device_is_compatible(np, "apple,t8103-mcc")) {
-		/* The third MCC range contains eight equally spaced channels. */
-		if (of_address_to_resource(np, 2, &res) ||
-		    resource_size(&res) != 8 * PLANE_STRIDE)
+	if (of_device_is_compatible(np, "apple,t8103-mcc") ||
+	    of_device_is_compatible(np, "apple,t8112-mcc")) {
+		bool t8112 = of_device_is_compatible(np, "apple,t8112-mcc");
+
+		/*
+		 * The third MCC range starts at channel 0 and spans the eight
+		 * DRAM channels (2 MiB on T8103, 32 MiB on T8112).
+		 */
+		if (of_address_to_resource(np, 2, &res))
 			return -ENODEV;
-		channels = resource_size(&res) / PLANE_STRIDE;
+		channels = dcs_range_channels(t8112, resource_size(&res));
+		if (channels < 0)
+			return channels;
 		mcc->dcs = &t8103_dcs;
 	} else {
 		struct device_node *child __free(device_node) = of_get_child_by_name(np, "dcs");
