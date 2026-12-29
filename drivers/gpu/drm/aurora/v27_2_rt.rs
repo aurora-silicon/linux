@@ -2024,7 +2024,7 @@ struct Tier3SubmitInner {
 }
 
 /// RAII guard for direct UAT alias mappings created in `init_boot_tables`.
-/// Declared before `keepalive` / `_keepalive` so alias PTEs are unmapped before
+/// Declared before `keepalive` so alias PTEs are unmapped before
 /// the backing `FwObj` pages are returned to the page allocator.
 struct Tier3UatAliases {
     uat: Arc<Uat>,
@@ -2057,10 +2057,19 @@ impl Drop for Tier3UatAliases {
     }
 }
 
+/// Keep the two indices into the runtime's immutable allocation list and the exact
+/// clock table used to initialise the controller. No new GPU mappings.
+struct PowerRecords {
+    controller: usize,
+    power: usize,
+    states: KVec<v27_2_root::V27_2PState>,
+}
+
 struct Tier3BootTables {
     channels: KVec<FwObj>,
     uat_aliases: Tier3UatAliases,
     keepalive: KVec<FwObj>,
+    records: PowerRecords,
     status: FwObj,
     globals: FwObj,
     control: FwObj,
@@ -2157,7 +2166,8 @@ pub(crate) struct Tier3Runtime {
     rtk: *mut bindings::apple_rtkit,
     channels: KVec<FwObj>,
     _uat_aliases: Tier3UatAliases,
-    _keepalive: KVec<FwObj>,
+    keepalive: KVec<FwObj>,
+    records: PowerRecords,
     status: FwObj,
     globals: FwObj,
     control: FwObj,
@@ -2268,6 +2278,48 @@ impl Tier3Runtime {
             fsleep(Delta::from_millis(1));
         }
         Ok(())
+    }
+
+    pub(crate) fn top_pstate(&self) -> u32 {
+        // V27_2DtConfig::load requires at least two rows.
+        (self.records.states.len() - 1) as u32
+    }
+
+    pub(crate) fn pstate_hz(&self, state: u32) -> u64 {
+        self.records.states.get(state as usize).map_or(0, |row| u64::from(row.freq_hz))
+    }
+
+    /// Serialized by Firmware::classic_power, before ringing or on an active tick.
+    pub(crate) fn update_clpc_cap(&self, cached: &mut Option<u32>, cap: (u32, u32)) {
+        if self.is_recovering() || self.globals.size < self.layout.globals_bytes {
+            return;
+        }
+        if self.layout.apply_clpc_cap(cached, self.top_pstate(), cap, |at, value| {
+            wr32_vol(self.globals.cpu, at, value);
+        }) {
+            shim::dsb_st();
+        }
+    }
+
+    pub(crate) fn tick_sequence(&self) -> u32 {
+        const _: () = assert!(v27_2_abi::POWER_SEQUENCE + 4 <= V27_2_POWER_BYTES);
+        rd32_vol(self.keepalive[self.records.power].cpu, v27_2_abi::POWER_SEQUENCE)
+    }
+
+    /// The CPU mappings are WC. Order the controller reads between observations of
+    /// the shared sequence word. A racing update gives a stale sample, without
+    /// polling or waking the GPU.
+    pub(crate) fn usage_words(&self) -> Option<(u32, [u32; 4])> {
+        let offsets = self.layout.usage_offsets()?;
+        let seq = self.tick_sequence();
+        if seq & 1 != 0 {
+            return None;
+        }
+        shim::dsb_ld();
+        let ctrl = self.keepalive[self.records.controller].cpu;
+        let words = offsets.map(|at| rd32_vol(ctrl, at));
+        shim::dsb_ld();
+        (self.tick_sequence() == seq).then_some((seq, words))
     }
 
     pub(crate) fn comp_slot(&self, qi: usize) -> Arc<StampSlot> {
@@ -3359,6 +3411,7 @@ impl Tier3Runtime {
             channels,
             uat_aliases,
             keepalive,
+            records: PowerRecords { controller: ctrl_idx, power: pwr_idx, states: dt.states },
             status,
             globals,
             control,
@@ -3405,6 +3458,7 @@ impl Tier3Runtime {
             channels,
             uat_aliases,
             keepalive,
+            records,
             status,
             globals,
             control,
@@ -3475,7 +3529,8 @@ impl Tier3Runtime {
                 rtk,
                 channels,
                 _uat_aliases: uat_aliases,
-                _keepalive: keepalive,
+                keepalive,
+                records,
                 status,
                 globals,
                 control,

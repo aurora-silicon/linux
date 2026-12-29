@@ -1945,6 +1945,57 @@ pub(crate) const fn clpc_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
 /// Size of the 27.2 power record (InitData +0xb8), the same on G14G and G14S.
 pub(crate) const POWER_RECORD_BYTES: usize = 0x6a0;
 
+/// The power controller marks the sequence odd while updating the current tick.
+/// Same host interface as drm/asahi g14_v27_2_abi::{POWER_SEQUENCE, PERF_WORDS}.
+pub(crate) const POWER_SEQUENCE: usize = 0x5c4;
+const BUSY_PERCENT: usize = 0x6ac0;
+const CURRENT_STATE: usize = 0x38;
+const TARGET_HUNDREDTHS: usize = 0x50;
+const POWER_MW: usize = 0x218;
+
+impl Layout {
+    /// Update all three words together after checking the complete layout.
+    /// An unchanged ceiling, including an uncapped boot, needs no WC stores.
+    pub(crate) fn apply_clpc_cap(
+        &self,
+        cached: &mut Option<u32>,
+        top: u32,
+        (level, max): (u32, u32),
+        mut write: impl FnMut(usize, u32),
+    ) -> bool {
+        let ceiling = clpc_ceiling(top, level, max);
+        let reduced = (ceiling < top).then_some(ceiling);
+        if reduced == *cached {
+            return false;
+        }
+        let mut offsets = GLOBALS_PERF_CEILINGS;
+        for at in &mut offsets {
+            let Some(word) = self.globals_at(*at) else { return false };
+            if word % 4 != 0 || word.checked_add(4).is_none_or(|end| end > self.globals_bytes) {
+                return false;
+            }
+            *at = word;
+        }
+        for at in offsets {
+            write(at, ceiling * 100);
+        }
+        *cached = reduced;
+        true
+    }
+
+    /// Offsets within the family's controller allocation, in sampling order.
+    pub(crate) fn usage_offsets(&self) -> Option<[usize; 4]> {
+        let mut offsets = [BUSY_PERCENT, CURRENT_STATE, TARGET_HUNDREDTHS, POWER_MW];
+        for at in &mut offsets {
+            *at = self.controller_at(*at)?;
+            if *at % 4 != 0 || at.checked_add(4)? > self.controller_bytes {
+                return None;
+            }
+        }
+        Some(offsets)
+    }
+}
+
 #[cfg_attr(not(test), kunit_tests(aurora_v27_2_fw_queues))]
 #[cfg_attr(test, allow(dead_code))]
 mod tests {
@@ -1981,6 +2032,35 @@ mod tests {
             assert!(LAYOUT_G14X.globals_at(offset).is_some());
         }
         assert_eq!(LAYOUT_G14X.globals_at(0x98), Some(0x9c));
+    }
+
+    #[test]
+    fn clpc_cap_changes_and_restores_the_three_limits() {
+        for (layout, offsets) in [
+            (&LAYOUT_G14G, [0x88, 0x8c, 0x98]),
+            (&LAYOUT_G14X, [0x8c, 0x90, 0x9c]),
+        ] {
+            let mut cached = None;
+            for (level, want) in [(0, None), (3, Some(400)), (6, Some(100)),
+                                  (6, None), (0, Some(800)), (0, None)] {
+                let mut count = 0;
+                let changed = layout.apply_clpc_cap(&mut cached, 8, (level, 6), |at, val| {
+                    assert_eq!(offsets.get(count), Some(&at));
+                    assert_eq!(Some(val), want);
+                    count += 1;
+                });
+                assert_eq!(changed, want.is_some());
+                assert_eq!(count, if changed { 3 } else { 0 });
+            }
+            assert_eq!(cached, None);
+        }
+
+        let short = Layout { globals_bytes: 0x98, ..LAYOUT_G14G };
+        let mut cached = None;
+        let mut count = 0;
+        assert!(!short.apply_clpc_cap(&mut cached, 8, (6, 6), |_, _| count += 1));
+        assert_eq!(count, 0);
+        assert_eq!(cached, None);
     }
 
     #[test]
