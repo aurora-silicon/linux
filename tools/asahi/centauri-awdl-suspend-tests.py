@@ -334,7 +334,7 @@ MUTATIONS = {
     'awdl-before-refusal': (
         "\tif (busy)\n\t\treturn -EBUSY;\n", "\t(void)busy;\n", "awdl_suspends == 0"),
     'no-recheck': (
-        "\tif (alpha_suspend_busy(wifi, wifi->wowlan_armed)) {\n"
+        "\tif (alpha_suspend_busy(wifi, allow_connected || wifi->wowlan_armed)) {\n"
         "\t\twifi->wowlan_armed = false;\n"
         "\t\twifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;\n"
         "\t\tmutex_unlock(&wifi->lock);\n"
@@ -366,8 +366,8 @@ def main():
     production = "\n\n".join(block(source, name) for name in
                               ("alpha_suspend_busy", "alpha_pause_transport",
                                "alpha_pause_host", "alpha_suspend_stopped",
-                               "centauri_wifi_suspend_alpha", "centauri_wifi_wowlan_sleeping",
-                               "centauri_wifi_suspend"))
+                               "centauri_wifi_quiesce", "centauri_wifi_suspend_alpha",
+                               "centauri_wifi_wowlan_sleeping", "centauri_wifi_suspend"))
     if args.mutation:
         old, new, _ = MUTATIONS[args.mutation]
         if old not in production:
