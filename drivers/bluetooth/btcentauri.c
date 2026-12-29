@@ -21,6 +21,7 @@
 #include <linux/rculist.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -47,7 +48,10 @@
 #define CEN_POLL_GRACE_POLLS 25
 #define CEN_POLL_STEP_POLLS 4
 #define CEN_POLL_CONN_MAX_MS 8
-#define CEN_POLL_IDLE_MAX_MS 50
+#define CEN_POLL_ACTIVE_MAX_MS 50
+#define CEN_POLL_CONNECTABLE_MAX_MS 250
+#define CEN_POLL_QUIET_MAX_MS 1000
+#define CEN_POLL_MAX_SHIFT 10
 
 static bool accept_list;
 module_param(accept_list, bool, 0444);
@@ -132,7 +136,8 @@ struct cen_bt {
 	u8 hrb_last_link_type;
 	u32 scan_dup_rewritten, accept_list_hidden;
 	bool dup_filter_fallback;
-	bool transport_paused, transport_sleep_sent;
+	bool transport_paused, transport_sleep_sent, deep_d3;
+	u32 saved_memswap[3];
 	/* MSI backed by a DMA buffer, outside the PCI core's IRQ allocation. */
 	struct {
 		u32 lo, hi;
@@ -898,22 +903,45 @@ static bool cen_has_conns(struct hci_dev *hdev)
 	return active;
 }
 
-static unsigned int cen_poll_delay_ms(unsigned int idle_polls, bool has_conns)
+static unsigned int cen_poll_max_ms(struct hci_dev *hdev)
 {
-	unsigned int max_ms = has_conns ? CEN_POLL_CONN_MAX_MS : CEN_POLL_IDLE_MAX_MS;
+	if (cen_has_conns(hdev))
+		return CEN_POLL_CONN_MAX_MS;
+	if (test_bit(HCI_INQUIRY, &hdev->flags) ||
+	    test_bit(HCI_ISCAN, &hdev->flags) ||
+	    hci_dev_test_flag(hdev, HCI_LE_SCAN) ||
+	    hci_dev_test_flag(hdev, HCI_ADVERTISING) ||
+	    hci_dev_test_flag(hdev, HCI_LE_ADV) ||
+	    hci_dev_test_flag(hdev, HCI_LE_PER_ADV) ||
+	    hci_dev_test_flag(hdev, HCI_PA_SYNC) ||
+	    hci_dev_test_flag(hdev, HCI_DISCOVERABLE) ||
+	    hci_dev_test_flag(hdev, HCI_PERIODIC_INQ) ||
+	    hci_dev_test_flag(hdev, HCI_CMD_PENDING) ||
+	    hci_dev_test_flag(hdev, HCI_USER_CHANNEL))
+		return CEN_POLL_ACTIVE_MAX_MS;
+	if (test_bit(HCI_PSCAN, &hdev->flags) ||
+	    hci_dev_test_flag(hdev, HCI_CONNECTABLE))
+		return CEN_POLL_CONNECTABLE_MAX_MS;
+	return CEN_POLL_QUIET_MAX_MS;
+}
+
+static unsigned int cen_poll_delay_ms(unsigned int idle_polls,
+				      unsigned int max_ms)
+{
 	unsigned int shift, delay_ms;
 
 	if (idle_polls < CEN_POLL_GRACE_POLLS)
 		return 1;
 	shift = (idle_polls - CEN_POLL_GRACE_POLLS) / CEN_POLL_STEP_POLLS + 1;
-	if (shift > 6)
-		shift = 6;
+	if (shift > CEN_POLL_MAX_SHIFT)
+		shift = CEN_POLL_MAX_SHIFT;
 	delay_ms = 1U << shift;
 	return delay_ms > max_ms ? max_ms : delay_ms;
 }
 
 static unsigned int cen_next_poll_delay_ms(struct cen_bt *bt, bool active,
-					   bool work_pending, bool has_conns)
+					   bool work_pending,
+					   unsigned int max_ms)
 {
 	if (work_pending) {
 		bt->idle_polls = 0;
@@ -925,7 +953,7 @@ static unsigned int cen_next_poll_delay_ms(struct cen_bt *bt, bool active,
 	}
 	if (bt->idle_polls < UINT_MAX)
 		bt->idle_polls++;
-	return cen_poll_delay_ms(bt->idle_polls, has_conns);
+	return cen_poll_delay_ms(bt->idle_polls, max_ms);
 }
 
 static void cen_queue_fault_locked(struct cen_bt *bt)
@@ -1105,7 +1133,7 @@ static void cen_poll(struct work_struct *work)
 	 * continuously when no Bluetooth traffic is flowing.
 	 */
 	delay_ms = cen_next_poll_delay_ms(bt, active, cen_work_pending(bt),
-					  cen_has_conns(hdev));
+					  cen_poll_max_ms(hdev));
 	mod_delayed_work(system_power_efficient_wq, &bt->poll,
 			 delay_ms ? msecs_to_jiffies(delay_ms) : 0);
 	goto unlock;
@@ -1550,8 +1578,10 @@ static int cen_status_show(struct seq_file *s, void *unused)
 		   skb_queue_len(&bt->sco_txq), skb_queue_len(&bt->iso_txq),
 		   bt->hdev->sco_mtu, bt->hdev->sco_pkts);
 	seq_printf(s, "messages=%u message_head=%u\n", bt->message_tag, bt->message_head);
-	seq_printf(s, "idle_polls=%u poll_delay_ms=%u\n", bt->idle_polls,
-		   cen_poll_delay_ms(bt->idle_polls, cen_has_conns(bt->hdev)));
+	seq_printf(s, "idle_polls=%u poll_delay_ms=%u poll_max_ms=%u\n",
+		   bt->idle_polls,
+		   cen_poll_delay_ms(bt->idle_polls, cen_poll_max_ms(bt->hdev)),
+		   cen_poll_max_ms(bt->hdev));
 	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++)
 		if (cen_aux_specs[i].receive && bt->aux[i].opened)
 			seq_printf(s, "aux_rx ring=%u packets=%u consumed=%u device_tail=%u\n",
@@ -1753,23 +1783,79 @@ static int cen_suspend(struct device *dev)
 	}
 	dev_dbg(dev, "Beta suspend exec=%x ipc=%x fallback MSI saved=%d\n",
 		readl(bt->bar + 0x18), readl(bt->bar), bt->sleep_msi.saved);
+	bt->deep_d3 = false;
+	if (pm_suspend_via_firmware()) {
+		u32 id = 0;
+
+		if (!pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) &&
+		    (id & 0xffff) == pdev->vendor && id != ~0U) {
+			pci_read_config_dword(pdev, 0xf88, &bt->saved_memswap[0]);
+			pci_read_config_dword(pdev, 0xf8c, &bt->saved_memswap[1]);
+			pci_read_config_dword(pdev, 0xf90, &bt->saved_memswap[2]);
+			bt->deep_d3 = true;
+		}
+	}
 	device_set_awake_path(dev);
 	ret = pci_save_state(pdev);
 	if (!ret)
 		return 0;
+	bt->deep_d3 = false;
 undo:
 	cen_resume(dev);
 	return ret;
 }
 
-static int cen_resume_noirq(struct device *dev)
+static int cen_suspend_noirq(struct device *dev)
 {
-	struct cen_bt *bt = pci_get_drvdata(to_pci_dev(dev));
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct cen_bt *bt = pci_get_drvdata(pdev);
+	u16 pmctrl;
+
+	if (!bt->deep_d3 || !pm_suspend_via_firmware())
+		return 0;
+	pci_clear_master(pdev);
+	if (pdev->pm_cap &&
+	    !pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmctrl)) {
+		pmctrl &= ~(PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE);
+		pmctrl |= (__force u16)PCI_D3hot;
+		if (device_may_wakeup(dev) && READ_ONCE(bt->running))
+			pmctrl |= PCI_PM_CTRL_PME_ENABLE;
+		pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, pmctrl);
+		mdelay(pdev->d3hot_delay);
+	}
+	return 0;
+}
+
+static void cen_restore_pci(struct cen_bt *bt)
+{
 	struct pci_dev *pdev = bt->pdev;
 	int cap = bt->sleep_msi.cap;
 
-	dev_dbg(dev, "Beta noirq exec=%x ipc=%x fallback MSI saved=%d\n",
-		readl(bt->bar + 0x18), readl(bt->bar), bt->sleep_msi.saved);
+	if (bt->deep_d3) {
+		u16 pmctrl;
+		u32 cur[3];
+
+		if (pdev->pm_cap &&
+		    !pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmctrl) &&
+		    (pmctrl & PCI_PM_CTRL_STATE_MASK) != (__force u16)PCI_D0) {
+			pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL,
+					      pmctrl & ~PCI_PM_CTRL_STATE_MASK);
+			mdelay(pdev->d3hot_delay);
+		}
+		if (bt->ipc_requested)
+			pci_set_master(pdev);
+		pci_read_config_dword(pdev, 0xf88, &cur[0]);
+		pci_read_config_dword(pdev, 0xf8c, &cur[1]);
+		pci_read_config_dword(pdev, 0xf90, &cur[2]);
+		if (cur[0] != bt->saved_memswap[0] || cur[1] != bt->saved_memswap[1] ||
+		    cur[2] != bt->saved_memswap[2]) {
+			pci_info(pdev, "Beta restoring memswap after sleep\n");
+			pci_write_config_dword(pdev, 0xf88, bt->saved_memswap[0]);
+			pci_write_config_dword(pdev, 0xf8c, bt->saved_memswap[1]);
+			pci_write_config_dword(pdev, 0xf90, bt->saved_memswap[2]);
+		}
+		bt->deep_d3 = false;
+	}
 	/*
 	 * PERST clears MSI. The PCI core only restores vectors it allocated;
 	 * Centauri's DMA-backed MSI mailbox is programmed directly by the
@@ -1782,15 +1868,46 @@ static int cen_resume_noirq(struct device *dev)
 		pci_write_config_dword(pdev, cap + PCI_MSI_ADDRESS_HI, bt->sleep_msi.hi);
 		pci_write_config_word(pdev, cap + PCI_MSI_DATA_64, bt->sleep_msi.data);
 		pci_write_config_word(pdev, cap + PCI_MSI_FLAGS, bt->sleep_msi.flags);
+		bt->sleep_msi.saved = false;
 	}
+}
+
+static int cen_resume_noirq(struct device *dev)
+{
+	struct cen_bt *bt = pci_get_drvdata(to_pci_dev(dev));
+	struct pci_dev *pdev = bt->pdev;
+	u32 id = 0;
+
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id == ~0U)
+		return 0;
+
+	cen_restore_pci(bt);
+	dev_dbg(dev, "Beta noirq exec=%x ipc=%x\n",
+		readl(bt->bar + 0x18), readl(bt->bar));
 	return 0;
 }
 
 static int cen_resume(struct device *dev)
 {
 	struct cen_bt *bt = pci_get_drvdata(to_pci_dev(dev));
+	u32 id = 0;
 	int ret;
 
+	if (pci_read_config_dword(bt->pdev, PCI_VENDOR_ID, &id) || id == ~0U) {
+		bt->deep_d3 = false;
+		bt->sleep_msi.saved = false;
+		bt->transport_sleep_sent = false;
+		mutex_lock(&bt->lock);
+		WRITE_ONCE(bt->transport_paused, false);
+		if (bt->running) {
+			bt->running = false;
+			cen_queue_fault_locked(bt);
+		}
+		mutex_unlock(&bt->lock);
+		return 0;
+	}
+	if (bt->deep_d3 || bt->sleep_msi.saved)
+		cen_restore_pci(bt);
 	if (bt->transport_sleep_sent) {
 		bt->transport_sleep_sent = false;
 		ret = cen_transport_state(bt, false);
@@ -1821,7 +1938,7 @@ static int cen_resume(struct device *dev)
 
 static const struct dev_pm_ops cen_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(cen_suspend, cen_resume)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, cen_resume_noirq)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(cen_suspend_noirq, cen_resume_noirq)
 };
 
 static const struct pci_device_id cen_ids[] = {

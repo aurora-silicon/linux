@@ -1691,6 +1691,13 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* T8142 on its H17P 26.x firmware: H17G, alpha only, no property. */
 		{ "t8142", &apple_dcp_hw_t8142, DCP_IOMFB_METHODS_H17G,
 		  DCP_FIRMWARE_H17P, NULL, true, true, 0, false },
+		/* T8142 external: keeps XRGB offered, sends opaque-X on 27.2. */
+		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.2.0",
+		  false, true, 0x4f, true },
+		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.0.0",
+		  false, true, 0, false },
+		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.3.0",
+		  false, true, 0, false },
 		/*
 		 * T8140 on firmware 27.2 (H17P table): sends 0x4f and keeps
 		 * offering XRGB8888, like T6050 and T8152.
@@ -2193,6 +2200,8 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&fx->dcp.hw));
 	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140_external));
 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140));
+	/* dcp_supports_interchange() knows an updated T8140 by this. */
+	KUNIT_EXPECT_EQ(test, apple_dcp_hw_t8140.v27_variant, DCP_V27_VARIANT_H17P);
 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t6050_dcpext));
 	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(&fx->dcp));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(&fx->dcp), &dcp_s2r_t8140_ext);

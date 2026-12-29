@@ -158,6 +158,7 @@ static int mt_ring_alloc(struct mt7932 *m, struct mt7932_ring *q,
 {
 	unsigned int i;
 
+	q->partial = false;
 	q->count = count;
 	q->reg = W + (rx ? 0x500 : 0x300) + 16 * n;
 	q->desc = mt_alloc(m, count * sizeof(*q->desc), &q->dma);
@@ -327,7 +328,15 @@ static void mt_rx_drain(struct mt7932 *m, struct mt7932_ring *q)
 		dma_rmb();
 		length = (ctrl >> 16) & 0x3fff;
 		m->rx_ring_records[q - m->rx]++;
-		if (length <= MT7932_RX_CAPACITY && (ctrl & BIT(30)))
+		/* A packet can wrap the ring or continue in the next poll.
+		 * Repost every buffer, but skip the whole packet through
+		 * the descriptor with the last-segment bit set.
+		 */
+		if (q->partial || !(ctrl & BIT(30))) {
+			q->partial = !(ctrl & BIT(30));
+			goto repost;
+		}
+		if (length <= MT7932_RX_CAPACITY)
 			mt_receive(m, q->buffers + q->tail * RX_STRIDE, length);
 		else
 			dev_err_ratelimited(&m->pdev->dev, "RX length overflow %u\n", length);
@@ -348,6 +357,7 @@ static void mt_rx_drain(struct mt7932 *m, struct mt7932_ring *q)
 				mt_write(m, W + 0x1f4, 0xffff);
 			}
 		}
+repost:
 		/* Runtime owns all N slots; initial download reserves one empty. */
 		mt_rx_post(q, m->runtime_epoch ? q->tail : q->head);
 		q->head = (q->head + 1) % q->count;
@@ -1239,6 +1249,7 @@ static int mt_retire_dma(struct mt7932 *m)
 	if (!ret)
 		ret = mt_function_reset(m);
 	if (!ret) {
+		mt_data_reset(m);
 		m->dma_owned = false;
 		/* Probe/remove's framework reference still owns this callback. */
 		if (m->module_pinned) {
@@ -1463,6 +1474,7 @@ static int mt_hif_tx_idle(struct mt7932 *m)
  */
 static int mt_hif_restart(struct mt7932 *m)
 {
+	unsigned long flags;
 	bool wow;
 	int ret;
 
@@ -1498,6 +1510,10 @@ static int mt_hif_restart(struct mt7932 *m)
 		mt_dma_stop(m);
 		return ret;
 	}
+	/* Packets get their full time to come back again after the sleep. */
+	spin_lock_irqsave(&m->data_lock, flags);
+	m->tx_progress = jiffies;
+	spin_unlock_irqrestore(&m->data_lock, flags);
 	WRITE_ONCE(m->hif_suspended, false);
 	/* What arrived or was asked for while stopped, now that it can run. */
 	if (READ_ONCE(m->cal_request_count))
@@ -1720,6 +1736,8 @@ static void mt_idle_finish(struct mt7932 *m, bool present)
 	spin_lock_irqsave(&m->response_lock, flags);
 	m->idle.match_enabled = false;
 	spin_lock(&m->data_lock);
+	/* Packets get their full time to come back again after the sleep. */
+	m->tx_progress = jiffies;
 	WRITE_ONCE(m->idle.filtering, false);
 	spin_unlock(&m->data_lock);
 	if (!present) {

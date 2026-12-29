@@ -6,22 +6,26 @@ use super::*;
 
 pub(crate) const WAIT_UTIL_MIN_BASE: u32 = 512;
 
-pub(crate) const WAIT_UTIL_MIN_CAP: u32 = 896;
-
+/// Minimum `uclamp_min` floor that steers latency-sensitive GPU waiters and workers onto
+/// top-capacity CPUs on asymmetric systems (`0 < max_non_top < top`), without inflating the
+/// P-cluster DVFS floor above what placement requires.
+///
+/// Both `util_fits_cpu()` and `rt_task_fits_capacity()` compare `uclamp_min` directly against
+/// CPU capacity with no margin, so `max_non_top + 1` makes every non-top CPU a misfit while
+/// preserving maximum thermal headroom below `top` and avoiding spurious OPP/CLPC bumps.
 pub(crate) const fn top_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
-    if top == 0 || max_non_top == 0 || max_non_top >= top { return WAIT_UTIL_MIN_BASE; }
-    if max_non_top < WAIT_UTIL_MIN_BASE {
-        return if WAIT_UTIL_MIN_BASE < top { WAIT_UTIL_MIN_BASE } else { max_non_top + 1 };
+    if top == 0 || max_non_top == 0 || max_non_top >= top {
+        return WAIT_UTIL_MIN_BASE;
     }
-    let mid = max_non_top + (top - max_non_top) / 2;
-    let capped = if mid > WAIT_UTIL_MIN_CAP { WAIT_UTIL_MIN_CAP } else { mid };
-    if capped > max_non_top { capped } else { max_non_top + 1 }
+    max_non_top + 1
 }
 
 pub(crate) const fn backlog_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
     if top == 0 || max_non_top == 0 || max_non_top >= top {
         0
-    } else { top_cpu_util_min(max_non_top, top) }
+    } else {
+        top_cpu_util_min(max_non_top, top)
+    }
 }
 
 pub(crate) const SYNCOBJ_WAIT_HINT_SHORT_MS: u32 = 8;
@@ -708,6 +712,7 @@ impl Firmware {
         let mut render_retired = false;
         let mut retired = 0u32;
         let mut drained = false;
+        let mut clpc_seq = 0u64;
         let mut queue_idle_fl = false;
         let mut batch = crate::fence::SignalBatch::new();
         while remaining != 0 {
@@ -759,7 +764,10 @@ impl Firmware {
                     }
                 }
                 if remaining == 0 {
-                    drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
+                    if retired != 0 {
+                        clpc_seq = self.clpc_poke_seq();
+                        drained = !self.any_active_in_flight_locked(&slots);
+                    }
                     queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
                 }
             }
@@ -767,7 +775,7 @@ impl Firmware {
         }
         if drained {
             self.maybe_clear_pmp_gpu_busy();
-            self.sksm_clpc_busy_drained();
+            self.sksm_clpc_busy_drained(clpc_seq);
         }
         if retired != 0 {
             self.sksm_last_retire_ns.fetch_max(now_ns, Ordering::Release);
@@ -1250,6 +1258,7 @@ impl Firmware {
         let mut any_retired = false;
         let mut render_retired = false;
         let mut drained = false;
+        let mut clpc_seq = 0u64;
         let mut queue_idle_fl = false;
         let mut batch = crate::fence::SignalBatch::new();
         while remaining != 0 {
@@ -1297,8 +1306,12 @@ impl Firmware {
                     }
                 }
                 if remaining == 0 {
-                    drained = (self.spec.is_classic_or_tier3() || any_retired)
-                        && !self.any_active_in_flight_locked(&slots);
+                    if self.spec.is_classic_or_tier3() || any_retired {
+                        if any_retired {
+                            clpc_seq = self.clpc_poke_seq();
+                        }
+                        drained = !self.any_active_in_flight_locked(&slots);
+                    }
                     queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
                 }
             }
@@ -1316,7 +1329,7 @@ impl Firmware {
         if drained {
             if classic { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
-            self.sksm_clpc_busy_drained();
+            self.sksm_clpc_busy_drained(clpc_seq);
         }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
         retired_mask

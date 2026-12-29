@@ -2526,6 +2526,249 @@ static struct kunit_suite atcphy_t8132_pm_test_suite = {
 
 kunit_test_suite(atcphy_t8132_pm_test_suite);
 
+/*
+ * T8132 USB3 over USB4 (linux#6701): in CIO the PIPE is on the dummy backend
+ * until the host router's USB3 tunnel is up, on the router while it is, and
+ * back on the dummy before it goes, as on T6040 (linux#5051).
+ */
+struct atcphy_test_usb3_tunnel {
+	unsigned int usb4;
+	unsigned int dummy;
+	bool dummy_locked;
+};
+
+static int atcphy_test_tunnel_usb4(struct apple_atcphy *atcphy)
+{
+	struct atcphy_test_usb3_tunnel *calls = kunit_get_current_test()->priv;
+
+	lockdep_assert_held(&atcphy->lock);
+	calls->usb4++;
+	return 0;
+}
+
+static int atcphy_test_tunnel_dummy(struct apple_atcphy *atcphy, bool lock)
+{
+	struct atcphy_test_usb3_tunnel *calls = kunit_get_current_test()->priv;
+
+	lockdep_assert_held(&atcphy->lock);
+	calls->dummy++;
+	calls->dummy_locked = lock;
+	return 0;
+}
+
+static int atcphy_test_tunnel_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	lockdep_assert_held(&atcphy->lock);
+	/* The real lane change refuses a PIPE that is not parked. */
+	if (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY)
+		return -EBUSY;
+	if (!atcphy_mode_is_cio(mode))
+		atcphy->cio_usb3_tunnel = false;
+	atcphy->mode = mode;
+	atcphy->mode_dirty = false;
+	return 0;
+}
+
+static struct apple_atcphy *atcphy_test_alloc_t8132_cio(struct kunit *test, struct phy **cio)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+	struct atcphy_test_usb3_tunnel *calls;
+
+	calls = kunit_kzalloc(test, sizeof(*calls), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, calls);
+	*cio = kunit_kzalloc(test, sizeof(**cio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, *cio);
+	(*cio)->ops = &apple_atc_usb3_phy_ops;
+	phy_set_drvdata(*cio, atcphy);
+	atcphy->hw = &atcphy_hw_t8132;
+	atcphy->t8132_ss = true;
+	atcphy->ss_tunables = true;
+	atcphy->cio_tunables = true;
+	atcphy->t8132_common_owned = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB4;
+	test->priv = calls;
+	kunit_activate_static_stub(test, atcphy_configure_pipehandler_usb4,
+				   atcphy_test_tunnel_usb4);
+	kunit_activate_static_stub(test, atcphy_configure_pipehandler_dummy,
+				   atcphy_test_tunnel_dummy);
+	return atcphy;
+}
+
+/* The mode -> PIPE backend decision */
+static void atcphy_test_t8132_pipe_state_for(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+
+	atcphy->hw = &atcphy_hw_t8132;
+	/* No tunnel: CIO keeps the dummy, as before */
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_USB4),
+			ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_TBT),
+			ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_USB3),
+			ATCPHY_PIPEHANDLER_STATE_USB3);
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_USB2),
+			ATCPHY_PIPEHANDLER_STATE_DUMMY);
+
+	/* The tunnel up: CIO routes to the router; the other modes do not change */
+	atcphy->cio_usb3_tunnel = true;
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_USB4),
+			ATCPHY_PIPEHANDLER_STATE_USB4);
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_TBT),
+			ATCPHY_PIPEHANDLER_STATE_USB4);
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_USB3),
+			ATCPHY_PIPEHANDLER_STATE_USB3);
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_USB2),
+			ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_OFF),
+			ATCPHY_PIPEHANDLER_STATE_DUMMY);
+
+	/* The other generations route CIO to the router from the start, unchanged */
+	atcphy->hw = &atcphy_hw_t8103;
+	atcphy->cio_usb3_tunnel = false;
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_USB4),
+			ATCPHY_PIPEHANDLER_STATE_USB4);
+	atcphy->cio_usb3_tunnel = true;
+	KUNIT_EXPECT_EQ(test, atcphy_pipe_state_for(atcphy, APPLE_ATCPHY_MODE_USB4),
+			ATCPHY_PIPEHANDLER_STATE_USB4);
+}
+
+/* Only a T8132 Type-C PHY's router handle takes the call */
+static void atcphy_test_t8132_usb3_tunnel_handles(struct kunit *test)
+{
+	struct apple_atcphy *atcphy;
+	struct phy *cio, *usb2;
+
+	atcphy = atcphy_test_alloc_t8132_cio(test, &cio);
+	usb2 = kunit_kzalloc(test, sizeof(*usb2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, usb2);
+	usb2->ops = &apple_atc_usb2_phy_ops;
+	phy_set_drvdata(usb2, atcphy);
+
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(NULL, true), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(usb2, true), -ENODEV);
+	atcphy->hw = &atcphy_hw_t8103;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_usb3_tunnel);
+
+	/* Not in CIO: no tunnel to follow */
+	atcphy->hw = &atcphy_hw_t8132;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_usb3_tunnel);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, false), 0);
+}
+
+/* The PIPE follows the tunnel under a running host, and only then */
+static void atcphy_test_t8132_usb3_tunnel_pipe(struct kunit *test)
+{
+	struct atcphy_test_usb3_tunnel *calls;
+	struct apple_atcphy *atcphy;
+	struct phy *cio;
+
+	atcphy = atcphy_test_alloc_t8132_cio(test, &cio);
+	calls = test->priv;
+
+	/* No host yet: recorded, and the host's own start routes it */
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->cio_usb3_tunnel);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 0U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_usb3_route(atcphy, true), 0);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+
+	/* The tunnel goes: the PIPE is parked first, with the lock asked for */
+	atcphy->host_active = true;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, false), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_usb3_tunnel);
+	KUNIT_EXPECT_EQ(test, calls->dummy, 1U);
+	KUNIT_EXPECT_TRUE(test, calls->dummy_locked);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+
+	/* A running host: the PIPE moves at once, and a repeat changes nothing */
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), 0);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 2U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), 0);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 2U);
+
+	/* The host restarts on the same link: the route stays where it is */
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_usb3_route(atcphy, true), 0);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 2U);
+
+	/* A failed lane change leaves the PIPE alone until it is restored */
+	atcphy->mode_dirty = true;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, false), 0);
+	KUNIT_EXPECT_EQ(test, calls->dummy, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+}
+
+/* A cable change ahead of the tunnel's teardown takes the PIPE off the router first */
+static void atcphy_test_t8132_usb3_tunnel_cable_change(struct kunit *test)
+{
+	struct atcphy_test_usb3_tunnel *calls;
+	struct apple_atcphy *atcphy;
+	struct phy *cio;
+
+	atcphy = atcphy_test_alloc_t8132_cio(test, &cio);
+	calls = test->priv;
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_tunnel_configure);
+	atcphy->host_active = true;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+
+	/* The same mode again is no change: the PIPE stays on the router */
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_mux_switch(atcphy, APPLE_ATCPHY_MODE_USB4), 0);
+	KUNIT_EXPECT_EQ(test, calls->dummy, 0U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+
+	/* A lane change restarts the link: parked first, and the lanes then change */
+	atcphy->host_active = false;
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_mux_switch(atcphy, APPLE_ATCPHY_MODE_OFF), 0);
+	KUNIT_EXPECT_EQ(test, calls->dummy, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_OFF);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_usb3_tunnel);
+
+	/* The router's late teardown finds nothing left to do */
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, false), 0);
+	KUNIT_EXPECT_EQ(test, calls->dummy, 1U);
+
+	/* USB4 to TBT is a lane change too */
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_mux_switch(atcphy, APPLE_ATCPHY_MODE_USB4), 0);
+	atcphy->host_active = true;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+	atcphy->host_active = false;
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_mux_switch(atcphy, APPLE_ATCPHY_MODE_TBT), 0);
+	KUNIT_EXPECT_EQ(test, calls->dummy, 2U);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_TBT);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_usb3_tunnel);
+}
+
+static struct kunit_case atcphy_t8132_usb3_tunnel_test_cases[] = {
+	KUNIT_CASE(atcphy_test_t8132_pipe_state_for),
+	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_handles),
+	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_pipe),
+	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_cable_change),
+	{}
+};
+
+static struct kunit_suite atcphy_t8132_usb3_tunnel_test_suite = {
+	.name = "phy-apple-atc-t8132-usb3-tunnel",
+	.test_cases = atcphy_t8132_usb3_tunnel_test_cases,
+};
+
+kunit_test_suite(atcphy_t8132_usb3_tunnel_test_suite);
+
 #define ATCPHY_TEST_T8152_LANE0_UP                                            \
 	(ACIOPHY_T8152_AON_LANE_SLEEP_SMALL | ACIOPHY_T8152_AON_LANE_SLEEP_BIG |  \
 	 ACIOPHY_T8152_AON_LANE_AHB_RESET_N)

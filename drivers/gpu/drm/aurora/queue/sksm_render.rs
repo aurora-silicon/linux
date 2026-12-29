@@ -71,6 +71,8 @@ pub(crate) struct SksmRenderGraph {
     pub(super) rpool_bytes: usize,
     pub(super) plan_pool: Option<GrownPool>,
     pub(super) plan_pool_used: bool,
+    /// Installed HAL400 render `PoolCtrl.chunks[1]` high-water mark (`0` when no pool).
+    pub(super) g18_chunks: u32,
     /// When this graph last installed [`Self::plan_pool`] or published a render on it: the idle
     /// clock of [`vacate_open_g17p_render_pools`].
     pub(super) plan_pool_last_pub_ns: u64,
@@ -374,6 +376,7 @@ impl SksmRenderGraph {
         self.needs_reconfig = true;
         self.fw.clear_idle_fl_slot(self.slot_id);
         let plan_pool = self.plan_pool.take();
+        self.g18_chunks = 0;
         if !self.is_m5 {
             if let Some(ref p) = plan_pool {
                 self.fw.note_vacated_pool(
@@ -459,9 +462,21 @@ impl SksmRenderGraph {
     ) -> Result<Option<GrownPool>> {
         if self.mapped_vm_id != vm_id { return Err(EINVAL); }
         let already = if self.is_m5 {
-            self.plan_pool.as_ref().is_some_and(|p| p.blocks >= blocks)
+            self.plan_pool.as_ref().is_some_and(|p| {
+                p.blocks >= blocks && (!self.is_hal400 || self.g18_chunks >= pool.g18_chunks[1])
+            })
         } else { self.g17p_pool_blocks() >= blocks };
         if already { return Ok(None); }
+        let reuse_g18 = obj.is_none();
+        if reuse_g18 {
+            let matches_pool = self
+                .plan_pool
+                .as_ref()
+                .is_some_and(|p| p.blocks >= blocks && p.obj.gva == pool.gva);
+            if !self.is_hal400 || !matches_pool {
+                return Err(kernel::error::code::ESTALE);
+            }
+        }
         if self.plan_pool_used && (!self.is_drained() || !self.pool_settled()) {
             return Err(EAGAIN);
         }
@@ -469,6 +484,17 @@ impl SksmRenderGraph {
             if !self.release_freelist_if_needed() { return Err(EIO); }
             self.fl_gen = next_freelist_gen(self.fl_gen);
             self.needs_reconfig = true;
+        }
+        if reuse_g18 {
+            pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fw.sync_and_tlbi_fw();
+            self.g18_chunks = pool.g18_chunks[1];
+            if let Some(p) = self.plan_pool.as_mut() {
+                p.fl_gen = self.fl_gen;
+            }
+            self.plan_pool_used = false;
+            self.plan_pool_last_pub_ns = shim::coarse_now_ns();
+            return Ok(None);
         }
         let obj = obj.take().ok_or(EINVAL)?;
         let gva = obj.gva;
@@ -499,6 +525,7 @@ impl SksmRenderGraph {
             self.fw.sync_and_tlbi_fw();
         }
         let old = self.plan_pool.replace(GrownPool::new(obj, blocks, self.fl_gen));
+        self.g18_chunks = if self.is_hal400 { pool.g18_chunks[1] } else { 0 };
         if !self.is_m5 {
             if let Some(ref prev) = old {
                 self.fw.note_vacated_pool(
@@ -561,6 +588,7 @@ impl SksmRenderGraph {
             }
         }
         let old = self.plan_pool.take();
+        self.g18_chunks = 0;
         self.plan_pool_last_pub_ns = 0;
         if !self.is_m5 {
             if let Some(ref p) = old {
@@ -577,7 +605,10 @@ impl SksmRenderGraph {
         old
     }
     pub(super) fn plan_pool_holds(&self, geometry: &PoolGeometry) -> bool {
-        self.plan_pool.as_ref().is_some_and(|p| p.blocks >= geometry.blocks)
+        self.plan_pool.as_ref().is_some_and(|p| {
+            p.blocks >= geometry.blocks
+                && (!self.is_hal400 || self.g18_chunks >= geometry.g18_chunks)
+        })
     }
     /// Whether this render graph has every backing resource ready to execute a render with
     /// `layout`, `need_mesh`, and pool requirement (`m5_need` on M5/M6, `g17p_need` on G17P).
@@ -653,6 +684,7 @@ impl SksmRenderGraph {
             }
             vm.unmap_internal_ranges(&[(pool.obj.gva, pool.obj.bytes)]);
         }
+        self.g18_chunks = 0;
         self.plan_pool_used = false;
         if let Some(storage) = self.mesh_storage.take() { storage.discard(vm); }
         if self.mapped_vm_id == vm.id {
@@ -803,6 +835,7 @@ impl SksmRenderGraph {
     pub(super) fn tpc_in_use(&self) -> u64 { self.targets.tpc_va().unwrap_or(self.tpc_gva) }
     pub(crate) fn unbind_pinned_vm(&mut self) {
         if let Some(vm) = self.pinned_vm.take() {
+            vm.release_quarantined_sksm_wns(self.fs_qid);
             vm.note_asid_fence(self.fw.control_fence());
             self.unbind_vm(&vm);
         }
@@ -1314,7 +1347,7 @@ impl SksmRenderGraph {
                 targets: SksmTargets::new(*is_m5, *has_gtp, per_render_meta),
                 bulk_scrub: BulkScrub::default(),
                 rpool_bytes: lay.range(RendObj::Pool).1 as usize,
-                plan_pool: None, plan_pool_used: false,
+                plan_pool: None, plan_pool_used: false, g18_chunks: 0,
                 plan_pool_last_pub_ns: 0,
                 ta_item_prod: 0, fs_item_prod: 0,
                 ta_rec_item_end <- pin_init::init_array_from_fn(|_| None),
@@ -1651,7 +1684,21 @@ impl SksmRenderGraph {
         let [(d_ta, r_ta, p_ta), (d_fs, r_fs, p_fs)] = self.item_cursors();
         d_ta == p_ta && r_ta == p_ta && d_fs == p_fs && r_fs == p_fs
     }
-    pub(super) fn is_drained(&self) -> bool {
+    pub(crate) fn clear_skipped_kill(&mut self, cookie: u64, detached: bool) -> Option<bool> {
+        if self.kill_cookie != cookie {
+            return None;
+        }
+        if detached && self.is_drained() {
+            self.kill_cookie = 0;
+            self.kill_acked.store(false, Ordering::Release);
+            self.kill_ack_rgen.store(0, Ordering::Release);
+            Some(false)
+        } else {
+            Some(true)
+        }
+    }
+
+    pub(crate) fn is_drained(&self) -> bool {
         if !self.owner_published() { return true; }
         if !self.items_consumed() { return false; }
         let Some(target) = self.last_target_stamp else { return true; };

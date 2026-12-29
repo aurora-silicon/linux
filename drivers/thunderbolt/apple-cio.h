@@ -157,6 +157,8 @@ struct apple_cio {
 	struct apple_rtkit *rtk;
 	/* T6040: the Type-C PHY whose CIO link the router runs on, from "phys" */
 	struct phy *t6040_phy;
+	/* T8132: the same Type-C PHY, the "cio" entry of "phys" */
+	struct phy *atc_phy;
 
 	void __iomem *rc_base;
 	struct resource *rc_res;

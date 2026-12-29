@@ -353,9 +353,16 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 			   const struct asc_image *img)
 {
 	const struct asc_format *f = img->fmt;
+	u32 bw = img->buf_width ?: img->width;
+	u32 bh = img->buf_height ?: img->height;
 	/* Plane 2 is never used; the engine still takes it at luma size. */
-	u32 pw[3] = { img->width, img->width / f->hsub, img->width };
-	u32 ph[3] = { img->height, img->height / f->vsub, img->height };
+	u32 pw[3] = { bw, bw / f->hsub, bw };
+	u32 ph[3] = { bh, bh / f->vsub, bh };
+	u32 off[3] = {
+		img->top << 16 | img->left,
+		(img->top / f->vsub) << 16 | (img->left / f->hsub),
+		0,
+	};
 	unsigned int i, nplanes = f->planes == 1 ? 3 : f->planes;
 
 	asc_emit(e, r->layout, f->layout);
@@ -389,13 +396,13 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 		}
 	}
 	for (i = 0; i < 3; i++)
-		asc_emit(e, r->offset + 4 * i, 0);
+		asc_emit(e, r->offset + 4 * i, i < f->planes ? off[i] : 0);
 	asc_emit(e, r->swizzle, f->swizzle);
 	asc_emit(e, r->size, img->width);
 	asc_emit(e, r->size + 4, img->height);
 	for (i = 0; i < 3; i++) {
-		asc_emit(e, r->plane_width + 4 * i, f->planes == 1 ? img->width : pw[i]);
-		asc_emit(e, r->plane_height + 4 * i, f->planes == 1 ? img->height : ph[i]);
+		asc_emit(e, r->plane_width + 4 * i, f->planes == 1 ? bw : pw[i]);
+		asc_emit(e, r->plane_height + 4 * i, f->planes == 1 ? bh : ph[i]);
 	}
 }
 
@@ -794,13 +801,24 @@ static const struct asc_reg asc_job_fixed_msr20[] = {
 static bool asc_image_ok(const struct asc_image *img, bool msr10)
 {
 	const struct asc_format *f = img->fmt;
+	u32 bw, bh;
 	unsigned int i;
 	u64 min_stride;
 
 	if (!f || f->msr23_only || !f->hsub || !f->vsub || !f->planes ||
 	    f->planes > ASC_MAX_PLANES || !img->width || !img->height)
 		return false;
-	if (img->width % f->hsub || img->height % f->vsub)
+	if (!!img->buf_width != !!img->buf_height)
+		return false;
+	bw = img->buf_width ?: img->width;
+	bh = img->buf_height ?: img->height;
+	if (img->left > U16_MAX || img->top > U16_MAX ||
+	    img->left > bw || img->width > bw - img->left ||
+	    img->top > bh || img->height > bh - img->top)
+		return false;
+	if (img->width % f->hsub || img->height % f->vsub ||
+	    bw % f->hsub || bh % f->vsub ||
+	    img->left % f->hsub || img->top % f->vsub)
 		return false;
 	if (msr10) {
 		for (i = 0; i < f->planes; i++) {
@@ -811,9 +829,12 @@ static bool asc_image_ok(const struct asc_image *img, bool msr10)
 		}
 	}
 	if (f->lossless) {
-		u64 tx = DIV_ROUND_UP_ULL(img->width, 32);
-		u64 ty = DIV_ROUND_UP_ULL(img->height, 32);
+		u64 tx = DIV_ROUND_UP_ULL(bw, 32);
+		u64 ty = DIV_ROUND_UP_ULL(bh, 32);
 		u64 grid, y_pitch, c_pitch, bytes;
+
+		if (img->left || img->top || img->width != bw || img->height != bh)
+			return false;
 
 		if (tx > U32_MAX / 1024 || ty > U32_MAX / 1024)
 			return false;
@@ -825,11 +846,11 @@ static bool asc_image_ok(const struct asc_image *img, bool msr10)
 			return false;
 		return img->stride[0] >= y_pitch && img->stride[1] >= c_pitch;
 	}
-	if (check_mul_overflow((u64)img->width, (u64)f->bpp[0], &min_stride) ||
+	if (check_mul_overflow((u64)bw, (u64)f->bpp[0], &min_stride) ||
 	    img->stride[0] < min_stride)
 		return false;
 	if (f->planes > 1) {
-		u64 cw = img->width / f->hsub;
+		u64 cw = bw / f->hsub;
 
 		if (check_mul_overflow(cw, (u64)f->bpp[1], &min_stride) ||
 		    img->stride[1] < min_stride)
@@ -854,6 +875,9 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 	unsigned int i;
 
 	if (!job || (!w && max) || (job->msr10 && job->msr20))
+		return -EINVAL;
+	/* Destination compose is applied to dst.dva by the caller. */
+	if (job->dst.left || job->dst.top || job->dst.buf_width || job->dst.buf_height)
 		return -EINVAL;
 	s = job->src.fmt;
 	d = job->dst.fmt;

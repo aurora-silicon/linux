@@ -3592,10 +3592,42 @@ static void apple_nvme_flush_work(struct work_struct *work)
 	}
 }
 
+/*
+ * T8132 exposes the TCB registers through the NVMe window too. Older
+ * trees can describe a short window and a separate NVMMU resource.
+ * Never extend a mapping past the resource supplied by the loader.
+ */
+static struct resource *apple_nvme_nvmmu_resource(struct platform_device *pdev,
+						  const struct apple_nvme_hw *hw,
+						  struct resource *nvme)
+{
+	struct resource *nvmmu, *ans;
+
+	if (!hw->has_separate_nvmmu)
+		return nvme;
+
+	nvmmu = platform_get_resource_byname(pdev, IORESOURCE_MEM, "nvmmu");
+	if (hw->nvmmu_aliased_in_nvme) {
+		ans = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ans");
+		/* A three-range loader fixup with two names misidentifies ANS. */
+		if (!ans || resource_size(ans) < APPLE_ANS_COPROC_CPU_STATUS + sizeof(u32) ||
+		    resource_size(nvme) < APPLE_ANS_SART_POWER + sizeof(u32) ||
+		    (!nvmmu && platform_get_resource(pdev, IORESOURCE_MEM, 2)))
+			return ERR_PTR(-EINVAL);
+
+		if (nvmmu && resource_size(nvmmu) < APPLE_NVMMU_TCB_STAT + sizeof(u32))
+			return ERR_PTR(-EINVAL);
+		if (resource_size(nvme) >= APPLE_NVMMU_TCB_STAT + sizeof(u32))
+			return nvme;
+	}
+
+	return nvmmu ?: ERR_PTR(-EINVAL);
+}
+
 static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct resource *resource;
+	struct resource *resource, *nvmmu;
 	struct apple_nvme *anv, *held;
 	bool inherited_rtkit;
 	int ret;
@@ -3661,24 +3693,41 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 		goto out_detach_genpd;
 	}
 
+	nvmmu = apple_nvme_nvmmu_resource(pdev, anv->hw, resource);
+	if (IS_ERR(nvmmu)) {
+		ret = dev_err_probe(dev, PTR_ERR(nvmmu), "Invalid NVMMU resources\n");
+		goto out_detach_genpd;
+	}
+
 	anv->mmio_coproc = devm_platform_ioremap_resource_byname(pdev, "ans");
 	if (IS_ERR(anv->mmio_coproc)) {
 		ret = PTR_ERR(anv->mmio_coproc);
 		goto out_detach_genpd;
 	}
-	anv->mmio_nvme = devm_platform_ioremap_resource_byname(pdev, "nvme");
+	anv->mmio_nvme = devm_ioremap_resource(dev, resource);
 	if (IS_ERR(anv->mmio_nvme)) {
 		ret = PTR_ERR(anv->mmio_nvme);
 		goto out_detach_genpd;
 	}
-	if (anv->hw->has_separate_nvmmu) {
-		anv->mmio_nvmmu =
-			devm_platform_ioremap_resource_byname(pdev, "nvmmu");
+	if (nvmmu != resource) {
+		anv->mmio_nvmmu = devm_ioremap_resource(dev, nvmmu);
 		if (IS_ERR(anv->mmio_nvmmu)) {
 			ret = PTR_ERR(anv->mmio_nvmmu);
 			goto out_detach_genpd;
 		}
 	} else {
+		/* Keep ownership of the loader's other alias without mapping it. */
+		if (anv->hw->nvmmu_aliased_in_nvme) {
+			struct resource *alias;
+
+			alias = platform_get_resource_byname(pdev, IORESOURCE_MEM, "nvmmu");
+			if (alias && !devm_request_mem_region(dev, alias->start,
+							      resource_size(alias),
+							      dev_name(dev))) {
+				ret = dev_err_probe(dev, -EBUSY, "NVMMU alias busy\n");
+				goto out_detach_genpd;
+			}
+		}
 		anv->mmio_nvmmu = anv->mmio_nvme;
 	}
 
@@ -4720,6 +4769,7 @@ static const struct apple_nvme_hw apple_nvme_t8122_hw = {
 static const struct apple_nvme_hw apple_nvme_t8132_hw = {
 	.has_lsq_nvmmu = true,
 	.has_separate_nvmmu = true,
+	.nvmmu_aliased_in_nvme = true,
 	.needs_ioq_registers = true,
 	.cold_reset = true,
 	.max_queue_depth = 64,

@@ -90,7 +90,9 @@ mod suite {
             ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
-            rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
+            rd(true, max.render_pairs()) => 32,
+            rd(false, 1) => queue::sksm_render_slots(false),
+            queue::sksm_render_slots(false) => 36, rd(false, 2) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
             !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
         /* Every other command set takes exact counts, M5's and later only on two pairs. */
@@ -1548,7 +1550,7 @@ mod suite {
         let mut pb = [0xffu8; 0x80];
         cmd::encode_sksm_pointer_block_v25g83(&mut pb);
         check_words!(rd32, &pb; 0x40 => 0, 0x50 => 0, 0x60 => cmd::SKSM_ITEM_RING_ENTRIES);
-        let clay = queue::SksmComputeLayout::new_for(false, true, 32);
+        let clay = ok!(queue::SksmComputeLayout::new_for_spec(false, true, false, 2, 0, 0, 32));
         let ((op_va, op_sz), (cpool_va, _)) =
             (clay.range(queue::CompObj::Operand), clay.range(queue::CompObj::Pool));
         let rlay = queue::SksmRenderLayout::new_for(cmd::PbLayout::new(false, 24 << 30), true, 0);
@@ -1615,13 +1617,24 @@ mod suite {
     fn test_demand_effort_chips() {
         let base = ok!(chip::lookup_by_id(0x8140));
         for ver in [[26, 6, 2], [27, 2, 0]] {
-            assert!(!chip::select_sksm_for_fw(base, ver).has_demand_effort());
+            let spec = chip::select_sksm_for_fw(base, ver);
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
-        for id in [0x6050, 0x8142] {
-            assert!(ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6050, 0x8142, 0x8152] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
         }
-        for id in [0x6040, 0x6041, 0x8132] {
-            assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6040, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
+        }
+        for id in [0x8132, 0x8103] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
     }
 
@@ -1745,8 +1758,9 @@ mod suite {
         checks!(!v::v26b123_check_aon_keys(&aon_tbl));
 
         /* 4-cluster compute operand layout (0x80000) stays disjoint from Pool and next slot. */
-        let clay = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 32);
-        let clay_next = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 33);
+        let layout =
+            |qid| queue::SksmComputeLayout::new_for_spec(false, true, false, 4, 0, 0, qid);
+        let (clay, clay_next) = (ok!(layout(32)), ok!(layout(33)));
         let (op_va, op_sz) = clay.range(queue::CompObj::Operand);
         let (pool_va, pool_sz) = clay.range(queue::CompObj::Pool);
         let (next_va, _) = clay_next.range(queue::CompObj::KickRing);
@@ -1801,6 +1815,10 @@ mod suite {
             core::ptr::eq(by_id, j813),
             j813.is_m5_family(), j704.is_m5_family(),
             j813.is_j813_forms(), j704.is_j813_forms(),
+            queue::sksm_ta_waits_all_queue_compute(j813),
+            queue::sksm_ta_waits_all_queue_compute(j704),
+            !queue::sksm_ta_waits_all_queue_compute(ok!(chip::lookup_by_id(0x6050))),
+            !queue::sksm_ta_waits_all_queue_compute(ok!(chip::lookup_by_id(0x8140))),
             !j813.has_sksm_gtp_slices(), !j704.has_sksm_gtp_slices(),
             j813.firmware_cross_waits(), j813.firmware_render_cross_waits(),
             j704.firmware_cross_waits(), j704.firmware_render_cross_waits(),

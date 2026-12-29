@@ -79,7 +79,7 @@ impl Firmware {
         if self.spec.is_classic_or_tier3() { return; }
         let start = shim::timer_ns();
         while self.sksm_quarantine_waiting.sweep_due() || !self.held_kills.lock().is_empty() {
-            self.reclaim_quarantined_sksm();
+            self.reclaim_quarantined_sksm_inner(false);
             fsleep(Delta::from_millis(TICK_MS));
             if shim::timer_ns().saturating_sub(start) >= LIMIT_NS || !self.is_healthy() { return; }
         }
@@ -318,7 +318,7 @@ impl Firmware {
         }
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
-            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
+            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false, false);
         }
     }
 
@@ -682,15 +682,23 @@ impl Firmware {
             }
             crate::sleep::PrepareAction::KeepParked => {
                 // Firmware already idled this domain before the first commit.
-                if self.spec.is_tier3() { return Ok(()); }
-                let res = shim::sleep_power_lower(
-                    self.raw_dev, crate::sleep::policy_flags(self.spec),
-                );
-                if res.is_err() {
-                    self.stage_a.lock().park_failed();
-                    self.fail_stop("Stage A dark-wake re-sleep power lower failed");
+                if !self.spec.is_tier3() {
+                    let res = shim::sleep_power_lower(
+                        self.raw_dev, crate::sleep::policy_flags(self.spec),
+                    );
+                    if res.is_err() {
+                        self.stage_a.lock().park_failed();
+                        self.fail_stop("Stage A dark-wake re-sleep power lower failed");
+                        return res;
+                    }
                 }
-                res
+                if self.spec.sleep_stop == crate::chip::SleepStop::Commit {
+                    let commit = shim::sleep_commit_prepare_quiesced(
+                        self.raw_dev, crate::sleep::policy_flags(self.spec),
+                    )?;
+                    store_ptr(&self.stage_a_commit, commit);
+                }
+                Ok(())
             }
             crate::sleep::PrepareAction::ArmCommitStop { .. } => {
                 self.stage_a_pause_workers();
@@ -725,10 +733,12 @@ impl Firmware {
         let commit: *mut c_void = swap_ptr(&self.stage_a_commit);
         let auto_live = self.stage_a.lock().is_auto_live();
         let mut saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
+        let mut wake_err = 0i32;
         let (commit_ran, commit_ok) = if commit.is_null() {
             (false, false)
         } else {
-            let (ran, ok) = shim::sleep_commit_finish(commit, &mut saved_ps);
+            let (ran, ok, err) = shim::sleep_commit_finish(commit, &mut saved_ps);
+            wake_err = err;
             let stopped = ran && ok
                 && (self.spec.is_classic_or_tier3() || self.stage_a_park_sksm(auto_live).is_ok());
             if stopped {
@@ -739,6 +749,18 @@ impl Firmware {
             }
             (ran, stopped)
         };
+        if wake_err != 0 {
+            self.stage_a.lock().park_failed();
+            if let Some(dev) = self.dev() {
+                dev_err!(
+                    dev, "Stage A dark-wake re-sleep GPU wake failed ({}): keeping module pinned\n",
+                    wake_err,
+                );
+            }
+            self.fail_stop("Stage A dark-wake re-sleep GPU wake failed");
+            self.unpause_sleep();
+            return;
+        }
         let resumed_via_fw = shim::pm_resume_via_firmware();
         let post_resume_count = shim::sleep_resume_count();
         let dark_wake = shim::pm_dark_wake();

@@ -219,7 +219,7 @@ static int tx_step(struct sk_buff *skb, u16 off, bool ring_full, u32 *idx)
 	if (ring_full) {
 		brcmf_msgbuf_unclaim_tx_pktid(&ids, *idx);
 		CHECK(!skb->freed);	/* reinserted: still the worker's */
-		return -ENOSPC;
+		return -EBUSY;
 	}
 	brcmf_msgbuf_post_tx_pktid(&ids, *idx);
 	return 0;
@@ -289,9 +289,13 @@ static void stress(bool ring_full)
 		CHECK(pthread_create(&t[i], NULL, stress_completion, NULL) == 0);
 	for (stress_round = 0; stress_round < ROUNDS; stress_round++) {
 		struct sk_buff *s = &stress_skbs[stress_round];
+		int ret;
+
 		s->len = 16; s->data = stress_mem;
-		while (tx_step(s, 0, ring_full, &idx) == -ENOMEM)
-			;	/* all slots in flight: wait for completions */
+		while ((ret = tx_step(s, 0, ring_full, &idx)) == -ENOSPC)
+			;	/* all buffers in flight: wait for completions */
+		/* A returned buffer always has a free id to go with it. */
+		CHECK(ret == (ring_full ? -EBUSY : 0));
 	}
 	if (!ring_full)	/* let the last ones complete */
 		while (__atomic_load_n(&pool.nr_free, __ATOMIC_ACQUIRE) != NBUF)
@@ -366,7 +370,7 @@ int main(void)
 	a.freed = 0; expect_skb = &a; stray_calls = 0; warns = 0;
 	filling = (ids.last_allocated_idx + 1) % 4;
 	at_reserve = stray_at_reserve;
-	CHECK(tx_step(&a, 0, true, &idx) == -ENOSPC);
+	CHECK(tx_step(&a, 0, true, &idx) == -EBUSY);
 	CHECK(idx == filling && stray_calls == 1 && warns == 1 && !a.freed);
 	CHECK(slots[idx].allocated.counter == BRCMF_MSGBUF_PKTID_FREE);
 	CHECK(slots[idx].skb == NULL && pool.nr_free == NBUF);

@@ -614,7 +614,7 @@ brcmf_msgbuf_alloc_tx_pktid(struct brcmf_msgbuf_pktids *pktids,
 	if (len > pool->buf_size)
 		return -EMSGSIZE;
 	if (brcmf_msgbuf_buf_get(pool, &buf))
-		return -ENOMEM;
+		return -ENOSPC;
 	if (brcmf_msgbuf_claim_pktid(pktids, idx)) {
 		brcmf_msgbuf_buf_put(pool, buf);
 		return -ENOMEM;
@@ -777,8 +777,9 @@ brcmf_msgbuf_get_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx)
 	pool = pktid->pool;
 	buf = pktid->buf;
 	pktid->skb = NULL;
-	brcmf_msgbuf_buf_put(pool, buf);
+	/* A free TX buffer must have a packet id available to go with it. */
 	atomic_set_release(&pktid->allocated, BRCMF_MSGBUF_PKTID_FREE);
+	brcmf_msgbuf_buf_put(pool, buf);
 	return skb;
 }
 
@@ -1319,6 +1320,28 @@ static u32 brcmf_msgbuf_flowring_create(struct brcmf_msgbuf *msgbuf, int ifidx,
 }
 
 
+/*
+ * TX buffers are shared across flowrings. A ring with no outstanding
+ * packets cannot rely on its own completion to restart the worker.
+ * Register it for the next completion pass under the lock used by
+ * brcmf_msgbuf_buf_put(), or retry now if a buffer already came back.
+ */
+static bool brcmf_msgbuf_tx_wait_for_buffer(struct brcmf_msgbuf *msgbuf,
+					    u16 flowid)
+{
+	struct brcmf_msgbuf_pool *pool = &msgbuf->tx_pool;
+	unsigned long flags;
+	bool wait;
+
+	spin_lock_irqsave(&pool->lock, flags);
+	wait = !pool->nr_free;
+	if (wait)
+		set_bit(flowid, msgbuf->txstatus_done_map);
+	spin_unlock_irqrestore(&pool->lock, flags);
+
+	return wait;
+}
+
 static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 {
 	struct brcmf_flowring *flow = msgbuf->flow;
@@ -1372,8 +1395,13 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 		}
 		if (ret) {
 			brcmf_flowring_reinsert(flow, flowid, skb);
-			bphy_err(drvr, "No PKTID available !!\n");
-			break;
+			if (ret != -ENOSPC) {
+				bphy_err(drvr, "No PKTID available !!\n");
+				break;
+			}
+			if (brcmf_msgbuf_tx_wait_for_buffer(msgbuf, flowid))
+				break;
+			continue;
 		}
 		ret_ptr = brcmf_commonring_reserve_for_write(commonring);
 		if (!ret_ptr) {
@@ -3549,6 +3577,60 @@ static void brcmf_msgbuf_detach_frees_quarantined_dma_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, env->flow_rings[1].buf_addr);
 }
 
+static void brcmf_msgbuf_tx_shared_pool_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_commonring *rings[BRCMF_NROF_COMMON_MSGRINGS] = {
+		[BRCMF_D2H_MSGRING_RX_COMPLETE] = &env->ctrl_ring,
+		[BRCMF_D2H_MSGRING_TX_COMPLETE] = &env->ctrl_ring,
+		[BRCMF_D2H_MSGRING_CONTROL_COMPLETE] = &env->ctrl_ring,
+	};
+	unsigned long pending = BIT(0), done = 0;
+	struct msgbuf_tx_msghdr posts[2] = {};
+	u8 mac[ETH_ALEN] = { 0x02, 0, 0, 0, 0, 1 };
+	struct sk_buff *skb;
+	u32 buf;
+
+	msgbuf->commonrings = rings;
+	msgbuf->flow_map = &pending;
+	msgbuf->txstatus_done_map = &done;
+	msgbuf->txflow_wq = system_dfl_wq;
+	INIT_WORK(&msgbuf->txflow_work, brcmf_msgbuf_txflow_worker);
+	KUNIT_ASSERT_EQ(test, brcmf_msgbuf_pool_init(&env->pdev->dev,
+						     &msgbuf->tx_pool, 1, 256,
+						     DMA_TO_DEVICE), 0);
+	msgbuf->tx_pktids = brcmf_msgbuf_init_pktids(1, DMA_TO_DEVICE);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->tx_pktids);
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(msgbuf->flow, mac, 0, 0), 0U);
+	brcmf_flowring_open(msgbuf->flow, 0);
+	brcmf_commonring_config(msgbuf->flowrings[0], ARRAY_SIZE(posts),
+				sizeof(posts[0]), posts);
+
+	/* Another ring owns the only buffer. Ring 0 has no completion due. */
+	KUNIT_ASSERT_EQ(test, brcmf_msgbuf_buf_get(&msgbuf->tx_pool, &buf), 0);
+	skb = alloc_skb(ETH_HLEN + 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, ETH_HLEN + 1);
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_enqueue(msgbuf->flow, 0, skb), 1U);
+	brcmf_msgbuf_txflow_worker(&msgbuf->txflow_work);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_qlen(msgbuf->flow, 0), 1U);
+	KUNIT_EXPECT_EQ(test, pending, 0UL);
+
+	/* Only ring 1 completes. No more packets arrive on ring 0. */
+	brcmf_msgbuf_buf_put(&msgbuf->tx_pool, buf);
+	set_bit(1, &done);
+	brcmf_proto_msgbuf_rx_trigger(&env->pdev->dev);
+	flush_work(&msgbuf->txflow_work);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_qlen(msgbuf->flow, 0), 0U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(posts[0].msg.request_id), 1U);
+
+	brcmf_flowring_delete(msgbuf->flow, 0);
+	brcmf_flowring_detach(msgbuf->flow);
+	brcmf_msgbuf_release_pktids(msgbuf);
+}
+
 static void brcmf_msgbuf_tx_nonlinear_and_short_skb_test(struct kunit *test)
 {
 	struct brcmf_msgbuf_flowring_kunit_env *env =
@@ -3901,6 +3983,7 @@ static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_msgbuf_create_worker_closing_and_retained_dma_test),
 	KUNIT_CASE(brcmf_msgbuf_create_worker_serializes_with_delete_test),
 	KUNIT_CASE(brcmf_msgbuf_detach_frees_quarantined_dma_test),
+	KUNIT_CASE(brcmf_msgbuf_tx_shared_pool_test),
 	KUNIT_CASE(brcmf_msgbuf_tx_nonlinear_and_short_skb_test),
 	KUNIT_CASE(brcmf_msgbuf_ioctl_trans_id_and_null_buf_test),
 	KUNIT_CASE(brcmf_msgbuf_rx_complete_bad_pktid_and_underflow_test),

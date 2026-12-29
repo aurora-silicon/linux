@@ -775,6 +775,8 @@ mod suite {
             (0, 0, 1, 0, 32, true), (5, 0, 1, 0, 32, true), (5, 15, 1, 0, 32, false),
             (8, 16, 16, 0, 32, false), (8, 16, 17, 0, 32, true),
             (9, 16, 17, 0, 32, false), (9, 31, 17, 0, 32, true),
+            (8, 18, 18, 0, 36, false), (8, 18, 19, 0, 36, true),
+            (9, 18, 19, 0, 36, false), (9, 35, 19, 0, 36, true),
         ] { assert_eq!(cmd::ta_notify_for_depth(a, b, c, d, e), w); }
         let mut tpl = ok!(template::TemplateSlot::new_for(false));
         let (ts, fsz) = (template::G17P_TA_BYTES, template::FRAGMENT_BYTES);
@@ -1321,6 +1323,7 @@ mod suite {
                 mesh_storage: 0,
                 ray: [rt::StageRay::default(); 2],
                 g18_has_resources: false,
+                g18_usc_required: hal400::RENDER_USC_REQUIRED,
             };
             let mut tpl = ok!(template::TemplateSlot::new_for(true));
             let ((ta_rce, fs_rce), p0) = template::encode(

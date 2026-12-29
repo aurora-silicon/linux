@@ -4,10 +4,14 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/module.h>
+#include <linux/workqueue.h>
 #include <sound/control.h>
 #include <sound/soc.h>
 #include <sound/soc-card.h>
+#include <sound/soc-component.h>
 
 struct soc_card_test_priv {
 	struct device *card_dev;
@@ -67,6 +71,120 @@ static void test_snd_soc_card_get_kcontrol(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, kc);
 }
 
+#ifdef CONFIG_PM_SLEEP
+struct soc_card_test_resume {
+	struct snd_soc_card card;
+	struct snd_soc_dai_link link;
+	struct snd_soc_dai_link_component codec;
+	struct completion started;
+	bool resumed;
+	bool removed_in_resume;
+};
+
+static int soc_card_test_suspend(struct snd_soc_component *component)
+{
+	return 0;
+}
+
+static int soc_card_test_resume(struct snd_soc_component *component)
+{
+	struct soc_card_test_resume *state = dev_get_drvdata(component->dev);
+
+	complete(&state->started);
+	/* As long as a codec that is set up again over a slow bus */
+	msleep(50);
+	WRITE_ONCE(state->resumed, true);
+	return 0;
+}
+
+static void soc_card_test_remove(struct snd_soc_component *component)
+{
+	struct soc_card_test_resume *state = dev_get_drvdata(component->dev);
+
+	state->removed_in_resume = !READ_ONCE(state->resumed);
+	/*
+	 * Only waits if the core did not. The component is still on the card's
+	 * list here, so a failed test leaves no work behind that uses freed memory.
+	 */
+	flush_work(&component->card->deferred_resume_work);
+}
+
+static const struct snd_soc_component_driver soc_card_test_component = {
+	.suspend = soc_card_test_suspend,
+	.resume = soc_card_test_resume,
+	.remove = soc_card_test_remove,
+};
+
+static struct snd_soc_dai_driver soc_card_test_dai = {
+	.name = "soc-card-test-dai",
+	.playback = {
+		.stream_name = "Playback",
+		.channels_min = 1,
+		.channels_max = 2,
+		.rates = SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	},
+};
+
+KUNIT_DEFINE_ACTION_WRAPPER(soc_card_test_unregister_component,
+			    snd_soc_unregister_component, struct device *);
+KUNIT_DEFINE_ACTION_WRAPPER(soc_card_test_unregister_card,
+			    snd_soc_unregister_card, struct snd_soc_card *);
+
+/* The resume runs in a work item: a component that goes away has to wait for it. */
+static void test_snd_soc_card_unbind_in_resume(struct kunit *test)
+{
+	struct soc_card_test_resume *state;
+	struct snd_soc_dai_link *link;
+	struct snd_soc_card *card;
+	struct device *card_dev, *codec_dev;
+
+	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	init_completion(&state->started);
+	card = &state->card;
+	link = &state->link;
+
+	codec_dev = kunit_device_register(test, "soc-card-test-codec");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, codec_dev);
+	dev_set_drvdata(codec_dev, state);
+	card_dev = kunit_device_register(test, "soc-card-test-resume");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, card_dev);
+
+	KUNIT_ASSERT_EQ(test, snd_soc_register_component(codec_dev, &soc_card_test_component,
+							 &soc_card_test_dai, 1), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, soc_card_test_unregister_component,
+							codec_dev), 0);
+
+	state->codec.name = dev_name(codec_dev);
+	state->codec.dai_name = soc_card_test_dai.name;
+	link->name = "Test";
+	link->stream_name = "Test";
+	link->cpus = &snd_soc_dummy_dlc;
+	link->num_cpus = 1;
+	link->codecs = &state->codec;
+	link->num_codecs = 1;
+	card->name = "soc-card-test-resume";
+	card->dev = card_dev;
+	card->owner = THIS_MODULE;
+	card->dai_link = link;
+	card->num_links = 1;
+	KUNIT_ASSERT_EQ(test, snd_soc_register_card(card), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, soc_card_test_unregister_card,
+							card), 0);
+	KUNIT_ASSERT_TRUE(test, snd_soc_card_is_instantiated(card));
+
+	KUNIT_ASSERT_EQ(test, snd_soc_suspend(card_dev), 0);
+	KUNIT_ASSERT_EQ(test, snd_soc_resume(card_dev), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&state->started, HZ), 0);
+
+	kunit_release_action(test, soc_card_test_unregister_component, codec_dev);
+	KUNIT_EXPECT_TRUE(test, state->resumed);
+	KUNIT_EXPECT_FALSE(test, state->removed_in_resume);
+	KUNIT_EXPECT_FALSE(test, snd_soc_card_is_instantiated(card));
+}
+#endif /* CONFIG_PM_SLEEP */
+
 static int soc_card_test_case_init(struct kunit *test)
 {
 	struct soc_card_test_priv *priv;
@@ -116,6 +234,9 @@ static void soc_card_test_case_exit(struct kunit *test)
 
 static struct kunit_case soc_card_test_cases[] = {
 	KUNIT_CASE(test_snd_soc_card_get_kcontrol),
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_CASE(test_snd_soc_card_unbind_in_resume),
+#endif
 	{}
 };
 

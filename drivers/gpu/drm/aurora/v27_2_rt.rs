@@ -1793,7 +1793,7 @@ struct Tier3RenderState {
     pb_slots: KBox<PbSlotAllocator>,
     pb_token: Option<SlotToken>,
     pb: KBox<Tier3PbBufs>,
-    tvb_blocks: KVec<PinnedPages>,
+    tvb_blocks: KVVec<PinnedPages>,
     cmd_pool: KBox<Tier3RenderCmdPool>,
     cmd_pub_side: [usize; RENDER_CMD_SLOTS],
     cmd_state: [RenderCmdSlotState; RENDER_CMD_SLOTS],
@@ -1836,7 +1836,7 @@ impl Tier3RenderState {
         let pb = Tier3PbBufs::new(pool)?;
         let cmd_pool = Tier3RenderCmdPool::new(pool, cmd_pte)?;
 
-        let mut tvb_blocks = KVec::with_capacity(INITIAL_TVB_BLOCKS as usize, GFP_KERNEL)?;
+        let mut tvb_blocks = KVVec::with_capacity(INITIAL_TVB_BLOCKS as usize, GFP_KERNEL)?;
         for blk_idx in 0..INITIAL_TVB_BLOCKS {
             let blk = PinnedPages::new(raw_dev, PB_BLOCK_SIZE)?;
             v27_2_buffer::encode_block_descriptor(
@@ -1901,7 +1901,7 @@ impl Tier3RenderState {
         if start_idx != 0 && new_blks == 0 {
             return Ok(());
         }
-        let mut batch: KVec<(u64, &[u64], u64)> = KVec::with_capacity(new_blks, GFP_KERNEL)?;
+        let mut batch: KVVec<(u64, &[u64], u64)> = KVVec::with_capacity(new_blks, GFP_KERNEL)?;
         for blk_idx in start_idx..self.allocated_blocks {
             let blk = self.tvb_blocks.get(blk_idx as usize).ok_or(EINVAL)?;
             batch.push(
@@ -1956,7 +1956,7 @@ impl Tier3RenderState {
         if let Some(ref vm) = self.active_render_vm {
             let mapped = (|| -> bool {
                 let count = (target - prev) as usize;
-                let Ok(mut batch) = KVec::<(u64, &[u64], u64)>::with_capacity(count, GFP_KERNEL)
+                let Ok(mut batch) = KVVec::<(u64, &[u64], u64)>::with_capacity(count, GFP_KERNEL)
                 else {
                     return false;
                 };

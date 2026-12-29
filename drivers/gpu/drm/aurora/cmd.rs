@@ -2023,6 +2023,7 @@ pub(crate) const SKSM_FS_QOS_CLASS: u8 = 0x18;
 pub(crate) const SKSM_G17P_RENDER_BLOCKS: usize = 44;
 pub(crate) const SKSM_PB_SCENES: usize = 0x50;
 pub(crate) const SKSM_PB_FIRST_SCENE: usize = 1;
+pub(crate) const SKSM_G17P_PB_SCRATCH_SLOTS: usize = 0x24;
 
 static OBJECTS: AtomicU32 = AtomicU32::new(1);
 
@@ -2513,7 +2514,7 @@ pub(crate) fn encode_sksm_pb_graph(
             G17P_PB_BLOCK_PAGES,
             G17P_PB_BLOCK_SLOTS,
             layout.normal_blocks,
-            0x24,
+            SKSM_G17P_PB_SCRATCH_SLOTS,
             0x20,
             4,
         )
@@ -2737,6 +2738,7 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) j813: bool,
     pub(crate) g17p_regs: bool,
     pub(crate) g18_has_resources: bool,
+    pub(crate) g18_usc_required: [u64; 2],
     pub(crate) mesh_class: u8,
     pub(crate) mesh_storage: u64,
     pub(crate) ray: [crate::rt::StageRay; 2],
@@ -3528,7 +3530,7 @@ fn encode_sksm_render_m5_ta(
         q 0x937 => v.tail_descriptor,
     );
     if hal400 {
-        wr!(ta; d 0x892 => 1, q 0x91e => crate::hal400::RENDER_USC_REQUIRED[0]);
+        wr!(ta; d 0x892 => 1, q 0x91e => a.g18_usc_required[0]);
     } else {
         wr!(ta; q 0x93f => a.ta_usage_fw_va, q 0x947 => ctx_token);
         if a.j813 {
@@ -3871,7 +3873,7 @@ fn encode_sksm_render_m5_fs(
     );
     if hal400 {
         wr!(fs;
-            q 0x21b8 => crate::hal400::RENDER_USC_REQUIRED[1],
+            q 0x21b8 => a.g18_usc_required[1],
             d 0x21f9 => 1,
             b 0x21fd => 1,
         );
