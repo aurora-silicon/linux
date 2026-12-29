@@ -51,6 +51,9 @@
 };
 
 &pmp_report_venc_sys {
+	/delete-property/ apple,soc-device-record;
+	/delete-property/ apple,dvfs;
+	/delete-property/ apple,no-ack;
 	status = "disabled";
 };
 
