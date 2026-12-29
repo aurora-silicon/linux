@@ -2766,6 +2766,10 @@ static void apple_sleep_test_t6050_ultra_topology(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, s);
 	s->soc = &t6050_ultra_sleep_soc;
+	s->fewer_cpus = true;
+	KUNIT_EXPECT_FALSE(test, ultra_full_inventory(s));
+	s->fewer_cpus = false;
+	KUNIT_EXPECT_TRUE(test, ultra_full_inventory(s));
 	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(s->soc), -EOPNOTSUPP);
 	s->cpu_start = (void __iomem *)bank[0];
 	s->cpu_start_die1 = (void __iomem *)bank[1];

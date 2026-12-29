@@ -321,7 +321,7 @@ static int apple_nvme_m5_managed_halt(void *data, u32 *step, u32 *status, u32 *r
 	void __iomem *ctl = anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL;
 	int ret;
 
-	if (!irqs_disabled() || (!is_global_init(current) && !apple_sleep_managed_owner()) || num_online_cpus() != 1 ||
+	if (!irqs_disabled() || !apple_sleep_managed_owner() || num_online_cpus() != 1 ||
 	    !apple_sleep_managed_ans() || anv->m5.registered || !anv->m5.shn_done ||
 	    READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_PREPARED)
 		return -EPERM;

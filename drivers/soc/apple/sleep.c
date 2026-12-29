@@ -16852,11 +16852,16 @@ static int ultra_bank_raise(unsigned int d)
 		if (val != 0x2f || before != T6050_CLUSTER_SEQ_ON_DONE || rail != BIT(3))
 			goto stop;
 		writel(val, req);
-		if (readl(req) != 0xf)
+		val = readl(req);
+		if (val != 0xf)
 			goto stop;
 		ultra.gated &= ~BIT(d);
 		return 0;
 stop:
+		dev_emerg(ultra.s->dev,
+			  "display wake failed on die %u: req %#x seq %#x rail %#x, waiting for reset\n",
+			  d, val, before, rail);
+		local_irq_disable();
 		for (;;)
 			wfe();
 	}
@@ -17427,6 +17432,12 @@ static int ultra_map_peripheral(struct device *dev, unsigned int die, resource_s
 	return 0;
 }
 
+/* The park and resume tables describe six complete clusters. */
+static bool ultra_full_inventory(const struct apple_sleep *s)
+{
+	return !s->fewer_cpus && s->soc->cpu_count == ARRAY_SIZE(ultra_cpus);
+}
+
 static int ultra_qualify(struct apple_sleep *s)
 {
 	struct device *dev = s->dev;
@@ -17534,6 +17545,8 @@ static int ultra_qualify(struct apple_sleep *s)
 		return ret;
 	dev_set_drvdata(dev, s);
 	s2idle_set_ops(&ultra_s2idle_ops);
+	if (!ultra_full_inventory(s))
+		return 0;
 	if (!ultra_wake_map(dev)) {
 #if IS_BUILTIN(CONFIG_RTC_CLASS)
 		ret = suspend_set_managed_mem(&ultra_s2idle_ops, ultra_managed_select);

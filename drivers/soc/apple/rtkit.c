@@ -4651,7 +4651,7 @@ int apple_rtkit_ans_managed_idle(struct apple_rtkit *rtk, u32 *step, u32 *status
 {
 	int ret, i;
 
-	if (!irqs_disabled() || num_online_cpus() != 1 || (!is_global_init(current) && !apple_sleep_managed_owner()) ||
+	if (!irqs_disabled() || num_online_cpus() != 1 || !apple_sleep_managed_owner() ||
 	    apple_rtkit_ans_check(rtk))
 		return -EPERM;
 	apple_rtkit_polled_begin(rtk);
