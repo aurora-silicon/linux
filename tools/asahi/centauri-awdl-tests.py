@@ -129,6 +129,7 @@ static inline __attribute__((unused)) bool ether_addr_equal(const u8 *a, const u
 	return !memcmp(a, b, ETH_ALEN);
 }
 #define HZ 250
+#define U16_MAX 0xffffU
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 
 static inline size_t strscpy(char *dst, const char *src, size_t size)
@@ -240,6 +241,22 @@ struct centauri_awdl {
 	u16 svc_tlvs_len;
 	u16 svc_sui;
 };
+
+/* The one channel this country does not allow */
+static unsigned int closed_channel;
+
+static bool centauri_wifi_channel_closed(const struct centauri_wifi *wifi,
+					 unsigned int number)
+{
+	(void)wifi;
+	return number == closed_channel;
+}
+
+/* No data in these tests; centauri_awdl_meet_peer_test in KUnit covers it. */
+static void cen_awdl_meet_data_peer(struct centauri_awdl *awdl)
+{
+	(void)awdl;
+}
 '''
 
 TESTS = r'''
@@ -330,14 +347,23 @@ int main(void)
 		memset(&st, 0, sizeof(st));
 		cen_awdl_follow_station_chanseq(&st, 149);
 		assert(st.master_channel == 6);
-		for (unsigned int i = 0; i < 16; i++)	/* as traced: ch 6 in slot 8 only */
+		for (unsigned int i = 0; i < 16; i++)	/* 6, 44, 149 in slots 8-10 */
 			assert(le16_to_cpu(st.chanseq.channels[i]) ==
-			       (i == 8 ? ((81U << 8) | 6) : ((128U << 8) | 149)));
+			       (i == 8 ? ((81U << 8) | 6) :
+				i == 9 ? ((128U << 8) | 44) : ((128U << 8) | 149)));
 		assert(st.chanseq.step_count == 3 && st.chanseq.encoding == 3);
 		cen_awdl_follow_station_chanseq(&st, 11);
 		assert(st.master_channel == 11);
-		assert(le16_to_cpu(st.chanseq.channels[8]) == ((81U << 8) | 11));
-		assert(st.chanseq.channels[4] == 0 && st.chanseq.channels[12] == 0);
+		for (unsigned int i = 0; i < 16; i++)	/* the same on 2.4 GHz */
+			assert(le16_to_cpu(st.chanseq.channels[i]) ==
+			       (i == 8 ? ((81U << 8) | 6) :
+				i == 9 ? ((128U << 8) | 44) :
+				i == 10 ? ((128U << 8) | 149) : ((81U << 8) | 11)));
+		closed_channel = 149;	/* the station's there where it is not allowed */
+		cen_awdl_follow_station_chanseq(&st, 11);
+		assert(le16_to_cpu(st.chanseq.channels[9]) == ((128U << 8) | 44));
+		assert(le16_to_cpu(st.chanseq.channels[10]) == ((81U << 8) | 11));
+		closed_channel = 0;
 		cen_awdl_follow_station_chanseq(&st, 0);
 		assert(st.chanseq.channels[4] == 0);
 		assert(le16_to_cpu(st.chanseq.channels[12]) == ((128U << 8) | 149));
@@ -1024,6 +1050,7 @@ def main():
             extract_fn(c_src, "cen_awdl_encode_channel"),
             extract_fn(c_src, "cen_awdl_build_default_chanseq"),
             extract_fn(c_src, "cen_awdl_build_station_chanseq"),
+            extract_fn(c_src, "cen_awdl_lower_of_pair"),
             extract_fn(c_src, "cen_awdl_follow_station_chanseq"),
             extract_fn(c_src, "cen_awdl_refollow_station"),
             extract_fn(c_src, "cen_awdl_sync_build"),
@@ -1147,14 +1174,14 @@ def main():
             ),
             (
                 "station-chanseq-ignored",
-                "\t\tcen_awdl_build_station_chanseq(&awdl->chanseq, c);",
-                "\t\tcen_awdl_build_station_chanseq(&awdl->chanseq, 36);",
+                "\t\tcen_awdl_build_station_chanseq(awdl, c);",
+                "\t\tcen_awdl_build_station_chanseq(awdl, 36);",
                 "st.chanseq.channels[i]",
             ),
             (
-                "station-chanseq-blocks",
-                "\t\tseq->channels[i] = cpu_to_le16(cen_awdl_encode_channel(i == 8 ? 6 : ch));",
-                "\t\tseq->channels[i] = cpu_to_le16(cen_awdl_encode_channel((i >> 2) == 2 ? 6 : ch));",
+                "station-common-slots-moved",
+                "\t\tseq->channels[8 + i] =",
+                "\t\tseq->channels[12 + i] =",
                 "i == 8 ?",
             ),
             (
