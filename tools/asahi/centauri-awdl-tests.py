@@ -129,6 +129,7 @@ static inline __attribute__((unused)) bool ether_addr_equal(const u8 *a, const u
 	return !memcmp(a, b, ETH_ALEN);
 }
 #define HZ 250
+#define U16_MAX 0xffffU
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 
 static inline size_t strscpy(char *dst, const char *src, size_t size)
@@ -249,6 +250,12 @@ static bool centauri_wifi_channel_closed(const struct centauri_wifi *wifi,
 {
 	(void)wifi;
 	return number == closed_channel;
+}
+
+/* No data in these tests; centauri_awdl_meet_peer_test in KUnit covers it. */
+static void cen_awdl_meet_data_peer(struct centauri_awdl *awdl)
+{
+	(void)awdl;
 }
 '''
 
@@ -1043,6 +1050,7 @@ def main():
             extract_fn(c_src, "cen_awdl_encode_channel"),
             extract_fn(c_src, "cen_awdl_build_default_chanseq"),
             extract_fn(c_src, "cen_awdl_build_station_chanseq"),
+            extract_fn(c_src, "cen_awdl_lower_of_pair"),
             extract_fn(c_src, "cen_awdl_follow_station_chanseq"),
             extract_fn(c_src, "cen_awdl_refollow_station"),
             extract_fn(c_src, "cen_awdl_sync_build"),

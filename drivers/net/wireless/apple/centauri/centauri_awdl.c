@@ -65,6 +65,13 @@ struct cen_awdl_peer_seq {
 	unsigned long seen;
 };
 
+/* The peer whose slots the channel sequence shares; all zero without one */
+struct cen_awdl_meeting {
+	u8 mac[ETH_ALEN];
+	u8 moves;		/* changes of its slots shortly after each other */
+	unsigned long moved_at;
+};
+
 struct cen_awdl_tx_ring {
 	u16 tr_id;
 	u32 ring_offset;
@@ -171,6 +178,10 @@ struct centauri_awdl {
 	u16 sync_params_len;
 	struct cen_awdl_chanseq chanseq;
 	bool chanseq_written;	/* set through debugfs: kept over the station's */
+	struct cen_awdl_meeting meet;
+	u32 meets;		/* sequences sent for a peer, or for its end */
+	int meet_rc;		/* of the last one, 0 once it is not wanted any more */
+	unsigned long meet_retry_at;
 	bool scan_paused;	/* stopped for a station scan, starts again after it */
 
 	/* Telemetry & event counters. */
@@ -286,6 +297,13 @@ static void cen_awdl_build_default_chanseq(struct cen_awdl_chanseq *seq,
 #define CEN_AWDL_SYNC_HDR_LEN		33U
 #define CEN_AWDL_SYNC_REF_LEN		(CEN_AWDL_SYNC_HDR_LEN + 6U + 2U * CEN_AWDL_CHANSEQ_SLOTS)
 
+/* The lower channel of a 5 GHz 40 MHz pair: the sync parameters name the pair. */
+static bool cen_awdl_lower_of_pair(unsigned int ch)
+{
+	return (ch >= 36 && ch <= 140 && !((ch - 36) % 8)) || ch == 149 ||
+	       ch == 157;
+}
+
 static size_t cen_awdl_sync_build(const struct centauri_awdl *awdl, u8 *o)
 {
 	unsigned int i;
@@ -312,8 +330,7 @@ static size_t cen_awdl_sync_build(const struct centauri_awdl *awdl, u8 *o)
 		if (ch && ch <= 14) {
 			e[0] = 0x2b;
 			e[1] = ch;
-		} else if ((ch >= 36 && ch <= 140 && !((ch - 36) % 8)) ||
-			   ch == 149 || ch == 157) {
+		} else if (cen_awdl_lower_of_pair(ch)) {
 			e[0] = 0x1d;
 			e[1] = ch + 2;
 		}
@@ -1095,10 +1112,127 @@ static void cen_awdl_build_station_chanseq(struct centauri_awdl *awdl, u8 ch)
 }
 
 /*
+ * A channel we may join a peer on: no radar detection, not 6 GHz, and one that
+ * cen_awdl_sync_build() can name, or the firmware would get two sequences that
+ * differ.
+ */
+static bool cen_awdl_can_meet_on(const struct centauri_awdl *awdl, u8 ch)
+{
+	return ((ch >= 1 && ch <= 13) ||
+		((ch <= 48 || ch >= 149) && cen_awdl_lower_of_pair(ch))) &&
+	       !centauri_wifi_channel_closed(awdl->wifi, ch);
+}
+
+/* Frames between two looks that make a peer worth a meeting */
+#define CEN_AWDL_MEET_FRAMES	64
+/* Changes of a peer's slots after which one of two that follow each other stops */
+#define CEN_AWDL_MEET_MOVES	8
+/* Two that follow each other change at nearly every look; later ones are the peer's */
+#define CEN_AWDL_MEET_SWAP	(2 * HZ)
+/* After a sequence that the firmware did not take */
+#define CEN_AWDL_MEET_RETRY	(5 * HZ)
+/* Slots of 16 that stay with the station, whatever a peer's sequence has */
+#define CEN_AWDL_STATION_SLOTS	4
+
+/*
+ * Note at each look which peers move so much data that it is worth being on
+ * their channels: many frames since the last look, until there was no such
+ * look for CEN_AWDL_PEER_IDLE. A peer with a few frames now and then must not
+ * take the station's slots, nor those for a transfer with another peer.
+ */
+static void cen_awdl_weigh_data_peers(struct cen_awdl_data_peer *peers,
+				      unsigned long now)
+{
+	unsigned int i;
+
+	for (i = 0; i < CEN_AWDL_DATA_PEERS; i++) {
+		struct cen_awdl_data_peer *p = &peers[i];
+
+		if (p->active && p->frames >= CEN_AWDL_MEET_FRAMES) {
+			p->bulk = true;
+			p->bulk_at = now;
+		} else if (!p->active ||
+			   !time_before(now, p->bulk_at + CEN_AWDL_PEER_IDLE)) {
+			p->bulk = false;
+		}
+		p->frames = 0;
+	}
+}
+
+/*
+ * Be where the peer is that much data goes to or comes from: in each slot in
+ * which it is on a channel, take that one. Two devices with stations on
+ * different channels share one to three slots of 16 otherwise. The sequence is
+ * that of the station again when the peer is done. Another host may do the
+ * same with our slots, so the two would change places for ever; after some
+ * changes shortly after each other the one with the higher address stays on
+ * its station's channel. Slots 4-7 stay as they are when the peer would leave
+ * the station fewer than four: for its own traffic, because the firmware
+ * rejects a 2.4 GHz join outside the sequence, and without a station because a
+ * scan is not finished when AWDL has all 16 slots.
+ */
+static void cen_awdl_meet_data_peer(struct centauri_awdl *awdl)
+{
+	const __le16 home = awdl->chanseq.channels[4];
+	const struct cen_awdl_data_peer *peer = NULL;
+	unsigned int kept = 0;
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&awdl->peer_lock, flags);
+	for (i = 0; i < CEN_AWDL_DATA_PEERS; i++) {
+		const struct cen_awdl_data_peer *p = &awdl->data_peers[i];
+
+		if (!p->active || !p->bulk)
+			continue;
+		/* One peer at a time: the one we are with already, else the last. */
+		if (ether_addr_equal(p->mac, awdl->meet.mac)) {
+			peer = p;
+			break;
+		}
+		if (!peer || time_after(p->last, peer->last))
+			peer = p;
+	}
+	if (!peer) {
+		memset(&awdl->meet, 0, sizeof(awdl->meet));
+		goto out;
+	}
+	if (!ether_addr_equal(peer->mac, awdl->meet.mac)) {
+		memset(&awdl->meet, 0, sizeof(awdl->meet));
+		ether_addr_copy(awdl->meet.mac, peer->mac);
+	}
+	if (awdl->meet.moves >= CEN_AWDL_MEET_MOVES && awdl->netdev &&
+	    memcmp(awdl->netdev->dev_addr, peer->mac, ETH_ALEN) > 0)
+		goto out;
+	for (i = 0; i < CEN_AWDL_PEER_SEQS; i++) {
+		const struct cen_awdl_peer_seq *p = &awdl->peer_seqs[i];
+		unsigned int slot;
+
+		if (!ether_addr_equal(p->mac, peer->mac))
+			continue;
+		for (slot = 0; slot < CEN_AWDL_CHANSEQ_SLOTS; slot++) {
+			u8 ch = le16_to_cpu(p->seq.channels[slot]) & 0xff;
+
+			if (cen_awdl_can_meet_on(awdl, ch))
+				awdl->chanseq.channels[slot] =
+					cpu_to_le16(cen_awdl_encode_channel(ch));
+		}
+		break;
+	}
+	for (i = 0; i < CEN_AWDL_CHANSEQ_SLOTS; i++)
+		kept += awdl->chanseq.channels[i] == home;
+	if (kept < CEN_AWDL_STATION_SLOTS)
+		for (i = 4; i < 4 + CEN_AWDL_STATION_SLOTS; i++)
+			awdl->chanseq.channels[i] = home;
+out:
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+}
+
+/*
  * The channel sequence for a station on channel @c (0: none), unless one was
  * written to debugfs: with the station on 2.4 GHz or on the lower channel of a
  * 5 GHz 40 MHz pair, that channel but for the three slots all peers share; else
- * 6 and 149.
+ * 6 and 149. The slots of a peer in a transfer come before these.
  */
 static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl,
 					    unsigned int c)
@@ -1108,14 +1242,14 @@ static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl,
 	if (c && c <= 14) {
 		cen_awdl_build_station_chanseq(awdl, c);
 		awdl->master_channel = c;
-	} else if ((c >= 36 && c <= 140 && !((c - 36) % 8)) || c == 149 ||
-		   c == 157) {
+	} else if (cen_awdl_lower_of_pair(c)) {
 		cen_awdl_build_station_chanseq(awdl, c);
 		awdl->master_channel = 6;
 	} else {
 		cen_awdl_build_default_chanseq(&awdl->chanseq, 6, 0, 149);
 		awdl->master_channel = 6;
 	}
+	cen_awdl_meet_data_peer(awdl);
 }
 
 /* Follow the station again; true when the sequence or the master channel changed. */
@@ -1647,6 +1781,14 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 	return 0;
 }
 
+/* No meeting, and none that failed: the next one starts as the first did. */
+static void cen_awdl_forget_meeting(struct centauri_awdl *awdl)
+{
+	memset(&awdl->meet, 0, sizeof(awdl->meet));
+	awdl->meet_rc = 0;
+	awdl->meet_retry_at = 0;
+}
+
 static void cen_awdl_stop_locked(struct centauri_awdl *awdl)
 {
 	unsigned long flags;
@@ -1666,6 +1808,7 @@ static void cen_awdl_stop_locked(struct centauri_awdl *awdl)
 	awdl->pending_election = false;
 	memset(awdl->active_ring_valid, 0, sizeof(awdl->active_ring_valid));
 	memset(awdl->data_peers, 0, sizeof(awdl->data_peers));
+	cen_awdl_forget_meeting(awdl);
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
 	for (i = 0; i < CEN_AWDL_TOTAL_TX_RINGS; i++)
 		cen_awdl_close_ring_locked(awdl, &awdl->rings[i]);
@@ -1938,6 +2081,12 @@ static bool cen_awdl_note_data_peer(struct cen_awdl_data_peer *peers,
 		slot->active = false;
 	}
 	was_active = slot->active;
+	if (!was_active) {
+		slot->bulk = false;
+		slot->frames = 0;
+	}
+	if (slot->frames < U16_MAX)
+		slot->frames++;
 	slot->active = true;
 	slot->last = now;
 	return !was_active;
@@ -1987,6 +2136,75 @@ static void cen_awdl_data_seen(struct centauri_awdl *awdl, const u8 *mac)
 }
 
 /*
+ * The sequence for the peers as they are at @now, with the station on channel
+ * @c; true when it changed. The master channel stays: it is that of the master
+ * we follow, if there is one.
+ */
+static bool cen_awdl_meet(struct centauri_awdl *awdl, unsigned int c,
+			  unsigned long now)
+{
+	struct cen_awdl_chanseq old = awdl->chanseq;
+	u8 master = awdl->master_channel;
+
+	cen_awdl_follow_station_chanseq(awdl, c);
+	awdl->master_channel = master;
+	if (!memcmp(&old, &awdl->chanseq, sizeof(old)))
+		return false;
+	/* The end of a meeting is not a move of the peer. */
+	if (!is_zero_ether_addr(awdl->meet.mac) &&
+	    awdl->meet.moves < CEN_AWDL_MEET_MOVES) {
+		if (time_after(now, awdl->meet.moved_at + CEN_AWDL_MEET_SWAP))
+			awdl->meet.moves = 0;
+		awdl->meet.moves++;
+		awdl->meet.moved_at = now;
+	}
+	return true;
+}
+
+/*
+ * The firmware answered @rc to the sequence of a cen_awdl_meet() at @now. When
+ * it did not take it, all is as it was before: the sequence @seq and @meet.
+ */
+static void cen_awdl_meet_sent(struct centauri_awdl *awdl, int rc,
+			       const struct cen_awdl_chanseq *seq,
+			       const struct cen_awdl_meeting *meet,
+			       unsigned long now)
+{
+	awdl->meets++;
+	awdl->meet_rc = rc;
+	if (!rc)
+		return;
+	awdl->chanseq = *seq;
+	awdl->meet = *meet;
+	awdl->meet_retry_at = now + CEN_AWDL_MEET_RETRY;
+}
+
+/* Send the sequence for the peers as they are now; true to look once more. */
+static bool cen_awdl_meet_locked(struct centauri_awdl *awdl)
+{
+	struct cen_awdl_chanseq old = awdl->chanseq;
+	struct cen_awdl_meeting old_meet = awdl->meet;
+	unsigned long now = jiffies;
+
+	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
+	if (awdl->meet_rc && time_before(now, awdl->meet_retry_at))
+		return true;
+	if (!cen_awdl_meet(awdl, centauri_wifi_station_channel(awdl->wifi),
+			   now)) {
+		/* What the firmware refused is not wanted any more. */
+		awdl->meet_rc = 0;
+		return false;
+	}
+	cen_awdl_meet_sent(awdl, cen_awdl_push_chanseq_locked(awdl), &old,
+			   &old_meet, now);
+	if (awdl->meet_rc)
+		return true;
+	/* Our own frames say where we are. */
+	cen_awdl_push_extra_tlvs_locked(awdl);
+	return false;
+}
+
+/*
  * The firmware keeps a peer's receive state for as long as the peer stays in
  * its cache. After a pause in a peer's unicast traffic, the frames it sent
  * next were acknowledged but counted as duplicates and not delivered, up to
@@ -2021,7 +2239,7 @@ static void cen_awdl_idle_work(struct work_struct *work)
 						  struct centauri_awdl,
 						  idle_work);
 	u8 due[CEN_AWDL_DATA_PEERS][ETH_ALEN];
-	unsigned long flags;
+	unsigned long flags, now;
 	bool busy;
 	u8 n, i;
 
@@ -2030,16 +2248,18 @@ static void cen_awdl_idle_work(struct work_struct *work)
 		spin_unlock_irqrestore(&awdl->peer_lock, flags);
 		return;
 	}
-	n = cen_awdl_idle_data_peers(awdl->data_peers, jiffies, due, &busy);
+	now = jiffies;
+	n = cen_awdl_idle_data_peers(awdl->data_peers, now, due, &busy);
+	cen_awdl_weigh_data_peers(awdl->data_peers, now);
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
-	if (n) {
-		mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
-		if (awdl->active && !centauri_wifi_is_stopping(awdl->wifi) &&
-		    !centauri_wifi_is_paused(awdl->wifi))
-			for (i = 0; i < n; i++)
-				cen_awdl_reset_peer_locked(awdl, due[i]);
-		mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
+	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
+	if (awdl->active && !centauri_wifi_is_stopping(awdl->wifi) &&
+	    !centauri_wifi_is_paused(awdl->wifi)) {
+		busy |= cen_awdl_meet_locked(awdl);
+		for (i = 0; i < n; i++)
+			cen_awdl_reset_peer_locked(awdl, due[i]);
 	}
+	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
 	if (busy) {
 		spin_lock_irqsave(&awdl->peer_lock, flags);
 		if (READ_ONCE(awdl->active))
@@ -2632,10 +2852,11 @@ static int cen_awdl_status_show(struct seq_file *s, void *unused)
 		   awdl->follow_rc, awdl->adopt_bad_sync,
 		   awdl->adopt_no_time, awdl->rx_root_us, awdl->rx_timed,
 		   awdl->rtap_len, awdl->rtap_present, awdl->rtap_fallbacks);
-	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u scan_pauses=%u scan_restart_rc=%d\n",
+	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u scan_pauses=%u scan_restart_rc=%d meets=%u meet_rc=%d meet=%pM\n",
 		   awdl->refreshes, awdl->refresh_rc, awdl->resumes,
 		   awdl->resume_rc, awdl->station_follows,
-		   awdl->scan_pauses, awdl->scan_restart_rc);
+		   awdl->scan_pauses, awdl->scan_restart_rc,
+		   awdl->meets, awdl->meet_rc, awdl->meet.mac);
 	seq_printf(s, "peer_seq_adds=%u peer_seq_differs=%u\n",
 		   awdl->peer_seq_adds, awdl->peer_seq_differs);
 	seq_printf(s, "idle_resets=%u idle_parent_resets=%u idle_del_rc=%d idle_add_rc=%d\n",
@@ -2824,6 +3045,7 @@ static ssize_t cen_awdl_chanseq_write(struct file *file,
 		cen_awdl_build_default_chanseq(&awdl->chanseq, ch0, ch1, ch2);
 		awdl->chanseq_written = true;
 		awdl->master_channel = ch0 ?: 6;
+		cen_awdl_forget_meeting(awdl);
 	} else {
 		awdl->chanseq_written = false;
 		cen_awdl_follow_station_chanseq(awdl,
@@ -3197,6 +3419,7 @@ void centauri_awdl_scan_end(struct centauri_awdl *awdl)
  */
 void centauri_awdl_follow_station(struct centauri_awdl *awdl, unsigned int c)
 {
+	struct cen_awdl_meeting old_meet;
 	struct cen_awdl_chanseq old;
 	u8 old_master;
 	int ret;
@@ -3205,6 +3428,7 @@ void centauri_awdl_follow_station(struct centauri_awdl *awdl, unsigned int c)
 		return;
 	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
 	old = awdl->chanseq;
+	old_meet = awdl->meet;
 	old_master = awdl->master_channel;
 	if (!awdl->active || !cen_awdl_refollow_station(awdl, c))
 		return;
@@ -3221,10 +3445,27 @@ void centauri_awdl_follow_station(struct centauri_awdl *awdl, unsigned int c)
 	/* Not taken: the next call has to see a change and send it again. */
 	if (ret) {
 		awdl->chanseq = old;
+		awdl->meet = old_meet;
 		awdl->master_channel = old_master;
 		if (awdl->sync_params_len >= 4)
 			awdl->sync_params[3] = old_master;
 	}
+}
+
+/*
+ * The country's channel list is another one: look at once whether a slot is on
+ * a channel that is closed now, or can be on one that is open now.
+ */
+void centauri_awdl_channels_changed(struct centauri_awdl *awdl)
+{
+	unsigned long flags;
+
+	if (!awdl)
+		return;
+	spin_lock_irqsave(&awdl->peer_lock, flags);
+	if (READ_ONCE(awdl->active))
+		mod_delayed_work(system_percpu_wq, &awdl->idle_work, 0);
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
 }
 
 void centauri_awdl_unregister(struct centauri_awdl *awdl)
@@ -3404,6 +3645,265 @@ static void centauri_awdl_follow_station_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, cen_awdl_refollow_station(awdl, 1));
 }
 
+static unsigned int cen_awdl_test_slot(const struct centauri_awdl *awdl,
+				       unsigned int slot)
+{
+	return le16_to_cpu(awdl->chanseq.channels[slot]) & 0xff;
+}
+
+static struct centauri_awdl *cen_awdl_test_meet_alloc(struct kunit *test,
+						      const u8 *own,
+						      const u8 *peer,
+						      const u8 *peer_ch)
+{
+	struct centauri_awdl *awdl = cen_awdl_test_alloc(test);
+	unsigned int i;
+
+	awdl->netdev = kunit_kzalloc(test, sizeof(*awdl->netdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, awdl->netdev);
+	awdl->netdev->dev_addr = own;
+	ether_addr_copy(awdl->peer_seqs[0].mac, peer);
+	for (i = 0; i < CEN_AWDL_CHANSEQ_SLOTS; i++)
+		awdl->peer_seqs[0].seq.channels[i] =
+			cpu_to_le16(cen_awdl_encode_channel(peer_ch[i]));
+	ether_addr_copy(awdl->data_peers[0].mac, peer);
+	return awdl;
+}
+
+static const u8 cen_awdl_test_low[ETH_ALEN] = { 0x02, 0x01 };
+static const u8 cen_awdl_test_peer[ETH_ALEN] = { 0x02, 0x11 };
+static const u8 cen_awdl_test_high[ETH_ALEN] = { 0x02, 0x33 };
+static const u8 cen_awdl_test_peer_ch[CEN_AWDL_CHANSEQ_SLOTS] = {
+	149, 149, 149, 149, 149, 149, 149, 149,
+	6, 44, 149, 44, 0, 100, 149, 149,
+};
+
+/*
+ * In a transfer with a peer the sequence has the peer's channels, but not one
+ * with radar detection, and four slots stay as they were. The master channel
+ * is not part of it.
+ */
+static void centauri_awdl_meet_peer_test(struct kunit *test)
+{
+	struct centauri_awdl *awdl;
+	unsigned int i;
+
+	awdl = cen_awdl_test_meet_alloc(test, cen_awdl_test_low,
+					cen_awdl_test_peer,
+					cen_awdl_test_peer_ch);
+
+	/* A few frames: the station's sequence */
+	awdl->data_peers[0].active = true;
+	cen_awdl_refollow_station(awdl, 44);
+	KUNIT_EXPECT_FALSE(test, cen_awdl_meet(awdl, 44, 0));
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 0), 44);
+
+	/* The peer has the station's channel in slots 9 and 11, 12 and 13 stay */
+	awdl->data_peers[0].bulk = true;
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, 0));
+	KUNIT_EXPECT_TRUE(test, ether_addr_equal(awdl->meet.mac, cen_awdl_test_peer));
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 0), 149);
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 4), 149);
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 8), 6);
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 12), 44);
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 13), 44);
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 15), 149);
+	KUNIT_EXPECT_FALSE(test, cen_awdl_meet(awdl, 44, 0));
+
+	/* Two slots left for the station on channel 1: it gets 4-7 */
+	awdl->master_channel = 6;
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 1, 0));
+	KUNIT_EXPECT_EQ(test, awdl->master_channel, 6);
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 3), 149);
+	for (i = 4; i < 8; i++)
+		KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, i), 1);
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 13), 1);
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 14), 149);
+
+	/* No station: 4-7 stay idle */
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 0, 0));
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 3), 149);
+	for (i = 4; i < 8; i++)
+		KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, i), 0);
+
+	/* The peer is done: the station's sequence */
+	awdl->data_peers[0].bulk = false;
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 1, 0));
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 0), 1);
+	KUNIT_EXPECT_TRUE(test, is_zero_ether_addr(awdl->meet.mac));
+	KUNIT_EXPECT_EQ(test, awdl->meet.moves, 0);
+}
+
+/*
+ * Every channel we meet a peer on has an entry in the sync parameters too: the
+ * upper channel of a 40 MHz pair has none, so the station's stays.
+ */
+static void centauri_awdl_meet_sync_params_test(struct kunit *test)
+{
+	static const u8 peer_ch[CEN_AWDL_CHANSEQ_SLOTS] = {
+		40, 48, 153, 161, 36, 44, 149, 157,
+		1, 6, 11, 13, 52, 100, 165, 0,
+	};
+	static const u8 want[CEN_AWDL_CHANSEQ_SLOTS] = {
+		44, 44, 44, 44, 36, 44, 149, 157,
+		1, 6, 11, 13, 44, 44, 44, 44,
+	};
+	struct centauri_awdl *awdl;
+	const u8 *entry;
+	unsigned int i;
+	u8 *sync;
+
+	awdl = cen_awdl_test_meet_alloc(test, cen_awdl_test_low,
+					cen_awdl_test_peer, peer_ch);
+	sync = kunit_kzalloc(test, CEN_AWDL_SYNC_PARAMS_MAX, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sync);
+	awdl->sync_params_len = CEN_AWDL_SYNC_REF_LEN;
+	awdl->data_peers[0].active = true;
+	awdl->data_peers[0].bulk = true;
+	cen_awdl_meet(awdl, 44, 0);
+	KUNIT_ASSERT_EQ(test, cen_awdl_sync_build(awdl, sync),
+			CEN_AWDL_SYNC_REF_LEN);
+	entry = sync + CEN_AWDL_SYNC_HDR_LEN + 6;
+	for (i = 0; i < CEN_AWDL_CHANSEQ_SLOTS; i++) {
+		KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, i), want[i]);
+		KUNIT_EXPECT_EQ(test, entry[2 * i + 1],
+				want[i] <= 14 ? want[i] : want[i] + 2);
+	}
+}
+
+/*
+ * A sequence that the firmware refuses leaves nothing behind: not when the
+ * meeting began, not when it moved or ended, and not after a stop.
+ */
+static void centauri_awdl_meet_refused_test(struct kunit *test)
+{
+	struct cen_awdl_meeting meet;
+	struct cen_awdl_chanseq seq;
+	struct centauri_awdl *awdl;
+
+	awdl = cen_awdl_test_meet_alloc(test, cen_awdl_test_low,
+					cen_awdl_test_peer,
+					cen_awdl_test_peer_ch);
+	awdl->data_peers[0].active = true;
+	awdl->data_peers[0].bulk = true;
+	awdl->data_peers[0].last = jiffies;
+	awdl->master_channel = 6;
+	cen_awdl_build_station_chanseq(awdl, 44);
+
+	/* The start */
+	seq = awdl->chanseq;
+	meet = awdl->meet;
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, 1000));
+	cen_awdl_meet_sent(awdl, -EIO, &seq, &meet, 1000);
+	KUNIT_EXPECT_EQ(test, awdl->meet_rc, -EIO);
+	KUNIT_EXPECT_EQ(test, awdl->meet_retry_at, 1000 + CEN_AWDL_MEET_RETRY);
+	KUNIT_EXPECT_MEMEQ(test, &awdl->chanseq, &seq, sizeof(seq));
+	KUNIT_EXPECT_TRUE(test, is_zero_ether_addr(awdl->meet.mac));
+	KUNIT_EXPECT_EQ(test, awdl->meet.moves, 0);
+
+	/* A move of the peer, after a start that was taken */
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, 2000));
+	cen_awdl_meet_sent(awdl, 0, &seq, &meet, 2000);
+	KUNIT_EXPECT_EQ(test, awdl->meet_rc, 0);
+	seq = awdl->chanseq;
+	meet = awdl->meet;
+	KUNIT_EXPECT_EQ(test, meet.moves, 1);
+	awdl->peer_seqs[0].seq.channels[0] =
+		cpu_to_le16(cen_awdl_encode_channel(6));
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, 2001));
+	KUNIT_EXPECT_EQ(test, awdl->meet.moves, 2);
+	cen_awdl_meet_sent(awdl, -EIO, &seq, &meet, 2001);
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 0), 149);
+	KUNIT_EXPECT_EQ(test, awdl->meet.moves, 1);
+	KUNIT_EXPECT_EQ(test, awdl->meet.moved_at, 2000);
+
+	/* The end: the firmware still has the peer's slots, so it is not over */
+	awdl->data_peers[0].bulk = false;
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, 3000));
+	KUNIT_EXPECT_TRUE(test, is_zero_ether_addr(awdl->meet.mac));
+	cen_awdl_meet_sent(awdl, -EIO, &seq, &meet, 3000);
+	KUNIT_EXPECT_TRUE(test, ether_addr_equal(awdl->meet.mac, cen_awdl_test_peer));
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, 4000));
+
+	/* What a stop does */
+	awdl->meet = meet;
+	cen_awdl_forget_meeting(awdl);
+	KUNIT_EXPECT_TRUE(test, is_zero_ether_addr(awdl->meet.mac));
+	KUNIT_EXPECT_EQ(test, awdl->meet.moves, 0);
+	KUNIT_EXPECT_EQ(test, awdl->meet_rc, 0);
+}
+
+/*
+ * Of two hosts that follow each other, the one with the higher address stops
+ * after some quick changes. Changes that the peer makes now and then do not
+ * end the meeting.
+ */
+static void centauri_awdl_meet_swap_test(struct kunit *test)
+{
+	struct centauri_awdl *awdl;
+	__le16 *slot;
+	unsigned long now = 0;
+	unsigned int i;
+
+	awdl = cen_awdl_test_meet_alloc(test, cen_awdl_test_high,
+					cen_awdl_test_peer,
+					cen_awdl_test_peer_ch);
+	slot = &awdl->peer_seqs[0].seq.channels[0];
+	awdl->data_peers[0].active = true;
+	awdl->data_peers[0].bulk = true;
+	cen_awdl_follow_station_chanseq(awdl, 44);
+
+	for (i = 0; i < 3 * CEN_AWDL_MEET_MOVES; i++) {
+		*slot = cpu_to_le16(cen_awdl_encode_channel(i & 1 ? 149 : 6));
+		now += CEN_AWDL_MEET_SWAP + 1;
+		KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, now));
+		KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 0), i & 1 ? 149 : 6);
+	}
+	for (i = 1; i < CEN_AWDL_MEET_MOVES; i++) {
+		*slot = cpu_to_le16(cen_awdl_encode_channel(i & 1 ? 6 : 149));
+		now += CEN_AWDL_IDLE_POLL;
+		KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, now));
+		KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 0), i & 1 ? 6 : 149);
+	}
+	/* Back to the station, and there for the rest of the transfer */
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, now));
+	KUNIT_EXPECT_EQ(test, cen_awdl_test_slot(awdl, 0), 44);
+	now += 10 * CEN_AWDL_MEET_SWAP;
+	KUNIT_EXPECT_FALSE(test, cen_awdl_meet(awdl, 44, now));
+
+	/* The one with the lower address goes on */
+	awdl->netdev->dev_addr = cen_awdl_test_low;
+	KUNIT_EXPECT_TRUE(test, cen_awdl_meet(awdl, 44, now));
+}
+
+/* Only many frames between two looks make a meeting, and soon end one. */
+static void centauri_awdl_weigh_data_peers_test(struct kunit *test)
+{
+	struct cen_awdl_data_peer peers[CEN_AWDL_DATA_PEERS] = {};
+	unsigned long now = 1000;
+	unsigned int i;
+
+	for (i = 0; i < CEN_AWDL_MEET_FRAMES; i++)
+		cen_awdl_note_data_peer(peers, cen_awdl_test_peer, now);
+	for (i = 0; i < CEN_AWDL_MEET_FRAMES - 1; i++)
+		cen_awdl_note_data_peer(peers, cen_awdl_test_high, now);
+	cen_awdl_weigh_data_peers(peers, now);
+	KUNIT_EXPECT_TRUE(test, peers[0].bulk);
+	KUNIT_EXPECT_FALSE(test, peers[1].bulk);
+
+	/* A trickle does not add up over the looks, nor keep a meeting */
+	for (i = 0; i < CEN_AWDL_PEER_IDLE / CEN_AWDL_IDLE_POLL; i++) {
+		KUNIT_EXPECT_TRUE(test, peers[0].bulk);
+		now += CEN_AWDL_IDLE_POLL;
+		cen_awdl_note_data_peer(peers, cen_awdl_test_peer, now);
+		cen_awdl_note_data_peer(peers, cen_awdl_test_high, now);
+		cen_awdl_weigh_data_peers(peers, now);
+		KUNIT_EXPECT_FALSE(test, peers[1].bulk);
+	}
+	KUNIT_EXPECT_FALSE(test, peers[0].bulk);
+	KUNIT_EXPECT_TRUE(test, peers[0].active);
+}
+
 static struct kunit_case centauri_awdl_test_cases[] = {
 	KUNIT_CASE(centauri_awdl_data_seen_ignores_inactive_test),
 	KUNIT_CASE(centauri_awdl_data_seen_arms_when_active_test),
@@ -3411,6 +3911,11 @@ static struct kunit_case centauri_awdl_test_cases[] = {
 	KUNIT_CASE(centauri_awdl_queue_peer_respects_active_test),
 	KUNIT_CASE(centauri_awdl_scan_spares_transfer_test),
 	KUNIT_CASE(centauri_awdl_follow_station_test),
+	KUNIT_CASE(centauri_awdl_meet_peer_test),
+	KUNIT_CASE(centauri_awdl_meet_sync_params_test),
+	KUNIT_CASE(centauri_awdl_meet_refused_test),
+	KUNIT_CASE(centauri_awdl_meet_swap_test),
+	KUNIT_CASE(centauri_awdl_weigh_data_peers_test),
 	{}
 };
 

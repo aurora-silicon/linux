@@ -3936,6 +3936,7 @@ static void wifi_regulatory(struct wiphy *wiphy, struct regulatory_request *requ
 					&wifi->hw_channels_blob);
 	}
 	channels_apply(wifi);
+	centauri_awdl_channels_changed(wifi->awdl);
 	mutex_unlock(&wifi->lock);
 }
 
