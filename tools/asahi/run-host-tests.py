@@ -1898,6 +1898,8 @@ ASAHI_RUST.append('pmp-alloc-tests.rs')
 ASAHI_RUST.append('preempt-pool-tests.rs')
 # Syncobj wait hint arming (legacy backend).
 ASAHI_RUST.append('wait-hint-tests.rs')
+# Legacy RX worker utilization minimum floor policy.
+ASAHI_RUST.append('legacy-rx-util-tests.rs')
 
 # Python that runs on the host but imports its neighbours, so it keeps the
 # script directory on sys.path (-E -s instead of -I).
