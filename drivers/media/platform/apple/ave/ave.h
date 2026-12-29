@@ -848,6 +848,7 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
 int ave_fw_check_filter(struct ave_dev *ave);
 void ave_fw_remove(struct ave_dev *ave);
 int ave_fw_ensure_running(struct ave_dev *ave);
+int ave_fw_reap_ended(struct ave_dev *ave);
 int ave_dart_audit_debugfs(struct ave_dev *ave);
 struct seq_file;
 void ave_dart_dump(struct ave_dev *ave, struct seq_file *m);

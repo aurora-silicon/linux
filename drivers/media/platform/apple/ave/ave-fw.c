@@ -926,11 +926,12 @@ static bool ave_fw_idle(struct ave_dev *ave)
  * that a restart while it kept power gets no answer, so that is refused
  * (-EAGAIN) and the state stays halted until the power really went. The
  * 9003 code base register must still be set: that ABI uses the loader value.
+ *
+ * Returns 1 when the reset is proved, with the memory of ended sessions
+ * freed, and 0 when the firmware has not been started since the loader.
  */
-static int ave_fw_prepare_restart(struct ave_dev *ave)
+static int ave_fw_reap_after_reset(struct ave_dev *ave)
 {
-	u32 status;
-
 	if (!ave->layout->abi->transport->boot_config) {
 		if (ave->fw_state == AVE_FW_HALTED)
 			return -EAGAIN; /* A runtime PM suspend/resume must intervene. */
@@ -948,12 +949,7 @@ static int ave_fw_prepare_restart(struct ave_dev *ave)
 			return -EAGAIN;
 
 		ave_sess_reap(ave);
-		status = readl(ave->mbox + AVE_MBOX_STATUS);
-		if (status)
-			writel(status, ave->mbox + AVE_MBOX_STATUS);
-		for (unsigned int i = 0; i < AVE_MBOX_SCRATCH_COUNT; i++)
-			writel(0, ave->mbox + AVE_MBOX_SCRATCH(i));
-		return 0;
+		return 1;
 	}
 	if (readq(ave->coproc + ave->variant->regs->vcbar) !=
 	    ave_fw_code_base(ave)) {
@@ -997,12 +993,42 @@ static int ave_fw_prepare_restart(struct ave_dev *ave)
 	}
 	/* The coprocessor and its engines were reset: stopped sessions' memory can go. */
 	ave_sess_reap(ave);
+	return 1;
+}
+
+/* The same, and the mailbox made ready for the next boot. */
+static int ave_fw_prepare_restart(struct ave_dev *ave)
+{
+	int ret = ave_fw_reap_after_reset(ave);
+	u32 status;
+
+	if (ret <= 0)
+		return ret;
 	status = readl(ave->mbox + AVE_MBOX_STATUS);
 	if (status)
 		writel(status, ave->mbox + AVE_MBOX_STATUS);
 	for (unsigned int i = 0; i < AVE_MBOX_SCRATCH_COUNT; i++)
 		writel(0, ave->mbox + AVE_MBOX_SCRATCH(i));
 	return 0;
+}
+
+/*
+ * Free the memory of ended sessions before a new one allocates its own: two
+ * large ones do not fit the DART window together. Only the proof of a reset
+ * that a restart needs anyway allows it, so the caller holds a runtime PM
+ * reference, no session may be open, and -EAGAIN asks for a power cycle.
+ * Nothing is written to the coprocessor or the mailbox.
+ */
+int ave_fw_reap_ended(struct ave_dev *ave)
+{
+	int ret;
+
+	lockdep_assert_held(&ave->hw_lock);
+	if (!ave->failed_sessions || ave->fw_state == AVE_FW_RUNNING ||
+	    ave->fw_state == AVE_FW_BROKEN)
+		return 0;
+	ret = ave_fw_reap_after_reset(ave);
+	return ret < 0 ? ret : 0;
 }
 
 /*

@@ -1094,14 +1094,22 @@ static int ave_session_attach(struct ave_ctx *ctx)
 	return ret;
 }
 
+/* Free ended sessions' memory if no session is open. Caller holds hw_lock. */
+static int ave_session_reap_ended(struct ave_ctx *ctx)
+{
+	return ave_session_count(ctx->ave) ? 0 : ave_fw_reap_ended(ctx->ave);
+}
+
 /*
- * Attach with the device runtime active and one PM reference held by the
- * caller. A halted coprocessor restarts only from reset, and its power can
- * take a moment to go (the DARTs suspend a little later), so drop the
- * reference and cycle the power a few times before giving up. On return
- * the reference is still held, unless *pm_lost says otherwise.
+ * Run @step (attach, or free ended sessions) with the device runtime active
+ * and one PM reference held by the caller. A halted coprocessor restarts only
+ * from reset, and its power can take a moment to go (the DARTs suspend a
+ * little later), so drop the reference and cycle the power a few times before
+ * giving up. On return the reference is still held, unless *pm_lost says
+ * otherwise.
  */
-static int ave_session_attach_cycled(struct ave_ctx *ctx, bool *pm_lost)
+static int ave_session_cycled(struct ave_ctx *ctx, int (*step)(struct ave_ctx *ctx),
+			      bool *pm_lost)
 {
 	struct ave_dev *ave = ctx->ave;
 	int ret = -EAGAIN;
@@ -1118,7 +1126,7 @@ static int ave_session_attach_cycled(struct ave_ctx *ctx, bool *pm_lost)
 			}
 		}
 		mutex_lock(&ave->hw_lock);
-		ret = ave_session_attach(ctx);
+		ret = step(ctx);
 		mutex_unlock(&ave->hw_lock);
 	}
 	if (ret == -EAGAIN)
@@ -1146,6 +1154,27 @@ static void ave_session_free(struct ave_ctx *ctx)
 	}
 	atomic_set(&ctx->ready, 0);
 	ave_sess_destroy(ctx);
+	pm_runtime_mark_last_busy(ave->dev);
+	pm_runtime_put_autosuspend(ave->dev);
+}
+
+/*
+ * An ended session keeps its memory until the coprocessor is seen to have
+ * lost power. The restart for the next session would free it, but only after
+ * that session has its own, and two 10-bit 8K ones do not fit the DART window.
+ * Ask for the proof first. The restart needs the same one, so this costs no
+ * extra power cycle. Failing here is no error: a smaller session still fits.
+ */
+static void ave_session_make_room(struct ave_ctx *ctx)
+{
+	struct ave_dev *ave = ctx->ave;
+	bool pm_lost;
+
+	if (!READ_ONCE(ave->failed_sessions) || pm_runtime_resume_and_get(ave->dev))
+		return;
+	ave_session_cycled(ctx, ave_session_reap_ended, &pm_lost);
+	if (pm_lost)
+		return;
 	pm_runtime_mark_last_busy(ave->dev);
 	pm_runtime_put_autosuspend(ave->dev);
 }
@@ -1181,6 +1210,7 @@ static int ave_session_begin(struct ave_ctx *ctx)
 	    READ_ONCE(ave->fw_state) == AVE_FW_BROKEN ||
 	    READ_ONCE(ave->fw_state) == AVE_FW_RECOVERING)
 		pm_runtime_suspend(ave->dev);
+	ave_session_make_room(ctx);
 	sess = ave_sess_create(ctx);
 	if (IS_ERR(sess)) {
 		dev_err(ave->dev, "cannot set up a session: %ld\n", PTR_ERR(sess));
@@ -1193,7 +1223,7 @@ static int ave_session_begin(struct ave_ctx *ctx)
 		ave_sess_destroy(ctx);
 		return ret;
 	}
-	ret = ave_session_attach_cycled(ctx, &pm_lost);
+	ret = ave_session_cycled(ctx, ave_session_attach, &pm_lost);
 	if (ret) {
 		dev_err(ave->dev, "cannot start an encoding session: %d\n", ret);
 		if (pm_lost)
@@ -1214,7 +1244,7 @@ int ave_session_reopen(struct ave_ctx *ctx)
 	bool pm_lost;
 	int ret;
 
-	ret = ave_session_attach_cycled(ctx, &pm_lost);
+	ret = ave_session_cycled(ctx, ave_session_attach, &pm_lost);
 	if (ret) {
 		if (pm_lost) {
 			/* The session's PM reference is gone; do not drop it again. */
