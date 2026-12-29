@@ -323,6 +323,8 @@ struct apple_clpc_gpu {
 	bool active;
 	u64 updated_ns;
 	atomic64_t sequence;
+	/* Submission-only counter for dense-stream detection (excludes idle edges) */
+	atomic64_t submissions;
 	/* Busy share of the last window in permille, if the GPU reports one */
 	unsigned int busy;
 	bool busy_valid;
@@ -592,6 +594,8 @@ static void apple_clpc_gpu_set_active_locked(struct apple_clpc_gpu *gpu,
 	}
 	WRITE_ONCE(gpu->active, active);
 	WRITE_ONCE(gpu->updated_ns, ktime_get_mono_fast_ns());
+	if (active)
+		atomic64_add(count, &gpu->submissions);
 	atomic64_add(count, &gpu->sequence);
 }
 
@@ -624,6 +628,7 @@ void apple_clpc_gpu_poke(struct apple_clpc_gpu *gpu, u64 count)
 		count = 1;
 	if (likely(READ_ONCE(gpu->active) &&
 		   (!READ_ONCE(gpu->wake_delay) || READ_ONCE(gpu->wake_armed)))) {
+		atomic64_add(count, &gpu->submissions);
 		atomic64_add(count, &gpu->sequence);
 		WRITE_ONCE(gpu->updated_ns, ktime_get_mono_fast_ns());
 		return;
@@ -636,8 +641,10 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_poke);
 
 void apple_clpc_gpu_note_submissions(struct apple_clpc_gpu *gpu, u64 count)
 {
-	if (gpu && count)
+	if (gpu && count) {
+		atomic64_add(count, &gpu->submissions);
 		atomic64_add(count, &gpu->sequence);
+	}
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_note_submissions);
 
@@ -1980,13 +1987,13 @@ static bool apple_clpc_gpu_dense_step(unsigned int *streak, u64 *last,
 
 static bool apple_clpc_gpu_dense(struct apple_clpc *clpc, bool late)
 {
-	u64 updated, sequence;
+	u64 submissions;
 
 	if (!clpc->gpu || !clpc->hw->gpu_dense)
 		return false;
-	apple_clpc_gpu_active(clpc->gpu, &updated, &sequence);
+	submissions = (u64)atomic64_read(&clpc->gpu->submissions);
 	return apple_clpc_gpu_dense_step(&clpc->gpu_dense_streak,
-					 &clpc->gpu_sequence, sequence,
+					 &clpc->gpu_sequence, submissions,
 					 clpc->hw->gpu_dense, late);
 }
 

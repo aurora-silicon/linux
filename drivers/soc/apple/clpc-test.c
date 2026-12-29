@@ -3581,6 +3581,57 @@ static void apple_clpc_t8140_stepped_hold_and_min_freq_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 3u);
 }
 
+static void apple_clpc_gpu_dense_idle_transitions_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
+	u64 updated, sequence;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	spin_lock_init(&gpu->lock);
+	clpc->hw = &apple_clpc_hw_t8140;
+	clpc->gpu = gpu;
+	KUNIT_ASSERT_EQ(test, clpc->hw->gpu_dense, 2u);
+
+	/*
+	 * Isolated compositor passes that submit once and drain idle inside
+	 * one 4 ms sample advance gpu->sequence by 2 (active + idle edge) but
+	 * must not satisfy gpu_dense=2 via the idle edge.
+	 */
+	for (i = 0; i < APPLE_CLPC_GPU_DENSE_SAMPLES + 4; i++) {
+		apple_clpc_gpu_set_active(gpu, true);
+		apple_clpc_gpu_set_active(gpu, false);
+		KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_dense(clpc, false));
+	}
+	apple_clpc_gpu_active(gpu, &updated, &sequence);
+	KUNIT_EXPECT_EQ(test, sequence, 2ull * (APPLE_CLPC_GPU_DENSE_SAMPLES + 4));
+	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&gpu->submissions),
+			(u64)(APPLE_CLPC_GPU_DENSE_SAMPLES + 4));
+	KUNIT_EXPECT_EQ(test, clpc->gpu_dense_streak, 0u);
+
+	/* Standalone idle notifications never advance the submission count. */
+	apple_clpc_gpu_set_active(gpu, false);
+	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&gpu->submissions),
+			(u64)(APPLE_CLPC_GPU_DENSE_SAMPLES + 4));
+
+	/*
+	 * Real dense submission streams (>= 2 submissions per sample via
+	 * set_active(true), poke, or note_submissions) still lift on the
+	 * APPLE_CLPC_GPU_DENSE_SAMPLES sample.
+	 */
+	apple_clpc_gpu_set_active(gpu, true);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_dense(clpc, false));
+	apple_clpc_gpu_poke(gpu, 2);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_dense(clpc, false));
+	apple_clpc_gpu_note_submissions(gpu, 2);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_dense(clpc, false));
+	apple_clpc_gpu_poke(gpu, 2);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_dense(clpc, false));
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -3612,6 +3663,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_slow_delay_test),
 	KUNIT_CASE(apple_clpc_slow_idle_queue_test),
 	KUNIT_CASE(apple_clpc_t8140_stepped_hold_and_min_freq_test),
+	KUNIT_CASE(apple_clpc_gpu_dense_idle_transitions_test),
 	{}
 };
 
