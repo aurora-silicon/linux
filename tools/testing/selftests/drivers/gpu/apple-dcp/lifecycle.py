@@ -1109,7 +1109,7 @@ struct apple_dcp {
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
- bool t6041_dpms, dpms_stop_ok, t6041_ext_idle;
+ bool t6041_dpms, dcp_13_5_dpms, dpms_stop_ok, t6041_ext_idle;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
  int hdmi_off_lock;
@@ -1133,6 +1133,7 @@ static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on
 /* No resume from disk in this control. */
 static bool dcp_hib_gated(const struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *d) { return d->t6041_dpms; }
+static bool dcp_13_5_dpms_capable(struct apple_dcp *d) { return d->dcp_13_5_dpms; }
 /* The T8140 display power cycle has its own test on hardware; here it only has to be reached. */
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
 static void iomfb_edr_wind_down_v27(struct apple_dcp *d) { (void)d; }
@@ -1257,6 +1258,11 @@ int main(void)
  init(0, 0); dcp.typec_output = false; dcp.t6041_dpms = true; dcp.dpms_stop_ok = false;
  dcp_poweroff(&pdev);
  assert(dpms_offs == 1 && poweroffs == 1);
+
+ /* T8103 13.5 internal panel confirms _dcp_poweroff() first, then power-gates via DPMS. */
+ init(0, 0); dcp.typec_output = false; dcp.dcp_13_5_dpms = true; dcp.dpms_stop_ok = true;
+ dcp_poweroff(&pdev);
+ assert(poweroffs == 1 && dpms_offs == 1);
  /* An HDMI unplug can precede CRTC shutdown. Rearm idle only after
   * releasing DPTX, with a confirmed low HPD and runtime idle enabled.
   * When a present is in flight, keep the swap watchdog only when HPD is

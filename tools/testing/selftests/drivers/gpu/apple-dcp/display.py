@@ -1525,13 +1525,14 @@ def brightness_commit(root):
 #define DRM_MODESET_ACQUIRE_INTERRUPTIBLE 0
 #define IS_ERR(p) false
 #define PTR_ERR(p) (-EINVAL)
+#define READ_ONCE(x) (x)
 struct drm_crtc_state {bool active,color_mgmt_changed,planes_changed;void *gamma_lut;};
 struct drm_crtc {void *dev;int mutex;};
 struct drm_modeset_acquire_ctx {int unused;};
 struct drm_atomic_commit {struct drm_modeset_acquire_ctx *acquire_ctx;};
 struct apple_atomic_state {struct drm_atomic_commit base;bool brightness_only;};
 #define to_apple_atomic_state(c) ((struct apple_atomic_state *)(c))
-struct apple_dcp {bool desktop,pending;struct {bool update;} brightness;struct {struct drm_crtc base;} *crtc;};
+struct apple_dcp {bool desktop,pending,s2r_fw_down;struct {bool update;} brightness;struct {struct drm_crtc base;} *crtc;};
 static struct apple_atomic_state commit;
 static struct drm_crtc_state state;
 static unsigned allocations,commits,planes;
@@ -1566,10 +1567,13 @@ int main(void) {
     assert(commits==2 && planes==2 && state.color_mgmt_changed);
     crtc.base.mutex=0;state=(struct drm_crtc_state){.active=false};d.desktop=true;
     assert(!drm_crtc_set_brightness(&d) && commits==2);
+    crtc.base.mutex=0;state=(struct drm_crtc_state){.active=false};d.desktop=false;d.s2r_fw_down=true;
+    assert(!drm_crtc_set_brightness(&d) && commits==2);
+    d.s2r_fw_down=false;d.desktop=true;
     crtc.base.mutex=0;state.active=true;d.pending=false;
     assert(!drm_crtc_set_brightness(&d) && commits==2);
     fail_alloc=true;assert(drm_crtc_set_brightness(&d)==-ENOMEM && commits==2);
-    assert(allocations==5);
+    assert(allocations==6);
     return 0;
 }
 '''
