@@ -70,7 +70,7 @@
  *
  * T6034 (the M3 Max with 14 CPU cores) is served as T6031 is, with the same
  * nodes and marker, its PMP values in /chosen/aurora,t6034-pmp, and only on
- * the 27.2 images. Its external displays stay off.
+ * the 27.2 images. Its external displays take the T6031 27.2 handoff.
  *
  * On T6041 (the display coprocessor of the M4 Pro, apple,t6040) aura hands
  * over the DCP that iBoot leaves running. It marks the DCP, the display
@@ -331,7 +331,7 @@ static const struct gate_soc gate_t6031 __initconst = {
  * states at the same addresses, described by the T6031 device tree nodes and
  * marked with the T6031 marker. The boot loader names its PMP values and
  * image list after the chip. Only the 27.2 PMP image is taken. External
- * displays stay off: the boot loader does not mark their firmware.
+ * displays take the T6031 27.2 handoff when the boot loader marks them.
  */
 static const struct gate_soc gate_t6034 __initconst = {
 	.machine = "apple,t6034",
@@ -417,6 +417,17 @@ static const struct gate_soc *const gate_socs[] __initconst = {
 
 /* The SoC this boot runs on, if the gate serves it. */
 static const struct gate_soc *gate_soc __initdata;
+
+/*
+ * T6031 and T6034 (16- and 14-core M3 Max): one display block, described by
+ * the same T6031 nodes and run by one 27.2 DCP image on every processor. The
+ * T6034's external processors take the T6031 27.2 firmware-ready handoff
+ * when the boot loader marks them (apple,t6031-dcpext-firmware-ready).
+ */
+static bool __init gate_t6031_family(void)
+{
+	return gate_soc == &gate_t6031 || gate_soc == &gate_t6034;
+}
 
 #define gate_info(fmt, ...) pr_info("%s" fmt, gate_soc->prefix, ##__VA_ARGS__)
 #define gate_warn(fmt, ...) pr_warn("%s" fmt, gate_soc->prefix, ##__VA_ARGS__)
@@ -2394,7 +2405,7 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	struct of_phandle_args args;
 	struct of_changeset *cs;
 	const char *label;
-	bool is_t6031 = gate_soc == &gate_t6031;
+	bool is_t6031 = gate_t6031_family();
 	bool has_dpin;
 	const char *ready_prop = is_t6031 ? "apple,t6031-dcpext-firmware-ready"
 					  : "apple,t8122-dcpext-firmware-ready";
@@ -2612,8 +2623,8 @@ put:
 /* @dcp: the internal DCP, if the internal display was handed over. */
 static void __init gate_t8122_dcpext(struct device_node *dcp, bool display_driver)
 {
-	const char *compat = gate_soc == &gate_t6031 ? "apple,t6031-dcpext"
-						     : "apple,t8122-dcpext";
+	const char *compat = gate_t6031_family() ? "apple,t6031-dcpext"
+						 : "apple,t8122-dcpext";
 	struct device_node *np;
 
 	for_each_compatible_node(np, NULL, compat) {
@@ -2653,7 +2664,7 @@ static void __init gate_run(bool display_driver)
 	/* External processors need the panel's PMP; without it they stay off. */
 	if (gate_soc->dcpext)
 		gate_dcpext(panel ? NULL : "the internal display was not handed over");
-	if (gate_soc == &gate_t8122 || gate_soc == &gate_t6031)
+	if (gate_soc == &gate_t8122 || gate_t6031_family())
 		gate_t8122_dcpext(panel ? np[GATE_DCP] : NULL, display_driver);
 	gate_reuse_put();
 	of_node_put(aic);
