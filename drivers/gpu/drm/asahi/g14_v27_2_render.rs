@@ -29,16 +29,20 @@ type Meta = fw::job::raw::JobMeta;
 
 const TILECTL_DISABLE_CLUSTERING: u32 = 1 << 0;
 
-/// The tiler control word of a render: `base` with clustering disabled, unless a G13 GPU with more
-/// than one cluster tiles this render on all of them, as on firmware 13.5. G14S stays on one
-/// cluster until it is tested there.
-const fn tiling_control(base: u32, gpu_gen: crate::hw::GpuGen, clusters: u32, flags: u32) -> u32 {
+/// The tiler control word of a render: `cfg.render.tiling_control` with clustering disabled,
+/// unless a multi-cluster G13 GPU or M2 Pro (G14S) tiles this render on all of its clusters, as
+/// on firmware 13.5. M2 Max (G14C) and M2 Ultra (G14D) stay on one cluster until tested there.
+const fn tiling_control(cfg: &crate::hw::HwConfig, clusters: u32, flags: u32) -> u32 {
     const NO_CLUSTERING: u32 =
         kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
-    if matches!(gpu_gen, crate::hw::GpuGen::G13) && clusters > 1 && flags & NO_CLUSTERING == 0 {
-        base & !TILECTL_DISABLE_CLUSTERING
+    let enabled = matches!(
+        (cfg.gpu_gen, cfg.gpu_variant),
+        (crate::hw::GpuGen::G13, _) | (crate::hw::GpuGen::G14, crate::hw::GpuVariant::S)
+    );
+    if enabled && clusters > 1 && flags & NO_CLUSTERING == 0 {
+        cfg.render.tiling_control & !TILECTL_DISABLE_CLUSTERING
     } else {
-        base | TILECTL_DISABLE_CLUSTERING
+        cfg.render.tiling_control | TILECTL_DISABLE_CLUSTERING
     }
 }
 
@@ -332,12 +336,7 @@ impl QueueRender {
             usc,
             gpu_gen: cfg.gpu_gen,
             render,
-            tiling_control: tiling_control(
-                cfg.render.tiling_control,
-                cfg.gpu_gen,
-                clusters,
-                r.flags,
-            ),
+            tiling_control: tiling_control(cfg, clusters, r.flags),
             core_masks,
             buffer_op,
         }))
@@ -1560,26 +1559,36 @@ fn encode_fragment_registers(
 #[kernel::prelude::kunit_tests(asahi_g14_v27_2_render)]
 mod tests {
     use super::*;
-    use crate::hw::GpuGen;
+    use crate::hw;
 
     const NO_CLUSTERING: u32 =
         kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
 
     #[test]
-    fn only_multi_cluster_g13_tiles_on_all_clusters() {
+    fn multi_cluster_g13_and_g14s_tile_on_all_clusters() {
         // M1 Pro, M1 Max and M1 Ultra.
-        for clusters in [2, 4, 8] {
-            assert_eq!(tiling_control(0xa540, GpuGen::G13, clusters, 0), 0xa540);
+        for (cfg, clusters) in [
+            (&hw::t600x::HWCONFIG_T6000, 2),
+            (&hw::t600x::HWCONFIG_T6001, 4),
+            (&hw::t600x::HWCONFIG_T6002, 8),
+        ] {
+            assert_eq!(tiling_control(cfg, clusters, 0), 0xa540);
             // Userspace can still ask for one cluster.
-            assert_eq!(
-                tiling_control(0xa540, GpuGen::G13, clusters, NO_CLUSTERING),
-                0xa541
-            );
+            assert_eq!(tiling_control(cfg, clusters, NO_CLUSTERING), 0xa541);
         }
-        // M1, M2 and M2 Pro.
-        assert_eq!(tiling_control(0xa041, GpuGen::G13, 1, 0), 0xa041);
-        assert_eq!(tiling_control(0xa041, GpuGen::G14, 1, 0), 0xa041);
-        assert_eq!(tiling_control(0x18_0340, GpuGen::G14, 2, 0), 0x18_0341);
+        // M2 Pro (G14S) tiles on both clusters unless userspace asks for one.
+        let m2_pro = &hw::t602x::HWCONFIG_T6020;
+        assert_eq!(tiling_control(m2_pro, 2, 0), 0x18_0340);
+        assert_eq!(tiling_control(m2_pro, 2, NO_CLUSTERING), 0x18_0341);
+        assert_eq!(tiling_control(m2_pro, 1, 0), 0x18_0341);
+
+        // Single-cluster M1 and M2 stay on one cluster.
+        assert_eq!(tiling_control(&hw::t8103::HWCONFIG, 1, 0), 0xa041);
+        assert_eq!(tiling_control(&hw::t8112::HWCONFIG, 1, 0), 0xa041);
+
+        // M2 Max (G14C) and M2 Ultra (G14D) stay on one cluster until tested there.
+        assert_eq!(tiling_control(&hw::t602x::HWCONFIG_T6021, 4, 0), 0x18_0341);
+        assert_eq!(tiling_control(&hw::t602x::HWCONFIG_T6022, 8, 0), 0x18_0341);
     }
 
     #[test]
