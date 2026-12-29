@@ -11864,7 +11864,8 @@ kunit_test_suites(&brcmf_escan_teardown_suite, &brcmf_ie_parse_suite,
 		  &brcmf_fwsup_roam_suite);
 #endif
 
-#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !defined(MODULE)
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	defined(CONFIG_PM) && !defined(MODULE)
 #include <kunit/test.h>
 
 struct brcmf_suspend_test_bus {
