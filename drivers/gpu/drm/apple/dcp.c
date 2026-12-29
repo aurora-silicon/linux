@@ -17037,6 +17037,8 @@ static int dcp_13_5_dpms_on_locked(struct apple_dcp *dcp)
 	int ret;
 
 	lockdep_assert_held(&dcp->s2r_prewarm_lock);
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->sleep_cold_stopped))
+		return -EIO;
 	dcp_s2r_find_darts(dcp);
 	if (!dcp->s2r_dcp_dart) {
 		dcp_s2r_put_darts(dcp);
@@ -17716,10 +17718,13 @@ static int dcp_platform_resume(struct device *dev)
 				dcp_s2r_find_darts(dcp);
 				ret = dcp_s2r_domains_off(dcp);
 				dcp_s2r_put_darts(dcp);
-				if (ret)
+				if (ret) {
 					dev_warn(dev,
 						 "DPMS: T8103 domains stayed on after deep sleep (%d)\n",
 						 ret);
+					WRITE_ONCE(dcp->crashed, true);
+					WRITE_ONCE(dcp->sleep_cold_stopped, true);
+				}
 			}
 			return 0;
 		}

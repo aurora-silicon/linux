@@ -1917,6 +1917,11 @@ static void dcp_s2r_t8103_13_5_dpms_off_unwind(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->sleep_cold_stopped));
+	ctx->nops = 0;
+	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_on(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
 	system_state = SYSTEM_RESTART;
 	KUNIT_EXPECT_TRUE(test, dcp_shutdown_domains_off(dcp));
 	system_state = SYSTEM_RUNNING;
@@ -1935,6 +1940,12 @@ static void dcp_s2r_t8103_13_5_dpms_off_unwind(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->sleep_cold_stopped));
+	/* Subsequent DPMS on must refuse to re-enter domains/DART/RTKit wake. */
+	ctx->nops = 0;
+	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_on(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
 	system_state = SYSTEM_RESTART;
 	KUNIT_EXPECT_TRUE(test, dcp_shutdown_domains_off(dcp));
 	system_state = SYSTEM_RUNNING;
@@ -1966,8 +1977,16 @@ static void dcp_s2r_t8103_13_5_dpms_on_wake_fail(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->sleep_cold_stopped));
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
 	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+
+	/* Repeated DPMS on after wake failure refuses to touch domains or RTKit. */
+	ctx->nops = 0;
+	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_on(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
 }
 
+#ifdef CONFIG_PM_SLEEP
 /*
  * System suspend/resume while a T8103 13.5 internal panel is already DPMS
  * powered off must not touch stopped firmware or DARTs; s2idle resume keeps
@@ -1999,19 +2018,19 @@ static void dcp_s2r_t8103_13_5_dpms_sleep_guards(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
 
 	/* Deep-sleep resume (pm_resume_via_firmware): re-gates domains while DPMS stays off. */
-	if (IS_ENABLED(CONFIG_PM_SLEEP)) {
-		ctx->nops = 0;
-		ctx->put_darts_calls = 0;
-		pm_set_resume_via_firmware();
-		KUNIT_EXPECT_EQ(test, dcp_platform_resume(dev), 0);
-		pm_suspend_clear_flags();
-		KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
-		KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_OFF);
-		KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
-		KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
-		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
-		ctx->nops = 0;
-	}
+	ctx->nops = 0;
+	ctx->put_darts_calls = 0;
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(dev), 0);
+	pm_suspend_clear_flags();
+	KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->sleep_cold_stopped));
+	ctx->nops = 0;
 
 #ifdef CONFIG_HIBERNATION
 	/* Direct freeze while firmware is down must be refused safely. */
@@ -2025,8 +2044,40 @@ static void dcp_s2r_t8103_13_5_dpms_sleep_guards(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ctx->nops, 4U);
 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
 	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE);
+
+	/* Power off again to test failed deep-sleep re-gating latch. */
+	ctx->nops = 0;
+	KUNIT_ASSERT_TRUE(test, dcp_dpms_power_off(dcp));
+#endif
+
+	/* Failed deep-sleep domain re-gating latches crashed + sleep_cold_stopped. */
+	ctx->nops = 0;
+	ctx->put_darts_calls = 0;
+	ctx->domains_off_ret = -EIO;
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(dev), 0);
+	pm_suspend_clear_flags();
+	ctx->domains_off_ret = 0;
+	KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->sleep_cold_stopped));
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+
+	/* Later DPMS on and hibernation prepare must not run domains_on over on domains. */
+	ctx->nops = 0;
+	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_on(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+#ifdef CONFIG_HIBERNATION
+	KUNIT_EXPECT_EQ(test, dcp_hib_prepare(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
 #endif
 }
+#endif
 
 static int dcp_s2r_test_retain_live_session(struct apple_dcp *dcp)
 {
@@ -2235,7 +2286,9 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_off_on_order),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_off_unwind),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_on_wake_fail),
+#ifdef CONFIG_PM_SLEEP
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_sleep_guards),
+#endif
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_unbind),
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
