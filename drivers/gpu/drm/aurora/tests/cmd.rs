@@ -1748,4 +1748,64 @@ mod suite {
             m4.run_sets.get() => 0,
         );
     }
+
+    #[test]
+    fn test_classic_partial_zls_control() {
+        const Z_COMP: u64 = (1 << 2) | (1 << 6);
+        const S_COMP: u64 = (1 << 4) | (1 << 8);
+        const Z_XFER: u64 = (1 << 15) | (1 << 19);
+        const S_XFER: u64 = (1 << 14) | (1 << 18);
+        const Z_TILE: u64 = (1 << 1) | (1 << 5);
+        const S_TILE: u64 = (1 << 3) | (1 << 7);
+
+        let (r, p) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default());
+        let none = rt::StageRay::default();
+        let (mut w, mut q) = (kbuf!(0xca0), kbuf!(0x380));
+
+        let cases = [
+            /* CLEAR + DONT_CARE uncompressed depth + stencil: reg 0x15319 stays untouched,
+             * JP3 0x938 forces load+store for both planes. */
+            (Z_TILE | S_TILE, 0x10_2000_0000u64, 0u64, 0x10_3000_0000u64, 0u64,
+             Z_TILE | S_TILE | Z_XFER | S_XFER),
+            /* Compressed depth + compressed stencil: bit 4 (S_COMPRESS_LOAD), not bit 3. */
+            (Z_COMP | S_COMP, 0x10_2000_0000, 0x10_2100_0000, 0x10_3000_0000, 0x10_3100_0000,
+             Z_XFER | Z_COMP | S_XFER | S_COMP),
+            /* Classic depth-only bit 0 with CLEAR + STORE: bit 0 preserved, Z_LOAD forced,
+             * absent stencil untouched. */
+            (1 | (1 << 19), 0x10_2000_0000, 0, 0, 0, 1 | Z_XFER),
+            /* Absent depth, compressed stencil only: no depth bits forced. */
+            (0, 0, 0, 0x10_3000_0000, 0x10_3100_0000, S_XFER | S_COMP),
+            /* No Z/S planes attached: JP3 0x938 remains untouched. */
+            (0, 0, 0, 0, 0, 0),
+        ];
+
+        for g15s in [false, true] {
+            for &(zls, db, dcb, sb, scb, want_jp3) in &cases {
+                let pkt = uapi::drm_aurora_pkt_render {
+                    width_px: 256,
+                    height_px: 256,
+                    layers: 1,
+                    samples: 1,
+                    sample_size_bytes: if zls & 1 != 0 { 0 } else { 4 },
+                    utile_width_px: 32,
+                    utile_height_px: 32,
+                    depth_base: db,
+                    depth_comp_base: dcb,
+                    stencil_base: sb,
+                    stencil_comp_base: scb,
+                    zls_ctrl: zls,
+                    ..Default::default()
+                };
+                let geo = cmd::ClassicGeometry::new(&pkt, 0, 1, if g15s { 15 } else { 16 });
+                w.fill(0);
+                q.fill(0);
+                cmd::encode_classic_fs_v26(
+                    &mut w, &mut q, g15s, &r, &p, &pkt, &geo, 5, 0x100, &none,
+                );
+                let regs = descriptor_regs(&w, 0x80, usize::from(rd16(&w, 0x788)));
+                let main_zls = ok!(regs.iter().find(|&&(reg, _)| reg == 0x15319)).1;
+                eqs!(main_zls => zls, rd64(&w, 0x938) => want_jp3);
+            }
+        }
+    }
 }

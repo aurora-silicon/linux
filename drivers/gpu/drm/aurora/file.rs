@@ -48,6 +48,17 @@ pub(crate) fn ordered_partial_renders_feat(spec: &ChipSpec) -> u64 {
     }
 }
 
+/// Return `DRM_AURORA_FEAT_PARTIAL_ZLS_STORE` when `spec`'s render encoder preserves attached
+/// depth/stencil planes across firmware partial renders.
+#[inline]
+pub(crate) fn partial_zls_store_feat(spec: &ChipSpec) -> u64 {
+    if spec.partial_zls_store() {
+        uapi::DRM_AURORA_FEAT_PARTIAL_ZLS_STORE as u64
+    } else {
+        0
+    }
+}
+
 /// Allocate a non-zero u32 ID from `counter`, skipping `0` on wrap-around.
 #[inline]
 pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
@@ -876,6 +887,8 @@ impl AuroraFile {
         }
         /* Every fragment pass (including OOM partial renders) stays behind its fragment priors. */
         args.feat_compat |= ordered_partial_renders_feat(reg.spec);
+        /* Firmware partial renders preserve attached depth/stencil planes on TVB overflow. */
+        args.feat_compat |= partial_zls_store_feat(reg.spec);
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
                 | u64::from(

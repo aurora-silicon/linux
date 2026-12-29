@@ -47,6 +47,65 @@ const FRAG_STREAM: u32 = abi::FRAGMENT_STREAM_BYTES as u32;
 /// The 13.5 auxiliary framebuffer word (`AuxFBInfo::unk3`), G14X register 0x15049.
 const AUX_FB_UNK3: u64 = 0x10_0000;
 
+/// `ISP_ZLSCTL` (`0x15319`) depth/stencil transfer and compression control bits (G13..G18).
+const ZLS_Z_COMPRESS_LOAD: u64 = 1 << 2;
+const ZLS_S_COMPRESS_LOAD: u64 = 1 << 4;
+const ZLS_Z_COMPRESS_STORE: u64 = 1 << 6;
+const ZLS_S_COMPRESS_STORE: u64 = 1 << 8;
+const ZLS_S_LOAD: u64 = 1 << 14;
+const ZLS_Z_LOAD: u64 = 1 << 15;
+const ZLS_S_STORE: u64 = 1 << 18;
+const ZLS_Z_STORE: u64 = 1 << 19;
+
+/// Derive the partial-render `ISP_ZLSCTL` word for `JobParameters3` (`+0x650` on G13/G14G,
+/// `+0x938` on G14X and Classic G15/G16).
+///
+/// Unsplit renders read `ISP_ZLSCTL` from `JobParameters1` (`+0xd8`) or the main fragment
+/// register list (`0x15319`), preserving `LOAD_OP_CLEAR` and `STORE_OP_DONT_CARE`. When a
+/// tiler-heap overflow splits a render into partial passes, firmware preserves attached
+/// depth/stencil planes across segments using `JobParameters3`: force load+store and align
+/// compression enable bits with each attached plane's compression base, leaving absent
+/// planes (`base == 0`) untouched.
+#[inline]
+pub(crate) const fn partial_zls_control_raw(
+    zls_control: u64,
+    depth_base: u64,
+    depth_compression_base: u64,
+    stencil_base: u64,
+    stencil_compression_base: u64,
+) -> u64 {
+    let mut ctrl = zls_control;
+    if depth_base != 0 {
+        ctrl |= ZLS_Z_STORE | ZLS_Z_LOAD;
+        if depth_compression_base != 0 {
+            ctrl |= ZLS_Z_COMPRESS_STORE | ZLS_Z_COMPRESS_LOAD;
+        } else {
+            ctrl &= !(ZLS_Z_COMPRESS_STORE | ZLS_Z_COMPRESS_LOAD);
+        }
+    }
+    if stencil_base != 0 {
+        ctrl |= ZLS_S_STORE | ZLS_S_LOAD;
+        if stencil_compression_base != 0 {
+            ctrl |= ZLS_S_COMPRESS_STORE | ZLS_S_COMPRESS_LOAD;
+        } else {
+            ctrl &= !(ZLS_S_COMPRESS_STORE | ZLS_S_COMPRESS_LOAD);
+        }
+    }
+    ctrl
+}
+
+/// Derive the Tier 3 partial-render `JobParameters3` `zls_control` word from `r`.
+#[inline]
+pub(crate) const fn partial_zls_control(r: &RenderParams) -> u64 {
+    partial_zls_control_raw(
+        r.zls_control,
+        r.depth.base,
+        r.depth.compression_base,
+        r.stencil.base,
+        r.stencil.compression_base,
+    )
+}
+
 /// Encoding errors returned by pure wire encoders.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EncodeError {
@@ -1194,7 +1253,7 @@ pub(crate) fn encode_fragment(
         (0x618, u64::from(r.partial_background.usc)),
         (0x640, r.partial_background.resource_spec),
         (0x648, u64::from(r.partial_background.usc)),
-        (0x650, r.zls_control),
+        (0x650, partial_zls_control(r)),
         (0x658, if g13 { 0 } else { 0x404_0404 }),
         (0x660, r.depth.base),
         (0x668, u64::from(r.depth.stride)),
@@ -1946,5 +2005,70 @@ mod tests {
             encode_fragment(&mut cmd, &mut stream, &c, &q, 0, &r, &p, [0, 0], &att),
             Err(EncodeError::InvalidInput)
         );
+    }
+
+    #[test]
+    fn partial_zls_preserves_attached_planes_across_all_families() {
+        const Z_COMP: u64 = ZLS_Z_COMPRESS_LOAD | ZLS_Z_COMPRESS_STORE;
+        const S_COMP: u64 = ZLS_S_COMPRESS_LOAD | ZLS_S_COMPRESS_STORE;
+        const Z_XFER: u64 = ZLS_Z_LOAD | ZLS_Z_STORE;
+        const S_XFER: u64 = ZLS_S_LOAD | ZLS_S_STORE;
+        const Z_TILE: u64 = (1 << 1) | (1 << 5);
+        const S_TILE: u64 = (1 << 3) | (1 << 7);
+        const Z_D16: u64 = 2 << 25;
+
+        let c = sample_common();
+        let q = sample_queue(5);
+        let att = Attachments::default();
+        let mut cmd = [0u8; 0x1400];
+        let mut stream = [0u8; abi::FRAGMENT_STREAM_BYTES];
+
+        let cases = [
+            // CLEAR + DONT_CARE uncompressed D16 + stencil: JP3 forces load+store, clears comp.
+            (Z_TILE | S_TILE | Z_D16, 0x30_0000, 0, 0x32_0000, 0,
+             Z_TILE | S_TILE | Z_D16 | Z_XFER | S_XFER),
+            // CLEAR + DONT_CARE compressed D32 + compressed stencil: bit 4 (not bit 3) set.
+            (0, 0x30_0000, 0x31_0000, 0x32_0000, 0x33_0000,
+             Z_XFER | Z_COMP | S_XFER | S_COMP),
+            // Stale compress bits with zero compression_base are cleared in JP3.
+            (Z_COMP | S_COMP, 0x30_0000, 0, 0x32_0000, 0, Z_XFER | S_XFER),
+            // Absent depth plane must not force any depth bits.
+            (0, 0, 0, 0x32_0000, 0x33_0000, S_XFER | S_COMP),
+            // Absent stencil plane must not force any stencil bits.
+            (Z_TILE, 0x30_0000, 0, 0, 0, Z_TILE | Z_XFER),
+            // Neither plane attached: JP3 leaves zls_control untouched.
+            (0, 0, 0, 0, 0, 0),
+        ];
+
+        for family in [GpuFamily::G13, GpuFamily::G14, GpuFamily::G14X] {
+            let p = sample_prep(family);
+            let l = &p.layout.fragment;
+            for &(zls, db, dcb, sb, scb, want_jp3) in &cases {
+                let mut r = sample_render();
+                r.zls_control = zls;
+                r.depth.base = db;
+                r.depth.compression_base = dcb;
+                r.stencil.base = sb;
+                r.stencil.compression_base = scb;
+                cmd.fill(0);
+                stream.fill(0);
+                encode_fragment(
+                    &mut cmd, &mut stream, &c, &q, 0xfa00_b000_0000, &r, &p, [0, 0], &att,
+                )
+                .unwrap();
+
+                match l.registers {
+                    None => assert_eq!(get64(&cmd, 0xd8), zls),
+                    Some(list) => {
+                        let idx = abi::G14X_FRAGMENT_REGISTERS
+                            .iter()
+                            .position(|&reg| reg == 0x15319)
+                            .unwrap();
+                        assert_eq!(get64(&cmd, list + idx * 12 + 4), zls);
+                    }
+                }
+                assert_eq!(get64(&cmd, l.at(0x650).unwrap()), want_jp3);
+            }
+        }
     }
 }
