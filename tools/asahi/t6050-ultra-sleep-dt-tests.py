@@ -12,6 +12,8 @@ STRIDE = 0x4000000000
 SLEEP = "/sleep-controller@280688000"
 GATE = "/soc@200000000/power-gate@28062c000"
 MUTATIONS = {
+    "alias-peripheral": ("<&pmgr1_die1>", "<&pmgr1>"),
+    "alias-gates": ("<0x42 0x80920000", "<0x02 0x80920000"),
     "wrong-display": ("<&dcpext0_die1>", "<&dcpext0>"),
     "wrong-pmic": ("<&nub_spmi0_die1>", "<&nub_spmi0>"),
     "alias-cpu": ("<0x42 0x80688000", "<0x02 0x80688000"),
@@ -88,7 +90,8 @@ def inventory(dtb):
 
     bases = {"cpu-start": 0x280688000, "cluster": 0x280620000, "pwrgate": 0x28062c000,
              "wake": 0x288004000, "wake-gfx": 0x2388004000, "ptd": 0x284240000,
-             "pmp-asc": 0x284e00000, "gapf": 0x2803f0000}
+             "pmp-asc": 0x284e00000, "gapf": 0x2803f0000,
+             "peripheral-gates": 0x280920000}
     names, regs = [], []
     for name, base in bases.items():
         size = 0x20000 if name == "ptd" else 0x4000
@@ -102,6 +105,7 @@ def inventory(dtb):
     check(cells(SLEEP, "apple,wake-enable-gfx"), [1], "graphics wake sources")
 
     for kind, label, base, size in (("display", "pmgr0", 0x280600000, 0x4000),
+                                    ("peripheral", "pmgr1", 0x280900000, 0x4000),
                                     ("memory", "pmgr4", 0x2380600000, 0xc000)):
         for die, node in enumerate(group(f"apple,{kind}-pmgrs", [label, label + "_die1"])):
             check(ranges(node), [(base + die * STRIDE, size)], node)

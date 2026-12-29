@@ -22,9 +22,11 @@ properties:
     const: apple,t6050-ultra-sleep
 
   reg:
-    maxItems: 16
+    minItems: 16
+    maxItems: 18
 
   reg-names:
+    minItems: 16
     items:
       - const: cpu-start
       - const: cpu-start-die1
@@ -42,6 +44,19 @@ properties:
       - const: pmp-asc-die1
       - const: gapf
       - const: gapf-die1
+      - const: peripheral-gates
+      - const: peripheral-gates-die1
+
+  apple,peripheral-pmgrs:
+    description: |
+      Peripheral power manager banks in CPU die order. These contain
+      the power states for PCIe and storage. The peripheral-gates
+      registers report the corresponding clock gates on each die.
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 2
+    maxItems: 2
+    items:
+      maxItems: 1
 
   apple,display-pmgrs:
     description: Display power manager banks in CPU die order.
@@ -111,5 +126,22 @@ required:
   - apple,display-coprocessors
   - apple,wake-enable
   - apple,wake-enable-gfx
+
+# Older trees describe neither the peripheral PMGRs nor their gate banks.
+if:
+  required:
+    - apple,peripheral-pmgrs
+then:
+  properties:
+    reg:
+      minItems: 18
+    reg-names:
+      minItems: 18
+else:
+  properties:
+    reg:
+      maxItems: 16
+    reg-names:
+      maxItems: 16
 
 additionalProperties: false

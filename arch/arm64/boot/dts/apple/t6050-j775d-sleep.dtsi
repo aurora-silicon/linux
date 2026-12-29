@@ -22,14 +22,18 @@
 		      <0x02 0x84e00000 0 0x4000>,
 		      <0x42 0x84e00000 0 0x4000>,
 		      <0x02 0x803f0000 0 0x4000>,
-		      <0x42 0x803f0000 0 0x4000>;
+		      <0x42 0x803f0000 0 0x4000>,
+		      <0x02 0x80920000 0 0x4000>,
+		      <0x42 0x80920000 0 0x4000>;
 		reg-names = "cpu-start", "cpu-start-die1", "cluster", "cluster-die1",
 			    "pwrgate", "pwrgate-die1", "wake", "wake-die1",
 			    "wake-gfx", "wake-gfx-die1", "ptd", "ptd-die1",
-			    "pmp-asc", "pmp-asc-die1", "gapf", "gapf-die1";
+			    "pmp-asc", "pmp-asc-die1", "gapf", "gapf-die1",
+			    "peripheral-gates", "peripheral-gates-die1";
 		apple,display-coprocessors = <&dcpext0>, <&dcpext1>, <&dcpext2>, <&dcpext3>,
 					     <&dcpext0_die1>, <&dcpext5>, <&dcpext6>, <&dcpext7>;
 		apple,display-pmgrs = <&pmgr0>, <&pmgr0_die1>;
+		apple,peripheral-pmgrs = <&pmgr1>, <&pmgr1_die1>;
 		apple,memory-pmgrs = <&pmgr4>, <&pmgr4_die1>;
 		/* Physical inventory only. Front HPMs use A2 on the first die. */
 		apple,spmi-controllers = <&nub_spmi0>, <&nub_spmi1>, <&nub_spmi2>,
