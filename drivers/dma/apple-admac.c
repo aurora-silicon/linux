@@ -1913,12 +1913,14 @@ EXPORT_SYMBOL_GPL(apple_admac_chan_lost);
  * apple_admac_chan_park_begin() - atomically begin idle parking
  * @chan: a channel of this driver, held by the caller
  *
- * Transitions @chan from active to PARKING, stops any running hardware transfer
- * (when registers have not already been reset by system sleep), and masks its
- * channel interrupt so subsequent DMA callbacks do not start new hardware
- * transfers. May be called under a caller spinlock; when this returns true, the
- * caller must complete the park in process context with
- * apple_admac_chan_park_end().
+ * Transitions @chan from active to PARKING, stops any running unpaused hardware
+ * transfer (when registers have not already been reset by system sleep), masks
+ * its channel interrupt, and marks the channel for hardware drain in
+ * apple_admac_chan_park_end() whenever registers are still live (!lost) so a
+ * concurrent admac_terminate_all() or admac_pause() stop finishes draining
+ * before ADMAC_PARK_PARKED allows admac_synchronize() to skip waiting. May be
+ * called under a caller spinlock; when this returns true, the caller must
+ * complete the park in process context with apple_admac_chan_park_end().
  *
  * Return: true if this call transitioned @chan into PARKING state, false if
  * @chan was already parking/parked or does not belong to apple-admac.
@@ -1944,10 +1946,12 @@ bool apple_admac_chan_park_begin(struct dma_chan *chan)
 		adchan->parking_tx = NULL;
 		adchan->parking_hw_stopped = false;
 		parked_now = true;
-		if (!was_lost && adchan->current_tx && !adchan->paused) {
-			adchan->parking_tx = adchan->current_tx;
+		if (!was_lost) {
 			adchan->parking_hw_stopped = true;
-			admac_stop_chan(adchan);
+			if (adchan->current_tx && !adchan->paused) {
+				adchan->parking_tx = adchan->current_tx;
+				admac_stop_chan(adchan);
+			}
 			writel_relaxed(0, ad->base +
 				       REG_CHAN_INTMASK(ad, adchan->no, ad->irq_index));
 		}
