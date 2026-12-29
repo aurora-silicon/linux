@@ -631,6 +631,14 @@ static void apple_clpc_gpu_cap_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, &max_level), 0u);
 	KUNIT_EXPECT_EQ(test, max_level, (unsigned int)APPLE_CLPC_GPU_CAP_MAX_LEVEL);
 
+	/* With apple,low-power-gpu-cap and no power target, hold open-loop level 1. */
+	clpc->gpu_power_cap = true;
+	apple_clpc_publish_gpu_cap(clpc);
+	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, &max_level), 1u);
+	clpc->gpu_power_cap = false;
+	apple_clpc_publish_gpu_cap(clpc);
+
 	clpc->smc_np = &smc_np;
 	/* Without apple,low-power-gpu-cap the steps stay the CPU's. */
 	gpu->active = true;

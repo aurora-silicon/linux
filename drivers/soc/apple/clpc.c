@@ -128,6 +128,8 @@ enum apple_clpc_rail {
 #define APPLE_CLPC_GPU_CAP_MIN_DIV	4
 #define APPLE_CLPC_GPU_CAP_MAX_LEVEL \
 	(APPLE_CLPC_GPU_CAP_STEPS - APPLE_CLPC_GPU_CAP_STEPS / APPLE_CLPC_GPU_CAP_MIN_DIV)
+/* The reduction level the low-power profile holds without a power target to steer by */
+#define APPLE_CLPC_GPU_CAP_OPEN_LOOP_LEVEL	1
 
 /*
  * Low-battery AC adapter soft-cap policy constants:
@@ -443,7 +445,7 @@ struct apple_clpc {
 	struct apple_smc *smc;
 	/* The SMC key of the power reading the low-power profile holds */
 	smc_key power_key;
-	/* apple,low-power-gpu-cap: the limit caps the GPU's power budget first */
+	/* apple,low-power-gpu-cap: the low-power profile also limits the GPU */
 	bool gpu_power_cap;
 	/* apple,low-power-capacity-ceiling: scale ceiling by capacity-dmips-mhz */
 	bool low_power_capacity_ceiling;
@@ -698,7 +700,8 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap);
  * For GPU drivers that regulate performance by discrete state ceilings rather
  * than a firmware milliwatt budget: returns 0 when the GPU is not reduced,
  * rising up to *@max_level as the low-power profile or low-battery AC adapter
- * loop steps the GPU cap down to its minimum (whichever is stricter).
+ * loop steps the GPU cap down to its minimum (whichever is stricter). Without
+ * a power target to hold, the low-power profile keeps a fixed first step.
  *
  * Return: the current reduction level (0..*@max_level).
  */
@@ -1579,6 +1582,13 @@ static bool apple_clpc_power_limited(const struct apple_clpc *clpc)
 	return clpc->low_power_khz && clpc->low_power_mw &&
 	       (clpc->smc_np || clpc->nr_energy_regs) &&
 	       READ_ONCE(clpc->low_power);
+}
+
+/* Without a power target the low-power GPU cap is static and needs no sampling. */
+static bool apple_clpc_gpu_open_loop(const struct apple_clpc *clpc)
+{
+	return clpc->gpu_power_cap && clpc->low_power_khz &&
+	       READ_ONCE(clpc->low_power) && !apple_clpc_power_limited(clpc);
 }
 
 /*
@@ -2507,6 +2517,8 @@ static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
 
 	if (lp_cap)
 		level = max(level, apple_clpc_gpu_cap_level_of(clpc, lp_cap));
+	if (apple_clpc_gpu_open_loop(clpc))
+		level = max(level, APPLE_CLPC_GPU_CAP_OPEN_LOOP_LEVEL);
 	if (ad_cap)
 		level = max(level,
 			    apple_clpc_adapter_gpu_level_of(clpc->adapter_target_mw, ad_cap));
@@ -2519,7 +2531,8 @@ static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
  * The GPU's share of a new reading's @step (see apple_clpc_gpu_power_cap()):
  * without apple,low-power-gpu-cap or outside the power-limited low-power
  * profile there is no cap; otherwise the cap starts at the target, and a step
- * down goes to the GPU while it is active and above its lowest cap. Returns the step left for the CPU clusters.
+ * down goes to the GPU while it is active and above its lowest cap. Returns the
+ * step left for the CPU clusters.
  */
 static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 {
@@ -3692,11 +3705,12 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 				   clpc->clusters[i].max_khz);
 		seq_puts(s, "\n");
 		if (clpc->smc_np && clpc->low_power_khz && clpc->power_key)
-			seq_printf(s, "power key %c%c%c%c target %u mW gpu cap %u mW\n",
+			seq_printf(s, "power key %c%c%c%c target %u mW gpu cap %u mW level %u\n",
 				   (char)(clpc->power_key >> 24), (char)(clpc->power_key >> 16),
 				   (char)(clpc->power_key >> 8), (char)clpc->power_key,
 				   clpc->low_power_mw,
-				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_mw) : 0);
+				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_mw) : 0,
+				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_level) : 0);
 		if (clpc->smc_np && clpc->sustained_mw && clpc->nr_sustained_keys) {
 			seq_puts(s, "sustained keys");
 			for (i = 0; i < clpc->nr_sustained_keys; i++) {
