@@ -607,6 +607,9 @@ static void __iomem *apple_mcc_ioremap_np(struct device *dev,
 {
 	void __iomem *reg;
 
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_ioremap_np, dev, base, size);
+#endif
 	reg = ioremap_np(base, size);
 	if (!reg)
 		return NULL;
@@ -865,7 +868,7 @@ static int apple_mcc_suspend_locked(struct device *dev)
 	bool s2idle_slc;
 	int ret;
 
-	if (mcc->dcs_lp)
+	if (mcc->dcs_lp || mcc->dcs_amcc_pg)
 		return 0;
 	s2idle_slc = !via_fw && mcc->retained && mcc->s2idle_slc_off &&
 		     mcc->enabled &&
@@ -916,6 +919,12 @@ static int apple_mcc_resume_locked(struct device *dev)
 	if (mcc->dcs_lp) {
 		if (pm_suspend_via_firmware())
 			apple_mcc_t8103_enable_lp(mcc, false);
+		return 0;
+	}
+	if (mcc->dcs_amcc_pg) {
+		/* Re-apply if firmware sleep did not preserve DCS_CTL. */
+		if (pm_suspend_via_firmware() && mcc->dcs_pg_active)
+			apple_mcc_dcs_pg_enable(mcc, false);
 		return 0;
 	}
 	if (!mcc->sleep_disabled)
