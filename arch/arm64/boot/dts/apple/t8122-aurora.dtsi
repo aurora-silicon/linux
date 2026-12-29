@@ -551,12 +551,19 @@
 			};
 
 			pmp_report_venc_sys: report@9 {
+				/*
+				 * AVE, soc-device record 13 (id 10, flags 0x1);
+				 * SOC-DEV-DVFS 0x110 + 7, VENC-AVE-VMAX level 2.
+				 */
 				compatible = "apple,t8122-pmp-v2-report-entry",
 					     "apple,t6000-pmp-v2-report-entry";
 				reg = <0x9>;
 				label = "pmp-venc-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_venc_sys>;
+				apple,soc-device-record;
+				apple,dvfs = <0x117 2>;
+				apple,no-ack;
 			};
 
 			pmp_report_avd_sys: report@a {

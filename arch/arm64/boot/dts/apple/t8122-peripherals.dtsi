@@ -447,8 +447,9 @@
 			     <AIC_IRQ 697 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 696 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
-				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
-		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
+				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
+				<&pmp_report_venc_sys>;
+		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
 		iommus = <&dart_ave0 0>, <&dart_ave1 0>;
 		status = "okay";
 	};
