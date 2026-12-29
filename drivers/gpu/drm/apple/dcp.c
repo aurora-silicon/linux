@@ -11195,9 +11195,9 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only
  * unless opaque-X is verified for the build. The T6050, T8152 (J804),
- * T8122 (J615) and T6030 panels blend X as alpha too while offering XRGB
- * (linux#4453, linux#7914) and are verified to accept A352 0x4f on firmware
- * 27.2.
+ * T8122 (J615) and T6030 panels, and T8142 external processors, blend X as
+ * alpha too while offering XRGB (linux#4453, linux#7914, linux#8483) and
+ * are verified to accept A352 0x4f on firmware 27.2.
  * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
  * opt-in per verified chip.
  */
@@ -14743,6 +14743,7 @@ static int dcp_s2r_ext_start(struct apple_dcp *dcp, bool cycled)
 		WRITE_ONCE(dcp->t8132_release_late, false);
 		dcp->dptxport[0].release_owed = false;
 	}
+	iomfb_opaque_x_restarted(dcp);
 	return dcp_s2r_ext_rtkit_wake(dcp, control, cycled);
 }
 
@@ -19719,6 +19720,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 	.s2r_indexed_layouts = ARRAY_SIZE(dcp_s2r_t8142_ext),
 	.ext_holds_int_pipe = true,
 	.typec_route_after_phy = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /*
