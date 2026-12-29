@@ -3,8 +3,10 @@
 /* Copyright 2026 Aurora Silicon */
 
 #include <linux/align.h>
-#include <linux/unaligned.h>
+#include <linux/of.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/unaligned.h>
 #include <kunit/visibility.h>
 
 #include "dcp-link.h"
@@ -888,27 +890,14 @@ static bool iomfbep_cb_video_range_h17p(struct apple_dcp *dcp, int tag,
 	return true;
 }
 
-struct dcp_h17p_get_data_prop_req {
-	char obj[4];
-	char key[0x40];
-	__le32 length;
-	u8 data_null;
-	u8 length_null;
-	u8 padding[2];
-} __packed;
 static_assert(sizeof(struct dcp_h17p_get_data_prop_req) == 0x4c);
-
-struct dcp_h17p_get_data_prop_resp {
-	u8 data[0xc00];
-	__le32 length;
-} __packed;
 static_assert(sizeof(struct dcp_h17p_get_data_prop_resp) == 0xc04);
 
-static bool trampoline_get_data_prop_v27(struct apple_dcp *dcp, int tag,
-					void *out, void *in)
+VISIBLE_IF_KUNIT bool
+dcp_v27_get_data_prop(struct device_node *np,
+		      struct dcp_h17p_get_data_prop_resp *resp,
+		      const struct dcp_h17p_get_data_prop_req *req)
 {
-	const struct dcp_h17p_get_data_prop_req *req = in;
-	struct dcp_h17p_get_data_prop_resp *resp = out;
 	const struct property *prop;
 	u32 cap = min_t(u32, le32_to_cpu(req->length), sizeof(resp->data));
 
@@ -916,12 +905,28 @@ static bool trampoline_get_data_prop_v27(struct apple_dcp *dcp, int tag,
 	    strnlen(req->key, sizeof(req->key)) == sizeof(req->key))
 		return true;
 
-	prop = of_find_property(dcp->dev->of_node, req->key, NULL);
-	if (!prop || prop->length < 0 || prop->length > cap)
+	prop = of_find_property(np, req->key, NULL);
+	if (!prop && str_has_prefix(req->key, "power-lut-")) {
+		char prefixed[sizeof("apple,") - 1 + sizeof(req->key)];
+
+		snprintf(prefixed, sizeof(prefixed), "apple,%s", req->key);
+		prop = of_find_property(np, prefixed, NULL);
+	}
+	if (!prop || prop->length < 0 || prop->length > cap ||
+	    (prop->length && !prop->value))
 		return true;
-	memcpy(resp->data, prop->value, prop->length);
-	resp->length = cpu_to_le32(prop->length);
+
+	if (!(req->data_null & 1) && prop->length)
+		memcpy(resp->data, prop->value, prop->length);
+	if (!(req->length_null & 1))
+		resp->length = cpu_to_le32(prop->length);
 	return true;
+}
+
+static bool trampoline_get_data_prop_v27(struct apple_dcp *dcp, int tag,
+					 void *out, void *in)
+{
+	return dcp_v27_get_data_prop(dcp->dev->of_node, out, in);
 }
 
 struct dcp_allocate_buffer_req_v27 {

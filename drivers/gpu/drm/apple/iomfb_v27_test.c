@@ -2087,6 +2087,285 @@ static void v27_rt_bw_short_slot_test(struct kunit *test)
 }
 
 /*
+ * D400 resolves firmware power-lut-* lookups against bootloader-forwarded
+ * apple,power-lut-* DT properties while keeping exact matches primary and
+ * refusing to map unrelated keys to apple,* Linux DT properties.
+ */
+static void v27_get_data_prop_power_lut_test(struct kunit *test)
+{
+	static const u8 lut_x[4] = { 0x0d, 0x00, 0x00, 0x00 };
+	static const u8 lut_y[4] = { 0x01, 0x00, 0x00, 0x00 };
+	static const u8 lut_yindex[4] = { 0x64, 0x00, 0x00, 0x00 };
+	static const u8 clock_ids[8] = { 0x00, 0x00, 0x01, 0x54, 0x00, 0x00, 0x01, 0x94 };
+	static const u8 direct_val[4] = { 0x11, 0x22, 0x33, 0x44 };
+	static const u8 prefixed_val[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
+	u8 lut_xindex[52], lut_table[52];
+	struct property props[8];
+	struct device_node node = {};
+	struct dcp_h17p_get_data_prop_req req;
+	struct dcp_h17p_get_data_prop_resp *resp;
+	unsigned int i;
+
+	resp = kunit_kzalloc(test, sizeof(*resp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, resp);
+
+	for (i = 0; i < sizeof(lut_xindex); i++) {
+		lut_xindex[i] = i;
+		lut_table[i] = 0x80 + i;
+	}
+
+	props[0] = (struct property) {
+		.name = "apple,power-lut-data-x",
+		.length = sizeof(lut_x),
+		.value = (void *)lut_x,
+		.next = &props[1],
+	};
+	props[1] = (struct property) {
+		.name = "apple,power-lut-data-y",
+		.length = sizeof(lut_y),
+		.value = (void *)lut_y,
+		.next = &props[2],
+	};
+	props[2] = (struct property) {
+		.name = "apple,power-lut-data-xindex",
+		.length = sizeof(lut_xindex),
+		.value = lut_xindex,
+		.next = &props[3],
+	};
+	props[3] = (struct property) {
+		.name = "apple,power-lut-data-yindex",
+		.length = sizeof(lut_yindex),
+		.value = (void *)lut_yindex,
+		.next = &props[4],
+	};
+	props[4] = (struct property) {
+		.name = "apple,power-lut-data-lut",
+		.length = sizeof(lut_table),
+		.value = lut_table,
+		.next = &props[5],
+	};
+	props[5] = (struct property) {
+		.name = "apple,clock-ids",
+		.length = sizeof(clock_ids),
+		.value = (void *)clock_ids,
+		.next = &props[6],
+	};
+	props[6] = (struct property) {
+		.name = "power-lut-shadow",
+		.length = sizeof(direct_val),
+		.value = (void *)direct_val,
+		.next = &props[7],
+	};
+	props[7] = (struct property) {
+		.name = "apple,power-lut-shadow",
+		.length = sizeof(prefixed_val),
+		.value = (void *)prefixed_val,
+	};
+	node.properties = &props[0];
+
+	/* All five ADT power-lut-* keys resolve via apple,power-lut-*. */
+	{
+		static const struct {
+			const char *key;
+			const u8 *expected;
+			u32 len;
+		} cases[] = {
+			{ "power-lut-data-x", lut_x, sizeof(lut_x) },
+			{ "power-lut-data-y", lut_y, sizeof(lut_y) },
+			{ "power-lut-data-yindex", lut_yindex, sizeof(lut_yindex) },
+		};
+
+		for (i = 0; i < ARRAY_SIZE(cases); i++) {
+			memset(&req, 0, sizeof(req));
+			memcpy(req.obj, "VORP", 4);
+			strscpy(req.key, cases[i].key, sizeof(req.key));
+			req.length = cpu_to_le32(sizeof(resp->data));
+			memset(resp, 0, sizeof(*resp));
+
+			KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+			KUNIT_EXPECT_EQ(test, le32_to_cpu(resp->length), cases[i].len);
+			KUNIT_EXPECT_MEMEQ(test, resp->data, cases[i].expected, cases[i].len);
+		}
+	}
+
+	/* 52-byte power-lut-data-xindex and power-lut-data-lut transfers. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-data-xindex", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memset(resp, 0, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(resp->length), (u32)sizeof(lut_xindex));
+	KUNIT_EXPECT_MEMEQ(test, resp->data, lut_xindex, sizeof(lut_xindex));
+
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-data-lut", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memset(resp, 0, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(resp->length), (u32)sizeof(lut_table));
+	KUNIT_EXPECT_MEMEQ(test, resp->data, lut_table, sizeof(lut_table));
+
+	/* Unprefixed exact property takes precedence over apple, fallback. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-shadow", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memset(resp, 0, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(resp->length), (u32)sizeof(direct_val));
+	KUNIT_EXPECT_MEMEQ(test, resp->data, direct_val, sizeof(direct_val));
+
+	/* Absent optional power-lut-* property leaves an empty reply. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-vbatt-cur-nominal", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memset(resp, 0, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(resp->length), 0U);
+
+	/* Non-power-lut-* key must not match an apple,* Linux DT property. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "clock-ids", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memset(resp, 0, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(resp->length), 0U);
+	KUNIT_EXPECT_EQ(test, resp->data[0], 0);
+}
+
+/* D400 rejects bad scopes, unterminated keys, oversized properties and respects null flags. */
+static void v27_get_data_prop_bounds_test(struct kunit *test)
+{
+	static const u8 lut_x[4] = { 0x0d, 0x00, 0x00, 0x00 };
+	struct property props[4];
+	struct device_node node = {};
+	struct dcp_h17p_get_data_prop_req req;
+	struct dcp_h17p_get_data_prop_resp *resp, *sentinel;
+
+	resp = kunit_kzalloc(test, sizeof(*resp), GFP_KERNEL);
+	sentinel = kunit_kzalloc(test, sizeof(*sentinel), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, resp);
+	KUNIT_ASSERT_NOT_NULL(test, sentinel);
+
+	props[0] = (struct property) {
+		.name = "apple,power-lut-data-x",
+		.length = sizeof(lut_x),
+		.value = (void *)lut_x,
+		.next = &props[1],
+	};
+	props[1] = (struct property) {
+		.name = "apple,power-lut-oversize",
+		.length = sizeof(resp->data) + 1,
+		.value = (void *)lut_x,
+		.next = &props[2],
+	};
+	props[2] = (struct property) {
+		.name = "apple,power-lut-null-val",
+		.length = sizeof(lut_x),
+		.value = NULL,
+		.next = &props[3],
+	};
+	props[3] = (struct property) {
+		.name = "apple,power-lut-empty",
+		.length = 0,
+		.value = NULL,
+	};
+	node.properties = &props[0];
+
+	memset(sentinel, 0x5a, sizeof(*sentinel));
+
+	/* Wrong scope writes nothing. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "NOPE", 4);
+	strscpy(req.key, "power-lut-data-x", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memcpy(resp, sentinel, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_MEMEQ(test, resp, sentinel, sizeof(*resp));
+
+	/* Unterminated key writes nothing. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	memset(req.key, 'a', sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memcpy(resp, sentinel, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_MEMEQ(test, resp, sentinel, sizeof(*resp));
+
+	/* Capacity smaller than property length writes nothing. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-data-x", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(lut_x) - 1);
+	memcpy(resp, sentinel, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_MEMEQ(test, resp, sentinel, sizeof(*resp));
+
+	/* Property larger than resp->data is rejected even with huge req->length. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-oversize", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data) * 2);
+	memcpy(resp, sentinel, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_MEMEQ(test, resp, sentinel, sizeof(*resp));
+
+	/* NULL device_node writes nothing. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-data-x", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memcpy(resp, sentinel, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(NULL, resp, &req));
+	KUNIT_EXPECT_MEMEQ(test, resp, sentinel, sizeof(*resp));
+
+	/* data_null suppresses payload copy while still reporting length. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-data-x", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	req.data_null = 1;
+	memcpy(resp, sentinel, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(resp->length), (u32)sizeof(lut_x));
+	KUNIT_EXPECT_MEMEQ(test, resp->data, sentinel->data, sizeof(lut_x));
+
+	/* length_null suppresses length write while still copying payload. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-data-x", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	req.length_null = 1;
+	memcpy(resp, sentinel, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_MEMEQ(test, resp->data, lut_x, sizeof(lut_x));
+	KUNIT_EXPECT_EQ(test, resp->length, sentinel->length);
+
+	/* Non-zero property with NULL value is ignored without faulting. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-null-val", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memcpy(resp, sentinel, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_MEMEQ(test, resp, sentinel, sizeof(*resp));
+
+	/* Zero-length property reports length 0 without touching resp->data. */
+	memset(&req, 0, sizeof(req));
+	memcpy(req.obj, "VORP", 4);
+	strscpy(req.key, "power-lut-empty", sizeof(req.key));
+	req.length = cpu_to_le32(sizeof(resp->data));
+	memcpy(resp, sentinel, sizeof(*resp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_get_data_prop(&node, resp, &req));
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(resp->length), 0U);
+	KUNIT_EXPECT_MEMEQ(test, resp->data, sentinel->data, sizeof(lut_x));
+}
+
+/*
  * The HDMI PQ element goes through SDR first only on a 27.x HDMI link that
  * is not settled or lost its mode, and only when PQ is asked for.
  */
@@ -5458,6 +5737,8 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_rt_bw_doorbell_reply_test),
 	KUNIT_CASE(v27_rt_bw_malformed_test),
 	KUNIT_CASE(v27_rt_bw_short_slot_test),
+	KUNIT_CASE(v27_get_data_prop_power_lut_test),
+	KUNIT_CASE(v27_get_data_prop_bounds_test),
 	KUNIT_CASE(v27_idle_failed_submit_unwind_test),
 	KUNIT_CASE(v27_idle_unwind_preserves_outer_callback_and_pin_test),
 	KUNIT_CASE(v27_replay_late_completion_test),
