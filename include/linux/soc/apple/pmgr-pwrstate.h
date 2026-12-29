@@ -16,6 +16,9 @@ int apple_pmgr_ps_cycle(struct device_node *np);
 int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on);
 int apple_pmgr_ps_set_auto_pm(struct device *consumer, bool enable);
 int apple_pmgr_ps_set_sleep_driver_owned(struct device *domain_dev);
+int apple_pmgr_ps_set_sleep_driver_owned_node(struct device_node *np);
+int apple_pmgr_ps_resume_deferred(struct device *domain_dev);
+int apple_pmgr_ps_resume_deferred_node(struct device_node *np);
 /*
  * Power off (child first) or on (parent first) the chain of
  * apple,consumer-switched power states that starts at @consumer's power
@@ -45,6 +48,21 @@ static inline int apple_pmgr_ps_set_auto_pm(struct device *consumer, bool enable
 }
 
 static inline int apple_pmgr_ps_set_sleep_driver_owned(struct device *domain_dev)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_pmgr_ps_set_sleep_driver_owned_node(struct device_node *np)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_pmgr_ps_resume_deferred(struct device *domain_dev)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_pmgr_ps_resume_deferred_node(struct device_node *np)
 {
 	return -EOPNOTSUPP;
 }
