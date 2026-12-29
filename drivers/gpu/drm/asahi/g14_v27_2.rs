@@ -208,73 +208,19 @@ impl FirmwareWait {
 }
 
 use crate::pmgr::{
+    clpc_ceiling,
     pmgr_gpu_busy_get,
     pmgr_gpu_busy_put,
     pmgr_gpu_tracking_start,
     pmgr_gpu_tracking_stop,
+    ClpcCap, //
 };
-
-extern "C" {
-    fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void)
-        -> core::ffi::c_int;
-    fn asahi_clpc_gpu_set_active(gpu: *mut core::ffi::c_void, active: bool);
-    fn asahi_clpc_gpu_power_cap_level(gpu: *mut core::ffi::c_void,
-                                      max_level: *mut core::ffi::c_uint) -> core::ffi::c_uint;
-    fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
-}
 
 /// Reports an idle/busy edge of the GPU to the PMP memory-floor governor
 /// (`apple,cpu-memory-floor`), a no-op on a machine without one.
 fn pmp_floor_gpu_activity(busy: bool) {
     // SAFETY: Callable in any context but NMI; takes no GPU state.
     unsafe { kernel::bindings::apple_pmp_floor_gpu_activity(busy) };
-}
-
-/// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
-/// offers the cap (`apple,low-power-gpu-cap` with a Low Power mode ceiling). The runtime reports
-/// when work is in flight, which is when the cap may step down, and holds the firmware's
-/// performance ceiling at the cap's level (`g14_v27_2_abi::clpc_ceiling`).
-struct ClpcCap(core::ptr::NonNull<core::ffi::c_void>);
-
-// SAFETY: the provider's leaf spinlock and READ_ONCE/WRITE_ONCE serialize every access; the
-// reference has its own lifetime, independent of the provider device.
-unsafe impl Send for ClpcCap {}
-// SAFETY: as above; shared access never changes the reference's lifetime.
-unsafe impl Sync for ClpcCap {}
-
-impl ClpcCap {
-    /// The cap, `None` without one, or `EPROBE_DEFER` while its provider has not probed.
-    fn get(dev: &device::Device) -> Result<Option<Self>> {
-        let mut out = core::ptr::null_mut();
-        // SAFETY: a live platform device and a writable result; C returns an owned reference,
-        // or NULL when the GPU has no CLPC cap.
-        let ret = unsafe { asahi_clpc_gpu_get(dev.as_raw().cast(), &mut out) };
-        if ret == ENODEV.to_errno() {
-            return Ok(None);
-        }
-        kernel::error::to_result(ret)?;
-        Ok(core::ptr::NonNull::new(out).map(Self))
-    }
-
-    fn set_active(&self, active: bool) {
-        // SAFETY: the reference returned by get is live until Drop.
-        unsafe { asahi_clpc_gpu_set_active(self.0.as_ptr(), active) };
-    }
-
-    /// The cap's reduction level and its maximum (0 when uncapped).
-    fn level(&self) -> (u32, u32) {
-        let mut max_level: core::ffi::c_uint = 0;
-        // SAFETY: the reference is live and `max_level` is writable.
-        let level = unsafe { asahi_clpc_gpu_power_cap_level(self.0.as_ptr(), &mut max_level) };
-        (level, max_level)
-    }
-}
-
-impl Drop for ClpcCap {
-    fn drop(&mut self) {
-        // SAFETY: releases exactly the reference returned by get (clearing its activity).
-        unsafe { asahi_clpc_gpu_put(self.0.as_ptr()) };
-    }
 }
 
 /// The ASC control page and Fender operating-point page, kept mapped until the firmware is stopped.
@@ -1220,7 +1166,7 @@ impl State {
         let Some(clpc) = &self.clpc else { return; };
         let (level, max_level) = clpc.level();
         let top = self.root.top_pstate();
-        let ceiling = g14_v27_2_abi::clpc_ceiling(top, level, max_level).min(top);
+        let ceiling = clpc_ceiling(top, level, max_level).min(top);
         if ceiling == self.perf_ceiling {
             return;
         }

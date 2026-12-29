@@ -2038,24 +2038,8 @@ pub(crate) const fn perf_index(name: &str) -> usize {
 
 /// The Globals performance ceilings (G14G offsets), in hundredths of a performance state: the
 /// arbiter caps its choice at each (`perf_reason` 7, 6 and 0). The root sets all three to the
-/// top state; the host lowers them together for the low-power GPU cap ([`clpc_ceiling`]).
+/// top state; the host lowers them together for the low-power GPU cap (`pmgr::clpc_ceiling`).
 pub(crate) const GLOBALS_PERF_CEILINGS: [usize; 3] = [0x88, 0x8c, 0x98];
-
-/// The performance-state ceiling for the CLPC low-power GPU cap's reduction `level` of
-/// `max_level` (`apple_clpc_gpu_power_cap_level()`): `top` at level 0 (no cap), state 1 (the
-/// lowest powered state; state 0 is off) at `max_level`, evenly in between, rounded to the
-/// nearest state. The same steps as the G16 backend's ceiling for that cap.
-pub(crate) const fn clpc_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
-    let top = if top == 0 { 1 } else { top };
-    if level == 0 || max_level == 0 {
-        return top;
-    }
-    if level >= max_level {
-        return 1;
-    }
-    let drop = (level * (top - 1) + max_level / 2) / max_level;
-    if top - drop < 1 { 1 } else { top - drop }
-}
 
 /// What limited the arbiter's choice (`reason`, `util_reason`, `cap_reason`): the codes the
 /// arbiter stores with each candidate, named by the word they come from in G14G offsets. 0 is
@@ -2174,27 +2158,6 @@ pub(crate) fn target_hz(target: u32, hz: impl Fn(u32) -> u64) -> u64 {
 #[cfg_attr(test, allow(dead_code))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn clpc_ceiling_steps_from_the_top_to_state_one() {
-        // No cap, or a provider without levels: the top state, as the root sets it.
-        assert_eq!(clpc_ceiling(8, 0, 6), 8);
-        assert_eq!(clpc_ceiling(8, 3, 0), 8);
-        // The nine-row T8112 table (top state 8): 7 states of headroom over 6 levels.
-        let steps: [u32; 7] = core::array::from_fn(|level| clpc_ceiling(8, level as u32, 6));
-        assert_eq!(steps, [8, 7, 6, 4, 3, 2, 1]);
-        // Monotonic, never 0 (off) and never above the top, on every table size.
-        for top in 1..=10 {
-            let mut last = top;
-            for level in 0..=8 {
-                let ceiling = clpc_ceiling(top, level, 6);
-                assert!(ceiling >= 1 && ceiling <= last);
-                last = ceiling;
-            }
-            assert_eq!(clpc_ceiling(top, 6, 6), 1);
-        }
-        assert_eq!(clpc_ceiling(0, 0, 6), 1);
-    }
 
     #[test]
     fn clpc_ceilings_are_the_words_the_root_sets() {
