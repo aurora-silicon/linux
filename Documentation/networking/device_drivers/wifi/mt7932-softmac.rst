@@ -31,6 +31,16 @@ a changed module, restart the Mac.
 When the chip fails, the host resets the radio again. Nothing names this
 driver on the new device, so the normal one binds.
 
+Leaving a network
+-----------------
+
+Frames that wait in the chip still need the key of the connection, and without
+it the chip would send them in the clear. So when the station leaves, the
+driver waits up to two seconds for the chip to give every frame back, and takes
+the key away last. If frames stay, it resets the radio, and the normal driver
+has it from then on. That can happen when the access point disappears in the
+middle of an upload. The kernel log says so then.
+
 Listening
 ---------
 
