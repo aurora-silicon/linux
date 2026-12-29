@@ -7,9 +7,9 @@
  * writes to the hardware. Each list names only registers that are known to
  * be safe to read:
  *
- *  - memory cache controller (T8112, T6000): the carveout bounds and enables
- *    of plane 0 and the cache status of every plane. The boot loader reads
- *    exactly these registers on every boot of these SoCs.
+ *  - memory cache controller (T8112): the carveout bounds and enables of
+ *    plane 0 and the cache status of every plane. The boot loader reads
+ *    exactly these registers on every boot of this SoC.
  *  - SPMI sideband (T8112): the bus and queue fault counters. These are
  *    plain 32-bit counters; the interrupt status and acknowledge words of
  *    the window are left out, since clearing them takes a write.
