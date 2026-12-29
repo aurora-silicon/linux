@@ -1348,6 +1348,32 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	}
 }
 
+/*
+ * Map a cluster's current frequency to a 0..100 percent level for quartile
+ * selection. Several Apple Silicon clusters have hardware minimum OPPs at or
+ * above 25% of their top frequency (for example T8140 E 816/2424 MHz, T8132 E
+ * 900/2892 MHz, T6040/T6041 E 1020/2592 and P 1260/4512 MHz, and T8152 E
+ * 972/2940 and P/M 1440/4788 MHz), which would otherwise leave quartile 0
+ * unreachable at minimum clock. Treat a cluster running at or below its
+ * hardware minimum OPP (@min_freq = policy->cpuinfo.min_freq) as level 0
+ * (quartile 0), unless it is a single-OPP cluster (@min_freq >= @max_freq) or
+ * a frequency cap (@policy_max = policy->max) pins it to that minimum.
+ */
+static unsigned int apple_clpc_cluster_level(unsigned int cur,
+					     unsigned int min_freq,
+					     unsigned int policy_max,
+					     unsigned int max_freq)
+{
+	if (!max_freq)
+		return 0;
+	if (min_freq && cur <= min_freq &&
+	    min_freq < policy_max && min_freq < max_freq)
+		return 0;
+	if (cur >= max_freq)
+		return 100;
+	return div64_u64((u64)cur * 100, max_freq);
+}
+
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 				      struct apple_clpc_cluster *cl)
 {
@@ -1359,8 +1385,11 @@ static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 	policy = apple_clpc_cluster_policy_get(cl);
 	if (policy) {
 		down_read(&policy->rwsem);
-		if (!policy_is_inactive(policy) && policy->cpuinfo.max_freq)
-			level = READ_ONCE(policy->cur) * 100 / policy->cpuinfo.max_freq;
+		if (!policy_is_inactive(policy))
+			level = apple_clpc_cluster_level(READ_ONCE(policy->cur),
+							 policy->cpuinfo.min_freq,
+							 policy->max,
+							 policy->cpuinfo.max_freq);
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
 	}
@@ -5025,9 +5054,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 };
 
 /*
- * T6040: DCS states 0-5 on rail 0, fabric states 0-2 on rail 1. No cluster
- * runs below a quarter of its maximum (P 1260 of 4512 MHz, E 1020 of
- * 2592 MHz), so the first column only completes the table. A busy cluster
+ * T6040: DCS states 0-5 on rail 0, fabric states 0-2 on rail 1. Both clusters'
+ * minimum OPPs sit above a quarter of their maximum (P 1260 of 4512 MHz, E
+ * 1020 of 2592 MHz), so apple_clpc_cluster_level() maps minimum-clock work to
+ * the first column (DCS 1 / fabric 0) unless capped to min_freq. A busy cluster
  * in the upper half asks for the top states. With the floor held at DCS 5
  * and fabric 2 the CPUs read 237-242 GB/s at 135 ns DRAM latency, against
  * 41 GB/s and 314 ns at 0 and 0. The second column is provisional until the
