@@ -1821,7 +1821,9 @@ ASAHI_TESTS = {
     't6041-sleep-apcie-auto-tests.py': [([], PASS),
                                         (['--ref', '403bd959de3818734301c445d1b524a853caa348'], KILL)]
         + mutations('--mutation', ('no-save-wake', 'no-clk-wake', 'no-clear-poll',
-                                   'wrong-order', 'wake-gp-order', 'forget-auto'), []),
+                                   'wrong-order', 'wake-gp-order', 'forget-auto',
+                                   'no-dcs-pg-restore', 'dcs-pg-after-auto',
+                                   'no-dcs-pg-readback'), []),
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't604x-uart0-pd-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-serial0-pd', 'disable-ps-uart0'),

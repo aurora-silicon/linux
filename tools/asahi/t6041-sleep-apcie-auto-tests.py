@@ -51,6 +51,35 @@ MUTATIONS = {
     ),
     "wake-gp-order": (GP_PARENT + GP_CHILD, GP_CHILD + GP_PARENT),
     "forget-auto": ("\t\t\t__set_bit(i, s->ps_auto_pending);\n", ""),
+    "no-dcs-pg-restore": ("\tt6041_dcs_pg_restore(s);\n", ""),
+    "dcs-pg-after-auto": (
+        "\tt6041_mcc_active(s);\n"
+        "\tt6041_dcs_pg_restore(s);\n"
+        "\ts->mcc_restore_pending = false;\n"
+        "\tfor (i = s->n_restore; i-- > 0;) {\n"
+        "\t\tvoid __iomem *reg = s->ps_restore[i];\n"
+        "\n"
+        "\t\tif (!__test_and_clear_bit(i, s->ps_auto_pending))\n"
+        "\t\t\tcontinue;\n"
+        "\t\twritel((readl(reg) & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |\n"
+        "\t\t       (s->ps_pre[i] & PS_AUTO_STATE) | PS_AUTO_ENABLE, reg);\n"
+        "\t}\n",
+        "\tt6041_mcc_active(s);\n"
+        "\ts->mcc_restore_pending = false;\n"
+        "\tfor (i = s->n_restore; i-- > 0;) {\n"
+        "\t\tvoid __iomem *reg = s->ps_restore[i];\n"
+        "\n"
+        "\t\tif (!__test_and_clear_bit(i, s->ps_auto_pending))\n"
+        "\t\t\tcontinue;\n"
+        "\t\twritel((readl(reg) & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |\n"
+        "\t\t       (s->ps_pre[i] & PS_AUTO_STATE) | PS_AUTO_ENABLE, reg);\n"
+        "\t}\n"
+        "\tt6041_dcs_pg_restore(s);\n",
+    ),
+    "no-dcs-pg-readback": (
+        "\t\t\t(void)readl(s->dcs[i] + DCS_CTL_OFF);\n",
+        "",
+    ),
 }
 
 
@@ -102,6 +131,9 @@ def main() -> int:
     # The historical APCIe negative control predates the memory preparation step.
     if not args.ref or "t6041_prepare_commit(" in src:
         actual.append("#define TEST_MEMORY_PREPARE")
+        if re.search(r"(?m)^[\w *\t]+\bt6041_dcs_pg_restore\s*\(", src):
+            actual.append("#define TEST_DCS_PG_RESTORE")
+            actual.append(function(src, "t6041_dcs_pg_restore"))
         for name in ("t6041_prepare_memory", "t6041_prepare_commit", "t6041_ps_restore"):
             actual.append(function(src, name))
 
