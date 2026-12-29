@@ -1967,8 +1967,10 @@ static int mt_hif_suspend(struct mt7932 *m)
 		if (ret)
 			dev_warn(&m->pdev->dev, "scan still retiring at the sleep: %d\n", ret);
 	}
-	/* A country that is just being loaded: all of it, or the firmware holds a half. */
-	if (mt_sta_enabled(m))
+	/* A country that is just being loaded: all of it, or the firmware holds a half.
+	 * A start that failed early has no such work yet.
+	 */
+	if (mt_sta_enabled(m) && m->sta)
 		flush_work(&m->startup_work);
 	mutex_lock(&m->command_mutex);
 	mt_wow_arm(m);
@@ -2421,7 +2423,8 @@ static struct notifier_block mt_take_nb = { .notifier_call = mt_take_notify };
 /* Without take=1 this binds to a radio that already names it, and else to nothing. */
 static int __init mt_soft_init(void)
 {
-	struct pci_dev *pdev;
+	struct pci_dev *pdev = NULL;
+	bool other;
 	int ret;
 
 	ret = bus_register_notifier(&pci_bus_type, &mt_take_nb);
@@ -2434,12 +2437,20 @@ static int __init mt_soft_init(void)
 	}
 	if (!take)
 		return 0;
-	pdev = pci_get_device(PCI_VENDOR_ID_MEDIATEK, 0x7932, NULL);
-	if (pdev && pdev->dev.driver != &mt_driver.driver) {
+	do {
+		pdev = pci_get_device(PCI_VENDOR_ID_MEDIATEK, 0x7932, pdev);
+	} while (pdev && !mt_is_radio(&pdev->dev));
+	if (!pdev)
+		return 0;
+	device_lock(&pdev->dev);
+	other = pdev->dev.driver != &mt_driver.driver;
+	if (other)
+		dev_info(&pdev->dev, "taking the radio from %s\n", dev_driver_string(&pdev->dev));
+	device_unlock(&pdev->dev);
+	if (other) {
 		/* The host stops both functions of the radio, resets it and finds them again,
 		 * as after a sleep that went wrong. The firmware is loaded anew.
 		 */
-		dev_info(&pdev->dev, "taking the radio from %s\n", dev_driver_string(&pdev->dev));
 		mt_take_until = jiffies + 10 * HZ;
 		/* Set here only, and this runs once for each time the module is loaded. */
 		atomic_set_release(&mt_taking, 1);
