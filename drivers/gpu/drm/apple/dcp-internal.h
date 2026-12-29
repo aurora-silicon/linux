@@ -1592,9 +1592,12 @@ struct apple_dcp {
 	bool pmp_req_crtc_on;
 
 	/* Firmware 27 internal-panel static-frame idle cache ("replay") */
+#define DCP_V27_IDLE_MAX_RETIRED	3U
 	spinlock_t v27_idle_lock;
 	struct delayed_work v27_idle_cache_work;
 	struct drm_gem_dma_object *v27_idle_obj;
+	struct drm_gem_dma_object *v27_idle_retired_objs[DCP_V27_IDLE_MAX_RETIRED];
+	unsigned int v27_idle_retired_cnt;
 	size_t v27_idle_obj_size;
 	struct dcp_surface v27_idle_pending_surf;
 	struct dcp_rect v27_idle_pending_src;
@@ -1614,6 +1617,7 @@ struct apple_dcp {
 	u32 v27_idle_state;
 	u32 v27_idle_mem_total;
 	u32 v27_idle_swap_id;
+	u32 v27_idle_surf_id;
 	u8 v27_idle_uses_host;
 	unsigned int v27_idle_fences;
 	bool v27_idle_method_set;

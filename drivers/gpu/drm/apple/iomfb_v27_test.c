@@ -4542,10 +4542,13 @@ static void v27_idle_edr_skip_test(struct kunit *test)
 }
 
 /*
- * While firmware keeps surface ID 2 pinned, idle cache must not reuse it for a
- * different pixel format (e.g. BGRA -> L10R at the same 32-bpp size), color
- * tag, origin or geometry. Once D581 releases the pin, re-registration with
- * the new format or reallocated backing size succeeds cleanly.
+ * While firmware keeps surface ID 2 pinned, idle cache must never reuse a
+ * pinned surface ID or backing object for a different pixel format, color tag,
+ * origin or geometry. Instead it rotates to a fresh surface ID with a newly
+ * allocated backing buffer (keeping prior pinned objects alive until D581 or
+ * reset), up to DCP_V27_IDLE_MAX_RETIRED transitions. Once the retired budget
+ * is full, further descriptor changes skip safely until D581 or reset releases
+ * the pins and resets surface IDs back to 2.
  */
 static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 {
@@ -4554,7 +4557,7 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	struct dcp_surface *surf = kunit_kzalloc(test, sizeof(*surf), GFP_KERNEL);
 	struct dcp_rect shifted_dst = { .y = 64, .w = 64, .h = 64 };
 	struct dcp_rect shorter_rect = { .w = 64, .h = 48 };
-	struct drm_gem_dma_object *orig_obj;
+	struct drm_gem_dma_object *orig_obj, *l10r_obj, *hdr_obj, *notch_obj;
 	size_t orig_size;
 
 	KUNIT_ASSERT_NOT_NULL(test, surf);
@@ -4569,56 +4572,91 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_registered);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_reg_valid);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_idle_obj);
+	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 2U);
 	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 1ULL);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_retired_cnt, 0U);
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
 	orig_obj = dcp->v27_idle_obj;
 	orig_size = dcp->v27_idle_obj_size;
 
-	/* Identical BGRA 64x64 descriptor can still re-enter while pinned. */
+	/* Identical BGRA 64x64 descriptor reuses surface ID 2 without rotating. */
 	t->saw_swap_submit = false;
 	v27_idle_test_present_static(t);
 	v27_replay_drive_submit(t);
 	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 2U);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, orig_obj);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_retired_cnt, 0U);
 	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 2ULL);
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
 
-	/* Same-size 10-bit L10R format change must NOT reuse pinned surface ID 2. */
+	/*
+	 * Explicit firmware rejection of a rotated surface ID rolls back to
+	 * surface ID 2 and orig_obj without consuming a retired slot.
+	 */
 	*surf = v27_test_surf;
 	surf->format = DCP_FORMAT_L10R;
 	t->saw_swap_submit = false;
+	t->reject_submit_ret = 1;
 	iomfb_v27_idle_cache_on_present(dcp, surf, &v27_test_rect, &v27_test_rect, true);
 	iomfb_v27_idle_cache_on_displayed(dcp);
-	v27_idle_test_trigger_worker(dcp);
-	flush_work(&dcp->iomfb.work);
-	flush_work(&t->ack_work);
-	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+	v27_replay_drive_submit(t);
+	t->reject_submit_ret = 0;
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 3U);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, orig_obj);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_surf_id, 2U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_retired_cnt, 0U);
 	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 2ULL);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
-	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, orig_obj);
 
-	/* Colorspace/transfer tag change must NOT reuse pinned surface ID 2. */
+	/* Rotation 1: 10-bit L10R rotates to surface ID 3 and retains orig_obj. */
+	t->saw_swap_submit = false;
+	iomfb_v27_idle_cache_on_present(dcp, surf, &v27_test_rect, &v27_test_rect, true);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	v27_replay_drive_submit(t);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 3U);
+	KUNIT_EXPECT_EQ(test, t->submit_surf.format, DCP_FORMAT_L10R);
+	KUNIT_EXPECT_PTR_NE(test, dcp->v27_idle_obj, orig_obj);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_retired_cnt, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_retired_objs[0], orig_obj);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 3ULL);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	l10r_obj = dcp->v27_idle_obj;
+
+	/* Rotation 2: colorspace/transfer tag change rotates to surface ID 4. */
 	*surf = v27_test_surf;
 	surf->colorspace = DCP_COLORSPACE_BT2020;
 	surf->xfer_func = DCP_XFER_FUNC_PQ;
 	t->saw_swap_submit = false;
 	iomfb_v27_idle_cache_on_present(dcp, surf, &v27_test_rect, &v27_test_rect, true);
 	iomfb_v27_idle_cache_on_displayed(dcp);
-	v27_idle_test_trigger_worker(dcp);
-	flush_work(&dcp->iomfb.work);
-	flush_work(&t->ack_work);
-	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+	v27_replay_drive_submit(t);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 4U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_retired_cnt, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_retired_objs[1], l10r_obj);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 4ULL);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	hdr_obj = dcp->v27_idle_obj;
 
-	/* Shifted dst_rect.y (notch origin change) must NOT reuse pinned surface ID 2. */
+	/* Rotation 3: shifted dst_rect.y (notch origin change) rotates to surface ID 5. */
 	t->saw_swap_submit = false;
 	iomfb_v27_idle_cache_on_present(dcp, &v27_test_surf, &v27_test_rect,
 					&shifted_dst, true);
 	iomfb_v27_idle_cache_on_displayed(dcp);
-	v27_idle_test_trigger_worker(dcp);
-	flush_work(&dcp->iomfb.work);
-	flush_work(&t->ack_work);
-	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+	v27_replay_drive_submit(t);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 5U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_retired_cnt, DCP_V27_IDLE_MAX_RETIRED);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_retired_objs[2], hdr_obj);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 5ULL);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	notch_obj = dcp->v27_idle_obj;
 
-	/* Smaller surface (needed < v27_idle_obj_size) must NOT reuse pinned surface ID 2. */
+	/* Retired budget full: further descriptor change skips safely without freeing. */
 	*surf = v27_test_surf;
 	surf->height = 48;
 	surf->buf_size = 48 * 256;
@@ -4632,14 +4670,17 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	flush_work(&dcp->iomfb.work);
 	flush_work(&t->ack_work);
 	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
-	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, orig_obj);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, notch_obj);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_retired_cnt, DCP_V27_IDLE_MAX_RETIRED);
 
-	/* D581 release clears the pin and registered descriptor, allowing L10R. */
+	/* D581 release clears pins, frees retired buffers on next idle, and resets ID to 2. */
 	dcpep_cb_idle_surface_release_v27(dcp, 581, NULL, NULL);
 	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_registered);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_dma_pinned);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_reg_valid);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_surf_id, 0U);
 
 	*surf = v27_test_surf;
 	surf->format = DCP_FORMAT_L10R;
@@ -4648,10 +4689,12 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	v27_replay_drive_submit(t);
 	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 2U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_retired_cnt, 0U);
 	KUNIT_EXPECT_EQ(test, t->submit_surf.format, DCP_FORMAT_L10R);
 	KUNIT_EXPECT_EQ(test, t->submit_surf.has_comp, 1U);
 	KUNIT_EXPECT_EQ(test, t->submit_surf.planes[0].tile_size, 4U);
-	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 3ULL);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 6ULL);
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
 
 	/*
@@ -4672,9 +4715,10 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	v27_replay_drive_submit(t);
 	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 2U);
 	KUNIT_EXPECT_EQ(test, t->submit_surf.format, DCP_FORMAT_AhGR);
 	KUNIT_EXPECT_GT(test, dcp->v27_idle_obj_size, orig_size);
-	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 4ULL);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 7ULL);
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
 
 	dcpep_cb_idle_surface_release_v27(dcp, 581, NULL, NULL);
@@ -4690,9 +4734,10 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	v27_replay_drive_submit(t);
 	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 2U);
 	KUNIT_EXPECT_EQ(test, t->submit_surf.height, 48U);
 	KUNIT_EXPECT_LT(test, dcp->v27_idle_obj_size, orig_size);
-	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 5ULL);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 8ULL);
 	drm_framebuffer_put(&t->replay_fb);
 }
 
