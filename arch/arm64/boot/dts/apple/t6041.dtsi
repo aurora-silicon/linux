@@ -697,6 +697,28 @@
 	};
 
 	/*
+	 * Temperature voltage margin of the SoC, DCS (DRAM), display, GPU and
+	 * AFR rails (ADT /arm-io/pmgr reg[41] 0x502900000 for the five +0x250
+	 * blocks and reg[54] 0x288e80000 for the three +0x3e0 blocks; pmgr
+	 * carries soc-tvm, dcs-tvm, disp-tvm, disp2-tvm, gfx-tvm and afr-tvm).
+	 * iBoot loads the lookup tables and leaves the blocks disabled.
+	 */
+	tvm: voltage-controller@502900000 {
+		compatible = "apple,t6041-tvm";
+		reg = <0x5 0x02900000 0x0 0x254>,
+		      <0x5 0x02908000 0x0 0x254>,
+		      <0x5 0x02910000 0x0 0x254>,
+		      <0x5 0x02918000 0x0 0x254>,
+		      <0x5 0x02920000 0x0 0x254>,
+		      <0x2 0x88e94000 0x0 0x3e4>,
+		      <0x2 0x88e94400 0x0 0x3e4>,
+		      <0x2 0x88e95000 0x0 0x3e4>;
+		reg-names = "soc", "dcs0", "dcs1", "disp", "disp2",
+			    "gfx0", "gfx1", "afr";
+		nonposted-mmio;
+	};
+
+	/*
 	 * Suspend-to-RAM at EL2 through aura's S2R mailbox; without the mailbox
 	 * it stays out. On for every T6041 board: each board tree wires its own
 	 * apple,apcie and apple,atc-phys.
