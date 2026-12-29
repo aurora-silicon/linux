@@ -1225,6 +1225,58 @@ static void apple_pcie_t8140_arm_axi2af_gating_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(base + APPLE_PCIE_AXI2AF_EN1), 0x5a5a0003U);
 }
 
+static void apple_pcie_t8140_appclk_cg_test(struct kunit *test)
+{
+	struct apple_pcie *pcie;
+	struct apple_pcie_port *port;
+	u32 *port_regs, *phy_regs;
+	const u32 boot_appclk = PORT_APPCLK_EN | PORT_APPCLK_CGDIS | BIT(20);
+
+	KUNIT_EXPECT_TRUE(test, t8140_hw.retain_clocks);
+	KUNIT_EXPECT_TRUE(test, t8140_hw.allow_appclk_cg);
+	KUNIT_EXPECT_TRUE(test, t6050_hw.retain_clocks);
+	KUNIT_EXPECT_FALSE(test, t6050_hw.allow_appclk_cg);
+
+	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pcie);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	port_regs = kunit_kcalloc(test, (PORT_APPCLK + sizeof(u32)) / sizeof(u32),
+				  sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port_regs);
+	phy_regs = kunit_kcalloc(test, 4, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, phy_regs);
+
+	port->pcie = pcie;
+	port->base = (__force void __iomem *)port_regs;
+	port->phy = (__force void __iomem *)phy_regs;
+
+	/* T8140 clears PORT_APPCLK_CGDIS while keeping retain_clocks PHY policy. */
+	pcie->hw = &t8140_hw;
+	writel(boot_appclk, port->base + PORT_APPCLK);
+	writel(0, port->phy + PHY_LANE_CFG);
+
+	apple_pcie_port_enable_cg(pcie, port);
+	KUNIT_EXPECT_EQ(test, readl(port->base + PORT_APPCLK),
+			boot_appclk & ~PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, readl(port->phy + PHY_LANE_CFG), 0U);
+
+	/* Repeated call is idempotent. */
+	apple_pcie_port_enable_cg(pcie, port);
+	KUNIT_EXPECT_EQ(test, readl(port->base + PORT_APPCLK),
+			boot_appclk & ~PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, readl(port->phy + PHY_LANE_CFG), 0U);
+
+	/* Other retain_clocks controllers (e.g. T6050) remain untouched. */
+	pcie->hw = &t6050_hw;
+	writel(boot_appclk, port->base + PORT_APPCLK);
+	writel(0, port->phy + PHY_LANE_CFG);
+
+	apple_pcie_port_enable_cg(pcie, port);
+	KUNIT_EXPECT_EQ(test, readl(port->base + PORT_APPCLK), boot_appclk);
+	KUNIT_EXPECT_EQ(test, readl(port->phy + PHY_LANE_CFG), 0U);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
 #ifdef CONFIG_BLOCK
@@ -1252,6 +1304,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_t6050_cold_timings_test),
 	KUNIT_CASE(apple_pcie_t8140_link_pm_test),
 	KUNIT_CASE(apple_pcie_t8140_arm_axi2af_gating_test),
+	KUNIT_CASE(apple_pcie_t8140_appclk_cg_test),
 	{}
 };
 

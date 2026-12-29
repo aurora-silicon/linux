@@ -215,8 +215,9 @@ static const struct hw_info t8132_hw = {
 
 /*
  * T8140 uses the newer port register layout and a SID-indexed RID table.
- * Keep the PHY and application clock policy established by the bootloader;
- * runtime clock gating has not been qualified on this controller.
+ * Keep the PHY and refclk policy established by the bootloader (retain_clocks),
+ * while allowing PORT_APPCLK_CGDIS to be cleared at cold-boot port setup to
+ * match post-sleep cold init.
  */
 static const struct hw_info t8140_hw = {
 	.port_msiaddr		= PORT_T602X_MSIADDR,
@@ -228,6 +229,7 @@ static const struct hw_info t8140_hw = {
 	.pwren_on_ms		= 150,
 	.sid_indexed_rid2sid	= true,
 	.retain_clocks		= true,
+	.allow_appclk_cg	= true,
 	.root_bus_only		= true,
 	.arm_axi2af_on_probe	= true,
 };
@@ -3277,8 +3279,21 @@ put_dart:
 static void apple_pcie_port_enable_cg(struct apple_pcie *pcie,
 				      struct apple_pcie_port *port)
 {
-	if (pcie->hw->retain_clocks)
+	if (pcie->hw->retain_clocks) {
+		if (pcie->hw->allow_appclk_cg && !pcie->hw->tunneled) {
+			u32 old = apple_pcie_port_readl(port, PORT_APPCLK);
+			u32 new;
+
+			if (old & PORT_APPCLK_CGDIS)
+				rmw_clear(PORT_APPCLK_CGDIS,
+					  port->base + PORT_APPCLK);
+			new = apple_pcie_port_readl(port, PORT_APPCLK);
+			if (pcie->dev)
+				dev_dbg(pcie->dev, "%pOF: appclk cg: %#x->%#x\n",
+					port->np, old, new);
+		}
 		return;
+	}
 
 	if (port->no_refclk_gating) {
 		if (pcie->hw->port_refclk)

@@ -239,6 +239,8 @@ struct hw_info {
 	u32 pwren_on_ms;
 	bool sid_indexed_rid2sid;
 	bool retain_clocks;
+	/* Clear PORT_APPCLK_CGDIS at port setup even when retain_clocks is set. */
+	bool allow_appclk_cg;
 	bool adopt_link;
 	bool root_bus_only;
 	bool tunneled;
