@@ -853,6 +853,9 @@ static inline u64 mt7932_sta_watch_left(u64 heard, u64 now)
 /* Data that comes closer together than this belongs together, and so many are a load. */
 #define MT7932_STA_SPARSE_NS	(3 * MT7932_STA_QUIET_NS / 10)
 #define MT7932_STA_LOAD		4
+/* So many frames of a class within 100 ms can go out together, which needs an agreement. */
+#define MT7932_STA_DENSE	32
+#define MT7932_STA_DENSE_NS	(MT7932_STA_QUIET_NS / 10)
 /* Not more often, or an even beat of a few frames could hide every copy of a key frame. */
 #define MT7932_STA_ROOM_NS	(5 * MT7932_STA_QUIET_NS / 2)
 #define MT7932_STA_AGAIN_NS	(5 * MT7932_STA_QUIET_NS)
@@ -864,8 +867,66 @@ struct mt7932_sta_run {
 	u64 single;		/* the same, for a first frame. 0 after the login */
 	unsigned int frames;	/* so many came close together, 4 and more are a load */
 	u32 had;		/* the classes, from us and to us, that have had their room */
+	u8 again[8];		/* so often for another try of the firmware, by TID */
+	u64 refused;		/* a try that got none, 0 when there is none */
+	u64 since;		/* our frames of that class are counted from here */
+	u8 refused_tid, sent;	/* its class, and so many since then */
 	bool open;		/* made for the present ones */
 };
+
+/* The agreements have ended, and so each class may have its room once more. */
+static inline void mt7932_sta_run_anew(struct mt7932_sta_run *r)
+{
+	r->had = 0;
+	memset(r->again, 0, sizeof(r->again));
+	r->refused = 0;
+}
+
+/* A block ack frame, from its category on, came to us instead of the firmware. True if there
+ * has to be room for the next one. The firmware ends an agreement after 5 s when the frames
+ * of the class go out one by one, a ping a second as well as 50 of voice, and asks anew at
+ * the next one. Such a class does without. If it had room every time, the AP's key message
+ * could fall into it.
+ */
+static inline bool mt7932_sta_run_back(struct mt7932_sta_run *r, const u8 *p, size_t length,
+				       u64 now)
+{
+	u8 *again, tid;
+
+	if (length < 7 || p[1] != 1)	/* not an answer to the firmware's request */
+		return true;
+	tid = p[5] >> 2 & 7;
+	again = &r->again[tid];
+	if (*again >= 2) {
+		r->refused = now;
+		r->refused_tid = tid;
+		r->since = now;
+		r->sent = 0;
+		return false;
+	}
+	(*again)++;
+	return true;
+}
+
+/* One frame of ours. When a class that went without has a load after all, the time of the
+ * firmware's last try, so that the next one finds room. Otherwise 0.
+ */
+static inline u64 mt7932_sta_run_sent(struct mt7932_sta_run *r, unsigned int tid, u64 now)
+{
+	u64 at = r->refused;
+
+	if (!at || tid != r->refused_tid)
+		return 0;
+	if (now - r->since >= MT7932_STA_DENSE_NS) {
+		r->since = now;
+		r->sent = 0;
+	}
+	if (++r->sent < MT7932_STA_DENSE)
+		return 0;
+	r->again[tid] = 0;
+	r->refused = 0;
+	return at;
+}
 
 /* One frame of data, the last one was at @active. @class is its TID, plus 16 when it comes
  * from the AP. True if listening has to make room.
@@ -878,7 +939,7 @@ static inline bool mt7932_sta_run_data(struct mt7932_sta_run *r, u64 active, u64
 		r->open = false;
 	}
 	if (!mt7932_sta_left(active, MT7932_STA_KEEP_NS, now))
-		r->had = 0;
+		mt7932_sta_run_anew(r);
 	if (r->frames < MT7932_STA_LOAD)
 		r->frames++;
 	if (r->had & BIT(class & 31))

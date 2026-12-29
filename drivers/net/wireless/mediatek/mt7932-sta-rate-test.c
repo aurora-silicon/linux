@@ -609,6 +609,92 @@ static void block_ack_retry(struct kunit *test)
 	}
 }
 
+/* A quiet class beside a load: the firmware asks for it every 5 s, and gets its room twice. */
+static void quiet_class(struct kunit *test)
+{
+	u8 answer[9] = { 3, 1, 7, 0, 0, 6 << 2 | 2 }, other[9] = { 3, 1, 7, 0, 0, 0 << 2 | 2 };
+	const u8 ask[9] = { 3, 0, 7, 6 << 2 | 2 }, end[6] = { 3, 2, 0, 0x60 };
+	const u64 start = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
+	struct mt7932_sta_run r = {};
+	unsigned int i, rooms = 0;
+
+	for (i = 0; i < 100; i++)
+		rooms += mt7932_sta_run_back(&r, answer, sizeof(answer), start);
+	KUNIT_EXPECT_EQ(test, rooms, 2);
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_back(&r, other, sizeof(other), start));
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_back(&r, ask, sizeof(ask), start));
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_back(&r, end, sizeof(end), start));
+	for (i = 0; i < 7; i++)
+		KUNIT_EXPECT_TRUE(test, mt7932_sta_run_back(&r, answer, i, start));
+	/* It has a load after all, as when a download follows single pings. */
+	for (i = 0; i < 50; i++)
+		KUNIT_EXPECT_EQ(test, mt7932_sta_run_sent(&r, 0, start + i * NSEC_PER_MSEC), 0);
+	/* 50 of voice in a second aren't a load. */
+	for (i = 0; i < 3000; i += 20)
+		KUNIT_EXPECT_EQ(test, mt7932_sta_run_sent(&r, 6, start + i * NSEC_PER_MSEC), 0);
+	for (i = 3100; i < 3100 + MT7932_STA_DENSE - 1; i++)
+		KUNIT_EXPECT_EQ(test, mt7932_sta_run_sent(&r, 6, start + i * NSEC_PER_MSEC), 0);
+	KUNIT_EXPECT_EQ(test, mt7932_sta_run_sent(&r, 6, start + i * NSEC_PER_MSEC), start);
+	KUNIT_EXPECT_EQ(test, mt7932_sta_run_sent(&r, 6, start + i * NSEC_PER_MSEC), 0);
+	for (i = 0, rooms = 0; i < 100; i++)
+		rooms += mt7932_sta_run_back(&r, answer, sizeof(answer), start);
+	KUNIT_EXPECT_EQ(test, rooms, 2);
+	/* Not by itself, only after quiet or with a new key. */
+	mt7932_sta_run_data(&r, start, start + 100 * ms, 0);
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_back(&r, answer, sizeof(answer), start));
+	mt7932_sta_run_data(&r, start, start + 4100 * ms, 0);
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_back(&r, answer, sizeof(answer), start));
+}
+
+/* The firmware as it was measured: it asks for an agreement at a frame, not again within 5 s,
+ * and ends one after 5 s without a load. It gets the answer only while there's room. A minute
+ * of single frames, every @gap ms, then an upload.
+ */
+static void pings_then_load(struct kunit *test)
+{
+	static const unsigned int gaps[] = { 5, 20, 700, 1000, 1100, 1700, 3000 };
+	const u8 answer[9] = { 3, 1, 7, 0, 0, 0 << 2 | 2 };
+	const u64 start = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
+	unsigned int i, at;
+
+	for (i = 0; i < ARRAY_SIZE(gaps); i++) {
+		struct mt7932_sta_run r = { .burst = start, .open = true };
+		u64 now, again, late, active = start, back = 0, asked = 0, stands = 0;
+		unsigned int deaf = 0, took = 0;
+
+		for (at = 1; at < 75000; at++) {
+			now = start + at * ms;
+			if (at < 60000 ? !(at % gaps[i]) : true) {
+				mt7932_sta_run_data(&r, active, now, 0);
+				late = mt7932_sta_run_sent(&r, 0, now);
+				if (late)
+					back = late;
+				active = now;
+				if (!stands && (!asked || now - asked >= 5000 * ms)) {
+					asked = now;
+					if (mt7932_sta_listen_left(active, &r, back, 1, 0, true, now,
+								   &again))
+						stands = now;
+					else if (mt7932_sta_run_back(&r, answer, sizeof(answer), now))
+						back = now;
+				}
+			}
+			if (stands && now - stands >= 5000 * ms) {
+				stands = at < 60000 ? 0 : now;
+			}
+			if (at > 20000 && at < 60000)
+				deaf += !!mt7932_sta_listen_left(active, &r, back, 1, 0, true, now,
+								 &again);
+			if (at >= 60000 && !stands)
+				took++;
+		}
+		kunit_info(test, "a frame every %u ms: deaf for %u of 40000 ms, agreement %u ms after the load began\n",
+			   gaps[i], deaf, took);
+		KUNIT_EXPECT_LE(test, took, 5300);
+		KUNIT_EXPECT_LE(test, deaf, 2700);
+	}
+}
+
 /* Only the numbers move, and the first ones are those of before. */
 static void other_slot(struct kunit *test)
 {
@@ -1615,6 +1701,8 @@ static struct kunit_case sta_cases[] = {
 	KUNIT_CASE(key_frames_heard),
 	KUNIT_CASE(single_and_load),
 	KUNIT_CASE(block_ack_retry),
+	KUNIT_CASE(quiet_class),
+	KUNIT_CASE(pings_then_load),
 	KUNIT_CASE(other_slot),
 	KUNIT_CASE(peer_caps),
 	KUNIT_CASE(block_ack),

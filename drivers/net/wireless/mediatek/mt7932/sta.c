@@ -719,9 +719,16 @@ static void sta_mgmt_work(struct work_struct *work)
 static void sta_traffic(struct mt7932_sta *s, u64 now, unsigned int class)
 {
 	bool room;
+	u64 back;
 
 	lockdep_assert_held(&s->m->response_lock);
 	room = mt7932_sta_run_data(&s->run, READ_ONCE(s->active), now, class);
+	back = class < 16 ? mt7932_sta_run_sent(&s->run, class, now) : 0;
+	if (back) {
+		WRITE_ONCE(s->back, back);
+		s->back_action = 1;	/* the firmware's next try */
+		room = true;
+	}
 	WRITE_ONCE(s->active, now);
 	if (READ_ONCE(s->listen_idle) && (room || !READ_ONCE(sta_listen_busy)))
 		mod_delayed_work(system_percpu_wq, &s->gap_work, 0);
@@ -3366,8 +3373,11 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 		 * we listen for, and don't be in the way then.
 		 */
 		spin_lock_irqsave(&m->response_lock, irq);
-		WRITE_ONCE(s->back, ktime_get_ns());
-		s->back_action = f.length > i + 1 ? f.data[i + 1] : 0xff;
+		if (mt7932_sta_run_back(&s->run, f.data + i, f.length - i,
+					ktime_get_ns())) {
+			WRITE_ONCE(s->back, ktime_get_ns());
+			s->back_action = f.length > i + 1 ? f.data[i + 1] : 0xff;
+		}
 		spin_unlock_irqrestore(&m->response_lock, irq);
 		if (READ_ONCE(sta_listen_busy) && READ_ONCE(s->listen_idle))
 			mod_delayed_work(system_percpu_wq, &s->gap_work, 0);
@@ -3786,7 +3796,7 @@ static int sta_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		/* The agreements ended with the old key. */
 		spin_lock_irqsave(&s->m->response_lock, flags);
 		s->key_until = 0;
-		s->run.had = 0;
+		mt7932_sta_run_anew(&s->run);
 		s->run.single = 0;
 		spin_unlock_irqrestore(&s->m->response_lock, flags);
 		synchronize_irq(pci_irq_vector(s->m->pdev, 0));
