@@ -388,8 +388,7 @@ impl Queue {
             );
             sc.started |= ring;
             if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = pub_now; }
-            let busy = !parent_retired && next_shares_split_doorbell(true, next);
-            may_defer_doorbell(true, busy, next, false)
+            may_defer_doorbell(true, !parent_retired, next, false)
         } else {
             self.fw.published_or_lost(
                 self.fw.submit_sksm_m5_compute_and_work(
@@ -1181,9 +1180,7 @@ impl Queue {
             let next = cmds.get(ci + 1);
             db.publish(
                 DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(false, false), prio },
-                may_defer_doorbell(
-                    true, rend_busy && next_shares_split_doorbell(false, next), next, false,
-                ),
+                may_defer_doorbell(true, rend_busy, next, false),
             );
         } else if j813 {
             shim::dsb_st();
