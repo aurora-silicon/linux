@@ -332,6 +332,7 @@ struct apple_pcie {
 	unsigned long		t6050_parked;
 	/* Parked ports whose registers a firmware sleep has taken: not even their root port answers */
 	unsigned long		t6050_cold_lost;
+	bool			managed_pinned;
 	/* Ports back up whose functions are still to be looked for, and whose root port is restored */
 	unsigned long		t6050_rescan;
 	unsigned long		t6050_rp_restored;
@@ -417,6 +418,7 @@ struct apple_pcie {
 #define MAX_AUX_PERST 3
 
 struct apple_pcie_port {
+	bool sleep_transition;
 	raw_spinlock_t		lock;
 	raw_spinlock_t		irq_lock;
 	struct apple_pcie	*pcie;
@@ -425,6 +427,9 @@ struct apple_pcie_port {
 	void __iomem		*phy;
 	/* PERST# of a conventional or adopted port with a single reset line. */
 	struct gpio_desc	*perst;
+	/* Adopted endpoint, reset only for recovery after loss of power. */
+	struct gpio_desc	*resume_perst;
+	u32			refclk_to_perst_us;
 	struct irq_domain	*domain;
 	struct list_head	entry;
 	unsigned long		*sid_map;

@@ -175,8 +175,50 @@ static const struct platform_suspend_ops *suspend_ops __maybe_unused;
 static suspend_state_t entered = PM_SUSPEND_ON;
 static int enter_error, saved_errno = 1;
 
-static int enter_state(suspend_state_t state)
+struct platform_s2idle_ops {
+	int (*suspend_mem)(int (*enter)(void));
+	int (*enter_mem)(int (*suspend_devices)(void));
+};
+
+static const struct platform_s2idle_ops *s2idle_ops, *managed_owner;
+static DEFINE_MUTEX(system_transition_mutex);
+static int (*managed_select)(void);
+static const char *mem_sleep_states[PM_SUSPEND_MAX];
+static suspend_state_t mem_sleep_current, mem_sleep_default;
+#define smp_load_acquire(ptr) (*(ptr))
+/* Single-threaded fixture for managed owner and label publication. */
+#define smp_store_release(ptr, value) (*(ptr) = (value))
+#define TEST_NONE 0
+static int pm_test_level;
+static bool cxl_active;
+
+static bool cxl_mem_active(void) { return cxl_active; }
+
+static bool mutex_trylock(struct mutex *lock)
 {
+	if (lock->held)
+		return false;
+	mutex_guard_take(lock);
+	return true;
+}
+
+static void mutex_unlock(struct mutex *lock) { mutex_guard_release(&lock); }
+
+static unsigned int lock_system_sleep(void)
+{
+	mutex_guard_take(&system_transition_mutex);
+	return 0;
+}
+
+static void unlock_system_sleep(unsigned int flags)
+{
+	assert(!flags);
+	mutex_unlock(&system_transition_mutex);
+}
+
+static int enter_state(suspend_state_t state, bool managed)
+{
+	assert(system_transition_mutex.held == managed);
 	entered = state;
 	return enter_error;
 }
@@ -385,6 +427,54 @@ static void sleep_as_at(suspend_state_t state, suspend_state_t expect, const cha
 	printf("ok - %s\n", why);
 }
 
+static int managed_suspend(int (*enter)(void))
+{
+	assert(system_transition_mutex.held);
+	return enter();
+}
+
+static int managed_select_test(void) { return 0; }
+
+static void check_managed_suspend(void)
+{
+	static const struct platform_s2idle_ops ops = {
+		.suspend_mem = managed_suspend,
+		.enter_mem = managed_suspend,
+	};
+
+	s2idle_ops = &ops;
+	mem_sleep_default = PM_SUSPEND_MAX;
+	mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	assert(!suspend_set_managed_mem(&ops, managed_select_test));
+	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	managed_owner = NULL;
+	mem_sleep_states[PM_SUSPEND_MEM] = NULL;
+	mem_sleep_current = PM_SUSPEND_MEM;
+	assert(suspend_set_managed_mem(&ops, managed_select_test) == -EBUSY);
+	assert(!managed_owner && !mem_sleep_states[PM_SUSPEND_MEM]);
+
+	/* mem_sleep_default=deep already selected deep before driver probe. */
+	mem_sleep_default = PM_SUSPEND_MEM;
+	assert(!suspend_set_managed_mem(&ops, managed_select_test));
+	assert(managed_owner == &ops && managed_select == managed_select_test);
+	assert(mem_sleep_current == PM_SUSPEND_MEM);
+	assert(mem_sleep_states[PM_SUSPEND_MEM] == mem_sleep_labels[PM_SUSPEND_MEM]);
+	s2idle_ops = NULL;
+	entered = PM_SUSPEND_ON;
+	assert(pm_suspend(PM_SUSPEND_MEM) == -EBUSY);
+	s2idle_ops = &ops;
+	cxl_active = true;
+	assert(pm_suspend(PM_SUSPEND_MEM) == -EBUSY);
+	cxl_active = false;
+	pm_test_level = 1;
+	assert(pm_suspend(PM_SUSPEND_MEM) == -EBUSY);
+	pm_test_level = TEST_NONE;
+	assert(entered == PM_SUSPEND_ON && !system_transition_mutex.held);
+	assert(pm_suspend(PM_SUSPEND_MEM) == 0);
+	assert(entered == PM_SUSPEND_TO_IDLE && !system_transition_mutex.held);
+	s2idle_ops = managed_owner = NULL;
+}
+
 int main(void)
 {
 	static const struct apple_sleep_soc t8132 = { .apcie_ports_host = true };
@@ -399,6 +489,8 @@ int main(void)
 	struct device port = { .name = "501ac0000.cio" };
 	struct apple_cio acio = { .current_cable_info = 0x1 };
 	struct apple_sleep s = { .soc = &other, .dev = &sleep_dev };
+
+	check_managed_suspend();
 
 	/* A platform without the callback: deep stays deep. */
 	suspend_ops = &other_ops;

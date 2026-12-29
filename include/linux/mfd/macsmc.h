@@ -125,6 +125,8 @@ struct apple_smc {
 	bool ap_notified;
 	/* Told of a coming sleep, and not yet of its end. */
 	bool sleep_warned;
+	bool managed_warned;
+	bool managed_cio_used;
 	/* Told over the ordinary lane that the AP sleeps: an event now has to end the sleep. */
 	bool sleep_told;
 	/* Notifications taken out of the outbox. */

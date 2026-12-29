@@ -47,7 +47,8 @@ pmp = (root / "drivers/soc/apple/pmp-t8103.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
 
-functions = {name: function(core, name) for name in ("pm_suspend",)}
+functions = {name: function(core, name) for name in
+             ("suspend_set_managed_mem", "enter_managed_mem", "pm_suspend")}
 functions |= {
     name: function(sleep, name)
     for name in (

@@ -1948,6 +1948,25 @@ unsafe extern "C" fn sleep_commit_stop(data: *mut c_void) -> c_int {
     c.commit_error()
 }
 
+pub(crate) fn gpu_managed() -> bool {
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    // SAFETY: Reads a flag latched across device prepare and complete.
+    unsafe { bindings::apple_sleep_gpu_managed() }
+    #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+    { false }
+}
+
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+unsafe extern "C" fn managed_stop(data: *mut c_void) -> c_int {
+    // SAFETY: Only the single-CPU terminal restart path may invoke the real stop.
+    if unsafe { bindings::apple_sleep_gpu_terminal() } {
+        // SAFETY: The same registered SleepCommit stays live until reset.
+        unsafe { sleep_commit_stop(data) }
+    } else {
+        EBUSY.to_errno()
+    }
+}
+
 pub(crate) fn sleep_commit_prepare(
     dev: *mut bindings::device,
     flags: u32,
@@ -1958,7 +1977,7 @@ pub(crate) fn sleep_commit_prepare(
     #[cfg(CONFIG_APPLE_SOC_SLEEP)]
     {
         // SAFETY: Reads global sleep-driver commit capability.
-        if !unsafe { bindings::apple_sleep_commit_stops_coprocs() }
+        if !gpu_managed() && !unsafe { bindings::apple_sleep_commit_stops_coprocs() }
             || !stage_a_supported(dev, flags, peers)
         {
             return Err(EOPNOTSUPP);
@@ -2057,7 +2076,7 @@ pub(crate) fn sleep_commit_prepare(
         let ret = unsafe {
             bindings::apple_sleep_coproc_register_first(
                 dev,
-                Some(sleep_commit_stop),
+                Some(if gpu_managed() { managed_stop } else { sleep_commit_stop }),
                 raw.cast::<c_void>(),
             )
         };
