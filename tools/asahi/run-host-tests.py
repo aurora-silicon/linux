@@ -1842,7 +1842,8 @@ ASAHI_TESTS = {
     't8103-j313-thermal-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
                                    'wrong-sensor-index', 'drop-sustainable-power',
-                                   'drop-integral-tc', 'wrong-e-cap',
+                                   'drop-integral-tc', 'wrong-polling-delay',
+                                   'wrong-polling-delay-passive', 'wrong-e-cap',
                                    'spill-other-board', 'drop-soc-die-passive',
                                    'drop-soc-die-hot', 'wrong-soc-die-limits',
                                    'inverted-soc-die-limits'),
