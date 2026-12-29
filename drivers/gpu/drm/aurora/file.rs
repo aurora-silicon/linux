@@ -491,6 +491,14 @@ const fn shrinker_count_pages(
     }
 }
 
+/// Whether `IdleShrinker::scan` asks the Classic scrub work to trim idle render pools: only when
+/// the scan fell short of `target`. `trigger_idle_scratch_reclaim` does this for SKSM, and Tier 3
+/// has no pool work to ask.
+#[inline]
+const fn shrinker_trims_classic_pools(spec: &ChipSpec, freed: u64, target: u64) -> bool {
+    freed < target && spec.is_classic()
+}
+
 /// Frees the render pool of the first of `vms` that has submitted nothing for `idle`, or tells
 /// when to look again. Walks the list in place, as `IdleShrinker::scan` does: with a reference of
 /// its own, the work item could be left to free a VM, and with it the firmware it runs for.
@@ -650,6 +658,10 @@ impl IdleShrinker {
             )
             .0
         };
+        if shrinker_trims_classic_pools(owner.fw.spec(), total_freed, target) {
+            /* Only queues the scrub work, which frees the pools outside reclaim. */
+            let _ = owner.fw.request_pressure_shrink();
+        }
         let pages = total_freed / PAGE_SIZE as u64;
         if pages == 0 {
             SHRINK_STOP
@@ -1896,6 +1908,30 @@ mod tests {
             shrinker_preserved_target(64 * MIB, 0, 0, true, 1024 * MIB),
             64 * MIB
         );
+    }
+
+    #[test]
+    fn test_shrinker_trims_classic_pools_on_shortfall() {
+        const TARGET: u64 = 256 * PAGE_SIZE as u64;
+        let (mut classic, mut tier3, mut sksm) = (0, 0, 0);
+        for spec in crate::chip::CHIPS.iter() {
+            let trims = |freed| shrinker_trims_classic_pools(spec, freed, TARGET);
+
+            // A scan that met its target never trims, on any chip.
+            assert!(!trims(TARGET) && !trims(TARGET + 1));
+            // One that fell short trims on Classic chips only.
+            assert_eq!(trims(0), spec.is_classic());
+            assert_eq!(trims(TARGET - 1), spec.is_classic());
+
+            if spec.is_classic() {
+                classic += 1;
+            } else if spec.is_tier3() {
+                tier3 += 1;
+            } else {
+                sksm += 1;
+            }
+        }
+        assert!(classic != 0 && tier3 != 0 && sksm != 0);
     }
 
     #[test]
