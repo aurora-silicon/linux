@@ -75,6 +75,34 @@ static void sta_chan_records_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mt7932_sta_grant(body, 16, 0, 36, 3, &ms), 0);
 }
 
+/* A key is there with its flag and its cipher, and gone with neither. A dead chip is neither. */
+static void sta_key_shown_test(struct kunit *test)
+{
+	static const u8 ciphers[] = { 4, 11, 12 };	/* CCMP, GCMP, GCMP-256 */
+	const u32 k0 = BIT(25);
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(ciphers); i++) {
+		u32 k2 = ciphers[i] << 16;
+
+		for (j = 0; j < ARRAY_SIZE(ciphers); j++)
+			KUNIT_EXPECT_EQ(test, mt7932_sta_key_shown(k0, k2, ciphers[j]), i == j);
+		KUNIT_EXPECT_TRUE(test, mt7932_sta_key_shown(k0 | 0x1234, k2 | 0xffc0ffff, ciphers[i]));
+		KUNIT_EXPECT_FALSE(test, mt7932_sta_key_shown(0, k2, ciphers[i]));
+		KUNIT_EXPECT_FALSE(test, mt7932_sta_key_shown(k0, 0, ciphers[i]));
+		KUNIT_EXPECT_FALSE(test, mt7932_sta_key_shown(U32_MAX, k2, ciphers[i]));
+		KUNIT_EXPECT_FALSE(test, mt7932_sta_key_shown(k0, U32_MAX, ciphers[i]));
+		KUNIT_EXPECT_FALSE(test, mt7932_sta_key_gone(0, k2));
+	}
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_key_shown(k0, 0, 0));
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_key_gone(0, 0));
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_key_gone(~k0, ~GENMASK(20, 16)));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_key_gone(k0, 0));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_key_gone(U32_MAX, U32_MAX));
+	KUNIT_EXPECT_EQ(test, MT7932_STA_WTBL_WORD(4, 2), 0x38408);
+	KUNIT_EXPECT_EQ(test, MT7932_STA_WTBL_WORD(5, 0), 0x38500);
+}
+
 static void sta_basic_set_test(struct kunit *test)
 {
 	struct mt7932_sta_chan two, five;
@@ -533,6 +561,7 @@ static struct kunit_case mt7932_sta_test_cases[] = {
 	KUNIT_CASE(sta_chan_list_test),
 	KUNIT_CASE(sta_chan_records_test),
 	KUNIT_CASE(sta_basic_set_test),
+	KUNIT_CASE(sta_key_shown_test),
 	KUNIT_CASE(sta_keepalive_test),
 	KUNIT_CASE(sta_auth_alg_test),
 	KUNIT_CASE(sta_listen_test),

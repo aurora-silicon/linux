@@ -204,6 +204,27 @@ static inline void mt7932_sta_build_peer(u8 body[200], const struct mt7932_sta_c
 	put_unaligned_le16(MT7932_STA_RATE_6M, body + 74);
 }
 
+/* What the chip's table shows of an entry's pairwise key: a flag, and the number of its
+ * cipher as in enum mt76_cipher_type. The firmware confirms a new key about 2 ms before it
+ * is there, and what is sent until then goes out in the clear. The cipher comes last. All
+ * ones come from a chip that isn't there. The keys themselves are in another table.
+ */
+#define MT7932_STA_WTBL_WORD(entry, word)	(0x38000 | (entry) << 8 | (word) << 2)
+#define MT7932_STA_WTBL_KEY	BIT(25)			/* word 0 */
+#define MT7932_STA_WTBL_CIPHER	GENMASK(20, 16)		/* word 2 */
+
+static inline bool mt7932_sta_key_shown(u32 word0, u32 word2, u8 cipher)
+{
+	return word0 != U32_MAX && word2 != U32_MAX && cipher &&
+	       word0 & MT7932_STA_WTBL_KEY &&
+	       (word2 & MT7932_STA_WTBL_CIPHER) == (u32)cipher << 16;
+}
+
+static inline bool mt7932_sta_key_gone(u32 word0, u32 word2)
+{
+	return !(word0 & MT7932_STA_WTBL_KEY) && !(word2 & MT7932_STA_WTBL_CIPHER);
+}
+
 /* The numbers of the AP's station record and of its entry in the chip's own table.
  * The firmware driver reserves two and four of them for each connection, from 1 on,
  * so the second ones are free here.

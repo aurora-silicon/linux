@@ -93,6 +93,7 @@ STA_TUNE(uint, sta_leave_ms, 1000, 0600,
 #define STA_BYE_MS	100	/* for the goodbye to leave, before the AP is forgotten */
 #define STA_ASK_MS	500	/* for the ACK of our own question, as mac80211's probe_wait_ms */
 #define STA_DRAIN_MS	500	/* for the last frames with the old key, the AP asks again after 1 s */
+#define STA_KEY_MS	100	/* for a key to come or go in the chip, 6 at most so far */
 /* hostapd sends group key message 1 at 0, 0.5, 1.5 and 2.5 s and gives up at 3.5
  * (eapol_key_timeout_first_group, eapol_key_timeout_subseq, four tries).
  */
@@ -3518,6 +3519,60 @@ static u8 sta_cipher(u32 cipher)
 	return MT_CIPHER_NONE;
 }
 
+/* command_mutex held. Wait until the chip's table has a key of the AP with this cipher, or none. */
+static int sta_wait_key(struct mt7932_sta *s, u8 cipher)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(STA_KEY_MS) + 1;
+	u8 entry = s->slot.wtbl;
+	u32 word0, word2;
+	bool last;
+
+	do {
+		last = time_after(jiffies, end);
+		word0 = mt_read(s->m, MT7932_STA_WTBL_WORD(entry, 0));
+		word2 = mt_read(s->m, MT7932_STA_WTBL_WORD(entry, 2));
+		if (cipher ? mt7932_sta_key_shown(word0, word2, cipher) :
+			     mt7932_sta_key_gone(word0, word2))
+			return 0;
+		usleep_range(100, 200);
+	} while (!last);
+	dev_warn_ratelimited(&s->m->pdev->dev, "the chip %s, not connecting\n",
+			     cipher ? "doesn't show the new key" : "still has an old key");
+	return -ETIMEDOUT;
+}
+
+/* command_mutex held. The key of a new connection is in use once the chip shows it. To be
+ * sure that it's this one, there must be none before. A key that takes the place of another
+ * can't be told apart that way: until the chip has it, it uses the old one and goes on
+ * counting, so nothing is sent in the clear and no number twice.
+ */
+static int sta_new_key(struct mt7932_sta *s, const u8 *body, size_t length, u8 cipher)
+{
+	unsigned long flags;
+	u8 none[64];
+	int ret;
+
+	if (s->key_kept) {
+		ret = sta_request(s, 0x07, body, length);
+		if (!ret)
+			msleep(20);	/* or the AP couldn't read the first frames */
+		return ret;
+	}
+	spin_lock_irqsave(&s->m->response_lock, flags);
+	WRITE_ONCE(s->hw_keys[4], MT_CIPHER_NONE);
+	spin_unlock_irqrestore(&s->m->response_lock, flags);
+	if (!mt7932_sta_key_gone(mt_read(s->m, MT7932_STA_WTBL_WORD(s->slot.wtbl, 0)),
+				 mt_read(s->m, MT7932_STA_WTBL_WORD(s->slot.wtbl, 2)))) {
+		mt7932_sta_build_key(none, 0, s->bssid, false, true, 0, MT_CIPHER_AES_CCMP,
+				     none, 16);
+		mt7932_sta_slot_key(none, &s->slot);
+		ret = sta_request(s, 0x07, none, sizeof(none)) ?: sta_wait_key(s, MT_CIPHER_NONE);
+		if (ret)
+			return ret;
+	}
+	return sta_request(s, 0x07, body, length) ?: sta_wait_key(s, cipher);
+}
+
 /* Whatever is sent under a pairwise key gets its packet number from the chip, and from
  * nowhere else: two that count would use a number twice. So a key that the chip doesn't
  * take is refused, and the connection with it. The keys for groups are for receiving
@@ -3572,7 +3627,8 @@ static int sta_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			WRITE_ONCE(*slot, MT_CIPHER_NONE);
 			spin_unlock_irqrestore(&s->m->response_lock, flags);
 		}
-		ret = sta_request(s, 0x07, body, sizeof(body));
+		ret = add ? sta_new_key(s, body, sizeof(body), cipher) :
+			    sta_request(s, 0x07, body, sizeof(body));
 		if (add && !ret)
 			WRITE_ONCE(*slot, cipher);
 		if (!add || !ret)
