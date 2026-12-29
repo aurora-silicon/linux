@@ -1738,6 +1738,7 @@ mod suite {
             pages: 0,
             directory_bytes: 0x100_0000,
             freelist_bytes: 0x4000,
+            g18_chunks: 0,
         };
         eqs!(queue::m5_render_pool_fits(&too_big) => Err(ENOMEM));
     }

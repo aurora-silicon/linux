@@ -4,6 +4,21 @@
 
 use super::*;
 
+/// Merge two M5/HAL400 render pool requirements monotonically (preserving both
+/// the maximum block count and the maximum HAL400 per-USC chunk counter).
+fn merge_m5_render_need(cur: &mut Option<PoolGeometry>, need: PoolGeometry) {
+    match cur {
+        Some(g) => {
+            let chunks = g.g18_chunks.max(need.g18_chunks);
+            if need.blocks > g.blocks {
+                *g = need;
+            }
+            g.g18_chunks = chunks;
+        }
+        None => *cur = Some(need),
+    }
+}
+
 impl Queue {
     pub(super) fn plan_fits(&self, cmd: &DecodedCmd) -> Result {
         if cmd.has_resources
@@ -65,8 +80,20 @@ impl Queue {
     }
     pub(super) fn m5_render_need(&self, cmd: &DecodedCmd) -> Result<PoolGeometry> {
         if self.spec.is_hal400() {
-            return PoolGeometry::g18(
-                hal400::DEFAULT_RENDER_BLOCKS, self.num_cores, self.fw.g18_dir_lanes(),
+            let (blocks, chunks) = if cmd.has_resources {
+                let blocks = usize::try_from(
+                    cmd.render_plan.ideal_bytes / (hal400::UMA_BLOCK_BYTES as u64),
+                )
+                .map_err(|_| EINVAL)?;
+                (
+                    blocks.max(hal400::DEFAULT_RENDER_BLOCKS),
+                    cmd.render_plan.g18.chunk_demand.max(hal400::RENDER_CHUNK_COUNTERS[1]),
+                )
+            } else {
+                (hal400::DEFAULT_RENDER_BLOCKS, hal400::RENDER_CHUNK_COUNTERS[1])
+            };
+            return PoolGeometry::g18_render(
+                blocks, chunks, self.num_cores, self.fw.g18_dir_lanes(),
             );
         }
         let plan = if cmd.has_resources { cmd.render_plan } else {
@@ -483,9 +510,7 @@ impl Queue {
                             large_m5_render = true;
                         }
                         let need = self.m5_render_need(cmd)?;
-                        if max_m5_rend.is_none_or(|g| need.blocks > g.blocks) {
-                            max_m5_rend = Some(need);
-                        }
+                        merge_m5_render_need(&mut max_m5_rend, need);
                         if cmd.has_resources
                             && cmd.render_plan.mesh_class == resources::MESH_CLASS_TASK {
                             need_m5_mesh = true;
@@ -656,9 +681,7 @@ impl Queue {
                         }
                         if is_m5 {
                             if let Ok(need) = self.m5_render_need(cmd) {
-                                if max_m5_rend.is_none_or(|m| need.blocks > m.blocks) {
-                                    max_m5_rend = Some(need);
-                                }
+                                merge_m5_render_need(&mut max_m5_rend, need);
                             }
                             if cmd.has_resources
                                 && cmd.render_plan.mesh_class == resources::MESH_CLASS_TASK {
@@ -1449,6 +1472,7 @@ impl Queue {
                 let pool = match SksmPoolLayout::for_spec(
                     self.spec, true, obj.gva, geom.blocks, self.num_cores, dir_lanes,
                 ) {
+                    Ok(p) if self.spec.is_hal400() => p.with_g18_render_chunks(geom.g18_chunks),
                     Ok(p) => p,
                     Err(e) => {
                         self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
@@ -1697,7 +1721,8 @@ impl Queue {
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, render: bool, idx: usize,
         m5_geom: Option<PoolGeometry>, blocks: usize,
     ) -> Result {
-        let (need, old_bytes) = {
+        loop {
+        let (need, old_bytes, g18_state) = {
             let mut g = self.inner.lock();
             if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
             if render {
@@ -1707,14 +1732,17 @@ impl Queue {
                 match sr {
                     Some(sr) => {
                         let old = sr.plan_pool.as_ref().map_or(0, |p| p.obj.bytes);
+                        let cur_blocks = sr.plan_pool.as_ref().map_or(0, |p| p.blocks);
+                        let cur_gva = sr.plan_pool.as_ref().map_or(0, |p| p.obj.gva);
                         if let Some(p) = sr.plan_pool.as_mut() { p.note_need(blocks); }
                         (
                             m5_geom
                                 .map_or(blocks > sr.g17p_pool_blocks(), |gm| !sr.plan_pool_holds(&gm)),
                             old,
+                            (cur_blocks, cur_gva, sr.g18_chunks),
                         )
                     }
-                    None => (false, 0),
+                    None => (false, 0, (0, 0, 0)),
                 }
             } else {
                 let sc = if idx == 0 { g.sksm_compute.as_deref_mut() } else {
@@ -1724,46 +1752,77 @@ impl Queue {
                     Some(sc) => {
                         let old = sc.grown_pool.as_ref().map_or(0, |p| p.obj.bytes);
                         if let Some(p) = sc.grown_pool.as_mut() { p.note_need(blocks); }
-                        (sc.pool_blocks() < blocks, old)
+                        (sc.pool_blocks() < blocks, old, (0, 0, 0))
                     }
-                    None => (false, 0),
+                    None => (false, 0, (0, 0, 0)),
                 }
             }
         };
         if !need { return Ok(()); }
         let allow_vacate = idx == 0;
-        let (obj, pool) = if let Some(geom) = m5_geom {
-            let req_bytes = geom.backing_bytes().unwrap_or(0) as u64;
-            let trace_err = |e: Error| {
-                self.fw.trace_pool_refused(req_bytes, blocks, old_bytes, render, idx != 0, e);
-                e
-            };
-            if render { m5_render_pool_fits(&geom).map_err(trace_err)?; }
-            let bytes = geom.backing_bytes().map_err(trace_err)? as u64;
+        let (mut pending_obj, pool, target_blocks) = if let Some(geom) = m5_geom {
             let dir_lanes = self.fw.g18_dir_lanes();
-            let pool0 = SksmPoolLayout::for_spec(
-                self.spec, render, 0, geom.blocks, self.num_cores, dir_lanes,
-            ).map_err(trace_err)?;
-            if pool0.total as u64 != bytes {
-                return Err(trace_err(EINVAL));
-            }
-            let obj = self.alloc_sksm_pool_obj(
-                ddev, render, idx, bytes, geom.blocks, pool0.table_bytes, old_bytes, allow_vacate,
-            )?;
-            let pool = match SksmPoolLayout::for_spec(
-                self.spec, render, obj.gva, geom.blocks, self.num_cores, dir_lanes,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
+            let (cur_blocks, cur_gva, cur_chunks) = g18_state;
+            let is_g18_render = render && self.spec.is_hal400();
+            let target_blocks = if is_g18_render {
+                geom.blocks.max(cur_blocks)
+            } else {
+                geom.blocks
+            };
+            let target_chunks = if is_g18_render {
+                geom.g18_chunks.max(cur_chunks)
+            } else {
+                0
+            };
+            if is_g18_render && cur_blocks >= target_blocks && cur_gva != 0 {
+                let pool = SksmPoolLayout::g18_with_blocks(
+                    true, cur_gva, cur_blocks, self.num_cores, dir_lanes,
+                )?
+                .with_g18_render_chunks(target_chunks);
+                (None, pool, target_blocks)
+            } else {
+                let geom = if is_g18_render && target_blocks != geom.blocks {
+                    PoolGeometry::g18_render(
+                        target_blocks, target_chunks, self.num_cores, dir_lanes,
+                    )?
+                } else {
+                    geom
+                };
+                let req_bytes = geom.backing_bytes().unwrap_or(0) as u64;
+                let trace_err = |e: Error| {
+                    self.fw.trace_pool_refused(
+                        req_bytes, target_blocks, old_bytes, render, idx != 0, e,
+                    );
+                    e
+                };
+                if render { m5_render_pool_fits(&geom).map_err(trace_err)?; }
+                let bytes = geom.backing_bytes().map_err(trace_err)? as u64;
+                let pool0 = SksmPoolLayout::for_spec(
+                    self.spec, render, 0, geom.blocks, self.num_cores, dir_lanes,
+                ).map_err(trace_err)?;
+                if pool0.total as u64 != bytes {
+                    return Err(trace_err(EINVAL));
+                }
+                let obj = self.alloc_sksm_pool_obj(
+                    ddev, render, idx, bytes, geom.blocks, pool0.table_bytes, old_bytes,
+                    allow_vacate,
+                )?;
+                let pool = match SksmPoolLayout::for_spec(
+                    self.spec, render, obj.gva, geom.blocks, self.num_cores, dir_lanes,
+                ) {
+                    Ok(p) if is_g18_render => p.with_g18_render_chunks(target_chunks),
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = pool.seed_tables(obj.mem()) {
                     self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
                     return Err(e);
                 }
-            };
-            if let Err(e) = pool.seed_tables(obj.mem()) {
-                self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
-                return Err(e);
+                (Some(obj), pool, target_blocks)
             }
-            (obj, pool)
         } else {
             if blocks > crate::rt::G17P_MAX_BLOCKS { return Err(EINVAL); }
             let pool0 = SksmPoolLayout::g17p_with_blocks(render, 0, blocks);
@@ -1777,9 +1836,9 @@ impl Queue {
                 self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
                 return Err(e);
             }
-            (obj, pool)
+            (Some(obj), pool, blocks)
         };
-        let mut pending_obj = Some(obj);
+        let had_alloc = pending_obj.is_some();
         let deadline =
             fence::now_ns().saturating_add(u64::from(self.wait_timeout_ms()) * 1_000_000);
         let res: Result<Option<GrownPool>> = loop {
@@ -1796,7 +1855,7 @@ impl Queue {
                     match sr {
                         Some(sr) => (
                             sr.install_render_pool_unlocked(
-                                self.vm.id, self.vm.asid(), &mut pending_obj, blocks, pool,
+                                self.vm.id, self.vm.asid(), &mut pending_obj, target_blocks, pool,
                             ),
                             slot.and_then(|s| s.latest_pending()),
                         ),
@@ -1812,7 +1871,7 @@ impl Queue {
                     match sc {
                         Some(sc) => (
                             sc.install_pool_unlocked(
-                                self.vm.id, self.vm.asid(), &mut pending_obj, blocks, pool,
+                                self.vm.id, self.vm.asid(), &mut pending_obj, target_blocks, pool,
                             ),
                             slot.and_then(|s| s.latest_pending()),
                         ),
@@ -1834,18 +1893,27 @@ impl Queue {
                 Err(e) => break Err(e),
             }
         };
-        let installed = pending_obj.is_none();
+        let installed = had_alloc && pending_obj.is_none();
         if let Some(unused) = pending_obj {
             self.vm.unmap_internal_ranges(&[(unused.gva, unused.bytes)]);
         }
-        if let Some(old) = res? { self.vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]); }
-        if installed {
-            if render && idx == 0 {
-                self.fw.note_render_pool_installed();
+        match res {
+            Ok(old) => {
+                if let Some(old) = old {
+                    self.vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
+                }
+                if installed {
+                    if render && idx == 0 {
+                        self.fw.note_render_pool_installed();
+                    }
+                    self.fw.arm_sksm_idle_shrink(Delta::from_nanos(COMPUTE_OPEN_IDLE_NS as i64));
+                }
+                return Ok(());
             }
-            self.fw.arm_sksm_idle_shrink(Delta::from_nanos(COMPUTE_OPEN_IDLE_NS as i64));
+            Err(e) if e == kernel::error::code::ESTALE && !had_alloc => continue,
+            Err(e) => return Err(e),
         }
-        Ok(())
+        }
     }
     /// Claims both engines for a submit (`[compute, render]`);
     /// [`Queue::prepare_kick_unlocked`] gives back the one it does not use. The idle shrink holds

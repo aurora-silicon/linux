@@ -731,15 +731,20 @@ mod suite {
             tile_staging_16: [4, 4, 0, 0],
             reserved: [0; 4],
         };
+        let default_bytes =
+            (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64);
         let plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &rpkt, 12));
         checks!(
             plan.stages[0].resource_flags != 0,
             plan.stages[1].resource_flags != 0,
             plan.stages[1].resource_flags != hal400::DEFAULT_RESOURCE_WORD,
-            plan.ideal_bytes <= (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64),
+            plan.ideal_bytes >= default_bytes,
+            plan.ideal_bytes <= hal400::UMA_MAX_BYTES,
+            plan.minimum_bytes <= plan.ideal_bytes,
+            plan.g18.chunk_demand >= hal400::RENDER_CHUNK_COUNTERS[1],
         );
 
-        /* Larger fragment scratch falls back to native minimum within 24 MiB pool. */
+        /* Larger fragment scratch scales the planned render pool dynamically in ideal mode. */
         let heavy = uapi::drm_aurora_g18_render_resources {
             fragment_registers_16: 128,
             fragment_scratch_bytes: 1024,
@@ -748,19 +753,20 @@ mod suite {
         let heavy_plan = ok!(hal400::plan_render_scratch_uapi(&heavy, &rpkt, 12));
         checks!(
             heavy_plan.stages[1].resource_flags != 0,
-            heavy_plan.ideal_bytes <= (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64),
+            heavy_plan.ideal_bytes > plan.ideal_bytes,
+            heavy_plan.ideal_bytes <= hal400::UMA_MAX_BYTES,
+            heavy_plan.g18.chunk_demand > plan.g18.chunk_demand,
         );
 
         /* Multi-MRT single-sample tiles up to 128 KiB and multi-layer renders. */
-        let owned_bytes =
-            (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64);
         for ssz in [16u16, 32, 64, 128] {
             let mrt_pkt = uapi::drm_aurora_pkt_render { sample_size_bytes: ssz, ..rpkt };
             let mrt_plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &mrt_pkt, 12));
             checks!(
                 mrt_plan.stages[0].resource_flags != 0,
                 mrt_plan.stages[1].resource_flags != 0,
-                mrt_plan.ideal_bytes <= owned_bytes,
+                mrt_plan.ideal_bytes >= default_bytes,
+                mrt_plan.ideal_bytes <= hal400::UMA_MAX_BYTES,
             );
         }
         let max_mrt_pkt = uapi::drm_aurora_pkt_render { sample_size_bytes: 128, ..rpkt };
@@ -772,7 +778,8 @@ mod suite {
         let heavy_mrt_plan = ok!(hal400::plan_render_scratch_uapi(&heavy_mrt, &max_mrt_pkt, 12));
         checks!(
             heavy_mrt_plan.stages[1].resource_flags != 0,
-            heavy_mrt_plan.ideal_bytes <= owned_bytes,
+            heavy_mrt_plan.ideal_bytes > heavy_plan.ideal_bytes,
+            heavy_mrt_plan.ideal_bytes <= hal400::UMA_MAX_BYTES,
         );
 
         /* Layered renders (layers >= 1) and 2x/4x MSAA with 32x16 / 16x16 utiles. */
@@ -805,7 +812,8 @@ mod suite {
                 msaa_plan.stages[0].resource_flags != 0,
                 (fs_rw & 0xffff) >= msaa_min_first,
                 (fs_rw >> 16) >= msaa_min_hdr,
-                msaa_plan.ideal_bytes <= owned_bytes,
+                msaa_plan.ideal_bytes >= default_bytes,
+                msaa_plan.ideal_bytes <= hal400::UMA_MAX_BYTES,
             );
         }
 
@@ -896,6 +904,7 @@ mod suite {
             j813: true,
             stages: plan.stages,
             g18_has_resources: true,
+            g18_usc_required: plan.g18_usc_required(),
             ..render_args(&rpkt)
         };
         let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &rargs, true);
@@ -904,6 +913,10 @@ mod suite {
         checks!(
             ta_regs.iter().any(|&(r, v)| r == 0xa5e9 && v == plan.stages[0].resource_flags),
             fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == plan.stages[1].resource_flags),
+        );
+        eqs!(
+            rd64(&ta, 0x91e) => plan.g18_usc_required()[0],
+            rd64(&fs, 0x21b8) => plan.g18_usc_required()[1],
         );
 
         /* MSAA4 + g18_has_resources programs 0xa5f1 from planned stage word (with MSAA floor). */
@@ -920,6 +933,7 @@ mod suite {
             j813: true,
             stages: msaa4_plan.stages,
             g18_has_resources: true,
+            g18_usc_required: msaa4_plan.g18_usc_required(),
             ..render_args(&msaa4_pkt)
         };
         let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &margs, true);
@@ -928,6 +942,152 @@ mod suite {
             mfs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == msaa4_plan.stages[1].resource_flags),
             mfs_regs.iter().any(|&(r, v)| r == 0x10051 && v == 0x8_0000),
         );
+    }
+
+    #[test]
+    fn test_hal400_render_pool_dynamic_sizing() {
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 1280,
+            height_px: 720,
+            layers: 1,
+            samples: 1,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            sample_size_bytes: 8,
+            vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000,
+            ..Default::default()
+        };
+        let small = uapi::drm_aurora_g18_render_resources {
+            version: 1,
+            flags: 3,
+            vertex_registers_16: 32,
+            vertex_scratch_bytes: 16,
+            vertex_staging_16: 4,
+            fragment_registers_16: 32,
+            fragment_scratch_bytes: 0,
+            fragment_staging_16: 4,
+            tile_registers_16: [0; 4],
+            tile_staging_16: [0; 4],
+            reserved: [0; 4],
+        };
+        let default_bytes =
+            (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64);
+        let small_pkt = uapi::drm_aurora_pkt_render { sample_size_bytes: 4, ..rpkt };
+        let small_plan = ok!(hal400::plan_render_scratch_uapi(&small, &small_pkt, 12));
+        checks!(
+            small_plan.ideal_bytes == default_bytes,
+            small_plan.g18.chunk_demand >= hal400::RENDER_CHUNK_COUNTERS[1],
+        );
+
+        let heavy = uapi::drm_aurora_g18_render_resources {
+            version: 1,
+            flags: 3,
+            vertex_registers_16: 48,
+            vertex_scratch_bytes: 0,
+            vertex_staging_16: 8,
+            fragment_registers_16: 128,
+            fragment_scratch_bytes: 1024,
+            fragment_staging_16: 16,
+            tile_registers_16: [16, 16, 0, 0],
+            tile_staging_16: [4, 4, 0, 0],
+            reserved: [0; 4],
+        };
+        let heavy_plan = ok!(hal400::plan_render_scratch_uapi(&heavy, &rpkt, 12));
+        let heavy_req = heavy_plan.g18_usc_required();
+        checks!(
+            heavy_plan.ideal_bytes > default_bytes,
+            heavy_plan.ideal_bytes <= hal400::UMA_MAX_BYTES,
+            heavy_plan.g18.chunk_demand > hal400::RENDER_CHUNK_COUNTERS[1],
+            heavy_req[0] >= hal400::RENDER_USC_REQUIRED[0],
+            heavy_req[1] > hal400::RENDER_USC_REQUIRED[1],
+        );
+
+        /* Huge scratch where ideal overflows 2 GiB falls back to native minimum dynamically. */
+        let huge = uapi::drm_aurora_g18_render_resources {
+            fragment_scratch_bytes: 65536,
+            ..heavy
+        };
+        let huge_plan = ok!(hal400::plan_render_scratch_uapi(&huge, &rpkt, 12));
+        checks!(
+            huge_plan.ideal_bytes > default_bytes,
+            huge_plan.ideal_bytes <= hal400::UMA_MAX_BYTES,
+            huge_plan.minimum_bytes <= huge_plan.ideal_bytes,
+            huge_plan.g18.chunk_demand > hal400::RENDER_CHUNK_COUNTERS[1],
+        );
+
+        let max_scratch = uapi::drm_aurora_g18_render_resources {
+            fragment_scratch_bytes: 0x3fff * 16,
+            ..heavy
+        };
+        let max_plan = ok!(hal400::plan_render_scratch_uapi(&max_scratch, &rpkt, 12));
+        checks!(
+            max_plan.ideal_bytes > default_bytes,
+            max_plan.ideal_bytes <= hal400::UMA_MAX_BYTES,
+            max_plan.minimum_bytes <= max_plan.ideal_bytes,
+        );
+        /* Exceeding UMA_MAX_BYTES even in minimum mode (both stages max scratch, 128 USCs). */
+        let both_max_scratch = uapi::drm_aurora_g18_render_resources {
+            vertex_scratch_bytes: 0x3fff * 16,
+            ..max_scratch
+        };
+        eqs!(hal400::plan_render_scratch_uapi(&both_max_scratch, &rpkt, 128).err() => Some(ENOSPC));
+
+        /* PoolGeometry::g18_render & SksmPoolLayout::with_g18_render_chunks carry blocks+chunks. */
+        let blocks = (heavy_plan.ideal_bytes / (hal400::UMA_BLOCK_BYTES as u64)) as usize;
+        let geom = ok!(resources::PoolGeometry::g18_render(
+            blocks, heavy_plan.g18.chunk_demand, 12, 22,
+        ));
+        eqs!(geom.blocks => blocks, geom.g18_chunks => heavy_plan.g18.chunk_demand);
+        let floored = ok!(resources::PoolGeometry::g18_render(24, 100, 12, 22));
+        eqs!(floored.g18_chunks => hal400::RENDER_CHUNK_COUNTERS[1]);
+        let pool_gva = 0x82_0000_0000u64;
+        let lay = ok!(queue::SksmPoolLayout::g18_with_blocks(
+            true, pool_gva, blocks, 12, 22,
+        ))
+        .with_g18_render_chunks(heavy_plan.g18.chunk_demand);
+        eqs!(lay.blocks => blocks);
+        let ctrl = hal400::encode_pool_ctrl(&hal400::PoolCtrl {
+            stats_id: 1,
+            grow_eng: 2,
+            prio: 2,
+            dir_gva: pool_gva,
+            dir_stride: 0x15_8000,
+            chunks: [0, heavy_plan.g18.chunk_demand],
+            list_gva: pool_gva + 0x1d9_4000,
+            blocks: lay.blocks as u32,
+            units_64k: 16,
+            sma_mode: 0,
+            preempt_gva: 0xffff_fc20_0031_0000,
+            preempt_val: 0,
+            is_compute: false,
+            policy: hal400::DEFAULT_POOL_POLICY,
+        });
+        check_words!(rd32, &ctrl;
+            0x44 => heavy_plan.g18.chunk_demand,
+            0x54 => blocks as u32,
+            0x98 => 0,
+            0x9c => hal400::DEFAULT_POOL_POLICY,
+        );
+
+        /* Unplanned render preserves default RENDER_USC_REQUIRED; planned uses dynamic budget. */
+        let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
+        let def_args = cmd::SksmRenderArgs { num_clusters: 2, j813: true, ..render_args(&rpkt) };
+        let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &def_args, true);
+        eqs!(
+            rd64(&ta, 0x91e) => hal400::RENDER_USC_REQUIRED[0],
+            rd64(&fs, 0x21b8) => hal400::RENDER_USC_REQUIRED[1],
+        );
+        let dyn_args = cmd::SksmRenderArgs {
+            num_clusters: 2,
+            j813: true,
+            stages: heavy_plan.stages,
+            g18_has_resources: true,
+            g18_usc_required: heavy_req,
+            ..render_args(&rpkt)
+        };
+        let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &dyn_args, true);
+        eqs!(rd64(&ta, 0x91e) => heavy_req[0], rd64(&fs, 0x21b8) => heavy_req[1]);
     }
 
     #[test]
