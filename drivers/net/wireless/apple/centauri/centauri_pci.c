@@ -929,18 +929,93 @@ static void centauri_remove(struct pci_dev *pdev)
 	kvfree(c->log_saved);
 }
 
+static u16 centauri_d3hot_pmctrl(u16 pmctrl, bool pme_enable)
+{
+	pmctrl &= ~(PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE);
+	pmctrl |= (__force u16)PCI_D3hot;
+	if (pme_enable)
+		pmctrl |= PCI_PM_CTRL_PME_ENABLE;
+	return pmctrl;
+}
+
+static void centauri_set_d3hot(struct pci_dev *pdev, bool pme_enable)
+{
+	u16 pmctrl;
+
+	if (!pdev || !pdev->pm_cap)
+		return;
+	if (!pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmctrl)) {
+		pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL,
+				      centauri_d3hot_pmctrl(pmctrl, pme_enable));
+		mdelay(pdev->d3hot_delay);
+	}
+}
+
+static void centauri_ensure_d0(struct pci_dev *pdev)
+{
+	u16 pmctrl;
+
+	if (!pdev || !pdev->pm_cap)
+		return;
+	if (!pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmctrl) &&
+	    (pmctrl & PCI_PM_CTRL_STATE_MASK) != (__force u16)PCI_D0) {
+		pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL,
+				      pmctrl & ~PCI_PM_CTRL_STATE_MASK);
+		mdelay(pdev->d3hot_delay);
+	}
+}
+
+static void centauri_save_memswap(struct pci_dev *pdev, u32 saved[3])
+{
+	pci_read_config_dword(pdev, 0xf88, &saved[0]);
+	pci_read_config_dword(pdev, 0xf8c, &saved[1]);
+	pci_read_config_dword(pdev, 0xf90, &saved[2]);
+}
+
+static void centauri_verify_memswap(struct pci_dev *pdev, const u32 saved[3])
+{
+	u32 cur[3];
+
+	pci_read_config_dword(pdev, 0xf88, &cur[0]);
+	pci_read_config_dword(pdev, 0xf8c, &cur[1]);
+	pci_read_config_dword(pdev, 0xf90, &cur[2]);
+	if (cur[0] != saved[0] || cur[1] != saved[1] || cur[2] != saved[2]) {
+		pci_info(pdev, "restoring memswap after sleep (%#x/%#x/%#x -> %#x/%#x/%#x)\n",
+			 cur[0], cur[1], cur[2], saved[0], saved[1], saved[2]);
+		pci_write_config_dword(pdev, 0xf88, saved[0]);
+		pci_write_config_dword(pdev, 0xf8c, saved[1]);
+		pci_write_config_dword(pdev, 0xf90, saved[2]);
+	}
+}
+
+static bool centauri_deep_sleep_pme(struct pci_dev *pdev, struct centauri *c)
+{
+	struct pci_dev *fn0;
+	bool armed = false;
+
+	if (!PCI_FUNC(pdev->devfn))
+		return centauri_wifi_wowlan_sleeping(c);
+	fn0 = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 0));
+	if (fn0) {
+		if (fn0->driver == pdev->driver && pci_get_drvdata(fn0))
+			armed = centauri_wifi_wowlan_sleeping(pci_get_drvdata(fn0));
+		pci_dev_put(fn0);
+	}
+	return armed;
+}
+
 /*
- * The N1 firmware keeps running across s2idle: it cannot be restarted without
- * the bootloader's link training. Without PM callbacks the PCI core disables a
- * function at suspend, which turns bus mastering off under the running
- * firmware and leaves every ring dead (each scan then fails with -EIO). Save
- * the state ourselves so the core keeps the function enabled and in D0, and
- * keep the PCIe host's power domains up through the noirq phase.
+ * The N1 firmware keeps running across s2idle and firmware deep sleep. Across
+ * s2idle, save PCI state so the core keeps each function in D0. Across a
+ * firmware-driven deep sleep, also send Control (fn 0) ACIPC host-sleep and
+ * move fn 0 and fn 1 into PCI D3hot in suspend_noirq before apple-sleep stops
+ * the radio port, restoring D0 and memswap after the link retrains on wake.
  */
 static int centauri_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct centauri *c = pci_get_drvdata(pdev);
+	u32 id = 0;
 	int ret;
 
 	/* Keep a pending one-shot boot for PM_POST_*, as the notifier does. */
@@ -950,9 +1025,21 @@ static int centauri_suspend(struct device *dev)
 		spin_unlock(&c->recover_lock);
 	}
 	cancel_delayed_work_sync(&c->recover_work);
+	c->control_sleep_sent = false;
+	c->deep_d3 = false;
 	ret = centauri_wifi_suspend(c);
 	if (ret)
 		return ret;
+	if (pm_suspend_via_firmware() && !PCI_FUNC(pdev->devfn) &&
+	    centauri_control_running(c)) {
+		ret = centauri_control_sleep(c, true);
+		if (ret) {
+			centauri_control_sleep(c, false);
+			centauri_wifi_resume(c);
+			return ret;
+		}
+		c->control_sleep_sent = true;
+	}
 #ifdef CONFIG_PM_SLEEP
 	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 	    centauri_wifi_wowlan_sleeping(c)) {
@@ -963,24 +1050,149 @@ static int centauri_suspend(struct device *dev)
 		}
 	}
 #endif
+	if (pm_suspend_via_firmware() &&
+	    (c->control_sleep_sent || PCI_FUNC(pdev->devfn) == 1 ||
+	     (!PCI_FUNC(pdev->devfn) && !centauri_control_running(c))) &&
+	    !pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) &&
+	    (id & 0xffff) == pdev->vendor && id != ~0U) {
+		c->saved_pci_id = id;
+		centauri_save_memswap(pdev, c->saved_memswap);
+		c->deep_d3 = true;
+	}
 	device_set_awake_path(dev);
 	ret = pci_save_state(pdev);
 	if (ret) {
+		c->deep_d3 = false;
+		if (c->control_sleep_sent) {
+			centauri_control_sleep(c, false);
+			c->control_sleep_sent = false;
+		}
 		centauri_alpha_set_irq_wake(c, false);
 		centauri_wifi_resume(c);
 	}
 	return ret;
 }
 
+static int centauri_suspend_noirq(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri *c = pci_get_drvdata(pdev);
+
+	if (!c->deep_d3 || !pm_suspend_via_firmware())
+		return 0;
+	pci_clear_master(pdev);
+	centauri_set_d3hot(pdev, centauri_deep_sleep_pme(pdev, c));
+	return 0;
+}
+
+static void centauri_restore_pci(struct pci_dev *pdev, struct centauri *c)
+{
+	u32 id = 0;
+
+	if (!c->deep_d3)
+		return;
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id == ~0U)
+		return;
+	c->deep_d3 = false;
+	if (id == c->saved_pci_id) {
+		centauri_ensure_d0(pdev);
+		pci_set_master(pdev);
+		centauri_verify_memswap(pdev, c->saved_memswap);
+	}
+}
+
+static int centauri_resume_noirq(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri *c = pci_get_drvdata(pdev);
+	u32 id = 0;
+
+	if (!c->deep_d3)
+		return 0;
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id == ~0U) {
+		/*
+		 * Host bridges that retrain in resume (e.g. T8152 pcie-apple)
+		 * bring the endpoint back after resume_noirq; keep deep_d3 set
+		 * so centauri_resume() restores D0, bus master, and memswap.
+		 */
+		dev_dbg(dev, "N1 noirq wake: function absent (id %#x), deferring restore\n", id);
+		return 0;
+	}
+	if (!PCI_FUNC(pdev->devfn) && id == 0x1900106b && c->ipc) {
+		centauri_ensure_d0(pdev);
+		c->deep_d3 = false;
+		dev_info(dev, "N1 noirq wake: cold ROM personality (%#x)\n", id);
+		return 0;
+	}
+	if (id != c->saved_pci_id) {
+		c->deep_d3 = false;
+		dev_err(dev, "N1 noirq wake: unexpected id %#x (expected %#x)\n",
+			id, c->saved_pci_id);
+		return 0;
+	}
+	centauri_restore_pci(pdev, c);
+	return 0;
+}
+
 static int centauri_resume(struct device *dev)
 {
-	struct centauri *c = pci_get_drvdata(to_pci_dev(dev));
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri *c = pci_get_drvdata(pdev);
+	u32 id = 0;
+	int ret = 0;
 
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id == ~0U) {
+		c->deep_d3 = false;
+		c->control_sleep_sent = false;
+		centauri_alpha_set_irq_wake(c, false);
+		if (!PCI_FUNC(pdev->devfn)) {
+			dev_err(dev, "N1 absent after wake (id %#x)\n", id);
+			centauri_wifi_wake_failed(c, "resume: N1 absent");
+			return -ENODEV;
+		}
+		return 0;
+	}
+	if (!PCI_FUNC(pdev->devfn) && c->ipc &&
+	    (id == 0x1900106b || (c->bar && readl(c->bar + 0x8000) == 0))) {
+		if (c->deep_d3) {
+			centauri_ensure_d0(pdev);
+			c->deep_d3 = false;
+		}
+		dev_info(dev, "N1 cold ROM wake (id %#x); scheduling cold-boot recovery\n", id);
+		c->control_sleep_sent = false;
+		centauri_alpha_set_irq_wake(c, false);
+		centauri_wifi_wake_failed(c, "resume: N1 cold ROM");
+		return 0;
+	}
+	centauri_restore_pci(pdev, c);
+	if (!PCI_FUNC(pdev->devfn)) {
+		struct pci_dev *fn1;
+
+		fn1 = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
+		if (fn1) {
+			if (fn1->driver == pdev->driver && pci_get_drvdata(fn1))
+				centauri_restore_pci(fn1, pci_get_drvdata(fn1));
+			pci_dev_put(fn1);
+		}
+	}
+	if (c->control_sleep_sent) {
+		c->control_sleep_sent = false;
+		ret = centauri_control_sleep(c, false);
+		if (ret) {
+			dev_err(dev, "Control ACIPC host wake failed: %d\n", ret);
+			centauri_alpha_set_irq_wake(c, false);
+			centauri_wifi_wake_failed(c, "resume: Control wake failed");
+			return ret;
+		}
+	}
 	centauri_alpha_set_irq_wake(c, false);
 	return centauri_wifi_resume(c);
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(centauri_pm_ops, centauri_suspend, centauri_resume);
+static const struct dev_pm_ops centauri_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(centauri_suspend, centauri_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(centauri_suspend_noirq, centauri_resume_noirq)
+};
 
 /* 0x1903 is the Beta (Bluetooth) function: btcentauri claims it. This driver binds functions
  * 0 and 1 (1 is enabled here, its BAR is used by the Wi-Fi code) and enables function 2's

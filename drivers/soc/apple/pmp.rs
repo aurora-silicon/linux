@@ -1386,9 +1386,15 @@ const HW_CFG_T6041: PmpHwConfig = PmpHwConfig {
 /// T8142: the DART window starts at 1 TiB as on T8140. Its registry-v2
 /// firmware starts endpoint 7 and takes its 8 KiB buffer before it
 /// acknowledges the IOP power state.
+/// Prefer the boot loader's `apple,sram-keep`. Otherwise read the data offset
+/// from the SRAM header (0x3c000 on 26.x, 0x3d000 on 27.2) and keep the
+/// 0x6f000-byte 27.2 data segment (which also covers 26.x's 0x6e000-byte
+/// segment within the 0xd0000-byte SRAM).
 const HW_CFG_T8142: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
     coreanalytics: Ep7::Always,
+    sram_backup: Some((0, 0x6f000)),
+    sram_backup_data: true,
     ..HW_CFG_DEFAULT
 };
 

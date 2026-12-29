@@ -1109,7 +1109,7 @@ struct apple_dcp {
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
- bool t6041_dpms, dpms_stop_ok, t6041_ext_idle;
+ bool t6041_dpms, dcp_13_5_dpms, dpms_stop_ok, t6041_ext_idle;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
  int hdmi_off_lock;
@@ -1133,6 +1133,7 @@ static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on
 /* No resume from disk in this control. */
 static bool dcp_hib_gated(const struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *d) { return d->t6041_dpms; }
+static bool dcp_13_5_dpms_capable(struct apple_dcp *d) { return d->dcp_13_5_dpms; }
 /* The T8140 display power cycle has its own test on hardware; here it only has to be reached. */
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
 static void iomfb_edr_wind_down_v27(struct apple_dcp *d) { (void)d; }
@@ -1182,6 +1183,8 @@ static void dcp_ext_idle_kick(struct apple_dcp *d)
  idle_kicks++;
 }
 static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
+static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *d)
+{ return gpiod_get_value_cansleep(d->hdmi_hpd); }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
 /* The CRTC turned off, under hpd_mutex, for a display still attached. */
 static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
@@ -1255,17 +1258,28 @@ int main(void)
  init(0, 0); dcp.typec_output = false; dcp.t6041_dpms = true; dcp.dpms_stop_ok = false;
  dcp_poweroff(&pdev);
  assert(dpms_offs == 1 && poweroffs == 1);
+
+ /* T8103 13.5 internal panel confirms _dcp_poweroff() first, then power-gates via DPMS. */
+ init(0, 0); dcp.typec_output = false; dcp.dcp_13_5_dpms = true; dcp.dpms_stop_ok = true;
+ dcp_poweroff(&pdev);
+ assert(poweroffs == 1 && dpms_offs == 1);
  /* An HDMI unplug can precede CRTC shutdown. Rearm idle only after
-  * releasing DPTX, with a confirmed low HPD and runtime idle enabled. */
+  * releasing DPTX, with a confirmed low HPD and runtime idle enabled.
+  * When a present is in flight, keep the swap watchdog only when HPD is
+  * confirmed low (0); high (1) and read errors (-1) still cancel it. */
  for (int enabled = 0; enabled <= 1; enabled++) {
   for (int hpd = -1; hpd <= 1; hpd++) {
    init(0, 0);
    dcp.typec_output = false;
    dcp.hdmi_hpd = &hpd;
    dcp.t6041_ext_idle = enabled;
+   dcp.swap_watchdog_wq.pending = true;
+   present_in_flight = true;
    dcp_poweroff(&pdev);
    assert(poweroffs == 1 && disconnects == (hpd == 0));
    assert(idle_kicks == (enabled && hpd == 0));
+   assert(watchdog_keeps == (hpd == 0));
+   assert(dcp.swap_watchdog_wq.pending == (hpd == 0));
   }
  }
  puts("stale CRTC power-off ownership passed");
@@ -1815,7 +1829,7 @@ def teardown(root):
         'phy': ('phy_init', 'phy_exit', 'phy_reset', 'phy_power_on', 'phy_power_off'),
         'core': ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit', 'dwc3_core_exit'),
         'apple': ('dwc3_apple_syscore', 'dwc3_apple_host_before_core_init', 'dwc3_apple_core_stop', 'dwc3_apple_core_init', 'dwc3_apple_core_start',
-                  'dwc3_apple_init', 'dwc3_apple_exit', 'dwc3_usb_role_switch_set'),
+                  'dwc3_apple_init', 'dwc3_apple_exit', 'dwc3_apple_role_set', 'dwc3_usb_role_switch_set'),
     }
     names['core'] = ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit',
                      'dwc3_core_exit_after_phy_power_off', 'dwc3_core_exit',

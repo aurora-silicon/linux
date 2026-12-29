@@ -24,6 +24,8 @@ def main():
         "drop-no-platform",
         "fallback-any-error",
         "drop-precheck-priority",
+        "dark-end-after-thaw",
+        "dark-end-every-pass",
     ))
     args = parser.parse_args()
 
@@ -83,6 +85,16 @@ def main():
         enter_fn = enter_fn.replace(old, "if (error && state == PM_SUSPEND_MEM) {")
     elif args.mutation == "drop-precheck-priority":
         check_prio = 20
+    elif args.mutation in ("dark-end-after-thaw", "dark-end-every-pass"):
+        call = "blocking_notifier_call_chain(&pm_dark_wake_end_chain, 0, NULL);\n"
+        old = f"\t\tif (error)\n\t\t\t{call}"
+        thaw = "\tsuspend_finish();\n"
+        assert enter_fn.count(old) == 1 and enter_fn.count(thaw) == 1
+        if args.mutation == "dark-end-after-thaw":
+            enter_fn = enter_fn.replace(old, "").replace(
+                thaw, f"{thaw}\tif (error && entered_count > 1)\n\t\t{call}")
+        else:
+            enter_fn = enter_fn.replace(old, f"\t\t{call}")
 
     fixture = Path(__file__).with_suffix(".c").read_text()
     code = (

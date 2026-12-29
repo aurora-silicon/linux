@@ -2271,8 +2271,44 @@ static void pmgr_ps_census_null_consumer_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
 }
 
+static void pmgr_ps_sleep_driver_owned_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	struct device consumer = {};
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, false, &r);
+	ps->sleep_driver_owned = true;
+	ps->system_sleep = true;
+	consumer.pm_domain = &ps->genpd.domain;
+
+	/* noirq resume must not touch hardware while firmware parent is off. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_TRUE(test, ps->sleep_power_on_skipped);
+
+	/* Runtime resume before genpd_power_off_work still raises hardware. */
+	ps->system_sleep = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_start_dev(&consumer), 0);
+	KUNIT_EXPECT_FALSE(test, ps->sleep_power_on_skipped);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+
+	/* Power-off work clears the deferred flag; start_dev is then a no-op. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	ps->system_sleep = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_TRUE(test, ps->sleep_power_on_skipped);
+	ps->system_sleep = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_EXPECT_FALSE(test, ps->sleep_power_on_skipped);
+	r->nwrites = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_start_dev(&consumer), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
+	KUNIT_CASE(pmgr_ps_sleep_driver_owned_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
 	KUNIT_CASE(pmgr_ps_power_on_fails_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_delayed_test),

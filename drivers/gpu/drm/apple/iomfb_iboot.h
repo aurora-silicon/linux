@@ -112,6 +112,16 @@ struct dcp_iboot {
 	unsigned int nr_cmodes;
 	struct iboot_timing_mode cur_mode;
 	bool mode_set;
+	bool dp_hdr;
+	bool hdr_active;
+	bool restore_hbr3;
+	/* Snapshot for SET_MODE replay after an asynchronous AV start. */
+	struct hdr_output_metadata hdr_metadata;
+	/* Successful HDR timing, invalidated when the sink's EDID changes. */
+	struct drm_display_mode hdr_mode;
+	bool hdr_failed;
+	bool hdr_notify;
+	bool hdr_reprobe;
 	/*
 	 * The sink's modes are awaited since a plug: hpd_work looks again at
 	 * sink_next, until sink_deadline.
@@ -121,9 +131,10 @@ struct dcp_iboot {
 	unsigned long sink_deadline;
 	/* detect() closed the audio service of a sink that is gone */
 	bool audio_closed;
-	/* SET_MODE of cur_mode failed; the next plug sets it again */
-	bool mode_failed;
+	/* A USB-C link still owned by firmware until audio DMA suspends. */
+	bool dp_release_pending;
 	/* USB-C: connect the sink anew when it stopped answering */
+	bool relink_pending;
 	struct work_struct relink_work;
 	unsigned long relink_time;
 	/* USB-C: rate-limit reconnects on active-stream HPD bounces */
@@ -169,6 +180,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp);
 void dcp_iboot_remove(struct apple_dcp *dcp);
 int dcp_iboot_suspend(struct apple_dcp *dcp);
 int dcp_iboot_resume(struct apple_dcp *dcp);
+bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp);
 int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
 int dcp_iboot_poll_hpd(struct dcp_iboot *ib, bool again);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);

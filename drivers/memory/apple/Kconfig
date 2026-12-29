@@ -17,7 +17,9 @@ config APPLE_MCC
 	  allows allocation once the devices that took over DMA from the
 	  bootloader are bound.
 
-	  Say 'y' or 'm' here if you have an Apple T8140, T6040 or T6050 SoC.
+	  On T8103, T8132 and T600x it also enables DCS dynamic power gating.
+
+	  Say 'y' or 'm' here if you have a supported Apple Silicon SoC.
 
 config APPLE_MCC_KUNIT_TEST
 	bool "KUnit tests for Apple MCC allocation and unwind" if !KUNIT_ALL_TESTS

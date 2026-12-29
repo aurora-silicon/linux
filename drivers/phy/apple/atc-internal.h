@@ -423,6 +423,11 @@ struct apple_atcphy {
 	 * a deep sleep: see apple_atcphy_cio_sleep_plan().
 	 */
 	bool cio_sleep_planned;
+	/*
+	 * T8132: the USB4 router carries a USB3 tunnel for this port's controller, see
+	 * apple_atcphy_cio_usb3_tunnel(). Only meaningful in CIO; cleared when the PHY leaves it.
+	 */
+	bool cio_usb3_tunnel;
 	struct {
 		void __iomem *regs;
 		struct resource *resource;

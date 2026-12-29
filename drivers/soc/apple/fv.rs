@@ -154,8 +154,9 @@ static KERNEL_OPS: KernelOps = KernelOps {
     new_media_key: kernel_new_media_key,
 };
 
-const PFK_VOLUME_PARAMS_PREFIX: [u8; 12] = [
-    0x31, 0x1a, 0x30, 0x18, 0x0c, 0x04, b'v', b'u', b'i', b'd', 0x04, 0x10,
+const PFK_VOLUME_PARAMS_PREFIX: [u8; 19] = [
+    0x31, 0x21, 0x30, 0x1f, 0x0c, 0x0b, b'v', b'o', b'l', b'u', b'm', b'e', b'_', b'u', b'u', b'i',
+    b'd', 0x04, 0x10,
 ];
 const PFK_VOLUME_PARAMS_LEN: usize = PFK_VOLUME_PARAMS_PREFIX.len() + 16;
 
@@ -655,6 +656,20 @@ mod rearm_tests {
         assert_eq!(cut.key_len, None);
         assert!(!cut.usable());
         assert!(!UnwrapReplyShape::of(&[]).usable());
+    }
+
+    #[test]
+    fn pfk_params_encodes_volume_uuid_der_set() {
+        let uuid = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let params = SepData::pfk_params(&uuid);
+        assert_eq!(params.len(), 35);
+        assert_eq!(&params[..6], &[0x31, 0x21, 0x30, 0x1f, 0x0c, 0x0b]);
+        assert_eq!(&params[6..17], b"volume_uuid");
+        assert_eq!(&params[17..19], &[0x04, 0x10]);
+        assert_eq!(&params[19..35], &uuid);
     }
 
     #[test]

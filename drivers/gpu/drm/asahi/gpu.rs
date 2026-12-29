@@ -82,6 +82,10 @@ use crate::fw::types::{
     U32,
     U64, //
 };
+use crate::pmgr::{
+    clpc_ceiling,
+    ClpcCap, //
+};
 use crate::{
     alloc,
     buffer,
@@ -336,13 +340,45 @@ const MAX_FW_ALLOC_GARBAGE_BYTES: usize = 16 * 1024 * 1024;
 /// This works out to 16K of memory in the garbage list (8 bytes each), which keeps us
 /// within the safe range for kmalloc (on 16K page systems).
 const MAX_FW_ALLOC_GARBAGE_OBJECTS: usize = 2048;
+/// Number of [`GpuManager::alloc`] calls over which the garbage covered by one flush is reclaimed.
+///
+/// Returning a full garbage list to the range allocator in one go takes milliseconds, all of it on
+/// the submission path of whichever client crossed the limit. A fixed number of steps keeps each
+/// one short (64 objects for a full list) and bounds the garbage that builds up meanwhile.
+const GARBAGE_RECLAIM_STEPS: usize = 32;
+
+/// The garbage of one allocator that a firmware cache flush has covered, so that it is safe to
+/// reuse. This is always the oldest part of the garbage list: objects freed after the flush are
+/// appended behind it and wait for the next one.
+#[derive(Default)]
+struct FlushedGarbage {
+    remaining: usize,
+    step: usize,
+}
+
+impl FlushedGarbage {
+    /// A flush just covered the oldest `count` garbage objects.
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: count,
+            step: count.div_ceil(GARBAGE_RECLAIM_STEPS),
+        }
+    }
+
+    /// Takes the number of objects to reclaim in the next step.
+    fn next_step(&mut self) -> usize {
+        let count = self.remaining.min(self.step);
+        self.remaining -= count;
+        count
+    }
+}
 
 /// What [`GpuManager::alloc`] does with the freed firmware-private objects it holds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum GarbageAction {
     /// Under the collection limits: keep holding them.
     Keep,
-    /// Over a limit: flush the firmware cache, then make them reusable.
+    /// Over a limit: flush the firmware cache, then make them reusable step by step.
     Collect,
     /// Over a limit, but this manager has no device-control channel to flush the firmware
     /// cache with. Reusing the memory could hand the firmware stale cached lines, so it stays
@@ -399,6 +435,26 @@ pub(crate) struct KernelAllocators {
     #[allow(dead_code)]
     pub(crate) gpu: alloc::DefaultAllocator,
     pub(crate) gpu_ro: alloc::DefaultAllocator,
+    private_flushed: FlushedGarbage,
+    gpu_ro_flushed: FlushedGarbage,
+}
+
+impl KernelAllocators {
+    /// Records a firmware cache flush that covered the oldest `private` and `gpu_ro` garbage
+    /// objects of the respective allocators.
+    fn garbage_flushed(&mut self, private: usize, gpu_ro: usize) {
+        self.private_flushed = FlushedGarbage::new(private);
+        self.gpu_ro_flushed = FlushedGarbage::new(gpu_ro);
+    }
+
+    /// Reclaims the next step of flushed garbage. Returns `false` if there was none left.
+    fn reclaim_flushed_garbage(&mut self) -> bool {
+        let private = self.private_flushed.next_step();
+        let gpu_ro = self.gpu_ro_flushed.next_step();
+        self.private.collect_garbage(private);
+        self.gpu_ro.collect_garbage(gpu_ro);
+        private != 0 || gpu_ro != 0
+    }
 }
 
 /// What [`GpuManager::build_graph`] builds the records for.
@@ -593,6 +649,8 @@ pub(crate) struct GpuManager {
     dev: AsahiDevRef,
     cfg: &'static hw::HwConfig,
     dyncfg: hw::DynConfig,
+    /// The CLPC's GPU cap, told when `pmgr_active_jobs` leaves or reaches zero.
+    clpc: Option<ClpcCap>,
     pub(crate) initdata: fw::types::GpuObject<fw::initdata::InitData::ver>,
     uat: mmu::Uat,
     /// The firmware's timestamp aperture in the kernel VM, where timestamp buffers are bound.
@@ -1152,9 +1210,10 @@ impl GpuManager::ver {
         dev: &AsahiDrmDevice,
         res: &regs::Resources<'_>,
         cfg: &'static hw::HwConfig,
+        clpc: Option<ClpcCap>,
     ) -> Result<Arc<GpuManager::ver>> {
         let uat = Self::make_uat(dev, cfg)?;
-        let mgr = Self::build_graph(dev, res, cfg, uat, GraphProfile::Native)?;
+        let mgr = Self::build_graph(dev, res, cfg, uat, GraphProfile::Native, clpc)?;
         let rtkit =
             rtkit::RtKit::<GpuManager::ver>::new(dev.as_ref().as_ref(), None, 0, mgr.clone())?;
 
@@ -1177,6 +1236,7 @@ impl GpuManager::ver {
         cfg: &'static hw::HwConfig,
         uat: KBox<mmu::Uat>,
         profile: GraphProfile,
+        clpc: Option<ClpcCap>,
     ) -> Result<Arc<GpuManager::ver>> {
         let dyncfg = Self::make_dyncfg(dev, res, cfg, &uat)?;
         let (private_end, timestamp_range, shared_wc) = match profile {
@@ -1247,6 +1307,8 @@ impl GpuManager::ver {
                 fmt!("Kernel GPU RO Shared"),
                 true,
             )?,
+            private_flushed: FlushedGarbage::default(),
+            gpu_ro_flushed: FlushedGarbage::default(),
         };
 
         let event_manager = Self::make_event_manager(&mut alloc)?;
@@ -1267,7 +1329,7 @@ impl GpuManager::ver {
                 false,
             )?);
 
-        let mut mgr = Self::make_mgr(dev, cfg, dyncfg, uat, alloc, event_manager, initdata,
+        let mut mgr = Self::make_mgr(dev, cfg, dyncfg, clpc, uat, alloc, event_manager, initdata,
                                      timestamp_range)?;
 
         {
@@ -1450,6 +1512,7 @@ impl GpuManager::ver {
         dev: &AsahiDrmDevice,
         cfg: &'static hw::HwConfig,
         dyncfg: KBox<hw::DynConfig>,
+        clpc: Option<ClpcCap>,
         uat: KBox<mmu::Uat>,
         mut alloc: KernelAllocators,
         event_manager: Arc<event::EventManager>,
@@ -1556,6 +1619,7 @@ impl GpuManager::ver {
                 dev: dev.into(),
                 cfg,
                 dyncfg: KBox::<hw::DynConfig>::into_inner(dyncfg),
+                clpc,
                 initdata: KBox::<fw::types::GpuObject<fw::initdata::InitData::ver>>::into_inner(initdata),
                 uat: KBox::<mmu::Uat>::into_inner(uat),
                 timestamp_range,
@@ -2035,15 +2099,31 @@ impl GpuManager::ver {
 
         // Count the job before confirming PMGR rails so concurrent sleep drain
         // never observes zero while `apple_pmgr_gpu_busy_get()` is in flight.
-        self.pmgr_active_jobs.fetch_add(1, Ordering::AcqRel);
+        if self.pmgr_active_jobs.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.report_clpc_activity();
+        }
         match crate::pmgr::GpuBusy::acquire() {
             Ok(busy) => Ok(PmgrBusyGuard {
                 busy: Some(busy),
                 mgr: self.clone(),
             }),
             Err(err) => {
-                self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
+                self.end_pmgr_busy();
                 Err(err)
+            }
+        }
+    }
+
+    /// Tells the CLPC whether any job is on the GPU, after `pmgr_active_jobs` left or reached
+    /// zero. Edges race on different CPUs, so the count is read again after each report: whoever
+    /// reports last reports the current state.
+    fn report_clpc_activity(&self) {
+        let Some(clpc) = &self.clpc else { return };
+        loop {
+            let active = self.pmgr_active_jobs.load(Ordering::Acquire) != 0;
+            clpc.set_active(active);
+            if (self.pmgr_active_jobs.load(Ordering::Acquire) != 0) == active {
+                return;
             }
         }
     }
@@ -2129,8 +2209,7 @@ impl GpuManager::ver {
         );
 
         // The invalidation does a cache flush, so it is okay to collect garbage
-        guard.private.collect_garbage(garbage_count);
-        guard.gpu_ro.collect_garbage(garbage_count_gpuro);
+        guard.garbage_flushed(garbage_count, garbage_count_gpuro);
 
         Ok(())
     }
@@ -3286,8 +3365,23 @@ impl GpuManager for GpuManager::ver {
             timeout = 5000;
         }
 
+        // The CLPC's cap as a performance ceiling, never below the base state. A change takes
+        // effect at the next submission.
+        let ceiling = self.clpc.as_ref().map(|clpc| {
+            let pwr = &self.dyncfg.pwr;
+            let (level, max_level) = clpc.level();
+            100 * clpc_ceiling(pwr.perf_max_pstate, level, max_level)
+                .max(pwr.perf_base_pstate)
+                .min(pwr.perf_max_pstate)
+        });
+
         self.initdata.globals.with(|raw, _inner| {
             raw.idle_off_delay_ms.store(timeout, Ordering::Relaxed);
+            if let Some(ceiling) = ceiling {
+                raw.max_pstate_scaled.store(ceiling, Ordering::Relaxed);
+                raw.max_pstate_scaled_2.store(ceiling, Ordering::Relaxed);
+                raw.max_pstate_scaled_3.store(ceiling, Ordering::Relaxed);
+            }
         });
     }
 
@@ -3343,6 +3437,11 @@ impl GpuManager for GpuManager::ver {
         }
 
         let mut guard = self.alloc.lock();
+        // Use up what the last flush covered before considering another one.
+        if guard.reclaim_flushed_garbage() {
+            return guard;
+        }
+
         let (garbage_count, garbage_bytes) = guard.private.garbage();
         let (ro_garbage_count, ro_garbage_bytes) = guard.gpu_ro.garbage();
 
@@ -3376,8 +3475,7 @@ impl GpuManager for GpuManager::ver {
                 if self.flush_fw_cache().is_err() {
                     dev_err!(self.dev.as_ref(), "Failed to flush FW cache\n");
                 } else {
-                    guard.private.collect_garbage(garbage_count);
-                    guard.gpu_ro.collect_garbage(ro_garbage_count);
+                    guard.garbage_flushed(garbage_count, ro_garbage_count);
                 }
             }
         }
@@ -3675,7 +3773,9 @@ impl GpuManagerPriv for GpuManager::ver {
     }
 
     fn end_pmgr_busy(&self) {
-        self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
+        if self.pmgr_active_jobs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.report_clpc_activity();
+        }
     }
 
     fn end_sleep_admit(&self) {
@@ -3805,6 +3905,24 @@ mod tests {
             garbage_action(OVER_BYTES, OVER_COUNT, false),
             GarbageAction::Hold
         );
+    }
+
+    #[test]
+    fn flushed_garbage_is_reclaimed_in_bounded_steps() {
+        assert_eq!(FlushedGarbage::default().next_step(), 0);
+
+        for count in [0, 1, 100, MAX_FW_ALLOC_GARBAGE_OBJECTS + 1, 100_000] {
+            let mut flushed = FlushedGarbage::new(count);
+            let mut reclaimed = 0;
+            for _ in 0..GARBAGE_RECLAIM_STEPS {
+                let step = flushed.next_step();
+                assert!(step <= count.div_ceil(GARBAGE_RECLAIM_STEPS));
+                reclaimed += step;
+            }
+            // Everything the flush covered, and nothing freed after it.
+            assert_eq!(reclaimed, count);
+            assert_eq!(flushed.next_step(), 0);
+        }
     }
 
     #[test]

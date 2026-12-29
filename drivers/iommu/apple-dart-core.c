@@ -38,6 +38,7 @@
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/dart-sleep.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/soc/apple/display-matches.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
@@ -455,6 +456,25 @@ static bool apple_dart_fw_handoff_enabled(const struct apple_dart *dart)
 		handoff == 1;
 }
 
+/* Whether @consumer names @dart_np in its iommus. */
+static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
+				      const struct device_node *dart_np)
+{
+	struct of_phandle_args args;
+
+	for (int i = 0; !of_parse_phandle_with_args(consumer, "iommus", "#iommu-cells", i, &args);
+	     i++) {
+		bool match = args.np == dart_np;
+
+		of_node_put(args.np);
+		if (match)
+			return true;
+	}
+	return false;
+}
+
+static const struct of_device_id apple_dart_display_matches[] = APPLE_DISPLAY_SUBSYSTEM_ALL;
+
 /*
  * Whether a display subsystem, the component master the DRM driver binds and
  * the loader walks for the scan-out DARTs it hands off, lists a stream of @np
@@ -472,20 +492,13 @@ static bool apple_dart_fw_handoff_enabled(const struct apple_dart *dart)
  */
 static bool apple_dart_display_scanout(struct device_node *np, bool available)
 {
-	struct of_phandle_args args;
-	bool match;
-	int i;
+	struct device_node *display __free(device_node) = NULL;
 
-	for_each_compatible_node_scoped(display, NULL, "apple,display-subsystem") {
+	for_each_matching_node(display, apple_dart_display_matches) {
 		if (available && !of_device_is_available(display))
 			continue;
-		for (i = 0; !of_parse_phandle_with_args(display, "iommus", "#iommu-cells",
-							i, &args); i++) {
-			match = args.np == np;
-			of_node_put(args.np);
-			if (match)
-				return true;
-		}
+		if (apple_dart_np_is_iommu_of(display, np))
+			return true;
 	}
 	return false;
 }
@@ -7129,23 +7142,6 @@ static bool apple_dart_is_available(struct device_node *np)
 	return false;
 }
 
-/* Whether @consumer names @dart_np in its iommus. */
-static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
-				      const struct device_node *dart_np)
-{
-	struct of_phandle_args args;
-
-	for (int i = 0; !of_parse_phandle_with_args(consumer, "iommus", "#iommu-cells", i, &args);
-	     i++) {
-		bool match = args.np == dart_np;
-
-		of_node_put(args.np);
-		if (match)
-			return true;
-	}
-	return false;
-}
-
 /*
  * A display processor (a node named dcp, internal or external, whatever its
  * compatible), one of its children such as PIODMA, or the display subsystem.
@@ -7155,7 +7151,7 @@ static bool apple_dart_display_consumer(const struct device_node *np)
 	struct device_node *parent __free(device_node) = of_get_parent(np);
 
 	return of_node_name_eq(np, "dcp") ||
-	       of_device_is_compatible(np, "apple,display-subsystem") ||
+	       of_match_node(apple_dart_display_matches, np) ||
 	       (parent && of_node_name_eq(parent, "dcp"));
 }
 
@@ -9186,13 +9182,20 @@ void apple_dart_sleep_restore_lost(struct device *dev, bool lost)
 		apple_dart_sleep_write_kept(dart, &dart->sleep_restore);
 		for (sid = 0; sid < dart->num_streams; sid++) {
 			const u32 *ttbr = dart->save_ttbr[sid];
+			u32 tcr;
 
 			if (!dart->save_tcr[sid] &&
 			    !memchr_inv(ttbr, 0, dart->hw->ttbr_count * sizeof(*ttbr)))
 				continue;
+			/* A TCR the wake changed: translation off, the tables, then the TCR. */
+			tcr = apple_dart_readl(dart, DART_TCR(dart, sid));
+			if (tcr != dart->save_tcr[sid])
+				apple_dart_writel(dart, dart->hw->tcr_disabled,
+						  DART_TCR(dart, sid));
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
 				apple_dart_writel(dart, ttbr[idx], DART_TTBR(dart, sid, idx));
-			apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
+			if (tcr != dart->save_tcr[sid])
+				apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
 		}
 	}
 	if (lost || dart->sleep_gated) {
@@ -11970,6 +11973,9 @@ int apple_dart_m5_display_rewrite(struct device *dev)
 			differs |= readl(dart->regs + DART_TCR(dart, sid)) != dart->save_tcr[sid];
 			if (!differs)
 				continue;
+			if (readl(dart->regs + DART_TCR(dart, sid)) != dart->save_tcr[sid])
+				writel(dart->hw->tcr_disabled,
+				       dart->regs + DART_TCR(dart, sid));
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
 				writel(dart->save_ttbr[sid][idx],
 				       dart->regs + DART_TTBR(dart, sid, idx));

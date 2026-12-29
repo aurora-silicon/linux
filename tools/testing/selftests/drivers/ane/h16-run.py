@@ -87,6 +87,9 @@ def main():
     parser.add_argument("--device", help="accel node; default: the first ABI 3 H16 node")
     parser.add_argument("--runs", type=int, default=2)
     args = parser.parse_args()
+    if args.runs < 1:
+        print("FAIL: --runs must request at least one execution")
+        return KSFT_FAIL
 
     fixture = load_module("h16_fixture", "h16-fixture.py")
     hwx = args.hwx.read_bytes()
