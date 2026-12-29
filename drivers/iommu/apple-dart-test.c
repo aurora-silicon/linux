@@ -804,7 +804,22 @@ static void apple_dart_test_restore_deferred(struct kunit *test)
 	struct apple_dart *pending, *other;
 	struct io_pgtable *iop;
 	u64 ours[] = { 0x3001, 0, 0, 0 };
+	/*
+	 * What the image recorded: slot 0 is the firmware's, slot 1 is free, slot
+	 * 2 ours, and slot 3 ours in place of a table of an earlier boot loader.
+	 */
+	u64 live[] = { 0x5001, 0, 0x3001, 0x7001 };
+	u64 owned[] = { 0, 0, 0x3001, 0x7001 };
+	u64 entry[] = { 0x5001, 0, 0, 0 }, hole[] = { 0 };
+	/* Where the image had the loader's tables there may be anything now. */
+	u64 *gone = (u64 *)ERR_PTR(-EFAULT);
+	u64 *stale[] = { gone, NULL, NULL, gone }, *leaf[] = { hole, NULL, NULL, hole };
+	struct apple_dart_fw_root fw = { .entry = entry, .leaf = stale };
+	const int expect[] = { -EBUSY, 0, 0, 0 };
+	/* Four levels, which are not recorded: only what was ours. */
+	const int expect_four[] = { -EBUSY, -EBUSY, 0, 0 };
 	u32 sentinel = 0x40;
+	size_t i;
 
 	if (!IS_ENABLED(CONFIG_HIBERNATION))
 		kunit_skip(test, "needs CONFIG_HIBERNATION");
@@ -832,16 +847,48 @@ static void apple_dart_test_restore_deferred(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(pending->regs + DART_T8110_TLB_CMD), sentinel);
 	KUNIT_EXPECT_NE(test, readl(other->regs + DART_T8110_TLB_CMD), sentinel);
 
-	/* A map that would need the loader's live roots fails without a read. */
-	pending->fw_mirror = true;
+	/*
+	 * Meanwhile a map is refused in the slots of the firmware and accepted
+	 * in the others, without a register access (a TCR that says four levels
+	 * would move every address into slot 0) and without reading the root or
+	 * a leaf table at its old address.
+	 */
+	pending->locked_fw[0][0] = &fw;
+	pending->locked_ttbr[0][0] = gone;
+	pending->locked_owned[0][0] = owned;
+	writel(pending->hw->tcr_4level, pending->regs + DART_TCR(pending, 0));
+	for (i = 0; i < 2 * ARRAY_SIZE(expect); i++) {
+		size_t slot = i % ARRAY_SIZE(expect);
+
+		pending->fw_handoff = i < ARRAY_SIZE(expect);
+		pending->fw_mirror = !pending->fw_handoff;
+		KUNIT_EXPECT_EQ_MSG(test,
+				    apple_dart_check_fw_map(domain, slot * SZ_32M, 0x80000000ULL,
+							    SZ_16K, IOMMU_READ),
+				    expect[slot], "slot %zu", slot);
+	}
+	__set_bit(0, pending->locked_tcr_four);
+	pending->locked_fw[0][0] = NULL;
+	for (i = 0; i < ARRAY_SIZE(expect_four); i++)
+		KUNIT_EXPECT_EQ_MSG(test,
+				    apple_dart_check_fw_map(domain, i * SZ_32M * 2048, 0x80000000ULL,
+							    SZ_16K, IOMMU_READ),
+				    expect_four[i], "four levels, slot %zu", i);
+	__clear_bit(0, pending->locked_tcr_four);
+	KUNIT_EXPECT_EQ(test, readl(pending->regs + DART_T8110_TLB_CMD), sentinel);
+	writel(0, pending->regs + DART_TCR(pending, 0));
+
+	/* Once it is restored, the live root decides again. */
+	fw.leaf = leaf;
+	pending->locked_fw[0][0] = &fw;
+	pending->locked_ttbr[0][0] = live;
+	pending->restore_pending = false;
 	KUNIT_EXPECT_EQ(test, apple_dart_check_fw_map(domain, 0, 0x80000000ULL,
 						      SZ_16K, IOMMU_READ),
 			-EBUSY);
-	KUNIT_EXPECT_EQ(test, readl(pending->regs + DART_T8110_TLB_CMD), sentinel);
 
 	KUNIT_EXPECT_EQ(test, atomic_read(&pending->dev->power.usage_count), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&other->dev->power.usage_count), 0);
-	pending->restore_pending = false;
 	pm_runtime_disable(pending->dev);
 	pm_runtime_disable(other->dev);
 }
