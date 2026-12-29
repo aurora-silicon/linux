@@ -851,6 +851,7 @@ static int apple_dpin_sleep_release(struct apple_dp_tunnel_binding *handoff)
 	    !apple_dpin_token_access(&c->tokens, binding->generation))
 		return -ESTALE;
 	c->sleep_reoffer = binding->generation;
+	c->reoffer_tries = 0;
 	return 0;
 }
 
@@ -1098,9 +1099,12 @@ static void apple_dpin_retry_fn(struct work_struct *work)
 						struct apple_dpin_ctx, retry);
 	unsigned int actions;
 
-	scoped_guard(mutex, &c->lock)
+	scoped_guard(mutex, &c->lock) {
 		actions = apple_dpin_step(&c->state, c->acio->dp,
 					  APPLE_DPIN_RETRY, !!c->regs, 0);
+		if (c->sleep_reoffer && !c->state.paused)
+			actions |= APPLE_DPIN_QUEUE;
+	}
 	if (actions & APPLE_DPIN_QUEUE)
 		queue_work(c->acio->dp_wq, &c->work);
 }
@@ -1136,7 +1140,21 @@ static void apple_dpin_work_fn(struct work_struct *work)
 	}
 	if (binding) {
 		ret = apple_dpin_provider_invoke(binding, true);
-		dev_dbg(c->acio->dev, "dpin%u retained tunnel reoffer %d\n", c->idx, ret);
+		/* A retained handoff already owns a provider reference and a
+		 * completed token. Retry only the call, never acquire either
+		 * again. Do not block other adapters on the ordered queue.
+		 */
+		guard(mutex)(&c->lock);
+		if (apple_dpin_reoffer_retry(&c->state, &c->tokens, generation, ret,
+					     ++c->reoffer_tries)) {
+			c->sleep_reoffer = generation;
+			if (!c->state.paused)
+				mod_delayed_work(c->acio->dp_wq, &c->retry,
+						 msecs_to_jiffies(APPLE_DP_CONNECT_WAIT_MS));
+		} else if (ret && ret != -ESTALE) {
+			dev_warn(c->acio->dev, "dpin%u retained tunnel reoffer failed: %d\n",
+				 c->idx, ret);
+		}
 	}
 
 	for (;;) {

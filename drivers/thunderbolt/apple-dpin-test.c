@@ -577,8 +577,15 @@ static void apple_dpin_sleep_retained_display(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, apple_dpin_token_complete(&t, 1));
 	KUNIT_EXPECT_FALSE(test, apple_dpin_can_reoffer(&s, &t, 1));
 	apple_dpin_step(&s, &apple_dpin_m5, APPLE_DPIN_RESUME, true, 0);
+	KUNIT_EXPECT_TRUE(test, apple_dpin_reoffer_retry(&s, &t, 1, -EAGAIN, 1));
+	KUNIT_EXPECT_TRUE(test, apple_dpin_reoffer_retry(&s, &t, 1, -ENODEV, 2));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_reoffer_retry(&s, &t, 1, 0, 3));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_reoffer_retry(&s, &t, 1, -EIO, 1));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_reoffer_retry(&s, &t, 1, -EAGAIN,
+							 APPLE_DP_FIRMWARE_TRIES));
 	KUNIT_EXPECT_TRUE(test, apple_dpin_can_reoffer(&s, &t, 1));
 	s.rearm = true;
+	KUNIT_EXPECT_FALSE(test, apple_dpin_reoffer_retry(&s, &t, 1, -EAGAIN, 1));
 	KUNIT_EXPECT_FALSE(test, apple_dpin_can_reoffer(&s, &t, 1));
 	s.rearm = false;
 	s.alive = false;

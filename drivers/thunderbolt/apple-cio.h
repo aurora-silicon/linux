@@ -299,6 +299,7 @@ struct apple_cio {
 		struct apple_dpin_state state;
 		struct apple_dpin_tokens tokens;
 		u64 sleep_reoffer; /* released display, retained tunnel */
+		unsigned int reoffer_tries;
 		unsigned long settle_until;	/* new tunnel's admission deadline */
 		struct apple_dpin_binding *binding; /* worker-owned, handed to DCP */
 		bool dcp_touched;	/* DCP ran the handshake on this mapping */
