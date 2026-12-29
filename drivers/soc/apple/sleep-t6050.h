@@ -86,6 +86,8 @@ struct t6050_ops {
 #define T6050_EARLY_SEQ1_DONE		0x1aU
 #define T6050_EARLY_SEQ2_DONE		0x1c01aU
 
+#define T6050_CLUSTERS_PER_DIE 3
+
 /* Dynamic runtime power-down of offlined secondary CPU clusters */
 #define T6050_ACC_DVFS_CMD		0x20
 #define T6050_ACC_DVFS_PS1		GENMASK_ULL(4, 0)
@@ -298,7 +300,7 @@ struct apple_sleep_region_state {
 	u8 pmu_wake_rtc_ctl;
 	int pmu_wake_rtc_ret;
 	/* Each cluster's cores that reached their last WFI (t6050_cpu_down()) */
-	atomic_t cpus_down[3];
+	atomic_t cpus_down[2 * T6050_CLUSTERS_PER_DIE];
 	/*
 	 * The secondary clusters taken down first (t6050_clusters_down_first()): the result of the
 	 * cores' wait and of each cluster's sequencer poll, the sequencers' last reads and the
@@ -873,6 +875,25 @@ static bool t6050_sleep_cpu_valid(u64 mpidr)
 		return false;
 	return (c < 2 && type == 4) || (c == 2 && type == 1);
 }
+
+/*
+ * The two PMGRs repeat the same three clusters. In the CPU nodes of
+ * t6050-ultra.dtsi Aff1[4] selects the die and Aff2 still names the core type.
+ * Do not inherit the single-die commit or wake sequences.
+ */
+static const struct apple_sleep_soc t6050_ultra_sleep_soc = {
+	.unavailable_reason = "two-die power entry and wake are not qualified",
+	.early_context = true,
+	.check_cpu_inventory = true,
+	.boot_mpidr = 0x040000,
+	.cpu_count = 36,
+	.cpu_die_bit = BIT_ULL(12),
+	.cpu_cluster_affinity = 1,
+	.cpu_clusters = 3,
+	.cpu_cores_per_cluster = 6,
+	.cpu_start_stride = 6,
+	.cpu_valid = t6050_sleep_cpu_valid,
+};
 
 /*
  * The complex request the commit writes for the state it finds, from the DT's
@@ -3043,6 +3064,16 @@ static void t6050_sleep_before_enclave(struct apple_sleep *s)
 	t6050_sleep_dart_stop(s, T6050_DART_SEP);
 }
 
+/*
+ * Software masks and completion counts are global. In particular, the first
+ * M cluster on die 1 is not the boot cluster, and a core there cannot count
+ * towards die 0's last WFI. PMGR registers still use die-local indices.
+ */
+static unsigned int t6050_cluster_id(const struct apple_sleep *s, u64 mpidr)
+{
+	return T6050_CLUSTERS_PER_DIE * sleep_cpu_die(s, mpidr) + sleep_cpu_cluster(s, mpidr);
+}
+
 static struct t6050_cluster_rt *
 t6050_cluster_rt_find(struct apple_sleep_region_state *r, unsigned int cluster)
 {
@@ -3107,7 +3138,7 @@ static int t6050_check_early_cpus(struct apple_sleep *s)
 	if (!s->soc->clusters_down_first)
 		return 0;
 	for_each_present_cpu(cpu) {
-		cluster = sleep_cpu_cluster(s, cpu_logical_map(cpu));
+		cluster = t6050_cluster_id(s, cpu_logical_map(cpu));
 		if ((cluster == 1 || cluster == 2) &&
 		    !t6050_early_cpu_allowed(spin_table_cpu_tracked_off(cpu),
 					     cpumask_test_cpu(cpu, &r->dyn_cpus_off))) {
@@ -3262,7 +3293,7 @@ static int t6050_cpm_prop(struct apple_sleep *s, const char *name, u64 **ops, un
  */
 static void __noreturn t6050_cpu_down(struct apple_sleep *s, u64 mpidr)
 {
-	unsigned int c = sleep_cpu_cluster(s, mpidr);
+	unsigned int c = t6050_cluster_id(s, mpidr);
 
 	if (c < ARRAY_SIZE(s->region->cpus_down))
 		atomic_inc(&s->region->cpus_down[c]);
@@ -3441,7 +3472,7 @@ static void t6050_clusters_down_first(struct apple_sleep *s)
 	cpumask_clear(&cl_cpus[1]);
 	cpumask_clear(&cl_cpus[2]);
 	for_each_present_cpu(cpu) {
-		c = sleep_cpu_cluster(s, cpu_logical_map(cpu));
+		c = t6050_cluster_id(s, cpu_logical_map(cpu));
 		if (c == 1 || c == 2)
 			cpumask_set_cpu(cpu, &cl_cpus[c]);
 	}
@@ -4734,7 +4765,7 @@ static void t6050_cluster_cpu_killed(struct apple_sleep *s, u64 mpidr)
 
 	if (!r)
 		return;
-	cl = t6050_cluster_rt_find(r, sleep_cpu_cluster(s, mpidr));
+	cl = t6050_cluster_rt_find(r, t6050_cluster_id(s, mpidr));
 	if (!cl)
 		return;
 
@@ -4837,7 +4868,7 @@ static int t6050_cluster_on(struct apple_sleep *s, u64 mpidr)
 
 	if (!r)
 		return 0;
-	cl = t6050_cluster_rt_find(r, sleep_cpu_cluster(s, mpidr));
+	cl = t6050_cluster_rt_find(r, t6050_cluster_id(s, mpidr));
 	if (!cl)
 		return 0;
 
@@ -5229,9 +5260,9 @@ static int t6050_cluster_rt_init(struct apple_sleep *s)
 		u64 mpidr = cpu_logical_map(cpu);
 		struct t6050_cluster_rt *cl;
 
-		if (!t6050_sleep_cpu_valid(mpidr))
+		if (!t6050_sleep_cpu_valid(mpidr & ~s->soc->cpu_die_bit))
 			continue;
-		cl = t6050_cluster_rt_find(r, sleep_cpu_cluster(s, mpidr));
+		cl = t6050_cluster_rt_find(r, t6050_cluster_id(s, mpidr));
 		if (cl)
 			cpumask_set_cpu(cpu, &cl->cpus);
 	}
