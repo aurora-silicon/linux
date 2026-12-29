@@ -289,6 +289,20 @@ enum drm_aurora_feat_compat_flags {
  */
 #define DRM_AURORA_FEAT_PARTIAL_ZLS_STORE		((1ULL) << 33)
 
+/*
+ * DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP: the kernel guarantees per-queue
+ * multi-render fence tracking without single-fence clobbering across
+ * overlapping 3D renders (preserving every active uncovered render fence in
+ * output fences, queue reclaim, teardown, and host-timestamp barriers) and
+ * resolves exact prior-distance counts across all admitted prior ranges
+ * (render-to-render counts > 1 remain gated by
+ * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR). Distinguishes fixed Tier 3 kernels from
+ * older Tier 3 kernels that advertised DRM_AURORA_FEAT_EXACT_RENDER_PRIOR
+ * while tracking only a single render fence. Defined after enum
+ * drm_aurora_feat_compat_flags so the enum keeps its 32-bit type.
+ */
+#define DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP		((1ULL) << 34)
+
 enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_CLASSIC		= 1, /* M3 Pro, M4 (firmware 27.2) */
 	DRM_AURORA_TIER_SKSM_HAL200	= 2, /* A18 Pro */

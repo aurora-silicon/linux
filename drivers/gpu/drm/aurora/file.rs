@@ -59,6 +59,18 @@ pub(crate) fn partial_zls_store_feat(spec: &ChipSpec) -> u64 {
     }
 }
 
+/// Return `DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP` when `spec`'s submission tier guarantees
+/// per-queue multi-render fence tracking without single-fence clobbering across overlapping 3D
+/// renders.
+#[inline]
+pub(crate) fn multi_render_overlap_feat(spec: &ChipSpec) -> u64 {
+    if spec.multi_render_overlap() {
+        uapi::DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP as u64
+    } else {
+        0
+    }
+}
+
 /// Allocate a non-zero u32 ID from `counter`, skipping `0` on wrap-around.
 #[inline]
 pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
@@ -889,6 +901,8 @@ impl AuroraFile {
         args.feat_compat |= ordered_partial_renders_feat(reg.spec);
         /* Firmware partial renders preserve attached depth/stencil planes on TVB overflow. */
         args.feat_compat |= partial_zls_store_feat(reg.spec);
+        /* Per-queue multi-render fence tracking without single-fence clobbering. */
+        args.feat_compat |= multi_render_overlap_feat(reg.spec);
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
                 | u64::from(

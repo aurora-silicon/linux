@@ -3127,4 +3127,51 @@ mod suite {
             eqs!(file::partial_zls_store_feat(ok!(chip::lookup_by_id(id))) => BIT);
         }
     }
+
+    #[test]
+    fn test_multi_render_overlap_feature_tiers() {
+        const BIT: u64 = uapi::DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP as u64;
+        const ZLS_BIT: u64 = uapi::DRM_AURORA_FEAT_PARTIAL_ZLS_STORE as u64;
+        const PRIOR: u64 = (1u64 << 34) - 1; /* bits 0..=31 enum, 32 COMPUTE_TA_BARRIERS, 33 ZLS */
+        eqs!(BIT => 1u64 << 34, ZLS_BIT => 1u64 << 33, BIT & PRIOR => 0);
+
+        let (mut tier3, mut classic, mut hal200, mut hal300_400) = (0usize, 0usize, 0usize, 0usize);
+        for spec in &chip::CHIPS {
+            if spec.is_tier3() {
+                tier3 += 1;
+                eqs!(
+                    spec.partial_zls_store() => true,
+                    file::partial_zls_store_feat(spec) => ZLS_BIT,
+                    spec.multi_render_overlap() => true,
+                    file::multi_render_overlap_feat(spec) => BIT,
+                    spec.ordered_partial_renders() => false,
+                    file::ordered_partial_renders_feat(spec) => 0,
+                );
+            } else if spec.is_classic() {
+                classic += 1;
+            } else if spec.cmd_abi == chip::CmdAbi::SksmHal200 {
+                hal200 += 1;
+            } else {
+                checks!(matches!(
+                    spec.cmd_abi,
+                    chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400
+                ));
+                hal300_400 += 1;
+            }
+            eqs!(
+                spec.multi_render_overlap() => true,
+                file::multi_render_overlap_feat(spec) => BIT,
+            );
+        }
+        checks!(tier3 >= 8, classic >= 6, hal200 >= 3, hal300_400 >= 7);
+        for id in [0x8103, 0x8112, 0x6020, 0x6030, 0x8132, 0x8140, 0x6050, 0x8152] {
+            eqs!(file::multi_render_overlap_feat(ok!(chip::lookup_by_id(id))) => BIT);
+        }
+        let m2 = ok!(chip::lookup_by_id(0x8112));
+        eqs!(
+            file::partial_zls_store_feat(m2) | file::multi_render_overlap_feat(m2)
+                => (1u64 << 33) | (1u64 << 34),
+            file::ordered_partial_renders_feat(m2) => 0,
+        );
+    }
 }

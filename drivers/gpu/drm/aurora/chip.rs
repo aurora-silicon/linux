@@ -1751,6 +1751,20 @@ impl ChipSpec {
         }
     }
 
+    /// Whether the submission tier guarantees per-queue multi-render fence tracking without
+    /// single-fence clobbering across overlapping 3D renders and exact prior-distance resolution
+    /// across all admitted prior counts (`DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP`): Tier 3
+    /// (`Tier3QueueState` / `Tier3FenceHistory` across all 8 FS queues), Classic (monotonic VM
+    /// render `StampSlot` + `RenderLog`), and SKSM HAL200/HAL300/HAL400 (per-pair monotonic
+    /// `StampSlot`s merged via `OutFence` + `RenderLog`).
+    #[inline]
+    pub(crate) const fn multi_render_overlap(&self) -> bool {
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic_or_tier3(),
+            CmdAbi::SksmHal200 | CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
+    }
+
     /// Idle reclaim needs a drain check for every engine using the VM.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {
