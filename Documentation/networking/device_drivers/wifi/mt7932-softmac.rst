@@ -25,6 +25,15 @@ gone for that time.
 Loading the module and taking the radio needs root. The module itself keeps
 nothing: the normal driver is back after a restart.
 
+After ``modprobe -r mt7932-softmac`` the radio has no driver, because
+``driver_override`` still names this one. A restart settles that. Without one,
+as root, with ``$dev`` for the name of the radio's PCI device::
+
+        echo > /sys/bus/pci/devices/$dev/driver_override
+        echo $dev > /sys/bus/pci/drivers_probe
+
+That way hasn't been tried on a MacBook Neo yet.
+
 When the chip fails, the host resets the radio again. Nothing names this
 driver on the new device, so the normal one binds.
 
