@@ -51,6 +51,52 @@ impl Residency {
     }
 }
 
+/// Result of one proactive background idle-VM unpin pass on a single VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProactiveIdleStep {
+    /// No further releasable idle BOs remain on this VM; no re-arm needed for it.
+    Dormant,
+    /// Reclaimed objects up to the per-pass victim cap; re-arm soon to finish draining.
+    Continue,
+    /// VM is still active or within its idle grace window; recheck after at least this many ms.
+    Wait(u32),
+}
+
+/// Elapsed hardware timer ticks since the most recent submission or bind on a VM.
+#[inline]
+pub(crate) fn idle_elapsed_ticks(now: u64, last_submit: u64, last_bind: u64) -> u64 {
+    let last_activity = if last_submit != 0 {
+        last_submit.max(last_bind)
+    } else {
+        last_bind
+    };
+    now.saturating_sub(last_activity)
+}
+
+/// Milliseconds remaining until `elapsed_ticks` reaches `min_idle_ms`, or `0` once reached.
+/// Non-zero results are clamped to `[1_000, min_idle_ms]` to avoid rapid re-arming churn.
+#[inline]
+pub(crate) fn proactive_idle_remaining_ms(
+    elapsed_ticks: u64,
+    freq: u64,
+    min_idle_ms: u64,
+) -> u32 {
+    if freq == 0 {
+        return min_idle_ms.min(u32::MAX as u64) as u32;
+    }
+    let threshold = freq.saturating_mul(min_idle_ms) / 1000;
+    if elapsed_ticks >= threshold {
+        return 0;
+    }
+    let rem_ticks = threshold - elapsed_ticks;
+    let rem_ms = rem_ticks
+        .saturating_mul(1000)
+        .saturating_add(freq - 1)
+        / freq;
+    let floor = 1_000u64.min(min_idle_ms);
+    rem_ms.clamp(floor, min_idle_ms).min(u32::MAX as u64) as u32
+}
+
 impl Vm {
     /// The steady state needs no VM or device lock. If repopulation fails
     /// (e.g. memory pressure), a retry starts at the first unfinished mapping.
@@ -259,13 +305,21 @@ impl Vm {
         bo_freed.saturating_add(spare_freed)
     }
 
-    pub(super) fn idle_reclaim_eligible(&self, drained: impl FnOnce(u32) -> bool) -> bool {
+    pub(super) fn idle_reclaim_eligible_ms(
+        &self,
+        min_idle_ms: u64,
+        include_bind: bool,
+        drained: impl FnOnce(u32) -> bool,
+    ) -> bool {
         let attached = self.active_queues.load(Ordering::Acquire);
-        // Ignore gaps between adjacent frames or inference submissions.
-        const IDLE_MS: u64 = 250;
-        let elapsed = shim::timer_counter()
-            .saturating_sub(self.last_submit.load(Ordering::Relaxed));
-        elapsed >= shim::timer_freq() * IDLE_MS / 1000
+        let now = shim::timer_counter();
+        let last_submit = self.last_submit.load(Ordering::Relaxed);
+        let elapsed = if include_bind {
+            idle_elapsed_ticks(now, last_submit, self.last_bind.load(Ordering::Relaxed))
+        } else {
+            now.saturating_sub(last_submit)
+        };
+        elapsed >= shim::timer_freq().saturating_mul(min_idle_ms) / 1000
             && drained(attached)
             && (!self.spec.is_classic() || classic_render_drained(
                 &self.classic_render_prep, &self.classic_render_pipe, |st| {
@@ -276,6 +330,81 @@ impl Vm {
             && !self.is_faulted()
             && !self.user_released.load(Ordering::Acquire)
             && !self.quarantined.load(Ordering::Acquire)
+    }
+
+    pub(super) fn idle_reclaim_eligible(&self, drained: impl FnOnce(u32) -> bool) -> bool {
+        // Ignore gaps between adjacent frames or inference submissions.
+        const IDLE_MS: u64 = 250;
+        self.idle_reclaim_eligible_ms(IDLE_MS, false, drained)
+    }
+
+    /// Return whether this VM currently holds any resident private or DONTNEED objects
+    /// that a proactive idle pass could unpin or purge. Returns `true` if `self.inner`
+    /// is contended so the caller rechecks after the grace window.
+    fn has_proactive_candidates(&self, min_bytes: usize) -> bool {
+        let Some(inner) = self.inner.try_lock() else {
+            return true;
+        };
+        if inner.pt.spare_pages() > 0 {
+            return true;
+        }
+        inner.mappings.tree.iter().any(|(_, m)| {
+            let Some(bo) = m._bo.as_ref() else {
+                return false;
+            };
+            (!m.evicted && bo.purge_candidate(self.uid))
+                || (bo.size() >= min_bytes
+                    && bo.reclaimable(self.uid)
+                    && gem::idle_releasable(bo))
+        })
+    }
+
+    /// Proactively purge DONTNEED objects and unpin idle private BOs once this VM has been
+    /// completely idle (no submits and no binds) for at least `min_idle_ms`.
+    ///
+    /// Moving idle private shmem BOs off the `Unevictable` LRU keeps `MemAvailable` accurate
+    /// and prevents idle GPU clients from holding hundreds of MiB pinned at boot without
+    /// touching active workloads.
+    pub(crate) fn reclaim_proactive_idle(
+        &self,
+        min_idle_ms: u64,
+        min_bytes: usize,
+        drained: impl Fn(u32) -> bool,
+    ) -> ProactiveIdleStep {
+        if self.is_faulted()
+            || self.user_released.load(Ordering::Acquire)
+            || self.quarantined.load(Ordering::Acquire)
+        {
+            return ProactiveIdleStep::Dormant;
+        }
+        let elapsed = idle_elapsed_ticks(
+            shim::timer_counter(),
+            self.last_submit.load(Ordering::Relaxed),
+            self.last_bind.load(Ordering::Relaxed),
+        );
+        let rem = proactive_idle_remaining_ms(elapsed, shim::timer_freq(), min_idle_ms);
+        if rem > 0 {
+            return if self.has_proactive_candidates(min_bytes) {
+                ProactiveIdleStep::Wait(rem)
+            } else {
+                ProactiveIdleStep::Dormant
+            };
+        }
+        if !self.has_proactive_candidates(min_bytes) {
+            return ProactiveIdleStep::Dormant;
+        }
+        let attached = self.active_queues.load(Ordering::Acquire);
+        if !drained(attached) {
+            return ProactiveIdleStep::Wait(1_000);
+        }
+        let purged = self.purge_advised_pages(u64::MAX, None);
+        match self.reclaim_idle_inner(u64::MAX, min_bytes, min_idle_ms, true, &drained) {
+            None => ProactiveIdleStep::Wait(1_000),
+            Some((freed, hit_cap)) if hit_cap && (freed > 0 || purged > 0) => {
+                ProactiveIdleStep::Continue
+            }
+            Some(_) => ProactiveIdleStep::Dormant,
+        }
     }
 
     /// Count reclaimable pages on this VM for the OS shrinker without allocating or blocking:
@@ -326,17 +455,29 @@ impl Vm {
         min_bytes: usize,
         drained: impl FnOnce(u32) -> bool,
     ) -> u64 {
+        const IDLE_MS: u64 = 250;
+        self.reclaim_idle_inner(target, min_bytes, IDLE_MS, false, drained)
+            .map_or(0, |(freed, _)| freed)
+    }
+
+    fn reclaim_idle_inner(
+        &self,
+        target: u64,
+        min_bytes: usize,
+        min_idle_ms: u64,
+        include_bind: bool,
+        drained: impl FnOnce(u32) -> bool,
+    ) -> Option<(u64, bool)> {
         if target == 0 {
-            return 0;
+            return Some((0, false));
         }
-        let Some(mut inner) = self.inner.try_lock() else { return 0 };
-        let Some(newly_closed) = self.residency.close_idle() else { return 0 };
-        let abort = || {
-            if newly_closed { self.residency.reopen(); }
-            0
-        };
-        if !self.idle_reclaim_eligible(drained) {
-            return abort();
+        let Some(mut inner) = self.inner.try_lock() else { return None };
+        let Some(newly_closed) = self.residency.close_idle() else { return None };
+        if !self.idle_reclaim_eligible_ms(min_idle_ms, include_bind, drained) {
+            if newly_closed {
+                self.residency.reopen();
+            }
+            return None;
         }
 
         let VmInner { pt, mappings, binding, .. } = &mut *inner;
@@ -347,9 +488,11 @@ impl Vm {
         let mut skipped_n = 0usize;
         let mut bo_freed = 0u64;
         let mut displaced = false;
+        let mut hit_cap = true;
 
         for _ in 0..MAX_VICTIMS_PER_VM {
             if bo_freed.saturating_add(spare_freed) >= target {
+                hit_cap = false;
                 break;
             }
             // Prefer a fresh victim over retrying one whose SG lease was busy.
@@ -362,6 +505,7 @@ impl Vm {
                     && !skipped[..skipped_n].contains(&ptr))
                     .then_some((!m.evicted, bo))
             }).max_by_key(|(fresh, bo)| (*fresh, bo.size())) else {
+                hit_cap = false;
                 break;
             };
             let bo = bo.clone();
@@ -372,6 +516,7 @@ impl Vm {
                     skipped_n += 1;
                     continue;
                 }
+                hit_cap = false;
                 break;
             }
             displaced = true;
@@ -390,11 +535,12 @@ impl Vm {
                     skipped[skipped_n] = ptr;
                     skipped_n += 1;
                 } else {
+                    hit_cap = false;
                     break;
                 }
             }
         }
         self.residency.finish_idle(newly_closed, displaced);
-        bo_freed.saturating_add(spare_freed)
+        Some((bo_freed.saturating_add(spare_freed), hit_cap))
     }
 }
