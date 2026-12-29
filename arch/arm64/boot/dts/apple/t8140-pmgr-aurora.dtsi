@@ -1237,6 +1237,7 @@
 };
 
 &ps_smc_i2cm0 {
+	/delete-property/ apple,always-on;
 	power-domains = <&ps_smc_fabric>;
 	status = "okay";
 };
