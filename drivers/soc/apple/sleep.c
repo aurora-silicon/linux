@@ -11714,7 +11714,8 @@ static const struct apple_sleep_gate_coproc t8132_gate_coprocs[] = {
 	{ "/soc/dcp@286e00000", true, 0x1e8 },
 	{ "/soc/dcp@48ae00000", true, 0x4f0 },
 	{ "/soc/pmp@380500000", true },	{ "/soc/dma-controller@3ade00000", true },
-	{ "/soc/nvme@40000" },		{ "/soc/mtp@394600000" },
+	{ .compatible = "apple,t8132-nvme-ans2" },
+	{ "/soc/mtp@394600000" },
 	{ "/soc/aop@390600000" },	{ "/soc/smc@38c600000" },
 	{ "/soc/sep@3aa600000" },
 	/* Its driver's last stop lowers the domain. */
