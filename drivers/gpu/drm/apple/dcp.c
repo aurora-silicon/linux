@@ -6339,6 +6339,7 @@ static bool dcp_adopted_release_after_iomfb(struct apple_dcp *dcp)
  */
 static DEFINE_MUTEX(dcp_lid_lock);
 static struct apple_dcp *dcp_lid_dcp;	/* dcp_lid_lock; its panel goes by the lid */
+static LIST_HEAD(dcp_lid_boot_list);	/* dcp_lid_lock; panels with pending boot scanout */
 static atomic_t dcp_lid_closed = ATOMIC_INIT(-1);	/* -1: no lid switch yet */
 static DEFINE_MUTEX(dcp_lid_users_lock);
 static unsigned int dcp_lid_users;	/* dcp_lid_users_lock: they need the handler */
@@ -6442,6 +6443,16 @@ static void dcp_lid_work_fn(struct work_struct *work)
 	bool waited, free;
 
 	guard(mutex)(&dcp_lid_lock);
+	if (closed > 0) {
+		struct apple_dcp *boot_dcp;
+
+		list_for_each_entry(boot_dcp, &dcp_lid_boot_list, lid_boot_link) {
+			if (READ_ONCE(boot_dcp->boot_clamshell_ready) &&
+			    READ_ONCE(boot_dcp->boot_surface_pending))
+				queue_work(system_freezable_wq,
+					   &boot_dcp->boot_clamshell_work);
+		}
+	}
 	dcp = dcp_lid_dcp;
 	if (!dcp || closed < 0)
 		return;
@@ -7197,6 +7208,7 @@ static bool dcp_h17g_panel(struct apple_dcp *dcp)
 
 static bool dcp_t6041_dpms_capable(struct apple_dcp *dcp);
 static bool dcp_13_5_dpms_capable(struct apple_dcp *dcp);
+static bool dcp_dpms_power_cycles(struct apple_dcp *dcp);
 static bool dcp_dpms_power_off(struct apple_dcp *dcp);
 static bool dcp_dpms_power_on(struct apple_dcp *dcp);
 static void dcp_13_5_dpms_wake_for_unbind(struct apple_dcp *dcp);
@@ -7675,8 +7687,11 @@ void dcp_poweroff(struct platform_device *pdev)
 	bool scans_on = dcp_uses_soft_dpms(dcp) || dcp_h17g_panel(dcp);
 	bool stop_confirmed = dcp_crtc_poweroff(pdev);
 
-	if (!scans_on)
+	if (!scans_on) {
+		if (stop_confirmed && dcp_retire_boot_scanout(dcp))
+			dev_dbg(dcp->dev, "boot scanout retired (display powered off)\n");
 		dcp_fabric_pmp_crtc_off(dcp, stop_confirmed);
+	}
 	dcp_ext_release(dcp);
 }
 
@@ -7892,6 +7907,122 @@ void dcp_backlight_takeover_registered(struct platform_device *pdev)
 	    !dcp_has_panel(dcp) || !dcp->brightness.maximum)
 		return;
 	schedule_work(&dcp->bl_register_wq);
+}
+
+static bool dcp_clamshell_boot_poweroff_capable(struct apple_dcp *dcp)
+{
+	if (!dcp_has_panel(dcp) || dcp->external || !READ_ONCE(dcp->active))
+		return false;
+	if (dcp_uses_soft_dpms(dcp))
+		return dcp_dpms_power_cycles(dcp) || dcp_v27_dpms_capable(dcp);
+	return dcp_t6041_dpms_capable(dcp);
+}
+
+/*
+ * In clamshell mode (lid closed) a compositor may leave the internal panel
+ * CRTC inactive from boot, so neither a displayed swap nor atomic_disable()
+ * ever runs. Once apple-drm has taken over from the boot framebuffer, power
+ * off the inactive panel through the hardware-confirmed DPMS path so boot
+ * scanout DMA stops and apple-mcc can enable SLC allocation.
+ */
+static bool dcp_boot_clamshell_retire(struct apple_dcp *dcp)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_commit *commit;
+	int ret;
+
+	if (!dcp || !READ_ONCE(dcp->boot_surface_pending) ||
+	    !READ_ONCE(dcp->boot_clamshell_ready) ||
+	    READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->crashed) ||
+	    !dcp_lid_is_closed() || !dcp_clamshell_boot_poweroff_capable(dcp))
+		return false;
+
+	crtc = dcp->crtc ? &dcp->crtc->base : NULL;
+	if (!crtc)
+		return false;
+
+	drm_modeset_lock(&crtc->mutex, NULL);
+	if (crtc->state && crtc->state->commit &&
+	    !completion_done(&crtc->state->commit->hw_done)) {
+		commit = drm_crtc_commit_get(crtc->state->commit);
+		drm_modeset_unlock(&crtc->mutex);
+		if (!wait_for_completion_timeout(&commit->hw_done,
+						 msecs_to_jiffies(2000))) {
+			drm_crtc_commit_put(commit);
+			return false;
+		}
+		drm_crtc_commit_put(commit);
+		drm_modeset_lock(&crtc->mutex, NULL);
+	}
+
+	if (!READ_ONCE(dcp->boot_surface_pending) ||
+	    !READ_ONCE(dcp->boot_clamshell_ready) ||
+	    READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->crashed) ||
+	    !dcp_lid_is_closed() ||
+	    (crtc->state && crtc->state->active) ||
+	    READ_ONCE(dcp->mode_state.valid)) {
+		drm_modeset_unlock(&crtc->mutex);
+		return false;
+	}
+
+	if (dcp_uses_soft_dpms(dcp)) {
+		iomfb_v27_idle_cache_cancel(dcp);
+		iomfb_edr_wind_down_v27(dcp);
+		ret = dcp_backlight_dpms(dcp, false);
+		if (ret && ret != -ENODATA)
+			dev_warn(dcp->dev, "backlight blank unavailable: %d\n", ret);
+	}
+	dcp_dpms_power_off(dcp);
+	drm_modeset_unlock(&crtc->mutex);
+
+	return !READ_ONCE(dcp->boot_surface_pending);
+}
+
+static void dcp_boot_clamshell_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp,
+					     boot_clamshell_work);
+	struct drm_device *drm;
+	int idx;
+
+	if (!dcp->crtc || !dcp->crtc->base.dev)
+		return;
+	drm = dcp->crtc->base.dev;
+	if (!drm_dev_enter(drm, &idx))
+		return;
+	dcp_boot_clamshell_retire(dcp);
+	drm_dev_exit(idx);
+}
+
+void dcp_boot_scanout_drm_ready(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+
+	if (!dcp || !dcp->boot_clamshell_initialized ||
+	    !READ_ONCE(dcp->boot_surface_pending) ||
+	    !dcp_clamshell_boot_poweroff_capable(dcp))
+		return;
+
+	scoped_guard(mutex, &dcp_lid_lock) {
+		WRITE_ONCE(dcp->boot_clamshell_ready, true);
+		if (list_empty(&dcp->lid_boot_link))
+			list_add_tail(&dcp->lid_boot_link, &dcp_lid_boot_list);
+	}
+	if (!dcp->clamshell)
+		dcp_lid_get(dcp);
+	if (dcp_lid_is_closed())
+		queue_work(system_freezable_wq, &dcp->boot_clamshell_work);
+}
+
+static void dcp_boot_clamshell_stop(struct apple_dcp *dcp)
+{
+	if (!dcp || !dcp->boot_clamshell_initialized)
+		return;
+	scoped_guard(mutex, &dcp_lid_lock) {
+		WRITE_ONCE(dcp->boot_clamshell_ready, false);
+		list_del_init(&dcp->lid_boot_link);
+	}
+	cancel_work_sync(&dcp->boot_clamshell_work);
 }
 
 VISIBLE_IF_KUNIT void dcp_work_register_backlight(struct work_struct *work)
@@ -10124,7 +10255,7 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 		dcp_ext_give_up(dcp, ret, "bind");
 		return 0;
 	}
-	/* Its display may have to do without a lent engine (dcp_peer_alone()). */
+	/* Watch the lid switch on dual-pipe peers so dcp_peer_alone() sees lid state. */
 	if (!ret && dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->hw.v27_dual_pipe_peer)
 		dcp_lid_get(dcp);
 	return ret;
@@ -10199,6 +10330,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		apple_sleep_v27_unregister(dev);
 	if (dcp->prc_cal_work_initialized)
 		cancel_delayed_work_sync(&dcp->prc_cal_load_work);
+	dcp_boot_clamshell_stop(dcp);
 	/* Restore a soft-off panel while the IOMFB queue is still active. */
 	dcp_v27_dpms_handoff(dcp);
 	dcp_indicator_release(dcp);
@@ -11543,6 +11675,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&dcp->ext_plug_wq, dcp_ext_plug_work);
 	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_s2r_prewarm_off_work);
 	INIT_DELAYED_WORK(&dcp->dpms_ext_wq, dcp_dpms_ext_work);
+	INIT_LIST_HEAD(&dcp->lid_boot_link);
+	INIT_WORK(&dcp->boot_clamshell_work, dcp_boot_clamshell_work);
+	dcp->boot_clamshell_initialized = true;
 	mutex_init(&dcp->s2r_prewarm_lock);
 	ret = dcp_ext_hold_register(dcp);
 	if (ret)
@@ -12306,8 +12441,10 @@ VISIBLE_IF_KUNIT void dcp_platform_shutdown(struct platform_device *pdev)
 	/* The iBoot interface's display stays as it is: no component to remove. */
 	if (dcp && dcp_is_iboot(dcp))
 		return;
-	if (dcp)
+	if (dcp) {
+		dcp_boot_clamshell_stop(dcp);
 		dcp_v27_dpms_handoff(dcp);
+	}
 
 	dcp_ext_idle_close(dcp, dcp && dcp->t6041_ext_idle && !dcp_hibernating());
 
@@ -16053,6 +16190,8 @@ static void __dcp_dpms_power_off(struct apple_dcp *dcp)
 			return;
 		}
 		dcp->dpms_powered_off = true;
+		if (dcp_retire_boot_scanout(dcp))
+			dev_dbg(dcp->dev, "boot scanout retired (T6041 display powered off)\n");
 		dev_dbg(dcp->dev, "DPMS: T6041 display powered off in %lld ms\n",
 			ktime_ms_delta(ktime_get(), start));
 		return;
@@ -16069,6 +16208,8 @@ static void __dcp_dpms_power_off(struct apple_dcp *dcp)
 			return;
 		}
 		dcp->dpms_powered_off = true;
+		if (dcp_retire_boot_scanout(dcp))
+			dev_dbg(dcp->dev, "boot scanout retired (display powered off)\n");
 		if (!ret)
 			dev_dbg(dcp->dev, "DPMS: T8103 13.5 display powered off in %lld ms\n",
 				ktime_ms_delta(ktime_get(), start));
@@ -16085,6 +16226,8 @@ static void __dcp_dpms_power_off(struct apple_dcp *dcp)
 		ret = dcp_s2r_domains_off(dcp);
 	dcp_s2r_put_darts(dcp);
 	dcp->dpms_powered_off = true;
+	if (READ_ONCE(dcp->s2r_fw_down) && dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev, "boot scanout retired (display firmware stopped)\n");
 	dev_dbg(dcp->dev, "DPMS: display powered off in %lld ms: %d\n",
 		ktime_ms_delta(ktime_get(), start), ret);
 }

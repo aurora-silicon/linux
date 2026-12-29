@@ -4162,6 +4162,11 @@ static int apple_drm_init(struct device *dev)
 	list_add_tail(&apple->pm_node, &apple_drm_pm_list);
 	mutex_unlock(&apple_drm_pm_lock);
 
+	/* Clamshell boot: power off an unused panel so boot scanout retires. */
+	drm_for_each_crtc(crtc, &apple->drm)
+		if (!t8132_ext_crtc(crtc))
+			dcp_boot_scanout_drm_ready(to_apple_crtc(crtc)->dcp);
+
 	return 0;
 
 err_unlock:

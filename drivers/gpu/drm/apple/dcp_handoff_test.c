@@ -209,6 +209,7 @@ struct dcp_handoff_scanout_ctx {
 	unsigned int connect_calls;
 	int release_ret;
 	int hpd_level;
+	bool poweroff_ret;
 };
 
 static struct dcp_handoff_scanout_ctx *dcp_handoff_scanout_cur;
@@ -232,7 +233,7 @@ static int dcp_handoff_hdmi_hpd_stub(struct apple_dcp *dcp)
 static bool dcp_handoff_poweroff_stub(struct apple_dcp *dcp, bool pipe_unplugged)
 {
 	dcp_handoff_scanout_cur->poweroff_calls++;
-	return false;
+	return dcp_handoff_scanout_cur->poweroff_ret;
 }
 
 static int dcp_handoff_dptx_connect_stub(struct apple_dcp *dcp, u32 port)
@@ -522,6 +523,370 @@ static void dcp_handoff_adopted_up_until_released(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->adopted_dptx_up);
 }
 
+static void dcp_handoff_noop_work(struct work_struct *work)
+{
+}
+
+static void dcp_handoff_init_poweroff_dcp(struct apple_dcp *dcp,
+					  struct platform_device *pdev,
+					  struct device *dev)
+{
+	pdev->dev = *dev;
+	platform_set_drvdata(pdev, dcp);
+	dcp->dev = dev;
+	dcp->boot_surface_pending = true;
+	dcp->boot_scanout_reserved = true;
+	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_handoff_noop_work);
+	INIT_WORK(&dcp->s2r_prewarm_work, dcp_handoff_noop_work);
+	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_handoff_noop_work);
+	INIT_DELAYED_WORK(&dcp->dpms_ext_wq, dcp_handoff_noop_work);
+	INIT_DELAYED_WORK(&dcp->v27_idle_cache_work, dcp_handoff_noop_work);
+	INIT_LIST_HEAD(&dcp->iomfb.pending);
+	mutex_init(&dcp->s2r_prewarm_lock);
+	mutex_init(&dcp->iomfb.lock);
+	spin_lock_init(&dcp->backlight.lock);
+	spin_lock_init(&dcp->v27_idle_lock);
+}
+
+/*
+ * CRTC atomic disable (dcp_poweroff()) retires the boot scanout only after a
+ * hardware-confirmed power-off. Unconfirmed stops, backlight-only soft DPMS,
+ * and H17G panels whose pipe stays on must stay fail-closed.
+ */
+static void dcp_handoff_poweroff_retire(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "dcp-handoff-poweroff");
+	struct dcp_handoff_scanout_ctx ctx;
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	kunit_activate_static_stub(test, dcp_notify_boot_scanout_retired,
+				   dcp_handoff_notify_retired_stub);
+	kunit_activate_static_stub(test, _dcp_poweroff,
+				   dcp_handoff_poweroff_stub);
+
+	/* 1. Confirmed _dcp_poweroff() retires boot scanout once (idempotent). */
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.poweroff_ret = true;
+	dcp_handoff_scanout_cur = &ctx;
+	dcp_handoff_init_poweroff_dcp(dcp, pdev, dev);
+	dcp->fw_compat = DCP_FIRMWARE_V_14_7;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.width_mm = 300;
+	dcp_poweroff(pdev);
+	KUNIT_EXPECT_EQ(test, ctx.poweroff_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
+	dcp_poweroff(pdev);
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
+
+	/* 2. Unconfirmed _dcp_poweroff() stays fail-closed. */
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.poweroff_ret = false;
+	dcp_handoff_scanout_cur = &ctx;
+	dcp_handoff_init_poweroff_dcp(dcp, pdev, dev);
+	dcp->fw_compat = DCP_FIRMWARE_V_14_7;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.width_mm = 300;
+	dcp_poweroff(pdev);
+	KUNIT_EXPECT_EQ(test, ctx.poweroff_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+
+	/* 3. Backlight-only soft DPMS (no V27/S2R power-off) stays fail-closed. */
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.poweroff_ret = true;
+	dcp_handoff_scanout_cur = &ctx;
+	dcp_handoff_init_poweroff_dcp(dcp, pdev, dev);
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.width_mm = 300;
+	dcp_poweroff(pdev);
+	KUNIT_EXPECT_EQ(test, ctx.poweroff_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+
+	/* 4. H17G blank-only panel (pipe stays scanning) is not clamshell-capable. */
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.poweroff_ret = true;
+	dcp_handoff_scanout_cur = &ctx;
+	dcp_handoff_init_poweroff_dcp(dcp, pdev, dev);
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.width_mm = 300;
+	dcp->active = true;
+	KUNIT_EXPECT_FALSE(test, dcp_clamshell_boot_poweroff_capable(dcp));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+}
+
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+struct dcp_handoff_clamshell_ctx {
+	unsigned int retired_calls;
+	unsigned int plain_calls;
+	bool display_described;
+	bool last_plain_on;
+	int plain_ret;
+};
+
+static struct dcp_handoff_clamshell_ctx *dcp_handoff_clamshell_cur;
+
+static void dcp_handoff_clamshell_notify_stub(struct apple_dcp *dcp)
+{
+	dcp_handoff_clamshell_cur->retired_calls++;
+}
+
+static bool dcp_handoff_display_described_stub(struct apple_dcp *dcp)
+{
+	return dcp_handoff_clamshell_cur->display_described;
+}
+
+static int dcp_handoff_sleep_plain_stub(struct apple_dcp *dcp, bool on)
+{
+	dcp_handoff_clamshell_cur->plain_calls++;
+	dcp_handoff_clamshell_cur->last_plain_on = on;
+	if (!dcp_handoff_clamshell_cur->plain_ret)
+		WRITE_ONCE(dcp->pipe_enabled_h17p, on);
+	return dcp_handoff_clamshell_cur->plain_ret;
+}
+
+static void dcp_handoff_restore_lid(void *data)
+{
+	atomic_set(&dcp_lid_closed, (int)(long)data);
+}
+
+static void dcp_handoff_restore_sys_state(void *data)
+{
+	system_state = (enum system_states)(long)data;
+}
+
+static void dcp_handoff_iomfb_drain_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, iomfb.work);
+	struct iomfb_transaction *tx, *tmp;
+	LIST_HEAD(done);
+
+	scoped_guard(mutex, &dcp->iomfb.lock) {
+		list_splice_init(&dcp->iomfb.pending, &done);
+		dcp->iomfb.queued = 0;
+		dcp->iomfb.backlight_queued = false;
+	}
+	list_for_each_entry_safe(tx, tmp, &done, link) {
+		list_del(&tx->link);
+		if (tx->release)
+			tx->release(tx);
+	}
+}
+
+static struct apple_dcp *
+dcp_handoff_v27_panel_dcp(struct kunit *test, struct device *dev,
+			  struct platform_device *pdev,
+			  struct apple_crtc *crtc,
+			  struct drm_crtc_state *crtc_state,
+			  struct dcp_handoff_clamshell_ctx *ctx)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	memset(pdev, 0, sizeof(*pdev));
+	memset(crtc, 0, sizeof(*crtc));
+	memset(crtc_state, 0, sizeof(*crtc_state));
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->display_described = true;
+	dcp_handoff_clamshell_cur = ctx;
+
+	dcp_handoff_init_poweroff_dcp(dcp, pdev, dev);
+	INIT_WORK(&dcp->iomfb.work, dcp_handoff_iomfb_drain_work);
+	INIT_LIST_HEAD(&dcp->lid_boot_link);
+	INIT_WORK(&dcp->boot_clamshell_work, dcp_handoff_noop_work);
+	init_completion(&dcp->v27_wake_video);
+	init_completion(&dcp->v27_wake_hotplug);
+	drm_modeset_lock_init(&crtc->base.mutex);
+	crtc->base.state = crtc_state;
+	crtc->dcp = pdev;
+	dcp->crtc = crtc;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.adopt_live_session = true;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.width_mm = 300;
+	dcp->active = true;
+	dcp->boot_clamshell_initialized = true;
+	dcp->boot_clamshell_ready = true;
+	return dcp;
+}
+
+/*
+ * Clamshell boot on V27 internal panels must power off an unused panel via
+ * hardware-confirmed plain A484(0) and retire boot scanout so apple-mcc can
+ * enable SLC, while never retiring active scanout, lid-open boots, backlight-
+ * only panels, or timed-out / failed A484(0) replies.
+ */
+static void dcp_handoff_clamshell_boot_retire(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "dcp-handoff-clamshell");
+	struct dcp_handoff_clamshell_ctx ctx;
+	struct drm_crtc_state crtc_state;
+	struct platform_device *pdev;
+	struct apple_crtc *crtc;
+	struct apple_dcp *dcp;
+	enum system_states saved_sys = system_state;
+	int saved_lid = atomic_read(&dcp_lid_closed);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_handoff_restore_lid,
+						  (void *)(long)saved_lid),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_handoff_restore_sys_state,
+						  (void *)(long)saved_sys),
+			0);
+	system_state = SYSTEM_RUNNING;
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, crtc);
+
+	kunit_activate_static_stub(test, dcp_notify_boot_scanout_retired,
+				   dcp_handoff_clamshell_notify_stub);
+	kunit_activate_static_stub(test, iomfb_v27_display_described,
+				   dcp_handoff_display_described_stub);
+	kunit_activate_static_stub(test, iomfb_v27_sleep_plain,
+				   dcp_handoff_sleep_plain_stub);
+
+	/* 1. Lid open: must not power off or retire boot scanout. */
+	dcp = dcp_handoff_v27_panel_dcp(test, dev, pdev, crtc, &crtc_state, &ctx);
+	atomic_set(&dcp_lid_closed, 0);
+	KUNIT_EXPECT_FALSE(test, dcp_boot_clamshell_retire(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+
+	/* 2. Active CRTC scanout even with lid closed: never retire prematurely. */
+	dcp = dcp_handoff_v27_panel_dcp(test, dev, pdev, crtc, &crtc_state, &ctx);
+	atomic_set(&dcp_lid_closed, 1);
+	crtc_state.active = true;
+	KUNIT_EXPECT_FALSE(test, dcp_boot_clamshell_retire(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+
+	/* 3. Mode already programmed: defer to normal KMS commit / atomic_disable. */
+	dcp = dcp_handoff_v27_panel_dcp(test, dev, pdev, crtc, &crtc_state, &ctx);
+	atomic_set(&dcp_lid_closed, 1);
+	dcp->mode_state.valid = true;
+	KUNIT_EXPECT_FALSE(test, dcp_boot_clamshell_retire(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+
+	/* 4. Undescribed V27 display (backlight-only soft DPMS): fail closed. */
+	dcp = dcp_handoff_v27_panel_dcp(test, dev, pdev, crtc, &crtc_state, &ctx);
+	atomic_set(&dcp_lid_closed, 1);
+	ctx.display_described = false;
+	KUNIT_EXPECT_FALSE(test, dcp_boot_clamshell_retire(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+
+	/*
+	 * 5. Clamshell boot with inactive V27 panel and confirmed A484(0):
+	 * soft-powers off even before pipe_enabled_h17p was set and retires
+	 * boot scanout once. First wake with !mode_state.valid keeps
+	 * v27_keep_mode clear so the first modeset runs cleanly.
+	 */
+	dcp = dcp_handoff_v27_panel_dcp(test, dev, pdev, crtc, &crtc_state, &ctx);
+	atomic_set(&dcp_lid_closed, 1);
+	KUNIT_EXPECT_TRUE(test, dcp_boot_clamshell_retire(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx.last_plain_on);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_dpms_soft_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_dpms_uncertain));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
+	/* Idempotent on a second call. */
+	KUNIT_EXPECT_FALSE(test, dcp_boot_clamshell_retire(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
+	/* First wake with no prior DRM mode must not set v27_keep_mode. */
+	scoped_guard(mutex, &dcp->s2r_prewarm_lock)
+		KUNIT_EXPECT_EQ(test, dcp_v27_dpms_on_locked(dcp, true), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_dpms_soft_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_keep_mode));
+	/* Subsequent DPMS cycle with a valid DRM mode preserves v27_keep_mode. */
+	dcp->mode_state.valid = true;
+	scoped_guard(mutex, &dcp->s2r_prewarm_lock) {
+		dcp_v27_dpms_off_locked(dcp);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_dpms_soft_off));
+		KUNIT_EXPECT_EQ(test, dcp_v27_dpms_on_locked(dcp, true), 0);
+	}
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_keep_mode));
+
+	/* 6. Timed-out A484(0) leaves panel state uncertain: fail closed. */
+	dcp = dcp_handoff_v27_panel_dcp(test, dev, pdev, crtc, &crtc_state, &ctx);
+	atomic_set(&dcp_lid_closed, 1);
+	ctx.plain_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_FALSE(test, dcp_boot_clamshell_retire(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_dpms_soft_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_dpms_uncertain));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+
+	/* 7. Firmware error on A484(0): fail closed. */
+	dcp = dcp_handoff_v27_panel_dcp(test, dev, pdev, crtc, &crtc_state, &ctx);
+	atomic_set(&dcp_lid_closed, 1);
+	ctx.plain_ret = -EREMOTEIO;
+	KUNIT_EXPECT_FALSE(test, dcp_boot_clamshell_retire(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_dpms_soft_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+
+	/* 8. Atomic disable (dcp_poweroff()) on V27 panel retires on confirmed A484(0). */
+	dcp = dcp_handoff_v27_panel_dcp(test, dev, pdev, crtc, &crtc_state, &ctx);
+	dcp->pipe_enabled_h17p = true;
+	dcp_poweroff(pdev);
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx.last_plain_on);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_dpms_soft_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
+
+	/* 9. Reboot/shutdown (system_state > SYSTEM_RUNNING) stays fail-closed. */
+	dcp = dcp_handoff_v27_panel_dcp(test, dev, pdev, crtc, &crtc_state, &ctx);
+	atomic_set(&dcp_lid_closed, 1);
+	system_state = SYSTEM_RESTART;
+	KUNIT_EXPECT_FALSE(test, dcp_boot_clamshell_retire(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.plain_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+	system_state = SYSTEM_RUNNING;
+}
+#endif
+
 static struct kunit_case dcp_handoff_cases[] = {
 	KUNIT_CASE(dcp_handoff_external_idle),
 	KUNIT_CASE(dcp_handoff_boot_notch),
@@ -531,6 +896,10 @@ static struct kunit_case dcp_handoff_cases[] = {
 	KUNIT_CASE(dcp_handoff_headless_fixed_hdmi_retire),
 	KUNIT_CASE(dcp_handoff_headless_typec_and_panel_retire),
 	KUNIT_CASE(dcp_handoff_adopted_up_until_released),
+	KUNIT_CASE(dcp_handoff_poweroff_retire),
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+	KUNIT_CASE(dcp_handoff_clamshell_boot_retire),
+#endif
 	{}
 };
 

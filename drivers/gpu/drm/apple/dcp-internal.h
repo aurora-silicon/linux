@@ -1813,6 +1813,10 @@ struct apple_dcp {
 	bool surfaces_cleared;
 	bool boot_surface_pending;
 	bool boot_scanout_reserved;
+	bool boot_clamshell_initialized;
+	bool boot_clamshell_ready;
+	struct list_head lid_boot_link;
+	struct work_struct boot_clamshell_work;
 
 	/* The first power-on must cycle the panel handed over lit. */
 	bool panel_cold_poweron;
@@ -3236,6 +3240,7 @@ int dcp_v27_ext_idle_wake(struct apple_dcp *dcp);
 int dcp_v27_dpms_prepare(struct apple_dcp *dcp, bool deep_sleep);
 void dcp_v27_dpms_complete(struct apple_dcp *dcp);
 void dcp_v27_dpms_handoff(struct apple_dcp *dcp);
+bool dcp_v27_dpms_capable(struct apple_dcp *dcp);
 void dcp_v27_dpms_off_locked(struct apple_dcp *dcp);
 int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present);
 bool dcp_v27_early_selected(struct apple_dcp *dcp);
@@ -3267,6 +3272,7 @@ static inline int dcp_v27_ext_idle_wake(struct apple_dcp *dcp) { return -EOPNOTS
 static inline int dcp_v27_dpms_prepare(struct apple_dcp *dcp, bool deep_sleep) { return 0; }
 static inline void dcp_v27_dpms_complete(struct apple_dcp *dcp) { }
 static inline void dcp_v27_dpms_handoff(struct apple_dcp *dcp) { }
+static inline bool dcp_v27_dpms_capable(struct apple_dcp *dcp) { return false; }
 static inline void dcp_v27_dpms_off_locked(struct apple_dcp *dcp) { }
 static inline int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present) { return 0; }
 static inline bool dcp_v27_early_selected(struct apple_dcp *dcp) { return false; }

@@ -1410,6 +1410,8 @@ bool iomfb_v27_display_described(struct apple_dcp *dcp)
 {
 	u8 args[IOMFB_V27_STAGE_ARGS];
 
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_display_described, dcp);
+
 	return !iomfb_v27_display_args(dcp, false, args) &&
 	       !iomfb_v27_display_args(dcp, true, args);
 }
@@ -1431,6 +1433,8 @@ int iomfb_v27_sleep_rpc(struct apple_dcp *dcp, bool a500, bool on)
 /* A484's plain form: the display's own (soft) power state, off and on. */
 int iomfb_v27_sleep_plain(struct apple_dcp *dcp, bool on)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_plain, dcp, on);
+
 	return iomfb_v27_rpc(dcp, false, on, false);
 }
 

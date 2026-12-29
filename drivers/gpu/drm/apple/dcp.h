@@ -129,6 +129,7 @@ enum dcp_v27_admission dcp_v27_admission(const char *compat,
 /* T6041 external display processors may join the DRM device. */
 bool dcp_t6041_ext_enabled(void);
 void dcp_backlight_takeover_registered(struct platform_device *pdev);
+void dcp_boot_scanout_drm_ready(struct platform_device *pdev);
 int dcp_takeover_trial(struct platform_device *pdev, const char **reason);
 void dcp_takeover_aborted(struct platform_device *pdev);
 bool dcp_ext_unusable(struct platform_device *pdev);

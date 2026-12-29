@@ -2701,7 +2701,7 @@ out_fail:
  * system PM transitions, and restores power on DPMS on (with wake presentation)
  * or before deep sleep / teardown (without lighting a blanked screen).
  */
-static bool dcp_v27_dpms_capable(struct apple_dcp *dcp)
+bool dcp_v27_dpms_capable(struct apple_dcp *dcp)
 {
 	return dcp && !dcp->external && !dcp_v27_external(dcp) &&
 	       dcp_has_panel(dcp) && dcp->hw.adopt_live_session &&
@@ -2715,10 +2715,12 @@ void dcp_v27_dpms_off_locked(struct apple_dcp *dcp)
 	int ret;
 
 	lockdep_assert_held(&dcp->s2r_prewarm_lock);
-	if (system_state != SYSTEM_RUNNING ||
+	if (system_state > SYSTEM_RUNNING ||
 	    dcp->v27_dpms_pm_suspend || dcp->dpms_powered_off ||
 	    READ_ONCE(dcp->s2r_fw_down) || !dcp_v27_dpms_capable(dcp) ||
-	    dcp->v27_dpms_soft_off || !READ_ONCE(dcp->pipe_enabled_h17p) ||
+	    dcp->v27_dpms_soft_off ||
+	    (!READ_ONCE(dcp->pipe_enabled_h17p) &&
+	     !(READ_ONCE(dcp->active) && READ_ONCE(dcp->boot_surface_pending))) ||
 	    READ_ONCE(dcp->crashed))
 		return;
 
@@ -2752,6 +2754,8 @@ void dcp_v27_dpms_off_locked(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->v27_keep_mode, false);
 	WRITE_ONCE(dcp->v27_dpms_soft_off, true);
 	WRITE_ONCE(dcp->v27_dpms_uncertain, false);
+	if (dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev, "boot scanout retired (V27 panel soft-powered off)\n");
 	dev_dbg(dcp->dev, "V27 DPMS: panel soft-powered off\n");
 }
 
@@ -2774,13 +2778,14 @@ int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present)
 			ret);
 		return ret;
 	}
-	if (present)
+	if (present && READ_ONCE(dcp->mode_state.valid))
 		WRITE_ONCE(dcp->v27_keep_mode, true);
 	WRITE_ONCE(dcp->v27_dpms_soft_off, false);
 	WRITE_ONCE(dcp->v27_dpms_uncertain, false);
 	iomfb_pause_presentation(dcp, false);
 	if (present) {
-		iomfb_v27_wake_present(dcp);
+		if (READ_ONCE(dcp->mode_state.valid))
+			iomfb_v27_wake_present(dcp);
 		dcp->brightness.update = true;
 	}
 	dev_dbg(dcp->dev, "V27 DPMS: panel soft-powered on (present=%d)\n", present);
