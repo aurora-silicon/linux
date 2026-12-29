@@ -36,6 +36,13 @@
 #define AVE_MAX_H		4096
 #define AVE_HEVC_8K_MAX_W	8192
 #define AVE_HEVC_8K_MAX_H	4352
+/*
+ * The widest line a client may pad to, in samples: twice a 4096 wide frame
+ * and exactly an 8K one. Room to double an 8K line too would let the eight
+ * OUTPUT buffers every stream gets map 3 GiB of the 4 GiB DART window.
+ */
+#define AVE_MAX_LINE		(2 * AVE_MAX_W)
+static_assert(AVE_MAX_LINE >= AVE_HEVC_8K_MAX_W);
 #define AVE_STEP		16
 #define AVE_STRIDE_ALIGN	64
 #define AVE_DEFAULT_W		1920
@@ -48,7 +55,8 @@
  * AVE_MAX_QUEUE_BUFS (16) OUTPUT frames for both 8-bit NV12 (16 MiB slots,
  * 256 MiB total) and 10-bit P010 (32 MiB slots, 512 MiB total) at 3840x2160
  * and 4096x2304, keeping headroom above AVE_MAX_SLOTS + 1 (8) for
- * VIDIOC_CREATE_BUFS.
+ * VIDIOC_CREATE_BUFS. Every stream gets those eight, also where they take
+ * more: 10-bit 8192x4352 is the most, 1 GiB as P010 and 1.5 GiB as P010M.
  */
 #define AVE_OUTPUT_BUDGET	(512 * SZ_1M)
 #define AVE_CAPTURE_BUDGET	(128 * SZ_1M)
@@ -167,22 +175,21 @@ static void ave_clamp_size(const struct ave_dev *ave, u32 coded, u32 *w, u32 *h)
 static void ave_fill_raw(const struct ave_dev *ave,
 			 struct v4l2_pix_format_mplane *f, u32 coded)
 {
-	u32 y_stride, uv_stride, height, bytes, max_w;
+	u32 y_stride, uv_stride, height, bytes;
 
 	if (!ave_raw_fmt_ok(ave, coded, f->pixelformat))
 		f->pixelformat = V4L2_PIX_FMT_NV12;
 	bytes = ave_fmt_is_10bit(f->pixelformat) ? 2 : 1;
 	ave_clamp_size(ave, coded, &f->width, &f->height);
-	max_w = ave_max_w(ave, coded);
 	/* Keep a client's stride, within reason, rounded to 64 bytes. */
 	y_stride = ALIGN(clamp_t(u32, f->plane_fmt[0].bytesperline, f->width * bytes,
-				 2 * max_w * bytes),
+				 AVE_MAX_LINE * bytes),
 			 AVE_STRIDE_ALIGN);
 	height = ALIGN(f->height, AVE_STEP);
 	if (ave_fmt_is_mplane(f->pixelformat)) {
 		uv_stride = f->plane_fmt[1].bytesperline ?
 			    ALIGN(clamp_t(u32, f->plane_fmt[1].bytesperline,
-					  f->width * bytes, 2 * max_w * bytes),
+					  f->width * bytes, AVE_MAX_LINE * bytes),
 				  AVE_STRIDE_ALIGN) :
 			    y_stride;
 		f->num_planes = 2;
@@ -2612,6 +2619,47 @@ static void ave_fmt_hevc_8k_test(struct kunit *test)
 	ave_fmt_hevc_8k(test, ave_fmt_8k_variant(test->priv));
 }
 
+/*
+ * A client's padding must not take the DART window: whatever stride it asks
+ * for, the OUTPUT buffers of one 8K stream stay within 1.5 GiB of it. A frame
+ * that is 4096 wide can still be padded to twice its width.
+ */
+static void ave_fmt_8k_stride_test(struct kunit *test)
+{
+	static const struct {
+		u32 fmt, width, height, stride;
+		unsigned long window;
+	} cases[] = {
+		{ V4L2_PIX_FMT_NV12, 8192, 4352, 8192, 512 * SZ_1M },
+		{ V4L2_PIX_FMT_NV12M, 8192, 4352, 8192, 768 * SZ_1M },
+		{ V4L2_PIX_FMT_P010, 8192, 4352, 16384, SZ_1G },
+		{ V4L2_PIX_FMT_P010M, 8192, 4352, 16384, 1536UL * SZ_1M },
+		{ V4L2_PIX_FMT_P010, 4096, 4096, 16384, SZ_1G },
+	};
+	struct ave_fmt_test *t = test->priv;
+
+	t->ave.variant = ave_fmt_8k_variant(t);
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct v4l2_pix_format_mplane f = {
+			.pixelformat = cases[i].fmt,
+			.width = cases[i].width,
+			.height = cases[i].height,
+			.plane_fmt = { { .bytesperline = U32_MAX }, { .bytesperline = U32_MAX } },
+		};
+		unsigned long slot = 0;
+
+		ave_fill_raw(&t->ave, &f, V4L2_PIX_FMT_HEVC);
+		KUNIT_EXPECT_EQ(test, f.pixelformat, cases[i].fmt);
+		KUNIT_EXPECT_EQ(test, f.width, cases[i].width);
+		KUNIT_EXPECT_EQ(test, f.height, cases[i].height);
+		for (unsigned int p = 0; p < f.num_planes; p++) {
+			KUNIT_EXPECT_EQ(test, f.plane_fmt[p].bytesperline, cases[i].stride);
+			slot += roundup_pow_of_two(PAGE_ALIGN(f.plane_fmt[p].sizeimage));
+		}
+		KUNIT_EXPECT_EQ(test, (AVE_MAX_SLOTS + 1) * slot, cases[i].window);
+	}
+}
+
 static void ave_fmt_codec_limit_test(struct kunit *test)
 {
 	struct ave_fmt_test *t = test->priv;
@@ -2729,6 +2777,7 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_capture_size_test),
 	KUNIT_CASE(ave_fmt_oversized_test),
 	KUNIT_CASE(ave_fmt_hevc_8k_test),
+	KUNIT_CASE(ave_fmt_8k_stride_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
 	KUNIT_CASE(ave_fmt_colorimetry_test),
 	{}
