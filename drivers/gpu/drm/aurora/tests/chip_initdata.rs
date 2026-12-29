@@ -1615,13 +1615,24 @@ mod suite {
     fn test_demand_effort_chips() {
         let base = ok!(chip::lookup_by_id(0x8140));
         for ver in [[26, 6, 2], [27, 2, 0]] {
-            assert!(!chip::select_sksm_for_fw(base, ver).has_demand_effort());
+            let spec = chip::select_sksm_for_fw(base, ver);
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
-        for id in [0x6050, 0x8142] {
-            assert!(ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6050, 0x8142, 0x8152] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
         }
-        for id in [0x6040, 0x6041, 0x8132] {
-            assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6040, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
+        }
+        for id in [0x8132, 0x8103] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
     }
 

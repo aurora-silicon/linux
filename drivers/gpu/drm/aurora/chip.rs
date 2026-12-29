@@ -1862,6 +1862,18 @@ impl ChipSpec {
         self.is_m5_family() && !self.is_g17p_silicon()
     }
 
+    /// Whether the driver may clear Region C performance effort to 0 after a 2 ms drain on
+    /// light paced workloads instead of holding it for the full 50 ms idle window.
+    /// Excluded on classic/Tier-3 chips and on G17P / A18 Pro silicon (both 26.6.2 and
+    /// 27.2+ specs), matching [`Self::has_demand_effort`]: at effort 0 its firmware stalled
+    /// concurrent geometry and tessellation work until the GPU restarted.
+    #[inline]
+    pub(crate) const fn has_split_effort_hold(&self) -> bool {
+        !self.is_classic_or_tier3()
+            && !self.is_g17p_silicon()
+            && !(self.gpu_gen == 17 && self.gpu_variant == 'P' as u32)
+    }
+
     /// Whether the GPU runs on G17P (HAL200) silicon under the common 26B123 firmware protocol.
     #[inline]
     pub(crate) const fn is_g17p_silicon(&self) -> bool {

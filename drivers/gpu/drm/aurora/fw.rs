@@ -1393,10 +1393,18 @@ impl Firmware {
     }
 }
 
+unsafe extern "C" fn clpc_in_flight_cb(arg: *mut c_void) -> bool {
+    // SAFETY: registered by `Firmware::set_clpc_ctx` on the pinned `Firmware`
+    // and cleared under `ctx.lock` before `Firmware` can be dropped.
+    let fw = unsafe { &*arg.cast::<Firmware>() };
+    fw.any_work_in_flight()
+}
+
 #[pinned_drop]
 impl PinnedDrop for Firmware {
     fn drop(self: Pin<&mut Self>) {
         self.shutdown();
+        self.set_clpc_ctx(None);
         shim::hrtimer_destroy(swap_ptr(&self.tier3_recheck_timer));
         shim::hrtimer_destroy(swap_ptr(&self.classic_coalesce_timer));
         for dw in [

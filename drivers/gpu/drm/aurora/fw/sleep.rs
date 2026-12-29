@@ -318,7 +318,7 @@ impl Firmware {
         }
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
-            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
+            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false, false);
         }
     }
 

@@ -281,6 +281,7 @@ impl<'a> StampRollback<'a> {
     pub(super) fn commit(mut self) {
         self.armed = false;
         self.fw.note_pmp_gpu_busy();
+        self.fw.repoke_clpc_effort();
     }
 }
 
