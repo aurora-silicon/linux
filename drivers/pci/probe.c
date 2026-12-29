@@ -3283,9 +3283,31 @@ static unsigned int pci_scan_child_bus_extend(struct pci_bus *bus,
 			used_buses += max - cmax - 1;
 	}
 
+	/*
+	 * When both hotplug and normal bridges sit on the same bus and we are
+	 * distributing extra buses, scan unconfigured normal bridges first so
+	 * a lower-devfn hotplug bridge cannot starve a sibling switch or
+	 * SR-IOV hierarchy behind a normal bridge.
+	 */
+	if (available_buses && hotplug_bridges && normal_bridges) {
+		for_each_pci_bridge(dev, bus) {
+			if (dev->is_hotplug_bridge)
+				continue;
+			cmax = max;
+			max = pci_scan_bridge_extend(bus, dev, cmax, 0, 1);
+			/* One bus is already accounted so don't add it again */
+			if (max - cmax > 1)
+				used_buses += max - cmax - 1;
+		}
+	}
+
 	/* Scan bridges that need to be reconfigured */
 	for_each_pci_bridge(dev, bus) {
 		unsigned int buses = 0;
+
+		if (available_buses && hotplug_bridges && normal_bridges &&
+		    !dev->is_hotplug_bridge)
+			continue;
 
 		if (!hotplug_bridges && normal_bridges == 1) {
 			/*
@@ -3301,7 +3323,11 @@ static unsigned int pci_scan_child_bus_extend(struct pci_bus *bus,
 			 * bridges if any.
 			 */
 			buses = available_buses / hotplug_bridges;
-			buses = min(buses, available_buses - used_buses + 1);
+			if (used_buses && available_buses > used_buses - 1)
+				buses = min(buses,
+					    available_buses - (used_buses - 1));
+			else
+				buses = 0;
 		}
 
 		cmax = max;
@@ -3541,7 +3567,10 @@ int pci_scan_root_bus_bridge(struct pci_host_bridge *bridge)
 		pci_bus_insert_busn_res(b, bus, 255);
 	}
 
-	max = pci_scan_child_bus(b);
+	if (found && b->busn_res.end > bus)
+		max = pci_scan_child_bus_extend(b, b->busn_res.end - bus);
+	else
+		max = pci_scan_child_bus(b);
 
 	if (!found)
 		pci_bus_update_busn_res_end(b, max);
