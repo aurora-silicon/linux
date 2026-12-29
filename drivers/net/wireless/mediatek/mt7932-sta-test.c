@@ -39,7 +39,7 @@ static void sta_chan_list_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, n, ARRAY_SIZE(listed));
 }
 
-/* 2.4 GHz: band 1, CCK beside OFDM. 5 GHz as before, without CCK. */
+/* 2.4 GHz is band 1, 5 GHz is band 2. No CCK on either. */
 static void sta_chan_records_test(struct kunit *test)
 {
 	struct mt7932_sta_chan two, five;
@@ -48,17 +48,17 @@ static void sta_chan_records_test(struct kunit *test)
 
 	KUNIT_ASSERT_TRUE(test, mt7932_sta_chan(6, &two));
 	KUNIT_ASSERT_TRUE(test, mt7932_sta_chan(36, &five));
-	mt7932_sta_build_bss(body, &two, ap, "net", 3, 0x0f, true, true);
-	KUNIT_EXPECT_EQ(test, get_unaligned_le16(body + 44), 0x3fcf);
-	KUNIT_EXPECT_EQ(test, get_unaligned_le16(body + 46), 0x0f);
+	mt7932_sta_build_bss(body, &two, ap, "net", 3, 0x40, true, true);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(body + 44), 0x3fc0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(body + 46), 0x40);
 	KUNIT_EXPECT_EQ(test, body[52], 1);
-	KUNIT_EXPECT_EQ(test, body[55], 3);
+	KUNIT_EXPECT_EQ(test, body[55], BIT(1));
 	KUNIT_EXPECT_EQ(test, body[69], 1);
 	KUNIT_EXPECT_EQ(test, body[70], 6);
-	mt7932_sta_build_peer(body, &two, ap, 1, 0x0f, true,
+	mt7932_sta_build_peer(body, &two, ap, 1, 0x40, true,
 			      MT7932_STA_PEER_AP);
-	KUNIT_EXPECT_EQ(test, body[13], 3);
-	KUNIT_EXPECT_EQ(test, get_unaligned_le16(body + 14), 0x3fcf);
+	KUNIT_EXPECT_EQ(test, body[13], BIT(1));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(body + 14), 0x3fc0);
 	mt7932_sta_build_bss(body, &five, ap, "net", 3, 0x40, true, true);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le16(body + 44), 0x3fc0);
 	KUNIT_EXPECT_EQ(test, body[52], 2);
@@ -81,8 +81,8 @@ static void sta_basic_set_test(struct kunit *test)
 
 	KUNIT_ASSERT_TRUE(test, mt7932_sta_chan(1, &two));
 	KUNIT_ASSERT_TRUE(test, mt7932_sta_chan(157, &five));
-	KUNIT_EXPECT_EQ(test, mt7932_sta_basic_set(&two, 0x00f), 0x000f);
-	KUNIT_EXPECT_EQ(test, mt7932_sta_basic_set(&two, 0xfff), 0x3fcf);
+	KUNIT_EXPECT_EQ(test, mt7932_sta_basic_set(&two, 0x00f), 0x0040);
+	KUNIT_EXPECT_EQ(test, mt7932_sta_basic_set(&two, 0xfff), 0x3fc0);
 	KUNIT_EXPECT_EQ(test, mt7932_sta_basic_set(&two, 0x010), 0x0040);
 	KUNIT_EXPECT_EQ(test, mt7932_sta_basic_set(&five, 0x15), 0x0540);
 	KUNIT_EXPECT_EQ(test, mt7932_sta_basic_set(&five, 0xff), 0x3fc0);

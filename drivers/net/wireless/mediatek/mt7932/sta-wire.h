@@ -11,8 +11,6 @@
 #define MT7932_STA_WTBL_AP	4
 #define MT7932_STA_OFDM_ALL	0x3fc0	/* rate set, OFDM starts at bit 6 */
 #define MT7932_STA_RATE_6M	0x4b	/* mode 1, index 11 */
-#define MT7932_STA_CCK_ALL	0x000f	/* 1, 2, 5.5 and 11 Mbit/s */
-#define MT7932_STA_PHY_DSSS	BIT(0)
 #define MT7932_STA_PHY_ERP	BIT(1)
 #define MT7932_STA_PHY_OFDM	BIT(3)
 #define MT7932_STA_PEER_AP	0x41	/* infrastructure AP */
@@ -31,11 +29,16 @@ struct mt7932_sta_chan {
 
 static inline bool mt7932_sta_chan(unsigned int primary, struct mt7932_sta_chan *c)
 {
+	/* The firmware sends frames of its own, for setting up block acks for example, at the
+	 * lowest rate it is told about. At 1 Mbit/s they were heard 8 to 24 dB louder
+	 * than our other ones, so the limit doesn't seem to hold there. Never name the CCK
+	 * rates, as Wi-Fi Direct does on this band. Receiving them doesn't need it.
+	 */
 	if (primary >= 1 && primary <= 11) {
 		*c = (struct mt7932_sta_chan) {
 			.primary = primary, .band = 1, .freq = 2407 + 5 * primary,
-			.phy = MT7932_STA_PHY_DSSS | MT7932_STA_PHY_ERP, .basic_phy = 1,
-			.rates = MT7932_STA_OFDM_ALL | MT7932_STA_CCK_ALL,
+			.phy = MT7932_STA_PHY_ERP, .basic_phy = 1,
+			.rates = MT7932_STA_OFDM_ALL,
 		};
 		return true;
 	}
@@ -59,16 +62,13 @@ static inline bool mt7932_sta_ap_is(const u8 *bssid, const struct mt7932_sta_cha
 }
 
 /* Rate set of the firmware from mac80211's rate slots. The 2.4 GHz band has
- * the four CCK rates first, then both bands have the eight OFDM ones.
+ * the four CCK rates first, then both bands have the eight OFDM ones. An AP
+ * whose basic rates are all CCK gets 6 Mbit/s.
  */
 static inline u16 mt7932_sta_basic_set(const struct mt7932_sta_chan *c, u32 slots)
 {
-	u16 set;
+	u16 set = ((c->band == 1 ? slots >> 4 : slots) & 0xff) << 6;
 
-	if (c->band == 1)
-		set = (slots & 0x0f) | ((slots >> 4) & 0xff) << 6;
-	else
-		set = (slots & 0xff) << 6;
 	return set ?: BIT(6);
 }
 
