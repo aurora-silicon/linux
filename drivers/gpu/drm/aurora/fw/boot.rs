@@ -417,6 +417,8 @@ impl Firmware {
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
                 m5_effort_fast: power::M5EffortFastpath::new(),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
+                clpc_light_effort: AtomicU32::new(0),
+                clpc_compute_only_until: AtomicU64::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
                 feed: const { FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ) },
@@ -754,6 +756,12 @@ impl Firmware {
         self.store_opp_mhz(v26::V26B123_PERF_STATES, |i| {
             if i == 0 { 0 } else { cal_chip.opp_freq_mhz[usize::from(cal_chip.states_a[i])] }
         });
+        let light_effort = if self.spec.is_sksm_v26b123() {
+            power::clpc_light_effort(&cal_chip.opp_freq_mhz, &cal_chip.states_a, 1)
+        } else {
+            0
+        };
+        self.clpc_light_effort.store(light_effort, Ordering::Release);
         let fill_aux = |out: &mut [v26::V26b123Opp], freq: &[u32], volt: &[u32]| {
             for (i, slot) in out.iter_mut().enumerate() {
                 slot.freq_hz = u64::from(freq[i]) * 1_000_000;

@@ -422,7 +422,10 @@ impl Queue {
             }
         };
         if d.next < d.cmds.len() {
-            self.fw.poke_clpc();
+            if Self::tier3_has_render_cmd(&d.cmds[d.next..]) {
+                self.vm.note_render();
+            }
+            self.fw.poke_clpc_for(!self.vm.has_render());
             self.vm.mark_binding_published();
         }
         let mut pending_db = 0u8;
@@ -701,7 +704,10 @@ impl Queue {
                 }
             }
             if !cmds.is_empty() {
-                self.fw.poke_clpc();
+                if has_render {
+                    self.vm.note_render();
+                }
+                self.fw.poke_clpc_for(!self.vm.has_render());
                 self.vm.mark_binding_published();
                 let mut clpc_submitted = 0u32;
                 for (ci, cmd) in cmds.iter().enumerate() {
