@@ -5632,30 +5632,18 @@ bool dcp_caches_scanout(struct platform_device *pdev)
 static int panel_hdr = -1;
 module_param(panel_hdr, int, 0444);
 MODULE_PARM_DESC(panel_hdr,
-		 "Offer HDR on the built-in panel: -1 on Macs where it is known to look right (default), 0 never, 1 on every panel with HDR headroom");
+		 "Offer HDR on the built-in panel: -1 when firmware can clear the layer-0 SDR curve (default), 0 never, 1 on every panel with HDR headroom");
 
 /*
- * Macs whose built-in panel someone has looked at with HDR on and found right.
- * Software state and power readings don't count: with an SDR curve left on
- * layer 0 everything reads back as expected, while the panel shows PQ content
- * above about 10 nits as full white.
+ * Whether the firmware interface supports clearing a leftover layer-0 SDR
+ * colour curve (see dcp_panel_clear_layer0_curve()).  With an SDR curve left
+ * on layer 0, PQ content above about 10 nits renders as full white while
+ * software state reads back as expected.
  */
-static const char * const dcp_panel_hdr_seen[] = {
-	"apple,j414s",		/* firmware 27.2 */
-	"apple,j516c",		/* firmware 27.2, linux#5675 */
-	"apple,j714s",		/* firmware 27.2 */
-	"apple,j716c",		/* firmware 27.2 */
-};
-
-/* A listed Mac on firmware that the driver can take that curve from. */
-static bool dcp_panel_hdr_known(const struct apple_dcp *dcp)
+static bool dcp_panel_can_clear_curve(const struct apple_dcp *dcp)
 {
-	if (!dcp->v27_methods || !dcp->v27_methods[dcpep_v27_get_block_a120].tag[0])
-		return false;
-	for (unsigned int i = 0; i < ARRAY_SIZE(dcp_panel_hdr_seen); i++)
-		if (of_machine_is_compatible(dcp_panel_hdr_seen[i]))
-			return true;
-	return false;
+	return dcp->v27_methods &&
+	       dcp->v27_methods[dcpep_v27_get_block_a120].tag[0];
 }
 
 /*
@@ -5663,20 +5651,22 @@ static bool dcp_panel_hdr_known(const struct apple_dcp *dcp)
  * panel has to have EDR headroom (the ADT's EDRPotentialHeadroom, see
  * dcp_panel_read_adt()), and the firmware interface has to be one whose swaps
  * carry EDR, which the driver implements for firmware 13.5, 14.7, 26.x and 27
- * (dcp_panel_edr_supported()).  Then the panel_hdr parameter and the list above
- * decide.
+ * (dcp_panel_edr_supported()).  By default, HDR is offered only when the
+ * firmware can clear a leftover layer-0 SDR colour curve
+ * (dcp_panel_can_clear_curve()); the panel_hdr parameter can override that.
  */
 bool dcp_panel_edr(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 	bool able = dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
 		    dcp->panel.edr_ceiling;
-	bool offer = dcp_panel_hdr_offer(panel_hdr, able, dcp_panel_hdr_known(dcp));
+	bool offer = dcp_panel_hdr_offer(panel_hdr, able,
+					 dcp_panel_can_clear_curve(dcp));
 
 	if (able && !offer)
 		dev_info(dcp->dev,
 			 "HDR on the built-in panel isn't offered: %s\n",
-			 panel_hdr ? "not checked on this Mac and firmware yet" :
+			 panel_hdr ? "firmware cannot clear layer-0 SDR curve" :
 				     "panel_hdr=0");
 	return offer;
 }
