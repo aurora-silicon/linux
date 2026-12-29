@@ -3556,10 +3556,9 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 	/*
 	 * Send nothing while too much is unanswered: the reconnect work tries
 	 * again, for a connect made outside it too. What it does not retry is
-	 * not held back: the tunnels it connects only once, and fixed HDMI.
+	 * not held back: T8132 dcpext and fixed HDMI.
 	 */
-	if (dcp_is_typec_output(dcp) &&
-	    !dcp_uses_t6020_tunnel_flow(dcp) && !dcp_t8132_ext_hw(dcp) &&
+	if (dcp_is_typec_output(dcp) && !dcp_t8132_ext_hw(dcp) &&
 	    (!dcp->dptxport[port].connected || dcp->dptxport[port].release_timed_out) &&
 	    afk_service_pending_cmds(dcp->dptxport[port].service) >= DPTX_RECONNECT_MAX_PENDING) {
 		dev_dbg(dcp->dev, "DPTX port %u: too many calls unanswered to connect\n", port);
@@ -4532,7 +4531,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	unsigned long started = jiffies;
 	u32 generation;
 	unsigned int tries, limit;
-	bool recovery;
+	bool recovery, t6020;
 	int ret;
 
 	/*
@@ -4555,7 +4554,9 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 			return;
 		generation = dcp->typec_reconnect_generation;
 		session = dcp->typec_reconnect_session;
-		recovery = dcp->typec_reconnect_recovery;
+		/* T6020 attaches inline. Its retries must not undo a later DPMS off. */
+		t6020 = dcp_uses_t6020_tunnel_flow(dcp);
+		recovery = dcp->typec_reconnect_recovery || t6020;
 	}
 
 	if (dcp_typec_sessionless(dcp)) {
@@ -4576,7 +4577,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 				return;
 		}
 	}
-	if (!ret)
+	if (!ret || (t6020 && ret == -ESTALE))
 		return;
 	/* A display held for this link will not get ready. */
 	if (READ_ONCE(dcp->external_error))
@@ -4590,8 +4591,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	 * the event that ends what kept it (dcp_typec_resume_locked())
 	 * connects again.
 	 */
-	limit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?
-		1 : DPTX_RECONNECT_RETRIES;
+	limit = dcp_t8132_ext_hw(dcp) ? 1 : DPTX_RECONNECT_RETRIES;
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (generation != dcp->typec_reconnect_generation)
 			return;

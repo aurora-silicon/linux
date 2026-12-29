@@ -162,8 +162,13 @@ MUTATIONS = {
     'deferred-wakes-off-crtc': ('dcp', '\t */\n\tdcp->typec_reconnect_recovery = true;\n\tdcp_queue_typec_reconnect_locked(dcp, 0);',
                                 '\t */\n\tdcp_queue_typec_reconnect_locked(dcp, 0);'),
     # Blind retries of a failed firmware-27 connect.
-    'blind-retries': ('dcp', '\tlimit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?',
-                      '\tlimit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_is_t8132_ext(dcp) ?'),
+    'blind-retries': ('dcp', '\tlimit = dcp_t8132_ext_hw(dcp) ?',
+                      '\tlimit = dcp_is_t8132_ext(dcp) ?'),
+    't6020-single-try': ('dcp', '\tlimit = dcp_t8132_ext_hw(dcp) ?',
+                         '\tlimit = t6020 || dcp_t8132_ext_hw(dcp) ?'),
+    't6020-wakes-off-crtc': ('dcp', '\t\trecovery = dcp->typec_reconnect_recovery || t6020;',
+                             '\t\trecovery = dcp->typec_reconnect_recovery;'),
+    't6020-retries-revoked': ('dcp', '\tif (!ret || (t6020 && ret == -ESTALE))', '\tif (!ret)'),
     # The usual budget while the firmware does not answer a release, as before.
     'late-release-short-budget': ('dcp', '\t\t    (limit > 1 && dcp->typec_late_answer.open &&',
                                   '\t\t    (false && dcp->typec_late_answer.open &&'),
@@ -208,15 +213,15 @@ MUTATIONS = {
     'slots-unlimited': ('dcp', '\t    afk_service_pending_cmds(dcp->dptxport[port].service) >= DPTX_RECONNECT_MAX_PENDING) {',
                         '\t    false) {'),
     # Only the reconnect work's own tries are held back, not a connect outside it.
-    'slots-work-only': ('dcp', '\tif (dcp_is_typec_output(dcp) &&\n\t    !dcp_uses_t6020_tunnel_flow(dcp) &&',
-                        '\tif (current_work() == &dcp->typec_reconnect_wq.work &&\n\t    !dcp_uses_t6020_tunnel_flow(dcp) &&'),
+    'slots-work-only': ('dcp', '\tif (dcp_is_typec_output(dcp) && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport',
+                        '\tif (current_work() == &dcp->typec_reconnect_wq.work && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport'),
     # What the reconnect work does not retry is refused as well.
-    'slots-held-fixed-output': ('dcp', '\tif (dcp_is_typec_output(dcp) &&\n\t    !dcp_uses_t6020_tunnel_flow(dcp) &&',
-                                '\tif (!dcp_uses_t6020_tunnel_flow(dcp) &&'),
-    'slots-held-t6020': ('dcp', '\t    !dcp_uses_t6020_tunnel_flow(dcp) && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport',
-                         '\t    !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport'),
-    'slots-held-t8132': ('dcp', '\t    !dcp_uses_t6020_tunnel_flow(dcp) && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport',
-                         '\t    !dcp_uses_t6020_tunnel_flow(dcp) &&\n\t    (!dcp->dptxport'),
+    'slots-held-fixed-output': ('dcp', '\tif (dcp_is_typec_output(dcp) && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport',
+                                '\tif (!dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport'),
+    'slots-unlimited-t6020': ('dcp', '\tif (dcp_is_typec_output(dcp) && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport',
+                              '\tif (dcp_is_typec_output(dcp) && !dcp_uses_t6020_tunnel_flow(dcp) && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport'),
+    'slots-held-t8132': ('dcp', '\tif (dcp_is_typec_output(dcp) && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport',
+                         '\tif (dcp_is_typec_output(dcp) &&\n\t    (!dcp->dptxport'),
     # A refused connect is nobody's to try again, or wakes a CRTC turned off.
     'slots-refused-not-queued': ('dcp', '\t\t\tdcp_queue_typec_reconnect_locked(dcp, DPTX_RECONNECT_DELAY);\n\t\t}\n', '\t\t}\n'),
     'slots-refused-wakes-crtc': ('dcp', '\t\t\tif (recovery)\n\t\t\t\tdcp->typec_reconnect_recovery = true;\n', ''),
@@ -1940,11 +1945,10 @@ static void sync_slot_cases(void)
 	assert(!nrpcs && !dcp->dptxport[0].connected);
 
 	/* What the work connects only once, or not at all, is not held back. */
-	for (unsigned int i = 0; i < 3; i++) {
-		setup(i == 1 ? &j713_27 : &other_27);
+	for (unsigned int i = 0; i < 2; i++) {
+		setup(i ? &other_27 : &j713_27);
 		new_attachment();
-		t6020_flow = i == 0;
-		fixed_output = i == 2;
+		fixed_output = i;
 		service.pending = DPTX_RECONNECT_MAX_PENDING;
 		answers_at = jiffies + 1000000;
 		silent_service = &tile_service;
@@ -2410,16 +2414,13 @@ static void replacement_cases(void)
 	usual_budget();
 	puts("ok replacement: a detach ends its time");
 
-	/* T8132 and T6020 tunnels are still connected once. */
-	for (unsigned int i = 0; i < 2; i++) {
-		setup(i ? &j713_27 : &other_27);
-		t6020_flow = !i;
-		new_attachment();
-		answers_at = jiffies + 1000000;
-		dcp_queue_typec_reconnect(dcp, 0);
-		assert(run_tries() == 1 && nrpcs == 1);
-	}
-	puts("ok replacement: a tunnel connected once is not tried again");
+	/* T8132 still waits for a fresh event, not a timer. */
+	setup(&j713_27);
+	new_attachment();
+	answers_at = jiffies + 1000000;
+	dcp_queue_typec_reconnect(dcp, 0);
+	assert(run_tries() == 1 && nrpcs == 1);
+	puts("ok replacement: a T8132 tunnel is not tried again");
 
 	/*
 	 * A tiled display: port 1's last release unanswered, which leaves it
@@ -2471,8 +2472,62 @@ static void replacement_cases(void)
 	puts("ok tiled: the time stays until neither port has an unanswered release");
 }
 
+static void t6020_attachment(void)
+{
+	static struct device_node m2 = { "apple,t6020-dcpext", false };
+
+	setup(&m2);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	t6020_flow = true;
+	new_attachment();
+}
+
+static void t6020_cases(void)
+{
+	/* Inline attach fails. The same tunnel stays up until firmware answers. */
+	for (unsigned int i = 0; i < 3; i++) {
+		t6020_attachment();
+		if (i == 2) {
+			set_hpd_high_ret = -EIO;
+			silent_ms = 14000;
+			at_rpc = silent_at_release;
+		} else {
+			silent_call = i ? "connect" : "validate";
+			answers_at = jiffies + 14000;
+		}
+		assert(dcp_dptx_connect_attached(dcp, 0) == (i == 2 ? -EIO : -ETIMEDOUT));
+		assert(dcp->typec_late_answer.open);
+		set_hpd_high_ret = 0;
+		assert(run_tries() > DPTX_RECONNECT_RETRIES);
+		assert(dcp->dptxport[0].connected && !dcp->typec_late_answer.open);
+		assert(!service.pending && most_pending <= DPTX_RECONNECT_MAX_PENDING);
+	}
+
+	/* An unanswered request must not consume the slots needed for detach. */
+	t6020_attachment();
+	answers_at = jiffies + 1000000;
+	service.pending = DPTX_RECONNECT_MAX_PENDING;
+	assert(dcp_dptx_connect_attached(dcp, 0) == -EBUSY);
+	assert(run_tries() == DPTX_RECONNECT_RETRIES && !nrpcs);
+
+	/* A retry racing DPMS off or revocation may not bring the tunnel back. */
+	for (unsigned int off = 0; off < 2; off++) {
+		t6020_attachment();
+		validate_ret = -EIO;
+		assert(dcp_dptx_connect_attached(dcp, 0) == -EIO && nrpcs == 1);
+		validate_ret = 0;
+		if (off)
+			dcp->typec_crtc_off = true;
+		else
+			revoke();
+		assert(run_tries() == 1 && nrpcs == 1 && !dcp->dptxport[0].connected);
+	}
+	puts("ok T6020: inline attach, late validate/connect/release, slot limit, DPMS and revoke");
+}
+
 int main(void)
 {
+	t6020_cases();
 	connect_cases();
 	release_cases();
 	fence_cases();
