@@ -1109,7 +1109,9 @@ ASAHI_TESTS = {
     't8103-clpc-dt-tests.py': [(out() + ['--dtc', '{dtc}'], PASS)] + mutations(
         '--mutation', ('drop-clpc-compat', 'drop-generic-compat', 'drop-smc',
                        'wrong-power-key', 'hardcode-lpm-mhz',
-                       'drop-j313-notice', 'spill-other-board'),
+                       'drop-j313-notice', 'spill-other-board',
+                       'drop-gpu-cap', 'drop-j313-lpm-mw',
+                       'wrong-j313-lpm-mw', 'spill-lpm-mw'),
         out() + ['--dtc', '{dtc}']),
     # The old policy always disabled compute preemption.
     'compute-preempt-tests.py': [(out(), PASS),

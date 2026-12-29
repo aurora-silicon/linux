@@ -3420,6 +3420,115 @@ static void apple_clpc_slow_idle_queue_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+static u64 apple_clpc_test_fake_wall;
+static u64 apple_clpc_test_fake_idle;
+
+static u64 apple_clpc_test_fake_cpu_idle_time(unsigned int cpu, u64 *wall)
+{
+	*wall = apple_clpc_test_fake_wall;
+	return apple_clpc_test_fake_idle;
+}
+
+/*
+ * Verify HZ <= 250 idle arm delay is at least 1 jiffy, and low-capacity
+ * E-cluster idle timers debounce single 4 ms busy blips (requiring 2
+ * consecutive busy samples) while >= 8 ms busy windows and P-core timers wake
+ * clpc->work immediately.
+ */
+static void apple_clpc_idle_arm_and_debounce_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_idle_timer t = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_EXPECT_GE(test, apple_clpc_idle_arm_delay(), 1UL);
+
+	clpc->hw = &apple_clpc_hw_t8142;
+	clpc->max_capacity_dmips = 1024;
+	clpc->nr_clusters = 2;
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->clusters[0].cpus, GFP_KERNEL));
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->clusters[1].cpus, GFP_KERNEL));
+	cpumask_set_cpu(0, clpc->clusters[0].cpus);
+	clpc->clusters[0].capacity_dmips = 1024;
+	if (nr_cpu_ids > 1)
+		cpumask_set_cpu(1, clpc->clusters[1].cpus);
+	clpc->clusters[1].capacity_dmips = 671;
+
+	KUNIT_EXPECT_FALSE(test, apple_clpc_cpu_is_low_cap(clpc, 0));
+	if (nr_cpu_ids > 1)
+		KUNIT_EXPECT_TRUE(test, apple_clpc_cpu_is_low_cap(clpc, 1));
+
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	t.clpc = clpc;
+	timer_setup(&t.timer, apple_clpc_idle_timer_fn,
+		    TIMER_DEFERRABLE | TIMER_PINNED);
+	kunit_activate_static_stub(test, apple_clpc_cpu_idle_time,
+				   apple_clpc_test_fake_cpu_idle_time);
+
+	/* 1. Low-cap E-core: single 4 ms busy blip (100% busy) must not wake. */
+	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_ARMED);
+	t.low_cap = true;
+	t.busy_streak = 0;
+	t.last_wall = 10000;
+	t.last_idle = 10000;
+	apple_clpc_test_fake_wall = 14000;
+	apple_clpc_test_fake_idle = 10000;
+	apple_clpc_idle_timer_fn(&t.timer);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed), APPLE_CLPC_IDLE_ARMED);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	KUNIT_EXPECT_EQ(test, t.busy_streak, 1u);
+
+	/* An idle 4 ms sample resets the streak. */
+	apple_clpc_test_fake_wall = 18000;
+	apple_clpc_test_fake_idle = 14000;
+	apple_clpc_idle_timer_fn(&t.timer);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed), APPLE_CLPC_IDLE_ARMED);
+	KUNIT_EXPECT_EQ(test, t.busy_streak, 0u);
+
+	/* Two consecutive 4 ms busy samples wake clpc->work on the second. */
+	apple_clpc_test_fake_wall = 22000;
+	apple_clpc_test_fake_idle = 14000;
+	apple_clpc_idle_timer_fn(&t.timer);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->idle_armed), APPLE_CLPC_IDLE_ARMED);
+	KUNIT_EXPECT_EQ(test, t.busy_streak, 1u);
+
+	apple_clpc_test_fake_wall = 26000;
+	apple_clpc_test_fake_idle = 14000;
+	apple_clpc_idle_timer_fn(&t.timer);
+	KUNIT_EXPECT_GE(test, atomic_read(&clpc->idle_armed), APPLE_CLPC_IDLE_WOKEN);
+	KUNIT_EXPECT_EQ(test, t.busy_streak, 0u);
+	cancel_delayed_work_sync(&clpc->work);
+	timer_delete_sync(&t.timer);
+
+	/* 2. Low-cap E-core: >= 8 ms busy window wakes on the first callback. */
+	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_ARMED);
+	t.busy_streak = 0;
+	t.last_wall = 30000;
+	t.last_idle = 30000;
+	apple_clpc_test_fake_wall = 38000;
+	apple_clpc_test_fake_idle = 30000;
+	apple_clpc_idle_timer_fn(&t.timer);
+	KUNIT_EXPECT_GE(test, atomic_read(&clpc->idle_armed), APPLE_CLPC_IDLE_WOKEN);
+	cancel_delayed_work_sync(&clpc->work);
+	timer_delete_sync(&t.timer);
+
+	/* 3. P-core (low_cap = false): single 4 ms busy sample wakes immediately. */
+	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_ARMED);
+	t.low_cap = false;
+	t.busy_streak = 0;
+	t.last_wall = 40000;
+	t.last_idle = 40000;
+	apple_clpc_test_fake_wall = 44000;
+	apple_clpc_test_fake_idle = 40000;
+	apple_clpc_idle_timer_fn(&t.timer);
+	KUNIT_EXPECT_GE(test, atomic_read(&clpc->idle_armed), APPLE_CLPC_IDLE_WOKEN);
+	cancel_delayed_work_sync(&clpc->work);
+	timer_delete_sync(&t.timer);
+
+	free_cpumask_var(clpc->clusters[0].cpus);
+	free_cpumask_var(clpc->clusters[1].cpus);
+}
+
 static void apple_clpc_cluster_level_test(struct kunit *test)
 {
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
@@ -3675,6 +3784,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_adapter_key_validation_test),
 	KUNIT_CASE(apple_clpc_adapter_cap_policy_test),
 	KUNIT_CASE(apple_clpc_adapter_profile_limit_test),
+	KUNIT_CASE(apple_clpc_idle_arm_and_debounce_test),
 	KUNIT_CASE(apple_clpc_ecluster_map_test),
 	KUNIT_CASE(apple_clpc_gpu_noop_wake_test),
 	KUNIT_CASE(apple_clpc_slow_delay_test),

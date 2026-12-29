@@ -24,7 +24,7 @@ use crate::chip::{ChipSpec, DEFAULT_RING_BYTES, MAX_RING_BYTES, MIN_RING_BYTES, 
 use crate::cmd::{
     self, ClassicGeometry, ClassicPassRefs, ClassicRenderRefs, ComputeEncodeParams, SksmComputeArgs,
     SksmPolicy, SksmRenderArgs, SKSM_G17P_COMPUTE_BLOCKS, SKSM_G17P_RENDER_BLOCKS,
-    SKSM_ITEM_RING_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
+    SKSM_G17P_PB_SCRATCH_SLOTS, SKSM_ITEM_RING_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{
@@ -82,7 +82,6 @@ pub(crate) use reclaim::*;
 pub(crate) use sksm_compute::*;
 pub(crate) use sksm_layout::*;
 pub(crate) use sksm_render::*;
-pub(in crate::queue) use submit_classic::*;
 pub(crate) use waits::*;
 
 const MAX_IN_SYNCS: usize = 2048;

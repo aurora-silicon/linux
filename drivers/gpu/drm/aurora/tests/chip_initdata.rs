@@ -90,7 +90,9 @@ mod suite {
             ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
-            rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
+            rd(true, max.render_pairs()) => 32,
+            rd(false, 1) => queue::sksm_render_slots(false),
+            queue::sksm_render_slots(false) => 36, rd(false, 2) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
             !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
         /* Every other command set takes exact counts, M5's and later only on two pairs. */
@@ -1615,13 +1617,24 @@ mod suite {
     fn test_demand_effort_chips() {
         let base = ok!(chip::lookup_by_id(0x8140));
         for ver in [[26, 6, 2], [27, 2, 0]] {
-            assert!(!chip::select_sksm_for_fw(base, ver).has_demand_effort());
+            let spec = chip::select_sksm_for_fw(base, ver);
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
-        for id in [0x6050, 0x8142] {
-            assert!(ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6050, 0x8142, 0x8152] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
         }
-        for id in [0x6040, 0x6041, 0x8132] {
-            assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6040, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
+        }
+        for id in [0x8132, 0x8103] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
     }
 

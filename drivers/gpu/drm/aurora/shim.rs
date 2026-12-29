@@ -53,8 +53,9 @@ use kernel::prelude::*;
 
 mod clpc;
 pub(crate) use clpc::{
-    clpc_clear_busy, clpc_note_submissions, clpc_poke_effort, clpc_power_cap, clpc_power_cap_level,
-    clpc_profile, clpc_quiesce, clpc_set_busy, clpc_set_effort, clpc_set_power_mw, fans_request,
+    clpc_clear_busy, clpc_drained, clpc_note_submissions, clpc_poke_effort, clpc_poke_seq,
+    clpc_power_cap, clpc_power_cap_level, clpc_profile, clpc_quiesce, clpc_repoke_effort,
+    clpc_set_busy, clpc_set_effort, clpc_set_in_flight_cb, clpc_set_power_mw, fans_request,
     feed_qos_alloc, feed_qos_apply, feed_qos_begin_stop, feed_qos_destroy, zone_passive, zone_temp,
     ClpcCtx, ClpcGuard, FeedQosCtx,
 };

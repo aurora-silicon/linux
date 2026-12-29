@@ -380,9 +380,11 @@ def main():
         'static unsigned long apple_clpc_slow_delay(',
         'static unsigned int apple_clpc_cpu_state(',
         'static unsigned int apple_clpc_busy_since(',
+        'static bool apple_clpc_cluster_is_low_cap(',
         'static void apple_clpc_cluster_step(',
         'static unsigned int apple_clpc_cluster_level(',
         'static unsigned long apple_clpc_idle_step(',
+        'static u64 apple_clpc_cpu_idle_time(',
         'static void apple_clpc_idle_timer_fn(',
         'static void apple_clpc_seed_wake(',
         'static void apple_clpc_gpu_wake_init(',
@@ -392,6 +394,7 @@ def main():
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#define IS_BUILTIN(x) 0
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>

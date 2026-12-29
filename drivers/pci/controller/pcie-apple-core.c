@@ -39,9 +39,12 @@
 #include <linux/pci-apple.h>
 #include <linux/soc/apple/pci-apple-piodma.h>
 #include <linux/pci-ecam.h>
+#include <linux/pci-pwrctrl.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/ratelimit.h>
+#include <linux/regulator/driver.h>
+#include <linux/regulator/of_regulator.h>
 #include <linux/rcupdate.h>
 #include <linux/reset.h>
 #include <linux/soc/apple/dart.h>
@@ -3053,6 +3056,86 @@ static int apple_pcie_link_pwren(struct apple_pcie *pcie, struct gpio_desc *pwre
 	return devm_add_action_or_reset(pcie->dev, apple_pcie_unlink_pwren, link);
 }
 
+static bool apple_pcie_has_supply(struct device_node *np)
+{
+	return IS_ENABLED(CONFIG_REGULATOR) &&
+	       of_device_is_compatible(np, "pciclass,0604") &&
+	       of_property_present(np, "vpcie3v3-supply");
+}
+
+/* The regulator core controls the switch through its enable GPIO. */
+static const struct regulator_ops apple_pcie_switch_ops = { };
+static const struct regulator_desc apple_pcie_switch = {
+	.name = "apple-pcie-switch",
+	.type = REGULATOR_VOLTAGE,
+	.ops = &apple_pcie_switch_ops,
+	.owner = THIS_MODULE,
+};
+
+static void apple_pcie_release_supply(void *data)
+{
+	struct apple_pcie_port *port = data;
+
+	gpiod_direction_output(port->perst_gpio, 1);
+	for (u32 i = 0; i < port->num_aux_resets; i++)
+		gpiod_direction_output(port->aux_reset_gpios[i], 1);
+	pci_pwrctrl_power_off_device(port->slot_np);
+	pci_pwrctrl_destroy_device(port->slot_np);
+	of_node_put(port->slot_np);
+	port->slot_np = NULL;
+	regulator_unregister(port->slot_rdev);
+}
+
+/*
+ * The port owns a fixed power switch. Hand its single, as-is descriptor
+ * to the regulator core only after acquiring all resets. A second GPIO
+ * reference in DT would turn the switch into a shared GPIO, whose cached
+ * vote cannot see the platform's final power cut on entry to deep sleep.
+ */
+static int apple_pcie_power_slot(struct apple_pcie *pcie, struct apple_pcie_port *port)
+{
+	struct device_node *np = port->np;
+	struct device_node *supply __free(device_node) =
+		of_parse_phandle(np, "vpcie3v3-supply", 0);
+	struct device *dev = pcie->dev;
+	struct regulator_config cfg = { .dev = dev, .of_node = supply };
+	int ret;
+
+	if (!supply || supply->parent != np || !of_node_name_eq(supply, "regulator") ||
+	    !port->pwren_gpio || !port->perst_gpio)
+		return -EINVAL;
+
+	cfg.init_data = of_get_regulator_init_data(dev, supply, &apple_pcie_switch);
+	if (!cfg.init_data)
+		return -EINVAL;
+
+	/* regulator_register() takes ownership even on failure. */
+	cfg.ena_gpiod = port->pwren_gpio;
+	devm_gpiod_unhinge(dev, cfg.ena_gpiod);
+	port->slot_rdev = regulator_register(dev, &apple_pcie_switch, &cfg);
+	if (IS_ERR(port->slot_rdev))
+		return PTR_ERR(port->slot_rdev);
+
+	ret = pci_pwrctrl_create_device(np, dev);
+	if (!ret)
+		ret = pci_pwrctrl_power_on_device(np);
+	if (ret) {
+		pci_pwrctrl_destroy_device(np);
+		regulator_unregister(port->slot_rdev);
+		/*
+		 * The GPIO provider is already present and the switch is
+		 * registered. A built-in slot driver still unbound after
+		 * deferred probing must not strand unrelated root ports.
+		 */
+		if (ret == -EPROBE_DEFER && IS_BUILTIN(CONFIG_PCI_PWRCTRL_GENERIC))
+			return driver_deferred_probe_check_state(dev);
+		return ret;
+	}
+
+	port->slot_np = of_node_get(np);
+	return devm_add_action_or_reset(dev, apple_pcie_release_supply, port);
+}
+
 /*
  * Acquire the port's PERST# and PWREN GPIOs at probe time and establish the
  * PWREN supplier device link before any suspend cycle. Bootloader-trained
@@ -3126,6 +3209,9 @@ static int apple_pcie_get_port_gpios(struct apple_pcie *pcie,
 			return ret;
 	}
 
+	if (apple_pcie_has_supply(np))
+		return apple_pcie_power_slot(pcie, port);
+
 	return 0;
 }
 
@@ -3162,9 +3248,12 @@ int apple_pcie_setup_link(struct apple_pcie *pcie, struct apple_pcie_port *port,
 			return ret;
 		msleep(pcie->hw->pwren_off_ms);
 	}
-	ret = gpiod_set_value_cansleep(pwren, 1);
-	if (ret)
-		return ret;
+	/* On a cold restore, replay the existing vote lost in platform sleep. */
+	if (!port->slot_np || port->hib_cold || pcie->hw->pwren_off_ms) {
+		ret = gpiod_set_value_cansleep(pwren, 1);
+		if (ret)
+			return ret;
+	}
 
 	if (!pcie->hw->retain_clocks) {
 		ret = apple_pcie_setup_refclk(pcie, port);
@@ -4029,12 +4118,12 @@ static int apple_pcie_init_conv_phased(struct apple_pcie *pcie)
 			if (ret)
 				goto err_port;
 		}
-		if (port->pwren_gpio) {
+		if (port->pwren_gpio && !port->slot_np) {
 			ret = gpiod_set_value_cansleep(port->pwren_gpio, 1);
 			if (ret)
 				goto err_port;
-			any_pwren = true;
 		}
+		any_pwren |= !!port->pwren_gpio;
 		ret = apple_pcie_setup_refclk(pcie, port);
 		if (ret < 0)
 			goto err_port;
@@ -4043,13 +4132,20 @@ static int apple_pcie_init_conv_phased(struct apple_pcie *pcie)
 		continue;
 
 err_port:
-		dev_err(dev, "Port %pOF setup fail: %d\n", of_port, ret);
+		/* Do not strand an independent port (e.g. Ethernet) on a bad supply. */
+		if (ret != -EPROBE_DEFER && apple_pcie_has_supply(of_port) && !port->slot_np) {
+			dev_err(dev, "leaving %pOF offline: %pe\n", of_port, ERR_PTR(ret));
+			pcie->unpowered_ports |= BIT(port->idx);
+			apple_pcie_port_teardown(port);
+			continue;
+		}
+		dev_err_probe(dev, ret, "Port %pOF setup failed\n", of_port);
 		apple_pcie_port_teardown(port);
 		goto err_cold;
 	}
 
 	if (list_empty(&cold_ports))
-		return 0;
+		return list_empty(&pcie->ports) ? -ENODEV : 0;
 
 	/* Minimal Tpvperl is 100 ms when powering up, Tperst-clk 100 us otherwise */
 	if (any_pwren)
@@ -5056,10 +5152,15 @@ static bool apple_pcie_hib_config_blocked(struct apple_pcie *pcie,
 {
 	struct apple_pcie_port *port;
 
-	for (; !pci_is_root_bus(bus); bus = bus->parent) {
-		if (!bus->self)
-			return false;
-		devfn = bus->self->devfn;
+	/* Keep the bridge visible so later ports keep their bus and DART IDs. */
+	if (!pci_is_root_bus(bus)) {
+		for (; !pci_is_root_bus(bus); bus = bus->parent) {
+			if (!bus->self)
+				return false;
+			devfn = bus->self->devfn;
+		}
+		if (pcie->unpowered_ports & BIT(PCI_SLOT(devfn)))
+			return true;
 	}
 	list_for_each_entry(port, &pcie->ports, entry)
 		if (port->idx == PCI_SLOT(devfn))
@@ -5283,6 +5384,20 @@ static int apple_pcie_probe_port(struct device_node *np)
 	if (IS_ERR(gd)) {
 		if (PTR_ERR(gd) != -ENOENT)
 			return PTR_ERR(gd);
+	} else if (apple_pcie_has_supply(np)) {
+		struct device *gpio = gpio_device_to_device(gpiod_to_gpio_device(gd));
+		struct device *provider __free(put_device) = get_device(gpio->parent);
+
+		/*
+		 * The chip is visible before its driver finishes probing.
+		 * Don't start the slot with a supplier still binding, even
+		 * when the GPIO module loads after the deferred probe timeout.
+		 */
+		gpiod_put(gd);
+		if (!provider)
+			return -ENODEV;
+		guard(device)(provider);
+		return device_is_bound(provider) ? 0 : -EPROBE_DEFER;
 	} else {
 		gpiod_put(gd);
 	}
@@ -7831,7 +7946,6 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	const struct hw_info *hw;
 	struct pci_host_bridge *bridge;
-	struct device_node *of_port;
 	struct apple_pcie *pcie;
 	struct device *piodma_supplier = NULL;
 	int ret;
@@ -7875,13 +7989,14 @@ static int apple_pcie_probe(struct platform_device *pdev)
 		}
 	} else if (!hw->tunneled) {
 		/* Check for probe dependencies for all ports first */
-		for_each_available_child_of_node(dev->of_node, of_port) {
-			ret = apple_pcie_probe_port(of_port);
-			if (ret) {
-				of_node_put(of_port);
-				return dev_err_probe(dev, ret,
-						     "Port %pOF probe fail\n", of_port);
-			}
+		for_each_available_child_of_node_scoped(dev->of_node, child) {
+			ret = apple_pcie_probe_port(child);
+			if (!ret)
+				continue;
+			/* Retry real dependencies. Isolate permanent errors at setup. */
+			if (ret != -EPROBE_DEFER && apple_pcie_has_supply(child))
+				continue;
+			return dev_err_probe(dev, ret, "Port %pOF probe fail\n", child);
 		}
 	}
 
@@ -13873,6 +13988,7 @@ static struct platform_driver apple_pcie_driver = {
 };
 module_platform_driver(apple_pcie_driver);
 
+MODULE_SOFTDEP("pre: pci-pwrctrl-generic");
 MODULE_DESCRIPTION("Apple PCIe host bridge driver");
 MODULE_LICENSE("GPL v2");
 

@@ -1584,6 +1584,7 @@ struct SleepCommit {
     lower_ret: i32,
     lower_busy_latched: bool,
     auto_disabled: bool,
+    quiesced: bool,
 }
 
 impl SleepCommit {
@@ -1609,6 +1610,7 @@ impl SleepCommit {
             lower_ret: 0,
             lower_busy_latched: false,
             auto_disabled: false,
+            quiesced: false,
         }
     }
 
@@ -2094,6 +2096,54 @@ pub(crate) fn sleep_commit_prepare(
     }
 }
 
+/// Registers an already-stopped (dark-wake parked) GPU as quiesced with `apple-sleep` so
+/// pre-commit coprocessor gates pass without re-running `sleep_commit_stop` or touching ASC MMIO.
+pub(crate) fn sleep_commit_prepare_quiesced(
+    dev: *mut bindings::device,
+    flags: u32,
+) -> Result<*mut c_void> {
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    {
+        // SAFETY: Reads global sleep-driver commit capability.
+        if !unsafe { bindings::apple_sleep_commit_stops_coprocs() } || dev.is_null() {
+            return Err(EOPNOTSUPP);
+        }
+        let mut c = KBox::new(
+            SleepCommit::new(
+                dev,
+                flags,
+                [SleepPeer {
+                    rtk: core::ptr::null_mut(),
+                    mbox: core::ptr::null_mut(),
+                }; 2],
+            ),
+            GFP_KERNEL,
+        )?;
+        c.quiesced = true;
+        // SAFETY: `dev` is bound and unregistered by `sleep_commit_finish`.
+        let ret = unsafe {
+            bindings::apple_sleep_coproc_register(
+                dev,
+                core::ptr::null_mut(),
+                false,
+                None,
+                core::ptr::null_mut(),
+            )
+        };
+        if ret != 0 {
+            return Err(Error::from_errno(ret));
+        }
+        // SAFETY: `dev` was just registered above.
+        unsafe { bindings::apple_sleep_coproc_set_quiesced(dev) };
+        Ok(KBox::into_raw(c).cast::<c_void>())
+    }
+    #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+    {
+        let _ = (dev, flags);
+        Err(EOPNOTSUPP)
+    }
+}
+
 pub(crate) fn sleep_stop_now(
     dev: *mut bindings::device,
     flags: u32,
@@ -2205,15 +2255,26 @@ pub(crate) fn sleep_stop_now(
     }
 }
 
-pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, bool) {
+pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, bool, i32) {
     if ptr.is_null() {
-        return (false, false);
+        return (false, false, 0);
     }
-    // SAFETY: `ptr` came from `sleep_commit_prepare` or `sleep_stop_now` and is finished once.
+    // SAFETY: `ptr` came from `sleep_commit_prepare`, `sleep_commit_prepare_quiesced`, or
+    // `sleep_stop_now` and is finished once.
     let mut c = unsafe { KBox::from_raw(ptr.cast::<SleepCommit>()) };
 
     #[cfg(CONFIG_APPLE_SOC_SLEEP)]
-    let (stopped, ok) = {
+    let (stopped, ok, wake_err) = if c.quiesced {
+        // SAFETY: `c.dev` is the bound device registered by `sleep_commit_prepare_quiesced`.
+        let wake_err = if (c.flags & SLEEP_F_IDLE_OFF) != 0 && !c.dev.is_null() {
+            unsafe { bindings::apple_sleep_coproc_wake_error(c.dev) }
+        } else {
+            0
+        };
+        // SAFETY: Unregisters the quiesced registration before `c` is dropped.
+        unsafe { bindings::apple_sleep_coproc_unregister(c.dev) };
+        (false, false, wake_err)
+    } else {
         // SAFETY: `c.dev` is the bound device that registered this commit record.
         let stopped = unsafe { bindings::apple_sleep_coproc_stopped(c.dev) } || c.ran;
         if c.ran && (c.flags & SLEEP_F_IDLE_OFF) != 0 {
@@ -2258,16 +2319,16 @@ pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, b
                 );
             }
         }
-        (stopped, ok)
+        (stopped, ok, 0)
     };
     #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
-    let (stopped, ok) = {
+    let (stopped, ok, wake_err) = {
         let _ = (&mut c, saved);
-        (false, false)
+        (false, false, 0)
     };
 
     drop(c);
-    (stopped, ok)
+    (stopped, ok, wake_err)
 }
 
 #[kernel::macros::kunit_tests(aurora_sleep)]
@@ -2352,5 +2413,34 @@ mod tests {
         assert!(pm_ps_unexpected_off(0x0000_004f));
         assert!(!pm_ps_live(PS_AUTO_ENABLE | 0x44));
         assert!(pm_ps_unexpected_off(PS_AUTO_ENABLE | 0x44));
+    }
+
+    #[test]
+    fn aurora_sleep_quiesced_finish_test() {
+        assert_eq!(
+            sleep_commit_prepare_quiesced(core::ptr::null_mut(), 0),
+            Err(EOPNOTSUPP),
+        );
+
+        let peers = [SleepPeer {
+            rtk: core::ptr::null_mut(),
+            mbox: core::ptr::null_mut(),
+        }; 2];
+        let mut c = KBox::new(
+            SleepCommit::new(core::ptr::null_mut(), SLEEP_F_IDLE_OFF, peers),
+            GFP_KERNEL,
+        )
+        .expect("KBox alloc failed");
+        assert!(!c.quiesced);
+        c.quiesced = true;
+        c.saved = 0x1234_5678;
+
+        let mut saved = 0xdead_beefu32;
+        assert_eq!(
+            sleep_commit_finish(KBox::into_raw(c).cast::<c_void>(), &mut saved),
+            (false, false, 0),
+        );
+        // Quiesced finish must never clobber the saved PMGR word from the initial commit.
+        assert_eq!(saved, 0xdead_beef);
     }
 }

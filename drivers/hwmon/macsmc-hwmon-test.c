@@ -140,6 +140,10 @@ static int die_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 	case __SMC_KEY('V', 'D', '0', 'R'):
 	case __SMC_KEY('I', 'D', '0', 'R'):
 	case __SMC_KEY('P', 'S', 'T', 'R'):
+	case __SMC_KEY('F', '0', 'A', 'c'):
+	case __SMC_KEY('F', '0', 'M', 'n'):
+	case __SMC_KEY('F', '0', 'M', 'x'):
+	case __SMC_KEY('F', '0', 'T', 'g'):
 		if (die_test_opt_err)
 			return die_test_opt_err;
 		value = die_test_opt_val;
@@ -463,6 +467,7 @@ static void macsmc_hwmon_test_sensor_cache_ttl(struct kunit *test)
 		struct macsmc_hwmon_sensor volt[1];
 		struct macsmc_hwmon_sensor curr[1];
 		struct macsmc_hwmon_sensor power[1];
+		struct macsmc_hwmon_fan fans[1];
 		struct macsmc_hwmon hwmon;
 	} *ctx;
 	struct macsmc_hwmon *hwmon;
@@ -480,6 +485,8 @@ static void macsmc_hwmon_test_sensor_cache_ttl(struct kunit *test)
 	hwmon->curr.count = ARRAY_SIZE(ctx->curr);
 	hwmon->power.sensors = ctx->power;
 	hwmon->power.count = ARRAY_SIZE(ctx->power);
+	hwmon->fan.fans = ctx->fans;
+	hwmon->fan.count = ARRAY_SIZE(ctx->fans);
 	hwmon->dev = kunit_device_register(test, "macsmc-cache-ttl");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hwmon->dev);
 	dev_set_drvdata(hwmon->dev, hwmon);
@@ -490,6 +497,10 @@ static void macsmc_hwmon_test_sensor_cache_ttl(struct kunit *test)
 	die_test_sensor(&ctx->volt[0], _SMC_KEY("VD0R"));
 	die_test_sensor(&ctx->curr[0], _SMC_KEY("ID0R"));
 	die_test_sensor(&ctx->power[0], _SMC_KEY("PSTR"));
+	die_test_sensor(&ctx->fans[0].now, _SMC_KEY("F0Ac"));
+	die_test_sensor(&ctx->fans[0].min, _SMC_KEY("F0Mn"));
+	die_test_sensor(&ctx->fans[0].max, _SMC_KEY("F0Mx"));
+	die_test_sensor(&ctx->fans[0].set, _SMC_KEY("F0Tg"));
 	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
 
 	die_test_reads = 0;
@@ -515,40 +526,80 @@ static void macsmc_hwmon_test_sensor_cache_ttl(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, val, 50000L);
 	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
 
-	/* Voltage, current, and power stay uncached so live rails are always read. */
+	/* Voltage, current, power, and fan channels share the same TTL cache. */
 	die_test_reads = 0;
 	die_test_opt_val = DIE_TEST_F40;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_in,
 						hwmon_in_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_TRUE(test, ctx->volt[0].cache_valid);
 	die_test_opt_val = DIE_TEST_F50;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_in,
 						hwmon_in_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 1U);
+	ctx->volt[0].cache_jiffies -= MACSMC_HWMON_CACHE_TTL;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_in,
+						hwmon_in_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 50000L);
-	KUNIT_EXPECT_FALSE(test, ctx->volt[0].cache_valid);
 	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
 
 	die_test_opt_val = DIE_TEST_F40;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_curr,
 						hwmon_curr_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_TRUE(test, ctx->curr[0].cache_valid);
 	die_test_opt_val = DIE_TEST_F50;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_curr,
 						hwmon_curr_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 3U);
+	ctx->curr[0].cache_jiffies -= MACSMC_HWMON_CACHE_TTL;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_curr,
+						hwmon_curr_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 50000L);
-	KUNIT_EXPECT_FALSE(test, ctx->curr[0].cache_valid);
 	KUNIT_EXPECT_EQ(test, die_test_reads, 4U);
 
 	die_test_opt_val = DIE_TEST_F40;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_power,
 						hwmon_power_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 40000000L);
+	KUNIT_EXPECT_TRUE(test, ctx->power[0].cache_valid);
 	die_test_opt_val = DIE_TEST_F50;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_power,
 						hwmon_power_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 5U);
+	ctx->power[0].cache_jiffies -= MACSMC_HWMON_CACHE_TTL;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_power,
+						hwmon_power_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 50000000L);
-	KUNIT_EXPECT_FALSE(test, ctx->power[0].cache_valid);
 	KUNIT_EXPECT_EQ(test, die_test_reads, 6U);
+
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_fan,
+						hwmon_fan_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40L);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_fan,
+						hwmon_fan_target, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 8U);
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_fan,
+						hwmon_fan_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40L);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_fan,
+						hwmon_fan_target, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 8U);
+
+	/* Resume invalidates all sensor caches (temp, electrical, and fan). */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	KUNIT_EXPECT_FALSE(test, ctx->volt[0].cache_valid);
+	KUNIT_EXPECT_FALSE(test, ctx->curr[0].cache_valid);
+	KUNIT_EXPECT_FALSE(test, ctx->power[0].cache_valid);
+	KUNIT_EXPECT_FALSE(test, ctx->fans[0].now.cache_valid);
+	KUNIT_EXPECT_FALSE(test, ctx->fans[0].set.cache_valid);
 }
 
 static void macsmc_hwmon_test_sensor_cache_shared_die_hwmon(struct kunit *test)
@@ -1006,25 +1057,32 @@ static void hwmon_test_electrical(struct kunit *test, struct hwmon_test_bus *bus
 							      0, &label), 0);
 		KUNIT_EXPECT_STREQ(test, label, channels[i].name);
 		bus->sample = bus->fixed ? 0x18000 : 0x3fc00000; /* 1.5 */
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
 		KUNIT_EXPECT_EQ(test, value, scale * 3 / 2);
 		bus->sample = 0;
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
 		KUNIT_EXPECT_EQ(test, value, 0);
 		bus->sample = bus->fixed ? 1 : 0x37800000; /* 1/65536 */
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
 		KUNIT_EXPECT_EQ(test, value, scale / 65536);
 		if (!bus->fixed) {
 			bus->sample = 0xbfc00000; /* -1.5 */
+			macsmc_hwmon_invalidate_cache(hwmon);
 			KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
 			KUNIT_EXPECT_EQ(test, value, -scale * 3 / 2);
 			bus->sample = 0x7f800000;
+			macsmc_hwmon_invalidate_cache(hwmon);
 			KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value),
 					-ENODATA);
 		}
 		bus->error = 2;
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), -EIO);
 		bus->error = -ETIMEDOUT;
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), -ETIMEDOUT);
 		bus->error = 0;
 		KUNIT_EXPECT_EQ(test, macsmc_hwmon_write(dev, type, attr, 0, 1), -EOPNOTSUPP);
@@ -1055,6 +1113,7 @@ static void macsmc_hwmon_test_cell_voltage(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, hwmon_in, hwmon_in_input, 1, &value), 0);
 	KUNIT_EXPECT_EQ(test, value, 4350);
 	bus->error = -ETIMEDOUT;
+	macsmc_hwmon_invalidate_cache(hwmon);
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, hwmon_in, hwmon_in_input, 1, &value),
 			-ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp, hwmon_temp_input, 1), 0);
@@ -2500,6 +2559,8 @@ static void macsmc_fan_test_posted_unbind(struct kunit *test)
 static void fan_test_watch(struct macsmc_fan_test *t)
 {
 	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	/* Model MACSMC_FAN_WATCH_MS (2000 ms >> 300 ms TTL) elapsing. */
+	macsmc_hwmon_invalidate_cache(&t->hwmon);
 	macsmc_hwmon_fans_watch(&t->hwmon.fan.watch.work);
 }
 
@@ -3493,6 +3554,8 @@ static void fan_test_run_retry(struct macsmc_fan_test *t)
 	struct delayed_work *watch = &t->hwmon.fan.watch;
 
 	KUNIT_ASSERT_TRUE(t->test, cancel_delayed_work_sync(watch));
+	/* Model MACSMC_FAN_WATCH_MS (2000 ms >> 300 ms TTL) elapsing. */
+	macsmc_hwmon_invalidate_cache(&t->hwmon);
 	macsmc_hwmon_fans_watch(&watch->work);
 }
 
@@ -3919,7 +3982,119 @@ static void macsmc_fan_test_guard_blocks_kernel_partial(struct kunit *test)
 	fan_test_released(test, t);
 }
 
+static void macsmc_fan_test_cache_write_and_guard(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+	unsigned int gen_before;
+	long hottest = 0;
+	long val = 0;
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_guard(t);
+
+	/* Populate fan target cache, then verify write invalidates it immediately. */
+	t->target[0] = FAN_TEST_F1350;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_fan,
+						hwmon_fan_target, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 1350L);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].set.cache_valid);
+
+	gen_before = t->hwmon.cache_gen;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	KUNIT_EXPECT_NE(test, t->hwmon.cache_gen, gen_before);
+	KUNIT_EXPECT_FALSE(test, t->fans[0].set.cache_valid);
+	KUNIT_EXPECT_FALSE(test, t->fans[0].now.cache_valid);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_fan,
+						hwmon_fan_target, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 2500L);
+
+	/* Cached guard reads share per-sensor temp entries populated by hwmon reads. */
+	t->temp[0] = FAN_TEST_T60;
+	t->temp[1] = FAN_TEST_T60;
+	macsmc_hwmon_invalidate_cache(&t->hwmon);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 1, &val), 0);
+	KUNIT_EXPECT_TRUE(test, t->temps[0].cache_valid);
+	KUNIT_EXPECT_TRUE(test, t->temps[1].cache_valid);
+
+	t->temp[0] = FAN_TEST_T95;
+	scoped_guard(mutex, &t->hwmon.fan.lock) {
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_guard_hottest(&t->hwmon,
+								 &hottest, true), 0);
+		KUNIT_EXPECT_EQ(test, hottest, 60000L);
+		/* Explicit manual fan writes still read live guard temperature. */
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_guard_hottest(&t->hwmon,
+								 &hottest, false), 0);
+		KUNIT_EXPECT_EQ(test, hottest, 95000L);
+	}
+
+	t->temp[0] = FAN_TEST_T60;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	fan_test_released(test, t);
+}
+
+/*
+ * A live guard trip triggered while cool readings are still cached within TTL
+ * must not be prematurely released if the watch runs immediately afterwards.
+ */
+static void macsmc_fan_test_guard_hold_no_stale_release(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+	long val = 0;
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_guard(t);
+
+	/* Populate fresh cool temperature caches below the 80 C release point. */
+	t->temp[0] = FAN_TEST_T60;
+	t->temp[1] = FAN_TEST_T60;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 1, &val), 0);
+	KUNIT_EXPECT_TRUE(test, t->temps[0].cache_valid);
+	KUNIT_EXPECT_TRUE(test, t->temps[1].cache_valid);
+
+	/* Sudden spike trips the guard on a live read during a fan request. */
+	t->temp[0] = FAN_TEST_T95;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	fan_test_held(test, t);
+	KUNIT_EXPECT_FALSE(test, t->temps[0].cache_valid);
+	KUNIT_EXPECT_FALSE(test, t->temps[1].cache_valid);
+
+	/*
+	 * Even if another reader repopulates cool cached values while
+	 * guard_hot is active, the watch must read live temperatures before
+	 * releasing the guard.
+	 */
+	t->temp[0] = FAN_TEST_T60;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 1, &val), 0);
+	KUNIT_EXPECT_TRUE(test, t->temps[0].cache_valid);
+	KUNIT_EXPECT_TRUE(test, t->temps[1].cache_valid);
+	t->temp[0] = FAN_TEST_T95;
+
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	macsmc_hwmon_fans_watch(&t->hwmon.fan.watch.work);
+	fan_test_held(test, t);
+
+	/* Only once live temperature drops below release hysteresis does it clear. */
+	t->temp[0] = FAN_TEST_T79;
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	macsmc_hwmon_fans_watch(&t->hwmon.fan.watch.work);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+}
+
 static struct kunit_case macsmc_fan_test_cases[] = {
+	KUNIT_CASE(macsmc_fan_test_cache_write_and_guard),
+	KUNIT_CASE(macsmc_fan_test_guard_hold_no_stale_release),
 	KUNIT_CASE(macsmc_fan_test_fault_mask),
 	KUNIT_CASE(macsmc_fan_test_stopped_manual_busy),
 	KUNIT_CASE_SLOW(macsmc_fan_test_manual_busy_timeout),
