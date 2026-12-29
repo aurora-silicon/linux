@@ -10169,7 +10169,7 @@ static int apple_pcie_managed_transition(struct apple_pcie_radio_managed *t, int
 	return ret;
 }
 
-/* Exercise only the first root port with no endpoint, lane request or
+/* Restore the first root port with no endpoint, lane request or
  * DART restart. A failed transition cannot be retried as a full link.
  */
 static int apple_pcie_managed_root(struct apple_pcie_radio_managed *t)

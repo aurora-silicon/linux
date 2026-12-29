@@ -273,12 +273,12 @@ static int apple_nvme_m5_check(struct apple_nvme *anv, bool managed)
 	} else {
 		ret = apple_sleep_ans_m5_preflight(anv->dev);
 		if (ret) {
-			dev_dbg(anv->dev, "last check: manager preflight %d\n", ret);
+			dev_info(anv->dev, "last check: manager preflight %d\n", ret);
 			return ret;
 		}
 		ret = apple_rtkit_ans_check(anv->rtk);
 		if (ret) {
-			dev_dbg(anv->dev, "last check: RTKit %d\n", ret);
+			dev_info(anv->dev, "last check: RTKit %d\n", ret);
 			return ret;
 		}
 		ret = apple_sart_sleep_validate(anv->sart);

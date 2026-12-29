@@ -186,7 +186,7 @@ int apple_dart_v27_claim(struct device *dev, struct device *owner,
 	    d->version != 0x0204 || !d->locked || !d->fw_tree || d->num_clks ||
 	    d->preserve_display || d->managed_sids || d->commands_gated || d->display_dark ||
 	    d->sleep_saved || d->host_resumes || d->v27_lost) {
-		dev_dbg(owner, "V27 DART claim: %s not a locked V27 DART\n", dev_name(dev));
+		dev_info(owner, "V27 DART claim: %s not a locked V27 DART\n", dev_name(dev));
 		ret = -EOPNOTSUPP;
 		goto free;
 	}

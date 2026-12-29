@@ -13257,7 +13257,7 @@ static int ultra_vector_probe(void)
 	if (ret || (destination && destination != target))
 		return ret ?: -ESTALE;
 	ultra_return_ready = ultra_return_check(start, end);
-	/* Require the locked vector itself to be the audited Stage 2,
+	/* Require the locked vector itself to be the Stage 2 entry,
 	 * without relays. Never accept an address from the caller.
 	 */
 	if (ultra_return_ready && target == (sample[0] & GENMASK_ULL(47, 12))) {
@@ -13789,10 +13789,6 @@ static int ultra_check_cpu_masks(void *data)
 	return restored ? ret : -EIO;
 }
 
-/* 1..5 inventory, add 10 to stop the six cores, 20 for DVFS, 30 for
- * a power cycle. Each step requires its predecessor on this boot.
- */
-
 static u32 ultra_cio_vote(const u32 aon[2][4])
 {
 	unsigned int d, i;
@@ -13831,9 +13827,7 @@ static int ultra_cio_power_vote(u32 *vote)
 
 /* Called with the PM core's system sleep lock held, including for a manual run. */
 
-/* A returning CPU-only exercise. Neither arms the resume mailbox nor
- * issues any system, display, storage or memory power request.
- */
+/* Recheck the CPU inventory on the pre-commit unwind path. */
 static int ultra_thaw_check(struct apple_sleep *s, int ret)
 {
 	unsigned int id;
@@ -14014,7 +14008,7 @@ static void ultra_router_unregister(void *unused)
 	unregister_pm_notifier(&ultra_router_nb);
 }
 
-/* One-shot qualification, after all the routers have suspended. Never
+/* After the routers suspend, verify all child requests. Never
  * take a child away from a router. Only drop a fixed parent request.
  */
 
@@ -15612,7 +15606,6 @@ static void ultra_resume_cpus(void)
 {
 	static cpumask_t seen;
 	unsigned long tick;
-	u64 t;
 	int ret;
 
 	ultra_irq_links(true);
@@ -15625,8 +15618,6 @@ static void ultra_resume_cpus(void)
 	msleep(20);
 	if (tick == jiffies)
 		goto out;
-	tick = jiffies;
-	t = read_sysreg(cntpct_el0);
 	msleep(20);
 	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_RELEASE, 0, NULL);
 	if (ret)
@@ -15634,6 +15625,8 @@ static void ultra_resume_cpus(void)
 	thaw_secondary_cpus();
 	if (num_online_cpus() != ARRAY_SIZE(ultra_cpus))
 		goto out;
+	/* Require a fresh acknowledgement from every CPU on every wake. */
+	cpumask_clear(&seen);
 	on_each_cpu(ultra_ipi_receipt, &seen, true);
 	if (cpumask_equal(cpu_online_mask, &seen))
 		ultra_ans_restart_once();
@@ -17555,12 +17548,6 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	ret = apple_sleep_profile_check(s);
 	if (ret)
 		return ret;
-
-	if (s->soc->cpu_die_bit) {
-		s->cpu_start_die1 = apple_sleep_map(dev, "cpu-start-die1");
-		if (IS_ERR(s->cpu_start_die1))
-			return PTR_ERR(s->cpu_start_die1);
-	}
 
 	if (s->soc->cpu_die_bit) {
 		s->cpu_start_die1 = apple_sleep_map(dev, "cpu-start-die1");

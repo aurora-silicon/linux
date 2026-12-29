@@ -2430,7 +2430,7 @@ static int apple_smc_managed_late(void *data, enum apple_managed_smc_step step, 
 	}
 }
 
-/* Fixed diagnostic wake keys only. The saved lane remains owned
+/* Read only the wake keys needed to verify resume. The saved lane remains owned
  * until reset. A pending ID is never reused on timeout.
  */
 static int apple_smc_managed_read(struct apple_smc *smc, smc_key key, u8 size, u64 *stamp)
