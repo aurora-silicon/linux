@@ -931,6 +931,7 @@ static inline bool ave_hevc_8k_supported(const struct ave_dev *ave)
 
 /* ave-sess.c */
 u32 ave_cq_initial_qp(u32 quality);
+u32 ave_coded_cap(enum ave_codec codec, u32 width, u32 height, bool ten_bit, bool cq);
 void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p);
 int ave_sess_decode_result(const struct ave_fw_layout *fw, enum ave_codec codec,
 			   const u8 *meta, size_t meta_bytes,

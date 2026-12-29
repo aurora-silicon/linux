@@ -212,17 +212,22 @@ static void ave_fill_raw(const struct ave_dev *ave,
 static void ave_fill_coded(const struct ave_dev *ave,
 			   struct v4l2_pix_format_mplane *f)
 {
-	u32 min;
+	u32 min, max;
+	bool hevc;
 
 	if (!ave_fmt_listed(ave_coded_fmts, ARRAY_SIZE(ave_coded_fmts), f->pixelformat))
 		f->pixelformat = ave_coded_fmts[0];
+	hevc = f->pixelformat == V4L2_PIX_FMT_HEVC;
 	ave_clamp_size(ave, f->pixelformat, &f->width, &f->height);
 	/* The firmware's coded-data capacity plus parameter sets and headers. */
 	min = ALIGN(3 * ALIGN(f->width, 32) * ALIGN(f->height, 16) / 2, SZ_16K) + SZ_64K;
+	/* A client may ask for room for the largest frame any session here can give. */
+	max = ave_coded_cap(hevc ? AVE_CODEC_HEVC : AVE_CODEC_H264, f->width, f->height,
+			    hevc && ave_main10_supported(ave), true) + SZ_64K;
+	max = max3(min, max, (u32)SZ_32M);
 	f->num_planes = 1;
 	f->plane_fmt[0].bytesperline = 0;
-	f->plane_fmt[0].sizeimage = clamp_t(u32, f->plane_fmt[0].sizeimage, min,
-					    max_t(u32, min, SZ_32M));
+	f->plane_fmt[0].sizeimage = clamp_t(u32, f->plane_fmt[0].sizeimage, min, max);
 	f->field = V4L2_FIELD_NONE;
 	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
 	memset(f->reserved, 0, sizeof(f->reserved));
@@ -2660,6 +2665,46 @@ static void ave_fmt_8k_stride_test(struct kunit *test)
 	}
 }
 
+/* A client can ask for CAPTURE buffers that hold the largest frame of its session. */
+static void ave_fmt_coded_room_test(struct kunit *test)
+{
+	static const struct {
+		u32 fmt, width, height;
+		bool ten_bit;
+	} cases[] = {
+		{ V4L2_PIX_FMT_HEVC, 8192, 4352, true },
+		{ V4L2_PIX_FMT_HEVC, 8192, 4352, false },
+		{ V4L2_PIX_FMT_HEVC, 4096, 4096, true },
+		{ V4L2_PIX_FMT_H264, 4096, 2304, false },
+		{ V4L2_PIX_FMT_HEVC, 1920, 1080, true },
+	};
+	struct ave_fmt_test *t = test->priv;
+
+	t->ave.variant = ave_fmt_8k_variant(t);
+	KUNIT_ASSERT_TRUE(test, ave_main10_supported(&t->ave));
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct v4l2_pix_format_mplane f = {
+			.pixelformat = cases[i].fmt,
+			.width = cases[i].width,
+			.height = cases[i].height,
+		};
+		bool hevc = cases[i].fmt == V4L2_PIX_FMT_HEVC;
+		u32 cap = ave_coded_cap(hevc ? AVE_CODEC_HEVC : AVE_CODEC_H264, cases[i].width,
+					cases[i].height, cases[i].ten_bit, true);
+		u32 min;
+
+		/* Without a wish the size stays at 1.5 bytes per pixel. */
+		ave_fill_coded(&t->ave, &f);
+		min = f.plane_fmt[0].sizeimage;
+		KUNIT_EXPECT_GE(test, min, 3 * cases[i].width * cases[i].height / 2);
+		KUNIT_EXPECT_LT(test, min, 3 * cases[i].width * cases[i].height / 2 + SZ_256K);
+		f.plane_fmt[0].sizeimage = U32_MAX;
+		ave_fill_coded(&t->ave, &f);
+		KUNIT_EXPECT_GE(test, f.plane_fmt[0].sizeimage, cap + SZ_64K);
+		KUNIT_EXPECT_LE(test, f.plane_fmt[0].sizeimage, (u32)SZ_128M);
+	}
+}
+
 static void ave_fmt_codec_limit_test(struct kunit *test)
 {
 	struct ave_fmt_test *t = test->priv;
@@ -2778,6 +2823,7 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_oversized_test),
 	KUNIT_CASE(ave_fmt_hevc_8k_test),
 	KUNIT_CASE(ave_fmt_8k_stride_test),
+	KUNIT_CASE(ave_fmt_coded_room_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
 	KUNIT_CASE(ave_fmt_colorimetry_test),
 	{}

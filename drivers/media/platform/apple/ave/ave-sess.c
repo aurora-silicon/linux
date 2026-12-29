@@ -239,6 +239,24 @@ void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p)
 	p->vui_color = p->vui_primaries != 2 || p->vui_transfer != 2 ||
 		       p->vui_matrix != 2 || p->vui_full_range;
 }
+
+/*
+ * Coded-data capacity of one frame: 1.5 bytes per (aligned) pixel, in 16 KiB
+ * pages. 10-bit sessions get a quarter more, as macOS sizes them. Constant
+ * quality can exceed the bit-rate modes' frame size; macOS sizes up to 2x.
+ */
+u32 ave_coded_cap(enum ave_codec codec, u32 width, u32 height, bool ten_bit, bool cq)
+{
+	u32 cap = ALIGN(3 * ALIGN(width, codec == AVE_CODEC_HEVC ? 32 : 16) *
+			ALIGN(height, 16) / 2, SZ_16K);
+
+	if (ten_bit)
+		cap = ALIGN(cap * 5 / 4, SZ_16K);
+	if (cq)
+		cap = ALIGN(cap * 2, SZ_16K);
+	return max_t(u32, cap, AVE_CODED_MIN);
+}
+
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
 	const struct ave_fw_layout *layout = ctx->ave->layout;
@@ -375,17 +393,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		return level;
 	p->level = level;
 
-	/* Coded-data capacity: 1.5 bytes per (aligned) pixel, 16 KiB pages. */
-	p->coded_cap = ALIGN(3 * (p->codec == AVE_CODEC_HEVC ? ALIGN(p->width, 32) :
-							       ALIGN(p->width, 16)) *
-			     ALIGN(p->height, 16) / 2, SZ_16K);
-	/* 10-bit sessions get a quarter more, as macOS sizes them. */
-	if (p->bit_depth == 10)
-		p->coded_cap = ALIGN(p->coded_cap * 5 / 4, SZ_16K);
-	/* Constant quality can exceed the bit-rate modes' frame size; macOS sizes up to 2x. */
-	if (p->rc_mode == AVE_RC_CQ)
-		p->coded_cap = ALIGN(p->coded_cap * 2, SZ_16K);
-	p->coded_cap = max_t(u32, p->coded_cap, AVE_CODED_MIN);
+	p->coded_cap = ave_coded_cap(p->codec, p->width, p->height, p->bit_depth == 10,
+				     p->rc_mode == AVE_RC_CQ);
 	if (ctx->ave->layout->counted && !ctx->ave->layout->any_gop &&
 	    (p->fps_num != 30ULL * p->fps_den ||
 	     (!p->bframes && (p->codec == AVE_CODEC_HEVC || (!baseline && !p->intra_only))))) {
