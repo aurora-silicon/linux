@@ -142,6 +142,11 @@ struct platform_suspend_ops {
 };
 
 struct platform_s2idle_ops {
+	/* The outer callback owns preparation through thaw. The inner
+	 * callback may detach devices only after sync and freezing tasks.
+	 */
+	int (*suspend_mem)(int (*enter)(void));
+	int (*enter_mem)(int (*suspend_devices)(void));
 	int (*begin)(void);
 	int (*prepare)(void);
 	int (*prepare_late)(void);
@@ -163,6 +168,9 @@ extern suspend_state_t mem_sleep_default;
  */
 extern void suspend_set_ops(const struct platform_suspend_ops *ops);
 extern int suspend_valid_only_mem(suspend_state_t state);
+void filesystems_freeze_storage(void);
+extern int suspend_set_managed_mem(const struct platform_s2idle_ops *owner,
+				   int (*select)(void));
 
 extern unsigned int pm_suspend_global_flags;
 extern unsigned int pm_dark_wake_irq;

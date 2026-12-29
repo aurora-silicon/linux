@@ -290,6 +290,11 @@ static ssize_t mem_sleep_store(struct kobject *kobj, struct kobj_attribute *attr
 	}
 
 	state = decode_suspend_state(buf, n);
+	if (state == PM_SUSPEND_MEM) {
+		error = suspend_select_managed_mem();
+		if (error)
+			goto out;
+	}
 	if (state < PM_SUSPEND_MAX && state > PM_SUSPEND_ON)
 		mem_sleep_current = state;
 	else
