@@ -12,7 +12,9 @@
 
 #define T6031_AMCC_COUNT		8
 #define T6031_AMCC_PLANES		4
-#define T6031_SLC_PLANES		(T6031_AMCC_COUNT * T6031_AMCC_PLANES)
+#define T6031_SLC_PLANES		(t6031.amcc_count * T6031_AMCC_PLANES)
+/* T6034, the harvested T6031 die, has AMCC0..5 (and DCS 0..23) only. */
+#define T6034_AMCC_COUNT		6
 #define T6031_SLC_MC_OFF		0x1c1c00
 #define T6031_SLC_STATUS_MASK		0x3ff0
 #define T6031_SLC_STATUS_ON		0x18c0	/* (12 << 9) | (12 << 4) */
@@ -238,6 +240,15 @@ static struct t6031_sleep {
 	void __iomem *cpm[T6031_CLUSTER_COUNT];
 	void __iomem *dvfm[T6031_CLUSTER_COUNT];
 	void __iomem *amcc[T6031_AMCC_COUNT];
+	/* AMCCs on this die: T6031_AMCC_COUNT, or T6034_AMCC_COUNT. */
+	unsigned int amcc_count;
+	/*
+	 * Fewer AMCCs: the macOS values below were traced on a T6031. Keep what
+	 * the loader left (Linux runs on it) and put it back on wake instead.
+	 */
+	bool live_mem;
+	u64 tail_saved[16][3];
+	u32 dcs_wake_saved[T6031_AMCC_COUNT][T6031_DCS_CH_PER_AMCC];
 	void __iomem *pmp_mbox, *dart_sep, *mtp_dart, *i2c6, *nco;
 	void __iomem *ptd_read, *ptd_update, *ptd_ctrl;
 	void __iomem *perf_soc, *aon_misc, *aon_gate0, *pmgr54, *pmgr_aux;
@@ -698,9 +709,9 @@ static bool t6031_slc_set(bool enable)
 	u32 v, target = enable ? T6031_SLC_STATUS_ON : 0;
 	bool ok = true;
 
-	for (a = 0; a < T6031_AMCC_COUNT; a++)
+	for (a = 0; a < t6031.amcc_count; a++)
 		writel(enable, t6031.amcc[a] + T6031_SLC_MC_OFF);
-	/* Complete all 8 multicast writes before polling per-plane status. */
+	/* Complete all multicast writes before polling per-plane status. */
 	mb();
 	for (p = 0; p < T6031_SLC_PLANES; p++) {
 		void __iomem *pl = t6031_slc_plane(p);
@@ -723,7 +734,7 @@ static int t6031_slc_off(void)
 {
 	unsigned int a, p;
 
-	for (a = 0; a < T6031_AMCC_COUNT; a++)
+	for (a = 0; a < t6031.amcc_count; a++)
 		if (!t6031.amcc[a])
 			return -ENODEV;
 	t6031.slc_disabled = false;
@@ -750,6 +761,24 @@ static void t6031_mem_tail_apply(void)
 
 	if (!amcc0)
 		return;
+	if (t6031.live_mem) {
+		for (k = 0; k < 16; k++) {
+			void __iomem *base = t6031.amcc[k / 4];
+			u32 off = 0x27000 + (k % 4) * 0x40000;
+
+			if (!base)
+				continue;
+			writeq(t6031.tail_saved[k][2], base + off + 0x18);
+			writeq(t6031.tail_saved[k][1], base + off + 0x8);
+			writeq(t6031.tail_saved[k][0], base + off);
+		}
+		for (a = 0; a < t6031.amcc_count; a++)
+			for (ch = 0; ch < T6031_DCS_CH_PER_AMCC; ch++)
+				writel(t6031.dcs_wake_saved[a][ch],
+				       t6031.amcc[a] + T6031_DCS_CH0_OFF +
+				       ch * T6031_DCS_CH_STRIDE + T6031_DCS_CH_WAKE_OFF);
+		return;
+	}
 	writeq(0x10000000ULL, amcc0 + 0x27018);
 	writeq(0x100ULL, amcc0 + 0x27008);
 	writeq(0x11ULL, amcc0 + 0x27000);
@@ -762,7 +791,7 @@ static void t6031_mem_tail_apply(void)
 		writeq(0x100ULL + 2ULL * k, base + off + 0x8);
 		writeq(0x1ULL, base + off);
 	}
-	for (a = 0; a < T6031_AMCC_COUNT; a++) {
+	for (a = 0; a < t6031.amcc_count; a++) {
 		if (!t6031.amcc[a])
 			continue;
 		for (ch = 0; ch < T6031_DCS_CH_PER_AMCC; ch++)
@@ -777,9 +806,11 @@ static void t6031_mem_config_apply(void)
 	void __iomem *dcs0 = t6031.amcc[0] ? t6031.amcc[0] + T6031_DCS_CH0_OFF : NULL;
 	unsigned int i;
 
-	for (i = 0; i < T6031_AMCC_COUNT; i++)
+	for (i = 0; i < t6031.amcc_count; i++)
 		if (!t6031.amcc[i])
 			return;
+	if (t6031.live_mem)
+		return;
 	/* 66 AMCC way-filters (AMCC0..3 P0..3, AMCC4 P0) */
 	for (i = 0; i < ARRAY_SIZE(t6031_amcc_ways); i++) {
 		const struct t6031_amcc_way *w = &t6031_amcc_ways[i];
@@ -1810,11 +1841,40 @@ static int t6031_sleep_map_regs(struct apple_sleep *s)
 	t6031.cpm[1] = t6030_map_node_name(s, np, "cpm-p0");
 	t6031.cpm[2] = t6030_map_node_name(s, np, "cpm-p1");
 	t6031.pmp_mbox = t6030_map_node_name(s, np, "pmp-mbox");
+	/* Every AMCC the node names, from amcc0 up: eight on T6031, six on T6034. */
 	for (i = 0; i < T6031_AMCC_COUNT; i++) {
 		snprintf(name, sizeof(name), "amcc%u", i);
+		if (of_property_match_string(np, "reg-names", name) < 0)
+			break;
 		t6031.amcc[i] = t6030_map_node_name(s, np, name);
 		if (!t6031.amcc[i])
 			return dev_err_probe(s->dev, -ENOMEM, "cannot map %s\n", name);
+	}
+	t6031.amcc_count = i;
+	if (i != T6031_AMCC_COUNT && i != T6034_AMCC_COUNT)
+		return dev_err_probe(s->dev, -EINVAL, "%u AMCCs\n", i);
+	t6031.live_mem = i != T6031_AMCC_COUNT;
+	if (t6031.live_mem) {
+		for (i = 0; i < 16; i++) {
+			void __iomem *base = t6031.amcc[i / 4];
+			u32 off = 0x27000 + (i % 4) * 0x40000;
+
+			if (!base)
+				continue;
+			t6031.tail_saved[i][0] = readq(base + off);
+			t6031.tail_saved[i][1] = readq(base + off + 0x8);
+			t6031.tail_saved[i][2] = readq(base + off + 0x18);
+		}
+		for (i = 0; i < t6031.amcc_count; i++) {
+			unsigned int ch;
+
+			for (ch = 0; ch < T6031_DCS_CH_PER_AMCC; ch++)
+				t6031.dcs_wake_saved[i][ch] =
+					readl(t6031.amcc[i] + T6031_DCS_CH0_OFF +
+					      ch * T6031_DCS_CH_STRIDE + T6031_DCS_CH_WAKE_OFF);
+		}
+		dev_info(s->dev, "%u AMCCs: keeping the loader's memory filters\n",
+			 t6031.amcc_count);
 	}
 	if (!t6031.clk_mux || !t6031.b48 || !t6031.perf_ring || !t6031.sw0 || !t6031.sw1 ||
 	    !t6031.cpm[0] || !t6031.cpm[1] || !t6031.cpm[2])
