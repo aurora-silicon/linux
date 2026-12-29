@@ -411,7 +411,7 @@ struct BufferInner {
     info: GpuObject<buffer::Info::ver>,
     ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
     ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
-    blocks: KVec<GpuOnlyArray<u8>>,
+    blocks: KVVec<GpuOnlyArray<u8>>,
     max_blocks: usize,
     max_blocks_nomemless: usize,
     mgr: BufferManager::ver,
@@ -868,7 +868,7 @@ impl Buffer::ver {
                     info,
                     ualloc,
                     ualloc_priv,
-                    blocks: KVec::new(),
+                    blocks: KVVec::new(),
                     max_blocks,
                     max_blocks_nomemless,
                     mgr: mgr.clone(),
@@ -964,7 +964,7 @@ impl Buffer::ver {
         let add_blocks = min_blocks - cur_count;
         let new_count = min_blocks;
 
-        let mut new_blocks: KVec<GpuOnlyArray<u8>> = KVec::with_capacity(add_blocks, GFP_KERNEL)?;
+        let mut new_blocks: KVVec<GpuOnlyArray<u8>> = KVVec::with_capacity(add_blocks, GFP_KERNEL)?;
         inner.blocks.reserve(add_blocks, GFP_KERNEL)?;
 
         // Allocate the new blocks first, so if it fails they will be dropped
@@ -1298,8 +1298,10 @@ mod tests {
         align_tpc_size,
         increment_counter_raw,
         max_listed_blocks,
-        sync_grow_target, //
+        sync_grow_target,
+        BLOCK_SIZE, //
     };
+    use crate::fw::types::GpuOnlyArray;
     use crate::{
         mmu,
         slotalloc, //
@@ -1491,6 +1493,24 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
         core::mem::drop(released);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn tvb_block_list_reserve_full_capacity() -> Result {
+        let max_blocks = max_listed_blocks(862_322_688 / BLOCK_SIZE);
+        let max_bytes = max_blocks * core::mem::size_of::<GpuOnlyArray<u8>>();
+        // On 16 KiB pages, growing the TVB block vector exceeds order 3 (128 KiB),
+        // so both `blocks` and `new_blocks` use `KVVec` to allow vmalloc fallback.
+        assert!(max_bytes > 128 * 1024);
+
+        let mut blocks: KVVec<GpuOnlyArray<u8>> = KVVec::new();
+        blocks.reserve(2048, GFP_KERNEL)?;
+        blocks.reserve(max_blocks, GFP_KERNEL)?;
+        assert!(blocks.capacity() >= max_blocks);
+
+        let new_blocks: KVVec<GpuOnlyArray<u8>> = KVVec::with_capacity(max_blocks, GFP_KERNEL)?;
+        assert!(new_blocks.capacity() >= max_blocks);
         Ok(())
     }
 }
