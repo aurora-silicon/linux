@@ -52,11 +52,18 @@ A frame goes out only where cfg80211 lets a station start, and only while the
 country's own power tables are in the firmware. The limit in them is set to
 6.5 dBm per antenna for every rate that is allowed more. That is the setting,
 not a calibrated measurement: the first few frames of a connection were heard
-5 to 6 dB louder than the later ones. All of them were weaker than those of
-the normal driver, by about 12 dB on channel 157, so the range is shorter. On
-channels for indoor use a beacon of the chosen access point has to be heard
-first. Commands to the firmware are checked against a list, those with text by
-their content. No parameter changes any of this.
+5 to 6 dB louder than the later ones. On channel 157 all that were heard were
+weaker than those of the normal driver, by about 12 dB, so the range is
+shorter. On channels for indoor use a beacon of the chosen access point has to
+be heard first. Commands to the firmware are checked against a list, those
+with text by their content. No parameter changes any of this.
+
+On 2.4 GHz the firmware is not told about 1, 2, 5.5 and 11 Mbit/s. It sends
+some frames by itself, at the lowest rate it knows, and at 1 Mbit/s those were
+heard 8 to 24 dB louder than the others. Without these rates they go out at
+6 Mbit/s and were as quiet as the login. Answers to a slow frame of the access
+point still go out at 1 Mbit/s, and were no louder than the login within 1 dB.
+That was measured once, on channel 6.
 
 Parameters
 ----------
