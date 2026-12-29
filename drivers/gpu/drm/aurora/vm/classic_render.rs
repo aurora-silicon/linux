@@ -214,9 +214,12 @@ pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_S
     classic_render_client_ranges(UMA_SEEDS as u32);
 
 /// Maximum TA/FS ring entries a single Classic render pass can append.
+/// TA: fs_wait + up to 2 compute barriers (or InitBM + 2 pre-InitBM compute barriers) + ct_wait
+/// + ta_work <= 5.
+/// FS: up to 2 compute barriers + prior FS barrier + scene close + fs_work <= 5.
 pub(crate) const CLASSIC_MAX_TA_RING_ENTRIES: u32 = 5;
 
-pub(crate) const CLASSIC_MAX_FS_RING_ENTRIES: u32 = 4;
+pub(crate) const CLASSIC_MAX_FS_RING_ENTRIES: u32 = 5;
 
 const _: () = {
     assert!(CLASSIC_RENDER_SLOTS >= 16);

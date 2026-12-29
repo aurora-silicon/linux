@@ -1951,9 +1951,12 @@ impl ChipSpec {
     }
 
     /// Firmware compute queues one command queue may spread its compute over: the board's on M5
-    /// (`M5Board::compute_channels`), one elsewhere, as stock takes it for each queue
-    /// (`compute_channels_per_owner`, g17/pairs.rs:69-92).
+    /// (`M5Board::compute_channels`), the chip's per-VM compute pipe count on Classic
+    /// (`vm_compute_pipes`), and one elsewhere.
     pub(crate) fn compute_channels(&self) -> usize {
+        if self.is_classic() {
+            return usize::from(self.vm_compute_pipes).clamp(1, CLASSIC_VM_COMPUTE_PIPES);
+        }
         self.m5.map_or(1, |board| usize::from(board.compute_channels))
     }
 

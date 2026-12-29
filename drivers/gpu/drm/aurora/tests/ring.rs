@@ -376,11 +376,14 @@ mod suite {
                 df(0, 1, f, &classic).err() => Some(EINVAL));
         }
         checks!(df(1, 1, 0, &sksm).is_ok(), df(2, 0, 0, &sksm).is_ok(),
-            df(u64::from(u32::MAX), 0, 0, &sksm).is_ok());
+            df(u64::from(u32::MAX), 0, 0, &sksm).is_ok(),
+            df(0, 2, 0, &sksm).is_ok(), df(0, 2, 0, &classic).is_ok(),
+            df(0, u64::from(u32::MAX), 0, &classic).is_ok());
         for (r, c, f) in [(0, 1, ring::COST_LIGHT | ring::COST_HEAVY),
-            (1 << 32, 0, 0), (0, 2, 0), (0, 1 << 40, 0)] {
+            (1 << 32, 0, 0), (0, 1 << 32, 0), (0, 1 << 40, 0)] {
             eqs!(df(r, c, f, &sksm).err() => Some(EINVAL));
         }
+        eqs!(df(0, 1 << 32, 0, &classic).err() => Some(EINVAL));
     }
 
     #[test]

@@ -1652,7 +1652,7 @@ mod suite {
         checks!(vm::CLASSIC_RENDER_SLOTS >= 48);
         checks!(vm::CLASSIC_RENDER_SLOTS * (vm::CLASSIC_MAX_TA_RING_ENTRIES as usize) < 0x100);
         checks!(vm::CLASSIC_RENDER_SLOTS * (vm::CLASSIC_MAX_FS_RING_ENTRIES as usize) < 0x100);
-        eqs!(vm::CLASSIC_MAX_FS_RING_ENTRIES => 4);
+        eqs!(vm::CLASSIC_MAX_FS_RING_ENTRIES => 5);
         checks!(
             vm::Vm::classic_ring_slot_ready(230, 10, 5, 5),
             vm::Vm::classic_ring_slot_ready(230, 10, 10, 5),

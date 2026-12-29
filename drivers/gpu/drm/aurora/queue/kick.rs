@@ -490,7 +490,9 @@ impl Queue {
     #[inline]
     pub(super) fn sync_has_sibling_stamps(&self, g: &QueueInner) {
         self.has_sibling_stamps.store(
-            !g.sksm_siblings.is_empty() || g.render_sibling.is_some(),
+            !g.sksm_siblings.is_empty()
+                || g.render_sibling.is_some()
+                || g.classic_compute_sib.is_some(),
             Ordering::Release,
         );
     }
@@ -503,6 +505,9 @@ impl Queue {
             return;
         }
         let Some(g) = self.inner.try_lock() else { return };
+        if let Some(sib) = g.classic_compute_sib.as_ref() {
+            sib.compute.lease.stamp_slot.take_retired_timestamps(into);
+        }
         for sib in g.sksm_siblings.iter() {
             sib.slot.take_retired_timestamps(into);
         }
@@ -529,6 +534,12 @@ impl Queue {
             {
                 let g = self.inner.lock();
                 let mut idx = 0usize;
+                if let Some(sib) = g.classic_compute_sib.as_ref() {
+                    if let Some(dst) = sib_slots.get_mut(idx) {
+                        *dst = Some(sib.compute.lease.stamp_slot.clone());
+                        idx += 1;
+                    }
+                }
                 for sib in g.sksm_siblings.iter() {
                     if let Some(dst) = sib_slots.get_mut(idx) {
                         *dst = Some(sib.slot.clone());
@@ -1063,39 +1074,108 @@ impl Queue {
                     if is_compute && !self.spec.is_classic() && g.sksm_compute.is_none() {
                         return Err(ENOMEM);
                     }
+                    let classic_rt = is_compute
+                        && (scs.needed != 0
+                            || cmd.compute_ray.traces()
+                            || cmd.compute.compute_flags
+                                & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD != 0);
                     let comp_ch = if is_compute {
-                        match select_sksm_compute_channel(
-                            self.spec, cmd, !g.sksm_siblings.is_empty(), &g.comp_visibility,
-                            |i| g.sksm_siblings.get(i).map(|sib| &*sib.slot),
-                            || {
-                                let bound = 1 + g.sksm_siblings.len();
-                                let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
-                                chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
-                                for (i, sib) in g.sksm_siblings.iter().enumerate() {
-                                    chans[i + 1] = (sib.slot.in_flight(), g.comp_order[i + 1]);
+                        if self.spec.is_classic() {
+                            if classic_rt
+                                || cmd.compute.prior_compute == 1
+                                || fw_waits.primary_pending(prep_rgen)
+                            {
+                                0
+                            } else if let Some(sib) = g.classic_compute_sib.as_ref() {
+                                let ch0 = self.stamp_slot.in_flight();
+                                if ch0 == 0 {
+                                    0
+                                } else {
+                                    let chans = [
+                                        (ch0, g.comp_order[0]),
+                                        (
+                                            sib.compute.lease.stamp_slot.in_flight(),
+                                            g.comp_order[1],
+                                        ),
+                                    ];
+                                    let prior_fan_out = classic_compute_prior_can_fan_out(
+                                        cmd,
+                                        &g.comp_log,
+                                        g.own_compute[0].newest,
+                                        self.stamp_slot.retired_lockless(),
+                                        g.classic_comp_waited[1],
+                                    );
+                                    pick_classic_compute_channel_for(
+                                        self.spec.compute_channels(),
+                                        true,
+                                        prior_fan_out,
+                                        false,
+                                        false,
+                                        &chans,
+                                    )
                                 }
-                                pick_compute_channel(
-                                    cmd, fw_waits.primary_pending(prep_rgen),
-                                    self.stamp_slot.sustained(), &chans[..bound],
-                                    ring_prod.is_some(), false,
-                                ).unwrap_or(0)
-                            },
-                        ) {
-                            ComputeChannelPick::Channel(ch) => ch,
-                            ComputeChannelPick::VisibilityBarrier(f) => {
-                                blocked = Some((ci, tmp_cons, Some(f), KeepReason::Barrier));
-                                continue 'cmds;
+                            } else {
+                                0
+                            }
+                        } else {
+                            match select_sksm_compute_channel(
+                                self.spec, cmd, !g.sksm_siblings.is_empty(), &g.comp_visibility,
+                                |i| g.sksm_siblings.get(i).map(|sib| &*sib.slot),
+                                || {
+                                    let bound = 1 + g.sksm_siblings.len();
+                                    let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
+                                    chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
+                                    for (i, sib) in g.sksm_siblings.iter().enumerate() {
+                                        chans[i + 1] =
+                                            (sib.slot.in_flight(), g.comp_order[i + 1]);
+                                    }
+                                    pick_compute_channel(
+                                        cmd, fw_waits.primary_pending(prep_rgen),
+                                        self.stamp_slot.sustained(), &chans[..bound],
+                                        ring_prod.is_some(), false,
+                                    ).unwrap_or(0)
+                                },
+                            ) {
+                                ComputeChannelPick::Channel(ch) => ch,
+                                ComputeChannelPick::VisibilityBarrier(f) => {
+                                    blocked = Some((ci, tmp_cons, Some(f), KeepReason::Barrier));
+                                    continue 'cmds;
+                                }
                             }
                         }
                     } else { 0 };
-                    let (comp_slot, comp_qid) = match comp_ch {
-                        0 => (
-                            self.stamp_slot.clone(),
-                            g.sksm_compute.as_ref().map_or(self.qid(), |sc| sc.qid),
-                        ),
-                        ch => {
-                            let sib = g.sksm_siblings.get(ch - 1).ok_or(ENODEV)?;
-                            (sib.slot.clone(), sib.graph.qid)
+                    let classic_comp_sib = (self.spec.is_classic() && is_compute && comp_ch != 0)
+                        .then(|| g.classic_compute_sib.as_ref().map(|sib| sib.compute.clone()))
+                        .flatten();
+                    let classic_comp = if self.spec.is_classic() && is_compute {
+                        if comp_ch == 0 {
+                            self.classic_compute.as_ref()
+                        } else {
+                            classic_comp_sib.as_ref()
+                        }
+                    } else {
+                        None
+                    };
+                    let (comp_slot, comp_qid, comp_event_id) = if self.spec.is_classic() {
+                        match classic_comp {
+                            Some(c) => (
+                                c.lease.stamp_slot.clone(),
+                                c.lease.qid,
+                                c.lease.event_id,
+                            ),
+                            None => (self.stamp_slot.clone(), self.qid(), self.event_id),
+                        }
+                    } else {
+                        match comp_ch {
+                            0 => (
+                                self.stamp_slot.clone(),
+                                g.sksm_compute.as_ref().map_or(self.qid(), |sc| sc.qid),
+                                self.event_id,
+                            ),
+                            ch => {
+                                let sib = g.sksm_siblings.get(ch - 1).ok_or(ENODEV)?;
+                                (sib.slot.clone(), sib.graph.qid, sib.graph.qid)
+                            }
                         }
                     };
                     let rend_slot = match rend_pair {
@@ -1188,7 +1268,7 @@ impl Queue {
                         let g17p_own_qid = (!self.spec.is_m5_family() && is_compute)
                             .then(|| {
                                 if self.spec.is_classic() {
-                                    Some(self.event_id)
+                                    Some(comp_event_id)
                                 } else {
                                     g.sksm_compute.as_ref().map(|sc| sc.qid)
                                 }
@@ -1197,14 +1277,58 @@ impl Queue {
                             && g.render_live.is_some();
                         let local_render = !self.spec.is_m5_family() && is_compute
                             && ring::render_target(cmd).is_some();
+                        let classic_other_comp = (self.spec.is_classic()
+                            && is_compute
+                            && fw_waits.has_pending()
+                            && !fw_waits.is_taken(is_compute, channel, prep_rgen)
+                            && cmd.compute.prior_compute != 0
+                            && (comp_ch != 0 || g.classic_compute_sib.is_some()))
+                            .then(|| {
+                                let other = 1 - comp_ch;
+                                let other_lease = match other {
+                                    0 => self.classic_compute.as_ref().map(|c| &c.lease),
+                                    _ => g
+                                        .classic_compute_sib
+                                        .as_ref()
+                                        .map(|s| &s.compute.lease),
+                                }?;
+                                let other_newest =
+                                    g.own_compute[other].pending(&other_lease.stamp_slot)?;
+                                let (_, _, _, other_kick) = resolve_classic_cross_channel_bar(
+                                    &g.comp_log,
+                                    cmd.cseq,
+                                    cmd.compute.prior_compute,
+                                    other,
+                                    true,
+                                    Some((
+                                        other_lease.user_stamp_va,
+                                        g.own_compute[other].target(),
+                                        other_lease.event_id,
+                                        g.own_compute[other].newest,
+                                    )),
+                                    other_lease.stamp_slot.retired_lockless(),
+                                    g.classic_comp_waited[comp_ch],
+                                )?;
+                                other_lease
+                                    .stamp_slot
+                                    .pending_fence(other_kick)
+                                    .or(Some(other_newest))
+                            })
+                            .flatten();
                         let primary = if self.spec.is_classic() {
-                            local_render
+                            local_render || classic_other_comp.is_some()
                         } else {
                             local_render && self.render_busy(&g, 0)
                         };
                         let sibling = local_render && paired && self.render_busy(&g, 1);
                         let representable = if self.spec.is_m5_family() { true } else {
-                            let foreign = fw_waits.live_foreign_count(g17p_own_qid);
+                            let foreign = if self.spec.is_classic()
+                                && fw_waits.is_taken(is_compute, channel, prep_rgen)
+                            {
+                                0
+                            } else {
+                                fw_waits.live_foreign_count(g17p_own_qid)
+                            };
                             g17p_fw_wait_representable(foreign, primary || sibling)
                             && (!paired || !fw_waits.has_pending() || if is_compute {
                                 paired_waits_fit(
@@ -1224,14 +1348,16 @@ impl Queue {
                             || (can_fw_wait && (!settled || !representable || host_ts_blocked)) {
                             let blocker = fw_waits.first_unsignalled().or_else(|| {
                                 if is_compute {
-                                    primary.then(|| self.render_stamp_slot.latest_pending())
-                                        .flatten()
-                                        .or_else(|| {
-                                            sibling.then(|| {
-                                                g.render_sibling.as_ref()
-                                                    .and_then(|s| s.slot.latest_pending())
-                                            }).flatten()
-                                        })
+                                    classic_other_comp.or_else(|| {
+                                        primary.then(|| self.render_stamp_slot.latest_pending())
+                                            .flatten()
+                                            .or_else(|| {
+                                                sibling.then(|| {
+                                                    g.render_sibling.as_ref()
+                                                        .and_then(|s| s.slot.latest_pending())
+                                                }).flatten()
+                                            })
+                                    })
                                 } else {
                                     let other = 1 - rend_pair;
                                     self.render_busy(&g, other).then(|| {
@@ -1276,12 +1402,12 @@ impl Queue {
                         if is_compute {
                             // Held to the end of this pass: a queue that shares the pipe must
                             // not take the slot found free here, or publish in between.
-                            let lease = &self.classic_compute.as_ref().ok_or(ENODEV)?.lease;
+                            let lease = &classic_comp.ok_or(ENODEV)?.lease;
                             let pipe = comp_pipe.insert(lease.lock(|| db.flush()));
                             let pipe = pipe.as_deref_mut().ok_or(ENODEV)?;
-                            if self.stamp_slot.in_flight() >= CL_WORK_SLOTS {
+                            if comp_slot.in_flight() >= CL_WORK_SLOTS {
                                 if !self.fw.is_healthy() { return Err(EIO); }
-                                if let Some(old_f) = self.stamp_slot.oldest_pending() {
+                                if let Some(old_f) = comp_slot.oldest_pending() {
                                     blocked =
                                         Some((ci, tmp_cons, Some(old_f), KeepReason::Window));
                                     continue 'cmds;
@@ -1289,11 +1415,12 @@ impl Queue {
                             }
                             if pipe.last_rgen != prep_rgen {
                                 pipe.clear_slots();
+                                g.classic_comp_waited[comp_ch] = 0;
                             } else if pipe.registered {
                                 let cslot = (pipe.submitted as usize) % CL_WORK_SLOTS;
                                 if !pipe.ring_slot_ready(cslot) {
                                     if !self.fw.is_healthy() { return Err(EIO); }
-                                    if let Some(old_f) = self.stamp_slot.oldest_pending() {
+                                    if let Some(old_f) = comp_slot.oldest_pending() {
                                         blocked = Some((
                                             ci, tmp_cons, Some(old_f), KeepReason::Window,
                                         ));
@@ -1552,9 +1679,6 @@ impl Queue {
                         }
                     };
                     stamp_prep.barriers = ring::barrier_bits(cmd);
-                    let classic_rt = is_compute && (scs.needed != 0
-                            || cmd.compute_ray.traces() || cmd.compute.compute_flags
-                                & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD != 0);
                     let mut _manager_freed: Option<Arc<crate::vm::ClassicScsFw>> = None;
                     let mut classic_guard = if self.spec.is_classic() {
                         let turn = crate::fw::ClassicTurn {
@@ -1562,10 +1686,10 @@ impl Queue {
                             prio: self.policy.prio,
                         };
                         let claim = if is_compute {
-                            let pipe = self.stamp_slot.fence_context();
+                            let pipe = comp_slot.fence_context();
+                            let ewma_us = classic_comp.map_or(0, |c| c.owner.ewma_us());
                             match self.fw.classic_begin_compute(
-                                self.vm.id, pipe, turn, classic_rt,
-                                self.classic_compute.as_ref().map_or(0, |c| c.owner.ewma_us()),
+                                self.vm.id, pipe, turn, classic_rt, ewma_us,
                             ) {
                                 Ok(c) => c,
                                 Err(e) => {
@@ -1667,7 +1791,7 @@ impl Queue {
                     let has_replay = replay.is_some();
                     let fence = if is_compute {
                         if self.spec.is_classic() {
-                            let compute = self.classic_compute.as_ref().ok_or(ENODEV)?;
+                            let compute = classic_comp.ok_or(ENODEV)?;
                             let pipe = comp_pipe.as_mut().and_then(|p| p.as_deref_mut());
                             match self.submit_classic_compute(
                                 &mut g, compute, pipe.ok_or(ENODEV)?, &mut db, &mut head,

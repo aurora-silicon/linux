@@ -1427,6 +1427,12 @@ impl Queue {
     pub(super) fn compute_pending_of(&self, g: &QueueInner) -> [Option<Fence>; COMPUTE_CHANNELS_MAX] {
         let mut pending = [const { None }; COMPUTE_CHANNELS_MAX];
         pending[0] = self.latest_compute(g);
+        if self.spec.is_classic() {
+            if let Some(sib) = g.classic_compute_sib.as_ref() {
+                pending[1] = g.own_compute[1].pending(&sib.compute.lease.stamp_slot);
+            }
+            return pending;
+        }
         for (p, sib) in pending[1..].iter_mut().zip(g.sksm_siblings.iter()) {
             *p = sib.slot.latest_pending();
         }
@@ -1435,8 +1441,14 @@ impl Queue {
     pub(super) fn compute_ts_writers_of(&self, g: &QueueInner) -> [Option<Fence>; COMPUTE_CHANNELS_MAX] {
         let mut writers = [const { None }; COMPUTE_CHANNELS_MAX];
         writers[0] = if self.spec.is_classic() {
-            g.own_compute.timestamps_writer(&self.stamp_slot)
+            g.own_compute[0].timestamps_writer(&self.stamp_slot)
         } else { self.stamp_slot.host_timestamps_writer() };
+        if self.spec.is_classic() {
+            if let Some(sib) = g.classic_compute_sib.as_ref() {
+                writers[1] = g.own_compute[1].timestamps_writer(&sib.compute.lease.stamp_slot);
+            }
+            return writers;
+        }
         for (w, sib) in writers[1..].iter_mut().zip(g.sksm_siblings.iter()) {
             *w = sib.slot.host_timestamps_writer();
         }

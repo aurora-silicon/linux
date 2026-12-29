@@ -11,6 +11,36 @@ mod suite {
     use t6040_v26b123 as v;
 
     #[test]
+    fn test_g16g_compute_prior_features() {
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let g15g = ok!(chip::lookup_by_id(0x8122));
+        let single = ok!(chip::lookup_by_id(0x6031));
+        let multi =
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL);
+        let g18_const = uapi::DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH as u64;
+        let exact = uapi::DRM_AURORA_FEAT_COMPUTE_EXACT_PRIOR as u64;
+        let features = crate::file::compute_prior_features(spec);
+        let g15g_features = crate::file::compute_prior_features(g15g);
+        let single_features = crate::file::compute_prior_features(single);
+        checks!(spec.is_classic_g16(), g15g.is_classic_g15());
+        eqs!(
+            spec.gpu_variant => 'G' as u32,
+            spec.vm_compute_pipes => 2,
+            spec.compute_channels() => 2,
+            g15g.vm_compute_pipes => 2,
+            g15g.compute_channels() => 2,
+            multi => 1u64 << 12,
+            g18_const => 1u64 << 33,
+            exact => 1u64 << 34,
+            // Mesa maps Aurora's multi-channel bit to the Asahi feature below.
+            uapi::DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL => 1u64 << 42,
+            features & (multi | exact) => multi | exact,
+            g15g_features & (multi | exact) => multi | exact,
+            single_features & (multi | exact) => exact
+        );
+    }
+
+    #[test]
     fn test_chip_table_coverage() {
         /* 8 Tier 3 G13/G14 + 5 Classic G15 + G16G/G16S/G16C + 2 G17P + 3 T6050 + 2 T8142 + G18G. */
         eqs!(chip::CHIPS.len() => 24, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
@@ -50,7 +80,12 @@ mod suite {
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
             let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
             let comp = !spec.is_classic_or_tier3() || spec.is_classic();
-            eqs!(compute(spec) => (1, comp, false, cross));
+            let chans = if spec.is_classic() {
+                usize::from(spec.vm_compute_pipes).clamp(1, chip::CLASSIC_VM_COMPUTE_PIPES)
+            } else {
+                1
+            };
+            eqs!(compute(spec) => (chans, comp, false, cross));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),

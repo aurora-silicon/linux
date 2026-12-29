@@ -865,18 +865,18 @@ mod suite {
             log.note(ComputeMark { seq, kick: seq, stamp: seq * 0x100, ch: 0 });
         }
         eqs!(
-            resolve_classic_comp_bar(&log, 3, true, pipe, 1) => Some((0x5000, 0x0300, 15, 3)),
-            resolve_classic_comp_bar(&log, 2, true, pipe, 2) => None,
-            resolve_classic_comp_bar(&log, 3, false, pipe, 0) => None
+            resolve_classic_comp_bar(&log, 3, 0, true, pipe, 1) => Some((0x5000, 0x0300, 15, 3)),
+            resolve_classic_comp_bar(&log, 2, 0, true, pipe, 2) => None,
+            resolve_classic_comp_bar(&log, 3, 0, false, pipe, 0) => None
         );
         // Age out seq 1..5 past COMPUTE_LOG (128): older target falls back to pipe.last_target.
         for seq in 6..=140u64 {
             log.note(ComputeMark { seq, kick: seq, stamp: seq * 0x100, ch: 0 });
         }
         eqs!(
-            resolve_classic_comp_bar(&log, 2, true, Some((0x5000, 0x8c00, 15)), 100)
+            resolve_classic_comp_bar(&log, 2, 0, true, Some((0x5000, 0x8c00, 15)), 100)
                 => Some((0x5000, 0x8c00, 15, u64::MAX)),
-            resolve_classic_comp_bar(&log, 135, true, Some((0x5000, 0x8c00, 15)), 100)
+            resolve_classic_comp_bar(&log, 135, 0, true, Some((0x5000, 0x8c00, 15)), 100)
                 => Some((0x5000, 135 * 0x100, 15, 135))
         );
     }
@@ -1737,5 +1737,260 @@ mod suite {
         eqs!(r2 as usize => 8, more2 => false, batch.len() => 8, slot.in_flight() => 0);
         batch.flush();
         checks!(fences.iter().all(|f| shim::fence_is_signaled(f.raw())));
+    }
+
+    #[test]
+    fn test_classic_two_channel_compute_fanout() {
+        use queue::{
+            classic_compute_wants_sibling as wants_sib, pick_classic_compute_channel as pick,
+        };
+
+        /* G16G and G15G expose two VM compute pipes / channels; multi-cluster G15 keeps one. */
+        for id in [0x8132u32, 0x8122] {
+            let spec = ok!(chip::lookup_by_id(id));
+            eqs!(spec.vm_compute_pipes => 2, spec.compute_channels() => 2);
+            checks!(spec.is_classic(), !spec.shares_vm_compute_pipe());
+        }
+        for id in [0x6030u32, 0x6031, 0x6032, 0x6034] {
+            let spec = ok!(chip::lookup_by_id(id));
+            eqs!(spec.vm_compute_pipes => 1, spec.compute_channels() => 1);
+            checks!(spec.is_classic(), spec.shares_vm_compute_pipe());
+        }
+
+        let mut indep = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        indep.compute.prior_compute = 0;
+        let mut dep = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        dep.compute.prior_compute = 1;
+
+        /* Idle ch 0 always starts on ch 0 (even if ch 1 has older order); once ch 0 is busy,
+         * other dispatches balance by (in_flight, comp_order, idx). */
+        eqs!(
+            pick(2, true, &indep, false, false, &[(0, 0), (0, 0)]) => 0,
+            pick(2, true, &indep, false, false, &[(0, 9), (0, 1)]) => 0,
+            pick(2, true, &indep, false, false, &[(0, 9), (1, 1)]) => 0,
+            pick(2, true, &indep, false, false, &[(1, 1), (0, 0)]) => 1,
+            pick(2, true, &indep, false, false, &[(1, 1), (1, 2)]) => 0,
+            pick(2, true, &indep, false, false, &[(2, 3), (1, 2)]) => 1,
+            pick(2, true, &indep, false, false, &[(1, 4), (1, 2)]) => 1,
+            /* RT, dependent dispatches, untaken primary fw_wait, missing sibling, and 1-pipe
+             * Classic parts all remain on channel 0. */
+            pick(2, true, &indep, true, false, &[(2, 3), (0, 0)]) => 0,
+            pick(2, true, &dep, false, false, &[(2, 3), (0, 0)]) => 0,
+            pick(2, true, &indep, false, true, &[(2, 3), (0, 0)]) => 0,
+            pick(2, false, &indep, false, false, &[(2, 3), (0, 0)]) => 0,
+            pick(1, true, &indep, false, false, &[(2, 3), (0, 0)]) => 0
+        );
+
+        /* Lazy sibling demand: zero overhead for 1-pipe, render-only, SCS-containing batch
+         * (matches kick_core's batch-folded classic_rt pinning to ch 0), single idle dispatch, or
+         * sequential stream. A burst or busy primary opens the second channel. */
+        checks!(
+            !wants_sib(1, false, false, 1, true, true, true),
+            !wants_sib(2, true, false, 1, true, true, true),
+            !wants_sib(2, false, true, 1, true, true, true),
+            !wants_sib(2, false, false, 0, false, false, false),
+            !wants_sib(2, false, false, 0, false, true, false),
+            !wants_sib(2, false, false, 1, false, false, false),
+            wants_sib(2, false, false, 0, false, true, true),
+            wants_sib(2, false, false, 1, false, true, false),
+            wants_sib(2, false, false, 0, true, true, false)
+        );
+    }
+
+    #[test]
+    fn test_classic_exact_prior_compute_fanout() {
+        use queue::{
+            classic_compute_prior_can_fan_out as can_fan_out,
+            pick_classic_compute_channel_for as pick_for,
+            ComputeLog, ComputeMark,
+        };
+
+        let mut log = ok!(ComputeLog::new());
+        let mut cmd = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        cmd.cseq = 3;
+        cmd.compute.prior_compute = 0;
+        checks!(can_fan_out(&cmd, &log, 10, 0, 0));
+        cmd.compute.prior_compute = 1;
+        checks!(!can_fan_out(&cmd, &log, 10, 0, 0));
+
+        /* cseq 1 on ch 1, cseq 2 on ch 0: cseq 3 with prior_compute = 2 targets cseq <= 1
+         * (Nothing on ch 0), so it can fan out onto ch 1. */
+        log.note(ComputeMark { seq: 1, kick: 5, stamp: 0x0500, ch: 1 });
+        log.note(ComputeMark { seq: 2, kick: 10, stamp: 0x0a00, ch: 0 });
+        cmd.compute.prior_compute = 2;
+        checks!(can_fan_out(&cmd, &log, 10, 0, 0));
+
+        /* cseq 3 on ch 0 (kick 11) and cseq 4 on ch 0 (kick 12): cseq 5 with prior_compute = 2
+         * targets cseq <= 3 (kick 11 < ch0_newest 12), so ch 1 can run behind kick 11 while
+         * overlapping kick 12 on ch 0. */
+        log.note(ComputeMark { seq: 3, kick: 11, stamp: 0x0b00, ch: 0 });
+        log.note(ComputeMark { seq: 4, kick: 12, stamp: 0x0c00, ch: 0 });
+        cmd.cseq = 5;
+        cmd.compute.prior_compute = 2;
+        checks!(can_fan_out(&cmd, &log, 12, 0, 0));
+
+        /* When the target mark IS ch 0's newest kick (11), keep on ch 0 while unretired and
+         * unwaited, and allow fan-out once retired OR already waited by ch 1. */
+        checks!(
+            !can_fan_out(&cmd, &log, 11, 10, 10),
+            can_fan_out(&cmd, &log, 11, 11, 0),
+            can_fan_out(&cmd, &log, 11, 0, 11)
+        );
+
+        /* Log eviction returning CompThrough::Newest conservatively refuses fan-out. */
+        log.note(ComputeMark { seq: 200, kick: 90, stamp: 0x5a00, ch: 1 });
+        cmd.cseq = 202;
+        cmd.compute.prior_compute = 2;
+        checks!(!can_fan_out(&cmd, &log, 90, 0, 0));
+
+        /* pick_classic_compute_channel_for routes prior_can_fan_out to the less-loaded ch 1. */
+        let chans = [(2, 2), (0, 0)];
+        eqs!(
+            pick_for(2, true, true, false, false, &chans) => 1,
+            pick_for(2, true, false, false, false, &chans) => 0
+        );
+    }
+
+    #[test]
+    fn test_classic_cross_channel_and_render_barriers() {
+        use queue::{
+            resolve_classic_comp_bar as comp_bar_ch,
+            resolve_classic_cross_channel_bar as cross_bar,
+            ComputeLog, ComputeMark, FwWaits,
+        };
+
+        let mut log = ok!(ComputeLog::new());
+        /* Interleave dispatches across ch 0 (ev 15) and ch 1 (ev 16). */
+        log.note(ComputeMark { seq: 1, kick: 1, stamp: 0x0100, ch: 0 });
+        log.note(ComputeMark { seq: 2, kick: 1, stamp: 0x0100, ch: 1 });
+        log.note(ComputeMark { seq: 3, kick: 2, stamp: 0x0200, ch: 0 });
+        log.note(ComputeMark { seq: 4, kick: 2, stamp: 0x0200, ch: 1 });
+        log.note(ComputeMark { seq: 5, kick: 3, stamp: 0x0300, ch: 1 });
+
+        let p0 = Some((0x5000u64, 0x0200u32, 15u32));
+        let p1 = Some((0x6000u64, 0x0300u32, 16u32));
+        let x1 = Some((0x6000u64, 0x0300u32, 16u32, 3u64));
+
+        /* Cross-channel compute barriers: prior == 0 emits none; prior == 1 waits for newest on
+         * other channel; prior > 1 resolves exact count-back on other channel; retired and
+         * already-waited kicks are elided. */
+        eqs!(
+            cross_bar(&log, 6, 0, 1, true, x1, 0, 0) => None,
+            cross_bar(&log, 6, 1, 1, false, x1, 0, 0) => None,
+            cross_bar(&log, 6, 1, 1, true, x1, 0, 0) => Some((0x6000, 0x0300, 16, 3)),
+            /* seq 6 with prior_compute = 2 targets seq <= 4 -> ch 1 kick 2 (not kick 3!). */
+            cross_bar(&log, 6, 2, 1, true, x1, 0, 0) => Some((0x6000, 0x0200, 16, 2)),
+            /* seq 6 with prior_compute = 4 targets seq <= 2 -> ch 1 kick 1. */
+            cross_bar(&log, 6, 4, 1, true, x1, 0, 0) => Some((0x6000, 0x0100, 16, 1)),
+            /* seq 6 with prior_compute = 5 targets seq <= 1 -> ch 1 has no mark -> None. */
+            cross_bar(&log, 6, 5, 1, true, x1, 0, 0) => None,
+            /* Retired or previously waited floor suppresses redundant barriers. */
+            cross_bar(&log, 6, 2, 1, true, x1, 2, 0) => None,
+            cross_bar(&log, 6, 2, 1, true, x1, 0, 2) => None,
+            cross_bar(&log, 6, 1, 1, true, x1, 0, 2) => Some((0x6000, 0x0300, 16, 3)),
+            cross_bar(&log, 6, 1, 1, true, x1, 0, 3) => None
+        );
+
+        /* Render waiting on both ch 0 and ch 1 compute (TA and FS exact count-back + retirement),
+         * plus worst-case TA/FS/compute ring-entry budgets for 2 compute channels. */
+        eqs!(
+            comp_bar_ch(&log, 4, 0, true, p0, 0) => Some((0x5000, 0x0200, 15, 2)),
+            comp_bar_ch(&log, 4, 1, true, p1, 0) => Some((0x6000, 0x0200, 16, 2)),
+            comp_bar_ch(&log, 5, 1, true, p1, 0) => Some((0x6000, 0x0300, 16, 3)),
+            comp_bar_ch(&log, 5, 1, true, p1, 2) => Some((0x6000, 0x0300, 16, 3)),
+            comp_bar_ch(&log, 5, 1, true, p1, 3) => None,
+            comp_bar_ch(&log, 1, 1, true, p1, 0) => None
+        );
+        checks!(
+            /* TA can fit FS, two compute barriers, CT or InitBM, and the work record. */
+            1 + chip::CLASSIC_VM_COMPUTE_PIPES + 1 + 1 <= vm::CLASSIC_MAX_TA_RING_ENTRIES as usize,
+            /* FS: comp_bars(2) + fs_prior(1) + scene_close(1) + fs_work(1) == 5. */
+            chip::CLASSIC_VM_COMPUTE_PIPES + 1 + 1 + 1 <= vm::CLASSIC_MAX_FS_RING_ENTRIES as usize,
+            /* Compute: up to 2 barriers (prior_render + cross_chan, or foreign) + work(1) == 3. */
+            2 + 1 <= fw::CLASSIC_MAX_COMP_RING_ENTRIES as usize
+        );
+
+        /* FwWaits per-channel tracking: after ch 0 takes an external wait, primary_pending clears
+         * so ch 1 can fan out, while ch 1 still sees the untaken source until ch 1 takes it too;
+         * a reset generation bump invalidates taken state. */
+        let ext_slot = stamp_slot!(30);
+        let (ext_f, ext_s) = ok!(ext_slot.push(true));
+        fence::export_source(
+            &ext_f,
+            fence::FwSource {
+                qid: 22, ts: 0x0100, render: false, vm: 7, gen: 1, has_host_ts: false,
+            },
+        );
+        let mut fw_w = FwWaits::new();
+        checks!(fw_w.adopt(&ext_f, 7, false), fw_w.primary_pending(1));
+        checks!(fw_w.settled(true, 0, 1), !fw_w.is_taken(true, 0, 1), !fw_w.is_taken(true, 1, 1));
+        let mut srcs = [None, None];
+        eqs!(fw_w.peek_classic_sources(true, 0, Some(15), &mut srcs) => 1);
+        fw_w.mark_classic_taken(true, 0);
+        checks!(
+            fw_w.is_taken(true, 0, 1),
+            !fw_w.is_taken(true, 0, 2),
+            !fw_w.is_taken(true, 1, 1),
+            !fw_w.primary_pending(1)
+        );
+        eqs!(
+            fw_w.peek_classic_sources(true, 0, Some(15), &mut srcs) => 0,
+            fw_w.peek_classic_sources(true, 1, Some(16), &mut srcs) => 1
+        );
+        fw_w.mark_classic_taken(true, 1);
+        checks!(fw_w.is_taken(true, 1, 1), !fw_w.is_taken(true, 1, 2));
+        eqs!(fw_w.peek_classic_sources(true, 1, Some(16), &mut srcs) => 0);
+        eqs!(ext_slot.retire_hardirq(ext_s, 1) => 1);
+    }
+
+    #[test]
+    fn test_classic_channel_isolation_and_scratch_slots() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::OwnCompute;
+
+        let slot0 = stamp_slot!(15);
+        let slot1 = stamp_slot!(16);
+        let mut prep0 = ok!(slot0.prepare(true));
+        let mut prep1 = ok!(slot1.prepare(true));
+        checks!(slot0.fence_context() != slot1.fence_context());
+
+        let (f0, s0) = ok!(slot0.push_full(&mut prep0, None, fence::FwTimes::None));
+        let (f1, s1) = ok!(slot1.push_full(&mut prep1, None, fence::FwTimes::None));
+        let mut own = [OwnCompute::default(); chip::CLASSIC_VM_COMPUTE_PIPES];
+        own[0].publish(s0, true);
+        own[1].publish(s1, false);
+
+        eqs!(
+            ok!(own[0].pending(&slot0)).raw() => f0.raw(),
+            ok!(own[0].timestamps_writer(&slot0)).raw() => f0.raw(),
+            ok!(own[1].pending(&slot1)).raw() => f1.raw()
+        );
+        checks!(own[1].timestamps_writer(&slot1).is_none());
+
+        /* Retiring ch 0 leaves ch 1 pending and isolated. */
+        eqs!(slot0.retire_hardirq(s0, 1) => 1);
+        checks!(
+            own[0].pending(&slot0).is_none(),
+            own[0].timestamps_writer(&slot0).is_none(),
+            own[1].pending(&slot1).is_some()
+        );
+        eqs!(slot1.retire_hardirq(s1, 1) => 1);
+        checks!(own[1].pending(&slot1).is_none());
+
+        /* Two distinct Classic compute channels claim distinct VM compute scratch slots. */
+        let pipe0 = shim::fence_context_seqno(f0.raw()).0;
+        let pipe1 = shim::fence_context_seqno(f1.raw()).0;
+        checks!(pipe0 != pipe1);
+        let mut slots = [(0u64, false); 2];
+        let a = ok!(vm::pick_classic_compute_scratch(&slots, pipe0));
+        slots[a] = (pipe0, true);
+        let b = ok!(vm::pick_classic_compute_scratch(&slots, pipe1));
+        checks!(a != b);
+        /* A third concurrent pipe fails cleanly with None until one slot retires. */
+        slots[b] = (pipe1, true);
+        checks!(vm::pick_classic_compute_scratch(&slots, pipe0.wrapping_add(99)).is_none());
+        /* Same pipe reuses its already-bound busy slot without spilling. */
+        eqs!(vm::pick_classic_compute_scratch(&slots, pipe0) => Some(a));
+        eqs!(vm::pick_classic_compute_scratch(&slots, pipe1) => Some(b));
     }
 }
