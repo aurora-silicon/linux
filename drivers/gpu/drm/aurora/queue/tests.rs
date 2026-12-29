@@ -279,10 +279,11 @@ mod render_overlap_tests {
         assert!(g17p_fw_wait_representable(fw_waits.live_foreign_count(None), false));
 
         let (rend_f, s_rend) = rend_slot.push(false).unwrap();
-        let saved = collect_non_m5_render_producers(
+        let (saved, ts_pending) = collect_non_m5_render_producers(
             &comp_slot, None, &fw_waits, &rend_slot, false, s_rend,
             Some(local_comp.clone()), None,
         );
+        assert!(!ts_pending);
         let retained = Retained { stamp: s_rend, cmd: DecodedCmd::zeroed(), producers: saved };
         assert_eq!(retained.producers[0].as_ref().map(|f| f.raw()), Some(local_comp.raw()));
         assert_eq!(retained.producers[1].as_ref().map(|f| f.raw()), Some(foreign.raw()));
@@ -300,9 +301,10 @@ mod render_overlap_tests {
         let mut fw_waits2 = FwWaits::new();
         assert!(fw_waits2.adopt(&foreign2, 7, false));
         let (rend_f2, s_rend2) = rend_slot.push(false).unwrap();
-        let saved2 = collect_non_m5_render_producers(
+        let (saved2, ts_pending2) = collect_non_m5_render_producers(
             &comp_slot, None, &fw_waits2, &rend_slot, false, s_rend2, None, None,
         );
+        assert!(!ts_pending2);
         assert_eq!(saved2[0].as_ref().map(|f| f.raw()), Some(foreign2.raw()));
         assert!(saved2[1].is_none());
         foreign_slot2.abort_all(EIO);
@@ -322,19 +324,21 @@ mod render_overlap_tests {
         let mut fw_waits3 = FwWaits::new();
         assert!(fw_waits3.adopt(&foreign3, 7, false));
         let (rend_f3, s_rend3) = rend_slot.push(false).unwrap();
-        let saved3 = collect_non_m5_render_producers(
+        let (saved3, ts_pending3) = collect_non_m5_render_producers(
             &comp_slot, Some(&other_slot), &fw_waits3, &rend_slot, true, s_rend3,
             None, Some(s_other),
         );
+        assert!(!ts_pending3);
         assert_eq!(saved3[0].as_ref().map(|f| f.raw()), Some(foreign3.raw()));
         assert_eq!(saved3[1].as_ref().map(|f| f.raw()), Some(other_f.raw()));
 
         let (local_comp2, _) = comp_slot.push(true).unwrap();
         let (rend_f4, s_rend4) = rend_slot.push(false).unwrap();
-        let saved4 = collect_non_m5_render_producers(
+        let (saved4, ts_pending4) = collect_non_m5_render_producers(
             &comp_slot, Some(&other_slot), &fw_waits3, &rend_slot, true, s_rend4,
             Some(local_comp2.clone()), Some(s_other),
         );
+        assert!(!ts_pending4);
         assert_eq!(saved4[0].as_ref().map(|f| f.raw()), Some(local_comp2.raw()));
         assert_eq!(saved4[1].as_ref().map(|f| f.raw()), Some(other_f.raw()));
 
