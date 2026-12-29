@@ -1850,6 +1850,7 @@ void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 	/* Pair with lockless table walks, as in pmd_install(). */
 	smp_wmb();
 	pmd_populate(mm, pmd, table);
+	count_vm_event(THP_SPLIT_PMD);
 out:
 	spin_unlock(ptl);
 }

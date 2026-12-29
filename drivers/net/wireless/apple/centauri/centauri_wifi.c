@@ -3936,6 +3936,7 @@ static void wifi_regulatory(struct wiphy *wiphy, struct regulatory_request *requ
 					&wifi->hw_channels_blob);
 	}
 	channels_apply(wifi);
+	centauri_awdl_channels_changed(wifi->awdl);
 	mutex_unlock(&wifi->lock);
 }
 
@@ -6078,6 +6079,26 @@ int centauri_wifi_resume(struct centauri *c)
 	return ret;
 }
 
+void centauri_wifi_wake_failed(struct centauri *c, const char *why)
+{
+	struct centauri_wifi *wifi = c->wifi;
+	bool request_recovery;
+
+	if (!wifi)
+		return;
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
+	mutex_lock(&wifi->lock);
+	wifi->wowlan_armed = false;
+	wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
+	wifi->wowlan_sleep = false;
+	wifi->wowlan_sleep_trigger = CEN_WOWLAN_NONE;
+	WRITE_ONCE(wifi->pm_failed, true);
+	request_recovery = !READ_ONCE(wifi->stopping);
+	mutex_unlock(&wifi->lock);
+	if (request_recovery)
+		centauri_recovery_request(c, why);
+}
+
 struct mutex *centauri_wifi_lock_ptr(struct centauri_wifi *wifi)
 {
 	return &wifi->lock;
@@ -6223,6 +6244,29 @@ unsigned int centauri_wifi_station_channel(const struct centauri_wifi *wifi)
 	if (!chan || chan->band == NL80211_BAND_6GHZ)
 		return 0;
 	return ieee80211_frequency_to_channel(chan->center_freq);
+}
+
+/*
+ * True when the firmware's list for this country leaves out 2.4 or 5 GHz
+ * channel @number, or allows it for listening or with radar detection only.
+ * AWDL sends on every channel of its sequence.
+ */
+bool centauri_wifi_channel_closed(const struct centauri_wifi *wifi,
+				  unsigned int number)
+{
+	unsigned int i;
+
+	if (!wifi)
+		return false;
+	for (i = 0; i < CEN_CHANNELS; i++) {
+		const struct ieee80211_channel *chan = &wifi->channels[i];
+
+		if (chan->band != NL80211_BAND_6GHZ && chan->hw_value == number)
+			return READ_ONCE(chan->flags) &
+			       (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR |
+				IEEE80211_CHAN_RADAR);
+	}
+	return true;
 }
 
 u16 centauri_wifi_index_read(struct centauri_wifi *wifi, unsigned int array,

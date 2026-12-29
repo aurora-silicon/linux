@@ -930,6 +930,9 @@ impl platform::Driver for AsahiPlatformDriver {
             return Err(ENODEV);
         };
 
+        // Before any GPU MMIO or firmware start: a CLPC that has not probed defers the GPU.
+        let clpc = crate::pmgr::ClpcCap::get(pdev.as_ref())?;
+
         // SAFETY: The selected SoC's UAT output width bounds all device DMA.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
 
@@ -964,19 +967,19 @@ impl platform::Driver for AsahiPlatformDriver {
 
         let gpu = match manager_kind {
             LegacyGpuManagerKind::G13V12_3 => {
-                gpu::GpuManagerG13V12_3::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG13V12_3::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
             LegacyGpuManagerKind::G14V12_4 => {
-                gpu::GpuManagerG14V12_4::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG14V12_4::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
             LegacyGpuManagerKind::G13V13_5 => {
-                gpu::GpuManagerG13V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG13V13_5::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
             LegacyGpuManagerKind::G14V13_5 => {
-                gpu::GpuManagerG14V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG14V13_5::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
             LegacyGpuManagerKind::G14XV13_5 => {
-                gpu::GpuManagerG14XV13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG14XV13_5::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
         };
         let asc = asc_guard.dismiss();

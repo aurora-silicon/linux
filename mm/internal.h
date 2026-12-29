@@ -30,6 +30,12 @@ static inline bool subpage_pmd_mm(const struct mm_struct *mm)
 	return mm_page_size(mm) == SZ_4K;
 }
 
+static inline unsigned long subpage_pmd_orders(const struct mm_struct *mm)
+{
+	return subpage_pmd_mm(mm) ? BIT(get_order(SZ_2M)) : 0;
+}
+
+bool subpage_pmd_suitable(struct vm_area_struct *vma, unsigned long addr);
 void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 			 unsigned long addr);
 
@@ -44,6 +50,11 @@ static inline void split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 static inline bool subpage_pmd_mm(const struct mm_struct *mm)
 {
 	return false;
+}
+
+static inline unsigned long subpage_pmd_orders(const struct mm_struct *mm)
+{
+	return 0;
 }
 
 static inline void split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,

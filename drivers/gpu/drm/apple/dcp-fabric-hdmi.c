@@ -101,9 +101,9 @@ enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)
 	/* A yielded hybrid is free for Type-C, whatever HDMI shows. */
 	if (!dcp_hdmi_settle_enabled(dcp) || READ_ONCE(dcp->hdmi_yielded))
 		return DCP_FABRIC_ABSENT;
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	state = dcp->hdmi_presence.state;
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	return state;
 }
 
@@ -115,12 +115,12 @@ static u64 dcp_hdmi_edge(struct apple_dcp *dcp)
 
 	if (!dcp_hdmi_settle_enabled(dcp))
 		return 0;
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	if (dcp->hdmi_presence.state != DCP_FABRIC_SETTLING)
 		dcp->hdmi_presence_prev = dcp->hdmi_presence.state;
 	generation = dcp_fabric_presence_edge(&dcp->hdmi_presence, jiffies,
 					      msecs_to_jiffies(DCP_HDMI_HOLD_MS));
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	return generation;
 }
 
@@ -131,11 +131,11 @@ static void dcp_hdmi_schedule(struct apple_dcp *dcp)
 
 	if (!dcp_hdmi_settle_enabled(dcp))
 		return;
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	settling = dcp->hdmi_presence.state == DCP_FABRIC_SETTLING;
 	if (settling && time_after(dcp->hdmi_presence.deadline, jiffies))
 		delay = dcp->hdmi_presence.deadline - jiffies;
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	if (settling)
 		mod_delayed_work(system_freezable_wq, &dcp->hdmi_settle_wq, delay);
 	else
@@ -150,7 +150,7 @@ static bool dcp_hdmi_sample(struct apple_dcp *dcp, u64 generation, int level)
 	if (!dcp_hdmi_settle_enabled(dcp))
 		return false;
 	/* A failed GPIO read cannot establish absence. Keep a full guard. */
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	accepted = dcp_fabric_presence_sample(&dcp->hdmi_presence, generation,
 					      level > 0, jiffies,
 					      msecs_to_jiffies(DCP_HDMI_HOLD_MS));
@@ -165,7 +165,7 @@ static bool dcp_hdmi_sample(struct apple_dcp *dcp, u64 generation, int level)
 		dcp->hdmi_presence.state = DCP_FABRIC_ABSENT;
 		dcp->hdmi_presence.deadline = 0;
 	}
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	dcp_hdmi_schedule(dcp);
 	if (!level)
 		dcp_fabric_pmp_idle(dcp);
@@ -296,9 +296,9 @@ static void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp)
 	generation = dcp_hdmi_edge(dcp);
 	if (!generation)
 		return;
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	dcp->hdmi_presence_prev = DCP_FABRIC_PRESENT;
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	dcp_hdmi_sample(dcp, generation, gpiod_get_value_cansleep(dcp->hdmi_hpd));
 	/* A Type-C display that gave its pipes to this one takes them back. */
 	dcp_fabric_hybrid_kick(dcp, 0);
@@ -408,18 +408,18 @@ void dcp_hdmi_settle_work(struct work_struct *work)
 	guard(mutex)(&dcp_typec_fabric_lock);
 	if (!dcp_hdmi_settle_enabled(dcp))
 		return;
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	generation = dcp->hdmi_presence.generation;
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	if (level < 0) {
 		dcp_hdmi_sample(dcp, generation, level);
 		return;
 	}
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	available = dcp_fabric_presence_expire(&dcp->hdmi_presence, generation,
 					       level > 0, jiffies);
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	dcp_hdmi_schedule(dcp);
 	/* Notify direct ports once when HDMI capacity becomes available. */
 	dcp_fabric_run_capacity(available, dcp_hdmi_capacity_available, dcp);
@@ -439,19 +439,19 @@ void dcp_hdmi_recheck_work(struct work_struct *work)
 	guard(mutex)(&dcp_typec_fabric_lock);
 	if (!dcp_hdmi_settle_enabled(dcp))
 		return;
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	generation = dcp->hdmi_presence.generation;
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	if (level < 0) {
 		dcp_hdmi_sample(dcp, generation, level);
 		return;
 	}
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	changed = dcp_fabric_presence_recheck(&dcp->hdmi_presence, generation,
 					      level > 0, jiffies,
 					      msecs_to_jiffies(DCP_HDMI_HOLD_MS));
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	if (!changed)
 		return;
 	dcp_hdmi_schedule(dcp);
@@ -1340,9 +1340,9 @@ void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq)
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
 	if (dcp_hdmi_settle_enabled(dcp)) {
-		spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+		raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 		generation = dcp->hdmi_presence.generation;
-		spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+		raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 		level = dcp_hdmi_hpd_value(dcp);
 		track = dcp_hdmi_sample(dcp, generation, level);
 		if (level != 0) {
@@ -1387,11 +1387,11 @@ void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq)
 	 * this only on the IRQ pass so a bouncing sink cannot feed back
 	 * through the recheck itself.
 	 */
-	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	changed = dcp_fabric_presence_recheck(&dcp->hdmi_presence, generation,
 					      false, jiffies,
 					      msecs_to_jiffies(DCP_HDMI_HOLD_MS));
-	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	if (changed)
 		dcp_hdmi_schedule(dcp);
 }

@@ -1029,7 +1029,9 @@ mod sksm_base_mem_tests {
 
         // Bulk client ranges cover ONLY bulk objects and never touch retained control objects.
         for is_m5 in [false, true] {
-            let clay = SksmComputeLayout::new(is_m5, 32);
+            let clay = SksmComputeLayout::new_for_spec(is_m5, false, false, 2, 0, 0, 32);
+            assert!(clay.is_ok());
+            let Ok(clay) = clay else { return };
             let c_all = clay.client_ranges();
             let c_bulk = clay.bulk_client_ranges();
             for ((all, bulk), map) in c_all.iter().zip(c_bulk.iter()).zip(SKSM_COMPUTE_MAPS.iter())

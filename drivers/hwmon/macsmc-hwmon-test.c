@@ -111,11 +111,21 @@ static void macsmc_hwmon_test_find_temp(struct kunit *test)
 static u32 die_test_gpu;
 static u32 die_test_opt_val;
 static int die_test_opt_err;
+static unsigned int die_test_reads;
+static void (*die_test_on_read)(void *data);
+static void *die_test_on_read_data;
 
 static int die_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
 {
 	u32 value;
 
+	die_test_reads++;
+	if (die_test_on_read) {
+		void (*cb)(void *data) = die_test_on_read;
+
+		die_test_on_read = NULL;
+		cb(die_test_on_read_data);
+	}
 	switch (key) {
 	case __SMC_KEY('T', 'g', '0', 'f'):
 		value = die_test_gpu;
@@ -127,6 +137,9 @@ static int die_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 		value = DIE_TEST_F45_5;
 		break;
 	case __SMC_KEY('T', 'p', '0', 'n'):
+	case __SMC_KEY('V', 'D', '0', 'R'):
+	case __SMC_KEY('I', 'D', '0', 'R'):
+	case __SMC_KEY('P', 'S', 'T', 'R'):
 		if (die_test_opt_err)
 			return die_test_opt_err;
 		value = die_test_opt_val;
@@ -148,51 +161,58 @@ static void die_test_sensor(struct macsmc_hwmon_sensor *sensor, smc_key key)
 
 static void macsmc_hwmon_test_group_members(struct kunit *test)
 {
-	struct macsmc_hwmon_die_group groups[2] = {};
-	struct macsmc_hwmon_sensor sensors[2] = {};
-	struct macsmc_hwmon hwmon = {
-		.temp = { .sensors = sensors, .count = ARRAY_SIZE(sensors) },
-		.groups = groups,
-	};
+	struct {
+		struct macsmc_hwmon_die_group groups[2];
+		struct macsmc_hwmon_sensor sensors[2];
+		struct macsmc_hwmon hwmon;
+	} *ctx;
+	struct macsmc_hwmon *hwmon;
 	const char *keys[2];
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hwmon = &ctx->hwmon;
+	hwmon->temp.sensors = ctx->sensors;
+	hwmon->temp.count = ARRAY_SIZE(ctx->sensors);
+	hwmon->groups = ctx->groups;
 
 	keys[0] = "Te05";
 	keys[1] = "Tp0n";
 
-	die_test_sensor(&sensors[0], _SMC_KEY("Te05"));
-	die_test_sensor(&sensors[1], _SMC_KEY("Tp0n"));
-	sensors[0].info.flags = APPLE_SMC_READABLE;
-	sensors[1].info.flags = APPLE_SMC_READABLE;
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "", keys, 2));
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "Bad\nlabel", keys, 2));
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 0));
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, " ", keys, 2));
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 33));
+	die_test_sensor(&ctx->sensors[0], _SMC_KEY("Te05"));
+	die_test_sensor(&ctx->sensors[1], _SMC_KEY("Tp0n"));
+	ctx->sensors[0].info.flags = APPLE_SMC_READABLE;
+	ctx->sensors[1].info.flags = APPLE_SMC_READABLE;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "Bad\nlabel", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, " ", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 33));
 	keys[1] = "T";
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
 	keys[1] = "Te05";
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
 	keys[1] = "Tf06";
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
 	keys[1] = "Tp0n";
-	sensors[1].die = false;
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
-	sensors[1].die = true;
-	sensors[1].info.flags |= APPLE_SMC_FUNCTION;
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
-	sensors[1].info.flags = 0;
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
-	sensors[1].info.flags = APPLE_SMC_READABLE;
-	sensors[1].info.size = 2;
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
-	sensors[1].info.size = 4;
-	sensors[1].info.type_code = SMC_KEY(ui32);
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
-	sensors[1].info.type_code = __SMC_KEY('f', 'l', 't', ' ');
-	KUNIT_ASSERT_EQ(test, hwmon.group_count, 0);
-	KUNIT_ASSERT_TRUE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
-	KUNIT_EXPECT_EQ(test, hwmon.group_count, 1);
+	ctx->sensors[1].die = false;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
+	ctx->sensors[1].die = true;
+	ctx->sensors[1].info.flags |= APPLE_SMC_FUNCTION;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
+	ctx->sensors[1].info.flags = 0;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
+	ctx->sensors[1].info.flags = APPLE_SMC_READABLE;
+	ctx->sensors[1].info.size = 2;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
+	ctx->sensors[1].info.size = 4;
+	ctx->sensors[1].info.type_code = SMC_KEY(ui32);
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
+	ctx->sensors[1].info.type_code = __SMC_KEY('f', 'l', 't', ' ');
+	KUNIT_ASSERT_EQ(test, hwmon->group_count, 0);
+	KUNIT_ASSERT_TRUE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
+	KUNIT_EXPECT_EQ(test, hwmon->group_count, 1);
 }
 
 static void macsmc_hwmon_test_group_read(struct kunit *test)
@@ -212,6 +232,7 @@ static void macsmc_hwmon_test_group_read(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
 	hwmon = &ctx->hwmon;
 	hwmon->smc = &ctx->smc;
+	spin_lock_init(&hwmon->cache_lock);
 	hwmon->temp.sensors = ctx->sensors;
 	hwmon->temp.count = ARRAY_SIZE(ctx->sensors);
 	hwmon->groups = &ctx->group;
@@ -255,7 +276,7 @@ static void macsmc_hwmon_test_group_read(struct kunit *test)
 						3, &val), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, val, -1);
 	die_test_opt_err = 2;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -EIO);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon, &ctx->group, &val), -EIO);
 	die_test_opt_err = 0;
 	die_test_gpu = DIE_TEST_F151;
 	die_test_opt_val = DIE_TEST_F50;
@@ -263,18 +284,23 @@ static void macsmc_hwmon_test_group_read(struct kunit *test)
 						3, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 50000);
 	KUNIT_EXPECT_FALSE(test, ctx->sensors[0].die_seen);
+	macsmc_hwmon_invalidate_cache(hwmon);
 	die_test_opt_val = DIE_TEST_FNAN;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -ENODATA);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon, &ctx->group, &val), -ENODATA);
+	macsmc_hwmon_invalidate_cache(hwmon);
 	die_test_opt_val = DIE_TEST_FNEG127;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -ERANGE);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon, &ctx->group, &val), -ERANGE);
+	macsmc_hwmon_invalidate_cache(hwmon);
 	die_test_opt_val = DIE_TEST_F151;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -ERANGE);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon, &ctx->group, &val), -ERANGE);
 	ctx->sensors[0].has_no_data_below = true;
 	ctx->sensors[0].no_data_below = 10000;
+	macsmc_hwmon_invalidate_cache(hwmon);
 	die_test_opt_val = DIE_TEST_F4_607;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -ENODATA);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon, &ctx->group, &val), -ENODATA);
+	macsmc_hwmon_invalidate_cache(hwmon);
 	die_test_opt_val = DIE_TEST_F40;
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_group(hwmon, &ctx->group, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 45500);
 }
 
@@ -282,6 +308,7 @@ static void macsmc_hwmon_test_group_read(struct kunit *test)
 static int die_test_sample(struct macsmc_hwmon *hwmon, int *temp)
 {
 	hwmon->die_cache_jiffies -= msecs_to_jiffies(MACSMC_DIE_CACHE_MS);
+	macsmc_hwmon_invalidate_cache(hwmon);
 	return macsmc_hwmon_die_hottest(hwmon, temp);
 }
 
@@ -306,6 +333,7 @@ static void macsmc_hwmon_test_die_skips_no_data(struct kunit *test)
 	hwmon->temp.count = 3;
 
 	mutex_init(&hwmon->die_lock);
+	spin_lock_init(&hwmon->cache_lock);
 	die_test_sensor(&sensors[0], SMC_KEY(Tg0f));
 	sensors[0].has_no_data_below = true;
 	sensors[0].no_data_below = 10000;
@@ -353,6 +381,7 @@ static void macsmc_hwmon_test_die_never_valid_and_recovery(struct kunit *test)
 	ctx->hwmon.temp.count = 3;
 
 	mutex_init(&ctx->hwmon.die_lock);
+	spin_lock_init(&ctx->hwmon.cache_lock);
 	die_test_sensor(&ctx->sensors[0], SMC_KEY(Te05));
 	die_test_sensor(&ctx->sensors[1], SMC_KEY(Tp01));
 	die_test_sensor(&ctx->sensors[2], SMC_KEY(Tp0n));
@@ -405,6 +434,305 @@ static void macsmc_hwmon_test_die_never_valid_and_recovery(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, die_test_sample(&ctx->hwmon, &temp), 0);
 	KUNIT_EXPECT_EQ(test, temp, 50000);
 	KUNIT_EXPECT_TRUE(test, ctx->sensors[0].die_seen);
+}
+
+static void macsmc_hwmon_test_on_read_resume(void *data)
+{
+	struct macsmc_hwmon *hwmon = data;
+
+	macsmc_hwmon_resume(hwmon->dev);
+}
+
+static void macsmc_hwmon_test_on_read_newer(void *data)
+{
+	struct macsmc_hwmon *hwmon = data;
+	struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[0];
+
+	scoped_guard(spinlock, &hwmon->cache_lock) {
+		sensor->cache_val = 60000;
+		sensor->cache_jiffies = jiffies + 2;
+		sensor->cache_valid = true;
+	}
+}
+
+static void macsmc_hwmon_test_sensor_cache_ttl(struct kunit *test)
+{
+	struct {
+		struct apple_smc smc;
+		struct macsmc_hwmon_sensor sensors[2];
+		struct macsmc_hwmon_sensor volt[1];
+		struct macsmc_hwmon_sensor curr[1];
+		struct macsmc_hwmon_sensor power[1];
+		struct macsmc_hwmon hwmon;
+	} *ctx;
+	struct macsmc_hwmon *hwmon;
+	long val = 0;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hwmon = &ctx->hwmon;
+	hwmon->smc = &ctx->smc;
+	hwmon->temp.sensors = ctx->sensors;
+	hwmon->temp.count = ARRAY_SIZE(ctx->sensors);
+	hwmon->volt.sensors = ctx->volt;
+	hwmon->volt.count = ARRAY_SIZE(ctx->volt);
+	hwmon->curr.sensors = ctx->curr;
+	hwmon->curr.count = ARRAY_SIZE(ctx->curr);
+	hwmon->power.sensors = ctx->power;
+	hwmon->power.count = ARRAY_SIZE(ctx->power);
+	hwmon->dev = kunit_device_register(test, "macsmc-cache-ttl");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hwmon->dev);
+	dev_set_drvdata(hwmon->dev, hwmon);
+	mutex_init(&hwmon->die_lock);
+	spin_lock_init(&hwmon->cache_lock);
+	die_test_sensor(&ctx->sensors[0], _SMC_KEY("Tp0n"));
+	die_test_sensor(&ctx->sensors[1], _SMC_KEY("Tp01"));
+	die_test_sensor(&ctx->volt[0], _SMC_KEY("VD0R"));
+	die_test_sensor(&ctx->curr[0], _SMC_KEY("ID0R"));
+	die_test_sensor(&ctx->power[0], _SMC_KEY("PSTR"));
+	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
+
+	die_test_reads = 0;
+	die_test_opt_err = 0;
+	die_test_on_read = NULL;
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 1U);
+
+	/* Repeat read within TTL serves cached value with zero SMC traffic. */
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 1U);
+
+	/* Once TTL expires, the next read fetches the updated live sample. */
+	ctx->sensors[0].cache_jiffies -= MACSMC_HWMON_CACHE_TTL;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
+
+	/* Voltage, current, and power stay uncached so live rails are always read. */
+	die_test_reads = 0;
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_in,
+						hwmon_in_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_in,
+						hwmon_in_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000L);
+	KUNIT_EXPECT_FALSE(test, ctx->volt[0].cache_valid);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
+
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_curr,
+						hwmon_curr_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_curr,
+						hwmon_curr_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000L);
+	KUNIT_EXPECT_FALSE(test, ctx->curr[0].cache_valid);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 4U);
+
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_power,
+						hwmon_power_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000000L);
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_power,
+						hwmon_power_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000000L);
+	KUNIT_EXPECT_FALSE(test, ctx->power[0].cache_valid);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 6U);
+}
+
+static void macsmc_hwmon_test_sensor_cache_shared_die_hwmon(struct kunit *test)
+{
+	struct {
+		struct apple_smc smc;
+		struct macsmc_hwmon_sensor sensors[2];
+		struct macsmc_hwmon_die_group group;
+		struct macsmc_hwmon hwmon;
+	} *ctx;
+	static const char * const keys[] = { "Tp01", "Tp0n" };
+	struct macsmc_hwmon *hwmon;
+	unsigned long aged_jiffies;
+	long val = 0;
+	int temp = 0;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hwmon = &ctx->hwmon;
+	hwmon->smc = &ctx->smc;
+	hwmon->temp.sensors = ctx->sensors;
+	hwmon->temp.count = ARRAY_SIZE(ctx->sensors);
+	hwmon->groups = &ctx->group;
+	hwmon->dev = kunit_device_register(test, "macsmc-cache-share");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hwmon->dev);
+	dev_set_drvdata(hwmon->dev, hwmon);
+	mutex_init(&hwmon->die_lock);
+	spin_lock_init(&hwmon->cache_lock);
+	die_test_sensor(&ctx->sensors[0], _SMC_KEY("Tp01"));
+	die_test_sensor(&ctx->sensors[1], _SMC_KEY("Tp0n"));
+	ctx->sensors[0].info.flags = APPLE_SMC_READABLE;
+	ctx->sensors[1].info.flags = APPLE_SMC_READABLE;
+	KUNIT_ASSERT_TRUE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
+	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
+
+	/* die_hottest populates per-sensor caches shared by hwmon and group reads. */
+	die_test_reads = 0;
+	die_test_opt_err = 0;
+	die_test_on_read = NULL;
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_die_hottest(hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 50000);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
+
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 45500L);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 1, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000L);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_group(hwmon, &ctx->group, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
+
+	/* Reverse direction: hwmon reads populate per-sensor caches for die_hottest. */
+	hwmon->die_cache_valid = false;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	die_test_reads = 0;
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 1, &val), 0);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
+
+	/*
+	 * die_hottest inherits the oldest contributing sensor timestamp so
+	 * staleness never stacks across per-sensor (300 ms) and die (200 ms)
+	 * caches.
+	 */
+	aged_jiffies = jiffies - msecs_to_jiffies(250);
+	ctx->sensors[0].cache_jiffies = aged_jiffies;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_die_hottest(hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 45500);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
+	KUNIT_EXPECT_EQ(test, hwmon->die_cache_jiffies, aged_jiffies);
+
+	/* Because die_cache_jiffies is 250 ms old (> 200 ms), next read re-checks sensors. */
+	ctx->sensors[1].cache_jiffies -= MACSMC_HWMON_CACHE_TTL;
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_die_hottest(hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 50000);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 3U);
+}
+
+static void macsmc_hwmon_test_sensor_cache_no_error_and_resume(struct kunit *test)
+{
+	struct {
+		struct apple_smc smc;
+		struct macsmc_hwmon_sensor sensors[1];
+		struct macsmc_hwmon hwmon;
+	} *ctx;
+	struct macsmc_hwmon *hwmon;
+	unsigned int gen_before;
+	long val = 0;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hwmon = &ctx->hwmon;
+	hwmon->smc = &ctx->smc;
+	hwmon->temp.sensors = ctx->sensors;
+	hwmon->temp.count = ARRAY_SIZE(ctx->sensors);
+	hwmon->dev = kunit_device_register(test, "macsmc-cache-err");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hwmon->dev);
+	dev_set_drvdata(hwmon->dev, hwmon);
+	mutex_init(&hwmon->die_lock);
+	mutex_init(&hwmon->fan.lock);
+	spin_lock_init(&hwmon->cache_lock);
+	die_test_sensor(&ctx->sensors[0], _SMC_KEY("Tp0n"));
+	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
+
+	/* Transient errors are never cached and retry immediately. */
+	die_test_reads = 0;
+	die_test_on_read = NULL;
+	die_test_opt_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ctx->sensors[0].cache_valid);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 1U);
+
+	die_test_opt_err = 0;
+	die_test_opt_val = DIE_TEST_FNAN;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), -ENODATA);
+	KUNIT_EXPECT_FALSE(test, ctx->sensors[0].cache_valid);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
+
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_TRUE(test, ctx->sensors[0].cache_valid);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 3U);
+
+	/* System resume invalidates per-sensor caches so fresh values are read. */
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_resume(hwmon->dev), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->sensors[0].cache_valid);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 4U);
+
+	/*
+	 * An in-flight read across macsmc_hwmon_resume() observes a bumped
+	 * cache_gen and must not repopulate the invalidated cache.
+	 */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	gen_before = hwmon->cache_gen;
+	die_test_opt_val = DIE_TEST_F40;
+	die_test_on_read = macsmc_hwmon_test_on_read_resume;
+	die_test_on_read_data = hwmon;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_NE(test, hwmon->cache_gen, gen_before);
+	KUNIT_EXPECT_FALSE(test, ctx->sensors[0].cache_valid);
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 6U);
+
+	/* An older concurrent read must not overwrite a newer cached sample. */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	die_test_opt_val = DIE_TEST_F40;
+	die_test_on_read = macsmc_hwmon_test_on_read_newer;
+	die_test_on_read_data = hwmon;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_TRUE(test, ctx->sensors[0].cache_valid);
+	KUNIT_EXPECT_EQ(test, ctx->sensors[0].cache_val, 60000L);
+
+	/* An older failed read must not invalidate a newer cached sample. */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	die_test_opt_err = -ETIMEDOUT;
+	die_test_on_read = macsmc_hwmon_test_on_read_newer;
+	die_test_on_read_data = hwmon;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, ctx->sensors[0].cache_valid);
+	KUNIT_EXPECT_EQ(test, ctx->sensors[0].cache_val, 60000L);
+	die_test_opt_err = 0;
 }
 #endif
 
@@ -622,6 +950,7 @@ static struct macsmc_hwmon *hwmon_test_channels(struct kunit *test, struct hwmon
 
 	hwmon = devm_kzalloc(dev, sizeof(*hwmon), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, hwmon);
+	spin_lock_init(&hwmon->cache_lock);
 	hwmon->dev = dev;
 	hwmon->smc = &bus->smc;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_populate_sensors(hwmon, dev->of_node), 0);
@@ -768,6 +1097,7 @@ static void macsmc_hwmon_test_groups_of(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(samples); i++) {
 		long value = LONG_MIN;
 
+		macsmc_hwmon_invalidate_cache(hwmon);
 		bus->die = samples[i].die;
 		bus->gpu = samples[i].gpu;
 		bus->error = samples[i].error;
@@ -802,6 +1132,9 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_group_read),
 	KUNIT_CASE(macsmc_hwmon_test_die_skips_no_data),
 	KUNIT_CASE(macsmc_hwmon_test_die_never_valid_and_recovery),
+	KUNIT_CASE(macsmc_hwmon_test_sensor_cache_ttl),
+	KUNIT_CASE(macsmc_hwmon_test_sensor_cache_shared_die_hwmon),
+	KUNIT_CASE(macsmc_hwmon_test_sensor_cache_no_error_and_resume),
 #endif
 	{}
 };
@@ -1069,6 +1402,7 @@ static int macsmc_fan_test_init(struct kunit *test)
 	t->hwmon.fan.unlock_readable = true;
 	mutex_init(&t->hwmon.fan.lock);
 	mutex_init(&t->hwmon.die_lock);
+	spin_lock_init(&t->hwmon.cache_lock);
 	INIT_DELAYED_WORK(&t->hwmon.fan.watch, fan_test_watch_expired);
 	fan_test_key(&t->temps[0], "TCMb", flt);
 	fan_test_key(&t->temps[1], "TVD0", flt);
@@ -2567,6 +2901,7 @@ static void fan_test_sample(struct kunit *test, struct thermal_zone_device *tz,
 
 	t->temp[sensor] = value;
 	t->hwmon.die_cache_valid = false;
+	macsmc_hwmon_invalidate_cache(&t->hwmon);
 	thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
 	KUNIT_EXPECT_EQ(test, t->hwmon.fan.cooling_state, state);
 	fan_test_watch(t);
@@ -2606,6 +2941,7 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
 	for (int step = 0; step < 12; step++) {
 		t->temp[1] = FAN_TEST_T80;
 		t->hwmon.die_cache_valid = false;
+		macsmc_hwmon_invalidate_cache(&t->hwmon);
 		thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
 		fan_test_watch(t);
 	}

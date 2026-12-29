@@ -18,9 +18,11 @@ impl Vm {
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
         let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
         let mut evicted_ts: [Option<Arc<TsVmap>>; MAX_TS_VMAPS] = [const { None }; MAX_TS_VMAPS];
-        let (evicted, asid) = {
+        let (evicted, evicted_bo_counts, asid) = {
             let mut g = self.inner.lock();
-            let old = g.mappings.take_all();
+            let (old, old_bo_counts) = g.mappings.take_all();
+            self.alias_epoch.fetch_add(1, Ordering::AcqRel);
+            self.alias_active.store(false, Ordering::Release);
             {
                 let mut cache = self.ts_vmaps.lock();
                 self.ts_vmaps_gen.fetch_add(1, Ordering::AcqRel);
@@ -43,14 +45,15 @@ impl Vm {
             }
             let scratch = self.scratch_page_dma;
             for (&va, m) in old.iter() {
-                g.pt.write_user(va, m.size, rw, |_| scratch);
+                g.pt.write_user_with_cont(va, m.size, rw, false, |_| scratch);
             }
             if !old.is_empty() {
                 let _ = g.pt.take_need_full_tlbi();
             }
-            (old, asid)
+            (old, old_bo_counts, asid)
         };
         drop(evicted_ts);
+        drop(evicted_bo_counts);
         if !evicted.is_empty() {
             self.tlbi_bound(asid);
             drop(evicted);
@@ -161,13 +164,28 @@ impl Vm {
             size,
             ..Default::default()
         };
-        self.bind_batch(bound_dev, &[(op, Some(bo.clone()))])
+        /* Whole-BO BIND_ON_CREATE mappings own their VA until whole-BO unbind, so 2 MiB
+         * PTE_CONT groups are never split by sparse partial-tile rebinds. */
+        self.bind_batch_inner(bound_dev, &[(op, Some(bo.clone()))], !single_page)
     }
 
     pub(crate) fn bind_batch(
         &self,
         bound_dev: &Device<Bound>,
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+    ) -> Result {
+        /* Explicit VM_BIND ioctls back sparse buffers and images whose sub-ranges may be
+         * rebound independently while sibling tiles are active on the GPU. Emit 16 KiB PTEs
+         * so partial tile rebinds never trigger a live PTE_CONT BBM split. */
+        self.bind_batch_inner(bound_dev, ops, false)
+    }
+
+    #[inline(never)]
+    fn bind_batch_inner(
+        &self,
+        bound_dev: &Device<Bound>,
+        ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+        allow_cont: bool,
     ) -> Result {
         if ops.is_empty() {
             return Ok(());
@@ -242,15 +260,20 @@ impl Vm {
         let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
         if batch {
             dropped.reserve(ops.len().saturating_add(map_ops), GFP_KERNEL)?;
+        } else if has_unmap {
+            dropped.reserve(1, GFP_KERNEL)?;
         }
         let mut prep_nodes: KVec<MapNode> = KVec::new();
+        let mut prep_bo_nodes: KVec<BoCountNode> = KVec::new();
         let mut pt_prealloc = PtPrealloc::new(self.raw_dev, true, true);
         let mut evicted_ts: [Option<Arc<TsVmap>>; MAX_TS_VMAPS] = [const { None }; MAX_TS_VMAPS];
         let mut attempt = 0u32;
 
         let (res, mut freed_l3, deferred_tlbi) = loop {
             let mut need_dropped = 0usize;
+            let mut need_inserts = 0usize;
             let mut need_nodes = 0usize;
+            let mut need_bo_nodes = 0usize;
             let mut need_pt = PtAllocNeed::default();
             let mut need_alloc = false;
 
@@ -324,23 +347,21 @@ impl Vm {
                         /* Prepared tables can also be reclaimed on UNMAP or error rollback. */
                         need_pt.freed_pt = need_pt.freed_pt.saturating_add(need_pt.pages);
                         let inserts = ops.len().saturating_add(map_ops);
+                        need_inserts = inserts;
                         let later = if batch { inserts } else { 0 };
                         need_dropped = removable.saturating_add(later);
 
-                        /* Reuse cached spares on attempt 0; on retry ignore shared spares so
-                         * concurrent spare drains cannot cause livelock. */
-                        let shared_nodes = if attempt == 0 {
-                            g.mappings.spare_len()
-                        } else {
-                            0
-                        };
-                        let shared_pages = if attempt == 0 {
-                            g.pt.spare_pages()
-                        } else {
-                            0
-                        };
-                        need_nodes = inserts.saturating_sub(shared_nodes);
-                        let need_pre_pages = need_pt.pages.saturating_sub(shared_pages);
+                        let (req_nodes, req_bo_nodes, need_pre_pages) = bind_prealloc_deficits(
+                            attempt,
+                            inserts,
+                            g.mappings.spare_len(),
+                            map_ops,
+                            g.mappings.bo_spare_len(),
+                            need_pt.pages,
+                            g.pt.spare_pages(),
+                        );
+                        need_nodes = req_nodes;
+                        need_bo_nodes = req_bo_nodes;
 
                         let have_freed_cap = g
                             .pt
@@ -348,6 +369,7 @@ impl Vm {
                             .max(pt_prealloc.freed_pt_capacity());
                         if dropped.capacity() < need_dropped
                             || prep_nodes.len() < need_nodes
+                            || prep_bo_nodes.len() < need_bo_nodes
                             || pt_prealloc.pages_len() < need_pre_pages
                             || pt_prealloc.l2_indices_len() < need_pt.l2_indices
                             || have_freed_cap < need_pt.freed_pt
@@ -363,15 +385,17 @@ impl Vm {
                                 ops,
                                 pages,
                                 any_cached,
+                                allow_cont,
                                 zero_pte,
                                 scratch_pte,
                                 &mut dropped,
                                 &mut prep_nodes,
+                                &mut prep_bo_nodes,
                                 &mut pt_prealloc,
                                 &stage,
                             );
                             g.pt.trace_clean = false;
-                            g.mappings.absorb_spare(&mut prep_nodes);
+                            g.mappings.absorb_spare(&mut prep_nodes, &mut prep_bo_nodes);
                             g.mappings.trim();
                             if res.is_ok() {
                                 self.evict_ts_vmaps_locked(ops, &dropped, &mut evicted_ts);
@@ -394,10 +418,16 @@ impl Vm {
                                 && freed.is_empty();
                             if defer_tlbi {
                                 shim::dsb_sy();
+                                if !g.mappings.has_aliases() {
+                                    self.alias_active.store(false, Ordering::Release);
+                                }
                                 g.pt.absorb_prealloc_spare(&mut pt_prealloc);
                                 Some((res, freed, Some((asid, need_full))))
                             } else {
                                 tlbi_bind_batch(&self.uat, asid, ops, total_pages, need_full);
+                                if !g.mappings.has_aliases() {
+                                    self.alias_active.store(false, Ordering::Release);
+                                }
                                 stage(7, u64::from(asid), None);
                                 let excess = g.pt.keep_spare(freed);
                                 g.pt.absorb_prealloc_spare(&mut pt_prealloc);
@@ -420,7 +450,10 @@ impl Vm {
             if dropped.capacity() < need_dropped {
                 dropped.reserve(need_dropped - dropped.len(), GFP_KERNEL)?;
             }
-            reserve_map_nodes(&mut prep_nodes, need_nodes)?;
+            let (target_map_nodes, target_bo_nodes) =
+                bind_retry_node_targets(need_nodes, need_bo_nodes, need_inserts, map_ops);
+            reserve_map_nodes(&mut prep_nodes, target_map_nodes)?;
+            reserve_bo_count_nodes(&mut prep_bo_nodes, target_bo_nodes)?;
             pt_prealloc.reserve(need_pt)?;
             attempt = attempt.saturating_add(1);
         };
@@ -431,6 +464,7 @@ impl Vm {
         }
         self.free_reclaimed_l3(&mut freed_l3);
         drop(pt_prealloc);
+        drop(prep_bo_nodes);
         drop(prep_nodes);
         drop(evicted_ts);
         drop(dropped);
@@ -501,10 +535,12 @@ impl Vm {
         pages: &[Option<gem::BoPages<'_>>],
         asid: u32,
         cached_bit: u32,
+        allow_cont: bool,
         batch_cached: &mut Option<(u64, u64)>,
         breaks: &mut BindBreaks,
         dropped: &mut KVVec<ARef<AuroraBo>>,
         prep_nodes: &mut KVec<MapNode>,
+        prep_bo_nodes: &mut KVec<BoCountNode>,
     ) {
         if let Some(bc) = *batch_cached {
             if self.downgrade_cached_ops(g, ops, asid, Some(bc)) {
@@ -541,41 +577,28 @@ impl Vm {
             }
         }
 
-        /* Pass 2 (Make): install replacement PTEs and update the mapping tree. */
+        /* Pass 2 (Make): update mapping state and publish alias_active/alias_epoch BEFORE
+         * installing replacement PTEs so concurrent lock-free footprint checks never observe a
+         * live aliased/remapped translation under the old epoch. */
         for ((op, bo_opt), pages) in ops.iter().zip(pages) {
             let mapped_bo = match op.op {
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
                     let prot = bo_opt
                         .as_ref()
                         .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                    if let Some(pages) = pages {
-                        let mut stream = pages.stream();
-                        g.pt.write_user(op.va, op.size, prot, |i| stream.page(i));
-                    }
-                    Some((prot, false))
+                    Some((prot, false, allow_cont))
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
                     let prot = bo_opt
                         .as_ref()
                         .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                    if let Some(pages) = pages {
-                        let page = pages.stream().page(0);
-                        g.pt.write_user(op.va, op.size, prot, |_| page);
-                    }
-                    Some((prot, true))
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
-                    g.pt.write_const(op.va, op.size, CONST_ZERO);
-                    None
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
-                    g.pt.write_const(op.va, op.size, CONST_SCRATCH);
-                    None
+                    Some((prot, true, false))
                 }
                 _ => None,
             };
-            g.mappings.clear_with(op.va, op.size, dropped, prep_nodes);
-            if let Some((prot, single_page)) = mapped_bo {
+            let (_, mut alias_upd) =
+                g.mappings.clear_with(op.va, op.size, dropped, prep_nodes, prep_bo_nodes);
+            if let Some((prot, single_page, map_allow_cont)) = mapped_bo {
                 if prot & cached_bit != 0 {
                     let op_end = op.va.saturating_add(op.size);
                     *batch_cached = Some(match *batch_cached {
@@ -583,18 +606,52 @@ impl Vm {
                         None => (op.va, op_end),
                     });
                 }
-                g.mappings.insert_from(
+                alias_upd.merge(g.mappings.insert_from(
                     op.va,
                     VmMapping {
                         size: op.size,
                         bo_offset: op.bo_offset,
                         prot,
                         single_page,
+                        allow_cont: map_allow_cont,
                         evicted: false,
+                        #[cfg(CONFIG_KUNIT = "y")]
+                        kunit_bo_key: 0,
                         _bo: bo_opt.clone(),
                     },
                     prep_nodes,
-                );
+                    prep_bo_nodes,
+                ));
+            }
+            if alias_upd.live_alias {
+                self.alias_active.store(true, Ordering::SeqCst);
+            }
+            if alias_upd.live_alias || alias_upd.epoch_bump {
+                self.alias_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+
+            match op.op {
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
+                    if let (Some((prot, _, map_allow_cont)), Some(pages)) = (mapped_bo, pages) {
+                        let mut stream = pages.stream();
+                        g.pt.write_user_with_cont(op.va, op.size, prot, map_allow_cont, |i| {
+                            stream.page(i)
+                        });
+                    }
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
+                    if let (Some((prot, _, _)), Some(pages)) = (mapped_bo, pages) {
+                        let page = pages.stream().page(0);
+                        g.pt.write_user_with_cont(op.va, op.size, prot, false, |_| page);
+                    }
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
+                    g.pt.write_const(op.va, op.size, CONST_ZERO);
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
+                    g.pt.write_const(op.va, op.size, CONST_SCRATCH);
+                }
+                _ => {}
             }
         }
     }
@@ -607,10 +664,12 @@ impl Vm {
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
         pages: &[Option<gem::BoPages<'_>>],
         any_cached: bool,
+        allow_cont: bool,
         zero_pte: u64,
         scratch_pte: u64,
         dropped: &mut KVVec<ARef<AuroraBo>>,
         prep_nodes: &mut KVec<MapNode>,
+        prep_bo_nodes: &mut KVec<BoCountNode>,
         pt_prealloc: &mut PtPrealloc,
         stage: &dyn Fn(u8, u64, Option<&Result>),
     ) -> (Result, bool) {
@@ -655,10 +714,12 @@ impl Vm {
                 &pages[run_start..run_end],
                 asid,
                 cached_bit,
+                allow_cont,
                 &mut batch_cached,
                 &mut breaks,
                 dropped,
                 prep_nodes,
+                prep_bo_nodes,
             );
             run_start = run_end;
         }

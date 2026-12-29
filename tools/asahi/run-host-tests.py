@@ -460,6 +460,32 @@ ASAHI_TESTS = {
                                    'drop-saved-assigned-check',
                                    'drop-resize-dev-cmd-check',
                                    'drop-resize-dev-subordinate-walk'), out()),
+    'pci-root-hotplug-dist-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-32bit-high-skip',
+                                   'drop-bar-bus-align',
+                                   'drop-bus-found-guard',
+                                   'drop-cardbus-hdr-check',
+                                   'drop-claimed-window-guard',
+                                   'drop-disabled-avail-guard',
+                                   'drop-disabled-bridge-win-align',
+                                   'drop-disabled-not-assigned-allow',
+                                   'drop-distribute-win-align',
+                                   'drop-has-hotplug-guard',
+                                   'drop-min-io-clamp',
+                                   'drop-normal-before-hotplug-pass',
+                                   'drop-post-align-check',
+                                   'drop-pref-fallback-guard',
+                                   'drop-remove-bridge-bars',
+                                   'drop-remove-dev-add-size',
+                                   'drop-remove-dev-min-align',
+                                   'drop-root-bus-extend',
+                                   'drop-root-mmio-distribute',
+                                   'drop-singular-guard',
+                                   'drop-used-buses-underflow-guard',
+                                   'drop-want-zero-guard',
+                                   'prefer-tiny-high-window',
+                                   'regress-start-doubling',
+                                   'subtract-receiving-bridge-add-size'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
@@ -1119,6 +1145,7 @@ ASAHI_TESTS = {
                                    'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
                                    'early-empty-retire', 'no-compute-recheck',
+                                   'ignore-overlap-flag', 'pick-dependent-render',
                                    'keep-recheck-on-stop', 'keep-pmp-floor-on-failure'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
@@ -1669,6 +1696,7 @@ ASAHI_TESTS = {
     'mt7932-owe-retry-tests.py': [(out(), PASS)],
     'mt7932-policy-6ghz-tests.py': [([], PASS)],
     'mt7932-policy-classes-tests.py': [([], PASS)],
+    'mt7932-rx-whole-tests.py': [(out(), PASS)],
     'mt7932-scan-tests.py': [(out(), PASS)],
     'neo-auxiliary-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutation'], KILL),
                                (out('--output') + ['--old'], KILL)],
@@ -1727,7 +1755,7 @@ ASAHI_TESTS = {
                                    'finish-without-physical', 'poll-after-callback', 'poll-unsupported',
                                    'stale-observation', 'drain-two', 'post-send-wake-refusal'), out()),
     'pmp-agx-vote-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
-    'pmp-floor-tests.py': [([], PASS)] + mutations('--mutant', ['no-hold', 'no-rate', 'no-streak', 'bad-word', 'foreign-ok', 'no-names', 'no-sum', 'zero-ok', 'lane-wide', 'class-twice'], []),
+    'pmp-floor-tests.py': [([], PASS)] + mutations('--mutant', ['no-hold', 'no-rate', 'no-streak', 'bad-word', 'foreign-ok', 'no-names', 'no-sum', 'no-clock', 'clock-overflow', 'clock-unknown', 'clock-limit', 'zero-ok', 'lane-wide', 'class-twice'], []),
     'pmp-j613-hwmon-tests.py': [([], PASS)],
     'pmp-teardown-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-under-lock', 'skip-retain-dma',
@@ -1815,7 +1843,8 @@ ASAHI_TESTS = {
     't8103-j313-thermal-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
                                    'wrong-sensor-index', 'drop-sustainable-power',
-                                   'drop-integral-tc', 'wrong-e-cap',
+                                   'drop-integral-tc', 'wrong-polling-delay',
+                                   'wrong-polling-delay-passive', 'wrong-e-cap',
                                    'spill-other-board', 'drop-soc-die-passive',
                                    'drop-soc-die-hot', 'wrong-soc-die-limits',
                                    'inverted-soc-die-limits'),
@@ -1897,6 +1926,8 @@ ASAHI_RUST.append('pmp-alloc-tests.rs')
 ASAHI_RUST.append('preempt-pool-tests.rs')
 # Syncobj wait hint arming (legacy backend).
 ASAHI_RUST.append('wait-hint-tests.rs')
+# Legacy RX worker utilization minimum floor policy.
+ASAHI_RUST.append('legacy-rx-util-tests.rs')
 
 # Python that runs on the host but imports its neighbours, so it keeps the
 # script directory on sys.path (-E -s instead of -I).

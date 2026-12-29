@@ -345,14 +345,19 @@
 			apple,ane-cpu-opp = <&t6050_p_opp_4188>;
 			/*
 			 * T6050 GPU busy-share memory-state ladder (common across
-			 * M5 Pro/Max/Ultra die 0): DCS 1, 2, 4, 6 and fabric
-			 * 0, 0, 0, 3 at 160, 500 and 800 permille. The top
-			 * column uses T6050's top DCS 6 / fabric 3 states;
-			 * lower columns keep light compositing below the CPU
-			 * floor while long/saturated bursts lift to the top
-			 * column. Validated on J716c (16-inch M5 Max).
+			 * M5 Pro/Max/Ultra die 0): DCS 1, 4, 4, 6 and fabric
+			 * 0, 2, 2, 3 at 160, 500 and 800 permille. Very light
+			 * compositing (< 160 permille) stays at DCS 1 / fabric 0;
+			 * light-to-medium frame-paced GPU work (160-799 permille)
+			 * uses DCS 4 / fabric 2 (matching T6050's max SOC_AFC
+			 * 2004 MHz state without fabric 3's +20 mV) to avoid
+			 * frame-pacing stalls observed at DCS 2 / fabric 0;
+			 * saturated bursts (>= 800 permille) lift to T6050's
+			 * top DCS 6 / fabric 3 states. Top state validated on
+			 * J716c (16-inch M5 Max); middle steps validated on
+			 * K116s (16-inch M5 Pro).
 			 */
-			apple,gpu-busy-memory-states = <1 2 4 6>, <0 0 0 3>;
+			apple,gpu-busy-memory-states = <1 4 4 6>, <0 2 2 3>;
 			apple,gpu-busy-permille = <160 500 800>;
 		};
 	};

@@ -107,50 +107,106 @@ fn m5_without_receipt_requires_both_images() {
 
 
 def display_tests():
-    shim = (DRM / "aurora/shim.c").read_text()
-    return r"""
-#include <assert.h>
-#include <stddef.h>
-#define IS_ENABLED(x) (x)
-struct device { int unused; };
-#if CONFIG_DRM_APPLE
-struct device_node { int available; };
-static struct device_node node, *display;
-static int links, puts, result;
-#define of_find_compatible_node(a,b,c) display
-#define of_device_is_available(np) ((np)->available)
-#define of_node_put(np) (puts += !!(np))
-#define apple_drm_link_device(dev,np) (++links, result)
-#endif
-""" + item(shim, "int aurora_shim_display_prepare(struct device *dev, const char *compat)\n{") + r"""
-int main(void)
-{
-    struct device dev;
-    assert(!aurora_shim_display_prepare(&dev, "display"));
-#if CONFIG_DRM_APPLE
-    assert(!links && !puts);
-    display = &node;
-    assert(!aurora_shim_display_prepare(&dev, "display"));
-    assert(!links && puts == 1);
-    node.available = 1;
-    result = -517; /* -EPROBE_DEFER */
-    assert(aurora_shim_display_prepare(&dev, "display") == result);
-    result = -22;
-    assert(aurora_shim_display_prepare(&dev, "display") == result);
-    result = 0;
-    assert(!aurora_shim_display_prepare(&dev, "display"));
-    assert(links == 3 && puts == 4);
-#endif
+    shim = (DRM / "aurora/shim/core.rs").read_text()
+    return "\n".join([
+        r"""
+#![allow(unused)]
+use core::ffi::{c_char, c_int};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+
+type Result = core::result::Result<(), c_int>;
+
+fn to_result(ret: c_int) -> Result {
+    if ret == 0 { Ok(()) } else { Err(ret) }
 }
-"""
+
+mod bindings {
+    use core::ffi::c_char;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    #[repr(C)]
+    pub struct device { pub unused: i32 }
+    #[repr(C)]
+    pub struct device_node { pub available: AtomicBool }
+
+    #[cfg(CONFIG_DRM_APPLE)]
+    pub unsafe fn of_find_compatible_node(
+        _from: *mut device_node,
+        _type_: *const c_char,
+        _compat: *const c_char,
+    ) -> *mut device_node {
+        super::DISPLAY.load(Ordering::SeqCst)
+    }
+
+    #[cfg(CONFIG_DRM_APPLE)]
+    pub unsafe fn of_device_is_available(np: *const device_node) -> bool {
+        (*np).available.load(Ordering::SeqCst)
+    }
+
+    #[cfg(CONFIG_DRM_APPLE)]
+    pub unsafe fn of_node_put(np: *mut device_node) {
+        if !np.is_null() {
+            super::PUTS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(CONFIG_DRM_APPLE)]
+static DISPLAY: core::sync::atomic::AtomicPtr<bindings::device_node> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+#[cfg(CONFIG_DRM_APPLE)]
+static LINKS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(CONFIG_DRM_APPLE)]
+static PUTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(CONFIG_DRM_APPLE)]
+static RESULT: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(CONFIG_DRM_APPLE)]
+unsafe fn apple_drm_link_device(
+    _dev: *mut bindings::device,
+    _np: *const bindings::device_node,
+) -> c_int {
+    LINKS.fetch_add(1, Ordering::SeqCst);
+    RESULT.load(Ordering::SeqCst)
+}
+""",
+        item(shim, "pub(crate) fn display_prepare("),
+        r"""
+#[test]
+fn display_prepare_handoff() {
+    let mut dev = bindings::device { unused: 0 };
+    let compat = b"display\0".as_ptr().cast::<c_char>();
+    assert_eq!(display_prepare(&mut dev, compat), Ok(()));
+    #[cfg(CONFIG_DRM_APPLE)]
+    {
+        assert_eq!(LINKS.load(Ordering::SeqCst), 0);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        let mut node = bindings::device_node { available: AtomicBool::new(false) };
+        DISPLAY.store(&mut node, Ordering::SeqCst);
+        assert_eq!(display_prepare(&mut dev, compat), Ok(()));
+        assert_eq!(LINKS.load(Ordering::SeqCst), 0);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        node.available.store(true, Ordering::SeqCst);
+        RESULT.store(-517, Ordering::SeqCst); /* -EPROBE_DEFER */
+        assert_eq!(display_prepare(&mut dev, compat), Err(-517));
+        RESULT.store(-22, Ordering::SeqCst);
+        assert_eq!(display_prepare(&mut dev, compat), Err(-22));
+        RESULT.store(0, Ordering::SeqCst);
+        assert_eq!(display_prepare(&mut dev, compat), Ok(()));
+        assert_eq!(LINKS.load(Ordering::SeqCst), 3);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 4);
+    }
+}
+""",
+    ])
 
 
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "test"
-    subprocess.run([os.environ.get("HOSTRUSTC", "rustc"), "--edition=2021", "--test",
-                    "-", "-o", exe], input=firmware_tests(), text=True, check=True)
+    rustc = os.environ.get("HOSTRUSTC", "rustc")
+    subprocess.run([rustc, "--edition=2021", "--test", "-", "-o", exe],
+                   input=firmware_tests(), text=True, check=True)
     subprocess.run([exe], check=True)
-    for enabled in (0, 1):
-        subprocess.run(["cc", f"-DCONFIG_DRM_APPLE={enabled}", "-x", "c", "-", "-o", exe],
+    for cfgs in ([], ["--cfg", "CONFIG_DRM_APPLE"]):
+        subprocess.run([rustc, "--edition=2021", "--test", *cfgs, "-", "-o", exe],
                        input=display_tests(), text=True, check=True)
         subprocess.run([exe], check=True)

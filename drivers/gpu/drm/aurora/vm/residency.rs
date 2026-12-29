@@ -85,9 +85,9 @@ impl Vm {
                 }
                 if m.single_page {
                     let page = stream.page(0);
-                    pt.write_user(va, m.size, m.prot, |_| page);
+                    pt.write_user_with_cont(va, m.size, m.prot, false, |_| page);
                 } else {
-                    pt.write_user(va, m.size, m.prot, |i| stream.page(i));
+                    pt.write_user_with_cont(va, m.size, m.prot, m.allow_cont, |i| stream.page(i));
                 }
                 if pt.take_need_full_tlbi() {
                     self.tlbi_bound(asid);

@@ -1548,7 +1548,7 @@ mod suite {
         let mut pb = [0xffu8; 0x80];
         cmd::encode_sksm_pointer_block_v25g83(&mut pb);
         check_words!(rd32, &pb; 0x40 => 0, 0x50 => 0, 0x60 => cmd::SKSM_ITEM_RING_ENTRIES);
-        let clay = queue::SksmComputeLayout::new_for(false, true, 32);
+        let clay = ok!(queue::SksmComputeLayout::new_for_spec(false, true, false, 2, 0, 0, 32));
         let ((op_va, op_sz), (cpool_va, _)) =
             (clay.range(queue::CompObj::Operand), clay.range(queue::CompObj::Pool));
         let rlay = queue::SksmRenderLayout::new_for(cmd::PbLayout::new(false, 24 << 30), true, 0);
@@ -1745,8 +1745,9 @@ mod suite {
         checks!(!v::v26b123_check_aon_keys(&aon_tbl));
 
         /* 4-cluster compute operand layout (0x80000) stays disjoint from Pool and next slot. */
-        let clay = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 32);
-        let clay_next = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 33);
+        let layout =
+            |qid| queue::SksmComputeLayout::new_for_spec(false, true, false, 4, 0, 0, qid);
+        let (clay, clay_next) = (ok!(layout(32)), ok!(layout(33)));
         let (op_va, op_sz) = clay.range(queue::CompObj::Operand);
         let (pool_va, pool_sz) = clay.range(queue::CompObj::Pool);
         let (next_va, _) = clay_next.range(queue::CompObj::KickRing);
