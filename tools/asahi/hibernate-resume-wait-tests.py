@@ -45,7 +45,7 @@ MUTATIONS = {
     'late-restore': ('if (hibernate_resume_too_late) {', 'if (0) {'),
     'late-open': ('\t\tswsusp_close();\n\t\terror = -ETIMEDOUT;', '\t\terror = -ETIMEDOUT;'),
     # The deferred probes are not run again.
-    'no-trigger': ('\tdriver_deferred_probe_trigger();\n', ''),
+    'no-trigger': ('\tdriver_deferred_probe_resume_done();\n', ''),
     # The work decides while an attempt runs, or waits for the attempt that cancels it.
     'no-lock': ('if (!mutex_trylock(&system_transition_mutex)) {', 'if (system_transition_mutex.held < 0) {'),
     'wait-for-lock': ('if (!mutex_trylock(&system_transition_mutex)) {',
@@ -120,7 +120,7 @@ static void get_fs_root(struct fs_struct *fs, struct path *root) { *root = fs->r
 static void path_put(struct path *path) { root_refs--; }
 static bool pm_hibernate_resume_pending(void);
 /* A driver of the kind that waits: its probe is retried when it is triggered. */
-static void driver_deferred_probe_trigger(void) { probed += !pm_hibernate_resume_pending(); }
+static void driver_deferred_probe_resume_done(void) { probed += !pm_hibernate_resume_pending(); }
 static bool hibernation_available(void) { return available; }
 static void hibernation_boot_backstop_end(void) { backstop_ended++; }
 static int find_resume_device(void) { return find_error; }

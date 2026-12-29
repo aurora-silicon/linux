@@ -3113,7 +3113,7 @@ int iommu_fwspec_init(struct device *dev, struct fwnode_handle *iommu_fwnode)
 	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
 
 	if (!iommu)
-		return driver_deferred_probe_check_state(dev);
+		return driver_deferred_probe_check_supplier(dev, iommu_fwnode);
 	if (!dev->iommu && !READ_ONCE(iommu->ready))
 		return -EPROBE_DEFER;
 
