@@ -1670,6 +1670,146 @@ static void apple_sleep_test_ultra_siblings(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ultra_saved_mask(0x3e));
 }
 
+static struct {
+	unsigned long held_mask;
+	unsigned long off_mask;
+	unsigned long flip_to_off_on_held;
+	unsigned int wait_calls;
+	unsigned int settle_at;
+	bool settle_to_off;
+} ultra_test_spin;
+
+static bool ultra_test_spin_held(unsigned int cpu)
+{
+	bool is_held = !!(ultra_test_spin.held_mask & BIT(cpu));
+
+	if (ultra_test_spin.flip_to_off_on_held & BIT(cpu)) {
+		ultra_test_spin.flip_to_off_on_held &= ~BIT(cpu);
+		ultra_test_spin.off_mask |= BIT(cpu);
+		ultra_test_spin.held_mask &= ~BIT(cpu);
+		return false;
+	}
+	return is_held;
+}
+
+static bool ultra_test_spin_off(unsigned int cpu)
+{
+	return !!(ultra_test_spin.off_mask & BIT(cpu));
+}
+
+static void ultra_test_spin_wait(void)
+{
+	ultra_test_spin.wait_calls++;
+	if (ultra_test_spin.settle_at && ultra_test_spin.wait_calls >= ultra_test_spin.settle_at) {
+		if (ultra_test_spin.settle_to_off)
+			ultra_test_spin.off_mask |= BIT(0);
+		ultra_test_spin.held_mask &= ~BIT(0);
+	}
+}
+
+static void apple_sleep_test_ultra_siblings_timeout(struct kunit *test)
+{
+	struct cpumask targets;
+
+	/* Late-stopping CPU still in held (not yet tracked_off) is retained. */
+	memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+	ultra_test_spin.held_mask = BIT(0);
+	cpumask_clear(&targets);
+	cpumask_set_cpu(0, &targets);
+	KUNIT_EXPECT_TRUE(test, ultra_prune_targets_with(&targets, ultra_test_spin_held,
+							 ultra_test_spin_off));
+	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &targets));
+
+	/*
+	 * Transition held=1,off=0 -> held=0,off=1 right as held() runs must
+	 * still observe off=1 and never drop the CPU from targets.
+	 */
+	memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+	ultra_test_spin.held_mask = BIT(0);
+	ultra_test_spin.flip_to_off_on_held = BIT(0);
+	cpumask_clear(&targets);
+	cpumask_set_cpu(0, &targets);
+	KUNIT_EXPECT_TRUE(test, ultra_prune_targets_with(&targets, ultra_test_spin_held,
+							 ultra_test_spin_off));
+	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &targets));
+
+	/* Cleanly unheld CPU (!held && !off) is dropped so restart won't kick it. */
+	memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+	cpumask_clear(&targets);
+	cpumask_set_cpu(0, &targets);
+	KUNIT_EXPECT_FALSE(test, ultra_prune_targets_with(&targets, ultra_test_spin_held,
+							  ultra_test_spin_off));
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&targets));
+
+	if (nr_cpu_ids >= 6) {
+		unsigned int cpu;
+
+		/* Mixed boot siblings: CPU 1 off, CPU 2 late-stopping held, CPUs 3..5 parked. */
+		memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+		ultra_test_spin.off_mask = BIT(1);
+		ultra_test_spin.held_mask = BIT(2);
+		cpumask_clear(&targets);
+		for (cpu = 1; cpu < 6; cpu++)
+			cpumask_set_cpu(cpu, &targets);
+		KUNIT_EXPECT_TRUE(test, ultra_prune_targets_with(&targets, ultra_test_spin_held,
+								 ultra_test_spin_off));
+		KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(1, &targets));
+		KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(2, &targets));
+		KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(3, &targets));
+		KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(4, &targets));
+		KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(5, &targets));
+
+		/* Only a single late-stopping held sibling still flags recovery. */
+		memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+		ultra_test_spin.held_mask = BIT(5);
+		cpumask_clear(&targets);
+		for (cpu = 1; cpu < 6; cpu++)
+			cpumask_set_cpu(cpu, &targets);
+		KUNIT_EXPECT_TRUE(test, ultra_prune_targets_with(&targets, ultra_test_spin_held,
+								 ultra_test_spin_off));
+		KUNIT_EXPECT_EQ(test, cpumask_weight(&targets), 1U);
+		KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(5, &targets));
+	}
+
+	/* ultra_wait_cpu_off(): immediate off -> 1 without waiting. */
+	memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+	ultra_test_spin.off_mask = BIT(0);
+	KUNIT_EXPECT_EQ(test, ultra_wait_cpu_off(0, ultra_test_spin_held, ultra_test_spin_off,
+						 8, ultra_test_spin_wait), 1);
+	KUNIT_EXPECT_EQ(test, ultra_test_spin.wait_calls, 0U);
+
+	/* Late-stopping CPU transitions held -> off during wait -> returns 1. */
+	memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+	ultra_test_spin.held_mask = BIT(0);
+	ultra_test_spin.settle_at = 3;
+	ultra_test_spin.settle_to_off = true;
+	KUNIT_EXPECT_EQ(test, ultra_wait_cpu_off(0, ultra_test_spin_held, ultra_test_spin_off,
+						 8, ultra_test_spin_wait), 1);
+	KUNIT_EXPECT_EQ(test, ultra_test_spin.wait_calls, 3U);
+
+	/* CPU finishes exiting hold back to park -> returns 0 (no kick). */
+	memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+	ultra_test_spin.held_mask = BIT(0);
+	ultra_test_spin.settle_at = 2;
+	ultra_test_spin.settle_to_off = false;
+	KUNIT_EXPECT_EQ(test, ultra_wait_cpu_off(0, ultra_test_spin_held, ultra_test_spin_off,
+						 8, ultra_test_spin_wait), 0);
+	KUNIT_EXPECT_EQ(test, ultra_test_spin.wait_calls, 2U);
+
+	/* Already cleanly parked -> returns 0 immediately. */
+	memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+	KUNIT_EXPECT_EQ(test, ultra_wait_cpu_off(0, ultra_test_spin_held, ultra_test_spin_off,
+						 8, ultra_test_spin_wait), 0);
+	KUNIT_EXPECT_EQ(test, ultra_test_spin.wait_calls, 0U);
+
+	/* Permanently held CPU times out -> returns -EIO without claiming off. */
+	memset(&ultra_test_spin, 0, sizeof(ultra_test_spin));
+	ultra_test_spin.held_mask = BIT(0);
+	KUNIT_EXPECT_EQ(test, ultra_wait_cpu_off(0, ultra_test_spin_held, ultra_test_spin_off,
+						 4, ultra_test_spin_wait), -EIO);
+	KUNIT_EXPECT_EQ(test, ultra_test_spin.wait_calls, 4U);
+}
+
 static void apple_sleep_test_ultra_tables(struct kunit *test)
 {
 	unsigned int i;
@@ -2605,6 +2745,203 @@ static void apple_sleep_test_ultra_plan(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, id % 3, (i + 1) % 3);
 	}
 	KUNIT_EXPECT_EQ(test, ultra_wake_id(&plan, 2, 0), plan.order[1]);
+}
+
+struct ultra_test_recover_ctx {
+	int raise_err[6];
+	int restart_err[6];
+	unsigned long raised_mask;
+	unsigned long restarted_mask;
+	u64 deep_val;
+	u32 mcps_val;
+};
+
+static int ultra_test_raise(struct ultra_cluster *cl, void *arg)
+{
+	struct ultra_test_recover_ctx *ctx = arg;
+
+	ctx->raised_mask |= BIT(cl->id);
+	return ctx->raise_err[cl->id];
+}
+
+static int ultra_test_restart(struct ultra_cluster *cl, void *arg)
+{
+	struct ultra_test_recover_ctx *ctx = arg;
+
+	ctx->restarted_mask |= BIT(cl->id);
+	if (ctx->restart_err[cl->id])
+		return ctx->restart_err[cl->id];
+	cl->retained = cpumask_weight(&cl->targets);
+	cl->reset = 0;
+	return 0;
+}
+
+static u64 ultra_test_read_deep(void *arg)
+{
+	struct ultra_test_recover_ctx *ctx = arg;
+
+	return ctx->deep_val;
+}
+
+static u32 ultra_test_read_mcps(void *arg)
+{
+	struct ultra_test_recover_ctx *ctx = arg;
+
+	return ctx->mcps_val;
+}
+
+static const struct ultra_recover_ops ultra_test_recover_ops = {
+	.raise = ultra_test_raise,
+	.restart = ultra_test_restart,
+	.read_deep = ultra_test_read_deep,
+	.read_mcps = ultra_test_read_mcps,
+};
+
+static void ultra_test_init_clusters(struct ultra_cluster *clusters)
+{
+	unsigned int i;
+
+	memset(clusters, 0, sizeof(*clusters) * 6);
+	for (i = 0; i < 6; i++) {
+		clusters[i].id = i;
+		clusters[i].failed = true;
+	}
+}
+
+static void apple_sleep_test_ultra_recover(struct kunit *test)
+{
+	struct ultra_cluster *clusters;
+	struct ultra_test_recover_ctx ctx;
+	struct ultra_plan plan;
+	int ret;
+
+	clusters = kunit_kcalloc(test, 6, sizeof(*clusters), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clusters);
+
+	/*
+	 * Stop timeout on 3rd cluster (order={4,5,3,1,2}): all 3 raised
+	 * clusters are restarted, earlier clusters clear failed, failing
+	 * cluster keeps failed, and -ETIMEDOUT is preserved.
+	 */
+	ultra_test_init_clusters(clusters);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.mcps_val = BIT(3);
+	plan = ultra_cluster_plan();
+	ret = ultra_recover_plan_with(&plan, clusters, 3, -ETIMEDOUT, 0,
+				      &ultra_test_recover_ops, &ctx);
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx.raised_mask, BIT(4) | BIT(5) | BIT(3));
+	KUNIT_EXPECT_EQ(test, ctx.restarted_mask, BIT(4) | BIT(5) | BIT(3));
+	KUNIT_EXPECT_FALSE(test, clusters[4].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[5].failed);
+	KUNIT_EXPECT_TRUE(test, clusters[3].failed);
+
+	/*
+	 * Raise failure on cluster 4 must NOT kick unpowered cluster 4,
+	 * must still restart siblings and clusters 1, 2, 3, 5, and preserve
+	 * -ETIMEDOUT.
+	 */
+	ultra_test_init_clusters(clusters);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.raise_err[4] = -ETIMEDOUT;
+	ctx.mcps_val = BIT(3);
+	plan = ultra_cluster_plan();
+	plan.confirmed = GENMASK(5, 1);
+	plan.siblings = true;
+	cpumask_set_cpu(0, &clusters[0].targets);
+	ret = ultra_recover_plan_with(&plan, clusters, 5, 0, 0,
+				      &ultra_test_recover_ops, &ctx);
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx.raised_mask, GENMASK(5, 1));
+	KUNIT_EXPECT_EQ(test, ctx.restarted_mask, BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(5));
+	KUNIT_EXPECT_FALSE(test, plan.siblings);
+	KUNIT_EXPECT_TRUE(test, clusters[4].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[1].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[2].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[3].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[5].failed);
+
+	/*
+	 * A restart failure on cluster 3 must NOT abort restarting remaining
+	 * healthy clusters (5 and 4), and must preserve the first error (-EIO)
+	 * over a later error (-ENXIO).
+	 */
+	ultra_test_init_clusters(clusters);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.restart_err[3] = -EIO;
+	ctx.restart_err[5] = -ENXIO;
+	ctx.mcps_val = BIT(3);
+	plan = ultra_cluster_plan();
+	ret = ultra_recover_plan_with(&plan, clusters, 5, 0, 0,
+				      &ultra_test_recover_ops, &ctx);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_EQ(test, ctx.restarted_mask, GENMASK(5, 1));
+	KUNIT_EXPECT_FALSE(test, clusters[2].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[1].failed);
+	KUNIT_EXPECT_TRUE(test, clusters[3].failed);
+	KUNIT_EXPECT_TRUE(test, clusters[5].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[4].failed);
+
+	/*
+	 * Soft -EBUSY refusal upgraded by hard recovery error (-ETIMEDOUT),
+	 * while skipping restart on the cluster that failed raise.
+	 */
+	ultra_test_init_clusters(clusters);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.raise_err[5] = -ETIMEDOUT;
+	ctx.mcps_val = BIT(3);
+	plan = ultra_cluster_plan();
+	ret = ultra_recover_plan_with(&plan, clusters, 3, -EBUSY, 0,
+				      &ultra_test_recover_ops, &ctx);
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx.restarted_mask, BIT(4) | BIT(3));
+	KUNIT_EXPECT_TRUE(test, clusters[5].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[4].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[3].failed);
+
+	/* Clean -EBUSY unwind preserves -EBUSY and clears failed flags. */
+	ultra_test_init_clusters(clusters);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.mcps_val = BIT(3);
+	plan = ultra_cluster_plan();
+	ret = ultra_recover_plan_with(&plan, clusters, 2, -EBUSY, 0,
+				      &ultra_test_recover_ops, &ctx);
+	KUNIT_EXPECT_EQ(test, ret, -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx.restarted_mask, BIT(4) | BIT(5));
+	KUNIT_EXPECT_FALSE(test, clusters[4].failed);
+	KUNIT_EXPECT_FALSE(test, clusters[5].failed);
+
+	/* Boot siblings partial timeout keeps failed=true and preserves -ETIMEDOUT. */
+	ultra_test_init_clusters(clusters);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.mcps_val = BIT(3);
+	plan = ultra_cluster_plan();
+	plan.siblings = true;
+	cpumask_set_cpu(0, &clusters[0].targets);
+	ret = ultra_recover_plan_with(&plan, clusters, 5, 0, -ETIMEDOUT,
+				      &ultra_test_recover_ops, &ctx);
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, clusters[0].failed);
+	KUNIT_EXPECT_FALSE(test, plan.siblings);
+	KUNIT_EXPECT_EQ(test, ctx.restarted_mask, BIT(0) | GENMASK(5, 1));
+
+	if (nr_cpu_ids >= 6) {
+		unsigned int cpu;
+
+		/* Full 5-sibling clean -EBUSY unwind clears boot cluster failed. */
+		ultra_test_init_clusters(clusters);
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.mcps_val = BIT(3);
+		plan = ultra_cluster_plan();
+		plan.siblings = true;
+		for (cpu = 1; cpu < 6; cpu++)
+			cpumask_set_cpu(cpu, &clusters[0].targets);
+		ret = ultra_recover_plan_with(&plan, clusters, 5, 0, -EBUSY,
+					      &ultra_test_recover_ops, &ctx);
+		KUNIT_EXPECT_EQ(test, ret, -EBUSY);
+		KUNIT_EXPECT_FALSE(test, clusters[0].failed);
+		KUNIT_EXPECT_FALSE(test, plan.siblings);
+	}
 }
 
 static void apple_sleep_test_ultra_sequence(struct kunit *test)
@@ -6218,6 +6555,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_ultra_group),
 	KUNIT_CASE(apple_sleep_test_ultra_retry),
 	KUNIT_CASE(apple_sleep_test_ultra_siblings),
+	KUNIT_CASE(apple_sleep_test_ultra_siblings_timeout),
 	KUNIT_CASE(apple_sleep_test_ultra_tables),
 	KUNIT_CASE(apple_sleep_test_ultra_stack),
 	KUNIT_CASE(apple_sleep_test_ultra_wake),
@@ -6250,6 +6588,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_sync_idle),
 	KUNIT_CASE(apple_sleep_test_ultra_audit),
 	KUNIT_CASE(apple_sleep_test_ultra_plan),
+	KUNIT_CASE(apple_sleep_test_ultra_recover),
 	KUNIT_CASE(apple_sleep_test_ultra_sequence),
 	KUNIT_CASE(apple_sleep_test_t6050_ultra_topology),
 	KUNIT_CASE(apple_sleep_test_ultra_display_rollback),

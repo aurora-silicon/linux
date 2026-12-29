@@ -11695,7 +11695,7 @@ static void ultra_restore(u64 mpidr)
 struct ultra_cpu {
 	void __iomem *vector;
 	u64 saved, flag;
-	bool start_sent, returned, jumped, ipi_ready, ipi_seen;
+	bool down, start_sent, returned, jumped, ipi_ready, ipi_seen;
 	u64 route, idle_isr, idle_ipi;
 	u32 mismatch;
 };
@@ -11778,6 +11778,7 @@ static void ultra_retain(u64 mpidr)
 		WRITE_ONCE(uc->route, read_sysreg_s(SYS_APL_SIQ_CFG_EL1));
 	}
 	write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
+	smp_store_release(&uc->down, true);
 	atomic_inc(&ultra.s->region->cpus_down[t6050_cluster_id(ultra.s, mpidr)]);
 	dsb(sy);
 	isb();
@@ -12114,19 +12115,110 @@ resume:
 	return ret;
 }
 
+static void ultra_record_err(int *dst, int err)
+{
+	if (err && (!*dst || (*dst == -EBUSY && err != -EBUSY)))
+		*dst = err;
+}
+
+static bool ultra_cpu_stop_pending_with(unsigned int cpu,
+					bool (*held)(unsigned int),
+					bool (*tracked_off)(unsigned int))
+{
+	if (held(cpu))
+		return true;
+	/* Pairs with smp_mb__before_atomic() between set(off) and clear(held). */
+	smp_rmb();
+	return tracked_off(cpu);
+}
+
+static bool ultra_prune_targets_with(struct cpumask *targets,
+				     bool (*held)(unsigned int),
+				     bool (*tracked_off)(unsigned int))
+{
+	unsigned int cpu;
+	bool any = false;
+
+	for_each_cpu(cpu, targets) {
+		if (ultra_cpu_stop_pending_with(cpu, held, tracked_off))
+			any = true;
+		else
+			cpumask_clear_cpu(cpu, targets);
+	}
+	return any;
+}
+
+/*
+ * Wait for a target CPU still in spin_table_cpus_held after a stop timeout to
+ * finish either stopping (spin_table_cpus_off set) or exiting hold back to the
+ * park (both clear). Returns 1 if tracked off, 0 if cleanly parked, or -EIO if
+ * still held after @max_polls.
+ */
+static int ultra_wait_cpu_off(unsigned int cpu, bool (*held)(unsigned int),
+			      bool (*tracked_off)(unsigned int),
+			      unsigned int max_polls, void (*wait)(void))
+{
+	unsigned int i;
+	bool is_held;
+
+	if (tracked_off(cpu))
+		return 1;
+	is_held = held(cpu);
+	for (i = 0; i < max_polls && is_held; i++) {
+		wait();
+		is_held = held(cpu);
+	}
+	/* Pairs with smp_mb__before_atomic() between set(off) and clear(held). */
+	smp_rmb();
+	if (tracked_off(cpu))
+		return 1;
+	return is_held ? -EIO : 0;
+}
+
+static void ultra_restart_wait_10us(void)
+{
+	udelay(10);
+}
+
 static int ultra_restart(struct ultra_cluster *cl)
 {
 	unsigned int cpu, retained = 0, reset = 0, missing = 0;
+	int ret = 0;
 
-	if (!ultra_vectors_ok(cl))
+	if (cpumask_empty(&cl->targets)) {
+		cl->retained = 0;
+		cl->reset = 0;
+		return 0;
+	}
+	if (!ultra_vectors_ok(cl)) {
+		cl->retained = 0;
+		cl->reset = 0;
 		return -EIO;
+	}
 	for_each_cpu(cpu, &cl->targets) {
 		struct ultra_cpu *uc = &ultra_cpus[cpu];
 		void __iomem *slot = sleep_cpu_slot[cpu];
-		u64 id = cpu_logical_map(cpu), flag = sleep_cpu_slot_read(slot, 8);
+		u64 id = cpu_logical_map(cpu), flag;
 		unsigned int us;
 		bool sent = false;
+		int state;
 
+		state = ultra_wait_cpu_off(cpu, spin_table_cpu_held,
+					   spin_table_cpu_tracked_off,
+					   10000, ultra_restart_wait_10us);
+		if (state <= 0) {
+			if (state < 0)
+				ultra_record_err(&ret, state);
+			continue;
+		}
+		if (!smp_load_acquire(&uc->down)) {
+			for (us = 0; us < T6050_EARLY_CPUS_US &&
+			     !smp_load_acquire(&uc->down); us++)
+				udelay(1);
+			if (smp_load_acquire(&uc->down))
+				udelay(T6050_EARLY_SETTLE_US);
+		}
+		flag = sleep_cpu_slot_read(slot, 8);
 		if (flag == uc->flag && sleep_cpu_slot_read(slot, 16)) {
 			sleep_cpu_start_request(ultra.s, id);
 			readl(sleep_cpu_bank(ultra.s, id) + CPU_START_CLUSTER(cl->local));
@@ -12159,11 +12251,11 @@ static int ultra_restart(struct ultra_cluster *cl)
 			reset++;
 			continue;
 		}
-		return -EIO;
+		ultra_record_err(&ret, -EIO);
 	}
 	cl->retained = retained;
 	cl->reset = reset;
-	return missing ? -ENXIO : 0;
+	return ret ?: (missing ? -ENXIO : 0);
 }
 
 /* Exclude concurrent broadcast maintenance and cluster MMIO through
@@ -12173,7 +12265,7 @@ static int ultra_restart(struct ultra_cluster *cl)
 static int ultra_stop_group(struct ultra_cluster *cl)
 {
 	struct apple_sleep *s = ultra.s;
-	unsigned int id = cl->id, us, want = cpumask_weight(&cl->targets);
+	unsigned int id = cl->id, cpu, us, want = cpumask_weight(&cl->targets);
 	atomic_t *count;
 	int ret;
 
@@ -12184,8 +12276,26 @@ static int ultra_stop_group(struct ultra_cluster *cl)
 	cl->quiesced = false;
 	cl->dropped = false;
 	ret = spin_table_power_off_cpus(&cl->targets);
-	if (ret)
+	if (ret) {
+		if (ret == -EBUSY || ret == -EOPNOTSUPP) {
+			cpumask_clear(&cl->targets);
+		} else if (ultra_prune_targets_with(&cl->targets, spin_table_cpu_held,
+						    spin_table_cpu_tracked_off)) {
+			bool any_off = false;
+
+			for_each_cpu(cpu, &cl->targets) {
+				if (!spin_table_cpu_tracked_off(cpu))
+					continue;
+				any_off = true;
+				for (us = 0; us < T6050_EARLY_CPUS_US &&
+				     !smp_load_acquire(&ultra_cpus[cpu].down); us++)
+					udelay(1);
+			}
+			if (any_off)
+				udelay(T6050_EARLY_SETTLE_US);
+		}
 		return ret;
+	}
 	for (us = 0; us < T6050_EARLY_CPUS_US && atomic_read(count) != want; us++)
 		udelay(1);
 	udelay(T6050_EARLY_SETTLE_US);
@@ -13509,7 +13619,7 @@ static int ultra_stop_siblings(struct ultra_plan *plan)
 	isb();
 	plan->deep_stopped = read_sysreg_s(SYS_APL_DEEP_SLEEP);
 	if (plan->deep_stopped != plan->deep_before)
-		ret = -EIO;
+		ultra_record_err(&ret, -EIO);
 	if (ultra_gp_restart) {
 		u32 declined = 0;
 		u64 now = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
@@ -13518,14 +13628,11 @@ static int ultra_stop_siblings(struct ultra_plan *plan)
 			if ((READ_ONCE(ultra_cpus[cpu].route) & 3) == 3)
 				declined |= BIT(cpu);
 		if (siq != now || (siq & 3) == 3 || declined != mask)
-			ret = -EIO;
+			ultra_record_err(&ret, -EIO);
 	}
-	for_each_cpu(cpu, &cl->targets) {
-		if (spin_table_cpu_tracked_off(cpu))
-			plan->siblings = true;
-		else
-			cpumask_clear_cpu(cpu, &cl->targets);
-	}
+	if (ultra_prune_targets_with(&cl->targets, spin_table_cpu_held,
+				     spin_table_cpu_tracked_off))
+		plan->siblings = true;
 	if (cpumask_weight(&cl->targets) != hweight32(mask))
 		return ret ?: -EIO;
 	return ret;
@@ -13544,49 +13651,99 @@ static unsigned int ultra_wake_id(const struct ultra_plan *plan, unsigned int at
 	return plan->order[attempted - 1 - index];
 }
 
-static int ultra_recover_plan(struct ultra_plan *plan, unsigned int attempted, int ret, int check)
+struct ultra_recover_ops {
+	int (*raise)(struct ultra_cluster *cl, void *ctx);
+	int (*restart)(struct ultra_cluster *cl, void *ctx);
+	u64 (*read_deep)(void *ctx);
+	u32 (*read_mcps)(void *ctx);
+};
+
+static int ultra_recover_plan_with(struct ultra_plan *plan, struct ultra_cluster *clusters,
+				   unsigned int attempted, int ret, int check,
+				   const struct ultra_recover_ops *ops, void *ctx)
 {
-	unsigned int i;
+	bool stop_hard_err = ret && ret != -EBUSY;
+	unsigned int i, raised = 0;
 	int err;
 
 	for (i = 0; i < attempted; i++) {
-		struct ultra_cluster *cl = &ultra_cl[ultra_wake_id(plan, attempted, i)];
+		unsigned int id = ultra_wake_id(plan, attempted, i);
+		struct ultra_cluster *cl = &clusters[id];
 
-		err = ultra_raise(cl);
+		err = ops->raise(cl, ctx);
 		if (err)
-			ret = err;
+			ultra_record_err(&ret, err);
+		else
+			raised |= BIT(id);
 	}
 	if (plan->siblings) {
-		struct ultra_cluster *cl = &ultra_cl[0];
+		struct ultra_cluster *cl = &clusters[0];
 
-		err = ultra_restart(cl);
-		isb();
-		if (read_sysreg_s(SYS_APL_DEEP_SLEEP) != plan->deep_before)
-			check = -EIO;
+		err = ops->restart(cl, ctx);
+		if (ops->read_deep(ctx) != plan->deep_before)
+			ultra_record_err(&check, -EIO);
 		if (err || cl->retained + cl->reset != cpumask_weight(&cl->targets))
-			check = err ?: -EIO;
-		else
+			ultra_record_err(&check, err ?: -EIO);
+		else if ((!check || check == -EBUSY) &&
+			 cpumask_weight(&cl->targets) == hweight32(ULTRA_BOOT_SIBLINGS))
 			cl->failed = false;
 		plan->siblings = false;
 	}
-	if (ret && ret != -EBUSY)
-		return ret;
 	for (i = attempted; i > 0; i--) {
-		struct ultra_cluster *cl = &ultra_cl[plan->order[i - 1]];
+		unsigned int id = plan->order[i - 1];
+		struct ultra_cluster *cl = &clusters[id];
 
-		err = ultra_restart(cl);
-		if (err)
-			return err;
-		cl->failed = false;
+		if (!(raised & BIT(id)))
+			continue;
+		err = ops->restart(cl, ctx);
+		if (err) {
+			ultra_record_err(&ret, err);
+			continue;
+		}
+		if (!stop_hard_err || i < attempted)
+			cl->failed = false;
 	}
 	if (plan->count > 1) {
-		plan->awake = readl(ultra_mcps);
+		plan->awake = ops->read_mcps(ctx);
 		if ((plan->awake & GENMASK(3, 2)) != BIT(3))
-			return -EIO;
-		if (check)
-			return check;
+			ultra_record_err(&ret, -EIO);
 	}
+	ultra_record_err(&ret, check);
 	return ret;
+}
+
+static int ultra_raise_cb(struct ultra_cluster *cl, void *ctx)
+{
+	return ultra_raise(cl);
+}
+
+static int ultra_restart_cb(struct ultra_cluster *cl, void *ctx)
+{
+	return ultra_restart(cl);
+}
+
+static u64 ultra_read_deep_cb(void *ctx)
+{
+	isb();
+	return read_sysreg_s(SYS_APL_DEEP_SLEEP);
+}
+
+static u32 ultra_read_mcps_cb(void *ctx)
+{
+	return readl(ultra_mcps);
+}
+
+static const struct ultra_recover_ops ultra_hw_recover_ops = {
+	.raise = ultra_raise_cb,
+	.restart = ultra_restart_cb,
+	.read_deep = ultra_read_deep_cb,
+	.read_mcps = ultra_read_mcps_cb,
+};
+
+static int ultra_recover_plan(struct ultra_plan *plan, unsigned int attempted, int ret, int check)
+{
+	return ultra_recover_plan_with(plan, ultra_cl, attempted, ret, check,
+				       &ultra_hw_recover_ops, NULL);
 }
 
 static bool ultra_stack_valid(unsigned long base, unsigned long addr)
@@ -13777,6 +13934,7 @@ static int ultra_prepare_cluster(struct ultra_cluster *cl)
 			return -EINVAL;
 		WRITE_ONCE(per_cpu(ultra_restored, cpu), false);
 		uc->jumped = false;
+		WRITE_ONCE(uc->down, false);
 		WRITE_ONCE(uc->returned, false);
 		uc->route = 0;
 		uc->idle_isr = 0;

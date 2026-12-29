@@ -505,6 +505,11 @@ bool spin_table_cpu_tracked_off(unsigned int cpu)
 	return cpumask_test_cpu(cpu, &spin_table_cpus_off);
 }
 
+bool spin_table_cpu_held(unsigned int cpu)
+{
+	return cpumask_test_cpu(cpu, &spin_table_cpus_held);
+}
+
 void spin_table_parked_mask(struct cpumask *dst)
 {
 	cpumask_copy(dst, &spin_table_cpus_parked);
@@ -569,6 +574,7 @@ int spin_table_power_off_cpus(const struct cpumask *cpus)
 		if (cpu_online(cpu) ||
 		    !cpumask_test_cpu(cpu, &spin_table_cpus_parked) ||
 		    cpumask_test_cpu(cpu, &spin_table_cpus_off) ||
+		    cpumask_test_cpu(cpu, &spin_table_cpus_held) ||
 		    cpumask_test_cpu(cpu, &spin_table_cpus_penned))
 			return -EBUSY;
 	}
@@ -618,11 +624,13 @@ held:
 
 	for (us = 0; us < SPIN_TABLE_WAIT_US; us++) {
 		if (!cpumask_intersects(cpus, &spin_table_cpus_parked) &&
+		    !cpumask_intersects(cpus, &spin_table_cpus_held) &&
 		    cpumask_subset(cpus, &spin_table_cpus_off))
 			goto stopped;
 		udelay(1);
 	}
 	if (!cpumask_intersects(cpus, &spin_table_cpus_parked) &&
+	    !cpumask_intersects(cpus, &spin_table_cpus_held) &&
 	    cpumask_subset(cpus, &spin_table_cpus_off))
 		goto stopped;
 
@@ -630,20 +638,29 @@ held:
 	 * Any CPU that already saw stop_req may still be inside cpu_stop() and
 	 * about to enter spin_table_cpus_off: set release_req for every CPU in
 	 * @cpus first (ordered ahead of clearing hold_req so an unheld CPU
-	 * always sees and clears its own release_req on hold exit).
+	 * always sees and clears its own release_req on hold exit). Then wait
+	 * for target CPUs to leave spin_table_cpus_held so callers observe the
+	 * final off-vs-parked state before recovering stopped CPUs.
 	 */
 	for_each_cpu(cpu, cpus) {
 		cpumask_clear_cpu(cpu, &spin_table_cpus_stop_req);
 		cpumask_set_cpu(cpu, &spin_table_cpus_release_req);
 	}
-	/* Order release_req visible before clearing hold_req. */
-	smp_wmb();
+	/* Order stop_req clear and release_req set visible before clearing hold_req. */
+	smp_mb__before_atomic();
 	for_each_cpu(cpu, cpus) {
 		if (!cpumask_test_cpu(cpu, &spin_table_cpus_off))
 			cpumask_clear_cpu(cpu, &spin_table_cpus_hold_req);
 	}
 	dsb(ish);
 	sev();
+	for (us = 0; us < SPIN_TABLE_WAIT_US; us++) {
+		if (!cpumask_intersects(cpus, &spin_table_cpus_held))
+			break;
+		udelay(1);
+	}
+	/* Pairs with smp_mb__before_atomic() before clearing spin_table_cpus_held. */
+	smp_rmb();
 	return -ETIMEDOUT;
 
 stopped:
@@ -797,12 +814,13 @@ static void smp_rvbar_spin_table_hold(unsigned int cpu, u64 mpidr)
 		    cpumask_test_cpu(cpu, &spin_table_cpus_stop_req)) {
 			spin_table_power->cpu_stop(mpidr);
 			cpumask_set_cpu(cpu, &spin_table_cpus_off);
-			cpumask_clear_cpu(cpu, &spin_table_cpus_held);
+			/* Order spin_table_cpus_off visible before clearing parked and held. */
+			smp_mb__before_atomic();
 			cpumask_clear_cpu(cpu, &spin_table_cpus_hold_req);
 			cpumask_clear_cpu(cpu, &spin_table_cpus_stop_req);
-			/* Order spin_table_cpus_off visible before clearing parked. */
-			smp_wmb();
 			cpumask_clear_cpu(cpu, &spin_table_cpus_parked);
+			smp_mb__before_atomic();
+			cpumask_clear_cpu(cpu, &spin_table_cpus_held);
 
 			while (!READ_ONCE(spin_table_stop_released) &&
 			       !cpumask_test_cpu(cpu, &spin_table_cpus_early) &&
@@ -824,9 +842,12 @@ static void smp_rvbar_spin_table_hold(unsigned int cpu, u64 mpidr)
 		wfe();
 	}
 
+	/* Order hold_req clear observed before clearing release_req and held. */
+	smp_rmb();
 	if (spin_table_power->cpu_restore)
 		spin_table_power->cpu_restore(mpidr);
 	cpumask_clear_cpu(cpu, &spin_table_cpus_release_req);
+	smp_mb__before_atomic();
 	cpumask_clear_cpu(cpu, &spin_table_cpus_held);
 }
 

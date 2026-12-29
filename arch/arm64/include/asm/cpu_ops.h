@@ -100,6 +100,7 @@ void spin_table_pen_deep_el1(bool on);
 void spin_table_stop_finished(void);
 bool spin_table_cpus_stuck(void);
 bool spin_table_cpu_tracked_off(unsigned int cpu);
+bool spin_table_cpu_held(unsigned int cpu);
 #else
 static inline int spin_table_hold_parked(void)
 {
@@ -137,6 +138,11 @@ static inline int spin_table_set_power_ops(const struct spin_table_power_ops *op
 }
 
 static inline bool spin_table_cpu_tracked_off(unsigned int cpu)
+{
+	return false;
+}
+
+static inline bool spin_table_cpu_held(unsigned int cpu)
 {
 	return false;
 }
