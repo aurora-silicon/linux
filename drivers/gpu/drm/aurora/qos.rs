@@ -182,6 +182,27 @@ impl SksmQos {
         st.last_owner = None;
     }
 
+    /// Reset runtime QoS accounting and fence bounds for an in-place cold hibernation restart.
+    /// Keeps `ids.used` intact because live client `SksmContext`s retain their QoS IDs.
+    pub(crate) fn reset_for_cold_hib(&self) {
+        {
+            let mut st = self.state.lock();
+            st.last_owner = None;
+            st.queue_submitted.fill(0);
+            st.owner_submitted.fill(0);
+            st.dm_submitted = [0; DATA_MASTERS];
+            st.intervals = 0;
+            st.in_flight.fill(0);
+            st.dm_in_flight = [0; DATA_MASTERS];
+            st.owner_in_flight.fill(0);
+            st.released = 0;
+        }
+        {
+            let mut ids = self.ids.lock();
+            ids.fences.fill(0);
+        }
+    }
+
     /// Publish one command's owners, in order, before its work is exposed (stock
     /// `Accounting::publish_owners`, g17/qos.rs:146-229): each queue's row, its owner's scheduler
     /// page and share, then the counts. A data master with nothing in flight starts a busy

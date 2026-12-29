@@ -1289,6 +1289,13 @@ impl Queue {
             }
         };
         if let Some(next) = self.settle_restart() { return next; }
+        if !self.spec.is_classic_or_tier3() {
+            self.reset_stale_cold_hib_graphs();
+            if self.ensure_backlog_sksm_graphs(&reg).is_err() {
+                self.cancel_backlog(EIO);
+                return Next::Idle;
+            }
+        }
         let _pool_claim = self.claim_g17p_submit();
         loop {
             let mut outputs = KickOutputs::default();
