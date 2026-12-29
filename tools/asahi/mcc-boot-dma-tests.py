@@ -540,6 +540,30 @@ int main(void)
 	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled && !m.s2idle_disabled);
 	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
 	assert(!locked);
+
+	/* T8112 powers off SLC planes across s2idle only, leaving deep sleep and freeze untouched. */
+	m = (struct apple_mcc){
+		.dev = &pdev,
+		.slc_ways_s2idle = apple_mcc_t8112_hw.slc_ways_s2idle,
+	};
+	drvdata = &m;
+	t8103_slc_off_calls = 0;
+	t8103_slc_on_calls = 0;
+	t8103_lp_calls = 0;
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && t8103_slc_off_calls == 1 && m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && t8103_slc_on_calls == 1 && !m.s2idle_disabled &&
+	       t8103_lp_calls == 0);
+	suspend_via_fw = true;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && t8103_slc_off_calls == 1 && !m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && t8103_slc_on_calls == 1 && t8103_lp_calls == 0);
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && t8103_slc_off_calls == 1 && !m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && t8103_slc_on_calls == 1 && t8103_lp_calls == 0);
+	assert(!locked);
 	return 0;
 }
 """
