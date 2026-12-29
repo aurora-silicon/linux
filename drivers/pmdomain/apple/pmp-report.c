@@ -2462,18 +2462,30 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	.sleep_keep = BIT_ULL(16),
 };
 
+/*
+ * T8112, from its ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0xa0 (read
+ * 0xa00, update 0x10000 + 0x500), SOC-DEV-PS-ACK at 0xa4 (0xa40),
+ * SOC-DEV-DVFS at 0xa8..0xb7 (16 entries), PMP-STATUS at 0x1 (0x10).
+ */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8112 = {
 	PMP_PTD_OFFSETS(0xa0, 0xa4),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0xa8,
+	.dvfs_count = 16,
 	.defer_requests = true,
 };
 
 /*
  * T8122, from its ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0x100 (read
  * 0x1000, update 0x10000 + 0x800), SOC-DEV-PS-ACK at 0x108 (0x1080),
- * PMP-STATUS at 0x1 (0x10). Its soc-device records are not in ID order.
+ * SOC-DEV-DVFS at 0x110..0x11f (16 entries), PMP-STATUS at 0x1 (0x10).
+ * Its soc-device records are not in ID order.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	PMP_PTD_OFFSETS(0x100, 0x108),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0x110,
+	.dvfs_count = 16,
 	.starts_pmp = true,
 	.name = "T8122",
 	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
