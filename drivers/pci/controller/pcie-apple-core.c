@@ -229,6 +229,7 @@ static const struct hw_info t8140_hw = {
 	.sid_indexed_rid2sid	= true,
 	.retain_clocks		= true,
 	.root_bus_only		= true,
+	.arm_axi2af_on_probe	= true,
 };
 
 /* T8152 (M6) apcie: T602x port layout, refclk buffer powered down by iBoot. */
@@ -7704,6 +7705,42 @@ static bool apple_pcie_needs_pci_notify(const struct apple_pcie *pcie)
 	       pcie->hw->retain_clocks;
 }
 
+static bool apple_pcie_arm_axi2af_gating(struct device *dev,
+					 void __iomem *axi2af,
+					 resource_size_t size)
+{
+	u32 old0, old1, new0, new1;
+
+	if (!axi2af)
+		return false;
+
+	if (size < APPLE_PCIE_AXI2AF_MIN_SIZE) {
+		if (dev)
+			dev_warn(dev,
+				 "axi2af window too small (%pa), skipping idle gating\n",
+				 &size);
+		return false;
+	}
+
+	old0 = readl(axi2af + APPLE_PCIE_AXI2AF_EN0);
+	if (!(old0 & APPLE_PCIE_AXI2AF_EN_BIT))
+		writel(old0 | APPLE_PCIE_AXI2AF_EN_BIT,
+		       axi2af + APPLE_PCIE_AXI2AF_EN0);
+	new0 = readl(axi2af + APPLE_PCIE_AXI2AF_EN0);
+
+	old1 = readl(axi2af + APPLE_PCIE_AXI2AF_EN1);
+	if (!(old1 & APPLE_PCIE_AXI2AF_EN_BIT))
+		writel(old1 | APPLE_PCIE_AXI2AF_EN_BIT,
+		       axi2af + APPLE_PCIE_AXI2AF_EN1);
+	new1 = readl(axi2af + APPLE_PCIE_AXI2AF_EN1);
+
+	if (dev)
+		dev_dbg(dev, "axi2af idle gating: en0 %#x->%#x en1 %#x->%#x\n",
+			old0, new0, old1, new1);
+
+	return true;
+}
+
 static int apple_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -7824,6 +7861,9 @@ static int apple_pcie_probe(struct platform_device *pdev)
 			pcie->axi2af = devm_ioremap_resource(dev, axi_res);
 			if (IS_ERR(pcie->axi2af))
 				return PTR_ERR(pcie->axi2af);
+			if (pcie->hw->arm_axi2af_on_probe)
+				apple_pcie_arm_axi2af_gating(dev, pcie->axi2af,
+							     resource_size(axi_res));
 		}
 	}
 	if (pcie->hw->tunneled) {
