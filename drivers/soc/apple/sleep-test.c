@@ -2707,6 +2707,59 @@ static void apple_sleep_test_ultra_group(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ultra_disp_stopped(0, U32_MAX));
 }
 
+static int ultra_test_fail_off(void __iomem *word, u32 mask, u32 want)
+{
+	return want ? 0 : -ETIMEDOUT;
+}
+
+static int ultra_test_fail_settle(void __iomem *word, u32 mask, u32 want)
+{
+	return -ETIMEDOUT;
+}
+
+static void apple_sleep_test_ultra_display_rollback(struct kunit *test)
+{
+	struct ultra_sleep *u = kunit_kzalloc(test, sizeof(*u), GFP_KERNEL);
+	void __iomem *pmc, *ps;
+
+	KUNIT_ASSERT_NOT_NULL(test, u);
+	u->s = kunit_kzalloc(test, sizeof(*u->s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, u->s);
+	u->s->dev = kunit_device_register(test, "ultra-display-rollback");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, u->s->dev);
+	u->s->soc = &t6050_ultra_sleep_soc;
+	pmc = (void __iomem __force *)kunit_kzalloc(test, T6050_DISP_PMC_SIZE, GFP_KERNEL);
+	ps = (void __iomem __force *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pmc);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	u->pmc[0] = pmc;
+	u->cluster[0] = u->display[0] = ps;
+	writel(0xf, ps + 16);
+	writel(0xff, ps + SLEEP_REGION_OFFSET(u->s->soc->ps.disp[1][2]));
+	writel(BIT(2), pmc + T6050_DISP_PMC_BOOST);
+	writel(BIT(3), pmc + T6050_DISP_PMC_BWR);
+	writel(8, pmc + T6050_DISP_PMC_REQ);
+	writel(0xf, pmc + T6050_DISP_PMC_ACK);
+	kunit_activate_static_stub(test, t6050_disp_ps_settle, ultra_test_fail_off);
+	KUNIT_EXPECT_EQ(test, ultra_single_display_power(u, 0, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, u->single_down, 0U);
+	KUNIT_EXPECT_EQ(test, readl(pmc + T6050_DISP_PMC_BOOST), BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(pmc + T6050_DISP_PMC_BWR), BIT(3));
+	KUNIT_EXPECT_EQ(test, ultra_single_display_power(u, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, ultra_single_display_power(u, 0, true), -ENODEV);
+
+	/* A failed rollback must still allow an explicit repair on this
+	 * engine and keep grouped power changes fenced until then.
+	 */
+	kunit_activate_static_stub(test, t6050_disp_ps_settle, ultra_test_fail_settle);
+	KUNIT_EXPECT_EQ(test, ultra_single_display_power(u, 0, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, u->single_down, BIT(0));
+	KUNIT_EXPECT_EQ(test, ultra_single_display_power(u, 1, true), -ENODEV);
+	kunit_activate_static_stub(test, t6050_disp_ps_settle, ultra_test_fail_off);
+	KUNIT_EXPECT_EQ(test, ultra_single_display_power(u, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, u->single_down, 0U);
+}
+
 static void apple_sleep_test_t6050_external_banks(struct kunit *test)
 {
 	const struct apple_sleep_soc *max = &t6050_j716c_sleep_soc;
@@ -6199,6 +6252,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_ultra_plan),
 	KUNIT_CASE(apple_sleep_test_ultra_sequence),
 	KUNIT_CASE(apple_sleep_test_t6050_ultra_topology),
+	KUNIT_CASE(apple_sleep_test_ultra_display_rollback),
 	KUNIT_CASE(apple_sleep_test_t6050_external_banks),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),

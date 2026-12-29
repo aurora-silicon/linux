@@ -11057,6 +11057,7 @@ static int t6050_disp_ps_settle(void __iomem *word, u32 mask, u32 want)
 {
 	u32 v;
 
+	KUNIT_STATIC_STUB_REDIRECT(t6050_disp_ps_settle, word, mask, want);
 	return readl_poll_timeout_atomic(word, v, (v & mask) == want, 1, 2000);
 }
 
@@ -11346,6 +11347,7 @@ static struct ultra_sleep {
 	unsigned int group, down, gated, suspended;
 	u32 seq_off[2];
 	u32 bandwidth[8];
+	u32 single_down, single_bwr, single_restored;
 	bool pending, active;
 	bool ans_active;
 	u64 ans_epoch;
@@ -11452,7 +11454,8 @@ EXPORT_SYMBOL_GPL(apple_sleep_ans_warn_cancelled);
 /* Resolve by phandle. The external DCP indices repeat on the other die. */
 static int ultra_display_index(struct device *dev)
 {
-	struct apple_sleep *s = READ_ONCE(ultra.s);
+	/* Pairs with ultra_qualify() publishing all the display mappings. */
+	struct apple_sleep *s = smp_load_acquire(&ultra.s);
 	unsigned int idx;
 
 	if (!dev || !dev->of_node || !s || !of_device_is_compatible(dev->of_node,
@@ -11601,53 +11604,79 @@ static int ultra_group_power(unsigned int idx, bool on)
  * stay powered. Boost is local, bandwidth requests are on die zero.
  * Never add a bandwidth request that wasn't there before the stop.
  */
-static int ultra_display_power(unsigned int idx, bool on)
+static int ultra_single_display_power(struct ultra_sleep *u, unsigned int idx, bool on)
 {
-	static int saved = -1;
-	static u32 bwr;
 	struct ultra_ext_vote v;
-	const struct apple_sleep_soc *soc = ultra.s->soc;
-	void __iomem *ps, *pmc, *bw = ultra.pmc[0], *reg[3];
+	const struct apple_sleep_soc *soc = u->s->soc;
+	void __iomem *ps, *pmc, *bw = u->pmc[0], *reg[3];
 	unsigned int i;
 	int ret;
 
 	if (ultra_vote_for(idx, &v))
 		return -EINVAL;
-	ps = ultra.display[v.die];
-	pmc = ultra.pmc[v.die];
+	ps = u->display[v.die];
+	pmc = u->pmc[v.die];
 	for (i = 0; i < 3; i++)
 		reg[i] = ps + SLEEP_REGION_OFFSET(soc->ps.disp[idx][i]);
-	guard(mutex)(&t6050_disp_pmc_lock);
-	if (ultra.group)
-		return saved < 0 ? ultra_group_power(idx, on) : -EBUSY;
+	/* A failed off may already have restored power. Let the caller
+	 * finish its DART and firmware recovery without a second reset.
+	 */
+	if (on && (u->single_restored & BIT(idx))) {
+		u->single_restored &= ~BIT(idx);
+		return 0;
+	}
 	if (!on) {
 		u32 adma = t6050_disp_ext_pmc[idx % 4].adma;
 		u32 boosts = readl(pmc + T6050_DISP_PMC_BOOST);
 		u32 peer = soc->ps.disp[idx ^ 1][2];
 
-		if (saved >= 0 || !(boosts & v.boost) ||
+		if (u->single_down || !(boosts & v.boost) ||
 		    (readl(ps + SLEEP_REGION_OFFSET(adma)) & (PS_TARGET | PS_ACTUAL | PS_BUSY)) ||
 		    (readl(ps + SLEEP_REGION_OFFSET(peer)) & (PS_TARGET | PS_ACTUAL | PS_BUSY)) != 0xff ||
-		    readl(ultra.cluster[v.die] + 16) != 0xf ||
+		    readl(u->cluster[v.die] + 16) != 0xf ||
 		    readl(pmc + T6050_DISP_PMC_REQ) != 8 ||
 		    (readl(pmc + T6050_DISP_PMC_ACK) & 0xf) != 0xf)
 			return -ENODEV;
-		saved = idx;
-		bwr = readl(bw + T6050_DISP_PMC_BWR) & v.bwr;
-	} else if (saved != idx) {
+		u->single_restored &= ~BIT(idx);
+		u->single_down = BIT(idx);
+		u->single_bwr = readl(bw + T6050_DISP_PMC_BWR) & v.bwr;
+	} else if (u->single_down != BIT(idx)) {
 		return -ENODEV;
 	}
-	ret = t6050_ext_switch(ultra.s, idx + 1, on, reg[0], reg[1], reg[2],
-			       pmc, bw, v.boost, bwr, NULL, 0);
+	ret = t6050_ext_switch(u->s, idx + 1, on, reg[0], reg[1], reg[2],
+			       pmc, bw, v.boost, u->single_bwr, NULL, 0);
 	if (!ret && ((readl(pmc + T6050_DISP_PMC_BOOST) & v.boost) != (on ? v.boost : 0) ||
-		     (readl(bw + T6050_DISP_PMC_BWR) & v.bwr) != (on ? bwr : 0)))
+		     (readl(bw + T6050_DISP_PMC_BWR) & v.bwr) != (on ? u->single_bwr : 0)))
 		ret = -EIO;
 	if (!ret && on)
-		saved = -1;
-	dev_dbg(ultra.s->dev, "ext%u power %d %x/%x/%x boost %x bw %x ret %d\n",
+		u->single_down = 0;
+	if (ret && !on) {
+		/* The switch can fail after dropping the votes. Only release
+		 * the saved state once power and both votes are back.
+		 */
+		int undo = t6050_ext_switch(u->s, idx + 1, true, reg[0], reg[1], reg[2],
+					    pmc, bw, v.boost, u->single_bwr, NULL, 0);
+
+		if (!undo && (readl(pmc + T6050_DISP_PMC_BOOST) & v.boost) &&
+		    (readl(bw + T6050_DISP_PMC_BWR) & v.bwr) == u->single_bwr) {
+			u->single_down = 0;
+			u->single_restored |= BIT(idx);
+		} else {
+			dev_err(u->s->dev, "ext%u power rollback failed\n", idx);
+		}
+	}
+	dev_dbg(u->s->dev, "ext%u power %d %x/%x/%x boost %x bw %x ret %d\n",
 		 idx, on, readl(reg[0]), readl(reg[1]), readl(reg[2]),
 		 readl(pmc + T6050_DISP_PMC_BOOST), readl(bw + T6050_DISP_PMC_BWR), ret);
 	return ret;
+}
+
+static int ultra_display_power(unsigned int idx, bool on)
+{
+	guard(mutex)(&t6050_disp_pmc_lock);
+	if (ultra.group)
+		return ultra.single_down ? -EBUSY : ultra_group_power(idx, on);
+	return ultra_single_display_power(&ultra, idx, on);
 }
 
 static DEFINE_PER_CPU(bool, ultra_restored);
@@ -17632,11 +17661,12 @@ static int ultra_qualify(struct apple_sleep *s)
 	ret = devm_add_action_or_reset(dev, ultra_router_unregister, NULL);
 	if (ret)
 		return ret;
-	ultra.s = s;
-	ultra_mcps = ultra.mcps[1];
 	ret = spin_table_set_power_ops(&ultra_hold_ops);
 	if (ret)
 		return ret;
+	ultra_mcps = ultra.mcps[1];
+	/* Publish all mappings before ultra_display_index() can find them. */
+	smp_store_release(&ultra.s, s);
 	dev_set_drvdata(dev, s);
 	s2idle_set_ops(&ultra_s2idle_ops);
 	if (!ultra_full_inventory(s) || !ultra.pmu_bus)
