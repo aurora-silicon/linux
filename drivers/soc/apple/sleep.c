@@ -1649,12 +1649,16 @@ static bool sleep_debug_port_is(struct device *dev)
 
 bool apple_sleep_debug_link_was_cut(struct device *dev)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_debug_link_was_cut, dev);
+
 	return sleep_debug_port_is(dev) && xchg(&sleep_debug_link_cut, false);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_debug_link_was_cut);
 
 bool apple_sleep_debug_link_cut_peek(struct device *dev)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_debug_link_cut_peek, dev);
+
 	return sleep_debug_port_is(dev) && READ_ONCE(sleep_debug_link_cut);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_debug_link_cut_peek);
@@ -5822,7 +5826,8 @@ EXPORT_SYMBOL_GPL(apple_sleep_lid_closed_wake);
 
 /*
  * macOS leaves a wake for a charger or a cable alone a dark one. With the lid closed
- * nothing there is for the user: sleep again.
+ * a charger needs nobody: sleep again. The port controllers' driver ends the dark wake for a
+ * dock or a display (cd321x_dark_wake_link()).
  */
 void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 {

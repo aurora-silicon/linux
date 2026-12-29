@@ -1018,12 +1018,12 @@ static void sn201202x_sleep_links_test(struct kunit *test)
 		.status = 0x100c90cd,
 	};
 
-	KUNIT_EXPECT_EQ(test, sn201202x_sleep_links(&sn201202x_test_charger_attach), 0);
-	KUNIT_EXPECT_EQ(test, sn201202x_sleep_links(&sn201202x_test_charger_swapped), 0);
-	KUNIT_EXPECT_EQ(test, sn201202x_sleep_links(&sn201202x_test_charger), 0);
-	KUNIT_EXPECT_NE(test, sn201202x_sleep_links(&sn201202x_test_keyboard), 0);
-	KUNIT_EXPECT_NE(test, sn201202x_sleep_links(&sn201202x_test_dock), 0);
-	KUNIT_EXPECT_EQ(test, sn201202x_sleep_links(&dp), TPS_DATA_STATUS_DP_CONNECTION);
+	KUNIT_EXPECT_EQ(test, cd321x_sleep_links(&sn201202x_test_charger_attach), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_sleep_links(&sn201202x_test_charger_swapped), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_sleep_links(&sn201202x_test_charger), 0);
+	KUNIT_EXPECT_NE(test, cd321x_sleep_links(&sn201202x_test_keyboard), 0);
+	KUNIT_EXPECT_NE(test, cd321x_sleep_links(&sn201202x_test_dock), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_sleep_links(&dp), TPS_DATA_STATUS_DP_CONNECTION);
 }
 
 static void sn201202x_ldcm_dry_test(struct kunit *test)

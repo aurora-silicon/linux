@@ -1591,7 +1591,8 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us);
  * Wakes that need nothing from user space are dark ones: the system sleeps again with user space
  * frozen and the outputs off. The rule is the same on every board:
  *
- * - A charger or a cable, with the lid closed: apple_sleep_port_wake(), before this.
+ * - A charger or a cable, with the lid closed: apple_sleep_port_wake(), before this. Dark, until
+ *   a port controller finds a dock or a display (cd321x_dark_wake_link()).
  * - USB-C_plug alone: the SMC wakes the AP for it about 31 s into many sleeps with a display, a
  *   dock and a charger on the ports (36 of 45 sleeps on a J714s, none of them a cable plugged or
  *   pulled), and nothing changes on any port. Dark, until a port controller says that a cable
