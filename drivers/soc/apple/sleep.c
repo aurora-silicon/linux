@@ -11715,7 +11715,7 @@ struct ultra_cluster {
 	u32 gate, down, up, down_req, up_req, cpm_changed;
 	u64 cmd, quiet, resumed, boot_cmd;
 	u64 before[21];
-	bool dropped, quiesced;
+	bool dropped, quiesced, stop_settled;
 	bool checked, failed, verified_online;
 };
 static struct ultra_cluster ultra_cl[6];
@@ -12211,12 +12211,15 @@ static int ultra_restart(struct ultra_cluster *cl)
 				ultra_record_err(&ret, state);
 			continue;
 		}
-		if (!smp_load_acquire(&uc->down)) {
+		/* A late retainer can publish down during the held-to-off
+		 * poll. Only the full group's acknowledgement proves the
+		 * settle interval has already elapsed for this CPU.
+		 */
+		if (!cl->stop_settled) {
 			for (us = 0; us < T6050_EARLY_CPUS_US &&
 			     !smp_load_acquire(&uc->down); us++)
 				udelay(1);
-			if (smp_load_acquire(&uc->down))
-				udelay(T6050_EARLY_SETTLE_US);
+			udelay(T6050_EARLY_SETTLE_US);
 		}
 		flag = sleep_cpu_slot_read(slot, 8);
 		if (flag == uc->flag && sleep_cpu_slot_read(slot, 16)) {
@@ -12265,7 +12268,7 @@ static int ultra_restart(struct ultra_cluster *cl)
 static int ultra_stop_group(struct ultra_cluster *cl)
 {
 	struct apple_sleep *s = ultra.s;
-	unsigned int id = cl->id, cpu, us, want = cpumask_weight(&cl->targets);
+	unsigned int id = cl->id, us, want = cpumask_weight(&cl->targets);
 	atomic_t *count;
 	int ret;
 
@@ -12275,31 +12278,21 @@ static int ultra_stop_group(struct ultra_cluster *cl)
 	cl->verified_online = false;
 	cl->quiesced = false;
 	cl->dropped = false;
+	cl->stop_settled = false;
 	ret = spin_table_power_off_cpus(&cl->targets);
 	if (ret) {
-		if (ret == -EBUSY || ret == -EOPNOTSUPP) {
+		if (ret == -EBUSY || ret == -EOPNOTSUPP)
 			cpumask_clear(&cl->targets);
-		} else if (ultra_prune_targets_with(&cl->targets, spin_table_cpu_held,
-						    spin_table_cpu_tracked_off)) {
-			bool any_off = false;
-
-			for_each_cpu(cpu, &cl->targets) {
-				if (!spin_table_cpu_tracked_off(cpu))
-					continue;
-				any_off = true;
-				for (us = 0; us < T6050_EARLY_CPUS_US &&
-				     !smp_load_acquire(&ultra_cpus[cpu].down); us++)
-					udelay(1);
-			}
-			if (any_off)
-				udelay(T6050_EARLY_SETTLE_US);
-		}
+		else
+			ultra_prune_targets_with(&cl->targets, spin_table_cpu_held,
+						 spin_table_cpu_tracked_off);
 		return ret;
 	}
 	for (us = 0; us < T6050_EARLY_CPUS_US && atomic_read(count) != want; us++)
 		udelay(1);
+	cl->stop_settled = atomic_read(count) == want;
 	udelay(T6050_EARLY_SETTLE_US);
-	if (atomic_read(count) != want || !ultra_stopped(cl))
+	if (!cl->stop_settled || !ultra_stopped(cl))
 		return -EBUSY;
 	return cl->stage >= 2 ? ultra_lower(cl) : 0;
 }
@@ -14700,7 +14693,7 @@ static int ultra_pmu_irq;
 static bool ultra_alarm_checked;
 static int (*ultra_device_suspend)(void);
 static time64_t ultra_caller_target;
-static int __maybe_unused ultra_physical_level;
+static int ultra_physical_level;
 static u32 ultra_smc_physical, ultra_smc_prior;
 static int ultra_smc_level;
 static u64 ultra_smc_record;
@@ -15088,7 +15081,9 @@ static int __maybe_unused ultra_session_run(int (*enter)(void), time64_t target)
 	if (woke && !ret && ultra_session_epoch < U32_MAX - 1 && ultra_session_recheck())
 		ultra_session_next = ultra_session_epoch + 1;
 	if (woke)
-		dev_info(ultra.s->dev, "resumed from deep sleep, storage verified\n");
+		dev_info(ultra.s->dev,
+			 "resumed from deep sleep, storage verified (wake IRQ levels: PMU %d, SMC %d)\n",
+			 ultra_physical_level, ultra_smc_level);
 	ultra_devices_ready = false;
 	ultra_engine_enabled = false;
 	WRITE_ONCE(ultra_gp_restart, false);
@@ -16602,7 +16597,9 @@ static int ultra_wake_discover(void)
 	if (!ultra_wake_matches(false))
 		return -EBUSY;
 	/* Probe one word at a time, checking the peer before restoring it.
-	 * Never take this path inside suspend or with an alarm already armed.
+	 * Always run before device suspend. An explicit deep default can
+	 * arrive with a distant alarm, which the caller checks again
+	 * after restoring the masks.
 	 */
 	for (d = 0; d < 2; d++) {
 		struct ultra_wake_bank *b = &ultra_wake.bank[d];
