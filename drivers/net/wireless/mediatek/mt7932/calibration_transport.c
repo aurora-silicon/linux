@@ -6,7 +6,7 @@ int mt_cal_procedure(struct mt7932 *m, struct mt7932_cal_piece *pieces,
 				    unsigned int count, unsigned int logical, u8 context_version)
 {
 	u8 body[1100];
-	unsigned long flags;
+	unsigned long flags, now;
 	unsigned long deadline = jiffies + msecs_to_jiffies(5000);
 	unsigned int i;
 	int ret;
@@ -30,8 +30,10 @@ int mt_cal_procedure(struct mt7932 *m, struct mt7932_cal_piece *pieces,
 		if (ret)
 			goto fail;
 	}
-	if (time_after_eq(jiffies, deadline) ||
-	    !wait_for_completion_timeout(&m->cal_response, deadline - jiffies)) {
+	/* Sample once so preemption cannot wrap the remaining timeout. */
+	now = jiffies;
+	if (time_after_eq(now, deadline) ||
+	    !wait_for_completion_timeout(&m->cal_response, deadline - now)) {
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
