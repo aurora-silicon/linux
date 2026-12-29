@@ -591,7 +591,8 @@ def sampling_checks():
 static bool online[2] = {true, true}, locked, present = true, remove_on_get;
 static int refs, gets, puts;
 static unsigned int mask = 0;
-struct cpufreq_policy { unsigned int *related_cpus; } policy = { &mask };
+#define READ_ONCE(x) (x)
+struct cpufreq_policy { unsigned int *related_cpus, cur, max; } policy = { &mask, 0, 0 };
 struct pmp_floor { bool primed; u64 cpu_idle[2], cpu_wall[2]; unsigned int cluster_sum[2]; };
 static void cpus_read_lock(void) { assert(!locked); locked = true; }
 static void cpus_read_unlock(void) { assert(locked && !refs); locked = false; }
