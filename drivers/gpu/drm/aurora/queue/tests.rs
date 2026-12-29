@@ -399,6 +399,7 @@ mod kick_input_tests {
 #[kernel::macros::kunit_tests(aurora_kick_outputs)]
 mod kick_output_tests {
     use super::super::*;
+    use super::super::kick::{enter_kick, fail_kick};
     #[test]
     fn m5_usage_records_are_private() {
         let support = 0x1_0000;
@@ -478,6 +479,121 @@ mod kick_output_tests {
         slot.retire_hardirq(stamp, 1);
         Ok(shim::fence_is_signaled(point.raw())
             && shim::fence_error(failed.raw()) == EIO.to_errno())
+    }
+    /// A KICK with one out_sync, for a VM that finds every ASID taken.
+    struct NoAsidKick {
+        rig: crate::vm::asid_tests::Rig,
+        slot: Arc<StampSlot>,
+        args: uapi::drm_aurora_kick,
+        pending: Option<PendingKick>,
+        out: SyncObj,
+    }
+
+    impl NoAsidKick {
+        fn new() -> Result<Self> {
+            Ok(Self {
+                rig: crate::vm::asid_tests::Rig::all_busy()?,
+                slot: Arc::pin_init(
+                    StampSlot::new_with_base(0, 0, core::ptr::null_mut()), GFP_KERNEL,
+                )?,
+                args: uapi::drm_aurora_kick {
+                    prod_bytes: 64, out_sync_count: 1, ..Default::default()
+                },
+                pending: None,
+                out: SyncObj::new_kunit()?,
+            })
+        }
+        fn outputs(out: &SyncObj, published: bool) -> KickOutputs {
+            let sync = uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_SYNCOBJ;
+            let mut outputs = KickOutputs { len: 1, published, ..Default::default() };
+            outputs.stack[0] = Some((out.clone(), sync, 0, None));
+            outputs
+        }
+        /// An earlier call committed a packet of the KICK `request`, whose stamp is returned.
+        fn commit(&mut self, request: uapi::drm_aurora_kick, out: &SyncObj) -> Result<u64> {
+            let (_, stamp) = self.slot.push(true)?;
+            self.pending = Some(PendingKick {
+                caller: ARef::from(&**kernel::current!()), request,
+                outputs: Self::outputs(out, true),
+                fence: Some(shim::OutFence::new().ok_or(ENOMEM)?),
+            });
+            Ok(stamp)
+        }
+        /// Enters as `Queue::kick`, and returns the error. A queue would add its own fences.
+        fn enter(&mut self) -> Result<Option<Error>> {
+            let (vm, asids) = self.rig.last()?;
+            let ended = self.slot.ended_fence(EIO)?;
+            let entered = enter_kick(
+                vm, self.rig.dev(), &asids, &self.args, &mut self.pending,
+                || Ok(Self::outputs(&self.out, false)),
+                |e, published, outputs, fence| {
+                    fail_kick(e, published, outputs, None, || {
+                        match (fence, self.slot.latest_pending()) {
+                            (Some(fence), Some(work)) if published => {
+                                fence.arm(&[work.raw()], Some(EIO))
+                            }
+                            _ => ended.clone(),
+                        }
+                    })
+                },
+            );
+            Ok(entered.err())
+        }
+    }
+
+    /// The error that `out` has signalled with, 0 for success. `None` while it has no fence or an
+    /// unsignalled one.
+    fn signalled(out: &SyncObj) -> Option<i32> {
+        let fence = out.fence_get().filter(|f| shim::fence_is_signaled(f.raw()))?;
+        Some(shim::fence_error(fence.raw()))
+    }
+
+    #[test]
+    fn test_kick_without_asid_on_stopped_gpu_fails_out_syncs() -> Result {
+        let mut kick = NoAsidKick::new()?;
+        /* While the GPU runs, a KICK that waited in vain is refused, and one that a signal
+         * interrupts is called again. Neither changes an out_sync. */
+        for (stopped, error) in [(None, ENOSPC), (Some(ERESTARTSYS), ERESTARTSYS)] {
+            kick.rig.stopped.set(stopped);
+            assert_eq!(kick.enter()?, Some(error));
+            assert!(kick.out.fence_get().is_none());
+        }
+        /* Once it stopped, both that and an older KICK, never resumed, fail for their waiters. */
+        for stopped in [EIO, ENODEV] {
+            kick.rig.stopped.set(Some(stopped));
+            kick.out = SyncObj::new_kunit()?;
+            let old = SyncObj::new_kunit()?;
+            let request = uapi::drm_aurora_kick { prod_bytes: 32, ..kick.args };
+            let stamp = kick.commit(request, &old)?;
+            assert_eq!(kick.enter()?, Some(stopped));
+            assert_eq!(signalled(&kick.out), Some(EIO.to_errno()));
+            assert!(kick.pending.is_none());
+            assert!(old.fence_get().is_some());
+            assert_eq!(signalled(&old), None);
+            kick.slot.retire_hardirq(stamp, 1);
+            assert_eq!(signalled(&old), Some(EIO.to_errno()));
+        }
+        Ok(())
+    }
+    #[test]
+    fn test_resumed_kick_without_asid_fails_out_syncs() -> Result {
+        let mut kick = NoAsidKick::new()?;
+        let out = kick.out.clone();
+        let stamp = kick.commit(kick.args, &out)?;
+        /* A signal while it waits loses nothing. */
+        kick.rig.stopped.set(Some(ERESTARTSYS));
+        assert_eq!(kick.enter()?, Some(ERESTARTSYS));
+        assert!(kick.pending.as_ref().is_some_and(|saved| saved.outputs.published));
+        assert!(out.fence_get().is_none());
+        /* No ASID in time: part of it was committed, so this is no refusal. */
+        kick.rig.stopped.set(None);
+        assert_eq!(kick.enter()?, Some(EIO));
+        assert!(kick.pending.is_none());
+        assert!(out.fence_get().is_some());
+        assert_eq!(signalled(&out), None);
+        kick.slot.retire_hardirq(stamp, 1);
+        assert_eq!(signalled(&out), Some(EIO.to_errno()));
+        Ok(())
     }
     #[test]
     fn test_g17p_partial_replay_reselects_before_sleep() {

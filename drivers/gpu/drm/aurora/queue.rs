@@ -31,7 +31,7 @@ use crate::fence::{
     self, ComputeOwner, EngineTime, FwSource, FwTimes, Parked, ReplayDecision, SetMember,
     StampMemory, StampPrep, StampSlot, TimestampWrite, TsDropNode,
 };
-use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
+use crate::file::{AuroraFile, FileQuota, Process, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicClaim, ClassicCompPipe, Firmware, FwObj, IdleFlEntry, KickGateGuard, MeshAdmission,
     PooledGraph,
@@ -54,8 +54,9 @@ use crate::target::{
 };
 use crate::template;
 use crate::vm::{
-    ClassicComputeLease, ClassicRenderLock, QueueAttach, Vm, WnLease, CLASSIC_RENDER_SLOTS,
-    CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES, M5_CANONICAL_RESV_END,
+    AsidAsk, AsidSource, ClassicComputeLease, ClassicRenderLock, GpuLease, HighQueue, QueueAttach,
+    Vm, WnLease, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES,
+    M5_CANONICAL_RESV_END,
 };
 
 mod backlog;
@@ -527,6 +528,7 @@ pub(crate) struct Queue {
     compute_policy: Option<M5Policy>,
     fw: Arc<Firmware>,
     _tier3_lease: Option<Tier3QueueLease>,
+    _high: Option<HighQueue>,
     dev: ARef<AuroraDrmDevice>,
     ring_bo: ARef<AuroraBo>,
     progress_bo: ARef<AuroraBo>,
@@ -648,6 +650,21 @@ enum ClassicComputeOutcome {
     Blocked(Fence),
 }
 
+/// The ASIDs that a kick of a queue can get for its VM.
+struct KickAsids<'a>(&'a Queue, &'a AuroraDrmDevice<kernel::drm::Registered>);
+
+impl AsidSource for KickAsids<'_> {
+    fn process(&self) -> Process { Process::current() }
+    fn pick_state(&self) -> (u64, u64) { self.0.fw.asid_pick_state() }
+    fn lend(&self, ask: &AsidAsk<'_>) -> Option<QuotaClaim> {
+        self.1.registration_data_with(|reg| reg.idle.lend_asid(&self.0.fw, ask))
+    }
+    fn check(&self) -> Result {
+        if self.0.fw.is_healthy() { Ok(()) } else { Err(self.0.fw.stopped_error()) }
+    }
+    fn wait_ms(&self) -> u32 { self.0.wait_timeout_ms() }
+}
+
 impl Queue {
     /// The compute QID this queue holds, [`NO_QID`] while it holds none.
     pub(crate) fn qid(&self) -> u32 { self.qid.load(Ordering::Acquire) }
@@ -686,6 +703,8 @@ impl Queue {
         }
         let (witnessed, names) = fw.asid_pick_state();
         let attach = QueueAttach::new(vm.clone(), fw.clone(), witnessed, names)?;
+        let high = (priority == uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_HIGH)
+            .then(|| HighQueue::new(vm.clone()));
         let budget = QueueBudget::new()?;
         let total_ring_bo_size = ring_bytes as usize;
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
@@ -798,6 +817,7 @@ impl Queue {
                 compute_policy: if spec.is_m5_family() { compute_policy } else { None },
                 fw,
                 _tier3_lease: tier3_lease,
+                _high: high,
                 dev: ARef::from(&**ddev),
                 ring_bo,
                 progress_bo,

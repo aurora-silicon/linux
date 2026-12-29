@@ -435,14 +435,16 @@ impl Firmware {
     pub(crate) fn control_fence(&self) -> u64 { devctl_fence(self.sksm_tx.lock().devctl_posted) }
 
     pub(crate) fn asid_pick_state(&self) -> (u64, u64) {
-        let comp = {
-            let pool = self.sksm_comp_graphs.lock();
-            let a = self.sksm_comp_scrub_asid.load(Ordering::Acquire);
-            let scrub_bit = if a != 0 && a < u64::BITS { 1u64 << a } else { 0 };
-            pool.named_asids() | scrub_bit
-        };
-        let names = comp | self.sksm_render_graphs.lock().graphs.named_asids();
-        (self.sksm_control_witnessed(), names)
+        asid_pick_state_on(self.spec, || {
+            let comp = {
+                let pool = self.sksm_comp_graphs.lock();
+                let a = self.sksm_comp_scrub_asid.load(Ordering::Acquire);
+                let scrub_bit = if a != 0 && a < u64::BITS { 1u64 << a } else { 0 };
+                pool.named_asids() | scrub_bit
+            };
+            let names = comp | self.sksm_render_graphs.lock().graphs.named_asids();
+            (self.sksm_control_witnessed(), names)
+        })
     }
 
     pub(crate) fn sksm_qos_release_id(&self, id: u8, seen: bool) {

@@ -1059,8 +1059,11 @@ impl Queue {
             return Next::Idle;
         };
         if let Some(next) = self.close_for_open_client() { return next; }
-        let _resident = match self.vm.enter_gpu(reg.as_ref().as_ref()) {
+        let _resident = match self.vm.enter_gpu(reg.as_ref().as_ref(), None) {
             Ok(lease) => lease,
+            /* The VM lent its ASID, so nothing is queued here (`idle_for_reclaim`). The next kick
+             * takes one again, which counts against its process, and starts this worker. */
+            Err(e) if e == ENOLINK => return Next::Idle,
             Err(e) => {
                 // Repopulating shmem can fail under sustained pressure.
                 // Resolve deferred fences and leave the VM closed for the

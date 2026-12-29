@@ -481,6 +481,13 @@ struct OwnedInitData {
     data: InitData,
 }
 
+/// `Firmware::asid_pick_state` on `spec`. Tier 3 firmware has neither the SKSM control ring nor
+/// graphs that name an ASID, whose state `sksm` reads: that ring's count stands still there, and
+/// the driver drains a VM before its ASID goes back, which leaves nothing to wait for.
+pub(crate) fn asid_pick_state_on(spec: &ChipSpec, sksm: impl FnOnce() -> (u64, u64)) -> (u64, u64) {
+    if spec.is_tier3() { (u64::MAX, 0) } else { sksm() }
+}
+
 struct QidPool {
     bitmap: [u64; 2], /* 128 QIDs: [0..32) and [64..96) render TA/FS pairs, [32..64) compute */
 }

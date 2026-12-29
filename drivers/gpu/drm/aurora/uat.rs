@@ -2741,6 +2741,8 @@ pub(crate) struct Uat {
     empty_ttb1_dma: u64,
     #[pin]
     asids: SpinLockIrq<AsidState>,
+    /// Submits that wait for an ASID which any VM without a HIGH queue could lend them.
+    pub(crate) asid_waiters: AtomicU32,
     pub(crate) tlbi_count: AtomicU64,
     pub(crate) tlbi_asid_count: AtomicU64,
     pub(crate) tlbi_barrier_count: AtomicU64,
@@ -3009,15 +3011,11 @@ impl Uat {
             }
         }
 
-        if spec.is_tier3() && mem_shared_l2.is_none() {
-            if !dev.is_null() {
-                // SAFETY: `dev` is live during probe.
-                let d: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
-                dev_err!(
-                    d,
-                    "Tier 3 UAT requires DT reserved memory-region \"shared-l2\"\n"
-                );
-            }
+        /* KUnit has no device, and gets an L2 table of its own below. */
+        if spec.is_tier3() && mem_shared_l2.is_none() && !dev.is_null() {
+            // SAFETY: `dev` is live during probe.
+            let d: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
+            dev_err!(d, "Tier 3 UAT requires DT reserved memory-region \"shared-l2\"\n");
             return Err(ENODEV);
         }
 
@@ -3125,6 +3123,7 @@ impl Uat {
                 ppl_ap_lock <- new_spinlock_irq!(()),
                 empty_ttb1_cpu,
                 empty_ttb1_dma,
+                asid_waiters: AtomicU32::new(0),
                 asids <- new_spinlock_irq!(AsidState {
                     bitmap,
                     generations: [0; MAX_ASIDS],
@@ -3669,6 +3668,14 @@ impl Uat {
             binding_wire_generation(g.incarnations[slot])
         };
         Ok((slot as u32, generation, binding))
+    }
+
+    /// The user ASIDs that VMs hold.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn taken_asids(&self) -> u64 {
+        let user = (self.spec.first_user_asid..=self.spec.last_user_asid)
+            .fold(0u64, |mask, asid| mask | (1u64 << asid));
+        self.asids.lock().bitmap & user
     }
 
     /// A command naming `asid`'s root goes to firmware: its incarnation is published, and the
