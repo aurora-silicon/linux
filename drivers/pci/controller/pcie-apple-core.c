@@ -9512,12 +9512,26 @@ struct apple_pcie_managed_state {
 	unsigned int delay;
 	u32 intmask;
 	u16 before;
-	bool pinned, removed, down;
+	bool before_valid, pinned, removed, down;
 };
 
 static bool apple_pcie_managed_order(unsigned int idx, u32 parked, u32 lost)
 {
 	return idx < 4 && parked == lost && parked == (BIT(idx) - 1);
+}
+
+static bool apple_pcie_managed_link_up_x1(u16 lnksta)
+{
+	return FIELD_GET(PCI_EXP_LNKSTA_NLW, lnksta) == 1 &&
+	       FIELD_GET(PCI_EXP_LNKSTA_CLS, lnksta) != 0;
+}
+
+static bool apple_pcie_managed_link_match(u16 before, u16 after, bool check_speed)
+{
+	if (!apple_pcie_managed_link_up_x1(before) ||
+	    !apple_pcie_managed_link_up_x1(after))
+		return false;
+	return !check_speed || !((before ^ after) & PCI_EXP_LNKSTA_CLS);
 }
 
 static int apple_pcie_managed_link(struct apple_pcie_port *port, struct pci_dev *rp,
@@ -9527,7 +9541,7 @@ static int apple_pcie_managed_link(struct apple_pcie_port *port, struct pci_dev 
 	struct apple_pcie *pcie = port->pcie;
 	struct pci_saved_state *prior = NULL;
 	u32 bit = BIT(port->idx), intmask;
-	u16 before, after = 0;
+	u16 before, live, after = 0;
 	int ret, undo;
 
 	guard(mutex)(&pcie->lock);
@@ -9571,8 +9585,14 @@ static int apple_pcie_managed_link(struct apple_pcie_port *port, struct pci_dev 
 	ret = state && port->idx ? 0 : apple_pcie_managed_routes(pcie, false);
 	if (ret)
 		return ret;
-	if (pcie_capability_read_word(rp, PCI_EXP_LNKSTA, &before) ||
-	    FIELD_GET(PCI_EXP_LNKSTA_NLW, before) != 1)
+	if (pcie_capability_read_word(rp, PCI_EXP_LNKSTA, &live) ||
+	    !apple_pcie_managed_link_up_x1(live))
+		return -ENOLINK;
+	/* Use the pre-detach D0 speed snapshot when present so a D3hot speed
+	 * downshift does not compare against the post-PERST# D0 link speed.
+	 */
+	before = state && state->before_valid ? state->before : live;
+	if (!apple_pcie_managed_link_up_x1(before))
 		return -ENOLINK;
 	ret = apple_dart_set_host_resumes(dart);
 	if (ret) {
@@ -9711,8 +9731,7 @@ restore:
 	if (!ret) {
 		ret = pcie->t6050_parked ? 0 : apple_pcie_managed_routes(pcie, true);
 		if (pcie_capability_read_word(rp, PCI_EXP_LNKSTA, &after) ||
-		    FIELD_GET(PCI_EXP_LNKSTA_NLW, after) != 1 ||
-		    (!warm && ((before ^ after) & PCI_EXP_LNKSTA_CLS)) ||
+		    !apple_pcie_managed_link_match(before, after, !warm) ||
 		    apple_pcie_links_live(pcie))
 			ret = -ENOLINK;
 		dev_dbg(pcie->dev, "link suspend port %d status %x -> %x routes and link %d\n",
@@ -9913,17 +9932,26 @@ static int apple_pcie_managed_pmcsr(u16 cmd, u16 csr, bool down, u16 *next)
 	return 0;
 }
 
+static bool apple_pcie_managed_d3hot_resets(u16 csr, bool down)
+{
+	return !down && (csr & PCI_PM_CTRL_STATE_MASK) == (__force u16)PCI_D3hot &&
+	       !(csr & PCI_PM_CTRL_NO_SOFT_RESET);
+}
+
 /* After removal the host owns the sole function and its config path.
  * The PCI core retains NO_D3 for normal operation and suspend-to-idle.
  * The link reset uses the same D3hot and PME handshake as the radio.
  */
 static int apple_pcie_managed_power(struct apple_pcie_port *port, struct pci_bus *bus,
-				  int pm, unsigned int delay, bool down)
+				  int pm, unsigned int delay, bool down, bool *soft_reset)
 {
 	u16 cmd, csr, value, mask = PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE;
+	bool resets;
 	u32 id;
 	int ret;
 
+	if (soft_reset)
+		*soft_reset = false;
 	if (pci_bus_read_config_dword(bus, 0, PCI_VENDOR_ID, &id) ||
 	    !apple_pcie_managed_endpoint(2, id, id >> 16) ||
 	    pci_bus_read_config_word(bus, 0, PCI_COMMAND, &cmd) ||
@@ -9933,15 +9961,34 @@ static int apple_pcie_managed_power(struct apple_pcie_port *port, struct pci_bus
 	ret = apple_pcie_managed_pmcsr(cmd, csr, down, &value);
 	if (ret || !((csr ^ value) & mask))
 		return ret;
+	resets = apple_pcie_managed_d3hot_resets(csr, down);
 	if (pci_bus_write_config_word(bus, 0, pm, value))
 		return -EIO;
 	msleep(delay);
 	dev_dbg(&bus->dev, "link suspend Ethernet before readback status %x debug %x\n",
 		 apple_pcie_port_readl(port, PORT_LINKSTS),
 		 readl(apple_pcie_t6050_dbi(port) + RC_T6050_PORT_DEBUG0));
-	if (pci_bus_read_config_word(bus, 0, pm, &csr) || PCI_POSSIBLE_ERROR(csr) ||
-	    ((csr ^ value) & mask))
+	if (resets) {
+		unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+
+		for (;;) {
+			if (!pci_bus_read_config_dword(bus, 0, PCI_VENDOR_ID, &id) &&
+			    apple_pcie_managed_endpoint(2, id, id >> 16) &&
+			    !pci_bus_read_config_word(bus, 0, pm, &csr) &&
+			    !PCI_POSSIBLE_ERROR(csr))
+				break;
+			if (time_after(jiffies, deadline))
+				return -EIO;
+			msleep(10);
+		}
+		if ((csr ^ value) & mask)
+			return -EIO;
+		if (soft_reset)
+			*soft_reset = true;
+	} else if (pci_bus_read_config_word(bus, 0, pm, &csr) ||
+		   PCI_POSSIBLE_ERROR(csr) || ((csr ^ value) & mask)) {
 		return -EIO;
+	}
 	dev_dbg(&bus->dev, "link suspend Ethernet PM readback %x\n", csr);
 	return 0;
 }
@@ -9954,33 +10001,84 @@ static bool apple_pcie_managed_nic_ready(u16 cmd, u16 pm, u16 status, u8 config)
 	       config != 0xff && !(config & BIT(1));
 }
 
+enum apple_pcie_managed_nic_decode {
+	APPLE_PCIE_NIC_DECODE_BAD = -1,
+	APPLE_PCIE_NIC_DECODE_READY = 0,
+	APPLE_PCIE_NIC_DECODE_RESTORE = 1,
+};
+
+static enum apple_pcie_managed_nic_decode
+apple_pcie_managed_nic_decode_state(bool enable, bool soft_reset, u16 cmd,
+				    u32 lo, u32 hi, pci_bus_addr_t addr)
+{
+	u32 want_lo = lower_32_bits(addr) | PCI_BASE_ADDRESS_MEM_TYPE_64;
+	u32 want_hi = upper_32_bits(addr);
+	bool bar_ok = lo == want_lo && hi == want_hi;
+
+	if (cmd & PCI_COMMAND_MASTER)
+		return APPLE_PCIE_NIC_DECODE_BAD;
+	if (enable)
+		return cmd == PCI_COMMAND_MEMORY && bar_ok ?
+		       APPLE_PCIE_NIC_DECODE_READY : APPLE_PCIE_NIC_DECODE_BAD;
+	if ((cmd & PCI_COMMAND_MEMORY) && bar_ok)
+		return APPLE_PCIE_NIC_DECODE_READY;
+	if (!(cmd & PCI_COMMAND_MEMORY) &&
+	    (bar_ok || (soft_reset && (lo == PCI_BASE_ADDRESS_MEM_TYPE_64 || !lo) && !hi)))
+		return APPLE_PCIE_NIC_DECODE_RESTORE;
+	return APPLE_PCIE_NIC_DECODE_BAD;
+}
+
 /*
  * r8169 inhibits L2 on interface start. Change only Rdy_to_L23 on the
  * detached function while BAR2 is still decoded, before entering D3hot.
  * An abort before the PME must undo the change before driver probe.
  */
 static int apple_pcie_managed_l23(struct pci_bus *bus, struct apple_pcie_managed_nic *nic,
-				int pm, bool enable)
+				int pm, bool enable, bool soft_reset)
 {
+	u32 want_lo = lower_32_bits(nic->addr) | PCI_BASE_ADDRESS_MEM_TYPE_64;
+	u32 want_hi = upper_32_bits(nic->addr);
+	enum apple_pcie_managed_nic_decode decode;
 	u32 id, lo, hi;
-	u16 cmd, csr, status;
+	u16 cmd, csr, status, orig_cmd = 0;
+	bool restore_cmd = false;
 	void __iomem *base;
 	u8 old, value, check;
 	int ret = -EIO;
 
 	if (pci_bus_read_config_dword(bus, 0, PCI_VENDOR_ID, &id) ||
 	    !apple_pcie_managed_endpoint(2, id, id >> 16) ||
-	    pci_bus_read_config_word(bus, 0, PCI_COMMAND, &cmd) || cmd != PCI_COMMAND_MEMORY ||
-	    pci_bus_read_config_word(bus, 0, pm, &csr) ||
+	    pci_bus_read_config_word(bus, 0, PCI_COMMAND, &cmd) ||
+	    pci_bus_read_config_word(bus, 0, pm, &csr) || PCI_POSSIBLE_ERROR(csr) ||
 	    (csr & (PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE)) ||
 	    pci_bus_read_config_word(bus, 0, nic->devsta, &status) ||
 	    pci_bus_read_config_dword(bus, 0, PCI_BASE_ADDRESS_2, &lo) ||
-	    pci_bus_read_config_dword(bus, 0, PCI_BASE_ADDRESS_3, &hi) ||
-	    lo != (lower_32_bits(nic->addr) | PCI_BASE_ADDRESS_MEM_TYPE_64) ||
-	    hi != upper_32_bits(nic->addr))
+	    pci_bus_read_config_dword(bus, 0, PCI_BASE_ADDRESS_3, &hi))
 		return -ENODEV;
-	if (!request_mem_region(nic->start, 0x100, "detached-ethernet"))
-		return -EBUSY;
+	decode = apple_pcie_managed_nic_decode_state(enable, soft_reset, cmd, lo, hi, nic->addr);
+	if (decode == APPLE_PCIE_NIC_DECODE_BAD)
+		return -ENODEV;
+	if (decode == APPLE_PCIE_NIC_DECODE_RESTORE) {
+		orig_cmd = cmd;
+		if ((lo != want_lo || hi != want_hi) &&
+		    (pci_bus_write_config_dword(bus, 0, PCI_BASE_ADDRESS_2, want_lo) ||
+		     pci_bus_write_config_dword(bus, 0, PCI_BASE_ADDRESS_3, want_hi)))
+			return -EIO;
+		if (pci_bus_write_config_word(bus, 0, PCI_COMMAND,
+					      orig_cmd | PCI_COMMAND_MEMORY))
+			return -EIO;
+		restore_cmd = true;
+		if (pci_bus_read_config_word(bus, 0, PCI_COMMAND, &cmd) ||
+		    pci_bus_read_config_dword(bus, 0, PCI_BASE_ADDRESS_2, &lo) ||
+		    pci_bus_read_config_dword(bus, 0, PCI_BASE_ADDRESS_3, &hi) ||
+		    (cmd & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)) != PCI_COMMAND_MEMORY ||
+		    lo != want_lo || hi != want_hi)
+			goto restore_cmd;
+	}
+	if (!request_mem_region(nic->start, 0x100, "detached-ethernet")) {
+		ret = -EBUSY;
+		goto restore_cmd;
+	}
 	base = ioremap(nic->start, 0x100);
 	if (!base)
 		goto release;
@@ -9989,6 +10087,10 @@ static int apple_pcie_managed_l23(struct pci_bus *bus, struct apple_pcie_managed
 		 old, status, enable);
 	if (old == 0xff || (enable && !apple_pcie_managed_nic_ready(cmd, csr, status, old)))
 		goto unmap;
+	if (!enable && !(old & BIT(1))) {
+		ret = 0;
+		goto unmap;
+	}
 	value = enable ? old | BIT(1) : old & ~BIT(1);
 	if (enable)
 		nic->changed = true;
@@ -10003,6 +10105,10 @@ unmap:
 	iounmap(base);
 release:
 	release_mem_region(nic->start, 0x100);
+restore_cmd:
+	if (restore_cmd &&
+	    pci_bus_write_config_word(bus, 0, PCI_COMMAND, orig_cmd) && !ret)
+		ret = -EIO;
 	return ret;
 }
 
@@ -10014,6 +10120,7 @@ static int apple_pcie_managed_check(struct apple_pcie_managed_state *st)
 	struct device *dart = st->dart;
 	struct apple_pcie_tunnel_use use = {};
 	struct pci_dev *ep;
+	u16 lnksta;
 
 	if (!list_is_singular(&bus->devices) || !list_empty(&bus->children) ||
 	    port->pcie->t6050_cold_lost || port->pcie->t6050_parked ||
@@ -10042,6 +10149,12 @@ static int apple_pcie_managed_check(struct apple_pcie_managed_state *st)
 		st->delay = max_t(unsigned int, ep->d3hot_delay, PCI_PM_D3HOT_WAIT);
 	}
 
+	if (pcie_capability_read_word(st->rp, PCI_EXP_LNKSTA, &lnksta) ||
+	    !apple_pcie_managed_link_up_x1(lnksta))
+		return -ENOLINK;
+	st->before = lnksta;
+	st->before_valid = true;
+
 	return 0;
 }
 
@@ -10060,9 +10173,9 @@ static int apple_pcie_managed_detach(struct apple_pcie_managed_state *st)
 	if (!list_empty(&bus->devices))
 		return -EBUSY;
 	if (pm)
-		ret = apple_pcie_managed_l23(bus, &st->nic, pm, true);
+		ret = apple_pcie_managed_l23(bus, &st->nic, pm, true, false);
 	if (pm && !ret)
-		ret = apple_pcie_managed_power(port, bus, pm, st->delay, true);
+		ret = apple_pcie_managed_power(port, bus, pm, st->delay, true, NULL);
 	return ret;
 }
 
@@ -10070,25 +10183,31 @@ static int apple_pcie_managed_rebind(struct apple_pcie_managed_state *st, bool r
 {
 	struct apple_pcie_port *port = st->port;
 	struct pci_bus *bus = st->rp->subordinate;
-	int pm = st->pm;
+	int pm = st->pm, undo = 0, ret;
 
 	if ((port->pcie->t6050_cold_lost & BIT(port->idx)) || READ_ONCE(port->link_failed))
 		return -ENOLINK;
 
 	if (pm) {
-		int undo = apple_pcie_managed_power(port, bus, pm, st->delay, false);
+		bool soft_reset = false;
 
+		undo = apple_pcie_managed_power(port, bus, pm, st->delay, false, &soft_reset);
 		if (undo)
 			return undo;
 		if (rollback && st->nic.changed) {
-			undo = apple_pcie_managed_l23(bus, &st->nic, pm, false);
-			if (undo)
-				return undo;
+			undo = apple_pcie_managed_l23(bus, &st->nic, pm, false, soft_reset);
+			if (!undo)
+				st->nic.changed = false;
+			else
+				dev_warn(&bus->dev,
+					 "link suspend Ethernet L23 rollback failed %d; rescanning\n",
+					 undo);
 		}
 	}
 
 	/* The PM freezer disables module requests until after device PM. */
-	return apple_sleep_defer_rescan(st->rp, BIT(0));
+	ret = apple_sleep_defer_rescan(st->rp, BIT(0));
+	return ret ?: undo;
 }
 
 
@@ -10378,10 +10497,10 @@ int apple_pcie_radio_managed_return(struct apple_pcie_radio_managed *t)
 }
 EXPORT_SYMBOL_GPL(apple_pcie_radio_managed_return);
 
-static bool apple_pcie_managed_owns_config(bool pinned, unsigned long parked,
+static bool apple_pcie_managed_owns_config(unsigned long parked,
 					 unsigned long blocked, unsigned int idx)
 {
-	return pinned && idx < 4 && (parked & blocked & BIT(idx));
+	return idx < 4 && (parked & blocked & BIT(idx));
 }
 
 static bool apple_pcie_managed_config_unavailable(struct pci_host_bridge *bridge,
@@ -10391,8 +10510,9 @@ static bool apple_pcie_managed_config_unavailable(struct pci_host_bridge *bridge
 
 	return pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 	       dev->bus == bridge->bus && !PCI_FUNC(dev->devfn) &&
-	       apple_pcie_managed_owns_config(pcie->managed_pinned, pcie->t6050_parked,
-					    pcie->t6050_cold_lost, PCI_SLOT(dev->devfn));
+	       apple_pcie_managed_owns_config(READ_ONCE(pcie->t6050_parked),
+					    READ_ONCE(pcie->t6050_cold_lost),
+					    PCI_SLOT(dev->devfn));
 }
 
 static void apple_pcie_managed_probe(struct apple_pcie *pcie)
