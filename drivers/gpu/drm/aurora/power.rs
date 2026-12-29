@@ -465,21 +465,38 @@ const CLPC_BUSY_LIFT_PERMILLE: u32 = 800;
 /// guarding heavy workloads against under-reporting from out-of-order pass retirements.
 const CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE: u32 = 500;
 
-/// Derive the graded light-effort floor (16.16 fixed-point, rounded up) from a
-/// raw OPP MHz table and performance-state index map: the frequency of the first
-/// state strictly above `base_pstate` divided by the top state's frequency.
+/// Maximum number of active OPP effort entries passed to the CLPC effort controller.
+pub(crate) const CLPC_EFFORT_TABLE_MAX: usize = 16;
+
+/// Derive the sorted active OPP effort table (16.16 fixed-point, ending at
+/// [`FULL_EFFORT`]) from a raw OPP MHz table and performance-state index map.
 ///
-/// Returns 0 (disabled) when the table lacks at least two ascending states above
-/// `base_pstate` or has invalid frequencies.
-pub(crate) fn clpc_light_effort(opp_freq_mhz: &[u32], states: &[u8], base_pstate: usize) -> u32 {
+/// The `base_pstate` entry is included (rounded down via `base * 0x10000 / top`
+/// so `(top * effort) >> 16 <= base` and firmware never rounds up into the next
+/// state) only when the base-to-active frequency jump is at least 50% (e.g.
+/// T6041's 338 -> 618 MHz gap). Intermediate active states round up
+/// (`freq * 0x10000 / top`) so `(top * effort) >> 16 == freq`, and the top
+/// state is [`FULL_EFFORT`] (`0x10000`).
+///
+/// Returns `(count, include_base)` where `count >= 2` is the number of entries
+/// written to `out` and `include_base` is `true` iff `out[0]` is an ultra-low
+/// `base_pstate` rung (enabling `opp01` entry/stay bounds and the 5.0 ms lift
+/// threshold for index `0`). Returns `(0, false)` when the table is malformed,
+/// non-monotonic, or lacks at least two ascending active states.
+pub(crate) fn clpc_effort_table(
+    opp_freq_mhz: &[u32],
+    states: &[u8],
+    base_pstate: usize,
+    out: &mut [u32; CLPC_EFFORT_TABLE_MAX],
+) -> (usize, bool) {
     let Some(active_state) = base_pstate.checked_add(1) else {
-        return 0;
+        return (0, false);
     };
     if base_pstate
         .checked_add(2)
         .is_none_or(|min_len| states.len() <= min_len)
     {
-        return 0;
+        return (0, false);
     }
     let freq_at = |state: usize| -> Option<u64> {
         let idx = usize::from(*states.get(state)?);
@@ -490,62 +507,59 @@ pub(crate) fn clpc_light_effort(opp_freq_mhz: &[u32], states: &[u8], base_pstate
         freq_at(active_state),
         freq_at(states.len() - 1),
     ) else {
-        return 0;
+        return (0, false);
     };
-    if active == 0 || active <= base || active >= top {
-        return 0;
+    if base == 0 || active <= base || active >= top {
+        return (0, false);
     }
-    let effort = active.saturating_mul(u64::from(FULL_EFFORT)).div_ceil(top);
-    if effort == 0 || effort >= u64::from(FULL_EFFORT) {
-        0
+    let include_base = active.saturating_sub(base) >= base.div_ceil(2);
+    let start_state = if include_base {
+        base_pstate
     } else {
-        effort as u32
+        active_state
+    };
+    let count = states.len() - start_state;
+    if !(2..=CLPC_EFFORT_TABLE_MAX).contains(&count) {
+        return (0, false);
     }
-}
 
-/// Derive the ultra-light base-state effort floor (16.16 fixed-point, rounded
-/// down) from a raw OPP MHz table and performance-state index map: the
-/// `base_pstate` frequency divided by the top state's frequency.
-///
-/// Rounding down (`base * 0x10000 / top`) ensures `(top * effort) >> 16 <= base`
-/// so firmware selects `base_pstate` (`opp01`, 338 MHz on T6041 -> `0x36d5`)
-/// without rounding up into the next state (`opp02`), while staying non-zero
-/// while active so `effort_value == 0` unambiguously marks idle-cleared effort.
-///
-/// Returns 0 (disabled) when `clpc_light_effort()` is disabled or the
-/// base-to-active frequency jump is below 50%.
-pub(crate) fn clpc_ultra_light_effort(
-    opp_freq_mhz: &[u32],
-    states: &[u8],
-    base_pstate: usize,
-) -> u32 {
-    let light = clpc_light_effort(opp_freq_mhz, states, base_pstate);
-    if light == 0 {
-        return 0;
+    let mut prev_freq = 0u64;
+    let mut prev_effort = 0u32;
+    let mut n = 0usize;
+    for state in start_state..states.len() {
+        let Some(freq) = freq_at(state) else {
+            return (0, false);
+        };
+        if freq <= prev_freq || freq > top {
+            return (0, false);
+        }
+        let effort = if state == states.len() - 1 {
+            FULL_EFFORT
+        } else if state == base_pstate {
+            let e = freq.saturating_mul(u64::from(FULL_EFFORT)) / top;
+            if e == 0 || e >= u64::from(FULL_EFFORT) {
+                return (0, false);
+            }
+            e as u32
+        } else {
+            let e = freq.saturating_mul(u64::from(FULL_EFFORT)).div_ceil(top);
+            if e == 0 || e >= u64::from(FULL_EFFORT) {
+                return (0, false);
+            }
+            e as u32
+        };
+        if effort <= prev_effort {
+            return (0, false);
+        }
+        out[n] = effort;
+        n += 1;
+        prev_freq = freq;
+        prev_effort = effort;
     }
-    let Some(active_state) = base_pstate.checked_add(1) else {
-        return 0;
-    };
-    let freq_at = |state: usize| -> Option<u64> {
-        let idx = usize::from(*states.get(state)?);
-        Some(u64::from(*opp_freq_mhz.get(idx)?))
-    };
-    let (Some(base), Some(active), Some(top)) = (
-        freq_at(base_pstate),
-        freq_at(active_state),
-        freq_at(states.len() - 1),
-    ) else {
-        return 0;
-    };
-    if base == 0 || active.saturating_sub(base) < base.div_ceil(2) {
-        return 0;
+    if n < 2 || out[n - 1] != FULL_EFFORT {
+        return (0, false);
     }
-    let effort = base.saturating_mul(u64::from(FULL_EFFORT)) / top;
-    if effort == 0 || effort >= u64::from(light) {
-        0
-    } else {
-        effort as u32
-    }
+    (n, include_base)
 }
 
 /// Action to apply to the CLPC GPU busy-share input strictly outside `classic_power.lock()`.

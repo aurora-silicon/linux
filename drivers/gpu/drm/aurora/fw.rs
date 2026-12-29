@@ -614,8 +614,9 @@ pub(crate) struct Firmware {
     m5_effort_fast: power::M5EffortFastpath,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
-    clpc_light_effort: AtomicU32,
-    clpc_ultra_light_effort: AtomicU32,
+    clpc_effort_table: [AtomicU32; power::CLPC_EFFORT_TABLE_MAX],
+    clpc_effort_count: AtomicU32,
+    clpc_effort_base_bounded: AtomicBool,
     clpc_compute_only_until: AtomicU64,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
     #[pin]

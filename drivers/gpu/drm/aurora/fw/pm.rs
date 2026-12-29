@@ -1254,10 +1254,19 @@ impl Firmware {
                 if !pol.is_null() {
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(region_c_effort_offset(self.spec)) };
-                    shim::clpc_set_light_effort(
+                    let mut effort_table = [0u32; power::CLPC_EFFORT_TABLE_MAX];
+                    let effort_count = self
+                        .clpc_effort_count
+                        .load(Ordering::Acquire)
+                        .min(power::CLPC_EFFORT_TABLE_MAX as u32);
+                    let base_bounded = self.clpc_effort_base_bounded.load(Ordering::Relaxed);
+                    for i in 0..(effort_count as usize) {
+                        effort_table[i] = self.clpc_effort_table[i].load(Ordering::Relaxed);
+                    }
+                    shim::clpc_set_effort_table(
                         cur.raw(),
-                        self.clpc_light_effort.load(Ordering::Acquire),
-                        self.clpc_ultra_light_effort.load(Ordering::Acquire),
+                        &effort_table[..(effort_count as usize)],
+                        base_bounded,
                     );
                     shim::clpc_set_effort(
                         cur.raw(),

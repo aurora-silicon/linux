@@ -2256,38 +2256,53 @@ mod suite {
         const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
         const US: u64 = HZ / 1_000_000;
 
-        // T6041 OPP table: base 338 MHz (state 1), active 618 MHz (state 2), top 1578 MHz.
+        // T6041 OPP table: 10 active states from opp01 (338 MHz) through opp15 (1578 MHz).
         let t6041_opps = [
             0, 338, 618, 796, 924, 952, 1056, 1062, 1182, 1182, 1312, 1242, 1380, 1326, 1470, 1578,
         ];
         let t6041_states = [0u8, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15];
+        let mut table = [0u32; power::CLPC_EFFORT_TABLE_MAX];
+        let (n, base_bounded) =
+            power::clpc_effort_table(&t6041_opps, &t6041_states, 1, &mut table);
         eqs!(
-            power::clpc_light_effort(&t6041_opps, &t6041_states, 1) => 0x6443,
-            power::clpc_ultra_light_effort(&t6041_opps, &t6041_states, 1) => 0x36d5
+            n => 10,
+            base_bounded => true,
+            &table[..n] => &[
+                0x36d5, 0x6443, 0x8123, 0x95e7, 0xab51,
+                0xbfc2, 0xd4d9, 0xdfe1, 0xee7b, 0x10000,
+            ]
         );
-        // Ultra-light effort rounds down so firmware never rounds up into opp02 (618 MHz).
-        assert!((1578u64 * 0x36d5) >> 16 <= 338);
+        // Base OPP rounds down (<= 338 MHz); active OPPs round up (exact MHz after >> 16).
+        assert!((1578u64 * u64::from(table[0])) >> 16 <= 338);
+        let expected_mhz = [618u64, 796, 924, 1056, 1182, 1312, 1380, 1470, 1578];
+        for (&eff, &mhz) in table[1..n].iter().zip(expected_mhz.iter()) {
+            eqs!((1578u64 * u64::from(eff)) >> 16 => mhz);
+        }
 
-        // Fine-rung table (338 -> 492 MHz, < 50% jump) disables ultra-light cleanly.
+        // Fine-rung table (338 -> 492 MHz, < 50% jump) omits base OPP cleanly and
+        // marks `base_bounded = false` so index 0 is treated as a normal active rung.
         let fine_opps = [
             0, 338, 492, 618, 796, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338, 1326, 1470,
         ];
+        let (n_fine, fine_bounded) =
+            power::clpc_effort_table(&fine_opps, &t6041_states, 1, &mut table);
         eqs!(
-            power::clpc_light_effort(&fine_opps, &t6041_states, 1) => 0x55af,
-            power::clpc_ultra_light_effort(&fine_opps, &t6041_states, 1) => 0
+            n_fine => 9,
+            fine_bounded => false,
+            table[0] => 0x55af,
+            table[n_fine - 1] => 0x10000
         );
 
-        // Short, flat, or malformed tables disable light and ultra-light effort cleanly (return 0).
+        // Short, flat, non-monotonic, or malformed tables disable continuous effort (return (0, false)).
         eqs!(
-            power::clpc_light_effort(&t6041_opps, &[0, 1, 2], 1) => 0,
-            power::clpc_light_effort(&[0, 338, 338, 1578], &[0, 1, 2, 3], 1) => 0,
-            power::clpc_light_effort(&[0, 338, 1578, 1578], &[0, 1, 2, 3], 1) => 0,
-            power::clpc_light_effort(&[0, 338, 618], &[0, 1, 2, 3], 1) => 0,
-            power::clpc_ultra_light_effort(&t6041_opps, &[0, 1, 2], 1) => 0,
-            power::clpc_ultra_light_effort(&[0, 0, 618, 1578], &[0, 1, 2, 3], 1) => 0,
-            power::clpc_ultra_light_effort(&[0, 338, 338, 1578], &[0, 1, 2, 3], 1) => 0,
-            power::clpc_ultra_light_effort(&[0, 338, 1578, 1578], &[0, 1, 2, 3], 1) => 0,
-            power::clpc_ultra_light_effort(&[0, 338, 618], &[0, 1, 2, 3], 1) => 0
+            power::clpc_effort_table(&t6041_opps, &[0, 1, 2], 1, &mut table) => (0, false),
+            power::clpc_effort_table(&[0, 0, 618, 1578], &[0, 1, 2, 3], 1, &mut table) => (0, false),
+            power::clpc_effort_table(&[0, 338, 338, 1578], &[0, 1, 2, 3], 1, &mut table) => (0, false),
+            power::clpc_effort_table(&[0, 338, 1578, 1578], &[0, 1, 2, 3], 1, &mut table) => (0, false),
+            power::clpc_effort_table(
+                &[0, 338, 900, 700, 1578], &[0, 1, 2, 3, 4], 1, &mut table,
+            ) => (0, false),
+            power::clpc_effort_table(&[0, 338, 618], &[0, 1, 2, 3], 1, &mut table) => (0, false)
         );
 
         // Paced 120 Hz video (8.33 ms gaps > 2 ms max_refill) must not trigger force_full.

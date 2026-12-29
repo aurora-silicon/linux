@@ -417,8 +417,9 @@ impl Firmware {
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
                 m5_effort_fast: power::M5EffortFastpath::new(),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
-                clpc_light_effort: AtomicU32::new(0),
-                clpc_ultra_light_effort: AtomicU32::new(0),
+                clpc_effort_table: [const { AtomicU32::new(0) }; power::CLPC_EFFORT_TABLE_MAX],
+                clpc_effort_count: AtomicU32::new(0),
+                clpc_effort_base_bounded: AtomicBool::new(false),
                 clpc_compute_only_until: AtomicU64::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
@@ -757,24 +758,31 @@ impl Firmware {
         self.store_opp_mhz(v26::V26B123_PERF_STATES, |i| {
             if i == 0 { 0 } else { cal_chip.opp_freq_mhz[usize::from(cal_chip.states_a[i])] }
         });
-        // Derive graded light and ultra-light effort floors from the DT OPP table on
-        // SKSM 26B123 chips: `clpc_light_effort()` and `clpc_ultra_light_effort()`
-        // derive eligibility directly from the table's base-to-active spacing.
-        let (light_effort, ultra_light_effort) = if self.spec.is_sksm_v26b123() {
-            (
-                power::clpc_light_effort(&cal_chip.opp_freq_mhz, &cal_chip.states_a, 1),
-                power::clpc_ultra_light_effort(&cal_chip.opp_freq_mhz, &cal_chip.states_a, 1),
+        // Derive the active OPP effort table from the DT OPP table on SKSM 26B123 chips.
+        // `clpc_effort_table()` derives eligibility and whether index 0 is an ultra-low
+        // base rung (`base_bounded`) directly from the table's base-to-active spacing.
+        let mut effort_table = [0u32; power::CLPC_EFFORT_TABLE_MAX];
+        let (effort_count, base_bounded) = if self.spec.is_sksm_v26b123() {
+            power::clpc_effort_table(
+                &cal_chip.opp_freq_mhz,
+                &cal_chip.states_a,
+                1,
+                &mut effort_table,
             )
         } else {
-            (0, 0)
+            (0, false)
         };
-        self.clpc_light_effort.store(light_effort, Ordering::Release);
-        self.clpc_ultra_light_effort
-            .store(ultra_light_effort, Ordering::Release);
+        for (slot, &val) in self.clpc_effort_table.iter().zip(effort_table.iter()) {
+            slot.store(val, Ordering::Relaxed);
+        }
+        self.clpc_effort_base_bounded
+            .store(base_bounded, Ordering::Relaxed);
+        self.clpc_effort_count
+            .store(effort_count as u32, Ordering::Release);
         self.classic_power
             .lock()
             .clpc_busy
-            .set_idle_reset_below_top(light_effort != 0);
+            .set_idle_reset_below_top(effort_count != 0);
         let fill_aux = |out: &mut [v26::V26b123Opp], freq: &[u32], volt: &[u32]| {
             for (i, slot) in out.iter_mut().enumerate() {
                 slot.freq_hz = u64::from(freq[i]) * 1_000_000;
