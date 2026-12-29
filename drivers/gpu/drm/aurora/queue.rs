@@ -5,7 +5,7 @@
 //! management, and direct Classic 27.2 / SKSM hardware dispatch.
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kernel::alloc::kvec::{InsertError, PushError};
 use kernel::bindings;
 use kernel::device::{Bound, Device};
@@ -165,6 +165,14 @@ fn retained_index(engine: usize, stamp: u64) -> usize {
     stamp as usize % depth
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SiblingDrop {
+    #[default]
+    None,
+    Idle,
+    Pressure,
+}
+
 struct QueueInner {
     cons_bytes: u32,
     own_compute: OwnCompute,
@@ -181,8 +189,8 @@ struct QueueInner {
     render_sibling_claimed: bool,
     /// When this queue last placed a render on its second render pair (or built it).
     render_sibling_used_ns: u64,
-    /// Give the second render pair back at the next kick (`G17pPairPolicy::Gated`): it sat idle.
-    render_sibling_drop: bool,
+    /// Give the second render pair back at the next kick (idle timeout or pool pressure).
+    render_sibling_drop: SiblingDrop,
     /// Renders placed on the current second render pair since it was built.
     render_sibling_renders: u32,
     /// Idle give-backs in a row of second pairs that took few renders
@@ -371,7 +379,7 @@ impl QueueInner {
         self.render_order[1] = 0;
         self.forget_live(1, pairs);
         self.render_log.clear_pair(1);
-        self.render_sibling_drop = false;
+        self.render_sibling_drop = SiblingDrop::None;
         unused
     }
     fn render_graph(&mut self, pair: usize) -> Result<&mut SksmRenderGraph> {
@@ -874,7 +882,7 @@ impl Queue {
                     comp_seq: 0, sksm_render: None, render_sibling: None, sibling_backoff_until: 0,
                     render_sibling_backoff_until: 0,
                     render_sibling_claimed: false,
-                    render_sibling_used_ns: 0, render_sibling_drop: false,
+                    render_sibling_used_ns: 0, render_sibling_drop: SiblingDrop::None,
                     render_sibling_renders: 0, render_sibling_drop_streak: 0,
                     render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,

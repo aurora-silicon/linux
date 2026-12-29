@@ -440,17 +440,7 @@ mod suite {
         two.clear_pair(1);
         eqs!(two.newest_live(1, 0) => None, two.through(4, 1) => Through::Nothing,
             two.newest_live(0, 1) => Some(mk(3, 0, 103)));
-        use crate::queue::{
-            g17p_pair_policy, g17p_partial_guard, set_g17p_pair_policy, wider_prefix,
-            G17pPairPolicy,
-        };
-        eqs!(g17p_pair_policy() => G17pPairPolicy::Gated, set_g17p_pair_policy(0).is_err() => true,
-            set_g17p_pair_policy(5).is_err() => true);
-        for (v, want, guard) in [(1, G17pPairPolicy::One, true), (3, G17pPairPolicy::Eager, true),
-            (4, G17pPairPolicy::Gated, false), (2, G17pPairPolicy::Gated, true)] {
-            eqs!(set_g17p_pair_policy(v).is_ok() => true, g17p_pair_policy() => want,
-                g17p_partial_guard() => guard);
-        }
+        use crate::queue::wider_prefix;
         eqs!(wider_prefix(0, 0, 9) => 0, wider_prefix(0, 3, 9) => 3, wider_prefix(4, 0, 9) => 4,
             wider_prefix(4, 2, 9) => 2, wider_prefix(1, 5, 9) => 1, wider_prefix(9, 2, 9) => 9,
             wider_prefix(3, 12, 9) => 12);

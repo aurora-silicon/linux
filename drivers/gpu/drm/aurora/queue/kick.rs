@@ -1375,9 +1375,9 @@ impl Queue {
                             g.forget_live(1, pairs);
                         }
                         if !self.spec.is_m5_family() {
-                            if let Some(dep) =
-                                self.g17p_missing_kick_wait(&g, cmd, is_compute, rend_pair)
-                            {
+                            if let Some(dep) = self.g17p_missing_kick_wait(
+                                &mut g, cmd, is_compute, rend_pair, replay.is_some(),
+                            ) {
                                 if !shim::fence_is_signaled(dep.raw()) {
                                     blocked = Some((ci, tmp_cons, Some(dep), KeepReason::Replay));
                                     continue 'cmds;

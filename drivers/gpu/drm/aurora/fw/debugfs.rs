@@ -6,30 +6,6 @@ use super::*;
 
 pub(super) struct CachedPoolView(pub(super) Arc<FwPool>);
 
-/// debugfs `drm-aurora/render_pairs`: how G17P queues of a GPU with two render pairs per queue
-/// use the second one ([`crate::queue::G17pPairPolicy`]): 1 one pair, 2 gated (default), 3 eager
-/// (claim whenever idle, place by load), 4 gated with fragment-only cross-pair fragment prefixes
-/// ([`crate::queue::g17p_partial_guard`]). Applies from the next render of every queue without a
-/// reboot; changes nothing where probe chose one pair.
-pub(super) struct RenderPairsKnob;
-
-impl kernel::debugfs::Writer for RenderPairsKnob {
-    fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
-        writeln!(f, "{}", crate::queue::g17p_pair_policy_raw())
-    }
-}
-
-impl kernel::debugfs::Reader for RenderPairsKnob {
-    fn read_from_slice(&self, reader: &mut kernel::uaccess::UserSliceReader) -> Result {
-        let mut buf = [0u8; 4];
-        let n = reader.len();
-        if n == 0 || n > buf.len() { return Err(EINVAL); }
-        reader.read_slice(&mut buf[..n])?;
-        let s = core::str::from_utf8(&buf[..n]).map_err(|_| EINVAL)?;
-        crate::queue::set_g17p_pair_policy(s.trim().parse::<u8>().map_err(|_| EINVAL)?)
-    }
-}
-
 impl kernel::debugfs::Writer for CachedPoolView {
     fn write(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         let s = self.0.inner.lock().stats;

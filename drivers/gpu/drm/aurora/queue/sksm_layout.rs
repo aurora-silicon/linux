@@ -353,10 +353,8 @@ pub(crate) struct G17pPairStats {
     pub(crate) place_prefix: AtomicU64,
     pub(crate) place_load: AtomicU64,
     pub(crate) ta_waits: AtomicU64,
-    pub(crate) fs_waits: AtomicU64,
     pub(crate) ta_prefix: AtomicU64,
     pub(crate) ta_overlap: AtomicU64,
-    pub(crate) ta_order: AtomicU64,
     pub(crate) ta_partial: AtomicU64,
     pub(crate) prefix_none: AtomicU64,
     pub(crate) prefix_ta_prev: AtomicU64,
@@ -378,10 +376,8 @@ pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
     place_prefix: AtomicU64::new(0),
     place_load: AtomicU64::new(0),
     ta_waits: AtomicU64::new(0),
-    fs_waits: AtomicU64::new(0),
     ta_prefix: AtomicU64::new(0),
     ta_overlap: AtomicU64::new(0),
-    ta_order: AtomicU64::new(0),
     ta_partial: AtomicU64::new(0),
     prefix_none: AtomicU64::new(0),
     prefix_ta_prev: AtomicU64::new(0),
@@ -395,12 +391,11 @@ pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
     sibling_unused: AtomicU64::new(0),
     sibling_no_demand: AtomicU64::new(0),
 };
-static G17P_PAIR1_SEEN: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn bump(a: &AtomicU64) { a.fetch_add(1, Ordering::Relaxed); }
 
 impl G17pPairStats {
-    pub(crate) fn rows(&self) -> [(&'static str, u64); 24] {
+    pub(crate) fn rows(&self) -> [(&'static str, u64); 21] {
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         [
             ("render_pair0_kicks", ld(&self.kicks[0])), ("render_pair1_kicks", ld(&self.kicks[1])),
@@ -409,10 +404,8 @@ impl G17pPairStats {
             ("render_pair_place_prefix", ld(&self.place_prefix)),
             ("render_pair_place_load", ld(&self.place_load)),
             ("render_pair_ta_waits", ld(&self.ta_waits)),
-            ("render_pair_fs_waits", ld(&self.fs_waits)),
             ("render_pair_ta_prefix", ld(&self.ta_prefix)),
             ("render_pair_ta_overlap", ld(&self.ta_overlap)),
-            ("render_pair_ta_order", ld(&self.ta_order)),
             ("render_pair_ta_partial", ld(&self.ta_partial)),
             ("render_prefix_none", ld(&self.prefix_none)),
             ("render_prefix_ta_prev", ld(&self.prefix_ta_prev)),
@@ -425,15 +418,11 @@ impl G17pPairStats {
             ("render_pair_sibling_dropped", ld(&self.sibling_dropped)),
             ("render_pair_sibling_unused", ld(&self.sibling_unused)),
             ("render_pair_sibling_no_demand", ld(&self.sibling_no_demand)),
-            ("render_pair_policy", u64::from(g17p_pair_policy_raw())),
         ]
     }
 
     pub(super) fn note_kick(&self, pair: usize) {
         if let Some(n) = self.kicks.get(pair) { bump(n); }
-        if pair == 1 && !G17P_PAIR1_SEEN.swap(true, Ordering::Relaxed) {
-            pr_info!("first render on the second render pair\n");
-        }
     }
 
     pub(super) fn note_prefix(&self, cmd: &DecodedCmd) {
@@ -449,58 +438,13 @@ impl G17pPairStats {
     }
 }
 
-/// How a G17P queue of a GPU with two render pairs per queue uses its second pair (debugfs
-/// `drm-aurora/render_pairs`, read at each render, so a change applies without a reboot).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub(crate) enum G17pPairPolicy {
-    /// One pair: no queue claims a second pair, and idle second pairs are given back.
-    One = 1,
-    /// Two pairs (default): demand-driven claim under sustained heavy renders and pool room,
-    /// prefix-aware placement, idle give-back with doubling backoff.
-    Gated = 2,
-    /// Eager: claim whenever the first pair is idle, place by load. For A/B only.
-    Eager = 3,
-}
-
-static G17P_PAIR_POLICY: AtomicU8 = AtomicU8::new(G17pPairPolicy::Gated as u8);
-
-/// Policy 4: [`G17pPairPolicy::Gated`] without the tiling partial-render wait on fragment
-/// prefixes ([`g17p_partial_guard`]). For A/B only.
-pub(crate) const G17P_PAIR_POLICY_FRAG_ONLY: u8 = 4;
-
-pub(crate) fn g17p_pair_policy() -> G17pPairPolicy {
-    match G17P_PAIR_POLICY.load(Ordering::Relaxed) {
-        1 => G17pPairPolicy::One,
-        3 => G17pPairPolicy::Eager,
-        _ => G17pPairPolicy::Gated,
-    }
-}
-
-pub(crate) fn g17p_pair_policy_raw() -> u8 { G17P_PAIR_POLICY.load(Ordering::Relaxed) }
-
-/// Whether a render's tiling also waits for the other pair's fragment work its fragment prefix
-/// names, keeping partial renders ordered behind that fragment work.
-pub(crate) fn g17p_partial_guard() -> bool {
-    g17p_pair_policy_raw() != G17P_PAIR_POLICY_FRAG_ONLY
-}
-
-pub(crate) fn set_g17p_pair_policy(v: u8) -> Result {
-    if !(1..=G17P_PAIR_POLICY_FRAG_ONLY).contains(&v) { return Err(EINVAL); }
-    G17P_PAIR_POLICY.store(v, Ordering::Relaxed);
-    Ok(())
-}
-
-/// How long a G17P second render pair may sit idle before it is given back, with its render
-/// pool ([`G17pPairPolicy::Gated`]).
+/// How long a G17P second render pair may sit idle before it is given back, with its render pool.
 pub(crate) const G17P_SIBLING_IDLE_NS: u64 = 250_000_000;
 
 /// What a render of a G17P queue with two render pairs waits for on the other pair.
 #[derive(Clone, Copy, Default)]
 pub(super) struct G17pCrossPair {
     pub(super) ta_fs: [Option<(u32, u64)>; 2],
-    pub(super) ta_ta: Option<(u32, u64)>,
-    pub(super) fs_fs: Option<(u32, u64)>,
     pub(super) other_stamp: Option<u64>,
 }
 
@@ -516,41 +460,78 @@ pub(crate) fn wider_prefix(a: u64, b: u64, rseq: u64) -> u64 {
 }
 
 /// The waits of `cmd` on `other_pair` ([`G17pCrossPair`]). Combines explicit tiling/fragment
-/// prefixes (with partial-render ordering when [`g17p_partial_guard`] holds) with live
+/// prefixes (keeping partial renders ordered behind `frag_prior_render` on the TA kick) with live
 /// attachment-overlap / omitted-attachment safety via [`hal200_fragment_wait`], and returns the
 /// latest depended-on stamp on `other_pair` for restart-replay producer tracking.
+pub(super) fn g17p_other_newest_stamp(
+    q: &Queue, g: &QueueInner, other_pair: usize, other_retired: u64,
+) -> Option<u64> {
+    g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp).or_else(|| {
+        let st = if other_pair == 0 {
+            q.render_stamp_slot.current_stamp()
+        } else {
+            g.render_sibling.as_ref()?.slot.current_stamp()
+        };
+        (st > other_retired).then_some(st)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn g17p_cross_pair_prefix(
+    render_log: &RenderLog, last: Option<(u32, u64)>,
+    other_newest_stamp: impl FnOnce() -> Option<u64>,
+    rseq: u64, back: u64, other_pair: usize, other_retired: u64, is_replay: bool,
+) -> Option<((u32, u64), Option<u64>)> {
+    let prior = rseq.saturating_sub(1);
+    if back == 0 || prior == 0 { return None; }
+    let target = if back >= rseq { prior } else { rseq - back };
+    if target == 0 { return None; }
+    match render_log.through(target, other_pair) {
+        Through::At(m) if m.stamp <= other_retired => None,
+        Through::At(m) => fs_kick_through(last, Through::At(m)).map(|k| (k, Some(m.stamp))),
+        Through::Newest if is_replay => None,
+        Through::Newest => last.map(|k| (k, other_newest_stamp())),
+        Through::Nothing => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn g17p_fallback_cross_wait(
+    render_log: &RenderLog, last: Option<(u32, u64)>,
+    other_newest_stamp: impl FnOnce() -> Option<u64>,
+    rseq: u64, other_pair: usize, other_busy: bool, other_retired: u64, is_replay: bool,
+) -> (Option<(u32, u64)>, Option<u64>) {
+    let prior = rseq.saturating_sub(1);
+    if !other_busy || prior == 0 {
+        return (None, None);
+    }
+    if is_replay {
+        match render_log.through(prior, other_pair) {
+            Through::At(m) if m.stamp > other_retired => {
+                let kick = fs_kick_through(last, Through::At(m));
+                (kick, kick.map(|_| m.stamp))
+            }
+            _ => (None, None),
+        }
+    } else {
+        (last, last.and_then(|_| other_newest_stamp()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn g17p_cross_pair_waits(
     q: &Queue, g: &QueueInner, cmd: &DecodedCmd, other_pair: usize, other_busy: bool,
-    other_retired: u64, fp: &Footprint,
+    other_retired: u64, is_replay: bool, fp: &Footprint,
 ) -> G17pCrossPair {
     let mut w = G17pCrossPair::default();
-    if !other_busy { return w; }
+    let prior = cmd.rseq.saturating_sub(1);
+    if !other_busy || prior == 0 { return w; }
     let last = g.last_fs_kick[other_pair];
-    let other_newest_stamp = || -> Option<u64> {
-        g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp).or_else(|| {
-            let st = if other_pair == 0 {
-                q.render_stamp_slot.current_stamp()
-            } else {
-                g.render_sibling.as_ref()?.slot.current_stamp()
-            };
-            (st > other_retired).then_some(st)
-        })
-    };
-    let through = |back: u64| -> Option<((u32, u64), Option<u64>)> {
-        match back {
-            0 => None,
-            b if b >= cmd.rseq => {
-                last.map(|k| (k, other_newest_stamp()))
-            }
-            b => match g.render_log.through(cmd.rseq - b, other_pair) {
-                Through::At(m) if m.stamp <= other_retired => None,
-                Through::At(m) => fs_kick_through(last, Through::At(m)).map(|k| (k, Some(m.stamp))),
-                Through::Newest => {
-                    last.map(|k| (k, other_newest_stamp()))
-                }
-                Through::Nothing => None,
-            },
-        }
+    let through = |back: u64| {
+        g17p_cross_pair_prefix(
+            &g.render_log, last, || g17p_other_newest_stamp(q, g, other_pair, other_retired),
+            cmd.rseq, back, other_pair, other_retired, is_replay,
+        )
     };
     let mut note_stamp = |st: Option<u64>| {
         if let Some(st) = st {
@@ -558,9 +539,9 @@ pub(super) fn g17p_cross_pair_waits(
         }
     };
     let ta_only = through(cmd.render.ta_prior_render);
-    let ta_pref = if g17p_partial_guard() {
-        through(wider_prefix(cmd.render.ta_prior_render, cmd.render.frag_prior_render, cmd.rseq))
-    } else { ta_only };
+    let ta_pref = through(wider_prefix(
+        cmd.render.ta_prior_render, cmd.render.frag_prior_render, cmd.rseq,
+    ));
     if let Some((kick, st)) = ta_pref {
         w.ta_fs[0] = Some(kick);
         note_stamp(st);
@@ -569,30 +550,19 @@ pub(super) fn g17p_cross_pair_waits(
     if let Some(live) = g.render_live.as_ref() {
         let depth = render_depth(false, q.render_pairs);
         if let Some(other_live) = live.get(other_pair * depth..(other_pair + 1) * depth) {
-            if let Some((kick, stamp)) = hal200_fragment_wait(other_live, other_retired, 0, fp) {
+            if let Some((kick, stamp)) =
+                hal200_fragment_wait(other_live, other_retired, 0, prior, fp)
+            {
                 w.ta_fs[1] = Some(kick);
                 note_stamp(Some(stamp));
             }
         }
     }
-    if let Some((kick, st)) = through(cmd.render.frag_prior_render) {
-        w.fs_fs = Some(kick);
-        note_stamp(st);
-    }
-    if w.ta_fs[0].is_none() {
-        let ta_qid = match other_pair {
-            0 => g.sksm_render.as_ref().map(|sr| sr.ta_qid),
-            _ => g.render_sibling.as_ref().map(|sib| sib.graph.ta_qid),
-        };
-        w.ta_ta = w.fs_fs.zip(ta_qid).map(|((_, ts), qid)| (qid, ts));
-    }
     let s = &G17P_PAIR_STATS;
     if w.ta_fs[0].is_some() { bump(&s.ta_prefix); }
     if partial { bump(&s.ta_partial); }
     if w.ta_fs[1].is_some() { bump(&s.ta_overlap); }
-    if w.ta_ta.is_some() { bump(&s.ta_order); }
     if w.ta_fs.iter().any(Option::is_some) { bump(&s.ta_waits); }
-    if w.fs_fs.is_some() { bump(&s.fs_waits); }
     w
 }
 

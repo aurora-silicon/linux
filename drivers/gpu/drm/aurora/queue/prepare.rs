@@ -397,7 +397,13 @@ impl Queue {
             }
             (g.cons_bytes, g.ring_vmap_ptr, core::mem::take(&mut g.render_sibling_drop))
         };
-        if drop_sibling { self.drop_idle_render_sibling(None); }
+        match drop_sibling {
+            SiblingDrop::None => {}
+            SiblingDrop::Idle => { self.drop_idle_render_sibling(None); }
+            SiblingDrop::Pressure => {
+                self.drop_idle_render_sibling(Some(RENDER_SIBLING_BACKOFF_NS));
+            }
+        }
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
         // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
         let ring_view =

@@ -499,8 +499,7 @@ impl VaArena {
 
     /// Bytes not allocated.
     pub(crate) fn free_bytes(&self) -> u64 {
-        let used: u64 = self.used.iter().map(|&(s, e)| e - s).sum();
-        self.bytes().saturating_sub(used)
+        self.bytes().saturating_sub(self.used_bytes())
     }
 
     /// Bytes of the largest free range.

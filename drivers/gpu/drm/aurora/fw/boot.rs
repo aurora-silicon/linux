@@ -208,9 +208,6 @@ impl Firmware {
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
         let directory = kernel::debugfs::Dir::new(c"drm-aurora");
         let view = CachedPoolView(pool.clone());
-        let render_pairs = KBox::pin_init(
-            directory.read_write_file(c"render_pairs", RenderPairsKnob), GFP_KERNEL,
-        )?;
         let debugfs_state = DebugfsState::new(spec)?;
         let debugfs_files = create_debugfs_files(&directory, &debugfs_state)?;
         let progress = shim::Progress::new()?;
@@ -385,7 +382,6 @@ impl Firmware {
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
-                _render_pairs: render_pairs,
                 debugfs_state, _debugfs_files: debugfs_files,
                 pool, _sgx: sgx, _asc: asc, sgx_phys, sgx_base, sgx_size, asc_base, asc_size,
                 mbox_pri, mbox_sec, rtk_pri: AtomicU64::new(0), rtk_sec: AtomicU64::new(0),

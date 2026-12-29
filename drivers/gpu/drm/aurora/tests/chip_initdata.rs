@@ -1836,16 +1836,14 @@ mod suite {
             spec.render_pairs() => 1,
             spec.max_tile_buffer_bytes => 49152
         );
-        /* Two render pairs on the 32-core four-cluster part only; one with render_pairs=1,
-         * on the 40-core part, and on T6040. */
+        /* Two render pairs on the 32-core four-cluster part only; one on the 40-core part and
+         * on T6040. */
         let t6040 = ok!(chip::lookup_by_id(0x6040));
         eqs!(
-            spec.queue_render_pairs_for(4, 32, 0) => 2,
-            spec.queue_render_pairs_for(4, 32, 2) => 2,
-            spec.queue_render_pairs_for(4, 32, 1) => 1,
-            spec.queue_render_pairs_for(4, 40, 0) => 1,
-            spec.queue_render_pairs_for(2, 16, 0) => 1,
-            t6040.queue_render_pairs_for(2, 20, 0) => 1
+            spec.queue_render_pairs(4, 32) => 2,
+            spec.queue_render_pairs(4, 40) => 1,
+            spec.queue_render_pairs(2, 16) => 1,
+            t6040.queue_render_pairs(2, 20) => 1
         );
         checks!(
             spec.has_flag(chip::CHIP_F_RENDER_ATTACHMENTS),

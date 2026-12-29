@@ -121,11 +121,17 @@ mod render_overlap_tests {
         live[depth + 1] = at(1, 2, 9, f);
         live[depth + 2] = at(2, 3, 9, f);
         let wait = |p: usize, retired, prefix, f: &Footprint| {
-            hal200_fragment_wait(&live[p * depth..(p + 1) * depth], retired, prefix, f)
+            hal200_fragment_wait(&live[p * depth..(p + 1) * depth], retired, prefix, 0, f)
                 .map(|(kick, _)| kick)
         };
         assert_eq!(wait(0, 0, 0, &f), None);
         assert_eq!(wait(1, 0, 2, &f), Some((9, 2)));
+        // `max_ord` excludes younger live renders on `other_pair` during replay.
+        assert_eq!(
+            hal200_fragment_wait(&live[depth..], 0, 0, 2, &f),
+            Some(((9, 1), 1)),
+        );
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, 1, &f), None);
         f.ranges.ranges[0] = (300, 400);
         f.objects.spans[0].object = 17;
         assert_eq!(wait(0, 0, 0, &f), Some((7, 1)));
@@ -134,28 +140,89 @@ mod render_overlap_tests {
         assert_eq!(wait(1, 1, 2, &f), None);
         f.ranges.count = 0;
         assert_eq!(wait(1, 1, 0, &f), Some((9, 2)));
+        assert_eq!(hal200_fragment_wait(&live[depth..], 1, 0, 2, &f), None);
         assert_eq!(wait(0, 1, 0, &f), None);
         live[depth + 2] = at(2, 3, 9, f);
         f.ranges.count = 1;
-        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, &f), Some(((9, 2), 2)));
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, 0, &f), Some(((9, 2), 2)));
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, 2, &f), None);
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 2, 2, &f), Some(((9, 1), 1)));
         clear_live_render_pair(&mut live, 1, 2);
-        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, &f), None);
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, 0, &f), None);
 
         // Reset clears old identities. Pair zero's replay publishes a new
         // stamp and kick before the next pair's TA resolves its waits.
         clear_live_render_pair(&mut live, 0, 2);
-        assert_eq!(hal200_fragment_wait(&live[..depth], 0, 1, &f), None);
+        assert_eq!(hal200_fragment_wait(&live[..depth], 0, 1, 0, &f), None);
         let new_stamp = depth as u64 + 1;
         live[1] = Some(LiveRender {
             stamp: new_stamp, seq: 4, ord: 1, fs_kick: (13, 900), footprint: f,
         });
         for prefix in [0, 1] {
             assert_eq!(
-                hal200_fragment_wait(&live[..depth], new_stamp - 1, prefix, &f),
+                hal200_fragment_wait(&live[..depth], new_stamp - 1, prefix, 0, &f),
                 Some(((13, 900), new_stamp)),
             );
         }
-        assert_eq!(hal200_fragment_wait(&live[..depth], new_stamp, 1, &f), None);
+        assert_eq!(hal200_fragment_wait(&live[..depth], new_stamp, 1, 0, &f), None);
+    }
+    #[test]
+    fn test_g17p_replay_cross_pair_bounds() {
+        let mut log = RenderLog::new().unwrap();
+        let mark = |seq, pair, kick, stamp| RenderMark { seq, pair, kick, stamp, initbm: false };
+        log.note(mark(2, 1, 200, 10));
+        log.note(mark(5, 1, 500, 14));
+        let last = Some((9, 500));
+
+        // Replayed rseq=1 has no prior renders even with a full-prefix sentinel.
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 1, u64::MAX, 1, 0, true),
+            None,
+        );
+        // Replayed rseq=4 with back >= rseq bounds to prior=3 (seq 2, stamp 10), not younger seq 5.
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 4, 10, 1, 0, true),
+            Some(((9, 200), Some(10))),
+        );
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 4, 10, 1, 10, true),
+            None,
+        );
+        // Fallback preserves `other_stamp` on normal submit and bounds by `rseq - 1` on replay.
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 6, 1, true, 0, false),
+            (last, Some(14)),
+        );
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 4, 1, true, 0, true),
+            (Some((9, 200)), Some(10)),
+        );
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 1, 1, true, 0, true),
+            (None, None),
+        );
+
+        // Once the render log overflows so `through()` returns `Through::Newest`, replay must not
+        // fall back to younger `last`, while a fresh submit keeps conservative wait + stamp.
+        for seq in 6..(RENDER_LOG as u64 + 10) {
+            log.note(mark(seq, 0, seq * 100, seq));
+        }
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 4, 10, 1, 0, true),
+            None,
+        );
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 4, 10, 1, 0, false),
+            Some(((9, 500), Some(14))),
+        );
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 4, 1, true, 0, true),
+            (None, None),
+        );
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 4, 1, true, 0, false),
+            (last, Some(14)),
+        );
     }
     #[test]
     fn test_upper_half_render_hazard() {

@@ -586,8 +586,6 @@ impl Queue {
         }
         struct RenderKickDeps {
             other_fs_kick: Option<(u32, u64)>,
-            cross_ta_ta: Option<(u32, u64)>,
-            cross_fs_fs: Option<(u32, u64)>,
             other_stamp: Option<u64>,
             hazards: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
             ta_comp: [(u32, u64, u64); COMPUTE_CHANNELS_MAX],
@@ -600,8 +598,6 @@ impl Queue {
         let is_m5_pre = self.spec.is_m5_family();
         let mut deps = RenderKickDeps {
             other_fs_kick: if other_busy { g.last_fs_kick[other_pair] } else { None },
-            cross_ta_ta: None,
-            cross_fs_fs: None,
             other_stamp: None,
             hazards: [None; RENDER_PAIRS_MAX],
             ta_comp: [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX],
@@ -617,16 +613,38 @@ impl Queue {
         let paired_hal200 = !is_m5_pre && !self.spec.is_classic() && self.render_pairs > 1;
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
+        fn apply_g17p_fallback_wait(
+            q: &Queue, g: &QueueInner, cmd: &DecodedCmd, other_pair: usize, other_busy: bool,
+            is_replay: bool, deps: &mut RenderKickDeps,
+        ) {
+            let other_retired = q.render_retired(g)[other_pair];
+            let (kick, stamp) = g17p_fallback_cross_wait(
+                &g.render_log,
+                g.last_fs_kick[other_pair],
+                || g17p_other_newest_stamp(q, g, other_pair, other_retired),
+                cmd.rseq, other_pair, other_busy, other_retired, is_replay,
+            );
+            deps.other_fs_kick = kick;
+            deps.other_stamp = stamp;
+        }
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
         fn resolve_render_hazards(
             q: &Queue, g: &mut QueueInner, cmd: &DecodedCmd, rend_pair: usize, other_pair: usize,
-            other_busy: bool, paired_hal200: bool, retired: u64, stamp_val: u64,
+            other_busy: bool, paired_hal200: bool, is_replay: bool, retired: u64, stamp_val: u64,
             deps: &mut RenderKickDeps,
         ) {
             if g.render_live.is_none() {
                 g.render_scratch_fp_valid = false;
+                if paired_hal200 {
+                    apply_g17p_fallback_wait(q, g, cmd, other_pair, other_busy, is_replay, deps);
+                }
                 return;
             }
             let Some(mut fp) = g.render_scratch_fp.take() else {
+                if paired_hal200 {
+                    apply_g17p_fallback_wait(q, g, cmd, other_pair, other_busy, is_replay, deps);
+                }
                 return;
             };
             let has_fp = if g.render_scratch_fp_valid {
@@ -645,7 +663,7 @@ impl Queue {
                 if paired_hal200 {
                     let other_retired = q.render_retired(g)[other_pair];
                     let cross = g17p_cross_pair_waits(
-                        q, g, cmd, other_pair, other_busy, other_retired, &fp,
+                        q, g, cmd, other_pair, other_busy, other_retired, is_replay, &fp,
                     );
                     deps.other_fs_kick = cross.ta_fs[0];
                     deps.hazards[other_pair] = match (cross.ta_fs[0], cross.ta_fs[1]) {
@@ -655,8 +673,6 @@ impl Queue {
                         }
                         (_, overlap) => overlap,
                     };
-                    deps.cross_ta_ta = cross.ta_ta;
-                    deps.cross_fs_fs = cross.fs_fs;
                     deps.other_stamp = cross.other_stamp;
                     G17P_PAIR_STATS.note_prefix(cmd);
                 } else if let Some(live) = g.render_live.as_ref() {
@@ -688,11 +704,13 @@ impl Queue {
                         }
                     }
                 }
+            } else if paired_hal200 {
+                apply_g17p_fallback_wait(q, g, cmd, other_pair, other_busy, is_replay, deps);
             }
             g.render_scratch_fp = Some(fp);
         }
         resolve_render_hazards(
-            self, g, cmd, rend_pair, other_pair, other_busy, paired_hal200,
+            self, g, cmd, rend_pair, other_pair, other_busy, paired_hal200, has_replay,
             rend_slot.retired_lockless(), stamp_val, &mut deps,
         );
         let (ta_log_through, frag_log_through) = if is_m5_pre {
@@ -1107,7 +1125,7 @@ impl Queue {
         ) {
             let is_m5 = sr.is_m5;
             let mut ta_deps = [(0u32, 0u64, 0u64);
-                2 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
+                1 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
             let mut ta_deps_len = 0usize;
             if let Some(wait_ts) = m5_order.ta_wait_ts {
                 ta_deps[ta_deps_len] = (sr.fs_qid, wait_ts, 2u64);
@@ -1115,10 +1133,6 @@ impl Queue {
             }
             if let (true, Some((oqid, ots))) = (prior_render, deps.other_fs_kick) {
                 ta_deps[ta_deps_len] = (oqid, ots, 2u64);
-                ta_deps_len += 1;
-            }
-            if let Some((tqid, tts)) = deps.cross_ta_ta {
-                ta_deps[ta_deps_len] = (tqid, tts, 1u64);
                 ta_deps_len += 1;
             }
             for (pair_i, &hazard) in deps.hazards.iter().enumerate() {
@@ -1177,16 +1191,12 @@ impl Queue {
             ke_off: usize, fs_desc_fw_va: u64, fs_desc_low_va: u64, qos_slot: u32,
             fs_rce: cmd::KickSlots, ancestor: Option<u64>, ray_scratch: bool,
         ) {
-            let mut fs_deps = [(0u32, 0u64, 0u64); 2 + COMPUTE_CHANNELS_MAX];
+            let mut fs_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX];
             fs_deps[0] = (sr.ta_qid, kick_ts, 1u64);
             for (i, dep) in deps.fs_comp[..usize::from(deps.fs_comp_n)].iter().enumerate() {
                 fs_deps[1 + i] = *dep;
             }
-            let mut fs_deps_len = 1 + usize::from(deps.fs_comp_n);
-            if let Some((oqid, ots)) = deps.cross_fs_fs {
-                fs_deps[fs_deps_len] = (oqid, ots, 3u64);
-                fs_deps_len += 1;
-            }
+            let fs_deps_len = 1 + usize::from(deps.fs_comp_n);
             let fs_parent_class = if j813 {
                 for dep in &mut fs_deps[..fs_deps_len] {
                     dep.2 = 1;
@@ -1563,8 +1573,7 @@ impl Queue {
         };
         let overlap = self.find_sksm_render_join(g, cmd);
         let g17p = !self.spec.is_m5_family();
-        let gated = g17p && g17p_pair_policy() != G17pPairPolicy::Eager;
-        let prefix = if overlap.is_none() && gated {
+        let prefix = if overlap.is_none() && g17p {
             self.g17p_prefix_pair(g, cmd)
         } else { None };
         let join = overlap.or(prefix);
@@ -1640,12 +1649,10 @@ impl Queue {
     /// G17P with two render pairs: the pair whose in-flight renders the prefix of `cmd` covers
     /// entirely, the one with the newest such render if both do.
     fn g17p_prefix_pair(&self, g: &QueueInner, cmd: &DecodedCmd) -> Option<usize> {
-        let back = match (cmd.render.ta_prior_render, cmd.render.frag_prior_render) {
-            (0, 0) => return None,
-            (a, 0) | (0, a) => a,
-            (a, b) => a.min(b),
-        };
-        let target = if back >= cmd.rseq { cmd.rseq.saturating_sub(1) } else { cmd.rseq - back };
+        let target = render_prefix_target(cmd);
+        if target == 0 {
+            return None;
+        }
         let retired = self.render_retired(g);
         let held = if g.render_sibling.is_some() { 2 } else { 1 };
         let mut best: Option<(u64, usize)> = None;
@@ -1657,9 +1664,53 @@ impl Queue {
         }
         best.map(|(_, pair)| pair)
     }
+    fn g17p_uncovered_overlap_fence(
+        &self, g: &mut QueueInner, cmd: &DecodedCmd, other_pair: usize, slot: &StampSlot,
+    ) -> Option<Fence> {
+        let prior = cmd.rseq.saturating_sub(1);
+        if prior == 0 {
+            return None;
+        }
+        let other_retired = slot.retired_lockless();
+        let depth = render_depth(false, self.render_pairs);
+        let has_live = g.render_live.as_ref().and_then(|live| {
+            live.get(other_pair * depth..(other_pair + 1) * depth)
+        }).is_some_and(|other_live| {
+            other_live.iter().flatten().any(|e| e.stamp > other_retired)
+        });
+        if slot.has_recovery_cancelled() || !has_live {
+            // `forget_live()` cleared `other_pair`'s footprints across a reset while
+            // `other_pair` still has in-flight renders, or an older recovery-cancelled
+            // render was cleared from `other_live` while a newer live render landed:
+            // bound the fallback by `cmd.rseq - 1` so a replayed older render never
+            // waits on a younger pending render on `other_pair`.
+            let through = g.render_log.through(prior, other_pair);
+            return g17p_uncovered_render_fence(slot, g.last_fs_kick[other_pair], through);
+        }
+        let Some(mut fp) = g.render_scratch_fp.take() else {
+            let through = g.render_log.through(prior, other_pair);
+            return g17p_uncovered_render_fence(slot, g.last_fs_kick[other_pair], through);
+        };
+        if !g.render_scratch_fp_valid {
+            if cmd.attachments.count != 0 {
+                fp.fill_in_vm(cmd, &self.vm);
+            } else {
+                fp.fill_empty(cmd.attachments);
+            }
+            g.render_scratch_fp_valid = true;
+        }
+        let wait = g.render_live.as_ref().and_then(|live| {
+            let other_live = live.get(other_pair * depth..(other_pair + 1) * depth)?;
+            hal200_fragment_wait(other_live, other_retired, 0, prior, &fp)
+        });
+        g.render_scratch_fp = Some(fp);
+        let (kick, stamp) = wait?;
+        g17p_uncovered_kick_fence(slot, g.last_fs_kick[other_pair], kick, stamp)
+    }
     #[inline(never)]
     pub(super) fn g17p_missing_kick_wait(
-        &self, g: &QueueInner, cmd: &DecodedCmd, is_compute: bool, rend_pair: usize,
+        &self, g: &mut QueueInner, cmd: &DecodedCmd, is_compute: bool, rend_pair: usize,
+        is_replay: bool,
     ) -> Option<Fence> {
         if is_compute {
             let target = ring::render_target(cmd)?;
@@ -1697,24 +1748,30 @@ impl Queue {
                 }
             }
         }
-        if self.render_pairs > 1 {
+        // Replayed renders already waited on their recorded cross-pair `producers` before
+        // entering the submit loop, and may be older than pending work on `other_pair`.
+        if self.render_pairs > 1 && !is_replay {
             let other_pair = 1 - rend_pair;
-            let prefix = render_prefix_target(cmd);
-            if prefix != 0 {
-                let slot = match other_pair {
-                    0 => Some(&self.render_stamp_slot),
-                    _ => g.render_sibling.as_ref().map(|sib| &sib.slot),
-                };
-                if let Some(slot) = slot {
-                    if (g.last_fs_kick[other_pair].is_none() || slot.has_recovery_cancelled())
-                        && self.render_busy(g, other_pair)
-                    {
+            let slot = match other_pair {
+                0 => Some(&self.render_stamp_slot),
+                _ => g.render_sibling.as_ref().map(|sib| &sib.slot),
+            };
+            if let Some(slot) = slot {
+                if (g.last_fs_kick[other_pair].is_none() || slot.has_recovery_cancelled())
+                    && self.render_busy(g, other_pair)
+                {
+                    let prefix = render_prefix_target(cmd);
+                    if prefix != 0 {
                         let through = g.render_log.through(prefix, other_pair);
                         if let Some(f) =
                             g17p_uncovered_render_fence(slot, g.last_fs_kick[other_pair], through)
                         {
                             return Some(f);
                         }
+                    }
+                    let slot = slot.clone();
+                    if let Some(f) = self.g17p_uncovered_overlap_fence(g, cmd, other_pair, &slot) {
+                        return Some(f);
                     }
                 }
             }
@@ -1769,14 +1826,17 @@ impl Queue {
         let own = &self.render_stamp_slot;
         pairs[0] = (own.in_flight(), g.render_order[0], own.sustained());
         let is_m5 = self.spec.is_m5_family();
-        let policy = if is_m5 { G17pPairPolicy::Eager } else { g17p_pair_policy() };
         let now = shim::timer_ns();
         if let Some(sib) = g.render_sibling.as_ref() {
             pairs[1] = (sib.slot.in_flight(), g.render_order[1], sib.slot.sustained());
-            if policy != G17pPairPolicy::Eager && pairs[1].0 == 0 && (policy == G17pPairPolicy::One
-                || now.saturating_sub(g.render_sibling_used_ns) >= G17P_SIBLING_IDLE_NS
-                || self.fw.g17p_pool_pressure_recent()) {
-                g.render_sibling_drop = true;
+            if !is_m5 && pairs[1].0 == 0 {
+                if self.fw.g17p_pool_pressure_recent() {
+                    g.render_sibling_drop = SiblingDrop::Pressure;
+                } else if g.render_sibling_drop != SiblingDrop::Pressure
+                    && now.saturating_sub(g.render_sibling_used_ns) >= G17P_SIBLING_IDLE_NS
+                {
+                    g.render_sibling_drop = SiblingDrop::Idle;
+                }
             }
         } else if is_m5 {
             if !from_kick {
@@ -1790,32 +1850,24 @@ impl Queue {
             {
                 g.render_sibling_claimed = self.try_claim_render_sibling();
             }
-        } else if !g.render_sibling_claimed && now >= g.render_sibling_backoff_until
-            && (policy == G17pPairPolicy::Gated || pairs[0].0 == 0) {
-            let want = match policy {
-                G17pPairPolicy::Eager => true,
-                G17pPairPolicy::One => false,
-                G17pPairPolicy::Gated if !from_kick => false,
-                G17pPairPolicy::Gated if !pairs[0].2 => {
-                    bump(&G17P_PAIR_STATS.sibling_light);
-                    false
-                }
-                G17pPairPolicy::Gated if !g17p_sibling_demand(
-                    pairs[0], render_depth(true, RENDER_PAIRS_MAX), join, burst,
-                ) => {
-                    bump(&G17P_PAIR_STATS.sibling_no_demand);
-                    false
-                }
-                G17pPairPolicy::Gated => {
-                    let room = self.g17p_sibling_room();
-                    if !room { bump(&G17P_PAIR_STATS.sibling_no_room); }
-                    room
-                }
+        } else if !g.render_sibling_claimed && now >= g.render_sibling_backoff_until && from_kick {
+            let want = if !pairs[0].2 {
+                bump(&G17P_PAIR_STATS.sibling_light);
+                false
+            } else if !g17p_sibling_demand(
+                pairs[0], render_depth(true, RENDER_PAIRS_MAX), join, burst,
+            ) {
+                bump(&G17P_PAIR_STATS.sibling_no_demand);
+                false
+            } else {
+                let room = self.g17p_sibling_room();
+                if !room { bump(&G17P_PAIR_STATS.sibling_no_room); }
+                room
             };
             if want { g.render_sibling_claimed = self.try_claim_render_sibling(); }
         }
-        let sibling_claimed = g.render_sibling_claimed && !g.render_sibling_drop
-            && policy != G17pPairPolicy::One;
+        let sibling_claimed =
+            g.render_sibling_claimed && g.render_sibling_drop == SiblingDrop::None;
         let held = usable_render_pairs(
             sibling_claimed,
             self.fw.first_graph_waits().load(Ordering::Acquire) != 0,

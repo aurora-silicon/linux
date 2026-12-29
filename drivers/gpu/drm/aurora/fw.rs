@@ -101,9 +101,7 @@ pub(crate) use self::debugfs::{
     m5_status_cfg_target_offsets, debugfs_effort_offset, debugfs_used_len, DebugfsBuffers,
 };
 pub(crate) use self::debugfs::region_c_effort_offset;
-use self::debugfs::{
-    CachedPoolView, DebugfsFiles, DebugfsState, RenderPairsKnob, create_debugfs_files,
-};
+use self::debugfs::{CachedPoolView, DebugfsState, DebugfsFiles, create_debugfs_files};
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::events::{
     decode_compute_record_control, WAIT_UTIL_MIN_BASE, SYNCOBJ_WAIT_HINT_SHORT_MS,
@@ -556,7 +554,6 @@ pub(crate) struct Firmware {
     ledger: Arc<crate::gem::Ledger>,
     #[pin]
     _cached_pool: kernel::debugfs::File<CachedPoolView>,
-    _render_pairs: Pin<KBox<kernel::debugfs::File<RenderPairsKnob>>>,
     debugfs_state: Arc<DebugfsState>,
     _debugfs_files: Pin<KBox<DebugfsFiles>>,
     pool: Arc<FwPool>,

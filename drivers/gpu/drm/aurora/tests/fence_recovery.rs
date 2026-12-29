@@ -1229,8 +1229,8 @@ mod suite {
     #[test] fn test_g17p_recovery_cancelled_producer_waits() {
         use kernel::dma_fence::RawDmaFence;
         use queue::{
-            g17p_uncovered_compute_fence, g17p_uncovered_render_fence, next_wait_gated,
-            CompThrough, ComputeMark, RenderMark, Through,
+            g17p_uncovered_compute_fence, g17p_uncovered_kick_fence, g17p_uncovered_render_fence,
+            next_wait_gated, CompThrough, ComputeMark, RenderMark, Through,
         };
         let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
         let rend = worker_slot!(29, worker);
@@ -1257,6 +1257,11 @@ mod suite {
                 => Some(f_r2.raw()),
             g17p_uncovered_render_fence(&rend, last_fs, Through::Newest).map(|f| f.raw())
                 => Some(f_r2.raw()),
+            g17p_uncovered_kick_fence(&rend, last_fs, (29, k1), s_r1).map(|f| f.raw()) => None,
+            g17p_uncovered_kick_fence(&rend, last_fs, (29, k2), s_r2).map(|f| f.raw())
+                => Some(f_r2.raw()),
+            g17p_uncovered_kick_fence(&rend, last_fs, (99, k1), s_r1).map(|f| f.raw())
+                => Some(f_r1.raw()),
             rend.latest_recovery_cancelled_fence().map(|f| f.raw()) => Some(f_r2.raw())
         );
 
@@ -1268,7 +1273,9 @@ mod suite {
             g17p_uncovered_render_fence(&rend, last_fs_none, Through::At(m1)).map(|f| f.raw())
                 => Some(f_r1.raw()),
             g17p_uncovered_render_fence(&rend, last_fs_none, Through::Nothing).map(|f| f.raw())
-                => None
+                => None,
+            g17p_uncovered_kick_fence(&rend, last_fs_none, (29, k1), s_r1).map(|f| f.raw())
+                => Some(f_r1.raw())
         );
 
         /* (3) Cancelled compute slot: surviving_kick() is None; render targeting C1 gets host wait. */
@@ -1307,6 +1314,10 @@ mod suite {
             g17p_uncovered_render_fence(&rend_mix, last_rm, Through::At(rm1)).map(|f| f.raw())
                 => Some(f_rm1.raw()),
             g17p_uncovered_render_fence(&rend_mix, last_rm, Through::At(rm2)).map(|f| f.raw())
+                => Some(f_rm2.raw()),
+            g17p_uncovered_kick_fence(&rend_mix, last_rm, (31, k1), s_rm1).map(|f| f.raw())
+                => Some(f_rm1.raw()),
+            g17p_uncovered_kick_fence(&rend_mix, last_rm, (31, k2), s_rm2).map(|f| f.raw())
                 => Some(f_rm2.raw())
         );
 
@@ -1671,7 +1682,12 @@ mod suite {
             dm((1, 5, true), d, None, || true), dm((0, 5, false), d, None, || true));
         let s = 1_000_000_000u64;
         eqs!(bo(0) => 4 * s, bo(1) => 8 * s, bo(4) => 64 * s, bo(9) => 64 * s,
-            st(0, 0) => 1, st(3, 63) => 4, st(255, 0) => 255, st(5, 64) => 0);
+            st(0, 0) => 1, st(3, 63) => 4, st(255, 0) => 255, st(5, 64) => 0,
+            // Updating streak before computing backoff resets a useful sibling to 4 s immediately.
+            bo(st(0, 0).saturating_sub(1)) => 4 * s,
+            bo(st(1, 0).saturating_sub(1)) => 8 * s,
+            bo(st(4, 0).saturating_sub(1)) => 64 * s,
+            bo(st(4, 64).saturating_sub(1)) => 4 * s);
     }
 
     #[test]

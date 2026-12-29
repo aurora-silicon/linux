@@ -634,14 +634,16 @@ pub(crate) struct LiveRender {
 // all earlier fragments. A prefix does not cover later attachment aliases.
 // An omitted attachment list supplies no proof that tile stores are disjoint.
 pub(super) fn hal200_fragment_wait(
-    pair: &[Option<LiveRender>], retired: u64, prefix: u64, footprint: &Footprint,
+    pair: &[Option<LiveRender>], retired: u64, prefix: u64, max_ord: u64, footprint: &Footprint,
 ) -> Option<((u32, u64), u64)> {
-    pair.iter().flatten().filter(|e| e.stamp > retired).filter(|e| {
-        (prefix != 0 && e.ord <= prefix)
-            || footprint.ranges.count == 0
-            || e.footprint.ranges.count == 0
-            || footprint.overlaps(&e.footprint)
-    }).max_by_key(|e| e.stamp).map(|e| (e.fs_kick, e.stamp))
+    pair.iter().flatten()
+        .filter(|e| e.stamp > retired && (max_ord == 0 || e.ord <= max_ord))
+        .filter(|e| {
+            (prefix != 0 && e.ord <= prefix)
+                || footprint.ranges.count == 0
+                || e.footprint.ranges.count == 0
+                || footprint.overlaps(&e.footprint)
+        }).max_by_key(|e| e.stamp).map(|e| (e.fs_kick, e.stamp))
 }
 
 pub(super) fn prior_fragment(
@@ -1021,6 +1023,17 @@ pub(crate) fn g17p_uncovered_render_fence(
             slot.latest_pending()
         }
     }
+}
+
+pub(crate) fn g17p_uncovered_kick_fence(
+    slot: &StampSlot, last_kick: Option<(u32, u64)>, kick: (u32, u64), stamp: u64,
+) -> Option<Fence> {
+    if last_kick.is_some_and(|(qid, ts)| qid == kick.0 && ts >= kick.1)
+        && !slot.has_recovery_cancelled_through(stamp)
+    {
+        return None;
+    }
+    slot.pending_fence(stamp)
 }
 
 pub(crate) fn g17p_uncovered_compute_fence(
