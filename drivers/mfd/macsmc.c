@@ -602,11 +602,50 @@ static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message,
 				     &received_ns);
 }
 
+static BLOCKING_NOTIFIER_HEAD(apple_smc_thermal_notifiers);
+
+int apple_smc_register_thermal_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&apple_smc_thermal_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(apple_smc_register_thermal_notifier);
+
+int apple_smc_unregister_thermal_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&apple_smc_thermal_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(apple_smc_unregister_thermal_notifier);
+
+static bool apple_smc_syslog_is_thermal_sleep(const char *context, const char *message)
+{
+	if (!message)
+		return false;
+
+	return strstr(message, "Thermal pressure initiated Sleep") ||
+	       strstr(message, "systemctl: sleep OS (1)");
+}
+
+static void apple_smc_rtkit_syslog_rx(void *cookie, const char *context,
+				      const char *message)
+{
+	struct apple_smc *smc = cookie;
+
+	if (!apple_smc_syslog_is_thermal_sleep(context, message))
+		return;
+
+	if (smc && smc->dev)
+		dev_warn_ratelimited(smc->dev,
+				     "SMC thermal pressure sleep demand received; notifying thermal drivers\n");
+	blocking_notifier_call_chain(&apple_smc_thermal_notifiers,
+				     APPLE_SMC_THERMAL_SLEEP_DEMAND, smc);
+}
+
 static const struct apple_rtkit_ops apple_smc_rtkit_ops = {
 	.crashed = apple_smc_rtkit_crashed,
 	.recv_message_timed = apple_smc_rtkit_recv,
 	.recv_message_early = apple_smc_rtkit_recv_early,
 	.shmem_setup = apple_smc_rtkit_shmem_setup,
+	.syslog_rx = apple_smc_rtkit_syslog_rx,
 };
 
 static void apple_smc_rtkit_shutdown(void *data)
