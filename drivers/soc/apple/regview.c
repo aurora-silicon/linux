@@ -7,9 +7,9 @@
  * writes to the hardware. Each list names only registers that are known to
  * be safe to read:
  *
- *  - memory cache controller (T8112, T6000): the carveout bounds and enables
- *    of plane 0 and the cache status of every plane. The boot loader reads
- *    exactly these registers on every boot of these SoCs.
+ *  - memory cache controller (T8112): the carveout bounds and enables of
+ *    plane 0 and the cache status of every plane. The boot loader reads
+ *    exactly these registers on every boot of this SoC.
  *  - SPMI sideband (T8112): the bus and queue fault counters. These are
  *    plain 32-bit counters; the interrupt status and acknowledge words of
  *    the window are left out, since clearing them takes a write.
@@ -60,23 +60,6 @@ static const struct apple_regview_hw apple_regview_t8112_mcc_hw = {
 	.ranges = apple_regview_t8112_mcc,
 	.nr_ranges = ARRAY_SIZE(apple_regview_t8112_mcc),
 	.nr_regs = 2,
-};
-
-/* T6000: one reg entry per controller, each with four planes at offset 0. */
-static const struct apple_regview_range apple_regview_t6000_mcc[] = {
-	{ 0, MCC_TZ_BASE + 0x0, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-start" },
-	{ 0, MCC_TZ_BASE + 0x4, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-end" },
-	{ 0, MCC_TZ_BASE + 0x8, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-enable" },
-	{ 0, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
-	{ 1, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
-	{ 2, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
-	{ 3, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
-};
-
-static const struct apple_regview_hw apple_regview_t6000_mcc_hw = {
-	.ranges = apple_regview_t6000_mcc,
-	.nr_ranges = ARRAY_SIZE(apple_regview_t6000_mcc),
-	.nr_regs = 4,
 };
 
 /*
@@ -334,7 +317,6 @@ static int apple_regview_probe(struct platform_device *pdev)
 
 VISIBLE_IF_KUNIT const struct of_device_id apple_regview_of_match[] = {
 	{ .compatible = "apple,t8112-mcc", .data = &apple_regview_t8112_mcc_hw },
-	{ .compatible = "apple,t6000-mcc", .data = &apple_regview_t6000_mcc_hw },
 	{ .compatible = "apple,t8112-spmi-sideband",
 	  .data = &apple_regview_t8112_spmi_sb_hw },
 	{ .compatible = "apple,t8103-spmi-monitor",

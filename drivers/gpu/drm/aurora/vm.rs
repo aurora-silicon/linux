@@ -96,8 +96,10 @@ pub(crate) use self::mappings::{
     ObjectSpans, VmMapping, Mappings, TlbiSpans, BindBreaks, downgrade_cached_range_spans,
 };
 use self::mappings::{
-    MapNode, SPARE_MAP_NODES, reserve_map_nodes, next_disjoint_run, reclaim_bind_batch_pt_noalloc,
-    tlbi_bind_batch, unmap_ranges, MAX_TS_VMAPS, TsVmapCache,
+    BoCountNode, MapNode, SPARE_MAP_NODES, bind_prealloc_deficits, bind_retry_node_targets,
+    reserve_bo_count_nodes, reserve_map_nodes,
+    next_disjoint_run, reclaim_bind_batch_pt_noalloc, tlbi_bind_batch, unmap_ranges, MAX_TS_VMAPS,
+    TsVmapCache,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 use self::mappings::{
@@ -396,6 +398,14 @@ pub(crate) struct Vm {
     /// Monotonic counter bumped whenever user mappings or their backing residency change, so
     /// a `lookup_ts_vmap_at_va` cache miss never inserts a stale VA entry after dropping `inner`.
     ts_vmaps_gen: AtomicU64,
+    /// True while any BO has >= 2 live mappings in this VM, any `single_page` mapping exists, or
+    /// the alias tracker fell back fail-closed. When false, VA overlap is identical to BO overlap
+    /// and `fill_attachment_objects()` skips `Vm::inner` and RBTree walks.
+    alias_active: AtomicBool,
+    /// Monotonically bumped whenever a new BO alias, `single_page` mapping, or previously-unmapped
+    /// BO remap occurs (or when mappings are evicted), so live renders spanning an alias
+    /// transition fail closed.
+    alias_epoch: AtomicU64,
     classic_render_mapped_pair: AtomicU32,
     has_classic_render_ts: AtomicBool,
     #[pin]
@@ -544,6 +554,8 @@ impl Vm {
                 sksm_wn <- new_spinlock!(WnTable::new()),
                 ts_vmaps <- new_mutex!(ts_vmaps),
                 ts_vmaps_gen: AtomicU64::new(0),
+                alias_active: AtomicBool::new(false),
+                alias_epoch: AtomicU64::new(0),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 has_classic_render_ts: AtomicBool::new(false),
                 target_window <- new_mutex!(VaArena::new(
@@ -824,12 +836,15 @@ impl Vm {
                     Some((Err(e), KVec::new(), g.binding.asid()))
                 } else {
                     need_pt.freed_pt = need_pt.freed_pt.saturating_add(need_pt.pages);
-                    let shared_pages = if attempt == 0 {
-                        g.pt.spare_pages()
-                    } else {
-                        0
-                    };
-                    let need_pre_pages = need_pt.pages.saturating_sub(shared_pages);
+                    let (_, _, need_pre_pages) = bind_prealloc_deficits(
+                        attempt,
+                        0,
+                        0,
+                        0,
+                        0,
+                        need_pt.pages,
+                        g.pt.spare_pages(),
+                    );
                     let have_freed_cap = g
                         .pt
                         .freed_pt_capacity()

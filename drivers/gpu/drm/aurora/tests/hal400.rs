@@ -518,7 +518,7 @@ mod suite {
         };
         eqs!(hal400::plan_compute_uapi(&unk_bad, 12, 22).err() => Some(EINVAL));
 
-        /* Constant scratch is rejected with EOPNOTSUPP; malformed metadata with EINVAL. */
+        /* Constant-program scratch is planned in the HAL400 compute pool; malformed metadata is EINVAL. */
         let const_scratch = uapi::drm_aurora_g18_compute_resources {
             flags: 1 | 2 | 4,
             constant_registers_16: 16,
@@ -526,7 +526,37 @@ mod suite {
             constant_staging_16: 8,
             ..base_res
         };
-        eqs!(hal400::plan_compute_uapi(&const_scratch, 12, 22).err() => Some(EOPNOTSUPP));
+        let p_cscratch = ok!(hal400::plan_compute_uapi(&const_scratch, 12, 22));
+        checks!(
+            p_cscratch.geometry.blocks >= plan.geometry.blocks,
+            p_cscratch.g18.sma_units >= plan.g18.sma_units,
+        );
+        let const_scratch_big = uapi::drm_aurora_g18_compute_resources {
+            registers_16: 32,
+            scratch_bytes: 0,
+            spectpr_scratch_bytes: 0,
+            staging_16: 0,
+            flags: 1 | 2 | 4,
+            constant_registers_16: 64,
+            constant_scratch_bytes: 16384,
+            constant_staging_16: 16,
+            ..base_res
+        };
+        let p_small = ok!(hal400::plan_compute_uapi(
+            &uapi::drm_aurora_g18_compute_resources {
+                constant_scratch_bytes: 0,
+                ..const_scratch_big
+            },
+            12,
+            22
+        ));
+        let p_big = ok!(hal400::plan_compute_uapi(&const_scratch_big, 12, 22));
+        checks!(
+            p_big.ideal_bytes > p_small.ideal_bytes,
+            p_big.g18.sma_units > p_small.g18.sma_units,
+            p_big.g18.register_pair[0] > p_small.g18.register_pair[0],
+        );
+        eqs!(uapi::DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH as u64 => 1u64 << 33);
         for bad in [
             uapi::drm_aurora_g18_compute_resources { version: 0, ..base_res },
             uapi::drm_aurora_g18_compute_resources { version: 3, ..base_res },
@@ -537,6 +567,13 @@ mod suite {
             uapi::drm_aurora_g18_compute_resources { registers_16: 257, ..base_res },
             uapi::drm_aurora_g18_compute_resources { imageblock_stride: 16, ..base_res },
             uapi::drm_aurora_g18_compute_resources { local_size: [32, 32, 2], ..base_res },
+            uapi::drm_aurora_g18_compute_resources {
+                flags: 1 | 2 | 4,
+                constant_registers_16: 16,
+                constant_scratch_bytes: 0xffff * 4 + 1,
+                constant_staging_16: 8,
+                ..base_res
+            },
         ] {
             eqs!(hal400::plan_compute_uapi(&bad, 12, 22).err() => Some(EINVAL));
         }

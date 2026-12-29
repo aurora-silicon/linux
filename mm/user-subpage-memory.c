@@ -11,6 +11,7 @@
 #include <linux/highmem.h>
 #include <linux/huge_mm.h>
 #include <linux/kmsan.h>
+#include <linux/khugepaged.h>
 #include <linux/ksm.h>
 #include <linux/leafops.h>
 #include <linux/memcontrol.h>
@@ -1294,9 +1295,27 @@ static unsigned long anon_subpage_missing_mask(pte_t *first, unsigned int nr,
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 #ifdef CONFIG_MM_SUBPAGE_PMD
 /*
- * A private, write-first block can keep all 512 logical PTE mappings
- * intact until the first operation needing finer granularity. Never
- * replace an existing table, even if all its entries appear empty.
+ * A block is always writable, private and anonymous. @addr is block aligned.
+ * Shared by the fault and collapse paths.
+ */
+bool subpage_pmd_suitable(struct vm_area_struct *vma, unsigned long addr)
+{
+	return (vma->vm_flags & VM_WRITE) && vma_is_anonymous(vma) &&
+	       !(vma->vm_flags & (VM_SHARED | VM_DROPPABLE)) &&
+	       !userfaultfd_armed(vma) &&
+	       thp_vma_suitable_order(vma, addr, get_order(SZ_2M)) &&
+	       !vma_anon_page_offset_at(vma, addr).offset;
+}
+
+/*
+ * A private block can keep all 512 logical PTE mappings intact until the
+ * first operation needing finer granularity. Never replace an existing
+ * table, even if all its entries appear empty: that is left to khugepaged
+ * and MADV_COLLAPSE, which exclude the table's other users.
+ *
+ * A read may fault in a block too. There is no zero page at this granule, so
+ * a read already allocates writable memory, and the table it would leave
+ * behind keeps later writes from getting a block.
  * Called with an empty PMD in an mm for which subpage_pmd_mm() is true.
  */
 vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
@@ -1314,18 +1333,14 @@ vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
 	gfp_t gfp;
 	pte_t entry;
 
-	if (!(vmf->flags & FAULT_FLAG_WRITE) || !(vma->vm_flags & VM_WRITE) ||
-	    !vma_is_anonymous(vma) || (vma->vm_flags & (VM_SHARED | VM_DROPPABLE)) ||
-	    userfaultfd_armed(vma) ||
-	    !thp_vma_allowable_order(vma, vma->vm_flags, TVA_PAGEFAULT, order))
-		return VM_FAULT_FALLBACK;
-	if (!thp_vma_suitable_order(vma, addr, order) ||
-	    vma_anon_page_offset_at(vma, addr).offset)
+	if (!thp_vma_allowable_order(vma, vma->vm_flags, TVA_PAGEFAULT, order) ||
+	    !subpage_pmd_suitable(vma, addr))
 		return VM_FAULT_FALLBACK;
 
 	ret = vmf_anon_prepare(vmf);
 	if (ret)
 		return ret;
+	khugepaged_enter_vma(vma, vma->vm_flags);
 	ret = VM_FAULT_FALLBACK;
 	table = pte_alloc_one(mm);
 	if (!table)

@@ -380,7 +380,8 @@ impl ComputeDemand {
         }
         let scratch = raw.scratch_bytes.max(raw.spectpr_scratch_bytes);
         let scratch = scratch.checked_add(15)? & !15;
-        if scratch > 0xffff * 4 || raw.constant_scratch_bytes > 0xffff * 4 {
+        let constant_scratch = raw.constant_scratch_bytes.checked_add(15)? & !15;
+        if scratch > 0xffff * 4 || constant_scratch > 0xffff * 4 {
             return None;
         }
         let shared_scale = if raw.version == 2 { 1u32 } else { 4u32 };
@@ -398,7 +399,7 @@ impl ComputeDemand {
         }
         Some(Self {
             scratch_bytes: scratch,
-            constant_scratch_bytes: raw.constant_scratch_bytes,
+            constant_scratch_bytes: constant_scratch,
             registers_32: (raw.registers_16 + 1) / 2,
             ipr_bytes: raw.staging_16 * 2,
             constant_ipr_bytes: raw.constant_staging_16 * 2,
@@ -600,9 +601,6 @@ pub(crate) fn plan_compute_uapi(
 
     let (min_bytes, _, _) = size_one(false)?;
     let (ideal_bytes, ideal_regs, chunk_demand) = size_one(true)?;
-    if demand.constant_scratch_bytes != 0 {
-        return Err(EOPNOTSUPP);
-    }
     let blocks = usize::try_from(ideal_bytes / (UMA_BLOCK_BYTES as u64)).map_err(|_| ENOSPC)?;
     let geometry = crate::resources::PoolGeometry::g18(blocks, uscs, dir_lanes)?;
     let header_u32 = header as u32;

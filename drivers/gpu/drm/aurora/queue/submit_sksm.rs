@@ -1322,13 +1322,21 @@ impl Queue {
                 let slot = &mut live[rend_pair * per_pair + (stamp_val as usize) % per_pair];
                 if has_fp {
                     if let Some(fp) = g.render_scratch_fp.as_ref() {
-                        *slot = Some(LiveRender {
-                            stamp: stamp_val,
-                            seq,
-                            ord: cmd.rseq,
-                            fs_kick: (fs_qid_rec, kick_ts),
-                            footprint: **fp,
-                        });
+                        if let Some(existing) = slot.as_mut() {
+                            existing.stamp = stamp_val;
+                            existing.seq = seq;
+                            existing.ord = cmd.rseq;
+                            existing.fs_kick = (fs_qid_rec, kick_ts);
+                            fp.copy_into(&mut existing.footprint);
+                        } else {
+                            *slot = Some(LiveRender {
+                                stamp: stamp_val,
+                                seq,
+                                ord: cmd.rseq,
+                                fs_kick: (fs_qid_rec, kick_ts),
+                                footprint: **fp,
+                            });
+                        }
                         return;
                     }
                 }

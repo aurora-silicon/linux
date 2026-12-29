@@ -78,6 +78,10 @@ def compile_dtb(tree, output, dtc, board, mutation):
         text += "\n/ { thermal-zones { soc-die-thermal { /delete-property/ sustainable-power; }; }; };\n"
     elif mutation == "drop-integral-tc" and board == "t8103-j313":
         text += "\n/ { thermal-zones { soc-die-thermal { /delete-property/ integral-time-constant-ms; }; }; };\n"
+    elif mutation == "wrong-polling-delay" and board == "t8103-j313":
+        text += "\n/ { thermal-zones { soc-die-thermal { polling-delay = <500>; }; }; };\n"
+    elif mutation == "wrong-polling-delay-passive" and board == "t8103-j313":
+        text += "\n/ { thermal-zones { soc-die-thermal { polling-delay-passive = <5000>; }; }; };\n"
     elif mutation == "wrong-e-cap" and board == "t8103-j313":
         text += (
             "\n/ { thermal-zones { soc-die-thermal { cooling-maps { map1 { "
@@ -174,7 +178,7 @@ def check_j313(dtb):
         )
 
     for prop, expected in (
-        ("polling-delay", (500,)),
+        ("polling-delay", (5000,)),
         ("polling-delay-passive", (500,)),
         ("integral-time-constant-ms", (20000,)),
         ("sustainable-power", (10000,)),
@@ -236,6 +240,8 @@ def main():
             "wrong-sensor-index",
             "drop-sustainable-power",
             "drop-integral-tc",
+            "wrong-polling-delay",
+            "wrong-polling-delay-passive",
             "wrong-e-cap",
             "spill-other-board",
             "drop-soc-die-passive",
