@@ -803,6 +803,7 @@ impl SksmRenderGraph {
     pub(super) fn tpc_in_use(&self) -> u64 { self.targets.tpc_va().unwrap_or(self.tpc_gva) }
     pub(crate) fn unbind_pinned_vm(&mut self) {
         if let Some(vm) = self.pinned_vm.take() {
+            vm.release_quarantined_sksm_wns(self.fs_qid);
             vm.note_asid_fence(self.fw.control_fence());
             self.unbind_vm(&vm);
         }
@@ -1651,7 +1652,21 @@ impl SksmRenderGraph {
         let [(d_ta, r_ta, p_ta), (d_fs, r_fs, p_fs)] = self.item_cursors();
         d_ta == p_ta && r_ta == p_ta && d_fs == p_fs && r_fs == p_fs
     }
-    pub(super) fn is_drained(&self) -> bool {
+    pub(crate) fn clear_skipped_kill(&mut self, cookie: u64, detached: bool) -> Option<bool> {
+        if self.kill_cookie != cookie {
+            return None;
+        }
+        if detached && self.is_drained() {
+            self.kill_cookie = 0;
+            self.kill_acked.store(false, Ordering::Release);
+            self.kill_ack_rgen.store(0, Ordering::Release);
+            Some(false)
+        } else {
+            Some(true)
+        }
+    }
+
+    pub(crate) fn is_drained(&self) -> bool {
         if !self.owner_published() { return true; }
         if !self.items_consumed() { return false; }
         let Some(target) = self.last_target_stamp else { return true; };

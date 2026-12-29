@@ -118,7 +118,7 @@ pub(crate) use self::memory::{
 pub(crate) use self::memory::{
     fw_obj_wc_pte, FW_OBJ_WC_FW_CACHED_PTE, FW_CACHED_QREC_MAX, FW_CACHED_CTX_MAX,
     FW_CACHED_DESC_MAX_BYTES, FW_CACHED_MAX_OBJS, FwCachedBudget, render_queue_pte,
-    RetainedFwObj, FwPoolInner,
+    sksm_context_page_pte, RetainedFwObj, FwPoolInner,
 };
 pub(crate) use self::pm::{
     ClassicPower, RenderPowerHold, M5ThermalState, sksm_ring_ptes, ClassicAutoPm,
@@ -155,8 +155,8 @@ pub(crate) use self::sksm::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::sksm::{
-    IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, j813_fragment_qid,
-    j813_clear_last_fragment_mask,
+    IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, HeldKillAction,
+    sksm_held_kill_action, j813_fragment_qid, j813_clear_last_fragment_mask,
 };
 use self::sksm::{
     M5_GATING_IDLE_MS, HeldKill, ChannelAck, ChannelAckEntry, ChannelAcks, SksmRenderGraphPool,
