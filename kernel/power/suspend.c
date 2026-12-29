@@ -84,10 +84,14 @@ int suspend_set_managed_mem(const struct platform_s2idle_ops *owner, int (*selec
 	int ret = -EBUSY;
 
 	if (owner && owner->suspend_mem && owner->enter_mem && select && owner == s2idle_ops &&
-	    !suspend_ops && !managed_owner && mem_sleep_current == PM_SUSPEND_TO_IDLE) {
+	    !suspend_ops && !managed_owner &&
+	    (mem_sleep_current == PM_SUSPEND_TO_IDLE ||
+	     (mem_sleep_current == PM_SUSPEND_MEM && mem_sleep_default == PM_SUSPEND_MEM))) {
 		managed_select = select;
 		smp_store_release(&managed_owner, owner);
-		mem_sleep_states[PM_SUSPEND_MEM] = mem_sleep_labels[PM_SUSPEND_MEM];
+		/* Publish the managed owner before advertising deep in sysfs. */
+		smp_store_release(&mem_sleep_states[PM_SUSPEND_MEM],
+				  mem_sleep_labels[PM_SUSPEND_MEM]);
 		ret = 0;
 	}
 	unlock_system_sleep(flags);

@@ -16606,9 +16606,9 @@ static void ultra_save_wake_bank(void)
 	ultra_wake.sampled++;
 }
 
-/* One qualification per boot, outside PM, before the owner schedules
- * a wake. Partial discovery is never reused. Keep the masks restored
- * until the real device transition, which verifies both banks again.
+/* Qualify once per boot before device PM. Partial discovery is never
+ * reused. Keep the masks restored until the device transition, which
+ * verifies both banks again.
  */
 static int __maybe_unused ultra_session_prepare_locked(struct apple_sleep *s)
 {
@@ -16753,7 +16753,7 @@ static int ultra_managed_mem(int (*enter)(void))
 	time64_t target;
 	int ret, restore;
 
-	if (!READ_ONCE(ultra_session_prepared) || !capable(CAP_SYS_BOOT) ||
+	if (!capable(CAP_SYS_BOOT) ||
 	    current->flags & PF_KTHREAD || is_global_init(current) ||
 	    !cpumask_test_cpu(0, current->cpus_ptr))
 		return -EPERM;
@@ -16772,7 +16772,21 @@ static int ultra_managed_mem(int (*enter)(void))
 	cpumask_copy(saved, current->cpus_ptr);
 	ret = set_cpus_allowed_ptr(current, cpumask_of(0));
 	if (!ret) {
-		ret = ultra_session_run(enter, target);
+		/* A command-line deep default bypasses the sysfs selection.
+		 * Qualify under the same lock and CPU affinity, then recheck
+		 * the caller's alarm before touching any devices.
+		 */
+		if (!ultra_session_prepared) {
+			time64_t verified;
+
+			ret = ultra_session_prepare_locked(ultra.s);
+			if (!ret)
+				ret = ultra_rtc_target(rtc, &verified);
+			if (!ret && verified != target)
+				ret = -EBUSY;
+		}
+		if (!ret)
+			ret = ultra_session_run(enter, target);
 		restore = set_cpus_allowed_ptr(current, saved);
 		if (!ret)
 			ret = restore;
