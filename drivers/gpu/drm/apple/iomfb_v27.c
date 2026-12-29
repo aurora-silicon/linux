@@ -10,6 +10,8 @@
 #include "dcp-link.h"
 #include "dcp-edr.h"
 #include "iomfb_v27.h"
+#include "iomfb_v27_3_swap.h"
+#include <linux/of.h>
 #include "iomfb_v12_3.h"
 #include "iomfb_v13_3.h"
 #include "version_utils.h"
@@ -234,7 +236,19 @@ static_assert(sizeof(struct dc_swap_complete_resp_h17p) == 0x730);
 static_assert(offsetof(struct dc_swap_complete_resp_h17p, swap_id) == 0);
 static_assert(offsetof(struct dcp_swap_v27, brightness_update) == 0x354);
 static_assert(offsetof(struct dcp_swap_v27, brightness_nits) == 0x35e);
-static_assert(sizeof(struct dcp_swap_v27) == 0x6e0);
+static_assert(sizeof(struct dcp_swap_v27) == DCP_V27_SWAP_SIZE);
+static_assert(sizeof(struct dcp_swap_submit_req_v27) == DCP_V27_REQ_SIZE);
+static_assert(offsetof(struct dcp_swap_v27, swap_id) == DCP_V27_3_SWAP_ID_OFF);
+
+/* Local J314c experiment. Never select this layout on an unrecognized stub. */
+static bool j314c_26c62(void)
+{
+	const char *version;
+
+	return of_machine_is_compatible("apple,j314c") && of_chosen &&
+	       !of_property_read_string(of_chosen, "aurora,iboot2-version", &version) &&
+	       !strcmp(version, "mBoot-20457.61.4");
+}
 
 /* Firmware 27.0, the build Aurora's t6050-gpu table was written for. */
 static const struct dcp_method_entry dcp_methods_27_0[dcpep_num_methods] = {
@@ -494,6 +508,56 @@ static const struct dcp_method_entry dcp_methods_27_3[dcpep_num_methods] = {
 	IOMFB_METHOD("A534", dcpep_register_dfb_surface),
 };
 
+/* Experimental 26C62 map from the previous J314c build. */
+static const struct dcp_method_entry j314c_methods_273[dcpep_num_methods] = {
+	IOMFB_METHOD("A000", dcpep_late_init_signal),
+	IOMFB_METHOD("A027", dcpep_setup_video_limits),
+	IOMFB_METHOD("A136", iomfbep_a131_pmu_service_matched),
+	IOMFB_METHOD("A137", iomfbep_a132_backlight_service_matched),
+	IOMFB_METHOD("A390", dcpep_set_create_dfb),
+	IOMFB_METHOD("A391", iomfbep_a358_vi_set_temperature_hint),
+	IOMFB_METHOD("A451", dcpep_start_signal),
+	IOMFB_METHOD("A456", dcpep_swap_start),
+	IOMFB_METHOD("A458", dcpep_swap_submit),
+	IOMFB_METHOD("A461", dcpep_set_display_device),
+	IOMFB_METHOD("A462", dcpep_is_main_display),
+	IOMFB_METHOD("A463", dcpep_set_digital_out_mode),
+	IOMFB_METHOD("A473", iomfbep_set_matrix),
+	IOMFB_METHOD("A477", iomfbep_get_color_remap_mode),
+	IOMFB_METHOD("A500", dcpep_set_parameter_dcp),
+	IOMFB_METHOD("A504", dcpep_create_default_fb),
+	IOMFB_METHOD("A037", dcpep_get_dfb_compression_info),
+	IOMFB_METHOD("A036", dcpep_get_dfb_info),
+	IOMFB_METHOD("A103", dcpep_get_dfb_layout),
+	IOMFB_METHOD("A503", dcpep_get_dfb_state),
+	IOMFB_METHOD("A104", dcpep_set_dfb_dimensions),
+	IOMFB_METHOD("A105", dcpep_commit_dfb_info),
+	IOMFB_METHOD("A035", dcpep_dfb_query),
+	IOMFB_METHOD("A385", dcpep_dfb_ready_query),
+	IOMFB_METHOD("A353", dcpep_pipe_query_353),
+	IOMFB_METHOD("A352", dcpep_pipe_set_352),
+	IOMFB_METHOD("A465", dcpep_pipe_cfg_415),
+	IOMFB_METHOD("A033", dcpep_pipe_cfg_031),
+	IOMFB_METHOD("A464", dcpep_pipe_cfg_414),
+	IOMFB_METHOD("A540", dcpep_pipe_query_478),
+	IOMFB_METHOD("A536", dcpep_pipe_query_474),
+	IOMFB_METHOD("A538", dcpep_pipe_set_476),
+	IOMFB_METHOD("A478", iomfbep_set_brightness_correction),
+	IOMFB_METHOD("A508", dcpep_enable_disable_video_power_savings),
+	IOMFB_METHOD("A516", dcpep_first_client_open),
+	IOMFB_METHOD("A517", iomfbep_last_client_close),
+	IOMFB_METHOD("A526", dcpep_set_display_refresh_properties),
+	IOMFB_METHOD("A529", dcpep_flush_supports_power),
+	IOMFB_METHOD("A530", iomfbep_abort_swaps_dcp),
+	IOMFB_METHOD("A535", dcpep_set_power_state),
+	IOMFB_METHOD("A534", dcpep_register_dfb_surface),
+};
+
+bool iomfb_j314c_273(const struct dcp_method_entry *methods)
+{
+	return methods == j314c_methods_273;
+}
+
 /*
  * The table of @compat for the method variant of a display processor whose
  * match data names one (struct apple_dcp_hw_data.v27_variant); NULL if the
@@ -504,6 +568,8 @@ const struct dcp_method_entry *iomfb_v27_variant_methods(const char *compat,
 {
 	switch (variant) {
 	case DCP_V27_VARIANT_COMMON:
+		if (!strcmp(compat, "27.3.0") && j314c_26c62())
+			return j314c_methods_273;
 		return iomfb_v27_methods(compat);
 	case DCP_V27_VARIANT_H17P:
 		if (!strcmp(compat, "27.2.0"))

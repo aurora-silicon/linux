@@ -267,6 +267,7 @@ enum dcp_v27_variant {
 
 const struct dcp_method_entry *iomfb_v27_variant_methods(const char *compat,
 							 enum dcp_v27_variant variant);
+bool iomfb_j314c_273(const struct dcp_method_entry *methods);
 bool iomfb_v27_methods_renumbered(const struct dcp_method_entry *methods);
 int iomfb_v27_tag(const struct dcp_method_entry *methods, const char *tag, char *out);
 bool iomfb_v27_sleep_methods_complete(const struct dcp_method_entry *methods);

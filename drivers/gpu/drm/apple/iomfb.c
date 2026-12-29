@@ -62,6 +62,7 @@
 #include "iomfb_v27.h"
 #include "dcpext26-lifecycle.h"
 #include "parser.h"
+#include "iomfb_v27_3_swap.h"
 #include "dcp-refresh.h"
 #include "trace.h"
 
@@ -3462,6 +3463,7 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    void *cookie, bool unwind_on_err)
 {
 	struct dcp_method_entry resolved = *call;
+	bool expand_swap = false;
 	int ret;
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
@@ -3480,6 +3482,12 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 		memcpy(resolved.tag, call->tag_h17g, sizeof(resolved.tag));
 	if (dcp_is_ext26(dcp) && call->tag_ext26[0])
 		memcpy(resolved.tag, call->tag_ext26, sizeof(resolved.tag));
+	if (iomfb_j314c_273(dcp->v27_methods) &&
+	    in_len == DCP_V27_REQ_SIZE &&
+	    !memcmp(call->tag, dcp->v27_methods[dcpep_swap_submit].tag, sizeof(call->tag))) {
+		expand_swap = true;
+		in_len = DCP_V27_3_REQ_SIZE;
+	}
 	call = &resolved;
 
 	struct dcp_channel *ch = dcp_get_channel(dcp, context);
@@ -3530,7 +3538,9 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 
 	memcpy(out, &header, sizeof(header));
 
-	if (in_len > 0)
+	if (expand_swap)
+		dcp_v27_3_swap_req(out_data, data);
+	else if (in_len)
 		memcpy(out_data, data, in_len);
 	/* An unwritten status must not look like a successful response. */
 	if (out_len && dcp->push_out_prefill)
