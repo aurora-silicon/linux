@@ -183,6 +183,8 @@ struct macsmc_hwmon_sensors {
 
 #define MACSMC_DIE_MIN_MC		-40000
 #define MACSMC_DIE_MAX_MC		150000
+/* Some SMC temperature keys report 1024.0 C when no reading is available. */
+#define MACSMC_TEMP_NO_DATA_MC		1024000L
 #define MACSMC_DIE_CACHE_MS		200
 #define MACSMC_HWMON_CACHE_TTL		msecs_to_jiffies(300)
 
@@ -1946,9 +1948,12 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			return 0;
 		}
 		ret = macsmc_hwmon_read_temp_cached(hwmon, sensor, val, NULL);
-		/* A powered-down sensor's placeholder is not a temperature. */
-		if (!ret && sensor->has_no_data_below && *val < sensor->no_data_below)
-			ret = -ENODATA;
+		if (ret)
+			return ret;
+		/* A powered-down sensor or the 1024 C marker is not a temperature. */
+		if (*val == MACSMC_TEMP_NO_DATA_MC ||
+		    (sensor->has_no_data_below && *val < sensor->no_data_below))
+			return -ENODATA;
 		break;
 	}
 	case hwmon_in:
