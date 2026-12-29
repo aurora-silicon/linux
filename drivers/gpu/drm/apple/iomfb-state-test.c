@@ -234,17 +234,44 @@ static void dcp_provider_clock_limits_test(struct kunit *test)
 {
 	const unsigned long provider = 360000000;
 
-	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(666460, provider, false));
-	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(720000, provider, false));
-	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(720001, provider, false));
-	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(727050, provider, false));
-	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(969400, provider, false));
-	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(969400, provider, true));
-	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(969400, 0, false));
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(666460, provider, false, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(720000, provider, false, 0));
+	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(720001, provider, false, 0));
+	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(727050, provider, false, 0));
+	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(969400, provider, false, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(969400, provider, true, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(969400, 0, false, 0));
+}
+
+/*
+ * T8142 (linux#6456): J813's dcpext0 has a 300 MHz provider clock, dcpext1
+ * 468.75 MHz. Without the PMP they offer up to 600 and 937.5 MHz. With it,
+ * up to the 1188 MHz 3840x2160@120 that J704 scans, not the 1267.21 MHz
+ * 3840x2160@144 DSC timing that crashed both processors.
+ */
+static void dcp_provider_clock_limits_pmp_bound_test(struct kunit *test)
+{
+	const u32 bound = 1188000;
+
+	/* No PMP: the 2 x provider clock cap is unchanged by the bound. */
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(533250, 300000000, false, bound));
+	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(1188000, 300000000, false, bound));
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(937500, 468750000, false, bound));
+	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(937501, 468750000, false, bound));
+	/* PMP acknowledged: up to the proven rate, inclusive. */
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(497750, 300000000, true, bound));
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(1188000, 300000000, true, bound));
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(1188000, 468750000, true, bound));
+	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(1188001, 300000000, true, bound));
+	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(1267210, 300000000, true, bound));
+	KUNIT_EXPECT_TRUE(test, dcp_provider_clock_limits(1267210, 468750000, true, bound));
+	/* No provider clock table: not limited here. */
+	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(1267210, 0, true, bound));
 }
 
 static struct kunit_case dcp_mode_cases[] = {
 	KUNIT_CASE(dcp_provider_clock_limits_test),
+	KUNIT_CASE(dcp_provider_clock_limits_pmp_bound_test),
 	KUNIT_CASE(dcp_panel_sdr_colorspace_test),
 	KUNIT_CASE(dcp_h17p_ext_sdr_colorspace_test),
 	KUNIT_CASE(dcp_mode_success_test),
