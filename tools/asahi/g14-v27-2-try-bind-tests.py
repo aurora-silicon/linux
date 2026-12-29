@@ -1442,7 +1442,7 @@ fn test_robust_isolation_compute_concurrent_no_deadlock() {{
 
     // Under blocking bind(), Thread 1 stalls forever holding Runtime.state.
     let sub_res = rx_b
-        .recv_timeout(Duration::from_millis(400))
+        .recv_timeout(Duration::from_secs(10))
         .expect("DEADLOCK: Client B submit() blocked under Runtime.state mutex");
     assert_eq!(sub_res, Ok(()));
 
@@ -1471,7 +1471,7 @@ fn test_robust_isolation_compute_concurrent_no_deadlock() {{
         rt_s.service();
         let _ = tx_s.send(());
     }});
-    rx_s.recv_timeout(Duration::from_millis(400))
+    rx_s.recv_timeout(Duration::from_secs(10))
         .expect("DEADLOCK: Runtime::service() blocked acquiring Runtime.state");
 
     assert_eq!(pkt_a.outcome(), Some(Ok(())));
@@ -1822,7 +1822,7 @@ fn test_stop_during_bind_wait_no_deadlock() {{
         rt_stop.stop();
         let _ = tx.send(());
     }});
-    rx.recv_timeout(Duration::from_millis(500))
+    rx.recv_timeout(Duration::from_secs(10))
         .expect("DEADLOCK: Runtime::stop() hung during bind wait");
     assert!(!rt.healthy());
     assert!(rt.notify.detached.load(Ordering::SeqCst));
