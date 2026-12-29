@@ -44,6 +44,7 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
+#include <linux/units.h>
 #include <linux/workqueue.h>
 
 #define MAX_LABEL_LENGTH	32
@@ -1866,9 +1867,12 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			return 0;
 		}
 		ret = macsmc_hwmon_read_temp_cached(hwmon, sensor, val, NULL);
-		/* A powered-down sensor's placeholder is not a temperature. */
-		if (!ret && sensor->has_no_data_below && *val < sensor->no_data_below)
-			ret = -ENODATA;
+		if (ret)
+			return ret;
+		/* Discovered keys such as TTPD can lack a device tree floor. */
+		if (*val < ABSOLUTE_ZERO_MILLICELSIUS ||
+		    (sensor->has_no_data_below && *val < sensor->no_data_below))
+			return -ENODATA;
 		break;
 	}
 	case hwmon_in:

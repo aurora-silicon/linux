@@ -1060,6 +1060,38 @@ static void macsmc_hwmon_test_cell_voltage(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp, hwmon_temp_input, 1), 0);
 }
 
+static void macsmc_hwmon_test_temp_below_absolute_zero(struct kunit *test)
+{
+	static const struct {
+		u32 sample;
+		int error;
+		long expected;
+	} cases[] = {
+		/* TTPD on J716s returns both of these finite floats. */
+		{ 0xcd924920, -ENODATA },	/* -306783232.0f */
+		{ 0xcd92491f, -ENODATA },	/* -306783200.0f */
+		{ 0xc3889354, -ENODATA },	/* -273151 mC */
+		{ 0xc3889334, 0, -273150 },
+		{ 0xc1200000, 0, -10000 },
+	};
+	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
+	struct macsmc_hwmon *hwmon = hwmon_test_channels(test, bus);
+	int i;
+
+	/* Channel 0 has no device tree temperature floor. */
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		long value;
+		int ret;
+
+		macsmc_hwmon_invalidate_cache(hwmon);
+		bus->sample = cases[i].sample;
+		ret = macsmc_hwmon_read(hwmon->hwmon_dev, hwmon_temp, hwmon_temp_input, 0, &value);
+		KUNIT_EXPECT_EQ_MSG(test, ret, cases[i].error, "sample %#x", cases[i].sample);
+		if (!ret && !cases[i].error)
+			KUNIT_EXPECT_EQ(test, value, cases[i].expected);
+	}
+}
+
 static void macsmc_hwmon_test_groups_of(struct kunit *test)
 {
 	static const struct {
@@ -1125,6 +1157,7 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 #ifdef MACSMC_TEST_OF
 	KUNIT_CASE(macsmc_hwmon_test_electrical_scaling),
 	KUNIT_CASE(macsmc_hwmon_test_cell_voltage),
+	KUNIT_CASE(macsmc_hwmon_test_temp_below_absolute_zero),
 	KUNIT_CASE(macsmc_hwmon_test_groups_of),
 #endif
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
