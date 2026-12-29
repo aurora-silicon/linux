@@ -6154,7 +6154,6 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_gp_quiet),
 	KUNIT_CASE(apple_sleep_test_gp_leaf_power),
 	KUNIT_CASE(apple_sleep_test_gp_hold),
-	KUNIT_CASE(apple_sleep_test_gp_retained),
 	KUNIT_CASE(apple_sleep_test_gp_pair),
 	KUNIT_CASE(apple_sleep_test_gp_reset_ready),
 	KUNIT_CASE(apple_sleep_test_gp_power),

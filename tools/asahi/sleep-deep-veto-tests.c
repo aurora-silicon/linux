@@ -175,8 +175,32 @@ static const struct platform_suspend_ops *suspend_ops __maybe_unused;
 static suspend_state_t entered = PM_SUSPEND_ON;
 static int enter_error, saved_errno = 1;
 
-static int enter_state(suspend_state_t state)
+struct platform_s2idle_ops {
+	int (*suspend_mem)(int (*enter)(void));
+};
+
+static const struct platform_s2idle_ops *s2idle_ops, *managed_owner;
+static DEFINE_MUTEX(system_transition_mutex);
+#define smp_load_acquire(ptr) (*(ptr))
+#define TEST_NONE 0
+static int pm_test_level;
+static bool cxl_active;
+
+static bool cxl_mem_active(void) { return cxl_active; }
+
+static bool mutex_trylock(struct mutex *lock)
 {
+	if (lock->held)
+		return false;
+	mutex_guard_take(lock);
+	return true;
+}
+
+static void mutex_unlock(struct mutex *lock) { mutex_guard_release(&lock); }
+
+static int enter_state(suspend_state_t state, bool managed)
+{
+	assert(system_transition_mutex.held == managed);
 	entered = state;
 	return enter_error;
 }
@@ -385,6 +409,32 @@ static void sleep_as_at(suspend_state_t state, suspend_state_t expect, const cha
 	printf("ok - %s\n", why);
 }
 
+static int managed_suspend(int (*enter)(void))
+{
+	assert(system_transition_mutex.held);
+	return enter();
+}
+
+static void check_managed_suspend(void)
+{
+	static const struct platform_s2idle_ops ops = { .suspend_mem = managed_suspend };
+
+	managed_owner = &ops;
+	entered = PM_SUSPEND_ON;
+	assert(pm_suspend(PM_SUSPEND_MEM) == -EBUSY);
+	s2idle_ops = &ops;
+	cxl_active = true;
+	assert(pm_suspend(PM_SUSPEND_MEM) == -EBUSY);
+	cxl_active = false;
+	pm_test_level = 1;
+	assert(pm_suspend(PM_SUSPEND_MEM) == -EBUSY);
+	pm_test_level = TEST_NONE;
+	assert(entered == PM_SUSPEND_ON && !system_transition_mutex.held);
+	assert(pm_suspend(PM_SUSPEND_MEM) == 0);
+	assert(entered == PM_SUSPEND_TO_IDLE && !system_transition_mutex.held);
+	s2idle_ops = managed_owner = NULL;
+}
+
 int main(void)
 {
 	static const struct apple_sleep_soc t8132 = { .apcie_ports_host = true };
@@ -399,6 +449,8 @@ int main(void)
 	struct device port = { .name = "501ac0000.cio" };
 	struct apple_cio acio = { .current_cable_info = 0x1 };
 	struct apple_sleep s = { .soc = &other, .dev = &sleep_dev };
+
+	check_managed_suspend();
 
 	/* A platform without the callback: deep stays deep. */
 	suspend_ops = &other_ops;
