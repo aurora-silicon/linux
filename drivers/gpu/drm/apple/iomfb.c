@@ -8985,6 +8985,24 @@ static void iomfb_prepare_overlay_slot_h17p(struct apple_dcp *dcp,
 	request->swap.swap_completed |= BIT(slot);
 }
 
+/*
+ * DCP blends three layers and refuses a swap with a fourth. With the primary
+ * and the cursor, the auxiliary overlay and the capture indicator are one too
+ * many: a present that shows the indicator does not show the overlay, whether
+ * it sets the indicator's slot or leaves the image the panel has. Userspace
+ * finds out from its next commit of the overlay (apple_plane_atomic_check()),
+ * and the overlay is back with the present that takes the indicator off.
+ */
+static bool iomfb_overlay_yields_h17p(struct apple_dcp *dcp)
+{
+	const struct iomfb_scanout_h17p *scanout =
+		dcp->iomfb.next_scanout ?: dcp->iomfb.scanout;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	return dcp->camera_ind.has_surf && scanout &&
+	       scanout->fb[dcp->camera_ind.surf];
+}
+
 void iomfb_prepare_cursor_h17p(struct apple_dcp *dcp)
 {
 	if (dcp->cursor_has_surf)
@@ -8992,7 +9010,8 @@ void iomfb_prepare_cursor_h17p(struct apple_dcp *dcp)
 						dcp->cursor_off);
 	if (dcp->overlay_has_surf)
 		iomfb_prepare_overlay_slot_h17p(dcp, dcp->overlay_surf,
-						dcp->overlay_off);
+						dcp->overlay_off ||
+						iomfb_overlay_yields_h17p(dcp));
 }
 
 /*
@@ -9017,7 +9036,8 @@ bool iomfb_scanout_keeps_surface_h17p(struct apple_dcp *dcp, u32 swap_enabled)
 			continue;
 		if (dcp->cursor_has_surf && i == dcp->cursor_surf && dcp->cursor_off)
 			continue;
-		if (dcp->overlay_has_surf && i == dcp->overlay_surf && dcp->overlay_off)
+		if (dcp->overlay_has_surf && i == dcp->overlay_surf &&
+		    (dcp->overlay_off || iomfb_overlay_yields_h17p(dcp)))
 			continue;
 		if (ci->has_surf && i == ci->surf) {
 			scoped_guard(spinlock_irqsave, &ci->lock)

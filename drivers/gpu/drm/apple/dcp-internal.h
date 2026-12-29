@@ -2991,6 +2991,7 @@ int dcp_indicator_probe(struct apple_dcp *dcp);
 void dcp_indicator_release(struct apple_dcp *dcp);
 void dcp_indicator_bind(struct apple_dcp *dcp);
 void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit);
+bool dcp_indicator_wanted(struct apple_dcp *dcp);
 struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 						     const struct drm_crtc_state *cs);
 void dcp_indicator_frame_put(struct dcp_indicator_frame *frame);

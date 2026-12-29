@@ -5149,6 +5149,297 @@ static void v27_3plane_overlay_retire_on_wake_test(struct kunit *test)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
+static void v27_layer_fb_free(struct kref *kref)
+{
+}
+
+/*
+ * DCP blends three layers: a present that shows the capture indicator nulls
+ * the auxiliary overlay's slot, whether it sets the indicator itself or leaves
+ * the image of the retained scanout, and the next one without the indicator
+ * shows the overlay again. The primary and the cursor stay.
+ */
+static void v27_3plane_indicator_takes_layer_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
+						 DCP_IOMFB_METHODS_DEFAULT);
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct iomfb_scanout_h17p *first, *next;
+	struct drm_framebuffer *fb;
+	unsigned int i;
+
+	/* One framebuffer per slot. */
+	fb = kunit_kcalloc(test, 4, sizeof(*fb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+	for (i = 0; i < 4; i++) {
+		kref_init(&fb[i].base.refcount);
+		fb[i].base.free_cb = v27_layer_fb_free;
+	}
+
+	dcp->cursor_has_surf = true;
+	dcp->cursor_surf = 1;
+	dcp->cursor_off = false;
+	dcp->overlay_has_surf = true;
+	dcp->overlay_surf = 2;
+	dcp->overlay_off = false;
+	spin_lock_init(&dcp->camera_ind.lock);
+	dcp->camera_ind.has_surf = true;
+	dcp->camera_ind.surf = 3;
+
+	first = kzalloc_obj(*first);
+	next = kzalloc_obj(*next);
+	KUNIT_ASSERT_TRUE(test, first && next);
+	INIT_LIST_HEAD(&first->link);
+	INIT_LIST_HEAD(&next->link);
+	/* On the panel: primary, cursor and overlay. */
+	for (i = 0; i < 3; i++) {
+		first->fb[i] = &fb[i];
+		drm_framebuffer_get(&fb[i]);
+		next->fb[i] = &fb[i];
+		drm_framebuffer_get(&fb[i]);
+	}
+	next->fb[3] = &fb[3];
+	drm_framebuffer_get(&fb[3]);
+
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = first;
+
+	/* Without the indicator the overlay's slot is sent as it was built. */
+	memset(req, 0, sizeof(*req));
+	req->surf_null[3] = true;
+	req->swap.swap_enabled = BIT(0) | BIT(1) | BIT(2);
+	iomfb_prepare_cursor_h17p(dcp);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[2]);
+	KUNIT_EXPECT_EQ(test, req->swap.swap_enabled, (u32)(BIT(0) | BIT(1) | BIT(2)));
+
+	/* All four in one present: checked before the indicator was asked for. */
+	dcp->iomfb.next_scanout = next;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_enabled = BIT(0) | BIT(1) | BIT(2) | BIT(3);
+	req->swap.swap_completed = req->swap.swap_enabled;
+	iomfb_prepare_cursor_h17p(dcp);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[0]);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[1]);
+	KUNIT_EXPECT_TRUE(test, req->surf_null[2]);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[3]);
+	KUNIT_EXPECT_TRUE(test, !!(req->swap.swap_enabled & BIT(2)));
+	/* Nothing of the overlay stays on the panel. */
+	KUNIT_EXPECT_FALSE(test, iomfb_scanout_keeps_surface_h17p(dcp, BIT(0) | BIT(1) | BIT(3)));
+
+	/* Its completion lets go of the overlay's framebuffer. */
+	next->fb[3] = NULL;
+	drm_framebuffer_put(&fb[3]);
+	dcp->camera_ind.has_surf = false;
+	iomfb_scanout_complete_h17p(dcp, true);
+	dcp->camera_ind.has_surf = true;
+	KUNIT_ASSERT_PTR_EQ(test, dcp->iomfb.scanout, next);
+	KUNIT_EXPECT_NULL(test, next->fb[2]);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb[2].base.refcount), 1U);
+
+	/* A replay (brightness) while the panel still has the indicator. */
+	next->fb[3] = &fb[3];
+	drm_framebuffer_get(&fb[3]);
+	next->fb[2] = &fb[2];
+	drm_framebuffer_get(&fb[2]);
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_enabled = BIT(0);
+	iomfb_prepare_cursor_h17p(dcp);
+	KUNIT_EXPECT_TRUE(test, req->surf_null[2]);
+	KUNIT_EXPECT_TRUE(test, !!(req->swap.swap_enabled & BIT(2)));
+
+	/* The indicator is gone and the commit carries the overlay again. */
+	next->fb[3] = NULL;
+	drm_framebuffer_put(&fb[3]);
+	next->fb[2] = NULL;
+	drm_framebuffer_put(&fb[2]);
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_enabled = BIT(0) | BIT(1) | BIT(2);
+	iomfb_prepare_cursor_h17p(dcp);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[2]);
+	KUNIT_EXPECT_TRUE(test, !!(req->swap.swap_enabled & BIT(2)));
+
+	for (i = 0; i < 2; i++)
+		drm_framebuffer_put(next->fb[i]);
+	kfree(next);
+	dcp->iomfb.scanout = NULL;
+	mutex_unlock(&dcp->iomfb.lock);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, kref_read(&fb[i].base.refcount), 1U);
+}
+
+/*
+ * The calls of one present in their order: the swap builder puts the indicator
+ * into the snapshot, then the start of the swap nulls the overlay, and the
+ * completion retires it. The present after the indicator has both slots free.
+ */
+static void v27_3plane_indicator_present_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
+						 DCP_IOMFB_METHODS_DEFAULT);
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct iomfb_scanout_h17p *with, *without;
+	struct dcp_indicator_frame *ind;
+	struct drm_framebuffer *fb;
+	bool was_shown = true;
+	unsigned int i;
+
+	fb = kunit_kcalloc(test, 3, sizeof(*fb), GFP_KERNEL);
+	ind = kunit_kzalloc(test, sizeof(*ind), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, fb && ind);
+	for (i = 0; i < 3; i++) {
+		kref_init(&fb[i].base.refcount);
+		fb[i].base.free_cb = v27_layer_fb_free;
+	}
+	kref_init(&ind->fb.base.refcount);
+	ind->fb.base.free_cb = v27_layer_fb_free;
+
+	dcp->cursor_has_surf = true;
+	dcp->cursor_surf = 1;
+	dcp->overlay_has_surf = true;
+	dcp->overlay_surf = 2;
+	spin_lock_init(&dcp->camera_ind.lock);
+	dcp->camera_ind.has_surf = true;
+	dcp->camera_ind.surf = 3;
+
+	with = kzalloc_obj(*with);
+	without = kzalloc_obj(*without);
+	KUNIT_ASSERT_TRUE(test, with && without);
+	INIT_LIST_HEAD(&with->link);
+	INIT_LIST_HEAD(&without->link);
+	for (i = 0; i < 3; i++) {
+		with->fb[i] = &fb[i];
+		drm_framebuffer_get(&fb[i]);
+		without->fb[i] = &fb[i];
+		drm_framebuffer_get(&fb[i]);
+	}
+
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.next_scanout = with;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_enabled = BIT(0) | BIT(1) | BIT(2) | BIT(3);
+	req->swap.swap_completed = req->swap.swap_enabled;
+	/* The snapshot takes the caller's reference of the image. */
+	drm_framebuffer_get(&ind->fb);
+	KUNIT_EXPECT_TRUE(test, iomfb_scanout_set_indicator_h17p(dcp, ind, &was_shown));
+	KUNIT_EXPECT_FALSE(test, was_shown);
+	KUNIT_EXPECT_PTR_EQ(test, with->fb[3], &ind->fb);
+	iomfb_prepare_cursor_h17p(dcp);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[0]);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[1]);
+	KUNIT_EXPECT_TRUE(test, req->surf_null[2]);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[3]);
+	iomfb_scanout_complete_h17p(dcp, true);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->iomfb.scanout, with);
+	KUNIT_EXPECT_NULL(test, with->fb[2]);
+	KUNIT_EXPECT_PTR_EQ(test, with->fb[3], &ind->fb);
+
+	/* The indicator goes: this present shows the overlay again. */
+	dcp->iomfb.next_scanout = without;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_enabled = BIT(0) | BIT(1) | BIT(2) | BIT(3);
+	req->swap.swap_completed = req->swap.swap_enabled;
+	req->surf_null[3] = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_scanout_set_indicator_h17p(dcp, NULL, &was_shown));
+	KUNIT_EXPECT_TRUE(test, was_shown);
+	iomfb_prepare_cursor_h17p(dcp);
+	KUNIT_EXPECT_FALSE(test, req->surf_null[2]);
+	iomfb_scanout_complete_h17p(dcp, true);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->iomfb.scanout, without);
+	KUNIT_EXPECT_PTR_EQ(test, without->fb[2], &fb[2]);
+	KUNIT_EXPECT_NULL(test, without->fb[3]);
+	KUNIT_EXPECT_EQ(test, kref_read(&ind->fb.base.refcount), 1U);
+
+	for (i = 0; i < 3; i++) {
+		KUNIT_EXPECT_EQ(test, kref_read(&fb[i].base.refcount), 2U);
+		drm_framebuffer_put(without->fb[i]);
+	}
+	kfree(without);
+	dcp->iomfb.scanout = NULL;
+	mutex_unlock(&dcp->iomfb.lock);
+}
+
+/*
+ * While the capture indicator is wanted, a commit cannot turn the auxiliary
+ * overlay on, move it or give it a new picture. The same picture in the same
+ * place (the driver's own commits, a mode set) and resume pass, as do the
+ * other planes.
+ */
+static void v27_3plane_indicator_refuses_overlay_test(struct kunit *test)
+{
+	struct {
+		struct apple_plane plane;
+		struct apple_plane_state old, new;
+		struct drm_atomic_commit commit;
+	} *f;
+	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
+						 DCP_IOMFB_METHODS_DEFAULT);
+	struct drm_framebuffer *fb;
+	struct drm_crtc *crtc;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	fb = kunit_kcalloc(test, 2, sizeof(*fb), GFP_KERNEL);
+	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, f && fb && crtc);
+	spin_lock_init(&dcp->camera_ind.lock);
+	dcp->camera_ind.has_surf = true;
+	dcp->camera_ind.surf = 3;
+	dcp->overlay_has_surf = true;
+	dcp->overlay_surf = 2;
+	f->plane.base.type = DRM_PLANE_TYPE_OVERLAY;
+	f->plane.iomfb_surf = 2;
+	f->old.base.crtc = crtc;
+	f->old.base.fb = &fb[0];
+	f->old.base.visible = true;
+	f->new.base.plane = &f->plane.base;
+	f->new.base.crtc = crtc;
+	f->new.base.fb = &fb[1];
+	f->new.base.visible = true;
+
+	/* Not wanted: free to use. */
+	KUNIT_EXPECT_FALSE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						       &f->new.base));
+	dcp->camera_ind.want.mask = 1;
+	KUNIT_EXPECT_TRUE(test, dcp_indicator_wanted(dcp));
+	/* A new picture, then turning it on. */
+	KUNIT_EXPECT_TRUE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						      &f->new.base));
+	f->old.base.fb = &fb[1];
+	f->old.base.visible = false;
+	KUNIT_EXPECT_TRUE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						      &f->new.base));
+	/* The same picture. */
+	f->old.base.visible = true;
+	KUNIT_EXPECT_FALSE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						       &f->new.base));
+	/* The same picture moved, resized or cropped differently. */
+	f->new.base.crtc_x = 8;
+	KUNIT_EXPECT_TRUE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						      &f->new.base));
+	f->new.base.crtc_x = 0;
+	f->new.base.crtc_w = 640;
+	KUNIT_EXPECT_TRUE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						      &f->new.base));
+	f->new.base.crtc_w = 0;
+	f->new.base.src_h = 360 << 16;
+	KUNIT_EXPECT_TRUE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						      &f->new.base));
+	f->new.base.src_h = 0;
+	/* Resume puts back what the suspend took off. */
+	f->old.base.visible = false;
+	f->commit.duplicated = true;
+	KUNIT_EXPECT_FALSE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						       &f->new.base));
+	f->commit.duplicated = false;
+	/* Another surface, and a display without the indicator's surface. */
+	f->plane.iomfb_surf = 1;
+	KUNIT_EXPECT_FALSE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						       &f->new.base));
+	f->plane.iomfb_surf = 2;
+	dcp->camera_ind.has_surf = false;
+	KUNIT_EXPECT_FALSE(test, apple_overlay_blocked(dcp, &f->commit, &f->old.base,
+						       &f->new.base));
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -5222,6 +5513,9 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_fastset_invalidates_idle_and_blm_test),
 	KUNIT_CASE(v27_3plane_overlay_and_cursor_test),
 	KUNIT_CASE(v27_3plane_overlay_retire_on_wake_test),
+	KUNIT_CASE(v27_3plane_indicator_takes_layer_test),
+	KUNIT_CASE(v27_3plane_indicator_present_test),
+	KUNIT_CASE(v27_3plane_indicator_refuses_overlay_test),
 	{}
 };
 
