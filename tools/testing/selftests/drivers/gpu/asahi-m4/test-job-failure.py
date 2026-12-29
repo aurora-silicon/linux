@@ -614,6 +614,50 @@ fn compute_ooo_retirement_tracks_gaps_and_rejects_unpublished_or_duplicate() {
     assert_eq!(queue.compute_ooo.load(Ordering::Acquire),0);
 }
 #[test]
+fn compute_ooo_span_caps_publication_before_64bit_overflow_and_resumes_on_head_retire() {
+    assert_eq!(Order::COMPUTE_OOO_MAX_SPAN, 65);
+    for base in [0u64, 10_000u64] {
+        let queue=Arc::new(QueueState{
+            completed:[AtomicU64::new(0),AtomicU64::new(base)],
+            published:[AtomicU64::new(0),AtomicU64::new(base)],
+            cancelled_at:[const{AtomicU64::new(0)};2],
+            compute_ooo:AtomicU64::new(0),
+        });
+        // 66 barrier-free compute commands: seq base+1 ..= base+66.
+        let orders:Vec<Order>=(0..66u16).map(|i| {
+            Order::new([0,base],[0,i],[NONE;2],[0;2],COMPUTE).unwrap()
+        }).collect();
+        let qjob=job_with_orders(1,Arc::new(Status::new()),vec![],orders,queue.clone());
+        // Pipe A publishes seq base+1 and keeps it in flight.
+        assert_eq!(qjob.check_command_dependencies(0),Ok(()));
+        queue.published[COMPUTE].store(base+1,Ordering::Release);
+        // Pipe B publishes and retires base+2 ..= base+65 out of order (filling all 64 OOO bits).
+        for i in 1..65u32 {
+            assert_eq!(qjob.check_command_dependencies(i),Ok(()));
+            queue.published[COMPUTE].store(base+u64::from(i)+1,Ordering::Release);
+            qjob.command_retired(i).unwrap();
+        }
+        assert_eq!(queue.completed[COMPUTE].load(Ordering::Acquire),base);
+        assert_eq!(queue.compute_ooo.load(Ordering::Acquire),u64::MAX);
+        // Seq base+66 must wait (EAGAIN) rather than publishing and hitting shift >= 64 on retire.
+        assert!(!qjob.orders[65].ready([0,base],[0,base+65]));
+        assert_eq!(qjob.check_command_dependencies(65),Err(EAGAIN));
+        // Render commands on the same queue are unaffected by the compute OOO span cap.
+        let render_order=Order::new([base,0],[65,0],[NONE;2],[0;2],RENDER).unwrap();
+        assert!(render_order.ready([base,base],[base+65,base+65]));
+        // Once pipe A retires base+1, completed jumps across all 64 OOO bits to base+65.
+        qjob.command_retired(0).unwrap();
+        assert_eq!(queue.completed[COMPUTE].load(Ordering::Acquire),base+65);
+        assert_eq!(queue.compute_ooo.load(Ordering::Acquire),0);
+        // Seq base+66 is immediately ready and retires cleanly.
+        assert!(qjob.orders[65].ready([0,base+65],[0,base+65]));
+        assert_eq!(qjob.check_command_dependencies(65),Ok(()));
+        queue.published[COMPUTE].store(base+66,Ordering::Release);
+        qjob.command_retired(65).unwrap();
+        assert_eq!(queue.completed[COMPUTE].load(Ordering::Acquire),base+66);
+    }
+}
+#[test]
 fn fw_wait_defers_until_producer_queue_publishes_and_propagates_failure() {
     let q1=Arc::new(QueueState{completed:[const{AtomicU64::new(0)};2],published:[const{AtomicU64::new(0)};2],cancelled_at:[const{AtomicU64::new(0)};2],compute_ooo:AtomicU64::new(0)});
     let q2=Arc::new(QueueState{completed:[const{AtomicU64::new(0)};2],published:[const{AtomicU64::new(0)};2],cancelled_at:[const{AtomicU64::new(0)};2],compute_ooo:AtomicU64::new(0)});

@@ -20,7 +20,7 @@ The measured profile connects the public powerlog parser to
 context. Its arguments
 are the validated maximum commanded nits, an optional inherited level, an
 optional documented ADT default, and a callback that schedules the central
-outbound queue. Maximum must fit the backlight core's signed integer range.
+outbound queue. Maximum is at most 65535 nits, as a fade uses 16.16 fixed point.
 An inherited zero is valid and takes precedence over the default. With neither
 level available, configuration returns ``-ENODATA``. The policy backlight is registered only after configuration succeeds.
 Configuration must precede any existing backlight registration; it returns
@@ -38,8 +38,33 @@ asynchronous registration could otherwise win the race.
 
 ``brightness`` is the requested restore target. ``actual_brightness`` is the
 last completed commanded level, initially the inherited/default estimate. This
-is not a photometric measurement. Updates step immediately; no kernel fade or
-initial-brightness/blank-level override is introduced.
+is not a photometric measurement. Both are whole nits. No initial-brightness or
+blank-level override is introduced.
+
+Fades
+-----
+
+A new level for a lit panel fades in over 250 ms. Blanking and unblanking step
+at once, and so does the first level for a panel whose level is not known. The
+fade is even in lightness, the cube root of the luminance (CIE L*), and its
+levels are 16.16 nits, which the firmware takes as binary64. The last one is the
+requested level itself.
+
+Every present takes the fade's level at that moment. A still screen is presented
+again about every 8 ms for it. While the compositor sends frames, they carry the
+level, and none is presented for the level alone until 25 ms have passed without
+one, as such a present holds up the next frame for a refresh. On M4 (T8132)
+every present for the level alone waits 25 ms for a frame, so a still
+screen there has a step about every 32 ms. A level less than 1/512 from the last
+one is not presented, nor is one with the same DAC value where the firmware
+takes that; the last level always is.
+
+A write during a fade moves its target and does not start it again. A held key,
+a slider or a desktop that fades by itself writes a series of levels, and a new
+250 ms fade for each would hold the panel back until the writes end. A write
+sets the end of the fade to one and a half intervals between writes from now, or
+keeps the speed the panel has if the target moved less than the panel did. No
+write moves the panel faster than its whole range in 250 ms.
 
 Queue and lifetime contract
 ---------------------------
@@ -133,7 +158,7 @@ Measured activation and software replay
 
 Linux-boundary measurements on the default J700 driver establish an 18-byte
 fragment at A408 offsets 0x354 through 0x365. Brightness-enabled presents use
-``01 00 00 00 01 01 01 00 01 00`` followed by integer little-endian binary64
+``01 00 00 00 01 01 01 00 01 00`` followed by little-endian binary64
 nits. Ordinary presents disable the activation and nits fragment. Its individual control
 bytes have no separately inferred semantics. The two binary64 ceiling fields
 at 0x36e and 0x376 carry the raw panel maximum on every internal present,

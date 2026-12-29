@@ -3616,6 +3616,33 @@ static void apple_sleep_test_t6040_require_enclave(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, true));
 }
 
+static bool sleep_test_vetoes;
+
+static bool apple_sleep_test_vetoes(struct device *dev)
+{
+	return sleep_test_vetoes;
+}
+
+/* What both sleep drivers ask: a driver's veto counts while it is bound and says so. */
+static void apple_sleep_test_driver_veto(struct kunit *test)
+{
+	struct device *ctl = kunit_device_register(test, "sleep-test-ctl");
+	struct device *dev = kunit_device_register(test, "sleep-test-gpu");
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctl);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_FALSE(test, apple_sleep_driver_vetoes_deep(ctl));
+	KUNIT_ASSERT_EQ(test, devm_apple_sleep_deep_veto(dev, apple_sleep_test_vetoes), 0);
+
+	sleep_test_vetoes = false;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_driver_vetoes_deep(ctl));
+	sleep_test_vetoes = true;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_driver_vetoes_deep(ctl));
+
+	kunit_device_unregister(test, dev);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_driver_vetoes_deep(ctl));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
@@ -3673,6 +3700,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
+	KUNIT_CASE(apple_sleep_test_driver_veto),
 	{}
 };
 

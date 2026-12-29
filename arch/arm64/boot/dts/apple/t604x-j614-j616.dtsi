@@ -165,6 +165,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 35 % duty */
+			max-duty-cycle-bp = <3500>;
 		};
 	};
 };
@@ -383,11 +385,17 @@
 	status = "okay";
 };
 
+&smc_gpio_low {
+	apple,output-templates = <0xe 0x00800000>, <0x1c 0x00010000>;
+	apple,write-only-outputs = <0x1c>;
+};
+
 &mtp_hid {
 	/* SMC key gp1c powers the trackpad analog front end. */
-	apple,afe-smc = <&smc>;
+	apple,afe-reset-gpios = <&smc_gpio_low 0x1c GPIO_ACTIVE_HIGH>;
 
 	mtp_mt: multi-touch {
+		apple,power-method = <2>;
 	};
 
 	keyboard: keyboard {

@@ -467,9 +467,9 @@ static void dcp_v14_backlight_kick(struct apple_dcp *dcp)
 
 /*
  * The panel's level policy, set up once the panel runs: at most 500 nits
- * (less if the panel's DT record says so), and no fades. No boot loader
- * level is known, so none is presented until userspace sets one; until
- * then the backlight reports DCP_V14_NITS_DEFAULT as its requested level
+ * (less if the panel's DT record says so). No boot loader level is known, so
+ * none is presented until userspace sets one, without a fade; until then
+ * the backlight reports DCP_V14_NITS_DEFAULT as its requested level
  * and no actual level (dcp_backlight.c). dcp_backlight_configure()
  * registers the device from bl_register_wq.
  */
@@ -2542,6 +2542,7 @@ struct dcp_v14_edr_plan {
 	struct dcp_v14_edr_wire wire;
 };
 
+/* @sdr, SDR white, is in 16.16 nits. */
 static void dcp_v14_plan_edr(const struct apple_dcp *dcp, bool panel_edr,
 			     bool has_surface, bool carries, u32 sdr,
 			     struct dcp_v14_edr_plan *plan)
@@ -2588,7 +2589,7 @@ static void dcp_v14_plan_edr(const struct apple_dcp *dcp, bool panel_edr,
 	prev_sdr = dcp->edr_sdr;
 	restart = dcp->edr_restart;
 	if (output_edr)
-		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
+		target = dcp_edr_target(peak * DCP_BL_NIT, sdr, dcp->panel.edr_ceiling);
 	if (restart && output_edr) {
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
@@ -2598,11 +2599,11 @@ static void dcp_v14_plan_edr(const struct apple_dcp *dcp, bool panel_edr,
 		return;
 
 	next = dcp_edr_next(cur, target, prev_sdr, sdr);
-	bri = min_t(u64, (u64)sdr * next / DCP_EDR_UNITY, peak);
+	bri = min_t(u64, (u64)sdr * next / DCP_EDR_UNITY, (u64)peak * DCP_BL_NIT);
 	plan->encode = true;
 	plan->clear_restart = true;
 	plan->wire.set_nits = true;
-	plan->wire.nits_bits = dcp_v14_nits_binary64(bri);
+	plan->wire.nits_bits = dcp_nits_binary64(bri);
 	plan->wire.set_scale = true;
 	plan->wire.scale_bits = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	if (output_edr) {
@@ -2621,7 +2622,7 @@ static void dcp_v14_plan_edr(const struct apple_dcp *dcp, bool panel_edr,
 	 */
 	if (next != target && next != cur) {
 		plan->wire.set_limit = true;
-		plan->wire.limit_bits = dcp_binary64_ratio((u64)bri * 13, 10);
+		plan->wire.limit_bits = dcp_binary64_ratio((u64)bri * 13, 10 * DCP_BL_NIT);
 	} else if (next == target) {
 		/* A new SDR white can put the current headroom at target. */
 		plan->wire.set_limit = true;
@@ -2632,29 +2633,29 @@ static void dcp_v14_plan_edr(const struct apple_dcp *dcp, bool panel_edr,
 }
 
 static bool dcp_v14_swap_nits_prepare(struct apple_dcp_v14 *v14, u8 *swap,
-				      struct dcp_backlight_present *present, u32 *sdr_nits)
+				      struct dcp_backlight_present *present, u32 *sdr_q16)
 {
 	struct apple_dcp *dcp = READ_ONCE(v14->dcp);
 	int prepared;
 
 	lockdep_assert_held(&v14->lock);
-	*sdr_nits = DCP_V14_NITS_DEFAULT;
+	*sdr_q16 = DCP_V14_NITS_DEFAULT * DCP_BL_NIT;
 	/* The policy exists only on the T6030 panel: nothing else is asked. */
 	if (!dcp || !dcp_v14_board_nits(v14) || !dcp_backlight_active(dcp))
 		return false;
 	if (!dcp_v14_swap_takes_nits(true, v14->external, dcp_is_typec_output(dcp), true))
 		return false;
-	/* -EALREADY: no change (present->nits keeps 0 on a dark panel). */
+	/* -EALREADY: no change (present->nits_q16 keeps 0 on a dark panel). */
 	prepared = dcp_backlight_prepare(dcp, true, present);
 	if (prepared == -EALREADY) {
-		*sdr_nits = present->nits;
+		*sdr_q16 = present->nits_q16;
 		return false;
 	}
 	if (prepared)
 		return false;
-	*sdr_nits = present->nits;
+	*sdr_q16 = present->nits_q16;
 	/* The policy's maximum is at most the wire bound; never above it. */
-	if (WARN_ON_ONCE(dcp_v14_encode_nits(swap, true, present->nits))) {
+	if (WARN_ON_ONCE(dcp_v14_encode_nits(swap, true, present->nits_q16))) {
 		dcp_backlight_complete(dcp, present->sequence, false);
 		v14->nits_refused++;
 		return false;
@@ -2665,9 +2666,9 @@ static bool dcp_v14_swap_nits_prepare(struct apple_dcp_v14 *v14, u8 *swap,
 static bool __maybe_unused dcp_v14_swap_nits(struct apple_dcp_v14 *v14, u8 *swap,
 					     struct dcp_backlight_present *present)
 {
-	u32 sdr_nits;
+	u32 sdr_q16;
 
-	return dcp_v14_swap_nits_prepare(v14, swap, present, &sdr_nits);
+	return dcp_v14_swap_nits_prepare(v14, swap, present, &sdr_q16);
 }
 
 static void dcp_v14_swap_nits_done(struct apple_dcp_v14 *v14,
@@ -2705,7 +2706,7 @@ static int dcp_v14_swap_locked_flags(struct apple_dcp_v14 *v14, const u8 *surfac
 	bool typec = READ_ONCE(v14->typec);
 	u32 max_width = typec ? v14->typec_width : v14->panel_width;
 	u32 max_height = typec ? v14->typec_height : v14->panel_height;
-	u32 sdr_nits;
+	u32 sdr_q16;
 	u8 *swap;
 	u32 id;
 	int ret;
@@ -2746,10 +2747,10 @@ static int dcp_v14_swap_locked_flags(struct apple_dcp_v14 *v14, const u8 *surfac
 		if (dcp_v14_board_stamps_swaps(v14->board, v14->external || v14->typec) &&
 		    v14->timed)
 			dcp_v14_swap_timestamps(swap);
-		nits = dcp_v14_swap_nits_prepare(v14, swap, &present, &sdr_nits);
+		nits = dcp_v14_swap_nits_prepare(v14, swap, &present, &sdr_q16);
 		panel_edr = dcp && dcp_v14_board_nits(v14) && !v14->external && !typec &&
 			    READ_ONCE(dcp->panel.peak_nits) > 0;
-		dcp_v14_plan_edr(dcp, panel_edr, !!surface, nits, sdr_nits, &edr);
+		dcp_v14_plan_edr(dcp, panel_edr, !!surface, nits, sdr_q16, &edr);
 		if (edr.encode)
 			dcp_v14_encode_edr(swap, &edr.wire);
 		ret = dcp_v14_call_guarded(v14, A(407), swap, DCP_V14_SWAP_SIZE, result, sizeof(result),

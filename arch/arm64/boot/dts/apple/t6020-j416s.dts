@@ -57,6 +57,29 @@
 };
 
 /*
+ * This SMC has no Ftst unlock key. It accepts manual fan targets directly and
+ * takes both fans back on release, but does not regulate a fan while it is in
+ * manual mode. Watch TCMz (SoC die) meanwhile: the GPU sensor keys used on
+ * J416c read back -EIO on this SoC and are hidden, and TCMz follows GPU load.
+ *
+ * The 100 C limit sits 5 C below the 105 C control trip of the J416s CPU
+ * thermal zones (matching J416c), with 10 C hysteresis.
+ */
+&smc_hwmon {
+	apple,fan-guard-keys = "TCMz";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+};
+
+/*
  * With the PMP managing DCS and fabric, CPU-only load stays at the idle
  * memory state; the CPU clients' floor raises it while the CPUs are busy:
  * request class 0x21 (fabric) at 3 and class 0x25 (DCS) at 3, the top of

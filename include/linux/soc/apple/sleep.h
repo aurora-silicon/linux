@@ -229,6 +229,8 @@ u64 apple_sleep_resume_count(void);
  * @vetoes runs under a lock that the unbind also takes: it must not take device_lock(@dev).
  */
 int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev));
+/* For the sleep drivers' .deep_vetoed: asks each of those. */
+bool apple_sleep_driver_vetoes_deep(struct device *dev);
 
 /*
  * For a registered coprocessor: the last of its stop that may still refuse the sleep, run

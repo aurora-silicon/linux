@@ -1705,6 +1705,9 @@ static void dwc3_get_software_properties(struct dwc3 *dwc,
 	if (properties->xhci_run_in_s2idle)
 		dwc->xhci_run_in_s2idle = true;
 
+	if (properties->usb3_hub_no_u1)
+		dwc->usb3_hub_no_u1 = true;
+
 	dwc->gsbuscfg0_reqinfo = DWC3_GSBUSCFG0_REQINFO_UNSPECIFIED;
 
 	if (properties->gsbuscfg0_reqinfo !=

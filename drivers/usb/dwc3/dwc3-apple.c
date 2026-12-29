@@ -901,6 +901,8 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	 * wake the system; the core stays powered across system sleep, see dwc3_apple_init().
 	 */
 	probe_data.properties.xhci_run_in_s2idle = true;
+	/* The link to a Realtek 0bda:0423 hub dies with U1 and U2 both on (T6040). */
+	probe_data.properties.usb3_hub_no_u1 = true;
 
 	/*
 	 * This runs from the role switch callback, so a failure leaves the glue

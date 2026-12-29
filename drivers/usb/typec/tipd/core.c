@@ -1056,9 +1056,16 @@ static void tps6598x_handle_plug_event(struct tps6598x *tps, u32 status)
 	}
 }
 
-/* The mux held the change up, see cd321x_pm_mux_held(). */
+/*
+ * The mux held the change up, see cd321x_pm_mux_held(). So does a provider that is not
+ * ready yet (-EAGAIN), such as the rear port PHY of a J700 until the driver of its USB
+ * controller is bound: on a port without a USB4/Thunderbolt router, which reports when it
+ * is ready, nothing else would apply the state again.
+ */
 static bool cd321x_mux_held(struct cd321x *cd321x, int ret)
 {
+	if (ret == -EAGAIN)
+		return !cd321x->tbt_switch;
 	return ret == -ETIMEDOUT && typec_mux_timeout_transient(cd321x->mux);
 }
 
@@ -1625,7 +1632,7 @@ static void cd321x_update_work(struct work_struct *work)
 	bool new_connected = st.status & TPS_STATUS_PLUG_PRESENT;
 	u32 reset = 0;
 
-	if (cd321x->pm.force_reconnect)
+	if (cd321x->pm.force_reconnect || cd321x->safe_due)
 		reset |= CD321X_DP_RESET_FORCED;
 	if (st.status_changed & TPS_STATUS_PLUG_PRESENT)
 		reset |= CD321X_DP_RESET_PLUG;
@@ -1698,6 +1705,12 @@ static void cd321x_update_work(struct work_struct *work)
 		reset |= CD321X_DP_RESET_PARTNER;
 	if (!new_connected)
 		reset |= CD321X_DP_RESET_UNPLUG;
+	/*
+	 * A retry reads the port afresh and finds no change any more. If this one ends before
+	 * SAFE went through, the retry has to take the connection down all the same: the display
+	 * route takes no other state until then.
+	 */
+	cd321x->safe_due = !new_connected || was_disconnected;
 
 	/* DisplayPort pin D joining the running USB 3 link keeps the role. */
 	bool dp_joins = dp_mode_changed && !was_disconnected && new_role == old_role &&
@@ -1790,6 +1803,7 @@ static void cd321x_update_work(struct work_struct *work)
 			cd321x->state = old_state;
 			goto retry;
 		}
+		cd321x->safe_due = false;
 		cd321x->dp_status = 0;
 		cd321x->dp_conf = 0;
 		cd321x->display_route_active = false;
@@ -1966,6 +1980,7 @@ retry:
 		cd321x->pm.force_reconnect = false;
 		cd321x->pm.provider_busy = false;
 		cd321x->state_valid = false;
+		cd321x->safe_due = false;
 		dev_err(tps->dev, "Type-C provider shut down; automatic retries stopped\n");
 		tipd_boot_order_done(tps);
 		return;
@@ -1975,7 +1990,12 @@ retry:
 	cd321x->update_status.dp_sid_hpd_low |= st.dp_sid_hpd_low;
 	cd321x->update_status.dp_sid_irq |= st.dp_sid_irq;
 	if (held) {
+		bool force = cd321x->pm.force_reconnect;
+
 		cd321x_retry_held_mux(cd321x);
+		/* A provider that was not ready yet needs no SAFE first. */
+		if (ret == -EAGAIN)
+			cd321x->pm.force_reconnect = force;
 		return;
 	}
 	/* A deferred PCIe activation is not evidence of a failed cable. */

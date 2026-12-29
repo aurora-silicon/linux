@@ -281,27 +281,6 @@
 
 #include "t6050-atc1-dp-tunnel.dtsi"
 
-/* The left-back crossbar (the inventory's, as atc1_dpxbar) and the PHY's tunnel clock gates */
-&atc0_dpxbar {
-	status = "disabled";
-};
-
-&ps_atc0_common_dp_0 {
-	status = "disabled";
-};
-
-&ps_atc0_common_dp_1 {
-	status = "disabled";
-};
-
-&ps_atc0_common_dp_2 {
-	status = "disabled";
-};
-
-&ps_atc0_common_dp_3 {
-	status = "disabled";
-};
-
 /* The left-back PHY's tunnel clock gates, as the other ports' */
 &atc0_phy {
 	power-domains = <&ps_atc0_usb_aon>, <&ps_atc0_common>, <&ps_atc0_phymxwrap>,
