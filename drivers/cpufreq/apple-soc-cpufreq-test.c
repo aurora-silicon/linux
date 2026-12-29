@@ -372,6 +372,68 @@ static void cft_test_timeout(struct kunit *test)
 			APPLE_DVFS_TRANSITION_TIMEOUT);
 }
 
+static void cft_test_transition_delay(struct kunit *test)
+{
+	static const struct apple_soc_cpufreq_info verified_long = {
+		.verify_transition = true,
+		.transition_timeout_us = 2000,
+	};
+	static const struct apple_soc_cpufreq_info verified_default = {
+		.verify_transition = true,
+	};
+	static const struct apple_soc_cpufreq_info unverified = {
+		.transition_timeout_us = 2000,
+	};
+	struct cpufreq_policy policy = {};
+	unsigned int t8140_est;
+
+	/*
+	 * Measured DT clock-latency-ns leaves transition_delay_us at 0 so the
+	 * cpufreq core applies its standard 1.5x margin to the measured value.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_transition_delay_us(&verified_long, 80000),
+			0U);
+	policy.cpuinfo.transition_latency = 80000;
+	policy.transition_delay_us =
+		apple_soc_cpufreq_transition_delay_us(&verified_long, 80000);
+	KUNIT_EXPECT_EQ(test, cpufreq_policy_transition_delay_us(&policy), 120U);
+
+	policy.cpuinfo.transition_latency = 160000;
+	policy.transition_delay_us =
+		apple_soc_cpufreq_transition_delay_us(&verified_long, 160000);
+	KUNIT_EXPECT_EQ(test, cpufreq_policy_transition_delay_us(&policy), 240U);
+
+	/*
+	 * Without clock-latency-ns on a verify_transition SoC, pace governors
+	 * from timeout / APPLE_DVFS_TRANSITION_DIV * 1.5 instead of the 2x
+	 * error-timeout bound (375 us instead of 6000 us for a 2000 us timeout),
+	 * while keeping cpuinfo.transition_latency at the conservative bound.
+	 */
+	policy.cpuinfo.transition_latency = 2 * 2000 * NSEC_PER_USEC;
+	policy.transition_delay_us =
+		apple_soc_cpufreq_transition_delay_us(&verified_long, 0);
+	KUNIT_EXPECT_EQ(test, policy.transition_delay_us, 375U);
+	KUNIT_EXPECT_EQ(test, cpufreq_policy_transition_delay_us(&policy), 375U);
+
+	/* Default 400 us verify_transition timeout -> 50 us * 1.5 = 75 us. */
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_transition_delay_us(&verified_default, 0),
+			75U);
+
+	/* Non-verify_transition SoCs keep core derivation from transition_latency. */
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_transition_delay_us(&unverified, 0),
+			0U);
+
+	/* T8140 matches its configured timeout regardless of timeout override. */
+	t8140_est = apple_soc_cpufreq_timeout(&soc_t8140_info) /
+		    APPLE_DVFS_TRANSITION_DIV;
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_transition_delay_us(&soc_t8140_info, 0),
+			t8140_est + (t8140_est >> 1));
+}
+
 /*
  * Waited-for requests
  */
@@ -4035,6 +4097,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_layout_invariants),
 	KUNIT_CASE_PARAM(cft_test_write, cft_write_gen_params),
 	KUNIT_CASE(cft_test_timeout),
+	KUNIT_CASE(cft_test_transition_delay),
 	KUNIT_CASE(cft_test_request),
 	KUNIT_CASE(cft_test_request_range),
 	KUNIT_CASE(cft_test_set_pstate_busy),

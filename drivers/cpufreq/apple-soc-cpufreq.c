@@ -587,6 +587,35 @@ static u32 apple_soc_cpufreq_timeout(const struct apple_soc_cpufreq_info *info)
 	return info->transition_timeout_us ?: APPLE_DVFS_TRANSITION_TIMEOUT;
 }
 
+/*
+ * Governor update pacing when the OPP table does not state a measured
+ * transition latency. policy->cpuinfo.transition_latency falls back to the
+ * error timeout (twice that on verify_transition SoCs), which is an upper
+ * bound for synchronous waits and idle-parking QoS checks rather than a
+ * normal switching time. Letting cpufreq_policy_transition_delay_us() derive
+ * schedutil's rate_limit_us from that bound stalls frequency updates for
+ * several milliseconds (e.g. 6000 us for a 2000 us timeout), latching brief
+ * boosts at peak frequency.
+ *
+ * Derive policy->transition_delay_us from the estimated transition time
+ * (timeout / APPLE_DVFS_TRANSITION_DIV) with the same 50% margin that
+ * cpufreq_policy_transition_delay_us() applies to a measured latency. When
+ * the OPP table provides clock-latency-ns, return 0 so the cpufreq core
+ * derives the delay from policy->cpuinfo.transition_latency as usual.
+ */
+static unsigned int
+apple_soc_cpufreq_transition_delay_us(const struct apple_soc_cpufreq_info *info,
+				      unsigned long opp_latency_ns)
+{
+	unsigned int latency_us;
+
+	if (opp_latency_ns || !info->verify_transition)
+		return 0;
+
+	latency_us = apple_soc_cpufreq_timeout(info) / APPLE_DVFS_TRANSITION_DIV;
+	return latency_us + (latency_us >> 1);
+}
+
 /* An OPP level is a hardware ID, not the frequency-table array index. */
 static inline bool
 apple_soc_cpufreq_pstate_valid(const struct apple_soc_cpufreq_info *info,
@@ -2762,6 +2791,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 {
 	struct cpufreq_frequency_table *p;
 	int ret, i;
+	unsigned long opp_latency;
 	unsigned int transition_latency;
 	void __iomem *reg_base;
 	struct device *cpu_dev;
@@ -2883,8 +2913,9 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	}
 	of_node_put(cluster);
 
-	transition_latency = dev_pm_opp_get_max_transition_latency(cpu_dev);
-	if (!transition_latency) {
+	opp_latency = dev_pm_opp_get_max_transition_latency(cpu_dev);
+	transition_latency = opp_latency;
+	if (!opp_latency) {
 		/* Conservative transaction bound, not a measured transition time. */
 		transition_latency = apple_soc_cpufreq_timeout(info) * NSEC_PER_USEC;
 		if (info->verify_transition)
@@ -2892,8 +2923,10 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	}
 
 	policy->cpuinfo.transition_latency = transition_latency;
+	policy->transition_delay_us =
+		apple_soc_cpufreq_transition_delay_us(info, opp_latency);
 	/* Measured OPP latency if there is one, see "Lazy verification". */
-	priv->transition_ns = dev_pm_opp_get_max_transition_latency(cpu_dev) ?:
+	priv->transition_ns = opp_latency ?:
 		div_u64((u64)apple_soc_cpufreq_timeout(info) * NSEC_PER_USEC,
 			APPLE_DVFS_TRANSITION_DIV);
 	priv->retry_ns = APPLE_DVFS_RETRY_NS;
