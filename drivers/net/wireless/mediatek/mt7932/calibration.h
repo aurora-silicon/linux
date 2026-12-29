@@ -11,6 +11,8 @@
 struct mt7932_cal_completion {
 	unsigned int expected, received;
 	bool active, done;
+	u8 published, next_fragment;
+	unsigned long deadline;
 	int error;
 };
 
@@ -22,9 +24,45 @@ static inline int mt7932_cal_begin(struct mt7932_cal_completion *state, unsigned
 		return -EINVAL;
 	state->expected = expected;
 	state->received = 0;
+	state->published = 0;
+	state->next_fragment = 0;
 	state->done = false;
 	state->active = true;
 	return 0;
+}
+
+/* Only the last fragment of a logical group permits another D6 null.
+ * Called under the response lock after all waits, through the doorbell.
+ */
+static inline bool mt7932_cal_publish(struct mt7932_cal_completion *state,
+				      const u8 *wire, size_t length, u8 seq)
+{
+	const u8 *p;
+	u8 count, part;
+
+	if (!state->active || state->error || state->published >= state->expected ||
+	    !wire || length <= MT7932_ENVELOPE + 20 || length > MT7932_ENVELOPE + 1100 ||
+	    wire[36] != 0xd6 || wire[38] != 1 || !seq || wire[39] != seq || wire[43])
+		return false;
+	p = wire + MT7932_ENVELOPE;
+	count = p[2] >> 4;
+	part = p[2] & 15;
+	if (p[3] != 1 || get_unaligned_le32(p + 4) != length - MT7932_ENVELOPE - 20 ||
+	    part >= count || count > 3 ||
+	    (state->next_fragment ? p[2] != state->next_fragment : part != 0))
+		return false;
+	if (part + 1 == count) {
+		state->published++;
+		state->next_fragment = 0;
+	} else {
+		state->next_fragment = p[2] + 1;
+	}
+	return true;
+}
+
+static inline bool mt7932_cal_echo(const u8 *reply, size_t length)
+{
+	return length == 44 && get_unaligned_le32(reply + 36) == 0x21;
 }
 
 /* Action1 SET only. Caller validates outer/event bounds and dispatches EIDd6

@@ -86,6 +86,18 @@ static inline unsigned int mt7932_channel_5g(unsigned int index)
 	return 149 + 4 * (index - 20);
 }
 
+/* Physical 5 GHz slot index (0..24) for a primary, or -1 if invalid. */
+static inline int mt7932_channel_5g_index(unsigned int primary)
+{
+	if (primary >= 36 && primary <= 64 && !(primary % 4))
+		return (primary - 36) / 4;
+	if (primary >= 100 && primary <= 144 && !(primary % 4))
+		return 8 + (primary - 100) / 4;
+	if (primary >= 149 && primary <= 165 && !((primary - 149) % 4))
+		return 20 + (primary - 149) / 4;
+	return -1;
+}
+
 /* Offset of a 5 GHz primary within its 80 MHz block numbering. */
 static inline unsigned int mt7932_channel_slot(unsigned int primary, unsigned int *base)
 {

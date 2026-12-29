@@ -88,3 +88,21 @@ config MT7932_S2IDLE_KUNIT_TEST
 	  without the ARM64 driver, a wireless stack or any radio hardware.
 	  Cover raw and UDP frames, truncation, fragmentation and padding.
 	  These tests also run on a host under User Mode Linux.
+
+config MT7932_STA_KUNIT_TEST
+	bool "KUnit tests for the MT7932 mac80211 station" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Check the records and descriptors that the mac80211 station sends
+	  to the firmware, and which frames it may send, without a device.
+	  These tests also run on a host under User Mode Linux.
+
+config MT7932_STA_RATE_KUNIT_TEST
+	bool "KUnit tests for the rates of the MT7932 mac80211 station" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && MAC80211=y
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise the rates, records and descriptors of the mac80211 station
+	  with synthetic input, without the ARM64 driver or a radio. These
+	  tests also run on a host under User Mode Linux.

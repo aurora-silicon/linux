@@ -3,3 +3,5 @@ obj-$(CONFIG_MT7601U)	+= mt7601u/
 obj-$(CONFIG_MT76_CORE)	+= mt76/
 obj-$(CONFIG_MT7932_FULLMAC)	+= mt7932/
 obj-$(CONFIG_MT7932_S2IDLE_KUNIT_TEST) += mt7932-s2idle-test.o
+obj-$(CONFIG_MT7932_STA_KUNIT_TEST) += mt7932-sta-test.o
+obj-$(CONFIG_MT7932_STA_RATE_KUNIT_TEST) += mt7932-sta-rate-test.o

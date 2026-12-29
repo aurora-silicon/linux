@@ -209,7 +209,7 @@ void mt_data_complete(struct mt7932 *m, const u8 *packet, size_t length)
 
 	if (!READ_ONCE(m->data_ready))
 		return;
-	count = mt7932_tx_free(packet, length, tokens, ARRAY_SIZE(tokens));
+	count = mt7932_tx_free(packet, length, tokens, NULL, ARRAY_SIZE(tokens));
 	if (count < 0) {
 		dev_warn_ratelimited(&m->pdev->dev, "TX_FREE_INVALID: %d length=%zu\n", count, length);
 		return;
