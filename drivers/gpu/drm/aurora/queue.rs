@@ -83,6 +83,7 @@ pub(crate) use sksm_compute::*;
 pub(crate) use sksm_layout::*;
 pub(crate) use sksm_render::*;
 pub(in crate::queue) use submit_classic::*;
+pub(crate) use tier3::*;
 pub(crate) use waits::*;
 
 const MAX_IN_SYNCS: usize = 2048;
@@ -194,11 +195,7 @@ struct QueueInner {
     /// least recently used graph or QID is parked first ([`park_idle_queue`]).
     last_use_ns: [u64; 2],
     last_was_compute: bool,
-    tier3_comp_fence: Option<Fence>,
-    tier3_comp_qi: Option<usize>,
-    tier3_render_fence: Option<Fence>,
-    tier3_comp_ts_fence: Option<Fence>,
-    tier3_render_ts_fence: Option<Fence>,
+    tier3: Option<KBox<Tier3QueueState>>,
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     render_live: Option<KVVec<Option<LiveRender>>>,
@@ -774,6 +771,7 @@ impl Queue {
         };
         let render_stamp_slot = new_slot()?;
         let failed = stamp_slot.ended_fence(EIO)?;
+        let tier3 = if spec.is_tier3() { Some(Tier3QueueState::new_boxed()?) } else { None };
         let q = Arc::pin_init(
             pin_init!(Self {
                 id,
@@ -832,8 +830,7 @@ impl Queue {
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: None,
                     sksm_render_claim: None, last_use_ns: [0; 2], last_was_compute: true,
-                    tier3_comp_fence: None, tier3_comp_qi: None, tier3_render_fence: None,
-                    tier3_comp_ts_fence: None, tier3_render_ts_fence: None,
+                    tier3,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX], render_live,
                     render_scratch_fp, render_scratch_fp_valid: false, render_live_seq: 0,

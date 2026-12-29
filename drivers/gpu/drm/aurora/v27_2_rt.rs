@@ -865,10 +865,6 @@ const _: () = {
     assert!(v27_2_render::INITBUF_AT + 0x40 <= v27_2_render::OWN_BARRIER_AT);
     assert!(
         v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
-            <= v27_2_render::FS_BARRIER_AT
-    );
-    assert!(
-        v27_2_render::FS_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE
             <= v27_2_abi::COMMAND_STRIDE
     );
 };
@@ -1043,10 +1039,12 @@ pub(crate) fn tier3_stamp_aborted(slot: &StampSlot, stamp: u64) -> bool {
 }
 
 /// Filters `waits` against `self_event_slot` (same hardware queue is already
-/// FIFO) and stamps already retired in `comp_slots`/`render_slot`, deduplicating
-/// by slot and keeping the max stamp. Note: `fs_queue` self-slot ordering uses
-/// `#7150`'s `FS_BARRIER_AT` (`fs_waits` only carries compute fences) and
-/// `ta_queue` does not wait on `FS_EVENT_SLOT` via opcode-4.
+/// FIFO; on `fs_queues[bidx]`, `submit_render` only selects a slot whose
+/// `slot_state` is `Free` and `retired_cursor == head`, so any still-in-flight
+/// prior render lives on a different `FS_EVENT_SLOTS` queue) and stamps already
+/// retired in `comp_slots`/`fs.retired_q_stamp`, deduplicating by slot and
+/// keeping the max stamp. Note: `ta_queue` never waits on `FS_EVENT_SLOTS` via
+/// opcode-4.
 pub(crate) fn filter_tier3_hw_waits(
     waits: &[Tier3HwWait],
     self_event_slot: u32,
@@ -1548,49 +1546,6 @@ impl Tier3PbBufs {
     }
 }
 
-/// Appends external opcode-4 barriers for any active 3D DM queue not already covered by
-/// `FS_BARRIER_AT` on `last_fs_qi`. When `last_fs_covers_prior` is true (pure dependent
-/// render chains or a single in-flight render), no extra barriers are added. Returns
-/// `Err(())` only if appending would exceed `TIER3_MAX_EXT_BARRIERS`.
-pub(crate) fn tier3_collect_uncovered_fs_waits(
-    last_fs_qi: usize,
-    last_fs_covers_prior: bool,
-    active_slots: &[(usize, u64)],
-    ext_waits: &mut [Tier3HwWait; TIER3_MAX_EXT_BARRIERS],
-    n_ext: &mut usize,
-) -> core::result::Result<(), ()> {
-    if last_fs_covers_prior {
-        return Ok(());
-    }
-    for &(qi, q_stamp) in active_slots {
-        if qi == last_fs_qi || qi >= FS_QUEUES || q_stamp == 0 {
-            continue;
-        }
-        let ev = FS_EVENT_SLOTS[qi];
-        let mut merged = false;
-        for w in ext_waits[..*n_ext].iter_mut() {
-            if w.event_slot == ev {
-                if q_stamp > w.stamp {
-                    w.stamp = q_stamp;
-                }
-                merged = true;
-                break;
-            }
-        }
-        if !merged {
-            if *n_ext >= TIER3_MAX_EXT_BARRIERS {
-                return Err(());
-            }
-            ext_waits[*n_ext] = Tier3HwWait {
-                event_slot: ev,
-                stamp: q_stamp,
-            };
-            *n_ext += 1;
-        }
-    }
-    Ok(())
-}
-
 /// Checks whether a per-queue 3D stamp `stamp` was aborted without retiring.
 #[inline]
 pub(crate) const fn tier3_fs_q_stamp_aborted(stamp: u64, retired: u64, aborted: u64) -> bool {
@@ -1601,7 +1556,6 @@ enum RenderSlotState {
     Free,
     InFlight {
         fs_stamp: u64,
-        q_stamp: u64,
         _vm: Arc<Vm>,
     },
 }
@@ -1650,21 +1604,6 @@ pub(crate) const fn tier3_render_slot_unlinked(
     spare_fs_reg: u32,
 ) -> bool {
     pub_ta_reg == 0 && pub_fs_reg == 0 && spare_ta_reg == 0 && spare_fs_reg == 0
-}
-
-/// Returns true when a Tier 3 render must emit a prior-FS firmware barrier on `fs_queue`
-/// before its own `OWN_BARRIER(TA)` and fragment command.
-///
-/// Firmware 27.2 can overlap back-to-back fragment commands on `fs_queue` unless ordered by
-/// an explicit barrier record: when `frag_prior_render != 0` (e.g. `DRM_ASAHI_RENDER_FRAGMENT_BARRIERS`
-/// where TA pipelines ahead of the prior render's FS), the fragment half must wait on the prior
-/// in-flight fragment stamp before starting.
-pub(crate) const fn tier3_render_needs_fs_barrier(
-    frag_prior_render: u64,
-    active_scenes: usize,
-    last_fs_stamp: Option<u32>,
-) -> bool {
-    frag_prior_render != 0 && active_scenes > 0 && last_fs_stamp.is_some()
 }
 
 /// Grace window (ns) a waiting Tier 3 render VM holds the render pipe after the previous VM
@@ -1805,7 +1744,6 @@ struct Tier3RenderState {
     allocated_blocks: u32,
     published_blocks: u32,
     counter_seq: u32,
-    last_fs: Option<(usize, u32, bool)>,
     last_vm_uid: u64,
     handover: Tier3RenderHandover,
     mapped_vms: KVec<(u64, u32)>,
@@ -1879,7 +1817,6 @@ impl Tier3RenderState {
                 allocated_blocks: INITIAL_TVB_BLOCKS,
                 published_blocks: INITIAL_TVB_BLOCKS,
                 counter_seq: 0,
-                last_fs: None,
                 last_vm_uid: 0,
                 handover: Tier3RenderHandover::new(),
                 mapped_vms: KVec::new(),
@@ -2702,7 +2639,6 @@ impl Tier3Runtime {
             s.render.slot_state[bidx] = RenderSlotState::Free;
             s.render.active_scenes = s.render.active_scenes.saturating_sub(1);
             if s.render.active_scenes == 0 {
-                s.render.last_fs = None;
                 s.render.active_render_vm = None;
                 if let Some(tok) = s.render.pb_token {
                     s.render.pb_slots.release(tok);
@@ -2899,7 +2835,6 @@ impl Tier3Runtime {
             }
             if s.render.active_scenes != 0 {
                 s.render.active_scenes = 0;
-                s.render.last_fs = None;
                 s.render.active_render_vm = None;
                 if let Some(tok) = s.render.pb_token {
                     s.render.pb_slots.release(tok);
@@ -4105,14 +4040,12 @@ impl Tier3Runtime {
         scratch_layout: &SceneScratchLayout,
         pb_op: Option<v27_2_render::BufferOp>,
         pb_slot: u32,
-        prev_fs: Option<(usize, u32)>,
-        need_fs_barrier: bool,
         ta_stamp: u32,
         fs_stamp: u32,
         filtered_ta_waits: &[Tier3HwWait],
         filtered_fs_waits: &[Tier3HwWait],
         ta_ptrs: &mut [u64; TIER3_MAX_EXT_BARRIERS + 2],
-        fs_ptrs: &mut [u64; TIER3_MAX_EXT_BARRIERS + 3],
+        fs_ptrs: &mut [u64; TIER3_MAX_EXT_BARRIERS + 2],
     ) -> Result<(usize, usize)> {
         let r = &decoded.render;
         let ta_cmd_va = s.render.cmd_pool.commands.gpu_va + off.ta_cmd as u64;
@@ -4145,11 +4078,6 @@ impl Tier3Runtime {
             cmds[off.fs_cmd + v27_2_render::OWN_BARRIER_AT
                 ..off.fs_cmd + v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE]
                 .fill(0);
-            if need_fs_barrier {
-                cmds[off.fs_cmd + v27_2_render::FS_BARRIER_AT
-                    ..off.fs_cmd + v27_2_render::FS_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE]
-                    .fill(0);
-            }
         }
         {
             let streams = slice_mut(&s.render.cmd_pool.streams);
@@ -4229,13 +4157,6 @@ impl Tier3Runtime {
             fw_stamp: s.fs_queues[bidx].fw_stamp.gpu_va,
             slot: s.fs_queues[bidx].event_slot,
         };
-        let prev_fs_barrier = prev_fs.filter(|_| need_fs_barrier).map(|(pqi, pstamp)| {
-            (
-                s.fs_queues[pqi].fw_stamp.gpu_va,
-                pstamp,
-                s.fs_queues[pqi].event_slot,
-            )
-        });
 
         let ta_seq = s.sequence;
         let fs_seq = ta_seq.wrapping_add(1);
@@ -4422,10 +4343,6 @@ impl Tier3Runtime {
             fs_ptrs[fs_len] = fs_cmd_va + bar_off as u64;
             fs_len += 1;
         }
-        if need_fs_barrier {
-            fs_ptrs[fs_len] = fs_cmd_va + v27_2_render::FS_BARRIER_AT as u64;
-            fs_len += 1;
-        }
         fs_ptrs[fs_len] = fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64;
         fs_len += 1;
         fs_ptrs[fs_len] = fs_cmd_va;
@@ -4445,16 +4362,6 @@ impl Tier3Runtime {
             &v27_2_render::EMPTY_ATTACHMENTS,
         )
         .map_err(|_| EINVAL)?;
-        if let Some((prev_va, prev_stamp, prev_slot)) = prev_fs_barrier {
-            v27_2_render::encode_barrier(
-                &mut fs_cmd_sl[v27_2_render::FS_BARRIER_AT..],
-                prev_va,
-                prev_stamp,
-                prev_slot,
-                fs_stamp,
-            )
-            .map_err(|_| EINVAL)?;
-        }
         v27_2_render::encode_own_barrier(
             &mut fs_cmd_sl[v27_2_render::OWN_BARRIER_AT..],
             &ta_qinfo,
@@ -4790,12 +4697,6 @@ impl Tier3Runtime {
             return Ok(Tier3Submit::Retry);
         };
 
-        let prev_fs = s.render.last_fs;
-        let need_fs_barrier = tier3_render_needs_fs_barrier(
-            r.frag_prior_render,
-            s.render.active_scenes,
-            prev_fs.map(|(_, st, _)| st),
-        );
         let cur_gen = self.source_gen();
         if (!ta_waits.is_empty() && (ta_waits.gen() != cur_gen || self.any_wait_aborted(ta_waits)))
             || (!fs_waits.is_empty()
@@ -4808,40 +4709,13 @@ impl Tier3Runtime {
             s.ta_queue.event_slot,
             |ev, st| self.is_wait_retired(ev, st),
         );
-        let (mut filtered_fs_waits, mut n_fs_waits) = filter_tier3_hw_waits(
+        let (filtered_fs_waits, n_fs_waits) = filter_tier3_hw_waits(
             fs_waits.as_slice(),
             s.fs_queues[bidx].event_slot,
             |ev, st| self.is_wait_retired(ev, st),
         );
-        if let Some((prev_qi, _, prev_covers_prior)) = prev_fs.filter(|_| need_fs_barrier) {
-            if !prev_covers_prior {
-                let mut active = [(0usize, 0u64); RENDER_PASS_SLOTS];
-                let mut n_active = 0usize;
-                for qi in 0..RENDER_PASS_SLOTS {
-                    if let RenderSlotState::InFlight { q_stamp, .. } = s.render.slot_state[qi] {
-                        active[n_active] = (qi, q_stamp);
-                        n_active += 1;
-                    }
-                }
-                if tier3_collect_uncovered_fs_waits(
-                    prev_qi,
-                    prev_covers_prior,
-                    &active[..n_active],
-                    &mut filtered_fs_waits,
-                    &mut n_fs_waits,
-                )
-                .is_err()
-                {
-                    return Ok(self
-                        .render_slot
-                        .oldest_pending()
-                        .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
-                }
-            }
-        }
-        let this_covers_prior = s.render.active_scenes == 0 || need_fs_barrier;
         let ta_need_cmds = (n_ta_waits + 2) as u32;
-        let fs_cmds_needed = (n_fs_waits + 2 + usize::from(need_fs_barrier)) as u32;
+        let fs_cmds_needed = (n_fs_waits + 2) as u32;
 
         if !self.tx_ring_has_space(FS_SUBMISSION_RING)
             || !s.fs_queues[bidx].can_push(fs_cmds_needed)
@@ -4959,7 +4833,7 @@ impl Tier3Runtime {
             }
         };
 
-        let submit_res: Result<(u64, u32)> = (|| {
+        let submit_res: Result = (|| {
             let prev_vm_uid = s.render.last_vm_uid;
             let vm_changed = prev_vm_uid != vm_uid;
             s.render.last_vm_uid = vm_uid;
@@ -4989,7 +4863,7 @@ impl Tier3Runtime {
             let (ta_stamp_val, ta_stamp_wire) = s.ta_queue.next_stamp_pair();
             let (q_stamp_val, q_stamp_wire) = s.fs_queues[bidx].next_stamp_pair();
             let mut ta_ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 2];
-            let mut fs_ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 3];
+            let mut fs_ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 2];
             let (ta_len, fs_len) = self.encode_render_records(
                 &mut s,
                 decoded,
@@ -5004,8 +4878,6 @@ impl Tier3Runtime {
                 &scratch_layout,
                 pb_op,
                 tok.slot,
-                prev_fs.map(|(qi, st, _)| (qi, st)),
-                need_fs_barrier,
                 ta_stamp_wire,
                 q_stamp_wire,
                 &filtered_ta_waits[..n_ta_waits],
@@ -5061,35 +4933,33 @@ impl Tier3Runtime {
                 s.render.pb_initialized = true;
                 s.render.published_blocks = s.render.allocated_blocks;
             }
-            if this_covers_prior {
-                fence::export_source(
-                    &fence,
-                    FwSource {
-                        qid: s.fs_queues[bidx].event_slot,
-                        ts: q_stamp_val,
-                        render: true,
-                        vm: vm.id,
-                        gen: cur_gen,
-                        has_host_ts: self.render_slot.host_timestamps_pending(),
-                    },
-                );
-            }
-            Ok((q_stamp_val, q_stamp_wire))
+            /* Every Tier 3 render exports its per-queue FS_EVENT_SLOTS source;
+             * Queue tracks all active uncovered renders so cross-engine and
+             * cross-queue waits adopt every uncovered slot without clobbering. */
+            fence::export_source(
+                &fence,
+                FwSource {
+                    qid: s.fs_queues[bidx].event_slot,
+                    ts: q_stamp_val,
+                    render: true,
+                    vm: vm.id,
+                    gen: cur_gen,
+                    has_host_ts: self.render_slot.host_timestamps_pending(),
+                },
+            );
+            Ok(())
         })();
 
-        let (q_stamp_val, q_stamp_wire) = match submit_res {
-            Ok(v) => v,
-            Err(e) => {
-                self.render_slot.rollback(fs_stamp_val, e);
-                if acquired_tok {
-                    s.render.pb_initialized = false;
-                    s.render.active_render_vm = None;
-                    s.render.pb_slots.release(tok);
-                }
-                s.render.handover.remove(vm_uid);
-                return Err(e);
+        if let Err(e) = submit_res {
+            self.render_slot.rollback(fs_stamp_val, e);
+            if acquired_tok {
+                s.render.pb_initialized = false;
+                s.render.active_render_vm = None;
+                s.render.pb_slots.release(tok);
             }
-        };
+            s.render.handover.remove(vm_uid);
+            return Err(e);
+        }
 
         s.render.handover.remove(vm_uid);
         s.render.cmd_pub_side[cidx] = spare;
@@ -5099,11 +4969,9 @@ impl Tier3Runtime {
         s.render.next_cmd_slot = (cidx + 1) % RENDER_CMD_SLOTS;
         s.render.slot_state[bidx] = RenderSlotState::InFlight {
             fs_stamp: fs_stamp_val,
-            q_stamp: q_stamp_val,
             _vm: vm.clone(),
         };
         s.render.active_scenes += 1;
-        s.render.last_fs = Some((bidx, q_stamp_wire, this_covers_prior));
         s.render.next_buf = (bidx + 1) % mapped;
         s.render_db_pending |= TIER3_DB_FS | TIER3_DB_TA;
         *pending_db |= TIER3_DB_FS | TIER3_DB_TA;
