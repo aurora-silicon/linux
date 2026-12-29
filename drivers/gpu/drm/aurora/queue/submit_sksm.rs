@@ -120,7 +120,8 @@ impl Queue {
         );
         let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
         compute_wn[comp_ch].open = Some(wn_held);
-        let cfg_update = !is_m5 && (is_first || sc.needs_reconfig);
+        let needs_reconfig = sc.needs_reconfig;
+        let cfg_update = !is_m5 && (is_first || needs_reconfig);
         let emit_cfg = cfg_update || (!is_m5 && sc.needs_steady_cfg);
         sc.needs_reconfig = false;
         sc.needs_steady_cfg = cfg_update;
@@ -303,7 +304,9 @@ impl Queue {
             if is_m5 || emit_cfg {
                 let cfg = core::slice::from_raw_parts_mut(cfg_cpu, SKSM_QUEUE_CONFIG_BYTES);
                 let install = if is_hal400 { is_first } else { (!is_m5 || j813) && is_first };
-                let id_upd = if is_hal400 { is_first || cfg_update } else { is_m5 || cfg_update };
+                let id_upd = sksm_compute_cfg_identity_update(
+                    is_m5, is_hal400, is_first, needs_reconfig,
+                );
                 let ctx_upd = is_hal400 || is_m5 || cfg_update;
                 cmd::encode_sksm_queue_config_for(
                     cfg, sc.kick_gva, sc.kick_ring.gpu_va, comp_qid, install, prio, 2, policy,
