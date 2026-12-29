@@ -444,6 +444,32 @@ pub(super) fn map_legacy_dma_err(err: Error, legacy_admac_pd: bool, log_timeout:
     }
 }
 
+/// Run the `hpai` close steps in hardware order:
+///
+/// 1. Stop firmware streaming (`pwrd` -> `pw0 `) and cut the microphone rail
+///    while the ADMAC and LEAP leaves are still powered.
+/// 2. Release and synchronously runtime-suspend the ADMAC channel before
+///    dropping any LEAP leaf or AOP service hold.
+/// 3. Power down the AP leaves (`pd_leap_s`, `pd_rx0`, `pd_leap_mca`) and
+///    idle `hpai` while `cout` still keeps `audio_p` (`0x40d0`) awake.
+/// 4. Release the `cout` hold last so `audio_p` only gates after
+///    `audio_leap_mca` (`0x40f8`) is already off.
+/// 5. Release the capture privacy indicator once the stop is confirmed.
+pub(super) fn run_hpai_close_sequence<R>(
+    stop_stream: impl FnOnce() -> bool,
+    release_dma: impl FnOnce() -> R,
+    release_hpai: impl FnOnce(),
+    put_cout: impl FnOnce(),
+    release_gate: impl FnOnce(bool),
+) -> R {
+    let stopped = stop_stream();
+    let ret = release_dma();
+    release_hpai();
+    put_cout();
+    release_gate(stopped);
+    ret
+}
+
 impl SndSocT8140AopData {
     /// Takes a reference on the low-power microphone's `runn` state,
     /// requesting it for the first holder.
@@ -856,17 +882,25 @@ impl SndSocT8140AopData {
     // leap-s ADMAC RX0.  The host holds its RX0 leaf and the shared LEAP MCA
     // domain while the firmware service owns the microphone fabric. ----
 
-    /// The array's LEAP leaves: its own RX0 channel leaf, plus the LEAP MCA
-    /// the speaker path also holds.
+    /// The array's LEAP leaves: the shared LEAP MCA domain, then its own RX0
+    /// channel leaf, so teardown powers down the RX0 endpoint before LEAP MCA.
     fn hpai_domains(&self) -> [&Option<PowerDomain>; 2] {
-        [&self.pd_rx0, &self.pd_leap_mca]
+        [&self.pd_leap_mca, &self.pd_rx0]
     }
 
-    /// Acquire `hpai` (`pw0 `), power its LEAP and ADMAC leaves, and request
-    /// its DMA channel while a cold-open fabric raise is active.
+    /// Acquire `cout` and `hpai` (`pw0 `), power the LEAP and ADMAC leaves,
+    /// and request the `hpai` DMA channel while a cold-open fabric raise is
+    /// active.
+    ///
+    /// AOP's `hpai` service alone keeps only the LEAP branch (`audio_leap_a` /
+    /// `audio_leap_c`) awake; it does not hold `audio_p` (`0x40d0`) up.
+    /// Because `audio_leap_mca` (`0x40f8`) is a child of `audio_p`, hold
+    /// `cout` in `pw0 ` across the `hpai` lifetime so `audio_p` stays powered
+    /// until `pd_leap_mca` has powered off cleanly.
     pub(super) fn hpai_open_chan(&self) -> Result<*mut bindings::dma_chan> {
         let legacy_admac_pd = self.pd_leap_s.is_none();
-        let chan = self.service_acquire_with(
+        self.service_get(&self.cout)?;
+        let chan = match self.service_acquire_with(
             &self.hpai,
             &self.hpai_domains(),
             &[&self.pd_leap_s],
@@ -883,7 +917,13 @@ impl SndSocT8140AopData {
                     }
                 })
             },
-        )?;
+        ) {
+            Ok(chan) => chan,
+            Err(e) => {
+                self.service_put(&self.cout);
+                return Err(e);
+            }
+        };
         self.hpai.running.store(false, Relaxed);
         Ok(chan)
     }
@@ -933,13 +973,25 @@ impl SndSocT8140AopData {
         }
     }
 
-    pub(super) fn hpai_shutdown(&self) {
-        self.flush_hpai_start();
-        let stopped = self.hpai_stop();
-        self.service_shutdown(&self.hpai, &self.hpai_domains(), &[&self.pd_leap_s]);
-        // As macOS does: the stream's stop, then the rail.
-        *self.hpai_supply.lock() = None;
-        self.hpai_gate.release(&self.dev, stopped);
+    /// Close the microphone array in hardware order via
+    /// [`run_hpai_close_sequence`]: stop firmware streaming and cut the mic
+    /// rail first, run `release_dma` to close and suspend the ADMAC channel,
+    /// power down the LEAP leaves and idle `hpai`, release `cout` last, and
+    /// release the privacy indicator once the stop is confirmed.
+    pub(super) fn hpai_close<R>(&self, release_dma: impl FnOnce() -> R) -> R {
+        run_hpai_close_sequence(
+            || {
+                self.flush_hpai_start();
+                let stopped = self.hpai_stop();
+                // As macOS does: the stream's stop, then the rail.
+                *self.hpai_supply.lock() = None;
+                stopped
+            },
+            release_dma,
+            || self.service_release(&self.hpai, &self.hpai_domains(), &[&self.pd_leap_s]),
+            || self.service_put(&self.cout),
+            |stopped| self.hpai_gate.release(&self.dev, stopped),
+        )
     }
 
     // ---- internal speakers: the spkr service on LEAP TX0 (leap-ns ADMAC

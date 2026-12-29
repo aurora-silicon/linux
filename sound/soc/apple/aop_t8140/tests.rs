@@ -10,7 +10,10 @@ use kernel::{bindings, prelude::*};
 
 use super::{
     copy_str,
-    power::{has_legacy_admac_pds, map_legacy_dma_err, power_up_with_fallback, ServiceUsers},
+    power::{
+        has_legacy_admac_pds, map_legacy_dma_err, power_up_with_fallback, run_hpai_close_sequence,
+        ServiceUsers,
+    },
     protocol::{
         le_u32, le_u64, producer_cursor_matches, producer_position, ProducerReportError,
         LPAI_FRAME_BYTES, LPAI_PERIOD_BYTES, REPORT_MIN_LEN, RING_BYTES,
@@ -440,5 +443,146 @@ mod parser_tests {
         );
         assert_eq!(res, Err(ENODEV));
         assert!(raised_fail);
+    }
+
+    #[test]
+    fn hpai_close_stops_stream_before_dma_and_idles_cout_last() {
+        use core::cell::Cell;
+
+        let order = Cell::new([0u8; 5]);
+        let n = Cell::new(0usize);
+        let gate_stopped = Cell::new(None);
+        let push = |step: u8| {
+            let mut arr = order.get();
+            let idx = n.get();
+            arr[idx] = step;
+            order.set(arr);
+            n.set(idx + 1);
+        };
+
+        let ret = run_hpai_close_sequence(
+            || {
+                push(1);
+                true
+            },
+            || {
+                push(2);
+                -5
+            },
+            || push(3),
+            || push(4),
+            |stopped| {
+                push(5);
+                gate_stopped.set(Some(stopped));
+            },
+        );
+        assert_eq!(ret, -5);
+        assert_eq!(n.get(), 5);
+        assert_eq!(order.get(), [1, 2, 3, 4, 5]);
+        assert_eq!(gate_stopped.get(), Some(true));
+
+        // A failed `pw0 ` stop still finishes teardown and keeps the privacy
+        // indicator held by forwarding `stopped = false`.
+        let mut failed_stopped = None;
+        let ret = run_hpai_close_sequence(
+            || false,
+            || 0,
+            || {},
+            || {},
+            |stopped| failed_stopped = Some(stopped),
+        );
+        assert_eq!(ret, 0);
+        assert_eq!(failed_stopped, Some(false));
+    }
+
+    #[test]
+    fn hpai_close_keeps_cout_up_until_leaves_drop_and_shares_jack_refcount() {
+        use core::cell::Cell;
+
+        let cout_up = Cell::new(false);
+        let hpai_up = Cell::new(false);
+        let mut cout = ServiceUsers::new();
+        let mut hpai = ServiceUsers::new();
+
+        // Standalone hpai open/close: cout must still be awake when hpai's
+        // leaves (including audio_leap_mca under audio_p) power down, then
+        // return to idle last.
+        assert_eq!(
+            cout.get(|| {
+                cout_up.set(true);
+                Ok(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            hpai.get(|| {
+                assert!(cout_up.get());
+                hpai_up.set(true);
+                Ok(())
+            }),
+            Ok(true)
+        );
+
+        let mut leaf_saw_cout_up = false;
+        let ret = run_hpai_close_sequence(
+            || true,
+            || {
+                assert!(cout_up.get());
+                assert!(hpai_up.get());
+                0
+            },
+            || {
+                leaf_saw_cout_up = cout_up.get();
+                assert!(hpai_up.get());
+                assert!(hpai.put(|| hpai_up.set(false)));
+            },
+            || {
+                assert!(!hpai_up.get());
+                assert!(cout.put(|| cout_up.set(false)));
+            },
+            |stopped| assert!(stopped),
+        );
+        assert_eq!(ret, 0);
+        assert!(leaf_saw_cout_up);
+        assert!(!hpai_up.get());
+        assert!(!cout_up.get());
+
+        // Concurrent jack playback + hpai: closing hpai decrements cout without
+        // idling it while jack playback still holds its reference.
+        assert_eq!(
+            cout.get(|| {
+                cout_up.set(true);
+                Ok(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(cout.get(|| Err(EBUSY)), Ok(false));
+        assert_eq!(
+            hpai.get(|| {
+                hpai_up.set(true);
+                Ok(())
+            }),
+            Ok(true)
+        );
+
+        run_hpai_close_sequence(
+            || true,
+            || (),
+            || {
+                assert!(cout_up.get());
+                assert!(hpai.put(|| hpai_up.set(false)));
+            },
+            || {
+                assert!(cout.put(|| cout_up.set(false)));
+            },
+            |stopped| assert!(stopped),
+        );
+        assert!(!hpai_up.get());
+        assert!(cout_up.get());
+        assert_eq!(cout.count, 1);
+
+        assert!(cout.put(|| cout_up.set(false)));
+        assert!(!cout_up.get());
+        assert_eq!(cout.count, 0);
     }
 }

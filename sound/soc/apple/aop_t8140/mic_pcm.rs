@@ -388,12 +388,13 @@ unsafe extern "C" fn hpai_pcm_open(substream: *mut bindings::snd_pcm_substream) 
         bindings::BINDINGS_SNDRV_PCM_FMTBIT_FLOAT_LE,
     );
     if ret < 0 {
-        // SAFETY: `chan` was requested above and is not attached to the
-        // substream when the open failed; suspend its ADMAC synchronously
-        // before `hpai_shutdown` idles the service and lets AOP gate the
-        // fabric.
-        unsafe { release_dma_chan_and_suspend(chan) };
-        data.hpai_shutdown();
+        data.hpai_close(|| {
+            // SAFETY: `chan` was requested above and is not attached to the
+            // substream when the open failed; release and suspend its ADMAC
+            // synchronously before `hpai_close` drops the LEAP leaves, `hpai`,
+            // and `cout`.
+            unsafe { release_dma_chan_and_suspend(chan) }
+        });
     }
     ret
 }
@@ -405,12 +406,13 @@ unsafe extern "C" fn hpai_pcm_open(substream: *mut bindings::snd_pcm_substream) 
 unsafe extern "C" fn hpai_pcm_close(substream: *mut bindings::snd_pcm_substream) -> i32 {
     // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
     let data = unsafe { pcm_data(substream) };
-    // SAFETY: the substream is live and its dmaengine runtime was set up by
-    // `snd_dmaengine_pcm_open` in `hpai_pcm_open`; suspend its ADMAC
-    // synchronously before `hpai_shutdown` idles the service.
-    let ret = unsafe { close_pcm_chan_and_suspend(substream) };
-    data.hpai_shutdown();
-    ret
+    data.hpai_close(|| {
+        // SAFETY: the substream is live and its dmaengine runtime was set up
+        // by `snd_dmaengine_pcm_open` in `hpai_pcm_open`; `hpai_close` stops
+        // the firmware stream before releasing and synchronously suspending
+        // the ADMAC channel, then drops the LEAP leaves, `hpai`, and `cout`.
+        unsafe { close_pcm_chan_and_suspend(substream) }
+    })
 }
 
 /// The trigger commands that let the stream move samples.
@@ -486,14 +488,18 @@ unsafe extern "C" fn hpai_pcm_trigger(
     0
 }
 
-/// The trigger stops the DMA asynchronously: wait for the channel to stop
-/// and for its completion callbacks to finish before ALSA reuses or frees
-/// the buffer.
+/// The trigger stops the DMA asynchronously: wait for any queued firmware
+/// start and for the channel to stop and finish its completion callbacks
+/// before ALSA reuses or frees the buffer.
 ///
 /// # Safety
 ///
-/// Called by ALSA with a live substream of this card's PCM.
+/// Called by ALSA with a live substream of this card's PCM, whose private
+/// data is the driver's `Arc`.
 unsafe extern "C" fn hpai_pcm_sync_stop(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
+    let data = unsafe { pcm_data(substream) };
+    data.flush_hpai_start();
     // SAFETY: the substream is live and its dmaengine runtime was set up by
     // `snd_dmaengine_pcm_open` in `hpai_pcm_open`.
     unsafe { bindings::snd_dmaengine_pcm_sync_stop(substream) }
