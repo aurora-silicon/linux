@@ -5820,6 +5820,7 @@ struct apple_sleep_test_pmu_rtc {
 	struct apple_sleep_smc_policy policy;
 	u8 regs[16];
 	unsigned int writes;
+	unsigned int fail_write;
 	bool unread;
 	int notice;
 	u32 *mmio;
@@ -5841,7 +5842,8 @@ static int apple_sleep_test_pmu_rtc_xfer(struct apple_sleep *s, u8 opcode, u16 a
 		memcpy(rd, t->regs + off, len);
 		return 0;
 	}
-	t->writes++;
+	if (++t->writes == t->fail_write)
+		return -EIO;
 	memcpy(t->regs + off, wr, len);
 	/* The event is cleared by writing it, and by nothing else. */
 	if (!off)
@@ -6021,6 +6023,27 @@ static void apple_sleep_test_rtc_expect_soon(struct kunit *test, struct apple_sl
 	KUNIT_EXPECT_LE(test, alarm, timer + (3 << 16));
 }
 
+static void apple_sleep_test_ultra_alarm_failure(struct kunit *test)
+{
+	struct apple_sleep_test_pmu_rtc *t = apple_sleep_test_rtc_setup(test);
+	const u32 later = SLEEP_TEST_RTC_SECS + 3600;
+	unsigned int i;
+
+	/* The SMC already accepted idle. A failed temporary alarm must
+	 * not turn a consumed event into a reset.
+	 */
+	for (i = 1; i <= 4; i++) {
+		apple_sleep_test_rtc_set(t, later, 1);
+		t->fail_write = i;
+		KUNIT_ASSERT_EQ(test, apple_sleep_test_rtc_ultra(t), 0);
+		KUNIT_EXPECT_FALSE(test, t->s.smc_event_taken);
+		KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+		KUNIT_EXPECT_EQ(test, apple_sleep_test_rtc_compare(t), later);
+		KUNIT_EXPECT_EQ(test, t->regs[0], 0x41);
+		KUNIT_EXPECT_EQ(test, t->regs[T6050_RTC_MASK - T6050_RTC_CTL], 0);
+	}
+}
+
 static void apple_sleep_test_event_alarm(struct kunit *test)
 {
 	const struct apple_sleep_test_rtc_soc *soc = test->param_value;
@@ -6188,6 +6211,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6050_refused),
 	KUNIT_CASE(apple_sleep_test_t6040_refused),
 	KUNIT_CASE(apple_sleep_test_smc_look),
+	KUNIT_CASE(apple_sleep_test_ultra_alarm_failure),
 	KUNIT_CASE_PARAM(apple_sleep_test_event_alarm, apple_sleep_test_rtc_gen_params),
 	{}
 };

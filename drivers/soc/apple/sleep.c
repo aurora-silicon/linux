@@ -15142,8 +15142,10 @@ static int ultra_event_alarm(struct apple_sleep *s, int notice)
 
 	if (notice != 1)
 		return notice;
-	if (!s->rtc.read)
-		return -EIO;
+	if (!s->rtc.read) {
+		dev_warn(s->dev, "missing RTC snapshot for the idle event\n");
+		return 0;
+	}
 	s->smc_event_taken = true;
 	s->timer_at = __arch_counter_get_cntpct();
 	sleep_rtc_wake_soon(s, s->timer_at, r->alarm_compare, &r->alarm_valid);
@@ -15172,12 +15174,15 @@ static int ultra_event_alarm(struct apple_sleep *s, int notice)
 	if (!ret && (!t6050_rtc_alarm_armed(ctl, mask) ||
 		     memcmp(compare, r->alarm_compare, sizeof(compare))))
 		ret = -EIO;
-	if (ret)
+	if (ret) {
+		dev_warn(s->dev, "cannot advance the wake alarm: %d\n", ret);
 		sleep_rtc_restore(s, t6050_sleep_pmu_write);
-	return ret;
+		s->smc_event_taken = false;
+	}
+	return 0;
 }
 
-static int ultra_event_wake(void);
+static void ultra_event_wake(struct apple_sleep *s);
 
 static void ultra_terminal_notice(void)
 {
@@ -15198,9 +15203,11 @@ static void ultra_terminal_notice(void)
 	if (ret)
 		return;
 	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_AP_IDLE, 0, NULL);
-	if (ultra_engine_enabled && !ultra_event_alarm(ultra.s, ret) &&
-	    (!ultra.s->smc_event_taken || !ultra_event_wake()))
-		ultra_engine_enter();
+	if (!ultra_engine_enabled || ultra_event_alarm(ultra.s, ret))
+		return;
+	if (ultra.s->smc_event_taken)
+		ultra_event_wake(ultra.s);
+	ultra_engine_enter();
 }
 
 static bool ultra_wake_valid(void);
@@ -16006,8 +16013,6 @@ static void ultra_wake_pen(void)
 		ultra_smc_level = aic_sleep_irq_level(ultra_smc_irq);
 		ultra_physical_reason = ultra_pmu_reason();
 		ultra_physical_level = aic_sleep_irq_level(ultra_pmu_irq);
-		if (sleep_rtc_restore(ultra.s, t6050_sleep_pmu_write))
-			goto refused;
 	}
 	for (cpu = 1; cpu < ARRAY_SIZE(ultra_cpus); cpu++) {
 		struct ultra_cpu *uc = &ultra_cpus[cpu];
@@ -16079,8 +16084,11 @@ static void ultra_wake_pen(void)
 	 */
 	if (readl(ultra_wd_page + WDT_WD2_CTL) == 5 &&
 	    readl(ultra_wd_page + WDT_WD2_COUNT) < 4 * WDT_TICKS_PER_S &&
-	    ultra_smc_resume(storage))
+	    ultra_smc_resume(storage)) {
+		/* Leave the wake record undisturbed through AP ON and waka. */
+		sleep_rtc_restore(ultra.s, t6050_sleep_pmu_write);
 		ultra_resume_cpus();
+	}
 refused:
 	return;
 }
@@ -16376,7 +16384,7 @@ static bool ultra_wake_matches(bool armed)
 /* Button-only entry normally masks the PMU. Open only its verified
  * die-zero source and keep the SMC mailbox enabled for a second event.
  */
-static int ultra_event_wake(void)
+static void ultra_event_wake(struct apple_sleep *s)
 {
 	unsigned int word = ULTRA_PMU_WAKE / 32;
 	u32 target = ultra_wake_target(0, word, true);
@@ -16384,10 +16392,18 @@ static int ultra_event_wake(void)
 	if (!(target & BIT(ULTRA_PMU_WAKE % 32))) {
 		writel(target, ultra_wake_reg(0, word));
 		if (ultra_wake_matches(true))
-			return 0;
+			return;
 	}
-	sleep_rtc_restore(ultra.s, t6050_sleep_pmu_write);
-	return -EIO;
+
+	/* The event may need a second press. Keep the original wake
+	 * sources rather than losing the session after device shutdown.
+	 */
+	dev_warn(s->dev, "cannot enable PMU wake for the idle event\n");
+	sleep_rtc_restore(s, t6050_sleep_pmu_write);
+	s->smc_event_taken = false;
+	writel(ultra_wake_target(0, word, true), ultra_wake_reg(0, word));
+	if (!ultra_wake_matches(true))
+		dev_warn(s->dev, "cannot restore the original wake mask\n");
 }
 
 static int ultra_wake_plan(u32 implemented, u32 allowed, u32 saved, u32 *mask)
