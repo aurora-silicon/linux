@@ -4557,8 +4557,9 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	struct dcp_surface *surf = kunit_kzalloc(test, sizeof(*surf), GFP_KERNEL);
 	struct dcp_rect shifted_dst = { .y = 64, .w = 64, .h = 64 };
 	struct dcp_rect shorter_rect = { .w = 64, .h = 48 };
-	struct drm_gem_dma_object *orig_obj, *l10r_obj, *hdr_obj, *notch_obj;
-	size_t orig_size;
+	struct drm_gem_dma_object *orig_obj, *l10r_obj, *hdr_obj;
+	struct drm_gem_dma_object *notch_obj, *fp16_obj;
+	size_t orig_size, fp16_size;
 
 	KUNIT_ASSERT_NOT_NULL(test, surf);
 
@@ -4718,8 +4719,12 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 2U);
 	KUNIT_EXPECT_EQ(test, t->submit_surf.format, DCP_FORMAT_AhGR);
 	KUNIT_EXPECT_GT(test, dcp->v27_idle_obj_size, orig_size);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_obj_size,
+			PAGE_ALIGN((size_t)surf->buf_size));
 	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 7ULL);
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	fp16_obj = dcp->v27_idle_obj;
+	fp16_size = dcp->v27_idle_obj_size;
 
 	dcpep_cb_idle_surface_release_v27(dcp, 581, NULL, NULL);
 	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
@@ -4736,7 +4741,10 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
 	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 2U);
 	KUNIT_EXPECT_EQ(test, t->submit_surf.height, 48U);
-	KUNIT_EXPECT_LT(test, dcp->v27_idle_obj_size, orig_size);
+	KUNIT_EXPECT_PTR_NE(test, dcp->v27_idle_obj, fp16_obj);
+	KUNIT_EXPECT_LT(test, dcp->v27_idle_obj_size, fp16_size);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_obj_size,
+			PAGE_ALIGN((size_t)surf->buf_size));
 	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 8ULL);
 	drm_framebuffer_put(&t->replay_fb);
 }
