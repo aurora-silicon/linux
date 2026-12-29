@@ -282,6 +282,8 @@ struct dwc3_apple {
 	/* Desired syscore ownership, held off only while device prepare must run. */
 	bool sleep_syscore;
 	bool sleep_deep;
+	/* Managed two-die suspend admitted for this sleep (or a carried-over stop). */
+	bool sleep_managed;
 	/* A hibernation epoch: the host is stopped, never kept, see dwc3_apple_pm_notify() */
 	bool sleep_hibernate;
 	bool sleep_pm_online;
@@ -1400,6 +1402,8 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 {
 	int ret, ret_reset;
 
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_apple_init, appledwc, state);
+
 	lockdep_assert_held(&appledwc->lock);
 
 	/*
@@ -1533,8 +1537,15 @@ static void dwc3_apple_check_hub_later(struct dwc3_apple *appledwc)
  * whose port controllers take the sleep's power states: those whose device tree describes
  * the sleep. The notifier work and its admission rules apply to every board.
  */
+static bool dwc3_apple_managed_owner(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_apple_managed_owner);
+	return apple_sleep_managed_owner();
+}
+
 static bool dwc3_apple_sleep_board(void)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_apple_sleep_board);
 	return apple_t6050_sleep_described();
 }
 
@@ -1555,12 +1566,13 @@ static int dwc3_apple_start_after_sleep(struct dwc3_apple *appledwc, enum dwc3_a
 	 * and the role switch that follows it starts the controller, as at a plug-in.
 	 * A sleep given up after the port controllers went to their sleep state leaves the PHY
 	 * stopped in the same way, so this doesn't ask whether the sleep was a real one: a PHY
-	 * that kept running never reports -ENOLINK. On the board that has run on, and on a
-	 * T6040 Type-C port whose CIO went down for the sleep; elsewhere the error is an
-	 * error, as before.
+	 * that kept running never reports -ENOLINK. On the board that has run on, during a
+	 * managed two-die suspend, and on a T6040 Type-C port whose CIO went down for the sleep;
+	 * elsewhere the error is an error, as before.
 	 */
 	appledwc->sleep_phy_wait = !appledwc->fixed_hub && appledwc->role_sw &&
-				   (dwc3_apple_sleep_board() || appledwc->hw->sleep_cio_wait);
+				   (dwc3_apple_sleep_board() || appledwc->sleep_managed ||
+				    appledwc->hw->sleep_cio_wait);
 	ret = dwc3_apple_init(appledwc, state);
 	if (ret == -ENOLINK && appledwc->sleep_phy_wait) {
 		appledwc->sleep_phy_wait = false;
@@ -2025,6 +2037,7 @@ static int dwc3_apple_role_set(struct dwc3_apple *appledwc, enum usb_role role)
 	if (appledwc->sleep_stopped) {
 		device_set_wakeup_enable(appledwc->dev, appledwc->sleep_wakeup);
 		appledwc->sleep_stopped = false;
+		appledwc->sleep_managed = false;
 	}
 
 	switch (role) {
@@ -2600,6 +2613,8 @@ static void dwc3_apple_sleep_idle(struct dwc3_apple *appledwc, bool finish, bool
 	/* Publish IDLE with the role lock held, after queuing the PHY's finish. */
 	if (finish)
 		dwc3_apple_sleep_finish(appledwc, kept);
+	if (!appledwc->sleep_stopped)
+		appledwc->sleep_managed = false;
 	spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
 	if (appledwc->sleep_phase != DWC3_APPLE_SLEEP_REMOVING)
 		appledwc->sleep_phase = DWC3_APPLE_SLEEP_IDLE;
@@ -2702,7 +2717,7 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 {
 	struct dwc3_apple *appledwc = container_of(nb, struct dwc3_apple, pm_nb);
 	unsigned long flags;
-	bool start = false, stay_stopped = false, stop_busy, core_busy, finish_pending;
+	bool start = false, stay_stopped = false, stop_busy, core_busy, finish_pending, managed;
 
 	if (action == PM_POST_HIBERNATION || action == PM_POST_RESTORE)
 		dwc3_apple_set_tree_async(appledwc, true);
@@ -2785,7 +2800,10 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	 * does: the host stops as for one (planned by the router's owner, whose notifier runs
 	 * ahead of this one).
 	 */
-	appledwc->sleep_deep = apple_sleep_managed_owner() ||
+	managed = dwc3_apple_managed_owner();
+	appledwc->sleep_managed = (stay_stopped || appledwc->sleep_stopped) ?
+				  (appledwc->sleep_managed || managed) : managed;
+	appledwc->sleep_deep = managed ||
 			       (!pm_suspend_default_s2idle() && !pm_suspend_no_platform()) ||
 			       apple_atcphy_cio_sleep_planned(appledwc->usb2_phy);
 	/*
@@ -3586,10 +3604,154 @@ static void dwc3_apple_stale_sleep_stopped_role_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, appledwc->sleep_role_pending);
 }
 
+struct dwc3_apple_sleep_wait_test_ctx {
+	bool managed_owner;
+	bool sleep_board;
+	int init_ret;
+	unsigned int init_calls;
+	bool last_phy_wait;
+};
+
+static bool dwc3_apple_test_managed_owner(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_sleep_wait_test_ctx *ctx = test->priv;
+
+	return ctx->managed_owner;
+}
+
+static bool dwc3_apple_test_sleep_board(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_sleep_wait_test_ctx *ctx = test->priv;
+
+	return ctx->sleep_board;
+}
+
+static int dwc3_apple_test_init(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_sleep_wait_test_ctx *ctx = test->priv;
+
+	ctx->init_calls++;
+	ctx->last_phy_wait = appledwc->sleep_phy_wait;
+	if (!ctx->init_ret)
+		appledwc->state = state;
+	return ctx->init_ret;
+}
+
+static void dwc3_apple_managed_sleep_phy_wait_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *pm_ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &pm_ctx->appledwc;
+	struct dwc3_apple_sleep_wait_test_ctx ctx = {
+		.init_ret = -ENOLINK,
+	};
+
+	KUNIT_ASSERT_EQ(test, devm_device_init_wakeup(appledwc->dev), 0);
+	appledwc->hw = &dwc3_apple_t6050_hw;
+	appledwc->role_sw = (struct usb_role_switch *)appledwc;
+	appledwc->state = DWC3_APPLE_NO_CABLE;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dwc3_apple_managed_owner,
+				   dwc3_apple_test_managed_owner);
+	kunit_activate_static_stub(test, dwc3_apple_sleep_board,
+				   dwc3_apple_test_sleep_board);
+	kunit_activate_static_stub(test, dwc3_apple_init, dwc3_apple_test_init);
+
+	/* 1. Ordinary s2idle on a non-sleep-board T6050 does not mask -ENOLINK. */
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	flush_work(&appledwc->sleep_stop_work);
+	KUNIT_EXPECT_FALSE(test, appledwc->sleep_managed);
+
+	scoped_guard(mutex, &appledwc->lock) {
+		appledwc->sleep_stopped = true;
+		appledwc->sleep_state = DWC3_APPLE_HOST;
+		KUNIT_EXPECT_EQ(test, dwc3_apple_sleep_start(appledwc), -ENOLINK);
+		KUNIT_EXPECT_EQ(test, ctx.init_calls, 1U);
+		KUNIT_EXPECT_FALSE(test, ctx.last_phy_wait);
+		KUNIT_EXPECT_FALSE(test, appledwc->sleep_phy_pending);
+		KUNIT_EXPECT_TRUE(test, appledwc->sleep_stopped);
+		appledwc->sleep_stopped = false;
+		dwc3_apple_sleep_idle(appledwc, false, false);
+	}
+
+	/* 2. Managed suspend waits for the Type-C PHY on -ENOLINK and arms pending. */
+	ctx.managed_owner = true;
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	flush_work(&appledwc->sleep_stop_work);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_managed);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_deep);
+
+	/* Wake recovery runs on a workqueue after the managed owner has exited. */
+	ctx.managed_owner = false;
+	scoped_guard(mutex, &appledwc->lock) {
+		appledwc->sleep_stopped = true;
+		appledwc->sleep_state = DWC3_APPLE_HOST;
+		KUNIT_EXPECT_EQ(test, dwc3_apple_sleep_start(appledwc), 0);
+		KUNIT_EXPECT_EQ(test, ctx.init_calls, 2U);
+		KUNIT_EXPECT_TRUE(test, ctx.last_phy_wait);
+		KUNIT_EXPECT_FALSE(test, appledwc->sleep_phy_wait);
+		KUNIT_EXPECT_TRUE(test, appledwc->sleep_phy_pending);
+		KUNIT_EXPECT_FALSE(test, appledwc->sleep_stopped);
+		dwc3_apple_sleep_idle(appledwc, false, false);
+		KUNIT_EXPECT_FALSE(test, appledwc->sleep_managed);
+	}
+
+	/* Early role switch before the PHY is up preserves sleep_phy_pending. */
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_HOST), -ENOLINK);
+	KUNIT_EXPECT_TRUE(test, ctx.last_phy_wait);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_phy_pending);
+
+	/* Once the PHY is up, the role switch succeeds and clears pending. */
+	ctx.init_ret = 0;
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_HOST), 0);
+	KUNIT_EXPECT_TRUE(test, ctx.last_phy_wait);
+	KUNIT_EXPECT_FALSE(test, appledwc->sleep_phy_pending);
+	KUNIT_EXPECT_EQ(test, appledwc->state, DWC3_APPLE_HOST);
+
+	/* 3. Cancelling a pending managed start for s2idle preserves sleep_managed. */
+	appledwc->state = DWC3_APPLE_NO_CABLE;
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_FINISHING;
+	appledwc->sleep_stopped = true;
+	appledwc->sleep_managed = true;
+	queue_delayed_work(system_dfl_wq, &appledwc->sleep_start_work,
+			   msecs_to_jiffies(60000));
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_stay_stopped);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_managed);
+	flush_work(&appledwc->sleep_stop_work);
+	scoped_guard(mutex, &appledwc->lock) {
+		appledwc->sleep_stopped = false;
+		dwc3_apple_sleep_idle(appledwc, false, false);
+	}
+	KUNIT_EXPECT_FALSE(test, appledwc->sleep_managed);
+
+	/* 4. Single-die sleep_board keeps waiting without managed_owner. */
+	ctx.sleep_board = true;
+	ctx.init_ret = -ENOLINK;
+	scoped_guard(mutex, &appledwc->lock) {
+		KUNIT_EXPECT_EQ(test, dwc3_apple_start_after_sleep(appledwc, DWC3_APPLE_HOST), 0);
+		KUNIT_EXPECT_TRUE(test, ctx.last_phy_wait);
+		KUNIT_EXPECT_TRUE(test, appledwc->sleep_phy_pending);
+	}
+
+	cancel_delayed_work_sync(&appledwc->sleep_start_work);
+	cancel_work_sync(&appledwc->sleep_stop_work);
+}
+
 static struct kunit_case dwc3_apple_pm_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
 	KUNIT_CASE(dwc3_apple_stale_sleep_stopped_role_test),
+	KUNIT_CASE(dwc3_apple_managed_sleep_phy_wait_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
 #endif

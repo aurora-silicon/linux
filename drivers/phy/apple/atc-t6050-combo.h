@@ -156,6 +156,7 @@ static void combo_pipe_fault(struct t6050_dp *dp, const char *what, int ret)
  */
 static bool combo_sleep_board(void)
 {
+	KUNIT_STATIC_STUB_REDIRECT(combo_sleep_board);
 	return apple_t6050_sleep_described();
 }
 
@@ -190,7 +191,8 @@ static int combo_stop(struct t6050_dp *dp, bool keep_aon)
 			dp->usb2_active = false;
 	}
 	/* The mode's own shutdown drops the wrapper; it is still held only if that did not run. */
-	if (!ret && (combo_sleep_board() || apple_sleep_managed_device_pm()))
+	if (!ret && (combo_sleep_board() || t6050_dp_managed_device_pm() ||
+		     dp->sleep_managed_domains))
 		ret = atc_domain_set(&dp->domain[2], false);
 	if (!ret && dp->ndomains > 3)
 		ret = atc_domain_set(&dp->domain[3], false);
@@ -204,6 +206,8 @@ static int combo_stop(struct t6050_dp *dp, bool keep_aon)
 		return ret < 0 ? ret : -EIO;
 	}
 	dp->aon_kept = keep_aon && dp->domain[0].active;
+	if (!combo_domains_held(dp))
+		dp->sleep_managed_domains = false;
 	dp->combo_mode = COMBO_SAFE;
 	return 0;
 }
@@ -350,7 +354,9 @@ static int combo_mux(struct t6050_dp *dp, struct typec_mux_state *state)
 		return -EIO;
 	/* SAFE with a domain still held: a sleep kept it, and nothing came back on the port. */
 	if (mode == dp->combo_mode &&
-	    (mode == COMBO_SAFE ? !(combo_sleep_board() && combo_domains_held(dp)) :
+	    (mode == COMBO_SAFE ?
+	     !((combo_sleep_board() || dp->sleep_managed_domains) &&
+	       combo_domains_held(dp)) :
 	     dp->usb_prepared || dp->cio_prepared || dp->enabled))
 		return 0;
 	if (mode != COMBO_SAFE && dp->orientation == TYPEC_ORIENTATION_NONE)
@@ -424,6 +430,8 @@ static void combo_resume_noirq(struct t6050_dp *dp)
 	dp->s2idle_clock_stops = 0;
 	dp->combo_mode = COMBO_SAFE;
 	dp->faulted = false;
+	if (t6050_dp_managed_device_pm())
+		dp->sleep_managed_domains = combo_domains_held(dp);
 }
 
 /*
