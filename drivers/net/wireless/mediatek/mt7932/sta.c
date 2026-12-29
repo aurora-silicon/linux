@@ -183,7 +183,8 @@ struct mt7932_sta {
 	bool proof_listen;		/* listening only until it does */
 	u64 gaps, silences;
 	u64 known, active;		/* the AP's last data for us, the last data either way */
-	u64 burst, back;		/* when this traffic began, the last stray block ack frame */
+	struct mt7932_sta_run run;	/* what kind of traffic there is, response_lock */
+	u64 back;			/* the last stray block ack frame */
 	bool listen_idle;		/* listening until there is traffic again */
 	u64 checks, idles, knocks, waits;
 	struct sk_buff *knock;		/* our own question on its way, never dereferenced */
@@ -702,12 +703,12 @@ static void sta_mgmt_work(struct work_struct *work)
 /* Data for or from the AP. Listening makes room for the agreements of the firmware. */
 static void sta_traffic(struct mt7932_sta *s, u64 now)
 {
-	bool begins = !mt7932_sta_left(READ_ONCE(s->active), MT7932_STA_IDLE_NS, now);
+	bool room;
 
-	if (begins)
-		WRITE_ONCE(s->burst, now);
+	lockdep_assert_held(&s->m->response_lock);
+	room = mt7932_sta_run_data(&s->run, READ_ONCE(s->active), now);
 	WRITE_ONCE(s->active, now);
-	if (READ_ONCE(s->listen_idle) && (begins || !READ_ONCE(sta_listen_busy)))
+	if (READ_ONCE(s->listen_idle) && (room || !READ_ONCE(sta_listen_busy)))
 		mod_delayed_work(system_percpu_wq, &s->gap_work, 0);
 }
 
@@ -1946,7 +1947,7 @@ static void sta_gap_work(struct work_struct *work)
 	struct mt7932_sta *s = container_of(to_delayed_work(work), struct mt7932_sta, gap_work);
 	struct mt7932 *m = s->m;
 	unsigned long flags;
-	u64 now, wait, proof, idle = ~0ULL, check = ~0ULL;
+	u64 now, wait, proof, idle = ~0ULL, check = ~0ULL, again = 0;
 	bool live, ask, ask_now = false;
 
 	mutex_lock(&m->command_mutex);
@@ -1959,8 +1960,9 @@ static void sta_gap_work(struct work_struct *work)
 	live = s->connected && s->authorized && !s->closed;
 	/* Nothing on an idle connection tells of a key frame that the firmware kept. */
 	if (live && READ_ONCE(sta_listen_gap) && READ_ONCE(sta_listen_idle)) {
-		idle = mt7932_sta_listen_left(READ_ONCE(s->active), READ_ONCE(s->burst),
-					      READ_ONCE(s->back), READ_ONCE(sta_listen_busy), now);
+		idle = mt7932_sta_listen_left(READ_ONCE(s->active), &s->run,
+					      READ_ONCE(s->back), READ_ONCE(sta_listen_busy), now,
+					      &again);
 		if (!idle && !s->listen_idle && (!s->listen_until || now >= s->listen_until)) {
 			WRITE_ONCE(s->listen_idle, true);
 			s->idles++;
@@ -2074,6 +2076,8 @@ static void sta_gap_work(struct work_struct *work)
 	if (!s->listen_idle && idle != ~0ULL)
 		wait = min(wait ?: ~0ULL, max(idle, (u64)STA_LISTEN_RETRY_MS * NSEC_PER_MSEC));
 	wait = min(wait ?: ~0ULL, max(check, (u64)STA_LISTEN_RETRY_MS * NSEC_PER_MSEC));
+	if (again)
+		wait = min(wait, again);
 	if (wait && wait != ~0ULL)
 		schedule_delayed_work(&s->gap_work, nsecs_to_jiffies(wait) + 1);
 out:
@@ -2375,7 +2379,8 @@ static int sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	if (s->authorized) {	/* and when it ends, the last data still counts */
 		s->known = ktime_get_ns();
 		s->active = s->known;
-		s->burst = s->known;
+		s->run = (struct mt7932_sta_run){ .burst = s->known, .since = s->known,
+						     .open = true };
 	}
 	if (s->proof_by || (s->authorized && READ_ONCE(sta_listen_gap)))
 		mod_delayed_work(system_percpu_wq, &s->gap_work,
@@ -3233,6 +3238,7 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 	}
 	if (from_ap && f.unicast && mt7932_sta_wants_answer(f.frame_control)) {
 		u64 now = ktime_get_ns();
+		unsigned long flags;
 
 		WRITE_ONCE(s->known, now);
 		/* A key frame on an idle connection: it may be repeated. One that comes
@@ -3241,7 +3247,9 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 		if (!eapol &&
 		    (hw ? f.length < i + 8 || memcmp(f.data + i + 6, "\x88\x8e", 2) :
 		     !(f.frame_control & IEEE80211_FCTL_PROTECTED) || !s->hw_keys[4])) {
+			spin_lock_irqsave(&m->response_lock, flags);
 			sta_traffic(s, now);
+			spin_unlock_irqrestore(&m->response_lock, flags);
 		}
 	}
 	status->band = f.band;

@@ -475,25 +475,104 @@ static void listen_when(struct kunit *test)
 		{ 0, 9000, 0, false, 1000 },	/* traffic, without the switch */
 		{ 400, 9000, 0, false, 600 },
 		{ 1000, 9000, 0, false, 0 },	/* quiet */
-		{ 0, 100, 0, true, 1000 },	/* it has just begun, or ends again */
-		{ 0, 2500, 0, true, 500 },
+		{ 0, 100, 0, true, 300 },	/* it has just begun, or ends again */
+		{ 0, 2500, 0, true, 300 },
+		{ 0, 2800, 0, true, 200 },
+		{ 300, 400, 0, true, 0 },	/* a single packet */
 		{ 0, 3000, 0, true, 0 },	/* listens during the load */
 		{ 0, 9000, 200, true, 5800 },	/* someone will ask again */
-		{ 5000, 9000, 200, true, 5800 },
+		{ 5000, 9000, 200, true, 0 },	/* not without traffic */
+		{ 5000, 9000, 4900, true, 200 },
+		{ 5000, 9000, 5100, true, 0 },
 		{ 0, 9000, 5100, true, 900 },	/* the firmware does so after 5 s */
 		{ 0, 9000, 6000, true, 0 },
 		{ 0, 9000, 200, false, 1000 },
 	};
 	const u64 now = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
+	struct mt7932_sta_run run = { .frames = MT7932_STA_LOAD, .open = true };
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(t); i++) {
-		u64 back = t[i].back ? now - t[i].back * ms : 0, left;
+		u64 back = t[i].back ? now - t[i].back * ms : 0, left, again;
 
-		left = mt7932_sta_listen_left(now - t[i].active * ms, now - t[i].burst * ms,
-					      back, t[i].busy, now);
+		run.burst = now - t[i].burst * ms;
+		left = mt7932_sta_listen_left(now - t[i].active * ms, &run,
+					      back, t[i].busy, now, &again);
 		KUNIT_EXPECT_EQ_MSG(test, left, t[i].left * ms, "row %u", i);
 	}
+}
+
+/* A packet every so many ms, and the AP starts to change the key at any time: 0, 100, 1100 and
+ * 2100 ms after that it sends its first message. One of them has to find us listening, even
+ * if the answers for the firmware always come to us.
+ */
+static void key_frames_heard(struct kunit *test)
+{
+	static const unsigned int every[] = { 1000, 1010, 1050, 1100, 1200, 1500, 1900, 2500, 4900,
+					      5100, 7000, 700, 500, 350 };
+	static const unsigned int tries[] = { 0, 100, 1100, 2100 };
+	const u64 start = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
+	unsigned int i, at, j, packets;
+	bool *deaf;
+
+	deaf = kunit_kzalloc(test, 63000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, deaf);
+	for (i = 0; i < 3 * ARRAY_SIZE(every); i++) {
+		struct mt7932_sta_run r = { .burst = start, .since = start, .open = true };
+		unsigned int step = every[i / 3];
+		u64 active = start, back = 0, again;
+
+		packets = (i % 3) * (i % 3 + 1) + 1;	/* 1, 3 or 7 of them */
+		for (at = 0; at < 63000; at++) {
+			u64 now = start + at * ms;
+
+			if (at % step >= step - packets) {
+				mt7932_sta_run_data(&r, active, now);
+				active = now;
+				if (now - back >= 5000 * ms)
+					back = now + 2 * ms;
+			}
+			deaf[at] = mt7932_sta_listen_left(active, &r, back, true, now, &again);
+		}
+		/* The first 5 s belong to the login and what comes with it. */
+		for (at = 5000; at < 60000; at++) {
+			for (j = 0; j < ARRAY_SIZE(tries) && deaf[at + tries[j]]; j++)
+				;
+			if (j == ARRAY_SIZE(tries))
+				break;
+		}
+		KUNIT_EXPECT_EQ_MSG(test, at, 60000, "%u every %u ms", packets, step);
+	}
+}
+
+/* The first frame makes room, once in 5 s. The fourth does so in any case. */
+static void single_and_load(struct kunit *test)
+{
+	const u64 start = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
+	struct mt7932_sta_run r = { .burst = start, .since = start, .open = true };
+	u64 now = start + 50 * ms, active = start;
+	unsigned int i;
+
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, active, now));	/* after the login */
+	KUNIT_EXPECT_EQ(test, r.burst, now);
+	for (i = 1; i < 100; i++)
+		KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now + i * ms, now + i * ms));
+	active = now + i * ms;
+	now = active + 1200 * ms;
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, active, now));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + ms));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 2 * ms));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 3 * ms));	/* too soon */
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 1100 * ms));
+	now += 1300 * ms;
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + ms));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 2 * ms));
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, now, now + 3 * ms));
+	KUNIT_EXPECT_EQ(test, r.burst, now + 3 * ms);
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_run_data(&r, now, now + 4 * ms));
+	active = now + 4 * ms;
+	now += 5000 * ms;
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_run_data(&r, active, now));
 }
 
 /* The firmware asks for block ack when traffic begins, and every 5 s until it gets the
@@ -503,11 +582,13 @@ static void block_ack_retry(struct kunit *test)
 {
 	const u64 begin = 1000ULL * NSEC_PER_SEC, ms = NSEC_PER_MSEC;
 	unsigned int lost = 0;
-	u64 now, back = 0;
+	struct mt7932_sta_run run = { .burst = begin, .frames = MT7932_STA_LOAD,
+				      .open = true };
+	u64 now, back = 0, again;
 
 	for (now = begin; now < begin + 60 * NSEC_PER_SEC; now += 5000 * ms) {
 		bool listens = now < begin + 4000 * ms ||
-			       !mt7932_sta_listen_left(now, begin, back, true, now);
+			       !mt7932_sta_listen_left(now, &run, back, true, now, &again);
 
 		if (!listens)
 			break;
@@ -1495,6 +1576,8 @@ static struct kunit_case sta_cases[] = {
 	KUNIT_CASE(qos_descriptor),
 	KUNIT_CASE(edca),
 	KUNIT_CASE(listen_when),
+	KUNIT_CASE(key_frames_heard),
+	KUNIT_CASE(single_and_load),
 	KUNIT_CASE(block_ack_retry),
 	KUNIT_CASE(other_slot),
 	KUNIT_CASE(peer_caps),
