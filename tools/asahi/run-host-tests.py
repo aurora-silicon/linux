@@ -939,7 +939,10 @@ ASAHI_TESTS = {
                                    'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm',
                                    'd3-timeout-refuse', 'd3-timeout-wowl',
                                    'd3-timeout-dma', 'd3-timeout-hot',
-                                   'd3-timeout-reset', 'd3-timeout-irq'), out()),
+                                   'd3-timeout-reset', 'd3-timeout-irq',
+                                   'lost-link-prepare', 'lost-link-enter',
+                                   'lost-link-leave', 'lost-link-reset',
+                                   'bus-down-suspend'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],

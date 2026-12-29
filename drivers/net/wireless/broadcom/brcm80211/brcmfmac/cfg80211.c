@@ -12384,6 +12384,7 @@ static struct kunit_suite brcmf_ps_nap_suite = {
 
 kunit_test_suite(brcmf_ps_nap_suite);
 
+#ifdef CONFIG_PM
 struct brcmf_suspend_test_bus {
 	int wowl_calls;
 	bool wowl_enabled;
@@ -12502,4 +12503,5 @@ static struct kunit_suite brcmf_suspend_suite = {
 };
 
 kunit_test_suite(brcmf_suspend_suite);
+#endif
 #endif
