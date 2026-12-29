@@ -718,6 +718,7 @@ impl Queue {
         let first = slot.write(backlog.pop_front().ok_or(EINVAL)?);
         if first.failed {
             g.part_ended(&first);
+            g.prune_mesh_tickets();
             return Ok(Err((Next::Done, Some((first, ECANCELED)))));
         }
         if !first.replay.is_empty() {
@@ -727,6 +728,7 @@ impl Queue {
             } else if stalled { Some(ENODATA) } else { None };
             if let Some(e) = error {
                 g.part_ended(&first);
+                g.prune_mesh_tickets();
                 return Ok(Err((Next::Done, Some((first, e)))));
             }
         }
@@ -1324,6 +1326,7 @@ impl Queue {
         if lane == LANE_RENDER && self.render_pairs > 1 {
             order_render_replays(&mut g.backlog[lane]);
         }
+        g.prune_mesh_tickets();
         drop(g);
         if had_recov_cancelled {
             self.fw.note_recovery_drain(
@@ -1341,10 +1344,12 @@ impl Queue {
                 let mut g = self.inner.lock();
                 let next = g.backlog[0].pop_front().or_else(|| g.backlog[1].pop_front());
                 let Some(d) = next else {
+                    g.mesh_ticket = [None, None];
                     drop(g);
                     if self.spec.is_classic() { self.fw.classic_forget_waiter(self.id); }
                     return;
                 };
+                g.prune_mesh_tickets();
                 (
                     d, self.compute_pending_of(&g), self.render_pending_of(&g),
                     g.foreign_ts_writers.snapshot_pending(),
