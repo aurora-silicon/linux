@@ -652,10 +652,10 @@ impl<I: XartIo> Store<I> {
         }
     }
 
-    pub(crate) fn commit_keybag(&mut self, uuid: &[u8; 16], arm_activation: bool) -> Result<bool> {
+    pub(crate) fn commit_keybag(&mut self, uuid: &[u8; 16], arm_activation: bool) -> Result {
         self.guard
             .as_mut()
-            .map_or(Ok(false), |guard| guard.commit_keybag(uuid, arm_activation))
+            .map_or(Ok(()), |guard| guard.commit_keybag(uuid, arm_activation))
     }
 
     pub(crate) fn begin_activation(&mut self, uuid: &[u8; 16]) {

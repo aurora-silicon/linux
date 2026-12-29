@@ -322,7 +322,9 @@ records, which the xART guard can refuse. The script reads the driver's
 `matching` attribute: `usable` is ready, `blocked` is NOT ready with the
 reason and the `xart_guard=0` opt-out, and `unverified` (or a kernel that
 does not say) logs `Touch ID is restored, matching UNVERIFIED` and does not
-fail the unit. See `XART-SAFETY.md`.
+fail the unit. Neither does `legacy`: the pinned lockers are not tied to this
+keybag, so verify an enrolled finger to confirm matching on that boot. After a
+Touch ID reset, enroll a finger first. See `XART-SAFETY.md`.
 
 The packages install it; by hand:
 

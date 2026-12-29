@@ -278,7 +278,7 @@ int main(int argc, char **argv)
 	/* The Neo: warm attach, xART writable, no guard. */
 	sep_diag_set_xart_guard(0, false, false, SEP_DIAG_MATCHING_USABLE);
 	sep_diag_register(&dev, "T8140/J700", 10, false, false, true);
-	/* Version 4 adds xart_guard_pins and distinguishes legacy pins. */
+	/* Version 4 adds xart_guard_pins and the matching value "legacy". */
 	expect("probe", "abi", "4");
 	expect("probe", "sensor", "unbound");
 	expect("probe", "touchid", "unknown");
@@ -370,22 +370,21 @@ static const char *attr(const char *name)
 	return "absent";
 }
 
-/* argv: level list pins matching-at-probe refusals commit verify [reopen_matching] */
+/* argv: level list pins matching-at-probe refusals matching-set-later verify */
 int main(int argc, char **argv)
 {
 	struct device dev = { 0 };
 	int refusals = atoi(argv[5]);
-	int commit = atoi(argv[6]);
+	int later = atoi(argv[6]);
 	int verify = atoi(argv[7]);
 
 	sep_diag_set_xart_guard(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
 	sep_diag_register(&dev, "TEST", 4, false, false, true);
 	while (refusals--)
 		sep_diag_xart_guard_refused();
-	if (argc > 8)
-		sep_diag_set_xart_guard(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]), atoi(argv[8]));
-	if (commit)
-		sep_diag_set_matching(SEP_DIAG_MATCHING_UNVERIFIED);
+	/* A writable reopen or a keybag commit. */
+	if (later)
+		sep_diag_set_xart_guard(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]), later);
 	if (verify)
 		sep_diag_verified_match();
 	/* attr() returns one static buffer: print each before the next. */
@@ -428,16 +427,18 @@ class DiagSensorTest(unittest.TestCase):
     def test_matching_follows_the_guard(self):
         usable, unverified, blocked, legacy = 1, 2, 3, 4  # SEP_DIAG_MATCHING_* in shim.h
         cases = [
-            # level, list, pins, matching at probe, refusals, commit, verify
+            # level, list, pins, matching at probe, refusals, matching set later (0: not), verify
             ((0, 0, 0, usable, 0, 0, 0), '4 0 none 0 0 usable'),               # Neo, M1 Pro (pinned 0)
             ((1, 1, 0, unverified, 0, 0, 0), '4 1 loaded 0 0 unverified'),     # M2 under the guard
             ((1, 1, 0, unverified, 2, 0, 0), '4 1 loaded 0 2 blocked'),        # ... after refusals
-            ((1, 1, 1, blocked, 0, 1, 0), '4 1 loaded 1 0 unverified'),        # cold boot after guarded commit
-            ((1, 1, 1, blocked, 1, 1, 0), '4 1 loaded 1 1 blocked'),           # refusal overrides later commit
+            ((1, 1, 1, blocked, 0, unverified, 0), '4 1 loaded 1 0 unverified'),  # cold boot after guarded commit
+            ((1, 1, 1, blocked, 1, unverified, 0), '4 1 loaded 1 1 blocked'),  # refusal overrides a later reopen or commit
+            ((1, 1, 1, blocked, 0, legacy, 0), '4 1 loaded 1 0 legacy'),       # new keybag after a Touch ID reset
+            ((1, 1, 1, blocked, 0, legacy, 1), '4 1 loaded 1 0 usable'),       # ... and a live match in that boot
+            ((1, 1, 1, blocked, 1, legacy, 1), '4 1 loaded 1 1 blocked'),      # ... but a refused write
             ((1, 1, 1, legacy, 0, 0, 0), '4 1 loaded 1 0 legacy'),             # legacy pin list at probe
             ((1, 1, 1, legacy, 0, 0, 1), '4 1 loaded 1 0 usable'),             # legacy promoted after live match
             ((1, 1, 1, legacy, 1, 0, 1), '4 1 loaded 1 1 blocked'),            # refusal overrides legacy match
-            ((1, 1, 1, blocked, 1, 0, 0, unverified), '4 1 loaded 1 1 blocked'),  # reopen keeps prior refusals
             ((1, 1, 1, unverified, 0, 0, 1), '4 1 loaded 1 0 unverified'),     # verified_match only promotes legacy
             ((2, 1, 0, unverified, 0, 0, 0), '4 2 loaded 0 0 unverified'),
             ((1, 0, 0, blocked, 0, 0, 0), '4 1 unavailable 0 0 blocked'),      # no list

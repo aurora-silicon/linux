@@ -7,9 +7,9 @@ Description:
 		and values described in this file. Version 2 added
 		sensor_attach and restore; version 1 had neither. Version 3
 		added the policy snapshot. Version 4 adds xart_guard_pins,
-		distinguishes older pin lists with matching="legacy", and can
-		promote a legacy install to "usable" after a persisted guarded
-		verification.
+		reports pins that the list does not tie to the keybag with
+		matching="legacy", and can promote such an install to "usable"
+		after a persisted guarded verification.
 
 		Within a version, attributes are only added, and an existing
 		attribute keeps its values and their meaning. A reader tests
@@ -389,13 +389,15 @@ Description:
 
 		==========	==========================================
 		usable		xART writes are enabled without a guard, or
-				this boot's legacy installation has saved
-				and returned a successful guarded match.
-		legacy		A valid persisted keybag and a complete
-				older list with its spent marker and one
-				or more usable pins exist. Their creation
-				provenance is unknown. A real verification
-				can establish usability for this boot.
+				a guarded match moved it here from "legacy"
+				this boot: it succeeded and was saved.
+		legacy		A valid persisted keybag and one or more
+				usable pins exist, but the list does not
+				tie them to that keybag: it is a complete
+				older list with its spent marker, or it
+				names the keybag that a Touch ID reset
+				replaced. A real verification can
+				establish usability for this boot.
 		unverified	A guard runs with its list loaded and has
 				refused nothing yet, on a warm-attach Mac
 				(boot "warm") or on a cold-boot Mac (boot
@@ -410,21 +412,32 @@ Description:
 				(xart_guard_refusals above 0), the guard
 				has no list (xart_guard_list
 				"unavailable"), or a guard runs on a
-				cold-boot Mac (boot "cold") without proof
-				that its persisted keybag was committed
-				under the active pin policy. Legacy spent
-				markers alone cannot prove this.
+				cold-boot Mac (boot "cold") whose persisted
+				keybag neither matches a completion entry
+				under the active pin policy nor qualifies
+				for "legacy". A spent marker without a pin
+				does not qualify.
 		==========	==========================================
 
 		For the guard cases the documented opt-out is xart_guard=0,
 		which lets the enclave rewrite session records that another
 		OS on the Mac may have created; see
 		tools/aurora-sep/XART-SAFETY.md. During a boot the value
-		moves from "unverified" to "blocked" once the guard refuses
-		a write. On a cold-boot Mac with xart_guard_pins=1 it also
-		moves from "blocked" to "unverified" after the guarded keybag
-		and its completion entry have been committed. A refusal
-		always takes precedence over that update or a later verify.
+		becomes "blocked" once the guard refuses a write. The driver
+		derives it again when it reopens the store for writing
+		(complete_attach). On a cold-boot Mac with xart_guard_pins=1
+		it also moves
+
+		- from "blocked" to "unverified" after the guarded keybag and
+		  its completion entry have been committed;
+		- from "blocked" to "legacy" once a keybag created after a
+		  Touch ID reset has been committed, if the list qualifies
+		  it for "legacy" as described above;
+		- from "legacy" to "usable" after a guarded match has
+		  succeeded and been saved. The next boot starts at
+		  "legacy" again.
+
+		A refusal always takes precedence over these moves.
 
 What:           /sys/bus/platform/devices/.../complete_attach
 Date:           November 2026

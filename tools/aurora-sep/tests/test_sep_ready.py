@@ -136,7 +136,8 @@ class SepReadyTest(unittest.TestCase):
         self.assertEqual(rc, 0, log)
         self.assert_unverified(log)
 
-    def test_legacy_pins_offer_enrollment_or_verification_without_claiming_a_match(self):
+    def test_untied_pins_offer_enrollment_or_verification_without_claiming_a_match(self):
+        # An older setup, or a Touch ID reset, which leaves no fingerprint.
         self.attached(matching="legacy", xart="enabled", xart_guard="1",
                       xart_guard_list="loaded", xart_guard_refusals="0", boot="cold")
         rc, log = self.run_ready()
@@ -150,7 +151,7 @@ class SepReadyTest(unittest.TestCase):
         self.assertIn("UNVERIFIED until a live verify succeeds", log)
 
     def test_blocked_without_a_known_reason(self):
-        # A cold-boot Mac without a confirmed guarded keybag or legacy pins.
+        # A cold-boot Mac without a confirmed guarded keybag or usable pins.
         self.attached(matching="blocked", xart="enabled", xart_guard="1",
                       xart_guard_list="loaded", xart_guard_refusals="0", boot="cold")
         rc, log = self.run_ready()
