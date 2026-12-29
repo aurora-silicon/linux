@@ -225,46 +225,47 @@ static int __init __rmem_cmp(const void *a, const void *b)
 }
 
 /*
- * J813 exports two GPU data views and their containing firmware area.
- * All three names are consumed by the GPU driver. Keep their reservations
- * intact and only recognize the exact, firmware-supplied subregion layout.
+ * A device can take a memory area and parts of it as separate regions. Such an
+ * overlap is meant if one region lies inside the other, both are mapped, and
+ * one memory-region property lists both.
  */
-static bool __init j813_gpu_views(const struct reserved_mem *a,
-				 const struct reserved_mem *b)
+static bool __init __rmem_is_part(const struct reserved_mem *this,
+				  const struct reserved_mem *next)
 {
-	const struct reserved_mem *fw = a, *view = b;
 	const void *fdt = initial_boot_params;
-	const fdt32_t *refs;
-	int gpu, len, index, child, parent;
+	int root, node, a, b, len, i;
+	u32 pa, pb;
 
-	if (strcmp(fw->name, "fw-data"))
-		swap(fw, view);
-	if (strcmp(fw->name, "fw-data") || fw->size != 0x184000 ||
-	    !fdt || fdt_node_check_compatible(fdt, 0, "apple,j813"))
-		return false;
-	if (!strcmp(view->name, "gfx-data") && view->base == fw->base &&
-	    view->size == 0xc0000)
-		index = 4;
-	else if (!strcmp(view->name, "gfx1-data") &&
-		 view->base - fw->base == 0xc8000 && view->size == 0xb4000)
-		index = 5;
-	else
+	/* The regions are sorted: with the same base, @next is the larger one. */
+	if (this->base != next->base &&
+	    next->base + next->size > this->base + this->size)
 		return false;
 
-	gpu = fdt_path_offset(fdt, "/soc/gpu@582600000");
-	if (gpu < 0 || fdt_node_check_compatible(fdt, gpu, "apple,agx-t8142"))
+	root = fdt_path_offset(fdt, "/reserved-memory");
+	a = fdt_subnode_offset(fdt, root, this->name);
+	b = fdt_subnode_offset(fdt, root, next->name);
+	if (a < 0 || b < 0 || fdt_getprop(fdt, a, "no-map", NULL) ||
+	    fdt_getprop(fdt, b, "no-map", NULL))
 		return false;
-	refs = fdt_getprop(fdt, gpu, "memory-region", &len);
-	if (!refs || len != 8 * sizeof(*refs))
+
+	pa = fdt_get_phandle(fdt, a);
+	pb = fdt_get_phandle(fdt, b);
+	if (!pa || !pb)
 		return false;
-	parent = fdt_path_offset(fdt, "/reserved-memory/fw-data");
-	child = fdt_path_offset(fdt, index == 4 ? "/reserved-memory/gfx-data" :
-						 "/reserved-memory/gfx1-data");
-	return parent >= 0 && child >= 0 && refs[6] && refs[index] &&
-	       fdt_get_phandle(fdt, parent) == fdt32_to_cpu(refs[6]) &&
-	       fdt_get_phandle(fdt, child) == fdt32_to_cpu(refs[index]) &&
-	       !fdt_getprop(fdt, parent, "no-map", NULL) &&
-	       !fdt_getprop(fdt, child, "no-map", NULL);
+
+	for (node = fdt_next_node(fdt, -1, NULL); node >= 0;
+	     node = fdt_next_node(fdt, node, NULL)) {
+		const fdt32_t *refs = fdt_getprop(fdt, node, "memory-region", &len);
+		bool has_a = false, has_b = false;
+
+		for (i = 0; refs && i < len / (int)sizeof(*refs); i++) {
+			has_a |= fdt32_to_cpu(refs[i]) == pa;
+			has_b |= fdt32_to_cpu(refs[i]) == pb;
+		}
+		if (has_a && has_b)
+			return true;
+	}
+	return false;
 }
 
 static void __init __rmem_check_for_overlap(void)
@@ -283,7 +284,7 @@ static void __init __rmem_check_for_overlap(void)
 		next = &reserved_mem[i + 1];
 
 		if (this->base + this->size > next->base &&
-		    !j813_gpu_views(this, next)) {
+		    !__rmem_is_part(this, next)) {
 			phys_addr_t this_end, next_end;
 
 			this_end = this->base + this->size;

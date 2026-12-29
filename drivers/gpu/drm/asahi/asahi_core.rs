@@ -5,6 +5,8 @@
 
 mod alloc;
 mod binding;
+#[path = "../aurora/bind_tables.rs"]
+mod bind_tables;
 mod buffer;
 mod channel;
 mod cleanup;
@@ -197,9 +199,9 @@ module! {
             default: 1,
             description: "G13/G14: drain GPU events on a dedicated receive worker (0: off)",
         },
-        legacy_rx_util_min: u32 {
-            default: 512,
-            description: "G13/G14: GPU event-drain utilization minimum (0..1024)",
+        legacy_rx_util_min: i32 {
+            default: -1,
+            description: "G13/G14: GPU event-drain utilization minimum (-1: auto, 0: off, 1..1024)",
         },
         compute_timeout_max_ms: u32 {
             default: 30000,

@@ -207,8 +207,8 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		id = ISP_IMX913_7523_01;
 		break;
 	case 0x958:
-		/* M5 Pro: measured better on 2226_01XX. */
-		if (platform == 0xba)
+		/* J704 (M5) and M5 Pro: measured better on 2226_01XX. */
+		if (platform == 0x3a || platform == 0xba)
 			id = ISP_IMX958_2226_01;
 		else
 			id = ISP_IMX958_2224_01;
@@ -538,7 +538,13 @@ static unsigned int isp_append_size(struct isp_preset *presets, unsigned int num
 	return num;
 }
 
-static int isp_add_call_sizes(struct apple_isp *isp)
+/*
+ * The call sizes follow from the presets alone; the uncropped frame needs the
+ * sensor configs too. With a deferred start this runs at probe, before the
+ * video device is registered, and again once the camera is detected. Sizes
+ * already in the list are not added twice.
+ */
+int isp_add_call_sizes(struct apple_isp *isp)
 {
 	unsigned int sources = isp->num_presets, num = sources;
 	struct isp_preset *presets;
@@ -1580,6 +1586,13 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
  */
 #define ISP_DEFAULT_SHARPNESS 0x80
 
+/* The sharpness control, applied when a stream starts; neutral without one. */
+static u32 isp_sharpness(struct apple_isp *isp)
+{
+	return isp->sharpness ? v4l2_ctrl_g_ctrl(isp->sharpness) :
+				ISP_DEFAULT_SHARPNESS;
+}
+
 #define ISP_H17_FD_MAX_FACES 10U
 
 /*
@@ -1626,13 +1639,13 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 	/* Firmware that kept running after the endpoint failed stays at 0x80. */
 	if (!isp_ane_mlvnr_usable(isp))
 		return isp->ane_failed ?
-			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
+			isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp)) : 0;
 	if (!enable) {
 		err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 0,
 							     0, 0, 0, 0);
 		if (err)
 			return err;
-		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+		return isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
 	}
 	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
 						     isp_get_stream_frame_rate(isp),
@@ -1640,7 +1653,7 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 	if (err)
 		return err;
 	isp->mlvnr_enabled = true;
-	return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+	return isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
@@ -1769,7 +1782,7 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 	if (err)
 		dev_warn(isp->dev, "H17 knob manual enable failed: %d\n", err);
 
-	err = isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+	err = isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
 	if (err)
 		dev_warn(isp->dev, "H17 sharpness failed: %d\n", err);
 

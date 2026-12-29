@@ -36,6 +36,8 @@
 #define ASC_DDA_MAX			((1 << ASC_RATIO_SHIFT) - 4)
 /* Largest scale factor either way, per axis (the filter bins end at 4). */
 #define ASC_MAX_SCALE			4
+/* Smallest picture or selection dimension on direct-MMIO engines. */
+#define ASC_MIN_SIZE			16
 
 /* Polyphase filter: a 9-tap kernel, 32 phases per source pixel. */
 #define ASC_FILTER_TAPS			9
@@ -153,8 +155,12 @@ struct asc_reg {
 /**
  * struct asc_image - one side of a job
  * @fmt: pixel format
- * @width: width in pixels
- * @height: height in pixels
+ * @width: active width in pixels
+ * @height: active height in pixels
+ * @buf_width: full buffer width in pixels (0 means @width; source crop only)
+ * @buf_height: full buffer height in pixels (0 means @height; source crop only)
+ * @left: horizontal crop origin in pixels (source crop only)
+ * @top: vertical crop origin in pixels (source crop only)
  * @dva: DMA address of each colour plane
  * @meta: DMA address of each plane's metadata (lossless formats)
  * @stride: bytes per line of each colour plane (lossless: per row of tiles)
@@ -163,6 +169,10 @@ struct asc_image {
 	const struct asc_format *fmt;
 	u32 width;
 	u32 height;
+	u32 buf_width;
+	u32 buf_height;
+	u32 left;
+	u32 top;
 	u64 dva[ASC_MAX_PLANES];
 	u64 meta[ASC_MAX_PLANES];
 	u32 stride[ASC_MAX_PLANES];
@@ -251,6 +261,8 @@ int asc_runtime_resume(struct device *dev);
 int asc_force_suspend(struct device *dev);
 int asc_suspend(struct device *dev);
 int asc_resume(struct device *dev);
+unsigned int asc_ase_off_left_us(ktime_t off_at, ktime_t now);
+int asc_watch_ase(struct device *dev, struct device *ase_dev);
 int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	      const struct msr23_job *job,
 	      struct vb2_buffer *src, struct vb2_buffer *dst);
@@ -260,6 +272,7 @@ struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 bool fw_fronted, void __iomem *regs,
 					 resource_size_t regs_size);
 void asc_kunit_free_dev(struct apple_scaler *asc);
+void asc_kunit_stay_on(struct apple_scaler *asc);
 struct v4l2_device *asc_kunit_v4l2_dev(struct apple_scaler *asc);
 struct mutex *asc_kunit_lock(struct apple_scaler *asc);
 struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc);
@@ -267,6 +280,10 @@ struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 					     struct v4l2_m2m_ctx *m2m_ctx);
 int asc_kunit_g_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
 int asc_kunit_s_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
+int asc_kunit_s_fmt_out(struct apple_scaler_ctx *ctx, struct v4l2_format *f);
+int asc_kunit_s_fmt_cap(struct apple_scaler_ctx *ctx, struct v4l2_format *f);
+int asc_kunit_image(struct asc_image *img, const struct v4l2_pix_format_mplane *pix,
+		    struct vb2_buffer *vb, const struct v4l2_rect *rect, bool is_dst);
 struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type);
 void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 struct apple_scaler_ctx *asc_kunit_get_active(struct apple_scaler *asc);
@@ -282,6 +299,7 @@ int asc_kunit_msr23_prepare_job(struct apple_scaler_ctx *ctx,
 				struct msr23_job *job);
 void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool started);
 bool asc_kunit_msr23_started(struct apple_scaler *asc);
+bool asc_kunit_msr23_held(struct apple_scaler *asc);
 void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 #endif
 

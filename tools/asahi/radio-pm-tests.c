@@ -78,7 +78,7 @@ struct apple_radio_sleep {
 	struct pci_dev *root;
 	void *port;
 };
-static struct apple_radio_sleep *apple_radio_active;
+static struct apple_radio_sleep *apple_pcie_radio_active;
 static bool irqoff, fw_suspend, fw_resume;
 static int seal_error, abort_error, snapshot_error, power_error, recover_error;
 static int snapshot_reads, finish_calls, config_reads, off_calls, restore_calls,
@@ -97,7 +97,7 @@ static bool pm_resume_via_firmware(void)
 {
 	return fw_resume;
 }
-static _Noreturn void apple_radio_terminal(void)
+static _Noreturn void apple_pcie_radio_terminal(void)
 {
 	longjmp(terminal, 1);
 }
@@ -178,7 +178,7 @@ static int apple_dart_sleep_finish(struct apple_dart_sleep *d)
 static void finish_endpoint(struct device *d)
 {
 	(void)d;
-	assert(!apple_radio_active);
+	assert(!apple_pcie_radio_active);
 	finish_calls++;
 }
 static void apple_pcie_port_enable_irq(void *p)
@@ -251,7 +251,7 @@ static void fresh(void)
 	s.host_suspended = true;
 	s.fn[0].suspended = s.fn[1].suspended = 9;
 	s.dart.active = true;
-	apple_radio_active = &s;
+	apple_pcie_radio_active = &s;
 	irqoff = false;
 	fw_suspend = true;
 	fw_resume = false;
@@ -272,36 +272,36 @@ int main(void)
 	assert(!wifi.writes);
 	fresh();
 	s.fn[1].suspended = 8;
-	assert(apple_radio_suspend_noirq(&host) == -EBUSY);
+	assert(apple_pcie_radio_suspend_noirq(&host) == -EBUSY);
 	assert(!wifi.writes && !host.radio_closed && !off_calls &&
 	       !irq_disabled);
 	assert(ports_off == 1 && ports_on == 1 && !ports_saved);
 	fresh();
 	host.radio_writers = 1;
-	assert(apple_radio_suspend_noirq(&host) == -EBUSY);
+	assert(apple_pcie_radio_suspend_noirq(&host) == -EBUSY);
 	assert(!wifi.writes);
 	fresh();
 	bt.fail_write = true;
-	assert(apple_radio_suspend_noirq(&host) == -EIO);
+	assert(apple_pcie_radio_suspend_noirq(&host) == -EIO);
 	assert(wifi.command == 7 && bt.command == 7 && !host.radio_closed);
 	fresh();
 	seal_error = -EBUSY;
-	assert(apple_radio_suspend_noirq(&host) == -EBUSY);
+	assert(apple_pcie_radio_suspend_noirq(&host) == -EBUSY);
 	assert(wifi.command == 7 && !off_calls);
 	fresh();
 	root.state_saved = false;
-	assert(apple_radio_suspend_noirq(&host) == -EUCLEAN);
+	assert(apple_pcie_radio_suspend_noirq(&host) == -EUCLEAN);
 	assert(!off_calls && wifi.command == 7);
 	assert(!ports_saved && ports_on == 1);
 	fresh();
-	assert(!apple_radio_suspend_noirq(&host));
+	assert(!apple_pcie_radio_suspend_noirq(&host));
 	assert(s.phase == APPLE_RADIO_STOPPED && host.radio_closed &&
 	       off_calls == 1 && irq_disabled);
 	assert(ports_off == 1 && ports_saved == 1 && !ports_on);
 	assert(!apple_radio_config_allowed(&host));
 	assert(wifi.command == 3 && bt.command == 3);
 	/* Refusal/pm_test: no port reset or retrain, but translations and BME must return. */
-	assert(!apple_radio_resume_noirq(&host));
+	assert(!apple_pcie_radio_resume_noirq(&host));
 	assert(restore_calls == 1 && !recover_calls && !port_up);
 	assert(!ports_restored && ports_on == 1);
 	assert(wifi.command == 7 && bt.command == 7 &&
@@ -311,12 +311,12 @@ int main(void)
 	s.fn[0].resumed = s.fn[1].resumed = 9;
 	s.fn[0].finish = s.fn[1].finish = finish_endpoint;
 	assert(!apple_radio_finish(&s, 9));
-	assert(!apple_radio_active && finish_calls == 2);
+	assert(!apple_pcie_radio_active && finish_calls == 2);
 	/* Real loss: only the full port/routes/DART/link reconstruction admits child config. */
 	fresh();
-	assert(!apple_radio_suspend_noirq(&host));
+	assert(!apple_pcie_radio_suspend_noirq(&host));
 	fw_resume = true;
-	assert(!apple_radio_resume_noirq(&host));
+	assert(!apple_pcie_radio_resume_noirq(&host));
 	assert(recover_calls == 1 && !restore_calls && port_up == 1);
 	assert(ports_restored == 1 && !ports_on);
 	assert(apple_radio_config_allowed(&host) && !host.radio_closed &&
@@ -330,11 +330,11 @@ int main(void)
 	assert(!apple_radio_finish(&s, 9));
 	for (int physical = 0; physical < 2; physical++) {
 		fresh();
-		assert(!apple_radio_suspend_noirq(&host));
+		assert(!apple_pcie_radio_suspend_noirq(&host));
 		fw_resume = physical;
 		recover_error = -EIO;
 		if (!setjmp(terminal)) {
-			apple_radio_resume_noirq(&host);
+			apple_pcie_radio_resume_noirq(&host);
 			assert(!"failed restore released endpoints");
 		}
 		assert(!ports_restored && !ports_on);
@@ -344,7 +344,7 @@ int main(void)
 	}
 	fresh();
 	fw_suspend = false;
-	assert(!apple_radio_suspend_noirq(&host));
+	assert(!apple_pcie_radio_suspend_noirq(&host));
 	assert(!off_calls && !wifi.writes);
 	puts("PASS: radio PM, suspend refusal, DMA fencing and failed recovery");
 }

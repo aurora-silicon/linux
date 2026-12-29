@@ -3707,6 +3707,7 @@ static int apple_pmp_report_parse_dvfs(struct device *dev, const struct apple_pm
 				       struct apple_pmp_report_entry *ent)
 {
 	struct device_node *node = dev->of_node;
+	const char *label;
 	u32 levels[PMP_DVFS_CLASS_CELLS_MAX];
 	u32 dvfs[2];
 	int cells = 0;
@@ -3739,6 +3740,13 @@ static int apple_pmp_report_parse_dvfs(struct device *dev, const struct apple_pm
 	    dvfs[0] >= rep->offsets->dvfs_first + rep->offsets->dvfs_count ||
 	    !apple_pmp_dvfs_word(dvfs[1], levels, cells, &ent->dvfs_on))
 		return dev_err_probe(dev, -EINVAL, "invalid apple,dvfs\n");
+
+	if (rep->dev &&
+	    of_device_is_compatible(rep->dev->of_node, "apple,t6000-pmp-v2-report") &&
+	    of_property_read_bool(node, "apple,adt-dvfs") &&
+	    !of_property_read_string(node, "label", &label) &&
+	    !strcmp(label, "pmp-avd-sys"))
+		ent->dvfs_on = apple_pmp_t600x_avd_dvfs_word(ent->dvfs_on);
 
 	ent->dvfs_entry = dvfs[0];
 	return 0;

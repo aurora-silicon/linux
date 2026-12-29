@@ -95,6 +95,12 @@
 	status = "okay";
 	#address-cells = <1>;
 	#size-cells = <0>;
+	/* ADT phy-test entries (phy-test-num 5): replayed after display pipe power loss. */
+	apple,dphy-test = <1 0xad 0x02>,
+			  <2 0x72 0x00>,
+			  <2 0x6b 0x47>,
+			  <3 0x10 0x0e>,
+			  <5 0x0b 0x0e>;
 
 	dfr_panel: panel@0 {
 		compatible = "apple,j493-summit", "apple,summit";

@@ -209,3 +209,10 @@
 	apple,typec-mux-indices = <4 4>;
 	apple,typec-dptx-phys = <0 1>;
 };
+
+/* The SMC PMU's event names (J623 and J624 ADTs, smc-pmu event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 10 12 13 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "codec", "enet", "wifibt", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
