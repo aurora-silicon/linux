@@ -357,6 +357,7 @@ struct apple_pcie {
 	bool			resume_failed; /* cleared only by teardown and reprobe */
 	struct reset_control	*reset;
 	u16			managed_sids;
+	u32			unpowered_ports;
 	struct apple_radio_sleep *radio;
 	struct apple_dart_cio *cio_dart;
 	/* orders cio_changed against config cycles already past map_bus() */
@@ -441,6 +442,8 @@ struct apple_pcie_port {
 	struct gpio_desc	*aux_reset_gpios[MAX_AUX_PERST];
 	u32			num_aux_resets;
 	struct gpio_desc	*pwren_gpio;
+	struct device_node	*slot_np;
+	struct regulator_dev	*slot_rdev;
 	struct device_node	*commit_perst_np;
 	struct apple_sleep_pcie_pwren commit_pwren;
 	struct apple_smc_warm_reset hib_warm_reset;
