@@ -1712,6 +1712,352 @@ mod suite {
     }
 
     #[test]
+    fn test_cross_queue_multipart_kept_and_deep_timeline() {
+        use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
+        use kernel::drm::syncobj::SyncObj;
+        use queue::{
+            kept_lane_mask, publication_waits as pub_w, settle_inputs as settle, FwWaits,
+            KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER,
+        };
+        use shim::{
+            fence_is_signaled as is_sig, fence_leaves as leaves, kept_backlog_dominates as dom,
+            out_keep_lanes, out_resolve as res,
+        };
+        const VM: u32 = 5;
+        const Q: u64 = 111;
+        const R_MASK: u8 = 1 << LANE_RENDER;
+        const C_MASK: u8 = 1 << LANE_COMPUTE;
+        const BOTH: u8 = R_MASK | C_MASK;
+
+        /* Verify kept_lane_mask across single-part, multi-part single-lane, and mixed kicks. */
+        let mut cmd = ring::DecodedCmd::zeroed();
+        cmd.end_cons = 64;
+        let mut p_rend = KeepPlan::new([true; 2]);
+        ok!(p_rend.keep(LANE_RENDER, &cmd, None, (KeepReason::Barrier, 0), None));
+        eqs!(kept_lane_mask(&p_rend.parts) => R_MASK);
+        let mut p_comp_multi = KeepPlan::new([true; 2]);
+        ok!(p_comp_multi.keep(LANE_COMPUTE, &cmd, None, (KeepReason::Barrier, 0), None));
+        ok!(p_comp_multi.keep(
+            LANE_COMPUTE, &cmd, None, (KeepReason::Barrier, 1), Some(queue::After::Seq(1)),
+        ));
+        eqs!(p_comp_multi.parts.len() => 2, kept_lane_mask(&p_comp_multi.parts) => C_MASK);
+        let mut p_mixed = KeepPlan::new([true; 2]);
+        ok!(p_mixed.keep(LANE_RENDER, &cmd, None, (KeepReason::Barrier, 0), None));
+        ok!(p_mixed.keep(LANE_COMPUTE, &cmd, None, (KeepReason::Barrier, 1), None));
+        eqs!(kept_lane_mask(&p_mixed.parts) => BOTH);
+
+        /* Verify lane-mask domination predicate (including disjoint-lane non-domination). */
+        checks!(
+            dom(Q, R_MASK, 1, Q, R_MASK, 2),
+            dom(Q, C_MASK, 1, Q, C_MASK, 2),
+            dom(Q, BOTH, 1, Q, BOTH, 2),
+            dom(Q, R_MASK, 1, Q, BOTH, 2),
+            dom(Q, C_MASK, 1, Q, BOTH, 2),
+            !dom(Q, BOTH, 1, Q, R_MASK, 2),
+            !dom(Q, BOTH, 1, Q, C_MASK, 2),
+            !dom(Q, R_MASK, 1, Q, C_MASK, 2),
+            !dom(Q, C_MASK, 1, Q, R_MASK, 2),
+            !dom(Q, BOTH, 2, Q, BOTH, 1),
+            !dom(Q, BOTH, 1, Q + 1, BOTH, 2),
+            !dom(0, BOTH, 1, 0, BOTH, 2),
+        );
+
+        /*
+         * Deep M5 cumulative timeline: 3 published hardware slots (comp0, rend0, rend1) +
+         * 45 kept kicks wrapped in exported anchor_out containers (> AURORA_FENCE_STACK_MAX=32)
+         * mixing 0b11, 0b10, and 0b01 kicks, ending with pt=47 (0b11) and pt=48 (0b10).
+         */
+        let (comp0, rend0, rend1) = (stamp_slot!(38), stamp_slot!(2), stamp_slot!(4));
+        let tl = ok!(SyncObj::new_kunit());
+        let mk_src = |qid: u32, ts: u64, render: bool| fence::FwSource {
+            qid, ts, render, vm: VM, gen: 0, has_host_ts: true,
+        };
+        let ((fc0, _), (fr0, _), (fr1, _)) = (
+            ok!(comp0.push(true)), ok!(rend0.push(false)), ok!(rend1.push(false)),
+        );
+        fence::export_source(&fc0, mk_src(38, 0x10, false));
+        fence::export_source(&fr0, mk_src(2, 0x20, true));
+        fence::export_source(&fr1, mk_src(4, 0x30, true));
+        for (pt, f) in [(1u64, &fc0), (2, &fr0), (3, &fr1)] {
+            let ao = ok!(shim::OutFence::new()).arm_exported(&[f.raw()], None, pt == 1);
+            tl.add_point(ok!(FenceChain::new()), &ao, pt);
+        }
+        let mut kept = KVec::<Fence>::new();
+        for pt in 4..=48u64 {
+            let k = ok!(shim::OutFence::new()).defer();
+            let lanes = if pt == 47 {
+                BOTH
+            } else if pt == 48 {
+                C_MASK
+            } else {
+                match pt % 3 { 0 => BOTH, 1 => C_MASK, _ => R_MASK }
+            };
+            out_keep_lanes(&k, VM, Q, lanes, pt);
+            let ao = ok!(shim::OutFence::new()).arm_exported(&[k.raw()], None, false);
+            tl.add_point(ok!(FenceChain::new()), &ao, pt);
+            ok!(kept.push(k, GFP_KERNEL));
+        }
+        let point = ok!(ok!(ok!(tl.fence_get()).chain_find_seqno(48)));
+        let raw = |l: &Option<Fence>| l.as_ref().map(|l| l.raw());
+        let mut lv = [const { None }; 8];
+        /* 3 published slots + 2 kept leaves (pt=47 BOTH and pt=48 C_MASK) = 5 <= FW_WAITS (8). */
+        eqs!(leaves(&point, &mut lv) => Some(5));
+        let k47 = ok!(kept.get(43)).raw();
+        let k48 = ok!(kept.get(44)).raw();
+        checks!(
+            lv[..5].iter().any(|l| raw(l) == Some(k47)),
+            lv[..5].iter().any(|l| raw(l) == Some(k48)),
+        );
+        let (mut waits, mut fw) = (KVec::new(), FwWaits::new());
+        checks!(
+            !fw.adopt(&point, VM, true),
+            ok!(pub_w(&point, VM, true, &mut waits, GFP_KERNEL)),
+        );
+        eqs!(waits.len() => 2);
+        let (w0, w1) = (ok!(waits.first()).clone(), ok!(waits.get(1)).clone());
+
+        /* Resolve all 45 kept kicks in FIFO order with fresh render + compute FwSources. */
+        let mut latest_r0 = fr0.clone();
+        let mut latest_r1 = fr1.clone();
+        for (idx, k) in kept.iter().enumerate() {
+            let seq = (idx + 4) as u64;
+            let (latest_c, _) = ok!(comp0.push(true));
+            fence::export_source(&latest_c, mk_src(38, 0x100 + seq, false));
+            if idx % 2 == 0 {
+                let (nr0, _) = ok!(rend0.push(false));
+                fence::export_source(&nr0, mk_src(2, 0x200 + seq, true));
+                latest_r0 = nr0;
+            } else {
+                let (nr1, _) = ok!(rend1.push(false));
+                fence::export_source(&nr1, mk_src(4, 0x300 + seq, true));
+                latest_r1 = nr1;
+            }
+            res(k, &[latest_c.raw(), latest_r0.raw(), latest_r1.raw()], None);
+        }
+        checks!(is_sig(w0.raw()), is_sig(w1.raw()));
+
+        /* Consumer wakes on publication and turns the 48-submit chain into FW barriers. */
+        let (mut inputs, mut after, mut failed) = (KVec::new(), KVec::new(), false);
+        ok!(inputs.push(point.clone(), GFP_KERNEL));
+        settle(&mut inputs, &mut after, &mut failed, true, true, &mut fw, VM, 0);
+        checks!(after.is_empty(), !failed, fw.untaken());
+        eqs!(fw.live_count() => 3);
+        let mut cdeps = [(0u32, 0u64, 0u64); 8];
+        eqs!(fw.take(true, 0, &mut cdeps) => 3);
+        checks!(
+            cdeps[..3].contains(&(38, 0x100 + 48, 1)),
+            cdeps[..3].contains(&(2, 0x200 + 48, 1)),
+            cdeps[..3].contains(&(4, 0x300 + 47, 1)),
+        );
+        let mut rdeps = [(0u32, 0u64, 0u64); 8];
+        eqs!(fw.take(false, 0, &mut rdeps) => 3);
+        checks!(
+            rdeps[..3].contains(&(38, 0x100 + 48, 1)),
+            rdeps[..3].contains(&(2, 0x200 + 48, 2)),
+            rdeps[..3].contains(&(4, 0x300 + 47, 2)),
+        );
+
+        /* Pair-cover: older BOTH (seq 1) is covered by newer R_MASK (seq 2) + C_MASK (seq 3). */
+        let tl2 = ok!(SyncObj::new_kunit());
+        let (kb, kr, kc) = (
+            ok!(shim::OutFence::new()).defer(),
+            ok!(shim::OutFence::new()).defer(),
+            ok!(shim::OutFence::new()).defer(),
+        );
+        out_keep_lanes(&kb, VM, Q, BOTH, 1);
+        out_keep_lanes(&kr, VM, Q, R_MASK, 2);
+        out_keep_lanes(&kc, VM, Q, C_MASK, 3);
+        for (pt, f) in [(1u64, &kb), (2, &kr), (3, &kc)] {
+            tl2.add_point(ok!(FenceChain::new()), f, pt);
+        }
+        let p2 = ok!(ok!(ok!(tl2.fence_get()).chain_find_seqno(3)));
+        let mut lv2 = [const { None }; 8];
+        eqs!(leaves(&p2, &mut lv2) => Some(2));
+        checks!(
+            lv2[..2].iter().any(|l| raw(l) == Some(kr.raw())),
+            lv2[..2].iter().any(|l| raw(l) == Some(kc.raw())),
+            !lv2[..2].iter().any(|l| raw(l) == Some(kb.raw())),
+        );
+        for f in [&kb, &kr, &kc] { res(f, &[], Some(ECANCELED)); }
+        for s in [&comp0, &rend0, &rend1] { s.abort_all(ECANCELED); }
+    }
+
+    #[test]
+    fn test_cross_queue_r4_negative_and_mutation() {
+        use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
+        use kernel::drm::syncobj::SyncObj;
+        use queue::{
+            publication_waits as pub_w, settle_inputs as settle, FwWaits, LANE_COMPUTE, LANE_RENDER,
+        };
+        use shim::{fence_leaves as leaves, out_keep_lanes, out_resolve as res};
+        const VM: u32 = 7;
+        const Q: u64 = 200;
+        const R_MASK: u8 = 1 << LANE_RENDER;
+        const C_MASK: u8 = 1 << LANE_COMPUTE;
+        const BOTH: u8 = R_MASK | C_MASK;
+
+        let (comp, rend0, rend1) = (stamp_slot!(40), stamp_slot!(10), stamp_slot!(12));
+
+        /* R4b negative: compute without COMPUTE_VISIBLE_COMPLETION (no FwSource) is rejected. */
+        let (unvis, _) = ok!(comp.push(true));
+        let (mut fw, mut waits, mut inputs) = (FwWaits::new(), KVec::new(), KVec::new());
+        let mut failed = false;
+        checks!(
+            !fw.adopt(&unvis, VM, true),
+            !ok!(pub_w(&unvis, VM, true, &mut waits, GFP_KERNEL)),
+        );
+        ok!(inputs.push(unvis.clone(), GFP_KERNEL));
+        settle(&mut inputs, &mut waits, &mut failed, true, true, &mut fw, VM, 0);
+        eqs!((waits.len(), inputs.len()) => (1, 0));
+        checks!(!fw.untaken());
+
+        /* R4d negative: foreign VM fence is rejected even when FwSource is exported. */
+        let (foreign, _) = ok!(comp.push(true));
+        fence::export_source(&foreign, c4_fw_src(40, 0x55, VM + 1));
+        let (mut fw, mut waits) = (FwWaits::new(), KVec::new());
+        checks!(
+            !fw.adopt(&foreign, VM, true),
+            !ok!(pub_w(&foreign, VM, true, &mut waits, GFP_KERNEL)),
+        );
+
+        /* R4b negative: has_host_ts source rejected unless consumer declares no_query_access. */
+        let (ts_f, _) = ok!(comp.push(true));
+        fence::export_source(&ts_f, fence::FwSource {
+            qid: 40, ts: 0x66, render: false, vm: VM, gen: 0, has_host_ts: true,
+        });
+        let mut fw = FwWaits::new();
+        checks!(!fw.adopt(&ts_f, VM, false), fw.adopt(&ts_f, VM, true));
+
+        /* R4d negative: stale reset generation is rejected by settled(). */
+        checks!(!fw.settled(true, 0, 1));
+
+        /* R4d negative: cancelled middle kept kick (with live in-flight child) in a dominated
+         * chain must prevent FW conversion and fall back to host wait, and a cancelled head
+         * must propagate ECANCELED through its publication fence. */
+        let tl_err = ok!(SyncObj::new_kunit());
+        let mut kept_err = KVec::<Fence>::new();
+        for pt in 1..=10u64 {
+            let k = ok!(shim::OutFence::new()).defer();
+            out_keep_lanes(&k, VM, Q, BOTH, pt);
+            let ao = ok!(shim::OutFence::new()).arm_exported(&[k.raw()], None, false);
+            tl_err.add_point(ok!(FenceChain::new()), &ao, pt);
+            ok!(kept_err.push(k, GFP_KERNEL));
+        }
+        let pt_err = ok!(ok!(ok!(tl_err.fence_get()).chain_find_seqno(10)));
+        let mut waits = KVec::new();
+        checks!(ok!(pub_w(&pt_err, VM, true, &mut waits, GFP_KERNEL)));
+        eqs!(waits.len() => 1);
+        let (live_c, _) = ok!(comp.push(true));
+        fence::export_source(&live_c, c4_fw_src(40, 0x99, VM));
+        for (i, k) in kept_err.iter().enumerate() {
+            if i == 4 {
+                res(k, &[live_c.raw()], Some(ECANCELED));
+            } else {
+                let (ok_f, _) = ok!(comp.push(true));
+                fence::export_source(&ok_f, c4_fw_src(40, 0x100 + i as u64, VM));
+                res(k, &[ok_f.raw()], None);
+            }
+        }
+        let mut lv = [const { None }; 8];
+        eqs!(leaves(&pt_err, &mut lv) => None);
+        let (mut inputs, mut host_w, mut fw, mut failed) =
+            (KVec::new(), KVec::new(), FwWaits::new(), false);
+        ok!(inputs.push(pt_err.clone(), GFP_KERNEL));
+        settle(&mut inputs, &mut host_w, &mut failed, true, true, &mut fw, VM, 0);
+        checks!(!fw.untaken());
+        eqs!((host_w.len(), inputs.len()) => (1, 0));
+
+        let head_fail = ok!(shim::OutFence::new()).defer();
+        out_keep_lanes(&head_fail, VM, Q, BOTH, 11);
+        let mut waits_h = KVec::new();
+        checks!(ok!(pub_w(&head_fail, VM, true, &mut waits_h, GFP_KERNEL)));
+        res(&head_fail, &[], Some(ECANCELED));
+        let (mut gate_h, mut failed_h) = (None, false);
+        checks!(queue::next_wait(&mut gate_h, &mut waits_h, &mut failed_h).is_none(), failed_h);
+
+        /* R4a mutation check: disjoint single-lane kept kicks must NOT collapse to 1 leaf. */
+        let tl_disjoint = ok!(SyncObj::new_kunit());
+        let (kr, kc) = (ok!(shim::OutFence::new()).defer(), ok!(shim::OutFence::new()).defer());
+        out_keep_lanes(&kr, VM, Q, R_MASK, 1);
+        out_keep_lanes(&kc, VM, Q, C_MASK, 2);
+        tl_disjoint.add_point(ok!(FenceChain::new()), &kr, 1);
+        tl_disjoint.add_point(ok!(FenceChain::new()), &kc, 2);
+        let pt_dj = ok!(ok!(ok!(tl_disjoint.fence_get()).chain_find_seqno(2)));
+        let mut lv_dj = [const { None }; 8];
+        eqs!(leaves(&pt_dj, &mut lv_dj) => Some(2));
+        res(&kr, &[], Some(ECANCELED));
+        res(&kc, &[], Some(ECANCELED));
+
+        /* R4a completeness: multi-engine fan-out (2 render pairs + compute) exports all 3 deps. */
+        let ((c_ok, _), (r0_ok, _), (r1_ok, _)) = (
+            ok!(comp.push(true)), ok!(rend0.push(false)), ok!(rend1.push(false)),
+        );
+        fence::export_source(&c_ok, c4_fw_src(40, 0x200, VM));
+        fence::export_source(&r0_ok, fence::FwSource { render: true, ..c4_fw_src(10, 0x201, VM) });
+        fence::export_source(&r1_ok, fence::FwSource { render: true, ..c4_fw_src(12, 0x202, VM) });
+        let fanout = ok!(shim::OutFence::new()).arm(&[c_ok.raw(), r0_ok.raw(), r1_ok.raw()], None);
+        let mut fw_fan = FwWaits::new();
+        checks!(fw_fan.adopt(&fanout, VM, true));
+        eqs!(fw_fan.live_count() => 3);
+        let mut deps = [(0u32, 0u64, 0u64); 8];
+        eqs!(fw_fan.take(true, 0, &mut deps) => 3);
+
+        for s in [&comp, &rend0, &rend1] { s.abort_all(ECANCELED); }
+    }
+
+    #[test]
+    fn test_kept_backlog_every_arrival_order() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        use shim::{fence_leaves as leaves, out_keep_lanes, out_resolve as res};
+        // SAFETY: the caller holds a reference to `f`.
+        let refs = |f: &Fence| unsafe {
+            core::ptr::read_volatile(&raw const (*f.raw()).refcount.refcount.refs.counter)
+        };
+        const N: usize = 4;
+        for combo in 0..81usize {
+            let lanes: [u8; N] =
+                core::array::from_fn(|i| ((combo / [1, 3, 9, 27][i]) % 3) as u8 + 1);
+            for p in 0..256usize {
+                let order: [usize; N] = core::array::from_fn(|i| (p >> (2 * i)) & 3);
+                if (0..N).any(|i| !order.contains(&i)) { continue; }
+                let mut k: [Option<Fence>; N] = [const { None }; N];
+                for (i, s) in k.iter_mut().enumerate() {
+                    let f = ok!(shim::OutFence::new()).defer();
+                    out_keep_lanes(&f, 3, 5, lanes[i], i as u64 + 1);
+                    *s = Some(f);
+                }
+                let r = |i: usize| k[i].as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
+                let all = ok!(shim::OutFence::new())
+                    .arm(&[r(order[0]), r(order[1]), r(order[2]), r(order[3])], None);
+                let before: [i32; N] = core::array::from_fn(|i| k[i].as_ref().map_or(0, refs));
+                let mut lv = [const { None }; 8];
+                let n = ok!(leaves(&all, &mut lv));
+                let kept: [bool; N] = core::array::from_fn(|i| {
+                    lv[..n].iter().flatten().any(|l| l.raw() == r(i))
+                });
+                let covered = (0..N).all(|i| (0..2).all(|l| {
+                    lanes[i] >> l & 1 == 0 || (i..N).any(|j| kept[j] && lanes[j] >> l & 1 != 0)
+                }));
+                checks!(covered, n <= 2);
+                drop(lv);
+                let after: [i32; N] = core::array::from_fn(|i| k[i].as_ref().map_or(0, refs));
+                checks!(before == after);
+                for f in k.iter().flatten() { res(f, &[], None); }
+            }
+        }
+
+        // Signaled error leaf nested inside an unsignaled AuroraOut must abort the walk.
+        let slot_ok = stamp_slot!(90);
+        let slot_err = stamp_slot!(91);
+        let ((f_live, _), (f_err, _)) = (ok!(slot_ok.push(true)), ok!(slot_err.push(true)));
+        slot_err.abort_all(ECANCELED);
+        let nested = ok!(shim::OutFence::new()).arm(&[f_err.raw(), f_live.raw()], None);
+        let mut lv = [const { None }; 8];
+        eqs!(leaves(&nested, &mut lv) => None);
+        slot_ok.abort_all(ECANCELED);
+    }
+
+    #[test]
     fn test_classic_vm_compute_pipes() {
         use fw::vm_pipe_blocker as blk;
         use kernel::dma_fence::RawDmaFence;

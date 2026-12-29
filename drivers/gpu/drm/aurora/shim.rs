@@ -61,9 +61,9 @@ pub(crate) use clpc::{
 
 mod fence;
 #[cfg(CONFIG_KUNIT = "y")]
-pub(crate) use fence::backlog_selftest;
+pub(crate) use fence::{backlog_selftest, kept_backlog_dominates, out_keep};
 pub(crate) use fence::{
-    backlog_kick_raw, fence_is_signaled, fence_leaves, out_compute_waiters, out_keep,
+    backlog_kick_raw, fence_is_signaled, fence_leaves, out_compute_waiters, out_keep_lanes,
     out_mark_exported, out_published, out_resolve, out_waiters, signal_draining, Backlog,
     BacklogPool, OutFence, Progress, ProgressTimeline, TimelineNode,
 };

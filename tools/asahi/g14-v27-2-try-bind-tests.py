@@ -648,6 +648,9 @@ mod mmu {{
                 vm_status: VmStatus::new(),
             }}
         }}
+        pub fn same_as(&self, other: &Self) -> bool {{
+            Arc::ptr_eq(&self.binding, &other.binding)
+        }}
         pub fn status(&self) -> Option<&Arc<VmStatus>> {{ Some(&self.vm_status) }}
     }}
 
@@ -1288,6 +1291,7 @@ struct State {{
     kept_compute: KVec<Inflight>,
     kept_renders: KVec<RenderFlight>,
     hardware_unreachable: bool,
+    overlap_render_compute: bool,
     idle_off_allowed: bool,
     gpu_busy_held: bool,
     last_work: Option<Instant<Monotonic>>,
@@ -1373,6 +1377,7 @@ impl Runtime {{
                 kept_compute: KVec::new(),
                 kept_renders: KVec::new(),
                 hardware_unreachable: false,
+                overlap_render_compute: true,
                 idle_off_allowed: false,
                 gpu_busy_held: false,
                 last_work: None,

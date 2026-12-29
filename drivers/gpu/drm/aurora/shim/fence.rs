@@ -1001,6 +1001,7 @@ struct AuroraOut {
     compute_waited: bool,
     published_vm: u32,
     backlog: u64,
+    backlog_lanes: u8,
     backlog_seq: u64,
     published: bindings::dma_fence,
 }
@@ -1116,7 +1117,7 @@ unsafe extern "C" fn aurora_out_published_name(_fence: *mut bindings::dma_fence)
 unsafe extern "C" fn aurora_out_published_release(fence: *mut bindings::dma_fence) {
     // SAFETY: `fence` is `AuroraOut::published`.
     let out = unsafe { kernel::container_of!(fence, AuroraOut, published) };
-    // SAFETY: drops the reference taken in `out_keep`.
+    // SAFETY: drops the reference taken in `out_keep_lanes`.
     unsafe { bindings::dma_fence_put(&raw mut (*out).base) };
 }
 
@@ -1239,6 +1240,7 @@ unsafe fn out_init_raw(prealloc: *mut AuroraOut, error: c_int) -> *mut bindings:
         (*prealloc).waited = false;
         (*prealloc).compute_waited = false;
         (*prealloc).backlog = 0;
+        (*prealloc).backlog_lanes = 0;
         (*prealloc).backlog_seq = 0;
         // The guard keeps it pending until it is resolved.
         (*prealloc).pending.store(1, Ordering::Relaxed);
@@ -1521,7 +1523,12 @@ pub(crate) fn out_resolve(fence: &Fence, fences: &[*mut bindings::dma_fence], er
     unsafe { out_resolve_raw(RawDmaFence::raw(fence), fences, error) };
 }
 
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn out_keep(fence: &Fence, vm: u32, backlog: u64, seq: u64) {
+    out_keep_lanes(fence, vm, backlog, 0, seq);
+}
+
+pub(crate) fn out_keep_lanes(fence: &Fence, vm: u32, backlog: u64, lanes: u8, seq: u64) {
     let raw = RawDmaFence::raw(fence);
     // SAFETY: `fence` came from `OutFence::defer` and is not resolved yet.
     let out = unsafe { kernel::container_of!(raw, AuroraOut, base) };
@@ -1539,6 +1546,7 @@ pub(crate) fn out_keep(fence: &Fence, vm: u32, backlog: u64, seq: u64) {
         let flags = bindings::spin_lock_irqsave(&raw mut (*out).lock);
         (*out).published_vm = vm;
         (*out).backlog = backlog;
+        (*out).backlog_lanes = lanes & 0x3;
         (*out).backlog_seq = seq;
         (*out).kept = true;
         bindings::spin_unlock_irqrestore(&raw mut (*out).lock, flags);
@@ -2165,24 +2173,27 @@ const AURORA_FENCE_LEAVES_MAX: usize = 8;
 
 /// Bounds for iterative nested container unwrapping in `fence_leaves()`.
 const AURORA_FENCE_STACK_MAX: usize = 32;
+const AURORA_FENCE_OUT_WORK_MAX: usize = 16;
+const AURORA_FENCE_OUT_STEPS_MAX: usize = 32;
 const AURORA_FENCE_SEEN_MAX: usize = 64;
-const AURORA_FENCE_VISITS_MAX: usize = 128;
+const AURORA_FENCE_VISITS_MAX: usize = 256;
 
 /// # Safety
 /// `fence` must be a live referenced `bindings::dma_fence`.
 unsafe fn aurora_out_expand(
     fence: *mut bindings::dma_fence,
     children: &mut [*mut bindings::dma_fence; AURORA_OUT_CHILDREN],
-) -> (usize, u64, u64) {
+) -> (usize, u64, u8, u64) {
     // SAFETY: `fence` is live.
     if !unsafe { is_aurora_out(fence) } {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     }
     // Set once (`out_resolve`), cleared once it signalled (`aurora_out_complete`).
     // SAFETY: `fence` has `AURORA_OUT_OPS` and is `AuroraOut::base`.
     let out = unsafe { kernel::container_of!(fence, AuroraOut, base) };
     let mut n = 0usize;
     let mut backlog = 0u64;
+    let mut lanes = 0u8;
     let mut seq = 0u64;
     // SAFETY: `out->lock` is initialized and `out` is live.
     unsafe {
@@ -2196,23 +2207,59 @@ unsafe fn aurora_out_expand(
         }
         if (*out).kept && !(*out).resolved {
             backlog = (*out).backlog;
+            lanes = (*out).backlog_lanes;
             seq = (*out).backlog_seq;
         }
         bindings::spin_unlock_irqrestore(&raw mut (*out).lock, flags);
     }
-    (n, backlog, seq)
+    (n, backlog, lanes, seq)
 }
 
-/// # Safety
-/// `f` must be a live referenced `bindings::dma_fence`.
+/// Returns true when an unresolved kept fence `(qb, lb, sb)` strictly dominates
+/// `(qa, la, sa)` in publication order on the same queue backlog.
 #[inline]
-unsafe fn aurora_fence_is_container(f: *mut bindings::dma_fence) -> bool {
-    // SAFETY: `f` is a live `dma_fence`.
-    unsafe {
-        bindings::dma_fence_is_chain(f)
-            || bindings::dma_fence_is_array(f)
-            || is_aurora_out(f)
+pub(crate) const fn kept_backlog_dominates(
+    qa: u64,
+    la: u8,
+    sa: u64,
+    qb: u64,
+    lb: u8,
+    sb: u64,
+) -> bool {
+    if qa == 0 || qa != qb || sb <= sa {
+        return false;
     }
+    if la == 0 || lb == 0 {
+        la == lb
+    } else {
+        (la & lb) == la
+    }
+}
+
+/// Returns true when an unresolved two-lane kept fence `(q, 0x3, seq)` is jointly
+/// covered by newer single-lane kept fences (0x1 and 0x2) on the same queue.
+#[inline]
+fn kept_backlog_pair_covered(
+    q: u64,
+    lanes: u8,
+    seq: u64,
+    backlog: &[u64],
+    bl_lanes: &[u8],
+    bl_seq: &[u64],
+) -> bool {
+    if q == 0 || lanes != 0x3 {
+        return false;
+    }
+    let mut covered = 0u8;
+    for ((&bq, &bl), &bs) in backlog.iter().zip(bl_lanes).zip(bl_seq) {
+        if bq == q && bl != 0 && bs > seq {
+            covered |= bl;
+            if covered == 0x3 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// # Safety
@@ -2221,21 +2268,18 @@ unsafe fn aurora_fence_seen_chain(
     seen: &mut [*mut bindings::dma_fence; AURORA_FENCE_SEEN_MAX],
     n_seen: &mut usize,
     chain: *mut bindings::dma_fence,
-    overflow: &mut bool,
 ) -> bool {
     for &entry in &seen[..*n_seen] {
         if entry == chain {
             return true;
         }
     }
-    if *n_seen >= AURORA_FENCE_SEEN_MAX {
-        *overflow = true;
-        return false;
+    if *n_seen < AURORA_FENCE_SEEN_MAX {
+        // SAFETY: `chain` is live; `seen` takes a reference released on exit.
+        unsafe { bindings::dma_fence_get(chain) };
+        seen[*n_seen] = chain;
+        *n_seen += 1;
     }
-    // SAFETY: `chain` is live; `seen` takes a reference released on exit.
-    unsafe { bindings::dma_fence_get(chain) };
-    seen[*n_seen] = chain;
-    *n_seen += 1;
     false
 }
 
@@ -2259,10 +2303,12 @@ unsafe fn fence_leaves_raw(
     }
 
     let mut stack = [core::ptr::null_mut::<bindings::dma_fence>(); AURORA_FENCE_STACK_MAX];
+    let mut out_work = [core::ptr::null_mut::<bindings::dma_fence>(); AURORA_FENCE_OUT_WORK_MAX];
     let mut seen = [core::ptr::null_mut::<bindings::dma_fence>(); AURORA_FENCE_SEEN_MAX];
     let mut sub = [core::ptr::null_mut::<bindings::dma_fence>(); AURORA_OUT_CHILDREN];
-    // The backlog and place of each kept output fence in `out`, 0 for others.
+    // The backlog, lane mask, and sequence of each kept output fence in `out`, 0 for others.
     let mut backlog = [0u64; AURORA_FENCE_LEAVES_MAX];
+    let mut bl_lanes = [0u8; AURORA_FENCE_LEAVES_MAX];
     let mut seq = [0u64; AURORA_FENCE_LEAVES_MAX];
     let mut sp = 0usize;
     let mut n_seen = 0usize;
@@ -2327,23 +2373,13 @@ unsafe fn fence_leaves_raw(
                     return None;
                 }
                 // SAFETY: `iter.chain` is live.
-                if unsafe { bindings::dma_fence_is_chain(iter.chain) } {
-                    let mut overflow = false;
-                    // SAFETY: `iter.chain` is live.
-                    if unsafe { aurora_fence_seen_chain(&mut seen, &mut n_seen, iter.chain, &mut overflow) } {
-                        // SAFETY: early break out of `dma_fence_unwrap` drops `iter.chain`.
-                        unsafe { bindings::dma_fence_put(iter.chain) };
-                        break;
-                    }
-                    if overflow {
-                        // SAFETY: releases `iter.chain` and `cur`.
-                        unsafe {
-                            bindings::dma_fence_put(iter.chain);
-                            bindings::dma_fence_put(cur);
-                        }
-                        cleanup(&mut stack, sp, &mut seen, n_seen, out, n);
-                        return None;
-                    }
+                if unsafe {
+                    bindings::dma_fence_is_chain(iter.chain)
+                        && aurora_fence_seen_chain(&mut seen, &mut n_seen, iter.chain)
+                } {
+                    // SAFETY: early break out of `dma_fence_unwrap` drops `iter.chain`.
+                    unsafe { bindings::dma_fence_put(iter.chain) };
+                    break;
                 }
                 last_chain = iter.chain;
             }
@@ -2377,21 +2413,208 @@ unsafe fn fence_leaves_raw(
                 continue;
             }
 
-            // `b` is non-zero only for `f` itself, a kept fence not resolved.
-            // SAFETY: `f` is live.
-            let (mut m, b, s) = unsafe { aurora_out_expand(f, &mut sub) };
-            // Resolve can publish an error with otherwise healthy children.
-            // Check again after taking the snapshot under the output lock.
-            let f_err = if m > 0 {
-                // SAFETY: `f` is live while `iter` holds it.
-                unsafe { fence_error_read(f) }
-            } else {
-                0
+            // Unwrap nested `AuroraOut` wrappers depth-first inline so a long
+            // cumulative `dma_fence_chain` of wrapped outputs never grows the
+            // outer container stack.
+            // SAFETY: `f` is live while `iter` holds it; `out_work` takes a reference.
+            unsafe { bindings::dma_fence_get(f) };
+            out_work[0] = f;
+            let mut out_sp = 1usize;
+            let mut out_steps = 0usize;
+
+            // Breaks with true to abort the walk, once it dropped the entry it popped.
+            let abort = 'walk: loop {
+                if out_sp == 0 {
+                    break false;
+                }
+                out_sp -= 1;
+                let mut cur_out = out_work[out_sp];
+
+                if cur_out != f {
+                    // SAFETY: `cur_out` holds an owned reference.
+                    if unsafe {
+                        bindings::dma_fence_is_chain(cur_out)
+                            || bindings::dma_fence_is_array(cur_out)
+                    } {
+                        // A signaled chain can still contain a failed member.
+                        // SAFETY: `cur_out` is live.
+                        if unsafe { fence_error_read(cur_out) } < 0 || sp >= AURORA_FENCE_STACK_MAX
+                        {
+                            // SAFETY: releases `cur_out`.
+                            unsafe { bindings::dma_fence_put(cur_out) };
+                            break true;
+                        }
+                        stack[sp] = cur_out;
+                        sp += 1;
+                        continue;
+                    }
+
+                    let sub_signaled = fence_is_signaled(cur_out);
+                    // SAFETY: `cur_out` is live.
+                    let failed = unsafe { fence_error_read(cur_out) } < 0;
+                    if failed || sub_signaled {
+                        // SAFETY: releases `cur_out`.
+                        unsafe { bindings::dma_fence_put(cur_out) };
+                        if failed {
+                            break true;
+                        }
+                        continue;
+                    }
+                }
+
+                // `b` is non-zero only for an unresolved kept `AuroraOut`.
+                // SAFETY: `cur_out` is live.
+                let (m, b, l, s) = unsafe { aurora_out_expand(cur_out, &mut sub) };
+                if m > 0 {
+                    // Resolve can publish an error with otherwise healthy children.
+                    // Check again after taking the snapshot under the output lock.
+                    // SAFETY: `cur_out` is live.
+                    let failed = unsafe { fence_error_read(cur_out) } < 0;
+                    // SAFETY: releases `cur_out`; `sub` holds its own references.
+                    unsafe { bindings::dma_fence_put(cur_out) };
+                    out_steps += 1;
+                    if failed
+                        || out_steps > AURORA_FENCE_OUT_STEPS_MAX
+                        || out_sp + m > AURORA_FENCE_OUT_WORK_MAX
+                    {
+                        for &ch in sub[..m].iter().rev() {
+                            // SAFETY: releases snapshot references from `aurora_out_expand`.
+                            unsafe { bindings::dma_fence_put(ch) };
+                        }
+                        break true;
+                    }
+                    for &ch in sub[..m].iter().rev() {
+                        out_work[out_sp] = ch;
+                        out_sp += 1;
+                    }
+                    continue;
+                }
+
+                // Leaf or unresolved kept `AuroraOut`: re-check signaled/error.
+                if b == 0 {
+                    let sig_now = fence_is_signaled(cur_out);
+                    // SAFETY: `cur_out` is live.
+                    let failed = unsafe { fence_error_read(cur_out) } < 0;
+                    if failed || sig_now {
+                        // SAFETY: releases `cur_out`.
+                        unsafe { bindings::dma_fence_put(cur_out) };
+                        if failed {
+                            break true;
+                        }
+                        continue;
+                    }
+                }
+
+                let mut merged = false;
+                for j in 0..n {
+                    if out[j] == cur_out {
+                        merged = true;
+                        break;
+                    }
+                    if b != 0 && kept_backlog_dominates(b, l, s, backlog[j], bl_lanes[j], seq[j]) {
+                        merged = true;
+                        break;
+                    }
+                    // SAFETY: `cur_out` and `out[j]` are live referenced fences.
+                    if b == 0
+                        && backlog[j] == 0
+                        && unsafe {
+                            (*cur_out).context != 0 && (*out[j]).context == (*cur_out).context
+                        }
+                    {
+                        // SAFETY: both fences share a non-zero context and are live.
+                        if unsafe { bindings::dma_fence_is_later(cur_out, out[j]) } {
+                            core::mem::swap(&mut out[j], &mut cur_out);
+                        }
+                        merged = true;
+                        break;
+                    }
+                }
+                if merged
+                    || (b != 0
+                        && kept_backlog_pair_covered(
+                            b,
+                            l,
+                            s,
+                            &backlog[..n],
+                            &bl_lanes[..n],
+                            &seq[..n],
+                        ))
+                {
+                    // SAFETY: drops redundant/replaced reference.
+                    unsafe { bindings::dma_fence_put(cur_out) };
+                    continue;
+                }
+
+                if b != 0 {
+                    // Replace every older leaf this one dominates, keeping the rest packed.
+                    let mut dst = 0usize;
+                    let mut replaced = false;
+                    for j in 0..n {
+                        if kept_backlog_dominates(backlog[j], bl_lanes[j], seq[j], b, l, s) {
+                            // SAFETY: drops the dominated leaf's reference.
+                            unsafe { bindings::dma_fence_put(out[j]) };
+                            if !replaced {
+                                out[dst] = cur_out;
+                                backlog[dst] = b;
+                                bl_lanes[dst] = l;
+                                seq[dst] = s;
+                                dst += 1;
+                                replaced = true;
+                            }
+                        } else {
+                            if dst != j {
+                                out[dst] = out[j];
+                                backlog[dst] = backlog[j];
+                                bl_lanes[dst] = bl_lanes[j];
+                                seq[dst] = seq[j];
+                            }
+                            dst += 1;
+                        }
+                    }
+                    n = dst;
+                    if replaced {
+                        continue;
+                    }
+
+                    // With a newer leaf on the other lane, replace an older two-lane leaf.
+                    if l == 0x1 || l == 0x2 {
+                        let other = l ^ 0x3;
+                        for j in 0..n {
+                            if backlog[j] != b || bl_lanes[j] != 0x3 || seq[j] >= s {
+                                continue;
+                            }
+                            let has_other = (0..n).any(|k| {
+                                backlog[k] == b && bl_lanes[k] == other && seq[k] > seq[j]
+                            });
+                            if has_other {
+                                // SAFETY: drops the covered leaf's reference.
+                                unsafe { bindings::dma_fence_put(out[j]) };
+                                out[j] = cur_out;
+                                backlog[j] = b;
+                                bl_lanes[j] = l;
+                                seq[j] = s;
+                                continue 'walk;
+                            }
+                        }
+                    }
+                }
+
+                if n == capacity {
+                    // SAFETY: releases `cur_out`.
+                    unsafe { bindings::dma_fence_put(cur_out) };
+                    break true;
+                }
+                backlog[n] = b;
+                bl_lanes[n] = l;
+                seq[n] = s;
+                out[n] = cur_out;
+                n += 1;
             };
-            if f_err < 0 {
-                for &ch in sub[..m].iter().rev() {
-                    // SAFETY: releases snapshot references from `aurora_out_expand`.
-                    unsafe { bindings::dma_fence_put(ch) };
+            if abort {
+                for &rem in out_work[..out_sp].iter().rev() {
+                    // SAFETY: releases remaining owned references in `out_work`.
+                    unsafe { bindings::dma_fence_put(rem) };
                 }
                 // SAFETY: releases `iter.chain` and `cur`.
                 unsafe {
@@ -2400,104 +2623,6 @@ unsafe fn fence_leaves_raw(
                 }
                 cleanup(&mut stack, sp, &mut seen, n_seen, out, n);
                 return None;
-            }
-            if m == 0 {
-                // SAFETY: takes a reference on `f` matching the `aurora_out_expand` ownership.
-                unsafe { bindings::dma_fence_get(f) };
-                sub[0] = f;
-                m = 1;
-            }
-
-            for i in 0..m {
-                let mut cur_sub = sub[i];
-                // SAFETY: `cur_sub` holds an owned reference.
-                let nested = cur_sub != f && unsafe { aurora_fence_is_container(cur_sub) };
-                // A signaled chain can still contain a failed member.
-                let sub_signaled = !nested && fence_is_signaled(cur_sub);
-                // SAFETY: `cur_sub` is live.
-                if unsafe { fence_error_read(cur_sub) } < 0 {
-                    for &rem in &sub[i..m] {
-                        // SAFETY: releases remaining owned references in `sub`.
-                        unsafe { bindings::dma_fence_put(rem) };
-                    }
-                    // SAFETY: releases `iter.chain` and `cur`.
-                    unsafe {
-                        bindings::dma_fence_put(iter.chain);
-                        bindings::dma_fence_put(cur);
-                    }
-                    cleanup(&mut stack, sp, &mut seen, n_seen, out, n);
-                    return None;
-                }
-                if nested {
-                    if sp >= AURORA_FENCE_STACK_MAX {
-                        for &rem in &sub[i..m] {
-                            // SAFETY: releases remaining owned references in `sub`.
-                            unsafe { bindings::dma_fence_put(rem) };
-                        }
-                        // SAFETY: releases `iter.chain` and `cur`.
-                        unsafe {
-                            bindings::dma_fence_put(iter.chain);
-                            bindings::dma_fence_put(cur);
-                        }
-                        cleanup(&mut stack, sp, &mut seen, n_seen, out, n);
-                        return None;
-                    }
-                    stack[sp] = cur_sub;
-                    sp += 1;
-                    continue;
-                }
-                if sub_signaled {
-                    // SAFETY: drops signaled leaf reference.
-                    unsafe { bindings::dma_fence_put(cur_sub) };
-                    continue;
-                }
-                let mut merged = false;
-                for j in 0..n {
-                    if out[j] == cur_sub {
-                        merged = true;
-                        break;
-                    }
-                    if b != 0 && backlog[j] == b {
-                        if s > seq[j] {
-                            core::mem::swap(&mut out[j], &mut cur_sub);
-                            seq[j] = s;
-                        }
-                        merged = true;
-                        break;
-                    }
-                    // SAFETY: `cur_sub` and `out[j]` are live referenced fences.
-                    if unsafe { (*cur_sub).context != 0 && (*out[j]).context == (*cur_sub).context }
-                    {
-                        // SAFETY: both fences share a non-zero context and are live.
-                        if unsafe { bindings::dma_fence_is_later(cur_sub, out[j]) } {
-                            core::mem::swap(&mut out[j], &mut cur_sub);
-                        }
-                        merged = true;
-                        break;
-                    }
-                }
-                if merged {
-                    // SAFETY: drops redundant/replaced reference.
-                    unsafe { bindings::dma_fence_put(cur_sub) };
-                    continue;
-                }
-                if n == capacity {
-                    for &rem in &sub[i..m] {
-                        // SAFETY: releases remaining owned references in `sub`.
-                        unsafe { bindings::dma_fence_put(rem) };
-                    }
-                    // SAFETY: releases `iter.chain` and `cur`.
-                    unsafe {
-                        bindings::dma_fence_put(iter.chain);
-                        bindings::dma_fence_put(cur);
-                    }
-                    cleanup(&mut stack, sp, &mut seen, n_seen, out, n);
-                    return None;
-                }
-                backlog[n] = b;
-                seq[n] = s;
-                out[n] = cur_sub;
-                n += 1;
             }
 
             // SAFETY: advances `iter`.
