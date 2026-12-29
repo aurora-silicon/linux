@@ -174,7 +174,7 @@ static bool hibernate_platform_pfn_nosave(unsigned long pfn)
 static u64 hibernate_boot_layout(void)
 {
 	struct arm64_hibernate_layout lay = {};
-	u64 h = 0xcbf29ce484222325ULL, rel, hwid;
+	u64 h = 0xcbf29ce484222325ULL, first_rel = 0, rel, hwid;
 	struct memblock_region *r;
 	struct device_node *np;
 	u8 kept;
@@ -188,8 +188,21 @@ static u64 hibernate_boot_layout(void)
 		hwid = of_get_cpu_hwid(np, 0);
 		kept = !memblock_is_map_memory(rel) ||
 		       hibernate_platform_pfn_nosave(PHYS_PFN(rel));
-		if (lay.have_base)
-			rel -= lay.base;
+		/*
+		 * Where the platform's boot loader moves its spin table between
+		 * boots, the table as a whole may move and only its shape has
+		 * to match: the same CPUs with the same distances between their
+		 * release addresses. The restored kernel never writes the
+		 * image's release addresses (cpu_prepare runs once, at boot;
+		 * after a restore its CPUs come from the boot kernel's pen or
+		 * the platform's power-on), and the loader places the table
+		 * independently of its other allocations.
+		 */
+		if (lay.spin_table_moves && rel) {
+			if (!first_rel)
+				first_rel = rel;
+			rel -= first_rel;
+		}
 		h = arm64_hibernate_layout_mix(h, &hwid, sizeof(hwid));
 		h = arm64_hibernate_layout_mix(h, &rel, sizeof(rel));
 		h = arm64_hibernate_layout_mix(h, &kept, sizeof(kept));
@@ -361,7 +374,7 @@ static int create_safe_exec_page(void *src_start, size_t length,
 
 	phys_addr_t trans_ttbr0;
 	unsigned long t0sz;
-	void *page;
+	void *page, *dst;
 	int rc;
 
 	if (execmem_confine_active()) {
@@ -370,15 +383,22 @@ static int create_safe_exec_page(void *src_start, size_t length,
 			pr_err("the image's kernel ran at another physical address: no page for the exit code inside the execute window\n");
 			return -EINVAL;
 		}
-		page = hibernate_exit_page;
+		/*
+		 * The linear map address stands for the physical one below, but
+		 * can't be written: mark_rodata_ro() unmapped the linear alias of
+		 * the kernel's data, and only PM_HIBERNATION_PREPARE maps it again.
+		 */
+		page = lm_alias(hibernate_exit_page);
+		dst = hibernate_exit_page;
 	} else {
 		page = (void *)get_safe_page(GFP_ATOMIC);
 		if (!page)
 			return -ENOMEM;
+		dst = page;
 	}
 
-	memcpy(page, src_start, length);
-	caches_clean_inval_pou((unsigned long)page, (unsigned long)page + length);
+	memcpy(dst, src_start, length);
+	caches_clean_inval_pou((unsigned long)dst, (unsigned long)dst + length);
 	rc = trans_pgd_idmap_page(&trans_info, &trans_ttbr0, &t0sz, page);
 	if (rc)
 		return rc;
