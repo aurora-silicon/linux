@@ -453,7 +453,7 @@ static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period,
 	memset(f->cluster_sum, 0, nr_cpu_ids * sizeof(*f->cluster_sum));
 	/* Sleepable worker only; exclude hotplug while reading idle counters.
 	 * A policy reference keeps related_cpus alive even if it is unpublished
-	 * during this sample. No policy pointer escapes the mask lookup.
+	 * during this sample. No policy pointer escapes the lookup and clock snapshot.
 	 */
 	cpus_read_lock();
 	for_each_possible_cpu(cpu)
