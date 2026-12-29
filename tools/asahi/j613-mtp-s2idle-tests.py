@@ -39,7 +39,8 @@ static unsigned forced_suspend,forced_resume;
 static int pm_runtime_force_suspend(struct device *d){forced_suspend++;return 7;}
 static int pm_runtime_force_resume(struct device *d){forced_resume++;return 8;}
 static unsigned readl(void *p){return *(unsigned *)p;}
-/* #1445: only a firmware-driven (T8140 S2R) sleep takes the noirq or AP-idle paths. */
+/* Managed suspend also selects noirq before the firmware flag is set. */
+#define IS_ENABLED(x) 0
 static bool via_fw, managed;
 static bool apple_sleep_managed_device_pm(void){return managed;}
 static bool pm_suspend_via_firmware(void){return via_fw;}
@@ -67,7 +68,8 @@ static int apple_rtkit_helper_ap_idle(struct apple_rtkit_helper *h){assert(!"fir
 /* Its AP-on notice is a no-op without an earlier idle notice. */
 static void apple_rtkit_helper_ap_on(struct apple_rtkit_helper *h){assert(h);}
 '''
-body=fn(s,'apple_dart_system_suspend')+fn(s,'apple_dart_system_resume')+fn(h,'apple_rtkit_helper_suspend')+fn(h,'apple_rtkit_helper_resume')
+body=fn(s,'apple_dart_managed_device_pm','bool')+fn(s,'apple_dart_pm_noirq_sleep','bool')
+body+=fn(s,'apple_dart_system_suspend')+fn(s,'apple_dart_system_resume')+fn(h,'apple_rtkit_helper_suspend')+fn(h,'apple_rtkit_helper_resume')
 for forbidden in ['writel','hw_reset','invalidate_tlb','apple_rtkit_wake','apple_rtkit_boot','apple_rtkit_quiesce']:
  assert forbidden not in body,forbidden
 body+=fn(s,'apple_dart_sys_suspend_noirq')+fn(s,'apple_dart_sys_resume_noirq')
@@ -104,8 +106,11 @@ int main(void){
  assert(!pm->suspend(&d)&&d.awake&&!pm->suspend_noirq(&d)&&!pm->resume_noirq(&d)&&!pm->resume(&d)&&!forced_suspend&&!noirq_resume&&!forced_resume);
  // Managed suspend must save the DART even before the firmware flag is set.
  managed=true;d.awake=false;
- assert(pm->suspend(&d)==7&&!d.awake&&pm->resume(&d)==8);
- managed=false;forced_suspend=forced_resume=0;
+ assert(!pm->suspend(&d)&&!d.awake&&!forced_suspend);
+ via_fw=true;
+ assert(pm->suspend_noirq(&d)==7&&forced_suspend==1);
+ assert(pm->resume_noirq(&d)==9&&noirq_resume==1&&!pm->resume(&d)&&!forced_resume);
+ via_fw=managed=false;forced_suspend=forced_resume=noirq_resume=0;
  // Firmware deep sleep powers off the SoC, so keep_live USB DARTs must save and restore in noirq.
  via_fw=true;d.awake=false;
  assert(!pm->suspend(&d)&&!d.awake&&pm->suspend_noirq(&d)==7&&forced_suspend==1);
