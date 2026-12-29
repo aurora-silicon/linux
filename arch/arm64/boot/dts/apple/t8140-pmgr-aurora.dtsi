@@ -1091,12 +1091,12 @@
 
 &ps_sio_cpu {
 	/*
-	 * The SIO firmware brings up its native SPI and UART DMA shims,
-	 * which sit in those blocks, when it takes its shim table: their
-	 * parent states must be on while it runs. Keep them on across
+	 * The SIO firmware brings up its native SPI, UART, and DP audio DMA
+	 * shims, which sit in those blocks, when it takes its shim table:
+	 * their parent states must be on while it runs. Keep them on across
 	 * system suspend when SIO is active so sleep can stop it at commit.
 	 */
-	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>;
+	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>, <&ps_dpa_p>;
 	apple,sleep-wakeup-path;
 	status = "okay";
 };
@@ -1142,6 +1142,7 @@
 };
 
 &ps_dpa_p {
+	/delete-property/ apple,always-on;
 	power-domains = <&ps_sio>;
 	status = "okay";
 };
