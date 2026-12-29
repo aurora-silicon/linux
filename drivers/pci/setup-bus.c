@@ -1926,30 +1926,48 @@ static void adjust_bridge_window(struct pci_dev *bridge, struct resource *res,
 }
 
 static void remove_dev_resource(struct resource *avail, struct pci_dev *dev,
-				struct resource *res)
+				struct resource *res,
+				struct list_head *add_list)
 {
+	struct pci_dev_resource *dev_res = NULL;
 	resource_size_t size, align, tmp;
 
 	if (!res->flags || (res->flags & IORESOURCE_DISABLED))
 		return;
 
+	if (avail->start > avail->end)
+		return;
+
 	size = resource_size(res);
+	align = pci_resource_alignment(dev, res);
+	if (add_list && !resource_assigned(res)) {
+		dev_res = res_to_dev_res(add_list, res);
+		if (dev_res) {
+			size += dev_res->add_size;
+			if ((res->flags & IORESOURCE_STARTALIGN) &&
+			    dev_res->min_align > align)
+				align = dev_res->min_align;
+		}
+	}
 	if (!size)
 		return;
 
-	align = pci_resource_alignment(dev, res);
 	align = align ? ALIGN(avail->start, align) - avail->start : 0;
 	tmp = align + size;
 	avail->start = min(avail->start + tmp, avail->end + 1);
 }
 
 static void remove_dev_resources(struct pci_dev *dev,
-				 struct resource available[PCI_P2P_BRIDGE_RESOURCE_NUM])
+				 struct resource available[PCI_P2P_BRIDGE_RESOURCE_NUM],
+				 struct list_head *add_list,
+				 bool keep_bridge_add_size)
 {
 	struct resource *res, *b_win;
-	int idx;
+	int idx, resno;
 
 	pci_dev_for_each_resource(dev, res) {
+		struct list_head *res_add_list = add_list;
+
 		b_win = pbus_select_window(dev->bus, res);
 		if (!b_win)
 			continue;
@@ -1961,7 +1979,11 @@ static void remove_dev_resources(struct pci_dev *dev,
 		    (available[idx].flags & IORESOURCE_DISABLED))
 			continue;
 
-		remove_dev_resource(&available[idx], dev, res);
+		resno = pci_resource_num(dev, res);
+		if (!keep_bridge_add_size && pci_resource_is_bridge_win(resno))
+			res_add_list = NULL;
+
+		remove_dev_resource(&available[idx], dev, res, res_add_list);
 	}
 }
 
@@ -2041,8 +2063,14 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 	 * BARs and windows on "bus".
 	 */
 	list_for_each_entry(dev, &bus->devices, bus_list) {
-		if (!dev->is_virtfn)
-			remove_dev_resources(dev, available);
+		if (!dev->is_virtfn) {
+			bool will_distribute =
+				pci_is_bridge(dev) && dev->subordinate &&
+				(!hotplug_bridges || dev->is_hotplug_bridge);
+
+			remove_dev_resources(dev, available, add_list,
+					     !will_distribute);
+		}
 	}
 
 	/*
