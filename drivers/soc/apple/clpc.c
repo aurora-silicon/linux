@@ -128,6 +128,8 @@ enum apple_clpc_rail {
 #define APPLE_CLPC_GPU_CAP_MIN_DIV	4
 #define APPLE_CLPC_GPU_CAP_MAX_LEVEL \
 	(APPLE_CLPC_GPU_CAP_STEPS - APPLE_CLPC_GPU_CAP_STEPS / APPLE_CLPC_GPU_CAP_MIN_DIV)
+/* The reduction level the low-power profile holds without a power target to steer by */
+#define APPLE_CLPC_GPU_CAP_OPEN_LOOP_LEVEL	1
 
 /*
  * Low-battery AC adapter soft-cap policy constants:
@@ -166,7 +168,10 @@ enum apple_clpc_rail {
  * @rail: PMC rail of the DCS and of the fabric
  * @sustain: consecutive busy samples before a cluster in the lower half of
  *	its range, or in the low-power profile, requests a state; 0 or 1 for
- *	the first. A cluster in the upper half asks on its first busy sample.
+ *	the first. Outside the low-power profile, a cluster not covered by
+ *	@e_cluster_max_capacity asks after two consecutive busy samples in the
+ *	third quartile (50-74%) and on its first busy sample in the top quartile
+ *	(75-100%).
  * @map: state of each rail for a busy cluster below 25, 50, 75 and 100
  *	percent of its maximum frequency
  * @e_cluster_max_capacity: opt-in upper bound on DT capacity-dmips-mhz for
@@ -286,14 +291,16 @@ struct apple_clpc_gpu {
 	bool has_demand;
 	bool active;
 	u64 updated_ns;
-	u64 sequence;
+	atomic64_t sequence;
 	/* Busy share of the last window in permille, if the GPU reports one */
 	unsigned int busy;
 	bool busy_valid;
 	unsigned int level;
 	unsigned long level_since;
 	struct delayed_work *wake;
+	struct delayed_work *clpc_work;
 	unsigned long wake_delay;
+	bool wake_armed;
 	/*
 	 * Zero-demand fast-path state populated by apple_clpc_gpu_wake_init()
 	 * while @wake is non-NULL: when the DT busy-share ladder requests
@@ -340,6 +347,8 @@ struct apple_clpc_idle_timer {
 	/* Start of the busy window with which this timer woke sampling */
 	u64 wake_idle;
 	u64 wake_wall;
+	bool low_cap;
+	u8 busy_streak;
 };
 
 struct apple_clpc {
@@ -441,7 +450,7 @@ struct apple_clpc {
 	struct apple_smc *smc;
 	/* The SMC key of the power reading the low-power profile holds */
 	smc_key power_key;
-	/* apple,low-power-gpu-cap: the limit caps the GPU's power budget first */
+	/* apple,low-power-gpu-cap: the low-power profile also limits the GPU */
 	bool gpu_power_cap;
 	/* apple,low-power-capacity-ceiling: scale ceiling by capacity-dmips-mhz */
 	bool low_power_capacity_ceiling;
@@ -524,23 +533,19 @@ static bool apple_clpc_gpu_wake_noop(const struct apple_clpc_gpu *gpu)
 	return true;
 }
 
-void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
+static void apple_clpc_gpu_set_active_locked(struct apple_clpc_gpu *gpu,
+					     bool active, u64 count)
 {
-	unsigned long flags;
-
-	if (!gpu)
-		return;
-	spin_lock_irqsave(&gpu->lock, flags);
 	/* A cold GPU publisher must not wait for a deferrable CPU-idle timer.
 	 * Removal clears wake under this same lock before draining work.
 	 * When wake_delay is non-zero (gpu_demand with per-CPU idle_on_time
 	 * timers), queue a delayed wake instead of firing at delay 0 on the
-	 * submit edge: queue_delayed_work() is a no-op if sampling is already
-	 * queued, avoids catching a frame-paced client's submit burst as busy
-	 * CPU work, and still wakes sampling for low-CPU GPU streams or dense
-	 * submissions. When wake_delay is 0 and the busy-share ladder demands
-	 * (0, 0) at level 0 with ANE idle, skip the no-op wake until demand
-	 * becomes non-zero.
+	 * submit edge: skipping queue_delayed_work() when already pending
+	 * avoids a global work-item atomic RMW, avoids catching a frame-paced
+	 * client's submit burst as busy CPU work, and still wakes sampling
+	 * for low-CPU GPU streams or dense submissions. When wake_delay is 0
+	 * and the busy-share ladder demands (0, 0) at level 0 with ANE idle,
+	 * skip the no-op wake until demand becomes non-zero.
 	 */
 	if (active && gpu->wake) {
 		if (!gpu->wake_delay) {
@@ -548,16 +553,64 @@ void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
 				mod_delayed_work(system_freezable_power_efficient_wq,
 						 gpu->wake, 0);
 		} else {
-			queue_delayed_work(system_freezable_power_efficient_wq,
-					   gpu->wake, gpu->wake_delay);
+			if (!delayed_work_pending(gpu->wake))
+				queue_delayed_work(system_freezable_power_efficient_wq,
+						   gpu->wake, gpu->wake_delay);
+			WRITE_ONCE(gpu->wake_armed, gpu->wake == gpu->clpc_work);
 		}
+	} else if (!active) {
+		WRITE_ONCE(gpu->wake_armed, false);
 	}
-	gpu->active = active;
-	gpu->updated_ns = ktime_get_mono_fast_ns();
-	gpu->sequence++;
+	WRITE_ONCE(gpu->active, active);
+	WRITE_ONCE(gpu->updated_ns, ktime_get_mono_fast_ns());
+	atomic64_add(count, &gpu->sequence);
+}
+
+void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
+{
+	unsigned long flags;
+
+	if (!gpu)
+		return;
+	spin_lock_irqsave(&gpu->lock, flags);
+	apple_clpc_gpu_set_active_locked(gpu, active, 1);
 	spin_unlock_irqrestore(&gpu->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_active);
+
+/*
+ * Fast-path active notification for GPU submission batches: when the GPU input
+ * is already active and no sampler wake needs arming, update sequence and
+ * timestamp lock-free without acquiring gpu->lock or touching the workqueue.
+ * Callers whose idle transitions run concurrently must pair with a slow-path
+ * wake (as aurora_shim_clpc_poke_effort's Dekker protocol does).
+ */
+void apple_clpc_gpu_poke(struct apple_clpc_gpu *gpu, u64 count)
+{
+	unsigned long flags;
+
+	if (!gpu)
+		return;
+	if (!count)
+		count = 1;
+	if (likely(READ_ONCE(gpu->active) &&
+		   (!READ_ONCE(gpu->wake_delay) || READ_ONCE(gpu->wake_armed)))) {
+		atomic64_add(count, &gpu->sequence);
+		WRITE_ONCE(gpu->updated_ns, ktime_get_mono_fast_ns());
+		return;
+	}
+	spin_lock_irqsave(&gpu->lock, flags);
+	apple_clpc_gpu_set_active_locked(gpu, true, count);
+	spin_unlock_irqrestore(&gpu->lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_poke);
+
+void apple_clpc_gpu_note_submissions(struct apple_clpc_gpu *gpu, u64 count)
+{
+	if (gpu && count)
+		atomic64_add(count, &gpu->sequence);
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_note_submissions);
 
 /**
  * apple_clpc_gpu_set_busy() - Report the GPU busy share of the last window
@@ -652,7 +705,8 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap);
  * For GPU drivers that regulate performance by discrete state ceilings rather
  * than a firmware milliwatt budget: returns 0 when the GPU is not reduced,
  * rising up to *@max_level as the low-power profile or low-battery AC adapter
- * loop steps the GPU cap down to its minimum (whichever is stricter).
+ * loop steps the GPU cap down to its minimum (whichever is stricter). Without
+ * a power target to hold, the low-power profile keeps a fixed first step.
  *
  * Return: the current reduction level (0..*@max_level).
  */
@@ -916,8 +970,8 @@ static bool apple_clpc_gpu_active(struct apple_clpc_gpu *gpu, u64 *updated, u64 
 
 	spin_lock_irqsave(&gpu->lock, flags);
 	active = gpu->active;
-	*updated = gpu->updated_ns;
-	*sequence = gpu->sequence;
+	*updated = READ_ONCE(gpu->updated_ns);
+	*sequence = (u64)atomic64_read(&gpu->sequence);
 	spin_unlock_irqrestore(&gpu->lock, flags);
 	return active;
 }
@@ -1249,6 +1303,29 @@ static unsigned int apple_clpc_busy_since(const struct apple_clpc_cluster *cl,
 	return busy;
 }
 
+static bool apple_clpc_cluster_is_low_cap(const struct apple_clpc *clpc,
+					  const struct apple_clpc_cluster *cl)
+{
+	return clpc->hw->e_cluster_max_capacity &&
+	       cl->capacity_dmips && clpc->max_capacity_dmips &&
+	       cl->capacity_dmips < clpc->max_capacity_dmips &&
+	       cl->capacity_dmips <= clpc->hw->e_cluster_max_capacity;
+}
+
+static bool apple_clpc_cpu_is_low_cap(struct apple_clpc *clpc,
+				      unsigned int cpu)
+{
+	unsigned int i;
+
+	for (i = 0; i < clpc->nr_clusters; i++) {
+		struct apple_clpc_cluster *cl = &clpc->clusters[i];
+
+		if (cpumask_available(cl->cpus) && cpumask_test_cpu(cpu, cl->cpus))
+			return apple_clpc_cluster_is_low_cap(clpc, cl);
+	}
+	return false;
+}
+
 static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 				    struct apple_clpc_cluster *cl,
 				    unsigned int busy, unsigned int level)
@@ -1257,10 +1334,7 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 		[APPLE_CLPC_DCS] = { 1, 2, 3, 3 },
 		[APPLE_CLPC_SOC] = { 0, 0, 1, 1 },
 	};
-	bool low_cap = clpc->hw->e_cluster_max_capacity &&
-		       cl->capacity_dmips && clpc->max_capacity_dmips &&
-		       cl->capacity_dmips < clpc->max_capacity_dmips &&
-		       cl->capacity_dmips <= clpc->hw->e_cluster_max_capacity;
+	bool low_cap = apple_clpc_cluster_is_low_cap(clpc, cl);
 	unsigned int q, rail, sustain = clpc->hw->sustain;
 
 	cl->busy = busy;
@@ -1268,14 +1342,18 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	q = min_t(unsigned int, level / (100 / APPLE_CLPC_LEVELS),
 		  APPLE_CLPC_LEVELS - 1);
 	/*
-	 * cpufreq takes a P-cluster to the upper half of its range for a burst,
-	 * not for background wakeups: such a cluster asks on its first busy
-	 * sample. Lower clocks, low-capacity E-clusters, and the low-power
-	 * profile keep the sustain streak.
+	 * cpufreq takes a P-cluster to the top quartile of its range for a
+	 * heavy burst, not for background wakeups: such a cluster asks on its
+	 * first busy sample. The third quartile (50-74%) still sees brief
+	 * mid-clock wakes that would otherwise hold the rails for HOLD_MS, so
+	 * require two consecutive busy samples (8 ms) there. Lower clocks,
+	 * low-capacity E-clusters, and the low-power profile keep the full
+	 * sustain streak.
 	 */
 	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power)) {
 		if (!low_cap)
-			sustain = min(sustain, 1U);
+			sustain = min(sustain,
+				      q == APPLE_CLPC_LEVELS - 1 ? 1U : 2U);
 	}
 	if (busy < APPLE_CLPC_BUSY_PCT)
 		cl->streak = 0;
@@ -1295,6 +1373,32 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	}
 }
 
+/*
+ * Map a cluster's current frequency to a 0..100 percent level for quartile
+ * selection. Several Apple Silicon clusters have hardware minimum OPPs at or
+ * above 25% of their top frequency (for example T8140 E 816/2424 MHz, T8132 E
+ * 900/2892 MHz, T6040/T6041 E 1020/2592 and P 1260/4512 MHz, and T8152 E
+ * 972/2940 and P/M 1440/4788 MHz), which would otherwise leave quartile 0
+ * unreachable at minimum clock. Treat a cluster running at or below its
+ * hardware minimum OPP (@min_freq = policy->cpuinfo.min_freq) as level 0
+ * (quartile 0), unless it is a single-OPP cluster (@min_freq >= @max_freq) or
+ * a frequency cap (@policy_max = policy->max) pins it to that minimum.
+ */
+static unsigned int apple_clpc_cluster_level(unsigned int cur,
+					     unsigned int min_freq,
+					     unsigned int policy_max,
+					     unsigned int max_freq)
+{
+	if (!max_freq)
+		return 0;
+	if (min_freq && cur <= min_freq &&
+	    min_freq < policy_max && min_freq < max_freq)
+		return 0;
+	if (cur >= max_freq)
+		return 100;
+	return div64_u64((u64)cur * 100, max_freq);
+}
+
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 				      struct apple_clpc_cluster *cl)
 {
@@ -1306,8 +1410,11 @@ static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 	policy = apple_clpc_cluster_policy_get(cl);
 	if (policy) {
 		down_read(&policy->rwsem);
-		if (!policy_is_inactive(policy) && policy->cpuinfo.max_freq)
-			level = READ_ONCE(policy->cur) * 100 / policy->cpuinfo.max_freq;
+		if (!policy_is_inactive(policy))
+			level = apple_clpc_cluster_level(READ_ONCE(policy->cur),
+							 policy->cpuinfo.min_freq,
+							 policy->max,
+							 policy->cpuinfo.max_freq);
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
 	}
@@ -1353,6 +1460,25 @@ static unsigned long apple_clpc_idle_step(void)
 	return msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS) - 1;
 }
 
+/*
+ * When arming idle timers outside the timer callback (process/hotplug context),
+ * jiffies + 0 can expire immediately on HZ <= 250 kernels (where
+ * msecs_to_jiffies(4) == 1) and run a sub-sample callback. Always arm at least
+ * one jiffy ahead.
+ */
+static unsigned long apple_clpc_idle_arm_delay(void)
+{
+	return max(1UL, apple_clpc_idle_step());
+}
+
+static u64 apple_clpc_cpu_idle_time(unsigned int cpu, u64 *wall)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_cpu_idle_time, cpu, wall);
+#endif
+	return get_cpu_idle_time(cpu, wall, 0);
+}
+
 static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 {
 	struct apple_clpc_idle_timer *t = timer_container_of(t, timer, timer);
@@ -1365,10 +1491,11 @@ static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 	    atomic_read(&clpc->idle_armed) != APPLE_CLPC_IDLE_ARMED)
 		return;
 
-	idle = get_cpu_idle_time(cpu, &wall, 0);
+	idle = apple_clpc_cpu_idle_time(cpu, &wall);
 	if (wall < t->last_wall || idle < t->last_idle) {
 		t->last_wall = wall;
 		t->last_idle = idle;
+		t->busy_streak = 0;
 		mod_timer(&t->timer, jiffies + step);
 		return;
 	}
@@ -1390,9 +1517,25 @@ static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 	 * its pinned deferrable timer without waking a kworker.
 	 */
 	if (di > dw || (dw - di) * 100 < dw * APPLE_CLPC_BUSY_PCT) {
+		t->busy_streak = 0;
 		mod_timer(&t->timer, jiffies + step);
 		return;
 	}
+
+	/*
+	 * Low-capacity E-clusters always require the full sustain streak
+	 * (sustain >= 2 samples) before requesting a non-zero PMC floor.
+	 * Debounce single-sample busy blips here so brief E-core background
+	 * wakes do not kick clpc->work and re-arm all CPUs' idle timers.
+	 */
+	if (t->low_cap && clpc->hw->sustain >= 2 &&
+	    dw < 2 * APPLE_CLPC_SAMPLE_MS * 1000ULL) {
+		if (++t->busy_streak < 2) {
+			mod_timer(&t->timer, jiffies + step);
+			return;
+		}
+	}
+	t->busy_streak = 0;
 
 	/*
 	 * Write the busy window before the state that names this CPU, which
@@ -1464,7 +1607,9 @@ static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
 	t = per_cpu_ptr(clpc->idle_timers, cpu);
 	timer_delete_sync(&t->timer);
 	t->last_idle = get_cpu_idle_time(cpu, &t->last_wall, 0);
-	t->timer.expires = jiffies + apple_clpc_idle_step();
+	t->low_cap = apple_clpc_cpu_is_low_cap(clpc, cpu);
+	t->busy_streak = 0;
+	t->timer.expires = jiffies + apple_clpc_idle_arm_delay();
 	add_timer_on(&t->timer, cpu);
 	return 0;
 }
@@ -1491,7 +1636,7 @@ static int apple_clpc_cpu_down(unsigned int cpu, struct hlist_node *node)
  */
 static void apple_clpc_arm_idle(struct apple_clpc *clpc)
 {
-	unsigned long expires = jiffies + apple_clpc_idle_step();
+	unsigned long expires = jiffies + apple_clpc_idle_arm_delay();
 	unsigned int cpu;
 
 	/*
@@ -1512,6 +1657,8 @@ static void apple_clpc_arm_idle(struct apple_clpc *clpc)
 		struct apple_clpc_idle_timer *t = per_cpu_ptr(clpc->idle_timers, cpu);
 
 		t->last_idle = get_cpu_idle_time(cpu, &t->last_wall, 0);
+		t->low_cap = apple_clpc_cpu_is_low_cap(clpc, cpu);
+		t->busy_streak = 0;
 	}
 	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_ARMED);
 	smp_mb();
@@ -1533,6 +1680,13 @@ static bool apple_clpc_power_limited(const struct apple_clpc *clpc)
 	return clpc->low_power_khz && clpc->low_power_mw &&
 	       (clpc->smc_np || clpc->nr_energy_regs) &&
 	       READ_ONCE(clpc->low_power);
+}
+
+/* Without a power target the low-power GPU cap is static and needs no sampling. */
+static bool apple_clpc_gpu_open_loop(const struct apple_clpc *clpc)
+{
+	return clpc->gpu_power_cap && clpc->low_power_khz &&
+	       READ_ONCE(clpc->low_power) && !apple_clpc_power_limited(clpc);
 }
 
 /*
@@ -1644,6 +1798,8 @@ static void apple_clpc_queue_ex(struct apple_clpc *clpc, bool idle,
 			if (apple_clpc_adapter_poll_enabled(clpc)) {
 				delay = msecs_to_jiffies(apple_clpc_adapter_interval_ms(clpc));
 				cancel_delayed_work(&clpc->work);
+				if (clpc->gpu)
+					WRITE_ONCE(clpc->gpu->wake_armed, false);
 				mod_delayed_work(system_freezable_power_efficient_wq,
 						 &clpc->idle_work, delay);
 			} else {
@@ -1698,6 +1854,8 @@ static void apple_clpc_queue_ex(struct apple_clpc *clpc, bool idle,
 	 */
 	if (idle) {
 		cancel_delayed_work(&clpc->work);
+		if (clpc->gpu)
+			WRITE_ONCE(clpc->gpu->wake_armed, false);
 		queue_delayed_work(system_freezable_power_efficient_wq,
 				   &clpc->idle_work,
 				   msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS));
@@ -2457,6 +2615,8 @@ static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
 
 	if (lp_cap)
 		level = max(level, apple_clpc_gpu_cap_level_of(clpc, lp_cap));
+	if (apple_clpc_gpu_open_loop(clpc))
+		level = max(level, APPLE_CLPC_GPU_CAP_OPEN_LOOP_LEVEL);
 	if (ad_cap)
 		level = max(level,
 			    apple_clpc_adapter_gpu_level_of(clpc->adapter_target_mw, ad_cap));
@@ -2469,7 +2629,8 @@ static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
  * The GPU's share of a new reading's @step (see apple_clpc_gpu_power_cap()):
  * without apple,low-power-gpu-cap or outside the power-limited low-power
  * profile there is no cap; otherwise the cap starts at the target, and a step
- * down goes to the GPU while it is active and above its lowest cap. Returns the step left for the CPU clusters.
+ * down goes to the GPU while it is active and above its lowest cap. Returns the
+ * step left for the CPU clusters.
  */
 static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 {
@@ -3490,7 +3651,12 @@ static void apple_clpc_run(struct apple_clpc *clpc)
 
 static void apple_clpc_work(struct work_struct *work)
 {
-	apple_clpc_run(container_of(to_delayed_work(work), struct apple_clpc, work));
+	struct apple_clpc *clpc =
+		container_of(to_delayed_work(work), struct apple_clpc, work);
+
+	if (clpc->gpu)
+		WRITE_ONCE(clpc->gpu->wake_armed, false);
+	apple_clpc_run(clpc);
 }
 
 static void apple_clpc_idle_work(struct work_struct *work)
@@ -3637,11 +3803,16 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 				   clpc->clusters[i].max_khz);
 		seq_puts(s, "\n");
 		if (clpc->smc_np && clpc->low_power_khz && clpc->power_key)
-			seq_printf(s, "power key %c%c%c%c target %u mW gpu cap %u mW\n",
+			seq_printf(s, "power key %c%c%c%c target %u mW gpu cap %u mW level %u\n",
 				   (char)(clpc->power_key >> 24), (char)(clpc->power_key >> 16),
 				   (char)(clpc->power_key >> 8), (char)clpc->power_key,
 				   clpc->low_power_mw,
-				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_mw) : 0);
+				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_mw) : 0,
+				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_level) : 0);
+		else if (clpc->gpu && clpc->gpu_power_cap && clpc->low_power_khz)
+			seq_printf(s, "gpu cap %u mW level %u\n",
+				   READ_ONCE(clpc->gpu->cap_mw),
+				   READ_ONCE(clpc->gpu->cap_level));
 		if (clpc->smc_np && clpc->sustained_mw && clpc->nr_sustained_keys) {
 			seq_puts(s, "sustained keys");
 			for (i = 0; i < clpc->nr_sustained_keys; i++) {
@@ -3848,6 +4019,8 @@ static void apple_clpc_stop(void *data)
 
 		spin_lock_irqsave(&clpc->gpu->lock, flags);
 		clpc->gpu->wake = NULL;
+		clpc->gpu->clpc_work = NULL;
+		WRITE_ONCE(clpc->gpu->wake_armed, false);
 		spin_unlock_irqrestore(&clpc->gpu->lock, flags);
 	}
 	apple_clpc_ane_detach(clpc->ane);
@@ -4399,14 +4572,18 @@ static void apple_clpc_gpu_wake_init(struct apple_clpc *clpc)
 			       !hw->gpu_busy[APPLE_CLPC_SOC][0];
 
 		clpc->gpu->wake = &clpc->work;
+		clpc->gpu->clpc_work = &clpc->work;
 		clpc->gpu->wake_delay = 0;
+		WRITE_ONCE(clpc->gpu->wake_armed, false);
 		clpc->gpu->wake_zero_l0 = zero_l0;
 		clpc->gpu->wake_busy_mid = zero_l0 ? hw->gpu_busy_mid : 0;
 		clpc->gpu->ane = clpc->ane;
 	} else if (clpc->idle_timers) {
 		clpc->gpu->wake = &clpc->work;
+		clpc->gpu->clpc_work = &clpc->work;
 		clpc->gpu->wake_delay = max_t(unsigned long,
 					      msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 1);
+		WRITE_ONCE(clpc->gpu->wake_armed, false);
 		clpc->gpu->wake_zero_l0 = false;
 		clpc->gpu->wake_busy_mid = 0;
 		clpc->gpu->ane = NULL;
@@ -4957,9 +5134,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 };
 
 /*
- * T6040: DCS states 0-5 on rail 0, fabric states 0-2 on rail 1. No cluster
- * runs below a quarter of its maximum (P 1260 of 4512 MHz, E 1020 of
- * 2592 MHz), so the first column only completes the table. A busy cluster
+ * T6040: DCS states 0-5 on rail 0, fabric states 0-2 on rail 1. Both clusters'
+ * minimum OPPs sit above a quarter of their maximum (P 1260 of 4512 MHz, E
+ * 1020 of 2592 MHz), so apple_clpc_cluster_level() maps minimum-clock work to
+ * the first column (DCS 1 / fabric 0) unless capped to min_freq. A busy cluster
  * in the upper half asks for the top states. With the floor held at DCS 5
  * and fabric 2 the CPUs read 237-242 GB/s at 135 ns DRAM latency, against
  * 41 GB/s and 314 ns at 0 and 0. The second column is provisional until the
@@ -4968,7 +5146,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
  * A cluster below half of its range requests only after three busy samples
  * in a row (12 ms). At idle a single busy sample raised the floor about 60 %
  * of the time, from short bursts of background work; three in a row bring
- * that to about 11 %. A cluster in the upper half asks on its first sample.
+ * that to about 11 %. A P-cluster asks after two busy samples in the third
+ * quartile and on its first in the top quartile.
  * GPU demand bypasses the CPU streak and uses the board DT busy-share memory
  * states where present, or the qualified DCS 5 / fabric 2 states otherwise,
  * until publication/in-flight demand ends and HOLD_MS expires. GFX supplier
@@ -5142,17 +5321,19 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
  * T6050 (M5 Pro/Max): DCS states 0-6 on rail 0, fabric states 0-3 on rail 1.
  * The boot loader enables no agent on either rail, so without this floor
  * the DRAM controller and the fabric stay at state 0: CPU memcpy caps at
- * about 34 GB/s on the M5 Pro. A busy cluster in the upper half of its range
- * asks for DCS 5 and fabric 2 on its first busy sample; the lower half needs
- * three in a row (12 ms), as on T6040. macOS's CLPC votes from memory stalls instead, which
+ * about 34 GB/s on the M5 Pro. A busy cluster asks for DCS 5 and fabric 2 on
+ * its first busy sample in the top quartile and after two in a row (8 ms) in
+ * the third quartile; the lower half needs three in a row (12 ms), as on
+ * T6040. macOS's CLPC votes from memory stalls instead, which
  * this driver doesn't see (J714sAP, 26A428: no vote for one CPU-bound thread,
  * DCS 6 and fabric 2 for memcpy); DCS 5 and fabric 2 keep pointer chasing at
  * 110 ns against 300 ns at state 0. Without a DT GPU busy-share ladder, the
  * fallback GPU floor holds DCS 6 and fabric 2 (matching macOS's PMP floor for
  * compute: bandwidth-bound GPU work runs about 11% slower at DCS 5). With the
- * DT ladder, saturated GPU work (>= 800 permille) lifts fabric to 3 (the top
- * T6050 fabric state, validated against @gpu_max) while lighter work stays at
- * fabric 0.
+ * DT ladder, very light work (< 160 permille) stays at DCS 1 / fabric 0,
+ * light-to-medium work (160-799 permille) uses DCS 4 / fabric 2, and
+ * saturated GPU work (>= 800 permille) lifts to DCS 6 / fabric 3 (the top
+ * T6050 fabric state, validated against @gpu_max).
  *
  * Sampling stays on time with no vote held. From a deferrable timer, a CPU
  * that went busy after an idle spell waited for the timer's own CPU to wake,

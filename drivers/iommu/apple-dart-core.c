@@ -38,8 +38,10 @@
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/dart-sleep.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/soc/apple/display-matches.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -455,6 +457,25 @@ static bool apple_dart_fw_handoff_enabled(const struct apple_dart *dart)
 		handoff == 1;
 }
 
+/* Whether @consumer names @dart_np in its iommus. */
+static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
+				      const struct device_node *dart_np)
+{
+	struct of_phandle_args args;
+
+	for (int i = 0; !of_parse_phandle_with_args(consumer, "iommus", "#iommu-cells", i, &args);
+	     i++) {
+		bool match = args.np == dart_np;
+
+		of_node_put(args.np);
+		if (match)
+			return true;
+	}
+	return false;
+}
+
+static const struct of_device_id apple_dart_display_matches[] = APPLE_DISPLAY_SUBSYSTEM_ALL;
+
 /*
  * Whether a display subsystem, the component master the DRM driver binds and
  * the loader walks for the scan-out DARTs it hands off, lists a stream of @np
@@ -472,20 +493,13 @@ static bool apple_dart_fw_handoff_enabled(const struct apple_dart *dart)
  */
 static bool apple_dart_display_scanout(struct device_node *np, bool available)
 {
-	struct of_phandle_args args;
-	bool match;
-	int i;
+	struct device_node *display __free(device_node) = NULL;
 
-	for_each_compatible_node_scoped(display, NULL, "apple,display-subsystem") {
+	for_each_matching_node(display, apple_dart_display_matches) {
 		if (available && !of_device_is_available(display))
 			continue;
-		for (i = 0; !of_parse_phandle_with_args(display, "iommus", "#iommu-cells",
-							i, &args); i++) {
-			match = args.np == np;
-			of_node_put(args.np);
-			if (match)
-				return true;
-		}
+		if (apple_dart_np_is_iommu_of(display, np))
+			return true;
 	}
 	return false;
 }
@@ -7129,23 +7143,6 @@ static bool apple_dart_is_available(struct device_node *np)
 	return false;
 }
 
-/* Whether @consumer names @dart_np in its iommus. */
-static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
-				      const struct device_node *dart_np)
-{
-	struct of_phandle_args args;
-
-	for (int i = 0; !of_parse_phandle_with_args(consumer, "iommus", "#iommu-cells", i, &args);
-	     i++) {
-		bool match = args.np == dart_np;
-
-		of_node_put(args.np);
-		if (match)
-			return true;
-	}
-	return false;
-}
-
 /*
  * A display processor (a node named dcp, internal or external, whatever its
  * compatible), one of its children such as PIODMA, or the display subsystem.
@@ -7155,7 +7152,7 @@ static bool apple_dart_display_consumer(const struct device_node *np)
 	struct device_node *parent __free(device_node) = of_get_parent(np);
 
 	return of_node_name_eq(np, "dcp") ||
-	       of_device_is_compatible(np, "apple,display-subsystem") ||
+	       of_match_node(apple_dart_display_matches, np) ||
 	       (parent && of_node_name_eq(parent, "dcp"));
 }
 
@@ -9186,13 +9183,20 @@ void apple_dart_sleep_restore_lost(struct device *dev, bool lost)
 		apple_dart_sleep_write_kept(dart, &dart->sleep_restore);
 		for (sid = 0; sid < dart->num_streams; sid++) {
 			const u32 *ttbr = dart->save_ttbr[sid];
+			u32 tcr;
 
 			if (!dart->save_tcr[sid] &&
 			    !memchr_inv(ttbr, 0, dart->hw->ttbr_count * sizeof(*ttbr)))
 				continue;
+			/* A TCR the wake changed: translation off, the tables, then the TCR. */
+			tcr = apple_dart_readl(dart, DART_TCR(dart, sid));
+			if (tcr != dart->save_tcr[sid])
+				apple_dart_writel(dart, dart->hw->tcr_disabled,
+						  DART_TCR(dart, sid));
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
 				apple_dart_writel(dart, ttbr[idx], DART_TTBR(dart, sid, idx));
-			apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
+			if (tcr != dart->save_tcr[sid])
+				apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
 		}
 	}
 	if (lost || dart->sleep_gated) {
@@ -9223,6 +9227,19 @@ void apple_dart_sleep_restore(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_dart_sleep_restore);
 
+static bool apple_dart_managed_device_pm(void)
+{
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_managed_device_pm);
+#endif
+	return apple_sleep_managed_device_pm();
+}
+
+static bool apple_dart_pm_noirq_sleep(void)
+{
+	return pm_suspend_via_firmware() || apple_dart_managed_device_pm();
+}
+
 static __maybe_unused int apple_dart_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -9230,7 +9247,7 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	/* Runtime PM may not stop the live MTP; system sleep uses its own callbacks. */
 	if (dart->live_mtp)
 		return -EBUSY;
-	if (READ_ONCE(dart->sleep_passthrough_failed) && pm_suspend_via_firmware())
+	if (READ_ONCE(dart->sleep_passthrough_failed) && apple_dart_pm_noirq_sleep())
 		return -EIO;
 	/* Native owners restore after host clocks and before their requesters. */
 	if ((dart->managed_sids && READ_ONCE(dart->sleep_record)) || READ_ONCE(dart->cio_active))
@@ -9885,8 +9902,14 @@ static __maybe_unused int apple_dart_resume_noirq(struct device *dev)
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	int ret;
 
+	/*
+	 * A DART skipped in .suspend_noirq never reaches here (v27_noirq_skip).
+	 * If display ownership or darkness appeared after .suspend_noirq forced
+	 * runtime PM down, still balance disable_depth; apple_dart_resume() is a
+	 * no-op while owned or dark and avoids any MMIO.
+	 */
 	if (READ_ONCE(dart->m5_sleep_owner) || READ_ONCE(dart->display_dark))
-		return 0;
+		return pm_runtime_force_resume(dev);
 	/* Its host restores every register after the native port clocks return. */
 	if ((dart->managed_sids && READ_ONCE(dart->sleep_record)) || READ_ONCE(dart->cio_active))
 		return pm_runtime_force_resume(dev);
@@ -10083,20 +10106,22 @@ int apple_dart_set_pmp_sleep(struct device_node *np)
 EXPORT_SYMBOL_GPL(apple_dart_set_pmp_sleep);
 
 /*
- * A firmware-driven sleep takes the DARTs in the noirq phase, which every device finishes
- * before any early resume: coprocessors such as the PMP and SIO restart their firmware in
- * their early resume, and its first DMA has to find the DART already restored. Any other
- * sleep keeps the normal phase, which the PCIe-C tunnel DARTs need: their host stops and
- * restarts the port clock in its own noirq callbacks. The adopted J613 MTP stays live:
- * system s2idle must retain, never reset it.
+ * A firmware-driven or managed sleep takes the DARTs in the noirq phase, which every
+ * device finishes before any early resume: coprocessors such as the PMP and SIO restart
+ * their firmware in their early resume, and its first DMA has to find the DART already
+ * restored, while live coprocessors such as DCP and SEP stay running until the platform's
+ * prepare/prepare_late callbacks. Any other sleep keeps the normal phase, which the
+ * PCIe-C tunnel DARTs need: their host stops and restarts the port clock in its own noirq
+ * callbacks. The adopted J613 MTP stays live: system s2idle must retain, never reset it.
  */
 static int apple_dart_system_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
 	dart->hib_live_restored = false;
+	dart->v27_noirq_skip = false;
 	if (READ_ONCE(dart->sleep_passthrough_failed) &&
-	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
+	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || apple_dart_pm_noirq_sleep())) {
 		dev_err(dev, "refusing sleep after failed narrowed translation restore\n");
 		return -EIO;
 	}
@@ -10110,7 +10135,7 @@ static int apple_dart_system_suspend(struct device *dev)
 	if (READ_ONCE(dart->cio_sleep))
 		return 0;
 	if (!dart->live_mtp)
-		return pm_suspend_via_firmware() ? 0 : pm_runtime_force_suspend(dev);
+		return apple_dart_pm_noirq_sleep() ? 0 : pm_runtime_force_suspend(dev);
 	/*
 	 * A firmware-driven sleep keeps the MTP running too (see the rtkit
 	 * helper's suspend): its DART is kept exactly as through s2idle, and
@@ -10137,7 +10162,7 @@ static int apple_dart_system_resume(struct device *dev)
 	if (READ_ONCE(dart->cio_sleep))
 		return 0;
 	if (!dart->live_mtp)
-		return pm_suspend_via_firmware() ? 0 : pm_runtime_force_resume(dev);
+		return apple_dart_pm_noirq_sleep() ? 0 : pm_runtime_force_resume(dev);
 	if (!dart->live_mtp_sleep)
 		return 0;
 	dart->live_mtp_sleep = false;
@@ -10153,6 +10178,8 @@ static __maybe_unused int apple_dart_sys_suspend_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	if (!apple_dart_pm_noirq_sleep())
+		return 0;
 	if (READ_ONCE(dart->m5_sleep_owner) || READ_ONCE(dart->display_dark)) {
 		dart->v27_noirq_skip = true;
 		return 0;
@@ -10162,7 +10189,7 @@ static __maybe_unused int apple_dart_sys_suspend_noirq(struct device *dev)
 	    (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated)))
 		return 0;
 
-	return pm_suspend_via_firmware() ? pm_runtime_force_suspend(dev) : 0;
+	return pm_runtime_force_suspend(dev);
 }
 
 static __maybe_unused int apple_dart_sys_resume_noirq(struct device *dev)
@@ -10190,7 +10217,7 @@ static __maybe_unused int apple_dart_sys_resume_noirq(struct device *dev)
 		scoped_guard(spinlock_irqsave, &dart->lock)
 			WRITE_ONCE(dart->pmp_wake_gated, false);
 	}
-	return pm_suspend_via_firmware() ? apple_dart_resume_noirq(dev) : 0;
+	return apple_dart_pm_noirq_sleep() ? apple_dart_resume_noirq(dev) : 0;
 }
 
 #ifdef CONFIG_HIBERNATION
@@ -10611,11 +10638,20 @@ EXPORT_SYMBOL_GPL(apple_dart_display_restore);
  * Firmware-driven deep sleep and hibernation power off the SoC and wipe
  * the DART registers, so keep both on the normal save/restore path.
  */
+static bool apple_dart_pm_keep_live(struct apple_dart *dart)
+{
+	/* The terminal capture stops the USB controller before device
+	 * suspend. Save its DARTs as on the other stopped USB ports,
+	 * including on an unwind before handoff to firmware.
+	 */
+	return dart->keep_live && !apple_dart_pm_noirq_sleep();
+}
+
 static int apple_dart_pm_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	if (!dart->keep_live || pm_suspend_via_firmware())
+	if (!apple_dart_pm_keep_live(dart))
 		return apple_dart_system_suspend(dev);
 
 	device_set_awake_path(dev);
@@ -10626,7 +10662,7 @@ static int apple_dart_pm_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+	return apple_dart_pm_keep_live(dart) ?
 		0 : apple_dart_system_resume(dev);
 }
 
@@ -10634,7 +10670,7 @@ static int apple_dart_pm_suspend_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+	return apple_dart_pm_keep_live(dart) ?
 		0 : apple_dart_sys_suspend_noirq(dev);
 }
 
@@ -10642,7 +10678,7 @@ static int apple_dart_pm_resume_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+	return apple_dart_pm_keep_live(dart) ?
 		0 : apple_dart_sys_resume_noirq(dev);
 }
 
@@ -11811,15 +11847,17 @@ static const struct {
 	{ 0x392340000ULL, 0x2803f0840ULL },	/* DCPEXT1 */
 	{ 0x302340000ULL, 0x2803f06c0ULL },	/* DCPEXT2 */
 	{ 0x306340000ULL, 0x2803f0780ULL },	/* DCPEXT3 */
+	{ 0x42b2340000ULL, 0x42803f0500ULL },	/* DCPEXT4 */
+	{ 0x4392340000ULL, 0x42803f0840ULL },	/* DCPEXT5 */
+	{ 0x4302340000ULL, 0x42803f06c0ULL },	/* DCPEXT6 */
+	{ 0x4306340000ULL, 0x42803f0780ULL },	/* DCPEXT7 */
 };
 static void __iomem *m5_dcp_slice[ARRAY_SIZE(m5_dcp_slices)];
 
-int apple_dart_m5_display_cycle(struct device *dev, bool on)
+static int m5_display_slice(struct device *dev, void __iomem **slice)
 {
 	struct apple_dart *dart;
 	void __iomem *gapf;
-	u32 status;
-	int ret = 0;
 
 	if (!dev || dev->driver != &apple_dart_driver.driver || !dev_get_drvdata(dev))
 		return -ENODEV;
@@ -11843,6 +11881,30 @@ int apple_dart_m5_display_cycle(struct device *dev, bool on)
 		if (!gapf)
 			return -ENOMEM;
 	}
+	*slice = gapf;
+	return 0;
+}
+
+/* Resolve the matching slice before a detached engine gives up its session. */
+int apple_dart_m5_display_ready(struct device *dev)
+{
+	void __iomem *slice;
+
+	return m5_display_slice(dev, &slice);
+}
+EXPORT_SYMBOL_GPL(apple_dart_m5_display_ready);
+
+int apple_dart_m5_display_cycle(struct device *dev, bool on)
+{
+	struct apple_dart *dart;
+	void __iomem *gapf;
+	u32 status;
+	int ret = 0;
+
+	ret = m5_display_slice(dev, &gapf);
+	if (ret)
+		return ret;
+	dart = dev_get_drvdata(dev);
 	if (on) {
 		scoped_guard(spinlock_irqsave, &dart->lock) {
 			writel(0x12, gapf);
@@ -11970,6 +12032,9 @@ int apple_dart_m5_display_rewrite(struct device *dev)
 			differs |= readl(dart->regs + DART_TCR(dart, sid)) != dart->save_tcr[sid];
 			if (!differs)
 				continue;
+			if (readl(dart->regs + DART_TCR(dart, sid)) != dart->save_tcr[sid])
+				writel(dart->hw->tcr_disabled,
+				       dart->regs + DART_TCR(dart, sid));
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
 				writel(dart->save_ttbr[sid][idx],
 				       dart->regs + DART_TTBR(dart, sid, idx));

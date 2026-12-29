@@ -33,6 +33,24 @@ int apple_sleep_v27_register(struct device *dev, const struct apple_sleep_v27_op
 	struct apple_sleep *s = apple_sleep;
 	unsigned int i;
 
+	if (apple_sleep_v27_managed(dev)) {
+		int idx = ultra_display_index(dev);
+
+		if (idx < 0 || idx >= ARRAY_SIZE(sleep_v27) || !retain_frontend ||
+		    !ops || !ops->arm || !ops->check || !ops->disarm || !data)
+			return -EINVAL;
+		guard(mutex)(&sleep_v27_lock);
+		if (sleep_v27[idx].dev &&
+		    (sleep_v27[idx].dev != dev || sleep_v27[idx].data != data))
+			return -EBUSY;
+		if (!sleep_v27[idx].dev)
+			sleep_v27[idx].dev = get_device(dev);
+		sleep_v27[idx].ops = ops;
+		sleep_v27[idx].module = owner;
+		sleep_v27[idx].data = data;
+		sleep_v27[idx].retain_frontend = true;
+		return 0;
+	}
 	if (!apple_sleep_v27_late() || !ops || !ops->arm || !ops->check ||
 	    !ops->stop || !ops->disarm)
 		return -EOPNOTSUPP;
@@ -78,40 +96,58 @@ void apple_sleep_v27_prepared(struct device *dev, bool prepared)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_v27_prepared);
 
-static void sleep_v27_scope_end(void)
+static int sleep_v27_scope_end(void)
 {
-	int i, ret;
+	int i, ret, err = 0;
 
 	if (!sleep_v27_held)
-		return;
+		return 0;
 	for (i = ARRAY_SIZE(sleep_v27) - 1; i >= 0; i--) {
 		if (!sleep_v27[i].armed)
 			continue;
 		ret = sleep_v27[i].ops->disarm(sleep_v27[i].data, sleep_v27[i].stopped);
 		/* A lost retained provider cannot be restarted by device resume. */
-		if (ret)
+		if (ret) {
+			err = ret;
 			dev_err(sleep_v27[i].dev, "display state not restored after the sleep: %d; DMA pinned\n", ret);
+		}
 		sleep_v27[i].armed = false;
 		module_put(sleep_v27[i].module);
 	}
 	sleep_v27_held = false;
 	mutex_unlock(&sleep_v27_lock);
+	return err;
 }
 
-static int sleep_v27_scope_begin(void)
+/* Refuse an incomplete stop plan before arming even the first provider. */
+static bool sleep_v27_order_valid(const struct apple_sleep_soc *soc)
+{
+	unsigned int i, seen = 0;
+
+	if (soc->ndisp != (soc->external_displays_only ? 8 : 5))
+		return false;
+	for (i = 0; i < soc->ndisp; i++) {
+		unsigned int d = soc->display_order[i];
+
+		if (d >= soc->ndisp || (seen & BIT(d)))
+			return false;
+		seen |= BIT(d);
+	}
+	return true;
+}
+
+static int sleep_v27_arm_providers(struct apple_sleep *s)
 {
 	unsigned int i;
 	int ret;
 
-	if (!apple_sleep_v27_late())
-		return 0;
 	if (!mutex_trylock(&sleep_v27_lock))
 		return -EBUSY;
 	sleep_v27_held = true;
-	for (i = 0; i < apple_sleep->soc->ndisp; i++) {
+	for (i = 0; i < s->soc->ndisp; i++) {
 		if (!sleep_v27[i].dev || !sleep_v27[i].prepared ||
 		    !device_is_bound(sleep_v27[i].dev)) {
-			dev_info(apple_sleep->dev, "refused: display %u: %s\n", i,
+			dev_info(s->dev, "refused: display %u: %s\n", i,
 				 !sleep_v27[i].dev ? "no provider" :
 				 !sleep_v27[i].prepared ? "not prepared" : "not bound");
 			ret = -EBUSY;
@@ -124,7 +160,7 @@ static int sleep_v27_scope_begin(void)
 		sleep_v27[i].stopped = false;
 		ret = sleep_v27[i].ops->arm(sleep_v27[i].data);
 		if (ret) {
-			dev_info(apple_sleep->dev, "refused: display %u: arm %d\n", i, ret);
+			dev_info(s->dev, "refused: display %u: arm %d\n", i, ret);
 			module_put(sleep_v27[i].module);
 			goto fail;
 		}
@@ -134,6 +170,15 @@ static int sleep_v27_scope_begin(void)
 fail:
 	sleep_v27_scope_end();
 	return ret;
+}
+
+static int sleep_v27_scope_begin(void)
+{
+	if (!apple_sleep_v27_late())
+		return 0;
+	if (!sleep_v27_order_valid(apple_sleep->soc))
+		return -EINVAL;
+	return sleep_v27_arm_providers(apple_sleep);
 }
 
 static int sleep_v27_final_check(unsigned int i)
@@ -158,14 +203,13 @@ static bool sleep_v27_gate_prepared(const struct device_node *np)
 
 static int sleep_v27_final_stop(struct apple_sleep *s)
 {
-	static const u8 order[] = { 0, 1, 2, 4, 3 };
 	unsigned int n, i;
 	int ret;
 
-	if (!s->entry_committed || !sleep_v27_held || !irqs_disabled())
+	if (s != apple_sleep || !s->entry_committed || !sleep_v27_held || !irqs_disabled())
 		return -EPERM;
-	for (n = 0; n < ARRAY_SIZE(order); n++) {
-		i = order[n];
+	for (n = 0; n < s->soc->ndisp; n++) {
+		i = s->soc->display_order[n];
 		ret = sleep_v27_final_check(i);
 		if (!ret)
 			ret = sleep_v27[i].ops->stop(sleep_v27[i].data);

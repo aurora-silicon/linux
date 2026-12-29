@@ -521,6 +521,38 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 	return 0;
 }
 
+/* Whether @new asks for the picture and the place that @old has. */
+static bool apple_plane_same_request(const struct drm_plane_state *old,
+				     const struct drm_plane_state *new)
+{
+	return old->crtc == new->crtc && old->fb == new->fb &&
+	       old->crtc_x == new->crtc_x && old->crtc_y == new->crtc_y &&
+	       old->crtc_w == new->crtc_w && old->crtc_h == new->crtc_h &&
+	       old->src_x == new->src_x && old->src_y == new->src_y &&
+	       old->src_w == new->src_w && old->src_h == new->src_h;
+}
+
+/*
+ * No layer is left for the auxiliary overlay while the capture indicator is on
+ * (iomfb_overlay_yields_h17p()): a commit must not turn it on, move it or give
+ * it a new picture, so that the compositor draws it on the primary. The
+ * driver's own commits, a mode set, and resume present the overlay as it was,
+ * which must not fail.
+ */
+VISIBLE_IF_KUNIT bool apple_overlay_blocked(struct apple_dcp *dcp,
+					    const struct drm_atomic_commit *commit,
+					    const struct drm_plane_state *old,
+					    const struct drm_plane_state *new)
+{
+	if (!dcp->overlay_has_surf || new->plane->type != DRM_PLANE_TYPE_OVERLAY ||
+	    to_apple_plane(new->plane)->iomfb_surf != dcp->overlay_surf)
+		return false;
+	if (commit->duplicated ||
+	    (old && old->visible && apple_plane_same_request(old, new)))
+		return false;
+	return dcp_indicator_wanted(dcp);
+}
+
 static int apple_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *commit)
 {
@@ -609,6 +641,12 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 
 	if (!new_plane_state->visible)
 		return 0;
+
+	if (target &&
+	    apple_overlay_blocked(target, commit,
+				  drm_atomic_get_old_plane_state(commit, plane),
+				  new_plane_state))
+		return -EINVAL;
 
 	if (scaled)
 		return apple_plane_check_scaled(target, new_plane_state,

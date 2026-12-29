@@ -348,7 +348,10 @@ void dcp_peer_display_ids(struct apple_dcp *dcp, u32 own, u32 related)
  * candidate (dcpext0) has Type-C routes and HDMI.  It qualifies while idle:
  * no active route and nothing connected.  Its fixed HDMI path brings the
  * DPTX link up at start without a sink (dcp_desktop_dp2hdmi_hpd()); that
- * link alone does not make it busy.  Returns a reason mask, 0 = eligible.
+ * link alone does not make it busy.  Neither is a pipeline idle that a
+ * Type-C display waiting for the DRM device to register is about to take
+ * (dcp_typec_note_awaited()): where there is a third processor, as on the
+ * J773s, that one is the peer.  Returns a reason mask, 0 = eligible.
  */
 static bool dcp_peer_hdmi_sinkless(struct apple_dcp *p)
 {
@@ -378,6 +381,8 @@ static u32 dcp_peer_reject_26_6(struct apple_dcp *dcp, struct apple_dcp *p)
 		why |= BIT(6);
 	if (p->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP)
 		why |= BIT(7);
+	if (READ_ONCE(p->typec_awaited))
+		why |= BIT(9);
 	return why;
 }
 

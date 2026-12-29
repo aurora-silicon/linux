@@ -121,6 +121,7 @@ typedef int64_t s64; typedef long long ktime_t;
 #define __iomem
 #define unlikely(x) (x)
 #define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define might_sleep_if(x) ((void)0)
@@ -169,6 +170,8 @@ static ktime_t now;
 static bool (*sep_pm_told)(void);
 static bool yes(void) { return true; }
 static bool no(void) { return false; }
+static bool apple_sleep_enclave_managed(void) { return false; }
+static bool apple_sleep_sep_stop_allowed(bool prepared) { return false; }
 static bool apple_sleep_sep_dev_disable(void) { return sep_dev_disable; }
 static bool pm_suspend_via_firmware(void) { return firmware; }
 static bool pm_resume_via_firmware(void) { return real_wake; }
@@ -789,7 +792,9 @@ def sources(source, contracts, mutation):
               'read_poll_timeout_atomic', 'readx_poll_timeout_atomic', 'readl_poll_timeout_atomic']
     c = C_PREFIX + '\n' + '\n'.join(macro(iopoll, n) for n in macros)
     c += '\n' + '\n'.join(re.search(r'^#define ' + n + r'\s+.*$', shim, re.M).group()
-                            for n in ['SEP_PM_POLL_US', 'SEP_PM_TIMEOUT_US', 'SEP_PS_ACTUAL'])
+                            for n in ['SEP_PM_POLL_US', 'SEP_PM_TIMEOUT_US',
+                                      'SEP_PS_AUTO_ENABLE', 'SEP_PS_ACTUAL',
+                                      'SEP_PS_TARGET'])
     start = shim.index('static struct sep_pm_commit {')
     c += '\n' + shim[start:shim.index('} sep_pm_commit;', start) + len('} sep_pm_commit;')]
     start = mailbox_h.index('enum apple_mbox_ascwrap_v6_role {')

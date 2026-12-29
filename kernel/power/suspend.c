@@ -62,6 +62,42 @@ static const struct platform_suspend_ops *suspend_ops;
 static const struct platform_s2idle_ops *s2idle_ops;
 static DECLARE_SWAIT_QUEUE_HEAD(s2idle_wait_head);
 
+/* A built-in platform can own CPU and syscore transitions in
+ * its noirq callbacks and use the s2idle device ordering. Don't replace
+ * native suspend ops or change the user's selected mode.
+ */
+static const struct platform_s2idle_ops *managed_owner;
+static int (*managed_select)(void);
+
+int suspend_select_managed_mem(void)
+{
+	if (!smp_load_acquire(&managed_owner) || suspend_ops)
+		return 0;
+	if (s2idle_ops != managed_owner || pm_test_level != TEST_NONE || cxl_mem_active())
+		return -EBUSY;
+	return managed_select();
+}
+
+int suspend_set_managed_mem(const struct platform_s2idle_ops *owner, int (*select)(void))
+{
+	unsigned int flags = lock_system_sleep();
+	int ret = -EBUSY;
+
+	if (owner && owner->suspend_mem && owner->enter_mem && select && owner == s2idle_ops &&
+	    !suspend_ops && !managed_owner &&
+	    (mem_sleep_current == PM_SUSPEND_TO_IDLE ||
+	     (mem_sleep_current == PM_SUSPEND_MEM && mem_sleep_default == PM_SUSPEND_MEM))) {
+		managed_select = select;
+		smp_store_release(&managed_owner, owner);
+		/* Publish the managed owner before advertising deep in sysfs. */
+		smp_store_release(&mem_sleep_states[PM_SUSPEND_MEM],
+				  mem_sleep_labels[PM_SUSPEND_MEM]);
+		ret = 0;
+	}
+	unlock_system_sleep(flags);
+	return ret;
+}
+
 enum s2idle_states __read_mostly s2idle_state;
 static DEFINE_RAW_SPINLOCK(s2idle_lock);
 
@@ -371,12 +407,13 @@ static int suspend_test(int level)
 /**
  * suspend_prepare - Prepare for entering system sleep state.
  * @state: Target system sleep state.
+ * @managed: Require writable storage to be frozen across power loss.
  *
  * Common code run for every system sleep state that can be entered (except for
  * hibernation).  Run suspend notifiers, allocate the "suspend" console and
  * freeze processes.
  */
-static int suspend_prepare(suspend_state_t state)
+static int suspend_prepare(suspend_state_t state, bool managed)
 {
 	int error;
 
@@ -389,7 +426,10 @@ static int suspend_prepare(suspend_state_t state)
 	if (error)
 		goto Restore;
 
-	filesystems_freeze(filesystem_freeze_enabled);
+	if (managed)
+		filesystems_freeze_storage();
+	else
+		filesystems_freeze(filesystem_freeze_enabled);
 	trace_suspend_resume(TPS("freeze_processes"), 0, true);
 	error = suspend_freeze_processes();
 	trace_suspend_resume(TPS("freeze_processes"), 0, false);
@@ -431,6 +471,30 @@ bool pm_dark_wake_window(void)
 	return pm_dark_wake() || READ_ONCE(pm_dark_reentry);
 }
 EXPORT_SYMBOL_GPL(pm_dark_wake_window);
+
+static BLOCKING_NOTIFIER_HEAD(pm_dark_wake_end_chain);
+
+/**
+ * register_pm_dark_wake_end_notifier - Be told when a dark wake is given up.
+ * @nb: Notifier to call.
+ *
+ * The chain runs after the suspend that follows a dark wake failed, with every
+ * device resumed and user space still frozen. A driver whose resume left
+ * something out for the dark wake finishes it here if neither ->resume() nor
+ * ->complete() did, which is the case when the suspend failed before it
+ * prepared the device. User space then finds the same state as after any wake.
+ */
+int register_pm_dark_wake_end_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&pm_dark_wake_end_chain, nb);
+}
+EXPORT_SYMBOL_GPL(register_pm_dark_wake_end_notifier);
+
+int unregister_pm_dark_wake_end_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&pm_dark_wake_end_chain, nb);
+}
+EXPORT_SYMBOL_GPL(unregister_pm_dark_wake_end_notifier);
 
 void pm_consume_dark_wake(void)
 {
@@ -639,15 +703,21 @@ static void suspend_finish(void)
 	pm_restore_console();
 }
 
+static int suspend_managed_devices(void)
+{
+	lockdep_assert_held(&system_transition_mutex);
+	return suspend_devices_and_enter(PM_SUSPEND_TO_IDLE);
+}
+
 /**
  * enter_state - Do common work needed to enter system sleep state.
  * @state: System sleep state to enter.
- *
+ * @managed: Invoke the platform transition after sync and freeze.
  * Make sure that no one else is trying to put the system into a sleep state.
  * Fail if that's not the case.  Otherwise, prepare for system suspend, make the
  * system enter the given sleep state and clean up after wakeup.
  */
-static int enter_state(suspend_state_t state)
+static int enter_state(suspend_state_t state, bool managed)
 {
 	int error;
 
@@ -662,13 +732,19 @@ static int enter_state(suspend_state_t state)
 	} else if (!valid_state(state)) {
 		return -EINVAL;
 	}
-	if (!mutex_trylock(&system_transition_mutex))
+	if (!managed && !mutex_trylock(&system_transition_mutex))
 		return -EBUSY;
+	lockdep_assert_held(&system_transition_mutex);
 
+	if (managed && (suspend_ops || s2idle_ops != managed_owner ||
+			pm_test_level != TEST_NONE || cxl_mem_active())) {
+		error = -EBUSY;
+		goto Unlock;
+	}
 	if (state == PM_SUSPEND_TO_IDLE)
 		s2idle_begin();
 
-	if (sync_on_suspend_enabled) {
+	if (managed || sync_on_suspend_enabled) {
 		trace_suspend_resume(TPS("sync_filesystems"), 0, true);
 
 		error = pm_sleep_fs_sync();
@@ -683,7 +759,7 @@ static int enter_state(suspend_state_t state)
 	/* Ahead of the PM notifiers: "freeze" is no platform sleep whatever "mem" stands for. */
 	if (state == PM_SUSPEND_TO_IDLE)
 		pm_set_suspend_no_platform();
-	error = suspend_prepare(state);
+	error = suspend_prepare(state, managed);
 	if (error && state == PM_SUSPEND_MEM && pm_suspend_fallback_s2idle()) {
 #ifdef CONFIG_PM_DEBUG
 		if (pm_test_level != TEST_NONE && pm_test_level <= TEST_CPUS) {
@@ -696,7 +772,7 @@ static int enter_state(suspend_state_t state)
 		s2idle_begin();
 		pm_suspend_clear_flags();
 		pm_set_suspend_no_platform();
-		error = suspend_prepare(state);
+		error = suspend_prepare(state, managed);
 	}
 	if (error)
 		goto Unlock;
@@ -706,6 +782,13 @@ static int enter_state(suspend_state_t state)
 
 	trace_suspend_resume(TPS("suspend_enter"), state, false);
 	pm_pr_dbg("Suspending system (%s)\n", mem_sleep_labels[state]);
+	if (managed) {
+		/* The platform can disconnect network and storage controllers.
+		 * Keep the transition lock across both detach and reattachment.
+		 */
+		error = managed_owner->enter_mem(suspend_managed_devices);
+		goto Finish;
+	}
 	error = suspend_devices_and_enter(state);
 	/*
 	 * Every device has resumed, but nothing woke the system that user space
@@ -717,6 +800,8 @@ static int enter_state(suspend_state_t state)
 		WRITE_ONCE(pm_dark_reentry, true);
 		error = suspend_devices_and_enter(state);
 		WRITE_ONCE(pm_dark_reentry, false);
+		if (error)
+			blocking_notifier_call_chain(&pm_dark_wake_end_chain, 0, NULL);
 	}
 
  Finish:
@@ -724,8 +809,14 @@ static int enter_state(suspend_state_t state)
 	pm_pr_dbg("Finishing wakeup.\n");
 	suspend_finish();
  Unlock:
-	mutex_unlock(&system_transition_mutex);
+	if (!managed)
+		mutex_unlock(&system_transition_mutex);
 	return error;
+}
+
+static int enter_managed_mem(void)
+{
+	return enter_state(PM_SUSPEND_TO_IDLE, true);
 }
 
 /**
@@ -750,7 +841,17 @@ int pm_suspend(suspend_state_t state)
 	}
 
 	pr_info("suspend entry (%s)\n", mem_sleep_labels[state]);
-	error = enter_state(state);
+	if (state == PM_SUSPEND_MEM && smp_load_acquire(&managed_owner) && !suspend_ops) {
+		error = -EBUSY;
+		if (mutex_trylock(&system_transition_mutex)) {
+			if (s2idle_ops == managed_owner && !suspend_ops &&
+			    pm_test_level == TEST_NONE && !cxl_mem_active())
+				error = managed_owner->suspend_mem(enter_managed_mem);
+			mutex_unlock(&system_transition_mutex);
+		}
+	} else {
+		error = enter_state(state, false);
+	}
 	dpm_save_errno(error);
 	pr_info("suspend exit\n");
 	return error;

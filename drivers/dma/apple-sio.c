@@ -659,9 +659,8 @@ static int sio_t6041_check_boot_tables(struct device *dev)
 	u32 size[ARRAY_SIZE(sio_t6041_params)] = {};
 
 	if (sio_t6041_check_node(dev->of_node, addr, size)) {
-		/* T8140, T8142 and T8152 still run their firmware, and say so once they do. */
+		/* T8140 and T8152 still run their firmware, and say so once they do. */
 		if (!of_device_is_compatible(dev->of_node, "apple,t8140-sio") &&
-		    !of_device_is_compatible(dev->of_node, "apple,t8142-sio") &&
 		    !of_device_is_compatible(dev->of_node, "apple,t8152-sio"))
 			dev_err(dev, "boot tables are not T6041 SIO tables; leaving the SIO stopped\n");
 		return -ENODEV;
@@ -811,6 +810,22 @@ static const struct sio_hw_data sio_hw_t8140 = {
 };
 
 /*
+ * T8142 (M5): same T6041 boot tables and 0x800 DP audio refill as T8140,
+ * with runtime PM enabled (no firmware_without_tables).
+ */
+static const struct sio_hw_data sio_hw_t8142 = {
+	.stop_at_commit = true,
+	.protocol = 10,
+	.fifo_threshold = 0x800,
+	.cfg_word4 = 0x800,
+	.cfg_six_words = true,
+	.clear_period_desc = true,
+	.arrays = &sio_t6041_arrays,
+	.check_boot_tables = sio_t6041_check_boot_tables,
+	.send_dt_params = sio_t6041_send_dt_params,
+};
+
+/*
  * T6041's, less the tunables (sio_t6041_check_node), and stopped by the sleep's commit. Its
  * channel words come from the device tree, else they are the generic ones.
  */
@@ -849,7 +864,7 @@ static const struct of_device_id sio_of_match[] = {
 	 * (firmware remapped at 1 TiB, 48-byte ASC-wrapper tunables, 36-byte
 	 * DMA shim records).
 	 */
-	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8140 },
+	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8142 },
 	/*
 	 * T8152 (M6): the J873g ADT describes the SIO tables as T8140's
 	 * (firmware remapped at 1 TiB, 36-byte DMA shim records) without
@@ -2998,10 +3013,23 @@ static int sio_commit_stop(void *data)
 	return ret;
 }
 
-/* T6030's firmware doesn't come back from a runtime suspend. */
+/*
+ * Runtime resume relies on apple_sleep_engine_reset() to reset an idled SIO
+ * engine when a sibling domain keeps the shared SIO power switch on; without
+ * CONFIG_APPLE_SOC_SLEEP that helper is a -EOPNOTSUPP stub and the first
+ * resume times out (-ETIME). T6030/T6031 firmware also does not return from
+ * runtime suspend (commit_no_cpu_down).
+ */
+static bool sio_has_sleep_engine_reset(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_has_sleep_engine_reset);
+	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP);
+}
+
 static bool sio_can_runtime_suspend(const struct sio_data *sio)
 {
-	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
+	return sio_has_sleep_engine_reset() &&
+	       !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
 	       !sio->hw->commit_no_cpu_down;
 }
 
@@ -3380,11 +3408,12 @@ static __maybe_unused int sio_suspend(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!sio_can_runtime_suspend(sio) || sio->asleep || sio->rpm_stopped ||
-	    READ_ONCE(sio->hib_off))
+	if (sio->asleep || sio->rpm_stopped || READ_ONCE(sio->hib_off))
 		return 0;
 	if (READ_ONCE(sio->removing) || !sio->rtk || IS_ERR(sio->rtk))
 		return -EBUSY;
+	if (!sio_can_runtime_suspend(sio))
+		return 0;
 
 	for (i = 0; i < sio->nchannels; i++) {
 		if (sio_chan_busy(&sio->channels[i]))

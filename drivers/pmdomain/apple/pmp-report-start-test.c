@@ -964,6 +964,50 @@ static void pmp_fast_die_t6030_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 0x12f);
 }
 
+static void pmp_dvfs_t8112_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t8112-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 0x1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 0xa0 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 0xa0 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 0xa4 * 16);
+	KUNIT_EXPECT_EQ(test, offs->update, 0x10000);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 0xa8);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_count, 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 0xb7);
+	KUNIT_EXPECT_TRUE(test, offs->defer_requests);
+	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
+}
+
+static void pmp_dvfs_t8122_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t8122-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 0x1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 0x100 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 0x100 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 0x108 * 16);
+	KUNIT_EXPECT_EQ(test, offs->update, 0x10000);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 0x110);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_count, 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 0x11f);
+	KUNIT_EXPECT_TRUE(test, offs->starts_pmp);
+	KUNIT_EXPECT_FALSE(test, offs->devices_ordered);
+}
+
 /*
  * The T8132 report as its PMP's table of PTD entries gives it: PMP-STATUS 1,
  * SOC-DEV-PS-REQ 392, SOC-DEV-PS-ACK 400, SOC-DEV-DVFS 408 to 431, and
@@ -1700,6 +1744,8 @@ static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_t6041_test),
 	KUNIT_CASE(pmp_fast_die_t6050_test),
 	KUNIT_CASE_PARAM(pmp_fast_die_status_test, pfd_fault_gen_params),
+	KUNIT_CASE(pmp_dvfs_t8112_test),
+	KUNIT_CASE(pmp_dvfs_t8122_test),
 	KUNIT_CASE(pmp_fast_die_t8132_test),
 	KUNIT_CASE(pmp_fast_die_t8142_test),
 	KUNIT_CASE(pmp_fast_die_t8152_test),
