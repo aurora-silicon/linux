@@ -664,6 +664,76 @@ mod suite {
         assert!(seen);
     }
 
+    /// Commit-stopped GPUs (including M5 T8142/T6050 and Tier 3 M1/M2) stay parked across
+    /// consecutive dark wakes and restart cleanly on normal wake or refused re-sleep, while
+    /// pinning closed if a dark-wake re-sleep wake error hits `park_failed()`.
+    #[test]
+    fn test_dark_wake_resleep_keep_parked_paths() {
+        use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
+        use sleep::{StageAQuiescence as Q, StageAState as St};
+
+        for id in [0x8103, 0x8112, 0x8122, 0x8132, 0x8140, 0x6040, 0x6050, 0x8142] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert_eq!(spec.sleep_stop, chip::SleepStop::Commit);
+        }
+        assert_eq!(ok!(chip::lookup_by_id(0x6030)).sleep_stop, chip::SleepStop::Prepare);
+
+        let live = Q { open_files: 2, live_vms: 1, healthy: true, ..Default::default() };
+
+        // (a) Dark wake -> KeepParked -> second consecutive dark wake -> KeepParked -> normal wake.
+        let mut ctl = Ctl::new();
+        eqs!(
+            ctl.begin_prepare_live(true, live, 10, true) => Ok(PA::ArmCommitStop { generation: 1 }),
+            ctl.on_complete(true, true, true, 11, true) => CA::DeferDarkWake,
+            ctl.begin_prepare_live(true, live, 11, true) => Ok(PA::KeepParked),
+            ctl.on_complete(false, false, true, 12, true) => CA::DeferDarkWake,
+            ctl.begin_prepare_live(true, live, 12, true) => Ok(PA::KeepParked),
+            ctl.on_complete(false, false, true, 13, false) => CA::WarmRestart { generation: 1 },
+        );
+        ctl.finish_restart(true);
+        eqs!(ctl.state() => St::Running, ctl.restart_count() => 1);
+        checks!(ctl.allows_open());
+
+        // (b) Dark wake -> KeepParked -> re-sleep refused by another device -> WarmRestart or stay
+        // parked if PM core keeps dark_wake set.
+        let mut refused = Ctl::new();
+        eqs!(
+            refused.begin_prepare_live(true, live, 20, true)
+                => Ok(PA::ArmCommitStop { generation: 1 }),
+            refused.on_complete(true, true, true, 21, true) => CA::DeferDarkWake,
+            refused.begin_prepare_live(true, live, 21, true) => Ok(PA::KeepParked),
+        );
+        let mut refused_dark = refused;
+        eqs!(
+            refused_dark.on_complete(false, false, false, 21, true) => CA::DeferDarkWake,
+            refused_dark.begin_prepare_live(true, live, 21, true) => Ok(PA::KeepParked),
+            refused_dark.on_complete(false, false, false, 21, false)
+                => CA::WarmRestart { generation: 1 },
+        );
+        eqs!(
+            refused.on_complete(false, false, false, 21, false)
+                => CA::WarmRestart { generation: 1 },
+        );
+        refused.finish_restart(true);
+        eqs!(refused.state() => St::Running, refused.restart_count() => 1);
+
+        // (c) Dark wake -> re-sleep wake error pins closed and refuses further deep sleeps.
+        let mut wake_err = Ctl::new();
+        eqs!(
+            wake_err.begin_prepare_live(true, live, 30, true)
+                => Ok(PA::ArmCommitStop { generation: 1 }),
+            wake_err.on_complete(true, true, true, 31, true) => CA::DeferDarkWake,
+            wake_err.begin_prepare_live(true, live, 31, true) => Ok(PA::KeepParked),
+        );
+        wake_err.park_failed();
+        checks!(
+            matches!(wake_err.state(), St::FailedPinned { reason: "park_failed" }),
+            !wake_err.allows_open(),
+            !wake_err.is_parked(),
+        );
+        eqs!(wake_err.begin_prepare_live(true, live, 32, true) => Err(EBUSY));
+    }
+
     #[test]
     fn test_stage_b_capabilities() {
         use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP};
