@@ -6079,6 +6079,26 @@ int centauri_wifi_resume(struct centauri *c)
 	return ret;
 }
 
+void centauri_wifi_wake_failed(struct centauri *c, const char *why)
+{
+	struct centauri_wifi *wifi = c->wifi;
+	bool request_recovery;
+
+	if (!wifi)
+		return;
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
+	mutex_lock(&wifi->lock);
+	wifi->wowlan_armed = false;
+	wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
+	wifi->wowlan_sleep = false;
+	wifi->wowlan_sleep_trigger = CEN_WOWLAN_NONE;
+	WRITE_ONCE(wifi->pm_failed, true);
+	request_recovery = !READ_ONCE(wifi->stopping);
+	mutex_unlock(&wifi->lock);
+	if (request_recovery)
+		centauri_recovery_request(c, why);
+}
+
 struct mutex *centauri_wifi_lock_ptr(struct centauri_wifi *wifi)
 {
 	return &wifi->lock;
