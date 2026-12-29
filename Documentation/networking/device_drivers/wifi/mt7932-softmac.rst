@@ -36,10 +36,12 @@ Leaving a network
 
 Frames that wait in the chip still need the key of the connection, and without
 it the chip would send them in the clear. So when the station leaves, the
-driver waits up to two seconds for the chip to give every frame back, and takes
-the key away last. If frames stay, it resets the radio, and the normal driver
-has it from then on. That can happen when the access point disappears in the
-middle of an upload. The kernel log says so then.
+driver waits for the chip to give every frame back, and takes the key away last.
+A data frame expires after two seconds in the chip. When the access point has
+disappeared in the middle of an upload, leaving takes that long, and Wi-Fi does
+nothing else meanwhile. If frames stay for more than three seconds, the driver
+resets the radio, and the normal driver has it from then on. The kernel log says
+so then.
 
 Listening
 ---------
