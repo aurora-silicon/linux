@@ -315,7 +315,7 @@
 	 */
 	thermal-zones {
 		soc-die-thermal {
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			polling-delay-passive = <1000>;
 			thermal-sensors = <&smc_hwmon 1000>;
 
