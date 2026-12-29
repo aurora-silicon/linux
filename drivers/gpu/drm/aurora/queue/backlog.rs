@@ -24,6 +24,16 @@ pub(crate) enum KeepReason {
 pub(crate) const LANES: usize = 2;
 pub(crate) const LANE_RENDER: usize = 0;
 pub(crate) const LANE_COMPUTE: usize = 1;
+
+pub(crate) fn kept_lane_mask(parts: &[PlannedPart]) -> u8 {
+    let mut mask = 0u8;
+    for p in parts {
+        if p.lane < LANES {
+            mask |= 1u8 << p.lane;
+        }
+    }
+    mask
+}
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum After {
     Part(usize),
@@ -911,12 +921,8 @@ impl Queue {
         let fence = out.fence.take().ok_or(ENOMEM)?.defer();
         if self.spec.firmware_cross_waits() {
             g.kept_seq += 1;
-            shim::out_keep(
-                &fence,
-                self.vm.id,
-                if n == 1 { u64::from(self.id) * 2 + plan.parts[0].lane as u64 } else { 0 },
-                g.kept_seq,
-            );
+            let lanes = kept_lane_mask(&plan.parts);
+            shim::out_keep_lanes(&fence, self.vm.id, u64::from(self.id) + 1, lanes, g.kept_seq);
         }
         let was_idle: [bool; LANES] =
             core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));

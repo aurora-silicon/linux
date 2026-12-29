@@ -59,6 +59,7 @@ struct aurora_out {
 	bool compute_waited;
 	u32 published_vm;
 	u64 backlog;
+	u8 backlog_lanes;
 	u64 backlog_seq;
 	struct dma_fence published;
 };
@@ -271,14 +272,15 @@ struct dma_fence *aurora_shim_out_init(void *prealloc, int error)
 	out->waited = false;
 	out->compute_waited = false;
 	out->backlog = 0;
+	out->backlog_lanes = 0;
 	out->backlog_seq = 0;
 	/* The guard keeps it pending until it is resolved. */
 	atomic_set(&out->pending, 1);
 	return &out->base;
 }
 
-void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
-			  u64 seq)
+void aurora_shim_out_keep_lanes(struct dma_fence *fence, u32 vm, u64 backlog,
+				u8 lanes, u64 seq)
 {
 	struct aurora_out *out = container_of(fence, struct aurora_out, base);
 	unsigned long flags;
@@ -290,9 +292,16 @@ void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
 	spin_lock_irqsave(&out->lock, flags);
 	out->published_vm = vm;
 	out->backlog = backlog;
+	out->backlog_lanes = lanes & 0x3;
 	out->backlog_seq = seq;
 	out->kept = true;
 	spin_unlock_irqrestore(&out->lock, flags);
+}
+
+void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
+			  u64 seq)
+{
+	aurora_shim_out_keep_lanes(fence, vm, backlog, 0, seq);
 }
 
 struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm)
@@ -1375,13 +1384,14 @@ void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n)
 
 static unsigned int aurora_out_expand(struct dma_fence *fence,
 				      struct dma_fence *children[AURORA_OUT_CHILDREN],
-				      u64 *backlog, u64 *seq)
+				      u64 *backlog, u8 *lanes, u64 *seq)
 {
 	struct aurora_out *out;
 	unsigned long flags;
 	unsigned int i, n = 0;
 
 	*backlog = 0;
+	*lanes = 0;
 	*seq = 0;
 	if (rcu_access_pointer(fence->ops) != &aurora_out_ops)
 		return 0;
@@ -1393,6 +1403,7 @@ static unsigned int aurora_out_expand(struct dma_fence *fence,
 			children[n++] = dma_fence_get(out->children[i]);
 	if (out->kept && !out->resolved) {
 		*backlog = out->backlog;
+		*lanes = out->backlog_lanes;
 		*seq = out->backlog_seq;
 	}
 	spin_unlock_irqrestore(&out->lock, flags);
@@ -1400,21 +1411,55 @@ static unsigned int aurora_out_expand(struct dma_fence *fence,
 }
 
 /* The most leaves aurora_shim_fence_leaves() returns. */
-#define AURORA_FENCE_LEAVES_MAX 8
+#define AURORA_FENCE_LEAVES_MAX		8
 
 /* Bounds for iterative nested container unwrapping in aurora_shim_fence_leaves(). */
-#define AURORA_FENCE_STACK_MAX	32
-#define AURORA_FENCE_SEEN_MAX	64
-#define AURORA_FENCE_VISITS_MAX	128
+#define AURORA_FENCE_STACK_MAX		32
+#define AURORA_FENCE_OUT_WORK_MAX	16
+#define AURORA_FENCE_OUT_STEPS_MAX	32
+#define AURORA_FENCE_SEEN_MAX		64
+#define AURORA_FENCE_VISITS_MAX		256
 
-static inline bool aurora_fence_is_container(struct dma_fence *f)
+/*
+ * Returns true when an unresolved kept fence (qb, lb, sb) strictly dominates
+ * (qa, la, sa) in publication order on the same queue backlog.
+ */
+static inline bool aurora_kept_backlog_dominates(u64 qa, u8 la, u64 sa,
+						 u64 qb, u8 lb, u64 sb)
 {
-	return dma_fence_is_chain(f) || dma_fence_is_array(f) ||
-	       rcu_access_pointer(f->ops) == &aurora_out_ops;
+	if (!qa || qa != qb || sb <= sa)
+		return false;
+	if (!la || !lb)
+		return la == lb;
+	return (la & lb) == la;
+}
+
+/*
+ * Returns true when an unresolved two-lane kept fence (q, 0x3, seq) is jointly
+ * covered by newer single-lane kept fences (0x1 and 0x2) on the same queue.
+ */
+static inline bool aurora_kept_backlog_pair_covered(u64 q, u8 lanes, u64 seq,
+						    const u64 *backlog,
+						    const u8 *bl_lanes,
+						    const u64 *bl_seq, int n)
+{
+	u8 covered = 0;
+	int j;
+
+	if (!q || lanes != 0x3)
+		return false;
+	for (j = 0; j < n; j++) {
+		if (backlog[j] == q && bl_lanes[j] && bl_seq[j] > seq) {
+			covered |= bl_lanes[j];
+			if (covered == 0x3)
+				return true;
+		}
+	}
+	return false;
 }
 
 static bool aurora_fence_seen_chain(struct dma_fence **seen, unsigned int *n_seen,
-				    struct dma_fence *chain, bool *overflow)
+				    struct dma_fence *chain)
 {
 	unsigned int i;
 
@@ -1422,11 +1467,8 @@ static bool aurora_fence_seen_chain(struct dma_fence **seen, unsigned int *n_see
 		if (seen[i] == chain)
 			return true;
 	}
-	if (*n_seen >= AURORA_FENCE_SEEN_MAX) {
-		*overflow = true;
-		return false;
-	}
-	seen[(*n_seen)++] = dma_fence_get(chain);
+	if (*n_seen < AURORA_FENCE_SEEN_MAX)
+		seen[(*n_seen)++] = dma_fence_get(chain);
 	return false;
 }
 
@@ -1434,10 +1476,12 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity)
 {
 	struct dma_fence *stack[AURORA_FENCE_STACK_MAX];
+	struct dma_fence *out_work[AURORA_FENCE_OUT_WORK_MAX];
 	struct dma_fence *seen[AURORA_FENCE_SEEN_MAX];
 	struct dma_fence *sub[AURORA_OUT_CHILDREN];
-	/* The backlog and place of each kept output fence in @out, 0 for others. */
+	/* The backlog, lane mask, and sequence of each kept output fence in @out, 0 for others. */
 	u64 backlog[AURORA_FENCE_LEAVES_MAX], seq[AURORA_FENCE_LEAVES_MAX];
+	u8 bl_lanes[AURORA_FENCE_LEAVES_MAX];
 	unsigned int sp = 0, n_seen = 0, visits = 0;
 	int n = 0, ret = 0;
 
@@ -1459,8 +1503,7 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			goto err_cleanup;
 		}
 		dma_fence_unwrap_for_each(f, &iter, cur) {
-			u64 b, s;
-			unsigned int i, m;
+			unsigned int out_sp, out_steps;
 			bool signaled;
 
 			if (iter.chain && iter.chain != last_chain) {
@@ -1470,21 +1513,10 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 					ret = -ECANCELED;
 					goto err_cleanup;
 				}
-				if (dma_fence_is_chain(iter.chain)) {
-					bool overflow = false;
-
-					if (aurora_fence_seen_chain(seen, &n_seen,
-								    iter.chain,
-								    &overflow)) {
-						dma_fence_put(iter.chain);
-						break;
-					}
-					if (overflow) {
-						dma_fence_put(iter.chain);
-						dma_fence_put(cur);
-						ret = -ENOSPC;
-						goto err_cleanup;
-					}
+				if (dma_fence_is_chain(iter.chain) &&
+				    aurora_fence_seen_chain(seen, &n_seen, iter.chain)) {
+					dma_fence_put(iter.chain);
+					break;
 				}
 				last_chain = iter.chain;
 			}
@@ -1504,85 +1536,212 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			}
 			if (signaled)
 				continue;
-			/* @b is non-zero only for @f itself, a kept fence not resolved. */
-			m = aurora_out_expand(f, sub, &b, &s);
-			/* Resolve can publish an error with otherwise healthy children.
-			 * Check again after taking the snapshot under the output lock.
-			 */
-			if (m && READ_ONCE(f->error) < 0) {
-				while (m)
-					dma_fence_put(sub[--m]);
-				dma_fence_put(iter.chain);
-				dma_fence_put(cur);
-				ret = -ECANCELED;
-				goto err_cleanup;
-			}
-			if (!m) {
-				sub[0] = dma_fence_get(f);
-				m = 1;
-			}
-			for (i = 0; i < m; i++) {
-				bool nested = sub[i] != f && aurora_fence_is_container(sub[i]);
-				int j;
 
-				/* A signaled chain can still contain a failed member. */
-				signaled = !nested && aurora_shim_fence_is_signaled(sub[i]);
-				if (READ_ONCE(sub[i]->error) < 0) {
-					while (i < m)
-						dma_fence_put(sub[i++]);
-					dma_fence_put(iter.chain);
-					dma_fence_put(cur);
-					ret = -ECANCELED;
-					goto err_cleanup;
-				}
-				if (nested) {
-					if (sp >= AURORA_FENCE_STACK_MAX) {
-						while (i < m)
-							dma_fence_put(sub[i++]);
+			/*
+			 * Unwrap nested aurora_out wrappers depth-first inline so a long
+			 * cumulative dma_fence_chain of wrapped outputs never grows the
+			 * outer container stack.
+			 */
+			out_work[0] = dma_fence_get(f);
+			out_sp = 1;
+			out_steps = 0;
+
+			while (out_sp) {
+				struct dma_fence *cur_out = out_work[--out_sp];
+				u64 b, s;
+				u8 l;
+				unsigned int m;
+				int j;
+				bool merged = false;
+
+				if (cur_out != f &&
+				    (dma_fence_is_chain(cur_out) ||
+				     dma_fence_is_array(cur_out))) {
+					/* A signaled chain can still contain a failed member. */
+					if (READ_ONCE(cur_out->error) < 0 ||
+					    sp >= AURORA_FENCE_STACK_MAX) {
+						ret = READ_ONCE(cur_out->error) < 0 ?
+						      -ECANCELED : -ENOSPC;
+						dma_fence_put(cur_out);
+						while (out_sp)
+							dma_fence_put(out_work[--out_sp]);
 						dma_fence_put(iter.chain);
 						dma_fence_put(cur);
-						ret = -ENOSPC;
 						goto err_cleanup;
 					}
-					stack[sp++] = sub[i];
+					stack[sp++] = cur_out;
 					continue;
 				}
-				if (signaled) {
-					dma_fence_put(sub[i]);
+
+				if (cur_out != f) {
+					bool sub_sig = aurora_shim_fence_is_signaled(cur_out);
+
+					if (READ_ONCE(cur_out->error) < 0) {
+						dma_fence_put(cur_out);
+						while (out_sp)
+							dma_fence_put(out_work[--out_sp]);
+						dma_fence_put(iter.chain);
+						dma_fence_put(cur);
+						ret = -ECANCELED;
+						goto err_cleanup;
+					}
+					if (sub_sig) {
+						dma_fence_put(cur_out);
+						continue;
+					}
+				}
+
+				/* @b is non-zero only for an unresolved kept aurora_out. */
+				m = aurora_out_expand(cur_out, sub, &b, &l, &s);
+				if (m) {
+					int f_err = READ_ONCE(cur_out->error);
+
+					out_steps++;
+					if (f_err < 0 ||
+					    out_steps > AURORA_FENCE_OUT_STEPS_MAX ||
+					    out_sp + m > AURORA_FENCE_OUT_WORK_MAX) {
+						ret = f_err < 0 ? -ECANCELED : -ENOSPC;
+						while (m)
+							dma_fence_put(sub[--m]);
+						dma_fence_put(cur_out);
+						while (out_sp)
+							dma_fence_put(out_work[--out_sp]);
+						dma_fence_put(iter.chain);
+						dma_fence_put(cur);
+						goto err_cleanup;
+					}
+					dma_fence_put(cur_out);
+					while (m)
+						out_work[out_sp++] = sub[--m];
 					continue;
 				}
+
+				/* Leaf or unresolved kept aurora_out: re-check signaled/error. */
+				if (!b) {
+					bool sig_now = aurora_shim_fence_is_signaled(cur_out);
+
+					if (READ_ONCE(cur_out->error) < 0) {
+						dma_fence_put(cur_out);
+						while (out_sp)
+							dma_fence_put(out_work[--out_sp]);
+						dma_fence_put(iter.chain);
+						dma_fence_put(cur);
+						ret = -ECANCELED;
+						goto err_cleanup;
+					}
+					if (sig_now) {
+						dma_fence_put(cur_out);
+						continue;
+					}
+				}
+
 				for (j = 0; j < n; j++) {
-					if (out[j] == sub[i])
-						break;
-					if (b && backlog[j] == b) {
-						if (s > seq[j]) {
-							swap(out[j], sub[i]);
-							seq[j] = s;
-						}
+					if (out[j] == cur_out) {
+						merged = true;
 						break;
 					}
-					if (sub[i]->context &&
-					    out[j]->context == sub[i]->context) {
-						if (dma_fence_is_later(sub[i], out[j]))
-							swap(out[j], sub[i]);
+					if (b && aurora_kept_backlog_dominates(
+							 b, l, s, backlog[j],
+							 bl_lanes[j], seq[j])) {
+						merged = true;
+						break;
+					}
+					if (!b && !backlog[j] && cur_out->context &&
+					    out[j]->context == cur_out->context) {
+						if (dma_fence_is_later(cur_out, out[j]))
+							swap(out[j], cur_out);
+						merged = true;
 						break;
 					}
 				}
-				if (j < n) {
-					dma_fence_put(sub[i]);
+				if (!merged && b &&
+				    aurora_kept_backlog_pair_covered(b, l, s, backlog,
+								     bl_lanes, seq, n))
+					merged = true;
+				if (merged) {
+					dma_fence_put(cur_out);
 					continue;
 				}
+
+				if (b) {
+					int dst = 0;
+					bool replaced = false;
+
+					for (j = 0; j < n; j++) {
+						if (aurora_kept_backlog_dominates(
+								backlog[j], bl_lanes[j],
+								seq[j], b, l, s)) {
+							dma_fence_put(out[j]);
+							if (!replaced) {
+								out[dst] = cur_out;
+								backlog[dst] = b;
+								bl_lanes[dst] = l;
+								seq[dst] = s;
+								dst++;
+								replaced = true;
+							}
+						} else {
+							if (dst != j) {
+								out[dst] = out[j];
+								backlog[dst] = backlog[j];
+								bl_lanes[dst] = bl_lanes[j];
+								seq[dst] = seq[j];
+							}
+							dst++;
+						}
+					}
+					n = dst;
+					if (replaced)
+						continue;
+
+					if (l == 0x1 || l == 0x2) {
+						u8 other = l ^ 0x3;
+						bool replaced_both = false;
+
+						for (j = 0; j < n; j++) {
+							int k;
+							bool has_other = false;
+
+							if (backlog[j] != b ||
+							    bl_lanes[j] != 0x3 ||
+							    seq[j] >= s)
+								continue;
+							for (k = 0; k < n; k++) {
+								if (backlog[k] == b &&
+								    bl_lanes[k] == other &&
+								    seq[k] > seq[j]) {
+									has_other = true;
+									break;
+								}
+							}
+							if (has_other) {
+								dma_fence_put(out[j]);
+								out[j] = cur_out;
+								backlog[j] = b;
+								bl_lanes[j] = l;
+								seq[j] = s;
+								replaced_both = true;
+								break;
+							}
+						}
+						if (replaced_both)
+							continue;
+					}
+				}
+
 				if (n == capacity) {
-					while (i < m)
-						dma_fence_put(sub[i++]);
+					dma_fence_put(cur_out);
+					while (out_sp)
+						dma_fence_put(out_work[--out_sp]);
 					dma_fence_put(iter.chain);
 					dma_fence_put(cur);
 					ret = -ENOSPC;
 					goto err_cleanup;
 				}
 				backlog[n] = b;
+				bl_lanes[n] = l;
 				seq[n] = s;
-				out[n++] = sub[i];
+				out[n++] = cur_out;
 			}
 		}
 		dma_fence_put(cur);
