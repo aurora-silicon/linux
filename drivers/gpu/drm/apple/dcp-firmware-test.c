@@ -1689,6 +1689,13 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* T8142 on its H17P 26.x firmware: H17G, alpha only, no property. */
 		{ "t8142", &apple_dcp_hw_t8142, DCP_IOMFB_METHODS_H17G,
 		  DCP_FIRMWARE_H17P, NULL, true, true, 0 },
+		/* T8142 external: keeps XRGB offered, sends opaque-X on 27.2. */
+		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.2.0",
+		  false, true, 0x4f },
+		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.0.0",
+		  false, true, 0 },
+		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.3.0",
+		  false, true, 0 },
 		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.2.0", true, true, 0x4f },
 		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.0.0", true, true, 0 },
 		/* T6041 on its desktop 26.x firmware: neither. */

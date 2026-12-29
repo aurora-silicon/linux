@@ -283,7 +283,10 @@ static void dcp_s2r_t8103_dcpext_wake_order(struct kunit *test)
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103_dcpext);
 
 	ctx->dcp->ext_idle_domains_off = true;
+	atomic_set(&ctx->dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
 	KUNIT_ASSERT_EQ(test, dcp_s2r_ext_start(ctx->dcp, true), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->dcp->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_READY);
 	KUNIT_EXPECT_FALSE(test, ctx->dcp->ext_idle_domains_off);
 	KUNIT_EXPECT_EQ(test, ctx->nops, 5U);
 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_GAPF);
@@ -341,6 +344,32 @@ static void dcp_s2r_t8103_warm_restart_wake_order(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_WARM_RTKIT_BOOT);
 	KUNIT_EXPECT_EQ(test, ctx->dcp_streams, dcp_s2r_t8103.dcp_streams);
 	KUNIT_EXPECT_EQ(test, ctx->disp_streams, dcp_s2r_t8103.disp_streams);
+}
+
+/*
+ * T8142 DCPExt on firmware 27.2 sends the opaque-X property (0x4f); restarting
+ * its firmware in dcp_s2r_ext_start() drops that state so it is sent again.
+ * Pipes without opaque-X (T8103) leave opaque_x_state untouched.
+ */
+static void dcp_s2r_t8142_dcpext_wake_resets_opaque_x(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8142_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp_set_xrgb_alpha(dcp, dcp->fw_compat);
+	KUNIT_ASSERT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_ext_start(dcp, true), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_WAITING);
+
+	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_ext_start(dcp, false), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_WAITING);
 }
 
 /*
@@ -2322,6 +2351,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),
+	KUNIT_CASE(dcp_s2r_t8142_dcpext_wake_resets_opaque_x),
 	KUNIT_CASE(dcp_s2r_t8142_dcpext_stop_rearms_hpd_ready),
 	KUNIT_CASE(dcp_s2r_t8140_retained_ext_stop_unchanged),
 	KUNIT_CASE(dcp_s2r_quiesce_refused_idle_no_retry),
