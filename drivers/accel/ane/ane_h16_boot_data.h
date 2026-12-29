@@ -907,10 +907,35 @@ static const struct ane_h16_preload_rule ane_h15_preload_26b123_t6031 = {
 	},
 };
 
+/*
+ * 14-core M3 Max (T6034, J514m/J516m) 27.2 (26B123) preload: the T6031
+ * nodes and layout (TEXT 0xc8000, DATA 0x2a4000, the same patchbay cells
+ * at the same offsets), but its own build, as for its AVE.
+ */
+static const struct ane_h16_preload_rule ane_h15_preload_26b123_t6034 = {
+	.cells = ane_h15_patchbay_26b123_t6031,
+	.cell_count = ARRAY_SIZE(ane_h15_patchbay_26b123_t6031),
+	.zero_start = 0x2a4000,
+	.zero_end = 0x2a4000,
+	.text_size = 0xc8000,
+	.data_size = 0x2a4000,
+	.digest = {
+		0x30, 0x47, 0x2f, 0x50, 0xb1, 0x61, 0x99, 0x72,
+		0x15, 0x08, 0x68, 0x15, 0x9b, 0x50, 0xff, 0x56,
+		0x9c, 0xbf, 0xc4, 0x0f, 0xc6, 0xc6, 0x43, 0x98,
+		0xf9, 0xf0, 0x8d, 0x43, 0xc2, 0x15, 0xf9, 0x16,
+	},
+};
+
 static const struct ane_h16_profile ane_t6031_profiles_26b123[] __maybe_unused = {
 	{
 		.identity = "H15 T6031 27.2 26B123",
 		.preload = &ane_h15_preload_26b123_t6031,
+		.build = &ane_h15_build_t8122_26b123,
+	},
+	{
+		.identity = "H15 T6034 27.2 26B123",
+		.preload = &ane_h15_preload_26b123_t6034,
 		.build = &ane_h15_build_t8122_26b123,
 	},
 };
