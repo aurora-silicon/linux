@@ -129,6 +129,12 @@ void mt_bss_presence(struct mt7932 *m, const struct mt7932_event *event)
 		m->bss_absent_ms += jiffies_to_msecs(jiffies - m->bss_absent_since);
 	}
 	spin_lock_irqsave(&m->data_lock, flags);
+	/* With the window full, the time away doesn't count as time without progress. */
+	if (m->bss_absent && !body[1] && !mt_data_room_locked(m)) {
+		m->tx_progress += jiffies - m->bss_absent_since;
+		if (time_after(m->tx_progress, jiffies))
+			m->tx_progress = jiffies;
+	}
 	m->bss_absent = !!body[1];
 	m->bss_quota = body[2];
 	if (!mt_bss_tx_allowed(m)) {
