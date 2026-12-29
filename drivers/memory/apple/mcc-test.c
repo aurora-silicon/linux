@@ -10,6 +10,7 @@
 struct apple_mcc_test {
 	struct apple_mcc mcc;
 	unsigned int reject_plane;
+	unsigned int stuck_flush_plane;
 	unsigned long attempted;
 	unsigned long disabled;
 	unsigned long flushed;
@@ -163,8 +164,16 @@ static void apple_mcc_test_write(struct apple_mcc *mcc, unsigned int plane,
 	}
 	if (offset == MCC_CACHE_FLUSH) {
 		ctx->flushed |= BIT(plane);
-		/* Model a cache whose flush completes immediately. */
-		val = 0;
+		/* Model a cache whose flush completes unless injected as stuck. */
+		if (plane != ctx->stuck_flush_plane)
+			val = 0;
+	}
+	if (offset == MCC_CACHE_WAYS) {
+		writel(val, mcc->planes[plane] + offset);
+		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, val) |
+		       FIELD_PREP(MCC_CACHE_TAGS_POWERED, val),
+		       mcc->planes[plane] + MCC_CACHE_POWER);
+		return;
 	}
 	writel(val, mcc->planes[plane] + offset);
 }
@@ -182,6 +191,7 @@ static struct apple_mcc_test *apple_mcc_test_alloc(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
 	mcc->nr_planes = 3;
 	ctx->reject_plane = MCC_MAX_PLANES;
+	ctx->stuck_flush_plane = MCC_MAX_PLANES;
 	for (i = 0; i < mcc->nr_planes; i++) {
 		void *plane;
 
@@ -1396,6 +1406,117 @@ static void apple_mcc_test_map_dcs_ctl(struct kunit *test)
 	dev->of_node = NULL;
 }
 
+static void apple_mcc_test_flush_timeout_refuses_sleep(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	unsigned int saved_flags = pm_suspend_global_flags;
+	suspend_state_t saved_target = pm_suspend_target_state;
+	struct apple_mcc_test *ctx = apple_mcc_test_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	unsigned int i;
+
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->ways_off = apple_mcc_ways_off_hw.ways_off;
+	mcc->ways = 16;
+	for (i = 0; i < mcc->nr_planes; i++) {
+		writel(16, mcc->planes[i] + MCC_CACHE_WAYS);
+		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 16) |
+		       FIELD_PREP(MCC_CACHE_TAGS_POWERED, 16),
+		       mcc->planes[i] + MCC_CACHE_POWER);
+	}
+	KUNIT_ASSERT_EQ(test, apple_mcc_enable(mcc), 0);
+	mcc->enabled = true;
+
+	/*
+	 * A flush timeout refuses deep sleep, leaves cache ways powered, and
+	 * re-enables allocation on every plane whose flush completed.
+	 */
+	ctx->stuck_flush_plane = 1;
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_EQ(test, readl(mcc->planes[0] + MCC_ALLOC_DISABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(mcc->planes[1] + MCC_ALLOC_DISABLE), 1U);
+	KUNIT_EXPECT_EQ(test, readl(mcc->planes[2] + MCC_ALLOC_DISABLE), 0U);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_CACHE_WAYS), 16U);
+
+	/* Once the stuck plane flushes cleanly, deep sleep proceeds. */
+	ctx->stuck_flush_plane = MCC_MAX_PLANES;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	KUNIT_EXPECT_TRUE(test, mcc->sleep_disabled);
+	for (i = 0; i < mcc->nr_planes; i++) {
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_CACHE_WAYS), 0U);
+	}
+
+	pm_suspend_global_flags = saved_flags;
+	pm_suspend_target_state = saved_target;
+#endif
+}
+
+static void apple_mcc_test_boot_dma_lost_flush_timeout(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	unsigned int saved_flags = pm_suspend_global_flags;
+	suspend_state_t saved_target = pm_suspend_target_state;
+#endif
+	struct apple_mcc_test *ctx = apple_mcc_test_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	unsigned int i;
+
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->ways_off = apple_mcc_ways_off_hw.ways_off;
+	mcc->ways = 16;
+	for (i = 0; i < mcc->nr_planes; i++) {
+		writel(16, mcc->planes[i] + MCC_CACHE_WAYS);
+		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 16) |
+		       FIELD_PREP(MCC_CACHE_TAGS_POWERED, 16),
+		       mcc->planes[i] + MCC_CACHE_POWER);
+	}
+	KUNIT_ASSERT_EQ(test, apple_mcc_enable(mcc), 0);
+	mcc->enabled = true;
+
+	/*
+	 * A flush timeout on boot-DMA detach must still mark allocation
+	 * permanently off so a later sleep/wake or hibernation restore never
+	 * re-enables allocation with unowned boot DMA.
+	 */
+	ctx->stuck_flush_plane = 1;
+	apple_mcc_boot_dma_lost(&mcc->boot_dma);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+
+	ctx->stuck_flush_plane = MCC_MAX_PLANES;
+#ifdef CONFIG_SUSPEND
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+
+	pm_suspend_global_flags = saved_flags;
+	pm_suspend_target_state = saved_target;
+#endif
+
+#ifdef CONFIG_HIBERNATION
+	kunit_activate_static_stub(test, apple_mcc_restored_cold,
+				   apple_mcc_test_restored_cold);
+	ctx->restored_cold = 1;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+#endif
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
@@ -1414,6 +1535,8 @@ static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_t6031_planes),
 	KUNIT_CASE(apple_mcc_test_t8103_rmw_restore),
 	KUNIT_CASE(apple_mcc_test_turn_off_and_boot_dma_lost),
+	KUNIT_CASE(apple_mcc_test_flush_timeout_refuses_sleep),
+	KUNIT_CASE(apple_mcc_test_boot_dma_lost_flush_timeout),
 	{}
 };
 

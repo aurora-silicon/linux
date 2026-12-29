@@ -359,7 +359,8 @@ h = SRC.index('struct apple_mcc_hw {')
 a = SRC.index('struct apple_mcc {')
 HWDATA = SRC[h:a]
 MSTRUCT = SRC[a:SRC.index('\n};\n', a) + 4]
-PMCODE = ''.join(function(n) for n in ('apple_mcc_turn_off', 'apple_mcc_boot_dma_lost',
+PMCODE = ''.join(function(n) for n in ('apple_mcc_ways_match',
+                                       'apple_mcc_turn_off', 'apple_mcc_boot_dma_lost',
                                        'apple_mcc_suspend_locked', 'apple_mcc_resume_locked',
                                        'apple_mcc_suspend_noirq', 'apple_mcc_resume_noirq'))
 CLEAR = '\tmcc->sleep_disabled = false;\n}'
@@ -370,14 +371,20 @@ MPRE = r"""
 #define __iomem
 #define MCC_MAX_PLANES 64
 #define MCC_MAX_DCS_CH 8
+#define MCC_ALLOC_DISABLE 0x82c
 #define MCC_CACHE_WAYS 0x2800
+#define MCC_CACHE_FLUSH 0x2844
+#define MCC_CACHE_FLUSH_BUSY (1U << 0)
 #define T8103_DCS_NCHAN 8
 #define FIELD_GET(m, v) (v)
 #define dev_warn(...) ((void)0)
 #define dev_info(...) ((void)0)
 typedef uint64_t resource_size_t;
-static u32 readl(void *p) { return 0; }
+static u32 readl(void *p) { return p ? *(u32 *)p : 0; }
 static bool alloc_on;
+static int quiesce_ret;
+static unsigned int set_ways_calls;
+static u32 last_set_ways;
 enum { PM_SUSPEND_ON, PM_SUSPEND_TO_IDLE, PM_SUSPEND_MEM };
 static int pm_suspend_target_state = PM_SUSPEND_MEM;
 static bool suspend_via_fw = true;
@@ -385,18 +392,39 @@ static bool pm_suspend_via_firmware(void) { return suspend_via_fw; }
 """ + HWDATA + MSTRUCT + r"""
 static void *drvdata;
 static void *dev_get_drvdata(struct device *d) { return drvdata; }
-static void apple_mcc_quiesce(struct apple_mcc *mcc)
+static void apple_mcc_writel(struct apple_mcc *mcc, unsigned int plane, u32 val, u32 offset)
 {
+	if (mcc->planes[plane])
+		((u32 *)mcc->planes[plane])[offset / 4] = val;
+	if (offset == MCC_ALLOC_DISABLE && !val)
+		alloc_on = true;
+}
+static int apple_mcc_quiesce(struct apple_mcc *mcc)
+{
+	unsigned int i;
+
 	assert(locked);
 	if (!mcc->enabled || mcc->retained)
-		return;
+		return 0;
+	for (i = 0; i < mcc->nr_planes; i++) {
+		if (mcc->planes[i])
+			((u32 *)mcc->planes[i])[MCC_ALLOC_DISABLE / 4] = 1;
+	}
 	alloc_on = false;
+	if (quiesce_ret)
+		return quiesce_ret;
 	mcc->enabled = false;
+	return 0;
 }
 static int apple_mcc_disable_t8132(struct apple_mcc *mcc) { alloc_on = false; return 0; }
 static int apple_mcc_enable(struct apple_mcc *mcc) { assert(locked); alloc_on = true; return 0; }
 static int apple_mcc_enable_t8132(struct apple_mcc *mcc) { alloc_on = true; return 0; }
-static int apple_mcc_set_ways(struct apple_mcc *mcc, u32 ways) { return 0; }
+static int apple_mcc_set_ways(struct apple_mcc *mcc, u32 ways)
+{
+	set_ways_calls++;
+	last_set_ways = ways;
+	return 0;
+}
 static int t8103_slc_off_calls, t8103_slc_on_calls, t8103_lp_calls;
 static int apple_mcc_t8103_slc_off(struct apple_mcc *mcc)
 {
@@ -423,6 +451,8 @@ static struct apple_mcc m;
 
 static void probe(void)
 {
+	if (m.boot_dma.link.next)
+		apple_mcc_boot_dma_unregister(&m.boot_dma);
 	m = (struct apple_mcc){ .dev = &pdev, .enabled = true };
 	INIT_LIST_HEAD(&m.boot_dma.link);
 	m.boot_dma.dev = &pdev;
@@ -539,6 +569,55 @@ int main(void)
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled && !m.s2idle_disabled);
 	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	assert(!locked);
+
+	/* Flush timeout refuses sleep without powering off ways; all planes checked on wake. */
+	{
+		static u32 plane_regs[2][0x3000 / 4];
+
+		probe();
+		m.ways_off = apple_mcc_ways_off_hw.ways_off;
+		m.ways = 16;
+		m.nr_planes = 2;
+		m.planes[0] = plane_regs[0];
+		m.planes[1] = plane_regs[1];
+		plane_regs[0][MCC_ALLOC_DISABLE / 4] = 0;
+		plane_regs[1][MCC_ALLOC_DISABLE / 4] = 0;
+		plane_regs[0][MCC_CACHE_WAYS / 4] = 16;
+		plane_regs[1][MCC_CACHE_WAYS / 4] = 0;
+		plane_regs[0][MCC_CACHE_FLUSH / 4] = 0;
+		plane_regs[1][MCC_CACHE_FLUSH / 4] = MCC_CACHE_FLUSH_BUSY;
+		suspend_via_fw = true;
+		pm_suspend_target_state = PM_SUSPEND_MEM;
+		set_ways_calls = 0;
+		quiesce_ret = -ETIMEDOUT;
+		assert(apple_mcc_suspend_noirq(&pdev) == -ETIMEDOUT && alloc_on && m.enabled && !m.sleep_disabled);
+		assert(plane_regs[0][MCC_ALLOC_DISABLE / 4] == 0 && plane_regs[1][MCC_ALLOC_DISABLE / 4] == 1);
+		assert(set_ways_calls == 0);
+		plane_regs[1][MCC_CACHE_FLUSH / 4] = 0;
+		quiesce_ret = 0;
+		assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on && m.sleep_disabled);
+		assert(plane_regs[0][MCC_ALLOC_DISABLE / 4] == 1 && plane_regs[1][MCC_ALLOC_DISABLE / 4] == 1);
+		assert(set_ways_calls == 1 && last_set_ways == 0);
+		assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled);
+		assert(set_ways_calls == 2 && last_set_ways == 16);
+
+		/* A flush timeout during boot-DMA detach still turns allocation off for good. */
+		assert(apple_mcc_boot_scanout_reserve(&pdcp) == 0);
+		probe();
+		m.nr_planes = 2;
+		m.planes[0] = plane_regs[0];
+		m.planes[1] = plane_regs[1];
+		plane_regs[0][MCC_ALLOC_DISABLE / 4] = 0;
+		plane_regs[1][MCC_ALLOC_DISABLE / 4] = 0;
+		quiesce_ret = -ETIMEDOUT;
+		detach(&pdcp);
+		assert(!m.enabled && !alloc_on && list_empty(&m.boot_dma.link));
+		assert(plane_regs[0][MCC_ALLOC_DISABLE / 4] == 1 && plane_regs[1][MCC_ALLOC_DISABLE / 4] == 1);
+		quiesce_ret = 0;
+		assert(apple_mcc_suspend_noirq(&pdev) == 0 && !m.sleep_disabled);
+		assert(apple_mcc_resume_noirq(&pdev) == 0 && !alloc_on && !m.enabled);
+	}
 	assert(!locked);
 	return 0;
 }

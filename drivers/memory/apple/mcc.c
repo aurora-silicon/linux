@@ -457,9 +457,10 @@ static bool apple_mcc_plane_ready(struct apple_mcc *mcc, unsigned int plane)
 }
 
 /* Stop allocating on the first @count planes, then write back and invalidate them. */
-static void apple_mcc_disable_planes(struct apple_mcc *mcc, unsigned int count)
+static int apple_mcc_disable_planes(struct apple_mcc *mcc, unsigned int count)
 {
 	unsigned int i;
+	int ret = 0;
 	u32 val;
 
 	for (i = 0; i < count; i++) {
@@ -467,11 +468,28 @@ static void apple_mcc_disable_planes(struct apple_mcc *mcc, unsigned int count)
 		apple_mcc_writel(mcc, i, 1, MCC_CACHE_FLUSH);
 	}
 
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count; i++) {
 		if (readl_poll_timeout_atomic(mcc->planes[i] + MCC_CACHE_FLUSH, val,
 					      !(val & MCC_CACHE_FLUSH_BUSY), 10,
-					      MCC_FLUSH_TIMEOUT_US))
+					      MCC_FLUSH_TIMEOUT_US)) {
 			dev_err(mcc->dev, "plane %u flush timed out\n", i);
+			ret = -ETIMEDOUT;
+		}
+	}
+
+	return ret;
+}
+
+static bool apple_mcc_ways_match(struct apple_mcc *mcc, u32 ways)
+{
+	unsigned int i;
+
+	for (i = 0; i < mcc->nr_planes; i++) {
+		if (FIELD_GET(MCC_CACHE_WAYS_ENABLED,
+			      readl(mcc->planes[i] + MCC_CACHE_WAYS)) != ways)
+			return false;
+	}
+	return true;
 }
 
 /*
@@ -527,13 +545,18 @@ static int apple_mcc_enable(struct apple_mcc *mcc)
 	return 0;
 }
 
-static void apple_mcc_quiesce(struct apple_mcc *mcc)
+static int apple_mcc_quiesce(struct apple_mcc *mcc)
 {
-	if (!mcc->enabled || mcc->retained)
-		return;
+	int ret;
 
-	apple_mcc_disable_planes(mcc, mcc->nr_planes);
+	if (!mcc->enabled || mcc->retained)
+		return 0;
+
+	ret = apple_mcc_disable_planes(mcc, mcc->nr_planes);
+	if (ret)
+		return ret;
 	mcc->enabled = false;
+	return 0;
 }
 
 /* Turn allocation off for good: removal, or a boot DMA node detached. */
@@ -550,7 +573,9 @@ static void apple_mcc_turn_off(struct apple_mcc *mcc)
 		mcc->enabled = false;
 		return;
 	}
+	/* Off for good, even if the write-back timed out. */
 	apple_mcc_quiesce(mcc);
+	mcc->enabled = false;
 }
 
 /*
@@ -1059,6 +1084,7 @@ static void apple_mcc_shutdown(struct platform_device *pdev)
 	apple_mcc_boot_dma_lock();
 	apple_mcc_dcs_pg_restore(mcc);
 	apple_mcc_quiesce(mcc);
+	mcc->enabled = false;
 	apple_mcc_boot_dma_unlock();
 }
 
@@ -1071,6 +1097,7 @@ static int apple_mcc_suspend_locked(struct device *dev)
 {
 	struct apple_mcc *mcc = dev_get_drvdata(dev);
 	bool via_fw = pm_suspend_via_firmware();
+	bool dcs_was_active;
 	bool s2idle_slc;
 	int ret;
 
@@ -1087,10 +1114,9 @@ static int apple_mcc_suspend_locked(struct device *dev)
 		     pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
 	if (!via_fw && !s2idle_slc)
 		return 0;
+	dcs_was_active = via_fw && mcc->dcs_pg_active;
 	/* T8132's cache is written back even if probe left it alone: nothing else does. */
 	if (mcc->retained) {
-		bool dcs_was_active = via_fw && mcc->dcs_pg_active;
-
 		if (dcs_was_active)
 			apple_mcc_dcs_pg_restore(mcc);
 		ret = apple_mcc_disable_t8132(mcc);
@@ -1105,13 +1131,26 @@ static int apple_mcc_suspend_locked(struct device *dev)
 		mcc->enabled = false;
 		return 0;
 	}
-	if (via_fw && mcc->dcs_pg_active) {
+	if (dcs_was_active)
 		apple_mcc_dcs_pg_restore(mcc);
-		mcc->dcs_pg_sleep_restored = true;
-	}
-	if (!mcc->enabled)
+	if (!mcc->enabled) {
+		mcc->dcs_pg_sleep_restored = dcs_was_active;
 		return 0;
-	apple_mcc_quiesce(mcc);
+	}
+	ret = apple_mcc_quiesce(mcc);
+	if (ret) {
+		unsigned int i;
+
+		for (i = 0; i < mcc->nr_planes; i++) {
+			if (!(readl(mcc->planes[i] + MCC_CACHE_FLUSH) &
+			      MCC_CACHE_FLUSH_BUSY))
+				apple_mcc_writel(mcc, i, 0, MCC_ALLOC_DISABLE);
+		}
+		if (dcs_was_active)
+			apple_mcc_dcs_pg_enable(mcc, false);
+		return ret;
+	}
+	mcc->dcs_pg_sleep_restored = dcs_was_active;
 	/*
 	 * T8142 and T6041 have no skip-mcc-off-to-s2r (T8140's J700 does), so the ways are turned
 	 * off before the sleep: way count 0. The flush above (the kext's own cacheFlush) has
@@ -1154,8 +1193,7 @@ static int apple_mcc_resume_locked(struct device *dev)
 		goto restore_dcs;
 	mcc->sleep_disabled = false;
 	/* The way count the boot set, back (it reads 0 after the power loss, or after the above). */
-	if (mcc->ways_off && mcc->ways &&
-	    FIELD_GET(MCC_CACHE_WAYS_ENABLED, readl(mcc->planes[0] + MCC_CACHE_WAYS)) != mcc->ways)
+	if (mcc->ways_off && mcc->ways && !apple_mcc_ways_match(mcc, mcc->ways))
 		apple_mcc_set_ways(mcc, mcc->ways);
 	/* Only a performance setting: a cache not ready after the wake stays off. */
 	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
@@ -1220,9 +1258,7 @@ static int apple_mcc_restore_noirq(struct device *dev)
 		return 0;
 	}
 	if (mcc->enabled) {
-		if (mcc->ways_off && mcc->ways &&
-		    FIELD_GET(MCC_CACHE_WAYS_ENABLED,
-			      readl(mcc->planes[0] + MCC_CACHE_WAYS)) != mcc->ways)
+		if (mcc->ways_off && mcc->ways && !apple_mcc_ways_match(mcc, mcc->ways))
 			apple_mcc_set_ways(mcc, mcc->ways);
 		ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
 		mcc->enabled = !ret;
