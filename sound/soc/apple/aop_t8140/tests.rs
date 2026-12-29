@@ -10,7 +10,7 @@ use kernel::{bindings, prelude::*};
 
 use super::{
     copy_str,
-    power::{power_up_with_fallback, ServiceUsers},
+    power::{has_legacy_admac_pds, power_up_with_fallback, ServiceUsers},
     protocol::{
         le_u32, le_u64, producer_cursor_matches, producer_position, ProducerReportError,
         LPAI_FRAME_BYTES, LPAI_PERIOD_BYTES, REPORT_MIN_LEN, RING_BYTES,
@@ -296,7 +296,7 @@ mod parser_tests {
         assert!(raised);
 
         let mut raised_err = false;
-        let res = power_up_with_fallback(
+        let res: Result = power_up_with_fallback(
             || Err(ETIMEDOUT),
             || {
                 raised_err = true;
@@ -382,5 +382,14 @@ mod parser_tests {
             Ok(true)
         );
         assert_eq!(raises.get(), 3);
+    }
+
+    #[test]
+    fn legacy_admac_pds_detected_when_any_optional_slot_missing() {
+        assert!(!has_legacy_admac_pds(true, true, true));
+        assert!(has_legacy_admac_pds(false, false, false));
+        assert!(has_legacy_admac_pds(false, true, true));
+        assert!(has_legacy_admac_pds(true, false, true));
+        assert!(has_legacy_admac_pds(true, true, false));
     }
 }

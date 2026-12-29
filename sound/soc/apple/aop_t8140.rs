@@ -466,6 +466,12 @@ impl SndSocT8140AopDriver {
         self.data.sleep_stop_streams();
     }
 
+    /// After system wake: restore any sleep-driver-owned leaf power domains
+    /// whose stream remained open across sleep.
+    pub(crate) fn sleep_restore(&self) {
+        self.data.sleep_restore();
+    }
+
     /// Undo probe: stop the reports, unregister the ASoC component and free
     /// the card (which closes every stream, releasing its channel and power
     /// references), then return lpai to idle.  Runs from unbind, and again
@@ -568,6 +574,13 @@ impl SndSocT8140AopDriver {
         }
         let [pd_mca1, pd_mca0, pd_tx0, pd_leap_mca, pd_rx0, pd_base_ns, pd_leap_ns, pd_leap_s] =
             pds;
+        if power::has_legacy_admac_pds(
+            pd_base_ns.is_some(),
+            pd_leap_ns.is_some(),
+            pd_leap_s.is_some(),
+        ) {
+            power::mark_legacy_admac_sleep_driver_owned(&dev)?;
+        }
 
         let fwnode = pdev.as_ref().fwnode().ok_or(ENOENT)?;
         let mic = MicLid::new()?;

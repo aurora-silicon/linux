@@ -14,7 +14,6 @@ use core::{
 use crate::aop_spkr::{dmaengine_hw, PCM_PERIOD_BYTES_MIN};
 use kernel::{
     bindings,
-    error::from_err_ptr,
     prelude::*,
     sync::{
         atomic::Relaxed,
@@ -26,6 +25,7 @@ use kernel::{
 
 use super::{
     mic_pcm::pcm_open_dmaengine,
+    power::{close_pcm_chan_and_suspend, release_dma_chan_and_suspend},
     speaker::{
         spkr_f32_bits, spkr_gain_q31, REG_SPKR_FULL_SCALE, REG_SPKR_VOLUME, SPKR_BUFFER_MAX,
         SPKR_VOLUME_MAX, SPKR_VOLUME_TLV,
@@ -178,26 +178,9 @@ unsafe extern "C" fn asoc_pcm_open(
     let Some(name) = FE_DMA_NAMES[fe][usize::from(!playback)] else {
         return ENODEV.to_errno();
     };
-    if let Err(e) = data.fe_open_power(fe, playback) {
-        return e.to_errno();
-    }
-    // SAFETY: the platform device is live and the channel name is
-    // NUL-terminated.
-    let chan = match from_err_ptr(unsafe {
-        bindings::dma_request_chan(data.dev.as_raw(), name.as_char_ptr())
-    }) {
+    let chan = match data.fe_open_chan(fe, playback, name) {
         Ok(chan) => chan,
-        Err(e) => {
-            dev_err!(
-                data.dev,
-                "front-end {}: DMA channel {:?} unavailable: {:?}\n",
-                fe,
-                name,
-                e
-            );
-            data.fe_close_power(fe, playback);
-            return e.to_errno();
-        }
+        Err(e) => return e.to_errno(),
     };
     let mut hw = dmaengine_hw();
     let mut formats = u64::MAX;
@@ -212,12 +195,9 @@ unsafe extern "C" fn asoc_pcm_open(
     let ret = pcm_open_dmaengine(substream, chan, hw, formats);
     if ret < 0 {
         // SAFETY: `chan` was requested above and is not attached to the
-        // substream when the open failed; mark it lost in case
-        // `fe_close_power` idles the service and AOP gates the fabric.
-        unsafe {
-            bindings::apple_admac_chan_lost(chan);
-            bindings::dma_release_channel(chan);
-        }
+        // substream when the open failed; suspend its ADMAC synchronously
+        // before `fe_close_power` idles the service and AOP gates the fabric.
+        unsafe { release_dma_chan_and_suspend(chan) };
         data.fe_close_power(fe, playback);
     }
     ret
@@ -242,15 +222,9 @@ unsafe extern "C" fn asoc_pcm_close(
         return 0;
     }
     // SAFETY: the substream is live and its dmaengine runtime was set up by
-    // `snd_dmaengine_pcm_open` in `asoc_pcm_open`.
-    let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
-    if !chan.is_null() {
-        // SAFETY: the channel is stopped in close and may lose state when AOP
-        // powers down the audio fabric on `idle`.
-        unsafe { bindings::apple_admac_chan_lost(chan) };
-    }
-    // SAFETY: as above.
-    let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
+    // `snd_dmaengine_pcm_open` in `asoc_pcm_open`; suspend its ADMAC
+    // synchronously before `fe_close_power` idles the service.
+    let ret = unsafe { close_pcm_chan_and_suspend(substream) };
     // SAFETY: as for `rtd_is_be`.
     if let Some(fe) = unsafe { fe_index(rtd) } {
         // SAFETY: the substream is live for the duration of the op.
@@ -322,7 +296,20 @@ unsafe extern "C" fn asoc_pcm_prepare(
     // `snd_soc_pcm_runtime` of one of this component's links.
     let rtd = unsafe { substream_rtd(substream) };
     // SAFETY: as above.
-    if unsafe { rtd_is_be(rtd) } || unsafe { fe_index(rtd) } != Some(FE_SPKR) {
+    if unsafe { rtd_is_be(rtd) } {
+        return 0;
+    }
+    // SAFETY: the substream is live and its dmaengine runtime was set up by
+    // `snd_dmaengine_pcm_open` in `asoc_pcm_open`.
+    let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+    if !chan.is_null() {
+        // SAFETY: ALSA calls prepare with the stream stopped; mark the channel
+        // lost so apple-admac reprograms carveout and config if a system sleep
+        // power-gated its ADMAC leaf domain while the stream remained open.
+        unsafe { bindings::apple_admac_chan_lost(chan) };
+    }
+    // SAFETY: as above.
+    if unsafe { fe_index(rtd) } != Some(FE_SPKR) {
         return 0;
     }
     // SAFETY: ALSA calls this op with a live substream; its runtime and DMA

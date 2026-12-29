@@ -13,7 +13,6 @@ use core::{
 use crate::aop_spkr::dmaengine_hw;
 use kernel::{
     bindings,
-    error::from_err_ptr,
     prelude::*,
     soc::apple::aop::{
         ReportListener,
@@ -33,6 +32,7 @@ use kernel::{
 };
 
 use super::{
+    power::{close_pcm_chan_and_suspend, release_dma_chan_and_suspend},
     protocol::{
         producer_cursor_matches, producer_position, ProducerReportError, HPAI_CHANNELS, HPAI_RATE,
         LPAI_CHANNELS, LPAI_FRAME_BYTES, LPAI_PERIODS_MAX, LPAI_PERIOD_BYTES, LPAI_RATE,
@@ -371,20 +371,9 @@ unsafe extern "C" fn lpai_pcm_pointer(
 unsafe extern "C" fn hpai_pcm_open(substream: *mut bindings::snd_pcm_substream) -> i32 {
     // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
     let data = unsafe { pcm_data(substream) };
-    if let Err(e) = data.hpai_startup() {
-        return e.to_errno();
-    }
-    // SAFETY: the platform device is live and the channel name is
-    // NUL-terminated.
-    let chan = match from_err_ptr(unsafe {
-        bindings::dma_request_chan(data.dev.as_raw(), c"hpai".as_char_ptr())
-    }) {
+    let chan = match data.hpai_open_chan() {
         Ok(chan) => chan,
-        Err(e) => {
-            dev_err!(data.dev, "hpai: DMA channel unavailable: {:?}\n", e);
-            data.hpai_shutdown();
-            return e.to_errno();
-        }
+        Err(e) => return e.to_errno(),
     };
     let mut hw = dmaengine_hw();
     hw.rates = bindings::SNDRV_PCM_RATE_48000;
@@ -400,12 +389,10 @@ unsafe extern "C" fn hpai_pcm_open(substream: *mut bindings::snd_pcm_substream) 
     );
     if ret < 0 {
         // SAFETY: `chan` was requested above and is not attached to the
-        // substream when the open failed; mark it lost before `hpai_shutdown`
-        // idles the service and lets AOP gate the fabric.
-        unsafe {
-            bindings::apple_admac_chan_lost(chan);
-            bindings::dma_release_channel(chan);
-        }
+        // substream when the open failed; suspend its ADMAC synchronously
+        // before `hpai_shutdown` idles the service and lets AOP gate the
+        // fabric.
+        unsafe { release_dma_chan_and_suspend(chan) };
         data.hpai_shutdown();
     }
     ret
@@ -419,15 +406,9 @@ unsafe extern "C" fn hpai_pcm_close(substream: *mut bindings::snd_pcm_substream)
     // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
     let data = unsafe { pcm_data(substream) };
     // SAFETY: the substream is live and its dmaengine runtime was set up by
-    // `snd_dmaengine_pcm_open` in `hpai_pcm_open`.
-    let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
-    if !chan.is_null() {
-        // SAFETY: the channel is stopped in close and may lose state when AOP
-        // powers down the audio fabric on `idle`.
-        unsafe { bindings::apple_admac_chan_lost(chan) };
-    }
-    // SAFETY: as above.
-    let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
+    // `snd_dmaengine_pcm_open` in `hpai_pcm_open`; suspend its ADMAC
+    // synchronously before `hpai_shutdown` idles the service.
+    let ret = unsafe { close_pcm_chan_and_suspend(substream) };
     data.hpai_shutdown();
     ret
 }
@@ -455,6 +436,15 @@ fn starts(cmd: i32) -> bool {
 unsafe extern "C" fn hpai_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
     // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
     let data = unsafe { pcm_data(substream) };
+    // SAFETY: the substream is live and its dmaengine runtime was set up by
+    // `snd_dmaengine_pcm_open` in `hpai_pcm_open`.
+    let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+    if !chan.is_null() {
+        // SAFETY: ALSA calls prepare with the stream stopped; mark the channel
+        // lost so apple-admac reprograms carveout and config if a system sleep
+        // power-gated its ADMAC leaf domain while the stream remained open.
+        unsafe { bindings::apple_admac_chan_lost(chan) };
+    }
     // The array runs only after its first trigger START: admit it first.  A
     // refusal leaves the stream set up; trigger START refuses it.
     data.hpai_gate.admit_at_prepare(&data.dev, || data.hpai_stop());
