@@ -1491,9 +1491,34 @@ unlock:
 	return ret;
 }
 
+/* Either Wi-Fi driver will do. The optional one isn't a reason to load its module. */
+static bool bt7932_wifi_driver(struct pci_dev *wifi)
+{
+	const char *name = dev_driver_string(&wifi->dev);
+
+	return !strcmp(name, "mt7932-fullmac") ||
+	       (IS_ENABLED(CONFIG_MT7932_SOFTMAC) && !strcmp(name, "mt7932-softmac"));
+}
+
+static bool bt7932_wifi_ready(struct pci_dev *wifi)
+{
+	bool (*ready)(struct pci_dev *pdev);
+	bool ret;
+
+	if (!IS_ENABLED(CONFIG_MT7932_SOFTMAC) ||
+	    strcmp(dev_driver_string(&wifi->dev), "mt7932-softmac"))
+		return mt7932_fullmac_ready(wifi);
+	ready = symbol_get(mt7932_softmac_ready);
+	if (!ready)
+		return false;
+	ret = ready(wifi);
+	symbol_put(mt7932_softmac_ready);
+	return ret;
+}
+
 /*
  * Admission was only qualified with the Wi-Fi function already running its
- * firmware. Wait until mt7932-fullmac is bound to function 0, then link the
+ * firmware. Wait until its driver is bound to function 0, then link the
  * two functions so that the driver core unbinds this one first.
  */
 static int bt7932_wait_for_wifi(struct pci_dev *pdev)
@@ -1503,12 +1528,11 @@ static int bt7932_wait_for_wifi(struct pci_dev *pdev)
 
 	if (!wifi)
 		return -ENODEV;
-	if (!device_is_bound(&wifi->dev) ||
-	    strcmp(dev_driver_string(&wifi->dev), "mt7932-fullmac"))
+	if (!device_is_bound(&wifi->dev) || !bt7932_wifi_driver(wifi))
 		ret = dev_err_probe(&pdev->dev, -EPROBE_DEFER,
 				    "waiting for the Wi-Fi function\n");
 	/* Initialization ends before the Wi-Fi probe returns. */
-	else if (!mt7932_fullmac_ready(wifi))
+	else if (!bt7932_wifi_ready(wifi))
 		ret = dev_err_probe(&pdev->dev, -ENODEV,
 				    "the Wi-Fi function failed to initialize\n");
 	else if (!device_link_add(&pdev->dev, &wifi->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
