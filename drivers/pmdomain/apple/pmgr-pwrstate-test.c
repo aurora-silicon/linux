@@ -1982,6 +1982,102 @@ static void pmgr_ps_restore_noirq_test(struct kunit *test)
 }
 
 /*
+ * noirq resync must not lower a GENPD_STATE_OFF child while its parent is off,
+ * non-ACTIVE, BUSY, non-IRQ-safe, or consumer-switched; plain always-on
+ * firmware-owned parents (such as T8140 ps_sio) pass without parent MMIO.
+ */
+static void pmgr_ps_resync_parent_off_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *pr, *cr;
+	struct apple_pmgr_ps *parent, *child;
+	struct gpd_link link = {};
+	const u32 clkgate = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_CLKGATE) |
+			    FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_CLKGATE);
+
+	parent = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-resync-parent",
+					   APPLE_PMGR_PS_PWRGATE, false, &pr);
+	spin_lock_init(&parent->genpd.slock);
+	parent->genpd.flags |= GENPD_FLAG_IRQ_SAFE;
+	parent->genpd.power_off = apple_pmgr_ps_power_off;
+	parent->genpd.status = GENPD_STATE_OFF;
+
+	child = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-resync-child",
+					  APPLE_PMGR_PS_CLKGATE, false, &cr);
+	spin_lock_init(&child->genpd.slock);
+	dev_set_drvdata(child->dev, child);
+	child->genpd.flags |= GENPD_FLAG_IRQ_SAFE;
+	child->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&child->genpd.child_links);
+
+	link.parent = &parent->genpd;
+	link.child = &child->genpd;
+	list_add(&link.child_node, &child->genpd.child_links);
+
+	/* Parent OFF -> resync skips lowering. */
+	apple_pmgr_ps_resync(child->dev, true);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 0U);
+
+	/* Parent ON but hardware CLKGATE -> skipped. */
+	parent->genpd.status = GENPD_STATE_ON;
+	pr->val = clkgate;
+	apple_pmgr_ps_resync(child->dev, true);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 0U);
+
+	/* Parent ACTIVE with BUSY -> skipped. */
+	pr->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_BUSY;
+	apple_pmgr_ps_resync(child->dev, true);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 0U);
+
+	/* Non-IRQ-safe parent -> skipped with zero parent MMIO. */
+	parent->genpd.flags &= ~GENPD_FLAG_IRQ_SAFE;
+	pr->nreads = 0;
+	pr->val = APPLE_PMGR_PS_ALL_ON;
+	apple_pmgr_ps_resync(child->dev, true);
+	KUNIT_EXPECT_EQ(test, pr->nreads, 0U);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 0U);
+	parent->genpd.flags |= GENPD_FLAG_IRQ_SAFE;
+
+	/* Firmware-owned + consumer-switched parent -> fail closed, zero parent MMIO. */
+	parent->firmware_owned = true;
+	parent->consumer_switched = true;
+	parent->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+	pr->nreads = 0;
+	apple_pmgr_ps_resync(child->dev, true);
+	KUNIT_EXPECT_EQ(test, pr->nreads, 0U);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 0U);
+
+	/* Firmware-owned parent without ALWAYS_ON -> fail closed, zero parent MMIO. */
+	parent->consumer_switched = false;
+	parent->genpd.flags &= ~GENPD_FLAG_ALWAYS_ON;
+	pr->nreads = 0;
+	apple_pmgr_ps_resync(child->dev, true);
+	KUNIT_EXPECT_EQ(test, pr->nreads, 0U);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 0U);
+
+	/* Plain always-on firmware-owned parent (T8140 ps_sio) -> lowers with zero parent MMIO. */
+	parent->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+	pr->nreads = 0;
+	apple_pmgr_ps_resync(child->dev, true);
+	KUNIT_EXPECT_EQ(test, pr->nreads, 0U);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 1U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, cr->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, cr->val), APPLE_PMGR_PS_PWRGATE);
+
+	/* Normal AP-controlled parent ON and cleanly ACTIVE -> lowers child. */
+	parent->firmware_owned = false;
+	parent->genpd.flags &= ~GENPD_FLAG_ALWAYS_ON;
+	pr->val = APPLE_PMGR_PS_ALL_ON;
+	pr->nreads = 0;
+	cr->val = clkgate;
+	cr->nwrites = 0;
+	apple_pmgr_ps_resync(child->dev, true);
+	KUNIT_EXPECT_EQ(test, pr->nreads, 1U);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 1U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, cr->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, cr->val), APPLE_PMGR_PS_PWRGATE);
+}
+
+/*
  * A failed power-on must never write APPLE_PMGR_AUTO_ENABLE, including when
  * system_sleep retains the ACTIVE target or when wait_parent fails on a
  * strict_state domain; a subsequent successful power-on still enables auto-PM.
@@ -2356,6 +2452,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_census_no_mmio_test),
 	KUNIT_CASE(pmgr_ps_census_j413_isp_test),
 	KUNIT_CASE(pmgr_ps_census_null_consumer_test),
+	KUNIT_CASE(pmgr_ps_resync_parent_off_test),
 	{}
 };
 

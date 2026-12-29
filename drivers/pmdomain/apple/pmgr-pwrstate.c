@@ -855,9 +855,83 @@ static int apple_pmgr_ps_suspend_noirq(struct device *dev)
  * Put the hardware back to genpd's view of the domain. With @lower, a domain genpd
  * has off is power-gated too; without it only one genpd has on is brought up.
  */
+static bool apple_pmgr_ps_has_dt_parent(const struct apple_pmgr_ps *ps)
+{
+	return ps->dev->of_node &&
+	       of_count_phandle_with_args(ps->dev->of_node, "power-domains",
+					  "#power-domain-cells") > 0;
+}
+
+/*
+ * Caller holds parent->slock. Verify the parent is ON in genpd and, for
+ * AP-controlled PMGR parents, cleanly ACTIVE in hardware without BUSY.
+ * Never read MMIO for firmware-owned parents (their state register may not
+ * be CPU-accessible, e.g. T8140 ps_sio at 0x260 latches a PMGR access
+ * lockdown error on AP reads). Consumer-switched firmware-owned parents can
+ * be powered off out-of-band without changing genpd status, so fail closed;
+ * plain always-on firmware-owned parents are handed over active by firmware.
+ */
+static bool apple_pmgr_ps_parent_ready_locked(struct generic_pm_domain *parent)
+{
+	if (parent->status != GENPD_STATE_ON)
+		return false;
+
+	if (parent->power_off == apple_pmgr_ps_power_off) {
+		struct apple_pmgr_ps *pps = genpd_to_apple_pmgr_ps(parent);
+		u32 preg = 0;
+
+		if (pps->firmware_owned)
+			return !pps->consumer_switched &&
+			       (parent->flags & GENPD_FLAG_ALWAYS_ON);
+
+		if (regmap_read(pps->regmap, pps->offset, &preg))
+			return false;
+		if (FIELD_GET(APPLE_PMGR_PS_ACTUAL, preg) != APPLE_PMGR_PS_ACTIVE ||
+		    (preg & APPLE_PMGR_BUSY))
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * Caller holds ps->genpd.slock during noirq resume. Writing PWRGATE to a child
+ * while a parent domain is off can latch bit 11 (BUSY) and stall the next deep
+ * sleep (e.g. dpa0 under a non-always-on ps_dpa_p).
+ */
+static bool apple_pmgr_ps_parents_ready_for_resync(const struct apple_pmgr_ps *ps,
+						   bool has_dt_parent)
+{
+	struct gpd_link *link;
+
+	if (has_dt_parent &&
+	    (!ps->genpd.child_links.next || list_empty(&ps->genpd.child_links)))
+		return false;
+
+	if (!ps->genpd.child_links.next)
+		return true;
+
+	list_for_each_entry(link, &ps->genpd.child_links, child_node) {
+		struct generic_pm_domain *parent = link->parent;
+		bool ready;
+
+		if (!parent || !(parent->flags & GENPD_FLAG_IRQ_SAFE))
+			return false;
+
+		spin_lock_nested(&parent->slock, SINGLE_DEPTH_NESTING);
+		ready = apple_pmgr_ps_parent_ready_locked(parent);
+		spin_unlock(&parent->slock);
+		if (!ready)
+			return false;
+	}
+
+	return true;
+}
+
 static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 {
 	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
+	bool has_dt_parent;
 	unsigned long flags;
 	u32 reg;
 	int ret;
@@ -882,6 +956,8 @@ static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 	    apple_sleep_domain_is_down(dev->of_node))
 		return;
 
+	has_dt_parent = lower && apple_pmgr_ps_has_dt_parent(ps);
+
 	spin_lock_irqsave(&ps->genpd.slock, flags);
 	ret = regmap_read(ps->regmap, ps->offset, &reg);
 	if (!ret) {
@@ -896,9 +972,16 @@ static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 			 * microphone array's data path dark: the AOP never raises it again.
 			 */
 			if (target != APPLE_PMGR_PS_PWRGATE &&
-			    !(ps->sleep_raised_by_other && target == ps->sleep_target))
+			    !(ps->sleep_raised_by_other && target == ps->sleep_target)) {
+				if (!apple_pmgr_ps_parents_ready_for_resync(ps, has_dt_parent)) {
+					dev_dbg(dev,
+						"PS %s: parent off on resync, skipping lower (%#x)\n",
+						ps->genpd.name, reg);
+					goto unlock;
+				}
 				ret = apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE,
 							false);
+			}
 		} else {
 			bool auto_enable = !ps->no_auto_enable && !ps->no_auto_pm;
 
