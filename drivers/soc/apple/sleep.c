@@ -1212,6 +1212,9 @@ struct apple_sleep {
 	unsigned int pin_irq_groups;
 	bool pins_saved_valid;
 	bool pins_lost;
+	/* The keyboard and trackpad controller's enable line, -1: none on these pins */
+	int hid_en_pin;
+	bool hid_en_active_low;
 	/* Conventional reinit PCIe endpoint rails to power off only at commit */
 #define SLEEP_PCIE_PWREN_MAX	4
 	struct apple_sleep_pcie_pwren pcie_pwren[SLEEP_PCIE_PWREN_MAX];
@@ -2252,6 +2255,15 @@ void apple_sleep_restore_pins(void)
 			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
 			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 			       (perst_high ? PIN_DATA : 0);
+		/*
+		 * Saved before spi-hid-apple turned the controller off, so the saved word has it
+		 * on. Put back like that, it boots with nobody listening and is reset again when
+		 * its driver resumes. It stays off, as the driver left it, until then.
+		 */
+		if ((int)pin == s->hid_en_pin)
+			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
+			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
+			       (s->hid_en_active_low ? PIN_DATA : 0);
 		cur = readl(reg);
 		changed += cur != want;
 		writel(cur, reg);
@@ -10481,6 +10493,25 @@ static void apple_sleep_find_radio_perst(struct apple_sleep *s, struct device_no
 	of_node_put(host);
 }
 
+/* The enable line of the SPI keyboard and trackpad controller, if it is on the AP pins @np. */
+static void apple_sleep_find_hid_enable(struct apple_sleep *s, struct device_node *np)
+{
+	struct device_node *hid;
+	struct of_phandle_args args;
+
+	for_each_compatible_node(hid, NULL, "apple,spi-hid-transport") {
+		if (!of_device_is_available(hid) ||
+		    of_parse_phandle_with_args(hid, "spien-gpios", "#gpio-cells", 0, &args))
+			continue;
+		if (args.np == np && args.args_count >= 2 && args.args[0] < s->npins &&
+		    !test_bit(args.args[0], s->pins_skip)) {
+			s->hid_en_pin = args.args[0];
+			s->hid_en_active_low = args.args[1] & GPIO_ACTIVE_LOW;
+		}
+		of_node_put(args.np);
+	}
+}
+
 /* macOS leaves the skipped pins alone, and reading one may fault. */
 static void apple_sleep_map_pins(struct apple_sleep *s)
 {
@@ -10489,6 +10520,7 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 	int i, n;
 
 	s->radio_perst = -1;
+	s->hid_en_pin = -1;
 	if (!np)
 		return;
 	if (!of_device_is_available(np) || of_property_read_u32(np, "apple,npins", &npins) ||
@@ -10513,6 +10545,7 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 		if (!devm_add_action_or_reset(s->dev, apple_sleep_put_node, of_node_get(np)))
 			s->pins_np = np;
 		apple_sleep_find_radio_perst(s, np);
+		apple_sleep_find_hid_enable(s, np);
 	}
 out:
 	of_node_put(np);
