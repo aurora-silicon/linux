@@ -508,6 +508,9 @@ pub(crate) fn clpc_light_effort(opp_freq_mhz: &[u32], states: &[u8], base_pstate
 pub(crate) enum ClpcBusyAction {
     /// Publish a measured or lifted busy share (0..=1000 permille).
     Set(u32),
+    /// Reset an idle or stale window to 0 permille for CLPC's memory ladder while
+    /// returning effort classification to full until a fresh window is measured.
+    IdleReset,
     /// Clear any cached busy share so active work starts at the top column.
     Clear,
 }
@@ -654,6 +657,7 @@ pub(crate) struct ClpcBusyShare {
     has_measured_exec: bool,
     unmeasured_pass: bool,
     below_top: bool,
+    idle_reset_below_top: bool,
 }
 
 impl ClpcBusyShare {
@@ -669,7 +673,16 @@ impl ClpcBusyShare {
             has_measured_exec: false,
             unmeasured_pass: false,
             below_top: false,
+            idle_reset_below_top: false,
         }
+    }
+
+    /// Configure whether idle and stale-window resets keep CLPC at 0 permille
+    /// ([`ClpcBusyAction::IdleReset`], leaving `below_top` armed for cold-burst
+    /// lift) rather than clearing CLPC back to the top column (`Clear`, keeping
+    /// `steady_until()`'s lockless publish fast path active on non-graded chips).
+    pub(crate) fn set_idle_reset_below_top(&mut self, enable: bool) {
+        self.idle_reset_below_top = enable;
     }
 
     pub(crate) fn clear_active(&mut self) {
@@ -707,23 +720,30 @@ impl ClpcBusyShare {
         }
     }
 
+    fn reset_idle(&mut self) -> ClpcBusyAction {
+        self.clear_active();
+        if self.idle_reset_below_top {
+            self.below_top = true;
+            ClpcBusyAction::IdleReset
+        } else {
+            ClpcBusyAction::Clear
+        }
+    }
+
     fn is_long_run(&self, now: u64) -> bool {
         self.continuous_since
             .is_some_and(|start| now.saturating_sub(start) >= CLPC_BUSY_LONG_NS)
     }
 
-    fn resume_if_stale(&mut self, now: u64) -> bool {
+    fn resume_if_stale(&mut self, now: u64) -> Option<ClpcBusyAction> {
         if self.busy_since.is_some() {
-            return false;
+            return None;
         }
-        let Some(since) = self.idle_since else {
-            return false;
-        };
+        let since = self.idle_since?;
         if now.saturating_sub(since) >= CLPC_BUSY_IDLE_RESET_NS {
-            self.clear_active();
-            true
+            Some(self.reset_idle())
         } else {
-            false
+            None
         }
     }
 
@@ -795,8 +815,12 @@ impl ClpcBusyShare {
         self.unmeasured_pass = false;
         self.window_start = Some(now);
         if elapsed > CLPC_BUSY_WINDOW_MAX_NS && !long_run {
-            self.below_top = false;
             self.last_exec_permille = 1000;
+            if self.idle_reset_below_top {
+                self.below_top = true;
+                return Some(ClpcBusyAction::IdleReset);
+            }
+            self.below_top = false;
             return Some(ClpcBusyAction::Clear);
         }
         let wall = permille_of(busy, elapsed);
@@ -822,10 +846,10 @@ impl ClpcBusyShare {
 
     /// Record a Classic work publication at `now`.
     pub(crate) fn on_publish(&mut self, now: u64) -> Option<ClpcBusyAction> {
-        let cleared = self.resume_if_stale(now);
+        let reset = self.resume_if_stale(now);
         let lifted = self.busy(now).map(ClpcBusyAction::Set);
         let sampled = self.sample(now, true);
-        sampled.or(lifted).or(cleared.then_some(ClpcBusyAction::Clear))
+        sampled.or(lifted).or(reset)
     }
 
     /// Record Classic drain at `now`.
@@ -841,8 +865,7 @@ impl ClpcBusyShare {
                 .idle_since
                 .is_some_and(|since| now.saturating_sub(since) >= CLPC_BUSY_IDLE_RESET_NS)
         {
-            self.clear_active();
-            return Some(ClpcBusyAction::Clear);
+            return Some(self.reset_idle());
         }
         self.sample(now, active)
     }
