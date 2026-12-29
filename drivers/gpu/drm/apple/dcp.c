@@ -7613,7 +7613,7 @@ int dcp_poweron(struct platform_device *pdev)
 		return 0;
 
 	/*
-	 * T8103 13.5 internal panels restart firmware, domains, and T8020
+	 * T8103 and T8112 13.5 internal panels restart firmware, domains, and
 	 * DARTs here, then continue to _dcp_poweron() and AV reconnect.
 	 */
 	if (dcp_13_5_dpms_capable(dcp))
@@ -14474,6 +14474,8 @@ static int dcp_s2r_domains_off_regs(struct apple_dcp *dcp, void __iomem *ps,
 				    void __iomem *pwrgate, void __iomem *pmc)
 {
 	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
+	const bool settle_levels = dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+				   l == &dcp_s2r_t8112;
 	bool pmc_present = false, lower_sys = true;
 	u32 val;
 	int pmc_err = 0;
@@ -14512,6 +14514,34 @@ static int dcp_s2r_domains_off_regs(struct apple_dcp *dcp, void __iomem *ps,
 		dcp_s2r_ret_write(pwrgate + l->ret_ff, l->ret_ff_mask, l->ret_ff_off, 3);
 		dcp_s2r_ret_write(pwrgate + l->ret_mem, l->ret_mem_mask, l->ret_mem_off, 0);
 	}
+	if (settle_levels && !pmc_present) {
+		dcp_s2r_ps_lower(dcp, ps + l->disp_cpu);
+		ret = dcp_s2r_poll_domain_off(dcp, ps, l->disp_cpu, false, false, &val);
+		if (ret) {
+			dev_err(dcp->dev, "DISP_CPU did not power off: %#x\n", val);
+			dcp_s2r_start_stuck(dcp);
+			return ret;
+		}
+		dcp_s2r_ps_lower(dcp, ps + l->disp_fe);
+		ret = dcp_s2r_poll_domain_off(dcp, ps, l->disp_fe, false, false, &val);
+		if (ret) {
+			dev_err(dcp->dev, "DISP_FE did not power off: %#x\n", val);
+			return ret;
+		}
+		if (l->disp_sys && lower_sys) {
+			dcp_s2r_ps_lower(dcp, ps + l->disp_sys);
+			ret = dcp_s2r_poll_domain_off(dcp, ps, l->disp_sys, false, false, &val);
+			if (ret) {
+				dev_err(dcp->dev, "DISP_SYS did not power off: %#x\n", val);
+				return ret;
+			}
+		}
+		dev_dbg(dcp->dev, "display domains off: CPU %#x FE %#x SYS %#x\n",
+			readl(ps + l->disp_cpu), readl(ps + l->disp_fe),
+			l->disp_sys ? readl(ps + l->disp_sys) : 0);
+		return 0;
+	}
+
 	dcp_s2r_ps_lower(dcp, ps + l->disp_cpu);
 	dcp_s2r_ps_lower(dcp, ps + l->disp_fe);
 	if (pmc_present) {
@@ -14682,6 +14712,8 @@ static int dcp_s2r_domains_on_rollback(struct apple_dcp *dcp, const struct dcp_s
 static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 {
 	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
+	const bool settle_levels = dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+				   l == &dcp_s2r_t8112;
 	void __iomem *ps, *pwrgate, *pmc;
 	bool pmc_raised = false;
 	u32 val;
@@ -14705,7 +14737,7 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 		writel(val | 0xf, ps + l->disp_sys);
 		writel(val | 0xf | BIT(28), ps + l->disp_sys);
 		dcp_s2r_ps_sync(dcp, ps + l->disp_sys);
-		if (dcp->s2r_pmc_off || dcp->s2r_pmc_restore) {
+		if (dcp->s2r_pmc_off || dcp->s2r_pmc_restore || settle_levels) {
 			ret = readl_poll_timeout(ps + l->disp_sys, val,
 						 FIELD_GET(GENMASK(7, 4), val) == 0xf,
 						 100, 50000);
@@ -14748,9 +14780,23 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 		dcp->s2r_pmc_restore = false;
 		pmc_raised = true;
 	}
-	val = readl(ps + l->disp_fe) & ~(GENMASK(9, 8) | GENMASK(3, 0));
-	writel(val | 0xf, ps + l->disp_fe);
-	dcp_s2r_ps_sync(dcp, ps + l->disp_fe);
+	if (settle_levels) {
+		val = readl(ps + l->disp_fe) & ~(GENMASK(9, 8) | GENMASK(3, 0) | BIT(28));
+		writel(val | 0xf, ps + l->disp_fe);
+		writel(val | 0xf | BIT(28), ps + l->disp_fe);
+		dcp_s2r_ps_sync(dcp, ps + l->disp_fe);
+		ret = readl_poll_timeout(ps + l->disp_fe, val,
+					 FIELD_GET(GENMASK(7, 4), val) == 0xf,
+					 100, 50000);
+		if (ret) {
+			dev_err(dcp->dev, "DISP_FE did not power on: %#x\n", val);
+			goto out;
+		}
+	} else {
+		val = readl(ps + l->disp_fe) & ~(GENMASK(9, 8) | GENMASK(3, 0));
+		writel(val | 0xf, ps + l->disp_fe);
+		dcp_s2r_ps_sync(dcp, ps + l->disp_fe);
+	}
 	val = readl(ps + l->disp_cpu) & ~(GENMASK(9, 8) | GENMASK(3, 0) | BIT(28));
 	if (dcp->hw.s2r_ext || (dcp->hw.external_processor && dcp->s2r_dt_layout_ok)) {
 		/* Retain the external CPU when idle (apple,min-state = 4). */
@@ -16353,13 +16399,13 @@ static void __dcp_dpms_power_off(struct apple_dcp *dcp)
 		ret = dcp_13_5_dpms_off_locked(dcp);
 		if (ret && !READ_ONCE(dcp->s2r_fw_down)) {
 			dev_warn(dcp->dev,
-				 "DPMS: T8103 13.5 display stop failed, pipe-off only: %d\n",
+				 "DPMS: 13.5 display stop failed, pipe-off only: %d\n",
 				 ret);
 			return;
 		}
 		dcp->dpms_powered_off = true;
 		if (!ret)
-			dev_dbg(dcp->dev, "DPMS: T8103 13.5 display powered off in %lld ms\n",
+			dev_dbg(dcp->dev, "DPMS: 13.5 display powered off in %lld ms\n",
 				ktime_ms_delta(ktime_get(), start));
 		return;
 	}
@@ -16487,12 +16533,12 @@ static bool dcp_dpms_power_on(struct apple_dcp *dcp)
 		if (ret) {
 			WRITE_ONCE(dcp->crashed, true);
 			dev_err(dcp->dev,
-				"DPMS: T8103 13.5 display power-on failed, it stays off: %d\n",
+				"DPMS: 13.5 display power-on failed, it stays off: %d\n",
 				ret);
 			return true;
 		}
 		dcp->dpms_powered_off = false;
-		dev_dbg(dcp->dev, "DPMS: T8103 13.5 display powered on in %lld ms\n",
+		dev_dbg(dcp->dev, "DPMS: 13.5 display powered on in %lld ms\n",
 			ktime_ms_delta(ktime_get(), start));
 		return true;
 	}
@@ -17329,18 +17375,36 @@ static bool dcp_s2r_13_5_t8103_resume(struct apple_dcp *dcp, bool real)
 }
 
 /*
- * Internal T8103 panels on 13.5 firmware can power-gate DISP0_CPU0 and
- * DISP0_FE across DPMS off and s2idle using the same retaining-context
- * stop/restart sequence as deep sleep. Fixed-HDMI desktop outputs on
- * T8103 (dcp_s2r_primary_external) and external DCPs are excluded.
+ * Internal T8103 and T8112 panels on 13.5 firmware can power-gate their DISP0
+ * domains across DPMS off and s2idle, restoring DART streams and restarting
+ * firmware on wake (retaining-context on T8103, warm restart on T8112).
+ * Fixed-HDMI desktop outputs (dcp_s2r_primary_external) and external DCPs are
+ * excluded.
  */
 static bool dcp_13_5_dpms_capable(struct apple_dcp *dcp)
 {
 	return dcp && dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
-	       dcp->hw.s2r && dcp->hw.s2r_13_5_retaining_context &&
+	       dcp->hw.s2r &&
+	       (dcp->hw.s2r_13_5_retaining_context ||
+		dcp->hw.s2r_layout == &dcp_s2r_t8112) &&
 	       !dcp->external && !dcp_s2r_primary_external(dcp) &&
 	       dcp_has_panel(dcp) && dcp_s2r_13_5_layout(dcp) &&
 	       !IS_ERR_OR_NULL(dcp->rtk) && !IS_ERR_OR_NULL(dcp->coproc_reg);
+}
+
+static int dcp_13_5_warm_rtkit_wake(struct apple_dcp *dcp)
+{
+	void __iomem *ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_13_5_warm_rtkit_wake, dcp);
+	apple_rtkit_set_oslog_echo(dcp->rtk, true);
+	ret = apple_rtkit_warm_restart(dcp->rtk);
+	if (!ret) {
+		writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+		ret = apple_rtkit_boot(dcp->rtk);
+	}
+	return ret;
 }
 
 static int dcp_13_5_dpms_off_locked(struct apple_dcp *dcp)
@@ -17354,6 +17418,12 @@ static int dcp_13_5_dpms_off_locked(struct apple_dcp *dcp)
 		return -ENODEV;
 	}
 
+	ret = dcp_s2r_pmc_preflight(dcp);
+	if (ret) {
+		dcp_s2r_put_darts(dcp);
+		return ret;
+	}
+
 	ret = dcp_13_5_quiesce_and_halt(dcp, "DPMS");
 	if (ret) {
 		if (!READ_ONCE(dcp->crashed) && !dcp_s2r_rtkit_crashed(dcp))
@@ -17365,7 +17435,7 @@ static int dcp_13_5_dpms_off_locked(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->s2r_fw_down, true);
 	ret = dcp_s2r_stop_streams(dcp);
 	if (ret) {
-		dev_err(dcp->dev, "DPMS: stopping T8103 DART streams failed (%d)\n", ret);
+		dev_err(dcp->dev, "DPMS: stopping 13.5 DART streams failed (%d)\n", ret);
 		dcp_s2r_put_darts(dcp);
 		WRITE_ONCE(dcp->crashed, true);
 		WRITE_ONCE(dcp->sleep_cold_stopped, true);
@@ -17413,7 +17483,10 @@ static int dcp_13_5_dpms_on_locked(struct apple_dcp *dcp)
 		return ret;
 	}
 
-	ret = dcp_s2r_13_5_t8103_rtkit_wake(dcp);
+	if (dcp->hw.s2r_13_5_retaining_context)
+		ret = dcp_s2r_13_5_t8103_rtkit_wake(dcp);
+	else
+		ret = dcp_13_5_warm_rtkit_wake(dcp);
 	if (ret) {
 		dcp_s2r_mailbox_off(dcp);
 		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
@@ -17434,7 +17507,7 @@ static bool dcp_13_5_dpms_off_state(struct apple_dcp *dcp)
 /*
  * At runtime, unbinding apple-drm or a sibling component calls
  * dcp_comp_unbind() directly without dcp_platform_remove(). Wake a DPMS-off
- * T8103 13.5 internal panel before endpoint/piodma/RTKit teardown; if waking
+ * 13.5 internal panel before endpoint/piodma/RTKit teardown; if waking
  * fails (or the panel already crashed/cold-stopped while dark), retain the
  * live session so DMA mappings are never detached against dark display DARTs.
  */
@@ -18324,7 +18397,7 @@ static int dcp_platform_resume(struct device *dev)
 				dcp_s2r_put_darts(dcp);
 				if (ret) {
 					dev_warn(dev,
-						 "DPMS: T8103 domains stayed on after deep sleep (%d)\n",
+						 "DPMS: 13.5 domains stayed on after deep sleep (%d)\n",
 						 ret);
 					WRITE_ONCE(dcp->crashed, true);
 					WRITE_ONCE(dcp->sleep_cold_stopped, true);
