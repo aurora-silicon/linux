@@ -153,6 +153,41 @@ pub(crate) fn mbox_stop_cpu(mbox: *mut AppleMbox) -> bool {
     }
 }
 
+/// The boot that resumed the image left the ASC CPU halted: drop the started mark, no MMIO.
+#[inline]
+pub(crate) fn mbox_forget_cpu(mbox: *mut AppleMbox) {
+    #[cfg(CONFIG_APPLE_MAILBOX)]
+    if !mbox.is_null() {
+        // SAFETY: `mbox` is a live `apple_mbox` pointer owned by the caller.
+        unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(mbox.cast::<bindings::apple_mbox>()) };
+    }
+    #[cfg(not(CONFIG_APPLE_MAILBOX))]
+    let _ = mbox;
+}
+
+#[inline]
+pub(crate) fn rtkit_reinit_cold(rtk: *mut bindings::apple_rtkit) -> Result {
+    if rtk.is_null() {
+        return Err(ENODEV);
+    }
+    // SAFETY: `rtk` is a live RTKit instance owned by the caller.
+    to_result(unsafe { bindings::apple_rtkit_reinit_cold_retaining_buffers(rtk) })
+}
+
+#[inline]
+pub(crate) fn hib_reprobe(dev: *mut bindings::device) -> Result {
+    #[cfg(CONFIG_APPLE_AURA_HIBERNATE)]
+    {
+        // SAFETY: `dev` is the bound device of the caller.
+        to_result(unsafe { bindings::aura_hibernate_reprobe_after_thaw(dev) })
+    }
+    #[cfg(not(CONFIG_APPLE_AURA_HIBERNATE))]
+    {
+        let _ = dev;
+        Err(EOPNOTSUPP)
+    }
+}
+
 struct IomemGuard(*mut c_void);
 
 impl Drop for IomemGuard {

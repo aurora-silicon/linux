@@ -2474,6 +2474,24 @@ impl PgTable {
         }
     }
 
+    /// Clean host-owned L2 and L3 table pages back to PoC before a cold hibernation restart,
+    /// without touching borrowed DT reserved pages (`l1_cpu` or firmware's `l2[2]`).
+    pub(crate) fn clean_host_tables(&self) {
+        for entry in self.l2.iter().flatten() {
+            for &tbl in entry.l3_cpu.iter() {
+                if !tbl.is_null() {
+                    shim::clean_range(tbl.cast::<u8>(), PAGE_SIZE);
+                }
+            }
+            if !entry.borrowed && !entry.cpu.is_null() {
+                shim::clean_range(entry.cpu.cast::<u8>(), PAGE_SIZE);
+            }
+        }
+        if !self.borrowed_l1 && !self.l1_cpu.is_null() {
+            shim::clean_range(self.l1_cpu.cast::<u8>(), PAGE_SIZE);
+        }
+    }
+
     pub(crate) fn l2_dma(&self, idx: usize) -> u64 {
         self.l2
             .get(idx)
@@ -2617,6 +2635,12 @@ struct AsidState {
     owners: [u64; MAX_ASIDS],
 }
 
+struct UatHibSnapshot {
+    ttbat: [(u64, u64); MAX_ASIDS],
+    l1_links: KVec<(usize, u64)>,
+    fw_l2_links: KVec<(usize, u64)>,
+}
+
 #[cfg(CONFIG_KUNIT = "y")]
 static UAT_DROP_ORDER_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -2669,6 +2693,42 @@ impl Drop for AdoptedL2Remap {
     }
 }
 
+/// Offset of the page at `pa` in the region `[base, base + size)`, or `None` if the region is
+/// absent or does not hold the whole page.
+fn region_page_offset(pa: u64, base: u64, size: u64) -> Option<usize> {
+    let off = pa.checked_sub(base)?;
+    let end = off.checked_add(PAGE_SIZE as u64)?;
+    (base != 0 && end <= size).then_some(off as usize)
+}
+
+/// The regions that the device tree reserves for the firmware's page tables, as mapped at probe.
+/// The region of the L2 table is called `l2-pagetables` or `shared-l2`, depending on the chip.
+struct TableRegions {
+    pagetables: Option<ReservedRegion>,
+    l2_pagetables: Option<ReservedRegion>,
+    shared_l2: Option<ReservedRegion>,
+}
+
+impl TableRegions {
+    fn iter(&self) -> impl Iterator<Item = &ReservedRegion> {
+        [&self.pagetables, &self.l2_pagetables, &self.shared_l2].into_iter().flatten()
+    }
+
+    /// Drop the CPU's cached copies, to read what the firmware wrote.
+    fn invalidate(&self) {
+        for r in self.iter().filter(|r| r.is_wb) {
+            shim::flush_inval_range(r.cpu, r.size as usize);
+        }
+    }
+
+    /// CPU address of the table at `pa`, or `None` if no region holds the whole page.
+    fn table_cpu(&self, pa: u64) -> Option<*mut u64> {
+        self.iter().find_map(|r| {
+            region_page_offset(pa, r.phys, r.size).map(|off| r.cpu.wrapping_add(off).cast())
+        })
+    }
+}
+
 fn range_touches_l1(va_rel: u64, size: u64, l1_count: usize, target_l1: usize) -> bool {
     if size == 0 || target_l1 >= l1_count {
         return false;
@@ -2694,7 +2754,7 @@ fn range_touches_l1(va_rel: u64, size: u64, l1_count: usize, target_l1: usize) -
 pub(crate) struct Uat {
     dev: *mut bindings::device,
     spec: &'static ChipSpec,
-    /// Declared before `_mem_*` and `adopted_l2_remap` so Rust's declaration-order
+    /// Declared before the reserved regions and `adopted_l2_remap` so Rust's declaration-order
     /// drop completes `PgTable::drop` while every borrowed L1/L2 mapping is live.
     #[pin]
     pub(crate) kernel_pt: Mutex<KBox<PgTable>>,
@@ -2702,9 +2762,7 @@ pub(crate) struct Uat {
     pub(crate) kernel_lower_pt: Mutex<KBox<PgTable>>,
     _mem_ttbs: Option<ReservedRegion>,
     _mem_handoff: Option<ReservedRegion>,
-    _mem_pagetables: Option<ReservedRegion>,
-    _mem_l2_pagetables: Option<ReservedRegion>,
-    _mem_shared_l2: Option<ReservedRegion>,
+    table_regions: TableRegions,
     /// Optional `memremap` pointer from `post_wake_adopt_published_roots()`, unmapped on drop
     /// after `kernel_pt` has finished dropping.
     adopted_l2_remap: AdoptedL2Remap,
@@ -2741,6 +2799,8 @@ pub(crate) struct Uat {
     empty_ttb1_dma: u64,
     #[pin]
     asids: SpinLockIrq<AsidState>,
+    #[pin]
+    hib_snap: Mutex<Option<KBox<UatHibSnapshot>>>,
     pub(crate) tlbi_count: AtomicU64,
     pub(crate) tlbi_asid_count: AtomicU64,
     pub(crate) tlbi_barrier_count: AtomicU64,
@@ -2751,6 +2811,9 @@ pub(crate) struct Uat {
     live_vms: AtomicU32,
     /// Sticky latch set if any `Vm::drop` had to retain an address space after failed detach.
     address_space_leaked: AtomicBool,
+    /// Set when the driver unbinds: the DT tables (TTBAT, handoff, kernel L0-L2) then belong to
+    /// the next probe, so objects of this instance freed later must not write them.
+    detached: AtomicBool,
 }
 
 // SAFETY: Interior pointers are synchronized by `asids`, `kernel_pt`, `kernel_lower_pt`, or PPL lock.
@@ -2834,6 +2897,23 @@ impl Uat {
     #[inline]
     pub(crate) fn live_vms(&self) -> u32 {
         self.live_vms.load(Ordering::Acquire)
+    }
+
+    /// Hand the shared tables over to the next probe (see `detached`). Kernel mappings and
+    /// ASIDs of this instance are leaked from here on: its firmware is stopped or gone.
+    pub(crate) fn detach(&self) {
+        self.detached.store(true, Ordering::Release);
+        /* Every shared-table writer re-checks `is_detached()` under one of these locks;
+         * acquiring and releasing each in turn drains in-flight writers before returning. */
+        drop(self.kernel_pt.lock());
+        drop(self.kernel_lower_pt.lock());
+        drop(self.ppl_ap_lock.lock());
+        drop(self.asids.lock());
+    }
+
+    #[inline]
+    fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -3096,9 +3176,11 @@ impl Uat {
                 kernel_lower_pt <- new_mutex!(klpt),
                 _mem_ttbs: mem_ttbs,
                 _mem_handoff: mem_handoff,
-                _mem_pagetables: mem_pagetables,
-                _mem_l2_pagetables: mem_l2_pagetables,
-                _mem_shared_l2: mem_shared_l2,
+                table_regions: TableRegions {
+                    pagetables: mem_pagetables,
+                    l2_pagetables: mem_l2_pagetables,
+                    shared_l2: mem_shared_l2,
+                },
                 adopted_l2_remap: AdoptedL2Remap::new(pt_wb),
                 dt_uat,
                 ttbat_cpu,
@@ -3134,12 +3216,14 @@ impl Uat {
                     incarnations: [0; MAX_ASIDS],
                     owners: [0; MAX_ASIDS],
                 }),
+                hib_snap <- new_mutex!(None),
                 tlbi_count: AtomicU64::new(0),
                 tlbi_asid_count: AtomicU64::new(0),
                 tlbi_barrier_count: AtomicU64::new(0),
                 binding_published: AtomicU64::new(0),
                 live_vms: AtomicU32::new(0),
                 address_space_leaked: AtomicBool::new(false),
+                detached: AtomicBool::new(false),
             }),
             GFP_KERNEL,
         )?;
@@ -3160,6 +3244,9 @@ impl Uat {
     ) -> Result {
         let (res, stale_remap) = {
             let mut kpt = self.kernel_pt.lock();
+            if self.is_detached() {
+                return Err(ENODEV);
+            }
             let mut stale_remap = core::ptr::null_mut();
             if self.spec.uat_mode == UatMode::PublishedRoots
                 && kpt.l1_count > 2
@@ -3178,7 +3265,11 @@ impl Uat {
     }
 
     pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
-        self.kernel_pt.lock().map_fw_pages(va_rel, pages, attrs)
+        let mut kpt = self.kernel_pt.lock();
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
+        kpt.map_fw_pages(va_rel, pages, attrs)
     }
 
     pub(crate) fn map_kernel_fw_pages_with(
@@ -3187,14 +3278,19 @@ impl Uat {
         pages: &[u64],
         attr_for: impl FnMut(usize) -> u64,
     ) -> Result {
-        self.kernel_pt
-            .lock()
-            .map_fw_pages_with(va_rel, pages, attr_for)
+        let mut kpt = self.kernel_pt.lock();
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
+        kpt.map_fw_pages_with(va_rel, pages, attr_for)
     }
 
     pub(crate) fn unmap_kernel_fw_range(&self, va_rel: u64, size: u64) {
         let freed = {
             let mut kpt = self.kernel_pt.lock();
+            if self.is_detached() {
+                return;
+            }
             let _ = kpt.unmap_range(va_rel, size);
             shim::dsb_sy();
             kpt.take_freed_pt()
@@ -3210,7 +3306,11 @@ impl Uat {
     }
 
     pub(crate) fn map_lower_fw_pages(&self, va: u64, pages: &[u64], attrs: u64) -> Result {
-        self.kernel_lower_pt.lock().map_fw_pages(va, pages, attrs)
+        let mut klpt = self.kernel_lower_pt.lock();
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
+        klpt.map_fw_pages(va, pages, attrs)
     }
 
     pub(crate) fn map_lower_fw_pages_with(
@@ -3219,9 +3319,11 @@ impl Uat {
         pages: &[u64],
         attr_for: impl FnMut(usize) -> u64,
     ) -> Result {
-        self.kernel_lower_pt
-            .lock()
-            .map_fw_pages_with(va, pages, attr_for)
+        let mut klpt = self.kernel_lower_pt.lock();
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
+        klpt.map_fw_pages_with(va, pages, attr_for)
     }
 
     pub(crate) fn unmap_lower_fw_range(&self, va: u64, size: u64) {
@@ -3232,11 +3334,16 @@ impl Uat {
     /// GPU-cached leaves to uncached with a TLBI before clearing them and issuing the
     /// final TLBI, freeing emptied tables only after invalidation.
     pub(crate) fn unmap_lower_fw_ranges(&self, ranges: &[(u64, u64)]) {
+        if self.is_detached() {
+            return;
+        }
         let freed = unmap_pt_ranges_two_step(
             ranges,
             |step| {
                 let mut klpt = self.kernel_lower_pt.lock();
-                step(&mut klpt);
+                if !self.is_detached() {
+                    step(&mut klpt);
+                }
             },
             || self.tlbi_all(),
         );
@@ -3264,6 +3371,9 @@ impl Uat {
     /// callers (`alloc_asid`/`free_asid`) and hard-IRQ callers (`while_gpu_powered`).
     fn with_ppl_lock<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
         let _irq = self.ppl_ap_lock.lock();
+        if self.is_detached() {
+            return None;
+        }
         if !self.ppl_lock_locked() {
             return None;
         }
@@ -3369,6 +3479,9 @@ impl Uat {
     pub(crate) fn pre_run_ppl_bootstrap(&self) {
         let kpt = self.kernel_pt.lock();
         let klpt = self.kernel_lower_pt.lock();
+        if self.is_detached() {
+            return;
+        }
         kpt.clean_all();
         klpt.clean_all();
 
@@ -3470,6 +3583,283 @@ impl Uat {
         Err(ETIMEDOUT)
     }
 
+    /// Snapshot live TTBAT entries and host kernel page-table links before hibernation freeze.
+    /// The restore boot re-initializes the nomap DT reserved regions (`ttbs`, `handoff`,
+    /// `pagetables`, `l2-pagetables`), so a cold in-place SKSM restart re-attaches these links
+    /// under the newly booted firmware's published roots and restores live user TTBAT slots.
+    pub(crate) fn snapshot_hib(&self) -> Result {
+        let kpt = self.kernel_pt.lock();
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
+        let mut ttbat = [(0u64, 0u64); MAX_ASIDS];
+        {
+            let _irq = self.ppl_ap_lock.lock();
+            if self.ttbat_is_wb {
+                shim::flush_inval_range(
+                    self.ttbat_cpu.cast::<u8>(),
+                    MAX_ASIDS * core::mem::size_of::<TtbatEntry>(),
+                );
+            }
+            for (slot, dst) in ttbat.iter_mut().enumerate() {
+                // SAFETY: `slot < MAX_ASIDS` inside `ttbat_cpu`.
+                unsafe {
+                    let e = self.ttbat_cpu.add(slot);
+                    *dst = (
+                        core::ptr::read_volatile(&raw const (*e).ttb0),
+                        core::ptr::read_volatile(&raw const (*e).ttb1),
+                    );
+                }
+            }
+        }
+        let mut l1_links = KVec::new();
+        for i in 3..kpt.l1_count {
+            // SAFETY: `i < kpt.l1_count` inside L1 page.
+            let desc = unsafe { core::ptr::read_volatile(kpt.l1_cpu.add(i)) };
+            if (desc & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE) {
+                l1_links.push((i, desc), GFP_KERNEL)?;
+            }
+        }
+        let mut fw_l2_links = KVec::new();
+        if let Some(ref e) = kpt.l2[2] {
+            for (j, &tbl) in e.l3_cpu.iter().enumerate() {
+                if !tbl.is_null() {
+                    // SAFETY: `j < PT_ENTRIES` inside `e.cpu`.
+                    let desc = unsafe { core::ptr::read_volatile(e.cpu.add(j)) };
+                    if (desc & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE) {
+                        fw_l2_links.push((j, desc), GFP_KERNEL)?;
+                    }
+                }
+            }
+        }
+        drop(kpt);
+        let snap = KBox::new(
+            UatHibSnapshot {
+                ttbat,
+                l1_links,
+                fw_l2_links,
+            },
+            GFP_KERNEL,
+        )?;
+        *self.hib_snap.lock() = Some(snap);
+        Ok(())
+    }
+
+    pub(crate) fn clear_hib_snapshot(&self) {
+        let _ = self.hib_snap.lock().take();
+    }
+
+    /// Prepare DT reserved handoff, L1 upper slots, and kernel TTBAT[0..1] before restarting
+    /// `PublishedRoots` SKSM ASCs on a cold hibernation restore. User TTBAT entries stay zeroed
+    /// while the firmware starts and are restored once it retires its opening records.
+    pub(crate) fn cold_restore_prepare(&self) -> Result {
+        if self.hib_snap.lock().is_none() {
+            return Err(ENODATA);
+        }
+        let kpt = self.kernel_pt.lock();
+        let klpt = self.kernel_lower_pt.lock();
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
+
+        if self.handoff_from_dt && !self.handoff_cpu.is_null() {
+            let h = self.handoff_cpu;
+            let init_slot = self.spec.handoff_init_slot;
+            let init_unk2 = self.spec.handoff_init_unk2;
+            // SAFETY: `handoff_cpu` maps the DT `handoff` reserved region (>= PAGE_SIZE).
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*h).magic_fw, 0);
+                core::ptr::write_volatile(&raw mut (*h).magic_ap, PPL_MAGIC_V2.to_le());
+                core::ptr::write_volatile(&raw mut (*h).lock_ap, 0);
+                core::ptr::write_volatile(&raw mut (*h).lock_fw, 0);
+                core::ptr::write_volatile(&raw mut (*h).turn, 0);
+                core::ptr::write_volatile(&raw mut (*h).cur_slot, init_slot.to_le());
+                core::ptr::write_volatile(&raw mut (*h).unk2, init_unk2);
+                core::ptr::write_volatile(&raw mut (*h).unk3, 0);
+                shim::zero_region(
+                    (&raw mut (*h).flush).cast::<u8>(),
+                    core::mem::size_of::<[UatFlushInfo; MAX_ASIDS + 1]>(),
+                    self.handoff_is_wb,
+                );
+                shim::clean_range(h.cast::<u8>(), core::mem::size_of::<UatHandoff>());
+                shim::dsb_sy();
+            }
+        }
+
+        if !self.spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS) {
+            for i in 3..kpt.l1_count {
+                // SAFETY: `i < kpt.l1_count` inside L1 page.
+                unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
+            }
+            // SAFETY: `[3..l1_count)` lies inside the L1 page.
+            shim::clean_range(
+                unsafe { kpt.l1_cpu.add(3).cast::<u8>() },
+                (kpt.l1_count - 3) * 8,
+            );
+            if !self.secondary_l1_cpu.is_null() {
+                for i in 3..kpt.l1_count {
+                    // SAFETY: inside secondary L1 page.
+                    unsafe { core::ptr::write_volatile(self.secondary_l1_cpu.add(i), 0) };
+                }
+                // SAFETY: `[3..l1_count)` lies inside secondary L1 page.
+                shim::clean_range(
+                    unsafe { self.secondary_l1_cpu.add(3).cast::<u8>() },
+                    (kpt.l1_count - 3) * 8,
+                );
+            }
+        }
+
+        {
+            let _irq = self.ppl_ap_lock.lock();
+            shim::zero_region(
+                self.ttbat_cpu.cast::<u8>(),
+                MAX_ASIDS * core::mem::size_of::<TtbatEntry>(),
+                !self.ttbat_from_dt || self.ttbat_is_wb,
+            );
+            // SAFETY: `ttbat_cpu` holds `MAX_ASIDS` entries.
+            unsafe {
+                core::ptr::write_volatile(
+                    &raw mut (*self.ttbat_cpu).ttb0,
+                    (klpt.l1_dma | PTE_VALID).to_le(),
+                );
+                core::ptr::write_volatile(
+                    &raw mut (*self.ttbat_cpu).ttb1,
+                    (kpt.l1_dma | PTE_VALID).to_le(),
+                );
+                let e1 = self.ttbat_cpu.add(1);
+                core::ptr::write_volatile(
+                    &raw mut (*e1).ttb0,
+                    (klpt.l1_dma | PTE_VALID | (1u64 << 48)).to_le(),
+                );
+                core::ptr::write_volatile(
+                    &raw mut (*e1).ttb1,
+                    (kpt.l1_dma | PTE_VALID | (1u64 << 48)).to_le(),
+                );
+            }
+            shim::clean_range(self.ttbat_cpu.cast::<u8>(), PAGE_SIZE);
+        }
+
+        kpt.clean_host_tables();
+        klpt.clean_all();
+        shim::dsb_sy();
+        shim::tlbi_vmalle1os();
+        Ok(())
+    }
+
+    /// Adopt the restarted firmware's `PublishedRoots` L1[2] table and re-attach all snapshotted
+    /// host L3/L1 links without migrating stale pre-hibernation L2 entries. Fails closed with
+    /// `EBUSY` if the restarted firmware placed a different descriptor in any host slot, and with
+    /// `EIO` if its L2 table is not in a page table region that the device tree reserves for it.
+    pub(crate) fn cold_restore_reattach(&self) -> Result<([u64; 3], u64, usize)> {
+        let mut kpt = self.kernel_pt.lock();
+        if self.is_detached() {
+            return Err(ENODEV);
+        }
+        if kpt.l1_count <= 2 {
+            return Err(EIO);
+        }
+        self.table_regions.invalidate();
+        if self.table_regions.pagetables.is_none() && kpt.l1_is_wb {
+            shim::flush_inval_range(kpt.l1_cpu.cast::<u8>(), PAGE_SIZE);
+        }
+
+        // SAFETY: `l1_count >= 3`, checked above.
+        let roots = unsafe {
+            [
+                core::ptr::read_volatile(kpt.l1_cpu),
+                core::ptr::read_volatile(kpt.l1_cpu.add(1)),
+                core::ptr::read_volatile(kpt.l1_cpu.add(2)),
+            ]
+        };
+        if (roots[2] & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE) {
+            return Err(EIO);
+        }
+
+        // The address comes from the firmware: only a page inside one of the regions that the
+        // device tree reserves for its page tables is used, through the mapping made at probe.
+        let fw_l2_pa = roots[2] & PTE_ADDR_MASK;
+        let mut fw_l2_cpu = self.table_regions.table_cpu(fw_l2_pa).ok_or(EIO)?;
+
+        let mut stale_remap: *mut u8 = core::ptr::null_mut();
+        let link_count = {
+            let snap_guard = self.hib_snap.lock();
+            let snap = snap_guard.as_ref().ok_or(ENODATA)?;
+            for &(j, desc) in snap.fw_l2_links.iter() {
+                // SAFETY: `j < PT_ENTRIES` inside the newly adopted 16 KiB L2 page.
+                let cur = unsafe { core::ptr::read_volatile(fw_l2_cpu.add(j)) };
+                if cur != 0 && cur != desc {
+                    return Err(EBUSY);
+                }
+            }
+            for &(i, desc) in snap.l1_links.iter() {
+                // SAFETY: `i < kpt.l1_count` inside L1 page.
+                let cur = unsafe { core::ptr::read_volatile(kpt.l1_cpu.add(i)) };
+                if cur != 0 && cur != desc {
+                    return Err(EBUSY);
+                }
+            }
+            if kpt.adopt_l2(2, fw_l2_cpu, fw_l2_pa, false)? {
+                stale_remap = self.adopted_l2_remap.replace(core::ptr::null_mut());
+            } else if let Some(e) = kpt.l2[2].as_ref() {
+                // The same page as before: its existing mapping stays the canonical one.
+                fw_l2_cpu = e.cpu;
+            }
+            for &(j, desc) in snap.fw_l2_links.iter() {
+                // SAFETY: `j < PT_ENTRIES` inside `fw_l2_cpu`.
+                unsafe { core::ptr::write_volatile(fw_l2_cpu.add(j), desc) };
+            }
+            shim::clean_range(fw_l2_cpu.cast::<u8>(), PAGE_SIZE);
+            for &(i, desc) in snap.l1_links.iter() {
+                // SAFETY: `i < kpt.l1_count` inside L1 page.
+                unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), desc) };
+            }
+            shim::clean_range(kpt.l1_cpu.cast::<u8>(), PAGE_SIZE);
+            snap.fw_l2_links.len() + snap.l1_links.len()
+        };
+
+        let fw_l2 = kpt.l2_dma(2);
+        let freed = kpt.take_freed_pt();
+        drop(kpt);
+        self.sync_and_mirror();
+        if !stale_remap.is_null() {
+            shim::mem_unmap(stale_remap, self.pagetables_wb);
+        }
+        PgTable::free_pt_pages(self.dev, freed);
+        Ok((roots, fw_l2, link_count))
+    }
+
+    /// Restore live user VMs' TTBAT entries once the restarted firmware has retired its opening
+    /// records, consuming the hibernation snapshot.
+    pub(crate) fn cold_restore_user_ttbat(&self) -> Result<usize> {
+        let snap = self.hib_snap.lock().take().ok_or(ENODATA)?;
+        let first = self.spec.first_user_asid as usize;
+        let last = (self.spec.last_user_asid as usize).min(MAX_ASIDS - 1);
+        let mut restored = 0usize;
+        {
+            let _irq = self.ppl_ap_lock.lock();
+            if self.is_detached() {
+                return Err(ENODEV);
+            }
+            for slot in first..=last {
+                let (ttb0, ttb1) = snap.ttbat[slot];
+                if ttb0 != 0 || ttb1 != 0 {
+                    // SAFETY: `slot < MAX_ASIDS` inside `ttbat_cpu`.
+                    unsafe {
+                        let e = self.ttbat_cpu.add(slot);
+                        core::ptr::write_volatile(&raw mut (*e).ttb0, ttb0);
+                        core::ptr::write_volatile(&raw mut (*e).ttb1, ttb1);
+                    }
+                    restored += 1;
+                }
+            }
+            shim::clean_range(self.ttbat_cpu.cast::<u8>(), PAGE_SIZE);
+            shim::dsb_sy();
+        }
+        self.binding_published.store(0, Ordering::Release);
+        shim::tlbi_vmalle1os();
+        Ok(restored)
+    }
+
     fn adopt_published_l2_locked(&self, kpt: &mut PgTable) -> Result<([u64; 3], *mut u8)> {
         if !self.pagetables_cpu.is_null() && self.pagetables_wb {
             shim::flush_inval_range(self.pagetables_cpu, self.pagetables_size as usize);
@@ -3545,6 +3935,9 @@ impl Uat {
     pub(crate) fn post_wake_adopt_published_roots(&self) -> Result<([u64; 3], u64)> {
         let (roots, fw_l2, freed, stale_remap) = {
             let mut kpt = self.kernel_pt.lock();
+            if self.is_detached() {
+                return Err(ENODEV);
+            }
             let (roots, stale_remap) = self.adopt_published_l2_locked(&mut kpt)?;
 
             if !self.spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS) {
@@ -3578,6 +3971,9 @@ impl Uat {
          * slices `map_segments` wrote (pgtable.rs:1269-1271): no table page is cleaned whole here.
          * The barrier in the clean below and in the invalidation orders those cleans first. */
         let kpt = self.kernel_pt.lock();
+        if self.is_detached() {
+            return;
+        }
 
         if !self.secondary_l1_cpu.is_null() && !kpt.l1_cpu.is_null() {
             for i in 2..kpt.l1_count {
@@ -3609,6 +4005,9 @@ impl Uat {
     ) -> Result<(u32, u8, u8)> {
         let (slot, generation) = {
             let mut g = self.asids.lock();
+            if self.is_detached() {
+                return Err(ENODEV);
+            }
             let Some((free, _)) = pick_asid(!g.bitmap, &g.returns, &g.fences, names, witnessed)
             else {
                 return Err(ENOSPC);
@@ -3647,9 +4046,15 @@ impl Uat {
         if use_ppl {
             if self.with_ppl_lock(write_ttbat).is_none() {
                 self.asids.lock().bitmap &= !(1u64 << slot);
-                return Err(ETIMEDOUT);
+                return Err(if self.is_detached() { ENODEV } else { ETIMEDOUT });
             }
         } else {
+            let _irq = self.ppl_ap_lock.lock();
+            if self.is_detached() {
+                drop(_irq);
+                self.asids.lock().bitmap &= !(1u64 << slot);
+                return Err(ENODEV);
+            }
             write_ttbat();
         }
         self.tlbi_asid(slot as u32);
@@ -3704,12 +4109,15 @@ impl Uat {
             }
         };
         if use_ppl {
-            if self.with_ppl_lock(clear_ttbat).is_none() {
+            if self.with_ppl_lock(clear_ttbat).is_none() && !self.is_detached() {
                 /* Do not modify TTBAT or recycle this ASID without the firmware handoff lock. */
                 return false;
             }
         } else {
-            clear_ttbat();
+            let _irq = self.ppl_ap_lock.lock();
+            if !self.is_detached() {
+                clear_ttbat();
+            }
         }
         {
             let mut g = self.asids.lock();
@@ -3869,8 +4277,9 @@ impl PinnedDrop for Uat {
 #[kernel::macros::kunit_tests(aurora_uat_fastpath)]
 mod tests {
     use super::{
-        encode_fw_pte, encode_user_pte, unmap_pt_ranges_two_step, PgTable, CONST_ZERO, L2_SHIFT,
-        PTE_ADDR_MASK, PTE_GPU_CACHED_RW, PTE_GPU_SHARED_RW, PTE_VALID, PT_ENTRIES,
+        encode_fw_pte, encode_user_pte, region_page_offset, unmap_pt_ranges_two_step, PgTable,
+        ReservedRegion, TableRegions, CONST_ZERO, L2_SHIFT, PTE_ADDR_MASK, PTE_GPU_CACHED_RW,
+        PTE_GPU_SHARED_RW, PTE_VALID, PT_ENTRIES,
     };
     use crate::chip::PAGE_SIZE;
     use core::cell::RefCell;
@@ -4570,6 +4979,108 @@ mod tests {
         PgTable::free_pt_pages(core::ptr::null_mut(), freed);
         drop(pt);
         crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, alias_cpu, alias_dma);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu, fw_dma);
+    }
+
+    #[test]
+    fn test_region_page_offset() {
+        const PAGE: u64 = PAGE_SIZE as u64;
+        const BASE: u64 = 0x10_0000;
+        let at = |pa: u64| region_page_offset(pa, BASE, 2 * PAGE);
+        assert_eq!(at(BASE), Some(0));
+        assert_eq!(at(BASE + PAGE), Some(PAGE_SIZE));
+        // Below the region, only partly inside it and behind it.
+        assert_eq!(at(BASE - PAGE), None);
+        assert_eq!(at(BASE + PAGE + 1), None);
+        assert_eq!(at(BASE + 2 * PAGE), None);
+        // No region, and an address whose page wraps around.
+        assert_eq!(region_page_offset(0, 0, 2 * PAGE), None);
+        assert_eq!(region_page_offset(u64::MAX, 1, u64::MAX), None);
+    }
+
+    /// A page that stands in for a table in reserved memory, and the region that holds it.
+    fn reserved_table() -> (*mut u8, u64, ReservedRegion) {
+        let (cpu, dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("simulated firmware table");
+        let map = crate::shim::memremap(dma, PAGE_SIZE, true);
+        assert!(!map.is_null());
+        let region = ReservedRegion {
+            phys: dma,
+            size: PAGE_SIZE as u64,
+            cpu: map,
+            is_wb: true,
+        };
+        (cpu, dma, region)
+    }
+
+    #[test]
+    fn test_table_regions_under_each_name() {
+        for name in 0..3 {
+            let (cpu, dma, region) = reserved_table();
+            let map = region.cpu.cast::<u64>();
+            let mut region = Some(region);
+            let mut only = |n: usize| if n == name { region.take() } else { None };
+            let regions = TableRegions {
+                pagetables: only(0),
+                l2_pagetables: only(1),
+                shared_l2: only(2),
+            };
+            regions.invalidate();
+            assert_eq!(regions.table_cpu(dma), Some(map));
+            assert_eq!(regions.table_cpu(dma + PAGE_SIZE as u64), None);
+            drop(regions);
+            crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, cpu, dma);
+        }
+    }
+
+    #[test]
+    fn test_cold_restore_reattach_needs_a_reserved_l2() {
+        use super::{Uat, L1_SHIFT, PTE_FW_SHARED_RW, PTE_TABLE};
+        use kernel::error::code::EIO;
+
+        let spec = crate::chip::lookup_by_id(0x6050).expect("M5 Max PublishedRoots spec");
+        let uat = Uat::new(core::ptr::null_mut(), spec).expect("Uat::new");
+        let mut uat = kernel::sync::Arc::into_unique_or_drop(uat).expect("only reference");
+        let va = 2u64 << L1_SHIFT;
+        let phys = 0x6000_0000u64;
+        assert!(uat
+            .map_kernel_fw_range(va, phys, PG, PTE_FW_SHARED_RW)
+            .is_ok());
+        assert!(uat.snapshot_hib().is_ok());
+
+        // The restarted firmware publishes an empty L2 table of its own.
+        let (fw_cpu, fw_dma, region) = reserved_table();
+        let host_dma = {
+            let kpt = uat.kernel_pt.lock();
+            // SAFETY: `l1_cpu` has at least 3 entries.
+            unsafe {
+                core::ptr::write_volatile(
+                    kpt.l1_cpu.add(2),
+                    (fw_dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE,
+                );
+            }
+            kpt.l2_dma(2)
+        };
+        assert_ne!(host_dma, fw_dma);
+
+        // In no reserved region: refused, and nothing is adopted.
+        assert_eq!(uat.cold_restore_reattach().err(), Some(EIO));
+        assert_eq!(uat.kernel_pt.lock().l2_dma(2), host_dma);
+
+        // In a region that is only called `shared-l2`, as on T8142: adopted with the host's link.
+        // SAFETY: only an unpinned field is replaced, and nothing is moved out of `uat`.
+        unsafe { uat.as_mut().get_unchecked_mut() }.table_regions.shared_l2 = Some(region);
+        let (roots, fw_l2, links) = uat.cold_restore_reattach().unwrap();
+        assert_eq!(roots[2] & PTE_ADDR_MASK, fw_dma);
+        assert_eq!(fw_l2, fw_dma);
+        assert_eq!(links, 1);
+        assert_eq!(
+            uat.kernel_pt.lock().lookup(va),
+            encode_fw_pte(phys, PTE_FW_SHARED_RW)
+        );
+        assert!(uat.adopted_l2_remap.current().is_null());
+
+        drop(uat);
         crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu, fw_dma);
     }
 

@@ -1621,6 +1621,8 @@ impl Firmware {
         }
     }
 
+    pub(crate) fn cold_hib_epoch(&self) -> u64 { self.cold_hib_epoch.load(Ordering::Acquire) }
+
     #[inline(never)]
     fn log_sksm_wedge_diagnostics(
         &self, distinct_asids: u32, timeouts: u32, elapsed_ms: u64, now_ns: u64,
