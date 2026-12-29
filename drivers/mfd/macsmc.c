@@ -2487,7 +2487,9 @@ static int apple_smc_managed_idle(struct apple_smc *smc)
 		return ret;
 	smc->ap_notified = true;
 	/* Leave anything behind the reply in the outbox to wake the SoC. */
-	return apple_smc_saved_ap_idle(smc, NULL, NULL);
+	ret = apple_smc_saved_ap_idle(smc, NULL, NULL);
+	/* An earlier event has already lost its mailbox interrupt. */
+	return ret ?: apple_smc_saved_event(smc);
 }
 
 /* Keep the warning outstanding through controller shutdown. The owner

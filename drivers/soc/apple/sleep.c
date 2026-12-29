@@ -15121,6 +15121,64 @@ static bool ultra_storage_stop(void)
 	return ultra_storage_matches(2) && ultra_engine_ready(true);
 }
 
+/* Snapshot the primary PMU while a failed read can still refuse entry.
+ * The alarm driver is suspended and the boot CPU owns the final exchange.
+ */
+static int ultra_alarm_snapshot(struct apple_sleep *s)
+{
+	s->smc_event_taken = false;
+	s->region->spmi_runtime_mask = readl(s->spmi + M5_SPMI_IRQ_EN);
+	return t6050_sleep_check_alarm(s);
+}
+
+/* Only a consumed notification needs a temporary alarm. Preserve the
+ * alarm driver's control and mask bits, including a later user alarm.
+ */
+static int ultra_event_alarm(struct apple_sleep *s, int notice)
+{
+	struct apple_sleep_region_state *r = s->region;
+	u8 off, mask, on, ctl, compare[4];
+	int ret;
+
+	if (notice != 1)
+		return notice;
+	if (!s->rtc.read)
+		return -EIO;
+	s->smc_event_taken = true;
+	s->timer_at = __arch_counter_get_cntpct();
+	sleep_rtc_wake_soon(s, s->timer_at, r->alarm_compare, &r->alarm_valid);
+	if (!s->rtc.ours)
+		return 0;
+
+	off = s->rtc.ctl & ~(T6050_RTC_CTL_FIRED | T6050_RTC_CTL_ARMED);
+	mask = s->rtc.mask & ~BIT(0);
+	on = off | T6050_RTC_CTL_ARMED;
+	ret = t6050_sleep_pmu_write(s, T6050_RTC_CTL, &off, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_write(s, T6050_RTC_COMPARE, r->alarm_compare, 4);
+	if (!ret)
+		ret = t6050_sleep_pmu_write(s, T6050_RTC_MASK, &mask, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_write(s, T6050_RTC_CTL, &on, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_CTL,
+					   NULL, &ctl, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_MASK,
+					   NULL, &mask, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE,
+					   NULL, compare, sizeof(compare));
+	if (!ret && (!t6050_rtc_alarm_armed(ctl, mask) ||
+		     memcmp(compare, r->alarm_compare, sizeof(compare))))
+		ret = -EIO;
+	if (ret)
+		sleep_rtc_restore(s, t6050_sleep_pmu_write);
+	return ret;
+}
+
+static int ultra_event_wake(void);
+
 static void ultra_terminal_notice(void)
 {
 	u32 vote;
@@ -15140,11 +15198,9 @@ static void ultra_terminal_notice(void)
 	if (ret)
 		return;
 	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_AP_IDLE, 0, NULL);
-	if (ultra_engine_enabled) {
-		if (!ret)
-			ultra_engine_enter();
-		return;
-	}
+	if (ultra_engine_enabled && !ultra_event_alarm(ultra.s, ret) &&
+	    (!ultra.s->smc_event_taken || !ultra_event_wake()))
+		ultra_engine_enter();
 }
 
 static bool ultra_wake_valid(void);
@@ -15950,6 +16006,8 @@ static void ultra_wake_pen(void)
 		ultra_smc_level = aic_sleep_irq_level(ultra_smc_irq);
 		ultra_physical_reason = ultra_pmu_reason();
 		ultra_physical_level = aic_sleep_irq_level(ultra_pmu_irq);
+		if (sleep_rtc_restore(ultra.s, t6050_sleep_pmu_write))
+			goto refused;
 	}
 	for (cpu = 1; cpu < ARRAY_SIZE(ultra_cpus); cpu++) {
 		struct ultra_cpu *uc = &ultra_cpus[cpu];
@@ -16137,7 +16195,9 @@ static int ultra_commit(void)
 				local_irq_restore(flags);
 				return ret;
 			}
-			if (ultra_session_task() && (ultra_gp_wake_check() || pm_wakeup_pending())) {
+			if (ultra_alarm_snapshot(ultra.s) ||
+			    ultra.s->region->alarm_valid != !!ultra_caller_target ||
+			    ultra_gp_wake_check() || pm_wakeup_pending()) {
 				local_irq_restore(flags);
 				return -EBUSY;
 			}
@@ -16296,7 +16356,7 @@ static u32 ultra_wake_target(unsigned int die, unsigned int word, bool armed)
 		return b->saved[word];
 	if (ultra_gp_restart && READ_ONCE(ultra_session_owner))
 		return ultra_session_wake_mask(die, word, b->implemented[word], b->mask[word],
-					       ultra_caller_target != 0);
+					       ultra_caller_target || ultra.s->smc_event_taken);
 	return ultra_managed_wake_mask(ultra_gp_restart, die, word, b->implemented[word],
 				     b->mask[word]);
 }
@@ -16311,6 +16371,23 @@ static bool ultra_wake_matches(bool armed)
 				return false;
 	}
 	return true;
+}
+
+/* Button-only entry normally masks the PMU. Open only its verified
+ * die-zero source and keep the SMC mailbox enabled for a second event.
+ */
+static int ultra_event_wake(void)
+{
+	unsigned int word = ULTRA_PMU_WAKE / 32;
+	u32 target = ultra_wake_target(0, word, true);
+
+	if (!(target & BIT(ULTRA_PMU_WAKE % 32))) {
+		writel(target, ultra_wake_reg(0, word));
+		if (ultra_wake_matches(true))
+			return 0;
+	}
+	sleep_rtc_restore(ultra.s, t6050_sleep_pmu_write);
+	return -EIO;
 }
 
 static int ultra_wake_plan(u32 implemented, u32 allowed, u32 saved, u32 *mask)
@@ -16483,6 +16560,7 @@ static int ultra_wake_restore(void)
 	bool held = ultra_wake_matches(true), restored;
 
 	ultra_wake_write(false);
+	ultra.s->smc_event_taken = false;
 	ultra_wake.armed = false;
 	restored = ultra_wake_matches(false);
 	ultra_wake.failed = !restored || !held;
@@ -17545,7 +17623,11 @@ static int ultra_qualify(struct apple_sleep *s)
 		return ret;
 	dev_set_drvdata(dev, s);
 	s2idle_set_ops(&ultra_s2idle_ops);
-	if (!ultra_full_inventory(s))
+	if (!ultra_full_inventory(s) || !ultra.pmu_bus)
+		return 0;
+	s->region->pmu_bus = &ultra.pmu_bus->dev;
+	s->spmi = devm_ioremap(dev, ultra_spmi_base[0], SZ_16K);
+	if (!s->spmi)
 		return 0;
 	if (!ultra_wake_map(dev)) {
 #if IS_BUILTIN(CONFIG_RTC_CLASS)

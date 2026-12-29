@@ -1709,14 +1709,14 @@ static void macsmc_managed_idle_event_test(struct kunit *test)
 	struct apple_smc *smc = macsmc_test_saved_scope(test);
 	int ret;
 
-	/* An event in front of the answer is held for replay on resume. */
+	/* An event in front needs a wake as well as replay on resume. */
 	smc->sleep_policy = NULL;
 	smc->saved_committed = true;
 	ctx->event_before_idle = true;
 	mutex_lock(&smc->mutex);
 	ret = apple_smc_managed_idle(smc);
 	mutex_unlock(&smc->mutex);
-	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ret, 1);
 	KUNIT_EXPECT_TRUE(test, smc->ap_notified);
 	KUNIT_EXPECT_TRUE(test, ctx->event);
 

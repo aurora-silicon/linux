@@ -5865,6 +5865,11 @@ static int apple_sleep_test_rtc_notice(void *data, u64 *sent, u64 *ack)
 	return t->notice;
 }
 
+static int apple_sleep_test_rtc_ultra(struct apple_sleep_test_pmu_rtc *t)
+{
+	return ultra_alarm_snapshot(&t->s) ?: ultra_event_alarm(&t->s, t->notice);
+}
+
 static int apple_sleep_test_rtc_t6050(struct apple_sleep_test_pmu_rtc *t)
 {
 	int ret = t6050_sleep_check_alarm(&t->s) ?: t6050_sleep_commit_notice(&t->s);
@@ -5919,6 +5924,7 @@ static const struct apple_sleep_test_rtc_soc {
 	{ "T6030", apple_sleep_test_rtc_t6030, t6030_pmu_wake_write },
 	{ "T6031", apple_sleep_test_rtc_t6031, t6030_pmu_wake_write },
 	{ "T6050", apple_sleep_test_rtc_t6050, t6050_sleep_pmu_write, -EIO },
+	{ "T6050Ultra", apple_sleep_test_rtc_ultra, t6050_sleep_pmu_write, -EIO },
 };
 
 static void apple_sleep_test_rtc_desc(const struct apple_sleep_test_rtc_soc *soc, char *desc)

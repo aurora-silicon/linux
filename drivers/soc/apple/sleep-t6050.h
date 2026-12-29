@@ -692,7 +692,7 @@ static void sleep_rtc_wake_soon(struct apple_sleep *s, u64 timer_at, u8 *compare
  * At the wake, before any device resumes: the alarm as the RTC's driver left it, so that a
  * user's later one still comes. Disarmed and its event cleared (by writing it) first.
  */
-static void sleep_rtc_restore(struct apple_sleep *s,
+static int sleep_rtc_restore(struct apple_sleep *s,
 			      int (*write)(struct apple_sleep *s, u16 address, const u8 *val,
 					   unsigned int len))
 {
@@ -701,7 +701,7 @@ static void sleep_rtc_restore(struct apple_sleep *s,
 	int ret;
 
 	if (!s->rtc.ours)
-		return;
+		return 0;
 	s->rtc.ours = false;
 	ret = write(s, T6050_RTC_CTL, &off, 1);
 	if (!ret)
@@ -712,6 +712,7 @@ static void sleep_rtc_restore(struct apple_sleep *s,
 		ret = write(s, T6050_RTC_CTL, &ctl, 1);
 	if (ret)
 		dev_warn(s->dev, "the RTC's alarm not put back after the wake: %d\n", ret);
+	return ret;
 }
 
 /*
