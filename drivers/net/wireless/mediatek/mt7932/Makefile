@@ -21,5 +21,6 @@ obj-$(CONFIG_MT7932_SOFTMAC) += mt7932-softmac.o
 mt7932-softmac-y := $(addsuffix .softmac.o, mt7932 recovery calibration_transport data frontend \
 	link startup reset lifecycle station power wow sta)
 $(obj)/%.softmac.o: KBUILD_CFLAGS += -DMT7932_SOFTMAC
+$(obj)/%.softmac.o: modname-multi = mt7932-softmac
 $(obj)/%.softmac.o: $(src)/%.c FORCE
 	$(call if_changed_rule,cc_o_c)
