@@ -96,7 +96,7 @@ static void sta_key_shown_test(struct kunit *test)
 	}
 	KUNIT_EXPECT_FALSE(test, mt7932_sta_key_shown(k0, 0, 0));
 	KUNIT_EXPECT_TRUE(test, mt7932_sta_key_gone(0, 0));
-	KUNIT_EXPECT_TRUE(test, mt7932_sta_key_gone(~k0, ~GENMASK(20, 16)));
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_key_gone(~k0, ~(u32)GENMASK(20, 16)));
 	KUNIT_EXPECT_FALSE(test, mt7932_sta_key_gone(k0, 0));
 	KUNIT_EXPECT_FALSE(test, mt7932_sta_key_gone(U32_MAX, U32_MAX));
 	KUNIT_EXPECT_EQ(test, MT7932_STA_WTBL_WORD(4, 2), 0x38408);

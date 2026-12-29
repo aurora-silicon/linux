@@ -3076,12 +3076,12 @@ void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length)
 	if (ret) {
 		i = ret == -EBADMSG ? 0 : ret == -EOPNOTSUPP ? 1 : ret == -EMSGSIZE ? 2 : 3;
 		if (s->rx_bad[i]++ < 16)
-			sta_trace(s, 'B', -ret, length, packet, 24);
+			sta_trace(s, 'B', -ret, length, packet, min_t(size_t, length, 24));
 		return;
 	}
 	if (f.translated) {
 		if (s->rx_translated++ < 16)
-			sta_trace(s, 'H', 0, length, packet, 24);
+			sta_trace(s, 'H', 0, length, packet, min_t(size_t, length, 24));
 		return;
 	}
 	if (READ_ONCE(s->mon)) {

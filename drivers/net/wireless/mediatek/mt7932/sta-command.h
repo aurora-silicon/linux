@@ -112,10 +112,14 @@ static inline bool mt7932_sta_mode_ok(const u8 *body, size_t length, const u8 *c
 static inline bool mt7932_sta_config_ok(const u8 *body, size_t length, const u8 *records,
 					unsigned int count)
 {
-	unsigned int i, n = body[8];
-	size_t size = n * MT7932_STA_CONFIG_RECORD;
+	unsigned int i, n;
+	size_t size;
 
-	if (length != MT7932_STA_CONFIG_SIZE || !records || !n || n > 4 || n > count ||
+	if (length != MT7932_STA_CONFIG_SIZE || !records)
+		return false;
+	n = body[8];
+	size = n * MT7932_STA_CONFIG_RECORD;
+	if (!n || n > 4 || n > count ||
 	    get_unaligned_le32(body) || get_unaligned_le32(body + 4) != 1 || body[9] ||
 	    get_unaligned_le16(body + 10) != size ||
 	    memchr_inv(body + 12 + size, 0, MT7932_STA_CONFIG_SIZE - 12 - size))

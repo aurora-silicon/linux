@@ -23,6 +23,15 @@ struct mt7932_sta_unite {
 	u8 data[MT7932_STA_UNITE_MAX];
 };
 
+/* The same header, QoS field and fourth address included. The first part's has the A-MSDU bit. */
+static inline bool mt7932_sta_unite_same(const u8 *first, const u8 *p, size_t header)
+{
+	size_t qos = header - (get_unaligned_le16(p) & 0x8000 ? 6 : 2);
+
+	return !memcmp(first, p, qos) && first[qos] == (p[qos] | 0x80) &&
+	       !memcmp(first + qos + 1, p + qos + 1, header - qos - 1);
+}
+
 static inline int mt7932_sta_unite(struct mt7932_sta_unite *u, const u8 *p, size_t length,
 				   u8 part, u32 state, const u8 *pn)
 {
@@ -31,7 +40,7 @@ static inline int mt7932_sta_unite(struct mt7932_sta_unite *u, const u8 *p, size
 	bool first = part == 3;
 
 	/* QoS data, with room for the header of one subframe. */
-	if ((fc & 0x8c) != 0x88 || length < header + 2 + 14) {
+	if ((fc & 0xfc) != 0x88 || length < header + 2 + 14) {
 		u->open = false;
 		return -EINVAL;
 	}
@@ -49,7 +58,7 @@ static inline int mt7932_sta_unite(struct mt7932_sta_unite *u, const u8 *p, size
 		if (pn)
 			memcpy(u->pn, pn, sizeof(u->pn));
 		u->open = true;
-	} else if (!u->open || memcmp(u->data, p, 24) || u->state != state ||
+	} else if (!u->open || !mt7932_sta_unite_same(u->data, p, header) || u->state != state ||
 		   u->numbered != !!pn || (pn && memcmp(u->pn, pn, sizeof(u->pn)))) {
 		u->open = false;
 		return -ESTALE;
