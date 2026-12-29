@@ -93,6 +93,7 @@ STA_TUNE(uint, sta_leave_ms, 1000, 0600,
 #define STA_BYE_MS	100	/* for the goodbye to leave, before the AP is forgotten */
 #define STA_ASK_MS	500	/* for the ACK of our own question, as mac80211's probe_wait_ms */
 #define STA_DRAIN_MS	500	/* for the last frames with the old key, the AP asks again after 1 s */
+#define STA_LAST_MS	2000	/* for the chip to finish with an AP that is being forgotten */
 #define STA_KEY_MS	100	/* for a key to come or go in the chip, 6 at most so far */
 /* hostapd sends group key message 1 at 0, 0.5, 1.5 and 2.5 s and gives up at 3.5
  * (eapol_key_timeout_first_group, eapol_key_timeout_subseq, four tries).
@@ -134,6 +135,7 @@ struct mt7932_sta {
 	struct mt7932_sta_slot slot;	/* command_mutex, fixed while there is a peer */
 	bool other;			/* this connection has the second pair */
 	bool key_kept;			/* command_mutex: the chip has a key that mac80211 took away */
+	u8 chip_key[8];			/* command_mutex: the cipher each entry of the chip got last */
 	u8 hw_keys[5];	/* command_mutex: ciphers of group keys 0..3, then pairwise */
 	bool pm_linked;	/* command_mutex */
 	u64 beacon_lost, beacon_events;
@@ -186,8 +188,9 @@ struct mt7932_sta {
 	u64 known, active;		/* the AP's last data for us, the last data either way */
 	struct mt7932_sta_run run;	/* what kind of traffic there is, response_lock */
 	u64 back;			/* the last stray block ack frame */
+	bool bye_secret, bye_left;	/* the goodbye is encrypted, and may still be in the chip */
 	bool listen_idle;		/* listening until there is traffic again */
-	u64 checks, idles, knocks, waits;
+	u64 checks, idles, knocks, waits, left_behind;
 	struct sk_buff *knock;		/* our own question on its way, never dereferenced */
 	struct ieee80211_sband_iftype_data he[2];	/* 2.4 and 5 GHz */
 
@@ -664,6 +667,7 @@ static void sta_mgmt_work(struct work_struct *work)
 		if (bye) {
 			reinit_completion(&s->bye_done);
 			s->bye_pid = pid;
+			s->bye_secret = encrypt;
 		}
 		spin_unlock_irqrestore(&m->response_lock, flags);
 		if (old)
@@ -1470,9 +1474,10 @@ static void sta_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u32 qu
 	spin_lock_irqsave(&s->m->response_lock, flags);
 	wait = s->bye_pid && !s->closed;
 	spin_unlock_irqrestore(&s->m->response_lock, flags);
-	if (wait && !wait_for_completion_timeout(&s->bye_done, msecs_to_jiffies(STA_BYE_MS)))
-		s->bye_late++;
+	wait = wait && !wait_for_completion_timeout(&s->bye_done, msecs_to_jiffies(STA_BYE_MS));
+	s->bye_late += wait;
 	spin_lock_irqsave(&s->m->response_lock, flags);
+	s->bye_left |= wait && s->bye_secret;
 	s->bye_pid = 0;
 	spin_unlock_irqrestore(&s->m->response_lock, flags);
 }
@@ -2280,25 +2285,116 @@ static int sta_push_bss(struct mt7932_sta *s, bool peer, bool connected)
 	return sta_request(s, 0x12, body, sizeof(body));
 }
 
-/* The pairwise key that waited for its successor in the chip has none. Until it is
- * gone sta_send_data() lets nothing pass that mac80211 has encrypted.
+/* command_mutex held. Wait until the chip's table has a key of the AP with this cipher, or none. */
+static int sta_wait_key(struct mt7932_sta *s, u8 cipher)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(STA_KEY_MS) + 1;
+	u8 entry = s->slot.wtbl;
+	u32 word0, word2;
+	bool last;
+
+	do {
+		last = time_after(jiffies, end);
+		word0 = mt_read(s->m, MT7932_STA_WTBL_WORD(entry, 0));
+		word2 = mt_read(s->m, MT7932_STA_WTBL_WORD(entry, 2));
+		if (cipher ? mt7932_sta_key_shown(word0, word2, cipher) :
+			     mt7932_sta_key_gone(word0, word2))
+			return 0;
+		if (READ_ONCE(s->closed) || READ_ONCE(s->m->link_failed))
+			return -EIO;
+		usleep_range(100, 200);
+	} while (!last);
+	dev_warn_ratelimited(&s->m->pdev->dev, "the chip %s, not connecting\n",
+			     cipher ? "doesn't show the new key" : "still has an old key");
+	return -ETIMEDOUT;
+}
+
+/* command_mutex held, and nothing that needs the key is given to the chip. Wait until it has
+ * sent what it has. Frames that count as lost may still be there.
+ */
+static bool sta_all_back(struct mt7932_sta *s, unsigned int ms)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(ms) + 1;
+
+	while (READ_ONCE(s->m->tx_released) != READ_ONCE(s->tx_data)) {
+		if (time_after(jiffies, end) || READ_ONCE(s->closed))
+			return false;
+		usleep_range(1000, 2000);
+	}
+	return true;
+}
+
+/* The same. Take the key out of the AP's entry, but never while a frame may need it. */
+static int sta_clear_key(struct mt7932_sta *s)
+{
+	u8 body[64], entry = s->slot.wtbl;
+
+	if (mt7932_sta_key_gone(mt_read(s->m, MT7932_STA_WTBL_WORD(entry, 0)),
+				mt_read(s->m, MT7932_STA_WTBL_WORD(entry, 2))))
+		return 0;
+	if (!sta_all_back(s, STA_KEY_MS))
+		return -EBUSY;
+	mt7932_sta_build_key(body, 0, s->bssid, false, true, 0,
+			     s->chip_key[entry & 7] ?: MT_CIPHER_AES_CCMP, body, 16);
+	mt7932_sta_slot_key(body, &s->slot);
+	return sta_request(s, 0x07, body, sizeof(body)) ?: sta_wait_key(s, MT_CIPHER_NONE);
+}
+
+/* The pairwise key that waited for its successor in the chip has none. It stays there until
+ * the AP is forgotten, but sta_send_data() lets nothing pass that needs it.
  */
 static void sta_drop_kept_key(struct mt7932_sta *s)
 {
 	unsigned long flags;
-	u8 body[64];
 
 	mutex_lock(&s->m->command_mutex);
 	if (s->key_kept) {
 		s->key_kept = false;
-		mt7932_sta_build_key(body, 0, s->bssid, false, true, 0, s->hw_keys[4], body, 16);
-		mt7932_sta_slot_key(body, &s->slot);
 		spin_lock_irqsave(&s->m->response_lock, flags);
 		WRITE_ONCE(s->hw_keys[4], MT_CIPHER_NONE);
 		spin_unlock_irqrestore(&s->m->response_lock, flags);
-		sta_request(s, 0x07, body, sizeof(body));
 	}
 	mutex_unlock(&s->m->command_mutex);
+}
+
+/* command_mutex held, and nothing more is given to the chip. Frames that it still has are
+ * marked as encrypted, and without their key it sends them in the clear. So the key goes
+ * last, and only when the chip has given every frame back. Those that count as lost may
+ * be with it all the same. If one stays, a reset is all that surely stops it, and before
+ * the firmware hears that the AP is gone: that may take the key away.
+ */
+static void sta_forget_ap(struct mt7932_sta *s)
+{
+	struct mt7932 *m = s->m;
+	unsigned long flags;
+	bool secret, left;
+	u8 body[32];
+	int ret;
+
+	secret = !mt7932_sta_key_gone(mt_read(m, MT7932_STA_WTBL_WORD(s->slot.wtbl, 0)),
+				      mt_read(m, MT7932_STA_WTBL_WORD(s->slot.wtbl, 2)));
+	/* On the AP's channel, which is given back after this. */
+	left = secret && (!sta_all_back(s, STA_LAST_MS) || READ_ONCE(s->bye_left));
+	if (left) {
+		s->left_behind++;
+		ret = -ETIMEDOUT;
+	} else {
+		sta_set_listen(s, false);
+		sta_release_channel(s);
+		mt7932_peer_queue(body, s->slot.station, false);
+		ret = sta_request(s, 0x6b, body, sizeof(body));
+		mt7932_sta_build_remove(body);
+		mt7932_sta_slot_remove(body, &s->slot);
+		ret = sta_request(s, 0x14, body, MT7932_STA_REMOVE) ?: ret;
+		if (secret && !ret)
+			ret = sta_clear_key(s);
+	}
+	if (secret && ret) {
+		spin_lock_irqsave(&m->response_lock, flags);
+		mt_sta_broken_locked(m, "frames or a key of an AP that is gone stay in the chip",
+				     ret);
+		spin_unlock_irqrestore(&m->response_lock, flags);
+	}
 }
 
 static int sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
@@ -2309,7 +2405,7 @@ static int sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	struct mt7932 *m = s->m;
 	unsigned long flags;
 	u64 jumps;
-	u8 body[200], queue[32];
+	u8 body[200];
 	int ret = 0;
 
 	sta_trace(s, 'S', new, old, NULL, 0);
@@ -2346,6 +2442,7 @@ static int sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		memset(&s->quiet, 0, sizeof(s->quiet));
 		s->probe_ns = 0;
 		WRITE_ONCE(s->back, 0);
+		s->bye_left = false;
 		memset(&s->pn, 0, sizeof(s->pn));
 		memset(&s->rx_ba, 0, sizeof(s->rx_ba));
 		memset(&s->data_rate, 0, sizeof(s->data_rate));
@@ -2383,13 +2480,7 @@ static int sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		spin_unlock(&m->data_lock);
 		spin_unlock_irqrestore(&m->response_lock, flags);
 		sta_forget_out(s);
-		sta_set_listen(s, false);
-		sta_release_channel(s);
-		mt7932_peer_queue(queue, s->slot.station, false);
-		sta_request(s, 0x6b, queue, sizeof(queue));
-		mt7932_sta_build_remove(body);
-		mt7932_sta_slot_remove(body, &s->slot);
-		sta_request(s, 0x14, body, MT7932_STA_REMOVE);
+		sta_forget_ap(s);
 	}
 	spin_lock_irqsave(&m->response_lock, flags);
 	s->authorized = new == IEEE80211_STA_AUTHORIZED;
@@ -3367,8 +3458,8 @@ static ssize_t softmac_sta_show(struct device *dev, struct device_attribute *att
 			   cfg80211_calculate_bitrate(&s->seen_tx.rate) * 100, s->seen_tx.rates,
 			   s->tx_events, s->samples, s->seen_tx.ampdu, s->rx_ampdu);
 	n += sysfs_emit_at(buf, n,
-			   "ba_rx_start=%llu ba_rx_stop=%llu ba_tx_event=%llu ba_frames=%llu ba_refused=%llu\n",
-			   s->ba[0], s->ba[1], s->ba[2], s->ba[3], s->ba_refused);
+			   "left_behind=%llu ba_rx_start=%llu ba_rx_stop=%llu ba_tx_event=%llu ba_frames=%llu ba_refused=%llu\n",
+			   s->left_behind, s->ba[0], s->ba[1], s->ba[2], s->ba[3], s->ba_refused);
 	n += sysfs_emit_at(buf, n, "raw_power_legacy=%d raw_power_other=%d other_rates=%llu loud=%u\n",
 			   mt7932_sta_tx_power(&s->seen_tx, 0), mt7932_sta_tx_power(&s->seen_tx, 1),
 			   s->seen_tx.other_rates, s->loud);
@@ -3541,28 +3632,6 @@ static u8 sta_cipher(u32 cipher)
 	return MT_CIPHER_NONE;
 }
 
-/* command_mutex held. Wait until the chip's table has a key of the AP with this cipher, or none. */
-static int sta_wait_key(struct mt7932_sta *s, u8 cipher)
-{
-	unsigned long end = jiffies + msecs_to_jiffies(STA_KEY_MS) + 1;
-	u8 entry = s->slot.wtbl;
-	u32 word0, word2;
-	bool last;
-
-	do {
-		last = time_after(jiffies, end);
-		word0 = mt_read(s->m, MT7932_STA_WTBL_WORD(entry, 0));
-		word2 = mt_read(s->m, MT7932_STA_WTBL_WORD(entry, 2));
-		if (cipher ? mt7932_sta_key_shown(word0, word2, cipher) :
-			     mt7932_sta_key_gone(word0, word2))
-			return 0;
-		usleep_range(100, 200);
-	} while (!last);
-	dev_warn_ratelimited(&s->m->pdev->dev, "the chip %s, not connecting\n",
-			     cipher ? "doesn't show the new key" : "still has an old key");
-	return -ETIMEDOUT;
-}
-
 /* command_mutex held. The key of a new connection is in use once the chip shows it. To be
  * sure that it's this one, there must be none before. A key that takes the place of another
  * can't be told apart that way: until the chip has it, it uses the old one and goes on
@@ -3571,10 +3640,12 @@ static int sta_wait_key(struct mt7932_sta *s, u8 cipher)
 static int sta_new_key(struct mt7932_sta *s, const u8 *body, size_t length, u8 cipher)
 {
 	unsigned long flags;
-	u8 none[64];
 	int ret;
 
 	if (s->key_kept) {
+		/* Not over a key that a frame in the chip may still need. */
+		if (!sta_all_back(s, 0))
+			return -EBUSY;
 		ret = sta_request(s, 0x07, body, length);
 		if (!ret)
 			msleep(20);	/* or the AP couldn't read the first frames */
@@ -3583,15 +3654,10 @@ static int sta_new_key(struct mt7932_sta *s, const u8 *body, size_t length, u8 c
 	spin_lock_irqsave(&s->m->response_lock, flags);
 	WRITE_ONCE(s->hw_keys[4], MT_CIPHER_NONE);
 	spin_unlock_irqrestore(&s->m->response_lock, flags);
-	if (!mt7932_sta_key_gone(mt_read(s->m, MT7932_STA_WTBL_WORD(s->slot.wtbl, 0)),
-				 mt_read(s->m, MT7932_STA_WTBL_WORD(s->slot.wtbl, 2)))) {
-		mt7932_sta_build_key(none, 0, s->bssid, false, true, 0, MT_CIPHER_AES_CCMP,
-				     none, 16);
-		mt7932_sta_slot_key(none, &s->slot);
-		ret = sta_request(s, 0x07, none, sizeof(none)) ?: sta_wait_key(s, MT_CIPHER_NONE);
-		if (ret)
-			return ret;
-	}
+	ret = sta_clear_key(s);
+	if (ret)
+		return ret;
+	s->chip_key[s->slot.wtbl & 7] = cipher;
 	return sta_request(s, 0x07, body, length) ?: sta_wait_key(s, cipher);
 }
 
@@ -3643,14 +3709,15 @@ static int sta_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		s->key_kept = true;
 		ret = 0;
 	} else {
-		/* From here on nothing is given to the chip that needs the key. */
+		/* From here on nothing is given to the chip that needs the key. It stays there
+		 * for what the chip still has, sta_forget_ap() takes it away.
+		 */
 		if (!add) {
 			spin_lock_irqsave(&s->m->response_lock, flags);
 			WRITE_ONCE(*slot, MT_CIPHER_NONE);
 			spin_unlock_irqrestore(&s->m->response_lock, flags);
 		}
-		ret = add ? sta_new_key(s, body, sizeof(body), cipher) :
-			    sta_request(s, 0x07, body, sizeof(body));
+		ret = add ? sta_new_key(s, body, sizeof(body), cipher) : 0;
 		if (add && !ret)
 			WRITE_ONCE(*slot, cipher);
 		if (!add || !ret)
