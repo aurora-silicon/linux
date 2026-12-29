@@ -46,10 +46,14 @@ Limits
 ------
 
 A frame goes out only where cfg80211 lets a station start, and only while the
-country's own power tables are in the firmware. Every rate is capped at
-6.5 dBm per antenna. On channels for indoor use a beacon of the chosen access
-point has to be heard first. Commands to the firmware are checked against a
-list, those with text by their content. No parameter changes any of this.
+country's own power tables are in the firmware. The limit in them is set to
+6.5 dBm per antenna for every rate that is allowed more. That is the setting,
+not a calibrated measurement: the first few frames of a connection were heard
+5 to 6 dB louder than the later ones. All of them were weaker than those of
+the normal driver, by about 12 dB on channel 157, so the range is shorter. On
+channels for indoor use a beacon of the chosen access point has to be heard
+first. Commands to the firmware are checked against a list, those with text by
+their content. No parameter changes any of this.
 
 Parameters
 ----------
