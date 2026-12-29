@@ -134,7 +134,11 @@ static void put_unaligned_le32(u32 v,u8*p){p[0]=v;p[1]=v>>8;p[2]=v>>16;p[3]=v>>2
 #define IEEE80211_CHAN_NO_6GHZ_VLP_CLIENT 128
 #define IEEE80211_CHAN_NO_HE 256
 #define NL80211_RRF_NO_IR (1<<7)
-struct ieee80211_channel {unsigned flags,hw_value;int max_power;enum nl80211_band band;int center_freq;s8 psd;};
+/* The optional driver's branches, compiled out of the normal one. */
+#define mt_sta_enabled(m) false
+#define mt7932_sta_may_listen(...) false
+#define mt_sta_5g_bw(...) 0
+struct ieee80211_channel {unsigned flags,hw_value;int max_power,max_reg_power;enum nl80211_band band;int center_freq,freq_offset;s8 psd;};
 static u64 get_unaligned_le64(const u8*p){return get_unaligned_le32(p)|(u64)get_unaligned_le32(p+4)<<32;}
 static const void *memchr_inv(const void*p,int c,size_t n){const u8*b=p;for(size_t i=0;i<n;i++)if(b[i]!=(u8)c)return b+i;return NULL;}
 struct wiphy {void*priv;};struct net_device {int unused;};
@@ -150,7 +154,7 @@ static void rcu_leave(int*depth){assert(rcu_depth--==(unsigned)*depth);}
 #define __guard() int __attribute__((cleanup(rcu_leave),unused)) rcu_scope=rcu_enter()
 static void wiphy_lock(struct wiphy*w){assert(!wiphy_depth++);}
 static void wiphy_unlock(struct wiphy*w){assert(wiphy_depth--==1);}
-struct mt7932 {struct ieee80211_channel channels[MT7932_CHANNELS_2G],channels5[MT7932_CHANNELS_5G],channels6[MT7932_CHANNELS_6G];struct wiphy*wiphy;struct net_device*netdev;struct {struct device dev;}*pdev;struct mt7932_reg_snapshot reg_desired,reg_deferred;unsigned reg_generation,response_lock,startup_work;bool reg_pending,stopping,interface_registered,connecting,connect_held,connected,disconnecting,reg_deferral,data_ready,six_ap_valid,roam_moving;int data_lock;int connect_error,assoc_start,assoc_done,discovery_done;struct {bool requested,filtering,match_enabled;} idle;uint64_t policy_disabled[(MT7932_CHANNELS+63)/64];};
+struct mt7932 {bool wiphy_registered;struct ieee80211_channel channels[MT7932_CHANNELS_2G],channels5[MT7932_CHANNELS_5G],channels6[MT7932_CHANNELS_6G];struct wiphy*wiphy;struct net_device*netdev;struct {struct device dev;}*pdev;struct mt7932_reg_snapshot reg_desired,reg_deferred;unsigned reg_generation,response_lock,startup_work;bool reg_pending,stopping,interface_registered,connecting,connect_held,connected,disconnecting,reg_deferral,data_ready,six_ap_valid,roam_moving;int data_lock;int connect_error,assoc_start,assoc_done,discovery_done;struct {bool requested,filtering,match_enabled;} idle;uint64_t policy_disabled[(MT7932_CHANNELS+63)/64];};
 #define spin_lock(l) ((void)(l))
 #define spin_unlock(l) ((void)(l))
 static void mt_data_kick_locked(struct mt7932*m){assert(0 && "unexpected TX boundary");}
@@ -309,7 +313,7 @@ def main():
         # dwc3_apple_syscore() first: the three after it call it.
         'drivers/usb/dwc3/dwc3-apple.c': ['dwc3_apple_syscore', 'dwc3_apple_core_stop', 'dwc3_apple_init', 'dwc3_apple_exit'],
         'drivers/net/wireless/mediatek/mt7932/six.h': ['mt7932_6g_class'],
-        'drivers/net/wireless/mediatek/mt7932/startup.c': ['mt_channel', 'mt_policy_disable', 'mt_regulatory_notify'],
+        'drivers/net/wireless/mediatek/mt7932/startup.c': ['mt_channel', 'mt_policy_disable', 'mt_regulatory_update', 'mt_regulatory_notify'],
     }
     bodies = {}
     for path, names in files.items():
