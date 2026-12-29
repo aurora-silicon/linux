@@ -115,6 +115,11 @@ static int devm_pm_runtime_enable(struct device *d)
     d->enabled = true;
     return 0;
 }
+static bool pm_runtime_enabled(const struct device *d) { return d->enabled; }
+static bool pm_runtime_suspended(const struct device *d)
+{
+    return d->suspended && d->enabled;
+}
 static int ave_fw_probe(struct ave_dev *a)
 {
     /* Firmware probe runs before encoder power domains are attached/powered on. */
@@ -188,22 +193,31 @@ int main(void)
     reset(&p);
     fw_error = -ENODEV;
     assert(ave_probe(&p) == 0);
-    assert(!p.dev.data && p.dev.suspended && !p.dev.supplier_refs && !p.dev.enabled);
+    assert(!p.dev.data && pm_runtime_enabled(&p.dev) && pm_runtime_suspended(&p.dev) &&
+           !p.dev.supplier_refs);
     assert(state_updates == 1 && !registrations && !fw_removes && async_enables == 1);
     assert(!attach_calls && !perf_attaches && !ioremaps && dart_unmaps == 1 && kfrees == 1);
-    /* Single-domain node with missing firmware also releases its DART suppliers. */
+    /* Single-domain node with missing firmware also enables runtime PM so genpd can power off. */
     reset(&p);
     p.dev.pm_domain = &domain;
     fw_error = -ENODEV;
     assert(ave_probe(&p) == 0);
-    assert(!p.dev.data && p.dev.suspended && !p.dev.supplier_refs && !p.dev.enabled);
+    assert(!p.dev.data && pm_runtime_enabled(&p.dev) && pm_runtime_suspended(&p.dev) &&
+           !p.dev.supplier_refs);
     assert(state_updates == 1 && !registrations && dart_unmaps == 1 && kfrees == 1);
-    /* Inert path propagates pm_runtime_set_suspended() errors. */
+    /* Inert path propagates pm_runtime_set_suspended() and devm_pm_runtime_enable() errors. */
     reset(&p);
     fw_error = -ENODEV;
     state_error = -EBUSY;
     assert(ave_probe(&p) == -EBUSY);
-    assert(!p.dev.data && !p.dev.enabled && !registrations && !async_enables);
+    assert(!p.dev.data && !pm_runtime_enabled(&p.dev) && !pm_runtime_suspended(&p.dev) &&
+           !registrations && !async_enables);
+    reset(&p);
+    fw_error = -ENODEV;
+    enable_error = -ENOMEM;
+    assert(ave_probe(&p) == -ENOMEM);
+    assert(!p.dev.data && !pm_runtime_enabled(&p.dev) && !pm_runtime_suspended(&p.dev) &&
+           !p.dev.supplier_refs && !registrations && !async_enables);
     /* Real firmware/DT/allocation/defer errors must fail probe rather than bind inertly. */
     for (int i = 0; i < 4; i++) {
         static const int errs[] = { -EINVAL, -ENOMEM, -EIO, -EPROBE_DEFER };

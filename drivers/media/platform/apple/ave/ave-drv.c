@@ -1107,9 +1107,10 @@ static int ave_attach_perf(struct ave_dev *ave)
 /*
  * Missing or unsupported preloaded firmware is normal on stubs this driver
  * does not cover. Bind quietly with NULL drvdata and no hardware access so
- * fw_devlink lets our PMGR power-domain suppliers reach sync_state(), and
- * mark the device runtime suspended so the pre-activated DART supplier links
- * drop their active references and let ps_venc_sys power off.
+ * fw_devlink lets our PMGR power-domain suppliers reach sync_state(), mark the
+ * device runtime suspended so the pre-activated DART supplier links drop their
+ * active references, and enable runtime PM so any core-attached single power
+ * domain also sees pm_runtime_suspended() and can power off.
  */
 static int ave_bind_inert(struct platform_device *pdev, struct ave_dev *ave)
 {
@@ -1120,6 +1121,9 @@ static int ave_bind_inert(struct platform_device *pdev, struct ave_dev *ave)
 	platform_set_drvdata(pdev, NULL);
 	devm_kfree(dev, ave);
 	ret = pm_runtime_set_suspended(dev);
+	if (ret)
+		return ret;
+	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
 	device_enable_async_suspend(dev);
@@ -1730,8 +1734,8 @@ static void ave_inert_bind_lifecycle_test(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, ave_bind_inert(pdev, ave), 0);
 	KUNIT_EXPECT_NULL(test, platform_get_drvdata(pdev));
-	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
-	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(dev));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(dev));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
 
 	KUNIT_EXPECT_EQ(test,
 			ave_attrs_is_visible(&dev->kobj,
