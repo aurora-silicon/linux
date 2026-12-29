@@ -1573,6 +1573,7 @@ static void dcp_ext_idle_legacy_domains_off(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, pmc);
 	dcp_test_legacy_wake_cur = ctx;
 
+	kunit_activate_static_stub(test, dcp_s2r_dart_gapf_ready, dcp_test_legacy_gapf_ready);
 	kunit_activate_static_stub(test, dcp_s2r_dart_power_dark, dcp_test_legacy_power_dark);
 	kunit_activate_static_stub(test, dcp_s2r_poll_domain_off, dcp_test_legacy_poll_domain_off);
 
