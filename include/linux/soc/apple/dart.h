@@ -219,7 +219,7 @@ static inline int apple_dart_host_resume(struct device *dev) { return -EOPNOTSUP
 static inline int apple_dart_host_restart(struct device *dev) { return -EOPNOTSUPP; }
 #endif
 
-#if defined(CONFIG_APPLE_DART) && defined(CONFIG_HIBERNATION)
+#if IS_BUILTIN(CONFIG_APPLE_DART) && defined(CONFIG_HIBERNATION)
 int apple_dart_hib_mark_live_consumer(struct device *consumer);
 #else
 static inline int apple_dart_hib_mark_live_consumer(struct device *consumer)

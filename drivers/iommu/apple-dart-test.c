@@ -5667,6 +5667,231 @@ static void apple_dart_test_sleep_passthrough_failure(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dart->reset_incomplete);
 }
 
+#if defined(CONFIG_HIBERNATION) && IS_BUILTIN(CONFIG_APPLE_DART)
+static struct {
+	u32 ttbr_4lvl_a;
+	u32 ttbr_4lvl_b;
+	u32 ttbr_3lvl_a;
+	u32 ttbr_3lvl_b;
+	u32 flushed_sids;
+	unsigned int violations;
+} apple_dart_test_hib_obs;
+
+static bool apple_dart_test_hib_loading_true(void)
+{
+	return true;
+}
+
+static void apple_dart_test_clear_dev_iommu(void *data)
+{
+	struct device *dev = data;
+
+	dev->iommu = NULL;
+}
+
+static void apple_dart_test_hib_check_writel(struct apple_dart *dart,
+					     u32 value, u32 offset)
+{
+	unsigned int sid;
+
+	if (offset == DART_T8110_TLB_CMD &&
+	    FIELD_GET(DART_T8110_TLB_CMD_OP, value) ==
+	    DART_T8110_TLB_CMD_OP_FLUSH_SID) {
+		u32 s = FIELD_GET(DART_T8110_TLB_CMD_STREAM, value);
+
+		if (s < 32)
+			apple_dart_test_hib_obs.flushed_sids |= BIT(s);
+	}
+
+	writel(value, dart->regs + offset);
+
+	/*
+	 * Check every stream after every single MMIO write: an enabled stream
+	 * must always have a valid TTBR whose walk depth matches TCR.FOUR_LEVEL.
+	 */
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		u32 tcr = readl(dart->regs + DART_TCR(dart, sid));
+		u32 ttbr = readl(dart->regs + DART_TTBR(dart, sid, 0));
+		bool four = !!(tcr & DART_T8110_TCR_FOUR_LEVEL);
+
+		if (!(tcr & DART_T8110_TCR_TRANSLATE_ENABLE))
+			continue;
+		if (!(ttbr & DART_T8110_TTBR_VALID)) {
+			apple_dart_test_hib_obs.violations++;
+			continue;
+		}
+		if ((ttbr == apple_dart_test_hib_obs.ttbr_4lvl_a ||
+		     ttbr == apple_dart_test_hib_obs.ttbr_4lvl_b) && !four)
+			apple_dart_test_hib_obs.violations++;
+		if ((ttbr == apple_dart_test_hib_obs.ttbr_3lvl_a ||
+		     ttbr == apple_dart_test_hib_obs.ttbr_3lvl_b) && four)
+			apple_dart_test_hib_obs.violations++;
+	}
+}
+#endif
+
+static void apple_dart_test_hib_live_consumer(struct kunit *test)
+{
+#if defined(CONFIG_HIBERNATION) && IS_BUILTIN(CONFIG_APPLE_DART)
+	struct apple_dart *dart = apple_dart_test_mtp_narrowed_dart(test);
+	struct apple_dart_master_cfg *cfg;
+	struct device *consumer;
+	const u32 tcr_4l = DART_T8110_TCR_TRANSLATE_ENABLE |
+			   DART_T8110_TCR_FOUR_LEVEL;
+	const u32 tcr_3l = DART_T8110_TCR_TRANSLATE_ENABLE;
+	const u32 remap0 = DART_T8110_TCR_REMAP_ENABLE |
+			   FIELD_PREP(DART_T8110_TCR_REMAP, 0);
+	const u32 ttbr0_orig = DART_T8110_TTBR_VALID | 0x1234U;
+	const u32 ttbr5_orig = DART_T8110_TTBR_VALID | 0x5678U;
+	u32 sink_4lvl, sink_3lvl;
+	phys_addr_t l0_pa = __pa_symbol(apple_dart_hib_sink_l0);
+	phys_addr_t l1_pa = __pa_symbol(apple_dart_hib_sink_l1);
+	unsigned int sid;
+
+	dart->pgsize = SZ_16K;
+	consumer = kunit_device_register(test, "apple-dart-hib-consumer");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, consumer);
+	consumer->iommu = kunit_kzalloc(test, sizeof(*consumer->iommu),
+					GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, consumer->iommu);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							apple_dart_test_clear_dev_iommu,
+							consumer), 0);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	cfg->stream_maps[0].dart = dart;
+	__set_bit(0, cfg->stream_maps[0].sidmap);
+	dev_iommu_priv_set(consumer, cfg);
+
+	/*
+	 * Un-narrowed bypass, power-retained, locked, and live_mtp DARTs must
+	 * not be marked for nosave sink parking.
+	 */
+	dart->retained_mtp = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_hib_mark_live_consumer(consumer),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, dart->hib_live_consumer);
+	dart->retained_mtp = false;
+
+	dart->power_retained = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_hib_mark_live_consumer(consumer),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, dart->hib_live_consumer);
+	dart->power_retained = false;
+
+	dart->live_mtp = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_hib_mark_live_consumer(consumer),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, dart->hib_live_consumer);
+	dart->live_mtp = false;
+
+	dart->locked = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_hib_mark_live_consumer(consumer),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, dart->hib_live_consumer);
+	dart->locked = false;
+
+	dart->retained_mtp_narrowed = false;
+	KUNIT_EXPECT_EQ(test, apple_dart_hib_mark_live_consumer(consumer),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, dart->hib_live_consumer);
+	dart->retained_mtp_narrowed = true;
+
+	KUNIT_ASSERT_EQ(test, apple_dart_hib_mark_live_consumer(consumer), 0);
+	KUNIT_EXPECT_TRUE(test, dart->hib_live_consumer);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, dart->hib_live_sids));
+
+	/*
+	 * SID 0 is 4-level, SIDs 1..3 are remapped to SID 0, and sibling SID 5
+	 * is actively translating in 3-level mode without its own mark call.
+	 */
+	writel(tcr_3l, dart->regs + DART_TCR(dart, 5));
+	writel(ttbr5_orig, dart->regs + DART_TTBR(dart, 5, 0));
+
+	sink_4lvl = dart->hw->ttbr_valid |
+		    ((l0_pa >> dart->hw->ttbr_shift) <<
+		     dart->hw->ttbr_addr_field_shift);
+	sink_3lvl = dart->hw->ttbr_valid |
+		    ((l1_pa >> dart->hw->ttbr_shift) <<
+		     dart->hw->ttbr_addr_field_shift);
+
+	memset(&apple_dart_test_hib_obs, 0, sizeof(apple_dart_test_hib_obs));
+	apple_dart_test_hib_obs.ttbr_4lvl_a = ttbr0_orig;
+	apple_dart_test_hib_obs.ttbr_4lvl_b = sink_4lvl;
+	apple_dart_test_hib_obs.ttbr_3lvl_a = ttbr5_orig;
+	apple_dart_test_hib_obs.ttbr_3lvl_b = sink_3lvl;
+
+	kunit_activate_static_stub(test, apple_dart_hib_is_loading,
+				   apple_dart_test_hib_loading_true);
+	kunit_activate_static_stub(test, apple_dart_writel,
+				   apple_dart_test_hib_check_writel);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_hib_freeze_noirq(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.violations, 0U);
+	KUNIT_EXPECT_TRUE(test, dart->hib_sink_parked);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
+			sink_4lvl);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
+	for (sid = 1; sid <= 3; sid++)
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)),
+				remap0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 4)),
+			dart->hw->tcr_disabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 5, 0)),
+			sink_3lvl);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 5)), tcr_3l);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.flushed_sids,
+			(u32)(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(5)));
+
+	/* Thaw restores both 4-level and 3-level streams and flushes remaps. */
+	apple_dart_test_hib_obs.flushed_sids = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_hib_thaw_noirq(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.violations, 0U);
+	KUNIT_EXPECT_FALSE(test, dart->hib_sink_parked);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
+			ttbr0_orig);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
+	for (sid = 1; sid <= 3; sid++)
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)),
+				remap0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 5, 0)),
+			ttbr5_orig);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 5)), tcr_3l);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.flushed_sids,
+			(u32)(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(5)));
+
+	/*
+	 * Restore after swsusp_arch_resume(): verify cross-depth (4L sink ->
+	 * 3L image on SID 0) and leaving-translation (3L sink -> disabled on
+	 * SID 5) never expose a mismatched depth or invalid TTBR while enabled.
+	 */
+	KUNIT_ASSERT_EQ(test, apple_dart_hib_freeze_noirq(dart->dev), 0);
+	dart->hib_sink_parked = false;
+	dart->save_tcr[0] = tcr_3l;
+	dart->save_ttbr[0][0] = ttbr5_orig;
+	dart->save_tcr[5] = dart->hw->tcr_disabled;
+	dart->save_ttbr[5][0] = 0;
+	apple_dart_test_hib_obs.flushed_sids = 0;
+
+	KUNIT_ASSERT_EQ(test, apple_dart_hib_restore_noirq(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.violations, 0U);
+	KUNIT_EXPECT_TRUE(test, dart->hib_live_restored);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
+			ttbr5_orig);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_3l);
+	for (sid = 1; sid <= 3; sid++)
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)),
+				remap0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 5)),
+			dart->hw->tcr_disabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 5, 0)), 0U);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.flushed_sids,
+			(u32)GENMASK(15, 0));
+#else
+	kunit_skip(test, "needs CONFIG_HIBERNATION and built-in CONFIG_APPLE_DART");
+#endif
+}
+
 static int apple_dart_test_fault_unlock(struct apple_dart *dart)
 {
 	return 0;
@@ -5821,6 +6046,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_policy),
 	KUNIT_CASE(apple_dart_test_sleep_passthrough_balance),
 	KUNIT_CASE(apple_dart_test_sleep_passthrough_failure),
+	KUNIT_CASE(apple_dart_test_hib_live_consumer),
 	KUNIT_CASE(apple_dart_test_cio_owner),
 	KUNIT_CASE(apple_dart_test_cio_off_capture_rollback),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)

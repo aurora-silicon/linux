@@ -406,11 +406,12 @@ struct apple_dart {
 	/* J613 MTP keeps issuing DMA in the boot loader identity domain. */
 	bool live_mtp;
 	bool live_mtp_sleep;
-	/* Self-started live consumer (e.g., T8112 MTP) kept running across hibernation restore. */
+	/* Live consumer (e.g., MTP) kept running across hibernation restore. */
 	bool hib_live_consumer;
 	bool hib_sink_parked;
 	bool hib_live_restored;
 	DECLARE_BITMAP(hib_live_sids, DART_MAX_STREAMS);
+	DECLARE_BITMAP(hib_parked_sids, DART_MAX_STREAMS);
 	u32 four_level : 1;
 	u32 locked : 1;
 	u32 tunneled : 1;
