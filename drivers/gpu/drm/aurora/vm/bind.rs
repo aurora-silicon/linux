@@ -260,6 +260,8 @@ impl Vm {
         let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
         if batch {
             dropped.reserve(ops.len().saturating_add(map_ops), GFP_KERNEL)?;
+        } else if has_unmap {
+            dropped.reserve(1, GFP_KERNEL)?;
         }
         let mut prep_nodes: KVec<MapNode> = KVec::new();
         let mut prep_bo_nodes: KVec<BoCountNode> = KVec::new();
@@ -349,26 +351,17 @@ impl Vm {
                         let later = if batch { inserts } else { 0 };
                         need_dropped = removable.saturating_add(later);
 
-                        /* Reuse cached spares on attempt 0; on retry ignore shared spares so
-                         * concurrent spare drains cannot cause livelock. */
-                        let shared_nodes = if attempt == 0 {
-                            g.mappings.spare_len()
-                        } else {
-                            0
-                        };
-                        let shared_bo_nodes = if attempt == 0 {
-                            g.mappings.bo_spare_len()
-                        } else {
-                            0
-                        };
-                        let shared_pages = if attempt == 0 {
-                            g.pt.spare_pages()
-                        } else {
-                            0
-                        };
-                        need_nodes = inserts.saturating_sub(shared_nodes);
-                        need_bo_nodes = map_ops.saturating_sub(shared_bo_nodes);
-                        let need_pre_pages = need_pt.pages.saturating_sub(shared_pages);
+                        let (req_nodes, req_bo_nodes, need_pre_pages) = bind_prealloc_deficits(
+                            attempt,
+                            inserts,
+                            g.mappings.spare_len(),
+                            map_ops,
+                            g.mappings.bo_spare_len(),
+                            need_pt.pages,
+                            g.pt.spare_pages(),
+                        );
+                        need_nodes = req_nodes;
+                        need_bo_nodes = req_bo_nodes;
 
                         let have_freed_cap = g
                             .pt
@@ -457,17 +450,8 @@ impl Vm {
             if dropped.capacity() < need_dropped {
                 dropped.reserve(need_dropped - dropped.len(), GFP_KERNEL)?;
             }
-            let refill_spares = need_nodes > 0 || need_bo_nodes > 0;
-            let target_map_nodes = if refill_spares {
-                need_inserts.saturating_add(SPARE_MAP_NODES)
-            } else {
-                need_inserts
-            };
-            let target_bo_nodes = if refill_spares {
-                map_ops.saturating_add(SPARE_MAP_NODES)
-            } else {
-                map_ops
-            };
+            let (target_map_nodes, target_bo_nodes) =
+                bind_retry_node_targets(need_nodes, need_bo_nodes, need_inserts, map_ops);
             reserve_map_nodes(&mut prep_nodes, target_map_nodes)?;
             reserve_bo_count_nodes(&mut prep_bo_nodes, target_bo_nodes)?;
             pt_prealloc.reserve(need_pt)?;
