@@ -14689,9 +14689,28 @@ static int ultra_rescan_links(void)
 static int ultra_rescan_links(void) { return -ENODEV; }
 #endif
 
+/* PM_SUSPEND_PREPARE runs before the freezer. Pin its link provider
+ * until the matching attempt returns, including a failed preparation
+ * that never reaches the device suspend callbacks.
+ */
+static struct module *ultra_links_owner;
+static apple_sleep_links_fn ultra_links_run;
+
+int apple_sleep_register_links(struct module *owner, apple_sleep_links_fn run)
+{
+	if (!apple_sleep_managed_owner() || ultra_phase != ULTRA_PREPARING || !run)
+		return -EINVAL;
+	lockdep_assert_held(&system_transition_mutex);
+	if (ultra_links_run || !try_module_get(owner))
+		return -EBUSY;
+	ultra_links_owner = owner;
+	ultra_links_run = run;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_register_links);
+
 static int __maybe_unused ultra_suspend_links(int (*enter)(void))
 {
-	typeof(&apple_centauri_suspend_links) run;
 	bool frozen = true;
 	int ret;
 
@@ -14704,17 +14723,15 @@ static int __maybe_unused ultra_suspend_links(int (*enter)(void))
 	iterate_supers(ultra_check_frozen, &frozen);
 	if (!frozen)
 		return -EROFS;
-	run = symbol_get(apple_centauri_suspend_links);
-	if (!run)
+	if (!ultra_links_run)
 		return -ENODEV;
 	ultra_device_suspend = enter;
-	ret = run(ultra_gp_suspend);
+	ret = ultra_links_run(ultra_gp_suspend);
 	ultra_device_suspend = NULL;
 	if (ultra_devices_ready) {
 		if (!ultra_session_task())
 			ultra_devices_stop(ret);
 	}
-	symbol_put(apple_centauri_suspend_links);
 	return ret;
 }
 
@@ -14827,6 +14844,11 @@ static int __maybe_unused ultra_session_run(int (*enter)(void), time64_t target)
 		dev_warn(ultra.s->dev, "deep sleep refused before device rescan (%d)\n", ret);
 	if (ultra_rescan_links())
 		ret = -EREMOTEIO;
+	if (ultra_links_run) {
+		ultra_links_run = NULL;
+		module_put(ultra_links_owner);
+		ultra_links_owner = NULL;
+	}
 	woke = ultra_phase == ULTRA_RESUMED && ultra_devices_ready && ultra_session_disk_ok;
 	if (woke && !ret && ultra_session_epoch < U32_MAX - 1 && ultra_session_recheck())
 		ultra_session_next = ultra_session_epoch + 1;

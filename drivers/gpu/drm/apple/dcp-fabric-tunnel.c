@@ -1624,7 +1624,8 @@ static int dcp_tb_dispatch(void *data, const struct dcp_fabric_port *found)
 
 int apple_dcp_tb_dp_tunnel(struct device_node *connector_np, unsigned int dpin,
 			   u64 generation, bool active,
-			   int (*set_active)(void *binding, bool active), void *binding)
+			   int (*set_active)(void *binding, bool active),
+			   struct apple_dp_tunnel_binding *binding)
 {
 	struct apple_dcp_typec_port *pos;
 	struct dcp_fabric_port *ports = NULL, **tail = &ports;

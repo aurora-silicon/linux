@@ -7,7 +7,8 @@
 #include <linux/types.h>
 struct device;
 struct pci_dev;
-int apple_centauri_suspend_links(int (*enter)(void));
+struct module;
+typedef int (*apple_sleep_links_fn)(int (*enter)(void));
 /*
  * ANS's sleep owner on T6050, whose final stop the sleep makes in its last steps.
  * check is read-only/noirq. stop runs only after all returnable checks; its error
@@ -48,6 +49,7 @@ bool apple_sleep_managed_ans(void);
 int apple_sleep_managed_gp_return(void __iomem *rc, bool *checked);
 void apple_sleep_atc_state(unsigned int port, void __iomem *reset, bool stopped);
 bool apple_sleep_managed_owner(void);
+int apple_sleep_register_links(struct module *owner, apple_sleep_links_fn run);
 int apple_sleep_defer_rescan(struct pci_dev *bridge, unsigned int functions);
 /* Device PM callbacks only. This does not confer final-stop ownership. */
 bool apple_sleep_managed_device_pm(void);
@@ -74,6 +76,10 @@ static inline int apple_sleep_managed_gp_return(void __iomem *rc, bool *checked)
 }
 static inline void apple_sleep_atc_state(unsigned int port, void __iomem *reset, bool stopped) {}
 static inline bool apple_sleep_managed_owner(void) { return false; }
+static inline int apple_sleep_register_links(struct module *owner, apple_sleep_links_fn run)
+{
+	return -ENODEV;
+}
 static inline int apple_sleep_defer_rescan(struct pci_dev *bridge, unsigned int functions)
 {
 	return -ENODEV;

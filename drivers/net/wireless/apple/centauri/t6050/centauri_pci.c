@@ -1361,7 +1361,7 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
  * The suspend task holds the system transition lock. Do not hand the
  * operation to a worker or carry device locks through its callback.
  */
-int apple_centauri_suspend_links(int (*enter)(void))
+static int centauri_t6050_suspend_links(int (*enter)(void))
 {
 	struct centauri_t6050_rewake *rw;
 
@@ -1382,7 +1382,6 @@ int apple_centauri_suspend_links(int (*enter)(void))
 	}
 	return centauri_t6050_run_rewake(rw, enter);
 }
-EXPORT_SYMBOL_GPL(apple_centauri_suspend_links);
 
 static void centauri_t6050_queue_rewake(struct pci_dev *fn)
 {
@@ -2056,6 +2055,12 @@ static int centauri_t6050_pm_notify(struct notifier_block *nb,
 		return NOTIFY_DONE;
 	if (READ_ONCE(cen_managed_owner) && READ_ONCE(cen_managed_owner) != current)
 		return notifier_from_errno(-EBUSY);
+	if (apple_sleep_managed_owner()) {
+		int ret = apple_sleep_register_links(THIS_MODULE, centauri_t6050_suspend_links);
+
+		if (ret)
+			return notifier_from_errno(ret);
+	}
 	guard(mutex)(&cen_recovery_lock);
 	list_for_each_entry(rw, &cen_recovery_owners, node)
 		rw->host_reset_used = false;

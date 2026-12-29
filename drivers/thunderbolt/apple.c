@@ -447,6 +447,7 @@ MODULE_PARM_DESC(dpin_mode_value,
 
 /* Immutable identity for one callback handoff; freed only after provider drain. */
 struct apple_dpin_binding {
+	struct apple_dp_tunnel_binding handoff;
 	struct apple_dpin_ctx *ctx;
 	u64 generation;
 	typeof(apple_dcp_tb_dp_tunnel) *tunnel; /* owns the provider module reference */
@@ -787,7 +788,8 @@ static bool apple_dpin_request(struct apple_dpin_ctx *c, u64 generation, bool ac
 /* Called by appledrm from DCP's Activate/Deactivate calls. */
 static int apple_dpin_dcp_set_active(void *data, bool active)
 {
-	const struct apple_dpin_binding *binding = data;
+	const struct apple_dpin_binding *binding =
+		container_of((struct apple_dp_tunnel_binding *)data, struct apple_dpin_binding, handoff);
 	struct apple_dpin_ctx *c = binding->ctx;
 	int ret;
 
@@ -818,7 +820,8 @@ static int apple_dpin_dcp_set_active(void *data, bool active)
 
 bool apple_dp_tunnel_binding_live(void *data)
 {
-	const struct apple_dpin_binding *binding = data;
+	const struct apple_dpin_binding *binding =
+		container_of((struct apple_dp_tunnel_binding *)data, struct apple_dpin_binding, handoff);
 	struct apple_dpin_ctx *c = binding->ctx;
 
 	guard(mutex)(&c->lock);
@@ -830,12 +833,13 @@ EXPORT_SYMBOL_GPL(apple_dp_tunnel_binding_live);
 /* The fabric releases a display while the connection manager retains
  * the tunnel. Remember only its generation, never the provider pointer.
  */
-int apple_dp_tunnel_sleep_release(void *data)
+static int apple_dpin_sleep_release(struct apple_dp_tunnel_binding *handoff)
 {
-	const struct apple_dpin_binding *binding = data;
+	const struct apple_dpin_binding *binding =
+		container_of(handoff, struct apple_dpin_binding, handoff);
 	struct apple_dpin_ctx *c;
 
-	if (!binding || pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return -EINVAL;
 	c = binding->ctx;
 	guard(mutex)(&c->lock);
@@ -846,7 +850,6 @@ int apple_dp_tunnel_sleep_release(void *data)
 	c->sleep_reoffer = binding->generation;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(apple_dp_tunnel_sleep_release);
 
 /*
  * The binding's revocation (apple_dpin_release_binding()) takes the same
@@ -854,7 +857,8 @@ EXPORT_SYMBOL_GPL(apple_dp_tunnel_sleep_release);
  */
 int apple_dp_tunnel_binding_call(void *data, int (*call)(void *arg), void *arg)
 {
-	const struct apple_dpin_binding *binding = data;
+	const struct apple_dpin_binding *binding =
+		container_of((struct apple_dp_tunnel_binding *)data, struct apple_dpin_binding, handoff);
 	struct apple_dpin_ctx *c = binding->ctx;
 
 	guard(mutex)(&c->lock);
@@ -887,7 +891,7 @@ static int apple_dpin_provider_invoke(void *data, bool active)
 
 	return binding->tunnel(c->acio->connector_np, c->idx, binding->generation, active,
 			       active ? apple_dpin_dcp_set_active : NULL,
-			       active ? binding : NULL);
+			       active ? &binding->handoff : NULL);
 }
 
 static void apple_dpin_provider_put(void *data)
@@ -1158,6 +1162,7 @@ static void apple_dpin_work_fn(struct work_struct *work)
 		binding = kzalloc_obj(*binding);
 		deferred = false;
 		if (binding) {
+			binding->handoff.sleep_release = apple_dpin_sleep_release;
 			binding->ctx = c;
 			binding->generation = generation;
 			ret = apple_dpin_up(c, binding, &deferred);

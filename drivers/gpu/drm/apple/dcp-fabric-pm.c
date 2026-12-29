@@ -10,7 +10,6 @@
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/dp-tunnel.h>
-#include <linux/module.h>
 #include <linux/workqueue.h>
 
 #include <kunit/static_stub.h>
@@ -451,14 +450,17 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 		if (*slot != route)
 			return -EBUSY;
 		if (apple_sleep_v27_managed(dcp->dev)) {
-			typeof(apple_dp_tunnel_sleep_release) *release;
+			/* Like set_active, this callback is valid under tb_lock
+			 * until the router drains the binding on detach.
+			 */
+			struct apple_dp_tunnel_binding *binding;
 
-			release = symbol_get(apple_dp_tunnel_sleep_release);
-			if (!release)
+			guard(mutex)(&dcp->tb_lock);
+			binding = dcp->tb_dpin_ctx;
+
+			if (!binding || !binding->sleep_release)
 				return -ENODEV;
-			scoped_guard(mutex, &dcp->tb_lock)
-				ret = release(dcp->tb_dpin_ctx);
-			symbol_put(apple_dp_tunnel_sleep_release);
+			ret = binding->sleep_release(binding);
 			if (ret)
 				return ret;
 		}
