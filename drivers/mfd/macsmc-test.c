@@ -1639,12 +1639,14 @@ static int macsmc_test_saved_ap_idle(struct apple_smc *smc, u64 *sent, u64 *ack)
 
 	if (ctx->seen_count < ARRAY_SIZE(ctx->seen))
 		ctx->seen[ctx->seen_count++] = MACSMC_TEST_AP_IDLE;
-	*sent = 1;
+	if (sent)
+		*sent = 1;
 	if (ctx->event_before_idle)
 		ctx->event = true;
 	if (ctx->idle_result)
 		return ctx->idle_result;
-	*ack = 2;
+	if (ack)
+		*ack = 2;
 	if (ctx->event_behind_idle)
 		macsmc_test_saved_put(ctx, MACSMC_TEST_PORT_EVENT);
 	return 0;
@@ -1699,6 +1701,37 @@ static int macsmc_test_saved_run(struct apple_smc *smc, int (*step)(void *data))
 	local_irq_restore(flags);
 	mutex_unlock(&smc->mutex);
 	return ret;
+}
+
+static void macsmc_managed_idle_event_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = macsmc_test_saved_scope(test);
+	int ret;
+
+	/* An event in front of the answer is held for replay on resume. */
+	smc->sleep_policy = NULL;
+	smc->saved_committed = true;
+	ctx->event_before_idle = true;
+	mutex_lock(&smc->mutex);
+	ret = apple_smc_managed_idle(smc);
+	mutex_unlock(&smc->mutex);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_TRUE(test, smc->ap_notified);
+	KUNIT_EXPECT_TRUE(test, ctx->event);
+
+	/* One behind it must still assert the mailbox interrupt. */
+	smc = macsmc_test_saved_scope(test);
+	smc->sleep_policy = NULL;
+	smc->saved_committed = true;
+	ctx->event_behind_idle = true;
+	mutex_lock(&smc->mutex);
+	ret = apple_smc_managed_idle(smc);
+	mutex_unlock(&smc->mutex);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_TRUE(test, smc->ap_notified);
+	KUNIT_EXPECT_EQ(test, ctx->outbox_in - ctx->outbox_out, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->event);
 }
 
 static int macsmc_test_commit(void *data)
@@ -1936,6 +1969,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_warning_retry_test),
 	KUNIT_CASE(macsmc_managed_cancel_test),
 	KUNIT_CASE(macsmc_managed_finish_test),
+	KUNIT_CASE(macsmc_managed_idle_event_test),
 	KUNIT_CASE(macsmc_managed_late_unarmed_test),
 	KUNIT_CASE(macsmc_value_test),
 	KUNIT_CASE(macsmc_request_bounds_test),

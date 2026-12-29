@@ -2479,6 +2479,17 @@ static int apple_smc_managed_warn(struct apple_smc *smc, bool defer)
 	return undo ?: ret;
 }
 
+static int apple_smc_managed_idle(struct apple_smc *smc)
+{
+	int ret = apple_smc_saved_drain(smc);
+
+	if (ret)
+		return ret;
+	smc->ap_notified = true;
+	/* Leave anything behind the reply in the outbox to wake the SoC. */
+	return apple_smc_saved_ap_idle(smc, NULL, NULL);
+}
+
 /* Keep the warning outstanding through controller shutdown. The owner
  * holds the saved transport across the interrupt-off power vote.
  */
@@ -2526,12 +2537,7 @@ static int apple_smc_managed_late(void *data, enum apple_managed_smc_step step, 
 		if (!smc->saved_pmvc_sent || !smc->saved_committed || smc->saved_notice_error)
 			return -EINVAL;
 		apple_smc_sleep_wait(__arch_counter_get_cntpct(), 10000);
-		ret = apple_smc_saved_drain(smc);
-		if (ret)
-			return ret;
-		smc->ap_notified = true;
-		ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, NULL, NULL);
-		return ret ?: apple_smc_saved_drain(smc);
+		return apple_smc_managed_idle(smc);
 	case APPLE_MANAGED_OPEN:
 		if (irqs_disabled() || smc->saved_scope)
 			return -EBUSY;
