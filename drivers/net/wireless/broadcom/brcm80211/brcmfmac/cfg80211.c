@@ -115,8 +115,9 @@
  * never prevent entering or staying in the quiet tier):
  *
  *  - Quiet (<= 8 unicast fps for 3 consecutive 1 s samples): 50 ms, DTIM=1.
- *    Idle chatter (NTP, VPN keepalives, 1 Hz pings) and LAN broadcasts stay here.
- *  - Interactive (woken immediately by >= 2 unicast TX within 250 ms, or
+ *    Idle chatter (NTP, VPN/Tailscale keepalives, DNS/connectivity probes)
+ *    and LAN broadcasts stay here.
+ *  - Interactive (woken immediately by >= 5 unicast TX within 250 ms, or
  *    9..250 unicast fps, or holding across pauses shorter than 3 s): 200 ms.
  *  - Bulk (> 250 unicast fps): 2000 ms, preserving full LAN/WAN bulk throughput.
  *
@@ -131,6 +132,7 @@
 #define BRCMF_PS_NAP_IDLE_TICKS		3
 #define BRCMF_PS_NAP_BUSY_TIMEOUT_MS	200
 #define BRCMF_PS_NAP_KICK_WINDOW	(HZ / 4)
+#define BRCMF_PS_NAP_KICK_TX_COUNT	5
 #define BRCMF_PS_NAP_SAMPLE_MS		1000
 #define BRCMF_RXCHAIN_PS_QUIET_TIME	15
 #define BRCMF_RXCHAIN_PS_PPS		10
@@ -4010,6 +4012,7 @@ static void brcmf_ps_nap_clear_kick(struct brcmf_cfg80211_info *cfg,
 	WRITE_ONCE(cfg->ps_nap.napping, false);
 	cfg->ps_nap.kicked = false;
 	cfg->ps_nap.last_tx = 0;
+	cfg->ps_nap.kick_tx_count = 0;
 	spin_unlock_irqrestore(&cfg->ps_nap.kick_lock, flags);
 }
 
@@ -4022,8 +4025,9 @@ static unsigned long brcmf_ps_nap_frames(struct brcmf_cfg80211_info *cfg)
 /*
  * Fast-wake hint from the primary station TX path. Records the unicast TX
  * frame and, while in the quiet tier, pulls the sampler forward immediately
- * on two unicast TX frames within BRCMF_PS_NAP_KICK_WINDOW without waking on
- * lone 1 Hz background keepalives.
+ * once BRCMF_PS_NAP_KICK_TX_COUNT unicast TX frames land within
+ * BRCMF_PS_NAP_KICK_WINDOW of the burst start without waking on small
+ * background keepalive or connectivity-probe bursts.
  */
 void brcmf_ps_nap_tx_kick(struct brcmf_cfg80211_info *cfg)
 {
@@ -4041,13 +4045,18 @@ void brcmf_ps_nap_tx_kick(struct brcmf_cfg80211_info *cfg)
 		now = jiffies ?: 1;
 		if (cfg->ps_nap.last_tx &&
 		    now - cfg->ps_nap.last_tx <= BRCMF_PS_NAP_KICK_WINDOW) {
-			WRITE_ONCE(cfg->ps_nap.napping, false);
-			cfg->ps_nap.kicked = true;
-			cfg->ps_nap.last_tx = 0;
-			mod_delayed_work(system_power_efficient_wq,
-					 &cfg->ps_nap.work, 0);
+			if (++cfg->ps_nap.kick_tx_count >=
+			    BRCMF_PS_NAP_KICK_TX_COUNT) {
+				WRITE_ONCE(cfg->ps_nap.napping, false);
+				cfg->ps_nap.kicked = true;
+				cfg->ps_nap.last_tx = 0;
+				cfg->ps_nap.kick_tx_count = 0;
+				mod_delayed_work(system_power_efficient_wq,
+						 &cfg->ps_nap.work, 0);
+			}
 		} else {
 			cfg->ps_nap.last_tx = now;
+			cfg->ps_nap.kick_tx_count = 1;
 		}
 	}
 	spin_unlock_irqrestore(&cfg->ps_nap.kick_lock, flags);
@@ -4066,6 +4075,7 @@ static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 	cfg->ps_nap.paused = false;
 	cfg->ps_nap.kicked = false;
 	cfg->ps_nap.last_tx = 0;
+	cfg->ps_nap.kick_tx_count = 0;
 	WRITE_ONCE(cfg->ps_nap.napping, want_nap);
 	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
 			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
@@ -4195,7 +4205,7 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 	/*
 	 * Re-enable TX fast-wake kicks only when we actually want the quiet
 	 * tier; if raising to 200/2000 ms transiently failed, let the 1 Hz
-	 * sampler retry instead of hammering firmware on every TX pair.
+	 * sampler retry instead of hammering firmware on every TX burst.
 	 */
 	want_nap = want_ret == BRCMF_PS_NAP_TIMEOUT_MS &&
 		   cfg->ps_nap.applied_ret_ms == BRCMF_PS_NAP_TIMEOUT_MS;
@@ -4204,6 +4214,7 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		WRITE_ONCE(cfg->ps_nap.napping, false);
 		cfg->ps_nap.kicked = false;
 		cfg->ps_nap.last_tx = 0;
+		cfg->ps_nap.kick_tx_count = 0;
 	} else {
 		requeue_now = cfg->ps_nap.kicked;
 		if (want_nap && !requeue_now) {
@@ -4211,6 +4222,7 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		} else {
 			WRITE_ONCE(cfg->ps_nap.napping, false);
 			cfg->ps_nap.last_tx = 0;
+			cfg->ps_nap.kick_tx_count = 0;
 		}
 		if (requeue_now)
 			mod_delayed_work(system_power_efficient_wq,
@@ -12293,26 +12305,45 @@ static void brcmf_ps_nap_test_noop(struct work_struct *work)
 static void brcmf_ps_nap_tx_kick_test(struct kunit *test)
 {
 	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
+	unsigned long burst_start;
+	unsigned int i;
 
 	/* Use a no-op handler so mod_delayed_work(..., 0) cannot race assertions. */
 	INIT_DEFERRABLE_WORK(&ctx->cfg->ps_nap.work, brcmf_ps_nap_test_noop);
 
-	/* A lone unicast TX (e.g., 1 Hz keepalive) records timestamp but does not kick. */
+	/* Up to BRCMF_PS_NAP_KICK_TX_COUNT - 1 TX frames (e.g. 4-SYN probes) stay quiet. */
+	for (i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++) {
+		brcmf_ps_nap_tx_kick(ctx->cfg);
+		KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
+		KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->cfg->ps_nap.work));
+	}
+
+	/* In-window TX frames increment kick_tx_count without sliding last_tx. */
+	burst_start = ((jiffies ?: 1) - 2) ?: 1;
+	ctx->cfg->ps_nap.last_tx = burst_start;
+	ctx->cfg->ps_nap.kick_tx_count = 1;
+	brcmf_ps_nap_tx_kick(ctx->cfg);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.last_tx, burst_start);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)2);
+	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
+	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
+
+	/* Window expiry from the burst start resets the count to 1. */
+	ctx->cfg->ps_nap.last_tx = ((jiffies ?: 1) - (BRCMF_PS_NAP_KICK_WINDOW + 2)) ?: 1;
 	brcmf_ps_nap_tx_kick(ctx->cfg);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->cfg->ps_nap.work));
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)1);
 
-	/* A second unicast TX outside the 250 ms window does not kick either. */
-	ctx->cfg->ps_nap.last_tx = (jiffies ?: 1) - (BRCMF_PS_NAP_KICK_WINDOW + 2);
-	brcmf_ps_nap_tx_kick(ctx->cfg);
-	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
-	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
-
-	/* Two unicast TX within the window wake the sampler to 200 ms, not 2000 ms. */
-	brcmf_ps_nap_tx_kick(ctx->cfg);
+	/* BRCMF_PS_NAP_KICK_TX_COUNT unicast TX within the window wake to 200 ms, not 2000 ms. */
+	ctx->cfg->ps_nap.last_tx = jiffies ?: 1;
+	ctx->cfg->ps_nap.kick_tx_count = 1;
+	for (i = 1; i < BRCMF_PS_NAP_KICK_TX_COUNT; i++)
+		brcmf_ps_nap_tx_kick(ctx->cfg);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.kicked);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
 	cancel_delayed_work_sync(&ctx->cfg->ps_nap.work);
 
 	ctx->cfg->ps_nap.stamp = jiffies;
@@ -12328,11 +12359,17 @@ static void brcmf_ps_nap_tx_kick_test(struct kunit *test)
 static void brcmf_ps_nap_pause_blocks_rearm_test(struct kunit *test)
 {
 	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
+	unsigned int i;
 
 	INIT_DEFERRABLE_WORK(&ctx->cfg->ps_nap.work, brcmf_ps_nap_test_noop);
+	for (i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++)
+		brcmf_ps_nap_tx_kick(ctx->cfg);
+	KUNIT_EXPECT_GT(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
+
 	brcmf_ps_nap_pause(ctx->cfg);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.paused);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
 
 	/* A worker racing pause must neither re-enable napping nor requeue. */
 	brcmf_ps_nap_work(&ctx->cfg->ps_nap.work.work);
@@ -12343,14 +12380,20 @@ static void brcmf_ps_nap_pause_blocks_rearm_test(struct kunit *test)
 static void brcmf_ps_nap_stop_clears_kick_test(struct kunit *test)
 {
 	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
+	unsigned int i;
+
+	for (i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++)
+		brcmf_ps_nap_tx_kick(ctx->cfg);
+	KUNIT_EXPECT_GT(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
 
 	brcmf_ps_nap_stop(ctx->cfg, true);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
 
-	/* Stopped sampler ignores subsequent TX kicks. */
-	brcmf_ps_nap_tx_kick(ctx->cfg);
-	brcmf_ps_nap_tx_kick(ctx->cfg);
+	/* Stopped sampler ignores subsequent TX kick bursts. */
+	for (i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT; i++)
+		brcmf_ps_nap_tx_kick(ctx->cfg);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->cfg->ps_nap.work));
 }
