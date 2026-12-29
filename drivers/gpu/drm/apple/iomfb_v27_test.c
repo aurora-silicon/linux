@@ -25,6 +25,7 @@
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_probe_helper.h>
 #include <kunit/platform_device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -5440,6 +5441,625 @@ static void v27_3plane_indicator_refuses_overlay_test(struct kunit *test)
 						       &f->new.base));
 }
 
+static struct iomfb_scanout_h17p *
+v27_h17p_alloc_scanout(struct kunit *test, struct drm_framebuffer *fb0)
+{
+	struct iomfb_scanout_h17p *s;
+
+	s = kzalloc_obj(*s);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	INIT_LIST_HEAD(&s->link);
+	if (fb0) {
+		s->fb[0] = fb0;
+		drm_framebuffer_get(fb0);
+	}
+	return s;
+}
+
+static void v27_h17p_release_scanout(struct iomfb_scanout_h17p *s)
+{
+	unsigned int i;
+
+	if (!s)
+		return;
+	for (i = 0; i < SWAP_SURFACES; i++)
+		if (s->fb[i])
+			drm_framebuffer_put(s->fb[i]);
+	kfree(s);
+}
+
+struct v27_h17p_ind_stub_ctx {
+	unsigned int kicks;
+	unsigned int uncovered;
+};
+
+static void v27_h17p_ind_kick_stub(struct apple_dcp *dcp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct v27_h17p_ind_stub_ctx *ctx = test->priv;
+
+	ctx->kicks++;
+}
+
+static void v27_h17p_ind_uncovered_stub(struct apple_dcp *dcp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct v27_h17p_ind_stub_ctx *ctx = test->priv;
+
+	ctx->uncovered++;
+}
+
+static void v27_h17p_setup_single_plane_ind(struct apple_dcp *dcp)
+{
+	spin_lock_init(&dcp->camera_ind.lock);
+	dcp->hw.v27_variant = DCP_V27_VARIANT_H17P;
+	dcp->hw.supports_interchange = true;
+	bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
+	set_bit(0, dcp->iomfb_surfaces);
+	dcp->camera_ind.has_surf = true;
+	dcp->camera_ind.surf = 3;
+}
+
+/*
+ * Single-plane H17P refuses Interchange on the primary whenever the capture
+ * indicator is wanted or still live on firmware (scanout, next_scanout, or
+ * dropped). System resume and DPMS-on wake stay allowed while the indicator is
+ * not live, and non-H17P pipes never yield Interchange.
+ */
+static void v27_h17p_interchange_refuses_when_indicator_active_test(struct kunit *test)
+{
+	struct {
+		struct apple_plane plane;
+		struct apple_plane_state new;
+		struct drm_crtc_state old_cs, new_cs;
+		struct drm_atomic_commit commit;
+	} *f;
+	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
+						 DCP_IOMFB_METHODS_DEFAULT);
+	struct iomfb_scanout_h17p *s_live, *s_drop;
+	struct drm_framebuffer *fb_ix, *fb_lin, *fb_ind;
+	struct drm_crtc *crtc;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	fb_ix = kunit_kzalloc(test, sizeof(*fb_ix), GFP_KERNEL);
+	fb_lin = kunit_kzalloc(test, sizeof(*fb_lin), GFP_KERNEL);
+	fb_ind = kunit_kzalloc(test, sizeof(*fb_ind), GFP_KERNEL);
+	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, f && fb_ix && fb_lin && fb_ind && crtc);
+
+	fb_ix->modifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+	fb_lin->modifier = DRM_FORMAT_MOD_LINEAR;
+	kref_init(&fb_ind->base.refcount);
+	fb_ind->base.free_cb = v27_layer_fb_free;
+	v27_h17p_setup_single_plane_ind(dcp);
+
+	f->plane.base.type = DRM_PLANE_TYPE_PRIMARY;
+	f->new.base.plane = &f->plane.base;
+	f->new.base.crtc = crtc;
+	f->new.base.fb = fb_ix;
+	f->new.base.visible = true;
+	f->old_cs.active = true;
+	f->new_cs.active = true;
+
+	/* Idle: Interchange primary allowed. */
+	KUNIT_EXPECT_FALSE(test, apple_interchange_blocked(dcp, &f->commit,
+							   &f->old_cs, &f->new_cs,
+							   &f->new.base));
+
+	/* Wanted: Interchange primary refused; linear primary and non-primary pass. */
+	dcp->camera_ind.want.mask = DCP_IND_MASK_MIC;
+	KUNIT_EXPECT_TRUE(test, apple_interchange_blocked(dcp, &f->commit,
+							  &f->old_cs, &f->new_cs,
+							  &f->new.base));
+	f->new.base.fb = fb_lin;
+	KUNIT_EXPECT_FALSE(test, apple_interchange_blocked(dcp, &f->commit,
+							   &f->old_cs, &f->new_cs,
+							   &f->new.base));
+	f->new.base.fb = fb_ix;
+	f->plane.base.type = DRM_PLANE_TYPE_OVERLAY;
+	KUNIT_EXPECT_FALSE(test, apple_interchange_blocked(dcp, &f->commit,
+							   &f->old_cs, &f->new_cs,
+							   &f->new.base));
+	f->plane.base.type = DRM_PLANE_TYPE_PRIMARY;
+
+	/* Resume and DPMS wake stay allowed while no indicator is live. */
+	f->commit.duplicated = true;
+	KUNIT_EXPECT_FALSE(test, apple_interchange_blocked(dcp, &f->commit,
+							   &f->old_cs, &f->new_cs,
+							   &f->new.base));
+	f->commit.duplicated = false;
+	f->old_cs.active = false;
+	KUNIT_EXPECT_FALSE(test, apple_interchange_blocked(dcp, &f->commit,
+							   &f->old_cs, &f->new_cs,
+							   &f->new.base));
+	f->old_cs.active = true;
+
+	/* Live indicator in scanout refuses all Interchange, even after want clears. */
+	s_live = v27_h17p_alloc_scanout(test, NULL);
+	s_live->fb[3] = fb_ind;
+	drm_framebuffer_get(fb_ind);
+	dcp->camera_ind.want.mask = 0;
+	dcp->iomfb.scanout = s_live;
+	KUNIT_EXPECT_TRUE(test, iomfb_indicator_live_h17p(dcp));
+	KUNIT_EXPECT_TRUE(test, apple_interchange_blocked(dcp, &f->commit,
+							  &f->old_cs, &f->new_cs,
+							  &f->new.base));
+	f->commit.duplicated = true;
+	f->old_cs.active = false;
+	KUNIT_EXPECT_TRUE(test, apple_interchange_blocked(dcp, &f->commit,
+							  &f->old_cs, &f->new_cs,
+							  &f->new.base));
+	f->commit.duplicated = false;
+	f->old_cs.active = true;
+
+	/* Live indicator in next_scanout or dropped also blocks Interchange. */
+	dcp->iomfb.scanout = NULL;
+	dcp->iomfb.next_scanout = s_live;
+	KUNIT_EXPECT_TRUE(test, iomfb_indicator_live_h17p(dcp));
+	KUNIT_EXPECT_TRUE(test, apple_interchange_blocked(dcp, &f->commit,
+							  &f->old_cs, &f->new_cs,
+							  &f->new.base));
+	dcp->iomfb.next_scanout = NULL;
+
+	s_drop = v27_h17p_alloc_scanout(test, NULL);
+	s_drop->fb[3] = fb_ind;
+	drm_framebuffer_get(fb_ind);
+	list_add_tail(&s_drop->link, &dcp->iomfb.dropped);
+	KUNIT_EXPECT_TRUE(test, iomfb_indicator_live_h17p(dcp));
+	KUNIT_EXPECT_TRUE(test, apple_interchange_blocked(dcp, &f->commit,
+							  &f->old_cs, &f->new_cs,
+							  &f->new.base));
+
+	/* Retired everywhere with want == 0: Interchange allowed again. */
+	list_del_init(&s_drop->link);
+	KUNIT_EXPECT_FALSE(test, iomfb_indicator_live_h17p(dcp));
+	KUNIT_EXPECT_FALSE(test, apple_interchange_blocked(dcp, &f->commit,
+							   &f->old_cs, &f->new_cs,
+							   &f->new.base));
+
+	/* Firmware 26.x H17P follows the same rule; non-H17P does not yield. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->hw.v27_variant = DCP_V27_VARIANT_NONE;
+	dcp->camera_ind.want.mask = DCP_IND_MASK_CAMERA;
+	KUNIT_EXPECT_TRUE(test, apple_interchange_blocked(dcp, &f->commit,
+							  &f->old_cs, &f->new_cs,
+							  &f->new.base));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.v27_variant = DCP_V27_VARIANT_COMMON;
+	KUNIT_EXPECT_FALSE(test, apple_interchange_blocked(dcp, &f->commit,
+							   &f->old_cs, &f->new_cs,
+							   &f->new.base));
+
+	v27_h17p_release_scanout(s_live);
+	v27_h17p_release_scanout(s_drop);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb_ind->base.refcount), 1U);
+}
+
+/*
+ * Two-step transition on single-plane H17P:
+ * - compressed slot 0 (in flight or retained) withholds the indicator quietly
+ *   without calling dcp_indicator_uncovered();
+ * - once a displayed linear swap retires compressed slot 0, completion kicks
+ *   the follow-up swap that attaches the indicator;
+ * - overlapping capture updates stay attached on linear;
+ * - clearing the indicator retires it and lets no-replacement timeouts clear
+ *   waiting state cleanly;
+ * - defense-in-depth clears and reports uncovered if a live indicator ever
+ *   met a compressed primary.
+ */
+static void v27_h17p_interchange_two_step_indicator_transition_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
+						 DCP_IOMFB_METHODS_DEFAULT);
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct v27_h17p_ind_stub_ctx ctx = {};
+	struct dcp_indicator_frame *ind1, *ind2;
+	struct drm_framebuffer *fb_ix1, *fb_ix2, *fb_lin;
+	struct iomfb_scanout_h17p *s;
+	bool was_shown;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dcp_indicator_kick_work,
+				   v27_h17p_ind_kick_stub);
+	kunit_activate_static_stub(test, dcp_indicator_uncovered,
+				   v27_h17p_ind_uncovered_stub);
+
+	fb_ix1 = kunit_kzalloc(test, sizeof(*fb_ix1), GFP_KERNEL);
+	fb_ix2 = kunit_kzalloc(test, sizeof(*fb_ix2), GFP_KERNEL);
+	fb_lin = kunit_kzalloc(test, sizeof(*fb_lin), GFP_KERNEL);
+	ind1 = kunit_kzalloc(test, sizeof(*ind1), GFP_KERNEL);
+	ind2 = kunit_kzalloc(test, sizeof(*ind2), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, fb_ix1 && fb_ix2 && fb_lin && ind1 && ind2);
+
+	fb_ix1->modifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+	fb_ix2->modifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+	fb_lin->modifier = DRM_FORMAT_MOD_LINEAR;
+	kref_init(&fb_ix1->base.refcount);
+	fb_ix1->base.free_cb = v27_layer_fb_free;
+	kref_init(&fb_ix2->base.refcount);
+	fb_ix2->base.free_cb = v27_layer_fb_free;
+	kref_init(&fb_lin->base.refcount);
+	fb_lin->base.free_cb = v27_layer_fb_free;
+	kref_init(&ind1->fb.base.refcount);
+	ind1->fb.base.free_cb = v27_layer_fb_free;
+	kref_init(&ind2->fb.base.refcount);
+	ind2->fb.base.free_cb = v27_layer_fb_free;
+
+	v27_h17p_setup_single_plane_ind(dcp);
+
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = v27_h17p_alloc_scanout(test, fb_ix1);
+
+	/* Race: capture starts while a compressed flip is already in flight. */
+	dcp->camera_ind.want.mask = DCP_IND_MASK_MIC;
+	s = v27_h17p_alloc_scanout(test, fb_ix2);
+	dcp->iomfb.next_scanout = s;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_id = 1;
+	req->swap.swap_enabled = BIT(0);
+	req->swap.swap_completed = BIT(0);
+	req->surf_null[3] = true;
+	drm_framebuffer_get(&ind1->fb);
+	KUNIT_EXPECT_FALSE(test, iomfb_scanout_set_indicator_h17p(dcp, ind1, &was_shown));
+	KUNIT_EXPECT_FALSE(test, was_shown);
+	KUNIT_EXPECT_NULL(test, s->fb[3]);
+	KUNIT_EXPECT_TRUE(test, dcp->iomfb.ind_waiting_linear);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered, 0U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ind1->fb.base.refcount), 1U);
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 1, true);
+	KUNIT_EXPECT_TRUE(test, dcp->iomfb.ind_waiting_linear);
+	KUNIT_EXPECT_EQ(test, ctx.kicks, 0U);
+
+	/* Step 1: linear primary replaces compressed slot 0; indicator still withheld. */
+	s = v27_h17p_alloc_scanout(test, fb_lin);
+	dcp->iomfb.next_scanout = s;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_id = 2;
+	req->swap.swap_enabled = BIT(0);
+	req->swap.swap_completed = BIT(0);
+	req->surf_null[3] = true;
+	drm_framebuffer_get(&ind1->fb);
+	KUNIT_EXPECT_FALSE(test, iomfb_scanout_set_indicator_h17p(dcp, ind1, &was_shown));
+	KUNIT_EXPECT_FALSE(test, was_shown);
+	KUNIT_EXPECT_TRUE(test, dcp->iomfb.ind_waiting_linear);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered, 0U);
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 2, true);
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.ind_waiting_linear);
+	KUNIT_EXPECT_EQ(test, ctx.kicks, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->iomfb.scanout->fb[0], fb_lin);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb_ix1->base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb_ix2->base.refcount), 1U);
+
+	/* Step 2: kicked linear swap attaches indicator cleanly. */
+	s = v27_h17p_alloc_scanout(test, fb_lin);
+	dcp->iomfb.next_scanout = s;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_id = 3;
+	req->swap.swap_enabled = BIT(0) | BIT(3);
+	req->swap.swap_completed = req->swap.swap_enabled;
+	drm_framebuffer_get(&ind1->fb);
+	KUNIT_EXPECT_TRUE(test, iomfb_scanout_set_indicator_h17p(dcp, ind1, &was_shown));
+	KUNIT_EXPECT_FALSE(test, was_shown);
+	KUNIT_EXPECT_PTR_EQ(test, s->fb[3], &ind1->fb);
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 3, true);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->iomfb.scanout->fb[3], &ind1->fb);
+	KUNIT_EXPECT_EQ(test, ctx.kicks, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered, 0U);
+
+	/* Overlapping mic -> mic+camera update while linear stays attached. */
+	dcp->camera_ind.want.mask = DCP_IND_MASK_MIC | DCP_IND_MASK_CAMERA;
+	s = v27_h17p_alloc_scanout(test, fb_lin);
+	s->fb[3] = &ind1->fb;
+	drm_framebuffer_get(&ind1->fb);
+	dcp->iomfb.next_scanout = s;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_id = 4;
+	req->swap.swap_enabled = BIT(0) | BIT(3);
+	req->swap.swap_completed = req->swap.swap_enabled;
+	drm_framebuffer_get(&ind2->fb);
+	KUNIT_EXPECT_TRUE(test, iomfb_scanout_set_indicator_h17p(dcp, ind2, &was_shown));
+	KUNIT_EXPECT_TRUE(test, was_shown);
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 4, true);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->iomfb.scanout->fb[3], &ind2->fb);
+	KUNIT_EXPECT_EQ(test, kref_read(&ind1->fb.base.refcount), 1U);
+
+	/* Teardown clears the indicator cleanly. */
+	dcp->camera_ind.want.mask = 0;
+	s = v27_h17p_alloc_scanout(test, fb_lin);
+	s->fb[3] = &ind2->fb;
+	drm_framebuffer_get(&ind2->fb);
+	dcp->iomfb.next_scanout = s;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_id = 5;
+	req->swap.swap_enabled = BIT(0) | BIT(3);
+	req->swap.swap_completed = req->swap.swap_enabled;
+	req->surf_null[3] = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_scanout_set_indicator_h17p(dcp, NULL, &was_shown));
+	KUNIT_EXPECT_TRUE(test, was_shown);
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 5, true);
+	KUNIT_EXPECT_NULL(test, dcp->iomfb.scanout->fb[3]);
+	KUNIT_EXPECT_EQ(test, kref_read(&ind2->fb.base.refcount), 1U);
+
+	/* No-replacement timeout: want clears while desktop stayed compressed. */
+	s = v27_h17p_alloc_scanout(test, fb_ix1);
+	dcp->iomfb.next_scanout = s;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_id = 6;
+	req->swap.swap_enabled = BIT(0);
+	req->swap.swap_completed = BIT(0);
+	req->surf_null[3] = true;
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 6, true);
+	dcp->camera_ind.want.mask = DCP_IND_MASK_MIC;
+	dcp->iomfb.ind_waiting_linear = true;
+	dcp->camera_ind.want.mask = 0;
+	s = v27_h17p_alloc_scanout(test, fb_ix1);
+	dcp->iomfb.next_scanout = s;
+	req->swap.swap_id = 7;
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 7, true);
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.ind_waiting_linear);
+	KUNIT_EXPECT_EQ(test, ctx.kicks, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered, 0U);
+
+	/* Defense-in-depth: live indicator meeting compressed slot 0 reports uncovered. */
+	dcp->iomfb.scanout->fb[3] = &ind1->fb;
+	drm_framebuffer_get(&ind1->fb);
+	s = v27_h17p_alloc_scanout(test, fb_ix2);
+	s->fb[3] = &ind1->fb;
+	drm_framebuffer_get(&ind1->fb);
+	dcp->iomfb.next_scanout = s;
+	drm_framebuffer_get(&ind2->fb);
+	KUNIT_EXPECT_FALSE(test, iomfb_scanout_set_indicator_h17p(dcp, ind2, &was_shown));
+	KUNIT_EXPECT_TRUE(test, was_shown);
+	KUNIT_EXPECT_NULL(test, s->fb[3]);
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.ind_waiting_linear);
+	KUNIT_EXPECT_EQ(test, ctx.uncovered, 1U);
+	dcp->iomfb.next_scanout = NULL;
+	v27_h17p_release_scanout(s);
+
+	v27_h17p_release_scanout(dcp->iomfb.scanout);
+	dcp->iomfb.scanout = NULL;
+	mutex_unlock(&dcp->iomfb.lock);
+
+	KUNIT_EXPECT_TRUE(test, list_empty(&dcp->iomfb.dropped));
+	KUNIT_EXPECT_EQ(test, kref_read(&fb_ix1->base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb_ix2->base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb_lin->base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ind1->fb.base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ind2->fb.base.refcount), 1U);
+}
+
+/*
+ * Unshown transition completions leave the displaced compressed primary or
+ * indicator slot on iomfb.dropped. The driver keeps withholding the indicator
+ * (or blocking Interchange), retries with a bounded kick count, and completes
+ * the transition once a displayed swap settles iomfb.dropped.
+ */
+static void v27_h17p_interchange_unshown_dropped_retry_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
+						 DCP_IOMFB_METHODS_DEFAULT);
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct v27_h17p_ind_stub_ctx ctx = {};
+	struct dcp_indicator_frame *ind;
+	struct drm_framebuffer *fb_ix, *fb_lin;
+	struct iomfb_scanout_h17p *s;
+	bool was_shown;
+	unsigned int i;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dcp_indicator_kick_work,
+				   v27_h17p_ind_kick_stub);
+	kunit_activate_static_stub(test, dcp_indicator_uncovered,
+				   v27_h17p_ind_uncovered_stub);
+
+	fb_ix = kunit_kzalloc(test, sizeof(*fb_ix), GFP_KERNEL);
+	fb_lin = kunit_kzalloc(test, sizeof(*fb_lin), GFP_KERNEL);
+	ind = kunit_kzalloc(test, sizeof(*ind), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, fb_ix && fb_lin && ind);
+
+	fb_ix->modifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+	fb_lin->modifier = DRM_FORMAT_MOD_LINEAR;
+	kref_init(&fb_ix->base.refcount);
+	fb_ix->base.free_cb = v27_layer_fb_free;
+	kref_init(&fb_lin->base.refcount);
+	fb_lin->base.free_cb = v27_layer_fb_free;
+	kref_init(&ind->fb.base.refcount);
+	ind->fb.base.free_cb = v27_layer_fb_free;
+
+	v27_h17p_setup_single_plane_ind(dcp);
+
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = v27_h17p_alloc_scanout(test, fb_ix);
+	dcp->camera_ind.want.mask = DCP_IND_MASK_MIC;
+
+	/* Unshown Step 1 puts compressed fb_ix onto iomfb.dropped. */
+	for (i = 0; i < 4; i++) {
+		s = v27_h17p_alloc_scanout(test, fb_lin);
+		dcp->iomfb.next_scanout = s;
+		memset(req, 0, sizeof(*req));
+		req->swap.swap_id = 10 + i;
+		req->swap.swap_enabled = BIT(0);
+		req->swap.swap_completed = BIT(0);
+		req->surf_null[3] = true;
+		drm_framebuffer_get(&ind->fb);
+		KUNIT_EXPECT_FALSE(test,
+				   iomfb_scanout_set_indicator_h17p(dcp, ind,
+								    &was_shown));
+		KUNIT_EXPECT_FALSE(test, was_shown);
+		KUNIT_EXPECT_TRUE(test, dcp->iomfb.ind_waiting_linear);
+		iomfb_present_sent_h17p(dcp, req, NULL);
+		iomfb_present_complete_h17p(dcp, 10 + i, false);
+	}
+	/* Bounded retries cap at 3; dropped compressed slot 0 is still held. */
+	KUNIT_EXPECT_EQ(test, ctx.kicks, 3U);
+	KUNIT_EXPECT_FALSE(test, list_empty(&dcp->iomfb.dropped));
+	KUNIT_EXPECT_EQ(test, ctx.uncovered, 0U);
+
+	/* Displayed linear swap settles dropped compressed slot 0 and kicks Step 2. */
+	s = v27_h17p_alloc_scanout(test, fb_lin);
+	dcp->iomfb.next_scanout = s;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_id = 20;
+	req->swap.swap_enabled = BIT(0);
+	req->swap.swap_completed = BIT(0);
+	req->surf_null[3] = true;
+	drm_framebuffer_get(&ind->fb);
+	KUNIT_EXPECT_FALSE(test, iomfb_scanout_set_indicator_h17p(dcp, ind, &was_shown));
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 20, true);
+	KUNIT_EXPECT_TRUE(test, list_empty(&dcp->iomfb.dropped));
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.ind_waiting_linear);
+	KUNIT_EXPECT_EQ(test, dcp->iomfb.ind_transition_retries, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.kicks, 4U);
+
+	/* Attach indicator cleanly, then clear with unshown completions. */
+	s = v27_h17p_alloc_scanout(test, fb_lin);
+	dcp->iomfb.next_scanout = s;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_id = 21;
+	req->swap.swap_enabled = BIT(0) | BIT(3);
+	req->swap.swap_completed = req->swap.swap_enabled;
+	drm_framebuffer_get(&ind->fb);
+	KUNIT_EXPECT_TRUE(test, iomfb_scanout_set_indicator_h17p(dcp, ind, &was_shown));
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 21, true);
+
+	dcp->camera_ind.want.mask = 0;
+	for (i = 0; i < 4; i++) {
+		s = v27_h17p_alloc_scanout(test, fb_lin);
+		dcp->iomfb.next_scanout = s;
+		memset(req, 0, sizeof(*req));
+		req->swap.swap_id = 30 + i;
+		req->swap.swap_enabled = BIT(0) | BIT(3);
+		req->swap.swap_completed = req->swap.swap_enabled;
+		req->surf_null[3] = true;
+		KUNIT_EXPECT_FALSE(test,
+				   iomfb_scanout_set_indicator_h17p(dcp, NULL,
+								    &was_shown));
+		KUNIT_EXPECT_TRUE(test, was_shown);
+		iomfb_present_sent_h17p(dcp, req, NULL);
+		iomfb_present_complete_h17p(dcp, 30 + i, false);
+	}
+	KUNIT_EXPECT_EQ(test, ctx.kicks, 7U);
+	KUNIT_EXPECT_FALSE(test, list_empty(&dcp->iomfb.dropped));
+	mutex_unlock(&dcp->iomfb.lock);
+	/* Indicator is still live via dropped -> Interchange stays blocked. */
+	KUNIT_EXPECT_TRUE(test, iomfb_indicator_live_h17p(dcp));
+
+	/* Displayed clear settles dropped indicator slot. */
+	mutex_lock(&dcp->iomfb.lock);
+	s = v27_h17p_alloc_scanout(test, fb_lin);
+	dcp->iomfb.next_scanout = s;
+	memset(req, 0, sizeof(*req));
+	req->swap.swap_id = 40;
+	req->swap.swap_enabled = BIT(0) | BIT(3);
+	req->swap.swap_completed = req->swap.swap_enabled;
+	req->surf_null[3] = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_scanout_set_indicator_h17p(dcp, NULL, &was_shown));
+	KUNIT_EXPECT_TRUE(test, was_shown);
+	iomfb_present_sent_h17p(dcp, req, NULL);
+	iomfb_present_complete_h17p(dcp, 40, true);
+	KUNIT_EXPECT_TRUE(test, list_empty(&dcp->iomfb.dropped));
+	KUNIT_EXPECT_EQ(test, dcp->iomfb.ind_transition_retries, 0U);
+	v27_h17p_release_scanout(dcp->iomfb.scanout);
+	dcp->iomfb.scanout = NULL;
+	mutex_unlock(&dcp->iomfb.lock);
+
+	KUNIT_EXPECT_FALSE(test, iomfb_indicator_live_h17p(dcp));
+	KUNIT_EXPECT_EQ(test, ctx.uncovered, 0U);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb_ix->base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb_lin->base.refcount), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ind->fb.base.refcount), 1U);
+}
+
+/*
+ * On a single-plane H17P pipe on firmware 27, requesting the capture indicator
+ * disarms idle-cache and BLM-settle arming while the primary transitions to
+ * linear, and re-allows arming once capture ends.
+ */
+static void v27_h17p_indicator_disarms_idle_cache_test(struct kunit *test)
+{
+	struct v27_idle_test *t;
+	struct apple_dcp *dcp;
+	struct dcp_swap_submit_req_h17p *req;
+	struct drm_crtc_state *cs;
+	struct drm_framebuffer *fb;
+
+	fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+
+	t = v27_idle_test_init(test, false);
+	dcp = &t->dcp;
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, req && cs);
+
+	fb->funcs = &v27_multi_surface_fb_funcs;
+	kref_init(&fb->base.refcount);
+	v27_h17p_setup_single_plane_ind(dcp);
+	dcp->panel.has_mini_led = true;
+	dcp->prc_cal_uploaded = true;
+
+	cs->mode.hdisplay = 2560;
+	cs->mode.vdisplay = 1664;
+	cs->mode.htotal = 2560;
+	cs->mode.vtotal = 1664;
+	cs->mode.clock = 255590;
+	cs->adjusted_mode = cs->mode;
+
+	req->surf[0].base.width = 2560;
+	req->surf[0].base.height = 1664;
+	req->surf[0].base.format = DCP_FORMAT_BGRA;
+	req->surf[0].base.pix_size = 4;
+	req->surf[0].base.pel_w = 1;
+	req->surf[0].base.pel_h = 1;
+	req->surf[0].base.stride = 2560 * 4;
+	req->surf[0].base.buf_size = 2560 * 1664 * 4;
+	req->surf[0].base.plane_cnt = 1;
+	req->surf[0].base.plane_cnt2 = 1;
+	req->surf[0].base.has_planes = true;
+	req->surf[0].base.planes[0].width = 2560;
+	req->surf[0].base.planes[0].height = 1664;
+	req->surf[0].base.planes[0].stride = 2560 * 4;
+	req->surf[0].base.planes[0].size = 2560 * 1664 * 4;
+	req->swap.src_rect[0].w = 2560;
+	req->swap.src_rect[0].h = 1664;
+	req->swap.dst_rect[0].w = 2560;
+	req->swap.dst_rect[0].h = 1664;
+	req->swap.swap_enabled = BIT(0);
+	req->surf_iova[0] = 0x100000;
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->surf_null[0] = 0;
+
+	/* Idle: single-surface swap arms idle cache and BLM settle. */
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+
+	/* Capture requested: disarms both while waiting for linear transition. */
+	dcp->camera_ind.want.mask = DCP_IND_MASK_MIC;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+
+	/* Capture idle again: re-arms cleanly. */
+	dcp->camera_ind.want.mask = 0;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_pending_valid);
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -5516,6 +6136,10 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_3plane_indicator_takes_layer_test),
 	KUNIT_CASE(v27_3plane_indicator_present_test),
 	KUNIT_CASE(v27_3plane_indicator_refuses_overlay_test),
+	KUNIT_CASE(v27_h17p_interchange_refuses_when_indicator_active_test),
+	KUNIT_CASE(v27_h17p_interchange_two_step_indicator_transition_test),
+	KUNIT_CASE(v27_h17p_interchange_unshown_dropped_retry_test),
+	KUNIT_CASE(v27_h17p_indicator_disarms_idle_cache_test),
 	{}
 };
 

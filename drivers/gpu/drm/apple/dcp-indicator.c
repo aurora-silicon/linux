@@ -2059,6 +2059,84 @@ static void dcp_indicator_bind_replays_lit_and_serializes_events_test(struct kun
 	capture_privacy_theme_put(theme);
 }
 
+static atomic_t dcp_ind_test_hotplug_runs;
+
+static void dcp_ind_test_emit_hotplug_stub(struct apple_dcp *dcp)
+{
+	atomic_inc(&dcp_ind_test_hotplug_runs);
+}
+
+static void dcp_indicator_h17p_nudge_linear_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_AUTO,
+	};
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+
+	atomic_set(&dcp_ind_test_hotplug_runs, 0);
+	atomic_set(&dcp_ind_test_kick_runs, 0);
+	kunit_activate_static_stub(test, dcp_indicator_emit_hotplug,
+				   dcp_ind_test_emit_hotplug_stub);
+
+	/* Nudge emits once per request generation and ignores stale generations. */
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_MIC, 1, &look), 0);
+	flush_work(&ci->kick);
+	dcp_indicator_nudge_linear(dcp, 99);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 0);
+	dcp_indicator_nudge_linear(dcp, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 1);
+	dcp_indicator_nudge_linear(dcp, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 1);
+
+	/* A new generation nudges again. */
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 2, &look), 0);
+	flush_work(&ci->kick);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 2);
+
+	/* Stopping capture clears linear_nudge_gen so a later request nudges fresh. */
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, 0, 0, &look), 0);
+	flush_work(&ci->kick);
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_MIC, 2, &look), 0);
+	flush_work(&ci->kick);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 3);
+
+	/* Going dark clears linear_nudge_gen and suppresses nudges until relit. */
+	dcp_indicator_crtc_lit(dcp, false);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 3);
+	dcp_indicator_crtc_lit(dcp, true);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 4);
+
+	/* dcp_indicator_kick_work() queues while bound+lit, stays quiet after release. */
+	atomic_set(&dcp_ind_test_kick_runs, 0);
+	dcp_indicator_kick_work(dcp);
+	flush_work(&ci->kick);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_kick_runs), 1);
+
+	dcp_indicator_release(dcp);
+	atomic_set(&dcp_ind_test_kick_runs, 0);
+	dcp_indicator_kick_work(dcp);
+	flush_work(&ci->kick);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_kick_runs), 0);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 4);
+}
+
 static struct kunit_case dcp_indicator_release_test_cases[] = {
 	KUNIT_CASE(dcp_indicator_release_blocks_late_work_test),
 	KUNIT_CASE(dcp_indicator_v3_validate_and_release_test),
@@ -2066,6 +2144,7 @@ static struct kunit_case dcp_indicator_release_test_cases[] = {
 	KUNIT_CASE(dcp_indicator_v3_retry_colour_check_test),
 	KUNIT_CASE(dcp_indicator_bind_failure_rolls_back_bound_test),
 	KUNIT_CASE(dcp_indicator_bind_replays_lit_and_serializes_events_test),
+	KUNIT_CASE(dcp_indicator_h17p_nudge_linear_test),
 	{}
 };
 
