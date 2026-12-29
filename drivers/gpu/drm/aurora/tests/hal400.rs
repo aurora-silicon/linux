@@ -60,6 +60,7 @@ mod suite {
             g18.firmware_cross_waits(), g18.firmware_render_cross_waits(),
             fw::sksm_j813_defer_eps(g18),
             !fw::sksm_idle_render_freelist_release(g18),
+            !queue::sksm_ta_waits_all_queue_compute(g18),
             core::ptr::eq(ok!(g18.m5), &chip::M5_J873),
         );
         eqs!(
