@@ -104,7 +104,8 @@ struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, hci_quiesced, unquiesce_pending, dark_held, needs_reset, cal_needed, cal_loaded;
 	bool running, rpm_enabled, rpm_suspended, hci_rpm_held;
-	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting, removing;
+	bool irq_blocked, d3hot_irq_blocked, own_reset, rom_ready, windows_reset;
+	bool reset_with_pci_lock, power_lost_booting, removing;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
 	bdaddr_t bdaddr;
@@ -293,17 +294,33 @@ static int apple_radio_sleep_endpoint_prepare(struct device *d,
 static int apple_radio_sleep_endpoint_suspended(struct device *d) { return 0; }
 static int apple_radio_sleep_endpoint_resume(struct device *d) { return 0; }
 static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) {}
-static int wake_irq_error, pci_save_error;
+static int wake_irq_error, pci_save_error, pci_d3hot_error, pci_d0_error;
 static unsigned int wake_irq_disarms;
-static unsigned int wake_irq_calls, pci_save_calls;
-static unsigned int pci_wake_disable_calls, pci_d3hot_calls;
-static bool pci_pme_enabled;
+static unsigned int wake_irq_calls, pci_save_calls, pci_restore_calls;
+static unsigned int pci_wake_disable_calls, pci_pme_disable_calls, pci_d3hot_calls;
+static unsigned int irq_sync_calls;
+static bool pci_pme_enabled, pci_pme_active_enabled;
+static bool d3hot_saw_irq_blocked, d3hot_saw_irq_synced, d3hot_saw_pme_inactive;
+static bool irq_synced_since_d3hot;
 static int pci_save_state(struct pci_dev *p)
 {
 	pci_save_calls++;
 	/* PCI marks the state saved before saving extended capabilities. */
 	p->state_saved = true;
 	return pci_save_error;
+}
+
+static void pci_restore_state(struct pci_dev *p)
+{
+	pci_restore_calls++;
+	p->state_saved = false;
+}
+
+static void synchronize_irq(int irq)
+{
+	assert(irq > 0);
+	irq_sync_calls++;
+	irq_synced_since_d3hot = true;
 }
 
 static int pci_enable_wake(struct pci_dev *p, int state, bool enable)
@@ -316,11 +333,28 @@ static int pci_enable_wake(struct pci_dev *p, int state, bool enable)
 	return 0;
 }
 
+static void pci_pme_active(struct pci_dev *p, bool enable)
+{
+	(void)p;
+	pci_pme_active_enabled = enable;
+	if (!enable)
+		pci_pme_disable_calls++;
+}
+
 static int pci_set_power_state(struct pci_dev *p, int state)
 {
-	p->current_state = state;
-	if (state == PCI_D3hot)
+	if (state == PCI_D3hot) {
 		pci_d3hot_calls++;
+		d3hot_saw_irq_blocked = active->irq_blocked;
+		d3hot_saw_irq_synced = irq_synced_since_d3hot;
+		irq_synced_since_d3hot = false;
+		d3hot_saw_pme_inactive = !pci_pme_active_enabled;
+		if (pci_d3hot_error)
+			return pci_d3hot_error;
+	} else if (state == PCI_D0 && pci_d0_error) {
+		return pci_d0_error;
+	}
+	p->current_state = state;
 	return 0;
 }
 static int enable_irq_wake(int irq) { wake_irq_calls++; return wake_irq_error; }
