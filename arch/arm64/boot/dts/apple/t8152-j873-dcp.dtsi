@@ -285,7 +285,7 @@
 			reg-names = "core", "dptx", "phy-ps", "phy-psd";
 			#phy-cells = <0>;
 			apple,ufp-endpoint = <0>;
-			/* ADT dptx-phy tunables, in AppleT8152DPTXPort::handleSetTunables order */
+			/* Platform dptx-phy register tunables in programming order */
 			apple,tunable-phy = <0x5180 0x1fff000 0x723000>,
 					    <0x5184 0xffffffff 0x2bc>,
 					    <0x7980 0x1fff000 0x723000>,
