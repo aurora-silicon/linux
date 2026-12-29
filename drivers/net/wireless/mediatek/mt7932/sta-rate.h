@@ -39,7 +39,8 @@ static inline bool mt7932_sta_tx_rate(u32 txs, u8 max_nss, struct rate_info *rat
  */
 struct mt7932_sta_tx_seen {
 	struct rate_info rate;
-	u64 rates, other_rates, ampdu;
+	u64 rates, other_rates, ampdu, expired, unsent;
+	u8 last_expired[32];	/* the newest report of an expired one */
 	s8 power[2];		/* highest, half dBm, see mt7932_sta_tx_power() */
 	bool powered[2];
 };
@@ -50,16 +51,37 @@ static inline s8 mt7932_sta_tx_power(const struct mt7932_sta_tx_seen *t, unsigne
 	return t->powered[other] ? t->power[other] : S8_MIN;
 }
 
+/* The time of the frame ran out, see MT7932_STA_LIFE. One that was tried before names its
+ * rate and power like any other. One that never was names 1 Mbit/s and 31 as the power, on
+ * 5 GHz as well, where that rate doesn't exist: this says nothing about the power. On 2.4
+ * GHz the two can't be told apart, so there it counts.
+ */
+static inline bool mt7932_sta_tx_unsent(const u8 *txs, bool ghz2)
+{
+	u32 w = get_unaligned_le32(txs);
+
+	return !ghz2 && w & MT_TXS0_QUEUE_TIMEOUT && !(w & MT_TXS0_TX_RATE);
+}
+
 /* Count one MT_TXS* of a data frame, from a status packet or an event 0f. True
  * when it was louder than it may be.
  */
-static inline bool mt7932_sta_tx_count(struct mt7932_sta_tx_seen *t, const u8 *txs, u8 max_nss)
+static inline bool mt7932_sta_tx_count(struct mt7932_sta_tx_seen *t, const u8 *txs, u8 max_nss,
+				       bool ghz2)
 {
 	u32 w = get_unaligned_le32(txs);
 	struct rate_info rate;
 	unsigned int other;
 	s8 power;
 
+	if (w & MT_TXS0_QUEUE_TIMEOUT) {
+		t->expired++;
+		memcpy(t->last_expired, txs, sizeof(t->last_expired));
+	}
+	if (mt7932_sta_tx_unsent(txs, ghz2)) {
+		t->unsent++;
+		return false;
+	}
 	if (w & MT_TXS0_AMPDU)
 		t->ampdu++;
 	if (!mt7932_sta_tx_rate(w, max_nss, &rate))

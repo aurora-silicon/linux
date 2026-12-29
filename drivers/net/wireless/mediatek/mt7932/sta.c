@@ -93,7 +93,10 @@ STA_TUNE(uint, sta_leave_ms, 1000, 0600,
 #define STA_BYE_MS	100	/* for the goodbye to leave, before the AP is forgotten */
 #define STA_ASK_MS	500	/* for the ACK of our own question, as mac80211's probe_wait_ms */
 #define STA_DRAIN_MS	500	/* for the last frames with the old key, the AP asks again after 1 s */
-#define STA_LAST_MS	2000	/* for the chip to finish with an AP that is being forgotten */
+/* For the chip to finish with an AP that is being forgotten. It gives up the last frame
+ * after MT7932_STA_LIFE.
+ */
+#define STA_LAST_MS	3000
 #define STA_KEY_MS	100	/* for a key to come or go in the chip, 6 at most so far */
 /* hostapd sends group key message 1 at 0, 0.5, 1.5 and 2.5 s and gives up at 3.5
  * (eapol_key_timeout_first_group, eapol_key_timeout_subseq, four tries).
@@ -623,6 +626,7 @@ static void sta_status(struct mt7932_sta *s, u8 pid, bool ok, bool data)
 	}
 	if (!data && pid && pid == s->bye_pid) {
 		s->bye_pid = 0;
+		s->bye_left = false;
 		complete(&s->bye_done);
 	}
 unlock:
@@ -1480,8 +1484,10 @@ static void sta_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u32 qu
 	wait = wait && !wait_for_completion_timeout(&s->bye_done, msecs_to_jiffies(STA_BYE_MS));
 	s->bye_late += wait;
 	spin_lock_irqsave(&s->m->response_lock, flags);
-	s->bye_left |= wait && s->bye_secret;
-	s->bye_pid = 0;
+	/* The report still counts until the AP is forgotten. */
+	s->bye_left = s->bye_pid && s->bye_secret;
+	if (!s->bye_left)
+		s->bye_pid = 0;
 	spin_unlock_irqrestore(&s->m->response_lock, flags);
 }
 
@@ -2380,9 +2386,15 @@ static void sta_forget_ap(struct mt7932_sta *s)
 	secret = !mt7932_sta_key_gone(mt_read(m, MT7932_STA_WTBL_WORD(s->slot.wtbl, 0)),
 				      mt_read(m, MT7932_STA_WTBL_WORD(s->slot.wtbl, 2)));
 	/* On the AP's channel, which is given back after this. */
-	left = secret && (!sta_all_back(s, STA_LAST_MS) || READ_ONCE(s->bye_left));
+	left = secret && !sta_all_back(s, STA_LAST_MS);
+	if (secret && !left && READ_ONCE(s->bye_left))
+		wait_for_completion_timeout(&s->bye_done, msecs_to_jiffies(STA_LAST_MS));
+	left = left || (secret && READ_ONCE(s->bye_left));
 	if (left) {
 		s->left_behind++;
+		dev_warn(&m->pdev->dev, "%llu frames%s left in the chip\n",
+			 s->tx_data - READ_ONCE(m->tx_released),
+			 s->bye_left ? " and the goodbye" : "");
 		ret = -ETIMEDOUT;
 	} else {
 		sta_set_listen(s, false);
@@ -3030,10 +3042,11 @@ void mt_sta_start_failed(struct mt7932 *m)
 /* One transmit status of a data frame: its rate, power and PID. */
 static void sta_txs_one(struct mt7932_sta *s, const u8 *txs, bool ok, u8 from)
 {
+	bool ghz2 = READ_ONCE(s->chan.band) == 1;
 	unsigned long flags;
 
 	spin_lock_irqsave(&s->m->response_lock, flags);
-	if (mt7932_sta_tx_count(&s->seen_tx, txs, s->m->phy_cap[4]) && !s->loud) {
+	if (mt7932_sta_tx_count(&s->seen_tx, txs, s->m->phy_cap[4], ghz2) && !s->loud) {
 		/* Nothing more is queued, then the link goes down. */
 		s->loud = true;
 		s->closed = true;
@@ -3043,7 +3056,7 @@ static void sta_txs_one(struct mt7932_sta *s, const u8 *txs, bool ok, u8 from)
 		queue_work(system_highpri_wq, &s->off_work);
 	}
 	if (txs[15] >= STA_PID_DATA && txs[15] < ARRAY_SIZE(s->track) &&
-	    (s->sampled[txs[15]] || s->track[txs[15]])) {
+	    (s->sampled[txs[15]] || s->track[txs[15]]) && !mt7932_sta_tx_unsent(txs, ghz2)) {
 		u32 w0 = get_unaligned_le32(txs), w1 = get_unaligned_le32(txs + 4);
 
 		spin_lock(&s->m->data_lock);
@@ -3496,6 +3509,9 @@ static ssize_t softmac_sta_show(struct device *dev, struct device_attribute *att
 	n += sysfs_emit_at(buf, n,
 			   "left_behind=%llu ba_rx_start=%llu ba_rx_stop=%llu ba_tx_event=%llu ba_frames=%llu ba_refused=%llu\n",
 			   s->left_behind, s->ba[0], s->ba[1], s->ba[2], s->ba[3], s->ba_refused);
+	n += sysfs_emit_at(buf, n, "unsent=%llu ", s->seen_tx.unsent);
+	n += sysfs_emit_at(buf, n, "expired=%llu last_expired=%*phN\n", s->seen_tx.expired,
+			   (int)sizeof(s->seen_tx.last_expired), s->seen_tx.last_expired);
 	n += sysfs_emit_at(buf, n, "raw_power_legacy=%d raw_power_other=%d other_rates=%llu loud=%u\n",
 			   mt7932_sta_tx_power(&s->seen_tx, 0), mt7932_sta_tx_power(&s->seen_tx, 1),
 			   s->seen_tx.other_rates, s->loud);

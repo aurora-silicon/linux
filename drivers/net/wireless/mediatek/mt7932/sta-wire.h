@@ -1032,6 +1032,12 @@ static inline void mt7932_sta_set_tries(u8 *d, u8 tries)
 	put_unaligned_le32(w | (u32)tries << 11, d + 12);
 }
 
+/* How long the chip may try to send a frame of data, in units of about 32 ms: 2 s. A
+ * management frame with 100 came back unsent after 3 s. Without a limit the chip goes on
+ * for up to half a minute when the AP is gone, and the key has to stay for as long.
+ */
+#define MT7932_STA_LIFE		62U
+
 static inline void mt7932_sta_build_txd(u8 *d, const u8 *p, size_t length, u8 pid,
 					bool fixed, u16 token, u32 dma, u8 wtbl, bool encrypt)
 {
@@ -1054,6 +1060,8 @@ static inline void mt7932_sta_build_txd(u8 *d, const u8 *p, size_t length, u8 pi
 		w |= BIT(31) | BIT(13);
 	if (!data)
 		w = (w & ~BIT(13)) | (100U << 16);
+	else
+		w |= MT7932_STA_LIFE << 16;
 	put_unaligned_le32(w, d + 8);
 	w = 15U << 11;
 	if (!qos)

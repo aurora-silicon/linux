@@ -434,7 +434,8 @@ static void qos_descriptor(struct kunit *test)
 			FIELD_PREP(MT_TXD1_TID, 5) | FIELD_PREP(MT_TXD1_HDR_INFO, 13) |
 			FIELD_PREP(MT_TXD1_HDR_FORMAT, MT_HDR_FORMAT_802_11));
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(d + 8),
-			FIELD_PREP(MT_TXD2_FRAME_TYPE, 2) | FIELD_PREP(MT_TXD2_SUB_TYPE, 8));
+			FIELD_PREP(MT_TXD2_FRAME_TYPE, 2) | FIELD_PREP(MT_TXD2_SUB_TYPE, 8) |
+			FIELD_PREP(GENMASK(25, 16), MT7932_STA_LIFE));	/* MAX_TX_TIME of connac3 */
 	/* The chip numbers it, no power offset, aggregation allowed. */
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(d + 12), FIELD_PREP(MT_TXD3_REM_TX_COUNT, 15));
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(d + 24), 0);
@@ -1167,7 +1168,7 @@ static void status_event(struct kunit *test)
 
 	KUNIT_ASSERT_PTR_EQ(test, txs, event_0f + 28);
 	KUNIT_EXPECT_NULL(test, mt7932_sta_event_txs(event_0f, 59));
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, txs, 2));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, txs, 2, false));
 	KUNIT_EXPECT_EQ(test, t.rates, 1);
 	KUNIT_EXPECT_EQ(test, t.other_rates, 0);
 	KUNIT_EXPECT_EQ(test, t.power[0], 10);
@@ -1176,13 +1177,13 @@ static void status_event(struct kunit *test)
 	/* The same frame at HE-MCS 11 with two streams, in an A-MPDU */
 	memcpy(other, event_0f, sizeof(other));
 	put_unaligned_le32(txs_word(MT_PHY_TYPE_HE_SU, 2, 11, 0, MT_TXS0_AMPDU), other + 28);
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, other + 28, 2));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, other + 28, 2, false));
 	KUNIT_EXPECT_EQ(test, t.other_rates, 1);
 	KUNIT_EXPECT_EQ(test, t.ampdu, 1);
 	KUNIT_EXPECT_EQ(test, t.power[1], 10);
 	/* and one step louder: this has to close sending. */
 	other[32] = 11;
-	KUNIT_EXPECT_TRUE(test, mt7932_sta_tx_count(&t, other + 28, 2));
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_tx_count(&t, other + 28, 2, false));
 
 	other[8] &= ~BIT(1);
 	KUNIT_EXPECT_NULL(test, mt7932_sta_event_txs(other, sizeof(other)));
@@ -1202,19 +1203,44 @@ static void power_stop(struct kunit *test)
 	/* On 6 GHz the Neo reported -4 half dBm on 28 December 2026, no 0. */
 	KUNIT_EXPECT_EQ(test, mt7932_sta_tx_power(&t, 0), S8_MIN);
 	loud[4] = (u8)-9;
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2, false));
 	KUNIT_EXPECT_EQ(test, mt7932_sta_tx_power(&t, 0), -9);
 	loud[4] = (u8)-4;
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2, false));
 	loud[4] = (u8)-7;
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2, false));
 	KUNIT_EXPECT_EQ(test, mt7932_sta_tx_power(&t, 0), -4);
 	KUNIT_EXPECT_EQ(test, mt7932_sta_tx_power(&t, 1), S8_MIN);
 	/* A legacy rate stops it as well. */
 	loud[4] = 10;
-	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2));
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2, false));
 	loud[4] = 11;
-	KUNIT_EXPECT_TRUE(test, mt7932_sta_tx_count(&t, loud, 2));
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_tx_count(&t, loud, 2, false));
+	/* One that was never sent has no power, whatever stands there. */
+	memset(&t, 0, sizeof(t));
+	put_unaligned_le32(MT_TXS0_QUEUE_TIMEOUT, loud);
+	loud[4] = 31;
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2, false));
+	KUNIT_EXPECT_EQ(test, t.expired, 1);
+	KUNIT_EXPECT_EQ(test, t.rates, 0);
+	KUNIT_EXPECT_EQ(test, mt7932_sta_tx_power(&t, 0), S8_MIN);
+	KUNIT_EXPECT_MEMEQ(test, t.last_expired, loud, sizeof(loud));
+	/* On 2.4 GHz that rate exists. */
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_tx_count(&t, loud, 2, true));
+	/* As the Neo reported it: tried, and then its time was over. */
+	memset(&t, 0, sizeof(t));
+	put_unaligned_le32(MT_TXS0_QUEUE_TIMEOUT | 0x4b, loud);
+	loud[4] = 10;
+	KUNIT_EXPECT_FALSE(test, mt7932_sta_tx_count(&t, loud, 2, false));
+	KUNIT_EXPECT_EQ(test, t.expired, 1);
+	KUNIT_EXPECT_EQ(test, t.unsent, 0);
+	KUNIT_EXPECT_EQ(test, mt7932_sta_tx_power(&t, 0), 10);
+	loud[4] = 11;
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_tx_count(&t, loud, 2, false));
+	memset(&t, 0, sizeof(t));
+	/* Tried and not acknowledged is something else, that one was sent. */
+	put_unaligned_le32(MT_TXS0_ACK_TIMEOUT | 0x4b, loud);
+	KUNIT_EXPECT_TRUE(test, mt7932_sta_tx_count(&t, loud, 2, false));
 }
 
 static void tally(struct kunit *test)
