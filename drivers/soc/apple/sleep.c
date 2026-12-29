@@ -629,7 +629,12 @@ struct apple_sleep_ops {
 	/* Optional: the SoC's own register map, in place of the common one */
 	int (*map_regs)(struct apple_sleep *s);
 	int (*begin)(struct apple_sleep *s);
+	/*
+	 * Optional: what the sleep lowers before the first stop. It comes after every check, as
+	 * the PMP still runs and a refusal can't put all of it back.
+	 */
 	int (*stage)(struct apple_sleep *s);
+	/* Optional: the last returning checks. Nothing is staged yet. */
 	int (*final_check)(struct apple_sleep *s);
 	/* After final peer stops: errors are fatal, never a veto. */
 	int (*commit_notice)(struct apple_sleep *s);
@@ -2736,8 +2741,11 @@ static int apple_sleep_coprocs_check(struct apple_sleep *s)
  */
 static int apple_sleep_cpus_hold(struct apple_sleep *s)
 {
-	int ret = spin_table_hold_parked();
+	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_cpus_hold, s);
+
+	ret = spin_table_hold_parked();
 	if (ret)
 		dev_err(s->dev, "refused: a CPU didn't answer the hold: %d\n", ret);
 
@@ -4965,6 +4973,8 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	bool refused = false, idled = false;
 	int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_refuse, s);
+
 	sleep_note(s, 0x20);
 	for (i = 0; i < SLEEP_COPROCS; i++) {
 		struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
@@ -6338,11 +6348,16 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 /*
  * The radio port's stop: APCIECoreRCGen4Port::disablePortHardware in macOS 27.2.1's
  * AppleT8142PCIe, the same class (APCIECoreRCGen4Port.cpp) the M5 Pro's AppleT6050PCIe
- * builds and pcie-apple.c's apple_pcie_t6050_port_disable() follows.
+ * builds and pcie-apple-core.c's apple_pcie_t6050_port_disable() follows.
  */
+#define RADIO_PORT_PME_TURN_OFF	0x88
+#define RADIO_PORT_PME_SEND	BIT(0)
+#define RADIO_PORT_PME_BIT4	BIT(4)
 #define RADIO_PORT_INTSTAT	0x100
 #define RADIO_PORT_PERST_GUARD	0x13c
+#define RADIO_PORT_LINKSTS_L2	BIT(6)
 #define RADIO_PORT_LINKSTS_PHY_ALL0	BIT(12)
+#define RADIO_PORT_APPCLK_CGDIS	BIT(8)
 #define RADIO_PORT_OUTS_TRANS	0x820
 #define RADIO_PORT_STATUS_RESET	BIT(2)
 #define RADIO_LANE_CGEN		BIT(31)
@@ -6387,6 +6402,24 @@ static int sleep_radio_port_stop(struct apple_sleep *s)
 		s->radio_stop_step = "port not ready";
 		ret = -ENOLINK;
 		goto pin;
+	}
+
+	/*
+	 * Transition the N1 link to L2/L3 Ready via PME_Turn_Off before
+	 * asserting PERST#, matching apple_pcie_t6050_port_l2().
+	 */
+	if (readl(port + RADIO_PORT_LINKSTS) & RADIO_PORT_LINKSTS_UP) {
+		writel(readl(port + RADIO_PORT_APPCLK) | RADIO_PORT_APPCLK_CGDIS,
+		       port + RADIO_PORT_APPCLK);
+		writel(RADIO_PORT_PME_SEND | RADIO_PORT_PME_BIT4,
+		       port + RADIO_PORT_PME_TURN_OFF);
+		ret |= sleep_radio_poll(s, "PME_Turn_Off send",
+					port + RADIO_PORT_PME_TURN_OFF,
+					RADIO_PORT_PME_SEND, 0, 25000);
+		ret |= sleep_radio_poll(s, "PME_Turn_Off L2",
+					port + RADIO_PORT_LINKSTS,
+					RADIO_PORT_LINKSTS_L2,
+					RADIO_PORT_LINKSTS_L2, 25000);
 	}
 
 	ret |= sleep_radio_poll(s, "PORT_STS link reset", port + RADIO_PORT_STATUS,
@@ -8154,7 +8187,7 @@ static int apple_sleep_enter_dry(struct apple_sleep *s)
 
 /*
  * The entry of a SoC with early_context, called with the boot core's context saved. All
- * returning checks precede enclave/final-stop.
+ * returning checks precede the stage and enclave/final-stop.
  */
 static int apple_sleep_enter_prepare(struct apple_sleep *s)
 {
@@ -8182,11 +8215,6 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		if (s->soc->regions)
 			s->regs_staged = true;
 		ret = s->soc->ops->display_off(s);
-	}
-	if (!ret && s->soc->ops->stage) {
-		step = "stage";
-		s->regs_staged = true; /* Partial stage must also be undone on failure. */
-		ret = s->soc->ops->stage(s);
 	}
 	if (!ret) {
 		step = "coprocessor checks";
@@ -8216,6 +8244,11 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		/* The next sleep, from a lid or idle, is a dry run again until asked anew. */
 		WRITE_ONCE(sleep_untested_commit, false);
 		dev_info(s->dev, "test: refused at the last check (refuse_late)\n");
+	}
+	if (!ret && s->soc->ops->stage) {
+		step = "stage";
+		s->regs_staged = true; /* Partial stage must also be undone on failure. */
+		ret = s->soc->ops->stage(s);
 	}
 	if (ret && s->soc->regions)
 		dev_info(s->dev, "refused at .enter: %s: %d\n", step, ret);

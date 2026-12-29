@@ -12,10 +12,169 @@ use kernel::{
     time,
 };
 
-use crate::{keybag, proto, OolPair, Secret, SepData, SBIO_PROBE_USER_ID};
+use crate::{
+    boottime_ms, image, keybag, proto, scrd, OolPair, Secret, SepData, SBIO_PROBE_USER_ID,
+};
 
 const SCRD_MAX_CAPTURE: usize = 8;
 pub(crate) const SCRD_TIMEOUT_MS: time::Msecs = 2000;
+
+fn scrd_remaining_ms(deadline_ms: u64, now_ms: u64) -> time::Msecs {
+    let rem = deadline_ms.saturating_sub(now_ms);
+    rem.min(u64::from(time::Msecs::MAX)) as time::Msecs
+}
+
+/// RAII owner of a tracked enclave ACM context handle during setup.
+///
+/// Unless disarmed via [`Self::into_inner`], dropping deletes the handle from
+/// the enclave and volatile-wipes its bytes from the stack.
+struct TrackedHandle<F: FnOnce(&[u8; scrd::SCRD_ACM_HANDLE_LEN])> {
+    handle: [u8; scrd::SCRD_ACM_HANDLE_LEN],
+    cleanup: Option<F>,
+}
+
+impl<F: FnOnce(&[u8; scrd::SCRD_ACM_HANDLE_LEN])> TrackedHandle<F> {
+    fn new(handle: [u8; scrd::SCRD_ACM_HANDLE_LEN], cleanup: F) -> Self {
+        Self {
+            handle,
+            cleanup: Some(cleanup),
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8; scrd::SCRD_ACM_HANDLE_LEN] {
+        &self.handle
+    }
+
+    fn into_inner(mut self) -> [u8; scrd::SCRD_ACM_HANDLE_LEN] {
+        self.cleanup = None;
+        let out = self.handle;
+        image::wipe(&mut self.handle);
+        out
+    }
+}
+
+impl<F: FnOnce(&[u8; scrd::SCRD_ACM_HANDLE_LEN])> Drop for TrackedHandle<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup(&self.handle);
+        }
+        image::wipe(&mut self.handle);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scrd_transact_with(
+    request: u8,
+    payload: &[u8],
+    timeout_ms: time::Msecs,
+    mut zero_buffers: impl FnMut() -> Result<()>,
+    mut write_ool: impl FnMut(&[u8]) -> Result<()>,
+    mut arm: impl FnMut(),
+    mut send: impl FnMut(Message) -> Result<()>,
+    mut wait_once: impl FnMut(time::Msecs, usize),
+    mut next_captured: impl FnMut(usize) -> Option<Message>,
+    mut disarm: impl FnMut() -> KVec<Message>,
+    mut read_ool: impl FnMut(usize) -> Result<KVec<u8>>,
+    mut now_ms: impl FnMut() -> u64,
+) -> Option<(scrd::ScrdReply, KVec<u8>)> {
+    if u16::try_from(payload.len()).is_err() {
+        return None;
+    }
+    if zero_buffers().is_err() {
+        return None;
+    }
+    if !payload.is_empty() && write_ool(payload).is_err() {
+        let _ = zero_buffers();
+        return None;
+    }
+
+    let msg = scrd::encode_scrd(request, payload.len());
+    arm();
+    if send(msg).is_err() {
+        let _ = disarm();
+        let _ = zero_buffers();
+        return None;
+    }
+
+    let deadline_ms = now_ms().saturating_add(u64::from(timeout_ms));
+    let mut examined = 0usize;
+    let correlating = loop {
+        let rem_ms = scrd_remaining_ms(deadline_ms, now_ms());
+        if rem_ms > 0 {
+            wait_once(rem_ms, examined + 1);
+        }
+        let next = next_captured(examined);
+        let Some(candidate) = next else { break None };
+        examined += 1;
+        let decoded = scrd::decode_scrd_reply(&candidate);
+        if decoded.request == request {
+            break Some(candidate);
+        }
+        if examined >= SCRD_MAX_CAPTURE {
+            break None;
+        }
+    };
+
+    let leftover = disarm();
+    let correlating = match correlating {
+        Some(m) => Some(m),
+        None => leftover
+            .iter()
+            .skip(examined)
+            .copied()
+            .find(|m| scrd::decode_scrd_reply(m).request == request),
+    };
+
+    let raw = correlating?;
+    let reply = scrd::decode_scrd_reply(&raw);
+    let response = if reply.response_size > 0 {
+        match read_ool(usize::from(reply.response_size)) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let _ = zero_buffers();
+                return None;
+            }
+        }
+    } else {
+        KVec::new()
+    };
+    let _ = zero_buffers();
+    Some((reply, response))
+}
+
+fn store_cold_match_handle_with(
+    handle: &mut [u8; scrd::SCRD_ACM_HANDLE_LEN],
+    push: impl FnOnce([u8; scrd::SCRD_ACM_HANDLE_LEN]) -> core::result::Result<usize, usize>,
+    delete: impl FnOnce(&[u8; scrd::SCRD_ACM_HANDLE_LEN]),
+) -> (bool, usize) {
+    match push(*handle) {
+        Ok(live) => {
+            image::wipe(handle);
+            (true, live)
+        }
+        Err(live) => {
+            delete(handle);
+            image::wipe(handle);
+            (false, live)
+        }
+    }
+}
+
+fn retire_cold_match_handles_with(
+    handles: &mut [[u8; scrd::SCRD_ACM_HANDLE_LEN]],
+    mut delete: impl FnMut(&[u8; scrd::SCRD_ACM_HANDLE_LEN]) -> bool,
+) -> (usize, usize) {
+    let (mut deleted, mut refused) = (0usize, 0usize);
+    for handle in handles.iter_mut() {
+        if delete(handle) {
+            deleted += 1;
+        } else {
+            refused += 1;
+        }
+        image::wipe(handle);
+    }
+    (deleted, refused)
+}
 
 pub(crate) struct ScrdProbe {
     active: bool,
@@ -81,8 +240,8 @@ impl SepData {
         // touches these only between a request going out and its reply, and the
         // driver is the only other accessor.
         unsafe {
-            buffers.inbound.as_mut()[..buffers.allocated].fill(0);
-            buffers.outbound.as_mut()[..buffers.allocated].fill(0);
+            image::wipe(&mut buffers.inbound.as_mut()[..buffers.allocated]);
+            image::wipe(&mut buffers.outbound.as_mut()[..buffers.allocated]);
         }
         Ok(())
     }
@@ -98,63 +257,29 @@ impl SepData {
         if !self.scrd_ensure_ready_locked() {
             return None;
         }
-        if self.scrd_zero_buffers().is_err() {
-            return None;
-        }
-        if !payload.is_empty() {
-            if self.ool_write(&self.ool_scrd, 0, payload).is_err() {
-                return None;
-            }
-        }
-
-        let msg = crate::scrd::encode_scrd(request, payload.len());
-        self.scrd_arm();
-        if self.send(msg).is_err() {
-            let _ = self.scrd_disarm();
-            return None;
-        }
-
-        let mut examined = 0usize;
-        let correlating = loop {
-            self.scrd_wait(timeout_ms, examined + 1);
-            let next = {
-                let probe = self.scrd_probe.lock();
-                let m = probe.captured.get(examined).copied();
-                if m.is_some() {
-                    examined += 1;
-                }
-                m
-            };
-            let Some(candidate) = next else { break None };
-            let decoded = crate::scrd::decode_scrd_reply(&candidate);
-            if decoded.request == request {
-                break Some(candidate);
-            }
-            if examined >= SCRD_MAX_CAPTURE {
-                break None;
-            }
-        };
-
-        let leftover = self.scrd_disarm();
-        let correlating = match correlating {
-            Some(m) => Some(m),
-            None => leftover
-                .iter()
-                .skip(examined)
-                .copied()
-                .find(|m| crate::scrd::decode_scrd_reply(m).request == request),
-        };
-
-        let raw = correlating?;
-
-        let reply = crate::scrd::decode_scrd_reply(&raw);
-        let mut response = KVec::new();
-        if reply.response_size > 0 {
-            if let Ok(bytes) = self.ool_read(&self.ool_scrd, 0, reply.response_size as usize) {
-                response = bytes;
-            }
-        }
-        Some((reply, response))
+        scrd_transact_with(
+            request,
+            payload,
+            timeout_ms,
+            || self.scrd_zero_buffers(),
+            |bytes| self.ool_write(&self.ool_scrd, 0, bytes),
+            || self.scrd_arm(),
+            |msg| self.send(msg),
+            |ms, until| self.scrd_wait(ms, until),
+            |idx| self.scrd_probe.lock().captured.get(idx).copied(),
+            || self.scrd_disarm(),
+            |len| {
+                self.ool_read(&self.ool_scrd, 0, len).inspect_err(|e| {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "scrd: reading {} response bytes failed ({:?})\n",
+                        len,
+                        e
+                    );
+                })
+            },
+            boottime_ms,
+        )
     }
 
     fn scrd_ensure_ready_locked(&self) -> bool {
@@ -208,27 +333,30 @@ impl SepData {
             return None;
         }
 
-        let Some((status, out)) =
+        let Some((status, mut out)) =
             self.scrd_command(&crate::scrd::scrd_context_create_tracked(user.value()))
         else {
             dev_err_ratelimited!(self.dev, "enrol: SCRD context create did not answer\n");
             return None;
         };
-        if status != 0 || out.len() < crate::scrd::SCRD_ACM_HANDLE_LEN {
+        let out_len = out.len();
+        let created = crate::scrd::tracked_create_reference(&out).filter(|_| status == 0);
+        image::wipe(&mut out);
+        let Some(mut raw_handle) = created else {
             dev_err_ratelimited!(
                 self.dev,
                 "enrol: SCRD context create failed (status {}, {} reply bytes)\n",
                 status,
-                out.len()
+                out_len
             );
             return None;
-        }
-        let mut acm_handle = [0u8; crate::scrd::SCRD_ACM_HANDLE_LEN];
-        acm_handle.copy_from_slice(&out[..crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        };
+        let acm_handle = TrackedHandle::new(raw_handle, |h| self.close_unlock_evaluation(h));
+        image::wipe(&mut raw_handle);
 
-        let Some((status, _)) =
-            self.scrd_command(&crate::scrd::scrd_context_externalize(&acm_handle))
-        else {
+        let Some((status, _)) = self.scrd_command(&crate::scrd::scrd_context_externalize(
+            acm_handle.as_bytes(),
+        )) else {
             dev_err_ratelimited!(self.dev, "enrol: SCRD context externalize did not answer\n");
             return None;
         };
@@ -241,7 +369,8 @@ impl SepData {
             return None;
         }
 
-        let Some(out) = self.sks_send(self.sks_req_verify_secret(special, &secret, &acm_handle))
+        let Some(out) =
+            self.sks_send(self.sks_req_verify_secret(special, &secret, acm_handle.as_bytes()))
         else {
             dev_err_ratelimited!(self.dev, "enrol: SKS verify-secret did not answer\n");
             return None;
@@ -255,17 +384,17 @@ impl SepData {
             return None;
         }
 
-        let Some((status, out)) =
-            self.scrd_command(&crate::scrd::scrd_verify_touchid_enrollment(&acm_handle))
-        else {
+        let Some((status, mut out)) = self.scrd_command(
+            &crate::scrd::scrd_verify_touchid_enrollment(acm_handle.as_bytes()),
+        ) else {
             dev_err_ratelimited!(
                 self.dev,
                 "enrol: SCRD Touch ID policy check did not answer\n"
             );
             return None;
         };
-        let satisfied =
-            out.len() >= 4 && u32::from_le_bytes([out[0], out[1], out[2], out[3]]) != 0;
+        let satisfied = out.len() >= 4 && u32::from_le_bytes([out[0], out[1], out[2], out[3]]) != 0;
+        image::wipe(&mut out);
         if status != 0 || !satisfied {
             dev_err_ratelimited!(
                 self.dev,
@@ -276,7 +405,7 @@ impl SepData {
             return None;
         }
 
-        Some(acm_handle)
+        Some(acm_handle.into_inner())
     }
 
     pub(crate) fn establish_scrd_match_context(&self, user: crate::sbio::UserId) -> bool {
@@ -299,45 +428,57 @@ impl SepData {
             if status != 0 {
                 return None;
             }
-            let (status, out) =
+            let (status, mut out) =
                 self.scrd_command(&crate::scrd::scrd_context_create_tracked(user.value()))?;
-            if status != 0 || out.len() < crate::scrd::SCRD_ACM_HANDLE_LEN {
-                return None;
-            }
-            let mut acm_handle = [0u8; crate::scrd::SCRD_ACM_HANDLE_LEN];
-            acm_handle.copy_from_slice(&out[..crate::scrd::SCRD_ACM_HANDLE_LEN]);
-            let (status, _) =
-                self.scrd_command(&crate::scrd::scrd_context_externalize(&acm_handle))?;
+            let created = crate::scrd::tracked_create_reference(&out).filter(|_| status == 0);
+            image::wipe(&mut out);
+            let mut raw_handle = created?;
+            let acm_handle = TrackedHandle::new(raw_handle, |h| self.close_unlock_evaluation(h));
+            image::wipe(&mut raw_handle);
+            let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(
+                acm_handle.as_bytes(),
+            ))?;
             if status != 0 {
                 return None;
             }
-            let out =
-                self.sks_send(self.sks_req_verify_secret(special, stored.secret(), &acm_handle))?;
+            let out = self.sks_send(self.sks_req_verify_secret(
+                special,
+                stored.secret(),
+                acm_handle.as_bytes(),
+            ))?;
             if out.reply.status != 0 {
                 return None;
             }
-            let (status, out) =
-                self.scrd_command(&crate::scrd::scrd_verify_touchid_enrollment(&acm_handle))?;
+            let (status, mut out) = self.scrd_command(
+                &crate::scrd::scrd_verify_touchid_enrollment(acm_handle.as_bytes()),
+            )?;
             let satisfied =
                 out.len() >= 4 && u32::from_le_bytes([out[0], out[1], out[2], out[3]]) != 0;
+            image::wipe(&mut out);
             if status != 0 || !satisfied {
                 return None;
             }
-            Some(acm_handle)
+            Some(acm_handle.into_inner())
         })();
-        let ok = established.is_some();
-        let live = match established {
-            Some(handle) => {
-                let mut contexts = self.cold_match_contexts.lock();
-                if contexts.push(handle, GFP_KERNEL).is_err() {
+        let (ok, live) = match established {
+            Some(mut handle) => store_cold_match_handle_with(
+                &mut handle,
+                |h| {
+                    let mut contexts = self.cold_match_contexts.lock();
+                    if contexts.push(h, GFP_KERNEL).is_err() {
+                        return Err(contexts.len());
+                    }
+                    Ok(contexts.len())
+                },
+                |h| {
                     dev_warn_ratelimited!(
                         self.dev,
                         "scrd: could not track the new cold-match credential\n"
                     );
-                }
-                contexts.len()
-            }
-            None => self.cold_match_contexts.lock().len(),
+                    self.close_unlock_evaluation(h);
+                },
+            ),
+            None => (false, self.cold_match_contexts.lock().len()),
         };
         dev_dbg!(
             self.dev,
@@ -351,21 +492,20 @@ impl SepData {
     /// Deletes every cold-match credential this boot set up. Returns how many
     /// the enclave deleted and how many it refused. Logs counts only.
     pub(crate) fn retire_cold_match_contexts(&self) -> (usize, usize) {
-        let old = core::mem::replace(&mut *self.cold_match_contexts.lock(), KVec::new());
-        let (mut deleted, mut refused) = (0usize, 0usize);
-        for handle in old.iter() {
+        let mut old = core::mem::replace(&mut *self.cold_match_contexts.lock(), KVec::new());
+        let (deleted, refused) = retire_cold_match_handles_with(&mut old, |handle| {
             match self.scrd_command(&crate::scrd::scrd_context_delete(handle)) {
-                Some((0, _)) => deleted += 1,
+                Some((0, _)) => true,
                 other => {
-                    refused += 1;
                     dev_warn_ratelimited!(
                         self.dev,
                         "scrd: deleting a cold-match credential answered {:?}\n",
                         other.map(|(status, _)| status)
                     );
+                    false
                 }
             }
-        }
+        });
         dev_info_ratelimited!(
             self.dev,
             "scrd: retired {} cold-match credential(s), {} refused\n",
@@ -396,20 +536,25 @@ impl SepData {
             );
             return None;
         }
-        let (status, out) =
+        let (status, mut out) =
             self.scrd_command(&crate::scrd::scrd_context_create_tracked(user.value()))?;
-        let Some(handle) = crate::scrd::tracked_create_reference(&out).filter(|_| status == 0)
-        else {
+        let out_len = out.len();
+        let created = crate::scrd::tracked_create_reference(&out).filter(|_| status == 0);
+        image::wipe(&mut out);
+        let Some(mut raw_handle) = created else {
             dev_err_ratelimited!(
                 self.dev,
                 "scrd: unlock evaluation: tracked create answered {} with {} reply bytes\n",
                 status,
-                out.len()
+                out_len
             );
             return None;
         };
+        let handle = TrackedHandle::new(raw_handle, |h| self.close_unlock_evaluation(h));
+        image::wipe(&mut raw_handle);
         let opened = (|| -> Option<()> {
-            let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(&handle))?;
+            let (status, _) =
+                self.scrd_command(&crate::scrd::scrd_context_externalize(handle.as_bytes()))?;
             if status != 0 {
                 dev_err_ratelimited!(
                     self.dev,
@@ -418,7 +563,7 @@ impl SepData {
                 );
                 return None;
             }
-            let cmd = crate::scrd::scrd_verify_unlock_policy(&handle, user.value(), true);
+            let cmd = crate::scrd::scrd_verify_unlock_policy(handle.as_bytes(), user.value(), true);
             let request_len = cmd.payload().len();
             let (status, out) = self.scrd_command(&cmd)?;
             let answer = crate::scrd::parse_policy_answer(&out);
@@ -460,12 +605,9 @@ impl SepData {
             }
             Some(())
         })();
-        if opened.is_none() {
-            self.close_unlock_evaluation(&handle);
-            return None;
-        }
+        opened?;
         self.match_context_generation.fetch_add(1, Relaxed);
-        Some(handle)
+        Some(handle.into_inner())
     }
 
     /// The final, non-preflight unlock policy after an enrolled match. Only a
@@ -510,6 +652,308 @@ impl SepData {
                 );
                 Err(EIO)
             }
+        }
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_scrd)]
+mod tests {
+    use super::*;
+
+    fn reply_msg(request: u8, response_size: u16, status: i32) -> Message {
+        let sz = response_size.to_le_bytes();
+        let st = status.to_le_bytes();
+        Message {
+            msg0: u64::from_le_bytes([
+                proto::EP_SCRD,
+                request,
+                sz[0],
+                sz[1],
+                st[0],
+                st[1],
+                st[2],
+                st[3],
+            ]),
+            msg1: 0,
+        }
+    }
+
+    #[test]
+    fn scrd_transact_enforces_u16_len_and_propagates_ool_read_error() -> Result {
+        // Payload larger than u16::MAX must be rejected before zeroing or writing OOL.
+        let mut huge = KVec::new();
+        huge.resize(usize::from(u16::MAX) + 1, 0xaa, GFP_KERNEL)?;
+        let touched = core::cell::Cell::new(false);
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            &huge,
+            SCRD_TIMEOUT_MS,
+            || {
+                touched.set(true);
+                Ok(())
+            },
+            |_| {
+                touched.set(true);
+                Ok(())
+            },
+            || touched.set(true),
+            |_| {
+                touched.set(true);
+                Ok(())
+            },
+            |_, _| touched.set(true),
+            |_| None,
+            || KVec::new(),
+            |_| Ok(KVec::new()),
+            || 0,
+        );
+        assert!(res.is_none());
+        assert!(!touched.get());
+
+        // ool_write error must wipe buffers before returning None.
+        let zeros = core::cell::Cell::new(0u32);
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"secret",
+            SCRD_TIMEOUT_MS,
+            || {
+                zeros.set(zeros.get() + 1);
+                Ok(())
+            },
+            |_| Err(ENOSPC),
+            || {},
+            |_| panic!("unexpected send"),
+            |_, _| {},
+            |_| None,
+            || KVec::new(),
+            |_| Ok(KVec::new()),
+            || 0,
+        );
+        assert!(res.is_none());
+        assert_eq!(zeros.get(), 2);
+
+        // send error must disarm and wipe buffers before returning None.
+        let zeros = core::cell::Cell::new(0u32);
+        let disarmed = core::cell::Cell::new(false);
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"secret",
+            SCRD_TIMEOUT_MS,
+            || {
+                zeros.set(zeros.get() + 1);
+                Ok(())
+            },
+            |_| Ok(()),
+            || {},
+            |_| Err(EIO),
+            |_, _| {},
+            |_| None,
+            || {
+                disarmed.set(true);
+                KVec::new()
+            },
+            |_| Ok(KVec::new()),
+            || 0,
+        );
+        assert!(res.is_none());
+        assert!(disarmed.get());
+        assert_eq!(zeros.get(), 2);
+
+        // ool_read error when response_size > 0 must fail (return None) and wipe buffers.
+        let zeros = core::cell::Cell::new(0u32);
+        let ok_reply = reply_msg(scrd::SCRD_REQUEST_COMMAND, 21, 0);
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"req",
+            SCRD_TIMEOUT_MS,
+            || {
+                zeros.set(zeros.get() + 1);
+                Ok(())
+            },
+            |_| Ok(()),
+            || {},
+            |_| Ok(()),
+            |_, _| {},
+            |idx| (idx == 0).then_some(ok_reply),
+            || KVec::new(),
+            |_| Err(EINVAL),
+            || 0,
+        );
+        assert!(res.is_none());
+        assert_eq!(zeros.get(), 2);
+
+        // Successful reply reads OOL bytes and wipes buffers afterwards.
+        let zeros = core::cell::Cell::new(0u32);
+        let read_before_wipe = core::cell::Cell::new(false);
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"req",
+            SCRD_TIMEOUT_MS,
+            || {
+                zeros.set(zeros.get() + 1);
+                Ok(())
+            },
+            |_| Ok(()),
+            || {},
+            |_| Ok(()),
+            |_, _| {},
+            |idx| (idx == 0).then_some(ok_reply),
+            || KVec::new(),
+            |len| {
+                read_before_wipe.set(zeros.get() == 1);
+                let mut v = KVec::new();
+                v.resize(len, 0x55, GFP_KERNEL)?;
+                Ok(v)
+            },
+            || 0,
+        );
+        let (reply, bytes) = res.expect("expected reply");
+        assert_eq!(reply.status, 0);
+        assert_eq!(bytes.len(), 21);
+        assert!(read_before_wipe.get());
+        assert_eq!(zeros.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn scrd_transact_bounds_stray_replies_to_single_deadline() {
+        assert_eq!(scrd_remaining_ms(2000, 0), 2000);
+        assert_eq!(scrd_remaining_ms(2000, 1500), 500);
+        assert_eq!(scrd_remaining_ms(2000, 2500), 0);
+
+        let now = core::cell::Cell::new(1000u64);
+        let stray = reply_msg(0x99, 0, 0);
+        let good = reply_msg(scrd::SCRD_REQUEST_COMMAND, 0, 0);
+        let mut waited = [0u32; 4];
+        let wait_count = core::cell::Cell::new(0usize);
+
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"req",
+            SCRD_TIMEOUT_MS,
+            || Ok(()),
+            |_| Ok(()),
+            || {},
+            |_| Ok(()),
+            |ms, _| {
+                let i = wait_count.get();
+                waited[i] = ms;
+                wait_count.set(i + 1);
+                now.set(now.get() + 400);
+            },
+            |idx| match idx {
+                0..=2 => Some(stray),
+                3 => Some(good),
+                _ => None,
+            },
+            || KVec::new(),
+            |_| Ok(KVec::new()),
+            || now.get(),
+        );
+        assert!(res.is_some());
+        assert_eq!(wait_count.get(), 4);
+        // Each wait uses strictly remaining time from the single 2000 ms deadline.
+        assert_eq!(waited, [2000, 1600, 1200, 800]);
+
+        // Once the deadline expires, stray replies no longer trigger further waits.
+        let now = core::cell::Cell::new(1000u64);
+        let wait_calls = core::cell::Cell::new(0u32);
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"req",
+            500,
+            || Ok(()),
+            |_| Ok(()),
+            || {},
+            |_| Ok(()),
+            |ms, _| {
+                assert!(ms <= 500);
+                wait_calls.set(wait_calls.get() + 1);
+                now.set(now.get() + 500);
+            },
+            |idx| (idx == 0).then_some(stray),
+            || KVec::new(),
+            |_| Ok(KVec::new()),
+            || now.get(),
+        );
+        assert!(res.is_none());
+        assert_eq!(wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn tracked_handle_deletes_on_abort_and_disarms_on_success() {
+        let sample = [0x42u8; scrd::SCRD_ACM_HANDLE_LEN];
+        let deleted = core::cell::Cell::new([0u8; scrd::SCRD_ACM_HANDLE_LEN]);
+        let delete_calls = core::cell::Cell::new(0u32);
+
+        {
+            let guard = TrackedHandle::new(sample, |h| {
+                deleted.set(*h);
+                delete_calls.set(delete_calls.get() + 1);
+            });
+            assert_eq!(guard.as_bytes(), &sample);
+        }
+        assert_eq!(delete_calls.get(), 1);
+        assert_eq!(deleted.get(), sample);
+
+        let delete_calls = core::cell::Cell::new(0u32);
+        let out = {
+            let guard = TrackedHandle::new(sample, |_| {
+                delete_calls.set(delete_calls.get() + 1);
+            });
+            guard.into_inner()
+        };
+        assert_eq!(out, sample);
+        assert_eq!(delete_calls.get(), 0);
+    }
+
+    #[test]
+    fn cold_match_push_oom_deletes_and_wipes_and_retire_wipes_all() {
+        let mut handle = [0x7bu8; scrd::SCRD_ACM_HANDLE_LEN];
+        let deleted = core::cell::Cell::new([0u8; scrd::SCRD_ACM_HANDLE_LEN]);
+        let delete_calls = core::cell::Cell::new(0u32);
+        let (ok, live) = store_cold_match_handle_with(
+            &mut handle,
+            |_| Err(2),
+            |h| {
+                deleted.set(*h);
+                delete_calls.set(delete_calls.get() + 1);
+            },
+        );
+        assert!(!ok);
+        assert_eq!(live, 2);
+        assert_eq!(delete_calls.get(), 1);
+        assert_eq!(deleted.get(), [0x7bu8; scrd::SCRD_ACM_HANDLE_LEN]);
+        assert_eq!(handle, [0u8; scrd::SCRD_ACM_HANDLE_LEN]);
+
+        let mut handle = [0x9cu8; scrd::SCRD_ACM_HANDLE_LEN];
+        let delete_calls = core::cell::Cell::new(0u32);
+        let (ok, live) = store_cold_match_handle_with(
+            &mut handle,
+            |_| Ok(3),
+            |_| delete_calls.set(delete_calls.get() + 1),
+        );
+        assert!(ok);
+        assert_eq!(live, 3);
+        assert_eq!(delete_calls.get(), 0);
+        assert_eq!(handle, [0u8; scrd::SCRD_ACM_HANDLE_LEN]);
+
+        let mut handles = [
+            [0x11u8; scrd::SCRD_ACM_HANDLE_LEN],
+            [0x22u8; scrd::SCRD_ACM_HANDLE_LEN],
+            [0x33u8; scrd::SCRD_ACM_HANDLE_LEN],
+        ];
+        let mut idx = 0usize;
+        let (retired, refused) = retire_cold_match_handles_with(&mut handles, |h| {
+            let allow = idx != 1;
+            assert_eq!(h[0], [0x11u8, 0x22, 0x33][idx]);
+            idx += 1;
+            allow
+        });
+        assert_eq!((retired, refused), (2, 1));
+        for h in handles {
+            assert_eq!(h, [0u8; scrd::SCRD_ACM_HANDLE_LEN]);
         }
     }
 }

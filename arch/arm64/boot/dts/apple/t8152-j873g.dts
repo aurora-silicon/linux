@@ -22,6 +22,8 @@
 	aurora,minimal-boot;
 
 	aliases {
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
 		serial0 = &dockchannel;
 		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
 		sep = &sep;
@@ -53,36 +55,49 @@
 		};
 	};
 
+	/*
+	 * clock-latency-ns is one bound for both clusters: the longest transition
+	 * measured on J873g across 79,200 ordered-pair switches, idle and busy
+	 * (E 106.4 us, P+M 96.3 us), rounded up to 10 us. It includes the sysfs
+	 * write that requested the transition and is not a hardware limit.
+	 */
 	m6_e_opp: opp-table-e {
 		compatible = "operating-points-v2";
 		opp-shared;
 		opp-972000000 {
 			opp-hz = /bits/ 64 <972000000>;
 			opp-level = <2>;
+			clock-latency-ns = <110000>;
 		};
 		opp-1152000000 {
 			opp-hz = /bits/ 64 <1152000000>;
 			opp-level = <3>;
+			clock-latency-ns = <110000>;
 		};
 		opp-1584000000 {
 			opp-hz = /bits/ 64 <1584000000>;
 			opp-level = <4>;
+			clock-latency-ns = <110000>;
 		};
 		opp-1980000000 {
 			opp-hz = /bits/ 64 <1980000000>;
 			opp-level = <5>;
+			clock-latency-ns = <110000>;
 		};
 		opp-2304000000 {
 			opp-hz = /bits/ 64 <2304000000>;
 			opp-level = <6>;
+			clock-latency-ns = <110000>;
 		};
 		opp-2640000000 {
 			opp-hz = /bits/ 64 <2640000000>;
 			opp-level = <7>;
+			clock-latency-ns = <110000>;
 		};
 		opp-2940000000 {
 			opp-hz = /bits/ 64 <2940000000>;
 			opp-level = <8>;
+			clock-latency-ns = <110000>;
 		};
 	};
 	m6_pm_opp: opp-table-pm {
@@ -91,82 +106,102 @@
 		opp-1440000000 {
 			opp-hz = /bits/ 64 <1440000000>;
 			opp-level = <2>;
+			clock-latency-ns = <110000>;
 		};
 		opp-1728000000 {
 			opp-hz = /bits/ 64 <1728000000>;
 			opp-level = <3>;
+			clock-latency-ns = <110000>;
 		};
 		opp-2040000000 {
 			opp-hz = /bits/ 64 <2040000000>;
 			opp-level = <4>;
+			clock-latency-ns = <110000>;
 		};
 		opp-2340000000 {
 			opp-hz = /bits/ 64 <2340000000>;
 			opp-level = <5>;
+			clock-latency-ns = <110000>;
 		};
 		opp-2640000000 {
 			opp-hz = /bits/ 64 <2640000000>;
 			opp-level = <6>;
+			clock-latency-ns = <110000>;
 		};
 		opp-2940000000 {
 			opp-hz = /bits/ 64 <2940000000>;
 			opp-level = <7>;
+			clock-latency-ns = <110000>;
 		};
 		opp-3216000000 {
 			opp-hz = /bits/ 64 <3216000000>;
 			opp-level = <8>;
+			clock-latency-ns = <110000>;
 		};
 		opp-3468000000 {
 			opp-hz = /bits/ 64 <3468000000>;
 			opp-level = <9>;
+			clock-latency-ns = <110000>;
 		};
 		opp-3696000000 {
 			opp-hz = /bits/ 64 <3696000000>;
 			opp-level = <10>;
+			clock-latency-ns = <110000>;
 		};
 		opp-3924000000 {
 			opp-hz = /bits/ 64 <3924000000>;
 			opp-level = <11>;
+			clock-latency-ns = <110000>;
 		};
 		opp-4092000000 {
 			opp-hz = /bits/ 64 <4092000000>;
 			opp-level = <12>;
+			clock-latency-ns = <110000>;
 		};
 		opp-4272000000 {
 			opp-hz = /bits/ 64 <4272000000>;
 			opp-level = <13>;
+			clock-latency-ns = <110000>;
 		};
 		opp-4416000000 {
 			opp-hz = /bits/ 64 <4416000000>;
 			opp-level = <14>;
+			clock-latency-ns = <110000>;
 		};
 		opp-4476000000 {
 			opp-hz = /bits/ 64 <4476000000>;
 			opp-level = <15>;
+			clock-latency-ns = <110000>;
 		};
 		opp-4512000000 {
 			opp-hz = /bits/ 64 <4512000000>;
 			opp-level = <16>;
+			clock-latency-ns = <110000>;
 		};
 		opp-4536000000 {
 			opp-hz = /bits/ 64 <4536000000>;
 			opp-level = <17>;
+			clock-latency-ns = <110000>;
 		};
 		opp-4584000000 {
 			opp-hz = /bits/ 64 <4584000000>;
 			opp-level = <18>;
+			clock-latency-ns = <110000>;
 		};
 		opp-4644000000 {
 			opp-hz = /bits/ 64 <4644000000>;
 			opp-level = <19>;
+			clock-latency-ns = <110000>;
 		};
 		opp-4692000000 {
 			opp-hz = /bits/ 64 <4692000000>;
 			opp-level = <20>;
+			clock-latency-ns = <110000>;
 		};
 		pm_opp_4788000000: opp-4788000000 {
 			opp-hz = /bits/ 64 <4788000000>;
 			opp-level = <21>;
+			clock-latency-ns = <110000>;
 		};
 	};
 
@@ -290,7 +325,7 @@
 						   "boot_error_count", "panic_count";
 			};
 
-			rtc {
+			smc_rtc: rtc {
 				compatible = "apple,smc-rtc";
 				nvmem-cells = <&rtc_offset>;
 				nvmem-cell-names = "rtc_offset";

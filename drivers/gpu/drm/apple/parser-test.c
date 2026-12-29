@@ -3885,25 +3885,23 @@ static void parser_dsc_default_prefers_higher_refresh(struct kunit *test)
 	kfree(modes);
 }
 
-static void parser_scaling_mode_mask(struct kunit *test)
+static void parser_scaling_mode_property(struct kunit *test)
 {
-	u32 edp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_eDP);
-	u32 dp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_DisplayPort);
-	u32 hdmi_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_HDMIA);
-	const u32 scaled = BIT(DRM_MODE_SCALE_FULLSCREEN) |
-			   BIT(DRM_MODE_SCALE_CENTER) |
-			   BIT(DRM_MODE_SCALE_ASPECT);
+	u32 mask = dcp_scaling_mode_mask();
 
 	/* Internal eDP omits None so compositors keep hardware scaling for HiDPI modes. */
-	KUNIT_EXPECT_EQ(test, edp_mask, scaled);
-	KUNIT_EXPECT_EQ(test, edp_mask & BIT(DRM_MODE_SCALE_NONE), 0U);
-	KUNIT_EXPECT_NE(test, edp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_eDP)), 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_has_scaling_mode_property(DRM_MODE_CONNECTOR_eDP));
+	KUNIT_EXPECT_EQ(test, mask, BIT(DRM_MODE_SCALE_FULLSCREEN) |
+				    BIT(DRM_MODE_SCALE_CENTER) | BIT(DRM_MODE_SCALE_ASPECT));
+	KUNIT_EXPECT_NE(test, mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_eDP)), 0U);
 
-	/* External DP/HDMI outputs keep None as supported and default. */
-	KUNIT_EXPECT_EQ(test, dp_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
-	KUNIT_EXPECT_EQ(test, hdmi_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
-	KUNIT_EXPECT_NE(test, dp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_DisplayPort)), 0U);
-	KUNIT_EXPECT_NE(test, hdmi_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_HDMIA)), 0U);
+	/* External outputs have no such property and only take the listed modes. */
+	KUNIT_EXPECT_FALSE(test, dcp_has_scaling_mode_property(DRM_MODE_CONNECTOR_DisplayPort));
+	KUNIT_EXPECT_FALSE(test, dcp_has_scaling_mode_property(DRM_MODE_CONNECTOR_HDMIA));
+	KUNIT_EXPECT_EQ(test, dcp_default_scaling_mode(DRM_MODE_CONNECTOR_DisplayPort),
+			DRM_MODE_SCALE_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_default_scaling_mode(DRM_MODE_CONNECTOR_HDMIA),
+			DRM_MODE_SCALE_NONE);
 }
 
 static struct kunit_case parser_cases[] = {
@@ -3972,7 +3970,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_offered),
 	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
-	KUNIT_CASE(parser_scaling_mode_mask),
+	KUNIT_CASE(parser_scaling_mode_property),
 	{}
 };
 

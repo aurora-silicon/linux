@@ -48,6 +48,12 @@ struct drm_gem_shmem_object {
 	bool pages_bounded_reclaim;
 
 	/**
+	 * @huge_compact_misses: Consecutive huge-folio compaction misses on
+	 * revocable CPU faults, protected by base.resv.
+	 */
+	u8 huge_compact_misses;
+
+	/**
 	 * @pages_changed: Optional. Called under base.resv whenever the number
 	 * of pages that back the object changes, with that number: all of the
 	 * object's pages while @pages exists, otherwise the populated entries of

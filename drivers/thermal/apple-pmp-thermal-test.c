@@ -199,7 +199,74 @@ static void pmp_test_hotplug_busy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t->cpus_idle);
 }
 
+static int pmp_test_frame_read(void *cookie, unsigned int channel, long *value)
+{
+	const struct apple_pmp_snapshot *frame = cookie;
+
+	*value = frame->values[channel];
+	return frame->errors[channel];
+}
+
+/* Drive the actual cache and observer on the suite's unbound driver copy. */
+static void pmp_test_zero_status(struct kunit *test)
+{
+	struct pmp_test *t = test->priv;
+	struct apple_pmp_snapshot *frame;
+	u64 direct = pmp_zero.direct, held = pmp_zero.held;
+	unsigned int i;
+	u64 source;
+	char *buf;
+
+	frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	t->sensors.read = pmp_test_frame_read;
+	t->sensors.cookie = frame;
+	for (i = 0; i < PMP_TEMP_CHANNELS; i++)
+		frame->errors[i] = -ENODATA;
+
+	/* The absent slots are zero-initialized but must never be counted. */
+	frame->errors[1] = 0;
+	frame->values[1] = -16;
+	frame->errors[5] = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmp_sample(false), 0);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.cached_mc, 0L);
+	KUNIT_EXPECT_EQ(test, pmp_zero.direct, direct + 1);
+	KUNIT_EXPECT_FALSE(test, pmp_zero.last_held);
+	KUNIT_EXPECT_EQ(test, pmp_zero.valid_mask, 0x22U);
+	KUNIT_EXPECT_EQ(test, pmp_zero.zero_mask, 0x20U);
+	source = pmp_thermal.hold.real_valid_ns;
+	KUNIT_EXPECT_EQ(test, pmp_zero.source_ns, source);
+
+	frame->errors[1] = -ENODATA;
+	frame->errors[5] = -ENODATA;
+	KUNIT_ASSERT_EQ(test, apple_pmp_sample(true), 0);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.cached_mc, 0L);
+	KUNIT_EXPECT_TRUE(test, pmp_zero.last_held);
+	KUNIT_EXPECT_EQ(test, pmp_zero.source_ns, source);
+	KUNIT_EXPECT_FALSE(test, pmp_zero.source_cpus_idle);
+	KUNIT_EXPECT_GT(test, apple_pmp_zero_status(buf, NULL), 0);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(buf, "valid_mask=0x22 zero_mask=0x20 "));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(buf, "last_held=1 last_qos_error=0"));
+
+	/* No event for a positive hotspot, failed sample or cleared history. */
+	frame->errors[1] = 0;
+	frame->values[1] = 65000;
+	frame->errors[5] = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmp_sample(false), 0);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.cached_mc, 65000L);
+	frame->errors[1] = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_pmp_sample(false), -EIO);
+	frame->errors[1] = -ENODATA;
+	frame->errors[5] = -ENODATA;
+	KUNIT_EXPECT_EQ(test, apple_pmp_sample(true), -ENODATA);
+	KUNIT_EXPECT_EQ(test, pmp_zero.direct, direct + 1);
+	KUNIT_EXPECT_EQ(test, pmp_zero.held, held + 1);
+}
+
 static struct kunit_case pmp_test_cases[] = {
+	KUNIT_CASE(pmp_test_zero_status),
 	KUNIT_CASE(pmp_test_policy_removed),
 	KUNIT_CASE(pmp_test_cpu_without_policy),
 	KUNIT_CASE(pmp_test_hotplug_busy),

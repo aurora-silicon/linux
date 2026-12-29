@@ -15,6 +15,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 
 MUTATIONS = {
@@ -159,7 +163,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--mutation', choices=sorted(MUTATIONS))
     args = ap.parse_args()
-    src = (ROOT / 'drivers/pci/controller/pcie-apple.c').read_text()
+    src = pcie_source()
     body = '\n'.join([define(src, 'APPLE_PORT_STORM_LIMIT'), define(src, 'APPLE_PORT_STORM_WINDOW'),
                       define(src, 'APPLE_PORT_STORM_HOLD_MS')] +
                      [extract_function(src, n) for n in

@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t6021.dtsi"
+#include "t6021-aurora.dtsi"
 #include "t602x-j474-j475.dtsi"
+#include "t602x-j474-j475-aurora.dtsi"
 #include "mac-studio-sd.dtsi"
 
 / {

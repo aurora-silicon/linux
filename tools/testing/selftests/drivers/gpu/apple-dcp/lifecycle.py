@@ -175,14 +175,14 @@ def disconnect(root):
 
     def function(file, name):
         s = (r / file).read_text()
-        m = re.search(r'^[\w* \t]+\b' + name + r'\([^;{}]*\)\s*\{', s, re.M)
+        m = re.search(r'^(?:VISIBLE_IF_KUNIT )?([\w* \t]+\b' + name + r'\([^;{}]*\)\s*\{)', s, re.M)
         assert m, name
         pos = m.end()
         depth = 1
         while depth:
             depth += (s[pos] == '{') - (s[pos] == '}')
             pos += 1
-        return s[m.start():pos]
+        return s[m.start(1):pos]
 
     pm = tipd_pm_header(r)
     core = 'drivers/usb/typec/tipd/core.c'
@@ -197,9 +197,13 @@ def disconnect(root):
     # Whether a partner identity has been received, when the update checks that
     late = [n for n in ('cd321x_identity_known',)
             if re.search(r'^static \w+ ' + n + r'\(', (r / core).read_text(), re.M)]
+    # USB role selection from the debounced data_status snapshot, when factored out
+    usb_role = [n for n in ('cd321x_usb_role',)
+                if re.search(r'^(?:static|VISIBLE_IF_KUNIT) [\w ]+\b' + n + r'\(',
+                             (r / core).read_text(), re.M)]
     # The DPTX withdrawal of an external stop, separate so that KUnit can stub it
     withdraw = [n for n in ('dcp_external_withdraw_dptx_locked',)
-                if re.search(r'^static \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
+                if re.search(r'^(?:static|VISIBLE_IF_KUNIT) \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
     # The DisplayPort hotplug decisions live in cd321x-dp.h when present.
     dp_header = r / 'drivers/usb/typec/tipd/cd321x-dp.h'
     dp = ''
@@ -239,6 +243,7 @@ def disconnect(root):
         *((core, n) for n in ('cd321x_uses_dp_sid', 'cd321x_dp_hpd',
                               'cd321x_dp_sid_replay', 'cd321x_dp_release_first')),
         *((core, n) for n in late),
+        *((core, n) for n in usb_role),
         (core, 'cd321x_update_work')))
     prefix = r'''
 #include <assert.h>
@@ -779,7 +784,7 @@ def bounce(root):
     """
     unit = disconnect(root)
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
-    m = re.search(r'^static int dcp_dptx_connect_raw\(', dcp, re.M)
+    m = re.search(r'^(?:static )?int dcp_dptx_connect_raw\(', dcp, re.M)
     assert m, 'dcp_dptx_connect_raw'
     raw = block(dcp, m.start())
     # Compact DPTX is the desktop 26.x wire; this scenario's endpoint is not.
@@ -1104,7 +1109,7 @@ struct apple_dcp {
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
- bool t6041_dpms, dpms_stop_ok, t6041_ext_idle;
+ bool t6041_dpms, dcp_13_5_dpms, dpms_stop_ok, t6041_ext_idle;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
  int hdmi_off_lock;
@@ -1128,6 +1133,7 @@ static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on
 /* No resume from disk in this control. */
 static bool dcp_hib_gated(const struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *d) { return d->t6041_dpms; }
+static bool dcp_13_5_dpms_capable(struct apple_dcp *d) { return d->dcp_13_5_dpms; }
 /* The T8140 display power cycle has its own test on hardware; here it only has to be reached. */
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
 static void iomfb_edr_wind_down_v27(struct apple_dcp *d) { (void)d; }
@@ -1177,6 +1183,8 @@ static void dcp_ext_idle_kick(struct apple_dcp *d)
  idle_kicks++;
 }
 static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
+static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *d)
+{ return gpiod_get_value_cansleep(d->hdmi_hpd); }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
 /* The CRTC turned off, under hpd_mutex, for a display still attached. */
 static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
@@ -1250,17 +1258,28 @@ int main(void)
  init(0, 0); dcp.typec_output = false; dcp.t6041_dpms = true; dcp.dpms_stop_ok = false;
  dcp_poweroff(&pdev);
  assert(dpms_offs == 1 && poweroffs == 1);
+
+ /* T8103 13.5 internal panel confirms _dcp_poweroff() first, then power-gates via DPMS. */
+ init(0, 0); dcp.typec_output = false; dcp.dcp_13_5_dpms = true; dcp.dpms_stop_ok = true;
+ dcp_poweroff(&pdev);
+ assert(poweroffs == 1 && dpms_offs == 1);
  /* An HDMI unplug can precede CRTC shutdown. Rearm idle only after
-  * releasing DPTX, with a confirmed low HPD and runtime idle enabled. */
+  * releasing DPTX, with a confirmed low HPD and runtime idle enabled.
+  * When a present is in flight, keep the swap watchdog only when HPD is
+  * confirmed low (0); high (1) and read errors (-1) still cancel it. */
  for (int enabled = 0; enabled <= 1; enabled++) {
   for (int hpd = -1; hpd <= 1; hpd++) {
    init(0, 0);
    dcp.typec_output = false;
    dcp.hdmi_hpd = &hpd;
    dcp.t6041_ext_idle = enabled;
+   dcp.swap_watchdog_wq.pending = true;
+   present_in_flight = true;
    dcp_poweroff(&pdev);
    assert(poweroffs == 1 && disconnects == (hpd == 0));
    assert(idle_kicks == (enabled && hpd == 0));
+   assert(watchdog_keeps == (hpd == 0));
+   assert(dcp.swap_watchdog_wq.pending == (hpd == 0));
   }
  }
  puts("stale CRTC power-off ownership passed");
@@ -1312,14 +1331,14 @@ def converter(root):
     release = apple_function(root, 'dcp_typec_route_deactivate')
     back = 'dcp->connector_type = dcp->fixed_connector_type;'
     assert back in release and idle in release[release.index(back):], 'dcp_typec_route_deactivate'
-    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc'
+    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.c'
     sleep = v27.read_text() if v27.exists() else ''
     replug_call = 'dcp_v27_hdmi_replug(dcp, '
     if replug_call in sleep:
         replug = block(sleep, 'static void dcp_v27_ext_replug(')
         assert replug_call in replug and idle in replug[replug.index(replug_call):], \
             'dcp_v27_ext_replug'
-    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.inc'
+    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.c'
     native = ext272.read_text() if ext272.exists() else ''
     reinit_call = 'dcp_fabric_hdmi_reinit(dcp, '
     if reinit_call in native:
@@ -1565,10 +1584,10 @@ def dropped(root):
     """
     unit = disconnect(root)
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
-    extra = block(dcp, dcp.index('static int dcp_external_start_locked('))
+    extra = block(dcp, 'static int dcp_external_start_locked(')
     # Without a retry of its own, a deferred stop of a CRTC that is off waits.
     retry = 'static void dcp_external_stop_retry('
-    extra += '\n' + (block(dcp, dcp.index(retry)) if retry in dcp else
+    extra += '\n' + (block(dcp, retry) if retry[len('static '):] in dcp else
                       retry + 'struct work_struct *work) { (void)work; }')
 
     def swap(old, new):
@@ -1810,7 +1829,7 @@ def teardown(root):
         'phy': ('phy_init', 'phy_exit', 'phy_reset', 'phy_power_on', 'phy_power_off'),
         'core': ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit', 'dwc3_core_exit'),
         'apple': ('dwc3_apple_syscore', 'dwc3_apple_host_before_core_init', 'dwc3_apple_core_stop', 'dwc3_apple_core_init', 'dwc3_apple_core_start',
-                  'dwc3_apple_init', 'dwc3_apple_exit', 'dwc3_usb_role_switch_set'),
+                  'dwc3_apple_init', 'dwc3_apple_exit', 'dwc3_apple_role_set', 'dwc3_usb_role_switch_set'),
     }
     names['core'] = ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit',
                      'dwc3_core_exit_after_phy_power_off', 'dwc3_core_exit',

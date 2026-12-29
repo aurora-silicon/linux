@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * KUnit tests for Apple PCIe host bridge sleep-recovery teardown and
- * quiesce ordering. Included by pcie-apple.c when CONFIG_PCIE_APPLE_KUNIT_TEST
+ * quiesce ordering. Included by pcie-apple-core.c when CONFIG_PCIE_APPLE_KUNIT_TEST
  * is enabled.
  */
 
@@ -538,6 +538,56 @@ static void apple_pcie_t8112_s2r_noirq_match_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8112->max_rid2sid, fallback->max_rid2sid);
 }
 
+static void apple_pcie_t6020_s2r_noirq_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t6020 = NULL;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		if (!strcmp(id->compatible, "apple,t6020-pcie")) {
+			t6020 = id->data;
+			break;
+		}
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t6020);
+	KUNIT_EXPECT_TRUE(test, t6020->s2r_noirq);
+	KUNIT_EXPECT_FALSE(test, t6020->host_resumes_dart);
+	KUNIT_EXPECT_EQ(test, t6020->port_perst, PORT_T602X_PERST);
+}
+
+static void apple_pcie_t8122_s2r_noirq_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8122 = NULL, *t602x = NULL;
+	int t8122_idx = -1, t602x_idx = -1, t8122_count = 0, i = 0;
+	struct hw_info expected;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++, i++) {
+		if (!strcmp(id->compatible, "apple,t8122-pcie")) {
+			t8122 = id->data;
+			t8122_idx = i;
+			t8122_count++;
+		} else if (!strcmp(id->compatible, "apple,t6020-pcie")) {
+			t602x = id->data;
+			t602x_idx = i;
+		}
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t8122);
+	KUNIT_ASSERT_NOT_NULL(test, t602x);
+	KUNIT_EXPECT_EQ(test, t8122_count, 1);
+	KUNIT_EXPECT_LT(test, t8122_idx, t602x_idx);
+	KUNIT_EXPECT_PTR_NE(test, t8122, t602x);
+	KUNIT_EXPECT_TRUE(test, t8122->s2r_noirq);
+	KUNIT_EXPECT_FALSE(test, t8122->host_resumes_dart);
+
+	/* Nothing else may differ from the fallback the T8122 used before. */
+	memcpy(&expected, t602x, sizeof(expected));
+	expected.s2r_noirq = true;
+	KUNIT_EXPECT_MEMEQ(test, t8122, &expected, sizeof(expected));
+}
+
 static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
 {
 	const struct of_device_id *id;
@@ -969,6 +1019,167 @@ static void apple_pcie_t6050_cold_timings_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, on_ms, 200U);
 }
 
+struct apple_pcie_test_link_pm_rec {
+	unsigned int calls;
+	struct pci_dev *last_dev;
+	int last_state;
+	int ret;
+};
+
+static struct apple_pcie_test_link_pm_rec *apple_pcie_test_link_pm_cur;
+
+static int apple_pcie_test_disable_link_state(struct pci_dev *pdev, int state)
+{
+	struct apple_pcie_test_link_pm_rec *rec = apple_pcie_test_link_pm_cur;
+
+	rec->calls++;
+	rec->last_dev = pdev;
+	rec->last_state = state;
+	return rec->ret;
+}
+
+static void apple_pcie_test_restore_link_pm_fn(void *data)
+{
+	apple_pcie_disable_link_state_fn = data;
+	apple_pcie_test_link_pm_cur = NULL;
+}
+
+static void apple_pcie_t8140_link_pm_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8140 = NULL, *t6050 = NULL, *t8103 = NULL;
+	struct pci_host_bridge *bridge;
+	struct apple_pcie *pcie;
+	struct pci_bus *root_bus, *bus;
+	struct pci_dev *root, *ep;
+	struct apple_pcie_test_link_pm_rec rec = {};
+#ifdef CONFIG_PM
+	int usage_before;
+#endif
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		if (!strcmp(id->compatible, "apple,t8140-pcie"))
+			t8140 = id->data;
+		else if (!strcmp(id->compatible, "apple,t6050-pcie"))
+			t6050 = id->data;
+		else if (!strcmp(id->compatible, "apple,t8103-pcie"))
+			t8103 = id->data;
+	}
+	KUNIT_ASSERT_NOT_NULL(test, t8140);
+	KUNIT_ASSERT_NOT_NULL(test, t6050);
+	KUNIT_ASSERT_NOT_NULL(test, t8103);
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	pcie = pci_host_bridge_priv(bridge);
+
+	pcie->hw = t8103;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_needs_pci_notify(pcie));
+	pcie->hw = t6050;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_needs_pci_notify(pcie));
+	pcie->hw = t8140;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_needs_pci_notify(pcie));
+
+	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, root_bus);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	INIT_LIST_HEAD(&root_bus->devices);
+	INIT_LIST_HEAD(&bus->devices);
+	root_bus->bridge = &bridge->dev;
+	bus->parent = root_bus;
+
+	root = apple_pcie_test_fn(test, root_bus, PCI_DEVFN(0, 0),
+				  PCI_EXP_TYPE_ROOT_PORT);
+	device_initialize(&root->dev);
+	root->subordinate = bus;
+	bus->self = root;
+	ep = apple_pcie_test_fn(test, bus, PCI_DEVFN(0, 0),
+				PCI_EXP_TYPE_ENDPOINT);
+	device_initialize(&ep->dev);
+
+#ifdef CONFIG_PCIEASPM
+	root->aspm_l0s_support = 1;
+	root->aspm_l1_support = 1;
+	ep->aspm_l0s_support = 1;
+	ep->aspm_l1_support = 1;
+#endif
+
+	apple_pcie_test_link_pm_cur = &rec;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_pcie_test_restore_link_pm_fn,
+						  apple_pcie_disable_link_state_fn),
+			0);
+	apple_pcie_disable_link_state_fn = apple_pcie_test_disable_link_state;
+
+	/* Root port addition strips L0s/L1 caps without taking tunnel PM refs. */
+#ifdef CONFIG_PM
+	usage_before = atomic_read(&root->dev.power.usage_count);
+#endif
+	KUNIT_EXPECT_EQ(test,
+			apple_pcie_tunnel_pci_notify(&pcie->tunnel_pci_nb,
+						     BUS_NOTIFY_ADD_DEVICE,
+						     &root->dev),
+			NOTIFY_OK);
+#ifdef CONFIG_PCIEASPM
+	KUNIT_EXPECT_EQ(test, (int)root->aspm_l0s_support, 0);
+	KUNIT_EXPECT_EQ(test, (int)root->aspm_l1_support, 0);
+#endif
+#ifdef CONFIG_PM
+	KUNIT_EXPECT_EQ(test, atomic_read(&root->dev.power.usage_count), usage_before);
+#endif
+
+	/* Endpoint add/del does not touch tunnel runtime PM refs or endpoint caps. */
+#ifdef CONFIG_PM
+	usage_before = atomic_read(&ep->dev.power.usage_count);
+#endif
+	KUNIT_EXPECT_EQ(test,
+			apple_pcie_tunnel_pci_notify(&pcie->tunnel_pci_nb,
+						     BUS_NOTIFY_ADD_DEVICE,
+						     &ep->dev),
+			NOTIFY_OK);
+#ifdef CONFIG_PCIEASPM
+	KUNIT_EXPECT_EQ(test, (int)ep->aspm_l0s_support, 1);
+	KUNIT_EXPECT_EQ(test, (int)ep->aspm_l1_support, 1);
+#endif
+#ifdef CONFIG_PM
+	KUNIT_EXPECT_EQ(test, atomic_read(&ep->dev.power.usage_count), usage_before);
+#endif
+	KUNIT_EXPECT_EQ(test,
+			apple_pcie_tunnel_pci_notify(&pcie->tunnel_pci_nb,
+						     BUS_NOTIFY_DEL_DEVICE,
+						     &ep->dev),
+			NOTIFY_OK);
+#ifdef CONFIG_PM
+	KUNIT_EXPECT_EQ(test, atomic_read(&ep->dev.power.usage_count), usage_before);
+#endif
+
+	/* Root bus devices are ignored; secondary bus scan disables all link PM. */
+	apple_pcie_neo_disable_link_pm_dev(root, true);
+	KUNIT_EXPECT_EQ(test, rec.calls, 0U);
+
+	apple_pcie_neo_disable_link_pm(root, true);
+	KUNIT_EXPECT_EQ(test, rec.calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, rec.last_dev, ep);
+	KUNIT_EXPECT_EQ(test, rec.last_state, PCIE_LINK_STATE_ALL);
+
+	/* Late driver bind re-asserts link PM off before pci_assign_irq()/probe. */
+	KUNIT_EXPECT_EQ(test,
+			apple_pcie_tunnel_pci_notify(&pcie->tunnel_pci_nb,
+						     BUS_NOTIFY_BIND_DRIVER,
+						     &ep->dev),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, rec.calls, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, rec.last_dev, ep);
+	KUNIT_EXPECT_EQ(test, rec.last_state, PCIE_LINK_STATE_ALL);
+
+	/* -EINVAL (no ASPM link state) is tolerated silently without warning. */
+	rec.ret = -EINVAL;
+	apple_pcie_neo_disable_link_pm_dev(ep, true);
+	KUNIT_EXPECT_EQ(test, rec.calls, 3U);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
 #ifdef CONFIG_BLOCK
@@ -985,6 +1196,8 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_pciec_posted_bars_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t6020_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t8122_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
@@ -992,6 +1205,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_l1ss_rollback_resuspend_test),
 	KUNIT_CASE(apple_pcie_l1ss_t6050_warm_reset_test),
 	KUNIT_CASE(apple_pcie_t6050_cold_timings_test),
+	KUNIT_CASE(apple_pcie_t8140_link_pm_test),
 	{}
 };
 

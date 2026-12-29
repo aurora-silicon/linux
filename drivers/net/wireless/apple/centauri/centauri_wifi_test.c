@@ -1067,19 +1067,26 @@ static void centauri_ps_window_test(struct kunit *test)
 	INIT_DELAYED_WORK(&wifi->ps_work, ps_test_noop);
 
 	/* Power save off: traffic bursts do not request a hold. */
-	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES);
-	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_pending), 0);
 
-	/* Power save on: hitting PS_BUSY_FRAMES in one window flags a burst. */
+	/* Power save on: one lone unicast TX does not trigger a hold. */
 	wifi->ps_user = true;
-	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES - 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
-	ps_note(wifi, &wifi->ps_tx, 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 1);
+	ps_note(wifi, &wifi->ps_tx, 1, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_pending), 0);
+
+	/* A unicast RX reply within PS_WINDOW starts an interactive exchange hold. */
+	ps_note(wifi, &wifi->ps_rx, 1, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_pending), PS_EXCHANGE);
+	cancel_delayed_work_sync(&wifi->ps_work);
+
+	/* Reaching PS_BUSY_FRAMES upgrades a pending exchange to a burst. */
+	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES - 1, false);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_pending), PS_BURST | PS_EXCHANGE);
 	KUNIT_EXPECT_EQ(test, wifi->ps_tx.frames, 0U);
 	cancel_delayed_work_sync(&wifi->ps_work);
 
-	/* Invalidation bumps generation, zeros windows, and clears pending burst. */
+	/* Invalidation bumps generation, zeros windows, and clears pending activity. */
 	wifi->ps_rx.frames = 10;
 	wifi->ps_tx.frames = 20;
 	mutex_lock(&wifi->lock);
@@ -1088,19 +1095,23 @@ static void centauri_ps_window_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->ps_gen, 1U);
 	KUNIT_EXPECT_EQ(test, wifi->ps_rx.frames, 0U);
 	KUNIT_EXPECT_EQ(test, wifi->ps_tx.frames, 0U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	KUNIT_EXPECT_EQ(test, wifi->ps_rx.last_unicast, 0UL);
+	KUNIT_EXPECT_EQ(test, wifi->ps_tx.last_unicast, 0UL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_pending), 0);
 
-	/* Already suppressed: another burst does not re-flag. */
-	wifi->ps_suppressed = true;
-	ps_note(wifi, &wifi->ps_rx, PS_BUSY_FRAMES);
-	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	/* Two back-to-back unicast TX within PS_WINDOW wake before the first reply arrives. */
+	ps_note(wifi, &wifi->ps_tx, 1, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_pending), 0);
+	ps_note(wifi, &wifi->ps_tx, 1, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_pending), PS_EXCHANGE);
+	cancel_delayed_work_sync(&wifi->ps_work);
 }
 
 /* The light traffic of a desktop at rest lets a hold end, a transfer keeps it. */
 static void centauri_ps_idle_rate_test(struct kunit *test)
 {
 	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
-	unsigned long busy_at;
+	unsigned long until;
 
 	KUNIT_ASSERT_NOT_NULL(test, wifi);
 	wifi->netdev = kunit_kzalloc(test, sizeof(*wifi->netdev), GFP_KERNEL);
@@ -1111,25 +1122,26 @@ static void centauri_ps_idle_rate_test(struct kunit *test)
 	wifi->connected = true;
 	wifi->ps_user = true;
 	wifi->ps_suppressed = true;
+	wifi->ps_hold.long_hold = true;
 
-	/* 60 frames a second: the time of the last traffic stays. */
-	busy_at = jiffies - PS_SAMPLE;
-	wifi->ps_busy_at = busy_at;
-	wifi->ps_sampled_at = jiffies - PS_SAMPLE;
+	/* 60 frames a second: the long hold deadline is not extended. */
+	until = jiffies + PS_IDLE_TIME - PS_SAMPLE;
+	wifi->ps_hold.until = until;
+	wifi->ps_hold.sampled_at = jiffies - PS_SAMPLE;
 	wifi->netdev->stats.rx_packets = 20;
 	wifi->netdev->stats.tx_packets = 10;
 	ps_worker(&wifi->ps_work.work);
 	cancel_delayed_work_sync(&wifi->ps_work);
-	KUNIT_EXPECT_EQ(test, wifi->ps_busy_at, busy_at);
-	KUNIT_EXPECT_EQ(test, wifi->ps_frames, 30UL);
+	KUNIT_EXPECT_EQ(test, wifi->ps_hold.until, until);
+	KUNIT_EXPECT_EQ(test, wifi->ps_hold.frames, 30UL);
 	KUNIT_EXPECT_TRUE(test, wifi->ps_suppressed);
 
 	/* A transfer renews it. */
-	wifi->ps_sampled_at = jiffies - PS_SAMPLE;
+	wifi->ps_hold.sampled_at = jiffies - PS_SAMPLE;
 	wifi->netdev->stats.rx_packets += PS_IDLE_FRAMES;
 	ps_worker(&wifi->ps_work.work);
 	cancel_delayed_work_sync(&wifi->ps_work);
-	KUNIT_EXPECT_NE(test, wifi->ps_busy_at, busy_at);
+	KUNIT_EXPECT_NE(test, wifi->ps_hold.until, until);
 	KUNIT_EXPECT_TRUE(test, wifi->ps_suppressed);
 }
 
@@ -1147,9 +1159,9 @@ static void centauri_ps_stopping_test(struct kunit *test)
 	wifi->ps_user = true;
 	WRITE_ONCE(wifi->stopping, true);
 
-	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES);
+	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES, true);
 	KUNIT_EXPECT_EQ(test, wifi->ps_tx.frames, 0U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_pending), 0);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wifi->ps_work));
 
 	wifi->ps_suppressed = true;
@@ -1157,9 +1169,9 @@ static void centauri_ps_stopping_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wifi->ps_work));
 
 	/* wifi->netdev is NULL here, as good as freed. */
-	atomic_set(&wifi->ps_burst_requested, 1);
+	atomic_set(&wifi->ps_pending, PS_BURST);
 	ps_worker(&wifi->ps_work.work);
-	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_pending), 0);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wifi->ps_work));
 }
 
@@ -1663,6 +1675,33 @@ static void centauri_proto_null_default_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, got.join_mode, 2);
 }
 
+/* AWDL may use a channel of the list, but not one for listening or with radar. */
+static void centauri_channel_closed_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	/* 6 GHz channel 149 is another one, and comes first here */
+	wifi->channels[0].band = NL80211_BAND_6GHZ;
+	wifi->channels[0].hw_value = 149;
+	wifi->channels[0].flags = IEEE80211_CHAN_DISABLED;
+	wifi->channels[1].band = NL80211_BAND_5GHZ;
+	wifi->channels[1].hw_value = 149;
+	wifi->channels[2].band = NL80211_BAND_5GHZ;
+	wifi->channels[2].hw_value = 100;
+	wifi->channels[2].flags = IEEE80211_CHAN_RADAR;
+	wifi->channels[3].band = NL80211_BAND_2GHZ;
+	wifi->channels[3].hw_value = 13;
+	wifi->channels[3].flags = IEEE80211_CHAN_NO_IR;
+
+	KUNIT_EXPECT_FALSE(test, centauri_wifi_channel_closed(wifi, 149));
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_channel_closed(wifi, 100));
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_channel_closed(wifi, 13));
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_channel_closed(wifi, 44));
+	wifi->channels[1].flags = IEEE80211_CHAN_DISABLED;
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_channel_closed(wifi, 149));
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -1697,6 +1736,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_tx_inflight_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	KUNIT_CASE(centauri_link_poll_delay_test),
+	KUNIT_CASE(centauri_channel_closed_test),
 	KUNIT_CASE(centauri_wire_coverage_test),
 	KUNIT_CASE_PARAM(centauri_wire_start_test, centauri_wire_gen_params),
 	KUNIT_CASE_PARAM(centauri_wire_scan_test, centauri_wire_gen_params),

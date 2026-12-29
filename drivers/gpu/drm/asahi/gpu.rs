@@ -336,13 +336,45 @@ const MAX_FW_ALLOC_GARBAGE_BYTES: usize = 16 * 1024 * 1024;
 /// This works out to 16K of memory in the garbage list (8 bytes each), which keeps us
 /// within the safe range for kmalloc (on 16K page systems).
 const MAX_FW_ALLOC_GARBAGE_OBJECTS: usize = 2048;
+/// Number of [`GpuManager::alloc`] calls over which the garbage covered by one flush is reclaimed.
+///
+/// Returning a full garbage list to the range allocator in one go takes milliseconds, all of it on
+/// the submission path of whichever client crossed the limit. A fixed number of steps keeps each
+/// one short (64 objects for a full list) and bounds the garbage that builds up meanwhile.
+const GARBAGE_RECLAIM_STEPS: usize = 32;
+
+/// The garbage of one allocator that a firmware cache flush has covered, so that it is safe to
+/// reuse. This is always the oldest part of the garbage list: objects freed after the flush are
+/// appended behind it and wait for the next one.
+#[derive(Default)]
+struct FlushedGarbage {
+    remaining: usize,
+    step: usize,
+}
+
+impl FlushedGarbage {
+    /// A flush just covered the oldest `count` garbage objects.
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: count,
+            step: count.div_ceil(GARBAGE_RECLAIM_STEPS),
+        }
+    }
+
+    /// Takes the number of objects to reclaim in the next step.
+    fn next_step(&mut self) -> usize {
+        let count = self.remaining.min(self.step);
+        self.remaining -= count;
+        count
+    }
+}
 
 /// What [`GpuManager::alloc`] does with the freed firmware-private objects it holds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum GarbageAction {
     /// Under the collection limits: keep holding them.
     Keep,
-    /// Over a limit: flush the firmware cache, then make them reusable.
+    /// Over a limit: flush the firmware cache, then make them reusable step by step.
     Collect,
     /// Over a limit, but this manager has no device-control channel to flush the firmware
     /// cache with. Reusing the memory could hand the firmware stale cached lines, so it stays
@@ -399,6 +431,26 @@ pub(crate) struct KernelAllocators {
     #[allow(dead_code)]
     pub(crate) gpu: alloc::DefaultAllocator,
     pub(crate) gpu_ro: alloc::DefaultAllocator,
+    private_flushed: FlushedGarbage,
+    gpu_ro_flushed: FlushedGarbage,
+}
+
+impl KernelAllocators {
+    /// Records a firmware cache flush that covered the oldest `private` and `gpu_ro` garbage
+    /// objects of the respective allocators.
+    fn garbage_flushed(&mut self, private: usize, gpu_ro: usize) {
+        self.private_flushed = FlushedGarbage::new(private);
+        self.gpu_ro_flushed = FlushedGarbage::new(gpu_ro);
+    }
+
+    /// Reclaims the next step of flushed garbage. Returns `false` if there was none left.
+    fn reclaim_flushed_garbage(&mut self) -> bool {
+        let private = self.private_flushed.next_step();
+        let gpu_ro = self.gpu_ro_flushed.next_step();
+        self.private.collect_garbage(private);
+        self.gpu_ro.collect_garbage(gpu_ro);
+        private != 0 || gpu_ro != 0
+    }
 }
 
 /// What [`GpuManager::build_graph`] builds the records for.
@@ -1247,6 +1299,8 @@ impl GpuManager::ver {
                 fmt!("Kernel GPU RO Shared"),
                 true,
             )?,
+            private_flushed: FlushedGarbage::default(),
+            gpu_ro_flushed: FlushedGarbage::default(),
         };
 
         let event_manager = Self::make_event_manager(&mut alloc)?;
@@ -2129,8 +2183,7 @@ impl GpuManager::ver {
         );
 
         // The invalidation does a cache flush, so it is okay to collect garbage
-        guard.private.collect_garbage(garbage_count);
-        guard.gpu_ro.collect_garbage(garbage_count_gpuro);
+        guard.garbage_flushed(garbage_count, garbage_count_gpuro);
 
         Ok(())
     }
@@ -3343,6 +3396,11 @@ impl GpuManager for GpuManager::ver {
         }
 
         let mut guard = self.alloc.lock();
+        // Use up what the last flush covered before considering another one.
+        if guard.reclaim_flushed_garbage() {
+            return guard;
+        }
+
         let (garbage_count, garbage_bytes) = guard.private.garbage();
         let (ro_garbage_count, ro_garbage_bytes) = guard.gpu_ro.garbage();
 
@@ -3376,8 +3434,7 @@ impl GpuManager for GpuManager::ver {
                 if self.flush_fw_cache().is_err() {
                     dev_err!(self.dev.as_ref(), "Failed to flush FW cache\n");
                 } else {
-                    guard.private.collect_garbage(garbage_count);
-                    guard.gpu_ro.collect_garbage(ro_garbage_count);
+                    guard.garbage_flushed(garbage_count, ro_garbage_count);
                 }
             }
         }
@@ -3805,6 +3862,24 @@ mod tests {
             garbage_action(OVER_BYTES, OVER_COUNT, false),
             GarbageAction::Hold
         );
+    }
+
+    #[test]
+    fn flushed_garbage_is_reclaimed_in_bounded_steps() {
+        assert_eq!(FlushedGarbage::default().next_step(), 0);
+
+        for count in [0, 1, 100, MAX_FW_ALLOC_GARBAGE_OBJECTS + 1, 100_000] {
+            let mut flushed = FlushedGarbage::new(count);
+            let mut reclaimed = 0;
+            for _ in 0..GARBAGE_RECLAIM_STEPS {
+                let step = flushed.next_step();
+                assert!(step <= count.div_ceil(GARBAGE_RECLAIM_STEPS));
+                reclaimed += step;
+            }
+            // Everything the flush covered, and nothing freed after it.
+            assert_eq!(reclaimed, count);
+            assert_eq!(flushed.next_step(), 0);
+        }
     }
 
     #[test]

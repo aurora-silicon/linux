@@ -23,7 +23,8 @@ def definition(source, name):
 
 def main():
     root = Path(__file__).resolve().parents[5]
-    pci = (root / 'drivers/pci/controller/pcie-apple.c').read_text()
+    pci = ''.join((root / 'drivers/pci/controller' / name).read_text()
+                  for name in ('pcie-apple-internal.h', 'pcie-apple-core.c'))
     dart = ''.join((root / 'drivers/iommu' / name).read_text()
                    for name in ('apple-dart-internal.h', 'apple-dart-core.c'))
     code = r'''
@@ -398,7 +399,7 @@ static int apple_dart_narrow_live_mtp_streams(struct apple_dart *dart,
     display = (root / 'drivers/iommu/apple-dart-dcp.h').read_text()
     code += definition(display, 'static bool apple_dart_has_borrowed(') + '\n'
     for name in ('static int apple_pcie_managed_sid_mask(',
-                 'static int apple_pcie_managed_word(',
+                 'int apple_pcie_managed_word(',
                  'static int apple_pcie_managed_admit('):
         # Skip the forward declaration when extracting the admission definition.
         source = pci[pci.index('/* Native T8132 normal SIDs'):]

@@ -105,6 +105,10 @@ struct centauri {
 	bool inject_stall;	/* debugfs test: the next check finds the firmware stopped */
 	bool beta_fault;	/* Beta transport reported firmware stop; confirm as stall */
 	bool wowlan_irq_wake;	/* Alpha MSI wake enabled across s2idle WoWLAN */
+	bool control_sleep_sent;
+	bool deep_d3;
+	u32 saved_pci_id;
+	u32 saved_memswap[3];
 };
 
 extern const struct centauri_board centauri_boards[];	/* ends with an empty entry */
@@ -121,12 +125,15 @@ bool centauri_stop_ipc(struct centauri *c);
 void centauri_free_ipc(struct centauri *c);
 bool centauri_alpha_has_msi(struct centauri *c);
 int centauri_alpha_set_irq_wake(struct centauri *c, bool enable);
+bool centauri_control_running(struct centauri *c);
+int centauri_control_sleep(struct centauri *c, bool asleep);
 int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *resources);
 int centauri_alpha_log_buffer(struct centauri *c, void **cpu, dma_addr_t *dma, size_t *size);
 int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps *proto);
 void centauri_wifi_unregister(struct centauri *c);
 int centauri_wifi_suspend(struct centauri *c);
 int centauri_wifi_resume(struct centauri *c);
+void centauri_wifi_wake_failed(struct centauri *c, const char *why);
 bool centauri_wifi_wowlan_sleeping(struct centauri *c);
 bool centauri_wifi_wowlan_event_pending(struct centauri *c);
 void centauri_wifi_kick(struct centauri *c);
