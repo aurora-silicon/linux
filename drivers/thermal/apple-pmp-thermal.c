@@ -750,8 +750,8 @@ static int apple_pmp_smc_thermal_notify(struct notifier_block *nb,
 	}
 	WRITE_ONCE(pmp_thermal.fast_poll, true);
 	apple_pmp_poll_ensure_fast();
-	pr_warn_ratelimited("apple-pmp-thermal: SMC thermal pressure sleep demand (#%u); cutting CPU/GPU power to floor for %llu s\n",
-			    events, APPLE_PMP_SMC_PRESSURE_HOLD_NS / 1000000000ULL);
+	pr_warn_ratelimited("apple-pmp-thermal: SMC thermal pressure sleep demand (#%u), holding CPU/GPU at minimum for at least %llu s after the last demand. Power budget recovery can take minutes\n",
+			    events, APPLE_PMP_SMC_PRESSURE_HOLD_NS / NSEC_PER_SEC);
 	return NOTIFY_OK;
 }
 
