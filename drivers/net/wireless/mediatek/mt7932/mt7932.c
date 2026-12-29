@@ -2397,7 +2397,7 @@ static bool mt_is_radio(const struct device *dev)
 {
 	const struct pci_dev *pdev = to_pci_dev(dev);
 
-	return pdev->vendor == PCI_VENDOR_ID_MEDIATEK && pdev->device == 0x7932;
+	return !pdev->devfn && pdev->vendor == PCI_VENDOR_ID_MEDIATEK && pdev->device == 0x7932;
 }
 
 /* The next radio that is found is for this driver, the one after it isn't. So after a
@@ -2452,8 +2452,10 @@ module_init(mt_soft_init);
 
 static void __exit mt_soft_exit(void)
 {
-	pci_unregister_driver(&mt_driver);
+	/* First, so that no radio is given to a driver that's going away. */
 	bus_unregister_notifier(&pci_bus_type, &mt_take_nb);
+	atomic_set(&mt_taking, 0);
+	pci_unregister_driver(&mt_driver);
 }
 module_exit(mt_soft_exit);
 #else
