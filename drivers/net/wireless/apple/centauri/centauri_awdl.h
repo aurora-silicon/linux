@@ -299,6 +299,8 @@ bool centauri_wifi_is_stopping(struct centauri_wifi *wifi);
 bool centauri_wifi_is_paused(struct centauri_wifi *wifi);
 void centauri_wifi_get_country(const struct centauri_wifi *wifi, u8 out[3]);
 unsigned int centauri_wifi_station_channel(const struct centauri_wifi *wifi);
+bool centauri_wifi_channel_closed(const struct centauri_wifi *wifi,
+				  unsigned int number);
 void centauri_wifi_schedule_poll(struct centauri_wifi *wifi);
 int centauri_wifi_cmd_iface(struct centauri_wifi *wifi, u8 if_id, u32 id,
 			    const void *payload, size_t size,

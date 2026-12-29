@@ -1071,26 +1071,34 @@ static void cen_awdl_init_defaults(struct centauri_awdl *awdl)
 }
 
 /*
- * The station's 5 GHz channel in every slot but slot 8, which is channel 6,
- * as the traced host schedules AWDL with a station on such a channel. An Apple
- * peer that is idle is on that channel in slots 0-2 and 9-10 and on channel 6
- * in slot 8, so it can reach us in each of its own slots; with 4-slot blocks of
- * 6 and that channel it could only in slot 8.
+ * The station's channel in every slot but three: channel 6 in slot 8, 44 in
+ * slot 9 and 149 in slot 10. Apple peers are heard on these in these slots
+ * whatever channel their own station is on, an idle one on 6 and 149 at least.
+ * A peer whose access point is on another channel than ours may share nothing
+ * else with us. One that this country does not allow is left out.
  */
-static void cen_awdl_build_station_chanseq(struct cen_awdl_chanseq *seq, u8 ch)
+static void cen_awdl_build_station_chanseq(struct centauri_awdl *awdl, u8 ch)
 {
+	struct cen_awdl_chanseq *seq = &awdl->chanseq;
+	static const u8 common[] = { 6, 44, 149 };
 	unsigned int i;
 
 	cen_awdl_build_default_chanseq(seq, 6, ch, ch);
 	for (i = 0; i < CEN_AWDL_CHANSEQ_SLOTS; i++)
-		seq->channels[i] = cpu_to_le16(cen_awdl_encode_channel(i == 8 ? 6 : ch));
+		seq->channels[i] = cpu_to_le16(cen_awdl_encode_channel(ch));
+	for (i = 0; i < ARRAY_SIZE(common); i++) {
+		if (centauri_wifi_channel_closed(awdl->wifi, common[i]))
+			continue;
+		seq->channels[8 + i] =
+			cpu_to_le16(cen_awdl_encode_channel(common[i]));
+	}
 }
 
 /*
  * The channel sequence for a station on channel @c (0: none), unless one was
- * written to debugfs: with the station on the lower channel of a 5 GHz 40 MHz
- * pair, that channel but for channel 6 in slot 8 (as traced); on a 2.4 GHz
- * station channel, that channel only; else 6 and 149.
+ * written to debugfs: with the station on 2.4 GHz or on the lower channel of a
+ * 5 GHz 40 MHz pair, that channel but for the three slots all peers share; else
+ * 6 and 149.
  */
 static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl,
 					    unsigned int c)
@@ -1098,11 +1106,11 @@ static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl,
 	if (awdl->chanseq_written)
 		return;
 	if (c && c <= 14) {
-		cen_awdl_build_default_chanseq(&awdl->chanseq, c, 0, 0);
+		cen_awdl_build_station_chanseq(awdl, c);
 		awdl->master_channel = c;
 	} else if ((c >= 36 && c <= 140 && !((c - 36) % 8)) || c == 149 ||
 		   c == 157) {
-		cen_awdl_build_station_chanseq(&awdl->chanseq, c);
+		cen_awdl_build_station_chanseq(awdl, c);
 		awdl->master_channel = 6;
 	} else {
 		cen_awdl_build_default_chanseq(&awdl->chanseq, 6, 0, 149);
@@ -3374,10 +3382,17 @@ static void centauri_awdl_follow_station_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cen_awdl_refollow_station(awdl, 44));
 	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[0]) & 0xff, 44);
 	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[8]) & 0xff, 6);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[9]) & 0xff, 44);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[10]) & 0xff, 149);
 	KUNIT_EXPECT_EQ(test, awdl->master_channel, 6);
 
 	KUNIT_EXPECT_TRUE(test, cen_awdl_refollow_station(awdl, 1));
 	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[0]) & 0xff, 1);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[4]) & 0xff, 1);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[8]) & 0xff, 6);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[9]) & 0xff, 44);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[10]) & 0xff, 149);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[11]) & 0xff, 1);
 	KUNIT_EXPECT_EQ(test, awdl->master_channel, 1);
 	KUNIT_EXPECT_FALSE(test, cen_awdl_refollow_station(awdl, 1));
 
