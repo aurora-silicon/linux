@@ -483,6 +483,19 @@ const GLOBAL_TAB_T602X: &[u8] = &[
 ];
 
 impl V27_2SocParams {
+    /// Firmware priority group of vertex and fragment work. Compute is in group 2.
+    ///
+    /// M1 Pro uses a separate group for each, as drm/asahi does, and the driver leaves gaps
+    /// between renders so that constant drawing doesn't starve compute
+    /// (`Tier3Runtime::render_yields_to_compute`). The other chips share compute's group.
+    pub(crate) const fn render_group(&self) -> usize {
+        if self.gpu_core_id == GPU_CORE_G13S {
+            0
+        } else {
+            2
+        }
+    }
+
     /// Whether all compute goes through one firmware queue. On M1 Pro, with several compute
     /// queues busy, a command can stop making progress until the firmware's compute watchdog
     /// kills it (linux#7359). M1 Max and Ultra share the GPU design but have not been tested.

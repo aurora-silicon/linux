@@ -1127,12 +1127,34 @@ pub(crate) fn tier3_pick_comp_queue(
     }
     best
 }
-/// Render group / submission channels (group 2, matching compute's normal priority).
-pub(crate) const RENDER_GROUP: usize = 2;
-pub(crate) const TA_SUBMISSION_RING: usize = 3 * RENDER_GROUP;
-pub(crate) const FS_SUBMISSION_RING: usize = 3 * RENDER_GROUP + 1;
-pub(crate) const TA_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL | (4 * RENDER_GROUP) as u64;
-pub(crate) const FS_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL | (4 * RENDER_GROUP + 1) as u64;
+/// Submission ring of vertex work in a priority group. Each group has one ring per data master.
+pub(crate) const fn ta_submission_ring(group: usize) -> usize {
+    3 * group
+}
+pub(crate) const fn fs_submission_ring(group: usize) -> usize {
+    3 * group + 1
+}
+pub(crate) const fn ta_doorbell(group: usize) -> u64 {
+    V27_2_MSG_TX_DOORBELL | (4 * group) as u64
+}
+pub(crate) const fn fs_doorbell(group: usize) -> u64 {
+    V27_2_MSG_TX_DOORBELL | (4 * group + 1) as u64
+}
+/// How long compute may go without progress before renders of a higher priority leave it a gap.
+const COMPUTE_GAP_AFTER_NS: u64 = 250_000;
+
+/// Whether the next render waits until the ones in flight are done, so that compute of a lower
+/// priority gets a turn. `since` is when compute last made progress, if any is in flight.
+pub(crate) fn tier3_render_leaves_gap(
+    group: usize,
+    active_scenes: usize,
+    since: Option<u64>,
+    now: u64,
+) -> bool {
+    group == 0
+        && active_scenes != 0
+        && since.is_some_and(|since| now.saturating_sub(since) >= COMPUTE_GAP_AFTER_NS)
+}
 /// Coalesced doorbell bits for Tier 3 async batching.
 pub(crate) const TIER3_DB_COMPUTE: u8 = 1 << 0;
 pub(crate) const TIER3_DB_FS: u8 = 1 << 1;
@@ -2855,10 +2877,10 @@ impl Tier3Runtime {
             let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
         }
         if kick_fs {
-            let _ = self.send_doorbell(FS_DOORBELL);
+            let _ = self.send_doorbell(fs_doorbell(self.soc.render_group()));
         }
         if kick_ta {
-            let _ = self.send_doorbell(TA_DOORBELL);
+            let _ = self.send_doorbell(ta_doorbell(self.soc.render_group()));
         }
     }
 
@@ -2956,11 +2978,11 @@ impl Tier3Runtime {
             self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2)?;
         }
         if (mask & TIER3_DB_FS) != 0 && (s.render_db_pending & TIER3_DB_FS) != 0 {
-            self.send_doorbell(FS_DOORBELL)?;
+            self.send_doorbell(fs_doorbell(self.soc.render_group()))?;
             s.render_db_pending &= !TIER3_DB_FS;
         }
         if (mask & TIER3_DB_TA) != 0 && (s.render_db_pending & TIER3_DB_TA) != 0 {
-            self.send_doorbell(TA_DOORBELL)?;
+            self.send_doorbell(ta_doorbell(self.soc.render_group()))?;
             s.render_db_pending &= !TIER3_DB_TA;
         }
         Ok(())
@@ -3420,11 +3442,11 @@ impl Tier3Runtime {
             &pool,
             layout,
             0,
-            TA_SUBMISSION_RING,
-            RENDER_GROUP,
+            ta_submission_ring(soc.render_group()),
+            soc.render_group(),
             TA_EVENT_SLOT,
         )?;
-        let fs_queues = Self::new_fs_queues(&pool, layout)?;
+        let fs_queues = Self::new_fs_queues(&pool, layout, soc.render_group())?;
         /* Compute queues read `fw_stamp` + `retired_cursor`; render queues stay at
          * `depth <= 1` per slot so `user_stamp` is always flushed after fragment teardown. */
         let mut comp_user_stamp_cpu = [0usize; COMP_QUEUES];
@@ -3724,17 +3746,34 @@ impl Tier3Runtime {
     fn new_fs_queues(
         pool: &Arc<FwPool>,
         layout: &Layout,
+        group: usize,
     ) -> Result<[KBox<Tier3DmQueue>; FS_QUEUES]> {
+        let ring = fs_submission_ring(group);
         Ok([
-            Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[0])?,
-            Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[1])?,
-            Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[2])?,
-            Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[3])?,
-            Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[4])?,
-            Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[5])?,
-            Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[6])?,
-            Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[7])?,
+            Tier3DmQueue::new(pool, layout, 1, ring, group, FS_EVENT_SLOTS[0])?,
+            Tier3DmQueue::new(pool, layout, 1, ring, group, FS_EVENT_SLOTS[1])?,
+            Tier3DmQueue::new(pool, layout, 1, ring, group, FS_EVENT_SLOTS[2])?,
+            Tier3DmQueue::new(pool, layout, 1, ring, group, FS_EVENT_SLOTS[3])?,
+            Tier3DmQueue::new(pool, layout, 1, ring, group, FS_EVENT_SLOTS[4])?,
+            Tier3DmQueue::new(pool, layout, 1, ring, group, FS_EVENT_SLOTS[5])?,
+            Tier3DmQueue::new(pool, layout, 1, ring, group, FS_EVENT_SLOTS[6])?,
+            Tier3DmQueue::new(pool, layout, 1, ring, group, FS_EVENT_SLOTS[7])?,
         ])
+    }
+
+    /// The render to wait for if the next one has to leave compute a gap. This waits for
+    /// renders only, never for compute, which can run for seconds. The first render of a batch
+    /// is never held back.
+    fn render_yields_to_compute(&self, active_scenes: usize) -> Option<Fence> {
+        let group = self.soc.render_group();
+        if group != 0 || active_scenes == 0 {
+            return None;
+        }
+        let since = self.comp_slots[0].progress_since();
+        if !tier3_render_leaves_gap(group, active_scenes, since, crate::fence::now_ns()) {
+            return None;
+        }
+        self.render_slot.latest_pending()
     }
 
     /// Whether a render that waits for compute is held back on the CPU instead of being published
@@ -4627,6 +4666,9 @@ impl Tier3Runtime {
                     .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
             }
         }
+        if let Some(f) = self.render_yields_to_compute(s.render.active_scenes) {
+            return Ok(Tier3Submit::Wait(f));
+        }
         if (need_large_tpc || need_large_tilemap) && s.render.active_scenes != 0 {
             return Ok(self
                 .render_slot
@@ -4782,10 +4824,10 @@ impl Tier3Runtime {
                 return Ok(Tier3Submit::Wait(f));
             }
             if s.fs_queues.iter().any(|q| q.announced) {
-                let _ = self.send_doorbell(FS_DOORBELL);
+                let _ = self.send_doorbell(fs_doorbell(self.soc.render_group()));
             }
             if s.ta_queue.announced {
-                let _ = self.send_doorbell(TA_DOORBELL);
+                let _ = self.send_doorbell(ta_doorbell(self.soc.render_group()));
             }
             return Ok(Tier3Submit::Retry);
         };
@@ -4843,9 +4885,9 @@ impl Tier3Runtime {
         let ta_need_cmds = (n_ta_waits + 2) as u32;
         let fs_cmds_needed = (n_fs_waits + 2 + usize::from(need_fs_barrier)) as u32;
 
-        if !self.tx_ring_has_space(FS_SUBMISSION_RING)
+        if !self.tx_ring_has_space(fs_submission_ring(self.soc.render_group()))
             || !s.fs_queues[bidx].can_push(fs_cmds_needed)
-            || !self.tx_ring_has_space(TA_SUBMISSION_RING)
+            || !self.tx_ring_has_space(ta_submission_ring(self.soc.render_group()))
             || !s.ta_queue.can_push(ta_need_cmds)
             || self.render_slot.in_flight() >= RENDER_PASS_SLOTS
         {
@@ -5033,7 +5075,7 @@ impl Tier3Runtime {
                 fs_ord,
             );
             if let Err(e) = self.publish_tx_submission(
-                FS_SUBMISSION_RING,
+                fs_submission_ring(self.soc.render_group()),
                 1,
                 s.fs_queues[bidx].queue.gpu_va,
                 fs_head as u16,
@@ -5046,7 +5088,7 @@ impl Tier3Runtime {
             s.fs_queues[bidx].announced = true;
 
             if let Err(e) = self.publish_tx_submission(
-                TA_SUBMISSION_RING,
+                ta_submission_ring(self.soc.render_group()),
                 0,
                 s.ta_queue.queue.gpu_va,
                 ta_head as u16,
