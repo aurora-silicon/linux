@@ -893,9 +893,17 @@
 
 /*
  * Four cache planes per AMCC, eight AMCCs on the full part and six on the
- * binned one (ADT amcc-enable-mask 0x3f). List the six every T6041 has.
+ * binned one (ADT amcc-enable-mask 0x3f). List the six every T6041 has, plus
+ * all 32 per-channel DCS_CTL words under dcs-ctl@ (ignored by older kernels
+ * that only look for dcs@) paired with their DCS and AMCC PMGR domains so the
+ * driver detects populated channels at runtime (24 binned, 32 full) and never
+ * touches fused-off or inactive slices.
  */
 &mcc {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	ranges;
+
 	reg = <0x2 0x20000000 0x0 0x4000>,
 	      <0x2 0x20040000 0x0 0x4000>,
 	      <0x2 0x20080000 0x0 0x4000>,
@@ -920,6 +928,65 @@
 	      <0x2 0x2a040000 0x0 0x4000>,
 	      <0x2 0x2a080000 0x0 0x4000>,
 	      <0x2 0x2a0c0000 0x0 0x4000>;
+
+	dcs-ctl@220200020 {
+		reg = <0x2 0x20200020 0x0 0x4>,
+		      <0x2 0x20400020 0x0 0x4>,
+		      <0x2 0x20600020 0x0 0x4>,
+		      <0x2 0x20800020 0x0 0x4>,
+		      <0x2 0x22200020 0x0 0x4>,
+		      <0x2 0x22400020 0x0 0x4>,
+		      <0x2 0x22600020 0x0 0x4>,
+		      <0x2 0x22800020 0x0 0x4>,
+		      <0x2 0x24200020 0x0 0x4>,
+		      <0x2 0x24400020 0x0 0x4>,
+		      <0x2 0x24600020 0x0 0x4>,
+		      <0x2 0x24800020 0x0 0x4>,
+		      <0x2 0x26200020 0x0 0x4>,
+		      <0x2 0x26400020 0x0 0x4>,
+		      <0x2 0x26600020 0x0 0x4>,
+		      <0x2 0x26800020 0x0 0x4>,
+		      <0x2 0x28200020 0x0 0x4>,
+		      <0x2 0x28400020 0x0 0x4>,
+		      <0x2 0x28600020 0x0 0x4>,
+		      <0x2 0x28800020 0x0 0x4>,
+		      <0x2 0x2a200020 0x0 0x4>,
+		      <0x2 0x2a400020 0x0 0x4>,
+		      <0x2 0x2a600020 0x0 0x4>,
+		      <0x2 0x2a800020 0x0 0x4>,
+		      <0x2 0x2c200020 0x0 0x4>,
+		      <0x2 0x2c400020 0x0 0x4>,
+		      <0x2 0x2c600020 0x0 0x4>,
+		      <0x2 0x2c800020 0x0 0x4>,
+		      <0x2 0x2e200020 0x0 0x4>,
+		      <0x2 0x2e400020 0x0 0x4>,
+		      <0x2 0x2e600020 0x0 0x4>,
+		      <0x2 0x2e800020 0x0 0x4>;
+		reg-names = "dcs0", "dcs1", "dcs2", "dcs3",
+			    "dcs4", "dcs5", "dcs6", "dcs7",
+			    "dcs8", "dcs9", "dcs10", "dcs11",
+			    "dcs12", "dcs13", "dcs14", "dcs15",
+			    "dcs16", "dcs17", "dcs18", "dcs19",
+			    "dcs20", "dcs21", "dcs22", "dcs23",
+			    "dcs24", "dcs25", "dcs26", "dcs27",
+			    "dcs28", "dcs29", "dcs30", "dcs31";
+		apple,dcs-domains = <&ps_dcs_00>, <&ps_dcs_01>, <&ps_dcs_02>, <&ps_dcs_03>,
+				    <&ps_dcs_04>, <&ps_dcs_05>, <&ps_dcs_06>, <&ps_dcs_07>,
+				    <&ps_dcs_08>, <&ps_dcs_09>, <&ps_dcs_10>, <&ps_dcs_11>,
+				    <&ps_dcs_12>, <&ps_dcs_13>, <&ps_dcs_14>, <&ps_dcs_15>,
+				    <&ps_dcs_16>, <&ps_dcs_17>, <&ps_dcs_18>, <&ps_dcs_19>,
+				    <&ps_dcs_20>, <&ps_dcs_21>, <&ps_dcs_22>, <&ps_dcs_23>,
+				    <&ps_dcs_24>, <&ps_dcs_25>, <&ps_dcs_26>, <&ps_dcs_27>,
+				    <&ps_dcs_28>, <&ps_dcs_29>, <&ps_dcs_30>, <&ps_dcs_31>;
+		apple,amcc-domains = <&ps_amcc0>, <&ps_amcc1>, <&ps_amcc2>, <&ps_amcc3>,
+				     <&ps_amcc4>, <&ps_amcc5>, <&ps_amcc6>, <&ps_amcc7>,
+				     <&ps_amcc8>, <&ps_amcc9>, <&ps_amcc10>, <&ps_amcc11>,
+				     <&ps_amcc12>, <&ps_amcc13>, <&ps_amcc14>, <&ps_amcc15>,
+				     <&ps_amcc16>, <&ps_amcc17>, <&ps_amcc18>, <&ps_amcc19>,
+				     <&ps_amcc20>, <&ps_amcc21>, <&ps_amcc22>, <&ps_amcc23>,
+				     <&ps_amcc24>, <&ps_amcc25>, <&ps_amcc26>, <&ps_amcc27>,
+				     <&ps_amcc28>, <&ps_amcc29>, <&ps_amcc30>, <&ps_amcc31>;
+	};
 };
 
 /*
