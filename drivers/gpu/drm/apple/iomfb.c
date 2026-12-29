@@ -1629,12 +1629,23 @@ struct iomfb_v27_idle_tx {
 	struct apple_dcp *dcp;
 	struct dcp_session_ref *pending_session;
 	struct drm_framebuffer *blm_fb;
+	struct drm_gem_dma_object *new_obj;
+	struct drm_gem_dma_object *drop_obj;
+	size_t new_obj_size;
+	size_t prev_obj_size;
 	struct dcp_surface surf;
 	struct dcp_rect src_rect;
 	struct dcp_rect dst_rect;
+	struct dcp_surface prev_reg_surf;
+	struct dcp_rect prev_reg_src;
+	struct dcp_rect prev_reg_dst;
 	dma_addr_t dma_addr;
 	u64 gen;
 	u64 release_seq;
+	u32 surf_id;
+	u32 prev_surf_id;
+	bool prev_reg_valid;
+	bool rotate;
 	bool had_dma_pin;
 	bool negotiate_only;
 	bool blm_settle;
@@ -2230,19 +2241,36 @@ static void iomfb_v27_blm_rearm_locked(struct apple_dcp *dcp)
 }
 
 static void iomfb_v27_idle_unwind_pin_locked(struct apple_dcp *dcp,
-					     const struct iomfb_v27_idle_tx *tx)
+					     struct iomfb_v27_idle_tx *tx)
 {
 	lockdep_assert_held(&dcp->v27_idle_lock);
 
 	dcp->v27_idle_swap_pending = false;
 	dcp->v27_idle_swap_id = 0;
+	if (dcp->v27_idle_release_seq != tx->release_seq)
+		return;
 	if (!tx->had_dma_pin &&
-	    dcp->v27_idle_release_seq == tx->release_seq &&
 	    !dcp->v27_idle_registered &&
 	    dcp->v27_idle_state == DCP_V27_IDLE_STATE_OFF &&
 	    !dcp->v27_idle_fences) {
 		dcp->v27_idle_dma_pinned = false;
 		dcp->v27_idle_reg_valid = false;
+		dcp->v27_idle_surf_id = 0;
+		return;
+	}
+	if (tx->had_dma_pin) {
+		dcp->v27_idle_surf_id = tx->prev_surf_id;
+		dcp->v27_idle_reg_surf = tx->prev_reg_surf;
+		dcp->v27_idle_reg_src = tx->prev_reg_src;
+		dcp->v27_idle_reg_dst = tx->prev_reg_dst;
+		dcp->v27_idle_reg_valid = tx->prev_reg_valid;
+		if (tx->rotate && !tx->new_obj && dcp->v27_idle_retired_cnt) {
+			tx->drop_obj = dcp->v27_idle_obj;
+			dcp->v27_idle_obj =
+				dcp->v27_idle_retired_objs[--dcp->v27_idle_retired_cnt];
+			dcp->v27_idle_retired_objs[dcp->v27_idle_retired_cnt] = NULL;
+			dcp->v27_idle_obj_size = tx->prev_obj_size;
+		}
 	}
 }
 
@@ -2265,7 +2293,7 @@ static void iomfb_v27_fill_replay_swap(struct apple_dcp *dcp,
 	swap->src_rect[0] = tx->src_rect;
 	swap->dst_rect[0] = tx->dst_rect;
 	if (!tx->blm_settle) {
-		swap->surf_ids[0] = DCP_V27_IDLE_SURFACE_ID;
+		swap->surf_ids[0] = tx->surf_id ?: DCP_V27_IDLE_SURFACE_ID;
 		swap->swap_intent = DCP_V27_SWAP_INTENT_IDLE_CACHE;
 	}
 }
@@ -2329,6 +2357,7 @@ void iomfb_v27_idle_cache_reset(struct apple_dcp *dcp)
 	dcp->v27_idle_submitting = false;
 	dcp->v27_idle_dma_pinned = false;
 	dcp->v27_idle_reg_valid = false;
+	dcp->v27_idle_surf_id = 0;
 	dcp->v27_idle_in_flight = false;
 	dcp->v27_idle_method_set = false;
 	dcp->v27_idle_closed = false;
@@ -2350,17 +2379,45 @@ static bool iomfb_v27_idle_cache_dma_pinned(struct apple_dcp *dcp)
 	unsigned long flags;
 	bool pinned;
 
-	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->v27_idle_obj)
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
 		return false;
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	if (!dcp->v27_idle_obj && !dcp->v27_idle_retired_cnt) {
+		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+		return false;
+	}
 	pinned = iomfb_v27_idle_cache_fw_pinned_locked(dcp) ||
 		 dcp->v27_idle_in_flight;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	return pinned;
 }
 
+static void iomfb_v27_idle_put_retired(struct apple_dcp *dcp)
+{
+	struct drm_gem_dma_object *objs[DCP_V27_IDLE_MAX_RETIRED];
+	unsigned long flags;
+	unsigned int i, cnt;
+
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	if (iomfb_v27_idle_cache_fw_pinned_locked(dcp) ||
+	    !dcp->v27_idle_retired_cnt) {
+		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+		return;
+	}
+	cnt = dcp->v27_idle_retired_cnt;
+	for (i = 0; i < cnt; i++) {
+		objs[i] = dcp->v27_idle_retired_objs[i];
+		dcp->v27_idle_retired_objs[i] = NULL;
+	}
+	dcp->v27_idle_retired_cnt = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	for (i = 0; i < cnt; i++)
+		drm_gem_object_put(&objs[i]->base);
+}
+
 /*
- * Drop the cache GEM object only when the firmware has released it (D581) or
+ * Drop the cache GEM objects only when the firmware has released them (D581) or
  * a confirmed stop/reset cleared ownership; otherwise unbind retains DMA.
  */
 void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp)
@@ -2378,8 +2435,10 @@ void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp)
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 		iomfb_v27_blm_put_refs(&refs);
 	}
-	if (!dcp->v27_idle_obj || dcp->retain_dma ||
-	    iomfb_v27_idle_cache_dma_pinned(dcp))
+	if (dcp->retain_dma || iomfb_v27_idle_cache_dma_pinned(dcp))
+		return;
+	iomfb_v27_idle_put_retired(dcp);
+	if (!dcp->v27_idle_obj)
 		return;
 	drm_gem_object_put(&dcp->v27_idle_obj->base);
 	dcp->v27_idle_obj = NULL;
@@ -2576,13 +2635,24 @@ static void iomfb_v27_idle_swap_started(struct apple_dcp *dcp, void *data, void 
 	    tx->gen != dcp->v27_idle_gen || dcp->v27_idle_swap_pending ||
 	    READ_ONCE(dcp->pipe_off) || dcp_v27_idle_edr_active(dcp) ||
 	    (iomfb_v27_idle_cache_fw_pinned_locked(dcp) &&
-	     !iomfb_v27_idle_desc_matches(dcp, &tx->surf, &tx->src_rect,
-					  &tx->dst_rect))) {
+	     (tx->rotate ?
+	      (!tx->new_obj ||
+	       dcp->v27_idle_retired_cnt >= DCP_V27_IDLE_MAX_RETIRED ||
+	       tx->surf_id == (dcp->v27_idle_surf_id ?: DCP_V27_IDLE_SURFACE_ID)) :
+	      !iomfb_v27_idle_desc_matches(dcp, &tx->surf, &tx->src_rect,
+					   &tx->dst_rect)))) {
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 		return;
 	}
 	tx->release_seq = dcp->v27_idle_release_seq;
 	tx->had_dma_pin = dcp->v27_idle_dma_pinned;
+	tx->prev_surf_id = dcp->v27_idle_surf_id;
+	tx->prev_reg_surf = dcp->v27_idle_reg_surf;
+	tx->prev_reg_src = dcp->v27_idle_reg_src;
+	tx->prev_reg_dst = dcp->v27_idle_reg_dst;
+	tx->prev_reg_valid = dcp->v27_idle_reg_valid;
+	tx->prev_obj_size = dcp->v27_idle_obj_size;
+	dcp->v27_idle_surf_id = tx->surf_id ?: DCP_V27_IDLE_SURFACE_ID;
 	dcp->v27_idle_reg_surf = tx->surf;
 	dcp->v27_idle_reg_src = tx->src_rect;
 	dcp->v27_idle_reg_dst = tx->dst_rect;
@@ -2600,6 +2670,16 @@ static void iomfb_v27_idle_swap_started(struct apple_dcp *dcp, void *data, void 
 		if (tx->pending_session &&
 		    dcp_retain_live_session_commit(dcp, tx->pending_session))
 			tx->pending_session = NULL;
+		if (tx->new_obj) {
+			if (tx->rotate && dcp->v27_idle_obj)
+				dcp->v27_idle_retired_objs[dcp->v27_idle_retired_cnt++] =
+					dcp->v27_idle_obj;
+			else
+				tx->drop_obj = dcp->v27_idle_obj;
+			dcp->v27_idle_obj = tx->new_obj;
+			dcp->v27_idle_obj_size = tx->new_obj_size;
+			tx->new_obj = NULL;
+		}
 	} else {
 		dcp->v27_idle_submitting = false;
 		iomfb_v27_idle_unwind_pin_locked(dcp, tx);
@@ -2748,6 +2828,10 @@ static void iomfb_v27_idle_tx_release(struct iomfb_transaction *transaction)
 		}
 	}
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	if (tx->new_obj)
+		drm_gem_object_put(&tx->new_obj->base);
+	if (tx->drop_obj)
+		drm_gem_object_put(&tx->drop_obj->base);
 	if (tx->blm_fb)
 		drm_framebuffer_put(tx->blm_fb);
 	dcp_retain_live_session_abort(tx->pending_session);
@@ -2821,11 +2905,13 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 	struct drm_framebuffer *blm_fb = NULL;
 	struct dcp_surface surf;
 	struct dcp_rect src_rect, dst_rect;
-	dma_addr_t blm_iova = 0;
+	struct drm_gem_dma_object *new_obj = NULL;
+	dma_addr_t blm_iova = 0, idle_dma_addr = 0;
 	unsigned long flags;
-	bool method_set, still_valid, do_blm = false;
+	bool method_set, still_valid, do_blm = false, rotate = false;
 	size_t needed;
 	u64 gen;
+	u32 surf_id = DCP_V27_IDLE_SURFACE_ID;
 	int ret;
 
 	if (!dcp_v27_idle_work_supported(dcp) ||
@@ -2958,46 +3044,79 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 
 	{
 		bool fw_pinned, desc_matches;
+		unsigned int retired_cnt;
+		u32 cur_surf_id;
+
+		iomfb_v27_idle_put_retired(dcp);
 
 		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 		fw_pinned = iomfb_v27_idle_cache_fw_pinned_locked(dcp);
 		desc_matches = iomfb_v27_idle_desc_matches(dcp, &surf,
 							   &src_rect,
 							   &dst_rect);
+		cur_surf_id = dcp->v27_idle_surf_id ?: DCP_V27_IDLE_SURFACE_ID;
+		retired_cnt = dcp->v27_idle_retired_cnt;
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 
 		/*
-		 * Firmware keeps surface ID 2 bound to its registered IOVA and
-		 * descriptor until D581 (idle_surface_release) or a reset. Do
-		 * not reuse it across a format, geometry or backing-size change
-		 * while the prior registration is still pinned.
+		 * Firmware keeps each idle-cache surface ID bound to its
+		 * registered IOVA and descriptor until D581 or reset, and does
+		 * not emit D581 on its own when the active display format or
+		 * geometry changes (e.g. notch-hidden greeter -> notch-shown
+		 * desktop, or 8-bit -> 10-bit). Rotate to a fresh surface ID
+		 * with a new backing buffer while keeping prior pinned objects
+		 * alive until D581 or reset, bounded by DCP_V27_IDLE_MAX_RETIRED.
 		 */
 		if (fw_pinned && (!desc_matches ||
 				  (dcp->v27_idle_obj &&
-				   dcp->v27_idle_obj_size != needed)))
-			goto err_unlock_flag;
+				   dcp->v27_idle_obj_size != needed))) {
+			if (retired_cnt >= DCP_V27_IDLE_MAX_RETIRED)
+				goto err_unlock_flag;
+			rotate = true;
+			surf_id = cur_surf_id + 1;
+		} else {
+			surf_id = cur_surf_id;
+		}
 
-		if (!dcp->v27_idle_obj || dcp->v27_idle_obj_size != needed) {
-			struct drm_gem_dma_object *obj, *old;
-
-			obj = drm_gem_dma_create(dcp->crtc->base.dev, needed);
-			if (IS_ERR(obj)) {
+		if (rotate) {
+			new_obj = drm_gem_dma_create(dcp->crtc->base.dev, needed);
+			if (IS_ERR(new_obj)) {
 				dev_warn(dcp->dev, "v27 idle-cache surface alloc failed: %ld\n",
-					 PTR_ERR(obj));
+					 PTR_ERR(new_obj));
 				WRITE_ONCE(dcp->v27_idle_unavailable, true);
 				goto err_unlock_flag;
 			}
-			old = dcp->v27_idle_obj;
-			dcp->v27_idle_obj = obj;
-			dcp->v27_idle_obj_size = needed;
-			if (old)
-				drm_gem_object_put(&old->base);
+			idle_dma_addr = new_obj->dma_addr;
+		} else {
+			if (!dcp->v27_idle_obj ||
+			    dcp->v27_idle_obj_size != needed) {
+				struct drm_gem_dma_object *obj, *old;
+
+				obj = drm_gem_dma_create(dcp->crtc->base.dev,
+							 needed);
+				if (IS_ERR(obj)) {
+					dev_warn(dcp->dev, "v27 idle-cache surface alloc failed: %ld\n",
+						 PTR_ERR(obj));
+					WRITE_ONCE(dcp->v27_idle_unavailable,
+						   true);
+					goto err_unlock_flag;
+				}
+				old = dcp->v27_idle_obj;
+				dcp->v27_idle_obj = obj;
+				dcp->v27_idle_obj_size = needed;
+				if (old)
+					drm_gem_object_put(&old->base);
+			}
+			idle_dma_addr = dcp->v27_idle_obj->dma_addr;
 		}
 	}
 
 	tx = kzalloc_obj(*tx);
-	if (!tx)
+	if (!tx) {
+		if (new_obj)
+			drm_gem_object_put(&new_obj->base);
 		goto err_unlock_flag;
+	}
 
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	still_valid = !dcp->v27_idle_closed && dcp->v27_idle_template_valid &&
@@ -3007,6 +3126,8 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 	if (!still_valid || READ_ONCE(dcp->pipe_off) ||
 	    dcp_v27_idle_edr_active(dcp) ||
 	    READ_ONCE(dcp->v27_idle_unavailable)) {
+		if (new_obj)
+			drm_gem_object_put(&new_obj->base);
 		kfree(tx);
 		goto err_unlock_flag;
 	}
@@ -3022,16 +3143,22 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 		dev_warn(dcp->dev, "v27 idle-cache session retention failed: %ld\n",
 			 PTR_ERR(session));
 		WRITE_ONCE(dcp->v27_idle_unavailable, true);
+		if (new_obj)
+			drm_gem_object_put(&new_obj->base);
 		kfree(tx);
 		goto err_unlock_flag;
 	}
 
 	tx->dcp = dcp;
 	tx->pending_session = session;
+	tx->new_obj = new_obj;
+	tx->new_obj_size = needed;
+	tx->surf_id = surf_id;
+	tx->rotate = rotate;
 	tx->surf = surf;
 	tx->src_rect = src_rect;
 	tx->dst_rect = dst_rect;
-	tx->dma_addr = dcp->v27_idle_obj->dma_addr;
+	tx->dma_addr = idle_dma_addr;
 	tx->gen = gen;
 	tx->transaction.start = iomfb_v27_idle_tx_start;
 	tx->transaction.release = iomfb_v27_idle_tx_release;
