@@ -266,7 +266,7 @@ properties:
 
 patternProperties:
   "^pci@":
-    $ref: /schemas/pci/pci-bus.yaml#
+    $ref: /schemas/pci/pci-pci-bridge.yaml#
     type: object
     description: A single PCI root port
 
