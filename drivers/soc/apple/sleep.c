@@ -789,6 +789,8 @@ struct apple_sleep_soc {
 	 * cluster affinity level (0: level 2) and the CPU-start block's per-cluster bits.
 	 */
 	unsigned int cpu_cluster_affinity;
+	/* A second CPU-start bank repeats the first bank's cluster and core IDs. */
+	u64 cpu_die_bit;
 	unsigned int cpu_clusters;
 	unsigned int cpu_cores_per_cluster;
 	bool (*cpu_valid)(u64 mpidr);
@@ -998,6 +1000,7 @@ struct apple_sleep {
 	void __iomem *ps;
 	void __iomem *pwrgate;
 	void __iomem *cpu_start;
+	void __iomem *cpu_start_die1;
 	unsigned int cpu_burst_n;	/* cores the last wake's burst started */
 	void __iomem *cllt;
 	void __iomem *cluster;
@@ -3229,7 +3232,17 @@ static unsigned int sleep_cpu_cluster(const struct apple_sleep *s, u64 mpidr)
 	/* A variable first: MPIDR_LEVEL_SHIFT() doesn't parenthesize its argument. */
 	unsigned int level = s->soc->cpu_cluster_affinity ?: 2;
 
-	return MPIDR_AFFINITY_LEVEL(mpidr, level);
+	return MPIDR_AFFINITY_LEVEL((mpidr & ~s->soc->cpu_die_bit), level);
+}
+
+static unsigned int sleep_cpu_die(const struct apple_sleep *s, u64 mpidr)
+{
+	return !!(mpidr & s->soc->cpu_die_bit);
+}
+
+static void __iomem *sleep_cpu_bank(const struct apple_sleep *s, u64 mpidr)
+{
+	return sleep_cpu_die(s, mpidr) ? s->cpu_start_die1 : s->cpu_start;
 }
 
 static unsigned int sleep_cpu_core(u64 mpidr)
@@ -3246,6 +3259,25 @@ static u32 sleep_cpu_start_bit(const struct apple_sleep *s, u64 mpidr)
 		   sleep_cpu_core(mpidr));
 }
 
+/* Check the local MPIDR before using it as a shift or table index. */
+static int sleep_cpu_claim(const struct apple_sleep *s, u64 mpidr, u32 used[2])
+{
+	const struct apple_sleep_soc *soc = s->soc;
+	unsigned int die = sleep_cpu_die(s, mpidr);
+	u32 bit;
+
+	if (sleep_cpu_cluster(s, mpidr) >= soc->cpu_clusters ||
+	    sleep_cpu_core(mpidr) >= soc->cpu_cores_per_cluster ||
+	    (soc->cpu_valid && !soc->cpu_valid(mpidr & ~soc->cpu_die_bit)))
+		return -EINVAL;
+
+	bit = sleep_cpu_start_bit(s, mpidr);
+	if (used[die] & bit)
+		return -EEXIST;
+	used[die] |= bit;
+	return 0;
+}
+
 /*
  * For a SoC that states its topology (cpu_clusters): validate every possible hotplug target
  * before any power callback is exposed.
@@ -3254,9 +3286,9 @@ static int apple_sleep_validate_cpu_topology(struct apple_sleep *s)
 {
 	const struct apple_sleep_soc *soc = s->soc;
 	struct device_node *np = s->dev->of_node;
-	struct resource res;
-	u32 used = 0;
-	unsigned int cpu;
+	struct resource banks[2];
+	u32 used[2] = {};
+	unsigned int cpu, die;
 	int index, ret;
 
 	if (soc->cpu_cluster_affinity > 3 || !soc->cpu_clusters || !soc->cpu_cores_per_cluster ||
@@ -3297,32 +3329,33 @@ static int apple_sleep_validate_cpu_topology(struct apple_sleep *s)
 		s->fewer_cpus = dt_cpus < soc->cpu_count;
 	}
 
-	index = of_property_match_string(np, "reg-names", "cpu-start");
-	if (index < 0)
-		return index;
-	ret = of_address_to_resource(np, index, &res);
-	if (ret)
-		return ret;
-	if (resource_size(&res) < max_t(unsigned int, CPU_START_STOP,
-		CPU_START_CLUSTER(soc->cpu_clusters - 1)) + sizeof(u32))
-		return dev_err_probe(s->dev, -EINVAL, "CPU-start resource too small\n");
+	for (die = 0; die < (soc->cpu_die_bit ? 2 : 1); die++) {
+		const char *name = die ? "cpu-start-die1" : "cpu-start";
+
+		index = of_property_match_string(np, "reg-names", name);
+		if (index < 0)
+			return index;
+		ret = of_address_to_resource(np, index, &banks[die]);
+		if (ret)
+			return ret;
+		if (resource_size(&banks[die]) < CPU_START_CLUSTER(soc->cpu_clusters - 1) +
+						sizeof(u32))
+			return dev_err_probe(s->dev, -EINVAL, "%s resource too small\n", name);
+	}
+	if (soc->cpu_die_bit && banks[0].end >= banks[1].start)
+		return dev_err_probe(s->dev, -EINVAL, "unordered CPU-start banks\n");
 
 	for_each_possible_cpu(cpu) {
 		u64 mpidr = cpu_logical_map(cpu);
-		unsigned int cluster = sleep_cpu_cluster(s, mpidr);
-		unsigned int core = sleep_cpu_core(mpidr);
-		u32 bit;
 
-		if (cluster >= soc->cpu_clusters || core >= soc->cpu_cores_per_cluster ||
-		    (soc->cpu_valid && !soc->cpu_valid(mpidr)))
-			return dev_err_probe(s->dev, -EINVAL,
-					     "unsupported CPU%u MPIDR %#llx\n", cpu, mpidr);
-		bit = sleep_cpu_start_bit(s, mpidr);
-		if (used & bit)
-			return dev_err_probe(s->dev, -EINVAL,
-					     "duplicate CPU-start bit for CPU%u\n", cpu);
-		used |= bit;
+		ret = sleep_cpu_claim(s, mpidr, used);
+		if (ret)
+			return dev_err_probe(s->dev, -EINVAL, "%s CPU%u MPIDR %#llx\n",
+					     ret == -EEXIST ? "duplicate CPU-start bit for" :
+					     "unsupported", cpu, mpidr);
 	}
+	if (soc->cpu_die_bit && (!used[0] || !used[1]))
+		return dev_err_probe(s->dev, -EINVAL, "missing CPU die\n");
 
 	return 0;
 }
@@ -3777,12 +3810,15 @@ static void __noreturn sleep_deep_wfi(void)
 	}
 }
 
+static void sleep_cpu_stop_request(struct apple_sleep *s, u64 mpidr)
+{
+	writel(sleep_cpu_start_bit(s, mpidr), sleep_cpu_bank(s, mpidr) + CPU_START_STOP);
+	dsb(sy);
+}
+
 static void sleep_cpu_stop(u64 mpidr)
 {
-	struct apple_sleep *s = apple_sleep;
-
-	writel(sleep_cpu_start_bit(s, mpidr), s->cpu_start + CPU_START_STOP);
-	dsb(sy);
+	sleep_cpu_stop_request(apple_sleep, mpidr);
 }
 
 static u8 t8142_obs_sample(struct apple_sleep *s)
@@ -3893,19 +3929,36 @@ static u64 sleep_cpu_slot_read(void __iomem *slot, unsigned int off)
 	return readq(slot + off);
 }
 
-static void sleep_cpu_start_words(struct apple_sleep *s, u32 *w)
+static void sleep_cpu_start_words(struct apple_sleep *s, void __iomem *bank, u32 *w)
 {
-	w[0] = readl(s->cpu_start + CPU_START_STOP);
-	w[1] = readl(s->cpu_start + CPU_START_SYS);
-	w[2] = readl(s->cpu_start + CPU_START_CLUSTER(0));
-	w[3] = readl(s->cpu_start + CPU_START_CLUSTER(1));
+	w[0] = readl(bank + CPU_START_STOP);
+	w[1] = readl(bank + CPU_START_SYS);
+	w[2] = readl(bank + CPU_START_CLUSTER(0));
+	w[3] = readl(bank + CPU_START_CLUSTER(1));
 	w[4] = s->soc->cpu_clusters >= 3 ?
-	       readl(s->cpu_start + CPU_START_CLUSTER(2)) : 0;
+	       readl(bank + CPU_START_CLUSTER(2)) : 0;
+}
+
+static void sleep_cpu_start_request(struct apple_sleep *s, u64 mpidr)
+{
+	void __iomem *bank = sleep_cpu_bank(s, mpidr);
+	unsigned int cluster = sleep_cpu_cluster(s, mpidr), core = sleep_cpu_core(mpidr);
+
+	writel(sleep_cpu_start_bit(s, mpidr), bank + CPU_START_SYS);
+	if (s->soc->cpu_start_every_cluster) {
+		unsigned int c;
+
+		for (c = 0; c < s->soc->cpu_clusters; c++)
+			writel(c == cluster ? BIT(core) : 0, bank + CPU_START_CLUSTER(c));
+	} else {
+		writel(BIT(core), bank + CPU_START_CLUSTER(cluster));
+	}
 }
 
 static int sleep_cpu_on(u64 mpidr)
 {
 	struct apple_sleep *s = apple_sleep;
+	void __iomem *bank = sleep_cpu_bank(s, mpidr);
 	unsigned int cluster = sleep_cpu_cluster(s, mpidr), core = sleep_cpu_core(mpidr);
 	int cpu = get_logical_index(mpidr & MPIDR_HWID_BITMASK);
 	void __iomem *slot = NULL;
@@ -3925,20 +3978,12 @@ static int sleep_cpu_on(u64 mpidr)
 	trace = DYNAMIC_DEBUG_BRANCH(cpu_on_trace) && s->soc->cpu_clusters >= 2;
 	if (trace) {
 		slot = sleep_cpu_slot_map(cpu);
-		sleep_cpu_start_words(s, before);
+		sleep_cpu_start_words(s, bank, before);
 		if (slot)
 			flag0 = sleep_cpu_slot_read(slot, 8);
 	}
 
-	writel(sleep_cpu_start_bit(s, mpidr), s->cpu_start + CPU_START_SYS);
-	if (s->soc->cpu_start_every_cluster) {
-		unsigned int c;
-
-		for (c = 0; c < s->soc->cpu_clusters; c++)
-			writel(c == cluster ? BIT(core) : 0, s->cpu_start + CPU_START_CLUSTER(c));
-	} else {
-		writel(BIT(core), s->cpu_start + CPU_START_CLUSTER(cluster));
-	}
+	sleep_cpu_start_request(s, mpidr);
 
 	if (!trace)
 		return 0;
@@ -3949,7 +3994,7 @@ static int sleep_cpu_on(u64 mpidr)
 			break;
 		udelay(20);
 	}
-	sleep_cpu_start_words(s, after);
+	sleep_cpu_start_words(s, bank, after);
 	if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm) {
 		u32 p_off = s->soc->cpu_ps_p_offset ?: 0x30;
 		u32 stride = s->soc->cpu_ps_stride ?: 8;
@@ -11259,6 +11304,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	if (s->soc->cpu_die_bit) {
+		s->cpu_start_die1 = apple_sleep_map(dev, "cpu-start-die1");
+		if (IS_ERR(s->cpu_start_die1))
+			return PTR_ERR(s->cpu_start_die1);
+	}
+
 	/* Without the boot object's half, a wake would rerun its boot flow. */
 	ret = apple_sleep_map_mailbox(s);
 	if (ret)
@@ -13392,6 +13443,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8152-sleep", .data = &t8152_sleep_soc },
 	{ .compatible = "apple,t6040-sleep", .data = &t6040_sleep_soc },
 	{ .compatible = "apple,t6050-sleep", .data = &t6050_sleep_soc },
+	{ .compatible = "apple,t6050-ultra-sleep", .data = &t6050_ultra_sleep_soc },
 	{ .compatible = "apple,t6050-max-sleep", .data = &t6050_j716c_sleep_soc },
 	/* Older device trees have only this name */
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
