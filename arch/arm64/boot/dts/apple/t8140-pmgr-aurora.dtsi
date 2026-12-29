@@ -1093,12 +1093,12 @@
 	/*
 	 * The SIO firmware brings up its native SPI and UART DMA shims,
 	 * which sit in those blocks, when it takes its shim table: their
-	 * parent states must be on while it runs.
+	 * parent states must be on while it runs. Keep them on across
+	 * system suspend when SIO is active so sleep can stop it at commit.
 	 */
 	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>;
+	apple,sleep-wakeup-path;
 	status = "okay";
-	/* The sleep reads the SIO's run bit at the commit, so it stays on until then. */
-	apple,always-on;
 };
 
 &ps_fpwm0 {

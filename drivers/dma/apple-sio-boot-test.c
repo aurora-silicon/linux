@@ -874,6 +874,9 @@ static void sio_runtime_suspend_gate_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
 
 	sio->hw = &sio_hw_t8140;
+	KUNIT_EXPECT_TRUE(test, sio_can_runtime_suspend(sio));
+
+	sio->hw = &sio_hw_t8152;
 	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
 
 	/* 3. Without sleep engine reset, runtime suspend is disabled everywhere. */
@@ -883,6 +886,9 @@ static void sio_runtime_suspend_gate_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
 
 	sio->hw = &sio_hw_t6041;
+	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
+
+	sio->hw = &sio_hw_t8140;
 	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
 }
 
