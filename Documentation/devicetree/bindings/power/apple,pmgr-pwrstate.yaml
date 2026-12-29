@@ -32,6 +32,7 @@ allOf:
         apple,force-reset: false
         apple,externally-clocked: false
         apple,consumer-switched: false
+        apple,boot-clkgate-lower: false
   - if:
       properties:
         compatible:
@@ -77,6 +78,18 @@ allOf:
     then:
       required:
         - apple,consumer-switched
+  - if:
+      required:
+        - apple,boot-clkgate-lower
+    then:
+      properties:
+        apple,firmware-owned: false
+        apple,always-on: false
+        apple,auto-managed: false
+        apple,auto-pm: false
+        apple,sleep-retained: false
+        apple,sleep-driver-owned: false
+        apple,inherited-on: false
 
 description: |
   Apple SoCs include PMGR blocks responsible for power management,
@@ -296,6 +309,14 @@ properties:
     description:
       Forces a reset/error recovery of the power control logic when the power
       domain is powered down.
+    type: boolean
+
+  apple,boot-clkgate-lower:
+    description: |
+      Audited unused leaf power domain left in CLKGATE (target and actual 4)
+      by the boot loader that Linux may safely lower to PWRGATE (0) at
+      late_initcall_sync() when no consumer has attached, no enabled device
+      tree consumer references it, and its parent domain is powered on.
     type: boolean
 
 required:
