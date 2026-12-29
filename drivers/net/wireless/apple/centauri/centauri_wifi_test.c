@@ -1675,6 +1675,33 @@ static void centauri_proto_null_default_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, got.join_mode, 2);
 }
 
+/* AWDL may use a channel of the list, but not one for listening or with radar. */
+static void centauri_channel_closed_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	/* 6 GHz channel 149 is another one, and comes first here */
+	wifi->channels[0].band = NL80211_BAND_6GHZ;
+	wifi->channels[0].hw_value = 149;
+	wifi->channels[0].flags = IEEE80211_CHAN_DISABLED;
+	wifi->channels[1].band = NL80211_BAND_5GHZ;
+	wifi->channels[1].hw_value = 149;
+	wifi->channels[2].band = NL80211_BAND_5GHZ;
+	wifi->channels[2].hw_value = 100;
+	wifi->channels[2].flags = IEEE80211_CHAN_RADAR;
+	wifi->channels[3].band = NL80211_BAND_2GHZ;
+	wifi->channels[3].hw_value = 13;
+	wifi->channels[3].flags = IEEE80211_CHAN_NO_IR;
+
+	KUNIT_EXPECT_FALSE(test, centauri_wifi_channel_closed(wifi, 149));
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_channel_closed(wifi, 100));
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_channel_closed(wifi, 13));
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_channel_closed(wifi, 44));
+	wifi->channels[1].flags = IEEE80211_CHAN_DISABLED;
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_channel_closed(wifi, 149));
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -1709,6 +1736,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_tx_inflight_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	KUNIT_CASE(centauri_link_poll_delay_test),
+	KUNIT_CASE(centauri_channel_closed_test),
 	KUNIT_CASE(centauri_wire_coverage_test),
 	KUNIT_CASE_PARAM(centauri_wire_start_test, centauri_wire_gen_params),
 	KUNIT_CASE_PARAM(centauri_wire_scan_test, centauri_wire_gen_params),

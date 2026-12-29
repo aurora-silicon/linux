@@ -853,6 +853,9 @@ pub(crate) struct AuroraGemData {
     /// Bumped before every release or purge of the shmem SG table, so `sg_seek` never reuses an
     /// index over a freed table whose address and entry count a rebuild happened to reuse.
     sg_backing_gen: AtomicU64,
+    /// Latched once any VM unmaps this BO down to zero live mappings, so remapping the same BO at
+    /// a different VA bumps `Vm::alias_epoch` and prevents temporal VA-alias hazards.
+    ever_unmapped: AtomicBool,
 }
 
 // SAFETY: Interior state is immutable, atomic, or owned RAII (`MemReservation`/`UserptrPin`).
@@ -891,6 +894,7 @@ impl gem::DriverObject for AuroraGemData {
             exportable: args.exportable,
             sg_seek <- new_mutex!(shim::SgSeekCache::new()),
             sg_backing_gen: AtomicU64::new(0),
+            ever_unmapped: AtomicBool::new(false),
         })
     }
 
@@ -977,6 +981,16 @@ impl AuroraGemData {
 
     pub(crate) fn is_purged(&self) -> bool {
         self.reservation.purged.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn note_vm_unmapped(&self) {
+        self.ever_unmapped.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn was_ever_unmapped(&self) -> bool {
+        self.ever_unmapped.load(Ordering::Acquire)
     }
 }
 

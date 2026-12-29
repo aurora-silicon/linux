@@ -542,6 +542,8 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 		if (status > 1) {
 			/* An I/O error is not proof of quiescence, even for one frame. */
 			avd_qfw_fail_all(avd);
+			dev_err_ratelimited(avd->dev,
+					    "queue: fatal completion, reset requested\n");
 			failed = true;
 			continue;
 		}

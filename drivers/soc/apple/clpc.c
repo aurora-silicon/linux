@@ -166,7 +166,10 @@ enum apple_clpc_rail {
  * @rail: PMC rail of the DCS and of the fabric
  * @sustain: consecutive busy samples before a cluster in the lower half of
  *	its range, or in the low-power profile, requests a state; 0 or 1 for
- *	the first. A cluster in the upper half asks on its first busy sample.
+ *	the first. Outside the low-power profile, a cluster not covered by
+ *	@e_cluster_max_capacity asks after two consecutive busy samples in the
+ *	third quartile (50-74%) and on its first busy sample in the top quartile
+ *	(75-100%).
  * @map: state of each rail for a busy cluster below 25, 50, 75 and 100
  *	percent of its maximum frequency
  * @e_cluster_max_capacity: opt-in upper bound on DT capacity-dmips-mhz for
@@ -1314,14 +1317,18 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	q = min_t(unsigned int, level / (100 / APPLE_CLPC_LEVELS),
 		  APPLE_CLPC_LEVELS - 1);
 	/*
-	 * cpufreq takes a P-cluster to the upper half of its range for a burst,
-	 * not for background wakeups: such a cluster asks on its first busy
-	 * sample. Lower clocks, low-capacity E-clusters, and the low-power
-	 * profile keep the sustain streak.
+	 * cpufreq takes a P-cluster to the top quartile of its range for a
+	 * heavy burst, not for background wakeups: such a cluster asks on its
+	 * first busy sample. The third quartile (50-74%) still sees brief
+	 * mid-clock wakes that would otherwise hold the rails for HOLD_MS, so
+	 * require two consecutive busy samples (8 ms) there. Lower clocks,
+	 * low-capacity E-clusters, and the low-power profile keep the full
+	 * sustain streak.
 	 */
 	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power)) {
 		if (!low_cap)
-			sustain = min(sustain, 1U);
+			sustain = min(sustain,
+				      q == APPLE_CLPC_LEVELS - 1 ? 1U : 2U);
 	}
 	if (busy < APPLE_CLPC_BUSY_PCT)
 		cl->streak = 0;
@@ -1341,6 +1348,32 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	}
 }
 
+/*
+ * Map a cluster's current frequency to a 0..100 percent level for quartile
+ * selection. Several Apple Silicon clusters have hardware minimum OPPs at or
+ * above 25% of their top frequency (for example T8140 E 816/2424 MHz, T8132 E
+ * 900/2892 MHz, T6040/T6041 E 1020/2592 and P 1260/4512 MHz, and T8152 E
+ * 972/2940 and P/M 1440/4788 MHz), which would otherwise leave quartile 0
+ * unreachable at minimum clock. Treat a cluster running at or below its
+ * hardware minimum OPP (@min_freq = policy->cpuinfo.min_freq) as level 0
+ * (quartile 0), unless it is a single-OPP cluster (@min_freq >= @max_freq) or
+ * a frequency cap (@policy_max = policy->max) pins it to that minimum.
+ */
+static unsigned int apple_clpc_cluster_level(unsigned int cur,
+					     unsigned int min_freq,
+					     unsigned int policy_max,
+					     unsigned int max_freq)
+{
+	if (!max_freq)
+		return 0;
+	if (min_freq && cur <= min_freq &&
+	    min_freq < policy_max && min_freq < max_freq)
+		return 0;
+	if (cur >= max_freq)
+		return 100;
+	return div64_u64((u64)cur * 100, max_freq);
+}
+
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 				      struct apple_clpc_cluster *cl)
 {
@@ -1352,8 +1385,11 @@ static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 	policy = apple_clpc_cluster_policy_get(cl);
 	if (policy) {
 		down_read(&policy->rwsem);
-		if (!policy_is_inactive(policy) && policy->cpuinfo.max_freq)
-			level = READ_ONCE(policy->cur) * 100 / policy->cpuinfo.max_freq;
+		if (!policy_is_inactive(policy))
+			level = apple_clpc_cluster_level(READ_ONCE(policy->cur),
+							 policy->cpuinfo.min_freq,
+							 policy->max,
+							 policy->cpuinfo.max_freq);
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
 	}
@@ -5018,9 +5054,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 };
 
 /*
- * T6040: DCS states 0-5 on rail 0, fabric states 0-2 on rail 1. No cluster
- * runs below a quarter of its maximum (P 1260 of 4512 MHz, E 1020 of
- * 2592 MHz), so the first column only completes the table. A busy cluster
+ * T6040: DCS states 0-5 on rail 0, fabric states 0-2 on rail 1. Both clusters'
+ * minimum OPPs sit above a quarter of their maximum (P 1260 of 4512 MHz, E
+ * 1020 of 2592 MHz), so apple_clpc_cluster_level() maps minimum-clock work to
+ * the first column (DCS 1 / fabric 0) unless capped to min_freq. A busy cluster
  * in the upper half asks for the top states. With the floor held at DCS 5
  * and fabric 2 the CPUs read 237-242 GB/s at 135 ns DRAM latency, against
  * 41 GB/s and 314 ns at 0 and 0. The second column is provisional until the
@@ -5029,7 +5066,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
  * A cluster below half of its range requests only after three busy samples
  * in a row (12 ms). At idle a single busy sample raised the floor about 60 %
  * of the time, from short bursts of background work; three in a row bring
- * that to about 11 %. A cluster in the upper half asks on its first sample.
+ * that to about 11 %. A P-cluster asks after two busy samples in the third
+ * quartile and on its first in the top quartile.
  * GPU demand bypasses the CPU streak and uses the board DT busy-share memory
  * states where present, or the qualified DCS 5 / fabric 2 states otherwise,
  * until publication/in-flight demand ends and HOLD_MS expires. GFX supplier
@@ -5203,17 +5241,19 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
  * T6050 (M5 Pro/Max): DCS states 0-6 on rail 0, fabric states 0-3 on rail 1.
  * The boot loader enables no agent on either rail, so without this floor
  * the DRAM controller and the fabric stay at state 0: CPU memcpy caps at
- * about 34 GB/s on the M5 Pro. A busy cluster in the upper half of its range
- * asks for DCS 5 and fabric 2 on its first busy sample; the lower half needs
- * three in a row (12 ms), as on T6040. macOS's CLPC votes from memory stalls instead, which
+ * about 34 GB/s on the M5 Pro. A busy cluster asks for DCS 5 and fabric 2 on
+ * its first busy sample in the top quartile and after two in a row (8 ms) in
+ * the third quartile; the lower half needs three in a row (12 ms), as on
+ * T6040. macOS's CLPC votes from memory stalls instead, which
  * this driver doesn't see (J714sAP, 26A428: no vote for one CPU-bound thread,
  * DCS 6 and fabric 2 for memcpy); DCS 5 and fabric 2 keep pointer chasing at
  * 110 ns against 300 ns at state 0. Without a DT GPU busy-share ladder, the
  * fallback GPU floor holds DCS 6 and fabric 2 (matching macOS's PMP floor for
  * compute: bandwidth-bound GPU work runs about 11% slower at DCS 5). With the
- * DT ladder, saturated GPU work (>= 800 permille) lifts fabric to 3 (the top
- * T6050 fabric state, validated against @gpu_max) while lighter work stays at
- * fabric 0.
+ * DT ladder, very light work (< 160 permille) stays at DCS 1 / fabric 0,
+ * light-to-medium work (160-799 permille) uses DCS 4 / fabric 2, and
+ * saturated GPU work (>= 800 permille) lifts to DCS 6 / fabric 3 (the top
+ * T6050 fabric state, validated against @gpu_max).
  *
  * Sampling stays on time with no vote held. From a deferrable timer, a CPU
  * that went busy after an idle spell waited for the timer's own CPU to wake,

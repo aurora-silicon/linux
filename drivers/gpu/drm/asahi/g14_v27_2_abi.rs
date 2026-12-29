@@ -107,6 +107,22 @@ impl GrowRequest {
     }
 }
 
+/// Event 7 stops a channel without opening a snapshot recovery round. Only
+/// acknowledge a compute DMKill on our queue, after matching the stopped stamp.
+/// Same DeviceControl record as drm/aurora's encode_recover_channel.
+pub(crate) fn compute_kill_reply(event: [u32; 4], slot: u32, queue: u64) -> Option<[u32; 16]> {
+    const DM_KILL: u32 = 1;
+    const COMPUTE: u32 = 2;
+    const RECOVER_CHANNEL: u32 = 9;
+    let [DM_KILL, COMPUTE, reported, stamp] = event else { return None; };
+    if reported != slot { return None; }
+    let mut record = [0; 16];
+    record[..5].copy_from_slice(&[
+        RECOVER_CHANNEL, COMPUTE, queue as u32, (queue >> 32) as u32, stamp,
+    ]);
+    Some(record)
+}
+
 /// Control-object recovery words (the recovery block G16 and M3 answer in their FirmwareData):
 /// the u64 recovery generation, which growth requests also carry; 0x10 on, the recovery phase
 /// (firmware 1 -> host 2 -> firmware 3 -> host 0); the snapshot of the work the firmware
@@ -160,11 +176,12 @@ pub(crate) enum Stopped {
     Compute(u32),
 }
 
-/// Attribution of one recovery round: every valid snapshot entry must name the same tracked,
-/// unretired work, else the round is ambiguous and the caller fails all work (fail-stop).
+/// A snapshot lists all busy slots. Only the slots blamed by firmware must agree.
+/// Without a firmware attribution, require the entire snapshot to agree as before.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Attribution {
     work: Option<Stopped>,
+    attributed: bool,
     ambiguous: bool,
 }
 
@@ -173,6 +190,15 @@ impl Attribution {
     /// `compute(stamp)` says whether an unretired compute command carries that stamp.
     pub(crate) fn add(&mut self, flags: u32, target: u32, render: Option<[u32; 2]>,
                       compute: impl Fn(u32) -> bool) {
+        // The first attributed entry supersedes any bystanders seen so far.
+        // Once present, only attributed entries can determine the result.
+        let attributed = snapshot_detail(flags).attributed;
+        if attributed && !self.attributed {
+            *self = Self { attributed, ..Self::default() };
+        } else if !attributed && self.attributed {
+            return;
+        }
+
         let as_render = render.is_some_and(|stamps| stamps.contains(&target));
         // A stopped tiler can only be the render pair.
         let as_compute = !stopped_tiler(flags) && compute(target);
@@ -191,7 +217,7 @@ impl Attribution {
         }
     }
 
-    /// The stopped work, if the round named exactly one tracked command.
+    /// The stopped work, if the relevant entries name one tracked command.
     pub(crate) fn result(self) -> Option<Stopped> {
         if self.ambiguous { None } else { self.work }
     }
@@ -350,7 +376,7 @@ pub(crate) enum EventKind {
     Timeout,
     /// 6: a buffer growth request.
     Grow,
-    /// 7: the firmware rejected a channel record.
+    /// 7: the firmware stopped one channel and expects a DeviceControl reply.
     ChannelError,
     /// Anything else (stage flags, statistics): nothing for the host to answer.
     Notification,
@@ -375,14 +401,12 @@ pub(crate) const fn event_kind(kind: u32) -> EventKind {
 /// shared 0xe48-byte 27.2 Globals hold at the same offsets as the M3 and M4 27.2 runtimes write
 /// them (`m3_power_26`, `g16/fw/initdata`), with the 13.5 names: 0x24 relaxed compute kill
 /// timeout (ms), 0x78 command submission enabled, 0x998/0x99c/0x9a0 progress-check intervals
-/// of 3D/TA/compute (firmware polls), 0x9c8 compute context-switch / soft-preempt watchdog
-/// (~4 ms/tick, raised from 40 to 750 / ~3.0 s matching `g16/fw/initdata`), 0x9cc compute kill
-/// / primary recovery watchdog (~4 ms/tick, raised from 50 to 800 / ~3.2 s so legitimate long
-/// compute dispatches complete while real hangs still trigger firmware recovery well before
-/// the 5 s host fail-stop), 0x9b8/0x9bc/0x9c0 the compute back-off words (0x9bc is the G15
-/// layout's `cdm_backoff_timeout`), 0xe28. Left zero, the firmware's progress recovery (armed in
-/// HwDataB) times out TA and compute work that runs past a poll within a second or two. The TA
-/// interval is the 100 polls the M3 runtime uses for long vertex loops (`m3_config`), not 10.
+/// of 3D/TA/compute (firmware polls), 0x9c8/0x9cc compute context-switch and kill
+/// timeouts (raised from 40/50 to 750/800, ~3.0 s / 3.2 s on G14, matching `g16/fw/initdata`),
+/// 0x9b8/0x9bc/0x9c0 compute back-off words (0x9bc is the G15 layout's `cdm_backoff_timeout`),
+/// 0xe28. Left zero, the firmware's progress recovery (armed in HwDataB) times out TA and
+/// compute work that runs past a poll within a second or two. The TA interval is the 100 polls
+/// the M3 runtime uses for long vertex loops (`m3_config`), not 10.
 pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x24, 3000),
     (0x78, 1),
@@ -396,6 +420,24 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x9cc, 800),
     (0xe28, 3),
 ];
+
+/// On G13S with render/compute overlap enabled, the 27.2 compute switch and
+/// kill watchdogs tick in milliseconds; raise them to match drm/aurora's G13
+/// limits so 1.5 s dispatches complete beside drawing while staying below the
+/// 5 s host command timeout.
+pub(crate) const G13_OVERLAP_COMPUTE_WATCHDOG: [(usize, u32); 2] = [
+    (0x9c8, 2500),
+    (0x9cc, 3000),
+];
+
+/// Returns the `(0x9c8, 0x9cc)` compute watchdog pair used for a chip.
+pub(crate) const fn compute_watchdog_limits(overlap: bool) -> (u32, u32) {
+    if overlap {
+        (G13_OVERLAP_COMPUTE_WATCHDOG[0].1, G13_OVERLAP_COMPUTE_WATCHDOG[1].1)
+    } else {
+        (750, 800)
+    }
+}
 
 /// Size of the 27.2 Globals object.
 pub(crate) const GLOBALS_BYTES: usize = 0xe48;
@@ -1781,8 +1823,9 @@ pub(crate) const LAYOUT_G14X: Layout = Layout {
     queue_scheduler: 0x78,
     queue_sentinels: &[0x2c, 0x48, 0x4c],
     scheduler_marker: 0x33,
-    // +0xfe4 is set; +0xfc4, set on T8112, stays clear on T6020.
-    hardware_words: &[(0xfe4, 1), (0xfc4, 0)],
+    // +0xfe4 is set. +0xfc4 (progress recovery) keeps the shared 1: with 0 the firmware saw a
+    // stuck tiler after 101 ms on T6020 and opened no recovery round.
+    hardware_words: &[(0xfe4, 1)],
     render: RENDER_G14X,
     compute: COMPUTE_G14X,
     pmp_agx_vote: true,
@@ -2210,7 +2253,7 @@ mod tests {
                 assert_ne!(offset, 0x1054);
             }
         }
-        assert_eq!(LAYOUT_G14X.hardware_words, &[(0xfe4, 1), (0xfc4, 0)]);
+        assert_eq!(LAYOUT_G14X.hardware_words, &[(0xfe4, 1)]);
         assert!(LAYOUT_G14G.hardware_words.is_empty());
     }
 
@@ -2489,6 +2532,18 @@ mod tests {
     }
 
     #[test]
+    fn compute_kill_only_acknowledges_the_matching_channel() {
+        let reply = |event| compute_kill_reply(event, 3, 0x1234_5678_9abc_def0);
+        let record = reply([1, 2, 3, 0x7900]).unwrap();
+        assert_eq!(&record[..5], &[9, 2, 0x9abc_def0, 0x1234_5678, 0x7900]);
+        assert_eq!(record[5..], [0; 11]);
+        for event in [[0, 2, 3, 0x7900], [2, 2, 3, 0x7900],
+                      [1, 1, 3, 0x7900], [1, 2, 4, 0x7900]] {
+            assert_eq!(reply(event), None);
+        }
+    }
+
+    #[test]
     fn growth_replies_echo_request_identity_and_clear_unused_words() {
         let request = GrowRequest::decode([2, 9, 31, 1, 0x789a_bcde, 0x1234_5678]);
         assert_eq!(request.halt_count, 0x1234_5678_789a_bcde);
@@ -2586,6 +2641,42 @@ mod tests {
         // A stopped tiler that matches no published pair is not pinned on compute.
         let mut a = Attribution::default();
         a.add(0x1f, 0x7a00, None, |s| s == 0x7a00);
+        assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn mixed_snapshot_blames_the_attributed_job_in_either_order() {
+        let pair = Some([0x2156600, 0x3156600]);
+        let compute = |s| s == 0x7a00;
+        for (ta, cdm, expected) in [
+            (0x19, 0x7, Some(Stopped::Compute(0x7a00))),
+            (0x1f, 0x1, Some(Stopped::Render)),
+            (0x19, 0x1, None),
+            (0x1f, 0x7, None),
+        ] {
+            let render = (ta, 0x2156600, pair);
+            let dispatch = (cdm, 0x7a00, None);
+            for entries in [[render, dispatch], [dispatch, render]] {
+                let mut a = Attribution::default();
+                for (flags, stamp, stamps) in entries {
+                    a.add(flags, stamp, stamps, compute);
+                }
+                assert_eq!(a.result(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_mark_replaces_only_unattributed_work() {
+        let mut a = Attribution::default();
+        a.add(0x1, 0x7900, None, |_| true);
+        assert_eq!(a.result(), Some(Stopped::Compute(0x7900)));
+        a.add(0x19, 0x2156600, Some([0x2156600, 0x3156600]), |_| false);
+        assert_eq!(a.result(), None);
+        a.add(0x7, 0x3156600, Some([0x2156600, 0x3156600]), |_| false);
+        assert_eq!(a.result(), Some(Stopped::Render));
+        a.add(0x7, 0x7a00, None, |_| false);
+        a.add(0x1f, 0x2156600, Some([0x2156600, 0x3156600]), |_| false);
         assert_eq!(a.result(), None);
     }
 
@@ -2745,13 +2836,16 @@ mod tests {
         for at in [0x998, 0x99c, 0x9a0] {
             assert!(GLOBALS_PROGRESS.iter().any(|&(o, v)| o == at && v != 0));
         }
-        // DM2 compute progress watchdogs (~4 ms/tick) must allow 1.5 s dispatches while
-        // still recovering before the 5 s host command timeout, matching g16/fw/initdata.
+        // DM2 compute progress watchdogs (~4 ms/tick on G14) keep the existing
+        // 750/800 limits; multi-cluster G13 with overlap overrides to 2500/3000 ms.
         let soft = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9c8).unwrap().1;
         let kill = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9cc).unwrap().1;
         assert_eq!(soft, 750);
         assert_eq!(kill, 800);
         assert!(soft < kill);
+        let g13_soft = G13_OVERLAP_COMPUTE_WATCHDOG.iter().find(|&&(o, _)| o == 0x9c8).unwrap().1;
+        let g13_kill = G13_OVERLAP_COMPUTE_WATCHDOG.iter().find(|&&(o, _)| o == 0x9cc).unwrap().1;
+        assert!(1500 < g13_soft && g13_soft < g13_kill && g13_kill < 5000);
     }
 
     #[test]

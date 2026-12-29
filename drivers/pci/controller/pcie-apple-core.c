@@ -4594,6 +4594,49 @@ static void apple_pcie_adopted_no_clkpm(struct pci_dev *pdev, bool log)
 		pci_info(pdev, "Clock PM off: the host does not handle CLKREQ#\n");
 }
 
+static int apple_pcie_disable_link_state_default(struct pci_dev *pdev, int state)
+{
+	return pci_disable_link_state(pdev, state);
+}
+
+static int (*apple_pcie_disable_link_state_fn)(struct pci_dev *pdev, int state) =
+	apple_pcie_disable_link_state_default;
+
+/*
+ * T8140 retains the bootloader clock policy and has no qualified runtime
+ * ASPM or Clock PM on its radio link. Disable all link power states as soon
+ * as the secondary bus is scanned, before drivers bind or userspace changes
+ * the global ASPM policy (e.g. to powersupersave before a late-bound or
+ * rescanned radio driver attaches).
+ */
+static void apple_pcie_neo_disable_link_pm_dev(struct pci_dev *pdev, bool log)
+{
+	int ret;
+
+	if (!pdev || pci_is_root_bus(pdev->bus) || !pci_is_pcie(pdev))
+		return;
+	ret = apple_pcie_disable_link_state_fn(pdev, PCIE_LINK_STATE_ALL);
+	if (ret == -EINVAL)	/* no ASPM link state on this link */
+		return;
+	if (ret)
+		pci_warn(pdev, "cannot turn link PM off: %d\n", ret);
+	else if (log)
+		pci_info(pdev, "ASPM and Clock PM off: host retains bootloader clocks\n");
+}
+
+static void apple_pcie_neo_disable_link_pm(struct pci_dev *root, bool log)
+{
+	struct pci_dev *ep;
+
+	if (!root || !root->subordinate)
+		return;
+	ep = pci_get_slot(root->subordinate, PCI_DEVFN(0, 0));
+	if (!ep)
+		return;
+	apple_pcie_neo_disable_link_pm_dev(ep, log);
+	pci_dev_put(ep);
+}
+
 static struct apple_pcie_port *apple_pcie_find_adopted_port(struct apple_pcie *pcie,
 							    struct pci_dev *pdev)
 {
@@ -4743,6 +4786,8 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 		mutex_unlock(&pcie->lock);
 		return err;
 	}
+	if (pcie->hw->retain_clocks)
+		apple_pcie_neo_disable_link_pm_dev(pdev, false);
 	mutex_lock(&port->pcie->lock);
 	if (apple_radio_writer_closed(port->pcie)) {
 		mutex_unlock(&port->pcie->lock);
@@ -5361,6 +5406,13 @@ static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 			}
 			break;
 		}
+		if (pcie->hw->retain_clocks) {
+			if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
+				pcie_aspm_remove_cap(pdev,
+						     PCI_EXP_LNKCAP_ASPM_L0S |
+						     PCI_EXP_LNKCAP_ASPM_L1);
+			break;
+		}
 		pm_runtime_get_noresume(&pdev->dev);
 		if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
 			pcie_aspm_remove_cap(pdev, PCI_EXP_LNKCAP_ASPM_L1);
@@ -5375,10 +5427,12 @@ static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 				pcie_aspm_sleep_disable(pdev,
 							PCIE_LINK_STATE_L0S |
 							PCIE_LINK_STATE_L1);
+		} else if (pcie->hw->retain_clocks && !pcie->hw->adopt_link) {
+			apple_pcie_neo_disable_link_pm_dev(pdev, false);
 		}
 		break;
 	case BUS_NOTIFY_DEL_DEVICE:
-		if (pcie->hw->adopt_link)
+		if (pcie->hw->adopt_link || pcie->hw->retain_clocks)
 			break;
 		if (pcie->hw->egpu_max_mrrs && pci_is_pcie(pdev) &&
 		    pci_is_display(pdev)) {
@@ -5650,6 +5704,7 @@ static int apple_pcie_neo_enumerate(struct pci_host_bridge *bridge)
 	 * pci_setup_bridge(). Publish children only after hardware validation.
 	 */
 	pci_scan_child_bus(root->subordinate);
+	apple_pcie_neo_disable_link_pm(root, true);
 	pci_assign_unassigned_bridge_resources(root);
 	ret = apple_pcie_neo_check_memory(root);
 	if (ret) {
@@ -7643,6 +7698,12 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 	return ret;
 }
 
+static bool apple_pcie_needs_pci_notify(const struct apple_pcie *pcie)
+{
+	return pcie->tunnel_cold_init || pcie->hw->adopt_link ||
+	       pcie->hw->retain_clocks;
+}
+
 static int apple_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -7808,7 +7869,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	}
 
 	/* Every function is added after this and removed before devres runs. */
-	if (pcie->tunnel_cold_init || pcie->hw->adopt_link) {
+	if (apple_pcie_needs_pci_notify(pcie)) {
 		pcie->tunnel_pci_nb.notifier_call = apple_pcie_tunnel_pci_notify;
 		ret = bus_register_notifier(&pci_bus_type, &pcie->tunnel_pci_nb);
 		if (ret)
@@ -9567,6 +9628,7 @@ static void apple_pcie_neo_scan_functions(struct pci_dev *root)
 	pci_lock_rescan_remove();
 	if (root->subordinate) {
 		pci_scan_child_bus(root->subordinate);
+		apple_pcie_neo_disable_link_pm(root, false);
 		pci_assign_unassigned_bridge_resources(root);
 		pci_bus_add_devices(root->subordinate);
 	}

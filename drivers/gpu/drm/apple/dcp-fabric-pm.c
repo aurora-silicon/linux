@@ -104,9 +104,9 @@ static bool dcp_pmp_busy_external(struct apple_dcp *dcp)
 			unsigned long flags;
 			enum dcp_fabric_presence_state state;
 
-			spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+			raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 			state = dcp->hdmi_presence.state;
-			spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+			raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 			if (state != DCP_FABRIC_ABSENT)
 				return true;
 		} else if (dcp_hdmi_hpd_value(dcp) != 0) {
