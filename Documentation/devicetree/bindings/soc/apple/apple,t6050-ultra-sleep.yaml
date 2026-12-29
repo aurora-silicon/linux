@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,t6050-ultra-sleep.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T6050 dual-die system sleep controls
+
+maintainers:
+  - Diljit Singh <hey@djdev.me>
+
+description: |
+  Each die has its own CPU start, cluster and power gate registers.
+  The same start bit identifies a different CPU in each bank. All eight
+  display engines are external, with four attached to each die.
+  The unqualified register names refer to die 0. Each die has its
+  own application processor and graphics wake banks. The single-die
+  sleep controller cannot address the second set of registers.
+
+properties:
+  compatible:
+    const: apple,t6050-ultra-sleep
+
+  reg:
+    maxItems: 16
+
+  reg-names:
+    items:
+      - const: cpu-start
+      - const: cpu-start-die1
+      - const: cluster
+      - const: cluster-die1
+      - const: pwrgate
+      - const: pwrgate-die1
+      - const: wake
+      - const: wake-die1
+      - const: wake-gfx
+      - const: wake-gfx-die1
+      - const: ptd
+      - const: ptd-die1
+      - const: pmp-asc
+      - const: pmp-asc-die1
+      - const: gapf
+      - const: gapf-die1
+
+  apple,display-pmgrs:
+    description: Display power manager banks in CPU die order.
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 2
+    maxItems: 2
+    items:
+      maxItems: 1
+
+  apple,memory-pmgrs:
+    description: Memory and fabric power manager banks in CPU die order.
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 2
+    maxItems: 2
+    items:
+      maxItems: 1
+
+  apple,spmi-controllers:
+    description: |
+      PMIC controllers 0 through 4 on the first die, rear and front port
+      controllers, AOP controller, then PMIC controllers 0 through 4 on
+      the second die. The list identifies hardware only. It does not
+      assign bus ownership or specify the order of power transitions.
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 13
+    maxItems: 13
+    items:
+      maxItems: 1
+
+  apple,display-coprocessors:
+    description: External display engines in die and local index order.
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 8
+    maxItems: 8
+    items:
+      maxItems: 1
+
+  apple,wake-enable:
+    description: |
+      Local application processor wake source IDs shared by both dies.
+      A source may be armed only on the die serving its device.
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 64
+    uniqueItems: true
+    items:
+      maximum: 319
+
+  apple,wake-enable-gfx:
+    description: |
+      Local graphics wake source IDs shared by both dies, relative to
+      source 320. Each graphics bank has its own mask.
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 32
+    uniqueItems: true
+    items:
+      maximum: 31
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - apple,display-pmgrs
+  - apple,memory-pmgrs
+  - apple,spmi-controllers
+  - apple,display-coprocessors
+  - apple,wake-enable
+  - apple,wake-enable-gfx
+
+additionalProperties: false
