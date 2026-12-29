@@ -10,7 +10,7 @@ use kernel::{bindings, prelude::*};
 
 use super::{
     copy_str,
-    power::{has_legacy_admac_pds, power_up_with_fallback, ServiceUsers},
+    power::{has_legacy_admac_pds, map_legacy_dma_err, power_up_with_fallback, ServiceUsers},
     protocol::{
         le_u32, le_u64, producer_cursor_matches, producer_position, ProducerReportError,
         LPAI_FRAME_BYTES, LPAI_PERIOD_BYTES, REPORT_MIN_LEN, RING_BYTES,
@@ -391,5 +391,54 @@ mod parser_tests {
         assert!(has_legacy_admac_pds(false, true, true));
         assert!(has_legacy_admac_pds(true, false, true));
         assert!(has_legacy_admac_pds(true, true, false));
+    }
+
+    #[test]
+    fn legacy_dma_enodev_maps_to_timeout_only_on_direct_attempt() {
+        // Legacy DTB direct attempt translates ENODEV -> ETIMEDOUT so
+        // power_up_with_fallback retries once inside with_fabric_raised().
+        assert_eq!(map_legacy_dma_err(ENODEV, true, false), ETIMEDOUT);
+
+        // Raised retry (log_timeout == true) keeps ENODEV so a genuinely
+        // missing DMA channel still logs and fails with ENODEV.
+        assert_eq!(map_legacy_dma_err(ENODEV, true, true), ENODEV);
+
+        // Modern DTBs where aop_audio owns the ADMAC leaf directly never mask
+        // ENODEV as a fabric timeout.
+        assert_eq!(map_legacy_dma_err(ENODEV, false, false), ENODEV);
+        assert_eq!(map_legacy_dma_err(ENODEV, false, true), ENODEV);
+
+        // Non-ENODEV errors are preserved untouched in all modes.
+        for err in [ETIMEDOUT, EPROBE_DEFER, EBUSY, EINVAL, EIO] {
+            for legacy in [false, true] {
+                for log_timeout in [false, true] {
+                    assert_eq!(map_legacy_dma_err(err, legacy, log_timeout), err);
+                }
+            }
+        }
+
+        // End-to-end with power_up_with_fallback: legacy direct ENODEV triggers
+        // one raised retry, and a second ENODEV on that raised retry surfaces.
+        let mut raised = false;
+        let res: Result = power_up_with_fallback(
+            || Err(map_legacy_dma_err(ENODEV, true, false)),
+            || {
+                raised = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(raised);
+
+        let mut raised_fail = false;
+        let res: Result = power_up_with_fallback(
+            || Err(map_legacy_dma_err(ENODEV, true, false)),
+            || {
+                raised_fail = true;
+                Err(map_legacy_dma_err(ENODEV, true, true))
+            },
+        );
+        assert_eq!(res, Err(ENODEV));
+        assert!(raised_fail);
     }
 }

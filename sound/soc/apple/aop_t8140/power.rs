@@ -422,6 +422,28 @@ pub(super) fn power_up_with_fallback<R>(
     }
 }
 
+/// Map a legacy-DTB `dma_request_chan()` error on the direct attempt.
+///
+/// On legacy DTBs where the ADMAC node owns its own leaf power domain
+/// (`legacy_admac_pd == true`), `admac_alloc_chan_resources()` runtime-resumes
+/// that leaf inside `dma_get_slave_channel()`. If the upstream AOP audio fabric
+/// was gated, `apple_pmgr_ps_power_on()` returns `-ETIMEDOUT`, which
+/// `dma_get_slave_channel()` discards by returning `NULL` so
+/// `dma_request_chan()` reports `-ENODEV`.
+///
+/// Translate `ENODEV` to `ETIMEDOUT` on the direct attempt (`!log_timeout`) so
+/// [`power_up_with_fallback`] retries once inside
+/// [`SndSocT8140AopData::with_fabric_raised`]. On the raised retry
+/// (`log_timeout == true`), or when `aop_audio` owns the ADMAC leaf directly,
+/// keep `ENODEV` unchanged so a genuinely missing channel still logs and fails.
+pub(super) fn map_legacy_dma_err(err: Error, legacy_admac_pd: bool, log_timeout: bool) -> Error {
+    if legacy_admac_pd && !log_timeout && err == ENODEV {
+        ETIMEDOUT
+    } else {
+        err
+    }
+}
+
 impl SndSocT8140AopData {
     /// Takes a reference on the low-power microphone's `runn` state,
     /// requesting it for the first holder.
@@ -744,11 +766,22 @@ impl SndSocT8140AopData {
         playback: bool,
         name: &CStr,
     ) -> Result<*mut bindings::dma_chan> {
-        let request = |log_timeout: bool| {
+        let spkr_domains = self.spkr_domains();
+        let (svc, required, admac_pd): (&Service, &[&Option<PowerDomain>], &Option<PowerDomain>) =
+            match (fe, playback) {
+                (0, true) => (&self.cout, &[], &self.pd_base_ns),
+                (0, false) => (&self.cin, &[], &self.pd_base_ns),
+                (1, true) => (&self.spkr, &spkr_domains, &self.pd_leap_ns),
+                (2, false) => (&self.tap, &[], &self.pd_base_ns),
+                _ => return Err(ENODEV),
+            };
+        let legacy_admac_pd = admac_pd.is_none();
+        self.service_acquire_with(svc, required, &[admac_pd], |log_timeout| {
             // SAFETY: the platform device is live and `name` is NUL-terminated.
             from_err_ptr(unsafe {
                 bindings::dma_request_chan(self.dev.as_raw(), name.as_char_ptr())
             })
+            .map_err(|e| map_legacy_dma_err(e, legacy_admac_pd, log_timeout))
             .inspect_err(|e| {
                 if log_timeout || *e != ETIMEDOUT {
                     dev_err!(
@@ -760,19 +793,7 @@ impl SndSocT8140AopData {
                     );
                 }
             })
-        };
-        match (fe, playback) {
-            (0, true) => self.service_acquire_with(&self.cout, &[], &[&self.pd_base_ns], request),
-            (0, false) => self.service_acquire_with(&self.cin, &[], &[&self.pd_base_ns], request),
-            (1, true) => self.service_acquire_with(
-                &self.spkr,
-                &self.spkr_domains(),
-                &[&self.pd_leap_ns],
-                request,
-            ),
-            (2, false) => self.service_acquire_with(&self.tap, &[], &[&self.pd_base_ns], request),
-            _ => Err(ENODEV),
-        }
+        })
     }
 
     /// Balances [`Self::fe_open_chan`] after the front-end DMA channel has
@@ -844,6 +865,7 @@ impl SndSocT8140AopData {
     /// Acquire `hpai` (`pw0 `), power its LEAP and ADMAC leaves, and request
     /// its DMA channel while a cold-open fabric raise is active.
     pub(super) fn hpai_open_chan(&self) -> Result<*mut bindings::dma_chan> {
+        let legacy_admac_pd = self.pd_leap_s.is_none();
         let chan = self.service_acquire_with(
             &self.hpai,
             &self.hpai_domains(),
@@ -854,6 +876,7 @@ impl SndSocT8140AopData {
                 from_err_ptr(unsafe {
                     bindings::dma_request_chan(self.dev.as_raw(), c"hpai".as_char_ptr())
                 })
+                .map_err(|e| map_legacy_dma_err(e, legacy_admac_pd, log_timeout))
                 .inspect_err(|e| {
                     if log_timeout || *e != ETIMEDOUT {
                         dev_err!(self.dev, "hpai: DMA channel unavailable: {:?}\n", e);
