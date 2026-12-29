@@ -12125,7 +12125,7 @@ kunit_test_suites(&brcmf_escan_teardown_suite, &brcmf_ie_parse_suite,
 		  &brcmf_fwsup_roam_suite);
 #endif
 
-#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !defined(MODULE)
+#if IS_ENABLED(CONFIG_BRCMFMAC_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 #include <kunit/test.h>
 
 struct brcmf_ps_nap_test_ctx {
@@ -12155,8 +12155,10 @@ static int brcmf_ps_nap_test_set_dcmd(struct brcmf_pub *drvr, int ifidx,
 		return 0;
 
 	nlen = strnlen(name, len);
+	if (nlen == len)
+		return 0;
 	if (nlen + 1 + sizeof(__le32) <= len)
-		val = le32_to_cpup((const __le32 *)(name + nlen + 1));
+		val = get_unaligned_le32(name + nlen + 1);
 
 	if (!strcmp(name, "bcn_li_dtim") || !strcmp(name, "pm2_bcn_sleep_ret")) {
 		if (!strcmp(name, "bcn_li_dtim") && val > 1)
