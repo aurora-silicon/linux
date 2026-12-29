@@ -1165,7 +1165,7 @@ static int ave_session_cycled(struct ave_ctx *ctx, int (*step)(struct ave_ctx *c
 		mutex_unlock(&ave->hw_lock);
 	}
 	if (ret == -EAGAIN)
-		dev_err(ave->dev, "coprocessor did not power down; cannot restart it\n");
+		dev_err(ave->dev, "coprocessor did not power down\n");
 	return ret;
 }
 

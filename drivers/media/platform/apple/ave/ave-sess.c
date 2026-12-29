@@ -1176,7 +1176,7 @@ void ave_sess_destroy(struct ave_ctx *ctx)
 		if (!sess->mctf_borrowed)
 			ave->failed_count++;
 		sess->failed_next = ave->failed_sessions;
-		ave->failed_sessions = sess;
+		WRITE_ONCE(ave->failed_sessions, sess);
 	} else {
 		ave_sess_free_bufs(ave, sess);
 		kfree(sess);
@@ -1207,7 +1207,7 @@ void ave_sess_reap(struct ave_dev *ave)
 		return;
 	}
 	while ((sess = ave->failed_sessions)) {
-		ave->failed_sessions = sess->failed_next;
+		WRITE_ONCE(ave->failed_sessions, sess->failed_next);
 		ave_sess_free_bufs(ave, sess);
 		kfree(sess);
 		freed = true;
