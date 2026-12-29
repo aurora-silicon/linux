@@ -370,7 +370,7 @@ if '--resume-after-detach' in sys.argv:
 MPRE = r"""
 #define __iomem
 #define MCC_MAX_PLANES 64
-#define MCC_MAX_DCS_CH 8
+#define MCC_MAX_DCS_CH 32
 #define MCC_ALLOC_DISABLE 0x82c
 #define MCC_CACHE_WAYS 0x2800
 #define MCC_CACHE_FLUSH 0x2844
@@ -440,8 +440,13 @@ static int apple_mcc_t8103_slc_on(struct apple_mcc *mcc)
 	return 0;
 }
 static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save) { t8103_lp_calls++; }
-static void apple_mcc_dcs_pg_enable(struct apple_mcc *mcc, bool save) { }
-static void apple_mcc_dcs_pg_restore(struct apple_mcc *mcc) { }
+static unsigned int dcs_pg_restore_calls;
+static unsigned int apple_mcc_dcs_pg_enable(struct apple_mcc *mcc, bool save) { return 0; }
+static void apple_mcc_dcs_pg_restore(struct apple_mcc *mcc)
+{
+	dcs_pg_restore_calls++;
+	mcc->dcs_pg_active = false;
+}
 """
 PMAIN = r"""
 static struct device_node pmcc = { .phandle = 1, .boot = { 2 }, .nboot = 1 };
@@ -571,12 +576,15 @@ int main(void)
 	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
 	assert(!locked);
 
-	/* Flush timeout refuses sleep without powering off ways; all planes checked on wake. */
+	/* T6041 hw flags isolated from T8142/T8152; flush timeout refuses sleep without powering off ways; all planes checked on wake. */
+	assert(apple_mcc_t6041_hw.ways_off && apple_mcc_t6041_hw.dcs_pg && apple_mcc_t6041_hw.dcs_pg_pmgr);
+	assert(apple_mcc_ways_off_hw.ways_off && !apple_mcc_ways_off_hw.dcs_pg && !apple_mcc_ways_off_hw.dcs_pg_pmgr);
 	{
 		static u32 plane_regs[2][0x3000 / 4];
 
 		probe();
-		m.ways_off = apple_mcc_ways_off_hw.ways_off;
+		m.ways_off = apple_mcc_t6041_hw.ways_off;
+		m.dcs_pg_pmgr = apple_mcc_t6041_hw.dcs_pg_pmgr;
 		m.ways = 16;
 		m.nr_planes = 2;
 		m.planes[0] = plane_regs[0];
@@ -602,9 +610,12 @@ int main(void)
 		assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled);
 		assert(set_ways_calls == 2 && last_set_ways == 16);
 
-		/* A flush timeout during boot-DMA detach still turns allocation off for good. */
+		/* A flush timeout during boot-DMA detach still turns allocation off for good; T6041 skips DCS_CTL restore and clears dcs_pg_active. */
 		assert(apple_mcc_boot_scanout_reserve(&pdcp) == 0);
 		probe();
+		m.dcs_pg_pmgr = apple_mcc_t6041_hw.dcs_pg_pmgr;
+		m.dcs_pg_active = true;
+		dcs_pg_restore_calls = 0;
 		m.nr_planes = 2;
 		m.planes[0] = plane_regs[0];
 		m.planes[1] = plane_regs[1];
@@ -613,10 +624,20 @@ int main(void)
 		quiesce_ret = -ETIMEDOUT;
 		detach(&pdcp);
 		assert(!m.enabled && !alloc_on && list_empty(&m.boot_dma.link));
+		assert(dcs_pg_restore_calls == 0 && !m.dcs_pg_active);
 		assert(plane_regs[0][MCC_ALLOC_DISABLE / 4] == 1 && plane_regs[1][MCC_ALLOC_DISABLE / 4] == 1);
 		quiesce_ret = 0;
 		assert(apple_mcc_suspend_noirq(&pdev) == 0 && !m.sleep_disabled);
 		assert(apple_mcc_resume_noirq(&pdev) == 0 && !alloc_on && !m.enabled);
+
+		/* Non-PMGR teardown still calls apple_mcc_dcs_pg_restore(). */
+		assert(apple_mcc_boot_scanout_reserve(&pdcp) == 0);
+		probe();
+		m.dcs_pg_pmgr = false;
+		m.dcs_pg_active = true;
+		dcs_pg_restore_calls = 0;
+		detach(&pdcp);
+		assert(dcs_pg_restore_calls == 1 && !m.dcs_pg_active);
 	}
 	assert(!locked);
 	return 0;
