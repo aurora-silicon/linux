@@ -63,6 +63,8 @@ struct centauri_awdl;
  * cache and is added back at once, so its receive state starts fresh.
  */
 #define CEN_AWDL_PEER_IDLE		(4 * HZ)
+/* Hops to the top master beyond which nobody is followed */
+#define CEN_AWDL_DISTANCE_MAX		10U
 #define CEN_AWDL_IDLE_POLL		(HZ / 2)
 
 /* Over-the-air AWDL action-frame TLV types (u8 type, le16 len, value). */
@@ -234,6 +236,7 @@ struct cen_awdl_rx_peer_info {
 	bool has_election;
 	u8 distance_from_top;
 	u8 top_master[ETH_ALEN];
+	u8 parent[ETH_ALEN];	/* whom the sender follows, itself if nobody */
 	u32 top_master_metric;
 	u32 self_metric;
 	char arpa[CEN_AWDL_ARPA_MAX + 1];
