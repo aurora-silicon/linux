@@ -2594,6 +2594,338 @@ static void dcp_iomfb_rx_ring_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
 }
 
+/*
+ * Verify recv_message_drop releases slow_pending when RTKit drops an overflow
+ * message (e.g. GFP_ATOMIC allocation failure or shutting_down), unblocking
+ * dcp_iomfb_rx_drained() and restoring fast-path ring admission.
+ */
+static void dcp_iomfb_rx_drop_recovery_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iomfb_rx *rx = kunit_kzalloc(test, sizeof(*rx), GFP_KERNEL);
+	struct dcp_iomfb_rx_test_ctx *ctx =
+		kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, rx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp_rtkit_ops.recv_message_drop,
+			    &dcp_recv_msg_drop);
+	KUNIT_EXPECT_PTR_EQ(test, link_report_rtkit_ops.recv_message_drop,
+			    &dcp_recv_msg_drop);
+	KUNIT_EXPECT_PTR_EQ(test, external_h17p_rtkit_ops.recv_message_drop,
+			    &dcp_recv_msg_drop);
+
+	spin_lock_init(&rx->lock);
+	mutex_init(&rx->drain_lock);
+	INIT_WORK(&rx->work, dcp_iomfb_rx_work);
+	rx->deliver = dcp_iomfb_rx_test_batch_stub;
+	rx->dcp = dcp;
+	rx->wq = alloc_ordered_workqueue("dcp-iomfb-rx-drop-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, rx->wq);
+	dcp->iomfb_rx = rx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_iomfb_rx_test_cleanup, rx),
+			0);
+	dcp_iomfb_rx_test_cur = ctx;
+
+	/* Overflow two messages onto RTKit's slow path. */
+	mutex_lock(&rx->drain_lock);
+	for (i = 1; i <= DCP_IOMFB_RX_RING_SIZE; i++)
+		KUNIT_ASSERT_TRUE(test,
+				  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, i));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
+					      DCP_IOMFB_RX_RING_SIZE + 1));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
+					      DCP_IOMFB_RX_RING_SIZE + 2));
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 2U);
+	KUNIT_EXPECT_FALSE(test, dcp_iomfb_rx_drained(dcp));
+
+	/* Non-IOMFB drops must not affect slow_pending. */
+	dcp_recv_msg_drop(dcp, 0x20, 0xdeadbeefULL);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 2U);
+
+	/* First overflow message is dropped (e.g. GFP_ATOMIC failure). */
+	dcp_recv_msg_drop(dcp, IOMFB_ENDPOINT, DCP_IOMFB_RX_RING_SIZE + 1);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 1U);
+	mutex_unlock(&rx->drain_lock);
+
+	/* Ring drains, but surviving second overflow still blocks overtaking. */
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->count, (unsigned int)DCP_IOMFB_RX_RING_SIZE);
+	KUNIT_EXPECT_FALSE(test, dcp_iomfb_rx_drained(dcp));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
+					      DCP_IOMFB_RX_RING_SIZE + 3));
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 2U);
+
+	/* Deliver surviving second overflow, then drop third (e.g. shutting_down). */
+	dcp_recv_msg_timed(dcp, IOMFB_ENDPOINT, DCP_IOMFB_RX_RING_SIZE + 2, 123);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp_iomfb_rx_drained(dcp));
+
+	dcp_recv_msg_drop(dcp, IOMFB_ENDPOINT, DCP_IOMFB_RX_RING_SIZE + 3);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/* Fast path resumes without wedging; extra drop must not underflow. */
+	dcp_recv_msg_drop(dcp, IOMFB_ENDPOINT, 0);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
+					     DCP_IOMFB_RX_RING_SIZE + 4));
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+	KUNIT_ASSERT_EQ(test, ctx->count, DCP_IOMFB_RX_RING_SIZE + 2U);
+	KUNIT_EXPECT_EQ(test, ctx->msgs[DCP_IOMFB_RX_RING_SIZE],
+			(u64)(DCP_IOMFB_RX_RING_SIZE + 2));
+	KUNIT_EXPECT_EQ(test, ctx->msgs[DCP_IOMFB_RX_RING_SIZE + 1],
+			(u64)(DCP_IOMFB_RX_RING_SIZE + 4));
+}
+
+struct dcp_sleep_stop_test_ctx {
+	struct apple_dcp *dcp;
+	void __iomem *control;
+	int idle_ret;
+	bool idle_inject_word;
+	u64 idle_word;
+	bool mbox_off_inject_word;
+	u64 mbox_off_word;
+	bool mbox_off_crashes;
+	bool mbox_off_stage_ring;
+	u64 staged_word;
+	bool hw_crashed;
+	unsigned int idle_calls;
+	unsigned int mbox_off_calls;
+	unsigned int delivered;
+	unsigned int post_halt_deliveries;
+	u64 msgs[8];
+};
+
+static struct dcp_sleep_stop_test_ctx *dcp_sleep_stop_test_cur;
+
+static void dcp_sleep_stop_test_deliver(struct apple_dcp *dcp,
+					const struct dcp_iomfb_rx_entry *entries,
+					unsigned int count)
+{
+	struct dcp_sleep_stop_test_ctx *sctx = dcp_sleep_stop_test_cur;
+	bool halted;
+	unsigned int i;
+
+	if (!sctx)
+		return;
+	halted = !(readl(sctx->control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+	for (i = 0; i < count; i++) {
+		if (halted)
+			sctx->post_halt_deliveries++;
+		if (sctx->delivered < ARRAY_SIZE(sctx->msgs))
+			sctx->msgs[sctx->delivered] = entries[i].msg;
+		sctx->delivered++;
+	}
+}
+
+static int dcp_sleep_stop_idle_stub(struct apple_dcp *dcp)
+{
+	struct dcp_sleep_stop_test_ctx *sctx = dcp_sleep_stop_test_cur;
+
+	sctx->idle_calls++;
+	if (sctx->idle_ret)
+		return sctx->idle_ret;
+	if (sctx->idle_inject_word)
+		dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, sctx->idle_word);
+	return 0;
+}
+
+static void dcp_sleep_stop_mbox_off_stub(struct apple_dcp *dcp)
+{
+	struct dcp_sleep_stop_test_ctx *sctx = dcp_sleep_stop_test_cur;
+
+	sctx->mbox_off_calls++;
+	if (sctx->mbox_off_inject_word)
+		dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, sctx->mbox_off_word);
+	if (sctx->mbox_off_crashes)
+		sctx->hw_crashed = true;
+	if (sctx->mbox_off_stage_ring) {
+		struct dcp_iomfb_rx *rx = dcp->iomfb_rx;
+		unsigned long flags;
+
+		spin_lock_irqsave(&rx->lock, flags);
+		rx->ring[0].msg = sctx->staged_word;
+		rx->head = 0;
+		rx->count = 1;
+		rx->slow_pending = 1;
+		spin_unlock_irqrestore(&rx->lock, flags);
+	}
+}
+
+static bool dcp_sleep_stop_is_crashed_stub(struct apple_dcp *dcp)
+{
+	struct dcp_sleep_stop_test_ctx *sctx = dcp_sleep_stop_test_cur;
+
+	return sctx && sctx->hw_crashed;
+}
+
+static void dcp_sleep_stop_test_cleanup(void *data)
+{
+	dcp_sleep_stop_test_cur = NULL;
+}
+
+/*
+ * Verify dcp_rtkit_sleep_stop() drains buffered IOMFB words before clearing
+ * APPLE_DCP_COPROC_CPU_CONTROL_RUN and never dispatches queued words once
+ * DCP is halted or crashed.
+ */
+static void dcp_rtkit_sleep_stop_no_post_halt_rx_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "dcp-sleep-stop-test");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iomfb_rx *rx = kunit_kzalloc(test, sizeof(*rx), GFP_KERNEL);
+	struct dcp_sleep_stop_test_ctx *sctx =
+		kunit_kzalloc(test, sizeof(*sctx), GFP_KERNEL);
+	void __iomem *coproc_reg =
+		(void __iomem *)kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	void __iomem *control;
+	void __iomem *status;
+	unsigned long flags;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, rx);
+	KUNIT_ASSERT_NOT_NULL(test, sctx);
+	KUNIT_ASSERT_NOT_NULL(test, coproc_reg);
+
+	dcp->dev = dev;
+	dcp->coproc_reg = coproc_reg;
+	control = coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	status = coproc_reg + APPLE_DCP_COPROC_CPU_STATUS;
+	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	writel(APPLE_DCP_COPROC_CPU_STATUS_STOPPED |
+	       APPLE_DCP_COPROC_CPU_STATUS_IDLE, status);
+
+	spin_lock_init(&rx->lock);
+	mutex_init(&rx->drain_lock);
+	INIT_WORK(&rx->work, dcp_iomfb_rx_work);
+	rx->deliver = dcp_sleep_stop_test_deliver;
+	rx->dcp = dcp;
+	rx->wq = alloc_ordered_workqueue("dcp-sleep-stop-rx-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, rx->wq);
+	dcp->iomfb_rx = rx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_iomfb_rx_test_cleanup, rx),
+			0);
+
+	sctx->dcp = dcp;
+	sctx->control = control;
+	dcp_sleep_stop_test_cur = sctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_sleep_stop_test_cleanup,
+						  NULL),
+			0);
+
+	kunit_activate_static_stub(test, dcp_rtkit_idle,
+				   dcp_sleep_stop_idle_stub);
+	kunit_activate_static_stub(test, dcp_rtkit_hw_mailbox_off,
+				   dcp_sleep_stop_mbox_off_stub);
+	kunit_activate_static_stub(test, dcp_rtkit_hw_is_crashed,
+				   dcp_sleep_stop_is_crashed_stub);
+
+	/*
+	 * Orderly stop: pre-queued words and words arriving during idle or
+	 * before mailbox-off are all dispatched while RUN is still set, then
+	 * RUN is cleared with zero post-halt dispatches and ring left open.
+	 */
+	KUNIT_ASSERT_TRUE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 0x101));
+	sctx->idle_inject_word = true;
+	sctx->idle_word = 0x102;
+	sctx->mbox_off_inject_word = true;
+	sctx->mbox_off_word = 0x103;
+	KUNIT_EXPECT_EQ(test, dcp_rtkit_sleep_stop(dcp, control), 0);
+	KUNIT_EXPECT_EQ(test, readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+			0U);
+	KUNIT_EXPECT_EQ(test, sctx->idle_calls, 1U);
+	KUNIT_EXPECT_EQ(test, sctx->mbox_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, sctx->post_halt_deliveries, 0U);
+	KUNIT_ASSERT_EQ(test, sctx->delivered, 3U);
+	KUNIT_EXPECT_EQ(test, sctx->msgs[0], 0x101ULL);
+	KUNIT_EXPECT_EQ(test, sctx->msgs[1], 0x102ULL);
+	KUNIT_EXPECT_EQ(test, sctx->msgs[2], 0x103ULL);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+	KUNIT_EXPECT_FALSE(test, rx->closed);
+
+	/*
+	 * Already-halted stop (RUN already cleared): buffered words must be
+	 * discarded cleanly instead of dispatched into IOMFB.
+	 */
+	sctx->idle_inject_word = false;
+	sctx->mbox_off_inject_word = false;
+	sctx->mbox_off_stage_ring = true;
+	sctx->staged_word = 0x201;
+	sctx->delivered = 0;
+	sctx->post_halt_deliveries = 0;
+	writel(0, control);
+	KUNIT_EXPECT_EQ(test, dcp_rtkit_sleep_stop(dcp, control), 0);
+	KUNIT_EXPECT_EQ(test, sctx->delivered, 0U);
+	KUNIT_EXPECT_EQ(test, sctx->post_halt_deliveries, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/*
+	 * Crash detected during mailbox-off: buffered words are discarded
+	 * before RUN is cleared.
+	 */
+	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	sctx->mbox_off_crashes = true;
+	sctx->staged_word = 0x202;
+	KUNIT_EXPECT_EQ(test, dcp_rtkit_sleep_stop(dcp, control), 0);
+	KUNIT_EXPECT_EQ(test, readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+			0U);
+	KUNIT_EXPECT_EQ(test, sctx->delivered, 0U);
+	KUNIT_EXPECT_EQ(test, sctx->post_halt_deliveries, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/*
+	 * Direct dcp_rtkit_mailbox_off() on an already-halted DCP discards
+	 * buffered ring words even when crashed flags are clear.
+	 */
+	sctx->hw_crashed = false;
+	sctx->mbox_off_crashes = false;
+	sctx->mbox_off_stage_ring = false;
+	writel(0, control);
+	spin_lock_irqsave(&rx->lock, flags);
+	rx->ring[0].msg = 0x203;
+	rx->head = 0;
+	rx->count = 1;
+	rx->slow_pending = 1;
+	spin_unlock_irqrestore(&rx->lock, flags);
+	dcp_rtkit_mailbox_off(dcp);
+	KUNIT_EXPECT_EQ(test, sctx->delivered, 0U);
+	KUNIT_EXPECT_EQ(test, sctx->post_halt_deliveries, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/*
+	 * Idle refusal returns the error without detaching mailbox RX or
+	 * clearing RUN, leaving early RX live.
+	 */
+	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	sctx->idle_ret = -ETIMEDOUT;
+	sctx->mbox_off_calls = 0;
+	KUNIT_EXPECT_EQ(test, dcp_rtkit_sleep_stop(dcp, control), -ETIMEDOUT);
+	KUNIT_EXPECT_NE(test, readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+			0U);
+	KUNIT_EXPECT_EQ(test, sctx->mbox_off_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 0x301));
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_EQ(test, sctx->post_halt_deliveries, 0U);
+	KUNIT_ASSERT_EQ(test, sctx->delivered, 1U);
+	KUNIT_EXPECT_EQ(test, sctx->msgs[0], 0x301ULL);
+}
+
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 struct dcp_v27_rx_busy_stub_ctx {
 	struct apple_dcp *dcp;
@@ -2806,6 +3138,8 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
 	KUNIT_CASE(dcp_ext_idle_fixed_phy_balance),
 	KUNIT_CASE(dcp_iomfb_rx_ring_test),
+	KUNIT_CASE(dcp_iomfb_rx_drop_recovery_test),
+	KUNIT_CASE(dcp_rtkit_sleep_stop_no_post_halt_rx_test),
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_v27_late_iomfb_rx_busy_test),
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),

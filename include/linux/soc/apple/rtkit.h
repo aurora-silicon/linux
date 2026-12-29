@@ -118,6 +118,13 @@ struct apple_rtkit_inherited_buffer {
  *                 sends it on the same endpoint through the polled echo
  *                 queue (or hands it off to the acknowledgment worker when
  *                 polling ends).
+ * @recv_message_drop:
+ *                 Optional callback invoked when an application-endpoint
+ *                 message that was not handled by recv_message_early is
+ *                 dropped before recv_message or recv_message_timed runs
+ *                 (for example, on GFP_ATOMIC work-item allocation failure
+ *                 or while RTKit is shutting down). May be called from
+ *                 atomic or process context.
  * @shmem_setup:   Setup shared memory buffer. A nonzero input iova requests a
  *                 mapping of firmware-owned memory; validate the ownership
  *                 before mapping it. Otherwise allocate a Linux-owned buffer.
@@ -148,6 +155,7 @@ struct apple_rtkit_ops {
 	void (*recv_message_timed)(void *cookie, u8 endpoint, u64 message, u64 received_ns);
 	bool (*recv_message_early)(void *cookie, u8 endpoint, u64 message);
 	bool (*polled_ack)(void *cookie, u8 endpoint, u64 message, u64 *reply);
+	void (*recv_message_drop)(void *cookie, u8 endpoint, u64 message);
 	int (*shmem_setup)(void *cookie, struct apple_rtkit_shmem *bfr);
 	int (*shmem_setup_ep)(void *cookie, u8 endpoint, struct apple_rtkit_shmem *bfr);
 	void (*shmem_destroy)(void *cookie, struct apple_rtkit_shmem *bfr);

@@ -249,6 +249,7 @@ impl<T: Operations> RtKit<T> {
         recv_message_timed: None,
         recv_message_early: Some(recv_message_early_callback::<T>),
         polled_ack: None,
+        recv_message_drop: None,
         shmem_setup: if T::HAS_SHMEM_ALLOC || T::HAS_SHMEM_MAP {
             Some(shmem_setup_callback::<T>)
         } else {

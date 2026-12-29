@@ -1056,7 +1056,7 @@ static bool dcp_hib_tx_gated(const struct apple_dcp *d) { (void)d; return false;
 static bool dcp_is_ext26(const struct apple_dcp *d) { (void)d; return false; }
 static void dcp_iomfb_rx_deliver_slow(struct apple_dcp *d, u64 m, u64 ns) { (void)d; (void)m; (void)ns; }
 struct afk_receive_message_work { struct apple_dcp_afkep *ep; u64 message; struct work_struct work; };
-struct apple_rtkit_ops { void (*recv_message)(void *,u8,u64); void (*recv_message_timed)(void *,u8,u64,u64); };
+struct apple_rtkit_ops { void (*recv_message)(void *,u8,u64); void (*recv_message_timed)(void *,u8,u64,u64); void (*recv_message_drop)(void *,u8,u64); };
 struct apple_rtkit { bool shutting_down, sync_syslog_ack, pmp_registry_v2; const struct apple_rtkit_ops *ops; void *cookie,*dev;
     /* Messages a firmware sleep holds and the RX jobs it counts; none are held here. */
     struct { bool tracked; int error; atomic_t jobs; } m5_saved; atomic_t v27_jobs; };

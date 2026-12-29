@@ -1568,6 +1568,9 @@ static void apple_rtkit_rx_dispatch(struct apple_rtkit *rtk, u8 ep, u64 msg,
 			dev_err(rtk->dev, "message retained at teardown: ep=%u msg=%#llx\n",
 				ep, msg);
 		}
+		if (ep >= APPLE_RTKIT_APP_ENDPOINT_START &&
+		    rtk->ops->recv_message_drop)
+			rtk->ops->recv_message_drop(rtk->cookie, ep, msg);
 		return;
 	}
 
@@ -1782,6 +1785,14 @@ static void apple_rtkit_set_rx_locked(struct apple_rtkit *rtk,
 	raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 }
 
+static struct apple_rtkit_rx_work *apple_rtkit_alloc_rx_work(void)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_alloc_rx_work);
+#endif
+	return kzalloc_obj(struct apple_rtkit_rx_work, GFP_ATOMIC);
+}
+
 void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 		    void *cookie)
 {
@@ -1844,10 +1855,13 @@ void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 	    rtk->ops->recv_message_early(rtk->cookie, ep, msg.msg0))
 		return;
 
-	work = kzalloc_obj(*work, GFP_ATOMIC);
+	work = apple_rtkit_alloc_rx_work();
 	if (!work) {
 		if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
 			WRITE_ONCE(rtk->v27_rx_failed, true);
+		if (ep >= APPLE_RTKIT_APP_ENDPOINT_START &&
+		    rtk->ops->recv_message_drop)
+			rtk->ops->recv_message_drop(rtk->cookie, ep, msg.msg0);
 		return;
 	}
 

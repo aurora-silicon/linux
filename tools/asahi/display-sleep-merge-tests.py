@@ -224,7 +224,7 @@ typedef uint8_t u8; typedef uint64_t u64;
 #define APPLE_RTKIT_EP_OSLOG 6
 #define APPLE_RTKIT_APP_ENDPOINT_START 0x20
 struct work_struct { int unused; };
-struct apple_rtkit_ops { void (*recv_message)(void *,u8,u64); void (*recv_message_timed)(void *,u8,u64,u64); };
+struct apple_rtkit_ops { void (*recv_message)(void *,u8,u64); void (*recv_message_timed)(void *,u8,u64,u64); void (*recv_message_drop)(void *,u8,u64); };
 struct apple_rtkit { bool shutting_down,sync_syslog_ack,pmp_registry_v2; void *cookie,*dev; const struct apple_rtkit_ops *ops; struct { bool tracked; int error,jobs; } m5_saved; int v27_jobs; };
 struct apple_rtkit_rx_work { struct apple_rtkit *rtk; u8 ep; u64 msg,received_ns; struct work_struct work; };
 static int frees,timed,legacy,clock_calls; static u64 observed;

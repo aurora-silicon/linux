@@ -2479,24 +2479,80 @@ void dcp_rtkit_flush_rx(struct apple_dcp *dcp)
 	dcp_iomfb_rx_flush(dcp);
 }
 
+static int dcp_rtkit_idle(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_rtkit_idle, dcp);
+	return apple_rtkit_idle(dcp->rtk);
+}
+
+static void dcp_rtkit_hw_mailbox_off(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_rtkit_hw_mailbox_off, dcp);
+	apple_rtkit_mailbox_off(dcp->rtk);
+}
+
+static bool dcp_rtkit_hw_is_crashed(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_rtkit_hw_is_crashed, dcp);
+	return dcp->rtk && apple_rtkit_is_crashed(dcp->rtk);
+}
+
+static bool dcp_iomfb_rx_should_discard(struct apple_dcp *dcp)
+{
+	if (READ_ONCE(dcp->crashed) || dcp_rtkit_hw_is_crashed(dcp))
+		return true;
+	if (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||
+	    dcp->dpms_powered_off || dcp->ext_idle_domains_off)
+		return true;
+	if (!IS_ERR_OR_NULL(dcp->coproc_reg) &&
+	    (!dcp_coproc_reg_readable(dcp) ||
+	     !(readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
+	       APPLE_DCP_COPROC_CPU_CONTROL_RUN)))
+		return true;
+	return false;
+}
+
 void dcp_rtkit_mailbox_off(struct apple_dcp *dcp)
 {
-	bool crashed = READ_ONCE(dcp->crashed) ||
-		       (dcp->rtk && apple_rtkit_is_crashed(dcp->rtk));
-
-	apple_rtkit_mailbox_off(dcp->rtk);
-	dcp_iomfb_rx_quiesce(dcp, crashed);
+	dcp_rtkit_hw_mailbox_off(dcp);
+	dcp_iomfb_rx_quiesce(dcp, dcp_iomfb_rx_should_discard(dcp));
 }
 
 int dcp_rtkit_sleep_stop(struct apple_dcp *dcp, void __iomem *control)
 {
+	const u32 down = APPLE_DCP_COPROC_CPU_STATUS_STOPPED |
+			 APPLE_DCP_COPROC_CPU_STATUS_IDLE;
+	bool halted;
+	u32 status;
 	int ret;
 
 	dcp_iomfb_rx_flush(dcp);
-	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
-	if (!ret)
-		dcp_iomfb_rx_quiesce(dcp, false);
-	return ret;
+	ret = dcp_rtkit_idle(dcp);
+	if (ret)
+		return ret;
+
+	ret = readl_poll_timeout(control + (APPLE_DCP_COPROC_CPU_STATUS -
+					    APPLE_DCP_COPROC_CPU_CONTROL),
+				 status, (status & down) == down, 100, 5000);
+	/* Both idles took, so it doesn't run on: stop it as if the status had shown it. */
+	if (ret)
+		dev_warn(dcp->dev, "RTKit: idle, but not stopped: status %#x\n",
+			 status);
+
+	/*
+	 * Detach mailbox RX and quiesce the IOMFB ring before clearing RUN so
+	 * buffered words are flushed while DCP is still live and nothing is
+	 * dispatched into IOMFB once the coprocessor is halted.
+	 */
+	dcp_rtkit_hw_mailbox_off(dcp);
+	halted = !(readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+	dcp_iomfb_rx_quiesce(dcp, halted || dcp_iomfb_rx_should_discard(dcp));
+
+	/* Twice, each time from what it reads back. */
+	writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+
+	return 0;
 }
 
 static void dcp_iomfb_rx_destroy(void *data)
@@ -2608,6 +2664,21 @@ static bool dcp_recv_msg_early(void *cookie, u8 endpoint, u64 message)
 	queue_work(rx->wq, &rx->work);
 	spin_unlock_irqrestore(&rx->lock, flags);
 	return true;
+}
+
+static void dcp_recv_msg_drop(void *cookie, u8 endpoint, u64 message)
+{
+	struct apple_dcp *dcp = cookie;
+	struct dcp_iomfb_rx *rx = dcp->iomfb_rx;
+	unsigned long flags;
+
+	if (endpoint != IOMFB_ENDPOINT || !rx)
+		return;
+
+	spin_lock_irqsave(&rx->lock, flags);
+	if (rx->slow_pending)
+		rx->slow_pending--;
+	spin_unlock_irqrestore(&rx->lock, flags);
 }
 
 static void __dcp_recv_msg(void *cookie, u8 endpoint, u64 message,
@@ -3056,6 +3127,7 @@ struct apple_rtkit_ops dcp_rtkit_ops = {
 	.crashed = dcp_rtk_crashed,
 	.recv_message = dcp_recv_msg,
 	.recv_message_early = dcp_recv_msg_early,
+	.recv_message_drop = dcp_recv_msg_drop,
 	.recv_message_timed = dcp_recv_msg_timed,
 	.shmem_setup = dcp_rtk_shmem_setup,
 	.shmem_destroy = dcp_rtk_shmem_destroy,
@@ -3067,6 +3139,7 @@ static const struct apple_rtkit_ops link_report_rtkit_ops = {
 	.crashed = dcp_rtk_crashed,
 	.recv_message = dcp_recv_msg,
 	.recv_message_early = dcp_recv_msg_early,
+	.recv_message_drop = dcp_recv_msg_drop,
 	.shmem_setup = dcp_rtk_shmem_setup,
 	.shmem_destroy = dcp_rtk_shmem_destroy,
 };
@@ -3077,6 +3150,7 @@ static const struct apple_rtkit_ops external_h17p_rtkit_ops = {
 	.crashed = dcp_rtk_crashed,
 	.recv_message = dcp_recv_msg,
 	.recv_message_early = dcp_recv_msg_early,
+	.recv_message_drop = dcp_recv_msg_drop,
 	.recv_message_timed = dcp_recv_msg_timed,
 	.shmem_setup = dcp_rtk_shmem_setup,
 	.shmem_destroy = dcp_rtk_shmem_destroy,

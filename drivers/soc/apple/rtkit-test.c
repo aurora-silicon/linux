@@ -58,6 +58,12 @@ struct rtk_test_ctx {
 	u8 recv_ep;
 	u64 recv_msg;
 
+	bool early_accept;
+	unsigned int n_early;
+	unsigned int n_drop;
+	u8 drop_ep;
+	u64 drop_msg;
+
 	int send_ret;
 	u8 ioreport_fill;
 	void (*on_send)(struct rtk_test_ctx *ctx, u8 ep, u64 message);
@@ -165,6 +171,28 @@ static void rtk_test_recv(void *cookie, u8 endpoint, u64 message)
 	ctx->n_recv++;
 	ctx->recv_ep = endpoint;
 	ctx->recv_msg = message;
+}
+
+static bool rtk_test_recv_early(void *cookie, u8 endpoint, u64 message)
+{
+	struct rtk_test_ctx *ctx = cookie;
+
+	ctx->n_early++;
+	return ctx->early_accept;
+}
+
+static void rtk_test_recv_drop(void *cookie, u8 endpoint, u64 message)
+{
+	struct rtk_test_ctx *ctx = cookie;
+
+	ctx->n_drop++;
+	ctx->drop_ep = endpoint;
+	ctx->drop_msg = message;
+}
+
+static struct apple_rtkit_rx_work *rtk_test_alloc_rx_work_fail(void)
+{
+	return NULL;
 }
 
 static int rtk_test_init(struct kunit *test)
@@ -2965,6 +2993,67 @@ static void rtk_test_saved_idle_timeout(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rtk->m5_saved.ap_pending);
 }
 
+/*
+ * When an app-endpoint message falls back from recv_message_early and is then
+ * dropped on GFP_ATOMIC allocation failure or during shutting_down teardown,
+ * RTKit notifies recv_message_drop so clients can release slow-path accounting.
+ */
+static void rtk_test_recv_message_drop(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	struct apple_mbox_msg app_msg = {
+		.msg0 = 0x11223344ULL,
+		.msg1 = 0x22,
+	};
+	struct apple_mbox_msg sys_msg = {
+		.msg0 = 0x55667788ULL,
+		.msg1 = APPLE_RTKIT_EP_MGMT,
+	};
+
+	ctx->ops.recv_message_early = rtk_test_recv_early;
+	ctx->ops.recv_message_drop = rtk_test_recv_drop;
+	__set_bit(app_msg.msg1, rtk->endpoints);
+	__set_bit(sys_msg.msg1, rtk->endpoints);
+
+	kunit_activate_static_stub(test, apple_rtkit_alloc_rx_work,
+				   rtk_test_alloc_rx_work_fail);
+
+	/* Early fallback + GFP_ATOMIC alloc failure invokes recv_message_drop. */
+	ctx->early_accept = false;
+	apple_rtkit_rx(&ctx->mbox, app_msg, rtk);
+	KUNIT_EXPECT_EQ(test, ctx->n_early, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->n_drop, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->drop_ep, (u8)0x22);
+	KUNIT_EXPECT_EQ(test, ctx->drop_msg, 0x11223344ULL);
+	KUNIT_EXPECT_EQ(test, ctx->n_recv, 0U);
+	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(rtk->v27_rx_failed));
+
+	/* Message handled by recv_message_early does not trigger drop. */
+	ctx->early_accept = true;
+	apple_rtkit_rx(&ctx->mbox, app_msg, rtk);
+	KUNIT_EXPECT_EQ(test, ctx->n_early, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->n_drop, 1U);
+
+	/* System endpoints never invoke recv_message_drop. */
+	apple_rtkit_rx(&ctx->mbox, sys_msg, rtk);
+	KUNIT_EXPECT_EQ(test, ctx->n_early, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->n_drop, 1U);
+
+	/* Queued app-endpoint message skipped during shutting_down invokes drop. */
+	WRITE_ONCE(rtk->shutting_down, true);
+	apple_rtkit_rx_dispatch(rtk, 0x22, 0x99aabbccULL, false, 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_drop, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->drop_ep, (u8)0x22);
+	KUNIT_EXPECT_EQ(test, ctx->drop_msg, 0x99aabbccULL);
+	KUNIT_EXPECT_EQ(test, ctx->n_recv, 0U);
+
+	/* System endpoint skipped during shutting_down does not invoke drop. */
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_SYSLOG, 0x1234ULL, false, 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_drop, 2U);
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_ans_managed_idle_pair),
 	KUNIT_CASE(rtk_test_ans_managed_stale),
@@ -3044,6 +3133,7 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_saved_idle_log_word),
 	KUNIT_CASE(rtk_test_saved_idle_event_log_word),
 	KUNIT_CASE(rtk_test_saved_idle_timeout),
+	KUNIT_CASE(rtk_test_recv_message_drop),
 	{}
 };
 
