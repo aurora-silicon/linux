@@ -870,7 +870,7 @@
 				 * 800 permille; top column uses T6050's top DCS 6 / fabric 3
 				 * states.
 				 */
-				apple,gpu-busy-memory-states = <1 2 4 6>, <0 0 0 3>;
+				apple,gpu-busy-memory-states = <1 4 4 6>, <0 2 2 3>;
 				apple,gpu-busy-permille = <160 500 800>;
 			};
 		};
