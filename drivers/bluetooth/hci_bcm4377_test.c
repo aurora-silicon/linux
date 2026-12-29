@@ -2546,8 +2546,8 @@ static void bcm4377_s2idle_d3hot_guards_and_rollback_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
 	bcm4377->dma_window_base = 0;
 
-	/* Chips without pci_d3_sleep (BCM4378) skip direct D3hot in __bcm4377_suspend(). */
-	bcm4377->hw = &bcm4377_hw_variants[BCM4378];
+	/* Chips without pci_d3_sleep (BCM4377) skip direct D3hot in __bcm4377_suspend(). */
+	bcm4377->hw = &bcm4377_hw_variants[BCM4377];
 	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
 	KUNIT_EXPECT_TRUE(test, bcm4377->quiesced);
 	KUNIT_EXPECT_FALSE(test, pdev->state_saved);
@@ -2555,6 +2555,36 @@ static void bcm4377_s2idle_d3hot_guards_and_rollback_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
 	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
 	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+
+	/*
+	 * BCM4378 (pci_d3_sleep=true, s2idle_d3hot_open_rings=false):
+	 * powered off enters direct D3hot, while powered on with wakeup
+	 * disabled skips direct D3hot to avoid open-ring resume timeouts.
+	 */
+	bcm4377->hw = &bcm4377_hw_variants[BCM4378];
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_TRUE(test, pdev->state_saved);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D3hot);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_TRUE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_ASSERT_EQ(test, pci_set_power_state(pdev, PCI_D0), 0);
+	pci_restore_state(pdev);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+
+	set_bit(HCI_UP, &bcm4377->hdev->flags);
+	pdev->dev.power.wakeup = NULL;
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, pdev->state_saved);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+	clear_bit(HCI_UP, &bcm4377->hdev->flags);
+	pdev->dev.power.wakeup = &ws;
 	bcm4377->hw = &bcm4377_hw_variants[BCM4388];
 
 	/*

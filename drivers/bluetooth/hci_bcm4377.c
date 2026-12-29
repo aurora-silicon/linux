@@ -4187,6 +4187,8 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 	    !pm_suspend_via_firmware() &&
 	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 	    bcm4377->hw && bcm4377->hw->pci_d3_sleep &&
+	    (!bcm4377->hdev || !hdev_is_powered(bcm4377->hdev) ||
+	     bcm4377->hw->s2idle_d3hot_open_rings) &&
 	    !bcm4377->dma_window_base &&
 	    !pm_runtime_suspended(dev) && bcm4377_mmio_ready(pdev)) {
 		/*

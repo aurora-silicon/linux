@@ -550,9 +550,12 @@ int main(int argc,char **argv) {
 	case 72:
 		/*
 		 * In s2idle with power/wakeup enabled and zero wake-allowed peers:
-		 * - Chips without pci_d3_sleep / s2idle_d3hot_open_rings (BCM4378)
-		 *   keep D0 when powered on, and quiesce BAR0 without direct D3hot
-		 *   in __bcm4377_suspend() when powered off.
+		 * - BCM4378 (pci_d3_sleep=1, s2idle_d3hot_open_rings=0) keeps D0
+		 *   when powered on (and skips direct D3hot even with wakeup
+		 *   disabled while powered on), but enters direct D3hot when
+		 *   powered off.
+		 * - Chips without pci_d3_sleep (BCM4377) quiesce BAR0 without
+		 *   direct D3hot in __bcm4377_suspend() when powered off.
 		 * - Low-window BCM4388 (pci_d3_sleep=1, s2idle_d3hot_open_rings=1)
 		 *   fences live IRQs, disables PME via both pci_enable_wake() and
 		 *   pci_pme_active(), and enters D3hot both when powered off and when
@@ -571,7 +574,18 @@ int main(int argc,char **argv) {
 		assert(!bcm4377_resume(&dev));
 		assert(!b.wake_armed);
 
-		/* BCM4378 powered off: quiesces BAR0, skips direct D3hot (!pci_d3_sleep). */
+		/* BCM4378 powered on with wakeup disabled: skips direct D3hot (!s2idle_d3hot_open_rings). */
+		fixture_wakeup = false;
+		assert(!bcm4377_suspend(&dev));
+		assert(wake_irq_calls == 1 && !b.wake_armed && b.quiesced);
+		assert(!pci.state_saved && pci_d3hot_calls == 0 && pci.current_state == PCI_D0);
+		assert(!b.irq_blocked && !b.d3hot_irq_blocked && !irq_sync_calls);
+		assert(!bcm4377_resume(&dev));
+		assert(!b.quiesced);
+		fixture_wakeup = true;
+
+		/* BCM4377 powered off: quiesces BAR0, skips direct D3hot (!pci_d3_sleep). */
+		hw = bcm4377_hw_variants[BCM4377];
 		h.flags &= ~HCI_UP;
 		assert(!bcm4377_suspend(&dev));
 		assert(wake_irq_calls == 1 && !b.wake_armed && b.quiesced);
@@ -580,8 +594,8 @@ int main(int argc,char **argv) {
 		assert(!bcm4377_resume(&dev));
 		assert(!b.quiesced);
 
-		/* Low-window BCM4388 powered off: fences IRQ, disables PME, enters D3hot. */
-		hw = bcm4377_hw_variants[BCM4388];
+		/* Low-window BCM4378 powered off: fences IRQ, disables PME, enters D3hot. */
+		hw = bcm4377_hw_variants[BCM4378];
 		pci_pme_enabled = true;
 		pci_pme_active_enabled = true;
 		assert(!bcm4377_suspend(&dev));
@@ -596,8 +610,8 @@ int main(int argc,char **argv) {
 		assert(!bcm4377_resume(&dev));
 		assert(!b.quiesced && !b.irq_blocked && !b.d3hot_irq_blocked);
 
-		/* Low-window BCM4388 powered on without wake peers: enters D3hot. */
-		h.flags |= HCI_UP;
+		/* Low-window BCM4388 powered off: fences IRQ, disables PME, enters D3hot. */
+		hw = bcm4377_hw_variants[BCM4388];
 		pci_pme_enabled = true;
 		pci_pme_active_enabled = true;
 		assert(!bcm4377_suspend(&dev));
@@ -612,12 +626,28 @@ int main(int argc,char **argv) {
 		assert(!bcm4377_resume(&dev));
 		assert(!b.quiesced && !b.irq_blocked && !b.d3hot_irq_blocked);
 
+		/* Low-window BCM4388 powered on without wake peers: enters D3hot. */
+		h.flags |= HCI_UP;
+		pci_pme_enabled = true;
+		pci_pme_active_enabled = true;
+		assert(!bcm4377_suspend(&dev));
+		assert(wake_irq_calls == 1 && !b.wake_armed && b.quiesced);
+		assert(b.irq_blocked && b.d3hot_irq_blocked && irq_sync_calls == 3);
+		assert(pci.state_saved && pci_wake_disable_calls == 3 && !pci_pme_enabled);
+		assert(pci_pme_disable_calls == 3 && !pci_pme_active_enabled);
+		assert(pci_d3hot_calls == 3 && pci.current_state == PCI_D3hot);
+		assert(d3hot_saw_irq_blocked && d3hot_saw_irq_synced && d3hot_saw_pme_inactive);
+		pci.current_state = PCI_D0;
+		pci_restore_state(&pci);
+		assert(!bcm4377_resume(&dev));
+		assert(!b.quiesced && !b.irq_blocked && !b.d3hot_irq_blocked);
+
 		/* High-window BCM4388 must skip direct D3hot even without wake peers. */
 		b.dma_window_base = 1ULL << 40;
 		assert(!bcm4377_suspend(&dev));
 		assert(wake_irq_calls == 1 && !b.wake_armed && b.quiesced);
-		assert(!pci.state_saved && pci_d3hot_calls == 2 && pci.current_state == PCI_D0);
-		assert(!b.irq_blocked && !b.d3hot_irq_blocked && irq_sync_calls == 2);
+		assert(!pci.state_saved && pci_d3hot_calls == 3 && pci.current_state == PCI_D0);
+		assert(!b.irq_blocked && !b.d3hot_irq_blocked && irq_sync_calls == 3);
 		assert(!bcm4377_resume(&dev));
 		assert(!b.quiesced);
 		b.dma_window_base = 0;
@@ -626,7 +656,7 @@ int main(int argc,char **argv) {
 		h.flags |= HCI_UP | HCI_LE_SCAN;
 		assert(!bcm4377_suspend(&dev));
 		assert(wake_irq_calls == 2 && b.wake_armed && !b.quiesced);
-		assert(pci.current_state == PCI_D0 && pci_d3hot_calls == 2);
+		assert(pci.current_state == PCI_D0 && pci_d3hot_calls == 3);
 		assert(!b.irq_blocked && !b.d3hot_irq_blocked);
 		pci_restore_state(&pci);
 		assert(!bcm4377_resume(&dev));
