@@ -1491,29 +1491,45 @@ unlock:
 	return ret;
 }
 
-/* Either Wi-Fi driver will do. The optional one isn't a reason to load its module. */
-static bool bt7932_wifi_driver(struct pci_dev *wifi)
+/*
+ * Whether the Wi-Fi function has its firmware running, with its device lock held. Without
+ * a driver, for instance while one is exchanged for the other, there will be one later.
+ */
+static int bt7932_wifi_state(struct pci_dev *wifi, bool bound)
 {
-	const char *name = dev_driver_string(&wifi->dev);
+	struct device_driver *driver = wifi->dev.driver;
+	struct mt7932_softmac_driver *softmac;
+	bool ready;
 
-	return !strcmp(name, "mt7932-fullmac") ||
-	       (IS_ENABLED(CONFIG_MT7932_SOFTMAC) && !strcmp(name, "mt7932-softmac"));
+	if (!bound || !driver)
+		return -EPROBE_DEFER;
+	if (!strcmp(driver->name, "mt7932-fullmac")) {
+		ready = mt7932_fullmac_ready(wifi);
+	} else if (!strcmp(driver->name, MT7932_SOFTMAC_NAME)) {
+		softmac = container_of(driver, struct mt7932_softmac_driver, driver.driver);
+		ready = softmac->ready(wifi);
+	} else {
+		return -EPROBE_DEFER;
+	}
+	/* Initialization ends before the Wi-Fi probe returns. */
+	return ready ? 0 : -ENODEV;
 }
 
-static bool bt7932_wifi_ready(struct pci_dev *wifi)
+/*
+ * Never wait for this lock: this probe holds the lock of its own function. Whoever removes
+ * or resets the Wi-Fi function holds the one asked for here and then wants ours, and gives
+ * up after half a second, see mt_function_reset(). So stay well below that.
+ */
+static bool bt7932_trylock_wifi(struct pci_dev *wifi)
 {
-	bool (*ready)(struct pci_dev *pdev);
-	bool ret;
+	int i;
 
-	if (!IS_ENABLED(CONFIG_MT7932_SOFTMAC) ||
-	    strcmp(dev_driver_string(&wifi->dev), "mt7932-softmac"))
-		return mt7932_fullmac_ready(wifi);
-	ready = symbol_get(mt7932_softmac_ready);
-	if (!ready)
-		return false;
-	ret = ready(wifi);
-	symbol_put(mt7932_softmac_ready);
-	return ret;
+	for (i = 0; i < 10; i++) {
+		if (device_trylock(&wifi->dev))
+			return true;
+		msleep(20);
+	}
+	return false;
 }
 
 /*
@@ -1524,20 +1540,22 @@ static bool bt7932_wifi_ready(struct pci_dev *wifi)
 static int bt7932_wait_for_wifi(struct pci_dev *pdev)
 {
 	struct pci_dev *wifi = pci_get_slot(pdev->bus, PCI_DEVFN(0, 0));
-	int ret = 0;
+	int ret = -EPROBE_DEFER;
 
 	if (!wifi)
 		return -ENODEV;
-	if (!device_is_bound(&wifi->dev) || !bt7932_wifi_driver(wifi))
-		ret = dev_err_probe(&pdev->dev, -EPROBE_DEFER,
-				    "waiting for the Wi-Fi function\n");
-	/* Initialization ends before the Wi-Fi probe returns. */
-	else if (!bt7932_wifi_ready(wifi))
-		ret = dev_err_probe(&pdev->dev, -ENODEV,
-				    "the Wi-Fi function failed to initialize\n");
-	else if (!device_link_add(&pdev->dev, &wifi->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
-		ret = -EINVAL;
+	/* Before its probe has ended, or while it's removed, the driver core comes back later. */
+	if (device_is_bound(&wifi->dev) && bt7932_trylock_wifi(wifi)) {
+		ret = bt7932_wifi_state(wifi, device_is_bound(&wifi->dev));
+		if (!ret && !device_link_add(&pdev->dev, &wifi->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+			ret = -EINVAL;
+		device_unlock(&wifi->dev);
+	}
 	pci_dev_put(wifi);
+	if (ret == -EPROBE_DEFER)
+		return dev_err_probe(&pdev->dev, ret, "waiting for the Wi-Fi function\n");
+	if (ret == -ENODEV)
+		return dev_err_probe(&pdev->dev, ret, "the Wi-Fi function failed to initialize\n");
 	return ret;
 }
 

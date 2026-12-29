@@ -1591,7 +1591,12 @@ static ssize_t removal_retry_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(removal_retry);
 
+#ifdef MT7932_SOFTMAC
+static struct mt7932_softmac_driver mt_softmac;
+#define mt_driver mt_softmac.driver
+#else
 static struct pci_driver mt_driver;
+#endif
 
 static int mt_retire_dma(struct mt7932 *m)
 {
@@ -2315,26 +2320,42 @@ static const struct dev_pm_ops mt_pm_ops = {
 	.poweroff = mt_freeze,
 };
 
+static bool mt_ready(struct pci_dev *pdev)
+{
+	struct mt7932 *m;
+
+	if (!device_is_bound(&pdev->dev) || pdev->dev.driver != &mt_driver.driver)
+		return false;
+	m = pci_get_drvdata(pdev);
+	return m && READ_ONCE(m->ready) && !READ_ONCE(m->stopping);
+}
+
 #ifdef MT7932_SOFTMAC
-#define MT7932_DRIVER_NAME	"mt7932-softmac"
+/* No device table: nothing loads this driver, and it only binds to a device whose
+ * driver_override names it.
+ */
+static struct mt7932_softmac_driver mt_softmac = {
+	.ready = mt_ready,
+	.driver = {
+		.name = MT7932_SOFTMAC_NAME,
+		.probe = mt_probe,
+		.remove = mt_remove,
+		.shutdown = mt_shutdown,
+		.driver.suppress_bind_attrs = true,
+		.driver.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.driver.pm = pm_sleep_ptr(&mt_pm_ops),
+	},
+};
 #else
-#define MT7932_DRIVER_NAME	"mt7932-fullmac"
 static const struct pci_device_id mt_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7932) },
 	{}
 };
 MODULE_DEVICE_TABLE(pci, mt_ids);
-#endif
 
 static struct pci_driver mt_driver = {
-	.name = MT7932_DRIVER_NAME,
-#ifndef MT7932_SOFTMAC
-	/*
-	 * The optional driver has no table: nothing loads it, and it only binds to a
-	 * device whose driver_override names it.
-	 */
+	.name = "mt7932-fullmac",
 	.id_table = mt_ids,
-#endif
 	.probe = mt_probe,
 	.remove = mt_remove,
 	.shutdown = mt_shutdown,
@@ -2349,24 +2370,6 @@ static struct pci_driver mt_driver = {
 	.driver.pm = pm_sleep_ptr(&mt_pm_ops),
 };
 
-static bool mt_ready(struct pci_dev *pdev)
-{
-	struct mt7932 *m;
-
-	if (!device_is_bound(&pdev->dev) || pdev->dev.driver != &mt_driver.driver)
-		return false;
-	m = pci_get_drvdata(pdev);
-	return m && READ_ONCE(m->ready) && !READ_ONCE(m->stopping);
-}
-
-#ifdef MT7932_SOFTMAC
-/* As mt7932_fullmac_ready(), for this driver. */
-bool mt7932_softmac_ready(struct pci_dev *pdev)
-{
-	return mt_ready(pdev);
-}
-EXPORT_SYMBOL_GPL(mt7932_softmac_ready);
-#else
 /**
  * mt7932_fullmac_ready() - check that the Wi-Fi function is up
  * @pdev: function 0 of the radio
@@ -2408,7 +2411,7 @@ static int mt_take_notify(struct notifier_block *nb, unsigned long action, void 
 
 	if (action == BUS_NOTIFY_ADD_DEVICE && mt_is_radio(dev) && atomic_xchg(&mt_taking, 0) &&
 	    time_before(jiffies, mt_take_until) &&
-	    device_set_driver_override(dev, MT7932_DRIVER_NAME))
+	    device_set_driver_override(dev, MT7932_SOFTMAC_NAME))
 		dev_err(dev, "can't be taken from the normal driver\n");
 	return NOTIFY_DONE;
 }
