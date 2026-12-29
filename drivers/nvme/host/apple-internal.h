@@ -303,4 +303,14 @@ int apple_nvme_m5_suspend_late(struct apple_nvme *anv);
 int apple_nvme_m5_resume_early(struct apple_nvme *anv);
 int apple_nvme_m5_resume(struct apple_nvme *anv);
 
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+struct block_device;
+struct page;
+
+bool apple_nvme_m5_managed_ans(void);
+bool apple_nvme_m5_rtkit_running(struct apple_nvme *anv);
+int apple_nvme_m5_read_media_page(struct block_device *bdev, struct page *page);
+int apple_nvme_m5_check_media(struct apple_nvme *anv, bool resume);
+#endif
+
 #endif
