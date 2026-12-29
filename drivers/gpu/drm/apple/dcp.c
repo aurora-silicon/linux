@@ -12385,7 +12385,7 @@ static int dcp_platform_probe(struct platform_device *pdev)
 	 * coprocessor running against overwritten Linux state.  Defer until
 	 * software_resume() has either jumped or given up.
 	 */
-	if (pm_hibernate_resume_pending())
+	if (driver_deferred_probe_wait_resume(&pdev->dev))
 		return -EPROBE_DEFER;
 
 	if (hw->firmware_compat == DCP_FIRMWARE_IBOOT)

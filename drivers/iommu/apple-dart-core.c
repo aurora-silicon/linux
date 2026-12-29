@@ -8201,7 +8201,8 @@ params_done:
 		dart->locked = apple_dart_is_locked(dart);
 	if (!tunneled &&
 	    apple_dart_hib_defer_probe(apple_dart_is_hw_locked(dart),
-				       pm_hibernate_resume_pending())) {
+				       pm_hibernate_resume_pending()) &&
+	    driver_deferred_probe_wait_resume(dev)) {
 		dev_dbg(dev, "deferring hardware-locked DART probe while hibernation resume is pending\n");
 		ret = -EPROBE_DEFER;
 		goto err_clk_disable;

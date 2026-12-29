@@ -108,6 +108,9 @@ struct driver_private {
  * @dead: This device is currently either in the process of or has been
  *	  removed from the system. Any asynchronous events scheduled for this
  *	  device should exit without taking any action.
+ * @resume_wait: The driver of this device, or of one that it depends on, waits
+ *		 for the decision whether to resume from disk. Ignored once all
+ *		 of them had their turn (driver_deferred_probe_wait_resume()).
  *
  * Nothing outside of the driver core should ever touch these fields.
  */
@@ -122,6 +125,7 @@ struct device_private {
 	char *deferred_probe_reason;
 	struct device *device;
 	u8 dead:1;
+	bool resume_wait;
 };
 #define to_device_private_parent(obj)	\
 	container_of(obj, struct device_private, knode_parent)

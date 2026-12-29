@@ -244,10 +244,12 @@ static bool hibernate_resume_pending;
  * restore this kernel does not continue.  Drivers whose probe would start
  * firmware or hardware that cannot safely be frozen around the restore jump
  * should return -EPROBE_DEFER while this is true; software_resume() triggers
- * deferred probing when it clears the flag after a failed attempt.  If the
- * kernel does not find the resume device itself, the flag stays set for the
- * initramfs, which may still resume through /sys/power/resume, and is cleared
- * once init has left the initramfs without that, or resumetimeout= is over
+ * deferred probing when it clears the flag after a failed attempt.  A driver
+ * whose device others could give up on meanwhile, such as that of an IOMMU,
+ * uses driver_deferred_probe_wait_resume() for it.  If the kernel does not
+ * find the resume device itself, the flag stays set for the initramfs, which
+ * may still resume through /sys/power/resume, and is cleared once init has
+ * left the initramfs without that, or resumetimeout= is over
  * (hibernate_resume_wait()).
  */
 bool pm_hibernate_resume_pending(void)
@@ -289,7 +291,7 @@ static void hibernate_clear_resume_pending(void)
 	if (!READ_ONCE(hibernate_resume_pending))
 		return;
 	WRITE_ONCE(hibernate_resume_pending, false);
-	driver_deferred_probe_trigger();
+	driver_deferred_probe_resume_done();
 }
 
 /* Whether init still runs in the initramfs. */
