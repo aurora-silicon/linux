@@ -44,10 +44,13 @@ int apple_pcie_tunnel_cio_finish(struct device *dev);
  */
 #if IS_REACHABLE(CONFIG_PCIE_APPLE)
 struct apple_pcie_radio_managed *apple_pcie_radio_managed_get(struct pci_dev *bridge);
+/* Detach the other endpoints first, while a refusal can leave the radio live. */
+int apple_pcie_radio_managed_detach(struct apple_pcie_radio_managed *managed);
 /* A positive result holds all ports down until the matching return. */
 int apple_pcie_radio_managed_cycle(struct apple_pcie_radio_managed *managed);
 int apple_pcie_radio_managed_return(struct apple_pcie_radio_managed *managed);
-void apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *managed);
+/* True only after the radio completed its reset and link training. */
+bool apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *managed);
 bool apple_pcie_t6050_warm_reset_done(struct pci_dev *bridge);
 ktime_t apple_pcie_t6050_link_up_time(struct pci_dev *bridge);
 bool apple_pcie_t6050_can_recycle(struct pci_dev *bridge);
@@ -61,6 +64,10 @@ static inline struct apple_pcie_radio_managed *apple_pcie_radio_managed_get(stru
 {
 	return NULL;
 }
+static inline int apple_pcie_radio_managed_detach(struct apple_pcie_radio_managed *managed)
+{
+	return -ENODEV;
+}
 static inline int apple_pcie_radio_managed_cycle(struct apple_pcie_radio_managed *managed)
 {
 	return -ENODEV;
@@ -69,7 +76,10 @@ static inline int apple_pcie_radio_managed_return(struct apple_pcie_radio_manage
 {
 	return -ENODEV;
 }
-static inline void apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *managed) { }
+static inline bool apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *managed)
+{
+	return false;
+}
 static inline bool apple_pcie_t6050_warm_reset_done(struct pci_dev *bridge)
 {
 	return false;

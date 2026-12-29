@@ -219,28 +219,34 @@ static void pci_lock_rescan_remove(void)
 { assert(thawed && callbacks_done && sleep_lock == 1 && !rescan_lock); rescan_lock = 1; }
 static void pci_unlock_rescan_remove(void) { assert(rescan_lock); rescan_lock = 0; }
 static struct apple_pcie_radio_managed { bool held; } radio;
-static bool deferred;
+static bool deferred, refuse_peer, unconfirmed;
 static struct apple_pcie_radio_managed *apple_pcie_radio_managed_get(struct pci_dev *p)
 {
  assert(p == bus.self && rescan_lock && !radio.held);
  radio.held = true;
  return &radio;
 }
+static int apple_pcie_radio_managed_detach(struct apple_pcie_radio_managed *m)
+{
+ assert(m == &radio && m->held && bus.slot[0] && bus.slot[1] && bus.slot[2]);
+ return refuse_peer ? -EBUSY : 0;
+}
 static int apple_pcie_radio_managed_cycle(struct apple_pcie_radio_managed *m)
 {
  assert(m == &radio && m->held && !bus.slot[0] && !bus.slot[1] && !bus.slot[2]);
- return 1;
+ return unconfirmed ? -EBUSY : 1;
 }
 static int apple_pcie_radio_managed_return(struct apple_pcie_radio_managed *m)
 {
  assert(m == &radio && m->held && rescan_lock && !cen_managed_owner);
  return 0;
 }
-static void apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *m)
+static bool apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *m)
 {
- if (!m) return;
+ if (!m) return false;
  assert(m == &radio && m->held);
  m->held = false;
+ return !unconfirmed;
 }
 static int apple_sleep_defer_rescan(struct pci_dev *p, unsigned int functions)
 {
@@ -383,6 +389,28 @@ static int enter_managed(void)
  assert(sleep_lock && !cen_active_lock && !rescan_lock && !cen_recovery_lock);
  assert(cen_managed_owner == current && radio.held && bus.self->dev.runtime);
  return -EAGAIN;
+}
+
+static void test_managed_refusal(void)
+{
+ unsigned int flags;
+ fixture(); publish_all();
+ callbacks_done = thawed = refuse_peer = true;
+ flags = lock_system_sleep();
+ assert(centauri_t6050_run_rewake(&owner, enter_managed) == -EBUSY);
+ assert(!removes && !deferred && !rescans && !radio.held && !owner.active);
+ assert(live_allocations() == 4 && control.ready && beta.running);
+ unlock_system_sleep(flags);
+ refuse_peer = false;
+
+ /* A trained link without a confirmed reset must not be rescanned. */
+ fixture(); publish_all();
+ callbacks_done = thawed = unconfirmed = true;
+ flags = lock_system_sleep();
+ assert(centauri_t6050_run_rewake(&owner, enter_managed) == -EREMOTEIO);
+ assert(removes == 3 && !deferred && !rescans && !radio.held && !owner.active);
+ unlock_system_sleep(flags);
+ unconfirmed = false;
 }
 
 static void test_managed_abort(void)
@@ -620,7 +648,7 @@ static void test_host_reset_used_once(void)
 
 int main(void)
 {
- test_managed_abort(); test_physical(); test_devices_only_and_aborted_suspend(); test_each_retained_tuple();
+ test_managed_refusal(); test_managed_abort(); test_physical(); test_devices_only_and_aborted_suspend(); test_each_retained_tuple();
  test_pending_and_refusal_retry(); test_lost_port_and_identity(); test_callback_refusals();
  test_runtime_force_recycle();
 	test_host_reset_used_once();

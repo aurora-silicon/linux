@@ -9744,12 +9744,13 @@ struct apple_pcie_radio_managed {
 	struct pci_dev *rp;
 	struct device *dart;
 	struct apple_smc_warm_reset warm;
-	bool used, unlocked;
+	bool detached, used, unlocked, radio_ready;
 	struct apple_pcie_managed_state links[4];
 };
 
 static int apple_pcie_managed_group_prepare(struct apple_pcie_radio_managed *t);
 static int apple_pcie_managed_group_run(struct apple_pcie_radio_managed *t);
+static int apple_pcie_managed_recover(struct apple_pcie_radio_managed *t, int ret);
 
 static bool apple_pcie_managed_radio_layout(unsigned int idx, unsigned long slots,
 					  bool perst, bool pwren, bool managed)
@@ -9833,23 +9834,25 @@ int apple_pcie_radio_managed_cycle(struct apple_pcie_radio_managed *t)
 	int i;
 	u16 cmd;
 
-	if (!t || t->used)
+	if (!t || !t->detached || t->used)
 		return -EINVAL;
 	t->used = true;
 	bus = t->rp->subordinate;
 	if (!bus || !list_empty(&bus->devices) || !list_empty(&bus->children))
-		return -EBUSY;
+		return apple_pcie_managed_recover(t, -EBUSY);
 	for (i = 0; i < 3; i++) {
 		if (pci_bus_read_config_word(bus, i, PCI_COMMAND, &cmd) ||
 		    cmd & PCI_COMMAND_MASTER)
-			return -EBUSY;
+			return apple_pcie_managed_recover(t, -EBUSY);
 	}
 	return apple_pcie_managed_group_run(t);
 }
 EXPORT_SYMBOL_GPL(apple_pcie_radio_managed_cycle);
 
-void apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *t)
+bool apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *t)
 {
+	bool ready = t && t->radio_ready;
+
 	if (t) {
 		if (IS_REACHABLE(CONFIG_MFD_MACSMC)) {
 			if (!t->unlocked)
@@ -9873,6 +9876,7 @@ void apple_pcie_radio_managed_put(struct apple_pcie_radio_managed *t)
 		put_device(t->dart);
 		kfree(t);
 	}
+	return ready;
 }
 EXPORT_SYMBOL_GPL(apple_pcie_radio_managed_put);
 
@@ -10248,6 +10252,8 @@ static int apple_pcie_managed_recover(struct apple_pcie_radio_managed *t, int re
 		err = apple_pcie_managed_transition(t, i);
 		if (err)
 			ret = -EREMOTEIO;
+		else if (!i)
+			t->radio_ready = true;
 	}
 	for (i = 1; i < ARRAY_SIZE(t->links); i++) {
 		if (!t->links[i].removed)
@@ -10261,19 +10267,29 @@ static int apple_pcie_managed_recover(struct apple_pcie_radio_managed *t, int re
 	return ret;
 }
 
-static int apple_pcie_managed_group_run(struct apple_pcie_radio_managed *t)
+int apple_pcie_radio_managed_detach(struct apple_pcie_radio_managed *t)
 {
-	struct apple_pcie *pcie = t->port->pcie;
-	int i, ret = 0, err;
+	int i, ret;
 
-	/* Detach all clients before isolating even the first bridge. */
+	if (!t || t->detached || t->used)
+		return -EINVAL;
 	for (i = 1; i < ARRAY_SIZE(t->links); i++) {
 		ret = apple_pcie_managed_check(&t->links[i]);
 		if (!ret)
 			ret = apple_pcie_managed_detach(&t->links[i]);
 		if (ret)
-			goto recover;
+			return apple_pcie_managed_recover(t, ret);
 	}
+	t->detached = true;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_pcie_radio_managed_detach);
+
+static int apple_pcie_managed_group_run(struct apple_pcie_radio_managed *t)
+{
+	struct apple_pcie *pcie = t->port->pcie;
+	int i, ret = 0, err;
+
 	for (i = 0; i < ARRAY_SIZE(t->links); i++) {
 		ret = apple_pcie_managed_transition(t, i);
 		if (ret)
@@ -10330,6 +10346,11 @@ int apple_pcie_radio_managed_return(struct apple_pcie_radio_managed *t)
 	bool checked = false;
 	int ret;
 
+	/* The radio driver can refuse teardown before the first port parks. */
+	if (t && t->detached && !t->used) {
+		t->detached = false;
+		return apple_pcie_managed_recover(t, -ECANCELED);
+	}
 	if (!IS_REACHABLE(CONFIG_MFD_MACSMC) || !t || !t->used || !t->unlocked ||
 	    !t->port->pcie->managed_pinned)
 		return -EINVAL;

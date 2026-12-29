@@ -1166,7 +1166,10 @@ static int centauri_t6050_run_rewake(struct centauri_t6050_rewake *rw, int (*ent
 		managed = apple_pcie_radio_managed_get(bridge);
 		if (!managed)
 			goto unlock;
-		need_recycle = true;
+		result = apple_pcie_radio_managed_detach(managed);
+		if (result)
+			goto unlock;
+		result = -EBUSY;
 	} else if (need_recycle) {
 		smc_locked = apple_pcie_t6050_recycle_lock(bridge);
 		if (!smc_locked) {
@@ -1175,6 +1178,8 @@ static int centauri_t6050_run_rewake(struct centauri_t6050_rewake *rw, int (*ent
 		}
 	}
 	ret = centauri_t6050_rewake_teardown(rw);
+	if (ret && managed && apple_pcie_radio_managed_return(managed) != -ECANCELED)
+		result = -EREMOTEIO;
 	if (ret == -ECANCELED)
 		goto unlock;
 	if (ret) {
@@ -1218,7 +1223,13 @@ static int centauri_t6050_run_rewake(struct centauri_t6050_rewake *rw, int (*ent
 			ret = apple_pcie_radio_managed_return(managed);
 			result = ret ?: idle;
 		}
-		apple_pcie_radio_managed_put(managed);
+		/* A trained link alone says nothing about the quiesced firmware. */
+		if (!apple_pcie_radio_managed_put(managed)) {
+			managed = NULL;
+			result = -EREMOTEIO;
+			pci_err(bridge, "N1 reset unconfirmed, refusing rescan\n");
+			goto unlock;
+		}
 		managed = NULL;
 		if (ret) {
 			result = ret;
