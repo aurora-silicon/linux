@@ -21,7 +21,7 @@ use kernel::uapi;
 
 use crate::abi::{put_u16, put_u32, put_u64};
 use crate::chip::{ChipSpec, Topology, PAGE_SIZE};
-use crate::fence::{self, FwSource, FwTimes, StampSlot, TsDropNode};
+use crate::fence::{self, FwSource, FwTimes, StampSlot, TsDropNode, COMMAND_TIMESTAMP_HZ};
 use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
@@ -1073,6 +1073,15 @@ pub(crate) fn filter_tier3_hw_waits(
     (out, n)
 }
 
+/// Whether compute of a VM other than `vm_uid` is unfinished. `flights` holds the VM, the stamp
+/// and the last retired stamp of its queue for each occupied compute slot.
+pub(crate) fn tier3_foreign_compute(
+    vm_uid: u64,
+    mut flights: impl Iterator<Item = (u64, u64, u64)>,
+) -> bool {
+    flights.any(|(uid, stamp, retired)| uid != vm_uid && (stamp == 0 || retired < stamp))
+}
+
 /// Advances a DM queue ring cursor by `count` command pointers and returns
 /// `(next_head, last_ordinal)` where `last_ordinal` identifies the final command.
 pub(crate) fn tier3_push_advance(
@@ -1090,6 +1099,101 @@ pub(crate) fn tier3_push_advance(
         QueueError::Geometry => EIO,
     })?;
     Ok((next, published.wrapping_add(u64::from(count))))
+}
+
+/// Compute that ran at least this long takes turns on the single compute queue.
+pub(crate) const TIER3_LONG_COMPUTE_NS: u64 = 20_000_000;
+/// How long the single compute queue counts as shared after two VMs' jobs followed each other.
+pub(crate) const TIER3_COMPUTE_SHARED_NS: u64 = 1_000_000_000;
+
+/// Whether a compute job with these firmware timestamps was a long one. A job whose start or end
+/// is missing doesn't count.
+pub(crate) const fn tier3_long_compute(start: u64, end: u64) -> bool {
+    start != 0
+        && end >= start
+        && shim::counter_to_ns(end - start, COMMAND_TIMESTAMP_HZ) >= TIER3_LONG_COMPUTE_NS
+}
+
+/// Lets a render that waits for its own compute go ahead of another VM's next long compute job.
+///
+/// On the single compute queue such a render is published by the CPU once its compute is done
+/// (`Tier3Runtime::render_waits_on_cpu`). If the next long job starts first, the render loses most
+/// of that job's time. One render and one long job take turns, so neither can keep the other out.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct Tier3ComputeTurns {
+    /// The waiting VM and the stamp of its last unfinished compute.
+    waiter: Option<(u64, u64)>,
+    ready_since_ns: Option<u64>,
+    owed: bool,
+    last_vm_uid: u64,
+    shared_ns: Option<u64>,
+}
+
+impl Tier3ComputeTurns {
+    pub(crate) fn note_waiting(&mut self, vm_uid: u64, stamp: u64) {
+        match self.waiter {
+            Some((uid, _)) if uid != vm_uid => {}
+            Some((_, old)) if old >= stamp => {}
+            _ => {
+                self.waiter = Some((vm_uid, stamp));
+                self.ready_since_ns = None;
+            }
+        }
+    }
+
+    /// The render of `vm_uid` is published.
+    pub(crate) fn rendered(&mut self, vm_uid: u64) {
+        if self.waiter.is_some_and(|(uid, _)| uid == vm_uid) {
+            self.end_turn();
+            self.owed = true;
+        }
+    }
+
+    fn end_turn(&mut self) {
+        self.waiter = None;
+        self.ready_since_ns = None;
+        self.owed = false;
+    }
+
+    pub(crate) fn remove(&mut self, vm_uid: u64) {
+        if self.waiter.is_some_and(|(uid, _)| uid == vm_uid) {
+            self.end_turn();
+        }
+    }
+
+    /// Whether several VMs use the queue. A VM that has it to itself never waits.
+    pub(crate) fn shared(&self, now_ns: u64) -> bool {
+        self.shared_ns.is_some_and(|t| now_ns.saturating_sub(t) < TIER3_COMPUTE_SHARED_NS)
+    }
+
+    /// Whether the next long job of `vm_uid` has to wait. A render that doesn't arrive within the
+    /// grace time after its compute retired loses its turn.
+    pub(crate) fn holds(&mut self, vm_uid: u64, retired: u64, now_ns: u64) -> bool {
+        let Some((uid, stamp)) = self.waiter else { return false; };
+        if uid == vm_uid || self.owed {
+            return false;
+        }
+        if retired < stamp {
+            return true;
+        }
+        let since = *self.ready_since_ns.get_or_insert(now_ns);
+        if now_ns.saturating_sub(since) < TIER3_HANDOVER_GRACE_NS {
+            return true;
+        }
+        self.end_turn();
+        false
+    }
+
+    /// A job of `vm_uid` is published.
+    pub(crate) fn computed(&mut self, vm_uid: u64, long: bool, now_ns: u64) {
+        if self.last_vm_uid != 0 && self.last_vm_uid != vm_uid {
+            self.shared_ns = Some(now_ns);
+        }
+        self.last_vm_uid = vm_uid;
+        if long {
+            self.owed = false;
+        }
+    }
 }
 
 /// Selects a Tier 3 hardware compute DM queue (`0..COMP_QUEUES`) for `queue_id`.
@@ -2021,6 +2125,7 @@ struct Tier3SubmitInner {
     sequence: u64,
     auto_pm: v27_2_abi::AutoPmState,
     comp_records_late_since: Option<Instant<Monotonic>>,
+    comp_turns: Tier3ComputeTurns,
 }
 
 /// RAII guard for direct UAT alias mappings created in `init_boot_tables`.
@@ -2105,6 +2210,7 @@ impl Tier3SubmitInner {
                 sequence: 1,
                 auto_pm,
                 comp_records_late_since: None,
+                comp_turns: Tier3ComputeTurns::default(),
             }),
             comp_preempt_bytes,
         ))
@@ -2606,6 +2712,7 @@ impl Tier3Runtime {
                 let mut s = self.submit.lock();
                 if limit > Delta::ZERO {
                     s.render.handover.remove(vm_uid);
+                    s.comp_turns.remove(vm_uid);
                 }
                 self.reap_retired_locked(&mut s);
                 let comp_slot_busy = s
@@ -2653,7 +2760,17 @@ impl Tier3Runtime {
             if stamp == 0 || comp_retired[qi] < stamp {
                 continue;
             }
-            s.comp_slot_vm[slot] = None;
+            if let Some(vm) = s.comp_slot_vm[slot].take() {
+                if self.soc.single_compute_queue() {
+                    let ran = s.comp_pool.state.published_offsets(slot).and_then(|off| {
+                        // SAFETY: `off.stamps` lies within the device-lifetime `stamps` allocation.
+                        let ts = unsafe { s.comp_pool.stamps.cpu.add(off.stamps) };
+                        FwTimes::Tier3Compute(ts.cast_const()).words()
+                    });
+                    let long = ran.is_some_and(|t| tier3_long_compute(t[0], t[1]));
+                    vm.long_compute.store(long, Ordering::Relaxed);
+                }
+            }
             s.comp_in_flight = s.comp_in_flight.saturating_sub(1);
             let acked = s.comp_pool.state.published_offsets(slot).is_some_and(|off| {
                 // SAFETY: `off.tracking` and `off.cursor` lie within `tracking` / `cursors`.
@@ -2887,6 +3004,7 @@ impl Tier3Runtime {
             s.comp_records_late_since = None;
             s.render.records_late_since = None;
             s.render.handover.clear();
+            s.comp_turns = Tier3ComputeTurns::default();
             for bidx in 0..RENDER_PASS_SLOTS {
                 if matches!(s.render.slot_state[bidx], RenderSlotState::InFlight { .. }) {
                     s.render.slot_state[bidx] = RenderSlotState::Free;
@@ -3737,11 +3855,50 @@ impl Tier3Runtime {
         ])
     }
 
-    /// Whether a render that waits for compute is held back on the CPU instead of being published
-    /// with a hardware wait. With one compute queue that wait can cover other programs' long jobs,
-    /// and a published render keeps their renders out (`tier3_vm_switch_blocked`).
-    pub(crate) const fn render_waits_on_cpu(&self) -> bool {
-        self.soc.single_compute_queue()
+    /// Whether a render of `vm_uid` that waits for compute is held back on the CPU instead of being
+    /// published with a hardware wait. With one compute queue that wait can cover other programs'
+    /// long jobs, and a published render keeps their renders out (`tier3_vm_switch_blocked`).
+    ///
+    /// The compute it waits for is published already and the queue runs in order. Another
+    /// program's later job therefore lands behind it, and the answer stays right after the unlock.
+    pub(crate) fn render_waits_on_cpu(&self, vm_uid: u64) -> bool {
+        if !self.soc.single_compute_queue() {
+            return false;
+        }
+        let mut s = self.submit.lock();
+        let retired = self.comp_slots[0].retired_lockless();
+        let flights = || {
+            s.comp_slot_vm.iter().zip(&s.comp_slot_stamp).filter_map(|(vm, &stamp)| {
+                vm.as_ref().map(|vm| (vm.uid(), stamp, retired))
+            })
+        };
+        if !tier3_foreign_compute(vm_uid, flights()) {
+            return false;
+        }
+        let own = flights().filter(|&(uid, stamp, _)| uid == vm_uid && stamp > retired);
+        if let Some(stamp) = own.map(|(_, stamp, _)| stamp).max() {
+            s.comp_turns.note_waiting(vm_uid, stamp);
+        }
+        true
+    }
+
+    /// Whether compute of `vm` has to wait for its turn on the single compute queue.
+    ///
+    /// The queue runs in order, so whatever a VM queues ahead delays every other program. Long jobs
+    /// go in one at a time: the gap between two is tiny next to their run time, and another
+    /// program's job waits for one of them at most. Short jobs are not held back, and neither is a
+    /// VM that has the queue to itself.
+    fn compute_waits_for_turn(&self, s: &mut Tier3SubmitInner, vm: &Vm) -> bool {
+        if !self.soc.single_compute_queue() || !vm.long_compute.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = crate::fence::now_ns();
+        if !s.comp_turns.shared(now) {
+            return false;
+        }
+        let retired = self.comp_slots[0].retired_lockless();
+        s.comp_slot_vm.iter().flatten().any(|v| v.uid() == vm.uid())
+            || s.comp_turns.holds(vm.uid(), retired, now)
     }
 
     #[inline]
@@ -3842,6 +3999,10 @@ impl Tier3Runtime {
             |ev, st| self.is_wait_retired(ev, st),
         );
         let need_cmds = (n_waits + 1) as u32;
+        if self.compute_waits_for_turn(&mut s, vm) {
+            let wait_f = self.comp_slots[qi].oldest_pending();
+            return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+        }
 
         let bit = 1u8 << qi;
         let need_tx = (s.comp_tx_pending_mask | bit).count_ones() as usize;
@@ -4083,6 +4244,10 @@ impl Tier3Runtime {
         s.comp_slot_qi[slot] = qi as u8;
         s.comp_slot_vm[slot] = Some(vm.clone());
         s.comp_in_flight += 1;
+        if self.soc.single_compute_queue() {
+            let long = vm.long_compute.load(Ordering::Relaxed);
+            s.comp_turns.computed(vm_uid, long, crate::fence::now_ns());
+        }
         s.comp_tx_pending_mask |= bit;
         *pending_db |= TIER3_DB_COMPUTE;
         Ok(Tier3Submit::Submitted(fence))
@@ -5092,6 +5257,7 @@ impl Tier3Runtime {
         };
 
         s.render.handover.remove(vm_uid);
+        s.comp_turns.rendered(vm_uid);
         s.render.cmd_pub_side[cidx] = spare;
         s.render.cmd_state[cidx] = RenderCmdSlotState::InFlight {
             fs_stamp: fs_stamp_val,

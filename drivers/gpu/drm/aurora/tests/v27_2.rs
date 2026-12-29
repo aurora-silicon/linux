@@ -2348,6 +2348,17 @@ mod suite {
             v27_2_rt::tier3_pick_comp_queue(2, None, &[1, 0, 0, 0], false) => 3,
             v27_2_rt::tier3_pick_comp_queue(0, None, &[2, 3, 1, 2], false) => 2
         );
+        // With one compute queue, only another VM's unfinished compute holds a render back.
+        let foreign = |flights: &[(u64, u64, u64)]| {
+            v27_2_rt::tier3_foreign_compute(7, flights.iter().copied())
+        };
+        checks!(
+            !foreign(&[]),
+            !foreign(&[(7, 5, 4), (7, 6, 4)]),
+            !foreign(&[(7, 6, 5), (8, 5, 5)]),
+            foreign(&[(7, 6, 4), (8, 5, 4)]),
+            foreign(&[(8, 0, 4)])
+        );
         // M1 Pro uses queue 0 whatever is in flight.
         eqs!(
             v27_2_rt::tier3_pick_comp_queue(1, None, &[9, 0, 0, 0], true) => 0,
@@ -2446,6 +2457,58 @@ mod suite {
         /* Once retired, uninterruptible wait succeeds immediately. */
         eqs!(slot.retire_hardirq(s, 100) => 1);
         assert!(shim::fence_wait_uninterruptible(f.raw(), 50).is_ok());
+    }
+
+    #[test]
+    fn test_tier3_compute_turns() {
+        use v27_2_rt::{Tier3ComputeTurns, TIER3_COMPUTE_SHARED_NS, TIER3_HANDOVER_GRACE_NS};
+
+        // 20 ms at 24 MHz. A record without a start or an end is not a long job.
+        let is_long = v27_2_rt::tier3_long_compute;
+        checks!(is_long(100, 480_100), !is_long(100, 480_099));
+        checks!(!is_long(0, 480_100), !is_long(100, 0), !is_long(100, 99));
+
+        let (long, draw, other) = (1u64, 2u64, 3u64);
+        let mut t = Tier3ComputeTurns::default();
+        checks!(!t.holds(long, 0, 0));
+
+        // The render waits for stamp 5. Only other VMs' long jobs make room for it.
+        t.note_waiting(draw, 5);
+        t.note_waiting(other, 9);
+        checks!(t.holds(long, 4, 0), t.holds(long, 4, TIER3_HANDOVER_GRACE_NS * 9));
+        checks!(!t.holds(draw, 4, 0), t.holds(long, 5, 100));
+
+        // One render, then one long job, even if the next render already waits again.
+        t.rendered(other);
+        checks!(t.holds(long, 5, 200));
+        t.rendered(draw);
+        t.note_waiting(draw, 6);
+        checks!(!t.holds(long, 5, 300));
+        t.computed(draw, false, 300);
+        checks!(!t.holds(long, 5, 300));
+        t.computed(long, true, 300);
+        checks!(t.holds(long, 5, 300));
+
+        // A render that never comes loses its turn after the grace time.
+        checks!(
+            t.holds(long, 6, 400),
+            t.holds(long, 6, 399 + TIER3_HANDOVER_GRACE_NS),
+            !t.holds(long, 6, 400 + TIER3_HANDOVER_GRACE_NS),
+            !t.holds(long, 6, 400)
+        );
+        t.note_waiting(draw, 7);
+        t.remove(draw);
+        checks!(!t.holds(long, 6, 500));
+
+        // One VM alone never shares the queue. Two do, until one of them is gone for a while.
+        let mut t = Tier3ComputeTurns::default();
+        t.computed(long, true, 10);
+        t.computed(long, true, 20);
+        checks!(!t.shared(20));
+        t.computed(draw, false, 30);
+        t.computed(long, true, 40);
+        checks!(t.shared(40), t.shared(39 + TIER3_COMPUTE_SHARED_NS));
+        checks!(!t.shared(40 + TIER3_COMPUTE_SHARED_NS));
     }
 
     #[test]
