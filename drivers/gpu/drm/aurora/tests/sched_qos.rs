@@ -963,7 +963,7 @@ mod suite {
 
         // 3) Internal scope chaining over an exported fence unwraps to inner non-exported
         //    children: it does not count as a host waiter AND leaves out_prev un-signaled so a
-        //    subsequent host wait on out_prev still counts and lifts effort.
+        //    subsequent host wait on out_prev still counts as a host wait.
         let (f_prev, s_prev) = ok!(slot.push(true));
         let (f_next, s_next) = ok!(slot.push(true));
         let out_prev = ok!(shim::OutFence::new()).arm_exported(&[f_prev.raw()], None, true);
@@ -999,7 +999,7 @@ mod suite {
 
         // 4) Idle queue submits frame N (anchor_fence_N on cumulative timeline), then frame N+1
         //    builds its scope via ProgressTimeline::scope_prev() (inner chain). A subsequent host
-        //    wait on frame N's anchor fence must still count and lift effort.
+        //    wait on frame N's anchor fence must still count as a host wait.
         let mut page = uapi::drm_aurora_queue_progress {
             ring_cons: 0, pad: 0, completed_timeline: 0,
         };

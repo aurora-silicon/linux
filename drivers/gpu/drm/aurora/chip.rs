@@ -1854,12 +1854,23 @@ impl ChipSpec {
         self.sched_tier == TIER_HAL300
     }
 
-    /// Whether the driver lowers the firmware's performance effort for work nobody waits for.
-    /// Not on G17P: at effort 0 its firmware takes loaded work down to the base state, where
-    /// concurrent geometry and tessellation work stalled until the firmware restarted the GPU.
+    /// SKSM layouts with a calibrated performance table and the 26B123 effort input.
     #[inline]
     pub(crate) const fn has_demand_effort(&self) -> bool {
-        self.is_m5_family() && !self.is_g17p_silicon()
+        self.is_m5_family() || self.is_sksm_v26b123()
+    }
+
+    /// G17P stalled at the base state under concurrent geometry and tessellation.
+    /// Keep its first active rung even for a single kick. Single-ASC SKSM uses
+    /// the same table-based floor unless the base-to-active step is coarse.
+    pub(crate) fn light_effort(&self, mhz: &[u32]) -> u32 {
+        if !self.has_demand_effort() {
+            crate::power::FULL_EFFORT
+        } else if self.is_g17p_silicon() || self.is_sksm_v26b123() {
+            crate::power::active_effort(mhz, self.is_sksm_v26b123())
+        } else {
+            0
+        }
     }
 
     /// Whether the GPU runs on G17P (HAL200) silicon under the common 26B123 firmware protocol.

@@ -16,9 +16,14 @@
 #include <linux/soc/apple/clpc.h>
 #include <linux/soc/apple/pmgr-misc.h>
 
+#if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
+#include <kunit/test.h>
+#endif
+
 #include "shim_internal.h"
 
 #define AURORA_CLPC_IDLE_MS 50
+#define AURORA_CLPC_DRAIN_MS 2
 
 struct aurora_clpc_ctx {
 	struct apple_clpc_gpu *gpu;
@@ -27,6 +32,7 @@ struct aurora_clpc_ctx {
 	/* Serializes active transitions and effort writes, inside lock when both are held. */
 	spinlock_t state_lock;
 	atomic64_t poke_seq;
+	atomic64_t drained_seq;
 	struct work_struct wake_work;
 	struct delayed_work idle_work;
 	atomic_t active;
@@ -39,7 +45,7 @@ struct aurora_clpc_ctx {
 };
 
 /*
- * Active demand-effort M5 context for immediate host-waiter lift from
+ * Active demand-effort M5 context for immediate compute-waiter lift from
  * aurora_out_enable_signaling().
  * Lock order: ctx->lock -> aurora_m5_effort_lock -> ctx->state_lock;
  *             dma_fence->lock -> aurora_m5_effort_lock -> ctx->state_lock.
@@ -56,8 +62,7 @@ static inline void aurora_clpc_write_effort(void *ptr, u32 val)
 		return;
 	WRITE_ONCE(p[1], 0);
 	WRITE_ONCE(p[0], val);
-	aurora_clean_range(p, 64);
-	aurora_dsb_sy();
+	aurora_clean_range(p, 2 * sizeof(*p));
 }
 
 static inline void aurora_m5_sync_below_full(const struct aurora_clpc_ctx *ctx)
@@ -146,12 +151,22 @@ void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx)
 	mutex_unlock(&ctx->lock);
 }
 
+static unsigned long aurora_clpc_idle_delay(const struct aurora_clpc_ctx *ctx, u64 seq)
+{
+	/* Only the exact publication observed idle may use the short timeout.
+	 * A new submission or keepalive restores the normal in-flight lease.
+	 */
+	if (seq && atomic64_read(&ctx->drained_seq) == seq)
+		return msecs_to_jiffies(AURORA_CLPC_DRAIN_MS);
+	return msecs_to_jiffies(AURORA_CLPC_IDLE_MS);
+}
+
 static void aurora_clpc_idle_fn(struct work_struct *work)
 {
 	struct aurora_clpc_ctx *ctx =
 		container_of(to_delayed_work(work), struct aurora_clpc_ctx, idle_work);
-	unsigned long idle_jiffies = msecs_to_jiffies(AURORA_CLPC_IDLE_MS);
 	u64 seq = atomic64_read(&ctx->poke_seq);
+	unsigned long idle_jiffies = aurora_clpc_idle_delay(ctx, seq);
 	unsigned long flags, last, elapsed;
 	bool put_pmgr;
 
@@ -252,6 +267,13 @@ bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx)
 	return ctx && ctx->gpu;
 }
 
+void aurora_shim_clpc_set_core_probe(struct aurora_clpc_ctx *ctx,
+				     bool (*powered)(void *), void *data)
+{
+	if (ctx)
+		apple_clpc_gpu_set_core_probe(ctx->gpu, powered, data);
+}
+
 u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
 				     u32 *max_level)
 {
@@ -295,14 +317,15 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
 }
 
 void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
-				  u64 seen_waits)
+				  u64 seen_compute_waits)
 {
 	unsigned long flags, now_jiffies;
 	bool need_wake = false;
 
 	if (!ctx || atomic_read(&ctx->dying))
 		return;
-	atomic64_inc(&ctx->poke_seq);
+	/* Publish kick-gate entry before a concurrent drain sees this poke. */
+	atomic64_inc_return_release(&ctx->poke_seq);
 	now_jiffies = jiffies;
 	if (READ_ONCE(ctx->last_poke_jiffies) != now_jiffies)
 		WRITE_ONCE(ctx->last_poke_jiffies, now_jiffies);
@@ -322,8 +345,9 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 				 * order below_full=1 before reading waiter counters.
 				 */
 				smp_mb();
-				if (atomic_read(&aurora_out_waiters) > 0 ||
-				    (u64)atomic64_read(&aurora_out_waits) != seen_waits)
+				if (atomic_read(&aurora_out_compute_waiters) > 0 ||
+				    (u64)atomic64_read(&aurora_out_compute_waits) !=
+				    seen_compute_waits)
 					effort = 0x10000;
 			}
 			if (!was_active) {
@@ -366,6 +390,58 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 		mutex_unlock(&ctx->lock);
 	}
 }
+
+u64 aurora_shim_clpc_poke_seq(struct aurora_clpc_ctx *ctx)
+{
+	return atomic64_read_acquire(&ctx->poke_seq);
+}
+
+/* IRQ safe. The caller checked the kick gate and all active slots after
+ * sampling seq. Reuse the idle worker and its locked sequence recheck.
+ */
+void aurora_shim_clpc_drained(struct aurora_clpc_ctx *ctx, u64 seq)
+{
+	if (!seq || atomic_read(&ctx->dying) || atomic64_read(&ctx->poke_seq) != seq)
+		return;
+	atomic64_set(&ctx->drained_seq, seq);
+	mod_delayed_work(system_dfl_wq, &ctx->idle_work,
+			 msecs_to_jiffies(AURORA_CLPC_DRAIN_MS));
+}
+
+#if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
+static void aurora_clpc_drain_test(struct kunit *test)
+{
+	struct aurora_clpc_ctx ctx = {};
+	unsigned long normal = msecs_to_jiffies(AURORA_CLPC_IDLE_MS);
+	u64 seq;
+
+	KUNIT_EXPECT_EQ(test, aurora_clpc_idle_delay(&ctx, 0), normal);
+	atomic64_set(&ctx.poke_seq, 1);
+	seq = aurora_shim_clpc_poke_seq(&ctx);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_idle_delay(&ctx, seq), normal);
+	atomic64_set(&ctx.drained_seq, seq);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_idle_delay(&ctx, seq),
+			msecs_to_jiffies(AURORA_CLPC_DRAIN_MS));
+
+	/* A second kick in the very same jiffy invalidates the drain. */
+	atomic64_inc(&ctx.poke_seq);
+	aurora_shim_clpc_drained(&ctx, seq);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_idle_delay(&ctx, aurora_shim_clpc_poke_seq(&ctx)),
+			normal);
+}
+
+static struct kunit_case aurora_clpc_cases[] = {
+	KUNIT_CASE(aurora_clpc_drain_test),
+	{}
+};
+
+static struct kunit_suite aurora_clpc_suite = {
+	.name = "aurora_clpc",
+	.test_cases = aurora_clpc_cases,
+};
+
+kunit_test_suite(aurora_clpc_suite);
+#endif
 
 void aurora_shim_clpc_note_submissions(struct aurora_clpc_ctx *ctx, u32 count)
 {

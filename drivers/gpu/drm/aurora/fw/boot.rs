@@ -11,6 +11,14 @@ pub(crate) const fn sksm_j813_defer_eps(spec: &ChipSpec) -> bool {
     spec.is_j813_forms()
 }
 
+/// Whether an SKSM chip powers up its GPU domain through T8142's in-SGX `PS_GFX` register
+/// (`SGX_T8142_PS_GFX`, `0x00e8_0110`). T8140 (J700) on 27.2 shares the Common 26B123 wire forms
+/// (`j813_forms`) but runs on G17P silicon (`g17p_regs`) whose `ps_gfx` lives in the main PMGR.
+#[inline]
+pub(crate) const fn sksm_uses_t8142_ps_gfx(spec: &ChipSpec) -> bool {
+    spec.is_j813_forms() && !spec.is_g17p_silicon()
+}
+
 /// Whether a v26B123 SKSM firmware defers `EP_FIRMWARE`/`EP_DOORBELL` start until after UAT
 /// root adoption and InitData publication (matching `drm/asahi` `g17/mod.rs` `Gpu::boot`).
 #[inline]
@@ -354,6 +362,8 @@ impl Firmware {
             ClassicPower {
                 gov: Governor::new(power::FLOOR),
                 clpc_busy: power::ClpcBusyShare::new(),
+                clpc_busy_seq: 0,
+                clpc_busy_last: None,
                 sksm_clpc_deadline_ns: None,
                 effective: 1,
                 ready: false,
@@ -411,8 +421,11 @@ impl Firmware {
                 m5_hist_count: AtomicU64::new(0),
                 clpc_ctx <- new_spinlock_irq!(None),
                 clpc_set_lock <- new_mutex!(()),
-                m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
-                m5_effort_fast: power::M5EffortFastpath::new(),
+                sksm_effort: power::SksmEffort::new(),
+                sksm_light_effort: AtomicU32::new(power::FULL_EFFORT),
+                sksm_load_effort: AtomicU32::new(0),
+                last_light_drain_ns: AtomicU64::new(0),
+                clpc_busy_seq: AtomicU64::new(0),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
@@ -1229,6 +1242,7 @@ impl Firmware {
             p.gov = Governor::new(top);
             let _ = self.feed.take_clpc_exec();
             p.clpc_busy.clear_active();
+            p.clpc_busy_last = None;
             p.ready = true;
         }
         if allow_idle {
@@ -1425,7 +1439,7 @@ impl Firmware {
             }
             shim::psd_set(self.raw_dev, c"psd-gfx1-asc", 2)?;
             shim::psd_set(self.raw_dev, c"psd-gfx-asc", 2)?;
-        } else if self.spec.is_j813_forms() && !self.sgx_base.is_null() {
+        } else if sksm_uses_t8142_ps_gfx(self.spec) && !self.sgx_base.is_null() {
             self.t8142_power_on_gfx();
             if self.spec.has_flag(CHIP_F_M5_FW_PREP)
                 && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64 {
@@ -1522,6 +1536,16 @@ impl Firmware {
             )?)
         } else { None };
         self.sksm_preboot_hw_setup()?;
+        if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+            && !self.sgx_base.is_null()
+            && crate::sleep::FabricSnapshot::supported(self.spec, self.sgx_size)
+        {
+            self.stage_a.lock().fabric =
+                crate::sleep::FabricSnapshot::capture(self.spec, self.sgx_size, |off| {
+                    // SAFETY: capture checks the complete window in the live SGX mapping.
+                    unsafe { bindings::readl(self.sgx_base.add(off).cast()) }
+                });
+        }
         let rtk_pri = self.init_rtkit_instance(0, false, false)?;
         let rtk_sec = dual_asc.then(|| self.init_rtkit_instance(1, true, false)).transpose()?;
         if j813 {

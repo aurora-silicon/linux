@@ -311,13 +311,11 @@ impl Firmware {
             self.release_m5_gating_hold();
         }
         self.stop_m5_thermal();
-        {
-            let mut st = self.m5_effort.lock();
-            st.reset();
-            self.m5_effort_fast.invalidate();
-        }
+        self.sksm_effort.reset();
+        let _set_guard = self.clpc_set_lock.lock();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
+            ctx.clear_core_probe();
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
         }
     }
@@ -337,7 +335,10 @@ impl Firmware {
             self.classic_wake_all_waiters();
             return;
         }
-        self.restore_clpc_effort();
+        {
+            let _set_guard = self.clpc_set_lock.lock();
+            self.restore_clpc_effort();
+        }
         for work in [&self.feed_work, &self.sksm_event_work, &self.event_pass_work] {
             shim::work_enable(load_ptr(work));
         }
@@ -443,6 +444,17 @@ impl Firmware {
             match step {
                 WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved, policy)?,
                 WakeStep::Bridge => {
+                    if !self.sgx_base.is_null() {
+                        self.stage_a.lock().fabric.restore(
+                            self.spec, self.sgx_size,
+                            // SAFETY: restore checks the fabric window in the bound SGX mapping.
+                            |off| unsafe { bindings::readl(self.sgx_base.add(off).cast()) },
+                            // SAFETY: the same checked offsets are used for the ordered writes.
+                            |off, val| unsafe {
+                                bindings::writel(val, self.sgx_base.add(off).cast())
+                            },
+                        );
+                    }
                     self.sksm_preboot_hw_setup()?;
                     for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
                         // SAFETY: stage_a_register_stop checked both SGX offsets.
@@ -562,6 +574,7 @@ impl Firmware {
                 let mut p = self.classic_power.lock();
                 let _ = self.feed.take_clpc_exec();
                 p.clpc_busy.clear_active();
+                p.clpc_busy_last = None;
                 self.classic_power_steady.store(0, Ordering::Release);
             }
             shim::work_disable(load_ptr(&self.feed_work));

@@ -422,7 +422,7 @@ impl Queue {
             }
         };
         if d.next < d.cmds.len() {
-            self.fw.poke_clpc();
+            self.fw.poke_clpc(d.cmds.len() - d.next > 1);
             self.vm.mark_binding_published();
         }
         let mut pending_db = 0u8;
@@ -701,7 +701,7 @@ impl Queue {
                 }
             }
             if !cmds.is_empty() {
-                self.fw.poke_clpc();
+                self.fw.poke_clpc(cmds.len() > 1);
                 self.vm.mark_binding_published();
                 let mut clpc_submitted = 0u32;
                 for (ci, cmd) in cmds.iter().enumerate() {

@@ -59,8 +59,8 @@ mod tier3;
 
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::boot::{
-    sksm_j813_defer_eps, sksm_v26b123_defer_eps, SksmGatingClear, sksm_gating_clear_stage,
-    rtkit_shmem_aligned_size,
+    sksm_j813_defer_eps, sksm_uses_t8142_ps_gfx, sksm_v26b123_defer_eps, SksmGatingClear,
+    sksm_gating_clear_stage, rtkit_shmem_aligned_size,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic::{
@@ -563,9 +563,11 @@ pub(crate) struct Firmware {
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     #[pin]
     clpc_set_lock: Mutex<()>,
-    #[pin]
-    m5_effort: SpinLockIrq<power::M5Effort>,
-    m5_effort_fast: power::M5EffortFastpath,
+    sksm_effort: power::SksmEffort,
+    sksm_light_effort: AtomicU32,
+    sksm_load_effort: AtomicU32,
+    last_light_drain_ns: AtomicU64,
+    clpc_busy_seq: AtomicU64,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.

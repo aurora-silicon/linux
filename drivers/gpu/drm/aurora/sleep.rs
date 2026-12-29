@@ -217,7 +217,8 @@ impl FabricSnapshot {
     }
 
     pub(crate) fn supported(spec: &ChipSpec, size: u64) -> bool {
-        spec.is_classic() && size >= (FABRIC_BASE + FABRIC_SIZE) as u64
+        (spec.is_classic() || spec.has_flag(CHIP_F_FABRIC_BRIDGE))
+            && size >= (FABRIC_BASE + FABRIC_SIZE) as u64
     }
 
     pub(crate) fn capture(spec: &ChipSpec, size: u64, mut read: impl FnMut(usize) -> u32) -> Self {

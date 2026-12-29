@@ -1614,13 +1614,16 @@ mod suite {
     #[test]
     fn test_demand_effort_chips() {
         let base = ok!(chip::lookup_by_id(0x8140));
-        for ver in [[26, 6, 2], [27, 2, 0]] {
-            assert!(!chip::select_sksm_for_fw(base, ver).has_demand_effort());
-        }
-        for id in [0x6050, 0x8142] {
+        assert!(!chip::select_sksm_for_fw(base, [26, 6, 2]).has_demand_effort());
+        let common = chip::select_sksm_for_fw(base, [27, 2, 0]);
+        assert!(common.has_demand_effort());
+        assert_eq!(common.light_effort(&chip::J700_STATE_MHZ[..11]), 0x55af);
+        assert_eq!(common.light_effort(&[]), 0x10000);
+        assert_eq!(common.light_effort(&[0, 338, 618, 1470]), 0x6ba0);
+        for id in [0x6040, 0x6041, 0x6050, 0x8142] {
             assert!(ok!(chip::lookup_by_id(id)).has_demand_effort());
         }
-        for id in [0x6040, 0x6041, 0x8132] {
+        for id in [0x8122, 0x6030, 0x8132] {
             assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
         }
     }

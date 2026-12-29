@@ -4,6 +4,12 @@
 
 use super::*;
 
+/// A whole decoder batch or a backed-up FIFO is a stronger signal
+/// than a render pass followed by its blit in the same ioctl.
+pub(crate) fn sksm_batch_boost(long: bool, drained: bool, cmds: usize, backlog: usize) -> bool {
+    long || !drained || cmds >= KICK_BATCH || crate::power::deep_queue(backlog)
+}
+
 pub(super) type OutSync = (SyncObj, u32, u64, Option<FenceChain>);
 
 pub(super) struct OutputAnchor {
@@ -1660,7 +1666,12 @@ impl Queue {
                         continue 'retry;
                     }
                     if !clpc_poked {
-                        self.fw.poke_clpc();
+                        if self.spec.has_demand_effort() && sksm_batch_boost(
+                            long, drained, cmds.len(), g.backlog[self.lane(cmd)].len(),
+                        ) {
+                            self.fw.boost_sksm_batch();
+                        }
+                        self.fw.poke_clpc(long || !drained || cmds.len() > 1);
                         clpc_poked = true;
                     }
                     let has_replay = replay.is_some();

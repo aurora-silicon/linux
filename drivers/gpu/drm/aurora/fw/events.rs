@@ -94,7 +94,6 @@ impl ActiveSlotMask {
             && (self.words[idx / 64].load(Ordering::Acquire) & (1u64 << (idx % 64))) != 0
     }
 
-    #[cfg(CONFIG_KUNIT = "y")]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.words.iter().all(|w| w.load(Ordering::Acquire) == 0)
@@ -255,6 +254,7 @@ pub(crate) struct FeedDetector {
     streak: AtomicU32,
     pub(super) until: AtomicU64,
     bound_until: AtomicU64,
+    effort_until: AtomicU64,
     pub(super) active: AtomicBool,
     pub(super) pending: AtomicBool,
     stopping: AtomicBool,
@@ -293,6 +293,7 @@ impl FeedDetector {
             streak: AtomicU32::new(0),
             until: AtomicU64::new(0),
             bound_until: AtomicU64::new(0),
+            effort_until: AtomicU64::new(0),
             active: AtomicBool::new(false),
             pending: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -420,8 +421,13 @@ impl FeedDetector {
                 }
             }
         } else {
-            self.bound_until
-                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
+            let until = now_ns.saturating_add(Self::BOUND_LINGER_NS);
+            self.bound_until.fetch_max(until, Ordering::AcqRel);
+            if ctx_sustained {
+                self.effort_until.fetch_max(
+                    now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::Release,
+                );
+            }
         }
     }
 
@@ -435,12 +441,13 @@ impl FeedDetector {
         !self.stopping.load(Ordering::Acquire) && now_ns < self.bound_until.load(Ordering::Acquire)
     }
 
-    /// True while a sustained GPU workload is active, whether GPU-bound (`bound`) or
-    /// refill/turnaround-exposed (`wanted`). Paced desktop compositing and short bursts
-    /// leave both false.
+    /// A single frame can contain enough tiny passes to trip the global
+    /// streak. Require the per-context minimum run for both kinds of feed
+    /// before carrying maximum effort into a later frame.
     #[inline]
     pub(crate) fn sustained(&self, now_ns: u64) -> bool {
-        self.bound(now_ns) || self.wanted(now_ns)
+        self.wanted(now_ns) || (!self.stopping.load(Ordering::Acquire)
+            && now_ns < self.effort_until.load(Ordering::Acquire))
     }
 
     #[inline]
