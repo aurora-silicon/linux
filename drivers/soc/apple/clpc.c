@@ -3711,6 +3711,10 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 				   clpc->low_power_mw,
 				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_mw) : 0,
 				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_level) : 0);
+		else if (clpc->gpu && clpc->gpu_power_cap && clpc->low_power_khz)
+			seq_printf(s, "gpu cap %u mW level %u\n",
+				   READ_ONCE(clpc->gpu->cap_mw),
+				   READ_ONCE(clpc->gpu->cap_level));
 		if (clpc->smc_np && clpc->sustained_mw && clpc->nr_sustained_keys) {
 			seq_puts(s, "sustained keys");
 			for (i = 0; i < clpc->nr_sustained_keys; i++) {

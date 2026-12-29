@@ -631,13 +631,14 @@ static void apple_clpc_gpu_cap_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, &max_level), 0u);
 	KUNIT_EXPECT_EQ(test, max_level, (unsigned int)APPLE_CLPC_GPU_CAP_MAX_LEVEL);
 
-	/* With apple,low-power-gpu-cap and no power target, hold open-loop level 1. */
+	/* Without an SMC, an opted-in board holds open-loop level 1. */
 	clpc->gpu_power_cap = true;
-	apple_clpc_publish_gpu_cap(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, &max_level), 1u);
 	clpc->gpu_power_cap = false;
-	apple_clpc_publish_gpu_cap(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 0u);
 
 	clpc->smc_np = &smc_np;
 	/* Without apple,low-power-gpu-cap the steps stay the CPU's. */
@@ -648,6 +649,18 @@ static void apple_clpc_gpu_cap_test(struct kunit *test)
 	gpu->active = false;
 
 	clpc->gpu_power_cap = true;
+	/* With an SMC but no power target, hold open-loop level 1 until low power ends. */
+	clpc->low_power_mw = 0;
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
+	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 1u);
+	clpc->low_power = false;
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
+	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 0u);
+	clpc->low_power = true;
+	clpc->low_power_mw = 5000;
+
 	/* An idle GPU keeps the cap at the target and leaves the step. */
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 5000u);
