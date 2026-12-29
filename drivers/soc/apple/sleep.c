@@ -16137,13 +16137,13 @@ static bool ultra_engine_ready(bool final) { return false; }
 static void ultra_engine_enter(void) { unreachable(); }
 #endif
 
-static int ultra_commit(void)
+static int ultra_commit(struct apple_sleep_coproc *gpu)
 {
-	struct apple_sleep_coproc *gpu = NULL;
-	unsigned long flags;
 	int ret;
 	u32 ps = readl(ultra.periph[0] + 0x298);
 	bool wake = pm_wakeup_pending();
+
+	lockdep_assert_irqs_disabled();
 
 	if (ultra_engine_enabled) {
 		u32 a = readl(ultra.periph[0] + 0x138), b = readl(ultra.periph[0] + 0x178);
@@ -16159,56 +16159,42 @@ static int ultra_commit(void)
 	}
 	if (ultra_engine_enabled)
 		ultra_irq_links(false);
-	if (ultra_engine_enabled && !ultra_pins_cycle(false)) {
+	if (ultra_engine_enabled && !ultra_pins_cycle(false))
 		return -EBUSY;
-	}
 	if (ultra_engine_enabled && ultra_session_task()) {
 		ultra_qspi_ready = false;
-		if (!ultra_qspi_cycle(false)) {
+		if (!ultra_qspi_cycle(false))
 			return -EBUSY;
-		}
 	}
-	if (ultra_engine_enabled && !ultra_atc_snapshot(true)) {
+	if (ultra_engine_enabled && !ultra_atc_snapshot(true))
 		return -EBUSY;
-	}
 	if (!READ_ONCE(ultra_shn) || !apple_sleep_enclave_registered() ||
 	    !ultra_sep_active || !apple_sleep_managed_ans() || !ultra_sep_ready(ps) ||
-	    wake || !ultra_gpu_seen || !ultra_gpu_active || ultra_gpu_hook(&gpu) != 1 ||
-	    !gpu || ultra_asleep.count != 5 || !ultra_engine_enabled || !ultra.context ||
-	    ultra.suspended != 8 || !ultra.active ||
+	    wake || !ultra_gpu_seen || !ultra_gpu_active || !gpu || !gpu->ready ||
+	    gpu->stopped || !gpu->last_stop || !gpu->data || ultra_asleep.count != 5 ||
+	    !ultra_engine_enabled || !ultra.context || ultra.suspended != 8 || !ultra.active ||
 	    !ultra_session_task() || READ_ONCE(ultra.s->mbox->resume_pa))
 		return -EBUSY;
 
-	local_irq_save(flags);
 	if (smp_processor_id() || !ultra_late_layout() ||
 	    !time_before(jiffies, ultra_deadline) || pm_wakeup_pending() ||
-	    !ultra_late_ready(ultra_offline[0]) || apple_sleep_coprocs_check_all()) {
-		local_irq_restore(flags);
+	    !ultra_late_ready(ultra_offline[0]) || apple_sleep_coprocs_check_all())
 		return -EBUSY;
-	}
 	ret = ultra.ans_halt ? ultra_ans_preflight() : -ENODEV;
-	if (ret) {
-		local_irq_restore(flags);
+	if (ret)
 		return ret;
-	}
-	if (ultra_gp_restart && !ultra_engine_ready(false)) {
-		local_irq_restore(flags);
+	if (ultra_gp_restart && !ultra_engine_ready(false))
 		return -EBUSY;
-	}
 	if (ultra_session_task()) {
 		if (ultra_engine_enabled) {
 			ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_STAMPS, 0,
 					      ultra_stamp_before);
-			if (ret && ret != -ENOENT) {
-				local_irq_restore(flags);
+			if (ret && ret != -ENOENT)
 				return ret;
-			}
 			if (ultra_alarm_snapshot(ultra.s) ||
 			    ultra.s->region->alarm_valid != !!ultra_caller_target ||
-			    ultra_gp_wake_check() || pm_wakeup_pending()) {
-				local_irq_restore(flags);
+			    ultra_gp_wake_check() || pm_wakeup_pending())
 				return -EBUSY;
-			}
 		}
 		/* Point of no return. Only this GPU, never all registered devices. */
 		ultra_phase = ULTRA_COMMITTED;
@@ -16222,10 +16208,8 @@ static int ultra_commit(void)
 	ret = apple_sleep_enclave_stop_all();
 	ultra_in_stop = false;
 	if (ret) {
-		if (!ultra_terminal) {
-			local_irq_restore(flags);
+		if (!ultra_terminal)
 			return ret;
-		}
 		goto reset;
 	}
 
@@ -16234,10 +16218,8 @@ static int ultra_commit(void)
 					20, 5000000);
 	if (!ret)
 		ultra_terminal_ans();
-	if (ultra_devices_ready) {
-		local_irq_restore(flags);
+	if (ultra_devices_ready)
 		return 0;
-	}
 reset:
 	pr_emerg("apple-sleep: power transition failed after commit, waiting for reset\n");
 	for (;;)
@@ -17238,7 +17220,7 @@ static bool ultra_late_layout(void)
 /* Arm the recovery watchdog before the last reversible checks. On
  * refusal, disarm it here. On wake the resume path owns the watchdog.
  */
-static int ultra_suspend_late(void)
+static int ultra_suspend_late(struct apple_sleep_coproc *gpu)
 {
 	unsigned long flags;
 	u32 route = 0, start = 0, finish = 0, vote = 0;
@@ -17267,7 +17249,7 @@ static int ultra_suspend_late(void)
 		if (!ret)
 			ret = ultra_check_watchdog();
 		if (!ret)
-			ret = ultra_session_task() ? ultra_commit() : -EPERM;
+			ret = ultra_session_task() ? ultra_commit(gpu) : -EPERM;
 		if (ultra_devices_ready) {
 			/* The physical return already thawed all CPUs and released SMC. */
 			ultra_asleep.count = 0;
@@ -17293,6 +17275,7 @@ static int ultra_suspend_late(void)
 
 static int ultra_prepare_late(void)
 {
+	struct apple_sleep_coproc *gpu = NULL;
 	int ret;
 
 	if (ultra.ans_active) {
@@ -17304,8 +17287,11 @@ static int ultra_prepare_late(void)
 			WRITE_ONCE(ultra_shn, true);
 	}
 
+	/* Device PM has quiesced the GPU. Resolve the hook before parking
+	 * the other CPUs, while the registry and OF lookups can sleep.
+	 */
 	if (ultra_gpu_active) {
-		int hooks = ultra_gpu_hook(NULL);
+		int hooks = ultra_gpu_hook(&gpu);
 
 		dev_dbg(ultra.s->dev, "GPU suspend enabled %u ready %d\n", ultra_gpu_active, hooks);
 		if (hooks != 1 || apple_sleep_commit_stops_coprocs())
@@ -17334,7 +17320,7 @@ static int ultra_prepare_late(void)
 			ret = -EIO;
 	}
 	if (!ret && ultra.combined_late)
-		ret = ultra_suspend_late();
+		ret = ultra_suspend_late(gpu);
 	if (ultra_devices_ready)
 		return 0;
 	if (!ret && apple_sleep_managed_ans() && !ultra.warn_cancelled)
