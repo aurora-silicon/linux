@@ -52,6 +52,7 @@ class FirstSetupWindowTest(unittest.TestCase):
             "if let Err(e) = committed",
             "self.sks_req_unload_keybag(handle)",
             "pin_window.provisioned(",
+            "store.keybag_evidence(bag_uuid)",
             '"sks: identity keybag provisioned\\n"',
         ]
         places = [self.provision.find(step) for step in steps]
@@ -82,11 +83,9 @@ class FirstSetupWindowTest(unittest.TestCase):
         self.assertIn("if self.open", holder)
         self.assertIn("store.close_first_setup()", holder)
         provisioned = function(self.sks, "provisioned")
-        self.assertLess(
-            provisioned.index("store.commit_keybag(uuid, arm_activation)"),
-            provisioned.index("diag::xart_guard_keybag_committed()"),
-        )
-        self.assertIn("self.open = false", provisioned)
+        steps = ["if self.open", "store.commit_keybag(uuid, arm_activation)", "self.open = false"]
+        places = [provisioned.index(step) for step in steps]
+        self.assertEqual(places, sorted(places), steps)
 
     def test_the_first_activation_holds_the_window_to_its_return(self):
         steps = [

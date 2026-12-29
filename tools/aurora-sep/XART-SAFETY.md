@@ -324,10 +324,10 @@ and from those `matching`:
 
 | `matching` | When | `aurora-sep-ready` |
 | --- | --- | --- |
-| `usable` | xART writes enabled with no guard, or a `legacy` install after a live verified match succeeded and persisted | ready |
+| `usable` | xART writes enabled with no guard, or a live match that was verified and saved moved it here from `legacy` on this boot | ready |
 | `unverified` | guard on, list loaded, nothing refused yet (on a warm-attach Mac, or a cold-boot Mac whose keybag matches a guarded completion entry with pins active) | restored, matching UNVERIFIED (not called ready; exit 0) |
-| `legacy` | cold-boot Mac with `xart_guard_pins=1`, valid persisted keybag, and an earlier driver's pin list (`first setup used` + pins within the board's limit) | restored, matching UNVERIFIED until a live verify succeeds (exit 0) |
-| `blocked` | xART writes disabled, a refusal seen, no list, or cold-boot guard cannot confirm the keybag | NOT ready (exit 1), with the reason and the `xart_guard=0` opt-out |
+| `legacy` | cold-boot Mac with `xart_guard_pins=1`, valid persisted keybag, and at least one pin, within the board's limit, that the list doesn't tie to that keybag: an earlier driver's list (`first setup used`), or a keybag created by a Touch ID reset after a completed first setup | restored, matching UNVERIFIED until a live verify succeeds (exit 0) |
+| `blocked` | xART writes disabled, a refusal seen, no list, or a cold-boot guard whose list neither names the keybag nor qualifies it for `legacy` | NOT ready (exit 1), with the reason and the `xart_guard=0` opt-out |
 | absent | a kernel that does not report it | restored, matching UNVERIFIED (exit 0) |
 
 The diag ABI is version 4 (`diag/abi`): `diag/xart_guard_pins` and the
@@ -372,8 +372,10 @@ it:
   a duplicate completion entry, or any damaged complete 32-byte entry causes
   the entire list to fail closed (`xart_guard_list=unavailable`). A kernel
   without pinning skips tagged entries and refuses those lockers as before.
-  Resetting Touch ID keeps the list, so a new keybag gets no window;
-  deleting the file gives the next create one.
+  Resetting Touch ID keeps the list, so a new keybag gets no window. It can
+  still use the pins, and `diag/matching` starts each boot at `legacy` until
+  a live match succeeds and is saved. Deleting the file gives the next create
+  a window.
 
 The file holds only record kinds and session ids, no key material.
 
@@ -490,12 +492,17 @@ and no list:
   entry, or pin count above `MAX_PINS` discards the entire list (fail-closed)
   so a corrupt pin cannot hide behind a later commit. Short torn tail bytes
   from an interrupted final append remain overwritten by the next append (and
-  disqualify legacy matching evidence).
+  disqualify a list that starts with `first setup used` from `legacy`).
 - Legacy pin lists written by earlier drivers (starting with `first setup
   used` plus 1+ valid pins within the board's pin limit and no torn tail)
   report `diag/matching` as `legacy` when paired with a valid persisted
   keybag; a real verification whose post-match state persists durably
   promotes `diag/matching` to `usable` for that boot.
+- A keybag created after a Touch ID reset is reported the same way, from the
+  boot that creates it, if the completed first setup left at least one valid
+  pin. Its UUID isn't added to the list, which holds one completion entry. If
+  the enclave rewrites a locker that isn't pinned, the guard refuses it and
+  `diag/matching` reads `blocked`; recover with a reset and the list removed.
 - On cold-boot boards (`Setup != Windows`), upstream's per-boot
   `KeybagCreate` and `KeybagSetup` windows never bypass the board-bounded pin
   policy. Without `xart_guard_pins=1`, at another level, or on an over-budget

@@ -76,19 +76,14 @@ impl<'a> SetupWindow<'a> {
         }
     }
 
-    /// The keybag has been committed. Record its UUID in the guard list and
-    /// keep J313's dormant allowance for activation of that same bag when
-    /// `arm_activation` holds. All other boards have finished.
+    /// The keybag has been committed. In the first setup, record its UUID in
+    /// the guard list and keep J313's dormant allowance for activation of that
+    /// same bag when `arm_activation` holds. All other boards have finished.
     fn provisioned(mut self, uuid: &[u8; 16], arm_activation: bool) -> Result<()> {
         if self.open {
-            if self
-                .sep
+            self.sep
                 .with_store(|store| store.commit_keybag(uuid, arm_activation))
-                .transpose()?
-                == Some(true)
-            {
-                crate::diag::xart_guard_keybag_committed();
-            }
+                .transpose()?;
             self.open = false;
         }
         Ok(())
@@ -1002,7 +997,8 @@ impl SepData {
                 "sks: UNLOAD_KEYBAG of the new identity keybag did not succeed; not arming the first-activation pin window\n"
             );
         }
-        if let Err(e) = pin_window.provisioned(bag_uuid.as_ref().unwrap_or(&uuid), unloaded) {
+        let bag_uuid = bag_uuid.as_ref().unwrap_or(&uuid);
+        if let Err(e) = pin_window.provisioned(bag_uuid, unloaded) {
             dev_err_ratelimited!(
                 self.dev,
                 "sks: could not record guarded keybag commit ({:?})\n",
@@ -1010,6 +1006,15 @@ impl SepData {
             );
             return false;
         }
+        // The probe reported a Mac without a keybag. A keybag created after a
+        // Touch ID reset had no window, so the list does not name it.
+        self.with_store(|store| {
+            crate::diag::xart_state(
+                store.writes_enabled(),
+                store.guard_state(),
+                store.keybag_evidence(bag_uuid),
+            );
+        });
         dev_info_ratelimited!(self.dev, "sks: identity keybag provisioned\n");
         true
     }

@@ -52,7 +52,6 @@ extern "C" {
     fn sep_diag_set_sensor_attach(state: c_int);
     fn sep_diag_set_restore(state: c_int);
     fn sep_diag_set_xart_guard(level: c_uint, list_loaded: bool, pins: bool, matching: c_int);
-    fn sep_diag_set_matching(matching: c_int);
     fn sep_diag_xart_guard_refused();
     #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
     fn sep_diag_xart_guard_refusals() -> c_uint;
@@ -299,12 +298,6 @@ pub(crate) fn restore(state: Restore) {
 
 static COLD: Atomic<bool> = Atomic::new(false);
 
-/// The caller verified the guarded identity after the keybag commit.
-pub(crate) fn xart_guard_keybag_committed() {
-    // SAFETY: stores the base status. A refusal takes precedence at readout.
-    unsafe { sep_diag_set_matching(crate::xart_guard::Matching::Unverified as c_int) };
-}
-
 /// The xART guard refused one of the enclave's writes or deletes.
 pub(crate) fn xart_guard_refused() {
     // SAFETY: no preconditions; increments one counter.
@@ -313,7 +306,7 @@ pub(crate) fn xart_guard_refused() {
 
 /// The current userspace verification completed with a durably saved match.
 pub(crate) fn verified_match() {
-    // SAFETY: promotes the base status only for a legacy pin list.
+    // SAFETY: promotes the base status only from `legacy`.
     unsafe { sep_diag_verified_match() };
 }
 

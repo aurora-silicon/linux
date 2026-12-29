@@ -1194,9 +1194,10 @@ void sep_diag_set_restore(int state)
 
 /*
  * Called at probe (before sep_diag_register() resets bind-scoped counts and
- * adds the group) and on writable reopen (finish_attach()), where refusals
- * already seen in this bind must stay visible. matching is derived in
- * xart_guard.rs (MatchFacts), which has KUnit tests for each case.
+ * adds the group), on writable reopen (finish_attach()) and once a new keybag
+ * is committed, where refusals already seen in this bind must stay visible.
+ * matching is derived in xart_guard.rs (MatchFacts), which has KUnit tests for
+ * each case.
  */
 void sep_diag_set_xart_guard(unsigned int level, bool list_loaded,
 			     bool pins, int matching)
@@ -1207,13 +1208,7 @@ void sep_diag_set_xart_guard(unsigned int level, bool list_loaded,
 	atomic_set(&sep_diag.matching, matching);
 }
 
-/* A guarded keybag was committed after probe. */
-void sep_diag_set_matching(int matching)
-{
-	atomic_set(&sep_diag.matching, matching);
-}
-
-/* A legacy installation can prove present-day usability by a real verify. */
+/* From "legacy", a real verify proves that this boot can save a match. */
 void sep_diag_verified_match(void)
 {
 	atomic_cmpxchg(&sep_diag.matching, SEP_DIAG_MATCHING_LEGACY,
