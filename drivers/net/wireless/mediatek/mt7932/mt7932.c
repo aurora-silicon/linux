@@ -158,6 +158,7 @@ static int mt_ring_alloc(struct mt7932 *m, struct mt7932_ring *q,
 {
 	unsigned int i;
 
+	q->partial = false;
 	q->count = count;
 	q->reg = W + (rx ? 0x500 : 0x300) + 16 * n;
 	q->desc = mt_alloc(m, count * sizeof(*q->desc), &q->dma);
@@ -327,7 +328,15 @@ static void mt_rx_drain(struct mt7932 *m, struct mt7932_ring *q)
 		dma_rmb();
 		length = (ctrl >> 16) & 0x3fff;
 		m->rx_ring_records[q - m->rx]++;
-		if (length <= MT7932_RX_CAPACITY && (ctrl & BIT(30)))
+		/* A packet can wrap the ring or continue in the next poll.
+		 * Repost every buffer, but skip the whole packet through
+		 * the descriptor with the last-segment bit set.
+		 */
+		if (q->partial || !(ctrl & BIT(30))) {
+			q->partial = !(ctrl & BIT(30));
+			goto repost;
+		}
+		if (length <= MT7932_RX_CAPACITY)
 			mt_receive(m, q->buffers + q->tail * RX_STRIDE, length);
 		else
 			dev_err_ratelimited(&m->pdev->dev, "RX length overflow %u\n", length);
@@ -348,6 +357,7 @@ static void mt_rx_drain(struct mt7932 *m, struct mt7932_ring *q)
 				mt_write(m, W + 0x1f4, 0xffff);
 			}
 		}
+repost:
 		/* Runtime owns all N slots; initial download reserves one empty. */
 		mt_rx_post(q, m->runtime_epoch ? q->tail : q->head);
 		q->head = (q->head + 1) % q->count;
