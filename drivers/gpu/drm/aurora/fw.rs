@@ -615,6 +615,7 @@ pub(crate) struct Firmware {
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
     clpc_light_effort: AtomicU32,
+    clpc_ultra_light_effort: AtomicU32,
     clpc_compute_only_until: AtomicU64,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
     #[pin]
