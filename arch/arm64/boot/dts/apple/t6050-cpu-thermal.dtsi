@@ -80,12 +80,24 @@
 / {
 	thermal-zones {
 		soc-die-thermal {
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			/* The SMC refreshes the die keys about once a second. */
 			polling-delay-passive = <1000>;
 			thermal-sensors = <&smc_hwmon 1000>;
 
 			trips {
+				soc_die_switch_on: soc-die-switch-on {
+					/*
+					 * Switch from 5 s idle polling to 1 s passive
+					 * polling before reaching the 100 C throttling
+					 * trip so sudden bursts do not wait up to 5 s
+					 * before passive stepping begins.
+					 */
+					temperature = <85000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
 				soc_die_passive: soc-die-passive {
 					/*
 					 * 10 C under the 110 C the SMC firmware
