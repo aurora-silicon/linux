@@ -176,6 +176,14 @@ def apply_mutation(body, t6050_helpers, mutation):
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         new = '\t\t\tarmed = !!(wd2_ctrl & (APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_RESET_EN));'
         return body.replace(old, new), t6050_helpers
+    if mutation == 'adopt-without-pending':
+        old = ('\t\t\t\tif ((wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) &&\n'
+               '\t\t\t\t    pm_hibernate_backstop_pending()) {')
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        new = ('\t\t\t\tif ((wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) &&\n'
+               '\t\t\t\t    IS_ENABLED(CONFIG_HIBERNATION)) {')
+        return body.replace(old, new), t6050_helpers
     if mutation == 'no-t6050-wake-restore':
         old = ('\tif (s->aon_wdt_marked) {\n'
                '\t\twritel(s->aon_wdt_saved, s->wdt_aux + AON_WDT_SLEEP);\n'
@@ -192,22 +200,21 @@ def apply_mutation(body, t6050_helpers, mutation):
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         return body.replace(old, '\t/* omitted WD1 RESET_EN */'), t6050_helpers
     if mutation == 'thaw-clobbers-backstop':
-        old = ('static int apple_wdt_thaw(struct device *dev)\n'
-               '{\n'
-               '\tstruct apple_wdt *wdt = dev_get_drvdata(dev);\n'
+        old = ('\tif (!wdt->hib_backstop)\n'
+               '\t\treturn apple_wdt_resume(dev);\n'
                '\n'
-               '\tif (wdt->hib_backstop)\n'
-               '\t\treturn 0;\n'
-               '\n'
-               '\treturn apple_wdt_resume(dev);\n'
-               '}')
+               '\tif (apple_wdt_use_smc_deadline(wdt) || !wdt->reconfig)\n'
+               '\t\treturn 0;\n')
         if old not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
-        new = ('static int apple_wdt_thaw(struct device *dev)\n'
-               '{\n'
-               '\treturn apple_wdt_resume(dev);\n'
-               '}')
+        new = '\treturn apple_wdt_resume(dev);\n'
         return body.replace(old, new), t6050_helpers
+    if mutation == 'thaw-keeps-lost-backstop':
+        old = ('\tif (!apple_wdt_hw_armed(wdt)) {\n'
+               '\t\twdt->hib_backstop = false;\n')
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        return body.replace(old, '\tif (!apple_wdt_hw_armed(wdt)) {\n'), t6050_helpers
     if mutation == 'no-deadline-wd1-adopt':
         old = '\t\t\t} else if ((wd1_ctrl & APPLE_WDT_CTRL_RESET_EN) && !is_kdump_kernel()) {'
         if old not in body:
@@ -233,6 +240,12 @@ def apply_mutation(body, t6050_helpers, mutation):
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         return body.replace(old, old.replace('!wdt->hib_backstop',
                                              '!wdt->hib_backstop && !apple_wdt_sleep_owned(wdd->parent)')), t6050_helpers
+    if mutation == 'route-off-boot-word':
+        old = ('(wdt->route_boot & ~APPLE_WDT_RECONFIG_MASK) |\n'
+               '\t\t\t\t\t       APPLE_WDT_RECONFIG_WD2)')
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        return body.replace(old, 'wdt->route_boot)'), t6050_helpers
     raise SystemExit(f'unknown mutation: {mutation}')
 
 
@@ -253,6 +266,9 @@ typedef uintptr_t resource_size_t;
 #define BIT(x) (1u << (x))
 #define GENMASK(h, l) (((~0u) << (l)) & (~0u >> (31 - (h))))
 #define U32_MAX 0xffffffffu
+/* The kernel under test is built with hibernation, as the J815 one is. */
+#define CONFIG_HIBERNATION 1
+#define IS_ENABLED(option) (option)
 #define MSEC_PER_SEC 1000u
 #define __iomem
 #define GFP_KERNEL 0
@@ -309,6 +325,7 @@ struct hibernation_backstop {
 	void (*disarm)(void);
 };
 static const struct hibernation_backstop *mock_backstop;
+/* Set while a restore is pending (resume= or a /sys/power/resume write in flight). */
 static bool mock_resume_pending;
 static inline bool pm_hibernate_resume_pending(void) { return mock_resume_pending; }
 static inline void hibernation_set_backstop(const struct hibernation_backstop *b)
@@ -461,12 +478,14 @@ static void record_write(const volatile void *addr, u32 val)
 {
 	assert(write_log_len < 256);
 	if (addr == (const volatile void *)&reconfig_reg) {
-		if ((val & GENMASK(5, 4)) == BIT(4)) {
+		if ((val & GENMASK(5, 4)) == BIT(4) &&
+		    ((val & BIT(3)) || (reconfig_reg & GENMASK(5, 4)) != BIT(4))) {
 			/*
 			 * Routing WD2 bark to cold reset must never occur while
 			 * IRQ_EN is set, IRQ_STATUS is latched, BITE is short,
 			 * CUR >= BARK, or without a readl() barrier on the
-			 * separate watchdog register block first.
+			 * separate watchdog register block first. A stop only
+			 * drops !AWL (bit 3) from the route that is already set.
 			 */
 			assert((mmio_regs[0x2c / 4] & (BIT(0) | BIT(1))) == 0);
 			assert(mmio_regs[0x24 / 4] == U32_MAX);
@@ -612,6 +631,11 @@ static void *dev_get_drvdata(struct device *dev)
 static bool is_kdump_kernel(void)
 {
 	return mock_kdump;
+}
+
+static bool pm_hibernate_backstop_pending(void)
+{
+	return mock_resume_pending;
 }
 
 static void watchdog_set_nowayout(struct watchdog_device *wdd, bool nowayout) {}
@@ -949,6 +973,7 @@ int main(void)
 	mock_dt_timeout = 20; /* verify watchdog_init_timeout() runs before takeover */
 	/* A running WD2 bark is adopted as the restore backstop; keep the DT timeout here. */
 	hibernation_restore_timeout = 0;
+	mock_resume_pending = true;
 	expect_hw_running_before_wd2_write = true;
 	reconfig_reg = 0x000001a5u; /* bits 8+ must be preserved, the low byte is replaced */
 	mmio_regs[0x1c / 4] = BIT(2); /* legacy WD1 armed before probe */
@@ -961,6 +986,12 @@ int main(void)
 	wdd = registered_wdd;
 	assert(mock_sleep_reg_res == &mock_wdt_res);
 	assert(mock_infos == 3); /* WD1 and WD2 RESET_EN takeover, and the running WD2 adopted as the restore backstop */
+	mock_resume_pending = false;
+	/* Adopted: a backstop is never fed, the ping leaves WD2 counting. */
+	mmio_regs[0x20 / 4] = 7u;
+	assert(wdd->ops->ping(wdd) == 0);
+	assert(mmio_regs[0x20 / 4] == 7u);
+	mmio_regs[0x20 / 4] = 0;
 	assert(mmio_regs[0x1c / 4] == 0); /* WD1 cleared */
 	assert(watchdog_hw_running(wdd));
 	assert(reconfig_reg == 0x00000118u);
@@ -982,6 +1013,16 @@ int main(void)
 		assert(i_stop >= 0 && i_bite > i_stop && i_cur > i_bite && i_bark > i_cur);
 		assert(i_clr > i_bark && i_reconfig > i_clr && i_en > i_reconfig);
 	}
+
+	/*
+	 * Nothing was restored: the PM core ends the adopted backstop at late init
+	 * (hibernation_backstop_disarm()). The watchdog is open by then, so WD2
+	 * goes on as the everyday, fed watchdog.
+	 */
+	set_bit(WDOG_ACTIVE, &wdd->status);
+	apple_wdt_hib_disarm();
+	assert(watchdog_hw_running(wdd));
+	assert(mmio_regs[0x2c / 4] == BIT(0));
 
 	/* 4. WD2 start / ping / set_timeout / get_timeleft / underflow / stop */
 	write_log_len = 0;
@@ -1145,6 +1186,29 @@ int main(void)
 	teardown_pdev(&pdev);
 
 	/*
+	 * 7c2. The boot loader's running WD2 bark on a boot with no restore
+	 * pending (an ordinary boot, or a probe after software_resume() gave
+	 * up): taken over as the everyday watchdog and fed, never adopted as
+	 * the unfed backstop that nothing would disarm (J704: reset ~30 s in).
+	 */
+	reset_hw(true, 24000000UL, false);
+	mock_resume_pending = false;
+	expect_hw_running_before_wd2_write = true;
+	mmio_regs[0x2c / 4] = BIT(0);
+	assert(apple_wdt_probe(&pdev) == 0);
+	expect_hw_running_before_wd2_write = false;
+	wdd = registered_wdd;
+	assert(mock_infos == 1); /* "taking over running WD2 as the watchdog" */
+	assert(watchdog_hw_running(wdd));
+	assert(mmio_regs[0x2c / 4] == BIT(0));
+	assert(mmio_regs[0x28 / 4] == 30u * 24000000u);
+	mmio_regs[0x20 / 4] = 12u * 24000000u;
+	assert(wdd->ops->ping(wdd) == 0);
+	assert(mmio_regs[0x20 / 4] == 0); /* fed */
+	assert(mmio_regs[0x2c / 4] == BIT(0));
+	teardown_pdev(&pdev);
+
+	/*
 	 * 7d. Idle pre-probe with only stale latched IRQ_STATUS clears status and stays stopped;
 	 * WD2 is parked, then its bark is routed to a cold reset (bits 5:4 = 01, nothing else)
 	 */
@@ -1237,6 +1301,51 @@ int main(void)
 		t6050_sleep_wake_wdt(&s);
 		assert(find_write(true, 0x2c, 0x10u, 0) < 0);
 		assert(reconfig_reg == 0x10u);
+	}
+
+	/*
+	 * 10b. The word was 0 at boot. A clean close must not put that back: the
+	 * sleep driver arms WD2 without writing the route, and its bark would
+	 * reset nothing. The same goes for a restore that gave up.
+	 */
+	reset_hw(true, 24000000UL, false);
+	assert(reconfig_reg == 0);
+	assert(apple_wdt_probe(&pdev) == 0);
+	wdd = registered_wdd;
+	assert(reconfig_reg == APPLE_WDT_RECONFIG_WD2);
+	assert(wdd->ops->start(wdd) == 0);
+	assert(reconfig_reg == (APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2));
+	assert(wdd->ops->stop(wdd) == 0);
+	assert(reconfig_reg == APPLE_WDT_RECONFIG_WD2);
+	assert(apple_wdt_hib_arm() == 0);
+	assert(reconfig_reg == (APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2));
+	apple_wdt_hib_disarm();
+	assert(mmio_regs[0x2c / 4] == 0);
+	assert(reconfig_reg == APPLE_WDT_RECONFIG_WD2);
+	teardown_pdev(&pdev);
+
+	/* 10b. A WD2 backstop gone at .thaw: the everyday watchdog runs, and its pings feed it */
+	{
+		struct apple_wdt *wdt;
+
+		reset_hw(true, 24000000UL, false);
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = to_apple_wdt(wdd);
+		set_bit(WDOG_ACTIVE, &wdd->status);
+		assert(wdd->ops->set_timeout(wdd, 30) == 0);
+		assert(wdd->ops->start(wdd) == 0);
+		assert(apple_wdt_hib_arm() == 0);
+		assert(wdt->hib_backstop);
+		mmio_regs[0x2c / 4] = 0; /* WD2_CTRL: disarmed behind the driver's back */
+		assert(apple_wdt_thaw(&pdev.dev) == 0);
+		assert(!wdt->hib_backstop);
+		assert(mmio_regs[0x2c / 4] & APPLE_WDT_CTRL_IRQ_EN);
+		mmio_regs[0x20 / 4] = 5u * 24000000u; /* WD2_CUR_TIME */
+		assert(wdd->ops->ping(wdd) == 0);
+		assert(mmio_regs[0x20 / 4] == 0);
+		clear_bit(WDOG_ACTIVE, &wdd->status);
+		teardown_pdev(&pdev);
 	}
 
 	/* 11. WD1 hibernation backstop: opt-in DT gate, arm, clamp, freeze/thaw preservation, disarm, restore */
@@ -1370,13 +1479,32 @@ int main(void)
 		mock_has_deadline = true;
 		deadline_reg = 12345u;
 		mmio_regs[0x1c / 4] = BIT(2);
+		mock_resume_pending = true;
 		assert(apple_wdt_probe(&pdev) == 0);
+		mock_resume_pending = false;
 		wdd = registered_wdd;
 		wdt = to_apple_wdt(wdd);
 		assert(watchdog_hw_running(wdd));
 		assert(wdt->hib_backstop);
 		assert(mmio_regs[0x1c / 4] == 0);
 		assert(deadline_reg != 0);
+		teardown_pdev(&pdev);
+
+		/* 12b2. No restore pending: a leftover deadline goes, a running WD1 is adopted and fed */
+		reset_hw(true, 24000000UL, false);
+		mock_has_deadline = true;
+		deadline_reg = 12345u;
+		mmio_regs[0x1c / 4] = BIT(2);
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = to_apple_wdt(wdd);
+		assert(deadline_reg == 0);
+		assert(!wdt->hib_backstop);
+		assert(watchdog_hw_running(wdd));
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		mmio_regs[0x10 / 4] = 10u * 24000000u;
+		assert(wdd->ops->ping(wdd) == 0);
+		assert(mmio_regs[0x10 / 4] == 0);
 		teardown_pdev(&pdev);
 
 		/* 12c. Non-RESET_EN WD1 (e.g. stray IRQ_EN) is cleared and NOT adopted */
@@ -1492,7 +1620,9 @@ int main(void)
 		reset_hw(true, 24000000UL, false);
 		mock_has_deadline = true;
 		deadline_reg = 12345u;
+		mock_resume_pending = true;
 		assert(apple_wdt_probe(&pdev) == 0);
+		mock_resume_pending = false;
 		wdd = registered_wdd;
 		wdt = to_apple_wdt(wdd);
 		assert(wdt->hib_backstop);
@@ -1651,6 +1781,8 @@ static int apple_sleep_managed_wd_register(void *data, apple_managed_wd_fn fn)
         if 'hibernation_restore_timeout' not in body:
             body += ('static unsigned int hibernation_restore_timeout;\n'
                      '#define APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT 0\n')
+        if 'apple_wdt_hib_disarm' not in body:
+            body += 'static void apple_wdt_hib_disarm(void) {}\n'
     code = PREFIX + body + t6050_part + MAIN
 
     def run(out):
