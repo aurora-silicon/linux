@@ -28,6 +28,19 @@ MUTATIONS = {
     "unbound-coproc-ignored": ("apple_sleep_deep_vetoed", "sleep_gate_unbound_running(s)", "NULL"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
+    # An image that the next boot's initrd makes unresumable is written all the same.
+    "keystore-only-ignored": ("sep_pm_notify", "sep_keystore_only()", "sep_keystore_only() && false"),
+    # An image is loaded over a kernel that already used the boot's SEP session.
+    "used-session-ignored": ("aura_hibernate_pm_notify", "aura_sep_session == AURA_SEP_FREE", "true"),
+    # A probe that passed its check starts the enclave while the image is being loaded.
+    "image-session-ignored": ("aura_hibernate_sep_session_claim", "return -EPROBE_DEFER;", "return 0;"),
+    "claim-not-recorded": ("aura_hibernate_sep_session_claim", "aura_sep_session = AURA_SEP_CLAIMED;", ";"),
+    # A probe that failed before its first message, or a failed restore, keeps the session.
+    "claim-kept": ("aura_hibernate_sep_session_release", "aura_sep_session = AURA_SEP_FREE;", ";"),
+    "image-kept": ("aura_hibernate_pm_notify", "aura_sep_session = AURA_SEP_FREE;", ";"),
+    "waiting-probe-forgotten": ("aura_hibernate_pm_notify", "driver_deferred_probe_resume_done();", ";"),
+    # A session in use is given back when the probe's claim goes away.
+    "used-released": ("aura_hibernate_sep_session_release", "== AURA_SEP_CLAIMED", "!= AURA_SEP_IMAGE"),
     # An enclave that no longer answers is told to sleep all the same.
     "enclave-silent-ignored": ("sep_pm_deep_vetoed", "sep_pm_silent()", "false"),
     # A failed M1 PMP recovery is known before tasks freeze.
@@ -45,6 +58,7 @@ resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
 sleep = (root / "drivers/soc/apple/sleep.c").read_text()
 pm_shim = (root / "drivers/soc/apple/pm_shim.c").read_text()
+aura_hib = (root / "drivers/soc/apple/aura-hibernate.c").read_text()
 pmp = (root / "drivers/soc/apple/pmp-t8103.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
@@ -77,11 +91,35 @@ functions |= {
         "sep_pm_veto_unregister",
     )
 }
+for name in (
+    "aura_hibernate_sep_session_claim",
+    "aura_hibernate_sep_session_used",
+    "aura_hibernate_sep_session_release",
+    "aura_hibernate_pm_notify",
+):
+    functions[name] = function(aura_hib, name)
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
 for name in ("t8103_pmp_sleep_error", "t8103_pmp_deep_vetoed"):
     functions[name] = function(pmp, name)
 
 assert "devm_apple_sleep_deep_veto(dev, t8103_pmp_deep_vetoed)" in function(pmp, "t8103_pmp_probe")
+
+# The SEP driver claims the session before it touches anything a restored kernel goes on with, and
+# says that it uses it before it opens the xART store for writing, which may repair it, and before
+# anything can reach the enclave.
+sep_probe = (root / "drivers/soc/apple/sep.rs").read_text().split("fn probe<'bound>(", 1)[1]
+assert sep_probe.count("SessionClaim::new()?") == 1
+claim = sep_probe.index("let session = SessionClaim::new()?;")
+assert sep_probe.index("driver_deferred_probe_wait_resume(") < claim
+for step in ("dt::registration_already_sent(", "pm::keep_domains(", "SepData::new(pdev, &session)"):
+    assert claim < sep_probe.index(step), step
+assert -1 < sep_probe.find("session.used();\n        *data.mbox.lock() = Some(Mailbox::new_byname(")
+assert sep_probe.index("Mailbox::new_byname(") < sep_probe.index("data.attach(&sep_node)?")
+sep_new = (root / "drivers/soc/apple/sep.rs").read_text().split("-> Result<Arc<SepData>> {", 1)[1]
+opened = sep_new.index("xart_store::Store::open_owner(")
+assert "        if xart_writes {\n            session.used();\n        }\n        let store" in sep_new[:opened]
+assert "store::Store::open()" not in sep_new[:opened]
+assert "register_pm_notifier(&aura_hibernate_pm_nb)" in function(aura_hib, "aura_hibernate_init")
 
 if args.mutation:
     name, old, new = MUTATIONS[args.mutation]
@@ -125,7 +163,9 @@ for soc in ("t6040", "t8103"):
     assert desc and ".require_enclave = true," in desc[1], soc + "_sleep_soc"
 
 fixture = Path(__file__).with_suffix(".c").read_text()
-actual = structure(sleep, "apple_sleep_deep_veto") + "".join(functions.values())
+states = re.search(r"^enum aura_sep_session \{.*?^\};\n", aura_hib, re.M | re.S)[0]
+states += "static enum aura_sep_session aura_sep_session;\nstatic struct spinlock aura_sep_session_lock;\n"
+actual = structure(sleep, "apple_sleep_deep_veto") + states + "".join(functions.values())
 with tempfile.TemporaryDirectory(prefix="sleep-deep-veto-") as tmp:
     c, exe = Path(tmp) / "test.c", Path(tmp) / "test"
     c.write_text(fixture.replace("/* ACTUAL_FUNCTIONS */", actual))
