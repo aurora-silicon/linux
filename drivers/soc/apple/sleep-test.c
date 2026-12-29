@@ -3054,6 +3054,20 @@ static int ultra_test_fail_settle(void __iomem *word, u32 mask, u32 want)
 	return -ETIMEDOUT;
 }
 
+static void apple_sleep_test_ultra_ans_deadline(struct kunit *test)
+{
+	const u32 sec = WDT_TICKS_PER_S, limit = 45 * sec, bite = 60 * sec;
+
+	/* A valid restart can span the old 10 s cutoff. */
+	KUNIT_EXPECT_TRUE(test, ultra_ans_restart_ready(3, 13 * sec, 5, limit, bite, limit));
+	KUNIT_EXPECT_TRUE(test, ultra_ans_restart_ready(3, limit - 1, 5, limit, bite, limit));
+	KUNIT_EXPECT_FALSE(test, ultra_ans_restart_ready(3, limit, 5, limit, bite, limit));
+	KUNIT_EXPECT_FALSE(test, ultra_ans_restart_ready(2, sec, 5, limit, bite, limit));
+	KUNIT_EXPECT_FALSE(test, ultra_ans_restart_ready(3, sec, 0, limit, bite, limit));
+	KUNIT_EXPECT_FALSE(test, ultra_ans_restart_ready(3, sec, 5, 10 * sec, bite, limit));
+	KUNIT_EXPECT_FALSE(test, ultra_ans_restart_ready(3, sec, 5, limit, 0, limit));
+}
+
 static void apple_sleep_test_ultra_display_rollback(struct kunit *test)
 {
 	struct ultra_sleep *u = kunit_kzalloc(test, sizeof(*u), GFP_KERNEL);
@@ -6591,6 +6605,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_ultra_recover),
 	KUNIT_CASE(apple_sleep_test_ultra_sequence),
 	KUNIT_CASE(apple_sleep_test_t6050_ultra_topology),
+	KUNIT_CASE(apple_sleep_test_ultra_ans_deadline),
 	KUNIT_CASE(apple_sleep_test_ultra_display_rollback),
 	KUNIT_CASE(apple_sleep_test_t6050_external_banks),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),

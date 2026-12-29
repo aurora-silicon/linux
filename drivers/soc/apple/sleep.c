@@ -13342,6 +13342,13 @@ static bool __maybe_unused ultra_return_mailbox(struct aura_s2r_mailbox *m, u64 
 	       !READ_ONCE(m->resume_pa) && ultra_epoch_valid(READ_ONCE(m->resumes), epoch, via_aura);
 }
 
+static bool __maybe_unused ultra_ans_restart_ready(unsigned int step, u32 count, u32 ctl,
+						    u32 alarm, u32 bite, u32 limit)
+{
+	return step == 3 && count < limit && ctl == 5 && alarm == limit &&
+	       bite == 60 * WDT_TICKS_PER_S;
+}
+
 #if defined(CONFIG_KEXEC_CORE) && defined(CONFIG_ARM64_CTXR_EXECMEM)
 #define ULTRA_WDT_PA 0x28836c000ULL
 #define ULTRA_ROUTE_PA 0x28833002cULL
@@ -15868,7 +15875,7 @@ static void ultra_ipi_receipt(void *data)
 
 static void ultra_ans_restart_once(void)
 {
-	u32 value, count, limit, status;
+	u32 value, count, limit, status, ctl, alarm, bite;
 	unsigned int step;
 	int ret;
 
@@ -15900,19 +15907,23 @@ static void ultra_ans_restart_once(void)
 		if (ret)
 			break;
 	}
-	if (step == 3) {
+	count = readl(ultra_wd_page + WDT_WD2_COUNT);
+	ctl = readl(ultra_wd_page + WDT_WD2_CTL);
+	alarm = readl(ultra_wd_page + WDT_WD2_ALARM);
+	bite = readl(ultra_wd_page + 0x24);
+	/* Accept a completed ANS wake anywhere before the armed WD2 bark so
+	 * slow RTKit/boot-status waits within the 45 s window still reach
+	 * device resume, media verification and APPLE_MANAGED_WD_RETURN.
+	 */
+	if (ultra_ans_restart_ready(step, count, ctl, alarm, bite, limit)) {
 		ultra_finish_data = ultra.ans_data;
 		ultra_finish_disk = ultra.ans_wake;
-	}
-	ultra.ans_wake = NULL;
-	count = readl(ultra_wd_page + WDT_WD2_COUNT);
-	if (step == 3 && count < 10 * WDT_TICKS_PER_S &&
-	    readl(ultra_wd_page + WDT_WD2_CTL) == 5 &&
-	    readl(ultra_wd_page + WDT_WD2_ALARM) == limit)
 		ultra_devices_ready = true;
-	else if (count < 39 * WDT_TICKS_PER_S)
+	} else if (count < 39 * WDT_TICKS_PER_S) {
 		writel(max_t(u32, 10 * WDT_TICKS_PER_S, count + 5 * WDT_TICKS_PER_S),
 		       ultra_wd_page + WDT_WD2_ALARM);
+	}
+	ultra.ans_wake = NULL;
 }
 
 static void ultra_resume_cpus(void)
