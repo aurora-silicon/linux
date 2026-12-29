@@ -605,7 +605,7 @@ shim_nonnull!(
     fn hrtimer_disable => aurora_shim_hrtimer_disable(timer_ctx: *mut HrtimerCtx);
     fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
     fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
-        ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
+        ctx: *mut ClpcCtx, effort: u32, seen_compute_waits: u64,
     );
     fn clpc_note_submissions => aurora_shim_clpc_note_submissions(
         ctx: *mut ClpcCtx, count: u32,

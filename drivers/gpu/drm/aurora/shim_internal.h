@@ -39,18 +39,18 @@ struct platform_device;
 struct sg_table;
 
 /*
- * Host waiters on output fences, in shim_fence.c. The CLPC effort code reads
+ * Host waiters on compute-only fences, in shim_fence.c. The effort code reads
  * them with a barrier that pairs with aurora_out_enable_signaling().
  */
-extern atomic_t aurora_out_waiters;
-extern atomic64_t aurora_out_waits;
+extern atomic_t aurora_out_compute_waiters;
+extern atomic64_t aurora_out_compute_waits;
 
 /* Set while the active context runs below full effort, in shim_clpc.c. */
 extern atomic_t aurora_m5_below_full;
 
 void __aurora_clpc_boost_for_waiter(void);
 
-/* Runs under dma_fence->lock for each new waiter, so the usual case is inline. */
+/* Runs under dma_fence->lock for each compute wait, so the usual case is inline. */
 static inline void aurora_clpc_boost_for_waiter(void)
 {
 	if (likely(!atomic_read(&aurora_m5_below_full)))
@@ -322,7 +322,7 @@ u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
 				 bool demand_effort);
 void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
-				  u64 seen_waits);
+				  u64 seen_compute_waits);
 u64 aurora_shim_clpc_poke_seq(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_drained(struct aurora_clpc_ctx *ctx, u64 seq);
 void aurora_shim_clpc_note_submissions(struct aurora_clpc_ctx *ctx, u32 count);

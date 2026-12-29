@@ -311,11 +311,7 @@ impl Firmware {
             self.release_m5_gating_hold();
         }
         self.stop_m5_thermal();
-        {
-            let mut st = self.m5_effort.lock();
-            st.reset();
-            self.m5_effort_fast.invalidate();
-        }
+        self.sksm_effort.reset();
         let _set_guard = self.clpc_set_lock.lock();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {

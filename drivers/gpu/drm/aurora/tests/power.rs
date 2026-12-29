@@ -510,6 +510,13 @@ mod suite {
         /* Window expiry marks utilisation stale while powered. */
         let stale = st.snapshot(200_000_000, pv, mhz);
         eqs!(stale.util_status => STATS_STALE);
+        out.len = 0;
+        checks!(stale.write(&mut out).is_ok());
+        let text = core::str::from_utf8(&out.buf[..out.len]).unwrap_or("");
+        checks!(text.contains("utilisation_status stale\n"));
+        for key in ["util_tiler_percent", "util_renderer_percent", "util_device_percent"] {
+            checks!(text.lines().any(|line| line.strip_prefix(key) == Some(" unsupported")));
+        }
 
         /* Power-gated cores read idle 0% and pstate 0 (0 Hz) once window expires. */
         st.gate();
@@ -1513,38 +1520,107 @@ mod suite {
     }
 
     #[test]
-    fn test_paced_render_and_refill() {
-        let mut e = power::M5Effort::new();
-        let mut share = power::ClpcBusyShare::new();
-        let mut now = 1_000_000_000;
-        let mut last = 0;
+    fn test_sksm_dvfs_waited_desktop() {
+        use kernel::dma_fence::RawDmaFence;
+        use power::{active_effort, load_effort, ClpcBusyShare, SksmEffort, FULL_EFFORT};
+
+        let slot = stamp_slot!(24, 0);
+        let floor = active_effort(&chip::J700_STATE_MHZ[..11], false);
+        let feed = fw::FeedDetector::new_gated(fence::COMMAND_TIMESTAMP_HZ);
+        let mut share = ClpcBusyShare::new();
+        let effort = SksmEffort::new();
+        let (before, waits) = shim::out_waiters();
+        let compute = shim::out_compute_waiters();
+        let mut load = 0;
         for frame in 0..120 {
-            assert_eq!(power::paced_redraw(now, last), frame != 0);
-            share.on_publish(now);
-            assert_eq!(share.ramp_check(now, Some(25_000_000)), Some(2_000_000));
-            e.note_waiters(now, (0, frame));
-            assert_eq!(e.paced_effort(0), 0);
-            assert_eq!(e.paced_effort(1), power::FULL_EFFORT);
-            last = now + 43_900;
-            assert!(share.light_run(last));
-            share.on_drain(last);
-            assert!(!share.light_run(last));
-            now += 16_666_667;
+            let start = 1_000_000_000 + frame * 16_666_667;
+            let end = start + 1_500_000;
+            if let Some(action) = share.on_publish(start) {
+                load = load_effort(action);
+            }
+            // Twelve consecutive passes trip the global streak, but finish
+            // in 1.5 ms. The compositor overlaps the waiting client.
+            let (f, stamp) = ok!(slot.push(false));
+            let out = ok!(shim::OutFence::new()).arm_exported(&[f.raw()], None, false);
+            // SAFETY: out owns the live exported fence until retirement below.
+            unsafe { kernel::bindings::dma_fence_enable_signaling(out.raw()) };
+            eqs!(shim::out_waiters() => (before + 1, waits + frame + 1),
+                 shim::out_compute_waiters() => compute);
+            let tick = (frame + 1) * fence::COMMAND_TIMESTAMP_HZ / 60;
+            let pass = fence::COMMAND_TIMESTAMP_HZ / 8000;
+            for i in 0..12 {
+                let t = tick + i * pass;
+                feed.note(1, t, t + pass, start + (i + 1) * 125_000);
+            }
+            assert!(feed.bound(end));
+            assert!(!feed.sustained(end));
+            assert!(!share.boost_due(end));
+            assert!(!queue::sksm_batch_boost(false, true, 12, 0));
+            let urgent = power::queue_pressure(2, 2, || shim::out_waiters().0)
+                || feed.sustained(end) || shim::out_compute_waiters().0 != 0;
+            eqs!(effort.request(end, floor, load, urgent) => floor);
+            assert!(floor < FULL_EFFORT);
+            eqs!(slot.retire_hardirq(stamp, 1) => 1);
+            ok!(shim::fence_wait(out.raw(), 1000));
+            let (exec, unmeasured) = feed.take_clpc_exec();
+            share.record_exec(exec, unmeasured);
+            assert!(share.light_run(end));
+            effort.drain(end, share.run_ns(end), || true);
+            if let Some(action) = share.on_drain(end) {
+                load = load_effort(action);
+            }
+            assert!(!share.light_run(end));
         }
-        assert!(!power::paced_redraw(last + 1_999_999, last));
-        assert!(!power::paced_redraw(last + power::CLPC_BUSY_IDLE_RESET_NS, last));
-        e.note_compute_waiters(now, (0, 1));
-        assert_eq!(e.paced_effort(0), power::FULL_EFFORT);
-        e.reset();
-        e.note_bound(true);
-        assert_eq!(e.paced_effort(0), power::FULL_EFFORT);
-        share.on_publish(now);
-        assert_eq!(share.ramp_check(now + 1_500_000, None), Some(500_000));
-        assert_eq!(share.ramp_check(now + 2_000_000, Some(25_000_000)), Some(25_000_000));
-        assert!(!share.light_run(now + 2_000_000));
-        share.on_drain(now + 8_000_000);
-        share.on_publish(now + 8_100_000);
-        assert!(!share.light_run(now + 8_200_000));
+        eqs!(shim::out_waiters() => (before, waits + 120));
+    }
+
+    #[test]
+    fn test_sksm_dvfs_paced_ramp() {
+        use power::{active_effort, load_effort, ClpcBusyShare, SksmEffort, FULL_EFFORT};
+
+        let floor = active_effort(&chip::J700_STATE_MHZ[..11], false);
+        let mut previous = floor;
+        for percent in [20, 40, 50, 60, 80] {
+            let mut share = ClpcBusyShare::new();
+            let effort = SksmEffort::new();
+            let mut load = 0;
+            let busy = 16_666_667 * percent / 100;
+            for frame in 0..=24 {
+                let now = 1_000_000_000 + frame * 16_666_667;
+                let vote = effort.request(now, floor, load, false);
+                if let Some(action) = share.on_publish(now) {
+                    load = load_effort(action);
+                }
+                assert!(vote >= floor);
+                if frame > 0 && percent >= 80 {
+                    // The very next refill must lift before the 200 ms sample.
+                    assert_eq!(vote, FULL_EFFORT);
+                }
+                if frame > 0 && percent <= 50 {
+                    assert!(!share.boost_due(now + busy));
+                    assert!(vote < FULL_EFFORT);
+                }
+                if frame == 24 {
+                    assert!(vote > previous);
+                    previous = vote;
+                }
+                if let Some(dt) = share.ramp_check(now, None).filter(|dt| *dt < busy) {
+                    let tick = now + dt;
+                    if let Some(action) = share.on_service(tick, true) {
+                        load = load_effort(action);
+                    }
+                    assert!(frame == 0 || percent >= 80);
+                    let peak = effort.request(tick, floor, load, share.boost_due(tick));
+                    assert_eq!(peak, FULL_EFFORT);
+                }
+                share.record_exec(busy, false);
+                effort.drain(now + busy, share.run_ns(now + busy), || true);
+                if let Some(action) = share.on_drain(now + busy) {
+                    load = load_effort(action);
+                }
+            }
+        }
+        assert_eq!(previous, FULL_EFFORT);
     }
 
     #[test]
@@ -1562,109 +1638,89 @@ mod suite {
     }
 
     #[test]
-    fn test_m5_demand_effort() {
-        use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
+    fn test_sksm_dvfs_boost_and_drain() {
+        use power::{ClpcBusyShare, SksmEffort, FULL_EFFORT, SKSM_CLPC_KEEPALIVE_NS};
 
-        let mut e = M5Effort::new();
-        let t0 = 1_000_000_000u64;
+        let effort = SksmEffort::new();
+        let mut share = ClpcBusyShare::new();
+        let now = 1_000_000_000;
+        share.on_publish(now);
+        assert_eq!(share.ramp_check(now, Some(SKSM_CLPC_KEEPALIVE_NS)), Some(2_000_000));
+        assert_eq!(share.ramp_check(now + 1_500_000, None), Some(500_000));
+        assert!(!share.boost_due(now + 1_999_999));
+        assert!(share.boost_due(now + 2_000_000));
+        assert_eq!(share.ramp_check(now + 2_000_000, None), None);
+        for elapsed in [2_000_000, 27_000_000, 52_000_000] {
+            let t = now + elapsed;
+            assert_eq!(effort.request(t, 0, 0, share.boost_due(t)), FULL_EFFORT);
+        }
+        let end = now + 60_000_000;
+        effort.drain(end, share.run_ns(end), || true);
+        share.on_drain(end);
+        assert_eq!(effort.request(end + 1_000_000, 0, 0, false), FULL_EFFORT);
+        assert_eq!(effort.request(end + SKSM_CLPC_KEEPALIVE_NS, 0, 0, false), 0);
 
-        // Light paced compositing: no waiters, not GPU-bound -> 0 on M5, FULL_EFFORT on non-M5.
-        assert!(!e.note_bound(false));
-        assert!(!e.note_waiters(t0, (0, 0)));
-        assert!(!e.note_compute_waiters(t0, (0, 0)));
-        assert_eq!(m5_submission_effort(true, &e), 0);
-        assert_eq!(m5_submission_effort(false, &e), FULL_EFFORT);
+        assert!(queue::sksm_batch_boost(true, true, 1, 0));
+        assert!(queue::sksm_batch_boost(false, false, 1, 0));
+        assert!(queue::sksm_batch_boost(false, true, 32, 0));
+        assert!(queue::sksm_batch_boost(false, true, 1, 4));
+        assert!(power::queue_pressure(4, 1, || 0));
+        assert!(power::queue_pressure(1, 4, || 4));
+        assert!(!power::queue_pressure(1, 4, || 1));
+        assert!(!power::queue_pressure(2, 2, || 4));
+        let next = end + 2 * SKSM_CLPC_KEEPALIVE_NS;
+        effort.boost(next);
+        assert_eq!(effort.request(next, 0, 0, false), FULL_EFFORT);
+        effort.reset();
+        share.clear_active();
+        assert_eq!(effort.request(next, 0, 0, false), 0);
+        share.on_publish(next);
+        assert_eq!(share.ramp_check(next, None), Some(2_000_000));
 
-        // Active host waiter lifts M5 effort to FULL_EFFORT and holds for EFFORT_IDLE_HOLD_NS.
-        assert!(e.note_waiters(t0 + 1_000_000, (1, 1)));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
-        assert!(!e.note_waiters(t0 + 1_000_000 + EFFORT_IDLE_HOLD_NS - 1, (0, 1)));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
-        assert!(e.note_waiters(t0 + 1_000_000 + EFFORT_IDLE_HOLD_NS, (0, 1)));
-        assert_eq!(m5_submission_effort(true, &e), 0);
-
-        // A wait that began and completed between polls still lifts via seen_waits delta.
-        let t1 = t0 + 50_000_000;
-        assert!(e.note_waiters(t1, (0, 2)));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
-        assert!(e.note_waiters(t1 + EFFORT_IDLE_HOLD_NS, (0, 2)));
-        assert_eq!(m5_submission_effort(true, &e), 0);
-
-        // Pure-compute waiter lifts M5 effort independently and decays after EFFORT_IDLE_HOLD_NS.
-        let t2 = t1 + 50_000_000;
-        assert!(e.note_compute_waiters(t2, (1, 1)));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
-        assert!(!e.note_compute_waiters(t2 + EFFORT_IDLE_HOLD_NS - 1, (0, 1)));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
-        assert!(e.note_compute_waiters(t2 + EFFORT_IDLE_HOLD_NS, (0, 1)));
-        assert_eq!(m5_submission_effort(true, &e), 0);
-
-        // Sustained GPU-bound loop lifts without host waiters and drops once unbound.
-        assert!(e.note_bound(true));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
-        assert!(e.note_bound(false));
-        assert_eq!(m5_submission_effort(true, &e), 0);
-
-        // Reset clears latched state (suspend / quiesce).
-        assert!(e.note_bound(true));
-        assert!(e.note_waiters(t2 + 100_000_000, (1, 3)));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
-        e.reset();
-        assert_eq!(m5_submission_effort(true, &e), 0);
-
-        // Active-work keepalive preserves FULL_EFFORT across long (> 20 ms / > 50 ms) in-flight
-        // passes after linger windows expire, while keeping light unwaited passes at 0.
-        let t3 = t2 + 200_000_000;
-        e.note_bound(false);
-        e.note_waiters(t3, (0, 3));
-        e.note_compute_waiters(t3, (0, 1));
-        let light = m5_submission_effort(true, &e);
-        assert_eq!(light, 0);
-        e.note_published(light);
-        assert_eq!(e.keepalive_effort(), 0);
-        // Host waiter boost mid-pass lifts and latches FULL_EFFORT for subsequent keepalives.
-        e.note_waiters(t3 + 25_000_000, (0, 4));
-        assert_eq!(e.keepalive_effort(), FULL_EFFORT);
-        e.note_waiters(t3 + 25_000_000 + EFFORT_IDLE_HOLD_NS, (0, 4));
-        assert_eq!(m5_submission_effort(true, &e), 0);
-        assert_eq!(e.keepalive_effort(), FULL_EFFORT);
-        // Bound pass keeps FULL_EFFORT on keepalive after FeedDetector linger drops.
-        e.note_bound(true);
-        let heavy = m5_submission_effort(true, &e);
-        assert_eq!(heavy, FULL_EFFORT);
-        e.note_published(heavy);
-        e.note_bound(false);
-        assert_eq!(e.keepalive_effort(), FULL_EFFORT);
-        // Next light submission clears the latch cleanly.
-        let next_light = m5_submission_effort(true, &e);
-        assert_eq!(next_light, 0);
-        e.note_published(next_light);
-        assert_eq!(e.keepalive_effort(), 0);
-        // Reset also clears the active-run latch.
-        e.note_published(FULL_EFFORT);
-        e.reset();
-        assert_eq!(e.keepalive_effort(), 0);
+        // A single long render per frame still needs a full vote on
+        // refill at sub-60 FPS, without relying on a presentation wait.
+        for hz in [30, 45, 55] {
+            let period = 1_000_000_000 / hz;
+            let busy = period * 4 / 5;
+            effort.reset();
+            for frame in 0..8 {
+                let start = next + frame * period;
+                if frame != 0 {
+                    assert_eq!(effort.request(start, 0, 0, false), FULL_EFFORT);
+                }
+                effort.drain(start + busy, busy, || true);
+            }
+        }
     }
 
     #[test]
-    fn test_m5_demand_effort_sustained_and_sub60_hold() {
-        use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
+    fn test_sksm_dvfs_racing_drain() {
+        use power::{SksmEffort, FULL_EFFORT};
+
+        let effort = SksmEffort::new();
+        let now = 1_000_000_000;
+        effort.boost(now);
+        // A kick already at the gate prevents early expiry.
+        effort.drain(now + 100, 100, || false);
+        assert_eq!(effort.request(now + 101, 0, 0, false), FULL_EFFORT);
+        // A new request between the idle observation and the deadline
+        // update must survive the old drain, even within the same jiffy.
+        effort.drain(now + 200, 200, || {
+            effort.boost(now + 201);
+            true
+        });
+        assert_eq!(effort.request(now + 202, 0, 0, false), FULL_EFFORT);
+        effort.drain(now + 300, 99, || true);
+        assert_eq!(effort.request(now + 301, 0, 0, false), 0);
+    }
+
+    #[test]
+    fn test_sksm_dvfs_sustained() {
+        use power::{SksmEffort, FULL_EFFORT};
 
         const HZ: u64 = 24_000_000;
         const US: u64 = HZ / 1_000_000;
-
-        // Hold window bridges 30 FPS (33.3 ms) and 60 FPS (16.7 ms) once-per-frame waits
-        // without exceeding AURORA_CLPC_IDLE_MS (50 ms).
-        assert!(EFFORT_IDLE_HOLD_NS >= 33_333_334);
-        assert!(EFFORT_IDLE_HOLD_NS < 50_000_000);
-
-        let mut e = M5Effort::new();
-        let t0 = 1_000_000_000u64;
-        assert!(e.note_waiters(t0, (1, 1)));
-        assert!(!e.note_waiters(t0 + 33_333_333, (0, 1)));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
-        assert!(e.note_waiters(t0 + EFFORT_IDLE_HOLD_NS, (0, 1)));
-        assert_eq!(m5_submission_effort(true, &e), 0);
+        let e = SksmEffort::new();
 
         // Sustained single-context stream in the turnaround/refill-exposed regime sets
         // wanted() while skipping bound_until; sustained() must still keep M5 at FULL_EFFORT.
@@ -1680,12 +1736,11 @@ mod suite {
         assert!(exposed.wanted(last_now));
         assert!(!exposed.bound(last_now));
         assert!(exposed.sustained(last_now));
-        assert!(e.note_bound(exposed.sustained(last_now)));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert_eq!(e.request(last_now, 0, 0, exposed.sustained(last_now)), FULL_EFFORT);
         assert!(exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
         assert!(!exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS));
-        assert!(e.note_bound(exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS)));
-        assert_eq!(m5_submission_effort(true, &e), 0);
+        e.drain(last_now, 400_000, || true);
+        assert_eq!(e.request(last_now + 1_000_000, 0, 0, false), 0);
 
         // Sustained GPU-bound stream sets bound() while leaving wanted() false.
         let bound = fw::FeedDetector::new_gated(HZ);
@@ -1700,9 +1755,7 @@ mod suite {
         assert!(!bound.wanted(last_now));
         assert!(bound.bound(last_now));
         assert!(bound.sustained(last_now));
-        assert!(e.note_bound(bound.sustained(last_now)));
-        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
-        assert!(e.note_bound(false));
+        assert_eq!(e.request(last_now, 0, 0, bound.sustained(last_now)), FULL_EFFORT);
 
         // Paced 60 Hz desktop compositing (gap >= 2 ms) leaves sustained() false -> effort 0.
         let paced = fw::FeedDetector::new_gated(HZ);
@@ -1715,8 +1768,7 @@ mod suite {
         }
         let last_now = now - 16_667_000;
         assert!(!paced.sustained(last_now));
-        assert!(!e.note_bound(paced.sustained(last_now)));
-        assert_eq!(m5_submission_effort(true, &e), 0);
+        assert_eq!(e.request(last_now, 0, 0, paced.sustained(last_now)), 0);
 
         // Short single-context burst (< 8 ms min run) leaves sustained() false -> effort 0.
         let burst = fw::FeedDetector::new_gated(HZ);
@@ -1729,7 +1781,7 @@ mod suite {
         }
         let last_now = now - 400_000;
         assert!(!burst.sustained(last_now));
-        assert_eq!(m5_submission_effort(true, &e), 0);
+        assert_eq!(e.request(last_now, 0, 0, burst.sustained(last_now)), 0);
     }
 
     #[test]
@@ -3111,77 +3163,29 @@ mod suite {
         checks!(released);
     }
 
-    /// `M5EffortFastpath` serves steady-state queries lock-free and falls back on every
-    /// bound, waiter, hold-expiry, refresh, or invalidation edge.
     #[test]
-    fn test_m5_effort_fastpath_transitions() {
-        use power::{
-            m5_submission_effort, M5Effort, M5EffortFastpath, EFFORT_FASTPATH_REFRESH_NS,
-            EFFORT_IDLE_HOLD_NS, FULL_EFFORT,
-        };
+    fn test_sksm_dvfs_opps() {
+        use power::{active_effort, load_effort, ClpcBusyAction::Set, SksmEffort, FULL_EFFORT};
 
-        let mut st = M5Effort::new();
-        let fast = M5EffortFastpath::new();
-        let slow = |st: &mut M5Effort,
-                    fast: &M5EffortFastpath,
-                    now: u64,
-                    bound: bool,
-                    w: (u32, u64),
-                    cw: (u32, u64)| {
-            st.note_bound(bound);
-            st.note_waiters(now, w);
-            st.note_compute_waiters(now, cw);
-            let eff = m5_submission_effort(true, st);
-            st.note_published(eff);
-            let until = st.fastpath_valid_until(now, eff, w, cw);
-            fast.publish(eff, until, w.1, cw.1, bound);
-            (eff, w.1)
-        };
-
-        /* Cold cache misses. */
-        eqs!(fast.try_fast(1_000, false, (0, 0), (0, 0)) => None);
-
-        /* Light steady state (effort = 0): hits lock-free, misses on bound or any waiter. */
-        eqs!(slow(&mut st, &fast, 1_000, false, (0, 0), (0, 0)) => (0, 0));
-        eqs!(
-            fast.try_fast(2_000, false, (0, 0), (0, 0)) => Some((0, 0)),
-            fast.try_fast(2_000, true, (0, 0), (0, 0)) => None,
-            fast.try_fast(2_000, false, (1, 0), (0, 0)) => None,
-            fast.try_fast(2_000, false, (0, 1), (0, 0)) => None,
-            fast.try_fast(2_000, false, (0, 0), (1, 0)) => None,
-            fast.try_fast(2_000, false, (0, 0), (0, 1)) => None,
-        );
-
-        /* Sustained GPU bound steady state: hits until bound drops or a waiter appears. */
-        eqs!(slow(&mut st, &fast, 10_000, true, (0, 0), (0, 0)) => (FULL_EFFORT, 0));
-        eqs!(
-            fast.try_fast(1_000_000_000, true, (0, 0), (0, 0)) => Some((FULL_EFFORT, 0)),
-            fast.try_fast(1_000_000_000, false, (0, 0), (0, 0)) => None,
-            fast.try_fast(1_000_000_000, true, (0, 1), (0, 0)) => None,
-        );
-
-        /* Waiter hold window: hits strictly before expiry and misses at exact expiry. */
-        let t0 = 100_000_000u64;
-        eqs!(slow(&mut st, &fast, t0, false, (0, 1), (0, 0)) => (FULL_EFFORT, 1));
-        eqs!(
-            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS - 1, false, (0, 1), (0, 0))
-                => Some((FULL_EFFORT, 1)),
-            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => None,
-        );
-        eqs!(slow(&mut st, &fast, t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => (0, 1));
-
-        /* Continuous blocked waiter: hits for REFRESH_NS then misses to refresh last_wait_ns. */
-        let t1 = 200_000_000u64;
-        eqs!(slow(&mut st, &fast, t1, false, (1, 2), (0, 0)) => (FULL_EFFORT, 2));
-        eqs!(
-            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS - 1, false, (1, 2), (0, 0))
-                => Some((FULL_EFFORT, 2)),
-            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS, false, (1, 2), (0, 0)) => None,
-        );
-
-        /* Invalidation forces slow path. */
-        fast.invalidate();
-        eqs!(fast.try_fast(t1 + 1, false, (1, 2), (0, 0)) => None);
+        let table = &chip::J700_STATE_MHZ[..11];
+        let floor = active_effort(table, false);
+        let effort = SksmEffort::new();
+        let mut last = floor;
+        let mut next = 2;
+        for share in 0..=1000 {
+            let load = load_effort(Set(share));
+            let vote = effort.request(1, floor, load, false);
+            assert!(vote >= last && vote <= FULL_EFFORT);
+            assert!(vote * 1470 >= 492 * FULL_EFFORT);
+            if next < table.len() && vote * 1470 >= table[next] * FULL_EFFORT {
+                next += 1;
+            }
+            last = vote;
+        }
+        assert_eq!(next, table.len());
+        assert_eq!(effort.request(1, FULL_EFFORT, 0, false), FULL_EFFORT);
+        assert_eq!(effort.request(1, 0, 0, false), 0);
+        assert_eq!(effort.request(1, 0, FULL_EFFORT, false), FULL_EFFORT);
     }
 
     #[test]

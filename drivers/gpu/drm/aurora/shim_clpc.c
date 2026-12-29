@@ -45,7 +45,7 @@ struct aurora_clpc_ctx {
 };
 
 /*
- * Active demand-effort M5 context for immediate host-waiter lift from
+ * Active demand-effort M5 context for immediate compute-waiter lift from
  * aurora_out_enable_signaling().
  * Lock order: ctx->lock -> aurora_m5_effort_lock -> ctx->state_lock;
  *             dma_fence->lock -> aurora_m5_effort_lock -> ctx->state_lock.
@@ -317,7 +317,7 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
 }
 
 void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
-				  u64 seen_waits)
+				  u64 seen_compute_waits)
 {
 	unsigned long flags, now_jiffies;
 	bool need_wake = false;
@@ -345,8 +345,9 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 				 * order below_full=1 before reading waiter counters.
 				 */
 				smp_mb();
-				if (atomic_read(&aurora_out_waiters) > 0 ||
-				    (u64)atomic64_read(&aurora_out_waits) != seen_waits)
+				if (atomic_read(&aurora_out_compute_waiters) > 0 ||
+				    (u64)atomic64_read(&aurora_out_compute_waits) !=
+				    seen_compute_waits)
 					effort = 0x10000;
 			}
 			if (!was_active) {

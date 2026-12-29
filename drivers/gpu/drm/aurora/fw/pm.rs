@@ -1234,10 +1234,8 @@ impl Firmware {
             shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false);
             shim::clpc_quiesce(prev.raw());
         }
-        {
-            let mut st = self.m5_effort.lock();
-            st.reset();
-            self.m5_effort_fast.invalidate();
+        if self.spec.has_demand_effort() {
+            self.sksm_effort.reset();
         }
         {
             let mut p = self.classic_power.lock();
@@ -1418,6 +1416,9 @@ impl Firmware {
             p.clpc_busy.record_exec(exec_ns, unmeasured);
             if self.spec.has_demand_effort() {
                 let end = crate::fence::now_ns();
+                self.sksm_effort.drain(end, p.clpc_busy.run_ns(now), || {
+                    self.kick_in_flight.load(Ordering::Acquire) == 0 && self.active_slots.is_empty()
+                });
                 let light = p.clpc_busy.light_run(now) && !self.feed.sustained(end);
                 self.last_light_drain_ns.store(if light { end } else { 0 }, Ordering::Release);
                 if light {
@@ -1452,7 +1453,7 @@ impl Firmware {
             self.record_sksm_load(action);
             let pending = self.record_clpc_busy_action(&mut p, action);
             let mut next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), active);
-            let boost = !p.clpc_busy.light_run(now);
+            let boost = p.clpc_busy.boost_due(now);
             if active && self.spec.has_demand_effort() {
                 next = p.clpc_busy.ramp_check(now, next);
             }
@@ -1477,6 +1478,7 @@ impl Firmware {
             let mut p = self.classic_power.lock();
             let _ = self.feed.take_clpc_exec();
             p.clpc_busy.clear_active();
+            self.sksm_effort.reset();
             self.sksm_load_effort.store(0, Ordering::Relaxed);
             p.sksm_clpc_deadline_ns = None;
             self.classic_power_steady.store(0, Ordering::Release);
@@ -1486,54 +1488,31 @@ impl Firmware {
     }
 
     fn sksm_desired_effort(&self, keepalive: bool, queued: bool) -> (u32, u64) {
-        let (effort, waits) = self.sksm_demand(keepalive, queued);
-        if effort == power::FULL_EFFORT {
-            return (effort, waits);
-        }
-        // Apply both floors even on a cache hit or an active-work refresh.
-        let floor = self.sksm_light_effort.load(Ordering::Acquire);
-        let load = self.sksm_load_effort.load(Ordering::Relaxed);
-        (effort.max(floor).max(load), waits)
-    }
-
-    fn sksm_demand(&self, keepalive: bool, queued: bool) -> (u32, u64) {
         if !self.spec.has_demand_effort() {
             return (power::FULL_EFFORT, 0);
         }
         let now = crate::fence::now_ns();
-        let bound = queued || self.feed.sustained(now);
-        let paced = !bound && power::paced_redraw(
-            now, self.last_light_drain_ns.load(Ordering::Acquire),
-        );
-        let waiters = shim::out_waiters();
-        let compute_waiters = shim::out_compute_waiters();
-        if !keepalive && !paced {
-            if let Some(hit) = self.m5_effort_fast.try_fast(now, bound, waiters, compute_waiters) {
-                return hit;
-            }
-        }
-        let mut st = self.m5_effort.lock();
-        st.note_bound(bound);
-        st.note_waiters(now, waiters);
-        st.note_compute_waiters(now, compute_waiters);
-        let effort = if keepalive {
-            self.m5_effort_fast.invalidate();
-            st.keepalive_effort()
-        } else if paced {
-            // The exception is for this frame only. Do not cache it across
-            // a subsequent kick which may be feeding a busy game.
-            self.m5_effort_fast.invalidate();
-            let eff = st.paced_effort(waiters.0);
-            st.note_published(eff);
-            eff
-        } else {
-            let eff = power::m5_submission_effort(true, &st);
-            st.note_published(eff);
-            let valid_until = st.fastpath_valid_until(now, eff, waiters, compute_waiters);
-            self.m5_effort_fast.publish(eff, valid_until, waiters.1, compute_waiters.1, bound);
-            eff
-        };
-        (effort, waiters.1)
+        let floor = self.sksm_light_effort.load(Ordering::Acquire);
+        let load = self.sksm_load_effort.load(Ordering::Relaxed);
+        let (compute, waits) = shim::out_compute_waiters();
+        // A timer tick carries the run deadline. At submission, batching
+        // and overlap are only hints to check actual queue pressure.
+        let pressure = queued && (keepalive || power::queue_pressure(
+            self.kick_in_flight.load(Ordering::Acquire),
+            self.active_slots.snapshot().to_u128().count_ones(),
+            || shim::out_waiters().0,
+        ));
+        let urgent = pressure || compute != 0 || self.feed.sustained(now);
+        let last = self.last_light_drain_ns.load(Ordering::Acquire);
+        let stale = last != 0 && now.saturating_sub(last) >= power::CLPC_BUSY_IDLE_RESET_NS;
+        let effort = self.sksm_effort.request(now, floor, if stale { 0 } else { load }, urgent);
+        (effort, waits)
+    }
+
+    /// The decoder knows when work spans a whole batch, or includes
+    /// a long ray tracing or acceleration structure command.
+    pub(crate) fn boost_sksm_batch(&self) {
+        self.sksm_effort.boost(crate::fence::now_ns());
     }
 
     fn refresh_sksm_clpc_active(&self, boost: bool) {

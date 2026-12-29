@@ -63,10 +63,10 @@ struct aurora_out {
 	struct dma_fence published;
 };
 
-atomic_t aurora_out_waiters = ATOMIC_INIT(0);
-atomic64_t aurora_out_waits = ATOMIC64_INIT(0);
-static atomic_t aurora_out_compute_waiters = ATOMIC_INIT(0);
-static atomic64_t aurora_out_compute_waits = ATOMIC64_INIT(0);
+static atomic_t aurora_out_waiters = ATOMIC_INIT(0);
+static atomic64_t aurora_out_waits = ATOMIC64_INIT(0);
+atomic_t aurora_out_compute_waiters = ATOMIC_INIT(0);
+atomic64_t aurora_out_compute_waits = ATOMIC64_INIT(0);
 static DEFINE_PER_CPU(int, aurora_out_chaining);
 
 static const struct dma_fence_ops aurora_out_ops;
@@ -121,17 +121,18 @@ static bool aurora_out_enable_signaling(struct dma_fence *fence)
 		out->waited = true;
 		atomic_inc(&aurora_out_waiters);
 		atomic64_inc(&aurora_out_waits);
+		/* A presentation fence can be armed on every redraw. */
 		if (out->compute_only) {
 			out->compute_waited = true;
 			atomic_inc(&aurora_out_compute_waiters);
 			atomic64_inc(&aurora_out_compute_waits);
+			/*
+			 * Pair with aurora_shim_clpc_poke_effort(). Publish
+			 * the counters before reading aurora_m5_below_full.
+			 */
+			smp_mb();
+			aurora_clpc_boost_for_waiter();
 		}
-		/*
-		 * Pair with aurora_shim_clpc_poke_effort(): order the waiter
-		 * counter increments before reading aurora_m5_below_full.
-		 */
-		smp_mb();
-		aurora_clpc_boost_for_waiter();
 	}
 	return true;
 }

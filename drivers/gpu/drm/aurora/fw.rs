@@ -563,9 +563,7 @@ pub(crate) struct Firmware {
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     #[pin]
     clpc_set_lock: Mutex<()>,
-    #[pin]
-    m5_effort: SpinLockIrq<power::M5Effort>,
-    m5_effort_fast: power::M5EffortFastpath,
+    sksm_effort: power::SksmEffort,
     sksm_light_effort: AtomicU32,
     sksm_load_effort: AtomicU32,
     last_light_drain_ns: AtomicU64,

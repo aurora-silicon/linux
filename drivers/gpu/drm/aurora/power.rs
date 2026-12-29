@@ -5,7 +5,7 @@
 //! the host publishes in three GLOBALS selectors, busy or not, so the host requests one from the
 //! GPU's busy share of each window: up to the top state under load, down to the floor when idle.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Highest selector any Classic table can have: S10 on the eleven-row J773g table (stock
 /// policy.rs:11).
@@ -620,6 +620,7 @@ pub(crate) struct ClpcBusyShare {
     window_start: Option<u64>,
     busy_since: Option<u64>,
     continuous_since: Option<u64>,
+    previous_run_ns: u64,
     isolated: bool,
     idle_since: Option<u64>,
     busy_ns: u64,
@@ -637,6 +638,7 @@ impl ClpcBusyShare {
             window_start: None,
             busy_since: None,
             continuous_since: None,
+            previous_run_ns: 0,
             isolated: false,
             idle_since: None,
             busy_ns: 0,
@@ -653,6 +655,7 @@ impl ClpcBusyShare {
         self.window_start = None;
         self.busy_since = None;
         self.continuous_since = None;
+        self.previous_run_ns = 0;
         self.isolated = false;
         self.idle_since = None;
         self.busy_ns = 0;
@@ -730,12 +733,29 @@ impl ClpcBusyShare {
         })
     }
 
-    /// Revisit a first unqueued pass once, before the ordinary keepalive.
-    /// Do not turn sustained work into a periodic two-millisecond poll.
+    pub(crate) fn run_ns(&self, now: u64) -> u64 {
+        self.continuous_since.map_or(0, |start| now.saturating_sub(start))
+    }
+
+    // Revisit an unknown pass after one burst gap. Once a paced stream
+    // establishes a duration, allow that much work plus the same margin
+    // before boosting. Cap the delay at half a governor window. A refill
+    // without an idle gap gets the short deadline again.
+    fn ramp_remaining(&self, now: u64) -> u64 {
+        let previous = if self.isolated { self.previous_run_ns } else { 0 };
+        let budget = previous.saturating_add(BURST_GAP_NS).min(WINDOW_NS / 2);
+        budget.saturating_sub(self.run_ns(now))
+    }
+
+    pub(crate) fn boost_due(&self, now: u64) -> bool {
+        self.ramp_remaining(now) == 0
+    }
+
+    /// Schedule one check per run. Keep the normal keepalive once boosted.
     pub(crate) fn ramp_check(&self, now: u64, next: Option<u64>) -> Option<u64> {
-        if self.light_run(now) {
-            let elapsed = now.saturating_sub(self.continuous_since.unwrap_or(now));
-            return classic_next_check(next, Some(BURST_GAP_NS - elapsed));
+        let remaining = self.ramp_remaining(now);
+        if remaining != 0 && self.continuous_since.is_some() {
+            return classic_next_check(next, Some(remaining));
         }
         next
     }
@@ -768,6 +788,7 @@ impl ClpcBusyShare {
     fn idle(&mut self, now: u64) {
         if let Some(since) = self.busy_since.take() {
             self.busy_ns = self.busy_ns.saturating_add(now.saturating_sub(since));
+            self.previous_run_ns = self.run_ns(now);
             self.continuous_since = None;
             self.idle_since = Some(now);
         }
@@ -980,9 +1001,8 @@ impl ClpcBusyShare {
 /// Full firmware performance effort (16.16 fixed point, 1.0).
 pub(crate) const FULL_EFFORT: u32 = 0x10000;
 
-/// Map the CLPC busy share to a 16.16 floor using the same low and
-/// high utilization thresholds as Classic demand. A missing sample
-/// leaves the OPP floor and the immediate queue/waiter boosts intact.
+/// Fraction of the available effort range to request, using the same
+/// low and high utilization thresholds as Classic demand.
 pub(crate) fn load_effort(action: ClpcBusyAction) -> u32 {
     let ClpcBusyAction::Set(share) = action else { return 0 };
     share.clamp(100, 700).saturating_sub(100) * FULL_EFFORT / 600
@@ -1003,276 +1023,72 @@ pub(crate) fn active_effort(mhz: &[u32], allow_coarse_base: bool) -> u32 {
     (u64::from(*active) * u64::from(FULL_EFFORT)).div_ceil(u64::from(*top)) as u32
 }
 
-/// Hold window after the last host waiter before M5 effort drops back to 0 (40 ms).
-///
-/// Spans 25–60+ FPS frame intervals so once-per-frame fence waits do not drop effort
-/// mid-frame, while still decaying below `AURORA_CLPC_IDLE_MS` (50 ms) when idle.
-pub(crate) const EFFORT_IDLE_HOLD_NS: u64 = 40_000_000;
-/// Refresh cadence for `last_wait_ns` while a host waiter remains continuously blocked (5 ms).
-pub(crate) const EFFORT_FASTPATH_REFRESH_NS: u64 = 5_000_000;
-
-/// A recent isolated drain distinguishes a paced redraw from a refill.
-/// Discard old history along with the CLPC busy window.
-pub(crate) fn paced_redraw(now: u64, last_light: u64) -> bool {
-    last_light != 0 && (BURST_GAP_NS..CLPC_BUSY_IDLE_RESET_NS)
-        .contains(&now.saturating_sub(last_light))
+/// Reuse the governor's burst threshold for outstanding work.
+pub(crate) fn deep_queue(depth: usize) -> bool {
+    depth >= BURST_STREAK_ON as usize
 }
 
-/// Demand-based M5 firmware performance effort tracker.
-///
-/// Light paced work (such as desktop compositing without a blocked host waiter or sustained
-/// GPU workload) publishes effort `0`, letting the M5 firmware keep the GPU at its base
-/// operating point instead of pinning maximum clocks between frames. Any host waiter on an
-/// exported submission fence (`waited`), any host waiter on a pure-compute submission
-/// (`compute_waited`), or sustained GPU execution (`bound`, via
-/// [`crate::fw::FeedDetector::sustained`]) lifts effort to [`FULL_EFFORT`], held for
-/// [`EFFORT_IDLE_HOLD_NS`] after the last waiter across submit-and-wait loop turnarounds.
-pub(crate) struct M5Effort {
-    waited: bool,
-    seen_waits: u64,
-    last_wait_ns: u64,
-    compute_waited: bool,
-    seen_compute_waits: u64,
-    last_compute_wait_ns: u64,
-    bound: bool,
-    run_full: bool,
+/// Only treat fan-out across queues as a backlog when several clients
+/// are blocked too. Avoid sampling global fence counters on a light kick.
+pub(crate) fn queue_pressure(kicks: u32, slots: u32, waiters: impl FnOnce() -> u32) -> bool {
+    deep_queue(kicks as usize) || (deep_queue(slots as usize) && deep_queue(waiters() as usize))
 }
 
-impl M5Effort {
+/// Short-term demand between completed CLPC windows. The deadline is
+/// shared by doorbells and the active-work timer. A real drain ends
+/// the boost, except for the idle time compatible with 70% busy.
+pub(crate) struct SksmEffort {
+    boost_until_ns: AtomicU64,
+}
+
+impl SksmEffort {
     pub(crate) const fn new() -> Self {
-        Self {
-            waited: false,
-            seen_waits: 0,
-            last_wait_ns: 0,
-            compute_waited: false,
-            seen_compute_waits: 0,
-            last_compute_wait_ns: 0,
-            bound: false,
-            run_full: false,
-        }
+        Self { boost_until_ns: AtomicU64::new(0) }
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.waited = false;
-        self.last_wait_ns = 0;
-        self.compute_waited = false;
-        self.last_compute_wait_ns = 0;
-        self.bound = false;
-        self.run_full = false;
+    pub(crate) fn reset(&self) {
+        self.boost_until_ns.store(0, Ordering::Release);
     }
 
-    pub(crate) fn note_waiters(&mut self, now_ns: u64, (waiters, waits): (u32, u64)) -> bool {
-        if waiters > 0 || waits != self.seen_waits {
-            self.last_wait_ns = now_ns.max(1);
-        }
-        self.seen_waits = waits;
-        let waited = self.last_wait_ns != 0
-            && now_ns.saturating_sub(self.last_wait_ns) < EFFORT_IDLE_HOLD_NS;
-        let changed = waited != self.waited;
-        self.waited = waited;
-        changed
-    }
-
-    pub(crate) fn note_compute_waiters(
-        &mut self,
-        now_ns: u64,
-        (waiters, waits): (u32, u64),
-    ) -> bool {
-        if waiters > 0 || waits != self.seen_compute_waits {
-            self.last_compute_wait_ns = now_ns.max(1);
-        }
-        self.seen_compute_waits = waits;
-        let compute_waited = self.last_compute_wait_ns != 0
-            && now_ns.saturating_sub(self.last_compute_wait_ns) < EFFORT_IDLE_HOLD_NS;
-        let changed = compute_waited != self.compute_waited;
-        self.compute_waited = compute_waited;
-        changed
-    }
-
-    pub(crate) fn note_bound(&mut self, bound: bool) -> bool {
-        let changed = bound != self.bound;
-        self.bound = bound;
-        changed
-    }
-
-    pub(crate) fn desired_effort(&self) -> u32 {
-        if self.waited || self.bound || self.compute_waited {
-            FULL_EFFORT
-        } else {
-            0
-        }
-    }
-
-    /// Ignore the previous frame's completed render fence only when that
-    /// frame was short, fully drained and followed by a real idle gap.
-    /// A current waiter or compute turnaround always keeps the full vote.
-    pub(crate) fn paced_effort(&self, waiters: u32) -> u32 {
-        if self.bound || self.compute_waited || waiters != 0 {
-            FULL_EFFORT
-        } else {
-            0
-        }
-    }
-
-    /// Record the effort published for the current submission so periodic active-work keepalives
-    /// preserve `FULL_EFFORT` while a heavy pass stays continuously in flight past the linger
-    /// windows, without lifting light unwaited passes.
-    pub(crate) fn note_published(&mut self, effort: u32) {
-        self.run_full = effort == FULL_EFFORT;
-    }
-
-    /// Effort to publish on an active-work SKSM CLPC keepalive tick while work remains in flight.
-    pub(crate) fn keepalive_effort(&mut self) -> u32 {
-        if self.desired_effort() == FULL_EFFORT {
-            self.run_full = true;
-        }
-        if self.run_full {
-            FULL_EFFORT
-        } else {
-            0
-        }
-    }
-
-    /// Monotonic deadline (`now_ns`) until which [`M5EffortFastpath`] can return `effort`
-    /// without taking `m5_effort.lock()`.
-    pub(crate) fn fastpath_valid_until(
-        &self,
-        now_ns: u64,
-        effort: u32,
-        waiters: (u32, u64),
-        compute_waiters: (u32, u64),
-    ) -> u64 {
-        if effort == 0 {
-            return u64::MAX;
-        }
-        if waiters.0 > 0 || compute_waiters.0 > 0 {
-            return now_ns.saturating_add(EFFORT_FASTPATH_REFRESH_NS);
-        }
-        if self.bound {
-            return u64::MAX;
-        }
-        let w_exp = if self.waited {
-            self.last_wait_ns.saturating_add(EFFORT_IDLE_HOLD_NS)
+    pub(crate) fn drain(&self, now: u64, run: u64, idle: impl FnOnce() -> bool) {
+        // busy / (busy + idle) >= 7/10. Ignore short client/compositor
+        // handoffs and bound the history even after a very long dispatch.
+        let until = if run >= BURST_GAP_NS {
+            let grace = (run.saturating_mul(3) / 7).min(SKSM_CLPC_KEEPALIVE_NS);
+            now.saturating_add(grace)
         } else {
             0
         };
-        let cw_exp = if self.compute_waited {
-            self.last_compute_wait_ns.saturating_add(EFFORT_IDLE_HOLD_NS)
-        } else {
-            0
-        };
-        w_exp.max(cw_exp)
-    }
-}
-
-/// Lock-free steady-state cache for [`M5Effort`], avoiding `m5_effort` spinlock acquisition on
-/// submissions when neither effort nor waiter hold deadlines need to update.
-pub(crate) struct M5EffortFastpath {
-    seq: AtomicU32,
-    effort: AtomicU32,
-    valid_until_ns: AtomicU64,
-    seen_waits: AtomicU64,
-    seen_compute_waits: AtomicU64,
-    bound: AtomicBool,
-}
-
-impl M5EffortFastpath {
-    const INVALID: u32 = u32::MAX;
-
-    pub(crate) const fn new() -> Self {
-        Self {
-            seq: AtomicU32::new(0),
-            effort: AtomicU32::new(Self::INVALID),
-            valid_until_ns: AtomicU64::new(0),
-            seen_waits: AtomicU64::new(0),
-            seen_compute_waits: AtomicU64::new(0),
-            bound: AtomicBool::new(false),
+        // A kick may boost before installing its first stamp. Sample the
+        // deadline before rechecking the gate and slots. If a new boost
+        // races that check, leave it intact and let its own drain expire it.
+        let old = self.boost_until_ns.load(Ordering::Acquire);
+        if old != until && idle() {
+            let _ = self.boost_until_ns.compare_exchange(
+                old, until, Ordering::Release, Ordering::Relaxed,
+            );
         }
     }
 
-    /// Invalidate the cached state. Caller must hold `m5_effort.lock()`.
-    pub(crate) fn invalidate(&self) {
-        let s = self.seq.load(Ordering::Relaxed);
-        let odd = s.wrapping_add(1) | 1;
-        self.seq.store(odd, Ordering::Relaxed);
-        core::sync::atomic::fence(Ordering::Release);
-        self.effort.store(Self::INVALID, Ordering::Relaxed);
-        self.valid_until_ns.store(0, Ordering::Relaxed);
-        let next = odd.wrapping_add(1);
-        self.seq.store(if next == 0 { 2 } else { next }, Ordering::Release);
+    pub(crate) fn boost(&self, now: u64) {
+        // Also expire a kick which failed before it could publish a slot.
+        let until = now.saturating_add(SKSM_CLPC_KEEPALIVE_NS);
+        self.boost_until_ns.fetch_max(until, Ordering::Release);
     }
 
-    /// Publish a freshly computed effort snapshot. Caller must hold `m5_effort.lock()`.
-    pub(crate) fn publish(
-        &self,
-        effort: u32,
-        valid_until_ns: u64,
-        seen_waits: u64,
-        seen_compute_waits: u64,
-        bound: bool,
-    ) {
-        let s = self.seq.load(Ordering::Relaxed);
-        let odd = s.wrapping_add(1) | 1;
-        self.seq.store(odd, Ordering::Relaxed);
-        core::sync::atomic::fence(Ordering::Release);
-        self.effort.store(effort, Ordering::Relaxed);
-        self.valid_until_ns.store(valid_until_ns, Ordering::Relaxed);
-        self.seen_waits.store(seen_waits, Ordering::Relaxed);
-        self.seen_compute_waits.store(seen_compute_waits, Ordering::Relaxed);
-        self.bound.store(bound, Ordering::Relaxed);
-        let next = odd.wrapping_add(1);
-        self.seq.store(if next == 0 { 2 } else { next }, Ordering::Release);
-    }
-
-    /// Lock-free read of steady-state `(effort, seen_waits)` if no state transition is due.
-    #[inline]
-    pub(crate) fn try_fast(
-        &self,
-        now_ns: u64,
-        bound: bool,
-        waiters: (u32, u64),
-        compute_waiters: (u32, u64),
-    ) -> Option<(u32, u64)> {
-        let s1 = self.seq.load(Ordering::Acquire);
-        if s1 == 0 || (s1 & 1) != 0 {
-            return None;
-        }
-        let effort = self.effort.load(Ordering::Relaxed);
-        let valid_until_ns = self.valid_until_ns.load(Ordering::Relaxed);
-        let seen_waits = self.seen_waits.load(Ordering::Relaxed);
-        let seen_compute_waits = self.seen_compute_waits.load(Ordering::Relaxed);
-        let cached_bound = self.bound.load(Ordering::Relaxed);
-        core::sync::atomic::fence(Ordering::Acquire);
-        if self.seq.load(Ordering::Relaxed) != s1 {
-            return None;
-        }
-        if effort == Self::INVALID || bound != cached_bound {
-            return None;
-        }
-        if waiters.1 != seen_waits || compute_waiters.1 != seen_compute_waits {
-            return None;
-        }
-        if effort == 0 {
-            if waiters.0 != 0 || compute_waiters.0 != 0 {
-                return None;
+    pub(crate) fn request(&self, now: u64, floor: u32, load: u32, urgent: bool) -> u32 {
+        let until = self.boost_until_ns.load(Ordering::Acquire);
+        if urgent || now < until {
+            // Carry a fast refill through the current run. Do not dirty
+            // the cache line on every kick in a saturated stream.
+            if until <= now.saturating_add(SKSM_CLPC_KEEPALIVE_NS / 2) {
+                self.boost(now);
             }
-            return Some((0, waiters.1));
+            return FULL_EFFORT;
         }
-        if now_ns < valid_until_ns {
-            if (waiters.0 != 0 || compute_waiters.0 != 0) && valid_until_ns == u64::MAX {
-                return None;
-            }
-            return Some((effort, waiters.1));
-        }
-        None
-    }
-}
-
-/// Effort value to publish on submission for M5 (`is_m5 = true`) vs other SKSM chips.
-pub(crate) fn m5_submission_effort(is_m5: bool, effort: &M5Effort) -> u32 {
-    if is_m5 {
-        effort.desired_effort()
-    } else {
-        FULL_EFFORT
+        // Interpolate *above* the calibrated active OPP. Taking the
+        // maximum of two absolute floors flattens the low end of the curve.
+        let span = FULL_EFFORT - floor;
+        floor + ((u64::from(span) * u64::from(load)) >> 16) as u32
     }
 }
