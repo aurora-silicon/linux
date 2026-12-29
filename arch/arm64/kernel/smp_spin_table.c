@@ -560,7 +560,7 @@ int spin_table_power_off_cpus(const struct cpumask *cpus)
 	u32 gen;
 	int us, ret = 0;
 
-	if (!ops || !ops->cpu_stop || !ops->cpu_off)
+	if (!ops || !ops->cpu_stop || (!ops->cpu_off && !ops->cpu_retain))
 		return -EOPNOTSUPP;
 	if (cpumask_empty(cpus))
 		return 0;
@@ -809,6 +809,16 @@ static void smp_rvbar_spin_table_hold(unsigned int cpu, u64 mpidr)
 			       !cpumask_test_cpu(cpu, &spin_table_cpus_release_req))
 				wfe();
 			cpumask_clear_cpu(cpu, &spin_table_cpus_release_req);
+			if (spin_table_power->cpu_retain) {
+				spin_table_power->cpu_retain(mpidr);
+				/* Publish the restored park before acknowledging
+				 * the return. No reset state to replay at postboot.
+				 */
+				cpumask_set_cpu(cpu, &spin_table_cpus_parked);
+				smp_mb__before_atomic();
+				cpumask_clear_cpu(cpu, &spin_table_cpus_off);
+				return;
+			}
 			spin_table_power->cpu_off(mpidr);
 		}
 		wfe();
