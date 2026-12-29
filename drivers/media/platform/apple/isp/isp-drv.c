@@ -881,6 +881,43 @@ static const char * isp_fw2str(enum isp_firmware_version version)
 #define ISP_FW_VERSION_MIN_LEN	3
 #define ISP_FW_VERSION_MAX_LEN	5
 
+/* Match 27.3.0 exactly, including the cell count. */
+static bool isp_is_273(struct device_node *np, const char *name)
+{
+	u32 v[3];
+
+	return of_property_count_u32_elems(np, name) == 3 &&
+	       !of_property_read_u32_array(np, name, v, 3) &&
+	       v[0] == 27 && v[1] == 3 && v[2] == 0;
+}
+
+/* Only try the H13 64-bit set-file layout for the measured J314c handoff. */
+static int isp_j314c_handoff(struct apple_isp *isp)
+{
+	struct device *dev = isp->dev;
+	struct device_node *np = dev->of_node;
+	phys_addr_t base;
+	size_t size;
+	bool fw, compat;
+
+	if (!of_machine_is_compatible("apple,j314c"))
+		return 0;
+
+	fw = isp_is_273(np, "apple,firmware-version");
+	compat = isp_is_273(np, "apple,firmware-compat");
+	if (!fw && !compat)
+		return 0;
+
+	if (!fw || !compat || !isp->camera_light || !isp->dcp_np ||
+	    !of_device_is_compatible(np, "apple,t6000-isp") ||
+	    isp_of_region_iova(dev, "heap", &base, &size) ||
+	    base != 0xc64000 || size != 0x29c000)
+		return dev_err_probe(dev, -EINVAL, "invalid J314c ISP handoff\n");
+
+	dev_info(dev, "J314c ISP 27.3 trial with 64-bit set-file layout\n");
+	return 1;
+}
+
 static enum isp_firmware_version isp_read_fw_version(struct device *dev,
 						     const char *name)
 {
@@ -1101,10 +1138,10 @@ static int apple_isp_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, isp);
 	dev_set_drvdata(dev, isp);
 
-	/* Differences between firmware versions are rather minor so try to work
-	 * with unknown firmware.
-	 */
-	isp->fw_compat = isp_check_firmware_version(isp);
+	err = isp_j314c_handoff(isp);
+	if (err < 0)
+		goto free_isp;
+	isp->fw_compat = err ? ISP_FIRMWARE_V_26_6_2 : isp_check_firmware_version(isp);
 
 	err = of_property_read_u32(dev->of_node, "apple,platform-id",
 				   &isp->platform_id);
