@@ -1829,6 +1829,9 @@ ASAHI_TESTS = {
     't6050-combo-usb2-role-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-usb2-mode-restart', 'drop-reset-restart',
                                    'drop-device-rollback', 'restart-dp2'), []),
+    't6050-ultra-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('wrong-display', 'wrong-pmic', 'alias-cpu', 'enable-sleep',
+                                   'enable-pmic', 'drop-rtc'), out('--output') + ['--dtc', '{dtc}']),
     't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
                     out('--output') + ['--dtc', '{dtc}']),
