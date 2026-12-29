@@ -672,13 +672,14 @@ static void dockchannel_teardown(struct device *dev,
 }
 
 /*
- * After a resume from disk the interrupt mask register holds what the boot
- * kernel left in it (nothing, if it never loaded this driver), while the
- * restored interrupt descriptors still describe the image's state. Write the
- * image's state back before the channel clients restore; an unmasked receive
- * interrupt that the hardware has masked would never fire.
+ * After a system sleep or a resume from disk the interrupt mask and receive
+ * threshold registers may hold reset or boot-kernel values, while the restored
+ * interrupt descriptors still describe the image's state. Write the thresholds
+ * and interrupt mask back before the channel clients resume; an unmasked
+ * receive interrupt that the hardware has masked (or whose threshold was
+ * cleared) would never fire or fire spuriously.
  */
-static int dockchannel_restore_noirq(struct device *dev)
+static int dockchannel_restore_hw(struct device *dev, bool arm_restore_window)
 {
 	struct dockchannel_common *dcc = dev_get_drvdata(dev);
 	struct dockchannel *dc;
@@ -693,16 +694,40 @@ static int dockchannel_restore_noirq(struct device *dev)
 			mask |= BIT(hwirq);
 	}
 
+	/*
+	 * Program CONFIG_RX_THRESH outside dcc->lock (KUnit stubs take a
+	 * regular spinlock inside dockchannel_writel); noirq runs on a single
+	 * CPU with no concurrent channel registration.
+	 */
+	list_for_each_entry(dc, &dcc->channels, node) {
+		u32 thresh = READ_ONCE(dc->rx_thresh);
+
+		if (dc->config_base && thresh)
+			dockchannel_writel(thresh, dc->config_base + CONFIG_RX_THRESH);
+	}
+
 	raw_spin_lock_irqsave(&dcc->lock, flags);
 	WRITE_ONCE(dcc->frozen, false);
-	list_for_each_entry(dc, &dcc->channels, node) {
-		WRITE_ONCE(dc->rx_spurious, 0);
-		/* Order rx_spurious reset before arming the restore window. */
-		smp_store_release(&dc->rx_restore_pending, true);
+	if (arm_restore_window) {
+		list_for_each_entry(dc, &dcc->channels, node) {
+			WRITE_ONCE(dc->rx_spurious, 0);
+			/* Order rx_spurious reset before arming the restore window. */
+			smp_store_release(&dc->rx_restore_pending, true);
+		}
 	}
 	writel(mask, dcc->irq_base + IRQ_MASK);
 	raw_spin_unlock_irqrestore(&dcc->lock, flags);
 	return 0;
+}
+
+static int dockchannel_resume_noirq(struct device *dev)
+{
+	return dockchannel_restore_hw(dev, false);
+}
+
+static int dockchannel_restore_noirq(struct device *dev)
+{
+	return dockchannel_restore_hw(dev, true);
 }
 
 static int dockchannel_freeze_noirq(struct device *dev)
@@ -723,6 +748,7 @@ static int dockchannel_freeze_noirq(struct device *dev)
 }
 
 static const struct dev_pm_ops dockchannel_pm_ops = {
+	.resume_noirq = pm_sleep_ptr(dockchannel_resume_noirq),
 	.freeze_noirq = pm_sleep_ptr(dockchannel_freeze_noirq),
 	.thaw_noirq = pm_sleep_ptr(dockchannel_restore_noirq),
 	.restore_noirq = pm_sleep_ptr(dockchannel_restore_noirq),
