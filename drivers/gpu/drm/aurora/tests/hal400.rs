@@ -557,7 +557,7 @@ mod suite {
             p_big.g18.sma_units > p_small.g18.sma_units,
             p_big.g18.register_pair[0] > p_small.g18.register_pair[0],
         );
-        eqs!(uapi::DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH as u64 => 1u64 << 32);
+        eqs!(uapi::DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH as u64 => 1u64 << 33);
         for bad in [
             uapi::drm_aurora_g18_compute_resources { version: 0, ..base_res },
             uapi::drm_aurora_g18_compute_resources { version: 3, ..base_res },

@@ -278,6 +278,8 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE	= 1ULL << 31,
 };
 
+/* Bit 32 is reserved for DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS. */
+
 /*
  * HAL400: DRM_AURORA_SUB_G18_COMPUTE_RESOURCES accepts non-zero
  * constant_scratch_bytes and sizes the HAL400 compute private-memory pool
@@ -288,7 +290,7 @@ enum drm_aurora_feat_compat_flags {
  * Kept outside enum drm_aurora_feat_compat_flags so bits 0..31 retain
  * their 32-bit enum type.
  */
-#define DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH		(1ULL << 32)
+#define DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH		(1ULL << 33)
 
 enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_CLASSIC		= 1, /* M3 Pro, M4 (firmware 27.2) */
