@@ -117,6 +117,7 @@ struct apple_nvme_hw {
 	bool has_queue_count;
 	blk_features_t ns_features;
 	bool has_separate_nvmmu;
+	bool nvmmu_aliased_in_nvme;
 	/*
 	 * T6040: the linear submission queue doorbells are in the NVMMU block
 	 * (the "nvme" block ends at 0x10000), and LINEAR_SQ_CTRL is left as the

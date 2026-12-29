@@ -828,6 +828,25 @@ impl FwPool {
     }
 }
 
+/// PTE attributes for page `pg` of an SKSM `SksmContext` allocation, or `None` for Classic.
+///
+/// On G17P (`!is_m5_family()`), page 1 carries `PTE_FW_CACHED_RW` to match firmware's cached
+/// scheduler region. On M5/M6 (`is_m5_family()`), all three pages stay `PTE_FW_SHARED_RW`
+/// while still participating in `CachedFamily::Context` so dropped or poisoned scheduler pages
+/// remain mapped in TTB1 until firmware passes their reuse fence (or shuts down).
+#[inline]
+pub(crate) const fn sksm_context_page_pte(spec: &ChipSpec, pg: usize) -> Option<u64> {
+    if spec.is_classic() {
+        None
+    } else if spec.is_m5_family() {
+        Some(PTE_FW_SHARED_RW)
+    } else if pg == 1 {
+        Some(PTE_FW_CACHED_RW)
+    } else {
+        Some(PTE_FW_SHARED_RW)
+    }
+}
+
 impl Firmware {
     #[inline(never)]
     pub(crate) fn alloc_fw_obj_nosync(&self, size: usize, gpu_accessible: bool) -> Result<FwObj> {
@@ -922,16 +941,17 @@ impl Firmware {
     }
 
     pub(crate) fn alloc_sksm_context_page_nosync(&self) -> Result<FwObj> {
-        if self.spec.is_m5_family() || self.spec.is_classic() {
+        let Some(_) = sksm_context_page_pte(self.spec, 0) else {
             return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
-        }
+        };
         let witnessed = self.sksm_control_witnessed();
         let entry = self.pool.inner.lock().take_ctx(witnessed);
         if let Some(entry) = entry {
             return Ok(self.pool.reuse(entry));
         }
+        let spec = self.spec;
         self.alloc_cached_wc_nosync(SKSM_CTX_SIZE, CachedFamily::Context, None, |pg| {
-            if pg == 1 { PTE_FW_CACHED_RW } else { PTE_FW_SHARED_RW }
+            sksm_context_page_pte(spec, pg).unwrap_or(PTE_FW_SHARED_RW)
         })
     }
 

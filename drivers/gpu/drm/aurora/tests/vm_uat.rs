@@ -1592,6 +1592,46 @@ mod suite {
     }
 
     #[test]
+    fn test_wn_table_quarantine_retains_slots_without_dangling_lease() {
+        let mut table = vm::WnTable::new();
+        let owner_a = queue::WnWords::new();
+        let owner_b = queue::WnWords::new();
+        let comp = 0u32;
+        let slot_a = stamp_slot!(44);
+        let (idx_a, _) = ok!(owner_a.claim_with(|o, next| table.claim_for(o, next)));
+        table.set_lease_for_test(
+            idx_a,
+            vm::WnLease {
+                slot: core::ptr::from_ref(&*slot_a),
+                stamp: 1,
+                comp: core::ptr::from_ref(&comp),
+                min_comp: 1,
+                open: false,
+            },
+        );
+        checks!(table.is_claimed_for_test(idx_a), table.has_lease_for_test(idx_a));
+
+        /* Quarantining detaches the raw StampSlot pointer immediately while keeping idx_a held. */
+        table.quarantine_of(core::ptr::from_ref(&*slot_a), 44);
+        drop(slot_a);
+        checks!(table.is_claimed_for_test(idx_a), !table.has_lease_for_test(idx_a));
+
+        /* Another queue on the same VM must not reclaim the quarantined slot idx_a. */
+        for _ in 0..8 {
+            let (idx_b, _) = ok!(owner_b.claim_with(|o, next| table.claim_for(o, next)));
+            checks!(idx_b != idx_a);
+            table.release(idx_b);
+        }
+        checks!(table.is_claimed_for_test(idx_a));
+
+        /* Releasing quarantine for an unrelated QID keeps idx_a claimed; QID 44 frees it. */
+        table.release_quarantined(45);
+        checks!(table.is_claimed_for_test(idx_a));
+        table.release_quarantined(44);
+        checks!(!table.is_claimed_for_test(idx_a));
+    }
+
+    #[test]
     fn test_classic_pair_map_cost() {
         let (p, pages) = (core::ptr::null_mut(), vm::CLASSIC_RENDER_POOL_BYTES / 16384);
         let (mut pt, mut list) = (ok!(uat::PgTable::new(p)), KVVec::<u64>::new());

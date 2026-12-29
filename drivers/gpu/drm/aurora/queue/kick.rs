@@ -1382,6 +1382,7 @@ impl Queue {
                                 );
                                 sc.needs_reconfig = true;
                                 sc.registered = None;
+                                sc.started = 0;
                                 sc.kick_parent.clear();
                             }
                             match self.install_m5_compute(

@@ -1156,6 +1156,12 @@ impl SksmPoolLayout {
         self.g18_policy = hal400::COMPUTE_PLANNED_POLICY;
         self
     }
+    pub(crate) const fn with_g18_render_chunks(mut self, chunk_demand: u32) -> Self {
+        if chunk_demand > self.g18_chunks[1] {
+            self.g18_chunks = [0, chunk_demand];
+        }
+        self
+    }
     pub(super) fn for_spec(
         spec: &crate::chip::ChipSpec, is_render: bool, gva: u64, blocks: usize, uscs: u32,
         dir_lanes: u32,

@@ -15,7 +15,7 @@ the specification pages say (cores enabled).
 
   tree          the board has a device tree, and every tree of these chips has an entry here
   cpu-nodes     its /cpus hold cores 0..n-1 of every cluster, each with a cpu-map entry
-  sleep         a tree with a sleep controller has a profile that accepts this many CPUs
+  sleep         a tree with an enabled sleep controller has a profile that accepts this many CPUs
   gpu           a GPU driver has the chip, with at least this many core slots
   memory-controllers
                 a controller mask that is fixed in the driver is right for this part's
@@ -98,6 +98,12 @@ def fdt_nodes(blob):
             return out
         elif tag != 4:
             raise ValueError(f'bad device tree tag {tag}')
+
+
+def has_sleep_controller(nodes):
+    """An explicitly disabled controller cannot register a sleep profile."""
+    return any(re.search(r'/sleep-controller(@|$)', path) and
+               props.get('status') != b'disabled\0' for path, props in nodes)
 
 
 def dt_cpus(nodes):
@@ -202,7 +208,7 @@ def check(facts, root=ROOT, dtb_dir=None, aura=None):
             if dtb.exists():
                 nodes = trees[tree] = trees.get(tree) or fdt_nodes(dtb.read_bytes())
                 add('cpu-nodes', check_cpus(*dt_cpus(nodes), v))
-                if any(re.search(r'/sleep-controller(@|$)', p) for p, _ in nodes):
+                if has_sleep_controller(nodes):
                     add('sleep', drv.sleep(name, v))
             else:
                 add('cpu-nodes', f'{dtb} not built')

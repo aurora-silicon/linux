@@ -98,6 +98,14 @@ def main():
     assert 'clusters' in cpus(full, [2, 2])
     assert 'cpu-map' in cpus(full, [2, 2, 2], range(5))
 
+    # Only a disabled inventory can be present without a matching sleep profile.
+    disabled = ('/sleep-controller@1000', {'status': b'disabled\0'})
+    assert not var.has_sleep_controller([disabled])
+    assert var.has_sleep_controller([('/sleep-controller', {})])
+    for status in (b'okay\0', b'ok\0'):
+        assert var.has_sleep_controller([disabled, ('/sleep-controller@2000', {'status': status})])
+    assert var.Drivers(var.ROOT).sleep('t6050', {'cpu': [99]})
+
     # aura needs a stack for every CPU
     ultra = facts['socs']['t6050-ultra']['boards']['j775d'][1]
     with tempfile.TemporaryDirectory() as tmp:

@@ -1613,7 +1613,11 @@ impl Queue {
     ) -> bool {
         let qid = sc.qid;
         let drained = Self::wait_graph_drained(&self.fw, || sc.is_drained() && sc.pool_settled());
-        self.vm.release_sksm_wns_of(slot);
+        if drained || self.fw.stopped() {
+            self.vm.release_sksm_wns_of(slot);
+        } else {
+            self.vm.quarantine_sksm_wns_of(slot, qid);
+        }
         sc.stamp_base = slot.current_stamp();
         self.fw.post_channel_error_acks();
         let route = graph_release(
@@ -1678,7 +1682,11 @@ impl Queue {
         let drained = Self::wait_graph_drained(fw, || sr.is_drained() && sr.pool_settled());
         sr.unpublish_tvb();
         fw.clear_j813_last_fragment_qid(sr.fs_qid);
-        vm.release_sksm_wns_of(slot);
+        if drained || fw.stopped() {
+            vm.release_sksm_wns_of(slot);
+        } else {
+            vm.quarantine_sksm_wns_of(slot, sr.fs_qid);
+        }
         sr.stamp_base = slot.current_stamp();
         let slot_id = sr.slot_id;
         fw.post_channel_error_acks();

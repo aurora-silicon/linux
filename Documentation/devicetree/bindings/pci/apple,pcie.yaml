@@ -296,6 +296,20 @@ patternProperties:
           pwren-gpios may be left untrained; the OS then trains it first and
           adopts it the same way.
 
+      apple,resume-perst-gpios:
+        maxItems: 1
+        description:
+          Active-low PERST# for an endpoint handed over with a live link
+          which needs reset only after power loss. Keep this line as found
+          at probe and shutdown. Older hosts treat reset-gpios as permission
+          to reset the endpoint during normal operation and shutdown.
+
+      apple,refclk-to-perst-us:
+        minimum: 100
+        description:
+          Minimum time from stable reference clock to PERST# release when
+          restarting the endpoint after power loss.
+
       apple,pwren-off-ms:
         default: 250
         description:
@@ -399,6 +413,15 @@ patternProperties:
       - "#interrupt-cells"
       - interrupt-map-mask
       - interrupt-map
+
+    dependencies:
+      apple,resume-perst-gpios:
+        required:
+          - apple,refclk-to-perst-us
+        properties:
+          reset-gpios: false
+          pwren-gpios: false
+      apple,refclk-to-perst-us: [ "apple,resume-perst-gpios" ]
 
     unevaluatedProperties: false
 
@@ -505,6 +528,8 @@ allOf:
         "^pci@":
           properties:
             apple,link-trained-by-bootloader: false
+            apple,resume-perst-gpios: false
+            apple,refclk-to-perst-us: false
             apple,pwren-off-ms: false
             apple,pwren-on-ms: false
             apple,apcie-config-tunables: false
