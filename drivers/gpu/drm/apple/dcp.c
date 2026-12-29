@@ -7125,6 +7125,96 @@ VISIBLE_IF_KUNIT int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
 	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
 }
 
+#define DCP_HDMI_CONNECT_RETRIES	3
+#define DCP_HDMI_CONNECT_RETRY_MS	2000
+
+VISIBLE_IF_KUNIT void dcp_hdmi_connect_retry_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work),
+					     struct apple_dcp,
+					     hdmi_connect_retry_wq);
+	struct apple_connector *connector;
+	unsigned int n;
+	int epoch, ret;
+
+	epoch = READ_ONCE(dcp->hdmi_connect_retry_epoch);
+	if (atomic_read(&dcp->hdmi_connect_retry_gen) != epoch)
+		return;
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
+	    READ_ONCE(dcp->active_typec_route) ||
+	    READ_ONCE(dcp->hdmi_yielded))
+		return;
+	connector = READ_ONCE(dcp->connector);
+	if (connector && READ_ONCE(connector->connected))
+		return;
+
+	n = READ_ONCE(dcp->hdmi_connect_retries);
+	dev_info(dcp->dev, "HDMI connect retry %u of %u\n",
+		 n, DCP_HDMI_CONNECT_RETRIES);
+	ret = dcp_fabric_hdmi_retry(dcp);
+	if (!ret) {
+		dev_info(dcp->dev, "HDMI connect retry %u succeeded\n", n);
+		return;
+	}
+	if (atomic_read(&dcp->hdmi_connect_retry_gen) != epoch)
+		return;
+	if (ret == -ETIMEDOUT && n < DCP_HDMI_CONNECT_RETRIES) {
+		unsigned int delay_ms = DCP_HDMI_CONNECT_RETRY_MS << n;
+
+		WRITE_ONCE(dcp->hdmi_connect_retries, n + 1);
+		dev_info(dcp->dev,
+			 "HDMI connect retry %u timed out, next in %u ms\n",
+			 n, delay_ms);
+		queue_delayed_work(system_freezable_wq,
+				   &dcp->hdmi_connect_retry_wq,
+				   msecs_to_jiffies(delay_ms));
+		return;
+	}
+	if (ret != -ENODEV)
+		dev_warn(dcp->dev,
+			 "HDMI connect retry %u failed (%d); replug the display\n",
+			 n, ret);
+}
+
+static void dcp_hdmi_connect_retry_schedule(struct apple_dcp *dcp)
+{
+	if (!dcp->hdmi_connect_retry_ready || dcp->external_native)
+		return;
+	WRITE_ONCE(dcp->hdmi_connect_retries, 1);
+	WRITE_ONCE(dcp->hdmi_connect_retry_epoch,
+		   atomic_inc_return(&dcp->hdmi_connect_retry_gen));
+	dev_info(dcp->dev, "HDMI connect timed out, retry 1 of %u in %u ms\n",
+		 DCP_HDMI_CONNECT_RETRIES, DCP_HDMI_CONNECT_RETRY_MS);
+	mod_delayed_work(system_freezable_wq, &dcp->hdmi_connect_retry_wq,
+			 msecs_to_jiffies(DCP_HDMI_CONNECT_RETRY_MS));
+}
+
+void dcp_hdmi_connect_retry_cancel(struct apple_dcp *dcp)
+{
+	if (!dcp->hdmi_connect_retry_ready)
+		return;
+	atomic_inc(&dcp->hdmi_connect_retry_gen);
+	cancel_delayed_work(&dcp->hdmi_connect_retry_wq);
+}
+
+static void dcp_hdmi_connect_retry_cancel_sync(struct apple_dcp *dcp)
+{
+	if (!dcp->hdmi_connect_retry_ready)
+		return;
+	atomic_inc(&dcp->hdmi_connect_retry_gen);
+	cancel_delayed_work_sync(&dcp->hdmi_connect_retry_wq);
+}
+
+VISIBLE_IF_KUNIT void dcp_hdmi_connect_retry_stop(struct apple_dcp *dcp)
+{
+	if (!dcp->hdmi_connect_retry_ready || dcp->hdmi_connect_retry_disabled)
+		return;
+	atomic_inc(&dcp->hdmi_connect_retry_gen);
+	disable_delayed_work_sync(&dcp->hdmi_connect_retry_wq);
+	dcp->hdmi_connect_retries = 0;
+	dcp->hdmi_connect_retry_disabled = true;
+}
+
 /*
  * Sample fixed-HDMI HPD and reconnect DPTX port 0 (or power off / report
  * unplug when no sink is present). Shared by initial bring-up and deep sleep
@@ -7151,9 +7241,15 @@ void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 	if (hpd > 0 && !READ_ONCE(dcp->hdmi_yielded)) {
 		dcp_boot_scanout_clear_unplugged(dcp);
 		ret = dcp_dptx_connect(dcp, 0);
-		if (ret)
+		if (!ret) {
+			dcp_hdmi_connect_retry_cancel(dcp);
+		} else {
 			dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
+			if (ret == -ETIMEDOUT)
+				dcp_hdmi_connect_retry_schedule(dcp);
+		}
 	} else if (!hpd) {
+		dcp_hdmi_connect_retry_cancel(dcp);
 		if (poweroff_unplugged) {
 			_dcp_poweroff(dcp, false);
 			dcp_boot_scanout_note_unplugged(dcp);
@@ -9808,6 +9904,10 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		enable_delayed_work(&dcp->hdmi_off_unplug_wq);
 		dcp->hdmi_off_unplug_disabled = false;
 	}
+	if (dcp->hdmi_connect_retry_disabled) {
+		enable_delayed_work(&dcp->hdmi_connect_retry_wq);
+		dcp->hdmi_connect_retry_disabled = false;
+	}
 
 	if (iomfb_is_m4(dcp)) {
 		ret = dcp_pin_live_session(dcp);
@@ -10280,6 +10380,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		return;
 	/* Before any return below: late firmware hotplugs must not queue the HDMI timeout. */
 	dcp_hdmi_off_hold_stop(dcp);
+	dcp_hdmi_connect_retry_stop(dcp);
 	dcp_ext272_unbind_native(dcp);
 	/* The touch screen goes back to the whole panel (panel-notch.h). */
 	if (dcp->notch_rows)
@@ -11605,6 +11706,10 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&dcp->hdmi_off_unplug_wq, dcp_hdmi_off_unplug_work);
 	mutex_init(&dcp->hdmi_off_lock);
 	dcp->hdmi_off_ready = true;
+	atomic_set(&dcp->hdmi_connect_retry_gen, 0);
+	INIT_DELAYED_WORK(&dcp->hdmi_connect_retry_wq,
+			  dcp_hdmi_connect_retry_work);
+	dcp->hdmi_connect_retry_ready = true;
 	INIT_DELAYED_WORK(&dcp->link_recovery_wq, dcp_link_recovery_work);
 	mutex_init(&dcp->tb_event_lock);
 	INIT_WORK(&dcp->tb_event_work, dcp_tb_event_work);
@@ -12304,6 +12409,7 @@ static void dcp_platform_remove(struct platform_device *pdev)
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
 		cancel_delayed_work_sync(&dcp->dpms_ext_wq);
 		dcp_hdmi_off_hold_stop(dcp);
+		dcp_hdmi_connect_retry_stop(dcp);
 		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
 		    dcp->dpms_powered_off)
 			dcp_dpms_power_on(dcp);
@@ -12416,6 +12522,7 @@ VISIBLE_IF_KUNIT void dcp_platform_shutdown(struct platform_device *pdev)
 	 */
 	if (dcp && dcp_hibernating()) {
 		pr_emerg("dcp: hibernation power-off, skipping teardown\n");
+		dcp_hdmi_connect_retry_stop(dcp);
 		iomfb_queue_stop(dcp);
 		cancel_delayed_work_sync(&dcp->bl_fallback_wq);
 		dcp_backlight_stop(dcp);
@@ -12446,6 +12553,7 @@ VISIBLE_IF_KUNIT void dcp_platform_shutdown(struct platform_device *pdev)
 		 * access them. Stop host submissions but keep the component and
 		 * its DMA resources alive until the system resets.
 		 */
+		dcp_hdmi_connect_retry_stop(dcp);
 		iomfb_queue_stop(dcp);
 		cancel_delayed_work_sync(&dcp->bl_fallback_wq);
 		dcp_backlight_stop(dcp);
@@ -17379,6 +17487,7 @@ static int dcp_platform_suspend(struct device *dev)
 	int stop;
 
 	dcp->sleep_fw_runs = false;
+	dcp_hdmi_connect_retry_cancel_sync(dcp);
 	/*
 	 * The display subsystem's suspend already stopped this DCP and lowered its power words:
 	 * its registers sit behind a powered-off block, and a read there stalls the CPU.
