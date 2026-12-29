@@ -1233,6 +1233,14 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 	static const u32 t8132_active_ps[] = {
 		0x288, 0x290, 0x298, 0x2a0, 0x2a8, 0x2e0, 0x2e8, 0x380, 0x390,
 	};
+	static const u32 t8140_active_ps[] = {
+		0x168, 0x178, 0x180, 0x1a0, 0x2a8, 0x2b0, 0x2c8, 0x2d8,
+		0x2f0, 0x2f8, 0x300, 0x308, 0x340, 0x350, 0x398,
+	};
+	static const u32 t8140_active_aon[] = {
+		0x78, 0x88, 0xa0, 0x4078, 0x4080, 0x40f8, 0x4140, 0x8000,
+		0x8030, 0x8038,
+	};
 	static const u32 wake_aon[] = {
 		0x90, 0xb0, 0xc0,
 	};
@@ -1240,6 +1248,13 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 
 	for (id = apple_sleep_of_match; id->compatible[0]; id++) {
 		const struct apple_sleep_soc *soc = id->data;
+		const u32 soc_core_ps[] = {
+			soc->ps.sio_cpu, soc->ps.sep, soc->ps.usb_aon,
+			soc->ps.usb_common, soc->ps.usb, soc->ps.ap_tmm,
+			soc->ps.gpio, soc->ps.ans, soc->ps.apcie_gp,
+			soc->ps.apcie_sys_gp, soc->ps.apcie_st,
+			soc->ps.apcie_sys_st, soc->ps.apcie_phy_sw,
+		};
 		int i, j;
 
 		KUNIT_EXPECT_LE(test, soc->s2idle_ps_off.count, SLEEP_S2IDLE_PS_MAX);
@@ -1256,6 +1271,11 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 				KUNIT_EXPECT_NE_MSG(test, off, core_ps[j],
 						    "%s: core word %#x in s2idle_ps_off",
 						    id->compatible, off);
+			for (j = 0; j < ARRAY_SIZE(soc_core_ps); j++)
+				if (soc_core_ps[j])
+					KUNIT_EXPECT_NE_MSG(test, off, soc_core_ps[j],
+							    "%s: named word %#x in s2idle_ps_off",
+							    id->compatible, off);
 		}
 		for (i = 0; i < soc->s2idle_ps_extra.count; i++) {
 			u32 off = soc->s2idle_ps_extra.offset[i];
@@ -1266,6 +1286,11 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 				KUNIT_EXPECT_NE_MSG(test, off, core_ps[j],
 						    "%s: core word %#x in s2idle_ps_extra",
 						    id->compatible, off);
+			for (j = 0; j < ARRAY_SIZE(soc_core_ps); j++)
+				if (soc_core_ps[j])
+					KUNIT_EXPECT_NE_MSG(test, off, soc_core_ps[j],
+							    "%s: named word %#x in s2idle_ps_extra",
+							    id->compatible, off);
 			KUNIT_EXPECT_LT(test, sleep_ps_find(soc->s2idle_ps_off.offset,
 							    soc->s2idle_ps_off.count, off), 0);
 			KUNIT_EXPECT_GE(test, sleep_ps_find(soc->ps_macos_off.offset,
@@ -1289,6 +1314,66 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 						    id->compatible, t8132_active_ps[i]);
 			}
 		}
+		if (soc == &t8140_sleep_soc) {
+			KUNIT_EXPECT_GT(test, soc->s2idle_ps_extra.count, 0U);
+			KUNIT_EXPECT_GT(test, soc->s2idle_aon_off.count, 0U);
+			KUNIT_EXPECT_GT(test, soc->s2idle_aon_auto.count, 0U);
+
+			for (i = 0; i < soc->ps_wake_order.count; i++) {
+				u32 wake = soc->ps_wake_order.offset[i];
+
+				KUNIT_EXPECT_LT_MSG(test,
+						    sleep_ps_find(soc->s2idle_ps_off.offset,
+								  soc->s2idle_ps_off.count, wake),
+						    0,
+						    "%s: wake word %#x in s2idle_ps_off",
+						    id->compatible, wake);
+				KUNIT_EXPECT_LT_MSG(test,
+						    sleep_ps_find(soc->s2idle_ps_extra.offset,
+								  soc->s2idle_ps_extra.count, wake),
+						    0,
+						    "%s: wake word %#x in s2idle_ps_extra",
+						    id->compatible, wake);
+			}
+			for (i = 0; i < ARRAY_SIZE(t8140_active_ps); i++) {
+				KUNIT_EXPECT_LT_MSG(test,
+						    sleep_ps_find(soc->s2idle_ps_off.offset,
+								  soc->s2idle_ps_off.count,
+								  t8140_active_ps[i]),
+						    0,
+						    "%s: active DT word %#x in s2idle_ps_off",
+						    id->compatible, t8140_active_ps[i]);
+				KUNIT_EXPECT_LT_MSG(test,
+						    sleep_ps_find(soc->s2idle_ps_extra.offset,
+								  soc->s2idle_ps_extra.count,
+								  t8140_active_ps[i]),
+						    0,
+						    "%s: active DT word %#x in s2idle_ps_extra",
+						    id->compatible, t8140_active_ps[i]);
+			}
+			for (i = 0; i < ARRAY_SIZE(t8140_active_aon); i++) {
+				KUNIT_EXPECT_LT_MSG(test,
+						    sleep_ps_find(soc->s2idle_aon_off.offset,
+								  soc->s2idle_aon_off.count,
+								  t8140_active_aon[i]),
+						    0,
+						    "%s: active AON word %#x in s2idle_aon_off",
+						    id->compatible, t8140_active_aon[i]);
+				KUNIT_EXPECT_LT_MSG(test,
+						    sleep_ps_find(soc->s2idle_aon_auto.offset,
+								  soc->s2idle_aon_auto.count,
+								  t8140_active_aon[i]),
+						    0,
+						    "%s: active AON word %#x in s2idle_aon_auto",
+						    id->compatible, t8140_active_aon[i]);
+			}
+			for (i = 0; i < soc->s2idle_aon_off.count; i++)
+				KUNIT_EXPECT_GE(test,
+						sleep_ps_find(soc->ps_aon_macos_off.offset,
+							      soc->ps_aon_macos_off.count,
+							      soc->s2idle_aon_off.offset[i]),
+						0);
+		}
 		for (i = 0; i < soc->s2idle_aon_off.count; i++) {
 			u32 off = soc->s2idle_aon_off.offset[i];
 
@@ -1298,6 +1383,11 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 				KUNIT_EXPECT_NE_MSG(test, off, wake_aon[j],
 						    "%s: wake word %#x in s2idle_aon_off",
 						    id->compatible, off);
+			KUNIT_EXPECT_LT_MSG(test,
+					    sleep_ps_find(soc->ps_aon_wake_order.offset,
+							  soc->ps_aon_wake_order.count, off),
+					    0, "%s: AON wake word %#x in s2idle_aon_off",
+					    id->compatible, off);
 			KUNIT_EXPECT_LT(test, sleep_ps_find(soc->s2idle_aon_auto.offset,
 							    soc->s2idle_aon_auto.count, off), 0);
 		}
@@ -1306,8 +1396,165 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 
 			for (j = 0; j < i; j++)
 				KUNIT_EXPECT_NE(test, soc->s2idle_aon_auto.offset[j], off);
+			KUNIT_EXPECT_LT_MSG(test,
+					    sleep_ps_find(soc->ps_aon_wake_order.offset,
+							  soc->ps_aon_wake_order.count, off),
+					    0, "%s: AON wake word %#x in s2idle_aon_auto",
+					    id->compatible, off);
+			KUNIT_EXPECT_LT_MSG(test,
+					    sleep_ps_find(soc->ps_aon_macos_no_auto.offset,
+							  soc->ps_aon_macos_no_auto.count, off),
+					    0, "%s: AON no-auto word %#x in s2idle_aon_auto",
+					    id->compatible, off);
 		}
 	}
+}
+
+static void apple_sleep_test_restore_global(void *data)
+{
+	apple_sleep = data;
+}
+
+/* T8140 s2idle lowers unused words, sets auto/CPM gates, restores, and cleans leaks. */
+static void apple_sleep_test_t8140_s2idle_cycle(struct kunit *test)
+{
+	const struct apple_sleep_soc *soc = &t8140_sleep_soc;
+	struct apple_sleep *s;
+	u32 *fake_ps, *fake_aon, *fake_pwrgate, *fake_spmi, *fake_spmi_a0;
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	fake_ps = kunit_kzalloc(test, 0x4080, GFP_KERNEL);
+	fake_aon = kunit_kzalloc(test, 0x8040, GFP_KERNEL);
+	fake_pwrgate = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	fake_spmi = kunit_kzalloc(test, 0x10, GFP_KERNEL);
+	fake_spmi_a0 = kunit_kzalloc(test, 0x10, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	KUNIT_ASSERT_NOT_NULL(test, fake_aon);
+	KUNIT_ASSERT_NOT_NULL(test, fake_pwrgate);
+	KUNIT_ASSERT_NOT_NULL(test, fake_spmi);
+	KUNIT_ASSERT_NOT_NULL(test, fake_spmi_a0);
+
+	s->ps_on_saved = kunit_kcalloc(test, soc->ps_macos_on.count, sizeof(u32), GFP_KERNEL);
+	s->ps_off_saved = kunit_kcalloc(test, soc->ps_macos_off.count, sizeof(u32), GFP_KERNEL);
+	s->ps_aon_saved = kunit_kcalloc(test, soc->ps_aon_macos_off.count, sizeof(u32), GFP_KERNEL);
+	s->ps_aon_auto_saved = kunit_kcalloc(test, soc->ps_aon_macos_no_auto.count, sizeof(u32),
+					     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->ps_on_saved);
+	KUNIT_ASSERT_NOT_NULL(test, s->ps_off_saved);
+	KUNIT_ASSERT_NOT_NULL(test, s->ps_aon_saved);
+	KUNIT_ASSERT_NOT_NULL(test, s->ps_aon_auto_saved);
+
+	s->soc = soc;
+	s->ps = (void __iomem __force *)fake_ps;
+	s->ps_aon = (void __iomem __force *)fake_aon;
+	s->pwrgate = (void __iomem __force *)fake_pwrgate;
+	s->spmi = (void __iomem __force *)fake_spmi;
+	s->spmi_a0 = (void __iomem __force *)fake_spmi_a0;
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_restore_global,
+						  apple_sleep), 0);
+	apple_sleep = s;
+
+	/* Two unused extra words ON (0x108 msg, 0x390 dpa0), rest OFF; active sentinels ON. */
+	for (i = 0; i < soc->s2idle_ps_extra.count; i++)
+		fake_ps[soc->s2idle_ps_extra.offset[i] / sizeof(u32)] = 0x0f002000;
+	fake_ps[0x108 / sizeof(u32)] = 0x0f0020ff;
+	fake_ps[0x390 / sizeof(u32)] = 0x0f0020ff;
+	fake_ps[0x300 / sizeof(u32)] = 0x0f0020ff; /* ps_dpa_p: excluded */
+	fake_ps[0x350 / sizeof(u32)] = 0x0f0020ff; /* ps_qspi: excluded */
+
+	/* One AON off word ON (0x80 nub_ocla), one already OFF (0x8028 smc_i2cm0). */
+	fake_aon[0x80 / sizeof(u32)] = 0x0f0020ff;
+	fake_aon[0x8028 / sizeof(u32)] = 0x0f002000;
+	fake_aon[0x88 / sizeof(u32)] = 0x0f0020ff; /* ps_nub_gpio: wake sentinel */
+	fake_aon[0x40f8 / sizeof(u32)] = 0x0f0020ff; /* ps_audio_leap_mca: active AOP */
+
+	/* AON auto: 0x58 eligible, 0x60/0xa8 already AUTO_ENABLE, rest PS_AUTO_STATE=0. */
+	fake_aon[0x0 / sizeof(u32)] = 0x000020ff;
+	fake_aon[0x58 / sizeof(u32)] = 0x0f0020ff;
+	fake_aon[0x60 / sizeof(u32)] = 0x0f0020ff | PS_AUTO_ENABLE;
+	fake_aon[0x68 / sizeof(u32)] = 0x000020ff;
+	fake_aon[0xa8 / sizeof(u32)] = 0x0f0020ff | PS_AUTO_ENABLE;
+	fake_aon[0xb0 / sizeof(u32)] = 0x000020ff;
+	fake_aon[0xa0 / sizeof(u32)] = 0x0f0020ff; /* ps_nub_fabric: excluded */
+	fake_aon[0x4078 / sizeof(u32)] = 0x0f0020ff; /* ps_aop_spmi0: no-auto */
+
+	/* apcie_sys_gp eligible for AUTO_ENABLE; E-CPM clear, P-CPM already PWRGATE_ON. */
+	fake_ps[soc->ps.apcie_sys_gp / sizeof(u32)] = 0x0f0020ff;
+	fake_pwrgate[soc->pwrgate_cpm[0] / sizeof(u32)] = 0;
+	fake_pwrgate[soc->pwrgate_cpm[1] / sizeof(u32)] = PWRGATE_ON;
+
+	KUNIT_EXPECT_EQ(test, apple_sleep_s2idle_prepare_late(), 0);
+	KUNIT_EXPECT_TRUE(test, s->s2idle_active);
+	KUNIT_EXPECT_EQ(test, s->s2idle_ps_lowered, 0U);
+	KUNIT_EXPECT_EQ(test, s->s2idle_ps_extra_lowered, (u32)(BIT(0) | BIT(15)));
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_ps[0x108 / sizeof(u32)]), 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_ps[0x390 / sizeof(u32)]), 0U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x170 / sizeof(u32)], 0x0f002000U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x300 / sizeof(u32)], 0x0f0020ffU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x350 / sizeof(u32)], 0x0f0020ffU);
+
+	KUNIT_EXPECT_EQ(test, s->s2idle_aon_lowered, (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_aon[0x80 / sizeof(u32)]), 0U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x8028 / sizeof(u32)], 0x0f002000U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x88 / sizeof(u32)], 0x0f0020ffU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x40f8 / sizeof(u32)], 0x0f0020ffU);
+
+	KUNIT_EXPECT_EQ(test, s->s2idle_aon_auto_set, (u32)BIT(1));
+	KUNIT_EXPECT_EQ(test, fake_aon[0x58 / sizeof(u32)], (u32)(0x0f0020ff | PS_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, fake_aon[0x0 / sizeof(u32)], 0x000020ffU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x60 / sizeof(u32)], (u32)(0x0f0020ff | PS_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, fake_aon[0xa0 / sizeof(u32)], 0x0f0020ffU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x4078 / sizeof(u32)], 0x0f0020ffU);
+
+	KUNIT_EXPECT_TRUE(test, s->s2idle_apcie_gp_set);
+	KUNIT_EXPECT_EQ(test, fake_ps[soc->ps.apcie_sys_gp / sizeof(u32)],
+			(u32)(0x0f0020ff | PS_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, s->s2idle_cpm_set, (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, fake_pwrgate[soc->pwrgate_cpm[0] / sizeof(u32)], (u32)PWRGATE_ON);
+	KUNIT_EXPECT_EQ(test, fake_pwrgate[soc->pwrgate_cpm[1] / sizeof(u32)], (u32)PWRGATE_ON);
+
+	apple_sleep_s2idle_restore_early();
+	KUNIT_EXPECT_FALSE(test, s->s2idle_active);
+	KUNIT_EXPECT_EQ(test, s->s2idle_ps_extra_lowered, 0U);
+	KUNIT_EXPECT_EQ(test, s->s2idle_aon_lowered, 0U);
+	KUNIT_EXPECT_EQ(test, s->s2idle_aon_auto_set, 0U);
+	KUNIT_EXPECT_FALSE(test, s->s2idle_apcie_gp_set);
+	KUNIT_EXPECT_EQ(test, s->s2idle_cpm_set, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_ps[0x108 / sizeof(u32)]),
+			(u32)FIELD_MAX(PS_TARGET));
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_ps[0x390 / sizeof(u32)]),
+			(u32)FIELD_MAX(PS_TARGET));
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_aon[0x80 / sizeof(u32)]),
+			(u32)FIELD_MAX(PS_TARGET));
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_aon[0x58 / sizeof(u32)]),
+			(u32)FIELD_MAX(PS_TARGET));
+	KUNIT_EXPECT_EQ(test, fake_aon[0x58 / sizeof(u32)] & PS_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_ps[soc->ps.apcie_sys_gp / sizeof(u32)]),
+			(u32)FIELD_MAX(PS_TARGET));
+	KUNIT_EXPECT_EQ(test, fake_ps[soc->ps.apcie_sys_gp / sizeof(u32)] & PS_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, fake_pwrgate[soc->pwrgate_cpm[0] / sizeof(u32)], 0U);
+	KUNIT_EXPECT_EQ(test, fake_pwrgate[soc->pwrgate_cpm[1] / sizeof(u32)], (u32)PWRGATE_ON);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x350 / sizeof(u32)], 0x0f0020ffU);
+
+	/* Post-deep wake leak cleanup: match_undo() lowers leaked s2idle_ps_extra words only. */
+	memset(fake_ps, 0, 0x4080);
+	memset(fake_aon, 0, 0x8040);
+	for (i = 0; i < soc->ps_macos_on.count; i++)
+		s->ps_on_saved[i] = 0x0f0020ff;
+	fake_ps[0x170 / sizeof(u32)] = 0x0f0020ff; /* ps_soc_rc: leaked ON, in s2idle_ps_extra */
+	fake_ps[0x390 / sizeof(u32)] = 0x0f0020ff; /* ps_dpa0: leaked ON, in s2idle_ps_extra */
+	fake_ps[0x350 / sizeof(u32)] = 0x0f0020ff; /* ps_qspi: not in s2idle_ps_extra */
+	s->matched = true;
+
+	apple_sleep_match_undo(s);
+	KUNIT_EXPECT_FALSE(test, s->matched);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_ps[0x170 / sizeof(u32)]), 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_TARGET, fake_ps[0x390 / sizeof(u32)]), 0U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x350 / sizeof(u32)], 0x0f0020ffU);
 }
 
 static void apple_sleep_test_t8132_amcc1_stop(struct kunit *test)
@@ -4664,6 +4911,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_coproc_lowers),
 	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
+	KUNIT_CASE(apple_sleep_test_t8140_s2idle_cycle),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
 	KUNIT_CASE(apple_sleep_test_plug_wake),
