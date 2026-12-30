@@ -16,7 +16,14 @@
 # branch, so no two kernels share a name. Later runs for the same commit stop at
 # the plan job, because a second build has another signing key and would not
 # match the pins. The build signs the modules with a key it deletes, boots the
-# kernel under QEMU, loads every module, and attests the payload. Pull requests
+# kernel under QEMU, loads every module, and attests the payload. Passing
+# draft=true creates the release as a GitHub draft (--draft) so the signed
+# payload can be tested before publishing the same draft at release time.
+# Caveats for draft=true: (1) a draft creates no Git tag, so the "already
+# published" check and aurora<N> counter do not see it (dispatch once per
+# commit); (2) distribution PRs cannot download assets from a draft without
+# authentication, so pre-release testing pulls from the draft directly and
+# release time publishes that same draft rather than rebuilding. Pull requests
 # that touch this machinery build <version>-aurora0 without publishing.
 
 name: kernel-dist
@@ -27,6 +34,10 @@ on:
       commit:
         description: Commit on main or a release/ branch to build (empty = head of main)
         type: string
+      draft:
+        description: Create a draft GitHub release instead of a public prerelease (dispatch once; publish the same draft at release time)
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
     paths:
@@ -327,6 +338,7 @@ jobs:
           SHA: ${{ needs.plan.outputs.sha }}
           BRANCH: ${{ needs.plan.outputs.branch }}
           PREFIX: ${{ needs.plan.outputs.prefix }}
+          DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
           krel=$(cat dist/kernel.release)
@@ -343,5 +355,7 @@ jobs:
           } | tee notes.md >> "$GITHUB_STEP_SUMMARY"
           # gh keeps a release with files a draft until they are uploaded, and
           # removes the draft when an upload fails.
+          draft_flag=()
+          [[ ${DRAFT:-false} == true ]] && draft_flag=(--draft)
           gh release create "$tag" "dist/$file" --target "$SHA" --prerelease --latest=false \
-            --title "Distribution kernel $krel" --notes-file notes.md
+            "${draft_flag[@]}" --title "Distribution kernel $krel" --notes-file notes.md
