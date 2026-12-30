@@ -1131,6 +1131,7 @@ impl SksmRenderGraph {
         let same_binding = self.policy == *policy && self.owner_pid == owner_pid && !context_changed;
         let action = sksm_rebind_queues_action(same_binding, self.submitted, self.binding_start);
         if action == RebindQueuesAction::KeepCurrent {
+            for qid in self.qids() { ctx.note_qid(qid); }
             return Ok(());
         }
         let queues = self.fw.alloc_render_queues_nosync()?;
@@ -1657,6 +1658,7 @@ impl SksmRenderGraph {
                     sksm_quarantine_releases_bound_ctx(published, g.previous_queues.is_none());
                 if rebound { drop(g.ctx.consumed()); }
                 let qids = g.qids();
+                for qid in qids { g.ctx.qids.give_back(qid); }
                 fw.return_sksm_render_graph(slot_id, Some(g));
                 if rebound {
                     for qid in qids { fw.release_killed_sched_page(qid); }

@@ -226,6 +226,40 @@ impl CtxReturnMark {
     }
 }
 
+/// The QIDs whose queue records ever named a context's scheduler page, and those of them it gave
+/// back. An open queue gives a QID back when it is parked ([`park_idle_queue`]) or loses its second
+/// render pair; another context may run on that QID from then on.
+pub(crate) struct CtxQids {
+    named: [AtomicU64; 2],
+    returned: [AtomicU64; 2],
+}
+
+impl CtxQids {
+    pub(crate) fn new() -> Self {
+        Self {
+            named: [const { AtomicU64::new(0) }; 2], returned: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+    pub(crate) fn note(&self, qid: u32) {
+        if qid < 128 {
+            let (word, bit) = ((qid / 64) as usize, 1u64 << (qid % 64));
+            self.returned[word].fetch_and(!bit, Ordering::Relaxed);
+            self.named[word].fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn give_back(&self, qid: u32) {
+        if qid < 128 {
+            self.returned[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
+        }
+    }
+    fn mask(words: &[AtomicU64; 2]) -> u128 {
+        u128::from(words[0].load(Ordering::Relaxed))
+            | (u128::from(words[1].load(Ordering::Relaxed)) << 64)
+    }
+    pub(crate) fn named(&self) -> u128 { Self::mask(&self.named) }
+    pub(crate) fn held(&self) -> u128 { self.named() & !Self::mask(&self.returned) }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SksmSchedState {
     pub(crate) slot: u8,
@@ -270,7 +304,7 @@ pub(crate) struct SksmContext {
     pub(super) mark: CtxReturnMark,
     pub(super) poisoned: AtomicBool,
     pub(super) _charge: gem::MemReservation,
-    pub(super) qids: [core::sync::atomic::AtomicU64; 2],
+    pub(super) qids: CtxQids,
     pub(super) qos_id: u8,
     #[pin]
     pub(super) kill_lock: Mutex<()>,
@@ -305,9 +339,7 @@ impl SksmContext {
                 poisoned: AtomicBool::new(false),
                 _charge: charge,
                 qos_id,
-                qids: [
-                    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-                ],
+                qids: CtxQids::new(),
                 kill_lock <- new_mutex!(()),
                 kill_cookie: core::sync::atomic::AtomicU64::new(0),
                 released: AtomicBool::new(false),
@@ -325,14 +357,12 @@ impl SksmContext {
     pub(super) fn cpu(&self) -> *mut u8 { self.page.cpu }
     pub(super) fn note_qid(&self, qid: u32) {
         self.mark.expose();
-        if qid < 128 {
-            self.qids[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
-        }
+        self.qids.note(qid);
     }
-    pub(crate) fn qid_mask(&self) -> u128 {
-        u128::from(self.qids[0].load(Ordering::Relaxed))
-            | (u128::from(self.qids[1].load(Ordering::Relaxed)) << 64)
-    }
+    pub(crate) fn qid_mask(&self) -> u128 { self.qids.named() }
+    /// The QIDs whose pending work is this context's own. Another thread may give one back at any
+    /// time, so read this with the firmware's slots locked.
+    pub(crate) fn held_qids(&self) -> u128 { self.qids.held() }
     pub(crate) fn read_sched_state(&self) -> Option<SksmSchedState> {
         if self.page.cpu.is_null() || self.page.size < 0x38 {
             return None;
@@ -1485,6 +1515,7 @@ impl SksmComputeGraph {
                 if published {
                     drop(g.ctx.consumed());
                 }
+                g.ctx.qids.give_back(qid);
                 fw.return_sksm_comp_graph(g);
                 if published {
                     fw.release_killed_sched_page(qid);

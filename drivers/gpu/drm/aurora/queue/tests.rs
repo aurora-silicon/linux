@@ -220,6 +220,19 @@ mod render_overlap_tests {
         }
     }
     #[test]
+    fn test_context_gives_back_qids() {
+        let qids = CtxQids::new();
+        for qid in [40, 64, 65, u32::MAX] { qids.note(qid); }
+        let all = (1u128 << 40) | (1 << 64) | (1 << 65);
+        assert_eq!((qids.named(), qids.held()), (all, all));
+        /* Another context's work on a QID given back is not this context's own, but the QID's
+         * record may still name its page. */
+        for qid in [64, 65, u32::MAX] { qids.give_back(qid); }
+        assert_eq!((qids.named(), qids.held()), (all, 1 << 40));
+        qids.note(65);
+        assert_eq!((qids.named(), qids.held()), (all, (1 << 40) | (1 << 65)));
+    }
+    #[test]
     fn test_g17p_parking_gate() {
         let mut tier3 = 0usize;
         let mut classic = 0usize;

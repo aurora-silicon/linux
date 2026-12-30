@@ -1162,9 +1162,12 @@ impl Firmware {
     }
 
     fn foreign_work(
-        &self, own: u128, now: u64, q_comp_mask: u128, q_rend_mask: u128,
+        &self, ctx: &crate::queue::SksmContext, now: u64, q_comp_mask: u128, q_rend_mask: u128,
     ) -> (bool, bool, bool) {
         let slots = self.slots.lock();
+        /* Only with the slots locked: a QID is given back before its next owner registers a slot
+         * for it, so the list cannot be older than the slots it is compared with. */
+        let own = ctx.held_qids();
         let (mut compute, mut render, mut retired_at) = (
             (q_comp_mask & !own) != 0,
             (q_rend_mask & !own) != 0,
@@ -1185,10 +1188,10 @@ impl Firmware {
     }
 
     fn kill_decision(
-        &self, own: u128, failed: bool, held_ns: u64, now: u64, q_comp_mask: u128,
-        q_rend_mask: u128,
+        &self, ctx: &crate::queue::SksmContext, failed: bool, held_ns: u64, now: u64,
+        q_comp_mask: u128, q_rend_mask: u128,
     ) -> KillNow {
-        let (compute, render, stalled) = self.foreign_work(own, now, q_comp_mask, q_rend_mask);
+        let (compute, render, stalled) = self.foreign_work(ctx, now, q_comp_mask, q_rend_mask);
         let token = now.saturating_sub(self.kill_beside_at.load(Ordering::Relaxed))
             >= SKSM_KILL_BESIDE_INTERVAL_NS;
         sksm_kill_now(
@@ -1203,8 +1206,7 @@ impl Firmware {
         ctx.poison();
         let now = crate::fence::now_ns();
         let (q_comp, q_rend) = self.quarantined_active_qids();
-        let defer = self.kill_decision(ctx.qid_mask(), failed, 0, now, q_comp, q_rend)
-            == KillNow::Hold;
+        let defer = self.kill_decision(ctx, failed, 0, now, q_comp, q_rend) == KillNow::Hold;
         if !defer {
             if let Some(_gate) = self.try_enter_kick_gate() {
                 if self.is_healthy() && !self.is_classic_recovering()
@@ -1259,7 +1261,7 @@ impl Firmware {
                 for (i, k) in held.iter().enumerate() {
                     let held_ns = now.saturating_sub(k.since);
                     let why = self.kill_decision(
-                        k.ctx.qid_mask(), k.failed, held_ns, now, q_comp, q_rend,
+                        &k.ctx, k.failed, held_ns, now, q_comp, q_rend,
                     );
                     if why != KillNow::Hold {
                         pick = Some((i, why, held_ns));

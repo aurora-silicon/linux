@@ -1570,6 +1570,7 @@ impl Queue {
                 self.fw.finish_slot(qid);
                 sc.restore_default_pool();
                 sc.unbind_vm(&self.vm);
+                sc.ctx.qids.give_back(qid);
                 self.fw.return_sksm_comp_graph(sc);
                 return false;
             }
@@ -1580,6 +1581,7 @@ impl Queue {
                     sc.reset_for_pool();
                     sc.unbind_vm(&self.vm);
                     drop(sc.ctx.consumed());
+                    sc.ctx.qids.give_back(qid);
                     self.fw.return_sksm_comp_graph(sc);
                     self.fw.release_killed_sched_page(qid);
                     return false;
@@ -1639,6 +1641,7 @@ impl Queue {
                 fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(sr.fs_qid);
                 sr.unbind_vm(vm);
+                for qid in sr.qids() { sr.ctx.qids.give_back(qid); }
                 fw.return_sksm_render_graph(slot_id, Some(sr));
                 return false;
             }
@@ -1650,6 +1653,7 @@ impl Queue {
                     sr.unbind_vm(vm);
                     drop(sr.ctx.consumed());
                     let qids = sr.qids();
+                    for qid in qids { sr.ctx.qids.give_back(qid); }
                     fw.return_sksm_render_graph(slot_id, Some(sr));
                     for qid in qids { fw.release_killed_sched_page(qid); }
                     return false;
