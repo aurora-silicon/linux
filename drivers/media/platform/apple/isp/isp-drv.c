@@ -1352,6 +1352,8 @@ static void apple_isp_remove(struct platform_device *pdev)
 	apple_isp_remove_video(isp);
 	/* Stop resident firmware before freeing what it may still use. */
 	apple_isp_firmware_flush(isp);
+	/* A restart that is due must not boot the firmware during the halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 	apple_isp_firmware_halt(isp);
 	/* A forced stop schedules a restart: none after the last halt. */
 	cancel_delayed_work_sync(&isp->fw_recover_work);
