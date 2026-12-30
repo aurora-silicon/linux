@@ -233,7 +233,7 @@ static void apple_pmgr_ps_init_idle_bridge(struct device *dev,
 		dev_warn(dev, "PS %s: failed to map idle bridge %pa\n", name, &pa);
 }
 
-static void apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
+static int apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 {
 	const u32 active_mask = APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_PS_LEVELS |
 				APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET |
@@ -241,16 +241,18 @@ static void apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 	bool restore_auto = false;
 	bool wrote = false;
 	u32 reg, cur, val;
+	int ret;
 
 	if (!ps->idle_bridge)
-		return;
-	if (regmap_read(ps->regmap, ps->offset, &reg))
-		return;
+		return 0;
+	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	if (ret)
+		return ret;
 	if (FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) != APPLE_PMGR_PS_ACTIVE ||
 	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) != APPLE_PMGR_PS_ACTIVE ||
 	    (reg & (APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET |
 		    APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_BUSY)))
-		return;
+		return -EBUSY;
 	if (reg & APPLE_PMGR_AUTO_ENABLE) {
 		u32 hold = reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS |
 				   APPLE_PMGR_BUSY);
@@ -259,15 +261,17 @@ static void apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 		 * Temporarily disable hardware auto-PM and wait for ALL_ON so
 		 * the domain cannot auto-gate during non-posted bridge MMIO.
 		 */
-		if (regmap_write(ps->regmap, ps->offset, hold))
-			return;
-		if (regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
-						    (cur & active_mask) ==
-							APPLE_PMGR_PS_ALL_ON,
-						    1, APPLE_PMGR_PS_SET_TIMEOUT)) {
+		ret = regmap_write(ps->regmap, ps->offset, hold);
+		if (ret)
+			return ret;
+		ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						      (cur & active_mask) ==
+							  APPLE_PMGR_PS_ALL_ON,
+						      1, APPLE_PMGR_PS_SET_TIMEOUT);
+		if (ret) {
 			regmap_write(ps->regmap, ps->offset,
 				     hold | APPLE_PMGR_AUTO_ENABLE);
-			return;
+			return ret;
 		}
 		reg = hold;
 		restore_auto = true;
@@ -306,8 +310,10 @@ static void apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 	}
 
 	if (restore_auto)
-		regmap_write(ps->regmap, ps->offset,
-			     reg | APPLE_PMGR_AUTO_ENABLE);
+		ret = regmap_write(ps->regmap, ps->offset,
+				   reg | APPLE_PMGR_AUTO_ENABLE);
+
+	return ret;
 }
 
 /* Requires sleepable context; PMGR domains are leaf providers. */
@@ -955,6 +961,52 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_cycle);
+
+/**
+ * apple_pmgr_ps_reapply_idle_bridge() - re-program a domain's idle bridge
+ * @np: the power state node, as named by a consumer's power-domains
+ *
+ * For a consumer (such as DCP) that power-gates and raises a PMGR domain
+ * directly via MMIO outside genpd, resetting any fabric bridge tuned by
+ * pmgr-pwrstate. Re-applies the domain's idle-bridge programming under
+ * genpd.slock while the hardware state is cleanly active.
+ *
+ * Return: 0 on success (including when the domain has no mapped idle bridge),
+ * -EINVAL if @np is NULL or not an apple,pmgr-pwrstate node, -ENODEV if no
+ * platform device exists for @np, -EPROBE_DEFER if not yet bound, -EPERM for
+ * a domain Linux does not own, -EBUSY if the domain is not cleanly active, or
+ * the error of a failed PMGR read/write/poll.
+ */
+int apple_pmgr_ps_reapply_idle_bridge(struct device_node *np)
+{
+	struct platform_device *pdev;
+	struct apple_pmgr_ps *ps;
+	unsigned long flags;
+	int ret;
+
+	if (!np || !of_match_node(apple_pmgr_ps_driver.driver.of_match_table, np))
+		return -EINVAL;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -ENODEV;
+	ps = apple_pmgr_ps_bound(pdev);
+	if (!ps) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
+	if (!apple_pmgr_ps_linux_owned(ps)) {
+		ret = -EPERM;
+		goto out;
+	}
+
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	ret = apple_pmgr_ps_tune_idle_bridge(ps);
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+out:
+	put_device(&pdev->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_reapply_idle_bridge);
 
 static void apple_pmgr_ps_set_system_sleep(struct device *dev, bool sleep)
 {
