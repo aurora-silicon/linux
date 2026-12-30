@@ -23,8 +23,16 @@
 	model = "Apple MacBook Pro (16-inch, M3 Max, 14 CPU cores, Nov 2023)";
 
 	aliases {
-		/* aura finds the external processor it hands off by this alias. */
+		/* aura finds the external processors it hands off by these aliases. */
 		dcpext0 = &dcpext0;
+		/*
+		 * Engines without a port of their own: iBoot loads their firmware,
+		 * and with it handed off one can be lent to a mode one engine can't
+		 * drive (appledrm.t6031_dual_pipe).
+		 */
+		dcpext1 = &dcpext1;
+		dcpext2 = &dcpext2;
+		dcpext3 = &dcpext3;
 		sep = &sep;
 	};
 };
@@ -162,9 +170,27 @@
 	ports {
 		port@3 {
 			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			typec0_dcpext0: endpoint {
+			typec0_dcpext0: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&dcpext0_typec0>;
+			};
+
+			typec0_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec0>;
+			};
+
+			typec0_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec0>;
+			};
+
+			typec0_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec0>;
 			};
 		};
 	};
@@ -174,9 +200,27 @@
 	ports {
 		port@3 {
 			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			typec1_dcpext0: endpoint {
+			typec1_dcpext0: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&dcpext0_typec1>;
+			};
+
+			typec1_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec1>;
+			};
+
+			typec1_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec1>;
+			};
+
+			typec1_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec1>;
 			};
 		};
 	};
@@ -186,12 +230,303 @@
 	ports {
 		port@3 {
 			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			typec2_dcpext0: endpoint {
+			typec2_dcpext0: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&dcpext0_typec2>;
+			};
+
+			typec2_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec2>;
+			};
+
+			typec2_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec2>;
+			};
+
+			typec2_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec2>;
 			};
 		};
 	};
 };
 
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
+
+/*
+ * dcpext1..3 described as
+ * dcpext0 is (t6031-dcp.dtsi) so that aura's handoff takes them (one-cell
+ * DART specifiers) and the display gate enables them, for a merged mode.
+ */
+&dispext1_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_mbox {
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1 {
+	iommus = <&dcpext1_dart 5>;
+	power-domains = <&ps_dispext1_fe>;
+	resets = <&ps_dispext1_cpu>;
+	apple,pmp-report = <&pmp_report_dispext1>;
+
+	piodma {
+		iommus = <&dispext1_dart 4>;
+	};
+};
+
+&dispext2_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_mbox {
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2 {
+	iommus = <&dcpext2_dart 5>;
+	power-domains = <&ps_dispext2_fe>;
+	resets = <&ps_dispext2_cpu>;
+	apple,pmp-report = <&pmp_report_dispext2>;
+
+	piodma {
+		iommus = <&dispext2_dart 4>;
+	};
+};
+
+&dispext3_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3_mbox {
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3 {
+	iommus = <&dcpext3_dart 5>;
+	power-domains = <&ps_dispext3_fe>;
+	resets = <&ps_dispext3_cpu>;
+	apple,pmp-report = <&pmp_report_dispext3>;
+
+	piodma {
+		iommus = <&dispext3_dart 4>;
+	};
+};
+
+/*
+ * The fixed synchronised pipe pairs macOS uses for 4K@160
+ * (dispext0 + dispext3, dispext1 + dispext2).
+ */
+&dcpext0 {
+	apple,dual-pipe-peer = <&dcpext3>;
+};
+
+&dcpext1 {
+	apple,dual-pipe-peer = <&dcpext2>;
+};
+
+&dcpext2 {
+	apple,dual-pipe-peer = <&dcpext1>;
+};
+
+&dcpext3 {
+	apple,dual-pipe-peer = <&dcpext0>;
+};
+
+/*
+ * A second USB-C display pipeline, as on the M3 Pro's dcpext1
+ * (t6030-dcp.dtsi): dcpext1 is crossbar state 2 of each ATC. Without it
+ * dcpext0 is the only engine with USB-C routes, and it also drives HDMI,
+ * so an HDMI and a USB-C display never light up together.
+ */
+&dcpext1 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2";
+	apple,typec-mux-indices = <2 2 2>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext1>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext1>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext1>;
+				};
+			};
+		};
+	};
+};
+
+/* USB-C on dcpext2 too (crossbar input 4), for a third/fourth display. */
+&dcpext2 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2";
+	apple,typec-mux-indices = <4 4 4>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext2>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext2>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext2>;
+				};
+			};
+		};
+	};
+};
+
+/* USB-C on dcpext3 too (crossbar input 6), for a third/fourth display. */
+&dcpext3 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2";
+	apple,typec-mux-indices = <6 6 6>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext3>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext3>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext3>;
+				};
+			};
+		};
+	};
+};
