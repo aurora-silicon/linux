@@ -4010,6 +4010,166 @@ static void parser_scaled_mode_bandwidth(struct kunit *test)
 	mutex_unlock(&drm->mode_config.mutex);
 }
 
+static void parser_scaled_mode_bandwidth_paced(struct kunit *test)
+{
+	struct device *kdev = drm_kunit_helper_alloc_device(test);
+	struct drm_device *drm;
+	struct platform_device *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *aconn = kunit_kzalloc(test, sizeof(*aconn), GFP_KERNEL);
+	struct dcp_display_mode *modes = kunit_kcalloc(test, 4, sizeof(*modes), GFP_KERNEL);
+	struct drm_property fake_prop = {};
+	struct drm_display_mode *m, *tmp;
+	unsigned int i, saw_3476_mask = 0;
+	bool saw_over_bw = false, saw_5040_60 = false;
+	static const int clocks[4] = { 1047153, 523576, 436313, 418861 };
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, kdev);
+	drm = __drm_kunit_helper_alloc_drm_device(test, kdev, sizeof(*drm), 0,
+						  DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, aconn);
+	KUNIT_ASSERT_NOT_NULL(test, modes);
+
+	parser_modes_init(dcp);
+	mutex_init(&dcp->dcpavserv.lock);
+	mutex_init(&dcp->hpd_mutex);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.only_120hz_modes = true;
+	dcp->panel.width_mm = 302;
+	dcp->iomfb_template_pq = true;
+	dcp->modes_admitted = true;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->connector = aconn;
+
+	/* K114s 14" OLED timings: 3024x1986 @ 120, 60, 50, and 48 Hz. */
+	for (i = 0; i < 4; i++) {
+		modes[i].timing_mode_id = i + 1;
+		modes[i].mode = (struct drm_display_mode){
+			.clock = clocks[i],
+			.hdisplay = 3024, .hsync_start = 3032,
+			.hsync_end = 3048, .htotal = 3064,
+			.vdisplay = 1986, .vsync_start = 2000,
+			.vsync_end = 2010, .vtotal = 2848,
+			.type = DRM_MODE_TYPE_DRIVER |
+				(i == 0 ? DRM_MODE_TYPE_PREFERRED : 0),
+		};
+	}
+	dcp->modes = modes;
+	dcp->nr_modes = 4;
+
+	platform_set_drvdata(pdev, dcp);
+	aconn->dcp = pdev;
+	aconn->base.dev = drm;
+	aconn->base.connector_type = DRM_MODE_CONNECTOR_eDP;
+	aconn->base.scaling_mode_property = &fake_prop;
+	aconn->scaling_mode = DRM_MODE_SCALE_ASPECT;
+	INIT_LIST_HEAD(&aconn->base.probed_modes);
+
+	KUNIT_ASSERT_TRUE(test, dcp_paced_rates(dcp));
+
+	mutex_lock(&drm->mode_config.mutex);
+	for (i = 0; i < 4; i++) {
+		m = drm_mode_duplicate(drm, &modes[i].mode);
+		KUNIT_ASSERT_NOT_NULL(test, m);
+		drm_mode_probed_add(&aconn->base, m);
+	}
+
+	/*
+	 * Paced 60/50/48 Hz modes run on the 120 Hz wire timing (1047.15 MHz):
+	 * each of the 4 rates may advertise only 2420x1588 and 3476x2284 (8
+	 * modes total), omitting 4032x2648/4536x2980/5040x3312 at every rate.
+	 */
+	KUNIT_EXPECT_EQ(test, dcp_add_scaled_modes(&aconn->base), 8);
+	list_for_each_entry(m, &aconn->base.probed_modes, head) {
+		struct drm_display_mode phys = {};
+		struct dcp_scale_limits lim;
+		struct dcp_scale_viewport vp;
+		struct dcp_rect src, dst;
+		int hz = drm_mode_vrefresh(m);
+
+		if (m->hdisplay >= 4032)
+			saw_over_bw = true;
+		if (m->hdisplay == 3476 && m->vdisplay == 2284) {
+			if (hz == 120)
+				saw_3476_mask |= BIT(0);
+			else if (hz == 60)
+				saw_3476_mask |= BIT(1);
+			else if (hz == 50)
+				saw_3476_mask |= BIT(2);
+			else if (hz == 48)
+				saw_3476_mask |= BIT(3);
+		}
+
+		KUNIT_ASSERT_TRUE(test, dcp_resolve_phys_mode(dcp, m,
+							      DRM_MODE_SCALE_ASPECT,
+							      &phys));
+		KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 120);
+		lim = dcp_scale_limits_for_mode(dcp, &phys);
+		KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(m->hdisplay,
+								 m->vdisplay,
+								 phys.hdisplay,
+								 phys.vdisplay,
+								 DRM_MODE_SCALE_ASPECT,
+								 &vp), 0);
+		src = (struct dcp_rect){ .w = m->hdisplay, .h = m->vdisplay };
+		dst = (struct dcp_rect){ .x = vp.x, .y = vp.y, .w = vp.w, .h = vp.h };
+		KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_bw(&src, &dst,
+							       dcp_scale_primary_max_bpp(dcp),
+							       phys.clock,
+							       phys.htotal,
+							       &lim), 0);
+	}
+	KUNIT_EXPECT_FALSE(test, saw_over_bw);
+	KUNIT_EXPECT_EQ(test, saw_3476_mask, 0xfU);
+
+	list_for_each_entry_safe(m, tmp, &aconn->base.probed_modes, head) {
+		list_del(&m->head);
+		drm_mode_destroy(drm, m);
+	}
+
+	/*
+	 * When iBoot left the panel at 60 Hz (non-paced), 60 Hz runs at its
+	 * own 523.58 MHz wire timing so all 5 scaled modes up to 5040x3312
+	 * fit within 12.0 GB/s in FP16 and stay advertised.
+	 */
+	dcp->boot_rate = 60;
+	KUNIT_ASSERT_FALSE(test, dcp_paced_rates(dcp));
+	for (i = 0; i < 4; i++) {
+		m = drm_mode_duplicate(drm, &modes[i].mode);
+		KUNIT_ASSERT_NOT_NULL(test, m);
+		drm_mode_probed_add(&aconn->base, m);
+	}
+	KUNIT_EXPECT_EQ(test, dcp_add_scaled_modes(&aconn->base), 5);
+	list_for_each_entry(m, &aconn->base.probed_modes, head) {
+		if (m->hdisplay == 5040 && m->vdisplay == 3312 &&
+		    drm_mode_vrefresh(m) == 60)
+			saw_5040_60 = true;
+	}
+	KUNIT_EXPECT_TRUE(test, saw_5040_60);
+
+	list_for_each_entry_safe(m, tmp, &aconn->base.probed_modes, head) {
+		list_del(&m->head);
+		drm_mode_destroy(drm, m);
+	}
+	mutex_unlock(&drm->mode_config.mutex);
+
+	/* Primary max Bpp matches apple_plane_primary_formats() across profiles. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_primary_max_bpp(dcp), DCP_SCALE_MAX_RGB_BPP);
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	KUNIT_EXPECT_EQ(test, dcp_scale_primary_max_bpp(dcp), DCP_SCALE_MIN_RGB_BPP);
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	KUNIT_EXPECT_EQ(test, dcp_scale_primary_max_bpp(dcp), DCP_SCALE_MAX_RGB_BPP);
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
+	if (IS_ENABLED(CONFIG_APPLE_T8122_FW26))
+		KUNIT_EXPECT_EQ(test, dcp_scale_primary_max_bpp(dcp),
+				DCP_SCALE_MIN_RGB_BPP);
+}
+
 static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_internal_v27_only_120hz),
 	KUNIT_CASE(parser_panel_of_dimensions),
@@ -4078,6 +4238,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
 	KUNIT_CASE(parser_scaling_mode_property),
 	KUNIT_CASE(parser_scaled_mode_bandwidth),
+	KUNIT_CASE(parser_scaled_mode_bandwidth_paced),
 	{}
 };
 

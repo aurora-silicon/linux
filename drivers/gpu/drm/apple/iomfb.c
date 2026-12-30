@@ -5877,14 +5877,25 @@ int dcp_add_scaled_modes(struct drm_connector *connector)
 
 	for (i = 0; i < nr_anchors; i++) {
 		const struct drm_display_mode *base = anchors[i];
-		struct dcp_scale_limits lim = dcp_scale_limits_for_mode(dcp, base);
+		struct dcp_display_mode phys_entry;
+		const struct drm_display_mode *phys = base;
+		struct dcp_scale_limits lim;
 		struct dcp_scale_dims dims[DCP_SCALE_MAX_SYNTH_MODES];
 		int vrefresh = drm_mode_vrefresh(base);
 		unsigned int n;
 
+		/*
+		 * On paced ProMotion panels (dcp_paced_rates()), lower logical
+		 * rates run on the 120 Hz physical wire timing, so filter
+		 * against the resolved physical timing's scanline rate.
+		 */
+		if (lookup_mode(dcp, base, &phys_entry))
+			phys = &phys_entry.mode;
+		lim = dcp_scale_limits_for_mode(dcp, phys);
+
 		n = dcp_scale_synth_hidpi_dims_bw(base->hdisplay, base->vdisplay,
-						  base->clock > 0 ? base->clock : 0,
-						  base->htotal, scaling_mode,
+						  phys->clock > 0 ? phys->clock : 0,
+						  phys->htotal, scaling_mode,
 						  dcp_scale_primary_max_bpp(dcp),
 						  &lim, dims, ARRAY_SIZE(dims));
 		for (j = 0; j < n; j++) {
