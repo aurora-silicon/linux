@@ -351,7 +351,7 @@ WORKER_BOUNDARY = r'''
 #define time_after(a,b) time_before(b,a)
 #define avd_qfw_debug(d,f,msg) ((void)(f))
 #define schedule_work(work) abort()
-#define v4l2_m2m_try_schedule(ctx) abort()
+#define v4l2_m2m_try_schedule(ctx) ((void)(ctx))
 '''
 
 MAIN = r'''
@@ -391,8 +391,8 @@ static void check_held_reset(void)
  m.src=&next_src;m.dst=&next_dst;submit(&c);
  assert(d.inflight==2&&pm_refs==2&&d.frames[1].state==AVD_FRAME_DONE);
  assert(!next_src.done&&!next_dst.done);
- avd_reset_queue(&d,-ETIMEDOUT);
- avd_retire(&d);
+ jiffies=d.frames[0].deadline;
+ avd_queue_worker(&d.queue_work);
  assert(previous_src.done==1&&previous_src.result==VB2_BUF_STATE_ERROR);
  assert(previous_dst.done==1&&previous_dst.result==VB2_BUF_STATE_ERROR);
  assert(next_src.done==1&&next_src.result==VB2_BUF_STATE_DONE);
@@ -408,6 +408,105 @@ static void check_held_reset(void)
  assert(fresh_dst.done==1&&fresh_dst.result==VB2_BUF_STATE_DONE);
  assert(!running&&!d.inflight&&!pm_refs&&finishes==completed_before+3);
  puts("PASS: firmware reset preserves accepted HOLD slice through capture cleanup and restart");
+}
+
+/* Only a picture the decoder itself failed stops a stream. */
+struct stop_fixture {
+ struct avd_dev d;
+ struct avd_buf programs[4];
+ struct fake_m2m m[2];
+ struct avd_ctx c[2];
+};
+
+static void stop_init(struct stop_fixture *t)
+{
+ static const struct avd_backend_ops backend={.submit=transport_submit};
+ static const struct avd_coded_fmt_ops ops={.run=codec_run};
+ static const struct format fmt={.ops=&ops};
+
+ memset(t,0,sizeof(*t));
+ t->d.m2m_dev=&core;t->d.backend=&backend;
+ for (unsigned int i=0;i<4;i++) {
+  t->d.frames[i].idx=i;
+  t->d.frames[i].prog=&t->programs[i];
+ }
+ for (unsigned int i=0;i<2;i++) {
+  t->c[i].dev=&t->d;t->c[i].fh.m2m_ctx=&t->m[i];t->c[i].coded_fmt_desc=&fmt;
+  t->m[i].ctx=&t->c[i];t->m[i].priv=&t->c[i];
+ }
+ capacity=4;wake_error=0;send_result=0;prepare_result=0;
+}
+
+static void stop_submit(struct stop_fixture *t,unsigned int i,
+			struct vb2_v4l2_buffer *src,struct vb2_v4l2_buffer *dst)
+{
+ t->m[i].src=src;t->m[i].dst=dst;submit(&t->c[i]);
+}
+
+/* The codec refuses one damaged picture; the next good one decodes. */
+static bool check_refused_picture(void)
+{
+ struct stop_fixture t;
+ struct vb2_v4l2_buffer s[2]={},p[2]={};
+ unsigned int sent=send_count;
+
+ stop_init(&t);
+ prepare_result=-EINVAL;
+ stop_submit(&t,0,&s[0],&p[0]);
+ avd_retire(&t.d);
+ prepare_result=0;
+ assert(p[0].done==1&&p[0].result==VB2_BUF_STATE_ERROR&&send_count==sent);
+ stop_submit(&t,0,&s[1],&p[1]);
+ if (send_count!=sent+1) {
+  puts("FAIL: a refused picture stopped its stream");
+  return false;
+ }
+ complete(&t.d,&t.c[0],0);
+ assert(p[1].done==1&&p[1].result==VB2_BUF_STATE_DONE&&!pm_refs);
+ puts("PASS: a refused picture does not stop its stream");
+ return true;
+}
+
+/* One stream hangs the decoder while another one has a picture in flight. */
+static bool check_other_stream_timeout(void)
+{
+ struct stop_fixture t;
+ struct vb2_v4l2_buffer s[6]={},p[6]={};
+ unsigned int sent;
+
+ stop_init(&t);
+ stop_submit(&t,0,&s[0],&p[0]);
+ jiffies+=100;
+ stop_submit(&t,1,&s[1],&p[1]);
+ assert(t.d.inflight==2);
+ jiffies=t.d.frames[0].deadline;
+ avd_queue_worker(&t.d.queue_work);
+ assert(!t.d.inflight&&!pm_refs&&t.d.storm_count==1);
+ for (unsigned int i=0;i<2;i++)
+  assert(p[i].done==1&&p[i].result==VB2_BUF_STATE_ERROR);
+
+ /* The stream that hung it stays stopped, the other one goes on. */
+ sent=send_count;
+ stop_submit(&t,0,&s[2],&p[2]);
+ assert(t.c[0].broken&&send_count==sent);
+ assert(p[2].done==1&&p[2].result==VB2_BUF_STATE_ERROR);
+ stop_submit(&t,1,&s[3],&p[3]);
+ if (send_count!=sent+1) {
+  puts("FAIL: another stream's timeout stopped this stream");
+  return false;
+ }
+ complete(&t.d,&t.c[1],0);
+ assert(p[3].done==1&&p[3].result==VB2_BUF_STATE_DONE);
+
+ /* A fatal firmware error makes every posted picture overdue. */
+ t.c[0].broken=false;t.c[0].hw_errors=0;
+ stop_submit(&t,0,&s[4],&p[4]);
+ stop_submit(&t,1,&s[5],&p[5]);
+ t.d.frames[0].deadline=t.d.frames[1].deadline=jiffies;
+ avd_queue_worker(&t.d.queue_work);
+ assert(t.c[0].broken&&t.c[1].broken&&!t.d.inflight&&!pm_refs&&!running);
+ puts("PASS: a timeout stops only the stream that caused it");
+ return true;
 }
 
 static struct avd_dev *hook_dev;
@@ -685,8 +784,9 @@ int main(void) {
  prepare_result=-EINVAL;m[0].src=&rejected;m[0].dst=&rejected_dst;submit(&c[0]);
  assert(running==&c[0]&&!rejected.done&&!rejected_dst.done);avd_retire(&d);
  assert(!running&&rejected.done&&!rejected_dst.done&&rejected_dst.is_held&&!d.inflight);
- m[0].src=&rejected_last;submit(&c[0]);
+ m[0].src=&rejected_last;submit(&c[0]);avd_retire(&d);
  assert(!running&&rejected_last.done&&rejected_dst.done&&!d.inflight);
+ assert(rejected_dst.result==VB2_BUF_STATE_ERROR);
  c[0].broken=false;prepare_result=0;
  /* PM failure and stopped-stream dispatch finish the current job once and complete request controls. */
  {
@@ -844,6 +944,8 @@ int main(void) {
   avd_retire(&d);assert(!running&&!pm_refs&&native_wake_src.done&&native_wake_dst.done);
   assert(req_completes==reqs_before+2&&last_req==&req_wake_native&&last_req_hdl==&c[1].ctrl_hdl);
  }
+ if (!(check_refused_picture()&check_other_stream_timeout()))
+  exit(1);
  check_held_reset();
  check_dst_fence_atomic_and_races();
  check_dst_fence_abba_threads();
