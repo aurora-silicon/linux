@@ -92,6 +92,7 @@ static int macsmc_test_init(struct kunit *test)
 	mutex_init(&ctx->smc.mutex);
 	ctx->smc.shmem.iomem = (void __iomem *)ctx->shmem;
 	ctx->smc.key_count = 3;
+	ctx->smc.boot_stage = APPLE_SMC_INITIALIZED;
 	ctx->smc.wake_reasons = macsmc_test_j700_reasons;
 	test->priv = ctx;
 	kunit_activate_static_stub(test, apple_smc_cmd_locked, macsmc_test_command);
@@ -600,6 +601,8 @@ struct macsmc_test_slow_smc {
 	unsigned int in, out;
 	/* The first command is never answered. */
 	bool lose_first;
+	/* The next command can't be sent. */
+	bool refuse;
 };
 
 #define MACSMC_TEST_LATE_MS	(SMC_TIMEOUT_MS * 3 / 2)
@@ -638,6 +641,15 @@ static bool macsmc_test_slow_step(struct macsmc_test_slow_smc *slow)
 	return true;
 }
 
+/* Have the worker carry out the next command when it is due, or at once if that is past. */
+static void macsmc_test_slow_queue(struct macsmc_test_slow_smc *slow)
+{
+	unsigned long now = jiffies, due = slow->cmds[slow->out].due;
+
+	lockdep_assert_held(&slow->lock);
+	mod_delayed_work(system_dfl_wq, &slow->work, time_after(due, now) ? due - now : 0);
+}
+
 static void macsmc_test_slow_work(struct work_struct *work)
 {
 	struct macsmc_test_slow_smc *slow = container_of(to_delayed_work(work),
@@ -647,18 +659,20 @@ static void macsmc_test_slow_work(struct work_struct *work)
 	while (macsmc_test_slow_step(slow))
 		;
 	if (slow->out < slow->in)
-		mod_delayed_work(system_dfl_wq, &slow->work,
-				 slow->cmds[slow->out].due - jiffies);
+		macsmc_test_slow_queue(slow);
 }
 
 static int macsmc_test_slow_send(struct apple_smc *smc, u64 msg)
 {
 	struct macsmc_test_slow_smc *slow = macsmc_test_slow_smc();
-	unsigned long due = jiffies;
+	unsigned long due;
 
 	guard(spinlock_irqsave)(&slow->lock);
-	if (slow->in == ARRAY_SIZE(slow->cmds))
+	if (slow->refuse || slow->in == ARRAY_SIZE(slow->cmds)) {
+		slow->refuse = false;
 		return -ENOSPC;
+	}
+	due = jiffies;
 	if (slow->out < slow->in && time_after(slow->cmds[slow->in - 1].due, due))
 		due = slow->cmds[slow->in - 1].due;
 	due += msecs_to_jiffies(slow->in ? 20 : MACSMC_TEST_LATE_MS);
@@ -666,7 +680,7 @@ static int macsmc_test_slow_send(struct apple_smc *smc, u64 msg)
 	slow->cmds[slow->in++].due = due;
 	/* Without the mailbox's interrupt, a reply comes only when it is polled for. */
 	if (!smc->polled_count && slow->out + 1 == slow->in)
-		mod_delayed_work(system_dfl_wq, &slow->work, due - jiffies);
+		macsmc_test_slow_queue(slow);
 	return 0;
 }
 
@@ -787,6 +801,72 @@ static void macsmc_write_after_lost_reply_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, value, 0x3333);
 	KUNIT_EXPECT_EQ(test, apple_smc_write_u32(slow->smc, 0x4444, 0x44444444), 0);
 	KUNIT_EXPECT_EQ(test, slow->cmds[2].written, 0x44444444);
+}
+
+/*
+ * A command that couldn't be sent gets no reply. The one still due is the timed-out command's:
+ * a write waits for that, and goes ahead once it is there.
+ */
+static void macsmc_write_after_failed_send_test(struct kunit *test)
+{
+	struct macsmc_test_slow_smc *slow;
+	u16 value = 0;
+
+	slow = macsmc_test_slow_start(test, *(const bool *)test->param_value);
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(slow->smc, 0x1111, &value), -ETIMEDOUT);
+	slow->refuse = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(slow->smc, 0x2222, &value), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32(slow->smc, 0x3333, 0x33333333), 0);
+	KUNIT_EXPECT_EQ(test, slow->out, 2U);
+	KUNIT_EXPECT_EQ(test, slow->cmds[1].written, 0x33333333);
+}
+
+/* The same, but the late reply is already there, and forgotten, when the send fails. */
+static void macsmc_write_after_forgotten_reply_test(struct kunit *test)
+{
+	struct macsmc_test_slow_smc *slow;
+	u16 value = 0;
+	int i;
+
+	slow = macsmc_test_slow_start(test, *(const bool *)test->param_value);
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(slow->smc, 0x1111, &value), -ETIMEDOUT);
+	for (i = 0; i < 100 && !completion_done(&slow->smc->cmd_done); i++) {
+		msleep(20);
+		apple_smc_poll(slow->smc);
+	}
+	KUNIT_ASSERT_TRUE(test, completion_done(&slow->smc->cmd_done));
+	slow->refuse = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(slow->smc, 0x2222, &value), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32(slow->smc, 0x3333, 0x33333333), 0);
+	KUNIT_EXPECT_EQ(test, slow->cmds[1].written, 0x33333333);
+}
+
+/*
+ * A write that can't be sent now is refused at once: it doesn't wait for a late reply first, and
+ * leaves the shared buffer alone.
+ */
+static void macsmc_write_refused_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+	struct macsmc_test_slow_smc *slow;
+	u16 value = 0;
+
+	slow = macsmc_test_slow_start(test, *(const bool *)test->param_value);
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x1111, &value), -ETIMEDOUT);
+
+	smc->ap_notified = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32(smc, 0x2222, 0x22222222), -EAGAIN);
+	smc->ap_notified = false;
+	smc->atomic_mode = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32(smc, 0x2222, 0x22222222), -EIO);
+	smc->atomic_mode = false;
+	smc->boot_stage = APPLE_SMC_ERROR_CRASHED;
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32(smc, 0x2222, 0x22222222), -EIO);
+
+	KUNIT_EXPECT_EQ(test, slow->out, 0U);
+	KUNIT_EXPECT_EQ(test, slow->in, 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), 0U);
 }
 
 static void macsmc_wktp_probe_test(struct kunit *test)
@@ -2197,6 +2277,9 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE_PARAM(macsmc_write_after_late_read_test, macsmc_reply_gen_params),
 	KUNIT_CASE_PARAM(macsmc_write_after_late_write_test, macsmc_reply_gen_params),
 	KUNIT_CASE_PARAM(macsmc_write_after_lost_reply_test, macsmc_reply_gen_params),
+	KUNIT_CASE_PARAM(macsmc_write_after_failed_send_test, macsmc_reply_gen_params),
+	KUNIT_CASE_PARAM(macsmc_write_after_forgotten_reply_test, macsmc_reply_gen_params),
+	KUNIT_CASE_PARAM(macsmc_write_refused_test, macsmc_reply_gen_params),
 	KUNIT_CASE(macsmc_wktp_probe_test),
 	KUNIT_CASE(macsmc_wktp_full_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),

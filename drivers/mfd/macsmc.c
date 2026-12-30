@@ -247,19 +247,11 @@ static int apple_smc_saved_guard(struct apple_smc *smc)
 	return 0;
 }
 
-static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
-				  u64 size, u64 wsize, u32 *ret_data)
+/* Whether a command can be sent now. It precedes a write to the shared buffer as well. */
+static int apple_smc_cmd_guard(struct apple_smc *smc)
 {
-	u64 msg, reply;
-	u8 result;
-	int ret;
+	int ret = apple_smc_saved_guard(smc);
 
-	lockdep_assert_held(&smc->mutex);
-	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
-		KUNIT_STATIC_STUB_REDIRECT(apple_smc_cmd_locked, smc, cmd, arg, size, wsize,
-					   ret_data);
-
-	ret = apple_smc_saved_guard(smc);
 	if (ret)
 		return ret;
 	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
@@ -269,15 +261,35 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 	/* Between the AP power notices the firmware expects no commands. */
 	if (smc->ap_notified)
 		return -EAGAIN;
+	return 0;
+}
+
+static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
+				  u64 size, u64 wsize, u32 *ret_data)
+{
+	unsigned int last_id = smc->msg_id;
+	u64 msg, reply;
+	u8 result;
+	int ret;
+
+	lockdep_assert_held(&smc->mutex);
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_cmd_locked, smc, cmd, arg, size, wsize,
+					   ret_data);
+
+	ret = apple_smc_cmd_guard(smc);
+	if (ret)
+		return ret;
 
 	/*
 	 * Forget the replies nobody waited for. Another can come in meanwhile, which
-	 * reinit_completion() must not race with.
+	 * reinit_completion() must not race with. The last command's may be among them.
 	 */
 	while (try_wait_for_completion(&smc->cmd_done))
-		;
+		if (FIELD_GET(SMC_ID, READ_ONCE(smc->cmd_ret)) == last_id)
+			smc->reply_late = false;
 
-	smc->msg_id = (smc->msg_id + 1) & 0xf;
+	smc->msg_id = (last_id + 1) & 0xf;
 	msg = (FIELD_PREP(SMC_MSG, cmd) |
 	       FIELD_PREP(SMC_SIZE, size) |
 	       FIELD_PREP(SMC_WSIZE, wsize) |
@@ -290,6 +302,8 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 	if (ret) {
 		if (smc->saved_enabled)
 			smp_store_release(&smc->saved_pending, false); /* definitely never posted */
+		/* No reply will have this ID. One to the command before can still be due. */
+		smc->msg_id = last_id;
 		dev_err(smc->dev, "Failed to send command\n");
 		return ret;
 	}
@@ -329,7 +343,7 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 
 	lockdep_assert_held(&smc->mutex);
 
-	ret = apple_smc_saved_guard(smc);
+	ret = apple_smc_cmd_guard(smc);
 	if (ret)
 		return ret;
 	if (rsize > SMC_MAX_SIZE)
