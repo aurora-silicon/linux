@@ -480,7 +480,7 @@ pub(crate) struct ClassicEngineTrack {
     sep_long: bool,
     pub(super) active_renders: KVec<(u32, Fence)>,
     pub(super) active_mesh: KVec<(u32, Fence)>,
-    pub(super) pub_comps: KVec<u32>,
+    pub(super) pub_comps: KVec<(u32, u64)>,
     pub(super) pub_renders: KVec<u32>,
     pub(super) pub_mesh: KVec<u32>,
     waiting: KVec<ClassicWaiter>,
@@ -1114,7 +1114,7 @@ impl ClassicEngineTrack {
         now: u64,
     ) -> bool {
         let own_active = self.active_comps.iter().filter(|(id, _)| *id == vm_id).count();
-        let own_pub = self.pub_comps.iter().filter(|&&id| id == vm_id).count();
+        let own_pub = self.pub_comps.iter().filter(|&&(id, _)| id == vm_id).count();
         classic_compute_share_capped(
             self.is_contended(now),
             peer_waiting,
@@ -1147,11 +1147,12 @@ impl ClassicEngineTrack {
         }
         let other_fences = |list: &KVec<(u32, Fence)>| list.iter().any(|(id, _)| *id != w.vm_id);
         let other_pub = |list: &KVec<u32>| list.iter().any(|&id| id != w.vm_id);
+        let other_comp_pub = self.pub_comps.iter().any(|&(id, _)| id != w.vm_id);
         match w.kind {
             ClassicWaitKind::Compute { rt } => {
                 if other_fences(&self.active_comps)
                     || other_fences(&self.active_renders)
-                    || other_pub(&self.pub_comps)
+                    || other_comp_pub
                     || other_pub(&self.pub_renders)
                 {
                     return true;
@@ -1173,7 +1174,7 @@ impl ClassicEngineTrack {
             }
             ClassicWaitKind::LongCompute { rt } => {
                 if other_fences(&self.active_comps)
-                    || other_pub(&self.pub_comps)
+                    || other_comp_pub
                     || !self.active_renders.is_empty()
                     || !self.pub_renders.is_empty()
                 {
@@ -1214,7 +1215,7 @@ impl ClassicEngineTrack {
                     return true;
                 }
                 if other_fences(&self.active_comps)
-                    || other_pub(&self.pub_comps)
+                    || other_comp_pub
                     || (self.sep_long
                         && (self.pub_long_comps.contains(&w.vm_id)
                             || (!self.comp_timing.is_empty()
@@ -1416,7 +1417,7 @@ impl ClassicEngineTrack {
                 newest_own_comp = Some(f);
             }
         }
-        let own_pub = self.pub_comps.iter().filter(|&&id| id == vm_id).count();
+        let own_pub = self.pub_comps.iter().filter(|&&(id, _)| id == vm_id).count();
         let own_flights = own_active.saturating_add(own_pub);
         if !classic_compute_share_capped(contended, peer_waiting, is_long, ewma_us, own_flights) {
             return None;
@@ -1526,7 +1527,9 @@ impl ClassicEngineTrack {
             other_vms_fences(&mut self.active_renders, vm_id, to_wait);
         } else { other_vms_fences(&mut self.active_mesh, vm_id, to_wait); }
         let other = |list: &KVec<u32>| list.iter().any(|&id| id != vm_id);
-        other(&self.pub_comps) || other(&self.pub_mesh) || (mesh && other(&self.pub_renders))
+        self.pub_comps.iter().any(|&(id, _)| id != vm_id)
+            || other(&self.pub_mesh)
+            || (mesh && other(&self.pub_renders))
     }
 
     // Called under classic_engine_track's IRQ spinlock. Reserve a fence slot for
@@ -1553,17 +1556,32 @@ impl ClassicEngineTrack {
         )
     }
 
-    pub(crate) fn claim_compute(&mut self, vm_id: u32, rt: bool, long_compute: bool) -> Result {
+    pub(crate) fn claim_compute(
+        &mut self, vm_id: u32, pipe: u64, rt: bool, long_compute: bool,
+    ) -> Result {
         if self.comp_timing.capacity() - self.comp_timing.len() <= self.pub_comps.len() {
             return Err(ENOMEM);
         }
         if long_compute && self.pub_long_comps.len() == self.pub_long_comps.capacity() {
             return Err(ENOMEM);
         }
-        Self::claim(
-            vm_id, &self.active_comps, &mut self.pub_comps,
-            rt.then_some((&self.active_rt, &mut self.pub_rt)),
-        )?;
+        if self.active_comps.capacity() - self.active_comps.len() <= self.pub_comps.len()
+            || self.pub_comps.len() == self.pub_comps.capacity()
+        {
+            return Err(ENOMEM);
+        }
+        if rt {
+            if self.active_rt.capacity() - self.active_rt.len() <= self.pub_rt.len() {
+                return Err(ENOMEM);
+            }
+            self.pub_rt.push_within_capacity(vm_id).map_err(|_| ENOMEM)?;
+        }
+        if self.pub_comps.push_within_capacity((vm_id, pipe)).is_err() {
+            if rt {
+                remove_vm(&mut self.pub_rt, vm_id);
+            }
+            return Err(ENOMEM);
+        }
         if long_compute {
             let _ = self.pub_long_comps.push_within_capacity(vm_id);
         }
@@ -1606,17 +1624,29 @@ fn remove_vm(list: &mut KVec<u32>, vm_id: u32) {
     if let Some(pos) = list.iter().position(|&id| id == vm_id) { let _ = list.swap_remove(pos); }
 }
 
+fn remove_vm_pipe(list: &mut KVec<(u32, u64)>, vm_id: u32, pipe: u64) {
+    if let Some(pos) = list.iter().position(|&e| e == (vm_id, pipe)) {
+        let _ = list.swap_remove(pos);
+    }
+}
+
 pub(super) const KICK_GATE_DRAIN_MS: u32 = 5000;
 
 pub(crate) fn vm_pipe_blocker(
-    active: &[(u32, Fence)], claims: &[u32], vm_id: u32, pipe: u64, limit: usize,
+    active: &[(u32, Fence)], claims: &[(u32, u64)], vm_id: u32, pipe: u64, limit: usize,
 ) -> Option<Option<Fence>> {
     let mut others: [(u64, u64, Option<&Fence>); crate::chip::CLASSIC_VM_COMPUTE_PIPES] =
         [(0, 0, None); crate::chip::CLASSIC_VM_COMPUTE_PIPES];
-    let mut n = 0;
-    for (_, f) in active.iter().filter(|e| e.0 == vm_id) {
+    let mut n = 0usize;
+    let mut overflow = 0usize;
+    for (_, f) in active
+        .iter()
+        .filter(|e| e.0 == vm_id && !shim::fence_is_signaled(e.1.raw()))
+    {
         let (ctx, seqno) = shim::fence_context_seqno(f.raw());
-        if ctx == pipe { return None; }
+        if ctx == pipe {
+            return None;
+        }
         if let Some(o) = others[..n].iter_mut().find(|o| o.0 == ctx) {
             if seqno > o.1 {
                 *o = (ctx, seqno, Some(f));
@@ -1624,10 +1654,29 @@ pub(crate) fn vm_pipe_blocker(
         } else if n < others.len() {
             others[n] = (ctx, seqno, Some(f));
             n += 1;
+        } else {
+            overflow += 1;
         }
     }
-    let publishing = claims.iter().filter(|&&id| id == vm_id).count();
-    (n + publishing >= limit).then(|| others[..n].first().and_then(|o| o.2.cloned()))
+    for &(id, p) in claims {
+        if id != vm_id {
+            continue;
+        }
+        if p != 0 && p == pipe {
+            return None;
+        }
+        if p != 0 && others[..n].iter().any(|o| o.0 == p) {
+            continue;
+        }
+        if p != 0 && n < others.len() {
+            others[n] = (p, 0, None);
+            n += 1;
+        } else {
+            overflow += 1;
+        }
+    }
+    let blocker = others[..n].iter().find_map(|o| o.2.cloned());
+    (n + overflow >= limit).then_some(blocker)
 }
 
 pub(crate) fn rt_compute_blocker(
@@ -1721,6 +1770,7 @@ pub(crate) enum ClassicClaim<'a> {
 pub(crate) struct ClassicSubmitGuard<'a> {
     fw: &'a Firmware,
     vm_id: u32,
+    pipe: u64,
     queue: u32,
     is_compute: bool,
     mesh: bool,
@@ -1732,7 +1782,7 @@ pub(crate) struct ClassicSubmitGuard<'a> {
 impl ClassicSubmitGuard<'_> {
     fn release_locked(&self, tr: &mut ClassicEngineTrack) {
         if self.is_compute {
-            remove_vm(&mut tr.pub_comps, self.vm_id);
+            remove_vm_pipe(&mut tr.pub_comps, self.vm_id, self.pipe);
             if self.rt { remove_vm(&mut tr.pub_rt, self.vm_id); }
             if self.long_compute { remove_vm(&mut tr.pub_long_comps, self.vm_id); }
         } else {
@@ -2130,7 +2180,7 @@ impl Firmware {
                 if let Some(f) = to_wait {
                     tr.note_contention(now);
                     Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, Some(f), now))
-                } else if tr.pub_comps.iter().any(|&id| id != vm_id)
+                } else if tr.pub_comps.iter().any(|&(id, _)| id != vm_id)
                     || tr.pub_renders.iter().any(|&id| id != vm_id)
                     || (is_long && tr.pub_renders.contains(&vm_id))
                 {
@@ -2205,7 +2255,7 @@ impl Firmware {
                     Ok(ClassicBegin::Blocked(gate))
                 } else {
                     own_gate = tr.remove_waiter(turn.queue);
-                    let reserve = tr.claim_compute(vm_id, rt, is_long);
+                    let reserve = tr.claim_compute(vm_id, pipe, rt, is_long);
                     if reserve.is_err() {
                         tr.release_drain(turn.queue);
                         let (n, delay) = tr.take_next_wakes(now, &mut wakes);
@@ -2228,6 +2278,7 @@ impl Firmware {
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
                 fw: self,
                 vm_id,
+                pipe,
                 queue: turn.queue,
                 is_compute: true,
                 mesh: false,
@@ -2344,6 +2395,7 @@ impl Firmware {
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
                 fw: self,
                 vm_id,
+                pipe: 0,
                 queue: turn.queue,
                 is_compute: false,
                 mesh,
