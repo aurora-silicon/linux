@@ -2373,10 +2373,12 @@ impl Queue {
         };
         Ok(ComputeSibling { graph, slot, claim: Some(claim) })
     }
-    pub(super) fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) {
+    /// Gives back a compute channel. Returns whether its graph went to the quarantine, which keeps
+    /// the QID until the graph leaves it.
+    pub(super) fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) -> bool {
         let qid = sib.graph.qid;
-        if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false) {
-            self.fw.free_qid(qid);
-        }
+        let kept = self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false);
+        if !kept { self.fw.free_qid(qid); }
+        kept
     }
 }

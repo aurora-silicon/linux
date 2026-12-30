@@ -341,6 +341,13 @@ impl QueueInner {
             _ => self.sksm_siblings.get_mut(ch - 1).map(|sib| &mut *sib.graph).ok_or(ENODEV),
         }
     }
+    /// Forgets what compute channel `ch` ran on the QID it gives back: kick numbers count per QID.
+    fn forget_channel(&mut self, ch: usize) {
+        self.last_comp_kick[ch] = None;
+        self.comp_order[ch] = 0;
+        self.comp_visibility[ch] = ComputeVisibility::default();
+        self.comp_log.clear_channel(ch);
+    }
     fn forget_live(&mut self, pair: usize, pairs: usize) {
         if let Some(live) = self.render_live.as_mut() { clear_live_render_pair(live, pair, pairs); }
     }

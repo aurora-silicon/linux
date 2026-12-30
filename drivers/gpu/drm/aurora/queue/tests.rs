@@ -183,6 +183,26 @@ mod render_overlap_tests {
         assert_eq!(park_retry_step(true, true, true, true, &mut n), ParkStep::Fail);
     }
     #[test]
+    fn test_parked_channel_is_forgotten() {
+        let mut log = ComputeLog::new().unwrap();
+        let mark = |seq, kick, stamp, ch| ComputeMark { seq, kick, stamp, ch };
+        /* Channel 1 ran computes 1 and 3 on a QID with high kick numbers. */
+        for m in [mark(1, 5001, 11, 1), mark(2, 70, 40, 0), mark(3, 5002, 12, 1)] { log.note(m); }
+        log.clear_channel(1);
+        assert_eq!(log.through(3, 1), CompThrough::Nothing);
+        assert_eq!(log.through(3, 0), CompThrough::At(mark(2, 70, 40, 0)));
+        /* Added again on a QID with low ones: a wait for compute 5 has to find compute 5, not
+         * compute 3, whose stamp reads as retired. */
+        log.note(mark(5, 45, 90, 1));
+        assert_eq!(log.through(5, 1), CompThrough::At(mark(5, 45, 90, 1)));
+        /* The queue's own channel likewise: its stamps go on, but its next QID may count lower. */
+        log.clear_channel(0);
+        assert_eq!(log.through(5, 0), CompThrough::Nothing);
+        log.note(mark(6, 20, 41, 0));
+        assert_eq!(log.through(6, 0), CompThrough::At(mark(6, 20, 41, 0)));
+        assert_eq!(log.through(6, 1), CompThrough::At(mark(5, 45, 90, 1)));
+    }
+    #[test]
     fn test_parked_queue_carries_its_stamp() {
         let slot = |base| {
             Arc::pin_init(StampSlot::new_with_base(1, base, core::ptr::null_mut()), GFP_KERNEL)
