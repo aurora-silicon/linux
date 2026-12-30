@@ -506,6 +506,7 @@
  * readable temperature key through discovery in t6050-die0.dtsi.
  */
 #include "t6050-hwmon-laptop.dtsi"
+#include "t6050-j716s-hwmon-rails.dtsi"
 
 &smc_hwmon {
 	/*

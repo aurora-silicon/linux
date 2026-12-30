@@ -348,9 +348,16 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		 * note and touched no hardware; bind quietly with NULL drvdata
 		 * so fw_devlink lets our PMGR power-domain suppliers reach
 		 * sync_state() instead of keeping boot-on domains pinned on.
+		 *
+		 * The DARTs' device links hold them active until this device
+		 * runtime suspends for the first time. It never will, so
+		 * release them here. Otherwise they, ane_sys and ane_cpu stay
+		 * powered although nothing uses the ANE.
 		 */
-		if (ret == -ENODEV)
+		if (ret == -ENODEV) {
+			pm_runtime_set_suspended(dev);
 			return 0;
+		}
 		if (ret)
 			return dev_err_probe(dev, ret, "firmware preflight failed\n");
 	}

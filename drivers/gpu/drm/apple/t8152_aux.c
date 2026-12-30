@@ -19,6 +19,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 
+#include <drm/display/drm_dp_helper.h>
 #include <drm/drm_edid.h>
 
 #include "t8152_display.h"
@@ -54,8 +55,6 @@
 #define DDC_ADDR	0x50
 #define DDC_SEGMENT_ADDR	0x30
 #define DDC_SEGMENT_SIZE	(2 * EDID_LENGTH)
-#define DPCD_SET_POWER	0x600
-#define DP_SET_POWER_D0	1
 
 static void aux_update(void __iomem *reg, u32 mask, u32 value)
 {
@@ -124,12 +123,60 @@ static int aux_xfer(struct t8152_aux *aux, u32 cmd, u32 addr, u8 *buf,
 		}
 		if (write)
 			return len;
-		n = min(readl(aux->regs + AUX_BUF_CTL) & AUX_BUF_COUNT, len);
+		n = readl(aux->regs + AUX_BUF_CTL) & AUX_BUF_COUNT;
+		if (n > len && cmd == (DP_AUX_NATIVE_READ << 4))
+			return -EIO;
+		n = min(n, len);
 		for (i = 0; i < n; i++)
 			buf[i] = readl(aux->regs + AUX_DATA + 4 * i);
 		return n;
 	}
 	return -EBUSY;
+}
+
+/* Called under the existing AP AUX lock, with the firmware off the link. */
+int t8152_aux_read_receiver(struct t8152_aux *aux, u8 *caps)
+{
+	u8 ext[DP_RECEIVER_CAP_SIZE];
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(t8152_aux_read_receiver, aux, caps);
+	ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_DPCD_REV, caps, sizeof(ext), false);
+	if (ret != sizeof(ext))
+		return ret < 0 ? ret : -EIO;
+
+	if (caps[DP_TRAINING_AUX_RD_INTERVAL] & DP_EXTENDED_RECEIVER_CAP_FIELD_PRESENT) {
+		ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_DP13_DPCD_REV,
+			       ext, sizeof(ext), false);
+		if (ret != sizeof(ext) || ext[DP_DPCD_REV] < caps[DP_DPCD_REV])
+			return ret < 0 ? ret : -EIO;
+		memcpy(caps, ext, sizeof(ext));
+	}
+	return 0;
+}
+
+/* The route already belongs to the AP for DDC. Never borrow it for a poll. */
+static void aux_read_dp_caps(struct t8152_display *disp, struct t8152_aux *aux)
+{
+	u8 caps[DP_RECEIVER_CAP_SIZE], dsc[DP_DSC_RECEIVER_CAP_SIZE], fec;
+	int ret;
+
+	if (t8152_aux_read_receiver(aux, caps))
+		return;
+	memcpy(disp->dpcd, caps, sizeof(caps));
+	if (!disp->probe_dsc || caps[DP_DPCD_REV] < DP_DPCD_REV_14 ||
+	    (caps[DP_DOWNSTREAMPORT_PRESENT] & DP_DWN_STRM_PORT_PRESENT))
+		return;
+
+	/* Publish the pair only after both complete reads on this connection. */
+	ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_DSC_SUPPORT, dsc, sizeof(dsc), false);
+	if (ret != sizeof(dsc) || !(dsc[0] & DP_DSC_DECOMPRESSION_IS_SUPPORTED))
+		return;
+	ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_FEC_CAPABILITY, &fec, 1, false);
+	if (ret != 1)
+		return;
+	memcpy(disp->dsc, dsc, sizeof(dsc));
+	disp->fec = fec;
 }
 
 /*
@@ -220,7 +267,7 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 		 * A sink left in D3 (after an unplug) NACKs DDC: wake it
 		 * first, as the DP spec asks before AUX use.
 		 */
-		ret = aux_xfer(aux, AUX_NATIVE_WRITE, DPCD_SET_POWER, &d0, 1, true);
+		ret = aux_xfer(aux, AUX_NATIVE_WRITE, DP_SET_POWER, &d0, 1, true);
 		if (ret < 0)
 			continue;
 		usleep_range(1000, 2000);
@@ -237,6 +284,9 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 		if (all > ext)
 			ret = aux_read_blocks(aux, buf, 1 + all);
 	}
+	/* Probe once after all EDID segments, outside the DDC retry loop. */
+	if (ret > 0 && disp->probe_dp)
+		aux_read_dp_caps(disp, aux);
 	return ret;
 }
 
@@ -265,6 +315,7 @@ void t8152_aux_probe(struct t8152_display *disp, struct t8152_aux *aux,
 
 /* A sink's DDC: an EDID of up to four blocks behind the segment pointer. */
 struct aux_test_sink {
+	struct t8152_display disp;
 	u8 edid[4 * EDID_LENGTH];
 	bool no_segment;
 	u8 segment;
@@ -285,6 +336,13 @@ static int aux_test_xfer(struct t8152_aux *aux, u32 cmd, u32 addr, u8 *buf,
 		return sink->error;
 	if (cmd == AUX_NATIVE_WRITE)
 		return len;
+	if (cmd == (DP_AUX_NATIVE_READ << 4)) {
+		if (addr != DP_DPCD_REV || len != DP_RECEIVER_CAP_SIZE)
+			return -EINVAL;
+		memset(buf, 0, len);
+		buf[DP_DPCD_REV] = DP_DPCD_REV_14;
+		return len;
+	}
 	if (addr == DDC_SEGMENT_ADDR) {
 		if (sink->no_segment)
 			return -ENXIO;
@@ -359,7 +417,7 @@ static void aux_test_read(struct kunit *test, struct aux_test_sink *sink,
 
 	buf = kunit_kzalloc(test, size, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
-	len = t8152_aux_read_edid(NULL, &aux, buf, size);
+	len = t8152_aux_read_edid(&sink->disp, &aux, buf, size);
 	KUNIT_EXPECT_EQ(test, len, expected);
 	if (len <= 0)
 		return;
@@ -379,6 +437,32 @@ static void aux_edid_extension_override_test(struct kunit *test)
 static void aux_edid_second_segment_test(struct kunit *test)
 {
 	aux_test_read(test, aux_test_sink_init(test, 2, 0), 3 * EDID_LENGTH);
+}
+
+/* A failed receiver probe must neither lose the EDID nor retry DDC. */
+static void aux_edid_dp_probe_test(struct kunit *test)
+{
+	struct aux_test_sink *sink = aux_test_sink_init(test, 1, 2);
+	unsigned int ddc_requests;
+
+	aux_test_read(test, sink, 3 * EDID_LENGTH);
+	ddc_requests = sink->requests;
+	KUNIT_ASSERT_GT(test, ddc_requests, 1U);
+	KUNIT_EXPECT_EQ(test, sink->disp.dpcd[DP_DPCD_REV], 0);
+
+	sink->disp.probe_dp = true;
+	sink->requests = 0;
+	sink->fail_at = ddc_requests + 1;
+	sink->error = -ETIMEDOUT;
+	aux_test_read(test, sink, 3 * EDID_LENGTH);
+	KUNIT_EXPECT_EQ(test, sink->requests, ddc_requests + 1);
+	KUNIT_EXPECT_EQ(test, sink->disp.dpcd[DP_DPCD_REV], 0);
+
+	/* Retry the last segment's final read, just before the I2C stop. */
+	sink->requests = 0;
+	sink->fail_at = ddc_requests - 1;
+	aux_test_read(test, sink, 3 * EDID_LENGTH);
+	KUNIT_EXPECT_EQ(test, sink->disp.dpcd[DP_DPCD_REV], DP_DPCD_REV_14);
 }
 
 static void aux_edid_short_test(struct kunit *test)
@@ -415,6 +499,7 @@ static void aux_edid_gives_up_test(struct kunit *test)
 {
 	struct aux_test_sink *sink = aux_test_sink_init(test, 1, 0);
 
+	sink->disp.probe_dp = true;
 	sink->fail_at = 2;
 	sink->fail_more = UINT_MAX;
 	sink->error = -ENXIO;
@@ -431,6 +516,7 @@ static void aux_edid_gives_up_test(struct kunit *test)
 static struct kunit_case t8152_aux_test_cases[] = {
 	KUNIT_CASE(aux_edid_extension_override_test),
 	KUNIT_CASE(aux_edid_second_segment_test),
+	KUNIT_CASE(aux_edid_dp_probe_test),
 	KUNIT_CASE(aux_edid_short_test),
 	KUNIT_CASE_SLOW(aux_edid_survives_an_error_test),
 	KUNIT_CASE_SLOW(aux_edid_gives_up_test),

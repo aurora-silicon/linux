@@ -538,7 +538,13 @@ static unsigned int isp_append_size(struct isp_preset *presets, unsigned int num
 	return num;
 }
 
-static int isp_add_call_sizes(struct apple_isp *isp)
+/*
+ * The call sizes follow from the presets alone; the uncropped frame needs the
+ * sensor configs too. With a deferred start this runs at probe, before the
+ * video device is registered, and again once the camera is detected. Sizes
+ * already in the list are not added twice.
+ */
+int isp_add_call_sizes(struct apple_isp *isp)
 {
 	unsigned int sources = isp->num_presets, num = sources;
 	struct isp_preset *presets;
@@ -648,7 +654,7 @@ bool apple_isp_init_desk_view(struct apple_isp *isp)
 static bool fps60 = true;
 module_param(fps60, bool, 0644);
 MODULE_PARM_DESC(fps60,
-		 "T8132/T6041/T8142: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
+		 "T8132/T6041/T8142/T6050: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
 
 #define ISP_FRAME_RATE_FAST 60
 
