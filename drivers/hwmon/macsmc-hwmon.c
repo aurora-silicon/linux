@@ -80,6 +80,20 @@
 #define MACSMC_FAN_POLL_MS		3000
 #define MACSMC_FAN_EMA_TAU_MS		(MACSMC_FAN_POLL_MS * 3)
 #define MACSMC_FAN_EMA_STEP_MS		1000
+#define MACSMC_FAN_SLOW_EMA_TAU_MS	15000
+/* Max age of a fresh macsmc_fans sample before falling back to the strict guard. */
+#define MACSMC_FAN_STALE_MS		10000
+/* Max time cooling_state may lag below max at >= 92 C before strict guard fallback. */
+#define MACSMC_FAN_GOV_LAG_MS		(MACSMC_FAN_POLL_MS + MACSMC_FAN_WATCH_MS)
+/*
+ * Kernel-only guard thresholds on boards with DT die_hot_mc above guard_limit:
+ * two consecutive watch samples within 2 C of die_hot_mc boost fans to 100%,
+ * and reaching die_hot_mc latches the hard guard hold immediately.
+ */
+#define MACSMC_FAN_KERNEL_WARN_MARGIN_MC	2000
+#define MACSMC_FAN_KERNEL_WARN_TICKS		2
+#define MACSMC_FAN_MAX_TARGET_OFFSET_MC		6000U
+#define MACSMC_FAN_MIN_TARGET_MC		65000
 /* A kernel request lowers a fan from its maximum to its minimum in this time. */
 #define MACSMC_FAN_RAMP_DOWN_MS		30000
 
@@ -234,6 +248,21 @@ struct macsmc_hwmon_fans {
 	bool temp_valid;
 	int temp_mc;
 	unsigned long temp_jiffies;
+	/* Timestamp of the latest valid macsmc_fans zone poll (for staleness guard). */
+	bool temp_poll_valid;
+	unsigned long temp_poll_jiffies;
+	/* First observation of temp_mc >= 92 C with cooling_state < max (stuck governor). */
+	bool gov_lag_valid;
+	unsigned long gov_lag_since;
+	/* Slow rising-edge average (no high-temp bypass) for overflow above passive. */
+	bool slow_valid;
+	int slow_temp_mc;
+	unsigned long slow_jiffies;
+	/* Kernel-only high-temp warning streak and temporary 100% boost. */
+	unsigned int kernel_warn_count;
+	bool kernel_boost;
+	/* Optional GPU clamp target reduction (mC, lockless READ_ONCE/WRITE_ONCE). */
+	unsigned int gpu_target_offset_mc;
 	/* Profile ceiling on the thermal request only, in permille. */
 	unsigned int profile_limit;
 	/* MACSMC_FAN_RAMP_DOWN_MS; 0 lowers the fans at once. */
@@ -1265,6 +1294,8 @@ static void macsmc_hwmon_fans_guard_hold(struct macsmc_hwmon *hwmon, int why)
 			 macsmc_hwmon_guard_release(hwmon));
 	macsmc_hwmon_invalidate_temp_cache(hwmon);
 	hwmon->fan.guard_hot = true;
+	hwmon->fan.kernel_warn_count = 0;
+	hwmon->fan.kernel_boost = false;
 
 	for (i = 0; i < hwmon->fan.count; i++) {
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
@@ -1308,11 +1339,103 @@ static unsigned int macsmc_fan_thermal_demand(const struct macsmc_hwmon *hwmon)
 	return fans->temp_valid ? min(demand, fans->profile_limit) : demand;
 }
 
+static void macsmc_fan_reset_runtime_state(struct macsmc_hwmon_fans *fans)
+{
+	fans->temp_valid = false;
+	fans->temp_poll_valid = false;
+	fans->gov_lag_valid = false;
+	fans->slow_valid = false;
+	fans->kernel_warn_count = 0;
+	fans->kernel_boost = false;
+}
+
+static bool macsmc_hwmon_fans_user_owned(const struct macsmc_hwmon *hwmon)
+{
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		const struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		/* Include release_pending: only guard_max() can override a stuck user fan. */
+		if (fan->manual && !fan->kernel)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Boards that specify both a passive and a hot die trip above the DT guard
+ * limit (and have no lower fan_guard_c override) have a documented safety
+ * margin above the normal operating band. Guard-only boards keep the strict DT
+ * guard.
+ */
+static bool macsmc_hwmon_has_kernel_guard_headroom(const struct macsmc_hwmon *hwmon)
+{
+	if (!hwmon->die_limits_valid || !hwmon->fan.guard_listed || !hwmon->fan.guard_limit)
+		return false;
+	if (macsmc_hwmon_guard_limit(hwmon) < (long)hwmon->fan.guard_limit)
+		return false;
+	return hwmon->die_hot_mc >
+	       (long)hwmon->fan.guard_limit + MACSMC_FAN_KERNEL_WARN_MARGIN_MC;
+}
+
+static void macsmc_fan_update_gov_lag(struct macsmc_hwmon *hwmon, unsigned long now)
+{
+	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+
+	if (fans->temp_valid && fans->temp_mc >= 92000 &&
+	    macsmc_fan_active_cooling_state(hwmon) < MACSMC_FAN_STATES) {
+		if (!fans->gov_lag_valid) {
+			fans->gov_lag_valid = true;
+			fans->gov_lag_since = now;
+		}
+	} else {
+		fans->gov_lag_valid = false;
+	}
+}
+
+static bool macsmc_fan_zone_fresh(struct macsmc_hwmon *hwmon)
+{
+	const struct macsmc_hwmon_fans *fans = &hwmon->fan;
+
+	if (!fans->zone_registered || fans->zone_disabled ||
+	    !fans->temp_valid || !fans->temp_poll_valid)
+		return false;
+	if (time_after(jiffies,
+		       fans->temp_poll_jiffies + msecs_to_jiffies(MACSMC_FAN_STALE_MS)))
+		return false;
+	/*
+	 * Above the top active trip (92 C), step_wise holds cooling_state at
+	 * MACSMC_FAN_STATES. Track when a lag first begins (so frequent sysfs
+	 * temp reads cannot mask a switched/stalled governor) and fall back to
+	 * the strict DT guard once it outlives a full poll + watch window.
+	 */
+	macsmc_fan_update_gov_lag(hwmon, jiffies);
+	if (fans->gov_lag_valid &&
+	    time_after(jiffies,
+		       fans->gov_lag_since + msecs_to_jiffies(MACSMC_FAN_GOV_LAG_MS)))
+		return false;
+	return true;
+}
+
+static bool macsmc_hwmon_kernel_guard_active(struct macsmc_hwmon *hwmon)
+{
+	return macsmc_hwmon_has_kernel_guard_headroom(hwmon) &&
+	       !macsmc_hwmon_fans_user_owned(hwmon) &&
+	       macsmc_fan_zone_fresh(hwmon);
+}
+
 /* What the kernel policies ask of a fan now. */
 static unsigned int macsmc_hwmon_fan_wanted(const struct macsmc_hwmon *hwmon,
 					    const struct macsmc_hwmon_fan *fan)
 {
-	unsigned int thermal = fan->manual_control ? macsmc_fan_thermal_demand(hwmon) : 0;
+	unsigned int thermal = 0;
+
+	if (fan->manual_control) {
+		thermal = macsmc_fan_thermal_demand(hwmon);
+		if (hwmon->fan.kernel_boost)
+			thermal = 1000;
+	}
 
 	return max(thermal, fan->gpu_permille);
 }
@@ -1390,7 +1513,9 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 		return ret;
 
 	/* Verify live mode before suppressing a write after firmware reclaim. */
-	ret = macsmc_hwmon_fan_manual(hwmon, fan, macsmc_fan_active_cooling_state(hwmon) != 0);
+	ret = macsmc_hwmon_fan_manual(hwmon, fan,
+				      macsmc_fan_active_cooling_state(hwmon) != 0 ||
+				      hwmon->fan.kernel_boost);
 	if (!ret) {
 		long floor = clamp(fan->smc_floor, 0L, max);
 
@@ -1514,14 +1639,49 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 	}
 
 	if (hwmon->fan.manual || macsmc_fan_active_cooling_state(hwmon)) {
-		unsafe = macsmc_hwmon_fan_guard(hwmon, true);
-		if (unsafe) {
-			if (unsafe == -EAGAIN || hwmon->fan.manual)
-				macsmc_hwmon_fans_guard_hold(hwmon, unsafe);
-			else
-				macsmc_hwmon_fans_retry(hwmon);
-			return;
+		if (macsmc_hwmon_kernel_guard_active(hwmon)) {
+			unsafe = macsmc_hwmon_guard_hottest(hwmon, &hottest, true);
+			if (unsafe) {
+				hwmon->fan.kernel_warn_count = 0;
+				hwmon->fan.kernel_boost = false;
+				if (hwmon->fan.manual)
+					macsmc_hwmon_fans_guard_hold(hwmon, unsafe);
+				else
+					macsmc_hwmon_fans_retry(hwmon);
+				return;
+			}
+			if (hottest >= hwmon->die_hot_mc) {
+				hwmon->fan.kernel_warn_count = 0;
+				hwmon->fan.kernel_boost = false;
+				macsmc_hwmon_fans_guard_hold(hwmon, -EAGAIN);
+				return;
+			}
+			if (hottest >= hwmon->die_hot_mc - MACSMC_FAN_KERNEL_WARN_MARGIN_MC) {
+				unsigned int warn = hwmon->fan.kernel_warn_count;
+
+				if (warn < MACSMC_FAN_KERNEL_WARN_TICKS)
+					warn++;
+				hwmon->fan.kernel_warn_count = warn;
+				hwmon->fan.kernel_boost = warn >= MACSMC_FAN_KERNEL_WARN_TICKS;
+			} else {
+				hwmon->fan.kernel_warn_count = 0;
+				hwmon->fan.kernel_boost = false;
+			}
+		} else {
+			hwmon->fan.kernel_warn_count = 0;
+			hwmon->fan.kernel_boost = false;
+			unsafe = macsmc_hwmon_fan_guard(hwmon, true);
+			if (unsafe) {
+				if (unsafe == -EAGAIN || hwmon->fan.manual)
+					macsmc_hwmon_fans_guard_hold(hwmon, unsafe);
+				else
+					macsmc_hwmon_fans_retry(hwmon);
+				return;
+			}
 		}
+	} else {
+		hwmon->fan.kernel_warn_count = 0;
+		hwmon->fan.kernel_boost = false;
 	}
 
 	for (i = 0; i < hwmon->fan.count; i++) {
@@ -1751,6 +1911,28 @@ bool macsmc_hwmon_fans_managed(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(macsmc_hwmon_fans_managed);
 
+/**
+ * macsmc_hwmon_fans_set_target_offset() - shift the active fan profile target down
+ * @dev: the bound macsmc-hwmon device; the caller holds its device lock
+ * @offset_mc: target reduction in millidegrees Celsius (clamped to 0..6000 mC)
+ *
+ * Allows a GPU thermal governor to convey an emergency-clamp target reduction
+ * so the active fan curve adds airflow in step with the lowered GPU target.
+ * This never raises any guard limit and is lockless so callers cannot stall on
+ * slow fan mode unlocks.
+ */
+void macsmc_hwmon_fans_set_target_offset(struct device *dev, unsigned int offset_mc)
+{
+	struct macsmc_hwmon *hwmon = dev ? dev_get_drvdata(dev) : NULL;
+
+	if (!hwmon)
+		return;
+
+	WRITE_ONCE(hwmon->fan.gpu_target_offset_mc,
+		   min(offset_mc, MACSMC_FAN_MAX_TARGET_OFFSET_MC));
+}
+EXPORT_SYMBOL_GPL(macsmc_hwmon_fans_set_target_offset);
+
 static bool macsmc_hwmon_fan_settable(const struct device_node *fan)
 {
 	return of_property_present(fan, "apple,fan-mode") &&
@@ -1945,6 +2127,7 @@ static int macsmc_hwmon_fans_stop(struct macsmc_hwmon *hwmon)
 	scoped_guard(mutex, &hwmon->fan.lock) {
 		hwmon->fan.stopped = true;
 		hwmon->fan.cooling_state = 0;
+		macsmc_fan_reset_runtime_state(&hwmon->fan);
 		for (u32 i = 0; i < hwmon->fan.count; i++)
 			hwmon->fan.fans[i].gpu_permille = 0;
 	}
@@ -2963,25 +3146,40 @@ static void macsmc_hwmon_die_unregister(void *data)
 
 /*
  * Keep the full step-wise curve in performance mode and when neither a SoC die
- * passive trip nor a fan guard limit is configured. Start balanced at the GPU
- * policy's ten-degree lead. In low power reserve the last four degrees (the GPU
- * power limiter's lead) for CPU and package cooling even with an idle GPU.
- * Lift the ceiling at the earlier of the passive trip and the fan guard (or
- * whichever is configured). Neither GPU requests nor the independent guard are
- * subject to this limit.
+ * passive trip nor a fan guard limit is configured. Guard-only boards use a
+ * linear ramp to 1000 permille at the guard limit. Boards with die_hot_mc
+ * headroom above the guard limit gently pre-spin Balanced from target - 15 C
+ * (0 -> 150 permille at target - 10 C), cap normal Balanced speed at 600
+ * permille (400 for Low Power) at target, and ramp overflow above target from
+ * a slow 15 s rising average so brief boost spikes stay quiet. Neither GPU
+ * requests nor the independent guard are subject to this limit.
  */
 #define MACSMC_FAN_BALANCED_LEAD_MC	10000
+#define MACSMC_FAN_BALANCED_PRESPIN_MC	15000
+#define MACSMC_FAN_BALANCED_PRESPIN_PM	150U
+#define MACSMC_FAN_BALANCED_CAP_PM	600U
 #define MACSMC_FAN_LOW_POWER_LEAD_MC	4000
+#define MACSMC_FAN_LOW_POWER_CAP_PM	400U
+#define MACSMC_FAN_OVERFLOW_MC		6000
 
 static long macsmc_fan_profile_target(const struct macsmc_hwmon *hwmon)
 {
 	long guard = hwmon->fan.guard_listed ? macsmc_hwmon_guard_limit(hwmon) : 0;
+	unsigned int offset = READ_ONCE(hwmon->fan.gpu_target_offset_mc);
+	long target, shifted;
 
 	if (hwmon->die_limits_valid && guard > 0)
-		return min_t(long, hwmon->die_passive_mc, guard);
-	if (hwmon->die_limits_valid)
-		return hwmon->die_passive_mc;
-	return guard;
+		target = min_t(long, hwmon->die_passive_mc, guard);
+	else if (hwmon->die_limits_valid)
+		target = hwmon->die_passive_mc;
+	else
+		target = guard;
+
+	if (target <= 0 || !offset)
+		return target;
+
+	shifted = target - min(offset, MACSMC_FAN_MAX_TARGET_OFFSET_MC);
+	return min_t(long, target, max_t(long, shifted, MACSMC_FAN_MIN_TARGET_MC));
 }
 
 static int macsmc_fan_read_profile(struct macsmc_hwmon *hwmon)
@@ -2995,28 +3193,101 @@ static int macsmc_fan_read_profile(struct macsmc_hwmon *hwmon)
 	return apple_clpc_smc_profile(hwmon->dev->parent->of_node);
 }
 
-static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int profile,
-					     int temp)
+static unsigned int macsmc_fan_profile_limit_with_slow(struct macsmc_hwmon *hwmon,
+						       int profile, int temp,
+						       int slow_temp)
 {
 	long target = macsmc_fan_profile_target(hwmon);
-	unsigned int over, lead;
+	unsigned int over, lead, cap, limit;
 
 	if (target <= 0)
 		return 1000;
 
+	if (!macsmc_hwmon_has_kernel_guard_headroom(hwmon)) {
+		switch (profile) {
+		case PLATFORM_PROFILE_BALANCED:
+			lead = MACSMC_FAN_BALANCED_LEAD_MC;
+			break;
+		case PLATFORM_PROFILE_LOW_POWER:
+			lead = MACSMC_FAN_LOW_POWER_LEAD_MC;
+			break;
+		default:
+			return 1000;
+		}
+		over = clamp_t(s64, (s64)temp - ((s64)target - lead), 0, lead);
+		return over * 1000 / lead;
+	}
+
 	switch (profile) {
 	case PLATFORM_PROFILE_BALANCED:
-		lead = MACSMC_FAN_BALANCED_LEAD_MC;
+		cap = MACSMC_FAN_BALANCED_CAP_PM;
+		if (temp <= target - MACSMC_FAN_BALANCED_PRESPIN_MC) {
+			limit = 0;
+		} else if (temp <= target - MACSMC_FAN_BALANCED_LEAD_MC) {
+			over = temp - (target - MACSMC_FAN_BALANCED_PRESPIN_MC);
+			limit = over * MACSMC_FAN_BALANCED_PRESPIN_PM /
+				(MACSMC_FAN_BALANCED_PRESPIN_MC - MACSMC_FAN_BALANCED_LEAD_MC);
+		} else {
+			over = clamp_t(s64, (s64)temp - ((s64)target - MACSMC_FAN_BALANCED_LEAD_MC),
+				       0, MACSMC_FAN_BALANCED_LEAD_MC);
+			limit = MACSMC_FAN_BALANCED_PRESPIN_PM +
+				over * (cap - MACSMC_FAN_BALANCED_PRESPIN_PM) /
+				MACSMC_FAN_BALANCED_LEAD_MC;
+		}
 		break;
 	case PLATFORM_PROFILE_LOW_POWER:
-		lead = MACSMC_FAN_LOW_POWER_LEAD_MC;
+		cap = MACSMC_FAN_LOW_POWER_CAP_PM;
+		over = clamp_t(s64, (s64)temp - ((s64)target - MACSMC_FAN_LOW_POWER_LEAD_MC),
+			       0, MACSMC_FAN_LOW_POWER_LEAD_MC);
+		limit = over * cap / MACSMC_FAN_LOW_POWER_LEAD_MC;
 		break;
 	default:
 		return 1000;
 	}
 
-	over = clamp_t(s64, (s64)temp - ((s64)target - lead), 0, lead);
-	return over * 1000 / lead;
+	if (slow_temp > target) {
+		over = clamp_t(s64, (s64)slow_temp - target, 0, MACSMC_FAN_OVERFLOW_MC);
+		limit = max(limit, cap + over * (1000 - cap) / MACSMC_FAN_OVERFLOW_MC);
+	}
+	return limit;
+}
+
+static inline unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon,
+						    int profile, int temp)
+{
+	return macsmc_fan_profile_limit_with_slow(hwmon, profile, temp, temp);
+}
+
+/*
+ * Slow rising-edge average (no high-temp bypass) so brief CPU boost spikes
+ * above the passive target do not drive Balanced/Low Power overflow to 100%.
+ * Cooling responds immediately. Called with fan.lock held.
+ */
+static int macsmc_fan_filter_slow_temp(struct macsmc_hwmon_fans *fans, int raw,
+				       unsigned long now)
+{
+	unsigned long dt_ms;
+
+	if (!fans->slow_valid || raw <= fans->slow_temp_mc ||
+	    raw - fans->slow_temp_mc <= 500) {
+		fans->slow_temp_mc = raw;
+		fans->slow_jiffies = now;
+		fans->slow_valid = true;
+		return raw;
+	}
+
+	if (time_before(now, fans->slow_jiffies))
+		return fans->slow_temp_mc;
+
+	dt_ms = jiffies_to_msecs(now - fans->slow_jiffies);
+	if (dt_ms < MACSMC_FAN_EMA_STEP_MS)
+		return fans->slow_temp_mc;
+
+	dt_ms = min_t(unsigned long, dt_ms, MACSMC_FAN_SLOW_EMA_TAU_MS);
+	fans->slow_temp_mc += (int)div_u64(mul_u32_u32(raw - fans->slow_temp_mc, dt_ms),
+					   MACSMC_FAN_SLOW_EMA_TAU_MS);
+	fans->slow_jiffies = now;
+	return fans->slow_temp_mc;
 }
 
 /*
@@ -3058,8 +3329,10 @@ static int macsmc_fan_filter_temp(struct macsmc_hwmon_fans *fans, int raw,
 static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+	unsigned long now;
 	long hottest;
 	int profile = -ENODEV;
+	int raw, slow;
 	int ret;
 
 	if (hwmon->die_count) {
@@ -3087,10 +3360,21 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 		profile = macsmc_fan_read_profile(hwmon);
 
 	guard(mutex)(&hwmon->fan.lock);
-	*temp = macsmc_fan_filter_temp(&hwmon->fan, *temp, jiffies);
+	/* Fold in board guard sensors so non-die hotspots also drive proportional cooling. */
+	if (hwmon->die_count && hwmon->fan.guard_count &&
+	    !macsmc_hwmon_guard_hottest(hwmon, &hottest, true))
+		*temp = max_t(long, *temp, hottest);
+	raw = *temp;
+	now = jiffies;
+	*temp = macsmc_fan_filter_temp(&hwmon->fan, raw, now);
+	slow = macsmc_fan_filter_slow_temp(&hwmon->fan, raw, now);
 	/* The watch reapplies demand even when the trip state stays fixed. */
-	hwmon->fan.profile_limit = macsmc_fan_profile_limit(hwmon, profile, *temp);
+	hwmon->fan.profile_limit =
+		macsmc_fan_profile_limit_with_slow(hwmon, profile, *temp, slow);
 	hwmon->fan.temp_valid = true;
+	hwmon->fan.temp_poll_jiffies = now;
+	hwmon->fan.temp_poll_valid = true;
+	macsmc_fan_update_gov_lag(hwmon, now);
 	return 0;
 }
 
@@ -3121,6 +3405,7 @@ static int macsmc_fan_set_state(struct thermal_cooling_device *cdev, unsigned lo
 		return -EBUSY;
 	if (hwmon->fan.cooling_state != state) {
 		hwmon->fan.cooling_state = state;
+		macsmc_fan_update_gov_lag(hwmon, jiffies);
 		if (!hwmon->fan.zone_disabled)
 			mod_delayed_work(system_dfl_wq, &hwmon->fan.watch, 0);
 	}
@@ -3144,7 +3429,7 @@ static int macsmc_fan_change_mode(struct thermal_zone_device *tz,
 	if (disabled) {
 		u32 i;
 
-		hwmon->fan.temp_valid = false;
+		macsmc_fan_reset_runtime_state(&hwmon->fan);
 		/* Drop thermal-only ramp-down so disable hands fans back immediately. */
 		for (i = 0; i < hwmon->fan.count; i++) {
 			struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
@@ -3192,8 +3477,10 @@ static void macsmc_fan_unregister(void *data)
 
 	scoped_guard(mutex, &hwmon->fan.lock) {
 		WRITE_ONCE(hwmon->fan.zone_registered, false);
+		WRITE_ONCE(hwmon->fan.gpu_target_offset_mc, 0);
 		hwmon->fan.zone_disabled = false;
 		hwmon->fan.cooling_state = 0;
+		macsmc_fan_reset_runtime_state(&hwmon->fan);
 		tz = hwmon->fan.tz;
 		hwmon->fan.tz = NULL;
 	}
@@ -4105,7 +4392,7 @@ static int macsmc_hwmon_resume(struct device *dev)
 
 	guard(mutex)(&hwmon->fan.lock);
 	hwmon->fan.stopped = false;
-	hwmon->fan.temp_valid = false;
+	macsmc_fan_reset_runtime_state(&hwmon->fan);
 	return 0;
 }
 
