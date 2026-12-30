@@ -330,7 +330,7 @@ static int dcp_iboot_dma_alloc(struct dcp_iboot *ib, struct dcp_iboot_dma *dma,
 	return 0;
 }
 
-static void *dcp_iboot_vmap_wc(struct sg_table *sgt)
+void *dcp_iboot_vmap_wc(struct sg_table *sgt)
 {
 	unsigned int n = 0, count = 0;
 	struct sg_page_iter iter;
@@ -339,6 +339,8 @@ static void *dcp_iboot_vmap_wc(struct sg_table *sgt)
 
 	for_each_sgtable_page(sgt, &iter, 0)
 		count++;
+	if (!count)
+		return NULL;
 	pages = kvmalloc_array(count, sizeof(*pages), GFP_KERNEL);
 	if (!pages)
 		return NULL;
@@ -351,18 +353,45 @@ static void *dcp_iboot_vmap_wc(struct sg_table *sgt)
 
 /*
  * The display pipe's DART is locked and comes with the firmware's own
- * mappings. The address the coprocessor's allocator handed out for a scanout
- * buffer can be one of them, and mapping over it corrupts what the pipe
- * fetches every frame (the picture flickers). Start at @dva and go down until
- * a range with no mapping is found.
+ * mappings. An address chosen from the coprocessor's DART (or a prior
+ * mapping) can collide with one of them, and mapping over it corrupts what
+ * the pipe fetches every frame (the picture flickers). Start at @hint inside
+ * the scanout domain's aperture and step down until an unmapped range is
+ * found.
  */
-static dma_addr_t dcp_iboot_scan_free_dva(struct dcp_iboot *ib, dma_addr_t dva,
-					  size_t size)
+static dma_addr_t dcp_iboot_scan_find_free_dva(struct dcp_iboot *ib,
+					       dma_addr_t hint, size_t size,
+					       bool log_collision)
 {
 	const size_t step = SZ_16K;
+	dma_addr_t lo, hi, max_dva, dva;
+	bool wrapped;
+
+	if (!ib || !ib->scanout_dom || !size)
+		return 0;
 
 	size = ALIGN(size, step);
-	for (int tries = 0; tries < 64 && dva >= size; tries++) {
+	if (!size)
+		return 0;
+
+	lo = ib->scanout_dom->geometry.aperture_start;
+	hi = ib->scanout_dom->geometry.aperture_end;
+	if (!hi)
+		hi = ~(dma_addr_t)0;
+
+	lo = max_t(dma_addr_t, ALIGN(lo, step), step);
+	if (hi < lo || hi - lo < size - 1)
+		return 0;
+	max_dva = ALIGN_DOWN(hi - (size - 1), step);
+	if (max_dva < lo)
+		return 0;
+
+	dva = ALIGN_DOWN(hint, step);
+	if (dva < lo || dva > max_dva)
+		dva = max_dva;
+	wrapped = (dva == max_dva);
+
+	for (int tries = 0; tries < 64; tries++) {
 		size_t off;
 
 		for (off = 0; off < size; off += step)
@@ -370,11 +399,91 @@ static dma_addr_t dcp_iboot_scan_free_dva(struct dcp_iboot *ib, dma_addr_t dva,
 				break;
 		if (off == size)
 			return dva;
-		dev_info(ib->dcp->dev, "scanout DART: %pad+%#zx is in use, moving down\n",
-			 &dva, off);
-		dva -= size;
+		if (log_collision)
+			dev_info(ib->dcp->dev,
+				 "scanout DART: %pad+%#zx is in use, moving down\n",
+				 &dva, off);
+		else
+			dev_dbg(ib->dcp->dev,
+				"scanout DART: %pad+%#zx is in use, moving down\n",
+				&dva, off);
+		if (dva - lo >= size) {
+			dva -= size;
+		} else if (!wrapped) {
+			dva = max_dva;
+			wrapped = true;
+		} else {
+			break;
+		}
 	}
 	return 0;
+}
+
+static dma_addr_t dcp_iboot_scan_free_dva(struct dcp_iboot *ib, dma_addr_t dva,
+					  size_t size)
+{
+	return dcp_iboot_scan_find_free_dva(ib, dva, size, true);
+}
+
+bool dcp_iboot_sgt_pages_ok(const struct sg_table *sgt, size_t size)
+{
+	const size_t step = max_t(size_t, PAGE_SIZE, SZ_16K);
+	struct scatterlist *sg;
+	size_t total = 0;
+	unsigned int i;
+
+	if (!sgt || !sgt->sgl || !sgt->orig_nents || !size ||
+	    !IS_ALIGNED(size, step))
+		return false;
+
+	for_each_sgtable_sg(sgt, sg, i) {
+		if (!sg_page(sg) || !sg->length)
+			return false;
+		if (!IS_ALIGNED(sg_phys(sg), step) ||
+		    !IS_ALIGNED(sg->length, step))
+			return false;
+		if (check_add_overflow(total, (size_t)sg->length, &total))
+			return false;
+	}
+	return total == size;
+}
+
+int dcp_iboot_scan_map_sgt(struct dcp_iboot *ib, struct sg_table *sgt,
+			   size_t size, dma_addr_t hint, dma_addr_t *dva_out)
+{
+	ssize_t mapped;
+	dma_addr_t dva;
+
+	if (!ib || !ib->scanout_dom || !dva_out ||
+	    size > (size_t)SSIZE_MAX ||
+	    !dcp_iboot_sgt_pages_ok(sgt, size))
+		return -EINVAL;
+
+	dva = dcp_iboot_scan_find_free_dva(ib, hint, size, false);
+	if (!dva)
+		return -ENOSPC;
+
+	/*
+	 * Read-only and cacheable, matching the bootloader's scanout entries:
+	 * the display pipe faults on entries with the DART's no-cache bit
+	 * (IOMFB axi_rd_err).
+	 */
+	mapped = iommu_map_sgtable(ib->scanout_dom, dva, sgt,
+				   IOMMU_READ | IOMMU_CACHE);
+	if (mapped != (ssize_t)size) {
+		if (mapped > 0)
+			iommu_unmap(ib->scanout_dom, dva, mapped);
+		return mapped < 0 ? (int)mapped : -ENOMEM;
+	}
+	*dva_out = dva;
+	return 0;
+}
+
+void dcp_iboot_scan_unmap(struct dcp_iboot *ib, dma_addr_t dva, size_t size)
+{
+	if (!ib || !ib->scanout_dom || !dva || !size)
+		return;
+	iommu_unmap(ib->scanout_dom, dva, size);
 }
 
 /* Release a scanout buffer that has not yet been handed to firmware. */
@@ -893,8 +1002,13 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	cancel_delayed_work_sync(&ib->av_work);
 	dcp_hdcp_quiesce(dcp);
 	dcp_hdcp_fini(dcp);
-	WRITE_ONCE(dcp->quiescing, true);
+	/*
+	 * Stop KMS and park the display pipe back onto the retained static
+	 * scanout buffer before gating RTKit RX so the park SET_SURFACE RPC
+	 * still receives its reply.
+	 */
 	dcp_iboot_kms_stop(ib);
+	WRITE_ONCE(dcp->quiescing, true);
 	dcp_cec_unregister(dcp);
 	av_audiosrv_quiesce(dcp);
 	afk_quiesce(dcp->avep);
@@ -1795,7 +1909,7 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 		drm_kms_helper_poll_disable(&ib->drm);
 	cancel_delayed_work_sync(&ib->av_work);
 	ib->s2r_was_ready = READ_ONCE(ib->ready);
-	dcp_iboot_kms_stop(ib);
+	dcp_iboot_kms_suspend(ib);
 
 	ret = dcp_iboot_s2r_audio_idle(dcp);
 	if (ret) {
@@ -1811,12 +1925,12 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 		else
 			disp->hpd = 0;
 	}
-	if (ib->powered) {
+	if (ib->powered || ib->pipe_off_pending) {
 		ret = dcp_iboot_s2r_set_power(dcp, false);
 		if (ret)
 			dev_warn(dcp->dev, "iBoot DCP S2R: set_power(0) failed: %d\n", ret);
 		else
-			ib->powered = false;
+			dcp_iboot_direct_power_off_locked(ib);
 	}
 	ib->mode_set = false;
 	ib->dp_release_pending = false;
@@ -1834,6 +1948,7 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 		ib->nr_cmodes = 0;
 	}
 	mutex_unlock(&ib->lock);
+	dcp_iboot_direct_reap(ib);
 
 	dcp_iboot_s2r_rtkit_quiesce(dcp->rtk);
 
@@ -1858,6 +1973,7 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 err_poll:
 	if (ib->s2r_was_ready) {
 		WRITE_ONCE(ib->ready, true);
+		dcp_iboot_direct_restore(ib);
 		if (ib->disp.usbc || ib->disp.hdmi)
 			dcp_iboot_hpd_event(ib);
 	}
@@ -2284,8 +2400,12 @@ kunit_test_suite(iomfb_iboot_test_suite);
 struct iomfb_iboot_fake_iommu {
 	struct iommu_domain dom;
 	bool all_busy;
+	dma_addr_t busy_start;
+	dma_addr_t busy_end;
 	unsigned int map_calls;
 	unsigned int fail_after_maps;
+	int last_prot;
+	dma_addr_t last_iova;
 	size_t mapped_bytes;
 	size_t unmapped_bytes;
 };
@@ -2296,7 +2416,12 @@ static phys_addr_t iomfb_iboot_fake_iova_to_phys(struct iommu_domain *dom,
 	struct iomfb_iboot_fake_iommu *f =
 		container_of(dom, struct iomfb_iboot_fake_iommu, dom);
 
-	return f->all_busy ? (phys_addr_t)SZ_16K : 0;
+	if (f->all_busy)
+		return (phys_addr_t)SZ_16K;
+	if (f->busy_end > f->busy_start &&
+	    iova >= f->busy_start && iova < f->busy_end)
+		return (phys_addr_t)SZ_16K;
+	return 0;
 }
 
 static int iomfb_iboot_fake_map_pages(struct iommu_domain *dom,
@@ -2308,6 +2433,8 @@ static int iomfb_iboot_fake_map_pages(struct iommu_domain *dom,
 		container_of(dom, struct iomfb_iboot_fake_iommu, dom);
 
 	f->map_calls++;
+	f->last_prot = prot;
+	f->last_iova = iova;
 	if (f->fail_after_maps && f->map_calls > f->fail_after_maps)
 		return -ENOMEM;
 	*mapped = pgsize * pgcount;
@@ -2481,9 +2608,115 @@ static void iomfb_iboot_scan_alloc_cleanup_test(struct kunit *test)
 	}
 }
 
+static void iomfb_iboot_scan_map_sgt_test(struct kunit *test)
+{
+	const size_t step = max_t(size_t, PAGE_SIZE, SZ_16K);
+	const unsigned int order = get_order(step);
+	struct device *dev = kunit_device_register(test, "iomfb-iboot-direct");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	struct iomfb_iboot_fake_iommu *iommu =
+		kunit_kzalloc(test, sizeof(*iommu), GFP_KERNEL);
+	struct page *p0, *p1;
+	struct sg_table sgt = {};
+	dma_addr_t dva = 0, max_dva;
+	int ret;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	KUNIT_ASSERT_NOT_NULL(test, iommu);
+
+	p0 = alloc_pages(GFP_KERNEL, order);
+	p1 = alloc_pages(GFP_KERNEL, order);
+	KUNIT_ASSERT_NOT_NULL(test, p0);
+	if (!p1) {
+		__free_pages(p0, order);
+		KUNIT_FAIL(test, "alloc_pages failed");
+		return;
+	}
+
+	dcp->dev = dev;
+	ib->dcp = dcp;
+	iommu->dom.type = IOMMU_DOMAIN_UNMANAGED;
+	iommu->dom.ops = &iomfb_iboot_fake_iommu_ops;
+	iommu->dom.pgsize_bitmap = step;
+	iommu->dom.geometry.aperture_start = 0x10800000000ULL;
+	iommu->dom.geometry.aperture_end = 0x10fffffffffULL;
+	ib->scanout_dom = &iommu->dom;
+
+	/* 1. Valid 16 KiB-aligned single-entry sgt: clamped to aperture, RO+CACHE. */
+	ret = sg_alloc_table(&sgt, 1, GFP_KERNEL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	sg_set_page(sgt.sgl, p0, step, 0);
+
+	max_dva = ALIGN_DOWN(iommu->dom.geometry.aperture_end - (step - 1), step);
+	ret = dcp_iboot_scan_map_sgt(ib, &sgt, step, 0x40000, &dva);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, dva, max_dva);
+	KUNIT_EXPECT_EQ(test, iommu->last_prot, IOMMU_READ | IOMMU_CACHE);
+	KUNIT_EXPECT_EQ(test, iommu->mapped_bytes, step);
+
+	dcp_iboot_scan_unmap(ib, dva, step);
+	KUNIT_EXPECT_EQ(test, iommu->unmapped_bytes, step);
+
+	/* 2. Occupied DART range at max_dva must step down below busy pages. */
+	iommu->busy_start = max_dva;
+	iommu->busy_end = max_dva + step;
+	dva = 0;
+	ret = dcp_iboot_scan_map_sgt(ib, &sgt, step, max_dva, &dva);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, dva, max_dva - step);
+	dcp_iboot_scan_unmap(ib, dva, step);
+	iommu->busy_start = 0;
+	iommu->busy_end = 0;
+
+	/* 3. Validation rejects unaligned size, length mismatch, and bad offset. */
+	iommu->map_calls = 0;
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_map_sgt(ib, &sgt, step - 64, max_dva, &dva),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_map_sgt(ib, &sgt, step * 2, max_dva, &dva),
+			-EINVAL);
+	sgt.sgl->offset = 64;
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_map_sgt(ib, &sgt, step, max_dva, &dva),
+			-EINVAL);
+	sgt.sgl->offset = 0;
+	KUNIT_EXPECT_EQ(test, iommu->map_calls, 0U);
+	sg_free_table(&sgt);
+
+	/* 4. Mid-mapping failure unwinds already-mapped pages cleanly. */
+	ret = sg_alloc_table(&sgt, 2, GFP_KERNEL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	/* Ensure non-contiguous order so iommu_map_sg() issues two map calls. */
+	if (page_to_phys(p1) == page_to_phys(p0) + step) {
+		sg_set_page(&sgt.sgl[0], p1, step, 0);
+		sg_set_page(&sgt.sgl[1], p0, step, 0);
+	} else {
+		sg_set_page(&sgt.sgl[0], p0, step, 0);
+		sg_set_page(&sgt.sgl[1], p1, step, 0);
+	}
+	iommu->map_calls = 0;
+	iommu->mapped_bytes = 0;
+	iommu->unmapped_bytes = 0;
+	iommu->fail_after_maps = 1;
+	dva = 0xdeadbeef;
+	ret = dcp_iboot_scan_map_sgt(ib, &sgt, step * 2, max_dva, &dva);
+	KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	KUNIT_EXPECT_EQ(test, dva, (dma_addr_t)0xdeadbeef);
+	KUNIT_EXPECT_EQ(test, iommu->unmapped_bytes, iommu->mapped_bytes);
+
+	sg_free_table(&sgt);
+	__free_pages(p1, order);
+	__free_pages(p0, order);
+}
+
 static struct kunit_case iomfb_iboot_scan_test_cases[] = {
 	KUNIT_CASE(iomfb_iboot_scan_size_test),
 	KUNIT_CASE(iomfb_iboot_scan_alloc_cleanup_test),
+	KUNIT_CASE(iomfb_iboot_scan_map_sgt_test),
 	{}
 };
 
