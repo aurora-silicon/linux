@@ -2278,8 +2278,7 @@ mod tests {
         assert!(Object::<DumbObject>::ALLOC_OPS.dumb_create.is_some());
 
         let reg = faux::Registration::new(c"DumbKunit", None)?;
-        let drm =
-            UnregisteredDevice::<DumbDriver>::new(reg.as_ref(), try_pin_init!(KunitData {}))?;
+        let drm = UnregisteredDevice::<DumbDriver>::new(reg.as_ref(), try_pin_init!(KunitData {}))?;
         // SAFETY: `drm` is live and `driver` points to the static `drm_driver` vtable.
         let dumb_drv = unsafe { &*(*drm.as_raw()).driver };
         assert!(dumb_drv.dumb_create.is_some());

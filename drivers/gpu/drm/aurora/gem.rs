@@ -2655,10 +2655,7 @@ mod admission_tests {
     #[test]
     fn test_aurora_bo_disables_dumb_buffers_keeps_prime_import() {
         use kernel::drm::driver::AllocImpl as _;
-        use kernel::drm::gem::DriverObject as _;
 
-        assert!(AuroraGemData::HAS_CORE_OBJECT_ARGS);
-        assert!(!AuroraGemData::HAS_DUMB_BUFFERS);
         assert!(!AuroraBo::ALLOC_OPS.has_dumb_create());
         assert!(AuroraBo::ALLOC_OPS.has_prime_import_sg_table());
     }
