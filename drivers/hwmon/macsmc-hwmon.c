@@ -20,6 +20,7 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
@@ -1091,9 +1092,10 @@ static void macsmc_hwmon_fans_init_user_control(struct macsmc_hwmon *hwmon)
 static long macsmc_hwmon_guard_limit(const struct macsmc_hwmon *hwmon)
 {
 	long limit = hwmon->fan.guard_limit;
+	unsigned int guard_c = READ_ONCE(fan_guard_c);
 
-	if (limit && fan_guard_c && fan_guard_c < limit / 1000)
-		limit = fan_guard_c * 1000L;
+	if (limit && guard_c && guard_c < limit / 1000)
+		limit = guard_c * 1000L;
 	return limit;
 }
 
@@ -2905,22 +2907,46 @@ static void macsmc_hwmon_die_unregister(void *data)
 }
 
 /*
- * Keep the full step-wise curve in performance mode and when inputs are
- * missing. Start balanced at the GPU policy's ten-degree lead. In low power
- * reserve the last four degrees (the GPU power limiter's lead) for CPU and
- * package cooling even with an idle GPU. Lift the ceiling at the earlier of
- * the passive trip and the fan guard. Neither GPU requests nor the independent
- * guard are subject to this limit.
+ * Keep the full step-wise curve in performance mode and when neither a SoC die
+ * passive trip nor a fan guard limit is configured. Start balanced at the GPU
+ * policy's ten-degree lead. In low power reserve the last four degrees (the GPU
+ * power limiter's lead) for CPU and package cooling even with an idle GPU.
+ * Lift the ceiling at the earlier of the passive trip and the fan guard (or
+ * whichever is configured). Neither GPU requests nor the independent guard are
+ * subject to this limit.
  */
 #define MACSMC_FAN_BALANCED_LEAD_MC	10000
 #define MACSMC_FAN_LOW_POWER_LEAD_MC	4000
 
+static long macsmc_fan_profile_target(const struct macsmc_hwmon *hwmon)
+{
+	long guard = hwmon->fan.guard_listed ? macsmc_hwmon_guard_limit(hwmon) : 0;
+
+	if (hwmon->die_limits_valid && guard > 0)
+		return min_t(long, hwmon->die_passive_mc, guard);
+	if (hwmon->die_limits_valid)
+		return hwmon->die_passive_mc;
+	return guard;
+}
+
+static int macsmc_fan_read_profile(struct macsmc_hwmon *hwmon)
+{
+	if (IS_ENABLED(CONFIG_SENSORS_MACSMC_HWMON_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(macsmc_fan_read_profile, hwmon);
+
+	if (!hwmon->dev || !hwmon->dev->parent)
+		return -ENODEV;
+
+	return apple_clpc_smc_profile(hwmon->dev->parent->of_node);
+}
+
 static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int profile,
 					     int temp)
 {
-	int target, lead;
+	long target = macsmc_fan_profile_target(hwmon);
+	unsigned int over, lead;
 
-	if (!hwmon->die_limits_valid)
+	if (target <= 0)
 		return 1000;
 
 	switch (profile) {
@@ -2934,8 +2960,8 @@ static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int pro
 		return 1000;
 	}
 
-	target = min_t(long, hwmon->die_passive_mc, macsmc_hwmon_guard_limit(hwmon));
-	return clamp(temp - (target - lead), 0, lead) * 1000 / lead;
+	over = clamp_t(s64, (s64)temp - ((s64)target - lead), 0, lead);
+	return over * 1000 / lead;
 }
 
 /*
@@ -2971,8 +2997,8 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 			*temp = max_t(long, *temp, hottest);
 	}
 
-	if (hwmon->die_limits_valid)
-		profile = apple_clpc_smc_profile(hwmon->dev->parent->of_node);
+	if (macsmc_fan_profile_target(hwmon) > 0)
+		profile = macsmc_fan_read_profile(hwmon);
 
 	/*
 	 * Smooth rising readings below 95 C so brief spikes (e.g. app launches)
