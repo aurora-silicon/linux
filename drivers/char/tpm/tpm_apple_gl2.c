@@ -1134,18 +1134,19 @@ struct gl2_ftpm_nv_file_ctx {
 	bool has_expected_floor;
 };
 
+static int gl2_ftpm_ratchet_sep_xart(void);
+
 static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
-				     u64 caller_floor,
-				     u64 *floor_out,
+				     u64 caller_floor, u64 *floor_out,
 				     u64 *dirty_gen_out,
 				     struct gl2_ftpm_nv_blob *out)
 {
 	u64 sep_xart_rev_floor = 0;
 	u64 dirty_gen;
-	int ret;
 	s64 rc;
+	int ret;
 
-	if (!priv || !READ_ONCE(priv->active) || !priv->chip)
+	if (!priv || !READ_ONCE(priv->active) || !priv->chip || !out)
 		return -ENODEV;
 
 	/*
@@ -1170,6 +1171,28 @@ static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 	dirty_gen = (u64)atomic64_read(&priv->nv_dirty);
 	memzero_explicit(priv->mbox->resp_buf, sizeof(*out));
 	rc = gl2_ftpm_call(GL2_FTPM_OP_EXPORT_NV, sep_xart_rev_floor, 0, 0);
+	if (rc == -EACCES && !caller_floor) {
+		/*
+		 * GL2 requires every NV export to carry a strictly advancing
+		 * SEP xART anti-rollback floor (> st->sep_rev_floor) so two
+		 * exported ESP blobs can never share the same revision across
+		 * cold boots. Advance xART once under chip->tpm_mutex when the
+		 * caller requested kernel-managed floor selection (0).
+		 */
+		mutex_unlock(&priv->lock);
+		ret = gl2_ftpm_ratchet_sep_xart();
+		if (!ret)
+			ret = apple_sep_fv_xart_kind1_revision(&sep_xart_rev_floor);
+		mutex_lock(&priv->lock);
+		if (ret) {
+			rc = ret;
+		} else {
+			dirty_gen = (u64)atomic64_read(&priv->nv_dirty);
+			memzero_explicit(priv->mbox->resp_buf, sizeof(*out));
+			rc = gl2_ftpm_call(GL2_FTPM_OP_EXPORT_NV,
+					   sep_xart_rev_floor, 0, 0);
+		}
+	}
 	if (rc == (s64)sizeof(*out) || rc == 0) {
 		memcpy(out, priv->mbox->resp_buf, sizeof(*out));
 		ret = 0;
