@@ -1327,7 +1327,9 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 			    (dp_data.status & DP_STATUS_HPD_STATE) &&
 			    (cd321x->dp_status & DP_STATUS_HPD_STATE);
 
-		if (cd321x->state_valid && cd321x->state.alt == cd321x->port_altmode_dp &&
+		/* A display that waits is sent again: the route may have taken it since. */
+		if (cd321x->state_valid && cd321x->display_route_active &&
+		    cd321x->state.alt == cd321x->port_altmode_dp &&
 		    cd321x->state.mode == mode && cd321x->dp_conf == dp_data.conf)
 			send = cd321x_dp_send(cd321x->dp_status, dp_data.status, hpd_pulse);
 		else
@@ -1359,7 +1361,7 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 		}
 		ret = cd321x_mux_set(cd321x, held);
 		*display_busy = cd321x_display_taken(ret);
-		if (!ret) {
+		if (!ret || *display_busy) {
 			cd321x->dp_status = dp_data.status;
 			cd321x->dp_conf = dp_data.conf;
 		}
@@ -1379,16 +1381,21 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 out:
 	/* Clear data since it's no longer used after typec_mux_set and points to the stack */
 	cd321x->state.data = NULL;
-	cd321x->state_valid = !ret;
-	if (ret) {
+	/*
+	 * A display that waits keeps its DP state: the PHY is set, and the DCP
+	 * route starts the display on its own later, without telling the port.
+	 * What the partner reports from then on is a change to that state.
+	 */
+	cd321x->state_valid = !ret || *display_busy;
+	if (*display_busy) {
+		/* The DCP route says which display waits; USB goes on. */
+		dev_dbg(tps->dev, "Type-C display waits for a free pipeline: %d\n", ret);
+	} else if (ret) {
 		/* The mux may have changed before the switch failed. */
 		cd321x->state = old_state;
 		/* A provider that is not ready yet asks for a retry. */
 		if (ret == -EAGAIN)
 			dev_dbg(tps->dev, "Type-C connection deferred\n");
-		/* The DCP route says which display waits; USB goes on. */
-		else if (cd321x_display_taken(ret))
-			dev_dbg(tps->dev, "Type-C display waits for a free pipeline: %d\n", ret);
 		else
 			cd321x_mux_failed(cd321x, "failed to configure Type-C connection", ret,
 					  *held);
@@ -1403,7 +1410,8 @@ out:
 /*
  * SN201202x with a display route in use and HPD staying high: pass on what
  * only the DP status showed since the last update, as the edge the final
- * state hides. The normal update that follows sends the final state.
+ * state hides. The normal update that follows sends the final state. A
+ * display that waited when it was last sent counts: it may run by now.
  *  - HPD went low: the display behind the converter was unplugged, and
  *    maybe another one plugged in. Send HPD low first, so that the display
  *    is released and read anew.
@@ -1439,7 +1447,8 @@ static int cd321x_dp_sid_replay(struct cd321x *cd321x,
  * SN201202x: the display route in use is about to go (unplug, a new partner,
  * or the partner leaving DP). Tell it HPD is low first, while the PHY still
  * runs the link, so that the display is released and its link taken down
- * before the PHY stops. The update that follows moves the PHY.
+ * before the PHY stops. The update that follows moves the PHY. A display that
+ * waited when it was last sent counts here too: it may run by now.
  */
 static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 {
@@ -1447,8 +1456,8 @@ static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 	struct typec_mux_state state;
 	int ret;
 
-	if (!cd321x_uses_dp_sid(&cd321x->tps) || !cd321x->display_route_active ||
-	    !cd321x->state_valid || cd321x->state.alt != cd321x->port_altmode_dp ||
+	if (!cd321x_uses_dp_sid(&cd321x->tps) || !cd321x->state_valid ||
+	    cd321x->state.alt != cd321x->port_altmode_dp ||
 	    !(cd321x->dp_status & DP_STATUS_HPD_STATE))
 		return 0;
 	dp_data.status = cd321x->dp_status & ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
@@ -1650,7 +1659,6 @@ static void cd321x_update_work(struct work_struct *work)
 	bool dp_mode_changed = cd321x_dp_mode_changed(st.data_status,
 						       st.data_status_changed);
 	bool dp_connected = st.data_status & TPS_DATA_STATUS_DP_CONNECTION;
-	bool dp_route_was_active = cd321x->display_route_active;
 	struct cd321x_dp_update dp = {
 		.data_status = st.data_status,
 		.changed = st.data_status_changed,
@@ -1732,8 +1740,7 @@ static void cd321x_update_work(struct work_struct *work)
 		dp.irq_hpd |= st.dp_sid_irq;
 
 	/* The display goes before anything else on the port changes. */
-	if (dp_route_was_active &&
-	    (!new_connected || was_disconnected || !dp_connected || dp_mode_changed)) {
+	if (!new_connected || was_disconnected || !dp_connected || dp_mode_changed) {
 		ret = cd321x_dp_release_first(cd321x, &held);
 		if (ret)
 			goto retry;
@@ -1884,8 +1891,7 @@ static void cd321x_update_work(struct work_struct *work)
 		typec_altmode_update_active(tps->partner_altmode_dp, dp_connected);
 
 	/* Update the TypeC MUX/PHY state */
-	if (dp_route_was_active && dp_connected && !was_disconnected && !dp_mode_changed &&
-	    st.dp_sid_event) {
+	if (dp_connected && !was_disconnected && !dp_mode_changed && st.dp_sid_event) {
 		ret = cd321x_dp_sid_replay(cd321x, &st, &display_busy, &held);
 		if (ret && !display_busy)
 			goto retry;
