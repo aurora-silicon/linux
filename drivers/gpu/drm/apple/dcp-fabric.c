@@ -766,6 +766,8 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 		 * display has come back up on it.
 		 */
 		WRITE_ONCE(connector->connected, false);
+		/* After the route's own clear: a give-up racing it ends cleared. */
+		dcp_peer_connector_left_v27(connector);
 		/* hotplug work queued before this checks for it */
 		apple_connector_set_pipeline(connector, NULL);
 		/* no pipeline, so no backlight */
@@ -862,12 +864,14 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
 	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_peer_recall_work);
+	INIT_WORK(&dcp->peer_give_up_wq, dcp_peer_give_up_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
 	disable_work(&dcp->hdmi_reclaim_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
 	disable_delayed_work(&dcp->peer_recall_wq);
+	disable_work(&dcp->peer_give_up_wq);
 }
 
 struct apple_dcp_typec_route *

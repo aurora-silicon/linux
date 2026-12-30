@@ -3954,6 +3954,8 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	apple_connector_edid_set_live(connector, !!(*connected));
 	action = dcp_mode_hotplug(&dcp->mode_state, !!(*connected),
 				  connector ? &connector->connected : NULL);
+	if (!*connected)
+		dcp_peer_display_left_v27(dcp);
 	dcp_boot_scanout_fw_hotplug(dcp, !!(*connected));
 	/*
 	 * A Type-C sink can assert HPD only after a modeset has already failed,
@@ -5421,6 +5423,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (paired && READ_ONCE(cookie->status)) {
 		ret = (int)READ_ONCE(cookie->status);
 		dev_err_ratelimited(dcp->dev, "paired mode set failed: %d\n", ret);
+		dcp_peer_give_up(dcp, ret);
 		kref_put(&cookie->refcount, release_wait_cookie);
 		return ret;
 	}

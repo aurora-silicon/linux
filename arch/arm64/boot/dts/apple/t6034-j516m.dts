@@ -12,6 +12,7 @@
 #include "t6034.dtsi"
 #include "t6034-aurora.dtsi"
 #include "t6031-dcp.dtsi"
+#include "t6031-dpaudio.dtsi"
 #include "t603x-j514-j516.dtsi"
 #include "t6031-j514-j516-sleep.dtsi"
 #include "qspi-nvram.dtsi"
@@ -23,6 +24,16 @@
 	model = "Apple MacBook Pro (16-inch, M3 Max, 14 CPU cores, Nov 2023)";
 
 	aliases {
+		/* aura finds the external processors it hands off by these aliases. */
+		dcpext0 = &dcpext0;
+		/*
+		 * Engines without a port of their own: iBoot loads their firmware,
+		 * and handed off they pair for modes one engine can't drive
+		 * (apple,dual-pipe-peer) and drive USB-C displays.
+		 */
+		dcpext1 = &dcpext1;
+		dcpext2 = &dcpext2;
+		dcpext3 = &dcpext3;
 		sep = &sep;
 	};
 };
@@ -107,4 +118,584 @@
 	};
 };
 
+/* As on J514c/J516c: the 16-inch M3 Max has High Power mode via SMC zETM. */
+&clpc {
+	apple,high-power-mode;
+};
+
+/*
+ * External display on any of the three USB-C ports, as on the J516C: dcpext0
+ * is crossbar state 0 of each ATC and its DPTX target is the ATC index. The
+ * display gate enables it and the routes once the boot loader has readied its
+ * firmware (apple,t6031-dcpext-firmware-ready).
+ */
+&dcpext0 {
+	/*
+	 * The fixed synchronised pipe pairs macOS uses for 4K@160
+	 * (dispext0 + dispext3, dispext1 + dispext2).
+	 */
+	apple,dual-pipe-peer = <&dcpext3>;
+
+	/* DCPEXT0's own A534, A550, and ext272 sleep power on 27.2, as on the J516c. */
+	apple,ext-idle-power = <&dispext_power 0xab4 0xad8>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext0>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext0>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext0>;
+				};
+			};
+		};
+	};
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec0_dcpext0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_typec0>;
+			};
+
+			typec0_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec0>;
+			};
+
+			typec0_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec0>;
+			};
+
+			typec0_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec1_dcpext0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_typec1>;
+			};
+
+			typec1_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec1>;
+			};
+
+			typec1_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec1>;
+			};
+
+			typec1_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec2_dcpext0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_typec2>;
+			};
+
+			typec2_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec2>;
+			};
+
+			typec2_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec2>;
+			};
+
+			typec2_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec2>;
+			};
+		};
+	};
+};
+
+/*
+ * Die sensor groups as on J514c/J516c: every key below is a die zone sensor
+ * this Mac's SMC reports (macsmc-hwmon refuses a group with one it does not).
+ */
+&smc_hwmon {
+	die-group-cpu-e {
+		label = "CPU E cluster";
+		apple,sensor-keys = "Te05", "Te0L", "Te0P", "Te0S";
+	};
+
+	die-group-cpu-p0 {
+		label = "CPU P0 cluster";
+		apple,sensor-keys = "Tp0V", "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n";
+	};
+
+	die-group-cpu-p1 {
+		label = "CPU P1 cluster";
+		apple,sensor-keys = "Tp2A", "Tp2I", "Tp2Q", "Tp2Y", "Tp34", "Tp3C";
+	};
+
+	die-group-gpu-fabric {
+		label = "GPU/fabric";
+		apple,sensor-keys = "Tf04", "Tf09",
+				    "Tf14", "Tf18", "Tf19", "Tf1A", "Tf1B",
+				    "Tf24", "Tf28", "Tf29", "Tf2A", "Tf2B",
+				    "Tf34", "Tf44";
+	};
+};
+
+/* The video decoder snoops the CPU caches, as on T6031. */
+&avd {
+	dma-coherent;
+};
+
+/* The ASC window ends at its mailbox (sio_mbox, +0x8000), as on T6030, T6031 and T6041. */
+&sio {
+	reg = <0x3 0x91c00000 0 0x8000>,
+	      <0x3 0x91850000 0 0x4000>;
+};
+
+/* NUB OCLA has no consumer: let genpd keep it off, as on J514c/J516c. */
+&ps_nub_ocla {
+	/delete-property/ apple,always-on;
+};
+
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
+
+/*
+ * dcpext1..3 described as
+ * dcpext0 is (t6031-dcp.dtsi) so that aura's handoff takes them (one-cell
+ * DART specifiers) and the display gate enables them, for a merged mode.
+ */
+&dispext1_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_mbox {
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1 {
+	iommus = <&dcpext1_dart 5>;
+	power-domains = <&ps_dispext1_fe>;
+	resets = <&ps_dispext1_cpu>;
+	apple,pmp-report = <&pmp_report_dispext1>;
+
+	apple,dual-pipe-peer = <&dcpext2>;
+
+	/*
+	 * A second USB-C display pipeline, as on the M3 Pro's dcpext1
+	 * (t6030-dcp.dtsi): dcpext1 is crossbar state 2 of each ATC. Without it
+	 * dcpext0 is the only engine with USB-C routes, and it also drives HDMI,
+	 * so an HDMI and a USB-C display never light up together.
+	 */
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2";
+	apple,typec-mux-indices = <2 2 2>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	/*
+	 * dcpext1..3 stop for deep sleep as dcpext0 does: their FF and memory
+	 * retention words sit one 0x380 power block apart (dcpext0 + N * 0x380),
+	 * the stride T6030's dcpext0/dcpext1 use (0x36c, 0x6ec).
+	 */
+	apple,ext-idle-power = <&dispext_power 0xe34 0xe58>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
+	piodma {
+		iommus = <&dispext1_dart 4>;
+	};
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext1>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext1>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext1>;
+				};
+			};
+		};
+	};
+};
+
+&dispext2_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_mbox {
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2 {
+	iommus = <&dcpext2_dart 5>;
+	power-domains = <&ps_dispext2_fe>;
+	resets = <&ps_dispext2_cpu>;
+	apple,pmp-report = <&pmp_report_dispext2>;
+
+	apple,dual-pipe-peer = <&dcpext1>;
+
+	/* USB-C on dcpext2 too (crossbar input 4), for a third/fourth display. */
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2";
+	apple,typec-mux-indices = <4 4 4>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	apple,ext-idle-power = <&dispext_power 0x11b4 0x11d8>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
+	piodma {
+		iommus = <&dispext2_dart 4>;
+	};
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext2>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext2>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext2>;
+				};
+			};
+		};
+	};
+};
+
+&dispext3_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3_mbox {
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3 {
+	iommus = <&dcpext3_dart 5>;
+	power-domains = <&ps_dispext3_fe>;
+	resets = <&ps_dispext3_cpu>;
+	apple,pmp-report = <&pmp_report_dispext3>;
+
+	apple,dual-pipe-peer = <&dcpext0>;
+
+	/* USB-C on dcpext3 too (crossbar input 6), for a third/fourth display. */
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2";
+	apple,typec-mux-indices = <6 6 6>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	apple,ext-idle-power = <&dispext_power 0x1534 0x1558>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
+	piodma {
+		iommus = <&dispext3_dart 4>;
+	};
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext3>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext3>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext3>;
+				};
+			};
+		};
+	};
+};
+
+/*
+ * Deep sleep (S2R), as on the J516c, whose stop sequence this J516m shares:
+ * its ADT has the same pins for these, SMC GPIO 0x13 (/amfm reg_on, template
+ * 0x800000) and 25 (the SD reader's power, held low across sleep), and it
+ * runs the same 27.2 DCP and AOP images. The controller is enabled without
+ * apple,sleep-tested, so s2idle stays the default: apple_sleep.deep=1 offers
+ * deep sleep, and only a dry run before the commit unless untested_commit
+ * is set.
+ */
+&t6031_sleep {
+	apple,debug-port = <&hpm0>;
+	status = "okay";
+};
+
+&dcp {
+	/* A534 (system), A550, A534 (panel), A464 and A537 on 27.2, as on the J516c. */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+};
+
+&sep_dart {
+	/* This J516m's ADT /arm-io/dart-sep vm-base and vm-size, as on the J516c. */
+	apple,dma-range = /bits/ 64 <0x10000004000 0x3ff00000>;
+	apple,dma-offset = /bits/ 64 <0x0>;
+	/* DART-SEP wake restore order for firmware 27.2. */
+	apple,sleep-restore = <0x210 0x0>, <0x20c 0x9e0001ff>,
+			      <0x220 0xf0f0f>, <0x224 0x80808>,
+			      <0x300 0x1>, <0x308 0x10000000>,
+			      <0x310 0x3fffffff>, <0x318 0x1>,
+			      <0x320 0x1f00000>, <0x328 0x1f0bfff>;
+	apple,sleep-restore-late = <0x80 0x0>, <0x228 0x3f3f3f3f>,
+				   <0x22c 0x1010101>, <0x104 0x0>;
+};
+
+&aop {
+	apple,sleep-endpoints = <0x2b 0x2a 0x27 0x24 0x26 0x29 0x20 0x28 0x23 0x21 0x25 0x22>;
+	apple,wake-endpoints = <0x22 0x25 0x21 0x23 0x28 0x20 0x29 0x26 0x24 0x27 0x2a 0x2b>;
+};
+
+&smc {
+	apple,sleep-low-pins = <25>;
+};
+
+&smc_gpio {
+	/* NFC (0xe), WLAN (19) and the HDMI converter's two power lines (t6031-hdmi.dtsi). */
+	apple,output-templates = <0xe 0x00800000>, <0xf 0x00800000>,
+				 <19 0x00800000>, <0x1a 0>;
+};
+
+&hpm5 {
+	apple,no-liquid-detection;
+};
+
+&nub_spmi {
+	apple,keep-pending-irqs;
+};
+
+&nub_spmi_a0 {
+	apple,keep-pending-irqs;
+};
+
+&nub_spmi_a1 {
+	apple,keep-pending-irqs;
+};
+
+&ps_atc0_usb {
+	apple,sleep-retained;
+};
+
+&ps_ans {
+	apple,sleep-retained;
+};
+
+&ps_apcie_st {
+	apple,sleep-retained;
+};
+
+&ps_apcie_sys_st {
+	apple,sleep-retained;
+};
+
+&ps_apcie_sys_st1 {
+	apple,sleep-retained;
+};
+
+&ps_apcie_ge {
+	apple,always-on;
+};
+
+&ps_apcie_sys_ge {
+	apple,always-on;
+};
+
+&ps_apcie_sys_gp {
+	apple,no-auto-pm;
+};
+
+&ps_spi2 {
+	apple,always-on;
+	apple,no-auto-pm;
+};
+
+&ps_i2c6 {
+	apple,always-on;
+	apple,no-auto-pm;
+};

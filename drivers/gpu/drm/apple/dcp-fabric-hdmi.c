@@ -602,6 +602,21 @@ void dcp_hdmi_converter_off_work(struct work_struct *work)
 	 * the display gone: assert it first. dcp_dptx_disconnect() lets it go.
 	 */
 	if (!dcp->active_typec_route && READ_ONCE(dcp->dptxport[0].connected)) {
+		/*
+		 * A dual-pipe pair still scans the display out: the firmware
+		 * drops the display on a timeout of its own, about as long as
+		 * this one, and a release before that, under the pair, leaves
+		 * it stuck in its unplug (J516m, an HDMI display at 4K@160 on
+		 * dcpext0 and dcpext3, gone for 10 s). Report the display gone
+		 * instead: the compositor turns the CRTC off, which stops the
+		 * pair, releases the port and starts this delay again
+		 * (dcp_poweroff()).
+		 */
+		if (READ_ONCE(dcp->peer_frames.active)) {
+			dev_info(dcp->dev, "HDMI: display gone, its pair still runs: reporting it before the release\n");
+			dcp_hdmi_report_gone(dcp);
+			return;
+		}
 		ret = dcp_fabric_pmp_assert(dcp, "HDMI converter off");
 		if (ret)
 			dcp_fabric_pmp_idle(dcp);
@@ -953,6 +968,7 @@ static void dcp_reclaim_unplug(void *data)
 
 	if (connector) {
 		WRITE_ONCE(connector->connected, false);
+		dcp_peer_connector_left_v27(connector);
 		apple_connector_set_pipeline(connector, NULL);
 		dcp_queue_hotplug(connector);
 	}

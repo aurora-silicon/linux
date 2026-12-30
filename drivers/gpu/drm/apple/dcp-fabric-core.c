@@ -140,7 +140,9 @@ unsigned int dcp_fabric_score(const struct dcp_fabric_pipeline *pipeline,
 	       (!policy->dual_stream && !policy->follow && !policy->hybrid_first &&
 		pipeline->has_fixed ? 100 : 0) +
 	       /* Asking for this one back costs a display its fast mode. */
-	       (pipeline->lent_active ? 200 : 0);
+	       (pipeline->lent_active ? 200 : 0) +
+	       /* Kept for its pair's fast modes while another one is free. */
+	       (pipeline->secondary ? 150 : 0);
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_score);
 
@@ -207,7 +209,12 @@ dcp_fabric_free_route(const struct dcp_fabric_port *port,
 	}
 	if (!last || !dcp_fabric_direct_available(last, policy))
 		return best;
-	if (!policy->dual_stream && best &&
+	/*
+	 * A reconnected display keeps its last pipeline where the routes keep
+	 * an order, but not the second engine of a fixed dual-pipe pair while
+	 * a better one is free: that engine is its pair's.
+	 */
+	if ((!policy->dual_stream || last->pipeline->secondary) && best &&
 	    best_score < dcp_fabric_score(last->pipeline, policy))
 		return best;
 	return last;
@@ -351,9 +358,19 @@ void dcp_fabric_plan(struct dcp_fabric_pipeline *pipelines,
 			port->plan->second_yielded = false;
 			port->plan->first_yielded = false;
 		}
-		/* The adapter supplies pipelines in CRTC index order. */
+		/*
+		 * The adapter supplies pipelines in CRTC index order. The second
+		 * engine of a fixed dual-pipe pair comes after all the others:
+		 * a stream planned there would take it from its pair.
+		 */
 		for (pipeline = pipelines; pipeline; pipeline = pipeline->next)
-			if (pipeline->tunnel_held || !pipeline->fixed_busy)
+			if (!pipeline->secondary &&
+			    (pipeline->tunnel_held || !pipeline->fixed_busy))
+				dcp_fabric_plan_pipeline(pipeline, ports,
+							 arriving, dpin);
+		for (pipeline = pipelines; pipeline; pipeline = pipeline->next)
+			if (pipeline->secondary &&
+			    (pipeline->tunnel_held || !pipeline->fixed_busy))
 				dcp_fabric_plan_pipeline(pipeline, ports,
 							 arriving, dpin);
 		again = false;

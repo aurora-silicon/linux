@@ -372,6 +372,8 @@ static int __attribute__((unused)) dcp_ext_idle_wake(struct apple_dcp *d) { (voi
 static void __attribute__((unused)) dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static int __attribute__((unused)) dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { (void)d; (void)why; return 0; }
 static void __attribute__((unused)) dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
+static void __attribute__((unused)) dcp_peer_display_left_v27(struct apple_dcp *d) { (void)d; }
+static void __attribute__((unused)) dcp_peer_connector_left_v27(struct apple_connector *c) { (void)c; }
 static void __attribute__((unused)) dcp_fabric_pmp_crtc_off(struct apple_dcp *d, bool stop_confirmed) { (void)d; (void)stop_confirmed; }
 static int __attribute__((unused)) dcp_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; return 0; }
 #define DPTX_RECONNECT_DELAY 500
@@ -1215,11 +1217,17 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port)
 { disconnects++; d->dptxport[port].connected = false; return 0; }
 static void dcp_external_retry(struct apple_dcp *d, const char *why, int error, int delay)
 { (void)d; (void)why; (void)error; (void)delay; retries++; }
-static int idle_kicks;
+static int idle_kicks, converter_idles;
 static void dcp_ext_idle_kick(struct apple_dcp *d)
 {
  assert(!d->dptxport[0].connected && disconnects == 1);
  idle_kicks++;
+}
+/* The converter's power-down, queued again once the port is released. */
+static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d)
+{
+ assert(!d->dptxport[0].connected && disconnects == 1);
+ converter_idles++;
 }
 static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
 static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *d)
@@ -1245,7 +1253,7 @@ static void init(u64 released, u64 claimed)
  dcp.typec_reconnect_wq.pending = true;
  connector.connected = true;
  poweroffs = dpms_offs = hpd_drops = disconnects = retries = av_disconnects = 0;
- present_in_flight = false; watchdog_keeps = idle_kicks = 0;
+ present_in_flight = false; watchdog_keeps = idle_kicks = converter_idles = 0;
 }
 int main(void)
 {
@@ -1317,6 +1325,7 @@ int main(void)
    dcp_poweroff(&pdev);
    assert(poweroffs == 1 && disconnects == (hpd == 0));
    assert(idle_kicks == (enabled && hpd == 0));
+   assert(converter_idles == (hpd == 0));
    assert(watchdog_keeps == (hpd == 0));
    assert(dcp.swap_watchdog_wq.pending == (hpd == 0));
   }
@@ -1337,7 +1346,9 @@ def converter(root):
     a pipeline lent to a Type-C display keep the converter powered as before.
     The power-down releases a port still connected with the PMP request
     asserted, tries again later if that or the release fails, and does not
-    power down a converter a connect powered up during that release. A sleep
+    power down a converter a connect powered up during that release. Under a
+    dual-pipe pair that still scans out it only reports the display gone, and
+    the CRTC's power-off, which releases the port, queues it again. A sleep
     path that switches the GPIO itself leaves it neither on for good nor off
     at a connect, and the firmware restart after a deep sleep, which powers
     it up itself, queues the power-down again, as do the end of a lend, the
@@ -1426,9 +1437,12 @@ struct apple_dcp {
  struct delayed_work hdmi_converter_off_wq;
  void *active_typec_route;
  struct { bool connected; } dptxport[1];
+ struct { bool active; } peer_frames;
 };
 static struct workqueue_struct *system_freezable_wq;
-static int dcp_typec_fabric_lock, disconnects, disconnect_error, ext_idle_kicks;
+static int dcp_typec_fabric_lock, disconnects, disconnect_error, ext_idle_kicks, reported_gone;
+/* The connector's unplug report: the compositor turns the CRTC off from it. */
+static void dcp_hdmi_report_gone(struct apple_dcp *d) { (void)d; reported_gone++; }
 static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; ext_idle_kicks++; }
 /* The PMP request: withdrawn while no display is there (dcp_pmp_work()). */
 static int pmp_asserted, pmp_error, pmp_asserts, pmp_idles;
@@ -1466,7 +1480,7 @@ static void init(int fw, bool adopted)
  pwren = (struct gpio){ .level = 1 }; hpd = (struct gpio){ 0 };
  dcp = (struct apple_dcp){ .dp2hdmi_pwren = &pwren, .hdmi_hpd = &hpd, .hdmi_hpd_irq = 42,
                            .fw_compat = fw, .rtkit_adopted = adopted, .hdmi_converter_on = true };
- disconnects = disconnect_error = ext_idle_kicks = 0;
+ disconnects = disconnect_error = ext_idle_kicks = reported_gone = 0;
  pmp_asserted = pmp_error = pmp_asserts = pmp_idles = 0;
  during_release = NULL;
 }
@@ -1547,6 +1561,21 @@ int main(void)
  assert(disconnects == 1 && pwren.level == 1 && dcp.hdmi_converter_on);
  assert(!dcp.hdmi_converter_off_wq.pending);
  puts("case connect-during-release complete");
+
+ /*
+  * A dual-pipe pair still scans out: no release under it, the display is
+  * reported gone, and the CRTC's power-off releases the port and queues
+  * the power-down again (dcp_poweroff()), which then finds it released.
+  */
+ init(DCP_FIRMWARE_V_27_0, false);
+ dcp.dptxport[0].connected = true; dcp.peer_frames.active = true;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(reported_gone == 1 && disconnects == 0 && pmp_asserts == 0);
+ assert(pwren.level == 1 && !dcp.hdmi_converter_off_wq.pending);
+ dcp.peer_frames.active = false; dcp.dptxport[0].connected = false;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(disconnects == 0 && pwren.level == 0 && !dcp.hdmi_converter_on);
+ puts("case pair-still-running complete");
 
  /* A session a boot stage handed over on 13.5: managed as any 13.5. */
  init(DCP_FIRMWARE_V_13_5, true);

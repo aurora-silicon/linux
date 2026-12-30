@@ -46,7 +46,7 @@ static bool dcp_peer_limit_applies(struct apple_dcp *dcp)
  * engines of its DRM device are counted, and the external displays present on
  * them: its own always, since its display hints come before its connector is
  * reported connected. A display whose lent engine was asked back has no pair
- * either.
+ * either, nor one whose fixed pair failed (dcp_peer_give_up()).
  */
 bool dcp_peer_limited_locked(struct apple_dcp *dcp, unsigned int *displays,
 			     unsigned int *engines)
@@ -59,7 +59,7 @@ bool dcp_peer_limited_locked(struct apple_dcp *dcp, unsigned int *displays,
 		*displays = 0;
 	if (engines)
 		*engines = 0;
-	if (dcp->peer_recalled)
+	if (dcp->peer_recalled || READ_ONCE(dcp->peer_given_up))
 		return true;
 	if (!dcp_peer_limit_applies(dcp) || !dcp->crtc)
 		return false;
@@ -180,6 +180,90 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 	}
 }
 
+/*
+ * The second engine of a fixed pair (its apple,dual-pipe-peer has the
+ * lower dcpext number: dcpext2 for dcpext1, dcpext3 for dcpext0).
+ */
+bool dcp_peer_secondary(struct apple_dcp *dcp)
+{
+	return dcp->peer_fixed && dcp->peer_fixed_id < dcp->peer_self_id;
+}
+
+/*
+ * A paired mode set on a fixed pair failed: this display gets single-engine
+ * modes until it leaves, through the platform limit's path
+ * (dcp_peer_limited_locked()): the reservation is kept, and the next mode set
+ * stops a pair that ran before it sets the mode on this engine alone. Its
+ * connector's hotplug work, which the DCP cancels before teardown, tells
+ * userspace to pick such a mode.
+ */
+void dcp_peer_give_up(struct apple_dcp *dcp, int err)
+{
+	struct apple_connector *con;
+
+	if (!dcp->peer_fixed)
+		return;
+	/*
+	 * Not a pair that failed: the display was not there for the mode set
+	 * (the firmware had it unplugged during an HDMI HPD blink, -ENOENT),
+	 * no pair was reserved yet (-EINVAL), the pair was busy, or one of the
+	 * engines went (crashed, unbinding or closed for a sleep: -ENODEV,
+	 * -ESHUTDOWN, -EINTR), or the HDMI sink dropped HPD under it: a converter
+	 * that blinks HPD while the pair comes up fails it with -EIO. The next mode
+	 * set pairs again.
+	 */
+	if (err == -ENOENT || err == -EINVAL || err == -EBUSY || err == -EAGAIN ||
+	    err == -ENODEV || err == -ESHUTDOWN || err == -EINTR ||
+	    /* An HDMI HPD blink since the last good mode set (-EIO under it). */
+	    READ_ONCE(dcp->hdmi_hpd_dropped)) {
+		dev_info(dcp->dev, "paired mode set failed (%d), not giving up the pair\n", err);
+		return;
+	}
+	con = READ_ONCE(dcp->connector);
+	/*
+	 * Only for a display still there: a mode set that failed because the
+	 * display left does not pass the give-up on to the next one. Paired with
+	 * dcp_peer_display_left_v27(), which clears the flag after the connector
+	 * reads disconnected: whichever runs second, the flag ends cleared if
+	 * the display went.
+	 */
+	if (!con || !READ_ONCE(con->connected) || xchg(&dcp->peer_given_up, true))
+		return;
+	if (!READ_ONCE(con->connected)) {
+		WRITE_ONCE(dcp->peer_given_up, false);
+		return;
+	}
+	dev_warn(dcp->dev,
+		 "dual pipe failed (%d): single-engine modes until the display is unplugged\n", err);
+	queue_work(system_freezable_wq, &dcp->peer_give_up_wq);
+}
+
+/*
+ * After a give-up, outside the locks dcp_peer_give_up() may run under (the
+ * mode set's, the watchdog's): keep peer_limited in step, as the platform
+ * limit does, and have the connector probed again. A display that runs the
+ * pair is also reported with a bad link, as dcp_peer_limit_update_v27() does,
+ * for a compositor that ignores a hotplug on an output still connected.
+ */
+void dcp_peer_give_up_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, peer_give_up_wq);
+	struct apple_connector *con = READ_ONCE(dcp->connector);
+	bool bad = false;
+
+	scoped_guard(mutex, &dcp_peer_lock) {
+		if (!READ_ONCE(dcp->peer_given_up))
+			return;
+		dcp->peer_limited = true;
+		bad = dcp->peer_frames.active || dcp->peer_tiling.vftg;
+	}
+	if (!con || !READ_ONCE(con->connected))
+		return;
+	if (bad)
+		drm_connector_set_link_status_property(&con->base, DRM_MODE_LINK_STATUS_BAD);
+	dcp_queue_hotplug(con);
+}
+
 bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
 			      u32 event, u32 param, u32 *value)
 {
@@ -197,6 +281,15 @@ bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
 	 */
 	if (!dcp->peer_tiling.vftg || !peer->peer_tiling.vftg)
 		return false;
+	/*
+	 * Tiling param 11 reads back 1 for a fixed pair: with 0 the firmware
+	 * waits for the remote pipe link check and the primary never reports
+	 * ready (seen on T6034, 27.2).
+	 */
+	if (!write && param == 11 && dcp->peer_fixed) {
+		*value = 1;
+		return true;
+	}
 	if (write)
 		return dcp_peer_tiling_set(&dcp->peer_tiling,
 					      &peer->peer_tiling, event, param, *value);
@@ -312,7 +405,7 @@ static bool dcp_peer_eligible_locked(struct apple_dcp *dcp, const struct dptx_po
 				     struct apple_dcp *p)
 {
 	lockdep_assert_held(&dcp_peer_lock);
-	return p->active && !p->crashed && !p->peer_unbinding &&
+	return !READ_ONCE(dcp->peer_given_up) && p->active && !p->crashed && !p->peer_unbinding &&
 	       !p->peer_owner && !p->peer_reserved && !p->fixed_phy &&
 	       READ_ONCE(p->ext_idle_state) != DCP_EXT_IDLE_FAILED &&
 	       READ_ONCE(p->ext_idle_state) != DCP_EXT_IDLE_CLOSED &&
@@ -329,6 +422,33 @@ static bool dcp_peer_eligible_locked(struct apple_dcp *dcp, const struct dptx_po
 	       p->hw.v27_dual_pipe_peer;
 }
 
+/*
+ * The engine "apple,dual-pipe-peer" names, if the node has one: on T6034 the
+ * synchronised pipe pairs are fixed (macOS pairs dispext0 with dispext3 and
+ * dispext1 with dispext2), and another pairing never leaves the sync wait.
+ * A fixed engine pairs only with the one that names it back, and an engine
+ * without a fixed peer never takes one that has.
+ */
+static bool dcp_peer_node_allowed(struct apple_dcp *dcp, struct apple_dcp *p)
+{
+	if (!dcp->peer_fixed && !p->peer_fixed)
+		return true;
+	return dcp->peer_fixed && p->peer_fixed &&
+	       p->peer_self_id == dcp->peer_fixed_id &&
+	       p->peer_fixed_id == dcp->peer_self_id;
+}
+
+/*
+ * The crossbar UFP the allocation names an engine by. macOS on the J516m
+ * (T6034) fills DisplayAllocation MainUFP 0 / PeerUFP 3 for dispext0 +
+ * dispext3, the dispext number; with "apple,dual-pipe-peer" take it
+ * from the dcpextN alias, else the DCP index as before.
+ */
+static u32 dcp_peer_ufp(struct apple_dcp *dcp)
+{
+	return dcp->peer_fixed ? dcp->peer_self_id : dcp->index;
+}
+
 static struct apple_dcp *dcp_peer_find_locked(struct apple_dcp *dcp,
 					      const struct dptx_port *port)
 {
@@ -338,8 +458,21 @@ static struct apple_dcp *dcp_peer_find_locked(struct apple_dcp *dcp,
 	drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
 		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 
-		if (!p || !dcp_peer_eligible_locked(dcp, port, p))
+		if (!p || p == dcp || !dcp_peer_node_allowed(dcp, p))
 			continue;
+		if (!dcp_peer_eligible_locked(dcp, port, p)) {
+			if (dcp->peer_fixed)
+				dev_dbg(dcp->dev,
+					"fixed peer %s not eligible: active %d crashed %d owner %d reserved %d fixed_phy %d idle %d index %u/%u die %u/%u fw %d port %d width %u/%u rate %llu/%llu dual %d\n",
+					dev_name(p->dev), p->active, p->crashed, !!p->peer_owner,
+					!!p->peer_reserved, !!p->fixed_phy,
+					READ_ONCE(p->ext_idle_state), dcp->index, p->index,
+					dcp->dptx_die, p->dptx_die, p->fw_compat,
+					p->dptxport[0].enabled, p->dptxport[0].caps.width,
+					port->caps.width, (u64)p->dptxport[0].caps.total_rate,
+					(u64)port->caps.total_rate, p->hw.v27_dual_pipe_peer);
+			continue;
+		}
 		if (!peer || dcp_peer_preferred(p->nr_typec_routes, p->index,
 						peer->nr_typec_routes, peer->index))
 			peer = p;
@@ -475,6 +608,29 @@ void dcp_peer_claim_done_v27(struct apple_dcp *dcp)
 }
 
 /*
+ * The display on @dcp is gone (an HPD low or firmware unplug, also on a fixed
+ * HDMI port, which has no route to leave): the next one gets a pair again.
+ * Called after its connector reads disconnected, from any unplug path and
+ * under whatever locks it holds, so it takes none; see dcp_peer_give_up().
+ */
+void dcp_peer_display_left_v27(struct apple_dcp *dcp)
+{
+	if (!dcp)
+		return;
+	smp_mb();
+	WRITE_ONCE(dcp->peer_given_up, false);
+}
+
+/* The same for the pipeline @con was on, before it is taken off it. */
+void dcp_peer_connector_left_v27(struct apple_connector *con)
+{
+	struct platform_device *pdev = con ? READ_ONCE(con->dcp) : NULL;
+
+	if (pdev)
+		dcp_peer_display_left_v27(platform_get_drvdata(pdev));
+}
+
+/*
  * The display on @dcp left. Give back the engine that was lent to it, and let
  * the display that @dcp itself was lent to before have it again.
  */
@@ -490,6 +646,8 @@ void dcp_peer_route_left_v27(struct apple_dcp *dcp)
 		dcp_peer_unpark_locked(dcp);
 		WRITE_ONCE(dcp->peer_replug, false);
 		dcp->peer_replug_back = false;
+		/* The next display on this port gets a pair again. */
+		WRITE_ONCE(dcp->peer_given_up, false);
 		if (!dcp_peer_paired_locked(dcp))
 			released = dcp_peer_release_locked(dcp);
 		if (released && released->peer_unbinding)
@@ -831,7 +989,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		/* Or else dcp_peer_limit_update_v27() sees the change and probes. */
 		if (!probe)
 			dcp->peer_limited = limited;
-		if (limited && !dcp->peer_recalled)
+		if (limited && !dcp->peer_recalled && !READ_ONCE(dcp->peer_given_up))
 			dev_info(dcp->dev, "platform limit: %u external displays on %u engines: no pair, modes beyond one engine withheld\n",
 				 displays, engines);
 	}
@@ -840,8 +998,10 @@ reply:
 	 * The extra pipe count supplies byte8. This is full dual-pipe, so the
 	 * T6050 limited-dual-pipe flag (byte9 bit1) remains clear.
 	 */
-	r->primary_id = cpu_to_le32(dcp->index);
-	r->peer_id = cpu_to_le32(peer->index);
+	r->primary_id = cpu_to_le32(dcp_peer_ufp(dcp));
+	r->peer_id = cpu_to_le32(dcp_peer_ufp(peer));
+	dev_dbg(dcp->dev, "allocation: main UFP %u, peer UFP %u\n",
+		 le32_to_cpu(r->primary_id), le32_to_cpu(r->peer_id));
 	r->extra_pipes = extra;
 	r->flags &= ~3;
 	mutex_unlock(&dcp_peer_lock);

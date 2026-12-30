@@ -504,6 +504,45 @@ static void fabric_scenario_test(struct kunit *test)
 	}
 }
 
+/*
+ * The second engine of a fixed dual-pipe pair (T6034 dcpext3, dcpext2) at the
+ * lowest CRTC: a display planned in CRTC order, or reconnected to it where the
+ * routes keep an order, takes the other free pipeline.
+ */
+static void fabric_pair_secondary_test(struct kunit *test)
+{
+	struct fabric_fixture f;
+
+	fabric_init(&f, true);
+	f.pipeline[0].has_fixed = false;
+	f.pipeline[0].secondary = true;
+	f.port[0].wanted = true;
+	f.port[0].hpd = true;
+	dcp_fabric_plan(f.pipeline, f.port, NULL, 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][1]);
+	/* Two displays: the second still gets the pair's engine. */
+	f.port[1].wanted = true;
+	f.port[1].hpd = true;
+	dcp_fabric_plan(f.pipeline, f.port, NULL, 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][1]);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[1].target[0], &f.route[1][0]);
+	f.port[1].wanted = false;
+
+	/* Its last pipeline was the pair's engine: the free one is better. */
+	f.port[0].preferred = &f.route[0][0];
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&f.port[0], &f.policy),
+			    &f.route[0][1]);
+	/* With none better free, the display gets it back. */
+	f.pipeline[1].owned = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&f.port[0], &f.policy),
+			    &f.route[0][0]);
+	/* Not the pair's: the last pipeline stays, as before. */
+	f.pipeline[1].owned = false;
+	f.pipeline[0].secondary = false;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&f.port[0], &f.policy),
+			    &f.route[0][0]);
+}
+
 static void fabric_dark_tunnel_test(struct kunit *test)
 {
 	struct fabric_fixture f;
@@ -3931,6 +3970,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_connector_flow_core_test),
 	KUNIT_CASE(fabric_capacity_notification_test),
 	KUNIT_CASE_PARAM(fabric_scenario_test, fabric_scenario_gen_params),
+	KUNIT_CASE(fabric_pair_secondary_test),
 	KUNIT_CASE(fabric_dark_tunnel_test),
 	KUNIT_CASE(fabric_effect_failure_core_test),
 	KUNIT_CASE(fabric_deactivate_failure_test),

@@ -2936,6 +2936,12 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &MMIO_PROFILE_G15C_6MCC,
         &CLASSIC_LAYOUT_G15C,
     )
+    /* The harvested T6031 die: the same SGX window (0x3fdc000) and scratch SRAM. */
+    .with_sleep_sram(SleepSram {
+        offset: 0xd6_0000,
+        save_len: 0x2_0000,
+        restore_len: 0x1_4000,
+    })
     .with_render_beside_long_compute(),
     classic_42(
         "Apple G16G (M4)",

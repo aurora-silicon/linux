@@ -80,6 +80,9 @@ bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz);
 bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz);
 bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
 u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
+bool dcp_peer_secondary(struct apple_dcp *dcp);
+void dcp_peer_give_up(struct apple_dcp *dcp, int err);
+void dcp_peer_give_up_work(struct work_struct *work);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
 #define DCP_PEER_RECALL_POLL_MS	1000
 bool dcp_peer_lent_v27(struct apple_dcp *dcp, bool *active);
@@ -87,6 +90,8 @@ bool dcp_peer_recall_v27(struct apple_dcp *lent);
 bool dcp_peer_claim_v27(struct apple_dcp *dcp);
 void dcp_peer_claim_done_v27(struct apple_dcp *dcp);
 void dcp_peer_route_left_v27(struct apple_dcp *dcp);
+void dcp_peer_display_left_v27(struct apple_dcp *dcp);
+void dcp_peer_connector_left_v27(struct apple_connector *con);
 bool dcp_peer_replug_run_v27(struct apple_dcp *dcp);
 bool dcp_peer_recall_run_v27(struct apple_dcp *dcp, bool waited, bool *freed);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
@@ -294,6 +299,7 @@ void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp);
 void dcp_hdmi_disconnect(struct apple_dcp *dcp);
 void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms);
 void dcp_hdmi_yield_link(struct apple_dcp *dcp);
+void dcp_hdmi_report_gone(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);
 void dcp_ext_plug_done(struct apple_dcp *dcp, bool plug);
 

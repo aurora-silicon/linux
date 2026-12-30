@@ -459,7 +459,9 @@ static int __init gt_init(struct kunit *test, const struct gt_soc *s)
 	gate_pmp_values = NULL;
 	gate_pmp_ovcs = 0;
 	gate_pmp_reused = false;
-	gate_t8122_dcpext_cs = NULL;
+	memset(gate_t8122_dcpext_cs, 0, sizeof(gate_t8122_dcpext_cs));
+	gate_t8122_dcpext_ncs = 0;
+	memset(gate_xbars_enabled, 0, sizeof(gate_xbars_enabled));
 	if (gt_live_soc)
 		kunit_skip(test, "the booted device tree has its own /soc");
 	return 0;
@@ -489,12 +491,18 @@ static void __init gt_exit(struct kunit *test)
 {
 	struct gate_test *t = test->priv;
 
-	/* The T8122 dcpext's changes build on the display's: reverted first. */
-	if (gate_t8122_dcpext_cs) {
-		of_changeset_revert(gate_t8122_dcpext_cs);
-		gate_cs_free(gate_t8122_dcpext_cs);
-		gate_t8122_dcpext_cs = NULL;
+	/*
+	 * The dcpexts' changes build on the display's and on each other's (a
+	 * shared crossbar): reverted first, the last one applied first.
+	 */
+	while (gate_t8122_dcpext_ncs) {
+		struct of_changeset *cs = gate_t8122_dcpext_cs[--gate_t8122_dcpext_ncs];
+
+		of_changeset_revert(cs);
+		gate_cs_free(cs);
+		gate_t8122_dcpext_cs[gate_t8122_dcpext_ncs] = NULL;
 	}
+	memset(gate_xbars_enabled, 0, sizeof(gate_xbars_enabled));
 	/* The gate leaves its changes applied only when it enabled the display. */
 	if (gate_pmp_ovcs) {
 		of_changeset_revert(&gate_pmp_cs);

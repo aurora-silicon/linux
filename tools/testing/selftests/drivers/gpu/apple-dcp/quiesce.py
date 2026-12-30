@@ -97,6 +97,8 @@ static void __attribute__((unused)) dcp_ext_idle_kick(struct apple_dcp *d) { (vo
 static bool __attribute__((unused)) dcp_peer_lent_v27(struct apple_dcp *d, bool *active) { (void)d;*active=false;return false; }
 static void __attribute__((unused)) dcp_peer_route_left_v27(struct apple_dcp *d) { (void)d; }
 static void __attribute__((unused)) dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
+static void __attribute__((unused)) dcp_peer_display_left_v27(struct apple_dcp *d) { (void)d; }
+#define dcp_peer_connector_left_v27(c) ((void)(c))
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *r) { deactivate_calls++;r->selected=false;return 0; }
 static void dcp_typec_port_attach(struct apple_dcp_typec_port *p) { (void)p; }
 static int gpiod_get_value_cansleep(void *p) { (void)p;return 0; }

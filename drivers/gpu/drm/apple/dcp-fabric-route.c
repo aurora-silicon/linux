@@ -230,6 +230,7 @@ void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->owned = !!dcp->active_typec_route ||
 				  dcp_typec_safe_held(dcp);
 		pipeline->lent = dcp_peer_lent_v27(dcp, &pipeline->lent_active);
+		pipeline->secondary = dcp_peer_secondary(dcp);
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
@@ -1808,6 +1809,7 @@ static void dcp_follow_lost(void *data, unsigned int index)
 
 	if (connector) {
 		WRITE_ONCE(connector->connected, false);
+		dcp_peer_connector_left_v27(connector);
 		apple_connector_set_pipeline(connector, NULL);
 		dcp_queue_hotplug(connector);
 	}

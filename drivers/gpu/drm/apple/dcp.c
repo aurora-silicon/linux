@@ -2271,6 +2271,14 @@ VISIBLE_IF_KUNIT void dcp_swap_watchdog(struct work_struct *work)
 		dev_warn(dcp->dev, "adaptive swap timed out, restoring fixed refresh\n");
 	}
 	dev_warn(dcp->dev, "swap not completed, retraining the display\n");
+	/*
+	 * A swap can time out once with nothing wrong with the pair, as when
+	 * an HDMI sink drops HPD under it while waking from standby. Only a
+	 * pair whose retrains all ran out without a swap completing is given up.
+	 */
+	if (READ_ONCE(dcp->peer_frames.active) &&
+	    dcp->swap_watchdog_retrains >= DCP_SWAP_WATCHDOG_RETRAINS)
+		dcp_peer_give_up(dcp, -ETIMEDOUT);
 	dcp_mode_invalidate(&dcp->mode_state);
 	dcp_indicator_swap_abort(dcp);
 	dcp_drm_crtc_vblank(dcp->crtc);
@@ -4296,6 +4304,15 @@ static int dcp_desktop_dptx_disconnect_oob(struct apple_dcp *dcp, u32 port)
  * is reported by nothing else: the DP-to-HDMI converter keeps its DP link
  * up without a sink and the firmware sees no change.
  */
+/* The fixed HDMI display is gone: report it, without releasing its link. */
+void dcp_hdmi_report_gone(struct apple_dcp *dcp)
+{
+	struct apple_connector *con = dcp->fixed_connector;
+
+	if (con && READ_ONCE(con->connected))
+		disconnected_hpd_event(con);
+}
+
 /* The HDMI display gives its pipeline up: report it gone, release its link. */
 void dcp_hdmi_yield_link(struct apple_dcp *dcp)
 {
@@ -4977,8 +4994,10 @@ VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
 
 	/* May run with DRM modeset locks held; defer property/cache cleanup. */
 	WRITE_ONCE(con->connected, false);
-	if (pdev)
+	if (pdev) {
+		dcp_peer_display_left_v27(platform_get_drvdata(pdev));
 		dcp_fabric_pmp_idle(platform_get_drvdata(pdev));
+	}
 	WRITE_ONCE(con->edid_invalidation_pending, true);
 	schedule_work(&con->hotplug_wq);
 	/* Drop the display's backlight, outside the caller's locks. */
@@ -8057,6 +8076,8 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 		if (!dcp_fixed_hdmi_hpd_level(dcp)) {
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);
+			/* The converter's power-down may have waited for this release. */
+			dcp_fabric_hdmi_converter_idle(dcp);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
 			if (dcp->t6041_ext_idle)
 				dcp_ext_idle_kick(dcp);
@@ -9272,6 +9293,7 @@ void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
 	disable_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
 	disable_delayed_work_sync(&dcp->hybrid_wq);
 	disable_delayed_work_sync(&dcp->peer_recall_wq);
+	disable_work_sync(&dcp->peer_give_up_wq);
 	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_stop(dcp, release_cable ? "driver unbind" : "work disabled");
 }
@@ -9294,6 +9316,7 @@ void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_delayed_work(&dcp->hotplug_retrain_retry_wq);
 	enable_delayed_work(&dcp->hybrid_wq);
 	enable_delayed_work(&dcp->peer_recall_wq);
+	enable_work(&dcp->peer_give_up_wq);
 	dcp_peer_recall_resume(dcp);
 	enable_delayed_work(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_start(dcp);
@@ -10480,6 +10503,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		if (dcp->hdmi_hpd_irq)
 			disable_irq(dcp->hdmi_hpd_irq);
 		disable_delayed_work_sync(&dcp->peer_recall_wq);
+		disable_work_sync(&dcp->peer_give_up_wq);
 		/* Its power-down releases the port over that session too. */
 		disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 		iomfb_queue_stop(dcp);
@@ -11604,6 +11628,31 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
+	/*
+	 * A 27.2 external engine whose device tree names its dual-pipe peer
+	 * (apple,dual-pipe-peer) drives modes past one engine's pixel clock
+	 * limit with that peer, as macOS pairs them.
+	 */
+	if (fw_compat == DCP_FIRMWARE_V_27_0) {
+		struct device_node *peer;
+		int self_id, peer_id;
+
+		peer = of_parse_phandle(dev->of_node, "apple,dual-pipe-peer", 0);
+		if (peer) {
+			self_id = of_alias_get_id(dev->of_node, "dcpext");
+			peer_id = of_alias_get_id(peer, "dcpext");
+			of_node_put(peer);
+			if (self_id >= 0 && self_id <= U8_MAX &&
+			    peer_id >= 0 && peer_id <= U8_MAX && self_id != peer_id) {
+				dcp->peer_fixed = true;
+				dcp->peer_self_id = self_id;
+				dcp->peer_fixed_id = peer_id;
+				dcp->hw.v27_dual_pipe_peer = true;
+			} else {
+				dev_warn(dev, "apple,dual-pipe-peer without two distinct dcpext aliases: no dual pipe\n");
+			}
+		}
+	}
 	dcp_set_xrgb_alpha(dcp, fw_compat);
 	/* Without a static layout the stop needs a device tree power layout. */
 	if (dcp->hw.s2r && !dcp->hw.s2r_layout &&

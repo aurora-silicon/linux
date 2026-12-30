@@ -1121,6 +1121,8 @@ struct device_node {
     }
     if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready")''', 1)
     funcs = '\n'.join(block(gate, marker) for marker in (
+        'static bool __init gate_t6031_family(',
+        'static bool __init gate_xbar_enabled_here(', 'static void __init gate_xbar_note(',
         'static bool __init gate_disabled(', 'static struct device_node *__init gate_target(',
         'static bool __init gate_ps_is(', 'static bool __init gate_node_in(',
         'static int __init gate_ext_routes(', 'static int __init gate_t8122_dcpext_shares_dart(',
@@ -1154,9 +1156,12 @@ struct device_node {
 #define for_each_child_of_node(n,c) for ((c)=route_nodes; (n) && (c)<route_nodes+3; (c)++)
 struct of_changeset { unsigned routes, applied, aliases; };
 struct of_phandle_args { int args_count; u32 args[1]; struct device_node *np; };
-static struct of_changeset changes, *gate_t8122_dcpext_cs;
+static struct of_changeset changes, *gate_t8122_dcpext_cs[4];
+static unsigned int gate_t8122_dcpext_ncs;
+static const struct device_node *gate_xbars_enabled[16];
 static const struct { const char *pwrstate_compat, *dispext_entry; }
-    gate_t6031 = {"apple,t6031-pmgr-pwrstate", "report@11"}, *gate_soc = &gate_t6031;
+    gate_t6031 = {"apple,t6031-pmgr-pwrstate", "report@11"},
+    gate_t6034 = {"apple,t6031-pmgr-pwrstate", "report@11"}, *gate_soc = &gate_t6031;
 static struct { bool report; } gate_reuse;
 static struct device_node panel, ext, io, data_dart, display_dart, mailbox, fe, cpu, report;
 static struct device_node xbars[3], common_node, route_nodes[3], route_parent;
@@ -1233,7 +1238,9 @@ static void reset(void)
         xbars[i] = (struct device_node){ .compatible = "apple,t6020-display-crossbar", .status = "disabled" };
     }
     changes = (struct of_changeset){};
-    gate_t8122_dcpext_cs = NULL;
+    memset(gate_t8122_dcpext_cs, 0, sizeof(gate_t8122_dcpext_cs));
+    gate_t8122_dcpext_ncs = 0;
+    memset(gate_xbars_enabled, 0, sizeof(gate_xbars_enabled));
     refusals = 0;
     nomodeset = false;
 }
@@ -1247,7 +1254,10 @@ static void expect(bool image, bool admitted)
     assert(!of_node_refs);
     assert(changes.applied == admitted && refusals == !admitted);
     assert(changes.routes == (admitted ? 7 : 0) && changes.aliases == admitted);
-    assert(!!gate_t8122_dcpext_cs == admitted);
+    assert(gate_t8122_dcpext_ncs == admitted && !!gate_t8122_dcpext_cs[0] == admitted);
+    /* The crossbars are noted only once the changeset applied. */
+    for (unsigned i=0; i<3; i++)
+        assert(!!gate_xbars_enabled[i] == admitted);
 }
 int main(void)
 {
