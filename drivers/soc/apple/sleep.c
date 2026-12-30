@@ -19922,6 +19922,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 	.nps_keep = ARRAY_SIZE(t8142_ps_keep),
 	.gate_off = t8142_gate_off,
 	.ngate_off = ARRAY_SIZE(t8142_gate_off),
+	.require_enclave = true,
 	.gate_coprocs = t8142_gate_coprocs,
 	.ngate_coprocs = ARRAY_SIZE(t8142_gate_coprocs),
 	.wake_names = t8142_wake_names,

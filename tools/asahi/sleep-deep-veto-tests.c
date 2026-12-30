@@ -612,7 +612,7 @@ int main(void)
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "host owns the ports: deep");
 	s.soc = &other;
 
-	/* T6040/T6000/T8103 require apple_sep: use s2idle while PM is unregistered. */
+	/* T6040/T6000/T8103/T8142 require apple_sep: use s2idle while PM is unregistered. */
 	s.soc = &requires_sep;
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "unbound enclave: s2idle");
 	assert(strstr(logged, "deep sleep vetoed: apple_sep PM is not registered"));

@@ -116,10 +116,10 @@ assert re.search(
 )
 
 # These SoCs require apple_sep for deep sleep.
-for soc in ("t6040", "t8103"):
+for soc, src in (("t6040", "sleep-t6040.h"), ("t8103", "sleep-t8103.h"), ("t8142", "sleep.c")):
     desc = re.search(
         r"^static const struct apple_sleep_soc " + soc + r"_sleep_soc = \{(.*?)^\};",
-        (root / f"drivers/soc/apple/sleep-{soc}.h").read_text(),
+        (root / "drivers/soc/apple" / src).read_text(),
         re.M | re.S,
     )
     assert desc and ".require_enclave = true," in desc[1], soc + "_sleep_soc"
