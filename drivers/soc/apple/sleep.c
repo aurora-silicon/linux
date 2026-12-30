@@ -14371,7 +14371,7 @@ static bool ultra_wake_ready(void);
  * request. In that case lower the target itself. Never replay BUSY,
  * write through reset, or turn on auto policy for a manual domain.
  */
-static u32 ultra_afr_gate(u32 ps)
+static u32 __maybe_unused ultra_afr_gate(u32 ps)
 {
 	switch (ps & ~PS_FLAGS) {
 	case 0x1000000f:
