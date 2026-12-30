@@ -166,12 +166,15 @@ static void apple_smc_poll(struct apple_smc *smc)
 
 /*
  * A command that timed out is still answered once the SMC gets to it, maybe while a later one
- * waits. Only the reply with the waiting command's ID is its own.
+ * waits. Only the reply with the last command's ID is its own. Another can replace it in cmd_ret
+ * at any time, so all of it is taken at once.
  */
-static bool apple_smc_reply_matches(struct apple_smc *smc)
+static bool apple_smc_reply_matches(struct apple_smc *smc, u64 *reply)
 {
-	unsigned int id = FIELD_GET(SMC_ID, READ_ONCE(smc->cmd_ret));
+	unsigned int id;
 
+	*reply = READ_ONCE(smc->cmd_ret);
+	id = FIELD_GET(SMC_ID, *reply);
 	if (id == smc->msg_id)
 		return true;
 	dev_warn(smc->dev, "Late reply to an earlier command (expected %u, got %u)\n",
@@ -180,11 +183,52 @@ static bool apple_smc_reply_matches(struct apple_smc *smc)
 }
 
 /* In a noirq phase the mailbox's interrupt is off, so its reply has to be fetched. */
-static bool apple_smc_reply_arrived(struct apple_smc *smc)
+static bool apple_smc_reply_arrived(struct apple_smc *smc, u64 *reply)
 {
 	apple_smc_poll(smc);
 
-	return try_wait_for_completion(&smc->cmd_done) && apple_smc_reply_matches(smc);
+	return try_wait_for_completion(&smc->cmd_done) && apple_smc_reply_matches(smc, reply);
+}
+
+/* Wait for the reply to the last command, and note whether it is still to come. */
+static int apple_smc_wait_reply(struct apple_smc *smc, u64 *reply)
+{
+	int ret;
+
+	lockdep_assert_held(&smc->mutex);
+	if (smc->polled_count) {
+		bool done;
+
+		ret = read_poll_timeout(apple_smc_reply_arrived, done, done, 100,
+					SMC_TIMEOUT_MS * USEC_PER_MSEC, false, smc, reply);
+	} else {
+		unsigned long left = msecs_to_jiffies(SMC_TIMEOUT_MS);
+
+		do {
+			left = wait_for_completion_timeout(&smc->cmd_done, left);
+		} while (left && !apple_smc_reply_matches(smc, reply));
+		ret = left ? 0 : -ETIMEDOUT;
+	}
+	/* Where the saved lane is in use, saved_pending keeps account of this. */
+	smc->reply_late = ret && !smc->saved_enabled;
+	return ret;
+}
+
+/*
+ * Put a command's data into the shared buffer. A command that timed out still owns the buffer:
+ * the SMC has yet to take that command's data from it, or to put its answer there. Writing now
+ * would change the earlier command's data, or have the answer replace this one's.
+ */
+static int apple_smc_fill_sram(struct apple_smc *smc, const void *buf, size_t size)
+{
+	u64 reply;
+
+	if (smc->reply_late && apple_smc_wait_reply(smc, &reply)) {
+		dev_err(smc->dev, "Earlier command still pending, not writing\n");
+		return -EBUSY;
+	}
+	memcpy_toio(smc->shmem.iomem, buf, size);
+	return 0;
 }
 
 /* Must precede SRAM writes as well as command publication. Other profiles
@@ -206,9 +250,9 @@ static int apple_smc_saved_guard(struct apple_smc *smc)
 static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 				  u64 size, u64 wsize, u32 *ret_data)
 {
+	u64 msg, reply;
 	u8 result;
 	int ret;
-	u64 msg;
 
 	lockdep_assert_held(&smc->mutex);
 	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
@@ -226,7 +270,12 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 	if (smc->ap_notified)
 		return -EAGAIN;
 
-	reinit_completion(&smc->cmd_done);
+	/*
+	 * Forget the replies nobody waited for. Another can come in meanwhile, which
+	 * reinit_completion() must not race with.
+	 */
+	while (try_wait_for_completion(&smc->cmd_done))
+		;
 
 	smc->msg_id = (smc->msg_id + 1) & 0xf;
 	msg = (FIELD_PREP(SMC_MSG, cmd) |
@@ -245,32 +294,20 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 		return ret;
 	}
 
-	if (smc->polled_count) {
-		bool done;
-
-		ret = read_poll_timeout(apple_smc_reply_arrived, done, done, 100,
-					SMC_TIMEOUT_MS * USEC_PER_MSEC, false, smc);
-	} else {
-		unsigned long left = msecs_to_jiffies(SMC_TIMEOUT_MS);
-
-		do {
-			left = wait_for_completion_timeout(&smc->cmd_done, left);
-		} while (left && !apple_smc_reply_matches(smc));
-		ret = left ? 0 : -ETIMEDOUT;
-	}
+	ret = apple_smc_wait_reply(smc, &reply);
 	if (ret) {
 		dev_err(smc->dev, "Command timed out (%llx)", msg);
 		return -ETIMEDOUT;
 	}
 
-	result = FIELD_GET(SMC_RESULT, smc->cmd_ret);
+	result = FIELD_GET(SMC_RESULT, reply);
 	if (result)
 		return -EIO;
 
 	if (ret_data)
-		*ret_data = FIELD_GET(SMC_DATA, smc->cmd_ret);
+		*ret_data = FIELD_GET(SMC_DATA, reply);
 
-	return FIELD_GET(SMC_SIZE, smc->cmd_ret);
+	return FIELD_GET(SMC_SIZE, reply);
 }
 
 static int apple_smc_cmd(struct apple_smc *smc, u64 cmd, u64 arg,
@@ -302,12 +339,10 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 
 	if (rsize && wsize) {
 		cmd = SMC_MSG_RW_KEY;
-		memcpy_toio(smc->shmem.iomem, wbuf, wsize);
 		smc_size = rsize;
 		smc_wsize = wsize;
 	} else if (wsize && !rsize) {
 		cmd = SMC_MSG_WRITE_KEY;
-		memcpy_toio(smc->shmem.iomem, wbuf, wsize);
 		/*
 		 * Setting size to the length we want to write and wsize to 0
 		 * looks silly but that's how the SMC protocol works ¯\_(ツ)_/¯
@@ -320,6 +355,12 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 		smc_wsize = 0;
 	} else {
 		return -EINVAL;
+	}
+
+	if (wsize) {
+		ret = apple_smc_fill_sram(smc, wbuf, wsize);
+		if (ret)
+			return ret;
 	}
 
 	ret = apple_smc_cmd_locked(smc, cmd, key, smc_size, smc_wsize, &rdata);
@@ -618,13 +659,13 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 				WRITE_ONCE(smc->saved_fault, -EPROTO);
 				return true; /* preserve pending ID/SRAM and first evidence */
 			}
-			smc->cmd_ret = message;
+			WRITE_ONCE(smc->cmd_ret, message);
 			smp_store_release(&smc->saved_pending, false);
 			if (!smc->saved_scope)
 				complete(&smc->cmd_done);
 			return true;
 		}
-		smc->cmd_ret = message;
+		WRITE_ONCE(smc->cmd_ret, message);
 		if (smc->atomic_pending)
 			smc->atomic_pending = false;
 		else
