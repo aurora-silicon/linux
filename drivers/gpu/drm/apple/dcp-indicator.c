@@ -653,6 +653,17 @@ static bool dcp_indicator_theme_colour_visible(const struct drm_crtc_state *cs, 
 						 mat, lut_data, lut_len, 4);
 }
 
+/* Whether the swaps of this display carry the indicator from now on. */
+bool dcp_indicator_wanted(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+
+	if (!ci->has_surf)
+		return false;
+	guard(spinlock_irqsave)(&ci->lock);
+	return ci->want.mask;
+}
+
 /*
  * The image the swap of @cs must carry, with a reference for the swap; NULL
  * when nothing is wanted. Called from the swap builder for every swap of the

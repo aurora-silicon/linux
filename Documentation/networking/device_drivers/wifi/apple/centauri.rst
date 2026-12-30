@@ -86,7 +86,9 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
 * **Data Path, NAPI GRO & Ring Resilience:** RX (ring 12 / completion 207)
   is drained via NAPI (``napi_gro_receive()``) and decodes both standard
   and extended-prefix RX frames, returning buffer cookies to the refill
-  ring on error completions. TX (ring 25 / completion 192) enforces a
+  ring on error completions. The firmware holds frames in the 2047 posted
+  buffers while it restores their order, so the pool covers an EHT block
+  ack window. TX (ring 25 / completion 192) enforces a
   software queue and in-flight cap with a bypass watchdog, sets TCP pacing
   shift (``sk_pacing_shift_update()``), frees completed packets via
   ``dev_consume_skb_any()``, decodes both single and coalesced TX
@@ -121,11 +123,18 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   and the frame templates, and opens the multicast TX ring 31
   (``tid=6``) on completion ring 78.
 
-  The channel sequence follows the station: on a 2.4 GHz channel that
-  channel only; on the lower channel of a 5 GHz 40 MHz pair, that
-  channel in every slot but slot 8, which is channel 6 (an idle Apple
-  peer is on those channels in some of those slots); otherwise
-  channels 6 and 149. 5 GHz slots use the
+  The channel sequence follows the station: on a 2.4 GHz channel or on
+  the lower channel of a 5 GHz 40 MHz pair, that channel in every slot
+  but slots 8, 9 and 10, which are channels 6, 44 and 149 (Apple peers
+  are on these in these slots whatever channel their station is on),
+  as far as the firmware's channel list allows these for sending;
+  otherwise channels 6 and 149. While much data flows with a peer, the
+  sequence has the peer's channel in each slot that has one, except
+  channels that are not allowed for sending or need radar detection and
+  the upper channel of a 5 GHz 40 MHz pair, and leaves the station at
+  least four slots (``meets``, ``meet_rc`` and ``meet`` in
+  ``awdl_status``; ``meet_rc`` is 0 again once a sequence that the
+  firmware refused is not wanted any more). 5 GHz slots use the
   80 MHz operating class 128. Writing ``awdl_chanseq`` in debugfs
   (``ch0[,ch1[,ch2]]``, 4-slot blocks) replaces it until the module is
   reloaded or ``station`` is written.
@@ -154,8 +163,9 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   period and AW length at 25..30, presence mode at 31, AW sequence at
   32..33), then the new election state and templates. The receive time
   is the radiotap timestamp field, else TSFT; the TX delay is the action
-  frame header's actual minus planned transmit time. Our own address is
-  never followed, and after 5 s without a frame from the parent the
+  frame header's actual minus planned transmit time. Our own address, a
+  sender that follows us and one ten or more hops from its top master
+  are never followed, and after 5 s without a frame from the parent the
   driver is top master again.
 
   Every peer heard in an action frame or on received data, reported by
@@ -234,6 +244,9 @@ Firmware images are external board-specific FTAB binaries placed under
 ``j815-ftab.bin``, ``j873-ftab.bin``, ``j804-ftab.bin`` on T8142/T8152,
 or the firmware path named by device tree on T6050).
 
+Both control drivers start the firmware when they probe. Neither needs
+``CONFIG_DEBUG_FS``; the debugfs files named above exist only with it.
+
 Testing
 =======
 
@@ -252,4 +265,4 @@ live under ``tools/asahi/``:
    python3 tools/asahi/centauri-physical-recovery-tests.py
 
 In-kernel KUnit tests are available via ``CONFIG_APPLE_CENTAURI_KUNIT_TEST``
-and ``CONFIG_APPLE_CENTAURI_T6050_RECOVERY_KUNIT``.
+and ``CONFIG_APPLE_CENTAURI_T6050_KUNIT_TEST``.

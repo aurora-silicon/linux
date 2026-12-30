@@ -219,6 +219,15 @@ static inline int apple_dart_host_resume(struct device *dev) { return -EOPNOTSUP
 static inline int apple_dart_host_restart(struct device *dev) { return -EOPNOTSUPP; }
 #endif
 
+#if defined(CONFIG_APPLE_DART) && defined(CONFIG_HIBERNATION)
+int apple_dart_hib_mark_live_consumer(struct device *consumer);
+#else
+static inline int apple_dart_hib_mark_live_consumer(struct device *consumer)
+{
+	return 0;
+}
+#endif
+
 #if IS_REACHABLE(CONFIG_APPLE_DART)
 /* Wait for TLB commands and per-port outstanding DMA to drain before cutting power. */
 int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us);
@@ -269,6 +278,7 @@ int apple_dart_gapf_ready(struct device *dev);
 /* A display DART whose domain goes off at runtime while others still map into it. */
 int apple_dart_power_dark(struct device *dev, bool dark);
 /* T6050: a display coprocessor's DART around its restart, the display pipe's around its domain's. */
+int apple_dart_m5_display_ready(struct device *dev);
 int apple_dart_m5_display_cycle(struct device *dev, bool on);
 int apple_dart_m5_display_snapshot(struct device *dev);
 int apple_dart_m5_display_rewrite(struct device *dev);
@@ -336,6 +346,7 @@ static inline int apple_dart_power_dark(struct device *dev, bool dark)
 	return 0;
 }
 
+static inline int apple_dart_m5_display_ready(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_m5_display_cycle(struct device *dev, bool on) { return -EOPNOTSUPP; }
 static inline int apple_dart_m5_display_snapshot(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_m5_display_rewrite(struct device *dev) { return -EOPNOTSUPP; }

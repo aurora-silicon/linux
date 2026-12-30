@@ -94,6 +94,8 @@
  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
  *	entry (the E and P clusters), and no request entry is ever read
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
+ * @clpc_memory_floor: CPU memory floors are managed by the CLPC/PMC driver,
+ *	so an absent apple,cpu-memory-floor property is expected
  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
  *	without waiting for a consumer to ask for it
  * @floor_through_sleep_entry: publish the CPU memory floor from .prepare to .suspend
@@ -124,6 +126,7 @@ struct apple_pmp_report_offsets {
 	bool floor_ordered_slots;
 	bool floor_all_clients;
 	bool floor_confirm;
+	bool clpc_memory_floor;
 	bool start_at_probe;
 	bool floor_through_sleep_entry;
 };
@@ -2459,18 +2462,30 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	.sleep_keep = BIT_ULL(16),
 };
 
+/*
+ * T8112, from its ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0xa0 (read
+ * 0xa00, update 0x10000 + 0x500), SOC-DEV-PS-ACK at 0xa4 (0xa40),
+ * SOC-DEV-DVFS at 0xa8..0xb7 (16 entries), PMP-STATUS at 0x1 (0x10).
+ */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8112 = {
 	PMP_PTD_OFFSETS(0xa0, 0xa4),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0xa8,
+	.dvfs_count = 16,
 	.defer_requests = true,
 };
 
 /*
  * T8122, from its ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0x100 (read
  * 0x1000, update 0x10000 + 0x800), SOC-DEV-PS-ACK at 0x108 (0x1080),
- * PMP-STATUS at 0x1 (0x10). Its soc-device records are not in ID order.
+ * SOC-DEV-DVFS at 0x110..0x11f (16 entries), PMP-STATUS at 0x1 (0x10).
+ * Its soc-device records are not in ID order.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	PMP_PTD_OFFSETS(0x100, 0x108),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0x110,
+	.dvfs_count = 16,
 	.starts_pmp = true,
 	.name = "T8122",
 	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
@@ -2521,14 +2536,16 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8140 = {
 	.dvfs_count = 16,
 	.fast_die = PMP_FLOOR_READ(0x1c1),
 	.fast_die_lanes = 2,
+	.clpc_memory_floor = true,
 };
 
 /*
  * T6040 (M4 Pro, "t6041" die): PTD entries 1 (PMP-STATUS), 480
  * (SOC-DEV-PS-REQ), 488 (SOC-DEV-PS-ACK), 496..543 (SOC-DEV-DVFS) and 600
  * (fast die-temperature effort: E, P0, P1). Reads are 16 bytes per entry from
- * the base, writes 8 bytes per entry from base + 0x10000. Any set bit of
- * PMP-STATUS indicates running, and no request is written before the PMP starts.
+ * the base, writes 8 bytes per entry from base + 0x10000; PTD words are read
+ * 64 bits wide. Any set bit of PMP-STATUS indicates running, and no request is
+ * written before the PMP starts.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	PMP_PTD_OFFSETS(480, 488),
@@ -2537,8 +2554,10 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	.dvfs_count = 48,
 	.fast_die = PMP_FLOOR_READ(600),
 	.fast_die_lanes = 3,
+	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2561,6 +2580,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2579,6 +2599,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8142 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 static const struct of_device_id apple_pmp_report_of_match[] = {
@@ -3698,6 +3719,7 @@ static int apple_pmp_report_parse_dvfs(struct device *dev, const struct apple_pm
 				       struct apple_pmp_report_entry *ent)
 {
 	struct device_node *node = dev->of_node;
+	const char *label;
 	u32 levels[PMP_DVFS_CLASS_CELLS_MAX];
 	u32 dvfs[2];
 	int cells = 0;
@@ -3730,6 +3752,13 @@ static int apple_pmp_report_parse_dvfs(struct device *dev, const struct apple_pm
 	    dvfs[0] >= rep->offsets->dvfs_first + rep->offsets->dvfs_count ||
 	    !apple_pmp_dvfs_word(dvfs[1], levels, cells, &ent->dvfs_on))
 		return dev_err_probe(dev, -EINVAL, "invalid apple,dvfs\n");
+
+	if (rep->dev &&
+	    of_device_is_compatible(rep->dev->of_node, "apple,t6000-pmp-v2-report") &&
+	    of_property_read_bool(node, "apple,adt-dvfs") &&
+	    !of_property_read_string(node, "label", &label) &&
+	    !strcmp(label, "pmp-avd-sys"))
+		ent->dvfs_on = apple_pmp_t600x_avd_dvfs_word(ent->dvfs_on);
 
 	ent->dvfs_entry = dvfs[0];
 	return 0;

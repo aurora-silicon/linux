@@ -103,7 +103,7 @@ def syslog(root):
     # The policy covers both DCP transports, the internal panel's and the
     # external H17P one. It demotes only the known records it matches, so other
     # records, other firmware and other RTKit clients keep info logging.
-    assert '.syslog_is_debug = dcp_rtk_syslog_is_debug' in block(dcp, 'static struct apple_rtkit_ops rtkit_ops =')
+    assert '.syslog_is_debug = dcp_rtk_syslog_is_debug' in block(dcp, 'struct apple_rtkit_ops dcp_rtkit_ops =')
     assert '.syslog_is_debug = dcp_rtk_syslog_is_debug' in block(dcp, 'static const struct apple_rtkit_ops external_h17p_rtkit_ops =')
     return r'''
 #include <assert.h>
@@ -118,6 +118,7 @@ typedef uint64_t u64;
 struct buffer { size_t size; unsigned char *buffer; bool iomem, is_mapped; };
 struct apple_rtkit_ops {
     bool (*syslog_is_debug)(void *, const char *, const char *);
+    void (*syslog_rx)(void *, const char *, const char *);
 };
 struct apple_rtkit {
     void *dev, *cookie;
@@ -1134,6 +1135,7 @@ struct device_node {
 #define gate_ext_refuse(n,why) (++refusals)
 #define gate_ext_firmware_ok(n) false
 #define gate_t8122_dcp_routes_bad(...) NULL
+#define gate_t6031_dpin_valid(np, xbar) true
 #define gate_t8122_dcpext_piodma_window(...) (-EINVAL)
 #define gate_display_add_dart(cs,n) 0
 #define gate_set_u32(cs,n,k,v) 0

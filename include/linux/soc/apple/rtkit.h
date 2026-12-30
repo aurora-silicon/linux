@@ -80,6 +80,10 @@ struct apple_rtkit_inherited_buffer {
  * under a raw_spinlock_t (no sleeping locks, no allocations, no non-raw
  * spinlocks), allowing a threaded mailbox such as G17 to drain normal
  * application notifications directly in the primary hard-IRQ handler.
+ *
+ * Without CONFIG_PREEMPT_RT a spinlock_t does not sleep. A client whose
+ * callback takes one may set this flag on such a kernel only, and has to tell
+ * lockdep so in the callback, with a DEFINE_WAIT_OVERRIDE_MAP().
  */
 #define APPLE_RTKIT_RECV_EARLY_RAW		BIT(5)
 
@@ -123,6 +127,9 @@ struct apple_rtkit_inherited_buffer {
  *                 Return true to log at debug instead of info. Called in
  *                 process context; strings are borrowed until return. Records
  *                 are acknowledged regardless of the chosen log level.
+ * @syslog_rx:     Optional callback for a decoded, NUL-terminated syslog
+ *                 record, called in process context right after logging.
+ *                 Strings are borrowed until return.
  * @protocol_version: Optional exact protocol version required by the client.
  *                 Zero retains normal highest-supported-version negotiation.
  */
@@ -136,6 +143,7 @@ struct apple_rtkit_ops {
 	int (*shmem_setup_ep)(void *cookie, u8 endpoint, struct apple_rtkit_shmem *bfr);
 	void (*shmem_destroy)(void *cookie, struct apple_rtkit_shmem *bfr);
 	bool (*syslog_is_debug)(void *cookie, const char *context, const char *message);
+	void (*syslog_rx)(void *cookie, const char *context, const char *message);
 	u16 protocol_version;
 };
 
@@ -415,6 +423,8 @@ int apple_rtkit_warm_restart(struct apple_rtkit *rtk);
  */
 int apple_rtkit_ans_prepare(struct apple_rtkit *rtk);
 int apple_rtkit_ans_check(struct apple_rtkit *rtk);
+int apple_rtkit_ans_managed_idle(struct apple_rtkit *rtk, u32 *step, u32 *status);
+int apple_rtkit_ans_managed_check(struct apple_rtkit *rtk, u32 *ap, u32 *iop, u32 *status);
 void apple_rtkit_ans_release(struct apple_rtkit *rtk);
 int apple_rtkit_ans_start(struct apple_rtkit *rtk, void __iomem *cpu_control);
 int apple_rtkit_ans_finish(struct apple_rtkit *rtk);

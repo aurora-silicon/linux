@@ -462,6 +462,12 @@ int aurora_cooling_sample(struct aurora_cooling *cooling, u64 now, bool idle,
 			if (idle && cooling->valid_mc < APPLE_PMP_GATED_HOLD_MC)
 				cooling->valid_ns = now;
 			ret = 0;
+		} else {
+			/*
+			 * A failed read ends the hold. Require a fresh sample
+			 * for recovery.
+			 */
+			cooling->valid_ns = 0;
 		}
 		*temperature = temp_mc;
 		apple_pmp_cooling_sample(&cooling->policy, now, temp_mc, ret);

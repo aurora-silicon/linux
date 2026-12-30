@@ -136,4 +136,38 @@ static inline bool dwc3_apple_sleep_can_cancel_start(enum dwc3_apple_sleep_phase
 	       sleep_stopped && !core_busy && !finish_pending && !stop_busy;
 }
 
+/**
+ * dwc3_apple_s2idle_should_stop() - whether a controller stops for suspend-to-idle
+ * @s2idle_stop: whether s2idle controller stop is enabled
+ * @fixed_hub: true for a controller behind an on-board fixed hub
+ * @state: current controller state
+ * @host_has_devices: true when @state is DWC3_APPLE_HOST with devices attached
+ *
+ * Suspend-to-idle keeps fixed hubs, gadget controllers, and hosts with attached
+ * devices running. Empty Type-C ports (both DWC3_APPLE_NO_CABLE and never-used
+ * DWC3_APPLE_PROBE_PENDING ports) and hosts with no attached devices stop and
+ * clear device wakeup so ps_atcN_usb can power off during s2idle.
+ *
+ * Return: true if the controller should run dwc3_apple_sleep_stop() for s2idle.
+ */
+static inline bool dwc3_apple_s2idle_should_stop(bool s2idle_stop,
+						 bool fixed_hub,
+						 enum dwc3_apple_state state,
+						 bool host_has_devices)
+{
+	if (!s2idle_stop || fixed_hub)
+		return false;
+
+	switch (state) {
+	case DWC3_APPLE_PROBE_PENDING:
+	case DWC3_APPLE_NO_CABLE:
+		return true;
+	case DWC3_APPLE_HOST:
+		return !host_has_devices;
+	case DWC3_APPLE_DEVICE:
+	default:
+		return false;
+	}
+}
+
 #endif /* __DWC3_APPLE_STATE_H */

@@ -38,6 +38,8 @@ PRELUDE = r'''
 #include <string.h>
 #include <limits.h>
 typedef uint32_t u32; typedef uint64_t u64;
+#define U16_MAX 65535U
+#define DCP_BL_NIT (1U << 16)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define min(a,b) ((a)<(b)?(a):(b))
@@ -58,12 +60,14 @@ enum { DCP_FIRMWARE_V_12_3, DCP_FIRMWARE_V_13_5,
 enum { DCP_IOMFB_METHODS_H17G, DCP_IOMFB_METHODS_PANEL };
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; };
+struct dcp_bl_ramp { bool running; };
 struct dcp_backlight_state {
- u32 maximum,target,level,fade_from,actual,sent_nits,reported;
+ u32 maximum,target,level_q16,actual_q16,sent_q16,reported;
  u64 sequence;
  unsigned retries;
  bool ready,controlled,preserve_inherited,dpms_off,core_blank,suspended,
- dirty,in_flight,fade,fading,level_known,report_valid;
+ dirty,in_flight,fade,level_known,report_valid;
+ struct dcp_bl_ramp ramp;
 };
 struct desktop { bool trial_powered,ext_pipe_off; };
 struct apple_dcp {
@@ -72,6 +76,8 @@ struct apple_dcp {
  struct desktop *desktop;
  struct { struct dcp_backlight_state state; int lock; } backlight;
  struct { bool update; u32 maximum; } brightness;
+ bool panel_cold_poweron;
+ struct delayed_work swap_watchdog_wq;
  bool panel,m4,v14,external,typec,pipe_enabled_h17p,crashed,quiescing,ext_relinking,ext272_pipe_off;
  bool typec_crtc_off,typec_cable_connected,typec_follow_start,typec_poweron_hpd,hdmi_yielded;
  unsigned crtc_unplugs,typec_unplugs,typec_generation,typec_reconnect_tries,external_generation,external_crtc_generation;
@@ -104,6 +110,7 @@ static void flush_work(struct work_struct *p) { (void)p;assert(!"unexpected nati
 static bool dcp_is_typec_output(struct apple_dcp *p) { return p->typec; }
 static bool dcp_h17g_panel(struct apple_dcp *p) { return p->hw.iomfb_method_profile==DCP_IOMFB_METHODS_H17G; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *p) { (void)p;return false; }
+static bool dcp_13_5_dpms_capable(struct apple_dcp *p) { (void)p;return false; }
 static void dcp_clamshell_crtc(struct apple_dcp *p, bool on) { (void)p;(void)on; }
 static void dcp_backlight_kick(struct apple_dcp *p) { assert(p->backlight.state.ready);kicks++; }
 static bool dcp_dpms_power_on(struct apple_dcp *p) { (void)p;powers++;return false; }
@@ -112,12 +119,25 @@ static void iomfb_poweron_h17p(struct apple_dcp *p) { enable_pipe(p); }
 static void iomfb_poweron_v27(struct apple_dcp *p) { enable_pipe(p); }
 #define POWER_STUB(name) static void name(struct apple_dcp *p) { (void)p; }
 POWER_STUB(iomfb_poweron_v12_3)
-POWER_STUB(iomfb_poweron_v13_3)
+static bool dcp_panel_handover_taken;
+static unsigned legacy_on,legacy_off;
+static bool _dcp_poweroff(struct apple_dcp *d,bool unplugged)
+{
+ assert(!unplugged && d->fw_compat==DCP_FIRMWARE_V_13_5 && !legacy_on);
+ legacy_off++;
+ return true;
+}
+static void iomfb_poweron_v13_3(struct apple_dcp *d)
+{
+ assert(!d->panel_cold_poweron);
+ legacy_on++;
+}
 POWER_STUB(iomfb_poweron_v14_7_0)
 POWER_STUB(iomfb_poweron_v26_6_desktop)
 POWER_STUB(iomfb_v26_6_poweron)
 POWER_STUB(iomfb_v14_7_poweron)
 POWER_STUB(av_service_connect)
+POWER_STUB(av_service_disconnect)
 /* The fixed-HDMI standby hold (dcp.c) has its own apple-dcp fixtures. */
 POWER_STUB(dcp_hdmi_off_hold_end)
 /* The T8142 external-display hold (dcp.c) is tested on hardware. */
@@ -158,7 +178,7 @@ int main(void)
   struct apple_dcp d=fresh(firmware);struct platform_device p={&d};
   dcp_poweron(&p);
   assert(d.pipe_enabled_h17p && fallbacks==1 && powers==1);
-  assert(dpms_calls==0 && warnings==0 && kicks==0);
+  assert(dpms_calls==1 && warnings==0 && kicks==0);
   assert(!d.backlight.state.ready && !d.backlight.state.controlled);
   dcp_work_backlight_fallback(&d.bl_fallback_wq.work);
   assert(d.backlight.state.ready && !d.backlight.state.level_known);
@@ -168,27 +188,34 @@ int main(void)
   assert(d.backlight.state.target==120 && d.backlight.state.level_known);
   assert(test_v27_backlight_admission(&d)==0);
   assert(dcp_bl_dpms(&d.backlight.state,false)==0);
+  dpms_calls=0;
   dcp_poweron(&p);
   assert(dpms_calls==1 && kicks==1 && warnings==0 && !d.backlight.state.dpms_off);
-  assert(d.backlight.state.target==120 && d.backlight.state.level==120 && d.backlight.state.dirty);
+  assert(d.backlight.state.target==120 && d.backlight.state.level_q16==120*DCP_BL_NIT && d.backlight.state.dirty);
 
   d=fresh(firmware);p.data=&d;d.pipe_enabled_h17p=true;
   dcp_poweron(&p);
-  assert(fallbacks==1 && powers==1 && dpms_calls==0);
+  assert(fallbacks==1 && powers==1 && dpms_calls==1 && warnings==0 && kicks==0);
+
+  /* Off and on again before the level is registered: the registration sees it on. */
+  d=fresh(firmware);p.data=&d;d.pipe_enabled_h17p=true;
+  assert(dcp_bl_dpms(&d.backlight.state,false)==-ENODATA && d.backlight.state.dpms_off);
+  dcp_poweron(&p);
+  assert(!d.backlight.state.dpms_off && fallbacks==1 && warnings==0);
 
   d=fresh(firmware);p.data=&d;d.pipe_enabled_h17p=true;
   assert(!dcp_bl_init(&d.backlight.state,1000,true,80,false,0));
   assert(!dcp_bl_dpms(&d.backlight.state,false));
   dcp_poweron(&p);
   assert(dpms_calls==1 && kicks==1 && fallbacks==0 && warnings==0);
-  assert(d.backlight.state.target==80 && d.backlight.state.level==80 && !d.backlight.state.dpms_off);
+  assert(d.backlight.state.target==80 && d.backlight.state.level_q16==80*DCP_BL_NIT && !d.backlight.state.dpms_off);
 
   for(int fault=0;fault<2;fault++) {
    d=fresh(firmware);p.data=&d;d.pipe_enabled_h17p=true;
    assert(!dcp_bl_init(&d.backlight.state,1000,true,80,false,0));
    forced_error=fault?-EIO:-ENODATA;
    dcp_poweron(&p);
-   assert(dpms_calls==1 && warnings==1 && kicks==0);
+   assert(dpms_calls==1 && warnings==(unsigned)fault && kicks==0);
    assert(d.backlight.state.target==80 && !d.backlight.state.controlled);
   }
   d=fresh(firmware);p.data=&d;pipe_failure=true;
@@ -201,6 +228,15 @@ int main(void)
  /* A pipe whose link work after a sleep is still running stays off. */
  d=fresh(DCP_FIRMWARE_H17P);p.data=&d;d.ext_relinking=true;
  dcp_poweron(&p);assert(!d.pipe_enabled_h17p && !powers && !dpms_calls && !fallbacks);
+ /* A lit 13.5 handover needs a single cycle before the first power-on. */
+ d=fresh(DCP_FIRMWARE_V_13_5);p.data=&d;d.panel_cold_poweron=true;
+ dcp_poweron(&p);
+ assert(dcp_panel_handover_taken && legacy_off==1 && legacy_on==1);
+ dcp_poweron(&p);
+ assert(legacy_off==1 && legacy_on==2);
+ d=fresh(DCP_FIRMWARE_V_13_5);p.data=&d;
+ dcp_poweron(&p);
+ assert(legacy_off==1 && legacy_on==3);
  puts("coldboot/late-hint/fallback, ready restore, error, M4 and relinking callback paths PASS");
 }
 '''
@@ -213,7 +249,7 @@ def harness(tree, source):
                      'dcp_bl_report', 'dcp_bl_jump', 'dcp_bl_dpms'))
     active = '\n'.join(function(backlight, n) for n in
                        ('dcp_backlight_presents_nits', 'dcp_backlight_active', 'dcp_backlight_level_known'))
-    sleep = (tree / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc').read_text()
+    sleep = (tree / 'drivers/gpu/drm/apple/dcp-v27-sleep.c').read_text()
     prepare = function(sleep, 'dcp_v27_sleep_prepare')
     guard = re.search(r'^\tif \(!dcp_v27_external\(dcp\) && dcp_has_panel\(dcp\).*?^\t}', prepare, re.M | re.S)
     assert guard, 'missing production V27 backlight guard'
@@ -235,6 +271,8 @@ static int iomfb_configure_backlight_h17p(struct apple_dcp *dcp,u32 max,bool inh
 }
 '''
     funcs = ['dcp_uses_soft_dpms']
+    if 'static void dcp_cycle_handed_over_panel(' in source:
+        funcs.append('dcp_cycle_handed_over_panel')
     if 'static void _dcp_poweron(' in source:
         funcs.append('_dcp_poweron')
     funcs.extend(('dcp_poweron', 'dcp_work_backlight_fallback'))
@@ -275,17 +313,25 @@ def main():
         execute(args.tree, source, directory, 'current')
         if args.old_source:
             execute(args.tree, args.old_source.read_text(), directory, 'old-unready-restore', True,
-                    'dpms_calls==0 && warnings==0 && kicks==0')
+                    'dpms_calls==1 && warnings==0 && kicks==0')
         if args.negative_controls:
             guard = '\t\tif (!dcp_backlight_active(dcp))\n\t\t\treturn 0;\n'
-            warning = '\t\tif (ret)\n\t\t\tdev_warn(dcp->dev, "backlight restore unavailable: %d\\n", ret);'
+            check = '\t\tif (ret && ret != -ENODATA)\n'
+            warning = check + '\t\t\tdev_warn(dcp->dev, "backlight restore unavailable: %d\\n", ret);'
+            restore = '\t\tret = dcp_backlight_dpms(dcp, true);\n' + warning
             controls = (
-                ('unready-restore', guard, '', 'dpms_calls==0 && warnings==0 && kicks==0'),
-                ('premature-control', guard, '\t\tdcp->backlight.state.controlled = true;\n' + guard,
+                ('missed-panel-cycle', '\tdcp_cycle_handed_over_panel(dcp);', '',
+                 '!d->panel_cold_poweron'),
+                ('lost-early-on', restore, guard + restore,
+                 'dpms_calls==1 && warnings==0 && kicks==0'),
+                ('unready-warning', check, '\t\tif (ret)\n',
+                 'dpms_calls==1 && warnings==0 && kicks==0'),
+                ('premature-control', restore, '\t\tdcp->backlight.state.controlled = true;\n' + restore,
                  '!d.backlight.state.ready && !d.backlight.state.controlled'),
-                ('lost-ready-restore', guard, '\t\treturn 0;\n', 'dpms_calls==1 && kicks==1'),
-                ('muted-real-error', warning, warning.replace('if (ret)', 'if (false)'),
-                 'dpms_calls==1 && warnings==1 && kicks==0'))
+                ('lost-ready-restore', restore, '\t\tif (dcp_backlight_active(dcp))\n\t\t\treturn 0;\n' + restore,
+                 'dpms_calls==1 && kicks==1'),
+                ('muted-real-error', warning, warning.replace('if (ret && ret != -ENODATA)', 'if (false)'),
+                 'warnings==(unsigned)fault'))
             for name, old, new, assertion in controls:
                 assert source.count(old) == 1, (name, source.count(old))
                 execute(args.tree, source.replace(old, new), directory, name, True, assertion)

@@ -1017,12 +1017,17 @@ static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 			       void *unused)
 {
 	struct apple_isp *isp = container_of(nb, struct apple_isp, pm_nb);
+	bool ane;
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
 	case PM_RESTORE_PREPARE:
-		if (READ_ONCE(isp->ane))
+		/* Wait for a stream that is starting: it may be the first to take the ANE. */
+		mutex_lock(&isp->video_lock);
+		ane = isp->ane;
+		mutex_unlock(&isp->video_lock);
+		if (ane)
 			apple_isp_pm_suspend_stream(isp);
 		apple_isp_firmware_flush(isp);
 		break;
@@ -1275,6 +1280,11 @@ static int apple_isp_probe(struct platform_device *pdev)
 			dev_err(dev, "failed to detect camera: %d\n", err);
 			goto disable_rpm;
 		}
+	} else {
+		/* Clients may list the sizes before the first stream detects it. */
+		err = isp_add_call_sizes(isp);
+		if (err)
+			goto disable_rpm;
 	}
 
 	err = apple_isp_setup_video(isp);

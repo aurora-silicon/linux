@@ -60,6 +60,34 @@ pub(crate) trait XartIo {
     fn sync(&self) -> Result<()>;
 }
 
+/// Resolves the physical byte offset of the xART gigalocker (`.gl`) extent
+/// within the backing container block device.
+///
+/// When `writes_enabled` is true, an implementation must verify that the
+/// returned extent is exclusively owned (unshared, with no snapshots or
+/// pending revert) before permitting writes to land there.
+///
+/// The in-kernel APFS resolver (`xart_apfs::ApfsExtentResolver`) implements
+/// this trait when `CONFIG_APPLE_SEP_XART_APFS` is enabled. A future upstream
+/// submission can provide an alternate resolver or omit in-kernel APFS parsing
+/// without touching core xART store logic.
+pub(crate) trait ExtentResolver<I: XartIo = shim::StoreFile> {
+    fn resolve_extent(&self, file: &I, writes_enabled: bool) -> Result<u64>;
+}
+
+/// Fail-closed resolver used when `CONFIG_APPLE_SEP_XART_APFS` is disabled.
+#[cfg_attr(
+    all(CONFIG_APPLE_SEP_XART_APFS, not(CONFIG_APPLE_SEP_KUNIT_TEST)),
+    allow(dead_code)
+)]
+pub(crate) struct DisabledExtentResolver;
+
+impl<I: XartIo> ExtentResolver<I> for DisabledExtentResolver {
+    fn resolve_extent(&self, _file: &I, _writes_enabled: bool) -> Result<u64> {
+        Err(EOPNOTSUPP)
+    }
+}
+
 impl XartIo for shim::StoreFile {
     fn size(&self) -> Result<u64> {
         shim::StoreFile::size(self)
@@ -126,6 +154,7 @@ pub(crate) struct Store<I: XartIo = shim::StoreFile> {
     base: u64,
     slots: KVec<Slot>,
     revision: u64,
+    revision_at_load: u64,
     writes_enabled: bool,
     valid_records: usize,
     malformed_records: usize,
@@ -161,20 +190,23 @@ fn valid_key(key: &Key) -> bool {
 }
 
 impl Store {
-    /// Opens the iBoot system container, resolves `.gl` through APFS
-    /// metadata, then validates the record store at exactly that extent.
-    /// A nonzero start sector is an assertion against the APFS result, never
-    /// an override of it. Writes additionally require a single-owner extent
-    /// with no snapshots or pending revert, checked on the same block handle.
+    /// Opens the iBoot system container, resolves `.gl` through the default
+    /// [`ExtentResolver`], then validates the record store at exactly that
+    /// extent. A nonzero start sector is an assertion against the resolved
+    /// extent, never an override of it.
     pub(crate) fn open_owner(writes_enabled: bool, start_sector: u64) -> Result<Store> {
+        let resolver = crate::sep_apfs::default_extent_resolver();
+        Self::open_owner_with(&resolver, writes_enabled, start_sector)
+    }
+
+    /// Opens the iBoot system container using an explicit [`ExtentResolver`].
+    pub(crate) fn open_owner_with<R: ExtentResolver<shim::StoreFile>>(
+        resolver: &R,
+        writes_enabled: bool,
+        start_sector: u64,
+    ) -> Result<Store> {
         let file = shim::StoreFile::open_internal_block(OWNER_LABEL, writes_enabled)?;
-        let base = crate::xart_apfs::locate(&file, writes_enabled)?;
-        if start_sector != 0 {
-            if start_sector.checked_mul(512).ok_or(EINVAL)? != base {
-                return Err(EINVAL);
-            }
-        }
-        Self::open_file(file, writes_enabled, base)
+        Self::open_resolved(file, resolver, writes_enabled, start_sector)
     }
 
     /// Opens a caller-selected block mapping at offset zero.
@@ -202,6 +234,22 @@ impl Store {
 }
 
 impl<I: XartIo> Store<I> {
+    /// Resolves the gigalocker extent through `resolver`, checks any caller
+    /// `start_sector` assertion against it, and opens the validated store on
+    /// the same handle.
+    fn open_resolved<R: ExtentResolver<I>>(
+        file: I,
+        resolver: &R,
+        arm_writes: bool,
+        start_sector: u64,
+    ) -> Result<Store<I>> {
+        let base = resolver.resolve_extent(&file, arm_writes)?;
+        if start_sector != 0 && start_sector.checked_mul(512).ok_or(EINVAL)? != base {
+            return Err(EINVAL);
+        }
+        Self::open_file(file, arm_writes, base)
+    }
+
     /// Complete record validation using the same handle with which APFS
     /// ownership was resolved, avoiding a close/reopen window.
     fn open_file(file: I, arm_writes: bool, base: u64) -> Result<Store<I>> {
@@ -227,6 +275,7 @@ impl<I: XartIo> Store<I> {
             base,
             slots,
             revision: 0,
+            revision_at_load: 0,
             // Discovery is always read-only. Do not arm even repair writes
             // until the required root records have validated.
             writes_enabled: false,
@@ -252,6 +301,7 @@ impl<I: XartIo> Store<I> {
         if arm_writes {
             store.repair_disk()?;
         }
+        store.revision_at_load = store.revision;
         Ok(store)
     }
 
@@ -617,6 +667,16 @@ impl<I: XartIo> Store<I> {
     /// Entries in the guard's list at load, or `None` without a guarded list.
     pub(crate) fn guard_listed_at_load(&self) -> Option<u64> {
         self.guard.as_ref().and_then(|guard| guard.listed_at_load())
+    }
+
+    /// Store's max revision now, or `None` when writes are disabled.
+    pub(crate) fn revision_now(&self) -> Option<u64> {
+        self.writes_enabled.then_some(self.revision)
+    }
+
+    /// Store's max revision at load, or `None` when writes are disabled.
+    pub(crate) fn revision_at_load(&self) -> Option<u64> {
+        self.writes_enabled.then_some(self.revision_at_load)
     }
 
     /// The guard's effective level and whether its list was loaded, or
@@ -1096,5 +1156,63 @@ mod tests {
         assert!(reopened.writes_enabled());
         assert_eq!(reopened.summary().4, 0);
         assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"recreated");
+    }
+
+    struct FixedExtentResolver(u64);
+
+    impl<I: XartIo> ExtentResolver<I> for FixedExtentResolver {
+        fn resolve_extent(&self, _file: &I, _writes_enabled: bool) -> Result<u64> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn test_extent_resolver_boundary_and_disabled_fallback() {
+        let key = Key::new(3, [0x77; 16]);
+        let disk = seeded_disk(key, b"resolved").unwrap();
+
+        // Disabled resolver fails closed with EOPNOTSUPP.
+        assert_eq!(
+            Store::open_resolved(disk.clone(), &DisabledExtentResolver, false, 0).err(),
+            Some(EOPNOTSUPP)
+        );
+        assert_eq!(
+            Store::open_resolved(disk.clone(), &DisabledExtentResolver, true, 0).err(),
+            Some(EOPNOTSUPP)
+        );
+
+        // Fixed resolver opens cleanly at base 0 and enforces start_sector assertion.
+        let store = Store::open_resolved(disk.clone(), &FixedExtentResolver(0), false, 0).unwrap();
+        assert_eq!(store.base(), 0);
+        assert_eq!(store.read(&key).unwrap().unwrap().as_slice(), b"resolved");
+
+        assert_eq!(
+            Store::open_resolved(disk, &FixedExtentResolver(0), false, 8).err(),
+            Some(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_revision_accessors_track_load_vs_writes_and_readonly() {
+        let key = Key::new(3, [0x88; 16]);
+        let disk = seeded_disk(key, b"rev-init").unwrap();
+
+        let ro = Store::open_file(disk.clone(), false, 0).unwrap();
+        assert_eq!(ro.revision_at_load(), None);
+        assert_eq!(ro.revision_now(), None);
+
+        let mut rw = Store::open_file(disk.clone(), true, 0).unwrap();
+        let initial = rw.revision_at_load().unwrap();
+        assert_eq!(rw.revision_now(), Some(initial));
+
+        // Writing advances revision_now without altering revision_at_load.
+        assert!(rw.write(&key, b"rev-updated").is_ok());
+        assert_eq!(rw.revision_at_load(), Some(initial));
+        assert_eq!(rw.revision_now(), Some(initial + 1));
+
+        // Reopening observes the persisted revision at load.
+        let reopened = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
+        assert_eq!(reopened.revision_at_load(), Some(initial + 1));
+        assert_eq!(reopened.revision_now(), Some(initial + 1));
     }
 }

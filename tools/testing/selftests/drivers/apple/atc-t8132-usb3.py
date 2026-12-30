@@ -76,7 +76,7 @@ def main():
     if not source.exists():
         print("# SKIP: requires the matching kernel source tree")
         return 4
-    source = source.read_text()
+    source = source.with_name("atc-internal.h").read_text() + source.read_text()
     print("TAP version 13\n1..15", flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     preamble = r'''
@@ -123,7 +123,7 @@ struct apple_atcphy {
     bool ss_tunables, mode_dirty, pipe_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
     unsigned dp_usb_context_valid, dp_usb_context_dirty;
     bool cio_tunables, cio_powered, t8132_dp_alt, fixed_usb2, fixed_ss, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
-    bool t8103_dummy_pending, t8103_usb3_workaround, fixed_usb3, cio_only;
+    bool t8103_dummy_pending, t8103_usb3_workaround, fixed_usb3, cio_only, cio_usb3_tunnel;
     struct device *pd_hold;
     bool pd_hold_sleep, pd_hold_released;
     unsigned tunnel_users;
@@ -244,7 +244,7 @@ static u32 core_read32(struct apple_atcphy *a, u32 off) { return readl(a->regs.c
         (v) = readl(p); if (condition) { poll_ret=0; break; } \
     } poll_ret; })
 static int atcphy_disable_dp_aux(struct apple_atcphy *a) { (void)a; assert(0); return -1; }
-static int j700_usb_restore(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
+static int atcphy_j700_usb_restore(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 /* No DP tunnel clock, DP alt mode or CIO runs on this port: the stops are no-ops. */
 static int atc_t8122_tunnel_stop(struct apple_atcphy *a) { (void)a; tunnel_stops++; return 0; }
 static void atcphy_dp_stop_t8122(struct apple_atcphy *a) { (void)a; dp_stops++; }
@@ -464,7 +464,11 @@ int main(void)
     assert(atcphy_configure_t8132(&a,APPLE_ATCPHY_MODE_USB3)==-ETIMEDOUT);
     assert(a.t8132_common_owned && a.mode_dirty);
     assert(atcphy_suspend(&dev)==-EBUSY);
+    /* Only a cable's new orientation is unsettled, nothing is powered: sleep. */
     init(&a); a.mode_dirty=true;
+    assert(!atcphy_suspend(&dev) && a.t8132_suspended && !atcphy_resume(&dev));
+    /* A mode still to be entered is a transition to finish. */
+    a.mode_dirty=true; a.typec_mode=APPLE_ATCPHY_MODE_USB3;
     assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_common_owned);
     /* Deep sleep tears down an idle non-CIO common epoch once DWC3 is stopped. */
     init(&a);
@@ -518,6 +522,7 @@ struct task_struct { int id; };
 static struct task_struct glue_task, other_task, *current_task = &glue_task, *lock_owner;
 #define current current_task
 #define lockdep_assert_held(x) assert(lock_owner == current)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 struct device { const char *of_node; bool registered, bound; };
 struct platform_device { struct device dev; };
 #define DWC31_IP 0x3331
@@ -535,6 +540,7 @@ struct dwc3 { int dr_mode, current_dr_role; unsigned int ip, revision, version_t
 ''' + hw_defs(dwc) + r'''struct dwc3_apple { struct dwc3 dwc; struct device *dev;
     const struct dwc3_apple_hw *hw; void *usb2_phy, *usb3_phy, *role_sw; int lock, state;
     bool dt_dis_u3_susphy, dt_dis_u2_susphy, host_only, sleep_ddr, fixed_hub, sleep_phy_wait, sleep_phy_pending;
+    bool sleep_managed;
     struct task_struct *host_start_task; bool usb3_host_owed; int usb3_host_ret;
     enum usb_device_speed maximum_speed; };
 #define to_dwc3_apple(d) container_of((d), struct dwc3_apple, dwc)
@@ -570,7 +576,8 @@ static int phy_reset(void *phy) { (void)phy; return 0; }
 static void apple_sleep_usb_slp_ddr(bool on) { slp_votes += on ? 1 : -1; }
 /* T6040 resets the PIPE it routed before xHCI starts, see dwc3_apple_usb3_mode_before_start(). */
 static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *a) { (void)a; pipe_resets++; pipe_reset = true; }
-static bool dwc3_apple_sleep_board(void) { return true; }
+static bool sleep_board = true;
+static bool dwc3_apple_sleep_board(void) { return sleep_board; }
 static void dwc3_apple_check_hub_later(struct dwc3_apple *a) { (void)a; }
 ''' + enum(states, "dwc3_apple_state") + function(states, "dwc3_apple_usb3_mode_before_start") + r'''
 static int dwc3_apple_core_start(struct dwc3_apple *a, enum dwc3_apple_state s) { (void)a; (void)s; return 0; }
@@ -740,6 +747,19 @@ int main(void)
     stopped(&a, ++s);
     assert(a.sleep_phy_pending && !a.sleep_phy_wait && syscore==cores && !slp_votes);
     a.sleep_phy_pending=false; a.sleep_ddr=false;
+    /* Managed suspend also waits for the PHY without the single-die sleep property. */
+    sleep_board=false;
+    reset(&a, "apple,t6050-dwc3", -ENOLINK);
+    a.sleep_managed=true;
+    assert(!dwc3_apple_start_after_sleep(&a,DWC3_APPLE_HOST));
+    stopped(&a, ++s);
+    assert(a.sleep_phy_pending && !a.sleep_phy_wait && syscore==cores && !slp_votes);
+    a.sleep_managed=a.sleep_phy_pending=false;
+    reset(&a, "apple,t6050-dwc3", -ENOLINK);
+    assert(dwc3_apple_start_after_sleep(&a,DWC3_APPLE_HOST)==-ENOLINK);
+    stopped(&a, ++s);
+    assert(!a.sleep_phy_pending && !a.sleep_phy_wait);
+    sleep_board=true;
     /* An asynchronous probe from another task is refused; the glue's own one routes. */
     reset(&a, "apple,t6050-dwc3", 0); async_probe=async_race=true;
     assert(!dwc3_apple_init(&a,DWC3_APPLE_HOST) && syscore==++cores);
@@ -879,7 +899,8 @@ int main(void)
         assert host_warn != program
         run(Path(directory), "resume-warn-host-only-negative-control", host_warn, expect_failure=True)
         permissive = program.replace(
-            "if (atcphy->mode_dirty)\n\t\treturn -EBUSY;", "if (false)\n\t\treturn -EBUSY;", 1)
+            "if (atcphy->mode_dirty &&\n\t    (atcphy->mode != ",
+            "if (false &&\n\t    (atcphy->mode != ", 1)
         assert permissive != program
         run(Path(directory), "suspend-negative-control", permissive, expect_failure=True)
         late_admit = program.replace(
@@ -1117,14 +1138,14 @@ struct dwc3 {
 };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple {
     struct dwc3 dwc; struct device *dev; const struct dwc3_apple_hw *hw;
-    void *mmio_resource,*reset,*usb2_phy;
+    void *mmio_resource,*reset,*usb2_phy; unsigned susp_clk_rate;
     int lock,state; bool core_active,core_exit_pending,reset_pending,shutting_down,fixed_hub;
     unsigned usb2_power_off_pending,usb3_power_off_pending,hub_port;
     bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy, dt_dis_u2_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off,sleep_dead;
     int sleep_pm_lock,sleep_start_work,sleep_stop_work,hub_check;
 };
 #define to_dwc3_apple(d) ((struct dwc3_apple *)(d))
-struct props { bool xhci_run_in_s2idle, usb3_hub_no_u1; };
+struct props { bool xhci_run_in_s2idle, usb3_hub_no_u1; unsigned susp_clk_rate; };
 struct dwc3_probe_data { struct dwc3 *dwc; void *res; bool ignore_clocks_and_resets,skip_core_init_mode;
     int initial_role;struct props properties; };
 struct atcphy_hw { int gen; };

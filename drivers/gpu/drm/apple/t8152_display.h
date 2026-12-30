@@ -18,6 +18,7 @@
 #define __APPLE_T8152_DISPLAY_H__
 
 #include <linux/types.h>
+#include <drm/display/drm_dp.h>
 
 struct apple_dcp;
 struct apple_epic_service_ops;
@@ -56,6 +57,8 @@ struct t8152_phy_ops {
 	 */
 	int (*detect)(struct t8152_display *disp, bool *flipped);
 	int (*select)(struct t8152_display *disp);
+	/* optional: the sink is gone and its link released */
+	void (*sink_gone)(struct t8152_display *disp);
 	u32 max_link_rate;
 };
 
@@ -78,6 +81,13 @@ struct t8152_aux {
 };
 
 /* The DisplayPort side of one DCP */
+enum t8152_hbr3_state {
+	T8152_HBR3_OFF,
+	T8152_HBR3_READY,
+	T8152_HBR3_SET,
+	T8152_HBR3_FAILED,
+};
+
 struct t8152_display {
 	struct apple_dcp *dcp;
 	struct device *dev;
@@ -89,10 +99,10 @@ struct t8152_display {
 
 	const struct t8152_phy_ops *phy;
 	void *phy_priv;
-	/* optional sink HPD line (HDMI), polled; the last level seen */
+	/* optional sink HPD line (HDMI); the last level seen */
 	struct gpio_desc *hpd_gpio;
 	int hpd;
-	/* USB-C: partner pulsed HPD low->high while connected (e.g. wake from sleep) */
+	/* the sink pulsed HPD low->high while connected (e.g. wake from sleep) */
 	bool hpd_bounced;
 	/* USB-C: plug and HPD come from the ports' display switches */
 	bool usbc;
@@ -111,11 +121,60 @@ struct t8152_display {
 	u32 usbc_output;
 
 	struct t8152_port port[2];
+
+	/* Receiver caps from the current, unpowered USB-C EDID probe. */
+	bool probe_dp;
+	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+	bool probe_dsc;
+	u8 dsc[DP_DSC_RECEIVER_CAP_SIZE];
+	u8 fec;
+
+	/* KMS qualifies the receiver, DPTX programs the PHY asynchronously. */
+	enum t8152_hbr3_state hbr3;
 };
+
+static inline bool t8152_hbr3_enabled(const struct t8152_display *d)
+{
+	enum t8152_hbr3_state state = READ_ONCE(d->hbr3);
+
+	return (state == T8152_HBR3_READY || state == T8152_HBR3_SET) &&
+	       d->usbc && !d->hdmi && !d->on_hdmi;
+}
+
+/* A deliberate stop ends this training, but does not clear a real fault. */
+static inline void t8152_hbr3_idle(struct t8152_display *d)
+{
+	cmpxchg(&d->hbr3, T8152_HBR3_SET, T8152_HBR3_READY);
+}
+
+/* A rate request alone cannot qualify the higher payload budget. */
+static inline u32 t8152_mode_rate(const struct t8152_display *d)
+{
+	if (READ_ONCE(d->hbr3) == T8152_HBR3_SET && d->usbc && !d->hdmi && !d->on_hdmi &&
+	    READ_ONCE(d->port[0].link_rate) == DP_LINK_BW_8_1 &&
+	    READ_ONCE(d->port[0].lanes) == 4)
+		return DP_LINK_BW_8_1;
+	return d->phy->max_link_rate;
+}
+
+/* HPD pulses and software-initiated retries must not reopen a failed rate. */
+static inline void t8152_hbr3_reset(struct t8152_display *d, bool unplugged)
+{
+	enum t8152_hbr3_state state = READ_ONCE(d->hbr3);
+
+	while (unplugged || state != T8152_HBR3_FAILED)
+		if (try_cmpxchg(&d->hbr3, &state, T8152_HBR3_OFF))
+			break;
+}
+
+void t8152_block_hbr3(struct t8152_display *disp, const char *reason);
+void t8152_atc_probe_hbr3(struct t8152_display *disp);
+int t8152_aux_read_receiver(struct t8152_aux *aux, u8 *caps);
 
 /* t8152_atc.c */
 int t8152_atc_boot_link(struct device *dev);
 int t8152_atc_init(struct t8152_display *disp);
+bool t8152_atc_boot_sink_unknown(struct t8152_display *disp);
 bool t8152_atc_release(struct t8152_display *disp);
 
 /* t8152_hdmi.c */
@@ -124,6 +183,7 @@ int t8152_hdmi_source(struct device_node *np);
 int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np);
 int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np);
 int t8152_hdmi_port_poll(struct t8152_display *disp);
+struct gpio_desc *t8152_hdmi_hpd_line(struct t8152_display *disp);
 void t8152_hdmi_port_reset(struct t8152_display *disp);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
@@ -139,8 +199,9 @@ int t8152_aux_init(struct t8152_display *disp, struct t8152_aux *aux);
 int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 			u8 *buf, size_t size);
 
-/* t8152_typec.c, see also iomfb_iboot.h */
-int t8152_typec_init(struct t8152_display *disp);
+/* t8152_typec.c, a module of its own */
+int t8152_typec_init(struct t8152_display *disp,
+		     void (*changed)(struct t8152_display *disp));
 int t8152_typec_sink(struct t8152_display *disp, u32 index, bool *flipped,
 		     u32 *lanes);
 u32 t8152_typec_hpd_seq(struct t8152_display *disp, u32 index);
@@ -150,5 +211,6 @@ extern const struct apple_epic_service_ops t8152_dptx_port_ops;
 int t8152_dptx_connect(struct t8152_display *disp, unsigned int port);
 int t8152_dptx_disconnect(struct t8152_display *disp, unsigned int port);
 int t8152_dptx_set_hpd(struct t8152_display *disp, unsigned int port, bool hpd);
+int t8152_dptx_sink_irq(struct t8152_display *disp, unsigned int port);
 
 #endif

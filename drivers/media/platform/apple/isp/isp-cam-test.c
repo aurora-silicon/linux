@@ -639,6 +639,32 @@ static void isp_test_power_line_frequency(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0x003c0000);
 }
 
+static void isp_test_sharpness_control(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	isp->sharpness = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+					   V4L2_CID_SHARPNESS, 0, 255, 1, 0x80);
+	KUNIT_ASSERT_NOT_NULL(test, isp->sharpness);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0x80);
+
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->sharpness, 0xc0), 0);
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0xc0);
+}
+
 static int isp_test_config_reply(struct apple_isp *isp, void *args, u32 insize,
 				 u32 outsize, int timeout)
 {
@@ -1063,6 +1089,41 @@ static void isp_test_call_size_capabilities(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, isp->presets[8].output_dim.x, 1536);
 	KUNIT_EXPECT_EQ(test, isp->presets[8].output_dim.y, 1536);
+}
+
+/* A deferred start adds the call sizes at probe, then detects the camera. */
+static void isp_test_call_sizes_before_detection(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_sensor_config cached = {};
+	struct cmd_ch_camera_config *cfg = (void *)cached.reply;
+	struct isp_preset source = {
+		.input_dim = { 3040, 5760 },
+		.output_dim = { 1920, 1080 }, .crop_size = { 1920, 1080 },
+	};
+	const struct isp_preset *before;
+	int num;
+
+	isp->presets = &source;
+	isp->num_presets = 1;
+	KUNIT_ASSERT_EQ(test, isp_add_call_sizes(isp), 0);
+	before = isp->presets;
+	num = isp->num_presets;
+	KUNIT_EXPECT_GT(test, num, 1);
+
+	cfg->in_width = 3040;
+	cfg->in_height = 5760;
+	cfg->in_width2 = 3040;
+	cfg->in_height2 = 2880;
+	isp->sensor_configs = &cached;
+	isp->num_sensor_configs = 1;
+	KUNIT_ASSERT_EQ(test, isp_add_call_sizes(isp), 0);
+
+	/* Same sizes in the same order, and only the uncropped frame is new. */
+	KUNIT_ASSERT_EQ(test, isp->num_presets, num + 1);
+	KUNIT_EXPECT_MEMEQ(test, isp->presets, before, num * sizeof(*before));
+	KUNIT_EXPECT_EQ(test, isp->presets[num].output_dim.x, 3040);
+	KUNIT_EXPECT_EQ(test, isp->presets[num].output_dim.y, 2880);
 }
 
 static void isp_test_sensor_names(struct kunit *test)
@@ -1992,6 +2053,8 @@ static void isp_test_setfile_platform_select(struct kunit *test)
 		{ &hw_h17,    0x558, 0x00, ISP_IMX558_1925_03 },
 		{ &hw_h17,    0x958, 0x05, ISP_IMX958_2224_01 },
 		{ &hw_h17,    0x958, 0x17, ISP_IMX958_2224_01 },
+		{ &hw_h17,    0x958, 0x3a, ISP_IMX958_2226_01 },
+		{ &hw_h17,    0x958, 0x71, ISP_IMX958_2224_01 },
 		{ &hw_h17,    0x958, 0xba, ISP_IMX958_2226_01 },
 		{ &hw_h17,    0x958, 0xb9, ISP_IMX958_2224_01 },
 		{ &hw_legacy, 0x364, 0x03, ISP_IMX364_8720_01 },
@@ -2177,6 +2240,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop_bounds),
 	KUNIT_CASE(isp_test_call_size_table),
 	KUNIT_CASE(isp_test_call_size_capabilities),
+	KUNIT_CASE(isp_test_call_sizes_before_detection),
 	KUNIT_CASE(isp_test_uncropped_frame_bounds),
 	KUNIT_CASE(isp_test_setfile_failure_stops_setup),
 	KUNIT_CASE(isp_test_optional_setfile_continues_setup),
@@ -2198,6 +2262,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_mlvnr_config_switch),
 	KUNIT_CASE(isp_test_face_detection_gate),
 	KUNIT_CASE(isp_test_power_line_frequency),
+	KUNIT_CASE(isp_test_sharpness_control),
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),

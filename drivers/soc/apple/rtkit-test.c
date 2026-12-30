@@ -11,6 +11,7 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/soc/apple/dcp-v27-sleep.h>
 
 #define RTK_TEST_MAX_SENT 32
 #define RTK_TEST_IOVA_BASE 0x10000000
@@ -75,6 +76,10 @@ struct rtk_test_ctx {
 	unsigned int n_polls, n_ready, n_ready_unlocked;
 	struct apple_mbox_msg tx[RTK_TEST_MAX_SENT];
 	unsigned int n_tx;
+
+	/* The saved lane's firmware, see rtk_test_saved_post(). */
+	unsigned int saved_state, saved_delay;
+	bool saved_log, saved_silent, saved_event_behind;
 };
 
 static int rtk_test_send(struct apple_rtkit *rtk, u8 ep, u64 message,
@@ -2436,7 +2441,447 @@ static void rtk_test_readopt_balances_saved_jobs_on_cancel(struct kunit *test)
 	rtk_test_sync_ack_state = NULL;
 }
 
+/* Expect @jobs reservations on each counter that is in use. */
+static void rtk_test_expect_jobs(struct kunit *test, struct apple_rtkit *rtk, int jobs)
+{
+	KUNIT_EXPECT_EQ(test, atomic_read(&rtk->m5_saved.jobs),
+			rtk->m5_saved.tracked ? jobs : 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rtk->v27_jobs),
+			IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) ? jobs : 0);
+}
+
+/*
+ * Queueing work that is already pending adds no run, so it must leave no
+ * reservation behind: one left over would keep the receive side from ever
+ * looking drained, one dropped too many would let it look drained early.
+ */
+static void rtk_test_saved_queue_duplicate(struct kunit *test, bool tracked)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	struct rtk_test_sync_ack_hold_state *st;
+	bool started;
+	int i;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	init_completion(&st->started);
+	init_completion(&st->release);
+
+	rtk->m5_saved.tracked = tracked;
+	rtk_test_sync_ack_state = st;
+	INIT_WORK(&rtk->sync_ack_work, rtk_test_sync_ack_block_fn);
+
+	/* The first run is held in its work function, the second stays pending. */
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	started = wait_for_completion_timeout(&st->started, HZ * 5) != 0;
+	KUNIT_EXPECT_TRUE(test, started);
+	rtk_test_expect_jobs(test, rtk, 1);
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	rtk_test_expect_jobs(test, rtk, 2);
+
+	for (i = 0; i < 3; i++) {
+		apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+		rtk_test_expect_jobs(test, rtk, 2);
+	}
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_v27_rx_drained(rtk));
+
+	complete_all(&st->release);
+	flush_workqueue(rtk->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&st->invocations), 2);
+	rtk_test_expect_jobs(test, rtk, 0);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_v27_rx_drained(rtk),
+			IS_ENABLED(CONFIG_APPLE_SOC_SLEEP));
+
+	/* Once idle, the work can be queued and completes as usual. */
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	flush_workqueue(rtk->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&st->invocations), 3);
+	rtk_test_expect_jobs(test, rtk, 0);
+	rtk_test_sync_ack_state = NULL;
+}
+
+static void rtk_test_saved_queue_duplicate_tracked(struct kunit *test)
+{
+	rtk_test_saved_queue_duplicate(test, true);
+}
+
+static void rtk_test_saved_queue_duplicate_untracked(struct kunit *test)
+{
+	rtk_test_saved_queue_duplicate(test, false);
+}
+
+struct rtk_test_blocker {
+	struct work_struct work;
+	struct completion release;
+};
+
+static void rtk_test_blocker_fn(struct work_struct *work)
+{
+	struct rtk_test_blocker *b = container_of(work, struct rtk_test_blocker, work);
+
+	wait_for_completion_timeout(&b->release, HZ * 5);
+}
+
+/* Teardown cancels an acknowledgment that never ran and drops its one reservation. */
+static void rtk_test_detach_balances_saved_jobs(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	struct rtk_test_blocker *b;
+
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	init_completion(&b->release);
+	INIT_WORK(&b->work, rtk_test_blocker_fn);
+
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	spin_lock_init(&ctx->mbox.rx_lock);
+	raw_spin_lock_init(&ctx->mbox.rx_hw_lock);
+	ctx->mbox.cookie = rtk;
+	ctx->mbox.rx = apple_rtkit_rx;
+	rtk->mbox = &ctx->mbox;
+	rtk->m5_saved.tracked = true;
+
+	/* The queue is ordered: the acknowledgment waits behind the blocker. */
+	queue_work(rtk->wq, &b->work);
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	apple_rtkit_saved_queue(rtk, rtk->wq, &rtk->sync_ack_work);
+	KUNIT_EXPECT_TRUE(test, work_pending(&rtk->sync_ack_work));
+	rtk_test_expect_jobs(test, rtk, 1);
+
+	apple_rtkit_detach_rx(rtk);
+	KUNIT_EXPECT_FALSE(test, work_pending(&rtk->sync_ack_work));
+	KUNIT_EXPECT_NULL(test, ctx->mbox.rx);
+	rtk_test_expect_jobs(test, rtk, 0);
+
+	complete(&b->release);
+	flush_workqueue(rtk->wq);
+	rtk_test_expect_jobs(test, rtk, 0);
+}
+
+/* An OSLOG counter a refused sleep took from the mailbox is echoed when the sleep hands it back. */
+static void rtk_test_late_disarm_echoes_oslog(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 counter = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x10;
+	struct apple_mbox_msg msg = { .msg0 = counter, .msg1 = APPLE_RTKIT_EP_OSLOG };
+	struct apple_rtkit_v27_scope *s = kzalloc_obj(*s);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	ctx->mbox.dev = get_device(rtk->dev);
+	ctx->mbox.irq_recv_not_empty = -1;
+	rtk->mbox = &ctx->mbox;
+	rtk->oslog_echo = true;
+
+	/* As apple_rtkit_v27_arm() leaves it, with one message kept. */
+	mutex_lock(&ctx->mbox.lifecycle_lock);
+	s->rtk = rtk;
+	s->held = true;
+	INIT_KFIFO(s->deferred);
+	kfifo_put(&s->deferred, msg);
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_v27_disarm(s, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, counter);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, 0ULL);
+}
+
+/*
+ * The same for the saved scope, whose receive is live again as its work runs: a newer counter
+ * that is owed already keeps its place, and its own echo answers both.
+ */
+static void rtk_test_saved_work_echoes_oslog(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 counter = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x10;
+	struct apple_mbox_msg msg = { .msg0 = counter, .msg1 = APPLE_RTKIT_EP_OSLOG };
+
+	rtk->oslog_echo = true;
+	atomic_set(&rtk->v27_jobs, 2);
+
+	kfifo_put(&rtk->m5_saved.deferred, msg);
+	apple_rtkit_m5_saved_work(&rtk->m5_saved.work);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, counter);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, 0ULL);
+
+	rtk->oslog_owed = counter + 1;
+	kfifo_put(&rtk->m5_saved.deferred, msg);
+	apple_rtkit_m5_saved_work(&rtk->m5_saved.work);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, counter + 1);
+	rtk->oslog_owed = 0;
+	atomic_set(&rtk->v27_jobs, 0);
+}
+
+static void rtk_test_ans_managed_refuse(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u32 ap, iop, status;
+
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	KUNIT_EXPECT_EQ(test, -EIO, apple_rtkit_ans_managed_check(rtk, &ap, &iop, &status));
+	rtk->ans_hold = true;
+	rtk->iop_power_state |= BIT(8);
+	KUNIT_EXPECT_EQ(test, 0, apple_rtkit_ans_check(rtk));
+	KUNIT_EXPECT_EQ(test, -EPROTO, apple_rtkit_ans_managed_check(rtk, &ap, &iop, &status));
+	KUNIT_EXPECT_EQ(test, iop, rtk->iop_power_state);
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->ans_wake = true;
+	KUNIT_EXPECT_EQ(test, -EPROTO, apple_rtkit_ans_managed_check(rtk, &ap, &iop, &status));
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
+}
+
+static void rtk_test_ans_managed_idle_pair(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	unsigned long flags;
+	int first, second, duplicate;
+
+	rtk_test_polled_setup(test, -1);
+	rtk->ans_hold = true;
+	local_irq_save(flags);
+	apple_rtkit_polled_begin(rtk);
+	first = apple_rtkit_ans_managed_request(rtk, true);
+	second = apple_rtkit_ans_managed_request(rtk, false);
+	duplicate = apple_rtkit_ans_managed_request(rtk, false);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_EQ(test, first, 0);
+	KUNIT_EXPECT_EQ(test, second, 0);
+	KUNIT_EXPECT_EQ(test, duplicate, -EPROTO);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 2U);
+}
+
+static void rtk_test_ans_managed_stale(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	unsigned long flags;
+	int ret;
+
+	rtk_test_polled_setup(test, 0);
+	rtk->ans_hold = true;
+	rtk_test_i2a(ctx, 2, APPLE_RTKIT_EP_MGMT,
+		     rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK,
+				   FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE,
+					      APPLE_RTKIT_PWR_STATE_IDLE)));
+	ctx->tx_open_at = 2;
+	local_irq_save(flags);
+	apple_rtkit_polled_begin(rtk);
+	ret = apple_rtkit_ans_managed_request(rtk, true);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_EQ(test, ret, -EPROTO);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 0U);
+}
+
+/* The polls so far, so that a stamp tells which messages had been read by then. */
+static u64 rtk_test_saved_stamp(void)
+{
+	struct rtk_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	return 1 + ctx->n_polls;
+}
+
+/* The saved lane's side of the FIFO above: one message a call, each call a poll. */
+static int rtk_test_saved_recv(struct apple_rtkit *rtk, struct apple_mbox_msg *msg)
+{
+	struct rtk_test_ctx *ctx = rtk->cookie;
+
+	ctx->n_polls++;
+	if (ctx->i2a_next == ctx->n_i2a || ctx->i2a[ctx->i2a_next].at > ctx->n_polls)
+		return 0;
+	*msg = ctx->i2a[ctx->i2a_next++].msg;
+	return 1;
+}
+
+#define RTK_TEST_SAVED_EP	0x20
+#define RTK_TEST_SAVED_EVENT	0x7203010000000018ULL
+#define RTK_TEST_SAVED_EVENT_2	0x7203020000000018ULL
+#define RTK_TEST_SAVED_LOG \
+	(FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE, APPLE_RTKIT_SYSLOG_LOG) | 3)
+
+/*
+ * The firmware: a power request is answered saved_delay polls after the next one, behind what
+ * waits already. With saved_log it logs a word first, and takes the request once that is echoed.
+ */
+static int rtk_test_saved_post(struct apple_rtkit *rtk, struct apple_mbox_msg msg)
+{
+	struct rtk_test_ctx *ctx = rtk->cookie;
+
+	KUNIT_ASSERT_LT(ctx->test, ctx->n_tx, RTK_TEST_MAX_SENT);
+	ctx->tx[ctx->n_tx++] = msg;
+	if (msg.msg1 == APPLE_RTKIT_EP_MGMT) {
+		ctx->saved_state = FIELD_GET(APPLE_RTKIT_MGMT_PWR_STATE, msg.msg0);
+		if (ctx->saved_log)
+			rtk_test_i2a(ctx, ctx->n_polls + 1, APPLE_RTKIT_EP_SYSLOG,
+				     RTK_TEST_SAVED_LOG);
+	} else {
+		ctx->saved_log = false;
+	}
+	if (ctx->saved_log || ctx->saved_silent)
+		return 0;
+	rtk_test_i2a(ctx, ctx->n_polls + 1 + ctx->saved_delay, APPLE_RTKIT_EP_MGMT,
+		     rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK,
+				   FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, ctx->saved_state)));
+	if (ctx->saved_event_behind)
+		rtk_test_i2a(ctx, ctx->n_polls + 1 + ctx->saved_delay, RTK_TEST_SAVED_EP,
+			     RTK_TEST_SAVED_EVENT);
+	return 0;
+}
+
+static struct apple_rtkit *rtk_test_saved_setup(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->m5_saved.active = true;
+	rtk->m5_saved.endpoint = RTK_TEST_SAVED_EP;
+	rtk->m5_saved.stamp = rtk_test_saved_stamp;
+	kunit_activate_static_stub(test, apple_rtkit_m5_saved_recv, rtk_test_saved_recv);
+	kunit_activate_static_stub(test, apple_rtkit_m5_saved_post, rtk_test_saved_post);
+	return rtk;
+}
+
+/* An event read for a reply before AP IDLE is posted. */
+static void rtk_test_saved_take_event(struct kunit *test, struct apple_rtkit *rtk)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+
+	rtk_test_i2a(ctx, ctx->n_polls + 1, RTK_TEST_SAVED_EP, RTK_TEST_SAVED_EVENT);
+	KUNIT_ASSERT_EQ(test, apple_rtkit_m5_saved_poll(rtk), 1);
+	KUNIT_ASSERT_TRUE(test, apple_rtkit_m5_saved_notification_pending(rtk));
+}
+
+/* AP IDLE returns with message @answer of the FIFO and not before, and that is stamped. */
+static void rtk_test_saved_expect_idle(struct kunit *test, struct apple_rtkit *rtk,
+				       unsigned int answer)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	u64 sent = 0, ack = 0;
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_m5_saved_ap_power(rtk, false, &sent, &ack), 0);
+	KUNIT_ASSERT_LT(test, answer, ctx->n_i2a);
+	KUNIT_EXPECT_EQ(test, ctx->i2a[answer].msg.msg1, (u32)APPLE_RTKIT_EP_MGMT);
+	KUNIT_EXPECT_EQ(test, ctx->i2a_next, answer + 1);
+	KUNIT_EXPECT_GE(test, ctx->n_polls, ctx->i2a[answer].at);
+	KUNIT_EXPECT_EQ(test, ack, (u64)1 + ctx->n_polls);
+	KUNIT_EXPECT_NE(test, sent, 0ULL);
+	KUNIT_EXPECT_LT(test, sent, ack);
+	KUNIT_EXPECT_FALSE(test, rtk->m5_saved.ap_pending);
+	KUNIT_EXPECT_EQ(test, rtk->m5_saved.error, 0);
+	KUNIT_EXPECT_EQ(test, rtk->ap_power_state, (unsigned int)APPLE_RTKIT_PWR_STATE_IDLE);
+}
+
+/* No event: the answer is taken, and an event behind it stays in the outbox. */
+static void rtk_test_saved_idle_quiet(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = rtk_test_saved_setup(test);
+
+	ctx->saved_event_behind = true;
+	rtk_test_saved_expect_idle(test, rtk, 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_i2a, 2U);
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_m5_saved_notification_pending(rtk));
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 1U);
+}
+
+/* An event in front of the answer: read past, and kept for its handler. */
+static void rtk_test_saved_idle_event_first(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = rtk_test_saved_setup(test);
+
+	rtk_test_i2a(ctx, 1, RTK_TEST_SAVED_EP, RTK_TEST_SAVED_EVENT);
+	rtk_test_saved_expect_idle(test, rtk, 1);
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_m5_saved_notification_pending(rtk));
+	KUNIT_EXPECT_EQ(test, kfifo_len(&rtk->m5_saved.deferred), 1U);
+
+	/* The wake finds nothing left over. */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_m5_saved_ap_power(rtk, true, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, ctx->i2a_next, ctx->n_i2a);
+	KUNIT_EXPECT_EQ(test, rtk->ap_power_state, (unsigned int)APPLE_RTKIT_PWR_STATE_ON);
+}
+
+/* A second event waits when AP IDLE is posted: it isn't the answer, which comes much later. */
+static void rtk_test_saved_idle_two_events(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = rtk_test_saved_setup(test);
+	struct apple_mbox_msg msg;
+
+	rtk_test_saved_take_event(test, rtk);
+	rtk_test_i2a(ctx, ctx->n_polls, RTK_TEST_SAVED_EP, RTK_TEST_SAVED_EVENT_2);
+	ctx->saved_delay = 100;
+	rtk_test_saved_expect_idle(test, rtk, 2);
+	KUNIT_EXPECT_GT(test, ctx->n_polls, ctx->saved_delay);
+
+	/* Both are there for their handler, in order. */
+	KUNIT_ASSERT_EQ(test, kfifo_len(&rtk->m5_saved.deferred), 2U);
+	KUNIT_ASSERT_EQ(test, kfifo_get(&rtk->m5_saved.deferred, &msg), 1);
+	KUNIT_EXPECT_EQ(test, msg.msg0, RTK_TEST_SAVED_EVENT);
+	KUNIT_ASSERT_EQ(test, kfifo_get(&rtk->m5_saved.deferred, &msg), 1);
+	KUNIT_EXPECT_EQ(test, msg.msg0, RTK_TEST_SAVED_EVENT_2);
+}
+
+/* A log word in front of the answer is echoed, or the answer never comes. */
+static void rtk_test_saved_idle_log_word(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = rtk_test_saved_setup(test);
+
+	ctx->saved_log = true;
+	rtk_test_saved_expect_idle(test, rtk, 1);
+	KUNIT_ASSERT_EQ(test, ctx->n_tx, 2U);
+	rtk_test_expect_tx(test, 0, APPLE_RTKIT_EP_MGMT, rtk_test_ap_idle_request());
+	rtk_test_expect_tx(test, 1, APPLE_RTKIT_EP_SYSLOG, RTK_TEST_SAVED_LOG);
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_m5_saved_notification_pending(rtk));
+}
+
+/* The same with an event taken before. */
+static void rtk_test_saved_idle_event_log_word(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = rtk_test_saved_setup(test);
+
+	rtk_test_saved_take_event(test, rtk);
+	ctx->saved_log = true;
+	rtk_test_saved_expect_idle(test, rtk, 2);
+	KUNIT_ASSERT_EQ(test, ctx->n_tx, 2U);
+	rtk_test_expect_tx(test, 0, APPLE_RTKIT_EP_MGMT, rtk_test_ap_idle_request());
+	rtk_test_expect_tx(test, 1, APPLE_RTKIT_EP_SYSLOG, RTK_TEST_SAVED_LOG);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&rtk->m5_saved.deferred), 1U);
+}
+
+/* Two events and no answer: a failure without a stamp, and the request stays owed. */
+static void rtk_test_saved_idle_timeout(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = rtk_test_saved_setup(test);
+	u64 sent = 0, ack = 0;
+
+	rtk_test_saved_take_event(test, rtk);
+	rtk_test_i2a(ctx, ctx->n_polls, RTK_TEST_SAVED_EP, RTK_TEST_SAVED_EVENT_2);
+	ctx->saved_silent = true;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_m5_saved_ap_power(rtk, false, &sent, &ack), -ETIMEDOUT);
+	KUNIT_EXPECT_NE(test, sent, 0ULL);
+	KUNIT_EXPECT_EQ(test, ack, 0ULL);
+	KUNIT_EXPECT_TRUE(test, rtk->m5_saved.ap_pending);
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
+	KUNIT_CASE(rtk_test_ans_managed_idle_pair),
+	KUNIT_CASE(rtk_test_ans_managed_stale),
+	KUNIT_CASE(rtk_test_ans_managed_refuse),
 	KUNIT_CASE(rtk_test_hello_accepts_supported),
 	KUNIT_CASE(rtk_test_hello_rejects_unsupported),
 	KUNIT_CASE(rtk_test_hello_client_version),
@@ -2499,6 +2944,17 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_polled_end_hands_off),
 	KUNIT_CASE(rtk_test_hold_rx_flushes_sync_ack_without_sync_syslog_ack),
 	KUNIT_CASE(rtk_test_readopt_balances_saved_jobs_on_cancel),
+	KUNIT_CASE(rtk_test_saved_queue_duplicate_tracked),
+	KUNIT_CASE(rtk_test_saved_queue_duplicate_untracked),
+	KUNIT_CASE(rtk_test_detach_balances_saved_jobs),
+	KUNIT_CASE(rtk_test_late_disarm_echoes_oslog),
+	KUNIT_CASE(rtk_test_saved_work_echoes_oslog),
+	KUNIT_CASE(rtk_test_saved_idle_quiet),
+	KUNIT_CASE(rtk_test_saved_idle_event_first),
+	KUNIT_CASE(rtk_test_saved_idle_two_events),
+	KUNIT_CASE(rtk_test_saved_idle_log_word),
+	KUNIT_CASE(rtk_test_saved_idle_event_log_word),
+	KUNIT_CASE(rtk_test_saved_idle_timeout),
 	{}
 };
 

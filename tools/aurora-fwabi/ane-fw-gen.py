@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Generate the ANE firmware build table from drivers/accel/ane/ane-fw-facts.json.
+"""Generate the ANE firmware build table from tools/aurora-fwabi/facts/ane/ane-fw-facts.json.
 
 Each fact entry (SoC, macOS build) gives what iBoot preloads (TEXT and DATA
 sizes, TEXT IOVA; DATA follows TEXT), the TEXT sections the loader fills
@@ -119,7 +119,7 @@ def check(builds, src):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--facts', default=str(ROOT / 'drivers/accel/ane/ane-fw-facts.json'))
+    ap.add_argument('--facts', default=str(ROOT / 'tools/aurora-fwabi/facts/ane/ane-fw-facts.json'))
     ap.add_argument('--check', metavar='FILE')
     a = ap.parse_args()
     builds = load(a.facts)
