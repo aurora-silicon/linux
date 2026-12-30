@@ -26,6 +26,7 @@
 #include "centauri_awdl.h"
 #include "centauri_eht.h"
 #include "centauri_ps.h"
+#include "centauri_stats.h"
 
 #define CR_BASE 0x100000
 #define TR_BASE 0x400000
@@ -1038,34 +1039,6 @@ static void record_stats_reply(struct centauri_wifi *wifi, const u8 *packet,
 	}
 }
 
-struct cen_tlv_hdr {
-	__le16 tag;
-	__le16 length;
-} __packed;
-
-struct cen_sta_info_report {
-	u8 reserved[2];
-	s8 noise_dbm;
-} __packed;
-static_assert(sizeof(struct cen_sta_info_report) == 3);
-
-struct cen_chip_sta_counters {
-	__le32 reserved0[2];
-	__le32 tx_retrans;
-	__le32 tx_fail_retry;
-	__le32 tx_fail_drop;
-	__le32 reserved1[4];
-	__le32 tx_rate_kbps;
-	__le32 reserved2[34];
-	__le32 rx_rate_kbps;
-} __packed;
-static_assert(offsetof(struct cen_chip_sta_counters, tx_retrans) == 0x08);
-static_assert(offsetof(struct cen_chip_sta_counters, tx_fail_retry) == 0x0c);
-static_assert(offsetof(struct cen_chip_sta_counters, tx_fail_drop) == 0x10);
-static_assert(offsetof(struct cen_chip_sta_counters, tx_rate_kbps) == 0x24);
-static_assert(offsetof(struct cen_chip_sta_counters, rx_rate_kbps) == 0xb0);
-static_assert(sizeof(struct cen_chip_sta_counters) == 0xb4);
-
 struct cen_cca_chan_slot {
 	u8 channel;
 	u8 band_flags;
@@ -1135,68 +1108,6 @@ struct cen_fw_version_hdr {
 	__le16 api_minor;
 } __packed;
 static_assert(sizeof(struct cen_fw_version_hdr) == 8);
-
-static const void *cen_find_tlv(const u8 *payload, size_t size, u16 wanted_tag,
-				u16 *out_len)
-{
-	size_t pos = 0;
-
-	while (pos + sizeof(struct cen_tlv_hdr) <= size) {
-		const struct cen_tlv_hdr *hdr = (const void *)(payload + pos);
-		u16 tag = le16_to_cpu(hdr->tag);
-		u16 length = le16_to_cpu(hdr->length);
-
-		if (length > size - pos - sizeof(*hdr))
-			break;
-		if (tag == wanted_tag) {
-			*out_len = length;
-			return payload + pos + sizeof(*hdr);
-		}
-		pos += sizeof(*hdr) + length;
-	}
-	return NULL;
-}
-
-static bool sta_info_noise_read(const u8 *payload, size_t size, s8 *noise)
-{
-	const struct cen_sta_info_report *rep;
-	u16 length;
-
-	rep = cen_find_tlv(payload, size, 0xf908, &length);
-	if (!rep || length < sizeof(*rep))
-		return false;
-	if (rep->noise_dbm < -120 || rep->noise_dbm > -40)
-		return false;
-	*noise = rep->noise_dbm;
-	return true;
-}
-
-static bool chip_sta_counters_read(const u8 *payload, size_t size, u32 *retrans,
-				   u32 *tx_fail, bool *tx_fail_valid,
-				   u32 *tx_rate_kbps, u32 *rx_rate_kbps)
-{
-	const struct cen_chip_sta_counters *cnt;
-	u16 length;
-
-	*tx_fail = 0;
-	*tx_fail_valid = false;
-	*tx_rate_kbps = 0;
-	*rx_rate_kbps = 0;
-	cnt = cen_find_tlv(payload, size, 0xf901, &length);
-	if (!cnt || length < offsetofend(struct cen_chip_sta_counters, tx_retrans))
-		return false;
-	*retrans = le32_to_cpu(cnt->tx_retrans);
-	if (length >= offsetofend(struct cen_chip_sta_counters, tx_fail_drop)) {
-		*tx_fail = le32_to_cpu(cnt->tx_fail_retry) +
-			   le32_to_cpu(cnt->tx_fail_drop);
-		*tx_fail_valid = true;
-	}
-	if (length >= offsetofend(struct cen_chip_sta_counters, tx_rate_kbps))
-		*tx_rate_kbps = le32_to_cpu(cnt->tx_rate_kbps);
-	if (length >= offsetofend(struct cen_chip_sta_counters, rx_rate_kbps))
-		*rx_rate_kbps = le32_to_cpu(cnt->rx_rate_kbps);
-	return true;
-}
 
 static bool cca_survey_read(const u8 *payload, size_t size, u8 primary_chan,
 			    u8 fw_band, u8 bw_primary, bool bw_valid,

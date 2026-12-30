@@ -1702,7 +1702,11 @@ static void centauri_channel_closed_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, centauri_wifi_channel_closed(wifi, 149));
 }
 
+#include "centauri_stats_test.h"
+
 static struct kunit_case centauri_wifi_cases[] = {
+	KUNIT_CASE(centauri_stats_noise_test),
+	KUNIT_CASE(centauri_stats_counters_test),
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
 	KUNIT_CASE(centauri_connect_roam_state_test),
