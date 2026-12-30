@@ -72,6 +72,8 @@ typedef unsigned long long resource_size_t;
 struct list_head { struct list_head *next, *prev; };
 /* The boot census only logs; this test covers admission, not the census. */
 #define apple_pmgr_ps_census_add(ps) ((void)(ps))
+#define apple_pmgr_ps_init_idle_bridge(dev, node, ps, name) ((void)(ps))
+#define apple_pmgr_ps_tune_idle_bridge(ps) ((void)(ps))
 struct device_node {
     struct device_node *parent;
     const char *name, *conflict;
