@@ -13,8 +13,8 @@
 #include <kunit/test.h>
 
 #define T_FW_BASE 0x100000000ULL
-/* Large enough to hold the whole 6070 command area. */
-#define T_IPC_BYTES 0x160000
+/* Leave room for replies after the last 6070 process buffer. */
+#define T_IPC_BYTES (0x78000 + AVE_IPC_PROC_BUFS * 0x10000 + 0x8000)
 /* Bytes past ipc.size kept as a canary: nothing may write there. */
 #define T_CANARY_BYTES SZ_16K
 #define T_CANARY 0xa5
@@ -629,6 +629,10 @@ static void ave_ipc_test_buf_of(struct kunit *test)
 					-EPROTO);
 		}
 		KUNIT_EXPECT_EQ(test, prev_end, (size_t)ave_ipc_command_end(ave));
+		/* The final Process buffer is above bit 31. */
+		ave->unacked = BIT_ULL(AVE_BUF_COUNT - 1);
+		KUNIT_EXPECT_EQ(test, ave->unacked, BIT_ULL(AVE_BUF_COUNT - 1));
+		ave->unacked = 0;
 		KUNIT_EXPECT_EQ(test, ave_ipc_buf_of(ave, 0), -EPROTO);
 		KUNIT_EXPECT_EQ(test, ave_ipc_buf_of(ave, T_FW_BASE - 1), -EPROTO);
 		KUNIT_EXPECT_EQ(test, ave_ipc_buf_of(ave, T_FW_BASE), -EPROTO);

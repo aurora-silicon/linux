@@ -789,7 +789,7 @@ static unsigned int quarantined(void)
  * One session stays open, so the coprocessor never powers off and every
  * session stopped beside it stays quarantined. Starting and stopping
  * another one in the free slot again and again must not keep all their
- * memory: once AVE_MAX_SESSIONS stopped sessions wait for the power loss,
+ * memory: once AVE_STOPPED_LIMIT stopped sessions wait for the power loss,
  * attaching one more is refused before the firmware is given anything.
  * Ending the last session and losing power gives all of it back.
  */
@@ -827,10 +827,10 @@ static void quarantine_churn(void)
 		mutex_unlock(&ave.hw_lock);
 		ave_sess_destroy(&ctx[1]);
 		/* What waits for the power loss stays bounded. */
-		assert(quarantined() <= AVE_MAX_SESSIONS);
+		assert(quarantined() <= AVE_STOPPED_LIMIT);
 	}
-	assert(started == AVE_MAX_SESSIONS - 1 && refused == 8 - started);
-	assert(ave.failed_count == AVE_MAX_SESSIONS && !halts);
+	assert(started == AVE_STOPPED_LIMIT - 1 && refused == 8 - started);
+	assert(ave.failed_count == AVE_STOPPED_LIMIT && !halts);
 
 	/* The last session ends; once the power is gone, everything goes back. */
 	mutex_lock(&ave.hw_lock);
@@ -896,10 +896,10 @@ static void quarantine_no_witness(void)
 		}
 		mutex_unlock(&ave.hw_lock);
 		ave_sess_destroy(&ctx[0]);
-		assert(quarantined() <= AVE_MAX_SESSIONS && !ave_session_count(&ave));
+		assert(quarantined() <= AVE_STOPPED_LIMIT && !ave_session_count(&ave));
 	}
-	assert(started == AVE_MAX_SESSIONS && refused == 8 - started);
-	assert(ave.failed_count == AVE_MAX_SESSIONS && halts == AVE_MAX_SESSIONS);
+	assert(started == AVE_STOPPED_LIMIT && refused == 8 - started);
+	assert(ave.failed_count == AVE_STOPPED_LIMIT && halts == AVE_STOPPED_LIMIT);
 
 	/* Test cleanup only: a proof this firmware never gives. */
 	ave.witness_unusable = false;
@@ -1652,6 +1652,38 @@ int main(void)
 {
 	cpu_dart_filter();
 	quarantine_churn();
+#if AVE_MAX_SESSIONS >= 3
+	{
+		struct ave_variant v = variant;
+		struct ave_fw_layout layout = test_layout;
+		struct ave_ctx third = { .ave = &ave };
+		struct ave_session sess = {};
+
+		init();
+		ave.variant = &v;
+		ave.layout = &layout;
+		ave.sessions[0] = &ctx[0];
+		ave.sessions[1] = &ctx[1];
+		assert(ave_free_session(&ave) == -EBUSY);
+		v.max_sessions = 3;
+		assert(ave_free_session(&ave) == 2);
+		ave.fw_state = AVE_FW_RUNNING;
+		third.sess = &sess;
+		sess.p.codec = AVE_CODEC_HEVC;
+		sess.p.slots = 2;
+		submit_ctx = &third;
+		mutex_lock(&ave.hw_lock);
+		assert(!ave_session_attach(&third));
+		assert(sess.index == 2 && ave.sessions[2] == &third);
+		assert(ave_free_session(&ave) == -EBUSY);
+		ave_session_close(&third, false);
+		assert(ave_free_session(&ave) == 2 && !halts);
+		mutex_unlock(&ave.hw_lock);
+		layout.max_sessions = 1;
+		ave.sessions[1] = NULL;
+		assert(ave_free_session(&ave) == -EBUSY);
+	}
+#endif
 	quarantine_no_witness();
 	dart_audit_before_mailbox();
 	session_lifetime();
