@@ -309,7 +309,8 @@ pub(crate) struct StageAQuiescence {
     pub(crate) quarantined_classic_render: u32,
     pub(crate) quarantined_sksm_comp: u32,
     pub(crate) quarantined_sksm_render: u32,
-    /// Of the quarantined SKSM graphs, those whose context firmware has killed. They stay mapped.
+    /// Of the quarantined SKSM graphs, those whose context firmware has killed. They stay mapped
+    /// until the ASC stops on deep sleep, when `stage_a_park_sksm()` reclaims them.
     pub(crate) settled_sksm: u32,
     pub(crate) held_kills: u32,
     pub(crate) address_space_leaked: bool,
@@ -337,7 +338,8 @@ impl StageAQuiescence {
 
     /// True only when zero active work, nothing unsettled in quarantine, no leaked address
     /// spaces, no active recovery, and live healthy firmware are confirmed (live DRM clients
-    /// and VMs allowed). A settled graph may never leave the quarantine, so it must not refuse.
+    /// and VMs allowed). A settled graph cannot leave quarantine while firmware still runs, so
+    /// it must not refuse deep sleep; `stage_a_park_sksm()` reclaims it once the ASC stops.
     #[inline]
     pub(crate) const fn is_quiescent_live(&self) -> bool {
         self.active_kicks == 0

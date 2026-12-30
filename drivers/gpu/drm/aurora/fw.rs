@@ -90,9 +90,10 @@ pub(crate) use self::classic::{
     ClassicRenderPipe, CLASSIC_RENDER_MAX_PAIRS, WARM_POOL_IDLE, CLASSIC_COMP_MAX_PIPES,
     QuarantineWaiting, ClassicEngineTrack, ClassicTurn, select_unambiguous_fault, ScsBinding,
     classic_long_deadline_ms, MeshAdmission, ClassicClaim, ClassicSubmitGuard, KickGateGuard,
+    reclaim_ready,
 };
 use self::classic::{
-    ClassicCompQuarantine, ClassicRenderQuarantine, reclaim_ready, ClassicRenderPipePool,
+    ClassicCompQuarantine, ClassicRenderQuarantine, ClassicRenderPipePool,
     KICK_GATE_DRAIN_MS,
 };
 #[cfg(CONFIG_KUNIT = "y")]

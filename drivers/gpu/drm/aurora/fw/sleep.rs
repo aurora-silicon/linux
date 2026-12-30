@@ -85,20 +85,36 @@ impl Firmware {
         }
     }
 
-    /// Firmware stopped with these graphs unfit for reuse: kick items unread or the pool not
-    /// settled. Nothing after the restart can tell when they are, so they stay mapped and take
-    /// their slots until the driver stops firmware for good.
-    fn stage_a_hold_quarantine(&self) {
-        let waiting = &self.sksm_quarantine_waiting;
-        for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
-            if waiting.hold(&mut g.held_until_stop) {
-                self.note_quarantine_held(false);
-            }
-        }
-        for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
-            if waiting.hold(&mut g.held_until_stop) {
-                self.note_quarantine_held(true);
-            }
+    /// Reclaims every quarantined SKSM graph after the ASC CPUs have stopped. Because firmware
+    /// will restart fresh from InitData, no stopped core can touch these graphs again; every
+    /// entry takes `QuarantineExit::Free` (`stopped = true`) so QIDs, render slots, quota, DMA,
+    /// and UAT mappings are released instead of leaked across deep sleep.
+    fn stage_a_reclaim_quarantine(&self) {
+        let mut reclaimed = 0usize;
+        reclaim_ready(
+            &self.quarantined_sksm_comp,
+            |_| true,
+            |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(false); }
+                self.sksm_quarantine_waiting.left(g.held_until_stop);
+                crate::queue::SksmComputeGraph::leave_quarantine(g, self, true);
+                reclaimed += 1;
+            },
+        );
+        reclaim_ready(
+            &self.quarantined_sksm_render,
+            |_| true,
+            |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(true); }
+                self.sksm_quarantine_waiting.left(g.held_until_stop);
+                crate::queue::SksmRenderGraph::leave_quarantine(g, self, true);
+                reclaimed += 1;
+            },
+        );
+        let held_kills = core::mem::take(&mut *self.held_kills.lock());
+        drop(held_kills);
+        if reclaimed > 0 {
+            self.progress.notify();
         }
     }
 
@@ -434,7 +450,7 @@ impl Firmware {
         }
         // SAFETY: the provider owns this live primary mailbox and commit stopped its CPU.
         to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
-        self.stage_a_hold_quarantine();
+        self.stage_a_reclaim_quarantine();
         self.clear_idle_fl_slots();
         self.clear_j813_last_fragment();
         self.sksm_wedge.lock().reset();
