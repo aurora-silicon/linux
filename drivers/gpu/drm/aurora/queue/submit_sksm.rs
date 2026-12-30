@@ -1478,7 +1478,13 @@ impl Queue {
         } else {
             None
         };
-        m5_dep_render_join(self.spec.is_m5_family(), &g.render_log, cmd, overlap)
+        m5_dep_render_join(
+            self.spec.is_m5_family(),
+            &g.render_log,
+            self.render_retired(g),
+            cmd,
+            overlap,
+        )
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
