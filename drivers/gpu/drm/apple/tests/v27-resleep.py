@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Run the post-A500 suspend decision with scripted firmware replies on a host."""
+import argparse
 from pathlib import Path
 import os
 import subprocess
@@ -9,6 +10,20 @@ import tempfile
 source = (Path(__file__).resolve().parents[1] / "dcp-v27-sleep.c").read_text()
 start = source.index("int dcp_v27_early_suspend(struct apple_dcp *dcp)\n{")
 body = source[source.index("\n\tunsigned int busy;", start):source.index("\nundo:", start)]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--mutation", choices=("skip-dark-drain", "skip-restart"))
+args = parser.parse_args()
+
+# Change only the extracted driver decision, never the source file.
+mutations = {
+    "skip-dark-drain": ("if (busy && pm_dark_wake_window()) {", "if (0) {"),
+    "skip-restart": ("if (ret || recover) {", "if (ret || (recover && 0)) {"),
+}
+if args.mutation:
+    old, new = mutations[args.mutation]
+    assert body.count(old) == 1, args.mutation
+    body = body.replace(old, new)
+
 # Skip the hardware-specific preconditions. The DCP is closed and A500 succeeded.
 body = body[:body.index("\n\t/*")] + body[body.index("\n\t/* What the firmware sends"):]
 test = r"""
@@ -50,7 +65,7 @@ undo:
         undos++;
         return -EBUSY;
 }
-#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "%s failed\n", #expr); return 1; } } while (0)
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 int main(void)
 {
         dark = 1;
@@ -78,4 +93,4 @@ with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / "resleep"
     subprocess.run([os.getenv("HOSTCC", "cc"), "-Wall", "-Werror", "-x", "c",
                     "-", "-o", binary], input=test, text=True, check=True)
-    subprocess.run([binary], check=True)
+    raise SystemExit(subprocess.run([binary]).returncode)
