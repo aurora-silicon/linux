@@ -1721,6 +1721,10 @@ static void apple_nvme_test_slow_reset(struct work_struct *work)
 	WRITE_ONCE(s->reset_done, true);
 }
 
+static void apple_nvme_test_no_scan(struct work_struct *work)
+{
+}
+
 /* Ends the suspend here: the rest of it needs the coprocessor. */
 static int apple_nvme_test_sleep_disable(struct apple_nvme *anv, bool shutdown)
 {
@@ -1747,6 +1751,7 @@ static void apple_nvme_test_suspend_waits_for_reset(struct kunit *test)
 	s->anv.dev = dev;
 	dev_set_drvdata(dev, &s->anv);
 	INIT_WORK(&s->anv.ctrl.reset_work, apple_nvme_test_slow_reset);
+	INIT_WORK(&s->anv.ctrl.scan_work, apple_nvme_test_no_scan);
 	kunit_activate_static_stub(test, apple_nvme_disable, apple_nvme_test_sleep_disable);
 
 	s->end_state = NVME_CTRL_LIVE;
@@ -1763,6 +1768,98 @@ static void apple_nvme_test_suspend_waits_for_reset(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_suspend(dev), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, s->stopped);
 	flush_work(&s->anv.ctrl.reset_work);
+}
+
+static struct apple_nvme_test_ctx *apple_nvme_test_scan_ctx;
+
+/* As nvme_start_ctrl() does at the end of a reset. */
+static void apple_nvme_test_reset_then_scan(struct work_struct *work)
+{
+	struct nvme_ctrl *ctrl = container_of(work, struct nvme_ctrl, reset_work);
+
+	WRITE_ONCE(ctrl->state, NVME_CTRL_LIVE);
+	queue_work(system_dfl_wq, &ctrl->scan_work);
+}
+
+/* One Identify of the scan, which the controller answers after 100 ms. */
+static void apple_nvme_test_scan(struct work_struct *work)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_scan_ctx;
+	struct request *req;
+
+	req = blk_mq_alloc_request(ctx->admin_q, REQ_OP_DRV_IN, BLK_MQ_REQ_NOWAIT);
+	if (IS_ERR(req))
+		return;
+	req->rq_flags |= RQF_QUIET;
+	req->cmd_flags |= REQ_FAILFAST_DRIVER;
+	req->end_io = apple_nvme_test_end_io;
+	req->end_io_data = ctx;
+	nvme_req(req)->cmd->common.command_id = nvme_cid(req);
+	blk_mq_start_request(req);
+	msleep(100);
+	apple_nvme_test_post(&ctx->anv->adminq, req);
+	apple_nvme_handle_cq(&ctx->anv->adminq, false);
+	wait_for_completion_timeout(&ctx->end_io, HZ);
+}
+
+static bool apple_nvme_test_sleep_wanted(struct apple_nvme *anv)
+{
+	return true;
+}
+
+/*
+ * M4 and later: a deep sleep right after a wake. The scan that the wake's reset
+ * started has an admin command in flight, and no reset cancels it after the
+ * sleep, so it has to end before the queues stop.
+ */
+static void apple_nvme_test_suspend_waits_for_scan(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8142_hw);
+	struct device *dev = kunit_device_register(test, "nvme-apple-scan");
+	void *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	struct apple_nvme *anv = ctx->anv;
+	struct nvme_ctrl *ctrl = &anv->ctrl;
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, init_srcu_struct(&ctrl->srcu), 0);
+	INIT_LIST_HEAD(&ctrl->namespaces);
+	spin_lock_init(&ctrl->lock);
+	init_waitqueue_head(&ctrl->state_wq);
+	mutex_init(&anv->disable_lock);
+	ctrl->admin_q = ctx->admin_q;
+	ctrl->device = dev;
+	ctrl->io_timeout = NVME_IO_TIMEOUT;
+	anv->dev = dev;
+	anv->quarantined = false;
+	/* The controller has taken the shutdown notification at once. */
+	anv->mmio_nvme = (__force void __iomem *)regs;
+	writel(NVME_CSTS_SHST_CMPLT, anv->mmio_nvme + NVME_REG_CSTS);
+	apple_nvme_enable_queue(&anv->adminq);
+	apple_nvme_enable_queue(&anv->ioq);
+	dev_set_drvdata(dev, anv);
+	INIT_WORK(&anv->recovery_work, apple_nvme_test_no_scan);
+	INIT_WORK(&ctrl->reset_work, apple_nvme_test_reset_then_scan);
+	INIT_WORK(&ctrl->scan_work, apple_nvme_test_scan);
+	apple_nvme_test_scan_ctx = ctx;
+	kunit_activate_static_stub(test, apple_nvme_sleep_wanted, apple_nvme_test_sleep_wanted);
+
+	WRITE_ONCE(ctrl->state, NVME_CTRL_RESETTING);
+	queue_work(system_dfl_wq, &ctrl->reset_work);
+	KUNIT_EXPECT_EQ(test, apple_nvme_suspend(dev), 0);
+	KUNIT_EXPECT_TRUE(test, anv->sleep_stop);
+	KUNIT_EXPECT_FALSE(test, apple_nvme_queue_enabled(&anv->adminq));
+	KUNIT_EXPECT_NE_MSG(test, ctx->admin_ended, 0,
+			    "the scan's command was in flight when the queues stopped");
+	flush_work(&ctrl->reset_work);
+	flush_work(&ctrl->scan_work);
+	KUNIT_EXPECT_NE_MSG(test, ctx->admin_ended, 0, "the scan's command never ended");
+
+	nvme_unfreeze(ctrl);
+	nvme_unquiesce_io_queues(ctrl);
+	nvme_unquiesce_admin_queue(ctrl);
+	cleanup_srcu_struct(&ctrl->srcu);
 }
 
 static bool apple_nvme_test_ans_on;
@@ -1805,6 +1902,7 @@ static void apple_nvme_test_refused_sleep_restarts(struct kunit *test)
 	init_waitqueue_head(&s->anv.ctrl.state_wq);
 	dev_set_drvdata(dev, &s->anv);
 	INIT_WORK(&s->anv.ctrl.reset_work, apple_nvme_test_slow_reset);
+	INIT_WORK(&s->anv.ctrl.scan_work, apple_nvme_test_no_scan);
 	WRITE_ONCE(s->anv.ctrl.state, NVME_CTRL_LIVE);
 	s->end_state = NVME_CTRL_LIVE;
 	apple_nvme_test_ans_on = true;
@@ -1888,6 +1986,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_remove_dead_ctrl_work_order),
 	KUNIT_CASE(apple_nvme_test_freeze_once),
 	KUNIT_CASE(apple_nvme_test_suspend_waits_for_reset),
+	KUNIT_CASE(apple_nvme_test_suspend_waits_for_scan),
 	KUNIT_CASE(apple_nvme_test_refused_sleep_restarts),
 	KUNIT_CASE(apple_nvme_test_remove_ioq_no_tag),
 	{}
