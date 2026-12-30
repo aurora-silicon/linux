@@ -47,6 +47,15 @@ def main():
         'replay-lost-tunnel': ('if (tb_tunnel_is_invalid(tunnel)) {', 'if (false) {'),
         'hide-lost-pci': ('*host_pci_lost = true;', '(void)host_pci_lost;'),
         'lost-router-topology': ('if (wake && port->remote->sw->is_unplugged)', 'if (false)'),
+        'fail-on-left-router': ('tb_cio_retire_gone(tb->root_switch) <= 0)', 'true)'),
+        'retire-answering-router': ('if (ret == -ENOTCONN || ret == -ETIMEDOUT) {',
+                                    'if (!ret || ret == -ENOTCONN || ret == -ETIMEDOUT) {'),
+        'retire-on-local-error': ('if (ret == -ENOTCONN || ret == -ETIMEDOUT) {', 'if (ret) {'),
+        'retry-on-local-error': ('tb_cio_retire_gone(tb->root_switch) <= 0)',
+                                 '!tb_cio_retire_gone(tb->root_switch))'),
+        'retire-behind-dead-host': ('tb_sw_read(tb->root_switch, &id, TB_CFG_SWITCH, 0, 1) ||',
+                                    'tb_sw_read(tb->root_switch, &id, TB_CFG_SWITCH, 0, 1) > 0 ||'),
+        'retire-in-unwind': ('if (!host_pci_lost ||\n', 'if (false ||\n'),
         'restart-needs-saved-state': ('restarted = tcm->cio_host_slept;',
                                       'restarted = tcm->cio_router.valid;'),
         'unwind-unsaved-sleep': ('tb_warn(tb, "CIO router state not saved: %d\\n", ret);',
@@ -78,6 +87,9 @@ def main():
                                 '\t\tif (port->xdomain == xd)\n\t\t\tport->xdomain = NULL;\n'),
         'unconfigure-iterated-port': ('tb_port_unconfigure_xdomain(holder);',
                                       'tb_port_unconfigure_xdomain(port);'),
+        'retire-gone-unplugs-twice': (
+            '\t\t\ttb_cio_mark_unplugged(peer);\n',
+            '\t\t\ttb_sw_set_unplugged(peer);\n'),
     }
     variants = {'real': unit}
     for name, (old, new) in mutations.items():

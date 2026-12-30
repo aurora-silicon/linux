@@ -4967,6 +4967,15 @@ void afk_pause_rx(struct apple_dcp_afkep *ep)
 		flush_workqueue(ep->tx_wq);
 }
 
+static bool afk_pause_rx_workers_busy_locked(struct apple_dcp_afkep *ep)
+{
+	/* Pairs with release decrements in RX and compact reply workers. */
+	return ep->rx_admitted || ep->tx_active ||
+	       atomic_read_acquire(&ep->sleep_jobs) ||
+	       ep->compact_rx.received ||
+	       work_busy(&ep->service_work);
+}
+
 int afk_pause_rx_check(struct apple_dcp_afkep *ep)
 {
 	unsigned long flags;
@@ -4976,13 +4985,53 @@ int afk_pause_rx_check(struct apple_dcp_afkep *ep)
 		return 0;
 
 	spin_lock_irqsave(&ep->lock, flags);
-	/* Pairs with release decrements in RX and compact reply workers. */
-	busy = ep->late_rx || ep->rx_count || ep->tx_active ||
-	       atomic_read_acquire(&ep->sleep_jobs) ||
-	       ep->compact_rx.received ||
-	       work_busy(&ep->service_work);
+	busy = ep->late_rx || ep->rx_count ||
+	       afk_pause_rx_workers_busy_locked(ep);
 	spin_unlock_irqrestore(&ep->lock, flags);
 	return busy ? -EBUSY : 0;
+}
+
+int afk_pause_rx_quiescent(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	bool busy;
+
+	if (IS_ERR_OR_NULL(ep))
+		return 0;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	busy = ep->rx_failed || afk_pause_rx_workers_busy_locked(ep);
+	for (u32 i = ep->rx_admitted; !busy && i < ep->rx_count; i++) {
+		u64 msg = ep->rx_ring[(ep->rx_head + i) % ARRAY_SIZE(ep->rx_ring)];
+
+		if (FIELD_GET(RBEP_TYPE, msg) != RBEP_RECV)
+			busy = true;
+	}
+	spin_unlock_irqrestore(&ep->lock, flags);
+	return busy ? -EBUSY : 0;
+}
+
+void afk_discard_rx_ring(struct apple_dcp_afkep *ep)
+{
+	u32 rptr, wptr;
+
+	if (IS_ERR_OR_NULL(ep))
+		return;
+
+	if (!ep->rxbfr.ready || !ep->rxbfr.rptr || !ep->rxbfr.wptr)
+		return;
+
+	rptr = le32_to_cpu(READ_ONCE(*ep->rxbfr.rptr));
+	wptr = le32_to_cpu(READ_ONCE(*ep->rxbfr.wptr));
+	if (!afk_ring_ptrs_valid(rptr, wptr, ep->rxbfr.bufsz, ep->rxbfr.stride))
+		return;
+
+	if (rptr == wptr)
+		return;
+
+	dma_rmb();
+	WRITE_ONCE(*ep->rxbfr.rptr, cpu_to_le32(wptr));
+	dma_wmb();
 }
 
 void afk_compact_rx_reset(struct apple_dcp_afkep *ep)

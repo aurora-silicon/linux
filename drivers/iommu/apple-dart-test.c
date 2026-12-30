@@ -1698,6 +1698,38 @@ static u32 apple_dart_test_slice(struct apple_dart *dart)
 	return value;
 }
 
+/*
+ * A CIO DART removed by its host, which then powers its domain down: the clock
+ * protection a wake set is cleared, one that is off stays off.
+ */
+static void apple_dart_test_cio_release(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_host_dart(test);
+	struct apple_dart_cio *s;
+
+	/* No slice of its own to release. */
+	apple_dart_cio_release(dart);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_slice(dart), 0x12U);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dart = dart;
+	s->gapf = dart->ps_prot;
+	s->slice = APPLE_DART_TEST_PS_SLICE;
+	dart->cio = s;
+
+	/* Off, as before the first sleep: left alone. */
+	regmap_write(dart->ps_prot, APPLE_PS_PROT_SLICE(s->slice), 0x2);
+	apple_dart_cio_release(dart);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_slice(dart), 0x2U);
+
+	/* On, as a wake leaves it. */
+	KUNIT_ASSERT_EQ(test, apple_dart_cio_gapf(s, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_slice(dart), 0x12U);
+	apple_dart_cio_release(dart);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_slice(dart), 0x2U);
+}
+
 static void apple_dart_test_host_power_cycle(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_host_dart(test);
@@ -3772,6 +3804,30 @@ static void apple_dart_test_mtp_narrow_validation(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_dart_mtp_region_valid(dart, 0x100fffe8000ULL, 0x4000));
 	KUNIT_EXPECT_TRUE(test, apple_dart_mtp_region_valid(dart, 0x100fffec000ULL, 0x4000));
 
+	/* Stream binding validation: stream 0 required, remap targets must be bound. */
+	{
+		DECLARE_BITMAP(dt_sids, DART_MAX_STREAMS) = {};
+
+		dart->num_streams = 16;
+		/* Stale J713 DTB: binds stream 1 without stream 0 -> refuse narrowing. */
+		__set_bit(1, dt_sids);
+		KUNIT_EXPECT_FALSE(test, apple_dart_mtp_streams_valid(dart, dt_sids));
+
+		/* Updated T8132/T604x DTB: stream 0 bound, streams 1..3 remapped to 0 -> allow. */
+		bitmap_zero(dt_sids, DART_MAX_STREAMS);
+		__set_bit(0, dt_sids);
+		for (unsigned int s = 1; s <= 3; s++) {
+			__set_bit(s, dart->remapped);
+			dart->remap_target[s] = 0;
+		}
+		KUNIT_EXPECT_TRUE(test, apple_dart_mtp_streams_valid(dart, dt_sids));
+
+		/* Remap pointing to an unbound stream must be refused. */
+		dart->remap_target[3] = 2;
+		KUNIT_EXPECT_FALSE(test, apple_dart_mtp_streams_valid(dart, dt_sids));
+		bitmap_zero(dart->remapped, DART_MAX_STREAMS);
+	}
+
 	/* Unaligned, zero-size, out-of-window, non-zero offset, or too narrow IAS refused. */
 	KUNIT_EXPECT_FALSE(test, apple_dart_mtp_region_valid(dart, 0x100fffe0000ULL, 0));
 	KUNIT_EXPECT_FALSE(test, apple_dart_mtp_region_valid(dart, 0x100fffe1000ULL, 0x4000));
@@ -3927,6 +3983,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_mtp_narrow_validation),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
+	KUNIT_CASE(apple_dart_test_cio_release),
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
 	KUNIT_CASE(apple_dart_test_host_power_lost),
 	KUNIT_CASE(apple_dart_test_host_power_refused),
