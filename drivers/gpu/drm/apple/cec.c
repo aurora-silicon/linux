@@ -107,7 +107,7 @@ static int dcp_cec_call(struct apple_epic_service *srv, u32 cmd,
 
 	dcp = srv->ep->dcp;
 	if (!dcp || READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
-	    READ_ONCE(dcp->sleep_v27_closed))
+	    READ_ONCE(dcp->sleep_v27_closed) || READ_ONCE(dcp->s2r_fw_down))
 		return -ESHUTDOWN;
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

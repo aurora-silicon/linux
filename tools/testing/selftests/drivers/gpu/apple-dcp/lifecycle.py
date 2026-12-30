@@ -1205,7 +1205,15 @@ static bool iomfb_present_lost(struct apple_dcp *d, bool poweroff)
 	watchdog_keeps++;
 	return true;
 }
-static bool _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; return true; }
+static int hpd_after_poweroff = -2;
+static bool _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged)
+{
+ (void)pipe_unplugged;
+ poweroffs++;
+ if (hpd_after_poweroff != -2 && d->hdmi_hpd)
+  *(int *)d->hdmi_hpd = hpd_after_poweroff;
+ return true;
+}
 static void dcp_fabric_pmp_crtc_off(struct apple_dcp *d, bool stop_confirmed) { (void)d; (void)stop_confirmed; }
 static void reinit_completion(struct completion *c) { c->done = 0; }
 static bool dptx_service_available(struct dptx_port *p) { return p->available; }
@@ -1246,6 +1254,7 @@ static void init(u64 released, u64 claimed)
  connector.connected = true;
  poweroffs = dpms_offs = hpd_drops = disconnects = retries = av_disconnects = 0;
  present_in_flight = false; watchdog_keeps = idle_kicks = 0;
+ hpd_after_poweroff = -2;
 }
 int main(void)
 {
@@ -1305,7 +1314,9 @@ int main(void)
  /* An HDMI unplug can precede CRTC shutdown. Rearm idle only after
   * releasing DPTX, with a confirmed low HPD and runtime idle enabled.
   * When a present is in flight, keep the swap watchdog only when HPD is
-  * confirmed low (0); high (1) and read errors (-1) still cancel it. */
+  * confirmed low (0); high (1) and read errors (-1) still cancel it.
+  * When HPD is confirmed high on an unborrowed fixed HDMI port, route
+  * through dcp_dpms_power_off() so capable external DCPs power down. */
  for (int enabled = 0; enabled <= 1; enabled++) {
   for (int hpd = -1; hpd <= 1; hpd++) {
    init(0, 0);
@@ -1319,7 +1330,32 @@ int main(void)
    assert(idle_kicks == (enabled && hpd == 0));
    assert(watchdog_keeps == (hpd == 0));
    assert(dcp.swap_watchdog_wq.pending == (hpd == 0));
+   assert(dpms_offs == (hpd > 0));
   }
+ }
+ /* A hybrid pipeline currently borrowed by a Type-C route skips HDMI DPMS power-off. */
+ {
+  int hpd = 1;
+  init(0, 0);
+  dcp.typec_output = false;
+  dcp.hdmi_hpd = &hpd;
+  dcp.active_typec_route = (void *)1;
+  dcp_poweroff(&pdev);
+  assert(poweroffs == 1 && disconnects == 0 && dpms_offs == 0);
+ }
+ /* Low HPD on entry keeps the swap watchdog; a high bounce during _dcp_poweroff()
+  * must not enter DPMS power-off and cancel it. */
+ {
+  int hpd = 0;
+  init(0, 0);
+  dcp.typec_output = false;
+  dcp.hdmi_hpd = &hpd;
+  dcp.swap_watchdog_wq.pending = true;
+  present_in_flight = true;
+  hpd_after_poweroff = 1;
+  dcp_poweroff(&pdev);
+  assert(poweroffs == 1 && disconnects == 0 && dpms_offs == 0);
+  assert(watchdog_keeps == 1 && dcp.swap_watchdog_wq.pending);
  }
  puts("stale CRTC power-off ownership passed");
  return 0;

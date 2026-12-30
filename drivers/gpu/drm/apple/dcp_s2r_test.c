@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by dcp.c to verify DART wake ordering on s2r_disp_dart_with_dcp pipelines. */
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_state_helper.h>
+#include <drm/drm_atomic_uapi.h>
+#include <drm/drm_kunit_helpers.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_modeset_helper_vtables.h>
 #include <kunit/of.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
@@ -2328,7 +2334,1181 @@ static void dcp_s2r_t8103_13_5_dpms_unbind(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
 }
 
+struct dcp_s2r_ext_hdmi_dpms_ctx {
+	struct apple_dcp *dcp;
+	struct device dev;
+	struct device dcp_dart;
+	struct device disp_dart;
+	struct device_node node;
+	struct property power_prop;
+	struct apple_connector connector;
+	struct platform_device pdev;
+	u32 coproc_regs[0x50 / sizeof(u32)];
+	int hpd_level;
+	unsigned int hpd_low_reads;
+	int hpd_after_low;
+	int disconnect_ret;
+	int a500_ret;
+	int rtkit_stop_ret;
+	int streams_off_ret;
+	int domains_off_ret;
+	int dptx_connect_ret;
+	bool audio_dma_busy;
+	bool crash_on_hpd_delay;
+	bool pipe_powered;
+	bool last_quiesce_flush_hotplug;
+	bool dptx_connect_saw_poweron_hpd;
+	unsigned int poweroff_calls;
+	unsigned int poweron_calls;
+	unsigned int hpd_reads;
+	unsigned int wake_hpd_delay_calls;
+	unsigned int wake_hpd_waited_ms;
+	unsigned int refresh_hotplug_calls;
+	unsigned int disable_work_calls;
+	unsigned int enable_work_calls;
+	unsigned int irq_disable_calls;
+	unsigned int irq_enable_calls;
+	unsigned int irq_unmask_calls;
+	unsigned int dptx_settle_calls;
+	unsigned int disconnect_calls;
+	unsigned int quiesce_calls;
+	unsigned int dcp_dart_dark_on;
+	unsigned int dcp_dart_dark_off;
+	unsigned int disp_dart_dark_on;
+	unsigned int disp_dart_dark_off;
+	unsigned int a500_calls;
+	unsigned int rtkit_stop_calls;
+	unsigned int idle_undo_calls;
+	unsigned int streams_off_calls;
+	unsigned int streams_on_calls;
+	unsigned int domains_off_calls;
+	unsigned int domains_on_calls;
+	unsigned int rtkit_wake_cycled_calls;
+	unsigned int rtkit_wake_sleep_calls;
+	unsigned int reinit_hdmi_calls;
+	unsigned int dptx_connect_calls;
+	unsigned int wait_hpd_ready_calls;
+	unsigned int disconnected_hpd_calls;
+	unsigned int put_darts_calls;
+};
+
+static struct dcp_s2r_ext_hdmi_dpms_ctx *
+dcp_s2r_ext_hdmi_dpms_current(struct kunit **out_test)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	if (out_test)
+		*out_test = test;
+	return test ? test->priv : NULL;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_noop_work(struct work_struct *work)
+{
+}
+
+static bool dcp_s2r_ext_hdmi_dpms_stub_poweroff(struct apple_dcp *dcp,
+						bool pipe_unplugged)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->poweroff_calls++;
+	ctx->pipe_powered = false;
+	return true;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_poweron(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->poweron_calls++;
+	ctx->pipe_powered = true;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_hpd(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->hpd_reads++;
+	if (ctx->hpd_low_reads) {
+		ctx->hpd_low_reads--;
+		if (!ctx->hpd_low_reads)
+			ctx->hpd_level = ctx->hpd_after_low;
+		return 0;
+	}
+	return ctx->hpd_level;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_wake_hpd_delay(unsigned int ms)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->wake_hpd_delay_calls++;
+	ctx->wake_hpd_waited_ms += ms;
+	if (ctx->crash_on_hpd_delay)
+		WRITE_ONCE(ctx->dcp->crashed, true);
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_refresh_hotplug(struct apple_connector *con)
+{
+	struct kunit *test;
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, con, &ctx->connector);
+	ctx->refresh_hotplug_calls++;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_disable_work(struct apple_dcp *dcp,
+						    bool release_cable,
+						    bool sync_peer_recall)
+{
+	struct kunit *test;
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(&test);
+
+	KUNIT_EXPECT_FALSE(test, release_cable);
+	KUNIT_EXPECT_FALSE(test, sync_peer_recall);
+	ctx->disable_work_calls++;
+	WRITE_ONCE(dcp->typec_work_enabled, false);
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_enable_work(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->enable_work_calls++;
+	WRITE_ONCE(dcp->typec_work_enabled, true);
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_irq_disable(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
+		ctx->irq_disable_calls++;
+		dcp->s2r_hdmi_irq_disabled = true;
+	}
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_irq_enable(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled) {
+		ctx->irq_enable_calls++;
+		dcp->s2r_hdmi_irq_disabled = false;
+	}
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_irq_unmask(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled) {
+		ctx->irq_unmask_calls++;
+		dcp->s2r_hdmi_irq_disabled = false;
+	}
+}
+
+static bool dcp_s2r_ext_hdmi_dpms_stub_audio_busy(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	return ctx->audio_dma_busy;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_pmc_preflight(struct apple_dcp *dcp)
+{
+	return 0;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_dptx_settle(struct apple_dcp *dcp,
+						   ktime_t deadline,
+						   const char *when)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->dptx_settle_calls++;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_disconnect(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->disconnect_calls++;
+	return ctx->disconnect_ret;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_quiesce(struct apple_dcp *dcp,
+					       bool flush_hotplug)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->quiesce_calls++;
+	ctx->last_quiesce_flush_hotplug = flush_hotplug;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_find_darts(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	dcp->s2r_dcp_dart = &ctx->dcp_dart;
+	dcp->s2r_disp_dart = &ctx->disp_dart;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_put_darts(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->put_darts_calls++;
+	dcp->s2r_dcp_dart = NULL;
+	dcp->s2r_disp_dart = NULL;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_power_dark(struct device *dev, bool dark)
+{
+	struct kunit *test;
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(&test);
+
+	if (dev == &ctx->dcp_dart) {
+		if (dark)
+			ctx->dcp_dart_dark_on++;
+		else
+			ctx->dcp_dart_dark_off++;
+	} else {
+		KUNIT_EXPECT_PTR_EQ(test, dev, &ctx->disp_dart);
+		if (dark)
+			ctx->disp_dart_dark_on++;
+		else
+			ctx->disp_dart_dark_off++;
+	}
+	return 0;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_500(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->a500_calls++;
+	return ctx->a500_ret;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_rtkit_stop(struct apple_dcp *dcp,
+						 void __iomem *control)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->rtkit_stop_calls++;
+	if (!ctx->rtkit_stop_ret)
+		writel(0, control);
+	return ctx->rtkit_stop_ret;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_idle_undo(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->idle_undo_calls++;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_streams(struct device *dev, u32 streams,
+					      bool on, bool flush)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	if (on) {
+		ctx->streams_on_calls++;
+		return 0;
+	}
+	ctx->streams_off_calls++;
+	return ctx->streams_off_ret;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_gapf_ready(struct device *dev)
+{
+	return 0;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_domains_off(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->domains_off_calls++;
+	if (ctx->domains_off_ret)
+		return ctx->domains_off_ret;
+	dcp->s2r_domains_up = false;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	return 0;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_domains_on(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->domains_on_calls++;
+	dcp->s2r_domains_up = true;
+	dcp->ext_idle_domains_off = false;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	return 0;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_rtkit_wake(struct apple_dcp *dcp,
+						 void __iomem *control,
+						 bool cycled)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	if (cycled)
+		ctx->rtkit_wake_cycled_calls++;
+	else
+		ctx->rtkit_wake_sleep_calls++;
+	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	return 0;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_reinit_hdmi(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->reinit_hdmi_calls++;
+}
+
+static int dcp_s2r_ext_hdmi_dpms_stub_dptx_connect(struct apple_dcp *dcp, u32 port)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->dptx_connect_calls++;
+	ctx->dptx_connect_saw_poweron_hpd = READ_ONCE(dcp->typec_poweron_hpd);
+	return ctx->dptx_connect_ret;
+}
+
+static unsigned long dcp_s2r_ext_hdmi_dpms_stub_wait_hpd(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->wait_hpd_ready_calls++;
+	return 1;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_disconnected(struct apple_connector *con)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->disconnected_hpd_calls++;
+	dcp_mode_invalidate(&ctx->dcp->mode_state);
+	WRITE_ONCE(con->connected, false);
+}
+
+static struct dcp_s2r_ext_hdmi_dpms_ctx *
+dcp_s2r_ext_hdmi_dpms_setup(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx =
+		kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct apple_dcp *dcp;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	ctx->dcp = dcp;
+	ctx->hpd_level = 1;
+	ctx->pipe_powered = true;
+
+	ctx->power_prop.name = "apple,display-power";
+	ctx->node.name = "dcpext0";
+	ctx->node.full_name = "dcpext0";
+	ctx->node.properties = &ctx->power_prop;
+	ctx->dev.init_name = "dcp-hdmi-dpms-test";
+	ctx->dev.of_node = &ctx->node;
+	ctx->dev.driver = &apple_platform_driver.driver;
+	dev_set_drvdata(&ctx->dev, dcp);
+	ctx->dcp_dart.init_name = "dcp-hdmi-dpms-dcp-dart";
+	ctx->disp_dart.init_name = "dcp-hdmi-dpms-disp-dart";
+
+	dcp->dev = &ctx->dev;
+	dcp->hw = apple_dcp_hw_t8132_dcpext_v27;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->s2r_dt_layout_ok = true;
+	dcp->s2r_dt_layout = dcp_s2r_t8140;
+	dcp->rtk = (struct apple_rtkit *)1;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	dcp->hdmi_hpd_irq = 42;
+	dcp->hdmi_off_ready = true;
+	dcp->connector = &ctx->connector;
+	dcp->fixed_connector = &ctx->connector;
+	dcp->ext_idle_initialized = true;
+	dcp->ext_idle_state = DCP_EXT_IDLE_ON;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	dcp->typec_work_enabled = true;
+
+	spin_lock_init(&dcp->mode_state.lock);
+	spin_lock_init(&dcp->hdr.lock);
+	spin_lock_init(&dcp->v27_idle_lock);
+	mutex_init(&dcp->hdmi_off_lock);
+	mutex_init(&dcp->ext_idle_lock);
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->dcpavserv.lock);
+	mutex_init(&dcp->iomfb.lock);
+	mutex_init(&dcp->s2r_prewarm_lock);
+	INIT_LIST_HEAD(&dcp->iomfb.pending);
+	INIT_WORK(&dcp->s2r_prewarm_work, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_DELAYED_WORK(&dcp->dpms_ext_wq, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_DELAYED_WORK(&dcp->hdmi_off_unplug_wq, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_DELAYED_WORK(&dcp->v27_idle_cache_work, dcp_s2r_ext_hdmi_dpms_noop_work);
+	init_waitqueue_head(&dcp->channels_idle_wq);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	complete_all(&dcp->typec_iomfb_hpd_ready);
+	platform_set_drvdata(&ctx->pdev, dcp);
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, _dcp_poweroff,
+				   dcp_s2r_ext_hdmi_dpms_stub_poweroff);
+	kunit_activate_static_stub(test, _dcp_poweron,
+				   dcp_s2r_ext_hdmi_dpms_stub_poweron);
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level,
+				   dcp_s2r_ext_hdmi_dpms_stub_hpd);
+	kunit_activate_static_stub(test, dcp_disable_typec_work_opts,
+				   dcp_s2r_ext_hdmi_dpms_stub_disable_work);
+	kunit_activate_static_stub(test, dcp_enable_typec_work,
+				   dcp_s2r_ext_hdmi_dpms_stub_enable_work);
+	kunit_activate_static_stub(test, dcp_s2r_hdmi_irq_disable,
+				   dcp_s2r_ext_hdmi_dpms_stub_irq_disable);
+	kunit_activate_static_stub(test, dcp_s2r_hdmi_irq_enable,
+				   dcp_s2r_ext_hdmi_dpms_stub_irq_enable);
+	kunit_activate_static_stub(test, dcp_s2r_hdmi_irq_unmask,
+				   dcp_s2r_ext_hdmi_dpms_stub_irq_unmask);
+	kunit_activate_static_stub(test, dcp_audio_dma_busy,
+				   dcp_s2r_ext_hdmi_dpms_stub_audio_busy);
+	kunit_activate_static_stub(test, dcp_s2r_pmc_preflight,
+				   dcp_s2r_ext_hdmi_dpms_stub_pmc_preflight);
+	kunit_activate_static_stub(test, dcp_s2r_ext_dptx_settle,
+				   dcp_s2r_ext_hdmi_dpms_stub_dptx_settle);
+	kunit_activate_static_stub(test, dcp_s2r_ext_disconnect,
+				   dcp_s2r_ext_hdmi_dpms_stub_disconnect);
+	kunit_activate_static_stub(test, dcp_s2r_ext_quiesce_endpoints_opts,
+				   dcp_s2r_ext_hdmi_dpms_stub_quiesce);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts,
+				   dcp_s2r_ext_hdmi_dpms_stub_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts,
+				   dcp_s2r_ext_hdmi_dpms_stub_put_darts);
+	kunit_activate_static_stub(test, dcp_s2r_dart_power_dark,
+				   dcp_s2r_ext_hdmi_dpms_stub_power_dark);
+	kunit_activate_static_stub(test, dcp_s2r_500,
+				   dcp_s2r_ext_hdmi_dpms_stub_500);
+	kunit_activate_static_stub(test, dcp_s2r_ext_rtkit_sleep_stop,
+				   dcp_s2r_ext_hdmi_dpms_stub_rtkit_stop);
+	kunit_activate_static_stub(test, dcp_s2r_idle_undo,
+				   dcp_s2r_ext_hdmi_dpms_stub_idle_undo);
+	kunit_activate_static_stub(test, dcp_s2r_dart_display_streams,
+				   dcp_s2r_ext_hdmi_dpms_stub_streams);
+	kunit_activate_static_stub(test, dcp_s2r_dart_gapf_ready,
+				   dcp_s2r_ext_hdmi_dpms_stub_gapf_ready);
+	kunit_activate_static_stub(test, dcp_s2r_ext_domains_off,
+				   dcp_s2r_ext_hdmi_dpms_stub_domains_off);
+	kunit_activate_static_stub(test, dcp_s2r_ext_domains_on,
+				   dcp_s2r_ext_hdmi_dpms_stub_domains_on);
+	kunit_activate_static_stub(test, dcp_s2r_ext_rtkit_wake,
+				   dcp_s2r_ext_hdmi_dpms_stub_rtkit_wake);
+	kunit_activate_static_stub(test, dcp_ext_dpms_reinit_hdmi,
+				   dcp_s2r_ext_hdmi_dpms_stub_reinit_hdmi);
+	kunit_activate_static_stub(test, dcp_dptx_connect,
+				   dcp_s2r_ext_hdmi_dpms_stub_dptx_connect);
+	kunit_activate_static_stub(test, dcp_wait_hdmi_hpd_ready,
+				   dcp_s2r_ext_hdmi_dpms_stub_wait_hpd);
+	kunit_activate_static_stub(test, dcp_hdmi_wake_hpd_delay,
+				   dcp_s2r_ext_hdmi_dpms_stub_wake_hpd_delay);
+	kunit_activate_static_stub(test, dcp_queue_hotplug_refresh,
+				   dcp_s2r_ext_hdmi_dpms_stub_refresh_hotplug);
+	kunit_activate_static_stub(test, disconnected_hpd_event,
+				   dcp_s2r_ext_hdmi_dpms_stub_disconnected);
+
+	return ctx;
+}
+
+/*
+ * Connected fixed-HDMI external DCP (e.g. J773g T8132 fw 27.2): DPMS off must
+ * stop the firmware and lower display domains without flushing hotplug_wq under
+ * mode_config.mutex; DPMS on must warm-restart, reinit HDMI, reconnect DPTX,
+ * wait for IOMFB hotplug readiness, re-enable HPD IRQ, and power on IOMFB.
+ */
+static void dcp_s2r_ext_hdmi_dpms_power_down_and_wake(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp_poweroff(&ctx->pdev);
+
+	KUNIT_EXPECT_EQ(test, ctx->poweroff_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->disable_work_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_disable_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->dptx_settle_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->disconnect_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->quiesce_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->last_quiesce_flush_hotplug);
+	KUNIT_EXPECT_EQ(test, ctx->disp_dart_dark_on, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcp_dart_dark_on, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->streams_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->domains_off_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->hdmi_dpms_disconnected));
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_domains_off);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_power, DCP_EXT_POWER_OFF);
+	KUNIT_EXPECT_TRUE(test, dcp->iomfb.presentation_paused);
+	KUNIT_EXPECT_FALSE(test, completion_done(&dcp->typec_iomfb_hpd_ready));
+
+	dcp->dcpavserv.edid_failures = DCPAVSERV_EDID_RETRIES;
+	KUNIT_ASSERT_EQ(test, dcp_poweron(&ctx->pdev), 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->domains_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->disp_dart_dark_off, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->streams_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_wake_cycled_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->enable_work_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->reinit_hdmi_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->wake_hpd_delay_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->dptx_connect_saw_poweron_hpd);
+	KUNIT_EXPECT_EQ(test, ctx->wait_hpd_ready_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_poweron_hpd));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->connector.edid_invalidation_pending));
+	KUNIT_EXPECT_EQ(test, dcp->dcpavserv.edid_failures, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->refresh_hotplug_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->hdmi_dpms_disconnected));
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+}
+
+/*
+ * Transient low-HPD blink on wake: a display or converter that drops HPD for
+ * about a second around standby or power-up must not report an unplug when HPD
+ * rises within DCP_HDMI_OFF_UNPLUG_MS; it must reconnect cleanly and refresh
+ * the connector metadata.
+ */
+static void dcp_s2r_ext_hdmi_dpms_transient_low_hpd_on_wake(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_ASSERT_TRUE(test, dcp->dpms_powered_off);
+
+	ctx->hpd_reads = 0;
+	ctx->hpd_low_reads = 20;
+	ctx->hpd_after_low = 1;
+	KUNIT_ASSERT_EQ(test, dcp_poweron(&ctx->pdev), 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->disconnected_hpd_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->wake_hpd_waited_ms, 20U * DCP_HDMI_WAKE_HPD_POLL_MS);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_reads, 21U);
+	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->dptx_connect_saw_poweron_hpd);
+	KUNIT_EXPECT_EQ(test, ctx->wait_hpd_ready_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_poweron_hpd));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->connector.edid_invalidation_pending));
+	KUNIT_EXPECT_EQ(test, ctx->refresh_hotplug_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->hdmi_dpms_disconnected));
+}
+
+/*
+ * HDMI unplugged while DPMS-powered-off: DPMS on must wake the firmware, wait
+ * through DCP_HDMI_OFF_UNPLUG_MS with HPD staying low, report
+ * disconnected_hpd_event(), re-enable HPD IRQ, skip DPTX connect, and still
+ * power on IOMFB so the active CRTC is never left on an unpowered pipe. A
+ * subsequent CRTC power-off balances _dcp_poweroff(), while a crash during the
+ * wake HPD wait still aborts before _dcp_poweron().
+ */
+static void dcp_s2r_ext_hdmi_dpms_unplugged_on_wake(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	WRITE_ONCE(dcp->ext272_pipe_off, true);
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_ASSERT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, ctx->pipe_powered);
+
+	ctx->hpd_level = 0;
+	KUNIT_ASSERT_EQ(test, dcp_poweron(&ctx->pdev), 0);
+
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->hdmi_dpms_disconnected));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext272_pipe_off));
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&ctx->pdev));
+	KUNIT_EXPECT_EQ(test, ctx->wake_hpd_waited_ms,
+			(unsigned int)DCP_HDMI_OFF_UNPLUG_MS);
+	KUNIT_EXPECT_EQ(test, ctx->disconnected_hpd_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->refresh_hotplug_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->pipe_powered);
+
+	/* Userspace disabling the CRTC after unplug balances _dcp_poweroff(). */
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_EXPECT_EQ(test, ctx->poweroff_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, ctx->pipe_powered);
+	KUNIT_EXPECT_EQ(test, ctx->disconnected_hpd_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+
+	/* A crash latched during the wake HPD poll must still skip _dcp_poweron(). */
+	ctx->hpd_level = 1;
+	KUNIT_ASSERT_EQ(test, dcp_poweron(&ctx->pdev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->pipe_powered);
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_ASSERT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, ctx->pipe_powered);
+
+	ctx->hpd_level = 0;
+	ctx->crash_on_hpd_delay = true;
+	KUNIT_EXPECT_EQ(test, dcp_poweron(&ctx->pdev), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->disconnected_hpd_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, ctx->pipe_powered);
+}
+
+struct dcp_s2r_hdmi_relink_fixture {
+	struct drm_device drm;
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx;
+	struct drm_plane *plane;
+	struct drm_crtc *crtc;
+	struct drm_encoder encoder;
+	struct drm_framebuffer fb;
+	struct drm_display_mode *mode;
+	unsigned int enable_calls;
+	unsigned int relink_enables;
+	bool relink_saw_active_changed;
+	bool relink_called_poweron;
+	bool relink_modeset_saw_pipe_powered;
+};
+
+static struct dcp_s2r_hdmi_relink_fixture *
+to_dcp_s2r_hdmi_relink(struct drm_device *drm)
+{
+	return container_of(drm, struct dcp_s2r_hdmi_relink_fixture, drm);
+}
+
+static enum drm_connector_status
+dcp_s2r_hdmi_relink_detect(struct drm_connector *connector, bool force)
+{
+	return dcp_connector_connected(to_apple_connector(connector)) ?
+	       connector_status_connected : connector_status_disconnected;
+}
+
+static int dcp_s2r_hdmi_relink_get_modes(struct drm_connector *connector)
+{
+	return 0;
+}
+
+/*
+ * Mirrors apple_crtc_atomic_enable(): dcp_poweron() only runs on active_changed,
+ * route start, or dcp_external_pipe_off(). A connectors_changed relink from
+ * dcp_hotplug() skips dcp_poweron() and relies on IOMFB already being powered.
+ */
+static void dcp_s2r_hdmi_relink_crtc_enable(struct drm_crtc *crtc,
+					    struct drm_atomic_commit *commit)
+{
+	struct dcp_s2r_hdmi_relink_fixture *fix = to_dcp_s2r_hdmi_relink(crtc->dev);
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = fix->ctx;
+	struct apple_dcp *dcp = ctx->dcp;
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+	bool needs_poweron = crtc_state->active &&
+			     (crtc_state->active_changed ||
+			      dcp_crtc_needs_route_start(dcp) ||
+			      dcp_external_pipe_off(&ctx->pdev));
+
+	fix->enable_calls++;
+	if (!crtc_state->active_changed && crtc_state->connectors_changed) {
+		fix->relink_enables++;
+		fix->relink_saw_active_changed = crtc_state->active_changed;
+		fix->relink_called_poweron = needs_poweron;
+	}
+	if (needs_poweron)
+		dcp_poweron(&ctx->pdev);
+	if (crtc_state->active && READ_ONCE(ctx->connector.connected)) {
+		if (!crtc_state->active_changed && crtc_state->connectors_changed)
+			fix->relink_modeset_saw_pipe_powered = ctx->pipe_powered;
+		/* Firmware swallows modesets/swaps when IOMFB was left powered off. */
+		if (ctx->pipe_powered) {
+			dcp_mode_begin(&dcp->mode_state);
+			dcp_mode_finish(&dcp->mode_state, true, &ctx->connector.connected);
+		}
+	}
+}
+
+static void dcp_s2r_hdmi_relink_crtc_disable(struct drm_crtc *crtc,
+					     struct drm_atomic_commit *commit)
+{
+	struct dcp_s2r_hdmi_relink_fixture *fix = to_dcp_s2r_hdmi_relink(crtc->dev);
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = fix->ctx;
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+
+	if (crtc_state->active)
+		return;
+	dcp_mode_invalidate(&ctx->dcp->mode_state);
+	dcp_poweroff(&ctx->pdev);
+}
+
+static const struct drm_crtc_funcs dcp_s2r_hdmi_relink_crtc_funcs = {
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+};
+
+static const struct drm_crtc_helper_funcs dcp_s2r_hdmi_relink_crtc_helpers = {
+	.atomic_enable = dcp_s2r_hdmi_relink_crtc_enable,
+	.atomic_disable = dcp_s2r_hdmi_relink_crtc_disable,
+};
+
+static void dcp_s2r_hdmi_relink_plane_update(struct drm_plane *plane,
+					     struct drm_atomic_commit *commit)
+{
+}
+
+static const struct drm_plane_helper_funcs dcp_s2r_hdmi_relink_plane_helpers = {
+	.atomic_update = dcp_s2r_hdmi_relink_plane_update,
+};
+
+static const struct drm_connector_funcs dcp_s2r_hdmi_relink_connector_funcs = {
+	.detect = dcp_s2r_hdmi_relink_detect,
+	.reset = drm_atomic_helper_connector_reset,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+static const struct drm_connector_helper_funcs dcp_s2r_hdmi_relink_connector_helpers = {
+	.get_modes = dcp_s2r_hdmi_relink_get_modes,
+};
+
+static void dcp_s2r_hdmi_relink_fb_destroy(struct drm_framebuffer *fb)
+{
+	drm_framebuffer_cleanup(fb);
+}
+
+static const struct drm_framebuffer_funcs dcp_s2r_hdmi_relink_fb_funcs = {
+	.destroy = dcp_s2r_hdmi_relink_fb_destroy,
+};
+
+static void dcp_s2r_hdmi_relink_cleanup(void *data)
+{
+	struct dcp_s2r_hdmi_relink_fixture *fix = data;
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = fix->ctx;
+
+	disable_delayed_work_sync(&ctx->dcp->hotplug_retrain_retry_wq);
+	cancel_delayed_work_sync(&ctx->dcp->iomfb.timeout);
+	cancel_work_sync(&ctx->dcp->vblank_wq);
+	disable_work_sync(&ctx->connector.hotplug_wq);
+	cancel_work_sync(&ctx->connector.bl_sync_wq);
+	cancel_work_sync(&ctx->connector.bl_commit_wq);
+	apple_connector_invalidate_edid(&ctx->connector);
+	apple_connector_backlight_early_unregister(&ctx->connector);
+	drm_atomic_helper_shutdown(&fix->drm);
+	drm_framebuffer_put(&fix->fb);
+}
+
+static int dcp_s2r_hdmi_relink_commit(struct dcp_s2r_hdmi_relink_fixture *fix,
+				      bool active, bool init)
+{
+	struct drm_connector_state *conn_state;
+	struct drm_plane_state *plane_state;
+	struct drm_modeset_acquire_ctx mctx;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *commit;
+	int ret;
+
+	drm_modeset_acquire_init(&mctx, 0);
+retry:
+	commit = drm_atomic_commit_alloc(&fix->drm);
+	if (!commit) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	commit->acquire_ctx = &mctx;
+	crtc_state = drm_atomic_get_crtc_state(commit, fix->crtc);
+	if (IS_ERR(crtc_state)) {
+		ret = PTR_ERR(crtc_state);
+		goto put;
+	}
+	crtc_state->active = active;
+	if (init) {
+		conn_state = drm_atomic_get_connector_state(commit, &fix->ctx->connector.base);
+		if (IS_ERR(conn_state)) {
+			ret = PTR_ERR(conn_state);
+			goto put;
+		}
+		plane_state = drm_atomic_get_plane_state(commit, fix->plane);
+		if (IS_ERR(plane_state)) {
+			ret = PTR_ERR(plane_state);
+			goto put;
+		}
+		ret = drm_atomic_set_crtc_for_connector(conn_state, fix->crtc) ?:
+		      drm_atomic_set_mode_for_crtc(crtc_state, fix->mode) ?:
+		      drm_atomic_set_crtc_for_plane(plane_state, fix->crtc);
+		if (ret)
+			goto put;
+		drm_atomic_set_fb_for_plane(plane_state, &fix->fb);
+		plane_state->crtc_w = fix->mode->hdisplay;
+		plane_state->crtc_h = fix->mode->vdisplay;
+		plane_state->src_w = fix->mode->hdisplay << 16;
+		plane_state->src_h = fix->mode->vdisplay << 16;
+	}
+	ret = drm_atomic_commit(commit);
+put:
+	drm_atomic_commit_put(commit);
+	if (ret == -EDEADLK) {
+		drm_modeset_backoff(&mctx);
+		goto retry;
+	}
+out:
+	drm_modeset_drop_locks(&mctx);
+	drm_modeset_acquire_fini(&mctx);
+	return ret;
+}
+
+/*
+ * Delayed HPD rise after an unplugged HDMI DPMS wake: the CRTC goes active
+ * while HPD stays low through DCP_HDMI_OFF_UNPLUG_MS, so when the display
+ * raises HPD a moment later dcp_hotplug() takes dcp_external_commit_relink()
+ * (connectors_changed without active_changed) and apple_crtc_atomic_enable()
+ * does not call dcp_poweron() again. Verify IOMFB is already powered on when
+ * that relink modeset runs.
+ */
+static void dcp_s2r_ext_hdmi_dpms_unplugged_wake_relink(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	struct dcp_s2r_hdmi_relink_fixture *fix;
+	struct apple_crtc *apple_crtc;
+	struct device *drm_dev;
+	int ret;
+
+	drm_dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm_dev);
+	fix = drm_kunit_helper_alloc_drm_device(test, drm_dev,
+						struct dcp_s2r_hdmi_relink_fixture,
+						drm, DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fix);
+	fix->ctx = ctx;
+
+	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_DELAYED_WORK(&dcp->iomfb.timeout, iomfb_queue_timeout);
+	INIT_WORK(&dcp->vblank_wq, dcp_s2r_ext_hdmi_dpms_noop_work);
+	INIT_WORK(&ctx->connector.hotplug_wq, dcp_hotplug);
+	apple_connector_edid_init(&ctx->connector);
+	apple_connector_backlight_init(&ctx->connector);
+	apple_connector_set_pipeline(&ctx->connector, &ctx->pdev);
+	dcp->nr_modes = 1;
+	WRITE_ONCE(ctx->connector.connected, true);
+
+	fix->plane = drm_kunit_helper_create_primary_plane(test, &fix->drm, NULL,
+							   &dcp_s2r_hdmi_relink_plane_helpers,
+							   NULL, 0, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fix->plane);
+	apple_crtc = drmm_kzalloc(&fix->drm, sizeof(*apple_crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, apple_crtc);
+	apple_crtc->dcp = &ctx->pdev;
+	fix->crtc = &apple_crtc->base;
+	ret = drmm_crtc_init_with_planes(&fix->drm, fix->crtc, fix->plane, NULL,
+					 &dcp_s2r_hdmi_relink_crtc_funcs, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	drm_crtc_helper_add(fix->crtc, &dcp_s2r_hdmi_relink_crtc_helpers);
+	ret = drmm_encoder_init(&fix->drm, &fix->encoder, NULL, DRM_MODE_ENCODER_TMDS, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	fix->encoder.possible_crtcs = drm_crtc_mask(fix->crtc);
+	ret = drmm_connector_init(&fix->drm, &ctx->connector.base,
+				  &dcp_s2r_hdmi_relink_connector_funcs,
+				  DRM_MODE_CONNECTOR_HDMIA, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	drm_connector_helper_add(&ctx->connector.base, &dcp_s2r_hdmi_relink_connector_helpers);
+	ctx->connector.base.polled = DRM_CONNECTOR_POLL_HPD;
+	KUNIT_ASSERT_EQ(test, drm_connector_attach_encoder(&ctx->connector.base,
+							   &fix->encoder), 0);
+	drm_mode_config_reset(&fix->drm);
+	dev_set_uevent_suppress(fix->drm.primary->kdev, true);
+
+	fix->mode = drm_kunit_display_mode_from_cea_vic(test, &fix->drm, 16);
+	KUNIT_ASSERT_NOT_NULL(test, fix->mode);
+	fix->fb.dev = &fix->drm;
+	fix->fb.format = drm_format_info(DRM_FORMAT_XRGB8888);
+	fix->fb.width = fix->mode->hdisplay;
+	fix->fb.height = fix->mode->vdisplay;
+	fix->fb.pitches[0] = fix->mode->hdisplay * 4;
+	fix->fb.modifier = DRM_FORMAT_MOD_LINEAR;
+	KUNIT_ASSERT_EQ(test, drm_framebuffer_init(&fix->drm, &fix->fb,
+						   &dcp_s2r_hdmi_relink_fb_funcs), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_s2r_hdmi_relink_cleanup,
+							fix), 0);
+
+	/* 1. Initial active scanout, then DPMS off powers the external DCP down. */
+	KUNIT_ASSERT_EQ(test, dcp_s2r_hdmi_relink_commit(fix, true, true), 0);
+	KUNIT_ASSERT_TRUE(test, fix->crtc->state->active);
+	KUNIT_ASSERT_TRUE(test, ctx->pipe_powered);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(dcp->mode_state.valid));
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_hdmi_relink_commit(fix, false, false), 0);
+	KUNIT_ASSERT_FALSE(test, fix->crtc->state->active);
+	KUNIT_ASSERT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_ASSERT_FALSE(test, ctx->pipe_powered);
+
+	/* 2. Wake with HPD staying low: unplug reported, CRTC active, IOMFB powered on. */
+	ctx->hpd_level = 0;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_hdmi_relink_commit(fix, true, false), 0);
+	KUNIT_ASSERT_TRUE(test, fix->crtc->state->active);
+	KUNIT_EXPECT_EQ(test, ctx->disconnected_hpd_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->connector.connected));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, ctx->pipe_powered);
+
+	/* Unplug hotplug runs while desktop keeps the CRTC active. */
+	dcp_hotplug(&ctx->connector.hotplug_wq);
+	KUNIT_ASSERT_TRUE(test, fix->crtc->state->active);
+	KUNIT_EXPECT_TRUE(test, ctx->pipe_powered);
+
+	/* 3. Display raises HPD later: dcp_hotplug() relinks via connectors_changed. */
+	ctx->hpd_level = 1;
+	WRITE_ONCE(ctx->connector.connected, true);
+	dcp_hotplug(&ctx->connector.hotplug_wq);
+
+	KUNIT_EXPECT_EQ(test, fix->relink_enables, 1U);
+	KUNIT_EXPECT_FALSE(test, fix->relink_saw_active_changed);
+	KUNIT_EXPECT_FALSE(test, fix->relink_called_poweron);
+	KUNIT_EXPECT_TRUE(test, fix->relink_modeset_saw_pipe_powered);
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->mode_state.valid));
+	KUNIT_EXPECT_EQ(test, ctx->connector.base.state->link_status,
+			(u64)DRM_LINK_STATUS_GOOD);
+}
+
+/*
+ * Active audio DMA suppresses external DPMS power-down; dcp_audio_dma_get()
+ * while powered off wakes and pins audio while preserving hdmi_dpms_disconnected
+ * for a later dcp_poweron(); fabric-locked dcp_ext_idle_wake() unmasks IRQ
+ * directly without calling dcp_fabric_hdmi_resume().
+ */
+static void dcp_s2r_ext_hdmi_dpms_audio_and_fabric_wake(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	/* Active audio DMA suppresses power-off and unwinds cleanly. */
+	ctx->audio_dma_busy = true;
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->domains_off_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->enable_work_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+
+	/* Audio wake while DPMS-off wakes firmware and pins audio; CRTC wake still reconnects. */
+	ctx->audio_dma_busy = false;
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_ASSERT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(dcp->hdmi_dpms_disconnected));
+
+	KUNIT_ASSERT_EQ(test, dcp_audio_dma_get(&ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_audio_users, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->hdmi_dpms_disconnected));
+	KUNIT_EXPECT_EQ(test, ctx->reinit_hdmi_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 2U);
+
+	KUNIT_ASSERT_EQ(test, dcp_poweron(&ctx->pdev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->wait_hpd_ready_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->hdmi_dpms_disconnected));
+	dcp_audio_dma_put(&ctx->dev);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_audio_users, 0U);
+
+	/* Direct dcp_ext_idle_wake() unmasks IRQ without taking dcp_typec_fabric_lock. */
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_ASSERT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_ASSERT_EQ(test, dcp_ext_idle_wake(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_EQ(test, ctx->irq_unmask_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->reinit_hdmi_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+}
+
+/*
+ * Deep sleep (dcp_s2r_ext_suspend/resume) and s2idle (dcp_platform_suspend/resume)
+ * must keep an already DPMS-powered-off fixed-HDMI DCP off without touching
+ * powered-off DART registers, then let a later DPMS on wake cleanly.
+ */
+static void dcp_s2r_ext_hdmi_dpms_sleep_and_s2idle(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int streams_off_before;
+
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_ASSERT_TRUE(test, dcp->dpms_powered_off);
+	streams_off_before = ctx->streams_off_calls;
+
+	/* Deep sleep suspend/resume skips DART stream stop and preserves DPMS-off state. */
+	KUNIT_ASSERT_EQ(test, dcp_s2r_ext_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_stopped);
+	KUNIT_EXPECT_EQ(test, ctx->streams_off_calls, streams_off_before);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_resume(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_stopped);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_dark_held);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, ctx->domains_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_wake_cycled_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_wake_sleep_calls, 0U);
+
+	/* s2idle suspend/resume records s2r_dpms_s2idle and keeps firmware off. */
+	KUNIT_ASSERT_EQ(test, dcp_platform_suspend(&ctx->dev), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_dpms_s2idle);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+
+	KUNIT_ASSERT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_dpms_s2idle);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+
+	/* Later DPMS on still wakes and reconnects cleanly. */
+	KUNIT_ASSERT_EQ(test, dcp_poweron(&ctx->pdev), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, ctx->domains_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 1U);
+}
+
+/*
+ * Failure unwinding: DPTX withdrawal failure and refused RTKit idle restore
+ * workers/IRQ (and reconnect HDMI if withdrawn) without marking crashed;
+ * DART stream stop failure after s2r_fw_down skips domain power-off and
+ * latches crashed with workers/IRQ disabled.
+ */
+static void dcp_s2r_ext_hdmi_dpms_failure_unwind(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	/* DPTX withdrawal failure unwinds without calling dcp_dptx_connect(). */
+	ctx->disconnect_ret = -ETIMEDOUT;
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, ctx->enable_work_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 0U);
+
+	/* Refused RTKit idle with CPU running undoes idle, reopens DARTs, reconnects HDMI. */
+	ctx->disconnect_ret = 0;
+	ctx->rtkit_stop_ret = -ETIMEDOUT;
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
+	KUNIT_EXPECT_EQ(test, ctx->idle_undo_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcp_dart_dark_off, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->disp_dart_dark_off, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->enable_work_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 2U);
+
+	/* DART stream stop failure after s2r_fw_down never lowers domains and latches crashed. */
+	ctx->rtkit_stop_ret = 0;
+	ctx->streams_off_ret = -ETIMEDOUT;
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, ctx->domains_off_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->disp_dart_dark_off, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->enable_work_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_hdmi_irq_disabled);
+}
+
+/* Non-eligible outputs (Type-C, active borrow, missing power prop, yielded HDMI) stay untouched. */
+static void dcp_s2r_ext_hdmi_dpms_non_eligible(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_EXPECT_TRUE(test, dcp_ext_hdmi_dpms_capable(dcp));
+
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_hdmi_dpms_capable(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+
+	dcp->active_typec_route = (struct apple_dcp_typec_route *)1;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_hdmi_dpms_capable(dcp));
+	dcp->active_typec_route = NULL;
+
+	ctx->node.properties = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_hdmi_dpms_capable(dcp));
+	ctx->node.properties = &ctx->power_prop;
+
+	WRITE_ONCE(dcp->hdmi_yielded, true);
+	KUNIT_EXPECT_FALSE(test, dcp_dpms_power_off(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_EQ(test, ctx->disable_work_calls, 0U);
+	WRITE_ONCE(dcp->hdmi_yielded, false);
+
+	WRITE_ONCE(dcp->peer_reserved, dcp);
+	KUNIT_EXPECT_FALSE(test, dcp_dpms_power_off(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_EQ(test, ctx->disable_work_calls, 0U);
+	WRITE_ONCE(dcp->peer_reserved, NULL);
+
+	WRITE_ONCE(dcp->peer_owner, dcp);
+	KUNIT_EXPECT_FALSE(test, dcp_dpms_power_off(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_EQ(test, ctx->disable_work_calls, 0U);
+	WRITE_ONCE(dcp->peer_owner, NULL);
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_power_down_and_wake),
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_transient_low_hpd_on_wake),
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_unplugged_on_wake),
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_unplugged_wake_relink),
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_audio_and_fabric_wake),
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_sleep_and_s2idle),
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_failure_unwind),
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_non_eligible),
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
 	KUNIT_CASE(dcp_s2r_t6000_dcpext_sleep_13_5),
