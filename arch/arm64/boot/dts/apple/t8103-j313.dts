@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t8103.dtsi"
+#include "t8103-aurora.dtsi"
 #include "t8103-jxxx.dtsi"
+#include "t8103-jxxx-aurora.dtsi"
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/thermal/thermal.h>
 
@@ -207,6 +209,14 @@
 };
 
 &clpc {
+	/*
+	 * J313's ADT pmgr/clpc omits pkg-lpm-power-target. Cap Low Power mode
+	 * package power (PHPC) at 7 W (70% of J313's 10 W fanless passive
+	 * sustainable envelope, well above ~2 W 1080p60 video decode) so heavy
+	 * GPU and mixed loads shed power via the GPU cap first. A boot loader
+	 * reading a non-zero ADT target replaces this.
+	 */
+	apple,low-power-mw = <7000>;
 	/* Tell the SMC when the low-power platform profile is on. */
 	apple,low-power-smc-notice;
 };
@@ -406,7 +416,7 @@
 	thermal-zones {
 		soc-die-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <500>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			thermal-sensors = <&smc_hwmon 4>;	/* TCMb */
 			sustainable-power = <10000>;

@@ -107,6 +107,22 @@ impl GrowRequest {
     }
 }
 
+/// Event 7 stops a channel without opening a snapshot recovery round. Only
+/// acknowledge a compute DMKill on our queue, after matching the stopped stamp.
+/// Same DeviceControl record as drm/aurora's encode_recover_channel.
+pub(crate) fn compute_kill_reply(event: [u32; 4], slot: u32, queue: u64) -> Option<[u32; 16]> {
+    const DM_KILL: u32 = 1;
+    const COMPUTE: u32 = 2;
+    const RECOVER_CHANNEL: u32 = 9;
+    let [DM_KILL, COMPUTE, reported, stamp] = event else { return None; };
+    if reported != slot { return None; }
+    let mut record = [0; 16];
+    record[..5].copy_from_slice(&[
+        RECOVER_CHANNEL, COMPUTE, queue as u32, (queue >> 32) as u32, stamp,
+    ]);
+    Some(record)
+}
+
 /// Control-object recovery words (the recovery block G16 and M3 answer in their FirmwareData):
 /// the u64 recovery generation, which growth requests also carry; 0x10 on, the recovery phase
 /// (firmware 1 -> host 2 -> firmware 3 -> host 0); the snapshot of the work the firmware
@@ -160,11 +176,12 @@ pub(crate) enum Stopped {
     Compute(u32),
 }
 
-/// Attribution of one recovery round: every valid snapshot entry must name the same tracked,
-/// unretired work, else the round is ambiguous and the caller fails all work (fail-stop).
+/// A snapshot lists all busy slots. Only the slots blamed by firmware must agree.
+/// Without a firmware attribution, require the entire snapshot to agree as before.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Attribution {
     work: Option<Stopped>,
+    attributed: bool,
     ambiguous: bool,
 }
 
@@ -173,6 +190,15 @@ impl Attribution {
     /// `compute(stamp)` says whether an unretired compute command carries that stamp.
     pub(crate) fn add(&mut self, flags: u32, target: u32, render: Option<[u32; 2]>,
                       compute: impl Fn(u32) -> bool) {
+        // The first attributed entry supersedes any bystanders seen so far.
+        // Once present, only attributed entries can determine the result.
+        let attributed = snapshot_detail(flags).attributed;
+        if attributed && !self.attributed {
+            *self = Self { attributed, ..Self::default() };
+        } else if !attributed && self.attributed {
+            return;
+        }
+
         let as_render = render.is_some_and(|stamps| stamps.contains(&target));
         // A stopped tiler can only be the render pair.
         let as_compute = !stopped_tiler(flags) && compute(target);
@@ -191,7 +217,7 @@ impl Attribution {
         }
     }
 
-    /// The stopped work, if the round named exactly one tracked command.
+    /// The stopped work, if the relevant entries name one tracked command.
     pub(crate) fn result(self) -> Option<Stopped> {
         if self.ambiguous { None } else { self.work }
     }
@@ -350,7 +376,7 @@ pub(crate) enum EventKind {
     Timeout,
     /// 6: a buffer growth request.
     Grow,
-    /// 7: the firmware rejected a channel record.
+    /// 7: the firmware stopped one channel and expects a DeviceControl reply.
     ChannelError,
     /// Anything else (stage flags, statistics): nothing for the host to answer.
     Notification,
@@ -375,14 +401,12 @@ pub(crate) const fn event_kind(kind: u32) -> EventKind {
 /// shared 0xe48-byte 27.2 Globals hold at the same offsets as the M3 and M4 27.2 runtimes write
 /// them (`m3_power_26`, `g16/fw/initdata`), with the 13.5 names: 0x24 relaxed compute kill
 /// timeout (ms), 0x78 command submission enabled, 0x998/0x99c/0x9a0 progress-check intervals
-/// of 3D/TA/compute (firmware polls), 0x9c8 compute context-switch / soft-preempt watchdog
-/// (~4 ms/tick, raised from 40 to 750 / ~3.0 s matching `g16/fw/initdata`), 0x9cc compute kill
-/// / primary recovery watchdog (~4 ms/tick, raised from 50 to 800 / ~3.2 s so legitimate long
-/// compute dispatches complete while real hangs still trigger firmware recovery well before
-/// the 5 s host fail-stop), 0x9b8/0x9bc/0x9c0 the compute back-off words (0x9bc is the G15
-/// layout's `cdm_backoff_timeout`), 0xe28. Left zero, the firmware's progress recovery (armed in
-/// HwDataB) times out TA and compute work that runs past a poll within a second or two. The TA
-/// interval is the 100 polls the M3 runtime uses for long vertex loops (`m3_config`), not 10.
+/// of 3D/TA/compute (firmware polls), 0x9c8/0x9cc compute context-switch and kill
+/// timeouts (raised from 40/50 to 750/800, ~3.0 s / 3.2 s on G14, matching `g16/fw/initdata`),
+/// 0x9b8/0x9bc/0x9c0 compute back-off words (0x9bc is the G15 layout's `cdm_backoff_timeout`),
+/// 0xe28. Left zero, the firmware's progress recovery (armed in HwDataB) times out TA and
+/// compute work that runs past a poll within a second or two. The TA interval is the 100 polls
+/// the M3 runtime uses for long vertex loops (`m3_config`), not 10.
 pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x24, 3000),
     (0x78, 1),
@@ -396,6 +420,24 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x9cc, 800),
     (0xe28, 3),
 ];
+
+/// On G13S with render/compute overlap enabled, the 27.2 compute switch and
+/// kill watchdogs tick in milliseconds; raise them to match drm/aurora's G13
+/// limits so 1.5 s dispatches complete beside drawing while staying below the
+/// 5 s host command timeout.
+pub(crate) const G13_OVERLAP_COMPUTE_WATCHDOG: [(usize, u32); 2] = [
+    (0x9c8, 2500),
+    (0x9cc, 3000),
+];
+
+/// Returns the `(0x9c8, 0x9cc)` compute watchdog pair used for a chip.
+pub(crate) const fn compute_watchdog_limits(overlap: bool) -> (u32, u32) {
+    if overlap {
+        (G13_OVERLAP_COMPUTE_WATCHDOG[0].1, G13_OVERLAP_COMPUTE_WATCHDOG[1].1)
+    } else {
+        (750, 800)
+    }
+}
 
 /// Size of the 27.2 Globals object.
 pub(crate) const GLOBALS_BYTES: usize = 0xe48;
@@ -996,6 +1038,21 @@ pub(crate) enum PoolAdmission {
     Unlink,
 }
 
+/// Pool slots reserved for paired renders (`tiler` + `fragment`); the rest belong to compute.
+///
+/// Compute (`count = 1`) and paired render (`count = 2`) share the command pool, while the
+/// firmware keeps separate retirement tracking lists per queue. Without disjoint budgets, a
+/// compute burst can leave 47 of 48 slots linked on the compute queue and strand a single free
+/// slot that a paired render cannot claim (`linux#7122`), or linked slots on one queue can
+/// exhaust the free slots the other queue needs to trigger its own retirement scan.
+///
+/// With 48 slots, 8 slots for render cover two overlapping paired renders (4 slots) plus
+/// retirement headroom, leaving 40 slots for compute. The pool must have more slots than this
+/// returns (at least 7), or nothing is left for compute.
+pub(crate) const fn render_pool_budget(pool_slots: usize) -> usize {
+    if pool_slots >= 16 { 8 } else { 6 }
+}
+
 /// Decides whether a command may take the pool's last free slots.
 ///
 /// The firmware unlinks a retired slot (tracking +0x94) only in a retirement scan, which runs
@@ -1011,10 +1068,13 @@ pub(crate) enum PoolAdmission {
 /// scan runs, and the pool is wedged for good (linux#7122: 48/48 linked, busy = unacked =
 /// inflight = 0). So the last free slots are taken only once every other slot has settled:
 /// the scan of that work then unlinks all of them.
+///
+/// While anything is unsettled, the slots left over must fit one more command of the same size.
+/// With three free slots a paired render would leave one, which no later pair can use.
 pub(crate) const fn pool_admission(free: usize, count: usize, unsettled: bool) -> PoolAdmission {
     if free < count {
         PoolAdmission::Unlink
-    } else if free > count || !unsettled {
+    } else if free >= 2 * count || !unsettled {
         PoolAdmission::Take
     } else {
         PoolAdmission::Settle
@@ -1763,8 +1823,9 @@ pub(crate) const LAYOUT_G14X: Layout = Layout {
     queue_scheduler: 0x78,
     queue_sentinels: &[0x2c, 0x48, 0x4c],
     scheduler_marker: 0x33,
-    // +0xfe4 is set; +0xfc4, set on T8112, stays clear on T6020.
-    hardware_words: &[(0xfe4, 1), (0xfc4, 0)],
+    // +0xfe4 is set. +0xfc4 (progress recovery) keeps the shared 1: with 0 the firmware saw a
+    // stuck tiler after 101 ms on T6020 and opened no recovery round.
+    hardware_words: &[(0xfe4, 1)],
     render: RENDER_G14X,
     compute: COMPUTE_G14X,
     pmp_agx_vote: true,
@@ -1978,24 +2039,8 @@ pub(crate) const fn perf_index(name: &str) -> usize {
 
 /// The Globals performance ceilings (G14G offsets), in hundredths of a performance state: the
 /// arbiter caps its choice at each (`perf_reason` 7, 6 and 0). The root sets all three to the
-/// top state; the host lowers them together for the low-power GPU cap ([`clpc_ceiling`]).
+/// top state; the host lowers them together for the low-power GPU cap (`pmgr::clpc_ceiling`).
 pub(crate) const GLOBALS_PERF_CEILINGS: [usize; 3] = [0x88, 0x8c, 0x98];
-
-/// The performance-state ceiling for the CLPC low-power GPU cap's reduction `level` of
-/// `max_level` (`apple_clpc_gpu_power_cap_level()`): `top` at level 0 (no cap), state 1 (the
-/// lowest powered state; state 0 is off) at `max_level`, evenly in between, rounded to the
-/// nearest state. The same steps as the G16 backend's ceiling for that cap.
-pub(crate) const fn clpc_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
-    let top = if top == 0 { 1 } else { top };
-    if level == 0 || max_level == 0 {
-        return top;
-    }
-    if level >= max_level {
-        return 1;
-    }
-    let drop = (level * (top - 1) + max_level / 2) / max_level;
-    if top - drop < 1 { 1 } else { top - drop }
-}
 
 /// What limited the arbiter's choice (`reason`, `util_reason`, `cap_reason`): the codes the
 /// arbiter stores with each candidate, named by the word they come from in G14G offsets. 0 is
@@ -2116,27 +2161,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clpc_ceiling_steps_from_the_top_to_state_one() {
-        // No cap, or a provider without levels: the top state, as the root sets it.
-        assert_eq!(clpc_ceiling(8, 0, 6), 8);
-        assert_eq!(clpc_ceiling(8, 3, 0), 8);
-        // The nine-row T8112 table (top state 8): 7 states of headroom over 6 levels.
-        let steps: [u32; 7] = core::array::from_fn(|level| clpc_ceiling(8, level as u32, 6));
-        assert_eq!(steps, [8, 7, 6, 4, 3, 2, 1]);
-        // Monotonic, never 0 (off) and never above the top, on every table size.
-        for top in 1..=10 {
-            let mut last = top;
-            for level in 0..=8 {
-                let ceiling = clpc_ceiling(top, level, 6);
-                assert!(ceiling >= 1 && ceiling <= last);
-                last = ceiling;
-            }
-            assert_eq!(clpc_ceiling(top, 6, 6), 1);
-        }
-        assert_eq!(clpc_ceiling(0, 0, 6), 1);
-    }
-
-    #[test]
     fn clpc_ceilings_are_the_words_the_root_sets() {
         // The root writes the max power at +0x84 and the three ceilings after it; the runtime
         // cap rewrites only the ceilings, which stay outside the G14X DPE mirror.
@@ -2192,7 +2216,7 @@ mod tests {
                 assert_ne!(offset, 0x1054);
             }
         }
-        assert_eq!(LAYOUT_G14X.hardware_words, &[(0xfe4, 1), (0xfc4, 0)]);
+        assert_eq!(LAYOUT_G14X.hardware_words, &[(0xfe4, 1)]);
         assert!(LAYOUT_G14G.hardware_words.is_empty());
     }
 
@@ -2471,6 +2495,18 @@ mod tests {
     }
 
     #[test]
+    fn compute_kill_only_acknowledges_the_matching_channel() {
+        let reply = |event| compute_kill_reply(event, 3, 0x1234_5678_9abc_def0);
+        let record = reply([1, 2, 3, 0x7900]).unwrap();
+        assert_eq!(&record[..5], &[9, 2, 0x9abc_def0, 0x1234_5678, 0x7900]);
+        assert_eq!(record[5..], [0; 11]);
+        for event in [[0, 2, 3, 0x7900], [2, 2, 3, 0x7900],
+                      [1, 1, 3, 0x7900], [1, 2, 4, 0x7900]] {
+            assert_eq!(reply(event), None);
+        }
+    }
+
+    #[test]
     fn growth_replies_echo_request_identity_and_clear_unused_words() {
         let request = GrowRequest::decode([2, 9, 31, 1, 0x789a_bcde, 0x1234_5678]);
         assert_eq!(request.halt_count, 0x1234_5678_789a_bcde);
@@ -2568,6 +2604,42 @@ mod tests {
         // A stopped tiler that matches no published pair is not pinned on compute.
         let mut a = Attribution::default();
         a.add(0x1f, 0x7a00, None, |s| s == 0x7a00);
+        assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn mixed_snapshot_blames_the_attributed_job_in_either_order() {
+        let pair = Some([0x2156600, 0x3156600]);
+        let compute = |s| s == 0x7a00;
+        for (ta, cdm, expected) in [
+            (0x19, 0x7, Some(Stopped::Compute(0x7a00))),
+            (0x1f, 0x1, Some(Stopped::Render)),
+            (0x19, 0x1, None),
+            (0x1f, 0x7, None),
+        ] {
+            let render = (ta, 0x2156600, pair);
+            let dispatch = (cdm, 0x7a00, None);
+            for entries in [[render, dispatch], [dispatch, render]] {
+                let mut a = Attribution::default();
+                for (flags, stamp, stamps) in entries {
+                    a.add(flags, stamp, stamps, compute);
+                }
+                assert_eq!(a.result(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_mark_replaces_only_unattributed_work() {
+        let mut a = Attribution::default();
+        a.add(0x1, 0x7900, None, |_| true);
+        assert_eq!(a.result(), Some(Stopped::Compute(0x7900)));
+        a.add(0x19, 0x2156600, Some([0x2156600, 0x3156600]), |_| false);
+        assert_eq!(a.result(), None);
+        a.add(0x7, 0x3156600, Some([0x2156600, 0x3156600]), |_| false);
+        assert_eq!(a.result(), Some(Stopped::Render));
+        a.add(0x7, 0x7a00, None, |_| false);
+        a.add(0x1f, 0x2156600, Some([0x2156600, 0x3156600]), |_| false);
         assert_eq!(a.result(), None);
     }
 
@@ -2727,13 +2799,16 @@ mod tests {
         for at in [0x998, 0x99c, 0x9a0] {
             assert!(GLOBALS_PROGRESS.iter().any(|&(o, v)| o == at && v != 0));
         }
-        // DM2 compute progress watchdogs (~4 ms/tick) must allow 1.5 s dispatches while
-        // still recovering before the 5 s host command timeout, matching g16/fw/initdata.
+        // DM2 compute progress watchdogs (~4 ms/tick on G14) keep the existing
+        // 750/800 limits; multi-cluster G13 with overlap overrides to 2500/3000 ms.
         let soft = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9c8).unwrap().1;
         let kill = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9cc).unwrap().1;
         assert_eq!(soft, 750);
         assert_eq!(kill, 800);
         assert!(soft < kill);
+        let g13_soft = G13_OVERLAP_COMPUTE_WATCHDOG.iter().find(|&&(o, _)| o == 0x9c8).unwrap().1;
+        let g13_kill = G13_OVERLAP_COMPUTE_WATCHDOG.iter().find(|&&(o, _)| o == 0x9cc).unwrap().1;
+        assert!(1500 < g13_soft && g13_soft < g13_kill && g13_kill < 5000);
     }
 
     #[test]
@@ -4069,10 +4144,11 @@ mod tests {
         assert_eq!(pool_admission(0, 1, false), PoolAdmission::Unlink);
         assert_eq!(pool_admission(1, 2, false), PoolAdmission::Unlink);
         assert_eq!(pool_admission(2, 1, true), PoolAdmission::Take);
-        assert_eq!(pool_admission(3, 2, true), PoolAdmission::Take);
+        assert_eq!(pool_admission(4, 2, true), PoolAdmission::Take);
         // The last free slots: only once nothing else is running or waiting for its record.
         assert_eq!(pool_admission(1, 1, true), PoolAdmission::Settle);
         assert_eq!(pool_admission(2, 2, true), PoolAdmission::Settle);
+        assert_eq!(pool_admission(3, 2, true), PoolAdmission::Settle);
         assert_eq!(pool_admission(1, 1, false), PoolAdmission::Take);
         assert_eq!(pool_admission(2, 2, false), PoolAdmission::Take);
     }
@@ -4089,6 +4165,180 @@ mod tests {
         assert!(wedged_before > 0);
         for seed in 1..=64u64 {
             assert!(pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, 20_000).is_none());
+        }
+    }
+
+    /// Mixed compute (`count = 1`) and paired render (`count = 2`) sharing the 48-slot pool
+    /// with separate per-queue firmware retirement lists (linux#7122 follow-up: 47/48 linked).
+    fn mixed_pool_run(seed: u64, disjoint: bool, render_every: u64, steps: usize) -> Option<(usize, usize, usize)> {
+        const SLOTS: usize = 48;
+        let render_cap = render_pool_budget(SLOTS);
+        let compute_cap = SLOTS - render_cap;
+        let (mut linked_c, mut linked_r) = (0u64, 0u64);
+        let (mut busy_c, mut busy_r) = (0u64, 0u64);
+        let (mut fin_c, mut fin_r) = (0u64, 0u64);
+        let (mut unack_c, mut unack_r) = (0u64, 0u64);
+        let mut rec = 0u64;
+        let mut order_c = [0usize; 64];
+        let (mut hc, mut tc) = (0usize, 0usize);
+        let mut order_r = [(0usize, 0usize); 8];
+        let (mut hr, mut tr) = (0usize, 0usize);
+        let mut next_slot = 0usize;
+        let mut want_render = false;
+        let mut x = seed | 1;
+
+        let service = |want_r: bool,
+                       linked_c: &mut u64, linked_r: &mut u64,
+                       busy_c: &mut u64, busy_r: &mut u64,
+                       fin_c: &mut u64, fin_r: &mut u64,
+                       unack_c: &mut u64, unack_r: &mut u64,
+                       rec: &mut u64,
+                       order_c: &mut [usize; 64], hc: usize, tc: &mut usize,
+                       order_r: &mut [(usize, usize); 8], hr: usize, tr: &mut usize,
+                       next_slot: &mut usize| -> bool {
+            let mut d = *fin_c;
+            while d != 0 {
+                let s = d.trailing_zeros() as usize; d &= d - 1;
+                *busy_c &= !(1u64 << s);
+                if *rec & (1u64 << s) == 0 { *unack_c |= 1u64 << s; }
+            }
+            *fin_c = 0;
+            let mut d = *fin_r;
+            while d != 0 {
+                let s = d.trailing_zeros() as usize; d &= d - 1;
+                *busy_r &= !(1u64 << s);
+                if *rec & (1u64 << s) == 0 { *unack_r |= 1u64 << s; }
+            }
+            *fin_r = 0;
+            let mut u = *unack_c;
+            while u != 0 {
+                let s = u.trailing_zeros() as usize; u &= u - 1;
+                if *rec & (1u64 << s) != 0 { *unack_c &= !(1u64 << s); }
+            }
+            let mut u = *unack_r;
+            while u != 0 {
+                let s = u.trailing_zeros() as usize; u &= u - 1;
+                if *rec & (1u64 << s) != 0 { *unack_r &= !(1u64 << s); }
+            }
+            if want_r && (hc != *tc || (*tr - hr) >= 2) { return false; }
+            if !want_r && hr != *tr { return false; }
+            let taken_c = *busy_c | *unack_c | *linked_c;
+            let taken_r = *busy_r | *unack_r | *linked_r;
+            let taken = taken_c | taken_r;
+            let total_free = (0..SLOTS).filter(|s| taken & (1u64 << s) == 0).count();
+            let count = if want_r { 2 } else { 1 };
+            let adm = if disjoint {
+                if want_r {
+                    let free_r = render_cap.saturating_sub(taken_r.count_ones() as usize).min(total_free);
+                    pool_admission(free_r, 2, (*busy_r | *unack_r) != 0)
+                } else {
+                    let free_c = compute_cap.saturating_sub(taken_c.count_ones() as usize).min(total_free);
+                    pool_admission(free_c, 1, (*busy_c | *unack_c) != 0)
+                }
+            } else {
+                pool_admission(total_free, count, (*busy_c | *busy_r | *unack_c | *unack_r) != 0)
+            };
+            if adm != PoolAdmission::Take { return false; }
+            let mut picked = [0usize; 2];
+            let mut found = 0;
+            for k in 0..SLOTS {
+                let s = (*next_slot + k) % SLOTS;
+                if taken & (1u64 << s) == 0 {
+                    picked[found] = s;
+                    found += 1;
+                    if found == count { break; }
+                }
+            }
+            if want_r {
+                for s in picked {
+                    *linked_r |= 1u64 << s;
+                    *busy_r |= 1u64 << s;
+                    *rec &= !(1u64 << s);
+                }
+                order_r[*tr % 8] = (picked[0], picked[1]);
+                *tr += 1;
+                *next_slot = (picked[1] + 1) % SLOTS;
+            } else {
+                let s = picked[0];
+                *linked_c |= 1u64 << s;
+                *busy_c |= 1u64 << s;
+                *rec &= !(1u64 << s);
+                order_c[*tc % 64] = s;
+                *tc += 1;
+                *next_slot = (s + 1) % SLOTS;
+            }
+            true
+        };
+
+        for step in 0..steps {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            match x % 10 {
+                0..=3 => {
+                    if hc != tc {
+                        let s = order_c[hc % 64]; hc += 1;
+                        let settled = linked_c & !busy_c & !unack_c & !fin_c;
+                        linked_c &= !(settled & !(1u64 << s));
+                        fin_c |= 1u64 << s;
+                    }
+                    if hr != tr {
+                        let (s0, s1) = order_r[hr % 8]; hr += 1;
+                        let settled = linked_r & !busy_r & !unack_r & !fin_r;
+                        linked_r &= !(settled & !(1u64 << s0) & !(1u64 << s1));
+                        fin_r |= (1u64 << s0) | (1u64 << s1);
+                    }
+                }
+                4 | 5 => {
+                    let waiting = (((fin_c | unack_c) & linked_c) | ((fin_r | unack_r) & linked_r)) & !rec;
+                    if waiting != 0 {
+                        let mut bits = waiting;
+                        for _ in 0..((x >> 8) as usize % waiting.count_ones() as usize) { bits &= bits - 1; }
+                        rec |= 1u64 << bits.trailing_zeros();
+                    }
+                }
+                _ => {
+                    want_render = ((x >> 16) % render_every) == 0;
+                    for _ in 0..4 {
+                        if !service(want_render, &mut linked_c, &mut linked_r, &mut busy_c, &mut busy_r,
+                                    &mut fin_c, &mut fin_r, &mut unack_c, &mut unack_r, &mut rec,
+                                    &mut order_c, hc, &mut tc, &mut order_r, hr, &mut tr, &mut next_slot) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if hc == tc && hr == tr {
+                loop {
+                    let waiting = (((fin_c | unack_c) & linked_c) | ((fin_r | unack_r) & linked_r)) & !rec;
+                    if waiting == 0 { break; }
+                    rec |= 1u64 << waiting.trailing_zeros();
+                }
+                let progressed = service(want_render, &mut linked_c, &mut linked_r, &mut busy_c, &mut busy_r,
+                                         &mut fin_c, &mut fin_r, &mut unack_c, &mut unack_r, &mut rec,
+                                         &mut order_c, hc, &mut tc, &mut order_r, hr, &mut tr, &mut next_slot);
+                if !progressed && busy_c == 0 && busy_r == 0 && unack_c == 0 && unack_r == 0
+                    && fin_c == 0 && fin_r == 0 && hc == tc && hr == tr
+                {
+                    return Some((step, linked_c.count_ones() as usize, linked_r.count_ones() as usize));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn pool_admission_never_wedges_mixed_compute_and_render() {
+        let wedged_shared = (1..=64u64)
+            .filter(|seed| mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), false, 25, 20_000).is_some())
+            .count();
+        // The shared budget must reproduce the 47/48 mixed wedge.
+        assert!(wedged_shared > 0);
+        // One render in 25 commands (a compute burst beside a compositor), then every second
+        // one: tiler and fragment slots settle apart, which leaves odd free counts.
+        for render_every in [25, 2] {
+            let wedged = (1..=64u64)
+                .filter(|seed| mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, render_every, 20_000).is_some())
+                .count();
+            assert_eq!(wedged, 0);
         }
     }
 }

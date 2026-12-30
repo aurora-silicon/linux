@@ -1412,6 +1412,101 @@ static bool brcmf_chip_cm3_set_active(struct brcmf_chip_priv *chip)
 	return true;
 }
 
+static bool brcmf_chip_has_srpwr(const struct brcmf_chip *pub,
+				 const struct brcmf_core *cc)
+{
+	if (!cc || cc->rev < 65)
+		return false;
+
+	switch (pub->chip) {
+	case BRCM_CC_4378_CHIP_ID:
+	case BRCM_CC_4387_CHIP_ID:
+	case BRCM_CC_4388_CHIP_ID:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * On BCM4378/BCM4387/BCM4388, firmware dynamically power-gates idle D11
+ * sub-regions via ChipCommon pwr_ctl_st (0x1e8) and drops the backplane HT
+ * clock during power save. Disabling a D11 core or firing a ChipCommon
+ * watchdog reset while its sub-region is power-gated leaves that D11 core
+ * returning AXI slave errors on subsequent firmware boots.
+ *
+ * Call this after halting the ARM CPU so firmware cannot race the request
+ * bits while entering sleep, and before disabling the D11 cores.
+ */
+static void brcmf_chip_srpwr_wake(struct brcmf_chip_priv *chip)
+{
+	struct brcmf_core *cc = brcmf_chip_get_chipcommon(&chip->pub);
+	u32 clk_reg, pwr_reg, val;
+	u32 req = CC_SRPWR_DMN_ALL_MASK << CC_SRPWR_REQ_SHIFT;
+	u32 stat = CC_SRPWR_DMN_ALL_MASK << CC_SRPWR_STAT_SHIFT;
+	int i;
+
+	if (!brcmf_chip_has_srpwr(&chip->pub, cc))
+		return;
+
+	clk_reg = CORE_CC_REG(cc->base, clk_ctl_st);
+	val = chip->ops->read32(chip->ctx, clk_reg);
+	if (val == ~0U)
+		return;
+	if (!(val & BCMA_CLKCTLST_FORCEHT))
+		chip->ops->write32(chip->ctx, clk_reg,
+				   val | BCMA_CLKCTLST_FORCEHT);
+	for (i = 0; i < 100; i++) {
+		val = chip->ops->read32(chip->ctx, clk_reg);
+		if (val == ~0U)
+			return;
+		if (val & BCMA_CLKCTLST_HAVEHT)
+			break;
+		usleep_range(20, 50);
+	}
+
+	pwr_reg = CORE_CC_REG(cc->base, pwr_ctl_st);
+	for (i = 0; i < PMU_MAX_TRANSITION_DLY / 50; i++) {
+		val = chip->ops->read32(chip->ctx, pwr_reg);
+		if (val == ~0U)
+			return;
+		if ((val & req) == req && (val & stat) == stat)
+			return;
+		if ((val & req) != req)
+			chip->ops->write32(chip->ctx, pwr_reg, val | req);
+		usleep_range(20, 50);
+	}
+}
+
+void brcmf_chip_srpwr_release(struct brcmf_chip *pub)
+{
+	struct brcmf_chip_priv *chip;
+	struct brcmf_core *cc;
+	u32 reg, val;
+
+	if (!pub)
+		return;
+
+	chip = container_of(pub, struct brcmf_chip_priv, pub);
+	cc = brcmf_chip_get_chipcommon(pub);
+	if (!brcmf_chip_has_srpwr(pub, cc))
+		return;
+
+	reg = CORE_CC_REG(cc->base, pwr_ctl_st);
+	val = chip->ops->read32(chip->ctx, reg);
+	if (val != ~0U) {
+		val &= ~(CC_SRPWR_DMN_ALL_MASK << CC_SRPWR_REQ_SHIFT);
+		chip->ops->write32(chip->ctx, reg, val);
+	}
+
+	reg = CORE_CC_REG(cc->base, clk_ctl_st);
+	val = chip->ops->read32(chip->ctx, reg);
+	if (val != ~0U) {
+		val &= ~BCMA_CLKCTLST_FORCEHT;
+		chip->ops->write32(chip->ctx, reg, val);
+	}
+}
+
 static inline void
 brcmf_chip_cr4_set_passive(struct brcmf_chip_priv *chip)
 {
@@ -1419,6 +1514,7 @@ brcmf_chip_cr4_set_passive(struct brcmf_chip_priv *chip)
 	struct brcmf_core *core;
 
 	brcmf_chip_disable_arm(chip, BCMA_CORE_ARM_CR4);
+	brcmf_chip_srpwr_wake(chip);
 
 	/* Disable the cores only and let the firmware enable them.
 	 * Releasing reset ourselves breaks BCM4387 in weird ways.
@@ -1456,6 +1552,7 @@ brcmf_chip_ca7_set_passive(struct brcmf_chip_priv *chip)
 	int i;
 
 	brcmf_chip_disable_arm(chip, BCMA_CORE_ARM_CA7);
+	brcmf_chip_srpwr_wake(chip);
 
 	/* Disable the cores only and let the firmware enable them. */
 	for (i = 0; (core = brcmf_chip_get_d11core(&chip->pub, i)); i++)
@@ -1614,6 +1711,10 @@ bool brcmf_chip_sr_capable(struct brcmf_chip *pub)
 #define BRCMF_CHIP_KUNIT_CR4_WRAP	0x18104000
 #define BRCMF_CHIP_KUNIT_PMU_BASE	0x18012000
 #define BRCMF_CHIP_KUNIT_GCI_BASE	0x18013000
+#define BRCMF_CHIP_KUNIT_D11_0_BASE	0x18031000
+#define BRCMF_CHIP_KUNIT_D11_0_WRAP	0x18131000
+#define BRCMF_CHIP_KUNIT_D11_1_BASE	0x18032000
+#define BRCMF_CHIP_KUNIT_D11_1_WRAP	0x18132000
 
 struct brcmf_chip_kunit_ctx {
 	u32 chipid;
@@ -1626,6 +1727,15 @@ struct brcmf_chip_kunit_ctx {
 	u32 cc_caps;
 	u32 cc_caps_ext;
 	u32 pmucaps;
+	u32 clk_ctl_st;
+	u32 pwr_ctl_st;
+	bool srpwr_touched;
+	bool srpwr_drop_once;
+	bool srpwr_seen_after_arm_halt;
+	bool d11_disabled_while_gated;
+	unsigned int srpwr_writes;
+	u32 d11_ioctl[2];
+	u32 d11_reset_ctl[2];
 	u32 ca7_ioctl;
 	u32 ca7_reset_ctl;
 	bool ca7_reset_stuck;
@@ -1674,6 +1784,12 @@ static u32 brcmf_chip_kunit_read32(void *data, u32 addr)
 		return ctx->pmucaps;
 	if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, eromptr))
 		return ctx->eromptr;
+	if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, clk_ctl_st))
+		return ctx->clk_ctl_st;
+	if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, pwr_ctl_st)) {
+		ctx->srpwr_touched = true;
+		return ctx->pwr_ctl_st;
+	}
 
 	if (ctx->eromptr && ctx->eromptr != ~0U &&
 	    ctx->eromptr <= U32_MAX - BRCMF_CHIP_EROM_MAX_SIZE &&
@@ -1709,6 +1825,14 @@ static u32 brcmf_chip_kunit_read32(void *data, u32 addr)
 		return ctx->sysmem_coreinfo;
 	if (addr == BRCMF_CHIP_KUNIT_SYSMEM_BASE + SYSMEMREGOFFS(bankinfo))
 		return ctx->sysmem_bankinfo;
+	if (addr == BRCMF_CHIP_KUNIT_D11_0_WRAP + BCMA_IOCTL)
+		return ctx->d11_ioctl[0];
+	if (addr == BRCMF_CHIP_KUNIT_D11_0_WRAP + BCMA_RESET_CTL)
+		return ctx->d11_reset_ctl[0];
+	if (addr == BRCMF_CHIP_KUNIT_D11_1_WRAP + BCMA_IOCTL)
+		return ctx->d11_ioctl[1];
+	if (addr == BRCMF_CHIP_KUNIT_D11_1_WRAP + BCMA_RESET_CTL)
+		return ctx->d11_reset_ctl[1];
 
 	return 0;
 }
@@ -1727,6 +1851,40 @@ static void brcmf_chip_kunit_write32(void *data, u32 addr, u32 val)
 	} else if (addr == BRCMF_CHIP_KUNIT_CR4_WRAP + BCMA_RESET_CTL) {
 		if (!ctx->cr4_reset_stuck)
 			ctx->cr4_reset_ctl = val;
+	} else if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, clk_ctl_st)) {
+		ctx->clk_ctl_st = val;
+		if (val & BCMA_CLKCTLST_FORCEHT)
+			ctx->clk_ctl_st |= BCMA_CLKCTLST_HAVEHT;
+	} else if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, pwr_ctl_st)) {
+		u32 req = (val >> CC_SRPWR_REQ_SHIFT) & CC_SRPWR_DMN_ALL_MASK;
+
+		ctx->srpwr_touched = true;
+		ctx->srpwr_writes++;
+		if ((ctx->cr4_ioctl & ARMCR4_BCMA_IOCTL_CPUHALT) ||
+		    (ctx->ca7_ioctl & ARMCR4_BCMA_IOCTL_CPUHALT))
+			ctx->srpwr_seen_after_arm_halt = true;
+		if (ctx->srpwr_drop_once && req == CC_SRPWR_DMN_ALL_MASK) {
+			/* Simulate a transient clear on the first request. */
+			ctx->srpwr_drop_once = false;
+			ctx->pwr_ctl_st = 0x00131100;
+		} else {
+			ctx->pwr_ctl_st = (val & (CC_SRPWR_DMN_ALL_MASK << CC_SRPWR_REQ_SHIFT)) |
+					  ((0x13U | req) << CC_SRPWR_STAT_SHIFT);
+		}
+	} else if (addr == BRCMF_CHIP_KUNIT_D11_0_WRAP + BCMA_IOCTL) {
+		ctx->d11_ioctl[0] = val;
+	} else if (addr == BRCMF_CHIP_KUNIT_D11_0_WRAP + BCMA_RESET_CTL) {
+		if (((ctx->pwr_ctl_st >> CC_SRPWR_STAT_SHIFT) & CC_SRPWR_DMN_ALL_MASK) !=
+		    CC_SRPWR_DMN_ALL_MASK)
+			ctx->d11_disabled_while_gated = true;
+		ctx->d11_reset_ctl[0] = val;
+	} else if (addr == BRCMF_CHIP_KUNIT_D11_1_WRAP + BCMA_IOCTL) {
+		ctx->d11_ioctl[1] = val;
+	} else if (addr == BRCMF_CHIP_KUNIT_D11_1_WRAP + BCMA_RESET_CTL) {
+		if (((ctx->pwr_ctl_st >> CC_SRPWR_STAT_SHIFT) & CC_SRPWR_DMN_ALL_MASK) !=
+		    CC_SRPWR_DMN_ALL_MASK)
+			ctx->d11_disabled_while_gated = true;
+		ctx->d11_reset_ctl[1] = val;
 	} else if (addr == BRCMF_CHIP_KUNIT_SYSMEM_BASE + SYSMEMREGOFFS(bankidx)) {
 		if (ctx->bankidx_writes < ARRAY_SIZE(ctx->written_bankidx))
 			ctx->written_bankidx[ctx->bankidx_writes] = val;
@@ -2118,6 +2276,110 @@ static void brcmf_chip_null_ops_and_link_drop_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, PTR_ERR(chip), -ENOMEM);
 }
 
+static void brcmf_chip_srpwr_passive_test(struct kunit *test)
+{
+	struct brcmf_chip_kunit_ctx ctx;
+	struct brcmf_chip *chip;
+
+	/*
+	 * BCM4378 (CR4, CC rev 67) with D11 domains power-gated (0x00130000):
+	 * brcmf_chip_set_passive() must halt ARM CR4 first, force HT clock,
+	 * wake all srpwr domains (re-asserting if cleared once), and only
+	 * then disable D11 cores.
+	 */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.chipid = brcmf_chip_kunit_axi_chipid();
+	ctx.eromptr = BRCMF_CHIP_KUNIT_EROM_BASE;
+	ctx.cr4_cap = 1;
+	ctx.cr4_bankinfo = 7;
+	ctx.clk_ctl_st = 0x00050040;
+	ctx.pwr_ctl_st = 0x00130000;
+	ctx.srpwr_drop_once = true;
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_CHIPCOMMON, 67,
+				   BRCMF_CHIP_KUNIT_CC_BASE,
+				   BRCMF_CHIP_KUNIT_CC_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_ARM_CR4, 16,
+				   BRCMF_CHIP_KUNIT_CR4_BASE,
+				   BRCMF_CHIP_KUNIT_CR4_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_80211, 84,
+				   BRCMF_CHIP_KUNIT_D11_0_BASE,
+				   BRCMF_CHIP_KUNIT_D11_0_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_80211, 84,
+				   BRCMF_CHIP_KUNIT_D11_1_BASE,
+				   BRCMF_CHIP_KUNIT_D11_1_WRAP);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_EOT;
+
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(chip));
+	KUNIT_EXPECT_TRUE(test, ctx.srpwr_seen_after_arm_halt);
+	KUNIT_EXPECT_FALSE(test, ctx.d11_disabled_while_gated);
+	KUNIT_EXPECT_GE(test, ctx.srpwr_writes, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.pwr_ctl_st, 0x001f1f00U);
+	KUNIT_EXPECT_TRUE(test, !!(ctx.clk_ctl_st & BCMA_CLKCTLST_FORCEHT));
+	KUNIT_EXPECT_EQ(test, ctx.d11_reset_ctl[0], BCMA_RESET_CTL_RESET);
+	KUNIT_EXPECT_EQ(test, ctx.d11_reset_ctl[1], BCMA_RESET_CTL_RESET);
+
+	brcmf_chip_srpwr_release(chip);
+	KUNIT_EXPECT_EQ(test,
+			ctx.pwr_ctl_st & (CC_SRPWR_DMN_ALL_MASK << CC_SRPWR_REQ_SHIFT),
+			0U);
+	KUNIT_EXPECT_FALSE(test, !!(ctx.clk_ctl_st & BCMA_CLKCTLST_FORCEHT));
+	brcmf_chip_detach(chip);
+
+	/* BCM4388 (CA7, CC rev 67) follows the same srpwr wake path. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.chipid = BRCM_CC_4388_CHIP_ID | (SOCI_AI << CID_TYPE_SHIFT);
+	ctx.eromptr = BRCMF_CHIP_KUNIT_EROM_BASE;
+	ctx.sysmem_coreinfo = 1U << SYSMEM_SRCI_SRNB_SHIFT;
+	ctx.sysmem_bankinfo = 7;
+	ctx.clk_ctl_st = 0x00050040;
+	ctx.pwr_ctl_st = 0x00130000;
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_CHIPCOMMON, 67,
+				   BRCMF_CHIP_KUNIT_CC_BASE,
+				   BRCMF_CHIP_KUNIT_CC_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_ARM_CA7, 1,
+				   BRCMF_CHIP_KUNIT_CA7_BASE,
+				   BRCMF_CHIP_KUNIT_CA7_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_SYS_MEM, 10,
+				   BRCMF_CHIP_KUNIT_SYSMEM_BASE,
+				   BRCMF_CHIP_KUNIT_SYSMEM_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_80211, 84,
+				   BRCMF_CHIP_KUNIT_D11_0_BASE,
+				   BRCMF_CHIP_KUNIT_D11_0_WRAP);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_EOT;
+
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(chip));
+	KUNIT_EXPECT_TRUE(test, ctx.srpwr_seen_after_arm_halt);
+	KUNIT_EXPECT_FALSE(test, ctx.d11_disabled_while_gated);
+	KUNIT_EXPECT_EQ(test, ctx.pwr_ctl_st, 0x001f1f00U);
+	brcmf_chip_srpwr_release(chip);
+	KUNIT_EXPECT_EQ(test,
+			ctx.pwr_ctl_st & (CC_SRPWR_DMN_ALL_MASK << CC_SRPWR_REQ_SHIFT),
+			0U);
+	brcmf_chip_detach(chip);
+
+	/* Older chips (BCM4377, CC rev 54) must not touch pwr_ctl_st. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.chipid = BRCM_CC_4377_CHIP_ID | (SOCI_AI << CID_TYPE_SHIFT);
+	ctx.eromptr = BRCMF_CHIP_KUNIT_EROM_BASE;
+	ctx.cr4_cap = 1;
+	ctx.cr4_bankinfo = 7;
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_CHIPCOMMON, 54,
+				   BRCMF_CHIP_KUNIT_CC_BASE,
+				   BRCMF_CHIP_KUNIT_CC_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_ARM_CR4, 1,
+				   BRCMF_CHIP_KUNIT_CR4_BASE,
+				   BRCMF_CHIP_KUNIT_CR4_WRAP);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_EOT;
+
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(chip));
+	brcmf_chip_srpwr_release(chip);
+	KUNIT_EXPECT_FALSE(test, ctx.srpwr_touched);
+	brcmf_chip_detach(chip);
+}
+
 static struct kunit_case brcmf_chip_kunit_cases[] = {
 	KUNIT_CASE(brcmf_chip_erom_bounds_test),
 	KUNIT_CASE(brcmf_chip_missing_chipcommon_test),
@@ -2125,6 +2387,7 @@ static struct kunit_case brcmf_chip_kunit_cases[] = {
 	KUNIT_CASE(brcmf_chip_erom_base_wrap_and_aob_test),
 	KUNIT_CASE(brcmf_chip_arm_set_active_test),
 	KUNIT_CASE(brcmf_chip_null_ops_and_link_drop_test),
+	KUNIT_CASE(brcmf_chip_srpwr_passive_test),
 	{}
 };
 

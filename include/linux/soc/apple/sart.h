@@ -75,5 +75,6 @@ bool apple_sart_is_inherited_region(struct apple_sart *sart, phys_addr_t paddr,
 int apple_sart_replay(struct apple_sart *sart);
 /* ANS's read-only last check, after supplier suspend_late. No ownership transfer. */
 int apple_sart_sleep_validate(struct apple_sart *sart);
+int apple_sart_managed_validate(struct apple_sart *sart);
 
 #endif /* _LINUX_SOC_APPLE_SART_H_ */

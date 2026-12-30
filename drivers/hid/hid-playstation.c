@@ -54,6 +54,7 @@ struct ps_device {
 
 	int (*parse_report)(struct ps_device *dev, struct hid_report *report, u8 *data, int size);
 	void (*remove)(struct ps_device *dev);
+	void (*hidraw_close)(struct ps_device *dev);
 };
 
 /* Calibration data for playstation motion sensors. */
@@ -1734,6 +1735,18 @@ static void dualsense_set_player_leds(struct dualsense *ds)
 	dualsense_schedule_work(ds);
 }
 
+static void dualsense_hidraw_close(struct ps_device *ps_dev)
+{
+	struct dualsense *ds = container_of(ps_dev, struct dualsense, base);
+
+	/* Resync motors to evdev FF state (0 when idle) after a hidraw writer exits. */
+	scoped_guard(spinlock_irqsave, &ds->base.lock) {
+		ds->update_rumble = true;
+		if (ds->output_worker_initialized)
+			schedule_work(&ds->output_worker);
+	}
+}
+
 static struct ps_device *dualsense_create(struct hid_device *hdev)
 {
 	struct dualsense *ds;
@@ -1771,6 +1784,7 @@ static struct ps_device *dualsense_create(struct hid_device *hdev)
 	ps_dev->battery_status = POWER_SUPPLY_STATUS_UNKNOWN;
 	ps_dev->parse_report = dualsense_parse_report;
 	ps_dev->remove = dualsense_remove;
+	ps_dev->hidraw_close = dualsense_hidraw_close;
 	INIT_WORK(&ds->output_worker, dualsense_output_worker);
 	ds->output_worker_initialized = true;
 	hid_set_drvdata(hdev, ds);
@@ -2721,6 +2735,18 @@ static void dualshock4_set_default_lightbar_colors(struct dualshock4 *ds4)
 	dualshock4_schedule_work(ds4);
 }
 
+static void dualshock4_hidraw_close(struct ps_device *ps_dev)
+{
+	struct dualshock4 *ds4 = container_of(ps_dev, struct dualshock4, base);
+
+	/* Resync motors to evdev FF state (0 when idle) after a hidraw writer exits. */
+	scoped_guard(spinlock_irqsave, &ds4->base.lock) {
+		ds4->update_rumble = true;
+		if (ds4->output_worker_initialized)
+			schedule_work(&ds4->output_worker);
+	}
+}
+
 static struct ps_device *dualshock4_create(struct hid_device *hdev)
 {
 	struct dualshock4 *ds4;
@@ -2765,6 +2791,7 @@ static struct ps_device *dualshock4_create(struct hid_device *hdev)
 	ps_dev->battery_status = POWER_SUPPLY_STATUS_UNKNOWN;
 	ps_dev->parse_report = dualshock4_parse_report;
 	ps_dev->remove = dualshock4_remove;
+	ps_dev->hidraw_close = dualshock4_hidraw_close;
 	INIT_WORK(&ds4->output_worker, dualshock4_output_worker);
 	ds4->output_worker_initialized = true;
 	hid_set_drvdata(hdev, ds4);
@@ -2961,12 +2988,21 @@ static const struct hid_device_id ps_devices[] = {
 };
 MODULE_DEVICE_TABLE(hid, ps_devices);
 
+static void ps_hidraw_close(struct hid_device *hdev)
+{
+	struct ps_device *dev = hid_get_drvdata(hdev);
+
+	if (dev && dev->hidraw_close)
+		dev->hidraw_close(dev);
+}
+
 static struct hid_driver ps_driver = {
 	.name		= "playstation",
 	.id_table	= ps_devices,
 	.probe		= ps_probe,
 	.remove		= ps_remove,
 	.raw_event	= ps_raw_event,
+	.on_hidraw_close = ps_hidraw_close,
 	.driver = {
 		.dev_groups = ps_device_groups,
 	},

@@ -580,9 +580,10 @@ impl SndSocT8140AopData {
         }
     }
 
-    /// A system sleep: nothing the firmware runs may outlast the streams, whose DMA stops with
-    /// the sleep. Each one's next prepare or start asks for it again.
-    pub(super) fn sleep_stop(&self) {
+    /// Before any device suspends: stop what the firmware runs for the card's
+    /// microphones and release their privacy indicators ahead of async display
+    /// suspend. Each one's next prepare asks for admission again.
+    pub(super) fn sleep_stop_mics(&self) {
         if self.powered.xchg(false, Relaxed) {
             let stopped = self.lpai_run_put();
             if let Err(e) = &stopped {
@@ -596,6 +597,12 @@ impl SndSocT8140AopData {
         let stopped = self.hpai_stop();
         *self.hpai_supply.lock() = None;
         self.hpai_gate.release(&self.dev, stopped);
+    }
+
+    /// During device suspend: nothing the firmware runs may outlast the sound
+    /// card's speaker and jack back-ends, whose DMA stops with the sleep. Each
+    /// one's next prepare or start asks for it again.
+    pub(super) fn sleep_stop_streams(&self) {
         if let Err(e) = self.spkr_prepare() {
             dev_err!(self.dev, "spkr: stop failed: {:?}\n", e);
         }

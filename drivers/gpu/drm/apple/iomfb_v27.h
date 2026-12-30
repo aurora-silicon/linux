@@ -197,6 +197,17 @@ struct drm_mode_fb_cmd2;
 
 extern const struct drm_framebuffer_funcs apple_drm_client_fb_funcs;
 
+#if IS_ENABLED(CONFIG_KUNIT)
+struct drm_atomic_commit;
+struct iomfb_transaction;
+
+void apple_v27_fastset_invalidate_idle(struct drm_atomic_commit *state);
+bool dcpep_cb_idle_surface_release_v27(struct apple_dcp *dcp, int tag,
+				       void *out, void *in);
+void iomfb_clear_start(struct apple_dcp *dcp,
+		       struct iomfb_transaction *transaction);
+#endif
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 struct drm_framebuffer *
 apple_test_fb_create(struct drm_device *dev, struct drm_file *file,
@@ -208,11 +219,15 @@ void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp);
 bool iomfb_v27_idle_cache_fb_eligible(const struct drm_framebuffer *fb);
 bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
 					 const struct drm_display_mode *phys,
+					 const struct dcp_surface *surf,
 					 const struct dcp_rect *src_rect,
-					 const struct dcp_rect *dst_rect);
+					 const struct dcp_rect *dst_rect,
+					 u32 expected_dst_y);
 bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
+					const struct dcp_surface *surf,
 					const struct dcp_rect *src_rect,
-					const struct dcp_rect *dst_rect);
+					const struct dcp_rect *dst_rect,
+					u32 expected_dst_y);
 void iomfb_v27_idle_cache_on_present(struct apple_dcp *dcp,
 				     const struct dcp_surface *surf,
 				     const struct dcp_rect *src_rect,

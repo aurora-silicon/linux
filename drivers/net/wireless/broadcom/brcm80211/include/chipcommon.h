@@ -151,7 +151,8 @@ struct chipcregs {
 	/* Clock control and hardware workarounds (corerev >= 20) */
 	u32 clk_ctl_st;	/* 0x1e0 */
 	u32 hw_war;
-	u32 PAD[70];
+	u32 pwr_ctl_st;	/* 0x1e8, corerev >= 65 */
+	u32 PAD[69];
 
 	/* UARTs */
 	u8 uart0data;	/* 0x300 */
@@ -301,6 +302,11 @@ struct chipcregs {
 #define PMU_RCTL_MACPHY_DISABLE_MASK        (1 << 26)
 #define PMU_RCTL_LOGIC_DISABLE_MASK         (1 << 27)
 
+
+/* pwr_ctl_st, corerev >= 65 */
+#define CC_SRPWR_REQ_SHIFT		8
+#define CC_SRPWR_STAT_SHIFT		16
+#define CC_SRPWR_DMN_ALL_MASK		0x1f
 
 /* watchdog */
 #define CC_WD_SSRESET_PCIE_F0_EN	0x10000000

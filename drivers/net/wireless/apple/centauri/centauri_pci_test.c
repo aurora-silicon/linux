@@ -509,6 +509,31 @@ static void centauri_board_table_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, board->compatible);
 }
 
+static void centauri_d3hot_pmctrl_test(struct kunit *test)
+{
+	/* Clears prior state and PME_En when wake is not armed. */
+	KUNIT_EXPECT_EQ(test,
+			centauri_d3hot_pmctrl(PCI_PM_CTRL_PME_ENABLE | 0x0080, false),
+			(u16)(0x0080 | (__force u16)PCI_D3hot));
+
+	/* Sets D3hot and preserves/sets PME_En when wake is armed. */
+	KUNIT_EXPECT_EQ(test,
+			centauri_d3hot_pmctrl(0x0080, true),
+			(u16)(0x0080 | (__force u16)PCI_D3hot | PCI_PM_CTRL_PME_ENABLE));
+
+	/* Null pdev / missing pm_cap helpers must be safe no-ops. */
+	centauri_set_d3hot(NULL, false);
+	centauri_ensure_d0(NULL);
+}
+
+static void centauri_control_sleep_no_ipc_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc(test);
+
+	KUNIT_EXPECT_EQ(test, centauri_control_sleep(c, true), -EIO);
+	KUNIT_EXPECT_EQ(test, centauri_control_sleep(c, false), -EIO);
+}
+
 static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_pm_prepare_refuses_active_recovery_test),
 	KUNIT_CASE(centauri_pm_defers_and_requeues_recovery_test),
@@ -523,6 +548,8 @@ static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_boot_stage_needs_warm_reset_test),
 	KUNIT_CASE(centauri_beta_fault_routes_to_owner_test),
 	KUNIT_CASE(centauri_board_table_test),
+	KUNIT_CASE(centauri_d3hot_pmctrl_test),
+	KUNIT_CASE(centauri_control_sleep_no_ipc_test),
 	{}
 };
 

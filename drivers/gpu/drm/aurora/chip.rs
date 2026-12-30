@@ -693,9 +693,7 @@ pub(crate) struct M5Board {
     /// state its performance controllers run the GPU at (stock `Board::relative_frequency`).
     pub(crate) rel_freq: [u32; 16],
     /// Whether a kick waits in firmware for other queues' kicks of its VM (`FwWaits`) rather
-    /// than on the host, for compute ones only where they declare a visible completion (stock
-    /// `Board::firmware_cross_waits`, g17/fw/m5/initdata.rs:3970-3982: J714, J716C and J813,
-    /// not J775D).
+    /// than on the host, for compute ones only where they declare a visible completion.
     pub(crate) firmware_cross_waits: bool,
     /// Whether the host encodings are the G17D ones measured on the M5 Ultra where they differ
     /// from J714's (stock `Board::g17d_forms`, g17/fw/m5/initdata.rs:3941).
@@ -1126,9 +1124,8 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     ],
     /* `relative_frequency(&J775D_GPU_PERF_STATES, J775D_PERF_FLOOR)` (initdata.rs:3056). */
     rel_freq: relative_frequency(&M5_STATE_MHZ, J775D_PERF_FLOOR),
-    /* Stock leaves the M5 Ultra's cross-queue waits on the host (`Board::firmware_cross_waits`
-     * is false for J775D, g17/fw/m5/initdata.rs:3970-3982). */
-    firmware_cross_waits: false,
+    /* Firmware cross-queue waits and compute visible completion are enabled on J775D. */
+    firmware_cross_waits: true,
     g17d_forms: true,
     j813_forms: false,
     hw_data_insert: true,
@@ -1548,9 +1545,12 @@ const _: () = {
     /* The M5 Pro's pools: 4 MiB blocks over a 4 GiB inventory (an 8 MiB directory). */
     assert!(M5_J714.block_bytes() == 0x40_0000 && M5_J714.dir_entries() == 0x10_0000);
     assert!(M5_J716C.block_bytes() == 0x80_0000 && M5_J716C.dir_entries() == 0x20_0000);
-    /* Both take other queues' waits in firmware (stock initdata.rs:3970-3982). */
-    assert!(M5_J714.firmware_cross_waits && M5_J716C.firmware_cross_waits);
-    assert!(!M5_J775D.firmware_cross_waits);
+    /* All T6050 boards take other queues' waits in firmware. */
+    assert!(
+        M5_J714.firmware_cross_waits
+            && M5_J716C.firmware_cross_waits
+            && M5_J775D.firmware_cross_waits
+    );
     /* At most `COMPUTE_CHANNELS_MAX` (stock g17/pairs.rs:37). */
     assert!(
         M5_J714.compute_channels == 3
@@ -1640,6 +1640,11 @@ impl ChipSpec {
 
     pub(crate) const fn with_sleep_prepare(mut self, sram: SleepSram) -> Self {
         self.sleep_stop = SleepStop::Prepare;
+        self.sleep_sram = Some(sram);
+        self
+    }
+
+    pub(crate) const fn with_sleep_sram(mut self, sram: SleepSram) -> Self {
         self.sleep_sram = Some(sram);
         self
     }
@@ -1862,6 +1867,18 @@ impl ChipSpec {
         self.is_m5_family() && !self.is_g17p_silicon()
     }
 
+    /// Whether the driver may clear Region C performance effort to 0 after a 2 ms drain on
+    /// light paced workloads instead of holding it for the full 50 ms idle window.
+    /// Excluded on classic/Tier-3 chips and on G17P / A18 Pro silicon (both 26.6.2 and
+    /// 27.2+ specs), matching [`Self::has_demand_effort`]: at effort 0 its firmware stalled
+    /// concurrent geometry and tessellation work until the GPU restarted.
+    #[inline]
+    pub(crate) const fn has_split_effort_hold(&self) -> bool {
+        !self.is_classic_or_tier3()
+            && !self.is_g17p_silicon()
+            && !(self.gpu_gen == 17 && self.gpu_variant == 'P' as u32)
+    }
+
     /// Whether the GPU runs on G17P (HAL200) silicon under the common 26B123 firmware protocol.
     #[inline]
     pub(crate) const fn is_g17p_silicon(&self) -> bool {
@@ -1929,6 +1946,15 @@ impl ChipSpec {
     /// (the M5 boards that take firmware cross-queue waits; g17/runtime/backend.rs:184-186).
     pub(crate) fn compute_visible_completion(&self) -> bool {
         self.m5.is_some_and(|board| board.firmware_cross_waits)
+    }
+
+    /// Whether compute packets accept `DRM_AURORA_COMPUTE_COST_*` placement hints
+    /// (`DRM_AURORA_FEAT_COMPUTE_PLACEMENT`). Kept off on two-die G17D where compute stays on
+    /// the primary channel.
+    pub(crate) fn compute_placement(&self) -> bool {
+        !self.is_classic()
+            && self.compute_visible_completion()
+            && !self.m5.is_some_and(|b| b.g17d_forms)
     }
 
     /// Whether renders participate in cross-queue firmware waits (both exporting fragment
@@ -2881,6 +2907,11 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &MMIO_PROFILE_G15C,
         &CLASSIC_LAYOUT_G15C,
     )
+    .with_sleep_sram(SleepSram {
+        offset: 0xd6_0000,
+        save_len: 0x2_0000,
+        restore_len: 0x1_4000,
+    })
     .with_render_beside_long_compute(),
     classic_42(
         "Apple G15D (M3 Ultra)",

@@ -1380,10 +1380,15 @@ static int t8132_ext_out_init(struct drm_device *drm, struct platform_device *pd
 	drm_plane_enable_fb_damage_clips(&out->plane);
 	/* Every plane of the device has a zpos, or none may: the panel's do. */
 	ret = drm_plane_create_zpos_immutable_property(&out->plane, 0);
-	/* Frames go out opaque, ARGB8888 ones too. */
+	/*
+	 * Frames go out opaque, ARGB8888 ones too. With nothing below this
+	 * plane "Pre-multiplied" looks the same, and older KWin sets it
+	 * without checking that it is offered.
+	 */
 	if (!ret)
 		ret = drm_plane_create_blend_mode_property(&out->plane,
-							   BIT(DRM_MODE_BLEND_PIXEL_NONE));
+							   BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+							   BIT(DRM_MODE_BLEND_PREMULTI));
 	if (ret)
 		goto err_plane;
 	ret = drm_crtc_init_with_planes(drm, &out->crtc, &out->plane, NULL,

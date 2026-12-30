@@ -196,6 +196,9 @@ struct thermal_zone_params {
 	/* Integral time relative to k_pu, in ms; 0 keeps the per-poll estimate. */
 	u32 integral_time_constant_ms;
 
+	/* Overshoot span for k_po, in mC; 0 keeps control minus switch-on. */
+	u32 overshoot_range_mc;
+
 	/*
 	 * Consecutive zone updates at or above a critical trip before it
 	 * acts; 0 or 1 act on the first. Only meaningful for a polled zone.

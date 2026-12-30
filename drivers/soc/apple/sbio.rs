@@ -2852,13 +2852,13 @@ impl SepData {
                 "Touch ID: the persisted identity keybag did not recover\n"
             );
             // Only the 13.5 key store records the UUID it generated. An M2
-            // Pro/Max uses it before system firmware 26.3 and variant 5 after.
+            // Pro/Max uses it through system firmware 26.3 and variant 5 after.
             if self.profile.key_store == profile::KeyStore::Variant5
                 && stored.uuid_provenance() == crate::keybag::UuidProvenance::AsGenerated
             {
                 dev_err_ratelimited!(
                     self.dev,
-                    "Touch ID: the keybag was made by the 13.5 key store, but this enclave speaks variant 5; if macOS was updated past 26.2, start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
+                    "Touch ID: the keybag was made by the 13.5 key store, but this enclave speaks variant 5; if macOS was updated past 26.3, start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
                 );
             }
             // On a warm-registration Mac the UUID read back from the bag is
@@ -5577,6 +5577,7 @@ impl SepData {
                 guard.abort();
                 let _ = guard.take_done();
                 drop(guard);
+                self.left_unanswered.store(true, Relaxed);
                 return Err(ETIMEDOUT);
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an
@@ -5677,6 +5678,7 @@ impl SepData {
             }
             if remaining == 0 {
                 drop(guard);
+                self.left_unanswered.store(true, Relaxed);
                 return Err(ETIMEDOUT);
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an
@@ -6937,6 +6939,7 @@ impl SepData {
     }
 
     fn bio_attest(&self, arg: usize) -> Result<bio::Handled> {
+        bio::require_admin()?;
         let user = kernel::uaccess::UserPtr::from_addr(arg);
         let req: bio::Attest =
             kernel::uaccess::UserSlice::new(user, core::mem::size_of::<bio::Attest>())
