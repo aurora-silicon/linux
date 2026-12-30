@@ -1499,23 +1499,148 @@ static void ave_scan_nals(const u8 *p, size_t len, bool hevc, bool *key, bool *p
 	}
 }
 
+static bool ave_h264_high_profile(u8 profile_idc)
+{
+	switch (profile_idc) {
+	case 44:
+	case 83:
+	case 86:
+	case 100:
+	case 110:
+	case 118:
+	case 122:
+	case 128:
+	case 134:
+	case 135:
+	case 138:
+	case 139:
+	case 244:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Check that @nal begins with a syntactically valid H.264 SPS (ITU-T H.264
+ * 7.3.1, 7.3.2.1.1, Table A-1). Metadata buffers also hold tables of 32-bit
+ * counters where a value like 0x0701 after two zero bytes looks like a start
+ * code and NAL type 7.
+ */
+static bool ave_valid_h264_sps(const u8 *nal, size_t len)
+{
+	struct ave_rbsp r;
+	bool high;
+	s64 v;
+
+	if (len < 5)
+		return false;
+	/* forbidden_zero_bit == 0, nal_ref_idc != 0, nal_unit_type == 7 */
+	if ((nal[0] & 0x9f) != 7 || !(nal[0] & 0x60))
+		return false;
+	high = ave_h264_high_profile(nal[1]);
+	if (!high && nal[1] != 66 && nal[1] != 77 && nal[1] != 88)
+		return false;
+	/* reserved_zero_2bits in constraint_set_flags */
+	if (nal[2] & 0x03)
+		return false;
+	/* level_idc: Table A-1 (1b / 1.0 .. 6.2) */
+	if (nal[3] < 9 || nal[3] > 62)
+		return false;
+
+	ave_rbsp_init(&r, nal + 4, len - 4);
+	v = ave_rbsp_ue(&r); /* seq_parameter_set_id */
+	if (v < 0 || v > 31)
+		return false;
+	if (high) {
+		v = ave_rbsp_ue(&r); /* chroma_format_idc */
+		if (v < 0 || v > 3)
+			return false;
+		if (v == 3 && ave_rbsp_bit(&r) < 0) /* separate_colour_plane */
+			return false;
+		v = ave_rbsp_ue(&r); /* bit_depth_luma_minus8 */
+		if (v < 0 || v > 6)
+			return false;
+		v = ave_rbsp_ue(&r); /* bit_depth_chroma_minus8 */
+		if (v < 0 || v > 6)
+			return false;
+		if (ave_rbsp_bit(&r) < 0) /* qpprime_y_zero_transform_bypass */
+			return false;
+		v = ave_rbsp_bit(&r); /* seq_scaling_matrix_present_flag */
+		if (v < 0)
+			return false;
+		if (v)
+			return true;
+	}
+	v = ave_rbsp_ue(&r); /* log2_max_frame_num_minus4 */
+	if (v < 0 || v > 12)
+		return false;
+	v = ave_rbsp_ue(&r); /* pic_order_cnt_type */
+	if (v < 0 || v > 2)
+		return false;
+	if (v == 0) {
+		v = ave_rbsp_ue(&r); /* log2_max_pic_order_cnt_lsb_minus4 */
+		if (v < 0 || v > 12)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Check that @nal begins with a syntactically valid HEVC VPS (ITU-T H.265
+ * 7.3.1.2, 7.3.2.1, 7.4.2.2, 7.4.3.1).
+ */
+static bool ave_valid_hevc_vps(const u8 *nal, size_t len)
+{
+	struct ave_rbsp r;
+
+	/*
+	 * 2-byte NAL header (forbidden_zero_bit == 0, type == 32,
+	 * nuh_layer_id == 0, nuh_temporal_id_plus1 == 1) plus at least the
+	 * 4-byte fixed VPS header and 12-byte general profile_tier_level.
+	 */
+	if (len < 18 || nal[0] != 0x40 || nal[1] != 0x01)
+		return false;
+	ave_rbsp_init(&r, nal + 2, len - 2);
+	if (r.n < 16)
+		return false;
+	/* vps_max_sub_layers_minus1 (0..6) */
+	if (((r.b[1] >> 1) & 0x7) > 6)
+		return false;
+	/* vps_reserved_0xffff_16bits */
+	if (r.b[2] != 0xff || r.b[3] != 0xff)
+		return false;
+	/* general_profile_space must be 0, profile_idc or compat flags set */
+	if (r.b[4] & 0xc0)
+		return false;
+	return (r.b[4] & 0x1f) || r.b[5] || r.b[6] || r.b[7] || r.b[8];
+}
+
+static bool ave_valid_param_nal(const u8 *nal, size_t len, bool hevc)
+{
+	return hevc ? ave_valid_hevc_vps(nal, len) : ave_valid_h264_sps(nal, len);
+}
+
 /* Where in the metadata buffer do the parameter sets start, if anywhere? */
 static int ave_find_params(const u8 *meta, size_t meta_bytes, bool hevc)
 {
 	if (!meta)
 		return -ENOENT;
 	if (meta_bytes > AVE_META_PARAMS &&
-	    ave_starts_annexb(meta + AVE_META_PARAMS, meta_bytes - AVE_META_PARAMS))
-		return AVE_META_PARAMS;
+	    ave_starts_annexb(meta + AVE_META_PARAMS, meta_bytes - AVE_META_PARAMS)) {
+		size_t sc = meta[AVE_META_PARAMS + 2] == 1 ? 3 : 4;
+
+		if (ave_valid_param_nal(meta + AVE_META_PARAMS + sc,
+					meta_bytes - AVE_META_PARAMS - sc, hevc))
+			return AVE_META_PARAMS;
+	}
 	/* Not at the HEVC offset: look for an SPS (H.264) or VPS (HEVC). */
 	for (size_t i = AVE_META_SCAN_FROM; i + 4 < meta_bytes; i++) {
-		u8 type;
-
 		if (meta[i] || meta[i + 1] || meta[i + 2] != 1)
 			continue;
-		type = hevc ? (meta[i + 3] >> 1) & 0x3f : meta[i + 3] & 0x1f;
-		if (type == (hevc ? 32 : 7))
+		if (ave_valid_param_nal(meta + i + 3, meta_bytes - (i + 3), hevc))
 			return i > AVE_META_SCAN_FROM && !meta[i - 1] ? i - 1 : i;
+		i += 2;
 	}
 	return -ENOENT;
 }
@@ -2288,6 +2413,179 @@ static void ave_sess_starved_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ave_sess_starved(sess));
 }
 
+static void ave_sess_find_params_test(struct kunit *test)
+{
+	/* Real H.264 High@L4.0 SPS + PPS prefix from AVE metadata. */
+	static const u8 h264_params[] = {
+		0x00, 0x00, 0x00, 0x01, 0x27, 0x64, 0x00, 0x28,
+		0xac, 0x56, 0x80, 0x78, 0x02, 0x27, 0xe5, 0x84,
+		0x00, 0x00, 0x00, 0x01, 0x28, 0xee, 0x3c, 0xb0,
+	};
+	/* Real H.264 Baseline@L3.1 SPS prefix. */
+	static const u8 h264_base_sps[] = {
+		0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1f, 0xd9,
+		0x00, 0xa0, 0x47, 0xfe,
+	};
+	/* Real HEVC Main 10@L4.0 VPS prefix (with EPB 0x03 bytes). */
+	static const u8 hevc_vps[] = {
+		0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01,
+		0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
+		0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+		0x78, 0xac, 0x09,
+	};
+	/* 32-bit LE counter table from #9158: 0x0701, 0x0875, 0x0990, 0x0a5e, 0x0935. */
+	static const u32 counters_0701[] = {
+		0x00000500, 0x00000701, 0x00000875, 0x00000990,
+		0x00000a5e, 0x00000935,
+	};
+	/* Higher counter with non-zero nal_ref_idc (0x2701) must also be rejected. */
+	static const u32 counters_2701[] = {
+		0x00000500, 0x00002701, 0x00002875, 0x00002990,
+	};
+	/* Counter mimicking High profile header but invalid level_idc (0x75). */
+	static const u8 bad_level[] = {
+		0x00, 0x00, 0x01, 0x27, 0x64, 0x00, 0x75, 0xac, 0x56,
+	};
+	/* Counter mimicking High@L4.0 header but invalid log2_max_frame_num_minus4 (32). */
+	static const u8 bad_rbsp[] = {
+		0x00, 0x00, 0x01, 0x27, 0x64, 0x00, 0x28, 0xac, 0x04, 0x38,
+	};
+	/* Fake HEVC VPS counter table without 0xffff reserved word. */
+	static const u8 bad_vps[] = {
+		0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0x00,
+		0x00, 0x02, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00,
+	};
+	struct device *dev;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+	struct ave_fw_layout *layout;
+	struct ave_sess_test_vb2 *dst;
+	u8 *meta, *coded;
+	bool key = false;
+
+	meta = kunit_kzalloc(test, 0xc000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, meta);
+
+	/* 1. Counter tables matching 00 00 01 07 or 00 00 01 27 are rejected. */
+	for (size_t i = 0; i < ARRAY_SIZE(counters_0701); i++)
+		put_unaligned_le32(counters_0701[i], meta + 0x300 + i * 4);
+	KUNIT_EXPECT_EQ(test, ave_find_params(meta, 0xc000, false), -ENOENT);
+
+	memset(meta, 0, 0xc000);
+	for (size_t i = 0; i < ARRAY_SIZE(counters_2701); i++)
+		put_unaligned_le32(counters_2701[i], meta + 0x300 + i * 4);
+	KUNIT_EXPECT_EQ(test, ave_find_params(meta, 0xc000, false), -ENOENT);
+
+	memset(meta, 0, 0xc000);
+	memcpy(meta + 0x300, bad_level, sizeof(bad_level));
+	KUNIT_EXPECT_EQ(test, ave_find_params(meta, 0xc000, false), -ENOENT);
+
+	memset(meta, 0, 0xc000);
+	memcpy(meta + 0x300, bad_rbsp, sizeof(bad_rbsp));
+	KUNIT_EXPECT_EQ(test, ave_find_params(meta, 0xc000, false), -ENOENT);
+
+	/* 2. Counter table before a real H.264 SPS is skipped to find the SPS. */
+	memset(meta, 0, 0xc000);
+	for (size_t i = 0; i < ARRAY_SIZE(counters_0701); i++)
+		put_unaligned_le32(counters_0701[i], meta + 0x300 + i * 4);
+	memcpy(meta + 0x600, h264_params, sizeof(h264_params));
+	KUNIT_EXPECT_EQ(test, ave_find_params(meta, 0xc000, false), 0x600);
+
+	/* 3. Baseline 3-byte start-code SPS is accepted. */
+	memset(meta, 0, 0xc000);
+	memcpy(meta + 0x401, h264_base_sps, sizeof(h264_base_sps));
+	KUNIT_EXPECT_EQ(test, ave_find_params(meta, 0xc000, false), 0x400);
+
+	/* 4. HEVC: reject fake VPS at AVE_META_PARAMS, accept real VPS there. */
+	memset(meta, 0, 0xc000);
+	memcpy(meta + AVE_META_PARAMS, bad_vps, sizeof(bad_vps));
+	KUNIT_EXPECT_EQ(test, ave_find_params(meta, 0xc000, true), -ENOENT);
+
+	memset(meta, 0, 0xc000);
+	memcpy(meta + AVE_META_PARAMS, hevc_vps, sizeof(hevc_vps));
+	KUNIT_EXPECT_EQ(test, ave_find_params(meta, 0xc000, true),
+			AVE_META_PARAMS);
+
+	/* 5. End-to-end: P-frame and later keyframe with counter tables keep cached SPS/PPS. */
+	dev = kunit_device_register(test, "ave-sess-params-test");
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	layout = kunit_kzalloc(test, sizeof(*layout), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	coded = kunit_kzalloc(test, 16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, layout);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, coded);
+
+	layout->kind = AVE_LAYOUT_9003;
+	layout->result[0].coded_bytes = 0x120;
+	ave->dev = dev;
+	ave->layout = layout;
+	ctx->ave = ave;
+	ctx->sess = sess;
+	sess->p.codec = AVE_CODEC_H264;
+	sess->p.coded_cap = 128;
+	sess->p.rc_mode = AVE_RC_CQ;
+	sess->p.fps_num = 30;
+	sess->p.fps_den = 1;
+	sess->slot[0].meta.cpu = meta;
+	sess->slot[0].meta.size = 0xc000;
+	sess->slot[0].coded.cpu = coded;
+	sess->slot[0].coded.size = 16;
+
+	/* Frame 0 (IDR): real SPS/PPS in meta are prepended and cached. */
+	memset(meta, 0, 0xc000);
+	put_unaligned_le32(8, meta + 0x120);
+	memcpy(meta + 0x600, h264_params, sizeof(h264_params));
+	coded[0] = 0;
+	coded[1] = 0;
+	coded[2] = 0;
+	coded[3] = 1;
+	coded[4] = 0x65; /* IDR slice */
+	coded[5] = 0x88;
+	coded[6] = 0x84;
+	coded[7] = 0x21;
+	ave_sess_test_init_dst(dst);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_EQ(test, sess->param_sets_cache_len, sizeof(h264_params));
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(h264_params) + 8);
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, h264_params, sizeof(h264_params));
+
+	/* Frame 1 (P-frame): counter table in meta must not prepend or poison cache. */
+	memset(meta, 0, 0xc000);
+	put_unaligned_le32(8, meta + 0x120);
+	for (size_t i = 0; i < ARRAY_SIZE(counters_0701); i++)
+		put_unaligned_le32(counters_0701[i], meta + 0x300 + i * 4);
+	coded[4] = 0x41; /* non-IDR P slice */
+	key = false;
+	ave_sess_test_init_dst(dst);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_FALSE(test, key);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0), 8U);
+	KUNIT_EXPECT_EQ(test, sess->param_sets_cache_len, sizeof(h264_params));
+	KUNIT_EXPECT_MEMEQ(test, sess->param_sets_cache, h264_params,
+			   sizeof(h264_params));
+
+	/* Frame 2 (IDR without inline SPS/PPS): counter table ignored, cache replayed. */
+	coded[4] = 0x65;
+	key = false;
+	ave_sess_test_init_dst(dst);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(h264_params) + 8);
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, h264_params, sizeof(h264_params));
+}
+
 static struct kunit_case ave_sess_kunit_cases[] = {
 	KUNIT_CASE(ave_sess_starved_test),
 	KUNIT_CASE(ave_sess_dump_bounds_test),
@@ -2295,6 +2593,7 @@ static struct kunit_case ave_sess_kunit_cases[] = {
 	KUNIT_CASE(ave_sess_mctf_borrow_rollback_test),
 	KUNIT_CASE(ave_sess_level_and_fps_guard_test),
 	KUNIT_CASE(ave_sess_reply_done_fifo_cap_test),
+	KUNIT_CASE(ave_sess_find_params_test),
 	{}
 };
 
