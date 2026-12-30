@@ -9867,6 +9867,8 @@ lost:
 }
 
 
+#define APPLE_PCIE_MANAGED_PORTS 4
+
 /* The Centauri worker holds system sleep, rescan/remove and runtime PM
  * across these three calls. Pin the SMC before freeing DMA resources.
  * No platform sleep notifier, shared PHY or shared DART slice changes.
@@ -9879,7 +9881,7 @@ struct apple_pcie_radio_managed {
 	struct device *dart;
 	struct apple_smc_warm_reset warm;
 	bool detached, used, unlocked, radio_ready;
-	struct apple_pcie_managed_state links[4];
+	struct apple_pcie_managed_state links[APPLE_PCIE_MANAGED_PORTS];
 };
 
 static int apple_pcie_managed_group_prepare(struct apple_pcie_radio_managed *t);
@@ -10227,29 +10229,59 @@ restore_cmd:
 	return ret;
 }
 
+/*
+ * Only inspect the enumerated devices under the rescan/remove lock.
+ * The first check runs before freeze and must not wake the ports.
+ */
+static struct pci_dev *apple_pcie_managed_peer(struct pci_bus *bus, unsigned int idx)
+{
+	struct apple_pcie_tunnel_use use = {};
+	struct pci_dev *ep;
+
+	if (!bus || !list_is_singular(&bus->devices) || !list_empty(&bus->children))
+		return ERR_PTR(-EBUSY);
+
+	ep = list_first_entry(&bus->devices, struct pci_dev, bus_list);
+	if (ep->devfn || ep->subordinate || !READ_ONCE(ep->driver) ||
+	    !apple_pcie_managed_endpoint(idx, ep->vendor, ep->device))
+		return ERR_PTR(-ENODEV);
+	apple_pcie_disks_below(&ep->dev, &use);
+	if (use.disks || use.open)
+		return ERR_PTR(-EBUSY);
+	return ep;
+}
+
+bool apple_pcie_radio_peers_ready(struct pci_dev *bridge)
+{
+	if (!bridge || !pci_is_root_bus(bridge->bus) || bridge->devfn)
+		return false;
+
+	for (int i = 1; i < APPLE_PCIE_MANAGED_PORTS; i++) {
+		struct pci_dev *rp __free(pci_dev_put) = pci_get_slot(bridge->bus, PCI_DEVFN(i, 0));
+
+		if (!rp || IS_ERR(apple_pcie_managed_peer(rp->subordinate, i)))
+			return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_pcie_radio_peers_ready);
+
 /* Called with the rescan/remove lock and the root port active. */
 static int apple_pcie_managed_check(struct apple_pcie_managed_state *st)
 {
 	struct apple_pcie_port *port = st->port;
-	struct pci_bus *bus = st->rp->subordinate;
 	struct device *dart = st->dart;
-	struct apple_pcie_tunnel_use use = {};
 	struct pci_dev *ep;
 	u16 lnksta;
 
-	if (!list_is_singular(&bus->devices) || !list_empty(&bus->children) ||
-	    port->pcie->t6050_cold_lost || port->pcie->t6050_parked ||
+	if (port->pcie->t6050_cold_lost || port->pcie->t6050_parked ||
 	    apple_dart_is_host_resumed(dart) || !dev_get_drvdata(dart) ||
 	    apple_pcie_links_live(port->pcie))
 		return -EBUSY;
 
-	ep = list_first_entry(&bus->devices, struct pci_dev, bus_list);
-	if (ep->devfn || ep->subordinate || !ep->driver ||
-	    !apple_pcie_managed_endpoint(port->idx, ep->vendor, ep->device))
-		return -ENODEV;
-	apple_pcie_disks_below(&ep->dev, &use);
-	if (use.disks || use.open)
-		return -EBUSY;
+	ep = apple_pcie_managed_peer(st->rp->subordinate, port->idx);
+	if (IS_ERR(ep))
+		return PTR_ERR(ep);
 
 	if (port->idx == 2) {
 		if (!ep->pm_cap || ep->current_state != PCI_D0 || !pci_is_pcie(ep) ||

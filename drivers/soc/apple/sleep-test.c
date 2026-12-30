@@ -1949,6 +1949,10 @@ static void apple_sleep_test_ultra_aura(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(4, 2, true));
 	KUNIT_EXPECT_TRUE(test, ultra_epoch_valid(3, 3, false));
 	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(U32_MAX, U32_MAX, false));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_fits_entry(0, 100));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_fits_entry(165, 100));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_fits_entry(189, 100));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_fits_entry(190, 100));
 	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(true, false, 162, 162, 100));
 	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(true, false, 400, 400, 100));
 	KUNIT_EXPECT_FALSE(test, ultra_alarm_queued(true, false, 161, 161, 100));
