@@ -1479,21 +1479,148 @@ static void ave_scan_nals(const u8 *p, size_t len, bool hevc, bool *key, bool *p
 	}
 }
 
+static bool ave_h264_high_profile(u8 profile_idc)
+{
+	switch (profile_idc) {
+	case 44:
+	case 83:
+	case 86:
+	case 100:
+	case 110:
+	case 118:
+	case 122:
+	case 128:
+	case 134:
+	case 135:
+	case 138:
+	case 139:
+	case 244:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Check that @nal begins with a syntactically valid H.264 SPS (ITU-T H.264
+ * 7.3.1, 7.3.2.1.1, Table A-1). Metadata buffers also hold tables of 32-bit
+ * counters where a value like 0x0701 after two zero bytes looks like a start
+ * code and NAL type 7.
+ */
+static bool ave_valid_h264_sps(const u8 *nal, size_t len)
+{
+	struct ave_rbsp r;
+	bool high;
+	s64 v;
+
+	if (len < 5)
+		return false;
+	/* forbidden_zero_bit == 0, nal_ref_idc != 0, nal_unit_type == 7 */
+	if ((nal[0] & 0x9f) != 7 || !(nal[0] & 0x60))
+		return false;
+	high = ave_h264_high_profile(nal[1]);
+	if (!high && nal[1] != 66 && nal[1] != 77 && nal[1] != 88)
+		return false;
+	/* reserved_zero_2bits in constraint_set_flags */
+	if (nal[2] & 0x03)
+		return false;
+	/* level_idc: Table A-1 (1b / 1.0 .. 6.2) */
+	if (nal[3] < 9 || nal[3] > 62)
+		return false;
+
+	ave_rbsp_init(&r, nal + 4, len - 4);
+	v = ave_rbsp_ue(&r); /* seq_parameter_set_id */
+	if (v < 0 || v > 31)
+		return false;
+	if (high) {
+		v = ave_rbsp_ue(&r); /* chroma_format_idc */
+		if (v < 0 || v > 3)
+			return false;
+		if (v == 3 && ave_rbsp_bit(&r) < 0) /* separate_colour_plane */
+			return false;
+		v = ave_rbsp_ue(&r); /* bit_depth_luma_minus8 */
+		if (v < 0 || v > 6)
+			return false;
+		v = ave_rbsp_ue(&r); /* bit_depth_chroma_minus8 */
+		if (v < 0 || v > 6)
+			return false;
+		if (ave_rbsp_bit(&r) < 0) /* qpprime_y_zero_transform_bypass */
+			return false;
+		v = ave_rbsp_bit(&r); /* seq_scaling_matrix_present_flag */
+		if (v < 0)
+			return false;
+		if (v)
+			return true;
+	}
+	v = ave_rbsp_ue(&r); /* log2_max_frame_num_minus4 */
+	if (v < 0 || v > 12)
+		return false;
+	v = ave_rbsp_ue(&r); /* pic_order_cnt_type */
+	if (v < 0 || v > 2)
+		return false;
+	if (v == 0) {
+		v = ave_rbsp_ue(&r); /* log2_max_pic_order_cnt_lsb_minus4 */
+		if (v < 0 || v > 12)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Check that @nal begins with a syntactically valid HEVC VPS (ITU-T H.265
+ * 7.3.1.2, 7.3.2.1, 7.4.2.2, 7.4.3.1).
+ */
+static bool ave_valid_hevc_vps(const u8 *nal, size_t len)
+{
+	struct ave_rbsp r;
+
+	/*
+	 * 2-byte NAL header (forbidden_zero_bit == 0, type == 32,
+	 * nuh_layer_id == 0, nuh_temporal_id_plus1 == 1) plus at least the
+	 * 4-byte fixed VPS header and 12-byte general profile_tier_level.
+	 */
+	if (len < 18 || nal[0] != 0x40 || nal[1] != 0x01)
+		return false;
+	ave_rbsp_init(&r, nal + 2, len - 2);
+	if (r.n < 16)
+		return false;
+	/* vps_max_sub_layers_minus1 (0..6) */
+	if (((r.b[1] >> 1) & 0x7) > 6)
+		return false;
+	/* vps_reserved_0xffff_16bits */
+	if (r.b[2] != 0xff || r.b[3] != 0xff)
+		return false;
+	/* general_profile_space must be 0, profile_idc or compat flags set */
+	if (r.b[4] & 0xc0)
+		return false;
+	return (r.b[4] & 0x1f) || r.b[5] || r.b[6] || r.b[7] || r.b[8];
+}
+
+static bool ave_valid_param_nal(const u8 *nal, size_t len, bool hevc)
+{
+	return hevc ? ave_valid_hevc_vps(nal, len) : ave_valid_h264_sps(nal, len);
+}
+
 /* Where in the metadata buffer do the parameter sets start, if anywhere? */
 static int ave_find_params(const u8 *meta, size_t meta_bytes, bool hevc)
 {
+	if (!meta)
+		return -ENOENT;
 	if (meta_bytes > AVE_META_PARAMS &&
-	    ave_starts_annexb(meta + AVE_META_PARAMS, meta_bytes - AVE_META_PARAMS))
-		return AVE_META_PARAMS;
-	/* Not at the HEVC offset: look for an SPS (H.264) or VPS (HEVC). */
-	for (int i = AVE_META_SCAN_FROM; i + 4 < meta_bytes; i++) {
-		u8 type;
+	    ave_starts_annexb(meta + AVE_META_PARAMS, meta_bytes - AVE_META_PARAMS)) {
+		size_t sc = meta[AVE_META_PARAMS + 2] == 1 ? 3 : 4;
 
+		if (ave_valid_param_nal(meta + AVE_META_PARAMS + sc,
+					meta_bytes - AVE_META_PARAMS - sc, hevc))
+			return AVE_META_PARAMS;
+	}
+	/* Not at the HEVC offset: look for an SPS (H.264) or VPS (HEVC). */
+	for (size_t i = AVE_META_SCAN_FROM; i + 4 < meta_bytes; i++) {
 		if (meta[i] || meta[i + 1] || meta[i + 2] != 1)
 			continue;
-		type = hevc ? (meta[i + 3] >> 1) & 0x3f : meta[i + 3] & 0x1f;
-		if (type == (hevc ? 32 : 7))
+		if (ave_valid_param_nal(meta + i + 3, meta_bytes - (i + 3), hevc))
 			return i > AVE_META_SCAN_FROM && !meta[i - 1] ? i - 1 : i;
+		i += 2;
 	}
 	return -ENOENT;
 }
