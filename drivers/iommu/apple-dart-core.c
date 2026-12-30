@@ -7336,16 +7336,22 @@ apple_dart_t8132_ext_instance(const struct device_node *owner)
 
 static bool apple_dart_serves_t8152_dcp(const struct device_node *dart_np)
 {
+	static const char * const compats[] = {
+		"apple,t8152-dcp",
+		"apple,t8152-dcpext",
+	};
 	struct device_node *np, *child;
 	bool serves = false;
 
-	for_each_compatible_node(np, NULL, "apple,t8152-dcp") {
-		if (serves || !of_device_is_available(np))
-			continue;
-		serves = apple_dart_np_is_iommu_of(np, dart_np);
-		for_each_available_child_of_node(np, child)
-			if (!serves && apple_dart_np_is_iommu_of(child, dart_np))
-				serves = true;
+	for (unsigned int i = 0; i < ARRAY_SIZE(compats) && !serves; i++) {
+		for_each_compatible_node(np, NULL, compats[i]) {
+			if (serves || !of_device_is_available(np))
+				continue;
+			serves = apple_dart_np_is_iommu_of(np, dart_np);
+			for_each_available_child_of_node(np, child)
+				if (!serves && apple_dart_np_is_iommu_of(child, dart_np))
+					serves = true;
+		}
 	}
 	return serves;
 }
