@@ -1103,7 +1103,9 @@ impl SksmRenderGraph {
                 return Err(e);
             }
             sr.set_cluster_affinity(affinity);
-            render_stamp_slot.set_base(sr.stamp_base);
+            if carry_stamp(render_stamp_slot, sr.stamp_base, &[&sr.ta_support, &sr.fs_support]) {
+                sr.last_target_stamp = None;
+            }
             fw.register_slot(
                 sr.fs_qid, render_stamp_slot.clone(),
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(), sr.ta_qid,
@@ -1451,6 +1453,7 @@ impl SksmRenderGraph {
             pool.install(&fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         }
         fw.sync_and_tlbi_fw();
+        carry_stamp(render_stamp_slot, g.stamp_base, &[&g.ta_support, &g.fs_support]);
         fw.register_slot(
             fs_qid, render_stamp_slot.clone(), (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(), ta_qid, Some(sksm_render_watch(&g)),

@@ -171,6 +171,55 @@ mod render_overlap_tests {
         for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
     }
     #[test]
+    fn test_parked_queue_carries_its_stamp() {
+        let slot = |base| {
+            Arc::pin_init(StampSlot::new_with_base(1, base, core::ptr::null_mut()), GFP_KERNEL)
+                .unwrap()
+        };
+        let word = SKSM_SUPPORT_STAMP_OFF / 4;
+        let graph = |stamp: u32| {
+            let mut cells = KVec::from_elem(0u32, word + 16, GFP_KERNEL).unwrap();
+            cells[word] = (stamp << 8).to_le();
+            cells
+        };
+        let carry = |s: &StampSlot, base: u32, ta: &mut KVec<u32>, fs: &mut KVec<u32>| {
+            let view = |c: &mut KVec<u32>| {
+                FwObj::kunit_view(c.as_mut_ptr().cast(), c.len() * 4, true)
+            };
+            carry_stamp(s, u64::from(base), &[&view(ta), &view(fs)])
+        };
+        let read = |c: &KVec<u32>| u32::from_le(c[word]);
+        /* An object that ends before the 64 bytes that are cleaned for the cell is left alone. */
+        let end = SKSM_SUPPORT_STAMP_OFF + 64;
+        for (size, cell) in [(end - 60, 0x700), (end - 1, 0x700), (end, 0x2800)] {
+            let (parked, mut cells) = (slot(40), graph(7));
+            let view = FwObj::kunit_view(cells.as_mut_ptr().cast(), size, true);
+            assert!(carry_stamp(&parked, 7, &[&view]));
+            assert_eq!(read(&cells), cell);
+        }
+        /* A new queue takes over the graph's stamp and leaves its cells alone. */
+        let (new, mut ta, mut fs) = (slot(0), graph(7), graph(7));
+        assert!(!carry(&new, 7, &mut ta, &mut fs));
+        assert_eq!((new.current_stamp(), read(&ta), read(&fs)), (7, 0x700, 0x700));
+        /* A parked queue is ahead of the graph it takes next: its last render must not read as
+         * still running there (`fragment_busy`), and its next one not as done. */
+        for (at, base) in [(40u32, 7u32), (40, 0), (0x90_0000, 7), (0xff_ffff, 0)] {
+            let (parked, mut ta, mut fs) = (slot(u64::from(at)), graph(base), graph(base));
+            assert!(carry(&parked, base, &mut ta, &mut fs));
+            assert_eq!(parked.current_stamp(), u64::from(at));
+            for cell in [read(&ta), read(&fs)] {
+                assert!(crate::target::stamp_passed(cell, at << 8, true));
+                assert!(crate::target::stamp_passed(cell, at << 8, false));
+            }
+            let (fence, _) = parked.push(false).unwrap();
+            let done = fence::m5_render_stamp(read(&ta), read(&fs), u64::from(at));
+            assert_eq!(parked.retire_hardirq(done, 0), 0);
+            assert_eq!(parked.retire_hardirq(u64::from(read(&fs) >> 8), 0), 0);
+            assert!(!shim::fence_is_signaled(fence.raw()));
+            assert_eq!(parked.retire_hardirq(u64::from(at.wrapping_add(1) & 0xff_ffff), 0), 1);
+        }
+    }
+    #[test]
     fn test_g17p_parking_gate() {
         let mut tier3 = 0usize;
         let mut classic = 0usize;
