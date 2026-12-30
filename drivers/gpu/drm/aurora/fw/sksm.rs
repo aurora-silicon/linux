@@ -1091,6 +1091,38 @@ impl Firmware {
         (word >> SKSM_COMP_QID_BASE) & (u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS))
     }
 
+    fn sksm_comp_qids_held_trylock(&self) -> Option<u64> {
+        const_assert!(SKSM_COMP_QID_BASE as usize + SKSM_COMP_GRAPH_SLOTS <= u64::BITS as usize);
+        let word = self.qids.try_lock()?.bitmap[0];
+        Some(
+            (word >> SKSM_COMP_QID_BASE)
+                & (u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS)),
+        )
+    }
+
+    /// Read-only non-blocking estimate of reclaimable warm SKSM cached graph scratch bytes.
+    /// Safe for shrinker `count` with zero side effects.
+    pub(crate) fn reclaimable_warm_scratch_bytes_trylock(&self) -> u64 {
+        if !self.is_sksm()
+            || self.shutdown_done.load(Ordering::Acquire)
+            || !self.is_healthy()
+            || self.stopped()
+        {
+            return 0;
+        }
+        let mut bytes = 0u64;
+        if let Some(held) = self.sksm_comp_qids_held_trylock() {
+            if let Some(pool) = self.sksm_comp_graphs.try_lock() {
+                bytes = bytes.saturating_add(pool.warm_bytes(held));
+            }
+        }
+        if let Some(pool) = self.sksm_render_graphs.try_lock() {
+            let held = u64::from(pool.in_use);
+            bytes = bytes.saturating_add(pool.graphs.warm_bytes(held));
+        }
+        bytes
+    }
+
     fn quarantined_active_qids(&self) -> (u128, u128) {
         let mut comp = 0u128;
         for g in self.quarantined_sksm_comp.lock().iter().flatten() {
@@ -1774,7 +1806,9 @@ impl Firmware {
                 {
                     next = Some(next.map_or(w, |n| n.min(w)));
                 }
-                if let Some(w) = crate::queue::vacate_open_sksm_render_pools(self, None, true).1 {
+                if let Some(w) =
+                    crate::queue::vacate_open_sksm_render_pools(self, None, !pressed).1
+                {
                     next = Some(next.map_or(w, |n| n.min(w)));
                 }
             }

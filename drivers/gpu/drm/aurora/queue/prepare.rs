@@ -2195,88 +2195,153 @@ impl Queue {
         let is_m5 = self.spec.is_m5_family();
         let generation = self.fw.reset_generation();
         let (growth, token, blocks, want, blk_bytes, stride, before, strict) = {
-            let mut g = self.inner.lock();
-            let in_flight = match pair {
-                0 => self.render_stamp_slot.in_flight(),
-                _ => g.render_sibling.as_ref().map_or(0, |s| s.slot.in_flight()),
-            };
-            let want_tvb = g.want_tvb_promote;
-            let Ok(sr) = g.render_graph(pair) else { return Ok(()); };
-            let (target, idle) = if is_m5 {
-                if sr.submitted == 0 || in_flight != 0 { return Ok(()); }
-                let target = if let Some(target) = sr.idle_heap_target() {
-                    target
-                } else {
-                    let promo_target = 77usize.min(sr.pb_layout.slots / 3);
-                    let cur_grown = sr.tvb_growth.try_lock().map_or(promo_target, |tg| tg.grown);
-                    let promoted = sr.tvb_blocks + cur_grown >= promo_target;
-                    if m5_tvb_should_promote(
-                        want_tvb,
-                        promoted,
-                        sr.submitted,
-                        in_flight,
-                        || {
-                            sr.tvb_deferred.is_some_and(|t| {
-                                Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
-                            })
-                        },
-                        || sr.is_drained(),
-                    ) {
-                        promo_target
-                    } else { return Ok(()); }
-                };
-                (target, true)
-            } else {
-                let target = if mesh { G17P_MESH_TVB_BLOCKS } else if let Some(target) =
-                    sr.g17p_auto_tvb_target() {
-                    // Automatic growth never takes the device-wide grown-target arena (every
-                    // client's heap extensions and grown targets) below its reserve.
-                    let blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
-                    let room = g17p_tvb_host_room(
-                        target, blocks, self.fw.target_arena_bytes(),
-                        self.fw.target_arena_free(), sr.tvb_stride,
-                    );
-                    if room <= blocks {
-                        sr.tvb_deferred = Some(Instant::<Monotonic>::now());
-                        return Ok(());
-                    }
-                    room
-                } else { return Ok(()); };
-                let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
-                    return Ok(());
-                };
-                (target, idle)
-            };
-            let guard = sr.tvb_growth.lock();
-            let blocks = sr.tvb_blocks + guard.grown;
-            if blocks >= target { return Ok(()); }
-            let before = if is_m5 {
-                let inventory = sr.m5_inventory();
-                if target > sr.pb_layout.slots / 3
-                    || !sr.pb_layout.m5_idle_inventory(inventory, blocks) {
-                    return Ok(());
-                }
-                let listed = sr.pb_layout.m5_listed_blocks(inventory[0], inventory[2]);
-                if listed < blocks && self.fw.allow_fw_event_log() {
-                    if let Some(dev) = self.fw.dev() {
-                        dev_warn!(dev,
-                            "tiler heap {} of asid {} lists only {} of its {} blocks: {:?}\n",
-                            sr.slot_id, sr.mapped_asid, listed, blocks, inventory,
+            let mut attempt = 0u8;
+            loop {
+                let reclaim_bytes = {
+                    let mut g = self.inner.lock();
+                    let in_flight = match pair {
+                        0 => self.render_stamp_slot.in_flight(),
+                        _ => g.render_sibling.as_ref().map_or(0, |s| s.slot.in_flight()),
+                    };
+                    let want_tvb = g.want_tvb_promote;
+                    let Ok(sr) = g.render_graph(pair) else { return Ok(()); };
+                    if is_m5 {
+                        if sr.submitted == 0 || in_flight != 0 { return Ok(()); }
+                        let target = if let Some(target) = sr.idle_heap_target() {
+                            target
+                        } else {
+                            let promo_target = 77usize.min(sr.pb_layout.slots / 3);
+                            let cur_grown =
+                                sr.tvb_growth.try_lock().map_or(promo_target, |tg| tg.grown);
+                            let promoted = sr.tvb_blocks + cur_grown >= promo_target;
+                            if m5_tvb_should_promote(
+                                want_tvb,
+                                promoted,
+                                sr.submitted,
+                                in_flight,
+                                || {
+                                    sr.tvb_deferred.is_some_and(|t| {
+                                        Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
+                                    })
+                                },
+                                || sr.is_drained(),
+                            ) {
+                                promo_target
+                            } else { return Ok(()); }
+                        };
+                        let guard = sr.tvb_growth.lock();
+                        let blocks = sr.tvb_blocks + guard.grown;
+                        if blocks >= target { return Ok(()); }
+                        let inventory = sr.m5_inventory();
+                        if target > sr.pb_layout.slots / 3
+                            || !sr.pb_layout.m5_idle_inventory(inventory, blocks) {
+                            return Ok(());
+                        }
+                        let listed = sr.pb_layout.m5_listed_blocks(inventory[0], inventory[2]);
+                        if listed < blocks && self.fw.allow_fw_event_log() {
+                            if let Some(dev) = self.fw.dev() {
+                                dev_warn!(dev,
+                                    "tiler heap {} of asid {} lists only {} of its {} blocks: {:?}\n",
+                                    sr.slot_id, sr.mapped_asid, listed, blocks, inventory,
+                                );
+                            }
+                        }
+                        break (
+                            sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks,
+                            sr.tvb_blk_bytes, sr.tvb_stride, Some(inventory), false,
                         );
                     }
+                    let target = if mesh { G17P_MESH_TVB_BLOCKS } else if let Some(target) =
+                        sr.g17p_auto_tvb_target() {
+                        // Automatic growth never takes the device-wide grown-target arena (every
+                        // client's heap extensions and grown targets) below its reserve.
+                        let blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
+                        let room = g17p_tvb_host_room(
+                            target, blocks, self.fw.target_arena_bytes(),
+                            self.fw.target_arena_free(), sr.tvb_stride,
+                        );
+                        if room <= blocks {
+                            sr.tvb_deferred = Some(Instant::<Monotonic>::now());
+                            return Ok(());
+                        }
+                        room
+                    } else { return Ok(()); };
+                    let cur_blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
+                    let need_bytes = target
+                        .saturating_sub(cur_blocks)
+                        .saturating_mul(sr.tvb_blk_bytes) as u64;
+                    if attempt == 0 && need_bytes > 0 {
+                        let need_reclaim = ddev.registration_data_with(|reg| {
+                            (!reg.ledger.growth_fits(need_bytes)
+                                || !reg.ledger.fits(need_bytes, shim::mem_headroom))
+                                && reg.ledger.has_reclaimable_activity()
+                        });
+                        if need_reclaim {
+                            Some(need_bytes)
+                        } else {
+                            let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
+                                return Ok(());
+                            };
+                            let guard = sr.tvb_growth.lock();
+                            let blocks = sr.tvb_blocks + guard.grown;
+                            if blocks >= target { return Ok(()); }
+                            break (
+                                sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks,
+                                sr.tvb_blk_bytes, sr.tvb_stride, None, mesh && idle,
+                            );
+                        }
+                    } else {
+                        let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
+                            return Ok(());
+                        };
+                        let guard = sr.tvb_growth.lock();
+                        let blocks = sr.tvb_blocks + guard.grown;
+                        if blocks >= target { return Ok(()); }
+                        break (
+                            sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks,
+                            sr.tvb_blk_bytes, sr.tvb_stride, None, mesh && idle,
+                        );
+                    }
+                };
+                if let Some(need_bytes) = reclaim_bytes {
+                    ddev.registration_data_with(|reg| {
+                        let adm = reg.ledger.headroom_admission(
+                            need_bytes,
+                            reg.ledger.reserve(),
+                            shim::mem_headroom,
+                        );
+                        reg.idle.reclaim_for_growth(reg, Some(self.vm.uid()), need_bytes, adm);
+                    });
+                    attempt += 1;
+                    continue;
                 }
-                Some(inventory)
-            } else { None };
-            (
-                sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks, sr.tvb_blk_bytes,
-                sr.tvb_stride, before, mesh && idle && !is_m5,
-            )
+                return Ok(());
+            }
         };
         let since = shim::timer_ns();
         let mut made = PendingExtensions { vm: &self.vm, exts: KVec::new() };
         let mut added = KVec::new();
-        let admitted = |bytes| {
-            ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes))
+        let admitted_with_reclaim = |bytes: u64| {
+            ddev.registration_data_with(|reg| {
+                let mut adm = reg.ledger.headroom_admission(
+                    bytes,
+                    reg.ledger.reserve(),
+                    shim::mem_headroom,
+                );
+                if reg.ledger.growth_fits(bytes) && adm.shortfall == 0 {
+                    return true;
+                }
+                if reg.ledger.has_reclaimable_activity() {
+                    reg.idle.reclaim_for_growth(reg, Some(self.vm.uid()), bytes, adm);
+                    adm = reg.ledger.headroom_admission(
+                        bytes,
+                        reg.ledger.reserve(),
+                        shim::mem_headroom,
+                    );
+                    return reg.ledger.growth_fits(bytes) && adm.shortfall == 0;
+                }
+                false
+            })
         };
         let prepared = (|| -> Result {
             let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
@@ -2286,7 +2351,7 @@ impl Queue {
             tvb_chunks(want, !strict, |n| {
                 let allocate = if is_m5 {
                     let bytes = (n * blk_bytes) as u64;
-                    if !admitted(bytes) { return Err(ENOMEM); }
+                    if !admitted_with_reclaim(bytes) { return Err(ENOMEM); }
                     GrownObj::new_m5_blocks
                 } else { GrownObj::new_blocks };
                 let ext = allocate(ddev, &self.fw, &self.vm, n, blk_bytes, stride)?;
@@ -2313,7 +2378,9 @@ impl Queue {
                 || sr.tvb_blocks + guard.grown != blocks {
                 return Err(EAGAIN);
             }
-            if !idle && !admitted(0) { return Err(ENOMEM); }
+            if !idle && !ddev.registration_data_with(|reg| reg.ledger.growth_fits(0)) {
+                return Err(ENOMEM);
+            }
             if let Some(inventory) = before {
                 if !idle || sr.m5_inventory() != inventory { return Err(EAGAIN); }
                 sr.install_idle_heap(blocks, added.iter().copied(), inventory[2] as usize);
