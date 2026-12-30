@@ -3239,6 +3239,10 @@ static void dwc3_apple_shutdown(struct platform_device *pdev)
 }
 
 static const struct dwc3_apple_hw dwc3_apple_t8103_hw = {
+	.usb3_host_pipe_reset = true,
+};
+
+static const struct dwc3_apple_hw dwc3_apple_t8112_hw = {
 	.usb3_no_u3 = true,
 	.usb3_host_pipe_reset = true,
 };
@@ -3290,6 +3294,7 @@ static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t6031-dwc3", .data = &dwc3_apple_t6030_hw },
 	{ .compatible = "apple,t6040-dwc3", .data = &dwc3_apple_t6040_hw },
 	{ .compatible = "apple,t6050-dwc3", .data = &dwc3_apple_t6050_hw },
+	{ .compatible = "apple,t8112-dwc3", .data = &dwc3_apple_t8112_hw },
 	{ .compatible = "apple,t8103-dwc3", .data = &dwc3_apple_t8103_hw },
 	{}
 };
@@ -3821,7 +3826,7 @@ static int dwc3_apple_test_t6050_sleep(struct dwc3_apple *appledwc,
 	return ctx->sleep_ret;
 }
 
-static void dwc3_apple_t8103_usb3_no_u3_test(struct kunit *test)
+static void dwc3_apple_t8112_usb3_no_u3_test(struct kunit *test)
 {
 	struct dwc3_apple_pm_test_ctx *pm_ctx;
 	struct dwc3_apple *appledwc;
@@ -3860,7 +3865,8 @@ static void dwc3_apple_t8103_usb3_no_u3_test(struct kunit *test)
 	dwc->maximum_speed = USB_SPEED_SUPER_PLUS;
 	dev_set_drvdata(appledwc->dev, dwc);
 
-	appledwc->hw = &dwc3_apple_t8103_hw;
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_t8103_hw.usb3_no_u3);
+	appledwc->hw = &dwc3_apple_t8112_hw;
 	appledwc->usb3_phy = usb3_phy;
 
 	test->priv = &ctx;
@@ -3870,7 +3876,7 @@ static void dwc3_apple_t8103_usb3_no_u3_test(struct kunit *test)
 				   dwc3_apple_test_t6050_sleep);
 
 	/*
-	 * 1. T8103/T8112 host bring-up defers USB3 routing past HCRST with SUSPHY
+	 * 1. T8112 host bring-up defers USB3 routing past HCRST with SUSPHY
 	 *    clear, then runs PHY routing and PIPE reset while SUSPHY is set, and
 	 *    clears GUSB3PIPECTL.SUSPHY before xHCI starts so s2idle U3 does not
 	 *    suspend the ATC USB3 PHY into PIPE P3.
@@ -3995,7 +4001,7 @@ static struct kunit_case dwc3_apple_pm_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
 	KUNIT_CASE(dwc3_apple_stale_sleep_stopped_role_test),
 	KUNIT_CASE(dwc3_apple_managed_sleep_phy_wait_test),
-	KUNIT_CASE(dwc3_apple_t8103_usb3_no_u3_test),
+	KUNIT_CASE(dwc3_apple_t8112_usb3_no_u3_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
 #endif
