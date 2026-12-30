@@ -28,8 +28,8 @@
 		dcpext0 = &dcpext0;
 		/*
 		 * Engines without a port of their own: iBoot loads their firmware,
-		 * and with it handed off one can be lent to a mode one engine can't
-		 * drive (appledrm.t6031_dual_pipe).
+		 * and handed off they pair for modes one engine can't drive
+		 * (apple,dual-pipe-peer) and drive USB-C displays.
 		 */
 		dcpext1 = &dcpext1;
 		dcpext2 = &dcpext2;
@@ -130,6 +130,17 @@
  * firmware (apple,t6031-dcpext-firmware-ready).
  */
 &dcpext0 {
+	/*
+	 * The fixed synchronised pipe pairs macOS uses for 4K@160
+	 * (dispext0 + dispext3, dispext1 + dispext2).
+	 */
+	apple,dual-pipe-peer = <&dcpext3>;
+
+	/* DCPEXT0's own A534, A550, and ext272 sleep power on 27.2, as on the J516c. */
+	apple,ext-idle-power = <&dispext_power 0xab4 0xad8>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
 	typec-routes {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -336,92 +347,14 @@
 	resets = <&ps_dispext1_cpu>;
 	apple,pmp-report = <&pmp_report_dispext1>;
 
-	piodma {
-		iommus = <&dispext1_dart 4>;
-	};
-};
-
-&dispext2_dart {
-	#iommu-cells = <1>;
-	apple,dma-range = <0x100 0x0 0x10 0x0>;
-	power-domains = <&ps_dispext2_fe>;
-};
-
-&dcpext2_dart {
-	#iommu-cells = <1>;
-	apple,dma-range = <0x100 0x0 0x10 0x0>;
-	power-domains = <&ps_dispext2_fe>;
-};
-
-&dcpext2_mbox {
-	power-domains = <&ps_dispext2_fe>;
-};
-
-&dcpext2 {
-	iommus = <&dcpext2_dart 5>;
-	power-domains = <&ps_dispext2_fe>;
-	resets = <&ps_dispext2_cpu>;
-	apple,pmp-report = <&pmp_report_dispext2>;
-
-	piodma {
-		iommus = <&dispext2_dart 4>;
-	};
-};
-
-&dispext3_dart {
-	#iommu-cells = <1>;
-	apple,dma-range = <0x100 0x0 0x10 0x0>;
-	power-domains = <&ps_dispext3_fe>;
-};
-
-&dcpext3_dart {
-	#iommu-cells = <1>;
-	apple,dma-range = <0x100 0x0 0x10 0x0>;
-	power-domains = <&ps_dispext3_fe>;
-};
-
-&dcpext3_mbox {
-	power-domains = <&ps_dispext3_fe>;
-};
-
-&dcpext3 {
-	iommus = <&dcpext3_dart 5>;
-	power-domains = <&ps_dispext3_fe>;
-	resets = <&ps_dispext3_cpu>;
-	apple,pmp-report = <&pmp_report_dispext3>;
-
-	piodma {
-		iommus = <&dispext3_dart 4>;
-	};
-};
-
-/*
- * The fixed synchronised pipe pairs macOS uses for 4K@160
- * (dispext0 + dispext3, dispext1 + dispext2).
- */
-&dcpext0 {
-	apple,dual-pipe-peer = <&dcpext3>;
-};
-
-&dcpext1 {
 	apple,dual-pipe-peer = <&dcpext2>;
-};
 
-&dcpext2 {
-	apple,dual-pipe-peer = <&dcpext1>;
-};
-
-&dcpext3 {
-	apple,dual-pipe-peer = <&dcpext0>;
-};
-
-/*
- * A second USB-C display pipeline, as on the M3 Pro's dcpext1
- * (t6030-dcp.dtsi): dcpext1 is crossbar state 2 of each ATC. Without it
- * dcpext0 is the only engine with USB-C routes, and it also drives HDMI,
- * so an HDMI and a USB-C display never light up together.
- */
-&dcpext1 {
+	/*
+	 * A second USB-C display pipeline, as on the M3 Pro's dcpext1
+	 * (t6030-dcp.dtsi): dcpext1 is crossbar state 2 of each ATC. Without it
+	 * dcpext0 is the only engine with USB-C routes, and it also drives HDMI,
+	 * so an HDMI and a USB-C display never light up together.
+	 */
 	apple,connector-type = "USB-C";
 	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 	       <&atcphy2 PHY_TYPE_DP>;
@@ -431,6 +364,19 @@
 	mux-control-names = "typec0", "typec1", "typec2";
 	apple,typec-mux-indices = <2 2 2>;
 	apple,typec-dptx-phys = <0 1 2>;
+
+	/*
+	 * dcpext1..3 stop for deep sleep as dcpext0 does: their FF and memory
+	 * retention words sit one 0x380 power block apart (dcpext0 + N * 0x380),
+	 * the stride T6030's dcpext0/dcpext1 use (0x36c, 0x6ec).
+	 */
+	apple,ext-idle-power = <&dispext_power 0xe34 0xe58>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
+	piodma {
+		iommus = <&dispext1_dart 4>;
+	};
 
 	typec-routes {
 		#address-cells = <1>;
@@ -474,8 +420,31 @@
 	};
 };
 
-/* USB-C on dcpext2 too (crossbar input 4), for a third/fourth display. */
+&dispext2_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_mbox {
+	power-domains = <&ps_dispext2_fe>;
+};
+
 &dcpext2 {
+	iommus = <&dcpext2_dart 5>;
+	power-domains = <&ps_dispext2_fe>;
+	resets = <&ps_dispext2_cpu>;
+	apple,pmp-report = <&pmp_report_dispext2>;
+
+	apple,dual-pipe-peer = <&dcpext1>;
+
+	/* USB-C on dcpext2 too (crossbar input 4), for a third/fourth display. */
 	apple,connector-type = "USB-C";
 	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 	       <&atcphy2 PHY_TYPE_DP>;
@@ -485,6 +454,14 @@
 	mux-control-names = "typec0", "typec1", "typec2";
 	apple,typec-mux-indices = <4 4 4>;
 	apple,typec-dptx-phys = <0 1 2>;
+
+	apple,ext-idle-power = <&dispext_power 0x11b4 0x11d8>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
+	piodma {
+		iommus = <&dispext2_dart 4>;
+	};
 
 	typec-routes {
 		#address-cells = <1>;
@@ -528,8 +505,31 @@
 	};
 };
 
-/* USB-C on dcpext3 too (crossbar input 6), for a third/fourth display. */
+&dispext3_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3_mbox {
+	power-domains = <&ps_dispext3_fe>;
+};
+
 &dcpext3 {
+	iommus = <&dcpext3_dart 5>;
+	power-domains = <&ps_dispext3_fe>;
+	resets = <&ps_dispext3_cpu>;
+	apple,pmp-report = <&pmp_report_dispext3>;
+
+	apple,dual-pipe-peer = <&dcpext0>;
+
+	/* USB-C on dcpext3 too (crossbar input 6), for a third/fourth display. */
 	apple,connector-type = "USB-C";
 	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 	       <&atcphy2 PHY_TYPE_DP>;
@@ -539,6 +539,14 @@
 	mux-control-names = "typec0", "typec1", "typec2";
 	apple,typec-mux-indices = <6 6 6>;
 	apple,typec-dptx-phys = <0 1 2>;
+
+	apple,ext-idle-power = <&dispext_power 0x1534 0x1558>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+
+	piodma {
+		iommus = <&dispext3_dart 4>;
+	};
 
 	typec-routes {
 		#address-cells = <1>;
@@ -603,13 +611,6 @@
 	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
 	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
 						   0x01 0x00 0x00 0x00>;
-};
-
-&dcpext0 {
-	/* DCPEXT0's own A534, A550, and ext272 sleep power on 27.2, as on the J516c. */
-	apple,ext-idle-power = <&dispext_power 0xab4 0xad8>;
-	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
-	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
 };
 
 &sep_dart {
@@ -697,27 +698,4 @@
 &ps_i2c6 {
 	apple,always-on;
 	apple,no-auto-pm;
-};
-
-/*
- * dcpext1..3 stop for deep sleep as dcpext0 does: their FF and memory
- * retention words sit one 0x380 power block apart (dcpext0 + N * 0x380),
- * the stride T6030's dcpext0/dcpext1 use (0x36c, 0x6ec).
- */
-&dcpext1 {
-	apple,ext-idle-power = <&dispext_power 0xe34 0xe58>;
-	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
-	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
-};
-
-&dcpext2 {
-	apple,ext-idle-power = <&dispext_power 0x11b4 0x11d8>;
-	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
-	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
-};
-
-&dcpext3 {
-	apple,ext-idle-power = <&dispext_power 0x1534 0x1558>;
-	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
-	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
 };
