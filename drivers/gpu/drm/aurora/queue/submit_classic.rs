@@ -555,7 +555,8 @@ impl Queue {
                 unsafe {
                     push_classic_barrier(
                         rw, ta_bar_off + 0x40, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                        va, target, ev, target_stamp, acq.init_buffer || initbm_live,
+                        va, target, ev, target_stamp,
+                        classic_compute_ta_hold(is_g15_abi, acq.init_buffer, initbm_live),
                     );
                 }
                 ta_waited_kick = kick;
@@ -584,7 +585,8 @@ impl Queue {
                 unsafe {
                     push_classic_barrier(
                         rw, fs_bar_off, rgc, CL_R_FS_RING_OFF, &mut fs_head,
-                        va, target, ev, target_stamp, acq.init_buffer || initbm_live,
+                        va, target, ev, target_stamp,
+                        classic_compute_fs_hold(acq.init_buffer, initbm_live),
                     );
                 }
             }
