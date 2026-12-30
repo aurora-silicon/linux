@@ -1546,23 +1546,25 @@ const CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES: usize = 0xba8;
 /// Whether the last segment of a split pass visits tiles without geometry. Must be 0 or 1.
 const CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES: usize = 0xbac;
 
-/// Pass the process-empty-tiles flag on to the segments of a split pass.
+/// Pass the two empty-tile flags on to the segments of a split pass.
 ///
 /// When the tiler heap fills up, the firmware renders the pass in segments. The empty-tile bit of
 /// `tile_mode` only holds for a pass that isn't split; the segments take it from these words. If
 /// they are zero, a tile without geometry is neither cleared (first segment) nor resolved or
 /// stored at the end (last segment). The segments in between always skip such tiles.
 ///
+/// `PROCESS_EMPTY_TILES` asks for both. `SPLIT_EMPTY_TILES` asks for the first one only, so that
+/// what the pass clears is in memory for the segments after it.
+///
 /// Template reuse scrubs this range, so write it again for every submission.
 #[inline]
 pub(crate) fn classic_put_segment_empty_tiles(w: &mut [u8], pkt: &uapi::drm_aurora_pkt_render) {
-    let empty = u32::from(
-        (pkt.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES)
-            != 0,
-    );
+    let empty = pkt.render_flags
+        & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
+        != 0;
     wr!(w;
-        d CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES => empty,
-        d CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES => empty,
+        d CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES => u32::from(empty || split_empty_tiles(pkt)),
+        d CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES => u32::from(empty),
     );
 }
 
@@ -2913,6 +2915,12 @@ pub(crate) fn encode_sksm_render_v25g83_with(
     encode_sksm_render_hal200::<true>(ta, fs, a, ta_mode_1)
 }
 
+/// Whether the first segment has to visit tiles without geometry if the hardware splits the render,
+/// also when an unsplit render skips them (`DRM_AURORA_RENDER_SPLIT_EMPTY_TILES`).
+fn split_empty_tiles(p: &uapi::drm_aurora_pkt_render) -> bool {
+    p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES != 0
+}
+
 #[inline(always)]
 fn encode_sksm_render_hal200<const V25G83: bool>(
     ta: &mut [u8],
@@ -3117,7 +3125,8 @@ fn encode_sksm_render_hal200<const V25G83: bool>(
     {
         let mut rw = RegWriter::new(fs, 0x7c0);
         regs!(rw;
-            0x15379 => p.partial_eot.rsrc_spec, 0x15381 => d.peot_va, 0x10039 => d.tile_config,
+            0x15379 => p.partial_eot.rsrc_spec, 0x15381 => d.peot_va,
+            0x10039 => d.tile_config | (u64::from(split_empty_tiles(p)) << 16),
             0x15359 => 0x20, 0x15331 => p.depth_base, 0x153c9 => p.depth_comp_base,
             0x15341 => p.stencil_base, 0x153d9 => p.stencil_comp_base,
             0x15421 => u64::from(p.depth_stride_bytes),
@@ -3689,7 +3698,8 @@ fn encode_sksm_render_m5_fs(
     } else {
         empty_flag && (p.bg.rsrc_spec & (1 << 6)) != 0
     };
-    let store_empty = store_flag || p.depth_base != 0 || p.stencil_base != 0;
+    let store_empty =
+        store_flag || split_empty_tiles(p) || p.depth_base != 0 || p.stencil_base != 0;
     let load_empty = if hal400 {
         d.samples_log2 > 0 || empty_flag
     } else {
