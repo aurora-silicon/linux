@@ -156,6 +156,8 @@ const RETIRE_WAIT_US: i64 = 2000;
 const RESOURCE_RETRY_MS: u32 = 10;
 /// Work item for the poll. Ordinary firmware notifications can still queue immediate work.
 const RETRY_WORK: u64 = 1;
+/// Separate from resource retries so a long deadline cannot defer a short poll.
+const RENDER_WATCHDOG: u64 = 2;
 /// The firmware's recovery handshake (the G16/M3 order and limits): phase 1 follows the error
 /// event within 50 ms; the whole handshake within 1 s; then the stopped work leaves its queue.
 const PHASE1_WAIT_MS: i64 = 50;
@@ -423,11 +425,23 @@ impl Notify {
         }
     }
 
+    fn watch_render(&self, delay_ms: u32) -> bool {
+        let guard = self.runtime.lock();
+        let Some(runtime) = guard.as_ref() else { return false; };
+        if !runtime.healthy() || runtime.deep_sleeping.load(Ordering::Acquire) {
+            return false;
+        }
+        let _ = runtime.queue.enqueue_delayed::<Arc<Runtime>, RENDER_WATCHDOG>(
+            runtime.clone(), msecs_to_jiffies(delay_ms),
+        );
+        true
+    }
+
     fn attach(&self, runtime: Arc<Runtime>) {
         *self.runtime.lock() = Some(runtime);
     }
 
-    /// Toggles `deep_sleeping` under the same lock that guards `wake` and `retry`, so no
+    /// Toggles `deep_sleeping` under the same lock that guards all enqueues, so no
     /// notification can race a queue drain after this returns with `deep == true`.
     #[cfg(CONFIG_APPLE_SOC_SLEEP)]
     fn set_deep_sleeping(&self, runtime: &Runtime, deep: bool) {
@@ -960,6 +974,8 @@ struct State {
     capacity: u32,
     inflight: KVec<Inflight>,
     rendering: KVec<RenderFlight>,
+    /// Coalesce all renders until the timer runs, including across idle gaps.
+    render_watchdog_armed: bool,
     /// Where render Timestamp operations write before retirement publishes them.
     render_stamps: RenderStamps,
     pending: KVec<Pending>,
@@ -1199,6 +1215,8 @@ pub(crate) struct Runtime {
     work: Work<Runtime>,
     #[pin]
     retry: DelayedWork<Runtime, RETRY_WORK>,
+    #[pin]
+    render_watchdog: DelayedWork<Runtime, RENDER_WATCHDOG>,
 }
 
 impl_has_work! {
@@ -1225,6 +1243,17 @@ impl WorkItem<RETRY_WORK> for Runtime {
     }
 }
 
+impl_has_delayed_work! {
+    impl HasDelayedWork<Runtime, RENDER_WATCHDOG> for Runtime { self.render_watchdog }
+}
+
+impl WorkItem<RENDER_WATCHDOG> for Runtime {
+    type Pointer = Arc<Runtime>;
+    fn run(this: Arc<Runtime>) {
+        this.service_inner(true);
+    }
+}
+
 #[pinned_drop]
 impl PinnedDrop for Runtime {
     fn drop(self: Pin<&mut Self>) {
@@ -1237,8 +1266,7 @@ impl PinnedDrop for Runtime {
 impl Runtime {
     pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Acquire) }
 
-    /// Runs the service once more: the DRM scheduler's job timeout calls this, so a command the
-    /// firmware never completes still reaches the command timeout.
+    /// The DRM scheduler's job timeout also requests a service pass.
     pub(crate) fn wake(&self) { self.notify.wake(); }
 
     /// Queues a packet and publishes what the pool has room for; the firmware's completion
@@ -1429,6 +1457,16 @@ impl Runtime {
         false
     }
 
+    /// Re-notify published queues, fragment first, without posting another command.
+    fn kick_render(state: &mut State) -> Result {
+        for dm in [FRAGMENT, TILER] {
+            if state.root.render_queue_announced(dm) {
+                state.peer.as_mut().send_message(EP_DOORBELL, RootV27_2::render_kick(dm))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Handle transient `EBUSY` from submission-ring staging without failing the packet
     /// immediately. Arms a bounded delayed retry capped at `COMMAND_TIMEOUT_MS`; returns `true`
     /// once the wait expires and the front packet has been failed so `pump()` can continue.
@@ -1436,15 +1474,7 @@ impl Runtime {
         match FirmwareWait::kick_due(&mut state.waiting_ring) {
             Ok(true) => {
                 let kick_err = if paired {
-                    [FRAGMENT, TILER]
-                        .into_iter()
-                        .filter(|&dm| state.root.render_queue_announced(dm))
-                        .try_for_each(|dm| {
-                            state
-                                .peer
-                                .as_mut()
-                                .send_message(EP_DOORBELL, RootV27_2::render_kick(dm))
-                        })
+                    Self::kick_render(state)
                 } else {
                     state
                         .peer
@@ -1766,7 +1796,20 @@ impl Runtime {
                 break;
             }
         }
+        self.arm_render_watchdog(state);
         Ok(())
+    }
+
+    /// A fresh pair need never interrupt. The DRM job timeout covers the whole
+    /// packet and can be much later than the front command's deadline.
+    fn arm_render_watchdog(&self, state: &mut State) {
+        if state.render_watchdog_armed { return; }
+        if let Some(head) = state.rendering.first() {
+            let delay = g14_v27_2_abi::render_watchdog_ms(
+                head.started.elapsed().as_millis(), COMMAND_TIMEOUT_MS,
+            );
+            state.render_watchdog_armed = self.notify.watch_render(delay);
+        }
     }
 
     /// Copies a retired render's stamps from the kernel's pairs to its user destinations,
@@ -1860,6 +1903,62 @@ impl Runtime {
             }
             late_retry = !(ta_done && fs_done);
         }
+        if !(ta_done && fs_done) && started.elapsed() >= Delta::from_millis(COMMAND_TIMEOUT_MS) {
+            use g14_v27_2_abi::RenderTimeout;
+
+            dev_err!(self.dev, "GPU: render timed out: TA retired={} fragment retired={}\n",
+                     ta_done, fs_done);
+            // A lost doorbell or a delayed retirement need not produce another interrupt.
+            // Keep publication frozen under the state lock for one phase-1 window. Never
+            // restart this deadline on partial progress or infer retirement from time.
+            let start = Instant::<Monotonic>::now();
+            let mut kicked = false;
+            let mut snapshot = false;
+            loop {
+                let phase = state.root.recovery_phase()?;
+                let expired = doomed.is_some()
+                    || start.elapsed() >= Delta::from_millis(PHASE1_WAIT_MS);
+                match g14_v27_2_abi::render_timeout(phase, ta_done, fs_done, expired) {
+                    RenderTimeout::Retire => {
+                        dev_info!(self.dev, "GPU: render completed during deadline recheck\n");
+                        break;
+                    }
+                    RenderTimeout::Recover => {
+                        if self.recover(state, ETIMEDOUT, -1)? { return Ok(true); }
+                        return Err(ETIMEDOUT);
+                    }
+                    RenderTimeout::Fail if phase == 0 && doomed.is_none() && !snapshot => {
+                        // Logging samples live queues and can take time. Check events, both
+                        // completions and the phase once more before declaring device loss.
+                        // Do not restart the budget or send another reminder.
+                        self.log_timeout_snapshot(state, "render");
+                        snapshot = true;
+                    }
+                    RenderTimeout::Fail => {
+                        if !snapshot { self.log_timeout_snapshot(state, "render"); }
+                        self.log_silent_hang(state, "render");
+                        return Err(ETIMEDOUT);
+                    }
+                    RenderTimeout::Recheck => {
+                        if !kicked {
+                            // The original submission is live even if the reminder fails.
+                            if let Err(err) = Self::kick_render(state) {
+                                dev_warn!(self.dev, "GPU: render doorbell retry failed: {:?}\n",
+                                          err);
+                            }
+                            kicked = true;
+                        }
+                        fsleep(Delta::from_millis(1));
+                    }
+                }
+                if state.peer.is_crashed() { return Err(EIO); }
+                let _ = state.root.drain();
+                self.process_events(state)?;
+                if self.handle_report(state)? { return Ok(true); }
+                ta_done = done(&state.root, TILER)?;
+                fs_done = done(&state.root, FRAGMENT)?;
+            }
+        }
         if ta_done && fs_done {
             let flight = state.rendering.remove(0).map_err(|_| EIO)?;
             if let Some(next) = state.rendering.first_mut() {
@@ -1886,21 +1985,6 @@ impl Runtime {
                 flight.packet.release_guard();
             }
             return Ok(true);
-        } else if started.elapsed() > Delta::from_millis(COMMAND_TIMEOUT_MS) {
-            dev_err!(self.dev, "GPU: render timed out: TA retired={} fragment retired={}\n", ta_done, fs_done);
-            if g14_v27_2_abi::command_timeout_action(state.root.recovery_phase()?)
-                == g14_v27_2_abi::TimeoutAction::Recover
-            {
-                // The firmware has a round open whose event was not seen. Recovery blames the
-                // work it stopped and waits until that left its queue. Then retire again, so a
-                // stopped render's fence is signalled and the queue behind it runs without
-                // waiting for another message; an innocent render got its clock restarted.
-                if self.recover(state, ETIMEDOUT, -1)? {
-                    return Ok(true);
-                }
-            }
-            self.log_silent_hang(state, "render");
-            return Err(ETIMEDOUT);
         }
         if late_retry {
             self.notify.retry();
@@ -2000,11 +2084,8 @@ impl Runtime {
         Ok(blamed)
     }
 
-    /// The last resort of a command timeout: the firmware has no recovery round open, so it
-    /// reported nothing the host can answer. Logs what a row needs to tell a silent hang from a
-    /// missed report: queue positions and recovery words (`log_timeout`), the MMU fault status,
-    /// and the last event ring kinds with the report and round counts.
-    fn log_silent_hang(&self, state: &State, work: &str) {
+    /// Sample queue positions, recovery state and faults before the final decision.
+    fn log_timeout_snapshot(&self, state: &State, work: &str) {
         state.root.log_timeout(&self.dev);
         let fender = state.asc.fender();
         state.fault.log(&self.dev, fender);
@@ -2014,6 +2095,10 @@ impl Runtime {
         // The Fender performance state: the operating point index in bits 3:0, bit 4 while a
         // change is pending.
         dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work, fender);
+    }
+
+    /// The terminal loss message is separate from the diagnostic snapshot.
+    fn log_silent_hang(&self, state: &State, work: &str) {
         let (events, seen) = state.recent_events();
         let (reports, answered) = state.ledger.counts();
         dev_err!(self.dev, "GPU: {} timed out with no recovery round open: last events {:?} ({} read), {} reports, {} rounds answered (last {:?}); failing all work\n",
@@ -2028,8 +2113,11 @@ impl Runtime {
     /// memory (`RootV27_2::log_render_recovery`, the render queue's `log_recovery`).
     fn log_render_recovery(&self, state: &State) {
         for flight in state.rendering.iter() {
-            state.root.log_render_recovery(&self.dev, [flight.stamps[TILER].raw(),
-                                                       flight.stamps[FRAGMENT].raw()]);
+            let fragment = match flight.fragment {
+                FragmentFlight::Published(_) => Some(flight.stamps[FRAGMENT].raw()),
+                FragmentFlight::Pending(_) => None,
+            };
+            state.root.log_render_recovery(&self.dev, flight.stamps[TILER].raw(), fragment);
             if let Some(queue) = flight.packet.render_queue.as_ref() {
                 queue.log_recovery(&self.dev, &flight.scene);
             }
@@ -2273,9 +2361,21 @@ impl Runtime {
 
     /// Retires completed commands, publishes more and consumes the firmware's rings.
     fn service(&self) {
+        self.service_inner(false);
+    }
+
+    fn service_inner(&self, watchdog: bool) {
         let mut guard = self.state.lock();
         let Some(state) = Option::as_mut(&mut *guard) else { return; };
+        if watchdog {
+            state.render_watchdog_armed = false;
+            if !self.healthy() || state.rendering.is_empty() { return; }
+        }
         self.service_locked(state);
+        if watchdog && self.healthy() {
+            // An old timer can find a younger head. Keep its original start time.
+            self.arm_render_watchdog(state);
+        }
         if !state.running() && (state.pending.is_empty() || self.asleep.load(Ordering::Acquire)) {
             self.idle.notify_all();
         }
@@ -2336,23 +2436,12 @@ impl Runtime {
         Ok(())
     }
 
-    fn service_locked(&self, state: &mut State) {
-        let _ = state.root.drain();
-        if !self.healthy() { return; }
-        if state.peer.is_crashed() {
-            dev_err!(self.dev, "GPU firmware crashed; failing {} pending and {} published commands\n",
-                     state.pending.len(), state.inflight.len());
-            self.fail_all(state, EIO);
-            return;
-        }
-        if let Err(err) = self.process_events(state) {
-            dev_err!(self.dev, "GPU: event service failed: {:?}\n", err);
-            self.fail_all(state, err);
-            return;
-        }
+    /// A new recovery can change which flight is at the head. A stale
+    /// report for a round already answered leaves the current sample valid.
+    fn handle_report(&self, state: &mut State) -> Result<bool> {
         if let Some((error, slot)) = state.firmware_error.take() {
             match self.recover(state, error, slot) {
-                Ok(true) => {}
+                Ok(true) => return Ok(true),
                 // The host answered this report's round before it read the report (a round
                 // opened while stopped work drained, or found at a command timeout).
                 Ok(false) if state.ledger.report_answered() => {
@@ -2362,15 +2451,34 @@ impl Runtime {
                 Ok(false) => {
                     dev_err!(self.dev, "GPU: firmware reported {:?} (slot {}) but did not enter recovery\n",
                              error, slot);
-                    self.fail_all(state, ETIMEDOUT);
-                    return;
+                    return Err(ETIMEDOUT);
                 }
                 Err(err) => {
                     dev_err!(self.dev, "GPU: recovery failed ({:?}); failing all work\n", err);
-                    self.fail_all(state, err);
-                    return;
+                    return Err(err);
                 }
             }
+        }
+        Ok(false)
+    }
+
+    fn service_locked(&self, state: &mut State) {
+        let _ = state.root.drain();
+        if !self.healthy() { return; }
+        if state.peer.is_crashed() {
+            dev_err!(self.dev, "GPU firmware crashed, failing {} pending, {} compute, {} render\n",
+                     state.pending.len(), state.inflight.len(), state.rendering.len());
+            self.fail_all(state, EIO);
+            return;
+        }
+        if let Err(err) = self.process_events(state) {
+            dev_err!(self.dev, "GPU: event service failed: {:?}\n", err);
+            self.fail_all(state, err);
+            return;
+        }
+        if let Err(err) = self.handle_report(state) {
+            self.fail_all(state, err);
+            return;
         }
         if let Err(err) = self.retire_render(state) { self.fail_all(state, err); return; }
         if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
@@ -2437,6 +2545,7 @@ impl Runtime {
                         }
                     }
                 }
+                self.log_timeout_snapshot(state, "compute");
                 self.log_silent_hang(state, "compute");
                 self.fail_all(state, ETIMEDOUT);
                 return;
@@ -2573,14 +2682,7 @@ impl Runtime {
             // Close Notify admission under its spinlock before dropping `state` and draining.
             self.notify.set_deep_sleeping(self, true);
             drop(guard);
-            // Flush any queued retry or service work; `deep_sleeping` keeps new work out.
-            // SAFETY: `self.retry` is an initialized, pinned delayed work item.
-            unsafe {
-                let work = Work::raw_get(DelayedWork::raw_as_work(&self.retry));
-                let delayed = kernel::container_of!(work, kernel::bindings::delayed_work, work);
-                kernel::bindings::flush_delayed_work(delayed);
-            }
-            self.queue.drain();
+            self.drain_workers();
 
             let mut guard = self.state.lock();
             let Some(state) = Option::as_mut(&mut *guard) else {
@@ -2796,6 +2898,21 @@ impl Runtime {
         if self.healthy() { self.pump(state); }
     }
 
+    /// Call after closing Notify admission. A timer can still be pending without
+    /// any work on the queue. Flush both before draining the ordered queue.
+    fn drain_workers(&self) {
+        // SAFETY: Both delayed items are pinned, initialized and cannot rearm.
+        unsafe {
+            let work = Work::raw_get(DelayedWork::raw_as_work(&self.retry));
+            let delayed = kernel::container_of!(work, kernel::bindings::delayed_work, work);
+            kernel::bindings::flush_delayed_work(delayed);
+            let work = Work::raw_get(DelayedWork::raw_as_work(&self.render_watchdog));
+            let delayed = kernel::container_of!(work, kernel::bindings::delayed_work, work);
+            kernel::bindings::flush_delayed_work(delayed);
+        }
+        self.queue.drain();
+    }
+
     /// Stops the firmware: retire or fail outstanding work, allow power-off, then halt the ASC
     /// with every mapping still in place (RTKit power-off if the firmware does not stop).
     pub(crate) fn stop(&self) {
@@ -2813,16 +2930,8 @@ impl Runtime {
             // Serialize the last permitted publication with the transition to shutdown.
             self.healthy.store(false, Ordering::Release);
         }
-        // Detach prevents new enqueues. Flush the delayed item before draining the queue,
-        // since a pending timer may not have queued its work yet.
         drop(self.notify.detach());
-        // SAFETY: This is the initialized, pinned retry item. It cannot rearm after detach.
-        unsafe {
-            let work = Work::raw_get(DelayedWork::raw_as_work(&self.retry));
-            let delayed = kernel::container_of!(work, kernel::bindings::delayed_work, work);
-            kernel::bindings::flush_delayed_work(delayed);
-        }
-        self.queue.drain();
+        self.drain_workers();
         let mut guard = self.state.lock();
         let Some(mut state) = guard.take() else { return; };
         #[cfg(CONFIG_APPLE_SOC_SLEEP)]
@@ -2943,6 +3052,7 @@ impl Backend {
                 idle <- new_condvar!("g14_v27_2::Runtime::idle"),
                 work <- new_work!("g14_v27_2::Runtime::work"),
                 retry <- new_delayed_work!("g14_v27_2::Runtime::retry"),
+                render_watchdog <- new_delayed_work!("g14_v27_2::Runtime::render_watchdog"),
             }), GFP_KERNEL)) {
             Ok(runtime) => runtime,
             Err(e) => {
@@ -2991,6 +3101,7 @@ impl Backend {
             capacity,
             inflight: KVec::new(),
             rendering: KVec::new(),
+            render_watchdog_armed: false,
             render_stamps,
             pending: KVec::new(),
             turn: 0,

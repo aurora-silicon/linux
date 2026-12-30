@@ -339,6 +339,29 @@ pub(crate) struct Tier3CursorGate {
     render_retired_stamp: u64,
 }
 
+/// The round limit is per service pass. The last generation belongs to the
+/// current firmware boot, including a phase first seen on a later worker pass.
+pub(crate) const fn tier3_allow_round(
+    last_answered: Option<u64>,
+    generation: u64,
+    rounds: u32,
+) -> bool {
+    rounds < TIER3_MAX_RECOVERY_ROUNDS && v27_2_abi::new_round(last_answered, generation)
+}
+
+/// A new recovery round can open while the worker is sampling a late cursor.
+/// Service it through the next event pass even if the progress window closed.
+/// A blocked record must still wait for its resource before we retry it.
+pub(crate) fn tier3_service_again(
+    blocked: bool,
+    ring_more: bool,
+    healthy: bool,
+    phase: u32,
+    recent_pending: impl FnOnce() -> bool,
+) -> bool {
+    !blocked && (ring_more || (healthy && (phase == 1 || recent_pending())))
+}
+
 /// Whether a service pass that found no further stamp must look at compute or render again.
 ///
 /// Pipelined compute and render commands each share one notification slot, so a wakeup can
@@ -905,6 +928,19 @@ pub(crate) fn tier3_pick_comp_queue(
     }
     best
 }
+
+/// A compute stall or a repeated expiry must not re-ring the same render.
+pub(crate) fn tier3_render_reminder_due(
+    since: u64, last: Option<u64>, now: u64, timeout_ns: u64,
+) -> bool {
+    now.saturating_sub(since) >= timeout_ns && last != Some(since)
+}
+
+/// An empty ring or a bad cursor gives no reason to ring a doorbell.
+pub(crate) const fn tier3_unread_submission(phase: u32, prod: u32, cons: u32) -> bool {
+    phase == 0 && prod < V27_2_RING_RECORDS && cons < V27_2_RING_RECORDS && prod != cons
+}
+
 /// Render group / submission channels (group 2, matching compute's normal priority).
 pub(crate) const RENDER_GROUP: usize = 2;
 pub(crate) const TA_SUBMISSION_RING: usize = 3 * RENDER_GROUP;
@@ -1468,6 +1504,8 @@ struct Tier3RenderState {
     mapped_vms: KVec<(u64, u32)>,
     active_render_vm: Option<Arc<Vm>>,
     records_late_since: Option<Instant<Monotonic>>,
+    /// Progress timestamp of the last render queue reminder.
+    reminded_since: Option<u64>,
 }
 
 impl Tier3RenderState {
@@ -1541,6 +1579,7 @@ impl Tier3RenderState {
                 mapped_vms: KVec::new(),
                 active_render_vm: None,
                 records_late_since: None,
+                reminded_since: None,
             },
             GFP_KERNEL,
         )?)
@@ -1808,8 +1847,10 @@ pub(crate) struct Tier3Runtime {
     render_recovery_epoch: AtomicU64,
     #[pin]
     submit: Mutex<KBox<Tier3SubmitInner>>,
+    // Last firmware generation answered since boot. This is distinct from the
+    // software source epoch in recovery_gen and survives event worker requeues.
     #[pin]
-    event_lock: Mutex<()>,
+    event_lock: Mutex<Option<u64>>,
     #[pin]
     devctl_lock: Mutex<()>,
 }
@@ -2663,6 +2704,39 @@ impl Tier3Runtime {
         }
     }
 
+    /// Only notify unconsumed render submissions, once per stall. The
+    /// caller holds the kick gate. Serialize with recovery and publication
+    /// and leave event service to check the actual cursors and stamps.
+    pub(crate) fn remind_stalled_render(&self, now: u64, timeout_ns: u64) -> Result {
+        let Some(_events) = self.event_lock.try_lock() else { return Ok(()); };
+        let Some(mut s) = self.submit.try_lock() else { return Ok(()); };
+        let Some(since) = self.render_slot.progress_since() else { return Ok(()); };
+        if !self.healthy.load(Ordering::Acquire)
+            || !tier3_render_reminder_due(since, s.render.reminded_since, now, timeout_ns)
+        {
+            return Ok(());
+        }
+        shim::dsb_ld();
+        let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+        let unread = |idx: usize| {
+            let st = &self.channels[2 * idx];
+            tier3_unread_submission(
+                phase, rd32_vol(st.cpu, 0x20), rd32_vol(st.cpu, 0x00),
+            )
+        };
+        let mut mask = 0;
+        if s.fs_queues.iter().any(|q| q.announced) && unread(FS_SUBMISSION_RING) {
+            mask |= TIER3_DB_FS;
+        }
+        if s.ta_queue.announced && unread(TA_SUBMISSION_RING) {
+            mask |= TIER3_DB_TA;
+        }
+        if mask == 0 { return Ok(()); }
+        s.render.reminded_since = Some(since);
+        drop(s);
+        self.ring_doorbells(mask)
+    }
+
     fn tx_ring_free(&self, ring_idx: usize) -> usize {
         let st = &self.channels[2 * ring_idx];
         shim::dsb_ld();
@@ -3043,7 +3117,7 @@ impl Tier3Runtime {
                 recovery_gen: AtomicU32::new(0),
                 render_recovery_epoch: AtomicU64::new(0),
                 submit <- new_mutex!(submit_inner),
-                event_lock <- new_mutex!(()),
+                event_lock <- new_mutex!(None),
                 devctl_lock <- new_mutex!(()),
             }),
             GFP_KERNEL,
@@ -4561,7 +4635,7 @@ impl Tier3Runtime {
         &self,
         mut retire: impl FnMut([u64; COMP_QUEUES], u64) -> u32,
     ) -> bool {
-        let _ev_guard = self.event_lock.lock();
+        let mut last_answered = self.event_lock.lock();
         let st = &self.channels[2 * V27_2_CHAN_EVENT];
         let ring = &self.channels[2 * V27_2_CHAN_EVENT + 1];
         let mut processed = 0u32;
@@ -4791,7 +4865,7 @@ impl Tier3Runtime {
          * matching drm/asahi's consume_event() + drain() ordering. */
         self.drain_telemetry_rings();
         if need_recovery || self.recovery_phase_open() {
-            self.answer_recovery_if_open(need_recovery);
+            self.answer_recovery_if_open(need_recovery, &mut last_answered);
         }
 
         // Sampling a cursor can consume the last flight. Always deliver the stamps
@@ -4836,29 +4910,31 @@ impl Tier3Runtime {
         }
         self.drain_retired_ts();
         self.drain_telemetry_rings();
-        let ring_more = {
+        let (ring_more, phase) = {
             let _ring_guard = self.event_ring_lock.lock();
             shim::dsb_ld();
-            rd32_vol(st.cpu, 0x20) != rd32_vol(st.cpu, 0x00)
+            let more = rd32_vol(st.cpu, 0x20) != rd32_vol(st.cpu, 0x00);
+            let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+            (more, phase)
         };
-        if blocked || ring_more {
-            return !blocked;
-        }
-        // A stopped DM can leave its stamp ahead of its cursor indefinitely.
-        // Limit self-requeues to the existing progress window for each queue.
-        // New IRQs and the recovery path can still service both queues.
-        if !(comp_pending || render_pending) || !self.healthy.load(Ordering::Acquire) {
-            return false;
-        }
-        let timeout_ms = crate::module_parameters::hang_timeout_ms.value().max(1);
-        let timeout_ns = u64::from(timeout_ms) * 1_000_000;
-        let now = crate::fence::now_ns();
-        let recent = |slot: &StampSlot| {
-            slot.progress_since()
-                .is_some_and(|since| now.saturating_sub(since) < timeout_ns)
-        };
-        (comp_pending && self.comp_slots.iter().any(|s| recent(s)))
-            || (render_pending && recent(&self.render_slot))
+        let healthy = self.healthy.load(Ordering::Acquire);
+        tier3_service_again(blocked, ring_more, healthy, phase, || {
+            // A stopped DM can leave its stamp ahead of its cursor indefinitely.
+            // Limit self-requeues to the existing progress window for each queue.
+            // New IRQs and the recovery path can still service both queues.
+            if !(comp_pending || render_pending) {
+                return false;
+            }
+            let timeout_ms = crate::module_parameters::hang_timeout_ms.value().max(1);
+            let timeout_ns = u64::from(timeout_ms) * 1_000_000;
+            let now = crate::fence::now_ns();
+            let recent = |slot: &StampSlot| {
+                slot.progress_since()
+                    .is_some_and(|since| now.saturating_sub(since) < timeout_ns)
+            };
+            (comp_pending && self.comp_slots.iter().any(|s| recent(s)))
+                || (render_pending && recent(&self.render_slot))
+        })
     }
 
     fn read_recovery_gen(&self) -> u64 {
@@ -4878,9 +4954,12 @@ impl Tier3Runtime {
             && self.fs.pos_cpu.iter().all(|&p| drained(p))
     }
 
-    fn answer_recovery_if_open(&self, wait_for_phase1: bool) {
+    fn answer_recovery_if_open(&self, wait_for_phase1: bool, last_answered: &mut Option<u64>) {
+        // A failed handshake can leave phase 1 visible to later event passes.
+        if !self.healthy.load(Ordering::Acquire) {
+            return;
+        }
         let mut rounds = 0u32;
-        let mut answered_any = false;
         loop {
             let p1_start = Instant::<Monotonic>::now();
             let mut phase;
@@ -4891,7 +4970,7 @@ impl Tier3Runtime {
                 if phase == 1 {
                     break;
                 }
-                if !wait_for_phase1 || answered_any || p1_start.elapsed() >= Delta::from_millis(50)
+                if !wait_for_phase1 || rounds != 0 || p1_start.elapsed() >= Delta::from_millis(50)
                 {
                     break;
                 }
@@ -4900,22 +4979,24 @@ impl Tier3Runtime {
             if phase != 1 {
                 break;
             }
-            if rounds >= TIER3_MAX_RECOVERY_ROUNDS {
+            let generation = self.read_recovery_gen();
+            if !tier3_allow_round(*last_answered, generation, rounds) {
                 if !self.raw_dev.is_null() {
                     // SAFETY: `raw_dev` is live.
                     let dev: &kernel::device::Device =
                         unsafe { kernel::device::Device::from_raw(self.raw_dev) };
                     dev_err!(
                         dev,
-                        "Tier 3 recovery exceeded {} consecutive rounds; marking unhealthy\n",
-                        TIER3_MAX_RECOVERY_ROUNDS,
+                        "Tier 3 recovery rejected gen={} last={:?} rounds={}\n",
+                        generation,
+                        *last_answered,
+                        rounds,
                     );
                 }
                 self.healthy.store(false, Ordering::Release);
                 self.abort_in_flight(EIO);
                 return;
             }
-            let generation = self.read_recovery_gen();
             self.retire_slots_if_ready();
             for i in 0..v27_2_abi::RECOVERY_SNAPSHOT_ENTRIES {
                 let off = self.layout.recovery_snapshot + 8 * i;
@@ -4969,7 +5050,7 @@ impl Tier3Runtime {
             }
             wr32_vol(self.control.cpu, self.layout.recovery_phase, 0);
             shim::dsb_sy();
-            answered_any = true;
+            *last_answered = Some(generation);
             rounds += 1;
             if !self.raw_dev.is_null() {
                 // SAFETY: `raw_dev` is live.
@@ -4999,7 +5080,7 @@ impl Tier3Runtime {
                 break;
             }
         }
-        if answered_any {
+        if rounds != 0 {
             self.abort_in_flight(EIO);
         }
     }
@@ -5091,6 +5172,8 @@ impl Tier3Runtime {
             self.wait_cond(500, crashed, || self.gpu_powered())?;
             self.set_idle_policy(true, crashed)?;
             self.idle_off_allowed.store(true, Ordering::Release);
+            // A warm restart can reuse a generation. A sleep rollback cannot.
+            *self.event_lock.lock() = None;
         }
         let mut submit = self.submit.lock();
         if submit.auto_pm.is_uncertain() {

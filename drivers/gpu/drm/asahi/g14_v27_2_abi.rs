@@ -208,6 +208,34 @@ pub(crate) const fn command_timeout_action(phase: u32) -> TimeoutAction {
     }
 }
 
+/// Elapsed time is truncated to milliseconds. Round the remaining
+/// budget up and never schedule an immediate loop for an expired head.
+pub(crate) fn render_watchdog_ms(elapsed_ms: i64, timeout_ms: i64) -> u32 {
+    let remaining = timeout_ms.saturating_sub(elapsed_ms.max(0)).max(1);
+    u32::try_from(remaining).unwrap_or(u32::MAX)
+}
+
+/// A doorbell can prompt a fresh queue scan but cannot prove a command stopped.
+/// Only the ordinary completion checks for both engines or phase 1 can do that.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RenderTimeout {
+    Recheck,
+    Retire,
+    Recover,
+    Fail,
+}
+
+pub(crate) const fn render_timeout(
+    phase: u32, ta_done: bool, fs_done: bool, expired: bool,
+) -> RenderTimeout {
+    match phase {
+        1 => RenderTimeout::Recover,
+        0 if ta_done && fs_done => RenderTimeout::Retire,
+        0 if !expired => RenderTimeout::Recheck,
+        _ => RenderTimeout::Fail,
+    }
+}
+
 /// A further recovery round while stopped work drains must carry a new generation; the same
 /// generation again means the host misread the handshake.
 pub(crate) const fn new_round(previous: Option<u64>, generation: u64) -> bool {
@@ -2547,6 +2575,31 @@ mod tests {
         let mut a = Attribution::default();
         a.add(0x7, 0x7900, None, unretired);
         assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn render_watchdog_preserves_the_current_heads_deadline() {
+        assert_eq!(render_watchdog_ms(0, 5000), 5000);
+        assert_eq!(render_watchdog_ms(1234, 5000), 3766);
+        assert_eq!(render_watchdog_ms(4999, 5000), 1);
+        assert_eq!(render_watchdog_ms(5000, 5000), 1);
+        assert_eq!(render_watchdog_ms(i64::MAX, 5000), 1);
+    }
+
+    #[test]
+    fn render_timeout_needs_both_retirements_or_an_open_round() {
+        for (ta, fs) in [(false, false), (false, true), (true, false)] {
+            assert_eq!(render_timeout(0, ta, fs, false), RenderTimeout::Recheck);
+            assert_eq!(render_timeout(0, ta, fs, true), RenderTimeout::Fail);
+            assert_eq!(render_timeout(1, ta, fs, true), RenderTimeout::Recover);
+        }
+        // A final sample at the deadline counts. A recovery takes priority.
+        assert_eq!(render_timeout(0, true, true, true), RenderTimeout::Retire);
+        assert_eq!(render_timeout(1, true, true, false), RenderTimeout::Recover);
+        for phase in [2, 3, u32::MAX] {
+            assert_eq!(render_timeout(phase, false, false, false), RenderTimeout::Fail);
+            assert_eq!(render_timeout(phase, true, true, true), RenderTimeout::Fail);
+        }
     }
 
     #[test]

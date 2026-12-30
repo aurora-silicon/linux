@@ -104,6 +104,7 @@ def build_harness(mutation=None):
     # Extract g14_v27_2 items.
     g14_consts = '\n'.join([
         extract_line(g14_src, 'const EP_DOORBELL:'),
+        extract_line(g14_src, 'const PHASE1_WAIT_MS:'),
         extract_line(g14_src, 'const COMMAND_TIMEOUT_MS:'),
         extract_line(g14_src, 'const STOP_DRAIN_MS:'),
         extract_line(g14_src, 'const RETIRE_WAIT_US:'),
@@ -139,6 +140,7 @@ def build_harness(mutation=None):
         'free_slots': extract_item(rt_impl, '    fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {'),
         'try_bind_vm': extract_item(rt_impl, '    fn try_bind_vm(&self, vm: &mmu::Vm)'),
         'handle_bind_busy': extract_item(rt_impl, '    fn handle_bind_busy(&self, state: &mut State, packet: &Arc<Packet>) -> bool {'),
+        'kick_render': extract_item(rt_impl, '    fn kick_render('),
         'handle_ring_busy': extract_item(rt_impl, '    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {'),
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
@@ -148,6 +150,10 @@ def build_harness(mutation=None):
         'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
+        'arm_render_watchdog': extract_item(rt_impl, '    fn arm_render_watchdog('),
+        'service_inner': extract_item(rt_impl, '    fn service_inner('),
+        'handle_report': extract_item(rt_impl, '    fn handle_report('),
+        'drain_workers': extract_item(rt_impl, '    fn drain_workers('),
         'service_locked': extract_item(rt_impl, '    fn service_locked(&self, state: &mut State) {'),
         'sleep_prepare': extract_item(rt_impl, '    pub(crate) fn sleep_prepare(&self, deep: bool) -> Result {'),
         'sleep_complete': extract_item(rt_impl, '    pub(crate) fn sleep_complete(&self) {'),
@@ -324,6 +330,7 @@ fn advance_ms(ms: i64) {{
 pub struct Delta(i64);
 impl Delta {{
     pub fn from_millis(ms: i64) -> Self {{ Self(ms * 1000) }}
+    pub fn as_millis(&self) -> i64 {{ self.0 / 1000 }}
     pub fn from_micros(us: i64) -> Self {{ Self(us) }}
 }}
 
@@ -1104,6 +1111,7 @@ impl Notify {{
             self.wakes.fetch_add(1, Ordering::SeqCst);
         }}
     }}
+    fn watch_render(&self, _ms: u32) -> bool {{ !self.detached.load(Ordering::SeqCst) }}
     fn retry(&self) {{
         if !self.detached.load(Ordering::SeqCst) {{
             self.retries.fetch_add(1, Ordering::SeqCst);
@@ -1136,6 +1144,9 @@ impl DelayedWork {{
 {pmgr_hooks}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) fn render_watchdog_ms(')}
+    {extract_item(abi, 'pub(crate) enum RenderTimeout', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn render_timeout(')}
 {clpc_ceiling_fn}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
@@ -1255,6 +1266,7 @@ struct State {{
     capacity: u32,
     inflight: KVec<Inflight>,
     rendering: KVec<RenderFlight>,
+    render_watchdog_armed: bool,
     pending: KVec<Pending>,
     turn: u64,
     accepting: bool,
@@ -1294,6 +1306,7 @@ struct Runtime {{
     state: Mutex<Option<State>>,
     idle: CondVar,
     retry: DelayedWork,
+    render_watchdog: DelayedWork,
 }}
 
 impl Runtime {{
@@ -1335,6 +1348,7 @@ impl Runtime {{
                 capacity: 64,
                 inflight: KVec::new(),
                 rendering: KVec::new(),
+                render_watchdog_armed: false,
                 pending: KVec::new(),
                 turn: 0,
                 accepting: true,
@@ -1356,6 +1370,7 @@ impl Runtime {{
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
+            render_watchdog: DelayedWork,
         }})
     }}
 
@@ -1363,6 +1378,7 @@ impl Runtime {{
     fn fail_doomed(&self, _state: &mut State, _packet: &Arc<Packet>, _err: Error) {{}}
     fn keep<T>(&self, _list: &mut KVec<T>, _flight: T) {{}}
     fn recover(&self, _state: &mut State, _error: Error, _slot: i32) -> Result<bool> {{ Ok(false) }}
+    fn log_timeout_snapshot(&self, _state: &State, _work: &str) {{}}
     fn log_silent_hang(&self, _state: &State, _work: &str) {{}}
 
 {rt_body}
