@@ -67,7 +67,7 @@ impl SepData {
         if let Some(h) = &self.handoff {
             diag::endpoints(self.endpoint_count());
             dt::mark_registration_sent(sep_node, h.shmem_iova())?;
-            self.registered.store(true, Relaxed);
+            self.registered.store(true, Release);
             return Ok(());
         }
         match self.profile.bootstrap {
@@ -101,7 +101,7 @@ impl SepData {
         }
         let mbox_guard = self.mbox.lock();
         let mbox = mbox_guard.as_ref().ok_or(EINVAL)?;
-        self.registered.store(true, Relaxed);
+        self.registered.store(true, Release);
         Self::ring(mbox, msg)?;
 
         // no ack on 0xFE; success is the discovery burst on 0xFD
@@ -164,7 +164,7 @@ impl SepData {
                     "boot: IMG4 acknowledged; the SEP owns the shared-memory table\n"
                 );
                 self.settle_start_ns.store(shim::monotonic_ns(), Release);
-                self.registered.store(true, Relaxed);
+                self.registered.store(true, Release);
             }
             _ => {
                 dev_warn_ratelimited!(
@@ -241,7 +241,7 @@ impl SepData {
         // The peer may know the address even if this send fails ambiguously, so
         // the buffer stays retained: `remove()` must never free shared memory
         // the SEP was handed.
-        self.registered.store(true, Relaxed);
+        self.registered.store(true, Release);
         self.send(shmem_msg)?;
         Ok(())
     }

@@ -206,6 +206,46 @@ pub(crate) fn keep_domains(dev: &kernel::device::Device) -> Result<()> {
     Ok(())
 }
 
+/// Snapshot of enclave lifecycle and sleep-gate state checked before a deep
+/// sleep starts, while the PM core can still fall back to s2idle.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeepSleepState {
+    pub(crate) shutting_down: bool,
+    pub(crate) registered: bool,
+    pub(crate) ready_phase: bool,
+    pub(crate) has_control: bool,
+    pub(crate) platform_commit: bool,
+    pub(crate) sleep_at_suspend: bool,
+    pub(crate) sleep_unanswered: bool,
+    pub(crate) gate: SleepGate,
+}
+
+/// Whether the enclave cannot accept a deep-sleep request right now, so the
+/// PM core should fall back to s2idle before freezing tasks or suspending
+/// devices instead of refusing later in `.suspend` (or racing bring-up).
+///
+/// Matches the admission checks in `SepData::sleep_enter` and
+/// `SepData::sleep_enter_at_suspend`, preserving T6041's already-gated
+/// `SleepGate::Lost` (`!platform_commit && sleep_at_suspend`) path.
+pub(crate) fn deep_sleep_unready(state: DeepSleepState) -> Option<&'static str> {
+    if state.shutting_down {
+        return Some("driver is unbinding");
+    }
+    if !state.registered || !state.ready_phase || !state.has_control {
+        return Some("bring-up is not complete");
+    }
+    if !state.platform_commit && state.sleep_unanswered {
+        return Some("an earlier sleep or wake went unanswered");
+    }
+    match state.gate {
+        SleepGate::Open => None,
+        // T6041: gated already at an earlier refused suspend; stays asleep until a real wake.
+        SleepGate::Lost if !state.platform_commit && state.sleep_at_suspend => None,
+        SleepGate::Lost => Some("an earlier wake failed"),
+        SleepGate::Draining | SleepGate::Told => Some("a sleep transition is already active"),
+    }
+}
+
 /// Whether a request ended without the answer it waited for. One that was held back for a
 /// sleep or ended by an unbind says nothing about the enclave.
 pub(crate) fn unanswered<T>(result: &Result<Option<T>>) -> bool {
@@ -322,7 +362,7 @@ unsafe extern "C" fn pm_wake() {
 /// Called by `pm_shim.c` before a deep sleep starts, in process context, under the lock that
 /// `sep_pm_veto_unregister` takes.
 unsafe extern "C" fn pm_silent() -> bool {
-    with_sep(false, SepData::silent_before_sleep)
+    with_sep(false, SepData::deep_sleep_vetoed)
 }
 
 /// # Safety
@@ -512,6 +552,113 @@ mod tests {
         assert!(!SleepGate::Draining.needs_wake());
         assert!(SleepGate::Told.needs_wake());
         assert!(SleepGate::Lost.needs_wake());
+    }
+
+    #[test]
+    fn deep_sleep_is_vetoed_until_bringup_is_ready_and_gate_is_open() {
+        let ready = DeepSleepState {
+            shutting_down: false,
+            registered: true,
+            ready_phase: true,
+            has_control: true,
+            platform_commit: true,
+            sleep_at_suspend: false,
+            sleep_unanswered: false,
+            gate: SleepGate::Open,
+        };
+        assert_eq!(deep_sleep_unready(ready), None);
+
+        // Cold-boot / bring-up / missing control endpoint veto before freeze.
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                registered: false,
+                ..ready
+            }),
+            Some("bring-up is not complete")
+        );
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                ready_phase: false,
+                ..ready
+            }),
+            Some("bring-up is not complete")
+        );
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                has_control: false,
+                ..ready
+            }),
+            Some("bring-up is not complete")
+        );
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                shutting_down: true,
+                ..ready
+            }),
+            Some("driver is unbinding")
+        );
+
+        // Platform-commit wake failure or active sleep transition vetoes deep sleep.
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                gate: SleepGate::Lost,
+                ..ready
+            }),
+            Some("an earlier wake failed")
+        );
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                gate: SleepGate::Draining,
+                ..ready
+            }),
+            Some("a sleep transition is already active")
+        );
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                gate: SleepGate::Told,
+                ..ready
+            }),
+            Some("a sleep transition is already active")
+        );
+
+        // At-suspend path (T6041): unanswered earlier sleep vetoes, genuine wake
+        // failure vetoes, but an enclave already gated at an earlier refused
+        // suspend stays permitted so the next real sleep can wake it.
+        let at_suspend = DeepSleepState {
+            platform_commit: false,
+            ..ready
+        };
+        assert_eq!(deep_sleep_unready(at_suspend), None);
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                sleep_unanswered: true,
+                ..at_suspend
+            }),
+            Some("an earlier sleep or wake went unanswered")
+        );
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                gate: SleepGate::Lost,
+                ..at_suspend
+            }),
+            Some("an earlier wake failed")
+        );
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                gate: SleepGate::Lost,
+                sleep_at_suspend: true,
+                ..at_suspend
+            }),
+            None
+        );
+        // Platform-commit path does not use `sleep_unanswered`.
+        assert_eq!(
+            deep_sleep_unready(DeepSleepState {
+                sleep_unanswered: true,
+                ..ready
+            }),
+            None
+        );
     }
 
     #[test]
