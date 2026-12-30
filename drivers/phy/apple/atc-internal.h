@@ -33,6 +33,21 @@ struct resource;
 #define ATC_T8122_AUX_CTRL 0x16000
 #define ATC_T8122_AUX_PWR 0x16400
 
+/* T8152 lane power controls in the always-on top block (ACIOPHY_TOP_AON_BLK) */
+#define ACIOPHY_T8152_AON_LANE(n) (0x1e18 + 4 * (n))
+#define ACIOPHY_T8152_AON_LANE0 ACIOPHY_T8152_AON_LANE(0)
+#define ACIOPHY_T8152_AON_LANE_CLAMP_EN BIT(0)
+#define ACIOPHY_T8152_AON_LANE_SLEEP_SMALL BIT(1)
+#define ACIOPHY_T8152_AON_LANE_SLEEP_BIG BIT(2)
+#define ACIOPHY_T8152_AON_LANE_AHB_RESET_N BIT(5)
+
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2 0x1e24
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_BIG BIT(6)
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_SMALL BIT(8)
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_CLAMP_EN BIT(10)
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_SMALL(n) BIT(12 + 2 * (n))
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_BIG(n) BIT(16 + 2 * (n))
+
 enum atcphy_lane_mode {
 	ACIOPHY_LANE_MODE_USB4 = 0,
 	ACIOPHY_LANE_MODE_USB3 = 1,
@@ -540,6 +555,11 @@ struct apple_atcphy {
 	} dp_t8122;
 
 	struct {
+		u8 lanes;
+		unsigned int rate;
+	} dp_t8152;
+
+	struct {
 		void __iomem *core;
 		void __iomem *axi2af;
 		void __iomem *usb2phy;
@@ -549,6 +569,7 @@ struct apple_atcphy {
 		void __iomem *lpdptx;
 		void __iomem *pwrctl;
 		void __iomem *lioa;
+		void __iomem *dp_clock;
 	} regs;
 
 	struct {
@@ -659,6 +680,13 @@ int atcphy_j700_dp_idle_pending(struct apple_atcphy *p);
 int atcphy_j700_dp_route(struct apple_atcphy *p, bool four_lanes);
 int atcphy_j700_dp_stop(struct apple_atcphy *p);
 int atcphy_j700_dp_configure(struct apple_atcphy *p, const struct phy_configure_opts_dp *o);
+
+/* atc-t8152-dp.c; atcphy_t8152_dp_configure() takes the PHY lock */
+int atcphy_t8152_dp_start(struct apple_atcphy *atcphy, enum atcphy_mode mode);
+int atcphy_t8152_dp_stop(struct apple_atcphy *atcphy);
+int atcphy_t8152_dp_teardown_boot(struct apple_atcphy *atcphy);
+int atcphy_t8152_dp_configure(struct apple_atcphy *atcphy,
+			      const struct phy_configure_opts_dp *opts);
 
 /* atc-tunnel.c */
 bool atcphy_t602x_phy(const struct device_node *np);
