@@ -686,7 +686,20 @@ static void isp_test_t8132_pmp_scratch(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, bw_mmio);
 }
 
+static void isp_test_t6050_capture_modes(struct kunit *test)
+{
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &apple_isp_hw_t6050;
+	KUNIT_EXPECT_TRUE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, (struct coord){ 1920, 1080 }), 60U);
+	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, (struct coord){ 1280, 720 }), 60U);
+	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, (struct coord){ 2560, 1440 }), 0U);
+}
+
 static struct kunit_case isp_hw_test_cases[] = {
+	KUNIT_CASE(isp_test_t6050_capture_modes),
 	KUNIT_CASE(isp_test_firmware_lifetime),
 	KUNIT_CASE(isp_test_sensor_sysfs),
 	KUNIT_CASE(isp_test_pm_refused_sleep),
