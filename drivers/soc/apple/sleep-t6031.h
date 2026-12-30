@@ -3310,6 +3310,16 @@ static const struct apple_sleep_gate_coproc t6031_gate_coprocs[] = {
 	  .ps = T6031_PS_DISP_CPU },
 	{ .path = "/soc/dcp@306c00000", .must_stop = true,
 	  .ps = T6031_PS_DISPEXT0_CPU },
+	/*
+	 * dcpext1..3: stopped by their own ext272 stop on a T6034 that drives
+	 * them; disabled and powered down where unused, as on the T6031 laptops.
+	 */
+	{ .path = "/soc/dcp@44ac00000", .must_stop = true,
+	  .ps = T6031_PS_DISPEXT1_CPU },
+	{ .path = "/soc/dcp@44ec00000", .must_stop = true,
+	  .ps = T6031_PS_DISPEXT2_CPU },
+	{ .path = "/soc/dcp@2cac00000", .must_stop = true,
+	  .ps = T6031_PS_DISPEXT3_CPU },
 	{ .path = "/soc/dma-controller@391c00000", .must_stop = true,
 	  .ps = T6031_PS_SIO_CPU,
 	  .explicit_run_index = true, .run_index = 0 },
