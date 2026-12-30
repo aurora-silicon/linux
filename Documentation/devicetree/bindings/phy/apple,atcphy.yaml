@@ -341,7 +341,9 @@ allOf:
         - mode-switch
         - ports
   # A PHY with a USB side serves a Type-C connector, which has an orientation.
-  # A DisplayPort-only T8142 PHY drives a fixed link and has none.
+  # A DisplayPort-only T8142 PHY drives a fixed link and has none. Nor has a PHY
+  # without ports: it is wired to a chip on the board, such as the hub behind
+  # the front ports of J873.
   - if:
       properties:
         compatible:
@@ -354,6 +356,8 @@ allOf:
         reg-names:
           contains:
             const: usb2phy
+      required:
+        - ports
     then:
       required:
         - orientation-switch
