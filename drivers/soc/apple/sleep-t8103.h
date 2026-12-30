@@ -1231,7 +1231,7 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 	struct device_node *np;
 	int i, c, ret;
 
-	s->ps = t8103_map(s, "ps", T8103_SEP_PG + 4, &res);
+	s->ps = t8103_map(s, "ps", T8103_SEP_PG + 4, &s->ps_res);
 	s->ps_aon = t8103_map(s, "ps-aon", T8103_S2R_TIMER + 4, &res);
 	s->clk_mux = t8103_map(s, "clk-mux", T8103_MUX_SOC + 4 * ARRAY_SIZE(t->mux_snap), &res);
 	s->wake = t8103_map(s, "wake", T8103_WAKE_STATUS + 4 * T8103_WAKE_WORDS, &res);
@@ -1242,6 +1242,9 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 	    IS_ERR(s->cpu_start) || IS_ERR(s->wdt) || IS_ERR(s->spmi))
 		return dev_err_probe(s->dev, -EINVAL,
 				     "ps, ps-aon, clk-mux, wake, cpu-start, wdt and spmi must all be mapped\n");
+	s->driver_down = devm_bitmap_zalloc(s->dev, resource_size(&s->ps_res) / 4, GFP_KERNEL);
+	if (!s->driver_down)
+		return -ENOMEM;
 	for_each_compatible_node(np, NULL, "apple,t8103-spmi") {
 		struct platform_device *bus;
 

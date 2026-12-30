@@ -7390,6 +7390,254 @@ static void apple_sleep_test_t8103_event_alarm(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->writes, 0U);
 }
 
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+/*
+ * Verify single-PMGR driver_down tracking (used by T8103 and other single-"ps"
+ * SoCs), apple_sleep_domain_on(), tracking-only apple_sleep_domain_track(),
+ * and apple_sleep_domain_hold() including offset-0 power-controller words.
+ */
+struct apple_sleep_test_raise_start_ctx {
+	u32 *fake_ps;
+	unsigned int calls;
+	u32 last_offset;
+	int ret;
+};
+
+static int apple_sleep_test_ps_raise_start_stub(struct apple_sleep *s, u32 offset)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_sleep_test_raise_start_ctx *ctx = test->priv;
+	u32 val = ctx->fake_ps[offset / sizeof(u32)];
+
+	ctx->calls++;
+	ctx->last_offset = offset;
+	val = (val & ~(PS_AUTO_ENABLE | GENMASK(11, 0))) | PS_TARGET;
+	if (!ctx->ret)
+		val |= PS_ACTUAL;
+	ctx->fake_ps[offset / sizeof(u32)] = val;
+	return ctx->ret;
+}
+
+static void apple_sleep_test_domain_track_hold_on(struct kunit *test)
+{
+	struct apple_sleep_test_raise_start_ctx raise_ctx = {};
+	static atomic_t instance = ATOMIC_INIT(0);
+	static const u32 ps_reg[2] = { 0x7f300000, 0x1000 };
+	static const u32 zero_reg[2] = { 0, 4 };
+	static const u32 fe_reg[2] = { 0x368, 4 };
+	static const u32 cpu_reg[2] = { 0x378, 4 };
+	struct apple_sleep_test_cs *tree;
+	struct device_node *box, *pmgr, *sleep_np, *zero_pd, *fe_pd, *cpu_pd;
+	struct apple_sleep_soc *soc;
+	struct apple_sleep *s, *saved;
+	struct device *dev;
+	u32 *fake_ps;
+	char name[48];
+	int id;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	tree = kunit_kzalloc(test, sizeof(*tree), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tree);
+	of_changeset_init(&tree->cs);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_cs_release, tree), 0);
+
+	id = atomic_inc_return(&instance);
+	snprintf(name, sizeof(name), "kunit-sleep-drvdown-%d", id);
+	box = apple_sleep_test_node(test, &tree->cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#address-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#size-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(&tree->cs, box, "ranges"), 0);
+
+	pmgr = apple_sleep_test_node(test, &tree->cs, box, "power-management@7f300000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, pmgr, "#address-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, pmgr, "#size-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, pmgr, "reg",
+							      ps_reg, ARRAY_SIZE(ps_reg)), 0);
+
+	zero_pd = apple_sleep_test_node(test, &tree->cs, pmgr, "power-controller@0");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, zero_pd, "reg",
+							      zero_reg, ARRAY_SIZE(zero_reg)), 0);
+	fe_pd = apple_sleep_test_node(test, &tree->cs, pmgr, "power-controller@368");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, fe_pd, "reg",
+							      fe_reg, ARRAY_SIZE(fe_reg)), 0);
+	cpu_pd = apple_sleep_test_node(test, &tree->cs, pmgr, "power-controller@378");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, cpu_pd, "reg",
+							      cpu_reg, ARRAY_SIZE(cpu_reg)), 0);
+
+	sleep_np = apple_sleep_test_node(test, &tree->cs, box, "sleep-controller@7f300000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, sleep_np, "reg-names",
+							   "ps"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, sleep_np, "reg",
+							      ps_reg, ARRAY_SIZE(ps_reg)), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&tree->cs), 0);
+	tree->applied = true;
+
+	dev = kunit_device_register(test, "kunit-apple-sleep-drvdown");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->of_node = sleep_np;
+
+	fake_ps = kunit_kzalloc(test, 0x1000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	fake_ps[0x368 / sizeof(u32)] = 0x00002300;
+	fake_ps[0x378 / sizeof(u32)] = 0x0f040300;
+
+	soc = kunit_kzalloc(test, sizeof(*soc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, soc);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dev = dev;
+	s->soc = soc;
+	s->ps = (void __iomem __force *)fake_ps;
+	KUNIT_ASSERT_EQ(test, of_address_to_resource(sleep_np, 0, &s->ps_res), 0);
+	s->driver_down = devm_bitmap_zalloc(dev, resource_size(&s->ps_res) / 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->driver_down);
+
+	saved = apple_sleep;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_global_restore, saved),
+			0);
+	apple_sleep = s;
+
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_check(zero_pd), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_check(cpu_pd), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_check(fe_pd), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_is_down(cpu_pd));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_is_down(fe_pd));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_on(cpu_pd));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_full(cpu_pd));
+
+	/* Hardware PS_AUTO_ENABLE retention (PS_ACTUAL == 4): on, not full. */
+	fake_ps[0x378 / sizeof(u32)] = 0x1404024f;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_domain_on(cpu_pd));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_full(cpu_pd));
+
+	/* Tracking-only helper records/clears driver_down without touching PMGR MMIO. */
+	fake_ps[0x368 / sizeof(u32)] = 0x00002300;
+	fake_ps[0x378 / sizeof(u32)] = 0x0f040300;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(NULL, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(cpu_pd, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(fe_pd, true), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_domain_is_down(cpu_pd));
+	KUNIT_EXPECT_TRUE(test, apple_sleep_domain_is_down(fe_pd));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x368 / sizeof(u32)], 0x00002300U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)], 0x0f040300U);
+
+	/* Clearing tracking on powered-off domains leaves PMGR words untouched. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(fe_pd, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(cpu_pd, false), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_is_down(fe_pd));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_is_down(cpu_pd));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x368 / sizeof(u32)], 0x00002300U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)], 0x0f040300U);
+
+	/* Clearing tracking on already-on domains leaves PS_AUTO_ENABLE untouched. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(cpu_pd, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(fe_pd, true), 0);
+	fake_ps[0x368 / sizeof(u32)] = 0x000020ff;
+	fake_ps[0x378 / sizeof(u32)] = 0x140400ff;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_domain_on(cpu_pd));
+	KUNIT_EXPECT_TRUE(test, apple_sleep_domain_full(cpu_pd));
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(fe_pd, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(cpu_pd, false), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_is_down(fe_pd));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_is_down(cpu_pd));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x368 / sizeof(u32)], 0x000020ffU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)], 0x140400ffU);
+
+	/* apple_sleep_domain_set() drives PMGR + driver_down on single-ps SoCs. */
+	fake_ps[0x378 / sizeof(u32)] = 0x0f040300;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_set(cpu_pd, false), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_domain_is_down(cpu_pd));
+	fake_ps[0x378 / sizeof(u32)] = 0x140400ff;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_set(cpu_pd, true), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_domain_is_down(cpu_pd));
+
+	/*
+	 * apple_sleep_domain_hold() raises an auto-retained domain to full power
+	 * with PS_AUTO_ENABLE clear, restores PS_AUTO_ENABLE on explicit release,
+	 * handles offset-0 power-controller words consistently with sleep_ps_offset(),
+	 * and restores PS_AUTO_ENABLE if the raise times out.
+	 */
+	raise_ctx.fake_ps = fake_ps;
+	test->priv = &raise_ctx;
+	kunit_activate_static_stub(test, sleep_ps_raise_start_at,
+				   apple_sleep_test_ps_raise_start_stub);
+
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(NULL, true), -EINVAL);
+
+	/* Retained domain (PS_AUTO_ENABLE=1, PS_ACTUAL=4): raises and holds AUTO clear. */
+	fake_ps[0x378 / sizeof(u32)] = 0x1404024f;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(cpu_pd, true), 1);
+	KUNIT_EXPECT_EQ(test, raise_ctx.calls, 1U);
+	KUNIT_EXPECT_EQ(test, raise_ctx.last_offset, 0x378U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)] & PS_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_ACTUAL, fake_ps[0x378 / sizeof(u32)]), 0xfU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)] & GENMASK(27, 24), 0x04000000U);
+
+	/* Explicit release re-enables PS_AUTO_ENABLE while keeping PS_MIN intact. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(cpu_pd, false), 0);
+	KUNIT_EXPECT_NE(test, fake_ps[0x378 / sizeof(u32)] & PS_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)] & GENMASK(27, 24), 0x04000000U);
+
+	/* Offset-0 domain is also raised and released (not treated as an absent sentinel). */
+	fake_ps[0] = 0x1404024f;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(zero_pd, true), 1);
+	KUNIT_EXPECT_EQ(test, raise_ctx.calls, 2U);
+	KUNIT_EXPECT_EQ(test, raise_ctx.last_offset, 0U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0] & PS_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_ACTUAL, fake_ps[0]), 0xfU);
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(zero_pd, false), 0);
+	KUNIT_EXPECT_NE(test, fake_ps[0] & PS_AUTO_ENABLE, 0U);
+
+	/* Full domain with PS_AUTO_ENABLE=1 still clears AUTO_ENABLE and returns 1. */
+	fake_ps[0x378 / sizeof(u32)] = 0x140400ff;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(cpu_pd, true), 1);
+	KUNIT_EXPECT_EQ(test, raise_ctx.calls, 3U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)] & PS_AUTO_ENABLE, 0U);
+
+	/* Full domain without PS_AUTO_ENABLE (e.g. dispext_fe) is a no-op returning 0. */
+	fake_ps[0x368 / sizeof(u32)] = 0x000020ff;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(fe_pd, true), 0);
+	KUNIT_EXPECT_EQ(test, raise_ctx.calls, 3U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x368 / sizeof(u32)], 0x000020ffU);
+
+	/* Raise timeout on an auto-retained domain restores PS_AUTO_ENABLE. */
+	fake_ps[0x378 / sizeof(u32)] = 0x1404024f;
+	raise_ctx.ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(cpu_pd, true), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, raise_ctx.calls, 4U);
+	KUNIT_EXPECT_NE(test, fake_ps[0x378 / sizeof(u32)] & PS_AUTO_ENABLE, 0U);
+	raise_ctx.ret = 0;
+
+	/* Powered-off domain (PS_ACTUAL == 0) is rejected without powering it on. */
+	fake_ps[0x378 / sizeof(u32)] = 0x04040300;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(cpu_pd, true), -ENODEV);
+	KUNIT_EXPECT_EQ(test, raise_ctx.calls, 4U);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)], 0x04040300U);
+
+	/* Release on a powered-off domain never raises it or sets PS_AUTO_ENABLE. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(cpu_pd, false), 0);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)], 0x04040300U);
+
+	/* Driver-down domain is rejected on hold and untouched on release. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(cpu_pd, true), 0);
+	fake_ps[0x378 / sizeof(u32)] = 0x1404024f;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(cpu_pd, true), -ENODEV);
+	KUNIT_EXPECT_EQ(test, raise_ctx.calls, 4U);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_domain_is_down(cpu_pd));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)], 0x1404024fU);
+	fake_ps[0x378 / sizeof(u32)] = 0x040400ff;
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_hold(cpu_pd, false), 0);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x378 / sizeof(u32)], 0x040400ffU);
+	KUNIT_EXPECT_EQ(test, apple_sleep_domain_track(cpu_pd, false), 0);
+}
+#endif
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -7402,6 +7650,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_ave_pd_defer_no_uaf),
 #endif
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
+	KUNIT_CASE(apple_sleep_test_domain_track_hold_on),
 	KUNIT_CASE(apple_sleep_test_map_displays_unwind),
 	KUNIT_CASE(apple_sleep_test_map_apcie_fallback_and_unwind),
 	KUNIT_CASE(apple_sleep_test_map_pins_and_debug_port_unwind),

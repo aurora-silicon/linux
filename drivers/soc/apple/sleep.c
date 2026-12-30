@@ -4207,31 +4207,38 @@ static void sleep_ps_lower(struct apple_sleep *s, u32 offset)
  * As macOS raises a domain: the target, then AUTO_ENABLE once it reads on. Measured
  * byte for byte on ANS and PCIe, for instance 0x0f002300, 0x0f00200f, 0x1f00200f.
  */
-static int sleep_ps_raise_start(struct apple_sleep *s, u32 offset)
+static int sleep_ps_raise_start_at(struct apple_sleep *s, u32 offset)
 {
-	void __iomem *reg;
+	void __iomem *reg = sleep_power_reg(s, offset);
 	u32 now;
 
-	if (!offset)
-		return 0;
-	reg = sleep_power_reg(s, offset);
-
+	KUNIT_STATIC_STUB_REDIRECT(sleep_ps_raise_start_at, s, offset);
 	writel((readl(reg) & ~(PS_AUTO_ENABLE | GENMASK(11, 0))) | PS_TARGET, reg);
 
 	return readl_poll_timeout_atomic(reg, now, (now & PS_ACTUAL) == PS_ACTUAL, 1,
 					 PS_OFF_TIMEOUT_US);
 }
 
-static void sleep_ps_raise_finish(struct apple_sleep *s, u32 offset)
+static void sleep_ps_raise_finish_at(struct apple_sleep *s, u32 offset)
 {
-	void __iomem *reg;
-
-	if (!offset)
-		return;
-	reg = sleep_power_reg(s, offset);
+	void __iomem *reg = sleep_power_reg(s, offset);
 
 	writel((readl(reg) & ~(PS_AUTO_ENABLE | GENMASK(11, 0))) | PS_TARGET | PS_AUTO_ENABLE,
 	       reg);
+}
+
+static int sleep_ps_raise_start(struct apple_sleep *s, u32 offset)
+{
+	if (!offset)
+		return 0;
+	return sleep_ps_raise_start_at(s, offset);
+}
+
+static void sleep_ps_raise_finish(struct apple_sleep *s, u32 offset)
+{
+	if (!offset)
+		return;
+	sleep_ps_raise_finish_at(s, offset);
 }
 
 static int sleep_ps_raise(struct apple_sleep *s, u32 offset)
@@ -4400,6 +4407,93 @@ int apple_sleep_domain_set(struct device_node *pd, bool on)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_domain_set);
 
+/*
+ * Record or clear a driver's direct power-down of @pd in the driver_down
+ * bitmap without touching PMGR MMIO. For callers that drive PMGR registers
+ * directly or clear dark tracking on error/restore paths without raising
+ * domains or altering PS_AUTO_ENABLE.
+ */
+int apple_sleep_domain_track(struct device_node *pd, bool down)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned long *bitmap;
+	unsigned int bit;
+	int off;
+
+	if (!s)
+		return -ENODEV;
+	if (!pd)
+		return -EINVAL;
+	off = sleep_ps_offset(s, pd);
+	if (off < 0)
+		return off;
+	bitmap = sleep_domain_bitmap(s, off, &bit);
+	if (!bitmap)
+		return -EINVAL;
+	if (down)
+		set_bit(bit, bitmap);
+	else
+		clear_bit(bit, bitmap);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_domain_track);
+
+/*
+ * Hold an active or auto-retained @pd at full power with PS_AUTO_ENABLE clear
+ * (hold == true) so hardware auto-retention cannot gate the domain across
+ * register accesses, or re-enable PS_AUTO_ENABLE (hold == false) if the domain
+ * stays active. Callers must serialize concurrent hold/release and power-down
+ * operations on the same @pd. Rejects powered-off (PS_ACTUAL == 0) or
+ * driver-down domains on hold == true with -ENODEV. Returns 1 when hold == true
+ * cleared an active PS_AUTO_ENABLE bit, 0 when full power is held without
+ * changing PS_AUTO_ENABLE (or on release), or a negative error code.
+ */
+int apple_sleep_domain_hold(struct device_node *pd, bool hold)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned long *down;
+	unsigned int bit;
+	int off, ret;
+	u32 val;
+
+	if (!s)
+		return -ENODEV;
+	if (!pd)
+		return -EINVAL;
+	off = sleep_ps_offset(s, pd);
+	if (off < 0)
+		return off;
+	down = sleep_domain_bitmap(s, off, &bit);
+	if (!down)
+		return -EINVAL;
+
+	val = readl(sleep_power_reg(s, off));
+	if (!hold) {
+		if (!test_bit(bit, down) &&
+		    FIELD_GET(PS_TARGET, val) == 0xf &&
+		    FIELD_GET(PS_ACTUAL, val) == 0xf &&
+		    !(val & PS_AUTO_ENABLE))
+			sleep_ps_raise_finish_at(s, off);
+		return 0;
+	}
+
+	if (test_bit(bit, down) || !FIELD_GET(PS_ACTUAL, val))
+		return -ENODEV;
+
+	if (FIELD_GET(PS_TARGET, val) == 0xf &&
+	    FIELD_GET(PS_ACTUAL, val) == 0xf &&
+	    !(val & PS_AUTO_ENABLE))
+		return 0;
+
+	ret = sleep_ps_raise_start_at(s, off);
+	if (!ret)
+		return (val & PS_AUTO_ENABLE) ? 1 : 0;
+	if (val & PS_AUTO_ENABLE)
+		sleep_ps_raise_finish_at(s, off);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_domain_hold);
+
 bool apple_sleep_domain_is_down(struct device_node *pd)
 {
 	struct apple_sleep *s = apple_sleep;
@@ -4433,6 +4527,23 @@ bool apple_sleep_domain_full(struct device_node *pd)
 	return off >= 0 && sleep_ps_full(s, off);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_domain_full);
+
+/*
+ * Whether @pd's power word reads non-zero actual power (including hardware
+ * PS_AUTO_ENABLE clock-gated retention, where a coprocessor is still live even
+ * though its registers cannot be read directly until raised to full power).
+ */
+bool apple_sleep_domain_on(struct device_node *pd)
+{
+	struct apple_sleep *s = apple_sleep;
+	int off;
+
+	if (!s || !pd)
+		return false;
+	off = sleep_ps_offset(s, pd);
+	return off >= 0 && sleep_ps_on(s, off);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_domain_on);
 
 bool apple_sleep_domain_kept(struct device_node *pd)
 {
