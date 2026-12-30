@@ -61,7 +61,7 @@ macro_rules! stamp_slot {
 
 macro_rules! c4_usage_slot {
     () => {{
-        let u = ok!(kernel::sync::Arc::new(fence::EngineTime::new(), GFP_KERNEL));
+        let u = ok!(fence::EngineTime::new(true));
         let s = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(3, core::ptr::null_mut()), GFP_KERNEL));
         s.set_usage(u.clone());
