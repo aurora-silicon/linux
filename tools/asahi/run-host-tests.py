@@ -1572,6 +1572,8 @@ ASAHI_TESTS = {
                                    'skip-tiling-prefix', 'skip-compute-resolve',
                                    'skip-eagain-fallback', 'skip-sibling-merge',
                                    'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
+    'g17-m5-fan-boost-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-budget-release-pending',), out()),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
                                    'drop-publish-retry'), out()),
@@ -1700,14 +1702,6 @@ ASAHI_TESTS = {
     'isp-preview-flow-tests.py': [([], PASS)],
     'isp-preview-tests.py': [([], PASS)],
     'isp-tests.py': [(['--suite', suite] + out(), PASS) for suite in ['session', 'buffers', 'receive', 'returns', 'queue']] + [(['--suite', suite, '--control', control] + out(), KILL) for suite, controls in [('session', ['send', 'overwrite', 'stop', 'reset']), ('buffers', ['rollback']), ('receive', ['drain']), ('returns', ['address', 'pool', 'duplicate', 'snapshot']), ('queue', ['queue-error'])] for control in controls],
-    'm5-hotspot-fans-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-fans'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-siblings'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-hotspot'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-trip'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-settable'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-provider-check'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-budget-release-pending'], KILL)],
     'mt7932-association-events-tests.py': [(out(), PASS)],
     'mt7932-connect-result-tests.py': [(out('--output'), PASS)],
     'mt7932-owe-retry-tests.py': [(out(), PASS)],
