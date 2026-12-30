@@ -1024,6 +1024,9 @@ ASAHI_TESTS = {
                                      'skip-remove-mailbox-off',
                                      'skip-remove-shutdown',
                                      'admit-after-suspend-double-fail',
+                                     'latch-suspend-error',
+                                     'keep-crashed-firmware',
+                                     'skip-suspend-restart',
                                      'ignore-hib-off',
                                      'free-v9-shmem-ignores-hib-off'), out())
         + [(out() + ['--ref', 'a8d2f37caf8953f54470eb4d54bfb21e903846d3'], KILL)],
