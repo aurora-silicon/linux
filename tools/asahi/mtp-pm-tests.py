@@ -159,7 +159,18 @@ static bool schedule_delayed_work(struct delayed_work *w, unsigned long d) { w->
 struct hid_device { struct magicmouse_sc *data; int id, type, bus; };
 static struct hid_device *input_get_drvdata(struct input_dev *d) { return d->data; }
 struct dchid_iface { struct hid_device *hid; };
-struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep, use_rx_ring, ring_resync, ring_resynced; };
+struct dchid_ring_rec { u32 consec_fails, recover_attempts; bool recover_exhausted; };
+static void dchid_ring_rec_reset(struct dchid_ring_rec *rec) {
+    rec->consec_fails = 0;
+    rec->recover_attempts = 0;
+    rec->recover_exhausted = false;
+}
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep, use_rx_ring, ring_resync, ring_resynced;
+    bool use_scm_mailbox;
+    int rx_ring_lock;
+    struct dchid_ring_rec ring_rec, scm_opp_rec; };
 struct device { struct dockchannel_hid *data; };
 static struct dockchannel_hid *transport;
 static unsigned suspends[16], resumes[16], key_releases, palm_resets;
@@ -350,6 +361,21 @@ int main(void) {
     magicmouse_haptic_resume(&m);
     assert(!m.active_click && !m.haptic_force.button_down);
 #endif
+    /* Exhausted RX ring recovery state is cleared on suspend. */
+    t.use_rx_ring = true;
+    t.use_scm_mailbox = true;
+    t.ring_rec.consec_fails = 5;
+    t.ring_rec.recover_attempts = 3;
+    t.ring_rec.recover_exhausted = true;
+    t.scm_opp_rec.consec_fails = 4;
+    t.scm_opp_rec.recover_attempts = 2;
+    t.scm_opp_rec.recover_exhausted = true;
+    assert(!dockchannel_hid_suspend(&d) && t.suspended);
+    assert(!t.ring_rec.consec_fails && !t.ring_rec.recover_attempts && !t.ring_rec.recover_exhausted);
+    assert(!t.scm_opp_rec.consec_fails && !t.scm_opp_rec.recover_attempts && !t.scm_opp_rec.recover_exhausted);
+    assert(!dockchannel_hid_resume(&d) && !t.suspended);
+    t.use_rx_ring = false;
+    t.use_scm_mailbox = false;
     puts("MTP PM: HID notifications, rollback, all-interface resume, no request while suspended, haptic mode on resume and held enable work passed");
 }
 '''
