@@ -253,6 +253,7 @@ static int g_walk_calls;
 static int g_free_fns_calls;
 static int g_msleep_100_calls;
 static int g_links_no_l1_2_calls;
+static int g_links_no_l1_2_last_s2r;
 static int g_phased_calls;
 static bool g_phased_ok;
 static int g_dev_warn_calls;
@@ -447,11 +448,12 @@ static int apple_pcie_hib_restore_fn(struct apple_pcie_hib_fn *fn)
 	return 0;
 }
 
-static void apple_pcie_hib_links_no_l1_2(struct apple_pcie *pcie)
+static void apple_pcie_hib_links_no_l1_2(struct apple_pcie *pcie, bool s2r)
 {
 	struct apple_pcie_port *port;
 
 	g_links_no_l1_2_calls++;
+	g_links_no_l1_2_last_s2r = s2r ? 1 : 0;
 	list_for_each_entry(port, &pcie->ports, entry)
 		port->hib_retrained = false;
 }
@@ -505,6 +507,7 @@ static void reset_globals(void)
 	g_free_fns_calls = 0;
 	g_msleep_100_calls = 0;
 	g_links_no_l1_2_calls = 0;
+	g_links_no_l1_2_last_s2r = -1;
 	g_phased_calls = 0;
 	g_phased_ok = false;
 	g_dev_warn_calls = 0;
@@ -591,6 +594,7 @@ int main(void)
 	assert(g_restore_order[0] == g_root_dev.id);
 	assert(g_restore_order[1] == g_ep_dev.id);
 	assert(g_links_no_l1_2_calls == 1);
+	assert(g_links_no_l1_2_last_s2r == 0);
 
 	/* 2. Warm hibernation restore: link already up, MSI/RID2SID/INTMSK restored */
 	reset_globals();
@@ -834,6 +838,7 @@ int main(void)
 	assert(port.port_up_calls == 0);
 	assert(port.rid2sid_calls == 1);
 	assert(g_links_no_l1_2_calls == 1);
+	assert(g_links_no_l1_2_last_s2r == 1);
 
 	/* 12. s2r_noirq=true with all ports warm is a no-op in noirq bring-up */
 	reset_globals();
