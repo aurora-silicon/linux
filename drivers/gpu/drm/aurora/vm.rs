@@ -82,7 +82,7 @@ pub(crate) use self::classic_render::{
     CLASSIC_MAX_FS_RING_ENTRIES, prepare_unlocked, kick_lease, hold_idle_pair,
     classic_ready_inline, classic_uma_seed_qword, classic_recovery_scrub, classic_initbm,
     CLASSIC_SLOT_SPIN_ITERS, CLASSIC_SLOT_SETTLE_LIMIT_NS, ClassicSlotSettle,
-    classic_slot_settle_step, classic_slot_gate,
+    classic_slot_settle_step, classic_slot_gate, classic_render_ta_barrier_live,
 };
 use self::classic_render::{
     PB_HEAP_GVA, R_POOL_GVA, R_STATE_GVA, R_LIST_GVA, R_AUX_GVA, R_PB_PAGES_GVA,

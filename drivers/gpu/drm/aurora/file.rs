@@ -48,6 +48,17 @@ pub(crate) fn ordered_partial_renders_feat(spec: &ChipSpec) -> u64 {
     }
 }
 
+/// Return `DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS` when `spec`'s submission tier supports
+/// compute-to-render TA-only barriers (`prior_render_ta`).
+#[inline]
+pub(crate) fn compute_ta_barriers_feat(spec: &ChipSpec) -> u64 {
+    if spec.supports_compute_ta_barriers() {
+        uapi::DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS as u64
+    } else {
+        0
+    }
+}
+
 /// Allocate a non-zero u32 ID from `counter`, skipping `0` on wrap-around.
 #[inline]
 pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
@@ -1083,6 +1094,7 @@ impl AuroraFile {
         }
         /* Every fragment pass (including OOM partial renders) stays behind its fragment priors. */
         args.feat_compat |= ordered_partial_renders_feat(reg.spec);
+        args.feat_compat |= compute_ta_barriers_feat(reg.spec);
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
                 | u64::from(

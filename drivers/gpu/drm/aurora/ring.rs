@@ -113,6 +113,9 @@ pub(crate) struct RenderLimits {
     pub(crate) scratch_va: Option<(u64, u64)>,
     /// Classic G15/G16 depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
     pub(crate) zls_depth_only: bool,
+    /// Classic 27.2 compute packets accept `prior_render_ta`
+    /// (`DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS`).
+    pub(crate) compute_ta_barriers: bool,
     /// The render flags the tier takes.
     pub(crate) render_flags: u32,
     /// The compute flags the tier takes.
@@ -189,6 +192,7 @@ impl RenderLimits {
             classic: spec.cmd_abi == crate::chip::CmdAbi::Classic,
             scratch_va: spec.is_tier3().then_some((spec.vm_start, spec.vm_end)),
             zls_depth_only: spec.supports_zls_depth_only(),
+            compute_ta_barriers: spec.supports_compute_ta_barriers(),
             render_flags,
             compute_flags,
             attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS),
@@ -328,6 +332,7 @@ impl RenderLimits {
         classic: false,
         scratch_va: None,
         zls_depth_only: false,
+        compute_ta_barriers: false,
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS | COST_MASK,
         attachments: true,
@@ -751,7 +756,7 @@ pub(crate) fn decode_packet_into(
                 || cost.count_ones() > 1
                 || c.prior_compute > u64::from(u32::MAX)
                 || (cost == 0 && c.prior_compute > 1)
-                || c.pad != 0
+                || (!limits.compute_ta_barriers && c.prior_render_ta != 0)
                 || c.pad1 != 0
                 || c.sampler_count > MAX_SAMPLER_COUNT
             {
@@ -1052,6 +1057,23 @@ pub(crate) fn render_target(cmd: &DecodedCmd) -> Option<u64> {
     (back != 0 && back <= cmd.rseq).then(|| cmd.rseq + 1 - back)
 }
 
+/// The render a compute command of `cmd` waits for on TA completion only through
+/// `prior_render_ta`, by its number in the queue's ring order (`DecodedCmd::rseq`).
+/// None for a compute without one, one naming more renders than the queue has had, and a render.
+pub(crate) fn render_ta_target(cmd: &DecodedCmd) -> Option<u64> {
+    if cmd.pkt_type != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+        return None;
+    }
+    let back = u64::from(cmd.compute.prior_render_ta);
+    (back != 0 && back <= cmd.rseq).then(|| cmd.rseq + 1 - back)
+}
+
+/// The latest render a compute command of `cmd` depends on through either `prior_render` (FS) or
+/// `prior_render_ta` (TA).
+pub(crate) fn render_any_target(cmd: &DecodedCmd) -> Option<u64> {
+    render_target(cmd).max(render_ta_target(cmd))
+}
+
 /// The compute command numbered by count-back distance `back` from a render at compute sequence
 /// `cseq` (`DecodedCmd::cseq`): 1 names the compute just before it, `n` names the n-th compute
 /// before it, 0 or a count past the queue's first compute waits for none.
@@ -1096,7 +1118,8 @@ pub(crate) fn number(cmd: &mut DecodedCmd, renders: &mut u64, computes: &mut u64
 pub(crate) fn barrier_bits(cmd: &DecodedCmd) -> u8 {
     let b = |v: u64| u8::from(v != 0);
     if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
-        return b(cmd.compute.prior_render) | b(cmd.compute.prior_compute) << 1;
+        return b(cmd.compute.prior_render | u64::from(cmd.compute.prior_render_ta))
+            | b(cmd.compute.prior_compute) << 1;
     }
     let r = &cmd.render;
     let ta = b(r.ta_prior_render) | b(r.ta_prior_compute) << 1;

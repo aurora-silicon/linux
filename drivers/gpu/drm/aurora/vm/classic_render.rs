@@ -600,6 +600,32 @@ pub(crate) const fn classic_initbm(
     submitted == 0 || reset_changed || last_vm != vm
 }
 
+/// Returns `true` when a Classic render pipe's TA stage may still be running for `target`
+/// and therefore requires a firmware TA barrier.
+///
+/// When `in_flight == 0` (which can occur before `min(ta, fs)` render retirement if
+/// `CL_R_FS_USER_STAMP_OFF` retires `StampSlot` while `CL_R_TA_USER_STAMP_OFF` still lags),
+/// falls back to the live WC TA user stamp gated on healthy, same-generation firmware so a
+/// pre-reset render whose TA stamp will never advance cannot produce a stale barrier.
+#[inline]
+pub(crate) fn classic_render_ta_barrier_live(
+    submitted: u64,
+    in_flight: usize,
+    fw_healthy: bool,
+    last_rgen: u64,
+    cur_rgen: u64,
+    read_ta_stamp: impl FnOnce() -> u32,
+    target: u32,
+) -> bool {
+    if submitted == 0 || !fw_healthy || last_rgen != cur_rgen {
+        return false;
+    }
+    if in_flight > 0 {
+        return true;
+    }
+    !crate::fw::classic_stamp_done(read_ta_stamp(), Some(target))
+}
+
 pub(crate) const CLASSIC_SLOT_SPIN_ITERS: u32 = 8;
 
 pub(crate) const CLASSIC_SLOT_SPIN_US: i64 = 2;
@@ -1676,6 +1702,63 @@ impl Vm {
                 st.pipe.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64,
                 target,
                 st.pipe.fs_event_id,
+                initbm,
+            ))
+        })
+    }
+
+    #[inline]
+    fn classic_ta_user_stamp(pipe: &ClassicRenderPipe) -> u32 {
+        // SAFETY: `CL_R_TA_USER_STAMP_OFF + 4 <= CL_R_GRAPH_BYTES` in WC DMA memory.
+        unsafe {
+            u32::from_le(core::ptr::read_volatile(
+                pipe.rgraph.cpu.add(CL_R_TA_USER_STAMP_OFF).cast::<u32>(),
+            ))
+        }
+    }
+
+    pub(crate) fn classic_render_ta_barrier_info(&self) -> Option<(u64, u32, u32, bool)> {
+        let guard = self.classic_render_pipe.lock();
+        guard.as_ref().and_then(|st| {
+            let live = classic_render_ta_barrier_live(
+                st.pipe.submitted,
+                st.stamp_slot.in_flight(),
+                st.fw.is_healthy(),
+                st.pipe.last_rgen,
+                st.fw.reset_generation(),
+                || Self::classic_ta_user_stamp(&st.pipe),
+                st.pipe.last_target,
+            );
+            live.then_some((
+                st.pipe.rgraph.gpu_va + CL_R_TA_USER_STAMP_OFF as u64,
+                st.pipe.last_target,
+                st.pipe.ta_event_id,
+                st.last_render_had_initbm,
+            ))
+        })
+    }
+
+    pub(crate) fn classic_render_ta_barrier_through(
+        &self, pair_id: u32, target: u32, initbm: bool,
+    ) -> Option<(u64, u32, u32, bool)> {
+        let guard = self.classic_render_pipe.lock();
+        guard.as_ref().and_then(|st| {
+            let reached = st.pipe.last_target.wrapping_sub(target) < 0x8000_0000;
+            let live = st.pipe.pair_id == pair_id
+                && reached
+                && classic_render_ta_barrier_live(
+                    st.pipe.submitted,
+                    st.stamp_slot.in_flight(),
+                    st.fw.is_healthy(),
+                    st.pipe.last_rgen,
+                    st.fw.reset_generation(),
+                    || Self::classic_ta_user_stamp(&st.pipe),
+                    target,
+                );
+            live.then_some((
+                st.pipe.rgraph.gpu_va + CL_R_TA_USER_STAMP_OFF as u64,
+                target,
+                st.pipe.ta_event_id,
                 initbm,
             ))
         })

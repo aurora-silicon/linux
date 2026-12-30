@@ -2052,4 +2052,301 @@ mod suite {
         checks!(tickets[1].is_none(), j_next.ended());
         checks!(adm.exclusive(4, &j4, Job::ended).is_none());
     }
+
+    #[test]
+    fn test_classic_compute_ta_barriers_uapi_and_plan() {
+        use uapi::drm_aurora_pkt_compute as Pkt;
+        const TA_BIT: u64 = uapi::DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS as u64;
+        const ASAHI_TA_BIT: u64 = uapi::DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS as u64;
+        eqs!(
+            TA_BIT => 1u64 << 32,
+            ASAHI_TA_BIT => 1u64 << 61,
+            core::mem::size_of::<Pkt>() => 56,
+            core::mem::offset_of!(Pkt, prior_render_ta) => 36,
+            core::mem::size_of::<uapi::drm_asahi_cmd_compute_with_ta_prior>() => 208,
+            core::mem::offset_of!(uapi::drm_asahi_cmd_compute_with_ta_prior, prior_vdm_ta) => 200
+        );
+
+        let mut classic_count = 0usize;
+        let mut other_count = 0usize;
+        for spec in &chip::CHIPS {
+            let want = spec.is_classic();
+            if want {
+                classic_count += 1;
+            } else {
+                other_count += 1;
+            }
+            eqs!(
+                spec.supports_compute_ta_barriers() => want,
+                ring::RenderLimits::of(spec).compute_ta_barriers => want,
+                file::compute_ta_barriers_feat(spec) => if want { TA_BIT } else { 0 }
+            );
+        }
+        checks!(classic_count > 0, other_count > 0);
+
+        let base = 0x10_0000_4000u64;
+        let g16 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let g15 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6030)));
+        let m5 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6050)));
+        let tier3 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8103)));
+        let mk = |prior_render, prior_render_ta| Pkt {
+            prior_render,
+            prior_render_ta,
+            cdm_ctrl_stream_base: base,
+            cdm_ctrl_stream_end: base + 4,
+            ..Default::default()
+        };
+        /* Classic admits prior_render_ta in 0..=u32::MAX; non-Classic rejects nonzero with EINVAL. */
+        for lim in [&g16, &g15] {
+            checks!(
+                pkt_decode_compute(&mk(0, 0), lim).is_ok(),
+                pkt_decode_compute(&mk(0, 1), lim).is_ok(),
+                pkt_decode_compute(&mk(3, 1), lim).is_ok(),
+                pkt_decode_compute(&mk(0, u32::MAX), lim).is_ok()
+            );
+        }
+        for lim in [&m5, &tier3, &ring::RenderLimits::KUNIT] {
+            checks!(pkt_decode_compute(&mk(0, 0), lim).is_ok());
+            eqs!(
+                pkt_decode_compute(&mk(0, 1), lim).err() => Some(EINVAL),
+                pkt_decode_compute(&mk(2, 1), lim).err() => Some(EINVAL)
+            );
+        }
+
+        /* Target resolution: prior_render_ta <= effective_fs emits no extra TA barrier;
+         * prior_render_ta > effective_fs preserves both FS and TA targets; out-of-range
+         * (> rseq) resolves to None. */
+        let cmd_of = |rseq, fs_back, ta_back| {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+            c.rseq = rseq;
+            c.compute.prior_render = fs_back;
+            c.compute.prior_render_ta = ta_back;
+            c
+        };
+        let fs_only = cmd_of(5, 2, 0);
+        eqs!(
+            ring::render_target(&fs_only) => Some(4),
+            ring::render_ta_target(&fs_only) => None,
+            ring::render_any_target(&fs_only) => Some(4),
+            queue::classic_compute_ta_target(&fs_only) => None,
+            ring::barrier_bits(&fs_only) => 1
+        );
+        let ta_older_or_eq = cmd_of(5, 1, 1);
+        eqs!(
+            ring::render_target(&ta_older_or_eq) => Some(5),
+            ring::render_ta_target(&ta_older_or_eq) => Some(5),
+            queue::classic_compute_ta_target(&ta_older_or_eq) => None
+        );
+        let ta_strictly_older = cmd_of(5, 1, 3);
+        eqs!(
+            ring::render_target(&ta_strictly_older) => Some(5),
+            ring::render_ta_target(&ta_strictly_older) => Some(3),
+            queue::classic_compute_ta_target(&ta_strictly_older) => None
+        );
+        let both_fs_and_ta = cmd_of(5, 3, 1);
+        eqs!(
+            ring::render_target(&both_fs_and_ta) => Some(3),
+            ring::render_ta_target(&both_fs_and_ta) => Some(5),
+            ring::render_any_target(&both_fs_and_ta) => Some(5),
+            queue::classic_compute_ta_target(&both_fs_and_ta) => Some(5),
+            ring::barrier_bits(&both_fs_and_ta) => 1
+        );
+        let ta_only = cmd_of(5, 0, 2);
+        eqs!(
+            ring::render_target(&ta_only) => None,
+            ring::render_ta_target(&ta_only) => Some(4),
+            ring::render_any_target(&ta_only) => Some(4),
+            queue::classic_compute_ta_target(&ta_only) => Some(4),
+            ring::barrier_bits(&ta_only) => 1
+        );
+        let ta_past_start = cmd_of(5, 0, 6);
+        eqs!(
+            ring::render_ta_target(&ta_past_start) => None,
+            queue::classic_compute_ta_target(&ta_past_start) => None
+        );
+
+        /* Barrier plan offsets and hold bit (+0x3c) encoding for FS + TA + cross_pins. */
+        let cb_off = 0x3000usize;
+        let fs_bar = (0xffff_ff80_0010_0040u64, 0x300u32, 7u32, false);
+        let ta_bar = (0xffff_ff80_0010_0000u64, 0x500u32, 6u32, false);
+        let plan_fs_only =
+            queue::classic_compute_barrier_plan(cb_off, Some(fs_bar), None, false, false);
+        eqs!(
+            plan_fs_only.fs.map(|b| (b.off, b.stamp_va, b.target, b.event, b.hold))
+                => Some((0x3000, fs_bar.0, 0x300, 7, false)),
+            plan_fs_only.ta => None,
+            plan_fs_only.cross_base_off => 0x3040
+        );
+        let plan_ta_only =
+            queue::classic_compute_barrier_plan(cb_off, None, Some(ta_bar), false, false);
+        eqs!(
+            plan_ta_only.fs => None,
+            plan_ta_only.ta.map(|b| (b.off, b.stamp_va, b.target, b.event, b.hold))
+                => Some((0x3000, ta_bar.0, 0x500, 6, false)),
+            plan_ta_only.cross_base_off => 0x3040
+        );
+        let plan_both_g16 =
+            queue::classic_compute_barrier_plan(cb_off, Some(fs_bar), Some(ta_bar), false, false);
+        eqs!(
+            plan_both_g16.fs.map(|b| (b.off, b.hold)) => Some((0x3000, false)),
+            plan_both_g16.ta.map(|b| (b.off, b.stamp_va, b.target, b.event, b.hold))
+                => Some((0x3040, ta_bar.0, 0x500, 6, false)),
+            plan_both_g16.cross_base_off => 0x3080,
+            plan_both_g16.cross_off(0) => 0x3080,
+            plan_both_g16.cross_off(1) => 0x30c0
+        );
+        checks!(plan_both_g16.cross_off(2) <= fw::CL_WORK_SLOT_STRIDE);
+
+        /* Hold bit on TA barrier: 0 only on G16 without initbm; 1 on G15 or any initbm. */
+        let word = |b: &[u8; 0x40], at: usize| {
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        };
+        for (is_g15, ta_initbm, live_initbm, want_hold) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, true),
+            (true, true, true, true),
+        ] {
+            let p = queue::classic_compute_barrier_plan(
+                cb_off,
+                Some(fs_bar),
+                Some((ta_bar.0, ta_bar.1, ta_bar.2, ta_initbm)),
+                is_g15,
+                live_initbm,
+            );
+            let tb = ok!(p.ta.ok_or(EINVAL));
+            eqs!(tb.off => 0x3040, tb.hold => want_hold);
+            let mut enc = [0xffu8; 0x40];
+            cmd::encode_classic_barrier(&mut enc, tb.stamp_va, tb.target, tb.event, 0x700, tb.hold);
+            eqs!(
+                word(&enc, 0x00) => 4,
+                word(&enc, 0x14) => 0x500,
+                word(&enc, 0x20) => 6,
+                word(&enc, 0x24) => 0x700,
+                word(&enc, 0x3c) => u32::from(want_hold)
+            );
+        }
+    }
+
+    #[test]
+    fn test_classic_fw_wait_representable_shared_compute_pipe() {
+        use queue::{classic_fw_wait_representable, FwWaits};
+        /* Shared compute pipes reserve one StampEntry::producers slot for own_fence, so
+         * foreign == 2 with has_own_fence == true must NOT be representable. */
+        for (is_compute, foreign, has_own, want) in [
+            (true, 0, true, true),
+            (true, 1, true, true),
+            (true, 2, true, false),
+            (true, 3, true, false),
+            (true, 0, false, true),
+            (true, 1, false, true),
+            (true, 2, false, true),
+            (true, 3, false, false),
+            (false, 0, false, true),
+            (false, 2, false, true),
+            (false, 2, true, true),
+            (false, 3, false, false),
+        ] {
+            eqs!(classic_fw_wait_representable(is_compute, foreign, has_own) => want);
+        }
+
+        const VM: u32 = 21;
+        const RGEN: u64 = 7;
+        const OWN_QID: u32 = 15;
+        let shared = ok!(chip::lookup_by_id(0x6031));
+        let unshared = ok!(chip::lookup_by_id(0x8132));
+        checks!(shared.shares_vm_compute_pipe(), !unshared.shares_vm_compute_pipe());
+
+        let (slot_own, slot_f1, slot_f2) = (stamp_slot!(OWN_QID), stamp_slot!(16), stamp_slot!(17));
+        let (f_own, s_own) = ok!(slot_own.push(false));
+        let (f_1, s_1) = ok!(slot_f1.push(false));
+        let (f_2, s_2) = ok!(slot_f2.push(false));
+        fence::export_source(&f_own, make_fw_src(OWN_QID, 0x100, false, VM, RGEN, false));
+        fence::export_source(&f_1, make_fw_src(16, 0x200, false, VM, RGEN, false));
+        fence::export_source(&f_2, make_fw_src(17, 0x300, false, VM, RGEN, false));
+
+        let mut waits = FwWaits::new();
+        checks!(
+            waits.adopt(&f_own, VM, false),
+            waits.adopt(&f_1, VM, false),
+            waits.adopt(&f_2, VM, false),
+            waits.settled(true, 0, RGEN),
+            !waits.is_taken(true, 0, RGEN)
+        );
+        let foreign = waits.live_foreign_count(Some(OWN_QID));
+        let own_present = waits.own_fence(OWN_QID).is_some();
+        eqs!(foreign => 2, own_present => true);
+        checks!(
+            !classic_fw_wait_representable(true, foreign, shared.shares_vm_compute_pipe() && own_present),
+            classic_fw_wait_representable(true, foreign, unshared.shares_vm_compute_pipe() && own_present)
+        );
+
+        /* Once one foreign producer retires, 1 foreign + 1 own fits in StampEntry::producers. */
+        eqs!(slot_f2.retire_hardirq(s_2, 1) => 1);
+        checks!(waits.settled(true, 0, RGEN));
+        let foreign_after = waits.live_foreign_count(Some(OWN_QID));
+        eqs!(foreign_after => 1);
+        checks!(
+            classic_fw_wait_representable(true, foreign_after, shared.shares_vm_compute_pipe() && own_present)
+        );
+
+        /* Marking compute channel 0 taken gates representability via is_taken() on the same rgen. */
+        waits.mark_classic_taken(true, 0);
+        checks!(
+            waits.is_taken(true, 0, RGEN),
+            !waits.is_taken(false, 0, RGEN),
+            !waits.is_taken(true, 1, RGEN),
+            !waits.is_taken(true, 0, RGEN + 1)
+        );
+
+        eqs!(slot_f1.retire_hardirq(s_1, 2) => 1, slot_own.retire_hardirq(s_own, 3) => 1);
+    }
+
+    #[test]
+    fn test_classic_render_ta_barrier_live() {
+        use vm::classic_render_ta_barrier_live as ta_live;
+        let reads = core::cell::Cell::new(0usize);
+        let reads_ref = &reads;
+        let poll = |val: u32| move || {
+            reads_ref.set(reads_ref.get() + 1);
+            val
+        };
+
+        /* Unsubmitted pipe never needs a barrier and skips reading the WC stamp. */
+        checks!(!ta_live(0, 0, true, 1, 1, poll(0), 0x100));
+        eqs!(reads.get() => 0);
+
+        /* In-flight render always emits a TA barrier without polling the WC stamp. */
+        checks!(ta_live(1, 1, true, 1, 1, poll(0x100), 0x100));
+        eqs!(reads.get() => 0);
+
+        /* FS retired StampSlot (in_flight == 0) while TA still lags on the same generation. */
+        checks!(ta_live(1, 0, true, 3, 3, poll(0x000), 0x100));
+        eqs!(reads.get() => 1);
+        checks!(
+            !ta_live(2, 0, true, 3, 3, poll(0x100), 0x100),
+            ta_live(2, 0, true, 3, 3, poll(0x100), 0x200),
+            !ta_live(2, 0, true, 3, 3, poll(0x200), 0x200),
+            !ta_live(2, 0, true, 3, 3, poll(0x300), 0x200)
+        );
+
+        /* 32-bit wrap-around across 0xffff_ff00 -> 0x0000_0000. */
+        checks!(
+            ta_live(10, 0, true, 3, 3, || 0xffff_ff00, 0x0000_0000),
+            !ta_live(10, 0, true, 3, 3, || 0x0000_0000, 0x0000_0000),
+            !ta_live(10, 0, true, 3, 3, || 0x0000_0000, 0xffff_ff00)
+        );
+
+        /* Reset generation mismatch or unhealthy firmware must NOT emit a stale pre-reset barrier. */
+        reads.set(0);
+        checks!(
+            !ta_live(1, 0, true, 3, 4, poll(0x000), 0x100),
+            !ta_live(1, 1, true, 3, 4, poll(0x000), 0x100),
+            !ta_live(1, 0, false, 4, 4, poll(0x000), 0x100),
+            !ta_live(1, 1, false, 4, 4, poll(0x000), 0x100)
+        );
+        eqs!(reads.get() => 0);
+    }
 }
