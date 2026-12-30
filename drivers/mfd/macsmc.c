@@ -147,12 +147,44 @@ static void apple_smc_read_sram(struct apple_smc *smc, void *buf, size_t size)
 	memcpy_fromio(buf, smc->shmem.iomem, size);
 }
 
+/* The ordinary lane's transport, which the tests replace with a model. */
+static int apple_smc_send(struct apple_smc *smc, u64 msg)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_send, smc, msg);
+
+	return apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT, msg, NULL, false);
+}
+
+static void apple_smc_poll(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_poll, smc);
+
+	apple_rtkit_poll(smc->rtk);
+}
+
+/*
+ * A command that timed out is still answered once the SMC gets to it, maybe while a later one
+ * waits. Only the reply with the waiting command's ID is its own.
+ */
+static bool apple_smc_reply_matches(struct apple_smc *smc)
+{
+	unsigned int id = FIELD_GET(SMC_ID, READ_ONCE(smc->cmd_ret));
+
+	if (id == smc->msg_id)
+		return true;
+	dev_warn(smc->dev, "Late reply to an earlier command (expected %u, got %u)\n",
+		 smc->msg_id, id);
+	return false;
+}
+
 /* In a noirq phase the mailbox's interrupt is off, so its reply has to be fetched. */
 static bool apple_smc_reply_arrived(struct apple_smc *smc)
 {
-	apple_rtkit_poll(smc->rtk);
+	apple_smc_poll(smc);
 
-	return completion_done(&smc->cmd_done);
+	return try_wait_for_completion(&smc->cmd_done) && apple_smc_reply_matches(smc);
 }
 
 /* Must precede SRAM writes as well as command publication. Other profiles
@@ -205,7 +237,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 
 	if (smc->saved_enabled)
 		smp_store_release(&smc->saved_pending, true);
-	ret = apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT, msg, NULL, false);
+	ret = apple_smc_send(smc, msg);
 	if (ret) {
 		if (smc->saved_enabled)
 			smp_store_release(&smc->saved_pending, false); /* definitely never posted */
@@ -219,19 +251,16 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 		ret = read_poll_timeout(apple_smc_reply_arrived, done, done, 100,
 					SMC_TIMEOUT_MS * USEC_PER_MSEC, false, smc);
 	} else {
-		ret = wait_for_completion_timeout(&smc->cmd_done,
-						  msecs_to_jiffies(SMC_TIMEOUT_MS)) > 0 ?
-		      0 : -ETIMEDOUT;
+		unsigned long left = msecs_to_jiffies(SMC_TIMEOUT_MS);
+
+		do {
+			left = wait_for_completion_timeout(&smc->cmd_done, left);
+		} while (left && !apple_smc_reply_matches(smc));
+		ret = left ? 0 : -ETIMEDOUT;
 	}
 	if (ret) {
 		dev_err(smc->dev, "Command timed out (%llx)", msg);
 		return -ETIMEDOUT;
-	}
-
-	if (FIELD_GET(SMC_ID, smc->cmd_ret) != smc->msg_id) {
-		dev_err(smc->dev, "Command sequence mismatch (expected %d, got %d)\n",
-			smc->msg_id, (unsigned int)FIELD_GET(SMC_ID, smc->cmd_ret));
-		return -EIO;
 	}
 
 	result = FIELD_GET(SMC_RESULT, smc->cmd_ret);

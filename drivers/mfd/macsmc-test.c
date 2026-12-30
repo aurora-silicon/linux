@@ -582,6 +582,109 @@ static struct device *macsmc_test_attach_dev(struct kunit *test,
 	return dev;
 }
 
+/* An SMC that answers in order, but holds its replies back until @hold commands were sent. */
+struct macsmc_test_slow_smc {
+	struct apple_smc *smc;
+	struct delayed_work work;
+	u64 replies[8];
+	unsigned int in, out, hold;
+};
+
+static struct macsmc_test_slow_smc *macsmc_test_slow_smc(void)
+{
+	return kunit_get_current_test()->priv;
+}
+
+static void macsmc_test_slow_reply(struct macsmc_test_slow_smc *slow)
+{
+	if (slow->in >= slow->hold && slow->out < slow->in)
+		apple_smc_rtkit_recv_early(slow->smc, SMC_ENDPOINT, slow->replies[slow->out++]);
+}
+
+static void macsmc_test_slow_work(struct work_struct *work)
+{
+	macsmc_test_slow_reply(container_of(to_delayed_work(work), struct macsmc_test_slow_smc,
+					    work));
+}
+
+/* Each reply carries its command's ID, and the low half of the key it read as the value. */
+static int macsmc_test_slow_send(struct apple_smc *smc, u64 msg)
+{
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_smc();
+
+	if (slow->in == ARRAY_SIZE(slow->replies))
+		return -ENOSPC;
+	slow->replies[slow->in++] = FIELD_PREP(SMC_ID, FIELD_GET(SMC_ID, msg)) |
+		FIELD_PREP(SMC_SIZE, sizeof(u16)) |
+		FIELD_PREP(SMC_DATA, FIELD_GET(SMC_DATA, msg) & U16_MAX);
+	if (smc->polled_count)
+		return 0;
+	/* What was held back comes first, and the reply to this command a little later. */
+	while (slow->in >= slow->hold && slow->out + 1 < slow->in)
+		macsmc_test_slow_reply(slow);
+	mod_delayed_work(system_dfl_wq, &slow->work, msecs_to_jiffies(20));
+	return 0;
+}
+
+/* One message per poll, as the mailbox has it. */
+static void macsmc_test_slow_poll(struct apple_smc *smc)
+{
+	macsmc_test_slow_reply(macsmc_test_slow_smc());
+}
+
+static void macsmc_test_slow_stop(void *data)
+{
+	struct macsmc_test_slow_smc *slow = data;
+
+	cancel_delayed_work_sync(&slow->work);
+}
+
+/*
+ * A command that timed out is still answered, once the SMC gets to it. That reply isn't the
+ * next command's, which waits for its own: neither it nor any after it fails.
+ */
+static void macsmc_late_reply(struct kunit *test, bool polled)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct macsmc_test_slow_smc *slow;
+	struct apple_smc *smc = &ctx->smc;
+	u16 value = 0;
+
+	macsmc_test_attach_dev(test, ctx);
+	slow = kunit_kzalloc(test, sizeof(*slow), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, slow);
+	slow->smc = smc;
+	slow->hold = 2;
+	INIT_DELAYED_WORK(&slow->work, macsmc_test_slow_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, macsmc_test_slow_stop, slow), 0);
+	test->priv = slow;
+
+	init_completion(&smc->cmd_done);
+	smc->boot_stage = APPLE_SMC_INITIALIZED;
+	smc->polled_count = polled;
+	kunit_deactivate_static_stub(test, apple_smc_cmd_locked);
+	kunit_activate_static_stub(test, apple_smc_send, macsmc_test_slow_send);
+	kunit_activate_static_stub(test, apple_smc_poll, macsmc_test_slow_poll);
+
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x1111, &value), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x2222, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 0x2222);
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x3333, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 0x3333);
+	KUNIT_EXPECT_EQ(test, slow->out, 3U);
+	test->priv = ctx;
+}
+
+static void macsmc_late_reply_test(struct kunit *test)
+{
+	macsmc_late_reply(test, false);
+}
+
+static void macsmc_late_reply_polled_test(struct kunit *test)
+{
+	macsmc_late_reply(test, true);
+}
+
 static void macsmc_wktp_probe_test(struct kunit *test)
 {
 	struct macsmc_test_context *ctx = test->priv;
@@ -1986,6 +2089,8 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_wifibt_wake_bit_test),
 	KUNIT_CASE(macsmc_port_reasons_test),
 	KUNIT_CASE(macsmc_early_message_test),
+	KUNIT_CASE(macsmc_late_reply_test),
+	KUNIT_CASE(macsmc_late_reply_polled_test),
 	KUNIT_CASE(macsmc_wktp_probe_test),
 	KUNIT_CASE(macsmc_wktp_full_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),
