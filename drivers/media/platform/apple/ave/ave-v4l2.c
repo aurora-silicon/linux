@@ -1202,6 +1202,13 @@ void ave_v4l2_suspend(struct ave_dev *ave)
 		cancel_delayed_work(&ctx->poll_work);
 		ave_session_close(ctx, true);
 		ctx->sess->resume = true;
+		/*
+		 * Nothing looks for this session's answers any more. The m2m
+		 * core is paused: it runs the job on resume, which delivers
+		 * the frames the drain finished.
+		 */
+		if (atomic_read(&ctx->ready))
+			v4l2_m2m_try_schedule(ctx->fh.m2m_ctx);
 	}
 }
 
