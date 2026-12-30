@@ -90,7 +90,7 @@ static const struct cen_aux_spec cen_aux_specs[] = {
 
 struct cen_aux_state {
 	u32 offset, packets;
-	u16 head, post;
+	u16 head, post, tail;
 	bool opened;
 };
 
@@ -107,7 +107,7 @@ struct cen_bt {
 	struct sk_buff_head acl_txq, le_txq, sco_txq, iso_txq;
 	u16 acl_tx_head, le_tx_head, sco_tx_head, iso_tx_head;
 	u16 message_head, message_tag, tx_head, rx_head, rx_post;
-	u16 le_rx_head, le_rx_post;
+	u16 le_rx_head, le_rx_post, le_rx_tail;
 	u32 le_rx_packets;
 	struct cen_aux_state aux[ARRAY_SIZE(cen_aux_specs)];
 	bool ipc_requested, running;
@@ -410,22 +410,44 @@ static int cen_aux_start(struct cen_bt *bt)
 	return 0;
 }
 
-static int cen_aux_drain(struct cen_bt *bt, bool repost)
+/*
+ * Note how far the firmware has filled the ACL, SCO and ISO rings. Events have
+ * a ring of their own, and data depends on them: the host drops a packet for a
+ * connection it does not know yet, and refuses a channel on a link it does not
+ * know to be encrypted. The event ring is read after this and delivered first,
+ * so every event sent before a packet noted here is ahead of that packet.
+ */
+static int cen_note_data(struct cen_bt *bt)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++) {
+		if (!bt->aux[i].opened || !cen_aux_specs[i].receive)
+			continue;
+		bt->aux[i].tail = cen_tail(bt, cen_aux_specs[i].id);
+		if (bt->aux[i].tail >= cen_aux_specs[i].slots)
+			return -EPROTO;
+	}
+	bt->le_rx_tail = cen_tail(bt, 10);
+	if (bt->le_rx_tail >= CEN_LE_SLOTS)
+		return -EPROTO;
+	/* The event ring's tail must not be read before these. */
+	dma_rmb();
+	return 0;
+}
+
+static void cen_aux_drain(struct cen_bt *bt, bool repost)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++) {
 		const struct cen_aux_spec *spec = &cen_aux_specs[i];
 		struct cen_aux_state *state = &bt->aux[i];
-		u16 tail;
 		int budget = spec->slots;
 
 		if (!state->opened || !spec->receive)
 			continue;
-		tail = cen_tail(bt, spec->id);
-		if (tail >= spec->slots)
-			return -EPROTO;
-		while (state->head != tail && budget--) {
+		while (state->head != state->tail && budget--) {
 			u8 *descriptor = bt->arena + state->offset + state->head * (16 + spec->footer);
 			u32 length;
 
@@ -435,7 +457,7 @@ static int cen_aux_drain(struct cen_bt *bt, bool repost)
 				bt->hdev->stat.err_rx++;
 				dev_warn_ratelimited(&bt->pdev->dev,
 						     "Dropping RX descriptor with bad length (ring=%u head=%u tail=%u len=%u)\n",
-						     spec->id, state->head, tail,
+						     spec->id, state->head, state->tail,
 						     length);
 			} else {
 				if (repost) {
@@ -456,7 +478,34 @@ static int cen_aux_drain(struct cen_bt *bt, bool repost)
 			}
 		}
 	}
-	return 0;
+}
+
+/* Deliver what cen_note_data() has seen on every data ring. */
+static void cen_drain_data(struct cen_bt *bt)
+{
+	int budget = CEN_LE_SLOTS;
+
+	cen_aux_drain(bt, true);
+	while (bt->le_rx_head != bt->le_rx_tail && budget--) {
+		u8 *descriptor = bt->arena + CEN_LE_RX + bt->le_rx_head * CEN_LE_STRIDE;
+		u32 length;
+
+		dma_rmb();
+		length = get_unaligned_le32(descriptor) >> 8;
+		if (length > CEN_LE_FOOTER) {
+			bt->hdev->stat.err_rx++;
+			dev_warn_ratelimited(&bt->pdev->dev,
+					     "Dropping RX descriptor with bad length (ring=10 head=%u tail=%u len=%u)\n",
+					     bt->le_rx_head, bt->le_rx_tail, length);
+		} else {
+			bt->le_rx_packets++;
+			cen_receive_acl(bt, descriptor + 16, length);
+		}
+		bt->le_rx_head = (bt->le_rx_head + 1) % CEN_LE_SLOTS;
+		cen_le_rx_buffer(bt, bt->le_rx_post);
+		bt->le_rx_post = (bt->le_rx_post + 1) % CEN_LE_SLOTS;
+		cen_post(bt, 10, bt->le_rx_post);
+	}
 }
 
 static int cen_start(struct cen_bt *bt)
@@ -889,34 +938,12 @@ static void cen_poll(struct work_struct *work)
 		/* Count already completed frames after abort, without posting
 		 * any more buffers or ringing doorbells to the failed firmware.
 		 */
-		if (readl(bt->bar) == 2)
+		if (readl(bt->bar) == 2 && !cen_note_data(bt))
 			cen_aux_drain(bt, false);
 		goto protocol_error;
 	}
-	if (cen_aux_drain(bt, true))
+	if (cen_note_data(bt))
 		goto protocol_error;
-	tail = cen_tail(bt, 10);
-	if (tail >= CEN_LE_SLOTS)
-		goto protocol_error;
-	while (bt->le_rx_head != tail && budget--) {
-		dma_rmb();
-		descriptor = bt->arena + CEN_LE_RX + bt->le_rx_head * CEN_LE_STRIDE;
-		length = get_unaligned_le32(descriptor) >> 8;
-		if (length > CEN_LE_FOOTER) {
-			hdev->stat.err_rx++;
-			dev_warn_ratelimited(&bt->pdev->dev,
-					     "Dropping RX descriptor with bad length (ring=10 head=%u tail=%u len=%u)\n",
-					     bt->le_rx_head, tail, length);
-		} else {
-			bt->le_rx_packets++;
-			cen_receive_acl(bt, descriptor + 16, length);
-		}
-		bt->le_rx_head = (bt->le_rx_head + 1) % CEN_LE_SLOTS;
-		cen_le_rx_buffer(bt, bt->le_rx_post);
-		bt->le_rx_post = (bt->le_rx_post + 1) % CEN_LE_SLOTS;
-		cen_post(bt, 10, bt->le_rx_post);
-	}
-	budget = CEN_RX_SLOTS;
 	tail = cen_tail(bt, 7);
 	if (tail >= CEN_RX_SLOTS)
 		goto protocol_error;
@@ -997,6 +1024,9 @@ static void cen_poll(struct work_struct *work)
 				cen_hrb_track_del(bt, get_unaligned_le16(skb->data + 3));
 			cen_normalize_ext_adv(skb);
 			cen_fixup_event(bt, skb);
+			/* A link's data comes before its end. */
+			if (skb->data[0] == HCI_EV_DISCONN_COMPLETE)
+				cen_drain_data(bt);
 			hci_skb_pkt_type(skb) = HCI_EVENT_PKT;
 			hdev->stat.byte_rx += length;
 			hci_recv_frame(hdev, skb);
@@ -1008,6 +1038,7 @@ static void cen_poll(struct work_struct *work)
 		bt->rx_post = (bt->rx_post + 1) % CEN_RX_SLOTS;
 		cen_post(bt, 7, bt->rx_post);
 	}
+	cen_drain_data(bt);
 	if (cen_transmit(bt, &bt->txq, 1, CEN_TX_SLOTS, CEN_TX,
 			 CEN_FOOTER, &bt->tx_head))
 		goto protocol_error;
