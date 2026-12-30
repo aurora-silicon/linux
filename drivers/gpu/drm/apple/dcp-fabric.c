@@ -276,7 +276,14 @@ u32 dcp_typec_owner_mask(struct apple_dcp_typec_route *route,
 	struct apple_dcp_typec_port *port = route->port;
 	u32 owner = drm_crtc_mask(&route->dcp->crtc->base);
 
-	if (!dcp_typec_follows_crtc(route->dcp))
+	/*
+	 * Even on firmware where a primary can follow its CRTC, a second
+	 * tunnel cannot (dcp_typec_follow_decide()). During replacement of
+	 * the primary tunnel its CRTC looks free. Do not offer it to the
+	 * surviving stream. Keep candidate_crtcs intact for the next route.
+	 */
+	if (!dcp_typec_follows_crtc(route->dcp) ||
+	    (tunnel && connector == port->secondary_connector))
 		return owner;
 	if (tunnel && connector == port->connector && port->secondary_connector &&
 	    dcp_typec_ordered_dual_stream())

@@ -57,6 +57,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-core.c').read_text()
+FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
 DRV = (ROOT / 'drivers/gpu/drm/apple/apple_drv.c').read_text()
 HEADER = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-core.h').read_text()
 NAMES = ['dcp_fabric_available', 'dcp_fabric_score', 'dcp_fabric_fits',
@@ -131,11 +132,12 @@ struct drm_connector { int unused; };
 struct drm_connector_state { struct drm_crtc *crtc; struct drm_encoder *best_encoder; };
 struct drm_atomic_commit { struct drm_connector_state *conn_state; };
 struct platform_device { int unused; };
-struct apple_dcp { int unused; };
+struct apple_dcp { struct apple_crtc *crtc; bool follows; };
 struct apple_connector {
 	struct drm_connector base;
 	struct drm_encoder *port_encoder;
 	struct platform_device *dcp;
+	u32 candidate_crtcs;
 };
 struct apple_crtc { struct drm_crtc base; struct platform_device *dcp; };
 #define to_apple_connector(c) container_of(c, struct apple_connector, base)
@@ -155,8 +157,11 @@ drm_atomic_get_old_connector_state(struct drm_atomic_commit *state, struct drm_c
 }
 static struct apple_dcp a_dcp;
 static void *platform_get_drvdata(struct platform_device *p) { (void)p; return &a_dcp; }
-/* Tunnels and the ordered dual-stream routes never follow their CRTC. */
-static bool dcp_typec_follows_crtc(struct apple_dcp *d) { (void)d; return false; }
+struct apple_dcp_typec_port { struct apple_connector *connector, *secondary_connector; };
+struct apple_dcp_typec_route { struct apple_dcp_typec_port *port; struct apple_dcp *dcp; };
+static bool dcp_typec_follows_crtc(struct apple_dcp *d) { return d->follows; }
+static bool dcp_typec_ordered_dual_stream(void) { return true; }
+static u32 drm_crtc_mask(struct drm_crtc *c) { return BIT(c->index); }
 #define drm_connector_for_each_possible_encoder(conn, enc) for ((enc) = NULL; (enc);)
 '''
 
@@ -411,6 +416,36 @@ static void routed_again(const struct layout *l, unsigned int p)
 	       l->name, p);
 }
 
+/* The primary's tunnel is replaced while the other sink stays connected. */
+static void replace_primary(const struct layout *l, unsigned int p)
+{
+	struct apple_connector primary = {}, secondary = {};
+	struct apple_dcp_typec_port port = { &primary, &secondary };
+	struct apple_dcp dcp = { .follows = true };
+	struct apple_dcp_typec_route route = { &port, &dcp };
+	struct dcp_fabric_route *first, *second;
+	struct fabric f;
+	u32 surviving, returning;
+
+	setup(&f, l);
+	primary.candidate_crtcs = f.probed[p][0];
+	secondary.candidate_crtcs = f.probed[p][1];
+	first = tunnel(&f, p, 0, false);
+	second = tunnel(&f, p, 1, false);
+	CHECK(first && second);
+	release(&f, p, 0);
+	dcp.crtc = &f.crtc[second->pipeline->crtc_index];
+	surviving = dcp_typec_owner_mask(&route, &secondary, true);
+	CHECK(surviving == BIT(2));
+	CHECK(secondary.candidate_crtcs == (BIT(1) | BIT(2) | BIT(3)));
+	CHECK(tunnel(&f, p, 0, false) == first);
+	dcp.crtc = &f.crtc[first->pipeline->crtc_index];
+	returning = dcp_typec_owner_mask(&route, &primary, true);
+	CHECK((returning & ~surviving) & BIT(1));
+	CHECK(dcp_typec_owner_mask(&route, &primary, false) == primary.candidate_crtcs);
+	printf("ok %s: port %u keeps CRTC 2 through primary replacement\n", l->name, p);
+}
+
 int main(void)
 {
 	/* The dcpexts of the M4 MacBook Air and 14-inch MacBook Pro on firmware 27.2. */
@@ -521,6 +556,7 @@ int main(void)
 	CHECK(f.port[0].candidate_crtcs[0] == (BIT(1) | BIT(2) | BIT(3) | BIT(4)));
 	CHECK(f.port[0].candidate_crtcs[1] == (BIT(1) | BIT(2) | BIT(3)));
 	for (p = 0; p < NPORT; p++) {
+		replace_primary(&follow_last, p);
 		dock(&follow_last, p, false, false, 1, 2);
 		dock(&follow_last, p, false, true, 1, 2);
 		dock(&follow_last, p, true, false, 1, 2);
@@ -571,9 +607,10 @@ int main(void)
 '''
 
 
-def build(tmp, name, core):
+def build(tmp, name, core, fabric=FABRIC):
     header = re.sub(r'^#include.*\n', '', HEADER, flags=re.M)
     unit = PRE + header + ''.join(function(core, n) for n in NAMES)
+    unit += function(fabric, 'dcp_typec_owner_mask')
     unit += function(DRV, 'apple_connector_atomic_best_encoder') + CASES
     c = Path(tmp) / (name + '.c')
     binary = Path(tmp) / name
@@ -598,6 +635,10 @@ def main():
             assert run.returncode, 'mutation survived: ' + name
             assert 'FAIL line' in run.stderr, 'mutation broke the harness: ' + name
             print('PASS negative control:', name)
+        old = FABRIC.replace('tunnel && connector == port->secondary_connector', 'false')
+        run = build(tmp, 'secondary-can-follow', CORE, old)
+        assert run.returncode and 'FAIL line' in run.stderr, 'secondary took the free primary CRTC'
+        print('PASS negative control: secondary-can-follow')
         run = build(tmp, 'production', CORE)
         sys.stdout.write(run.stdout)
         sys.stderr.write(run.stderr)
