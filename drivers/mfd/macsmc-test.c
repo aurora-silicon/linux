@@ -1801,6 +1801,52 @@ static void macsmc_commit_event_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smc->sleep_told);
 }
 
+static int macsmc_test_after_peers(void *data)
+{
+	u64 sent, ack;
+	int ret = apple_smc_sleep_after_peers(data, &sent, &ack);
+
+	return ret < 0 || (sent && ack >= sent) ? ret : -EPROTO;
+}
+
+/* The same for a notice given after the peers' stops (T8142). */
+static void macsmc_after_peers_event_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = macsmc_test_saved_scope(test);
+
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), 0);
+	KUNIT_ASSERT_EQ(test, ctx->seen_count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(MBSE));
+	KUNIT_EXPECT_EQ(test, ctx->seen[1], (u32)MACSMC_TEST_AP_IDLE);
+
+	/* It came while the peers stopped, and is read for slpa's reply behind it. */
+	smc = macsmc_test_saved_scope(test);
+	macsmc_test_saved_put(ctx, MACSMC_TEST_PORT_EVENT);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), 1);
+	KUNIT_EXPECT_EQ(test, ctx->outbox_out, ctx->outbox_in);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 2U);
+	KUNIT_EXPECT_EQ(test, smc->saved_notice_error, 0);
+
+	/* While the answer to AP IDLE is awaited. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_before_idle = true;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), 1);
+
+	/* Behind that answer it stays in the outbox, which wakes the SoC. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_behind_idle = true;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), 0);
+	KUNIT_EXPECT_EQ(test, ctx->outbox_in - ctx->outbox_out, 1U);
+
+	/* No answer is still an error. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_before_idle = true;
+	ctx->idle_result = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, smc->saved_notice_error, -ETIMEDOUT);
+}
+
 /* The same events while the sleep can still be refused: it is, as before. */
 static void macsmc_reversible_event_test(struct kunit *test)
 {
@@ -2000,6 +2046,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_saved_late_notice_test),
 	KUNIT_CASE(macsmc_telemetry_only_test),
 	KUNIT_CASE(macsmc_commit_event_test),
+	KUNIT_CASE(macsmc_after_peers_event_test),
 	KUNIT_CASE(macsmc_reversible_event_test),
 	KUNIT_CASE(macsmc_saved_pmvc_event_test),
 	KUNIT_CASE(macsmc_told_event_test),

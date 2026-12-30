@@ -6320,6 +6320,18 @@ static int apple_sleep_test_rtc_t6031(struct apple_sleep_test_pmu_rtc *t)
 	return 0;
 }
 
+/* T8142 and T8152: the notice in .enter, the alarm in the commit's last steps. */
+static int apple_sleep_test_rtc_t8142(struct apple_sleep_test_pmu_rtc *t)
+{
+	int ret = apple_sleep_smc_late_notice(&t->s);
+
+	if (ret)
+		return ret;
+	t8142_alarm_prepare(&t->s);
+	t8142_post_timer(&t->s);
+	return 0;
+}
+
 static const struct apple_sleep_test_rtc_soc {
 	const char *name;
 	int (*enter)(struct apple_sleep_test_pmu_rtc *t);
@@ -6331,6 +6343,7 @@ static const struct apple_sleep_test_rtc_soc {
 	{ "T6031", apple_sleep_test_rtc_t6031, t6030_pmu_wake_write },
 	{ "T6050", apple_sleep_test_rtc_t6050, t6050_sleep_pmu_write, -EIO },
 	{ "T6050Ultra", apple_sleep_test_rtc_ultra, t6050_sleep_pmu_write, -EIO },
+	{ "T8142", apple_sleep_test_rtc_t8142, t8142_pmu_wake_write },
 };
 
 static void apple_sleep_test_rtc_desc(const struct apple_sleep_test_rtc_soc *soc, char *desc)
@@ -6362,6 +6375,7 @@ static struct apple_sleep_test_pmu_rtc *apple_sleep_test_rtc_setup(struct kunit 
 {
 	static const struct apple_sleep_smc_saved_ops ops = {
 		.commit_notice = apple_sleep_test_rtc_notice,
+		.late_notice = apple_sleep_test_rtc_notice,
 	};
 	struct apple_sleep_test_pmu_rtc *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
 	struct device *dev = kunit_device_register(test, "sleep-test-rtc");
@@ -6382,6 +6396,7 @@ static struct apple_sleep_test_pmu_rtc *apple_sleep_test_rtc_setup(struct kunit 
 	t->s.smc.dev = dev;
 	t->s.smc.held = true;
 	t->s.smc.saved_ops = &ops;
+	t->s.smc.late_notice = ops.late_notice;
 	t->s.smc.data = t;
 	t->soc.smc_policy = &t->policy;
 	t->policy.idle_to_timer_us = 9510;
@@ -6392,6 +6407,8 @@ static struct apple_sleep_test_pmu_rtc *apple_sleep_test_rtc_setup(struct kunit 
 	kunit_activate_static_stub(test, t6050_sleep_pmu_xfer, apple_sleep_test_pmu_rtc_xfer);
 	kunit_activate_static_stub(test, t6030_pmu_xfer, apple_sleep_test_rtc_xfer_m3);
 	kunit_activate_static_stub(test, t6031_pmu_xfer, apple_sleep_test_rtc_xfer_m3);
+	kunit_activate_static_stub(test, t8142_pmu, apple_sleep_test_rtc_xfer_m3);
+	writel(M5_SPMI_RX_EMPTY, mmio + M5_SPMI_STATUS);
 	return t;
 }
 
@@ -6496,6 +6513,48 @@ static void apple_sleep_test_event_alarm(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, soc->enter(t), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, t->s.smc_event_taken);
 	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+}
+
+/* The M5's and the M6's own part: their wake puts the alarm back, and one long over still wakes. */
+static void apple_sleep_test_t8142_event_wake(struct kunit *test)
+{
+	static const struct apple_sleep_ops *const ops[] = { &t8142_sleep_ops, &t8152_sleep_ops };
+	struct apple_sleep_test_pmu_rtc *t = apple_sleep_test_rtc_setup(test);
+	const u32 later = SLEEP_TEST_RTC_SECS + 3600, over = SLEEP_TEST_RTC_SECS - 60;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ops); i++) {
+		KUNIT_ASSERT_PTR_EQ(test, ops[i]->post_timer, &t8142_post_timer);
+		KUNIT_ASSERT_NOT_NULL(test, ops[i]->pmu_wake);
+
+		apple_sleep_test_rtc_set(t, later, 1);
+		KUNIT_ASSERT_EQ(test, apple_sleep_test_rtc_t8142(t), 0);
+		apple_sleep_test_rtc_expect_soon(test, t);
+		t->regs[0] |= T6050_RTC_CTL_FIRED;
+		writel(0x123, t->s.spmi + M5_SPMI_IRQ_EN);
+		ops[i]->pmu_wake(&t->s);
+		KUNIT_EXPECT_EQ(test, apple_sleep_test_rtc_compare(t), later);
+		KUNIT_EXPECT_EQ(test, t->regs[0], 0x41);
+		KUNIT_EXPECT_EQ(test, readl(t->s.spmi + M5_SPMI_IRQ_EN), 0x123U);
+
+		/* A sleep without an event leaves its wake nothing to do. */
+		apple_sleep_test_rtc_set(t, later, 0);
+		KUNIT_ASSERT_EQ(test, apple_sleep_test_rtc_t8142(t), 0);
+		t->writes = 0;
+		ops[i]->pmu_wake(&t->s);
+		KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	}
+
+	/* An alarm that is over fires at once when armed: only an event wants that. */
+	apple_sleep_test_rtc_set(t, over, 0);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_rtc_t8142(t), 0);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	apple_sleep_test_rtc_set(t, over, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_rtc_t8142(t), 0);
+	KUNIT_EXPECT_GT(test, t->writes, 0U);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_rtc_compare(t), over);
+	KUNIT_EXPECT_EQ(test, t->regs[0], 0x41);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
 }
 
 static struct kunit_case apple_sleep_test_cases[] = {
@@ -6621,6 +6680,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_smc_look),
 	KUNIT_CASE(apple_sleep_test_ultra_alarm_failure),
 	KUNIT_CASE_PARAM(apple_sleep_test_event_alarm, apple_sleep_test_rtc_gen_params),
+	KUNIT_CASE(apple_sleep_test_t8142_event_wake),
 	{}
 };
 
