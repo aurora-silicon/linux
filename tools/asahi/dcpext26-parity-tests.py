@@ -113,7 +113,7 @@ static u64 get_unaligned_le64(const void *p){u64 v;memcpy(&v,p,8);return v;}
 static u32 get_unaligned_le32(const void *p){u32 v;memcpy(&v,p,4);return v;}
 static u32 word(const void *p){u32 v;memcpy(&v,p,4);return v;}
 struct apple_dcp {int unused;};struct ep {struct apple_dcp *dcp;};
-struct dptx_port {void *atcphy;u32 lane_count,native26_max_lanes,link_rate;int linkcfg_completion;};
+struct dptx_port {void *atcphy;u32 lane_count,native26_max_lanes,link_rate;int linkcfg_completion, *reconnect_target;};
 struct apple_epic_service {struct ep *ep;void *cookie;};
 union phy_configure_opts {struct {u32 lanes;} dp;};
 static int fault,up,down,delay,fallback,training;static unsigned capacity=4;
@@ -135,6 +135,10 @@ int main(void){
  assert(!CALL(18,32,32)&&word(out+16)==1);assert(!CALL(21,160,160)&&word(out)==1);
  assert(!CALL(10,32,32)&&p.native26_max_lanes==4&&!p.lane_count);
  put_unaligned_le64(4,input+16);assert(!CALL(12,32,32)&&p.lane_count==4&&p.linkcfg_completion==1);
+ int reconnect=0;
+ p.reconnect_target=&reconnect;
+ assert(!CALL(12,32,32)&&reconnect==1&&p.linkcfg_completion==1);
+ p.reconnect_target=NULL;
  put_unaligned_le64(3,input+16);assert(CALL(12,32,32)==-EINVAL);
  assert(!CALL(0,16,16)&&up==1);assert(!CALL(1,16,16)&&down==1);
  assert(!CALL(5,16,16)&&down==2);p.link_rate=0x14;assert(!CALL(6,16,16)&&delay==1&&up==2);

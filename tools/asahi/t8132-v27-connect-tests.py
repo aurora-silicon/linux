@@ -132,7 +132,7 @@ MUTATIONS = {
                               '\tif (!dcp_connect_session_valid(dcp, session, cable, recovery))\n\t\treturn -ESTALE;\n\tif (dcp->external) {'),
     # The detach leaves the link wait to run out.
     'detach-no-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))\n'
-                            '\t\t\tcomplete(&dcp->dptxport[0].linkcfg_completion);\n',
+                            '\t\t\tcomplete(READ_ONCE(dcp->dptxport[0].reconnect_target) ?:\n\t\t\t\t &dcp->dptxport[0].linkcfg_completion);\n',
                             ''),
     # The detach ends the link wait of a tunnel only.
     'detach-no-altmode-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))\n',
@@ -142,6 +142,14 @@ MUTATIONS = {
     # The deferred connect may wake a CRTC turned off.
     'deferred-wakes-off-crtc': ('dcp', '\t */\n\tdcp->typec_reconnect_recovery = true;\n\tdcp_queue_typec_reconnect_locked(dcp, 0);',
                                 '\t */\n\tdcp_queue_typec_reconnect_locked(dcp, 0);'),
+    # The new attempt still waits behind the parked worker.
+    'dpms-lost-worker-wake': ('dcp', 'complete(dcp->dptxport[i].reconnect_target);', '(void)0;'),
+    # The worker can be training the other half of a tiled sink at detach or DPMS off.
+    'detach-lost-tile-wake': ('dcp', 'complete(dcp->dptxport[1].reconnect_target);', '(void)0;'),
+    'dpms-lost-tile-wake': ('dcp', 'if (dcp->dptxport[i].reconnect_target)',
+                            'if (!i && dcp->dptxport[i].reconnect_target)'),
+    # The wake leaves the parked worker as owner of the next reply.
+    'dpms-old-reply-target': ('dcp', 'WRITE_ONCE(dcp->dptxport[port].reconnect_target, NULL);', '(void)0;'),
     # The old work releases the link of a CRTC that has powered back on.
     'dpms-stale-link': ('dcp', '\tif (dcp->typec_reconnect_cancelled && current_work() == &dcp->typec_reconnect_wq.work)\n'
                         '\t\treturn false;\n', ''),
@@ -347,6 +355,7 @@ static mutex_ref mutex_ref_take(struct mutex *m) { mutex_lock(m); return m; }
 static struct mutex spin_dummy;
 #define scoped_take_spinlock_irqsave(lock) ((void)(lock), mutex_ref_take(&spin_dummy))
 #define lockdep_assert_held(l) assert((l)->held)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 struct completion { int done; };
 static void reinit_completion(struct completion *c) { c->done = 0; }
@@ -435,7 +444,7 @@ struct dptx_port {
 	u32 tunnel_drive_count;
 	u32 link_rate, pending_link_rate;
 	void *atcphy;
-	struct completion linkcfg_completion;
+	struct completion linkcfg_completion, reconnect_linkcfg, *reconnect_target;
 };
 struct apple_connector { struct platform_device *dcp; struct work_struct hotplug_wq; };
 struct apple_dcp {
@@ -625,8 +634,8 @@ static int dptxport_set_hpd(struct apple_epic_service *s, bool on)
 		return set_hpd_low_ret;
 	hpd_high = on;
 	if (on && link_comes) {
-		complete(&the_dcp->dptxport[0].linkcfg_completion);
-		complete(&the_dcp->dptxport[1].linkcfg_completion);
+		complete(the_dcp->dptxport[0].reconnect_target ?: &the_dcp->dptxport[0].linkcfg_completion);
+		complete(the_dcp->dptxport[1].reconnect_target ?: &the_dcp->dptxport[1].linkcfg_completion);
 	}
 	return 0;
 }
@@ -885,6 +894,25 @@ static void dpms_cycle(void)
 	hpd_high = true;
 }
 
+/* Power on before the worker has consumed its cancellation. */
+static void inline_while_parked(void)
+{
+	struct work_struct *old_work = running_work;
+	struct dcp_fabric_session session;
+
+	dpms_off();
+	assert(dcp->dptxport[0].reconnect_linkcfg.done == 1);
+	dcp->typec_crtc_off = false;
+	running_work = NULL;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		session = dcp_session_locked(dcp);
+	link_comes = true;
+	assert(!dcp_dptx_connect_raw(dcp, 0, NULL, &session, false, false, false, NULL));
+	assert(!dcp->dptxport[0].reconnect_target);
+	assert(dcp->dptxport[0].reconnect_linkcfg.done == 1);
+	running_work = old_work;
+}
+
 static void wake_with_retry(void)
 {
 	dpms_off();
@@ -894,12 +922,33 @@ static void wake_with_retry(void)
 
 static void park_before_hpd(void)
 {
-	complete(&dcp->dptxport[0].linkcfg_completion);
+	complete(dcp->dptxport[0].reconnect_target ?: &dcp->dptxport[0].linkcfg_completion);
 	at_sleep = dpms_off;
+}
+
+/* A tiled reconnect can still be training the second port. */
+static void tile_link_wait(void (*interrupt)(void))
+{
+	struct dcp_fabric_session session;
+
+	retry_tunnel();
+	dcp->hw.num_dptx_ports = 2;
+	dcp->dptxport[1].service = &service;
+	dcp->typec_reconnect_wq.pending = false;
+	running_work = &dcp->typec_reconnect_wq.work;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		session = dcp_session_locked(dcp);
+	at_link_wait = interrupt;
+	assert(dcp_dptx_connect_raw(dcp, 1, NULL, &session, true, false, false, NULL) == -ESTALE);
+	running_work = NULL;
+	assert(link_waits == 1 && !link_wait_spent);
+	assert(!dcp->dptxport[1].linkcfg_completion.done);
 }
 
 static void dpms_retry_cases(void)
 {
+	tile_link_wait(dpms_off);
+	tile_link_wait(detach);
 	retry_tunnel();
 	at_link_wait = dpms_off;
 	run_work();
@@ -917,12 +966,21 @@ static void dpms_retry_cases(void)
 	retry_tunnel();
 	at_link_wait = dpms_cycle;
 	run_work();
+	assert(!link_wait_spent);
+	assert(hpd_high && dcp->dptxport[0].connected && rpc_count("release") == 1);
+	assert(!dcp->typec_reconnect_wq.pending && !errs);
+
+	retry_tunnel();
+	at_link_wait = inline_while_parked;
+	run_work();
+	assert(!link_wait_spent && !dcp->dptxport[0].reconnect_linkcfg.done);
 	assert(hpd_high && dcp->dptxport[0].connected && rpc_count("release") == 1);
 	assert(!dcp->typec_reconnect_wq.pending && !errs);
 	/* A wake queues its own attempt before the old wait returns. */
 	retry_tunnel();
 	at_link_wait = wake_with_retry;
 	run_work();
+	assert(!link_wait_spent);
 	assert(dcp->typec_reconnect_wq.pending && dcp->typec_reconnect_wq.queued == 2);
 	assert(!dcp->typec_reconnect_tries && rpc_count("release") == 1);
 	link_comes = true;

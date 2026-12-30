@@ -156,7 +156,7 @@ struct apple_epic_service { int unused; };
 struct dptx_port {
 	struct apple_epic_service *service;
 	bool enabled, connected, tile_hint;
-	int linkcfg_completion;
+	int linkcfg_completion, *reconnect_target;
 };
 ''' + relink + r'''
 struct apple_dcp {

@@ -3389,20 +3389,21 @@ static bool dcp_watches_tunnel_withdrawal(void)
  */
 static unsigned long dcp_dptx_wait_linkcfg(struct apple_dcp *dcp, u32 port,
 					   unsigned long timeout, bool watch_tunnel,
-					   bool *withdrawn)
+					   bool *withdrawn, bool reconnect)
 {
+	struct completion *linkcfg = reconnect ? &dcp->dptxport[port].reconnect_linkcfg :
+						&dcp->dptxport[port].linkcfg_completion;
 	unsigned long deadline = jiffies + timeout;
 	long left;
 
 	*withdrawn = false;
 	if (!watch_tunnel)
-		return wait_for_completion_timeout(&dcp->dptxport[port].linkcfg_completion,
-						   timeout);
+		return wait_for_completion_timeout(linkcfg, timeout);
 	for (;;) {
 		left = (long)(deadline - jiffies);
 		if (left <= 0)
 			return 0;
-		if (wait_for_completion_timeout(&dcp->dptxport[port].linkcfg_completion,
+		if (wait_for_completion_timeout(linkcfg,
 						min_t(unsigned long, left,
 						      msecs_to_jiffies(DCP_LINKCFG_POLL_MS))))
 			return max_t(long, (long)(deadline - jiffies), 1);
@@ -3612,7 +3613,19 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		goto out_unlock;
 	}
 
-	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
+	/*
+	 * The cancelled worker can still be asleep when a DPMS wake starts
+	 * a new inline connect. Give it its own completion so it cannot take
+	 * the new link's only reply. Workqueue runs never overlap each other.
+	 */
+	if (reconnect) {
+		reinit_completion(&dcp->dptxport[port].reconnect_linkcfg);
+		WRITE_ONCE(dcp->dptxport[port].reconnect_target,
+			   &dcp->dptxport[port].reconnect_linkcfg);
+	} else {
+		reinit_completion(&dcp->dptxport[port].linkcfg_completion);
+		WRITE_ONCE(dcp->dptxport[port].reconnect_target, NULL);
+	}
 	WRITE_ONCE(dcp->dptxport[port].tile_hint, false);
 	dcp->dptxport[port].tunnel_drive_count = 0;
 	dcp->dptxport[port].link_rate = 0;
@@ -3753,7 +3766,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		ret = dcp_dptx_wait_linkcfg(dcp, port, timeout,
 					    !compact && !late_hpd &&
 					    dcp_watches_tunnel_withdrawal(),
-					    &withdrawn);
+					    &withdrawn, reconnect);
 	/* A revoked wait must not disconnect or publish readiness for a new session. */
 	if (!dcp_connect_session_valid(dcp, session, cable, recovery))
 		return -ESTALE;
@@ -4461,6 +4474,7 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 
 	reinit_completion(&dptx->linkcfg_completion);
+	WRITE_ONCE(dptx->reconnect_target, NULL);
 	WRITE_ONCE(dptx->atcphy, dcp->phy);
 	ret = dptxport_connect(dptx->service, 0, dcp->dptx_phy, dcp->dptx_die, true);
 	if (ret) {
@@ -5779,6 +5793,11 @@ static void dcp_typec_crtc_turned_off(struct apple_dcp *dcp)
 			if (!dcp_typec_sessionless(dcp)) {
 				dcp->typec_reconnect_parked = true;
 				dcp->typec_reconnect_cancelled = true;
+				/* The worker may be waiting on the second tile. */
+				for (unsigned int i = 0; i < ARRAY_SIZE(dcp->dptxport); i++) {
+					if (dcp->dptxport[i].reconnect_target)
+						complete(dcp->dptxport[i].reconnect_target);
+				}
 			}
 		}
 	}
@@ -5884,6 +5903,9 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		scoped_guard(mutex, &dcp->hpd_mutex) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
 			dcp->typec_generation++;
+			/* Port 1 has no inline wake on detach. End its tiled retry too. */
+			if (dcp->dptxport[1].reconnect_target)
+				complete(dcp->dptxport[1].reconnect_target);
 			if (unplugged)
 				dcp->missing_edid_retries = 0;
 			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
@@ -5910,7 +5932,8 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		 * A sessionless connect would take the wake-up for a link.
 		 */
 		if (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))
-			complete(&dcp->dptxport[0].linkcfg_completion);
+			complete(READ_ONCE(dcp->dptxport[0].reconnect_target) ?:
+				 &dcp->dptxport[0].linkcfg_completion);
 		if (dcp->dptxep)
 			afk_late_replies_wake(dcp->dptxep);
 		cancel_delayed_work_sync(&dcp->typec_reconnect_wq);
@@ -18713,6 +18736,7 @@ static void dcp_hib_quiesce_ext(struct apple_dcp *dcp)
 			port->service = NULL;
 			reinit_completion(&port->enable_completion);
 			reinit_completion(&port->linkcfg_completion);
+			WRITE_ONCE(port->reconnect_target, NULL);
 		}
 		WRITE_ONCE(dcp->typec_poweron_hpd, false);
 	}
