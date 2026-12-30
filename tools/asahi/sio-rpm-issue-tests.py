@@ -88,16 +88,24 @@ MUTATIONS = {
         "(void)sio;\n\treturn true;",
     ),
     "admit-after-suspend-double-fail": (
-        "\t\tif (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {\n"
-        "\t\t\tdev_err(dev, \"firmware did not come back\\n\");\n"
-        "\t\t\t/*\n"
-        "\t\t\t * Runtime PM returns dev to RPM_ACTIVE on suspend error:\n"
-        "\t\t\t * keep admission closed until RTKit restarts cleanly.\n"
-        "\t\t\t */\n"
-        "\t\t\tWRITE_ONCE(sio->rtk_unavailable, true);\n"
-        "\t\t}",
-        "\t\tif (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))\n"
-        "\t\t\tdev_err(dev, \"firmware did not come back\\n\");",
+        "\t\tWRITE_ONCE(sio->rtk_unavailable, true);\n"
+        "\t\tgoto restart;",
+        "\t\tgoto restart;",
+    ),
+    "latch-suspend-error": (
+        "\t\t    !apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))\n"
+        "\t\t\treturn -EBUSY;",
+        "\t\t    !apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))\n"
+        "\t\t\treturn ret;",
+    ),
+    "keep-crashed-firmware": (
+        "if (!apple_rtkit_is_crashed(sio->rtk) &&\n"
+        "\t\t    !apple_rtkit_sleep_return(",
+        "if (!apple_rtkit_sleep_return(",
+    ),
+    "skip-suspend-restart": (
+        "\tsio_halt_cpu(sio);\n\tsio_resume(dev);\n",
+        "",
     ),
     "skip-rpm-get": (
         "ret = pm_runtime_get_if_active(sio->dev);",
