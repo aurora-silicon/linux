@@ -1053,12 +1053,12 @@ impl SignalBatch {
         self.len >= SIGNAL_BATCH_SIZE || self.qos_len + 2 > QOS_BATCH_SIZE
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn qos_len(&self) -> usize {
         self.qos_len
     }
@@ -2500,7 +2500,7 @@ impl StampSlot {
         self.retire_to(Some(hw_stamp), gpu_ts, false, &mut |_, _, _| {})
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn retire_hardirq_with_feed(
         &self, hw_stamp: u64, gpu_ts: u64, mut on_pass: impl FnMut(u64, u64, bool),
     ) -> u32 {
