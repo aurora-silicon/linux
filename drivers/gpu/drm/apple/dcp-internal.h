@@ -2064,6 +2064,18 @@ struct apple_dcp {
 	bool hdmi_off_unplug_disabled;
 	struct mutex hdmi_off_lock;
 	struct delayed_work hdmi_off_unplug_wq;
+	/*
+	 * Bounded retry when a fixed-HDMI DPTX connect times out on a
+	 * non-external_native pipe (e.g. J314s link fault 23 at probe).
+	 * hdmi_connect_retry_gen advances on cancel and reschedule so a worker
+	 * racing an HPD edge drops its stale retry under dcp_typec_fabric_lock.
+	 */
+	bool hdmi_connect_retry_ready;
+	bool hdmi_connect_retry_disabled;
+	unsigned int hdmi_connect_retries;
+	int hdmi_connect_retry_epoch;
+	atomic_t hdmi_connect_retry_gen;
+	struct delayed_work hdmi_connect_retry_wq;
 	bool typec_follow_start;
 	bool typec_follow_retiring;
 	u64 typec_follow_gen;
@@ -2571,6 +2583,8 @@ void dcp_platform_shutdown(struct platform_device *pdev);
 void dcp_swap_watchdog(struct work_struct *work);
 #if IS_ENABLED(CONFIG_KUNIT)
 int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp);
+void dcp_hdmi_connect_retry_work(struct work_struct *work);
+void dcp_hdmi_connect_retry_stop(struct apple_dcp *dcp);
 #endif
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
@@ -3211,6 +3225,7 @@ void dcp_release_rtkit(void *data);
 struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint);
 bool dcp_lid_is_closed(void);
 void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged);
+void dcp_hdmi_connect_retry_cancel(struct apple_dcp *dcp);
 void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);
 int dcp_ext_pmp_wait_ready(struct device_node *entry,
