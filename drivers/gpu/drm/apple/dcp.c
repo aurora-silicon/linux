@@ -575,6 +575,7 @@ out:
 static void dcp_s2r_t6020_ext_init(struct apple_dcp *dcp);
 
 static struct device *dcp_s2r_find_dart(struct device_node *np);
+static int dcp_t8152_wait_audio_dma_idle(struct apple_dcp *dcp);
 
 /*
  * A device-tree layout's DART streams: the ones its DARTs have enabled at probe, with the
@@ -6937,6 +6938,10 @@ int dcp_start(struct platform_device *pdev)
 	} else if (dcp->phy) {
 		dev_warn(dcp->dev, "OS firmware incompatible with dptxport EP\n");
 	}
+	ret = dcp_t8152_wait_audio_dma_idle(dcp);
+	if (ret)
+		return ret;
+
 	ret = iomfb_start_rtkit(dcp);
 	if (ret) {
 		dev_err(dcp->dev, "Failed to start IOMFB endpoint: %d\n", ret);
@@ -7075,6 +7080,7 @@ static bool _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 		break;
 	case DCP_FIRMWARE_V_27_0:
 		if (!pipe_unplugged || !iomfb_end_unplugged_session_h17p(dcp)) {
+			dcp_t8152_wait_audio_dma_idle(dcp);
 			iomfb_edr_wind_down_v27(dcp);
 			stop_confirmed = iomfb_poweroff_v27(dcp);
 		}
@@ -10109,10 +10115,11 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			dcp_rtkit_live_unmap(&live_rtkit);
 		goto err_piodma;
 	}
-	bool adopt_running = !live &&
-			     of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
-			     dcp->fixed_phy && dcp->hw.afk_adopt_endpoints &&
-			     !dcp_handoff_quiesced();
+	bool adopt_running = !live && dcp->hw.afk_adopt_endpoints &&
+			     ((of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
+			       dcp->fixed_phy && !dcp_handoff_quiesced()) ||
+			      (of_device_is_compatible(dev->of_node, "apple,t8152-dcpext") &&
+			       of_property_read_bool(dev->of_node, "apple,rtkit-running")));
 
 	/* External H17P supplies shared-buffer addresses during RTKit startup. */
 	if (live)
@@ -10147,7 +10154,9 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	/* The host has mapped the DT power chains before component bind. */
 	dcp->t6041_ext_idle = t6041_ext_idle && dcp_t6041_ext_idle_supported(dcp);
 	/* After a warm restart its log counters need echoing, or it refuses its next idle. */
-	if (dcp->hw.s2r || dcp->hw.s2r_ext || dcp->ext272 || dcp->t6041_ext_idle)
+	if (dcp->hw.s2r || dcp->hw.s2r_ext || dcp->ext272 || dcp->t6041_ext_idle ||
+	    of_device_is_compatible(dev->of_node, "apple,t8152-dcp") ||
+	    of_device_is_compatible(dev->of_node, "apple,t8152-dcpext"))
 		apple_rtkit_set_oslog_echo(dcp->rtk, true);
 	ret = dcp_secure_port_init(dcp);
 	if (ret)
@@ -11560,6 +11569,15 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->hw.dptx_controller = true;
 		dcp->hw.afk_adopt_endpoints = true;
 	}
+	/*
+	 * An earlier Aura stage may have already negotiated RTKit on a T8152
+	 * external DCP before handing off; adopt the running session and
+	 * register AFK endpoints as they open instead of sending RTKit wake.
+	 */
+	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    of_device_is_compatible(dev->of_node, "apple,t8152-dcpext") &&
+	    of_property_read_bool(dev->of_node, "apple,rtkit-running"))
+		dcp->hw.afk_adopt_endpoints = true;
 	dcp_set_xrgb_alpha(dcp, fw_compat);
 	/* Without a static layout the stop needs a device tree power layout. */
 	if (dcp->hw.s2r && !dcp->hw.s2r_layout &&
@@ -13150,6 +13168,35 @@ static bool dcp_audio_dma_busy(struct apple_dcp *dcp)
 	}
 
 	return busy;
+}
+
+/*
+ * On T8152, a display engine's DP audio ADMAC and its unlocked Gen3
+ * isochronous DART sit behind the display front-end power domain that DCP
+ * firmware gates off whenever the pipe stops. Letting the firmware cut power
+ * while either device is still in its runtime-PM autosuspend window makes the
+ * DART's later apple_dart_save_state() take a synchronous external abort.
+ */
+static int dcp_t8152_wait_audio_dma_idle(struct apple_dcp *dcp)
+{
+	unsigned long deadline;
+
+	if (!dcp || !dcp->dev || !dcp->dev->of_node ||
+	    (!of_device_is_compatible(dcp->dev->of_node, "apple,t8152-dcp") &&
+	     !of_device_is_compatible(dcp->dev->of_node, "apple,t8152-dcpext")))
+		return 0;
+
+	deadline = jiffies + msecs_to_jiffies(500);
+	while (dcp_audio_dma_busy(dcp)) {
+		if (time_after_eq(jiffies, deadline)) {
+			dev_warn(dcp->dev,
+				 "T8152 DP audio DMA still active; timed out waiting for idle\n");
+			return -EBUSY;
+		}
+		usleep_range(10000, 15000);
+	}
+
+	return 0;
 }
 
 static int dcp_s2r_dart_gapf_ready(struct device *dev)
@@ -17420,25 +17467,29 @@ static void dcp_sleep_dp2hdmi_off(struct apple_dcp *dcp)
 }
 
 /*
- * T8152 desktop HDMI (J873g): main DCP driving the dedicated lpdptx PHY
- * through the PS190 converter. Unlike T6000/T8142, DISP_CPU is firmware-owned
- * behind PSD (no apple,display-power words): stopping the firmware through
- * RTKit lets it drop its PSD votes before deep sleep, and sleep_return
- * warm-restarts it on wake.
+ * T8152 desktop displays (J873g): main HDMI DCP and external USB-C DCPs
+ * (dcpext0/dcpext1). Unlike T6000/T8142, DISP*_CPU is firmware-owned behind
+ * PSD (no apple,display-power words): stopping the firmware through RTKit lets
+ * it drop its PSD votes before deep sleep, and sleep_return warm-restarts it
+ * on wake.
  */
-static bool dcp_t8152_hdmi_sleep(const struct apple_dcp *dcp)
+static bool dcp_t8152_s2r_sleep(const struct apple_dcp *dcp)
 {
-	return of_device_is_compatible(dcp->dev->of_node, "apple,t8152-dcp") &&
-	       dcp->fixed_phy && dcp->hdmi_hpd &&
+	bool hdmi = of_device_is_compatible(dcp->dev->of_node, "apple,t8152-dcp") &&
+		    dcp->fixed_phy && dcp->hdmi_hpd;
+	bool ext = of_device_is_compatible(dcp->dev->of_node, "apple,t8152-dcpext");
+
+	return (hdmi || ext) &&
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->v27_methods &&
 	       dcp->v27_methods[dcpep_unnamed_500].tag[0];
 }
 
-static int dcp_t8152_hdmi_suspend(struct apple_dcp *dcp)
+static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	void __iomem *status = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS;
+	bool fixed_hdmi = dcp->fixed_phy && dcp->hdmi_hpd;
 	ktime_t settle;
 	int ret;
 
@@ -17453,12 +17504,26 @@ static int dcp_t8152_hdmi_suspend(struct apple_dcp *dcp)
 	dcp_disable_typec_work(dcp, false);
 	dcp_s2r_hdmi_irq_disable(dcp);
 
+	if (!fixed_hdmi) {
+		s64 release_ms[2];
+
+		ret = dcp_fabric_sleep_release(dcp, release_ms);
+		if (ret < 0) {
+			dcp_enable_typec_work(dcp);
+			dcp_s2r_hdmi_irq_enable(dcp);
+			return ret;
+		}
+	}
+
 	settle = ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS);
 	dcp_s2r_ext_dptx_settle(dcp, settle, "before the withdrawal");
 	ret = dcp_s2r_ext_disconnect(dcp);
 	if (ret) {
 		dcp_enable_typec_work(dcp);
-		dcp_fabric_hdmi_converter_idle(dcp);
+		if (fixed_hdmi)
+			dcp_fabric_hdmi_converter_idle(dcp);
+		else
+			dcp_fabric_sleep_done(dcp);
 		dcp_s2r_hdmi_irq_enable(dcp);
 		return ret;
 	}
@@ -17470,26 +17535,40 @@ static int dcp_t8152_hdmi_suspend(struct apple_dcp *dcp)
 	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
 		iomfb_pause_presentation(dcp, false);
 		dcp_enable_typec_work(dcp);
-		dcp_fixed_hdmi_reconnect(dcp, false);
-		dcp_fabric_hdmi_converter_idle(dcp);
+		if (fixed_hdmi) {
+			dcp_fixed_hdmi_reconnect(dcp, false);
+			dcp_fabric_hdmi_converter_idle(dcp);
+		} else {
+			dcp_fabric_sleep_done(dcp);
+		}
 		dcp_s2r_hdmi_irq_enable(dcp);
-		dev_err(dcp->dev, "T8152 HDMI S2R: display updates still pending, refusing sleep\n");
+		dev_err(dcp->dev, "T8152 S2R: display updates still pending, refusing sleep\n");
 		return -EBUSY;
 	}
 
 	dcp_s2r_ext_quiesce_endpoints(dcp);
+	if (fixed_hdmi)
+		dcp_typec_route_park(dcp);
 	dcp_edr_tick_stop(dcp);
+
+	ret = dcp_t8152_wait_audio_dma_idle(dcp);
+	if (ret)
+		goto err_unwind_running;
 
 	ret = dcp_s2r_500(dcp);
 	if (ret) {
-		dev_err(dcp->dev, "T8152 HDMI S2R: no reply to A500: %d\n", ret);
+		dev_err(dcp->dev, "T8152 S2R: no reply to A500: %d\n", ret);
+		if (fixed_hdmi)
+			dcp_typec_route_unpark(dcp);
+		else
+			dcp_fabric_sleep_done(dcp);
 		WRITE_ONCE(dcp->crashed, true);
 		return ret == -ETIMEDOUT ? -EBUSY : ret;
 	}
 
 	usleep_range(5000, 6000);
 	if (iomfb_wait_channels_idle(dcp, 100))
-		dev_warn(dcp->dev, "T8152 HDMI S2R: firmware calls still in flight before idle\n");
+		dev_warn(dcp->dev, "T8152 S2R: firmware calls still in flight before idle\n");
 	apple_rtkit_poll(dcp->rtk);
 	apple_rtkit_flush_rx(dcp->rtk);
 
@@ -17523,12 +17602,16 @@ static int dcp_t8152_hdmi_suspend(struct apple_dcp *dcp)
 		if (dcp->s2r_disp_dart)
 			dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
 		dcp_s2r_put_darts(dcp);
-		dev_err(dcp->dev, "T8152 HDMI S2R: firmware did not go idle: %d, control %#x status %#x\n",
+		dev_err(dcp->dev, "T8152 S2R: firmware did not go idle: %d, control %#x status %#x\n",
 			ret, ctrl, stat);
 		if (running) {
 			dcp_s2r_idle_undo(dcp);
 			goto err_unwind_running;
 		}
+		if (fixed_hdmi)
+			dcp_typec_route_unpark(dcp);
+		else
+			dcp_fabric_sleep_done(dcp);
 		WRITE_ONCE(dcp->crashed, true);
 		return (ret == -ETIMEDOUT || ret == -ETIME) ? -EBUSY : ret;
 	}
@@ -17537,22 +17620,29 @@ static int dcp_t8152_hdmi_suspend(struct apple_dcp *dcp)
 	dcp->t8152_s2r_stopped = true;
 	WRITE_ONCE(dcp->s2r_fw_down, true);
 	dcp_pmc_forget(dcp);
-	dev_info(dcp->dev, "T8152 HDMI S2R: firmware stopped (control %#x status %#x)\n",
+	dev_info(dcp->dev, "T8152 S2R: firmware stopped (control %#x status %#x)\n",
 		 readl(control), readl(status));
 	return 0;
 
 err_unwind_running:
+	if (fixed_hdmi)
+		dcp_typec_route_unpark(dcp);
+	else
+		dcp_fabric_sleep_done(dcp);
 	iomfb_pause_presentation(dcp, false);
 	dcp_enable_typec_work(dcp);
-	dcp_fixed_hdmi_reconnect(dcp, false);
-	dcp_fabric_hdmi_converter_idle(dcp);
+	if (fixed_hdmi) {
+		dcp_fixed_hdmi_reconnect(dcp, false);
+		dcp_fabric_hdmi_converter_idle(dcp);
+	}
 	dcp_s2r_hdmi_irq_enable(dcp);
 	return (ret == -ETIMEDOUT || ret == -ETIME) ? -EBUSY : ret;
 }
 
-static int dcp_t8152_hdmi_resume(struct apple_dcp *dcp)
+static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	bool fixed_hdmi = dcp->fixed_phy && dcp->hdmi_hpd;
 	int ret;
 
 	if (!dcp->t8152_s2r_stopped)
@@ -17565,7 +17655,7 @@ static int dcp_t8152_hdmi_resume(struct apple_dcp *dcp)
 	 * its DARTs dark) so the next real sleep restarts it cleanly on wake.
 	 */
 	if (!pm_resume_via_firmware()) {
-		dev_info(dcp->dev, "T8152 HDMI S2R: sleep refused, keeping firmware stopped until next sleep\n");
+		dev_info(dcp->dev, "T8152 S2R: sleep refused, keeping firmware stopped until next sleep\n");
 		return 0;
 	}
 
@@ -17582,7 +17672,9 @@ static int dcp_t8152_hdmi_resume(struct apple_dcp *dcp)
 	iomfb_v27_idle_cache_reset(dcp);
 
 	ret = apple_rtkit_sleep_return(dcp->rtk, control);
-	dev_info(dcp->dev, "T8152 HDMI S2R: resume ret=%d\n", ret);
+	dev_info(dcp->dev, "T8152 S2R: resume ret=%d\n", ret);
+	if (fixed_hdmi)
+		dcp_typec_route_unpark(dcp);
 	if (ret) {
 		dcp_s2r_find_darts(dcp);
 		if (dcp->s2r_disp_dart)
@@ -17591,7 +17683,9 @@ static int dcp_t8152_hdmi_resume(struct apple_dcp *dcp)
 			dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, true);
 		dcp_s2r_put_darts(dcp);
 		WRITE_ONCE(dcp->crashed, true);
-		dev_warn(dcp->dev, "T8152 HDMI S2R: firmware did not restart (%d); display stays off until next sleep or reboot\n",
+		if (!fixed_hdmi)
+			dcp_fabric_sleep_done(dcp);
+		dev_warn(dcp->dev, "T8152 S2R: firmware did not restart (%d); display stays off until next sleep or reboot\n",
 			 ret);
 		return 0;
 	}
@@ -17599,16 +17693,20 @@ static int dcp_t8152_hdmi_resume(struct apple_dcp *dcp)
 	dcp->t8152_s2r_stopped = false;
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->s2r_fw_down, false);
-	iomfb_pause_presentation(dcp, false);
-	dcp_enable_typec_work(dcp);
-	dcp_fabric_hdmi_reinit(dcp, "after deep sleep");
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		dcp->dptxport[0].connected = false;
 		dcp->dptxport[1].connected = false;
 	}
-	dcp_fixed_hdmi_reconnect(dcp, false);
-	dcp_fabric_hdmi_converter_idle(dcp);
-	dcp_s2r_hdmi_irq_enable(dcp);
+	iomfb_pause_presentation(dcp, false);
+	dcp_enable_typec_work(dcp);
+	if (fixed_hdmi) {
+		dcp_fabric_hdmi_reinit(dcp, "after deep sleep");
+		dcp_fixed_hdmi_reconnect(dcp, false);
+		dcp_fabric_hdmi_converter_idle(dcp);
+		dcp_s2r_hdmi_irq_enable(dcp);
+	} else {
+		dcp_fabric_sleep_done(dcp);
+	}
 	return 0;
 }
 
@@ -17652,8 +17750,8 @@ static int dcp_platform_suspend(struct device *dev)
 
 	iomfb_v27_idle_cache_cancel(dcp);
 
-	if (pm_suspend_via_firmware() && dcp_t8152_hdmi_sleep(dcp))
-		return dcp_t8152_hdmi_suspend(dcp);
+	if (pm_suspend_via_firmware() && dcp_t8152_s2r_sleep(dcp))
+		return dcp_t8152_s2r_suspend(dcp);
 
 	if ((pm_suspend_via_firmware() || apple_sleep_v27_managed(dev)) && dcp_v27_sleep_selected(dcp))
 		return dcp_v27_sleep_suspend(dcp);
@@ -18102,7 +18200,7 @@ static int dcp_platform_resume(struct device *dev)
 	if (dcp->ext272)
 		return dcp_ext272_resume(dcp);
 	if (dcp->t8152_s2r_stopped)
-		return dcp_t8152_hdmi_resume(dcp);
+		return dcp_t8152_s2r_resume(dcp);
 
 	if (dcp_v27_sleep_selected(dcp) && dcp_v27_sleep_active(dcp))
 		return dcp_v27_sleep_resume(dcp);
@@ -19981,6 +20079,27 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8152 = {
 	.fw27_xrgb_x_alpha = true,
 };
 
+/*
+ * T8152 (J873g) external USB-C display processors (dcpext0/dcpext1): iBoot
+ * leaves the 27.x firmware running idle with locked Gen3 display DARTs in the
+ * 1 TiB + 64 GiB window (41-bit DVA). Type-C routes are applied after the ATC
+ * PHY finishes bringing up AUX and the DP PLL.
+ */
+static const struct apple_dcp_hw_data apple_dcp_hw_t8152_dcpext = {
+	.external_processor = true,
+	.firmware_dma_bits = 41,
+	.num_dptx_ports = 2,
+	.adopt_live_session = true,
+	.firmware_compat = DCP_FIRMWARE_V_27_0,
+	.sink_metadata_edid = true,
+	.dptx_endpoint = DPTX_ENDPOINT,
+	.dptx_controller = true,
+	.ext_failsafe = true,
+	.ext_holds_int_pipe = true,
+	.typec_route_after_phy = true,
+	.fw27_xrgb_x_alpha = true,
+};
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
 /*
  * T8152 (J873g): the DCP and both DCPEXTs, driven through the firmware's
@@ -20002,6 +20121,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8152_iboot = {
 static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t8142-dcpext", .data = &apple_dcp_hw_t8142_dcpext },
 	{ .compatible = "apple,t8152-dcp", .data = &apple_dcp_hw_t8152 },
+	{ .compatible = "apple,t8152-dcpext", .data = &apple_dcp_hw_t8152_dcpext },
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
 	{ .compatible = "apple,t8152-dcp-iboot", .data = &apple_dcp_hw_t8152_iboot },
 #endif
