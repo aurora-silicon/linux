@@ -618,6 +618,18 @@ static void isp_test_t8122_peer_doorbell(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell_value, 0x10U);
 }
 
+static void isp_test_t6050_desk_view(struct kunit *test)
+{
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &apple_isp_hw_t6050;
+	KUNIT_ASSERT_TRUE(test, apple_isp_init_desk_view(isp));
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.x, 1920U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.y, 1440U);
+	KUNIT_EXPECT_FALSE(test, isp->hw->tile_gdc);
+}
+
 static void isp_test_t6030_peer_doorbell(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t6030.peer_doorbell, 0x2c9468000ULL);
@@ -710,6 +722,7 @@ static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),
 	KUNIT_CASE(isp_test_t8132_pmp_scratch),
+	KUNIT_CASE(isp_test_t6050_desk_view),
 	{}
 };
 

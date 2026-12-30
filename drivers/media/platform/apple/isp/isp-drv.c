@@ -1885,6 +1885,7 @@ static const struct apple_isp_hw apple_isp_hw_t6050 = {
 	.meta_exposure = true,
 	.fps60 = true,
 	.capture_meta_size = ISP_CAPTURE_META_SIZE_T8140,
+	.desk_view = true,
 	.fw_mmio = apple_isp_fw_mmio_t6050,
 	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t6050),
 	.dapf = apple_isp_dapf_t6050,
