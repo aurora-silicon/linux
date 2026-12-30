@@ -848,6 +848,43 @@ class TestRootStageRecovery(MigrateRootBase):
         self.execute()
         self.assertEqual(self.read_bytes(disk)[:len(plain)], plain)
 
+    def test_ans_completed_stage_is_not_reencrypted(self):
+        disk, plain, fsid = self.make_btrfs_disk(disk_size=96 * MIB)
+        self.enable(disk, "ans")
+        conf = self.read_bytes(self.conf)
+        prep_path = os.path.join(self.boot_dir, self.fields()["prepared_header"])
+        prep = self.read_bytes(prep_path)
+        uuid = self.fields()["luks_uuid"]
+        # Wrong Btrfs UUID must be refused before starting encryption.
+        before = self.read_bytes(disk)
+        self.write(self.conf, conf.replace(fsid.encode(), b"00000000-0000-4000-8000-000000000000"))
+        self.assertIn(b"does not match staged ANS", self.execute(want=1).stderr)
+        self.assertEqual(self.read_bytes(disk), before)
+        # Complete staged ANS encryption normally.
+        self.write(self.conf, conf)
+        self.execute()
+        self.assertFalse(os.path.exists(self.conf))
+        self.assertEqual(self.luks_uuid(disk), uuid)
+        after = self.read_bytes(disk)
+        # Simulate power cut between journal wipe and stage.conf/target header removal.
+        self.write(self.conf, conf)
+        self.write(prep_path, prep)
+        # Wrong LUKS UUID on already-encrypted disk must refuse without double-encrypting.
+        self.write(self.conf, conf.replace(uuid.encode(), b"unrelated-volume"))
+        self.assertIn(b"does not match staged ANS", self.execute(want=1).stderr)
+        self.assertEqual(self.read_bytes(disk), after)
+        # Matching LUKS UUID recognizes completed ANS conversion and cleans up safely.
+        self.write(self.conf, conf)
+        self.execute()
+        self.assertFalse(os.path.exists(self.conf))
+        self.assertFalse(os.path.exists(prep_path))
+        self.assertEqual(self.read_bytes(disk), after)
+        self.assertEqual(self.decrypt_ans_via_mock(disk, self.pass_file)[:len(plain)], plain)
+        self.stage("disable-root", disk)
+        self.execute()
+        self.assertEqual(self.read_bytes(disk)[:len(plain)], plain)
+        self.verify_btrfs_image(disk, len(plain))
+
     def test_grubby_live_entries_and_grub_defaults(self):
         stub = self.path("rootfs/usr/sbin/grubby")
         defaults = self.path("rootfs/etc/default/grub")

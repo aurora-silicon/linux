@@ -972,6 +972,50 @@ out:
 	return ret;
 }
 
+/* A staged ANS conversion commits its final header and wipes the journal before
+ * stage.conf is removed. Never re-encrypt an already completed ANS volume or an
+ * unrelated device just because the migration journal is absent.
+ */
+static int prepare_ans_stage(const char *device, const char *uuid, const char *fs_uuid,
+			     bool *done)
+{
+	struct crypt_device *cd = NULL;
+	struct btrfs_info info;
+	const char *cur_uuid;
+	int fd, ret = -EINVAL;
+
+	*done = false;
+	if (crypt_init(&cd, device))
+		return -EIO;
+	if (crypt_load(cd, CRYPT_LUKS2, NULL)) {
+		fd = open(device, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			goto out;
+		if (!read_btrfs_super(fd, &info) && !strcmp(info.uuid, fs_uuid))
+			ret = 0;
+		close(fd);
+		goto out;
+	}
+	cur_uuid = crypt_get_uuid(cd);
+	if (cur_uuid && !strcmp(cur_uuid, uuid)) {
+		struct apple_sep_ans_key *ans_key = crypt_safe_alloc(sizeof(*ans_key));
+		struct volume vol;
+
+		if (!ans_key) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		if (!header_read(cd, &vol, ans_key)) {
+			*done = true;
+			ret = 0;
+		}
+		crypt_safe_free(ans_key);
+	}
+out:
+	crypt_free(cd);
+	return ret;
+}
+
 static int run_sw_encrypt(const char *device, const char *key_file,
 			  const char *force_uuid, const char *fs_uuid, uint32_t pbkdf2_iterations,
 			  char uuid_out[static 40])
@@ -1681,18 +1725,34 @@ int cmd_stage_exec(const struct stage_options *options)
 							    got_uuid, btrfs_uuid,
 							    ROOT_MODE_SW, true);
 			status = EXIT_SUCCESS;
-		} else {
+		} else if (!strcmp(mode, "ans")) {
 			char got_uuid[40];
+			bool done = false;
+			int rc = prepare_ans_stage(device, luks_uuid, btrfs_uuid, &done);
 
-			status = migrate_plain_to_ans(device, options->key_file,
-						      prep_hdr[0] ? prep_hdr : NULL,
-						      pbkdf2_iter,
-						      !strcmp(exp_str, "1"), true, got_uuid);
+			if (rc) {
+				if (rc == -EINVAL)
+					complain("%s: does not match staged ANS encryption",
+						 device);
+				goto out;
+			}
+			if (done) {
+				snprintf(got_uuid, sizeof(got_uuid), "%s", luks_uuid);
+				status = EXIT_SUCCESS;
+			} else {
+				status = migrate_plain_to_ans(device, options->key_file,
+							      prep_hdr[0] ? prep_hdr : NULL,
+							      pbkdf2_iter,
+							      !strcmp(exp_str, "1"), true,
+							      got_uuid);
+			}
 			if (!status && options->root_dir)
 				(void)update_system_configs(options->root_dir,
 							    name[0] ? name : "root",
 							    got_uuid, btrfs_uuid,
 							    ROOT_MODE_ANS, true);
+		} else {
+			complain("%s: unknown staged mode '%s'", conf_path, mode);
 		}
 	} else if (!strcmp(action, "disable-root")) {
 		struct root_options ropt = {
