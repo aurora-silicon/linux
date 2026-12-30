@@ -86,7 +86,7 @@ static unsigned int awdl_suspends, awdl_resumes, host_power_calls, resumes;
 static unsigned int scan_cancels, recoveries, radio_wakes;
 static unsigned int ps_cancels, ps_restarts;
 static int host_power_ret, resume_ret;
-static bool deep = true, busy_while_awdl_stops, scan_sticks;
+static bool deep = true, busy_while_awdl_stops, scan_sticks, can_restart = true;
 /* Alpha's stage registers at BAR + 8 and + 0xc: 2 is the running stage. */
 static unsigned int bar_words[4];
 
@@ -119,6 +119,18 @@ static void cancel_scan(struct centauri_wifi *w)
 	scan_cancels++;
 	if (!scan_sticks)
 		w->scan_request = NULL;
+}
+
+/* The command ring is never full here. */
+static bool centauri_wifi_stalled(struct centauri *c)
+{
+	return c->wifi->pm_failed || readl(c->wifi->a.bar + 8) != 2;
+}
+
+static bool centauri_can_restart(struct centauri *c)
+{
+	assert(c == &control);
+	return can_restart;
 }
 
 static void centauri_recovery_request(struct centauri *c, const char *why)
@@ -187,7 +199,7 @@ static void reset(void)
 	scan_cancels = recoveries = radio_wakes = 0;
 	ps_cancels = ps_restarts = 0;
 	host_power_ret = resume_ret = 0;
-	deep = true;
+	deep = can_restart = true;
 	busy_while_awdl_stops = scan_sticks = false;
 }
 
@@ -231,6 +243,27 @@ int main(void)
 	assert(centauri_wifi_suspend(&control) == -EIO);
 	assert(awdl_suspends == 1 && awdl_resumes == 1 && host_power_calls == 0);
 	assert(recoveries == 1 && !wifi.transport_paused && !wifi.lock);
+
+	/* No restart will follow: the host side stops and the sleep goes ahead, every time. */
+	reset();
+	bar_words[2] = 3;
+	can_restart = false;
+	wifi.scan_request = &wifi;
+	assert(centauri_wifi_suspend(&control) == 0);
+	assert(awdl_suspends == 1 && awdl_resumes == 0 && scan_cancels == 1 && ps_cancels == 1);
+	assert(host_power_calls == 0 && !wifi.host_sleep_sent && !wifi.transport_sleep_sent);
+	assert(wifi.transport_paused && recoveries == 0 && radio_wakes == 0 && !wifi.lock);
+	reset();
+	can_restart = false;
+	wifi.pm_failed = wifi.transport_paused = true;
+	assert(centauri_wifi_suspend(&control) == 0);
+	assert(host_power_calls == 0 && wifi.transport_paused && !wifi.lock);
+
+	/* Healthy firmware still gets its handshake once the restarts are used up. */
+	reset();
+	can_restart = false;
+	assert(centauri_wifi_suspend(&control) == 0);
+	assert(host_power_calls == 1 && wifi.host_sleep_sent && wifi.transport_sleep_sent);
 
 	/* s2idle: nothing is touched. */
 	reset();
@@ -313,8 +346,9 @@ def main():
     root = args.source_root or Path(__file__).resolve().parents[2]
     source = (root / "drivers/net/wireless/apple/centauri/centauri_wifi.c").read_text()
     production = "\n\n".join(block(source, name) for name in
-                              ("alpha_suspend_busy", "centauri_wifi_suspend_alpha",
-                               "centauri_wifi_wowlan_sleeping", "centauri_wifi_suspend"))
+                              ("alpha_suspend_busy", "alpha_pause_host",
+                               "centauri_wifi_suspend_alpha", "centauri_wifi_wowlan_sleeping",
+                               "centauri_wifi_suspend"))
     if args.mutation:
         old, new, _ = MUTATIONS[args.mutation]
         if old not in production:

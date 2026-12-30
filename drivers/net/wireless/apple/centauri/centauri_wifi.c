@@ -6281,6 +6281,23 @@ void centauri_wifi_index_write(struct centauri_wifi *wifi, unsigned int array,
 	index_write(wifi, array, index, value);
 }
 
+/* Stop the host's own users of Alpha. Drops wifi->lock while their works finish. */
+static void alpha_pause_host(struct centauri_wifi *wifi)
+{
+	lockdep_assert_held(&wifi->lock);
+	mutex_lock(&wifi->fwlog_lock);
+	WRITE_ONCE(wifi->transport_paused, true);
+	mutex_unlock(&wifi->fwlog_lock);
+	mutex_unlock(&wifi->lock);
+	netif_tx_disable(wifi->netdev);
+	cancel_work_sync(&wifi->scan_work);
+	cancel_work_sync(&wifi->connect_work);
+	cancel_delayed_work_sync(&wifi->link_work);
+	cancel_delayed_work_sync(&wifi->ps_work);
+	atomic_set(&wifi->ps_pending, 0);
+	mutex_lock(&wifi->lock);
+}
+
 static int centauri_wifi_suspend_alpha(struct centauri *c)
 {
 	struct centauri_wifi *wifi = c->wifi;
@@ -6290,6 +6307,22 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	const char *recovery_why = NULL;
 	bool busy;
 	int ret, restore;
+
+	/*
+	 * Alpha stopped and no restart will follow: there is no firmware to
+	 * prepare, and refusing would keep the machine awake until the driver
+	 * is reloaded. Only the host side has to stop.
+	 */
+	if (centauri_wifi_stalled(c) && !centauri_can_restart(c)) {
+		centauri_awdl_suspend(wifi->awdl);
+		cancel_scan(wifi);
+		mutex_lock(&wifi->lock);
+		wifi->wowlan_armed = false;
+		wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
+		alpha_pause_host(wifi);
+		mutex_unlock(&wifi->lock);
+		return 0;
+	}
 
 	/* Refuse before AWDL is stopped, so a refused sleep keeps its session. */
 	mutex_lock(&wifi->lock);
@@ -6342,18 +6375,7 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	wifi->wowlan_sleep = wifi->connected;
 	wifi->wowlan_sleep_trigger = wifi->connected ? wifi->wowlan_armed_trigger :
 						       CEN_WOWLAN_NONE;
-	mutex_lock(&wifi->fwlog_lock);
-	WRITE_ONCE(wifi->transport_paused, true);
-	mutex_unlock(&wifi->fwlog_lock);
-	mutex_unlock(&wifi->lock);
-	netif_tx_disable(wifi->netdev);
-	cancel_work_sync(&wifi->scan_work);
-	cancel_work_sync(&wifi->connect_work);
-	cancel_delayed_work_sync(&wifi->link_work);
-	cancel_delayed_work_sync(&wifi->ps_work);
-	atomic_set(&wifi->ps_pending, 0);
-
-	mutex_lock(&wifi->lock);
+	alpha_pause_host(wifi);
 	ret = alpha_host_power(wifi, true, &host_posted);
 	if (!ret || (host_posted && ret != -EREMOTEIO))
 		wifi->host_sleep_sent = true;

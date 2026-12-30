@@ -157,6 +157,53 @@ static void centauri_suspend_precheck_unwedged_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, f->c->recover_deferred);
 }
 
+/* A sleep with a firmware that stays stopped goes ahead without a handshake, and wakes. */
+static void centauri_expect_stopped_sleep(struct kunit *test, struct centauri_pm_fixture *f)
+{
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_stalled(f->c));
+	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), 0);
+	KUNIT_EXPECT_TRUE(test, f->wifi->transport_paused);
+	KUNIT_EXPECT_FALSE(test, f->wifi->host_sleep_sent);
+	KUNIT_EXPECT_FALSE(test, f->wifi->transport_sleep_sent);
+	KUNIT_EXPECT_FALSE(test, f->wifi->wowlan_sleep);
+	KUNIT_EXPECT_FALSE(test, f->c->recover_deferred);
+
+	KUNIT_EXPECT_EQ(test, centauri_wifi_resume(f->c), 0);
+	KUNIT_EXPECT_FALSE(test, f->wifi->transport_paused);
+	KUNIT_EXPECT_FALSE(test, f->c->recover_deferred);
+}
+
+static void centauri_suspend_after_restart_limit_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+
+	f->wifi->configured = true;
+	f->bar[2] = 3;
+	f->bar[3] = 2;
+
+	/* The restart limit is reached: every later sleep works, not only the first. */
+	f->c->recover_gave_up = true;
+	centauri_expect_stopped_sleep(test, f);
+	centauri_expect_stopped_sleep(test, f);
+
+	/* The last wake failed, which left the transport paused. */
+	f->wifi->pm_failed = true;
+	f->wifi->transport_paused = true;
+	centauri_expect_stopped_sleep(test, f);
+
+	/* Alpha still in its running stage, but it no longer takes commands. */
+	f->bar[2] = 2;
+	put_unaligned_le16(1, f->context + 2);
+	centauri_expect_stopped_sleep(test, f);
+
+	/* No warm reset described: the first stop is already final. */
+	f->c->recover_gave_up = false;
+	f->c->warm_reset = false;
+	f->bar[2] = 3;
+	put_unaligned_le16(0, f->context + 2);
+	centauri_expect_stopped_sleep(test, f);
+}
+
 static void centauri_suspend_host_power_fail_unwind_test(struct kunit *test)
 {
 	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
@@ -1708,6 +1755,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_connect_roam_state_test),
 	KUNIT_CASE(centauri_deauth_request_check_test),
 	KUNIT_CASE(centauri_suspend_precheck_unwedged_test),
+	KUNIT_CASE(centauri_suspend_after_restart_limit_test),
 	KUNIT_CASE(centauri_suspend_host_power_fail_unwind_test),
 #ifdef CONFIG_PM
 	KUNIT_CASE(centauri_wowlan_preflight_test),
