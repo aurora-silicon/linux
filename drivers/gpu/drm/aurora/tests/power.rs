@@ -3100,4 +3100,61 @@ mod suite {
         eqs!(clpc.on_publish(near_max) => None);
         eqs!(clpc.steady_until() => Some(u64::MAX));
     }
+
+    #[test]
+    fn test_skip_non_firmware_clpc_busy_clear_rearms_post_s2idle() {
+        use power::{
+            sksm_clpc_next_check, sksm_clpc_schedule, sksm_clpc_steady_until,
+            ClassicPowerSchedule as S, ClpcBusyAction as A, ClpcBusyShare,
+            CLPC_BUSY_WINDOW_NS as WIN, SKSM_CLPC_KEEPALIVE_NS as KEEPALIVE,
+        };
+        const T0: u64 = 10_000_000_000;
+        const MS: u64 = 1_000_000;
+        const KEEPALIVE_MS: u32 = (KEEPALIVE / MS) as u32;
+
+        /* 1. Active GPU enters s2idle (`PrepareAction::SkipNonFirmware`): `CLOCK_MONOTONIC`
+         *    pauses during sleep, so the first post-s2idle publish can occur only a few ms after
+         *    `T0` (still `< pre_sleep_steady`). Clearing `clpc_busy`, `sksm_clpc_deadline_ns`,
+         *    and `classic_power_steady` ensures the first publish does not hit the steady fast
+         *    path and immediately starts a fresh busy window and re-arms the power worker. */
+        let mut s = ClpcBusyShare::new();
+        eqs!(s.on_publish(T0) => None);
+        let next = sksm_clpc_next_check(s.next_check(T0), true);
+        let (sched, mut deadline) = sksm_clpc_schedule(None, T0, next, false);
+        eqs!(sched => S::ArmMs(KEEPALIVE_MS), deadline => Some(T0 + KEEPALIVE));
+        let mut steady = sksm_clpc_steady_until(s.steady_until(), deadline.is_some());
+        eqs!(steady => T0 + WIN);
+
+        /* Mirror `clear_clpc_busy_for_sleep()` / `sksm_clpc_busy_clear()` on SkipNonFirmware. */
+        s.clear_active();
+        deadline = None;
+        steady = 0;
+        eqs!(s.steady_until() => None, s.next_check(T0) => None, steady => 0);
+
+        /* Resume from s2idle 5 ms later in monotonic time: must miss fast path and re-arm. */
+        let t_resume = T0 + 5 * MS;
+        checks!(t_resume >= steady);
+        eqs!(s.on_publish(t_resume) => None);
+        let next_post = sksm_clpc_next_check(s.next_check(t_resume), true);
+        let (sched_post, deadline_post) = sksm_clpc_schedule(deadline, t_resume, next_post, false);
+        eqs!(
+            sched_post => S::ArmMs(KEEPALIVE_MS),
+            deadline_post => Some(t_resume + KEEPALIVE),
+            sksm_clpc_steady_until(s.steady_until(), deadline_post.is_some()) => t_resume + WIN,
+        );
+
+        /* 2. Pre-s2idle `below_top` state is also cleared so post-s2idle accounting starts clean
+         *    rather than carrying stale pre-sleep window history across suspend. */
+        let mut low = ClpcBusyShare::new();
+        eqs!(low.on_publish(T0) => None);
+        eqs!(low.on_drain(T0 + 5 * MS) => None);
+        eqs!(low.on_publish(T0 + 100 * MS) => None);
+        eqs!(low.on_drain(T0 + 105 * MS) => None);
+        eqs!(low.on_service(T0 + WIN, false) => Some(A::Set(50)));
+        eqs!(low.steady_until() => None);
+        low.clear_active();
+        let t_post = T0 + WIN + 10 * MS;
+        eqs!(low.on_publish(t_post) => None);
+        eqs!(low.steady_until() => Some(t_post + WIN));
+    }
 }

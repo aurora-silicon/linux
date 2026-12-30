@@ -579,6 +579,18 @@ impl Firmware {
         }
     }
 
+    fn clear_clpc_busy_for_sleep(&self) {
+        if self.spec.is_classic() {
+            shim::delayed_work_cancel(self.classic_power_work());
+            let mut p = self.classic_power.lock();
+            let _ = self.feed.take_clpc_exec();
+            p.clpc_busy.clear_active();
+            self.classic_power_steady.store(0, Ordering::Release);
+        } else {
+            self.sksm_clpc_busy_clear();
+        }
+    }
+
     fn stage_a_pause_workers(&self) {
         shim::delayed_work_cancel(load_ptr(&self.progress_watchdog));
         shim::hrtimer_cancel(load_ptr(&self.tier3_recheck_timer));
@@ -592,20 +604,12 @@ impl Firmware {
             shim::work_disable(load_ptr(&self.classic_doorbell_work));
             self.classic_doorbell_retry_mask.store(0, Ordering::Release);
         }
-        shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
+        self.clear_clpc_busy_for_sleep();
         if self.spec.is_classic() {
-            {
-                let mut p = self.classic_power.lock();
-                let _ = self.feed.take_clpc_exec();
-                p.clpc_busy.clear_active();
-                self.classic_power_steady.store(0, Ordering::Release);
-            }
             shim::work_disable(load_ptr(&self.feed_work));
             let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
-        } else {
-            self.sksm_clpc_busy_clear();
         }
         self.force_clear_pmp_gpu_busy();
         let ctx = self.clpc_ctx.lock().clone();
@@ -718,8 +722,7 @@ impl Firmware {
                     self.stage_c_drain()?;
                     self.s2idle_paused.store(true, Ordering::Release);
                 }
-                shim::delayed_work_cancel(self.classic_power_work());
-                self.classic_power.lock().sksm_clpc_deadline_ns = None;
+                self.clear_clpc_busy_for_sleep();
                 let ctx = self.clpc_ctx.lock().clone();
                 if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
                 Ok(())
