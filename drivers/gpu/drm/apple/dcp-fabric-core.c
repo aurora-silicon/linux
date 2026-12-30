@@ -140,7 +140,9 @@ unsigned int dcp_fabric_score(const struct dcp_fabric_pipeline *pipeline,
 	       (!policy->dual_stream && !policy->follow && !policy->hybrid_first &&
 		pipeline->has_fixed ? 100 : 0) +
 	       /* Asking for this one back costs a display its fast mode. */
-	       (pipeline->lent_active ? 200 : 0);
+	       (pipeline->lent_active ? 200 : 0) +
+	       /* Kept for its pair's fast modes while another one is free. */
+	       (pipeline->secondary ? 150 : 0);
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_score);
 

@@ -2271,6 +2271,14 @@ VISIBLE_IF_KUNIT void dcp_swap_watchdog(struct work_struct *work)
 		dev_warn(dcp->dev, "adaptive swap timed out, restoring fixed refresh\n");
 	}
 	dev_warn(dcp->dev, "swap not completed, retraining the display\n");
+	/*
+	 * A swap can time out once with nothing wrong with the pair, as when
+	 * an HDMI sink drops HPD under it while waking from standby. Only a
+	 * pair whose retrains all ran out without a swap completing is given up.
+	 */
+	if (READ_ONCE(dcp->peer_frames.active) &&
+	    dcp->swap_watchdog_retrains >= DCP_SWAP_WATCHDOG_RETRAINS)
+		dcp_peer_give_up(dcp, -ETIMEDOUT);
 	dcp_mode_invalidate(&dcp->mode_state);
 	dcp_indicator_swap_abort(dcp);
 	dcp_drm_crtc_vblank(dcp->crtc);
@@ -5392,6 +5400,7 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		dev_info(dcp->dev, "pair stopped before the HPD low\n");
 
 	disconnected_hpd_event(dcp->connector);
+	dcp_peer_display_left_v27(dcp);
 
 	/*
 	 * Userspace has been told. Without a DRM master to act on it, make
@@ -11503,6 +11512,31 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
+	/*
+	 * A 27.2 external engine whose device tree names its dual-pipe peer
+	 * (apple,dual-pipe-peer) drives modes past one engine's pixel clock
+	 * limit with that peer, as macOS pairs them.
+	 */
+	if (fw_compat == DCP_FIRMWARE_V_27_0) {
+		struct device_node *peer;
+		int self_id, peer_id;
+
+		peer = of_parse_phandle(dev->of_node, "apple,dual-pipe-peer", 0);
+		if (peer) {
+			self_id = of_alias_get_id(dev->of_node, "dcpext");
+			peer_id = of_alias_get_id(peer, "dcpext");
+			of_node_put(peer);
+			if (self_id >= 0 && self_id <= U8_MAX &&
+			    peer_id >= 0 && peer_id <= U8_MAX) {
+				dcp->peer_fixed = true;
+				dcp->peer_self_id = self_id;
+				dcp->peer_fixed_id = peer_id;
+				dcp->hw.v27_dual_pipe_peer = true;
+			} else {
+				dev_warn(dev, "apple,dual-pipe-peer without dcpext aliases: no dual pipe\n");
+			}
+		}
+	}
 	dcp_set_xrgb_alpha(dcp, fw_compat);
 	/* Without a static layout the stop needs a device tree power layout. */
 	if (dcp->hw.s2r && !dcp->hw.s2r_layout &&

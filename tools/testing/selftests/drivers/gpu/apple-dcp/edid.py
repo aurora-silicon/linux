@@ -1643,7 +1643,10 @@ static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *dcp) { (void)d
 static void iomfb_present_lost(struct apple_dcp *dcp, bool keep) { (void)dcp; (void)keep; }
 static void dcp_fabric_pmp_idle(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_peer_unplug_v27(struct apple_dcp *dcp) { (void)dcp; return 0; }
-static void disconnected_hpd_event(void *conn) { (void)conn; }
+static unsigned hpd_low_events;
+static void disconnected_hpd_event(void *conn) { (void)conn; hpd_low_events++; }
+/* The pair's give-up ends with the display, after userspace was told. */
+static void dcp_peer_display_left_v27(struct apple_dcp *dcp) { (void)dcp; assert(hpd_low_events); }
 static void apple_connector_queue_release_crtc(void *conn) { (void)conn; }
 static void av_service_disconnect(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_t8132_hpd_low(struct apple_dcp *dcp, u32 port) { (void)dcp; (void)port; }

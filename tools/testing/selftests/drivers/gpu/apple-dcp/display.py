@@ -1428,8 +1428,13 @@ struct apple_dcp {
     unsigned swap_watchdog_retrains;
     void *crtc,*connector,*dev;
     int hpd_mutex;u64 typec_unplugs;
+    struct {bool active;} peer_frames;
 };
-static unsigned scheduled,cancelled,vblanks,hotplugs,unarmed,rejected,ind_aborts;
+#define ETIMEDOUT 110
+static unsigned scheduled,cancelled,vblanks,hotplugs,unarmed,rejected,ind_aborts,peer_give_ups;
+/* A paired display that missed a swap gives its pair up; one engine is left. */
+static void dcp_peer_give_up(struct apple_dcp *d,int err)
+{assert(d->peer_frames.active && err==-ETIMEDOUT);peer_give_ups++;}
 static bool allow_retire=true;
 static void dcp_indicator_swap_abort(struct apple_dcp *d) {(void)d;ind_aborts++;}
 static bool iomfb_retire_dropped_present_h17p(struct apple_dcp *d,u64 *attachment) {*attachment=d->typec_unplugs;return allow_retire;}
@@ -1464,6 +1469,7 @@ int main(void) {
     dcp_swap_watchdog(&d.swap_watchdog_wq.work);
     assert(d.vrr_failed && !d.vrr_enabled && !state.present_pending);
     assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1 && ind_aborts);
+    assert(!peer_give_ups);
     assert(!dcp_desktop_present_complete(&d,43));
     /* A late completion cannot finish the new fixed-refresh present. */
     state.present_id=44;state.present_pending=true;
@@ -1509,6 +1515,18 @@ int main(void) {
     dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     d.fw_compat=DCP_FIRMWARE_V_13_5;d.main_display=false;
     dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    /* A paired display that misses one swap keeps its pair and retrains. */
+    d.fw_compat=DCP_FIRMWARE_V_13_5;d.main_display=true;d.mode_state.valid=true;
+    d.swap_watchdog_retrains=0;d.peer_frames.active=true;
+    state.takeover_adopted=false;state.present_pending=true;state.present_id=46;
+    jiffies=d.swap_watchdog_deadline;hp=hotplugs;
+    dcp_swap_watchdog(&d.swap_watchdog_wq.work);
+    assert(!peer_give_ups && !d.mode_state.valid && hotplugs==hp+1);
+    /* Once its retrains ran out, the pair is given up. */
+    d.mode_state.valid=true;d.swap_watchdog_retrains=DCP_SWAP_WATCHDOG_RETRAINS;
+    state.present_pending=true;state.present_id=47;hp=hotplugs;
+    dcp_swap_watchdog(&d.swap_watchdog_wq.work);
+    assert(peer_give_ups==1 && !d.mode_state.valid && hotplugs==hp);
     return 0;
 }
 '''

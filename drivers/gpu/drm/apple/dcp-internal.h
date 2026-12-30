@@ -978,6 +978,19 @@ struct apple_dcp {
 	struct dcp_peer_tiling peer_tiling;
 	bool peer_unbinding;
 	/*
+	 * apple,dual-pipe-peer, read at probe: this engine pairs only with the
+	 * dcpext numbered peer_fixed_id; peer_self_id is its own dcpext number.
+	 */
+	bool peer_fixed;
+	u8 peer_self_id;
+	u8 peer_fixed_id;
+	/*
+	 * A paired mode set on this fixed pair failed: single-engine modes
+	 * until the display leaves (dcp_peer_display_left_v27(),
+	 * dcp_peer_route_left_v27()). Written under dcp_peer_lock.
+	 */
+	bool peer_given_up;
+	/*
 	 * T6050: the platform limit left this display no pair when last
 	 * evaluated (dcp_peer_hints_v27(), dcp_peer_limit_update_v27()). Under
 	 * dcp_peer_lock.

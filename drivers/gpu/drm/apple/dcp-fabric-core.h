@@ -54,6 +54,8 @@ struct dcp_fabric_pipeline {
 	bool lent;
 	/* ... which shows such a mode now */
 	bool lent_active;
+	/* the second engine of a fixed pair (dcpext2/3): taken last */
+	bool secondary;
 	bool tunnel_held;
 	enum dcp_fabric_presence_state presence;
 	bool terminal;

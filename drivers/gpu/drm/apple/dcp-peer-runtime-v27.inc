@@ -58,6 +58,8 @@ static int dcp_peer_prepare_v27(struct apple_dcp *dcp, struct apple_dcp *peer, u
 
 static void dcp_peer_finish_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
 {
+	struct iomfb_set_matrix_req mat = { .location = 9 };
+	u32 identity = 0x10000;
 	u8 config[0x84] = {};
 	__le32 zero = 0, tile[2] = {};
 
@@ -69,6 +71,16 @@ static void dcp_peer_finish_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
 	    !dcp_peer_param_v27(dcp, peer, 6, 1, dcp->output_hdr ? 0x20000 : 0x10000))
 		dev_info(dcp->dev, "paired engines report %ux%u each\n",
 			 le32_to_cpu(tile[0]), le32_to_cpu(tile[1]));
+	/*
+	 * The colour matrix the CRTC already has (dcp_peer_color_v27() mirrors
+	 * only a change): the engine that joins the pair starts from the
+	 * firmware's identity, and its half would show without it. With the
+	 * identity brightness correction after it, as every matrix update.
+	 */
+	dcp_ctm_to_fw(mat.matrix, dcp->ctm_active ? &dcp->ctm_cached : NULL);
+	if (dcp_peer_both_v27(dcp, peer, "A423", &mat, sizeof(mat), NULL, 4, true) ||
+	    dcp_peer_both_v27(dcp, peer, "A428", &identity, sizeof(identity), NULL, 4, false))
+		dev_warn(dcp->dev, "paired colour matrix not applied\n");
 }
 
 /*
@@ -340,7 +352,9 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 					     phys->hdisplay,
 					     phys->vdisplay,
 					     drm_mode_vrefresh(phys),
-					     dcp->peer_recalled ? "recalled" : "platform limit",
+					     dcp->peer_recalled ? "recalled" :
+					     READ_ONCE(dcp->peer_given_up) ? "the pair failed" :
+					     "platform limit",
 					     displays, engines);
 			return -EINVAL;
 		}

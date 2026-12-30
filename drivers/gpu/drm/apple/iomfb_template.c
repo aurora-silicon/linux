@@ -5421,6 +5421,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (paired && READ_ONCE(cookie->status)) {
 		ret = (int)READ_ONCE(cookie->status);
 		dev_err_ratelimited(dcp->dev, "paired mode set failed: %d\n", ret);
+		dcp_peer_give_up(dcp, ret);
 		kref_put(&cookie->refcount, release_wait_cookie);
 		return ret;
 	}
