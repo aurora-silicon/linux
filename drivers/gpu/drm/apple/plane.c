@@ -447,6 +447,26 @@ static int apple_plane_scaled_viewport(struct apple_dcp *target,
 	return 0;
 }
 
+static u32 apple_plane_format_bpp(const struct drm_format_info *fmt)
+{
+	u32 total_bits = 0;
+
+	if (!fmt || !fmt->num_planes)
+		return DCP_SCALE_MIN_RGB_BPP;
+	for (u32 i = 0; i < fmt->num_planes; i++) {
+		u32 bw = drm_format_info_block_width(fmt, i);
+		u32 bh = drm_format_info_block_height(fmt, i);
+		u32 div = bw * bh;
+
+		if (i)
+			div *= fmt->hsub * fmt->vsub;
+		if (!div)
+			return DCP_SCALE_MAX_RGB_BPP;
+		total_bits += DIV_ROUND_UP(fmt->char_per_block[i] * 8U, div);
+	}
+	return max(DIV_ROUND_UP(total_bits, 8U), 1U);
+}
+
 static int apple_plane_check_scaled(struct apple_dcp *target,
 				    struct drm_plane_state *new_plane_state,
 				    const struct drm_crtc_state *crtc_state,
@@ -455,6 +475,9 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 	struct apple_plane_state *apple_state = to_apple_plane_state(new_plane_state);
 	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
 	struct dcp_scale_limits lim = dcp_scale_limits_for_mode(target, phys);
+	u32 bpp = apple_plane_format_bpp(new_plane_state->fb ?
+					 new_plane_state->fb->format : NULL);
+	u32 phys_clock = phys->clock > 0 ? phys->clock : 0;
 	struct drm_rect src;
 	unsigned int scaling_mode =
 		dcp_commit_scaling_mode(target, new_plane_state->crtc, commit);
@@ -490,6 +513,10 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 					 phys->hdisplay, phys->vdisplay, &lim);
 	if (ret)
 		return ret;
+	ret = dcp_scale_validate_hw_bw(&src_rect, &phys_dst, bpp,
+				       phys_clock, phys->htotal, &lim);
+	if (ret)
+		return ret;
 
 	/* A plane that fits without underscan is then fitted inside the borders. */
 	if (apple_commit_underscan(target, new_plane_state->crtc, commit,
@@ -512,6 +539,10 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 				       phys->hdisplay, phys->vdisplay);
 		ret = dcp_scale_validate_hw_rect(&src_rect, &phys_dst,
 						 phys->hdisplay, phys->vdisplay, &lim);
+		if (ret)
+			return ret;
+		ret = dcp_scale_validate_hw_bw(&src_rect, &phys_dst, bpp,
+					       phys_clock, phys->htotal, &lim);
 		if (ret)
 			return ret;
 	}
@@ -694,6 +725,21 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	if ((u64)dst_w > (u64)src_w * 4 || (u64)dst_h > (u64)src_h * 4 ||
 	    (u64)src_w > (u64)dst_w * 2 || (u64)src_h > (u64)dst_h * 2)
 		return -ERANGE;
+
+	if (target && dcp_scaling_supported(target) &&
+	    (src_w != dst_w || src_h != dst_h)) {
+		const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
+		struct dcp_scale_limits lim = dcp_scale_limits_for_mode(target, phys);
+		struct dcp_rect src_rect = { .w = src_w, .h = src_h };
+		struct dcp_rect dst_rect = { .w = dst_w, .h = dst_h };
+		u32 bpp = apple_plane_format_bpp(fb ? fb->format : NULL);
+
+		ret = dcp_scale_validate_hw_bw(&src_rect, &dst_rect, bpp,
+					       phys->clock > 0 ? phys->clock : 0,
+					       phys->htotal, &lim);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }

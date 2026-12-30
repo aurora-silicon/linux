@@ -310,6 +310,8 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
 }
 '''
             prefix += block(plane, 'static int apple_plane_map_scaled(') + '\n'
+        if 'static u32 apple_plane_format_bpp(' in plane:
+            prefix += block(plane, 'static u32 apple_plane_format_bpp(') + '\n'
         prefix += block(plane, 'static int apple_plane_check_scaled(') + '\n'
     else:
         prefix += '#define HAS_HW_SCALING 0\n'

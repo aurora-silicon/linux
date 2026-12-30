@@ -3904,6 +3904,112 @@ static void parser_scaling_mode_property(struct kunit *test)
 			DRM_MODE_SCALE_NONE);
 }
 
+static void parser_scaled_mode_bandwidth(struct kunit *test)
+{
+	struct device *kdev = drm_kunit_helper_alloc_device(test);
+	struct drm_device *drm;
+	struct platform_device *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *aconn = kunit_kzalloc(test, sizeof(*aconn), GFP_KERNEL);
+	struct dcp_display_mode *modes = kunit_kcalloc(test, 2, sizeof(*modes), GFP_KERNEL);
+	struct drm_property fake_prop = {};
+	struct drm_display_mode *pref120, *pref60, *m, *tmp;
+	struct drm_display_mode m5040_120 = {}, m5040_240 = {}, m4032_120 = {}, m240 = {};
+	bool saw_5040_120 = false, saw_5040_60 = false, saw_4032_120 = false;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, kdev);
+	drm = __drm_kunit_helper_alloc_drm_device(test, kdev, sizeof(*drm), 0,
+						  DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, aconn);
+	KUNIT_ASSERT_NOT_NULL(test, modes);
+
+	parser_modes_init(dcp);
+	mutex_init(&dcp->dcpavserv.lock);
+	mutex_init(&dcp->hpd_mutex);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->iomfb_template_pq = true;
+	dcp->modes_admitted = true;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->connector = aconn;
+
+	/* J704 14" M5 panel timings: 3024x1964 @ 120 Hz and 60 Hz. */
+	modes[0].mode = (struct drm_display_mode){
+		.clock = 804560,
+		.hdisplay = 3024, .hsync_start = 3032,
+		.hsync_end = 3064, .htotal = 3104,
+		.vdisplay = 1964, .vsync_start = 2066,
+		.vsync_end = 2074, .vtotal = 2160,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	};
+	modes[1].mode = modes[0].mode;
+	modes[1].mode.clock = 402280;
+	modes[1].mode.type = DRM_MODE_TYPE_DRIVER;
+	dcp->modes = modes;
+	dcp->nr_modes = 2;
+
+	platform_set_drvdata(pdev, dcp);
+	aconn->dcp = pdev;
+	aconn->base.dev = drm;
+	aconn->base.connector_type = DRM_MODE_CONNECTOR_eDP;
+	aconn->base.scaling_mode_property = &fake_prop;
+	aconn->scaling_mode = DRM_MODE_SCALE_ASPECT;
+	INIT_LIST_HEAD(&aconn->base.probed_modes);
+
+	pref120 = drm_mode_duplicate(drm, &modes[0].mode);
+	pref60 = drm_mode_duplicate(drm, &modes[1].mode);
+	KUNIT_ASSERT_NOT_NULL(test, pref120);
+	KUNIT_ASSERT_NOT_NULL(test, pref60);
+
+	mutex_lock(&drm->mode_config.mutex);
+	drm_mode_probed_add(&aconn->base, pref120);
+	drm_mode_probed_add(&aconn->base, pref60);
+
+	/*
+	 * On FW 27 (FP16 primary, 8 Bpp): 120 Hz synthesizes 3 steps (up to
+	 * 4032x2620) and omits 4536x2948/5040x3272, while 60 Hz keeps all 5.
+	 */
+	KUNIT_EXPECT_EQ(test, dcp_add_scaled_modes(&aconn->base), 8);
+	list_for_each_entry(m, &aconn->base.probed_modes, head) {
+		int hz = drm_mode_vrefresh(m);
+
+		if (m->hdisplay == 5040 && m->vdisplay == 3272 && hz == 120)
+			saw_5040_120 = true;
+		if (m->hdisplay == 5040 && m->vdisplay == 3272 && hz == 60)
+			saw_5040_60 = true;
+		if (m->hdisplay == 4032 && m->vdisplay == 2620 && hz == 120)
+			saw_4032_120 = true;
+	}
+	KUNIT_EXPECT_FALSE(test, saw_5040_120);
+	KUNIT_EXPECT_TRUE(test, saw_5040_60);
+	KUNIT_EXPECT_TRUE(test, saw_4032_120);
+
+	/*
+	 * dcp_mode_valid() still permits an explicit 5040x3272@120 mode
+	 * (8.71 GB/s in 4 Bpp RGB; plane atomic_check rejects 8 Bpp FP16),
+	 * while rejecting a 240 Hz timing whose 5040x3272 exceeds GP-0 BW
+	 * even at 4 Bpp (17.4 GB/s).
+	 */
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&m4032_120, &modes[0].mode, 4032, 2620));
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&m5040_120, &modes[0].mode, 5040, 3272));
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &m4032_120), MODE_OK);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &m5040_120), MODE_OK);
+
+	m240 = modes[0].mode;
+	m240.clock = 1609120;
+	modes[1].mode = m240;
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&m5040_240, &m240, 5040, 3272));
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &m5040_240), MODE_BAD);
+
+	list_for_each_entry_safe(m, tmp, &aconn->base.probed_modes, head) {
+		list_del(&m->head);
+		drm_mode_destroy(drm, m);
+	}
+	mutex_unlock(&drm->mode_config.mutex);
+}
+
 static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_internal_v27_only_120hz),
 	KUNIT_CASE(parser_panel_of_dimensions),
@@ -3971,6 +4077,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
 	KUNIT_CASE(parser_scaling_mode_property),
+	KUNIT_CASE(parser_scaled_mode_bandwidth),
 	{}
 };
 

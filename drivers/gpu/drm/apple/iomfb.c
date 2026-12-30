@@ -5882,9 +5882,11 @@ int dcp_add_scaled_modes(struct drm_connector *connector)
 		int vrefresh = drm_mode_vrefresh(base);
 		unsigned int n;
 
-		n = dcp_scale_synth_hidpi_dims(base->hdisplay, base->vdisplay,
-					       scaling_mode, &lim, dims,
-					       ARRAY_SIZE(dims));
+		n = dcp_scale_synth_hidpi_dims_bw(base->hdisplay, base->vdisplay,
+						  base->clock > 0 ? base->clock : 0,
+						  base->htotal, scaling_mode,
+						  dcp_scale_primary_max_bpp(dcp),
+						  &lim, dims, ARRAY_SIZE(dims));
 		for (j = 0; j < n; j++) {
 			bool exists = false;
 
@@ -7969,6 +7971,10 @@ bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
 		dst = (struct dcp_rect){ .x = vp.x, .y = vp.y, .w = vp.w, .h = vp.h };
 		if (dcp_scale_validate_hw_rect(&src, &dst, phys->mode.hdisplay,
 					       phys->mode.vdisplay, &lim))
+			continue;
+		if (dcp_scale_validate_hw_bw(&src, &dst, DCP_SCALE_MIN_RGB_BPP,
+					     phys->mode.clock > 0 ? phys->mode.clock : 0,
+					     phys->mode.htotal, &lim))
 			continue;
 		if (!dcp_phys_mode_admissible(dcp, phys))
 			continue;
