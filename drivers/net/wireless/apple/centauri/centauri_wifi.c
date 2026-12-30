@@ -5675,7 +5675,21 @@ int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps 
 		goto failed;
 	}
 	bands_init(wifi);
-	ret = wiphy_register(wifi->wiphy);
+	wifi->wdev.wiphy = wifi->wiphy;
+	wifi->wdev.iftype = NL80211_IFTYPE_STATION;
+	wifi->wdev.netdev = wifi->netdev;
+	wifi->netdev->ieee80211_ptr = &wifi->wdev;
+	wifi->netdev->netdev_ops = &net_ops;
+	wifi->netdev->ethtool_ops = &centauri_ethtool_ops;
+	SET_NETDEV_DEV(wifi->netdev, &c->pdev->dev);
+	strscpy(wifi->netdev->name, "wlan%d", IFNAMSIZ);
+	wifi->netdev->max_mtu = ETH_DATA_LEN;
+	/*
+	 * Userspace cannot add an interface here, and iwd ignores a wiphy that
+	 * it finds without one until it is restarted: announce both together,
+	 * and wait on the firmware only after that.
+	 */
+	ret = wiphy_register_netdev(wifi->wiphy, wifi->netdev);
 	if (ret)
 		goto failed;
 	wifi->registered = true;
@@ -5689,18 +5703,6 @@ int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps 
 	channels_apply(wifi);
 	wiphy_unlock(wifi->wiphy);
 	wifi_hint_country(wifi);
-	wifi->wdev.wiphy = wifi->wiphy;
-	wifi->wdev.iftype = NL80211_IFTYPE_STATION;
-	wifi->wdev.netdev = wifi->netdev;
-	wifi->netdev->ieee80211_ptr = &wifi->wdev;
-	wifi->netdev->netdev_ops = &net_ops;
-	wifi->netdev->ethtool_ops = &centauri_ethtool_ops;
-	SET_NETDEV_DEV(wifi->netdev, &c->pdev->dev);
-	strscpy(wifi->netdev->name, "wlan%d", IFNAMSIZ);
-	wifi->netdev->max_mtu = ETH_DATA_LEN;
-	ret = register_netdev(wifi->netdev);
-	if (ret)
-		goto failed;
 	dev_info(&c->pdev->dev, "cfg80211 interface %s registered\n",
 		 wifi->netdev->name);
 	wifi->data_probe_file = debugfs_create_file("data_probe", 0200, c->debug, wifi, &data_probe_ops);
