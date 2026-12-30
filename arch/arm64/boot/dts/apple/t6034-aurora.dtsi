@@ -302,3 +302,23 @@
 &ane0 {
 	status = "okay";
 };
+
+/*
+ * The JPEG engines' fabric request (pmp_report_jpg, a SOC-DEV-DVFS vote) is
+ * the T6031's: the T6034 report layout has no SOC-DEV-DVFS range, so that
+ * entry refuses its apple,dvfs and both engines would wait on it. Keep them
+ * on their PMGR domain alone, as before the T6031 fabric request.
+ */
+&pmp_report_jpg {
+	status = "disabled";
+};
+
+&jpeg0 {
+	power-domains = <&ps_jpg>;
+	/delete-property/ power-domain-names;
+};
+
+&jpeg1 {
+	power-domains = <&ps_jpg>;
+	/delete-property/ power-domain-names;
+};
