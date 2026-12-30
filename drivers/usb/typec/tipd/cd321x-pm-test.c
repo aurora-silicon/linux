@@ -202,6 +202,33 @@ static void cd321x_healthy_resume_keeps_connection_test(struct kunit *test)
 	}
 }
 
+static void cd321x_snapshot_retry_keeps_host_test(struct kunit *test)
+{
+	struct cd321x_pm_state pm = { };
+	unsigned int i;
+
+	cd321x_pm_prepare(&pm);
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_resume(&pm));
+	for (i = 0; i < CD321X_RESUME_ATTEMPTS; i++) {
+		KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
+		KUNIT_EXPECT_EQ(test, cd321x_pm_retry(&pm, true),
+				i + 1 < CD321X_RESUME_ATTEMPTS);
+		KUNIT_EXPECT_FALSE(test, pm.force_reconnect);
+		KUNIT_EXPECT_FALSE(test, pm.provider_busy);
+		KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
+	}
+
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_event(&pm));
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
+	cd321x_pm_snapshot_ready(&pm);
+	KUNIT_EXPECT_FALSE(test, pm.force_reconnect);
+	/* An apply failure still requires recovery across a read error. */
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_retry(&pm, true));
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_retry(&pm, true));
+	KUNIT_EXPECT_TRUE(test, pm.force_reconnect);
+}
+
 static void cd321x_failed_resume_forces_reconnect_test(struct kunit *test)
 {
 	struct cd321x_pm_state pm = {};
@@ -284,7 +311,7 @@ static void cd321x_link_event_during_final_apply_test(struct kunit *test)
 	/* A queued APPLY must not hide an event with its exhausted read budget. */
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
-	KUNIT_EXPECT_TRUE(test, pm.force_reconnect);
+	KUNIT_EXPECT_FALSE(test, pm.force_reconnect);
 	cd321x_pm_complete(&pm);
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
@@ -767,6 +794,8 @@ static void cd321x_ready_preserves_failure_and_lifecycle_test(struct kunit *test
 	cd321x_pm_init(&pm);
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_activation_ready(&pm));
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_ready(&pm));
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
+	cd321x_pm_snapshot_ready(&pm);
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_retry(&pm, true));
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_retry(&pm, false));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_activation_ready(&pm));
@@ -1204,6 +1233,7 @@ static struct kunit_case cd321x_pm_cases[] = {
 	KUNIT_CASE(cd321x_link_event_suspend_and_rearm_test),
 	KUNIT_CASE(cd321x_link_event_window_refill_test),
 	KUNIT_CASE(cd321x_healthy_resume_keeps_connection_test),
+	KUNIT_CASE(cd321x_snapshot_retry_keeps_host_test),
 	KUNIT_CASE(cd321x_failed_resume_forces_reconnect_test),
 	KUNIT_CASE(cd321x_stale_recovery_keeps_reconnect_test),
 	KUNIT_CASE(cd321x_resume_requires_snapshot_test),
