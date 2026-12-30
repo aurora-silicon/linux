@@ -256,4 +256,6 @@ static inline int hub_port_debounce_be_stable(struct usb_hub *hub,
 
 #if IS_ENABLED(CONFIG_KUNIT)
 unsigned long usb_hub_id_quirks(struct usb_interface *intf);
+bool usb_device_descriptor_changed(const struct usb_device_descriptor *old,
+				   const struct usb_device_descriptor *new);
 #endif

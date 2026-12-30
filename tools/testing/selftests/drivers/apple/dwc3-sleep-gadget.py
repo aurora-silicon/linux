@@ -50,6 +50,7 @@ PREAMBLE = r'''
 static unsigned warns;
 #define dev_warn(...) ((void)warns++)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define container_of(p, type, member) ((type *)((char *)(p) - __builtin_offsetof(type, member)))
 #define spin_lock_irqsave(l, f) ((void)(f = 0), (void)(l))
 #define spin_unlock_irqrestore(l, f) ((void)(f), (void)(l))
@@ -76,6 +77,7 @@ typedef uint32_t u32;
 enum dwc3_err_state { DWC3_ERR_NONE, DWC3_ERR_RECOVERY, DWC3_ERR_UNRECOVERABLE };
 #define DWC3_ERR_RECOVERY_MAX 3
 struct dwc3 {
+    struct { struct device dev; } *xhci;
     struct device *dev;
     struct usb_gadget *gadget;
     void *gadget_driver;
@@ -100,6 +102,7 @@ struct dwc3_apple {
     enum dwc3_apple_state state, sleep_role, sleep_state;
     enum dwc3_apple_sleep_phase sleep_phase;
     enum usb_role sleep_tunnel_role;
+    bool sleep_tunnel_pending;
     int lock, sleep_pm_lock;
     int sleep_stop_ret;
     long long sleep_stop_start, sleep_stop_end;
@@ -107,7 +110,7 @@ struct dwc3_apple {
     bool sleep_deep, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
     bool sleep_role_pending, sleep_stopped, sleep_stay_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
     bool host_only, dt_dis_u3_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
-    bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only, sleep_hibernate;
+    bool sleep_gadget_off, sleep_syscore, sleep_t6050, sleep_xhci_pending, sleep_hibernate, sleep_wakeup;
     unsigned sleep_guid;
     struct work_struct sleep_tunnel_work, sleep_stop_work;
     struct delayed_work sleep_start_work, hub_check;
@@ -134,6 +137,7 @@ static unsigned long wait_for_completion_timeout(struct completion *c, unsigned 
 { (void)c; return t; }
 static long long ktime_ms_delta(long long a, long long b) { return a - b; }
 static void dev_pm_syscore_device(struct device *d, bool on) { (void)d; (void)on; }
+static int device_set_wakeup_enable(struct device *d, bool on) { (void)d; (void)on; return 0; }
 static void device_lock(struct device *d) { assert(!A.lock && !d->locked); d->locked = 1; }
 static void device_unlock(struct device *d) { assert(d->locked); d->locked = 0; }
 static void synchronize_irq(int irq) { (void)irq; }
@@ -256,6 +260,13 @@ static void dwc3_apple_tunnel_done(struct dwc3_apple *a) { (void)a; assert(0); }
 static int dwc3_apple_sleep_kept(struct dwc3_apple *a, bool *k)
 { (void)a; *k = true; return 0; }
 static bool s2idle_stop;
+/* Gadget fixture: no router and no xHCI children. */
+#define dev_info(d, ...) ((void)(d))
+static bool mutex_trylock(int *l) { if (*l) return false; *l = 1; return true; }
+static bool apple_t6050_sleep_described(void) { return false; }
+static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *a) { (void)a; return false; }
+static int dwc3_apple_disk_in_use(struct device *d, void *data)
+{ (void)d; (void)data; assert(0); return 0; }
 static bool dwc3_apple_host_has_devices(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { (void)a; return false; }
 #define APPLE_T6050_USB_SLEEP_RESULT 0
@@ -263,6 +274,8 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step) { (void)a; (vo
 static bool dwc3_apple_t6050_prepare(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_ss_seen(struct dwc3_apple *a) { (void)a; return false; }
 static int apple_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
+static int apple_atcphy_sleep_recover(void *p) { (void)p; return -EOPNOTSUPP; }
+static int apple_t6040_atcphy_sleep_recover(void *p) { (void)p; return -EOPNOTSUPP; }
 static int apple_t6040_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
 static void dwc3_apple_restart_begin(struct dwc3_apple *a) { (void)a; assert(0); }
 static unsigned long dwc3_apple_hub_wake_ports(struct dwc3_apple *a) { (void)a; return 0; }
@@ -321,6 +334,9 @@ int main(void)
     for (int round = 0; round < 3; round++) {
         if (!round) device_role(true);
         assert(!prepare(false, NULL) && suspends == (unsigned)round + 1 &&
+               A.sleep_gadget_off && !hw_pullup_on);
+        /* A repeated prepare without host recovery must leave the gadget suspended. */
+        assert(!dwc3_apple_pm_prepare(&dev) && suspends == (unsigned)round + 1 &&
                A.sleep_gadget_off && !hw_pullup_on);
         finish();
         assert(resumes == (unsigned)round + 1 && !A.sleep_gadget_off &&
@@ -474,7 +490,9 @@ def main():
     for name in ["dwc3_gadget_pullup", "dwc3_err_recovery_work",
                  "dwc3_gadget_suspend", "dwc3_gadget_resume"]:
         program += function(gadget, name)
-    for name in ["dwc3_apple_exit", "dwc3_usb_role_switch_set", "dwc3_apple_sleep_gadget",
+    for name in ["dwc3_apple_exit", "dwc3_apple_phy_sleep_recover",
+                 "dwc3_apple_role_set", "dwc3_usb_role_switch_set",
+                 "dwc3_apple_sleep_gadget",
                  "dwc3_apple_sleep_gadget_off", "dwc3_apple_sleep_gadget_back",
                  "dwc3_apple_sleep_prepare_work", "dwc3_apple_sleep_role",
                  "dwc3_apple_sleep_idle", "dwc3_apple_sleep_start_work",
@@ -482,6 +500,7 @@ def main():
         program += function(apple, name)
     program += TESTS
     mutants = {
+        "reject-gadget-reentry": ("READ_ONCE(appledwc->sleep_xhci_pending)", "true"),
         "idle-before-resume": ("\t\tif (!gadget)\n\t\t\tdwc3_apple_sleep_idle(appledwc, finish, kept);",
                                "\t\tdwc3_apple_sleep_idle(appledwc, finish, kept);"),
         "no-role-after-resume": ("\t\t/* A role change requested during the connect. */\n"

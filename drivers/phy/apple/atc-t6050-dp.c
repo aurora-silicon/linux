@@ -1792,18 +1792,21 @@ int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep ste
 	if (!dp || !dp->combo)
 		return -EOPNOTSUPP;
 	switch (step) {
+	case APPLE_T6050_USB_SLEEP_CHECK:
 	case APPLE_T6050_USB_SLEEP_PREPARE: {
 		guard(mutex)(&dp->lock);
 		if (dp->usb_sleep_down || dp->usb_sleep_reset_tried)
 			return -EBUSY;
-		dp->usb_sleep = false;
+		if (step == APPLE_T6050_USB_SLEEP_PREPARE)
+			dp->usb_sleep = false;
 		if (!of_machine_is_compatible("apple,j714s") || dp->s2idle_frozen ||
 		    dp->faulted || dp->combo_mode != COMBO_USB || !dp->usb_prepared ||
 		    dp->enabled || dp->cio_prepared || !dp->controller_active ||
 		    dp->pipe_tunnel || dp->cio_sleep || dp->cio_usb_kept ||
 		    dp->orientation == TYPEC_ORIENTATION_NONE)
 			return -EBUSY;
-		dp->usb_sleep = true;
+		if (step == APPLE_T6050_USB_SLEEP_PREPARE)
+			dp->usb_sleep = true;
 		return 0;
 	}
 	case APPLE_T6050_USB_SLEEP_ENTER:
