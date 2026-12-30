@@ -1397,6 +1397,9 @@ static const struct apple_isp_hw apple_isp_hw_t8103 = {
 	.scl1 = false,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T8103,
+	.meta_exposure = true,
+	.power_line_freq = true,
+	.sharpness_ctrl = true,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6000 = {
