@@ -2652,6 +2652,145 @@ static void pmgr_ps_t8103_idle_bridge_addr_test(struct kunit *test)
 							  "disp0_fe"),
 			(phys_addr_t)0);
 }
+
+static void pmgr_ps_reapply_idle_bridge_test(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *pmgr, *n_other, *n_nodev, *n_unbound, *n_bound;
+	struct pmgr_ps_test_cs *tree;
+	struct platform_device *unbound_pdev, *bound_pdev;
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	struct of_changeset *cs;
+	u32 *bridge;
+	char name[48];
+	int ret;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	bridge = kunit_kzalloc(test, APPLE_PMGR_T8103_BRIDGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-reapply-bridge-%d", atomic_inc_return(&instance));
+	box = pmgr_ps_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	pmgr = pmgr_ps_test_node(test, cs, box, "power-management");
+	n_other = pmgr_ps_test_node(test, cs, pmgr, "other");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_other, "compatible",
+							   "apple,other"), 0);
+	n_nodev = pmgr_ps_test_node(test, cs, pmgr, "power-controller@360");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_nodev, "compatible",
+							   "apple,pmgr-pwrstate"), 0);
+	n_unbound = pmgr_ps_test_node(test, cs, pmgr, "power-controller@364");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_unbound, "compatible",
+							   "apple,pmgr-pwrstate"), 0);
+	n_bound = pmgr_ps_test_node(test, cs, pmgr, "power-controller@368");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_bound, "compatible",
+							   "apple,t8103-pmgr-pwrstate"), 0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	/* Invalid, missing-device, and unbound-device nodes fail with expected errnos. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_other), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_nodev), -ENODEV);
+
+	unbound_pdev = pmgr_ps_test_probe_pdev(test, n_unbound);
+	KUNIT_ASSERT_NOT_NULL(test, unbound_pdev);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_unbound), -EPROBE_DEFER);
+
+	/* Bind a synthetic PMGR domain directly to apple_pmgr_ps_driver. */
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-reapply",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	ps->genpd.status = GENPD_STATE_ON;
+
+	bound_pdev = platform_device_alloc("kunit-apple-pmgr-reapply", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_NULL(test, bound_pdev);
+	platform_device_set_of_node(bound_pdev, n_bound);
+	ret = device_set_driver_override(&bound_pdev->dev, "kunit-none");
+	ret = ret ?: platform_device_add(bound_pdev);
+	if (ret)
+		platform_device_put(bound_pdev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	device_lock(&bound_pdev->dev);
+	bound_pdev->dev.driver = &apple_pmgr_ps_driver.driver;
+	platform_set_drvdata(bound_pdev, ps);
+	ret = device_bind_driver(&bound_pdev->dev);
+	if (ret)
+		bound_pdev->dev.driver = NULL;
+	device_unlock(&bound_pdev->dev);
+	if (ret)
+		platform_device_unregister(bound_pdev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_chain_unbind,
+							bound_pdev), 0);
+
+	/* Non-Linux-owned domains are refused with -EPERM and never touch bridge MMIO. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	ps->idle_bridge = (void __iomem __force *)bridge;
+	r->val = APPLE_PMGR_PS_ALL_ON;
+	ps->firmware_owned = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EPERM);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	ps->firmware_owned = false;
+
+	ps->inherited_on = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EPERM);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	ps->inherited_on = false;
+
+	ps->auto_managed = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EPERM);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	ps->auto_managed = false;
+
+	/* Linux-owned domain with no mapped idle bridge is a clean no-op. */
+	ps->idle_bridge = NULL;
+	r->nreads = 0;
+	r->nwrites = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), 0);
+	KUNIT_EXPECT_EQ(test, r->nreads, 0U);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* Active domain with mapped bridge re-applies tuning (also with AUTO_ENABLE set). */
+	ps->idle_bridge = (void __iomem __force *)bridge;
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), 0);
+	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	r->nwrites = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), 0);
+	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_EQ(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->writes[1] & APPLE_PMGR_AUTO_ENABLE, 0U);
+
+	/* Off hardware state, read error, and AUTO_ENABLE poll timeout fail closed. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EBUSY);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+
+	r->val = APPLE_PMGR_PS_ALL_ON;
+	r->parent_read_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EIO);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	r->parent_read_error = false;
+
+	r->latched = true;
+	r->nwrites = 0;
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -ETIMEDOUT);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_EQ(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->writes[1] & APPLE_PMGR_AUTO_ENABLE, 0U);
+}
 #endif
 
 static struct kunit_case pmgr_ps_test_cases[] = {
@@ -2709,6 +2848,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_idle_bridge_off_guard_test),
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
 	KUNIT_CASE(pmgr_ps_t8103_idle_bridge_addr_test),
+	KUNIT_CASE(pmgr_ps_reapply_idle_bridge_test),
 #endif
 	{}
 };
