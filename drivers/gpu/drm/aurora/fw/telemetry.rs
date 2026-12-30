@@ -346,9 +346,12 @@ impl AgxStats {
     }
 
     /// Classic reports transitions only. Use the always-on sample until this power
-    /// epoch sees a report, without hiding a malformed or conflicting report.
+    /// epoch sees a report, without hiding a malformed or conflicting report. While
+    /// the GPU is gated, a sample or report from before the power-off does not count.
     pub(crate) fn classic_view(&self, mhz: &[u32], live: u32) -> u32 {
-        if !self.pstate_epoch.has_pstate && mapped_mhz(mhz, live).is_some() {
+        if self.gated || self.pstate_epoch.view & PSTATE_GATED != 0 {
+            self.pstate_epoch.view | PSTATE_GATED
+        } else if !self.pstate_epoch.has_pstate && mapped_mhz(mhz, live).is_some() {
             (PSTATE_VALID << 8) | live
         } else {
             self.pstate_epoch.view

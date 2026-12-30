@@ -506,10 +506,18 @@ mod suite {
         eqs!(classic.classic_snapshot(0, table, 2, None).pstate_status => STATS_UNAVAILABLE);
         eqs!(clock(&classic, 2) => Some((None, 680_000_000)));
 
-        /* Powered up again: no report yet, so the live state counts. */
         let _ = classic.pstate_epoch.end_epoch(true);
         eqs!(clock(&classic, 0) => Some((Some(0), 680_000_000)));
+        /* Gated: neither a stale live sample nor a late report brings the clock back. */
+        eqs!(clock(&classic, 2) => Some((Some(0), 680_000_000)));
+        classic.gate();
+        eqs!(clock(&classic, 2) => Some((Some(0), 680_000_000)));
+        let _ = classic.pstate_epoch.note_record(0, [0x1b, 2, 0, 2], 2);
+        eqs!(clock(&classic, 2) => Some((Some(0), 680_000_000)));
+        eqs!(classic.classic_snapshot(0, table, 2, None).achieved_frequency_hz => 0);
         let _ = classic.pstate_epoch.end_epoch(false);
+        classic.invalidate();
+        /* Powered up again: no report yet, so the live state counts. */
         eqs!(clock(&classic, 2) => Some((Some(680_000_000), 680_000_000)));
 
         /* Window expiry marks utilisation stale while powered. */
