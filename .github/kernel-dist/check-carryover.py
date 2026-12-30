@@ -145,7 +145,7 @@ def patch_ids_for_commits(repo, shas, cache=None):
 
 
 def diff_patch_id(repo, a, b):
-    diff = git(repo, "diff", "--no-ext-diff", a, b).stdout
+    diff = git(repo, "diff-tree", "-p", "--no-ext-diff", a, b).stdout
     if not diff:
         return None
     out = git(repo, "patch-id", "--stable", inp=diff).stdout.decode(errors="replace").strip()
@@ -380,11 +380,8 @@ def check_against_previous(repo, cand, prev_ref, series, allowlist, check_revert
                     reapplied = False
                     if later_commits:
                         t_paths = commit_files(repo, [target_sha])
-                        later_sub = [
-                            lc
-                            for lc in later_commits
-                            if lc
-                            in set(
+                        if t_paths:
+                            later_touched = set(
                                 git(
                                     repo,
                                     "rev-list",
@@ -394,7 +391,9 @@ def check_against_previous(repo, cand, prev_ref, series, allowlist, check_revert
                                     *sorted(t_paths),
                                 ).stdout.decode().splitlines()
                             )
-                        ] if t_paths else []
+                            later_sub = [lc for lc in later_commits if lc in later_touched]
+                        else:
+                            later_sub = []
                         later_pids = set(patch_ids_for_commits(repo, later_sub, pid_cache).values())
                         if len(t_parents) >= 2:
                             merged_pid = diff_patch_id(repo, t_parents[0], target_sha)
