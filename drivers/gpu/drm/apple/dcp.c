@@ -5636,13 +5636,15 @@ MODULE_PARM_DESC(panel_hdr,
 
 /*
  * Whether the firmware interface supports clearing a leftover layer-0 SDR
- * colour curve (see dcp_panel_clear_layer0_curve()).  With an SDR curve left
- * on layer 0, PQ content above about 10 nits renders as full white while
- * software state reads back as expected.
+ * colour curve (see dcp_panel_clear_layer0_curve()).  Only queued pipes
+ * serialise those block calls against swaps (iomfb_uses_queue()); H17G
+ * (T8142) leaves both the clear and v27 EDR scaling unused.  With an SDR
+ * curve left on layer 0, PQ content above about 10 nits renders as full
+ * white while software state reads back as expected.
  */
-static bool dcp_panel_can_clear_curve(const struct apple_dcp *dcp)
+VISIBLE_IF_KUNIT bool dcp_panel_can_clear_curve(struct apple_dcp *dcp)
 {
-	return dcp->v27_methods &&
+	return iomfb_uses_queue(dcp) && dcp->v27_methods &&
 	       dcp->v27_methods[dcpep_v27_get_block_a120].tag[0];
 }
 

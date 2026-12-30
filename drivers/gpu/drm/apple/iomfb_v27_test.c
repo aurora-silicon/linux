@@ -2457,6 +2457,33 @@ static void v27_panel_curve_clear_error_once_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->set_calls, 3U);
 }
 
+/* H17G (T8142) does not run the queued clear path and must not advertise it. */
+static void v27_panel_can_clear_curve_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	KUNIT_EXPECT_TRUE(test, dcp_panel_can_clear_curve(dcp));
+
+	/* T8142 / J704 runs firmware 27.2 with DCP_IOMFB_METHODS_H17G. */
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	KUNIT_EXPECT_FALSE(test, dcp_panel_can_clear_curve(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->panel_curve_checked));
+
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_FALSE(test, dcp_panel_can_clear_curve(dcp));
+
+	dcp->v27_methods = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_panel_can_clear_curve(dcp));
+
+	dcp->fw_compat = DCP_FIRMWARE_M4;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_EXPECT_FALSE(test, dcp_panel_can_clear_curve(dcp));
+}
+
 static void v27_expect_curve(struct kunit *test, const struct v27_panel_curve_wire *w,
 			     unsigned int call, u32 stage, u64 mask, u32 type)
 {
@@ -5563,6 +5590,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
+	KUNIT_CASE(v27_panel_can_clear_curve_test),
 	KUNIT_CASE(v27_pq_curves_set_clear_test),
 	KUNIT_CASE(v27_pq_curves_refused_test),
 	KUNIT_CASE(v27_pq_curves_clear_error_test),
