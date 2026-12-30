@@ -291,8 +291,8 @@ impl M5ThermalState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self, target_mc: Option<i32>, live_budget_mw: u32, fallback_max_mw: u32, power_mw: u32,
-        clamped: bool, cap_mw: u32, profile: M5PowerProfile, temp_mc: Option<i32>, idle: bool,
-        now_ns: u64,
+        clamped: bool, cap_mw: u32, profile: M5PowerProfile, temp_mc: Option<i32>,
+        fans_managed: bool, idle: bool, now_ns: u64,
     ) -> (Option<u32>, Option<M5FanRequest>) {
         let Some(base_target_mc) = (!idle).then_some(target_mc).flatten() else {
             self.last_step_ns = now_ns;
@@ -345,16 +345,20 @@ impl M5ThermalState {
         let fan_start_mc = Self::fan_start_mc(profile, target);
         let fan_release_mc = fan_start_mc.saturating_sub(Self::FAN_RELEASE_HYST_MC);
         let profile_changed = self.fans_active && self.fans_profile != Some(profile);
-        let fan_req = match temp_mc {
-            Some(temp) => match Self::fan_curve_permille(profile, target, temp) {
-                Some(permille) => Some(M5FanRequest { permille, immediate: profile_changed }),
-                None if self.fans_active && (temp < fan_release_mc || profile_changed) => {
-                    Some(M5FanRequest { permille: 0, immediate: true })
-                }
+        let fan_req = if fans_managed {
+            self.fans_active.then_some(M5FanRequest { permille: 0, immediate: true })
+        } else {
+            match temp_mc {
+                Some(temp) => match Self::fan_curve_permille(profile, target, temp) {
+                    Some(permille) => Some(M5FanRequest { permille, immediate: profile_changed }),
+                    None if self.fans_active && (temp < fan_release_mc || profile_changed) => {
+                        Some(M5FanRequest { permille: 0, immediate: true })
+                    }
+                    None => None,
+                },
+                None if self.fans_active => Some(M5FanRequest { permille: 0, immediate: true }),
                 None => None,
-            },
-            None if self.fans_active => Some(M5FanRequest { permille: 0, immediate: true }),
-            None => None,
+            }
         };
         if self.max_mw == 0 {
             self.active = false;
@@ -1078,10 +1082,11 @@ impl Firmware {
             (0, M5PowerProfile::Balanced)
         };
         let temp_mc = target_mc.and_then(|_| m5_hotspot_temp_mc());
+        let fans_managed = target_mc.is_some() && shim::fans_managed();
         let mut st = self.m5_thermal.lock();
         let (pub_budget, fan_req) = st.step(
             target_mc, live_budget, self.spec.max_power_budget, power_mw, clamped, cap_mw, profile,
-            temp_mc, idle, now_ns,
+            temp_mc, fans_managed, idle, now_ns,
         );
         if let Some(budget_mw) = pub_budget { self.publish_m5_power_budget(budget_mw); }
         if let Some(req) = fan_req {
