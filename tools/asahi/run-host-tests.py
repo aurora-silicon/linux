@@ -1155,6 +1155,7 @@ ASAHI_TESTS = {
                                    'ignore-overlap-flag', 'pick-dependent-render',
                                    'keep-recheck-on-stop', 'keep-pmp-floor-on-failure'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    'g15-cluster-layout-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
