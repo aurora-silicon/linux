@@ -127,7 +127,7 @@ typedef uint64_t u64;
 
 /* What apple_connector_atomic_best_encoder() reads of the DRM state. */
 struct drm_crtc { unsigned int index; };
-struct drm_encoder { int unused; };
+struct drm_encoder { u32 possible_crtcs; };
 struct drm_connector { int unused; };
 struct drm_connector_state { struct drm_crtc *crtc; struct drm_encoder *best_encoder; };
 struct drm_atomic_commit { struct drm_connector_state *conn_state; };
@@ -157,8 +157,16 @@ drm_atomic_get_old_connector_state(struct drm_atomic_commit *state, struct drm_c
 }
 static struct apple_dcp a_dcp;
 static void *platform_get_drvdata(struct platform_device *p) { (void)p; return &a_dcp; }
-struct apple_dcp_typec_port { struct apple_connector *connector, *secondary_connector; };
-struct apple_dcp_typec_route { struct apple_dcp_typec_port *port; struct apple_dcp *dcp; };
+struct apple_dcp_typec_port {
+	struct apple_connector *connector, *secondary_connector;
+	struct apple_dcp_typec_route *owner;
+};
+struct apple_dcp_typec_route {
+	struct apple_dcp_typec_port *port;
+	struct apple_dcp *dcp;
+	bool tunnel;
+};
+static bool dcp_typec_fixed_crtcs(void) { return false; }
 static bool dcp_typec_follows_crtc(struct apple_dcp *d) { return d->follows; }
 static bool dcp_typec_ordered_dual_stream(void) { return true; }
 static u32 drm_crtc_mask(struct drm_crtc *c) { return BIT(c->index); }
@@ -420,29 +428,45 @@ static void routed_again(const struct layout *l, unsigned int p)
 static void replace_primary(const struct layout *l, unsigned int p)
 {
 	struct apple_connector primary = {}, secondary = {};
-	struct apple_dcp_typec_port port = { &primary, &secondary };
-	struct apple_dcp dcp = { .follows = true };
-	struct apple_dcp_typec_route route = { &port, &dcp };
+	struct apple_dcp_typec_port port = { .connector = &primary, .secondary_connector = &secondary };
+	struct apple_dcp a = { .follows = true }, b = { .follows = true };
+	struct apple_dcp_typec_route one = { &port, &a, true }, two = { &port, &b, true };
 	struct dcp_fabric_route *first, *second;
 	struct fabric f;
 	u32 surviving, returning;
 
 	setup(&f, l);
+	primary.port_encoder = &f.encoder[p][0];
+	secondary.port_encoder = &f.encoder[p][1];
 	primary.candidate_crtcs = f.probed[p][0];
 	secondary.candidate_crtcs = f.probed[p][1];
+	secondary.port_encoder->possible_crtcs = secondary.candidate_crtcs;
 	first = tunnel(&f, p, 0, false);
+	CHECK(first);
+	a.crtc = &f.crtc[first->pipeline->crtc_index];
+	port.owner = &one;
+	dcp_typec_publish_owner(&one, &primary, true);
+	CHECK(primary.port_encoder->possible_crtcs == primary.candidate_crtcs);
 	second = tunnel(&f, p, 1, false);
-	CHECK(first && second);
+	CHECK(second);
+	b.crtc = &f.crtc[second->pipeline->crtc_index];
+	dcp_typec_publish_owner(&two, &secondary, true);
+	CHECK(primary.port_encoder->possible_crtcs == (primary.candidate_crtcs & ~BIT(2)));
 	release(&f, p, 0);
-	dcp.crtc = &f.crtc[second->pipeline->crtc_index];
-	surviving = dcp_typec_owner_mask(&route, &secondary, true);
+	port.owner = NULL;
+	dcp_typec_set_port_mask(&port, &primary, primary.candidate_crtcs);
+	surviving = secondary.port_encoder->possible_crtcs;
 	CHECK(surviving == BIT(2));
 	CHECK(secondary.candidate_crtcs == (BIT(1) | BIT(2) | BIT(3)));
 	CHECK(tunnel(&f, p, 0, false) == first);
-	dcp.crtc = &f.crtc[first->pipeline->crtc_index];
-	returning = dcp_typec_owner_mask(&route, &primary, true);
-	CHECK((returning & ~surviving) & BIT(1));
-	CHECK(dcp_typec_owner_mask(&route, &primary, false) == primary.candidate_crtcs);
+	port.owner = &one;
+	dcp_typec_publish_owner(&one, &primary, true);
+	returning = primary.port_encoder->possible_crtcs;
+	CHECK(returning == (BIT(1) | BIT(3) | BIT(4)));
+	CHECK(dcp_typec_owner_mask(&one, &primary, false) == primary.candidate_crtcs);
+	release(&f, p, 1);
+	dcp_typec_set_port_mask(&port, &secondary, secondary.candidate_crtcs);
+	CHECK(primary.port_encoder->possible_crtcs == primary.candidate_crtcs);
 	printf("ok %s: port %u keeps CRTC 2 through primary replacement\n", l->name, p);
 }
 
@@ -611,6 +635,7 @@ def build(tmp, name, core, fabric=FABRIC):
     header = re.sub(r'^#include.*\n', '', HEADER, flags=re.M)
     unit = PRE + header + ''.join(function(core, n) for n in NAMES)
     unit += function(fabric, 'dcp_typec_owner_mask')
+    unit += function(fabric, 'dcp_typec_set_port_mask') + function(fabric, 'dcp_typec_publish_owner')
     unit += function(DRV, 'apple_connector_atomic_best_encoder') + CASES
     c = Path(tmp) / (name + '.c')
     binary = Path(tmp) / name
@@ -639,6 +664,11 @@ def main():
         run = build(tmp, 'secondary-can-follow', CORE, old)
         assert run.returncode and 'FAIL line' in run.stderr, 'secondary took the free primary CRTC'
         print('PASS negative control: secondary-can-follow')
+        old = FABRIC.replace('port->secondary_connector->port_encoder->possible_crtcs',
+                             'port->secondary_connector->candidate_crtcs')
+        run = build(tmp, 'ignore-held-secondary', CORE, old)
+        assert run.returncode and 'FAIL line' in run.stderr, 'primary can take the held secondary CRTC'
+        print('PASS negative control: ignore-held-secondary')
         run = build(tmp, 'production', CORE)
         sys.stdout.write(run.stdout)
         sys.stderr.write(run.stderr)

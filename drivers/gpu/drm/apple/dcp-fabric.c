@@ -286,17 +286,37 @@ u32 dcp_typec_owner_mask(struct apple_dcp_typec_route *route,
 	    (tunnel && connector == port->secondary_connector))
 		return owner;
 	if (tunnel && connector == port->connector && port->secondary_connector &&
-	    dcp_typec_ordered_dual_stream())
-		return dcp_fabric_primary_tunnel_mask(connector->candidate_crtcs, owner,
-						      port->secondary_connector->candidate_crtcs);
+	    dcp_typec_ordered_dual_stream()) {
+		u32 held = port->secondary_connector->port_encoder->possible_crtcs;
+
+		return dcp_fabric_primary_tunnel_mask(connector->candidate_crtcs, owner, held);
+	}
 	return connector->candidate_crtcs;
+}
+
+/*
+ * The primary may follow its CRTC, but not onto a held second stream.
+ * Recompute its choices both when the secondary binds and when it leaves;
+ * neither transition has to involve a modeset on the primary.
+ */
+static void dcp_typec_set_port_mask(struct apple_dcp_typec_port *port,
+				    struct apple_connector *connector, u32 mask)
+{
+	struct apple_dcp_typec_route *first = port->owner;
+
+	connector->port_encoder->possible_crtcs = mask;
+	if (connector == port->secondary_connector && first && first->tunnel &&
+	    first->dcp->crtc && port->connector && dcp_typec_ordered_dual_stream())
+		port->connector->port_encoder->possible_crtcs =
+			dcp_typec_owner_mask(first, port->connector, true);
 }
 
 static void dcp_typec_publish_owner(struct apple_dcp_typec_route *route,
 				    struct apple_connector *connector, bool tunnel)
 {
 	if (connector->port_encoder && route->dcp->crtc && !dcp_typec_fixed_crtcs())
-		connector->port_encoder->possible_crtcs = dcp_typec_owner_mask(route, connector, tunnel);
+		dcp_typec_set_port_mask(route->port, connector,
+					dcp_typec_owner_mask(route, connector, tunnel));
 }
 
 /*
@@ -780,8 +800,7 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 
 		/* Unrouted: the port could go to any of its pipelines again. */
 		if (connector->port_encoder && !dcp_typec_fixed_crtcs())
-			connector->port_encoder->possible_crtcs =
-				connector->candidate_crtcs;
+			dcp_typec_set_port_mask(route->port, connector, connector->candidate_crtcs);
 	}
 	if (ended_attachment && dcp->fixed_connector) {
 		apple_connector_set_pipeline(dcp->fixed_connector,

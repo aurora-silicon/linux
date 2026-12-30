@@ -45,6 +45,7 @@ def controls(ROOT):
      /* desktop 26.x hybrid hand-over and dual-pipe state; fw_compat is never desktop here */
      bool peer_starved,typec_narrow,hdmi_yielded;
      struct apple_dcp_typec_route *active_typec_route,*typec_routes;
+     struct { struct { unsigned index; } base; } *crtc;
      struct connector *connector,*fixed_connector;int connector_type,fixed_connector_type;
      struct mux_control *direct_xbar_up; bool external_native, ext_dead; int fw_compat; unsigned long long tb_generation;
      int modes_lock; unsigned long long modes_generation; bool modes_admitted,modes_provisional;
@@ -54,7 +55,8 @@ def controls(ROOT):
      struct apple_dcp_typec_route *tb_event_route;
     ''',1)
     # The hybrid hand-over walks a port's routes; the only route is this port's.
-    actual=actual.replace('struct apple_dcp_typec_port { int link;', 'struct apple_dcp_typec_port { int link,routes; bool typec_yielded;',1)
+    actual=actual.replace('struct apple_dcp_typec_port { int link;',
+        'struct apple_dcp_typec_port { int link,routes; bool typec_yielded; struct connector *connector,*secondary_connector;',1)
     # A port's owner slots are one array, as in production (one per DP IN with fixed
     # CRTCs): the model's owner is slot 0, and the others stay NULL on this port.
     actual=actual.replace('struct apple_dcp_typec_route *owner,*target,', 'union { struct apple_dcp_typec_route *owner; struct apple_dcp_typec_route *slots[DCP_FABRIC_DPIN_MAX]; }; struct apple_dcp_typec_route *target,',1)
@@ -128,6 +130,10 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static bool xbar_idle_unselected;
     static bool dcp_dpxbar_idle_unselected(struct mux_control *m) { (void)m;return xbar_idle_unselected; }
     static bool dcp_typec_fixed_crtcs(void) { return false; }
+    /* Releasing a connector republishes its mask, including a surviving sibling's. */
+    bool dcp_typec_ordered_dual_stream(void);
+    enum { DCP_FIRMWARE_V_12_3 = 1, DCP_FIRMWARE_V_13_5 };
+    #define drm_crtc_mask(c) BIT((c)->index)
     /* Deactivation retires queued DP IN events and drains their work. */
     static int tb_event_cancels;
     static bool cancel_work_sync(int *w) { assert(w==&display.tb_event_work);tb_event_cancels++;return false; }
@@ -154,6 +160,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int __attribute__((unused)) of_property_read_string(void *np,const char *name,const char **out) { (void)np;(void)name;(void)out;return -EINVAL; }
     static void __attribute__((unused)) dcp_bind_connector(struct apple_dcp *d,struct apple_connector *c) { WRITE_ONCE(d->connector,c); }
     '''+''.join(apple_function(ROOT,name) for name in ('apple_connector_invalidate_edid','apple_connector_set_pipeline','dcp_modes_end_typec','dcp_typec_port_busy','dcp_tb_events_retire'))
+    extra+=''.join(apple_function(ROOT,name) for name in (
+        'dcp_typec_follows_crtc','dcp_typec_owner_mask','dcp_typec_set_port_mask'))
     pos=actual.index('static int dcp_typec_route_deactivate(')
     deactivate_body=block(dcp,'static int dcp_typec_route_deactivate(')
     if 'dcp_fabric_hdmi_converter_idle(' in deactivate_body:
