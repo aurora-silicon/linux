@@ -212,6 +212,7 @@ enum ev_kind {
 	EV_DISABLE_MSI,
 	EV_WD_WRITE,
 	EV_SET_PASSIVE,
+	EV_SRPWR_RELEASE,
 	EV_PCI_SAVE,
 	EV_PCI_RESTORE,
 	EV_DETACH,
@@ -320,6 +321,7 @@ static void brcmf_chip_detach(struct brcmf_chip *ci)
 		free(ci);
 }
 static void brcmf_chip_set_passive(struct brcmf_chip *ci) { (void)ci; record(EV_SET_PASSIVE, NULL); }
+static void brcmf_chip_srpwr_release(struct brcmf_chip *ci) { if (ci) record(EV_SRPWR_RELEASE, NULL); }
 static void brcmf_release_module_param(void *s) { (void)s; }
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d, u32 id) { (void)d; (void)id; }
 static u32 brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *d, u32 r) { (void)d; (void)r; return 0; }
@@ -450,6 +452,14 @@ static int find_event(enum ev_kind k)
 	return -1;
 }
 
+static int find_last_event(enum ev_kind k)
+{
+	for (int i = (int)log_n - 1; i >= 0; i--)
+		if (log_ev[i].kind == k)
+			return i;
+	return -1;
+}
+
 static void reset_log(void)
 {
 	log_n = 0;
@@ -498,10 +508,15 @@ static void check_remove(u32 cc_rev, bool has_ci)
 	assert(idx_detach >= 0);
 
 	if (has_ci) {
+		int idx_passive = find_event(EV_SET_PASSIVE);
 		int idx_wd = find_event(EV_WD_WRITE);
-		assert(idx_wd >= 0);
-		assert(idx_msi < idx_wd);
-		assert(idx_wd < idx_detach);
+		int idx_wd_last = find_last_event(EV_WD_WRITE);
+		int idx_rel = find_event(EV_SRPWR_RELEASE);
+		assert(idx_passive >= 0 && idx_wd >= 0 && idx_rel >= 0);
+		assert(idx_msi < idx_passive);
+		assert(idx_passive < idx_wd);
+		assert(idx_wd_last < idx_rel);
+		assert(idx_rel < idx_detach);
 		for (unsigned i = 0; i < log_n; i++) {
 			if (log_ev[i].kind == EV_WD_WRITE) {
 				assert(!log_ev[i].msi_enabled);
@@ -512,6 +527,8 @@ static void check_remove(u32 cc_rev, bool has_ci)
 		}
 	} else {
 		assert(find_event(EV_WD_WRITE) < 0);
+		assert(find_event(EV_SET_PASSIVE) < 0);
+		assert(find_event(EV_SRPWR_RELEASE) < 0);
 	}
 }
 
@@ -558,16 +575,19 @@ static void check_reset(u32 cc_rev)
 	assert(clm_puts == 1 && txcap_puts == 1);
 
 	int idx_msi = find_event(EV_DISABLE_MSI);
+	int idx_passive_pre = find_event(EV_SET_PASSIVE);
 	int idx_wd = find_event(EV_WD_WRITE);
-	int idx_passive = find_event(EV_SET_PASSIVE);
+	int idx_wd_last = find_last_event(EV_WD_WRITE);
+	int idx_passive_post = find_last_event(EV_SET_PASSIVE);
 	int idx_detach = find_event(EV_DETACH);
 	int idx_fw = find_event(EV_FW_REQ);
 
-	assert(idx_msi >= 0 && idx_wd >= 0 && idx_passive >= 0 &&
-	       idx_detach >= 0 && idx_fw >= 0);
-	assert(idx_msi < idx_wd);
-	assert(idx_wd < idx_passive);
-	assert(idx_passive < idx_detach);
+	assert(idx_msi >= 0 && idx_passive_pre >= 0 && idx_wd >= 0 &&
+	       idx_passive_post >= 0 && idx_detach >= 0 && idx_fw >= 0);
+	assert(idx_msi < idx_passive_pre);
+	assert(idx_passive_pre < idx_wd);
+	assert(idx_wd_last < idx_passive_post);
+	assert(idx_passive_post < idx_detach);
 	assert(idx_detach < idx_fw);
 
 	for (unsigned i = 0; i < log_n; i++) {
@@ -884,6 +904,9 @@ def main():
             'remove-irq-after-reset',
             'reset-irq-after-reset',
             'remove-reset-after-detach',
+            'remove-no-passive',
+            'remove-no-srpwr-release',
+            'reset-no-pre-passive',
             'reset-no-passive',
             'setup-no-retry',
             'setup-retry-absent',
@@ -929,9 +952,20 @@ def main():
             '\tbrcmf_detach(&pdev->dev);\n\tbrcmf_pcie_reset_device(devinfo);\n',
             1,
         )
-    elif args.mutation == 'reset-no-passive':
-        assert '\t\tbrcmf_chip_set_passive(devinfo->ci);\n' in pcie_reset
+    elif args.mutation == 'remove-no-passive':
+        assert '\t\tbrcmf_chip_set_passive(devinfo->ci);\n' in pcie_remove
+        pcie_remove = pcie_remove.replace('\t\tbrcmf_chip_set_passive(devinfo->ci);\n', '', 1)
+    elif args.mutation == 'remove-no-srpwr-release':
+        assert '\tbrcmf_chip_srpwr_release(devinfo->ci);\n' in pcie_remove
+        pcie_remove = pcie_remove.replace('\tbrcmf_chip_srpwr_release(devinfo->ci);\n', '', 1)
+    elif args.mutation == 'reset-no-pre-passive':
+        assert pcie_reset.count('\t\tbrcmf_chip_set_passive(devinfo->ci);\n') >= 2
         pcie_reset = pcie_reset.replace('\t\tbrcmf_chip_set_passive(devinfo->ci);\n', '', 1)
+    elif args.mutation == 'reset-no-passive':
+        needle = '\t\tbrcmf_chip_set_passive(devinfo->ci);\n'
+        idx = pcie_reset.rfind(needle)
+        assert idx >= 0
+        pcie_reset = pcie_reset[:idx] + pcie_reset[idx + len(needle):]
     elif args.mutation == 'setup-no-retry':
         old = (
             '\t\t\tif (ret != -ENOMEM && brcmf_pcie_setup_retry(devinfo, bus)) {\n'

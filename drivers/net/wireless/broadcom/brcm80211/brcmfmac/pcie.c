@@ -962,6 +962,7 @@ static int brcmf_pcie_exit_download_state(struct brcmf_pciedev_info *devinfo,
 		brcmf_chip_resetcore(core, 0, 0, 0);
 	}
 
+	brcmf_chip_srpwr_release(devinfo->ci);
 	if (!brcmf_chip_set_active(devinfo->ci, resetintr))
 		return -EIO;
 	return 0;
@@ -2268,10 +2269,14 @@ static int brcmf_pcie_reset(struct device *dev)
 	/*
 	 * Stop the dongle before its host buffers go away, as remove does:
 	 * firmware that is still running DMAs into the RX buffers that
-	 * brcmf_detach() unmaps. Clear any latched mailbox interrupt and
-	 * return the ARM and D11 cores to passive state before reloading
+	 * brcmf_detach() unmaps. Put the chip passive before the watchdog
+	 * reset so ARM is halted and sub-region power domains (srpwr) are
+	 * awake before resetting, then clear any latched mailbox interrupt
+	 * and return the ARM and D11 cores to passive state before reloading
 	 * firmware, matching brcmf_chip_recognition() on initial probe.
 	 */
+	if (devinfo->ci)
+		brcmf_chip_set_passive(devinfo->ci);
 	brcmf_pcie_reset_device(devinfo);
 	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
 	val = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint);
@@ -2295,6 +2300,7 @@ static int brcmf_pcie_reset(struct device *dev)
 	devinfo->skip_reset_vector = false;
 
 	if (READ_ONCE(devinfo->unbinding)) {
+		brcmf_chip_srpwr_release(devinfo->ci);
 		/* Pairs with smp_load_acquire() in brcmf_pcie_pm_prepare(). */
 		smp_store_release(&devinfo->setup_failed, true);
 		wake_up_all(&devinfo->setup_wait);
@@ -2304,6 +2310,7 @@ static int brcmf_pcie_reset(struct device *dev)
 
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
 	if (!fwreq) {
+		brcmf_chip_srpwr_release(devinfo->ci);
 		dev_err(dev, "Failed to prepare FW request\n");
 		/* Pairs with smp_load_acquire() in brcmf_pcie_pm_prepare(). */
 		smp_store_release(&devinfo->setup_failed, true);
@@ -2315,6 +2322,7 @@ static int brcmf_pcie_reset(struct device *dev)
 	reinit_completion(&devinfo->fw_done);
 	err = brcmf_fw_get_firmwares(dev, fwreq, brcmf_pcie_setup);
 	if (err) {
+		brcmf_chip_srpwr_release(devinfo->ci);
 		complete_all(&devinfo->fw_done);
 		dev_err(dev, "Failed to prepare FW request\n");
 		kfree(fwreq);
@@ -3774,9 +3782,14 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	 * Stop the dongle before its host buffers go away. Until the chip is
 	 * reset its firmware keeps running and DMAs received frames into the
 	 * RX buffers that brcmf_detach() unmaps, which the IOMMU reports as
-	 * translation faults.
+	 * translation faults. Put the chip passive first so ARM is halted and
+	 * power-gated sub-regions (srpwr) are awake before the watchdog reset,
+	 * then release the srpwr/HT requests once reset finishes.
 	 */
+	if (devinfo->ci)
+		brcmf_chip_set_passive(devinfo->ci);
 	brcmf_pcie_reset_device(devinfo);
+	brcmf_chip_srpwr_release(devinfo->ci);
 
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
