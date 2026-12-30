@@ -18,6 +18,9 @@ MUTATIONS = {
     "core-ignores-veto": ("pm_suspend", "state = PM_SUSPEND_TO_IDLE;", ";"),
     # Only the sleep driver's own check counts, no driver's veto.
     "drivers-ignored": ("apple_sleep_deep_vetoed", "veto->vetoes(veto->dev)", "false"),
+    # A failed M1 PMP recovery is known before tasks freeze.
+    "pmp-error-ignored": ("t8103_pmp_sleep_error", "READ_ONCE(p->error)", "0"),
+    "pmp-stopped-ignored": ("t8103_pmp_sleep_error", "? 0 : -EIO", "? 0 : 0"),
     # A port whose PCIe functions can't be removed doesn't say so.
     "acio-silent": ("apple_cio_deep_vetoed", "return ret;", "return false;"),
 }
@@ -29,6 +32,7 @@ args = parser.parse_args()
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
 sleep = (root / "drivers/soc/apple/sleep.c").read_text()
+pmp = (root / "drivers/soc/apple/pmp-t8103.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
 
@@ -44,6 +48,10 @@ functions |= {
     )
 }
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
+for name in ("t8103_pmp_sleep_error", "t8103_pmp_deep_vetoed"):
+    functions[name] = function(pmp, name)
+
+assert "devm_apple_sleep_deep_veto(dev, t8103_pmp_deep_vetoed)" in function(pmp, "t8103_pmp_probe")
 
 if args.mutation:
     name, old, new = MUTATIONS[args.mutation]
