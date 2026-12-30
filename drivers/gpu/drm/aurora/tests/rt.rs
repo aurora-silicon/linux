@@ -775,6 +775,8 @@ mod suite {
             (0, 0, 1, 0, 32, true), (5, 0, 1, 0, 32, true), (5, 15, 1, 0, 32, false),
             (8, 16, 16, 0, 32, false), (8, 16, 17, 0, 32, true),
             (9, 16, 17, 0, 32, false), (9, 31, 17, 0, 32, true),
+            (8, 18, 18, 0, 36, false), (8, 18, 19, 0, 36, true),
+            (9, 18, 19, 0, 36, false), (9, 35, 19, 0, 36, true),
         ] { assert_eq!(cmd::ta_notify_for_depth(a, b, c, d, e), w); }
         let mut tpl = ok!(template::TemplateSlot::new_for(false));
         let (ts, fsz) = (template::G17P_TA_BYTES, template::FRAGMENT_BYTES);
@@ -1143,6 +1145,7 @@ mod suite {
                 fwctl: buf(&mut fwctl, 0xffff_fc20_0012_0000),
                 log_buf: buf(&mut log_buf, 0xffff_fc20_0013_0000),
                 bundle: buf(&mut bundle, 0xffff_fc20_0014_0000),
+                sksm_rings: initdata::FwBuf::empty(),
                 priv_cluster: buf(&mut priv_cluster, 0xffff_fc20_0020_0000),
                 hwdata_b: initdata::FwBuf::empty(),
                 policy: buf(&mut policy, 0xffff_fc20_0040_0000),

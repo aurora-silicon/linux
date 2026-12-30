@@ -434,7 +434,80 @@ mod suite {
                 eqs!(base % al => 0);
                 checks!(base + sz <= next);
             }
+            let ranges = target::meta_clear_ranges(k as u32, pages);
+            let want_sz = [
+                k * 0x300 + 0x680,
+                k * 0x5c0,
+                (pages.div_ceil(0x1800) + 1) * 8 * M5_SEGMENTS,
+                0x80,
+            ];
+            let mut prev_end = 0usize;
+            for (idx, (&(off, len), &need)) in ranges.iter().zip(want_sz.iter()).enumerate() {
+                eqs!(off as u64 => gtp[idx + 4] - gtp[4], len % 64 => 0);
+                if idx == 2 {
+                    eqs!(len % 128 => 0);
+                }
+                checks!(
+                    off >= prev_end,
+                    len as u64 >= need,
+                    off + len <= target::META_SLOT_BYTES as usize,
+                );
+                prev_end = off + len;
+            }
         }
+        // T6041 4-cluster G17P max PB clear footprint covers both stock and Classic 4C floors
+        // (37.6 KiB instead of 240 KiB, ~6.4x reduction), and saturating inputs remain bounded.
+        let g17p_max_pages = (cmd::G17P_PB_BLOCK_SLOTS * cmd::G17P_PB_BLOCK_PAGES) as u64;
+        let t6041 = target::meta_clear_ranges(4, g17p_max_pages);
+        let t6041_bytes: usize = t6041.iter().map(|&(_, len)| len).sum();
+        eqs!(t6041 => [(0x0, 0x1280), (0x4000, 0x2800), (0x8000, 0x1c00), (0xc000, 0x4000)],
+             t6041_bytes => 0x9680);
+        for &(off, len) in target::meta_clear_ranges(u32::MAX, u64::MAX).iter() {
+            checks!(off + len <= target::META_SLOT_BYTES as usize);
+        }
+        for &(off, len) in target::meta_clear_ranges(0, 0).iter() {
+            checks!(len >= 0x80, off + len <= target::META_SLOT_BYTES as usize);
+        }
+    }
+
+    #[test]
+    fn test_stamp_slot_coalesced_submit_helpers() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = stamp_slot!(91);
+        let prod_slot = stamp_slot!(92);
+        let mut p0 = ok!(slot.prepare(false));
+        let (f1, s1, depth0) = ok!(slot.push_full_with_depth(&mut p0, None, fence::FwTimes::None));
+        eqs!(depth0 => 0, slot.in_flight() => 1);
+        let mut p1 = ok!(slot.prepare(false));
+        let (_f2, s2, depth1) = ok!(slot.push_full_with_depth(&mut p1, None, fence::FwTimes::None));
+        eqs!(depth1 => 1, slot.in_flight() => 2);
+
+        let ts_node = ok!(fence::TsDropNode::new(KVec::new()));
+        let ticks = [0u64; 2];
+        // Mismatched stamp leaves timestamps unattached and returned to caller.
+        let ret = slot.set_submit_meta(s1, 0x111, true, true, ticks.as_ptr(), Some(ts_node));
+        checks!(ret.is_some(), !slot.host_timestamps_pending(), !slot.traversal_running());
+        // Matching head stamp attaches timestamps, kick, ray, and ticks in one lock.
+        checks!(slot.set_submit_meta(s2, 0x222, true, true, ticks.as_ptr(), ret).is_none());
+        checks!(slot.host_timestamps_pending(), slot.traversal_running());
+
+        let (pf1, ps1) = ok!(prod_slot.push(true));
+        let (pf2, _) = ok!(prod_slot.push(true));
+        let got = ok!(prod_slot.pending_fence_and_note_consumer(ps1));
+        eqs!(got.raw() => pf1.raw());
+        // Deduplicates duplicate producer, caps at 2 producers, marks own consumer,
+        // and returns ts_pending in one lock acquisition.
+        checks!(slot.finish_producers_and_ts_pending(
+            s2,
+            &[Some(&pf1), Some(&pf1), Some(&pf2), Some(&f1)],
+            Some(&f1),
+        ));
+        slot.retire_hardirq(s2, 100);
+        slot.drain_retired_timestamps();
+        checks!(!slot.host_timestamps_pending());
+        // After retirement, finish_producers_and_ts_pending reports no pending host timestamps.
+        checks!(!slot.finish_producers_and_ts_pending(s2, &[], None));
+        prod_slot.abort_all(ECANCELED);
     }
 
     #[test]

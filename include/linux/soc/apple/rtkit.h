@@ -423,6 +423,8 @@ int apple_rtkit_warm_restart(struct apple_rtkit *rtk);
  */
 int apple_rtkit_ans_prepare(struct apple_rtkit *rtk);
 int apple_rtkit_ans_check(struct apple_rtkit *rtk);
+int apple_rtkit_ans_managed_idle(struct apple_rtkit *rtk, u32 *step, u32 *status);
+int apple_rtkit_ans_managed_check(struct apple_rtkit *rtk, u32 *ap, u32 *iop, u32 *status);
 void apple_rtkit_ans_release(struct apple_rtkit *rtk);
 int apple_rtkit_ans_start(struct apple_rtkit *rtk, void __iomem *cpu_control);
 int apple_rtkit_ans_finish(struct apple_rtkit *rtk);

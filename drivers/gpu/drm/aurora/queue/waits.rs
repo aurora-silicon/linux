@@ -435,30 +435,34 @@ pub(super) fn collect_non_m5_render_producers(
     stamp_val: u64,
     producer: Option<Fence>,
     other_stamp: Option<u64>,
-) -> [Option<Fence>; 2] {
+) -> ([Option<Fence>; 2], bool) {
     if let Some(p) = producer.as_ref() {
         comp_slot.note_firmware_consumer(p);
-        rend_slot.set_producer(stamp_val, p);
     }
-    let mut saved = [producer, None];
-    if paired_hal200 {
+    let other_fence = if paired_hal200 {
         if let (Some(slot), Some(stamp)) = (other_slot, other_stamp) {
-            if let Some(p) = slot.pending_fence(stamp) {
-                slot.note_firmware_consumer(&p);
-                rend_slot.set_producer(stamp_val, &p);
-                saved[1] = Some(p);
-            }
+            slot.pending_fence_and_note_consumer(stamp)
+        } else {
+            None
         }
-    }
-    if let Some(p) = fw_waits.first_foreign_fence(None) {
-        rend_slot.set_producer(stamp_val, &p);
+    } else {
+        None
+    };
+    let foreign = fw_waits.first_foreign_fence(None);
+    let has_host_ts = rend_slot.finish_producers_and_ts_pending(
+        stamp_val,
+        &[producer.as_ref(), other_fence.as_ref(), foreign.as_ref()],
+        None,
+    );
+    let mut saved = [producer, other_fence];
+    if let Some(p) = foreign {
         if !saved.iter().flatten().any(|s| s.raw() == p.raw()) {
             if let Some(dst) = saved.iter_mut().find(|slot| slot.is_none()) {
                 *dst = Some(p);
             }
         }
     }
-    saved
+    (saved, has_host_ts)
 }
 
 pub(crate) const fn prepare_on_worker(ready: bool, from_kick: bool) -> bool { !ready && from_kick }

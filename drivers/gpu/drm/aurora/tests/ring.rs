@@ -483,15 +483,28 @@ mod suite {
         let (mut ta, mut fs) = ([(0u32, 0u64, 0u64); 8], [(0u32, 0u64, 0u64); 4]);
         type Dep = (u32, u64, u64);
         type Case<'a> = (Option<u64>, Option<u64>, bool, &'a [Dep], &'a [Dep]);
-        let cases: [Case<'_>; 3] = [
+        let cases: [Case<'_>; 5] = [
             (Some(2), Some(4), false, &[(50, 10, 1), (51, 20, 1)], &[(50, 11, 1), (52, 30, 1)]),
             (None, Some(2), true, &[(50, 10, 1), (51, 20, 1)], &[]),
             (Some(2), Some(4), true, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+            (Some(u64::MAX), None, false, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+            (Some(u64::MAX), Some(4), false, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
         ];
         for (tt, ft, prom, wta, wfs) in cases {
             let (tn, fn_) = rdeps(&log, &pk, tt, ft, prom, 1, &mut ta, &mut fs);
             eqs!(tn => wta.len(), &ta[..tn] => wta, fn_ => wfs.len(), &fs[..fn_] => wfs);
         }
+        // No in-flight compute yields zero deps even with the all-compute target;
+        // an empty ComputeLog still waits on every in-flight channel.
+        let empty_log = ok!(ComputeLog::new());
+        let (tn, fn_) = rdeps(
+            &empty_log, &[None, None, None], Some(u64::MAX), None, false, 1, &mut ta, &mut fs,
+        );
+        eqs!(tn => 0, fn_ => 0);
+        let (tn, fn_) = rdeps(
+            &empty_log, &pk, Some(u64::MAX), None, false, 1, &mut ta, &mut fs,
+        );
+        eqs!(tn => 3, &ta[..tn] => &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], fn_ => 0);
         let (mut long, n) = (ok!(ComputeLog::new()), COMPUTE_LOG as u64 + 3);
         for seq in 1..=n { long.note(mk(seq, 0, 500 + seq)); }
         eqs!(long.through(3, 0) => CompThrough::Newest,
@@ -1597,22 +1610,16 @@ mod suite {
 
     #[test]
     fn test_g17p_split_doorbell_coalesces() {
-        use queue::{may_defer_doorbell as defer, next_shares_split_doorbell as shares};
+        use queue::may_defer_doorbell as defer;
         let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
         let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
-        checks!(
-            shares(true, Some(&cc)), !shares(true, Some(&rc)), !shares(true, None),
-            shares(false, Some(&rc)), !shares(false, Some(&cc)), !shares(false, None),
-        );
         let comp = doorbell(true, 1);
         let rend = queue::DoorbellKey { compute: false, dm: 0, prio: 1 };
-        let kick = |busy: bool, compute: bool, next: Option<&ring::DecodedCmd>| {
-            defer(true, busy && shares(compute, next), next, false)
-        };
+        let kick = |busy: bool, next: Option<&ring::DecodedCmd>| defer(true, busy, next, false);
         let mb = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
-            db.publish(rend, kick(false, false, None));
+            db.publish(rend, kick(false, None));
             checks!(!db.is_pending(), mb.rang_locked(0));
             eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 0)));
             drop(g);
@@ -1620,37 +1627,139 @@ mod suite {
         let mb = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
-            db.publish(rend, kick(true, false, Some(&rc)));
-            db.publish(rend, kick(true, false, Some(&rc)));
+            db.publish(rend, kick(true, Some(&rc)));
+            db.publish(rend, kick(true, Some(&rc)));
             eqs!(mb.rh() => (0, 1));
-            db.publish(rend, kick(true, false, None));
+            db.publish(rend, kick(true, None));
             checks!(!db.is_pending(), mb.rang_locked(0));
             eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 1)));
             drop(g);
         }
         eqs!(mb.rang_len.get() => 1, mb.refused_len.get() => 0);
+        // Split-DM 2-slot coalescing: alternating busy C/R at one prio holds both dm=2 and dm=0
+        // under a single kick-gate hold and flushes them in FIFO enqueue order at end-of-batch.
         let mb = FakeMailbox::new();
         {
             let mut db = queue::DoorbellBatch::new(&mb);
-            db.publish(comp, kick(true, true, Some(&cc)));
-            db.publish(comp, kick(true, true, Some(&rc)));
-            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((comp, 1)));
-            db.publish(rend, kick(true, false, Some(&cc)));
-            db.publish(comp, kick(true, true, None));
+            db.publish(comp, kick(true, Some(&cc)));
+            db.publish(comp, kick(true, Some(&rc)));
+            db.publish(rend, kick(true, Some(&cc)));
+            eqs!(mb.rh() => (0, 1));
+            db.publish(comp, kick(true, None));
+            checks!(!db.is_pending());
         }
         eqs!(
-            mb.rh() => (3, 0), mb.rang(1) => Some((rend, 0)), mb.rang(2) => Some((comp, 0)),
+            mb.rh() => (2, 0), mb.rang(0) => Some((comp, 1)), mb.rang(1) => Some((rend, 1)),
         );
+        // Roblox-style 28-cmd alternating R<->C kick starting from idle pipes: R0 and C0 ring
+        // immediately to wake their idle pipes, then the remaining 26 alternating kicks coalesce
+        // into one (dm=0, dm=2) flush (4 doorbells total instead of 28).
         let mb = FakeMailbox::new();
         {
             let mut db = queue::DoorbellBatch::new(&mb);
-            db.publish(rend, kick(true, false, Some(&rc)));
+            let mut rend_busy = false;
+            let mut comp_busy = false;
+            for i in 0..28usize {
+                let is_comp = (i & 1) == 1;
+                let next = if i + 1 == 28 {
+                    None
+                } else if (i & 1) == 0 {
+                    Some(&cc)
+                } else {
+                    Some(&rc)
+                };
+                if is_comp {
+                    db.publish(comp, kick(comp_busy, next));
+                    comp_busy = true;
+                } else {
+                    db.publish(rend, kick(rend_busy, next));
+                    rend_busy = true;
+                }
+            }
+            checks!(!db.is_pending());
+        }
+        eqs!(
+            mb.rh() => (4, 0),
+            mb.rang(0) => Some((rend, 0)),
+            mb.rang(1) => Some((comp, 0)),
+            mb.rang(2) => Some((rend, 1)),
+            mb.rang(3) => Some((comp, 1)),
+        );
+        // Idle other-DM wake after a deferred DM flushes the older producer DM first, then rings
+        // the newly woken DM in strict submission order.
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, kick(true, Some(&cc)));
+            eqs!(mb.rh() => (0, 1));
+            db.publish(comp, kick(false, Some(&rc)));
+            checks!(!db.is_pending());
+        }
+        eqs!(
+            mb.rh() => (2, 0),
+            mb.rang(0) => Some((rend, 1)),
+            mb.rang(1) => Some((comp, 0)),
+        );
+        // Priority transition flushes both split-DM slots before taking the new priority.
+        let comp_hi = doorbell(true, 2);
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, true);
+            db.publish(comp, true);
+            eqs!(mb.rh() => (0, 1));
+            db.publish(comp_hi, true);
+            eqs!(
+                mb.rh() => (2, 1),
+                mb.rang(0) => Some((rend, 2)),
+                mb.rang(1) => Some((comp, 2)),
+            );
+            db.flush();
+        }
+        eqs!(mb.rh() => (3, 0), mb.rang(2) => Some((comp_hi, 1)));
+        // Hold refusal during recovery flushes both split-DM slots and rings the incoming key.
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, true);
+            db.publish(comp, true);
+            mb.hold_ok.set(false);
+            db.publish(rend, true);
+            checks!(!db.is_pending());
+            eqs!(
+                mb.rh() => (2, 0),
+                mb.rang(0) => Some((rend, 1)),
+                mb.rang(1) => Some((comp, 1)),
+            );
+        }
+        // unlock_then_ring flushes both split-DM slots outside the queue lock.
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, true);
+            db.publish(comp, true);
+            eqs!(mb.rh() => (0, 1));
+            queue::unlock_then_ring(g, &mut db);
+            checks!(!db.is_pending(), !mb.locked.get(), !mb.rang_locked(0), !mb.rang_locked(1));
+            eqs!(
+                mb.holds_at_unlock.get() => Some(1),
+                mb.rh() => (2, 0),
+                mb.rang(0) => Some((rend, 1)),
+                mb.rang(1) => Some((comp, 1)),
+            );
+        }
+        // Flush error attempts and reports refusal for every queued key with hold released.
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, kick(true, Some(&rc)));
             db.flush();
             eqs!(mb.rh() => (1, 0));
-            db.publish(rend, kick(true, false, Some(&rc)));
+            db.publish(rend, kick(true, Some(&cc)));
+            db.publish(comp, kick(true, Some(&rc)));
             mb.fail.set(true);
         }
-        eqs!(mb.ref_st() => (1, Some((rend, EIO)), 0), mb.rang_len.get() => 1);
+        eqs!(mb.ref_st() => (2, Some((comp, EIO)), 0), mb.rang_len.get() => 1);
     }
 
     #[test]

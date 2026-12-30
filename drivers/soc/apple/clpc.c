@@ -347,6 +347,8 @@ struct apple_clpc_idle_timer {
 	/* Start of the busy window with which this timer woke sampling */
 	u64 wake_idle;
 	u64 wake_wall;
+	bool low_cap;
+	u8 busy_streak;
 };
 
 struct apple_clpc {
@@ -1301,6 +1303,29 @@ static unsigned int apple_clpc_busy_since(const struct apple_clpc_cluster *cl,
 	return busy;
 }
 
+static bool apple_clpc_cluster_is_low_cap(const struct apple_clpc *clpc,
+					  const struct apple_clpc_cluster *cl)
+{
+	return clpc->hw->e_cluster_max_capacity &&
+	       cl->capacity_dmips && clpc->max_capacity_dmips &&
+	       cl->capacity_dmips < clpc->max_capacity_dmips &&
+	       cl->capacity_dmips <= clpc->hw->e_cluster_max_capacity;
+}
+
+static bool apple_clpc_cpu_is_low_cap(struct apple_clpc *clpc,
+				      unsigned int cpu)
+{
+	unsigned int i;
+
+	for (i = 0; i < clpc->nr_clusters; i++) {
+		struct apple_clpc_cluster *cl = &clpc->clusters[i];
+
+		if (cpumask_available(cl->cpus) && cpumask_test_cpu(cpu, cl->cpus))
+			return apple_clpc_cluster_is_low_cap(clpc, cl);
+	}
+	return false;
+}
+
 static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 				    struct apple_clpc_cluster *cl,
 				    unsigned int busy, unsigned int level)
@@ -1309,10 +1334,7 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 		[APPLE_CLPC_DCS] = { 1, 2, 3, 3 },
 		[APPLE_CLPC_SOC] = { 0, 0, 1, 1 },
 	};
-	bool low_cap = clpc->hw->e_cluster_max_capacity &&
-		       cl->capacity_dmips && clpc->max_capacity_dmips &&
-		       cl->capacity_dmips < clpc->max_capacity_dmips &&
-		       cl->capacity_dmips <= clpc->hw->e_cluster_max_capacity;
+	bool low_cap = apple_clpc_cluster_is_low_cap(clpc, cl);
 	unsigned int q, rail, sustain = clpc->hw->sustain;
 
 	cl->busy = busy;
@@ -1438,6 +1460,25 @@ static unsigned long apple_clpc_idle_step(void)
 	return msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS) - 1;
 }
 
+/*
+ * When arming idle timers outside the timer callback (process/hotplug context),
+ * jiffies + 0 can expire immediately on HZ <= 250 kernels (where
+ * msecs_to_jiffies(4) == 1) and run a sub-sample callback. Always arm at least
+ * one jiffy ahead.
+ */
+static unsigned long apple_clpc_idle_arm_delay(void)
+{
+	return max(1UL, apple_clpc_idle_step());
+}
+
+static u64 apple_clpc_cpu_idle_time(unsigned int cpu, u64 *wall)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_cpu_idle_time, cpu, wall);
+#endif
+	return get_cpu_idle_time(cpu, wall, 0);
+}
+
 static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 {
 	struct apple_clpc_idle_timer *t = timer_container_of(t, timer, timer);
@@ -1450,10 +1491,11 @@ static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 	    atomic_read(&clpc->idle_armed) != APPLE_CLPC_IDLE_ARMED)
 		return;
 
-	idle = get_cpu_idle_time(cpu, &wall, 0);
+	idle = apple_clpc_cpu_idle_time(cpu, &wall);
 	if (wall < t->last_wall || idle < t->last_idle) {
 		t->last_wall = wall;
 		t->last_idle = idle;
+		t->busy_streak = 0;
 		mod_timer(&t->timer, jiffies + step);
 		return;
 	}
@@ -1475,9 +1517,25 @@ static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 	 * its pinned deferrable timer without waking a kworker.
 	 */
 	if (di > dw || (dw - di) * 100 < dw * APPLE_CLPC_BUSY_PCT) {
+		t->busy_streak = 0;
 		mod_timer(&t->timer, jiffies + step);
 		return;
 	}
+
+	/*
+	 * Low-capacity E-clusters always require the full sustain streak
+	 * (sustain >= 2 samples) before requesting a non-zero PMC floor.
+	 * Debounce single-sample busy blips here so brief E-core background
+	 * wakes do not kick clpc->work and re-arm all CPUs' idle timers.
+	 */
+	if (t->low_cap && clpc->hw->sustain >= 2 &&
+	    dw < 2 * APPLE_CLPC_SAMPLE_MS * 1000ULL) {
+		if (++t->busy_streak < 2) {
+			mod_timer(&t->timer, jiffies + step);
+			return;
+		}
+	}
+	t->busy_streak = 0;
 
 	/*
 	 * Write the busy window before the state that names this CPU, which
@@ -1549,7 +1607,9 @@ static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
 	t = per_cpu_ptr(clpc->idle_timers, cpu);
 	timer_delete_sync(&t->timer);
 	t->last_idle = get_cpu_idle_time(cpu, &t->last_wall, 0);
-	t->timer.expires = jiffies + apple_clpc_idle_step();
+	t->low_cap = apple_clpc_cpu_is_low_cap(clpc, cpu);
+	t->busy_streak = 0;
+	t->timer.expires = jiffies + apple_clpc_idle_arm_delay();
 	add_timer_on(&t->timer, cpu);
 	return 0;
 }
@@ -1576,7 +1636,7 @@ static int apple_clpc_cpu_down(unsigned int cpu, struct hlist_node *node)
  */
 static void apple_clpc_arm_idle(struct apple_clpc *clpc)
 {
-	unsigned long expires = jiffies + apple_clpc_idle_step();
+	unsigned long expires = jiffies + apple_clpc_idle_arm_delay();
 	unsigned int cpu;
 
 	/*
@@ -1597,6 +1657,8 @@ static void apple_clpc_arm_idle(struct apple_clpc *clpc)
 		struct apple_clpc_idle_timer *t = per_cpu_ptr(clpc->idle_timers, cpu);
 
 		t->last_idle = get_cpu_idle_time(cpu, &t->last_wall, 0);
+		t->low_cap = apple_clpc_cpu_is_low_cap(clpc, cpu);
+		t->busy_streak = 0;
 	}
 	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_ARMED);
 	smp_mb();

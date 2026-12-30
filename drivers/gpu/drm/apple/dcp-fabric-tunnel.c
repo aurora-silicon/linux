@@ -9,6 +9,7 @@
 #include <linux/of_device.h>
 #include <linux/phy/phy.h>
 #include <linux/suspend.h>
+#include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/workqueue.h>
 
@@ -1457,8 +1458,9 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 	 * frozen desktop; it resumes disabled (dcp_crtc_mode_fixup()), and the display's
 	 * return after the wake sets its mode again. Its next connect clears the mark.
 	 */
-	if (pm_suspend_target_state == PM_SUSPEND_MEM && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    !READ_ONCE(dcp->sleep_v27_torn)) {
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !READ_ONCE(dcp->sleep_v27_torn) &&
+	    (pm_suspend_target_state == PM_SUSPEND_MEM ||
+	     (READ_ONCE(dcp_fabric_sleeping) && apple_sleep_v27_router_teardown(dcp->dev)))) {
 		WRITE_ONCE(dcp->sleep_v27_torn, true);
 		dev_info(dcp->dev, "tunnel display released for the sleep\n");
 	}
@@ -1622,7 +1624,8 @@ static int dcp_tb_dispatch(void *data, const struct dcp_fabric_port *found)
 
 int apple_dcp_tb_dp_tunnel(struct device_node *connector_np, unsigned int dpin,
 			   u64 generation, bool active,
-			   int (*set_active)(void *binding, bool active), void *binding)
+			   int (*set_active)(void *binding, bool active),
+			   struct apple_dp_tunnel_binding *binding)
 {
 	struct apple_dcp_typec_port *pos;
 	struct dcp_fabric_port *ports = NULL, **tail = &ports;

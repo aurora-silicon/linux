@@ -273,6 +273,8 @@ pub const GFP_KERNEL: Flags = Flags;
 pub struct KVec<T>(Vec<T>);
 impl<T> KVec<T> {
     pub fn new() -> Self { Self(Vec::new()) }
+    pub fn with_capacity(cap: usize, _: Flags) -> Result<Self> { Ok(Self(Vec::with_capacity(cap))) }
+    pub fn capacity(&self) -> usize { self.0.capacity() }
     pub fn push(&mut self, value: T, _: Flags) -> Result { self.0.push(value); Ok(()) }
     pub fn clear(&mut self) { self.0.clear(); }
     pub fn iter(&self) -> core::slice::Iter<'_, T> { self.0.iter() }
@@ -387,6 +389,7 @@ pub mod g17 {
     pub mod trace {
         pub fn output(_fence: &dyn crate::kernel::dma_fence::RawDmaFence, _result: i32) {}
     }
+    pub mod kick { pub const QID_COUNT: usize = 128; }
     pub mod fw { pub mod kick {
         #[derive(Clone, Copy)] pub struct KickTimestamp;
         impl KickTimestamp { pub fn is_later_than(self, _: Self) -> bool { false } }

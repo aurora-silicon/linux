@@ -122,7 +122,7 @@ struct dwc3_apple {
 	struct phy *usb2_phy, *usb3_phy;
 	bool fixed_hub, core_active, core_exit_pending, reset_pending, shutting_down;
 	/* Stopped for a deep sleep, and the state to bring back. */
-	bool sleep_stopped, sleep_dead, sleep_t6050, ss_diag_only, sleep_wakeup;
+	bool sleep_stopped, sleep_managed, sleep_dead, sleep_t6050, ss_diag_only, sleep_wakeup;
 	enum dwc3_apple_state sleep_state;
 	/* Votes sleep DDR while the host is up; the fixtures leave it off. */
 	bool sleep_ddr;

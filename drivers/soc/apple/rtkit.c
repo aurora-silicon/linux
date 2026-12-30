@@ -18,6 +18,7 @@
 #include <linux/sizes.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/suspend.h>
 
 #if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
@@ -1970,6 +1971,23 @@ static bool apple_rtkit_log_word(struct apple_rtkit *rtk, u8 ep, u64 msg)
 	       FIELD_GET(APPLE_RTKIT_OSLOG_TYPE, msg) == APPLE_RTKIT_OSLOG_LOG && rtk->oslog_echo;
 }
 
+/* The saved lane's mailbox access, which the tests replace with a model. */
+static int apple_rtkit_m5_saved_recv(struct apple_rtkit *rtk, struct apple_mbox_msg *msg)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_m5_saved_recv, rtk, msg);
+#endif
+	return apple_mbox_recv_nowait(rtk->mbox, msg);
+}
+
+static int apple_rtkit_m5_saved_post(struct apple_rtkit *rtk, struct apple_mbox_msg msg)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_m5_saved_post, rtk, msg);
+#endif
+	return apple_mbox_send_nowait(rtk->mbox, msg);
+}
+
 int apple_rtkit_m5_saved_poll(struct apple_rtkit *rtk)
 {
 	struct apple_mbox_msg msg;
@@ -1984,7 +2002,7 @@ int apple_rtkit_m5_saved_poll(struct apple_rtkit *rtk)
 	/* Reserve a slot BEFORE consuming: overflow leaves the packet in HW. */
 	if (kfifo_is_full(&rtk->m5_saved.deferred))
 		return rtk->m5_saved.error = -ENOBUFS;
-	ret = apple_mbox_recv_nowait(rtk->mbox, &msg);
+	ret = apple_rtkit_m5_saved_recv(rtk, &msg);
 	if (ret <= 0)
 		return ret;
 	dma_rmb();
@@ -1996,7 +2014,7 @@ int apple_rtkit_m5_saved_poll(struct apple_rtkit *rtk)
 		return 1;
 	/* Echoed here, its record unread: the firmware takes no AP idle notice with one owed. */
 	if (apple_rtkit_log_word(rtk, msg.msg1, msg.msg0) &&
-	    !apple_mbox_send_nowait(rtk->mbox, msg))
+	    !apple_rtkit_m5_saved_post(rtk, msg))
 		return 1;
 	/* SMC notifications remain ordered for the ordinary notifier worker.
 	 * Every other packet is retained, and refuses this attempt. In
@@ -2042,7 +2060,7 @@ static int apple_rtkit_m5_saved_tx_tries(struct apple_rtkit *rtk, struct apple_m
 		if (READ_ONCE(rtk->crashed) || READ_ONCE(rtk->shutting_down))
 			return -EIO;
 		dma_wmb();
-		ret = apple_mbox_send_nowait(rtk->mbox, msg);
+		ret = apple_rtkit_m5_saved_post(rtk, msg);
 		if (!ret) {
 			if (sent)
 				*sent = rtk->m5_saved.stamp();
@@ -4556,6 +4574,112 @@ int apple_rtkit_ans_check(struct apple_rtkit *rtk)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_ans_check);
+
+int apple_rtkit_ans_managed_check(struct apple_rtkit *rtk, u32 *ap, u32 *iop, u32 *status)
+{
+	int ret = apple_rtkit_ans_check(rtk);
+
+	*ap = READ_ONCE(rtk->ap_power_state);
+	*iop = READ_ONCE(rtk->iop_power_state);
+	*status = 0;
+	if (ret)
+		return ret;
+	if (*ap != APPLE_RTKIT_PWR_STATE_ON || *iop != APPLE_RTKIT_PWR_STATE_ON ||
+	    READ_ONCE(rtk->ans_wake))
+		return -EPROTO;
+	return apple_mbox_ans_idle_status(rtk->mbox, status);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_ans_managed_check);
+
+/* Terminal storage shutdown. Refuse a reply drained before the request,
+ * including a previous IDLE received while waiting for FIFO room.
+ * A late reply never permits a second send.
+ */
+static int apple_rtkit_ans_managed_request(struct apple_rtkit *rtk, bool ap)
+{
+	struct apple_mbox_msg msg = {
+		.msg1 = APPLE_RTKIT_EP_MGMT,
+		.msg0 = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, ap ?
+				   APPLE_RTKIT_MGMT_SET_AP_PWR_STATE :
+				   APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE) |
+			FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, APPLE_RTKIT_PWR_STATE_IDLE),
+	};
+	unsigned int timeout = ap ? 200000 : 12000000;
+	unsigned int elapsed;
+	int ret;
+
+	ret = apple_rtkit_polled_room(rtk);
+	if (ret)
+		return ret;
+	if (!READ_ONCE(rtk->ans_hold) || READ_ONCE(rtk->ans_error) ||
+	    READ_ONCE(rtk->ans_wake) || READ_ONCE(rtk->crashed) ||
+	    READ_ONCE(rtk->shutting_down) ||
+	    READ_ONCE(rtk->ap_power_state) !=
+		(ap ? APPLE_RTKIT_PWR_STATE_ON : APPLE_RTKIT_PWR_STATE_IDLE) ||
+	    READ_ONCE(rtk->iop_power_state) != APPLE_RTKIT_PWR_STATE_ON)
+		return -EPROTO;
+
+	rtk->polled_ep = APPLE_RTKIT_EP_MGMT;
+	rtk->polled_want = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, ap ?
+				       APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK :
+				       APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK);
+	rtk->polled_mask = APPLE_RTKIT_MGMT_TYPE;
+	WRITE_ONCE(rtk->polled_matched, false);
+	ret = apple_rtkit_polled_tx(rtk, msg);
+	if (ret)
+		goto out;
+	for (elapsed = 0; elapsed < timeout; elapsed += APPLE_RTKIT_POLLED_STEP_US) {
+		ret = apple_rtkit_polled_step(rtk);
+		if (ret && ret != -EBUSY)
+			goto out;
+		if (!ret && smp_load_acquire(&rtk->polled_matched)) {
+			ret = READ_ONCE(rtk->ap_power_state) == APPLE_RTKIT_PWR_STATE_IDLE &&
+			      READ_ONCE(rtk->iop_power_state) ==
+				(ap ? APPLE_RTKIT_PWR_STATE_ON : APPLE_RTKIT_PWR_STATE_IDLE) ?
+				0 : -EPROTO;
+			goto out;
+		}
+		udelay(APPLE_RTKIT_POLLED_STEP_US);
+	}
+	ret = -ETIMEDOUT;
+out:
+	rtk->polled_mask = 0;
+	return ret;
+}
+
+int apple_rtkit_ans_managed_idle(struct apple_rtkit *rtk, u32 *step, u32 *status)
+{
+	int ret, i;
+
+	if (!irqs_disabled() || num_online_cpus() != 1 || !apple_sleep_managed_owner() ||
+	    apple_rtkit_ans_check(rtk))
+		return -EPERM;
+	apple_rtkit_polled_begin(rtk);
+	*step = 1;
+	ret = apple_rtkit_ans_managed_request(rtk, true);
+	if (ret)
+		goto out;
+	*step = 2;
+	ret = apple_rtkit_ans_managed_request(rtk, false);
+	if (ret)
+		goto out;
+	*step = 3;
+	/* This value can also occur while ON. Both fresh acknowledgements
+	 * above are mandatory even when the mailbox already reads 0x6e.
+	 */
+	for (i = 0; i < 1000; i++) {
+		ret = apple_mbox_ans_idle_status(rtk->mbox, status);
+		if (ret || *status == 0x6e)
+			break;
+		udelay(10);
+	}
+	if (!ret && *status != 0x6e)
+		ret = -ETIMEDOUT;
+out:
+	apple_rtkit_polled_end(rtk);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_ans_managed_idle);
 
 int apple_rtkit_ans_prepare(struct apple_rtkit *rtk)
 {

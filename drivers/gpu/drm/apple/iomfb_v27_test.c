@@ -3858,9 +3858,21 @@ static void v27_cursor_plane_opaque_x_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
 	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
 
-	/* 27.2 external pipe offering XRGB without opaque-X (J604/J815 ext): withheld. */
+	/* 27.2 external pipe offering XRGB without opaque-X (J604/T6050 ext): withheld. */
 	dcp->panel_identity = NULL;
+	dcp->hw.external_processor = true;
 	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+
+	/* 27.2 external pipe keeping XRGB with opaque-X (T8142 ext): allowed on 27.2 only. */
+	dcp->hw.fw27_xrgb_x_alpha = true;
+	dcp_set_xrgb_alpha(dcp, dcp->fw_compat);
+	KUNIT_EXPECT_FALSE(test, dcp->xrgb_alpha_only);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 1));
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
 
 	/* 27.2 external pipe with alpha-only primary (T6041 ext): allowed. */
 	dcp->xrgb_alpha_only = true;
@@ -4089,9 +4101,23 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
 			-EINVAL);
 
-	/* An external pipe never sends the property (J773g, T8142 and T6050). */
+	/* An internal pipe without a panel identity never sends the property. */
 	dcp->xrgb_x_alpha = true;
 	dcp->panel_identity = NULL;
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
+			-EINVAL);
+
+	/* An unflagged external pipe (J773g, T6050 ext) stays off; T8142 ext sends on 27.2. */
+	dcp->hw.external_processor = true;
+	dcp->xrgb_x_alpha = false;
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
+			-EINVAL);
+	dcp->hw.fw27_xrgb_x_alpha = true;
+	dcp_set_xrgb_alpha(dcp, dcp->fw_compat);
+	KUNIT_ASSERT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xr24, &t->ar24, false), 0);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xb24, &t->ar24, false), 0);
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
 			-EINVAL);
 
@@ -4557,8 +4583,9 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	struct dcp_surface *surf = kunit_kzalloc(test, sizeof(*surf), GFP_KERNEL);
 	struct dcp_rect shifted_dst = { .y = 64, .w = 64, .h = 64 };
 	struct dcp_rect shorter_rect = { .w = 64, .h = 48 };
-	struct drm_gem_dma_object *orig_obj, *l10r_obj, *hdr_obj, *notch_obj;
-	size_t orig_size;
+	struct drm_gem_dma_object *orig_obj, *l10r_obj, *hdr_obj;
+	struct drm_gem_dma_object *notch_obj, *fp16_obj;
+	size_t orig_size, fp16_size;
 
 	KUNIT_ASSERT_NOT_NULL(test, surf);
 
@@ -4718,8 +4745,12 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 2U);
 	KUNIT_EXPECT_EQ(test, t->submit_surf.format, DCP_FORMAT_AhGR);
 	KUNIT_EXPECT_GT(test, dcp->v27_idle_obj_size, orig_size);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_obj_size,
+			PAGE_ALIGN((size_t)surf->buf_size));
 	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 7ULL);
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	fp16_obj = dcp->v27_idle_obj;
+	fp16_size = dcp->v27_idle_obj_size;
 
 	dcpep_cb_idle_surface_release_v27(dcp, 581, NULL, NULL);
 	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
@@ -4736,7 +4767,10 @@ static void v27_idle_pinned_descriptor_change_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
 	KUNIT_EXPECT_EQ(test, t->submit_swap.surf_ids[0], 2U);
 	KUNIT_EXPECT_EQ(test, t->submit_surf.height, 48U);
-	KUNIT_EXPECT_LT(test, dcp->v27_idle_obj_size, orig_size);
+	KUNIT_EXPECT_PTR_NE(test, dcp->v27_idle_obj, fp16_obj);
+	KUNIT_EXPECT_LT(test, dcp->v27_idle_obj_size, fp16_size);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_obj_size,
+			PAGE_ALIGN((size_t)surf->buf_size));
 	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 8ULL);
 	drm_framebuffer_put(&t->replay_fb);
 }

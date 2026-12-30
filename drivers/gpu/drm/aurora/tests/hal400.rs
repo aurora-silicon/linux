@@ -60,6 +60,7 @@ mod suite {
             g18.firmware_cross_waits(), g18.firmware_render_cross_waits(),
             fw::sksm_j813_defer_eps(g18),
             !fw::sksm_idle_render_freelist_release(g18),
+            !queue::sksm_ta_waits_all_queue_compute(g18),
             core::ptr::eq(ok!(g18.m5), &chip::M5_J873),
         );
         eqs!(
@@ -109,7 +110,8 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
                 region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
-                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), sksm_rings: empty(),
+                priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0500_0000),
                 qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
                 pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0600_0000),

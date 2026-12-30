@@ -905,7 +905,18 @@ static void apple_wdt_test_restore_wd2_backstop_disarmed_idle(struct kunit *test
 	wdt->reconfig = NULL;
 }
 
+static void apple_wdt_test_managed_route(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, apple_wdt_managed_route(0x18));
+	KUNIT_EXPECT_TRUE(test, apple_wdt_managed_route(0x80000010));
+	KUNIT_EXPECT_FALSE(test, apple_wdt_managed_route(0x19));
+	KUNIT_EXPECT_FALSE(test, apple_wdt_managed_route(0x20018));
+	KUNIT_EXPECT_FALSE(test, apple_wdt_managed_route(0x38));
+	KUNIT_EXPECT_FALSE(test, apple_wdt_managed_route(0));
+}
+
 static struct kunit_case apple_wdt_test_cases[] = {
+	KUNIT_CASE(apple_wdt_test_managed_route),
 	KUNIT_CASE(apple_wdt_test_start),
 	KUNIT_CASE(apple_wdt_test_stop),
 	KUNIT_CASE(apple_wdt_test_ping),

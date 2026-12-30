@@ -18,16 +18,27 @@ impl DoorbellKey {
 }
 
 pub(crate) struct DeferredDoorbell<H> {
-    pub(super) pending: Option<(DoorbellKey, H)>,
+    /// Up to two distinct `(dm, prio)` messages sharing the same `prio` (e.g. G17P / J813
+    /// split render `dm = 0` and compute `dm = 2`), kept in first-enqueue FIFO order so the
+    /// earliest producer DM wakes first on flush.
+    pub(super) pending: [Option<DoorbellKey>; 2],
+    pub(super) pending_len: u8,
+    pub(super) hold: Option<H>,
     pub(super) classic_mask: u8,
     pub(super) classic_hold: Option<H>,
 }
 
 impl<H> DeferredDoorbell<H> {
     pub(crate) const fn new() -> Self {
-        Self { pending: None, classic_mask: 0, classic_hold: None }
+        Self {
+            pending: [None; 2],
+            pending_len: 0,
+            hold: None,
+            classic_mask: 0,
+            classic_hold: None,
+        }
     }
-    pub(crate) fn is_pending(&self) -> bool { self.pending.is_some() || self.classic_mask != 0 }
+    pub(crate) fn is_pending(&self) -> bool { self.pending_len != 0 || self.classic_mask != 0 }
     pub(crate) fn has_classic_hold(&self) -> bool { self.classic_hold.is_some() }
     pub(crate) fn hold_classic(&mut self, hold: Option<H>) {
         if self.classic_hold.is_none() { self.classic_hold = hold; }
@@ -40,22 +51,58 @@ impl<H> DeferredDoorbell<H> {
     pub(crate) fn publish(
         &mut self, key: DoorbellKey, hold: Option<H>, mut ring: impl FnMut(DoorbellKey) -> Result,
     ) -> Result {
-        let matched = self.pending.as_ref().is_some_and(|(k, _)| k.same_message(&key));
-        if !matched { self.flush(&mut ring)?; }
+        // Priority transitions flush pending work in FIFO order before touching the new priority.
+        if self.pending_len != 0 && self.pending[0].is_some_and(|k| k.prio != key.prio) {
+            self.flush(&mut ring)?;
+        }
+        let existing = (0..usize::from(self.pending_len))
+            .find(|&i| self.pending[i].is_some_and(|k| k.same_message(&key)));
         match hold {
-            Some(hold) => { self.pending = Some((key, hold)); Ok(()) }
+            Some(hold) => {
+                if let Some(i) = existing {
+                    self.pending[i] = Some(key);
+                    self.hold = Some(hold);
+                    return Ok(());
+                }
+                if usize::from(self.pending_len) == self.pending.len() {
+                    self.flush(&mut ring)?;
+                }
+                let idx = usize::from(self.pending_len);
+                self.pending[idx] = Some(key);
+                self.pending_len += 1;
+                self.hold = Some(hold);
+                Ok(())
+            }
             None => {
-                let rung = ring(key);
-                drop(self.pending.take());
-                rung
+                if let Some(i) = existing {
+                    self.pending[i] = Some(key);
+                    self.flush(&mut ring)
+                } else {
+                    let mut res = self.flush(&mut ring);
+                    if let Err(e) = ring(key) {
+                        if res.is_ok() {
+                            res = Err(e);
+                        }
+                    }
+                    res
+                }
             }
         }
     }
     pub(crate) fn flush(&mut self, mut ring: impl FnMut(DoorbellKey) -> Result) -> Result {
-        let Some((key, hold)) = self.pending.take() else { return Ok(()); };
-        let rung = ring(key);
+        let len = usize::from(core::mem::replace(&mut self.pending_len, 0));
+        let keys = core::mem::replace(&mut self.pending, [None; 2]);
+        let hold = self.hold.take();
+        let mut res = Ok(());
+        for key in keys.into_iter().take(len).flatten() {
+            if let Err(e) = ring(key) {
+                if res.is_ok() {
+                    res = Err(e);
+                }
+            }
+        }
         drop(hold);
-        rung
+        res
     }
     pub(crate) fn publish_classic(
         &mut self, ch: u32, defer: bool, hold: Option<H>, mut ring: impl FnMut(u32) -> Result,
@@ -142,21 +189,44 @@ pub(crate) const fn sksm_compute_cfg_identity_update(
     }
 }
 
+/// Compute work-slot `first` and updated `started` ring mask for `prio`.
+/// M5 tracks only the active priority ring so switching `prio A -> B -> A`
+/// re-signals activation on return to `A`; older SKSM keeps the visited set.
+#[inline]
+pub(crate) const fn sksm_work_ring_activation(started: u8, prio: u8, is_m5: bool) -> (bool, u8) {
+    let ring = 1u8 << (prio & 3);
+    let first = (started & ring) == 0;
+    let next = if is_m5 { ring } else { started | ring };
+    (first, next)
+}
+
+/// Whether an M5 compute host-port transaction must rewrite the KSM queue
+/// configuration before advancing.
+#[inline]
+pub(crate) const fn m5_compute_ksm_configure(
+    is_first: bool, sleep_reconfig: bool, work_first: bool, registered: Option<u8>, prio: u8,
+) -> bool {
+    let matches = match registered {
+        Some(p) => p == prio,
+        None => false,
+    };
+    is_first || sleep_reconfig || work_first || !matches
+}
+
+/// Whether an M5 render pair KSM configuration rewrite must invalidate a
+/// prior priority registration (`0x21080`/`0x21078`) before programming `prio`.
+#[inline]
+pub(crate) const fn m5_render_ksm_invalidate(registered: Option<u8>, prio: u8) -> bool {
+    match registered {
+        Some(p) => p != prio,
+        None => false,
+    }
+}
+
 pub(crate) fn may_defer_doorbell(
     batch: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool {
     batch && match next { Some(cmd) => target_busy && !cmd.has_timestamps, None => ends_run }
-}
-
-/// Whether `next` rings the same SKSM doorbell as this kick where render (`dm = 0`) and
-/// compute (`dm = 2`) are separate messages (G17P, J813 compute): only same-engine runs merge.
-pub(crate) fn next_shares_split_doorbell(compute: bool, next: Option<&DecodedCmd>) -> bool {
-    let kind = if compute {
-        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
-    } else {
-        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
-    };
-    next.is_some_and(|cmd| cmd.pkt_type == kind as u16)
 }
 
 pub(crate) fn check_classic_target(
@@ -461,12 +531,13 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
     }
     pub(crate) fn flush(&mut self) {
         let port = &self.port;
-        let mut rang = None;
-        let rung = self.state.flush(|key| {
-            rang = Some(key);
-            port.ring(key)
+        let _ = self.state.flush(|key| {
+            if let Err(error) = port.ring(key) {
+                port.refused(key, error);
+                return Err(error);
+            }
+            Ok(())
         });
-        if let (Err(error), Some(key)) = (rung, rang) { port.refused(key, error); }
         self.flush_classic_render();
         self.flush_classic_compute();
         let port = &self.port;
@@ -482,12 +553,13 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
     pub(crate) fn publish(&mut self, key: DoorbellKey, defer: bool) {
         let port = &self.port;
         let hold = if defer { port.hold() } else { None };
-        let mut rang = key;
-        let rung = self.state.publish(key, hold, |k| {
-            rang = k;
-            port.ring(k)
+        let _ = self.state.publish(key, hold, |k| {
+            if let Err(error) = port.ring(k) {
+                port.refused(k, error);
+                return Err(error);
+            }
+            Ok(())
         });
-        if let Err(error) = rung { port.refused(rang, error); }
     }
     pub(crate) fn publish_classic(&mut self, ch: u32, defer: bool) {
         if self.classic_render_pending.is_some()

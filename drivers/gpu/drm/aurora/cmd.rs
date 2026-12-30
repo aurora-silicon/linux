@@ -2023,6 +2023,7 @@ pub(crate) const SKSM_FS_QOS_CLASS: u8 = 0x18;
 pub(crate) const SKSM_G17P_RENDER_BLOCKS: usize = 44;
 pub(crate) const SKSM_PB_SCENES: usize = 0x50;
 pub(crate) const SKSM_PB_FIRST_SCENE: usize = 1;
+pub(crate) const SKSM_G17P_PB_SCRATCH_SLOTS: usize = 0x24;
 
 static OBJECTS: AtomicU32 = AtomicU32::new(1);
 
@@ -2513,7 +2514,7 @@ pub(crate) fn encode_sksm_pb_graph(
             G17P_PB_BLOCK_PAGES,
             G17P_PB_BLOCK_SLOTS,
             layout.normal_blocks,
-            0x24,
+            SKSM_G17P_PB_SCRATCH_SLOTS,
             0x20,
             4,
         )

@@ -5632,30 +5632,18 @@ bool dcp_caches_scanout(struct platform_device *pdev)
 static int panel_hdr = -1;
 module_param(panel_hdr, int, 0444);
 MODULE_PARM_DESC(panel_hdr,
-		 "Offer HDR on the built-in panel: -1 on Macs where it is known to look right (default), 0 never, 1 on every panel with HDR headroom");
+		 "Offer HDR on the built-in panel: -1 when firmware can clear the layer-0 SDR curve (default), 0 never, 1 on every panel with HDR headroom");
 
 /*
- * Macs whose built-in panel someone has looked at with HDR on and found right.
- * Software state and power readings don't count: with an SDR curve left on
- * layer 0 everything reads back as expected, while the panel shows PQ content
- * above about 10 nits as full white.
+ * Whether the firmware interface supports clearing a leftover layer-0 SDR
+ * colour curve (see dcp_panel_clear_layer0_curve()).  With an SDR curve left
+ * on layer 0, PQ content above about 10 nits renders as full white while
+ * software state reads back as expected.
  */
-static const char * const dcp_panel_hdr_seen[] = {
-	"apple,j414s",		/* firmware 27.2 */
-	"apple,j516c",		/* firmware 27.2, linux#5675 */
-	"apple,j714s",		/* firmware 27.2 */
-	"apple,j716c",		/* firmware 27.2 */
-};
-
-/* A listed Mac on firmware that the driver can take that curve from. */
-static bool dcp_panel_hdr_known(const struct apple_dcp *dcp)
+static bool dcp_panel_can_clear_curve(const struct apple_dcp *dcp)
 {
-	if (!dcp->v27_methods || !dcp->v27_methods[dcpep_v27_get_block_a120].tag[0])
-		return false;
-	for (unsigned int i = 0; i < ARRAY_SIZE(dcp_panel_hdr_seen); i++)
-		if (of_machine_is_compatible(dcp_panel_hdr_seen[i]))
-			return true;
-	return false;
+	return dcp->v27_methods &&
+	       dcp->v27_methods[dcpep_v27_get_block_a120].tag[0];
 }
 
 /*
@@ -5663,20 +5651,22 @@ static bool dcp_panel_hdr_known(const struct apple_dcp *dcp)
  * panel has to have EDR headroom (the ADT's EDRPotentialHeadroom, see
  * dcp_panel_read_adt()), and the firmware interface has to be one whose swaps
  * carry EDR, which the driver implements for firmware 13.5, 14.7, 26.x and 27
- * (dcp_panel_edr_supported()).  Then the panel_hdr parameter and the list above
- * decide.
+ * (dcp_panel_edr_supported()).  By default, HDR is offered only when the
+ * firmware can clear a leftover layer-0 SDR colour curve
+ * (dcp_panel_can_clear_curve()); the panel_hdr parameter can override that.
  */
 bool dcp_panel_edr(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 	bool able = dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
 		    dcp->panel.edr_ceiling;
-	bool offer = dcp_panel_hdr_offer(panel_hdr, able, dcp_panel_hdr_known(dcp));
+	bool offer = dcp_panel_hdr_offer(panel_hdr, able,
+					 dcp_panel_can_clear_curve(dcp));
 
 	if (able && !offer)
 		dev_info(dcp->dev,
 			 "HDR on the built-in panel isn't offered: %s\n",
-			 panel_hdr ? "not checked on this Mac and firmware yet" :
+			 panel_hdr ? "firmware cannot clear layer-0 SDR curve" :
 				     "panel_hdr=0");
 	return offer;
 }
@@ -7968,8 +7958,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 			dcp_dptx_disconnect(dcp, 1);
 		}
 	} else if (dcp->hdmi_hpd) {
-		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-		if (!connected) {
+		if (!dcp_fixed_hdmi_hpd_level(dcp)) {
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
@@ -11196,9 +11185,9 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only
  * unless opaque-X is verified for the build. The T6050, T8152 (J804),
- * T8122 (J615) and T6030 panels blend X as alpha too while offering XRGB
- * (linux#4453, linux#7914) and are verified to accept A352 0x4f on firmware
- * 27.2.
+ * T8122 (J615) and T6030 panels, and T8142 external processors, blend X as
+ * alpha too while offering XRGB (linux#4453, linux#7914, linux#8483) and
+ * are verified to accept A352 0x4f on firmware 27.2.
  * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
  * opt-in per verified chip.
  */
@@ -12630,7 +12619,7 @@ static int dcp_platform_prepare(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	const char *why;
 	bool deep = dcp && pm_suspend_via_firmware();
-	bool deep_v27 = deep && dcp_v27_sleep_selected(dcp);
+	bool deep_v27 = dcp && (deep || apple_sleep_v27_managed(dev)) && dcp_v27_sleep_selected(dcp);
 	int ret;
 
 #ifdef CONFIG_HIBERNATION
@@ -14744,6 +14733,7 @@ static int dcp_s2r_ext_start(struct apple_dcp *dcp, bool cycled)
 		WRITE_ONCE(dcp->t8132_release_late, false);
 		dcp->dptxport[0].release_owed = false;
 	}
+	iomfb_opaque_x_restarted(dcp);
 	return dcp_s2r_ext_rtkit_wake(dcp, control, cycled);
 }
 
@@ -17412,7 +17402,7 @@ static int dcp_platform_suspend(struct device *dev)
 
 	iomfb_v27_idle_cache_cancel(dcp);
 
-	if (pm_suspend_via_firmware() && dcp_v27_sleep_selected(dcp))
+	if ((pm_suspend_via_firmware() || apple_sleep_v27_managed(dev)) && dcp_v27_sleep_selected(dcp))
 		return dcp_v27_sleep_suspend(dcp);
 	if (pm_suspend_via_firmware() && dcp_v27_early_selected(dcp))
 		return dcp_v27_early_suspend(dcp);
@@ -19321,7 +19311,7 @@ static __maybe_unused int dcp_platform_pm_prepare(struct device *dev)
 
 	if (ret >= 0 && dcp) {
 		dcp_cec_pm_sleep(dcp, true);
-		if (pm_suspend_via_firmware())
+		if (pm_suspend_via_firmware() || apple_sleep_v27_managed(dev))
 			dcp_hdcp_pm_sleep(dcp, true);
 	}
 	return ret;
@@ -19720,6 +19710,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 	.s2r_indexed_layouts = ARRAY_SIZE(dcp_s2r_t8142_ext),
 	.ext_holds_int_pipe = true,
 	.typec_route_after_phy = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /*

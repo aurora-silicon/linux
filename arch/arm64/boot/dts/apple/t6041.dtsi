@@ -1375,6 +1375,18 @@
 	status = "okay";
 };
 
+&ps_nub_spmi_a0 {
+	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
+&ps_nub_spmi_a1 {
+	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
 &ps_nub_spmi_a2 {
 	apple,always-on;
 	apple,auto-pm;

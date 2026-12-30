@@ -351,6 +351,14 @@ pub(super) fn promote_frag_compute_to_ta(is_m5: bool, pairs: usize, other_busy: 
     is_m5 && pairs > 1 && other_busy
 }
 
+/// On base M5 (`G17G`, J813/J704), a render's tiling pass must wait for all
+/// in-flight compute work of its own queue; otherwise overlapping fragment,
+/// compute, and subsequent tiling hits an ISP parameter-fetch read fault on
+/// tiler heap memory.
+pub(crate) const fn sksm_ta_waits_all_queue_compute(spec: &ChipSpec) -> bool {
+    spec.is_j813_forms() && !spec.is_hal400()
+}
+
 pub(super) const RENDER_SIBLING_BACKLOG: usize = 1;
 pub(crate) fn render_pair(
     pairs: &[(usize, u64, bool)], depth: usize, join: Option<usize>, spread: bool,
@@ -807,8 +815,11 @@ pub(crate) fn resolve_render_compute_deps(
     let mut fs_n = 0usize;
     for (ch, &last) in prior_comp_kicks.iter().enumerate() {
         let Some((qid, latest_ts)) = last else { continue; };
-        let ta_kick =
-            eff_ta.and_then(|t| comp_kick_through(Some((qid, latest_ts)), comp_log.through(t, ch)));
+        let ta_kick = eff_ta.and_then(|t| {
+            let through =
+                if t == u64::MAX { CompThrough::Newest } else { comp_log.through(t, ch) };
+            comp_kick_through(Some((qid, latest_ts)), through)
+        });
         if let Some((cqid, cts)) = ta_kick {
             if let Some(slot) = ta_out.get_mut(ta_n) {
                 *slot = (cqid, cts, dep_class);

@@ -237,6 +237,12 @@ impl Queue {
             let mut room = self.fw.reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 1)?;
             let _gate = self.fw.enter_kick_gate()?;
             if self.fw.reset_generation() != rgen { return Ok(Install::Recovered); }
+            let cur_sleep_epoch = self.fw.sleep_epoch();
+            let sleep_reconfig = sc.registered_sleep_epoch != cur_sleep_epoch;
+            if sleep_reconfig {
+                sc.registered = None;
+                sc.registered_sleep_epoch = cur_sleep_epoch;
+            }
             let (reconfig, cfg_va) = (sc.m5_installed, sc.records.gpu_va);
             // SAFETY: `records.cpu` covers `0xc0` bytes.
             unsafe {
@@ -250,12 +256,19 @@ impl Queue {
             }
             sc.append_item(cfg_va);
             sc.publish_item_prod();
-            self.fw.submit_sksm_work_slot(
-                &mut room, sc.graph.gpu_va, qid, sc.item_prod as u16, !reconfig,
+            let (ring_first, next_started) = sksm_work_ring_activation(sc.started, prio, true);
+            let work_first = !reconfig || ring_first;
+            let configure = m5_compute_ksm_configure(
+                !reconfig, sleep_reconfig, work_first, sc.registered, prio,
             );
-            if !crate::chip::m5_board().j813_forms {
-                let _ = self.fw.sksm_submit_m5_compute(qid, sc.kick_gva, prio, !reconfig, false);
-            }
+            self.fw.published_or_lost(
+                self.fw.submit_sksm_m5_compute_and_work(
+                    &mut room, sc.graph.gpu_va, qid, sc.item_prod as u16, work_first,
+                    sc.kick_gva, prio, configure, false,
+                ),
+                "M5 compute install host port refused",
+            );
+            sc.started = next_started;
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "M5 compute install doorbell refused",
             );
@@ -305,12 +318,12 @@ impl Queue {
             sr.append_ta_item(ta_cfg_va);
             sr.append_fs_item(fs_cfg_va);
             sr.publish_item_prods();
-            let ring = 1u8 << prio;
+            let (work_first, next_started) = sksm_work_ring_activation(sr.started, prio, true);
             self.fw.submit_sksm_work_pair_m5(
                 &mut room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16,
-                sr.ta_qva, sr.ta_qid, sr.ta_item_prod as u16, sr.started & ring == 0,
+                sr.ta_qva, sr.ta_qid, sr.ta_item_prod as u16, work_first,
             );
-            sr.started |= ring;
+            sr.started = next_started;
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "M5 render install doorbell refused",
             );

@@ -266,7 +266,7 @@ properties:
 
 patternProperties:
   "^pci@":
-    $ref: /schemas/pci/pci-bus.yaml#
+    $ref: /schemas/pci/pci-pci-bridge.yaml#
     type: object
     description: A single PCI root port
 
@@ -277,6 +277,17 @@ patternProperties:
       pwren-gpios:
         description: Optional GPIO to power on the device
         maxItems: 1
+
+      regulator:
+        $ref: /schemas/regulator/regulator.yaml#
+        description:
+          Fixed switch for the endpoint supply. The enable signal is the
+          port's pwren-gpios line. Its state is inherited from firmware
+          until the root port can safely sequence power and reset.
+        unevaluatedProperties: false
+
+      vpcie3v3-supply:
+        description: Supply for the endpoint behind this root port.
 
       clkreq-gpios:
         description:

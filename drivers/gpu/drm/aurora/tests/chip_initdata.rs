@@ -90,7 +90,9 @@ mod suite {
             ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
-            rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
+            rd(true, max.render_pairs()) => 32,
+            rd(false, 1) => queue::sksm_render_slots(false),
+            queue::sksm_render_slots(false) => 36, rd(false, 2) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
             !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
         /* Every other command set takes exact counts, M5's and later only on two pairs. */
@@ -309,7 +311,8 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, 0xffff_fc20_0010_8000),
                 region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
-                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), sksm_rings: empty(),
+                priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0012_0000),
                 qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
                 pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0060_0000),
@@ -401,7 +404,7 @@ mod suite {
         let mut data = initdata::InitData {
             profile: prof, root: mk(&mut root, fw_va(0x10_0000)),
             region_a: vb(fw_va(0x10_8000)), fwctl: vb(fw_va(0x11_0000)), log_buf,
-            bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+            bundle: mk(&mut bundle, bva), sksm_rings: e(), priv_cluster: mk(&mut priv_c, pva),
             hwdata_b: mk(&mut hwdata_b, fw_va(0x23_c000)),
             policy: mk(&mut policy, fw_va(0x24_8000)),
             qos: e(), zero_page: e(), pb_desc: e(), page_pool_desc: e(), comp_ring0: e(),
@@ -539,7 +542,7 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, fw_va(0x10_0000)),
                 region_a: vb(fw_va(0x10_8000)), fwctl: vb(fw_va(0x11_0000)), log_buf,
-                bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                bundle: mk(&mut bundle, bva), sksm_rings: e(), priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: mk(&mut hwdata_b, fw_va(0x23_c000)),
                 policy: mk(&mut policy, fw_va(0x24_8000)),
                 qos: e(), zero_page: e(), pb_desc: e(), page_pool_desc: e(), comp_ring0: e(),
@@ -743,6 +746,7 @@ mod suite {
                 ..initdata::FwBuf::empty()
             },
             bundle: mk_buf(&mut bundle, bva),
+            sksm_rings: initdata::FwBuf::empty(),
             priv_cluster: mk_buf(&mut priv_c, pva),
             hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
             policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
@@ -1087,6 +1091,7 @@ mod suite {
                 ..initdata::FwBuf::empty()
             },
             bundle: mk_buf(&mut bundle, 0xffff_fc20_0012_c000),
+            sksm_rings: initdata::FwBuf::empty(),
             priv_cluster: mk_buf(&mut priv_c, 0xffff_fc20_0013_8000),
             hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
             policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
@@ -1307,6 +1312,7 @@ mod suite {
                 ..initdata::FwBuf::empty()
             },
             bundle: mk_buf(&mut bundle, 0xffff_fc20_0012_c000),
+            sksm_rings: initdata::FwBuf::empty(),
             priv_cluster: mk_buf(&mut priv_c, 0xffff_fc20_0013_8000),
             hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
             policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
@@ -1615,13 +1621,24 @@ mod suite {
     fn test_demand_effort_chips() {
         let base = ok!(chip::lookup_by_id(0x8140));
         for ver in [[26, 6, 2], [27, 2, 0]] {
-            assert!(!chip::select_sksm_for_fw(base, ver).has_demand_effort());
+            let spec = chip::select_sksm_for_fw(base, ver);
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
-        for id in [0x6050, 0x8142] {
-            assert!(ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6050, 0x8142, 0x8152] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
         }
-        for id in [0x6040, 0x6041, 0x8132] {
-            assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6040, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
+        }
+        for id in [0x8132, 0x8103] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
     }
 
@@ -1802,6 +1819,10 @@ mod suite {
             core::ptr::eq(by_id, j813),
             j813.is_m5_family(), j704.is_m5_family(),
             j813.is_j813_forms(), j704.is_j813_forms(),
+            queue::sksm_ta_waits_all_queue_compute(j813),
+            queue::sksm_ta_waits_all_queue_compute(j704),
+            !queue::sksm_ta_waits_all_queue_compute(ok!(chip::lookup_by_id(0x6050))),
+            !queue::sksm_ta_waits_all_queue_compute(ok!(chip::lookup_by_id(0x8140))),
             !j813.has_sksm_gtp_slices(), !j704.has_sksm_gtp_slices(),
             j813.firmware_cross_waits(), j813.firmware_render_cross_waits(),
             j704.firmware_cross_waits(), j704.firmware_render_cross_waits(),
@@ -1891,7 +1912,8 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
                 region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
-                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), sksm_rings: empty(),
+                priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0012_0000),
                 qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
                 pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0060_0000),
