@@ -1670,6 +1670,7 @@ impl Queue {
         sc.pinned_vm = Some(self.vm.clone());
         sc.quarantine_claim = claim.take();
         self.fw.quarantine_sksm_comp_graph(sc);
+        self.fw.kick_held_kills_work();
         true
     }
     pub(super) fn release_sksm_render(
@@ -1754,6 +1755,7 @@ impl Queue {
         sr.pinned_vm = Some(vm.clone());
         sr.quarantine_claim = claim.take().map(QuotaClaim::quarantined);
         fw.quarantine_sksm_render_graph(slot_id, sr);
+        fw.kick_held_kills_work();
         true
     }
     pub(crate) fn destroy(&self) {

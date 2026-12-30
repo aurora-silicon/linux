@@ -2014,4 +2014,156 @@ mod suite {
             }
         }
     }
+
+    #[test]
+    fn test_sksm_quarantined_inflight_deep_sleep_drain_and_register_stop() {
+        use fw::{
+            any_active_slot_in_flight_except, slots_work_left_except, ActiveSlotMask,
+            AuxSlotAliases, SlotEntry, SlotFinish,
+        };
+        use kernel::dma_fence::RawDmaFence;
+        use sleep::StageAQuiescence as Q;
+
+        let active = ActiveSlotMask::new();
+        let aliases = AuxSlotAliases::new();
+        let mut slots = ok!(KVec::with_capacity(chip::MAX_QIDS as usize, GFP_KERNEL));
+        for _ in 0..chip::MAX_QIDS as usize {
+            ok!(slots.push(None, GFP_KERNEL));
+        }
+
+        let live_ev = fw::SKSM_COMP_QID_BASE;
+        let q_comp_ev = fw::SKSM_COMP_QID_BASE + 1;
+        let q_unkilled_ev = fw::SKSM_COMP_QID_BASE + 2;
+        let (q_ta, q_fs) = fw::sksm_render_pair_qids(0);
+
+        let live_slot = stamp_slot!(live_ev);
+        let q_comp_slot = stamp_slot!(q_comp_ev);
+        let q_unkilled_slot = stamp_slot!(q_unkilled_ev);
+        let q_rend_slot = stamp_slot!(q_fs);
+
+        let (live_fence, live_stamp) = ok!(live_slot.push(true));
+        let (comp_fence, _comp_stamp) = ok!(q_comp_slot.push(true));
+        let (unkilled_fence, unkilled_stamp) = ok!(q_unkilled_slot.push(true));
+        let (rend_fence, _rend_stamp) = ok!(q_rend_slot.push(false));
+
+        slots[live_ev as usize] = Some(SlotEntry::for_test(live_slot.clone(), u32::MAX));
+        slots[q_comp_ev as usize] = Some(SlotEntry::for_test(q_comp_slot.clone(), u32::MAX));
+        slots[q_unkilled_ev as usize] =
+            Some(SlotEntry::for_test(q_unkilled_slot.clone(), u32::MAX));
+        slots[q_fs as usize] = Some(SlotEntry::for_test(q_rend_slot.clone(), q_ta));
+        for ev in [live_ev, q_comp_ev, q_unkilled_ev, q_fs] {
+            active.set(ev);
+        }
+        aliases.set(q_ta, q_fs);
+
+        /* Quarantine entry with in_flight() > 0 keeps slots, active bits, aliases, and fences live. */
+        checks!(
+            SlotEntry::detach(
+                &mut slots[q_comp_ev as usize], q_comp_ev, &active, &aliases, SlotFinish::IfIdle,
+            ).is_none(),
+            SlotEntry::detach(
+                &mut slots[q_fs as usize], q_fs, &active, &aliases, SlotFinish::IfIdle,
+            ).is_none(),
+            active.is_set(q_comp_ev),
+            active.is_set(q_fs),
+            !shim::fence_is_signaled(comp_fence.raw()),
+            !shim::fence_is_signaled(rend_fence.raw()),
+        );
+        eqs!(aliases.resolve(q_ta) => q_fs);
+
+        let in_flight = |slots: &[Option<SlotEntry>], mask: u128| {
+            any_active_slot_in_flight_except(&active, slots, mask, |ev, slot| {
+                let _ = active.clear_if_idle(ev, || slot.in_flight());
+            })
+        };
+
+        /* Deep-sleep stage_c_drain ignores only killed/pending-kill quarantined SKSM slots; live
+         * work and unkilled quarantined graphs (e.g. active ray traversal) still block drain. */
+        let killed_mask = (1u128 << q_comp_ev) | (1u128 << q_fs);
+        checks!(in_flight(slots.as_slice(), 0), in_flight(slots.as_slice(), killed_mask));
+        eqs!(
+            slots_work_left_except(&active, slots.as_slice(), 0) => (4, 4),
+            slots_work_left_except(&active, slots.as_slice(), killed_mask) => (2, 2),
+        );
+
+        /* Live slot retires; unkilled quarantined graph still blocks deep-sleep drain. */
+        eqs!(live_slot.retire_hardirq(live_stamp, 1) => 1);
+        checks!(shim::fence_is_signaled(live_fence.raw()), in_flight(slots.as_slice(), killed_mask));
+        eqs!(slots_work_left_except(&active, slots.as_slice(), killed_mask) => (1, 1));
+
+        /* Unkilled quarantined graph retires; deep-sleep drain now succeeds without -EBUSY while
+         * strict drain (s2idle / hib_freeze, mask = 0) still sees the unretired killed slots. */
+        eqs!(q_unkilled_slot.retire_hardirq(unkilled_stamp, 2) => 1);
+        checks!(
+            shim::fence_is_signaled(unkilled_fence.raw()),
+            !in_flight(slots.as_slice(), killed_mask),
+            in_flight(slots.as_slice(), 0),
+            !active.is_set(live_ev),
+            !active.is_set(q_unkilled_ev),
+            active.is_set(q_comp_ev),
+            active.is_set(q_fs),
+            !shim::fence_is_signaled(comp_fence.raw()),
+            !shim::fence_is_signaled(rend_fence.raw()),
+        );
+        eqs!(
+            slots_work_left_except(&active, slots.as_slice(), killed_mask) => (0, 0),
+            slots_work_left_except(&active, slots.as_slice(), 0) => (2, 2),
+        );
+
+        /* Before ContextKill ack (settled_mask = 0), stage_a_register_stop still refuses; manual
+         * Stage A (allow_live = false -> settled_mask = 0) also refuses. */
+        let unsettled = Q {
+            quarantined_sksm_comp: 1,
+            quarantined_sksm_render: 1,
+            settled_sksm: 0,
+            held_kills: 2,
+            healthy: true,
+            ..Q::default()
+        };
+        checks!(!unsettled.is_quiescent_live(), in_flight(slots.as_slice(), 0));
+
+        /* Once ContextKill acks settle both graphs, stage_a_register_stop(allow_live = true) passes
+         * settled_mask without -EBUSY, and fences remain unsignaled until ASC actually stops (so an
+         * aborted sleep never prematurely cancels fences). */
+        let settled = Q {
+            quarantined_sksm_comp: 1,
+            quarantined_sksm_render: 1,
+            settled_sksm: 2,
+            held_kills: 0,
+            healthy: true,
+            ..Q::default()
+        };
+        checks!(
+            settled.is_quiescent_live(),
+            !settled.is_quiescent(),
+            !in_flight(slots.as_slice(), killed_mask),
+            active.is_set(q_comp_ev),
+            active.is_set(q_fs),
+            !shim::fence_is_signaled(comp_fence.raw()),
+            !shim::fence_is_signaled(rend_fence.raw()),
+        );
+        eqs!(aliases.resolve(q_ta) => q_fs);
+
+        /* After ASC stops, stage_a_park_sksm -> stage_a_reclaim_quarantine detaches both slots and
+         * aborts remaining fences with -ECANCELED. */
+        for ev in [q_comp_ev, q_fs] {
+            let ent = ok!(SlotEntry::detach(
+                &mut slots[ev as usize], ev, &active, &aliases, SlotFinish::Always,
+            ).ok_or(EINVAL));
+            ent.finish(0);
+        }
+        checks!(
+            active.is_empty(),
+            !in_flight(slots.as_slice(), 0),
+            shim::fence_is_signaled(comp_fence.raw()),
+            shim::fence_is_signaled(rend_fence.raw()),
+        );
+        eqs!(
+            aliases.resolve(q_ta) => q_ta,
+            q_comp_slot.in_flight() => 0,
+            q_rend_slot.in_flight() => 0,
+            sksm_fence_err(&comp_fence) => ECANCELED.to_errno(),
+            sksm_fence_err(&rend_fence) => ECANCELED.to_errno(),
+        );
+    }
 }

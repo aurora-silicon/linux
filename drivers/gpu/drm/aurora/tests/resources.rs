@@ -1410,4 +1410,40 @@ mod suite {
         let post = Q { healthy: true, ..Q::default() };
         checks!(post.is_quiescent_live(), post.is_quiescent());
     }
+
+    #[test]
+    fn test_sksm_quarantined_kill_role_and_mutual_hold() {
+        use fw::{
+            quarantined_graph_kill_role as role, sksm_kill_now as kill, KillNow,
+            QuarantinedKillRole::{BlockForeign as Block, IgnoreForForeign as Ignore},
+        };
+
+        /* Only an unsettled, undrained graph NOT waiting in held_kills (i.e. an unkilled active
+         * graph like ray traversal, or a ContextKill already published and awaiting firmware ack)
+         * blocks foreign ContextKill. Already-settled M5 graphs and peers also waiting in
+         * held_kills must not cause a 26 s mutual deadlock. */
+        let (t, f) = (true, false);
+        for (lets_stop, drained, in_held, want) in [
+            (f, f, f, Block),
+            (f, f, t, Ignore),
+            (f, t, f, Ignore),
+            (f, t, t, Ignore),
+            (t, f, f, Ignore),
+            (t, f, t, Ignore),
+            (t, t, f, Ignore),
+            (t, t, t, Ignore),
+        ] {
+            eqs!(role(lets_stop, drained, in_held) => want);
+        }
+
+        /* With mutual held-kill peers and settled M5 graphs excluded (foreign_compute = false,
+         * foreign_render = false), an idle compositor keeping stalled = false must not hold
+         * ContextKill for 26 s; once one kill publishes (moving to BlockForeign while awaiting its
+         * ack), the next held kill briefly waits until that ack arrives. */
+        eqs!(
+            kill(t, f, f, f, f, 0, f, f) => KillNow::Now,
+            kill(f, f, f, f, f, 0, f, f) => KillNow::Now,
+            kill(t, f, t, f, f, 0, f, f) => KillNow::Hold,
+        );
+    }
 }
