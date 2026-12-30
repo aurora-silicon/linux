@@ -1,0 +1,8 @@
+# Intentional removals of pull requests or commits that were contained in a
+# previous distribution release of the same kernel series.
+#
+# Format (one entry per line; blank lines and lines starting with '#' are ignored):
+#   <series>  <#pr-number|sha>  <reason>
+#
+# Example:
+#   7.4  #8706  replaced by follow-up PR #9999
