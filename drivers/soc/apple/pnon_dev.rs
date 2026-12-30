@@ -252,29 +252,45 @@ impl Drop for WipeHandle {
     }
 }
 
-/// Extracts a stored owner handle into a [`WipeHandle`] and volatile-wipes
-/// the in-place `Option` storage before clearing it to `None`.
-fn take_owner_wiped(slot: &mut Option<[u8; SCRD_ACM_HANDLE_LEN]>) -> Option<WipeHandle> {
-    let handle = match slot.as_mut() {
-        Some(bytes) => {
-            let handle = WipeHandle::from_array_ref(bytes);
-            image::wipe(bytes);
-            Some(handle)
-        }
-        None => None,
-    };
-    *slot = None;
-    handle
+/// Always-initialized storage for the active `/dev/sep-pnon` ACM owner context
+/// handle. Every overwrite, take, and drop volatile-wipes `bytes` in place so
+/// handle material never lingers in `SepData` or uninitialized enum storage.
+pub(crate) struct OwnerSlot {
+    present: bool,
+    bytes: [u8; SCRD_ACM_HANDLE_LEN],
 }
 
-/// Stores a new owner handle in `slot`, volatile-wiping any prior handle in
-/// place first.
-fn store_owner_wiped(slot: &mut Option<[u8; SCRD_ACM_HANDLE_LEN]>, handle: &WipeHandle) {
-    if let Some(prev) = slot.as_mut() {
-        image::wipe(prev);
+impl OwnerSlot {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            present: false,
+            bytes: [0u8; SCRD_ACM_HANDLE_LEN],
+        }
     }
-    let dst = slot.insert([0u8; SCRD_ACM_HANDLE_LEN]);
-    dst.copy_from_slice(handle.as_bytes());
+
+    fn copy_handle(&self) -> Option<WipeHandle> {
+        self.present.then(|| WipeHandle::from_array_ref(&self.bytes))
+    }
+
+    fn store(&mut self, handle: &WipeHandle) {
+        image::wipe(&mut self.bytes);
+        self.bytes.copy_from_slice(handle.as_bytes());
+        self.present = true;
+    }
+
+    fn take(&mut self) -> Option<WipeHandle> {
+        let handle = self.copy_handle();
+        image::wipe(&mut self.bytes);
+        self.present = false;
+        handle
+    }
+}
+
+impl Drop for OwnerSlot {
+    fn drop(&mut self) {
+        image::wipe(&mut self.bytes);
+        self.present = false;
+    }
 }
 
 /// Applies transaction-state updates for a completed `/dev/sep-pnon` call and
@@ -315,11 +331,7 @@ impl SepData {
 
     fn pnon_user_call_inner(&self, req: &mut [u8]) -> Result<(Kind, u32, KVec<u8>)> {
         let op = user_op(req).ok_or(EPERM)?;
-        let owner = self
-            .pnon_owner
-            .lock()
-            .as_ref()
-            .map(WipeHandle::from_array_ref);
+        let owner = self.pnon_owner.lock().copy_handle();
         gate(op, req, self.pnon_state(owner.is_some()))?;
         if needs_owner(op) {
             let at = marker_place(op, req)?;
@@ -405,7 +417,12 @@ impl SepData {
     /// authorizes no key, so unlike a key operation's it does not stop
     /// /dev/sep-key.
     fn pnon_drop_owner(&self) {
-        let handle = take_owner_wiped(&mut self.pnon_owner.lock());
+        // Every caller touching `pnon_owner` (`pnon_user_call_inner`,
+        // `pnon_owner_proof`, `pnon_release_trampoline`) is serialized by the
+        // non-concurrent `BioChardev::register` device lock, and `pnon_unbind`
+        // drains that registration before calling here. Release `pnon_owner`
+        // before the blocking `scrd` IPC.
+        let handle = self.pnon_owner.lock().take();
         if let Some(handle) = handle {
             if self.delete_unlock_evaluation(handle.as_bytes()).is_err() {
                 dev_warn_ratelimited!(self.dev, "pnon: could not delete the owner context\n");
@@ -536,7 +553,7 @@ impl SepData {
                 _ => Err(EIO),
             };
         }
-        store_owner_wiped(&mut self.pnon_owner.lock(), &ctx);
+        self.pnon_owner.lock().store(&ctx);
         Ok(0)
     }
 
@@ -1085,34 +1102,65 @@ mod tests {
             0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed,
             0xfe, 0xef,
         ];
-        let mut slot: Option<[u8; SCRD_ACM_HANDLE_LEN]> = None;
+        let other = [0x5au8; SCRD_ACM_HANDLE_LEN];
+        let mut slot = OwnerSlot::empty();
+        assert!(!slot.present);
+        assert_eq!(slot.bytes, [0u8; SCRD_ACM_HANDLE_LEN]);
+        assert!(slot.copy_handle().is_none());
+        assert!(slot.take().is_none());
 
         {
             let guard = WipeHandle::from_array_ref(&secret);
-            store_owner_wiped(&mut slot, &guard);
-            assert_eq!(slot, Some(secret));
+            slot.store(&guard);
+            assert!(slot.present);
+            assert_eq!(slot.bytes, secret);
+            assert_eq!(slot.copy_handle().unwrap().as_bytes(), &secret);
         }
 
-        // Taking the owner handle must zero the in-place Option storage before
-        // clearing to None, and dropping the returned guard must wipe the stack.
-        let taken = take_owner_wiped(&mut slot);
-        assert!(slot.is_none());
-        let slot_ptr = (&raw const slot).cast::<u8>();
-        let mut slot_bytes = [0u8; core::mem::size_of::<Option<[u8; SCRD_ACM_HANDLE_LEN]>>()];
-        for (i, dst) in slot_bytes.iter_mut().enumerate() {
-            // SAFETY: `slot` is live stack storage for its full size.
-            *dst = unsafe { core::ptr::read_volatile(slot_ptr.add(i)) };
+        // Overwriting replaces the stored handle cleanly, and taking it zeros
+        // the always-initialized `bytes` buffer without any uninit storage.
+        {
+            let guard = WipeHandle::from_array_ref(&other);
+            slot.store(&guard);
+            assert_eq!(slot.bytes, other);
         }
-        assert!(!contains(&slot_bytes, &secret));
+        let taken = slot.take().unwrap();
+        assert!(!slot.present);
+        assert_eq!(slot.bytes, [0u8; SCRD_ACM_HANDLE_LEN]);
+        assert!(slot.take().is_none());
+        assert_eq!(taken.as_bytes(), &other);
 
-        let mut guard = core::mem::ManuallyDrop::new(taken.unwrap());
-        assert_eq!(guard.as_bytes(), &secret);
-        // SAFETY: `guard` is initialized and never dropped again.
-        unsafe { core::ptr::drop_in_place(&mut *guard) };
-        let guard_ptr = (&raw const guard).cast::<u8>();
-        for i in 0..SCRD_ACM_HANDLE_LEN {
-            // SAFETY: `guard` remains live stack storage for its full size.
-            assert_eq!(unsafe { core::ptr::read_volatile(guard_ptr.add(i)) }, 0);
+        // Dropping `WipeHandle` must volatile-wipe its transparent byte array.
+        let mut guard = core::mem::MaybeUninit::new(taken);
+        let guard_ptr = guard.as_mut_ptr();
+        // SAFETY: `guard_ptr` points to the initialized `WipeHandle` inside
+        // `MaybeUninit` (never dropped again); `.0` is a padding-free
+        // `[u8; SCRD_ACM_HANDLE_LEN]` explicitly zeroed by `WipeHandle::drop()`.
+        unsafe {
+            core::ptr::drop_in_place(guard_ptr);
+            let bytes_ptr = core::ptr::addr_of!((*guard_ptr).0).cast::<u8>();
+            for i in 0..SCRD_ACM_HANDLE_LEN {
+                assert_eq!(core::ptr::read_volatile(bytes_ptr.add(i)), 0);
+            }
+        }
+
+        // Dropping `OwnerSlot` itself must volatile-wipe `bytes` and clear
+        // `present`.
+        let mut dropped_slot = core::mem::MaybeUninit::new(OwnerSlot::empty());
+        let slot_ptr = dropped_slot.as_mut_ptr();
+        // SAFETY: `slot_ptr` points to the initialized `OwnerSlot` inside
+        // `MaybeUninit` (never dropped again); `OwnerSlot::drop()` explicitly
+        // zeroes the padding-free `bytes` array and clears `present`.
+        unsafe {
+            (*slot_ptr).store(&WipeHandle::from_array_ref(&secret));
+            core::ptr::drop_in_place(slot_ptr);
+            assert!(!core::ptr::read_volatile(core::ptr::addr_of!(
+                (*slot_ptr).present
+            )));
+            let bytes_ptr = core::ptr::addr_of!((*slot_ptr).bytes).cast::<u8>();
+            for i in 0..SCRD_ACM_HANDLE_LEN {
+                assert_eq!(core::ptr::read_volatile(bytes_ptr.add(i)), 0);
+            }
         }
     }
 }
