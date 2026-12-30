@@ -2650,7 +2650,7 @@ mod tests {
             mbox: core::ptr::null_mut(),
         }; 2];
         let mut c = KBox::new(
-            SleepCommit::new(core::ptr::null_mut(), SLEEP_F_IDLE_OFF, peers),
+            SleepCommit::new(core::ptr::null_mut(), crate::sleep::SLEEP_F_IDLE_OFF, peers),
             GFP_KERNEL,
         )
         .expect("KBox alloc failed");
