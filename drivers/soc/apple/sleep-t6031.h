@@ -1851,6 +1851,12 @@ static int t6031_sleep_map_regs(struct apple_sleep *s)
 			return dev_err_probe(s->dev, -ENOMEM, "cannot map %s\n", name);
 	}
 	t6031.amcc_count = i;
+	/* Contiguous from amcc0: none named past the first missing one. */
+	for (unsigned int j = i + 1; j < T6031_AMCC_COUNT; j++) {
+		snprintf(name, sizeof(name), "amcc%u", j);
+		if (of_property_match_string(np, "reg-names", name) >= 0)
+			return dev_err_probe(s->dev, -EINVAL, "%s without amcc%u\n", name, i);
+	}
 	if (i != T6031_AMCC_COUNT && i != T6034_AMCC_COUNT)
 		return dev_err_probe(s->dev, -EINVAL, "%u AMCCs\n", i);
 	t6031.live_mem = i != T6031_AMCC_COUNT;
