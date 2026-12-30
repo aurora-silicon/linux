@@ -728,6 +728,11 @@ struct apple_dcp_hw_data {
 	bool bw_scratch_ram;
 	/* Number of per-dcp-index entries in @s2r_layout (0 = single layout). */
 	u8 s2r_indexed_layouts;
+	/*
+	 * A main processor's data on a board without a built-in panel, where it
+	 * drives external outputs as the external processors do (dcp_hw_data()).
+	 */
+	const struct apple_dcp_hw_data *without_panel;
 };
 
 static inline bool dcp_hw_is_h17p_external(const struct apple_dcp_hw_data *hw)

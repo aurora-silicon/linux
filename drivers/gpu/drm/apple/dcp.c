@@ -963,6 +963,25 @@ static bool dcp_desktop_external(struct apple_dcp *dcp)
 }
 
 /*
+ * The hardware data of @dev's processor. A main processor whose node has no
+ * panel drives external outputs only (the T8152 Mac mini's).
+ */
+static const struct apple_dcp_hw_data *dcp_hw_data(struct device *dev)
+{
+	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+
+	if (hw && hw->without_panel) {
+		struct device_node *panel __free(device_node) =
+			of_get_compatible_child(dev->of_node, "apple,panel-mini-led") ?:
+			of_get_compatible_child(dev->of_node, "apple,panel");
+
+		if (!panel)
+			return hw->without_panel;
+	}
+	return hw;
+}
+
+/*
  * The T6041 external processors, and the Mac mini's (J773g) T8132 ones on
  * macOS 27.2: macOS drives the mini's HDMI port from dcpext0 alone, through
  * the LPDPTX PHY (source select = dcp-index 1) and a PS190 DP-to-HDMI
@@ -972,7 +991,7 @@ static bool dcp_desktop_external(struct apple_dcp *dcp)
  */
 static bool dcp_desktop_external_node(struct device *dev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(dev);
 
 	return (hw && hw->desktop_external) ||
 	       apple_t8132_dcpext_hdmi_v27_2(dev->of_node);
@@ -8822,7 +8841,7 @@ static bool dcp_v27_sleep_transport_supported(struct apple_dcp *dcp)
 static enum dcp_v27_variant dcp_v27_variant(struct device *dev)
 {
 	const struct apple_dcp_hw_data *hw =
-		dev->driver ? of_device_get_match_data(dev) : NULL;
+		dev->driver ? dcp_hw_data(dev) : NULL;
 
 	return hw ? hw->v27_variant : DCP_V27_VARIANT_COMMON;
 }
@@ -8914,7 +8933,7 @@ static bool dcp_ext272_admitted(struct device *dev)
 
 static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(dev);
 	const struct dcp_v14_board *v14_board;
 	char compat_str[DCP_FW_VERSION_STR_LEN];
 	char fw_str[DCP_FW_VERSION_STR_LEN];
@@ -10314,14 +10333,15 @@ static void dcp_panel_routes_give_up(struct device *dev, int err)
 
 /*
  * The external processors whose failure must not take the DRM device down:
- * T8122's, T6041's, T6050's and T8142's dcpext, and the J773g's on 27.2. One
- * that fails to probe or bind joins as an unusable pipe (ext_dead), and the
- * other displays go on without it.
+ * T8122's, T6041's, T6050's, T8142's and T8152's dcpext, T8152's main one
+ * without a panel, and the J773g's on 27.2. One that fails to probe or bind
+ * joins as an unusable pipe (ext_dead), and the other displays go on without
+ * it.
  * With every processor failed the DRM device has no pipe and does not bind.
  */
 static bool dcp_ext_is_failsafe(struct device *dev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(dev);
 
 	return (hw && hw->ext_failsafe) ||
 	       apple_t6030_dcpext_v27_2(dev->of_node) ||
@@ -11347,7 +11367,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
 
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(&pdev->dev);
 	enum dcp_firmware_version fw_compat;
 	struct device *dev = &pdev->dev;
 	struct apple_dcp *dcp;
@@ -11541,7 +11561,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	ret = dcpavserv_edid_retry_init(dcp);
 	if (ret)
 		return ret;
-	dcp->hw = *(struct apple_dcp_hw_data *)of_device_get_match_data(dev);
+	dcp->hw = *dcp_hw_data(dev);
 	dcp_apply_dt_profile(dcp);
 	/*
 	 * v27_early_stop's layout has no DART streams: firmware 26.6's sleep takes
@@ -11644,23 +11664,14 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
 	/*
-	 * T8152 desktop HDMI (J873g): main DCP driving the dedicated lpdptx PHY
-	 * through the PS190 converter. Stage 1 already negotiated RTKit when
+	 * T8152 desktop HDMI (J873g): Stage 1 already negotiated RTKit when
 	 * lighting HDMI and stopped the AFK endpoints at handoff, so adopt the
-	 * running RTKit session and open the DPTX controller (0x24) and ports
-	 * (0x2a) where the 27.2 firmware serves them.
+	 * running RTKit session.
 	 */
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
-	    of_property_match_string(dev->of_node, "apple,connector-type", "HDMI-A") >= 0) {
-		dcp->hw.num_dptx_ports = 2;
-		dcp->hw.only_120hz_modes = false;
-		dcp->hw.sink_metadata_edid = true;
-		dcp->hw.link_report = true;
-		dcp->hw.dptx_endpoint = DPTX_ENDPOINT;
-		dcp->hw.dptx_controller = true;
+	    of_property_match_string(dev->of_node, "apple,connector-type", "HDMI-A") >= 0)
 		dcp->hw.afk_adopt_endpoints = true;
-	}
 	/*
 	 * An earlier Aura stage may have already negotiated RTKit on a T8152
 	 * external DCP before handing off; adopt the running session and
@@ -12346,7 +12357,7 @@ static int dcp_platform_probe_iboot(struct platform_device *pdev)
 		return ret;
 	dcp->dev = dev;
 	spin_lock_init(&dcp->afk_tx_lock);
-	dcp->hw = *(struct apple_dcp_hw_data *)of_device_get_match_data(dev);
+	dcp->hw = *dcp_hw_data(dev);
 	dcp->fw_compat = dcp->hw.firmware_compat;
 	ret = iommu_device_use_default_domain(dev);
 	if (ret)
@@ -12360,7 +12371,7 @@ static int dcp_platform_probe_iboot(struct platform_device *pdev)
 
 static int dcp_platform_probe(struct platform_device *pdev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(&pdev->dev);
 	struct device *dev = &pdev->dev;
 	struct apple_dcp *dcp;
 	void *group;
@@ -20258,23 +20269,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 };
 
 /*
- * T8152 (J804) internal panel DCP: iBoot leaves the 27.2 firmware running with
- * its locked Gen3 display DARTs in the 1 TiB + 64 GiB window (41-bit DVA).
- */
-static const struct apple_dcp_hw_data apple_dcp_hw_t8152 = {
-	.firmware_dma_bits = 41,
-	.num_dptx_ports = 0,
-	.adopt_live_session = true,
-	.firmware_compat = DCP_FIRMWARE_V_27_0,
-	.only_120hz_modes = true,
-	.fw27_xrgb_x_alpha = true,
-};
-
-/*
- * T8152 (J873g) external USB-C display processors (dcpext0/dcpext1): iBoot
- * leaves the 27.x firmware running idle with locked Gen3 display DARTs in the
- * 1 TiB + 64 GiB window (41-bit DVA). Type-C routes are applied after the ATC
- * PHY finishes bringing up AUX and the DP PLL.
+ * T8152 external display processors (dcpext0/dcpext1), and the main one of a
+ * Mac without a panel (J873g): iBoot leaves the 27.x firmware running idle with
+ * locked Gen3 display DARTs in the 1 TiB + 64 GiB window (41-bit DVA). The
+ * firmware serves the DPTX controller at endpoint 0x24 and the ports at 0x2a.
+ * Type-C routes are applied after the ATC PHY finishes bringing up AUX and the
+ * DP PLL.
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8152_dcpext = {
 	.external_processor = true,
@@ -20283,12 +20283,27 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8152_dcpext = {
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_V_27_0,
 	.sink_metadata_edid = true,
+	.link_report = true,
 	.dptx_endpoint = DPTX_ENDPOINT,
 	.dptx_controller = true,
 	.ext_failsafe = true,
 	.ext_holds_int_pipe = true,
 	.typec_route_after_phy = true,
 	.fw27_xrgb_x_alpha = true,
+};
+
+/*
+ * T8152 (J804) internal panel DCP: the external ones' 27.2 firmware and DART
+ * window, left running by iBoot.
+ */
+static const struct apple_dcp_hw_data apple_dcp_hw_t8152 = {
+	.firmware_dma_bits = 41,
+	.num_dptx_ports = 0,
+	.adopt_live_session = true,
+	.firmware_compat = DCP_FIRMWARE_V_27_0,
+	.only_120hz_modes = true,
+	.fw27_xrgb_x_alpha = true,
+	.without_panel = &apple_dcp_hw_t8152_dcpext,
 };
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)

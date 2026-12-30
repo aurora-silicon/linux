@@ -393,7 +393,7 @@ static void *devm_kmemdup(struct device *dev, const void *src, size_t len, unsig
     (void)dev; (void)src; (void)len; (void)gfp;
     return NULL;
 }
-static const struct apple_dcp_hw_data *of_device_get_match_data(struct device *dev)
+static const struct apple_dcp_hw_data *dcp_hw_data(struct device *dev)
 {
     return dev->hw;
 }
