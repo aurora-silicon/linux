@@ -493,6 +493,26 @@ static bool __init gate_marked(const struct device_node *np)
 	return !of_property_read_u32(np, gate_soc->marker, &val) && val == 1;
 }
 
+/* The crossbars this gate enabled, for sibling dcpexts that share them. */
+static const struct device_node *gate_xbars_enabled[16] __initdata;
+
+static bool __init gate_xbar_enabled_here(const struct device_node *np)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(gate_xbars_enabled); i++)
+		if (gate_xbars_enabled[i] == np)
+			return true;
+	return false;
+}
+
+static void __init gate_xbar_note(const struct device_node *np)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(gate_xbars_enabled); i++)
+		if (!gate_xbars_enabled[i]) {
+			gate_xbars_enabled[i] = np;
+			return;
+		}
+}
+
 static bool __init gate_disabled(const struct device_node *np)
 {
 	const char *status;
@@ -2176,8 +2196,12 @@ static void __init gate_describe(void)
  * 14.7.0 firmware: they are enabled exactly when dcpext is and the internal
  * DCP runs that firmware, and must be disabled until then.
  */
-/* The changeset that enabled the dcpext; only the KUnit test reverts it. */
-static struct of_changeset *gate_t8122_dcpext_cs __initdata;
+/*
+ * The changesets that enabled the dcpexts, in the order they were applied
+ * (T6031 has four dcpexts); only the KUnit test reverts them.
+ */
+static struct of_changeset *gate_t8122_dcpext_cs[4] __initdata;
+static unsigned int gate_t8122_dcpext_ncs __initdata;
 
 /* The most display crossbars a dcpext's routes switch (2 on T8122, up to 4 on T6031). */
 #define GATE_T8122_XBARS	4
@@ -2401,6 +2425,8 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	struct device_node *entry = NULL, *link;
 	struct device_node *fbdma = NULL;
 	struct device_node *xbar[GATE_T8122_XBARS] = {};
+	struct device_node *xbar_new[GATE_T8122_XBARS];
+	unsigned int nxbar_new = 0;
 	struct device_node *common[GATE_T8122_XBARS] = {};
 	struct of_phandle_args args;
 	struct of_changeset *cs;
@@ -2410,6 +2436,8 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	const char *ready_prop = is_t6031 ? "apple,t6031-dcpext-firmware-ready"
 					  : "apple,t8122-dcpext-firmware-ready";
 	int share_dart, ret, i, nxbar = 0;
+	unsigned int ext_n = 0;
+	char ext_entry[16] = "report@11";
 	u32 ready;
 
 	if (!gate_disabled(np)) {
@@ -2462,9 +2490,15 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 					       i, &args))
 			break;
 		xbar[i] = args.np;
+		/*
+		 * On T6031 several dcpexts share each ATC's crossbar
+		 * (dcpext0 state 0, dcpext1 state 2): one a sibling enabled
+		 * here already is fine.
+		 */
 		if (args.args_count != 1 || args.args[0] ||
 		    !of_device_is_compatible(xbar[i], "apple,t6020-display-crossbar") ||
-		    !gate_disabled(xbar[i]))
+		    (!gate_disabled(xbar[i]) &&
+		     !(is_t6031 && gate_xbar_enabled_here(xbar[i]))))
 			break;
 		common[i] = gate_t8122_atc_common(xbar[i]);
 		if (!common[i])
@@ -2477,15 +2511,34 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	}
 	ps = of_parse_phandle(np, "power-domains", 0);
 	if (is_t6031) {
+		char cpu_label[16];
+
+		/*
+		 * dispextN_fe under dispextN_cpu. N other than 0 for the
+		 * engines with no port, handed off for merged modes; their PMP
+		 * DISPEXT request is report@(0x11 + N).
+		 */
+		static const char * const fe_labels[] = {
+			"dispext0_fe", "dispext1_fe", "dispext2_fe", "dispext3_fe",
+		};
+
 		if (!ps || !of_device_is_compatible(ps, gate_soc->pwrstate_compat) ||
-		    of_property_read_string(ps, "label", &label) ||
-		    strcmp(label, "dispext0_fe")) {
-			gate_ext_refuse(np, "its power state is not dispext0_fe");
+		    of_property_read_string(ps, "label", &label)) {
+			gate_ext_refuse(np, "its power state is not dispextN_fe");
 			goto put;
 		}
+		for (ext_n = 0; ext_n < ARRAY_SIZE(fe_labels); ext_n++)
+			if (!strcmp(label, fe_labels[ext_n]))
+				break;
+		if (ext_n == ARRAY_SIZE(fe_labels)) {
+			gate_ext_refuse(np, "its power state is not dispextN_fe");
+			goto put;
+		}
+		snprintf(cpu_label, sizeof(cpu_label), "dispext%u_cpu", ext_n);
+		snprintf(ext_entry, sizeof(ext_entry), "report@%x", 0x11 + ext_n);
 		ps_cpu = gate_ps_parent(ps);
-		if (!gate_ps_is(ps_cpu, "dispext0_cpu")) {
-			gate_ext_refuse(np, "its parent power state is not dispext0_cpu");
+		if (!gate_ps_is(ps_cpu, cpu_label)) {
+			gate_ext_refuse(np, "its parent power state is not its dispextN_cpu");
 			goto put;
 		}
 	} else if (!ps || !of_device_is_compatible(ps, gate_soc->pwrstate_compat) ||
@@ -2502,7 +2555,7 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	 * apple,pmp-report, and nothing requests it yet.
 	 */
 	entry = gate_reuse.report && gate_soc->dispext_entry ?
-		(is_t6031 ? gate_report_entry_any(gate_reuse.report, gate_soc->dispext_entry)
+		(is_t6031 ? gate_report_entry_any(gate_reuse.report, ext_entry)
 			  : gate_report_entry(gate_reuse.report, gate_soc->dispext_entry)) : NULL;
 	link = of_parse_phandle(np, "apple,pmp-report", 0);
 	of_node_put(link);
@@ -2564,8 +2617,11 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	 * ps_atcN_common on.
 	 */
 	for (i = 0; i < nxbar && !ret; i++) {
-		if (!gate_node_in(xbar, i, xbar[i]))
+		if (!gate_node_in(xbar, i, xbar[i]) && !gate_xbar_enabled_here(xbar[i])) {
 			ret = of_changeset_update_prop_string(cs, xbar[i], "status", "okay");
+			if (!ret)
+				xbar_new[nxbar_new++] = xbar[i];
+		}
 		if (!ret && !gate_node_in(common, i, common[i]) &&
 		    !of_device_is_compatible(xbar[i], "apple,t8122-display-crossbar") &&
 		    !of_device_is_compatible(xbar[i], "apple,t6031-display-crossbar") &&
@@ -2598,7 +2654,11 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 		gate_ext_refuse(np, "the gate could not enable it");
 		goto put;
 	}
-	gate_t8122_dcpext_cs = cs;
+	/* Only an applied changeset enabled them: siblings may share them now. */
+	for (i = 0; i < nxbar_new; i++)
+		gate_xbar_note(xbar_new[i]);
+	if (gate_t8122_dcpext_ncs < ARRAY_SIZE(gate_t8122_dcpext_cs))
+		gate_t8122_dcpext_cs[gate_t8122_dcpext_ncs++] = cs;
 	gate_info("enabled %pOF with its Type-C routes, DARTs, mailbox, %d display crossbar(s), display DART %pOF %s the display subsystem, CPU power floor and PMP DISPEXT request; started by the display driver\n",
 		  np, nxbar, disp_dart, share_dart ? "in" : "kept out of");
 	if (dcp_routes)
