@@ -15,7 +15,7 @@
 #define APPLE_AES_TEST_BOUNCE_SIZE	PAGE_SIZE
 
 struct apple_aes_test_engine_guard {
-	struct crypto_engine *engine;
+	struct apple_sio_aes *aes;
 	bool exited;
 };
 
@@ -47,9 +47,9 @@ static void apple_aes_test_engine_cleanup(void *data)
 {
 	struct apple_aes_test_engine_guard *guard = data;
 
-	if (!guard->exited && guard->engine) {
+	if (!guard->exited && guard->aes && guard->aes->engine) {
 		guard->exited = true;
-		crypto_engine_exit(guard->engine);
+		apple_sio_aes_exit_engine(guard->aes);
 	}
 }
 
@@ -102,7 +102,7 @@ apple_aes_test_setup_engine(struct kunit *test, struct device *dev,
 
 	aes->engine = crypto_engine_alloc_init(dev, false);
 	KUNIT_ASSERT_NOT_NULL(test, aes->engine);
-	guard->engine = aes->engine;
+	guard->aes = aes;
 
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test,
@@ -917,13 +917,13 @@ static void apple_aes_removing_aborts_before_pm_and_between_chunks(struct kunit 
 	 */
 	aes = apple_aes_test_alloc_dev(test, "apple-aes-rem-chunk", true);
 	apple_aes_test_alloc_bounce(test, aes);
-	apple_aes_test_setup_engine(test, aes->dev, aes, false);
 	pm_runtime_enable(aes->dev);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test,
 						  apple_aes_test_pm_runtime_cleanup,
 						  aes->dev),
 			0);
+	apple_aes_test_setup_engine(test, aes->dev, aes, false);
 
 	memset(src, 0x22, 2 * AES_BLOCK_SIZE);
 	memset(dst, 0x00, 2 * AES_BLOCK_SIZE);
@@ -964,8 +964,8 @@ static void apple_aes_exit_engine_drains_backlog_and_retries_ebusy(struct kunit 
 	struct apple_aes_test_irq_sim *sim;
 	struct apple_aes_test_comp *comps;
 	struct skcipher_request **reqs;
+	struct scatterlist *src_sg, *dst_sg;
 	struct apple_sio_aes *aes;
-	struct scatterlist src_sg, dst_sg;
 	u8 *src, *dst;
 	u8 (*ivs)[AES_BLOCK_SIZE];
 	unsigned int i, tries;
@@ -979,7 +979,6 @@ static void apple_aes_exit_engine_drains_backlog_and_retries_ebusy(struct kunit 
 	 */
 	aes = apple_aes_test_alloc_dev(test, "apple-aes-drain", true);
 	apple_aes_test_alloc_bounce(test, aes);
-	guard = apple_aes_test_setup_engine(test, aes->dev, aes, true);
 	pm_runtime_enable(aes->dev);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test,
@@ -989,16 +988,30 @@ static void apple_aes_exit_engine_drains_backlog_and_retries_ebusy(struct kunit 
 
 	src = kunit_kzalloc(test, 2 * AES_BLOCK_SIZE, GFP_KERNEL);
 	dst = kunit_kzalloc(test, 2 * AES_BLOCK_SIZE, GFP_KERNEL);
+	src_sg = kunit_kzalloc(test, sizeof(*src_sg), GFP_KERNEL);
+	dst_sg = kunit_kzalloc(test, sizeof(*dst_sg), GFP_KERNEL);
 	comps = kunit_kcalloc(test, nreqs, sizeof(*comps), GFP_KERNEL);
 	reqs = kunit_kcalloc(test, nreqs, sizeof(*reqs), GFP_KERNEL);
 	ivs = kunit_kcalloc(test, nreqs, sizeof(*ivs), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, src);
 	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, src_sg);
+	KUNIT_ASSERT_NOT_NULL(test, dst_sg);
 	KUNIT_ASSERT_NOT_NULL(test, comps);
 	KUNIT_ASSERT_NOT_NULL(test, reqs);
 	KUNIT_ASSERT_NOT_NULL(test, ivs);
-	sg_init_one(&src_sg, src, 2 * AES_BLOCK_SIZE);
-	sg_init_one(&dst_sg, dst, 2 * AES_BLOCK_SIZE);
+	sg_init_one(src_sg, src, 2 * AES_BLOCK_SIZE);
+	sg_init_one(dst_sg, dst, 2 * AES_BLOCK_SIZE);
+
+	for (i = 0; i < nreqs; i++) {
+		put_unaligned_be32(U32_MAX, ivs[i] + AES_BLOCK_SIZE - 4);
+		reqs[i] = apple_aes_test_alloc_req(test, NULL, &comps[i],
+						   AES_MODE_CTR, true);
+		reqs[i]->src = src_sg;
+		reqs[i]->dst = dst_sg;
+		reqs[i]->iv = ivs[i];
+		reqs[i]->cryptlen = 2 * AES_BLOCK_SIZE;
+	}
 
 	sim = kunit_kzalloc(test, sizeof(*sim), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, sim);
@@ -1012,16 +1025,16 @@ static void apple_aes_exit_engine_drains_backlog_and_retries_ebusy(struct kunit 
 						  apple_aes_test_hrtimer_cleanup,
 						  &sim->timer),
 			0);
+
+	/*
+	 * Register engine teardown last so LIFO cleanup drains the kworker
+	 * while pm_runtime, the IRQ timer, and all queued request allocations
+	 * are still alive.
+	 */
+	guard = apple_aes_test_setup_engine(test, aes->dev, aes, true);
 	hrtimer_start(&sim->timer, ns_to_ktime(500000), HRTIMER_MODE_REL);
 
 	for (i = 0; i < nreqs; i++) {
-		put_unaligned_be32(U32_MAX, ivs[i] + AES_BLOCK_SIZE - 4);
-		reqs[i] = apple_aes_test_alloc_req(test, NULL, &comps[i],
-						   AES_MODE_CTR, true);
-		reqs[i]->src = &src_sg;
-		reqs[i]->dst = &dst_sg;
-		reqs[i]->iv = ivs[i];
-		reqs[i]->cryptlen = 2 * AES_BLOCK_SIZE;
 		KUNIT_ASSERT_EQ(test,
 				apple_sio_aes_queue_on(aes, reqs[i], AES_MODE_CTR, true),
 				-EINPROGRESS);
