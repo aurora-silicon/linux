@@ -1034,22 +1034,14 @@ static int ane_fw_cold_cycle_boot(struct ane_fw_backend *b, bool recover)
 }
 
 /*
- * macOS stops this firmware before its power goes (ANE_deInit, 25G83): command
- * 1, then SCRATCH0 armed and POWER_DOWN, which is answered in SCRATCH0 and not
- * on the ring. SUSPEND (0x24) is for chips with a warm sleep, not this one.
+ * The stop before the power goes (ANE_FW_CMD_STOP, ANE_FW_CMD_POWER_DOWN).
+ * SUSPEND (0x24) is for chips with a warm sleep, not this one.
  */
-#define ANE_FW_CMD_STOP 0x1
-#define ANE_FW_STOP_SIZE 12
-#define ANE_FW_CMD_POWER_DOWN 0xb
-#define ANE_FW_POWER_DOWN_SIZE 8
-#define ANE_FW_STOP_ARM 0xf7fbdff9
-#define ANE_FW_STOP_DONE 0x08042006
+bool ane_fw_stop_enabled = true;
+module_param_named(clean_stop, ane_fw_stop_enabled, bool, 0644);
+MODULE_PARM_DESC(clean_stop, "Stop the H16 or H17 firmware before powering it off");
 
-static bool clean_stop = true;
-module_param(clean_stop, bool, 0644);
-MODULE_PARM_DESC(clean_stop, "Stop the H17 firmware before powering it off for system sleep");
-
-#define ane_fw_clean_stop(b) (clean_stop && (b)->soc->exclave_mode_stop)
+#define ane_fw_clean_stop(b) (ane_fw_stop_enabled && (b)->soc->exclave_mode_stop)
 
 /* Until SCRATCH0 answers, keep serving what the firmware posts on its way down. */
 static int ane_fw_stop_wait(struct ane_fw_backend *b)
