@@ -222,7 +222,7 @@ static vm_fault_t xe_mmio_gem_vm_fault_locked(struct vm_fault *vmf)
 	struct xe_mmio_gem *obj = to_xe_mmio_gem(base);
 	struct drm_device *dev = base->dev;
 	vm_fault_t ret = VM_FAULT_NOPAGE;
-	unsigned long addr, pfn;
+	unsigned long addr;
 	int idx;
 
 	dma_resv_assert_held(base->resv);
@@ -239,13 +239,20 @@ static vm_fault_t xe_mmio_gem_vm_fault_locked(struct vm_fault *vmf)
 		return xe_mmio_gem_vm_fault_dummy_page(vmf);
 	}
 
-	pfn = PHYS_PFN(obj->phys_addr);
-	for (addr = vma->vm_start; addr < vma->vm_end; addr += PAGE_SIZE) {
-		ret = vmf_insert_pfn(vma, addr, pfn);
+	/* A user PTE may cover only part of a native PFN. */
+	for (addr = vma->vm_start; addr < vma->vm_end;
+	     addr += mm_page_size(vma->vm_mm)) {
+		unsigned long offset = addr - vma->vm_start;
+		unsigned long pfn = PHYS_PFN(obj->phys_addr) + (offset >> PAGE_SHIFT);
+		unsigned int subpage = offset_in_page(offset);
+
+		if (IS_ENABLED(CONFIG_MM_SUBPAGE) && subpage)
+			ret = vmf_insert_pfn_prot_mkwrite_offset(vma, addr, pfn,
+							       subpage, vma->vm_page_prot, false);
+		else
+			ret = vmf_insert_pfn(vma, addr, pfn);
 		if (ret & VM_FAULT_ERROR)
 			break;
-
-		pfn++;
 	}
 
 	drm_dev_exit(idx);
