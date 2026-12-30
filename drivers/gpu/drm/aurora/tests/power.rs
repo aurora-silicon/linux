@@ -2617,6 +2617,18 @@ mod suite {
         );
         eqs!(req => None);
         checks!(bud.is_some());
+        eqs!(st.desired_fan_target_offset_mc(true, false) => 0);
+
+        /* SKSM emergency clamp produces a non-zero target offset hint while active & managed. */
+        let (_, req) = st.step(
+            TARGET, MAX_MW, MAX_MW, 70_000, true, 0, M5PowerProfile::Balanced, Some(98_000),
+            true, false, 4 * T,
+        );
+        eqs!(req => None);
+        eqs!(st.desired_fan_target_offset_mc(true, false) => 1_000);
+        /* Idle or unmanaged clears the forwarded offset back to 0. */
+        eqs!(st.desired_fan_target_offset_mc(true, true) => 0);
+        eqs!(st.desired_fan_target_offset_mc(false, false) => 0);
     }
 
     /// The first engage takes off the power that is heating the die, never more than 2/5 of the

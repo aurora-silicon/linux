@@ -171,6 +171,7 @@ pub(crate) struct M5ThermalState {
     was_clamped: bool,
     pub(crate) fans_active: bool,
     pub(crate) fans_profile: Option<M5PowerProfile>,
+    pub(crate) fans_offset_mc: u32,
     last_profile: M5PowerProfile,
 }
 
@@ -217,7 +218,7 @@ impl M5ThermalState {
             rise_avg_mc_per_s: Self::RISE_UNKNOWN_MC_PER_S,
             recent_power_mw: [0; Self::POWER_SAMPLES], power_index: 0, last_step_ns: 0,
             target_offset_mc: 0, target_offset_ns: 0, was_clamped: false, fans_active: false,
-            fans_profile: None, last_profile: M5PowerProfile::Balanced,
+            fans_profile: None, fans_offset_mc: 0, last_profile: M5PowerProfile::Balanced,
         }
     }
 
@@ -261,6 +262,14 @@ impl M5ThermalState {
             M5PowerProfile::LowPower => {
                 target_mc.saturating_add(Self::FAN_LOW_POWER_START_ABOVE_MC)
             }
+        }
+    }
+
+    pub(crate) const fn desired_fan_target_offset_mc(&self, fans_managed: bool, idle: bool) -> u32 {
+        if fans_managed && !idle && self.target_offset_mc > 0 {
+            self.target_offset_mc as u32
+        } else {
+            0
         }
     }
 
@@ -1022,8 +1031,11 @@ impl Firmware {
             st.fans_active = false;
             st.fans_profile = None;
         }
+        let clear_offset = st.fans_offset_mc != 0;
+        st.fans_offset_mc = 0;
         self.debugfs_state.set_thermal(st.active, st.budget_mw, st.max_mw, st.fans_active, 0, 0);
         drop(st);
+        if clear_offset { shim::fans_set_target_offset(0); }
         let clpc = self.clpc_ctx.lock().clone();
         if let Some(clpc) = clpc { shim::clpc_set_power_mw(clpc.raw(), 0); }
     }
@@ -1105,11 +1117,15 @@ impl Firmware {
                 if !st.fans_active { st.fans_profile = None; }
             }
         }
+        let desired_offset = st.desired_fan_target_offset_mc(fans_managed, idle);
+        let update_offset = (desired_offset != st.fans_offset_mc).then_some(desired_offset);
+        if let Some(off) = update_offset { st.fans_offset_mc = off; }
         let rearm = !idle || st.fans_active || (st.max_mw != 0 && st.budget_mw != st.max_mw);
         self.debugfs_state.set_thermal(
             st.active, st.budget_mw, st.max_mw, st.fans_active, cap_mw, profile as u32,
         );
         drop(st);
+        if let Some(off) = update_offset { shim::fans_set_target_offset(off); }
         if !self.is_healthy() {
             self.m5_thermal_armed.store(false, Ordering::Release);
             self.release_m5_thermal_outputs();
