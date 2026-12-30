@@ -999,6 +999,9 @@ static void apple_isp_pm_restart(struct apple_isp *isp)
  * idle ISP off before the kernel sleeps: the sleep then finds it off, as
  * after a stream.
  *
+ * Firmware that had to be forced off left the camera module and its light on.
+ * The restart that turns them off runs here, not after the sleep.
+ *
  * With an ANE peer, a stream stops here too: the ANE powers off at its own
  * PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE / PM_RESTORE_PREPARE, which
  * runs after this one (pm_nb.priority 1), and the ISP firmware must have let
@@ -1030,6 +1033,7 @@ static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 		if (ane)
 			apple_isp_pm_suspend_stream(isp);
 		apple_isp_firmware_flush(isp);
+		flush_delayed_work(&isp->fw_recover_work);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:

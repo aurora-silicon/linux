@@ -282,7 +282,8 @@ static bool irq_disabled;
 static int isp_stop_command_processor(struct apple_isp *isp)
 {
 	shutdown_called = true;
-	return 0;
+	/* As in the driver: firmware with an IPC error takes no stop command. */
+	return isp->ipc_error;
 }
 
 static void isp_disable_irq(struct apple_isp *isp)
@@ -341,14 +342,20 @@ static void isp_free_released_surfaces(struct apple_isp *isp)
 	freed_released++;
 }
 
-static void *system_dfl_wq;
+static int dfl_wq, freezable_wq;
+static void *system_dfl_wq = &dfl_wq, *system_freezable_wq = &freezable_wq;
 static unsigned int idle_schedules;
 static unsigned int msecs_to_jiffies(unsigned int ms) { return ms; }
 static bool mod_delayed_work(void *wq, struct delayed_work *work, unsigned int delay)
 {
+	work->scheduled++;
+	if (work == &synchronizing->fw_recover_work) {
+		/* It touches the hardware: never while the system sleeps. */
+		CHECK(wq == system_freezable_wq && delay == 500);
+		return false;
+	}
 	CHECK(wq == system_dfl_wq && delay == 1000);
 	CHECK(!irq_disabled && !synchronizing->ipc_quiescing);
-	work->scheduled++;
 	idle_schedules++;
 	return false;
 }
@@ -493,6 +500,21 @@ int main(void)
 	apple_isp_firmware_shutdown(&isp);
 	CHECK(isp.fw_state == ISP_FW_OFF && !isp.fw_idle);
 	CHECK(halts == before_halts + 2 && idle_schedules == 1);
+	/*
+	 * A system sleep stops idle firmware through the flush. A forced stop
+	 * there leaves the restart due that powers the camera module down.
+	 */
+	const struct hardware restart = { .resident_fw = true, .fw_restart = true,
+					  .fw_idle_ms = 1000 };
+	isp.hw = &restart;
+	isp.fw_state = ISP_FW_RUNNING;
+	isp.ipc_error = -EIO;
+	isp.fw_idle = true;
+	isp.fw_recover_work.scheduled = 0;
+	apple_isp_firmware_flush(&isp);
+	CHECK(isp.fw_state == ISP_FW_OFF && !isp.fw_idle);
+	CHECK(isp.fw_recover_work.scheduled == 1);
+	isp.hw = &idle;
 	/* Restart only after fresh channels, with full receive turns restored. */
 	CHECK(isp.ipc_quiescing && isp.ipc_error == -EIO);
 	CHECK(!apple_isp_firmware_boot(&isp));
