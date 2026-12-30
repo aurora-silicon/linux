@@ -171,8 +171,14 @@ struct macsmc_hwmon_sensors {
 /* The firmware's own fan policy; with an unlock key it refuses manual mode. */
 #define MACSMC_FAN_MODE_SYSTEM	3
 
-/* How long the firmware gets to leave or re-enter its system mode */
+/* How long the firmware gets to re-enter its system mode on relock */
 #define MACSMC_FAN_MODE_TIMEOUT_MS	10000
+/*
+ * How long the firmware gets after unlocking Ftst to accept MANUAL:
+ * a stopped fan spinning up on T6040 can take 7-10+ s before F*Md writes
+ * succeed.
+ */
+#define MACSMC_FAN_UNLOCK_TIMEOUT_MS	20000
 /* How long an individual fan gets to leave manual mode after AUTO */
 #define MACSMC_FAN_AUTO_SETTLE_MS	3000
 /* How long it gets to leave system mode after a manual request without an unlock */
@@ -984,49 +990,54 @@ static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
 		macsmc_hwmon_fan_released(hwmon, fan);
 	}
 
-	if (mode == MACSMC_FAN_MODE_SYSTEM) {
-		if (!hwmon->fan.unlock_key)
-			return direct && fan->manual_control ?
-			       macsmc_hwmon_fan_manual_direct(hwmon, fan) : -EOPNOTSUPP;
+	if (mode == MACSMC_FAN_MODE_SYSTEM && !hwmon->fan.unlock_key)
+		return direct && fan->manual_control ?
+		       macsmc_hwmon_fan_manual_direct(hwmon, fan) : -EOPNOTSUPP;
 
-		smc_floor = macsmc_hwmon_fan_read_floor(hwmon, fan);
+	smc_floor = macsmc_hwmon_fan_read_floor(hwmon, fan);
 
-		/*
-		 * Always assert the unlock key when the fan reads SYSTEM:
-		 * firmware may have relocked on its own, or a prior relock
-		 * may have written 0 and failed readback, even if unlocked
-		 * or another fan's cached manual flag is still set.
-		 */
-		ret = apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 1);
-		if (ret < 0) {
-			/* A posted unlock still needs a verified release. */
-			if (ret == -ETIMEDOUT)
-				hwmon->fan.unlocked = true;
-			else if (!macsmc_hwmon_fans_active(hwmon))
-				apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 0);
+	if (mode != MACSMC_FAN_MODE_SYSTEM) {
+		ret = macsmc_hwmon_write_fan_key(hwmon, fan, &fan->mode,
+						 MACSMC_FAN_MODE_MANUAL);
+		if (!hwmon->fan.unlock_key || (ret != -EIO && ret != -EBUSY))
+			goto mode_result;
+	}
+
+	/*
+	 * Assert the unlock key when entering manual mode from SYSTEM, or when
+	 * an AUTO fan refuses MANUAL with -EIO/-EBUSY (e.g. while Ftst is 0 at
+	 * boot, during post-relock spin-down, or after firmware relocked Ftst
+	 * on its own; or while a sibling fan is still spinning up).
+	 */
+	ret = apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 1);
+	if (ret < 0) {
+		/* A posted unlock still needs a verified release. */
+		if (ret == -ETIMEDOUT)
+			hwmon->fan.unlocked = true;
+		else if (!macsmc_hwmon_fans_active(hwmon))
+			apple_smc_write_u8(hwmon->smc, hwmon->fan.unlock_key, 0);
+		return ret;
+	}
+	hwmon->fan.unlocked = true;
+
+	timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_UNLOCK_TIMEOUT_MS);
+	for (;;) {
+		ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+		if (ret)
+			return ret;
+		if (mode != MACSMC_FAN_MODE_SYSTEM) {
+			/* Leaving system mode need not mean writes are ready. */
+			ret = macsmc_hwmon_write_fan_key(hwmon, fan, &fan->mode,
+							 MACSMC_FAN_MODE_MANUAL);
+			if (ret != -EIO && ret != -EBUSY)
+				goto mode_result;
+		}
+		if (time_after(jiffies, timeout)) {
+			if (mode == MACSMC_FAN_MODE_SYSTEM)
+				ret = -ETIMEDOUT;
 			return ret;
 		}
-		hwmon->fan.unlocked = true;
-
-		timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_MODE_TIMEOUT_MS);
-		for (;;) {
-			ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
-			if (ret)
-				return ret;
-			if (mode != MACSMC_FAN_MODE_SYSTEM) {
-				/* Leaving system mode need not mean writes are ready. */
-				ret = macsmc_hwmon_write_fan_key(hwmon, fan, &fan->mode,
-								 MACSMC_FAN_MODE_MANUAL);
-				if (ret != -EIO && ret != -EBUSY)
-					goto mode_result;
-			}
-			if (time_after(jiffies, timeout)) {
-				if (mode == MACSMC_FAN_MODE_SYSTEM)
-					ret = -ETIMEDOUT;
-				return ret;
-			}
-			msleep(MACSMC_FAN_MODE_POLL_MS);
-		}
+		msleep(MACSMC_FAN_MODE_POLL_MS);
 	}
 
 set_manual:
@@ -1837,7 +1848,7 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
 
 	/*
 	 * Unlocking or releasing system fan control polls the SMC for up to
-	 * MACSMC_FAN_MODE_TIMEOUT_MS. Drop the chip-wide hwmon lock so thermal
+	 * MACSMC_FAN_UNLOCK_TIMEOUT_MS. Drop the chip-wide hwmon lock so thermal
 	 * zones and sensor reads are not stalled while waiting on the SMC;
 	 * hwmon->fan.lock and smc->mutex serialize fan state and SMC accesses.
 	 */
