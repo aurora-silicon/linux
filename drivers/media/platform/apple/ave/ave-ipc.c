@@ -625,6 +625,8 @@ static int ave_ipc_buf_of(struct ave_dev *ave, u64 addr)
 	return -EPROTO;
 }
 
+static_assert(AVE_BUF_COUNT <= 64);
+
 /*
  * Get command buffer @buf, cleared for @len bytes, or NULL while the
  * firmware still owns it. Caller holds hw_lock.
@@ -634,7 +636,7 @@ void *ave_ipc_cmd(struct ave_dev *ave, unsigned int buf, size_t len)
 	size_t max;
 	int off;
 
-	if (buf >= AVE_BUF_COUNT || (ave->unacked & BIT(buf)))
+	if (buf >= AVE_BUF_COUNT || (ave->unacked & BIT_ULL(buf)))
 		return NULL;
 	off = ave_ipc_buf_offset(ave, buf, &max);
 	if (len > max || off > ave->ipc.size || len > ave->ipc.size - off)
@@ -645,7 +647,7 @@ void *ave_ipc_cmd(struct ave_dev *ave, unsigned int buf, size_t len)
 
 static bool ave_ipc_acked(struct ave_dev *ave, void *arg)
 {
-	return !(ave->unacked & BIT(*(unsigned int *)arg));
+	return !(ave->unacked & BIT_ULL(*(unsigned int *)arg));
 }
 
 /* Wait until the firmware has taken command buffer @buf. Caller holds hw_lock. */
@@ -671,7 +673,7 @@ int ave_ipc_scalar_buf(struct ave_dev *ave)
 	for (unsigned int i = 0; i < AVE_IPC_SCALAR_BUFS; i++) {
 		unsigned int buf = AVE_BUF_SCALAR((ave->scalar_next + i) % AVE_IPC_SCALAR_BUFS);
 
-		if (!(ave->unacked & BIT(buf))) {
+		if (!(ave->unacked & BIT_ULL(buf))) {
 			ave->scalar_next = (buf - AVE_BUF_SCALAR(0) + 1) % AVE_IPC_SCALAR_BUFS;
 			return buf;
 		}
@@ -723,7 +725,7 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 				    op, ave->fw_state);
 		return -EIO;
 	}
-	if (!op || (ave->unacked & BIT(buf)) ||
+	if (!op || (ave->unacked & BIT_ULL(buf)) ||
 	    (reply && op >= ARRAY_SIZE(ave->want)))
 		return -EINVAL;
 
@@ -759,7 +761,7 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 		ave_fw_mark_broken(ave, ret, "command ring full");
 		return ret;
 	}
-	ave->unacked |= BIT(buf);
+	ave->unacked |= BIT_ULL(buf);
 	if (reply) {
 		if (route_check) {
 			if (op == AVE_OP_COMPLETE) {
@@ -919,12 +921,12 @@ static int ave_ipc_poll_once(struct ave_dev *ave)
 	if (!ret) {
 		/* Transport acks return the command address with no payload. */
 		buf = ave_ipc_buf_of(ave, addr);
-		if (len || buf < 0 || !(ave->unacked & BIT(buf))) {
+		if (len || buf < 0 || !(ave->unacked & BIT_ULL(buf))) {
 			dev_err(ave->dev, "bad command ack %#llx/%u\n", addr,
 				len);
 			return -EPROTO;
 		}
-		ave->unacked &= ~BIT(buf);
+		ave->unacked &= ~BIT_ULL(buf);
 		return 1;
 	}
 	if (ret != -EAGAIN)
@@ -1022,7 +1024,7 @@ void ave_ipc_dump(struct ave_dev *ave, const char *why)
 {
 	const struct ave_reply *r = &ave->last_reply;
 
-	dev_dbg(ave->dev, "%s: unacked %#x (bit 0 Start, 1..%u scalar, %u+ Process)\n",
+	dev_dbg(ave->dev, "%s: unacked %#llx (bit 0 Start, 1..%u scalar, %u+ Process)\n",
 		why, ave->unacked, AVE_IPC_SCALAR_BUFS, AVE_BUF_PROC(0));
 	for (unsigned int op = 1; op < AVE_OP_COUNT; op++)
 		if (ave->want[op])

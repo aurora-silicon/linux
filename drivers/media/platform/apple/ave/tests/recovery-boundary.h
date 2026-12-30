@@ -79,6 +79,7 @@ struct ave_ctx {
 };
 
 struct ave_dev {
+	u32 text_crc;
 	struct device *dev;
 	struct iommu_domain *domain;
 	struct apple_ave_dma_faults *dma_faults;
@@ -93,7 +94,8 @@ struct ave_dev {
 	bool boot_unanswered, module_pinned, fw_ever_ran;
 	struct ave_buf ipc, boot_cfg, config_shared, heap, log;
 	u8 fw_log_level;
-	u32 unacked, scalar_next;
+	u64 unacked;
+	u32 scalar_next;
 	void *wq, *m2m_dev, *mctf_m2m, *coproc, *mbox;
 	const struct ave_variant *variant;
 	const struct ave_fw_layout *layout;

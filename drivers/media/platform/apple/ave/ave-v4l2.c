@@ -38,9 +38,9 @@
 #define AVE_DEFAULT_W		1920
 #define AVE_DEFAULT_H		1080
 /*
- * Buffer counts are limited so the queues of concurrent sessions
- * (AVE_MAX_SESSIONS = 2) fit the encoder's 4 GiB DART window next to their
- * session buffers: each queue may use this much, counting every buffer at the
+ * Per-queue budgets are not reservations in the shared DART window.
+ * DMA allocation can still fail with several active or stopped sessions.
+ * Each queue may use this much, counting every buffer at the
  * power-of-two size the DMA layer maps it with. 512 MiB gives up to
  * AVE_MAX_QUEUE_BUFS (16) OUTPUT frames for both 8-bit NV12 (16 MiB slots,
  * 256 MiB total) and 10-bit P010 (32 MiB slots, 512 MiB total) at 3840x2160
@@ -930,6 +930,20 @@ static void ave_session_close(struct ave_ctx *ctx, bool drain)
 		ave_fw_halt(ave);
 }
 
+static int ave_free_session(struct ave_dev *ave)
+{
+	unsigned int limit = ave->layout->max_sessions ?: ave->variant->max_sessions;
+
+	/* T6040 and T6041 share the variant. Scope the extra slot to the Pro build. */
+	if (!limit)
+		limit = ave->text_crc == AVE_FW_TEXT_CRC_T6040_26B123 ? 3 : 2;
+
+	for (unsigned int i = 0; i < limit && i < AVE_MAX_SESSIONS; i++)
+		if (!READ_ONCE(ave->sessions[i]))
+			return i;
+	return -EBUSY;
+}
+
 /*
  * Open and Start the session in the firmware, booting the firmware first
  * if no other session runs. Returns -EAGAIN when a halted coprocessor has
@@ -939,33 +953,28 @@ static int ave_session_attach(struct ave_ctx *ctx)
 {
 	struct ave_dev *ave = ctx->ave;
 	struct ave_session *sess = ctx->sess;
-	unsigned int max_sessions = ave->layout->max_sessions ?: AVE_MAX_SESSIONS;
-	int idx = -1, ret;
+	int idx, ret;
 
 	lockdep_assert_held(&ave->hw_lock);
-	for (unsigned int i = 0; i < max_sessions && idx < 0; i++)
-		if (!ave->sessions[i])
-			idx = i;
-	if (idx < 0) {
-		dev_err(ave->dev, "already encoding %u streams\n", max_sessions);
-		return -EBUSY;
-	}
+	idx = ave_free_session(ave);
+	if (idx < 0)
+		return idx;
 	/*
 	 * A session stopped beside a running one keeps its memory until the
 	 * last session ends and the coprocessor loses power (ave_sess_reap()).
 	 * Starting and stopping sessions next to one that stays open would
-	 * keep all of it: once as many stopped sessions wait as the encoder
-	 * runs at once, refuse another before the firmware is given anything.
+	 * keep all of it: once two stopped sessions wait, refuse another
+	 * before the firmware is given anything.
 	 * Without a reset proof (witness_unusable) the reap never frees them
 	 * this boot, so then the limit holds with no session running too.
 	 */
-	if (ave->witness_unusable && ave->failed_count >= AVE_MAX_SESSIONS) {
+	if (ave->witness_unusable && ave->failed_count >= AVE_STOPPED_LIMIT) {
 		dev_warn_once(ave->dev,
 			      "%u stopped sessions wait for a reset proof this firmware does not give; not starting more\n",
 			      ave->failed_count);
 		return -EBUSY;
 	}
-	if (ave_session_count(ave) && ave->failed_count >= AVE_MAX_SESSIONS) {
+	if (ave_session_count(ave) && ave->failed_count >= AVE_STOPPED_LIMIT) {
 		dev_err_ratelimited(ave->dev,
 				    "%u stopped sessions wait for the encoder to power off; not starting another\n",
 				    ave->failed_count);
@@ -1072,9 +1081,7 @@ static int ave_session_begin(struct ave_ctx *ctx)
 	ret = ctx->mctf ? ave_mctf_check_build(ave) : ave_fw_check_build(ave);
 	if (ret)
 		return ret;
-	if (ave->layout->max_sessions == 1 && READ_ONCE(ave->sessions[0]))
-		return -EBUSY;
-	if (READ_ONCE(ave->sessions[0]) && READ_ONCE(ave->sessions[1]))
+	if (ave_free_session(ave) < 0)
 		return -EBUSY;
 	/* A halted firmware restarts only from reset: let the power go first. */
 	if (READ_ONCE(ave->fw_state) == AVE_FW_HALTED ||
