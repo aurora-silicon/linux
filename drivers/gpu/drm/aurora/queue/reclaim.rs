@@ -1655,6 +1655,7 @@ impl Queue {
             }
         };
         let (kill, log_drained) = quarantine;
+        self.fw.finish_slot_if_idle(qid);
         sc.quarantined_undrained = !log_drained
             || (sc.is_v26b123 && !sc.v26_counters_settled())
             || matches!(route, GraphRelease::Release);
@@ -1669,6 +1670,7 @@ impl Queue {
         sc.pinned_vm = Some(self.vm.clone());
         sc.quarantine_claim = claim.take();
         self.fw.quarantine_sksm_comp_graph(sc);
+        self.fw.kick_held_kills_work();
         true
     }
     pub(super) fn release_sksm_render(
@@ -1736,6 +1738,7 @@ impl Queue {
             }
         };
         let (kill, log_drained) = quarantine;
+        fw.finish_slot_if_idle(sr.fs_qid);
         sr.quarantined_undrained = !log_drained
             || (sr.is_v26b123 && !sr.v26_counters_settled())
             || matches!(route, GraphRelease::Release);
@@ -1752,6 +1755,7 @@ impl Queue {
         sr.pinned_vm = Some(vm.clone());
         sr.quarantine_claim = claim.take().map(QuotaClaim::quarantined);
         fw.quarantine_sksm_render_graph(slot_id, sr);
+        fw.kick_held_kills_work();
         true
     }
     pub(crate) fn destroy(&self) {

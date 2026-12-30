@@ -264,12 +264,12 @@ impl M5ThermalState {
         }
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn converged_mw(&self) -> i64 {
         self.converged_mw
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn ceiling_mw(&self) -> i64 {
         self.ceiling_mw
     }

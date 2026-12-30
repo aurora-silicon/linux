@@ -2306,9 +2306,90 @@ static void pmgr_ps_sleep_driver_owned_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
 }
 
+static void pmgr_ps_test_remove_consumer(void *data)
+{
+	pm_runtime_disable(data);
+	WARN_ON(pm_genpd_remove_device(data));
+}
+
+/* One system sleep, as the PM core and genpd take a consumer's domain through it. */
+static void pmgr_ps_test_sleep(struct kunit *test, struct apple_pmgr_ps *ps,
+			       struct device *consumer)
+{
+	const struct dev_pm_ops *ops = &consumer->pm_domain->ops;
+
+	KUNIT_ASSERT_EQ(test, ops->prepare(consumer), 0);
+	apple_pmgr_ps_suspend_late(ps->dev);
+	KUNIT_ASSERT_EQ(test, ops->suspend_noirq(consumer), 0);
+	KUNIT_ASSERT_EQ(test, ops->resume_noirq(consumer), 0);
+	apple_pmgr_ps_resume_early(ps->dev);
+}
+
+/*
+ * A consumer that is in use as the system goes to sleep finds its sleep-driver-owned
+ * domain on after the wake: it stays runtime active, so it never asks again. One that
+ * is idle finds it untouched, whatever genpd's noirq resume thinks.
+ */
+static void pmgr_ps_sleep_driver_owned_in_use_test(struct kunit *test)
+{
+	struct pmgr_ps_test_genpd_cleanup *c;
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	struct device *consumer;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "no system sleep");
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, false, &r);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.name = "kunit-sleep-driver-owned";
+	ps->genpd.flags = GENPD_FLAG_IRQ_SAFE;
+	ps->genpd.power_on = apple_pmgr_ps_power_on;
+	ps->genpd.power_off = apple_pmgr_ps_power_off;
+	consumer = &pmgr_ps_test_probe_pdev(test, NULL)->dev;
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c->genpd = &ps->genpd;
+	c->active = true;
+	KUNIT_ASSERT_EQ(test, pm_genpd_init(&ps->genpd, NULL, true), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_genpd_cleanup_action,
+							c), 0);
+	KUNIT_ASSERT_EQ(test, pm_genpd_add_device(&ps->genpd, consumer), 0);
+	pm_runtime_enable(consumer);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_remove_consumer,
+							consumer), 0);
+	/* As the audio driver marks its microphone domains on an older device tree */
+	WRITE_ONCE(apple_pmgr_genpd_runtime_suspend, ps->genpd.domain.ops.runtime_suspend);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_set_sleep_driver_owned(consumer), 0);
+
+	/* In use: off for the sleep, and on again after it. */
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(consumer), 0);
+	KUNIT_ASSERT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+	r->nwrites = 0;
+	pmgr_ps_test_sleep(test, ps, consumer);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[0]),
+			APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_FALSE(test, ps->sleep_power_on_skipped);
+	consumer->pm_domain->ops.complete(consumer);
+
+	/* Idle: its firmware parent may be off, so no write before the consumer asks. */
+	pm_runtime_put_sync(consumer);
+	KUNIT_ASSERT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_PWRGATE);
+	r->nwrites = 0;
+	pmgr_ps_test_sleep(test, ps, consumer);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(consumer), 0);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+	consumer->pm_domain->ops.complete(consumer);
+	pm_runtime_put_sync(consumer);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_sleep_driver_owned_test),
+	KUNIT_CASE(pmgr_ps_sleep_driver_owned_in_use_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
 	KUNIT_CASE(pmgr_ps_power_on_fails_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_delayed_test),

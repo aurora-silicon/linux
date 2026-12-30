@@ -900,7 +900,7 @@ impl drm::file::DriverFile for AuroraFile {
         } else {
             G17P
         };
-        let usage = Arc::new(EngineTime::new(), GFP_KERNEL)?;
+        let usage = EngineTime::new(spec.is_m5_family())?;
         let mem = Arc::new(gem::FileMem::new(), GFP_KERNEL)?;
         let queues = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
         KBox::pin_init(

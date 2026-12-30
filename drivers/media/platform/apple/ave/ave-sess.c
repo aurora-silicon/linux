@@ -1701,7 +1701,8 @@ static void ave_sess_dump(struct ave_ctx *ctx, struct ave_slot *s, const char *w
  * +0x290), every frame is padded with a filler-data NAL unit so the surplus
  * stays there. Whether the firmware or macOS user space writes that filler
  * is not known; if the firmware's output never carries filler, the driver
- * adds it here.
+ * adds it here. The limit follows the bit rate of the picture: what was left
+ * unused at a higher rate is dropped, not sent at the lower one.
  */
 #define AVE_FILLER_OVERHEAD 7 /* start code, NAL header, trailing bits */
 
@@ -1722,7 +1723,7 @@ static size_t ave_sess_cbr_fill(struct ave_ctx *ctx, u32 bitrate, u8 *out,
 		ave_live_fps(ctx, &fps_num, &fps_den);
 	budget = mul_u64_u64_div_u64(rate, fps_den, 8ULL * fps_num);
 	vbv = rate / 16;	/* 0.5 s of bit rate, in bytes */
-	if (p->rate_control && sess->cbr_surplus > vbv)
+	if (sess->cbr_surplus > vbv)
 		sess->cbr_surplus = vbv;
 	if (fw_filler && !sess->fw_fills) {
 		sess->fw_fills = true;
@@ -2586,6 +2587,75 @@ static void ave_sess_find_params_test(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, dst->payload, h264_params, sizeof(h264_params));
 }
 
+#define AVE_CBR_TEST_LEN	1000	/* a picture of a still screen */
+
+/* Pad one small picture and return its length. */
+static size_t ave_cbr_test_frame(struct ave_ctx *ctx, u8 *out, u32 bitrate)
+{
+	return ave_sess_cbr_fill(ctx, bitrate, out, AVE_CBR_TEST_LEN, SZ_512K, false);
+}
+
+/*
+ * A client lowers the bit rate of a CBR stream of small pictures. No picture
+ * may be padded beyond its share of its own rate, whatever was left unused at
+ * the higher rate, also when pictures of both rates are still in flight.
+ */
+static void ave_sess_cbr_rate_drop_test(struct kunit *test)
+{
+	static const enum ave_codec codecs[] = { AVE_CODEC_H264, AVE_CODEC_HEVC };
+	static const u32 high = 8000000, low = 1000000;
+	const u32 reordered[] = { low, high, high, high, low };
+	struct device *dev;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+	size_t total;
+	u8 *out;
+
+	dev = kunit_device_register(test, "ave-sess-cbr-test");
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	out = kunit_kzalloc(test, SZ_512K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+
+	ave->dev = dev;
+	ctx->ave = ave;
+	ctx->sess = sess;
+
+	for (size_t c = 0; c < ARRAY_SIZE(codecs); c++) {
+		memset(sess, 0, sizeof(*sess));
+		sess->p.codec = codecs[c];
+		sess->p.rc_mode = AVE_RC_CBR;
+		sess->p.bitrate = high;
+		sess->p.fps_num = 30;
+		sess->p.fps_den = 1;
+
+		/* A constant rate: all of it is sent, but for the first 0.5 s. */
+		total = 0;
+		for (unsigned int i = 0; i < 60; i++)
+			total += ave_cbr_test_frame(ctx, out, high);
+		KUNIT_EXPECT_EQ(test, total, 60 * (high / 240) - high / 16);
+
+		/* The lower rate holds from its first picture on. */
+		for (unsigned int i = 0; i < 30; i++)
+			KUNIT_EXPECT_EQ(test, ave_cbr_test_frame(ctx, out, low),
+					low / 240);
+
+		/* With B-frames a picture of the new rate can come out first. */
+		for (unsigned int i = 0; i < 60; i++)
+			ave_cbr_test_frame(ctx, out, high);
+		for (size_t i = 0; i < ARRAY_SIZE(reordered); i++)
+			KUNIT_EXPECT_LE(test,
+					ave_cbr_test_frame(ctx, out, reordered[i]),
+					reordered[i] / 240);
+	}
+}
+
 static struct kunit_case ave_sess_kunit_cases[] = {
 	KUNIT_CASE(ave_sess_starved_test),
 	KUNIT_CASE(ave_sess_dump_bounds_test),
@@ -2594,6 +2664,7 @@ static struct kunit_case ave_sess_kunit_cases[] = {
 	KUNIT_CASE(ave_sess_level_and_fps_guard_test),
 	KUNIT_CASE(ave_sess_reply_done_fifo_cap_test),
 	KUNIT_CASE(ave_sess_find_params_test),
+	KUNIT_CASE(ave_sess_cbr_rate_drop_test),
 	{}
 };
 

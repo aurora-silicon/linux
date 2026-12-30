@@ -878,6 +878,53 @@ static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pins_saved[4], orig_pin);
 }
 
+/* The pins come back as saved, but the keyboard and trackpad controller stays off. */
+static void apple_sleep_test_restore_pins_hid_enable(struct kunit *test)
+{
+	u32 on = FIELD_PREP(PIN_MODE, PIN_MODE_OUT) | PIN_DATA;
+	u32 other = BIT(9);	/* a bit that is not the mode or the level */
+	struct apple_sleep *s, *saved = apple_sleep;
+	u32 *regs;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	s->npins = 8;
+	s->pins = (void __force __iomem *)regs;
+	s->pins_saved = kunit_kcalloc(test, s->npins, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->pins_saved);
+	s->pins_skip = kunit_kcalloc(test, BITS_TO_LONGS(s->npins), sizeof(long), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->pins_skip);
+	s->dev = kunit_device_register(test, "apple-sleep-pins");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, s->dev);
+
+	/* Both were on when the pins were saved. Only pin 5 is the controller's. */
+	s->pins_saved[4] = on | other;
+	s->pins_saved[5] = on | other;
+	s->hid_en_pin = 5;
+	s->pins_lost = true;
+	apple_sleep = s;
+	apple_sleep_restore_pins();
+	KUNIT_EXPECT_EQ(test, regs[4], on | other);
+	KUNIT_EXPECT_EQ(test, regs[5], (on & ~PIN_DATA) | other);
+
+	/* An active-low line is off when high. */
+	s->hid_en_active_low = true;
+	s->pins_saved[5] = (on & ~PIN_DATA) | other;
+	s->pins_lost = true;
+	apple_sleep_restore_pins();
+	KUNIT_EXPECT_EQ(test, regs[5], on | other);
+
+	/* Without such a controller every pin comes back as saved. */
+	s->hid_en_pin = -1;
+	s->pins_saved[5] = on;
+	s->pins_lost = true;
+	apple_sleep_restore_pins();
+	KUNIT_EXPECT_EQ(test, regs[5], on);
+	apple_sleep = saved;
+}
+
 struct apple_sleep_test_slp_ddr_saved {
 	bool usb;
 	unsigned int coproc;
@@ -4067,11 +4114,11 @@ static void apple_sleep_test_map_pins_and_debug_port_unwind(struct kunit *test)
 	static const u32 spmi_reg[] = { 0x7f240000, 0x1000 };
 	struct apple_sleep_test_iomap *iomap;
 	struct apple_sleep_test_cs *tree;
-	struct device_node *box, *sleep_np, *pins_np, *spmi_np, *hpm_np;
+	struct device_node *box, *sleep_np, *pins_np, *spmi_np, *hpm_np, *hid_np;
 	struct apple_sleep_soc soc = {};
 	struct apple_sleep *s;
 	struct device *dev;
-	u32 ph_pins, ph_hpm;
+	u32 ph_pins, ph_hpm, hid_enable[] = { 0, 7, GPIO_ACTIVE_HIGH };
 	unsigned int kref_pins, kref_spmi, kref_hpm;
 	void *group;
 	char name[48];
@@ -4104,6 +4151,17 @@ static void apple_sleep_test_map_pins_and_debug_port_unwind(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			of_changeset_add_prop_u32_array(&tree->cs, pins_np, "reg",
 							pins_reg, ARRAY_SIZE(pins_reg)),
+			0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, pins_np, "#gpio-cells", 2), 0);
+
+	hid_enable[0] = ph_pins;
+	hid_np = apple_sleep_test_node(test, &tree->cs, box, "hid-transport");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, hid_np, "compatible",
+							   "apple,spi-hid-transport"), 0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, hid_np, "spien-gpios",
+							hid_enable, ARRAY_SIZE(hid_enable)),
 			0);
 
 	spmi_np = apple_sleep_test_node(test, &tree->cs, box, "spmi@7f240000");
@@ -4146,6 +4204,8 @@ static void apple_sleep_test_map_pins_and_debug_port_unwind(struct kunit *test)
 
 	KUNIT_EXPECT_NOT_NULL(test, s->pins);
 	KUNIT_EXPECT_PTR_EQ(test, s->pins_np, pins_np);
+	KUNIT_EXPECT_EQ(test, s->hid_en_pin, 7);
+	KUNIT_EXPECT_FALSE(test, s->hid_en_active_low);
 	KUNIT_EXPECT_NOT_NULL(test, s->hpm_spmi);
 	KUNIT_EXPECT_PTR_EQ(test, s->hpm_np, hpm_np);
 	KUNIT_EXPECT_EQ(test, s->hpm_sid, 5U);
@@ -5463,6 +5523,81 @@ static void apple_sleep_test_mbox_lost_veto(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_TO_IDLE), 0);
 }
 
+/* An unbound running must_stop coprocessor vetoes deep sleep before tasks freeze. */
+static void apple_sleep_test_unbound_coproc_veto(struct kunit *test)
+{
+	struct apple_sleep_test_coproc_state *st;
+	u32 *ps_regs, *asc_regs;
+	u8 *psd_regs;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	ps_regs = kunit_kcalloc(test, 4, sizeof(*ps_regs), GFP_KERNEL);
+	asc_regs = kunit_kcalloc(test, (ASC_CPU_CONTROL / sizeof(u32)) + 2,
+				 sizeof(*asc_regs), GFP_KERNEL);
+	psd_regs = kunit_kzalloc(test, 3 * SLEEP_PSD_STRIDE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	KUNIT_ASSERT_NOT_NULL(test, ps_regs);
+	KUNIT_ASSERT_NOT_NULL(test, asc_regs);
+	KUNIT_ASSERT_NOT_NULL(test, psd_regs);
+
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		st->saved_sleep = apple_sleep;
+		memcpy(st->saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		st->sleep.dev = &st->dummy_dev;
+		st->sleep.soc = &st->soc;
+		st->sleep.ps = (void __iomem *)ps_regs;
+		st->sleep.psd = (void __iomem *)psd_regs;
+		st->sleep.psd_len = 3 * SLEEP_PSD_STRIDE;
+		st->sleep.gate_count = 1;
+		st->sleep.gate[0] = (struct apple_sleep_gate){
+			.name = "dcp",
+			.bound = false,
+			.disabled = true,
+			.must_stop = true,
+			.ps = sizeof(u32),
+			.psd_start = 1,
+			.psd_end = 2,
+			.asc = (void __iomem *)asc_regs,
+		};
+		apple_sleep = &st->sleep;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore, st), 0);
+
+	/* Start with PSD slots powered off (SLEEP_PSD_OFF). */
+	*(u32 *)(psd_regs + 1 * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) = SLEEP_PSD_OFF;
+	*(u32 *)(psd_regs + 2 * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) = SLEEP_PSD_OFF;
+
+	/* Full power + RUN=1 on an unbound disabled must_stop node vetoes deep sleep. */
+	ps_regs[1] = FIELD_PREP(PS_ACTUAL, FIELD_MAX(PS_ACTUAL));
+	asc_regs[ASC_CPU_CONTROL / sizeof(u32)] = ASC_CPU_CONTROL_RUN;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+
+	/* Stopped CPU (RUN=0) with PSD slots off does not veto. */
+	asc_regs[ASC_CPU_CONTROL / sizeof(u32)] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	/* Below full power with PSD slots off does not veto. */
+	asc_regs[ASC_CPU_CONTROL / sizeof(u32)] = ASC_CPU_CONTROL_RUN;
+	ps_regs[1] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	/* Active coprocessor-owned PSD slot vetoes even when CPU PS is below full power. */
+	*(u32 *)(psd_regs + 1 * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) = 0;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(&st->sleep, true));
+
+	/* Bound driver or non-must_stop coprocessor does not veto. */
+	ps_regs[1] = FIELD_PREP(PS_ACTUAL, FIELD_MAX(PS_ACTUAL));
+	st->sleep.gate[0].bound = true;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	st->sleep.gate[0].bound = false;
+	st->sleep.gate[0].must_stop = false;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+}
+
 static bool sleep_test_vetoes;
 
 static bool apple_sleep_test_vetoes(struct device *dev)
@@ -6509,6 +6644,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
 	KUNIT_CASE(apple_sleep_test_ave_pd_quiesced_callbacks),
+	KUNIT_CASE(apple_sleep_test_restore_pins_hid_enable),
 #if IS_ENABLED(CONFIG_OF_DYNAMIC) && IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS_OF)
 	KUNIT_CASE(apple_sleep_test_ave_pd_defer_no_uaf),
 #endif
@@ -6615,6 +6751,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
+	KUNIT_CASE(apple_sleep_test_unbound_coproc_veto),
 	KUNIT_CASE(apple_sleep_test_driver_veto),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
 	KUNIT_CASE(apple_sleep_test_t8142_alarm),

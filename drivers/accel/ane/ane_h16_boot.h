@@ -917,6 +917,94 @@ static inline int ane_h16_startup_restarting(struct ane_h16_boot *b,
 	return ret;
 }
 
+/* Wrapper status (cpu_control + 4): the CPU has stopped. */
+#define ANE_H16_CPU_STOPPED BIT(1)
+#define ANE_H16_STOP_REPORT_MAX 0x100
+#define ANE_H16_STOP_DONE_NS NSEC_PER_SEC
+#define ANE_H16_STOP_CPU_NS (200 * NSEC_PER_MSEC)
+
+/* Started, with every command answered: a firmware that can be asked to stop. */
+static inline bool ane_h16_stoppable(const struct ane_h16_boot *b)
+{
+	const struct ane_fw_transport *t = &b->transport;
+	unsigned int ch;
+
+	if (!b->ran || b->starting || b->failed || b->quarantined || !t->armed || t->error)
+		return false;
+	for (ch = 0; ch < ANE_FW_CHANNELS; ch++)
+		if (t->pending[ch].active)
+			return false;
+	return true;
+}
+
+/*
+ * Stop the firmware before its power goes: STOP, then POWER_DOWN with SCRATCH0
+ * armed, as on H17 but without the PMU base and the scratch handshake that
+ * chip needs. No request may be in flight. Returns 0 once the CPU stopped, 1
+ * if the firmware cannot be asked (nothing is sent), or an error. Every wait
+ * is bounded, and the caller powers the engine off in each case.
+ */
+static inline int ane_h16_stop(struct ane_h16_boot *b)
+{
+	struct ane_fw_transport *t = &b->transport;
+	u8 down[ANE_FW_POWER_DOWN_SIZE] = {};
+	u8 stop[ANE_FW_STOP_SIZE] = {};
+	u8 report[ANE_H16_STOP_REPORT_MAX];
+	u64 start, now;
+	size_t size;
+	int ret;
+
+	if (!ane_h16_stoppable(b))
+		return 1;
+	/* A stopped firmware can't finish an allocation request: answer those first. */
+	ret = ane_fw_transport_settle(t, 2 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+	if (ret < 0)
+		return ret;
+	ane_fw_command_header(stop, ANE_FW_CMD_STOP, true);
+	ret = ane_fw_transport_publish(t, ANE_FW_IO, stop, sizeof(stop),
+				       t->ops->now_ns(t->ctx) + b->build->command_timeout_ns);
+	if (!ret)
+		ret = ane_fw_transport_wait(t, ANE_FW_IO);
+	if (ret)
+		return ret;
+	ane_h16_write(b, 0, ANE_FW_STOP_ARM);
+	ane_fw_command_header(down, ANE_FW_CMD_POWER_DOWN, true);
+	ret = ane_fw_transport_publish(t, ANE_FW_IO, down, sizeof(down),
+				       t->ops->now_ns(t->ctx) + b->build->command_timeout_ns);
+	if (ret)
+		return ret;
+	/* Until SCRATCH0 answers, keep serving what the firmware posts on its way down. */
+	start = t->ops->now_ns(t->ctx);
+	while (ane_h16_read(b, 0) != ANE_FW_STOP_DONE) {
+		now = t->ops->now_ns(t->ctx);
+		ret = -ETIMEDOUT;
+		if (now - start >= ANE_H16_STOP_DONE_NS)
+			goto out;
+		ret = ane_fw_transport_consume(t, report, sizeof(report), &size);
+		if (ret && ret != -EAGAIN)
+			goto out;
+		/* One pass over the interrupt, SHAREDMALLOC and log rings. */
+		ret = ane_fw_transport_settle(t, 0, 0);
+		if (ret < 0)
+			goto out;
+		t->ops->relax(t->ctx, now - start);
+	}
+	start = t->ops->now_ns(t->ctx);
+	while (!(b->ops->read32(b->ctx, ANE_H16_ENGINE, b->build->cpu_control + 4) &
+		 ANE_H16_CPU_STOPPED)) {
+		now = t->ops->now_ns(t->ctx);
+		ret = -ETIMEDOUT;
+		if (now - start >= ANE_H16_STOP_CPU_NS)
+			goto out;
+		t->ops->relax(t->ctx, now - start);
+	}
+	ret = 0;
+out:
+	/* POWER_DOWN never completes on the ring; the next boot starts a new one. */
+	t->pending[ANE_FW_IO].active = false;
+	return ret;
+}
+
 /*
  * Advance from the last completed stage to @stage. The program stage belongs
  * to the caller; here it runs startup. A stage at or below the completed one,

@@ -140,7 +140,7 @@ struct centauri_wifi {
 	u16 rx_next[5], rx_head[5];
 	u16 reply_sequence, reply_status, reply_capture;
 	u32 reply_command, channels_seen, scans_done, beacons_seen;
-	bool reply_valid, registered, configured;
+	bool reply_valid, configured;
 	u8 *reply_buffer;
 	size_t reply_capacity, reply_size;
 	bool stopping;
@@ -402,7 +402,8 @@ static void report_beacon(struct centauri_wifi *wifi, const u8 *payload, size_t 
 	int number = 0, frequency, signal;
 	enum nl80211_band band = NL80211_BAND_2GHZ;
 
-	if (!wifi->registered || size < 0x60 + 36)
+	/* A scan can start before centauri_wifi_register() is done. */
+	if (!READ_ONCE(wifi->wiphy->registered) || size < 0x60 + 36)
 		return;
 	frame_size = size - 0x60;
 	frame = payload + 0x60;
@@ -4444,7 +4445,7 @@ static int wifi_resume(struct wiphy *wiphy)
 	mutex_lock(&wifi->lock);
 	wifi->wowlan_armed = false;
 	wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
-	report = wifi->wow_wakeup_valid && wifi->registered;
+	report = wifi->wow_wakeup_valid;
 	if (report) {
 		wakeup = wifi->wow_wakeup;
 		wifi->wow_wakeup_valid = false;
@@ -5590,20 +5591,6 @@ int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps 
 		goto failed;
 	}
 	bands_init(wifi);
-	ret = wiphy_register(wifi->wiphy);
-	if (ret)
-		goto failed;
-	wifi->registered = true;
-	debugfs_create_blob("hw_channels", 0400, wifi->wiphy->debugfsdir,
-			    &wifi->hw_channels_blob);
-	debugfs_create_blob("system_caps", 0400, wifi->wiphy->debugfsdir,
-			    &wifi->system_caps_blob);
-	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
-			    &data_stats_fops);
-	wiphy_lock(wifi->wiphy);
-	channels_apply(wifi);
-	wiphy_unlock(wifi->wiphy);
-	wifi_hint_country(wifi);
 	wifi->wdev.wiphy = wifi->wiphy;
 	wifi->wdev.iftype = NL80211_IFTYPE_STATION;
 	wifi->wdev.netdev = wifi->netdev;
@@ -5621,9 +5608,27 @@ int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps 
 	 */
 	wifi->netdev->hw_features = NETIF_F_SG;
 	wifi->netdev->features = NETIF_F_SG;
-	ret = register_netdev(wifi->netdev);
+	/*
+	 * Userspace cannot add an interface here, and iwd ignores a wiphy that
+	 * it finds without one until it is restarted: announce both together,
+	 * and wait on the firmware only after that.
+	 */
+	ret = wiphy_register_netdev(wifi->wiphy, wifi->netdev);
 	if (ret)
 		goto failed;
+	debugfs_create_blob("hw_channels", 0400, wifi->wiphy->debugfsdir,
+			    &wifi->hw_channels_blob);
+	debugfs_create_blob("system_caps", 0400, wifi->wiphy->debugfsdir,
+			    &wifi->system_caps_blob);
+	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
+			    &data_stats_fops);
+	/* As in wifi_regulatory(): a scan that already runs reads the flags. */
+	wiphy_lock(wifi->wiphy);
+	mutex_lock(&wifi->lock);
+	channels_apply(wifi);
+	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
+	wifi_hint_country(wifi);
 	dev_info(&c->pdev->dev, "cfg80211 interface %s registered\n",
 		 wifi->netdev->name);
 	wifi->data_probe_file = debugfs_create_file("data_probe", 0200, c->debug, wifi, &data_probe_ops);
@@ -6374,7 +6379,7 @@ void centauri_wifi_unregister(struct centauri *c)
 	if (wifi->netdev && wifi->netdev->reg_state == NETREG_REGISTERED)
 		unregister_netdev(wifi->netdev);
 	skb_queue_purge(&wifi->rx_gro_queue);
-	if (wifi->registered)
+	if (wifi->wiphy && wifi->wiphy->registered)
 		wiphy_unregister(wifi->wiphy);
 	/*
 	 * Netdev, wiphy, debugfs, and MSI producers are all gone; drain any

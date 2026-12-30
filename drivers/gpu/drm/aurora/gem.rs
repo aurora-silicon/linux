@@ -51,7 +51,7 @@ impl FileMem {
         }
     }
 
-    #[cfg(all(CONFIG_DRM_AURORA_KUNIT_TEST = "y", not(MODULE)))]
+    #[cfg(all(CONFIG_KUNIT = "y", not(MODULE)))]
     pub(crate) fn with_mm(mm: Option<ARef<Mm>>) -> Self {
         Self {
             total: AtomicU64::new(0),

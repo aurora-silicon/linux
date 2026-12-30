@@ -255,11 +255,18 @@ static bool apcie_ports_host_owned;
 static bool enclave_bound;
 static unsigned int asked;
 static bool panel_dark;
+static const char *unbound_running;
 
 /* The device tree's part is in the driver's KUnit tests. */
 static bool __maybe_unused apple_sleep_panel_not_handed_over(void)
 {
 	return panel_dark;
+}
+
+static __maybe_unused const char *sleep_gate_unbound_running(struct apple_sleep *s)
+{
+	(void)s;
+	return unbound_running;
 }
 
 struct apple_rtkit {
@@ -664,6 +671,13 @@ int main(void)
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "driver leaving, enclave not asked: deep");
 	unbind(&sep);
 	assert(list_empty(&sleep_deep_vetoes) && !sep_pm_silent_lock.held);
+
+	/* An unbound running must_stop coprocessor vetoes deep sleep up front. */
+	unbound_running = "dcp";
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "unbound running coproc: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: dcp runs unbound"));
+	unbound_running = NULL;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "unbound coproc stopped: deep");
 
 	/* A USB4 port asks its PCIe tunnel each time. */
 	port.drvdata = &acio;

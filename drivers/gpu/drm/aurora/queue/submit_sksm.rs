@@ -7,7 +7,8 @@ use super::*;
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn commit_cmd_submit_meta(
-    slot: &StampSlot, stamp_val: u64, kick: u64, long: bool, traversal: bool, ticks: *const u64,
+    slot: &StampSlot, stamp_val: u64, src: Option<fence::EngineKick>, kick: u64,
+    long: bool, traversal: bool, ticks: *const u64,
     cmd: &DecodedCmd, has_replay: bool, head: &mut Option<KBox<Deferred>>,
     prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
 ) {
@@ -24,7 +25,8 @@ fn commit_cmd_submit_meta(
     } else {
         None
     };
-    if let Some(unattached) = slot.set_submit_meta(stamp_val, kick, long, traversal, ticks, ts) {
+    let unattached = slot.set_submit_meta(stamp_val, src, kick, long, traversal, ticks, ts);
+    if let Some(unattached) = unattached {
         if has_replay {
             if let Some(r) = head.as_deref_mut().and_then(|h| {
                 let next = h.next;
@@ -175,12 +177,31 @@ impl Queue {
         sc.needs_steady_cfg = cfg_update;
         let (prev_ts, kick_ts) = self.fw.qid_next_ts(comp_qid);
         let (ticks_cpu, ts_va) = sc.ticks(rslot);
+        let parent_ts = sc.kick_parent.take(prev_ts);
+        let mut comp_deps = [(0u32, 0u64, 0u64);
+            RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
+        let mut comp_deps_len = 0;
+        for dep in comp_prior_render.iter().flatten() {
+            comp_deps[comp_deps_len] = *dep;
+            comp_deps_len += 1;
+        }
+        comp_deps[comp_deps_len..comp_deps_len + chan_deps_len]
+            .copy_from_slice(&chan_deps[..chan_deps_len]);
+        comp_deps_len += chan_deps_len;
+        let own_qid = (!is_m5).then_some(comp_qid);
+        let fw_taken = fw_waits.take_for_qid(
+            true, comp_ch, own_qid, &mut comp_deps[comp_deps_len..],
+        );
+        comp_deps_len += fw_taken;
+        let src = is_m5.then(|| {
+            let parent = if parent_retired { 0 } else { parent_ts };
+            self.usage.wait_for(comp_qid, kick_ts, parent, &comp_deps[..comp_deps_len])
+        });
         commit_cmd_submit_meta(
-            comp_slot, stamp_val, kick_ts, long, !is_m5 && cmd.compute_ray.gen1.enabled(),
+            comp_slot, stamp_val, src, kick_ts, long, !is_m5 && cmd.compute_ray.gen1.enabled(),
             if !is_m5 { ticks_cpu.cast_const().cast() } else { core::ptr::null() },
             cmd, has_replay, head, prepared_ts,
         );
-        let parent_ts = sc.kick_parent.take(prev_ts);
         let parent_pipelined = parent_ts == 0 || parent_retired;
         sc.submitted = sc.submitted.wrapping_add(1);
         sc.pool_used = true;
@@ -298,21 +319,6 @@ impl Queue {
                 (mc, None)
             }
         };
-        let mut comp_deps = [(0u32, 0u64, 0u64);
-            RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
-        let mut comp_deps_len = 0;
-        for dep in comp_prior_render.iter().flatten() {
-            comp_deps[comp_deps_len] = *dep;
-            comp_deps_len += 1;
-        }
-        comp_deps[comp_deps_len..comp_deps_len + chan_deps_len]
-            .copy_from_slice(&chan_deps[..chan_deps_len]);
-        comp_deps_len += chan_deps_len;
-        let own_qid = (!is_m5).then_some(comp_qid);
-        let fw_taken = fw_waits.take_for_qid(
-            true, comp_ch, own_qid, &mut comp_deps[comp_deps_len..],
-        );
-        comp_deps_len += fw_taken;
         let ke_off = kick_entry_off(kick_ts);
         let j813 = is_m5 && crate::chip::m5_board().j813_forms;
         let g17p_regs = is_m5 && crate::chip::m5_board().g17p_regs;
@@ -739,7 +745,8 @@ impl Queue {
         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
         let _ = self.fw.qid_next_ts(sr.fs_qid);
         commit_cmd_submit_meta(
-            rend_slot, stamp_val, kick_ts, long, false, core::ptr::null(),
+            rend_slot, stamp_val, is_m5.then(|| fence::EngineKick::new(fs_qid)), kick_ts,
+            long, false, core::ptr::null(),
             cmd, has_replay, head, prepared_ts,
         );
         let ancestor = (ordinal > 0).then(|| prev_ts.wrapping_sub(1) & ((1u64 << 40) - 1));
