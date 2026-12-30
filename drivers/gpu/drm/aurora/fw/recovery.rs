@@ -414,6 +414,7 @@ pub(crate) struct ProgressWatch {
 #[derive(Clone)]
 pub(crate) struct SksmWatch {
     pub(crate) render: bool,
+    pub(crate) ctx_va: u64,
     pub(crate) kill_ctx: Option<Arc<crate::queue::SksmContext>>,
 }
 
@@ -675,6 +676,7 @@ impl Firmware {
         let blamed_gen = self.classic_last_blamed_gen.swap(0, Ordering::AcqRel);
         let fault_gen = self.classic_last_fault_gen.swap(0, Ordering::AcqRel);
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        let mut sksm_recovered = false;
         if !priv_cpu.is_null() && self.healthy.load(Ordering::Acquire) {
             let is_classic = self.spec.is_classic();
             let is_m5 = self.spec.is_m5_family();
@@ -891,7 +893,7 @@ impl Firmware {
                         }
                     }
                     self.maybe_clear_pmp_gpu_busy();
-                    if !is_classic { self.reclaim_quarantined_sksm(); }
+                    sksm_recovered = !is_classic;
                 }
                 }
             }
@@ -900,6 +902,8 @@ impl Firmware {
         if self.spec.is_classic() {
             self.reclaim_quarantined_classic();
             self.classic_wake_all_waiters();
+        } else if sksm_recovered {
+            self.reclaim_quarantined_sksm();
         }
         if self.is_healthy() && !self.shutdown_done.load(Ordering::Acquire)
             && !self.sleep_paused.load(Ordering::Acquire)
@@ -1250,7 +1254,7 @@ impl Firmware {
             }
             if let Some(t) = timed_out.as_mut() { self.fail_sksm_vm(&slots, t); }
         }
-        self.post_held_kills();
+        self.post_held_kills(HeldKillMode::Runtime);
         if let Some(t) = timed_out {
             self.report_sksm_timeout(&t);
             let action = self.sksm_wedge.lock().note_timeout(

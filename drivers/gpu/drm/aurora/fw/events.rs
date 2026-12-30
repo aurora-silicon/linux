@@ -6,22 +6,26 @@ use super::*;
 
 pub(crate) const WAIT_UTIL_MIN_BASE: u32 = 512;
 
-pub(crate) const WAIT_UTIL_MIN_CAP: u32 = 896;
-
+/// Minimum `uclamp_min` floor that steers latency-sensitive GPU waiters and workers onto
+/// top-capacity CPUs on asymmetric systems (`0 < max_non_top < top`), without inflating the
+/// P-cluster DVFS floor above what placement requires.
+///
+/// Both `util_fits_cpu()` and `rt_task_fits_capacity()` compare `uclamp_min` directly against
+/// CPU capacity with no margin, so `max_non_top + 1` makes every non-top CPU a misfit while
+/// preserving maximum thermal headroom below `top` and avoiding spurious OPP/CLPC bumps.
 pub(crate) const fn top_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
-    if top == 0 || max_non_top == 0 || max_non_top >= top { return WAIT_UTIL_MIN_BASE; }
-    if max_non_top < WAIT_UTIL_MIN_BASE {
-        return if WAIT_UTIL_MIN_BASE < top { WAIT_UTIL_MIN_BASE } else { max_non_top + 1 };
+    if top == 0 || max_non_top == 0 || max_non_top >= top {
+        return WAIT_UTIL_MIN_BASE;
     }
-    let mid = max_non_top + (top - max_non_top) / 2;
-    let capped = if mid > WAIT_UTIL_MIN_CAP { WAIT_UTIL_MIN_CAP } else { mid };
-    if capped > max_non_top { capped } else { max_non_top + 1 }
+    max_non_top + 1
 }
 
 pub(crate) const fn backlog_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
     if top == 0 || max_non_top == 0 || max_non_top >= top {
         0
-    } else { top_cpu_util_min(max_non_top, top) }
+    } else {
+        top_cpu_util_min(max_non_top, top)
+    }
 }
 
 pub(crate) const SYNCOBJ_WAIT_HINT_SHORT_MS: u32 = 8;
@@ -532,6 +536,40 @@ pub(crate) unsafe fn take_event(
     Some((tag, words))
 }
 
+#[inline]
+pub(crate) fn any_active_slot_in_flight_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+    mut clear_idle: impl FnMut(u32, &StampSlot),
+) -> bool {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    for idx in active.snapshot().iter() {
+        let Some(ent) = slots.get(idx).and_then(Option::as_ref) else {
+            active.clear(idx as u32);
+            continue;
+        };
+        if ent.slot.in_flight() > 0 {
+            if (ignore_mask & (1u128 << idx)) == 0 {
+                return true;
+            }
+            continue;
+        }
+        clear_idle(idx as u32, &ent.slot);
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn slots_work_left_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+) -> (usize, usize) {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    active.snapshot().iter()
+        .filter(|&idx| (ignore_mask & (1u128 << idx)) == 0)
+        .filter_map(|idx| slots.get(idx).and_then(Option::as_ref))
+        .map(|ent| ent.slot.in_flight()).filter(|&n| n > 0)
+        .fold((0, 0), |(jobs, queues), n| (jobs + n, queues + 1))
+}
+
 impl Firmware {
     pub(super) fn handle_msg_irq(&self, is_secondary: bool, ep: u8, msg: u64) -> bool {
         if ep != regs::EP_FIRMWARE {
@@ -614,18 +652,22 @@ impl Firmware {
     }
 
     #[inline]
-    pub(super) fn any_active_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
-        for idx in self.active_slots.snapshot().iter() {
-            let Some(ent) = slots[idx].as_ref() else {
-                self.active_slots.clear(idx as u32);
-                continue;
-            };
-            if ent.slot.in_flight() > 0 {
-                return true;
-            }
-            self.clear_slot_if_idle(idx as u32, &ent.slot);
-        }
-        false
+    pub(super) fn any_active_in_flight_locked_except(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], ignore_mask: u128,
+    ) -> bool {
+        any_active_slot_in_flight_except(
+            &self.active_slots,
+            slots.as_slice(),
+            ignore_mask,
+            |ev, slot| self.clear_slot_if_idle(ev, slot),
+        )
+    }
+
+    #[inline]
+    pub(super) fn any_active_in_flight_locked(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize],
+    ) -> bool {
+        self.any_active_in_flight_locked_except(slots, 0)
     }
 
     #[inline]
@@ -708,6 +750,7 @@ impl Firmware {
         let mut render_retired = false;
         let mut retired = 0u32;
         let mut drained = false;
+        let mut clpc_seq = 0u64;
         let mut queue_idle_fl = false;
         let mut batch = crate::fence::SignalBatch::new();
         while remaining != 0 {
@@ -759,7 +802,10 @@ impl Firmware {
                     }
                 }
                 if remaining == 0 {
-                    drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
+                    if retired != 0 {
+                        clpc_seq = self.clpc_poke_seq();
+                        drained = !self.any_active_in_flight_locked(&slots);
+                    }
                     queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
                 }
             }
@@ -767,7 +813,7 @@ impl Firmware {
         }
         if drained {
             self.maybe_clear_pmp_gpu_busy();
-            self.sksm_clpc_busy_drained();
+            self.sksm_clpc_busy_drained(clpc_seq);
         }
         if retired != 0 {
             self.sksm_last_retire_ns.fetch_max(now_ns, Ordering::Release);
@@ -1250,6 +1296,7 @@ impl Firmware {
         let mut any_retired = false;
         let mut render_retired = false;
         let mut drained = false;
+        let mut clpc_seq = 0u64;
         let mut queue_idle_fl = false;
         let mut batch = crate::fence::SignalBatch::new();
         while remaining != 0 {
@@ -1297,8 +1344,12 @@ impl Firmware {
                     }
                 }
                 if remaining == 0 {
-                    drained = (self.spec.is_classic_or_tier3() || any_retired)
-                        && !self.any_active_in_flight_locked(&slots);
+                    if self.spec.is_classic_or_tier3() || any_retired {
+                        if any_retired {
+                            clpc_seq = self.clpc_poke_seq();
+                        }
+                        drained = !self.any_active_in_flight_locked(&slots);
+                    }
                     queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
                 }
             }
@@ -1316,14 +1367,18 @@ impl Firmware {
         if drained {
             if classic { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
-            self.sksm_clpc_busy_drained();
+            self.sksm_clpc_busy_drained(clpc_seq);
         }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
         retired_mask
     }
 
     pub(super) fn any_work_in_flight(&self) -> bool {
+        self.any_work_in_flight_except(0)
+    }
+
+    pub(super) fn any_work_in_flight_except(&self, ignore_mask: u128) -> bool {
         let slots = self.slots.lock();
-        self.any_active_in_flight_locked(&slots)
+        self.any_active_in_flight_locked_except(&slots, ignore_mask)
     }
 }

@@ -562,6 +562,56 @@ static void isp_test_pm_starting_stream(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp_test_suspends, 1);
 }
 
+struct isp_test_recover {
+	struct apple_isp isp;
+	unsigned int runs;
+};
+
+static void isp_test_recover_work(struct work_struct *work)
+{
+	struct isp_test_recover *r = container_of(to_delayed_work(work),
+						  struct isp_test_recover,
+						  isp.fw_recover_work);
+
+	r->runs++;
+}
+
+/*
+ * A forced stop leaves the camera module powered until fw_recover_work has
+ * run. A sleep must not drop that work: the prepare runs it, and one that
+ * becomes due later, in .suspend, is still due after the wake.
+ */
+static void isp_test_pm_forced_stop(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	static const unsigned long prepare[] = {
+		PM_SUSPEND_PREPARE, PM_HIBERNATION_PREPARE, PM_RESTORE_PREPARE,
+	};
+	struct isp_test_recover *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	struct delayed_work *work;
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	work = &r->isp.fw_recover_work;
+	r->isp.hw = &hw;
+	mutex_init(&r->isp.video_lock);
+	apple_isp_firmware_init(&r->isp);
+	INIT_DELAYED_WORK(work, isp_test_recover_work);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(prepare); i++) {
+		r->runs = 0;
+		mod_delayed_work(system_freezable_wq, work, HZ * 60);
+		apple_isp_pm_notify(&r->isp.pm_nb, prepare[i], NULL);
+		KUNIT_EXPECT_EQ_MSG(test, r->runs, 1, "event %lu", prepare[i]);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(work));
+	}
+
+	/* As .suspend does, when freezable work no longer runs. */
+	mod_delayed_work(system_freezable_wq, work, HZ * 60);
+	apple_isp_firmware_flush(&r->isp);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(work));
+	cancel_delayed_work_sync(work);
+}
+
 static void isp_test_t8122_peer_doorbell(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell, 0x2a5468000ULL);
@@ -642,6 +692,7 @@ static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_pm_refused_sleep),
 	KUNIT_CASE(isp_test_pm_hibernation),
 	KUNIT_CASE(isp_test_pm_starting_stream),
+	KUNIT_CASE(isp_test_pm_forced_stop),
 	KUNIT_CASE(isp_test_t8122_peer_doorbell),
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),

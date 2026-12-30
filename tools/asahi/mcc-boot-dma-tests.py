@@ -397,7 +397,21 @@ static int apple_mcc_disable_t8132(struct apple_mcc *mcc) { alloc_on = false; re
 static int apple_mcc_enable(struct apple_mcc *mcc) { assert(locked); alloc_on = true; return 0; }
 static int apple_mcc_enable_t8132(struct apple_mcc *mcc) { alloc_on = true; return 0; }
 static int apple_mcc_set_ways(struct apple_mcc *mcc, u32 ways) { return 0; }
-static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save) { }
+static int t8103_slc_off_calls, t8103_slc_on_calls, t8103_lp_calls;
+static int apple_mcc_t8103_slc_off(struct apple_mcc *mcc)
+{
+	t8103_slc_off_calls++;
+	alloc_on = false;
+	mcc->s2idle_disabled = true;
+	return 0;
+}
+static int apple_mcc_t8103_slc_on(struct apple_mcc *mcc)
+{
+	t8103_slc_on_calls++;
+	alloc_on = true;
+	return 0;
+}
+static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save) { t8103_lp_calls++; }
 static void apple_mcc_dcs_pg_enable(struct apple_mcc *mcc, bool save) { }
 static void apple_mcc_dcs_pg_restore(struct apple_mcc *mcc) { }
 """
@@ -489,6 +503,32 @@ int main(void)
 	pm_suspend_target_state = PM_SUSPEND_MEM;
 	assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on && m.sleep_disabled && !m.s2idle_disabled);
 	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	assert(!locked);
+
+	/* T8103 powers off SLC across s2idle and leaves deep sleep and freeze to sleep-t8103. */
+	probe();
+	t8103_slc_off_calls = t8103_slc_on_calls = t8103_lp_calls = 0;
+	m.dcs_lp = apple_mcc_t8103_hw.dcs_lp;
+	m.s2idle_slc_off = apple_mcc_t8103_hw.s2idle_slc_off;
+	assert(m.dcs_lp && m.s2idle_slc_off);
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on && m.s2idle_disabled &&
+	       t8103_slc_off_calls == 1);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_on_calls == 1 && t8103_lp_calls == 1);
+	suspend_via_fw = true;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_off_calls == 1);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_on_calls == 1 && t8103_lp_calls == 2);
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_off_calls == 1);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_on_calls == 1 && t8103_lp_calls == 2);
 	assert(!locked);
 
 	/* Non-retained controller keeps SLC allocation on across s2idle. */

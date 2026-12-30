@@ -85,13 +85,14 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 		return unit == 0 && READ_ONCE(service->ep->dcp->dptx_tunnel);
 	/*
 	 * H17P's lower-case interface-id is dynamic, not a physical-port unit.
-	 * The M4 Pro's external processor announces its USB-C displays'
-	 * DCPDP13Service with EPICUnit 0 instead, whatever the interface-id.
+	 * External processors announce their USB-C displays with EPICUnit 0
+	 * instead, whatever the interface-id: DCPDP13Service on the M4 Pro,
+	 * AppleDCPDP2HDMI for a USB-C to HDMI adapter on the M5 Pro.
 	 */
 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2)
-		return (!strcmp(class, "AppleDCPDP2HDMI") && unit == service->channel) ||
-			(!strcmp(class, "DCPDP13Service") &&
-			 (!unit || unit == service->channel));
+		return (!strcmp(class, "AppleDCPDP2HDMI") ||
+			!strcmp(class, "DCPDP13Service")) &&
+			(!unit || unit == service->channel);
 	/*
 	 * Firmware 27 announces DP-to-HDMI converters by part (MCDP29xx,
 	 * PS186, PS190) or as AppleDCPDP2HDMI on USB-C hubs. On the classic
@@ -860,6 +861,7 @@ int dcpavserv_i2c(struct apple_dcp *dcp, bool read, u8 chip, u8 offset,
 	size_t received = 0;
 	u32 retcode = 0;
 	u64 epoch;
+	unsigned int timeout_ms;
 	int size, transport, ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcpavserv_i2c, dcp, read, chip, offset, data, len);
@@ -885,15 +887,19 @@ int dcpavserv_i2c(struct apple_dcp *dcp, bool read, u8 chip, u8 offset,
 	if (!service)
 		return -ENODEV;
 
+	timeout_ms = max(afk_service_timeout_ms(service), DCPAV_I2C_TIMEOUT_MS);
 	if (service->ep->wire_v2)
-		transport = afk_send_command_len(service, EPIC_SUBTYPE_STD_SERVICE,
-						 msg, size, reply, size, &retcode,
-						 &received);
+		transport = afk_send_command_timeout_len(service,
+							 EPIC_SUBTYPE_STD_SERVICE,
+							 msg, size, reply, size,
+							 &retcode, timeout_ms,
+							 &received);
 	else
-		transport = afk_send_command_with_reply_len(service,
-							    EPIC_SUBTYPE_STD_SERVICE,
-							    msg, size, reply, size,
-							    &retcode, &received);
+		transport = afk_send_command_with_reply_len_timeout(service,
+								    EPIC_SUBTYPE_STD_SERVICE,
+								    msg, size, reply, size,
+								    &retcode, timeout_ms,
+								    &received);
 	ret = dcpav_i2c_result(transport, retcode, reply, received, read, data, len);
 
 	scoped_guard(mutex, &dcp->dcpavserv.lock) {

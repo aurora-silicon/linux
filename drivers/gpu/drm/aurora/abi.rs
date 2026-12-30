@@ -581,6 +581,54 @@ pub(crate) fn put_u16(buf: &mut [u8], off: usize, val: u16) {
     buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
+/// Write a little-endian `u32` to an unaligned destination of at least 4 bytes.
+///
+/// # Safety
+/// `dst` must be valid for 4-byte writes.
+#[cold]
+#[inline(never)]
+unsafe fn put_u32_unaligned(dst: *mut u8, val: u32) {
+    let half = dst.cast::<u16>();
+    if half.is_aligned() {
+        // SAFETY: Caller guarantees 4 writable bytes; `half` is 2-byte aligned.
+        unsafe {
+            half.write_volatile((val as u16).to_le());
+            half.add(1).write_volatile(((val >> 16) as u16).to_le());
+        }
+    } else {
+        let bytes = val.to_le_bytes();
+        // SAFETY: Caller guarantees 4 writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 4);
+        }
+    }
+}
+
+/// Write a little-endian `u64` to an unaligned destination of at least 8 bytes.
+///
+/// # Safety
+/// `dst` must be valid for 8-byte writes.
+#[cold]
+#[inline(never)]
+unsafe fn put_u64_unaligned(dst: *mut u8, val: u64) {
+    let half = dst.cast::<u16>();
+    if half.is_aligned() {
+        // SAFETY: Caller guarantees 8 writable bytes; `half` is 2-byte aligned.
+        unsafe {
+            half.write_volatile((val as u16).to_le());
+            half.add(1).write_volatile(((val >> 16) as u16).to_le());
+            half.add(2).write_volatile(((val >> 32) as u16).to_le());
+            half.add(3).write_volatile(((val >> 48) as u16).to_le());
+        }
+    } else {
+        let bytes = val.to_le_bytes();
+        // SAFETY: Caller guarantees 8 writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 8);
+        }
+    }
+}
+
 // The arm64 Rust target uses strict alignment. A byte slice alone can turn
 // each register pair into twelve byte stores to write-combined memory.
 // Check the actual destination, since encoders also take subslices. Keep
@@ -589,19 +637,22 @@ pub(crate) fn put_u16(buf: &mut [u8], off: usize, val: u16) {
 #[inline]
 pub(crate) fn put_u32(buf: &mut [u8], off: usize, val: u32) {
     let dst = &mut buf[off..off + 4];
-    let word = dst.as_mut_ptr().cast::<u32>();
+    let ptr = dst.as_mut_ptr();
+    let word = ptr.cast::<u32>();
     if word.is_aligned() {
         // SAFETY: The checked slice covers one aligned, writable word.
         unsafe { word.write_volatile(val.to_le()) };
     } else {
-        dst.copy_from_slice(&val.to_le_bytes());
+        // SAFETY: The checked slice covers 4 writable bytes.
+        unsafe { put_u32_unaligned(ptr, val) };
     }
 }
 
 #[inline]
 pub(crate) fn put_u64(buf: &mut [u8], off: usize, val: u64) {
     let dst = &mut buf[off..off + 8];
-    let wide = dst.as_mut_ptr().cast::<u64>();
+    let ptr = dst.as_mut_ptr();
+    let wide = ptr.cast::<u64>();
     let word = wide.cast::<u32>();
     if wide.is_aligned() {
         // SAFETY: The checked slice covers one aligned, writable u64.
@@ -616,7 +667,8 @@ pub(crate) fn put_u64(buf: &mut [u8], off: usize, val: u64) {
             word.add(1).write_volatile(((val >> 32) as u32).to_le());
         }
     } else {
-        dst.copy_from_slice(&val.to_le_bytes());
+        // SAFETY: The checked slice covers 8 writable bytes.
+        unsafe { put_u64_unaligned(ptr, val) };
     }
 }
 
@@ -652,6 +704,33 @@ mod store_tests {
                     expected[off + 4..off + 12].copy_from_slice(&val.to_le_bytes());
                 }
                 assert_eq!(buf, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn put_u32_and_put_u64_every_alignment() {
+        let mut buf = [0x5au8; 40];
+        let mut expected = [0x5au8; 40];
+        let vals32 = [0u32, u32::MAX, 0x1357_9bdfu32];
+        let vals64 = [0u64, u64::MAX, 0xfedc_ba98_7654_3210u64];
+        for skew in 0..8 {
+            for off in 0..8 {
+                for &v32 in &vals32 {
+                    buf.fill(0x5a);
+                    expected.fill(0x5a);
+                    super::put_u32(&mut buf[skew..], off, v32);
+                    expected[skew + off..skew + off + 4].copy_from_slice(&v32.to_le_bytes());
+                    assert_eq!(buf, expected);
+                }
+
+                for &v64 in &vals64 {
+                    buf.fill(0x5a);
+                    expected.fill(0x5a);
+                    super::put_u64(&mut buf[skew..], off, v64);
+                    expected[skew + off..skew + off + 8].copy_from_slice(&v64.to_le_bytes());
+                    assert_eq!(buf, expected);
+                }
             }
         }
     }

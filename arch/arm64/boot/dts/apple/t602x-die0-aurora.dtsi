@@ -834,6 +834,9 @@
 		#gpio-cells = <2>;
 		apple,output-templates = <3 0x00800000>;
 	};
+
+	smc_rtc: rtc {
+	};
 };
 
 &smc_reboot {

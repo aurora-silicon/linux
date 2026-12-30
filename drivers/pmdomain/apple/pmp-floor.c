@@ -40,7 +40,7 @@
 
 /* Governor policy, from the J613 measurements; the same on every SoC. */
 #define PMP_FLOOR_CPU_BUSY_PCT		80	/* any one CPU this busy is demand */
-#define PMP_FLOOR_CPU_SUM_PCT		90	/* ... or one cluster, in % of one CPU */
+#define PMP_FLOOR_CPU_SUM_PCT		90	/* ... or a cluster, in % of a CPU at full clock */
 #define PMP_FLOOR_GPU_BUSY_PCT		40	/* GPU work outstanding this share */
 #define PMP_FLOOR_RAISE_SAMPLES		2	/* consecutive demand samples */
 #define PMP_FLOOR_HOLD_MS		500	/* no demand this long drops it */
@@ -453,7 +453,7 @@ static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period,
 	memset(f->cluster_sum, 0, nr_cpu_ids * sizeof(*f->cluster_sum));
 	/* Sleepable worker only; exclude hotplug while reading idle counters.
 	 * A policy reference keeps related_cpus alive even if it is unpublished
-	 * during this sample. No policy pointer escapes the mask lookup.
+	 * during this sample. No policy pointer escapes the lookup and clock snapshot.
 	 */
 	cpus_read_lock();
 	for_each_possible_cpu(cpu)
@@ -473,13 +473,19 @@ static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period,
 			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
 			/* A cluster is a cpufreq policy; without one, all CPUs are one. */
 			unsigned int key = pol ? cpumask_first(pol->related_cpus) : 0;
+			unsigned int share = pct;
 
-			if (pol)
+			if (pol) {
+				/* Fast switching updates cur without pol->rwsem. */
+				share = pmp_floor_clock_pct(pct, READ_ONCE(pol->cur),
+							    READ_ONCE(pol->max));
 				cpufreq_cpu_put(pol);
+			}
 
+			/* Keep single-CPU demand unweighted so one busy core still raises. */
 			*cpct = max(*cpct, pct);
 			if (key < nr_cpu_ids) {
-				f->cluster_sum[key] += pct;
+				f->cluster_sum[key] += share;
 				*csum = max(*csum, f->cluster_sum[key]);
 			}
 		}

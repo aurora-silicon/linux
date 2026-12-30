@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #ifndef _APPLE_NVME_M5_POLICY_H_
 #define _APPLE_NVME_M5_POLICY_H_
+#include <crypto/sha2.h>
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/ktime.h>
@@ -30,6 +31,9 @@ struct apple_nvme_m5_sleep {
 	enum apple_nvme_m5_phase phase;
 	atomic64_t submissions;
 	bool registered, frozen, admin_frozen, held;
+	bool managed_checked;
+	u8 resume_digest[SHA256_DIGEST_SIZE];
+	bool resume_digest_valid;
 	/* The shutdown notification issued/completed at suspend_late, and timing */
 	bool shn_issued, shn_done;
 	ktime_t rebuild_deadline;

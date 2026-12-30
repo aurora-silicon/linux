@@ -999,6 +999,9 @@ static void apple_isp_pm_restart(struct apple_isp *isp)
  * idle ISP off before the kernel sleeps: the sleep then finds it off, as
  * after a stream.
  *
+ * Firmware that had to be forced off left the camera module and its light on.
+ * The restart that turns them off runs here, not after the sleep.
+ *
  * With an ANE peer, a stream stops here too: the ANE powers off at its own
  * PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE / PM_RESTORE_PREPARE, which
  * runs after this one (pm_nb.priority 1), and the ISP firmware must have let
@@ -1030,6 +1033,7 @@ static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 		if (ane)
 			apple_isp_pm_suspend_stream(isp);
 		apple_isp_firmware_flush(isp);
+		flush_delayed_work(&isp->fw_recover_work);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
@@ -1280,6 +1284,11 @@ static int apple_isp_probe(struct platform_device *pdev)
 			dev_err(dev, "failed to detect camera: %d\n", err);
 			goto disable_rpm;
 		}
+	} else {
+		/* Clients may list the sizes before the first stream detects it. */
+		err = isp_add_call_sizes(isp);
+		if (err)
+			goto disable_rpm;
 	}
 
 	err = apple_isp_setup_video(isp);
@@ -1343,6 +1352,8 @@ static void apple_isp_remove(struct platform_device *pdev)
 	apple_isp_remove_video(isp);
 	/* Stop resident firmware before freeing what it may still use. */
 	apple_isp_firmware_flush(isp);
+	/* A restart that is due must not boot the firmware during the halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 	apple_isp_firmware_halt(isp);
 	/* A forced stop schedules a restart: none after the last halt. */
 	cancel_delayed_work_sync(&isp->fw_recover_work);

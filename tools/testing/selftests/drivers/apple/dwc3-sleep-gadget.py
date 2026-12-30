@@ -105,7 +105,7 @@ struct dwc3_apple {
     int sleep_stop_ret;
     long long sleep_stop_start, sleep_stop_end;
     struct completion sleep_stop_done;
-    bool sleep_deep, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
+    bool sleep_deep, sleep_managed, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
     bool sleep_role_pending, sleep_stopped, sleep_stay_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
     bool host_only, dt_dis_u3_susphy, dt_dis_u2_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
     bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only, sleep_hibernate, sleep_wakeup;

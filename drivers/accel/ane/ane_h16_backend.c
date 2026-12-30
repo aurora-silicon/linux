@@ -432,13 +432,38 @@ static int ane_h16_suspend_firmware(struct ane_h16_device *h)
 	return status & BIT(2) ? 0 : -ETIMEDOUT;
 }
 
+/*
+ * Power that goes while the firmware still runs can leave ANE_SYS latched with
+ * BUSY set until reboot, so stop it first. A quarantined session's firmware is
+ * not asked, and one that does not stop loses its power all the same.
+ */
+static void ane_h16_stop_firmware(struct ane_h16_device *h)
+{
+	struct ane_h16_boot *b = &h->boot;
+	u32 status;
+	int ret;
+
+	if (!ane_fw_stop_enabled || READ_ONCE(h->session.quarantined))
+		return;
+	ret = ane_h16_stop(b);
+	if (ret > 0)
+		return;
+	status = b->ops->read32(b->ctx, ANE_H16_ENGINE, b->build->cpu_control + 4);
+	if (ret)
+		dev_warn(h->dev, "H16 ANE: firmware did not stop (%d), wrapper status %#x; powering off\n",
+			 ret, status);
+	else
+		dev_dbg(h->dev, "H16 ANE: firmware stopped, wrapper status %#x\n", status);
+}
+
 #define ANE_H16_DART_IDLE_TIMEOUT_US 10000
 
 /*
- * On cold-sleep platforms, hold the ANE CPU before removing sub-domain power,
- * power off base, td, mpm and cpu and confirm each settled off while the DARTs
- * and sys stay powered so any in-flight DMA still has live translations, wait
- * for every DART port to drain, then suspend the DARTs and drop sys last.
+ * On cold-sleep platforms, stop the firmware of a healthy engine and hold the
+ * ANE CPU before removing sub-domain power, power off base, td, mpm and cpu and
+ * confirm each settled off while the DARTs and sys stay powered so any in-flight
+ * DMA still has live translations, wait for every DART port to drain, then
+ * suspend the DARTs and drop sys last.
  * Returns -EBUSY (leaving DARTs and sys powered) if a subdomain or DART fails
  * to settle, rather than cutting sys under live DMA.
  */
@@ -453,6 +478,7 @@ static int ane_h16_power_down(struct ane_h16_device *h)
 	ane_h16_irq_wait_set(h, false);
 	if (h->engine_on) {
 		if (cold_platform) {
+			ane_h16_stop_firmware(h);
 			h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
 					     h->boot.build->cpu_control, 0);
 			(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
