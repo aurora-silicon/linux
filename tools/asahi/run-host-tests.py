@@ -516,6 +516,9 @@ ASAHI_TESTS = {
                                    'drop-compat-unplug-race',
                                    'revert-pm-get-sync'), out()),
     'dual-stream-pairing-tests.py': [(out(), PASS)],
+    'dcp-fabric-unbound-order-tests.py': [([], PASS)]
+        + mutations('--mutation', ('unbound-flat-score', 'route-insert-tail',
+                                   'no-unbound-dual-stream-upgrade'), []),
     'dcpext26-slot-unregister-tests.py': [(out(), PASS)],
     'dcpext26-budget-tests.py': [([], PASS)],
     'mcc-boot-dma-tests.py': [([], PASS), (['--accept-unresolved'], KILL), (['--ignore-detached-supplier'], KILL),

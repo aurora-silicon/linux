@@ -216,6 +216,7 @@ void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->bound = !!dcp->crtc;
 		pipeline->crtc_index =
 			dcp->crtc ? drm_crtc_index(&dcp->crtc->base) : 0;
+		pipeline->dcp_index = dcp->index;
 		/*
 		 * The J613 internal pipe is a hybrid too, its panel being its
 		 * fixed output, but not while the lid is closed and the panel

@@ -630,6 +630,56 @@ static void fabric_unbound_and_mask_test(struct kunit *test)
 			(u32)(BIT(1) | BIT(2)));
 }
 
+/*
+ * Adopted T8132 external DCPs keep bound == false (their CRTCs live in
+ * t8132_ext_drm.c rather than dcp->crtc). Ranking unbound pipelines by
+ * dcp_index keeps dispext0 (index 1) ahead of dispext1 (index 2) regardless of
+ * async probe order or a port's previously preferred route, while still
+ * ranking behind every bound pipeline.
+ */
+static void fabric_unbound_dcp_index_test(struct kunit *test)
+{
+	struct dcp_fabric_pipeline ext1 = {
+		.dcp_index = 2, .services_ready = true, .external = true,
+	};
+	struct dcp_fabric_pipeline ext0 = {
+		.dcp_index = 1, .services_ready = true, .external = true,
+	};
+	struct dcp_fabric_pipeline bound = {
+		.bound = true, .crtc_index = 10, .has_fixed = true,
+		.lent_active = true, .services_ready = true,
+	};
+	struct dcp_fabric_route r_ext0 = { .pipeline = &ext0 };
+	struct dcp_fabric_route r_ext1 = { .pipeline = &ext1, .next = &r_ext0 };
+	struct dcp_fabric_port port = { .routes = &r_ext1 };
+	struct dcp_fabric_policy policy = {};
+	int error;
+
+	KUNIT_EXPECT_LT(test, dcp_fabric_score(&bound, &policy),
+			dcp_fabric_score(&ext0, &policy));
+	KUNIT_EXPECT_LT(test, dcp_fabric_score(&ext0, &policy),
+			dcp_fabric_score(&ext1, &policy));
+
+	/* ext1 listed first (async probe race): ext0 still wins. */
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &r_ext0);
+	/* Even if this port previously held ext1 when ext0 was busy. */
+	port.preferred = &r_ext1;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &r_ext0);
+	/* Same under dual_stream = true (adopted T8132 has dual-named wiring). */
+	policy.dual_stream = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &r_ext0);
+	policy.dual_stream = false;
+	/* Tunnel routing also prefers ext0 over ext1. */
+	KUNIT_EXPECT_PTR_EQ(test,
+			    dcp_fabric_tunnel_candidate(&port, &policy, NULL,
+							false, 0, false, &error),
+			    &r_ext0);
+	KUNIT_EXPECT_EQ(test, error, 0);
+	/* When ext0 is owned by a first display, ext1 is picked for the second. */
+	ext0.owned = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &r_ext1);
+}
+
 static void fabric_dock_primary_mask_test(struct kunit *test)
 {
 	/* J414c: the hybrid is CRTC 4, the second tunnel can use only CRTC 1. */
@@ -3935,6 +3985,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_effect_failure_core_test),
 	KUNIT_CASE(fabric_deactivate_failure_test),
 	KUNIT_CASE(fabric_unbound_and_mask_test),
+	KUNIT_CASE(fabric_unbound_dcp_index_test),
 	KUNIT_CASE(fabric_dock_primary_mask_test),
 	KUNIT_CASE(fabric_follow_test),
 	KUNIT_CASE(fabric_follow_arrival_test),

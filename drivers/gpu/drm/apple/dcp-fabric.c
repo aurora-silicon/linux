@@ -881,6 +881,27 @@ dcp_typec_port_route(struct apple_dcp_typec_port *port, struct apple_dcp *dcp)
 	return NULL;
 }
 
+/*
+ * Insert in DCP index order (then device-tree name) rather than async probe
+ * order so lower-index external pipes (such as T8132 dispext0 before dispext1)
+ * consistently precede higher-index ones on every boot.
+ */
+static void dcp_typec_route_insert(struct apple_dcp_typec_port *port,
+				   struct apple_dcp_typec_route *route)
+{
+	struct apple_dcp_typec_route *pos;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	list_for_each_entry(pos, &port->routes, port_link) {
+		if (route->dcp->index < pos->dcp->index ||
+		    (route->dcp->index == pos->dcp->index &&
+		     strcmp(of_node_full_name(route->dcp->dev->of_node),
+			    of_node_full_name(pos->dcp->dev->of_node)) < 0))
+			break;
+	}
+	list_add_tail(&route->port_link, &pos->port_link);
+}
+
 static struct apple_dcp_typec_port *
 dcp_typec_port_get(struct device_node *connector_np)
 {
@@ -1496,7 +1517,7 @@ static int dcp_register_typec_routes_present(void *data)
 		mutex_lock(&dcp_typec_fabric_lock);
 		route->port = dcp_typec_port_get(connector_np);
 		if (route->port) {
-			list_add_tail(&route->port_link, &route->port->routes);
+			dcp_typec_route_insert(route->port, route);
 			dcp_typec_account_route(route, 1);
 		}
 		mutex_unlock(&dcp_typec_fabric_lock);
