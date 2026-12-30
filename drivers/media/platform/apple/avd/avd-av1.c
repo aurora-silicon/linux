@@ -1383,7 +1383,8 @@ static void avd_av1_prepare_seg(struct avd_ctx *ctx, struct avd_av1_run *run)
 	seg = dst->av1_seg.cpu;
 	run->addresses.seg = dst->av1_seg.addr;
 
-	if (frame->primary_ref_frame != AV1_PRIMARY_REF_NONE) {
+	/* The same frames as in avd_av1_prepare_prob(), see avd_av1_needs_saved(). */
+	if (!avd_av1_default_cdf(frame)) {
 		ref = avd_get_ref_buf(ctx, &dst->base.vb,
 				      avd_av1_ref_ts(frame,
 						     frame->ref_frame_idx
@@ -1853,12 +1854,13 @@ static int avd_av1_check_saved(struct avd_ctx *ctx,
 	const struct v4l2_ctrl_av1_frame *frame = run->frame;
 
 	for (unsigned int i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++) {
+		u64 ts = avd_av1_ref_ts(frame, frame->ref_frame_idx[i]);
 		struct avd_decoded_buffer *ref;
 		struct vb2_buffer *vb;
 
 		if (!avd_av1_needs_saved(run->seq, frame, i))
 			continue;
-		vb = avd_find_ref(ctx, avd_av1_ref_ts(frame, frame->ref_frame_idx[i]));
+		vb = ts == U64_MAX ? NULL : avd_find_ref(ctx, ts);
 		if (!vb)
 			return -EINVAL;
 		/* A picture in flight has its state in its bank. */

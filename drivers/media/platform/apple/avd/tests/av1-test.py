@@ -180,7 +180,9 @@ static void lost_picture(struct avd_ctx *ctx,struct avd_frame *frame,struct avd_
   {"CDFs",0,1,1,0,-EINVAL},
   {"CDFs of another picture",0,2,1,0,0},
   {"pixels only",0,7,1,0,0},
-  {"error resilient",V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE,1,1,0,0},
+  {"error resilient",V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE,7,1,0,0},
+  /* No stream has this, but controls can: nothing of that picture is read. */
+  {"error resilient with a primary reference",V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE,1,1,0,0},
   {"motion field of LAST",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,0,0,-EINVAL},
   {"motion field of LAST2",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,1,0,-EINVAL},
   {"LAST3 has none",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,2,0,0},
@@ -214,7 +216,12 @@ static void lost_picture(struct avd_ctx *ctx,struct avd_frame *frame,struct avd_
   for(unsigned int i=0;i<7;i++){params.ref_frame_idx[i]=i==cases[c].lost;params.order_hints[i+1]=9;}
   params.order_hints[cases[c].lost+1]=10+cases[c].hint;
   dst[2].base.vb.vb2_buf.timestamp=src->vb2_buf.timestamp=3003;current_dst=&dst[2].base.vb;frame->idx=2;
+  /* Without a map of its own the frame saves the one it reads. */
+  bool ignored=params.flags&V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE&&params.primary_ref_frame!=7;
+  if(ignored)params.segmentation.flags=V4L2_AV1_SEGMENTATION_FLAG_ENABLED;
+  memset(dst[1].av1_seg.cpu,0x5a,dst[1].av1_seg.size);
   int ret=avd_av1_run(ctx);
+  for(size_t i=0;ignored&&i<dst[2].av1.seg_size;i++)if(((u8 *)dst[2].av1_seg.cpu)[i]){printf("FAIL: lost picture, loss %u, %s: its segment map was used\n",loss,cases[c].name);exit(1);}
   if(ret!=cases[c].ret){printf("FAIL: lost picture, loss %u, %s: got %d, want %d\n",loss,cases[c].name,ret,cases[c].ret);exit(1);}
   assert(!ret==!!dst[2].bank);
   avd_av1_done(ctx,src,&dst[2].base.vb,ret?VB2_BUF_STATE_ERROR:VB2_BUF_STATE_DONE);
@@ -226,6 +233,15 @@ static void lost_picture(struct avd_ctx *ctx,struct avd_frame *frame,struct avd_
   avd_av1_done(ctx,src,&dst[3].base.vb,ret?VB2_BUF_STATE_ERROR:VB2_BUF_STATE_DONE);
   for(unsigned int i=0;i<p->nbanks;i++)assert(!p->bank[i].busy);
  }
+ /* An entry without a picture names none, not one with the timestamp that stands for it. */
+ params=saved_params;params.frame_type=V4L2_AV1_KEY_FRAME;params.primary_ref_frame=7;params.flags=0;params.segmentation.flags=0;
+ dst[0].base.vb.vb2_buf.timestamp=src->vb2_buf.timestamp=UINT64_MAX;current_dst=&dst[0].base.vb;frame->idx=0;
+ assert(!avd_av1_run(ctx));avd_av1_done(ctx,src,&dst[0].base.vb,VB2_BUF_STATE_DONE);assert(dst[0].av1_saved);
+ params.frame_type=V4L2_AV1_INTER_FRAME;params.flags=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
+ for(unsigned int i=0;i<7;i++)params.ref_frame_idx[i]=-1;
+ dst[1].base.vb.vb2_buf.timestamp=src->vb2_buf.timestamp=3005;current_dst=&dst[1].base.vb;frame->idx=1;
+ if(avd_av1_run(ctx)!=-EINVAL){puts("FAIL: a reference entry without a picture found one");exit(1);}
+ avd_av1_done(ctx,src,&dst[1].base.vb,VB2_BUF_STATE_ERROR);
  params=saved_params;seq=saved_seq;
  for(unsigned int i=0;i<5;i++)dst[i].base.vb.vb2_buf.timestamp=1000+i;
  puts("PASS: AV1 frames that need the state of a lost picture are refused, the others decode");
