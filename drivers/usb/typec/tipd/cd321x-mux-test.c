@@ -130,7 +130,11 @@ struct cd321x_mux_test_phy {
 };
 
 struct cd321x_mux_test {
-	struct cd321x cd;
+	union {
+		struct cd321x cd;
+		/* On a J813, begins with cd as well */
+		struct sn201202x sn;
+	};
 	u64 latched;
 	u64 int_mask;
 	u32 status;
@@ -1436,6 +1440,32 @@ static void cd321x_mux_waiting_display_still_waits_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t->cd.display_route_active);
 }
 
+/* The monitor is unplugged before the route has taken it */
+static void cd321x_mux_waiting_display_unplug_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_boot_display(test);
+
+	t->status = 0;
+	t->data_status = 0;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "ls");
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_STATE_SAFE);
+	KUNIT_EXPECT_FALSE(test, t->cd.display_route_active);
+	KUNIT_EXPECT_EQ(test, t->cd.pm.mux_retry_ms, 0);
+
+	/* The next monitor starts anew, and the route is free by then */
+	memset(t->display.log, 0, sizeof(t->display.log));
+	t->display.waits = false;
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->data_status = TEST_DATA_STATUS_DP_C;
+	t->latched |= APPLE_CD_REG_INT_PLUG_EVENT;
+	cd321x_mux_test_hpd(t, true);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "sh");
+	KUNIT_EXPECT_TRUE(test, t->cd.display_route_active);
+}
+
 static void cd321x_mux_plug_only_replacement_test(struct kunit *test)
 {
 	struct cd321x_mux_test *t = cd321x_mux_test_port(test, true);
@@ -1504,6 +1534,7 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_waiting_display_hpd_drop_test),
 	KUNIT_CASE(cd321x_mux_waiting_display_lanes_test),
 	KUNIT_CASE(cd321x_mux_waiting_display_still_waits_test),
+	KUNIT_CASE(cd321x_mux_waiting_display_unplug_test),
 	KUNIT_CASE(cd321x_mux_plug_only_replacement_test),
 	KUNIT_CASE(cd321x_mux_power_only_safe_test),
 	KUNIT_CASE(cd321x_mux_charger_drops_to_safe_test),
