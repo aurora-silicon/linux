@@ -537,3 +537,21 @@ int centauri_t6050_ipc_control_sleep(struct centauri_t6050 *c, bool asleep)
 		readl(c->bar + 0x8000), readl(c->bar + 0x8050));
 	return ret;
 }
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_T6050_KUNIT_TEST)
+#include "../centauri_ipc_test.h"
+
+static struct kunit_case centauri_t6050_ipc_cases[] = {
+	KUNIT_CASE(centauri_ipc_context_format_test),
+	KUNIT_CASE(centauri_ipc_open_transfer_msg_test),
+	KUNIT_CASE(centauri_ipc_message_bounds_test),
+	{}
+};
+
+static struct kunit_suite centauri_t6050_ipc_suite = {
+	.name = "apple-centauri-t6050-ipc",
+	.test_cases = centauri_t6050_ipc_cases,
+};
+
+kunit_test_suite(centauri_t6050_ipc_suite);
+#endif

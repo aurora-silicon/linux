@@ -807,7 +807,7 @@ int centauri_alpha_log_buffer(struct centauri *c, void **cpu, dma_addr_t *dma, s
 }
 
 #if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
-#include <kunit/test.h>
+#include "centauri_ipc_test.h"
 
 static void centauri_control_running_test(struct kunit *test)
 {
@@ -849,6 +849,9 @@ static void centauri_control_running_test(struct kunit *test)
 
 static struct kunit_case centauri_ipc_cases[] = {
 	KUNIT_CASE(centauri_control_running_test),
+	KUNIT_CASE(centauri_ipc_context_format_test),
+	KUNIT_CASE(centauri_ipc_open_transfer_msg_test),
+	KUNIT_CASE(centauri_ipc_message_bounds_test),
 	{}
 };
 
