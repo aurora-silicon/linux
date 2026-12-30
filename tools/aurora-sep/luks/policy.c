@@ -952,6 +952,7 @@ int policy_try_unlock_volume_key(struct crypt_device *cd, const char *pin_file,
 	struct passphrase pin = {};
 	size_t cap = *vk_len;
 	int ret = -ENOENT;
+	bool saw_pin_required = false;
 
 	if (pin_file && !read_pin_file(pin_file, &pin))
 		return -EACCES;
@@ -983,9 +984,14 @@ int policy_try_unlock_volume_key(struct crypt_device *cd, const char *pin_file,
 				complain("wrong SEP policy PIN");
 			}
 		}
+		if (ret == -ENOANO)
+			saw_pin_required = true;
 		if (!ret || ret == -EKEYREVOKED)
 			break;
 	}
+	/* Preserve PIN-required if a matching PIN token preceded stale tokens. */
+	if (ret && ret != -EKEYREVOKED && saw_pin_required)
+		ret = -ENOANO;
 	crypt_safe_free(pin.bytes);
 	if (ret)
 		complain("SEP verified-boot policy unlock refused: %s", policy_why(ret));

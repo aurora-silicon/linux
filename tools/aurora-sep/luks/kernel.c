@@ -37,6 +37,85 @@ static bool sep_module_loaded(void)
 	return access("/sys/module/apple_sep", F_OK) == 0;
 }
 
+/* Refuse to load apple_sep inside initramfs unless it exposes keystore_only. */
+static bool sep_module_supports_keystore_only(void)
+{
+	char *const argv[] = { "modinfo", "-F", "parm", "apple_sep", NULL };
+	char *const envp[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+	static const char *const paths[] = { "/usr/sbin/modinfo", "/sbin/modinfo",
+					     "/usr/bin/modinfo", "/bin/modinfo" };
+	int pipefd[2];
+	posix_spawn_file_actions_t fa;
+	pid_t pid = -1;
+	bool spawned = false;
+	char buf[4096];
+	size_t used = 0;
+	int status = 0;
+
+	if (pipe2(pipefd, O_CLOEXEC) < 0)
+		return false;
+	if (posix_spawn_file_actions_init(&fa)) {
+		close(pipefd[0]);
+		close(pipefd[1]);
+		return false;
+	}
+	if (posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO) ||
+	    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0)) {
+		posix_spawn_file_actions_destroy(&fa);
+		close(pipefd[0]);
+		close(pipefd[1]);
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); i++) {
+		if (!posix_spawn(&pid, paths[i], &fa, NULL, argv, envp)) {
+			spawned = true;
+			break;
+		}
+	}
+	posix_spawn_file_actions_destroy(&fa);
+	close(pipefd[1]);
+	if (!spawned) {
+		close(pipefd[0]);
+		return false;
+	}
+	while (used < sizeof(buf) - 1) {
+		ssize_t n = read(pipefd[0], buf + used, sizeof(buf) - 1 - used);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (!n)
+			break;
+		used += (size_t)n;
+	}
+	{
+		char discard[256];
+		ssize_t n;
+
+		do {
+			n = read(pipefd[0], discard, sizeof(discard));
+		} while (n > 0 || (n < 0 && errno == EINTR));
+	}
+	close(pipefd[0]);
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		return false;
+	buf[used] = '\0';
+	for (const char *p = buf; *p; ) {
+		const char *nl = strchr(p, '\n');
+
+		if (!strncmp(p, "keystore_only:", 14))
+			return true;
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+	return false;
+}
+
 static void load_module_named(const char *modname, const char *param)
 {
 	char *const argv[] = { "modprobe", "-q", (char *)modname, (char *)param, NULL };
@@ -91,7 +170,7 @@ static int ans_ioctl(unsigned long request, void *arg)
 	 * keystore_only=1.
 	 */
 	if (fd < 0 && in_initramfs()) {
-		if (!sep_module_loaded())
+		if (!sep_module_loaded() && sep_module_supports_keystore_only())
 			load_module_named("apple_sep", "keystore_only=1");
 		auto_load = sep_module_loaded();
 	}
@@ -103,10 +182,13 @@ static int attest_ioctl(unsigned long request, void *arg, bool auto_load)
 {
 	static int fd = -1;
 	bool initrd = in_initramfs();
+	bool can_load = auto_load;
 
+	if (fd < 0 && initrd && can_load && !sep_module_loaded())
+		can_load = sep_module_supports_keystore_only();
 	return node_ioctl(&fd, ATTEST_NODE, "apple_sep",
 			  initrd ? "keystore_only=1" : NULL,
-			  auto_load, initrd && sep_module_loaded(),
+			  can_load, initrd && sep_module_loaded(),
 			  request, arg);
 }
 

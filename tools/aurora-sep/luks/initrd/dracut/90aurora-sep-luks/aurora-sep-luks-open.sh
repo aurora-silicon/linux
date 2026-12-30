@@ -104,12 +104,14 @@ lock_unseal() {
 trap lock_unseal EXIT
 
 # Run any staged offline root encryption, decryption, or SW <-> ANS migration.
+splash_hidden=""
 execute_stage() {
 	local boot="$1" line decrypt=""
 
 	load_crypto_modules
 	if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
 		plymouth hide-splash 2>/dev/null || true
+		splash_hidden=yes
 	fi
 	while IFS= read -r line; do
 		[ "$line" != action=disable-root ] || decrypt=yes
@@ -183,11 +185,13 @@ unlock_volume() {
 
 	[ -n "$allow_discards" ] && open_args+=("$allow_discards")
 
-	if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+	if [ "${splash_hidden:-}" != yes ] && command -v plymouth >/dev/null 2>&1 &&
+	   plymouth --ping 2>/dev/null; then
 		plymouth_active=yes
 	fi
 
-	# On a plain console TTY without Plymouth, aurora-sep-luks tries native
+	# On a plain console TTY without an active Plymouth splash (including
+	# after execute_stage() hid the splash), aurora-sep-luks tries native
 	# SEP verified-boot policy first (including interactive PIN if required),
 	# then falls back to passphrase or recovery key if the boot chain changed.
 	if [ -c /dev/tty ] && [ -z "$plymouth_active" ]; then
@@ -208,10 +212,15 @@ unlock_volume() {
 	fi
 
 	if command -v systemd-ask-password >/dev/null 2>&1; then
+		if [ "${splash_hidden:-}" = yes ] && command -v plymouth >/dev/null 2>&1 &&
+		   plymouth --ping 2>/dev/null; then
+			plymouth show-splash 2>/dev/null || true
+			splash_hidden=""
+		fi
 		case "$err" in
 		*"SEP policy PIN required"*)
 			for _ in 1 2 3; do
-				if systemd-ask-password --no-tty -n \
+				if systemd-ask-password --timeout=0 --no-tty -n \
 				   "Enter SEP Policy PIN for $label ($vol_name):" | \
 				   aurora-sep-luks open --no-fallback --no-prompt "${open_args[@]}" --pin-file - "$dev" "$vol_name"; then
 					return 0
@@ -220,7 +229,7 @@ unlock_volume() {
 			;;
 		esac
 		for _ in 1 2 3; do
-			if systemd-ask-password --no-tty -n \
+			if systemd-ask-password --timeout=0 --no-tty -n \
 			   "Unlock $label ($vol_name, passphrase or recovery key):" | \
 			   aurora-sep-luks open "${open_args[@]}" --key-file - "$dev" "$vol_name"; then
 				return 0

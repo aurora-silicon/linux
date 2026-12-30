@@ -1226,6 +1226,7 @@ aurora-sep-luks() {{
         self.remove_mock("map-plypin")
         prompts = self.read_bytes(self.path("prompts.log")).decode().splitlines()
         self.assertEqual(len(prompts), 1, prompts)
+        self.assertIn("--timeout=0", prompts[0])
         self.assertIn("Enter SEP Policy PIN", prompts[0])
 
         # Case 2: 3 wrong PINs fall back to passphrase via systemd-ask-password -n.
@@ -1257,8 +1258,179 @@ aurora-sep-luks() {{
         self.remove_mock("map-plyfb")
         fb_prompts = self.read_bytes(self.path("prompts.log")).decode().splitlines()
         self.assertEqual(len(fb_prompts), 4, fb_prompts)
+        self.assertTrue(all("--timeout=0" in p for p in fb_prompts), fb_prompts)
         self.assertTrue(all("SEP Policy PIN" in p for p in fb_prompts[:3]), fb_prompts)
         self.assertIn("passphrase or recovery key", fb_prompts[3])
+
+    def test_pin_required_not_masked_by_later_stale_token(self):
+        disk = self.new_disk("multi-token-pin.img")
+        self.format_sw(disk)
+        pin = self.write("mt_pin", b"246810\n")
+
+        # Token 0 matches current boot and requires a PIN; token 1 predicts a
+        # different kernel so it mismatches (-EKEYREJECTED) on current boot.
+        self.run_tool("enroll", "--banks", "kernel", "--pin-file", pin,
+                      "--key-file", self.pass_file, disk)
+        next_digest = hashlib.sha384(b"future-kernel-image").hexdigest()
+        self.run_tool("reseal", "--banks", "kernel", "--pin-file", pin,
+                      "--predict-kernel", "sha384:" + next_digest, disk)
+
+        # Without a PIN, token 0's -ENOANO must not be overwritten by token 1's
+        # -EKEYREJECTED so Plymouth/systemd hooks still ask for the SEP PIN.
+        fail = self.run_tool("open", "--no-fallback", "--no-prompt", "--test",
+                             disk, want=4)
+        self.assertIn("SEP policy PIN required", fail.stderr.decode())
+        self.run_tool("open", "--no-fallback", "--no-prompt", "--pin-file", pin,
+                      "--test", disk)
+
+        # Once latched locked, -EKEYREVOKED still takes precedence.
+        self.run_tool("lock-unseal")
+        latched = self.run_tool("open", "--no-fallback", "--no-prompt", "--test",
+                                disk, want=4)
+        self.assertIn("latched locked until reboot", latched.stderr.decode())
+
+    def test_plymouth_post_stage_and_mkinitcpio_unlock(self):
+        dracut = os.path.join(LUKS_DIR, "initrd/dracut/90aurora-sep-luks/aurora-sep-luks-open.sh")
+        mkinit = os.path.join(LUKS_DIR, "initrd/mkinitcpio/hooks/aurora-sep-luks")
+        os.symlink(TOOL, self.path("aurora-sep-luks"))
+        pin = self.write("ply_stage_pin", b"246810\n")
+        disk = self.new_disk("plymouth-stage.img")
+        self.format_sw(disk)
+        self.run_tool("enroll", "--banks", "default", "--key-file", self.pass_file,
+                      "--pin-file", pin, disk)
+
+        # 1. Dracut after execute_stage() hid splash:
+        #    (a) With /dev/tty available, bypass Plymouth/systemd-ask-password and use TTY.
+        raw_dr = self.read_bytes(dracut).decode()
+        start = raw_dr.index("unlock_volume() {")
+        body_dr = raw_dr[start:raw_dr.index("\n}", start) + 2]
+        body_dr = body_dr.replace("/dev/disk/by-uuid/", "$mockroot/").replace(
+            "/dev/mapper/", "$mockroot/mapper/").replace('-b "$dev"', '-f "$dev"')
+        script_tty = (
+            'set -euo pipefail\n'
+            'mockroot=$1; PATH=$mockroot:$PATH; allow_discards=""; splash_hidden=yes\n'
+            'plymouth() { echo "plymouth:$*" >>"$mockroot/dr-tty.log"; [ "${1:-}" = "--ping" ] && return 0; return 0; }\n'
+            'systemd-ask-password() { echo "UNEXPECTED_SAP" >>"$mockroot/dr-tty.log"; return 1; }\n'
+            + body_dr + '\nunlock_volume "plymouth-stage.img" "drtty" "SEP Verified-Boot LUKS2"\n'
+        )
+        self.answer_pin(*self.at_a_terminal("-c", script_tty, "hook", self.dir, program="/bin/bash"))
+        self.assertTrue(os.path.exists(self.mock_path("map-drtty")))
+        self.remove_mock("map-drtty")
+        self.assertFalse(os.path.exists(self.path("dr-tty.log")))
+
+        #    (b) Without /dev/tty (headless), restore splash before systemd-ask-password.
+        body_headless = body_dr.replace("[ -c /dev/tty ]", "false")
+        script_headless = (
+            'set -euo pipefail\n'
+            'mockroot=$1; PATH=$mockroot:$PATH; allow_discards=""; splash_hidden=yes\n'
+            'plymouth() { echo "plymouth:$*" >>"$mockroot/dr-hl.log"; [ "${1:-}" = "--ping" ] && return 0; return 0; }\n'
+            'systemd-ask-password() {\n'
+            '    echo "sap:$*" >>"$mockroot/dr-hl.log"\n'
+            '    printf "246810"\n'
+            '}\n'
+            + body_headless + '\nunlock_volume "plymouth-stage.img" "drhl" "SEP Verified-Boot LUKS2"\n'
+        )
+        run_hl = subprocess.run(
+            ["bash", "-c", script_headless, "hook", self.dir],
+            capture_output=True, timeout=15,
+            env={**os.environ, "MOCK_DIR": self.mock},
+        )
+        self.assertEqual(run_hl.returncode, 0, run_hl.stdout.decode() + run_hl.stderr.decode())
+        self.assertTrue(os.path.exists(self.mock_path("map-drhl")))
+        self.remove_mock("map-drhl")
+        hl_log = self.read_bytes(self.path("dr-hl.log")).decode().splitlines()
+        self.assertIn("plymouth:show-splash", hl_log)
+        self.assertTrue(any(l.startswith("sap:") and "--timeout=0" in l for l in hl_log), hl_log)
+        self.assertLess(
+            hl_log.index("plymouth:show-splash"),
+            next(i for i, l in enumerate(hl_log) if l.startswith("sap:")),
+        )
+
+        # 2. mkinitcpio Plymouth unlock via plymouth ask-for-password (PIN + passphrase fallback)
+        #    and post-stage splash-hidden fallback.
+        raw_mk = self.read_bytes(mkinit).decode()
+        mk_start = raw_mk.index("_aurora_splash_hidden=")
+        mk_end = raw_mk.index("\n_aurora_lock_unseal()", mk_start)
+        body_mk = raw_mk[mk_start:mk_end]
+        body_mk = body_mk.replace("/dev/disk/by-uuid/", "$mockroot/").replace(
+            "/dev/mapper/", "$mockroot/mapper/").replace('-b "$dev"', '-f "$dev"')
+
+        # Empty PATH bin dir with only aurora-sep-luks so systemd-ask-password is absent.
+        mk_bin = self.path("mk-bin")
+        os.makedirs(mk_bin, exist_ok=True)
+        os.symlink(TOOL, os.path.join(mk_bin, "aurora-sep-luks"))
+
+        # (a) PIN unlock via plymouth ask-for-password (includes trailing newline to verify strip).
+        script_mk_pin = (
+            'mockroot=$1; PATH="$mockroot/mk-bin"\n'
+            'plymouth() {\n'
+            '    echo "plymouth:$*" >>"$mockroot/mk-pin.log"\n'
+            '    case "$1" in\n'
+            '    --ping) return 0 ;;\n'
+            '    ask-for-password) printf "246810\\n"; return 0 ;;\n'
+            '    esac\n'
+            '    return 0\n'
+            '}\n'
+            + body_mk + '\n_aurora_sep_unlock "plymouth-stage.img" "mkpin" "" "SEP Verified-Boot LUKS2"\n'
+        )
+        run_mk_pin = subprocess.run(
+            ["/bin/sh", "-c", script_mk_pin, "hook", self.dir],
+            capture_output=True, timeout=15,
+            env={**os.environ, "MOCK_DIR": self.mock},
+        )
+        self.assertEqual(run_mk_pin.returncode, 0,
+                         run_mk_pin.stdout.decode() + run_mk_pin.stderr.decode())
+        self.assertTrue(os.path.exists(self.mock_path("map-mkpin")))
+        self.remove_mock("map-mkpin")
+        mk_pin_log = self.read_bytes(self.path("mk-pin.log")).decode().splitlines()
+        self.assertTrue(any("ask-for-password" in l and "SEP Policy PIN" in l for l in mk_pin_log),
+                        mk_pin_log)
+
+        # (b) 3 wrong PINs fall back to passphrase via plymouth ask-for-password.
+        script_mk_fb = (
+            'mockroot=$1; PATH="$mockroot/mk-bin"\n'
+            'plymouth() {\n'
+            '    echo "plymouth:$*" >>"$mockroot/mk-fb.log"\n'
+            '    case "$1" in\n'
+            '    --ping) return 0 ;;\n'
+            '    ask-for-password)\n'
+            '        case "$*" in\n'
+            '        *"SEP Policy PIN"*) printf "000000\\n" ;;\n'
+            '        *) printf "correct horse battery staple\\n" ;;\n'
+            '        esac\n'
+            '        return 0\n'
+            '        ;;\n'
+            '    esac\n'
+            '    return 0\n'
+            '}\n'
+            + body_mk + '\n_aurora_sep_unlock "plymouth-stage.img" "mkfb" "" "SEP Verified-Boot LUKS2"\n'
+        )
+        run_mk_fb = subprocess.run(
+            ["/bin/sh", "-c", script_mk_fb, "hook", self.dir],
+            capture_output=True, timeout=15,
+            env={**os.environ, "MOCK_DIR": self.mock},
+        )
+        self.assertEqual(run_mk_fb.returncode, 0,
+                         run_mk_fb.stdout.decode() + run_mk_fb.stderr.decode())
+        self.assertTrue(os.path.exists(self.mock_path("map-mkfb")))
+        self.remove_mock("map-mkfb")
+        mk_fb_asks = [l for l in self.read_bytes(self.path("mk-fb.log")).decode().splitlines()
+                      if "ask-for-password" in l]
+        self.assertEqual(len(mk_fb_asks), 4, mk_fb_asks)
+        self.assertTrue(all("SEP Policy PIN" in l for l in mk_fb_asks[:3]), mk_fb_asks)
+        self.assertIn("passphrase or recovery key", mk_fb_asks[3])
+
+        # (c) Post-stage _aurora_splash_hidden=yes skips Plymouth and prompts on console.
+        script_mk_hidden = (
+            'mockroot=$1; PATH="$mockroot/mk-bin"\n'
+            'plymouth() { echo "UNEXPECTED_PLY:$*" >>"$mockroot/mk-hid.log"; return 0; }\n'
+            + body_mk + '\n_aurora_splash_hidden=yes\n'
+            '_aurora_sep_unlock "plymouth-stage.img" "mkhid" "" "SEP Verified-Boot LUKS2"\n'
+        )
+        self.answer_pin(*self.at_a_terminal("-c", script_mk_hidden, "hook", self.dir, program="/bin/sh"))
+        self.assertTrue(os.path.exists(self.mock_path("map-mkhid")))
+        self.remove_mock("map-mkhid")
+        self.assertFalse(os.path.exists(self.path("mk-hid.log")))
 
     def test_initrd_builders_keystore_and_omit_drivers(self):
         destdir = self.path("staged-install")
