@@ -229,6 +229,14 @@ const ALS_SENSOR_MESSAGE_LEN: usize = 216;
 mod aop_ring;
 mod aop_services;
 
+// The original orders in t6050-j714s-sleep-soc.dtsi.
+const LEGACY_SLEEP_ORDER: &[u8] = &[
+    0x2b, 0x2c, 0x21, 0x2a, 0x24, 0x26, 0x27, 0x25, 0x28, 0x29, 0x23, 0x20, 0x22,
+];
+const LEGACY_WAKE_ORDER: &[u8] = &[
+    0x22, 0x28, 0x27, 0x23, 0x21, 0x20, 0x29, 0x24, 0x2c, 0x26, 0x25, 0x2a, 0x2b,
+];
+
 /// Index into the AFK endpoint tables for RTKit endpoint `ep`, if it is one
 /// of the endpoints this driver drives.
 /// Iterates over `list`, or over every AFK endpoint if `list` is empty.
@@ -1671,21 +1679,43 @@ impl AopData {
         order.extend_from_slice(default, GFP_KERNEL)?;
         Ok(order)
     }
+
+    /// Older device trees supplied both orders for the whole 0x20..=0x2c
+    /// map. Later firmware also advertises services above it. Stop those
+    /// before AP IDLE, too. Other lists may deliberately omit endpoints.
+    fn fixup_sleep_orders(sleep: &mut KVec<u8>, wake: &mut KVec<u8>) -> Result {
+        if sleep.as_slice() != LEGACY_SLEEP_ORDER || wake.as_slice() != LEGACY_WAKE_ORDER {
+            return Ok(());
+        }
+
+        // Stop the additional services first and start them last, keeping
+        // 0x22 next to the AP power transition. Only started endpoints
+        // get a sleep request, and only stopped ones get a wake request.
+        let count = sleep.len();
+        for ep in AfkOrder::new(&[]).skip(count) {
+            sleep.push(ep, GFP_KERNEL)?;
+            wake.push(ep, GFP_KERNEL)?;
+        }
+        sleep.rotate_left(count);
+        Ok(())
+    }
+
     fn new(
         dev: &platform::Device<Core<'_>>,
         cfg: &AopHwConfig,
         setup_port: bool,
     ) -> Result<Arc<AopData>> {
-        let sleep_endpoints = Self::endpoint_order(
+        let mut sleep_endpoints = Self::endpoint_order(
             dev.as_ref(),
             c_str!("apple,sleep-endpoints"),
             cfg.sleep_endpoints,
         )?;
-        let wake_endpoints = Self::endpoint_order(
+        let mut wake_endpoints = Self::endpoint_order(
             dev.as_ref(),
             c_str!("apple,wake-endpoints"),
             cfg.wake_endpoints,
         )?;
+        Self::fixup_sleep_orders(&mut sleep_endpoints, &mut wake_endpoints)?;
         let registration_queue = OwnedQueue::new_ordered(c_str!("apple-aop"))?;
         let setup_queue = if setup_port {
             Some(OwnedQueue::new_ordered(c_str!("apple-aop-setup"))?)
@@ -2141,7 +2171,13 @@ impl AopData {
         if result.is_err() {
             self.sleep_undo();
         } else {
-            dev_dbg!(self.dev, "Endpoints stopped and AP idle notice answered for a sleep\n");
+            dev_dbg!(
+                self.dev,
+                "Sleep: stopped endpoint mask {:#x} (base {:#x}), AP idle {}\n",
+                self.sleep_stopped.load(Relaxed),
+                AFK_ENDPOINT_START,
+                self.ap_idle.load(Relaxed)
+            );
         }
         result
     }
@@ -4297,6 +4333,52 @@ mod tests {
         // 9.2 ms before the packet's own time, 3320178346.
         assert_eq!(fields.sampled_us, 3_320_169_168);
         assert!(data.is_empty());
+    }
+
+    #[test]
+    fn test_extended_sleep_map() -> Result {
+        let mut sleep = KVec::new();
+        let mut wake = KVec::new();
+        sleep.extend_from_slice(LEGACY_SLEEP_ORDER, GFP_KERNEL)?;
+        wake.extend_from_slice(LEGACY_WAKE_ORDER, GFP_KERNEL)?;
+        AopData::fixup_sleep_orders(&mut sleep, &mut wake)?;
+
+        // The extended map skips 0x28. No started endpoint may remain
+        // running at AP IDLE or stopped at the next sleep.
+        let started = 0x1feffu32;
+        let mut stopped = 0u32;
+        for _ in 0..2 {
+            for ep in AfkOrder::new(&sleep) {
+                stopped |= started & (1 << afk_endpoint_index(ep).ok_or(EINVAL)?);
+            }
+            assert_eq!(stopped, started);
+            for ep in AfkOrder::new(&wake) {
+                stopped &= !(1 << afk_endpoint_index(ep).ok_or(EINVAL)?);
+            }
+            assert_eq!(stopped, 0);
+        }
+
+        // Extra endpoints must bracket the old sequence, so 0x22 still
+        // stops last and starts first. Older firmware skips all four.
+        let extra = 0x2d..=0x30;
+        assert!(AfkOrder::new(&sleep).eq(Iterator::chain(
+            extra.clone(),
+            LEGACY_SLEEP_ORDER.iter().copied()
+        )));
+        assert!(AfkOrder::new(&wake).eq(Iterator::chain(LEGACY_WAKE_ORDER.iter().copied(), extra)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_explicit_sleep_subset() -> Result {
+        let mut sleep = KVec::new();
+        let mut wake = KVec::new();
+        sleep.extend_from_slice(LEGACY_SLEEP_ORDER, GFP_KERNEL)?;
+        wake.extend_from_slice(&[0x22, 0x20], GFP_KERNEL)?;
+        AopData::fixup_sleep_orders(&mut sleep, &mut wake)?;
+        assert_eq!(sleep.as_slice(), LEGACY_SLEEP_ORDER);
+        assert_eq!(wake.as_slice(), &[0x22, 0x20]);
+        Ok(())
     }
 
     #[test]
