@@ -914,6 +914,208 @@ mod suite {
             w(c(10, 6, 8), false, B, B) => W::TimedOut, B => 500_000_000);
     }
 
+    // Seen on an M5 Max: all commands of a queue were done, but only 512 of its 640 items read.
+    #[test] fn test_sksm_unread_items_end_the_slot_wait() {
+        use queue::{consume_wait, sksm_item_consumed, ConsumeWait, ItemStall, ItemsRead,
+            ITEM_STALL_LIMIT_MS, SLOT_REUSE_LIMIT_MS as MS, SLOT_REUSE_LIMIT_NS as NS};
+        const OK: u32 = uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK;
+        const FAULT: u32 = uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT;
+        const TRIES: u32 = 4 * ITEM_STALL_LIMIT_MS / MS;
+        let mut st = uapi::drm_aurora_vm_status_page::default();
+        let st = &raw mut st;
+        // SAFETY: `st` points to the local page, which outlives the slot's last use.
+        let status = || unsafe { ((&raw const (*st).status).read_volatile(), (*st).error) };
+        let slot = ok!(kernel::sync::Arc::pin_init(fence::StampSlot::new(7, st), GFP_KERNEL));
+        let read = |rgen: u32, epoch: u32, done| Some(ItemsRead {
+            rgen: rgen.into(), sleep_epoch: epoch.into(), done: (done, 0),
+        });
+        // The kick loop: every timeout of the wait asks whether to wait again.
+        let retries = |stall: &mut ItemStall, wakes: &mut u32,
+                       at: &dyn Fn(u32) -> Option<ItemsRead>| {
+            (0..TRIES).find(|&i| {
+                stall.timed_out(&slot, at(i), MS, || { *wakes += 1; }) != ETIMEDOUT
+            })
+        };
+        eqs!(consume_wait(sksm_item_consumed(640, 512, 514), false, NS, NS)
+            => ConsumeWait::TimedOut);
+
+        // The watchdog has a command in flight. Firmware that reads, restarts, resumes or is
+        // paused is not stuck.
+        let (mut stall, mut wakes) = (ItemStall::default(), 0u32);
+        let _busy = ok!(slot.push(true));
+        eqs!(slot.in_flight() => 1, retries(&mut stall, &mut wakes, &|_| read(1, 1, 512)) => None);
+        slot.abort_all(ECANCELED);
+        eqs!(slot.in_flight() => 0);
+        const LAST: u32 = ITEM_STALL_LIMIT_MS / MS;
+        eqs!(retries(&mut stall, &mut wakes, &|i| read(1, 1, i / LAST)) => None,
+            retries(&mut stall, &mut wakes, &|i| read(i / LAST, 1, 512)) => None,
+            retries(&mut stall, &mut wakes, &|i| read(1, i / LAST, 512)) => None,
+            retries(&mut stall, &mut wakes, &|i| read(1, 1, 512).filter(|_| i % LAST != 0)) => None,
+            status() => (OK, 0), wakes => 0);
+
+        // Nothing in flight and nothing read: the wait ends, the client sees a lost device, and
+        // the ASID worker wakeup runs once after the fault is visible.
+        let (mut stall, mut saw_fault_at_wake) = (ItemStall::default(), false);
+        let ended = (0..TRIES).find(|_| {
+            stall.timed_out(&slot, read(1, 1, 512), MS, || {
+                wakes += 1;
+                saw_fault_at_wake = status() == (FAULT, ETIMEDOUT.to_errno());
+            }) != ETIMEDOUT
+        });
+        eqs!(ended => Some(LAST), status() => (FAULT, ETIMEDOUT.to_errno()), wakes => 1);
+        checks!(saw_fault_at_wake);
+        slot.detach_pages();
+    }
+
+    #[test] fn test_sksm_unread_items_wake_asid_workers() {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use kernel::sync::{Arc, Mutex, SpinLockIrq};
+        use kernel::time::{delay::fsleep, Delta};
+        use queue::{ItemStall, ItemsRead, ITEM_STALL_LIMIT_MS, SLOT_REUSE_LIMIT_MS as MS};
+        const FAULT: u32 = uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT;
+        const LAST: u32 = ITEM_STALL_LIMIT_MS / MS;
+
+        type SlotTable = [Option<(u32, Arc<fence::StampSlot>)>; 3];
+        struct Ctx {
+            st: *mut uapi::drm_aurora_vm_status_page,
+            self_slot: Arc<fence::StampSlot>,
+            queue_lock: core::pin::Pin<KBox<Mutex<ItemStall>>>,
+            slots_lock: core::pin::Pin<KBox<SpinLockIrq<SlotTable>>>,
+            self_runs: AtomicU32,
+            self_err: AtomicU32,
+            self_saw_fault: AtomicBool,
+            sib_runs: AtomicU32,
+            sib_saw_fault: AtomicBool,
+            other_runs: AtomicU32,
+        }
+        impl Ctx {
+            fn fault_seen(&self) -> bool {
+                // SAFETY: `st` points to `page`, which outlives every worker invocation.
+                let (st, err) = unsafe {
+                    ((&raw const (*self.st).status).read_volatile(), (*self.st).error)
+                };
+                st == FAULT && err == ETIMEDOUT.to_errno()
+            }
+            fn wake_asid7(&self) {
+                let slots = self.slots_lock.lock();
+                fw::kick_asid_slot_workers(
+                    slots.iter().flatten().map(|(a, s)| (*a, &**s)), 7,
+                );
+            }
+        }
+        unsafe extern "C" fn self_cb(p: *mut core::ffi::c_void) {
+            // SAFETY: `p` points to `ctx`, which outlives `w_self`.
+            let c = unsafe { &*p.cast::<Ctx>() };
+            if c.self_runs.load(Ordering::Acquire) == 0 {
+                // Run from inside the faulting queue's own backlog worker while holding its queue
+                // mutex, matching `publish_backlog()` -> `kick_core()` -> `items_timed_out()`.
+                let mut stall = c.queue_lock.lock();
+                let read = Some(ItemsRead { rgen: 1, sleep_epoch: 1, done: (512, 0) });
+                let err = stall.timed_out(&c.self_slot, read, MS, || c.wake_asid7());
+                c.self_err.store(err.to_errno().unsigned_abs(), Ordering::Release);
+            } else {
+                // Second pass queued by the self-kick, where G17P runs `close_for_open_client()`.
+                let _g = c.queue_lock.lock();
+                if c.fault_seen() { c.self_saw_fault.store(true, Ordering::Release); }
+            }
+            c.self_runs.fetch_add(1, Ordering::Release);
+        }
+        unsafe extern "C" fn sib_cb(p: *mut core::ffi::c_void) {
+            // SAFETY: `p` points to `ctx`, which outlives `w_sib`.
+            let c = unsafe { &*p.cast::<Ctx>() };
+            if c.fault_seen() { c.sib_saw_fault.store(true, Ordering::Release); }
+            c.sib_runs.fetch_add(1, Ordering::Release);
+        }
+        unsafe extern "C" fn other_cb(p: *mut core::ffi::c_void) {
+            // SAFETY: `p` points to `ctx`, which outlives `w_other`.
+            let c = unsafe { &*p.cast::<Ctx>() };
+            c.other_runs.fetch_add(1, Ordering::Release);
+        }
+        struct Detach<'a>([&'a fence::StampSlot; 3]);
+        impl Drop for Detach<'_> {
+            fn drop(&mut self) { for s in self.0 { s.detach_pages(); } }
+        }
+        struct ClearWorkers<'a>([&'a fence::StampSlot; 3]);
+        impl Drop for ClearWorkers<'_> {
+            fn drop(&mut self) {
+                for s in self.0 { s.set_replay_worker(core::ptr::null_mut()); }
+            }
+        }
+
+        let mut page = uapi::drm_aurora_vm_status_page::default();
+        let st = &raw mut page;
+        let self_slot = ok!(Arc::pin_init(fence::StampSlot::new(32, st), GFP_KERNEL));
+        let sib_slot = ok!(Arc::pin_init(fence::StampSlot::new(33, st), GFP_KERNEL));
+        let other_slot = stamp_slot!(34);
+        let _detach = Detach([&*self_slot, &*sib_slot, &*other_slot]);
+        let queue_lock = ok!(KBox::pin_init(kernel::new_mutex!(ItemStall::default()), GFP_KERNEL));
+        let slots_lock = ok!(KBox::pin_init(
+            kernel::sync::new_spinlock_irq!([
+                Some((7u32, self_slot.clone())),
+                Some((7u32, sib_slot.clone())),
+                Some((8u32, other_slot.clone())),
+            ]),
+            GFP_KERNEL,
+        ));
+        let ctx = Ctx {
+            st, self_slot: self_slot.clone(), queue_lock, slots_lock,
+            self_runs: AtomicU32::new(0), self_err: AtomicU32::new(0),
+            self_saw_fault: AtomicBool::new(false), sib_runs: AtomicU32::new(0),
+            sib_saw_fault: AtomicBool::new(false), other_runs: AtomicU32::new(0),
+        };
+        let ctx_ptr = (&raw const ctx).cast_mut().cast::<core::ffi::c_void>();
+        let w_self = ok!(shim::Backlog::new(self_cb, ctx_ptr));
+        let w_sib = ok!(shim::Backlog::new(sib_cb, ctx_ptr));
+        let w_other = ok!(shim::Backlog::new(other_cb, ctx_ptr));
+        self_slot.set_replay_worker(w_self.as_raw());
+        sib_slot.set_replay_worker(w_sib.as_raw());
+        other_slot.set_replay_worker(w_other.as_raw());
+        let _clear = ClearWorkers([&*self_slot, &*sib_slot, &*other_slot]);
+
+        // Sibling queue of ASID 7 is parked waiting on an unsignalled fence.
+        let (wait_fence, _) = ok!(other_slot.push(true));
+        checks!(w_sib.arm(0, &wait_fence));
+
+        // ETIMEDOUT retries before the limit must not spuriously wake any worker.
+        let read = Some(ItemsRead { rgen: 1, sleep_epoch: 1, done: (512, 0) });
+        {
+            let mut stall = ctx.queue_lock.lock();
+            for _ in 0..LAST {
+                eqs!(stall.timed_out(&self_slot, read, MS, || ctx.wake_asid7()) => ETIMEDOUT);
+            }
+        }
+        fsleep(Delta::from_millis(20));
+        eqs!(ctx.self_runs.load(Ordering::Acquire) => 0,
+            ctx.sib_runs.load(Ordering::Acquire) => 0,
+            ctx.other_runs.load(Ordering::Acquire) => 0);
+        checks!(!ctx.fault_seen());
+
+        // Reaching the limit inside `w_self` faults the VM, re-queues `w_self` without
+        // deadlocking, wakes the fence-waiting ASID 7 sibling, and leaves ASID 8 asleep.
+        w_self.kick();
+        for _ in 0..1000 {
+            if ctx.self_runs.load(Ordering::Acquire) >= 2
+                && ctx.sib_runs.load(Ordering::Acquire) >= 1
+            {
+                break;
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        fsleep(Delta::from_millis(20));
+        eqs!(ctx.self_err.load(Ordering::Acquire) => EIO.to_errno().unsigned_abs(),
+            ctx.self_runs.load(Ordering::Acquire) => 2,
+            ctx.sib_runs.load(Ordering::Acquire) => 1,
+            ctx.other_runs.load(Ordering::Acquire) => 0);
+        checks!(ctx.fault_seen(), ctx.self_saw_fault.load(Ordering::Acquire),
+            ctx.sib_saw_fault.load(Ordering::Acquire));
+
+        drop(_clear);
+        drop(w_other);
+        drop(w_sib);
+        drop(w_self);
+        other_slot.abort_all(ECANCELED);
+    }
+
     #[test] fn test_requeue_after_drain_keeps_kick() {
         use crate::queue::Fifo;
         let mut f: Fifo<u32> = Fifo::new();

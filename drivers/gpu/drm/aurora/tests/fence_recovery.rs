@@ -2428,7 +2428,8 @@ mod suite {
 
     #[test]
     fn test_sksm_long_job_execution_renewals() {
-        use fw::{sksm_head_watch, sksm_renewal, HeadWatch, Renewal};
+        use fw::{sksm_allowance_ms, sksm_head_watch, sksm_renewal, HeadWatch, Renewal,
+            SKSM_COMMAND_LIMIT_MS, SKSM_POLL_MS};
         let (mut h, mut short) = (HeadWatch::default(), HeadWatch::default());
         for at in [2000, 4000, 6000, 8000] {
             assert_eq!(sksm_renewal(&mut h, at, 2000, true, false, None), Some(Renewal::Execution));
@@ -2437,6 +2438,18 @@ mod suite {
              sksm_renewal(&mut h, 10_000, 2000, true, true, None) => Some(Renewal::Shared),
              sksm_renewal(&mut short, 2000, 2000, false, false, None) => None,
              sksm_head_watch(5, Some(h.account()), 2_000_000_000).execution => 4);
+
+        // A queue may not give up on unread items while such a command can still hold the GPU.
+        let mut longest = 0;
+        for allowance in (0..=32_000).step_by(500).map(sksm_allowance_ms) {
+            let mut h = HeadWatch::default();
+            let end = (1..100).map(|poll| poll * SKSM_POLL_MS).find(|&at| {
+                sksm_renewal(&mut h, at.into(), allowance, true, true, None).is_none()
+            });
+            longest = longest.max(ok!(end));
+        }
+        eqs!(longest => SKSM_COMMAND_LIMIT_MS);
+        checks!(queue::ITEM_STALL_LIMIT_MS >= longest + SKSM_POLL_MS);
     }
 
     #[test]

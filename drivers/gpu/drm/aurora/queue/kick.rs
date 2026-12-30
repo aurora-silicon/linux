@@ -1401,15 +1401,9 @@ impl Queue {
                                     continue 'cmds;
                                 }
                             }
-                            let dslot = (sc.submitted as usize) % sc.desc_slots;
-                            let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
-                            let (consumed, since) = self.await_consumed(
-                                || sc.slot_consumed(dslot, rslot), sc.consume_since,
-                                ring_prod.is_some(), "comp_slot_reuse", comp_qid,
-                                comp_slot.in_flight() as u32, &mut db,
-                            );
-                            sc.consume_since = since;
-                            if let Awaited::Pending(next_pass) = consumed? {
+                            if let Awaited::Pending(next_pass) = self.await_compute_slot(
+                                sc, &comp_slot, ring_prod.is_some(), &mut db,
+                            )? {
                                 blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
                                 continue 'cmds;
                             }
@@ -1468,13 +1462,9 @@ impl Queue {
                                     continue 'cmds;
                                 }
                             }
-                            let rec_slot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
-                            let (consumed, since) = self.await_consumed(
-                                || sr.rec_consumed(rec_slot), sr.consume_since, ring_prod.is_some(),
-                                "rend_slot_reuse", sr.fs_qid, rend_slot.in_flight() as u32, &mut db,
-                            );
-                            sr.consume_since = since;
-                            if let Awaited::Pending(next_pass) = consumed? {
+                            if let Awaited::Pending(next_pass) = self.await_render_slot(
+                                sr, &rend_slot, ring_prod.is_some(), &mut db,
+                            )? {
                                 blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
                                 continue 'cmds;
                             }
