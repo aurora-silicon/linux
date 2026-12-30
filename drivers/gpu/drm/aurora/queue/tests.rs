@@ -350,6 +350,197 @@ mod render_overlap_tests {
         other_slot.abort_all(ECANCELED);
         comp_slot.abort_all(ECANCELED);
     }
+    #[test]
+    fn test_m5_dep_same_pair() {
+        let mark = |seq: u64, pair: u8| RenderMark {
+            seq,
+            kick: seq * 0x100,
+            stamp: seq,
+            pair,
+            initbm: false,
+        };
+        let mut log = RenderLog::new().expect("render log");
+        assert_eq!(log.latest_pair(0), None);
+        assert_eq!(log.latest_pair(1), None);
+        log.note(mark(10, 0));
+        log.note(mark(12, 1));
+        log.note(mark(15, 0));
+        assert_eq!(log.latest_pair(0), None);
+        assert_eq!(log.latest_pair(9), None);
+        assert_eq!(log.latest_pair(10), Some(0));
+        assert_eq!(log.latest_pair(11), Some(0));
+        assert_eq!(log.latest_pair(12), Some(1));
+        assert_eq!(log.latest_pair(14), Some(1));
+        assert_eq!(log.latest_pair(15), Some(0));
+        assert_eq!(log.latest_pair(20), Some(0));
+        log.clear_pair(0);
+        assert_eq!(log.latest_pair(10), None);
+        assert_eq!(log.latest_pair(12), Some(1));
+
+        let mut wrap_log = RenderLog::new().expect("wrap render log");
+        let total = (RENDER_LOG as u64) + 12;
+        for s in 1..=total {
+            wrap_log.note(mark(s, (s & 1) as u8));
+        }
+        assert_eq!(wrap_log.latest_pair(12), None);
+        assert_eq!(wrap_log.latest_pair(13), Some(1));
+        assert_eq!(wrap_log.latest_pair(total), Some((total & 1) as usize));
+
+        let d = render_depth(true, 2);
+        assert_eq!(d, 32);
+        let mk = |rseq: u64, ta_prior: u64, frag_prior: u64, att: Option<u64>| {
+            let mut c = DecodedCmd::zeroed();
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+            c.rseq = rseq;
+            c.render.ta_prior_render = ta_prior;
+            c.render.frag_prior_render = frag_prior;
+            if let Some(a) = att {
+                c.attachments.ranges[0] = (a, a + 0x1000);
+                c.attachments.count = 1;
+            }
+            c
+        };
+
+        // Sustained pair 0 (in_flight 2..=d-1) with idle pair 1:
+        // non-M5 flips to pair 1 once in_flight > RENDER_SIBLING_BACKLOG;
+        // M5 keeps dependent renders on pair 0, keeping other_busy == false
+        // so promote_frag_compute_to_ta stays false.
+        let mut dep_log = RenderLog::new().expect("dep log");
+        dep_log.note(mark(10, 0));
+        let sustained = [(2usize, 10u64, true), (0usize, 9u64, true)];
+        let near_full = [(d - 1, 10u64, true), (0usize, 9u64, true)];
+        let dep_frag = mk(11, 0, 1, Some(0x10_0000));
+        let dep_no_att = mk(11, 0, 1, None);
+        let dep_both = mk(11, 1, 1, Some(0x10_0000));
+        let dep_ta = mk(11, 1, 0, Some(0x10_0000));
+        assert_eq!(m5_dep_render_join(false, &dep_log, &dep_frag, None), None);
+        assert_eq!(m5_dep_render_join(false, &dep_log, &dep_frag, Some(1)), Some(1));
+        assert_eq!(render_pair(&sustained, d, None, false), 1);
+        for dep in [&dep_frag, &dep_no_att, &dep_both, &dep_ta] {
+            let join = m5_dep_render_join(true, &dep_log, dep, None);
+            assert_eq!(join, Some(0));
+            assert_eq!(render_pair(&sustained, d, join, false), 0);
+            assert_eq!(render_pair(&near_full, d, join, false), 0);
+        }
+        // Pair 1 stayed idle (other_busy == false): fragment compute waits are not promoted to TA.
+        let other_busy_stayed = sustained[1].0 > 0;
+        assert!(!other_busy_stayed);
+        assert!(!promote_frag_compute_to_ta(true, 2, other_busy_stayed));
+        assert!(promote_frag_compute_to_ta(true, 2, true));
+
+        // Capacity saturation at render_depth falls back cleanly to sibling pair 1, and a
+        // subsequent render depending on that overflowed render stays on pair 1. When both
+        // pairs are full or only one pair is usable, render_pair falls back without starvation.
+        let full = [(d, 10u64, true), (0usize, 9u64, true)];
+        let overflow_pair = render_pair(&full, d, Some(0), false);
+        assert_eq!(overflow_pair, 1);
+        let both_full = [(d, 10u64, true), (d, 11u64, true)];
+        assert_eq!(render_pair(&both_full, d, Some(0), false), 0);
+        assert_eq!(render_pair(&full[..1], d, Some(1), false), 0);
+        dep_log.note(mark(11, overflow_pair as u8));
+        let after_overflow = mk(12, 0, 1, Some(0x20_0000));
+        assert_eq!(m5_dep_render_join(true, &dep_log, &after_overflow, None), Some(1));
+        assert_eq!(render_pair(&[(d, 10u64, true), (1usize, 11u64, true)], d, Some(1), false), 1);
+
+        // back > 1 (target = 11 on pair 1) steers to pair 1 while still giving live attachment
+        // overlap priority; truly independent (ta == 0 && frag == 0) returns None on M5 too.
+        dep_log.note(mark(12, 0));
+        let dep_frag_back2 = mk(13, 0, 2, Some(0x20_0000));
+        let dep_ta_back2 = mk(13, 2, 0, Some(0x20_0000));
+        let indep = mk(13, 0, 0, Some(0x30_0000));
+        assert_eq!(m5_dep_render_join(true, &dep_log, &dep_frag_back2, None), Some(1));
+        assert_eq!(m5_dep_render_join(true, &dep_log, &dep_ta_back2, None), Some(1));
+        assert_eq!(m5_dep_render_join(true, &dep_log, &dep_frag_back2, Some(0)), Some(0));
+        assert_eq!(m5_dep_render_join(false, &dep_log, &dep_frag_back2, None), None);
+        assert_eq!(m5_dep_render_join(true, &dep_log, &indep, None), None);
+        assert_eq!(m5_dep_render_join(true, &dep_log, &indep, Some(0)), Some(0));
+        assert_eq!(
+            render_pair(&sustained, d, m5_dep_render_join(true, &dep_log, &indep, None), false),
+            1,
+        );
+
+        // Shared-prefix dependent burst (prior = 1 + i after rseq = 10):
+        // non-M5 spreads [0, 1, 0, 1, 0, 1]; M5 keeps all on pair 0 (other_busy == false).
+        let mut burst = KVec::new();
+        for i in 0..6u64 {
+            assert!(
+                burst.push(mk(11 + i, 0, 1 + i, Some(0x10_0000 + i * 0x10000)), GFP_KERNEL).is_ok()
+            );
+        }
+        for (is_m5, want_picked, want_counts) in [
+            (false, [0, 1, 0, 1, 0, 1], (3usize, 3usize)),
+            (true, [0, 0, 0, 0, 0, 0], (6usize, 0usize)),
+        ] {
+            let mut b_log = RenderLog::new().expect("burst log");
+            b_log.note(mark(10, 0));
+            let (mut bpairs, mut bseq, mut picked) = ([(0usize, 0u64, true); 2], 0u64, [0usize; 6]);
+            for ci in 0..6usize {
+                let is_burst = independent_render_burst(&burst, ci);
+                assert!(is_burst);
+                let join = m5_dep_render_join(is_m5, &b_log, &burst[ci], None);
+                let p = render_pair(&bpairs, d, join, is_burst);
+                picked[ci] = p;
+                bseq += 1;
+                bpairs[p].0 += 1;
+                bpairs[p].1 = bseq;
+                b_log.note(mark(burst[ci].rseq, p as u8));
+            }
+            assert_eq!(picked, want_picked);
+            assert_eq!((bpairs[0].0, bpairs[1].0), want_counts);
+        }
+
+        // Truly independent burst (ta == 0 && frag == 0) spreads across pairs 0 and 1 on M5.
+        let mut indep_burst = KVec::new();
+        for i in 0..6u64 {
+            assert!(
+                indep_burst
+                    .push(mk(11 + i, 0, 0, Some(0x40_0000 + i * 0x10000)), GFP_KERNEL)
+                    .is_ok()
+            );
+        }
+        let mut i_log = RenderLog::new().expect("indep log");
+        i_log.note(mark(10, 0));
+        let (mut ipairs, mut iseq, mut picked) = ([(0usize, 0u64, true); 2], 0u64, [0usize; 6]);
+        for ci in 0..6usize {
+            let is_burst = independent_render_burst(&indep_burst, ci);
+            assert!(is_burst);
+            let join = m5_dep_render_join(true, &i_log, &indep_burst[ci], None);
+            assert_eq!(join, None);
+            let p = render_pair(&ipairs, d, join, is_burst);
+            picked[ci] = p;
+            iseq += 1;
+            ipairs[p].0 += 1;
+            ipairs[p].1 = iseq;
+            i_log.note(mark(indep_burst[ci].rseq, p as u8));
+        }
+        assert_eq!(picked, [0, 1, 0, 1, 0, 1]);
+        assert_eq!((ipairs[0].0, ipairs[1].0), (3, 3));
+
+        // m5_same_pair_order keeps TA-over-3D overlap (ta_wait_ts == None, class 1, aux == 0)
+        // across deep same-pair dependent chains, and gates TA when ta_prior_render != 0.
+        for ord in 1u64..(d as u64) {
+            let prev_ts = ord * 0x10;
+            let f_ord = m5_same_pair_order(
+                ord, prev_ts, true, 0, 1, false, Through::Nothing, Through::Newest, 0,
+            );
+            assert_eq!(f_ord.ta_wait_ts, None);
+            assert!(f_ord.skip_same_pair_hazard_ta);
+            assert_eq!(f_ord.fs_parent_class, 1);
+            assert_eq!(f_ord.fs_aux_control, 0);
+        }
+        let ta_ord = m5_same_pair_order(
+            5, 0x50, true, 1, 1, false, Through::Newest, Through::Newest, 0,
+        );
+        assert_eq!(ta_ord.ta_wait_ts, Some(0x50));
+        assert_eq!(ta_ord.fs_parent_class, 1);
+        assert_eq!(ta_ord.fs_aux_control, 0);
+        let ta_only = m5_same_pair_order(
+            5, 0x50, true, 1, 0, false, Through::Newest, Through::Nothing, 0,
+        );
+        assert_eq!(ta_only.ta_wait_ts, Some(0x50));
+        assert_eq!(ta_only.fs_parent_class, 1);
+        assert_eq!(ta_only.fs_aux_control, 0);
+    }
 }
 
 #[kernel::macros::kunit_tests(aurora_kick_inputs)]

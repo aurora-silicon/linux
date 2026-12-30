@@ -1461,16 +1461,24 @@ impl Queue {
 
     #[inline(never)]
     pub(super) fn find_sksm_render_join(&self, g: &mut QueueInner, cmd: &DecodedCmd) -> Option<usize> {
-        if g.render_live.is_none() || cmd.attachments.count == 0 {
-            return None;
-        }
-        let after = cross_pair_prior(cmd, true)?;
-        let mut fp = g.render_scratch_fp.take()?;
-        fp.fill_in_vm(cmd, &self.vm);
-        let pair = self.render_overlap(g, &fp, None, after).map(|(pair, _, _)| pair);
-        g.render_scratch_fp = Some(fp);
-        g.render_scratch_fp_valid = true;
-        pair
+        let overlap = if g.render_live.is_some() && cmd.attachments.count != 0 {
+            if let Some(after) = cross_pair_prior(cmd, true) {
+                if let Some(mut fp) = g.render_scratch_fp.take() {
+                    fp.fill_in_vm(cmd, &self.vm);
+                    let pair = self.render_overlap(g, &fp, None, after).map(|(pair, _, _)| pair);
+                    g.render_scratch_fp = Some(fp);
+                    g.render_scratch_fp_valid = true;
+                    pair
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        m5_dep_render_join(self.spec.is_m5_family(), &g.render_log, cmd, overlap)
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]

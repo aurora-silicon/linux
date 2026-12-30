@@ -362,6 +362,28 @@ pub(crate) const fn sksm_ta_waits_all_queue_compute(spec: &ChipSpec) -> bool {
     spec.is_j813_forms() && !spec.is_hal400()
 }
 
+/// Steers dependent M5 renders onto the producer's pair via [`RenderLog::latest_pair`],
+/// keeping `m5_same_pair_order` TA-over-3D overlap active and leaving the sibling pair
+/// idle (`other_busy == false`) until `render_depth` is reached.
+///
+/// Explicit live attachment overlap takes priority. Truly independent renders
+/// (`ta_prior_render == 0 && frag_prior_render == 0`) and non-M5 queues return `None`
+/// so existing multi-pair spreading is preserved.
+pub(crate) fn m5_dep_render_join(
+    is_m5: bool,
+    log: &RenderLog,
+    cmd: &DecodedCmd,
+    overlap: Option<usize>,
+) -> Option<usize> {
+    if overlap.is_some() {
+        return overlap;
+    }
+    if !is_m5 || !render_covered(cmd) {
+        return None;
+    }
+    log.latest_pair(render_prefix_target(cmd))
+}
+
 pub(super) const RENDER_SIBLING_BACKLOG: usize = 1;
 pub(crate) fn render_pair(
     pairs: &[(usize, u64, bool)], depth: usize, join: Option<usize>, spread: bool,
@@ -697,6 +719,17 @@ impl RenderLog {
             None if self.newest > RENDER_LOG as u64 => Through::Newest,
             None => Through::Nothing,
         }
+    }
+    pub(crate) fn latest_pair(&self, target: u64) -> Option<usize> {
+        if target == 0 {
+            return None;
+        }
+        let floor = self.newest.saturating_sub(RENDER_LOG as u64);
+        self.marks
+            .iter()
+            .filter(|m| m.seq > floor && m.seq <= target)
+            .max_by_key(|m| m.seq)
+            .map(|m| usize::from(m.pair))
     }
 }
 
