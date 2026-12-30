@@ -569,7 +569,7 @@ pub(crate) unsafe fn fw_source(raw: *mut bindings::dma_fence) -> Option<FwSource
 }
 
 impl AuroraFenceData {
-    const fn new(is_compute: bool) -> Self {
+    pub(crate) const fn new(is_compute: bool) -> Self {
         Self {
             is_compute,
             source: [const { AtomicU64::new(0) }; 3],
@@ -856,8 +856,13 @@ fn g17p_ticks(p: *const u64) -> [u64; 2] {
     g17p_pass(p)
 }
 
+enum PrepFence {
+    New(StampMemory),
+    Replay(Fence),
+}
+
 pub(crate) struct StampPrep {
-    fence: Option<Fence>,
+    fence: Option<PrepFence>,
     is_compute: bool,
     replays: u8,
     watch: Option<WatchAccount>,
@@ -1273,7 +1278,7 @@ impl StampSlot {
     ) -> impl PinInit<Self, Error> {
         try_pin_init!(Self {
             qid,
-            fence_ctx: FenceContexts::new(1, c"aurora-qid", kernel::static_lock_class!())?,
+            fence_ctx: FenceContexts::new(2, c"aurora-qid", kernel::static_lock_class!())?,
             inner <- new_spinlock_irq!(StampSlotInner {
                 next_stamp: base_stamp,
                 retired_stamp: base_stamp,
@@ -1318,8 +1323,16 @@ impl StampSlot {
         self.retired_at_ns.load(Ordering::Relaxed)
     }
 
+    /// Return the `dma_fence` context ID used for live stamps on this slot.
+    pub(crate) fn fence_context(&self) -> u64 {
+        /* Context 0 is always valid because `FenceContexts::new(2, ...)` succeeded at init. */
+        self.fence_ctx.context_id(0).unwrap_or(0)
+    }
+
+    /// Allocate an already-signaled error fence on a dedicated context so it never
+    /// signals a higher seqno ahead of live in-flight stamps on context 0.
     pub(crate) fn ended_fence(&self, err: Error) -> Result<Fence> {
-        let fobj = self.fence_ctx.new_fence(0, AuroraFenceData::new(true))?;
+        let fobj = self.fence_ctx.new_fence(1, AuroraFenceData::new(true))?;
         let fence = Fence::from_fence(&fobj);
         fence.set_error(err);
         fence.signal();
@@ -1460,12 +1473,8 @@ impl StampSlot {
     }
 
     fn prepare_in(&self, is_compute: bool, memory: StampMemory) -> Result<StampPrep> {
-        let fobj = self.fence_ctx.new_fence_in(0, AuroraFenceData::new(is_compute), memory)?;
-        // SAFETY: `fobj` is a live, initialized fence.
-        let ops = unsafe { (*fobj.raw()).ops };
-        AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);
         Ok(StampPrep {
-            fence: Some(Fence::from_fence(&fobj)),
+            fence: Some(PrepFence::New(memory)),
             is_compute,
             replays: 0,
             watch: None,
@@ -1478,7 +1487,7 @@ impl StampSlot {
         &self, fence: &Fence, is_compute: bool, replays: u8, watch: Option<WatchAccount>,
     ) -> StampPrep {
         StampPrep {
-            fence: Some(fence.clone()),
+            fence: Some(PrepFence::Replay(fence.clone())),
             is_compute,
             replays,
             watch,
@@ -1490,18 +1499,38 @@ impl StampSlot {
     pub(crate) fn push_full(
         &self, prep: &mut StampPrep, timestamps: Option<KBox<TsDropNode>>, fw_times: FwTimes,
     ) -> Result<(Fence, u64)> {
-        let fence = prep.fence.take().ok_or(EINVAL)?;
+        let (fence, stamp, _) = self.push_full_with_depth(prep, timestamps, fw_times)?;
+        Ok((fence, stamp))
+    }
+
+    /// Pushes a stamp and returns `(fence, stamp, prev_in_flight)` under one `SpinLockIrq`
+    /// acquisition so callers do not need a separate `in_flight()` lock beforehand.
+    pub(crate) fn push_full_with_depth(
+        &self, prep: &mut StampPrep, timestamps: Option<KBox<TsDropNode>>, fw_times: FwTimes,
+    ) -> Result<(Fence, u64, usize)> {
         let is_compute = prep.is_compute;
         let mut g = self.inner.lock();
-        if g.head.wrapping_sub(g.tail) >= STAMP_RING_SIZE {
+        let prev_in_flight = g.head.wrapping_sub(g.tail);
+        if prev_in_flight >= STAMP_RING_SIZE {
             return Err(ENOSPC);
         }
+        let prep_fence = prep.fence.take().ok_or(EINVAL)?;
+        let (fence, new_ops) = match prep_fence {
+            PrepFence::New(memory) => {
+                let fobj =
+                    self.fence_ctx.new_fence_in(0, AuroraFenceData::new(is_compute), memory)?;
+                // SAFETY: `fobj` is a live, initialized fence.
+                let ops = unsafe { (*fobj.raw()).ops };
+                (Fence::from_fence(&fobj), Some(ops))
+            }
+            PrepFence::Replay(f) => (f, None),
+        };
         g.next_stamp = g.next_stamp.wrapping_add(1);
         let stamp = g.next_stamp;
         if timestamps.is_some() {
             g.host_ts_through = stamp;
         }
-        if g.head == g.tail {
+        if prev_in_flight == 0 {
             self.progress_ns.store(now_ns(), Ordering::Relaxed);
         }
         let idx = g.head & STAMP_RING_MASK;
@@ -1542,8 +1571,11 @@ impl StampSlot {
             g.retired_ts.push(ts);
         }
         drop(g);
+        if let Some(ops) = new_ops {
+            AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);
+        }
         shim::trace_publish(u8::from(is_compute), self.qid, stamp, &fence, prep.barriers);
-        Ok((fence, stamp))
+        Ok((fence, stamp, prev_in_flight))
     }
 
     pub(crate) fn rollback(&self, stamp: u64, err: Error) -> bool {
@@ -1618,6 +1650,26 @@ impl StampSlot {
         None
     }
 
+    /// Finds the pending fence for `stamp` and marks it as having a firmware consumer in one
+    /// `SpinLockIrq` acquisition.
+    pub(crate) fn pending_fence_and_note_consumer(&self, stamp: u64) -> Option<Fence> {
+        let mut g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &mut g.ring[i & STAMP_RING_MASK];
+            if e.stamp_value == stamp {
+                let f = e.fence.clone();
+                if f.is_some() {
+                    e.firmware_consumer = true;
+                }
+                return f;
+            }
+            i = i.wrapping_add(1);
+        }
+        None
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn set_kick(&self, stamp: u64, kick: u64) {
         let mut g = self.inner.lock();
         if g.head == g.tail {
@@ -1639,6 +1691,39 @@ impl StampSlot {
             g.ring[idx].long = long;
             g.ring[idx].traversal = traversal;
         }
+    }
+
+    /// Sets submission metadata (`kick`, `long`, `traversal`, optional `ticks`, and optional
+    /// host `timestamps`) on the newest stamp entry in one `SpinLockIrq` acquisition. Returns
+    /// `timestamps` untouched if `stamp` is no longer at the ring head.
+    pub(crate) fn set_submit_meta(
+        &self,
+        stamp: u64,
+        kick: u64,
+        long: bool,
+        traversal: bool,
+        ticks: *const u64,
+        timestamps: Option<KBox<TsDropNode>>,
+    ) -> Option<KBox<TsDropNode>> {
+        let mut g = self.inner.lock();
+        if g.head == g.tail {
+            return timestamps;
+        }
+        let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
+        if g.ring[idx].stamp_value != stamp {
+            return timestamps;
+        }
+        g.ring[idx].kick = kick;
+        g.ring[idx].long = long;
+        g.ring[idx].traversal = traversal;
+        if !ticks.is_null() {
+            g.ring[idx].ticks = ticks;
+        }
+        if let Some(ts) = timestamps {
+            g.ring[idx].timestamps = Some(ts);
+            g.host_ts_through = stamp;
+        }
+        None
     }
 
     pub(crate) fn head_long(&self) -> bool {
@@ -1734,6 +1819,7 @@ impl StampSlot {
         live.fetch_add(1, Ordering::AcqRel);
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn set_ticks(&self, stamp: u64, ticks: *const u64) {
         let mut g = self.inner.lock();
         if g.head == g.tail {
@@ -2359,6 +2445,55 @@ impl StampSlot {
             }
             i = i.wrapping_add(1);
         }
+    }
+
+    /// Attaches up to two distinct `producers` to `stamp`, optionally marks an own-slot firmware
+    /// consumer fence, and reports whether host timestamps remain pending on this slot — all
+    /// under one `SpinLockIrq` acquisition.
+    pub(crate) fn finish_producers_and_ts_pending(
+        &self,
+        stamp: u64,
+        producers: &[Option<&Fence>],
+        own_consumer: Option<&Fence>,
+    ) -> bool {
+        let mut g = self.inner.lock();
+        if let Some(own) = own_consumer {
+            let mut i = g.tail;
+            while i != g.head {
+                let idx = i & STAMP_RING_MASK;
+                if g.ring[idx]
+                    .fence
+                    .as_ref()
+                    .is_some_and(|f| f.raw() == own.raw())
+                {
+                    g.ring[idx].firmware_consumer = true;
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+        if producers.iter().any(Option::is_some) {
+            let mut i = g.tail;
+            while i != g.head {
+                let idx = i & STAMP_RING_MASK;
+                if g.ring[idx].stamp_value == stamp {
+                    let slot = &mut g.ring[idx].producers;
+                    for producer in producers.iter().flatten() {
+                        if slot.iter().flatten().any(|p| p.raw() == producer.raw()) {
+                            continue;
+                        }
+                        if let Some(dst) = slot.iter_mut().find(|d| d.is_none()) {
+                            *dst = Some((*producer).clone());
+                        } else {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+        g.host_ts_through > g.retired_stamp
     }
 
     pub(crate) fn retire_hardirq(&self, hw_stamp: u64, gpu_ts: u64) -> u32 {

@@ -483,15 +483,28 @@ mod suite {
         let (mut ta, mut fs) = ([(0u32, 0u64, 0u64); 8], [(0u32, 0u64, 0u64); 4]);
         type Dep = (u32, u64, u64);
         type Case<'a> = (Option<u64>, Option<u64>, bool, &'a [Dep], &'a [Dep]);
-        let cases: [Case<'_>; 3] = [
+        let cases: [Case<'_>; 5] = [
             (Some(2), Some(4), false, &[(50, 10, 1), (51, 20, 1)], &[(50, 11, 1), (52, 30, 1)]),
             (None, Some(2), true, &[(50, 10, 1), (51, 20, 1)], &[]),
             (Some(2), Some(4), true, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+            (Some(u64::MAX), None, false, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+            (Some(u64::MAX), Some(4), false, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
         ];
         for (tt, ft, prom, wta, wfs) in cases {
             let (tn, fn_) = rdeps(&log, &pk, tt, ft, prom, 1, &mut ta, &mut fs);
             eqs!(tn => wta.len(), &ta[..tn] => wta, fn_ => wfs.len(), &fs[..fn_] => wfs);
         }
+        // No in-flight compute yields zero deps even with the all-compute target;
+        // an empty ComputeLog still waits on every in-flight channel.
+        let empty_log = ok!(ComputeLog::new());
+        let (tn, fn_) = rdeps(
+            &empty_log, &[None, None, None], Some(u64::MAX), None, false, 1, &mut ta, &mut fs,
+        );
+        eqs!(tn => 0, fn_ => 0);
+        let (tn, fn_) = rdeps(
+            &empty_log, &pk, Some(u64::MAX), None, false, 1, &mut ta, &mut fs,
+        );
+        eqs!(tn => 3, &ta[..tn] => &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], fn_ => 0);
         let (mut long, n) = (ok!(ComputeLog::new()), COMPUTE_LOG as u64 + 3);
         for seq in 1..=n { long.note(mk(seq, 0, 500 + seq)); }
         eqs!(long.through(3, 0) => CompThrough::Newest,
@@ -892,8 +905,8 @@ mod suite {
         let sig = |f: &Fence| shim::fence_is_signaled(f.raw());
         let (now, vm, other_vm) = (1_000u64, 1u32, 2u32);
         let (ring, second) = (stamp_slot!(1), stamp_slot!(2));
-        let pipe = ctx(&ok!(ring.ended_fence(EIO)));
-        let second_pipe = ctx(&ok!(second.ended_fence(EIO)));
+        let pipe = ring.fence_context();
+        let second_pipe = second.fence_context();
         checks!(pipe != second_pipe);
         let mut tr = ok!(fw::ClassicEngineTrack::new());
 
@@ -1597,22 +1610,16 @@ mod suite {
 
     #[test]
     fn test_g17p_split_doorbell_coalesces() {
-        use queue::{may_defer_doorbell as defer, next_shares_split_doorbell as shares};
+        use queue::may_defer_doorbell as defer;
         let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
         let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
-        checks!(
-            shares(true, Some(&cc)), !shares(true, Some(&rc)), !shares(true, None),
-            shares(false, Some(&rc)), !shares(false, Some(&cc)), !shares(false, None),
-        );
         let comp = doorbell(true, 1);
         let rend = queue::DoorbellKey { compute: false, dm: 0, prio: 1 };
-        let kick = |busy: bool, compute: bool, next: Option<&ring::DecodedCmd>| {
-            defer(true, busy && shares(compute, next), next, false)
-        };
+        let kick = |busy: bool, next: Option<&ring::DecodedCmd>| defer(true, busy, next, false);
         let mb = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
-            db.publish(rend, kick(false, false, None));
+            db.publish(rend, kick(false, None));
             checks!(!db.is_pending(), mb.rang_locked(0));
             eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 0)));
             drop(g);
@@ -1620,37 +1627,139 @@ mod suite {
         let mb = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
-            db.publish(rend, kick(true, false, Some(&rc)));
-            db.publish(rend, kick(true, false, Some(&rc)));
+            db.publish(rend, kick(true, Some(&rc)));
+            db.publish(rend, kick(true, Some(&rc)));
             eqs!(mb.rh() => (0, 1));
-            db.publish(rend, kick(true, false, None));
+            db.publish(rend, kick(true, None));
             checks!(!db.is_pending(), mb.rang_locked(0));
             eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 1)));
             drop(g);
         }
         eqs!(mb.rang_len.get() => 1, mb.refused_len.get() => 0);
+        // Split-DM 2-slot coalescing: alternating busy C/R at one prio holds both dm=2 and dm=0
+        // under a single kick-gate hold and flushes them in FIFO enqueue order at end-of-batch.
         let mb = FakeMailbox::new();
         {
             let mut db = queue::DoorbellBatch::new(&mb);
-            db.publish(comp, kick(true, true, Some(&cc)));
-            db.publish(comp, kick(true, true, Some(&rc)));
-            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((comp, 1)));
-            db.publish(rend, kick(true, false, Some(&cc)));
-            db.publish(comp, kick(true, true, None));
+            db.publish(comp, kick(true, Some(&cc)));
+            db.publish(comp, kick(true, Some(&rc)));
+            db.publish(rend, kick(true, Some(&cc)));
+            eqs!(mb.rh() => (0, 1));
+            db.publish(comp, kick(true, None));
+            checks!(!db.is_pending());
         }
         eqs!(
-            mb.rh() => (3, 0), mb.rang(1) => Some((rend, 0)), mb.rang(2) => Some((comp, 0)),
+            mb.rh() => (2, 0), mb.rang(0) => Some((comp, 1)), mb.rang(1) => Some((rend, 1)),
         );
+        // Roblox-style 28-cmd alternating R<->C kick starting from idle pipes: R0 and C0 ring
+        // immediately to wake their idle pipes, then the remaining 26 alternating kicks coalesce
+        // into one (dm=0, dm=2) flush (4 doorbells total instead of 28).
         let mb = FakeMailbox::new();
         {
             let mut db = queue::DoorbellBatch::new(&mb);
-            db.publish(rend, kick(true, false, Some(&rc)));
+            let mut rend_busy = false;
+            let mut comp_busy = false;
+            for i in 0..28usize {
+                let is_comp = (i & 1) == 1;
+                let next = if i + 1 == 28 {
+                    None
+                } else if (i & 1) == 0 {
+                    Some(&cc)
+                } else {
+                    Some(&rc)
+                };
+                if is_comp {
+                    db.publish(comp, kick(comp_busy, next));
+                    comp_busy = true;
+                } else {
+                    db.publish(rend, kick(rend_busy, next));
+                    rend_busy = true;
+                }
+            }
+            checks!(!db.is_pending());
+        }
+        eqs!(
+            mb.rh() => (4, 0),
+            mb.rang(0) => Some((rend, 0)),
+            mb.rang(1) => Some((comp, 0)),
+            mb.rang(2) => Some((rend, 1)),
+            mb.rang(3) => Some((comp, 1)),
+        );
+        // Idle other-DM wake after a deferred DM flushes the older producer DM first, then rings
+        // the newly woken DM in strict submission order.
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, kick(true, Some(&cc)));
+            eqs!(mb.rh() => (0, 1));
+            db.publish(comp, kick(false, Some(&rc)));
+            checks!(!db.is_pending());
+        }
+        eqs!(
+            mb.rh() => (2, 0),
+            mb.rang(0) => Some((rend, 1)),
+            mb.rang(1) => Some((comp, 0)),
+        );
+        // Priority transition flushes both split-DM slots before taking the new priority.
+        let comp_hi = doorbell(true, 2);
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, true);
+            db.publish(comp, true);
+            eqs!(mb.rh() => (0, 1));
+            db.publish(comp_hi, true);
+            eqs!(
+                mb.rh() => (2, 1),
+                mb.rang(0) => Some((rend, 2)),
+                mb.rang(1) => Some((comp, 2)),
+            );
+            db.flush();
+        }
+        eqs!(mb.rh() => (3, 0), mb.rang(2) => Some((comp_hi, 1)));
+        // Hold refusal during recovery flushes both split-DM slots and rings the incoming key.
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, true);
+            db.publish(comp, true);
+            mb.hold_ok.set(false);
+            db.publish(rend, true);
+            checks!(!db.is_pending());
+            eqs!(
+                mb.rh() => (2, 0),
+                mb.rang(0) => Some((rend, 1)),
+                mb.rang(1) => Some((comp, 1)),
+            );
+        }
+        // unlock_then_ring flushes both split-DM slots outside the queue lock.
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, true);
+            db.publish(comp, true);
+            eqs!(mb.rh() => (0, 1));
+            queue::unlock_then_ring(g, &mut db);
+            checks!(!db.is_pending(), !mb.locked.get(), !mb.rang_locked(0), !mb.rang_locked(1));
+            eqs!(
+                mb.holds_at_unlock.get() => Some(1),
+                mb.rh() => (2, 0),
+                mb.rang(0) => Some((rend, 1)),
+                mb.rang(1) => Some((comp, 1)),
+            );
+        }
+        // Flush error attempts and reports refusal for every queued key with hold released.
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, kick(true, Some(&rc)));
             db.flush();
             eqs!(mb.rh() => (1, 0));
-            db.publish(rend, kick(true, false, Some(&rc)));
+            db.publish(rend, kick(true, Some(&cc)));
+            db.publish(comp, kick(true, Some(&rc)));
             mb.fail.set(true);
         }
-        eqs!(mb.ref_st() => (1, Some((rend, EIO)), 0), mb.rang_len.get() => 1);
+        eqs!(mb.ref_st() => (2, Some((comp, EIO)), 0), mb.rang_len.get() => 1);
     }
 
     #[test]
@@ -1780,5 +1889,144 @@ mod suite {
         let m5 = ok!(chip::lookup_by_id(0x6050));
         assert!(m5.is_m5_family() && m5.max_mesh_workgroups == 0);
         assert!(ring::RenderLimits::of(m5).render_flags & MESH != 0);
+    }
+
+    #[test]
+    fn test_stamp_slot_fence_seqno_monotonic_and_ended_isolated() {
+        use kernel::dma_fence::{FenceChain, RawDmaFence};
+        use kernel::drm::syncobj::SyncObj;
+        let slot = stamp_slot!(11, 100);
+
+        /* Prepare A before B, then publish B before A (concurrent submitters on shared slot). */
+        let mut prep_a = ok!(slot.prepare(true));
+        let mut prep_b = ok!(slot.prepare(true));
+        let (fb, sb) = ok!(slot.push_full(&mut prep_b, None, fence::FwTimes::None));
+        let (fa, sa) = ok!(slot.push_full(&mut prep_a, None, fence::FwTimes::None));
+        let (ctx_b, seq_b) = shim::fence_context_seqno(fb.raw());
+        let (ctx_a, seq_a) = shim::fence_context_seqno(fa.raw());
+        eqs!(
+            sb => 101,
+            sa => 102,
+            ctx_b => slot.fence_context(),
+            ctx_a => slot.fence_context(),
+        );
+        checks!(seq_b < seq_a);
+
+        /* Deduplicating [fb, fa] through a timeline chain must keep fa (later stamp), not fb. */
+        let tl = ok!(SyncObj::new_kunit());
+        tl.add_point(ok!(FenceChain::new()), &fb, 1);
+        tl.add_point(ok!(FenceChain::new()), &fa, 2);
+        let point = ok!(ok!(ok!(tl.fence_get()).chain_find_seqno(2)));
+        let mut leaves: [Option<kernel::dma_fence::Fence>; 4] = [None, None, None, None];
+        let n = ok!(shim::fence_leaves(&point, &mut leaves));
+        eqs!(n => 1, ok!(leaves[0].as_ref()).raw() => fa.raw());
+
+        /* ended_fence must use a separate context so it never signals ahead of live stamps. */
+        let ended = ok!(slot.ended_fence(EIO));
+        let (ctx_e, _) = shim::fence_context_seqno(ended.raw());
+        checks!(shim::fence_is_signaled(ended.raw()), ctx_e != slot.fence_context());
+        let (fc, sc) = ok!(slot.push(true));
+        let (ctx_c, seq_c) = shim::fence_context_seqno(fc.raw());
+        eqs!(sc => 103, ctx_c => slot.fence_context(), seq_c => seq_a + 1);
+
+        /* Replay reuses the original fence without consuming a new seqno; rollback + next push
+         * still preserves strictly monotonic seqnos on context 0. */
+        let mut rep = slot.prepare_replay(&fa, true, 1, None);
+        let (frep, srep) = ok!(slot.push_full(&mut rep, None, fence::FwTimes::None));
+        eqs!(srep => 104, frep.raw() => fa.raw());
+        let (fd, sd) = ok!(slot.push(true));
+        let (_, seq_d) = shim::fence_context_seqno(fd.raw());
+        eqs!(sd => 105, seq_d => seq_c + 1);
+        checks!(slot.rollback(sd, ECANCELED));
+        let (fe, se) = ok!(slot.push(true));
+        let (_, seq_e) = shim::fence_context_seqno(fe.raw());
+        eqs!(se => 105);
+        checks!(seq_e > seq_c);
+
+        /* FenceContexts bounds check rejects context == count with EINVAL. */
+        let fctx = ok!(kernel::dma_fence::FenceContexts::new(
+            2, c"aurora-kunit-bounds", kernel::static_lock_class!(),
+        ));
+        checks!(fctx.context_id(0).is_ok(), fctx.context_id(1).is_ok());
+        eqs!(fctx.context_id(2).err() => Some(EINVAL));
+        let mem = ok!(fence::StampMemory::new(GFP_KERNEL));
+        eqs!(fctx.new_fence_in(2, fence::AuroraFenceData::new(true), mem).err() => Some(EINVAL));
+
+        /* Full ring push returning ENOSPC must not consume a seqno or drop prep's memory. */
+        let full = stamp_slot!(12, 0);
+        let mut last_seq = 0u64;
+        for _ in 0..fence::STAMP_RING_SIZE {
+            let (f, _) = ok!(full.push(true));
+            last_seq = shim::fence_context_seqno(f.raw()).1;
+        }
+        let mut extra = ok!(full.prepare(true));
+        eqs!(full.push_full(&mut extra, None, fence::FwTimes::None).err() => Some(ENOSPC));
+        eqs!(full.retire_hardirq(1, 1) => 1);
+        let (f_next, s_next) = ok!(full.push_full(&mut extra, None, fence::FwTimes::None));
+        let (ctx_n, seq_n) = shim::fence_context_seqno(f_next.raw());
+        eqs!(
+            s_next => (fence::STAMP_RING_SIZE as u64) + 1,
+            ctx_n => full.fence_context(),
+            seq_n => last_seq + 1,
+        );
+    }
+
+    #[test]
+    fn test_hal200_mesh_ticket_cancel_and_prune() {
+        use crate::admission::{Admission, Job, Ticket};
+
+        /* 1. Aborting an uncommitted Admitted ticket must cancel its Job immediately. */
+        let mut adm = Admission::new();
+        let j1 = ok!(Job::new());
+        let t1 = Ticket::new(j1.clone());
+        checks!(adm.exclusive(1, &j1, Job::ended).is_none());
+        drop(t1);
+        let j2 = ok!(Job::new());
+        checks!(adm.compute(2, &j2, Job::ended).is_none());
+        checks!(adm.exclusive(2, &j2, Job::ended).is_none());
+
+        /* 2. Multi-lane parked Behind tickets: matching requeued head preserves fairness on
+         * retryable errors, while cancellation, replay preemption, or failed keep_suffix drops
+         * only the stale lane and unblocks other VMs. */
+        let mut adm = Admission::new();
+        let slot = stamp_slot!(13, 0);
+        let (f1, s1) = ok!(slot.push(true));
+        let j_owner = ok!(Job::new());
+        let t_owner = Ticket::new(j_owner.clone());
+        checks!(adm.exclusive(1, &j_owner, Job::ended).is_none());
+        t_owner.commit(&f1);
+
+        let j_next = ok!(Job::new());
+        let t_next = Ticket::new(j_next.clone());
+        checks!(adm.exclusive(2, &j_next, Job::ended).is_some());
+
+        let j_turn = ok!(Job::new());
+        let t_turn = Ticket::new(j_turn.clone());
+        checks!(adm.compute(3, &j_turn, Job::ended).is_some());
+
+        let mut tickets = [Some((0x200u32, t_turn)), Some((0x100u32, t_next))];
+        /* Both lanes requeued at their active head (e.g. d.next == 1 with end_cons 0x200/0x100):
+         * tickets stay intact and VM 2 keeps its `next` place ahead of VM 4. */
+        queue::prune_mesh_ticket_slot(&mut tickets[0], Some(0x200));
+        queue::prune_mesh_ticket_slot(&mut tickets[1], Some(0x100));
+        checks!(tickets[0].is_some(), tickets[1].is_some());
+
+        eqs!(slot.retire_hardirq(s1, 1) => 1);
+        /* VM 4 tries exclusive while VM 3's turn and VM 2's next are still live -> blocked. */
+        let j4 = ok!(Job::new());
+        checks!(adm.exclusive(4, &j4, Job::ended).is_some());
+
+        /* Lane 0 (compute turn) is preempted by a replay (head end_cons changes to 0x180);
+         * lane 1 (exclusive next) stays at head 0x100. */
+        queue::prune_mesh_ticket_slot(&mut tickets[0], Some(0x180));
+        queue::prune_mesh_ticket_slot(&mut tickets[1], Some(0x100));
+        checks!(tickets[0].is_none(), tickets[1].is_some(), j_turn.ended(), !j_next.ended());
+        /* VM 2 still beats VM 4 because lane 1's ticket survived. */
+        checks!(adm.exclusive(4, &j4, Job::ended).is_some());
+
+        /* Now lane 1 is cancelled/dropped (backlog head becomes None): VM 4 is unblocked. */
+        queue::prune_mesh_ticket_slot(&mut tickets[1], None);
+        checks!(tickets[1].is_none(), j_next.ended());
+        checks!(adm.exclusive(4, &j4, Job::ended).is_none());
     }
 }

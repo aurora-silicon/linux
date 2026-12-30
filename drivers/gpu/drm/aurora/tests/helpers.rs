@@ -140,6 +140,7 @@ pub(super) fn render_args(pkt: &uapi::drm_aurora_pkt_render) -> cmd::SksmRenderA
         ta_ids: 0x5_0000_0007, fs_ids: 0x5_0000_0006,
         stages: resources::RENDER_DEFAULT_STAGES, g17d: false, j813: false, g17p_regs: false,
         g18_has_resources: false,
+        g18_usc_required: hal400::RENDER_USC_REQUIRED,
         mesh_class: resources::MESH_CLASS_NONE, mesh_storage: 0,
         ray: [rt::StageRay::default(); 2],
     }

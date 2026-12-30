@@ -1689,11 +1689,25 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* T8142 on its H17P 26.x firmware: H17G, alpha only, no property. */
 		{ "t8142", &apple_dcp_hw_t8142, DCP_IOMFB_METHODS_H17G,
 		  DCP_FIRMWARE_H17P, NULL, true, true, 0 },
+		/* T8142 external: keeps XRGB offered, sends opaque-X on 27.2. */
+		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.2.0",
+		  false, true, 0x4f },
+		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.0.0",
+		  false, true, 0 },
+		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.3.0",
+		  false, true, 0 },
 		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.2.0", true, true, 0x4f },
 		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.0.0", true, true, 0 },
 		/* T6041 on its desktop 26.x firmware: neither. */
 		{ "t6041", &apple_dcp_hw_t6041, DEF, DCP_FIRMWARE_V_26_6_DESKTOP, NULL,
 		  false, false, 0 },
+		/* T6041 external: alpha-only on firmware 27, opaque-X on 27.2. */
+		{ "t6041-dcpext", &apple_dcp_hw_t6041_dcpext, DEF, V27, "27.2.0",
+		  true, true, 0x4f },
+		{ "t6041-dcpext", &apple_dcp_hw_t6041_dcpext, DEF, V27, "27.0.0",
+		  true, true, 0 },
+		{ "t6041-dcpext", &apple_dcp_hw_t6041_dcpext, DEF,
+		  DCP_FIRMWARE_V_26_6_DESKTOP, NULL, false, false, 0 },
 		/* Verified firmware 27 panels: XRGB offered, 0x4f sent on 27.2. */
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f },
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0 },
@@ -1703,10 +1717,17 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.0.0", false, true, 0 },
 		{ "t8122", &apple_dcp_hw_t8122, DEF, DCP_FIRMWARE_V_14_7, NULL,
 		  false, false, 0 },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.2.0", false, true, 0x4f },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.0.0", false, true, 0 },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.3.0", false, true, 0 },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, DCP_FIRMWARE_V_14_7, NULL,
+		  false, false, 0 },
 		/* Unverified or refusing (T8112/J493) panels and externals stay off. */
 		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0 },
 		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.2.0", false, false, 0 },
-		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.2.0", false, false, 0 },
+		{ "t6030-ext", &apple_dcp_hw_t6030_dcpext, DEF, V27, "27.2.0",
+		  false, false, 0 },
+		{ "t6031", &apple_dcp_hw_t6031, DEF, V27, "27.2.0", false, false, 0 },
 		{ "t8122-ext", &apple_dcp_hw_t8122_dcpext, DEF, V27, "27.2.0",
 		  false, false, 0 },
 		{ "t6050-ext", &apple_dcp_hw_t6050_dcpext, DEF, V27, "27.2.0",
@@ -1723,10 +1744,14 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		dcp->hw = *rows[i].hw;
 		dcp->hw.iomfb_method_profile = rows[i].profile;
 		dcp->fw_compat = rows[i].fw;
-		dcp->v27_methods = rows[i].table ? iomfb_v27_methods(rows[i].table) : NULL;
-		dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
-						    GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
+		dcp->v27_methods = rows[i].table ?
+			iomfb_v27_variant_methods(rows[i].table, dcp->hw.v27_variant) : NULL;
+		if (!dcp->hw.external_processor) {
+			dcp->panel_identity = kunit_kzalloc(test,
+							    sizeof(*dcp->panel_identity),
+							    GFP_KERNEL);
+			KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
+		}
 		dcp_set_xrgb_alpha(dcp, rows[i].fw);
 		KUNIT_EXPECT_EQ_MSG(test, dcp->xrgb_alpha_only, rows[i].alpha_only,
 				    "%s row %u", rows[i].name, i);
@@ -1737,9 +1762,11 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* XRGB is offered where the id is known; only 27.2 has one, verified. */
 		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_offers_xrgb(dcp),
 				    rows[i].id != 0, "%s row %u", rows[i].name, i);
-		/* The panel is what sends it. */
-		dcp->panel_identity = NULL;
-		KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+		/* An internal pipe without a panel identity sends nothing. */
+		if (!dcp->hw.external_processor) {
+			dcp->panel_identity = NULL;
+			KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+		}
 	}
 }
 
@@ -2160,6 +2187,8 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&fx->dcp.hw));
 	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140_external));
 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140));
+	/* dcp_supports_interchange() knows an updated T8140 by this. */
+	KUNIT_EXPECT_EQ(test, apple_dcp_hw_t8140.v27_variant, DCP_V27_VARIANT_H17P);
 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t6050_dcpext));
 	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(&fx->dcp));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(&fx->dcp), &dcp_s2r_t8140_ext);

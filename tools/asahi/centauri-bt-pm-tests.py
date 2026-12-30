@@ -47,6 +47,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 
 #define HZ 250
+#define PCI_VENDOR_ID 0x00
 #define PCI_CAP_ID_MSI 5
 #define PCI_MSI_FLAGS 2
 #define PCI_MSI_FLAGS_ENABLE 1
@@ -65,6 +66,7 @@ struct device { int dummy; };
 struct pci_dev {
 	struct device dev;
 	void *drvdata;
+	u16 vendor;
 	bool msi_enabled;
 };
 struct hci_dev { void *drvdata; };
@@ -87,6 +89,8 @@ struct cen_bt {
 	struct delayed_work fault_work;
 	bool ipc_requested, running, removing, faulted;
 	bool transport_paused, transport_sleep_sent;
+	bool deep_d3;
+	u32 saved_memswap[3];
 	unsigned int idle_polls;
 	struct cen_sleep_msi sleep_msi;
 };
@@ -96,6 +100,8 @@ enum { system_power_efficient_wq = 1, system_freezable_wq };
 
 static struct cen_bt *active;
 static unsigned int bar_exec, bar_ipc;
+static bool suspend_via_fw;
+static u32 pci_vendor_id_val;
 static int transport_sleep_ret, transport_wake_ret;
 static int transport_sleep_calls, transport_wake_calls;
 static int pci_save_ret;
@@ -158,6 +164,7 @@ static int cen_transport_state(struct cen_bt *bt, bool asleep)
 	return transport_wake_ret;
 }
 
+static bool pm_suspend_via_firmware(void) { return suspend_via_fw; }
 static int pci_find_capability(struct pci_dev *pdev, int cap) { (void)pdev; (void)cap; return 0; }
 static int pci_read_config_word(struct pci_dev *pdev, int where, u16 *val)
 {
@@ -165,7 +172,9 @@ static int pci_read_config_word(struct pci_dev *pdev, int where, u16 *val)
 }
 static int pci_read_config_dword(struct pci_dev *pdev, int where, u32 *val)
 {
-	(void)pdev; (void)where; *val = 0; return 0;
+	(void)pdev;
+	*val = (where == PCI_VENDOR_ID) ? pci_vendor_id_val : 0;
+	return 0;
 }
 static void device_set_awake_path(struct device *dev) { (void)dev; }
 static int pci_save_state(struct pci_dev *pdev) { (void)pdev; return pci_save_ret; }
@@ -181,6 +190,14 @@ static void apple_centauri_n1_beta_fault(struct pci_dev *pdev, const char *reaso
 	(void)pdev;
 	(void)reason;
 	beta_fault_calls++;
+}
+
+static int restore_pci_calls;
+static void cen_restore_pci(struct cen_bt *bt)
+{
+	bt->deep_d3 = false;
+	bt->sleep_msi.saved = false;
+	restore_pci_calls++;
 }
 
 static int cen_resume(struct device *dev);
@@ -203,6 +220,9 @@ static void reset_env(struct cen_bt *bt, struct pci_dev *pdev, struct hci_dev *h
 	bt->running = true;
 	bar_exec = 2;
 	bar_ipc = 2;
+	suspend_via_fw = false;
+	pci_vendor_id_val = 0x1903106b;
+	pdev->vendor = 0x106b;
 	transport_sleep_ret = 0;
 	transport_wake_ret = 0;
 	transport_sleep_calls = 0;
@@ -213,6 +233,7 @@ static void reset_env(struct cen_bt *bt, struct pci_dev *pdev, struct hci_dev *h
 	poll_cancel_calls = 0;
 	poll_mod_calls = 0;
 	fault_queue_calls = 0;
+	restore_pci_calls = 0;
 }
 
 int main(void)
@@ -300,7 +321,31 @@ int main(void)
 	cen_fault_work(&bt.fault_work.work);
 	assert(hci_reset_calls == 0 && beta_fault_calls == 0);
 
-	printf("centauri-bt-pm-tests: PASS (6 cases)\n");
+	/* 7. Firmware deep sleep: healthy suspend/resume saves memswap, marks
+	 * deep_d3, and clears it on wake without faulting.
+	 */
+	reset_env(&bt, &pdev, &hdev, bar);
+	suspend_via_fw = true;
+	assert(cen_suspend(&pdev.dev) == 0);
+	assert(bt.deep_d3 && bt.transport_sleep_sent && bt.transport_paused);
+	assert(cen_resume(&pdev.dev) == 0);
+	assert(!bt.deep_d3 && !bt.transport_sleep_sent && !bt.transport_paused);
+	assert(bt.running && !bt.faulted && fault_queue_calls == 0);
+	assert(restore_pci_calls == 1);
+
+	/* 8. Firmware deep sleep with absent endpoint (PCI_VENDOR_ID == ~0U)
+	 * on wake queues fault recovery.
+	 */
+	reset_env(&bt, &pdev, &hdev, bar);
+	suspend_via_fw = true;
+	assert(cen_suspend(&pdev.dev) == 0);
+	assert(bt.deep_d3 && bt.transport_sleep_sent && bt.transport_paused);
+	pci_vendor_id_val = ~0U;
+	assert(cen_resume(&pdev.dev) == 0);
+	assert(!bt.deep_d3 && !bt.transport_sleep_sent && !bt.transport_paused);
+	assert(!bt.running && bt.faulted && fault_queue_calls == 1);
+
+	printf("centauri-bt-pm-tests: PASS (8 cases)\n");
 	return 0;
 }
 '''

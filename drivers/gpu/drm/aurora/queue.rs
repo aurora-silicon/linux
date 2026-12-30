@@ -24,7 +24,7 @@ use crate::chip::{ChipSpec, DEFAULT_RING_BYTES, MAX_RING_BYTES, MIN_RING_BYTES, 
 use crate::cmd::{
     self, ClassicGeometry, ClassicPassRefs, ClassicRenderRefs, ComputeEncodeParams, SksmComputeArgs,
     SksmPolicy, SksmRenderArgs, SKSM_G17P_COMPUTE_BLOCKS, SKSM_G17P_RENDER_BLOCKS,
-    SKSM_ITEM_RING_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
+    SKSM_G17P_PB_SCRATCH_SLOTS, SKSM_ITEM_RING_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{
@@ -82,7 +82,6 @@ pub(crate) use reclaim::*;
 pub(crate) use sksm_compute::*;
 pub(crate) use sksm_layout::*;
 pub(crate) use sksm_render::*;
-pub(in crate::queue) use submit_classic::*;
 pub(crate) use waits::*;
 
 const MAX_IN_SYNCS: usize = 2048;
@@ -236,8 +235,31 @@ struct QueueInner {
 // SAFETY: pointers refer to pinned GEM shmem vmaps owned by `Queue` for its lifetime.
 unsafe impl Send for QueueInner {}
 
+/// Drop a parked `Behind` mesh ticket unless its `end_cons` still matches the command at the
+/// head of its lane's backlog.
+pub(crate) fn prune_mesh_ticket_slot(
+    slot: &mut Option<(u32, Ticket)>,
+    head_end_cons: Option<u32>,
+) {
+    let keep = slot
+        .as_ref()
+        .is_some_and(|(end, _)| head_end_cons == Some(*end));
+    if !keep {
+        *slot = None;
+    }
+}
+
 impl QueueInner {
     fn kept_any(&self) -> bool { self.backlog.iter().any(|b| !b.is_empty()) }
+    fn prune_mesh_tickets(&mut self) {
+        for lane in 0..LANES {
+            let head_end = self.backlog[lane]
+                .first()
+                .and_then(|d| d.cmds.get(d.next))
+                .map(|c| c.end_cons);
+            prune_mesh_ticket_slot(&mut self.mesh_ticket[lane], head_end);
+        }
+    }
     fn newest_seq(&self, lane: usize) -> Option<u64> {
         let held = self.backlog.get(lane).is_some_and(|b| !b.is_empty());
         held.then(|| self.lane_seq.get(lane).map_or(0, |s| s.saturating_sub(1)))

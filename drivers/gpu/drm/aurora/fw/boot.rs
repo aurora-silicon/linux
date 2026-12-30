@@ -174,6 +174,7 @@ const fn rtkit_ops(flags: u32) -> bindings::apple_rtkit_ops {
     bindings::apple_rtkit_ops {
         flags,
         syslog_is_debug: None,
+        syslog_rx: None,
         crashed: Some(rtkit_crashed_cb),
         recv_message: Some(rtkit_recv_cb),
         recv_message_timed: None,
@@ -532,6 +533,8 @@ impl Firmware {
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
                 j813_last_fragment <- new_mutex!(0),
+                sksm_last_retire_ns: AtomicU64::new(0),
+                sksm_wedge <- new_mutex!(SksmWedgeTracker::new()),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
                 }),
@@ -881,7 +884,7 @@ impl Firmware {
         } else { (0x34000, 0x180000, None) };
         let is_m5 = cal.is_none() && self.spec.is_m5_family();
         let mut owned = new_owned_init_data(p)?;
-        owned._objs.reserve(17, GFP_KERNEL)?;
+        owned._objs.reserve(18, GFP_KERNEL)?;
         if let Some(lower) = preboot_lower {
             owned._objs.push(lower, GFP_KERNEL)?;
         }
@@ -904,6 +907,14 @@ impl Firmware {
         } else { self.pool.alloc_raw_wc(bundle_size, bundle_pte, true)? };
         owned.data.bundle = push_buf(&mut owned._objs, bundle_obj)?;
         owned.bundle_idx = Some(bundle_idx);
+        if is_m5 {
+            let rings_idx = owned._objs.len();
+            let rings_obj = self.pool.alloc_raw_wc(
+                initdata::SKSM_RINGS_SIZE, sksm_work_ring_pte(self.spec), true,
+            )?;
+            owned.data.sksm_rings = push_buf(&mut owned._objs, rings_obj)?;
+            owned.sksm_rings_idx = Some(rings_idx);
+        }
         owned.data.priv_cluster = push_buf(&mut owned._objs, wc(priv_size)?)?;
         let mut clean_indices = [usize::MAX; 7];
         let mut clean_len = 0usize;
