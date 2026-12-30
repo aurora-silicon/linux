@@ -137,6 +137,7 @@ struct cen_bt {
 	u32 scan_dup_rewritten, accept_list_hidden;
 	bool dup_filter_fallback;
 	bool transport_paused, transport_sleep_sent, deep_d3, cold_restored;
+	bool absent;	/* function 2 is gone until the N1 boots again */
 	u32 saved_memswap[3];
 	/* MSI backed by a DMA buffer, outside the PCI core's IRQ allocation. */
 	struct {
@@ -1215,7 +1216,7 @@ static int cen_hci_open(struct hci_dev *hdev)
 	struct cen_bt *bt = hci_get_drvdata(hdev);
 
 	mutex_lock(&bt->lock);
-	if (bt->removing || bt->faulted || READ_ONCE(bt->cold_restored)) {
+	if (bt->removing || bt->faulted || bt->absent) {
 		mutex_unlock(&bt->lock);
 		return -ENETDOWN;
 	}
@@ -1256,7 +1257,7 @@ static void cen_hci_reset(struct hci_dev *hdev)
 	bt->hrb_sync_pending_wire = 0;
 	bt->hrb_sync_pending_orig = 0;
 	paused = READ_ONCE(bt->transport_paused);
-	if (!paused && bt->bar && bt->arena) {
+	if (!paused && !bt->absent && bt->bar && bt->arena) {
 		exec = readl(bt->bar + 0x18);
 		ipc = readl(bt->bar);
 		bt_dev_err(hdev,
@@ -1578,8 +1579,7 @@ static int cen_status_show(struct seq_file *s, void *unused)
 	unsigned int i;
 
 	mutex_lock(&bt->lock);
-	/* No BAR read after a cold restore: function 2 does not exist until the unbind */
-	if (READ_ONCE(bt->cold_restored))
+	if (bt->absent)
 		seq_puts(s, "function absent; endpoint reads disabled\n");
 	else
 		seq_printf(s, "exec=%u ipc=%u ", readl(bt->bar + 0x18), readl(bt->bar));
@@ -1669,6 +1669,9 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 	bt->bar = pcim_iomap_table(pdev)[0];
+	/* A bind by hand can find the N1 in its ROM: no BAR read then */
+	if (!pci_device_is_present(pdev))
+		return -ENODEV;
 	/*
 	 * The function appears with the N1's IPC start, before Beta's firmware runs.
 	 * apple_centauri attaches it again once that firmware is up.
@@ -1793,18 +1796,18 @@ static int cen_suspend(struct device *dev)
 	u16 flags;
 	int cap, ret;
 
+	/*
+	 * Another sleep before the N1 was booted again: function 2 still does not
+	 * exist and the transport is stopped. Leave both to the unbind.
+	 */
+	if (bt->absent) {
+		device_set_awake_path(dev);
+		return pci_save_state(pdev);
+	}
 	mutex_lock(&bt->lock);
 	WRITE_ONCE(bt->transport_paused, true);
 	mutex_unlock(&bt->lock);
 	cancel_delayed_work_sync(&bt->poll);
-	/*
-	 * Another sleep before the N1 was booted again: function 2 still does not
-	 * exist. Leave its BAR alone and the transport paused, for the unbind.
-	 */
-	if (bt->cold_restored) {
-		device_set_awake_path(dev);
-		return pci_save_state(pdev);
-	}
 	/*
 	 * Tell Beta's firmware the host is going to sleep on every N1 board, as
 	 * Alpha does. Only a running firmware can take the request; one that
@@ -1926,7 +1929,7 @@ static int cen_resume_noirq(struct device *dev)
 	struct pci_dev *pdev = bt->pdev;
 	u32 id = 0;
 
-	if (bt->cold_restored)
+	if (bt->absent)
 		return 0;
 	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id == ~0U)
 		return 0;
@@ -1943,18 +1946,16 @@ static int cen_resume(struct device *dev)
 	u32 id = 0;
 	int ret;
 
-	if (bt->cold_restored)
+	if (bt->absent)
 		return 0;
 	if (pci_read_config_dword(bt->pdev, PCI_VENDOR_ID, &id) || id == ~0U) {
 		bt->deep_d3 = false;
 		bt->sleep_msi.saved = false;
 		bt->transport_sleep_sent = false;
 		mutex_lock(&bt->lock);
+		bt->absent = true;
 		WRITE_ONCE(bt->transport_paused, false);
-		if (bt->running) {
-			bt->running = false;
-			cen_queue_fault_locked(bt);
-		}
+		cen_queue_fault_locked(bt);
 		mutex_unlock(&bt->lock);
 		return 0;
 	}
@@ -2014,6 +2015,7 @@ static int cen_restore(struct device *dev)
 
 	mutex_lock(&bt->lock);
 	WRITE_ONCE(bt->cold_restored, true);
+	bt->absent = true;
 	WRITE_ONCE(bt->transport_paused, true);
 	bt->transport_sleep_sent = false;
 	bt->running = false;
