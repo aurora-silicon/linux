@@ -1655,6 +1655,7 @@ impl Queue {
             }
         };
         let (kill, log_drained) = quarantine;
+        self.fw.finish_slot_if_idle(qid);
         sc.quarantined_undrained = !log_drained
             || (sc.is_v26b123 && !sc.v26_counters_settled())
             || matches!(route, GraphRelease::Release);
@@ -1736,6 +1737,7 @@ impl Queue {
             }
         };
         let (kill, log_drained) = quarantine;
+        fw.finish_slot_if_idle(sr.fs_qid);
         sr.quarantined_undrained = !log_drained
             || (sr.is_v26b123 && !sr.v26_counters_settled())
             || matches!(route, GraphRelease::Release);

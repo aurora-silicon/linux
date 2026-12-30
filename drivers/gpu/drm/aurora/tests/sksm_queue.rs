@@ -1951,4 +1951,67 @@ mod suite {
             sksm_pool_reclaim_action(true, false, false, false) => SksmPoolReclaimAction::Wait,
         );
     }
+
+    #[test]
+    fn test_sksm_quarantine_finishes_slot_unblocking_drain() {
+        use fw::{ActiveSlotMask, AuxSlotAliases, SlotEntry, SlotFinish};
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{quarantine_exit, quarantine_settled, QuarantineExit};
+
+        let (ta, fs) = fw::sksm_render_pair_qids(0);
+        for (ev, aux) in [(fw::SKSM_COMP_QID_BASE, u32::MAX), (fs, ta)] {
+            for (retired, stopped) in [(true, false), (false, false), (false, true)] {
+                let active = ActiveSlotMask::new();
+                let aliases = AuxSlotAliases::new();
+                let slot = stamp_slot!(ev);
+                let mut entry = Some(SlotEntry::for_test(slot.clone(), aux));
+                let (fence, stamp) = ok!(slot.push(ev != fs));
+                active.set(ev);
+                aliases.set(aux, ev);
+                if retired {
+                    eqs!(slot.retire_hardirq(stamp, 1) => 1);
+                }
+
+                // Quarantine entry precedes the kill. A pending job must still block sleep.
+                let detach = |entry: &mut Option<SlotEntry>, mode| {
+                    SlotEntry::detach(entry, ev, &active, &aliases, mode)
+                };
+                if let Some(ent) = detach(&mut entry, SlotFinish::IfIdle) {
+                    ent.finish(0);
+                }
+                eqs!(
+                    entry.is_some() => !retired,
+                    active.is_set(ev) => !retired,
+                    aliases.resolve(ta) => if ev == fs && !retired { fs } else { ta },
+                    slot.in_flight() => usize::from(!retired),
+                    shim::fence_is_signaled(fence.raw()) => retired,
+                );
+
+                // Recycle after an acknowledged kill and consumed items, or free after ASC stop.
+                checks!(
+                    !quarantine_settled(true, false, || false, false, false),
+                    quarantine_settled(true, !stopped, || false, false, stopped),
+                );
+                eqs!(quarantine_exit(stopped, || !stopped) => if stopped {
+                    QuarantineExit::Free
+                } else {
+                    QuarantineExit::Recycle
+                });
+                if let Some(ent) = detach(&mut entry, SlotFinish::Always) {
+                    ent.finish(0);
+                }
+                checks!(
+                    entry.is_none(),
+                    active.is_empty(),
+                    shim::fence_is_signaled(fence.raw()),
+                    detach(&mut entry, SlotFinish::Always).is_none(),
+                );
+                eqs!(
+                    aliases.resolve(ta) => ta,
+                    slot.in_flight() => 0,
+                    sksm_fence_err(&fence) => if retired { 0 } else { ECANCELED.to_errno() },
+                );
+            }
+        }
+    }
 }

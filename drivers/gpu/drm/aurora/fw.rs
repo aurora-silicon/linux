@@ -486,7 +486,12 @@ struct QidPool {
     bitmap: [u64; 2], /* 128 QIDs: [0..32) and [64..96) render TA/FS pairs, [32..64) compute */
 }
 
-struct SlotEntry {
+pub(crate) enum SlotFinish {
+    IfIdle,
+    Always,
+}
+
+pub(crate) struct SlotEntry {
     slot: Arc<StampSlot>,
     m5_compute: bool,
     user_stamp_cpu: usize,
@@ -496,6 +501,37 @@ struct SlotEntry {
     watch: Option<ProgressWatch>,
     tiling_seen: u32,
     head: HeadWatch,
+}
+
+impl SlotEntry {
+    /// The caller holds the slots lock across the idle check and removal. A graph being
+    /// quarantined has no more submitters, but its pending stamps can still retire in IRQ.
+    pub(crate) fn detach(
+        entry: &mut Option<Self>, ev: u32, active: &ActiveSlotMask, aliases: &AuxSlotAliases,
+        mode: SlotFinish,
+    ) -> Option<Self> {
+        if matches!(mode, SlotFinish::IfIdle) && entry.as_ref()?.slot.in_flight() != 0 {
+            return None;
+        }
+        active.clear(ev);
+        let ent = entry.take()?;
+        aliases.clear_for(ent.aux_qid, ev);
+        Some(ent)
+    }
+
+    pub(crate) fn finish(&self, hw_stamp: u64) {
+        self.slot.retire_hardirq(hw_stamp, shim::timer_counter());
+        self.slot.abort_all(ECANCELED);
+        self.slot.drain_retired_timestamps();
+    }
+
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    pub(crate) fn for_test(slot: Arc<StampSlot>, aux_qid: u32) -> Self {
+        Self {
+            slot, m5_compute: false, user_stamp_cpu: 0, asid: 0, aux_qid, reg_gen: 0,
+            watch: None, tiling_seen: 0, head: HeadWatch::default(),
+        }
+    }
 }
 
 #[pin_data(PinnedDrop)]
@@ -934,23 +970,28 @@ impl Firmware {
         Some(RtkGuard { fw: self, ptr })
     }
 
+    /// Quarantine precedes ContextKill. Leave live fences and the sleep drain active
+    /// until the stamps retire or leave_quarantine() can safely finish the slot.
+    pub(crate) fn finish_slot_if_idle(&self, ev: u32) {
+        self.finish_slot_inner(ev, SlotFinish::IfIdle);
+    }
+
     pub(crate) fn finish_slot(&self, ev: u32) {
+        self.finish_slot_inner(ev, SlotFinish::Always);
+    }
+
+    fn finish_slot_inner(&self, ev: u32, mode: SlotFinish) {
         if ev >= MAX_QIDS { return; }
         let ent = {
             let mut slots = self.slots.lock();
-            self.active_slots.clear(ev);
-            let ent = slots[ev as usize].take();
-            if let Some(ref e) = ent {
-                self.aux_slot_aliases.clear_for(e.aux_qid, ev);
-            }
-            ent
+            SlotEntry::detach(
+                &mut slots[ev as usize], ev, &self.active_slots, &self.aux_slot_aliases, mode,
+            )
         };
         let Some(ent) = ent else { return; };
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
         let hw_stamp = unsafe { Self::read_user_stamp(&ent) };
-        ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
-        ent.slot.abort_all(ECANCELED);
-        ent.slot.drain_retired_timestamps();
+        ent.finish(hw_stamp);
         if self.spec.is_classic() {
             self.classic_wake_next_waiter();
         }
