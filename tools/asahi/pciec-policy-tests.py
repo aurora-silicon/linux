@@ -2590,6 +2590,27 @@ int main(void)
 '''
 
 
+def type7_dp_without_host_tmu(acio):
+    """Type 7 routers that hand DP tunnels to a display, but not their TMU to firmware."""
+    routers = re.findall(r'^(?:static )?const struct apple_cio_hw (apple_cio_\w+_hw)'
+                         r' = \{(.*?)\n\};', acio, re.M | re.S)
+    type7_dp = {name: body for name, body in routers
+                if '.type7 = true,' in body and '&apple_dpin_disabled' not in body}
+    assert 'apple_cio_t8142_hw' in type7_dp
+    return [name for name, body in type7_dp.items() if '.host_tmu = true,' not in body]
+
+
+def test_type7_dp_host_tmu(acio):
+    assert not type7_dp_without_host_tmu(acio)
+    start = acio.index('static const struct apple_cio_hw apple_cio_t8142_hw = {')
+    end = acio.index('\n};', start)
+    router = acio[start:end]
+    assert router.count('\t.host_tmu = true,\n') == 1
+    old = acio[:start] + router.replace('\t.host_tmu = true,\n', '') + acio[end:]
+    assert type7_dp_without_host_tmu(old) == ['apple_cio_t8142_hw']
+    print('PASS: Type 7 routers with DP tunnels leave the host TMU to firmware')
+
+
 def test_shared_phy_cio_sleep(out, acio, soc):
     dwc = (ROOT / 'drivers/usb/dwc3/dwc3-apple.c').read_text()
     hw_sym = f'apple_cio_{soc}_hw'
@@ -4147,6 +4168,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
         test_shared_phy_cio_sleep(out, acio, 't8122')
         test_shared_phy_cio_sleep(out, acio, 't8112')
         test_shared_phy_cio_sleep(out, acio, 't8142')
+        test_type7_dp_host_tmu(acio)
         test_cio_stop(out, acio)
         test_cio_tbt_switch_recheck(out, acio)
         test_cio_link_retry(out, acio)
