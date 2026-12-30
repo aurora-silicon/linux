@@ -1119,6 +1119,44 @@ static void macsmc_hwmon_test_cell_voltage(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp, hwmon_temp_input, 1), 0);
 }
 
+static void macsmc_hwmon_test_temp_no_data_marker(struct kunit *test)
+{
+	static const struct {
+		u32 sample;
+		int error;
+		long expected;
+	} cases[] = {
+		/* 1024.0 C is the SMC no-reading marker (for example TNSz on K116s). */
+		{ 0x44800000, -ENODATA },	/* 1024.0f */
+		{ 0x447fffff, 0, 1023999 },	/* just below 1024.0f */
+		{ 0x44802000, 0, 1025000 },	/* 1025.0f */
+		{ 0x42360000, 0, 45500 },	/* 45.5f */
+		{ 0x00000000, 0, 0 },		/* 0.0f */
+	};
+	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
+	struct macsmc_hwmon *hwmon = hwmon_test_channels(test, bus);
+	struct device *dev = hwmon->hwmon_dev;
+	long value;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		int ret;
+
+		macsmc_hwmon_invalidate_cache(hwmon);
+		bus->sample = cases[i].sample;
+		ret = macsmc_hwmon_read(dev, hwmon_temp, hwmon_temp_input, 0, &value);
+		KUNIT_EXPECT_EQ_MSG(test, ret, cases[i].error, "sample %#x", cases[i].sample);
+		if (!ret && !cases[i].error)
+			KUNIT_EXPECT_EQ(test, value, cases[i].expected);
+	}
+
+	/* Non-temperature channels keep 1024.0 intact. */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	bus->sample = 0x44800000;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, hwmon_in, hwmon_in_input, 0, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 1024000L);
+}
+
 static void macsmc_hwmon_test_groups_of(struct kunit *test)
 {
 	static const struct {
@@ -1184,6 +1222,7 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 #ifdef MACSMC_TEST_OF
 	KUNIT_CASE(macsmc_hwmon_test_electrical_scaling),
 	KUNIT_CASE(macsmc_hwmon_test_cell_voltage),
+	KUNIT_CASE(macsmc_hwmon_test_temp_no_data_marker),
 	KUNIT_CASE(macsmc_hwmon_test_groups_of),
 #endif
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
