@@ -712,10 +712,13 @@ impl<'a> DoorbellPort for &'a Firmware {
 pub(super) type KickDoorbells<'a> = DoorbellBatch<&'a Firmware>;
 
 impl<'a> DoorbellBatch<&'a Firmware> {
-    pub(super) fn kick_gate(&mut self, from_kick: bool) -> Result<Option<KickGateGuard<'a>>> {
+    pub(super) fn kick_gate_with(
+        &mut self, from_kick: bool, before_flush: impl FnOnce(),
+    ) -> Result<Option<KickGateGuard<'a>>> {
         let fw: &'a Firmware = self.port;
         if self.is_pending() {
             if let Some(gate) = fw.kick_gate(true)? { return Ok(Some(gate)); }
+            before_flush();
             self.flush();
         }
         fw.kick_gate(from_kick)

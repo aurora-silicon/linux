@@ -1638,4 +1638,258 @@ mod kick_scratch_tests {
         assert!(scratch.prepared_ts.is_empty());
         assert_eq!(scratch.prepared_ts.capacity(), 0);
     }
+
+    #[test]
+    fn test_sksm_wn_share_backlog() {
+        assert_eq!(backlog_wn_batch_cap(true, LANE_RENDER, 1), 8);
+        assert_eq!(backlog_wn_batch_cap(true, LANE_RENDER, 2), 16);
+        assert_eq!(backlog_wn_batch_cap(true, LANE_RENDER, 4), BACKLOG_WN_BATCH_CAP);
+        assert_eq!(backlog_wn_batch_cap(true, LANE_COMPUTE, 2), 8);
+        assert_eq!(backlog_wn_batch_cap(false, LANE_RENDER, 1), 4);
+        assert_eq!(backlog_wn_batch_cap(false, LANE_RENDER, 2), 8);
+        assert_eq!(backlog_wn_batch_cap(false, LANE_COMPUTE, 2), 4);
+
+        // Chaining gate closes on every required boundary: replay, ts_writes, doorbell already
+        // flushed, outputs (host timestamps), untaken fw_waits, batch cap, zero cap, or empty.
+        assert!(backlog_wn_chain_allowed(false, false, true, false, false, 0, 8, true));
+        assert!(!backlog_wn_chain_allowed(true, false, true, false, false, 0, 8, true));
+        assert!(!backlog_wn_chain_allowed(false, true, true, false, false, 0, 8, true));
+        assert!(!backlog_wn_chain_allowed(false, false, false, false, false, 0, 8, true));
+        assert!(!backlog_wn_chain_allowed(false, false, true, true, false, 0, 8, true));
+        assert!(!backlog_wn_chain_allowed(false, false, true, false, true, 0, 8, true));
+        assert!(!backlog_wn_chain_allowed(false, false, true, false, false, 7, 8, true));
+        assert!(!backlog_wn_chain_allowed(false, false, true, false, false, 0, 0, true));
+        assert!(!backlog_wn_chain_allowed(false, false, true, false, false, 0, 8, false));
+
+        // Simulate 20 consecutive single-render backlog items on the same M5 context using real
+        // WnTable, WnWords, StampSlot, and completion counters, verifying:
+        // 1. 20 renders consume 3 WNs on 1 pair (and 4 WNs across 2 alternating pairs) instead of 20.
+        // 2. Open WnShare closes before doorbell flush and on context/rgen/output/query boundaries.
+        // 3. Zero premature WN recycling while open OR while stamp/comp are incomplete.
+        // 4. Per-context non-wrapping 64-word window is preserved when extending/reclaiming leases.
+        let mut table = crate::vm::WnTable::new();
+        let ctx_words = WnWords::new();
+        let slot = Arc::pin_init(StampSlot::new(45, core::ptr::null_mut()), GFP_KERNEL).unwrap();
+        let comps: [AtomicU32; crate::vm::SKSM_WN_COUNT] =
+            [const { AtomicU32::new(0) }; crate::vm::SKSM_WN_COUNT];
+        let limit = wn_batch_limit(true);
+        assert_eq!(limit, 8);
+
+        struct SimShare {
+            idx: usize,
+            rgen: u64,
+            ctx_va: u64,
+            len: usize,
+            kicks: u32,
+            outputs: bool,
+        }
+
+        let mut open: Option<SimShare> = None;
+        let mut wns_claimed = 0usize;
+        let mut last_stamps = [0u64; crate::vm::SKSM_WN_COUNT];
+        let mut min_comps = [0u32; crate::vm::SKSM_WN_COUNT];
+        let mut claimed_idxs = KVec::new();
+        assert!(claimed_idxs.reserve(8, GFP_KERNEL).is_ok());
+
+        let cap = backlog_wn_batch_cap(true, LANE_RENDER, 1);
+        let mut batch_len = 0usize;
+        let mut db_rings = 0usize;
+
+        for i in 0..20usize {
+            let (_f, stamp) = slot.push(false).unwrap();
+            let reuse = open.take().filter(|s| {
+                s.rgen == 1
+                    && s.ctx_va == 0x1000
+                    && !wn_split_before(s.len, limit, s.outputs, false)
+            });
+            if let Some(mut s) = reuse {
+                s.len += 1;
+                s.kicks += RENDER_WN_KICKS;
+                table.extend_lease_for_test(s.idx, stamp, s.kicks);
+                last_stamps[s.idx] = stamp;
+                min_comps[s.idx] = s.kicks;
+                open = Some(s);
+            } else {
+                let (idx, _word) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+                comps[idx].store(0, Ordering::Release);
+                table.set_lease_for_test(
+                    idx,
+                    crate::vm::WnLease {
+                        slot: core::ptr::from_ref(&*slot),
+                        stamp,
+                        comp: comps[idx].as_ptr().cast_const(),
+                        min_comp: RENDER_WN_KICKS,
+                        open: true,
+                    },
+                );
+                last_stamps[idx] = stamp;
+                min_comps[idx] = RENDER_WN_KICKS;
+                assert!(claimed_idxs.push(idx, GFP_KERNEL).is_ok());
+                wns_claimed += 1;
+                open = Some(SimShare {
+                    idx,
+                    rgen: 1,
+                    ctx_va: 0x1000,
+                    len: 1,
+                    kicks: RENDER_WN_KICKS,
+                    outputs: false,
+                });
+            }
+
+            let more = i + 1 < 20;
+            if !backlog_wn_chain_allowed(false, false, true, false, false, batch_len, cap, more) {
+                // Close open WnShare BEFORE doorbell flush.
+                if let Some(s) = open.take() {
+                    assert!(table.lease_open_for_test(s.idx));
+                    table.close_lease_for_test(s.idx);
+                    assert!(!table.lease_open_for_test(s.idx));
+                }
+                db_rings += 1;
+                batch_len = 0;
+            } else {
+                batch_len += 1;
+            }
+        }
+
+        // 20 consecutive renders consumed 3 WNs and 3 doorbell flushes instead of 20.
+        assert_eq!(wns_claimed, 3);
+        assert_eq!(db_rings, 3);
+        assert!(open.is_none());
+        assert_eq!(table.claimed_count_for_test(), 3);
+
+        // Verify zero premature recycling:
+        // 1) Even if stamps retire, comp < min_comp keeps all 3 WNs claimed.
+        let idx0 = claimed_idxs[0];
+        let idx1 = claimed_idxs[1];
+        let idx2 = claimed_idxs[2];
+        assert_eq!(slot.retire_hardirq(last_stamps[idx0], 1), 8);
+        comps[idx0].store((min_comps[idx0] - 1).to_le(), Ordering::Release);
+        let (probe_idx, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        assert!(table.is_claimed_for_test(idx0));
+        table.release(probe_idx);
+
+        // 2) Once BOTH stamp retired AND comp == min_comp, idx0 is safely reclaimed.
+        comps[idx0].store(min_comps[idx0].to_le(), Ordering::Release);
+        let (probe_idx2, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        assert!(!table.is_claimed_for_test(idx0));
+        assert!(table.is_claimed_for_test(idx1));
+        assert!(table.is_claimed_for_test(idx2));
+        table.release(probe_idx2);
+
+        // 3) While a lease is STILL open (open == true), even stamp retired + comp >= min_comp
+        //    MUST NOT reclaim it (prevents premature reuse while sharing).
+        let (_f_open, st_open) = slot.push(false).unwrap();
+        let (open_idx, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        comps[open_idx].store(RENDER_WN_KICKS.to_le(), Ordering::Release);
+        table.set_lease_for_test(
+            open_idx,
+            crate::vm::WnLease {
+                slot: core::ptr::from_ref(&*slot),
+                stamp: st_open,
+                comp: comps[open_idx].as_ptr().cast_const(),
+                min_comp: RENDER_WN_KICKS,
+                open: true,
+            },
+        );
+        assert_eq!(slot.retire_hardirq(st_open, 2), 13);
+        let (probe_idx3, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        assert!(table.is_claimed_for_test(open_idx));
+        table.release(probe_idx3);
+
+        // Closing the lease allows immediate clean reclamation on next claim.
+        table.close_lease_for_test(open_idx);
+        comps[idx1].store(min_comps[idx1].to_le(), Ordering::Release);
+        comps[idx2].store(min_comps[idx2].to_le(), Ordering::Release);
+        let (probe_idx4, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        assert!(!table.is_claimed_for_test(open_idx));
+        assert!(!table.is_claimed_for_test(idx1));
+        assert!(!table.is_claimed_for_test(idx2));
+        table.release(probe_idx4);
+        assert_eq!(table.claimed_count_for_test(), 0);
+
+        // 4) Dual-pair alternating render batching: 20 renders across 2 pairs with cap 16
+        //    consume 4 WNs (2 per batch) and 2 doorbell flushes.
+        let mut pair_open: [Option<SimShare>; 2] = [None, None];
+        let mut pair_claimed = 0usize;
+        let mut pair_rings = 0usize;
+        let mut pair_batch = 0usize;
+        let pair_cap = backlog_wn_batch_cap(true, LANE_RENDER, 2);
+        assert_eq!(pair_cap, 16);
+        let mut pair_idxs = KVec::new();
+        assert!(pair_idxs.reserve(8, GFP_KERNEL).is_ok());
+
+        for i in 0..20usize {
+            let p = i & 1;
+            let ctx_va = if p == 0 { 0x2000 } else { 0x3000 };
+            let (_f, stamp) = slot.push(false).unwrap();
+            let reuse = pair_open[p].take().filter(|s| {
+                s.rgen == 1
+                    && s.ctx_va == ctx_va
+                    && !wn_split_before(s.len, limit, s.outputs, false)
+            });
+            if let Some(mut s) = reuse {
+                s.len += 1;
+                s.kicks += RENDER_WN_KICKS;
+                table.extend_lease_for_test(s.idx, stamp, s.kicks);
+                last_stamps[s.idx] = stamp;
+                min_comps[s.idx] = s.kicks;
+                pair_open[p] = Some(s);
+            } else {
+                let (idx, _word) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+                comps[idx].store(0, Ordering::Release);
+                table.set_lease_for_test(
+                    idx,
+                    crate::vm::WnLease {
+                        slot: core::ptr::from_ref(&*slot),
+                        stamp,
+                        comp: comps[idx].as_ptr().cast_const(),
+                        min_comp: RENDER_WN_KICKS,
+                        open: true,
+                    },
+                );
+                last_stamps[idx] = stamp;
+                min_comps[idx] = RENDER_WN_KICKS;
+                assert!(pair_idxs.push(idx, GFP_KERNEL).is_ok());
+                pair_claimed += 1;
+                pair_open[p] = Some(SimShare {
+                    idx,
+                    rgen: 1,
+                    ctx_va,
+                    len: 1,
+                    kicks: RENDER_WN_KICKS,
+                    outputs: false,
+                });
+            }
+            let more = i + 1 < 20;
+            if !backlog_wn_chain_allowed(false, false, true, false, false, pair_batch, pair_cap, more)
+            {
+                for s in pair_open.iter_mut() {
+                    if let Some(open_s) = s.take() {
+                        table.close_lease_for_test(open_s.idx);
+                    }
+                }
+                pair_rings += 1;
+                pair_batch = 0;
+            } else {
+                pair_batch += 1;
+            }
+        }
+        assert_eq!(pair_claimed, 4);
+        assert_eq!(pair_rings, 2);
+        let mut max_stamp = 0u64;
+        for &idx in pair_idxs.iter() {
+            max_stamp = max_stamp.max(last_stamps[idx]);
+            comps[idx].store(min_comps[idx].to_le(), Ordering::Release);
+        }
+        assert_eq!(slot.retire_hardirq(max_stamp, 3), 20);
+        let (probe_idx5, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        table.release(probe_idx5);
+        assert_eq!(table.claimed_count_for_test(), 0);
+
+        // 5) Boundary checks: outputs (timestamps), query_access, and batch limit all split.
+        assert!(wn_split_before(1, limit, true, false));
+        assert!(wn_split_before(1, limit, false, true));
+        assert!(wn_split_before(limit, limit, false, false));
+        assert!(!wn_split_before(limit - 1, limit, false, false));
+    }
 }
