@@ -1637,7 +1637,8 @@ unsafe extern "C" fn aop_audio_suspend(dev: *mut bindings::device) -> i32 {
 
 /// Pairs with `aop_audio_prepare()`: restore `'pwrd'` (or enqueue re-gating
 /// work) for an open PDM array after a wake or an early-cancelled sleep where
-/// `resume` never runs.
+/// `resume` never runs, and finish deferred leaf power-ons on T8140 when a
+/// stream remained open across sleep.
 ///
 /// # Safety
 ///
@@ -1650,8 +1651,9 @@ unsafe extern "C" fn aop_audio_complete(dev: *mut bindings::device) {
         return;
     }
     // SAFETY: this driver stored it at probe, and it stays until unbind.
-    if let AopAudio::Pdm { driver } = unsafe { &*driver } {
-        driver.sleep_restore();
+    match unsafe { &*driver } {
+        AopAudio::Pdm { driver } => driver.sleep_restore(),
+        AopAudio::T8140(driver) => driver.sleep_restore(),
     }
 }
 

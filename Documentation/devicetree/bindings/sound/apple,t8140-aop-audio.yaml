@@ -44,20 +44,28 @@ properties:
       - const: hpai
 
   power-domains:
+    minItems: 5
     items:
       - description: LEAP speaker transmit channel
       - description: LEAP serializer
       - description: Headset serializer
       - description: Speaker monitor serializer
       - description: LEAP microphone receive channel
+      - description: Base non-secure ADMAC channel domain
+      - description: LEAP non-secure ADMAC channel domain
+      - description: LEAP secure ADMAC channel domain
 
   power-domain-names:
+    minItems: 5
     items:
       - const: tx0
       - const: mca
       - const: mca1
       - const: mca0
       - const: rx0
+      - const: base-ns
+      - const: leap-ns
+      - const: leap-s
 
   iommus:
     maxItems: 1
@@ -131,8 +139,10 @@ examples:
             dma-names = "spkr", "cout", "cin", "spkr-tap", "hpai";
             power-domains = <&ps_audio_leap_tx0>, <&ps_audio_leap_mca>,
                             <&ps_audio_mca1_m>, <&ps_audio_mca0_m>,
-                            <&ps_audio_leap_rx0>;
-            power-domain-names = "tx0", "mca", "mca1", "mca0", "rx0";
+                            <&ps_audio_leap_rx0>, <&ps_audio_base_ns_a>,
+                            <&ps_audio_leap_ns_a>, <&ps_audio_leap_s_a>;
+            power-domain-names = "tx0", "mca", "mca1", "mca0", "rx0",
+                                 "base-ns", "leap-ns", "leap-s";
             #sound-dai-cells = <1>;
             apple,chassis-name = "J700";
             apple,machine-kind = "MacBook Neo";

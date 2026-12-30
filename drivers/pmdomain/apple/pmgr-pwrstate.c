@@ -551,7 +551,15 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 	     apple_sleep_domain_kept(ps->dev->of_node)))
 		return -EBUSY;
 
-	ps->sleep_power_on_skipped = false;
+	/*
+	 * noirq resume skipped powering this domain on while its upstream
+	 * firmware fabric was idle, so the hardware is already off; clear the
+	 * flag without touching the PMGR register.
+	 */
+	if (ps->sleep_power_on_skipped) {
+		ps->sleep_power_on_skipped = false;
+		return 0;
+	}
 
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
 	if (ret)
@@ -630,6 +638,78 @@ static int apple_pmgr_ps_set_auto_pm_locked(struct apple_pmgr_ps *ps, bool enabl
 	return 0;
 }
 
+static struct apple_pmgr_ps *apple_pmgr_ps_from_domain_dev(struct device *domain_dev)
+{
+	int (*genpd_suspend)(struct device *dev) = READ_ONCE(apple_pmgr_genpd_runtime_suspend);
+	struct generic_pm_domain *genpd;
+
+	if (!domain_dev)
+		return ERR_PTR(-EINVAL);
+	if (!domain_dev->pm_domain || !genpd_suspend ||
+	    domain_dev->pm_domain->ops.runtime_suspend != genpd_suspend)
+		return ERR_PTR(-EOPNOTSUPP);
+	genpd = pd_to_genpd(domain_dev->pm_domain);
+	if (genpd->power_on != apple_pmgr_ps_power_on ||
+	    !(genpd->flags & GENPD_FLAG_IRQ_SAFE))
+		return ERR_PTR(-EOPNOTSUPP);
+
+	return genpd_to_apple_pmgr_ps(genpd);
+}
+
+static struct platform_device *apple_pmgr_ps_get_by_node(struct device_node *np,
+							 struct apple_pmgr_ps **ps_out)
+{
+	struct platform_device *pdev;
+	struct apple_pmgr_ps *ps;
+
+	if (!np || !of_match_node(apple_pmgr_ps_driver.driver.of_match_table, np))
+		return ERR_PTR(-EINVAL);
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return ERR_PTR(-ENODEV);
+	ps = apple_pmgr_ps_bound(pdev);
+	if (!ps) {
+		put_device(&pdev->dev);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+	*ps_out = ps;
+	return pdev;
+}
+
+static void apple_pmgr_ps_mark_sleep_driver_owned(struct apple_pmgr_ps *ps)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	ps->sleep_driver_owned = true;
+	ps->genpd.dev_ops.start = apple_pmgr_ps_start_dev;
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+}
+
+static int apple_pmgr_ps_resume_deferred_ps(struct apple_pmgr_ps *ps)
+{
+	struct pm_domain_data *pdd;
+	unsigned long flags;
+	bool need_on = false;
+	int ret = 0;
+
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	if (!ps->sleep_power_on_skipped || ps->genpd.status != GENPD_STATE_ON)
+		goto unlock;
+	list_for_each_entry(pdd, &ps->genpd.dev_list, list_node) {
+		if (!pm_runtime_status_suspended(pdd->dev)) {
+			need_on = true;
+			break;
+		}
+	}
+	if (need_on)
+		ret = apple_pmgr_ps_power_on(&ps->genpd);
+unlock:
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+
+	return ret;
+}
+
 /**
  * apple_pmgr_ps_set_auto_pm() - toggle hardware automatic PM on a consumer's domain
  * @consumer: device attached to an apple-pmgr-pwrstate power domain
@@ -644,22 +724,12 @@ static int apple_pmgr_ps_set_auto_pm_locked(struct apple_pmgr_ps *ps, bool enabl
  */
 int apple_pmgr_ps_set_auto_pm(struct device *consumer, bool enable)
 {
-	int (*genpd_suspend)(struct device *dev) = READ_ONCE(apple_pmgr_genpd_runtime_suspend);
-	struct generic_pm_domain *genpd;
-	struct apple_pmgr_ps *ps;
+	struct apple_pmgr_ps *ps = apple_pmgr_ps_from_domain_dev(consumer);
 	unsigned long flags;
 	int ret;
 
-	if (!consumer)
-		return -EINVAL;
-	if (!consumer->pm_domain || !genpd_suspend ||
-	    consumer->pm_domain->ops.runtime_suspend != genpd_suspend)
-		return -EOPNOTSUPP;
-	genpd = pd_to_genpd(consumer->pm_domain);
-	if (genpd->power_on != apple_pmgr_ps_power_on ||
-	    !(genpd->flags & GENPD_FLAG_IRQ_SAFE))
-		return -EOPNOTSUPP;
-	ps = genpd_to_apple_pmgr_ps(genpd);
+	if (IS_ERR(ps))
+		return PTR_ERR(ps);
 
 	spin_lock_irqsave(&ps->genpd.slock, flags);
 	ret = apple_pmgr_ps_set_auto_pm_locked(ps, enable);
@@ -676,33 +746,92 @@ EXPORT_SYMBOL_GPL(apple_pmgr_ps_set_auto_pm);
  * Marks the domain sleep-driver-owned so genpd_finish_resume() does not attempt
  * to raise it while an upstream firmware-owned parent is still idle. Needed when
  * booting with a DTB that predates apple,sleep-driver-owned on the domain node.
+ *
+ * Return: 0 on success, or a negative errno on error.
  */
 int apple_pmgr_ps_set_sleep_driver_owned(struct device *domain_dev)
 {
-	int (*genpd_suspend)(struct device *dev) = READ_ONCE(apple_pmgr_genpd_runtime_suspend);
-	struct generic_pm_domain *genpd;
-	struct apple_pmgr_ps *ps;
-	unsigned long flags;
+	struct apple_pmgr_ps *ps = apple_pmgr_ps_from_domain_dev(domain_dev);
 
-	if (!domain_dev)
-		return -EINVAL;
-	if (!domain_dev->pm_domain || !genpd_suspend ||
-	    domain_dev->pm_domain->ops.runtime_suspend != genpd_suspend)
-		return -EOPNOTSUPP;
-	genpd = pd_to_genpd(domain_dev->pm_domain);
-	if (genpd->power_on != apple_pmgr_ps_power_on ||
-	    !(genpd->flags & GENPD_FLAG_IRQ_SAFE))
-		return -EOPNOTSUPP;
-	ps = genpd_to_apple_pmgr_ps(genpd);
+	if (IS_ERR(ps))
+		return PTR_ERR(ps);
 
-	spin_lock_irqsave(&ps->genpd.slock, flags);
-	ps->sleep_driver_owned = true;
-	ps->genpd.dev_ops.start = apple_pmgr_ps_start_dev;
-	spin_unlock_irqrestore(&ps->genpd.slock, flags);
-
+	apple_pmgr_ps_mark_sleep_driver_owned(ps);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_set_sleep_driver_owned);
+
+/**
+ * apple_pmgr_ps_set_sleep_driver_owned_node() - defer noirq wake power-on by DT node
+ * @np: power-state DT node to mark sleep-driver-owned
+ *
+ * Variant of apple_pmgr_ps_set_sleep_driver_owned() for domains attached to a
+ * separate device (such as legacy ADMAC nodes) whose upstream firmware fabric is
+ * controlled by another driver.
+ *
+ * Return: 0 on success, -EPROBE_DEFER if the provider is not bound yet, or
+ * another negative errno on error.
+ */
+int apple_pmgr_ps_set_sleep_driver_owned_node(struct device_node *np)
+{
+	struct apple_pmgr_ps *ps;
+	struct platform_device *pdev = apple_pmgr_ps_get_by_node(np, &ps);
+
+	if (IS_ERR(pdev))
+		return PTR_ERR(pdev);
+
+	apple_pmgr_ps_mark_sleep_driver_owned(ps);
+	put_device(&pdev->dev);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_set_sleep_driver_owned_node);
+
+/**
+ * apple_pmgr_ps_resume_deferred() - finish a skipped noirq wake power-on
+ * @domain_dev: device attached to the power domain
+ *
+ * If noirq resume skipped powering on this sleep-driver-owned domain and at
+ * least one attached device remained runtime-active across system sleep, bring
+ * the hardware back on now that the upstream firmware fabric can be raised.
+ *
+ * Return: 0 on success (including when no power-on is needed), or a negative
+ * errno if hardware power-on fails (leaving the deferred flag set for retry).
+ */
+int apple_pmgr_ps_resume_deferred(struct device *domain_dev)
+{
+	struct apple_pmgr_ps *ps = apple_pmgr_ps_from_domain_dev(domain_dev);
+
+	if (IS_ERR(ps))
+		return PTR_ERR(ps);
+
+	return apple_pmgr_ps_resume_deferred_ps(ps);
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_resume_deferred);
+
+/**
+ * apple_pmgr_ps_resume_deferred_node() - finish a skipped noirq wake power-on by DT node
+ * @np: power-state DT node to check and raise if runtime-active
+ *
+ * Device-node variant of apple_pmgr_ps_resume_deferred() for sleep-driver-owned
+ * domains attached to a separate device on legacy device trees.
+ *
+ * Return: 0 on success (including when no power-on is needed), or a negative
+ * errno on error.
+ */
+int apple_pmgr_ps_resume_deferred_node(struct device_node *np)
+{
+	struct apple_pmgr_ps *ps;
+	struct platform_device *pdev = apple_pmgr_ps_get_by_node(np, &ps);
+	int ret;
+
+	if (IS_ERR(pdev))
+		return PTR_ERR(pdev);
+
+	ret = apple_pmgr_ps_resume_deferred_ps(ps);
+	put_device(&pdev->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_resume_deferred_node);
 
 /**
  * apple_pmgr_ps_cycle() - power gate a domain and turn it on again

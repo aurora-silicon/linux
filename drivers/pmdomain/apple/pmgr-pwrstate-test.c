@@ -162,6 +162,8 @@ static struct apple_pmgr_ps *pmgr_ps_test_named_domain(struct kunit *test, const
 	KUNIT_ASSERT_NOT_NULL(test, ps);
 	ps->dev = dev;
 	ps->genpd.name = "test";
+	spin_lock_init(&ps->genpd.slock);
+	INIT_LIST_HEAD(&ps->genpd.dev_list);
 	ps->no_auto_pm = no_auto_pm;
 	ps->regmap = devm_regmap_init(dev, NULL, r, &pmgr_ps_test_regmap);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ps->regmap);
@@ -2293,22 +2295,69 @@ static void pmgr_ps_sleep_driver_owned_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ps->sleep_power_on_skipped);
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
 
-	/* Power-off work clears the deferred flag; start_dev is then a no-op. */
+	/* Power-off work clears the deferred flag without touching hardware. */
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
 	ps->system_sleep = true;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
 	KUNIT_EXPECT_TRUE(test, ps->sleep_power_on_skipped);
 	ps->system_sleep = false;
+	r->nwrites = 0;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
 	KUNIT_EXPECT_FALSE(test, ps->sleep_power_on_skipped);
-	r->nwrites = 0;
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_start_dev(&consumer), 0);
 	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
+static void pmgr_ps_sleep_driver_owned_resume_deferred_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	struct device consumer = {};
+	struct pm_domain_data pdd = { .dev = &consumer };
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, false, &r);
+	ps->sleep_driver_owned = true;
+	ps->genpd.status = GENPD_STATE_ON;
+	list_add_tail(&pdd.list_node, &ps->genpd.dev_list);
+
+	/* Idle consumer: deferred resume leaves hardware off for power-off work. */
+	consumer.power.runtime_status = RPM_SUSPENDED;
+	ps->system_sleep = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_TRUE(test, ps->sleep_power_on_skipped);
+	ps->system_sleep = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_resume_deferred_ps(ps), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_TRUE(test, ps->sleep_power_on_skipped);
+
+	/* Active consumer with fabric still gated: times out, rolls back, keeps flag. */
+	consumer.power.runtime_status = RPM_ACTIVE;
+	r->stuck = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_resume_deferred_ps(ps), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, ps->sleep_power_on_skipped);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+
+	/* Retry once the upstream fabric is up: raises hardware and clears the flag. */
+	r->stuck = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_resume_deferred_ps(ps), 0);
+	KUNIT_EXPECT_FALSE(test, ps->sleep_power_on_skipped);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+
+	/* Subsequent deferred resume is a no-op. */
+	r->nwrites = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_resume_deferred_ps(ps), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* NULL nodes are rejected cleanly. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_sleep_driver_owned_node(NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_resume_deferred_node(NULL), -EINVAL);
 }
 
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_sleep_driver_owned_test),
+	KUNIT_CASE(pmgr_ps_sleep_driver_owned_resume_deferred_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
 	KUNIT_CASE(pmgr_ps_power_on_fails_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_delayed_test),
