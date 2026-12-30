@@ -2964,7 +2964,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 	}
 	if (!clpc->low_power_khz && !clpc->has_all_core &&
 	    !adapter_fresh && !adapter_cleared && !recreated &&
-	    !thermal_changed && !apple_clpc_adapter_limited(clpc))
+	    !thermal && !thermal_changed && !apple_clpc_adapter_limited(clpc))
 		return;
 	for (i = 0; i < clpc->nr_clusters; i++) {
 		struct apple_clpc_cluster *cl = &clpc->clusters[i];
@@ -3617,12 +3617,11 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 		}
 	}
 	if (clpc->thermal_nb_added) {
-		unsigned long now = jiffies;
+		unsigned long until = READ_ONCE(clpc->thermal_until), now = jiffies;
 
 		seq_printf(s, "smc thermal limits: %s, %u ms left\n",
 			   READ_ONCE(clpc->thermal_held) ? "held" : "off",
-			   apple_clpc_thermal_wanted(clpc, now) ?
-			   jiffies_to_msecs(READ_ONCE(clpc->thermal_until) - now) : 0);
+			   time_before(now, until) ? jiffies_to_msecs(until - now) : 0);
 	}
 	if (clpc->gpu_pmgr) {
 		seq_printf(s, "gpu: powered %u for %u ms, pmp limited ", clpc->gpu_on,
@@ -3902,7 +3901,6 @@ static void apple_clpc_thermal_nb_register(struct apple_clpc *clpc)
 {
 	int ret;
 
-	clpc->thermal_until = jiffies;
 	clpc->thermal_nb.notifier_call = apple_clpc_thermal_notify;
 	ret = apple_smc_register_thermal_notifier(&clpc->thermal_nb);
 	clpc->thermal_nb_added = !ret;
@@ -4522,6 +4520,12 @@ static int apple_clpc_init_pmc_inputs(struct apple_clpc *clpc, unsigned int *ane
 	return 0;
 }
 
+/* Per-CPU idle timers, or a ceiling that a cluster coming back online has to get. */
+static bool apple_clpc_wants_cpuhp(const struct apple_clpc *clpc)
+{
+	return clpc->idle_timers || clpc->low_power_khz || clpc->smc_np;
+}
+
 static int apple_clpc_init_sampler(struct apple_clpc *clpc)
 {
 	struct device *dev = clpc->dev;
@@ -4564,7 +4568,7 @@ static int apple_clpc_init_sampler(struct apple_clpc *clpc)
 				    TIMER_DEFERRABLE | TIMER_PINNED);
 		}
 	}
-	if (apple_clpc_cpuhp_state > 0 && (clpc->idle_timers || clpc->low_power_khz)) {
+	if (apple_clpc_cpuhp_state > 0 && apple_clpc_wants_cpuhp(clpc)) {
 		ret = cpuhp_state_add_instance(apple_clpc_cpuhp_state,
 					       &clpc->cpuhp_node);
 		if (ret)
@@ -4601,6 +4605,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	clpc->has_pmc = clpc->pmc && apple_pmc_rail_count(clpc->pmc) > 0;
 	clpc->ane_cpu = -ENODEV;
 	clpc->ane_until = jiffies;
+	clpc->thermal_until = jiffies;
 
 	ret = apple_clpc_init_profile(clpc, &has_profile);
 	if (ret)
