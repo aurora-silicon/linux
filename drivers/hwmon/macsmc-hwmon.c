@@ -300,9 +300,6 @@ struct macsmc_hwmon {
 	/* SoC die temperature keys listed, and the ones present. */
 	u32 die_listed;
 	u32 die_count;
-	/* DT-supplied hotspot fan-assistance trip on macsmc_soc_die. */
-	struct macsmc_hwmon_fan_assist fan_assist;
-	bool fan_assist_valid;
 	/* DT-supplied passive and hot trips on macsmc_soc_die. */
 	int die_passive_mc;
 	int die_hot_mc;
@@ -1776,8 +1773,27 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	return ret;
 }
 
-static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
-				       unsigned int min_step_rpm, bool manual_only)
+/**
+ * macsmc_hwmon_fans_request() - set the fans for a kernel thermal policy
+ * @dev: the bound macsmc-hwmon device; the caller holds its device lock
+ * @permille: each fan's target as a share of its minimum-to-maximum range;
+ *	0 hands the fans this interface set back to the SMC, once they have
+ *	slowed down to their minimum (MACSMC_FAN_RAMP_DOWN_MS)
+ * @min_step_rpm: a fan already set by this interface whose target is closer
+ *	than this to the new one keeps its target
+ *
+ * The fans go through the same manual mode as a userspace request, so the
+ * mode key has one owner: fans userspace holds are left alone, and every fan
+ * returns to the SMC at suspend, shutdown and unbind. Only fans whose device
+ * tree node names their mode, target, minimum and maximum keys take part.
+ *
+ * Return: the first such fan's target in rpm for a non-zero @permille, or 0
+ * when @permille is 0 (even when no fan is kernel-owned); -ENODEV if @dev is
+ * unbound or for a non-zero @permille without such a fan; -EBUSY while
+ * stopped for a non-zero @permille; or the first error.
+ */
+int macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
+			      unsigned int min_step_rpm)
 {
 	struct macsmc_hwmon *hwmon = dev_get_drvdata(dev);
 	long first = permille ? -ENODEV : 0;
@@ -1792,8 +1808,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 
 	/* Even while hot: the guard hands the fans back to what is still requested. */
 	for (i = 0; !permille && i < hwmon->fan.count; i++)
-		if (!manual_only || hwmon->fan.fans[i].manual_control)
-			macsmc_hwmon_fan_set_gpu(hwmon, &hwmon->fan.fans[i], 0);
+		macsmc_hwmon_fan_set_gpu(hwmon, &hwmon->fan.fans[i], 0);
 
 	if (hwmon->fan.guard_hot)
 		return permille ? -ENODEV : 0;
@@ -1805,8 +1820,6 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 		int err;
 
 		if (!macsmc_hwmon_fan_controllable(fan))
-			continue;
-		if (manual_only && !fan->manual_control)
 			continue;
 
 		if (hwmon->fan.guard_hot || (fan->manual && !fan->kernel))
@@ -1846,51 +1859,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 
 	return ret ? ret : first;
 }
-
-/**
- * macsmc_hwmon_fans_request() - set the fans for a kernel thermal policy
- * @dev: the bound macsmc-hwmon device; the caller holds its device lock
- * @permille: each fan's target as a share of its minimum-to-maximum range;
- *	0 hands the fans this interface set back to the SMC, once they have
- *	slowed down to their minimum (MACSMC_FAN_RAMP_DOWN_MS)
- * @min_step_rpm: a fan already set by this interface whose target is closer
- *	than this to the new one keeps its target
- *
- * The fans go through the same manual mode as a userspace request, so the
- * mode key has one owner: fans userspace holds are left alone, and every fan
- * returns to the SMC at suspend, shutdown and unbind. Only fans whose device
- * tree node names their mode, target, minimum and maximum keys take part.
- *
- * Return: the first such fan's target in rpm for a non-zero @permille, or 0
- * when @permille is 0 (even when no fan is kernel-owned); -ENODEV if @dev is
- * unbound or for a non-zero @permille without such a fan; -EBUSY while
- * stopped for a non-zero @permille; or the first error.
- */
-int macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
-			      unsigned int min_step_rpm)
-{
-	return __macsmc_hwmon_fans_request(dev, permille, min_step_rpm, false);
-}
 EXPORT_SYMBOL_GPL(macsmc_hwmon_fans_request);
-
-/**
- * macsmc_hwmon_fans_request_manual() - set DT-manual fans for a kernel policy
- * @dev: the bound macsmc-hwmon device; the caller holds its device lock
- * @permille: each fan's target as a share of its minimum-to-maximum range;
- *	0 hands the fans this interface set back to the SMC, once they have
- *	slowed down to their minimum (MACSMC_FAN_RAMP_DOWN_MS)
- * @min_step_rpm: minimum delta before updating an already kernel-owned target
- *
- * Like macsmc_hwmon_fans_request(), but only drives fans whose device tree
- * node carries apple,fan-manual-control. Fans without apple,fan-manual-control
- * are left alone.
- */
-int macsmc_hwmon_fans_request_manual(struct device *dev, unsigned int permille,
-				     unsigned int min_step_rpm)
-{
-	return __macsmc_hwmon_fans_request(dev, permille, min_step_rpm, true);
-}
-EXPORT_SYMBOL_GPL(macsmc_hwmon_fans_request_manual);
 
 /**
  * macsmc_hwmon_fans_managed() - whether macsmc-hwmon runs an active fan zone
@@ -1933,41 +1902,6 @@ void macsmc_hwmon_fans_set_target_offset(struct device *dev, unsigned int offset
 }
 EXPORT_SYMBOL_GPL(macsmc_hwmon_fans_set_target_offset);
 
-static bool macsmc_hwmon_fan_settable(const struct device_node *fan)
-{
-	return of_property_present(fan, "apple,fan-mode") &&
-	       of_property_present(fan, "apple,fan-target") &&
-	       of_property_present(fan, "apple,fan-minimum") &&
-	       of_property_present(fan, "apple,fan-maximum");
-}
-
-/*
- * Parse the DT-supplied hotspot fan-assistance thresholds for macsmc_soc_die:
- * a single key in apple,soc-die-keys plus valid trigger temperature,
- * hysteresis, and hold duration.
- */
-static bool macsmc_hwmon_parse_fan_assist(const struct device_node *np,
-					  struct macsmc_hwmon_fan_assist *policy)
-{
-	u32 trip, hyst, hold_ms;
-
-	if (!np || of_property_count_strings(np, "apple,soc-die-keys") != 1)
-		return false;
-	if (of_property_read_u32(np, "apple,soc-die-fan-trip-millicelsius", &trip) ||
-	    of_property_read_u32(np, "apple,soc-die-fan-hysteresis-millicelsius", &hyst) ||
-	    of_property_read_u32(np, "apple,soc-die-fan-hold-ms", &hold_ms))
-		return false;
-	if (!trip || trip > MACSMC_DIE_MAX_MC || !hyst || hyst >= trip || !hold_ms)
-		return false;
-
-	if (policy) {
-		policy->trigger_mc = (int)trip;
-		policy->release_mc = (int)(trip - hyst);
-		policy->hold_ms = hold_ms;
-	}
-	return true;
-}
-
 /*
  * Parse the DT-supplied SoC die limits for macsmc_soc_die: the temperature
  * from which power consumers shed performance (passive trip) and the one at
@@ -1990,94 +1924,6 @@ static bool macsmc_hwmon_parse_die_limits(const struct device_node *np,
 	*hot_mc = (int)hot;
 	return true;
 }
-
-static bool macsmc_hwmon_node_hotspot_assist(const struct device_node *np,
-					     struct macsmc_hwmon_fan_assist *policy)
-{
-	if (!macsmc_hwmon_parse_fan_assist(np, policy))
-		return false;
-	for_each_child_of_node_with_prefix(np, child, "fan-") {
-		if (of_property_read_bool(child, "apple,fan-manual-control") &&
-		    macsmc_hwmon_fan_settable(child))
-			return true;
-	}
-	return false;
-}
-
-static bool macsmc_hwmon_node_path_available(const struct device_node *np)
-{
-	struct device_node *node = of_node_get((struct device_node *)np);
-
-	while (node) {
-		struct device_node *parent;
-
-		if (!of_device_is_available(node)) {
-			of_node_put(node);
-			return false;
-		}
-		parent = of_get_parent(node);
-		of_node_put(node);
-		node = parent;
-	}
-	return true;
-}
-
-/**
- * macsmc_hwmon_hotspot_assist_available() - whether the DT configures hotspot fan assistance
- *
- * Scans available apple,smc-hwmon nodes (with all parents available) for one
- * describing a single SoC die key, valid hotspot fan-assistance trip
- * thresholds and hold duration, and at least one settable fan with
- * apple,fan-manual-control.
- */
-bool macsmc_hwmon_hotspot_assist_available(void)
-{
-	struct device_node *np;
-
-	for_each_compatible_node(np, NULL, "apple,smc-hwmon") {
-		if (macsmc_hwmon_node_path_available(np) &&
-		    macsmc_hwmon_node_hotspot_assist(np, NULL)) {
-			of_node_put(np);
-			return true;
-		}
-	}
-	return false;
-}
-EXPORT_SYMBOL_GPL(macsmc_hwmon_hotspot_assist_available);
-
-/**
- * macsmc_hwmon_hotspot_assist_policy() - read hotspot fan-assistance policy from @dev
- * @dev: the bound macsmc-hwmon device; the caller holds its device lock
- * @policy: optional destination for trigger/release temperatures and hold time
- *
- * Return: 0 if @dev has a single present SoC die sensor, DT-supplied active
- * trip thresholds and hold time, and at least one probed fan with
- * apple,fan-manual-control; -ENODEV otherwise.
- */
-int macsmc_hwmon_hotspot_assist_policy(struct device *dev,
-				       struct macsmc_hwmon_fan_assist *policy)
-{
-	struct macsmc_hwmon *hwmon = dev_get_drvdata(dev);
-	bool has_manual = false;
-	u32 i;
-
-	if (!hwmon || !hwmon->fan_assist_valid)
-		return -ENODEV;
-	for (i = 0; i < hwmon->fan.count; i++) {
-		const struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
-
-		if (fan->manual_control && macsmc_hwmon_fan_controllable(fan)) {
-			has_manual = true;
-			break;
-		}
-	}
-	if (!has_manual)
-		return -ENODEV;
-	if (policy)
-		*policy = hwmon->fan_assist;
-	return 0;
-}
-EXPORT_SYMBOL_GPL(macsmc_hwmon_hotspot_assist_policy);
 
 static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
 				  long val)
@@ -2954,15 +2800,15 @@ static void macsmc_hwmon_populate_fan_configs(u32 *configs, const struct macsmc_
  * sensors, for in-kernel users that limit SoC power by temperature (they look
  * the zone up by name). It is not polled; a read queries every SoC die
  * sensor and caches a valid result for MACSMC_DIE_CACHE_MS to absorb short
- * polling bursts. Its trips come from the DT: the hotspot fan-assistance active trip
- * and the SoC die passive and hot limits, each only when configured. Once a
- * sensor has produced a valid reading in -40..150 degrees Celsius, any later
- * read error or out-of-range value fails the zone read so users never act on a
- * partial or implausible view. A sensor that has never returned a valid
- * reading since boot (such as a fused-off core key still registered by a
- * binned SKU's SMC, or a sensor briefly unavailable at boot) is skipped while
- * other die sensors are live and joins automatically as soon as it reads
- * validly. A sensor below its no-data threshold is powered down and left out.
+ * polling bursts. Its trips come from the DT: the SoC die passive and hot
+ * limits, only when configured. Once a sensor has produced a valid reading in
+ * -40..150 degrees Celsius, any later read error or out-of-range value fails
+ * the zone read so users never act on a partial or implausible view. A sensor
+ * that has never returned a valid reading since boot (such as a fused-off core
+ * key still registered by a binned SKU's SMC, or a sensor briefly unavailable
+ * at boot) is skipped while other die sensors are live and joins automatically
+ * as soon as it reads validly. A sensor below its no-data threshold is powered
+ * down and left out.
  */
 #if IS_ENABLED(CONFIG_THERMAL)
 #define MACSMC_SOC_DIE_ZONE	"macsmc_soc_die"
@@ -3542,7 +3388,7 @@ static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmo
 
 static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 {
-	struct thermal_trip trips[3];
+	struct thermal_trip trips[2];
 	struct thermal_zone_device *tz;
 	char keys[16 * 5] = "";
 	unsigned int n_trips = 0;
@@ -3589,13 +3435,6 @@ static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 				 "cannot register the device tree SoC die zone (%pe)\n", tz);
 	}
 
-	if (hwmon->fan_assist_valid)
-		trips[n_trips++] = (struct thermal_trip) {
-			.temperature = hwmon->fan_assist.trigger_mc,
-			.hysteresis = hwmon->fan_assist.trigger_mc -
-				      hwmon->fan_assist.release_mc,
-			.type = THERMAL_TRIP_ACTIVE,
-		};
 	/*
 	 * The hot trip only reports: the zone has no hot callback, so nothing
 	 * here shuts the machine down. Consumers that read the trips (the GPU
@@ -4258,10 +4097,6 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	ret = macsmc_hwmon_discover_temperatures(hwmon);
 	if (ret)
 		return dev_err_probe(hwmon->dev, ret, "Temperature discovery failed\n");
-
-	if (hwmon->die_listed == 1 && hwmon->die_count == 1 &&
-	    macsmc_hwmon_parse_fan_assist(hwmon->dev->of_node, &hwmon->fan_assist))
-		hwmon->fan_assist_valid = true;
 
 	if (hwmon->die_count) {
 		if (macsmc_hwmon_parse_die_limits(hwmon->dev->of_node,
