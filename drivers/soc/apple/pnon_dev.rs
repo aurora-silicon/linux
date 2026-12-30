@@ -236,9 +236,7 @@ struct WipeHandle([u8; SCRD_ACM_HANDLE_LEN]);
 
 impl WipeHandle {
     fn from_array_ref(src: &[u8; SCRD_ACM_HANDLE_LEN]) -> Self {
-        let mut dst = [0u8; SCRD_ACM_HANDLE_LEN];
-        dst.copy_from_slice(src);
-        Self(dst)
+        Self(*src)
     }
 
     fn as_bytes(&self) -> &[u8; SCRD_ACM_HANDLE_LEN] {
@@ -423,7 +421,7 @@ impl SepData {
         // drains that registration before calling here. Release `pnon_owner`
         // before the blocking `scrd` IPC.
         let handle = self.pnon_owner.lock().take();
-        if let Some(handle) = handle {
+        if let Some(handle) = handle.as_ref() {
             if self.delete_unlock_evaluation(handle.as_bytes()).is_err() {
                 dev_warn_ratelimited!(self.dev, "pnon: could not delete the owner context\n");
             }
@@ -1114,7 +1112,8 @@ mod tests {
             slot.store(&guard);
             assert!(slot.present);
             assert_eq!(slot.bytes, secret);
-            assert_eq!(slot.copy_handle().unwrap().as_bytes(), &secret);
+            let copied = slot.copy_handle();
+            assert_eq!(copied.as_ref().map(WipeHandle::as_bytes), Some(&secret));
         }
 
         // Overwriting replaces the stored handle cleanly, and taking it zeros
@@ -1124,14 +1123,15 @@ mod tests {
             slot.store(&guard);
             assert_eq!(slot.bytes, other);
         }
-        let taken = slot.take().unwrap();
+        let taken = slot.take();
         assert!(!slot.present);
         assert_eq!(slot.bytes, [0u8; SCRD_ACM_HANDLE_LEN]);
         assert!(slot.take().is_none());
-        assert_eq!(taken.as_bytes(), &other);
+        assert_eq!(taken.as_ref().map(WipeHandle::as_bytes), Some(&other));
+        drop(taken);
 
         // Dropping `WipeHandle` must volatile-wipe its transparent byte array.
-        let mut guard = core::mem::MaybeUninit::new(taken);
+        let mut guard = core::mem::MaybeUninit::new(WipeHandle::from_array_ref(&other));
         let guard_ptr = guard.as_mut_ptr();
         // SAFETY: `guard_ptr` points to the initialized `WipeHandle` inside
         // `MaybeUninit` (never dropped again); `.0` is a padding-free
