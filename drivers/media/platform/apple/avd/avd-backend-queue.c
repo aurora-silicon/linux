@@ -45,6 +45,8 @@
 #define AVDQ_MAX_PP_EXTRA	255
 #define AVDQ_STATE_SUBMITTED	1
 #define AVDQ_STATE_COMPLETE	2
+/* The decoder failed on this frame; any other error doesn't tell which one. */
+#define AVDQ_STATUS_DECODE	3
 #define AVDQ_NOTIFY_MASK	0xffff0000
 #define AVDQ_NOTIFY		0x54530000
 /* SRAM addresses as the CM3 doorbell sees them: 0x01000000 + offset from AVD base. */
@@ -292,18 +294,26 @@ static unsigned int avd_qfw_max_inflight(struct avd_dev *avd)
 	return min_t(unsigned int, AVD_MAX_FRAMES, avd->qfw->fifo_slots);
 }
 
-static void avd_qfw_fail_all(struct avd_dev *avd)
+/*
+ * ABI: any fatal word or I/O status needs a whole-queue reset. @culprit is the
+ * frame the decoder failed on, or NULL if the firmware doesn't tell. The
+ * watchdog blames the frame due first, so that one is due just before the
+ * others that the reset cuts off.
+ */
+static void avd_qfw_fail_all(struct avd_dev *avd, const struct avd_frame *culprit)
 {
 	unsigned long flags, now;
 	unsigned int i;
 
-	/* ABI: any fatal word or I/O status needs a whole-queue reset. */
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	avd->qfw->failed = true;
 	now = jiffies;
-	for (i = 0; i < AVD_MAX_FRAMES; i++)
-		if (avd->frames[i].state == AVD_FRAME_SUBMITTED)
-			avd->frames[i].deadline = now;
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		struct avd_frame *f = &avd->frames[i];
+
+		if (f->state == AVD_FRAME_SUBMITTED)
+			f->deadline = f == culprit ? now - 1 : now;
+	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 }
@@ -510,7 +520,7 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 		if ((word & AVDQ_NOTIFY_MASK) != AVDQ_NOTIFY) {
 			dev_err_ratelimited(avd->dev,
 					    "queue: firmware reported %#x, resetting\n", word);
-			avd_qfw_fail_all(avd);
+			avd_qfw_fail_all(avd, NULL);
 			failed = true;
 			continue;
 		}
@@ -542,8 +552,11 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 			continue;
 		}
 		if (status > 1) {
-			/* An I/O error is not proof of quiescence, even for one frame. */
-			avd_qfw_fail_all(avd);
+			/*
+			 * An I/O error is not proof of quiescence, even for one
+			 * frame. All unfinished frames get it, the oldest first.
+			 */
+			avd_qfw_fail_all(avd, status == AVDQ_STATUS_DECODE ? f : NULL);
 			dev_err_ratelimited(avd->dev,
 					    "queue: fatal completion, reset requested\n");
 			failed = true;
@@ -816,6 +829,24 @@ static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, avd->frames[1].state, AVD_FRAME_SUBMITTED);
 	KUNIT_EXPECT_EQ(test, readl(d0 + D_STATE), AVDQ_STATE_COMPLETE);
 	KUNIT_EXPECT_EQ(test, readl(d1 + D_STATE), AVDQ_STATE_COMPLETE);
+
+	/* All unfinished frames get status 2: the first one is not to blame. */
+	KUNIT_EXPECT_EQ(test, avd->frames[0].deadline, avd->frames[1].deadline);
+
+	/* Status 3 names the frame, here the younger one: it is due first. */
+	avd_qfw_prepare_boot(avd);
+	writel(AVDQ_STATE_COMPLETE, d1 + D_STATE);
+	writel(AVDQ_STATUS_DECODE, d1 + D_STATUS);
+	writel(0x21, d1 + D_CTAG);
+	mb.words[0] = AVDQ_NOTIFY | 0x21;
+	mb.words[1] = AVDQ_NOTIFY | 0x10;
+	mb.read = 0;
+	mb.count = 2;
+	KUNIT_EXPECT_EQ(test, avd_qfw_irq(avd), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, q->failed);
+	KUNIT_EXPECT_TRUE(test, time_before(avd->frames[1].deadline,
+					    avd->frames[0].deadline));
+	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, avd->frames[0].deadline));
 
 	/* Stale completion with mismatched tag must not clear D_STATE. */
 	avd_qfw_prepare_boot(avd);

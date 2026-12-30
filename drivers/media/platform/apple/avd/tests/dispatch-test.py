@@ -264,6 +264,7 @@ struct avd_dev {
  unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
  struct { const void *perf_ops; } pm;
  struct work_struct queue_work; pthread_mutex_t queue_lock,queue_mutex; struct device *dev; void *m2m_dev;
+ struct { bool failed; } *qfw;
 };
 #define list_for_each_entry(item, head, link) \
  for ((item) = *(head); (item); (item) = (item)->link)
@@ -414,6 +415,7 @@ static void check_held_reset(void)
 /* Only a picture the decoder itself failed stops a stream. */
 struct stop_fixture {
  struct avd_dev d;
+ __typeof__(*((struct avd_dev *)0)->qfw) qfw;
  struct avd_buf programs[4];
  struct fake_m2m m[2];
  struct avd_ctx c[2];
@@ -426,7 +428,7 @@ static void stop_init(struct stop_fixture *t)
  static const struct format fmt={.ops=&ops};
 
  memset(t,0,sizeof(*t));
- t->d.m2m_dev=&core;t->d.backend=&backend;
+ t->d.m2m_dev=&core;t->d.backend=&backend;t->d.qfw=&t->qfw;
  for (unsigned int i=0;i<4;i++) {
   t->d.frames[i].idx=i;
   t->d.frames[i].prog=&t->programs[i];
@@ -499,14 +501,48 @@ static bool check_other_stream_timeout(void)
  complete(&t.d,&t.c[1],0);
  assert(p[3].done==1&&p[3].result==VB2_BUF_STATE_DONE);
 
- /* A fatal firmware error makes every posted picture overdue. */
+ /* A fatal firmware error that names no picture stops every stream. */
  t.c[0].broken=false;t.c[0].hw_errors=0;
  stop_submit(&t,0,&s[4],&p[4]);
  stop_submit(&t,1,&s[5],&p[5]);
- t.d.frames[0].deadline=t.d.frames[1].deadline=jiffies;
+ avd_qfw_fail_all(&t.d,NULL);
  avd_queue_worker(&t.d.queue_work);
  assert(t.c[0].broken&&t.c[1].broken&&!t.d.inflight&&!pm_refs&&!running);
  puts("PASS: a timeout stops only the stream that caused it");
+ return true;
+}
+
+/* The firmware completes one picture with an I/O error while others are posted. */
+static bool check_named_picture(void)
+{
+ for (unsigned int bad=0;bad<2;bad++) {
+  struct stop_fixture t;
+  struct vb2_v4l2_buffer s[3]={},p[3]={};
+  unsigned int sent;
+
+  stop_init(&t);
+  stop_submit(&t,0,&s[0],&p[0]);
+  stop_submit(&t,1,&s[1],&p[1]);
+  avd_qfw_fail_all(&t.d,&t.d.frames[bad]);
+  assert(t.d.qfw->failed);
+  avd_queue_worker(&t.d.queue_work);
+  assert(!t.d.inflight&&!pm_refs&&t.d.storm_count==1);
+  for (unsigned int i=0;i<2;i++)
+   assert(p[i].done==1&&p[i].result==VB2_BUF_STATE_ERROR);
+  if (!t.c[bad].broken) {
+   puts("FAIL: the picture the firmware named didn't stop its stream");
+   return false;
+  }
+  sent=send_count;
+  stop_submit(&t,!bad,&s[2],&p[2]);
+  if (send_count!=sent+1) {
+   puts("FAIL: a picture the firmware named stopped the other stream");
+   return false;
+  }
+  complete(&t.d,&t.c[!bad],0);
+  assert(p[2].done==1&&p[2].result==VB2_BUF_STATE_DONE&&!pm_refs);
+ }
+ puts("PASS: a picture the firmware named stops only its own stream");
  return true;
 }
 
@@ -1041,7 +1077,8 @@ int main(void) {
   avd_retire(&d);assert(!running&&!pm_refs&&native_wake_src.done&&native_wake_dst.done);
   assert(req_completes==reqs_before+2&&last_req==&req_wake_native&&last_req_hdl==&c[1].ctrl_hdl);
  }
- if (!(check_refused_picture()&check_other_stream_timeout()&check_late_watchdog()&
+ if (!(check_refused_picture()&check_other_stream_timeout()&check_named_picture()&
+       check_late_watchdog()&
        check_late_finish()))
   exit(1);
  check_backend_failures();
@@ -1158,7 +1195,8 @@ def main():
     out = Path(sys.argv[1]).resolve()
     out.mkdir(parents=True, exist_ok=True)
     queue_capabilities(out)
-    names = ['avd-drv.c', 'avd-queue.c', 'avd-queue-internal.h', 'avd-queue.h', 'avd-v4l2.c']
+    names = ['avd-backend-queue.c', 'avd-drv.c', 'avd-queue.c', 'avd-queue-internal.h', 'avd-queue.h',
+             'avd-v4l2.c']
     (out / 'core.sha256').write_text(hashlib.sha256(CORE.read_bytes()).hexdigest()+'  v4l2-mem2mem.c\n')
     (out / 'inputs.sha256').write_text(''.join(hashlib.sha256((ROOT / n).read_bytes()).hexdigest()+'  '+n+'\n' for n in names))
     qh = (ROOT / 'avd-queue.h').read_text()
@@ -1184,6 +1222,7 @@ def main():
                     function(source, 'avd_queue_submit_work') +
                     function(source, 'avd_frame_vp_complete') + function(source, 'avd_retire_vp') +
                     WORKER_BOUNDARY + function(source, 'avd_queue_worker') +
+                    function((ROOT / 'avd-backend-queue.c').read_text(), 'avd_qfw_fail_all') +
                     function(source, 'avd_queue_ready') + VP_MAIN + MAIN.replace(' puts("PASS: production dispatch', ' check_vp_events();\n puts("PASS: production dispatch'))
     exe = out / 'dispatch-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
