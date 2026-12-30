@@ -497,15 +497,13 @@ pub(crate) fn m5_history_slot(
 }
 
 pub(crate) const fn sksm_ring_ptes(spec: &ChipSpec) -> (u64, u64) {
-    if spec.is_sksm_v26b123() {
-        (PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW)
-    } else if spec.is_m5_family() {
+    if spec.is_m5_family() {
         (PTE_FW_CACHED_RW, PTE_GPU_FW_SHARED_RW)
     } else { (PTE_FW_CACHED_RW, PTE_FW_CACHED_RW) }
 }
 
 pub(crate) const fn sksm_work_ring_pte(spec: &ChipSpec) -> u64 {
-    if spec.is_sksm_v26b123() || spec.is_m5_family() {
+    if spec.is_m5_family() {
         PTE_FW_SHARED_RW
     } else {
         PTE_FW_CACHED_RW
