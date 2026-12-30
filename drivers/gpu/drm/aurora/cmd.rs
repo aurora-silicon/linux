@@ -12,13 +12,27 @@ use kernel::error::{
 use kernel::uapi;
 
 pub(crate) const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
+/// Exclusive upper bound of the 39-bit compact VA aperture (`0x10_0000_0000..0x90_0000_0000`).
+pub(crate) const COMPACT_VA_END: u64 = COMPACT_USER_BASE + (1u64 << 39);
+
+/// Returns the 39-bit offset from [`COMPACT_USER_BASE`] if `va` lies within
+/// `[COMPACT_USER_BASE, COMPACT_VA_END)`. Rejects lower addresses (which would alias into
+/// kernel-owned compact ranges once hardware adds [`COMPACT_USER_BASE`]) and upper addresses
+/// (which would overflow the 39-bit register field into control bits).
+#[inline]
+pub(crate) const fn try_compact_va(va: u64) -> Option<u64> {
+    if va >= COMPACT_USER_BASE && va < COMPACT_VA_END {
+        Some(va - COMPACT_USER_BASE)
+    } else {
+        None
+    }
+}
 
 #[inline]
 pub(crate) const fn compact_va(va: u64) -> u64 {
-    if va >= COMPACT_USER_BASE {
-        va - COMPACT_USER_BASE
-    } else {
-        va
+    match try_compact_va(va) {
+        Some(off) => off,
+        None => 0,
     }
 }
 
@@ -2342,10 +2356,10 @@ pub(crate) fn encode_sksm_pb_growth(
         return Err(ENOSPC);
     }
     let page = |va: u64| -> Option<u32> {
-        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+        if va % 0x8000 != 0 {
             return None;
         }
-        u32::try_from(compact_va(va) / 0x8000)
+        u32::try_from(try_compact_va(va)? / 0x8000)
             .ok()
             .filter(|p| p.checked_add(PAGES as u32 - 1).is_some())
     };
@@ -2419,10 +2433,10 @@ pub(crate) fn encode_sksm_pb_shrink(
         return Err(EINVAL);
     }
     let page = |va: u64| -> Option<u32> {
-        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+        if va % 0x8000 != 0 {
             return None;
         }
-        u32::try_from(compact_va(va) / 0x8000)
+        u32::try_from(try_compact_va(va)? / 0x8000)
             .ok()
             .filter(|p| p.checked_add(pages_per_blk as u32 - 1).is_some())
     };

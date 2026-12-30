@@ -674,6 +674,9 @@ impl Queue {
         usage: &Arc<EngineTime>, mem: &Arc<gem::FileMem>, req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
         let policy = SksmPolicy::of(priority, spec.is_m5_family())?;
+        if !ring::valid_usc_exec_base(spec, usc_exec_base) {
+            return Err(EINVAL);
+        }
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
         let sksm_ctx = if spec.is_classic_or_tier3() {
