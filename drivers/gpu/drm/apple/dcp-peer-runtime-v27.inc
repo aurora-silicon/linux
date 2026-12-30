@@ -79,7 +79,7 @@ static void dcp_peer_finish_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
 	 */
 	dcp_ctm_to_fw(mat.matrix, dcp->ctm_active ? &dcp->ctm_cached : NULL);
 	if (dcp_peer_both_v27(dcp, peer, "A423", &mat, sizeof(mat), NULL, 4, true) ||
-	    dcp_peer_both_v27(dcp, peer, "A428", &identity, sizeof(identity), NULL, 4, false))
+	    dcp_peer_both_v27(dcp, peer, "A428", &identity, sizeof(identity), NULL, 4, true))
 		dev_warn(dcp->dev, "paired colour matrix not applied\n");
 }
 

@@ -987,7 +987,7 @@ struct apple_dcp {
 	/*
 	 * A paired mode set on this fixed pair failed: single-engine modes
 	 * until the display leaves (dcp_peer_display_left_v27(),
-	 * dcp_peer_route_left_v27()). Written under dcp_peer_lock.
+	 * dcp_peer_route_left_v27()), on every unplug path.
 	 */
 	bool peer_given_up;
 	/*
@@ -1025,6 +1025,8 @@ struct apple_dcp {
 	/* A USB-C route is being set up on this engine. Under dcp_peer_lock. */
 	bool typec_claiming;
 	struct delayed_work peer_recall_wq;
+	/* Tells userspace of a failed fixed pair, outside the mode set's locks. */
+	struct work_struct peer_give_up_wq;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
 	u32 peer_transition_seq;

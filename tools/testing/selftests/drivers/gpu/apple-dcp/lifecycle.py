@@ -372,6 +372,8 @@ static int __attribute__((unused)) dcp_ext_idle_wake(struct apple_dcp *d) { (voi
 static void __attribute__((unused)) dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static int __attribute__((unused)) dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { (void)d; (void)why; return 0; }
 static void __attribute__((unused)) dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
+static void __attribute__((unused)) dcp_peer_display_left_v27(struct apple_dcp *d) { (void)d; }
+static void __attribute__((unused)) dcp_peer_connector_left_v27(struct apple_connector *c) { (void)c; }
 static void __attribute__((unused)) dcp_fabric_pmp_crtc_off(struct apple_dcp *d, bool stop_confirmed) { (void)d; (void)stop_confirmed; }
 static int __attribute__((unused)) dcp_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; return 0; }
 #define DPTX_RECONNECT_DELAY 500

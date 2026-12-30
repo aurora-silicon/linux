@@ -4985,8 +4985,10 @@ VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
 
 	/* May run with DRM modeset locks held; defer property/cache cleanup. */
 	WRITE_ONCE(con->connected, false);
-	if (pdev)
+	if (pdev) {
+		dcp_peer_display_left_v27(platform_get_drvdata(pdev));
 		dcp_fabric_pmp_idle(platform_get_drvdata(pdev));
+	}
 	WRITE_ONCE(con->edid_invalidation_pending, true);
 	schedule_work(&con->hotplug_wq);
 	/* Drop the display's backlight, outside the caller's locks. */
@@ -5400,7 +5402,6 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		dev_info(dcp->dev, "pair stopped before the HPD low\n");
 
 	disconnected_hpd_event(dcp->connector);
-	dcp_peer_display_left_v27(dcp);
 
 	/*
 	 * Userspace has been told. Without a DRM master to act on it, make
@@ -9185,6 +9186,7 @@ void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
 	disable_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
 	disable_delayed_work_sync(&dcp->hybrid_wq);
 	disable_delayed_work_sync(&dcp->peer_recall_wq);
+	disable_work_sync(&dcp->peer_give_up_wq);
 	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_stop(dcp, release_cable ? "driver unbind" : "work disabled");
 }
@@ -9207,6 +9209,7 @@ void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_delayed_work(&dcp->hotplug_retrain_retry_wq);
 	enable_delayed_work(&dcp->hybrid_wq);
 	enable_delayed_work(&dcp->peer_recall_wq);
+	enable_work(&dcp->peer_give_up_wq);
 	dcp_peer_recall_resume(dcp);
 	enable_delayed_work(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_start(dcp);
@@ -10388,6 +10391,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		if (dcp->hdmi_hpd_irq)
 			disable_irq(dcp->hdmi_hpd_irq);
 		disable_delayed_work_sync(&dcp->peer_recall_wq);
+		disable_work_sync(&dcp->peer_give_up_wq);
 		/* Its power-down releases the port over that session too. */
 		disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 		iomfb_queue_stop(dcp);
@@ -11527,13 +11531,13 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			peer_id = of_alias_get_id(peer, "dcpext");
 			of_node_put(peer);
 			if (self_id >= 0 && self_id <= U8_MAX &&
-			    peer_id >= 0 && peer_id <= U8_MAX) {
+			    peer_id >= 0 && peer_id <= U8_MAX && self_id != peer_id) {
 				dcp->peer_fixed = true;
 				dcp->peer_self_id = self_id;
 				dcp->peer_fixed_id = peer_id;
 				dcp->hw.v27_dual_pipe_peer = true;
 			} else {
-				dev_warn(dev, "apple,dual-pipe-peer without dcpext aliases: no dual pipe\n");
+				dev_warn(dev, "apple,dual-pipe-peer without two distinct dcpext aliases: no dual pipe\n");
 			}
 		}
 	}

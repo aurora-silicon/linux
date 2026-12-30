@@ -65,6 +65,7 @@ VISIBLE_IF_KUNIT void dcp_external_report_disconnected(struct apple_dcp *dcp)
 	dcp->external_hotplug_pending = false;
 	action = dcp_mode_hotplug(&dcp->mode_state, false,
 				  dcp->connector ? &dcp->connector->connected : NULL);
+	dcp_peer_display_left_v27(dcp);
 	if (dcp->connector) {
 		WRITE_ONCE(dcp->connector->edid_invalidation_pending, true);
 		action |= DCP_HOTPLUG_NOTIFY;

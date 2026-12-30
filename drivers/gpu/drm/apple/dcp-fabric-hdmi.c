@@ -952,6 +952,7 @@ static void dcp_reclaim_unplug(void *data)
 
 	if (connector) {
 		WRITE_ONCE(connector->connected, false);
+		dcp_peer_connector_left_v27(connector);
 		apple_connector_set_pipeline(connector, NULL);
 		dcp_queue_hotplug(connector);
 	}

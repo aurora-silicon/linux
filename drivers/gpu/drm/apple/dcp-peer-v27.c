@@ -221,17 +221,46 @@ void dcp_peer_give_up(struct apple_dcp *dcp, int err)
 	}
 	con = READ_ONCE(dcp->connector);
 	/*
-	 * Under the lock that dcp_peer_display_left_v27() clears it under, and
-	 * only for a display still there: a mode set that failed because the
-	 * display left does not pass the give-up on to the next one.
+	 * Only for a display still there: a mode set that failed because the
+	 * display left does not pass the give-up on to the next one. Paired with
+	 * dcp_peer_display_left_v27(), which clears the flag after the connector
+	 * reads disconnected: whichever runs second, the flag ends cleared if
+	 * the display went.
 	 */
-	scoped_guard(mutex, &dcp_peer_lock) {
-		if (!con || !READ_ONCE(con->connected) || dcp->peer_given_up)
-			return;
-		WRITE_ONCE(dcp->peer_given_up, true);
+	if (!con || !READ_ONCE(con->connected) || xchg(&dcp->peer_given_up, true))
+		return;
+	if (!READ_ONCE(con->connected)) {
+		WRITE_ONCE(dcp->peer_given_up, false);
+		return;
 	}
 	dev_warn(dcp->dev,
 		 "dual pipe failed (%d): single-engine modes until the display is unplugged\n", err);
+	queue_work(system_freezable_wq, &dcp->peer_give_up_wq);
+}
+
+/*
+ * After a give-up, outside the locks dcp_peer_give_up() may run under (the
+ * mode set's, the watchdog's): keep peer_limited in step, as the platform
+ * limit does, and have the connector probed again. A display that runs the
+ * pair is also reported with a bad link, as dcp_peer_limit_update_v27() does,
+ * for a compositor that ignores a hotplug on an output still connected.
+ */
+void dcp_peer_give_up_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, peer_give_up_wq);
+	struct apple_connector *con = READ_ONCE(dcp->connector);
+	bool bad = false;
+
+	scoped_guard(mutex, &dcp_peer_lock) {
+		if (!READ_ONCE(dcp->peer_given_up))
+			return;
+		dcp->peer_limited = true;
+		bad = dcp->peer_frames.active || dcp->peer_tiling.vftg;
+	}
+	if (!con || !READ_ONCE(con->connected))
+		return;
+	if (bad)
+		drm_connector_set_link_status_property(&con->base, DRM_MODE_LINK_STATUS_BAD);
 	dcp_queue_hotplug(con);
 }
 
@@ -397,12 +426,16 @@ static bool dcp_peer_eligible_locked(struct apple_dcp *dcp, const struct dptx_po
  * The engine "apple,dual-pipe-peer" names, if the node has one: on T6034 the
  * synchronised pipe pairs are fixed (macOS pairs dispext0 with dispext3 and
  * dispext1 with dispext2), and another pairing never leaves the sync wait.
+ * A fixed engine pairs only with the one that names it back, and an engine
+ * without a fixed peer never takes one that has.
  */
 static bool dcp_peer_node_allowed(struct apple_dcp *dcp, struct apple_dcp *p)
 {
-	if (!dcp->peer_fixed)
+	if (!dcp->peer_fixed && !p->peer_fixed)
 		return true;
-	return p->peer_fixed && p->peer_self_id == dcp->peer_fixed_id;
+	return dcp->peer_fixed && p->peer_fixed &&
+	       p->peer_self_id == dcp->peer_fixed_id &&
+	       p->peer_fixed_id == dcp->peer_self_id;
 }
 
 /*
@@ -575,14 +608,26 @@ void dcp_peer_claim_done_v27(struct apple_dcp *dcp)
 }
 
 /*
- * The display on @dcp is gone (HPD low, also on a fixed HDMI port, which has
- * no route to leave): the next one gets a pair again. Called after its
- * connector reads disconnected, so a give-up racing it finds that.
+ * The display on @dcp is gone (an HPD low or firmware unplug, also on a fixed
+ * HDMI port, which has no route to leave): the next one gets a pair again.
+ * Called after its connector reads disconnected, from any unplug path and
+ * under whatever locks it holds, so it takes none; see dcp_peer_give_up().
  */
 void dcp_peer_display_left_v27(struct apple_dcp *dcp)
 {
-	guard(mutex)(&dcp_peer_lock);
+	if (!dcp)
+		return;
+	smp_mb();
 	WRITE_ONCE(dcp->peer_given_up, false);
+}
+
+/* The same for the pipeline @con was on, before it is taken off it. */
+void dcp_peer_connector_left_v27(struct apple_connector *con)
+{
+	struct platform_device *pdev = con ? READ_ONCE(con->dcp) : NULL;
+
+	if (pdev)
+		dcp_peer_display_left_v27(platform_get_drvdata(pdev));
 }
 
 /*

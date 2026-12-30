@@ -82,6 +82,7 @@ bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
 u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 bool dcp_peer_secondary(struct apple_dcp *dcp);
 void dcp_peer_give_up(struct apple_dcp *dcp, int err);
+void dcp_peer_give_up_work(struct work_struct *work);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
 #define DCP_PEER_RECALL_POLL_MS	1000
 bool dcp_peer_lent_v27(struct apple_dcp *dcp, bool *active);
@@ -90,6 +91,7 @@ bool dcp_peer_claim_v27(struct apple_dcp *dcp);
 void dcp_peer_claim_done_v27(struct apple_dcp *dcp);
 void dcp_peer_route_left_v27(struct apple_dcp *dcp);
 void dcp_peer_display_left_v27(struct apple_dcp *dcp);
+void dcp_peer_connector_left_v27(struct apple_connector *con);
 bool dcp_peer_replug_run_v27(struct apple_dcp *dcp);
 bool dcp_peer_recall_run_v27(struct apple_dcp *dcp, bool waited, bool *freed);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,

@@ -1809,6 +1809,7 @@ static void dcp_follow_lost(void *data, unsigned int index)
 
 	if (connector) {
 		WRITE_ONCE(connector->connected, false);
+		dcp_peer_connector_left_v27(connector);
 		apple_connector_set_pipeline(connector, NULL);
 		dcp_queue_hotplug(connector);
 	}

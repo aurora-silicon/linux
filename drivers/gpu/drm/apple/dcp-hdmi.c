@@ -367,6 +367,7 @@ static void dcp_hdmi_report_unplug(struct apple_dcp *dcp,
 	dcp_firmware_metadata_hotplug(dcp, false);
 	apple_connector_edid_set_live(connector, false);
 	action = dcp_mode_hotplug(&dcp->mode_state, false, &connector->connected);
+	dcp_peer_display_left_v27(dcp);
 	dcp_handle_hotplug_actions(dcp, action);
 }
 
