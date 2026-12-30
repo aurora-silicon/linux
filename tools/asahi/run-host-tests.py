@@ -2545,6 +2545,11 @@ SUITES = [
 SUITES += [
     ('afk-admission', GPU / 'apple-afkv2', ['python3', '-I', '-B', 'test-admission.py']),
     ('dcp-early-hpd', GPU, ['python3', '-I', '-B', 'apple-dcp-early-hpd.py']),
+    ('dcp-v27-resleep', ROOT / 'drivers/gpu/drm/apple/tests', ['python3', '-I', '-B', 'v27-resleep.py']),
+    ('dcp-v27-resleep-skip-drain', ROOT / 'drivers/gpu/drm/apple/tests',
+     ['python3', '-I', '-B', 'v27-resleep.py', '--mutation', 'skip-dark-drain'], KILL),
+    ('dcp-v27-resleep-skip-restart', ROOT / 'drivers/gpu/drm/apple/tests',
+     ['python3', '-I', '-B', 'v27-resleep.py', '--mutation', 'skip-restart'], KILL),
     ('avd-vp9', ROOT / 'drivers/media/platform/apple/avd/tests', ['python3', '-E', '-s', '-B', 'vp9-test.py', '{out}']),
     ('spi-apple-clock', ROOT, ['python3', '-I', '-B', 'tools/spi/apple-spi-clock-test.py']),
     ('display-notifier', ROOT / 'tools/aurora-display-notifier/tests', ['python3', '-I', '-B', 'test_notifier.py']),
