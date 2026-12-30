@@ -574,8 +574,9 @@ static void dwc3_enable_susphy(struct dwc3 *d, bool on) { susphy_on = on && !d->
 static int dwc3_gadget_init(struct dwc3 *d) { assert(d->usb2_gadget_lpm_disable); gadget_calls++; return 0; }
 static int phy_reset(void *phy) { (void)phy; return 0; }
 static void apple_sleep_usb_slp_ddr(bool on) { slp_votes += on ? 1 : -1; }
-/* T6040 resets the PIPE it routed before xHCI starts, see dwc3_apple_usb3_mode_before_start(). */
-static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *a) { (void)a; pipe_resets++; pipe_reset = true; }
+/* T6040 and T8103 reset the routed PIPE while SUSPHY is still set. */
+static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *a)
+{ (void)a; assert(susphy_on); pipe_resets++; pipe_reset = true; }
 static bool sleep_board = true;
 static bool dwc3_apple_sleep_board(void) { return sleep_board; }
 static void dwc3_apple_check_hub_later(struct dwc3_apple *a) { (void)a; }
@@ -657,6 +658,7 @@ static int device_attach(struct device *dev)
 static void dwc3_host_exit(struct dwc3 *d)
 {
     assert(d->xhci == &xhci_pdev && xhci_pdev.dev.registered);
+    dwc3_enable_susphy(d, true);
     host_exits++;
     xhci_pdev.dev.registered = xhci_pdev.dev.bound = false;
     running = hcrst_done = pipe_live = false;
@@ -726,6 +728,14 @@ int main(void)
     assert(!dwc3_apple_init(&a,DWC3_APPLE_HOST) && syscore==++cores);
     assert(pre_host_phy_calls==1 && phy_calls==1 && pipe_resets==1);
     started(&a);
+    /* T8103/T8112: routed after HCRST, PIPE reset with SUSPHY set, then out of P3. */
+    reset(&a, "apple,t8103-dwc3", 0);
+    assert(!dwc3_apple_init(&a,DWC3_APPLE_HOST) && syscore==++cores);
+    assert(probes==1 && phy_calls==1 && !pre_host_phy_calls && pipe_resets==2);
+    assert(a.dwc.dis_u3_susphy_quirk && !susphy_on);
+    dwc3_apple_host_exit(&a);
+    assert(!a.dwc.dis_u3_susphy_quirk && susphy_on);
+    a.state = DWC3_APPLE_NO_CABLE;
     /* Older Type-C ports: a USB3 failure leaves both root hubs up, USB2 only. */
     reset(&a, "apple,t8103-dwc3", -ETIMEDOUT);
     assert(!dwc3_apple_init(&a,DWC3_APPLE_HOST) && syscore==++cores && stops==s);
@@ -850,6 +860,28 @@ int main(void)
             # An asynchronous probe that routes without the glue lock.
             "dwc3-usb3-foreign-task": ("if (READ_ONCE(appledwc->host_start_task) != current)",
                                        "if (!READ_ONCE(appledwc->host_start_task))", "lock_owner == current"),
+            # Mutually exclusive pipe reset and usb3_no_u3 branches drop T8103 out of P3 protection.
+            "dwc3-t8103-no-u3-dropped": ("\t\tif (appledwc->hw->usb3_no_u3) {",
+                                         "\t\telse if (appledwc->hw->usb3_no_u3) {", "dis_u3_susphy_quirk"),
+            # Clearing SUSPHY before PIPE reset breaks the T8103 PIPE reset state.
+            "dwc3-t8103-susphy-before-reset": (
+                "\t\tif (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)\n"
+                "\t\t\tdwc3_apple_usb3_pipe_reset(appledwc);\n"
+                "\t\tif (appledwc->hw->usb3_no_u3) {\n"
+                "\t\t\t/*\n"
+                "\t\t\t * These PHYs do not bring a SuperSpeed link back from U3 once\n"
+                "\t\t\t * the core has suspended them: keep them out of P3 from here on.\n"
+                "\t\t\t */\n"
+                "\t\t\tappledwc->dwc.dis_u3_susphy_quirk = true;\n"
+                "\t\t\tdwc3_enable_susphy(&appledwc->dwc, true);\n"
+                "\t\t}",
+                "\t\tif (appledwc->hw->usb3_no_u3) {\n"
+                "\t\t\tappledwc->dwc.dis_u3_susphy_quirk = true;\n"
+                "\t\t\tdwc3_enable_susphy(&appledwc->dwc, true);\n"
+                "\t\t}\n"
+                "\t\tif (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)\n"
+                "\t\t\tdwc3_apple_usb3_pipe_reset(appledwc);",
+                "dwc3_apple_usb3_pipe_reset: Assertion `susphy_on'"),
         }
         for name, (old, new, expect) in controls.items():
             control = role_program.replace(old, new, 1)

@@ -613,11 +613,17 @@ static int dwc3_apple_core_reinit_common(struct dwc3_apple *appledwc, bool phy_d
 	dwc3_enable_susphy(dwc, true);
 	/* A PHY that came back in a USB3 mode routes the PIPE to it now, before xHCI starts. */
 	ret = phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);
-	if (ret)
+	if (ret) {
 		dev_warn(appledwc->dev, "USB3 PHY setup failed after the sleep, USB2 only, err=%d\n",
 			 ret);
-	else if (phy_down && appledwc->usb3_phy)
-		dwc3_apple_usb3_pipe_reset(appledwc);
+	} else if (appledwc->usb3_phy) {
+		if (phy_down)
+			dwc3_apple_usb3_pipe_reset(appledwc);
+		if (appledwc->hw->usb3_no_u3) {
+			dwc->dis_u3_susphy_quirk = true;
+			dwc3_enable_susphy(dwc, true);
+		}
+	}
 
 	return 0;
 }
@@ -1197,6 +1203,7 @@ static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc)
 	struct dwc3 *dwc = &appledwc->dwc;
 	u32 reg;
 
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_apple_usb3_pipe_reset, appledwc);
 	reg = dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0));
 	dwc3_writel(dwc, DWC3_GUSB3PIPECTL(0), reg | DWC3_GUSB3PIPECTL_PHYSOFTRST);
 	usleep_range(1000, 1500);
@@ -1258,17 +1265,18 @@ static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode
 			return ret;
 		}
 		dev_warn(appledwc->dev, "USB3 PHY setup failed, USB2 only, err=%d\n", ret);
-	} else if (host && appledwc->usb3_phy && appledwc->hw->usb3_no_u3) {
-		/*
-		 * These PHYs do not bring a SuperSpeed link back from U3 once
-		 * the core has suspended them: keep them out of P3 from here on.
-		 */
-		appledwc->dwc.dis_u3_susphy_quirk = true;
-		dwc3_enable_susphy(&appledwc->dwc, true);
-	} else if (host && appledwc->usb3_phy &&
-		   (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)) {
+	} else if (host && appledwc->usb3_phy) {
 		/* A device role leaves the PIPE parked: nothing moved, nothing to reset. */
-		dwc3_apple_usb3_pipe_reset(appledwc);
+		if (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)
+			dwc3_apple_usb3_pipe_reset(appledwc);
+		if (appledwc->hw->usb3_no_u3) {
+			/*
+			 * These PHYs do not bring a SuperSpeed link back from U3 once
+			 * the core has suspended them: keep them out of P3 from here on.
+			 */
+			appledwc->dwc.dis_u3_susphy_quirk = true;
+			dwc3_enable_susphy(&appledwc->dwc, true);
+		}
 	}
 	return 0;
 }
@@ -2915,6 +2923,7 @@ static int dwc3_apple_suspend(struct device *dev)
 {
 	struct dwc3_apple *appledwc = to_dwc3_apple(dev_get_drvdata(dev));
 	struct dwc3 *dwc = &appledwc->dwc;
+	bool prev_u2_quirk, prev_u3_quirk;
 	int ret;
 
 	guard(mutex)(&appledwc->lock);
@@ -2926,6 +2935,8 @@ static int dwc3_apple_suspend(struct device *dev)
 		return -EBUSY;
 	}
 	/* The PHY hands the PIPE back in P3, as it took it over. */
+	prev_u2_quirk = dwc->dis_u2_susphy_quirk;
+	prev_u3_quirk = dwc->dis_u3_susphy_quirk;
 	dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy;
 	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
 	dwc3_enable_susphy(dwc, true);
@@ -2937,8 +2948,8 @@ static int dwc3_apple_suspend(struct device *dev)
 	      dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_ENTER) :
 	      apple_t6040_atcphy_sleep_enter(appledwc->usb2_phy);
 	if (ret) {
-		dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy ||
-					   appledwc->hw->usb2_no_susphy;
+		dwc->dis_u2_susphy_quirk = prev_u2_quirk;
+		dwc->dis_u3_susphy_quirk = prev_u3_quirk;
 		dwc3_enable_susphy(dwc, true);
 		dev_err(dev, "PHY did not take the host through the sleep: %d, refusing it\n", ret);
 		return ret;
@@ -3228,6 +3239,7 @@ static void dwc3_apple_shutdown(struct platform_device *pdev)
 }
 
 static const struct dwc3_apple_hw dwc3_apple_t8103_hw = {
+	.usb3_no_u3 = true,
 	.usb3_host_pipe_reset = true,
 };
 
@@ -3747,11 +3759,243 @@ static void dwc3_apple_managed_sleep_phy_wait_test(struct kunit *test)
 	cancel_work_sync(&appledwc->sleep_stop_work);
 }
 
+struct dwc3_apple_usb3_no_u3_test_ctx {
+	struct dwc3 *dwc;
+	int set_mode_ret;
+	unsigned int set_mode_calls;
+	unsigned int pipe_reset_calls;
+	unsigned int power_off_calls;
+	bool susphy_at_set_mode;
+	bool susphy_at_pipe_reset;
+	bool susphy_at_power_off;
+	int sleep_ret;
+	bool susphy_u2_at_sleep_enter;
+	bool susphy_u3_at_sleep_enter;
+};
+
+static int dwc3_apple_test_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+{
+	struct dwc3_apple_usb3_no_u3_test_ctx *ctx = phy_get_drvdata(phy);
+
+	ctx->set_mode_calls++;
+	ctx->susphy_at_set_mode = !!(dwc3_readl(ctx->dwc, DWC3_GUSB3PIPECTL(0)) &
+				     DWC3_GUSB3PIPECTL_SUSPHY);
+	return ctx->set_mode_ret;
+}
+
+static int dwc3_apple_test_usb3_power_off(struct phy *phy)
+{
+	struct dwc3_apple_usb3_no_u3_test_ctx *ctx = phy_get_drvdata(phy);
+
+	ctx->power_off_calls++;
+	ctx->susphy_at_power_off = !!(dwc3_readl(ctx->dwc, DWC3_GUSB3PIPECTL(0)) &
+				      DWC3_GUSB3PIPECTL_SUSPHY);
+	return 0;
+}
+
+static const struct phy_ops dwc3_apple_test_usb3_phy_ops = {
+	.set_mode = dwc3_apple_test_usb3_set_mode,
+	.power_off = dwc3_apple_test_usb3_power_off,
+};
+
+static void dwc3_apple_test_usb3_pipe_reset(struct dwc3_apple *appledwc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_usb3_no_u3_test_ctx *ctx = test->priv;
+
+	ctx->pipe_reset_calls++;
+	ctx->susphy_at_pipe_reset = !!(dwc3_readl(&appledwc->dwc, DWC3_GUSB3PIPECTL(0)) &
+				       DWC3_GUSB3PIPECTL_SUSPHY);
+}
+
+static int dwc3_apple_test_t6050_sleep(struct dwc3_apple *appledwc,
+				       enum apple_t6050_usb_sleep step)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_usb3_no_u3_test_ctx *ctx = test->priv;
+
+	ctx->susphy_u2_at_sleep_enter = !!(dwc3_readl(&appledwc->dwc, DWC3_GUSB2PHYCFG(0)) &
+					   DWC3_GUSB2PHYCFG_SUSPHY);
+	ctx->susphy_u3_at_sleep_enter = !!(dwc3_readl(&appledwc->dwc, DWC3_GUSB3PIPECTL(0)) &
+					   DWC3_GUSB3PIPECTL_SUSPHY);
+	return ctx->sleep_ret;
+}
+
+static void dwc3_apple_t8103_usb3_no_u3_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *pm_ctx;
+	struct dwc3_apple *appledwc;
+	struct dwc3 *dwc;
+	struct dwc3_apple_usb3_no_u3_test_ctx ctx = {
+		.sleep_ret = -EIO,
+	};
+	struct phy *usb3_phy;
+	void *regs;
+
+	if (!IS_ENABLED(CONFIG_GENERIC_PHY))
+		kunit_skip(test, "requires CONFIG_GENERIC_PHY");
+
+	pm_ctx = dwc3_apple_pm_test_alloc(test);
+	appledwc = &pm_ctx->appledwc;
+	dwc = &appledwc->dwc;
+	ctx.dwc = dwc;
+
+	regs = kunit_kzalloc(test, DWC3_GLOBALS_REGS_END - DWC3_GLOBALS_REGS_START + 1,
+			     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	usb3_phy = kunit_kzalloc(test, sizeof(*usb3_phy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, usb3_phy);
+
+	device_initialize(&usb3_phy->dev);
+	mutex_init(&usb3_phy->mutex);
+	usb3_phy->ops = &dwc3_apple_test_usb3_phy_ops;
+	phy_set_drvdata(usb3_phy, &ctx);
+
+	spin_lock_init(&dwc->lock);
+	dwc->dev = appledwc->dev;
+	dwc->regs = (__force void __iomem *)regs;
+	dwc->num_usb3_ports = 1;
+	dwc->num_usb2_ports = 1;
+	dwc->usb3_generic_phy[0] = usb3_phy;
+	dwc->maximum_speed = USB_SPEED_SUPER_PLUS;
+	dev_set_drvdata(appledwc->dev, dwc);
+
+	appledwc->hw = &dwc3_apple_t8103_hw;
+	appledwc->usb3_phy = usb3_phy;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, dwc3_apple_usb3_pipe_reset,
+				   dwc3_apple_test_usb3_pipe_reset);
+	kunit_activate_static_stub(test, dwc3_apple_t6050_sleep,
+				   dwc3_apple_test_t6050_sleep);
+
+	/*
+	 * 1. T8103/T8112 host bring-up defers USB3 routing past HCRST with SUSPHY
+	 *    clear, then runs PHY routing and PIPE reset while SUSPHY is set, and
+	 *    clears GUSB3PIPECTL.SUSPHY before xHCI starts so s2idle U3 does not
+	 *    suspend the ATC USB3 PHY into PIPE P3.
+	 */
+	scoped_guard(mutex, &appledwc->lock) {
+		KUNIT_EXPECT_EQ(test, dwc3_apple_set_role(appledwc, DWC3_APPLE_HOST), 0);
+		KUNIT_EXPECT_TRUE(test, appledwc->usb3_host_owed);
+		KUNIT_EXPECT_FALSE(test, dwc->dis_u3_susphy_quirk);
+		KUNIT_EXPECT_EQ(test,
+				dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)) & DWC3_GUSB3PIPECTL_SUSPHY,
+				0U);
+		KUNIT_EXPECT_EQ(test, ctx.set_mode_calls, 0U);
+		KUNIT_EXPECT_EQ(test, ctx.pipe_reset_calls, 0U);
+
+		/* dwc3_xhci_plat_start() enables SUSPHY after xhci_reset(). */
+		dwc3_enable_susphy(dwc, true);
+		KUNIT_EXPECT_NE(test,
+				dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)) & DWC3_GUSB3PIPECTL_SUSPHY,
+				0U);
+		KUNIT_EXPECT_NE(test,
+				dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)) & DWC3_GUSB2PHYCFG_SUSPHY,
+				0U);
+
+		WRITE_ONCE(appledwc->host_start_task, current);
+		KUNIT_EXPECT_EQ(test, dwc3_apple_usb3_host_route(dwc), 0);
+		WRITE_ONCE(appledwc->host_start_task, NULL);
+
+		KUNIT_EXPECT_EQ(test, ctx.set_mode_calls, 1U);
+		KUNIT_EXPECT_TRUE(test, ctx.susphy_at_set_mode);
+		KUNIT_EXPECT_EQ(test, ctx.pipe_reset_calls, 1U);
+		KUNIT_EXPECT_TRUE(test, ctx.susphy_at_pipe_reset);
+		KUNIT_EXPECT_TRUE(test, dwc->dis_u3_susphy_quirk);
+		KUNIT_EXPECT_EQ(test,
+				dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)) & DWC3_GUSB3PIPECTL_SUSPHY,
+				0U);
+		KUNIT_EXPECT_NE(test,
+				dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)) & DWC3_GUSB2PHYCFG_SUSPHY,
+				0U);
+
+		/* Later dwc3_enable_susphy(true) calls keep the USB3 PHY out of P3. */
+		dwc3_enable_susphy(dwc, true);
+		KUNIT_EXPECT_EQ(test,
+				dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)) & DWC3_GUSB3PIPECTL_SUSPHY,
+				0U);
+		KUNIT_EXPECT_NE(test,
+				dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)) & DWC3_GUSB2PHYCFG_SUSPHY,
+				0U);
+
+		/*
+		 * 2. Core stop restores the DT default and re-enables SUSPHY before
+		 *    powering off the USB3 PHY so PIPE handback completes in P3.
+		 */
+		appledwc->core_active = true;
+		appledwc->usb3_power_off_pending = BIT(0);
+		usb3_phy->power_count = 1;
+		usb3_phy->init_count = 1;
+		KUNIT_EXPECT_EQ(test, dwc3_apple_core_stop(appledwc), 0);
+		KUNIT_EXPECT_FALSE(test, dwc->dis_u3_susphy_quirk);
+		KUNIT_EXPECT_EQ(test, ctx.power_off_calls, 1U);
+		KUNIT_EXPECT_TRUE(test, ctx.susphy_at_power_off);
+		KUNIT_EXPECT_NE(test,
+				dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)) & DWC3_GUSB3PIPECTL_SUSPHY,
+				0U);
+
+		/*
+		 * 3. A failed USB3 PHY setup falls back to USB2-only without running
+		 *    PIPE reset or setting dis_u3_susphy_quirk.
+		 */
+		ctx.set_mode_ret = -ETIMEDOUT;
+		KUNIT_EXPECT_EQ(test, dwc3_apple_set_role(appledwc, DWC3_APPLE_HOST), 0);
+		dwc3_enable_susphy(dwc, true);
+		WRITE_ONCE(appledwc->host_start_task, current);
+		KUNIT_EXPECT_EQ(test, dwc3_apple_usb3_host_route(dwc), 0);
+		WRITE_ONCE(appledwc->host_start_task, NULL);
+		KUNIT_EXPECT_EQ(test, ctx.set_mode_calls, 2U);
+		KUNIT_EXPECT_EQ(test, ctx.pipe_reset_calls, 1U);
+		KUNIT_EXPECT_FALSE(test, dwc->dis_u3_susphy_quirk);
+		KUNIT_EXPECT_NE(test,
+				dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)) & DWC3_GUSB3PIPECTL_SUSPHY,
+				0U);
+
+		/*
+		 * 4. Device mode leaves the PIPE parked: neither PIPE reset nor
+		 *    dis_u3_susphy_quirk is applied.
+		 */
+		ctx.set_mode_ret = 0;
+		dwc->maximum_speed = USB_SPEED_SUPER_PLUS;
+		KUNIT_EXPECT_EQ(test, dwc3_apple_set_role(appledwc, DWC3_APPLE_DEVICE), 0);
+		KUNIT_EXPECT_EQ(test, ctx.set_mode_calls, 3U);
+		KUNIT_EXPECT_EQ(test, ctx.pipe_reset_calls, 1U);
+		KUNIT_EXPECT_FALSE(test, dwc->dis_u3_susphy_quirk);
+		KUNIT_EXPECT_NE(test,
+				dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)) & DWC3_GUSB3PIPECTL_SUSPHY,
+				0U);
+	}
+
+	/*
+	 * 5. A refused sleep in dwc3_apple_suspend() restores both USB2 and USB3
+	 *    SUSPHY quirks after temporarily enabling SUSPHY for PHY handback.
+	 */
+	appledwc->sleep_in_place = true;
+	appledwc->sleep_restart = true;
+	appledwc->sleep_t6050 = true;
+	dwc->dis_u2_susphy_quirk = true;
+	dwc->dis_u3_susphy_quirk = true;
+	dwc3_enable_susphy(dwc, true);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_suspend(appledwc->dev), -EIO);
+	KUNIT_EXPECT_TRUE(test, ctx.susphy_u2_at_sleep_enter);
+	KUNIT_EXPECT_TRUE(test, ctx.susphy_u3_at_sleep_enter);
+	KUNIT_EXPECT_TRUE(test, dwc->dis_u2_susphy_quirk);
+	KUNIT_EXPECT_TRUE(test, dwc->dis_u3_susphy_quirk);
+	KUNIT_EXPECT_EQ(test,
+			dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)) & DWC3_GUSB2PHYCFG_SUSPHY,
+			0U);
+	KUNIT_EXPECT_EQ(test,
+			dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)) & DWC3_GUSB3PIPECTL_SUSPHY,
+			0U);
+}
+
 static struct kunit_case dwc3_apple_pm_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
 	KUNIT_CASE(dwc3_apple_stale_sleep_stopped_role_test),
 	KUNIT_CASE(dwc3_apple_managed_sleep_phy_wait_test),
+	KUNIT_CASE(dwc3_apple_t8103_usb3_no_u3_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
 #endif
