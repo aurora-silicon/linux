@@ -3378,8 +3378,9 @@ static void apple_clpc_thermal_demand_test(struct kunit *test)
 	clpc->nr_clusters = 1;
 	cpumask_copy(clpc->covered, cpu_possible_mask);
 	cpumask_set_cpu(0, clpc->clusters[0].cpus);
+	clpc->thermal_until = jiffies;
 	apple_clpc_thermal_nb_register(clpc);
-	KUNIT_EXPECT_TRUE(test, clpc->thermal_nb_added);
+	KUNIT_EXPECT_EQ(test, clpc->thermal_nb_added, IS_REACHABLE(CONFIG_MFD_MACSMC));
 
 	/* Balanced, and cool: no limits, and no timed work to look for any. */
 	clpc->power_next = jiffies;
@@ -3440,7 +3441,30 @@ static void apple_clpc_thermal_demand_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, jiffies), 0UL);
 
-	KUNIT_EXPECT_EQ(test, apple_smc_unregister_thermal_notifier(&clpc->thermal_nb), 0);
+	/*
+	 * A board with no other ceiling than this one. A cluster that was off when the request
+	 * came is limited at the next pass after it is back, whoever queued that pass.
+	 */
+	clpc->low_power_khz = 0;
+	clpc->low_power_mw = 0;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_wants_cpuhp(clpc));
+	apple_clpc_test_thermal_policy = NULL;
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX),
+			FREQ_QOS_MAX_DEFAULT_VALUE);
+	atomic_set(&clpc->policy_recreated, 0);
+	apple_clpc_test_thermal_policy = pol;
+	clpc->power_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+	apple_clpc_test_thermal_expire(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX),
+			FREQ_QOS_MAX_DEFAULT_VALUE);
+
+	if (clpc->thermal_nb_added)
+		KUNIT_EXPECT_EQ(test, apple_smc_unregister_thermal_notifier(&clpc->thermal_nb), 0);
 	WRITE_ONCE(clpc->stopped, true);
 	cancel_delayed_work_sync(&clpc->work);
 	cancel_delayed_work_sync(&clpc->idle_work);
