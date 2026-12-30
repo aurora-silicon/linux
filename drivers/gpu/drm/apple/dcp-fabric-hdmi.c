@@ -19,6 +19,7 @@
 #include "dcp-fabric-internal.h"
 #include "dcp-hdmi.h"
 #include "dcp-internal.h"
+#include "iomfb_m4.h"
 
 static void dcp_fabric_hybrid_policy_changed(void);
 static int dcp_fixed_output_select(struct apple_dcp *dcp);
@@ -825,6 +826,143 @@ static void dcp_hdmi_waiting(void *ctx)
 	dcp_typec_hdmi_waits(ctx);
 }
 
+int dcp_t8132_hdmi_phy_set(struct apple_dcp *dcp, bool on)
+{
+	struct typec_altmode alt = { .svid = USB_TYPEC_DP_SID };
+	struct typec_mux_state state = {};
+	int ret;
+
+	if (!dcp->typec_mux)
+		return 0;
+	if (on) {
+		state.alt = &alt;
+		state.mode = TYPEC_DP_STATE_C;
+	} else {
+		state.mode = TYPEC_STATE_SAFE;
+	}
+	ret = typec_mux_set(dcp->typec_mux, &state);
+	if (ret) {
+		dev_err(dcp->dev, "HDMI: PHY %s failed: %d\n", on ? "on" : "off", ret);
+		return ret;
+	}
+	dcp->fixed_phy_active = on;
+	return 0;
+}
+
+static void dcp_t8132_hdmi_disconnect_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (dcp->active_typec_route)
+		return;
+	if (READ_ONCE(dcp->dptxport[0].connected)) {
+		dcp_t8132_hpd_low(dcp, 0);
+		dcp_dptx_disconnect(dcp, 0);
+	}
+	dcp_direct_crossbar_link(dcp, false);
+	if (dcp->fixed_route_selected) {
+		mux_control_deselect(dcp->fixed_xbar);
+		dcp->fixed_route_selected = false;
+	}
+	if (dcp->fixed_phy_active)
+		dcp_t8132_hdmi_phy_set(dcp, false);
+	iomfb_m4_ext_idle_release(dcp);
+}
+
+static void dcp_t8132_hdmi_relink_lost(struct apple_dcp *dcp)
+{
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		iomfb_m4_ext_relink_lost(dcp);
+}
+
+int dcp_t8132_hdmi_connect_locked(struct apple_dcp *dcp)
+{
+	int ret;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (dcp->active_typec_route)
+		return 0;
+	if (READ_ONCE(dcp->dptxport[0].connected))
+		dcp_t8132_hdmi_disconnect_locked(dcp);
+
+	ret = iomfb_m4_ext_idle_wake(dcp);
+	if (ret) {
+		dcp_t8132_hdmi_relink_lost(dcp);
+		return ret;
+	}
+	ret = dcp_t8132_hdmi_phy_set(dcp, true);
+	if (ret) {
+		iomfb_m4_ext_idle_release(dcp);
+		dcp_t8132_hdmi_relink_lost(dcp);
+		return ret;
+	}
+	dcp->connector_type = dcp->fixed_connector_type;
+	ret = dcp_fixed_output_select(dcp);
+	if (ret) {
+		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
+		dcp_t8132_hdmi_disconnect_locked(dcp);
+		dcp_t8132_hdmi_relink_lost(dcp);
+		return ret;
+	}
+	ret = dcp_dptx_connect(dcp, 0);
+	if (ret) {
+		dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
+		dcp_t8132_hdmi_disconnect_locked(dcp);
+		dcp_t8132_hdmi_relink_lost(dcp);
+	}
+	return ret;
+}
+
+int dcp_t8132_hdmi_connect(struct apple_dcp *dcp)
+{
+	if (!dcp_is_t8132_ext(dcp) || !dcp->fixed_phy || !dcp->hdmi_hpd)
+		return 0;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	return dcp_t8132_hdmi_connect_locked(dcp);
+}
+
+void dcp_t8132_hdmi_disconnect(struct apple_dcp *dcp)
+{
+	if (!dcp_is_t8132_ext(dcp) || !dcp->fixed_phy || !dcp->hdmi_hpd)
+		return;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	dcp_t8132_hdmi_disconnect_locked(dcp);
+}
+
+static void dcp_t8132_hdmi_sync(struct apple_dcp *dcp)
+{
+	bool connected;
+
+	if (!dcp_is_t8132_ext(dcp) || !dcp->fixed_phy || !dcp->hdmi_hpd)
+		return;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (dcp->active_typec_route)
+		return;
+	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0;
+	if (connected && !READ_ONCE(dcp->dptxport[0].connected)) {
+		dcp_t8132_hdmi_connect_locked(dcp);
+	} else if (!connected) {
+		if (READ_ONCE(dcp->dptxport[0].connected) ||
+		    dcp->fixed_route_selected || dcp->fixed_phy_active)
+			dcp_t8132_hdmi_disconnect_locked(dcp);
+		dcp_t8132_hdmi_relink_lost(dcp);
+	}
+}
+
+void dcp_t8132_hdmi_sync_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work),
+					     struct apple_dcp, hdmi_sync_wq);
+
+	dcp_t8132_hdmi_sync(dcp);
+}
+
+void dcp_t8132_hdmi_queue_sync(struct apple_dcp *dcp)
+{
+	if (!dcp_is_t8132_ext(dcp) || !dcp->fixed_phy || !dcp->hdmi_hpd)
+		return;
+	mod_delayed_work(system_freezable_wq, &dcp->hdmi_sync_wq, 0);
+}
+
 static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 {
 	struct apple_dcp *dcp = ctx;
@@ -840,6 +978,12 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	else
 		dev_info(dcp->dev, "DP2HDMI HPD irq, connected:%d\n", high);
 	dcp_hdmi_hpd_observed(dcp, high, debounced);
+	if (!high && dcp_is_t8132_ext(dcp) && !dcp->active_typec_route) {
+		if (READ_ONCE(dcp->dptxport[0].connected) ||
+		    dcp->fixed_route_selected || dcp->fixed_phy_active)
+			dcp_t8132_hdmi_disconnect_locked(dcp);
+		dcp_t8132_hdmi_relink_lost(dcp);
+	}
 	if (!high)
 		dcp_ext_idle_kick(dcp);
 }
@@ -860,6 +1004,10 @@ bool dcp_hdmi_connect_fixed(void *ctx)
 	bool was_connected, hpd_dropped;
 	int ret;
 
+	if (dcp_is_t8132_ext(dcp)) {
+		dcp_t8132_hdmi_connect_locked(dcp);
+		return false;
+	}
 	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
 	if (ret) {
 		dcp_hdmi_connect_failed(dcp, ret);

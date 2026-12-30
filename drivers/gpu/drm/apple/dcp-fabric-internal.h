@@ -180,6 +180,7 @@ int dcp_follow_release(struct apple_dcp_typec_route *route);
 bool dcp_follow_owned(struct apple_dcp_typec_route *route);
 int dcp_follow_activate(struct apple_dcp_typec_route *route,
 			struct dcp_typec_follow_slot *slot);
+void dcp_hdmi_give_back_locked(struct apple_dcp *dcp);
 
 /* dcp-fabric-tunnel.c */
 int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
@@ -217,6 +218,9 @@ void dcp_hybrid_work(struct work_struct *work);
 void dcp_typec_hdmi_reclaim_work(struct work_struct *work);
 bool dcp_hdmi_connect_fixed(void *ctx);
 void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq);
+int dcp_t8132_hdmi_phy_set(struct apple_dcp *dcp, bool on);
+int dcp_t8132_hdmi_connect_locked(struct apple_dcp *dcp);
+void dcp_t8132_hdmi_sync_work(struct work_struct *work);
 
 /* dcp-fabric-pm.c */
 void dcp_pmp_work(struct work_struct *work);

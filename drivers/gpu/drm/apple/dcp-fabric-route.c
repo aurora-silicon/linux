@@ -494,12 +494,28 @@ static bool dcp_rebalance_route_selected(void *data)
 	return ctx->owner->selected;
 }
 
+static bool dcp_hdmi_fixed_live(struct apple_dcp *dcp)
+{
+	return dcp->hdmi_hpd && (dcp->active || dcp_is_t8132_ext(dcp)) &&
+	       gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0;
+}
+
+void dcp_hdmi_give_back_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!dcp_hdmi_fixed_live(dcp))
+		return;
+	if (dcp_is_t8132_ext(dcp))
+		dcp_t8132_hdmi_connect_locked(dcp);
+	else
+		dcp_dptx_connect(dcp, 0);
+}
+
 static bool dcp_rebalance_fixed_live(void *data)
 {
 	struct dcp_deactivate_context *ctx = data;
-	struct apple_dcp *dcp = ctx->dcp;
 
-	return dcp->hdmi_hpd && dcp->active && gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	return dcp_hdmi_fixed_live(ctx->dcp);
 }
 
 static void dcp_rebalance_keep_owner(void *data)
@@ -520,7 +536,7 @@ static void dcp_rebalance_connect_fixed(void *data)
 {
 	struct dcp_deactivate_context *ctx = data;
 
-	dcp_dptx_connect(ctx->dcp, 0);
+	dcp_hdmi_give_back_locked(ctx->dcp);
 }
 
 static const struct dcp_fabric_deactivate_ops dcp_rebalance_deactivate_ops = {
@@ -1156,9 +1172,8 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 			port->owner = NULL;
 
 			/* The hybrid went back to a live HDMI display. */
-			if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
-			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
+			if (!READ_ONCE(dcp->hdmi_yielded))
+				dcp_hdmi_give_back_locked(dcp);
 			dcp_typec_pipeline_freed();
 		}
 	}
@@ -1196,9 +1211,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				return ret;
 			port->owner = NULL;
 
-			if (dcp->hdmi_hpd && dcp->active &&
-			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
+			dcp_hdmi_give_back_locked(dcp);
 			dcp_typec_pipeline_freed();
 		} else if (was_counted && dcp_typec_keep_order()) {
 			/* a stream the plan left dark is gone: plan the rest */
@@ -1863,9 +1876,7 @@ static int dcp_typec_follow_move(struct dcp_typec_follow *follow,
 	if (!ret && count == 1) {
 		struct apple_dcp *freed = ctx.slots[0].from->dcp;
 
-		if (freed->hdmi_hpd && freed->active &&
-		    gpiod_get_value_cansleep(freed->hdmi_hpd))
-			dcp_dptx_connect(freed, 0);
+		dcp_hdmi_give_back_locked(freed);
 		dcp_typec_route_waiting();
 	}
 	kfree(ctx.slots[0].modes);

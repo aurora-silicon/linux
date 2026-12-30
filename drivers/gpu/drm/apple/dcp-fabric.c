@@ -521,6 +521,8 @@ static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
 		}
 		fixed_deselected = true;
 	}
+	if (dcp_is_t8132_ext(dcp) && dcp->fixed_phy_active)
+		dcp_t8132_hdmi_phy_set(dcp, false);
 
 	/*
 	 * A pipeline reserved as the peer of a display that has not paired
@@ -813,7 +815,8 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 
 			if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 				WRITE_ONCE(dcp->xbar, dcp->fixed_xbar);
-			if (dcp->fixed_xbar && !dcp->fixed_route_selected) {
+			if (dcp->fixed_xbar && !dcp->fixed_route_selected &&
+			    !dcp_is_t8132_ext(dcp)) {
 				ret = mux_control_select(dcp->fixed_xbar,
 							 dcp->fixed_mux_index);
 				if (ret)
@@ -857,6 +860,7 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	dcp->hdmi_presence_prev = DCP_FABRIC_ABSENT;
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_hdmi_settle_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, dcp_hdmi_recheck_work);
+	INIT_DELAYED_WORK(&dcp->hdmi_sync_wq, dcp_t8132_hdmi_sync_work);
 	INIT_WORK(&dcp->hdmi_reclaim_wq, dcp_typec_hdmi_reclaim_work);
 	mutex_init(&dcp->hdmi_converter_lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
@@ -864,6 +868,7 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_peer_recall_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
+	disable_delayed_work(&dcp->hdmi_sync_wq);
 	disable_work(&dcp->hdmi_reclaim_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);

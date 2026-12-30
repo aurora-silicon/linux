@@ -1464,9 +1464,7 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		WRITE_ONCE(dcp->sleep_v27_torn, true);
 		dev_info(dcp->dev, "tunnel display released for the sleep\n");
 	}
-	if (dcp->hdmi_hpd && dcp->active &&
-	    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-		dcp_dptx_connect(dcp, 0);
+	dcp_hdmi_give_back_locked(dcp);
 	dcp_typec_pipeline_freed();
 	return 0;
 }

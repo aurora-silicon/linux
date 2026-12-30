@@ -1972,6 +1972,7 @@ struct apple_dcp {
 	struct apple_dcp_typec_route *active_typec_route;
 	u32 nr_typec_routes;
 	bool fixed_phy_managed_by_typec;
+	bool fixed_phy_active;
 	bool typec_cable_connected;
 	/*
 	 * A direct DP-alt display that waits for the DRM device to register takes
@@ -2248,6 +2249,7 @@ struct apple_dcp {
 	bool hdmi_edge_seen;
 	struct delayed_work hdmi_settle_wq;
 	struct delayed_work hdmi_recheck_wq;
+	struct delayed_work hdmi_sync_wq;
 	struct work_struct hdmi_reclaim_wq;
 	/* The DP-to-HDMI converter is powered down while no display is attached. */
 	struct mutex hdmi_converter_lock;
