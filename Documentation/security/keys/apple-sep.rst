@@ -107,3 +107,55 @@ payload handling are in :file:`drivers/soc/apple/trusted_shim.c` and
 selection, and identity-bag recovery are in
 :file:`drivers/soc/apple/refkey.rs`; host identity persistence is in
 :file:`drivers/soc/apple/keybag.rs` and :file:`drivers/soc/apple/store_shim.c`.
+
+Native SEP Measured-Boot Policy Sealing (``/dev/sep-attest``)
+=============================================================
+
+In addition to the kernel ``trusted`` keyring source, :file:`/dev/sep-attest`
+provides native Apple SEP measured-boot policy sealing for userspace full-disk
+encryption tools (such as :file:`tools/aurora-sep/luks/aurora-sep-luks`) via
+root-only ioctls in :file:`include/uapi/linux/apple_sep_attest.h`:
+
+* ``ATTEST_POLICY_INFO_CMD``: reports policy ABI version, available measurement
+  banks, locked Aura SEP CSR handoff state, enforcing verified-boot chain
+  status (``/chosen/aurora,boot-security``), cached ``pnon`` LocalPolicy nonce
+  digest, OS install UUID, and locked CSR digest.
+* ``ATTEST_POLICY_SEAL_CMD``: binds a 16-to-64-byte secret (caller-supplied or
+  kernel-generated with ``SEP_POLICY_FLAG_GEN_RANDOM``) inside an authenticated
+  ``AURSEPP1`` envelope carrying the canonical SHA-384 digest over the selected
+  banks (``AURMBL01`` event types ``1..=9``, locked ``CSR_FINAL``, ``pnon``
+  ``LOCAL_POLICY``, and ``OS_UUID``), optional enforcing-chain requirement, and
+  optional HMAC-SHA256 PIN tag, ECIES-encrypted under the Mac's SEP machine
+  reference key (``oecd``). Supports ``SEP_POLICY_FLAG_EXPLICIT_DIGEST`` for
+  pre-sealing predicted upgrades. All requested banks must be present on
+  this boot, including when supplying a predicted digest. A kernel event
+  identifies the payload measured by Stage 2, which can be U-Boot.
+* ``ATTEST_POLICY_UNSEAL_CMD``: decrypts the ``AURSEPP1`` envelope inside the
+  SEP silicon (works read-only in early initrd with ``keystore_only=1|2`` and
+  zero xART writes) and fails closed unless the per-boot unseal latch is still
+  open (``-EKEYREVOKED`` once latched), the Aura CSR handoff is active and
+  locked, the live canonical policy digest matches in constant time, any
+  sealed enforcing-chain and OS UUID requirements hold, and any sealed PIN
+  authentication tag matches in constant time. An absent event bank
+  fails with ``-EINVAL`` even if a token was sealed against an older log.
+* ``ATTEST_POLICY_LOCK_UNSEAL_CMD``: engages a one-way per-boot latch that
+  disables ``ATTEST_POLICY_UNSEAL_CMD`` (returning ``-EKEYREVOKED`` before
+  invoking the SEP) until the kernel restarts. Initramfs hooks call this
+  immediately after unlocking the root volume (or falling back to passphrase),
+  and before any emergency shell or failing exit, so an interactive initramfs
+  shell or any later userspace cannot unseal the root secret without a
+  passphrase or recovery key. ``ATTEST_POLICY_SEAL_CMD`` remains available so
+  ``enroll`` and ``reseal`` still work on a running system with passphrase or
+  recovery-key authorization.
+* ``ATTEST_POLICY_UNSEAL_STATE_CMD``: reads a ``__u32`` indicating whether the
+  one-way unseal latch is currently open (``0``) or locked until reboot (``1``).
+
+The kernel checks the tag in software. Callers that require a PIN as an
+independent factor must also derive the keyslot passphrase from the PIN
+and the unsealed secret, as ``aurora-sep-luks`` does.
+
+No ``TPM2_Quote``, ``TPM2_Certify``, EK/AIK quote commands, or emulated TPM
+device nodes exist on ``/dev/sep-attest``. Remote hardware attestation uses
+``ATTEST_OSKA_DAK_CMD`` together with ``ATTEST_MBL_READ_CMD``. Policy sealing
+is implemented in :file:`drivers/soc/apple/policy_seal.rs` and dispatched by
+:file:`drivers/soc/apple/attest.rs`.

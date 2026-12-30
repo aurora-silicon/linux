@@ -190,6 +190,39 @@ Install the initramfs hooks with:
 sudo make install install-initrd
 ```
 
+## Native SEP Verified-Boot Autounlock
+
+Both FileVault SEP ANS volumes and standard Software LUKS2 volumes can enroll
+a native Apple SEP measured-boot policy token (`"aurora-sep-verified"`) backed
+by `/dev/sep-attest` (`ATTEST_POLICY_{INFO,SEAL,UNSEAL}_CMD`) — with zero GL2
+fTPM dependency and zero emulated TPM2 quotes:
+
+```sh
+# Inspect live SEP measured-boot state and volume tokens
+sudo aurora-sep-luks policy-status /dev/nvme0n1p7
+
+# Enroll native SEP verified-boot autounlock + offline 256-bit recovery key
+sudo aurora-sep-luks enroll --require-enforcing --recovery-key /dev/nvme0n1p7
+
+# Safe non-quote TPM2 PCR aliases (0, 2, 4, 7, 9, 12) + optional PIN factor
+sudo aurora-sep-luks enroll --pcrs 0+2+4+7+9+12 --pin /dev/nvme0n1p7
+
+# Only on a direct Linux boot measuring both files, pre-seal the upgrade
+sudo aurora-sep-luks reseal --predict-kernel /boot/vmlinuz-new \
+    --predict-initramfs /boot/initramfs-new.img /dev/nvme0n1p7
+sudo aurora-sep-luks reseal --prune-stale /dev/nvme0n1p7
+```
+
+Inspect the measured events first. On a U-Boot handoff the `kernel` event
+may cover U-Boot alone. Later Linux, initramfs and command-line changes
+can leave this log unchanged. Explicit banks must be present. Defaults
+warn about omissions. A PIN-protected `reseal` requires the current PIN
+unless you explicitly add a PIN-free slot with `--drop-pin`.
+
+See [VERIFIED-BOOT.md](VERIFIED-BOOT.md) for the complete architecture,
+safe non-quote TPM2-to-SEP translation matrix, explicit non-quote exclusions,
+initramfs setup (`aurora.sep.ans.*` and `aurora.sep.luks.*`), and threat model.
+
 ## On-disk format
 
 The header is LUKS2 with two additions.

@@ -68,9 +68,14 @@ int secret_from_passphrase(struct crypt_device *cd, const struct passphrase *pas
 int get_secret(struct crypt_device *cd, const char *key_file, uint8_t *secret);
 int get_volume_key(struct crypt_device *cd, const char *key_file,
 		   uint8_t *vk, size_t *vk_len, struct passphrase *used_pass);
+int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
+			const char *pin_file, bool allow_policy,
+			bool no_fallback, uint8_t *vk, size_t *vk_len,
+			struct passphrase *used_pass);
 
 struct fd_path fd_path(int fd);
 int claim_disk(const char *path, int mode, struct disk *disk);
+int open_disk_shared(const char *path, int mode, struct disk *disk);
 bool check_disk(const char *path, const struct disk *disk);
 bool check_partition(const char *path, int fd, const struct disk *disk);
 bool check_apfs(const char *path, int fd);

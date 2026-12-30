@@ -533,12 +533,13 @@ impl SepData {
     }
 
     pub(crate) fn run_pnon_digest(&self) {
+        let _init = self.pnon_init_lock.lock();
         if self.shutting_down.load(Relaxed) {
             return;
         }
         // Once per probe: the digest changes only when the policy is
         // replaced, which needs a reboot.
-        if self.pnon_done.load(Relaxed) {
+        if self.pnon_done.load(Acquire) {
             return;
         }
         let Some(sizes) = self.pnon_offered() else {
@@ -549,7 +550,7 @@ impl SepData {
                     self.pnon_layout.load(Relaxed)
                 );
             }
-            self.pnon_done.store(true, Relaxed);
+            self.pnon_done.store(true, Release);
             diag::pnon(diag::Pnon::Absent, None);
             return;
         };
@@ -562,13 +563,13 @@ impl SepData {
                 "pnon: out-of-line buffer registration failed ({:?})\n",
                 e
             );
-            self.pnon_done.store(true, Relaxed);
+            self.pnon_done.store(true, Release);
             diag::pnon(diag::Pnon::Failed, None);
             return;
         }
-        self.pnon_done.store(true, Relaxed);
         match self.pnon_read_digest() {
             Ok(Outcome::Digest(digest)) => {
+                *self.pnon_digest.lock() = Some(digest);
                 diag::pnon(diag::Pnon::Read, Some(&digest));
                 dev_dbg!(self.dev, "pnon: read the LocalPolicy nonce digest\n");
             }
@@ -585,6 +586,25 @@ impl SepData {
                 dev_dbg!(self.dev, "pnon: digest read not sent ({:?})\n", e);
             }
         }
+        self.pnon_done.store(true, Release);
+    }
+
+    /// Returns the cached 48-byte blessed LocalPolicy nonce digest, running
+    /// the one-shot read synchronously if bring-up reached `PHASE_READY`
+    /// before the background work item finished.
+    pub(crate) fn cached_pnon_digest(&self) -> Option<[u8; DIGEST_LEN]> {
+        if let Some(digest) = *self.pnon_digest.lock() {
+            return Some(digest);
+        }
+        if !self.pnon_done.load(Acquire)
+            && !self.shutting_down.load(Relaxed)
+            && !self.suspending.load(Relaxed)
+            && !self.sep_unusable.load(Relaxed)
+            && self.phase.load(Acquire) == PHASE_READY
+        {
+            self.run_pnon_digest();
+        }
+        *self.pnon_digest.lock()
     }
 
     fn pnon_read_digest(&self) -> Result<Outcome> {

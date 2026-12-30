@@ -11,6 +11,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <linux/apple-sep-ans.h>
+#include <linux/apple_sep_attest.h>
+
+struct crypt_device;
 
 struct disk {
 	uint64_t bytes;
@@ -33,6 +36,22 @@ int ans_create(struct apple_sep_ans_key *key);
 int ans_verify(const struct apple_sep_ans_key *key);
 int ans_load(const struct apple_sep_ans_load *load);
 
+/* Native SEP measured-boot attestation and policy sealing (/dev/sep-attest). */
+int sep_attest_info(struct sep_attest_info *info);
+int sep_attest_mbl_read(uint8_t *buf, size_t cap, size_t *out_len);
+int sep_policy_info(struct sep_attest_policy_info *info);
+int sep_policy_seal(struct sep_attest_policy_seal *req);
+int sep_policy_unseal(struct sep_attest_policy_unseal *req);
+int sep_policy_lock_unseal(void);
+int sep_policy_unseal_locked(bool *locked);
+
+/* Activate a standard Software LUKS2 mapping using an unlocked volume key. */
+int sw_map_activate(struct crypt_device *cd, const char *name,
+		    const uint8_t *vk, size_t vk_len,
+		    bool readonly, bool discards);
+
+/* Open @path (with O_EXCL iff @exclusive) and query its disk geometry; returns fd >= 0 or -errno. */
+int disk_open(const char *path, int mode, bool exclusive, struct disk *disk);
 /* Size and number of the block device open at @fd. */
 int disk_get(int fd, struct disk *disk);
 /* Whether its controller takes enclave keys for 4096-byte units; -ENOTSUP. */

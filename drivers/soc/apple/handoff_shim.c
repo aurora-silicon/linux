@@ -7,6 +7,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
 
@@ -204,4 +205,35 @@ void sep_handoff_unpublish(struct device *dev)
 		device_remove_file(dev, &dev_attr_handoff_active);
 	/* Group removal drains the binary file too, before Rust frees the log. */
 	sep_handoff_clear();
+}
+
+static const char *sep_bs_prop_str(struct device_node *np, const char *name)
+{
+	const char *s;
+
+	return of_property_read_string(np, name, &s) ? "" : s;
+}
+
+/*
+ * True only when /chosen/aurora,boot-security records state == "verified" and
+ * an enforcing Stage 1 explicitly verified Stage 2, matching
+ * aurora-boot-security.c's effective_state() without module-order coupling.
+ */
+bool sep_boot_security_enforcing(void)
+{
+	struct device_node *rec __free(device_node) =
+		of_find_node_by_path("/chosen/aurora,boot-security");
+
+	if (!rec || !of_device_is_compatible(rec, "aurora,boot-security-v1"))
+		return false;
+	if (strcmp(sep_bs_prop_str(rec, "state"), "verified"))
+		return false;
+
+	for_each_child_of_node_scoped(rec, m) {
+		if (!strcmp(sep_bs_prop_str(m, "stage"), "stage1") &&
+		    !strcmp(sep_bs_prop_str(m, "policy"), "enforce") &&
+		    !strcmp(sep_bs_prop_str(m, "verdict"), "verified"))
+			return true;
+	}
+	return false;
 }
