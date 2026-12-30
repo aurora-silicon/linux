@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* cfg80211 driver for the Apple N1 Alpha Wi-Fi ACIPC transport. */
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
@@ -2657,6 +2658,15 @@ static int connect_state_check(bool stopping, bool configured, bool connecting,
 	return 0;
 }
 
+/* cfg80211 waits for the result of a join: tell it that there is none. */
+static void report_connect_timeout(struct centauri_wifi *wifi)
+{
+	KUNIT_STATIC_STUB_REDIRECT(report_connect_timeout, wifi);
+	cfg80211_connect_timeout(wifi->netdev, wifi->bssid, wifi->request_ie,
+				 wifi->request_ie_size, GFP_KERNEL,
+				 NL80211_TIMEOUT_UNSPECIFIED);
+}
+
 static void cancel_connect_locked(struct centauri_wifi *wifi)
 {
 	bool roam;
@@ -2669,9 +2679,7 @@ static void cancel_connect_locked(struct centauri_wifi *wifi)
 	WRITE_ONCE(wifi->connected, false);
 	wifi->mic_failure_pending = 0;
 	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
-	cfg80211_connect_timeout(wifi->netdev, wifi->bssid, wifi->request_ie,
-				 wifi->request_ie_size, GFP_KERNEL,
-				 NL80211_TIMEOUT_UNSPECIFIED);
+	report_connect_timeout(wifi);
 	if (connect_needs_disconnect(roam, WLAN_STATUS_UNSPECIFIED_FAILURE)) {
 		netif_carrier_off(wifi->netdev);
 		cfg80211_disconnected(wifi->netdev, WLAN_REASON_DEAUTH_LEAVING,
@@ -3385,10 +3393,7 @@ static void connect_worker(struct work_struct *work)
 		"Wi-Fi authentication result: rc=%d command_status=%u event_status=%u complete_event=%d\n",
 		ret, command_status, wifi->connect_status, wifi->connect_event);
 	if (ret == -ECANCELED || ret == -ETIMEDOUT)
-		cfg80211_connect_timeout(wifi->netdev, wifi->bssid,
-					 wifi->request_ie,
-					 wifi->request_ie_size, GFP_KERNEL,
-					 NL80211_TIMEOUT_UNSPECIFIED);
+		report_connect_timeout(wifi);
 	else
 		cfg80211_connect_bss(wifi->netdev, wifi->bssid,
 				     status == WLAN_STATUS_SUCCESS ?
@@ -6035,6 +6040,16 @@ int centauri_wifi_resume(struct centauri *c)
 		return 0;
 	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 	mutex_lock(&wifi->lock);
+	/*
+	 * A wake failed earlier, and this sleep was not announced to Alpha any
+	 * more (alpha_suspend_stopped()). It stays stopped and paused, and
+	 * pm_failed stays set for the next sleep: Alpha's registers alone may
+	 * look as if it was running.
+	 */
+	if (wifi->pm_failed && !wifi->host_sleep_sent && !wifi->transport_sleep_sent) {
+		mutex_unlock(&wifi->lock);
+		return 0;
+	}
 	ret = alpha_resume_locked(wifi);
 #ifdef CONFIG_PM
 	if (wifi->wowlan_sleep && !ret) {
@@ -6281,13 +6296,19 @@ void centauri_wifi_index_write(struct centauri_wifi *wifi, unsigned int array,
 	index_write(wifi, array, index, value);
 }
 
-/* Stop the host's own users of Alpha. Drops wifi->lock while their works finish. */
-static void alpha_pause_host(struct centauri_wifi *wifi)
+/* From here on only the sleep and wake requests are sent to Alpha. */
+static void alpha_pause_transport(struct centauri_wifi *wifi)
 {
 	lockdep_assert_held(&wifi->lock);
 	mutex_lock(&wifi->fwlog_lock);
 	WRITE_ONCE(wifi->transport_paused, true);
 	mutex_unlock(&wifi->fwlog_lock);
+}
+
+/* Stop the host's own users of Alpha. Drops wifi->lock while their works finish. */
+static void alpha_pause_host(struct centauri_wifi *wifi)
+{
+	alpha_pause_transport(wifi);
 	mutex_unlock(&wifi->lock);
 	netif_tx_disable(wifi->netdev);
 	cancel_work_sync(&wifi->scan_work);
@@ -6296,6 +6317,30 @@ static void alpha_pause_host(struct centauri_wifi *wifi)
 	cancel_delayed_work_sync(&wifi->ps_work);
 	atomic_set(&wifi->ps_pending, 0);
 	mutex_lock(&wifi->lock);
+}
+
+/*
+ * Get ready to sleep with an Alpha that stopped for good. There is no firmware to prepare: only
+ * the host side stops, and nothing is sent.
+ */
+static void alpha_suspend_stopped(struct centauri_wifi *wifi)
+{
+	/* A join may still be queued, or wait for a result that will not come. */
+	WRITE_ONCE(wifi->connect_abort, true);
+	mutex_lock(&wifi->lock);
+	alpha_pause_transport(wifi);
+	mutex_unlock(&wifi->lock);
+	centauri_awdl_suspend(wifi->awdl);
+	cancel_scan(wifi);
+	mutex_lock(&wifi->lock);
+	wifi->wowlan_armed = false;
+	wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
+	alpha_pause_host(wifi);
+	cancel_connect_locked(wifi);
+	/* Left over from an earlier sleep whose wake failed. No wake can succeed any more. */
+	wifi->host_sleep_sent = false;
+	wifi->transport_sleep_sent = false;
+	mutex_unlock(&wifi->lock);
 }
 
 static int centauri_wifi_suspend_alpha(struct centauri *c)
@@ -6309,18 +6354,11 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	int ret, restore;
 
 	/*
-	 * Alpha stopped and no restart will follow: there is no firmware to
-	 * prepare, and refusing would keep the machine awake until the driver
-	 * is reloaded. Only the host side has to stop.
+	 * Alpha stopped and no restart will follow. Refusing would keep the
+	 * machine awake until the driver is reloaded.
 	 */
 	if (centauri_wifi_stalled(c) && !centauri_can_restart(c)) {
-		centauri_awdl_suspend(wifi->awdl);
-		cancel_scan(wifi);
-		mutex_lock(&wifi->lock);
-		wifi->wowlan_armed = false;
-		wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
-		alpha_pause_host(wifi);
-		mutex_unlock(&wifi->lock);
+		alpha_suspend_stopped(wifi);
 		return 0;
 	}
 

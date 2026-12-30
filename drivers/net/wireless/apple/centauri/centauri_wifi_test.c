@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by centauri_wifi.c to exercise the statistics reply handler. */
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/if_arp.h>
 #include <linux/vmalloc.h>
@@ -157,9 +158,14 @@ static void centauri_suspend_precheck_unwedged_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, f->c->recover_deferred);
 }
 
-/* A sleep with a firmware that stays stopped goes ahead without a handshake, and wakes. */
+/*
+ * A sleep with a firmware that stays stopped goes ahead without a handshake, and wakes. If an
+ * earlier wake failed, that is still known afterwards and the transport is still paused.
+ */
 static void centauri_expect_stopped_sleep(struct kunit *test, struct centauri_pm_fixture *f)
 {
+	bool wake_failed = f->wifi->pm_failed;
+
 	KUNIT_EXPECT_TRUE(test, centauri_wifi_stalled(f->c));
 	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), 0);
 	KUNIT_EXPECT_TRUE(test, f->wifi->transport_paused);
@@ -169,7 +175,8 @@ static void centauri_expect_stopped_sleep(struct kunit *test, struct centauri_pm
 	KUNIT_EXPECT_FALSE(test, f->c->recover_deferred);
 
 	KUNIT_EXPECT_EQ(test, centauri_wifi_resume(f->c), 0);
-	KUNIT_EXPECT_FALSE(test, f->wifi->transport_paused);
+	KUNIT_EXPECT_EQ(test, f->wifi->transport_paused, wake_failed);
+	KUNIT_EXPECT_EQ(test, f->wifi->pm_failed, wake_failed);
 	KUNIT_EXPECT_FALSE(test, f->c->recover_deferred);
 }
 
@@ -186,11 +193,6 @@ static void centauri_suspend_after_restart_limit_test(struct kunit *test)
 	centauri_expect_stopped_sleep(test, f);
 	centauri_expect_stopped_sleep(test, f);
 
-	/* The last wake failed, which left the transport paused. */
-	f->wifi->pm_failed = true;
-	f->wifi->transport_paused = true;
-	centauri_expect_stopped_sleep(test, f);
-
 	/* Alpha still in its running stage, but it no longer takes commands. */
 	f->bar[2] = 2;
 	put_unaligned_le16(1, f->context + 2);
@@ -202,6 +204,94 @@ static void centauri_suspend_after_restart_limit_test(struct kunit *test)
 	f->bar[2] = 3;
 	put_unaligned_le16(0, f->context + 2);
 	centauri_expect_stopped_sleep(test, f);
+}
+
+/*
+ * A failed wake leaves its requests noted as sent. No later wake repeats them for a firmware that
+ * stays stopped, even if Alpha's registers and command ring look as if it was running.
+ */
+static void centauri_suspend_after_failed_wake_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	unsigned int i;
+
+	f->wifi->configured = true;
+	f->wifi->host_sleep_sent = true;
+	f->wifi->transport_sleep_sent = true;
+	f->wifi->transport_paused = true;
+	f->bar[2] = 0;
+	f->bar[3] = 2;
+	f->c->recover_gave_up = true;
+	KUNIT_ASSERT_NE(test, centauri_wifi_resume(f->c), 0);
+	KUNIT_ASSERT_TRUE(test, f->wifi->pm_failed);
+	KUNIT_ASSERT_TRUE(test, f->wifi->transport_sleep_sent);
+	KUNIT_ASSERT_TRUE(test, f->wifi->host_sleep_sent);
+
+	f->bar[2] = 2;
+	f->bar[0x1024 / 4] = 0xa5;
+	for (i = 0; i < 2; i++) {
+		centauri_expect_stopped_sleep(test, f);
+		KUNIT_EXPECT_TRUE(test, f->wifi->pm_failed);
+		KUNIT_EXPECT_TRUE(test, f->wifi->transport_paused);
+		/* Neither an ACIPC request nor a command. */
+		KUNIT_EXPECT_EQ(test, f->bar[0x1024 / 4], 0xa5U);
+		KUNIT_EXPECT_EQ(test, f->wifi->sequence, 0);
+	}
+}
+
+struct centauri_test_blocker {
+	struct work_struct work;
+	struct completion go;
+};
+
+static void centauri_test_block(struct work_struct *work)
+{
+	wait_for_completion(&container_of(work, struct centauri_test_blocker, work)->go);
+}
+
+static unsigned int centauri_test_connect_timeouts;
+
+static void centauri_test_connect_timeout(struct centauri_wifi *wifi)
+{
+	centauri_test_connect_timeouts++;
+}
+
+/* A join still queued for the stopped firmware is called off, and cfg80211 is told. */
+static void centauri_suspend_stopped_connect_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	struct centauri_wifi *wifi = f->wifi;
+	struct centauri_test_blocker *blocker;
+	struct workqueue_struct *wq;
+
+	blocker = kunit_kzalloc(test, sizeof(*blocker), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, blocker);
+	INIT_WORK(&blocker->work, centauri_test_block);
+	init_completion(&blocker->go);
+	wq = alloc_ordered_workqueue("centauri-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, wq);
+	kunit_activate_static_stub(test, report_connect_timeout, centauri_test_connect_timeout);
+	centauri_test_connect_timeouts = 0;
+
+	wifi->configured = true;
+	f->bar[2] = 3;
+	f->c->recover_gave_up = true;
+	wifi->connecting = true;
+	memset(wifi->connect_payload, 0xa5, sizeof(wifi->connect_payload));
+	queue_work(wq, &blocker->work);
+	queue_work(wq, &wifi->connect_work);
+
+	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f->c), 0);
+	KUNIT_EXPECT_FALSE(test, work_pending(&wifi->connect_work));
+	KUNIT_EXPECT_TRUE(test, wifi->connect_abort);
+	KUNIT_EXPECT_FALSE(test, wifi->connecting);
+	KUNIT_EXPECT_EQ(test, centauri_test_connect_timeouts, 1U);
+	KUNIT_EXPECT_NULL(test, memchr_inv(wifi->connect_payload, 0,
+					   sizeof(wifi->connect_payload)));
+
+	cancel_work_sync(&wifi->connect_work);
+	complete(&blocker->go);
+	destroy_workqueue(wq);
 }
 
 static void centauri_suspend_host_power_fail_unwind_test(struct kunit *test)
@@ -1756,6 +1846,8 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_deauth_request_check_test),
 	KUNIT_CASE(centauri_suspend_precheck_unwedged_test),
 	KUNIT_CASE(centauri_suspend_after_restart_limit_test),
+	KUNIT_CASE(centauri_suspend_after_failed_wake_test),
+	KUNIT_CASE(centauri_suspend_stopped_connect_test),
 	KUNIT_CASE(centauri_suspend_host_power_fail_unwind_test),
 #ifdef CONFIG_PM
 	KUNIT_CASE(centauri_wowlan_preflight_test),
