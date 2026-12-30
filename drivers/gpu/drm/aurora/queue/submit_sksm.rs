@@ -166,7 +166,8 @@ impl Queue {
         let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
         rollback.commit();
         let (wn_held, wn_kicks) = wn_turn.commit(
-            comp_slot, stamp_val, sc.ctx.cpu(), prep_rgen, cmd.has_timestamps, COMPUTE_WN_KICKS,
+            comp_slot, stamp_val, sc.ctx.cpu(), sc.ctx.va(), prep_rgen, cmd.has_timestamps,
+            COMPUTE_WN_KICKS,
         );
         let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
         compute_wn[comp_ch].open = Some(wn_held);
@@ -735,7 +736,8 @@ impl Queue {
         sr.tvb_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         let (wn_held, wn_kicks) = wn_turn.commit(
-            rend_slot, stamp_val, sr.ctx.cpu(), prep_rgen, cmd.has_timestamps, RENDER_WN_KICKS,
+            rend_slot, stamp_val, sr.ctx.cpu(), sr.ctx.va(), prep_rgen, cmd.has_timestamps,
+            RENDER_WN_KICKS,
         );
         let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
         render_wn[rend_pair].open = Some(wn_held);
@@ -1307,6 +1309,10 @@ impl Queue {
             let invalidate = m5_render_ksm_invalidate(sr.registered, prio);
             if m5_pair_busy && !configure && !g17d {
                 db.flush();
+                // `sksm_try_advance_m5_render_pair` pokes KSM hardware immediately even when
+                // `db` had no pending doorbells or falls back to the work ring; record a ring
+                // so `kick_core` closes all open `SharedWn`s after this submit.
+                db.note_hw_ring();
                 // SAFETY: `fs_support` & `ta_support` cover `SKSM_SUPPORT_STAMP_OFF`.
                 let (fs_sp, ta_sp) = unsafe {
                     (
