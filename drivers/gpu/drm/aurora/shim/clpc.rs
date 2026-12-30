@@ -265,6 +265,7 @@ mod macsmc_ffi {
             permille: c_uint,
             min_step_rpm: c_uint,
         ) -> c_int;
+        fn macsmc_hwmon_fans_managed(dev: *mut bindings::device) -> bool;
     }
 
     #[inline]
@@ -275,6 +276,12 @@ mod macsmc_ffi {
     ) -> i32 {
         // SAFETY: `dev` is a locked bound `macsmc-hwmon` device.
         unsafe { macsmc_hwmon_fans_request(dev, permille, min_step_rpm) }
+    }
+
+    #[inline]
+    pub(super) fn fans_managed(dev: *mut bindings::device) -> bool {
+        // SAFETY: `dev` is a locked bound `macsmc-hwmon` device.
+        unsafe { macsmc_hwmon_fans_managed(dev) }
     }
 }
 
@@ -292,6 +299,11 @@ mod macsmc_ffi {
         _min_step_rpm: u32,
     ) -> i32 {
         -(bindings::ENODEV as i32)
+    }
+
+    #[inline]
+    pub(super) fn fans_managed(_dev: *mut bindings::device) -> bool {
+        false
     }
 }
 
@@ -1521,6 +1533,13 @@ pub(crate) fn fans_request(dev: *mut bindings::device, permille: u32, min_step_r
     } else {
         macsmc_ffi::fans_request(dev, permille, min_step_rpm)
     }
+}
+
+pub(crate) fn fans_managed() -> bool {
+    let Some(hwmon) = MacsmcHwmonGuard::acquire() else {
+        return false;
+    };
+    macsmc_ffi::fans_managed(hwmon.0)
 }
 
 #[cfg(CONFIG_CPU_FREQ)]
