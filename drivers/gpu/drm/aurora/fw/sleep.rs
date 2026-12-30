@@ -352,6 +352,7 @@ impl Firmware {
         let store = self.init_store.lock();
         let owned = store.as_ref().ok_or(ENODEV)?;
         let bundle_obj = owned.bundle_idx.and_then(|i| owned._objs.get(i)).ok_or(ENODEV)?;
+        let sksm_rings_obj = owned.sksm_rings_idx.and_then(|i| owned._objs.get(i));
         let rings = [
             owned.comp_ring0_idx.and_then(|i| owned._objs.get(i)).ok_or(ENODEV)?,
             owned.comp_ring1_idx.and_then(|i| owned._objs.get(i)).ok_or(ENODEV)?,
@@ -359,7 +360,13 @@ impl Firmware {
         let is_c26 = self.spec.is_common26_graph();
         if !is_c26 && rings.map(|r| r.lower_va) != initdata::LOW_COMPLETION_RINGS { return Err(EIO); }
         let (bundle, completion) = sksm_ring_ptes(self.spec);
-        let upper = [(bundle_obj, bundle), (rings[0], completion), (rings[1], completion)];
+        let work_rings = sksm_work_ring_pte(self.spec);
+        let upper = [
+            Some((bundle_obj, bundle)),
+            sksm_rings_obj.map(|o| (o, work_rings)),
+            Some((rings[0], completion)),
+            Some((rings[1], completion)),
+        ];
         let unmap = || {
             if is_c26 {
                 self.uat.unmap_lower_fw_ranges(&[(
@@ -369,7 +376,7 @@ impl Firmware {
             } else {
                 self.uat.unmap_lower_fw_ranges(&rings.map(|r| (r.lower_va, r.size as u64)));
             }
-            for (obj, _) in upper {
+            for (obj, _) in upper.into_iter().flatten() {
                 self.uat.unmap_kernel_fw_range(
                     obj.gpu_va.wrapping_sub(self.spec.ttb1_base), obj.size as u64,
                 );
@@ -381,7 +388,7 @@ impl Firmware {
             return Ok(());
         }
         // PublishedRoots is already adopted. Cold adoption would clear live L1 entries.
-        for (obj, attrs) in upper {
+        for (obj, attrs) in upper.into_iter().flatten() {
             let va = obj.gpu_va.wrapping_sub(self.spec.ttb1_base);
             self.uat.map_kernel_fw_pages(va, &obj.pages, attrs).inspect_err(|_| unmap())?;
         }

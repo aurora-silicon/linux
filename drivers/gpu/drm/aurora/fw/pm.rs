@@ -491,6 +491,14 @@ pub(crate) const fn sksm_ring_ptes(spec: &ChipSpec) -> (u64, u64) {
     } else { (PTE_FW_CACHED_RW, PTE_FW_CACHED_RW) }
 }
 
+pub(crate) const fn sksm_work_ring_pte(spec: &ChipSpec) -> u64 {
+    if spec.is_sksm_v26b123() || spec.is_m5_family() {
+        PTE_FW_SHARED_RW
+    } else {
+        PTE_FW_CACHED_RW
+    }
+}
+
 /// PMGR automatic PM on the GFX domain, for a firmware that gates the GPU through it
 /// ([`PoweredAccess::AutoPmHold`]).
 pub(crate) struct ClassicAutoPm {

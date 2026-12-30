@@ -189,6 +189,40 @@ pub(crate) const fn sksm_compute_cfg_identity_update(
     }
 }
 
+/// Compute work-slot `first` and updated `started` ring mask for `prio`.
+/// M5 tracks only the active priority ring so switching `prio A -> B -> A`
+/// re-signals activation on return to `A`; older SKSM keeps the visited set.
+#[inline]
+pub(crate) const fn sksm_work_ring_activation(started: u8, prio: u8, is_m5: bool) -> (bool, u8) {
+    let ring = 1u8 << (prio & 3);
+    let first = (started & ring) == 0;
+    let next = if is_m5 { ring } else { started | ring };
+    (first, next)
+}
+
+/// Whether an M5 compute host-port transaction must rewrite the KSM queue
+/// configuration before advancing.
+#[inline]
+pub(crate) const fn m5_compute_ksm_configure(
+    is_first: bool, sleep_reconfig: bool, work_first: bool, registered: Option<u8>, prio: u8,
+) -> bool {
+    let matches = match registered {
+        Some(p) => p == prio,
+        None => false,
+    };
+    is_first || sleep_reconfig || work_first || !matches
+}
+
+/// Whether an M5 render pair KSM configuration rewrite must invalidate a
+/// prior priority registration (`0x21080`/`0x21078`) before programming `prio`.
+#[inline]
+pub(crate) const fn m5_render_ksm_invalidate(registered: Option<u8>, prio: u8) -> bool {
+    match registered {
+        Some(p) => p != prio,
+        None => false,
+    }
+}
+
 pub(crate) fn may_defer_doorbell(
     batch: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool {

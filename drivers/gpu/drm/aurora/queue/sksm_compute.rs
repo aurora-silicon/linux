@@ -1045,7 +1045,6 @@ impl SksmComputeGraph {
         cmd::put_sksm_queue_record_policy(rec, self.is_m5, policy);
         self.graph.clean_range(0, 0xc0);
         self.policy = *policy;
-        if self.is_m5 { self.m5_installed = false; }
         self.needs_reconfig = true;
     }
     pub(super) fn set_owner(&mut self, owner_pid: u32) {

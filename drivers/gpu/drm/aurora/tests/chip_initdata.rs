@@ -311,7 +311,8 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, 0xffff_fc20_0010_8000),
                 region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
-                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), sksm_rings: empty(),
+                priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0012_0000),
                 qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
                 pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0060_0000),
@@ -403,7 +404,7 @@ mod suite {
         let mut data = initdata::InitData {
             profile: prof, root: mk(&mut root, fw_va(0x10_0000)),
             region_a: vb(fw_va(0x10_8000)), fwctl: vb(fw_va(0x11_0000)), log_buf,
-            bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+            bundle: mk(&mut bundle, bva), sksm_rings: e(), priv_cluster: mk(&mut priv_c, pva),
             hwdata_b: mk(&mut hwdata_b, fw_va(0x23_c000)),
             policy: mk(&mut policy, fw_va(0x24_8000)),
             qos: e(), zero_page: e(), pb_desc: e(), page_pool_desc: e(), comp_ring0: e(),
@@ -541,7 +542,7 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, fw_va(0x10_0000)),
                 region_a: vb(fw_va(0x10_8000)), fwctl: vb(fw_va(0x11_0000)), log_buf,
-                bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                bundle: mk(&mut bundle, bva), sksm_rings: e(), priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: mk(&mut hwdata_b, fw_va(0x23_c000)),
                 policy: mk(&mut policy, fw_va(0x24_8000)),
                 qos: e(), zero_page: e(), pb_desc: e(), page_pool_desc: e(), comp_ring0: e(),
@@ -745,6 +746,7 @@ mod suite {
                 ..initdata::FwBuf::empty()
             },
             bundle: mk_buf(&mut bundle, bva),
+            sksm_rings: initdata::FwBuf::empty(),
             priv_cluster: mk_buf(&mut priv_c, pva),
             hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
             policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
@@ -1089,6 +1091,7 @@ mod suite {
                 ..initdata::FwBuf::empty()
             },
             bundle: mk_buf(&mut bundle, 0xffff_fc20_0012_c000),
+            sksm_rings: initdata::FwBuf::empty(),
             priv_cluster: mk_buf(&mut priv_c, 0xffff_fc20_0013_8000),
             hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
             policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
@@ -1309,6 +1312,7 @@ mod suite {
                 ..initdata::FwBuf::empty()
             },
             bundle: mk_buf(&mut bundle, 0xffff_fc20_0012_c000),
+            sksm_rings: initdata::FwBuf::empty(),
             priv_cluster: mk_buf(&mut priv_c, 0xffff_fc20_0013_8000),
             hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
             policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
@@ -1908,7 +1912,8 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
                 region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
-                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), sksm_rings: empty(),
+                priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0012_0000),
                 qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
                 pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0060_0000),

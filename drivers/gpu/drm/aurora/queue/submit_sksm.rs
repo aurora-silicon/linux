@@ -429,24 +429,29 @@ impl Queue {
         sc.rec_item_end[rslot] = Some(sc.item_prod);
         sc.desc_item_end[dslot] = Some(sc.item_prod);
         let m5_host = is_m5 && !j813;
-        let ring = if m5_host { 0 } else { 1u8 << prio };
         let next = cmds.get(ci + 1);
         let defer = if !m5_host {
+            let (work_first, next_started) = sksm_work_ring_activation(sc.started, prio, false);
             self.fw.submit_sksm_work_slot(
-                sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16,
-                sc.started & ring == 0,
+                sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16, work_first,
             );
-            sc.started |= ring;
+            sc.started = next_started;
             if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = pub_now; }
             may_defer_doorbell(true, !parent_retired, next, false)
         } else {
+            let (work_first, next_started) = sksm_work_ring_activation(sc.started, prio, true);
+            let configure = m5_compute_ksm_configure(
+                is_first, sleep_reconfig, work_first, sc.registered, prio,
+            );
             self.fw.published_or_lost(
                 self.fw.submit_sksm_m5_compute_and_work(
-                    sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16,
-                    sc.kick_gva, prio, is_first || sleep_reconfig,
+                    sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16, work_first,
+                    sc.kick_gva, prio, configure, true,
                 ),
                 "M5 compute host port refused",
             );
+            sc.started = next_started;
+            sc.registered = Some(prio);
             self.fw.note_m5_submission_history(1);
             may_defer_doorbell(is_m5, !parent_retired, next, drained)
         };
@@ -1292,6 +1297,7 @@ impl Queue {
             shim::dsb_st();
             publish_qos(sr);
             let configure = sr.registered != Some(prio);
+            let invalidate = m5_render_ksm_invalidate(sr.registered, prio);
             if m5_pair_busy && !configure && !g17d {
                 db.flush();
                 // SAFETY: `fs_support` & `ta_support` cover `SKSM_SUPPORT_STAMP_OFF`.
@@ -1309,12 +1315,15 @@ impl Queue {
                     sr.append_ta_item(ta_ann_va);
                     sr.append_fs_item(fs_ann_va);
                     sr.publish_item_prods();
+                    let (work_first, next_started) =
+                        sksm_work_ring_activation(sr.started, prio, true);
                     sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                     sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
                     self.fw.submit_sksm_work_pair_m5(
                         sk_room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16, sr.ta_qva,
-                        sr.ta_qid, sr.ta_item_prod as u16, false,
+                        sr.ta_qid, sr.ta_item_prod as u16, work_first,
                     );
+                    sr.started = next_started;
                     self.fw.note_m5_submission_history(2);
                     db.publish(
                         DoorbellKey {
@@ -1329,12 +1338,15 @@ impl Queue {
                 sr.append_ta_item(ta_ann_va);
                 sr.append_fs_item(fs_ann_va);
                 sr.publish_item_prods();
+                let (work_first, next_started) = sksm_work_ring_activation(sr.started, prio, true);
                 sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                 sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
                 self.fw.submit_sksm_m5_render_pair_and_work(
                     sk_room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16, sr.fs_kick_gva,
                     sr.ta_qva, sr.ta_qid, sr.ta_item_prod as u16, sr.ta_kick_gva, prio, configure,
+                    invalidate, work_first,
                 );
+                sr.started = next_started;
                 sr.registered = Some(prio);
                 self.fw.note_m5_submission_history(2);
                 db.publish(
