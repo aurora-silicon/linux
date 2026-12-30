@@ -11,7 +11,9 @@
 #include <linux/dma-mapping.h>
 
 enum dcp_shmem_test_op {
-	DCP_SHMEM_OP_A500 = 1,
+	DCP_SHMEM_OP_RAISE = 1,
+	DCP_SHMEM_OP_RESTORE_AUTO,
+	DCP_SHMEM_OP_A500,
 	DCP_SHMEM_OP_IDLE,
 	DCP_SHMEM_OP_IDLE_UNDO,
 	DCP_SHMEM_OP_MBOX_OFF,
@@ -31,9 +33,13 @@ struct dcp_shmem_test_ctx {
 	u64 last_send_msg;
 	bool shmem_alive_during_rtkit_free;
 	bool domains_off;
-	bool coproc_readable;
+	enum dcp_coproc_power coproc_power;
+	bool coproc_auto_enable;
+	bool clear_run_on_idle_fail;
+	bool crash_on_idle_fail;
 	bool system_running;
 	int retain_session_ret;
+	int raise_ret;
 	int idle_ret;
 	enum dcp_shmem_test_op ops[16];
 	unsigned int nops;
@@ -101,6 +107,12 @@ static int dcp_shmem_test_rtkit_idle(struct apple_dcp *dcp)
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
 	dcp_shmem_test_push(ctx, DCP_SHMEM_OP_IDLE);
+	if (ctx->idle_ret) {
+		if (ctx->clear_run_on_idle_fail)
+			ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+		if (ctx->crash_on_idle_fail)
+			WRITE_ONCE(dcp->crashed, true);
+	}
 	return ctx->idle_ret;
 }
 
@@ -131,13 +143,39 @@ static bool dcp_shmem_test_shutdown_domains_off(struct apple_dcp *dcp)
 	return ctx->domains_off;
 }
 
-static bool dcp_shmem_test_coproc_reg_readable(struct apple_dcp *dcp)
+static enum dcp_coproc_power dcp_shmem_test_coproc_power_state(struct apple_dcp *dcp)
 {
 	struct kunit *test;
 	struct dcp_shmem_test_ctx *ctx = dcp_shmem_test_current(&test);
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
-	return ctx->coproc_readable;
+	return ctx->coproc_power;
+}
+
+static int dcp_shmem_test_coproc_raise_retained(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_shmem_test_ctx *ctx = dcp_shmem_test_current(&test);
+	bool had_auto = ctx->coproc_power == DCP_COPROC_POWER_RETAINED ||
+			ctx->coproc_auto_enable;
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	dcp_shmem_test_push(ctx, DCP_SHMEM_OP_RAISE);
+	if (ctx->raise_ret < 0)
+		return ctx->raise_ret;
+	ctx->coproc_power = DCP_COPROC_POWER_FULL;
+	ctx->coproc_auto_enable = false;
+	return had_auto ? 1 : 0;
+}
+
+static void dcp_shmem_test_coproc_restore_auto(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_shmem_test_ctx *ctx = dcp_shmem_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	dcp_shmem_test_push(ctx, DCP_SHMEM_OP_RESTORE_AUTO);
+	ctx->coproc_auto_enable = true;
 }
 
 static bool dcp_shmem_test_system_running(void)
@@ -226,15 +264,19 @@ static struct dcp_shmem_test_ctx *dcp_shmem_test_setup(struct kunit *test)
 
 	ctx->pdev = pdev;
 	ctx->dcp = dcp;
-	ctx->coproc_readable = true;
+	ctx->coproc_power = DCP_COPROC_POWER_FULL;
 	ctx->system_running = true;
 
 	kunit_activate_static_stub(test, dcp_rtkit_free,
 				   dcp_shmem_test_rtkit_free);
 	kunit_activate_static_stub(test, dcp_shutdown_domains_off,
 				   dcp_shmem_test_shutdown_domains_off);
-	kunit_activate_static_stub(test, dcp_coproc_reg_readable,
-				   dcp_shmem_test_coproc_reg_readable);
+	kunit_activate_static_stub(test, dcp_coproc_power_state,
+				   dcp_shmem_test_coproc_power_state);
+	kunit_activate_static_stub(test, dcp_coproc_raise_retained,
+				   dcp_shmem_test_coproc_raise_retained);
+	kunit_activate_static_stub(test, dcp_coproc_restore_auto,
+				   dcp_shmem_test_coproc_restore_auto);
 	kunit_activate_static_stub(test, dcp_system_running,
 				   dcp_shmem_test_system_running);
 	kunit_activate_static_stub(test, dcp_retain_live_session,
@@ -496,11 +538,12 @@ static void dcp_shmem_unbind_13_5_halts_and_frees_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->shmem);
 	KUNIT_EXPECT_EQ(test, dcp->shmem_iova, (dma_addr_t)0);
 
-	KUNIT_ASSERT_EQ(test, ctx->nops, 4U);
-	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_SHMEM_OP_A500);
-	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_SHMEM_OP_IDLE);
-	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_SHMEM_OP_MBOX_OFF);
-	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_SHMEM_OP_RTKIT_FREE);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_SHMEM_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_SHMEM_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_SHMEM_OP_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_SHMEM_OP_MBOX_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_SHMEM_OP_RTKIT_FREE);
 }
 
 /*
@@ -543,11 +586,12 @@ static void dcp_shmem_unbind_13_5_idle_fail_retains_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->rtkit_retain_calls, 1U);
 	KUNIT_EXPECT_PTR_EQ(test, dcp->shmem, orig_shmem);
 	KUNIT_EXPECT_EQ(test, dcp->shmem_iova, orig_iova);
-	KUNIT_ASSERT_EQ(test, ctx->nops, 4U);
-	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_SHMEM_OP_A500);
-	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_SHMEM_OP_IDLE);
-	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_SHMEM_OP_IDLE_UNDO);
-	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_SHMEM_OP_RTKIT_RETAIN);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_SHMEM_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_SHMEM_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_SHMEM_OP_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_SHMEM_OP_IDLE_UNDO);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_SHMEM_OP_RTKIT_RETAIN);
 }
 
 /*
@@ -614,12 +658,158 @@ static void dcp_shmem_sleep_cold_stopped_skips_coproc_mmio_test(struct kunit *te
 	dcp_unbind_stop_13_5(dcp);
 	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
 
-	/* 3. Unpowered DISP_CPU domain skips MMIO reads and 13.5 unbind stop. */
+	/* 3. Powered-off DISP_CPU domain skips MMIO reads and 13.5 unbind stop. */
 	dcp->coproc_reg = unmapped_sentinel;
-	ctx->coproc_readable = false;
+	ctx->coproc_power = DCP_COPROC_POWER_OFF;
 	KUNIT_EXPECT_FALSE(test, dcp_coproc_running(dcp));
 	dcp_unbind_stop_13_5(dcp);
 	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+}
+
+/*
+ * A live non-13.5 coprocessor in hardware PS_AUTO_ENABLE retention
+ * (e.g. PS_ACTUAL == 4) must retain live DMA without reading coproc_reg.
+ */
+static void dcp_shmem_retained_non13_5_retains_dma_test(struct kunit *test)
+{
+	void __iomem *unmapped_sentinel = (void __iomem *)0xdeadbeefUL;
+	struct dcp_shmem_test_ctx *ctx = dcp_shmem_test_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, iomfb_start_rtkit(dcp), 0);
+	dcp->coproc_reg = unmapped_sentinel;
+	ctx->coproc_power = DCP_COPROC_POWER_RETAINED;
+	KUNIT_EXPECT_TRUE(test, dcp_coproc_running(dcp));
+	dcp_release_rtkit(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_retain_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_free_calls, 0U);
+	KUNIT_EXPECT_NOT_NULL(test, dcp->shmem);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->retain_dma));
+}
+
+/*
+ * A live 13.5 coprocessor in hardware PS_AUTO_ENABLE retention raises cpu_pd,
+ * quiesces and halts firmware, and then frees RTKit DMA and shmem cleanly.
+ */
+static void dcp_shmem_retained_13_5_raises_and_halts_test(struct kunit *test)
+{
+	struct dcp_shmem_test_ctx *ctx = dcp_shmem_test_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, iomfb_start_rtkit(dcp), 0);
+	dcp->hw = apple_dcp_hw_t8103;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->coproc_reg = (void __iomem __force *)ctx->coproc_regs;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	ctx->coproc_power = DCP_COPROC_POWER_RETAINED;
+	dcp_unbind_stop_13_5(dcp);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_SHMEM_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_SHMEM_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_SHMEM_OP_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_SHMEM_OP_MBOX_OFF);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->retain_dma));
+	/* Halted domain must keep PS_AUTO_ENABLE cleared. */
+	KUNIT_EXPECT_FALSE(test, ctx->coproc_auto_enable);
+	dcp_release_rtkit(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_free_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_retain_calls, 0U);
+	KUNIT_EXPECT_NULL(test, dcp->shmem);
+}
+
+/*
+ * When 13.5 RTKit idle fails after holding an auto-retained domain full,
+ * AP idle undo and PS_AUTO_ENABLE restore run only if firmware is still
+ * running (!crashed && RUN); both are skipped if firmware self-halted or
+ * crashed.
+ */
+static void dcp_shmem_retained_13_5_idle_fail_restores_auto_test(struct kunit *test)
+{
+	struct dcp_shmem_test_ctx *ctx = dcp_shmem_test_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, iomfb_start_rtkit(dcp), 0);
+	dcp->hw = apple_dcp_hw_t8103;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->coproc_reg = (void __iomem __force *)ctx->coproc_regs;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	ctx->coproc_power = DCP_COPROC_POWER_RETAINED;
+	ctx->idle_ret = -ETIME;
+
+	dcp_unbind_stop_13_5(dcp);
+
+	KUNIT_ASSERT_EQ(test, ctx->nops, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_SHMEM_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_SHMEM_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_SHMEM_OP_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_SHMEM_OP_IDLE_UNDO);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_SHMEM_OP_RESTORE_AUTO);
+	KUNIT_EXPECT_TRUE(test, ctx->coproc_auto_enable);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->retain_dma));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+
+	/* Firmware self-halting (RUN == 0, !crashed) skips undo and restore. */
+	WRITE_ONCE(dcp->retain_dma, false);
+	ctx->nops = 0;
+	ctx->coproc_auto_enable = true;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	ctx->clear_run_on_idle_fail = true;
+	dcp_unbind_stop_13_5(dcp);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_SHMEM_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_SHMEM_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_SHMEM_OP_IDLE);
+	KUNIT_EXPECT_FALSE(test, ctx->coproc_auto_enable);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->retain_dma));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	ctx->clear_run_on_idle_fail = false;
+
+	/* Crashed firmware skips both AP idle undo and PS_AUTO_ENABLE restore. */
+	WRITE_ONCE(dcp->retain_dma, false);
+	ctx->nops = 0;
+	ctx->coproc_auto_enable = true;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	ctx->crash_on_idle_fail = true;
+	dcp_unbind_stop_13_5(dcp);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_SHMEM_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_SHMEM_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_SHMEM_OP_IDLE);
+	KUNIT_EXPECT_FALSE(test, ctx->coproc_auto_enable);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->retain_dma));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+}
+
+/*
+ * When raising a retained 13.5 CPU domain fails at unbind, skip coproc_reg
+ * MMIO and retain live RTKit DMA and shmem buffers.
+ */
+static void dcp_shmem_retained_13_5_raise_fail_retains_test(struct kunit *test)
+{
+	void __iomem *unmapped_sentinel = (void __iomem *)0xdeadbeefUL;
+	struct dcp_shmem_test_ctx *ctx = dcp_shmem_test_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, iomfb_start_rtkit(dcp), 0);
+	dcp->hw = apple_dcp_hw_t8103;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->coproc_reg = unmapped_sentinel;
+	ctx->coproc_power = DCP_COPROC_POWER_RETAINED;
+	ctx->raise_ret = -ETIMEDOUT;
+	dcp_unbind_stop_13_5(dcp);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_SHMEM_OP_RAISE);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->retain_dma));
+	dcp_release_rtkit(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_retain_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->rtkit_free_calls, 0U);
+	KUNIT_EXPECT_NOT_NULL(test, dcp->shmem);
 }
 
 /*
@@ -706,6 +896,10 @@ static struct kunit_case dcp_shmem_test_cases[] = {
 	KUNIT_CASE(dcp_shmem_sleep_cold_stopped_skips_coproc_mmio_test),
 	KUNIT_CASE(dcp_shmem_unbind_13_5_idle_fail_pins_drm_dev_test),
 	KUNIT_CASE(dcp_shmem_unbind_live_coproc_pins_drm_dev_test),
+	KUNIT_CASE(dcp_shmem_retained_non13_5_retains_dma_test),
+	KUNIT_CASE(dcp_shmem_retained_13_5_raises_and_halts_test),
+	KUNIT_CASE(dcp_shmem_retained_13_5_idle_fail_restores_auto_test),
+	KUNIT_CASE(dcp_shmem_retained_13_5_raise_fail_retains_test),
 	{}
 };
 

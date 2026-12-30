@@ -665,34 +665,95 @@ static bool dcp_shutdown_domains_off(struct apple_dcp *dcp)
 	       READ_ONCE(dcp->s2r_fw_down);
 }
 
-static bool dcp_coproc_reg_readable(struct apple_dcp *dcp)
+enum dcp_coproc_power {
+	DCP_COPROC_POWER_FULL,
+	DCP_COPROC_POWER_RETAINED,
+	DCP_COPROC_POWER_OFF,
+};
+
+/*
+ * Distinguish full power (coproc registers readable directly), hardware
+ * PS_AUTO_ENABLE clock-gated retention (e.g. PS_ACTUAL == 4: firmware is still
+ * live and owns DMA, but coproc registers cannot be read until raised), and
+ * genuinely powered-off domains (driver_down or PS_ACTUAL == 0).
+ */
+static enum dcp_coproc_power dcp_coproc_power_state(struct apple_dcp *dcp)
 {
 	struct device_node *cpu_pd;
-	bool readable = true;
+	enum dcp_coproc_power state = DCP_COPROC_POWER_FULL;
 
-	KUNIT_STATIC_STUB_REDIRECT(dcp_coproc_reg_readable, dcp);
+	KUNIT_STATIC_STUB_REDIRECT(dcp_coproc_power_state, dcp);
 	if (!dcp->dev || !dcp->dev->of_node)
-		return true;
+		return DCP_COPROC_POWER_FULL;
+	cpu_pd = of_parse_phandle(dcp->dev->of_node, "resets", 0);
+	if (!cpu_pd)
+		cpu_pd = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
+	if (cpu_pd) {
+		if (!apple_sleep_domain_check(cpu_pd)) {
+			if (apple_sleep_domain_is_down(cpu_pd) ||
+			    !apple_sleep_domain_on(cpu_pd))
+				state = DCP_COPROC_POWER_OFF;
+			else if (apple_sleep_domain_full(cpu_pd))
+				state = DCP_COPROC_POWER_FULL;
+			else
+				state = DCP_COPROC_POWER_RETAINED;
+		}
+		of_node_put(cpu_pd);
+	}
+	return state;
+}
+
+static int dcp_coproc_raise_retained(struct apple_dcp *dcp)
+{
+	struct device_node *cpu_pd;
+	int ret = 0;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_coproc_raise_retained, dcp);
+	if (!dcp->dev || !dcp->dev->of_node)
+		return 0;
 	cpu_pd = of_parse_phandle(dcp->dev->of_node, "resets", 0);
 	if (!cpu_pd)
 		cpu_pd = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
 	if (cpu_pd) {
 		if (!apple_sleep_domain_check(cpu_pd))
-			readable = apple_sleep_domain_full(cpu_pd);
+			ret = apple_sleep_domain_hold(cpu_pd, true);
 		of_node_put(cpu_pd);
 	}
-	return readable;
+	return ret;
+}
+
+static void dcp_coproc_restore_auto(struct apple_dcp *dcp)
+{
+	struct device_node *cpu_pd;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_coproc_restore_auto, dcp);
+	if (!dcp->dev || !dcp->dev->of_node)
+		return;
+	cpu_pd = of_parse_phandle(dcp->dev->of_node, "resets", 0);
+	if (!cpu_pd)
+		cpu_pd = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
+	if (cpu_pd) {
+		if (!apple_sleep_domain_check(cpu_pd))
+			apple_sleep_domain_hold(cpu_pd, false);
+		of_node_put(cpu_pd);
+	}
 }
 
 static bool dcp_coproc_running(struct apple_dcp *dcp)
 {
+	enum dcp_coproc_power pwr;
+
 	if (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||
 	    dcp->dpms_powered_off || dcp->ext_idle_domains_off)
 		return false;
 	if (IS_ERR_OR_NULL(dcp->coproc_reg))
 		return false;
-	if (!dcp_coproc_reg_readable(dcp))
+	pwr = dcp_coproc_power_state(dcp);
+	if (pwr == DCP_COPROC_POWER_OFF)
 		return false;
+	/* Auto-retained (PS_ACTUAL > 0, < 0xf) firmware is live: do not free DMA. */
+	if (pwr == DCP_COPROC_POWER_RETAINED)
+		return true;
 	return !!(readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
 		  APPLE_DCP_COPROC_CPU_CONTROL_RUN);
 }
@@ -17176,7 +17237,7 @@ static int dcp_13_5_quiesce_and_halt(struct apple_dcp *dcp, const char *ctx)
 
 static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 {
-	bool ext, t8103;
+	bool ext, t8103, restore_auto = false;
 	int ret;
 
 	if (!dcp_s2r_13_5_wanted(dcp))
@@ -17222,20 +17283,29 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 		iomfb_sleep_v13_3(dcp);
 	}
 
+	ret = dcp_coproc_raise_retained(dcp);
+	if (ret < 0) {
+		dev_warn(dcp->dev,
+			 "13.5 S2R: CPU domain raise failed (%d), refusing the sleep\n",
+			 ret);
+		goto err_unwind;
+	}
+	restore_auto = ret > 0;
+
 	ret = dcp_13_5_quiesce_and_halt(dcp, "13.5 S2R");
 	if (ret) {
+		bool running = !READ_ONCE(dcp->crashed) &&
+			       (readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
+				APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+
 		/* Still running: AP power back on, then left as for s2idle. */
 		dev_warn(dcp->dev, "13.5 S2R: firmware idle failed (%d), refusing the sleep\n", ret);
-		dcp_s2r_idle_undo(dcp);
-		if (ext) {
-			dcp_typec_route_unpark(dcp);
-			if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
-			    !READ_ONCE(dcp->active_typec_route))
-				dcp_fixed_hdmi_reconnect(dcp, false);
+		if (running) {
+			dcp_s2r_idle_undo(dcp);
+			if (restore_auto)
+				dcp_coproc_restore_auto(dcp);
 		}
-		if (t8103)
-			dcp_s2r_put_darts(dcp);
-		return -EBUSY;
+		goto err_unwind;
 	}
 	if (t8103) {
 		/*
@@ -17254,6 +17324,17 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 	device_set_wakeup_path(dcp->dev);
 	dev_info(dcp->dev, "13.5 S2R: firmware idled and stopped for the sleep\n");
 	return 0;
+
+err_unwind:
+	if (ext) {
+		dcp_typec_route_unpark(dcp);
+		if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
+		    !READ_ONCE(dcp->active_typec_route))
+			dcp_fixed_hdmi_reconnect(dcp, false);
+	}
+	if (t8103)
+		dcp_s2r_put_darts(dcp);
+	return -EBUSY;
 }
 
 static int dcp_s2r_13_5_ps_set(void __iomem *p, u32 val, u32 actual)
@@ -17610,22 +17691,45 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
  */
 static void dcp_unbind_stop_13_5(struct apple_dcp *dcp)
 {
+	enum dcp_coproc_power pwr;
+	bool restore_auto = false;
 	int ret;
 
 	if (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||
 	    READ_ONCE(dcp->retain_dma) || READ_ONCE(dcp->crashed) ||
-	    IS_ERR_OR_NULL(dcp->rtk) || IS_ERR_OR_NULL(dcp->coproc_reg) ||
-	    !dcp_coproc_reg_readable(dcp))
+	    IS_ERR_OR_NULL(dcp->rtk) || IS_ERR_OR_NULL(dcp->coproc_reg))
 		return;
 	if (!dcp_s2r_13_5_layout(dcp))
 		return;
 
+	pwr = dcp_coproc_power_state(dcp);
+	if (pwr == DCP_COPROC_POWER_OFF)
+		return;
+	ret = dcp_coproc_raise_retained(dcp);
+	if (ret < 0) {
+		dev_warn(dcp->dev,
+			 "unbind: 13.5 CPU domain raise failed (%d), retaining live session\n",
+			 ret);
+		if (dcp_retain_live_session(dcp))
+			WRITE_ONCE(dcp->retain_dma, true);
+		return;
+	}
+	restore_auto = ret > 0;
+
 	ret = dcp_13_5_quiesce_and_halt(dcp, "unbind");
 	if (ret) {
+		bool running = !READ_ONCE(dcp->crashed) &&
+			       (readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
+				APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+
 		dev_warn(dcp->dev,
 			 "unbind: 13.5 firmware idle failed (%d), retaining live session\n",
 			 ret);
-		dcp_s2r_idle_undo(dcp);
+		if (running) {
+			dcp_s2r_idle_undo(dcp);
+			if (restore_auto)
+				dcp_coproc_restore_auto(dcp);
+		}
 		if (dcp_retain_live_session(dcp))
 			WRITE_ONCE(dcp->retain_dma, true);
 		return;
