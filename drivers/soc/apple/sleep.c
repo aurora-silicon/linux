@@ -18657,7 +18657,7 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 	t8142_post_ret = -ENODATA;
 	s->rtc.read = false;
 	if (!s->spmi || !READ_ONCE(sleep_pmu_alarm))
-		return;
+		goto soon; /* The RTC isn't read: it only says that an event is lost. */
 	t6050_sleep_pmu_drain(s);
 	/*
 	 * A cancelled alarm keeps its compare: only the control and the mask say that it is off.
@@ -18688,6 +18688,7 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 			get_unaligned_le32(t8142_alarm), t8142_alarm_counter);
 		t8142_alarm_ok = false;
 	}
+soon:
 	/* The timer comes a few milliseconds from here. */
 	s->timer_at = __arch_counter_get_cntpct();
 	sleep_rtc_wake_soon(s, s->timer_at, t8142_alarm, &t8142_alarm_ok);
@@ -18725,8 +18726,12 @@ static int t8142_pmu_wake_write(struct apple_sleep *s, u16 address, const u8 *va
 				unsigned int len)
 {
 	u32 mask = readl(s->spmi + M5_SPMI_IRQ_EN) & ~M5_SPMI_IRQ_DONE;
+	int ret = t8142_pmu(s, mask, T6050_SPMI_EXT_WRITEL, address, val, NULL, len);
 
-	return t8142_pmu(s, mask, T6050_SPMI_EXT_WRITEL, address, val, NULL, len);
+	/* The SPMI driver runs next: a late reply is waited for here, and drained. */
+	if (ret)
+		udelay(T6050_PMU_LATE_REPLY_US);
+	return ret;
 }
 
 /* After the wake, before any device resumes: the RTC as its driver left it. */
@@ -18880,8 +18885,10 @@ static void t8142_commit_note(struct apple_sleep *s)
 	u8 flags = 0, src = 0xff;
 	int i;
 
-	if (!sleep_notes_on(s))
+	if (!sleep_notes_on(s)) {
+		t8142_alarm_prepare(s); /* Not a note: the alarm has its own parameter. */
 		return;
+	}
 	if (s->cpus_stop_ret)
 		flags |= 0x01;
 	/* 0x02 and 0x04 were the SoC and DCS perf-state steps, which are gone. */
