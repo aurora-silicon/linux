@@ -618,6 +618,29 @@ mod suite {
             eqs!(render(SPLIT, &lim) => if takes { Ok(()) } else { Err(EINVAL) },
                 lim.takes_split_empty_tiles() => takes);
         }
+        /* M5 Ultra (J775D): firmware cross-queue waits and VISIBLE_COMPLETION are enabled,
+         * while COMPUTE_PLACEMENT (COST_* hints and exact prior_compute > 1) stays off. */
+        let j775d = ok!(chip::select_t6050(0x0b06_1100, 0x0002_040a));
+        let j775d_lim = ring::RenderLimits::of(j775d);
+        let j775d_ctakes = MATRIX | VISIBLE | NO_QUERY;
+        for bit in 0..32 {
+            let f = 1u32 << bit;
+            eqs!(compute(f, &j775d_lim) => if j775d_ctakes & f != 0 { Ok(()) } else { Err(EINVAL) });
+        }
+        for (prior, exp) in [(0u64, Ok(())), (1, Ok(())), (2, Err(EINVAL))] {
+            eqs!(
+                pkt_decode_compute(
+                    &uapi::drm_aurora_pkt_compute {
+                        cdm_ctrl_stream_base: 0x10_0000_4000,
+                        cdm_ctrl_stream_end: 0x10_0000_8000,
+                        compute_flags: VISIBLE | NO_QUERY,
+                        prior_compute: prior,
+                        ..Default::default()
+                    },
+                    &j775d_lim,
+                ) => exp
+            );
+        }
     }
 
     #[test] fn test_fw_wait_transitive_host_ts_and_settle() {

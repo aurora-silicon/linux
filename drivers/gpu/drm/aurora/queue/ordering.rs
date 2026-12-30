@@ -26,7 +26,10 @@ pub(crate) fn select_sksm_compute_channel<'a>(
     mut sibling_slot: impl FnMut(usize) -> Option<&'a StampSlot>,
     pick: impl FnOnce() -> usize,
 ) -> ComputeChannelPick {
-    if spec.is_classic() || !has_siblings {
+    if spec.is_classic()
+        || !has_siblings
+        || (!spec.compute_placement() && spec.compute_channels() <= 1)
+    {
         return ComputeChannelPick::Channel(0);
     }
     if cmd.compute.prior_compute != 0 && spec.compute_visible_completion() {
@@ -38,7 +41,7 @@ pub(crate) fn select_sksm_compute_channel<'a>(
         }
     }
     let cost = cmd.compute.compute_flags & ring::COST_MASK;
-    if cost != 0 || spec.compute_channels() > 1 {
+    if (cost != 0 && spec.compute_placement()) || spec.compute_channels() > 1 {
         ComputeChannelPick::Channel(pick())
     } else {
         ComputeChannelPick::Channel(0)

@@ -983,7 +983,7 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SCRATCH_HELPERS);
         }
-        if !reg.spec.is_classic() && reg.spec.compute_visible_completion() {
+        if reg.spec.compute_placement() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         }

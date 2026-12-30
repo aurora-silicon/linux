@@ -475,7 +475,10 @@ impl Queue {
             if is_compute {
                 computes = true;
                 let cost = cmd.compute.compute_flags & ring::COST_MASK;
-                if cost != 0 && cmd.compute.prior_compute == 0 && cmd.compute.compute_flags
+                if self.spec.compute_placement()
+                    && cost != 0
+                    && cmd.compute.prior_compute == 0
+                    && cmd.compute.compute_flags
                         & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION != 0
                     && compute_spread(cost, self.stamp_slot.sustained()) {
                     channels = COMPUTE_CHANNELS_MAX;
