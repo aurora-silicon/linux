@@ -1703,10 +1703,15 @@ static void centauri_channel_closed_test(struct kunit *test)
 }
 
 #include "centauri_stats_test.h"
+#include "centauri_proto_test.h"
 
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_stats_noise_test),
 	KUNIT_CASE(centauri_stats_counters_test),
+	KUNIT_CASE(centauri_proto_band_test),
+	KUNIT_CASE(centauri_proto_channel_test),
+	KUNIT_CASE(centauri_proto_rsn_test),
+	KUNIT_CASE(centauri_proto_tlv_test),
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
 	KUNIT_CASE(centauri_connect_roam_state_test),

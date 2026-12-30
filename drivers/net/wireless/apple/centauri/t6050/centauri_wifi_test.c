@@ -873,10 +873,15 @@ static void data_tx_bad_completion_skipped_test(struct kunit *test)
 }
 
 #include "../centauri_stats_test.h"
+#include "../centauri_proto_test.h"
 
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(centauri_stats_noise_test),
 	KUNIT_CASE(centauri_stats_counters_test),
+	KUNIT_CASE(centauri_proto_band_test),
+	KUNIT_CASE(centauri_proto_channel_test),
+	KUNIT_CASE(centauri_proto_rsn_test),
+	KUNIT_CASE(centauri_proto_tlv_test),
 	KUNIT_CASE(ps_unicast_policy_test),
 	KUNIT_CASE(ps_invalidate_test),
 	KUNIT_CASE(ps_activity_test),
