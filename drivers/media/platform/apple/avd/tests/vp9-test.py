@@ -423,6 +423,8 @@ int main(int argc,char **argv) {
   ctx.decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline=128;
   params.frame_width_minus_1=127;params.frame_height_minus_1=127;
   params.flags=inter;current_dst=&dst[0].base.vb;frame.idx=0;assert(avd_vp9_run(&ctx)==-EINVAL);
+  /* It is retired before the key frame is prepared, see check_refused_first_frame(). */
+  ctx.frame_refused=true;avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_ERROR);
   params.flags=key;assert(!avd_vp9_run(&ctx));avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
   params.flags=inter;assert(!avd_vp9_run(&ctx));avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
   avd_vp9_stop(&ctx);
