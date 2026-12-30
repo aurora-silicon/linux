@@ -5108,8 +5108,150 @@ static void apple_dart_test_sleep_passthrough_failure(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dart->reset_incomplete);
 }
 
+struct apple_dart_test_tunables_ctx {
+	int verify_ret;
+	unsigned int verify_calls;
+	unsigned int writes;
+};
+
+static int apple_dart_test_tunables_power_verify(struct apple_dart *dart)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dart_test_tunables_ctx *ctx = test->priv;
+
+	ctx->verify_calls++;
+	return ctx->verify_ret;
+}
+
+static void apple_dart_test_tunables_writel(struct apple_dart *dart,
+					    u32 value, u32 offset)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dart_test_tunables_ctx *ctx = test->priv;
+
+	ctx->writes++;
+	writel(value, dart->regs + offset);
+}
+
+static struct apple_tunable *apple_dart_test_ave1_tunables(struct kunit *test)
+{
+	/*
+	 * Register layout of a T8140 AVE1 DART (iommu@289080000): 10 core
+	 * configuration words followed by 16 client-partition words in
+	 * 0x800..0x83c, using synthetic mask/value pairs.
+	 */
+	static const u32 offsets[] = {
+		0x20c, 0x220, 0x224, 0x228, 0x300,
+		0x308, 0x310, 0x318, 0x320, 0x328,
+		0x800, 0x804, 0x808, 0x80c, 0x810, 0x814, 0x818, 0x81c,
+		0x820, 0x824, 0x828, 0x82c, 0x830, 0x834, 0x838, 0x83c,
+	};
+	struct apple_tunable *t;
+	size_t i;
+
+	t = kunit_kzalloc(test, struct_size(t, values, ARRAY_SIZE(offsets)),
+			  GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->sz = ARRAY_SIZE(offsets);
+	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+		t->values[i].offset = offsets[i];
+		t->values[i].mask = 0x000000ff;
+		t->values[i].value = 0x00000040 | (u32)i;
+	}
+	return t;
+}
+
+static void apple_dart_test_own_tunables_power_guard(struct kunit *test)
+{
+	static const int passthrough_rets[] = { 0, -EINVAL, -EOPNOTSUPP, -EPERM };
+	struct apple_dart_test_tunables_ctx ctx = {};
+	struct apple_dart *dart;
+	struct apple_tunable *tunables;
+	u32 *regs;
+	size_t i, j;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-tunables-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	tunables = apple_dart_test_ave1_tunables(test);
+	dart->tunables = tunables;
+	dart->client_partitions = true;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, apple_dart_own_tunables_power_verify,
+				   apple_dart_test_tunables_power_verify);
+	kunit_activate_static_stub(test, apple_dart_writel,
+				   apple_dart_test_tunables_writel);
+
+	/*
+	 * Power domain not active (-ETIMEDOUT): leave dart->regs NULL so any
+	 * MMIO read would fault, verify zero writes and a single warning latch.
+	 */
+	ctx.verify_ret = -ETIMEDOUT;
+	dart->regs = NULL;
+	apple_dart_apply_own_tunables(dart);
+	KUNIT_EXPECT_EQ(test, ctx.verify_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.writes, 0U);
+	KUNIT_EXPECT_TRUE(test, dart->tunables_power_warned);
+
+	/* Repeated call while still unpowered skips without touching MMIO. */
+	apple_dart_apply_own_tunables(dart);
+	KUNIT_EXPECT_EQ(test, ctx.verify_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.writes, 0U);
+	KUNIT_EXPECT_TRUE(test, dart->tunables_power_warned);
+
+	regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	dart->regs = (__force void __iomem *)regs;
+
+	/*
+	 * Active domain (0) and unmanaged/exempt PMGR returns (-EINVAL,
+	 * -EOPNOTSUPP, -EPERM) all apply every entry while preserving
+	 * unmasked upper bits.
+	 */
+	for (j = 0; j < ARRAY_SIZE(passthrough_rets); j++) {
+		memset(regs, 0, SZ_4K);
+		for (i = 0; i < tunables->sz; i++)
+			regs[tunables->values[i].offset / 4] = 0xa5a500ff;
+		ctx.verify_ret = passthrough_rets[j];
+		ctx.writes = 0;
+		dart->tunables_power_warned = false;
+
+		apple_dart_apply_own_tunables(dart);
+		KUNIT_EXPECT_EQ_MSG(test, ctx.writes, (unsigned int)tunables->sz,
+				    "ret %d", passthrough_rets[j]);
+		KUNIT_EXPECT_FALSE(test, dart->tunables_power_warned);
+		for (i = 0; i < tunables->sz; i++) {
+			u32 got = regs[tunables->values[i].offset / 4];
+			u32 want = 0xa5a50000 | tunables->values[i].value;
+
+			KUNIT_EXPECT_EQ_MSG(test, got, want, "ret %d entry %zu (%#x)",
+					    passthrough_rets[j], i,
+					    tunables->values[i].offset);
+		}
+	}
+
+	/* Without PARAMS1 client_partitions, only the 10 core entries apply. */
+	memset(regs, 0, SZ_4K);
+	ctx.verify_ret = 0;
+	ctx.writes = 0;
+	dart->client_partitions = false;
+	apple_dart_apply_own_tunables(dart);
+	KUNIT_EXPECT_EQ(test, ctx.writes, 10U);
+	for (i = 0; i < tunables->sz; i++) {
+		u32 off = tunables->values[i].offset;
+		u32 want = off < DART_T8110_CLIENT_PARTITION_BASE ?
+			   tunables->values[i].value : 0U;
+
+		KUNIT_EXPECT_EQ_MSG(test, regs[off / 4], want, "entry %zu (%#x)",
+				    i, off);
+	}
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_dcp_adt_target),
+	KUNIT_CASE(apple_dart_test_own_tunables_power_guard),
 	KUNIT_CASE(apple_dart_test_client_links),
 	KUNIT_CASE(apple_dart_test_display_only),
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
