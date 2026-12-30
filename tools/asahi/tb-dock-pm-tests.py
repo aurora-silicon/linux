@@ -60,7 +60,8 @@ struct tb_tunnel { int unused; };
 struct device { void *data; };
 struct apple_cio { bool resume_had_peer, pcie_resume_expected, pcie_tunnel_requested,
  pcie_pm_prepared; int pcie_tunnel_lock; };
-struct apple_nhi { struct tb *tb; struct apple_cio *acio; void *cio_dart; bool cio_s2idle; struct device *dev; };
+struct apple_nhi { struct tb *tb; struct apple_cio *acio; void *cio_dart; bool cio_s2idle; struct device *dev;
+ unsigned affine_rings; };
 static struct tb_cm cm;
 static struct tb tb;
 static struct tb_nhi nhi;
@@ -72,7 +73,7 @@ static struct device dev;
 static bool resume_recovery, client_awake, tunnel_alive, child_alive, lost;
 static int pm_suspend_target_state, cio_prepare_ret;
 static unsigned stage, cleanup_calls, scans, queues, pauses, unregistered, probes, warns;
-static unsigned locks, tb_locks, pc_locks, discovery, activations;
+static unsigned locks, tb_locks, pc_locks, discovery, activations, affinity_saves;
 static void lock(int *p)
 {
  assert(!*p); *p=1; locks++;
@@ -91,6 +92,8 @@ static void guard_mutex_unlock(int **p) { if (*p) unlock(*p); }
 #define dev_warn(d, ...) ((void)(d), warns++)
 static void *dev_get_drvdata(struct device *d) { return d->data; }
 static bool tb_port_is_null(struct tb_port *p) { return p != NULL; }
+static void apple_nhi_save_ring_irq_affinity(struct apple_nhi *a)
+{ assert(a==&anhi && !locks && !pauses); a->affine_rings=BIT(1); affinity_saves++; }
 static void apple_dpin_pause_retries(struct apple_cio *a)
 { assert(a==&acio && !locks); pauses++; }
 static int apple_nhi_cio_prepare(struct apple_nhi *a) { return cio_prepare_ret; }
@@ -147,7 +150,7 @@ static void setup(void)
  resume_recovery=false; pm_suspend_target_state=PM_SUSPEND_TO_IDLE; cio_prepare_ret=0;
  client_awake=true; tunnel_alive=child_alive=true; lost=false;
  stage=cleanup_calls=scans=queues=pauses=unregistered=probes=warns=0;
- locks=tb_locks=pc_locks=discovery=activations=0;
+ locks=tb_locks=pc_locks=discovery=activations=affinity_saves=0;
 }
 static void resume(void) { lock(&tb.lock); assert(!tb_resume_noirq(&tb)); unlock(&tb.lock); }
 int main(void)
@@ -157,7 +160,8 @@ int main(void)
   for (unsigned requested=0;requested<2;requested++) {
    setup(); resume_recovery=optional; acio.pcie_tunnel_requested=requested;
    assert(!apple_nhi_prepare(&dev));
-   assert(pauses==1 && acio.pcie_pm_prepared && !locks);
+   assert(pauses==1 && affinity_saves==1 && anhi.affine_rings==BIT(1));
+   assert(acio.pcie_pm_prepared && !locks);
    assert(acio.pcie_resume_expected==(optional && requested));
    assert(acio.resume_had_peer==!!optional);
    assert(tb_locks==optional && pc_locks==1); cases++;
@@ -184,7 +188,7 @@ int main(void)
  /* A failed CIO prepare undoes the bookkeeping, the expectation included. */
  setup(); resume_recovery=true; acio.pcie_tunnel_requested=true; cio_prepare_ret=-EBUSY;
  assert(apple_nhi_prepare(&dev)==-EBUSY && !acio.pcie_pm_prepared);
- assert(!acio.pcie_resume_expected && !locks && !warns); cases++;
+ assert(!acio.pcie_resume_expected && !anhi.affine_rings && !locks && !warns); cases++;
  /* A suspend-to-idle planned to take the CIO sleep says why its sleep fails (linux#5332). */
  setup(); anhi.cio_dart=&anhi; anhi.cio_s2idle=true; cio_prepare_ret=-EBUSY;
  assert(apple_nhi_prepare(&dev)==-EBUSY && !acio.pcie_pm_prepared && warns==1 && !locks); cases++;
@@ -225,6 +229,9 @@ int main(void)
 MUTATIONS = {
     'prepare-optional-again': ('acio->resume_had_peer = false;',
                              'acio->resume_had_peer = false;\n if (!resume_recovery) return 0;'),
+    'skip-affinity-save': ('apple_nhi_save_ring_irq_affinity(anhi);',
+                           '(void)apple_nhi_save_ring_irq_affinity;'),
+    'keep-affinity-note-on-failure': ('anhi->affine_rings = 0;', '(void)anhi->affine_rings;'),
     'skip-pause': ('apple_dpin_pause_retries(acio);', '(void)apple_dpin_pause_retries;'),
     'skip-pcie-prepare': ('acio->pcie_pm_prepared = true;', 'acio->pcie_pm_prepared = false;'),
     'lose-prior-pcie-expectation': ('acio->pcie_resume_expected |=', 'acio->pcie_resume_expected ='),

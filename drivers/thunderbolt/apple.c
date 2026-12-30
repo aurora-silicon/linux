@@ -77,12 +77,16 @@
  * and trigger some internal watchdog that will reset the entire SoC at worst.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/completion.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
@@ -103,6 +107,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/ratelimit.h>
 #include <linux/reset.h>
+#include <linux/sched/topology.h>
 #include <linux/phy/phy.h>
 #include <linux/phy/apple-atc.h>
 #include <linux/phy/apple-t6040-cio.h>
@@ -1645,21 +1650,224 @@ static irqreturn_t apple_cio_ring_irq(int irq, void *data)
 }
 
 
+static unsigned long apple_nhi_cpu_capacity(int cpu, void *ctx)
+{
+	return arch_scale_cpu_capacity(cpu);
+}
+
+/*
+ * Select max-capacity CPUs on asymmetric systems. Returns false when all CPUs
+ * share the same capacity so symmetric systems keep their default IRQ affinity.
+ */
+static bool apple_nhi_select_max_cap_cpus(const unsigned long *cpus,
+					  unsigned int nr_cpus,
+					  unsigned long (*cap_fn)(int cpu, void *ctx),
+					  void *ctx, unsigned long *mask)
+{
+	unsigned long min_cap = ULONG_MAX;
+	unsigned long max_cap = 0;
+	unsigned int cpu;
+
+	for_each_set_bit(cpu, cpus, nr_cpus) {
+		unsigned long cap = cap_fn(cpu, ctx);
+
+		if (cap < min_cap)
+			min_cap = cap;
+		if (cap > max_cap)
+			max_cap = cap;
+	}
+
+	if (min_cap >= max_cap)
+		return false;
+
+	bitmap_zero(mask, nr_cpus);
+	for_each_set_bit(cpu, cpus, nr_cpus) {
+		if (cap_fn(cpu, ctx) == max_cap)
+			__set_bit(cpu, mask);
+	}
+
+	return !bitmap_empty(mask, nr_cpus);
+}
+
+/*
+ * Offline CPUs stay in the mask: genirq targets only the online ones, and a
+ * performance core that comes back later is still a valid target.
+ */
+static bool apple_nhi_get_max_cap_cpus(struct cpumask *mask)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nhi_get_max_cap_cpus, mask);
+
+	return apple_nhi_select_max_cap_cpus(cpumask_bits(cpu_possible_mask),
+					     nr_cpu_ids,
+					     apple_nhi_cpu_capacity, NULL,
+					     cpumask_bits(mask));
+}
+
+static int apple_nhi_apply_irq_affinity(unsigned int irq,
+					const struct cpumask *mask)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nhi_apply_irq_affinity, irq, mask);
+	return irq_set_affinity(irq, mask);
+}
+
+static void apple_nhi_set_irq_affinity(unsigned int irq)
+{
+	cpumask_var_t max_cpus;
+
+	if (!zalloc_cpumask_var(&max_cpus, GFP_KERNEL))
+		return;
+
+	if (apple_nhi_get_max_cap_cpus(max_cpus))
+		apple_nhi_apply_irq_affinity(irq, max_cpus);
+
+	free_cpumask_var(max_cpus);
+}
+
+static int apple_nhi_devm_request_irq(struct device *dev, unsigned int irq,
+				      irq_handler_t handler,
+				      unsigned long irqflags,
+				      const char *devname, void *dev_id)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nhi_devm_request_irq, dev, irq,
+				   handler, irqflags, devname, dev_id);
+	return devm_request_irq(dev, irq, handler, irqflags, devname, dev_id);
+}
+
 static int apple_nhi_request_irq(struct tb_ring *ring, bool no_suspend)
 {
 	struct apple_nhi *anhi = nhi_to_anhi(ring->nhi);
 	const char *name;
+	int irq, ret;
 
 	if (ring->is_tx) {
-		ring->irq = anhi->tx_irqs[ring->hop];
+		irq = anhi->tx_irqs[ring->hop];
 		name = anhi->tx_irq_names[ring->hop];
 	} else {
-		ring->irq = anhi->rx_irqs[ring->hop];
+		irq = anhi->rx_irqs[ring->hop];
 		name = anhi->rx_irq_names[ring->hop];
 	}
 
-	return devm_request_irq(anhi->dev, ring->irq, apple_cio_ring_irq,
-				no_suspend ? IRQF_NO_SUSPEND : 0, name, ring);
+	ret = apple_nhi_devm_request_irq(anhi->dev, irq, apple_cio_ring_irq,
+					 no_suspend ? IRQF_NO_SUSPEND : 0,
+					 name, ring);
+	if (ret)
+		return ret;
+
+	/* Leave control ring 0 on default IRQ affinity to avoid idle P-core wakeups. */
+	if (ring->hop > 0)
+		apple_nhi_set_irq_affinity(irq);
+
+	/*
+	 * The ring is already in nhi->{tx,rx}_rings: publish only a requested IRQ
+	 * that has its affinity. Pairs with the smp_load_acquire() in
+	 * apple_nhi_ring_irq_has_affinity() and
+	 * apple_nhi_restore_ring_irq_affinity().
+	 */
+	smp_store_release(&ring->irq, irq);
+	return 0;
+}
+
+static const struct cpumask *apple_nhi_get_irq_affinity(unsigned int irq)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nhi_get_irq_affinity, irq);
+	return irq_get_affinity_mask(irq);
+}
+
+static bool apple_nhi_ring_irq_has_affinity(struct tb_ring *ring,
+					    const struct cpumask *mask)
+{
+	const struct cpumask *cur;
+	int irq;
+
+	lockdep_assert_held(&ring->nhi->lock);
+
+	/* Pairs with the smp_store_release() in apple_nhi_request_irq(). */
+	irq = smp_load_acquire(&ring->irq);
+	if (irq <= 0)
+		return false;
+
+	cur = apple_nhi_get_irq_affinity(irq);
+	return cur && cpumask_equal(cur, mask);
+}
+
+/*
+ * Deep sleep takes all secondary CPUs (including every performance core on
+ * T8103) offline, so migrate_one_irq() resets non-managed ring IRQ affinity to
+ * the CPUs that are left. Note here which data rings still have the mask from
+ * apple_nhi_request_irq(), so that the restore brings back only those and
+ * leaves an affinity set by user space alone.
+ */
+static void apple_nhi_save_ring_irq_affinity(struct apple_nhi *anhi)
+{
+	struct tb_nhi *nhi = &anhi->nhi;
+	cpumask_var_t max_cpus;
+	unsigned int i;
+
+	anhi->affine_rings = 0;
+	if (!nhi->tx_rings || !nhi->rx_rings)
+		return;
+
+	if (!zalloc_cpumask_var(&max_cpus, GFP_KERNEL))
+		return;
+
+	if (apple_nhi_get_max_cap_cpus(max_cpus)) {
+		guard(spinlock_irq)(&nhi->lock);
+		for (i = 1; i < nhi->hop_count; i++) {
+			struct tb_ring *rings[] = { nhi->tx_rings[i], nhi->rx_rings[i] };
+
+			for (int j = 0; j < ARRAY_SIZE(rings); j++) {
+				if (rings[j] &&
+				    apple_nhi_ring_irq_has_affinity(rings[j], max_cpus))
+					anhi->affine_rings |=
+						BIT(apple_cio_ring_index(rings[j]));
+			}
+		}
+	}
+
+	free_cpumask_var(max_cpus);
+}
+
+/*
+ * Does nothing after a sleep that kept a performance core online. nhi->lock
+ * keeps the rings, and so their requested IRQs, from going away. What
+ * apple_nhi_save_ring_irq_affinity() noted counts for one sleep only.
+ */
+static void apple_nhi_restore_ring_irq_affinity(struct apple_nhi *anhi)
+{
+	struct tb_nhi *nhi = &anhi->nhi;
+	u32 affine_rings = anhi->affine_rings;
+	cpumask_var_t max_cpus;
+	unsigned int i;
+
+	anhi->affine_rings = 0;
+	if (!affine_rings || !nhi->tx_rings || !nhi->rx_rings)
+		return;
+
+	if (!zalloc_cpumask_var(&max_cpus, GFP_KERNEL))
+		return;
+
+	if (apple_nhi_get_max_cap_cpus(max_cpus)) {
+		guard(spinlock_irq)(&nhi->lock);
+		for (i = 1; i < nhi->hop_count; i++) {
+			struct tb_ring *rings[] = { nhi->tx_rings[i], nhi->rx_rings[i] };
+
+			for (int j = 0; j < ARRAY_SIZE(rings); j++) {
+				int irq;
+
+				if (!rings[j])
+					continue;
+
+				/* Pairs with the smp_store_release() in apple_nhi_request_irq(). */
+				irq = smp_load_acquire(&rings[j]->irq);
+				if (irq > 0 &&
+				    (affine_rings & BIT(apple_cio_ring_index(rings[j]))) &&
+				    !apple_nhi_ring_irq_has_affinity(rings[j], max_cpus))
+					apple_nhi_apply_irq_affinity(irq, max_cpus);
+			}
+		}
+	}
+
+	free_cpumask_var(max_cpus);
 }
 
 static void apple_nhi_release_irq(struct tb_ring *ring)
@@ -1668,7 +1876,8 @@ static void apple_nhi_release_irq(struct tb_ring *ring)
 		return;
 
 	devm_free_irq(ring->nhi->dev, ring->irq, ring);
-	ring->irq = 0;
+	/* tb_ring_free() took the ring out of nhi->{tx,rx}_rings: no reader to order with. */
+	WRITE_ONCE(ring->irq, 0);
 }
 
 static void apple_nhi_ring_configure(struct tb_ring *ring, u32 flags, u32 e2e_flags)
@@ -3032,6 +3241,7 @@ static int apple_nhi_prepare(struct device *dev)
 	bool expected;
 	int ret;
 
+	apple_nhi_save_ring_irq_affinity(anhi);
 	acio->resume_had_peer = false;
 	/* Only resume recovery reads it: don't take the domain lock otherwise. */
 	if (recovery) {
@@ -3063,6 +3273,8 @@ static int apple_nhi_prepare(struct device *dev)
 		if (READ_ONCE(anhi->cio_s2idle))
 			dev_warn(anhi->dev, "suspend-to-idle with a PCIe tunnel up: the port refused its planned CIO sleep: %d\n",
 				 ret);
+		/* No .complete follows a failed .prepare. */
+		anhi->affine_rings = 0;
 		apple_dpin_resume_retries(acio);
 		scoped_guard(mutex, &acio->pcie_tunnel_lock) {
 			acio->pcie_pm_prepared = false;
@@ -3211,6 +3423,7 @@ static void apple_nhi_complete(struct device *dev)
 
 	apple_nhi_cio_complete(anhi);
 	tb_domain_complete(anhi->tb);
+	apple_nhi_restore_ring_irq_affinity(anhi);
 	/*
 	 * A dark wake sleeps again at once and lights no display: DP IN admission, paused again by
 	 * the next .prepare, stays paused through the gap and reopens at the final wake.
@@ -6241,9 +6454,410 @@ static void apple_cio_pm_post_deferred_test(struct kunit *test)
 	cancel_work_sync(&acio->sleep_dp_undo_work);
 }
 
+static unsigned long apple_nhi_test_cap(int cpu, void *ctx)
+{
+	const unsigned long *caps = ctx;
+
+	return caps[cpu];
+}
+
+static void apple_nhi_irq_affinity_asymmetric_test(struct kunit *test)
+{
+	static const unsigned long m1_caps[8] = {
+		459, 459, 459, 459, 1024, 1024, 1024, 1024,
+	};
+	static const unsigned long m4_caps[10] = {
+		1024, 488, 488, 488, 488, 488, 488, 1024, 1024, 1024,
+	};
+	DECLARE_BITMAP(cpus, 10);
+	DECLARE_BITMAP(mask, 10);
+
+	/* M1-like layout: efficiency CPUs 0-3, performance CPUs 4-7. */
+	bitmap_zero(cpus, 10);
+	bitmap_set(cpus, 0, 8);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_nhi_select_max_cap_cpus(cpus, 8,
+							apple_nhi_test_cap,
+							(void *)m1_caps, mask));
+	KUNIT_EXPECT_EQ(test, mask[0] & GENMASK(7, 0), GENMASK(7, 4));
+
+	/* M4-like layout: performance CPUs 0 and 7-9, efficiency CPUs 1-6. */
+	bitmap_zero(cpus, 10);
+	bitmap_set(cpus, 0, 10);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_nhi_select_max_cap_cpus(cpus, 10,
+							apple_nhi_test_cap,
+							(void *)m4_caps, mask));
+	KUNIT_EXPECT_EQ(test, mask[0] & GENMASK(9, 0), BIT(0) | GENMASK(9, 7));
+
+	/* A CPU that is not possible is never selected. */
+	bitmap_zero(cpus, 10);
+	bitmap_set(cpus, 0, 8);
+	__clear_bit(4, cpus);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_nhi_select_max_cap_cpus(cpus, 8,
+							apple_nhi_test_cap,
+							(void *)m1_caps, mask));
+	KUNIT_EXPECT_EQ(test, mask[0] & GENMASK(7, 0), GENMASK(7, 5));
+}
+
+static void apple_nhi_irq_affinity_symmetric_and_edge_test(struct kunit *test)
+{
+	static const unsigned long sym_caps[4] = { 1024, 1024, 1024, 1024 };
+	static const unsigned long e_only_caps[8] = {
+		459, 459, 459, 459, 1024, 1024, 1024, 1024,
+	};
+	DECLARE_BITMAP(cpus, 8);
+	DECLARE_BITMAP(mask, 8);
+
+	/* Symmetric CPUs keep default IRQ affinity. */
+	bitmap_zero(cpus, 8);
+	bitmap_set(cpus, 0, 4);
+	bitmap_zero(mask, 8);
+	KUNIT_EXPECT_FALSE(test,
+			   apple_nhi_select_max_cap_cpus(cpus, 4,
+							 apple_nhi_test_cap,
+							 (void *)sym_caps, mask));
+
+	/* A single CPU keeps default IRQ affinity. */
+	bitmap_zero(cpus, 8);
+	__set_bit(0, cpus);
+	KUNIT_EXPECT_FALSE(test,
+			   apple_nhi_select_max_cap_cpus(cpus, 4,
+							 apple_nhi_test_cap,
+							 (void *)sym_caps, mask));
+
+	/* Only efficiency CPUs are possible: symmetric. */
+	bitmap_zero(cpus, 8);
+	bitmap_set(cpus, 0, 4);
+	KUNIT_EXPECT_FALSE(test,
+			   apple_nhi_select_max_cap_cpus(cpus, 8,
+							 apple_nhi_test_cap,
+							 (void *)e_only_caps, mask));
+
+	/* Empty CPU mask must fail closed. */
+	bitmap_zero(cpus, 8);
+	KUNIT_EXPECT_FALSE(test,
+			   apple_nhi_select_max_cap_cpus(cpus, 8,
+							 apple_nhi_test_cap,
+							 (void *)e_only_caps, mask));
+}
+
+struct apple_nhi_irq_test_state {
+	int req_ret;
+	int affinity_ret;
+	bool asymmetric;
+	unsigned int req_calls;
+	unsigned int req_irq;
+	unsigned long req_flags;
+	irq_handler_t req_handler;
+	const char *req_name;
+	void *req_dev_id;
+	unsigned int affinity_calls;
+	unsigned int affinity_irq;
+	unsigned int affinity_irqs[8];
+	bool affinity_cpu0_set;
+	bool affinity_after_publish;
+	const struct cpumask *tx_mask;
+	const struct cpumask *rx_mask;
+};
+
+static struct apple_nhi_irq_test_state *apple_nhi_irq_test_ctx;
+
+static int apple_nhi_test_devm_request_irq(struct device *dev, unsigned int irq,
+					   irq_handler_t handler,
+					   unsigned long irqflags,
+					   const char *devname, void *dev_id)
+{
+	struct apple_nhi_irq_test_state *st = apple_nhi_irq_test_ctx;
+
+	st->req_calls++;
+	st->req_irq = irq;
+	st->req_flags = irqflags;
+	st->req_handler = handler;
+	st->req_name = devname;
+	st->req_dev_id = dev_id;
+	return st->req_ret;
+}
+
+static bool apple_nhi_test_get_max_cap_cpus(struct cpumask *mask)
+{
+	struct apple_nhi_irq_test_state *st = apple_nhi_irq_test_ctx;
+
+	if (!st->asymmetric)
+		return false;
+
+	cpumask_set_cpu(0, mask);
+	return true;
+}
+
+static int apple_nhi_test_apply_irq_affinity(unsigned int irq,
+					     const struct cpumask *mask)
+{
+	struct apple_nhi_irq_test_state *st = apple_nhi_irq_test_ctx;
+
+	if (st->affinity_calls < ARRAY_SIZE(st->affinity_irqs))
+		st->affinity_irqs[st->affinity_calls] = irq;
+	st->affinity_calls++;
+	st->affinity_irq = irq;
+	st->affinity_cpu0_set = cpumask_test_cpu(0, mask);
+	if (st->req_dev_id) {
+		struct tb_ring *ring = st->req_dev_id;
+
+		st->affinity_after_publish = READ_ONCE(ring->irq) != 0;
+	}
+	if (irq == 41)
+		st->tx_mask = cpumask_of(0);
+	else if (irq == 51)
+		st->rx_mask = cpumask_of(0);
+	return st->affinity_ret;
+}
+
+static const struct cpumask *apple_nhi_test_get_irq_affinity(unsigned int irq)
+{
+	struct apple_nhi_irq_test_state *st = apple_nhi_irq_test_ctx;
+
+	return irq == 41 ? st->tx_mask : irq == 51 ? st->rx_mask : cpumask_of(0);
+}
+
+static void apple_nhi_request_irq_affinity_test(struct kunit *test)
+{
+	int tx_irqs[2] = { 40, 41 };
+	int rx_irqs[2] = { 50, 51 };
+	const char *tx_names[2] = { "nhi-txring0", "nhi-txring1" };
+	const char *rx_names[2] = { "nhi-rxring0", "nhi-rxring1" };
+	struct apple_nhi *anhi = kunit_kzalloc(test, sizeof(*anhi), GFP_KERNEL);
+	struct tb_ring *ring = kunit_kzalloc(test, sizeof(*ring), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "apple-nhi-irq-test");
+	struct apple_nhi_irq_test_state st = { };
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, anhi);
+	KUNIT_ASSERT_NOT_NULL(test, ring);
+
+	anhi->dev = dev;
+	anhi->tx_irqs = tx_irqs;
+	anhi->rx_irqs = rx_irqs;
+	anhi->tx_irq_names = tx_names;
+	anhi->rx_irq_names = rx_names;
+	ring->nhi = &anhi->nhi;
+
+	apple_nhi_irq_test_ctx = &st;
+	kunit_activate_static_stub(test, apple_nhi_devm_request_irq,
+				   apple_nhi_test_devm_request_irq);
+	kunit_activate_static_stub(test, apple_nhi_get_max_cap_cpus,
+				   apple_nhi_test_get_max_cap_cpus);
+	kunit_activate_static_stub(test, apple_nhi_apply_irq_affinity,
+				   apple_nhi_test_apply_irq_affinity);
+
+	/* Data TX ring (hop > 0) on asymmetric system sets affinity. */
+	st.asymmetric = true;
+	ring->is_tx = true;
+	ring->hop = 1;
+	KUNIT_EXPECT_EQ(test, apple_nhi_request_irq(ring, false), 0);
+	KUNIT_EXPECT_EQ(test, ring->irq, 41);
+	KUNIT_EXPECT_EQ(test, st.req_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.req_irq, 41U);
+	KUNIT_EXPECT_EQ(test, st.req_flags, 0UL);
+	KUNIT_EXPECT_PTR_EQ(test, st.req_handler, &apple_cio_ring_irq);
+	KUNIT_EXPECT_STREQ(test, st.req_name, "nhi-txring1");
+	KUNIT_EXPECT_PTR_EQ(test, st.req_dev_id, ring);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.affinity_irq, 41U);
+	KUNIT_EXPECT_TRUE(test, st.affinity_cpu0_set);
+	KUNIT_EXPECT_FALSE(test, st.affinity_after_publish);
+
+	/* Data RX ring ignores -EINVAL from irq_set_affinity (best-effort). */
+	memset(&st, 0, sizeof(st));
+	ring->irq = 0;
+	st.asymmetric = true;
+	st.affinity_ret = -EINVAL;
+	ring->is_tx = false;
+	ring->hop = 1;
+	KUNIT_EXPECT_EQ(test, apple_nhi_request_irq(ring, true), 0);
+	KUNIT_EXPECT_EQ(test, ring->irq, 51);
+	KUNIT_EXPECT_EQ(test, st.req_flags, (unsigned long)IRQF_NO_SUSPEND);
+	KUNIT_EXPECT_STREQ(test, st.req_name, "nhi-rxring1");
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.affinity_irq, 51U);
+	KUNIT_EXPECT_TRUE(test, st.affinity_cpu0_set);
+	KUNIT_EXPECT_FALSE(test, st.affinity_after_publish);
+
+	/* Control rings (hop == 0) keep default IRQ affinity. */
+	memset(&st, 0, sizeof(st));
+	st.asymmetric = true;
+	ring->is_tx = true;
+	ring->hop = 0;
+	KUNIT_EXPECT_EQ(test, apple_nhi_request_irq(ring, true), 0);
+	ring->is_tx = false;
+	ring->hop = 0;
+	KUNIT_EXPECT_EQ(test, apple_nhi_request_irq(ring, true), 0);
+	KUNIT_EXPECT_EQ(test, st.req_calls, 2U);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 0U);
+
+	/* Symmetric systems do not call irq_set_affinity. */
+	memset(&st, 0, sizeof(st));
+	st.asymmetric = false;
+	ring->is_tx = true;
+	ring->hop = 1;
+	KUNIT_EXPECT_EQ(test, apple_nhi_request_irq(ring, false), 0);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 0U);
+
+	/* Failed devm_request_irq publishes no IRQ and does not touch affinity. */
+	memset(&st, 0, sizeof(st));
+	ring->irq = 0;
+	st.asymmetric = true;
+	st.req_ret = -EBUSY;
+	ring->is_tx = false;
+	ring->hop = 1;
+	KUNIT_EXPECT_EQ(test, apple_nhi_request_irq(ring, false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ring->irq, 0);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 0U);
+
+	/* Exercise the real arch_scale_cpu_capacity path. */
+	kunit_deactivate_static_stub(test, apple_nhi_get_max_cap_cpus);
+	memset(&st, 0, sizeof(st));
+	ring->is_tx = true;
+	ring->hop = 1;
+	KUNIT_EXPECT_EQ(test, apple_nhi_request_irq(ring, false), 0);
+	KUNIT_EXPECT_EQ(test, st.req_calls, 1U);
+
+	apple_nhi_irq_test_ctx = NULL;
+}
+
+static void apple_nhi_restore_ring_irq_affinity_test(struct kunit *test)
+{
+	struct apple_nhi *anhi = kunit_kzalloc(test, sizeof(*anhi), GFP_KERNEL);
+	struct tb_ring **tx_rings = kunit_kcalloc(test, 3, sizeof(*tx_rings), GFP_KERNEL);
+	struct tb_ring **rx_rings = kunit_kcalloc(test, 3, sizeof(*rx_rings), GFP_KERNEL);
+	struct tb_ring *ctl_tx = kunit_kzalloc(test, sizeof(*ctl_tx), GFP_KERNEL);
+	struct tb_ring *ctl_rx = kunit_kzalloc(test, sizeof(*ctl_rx), GFP_KERNEL);
+	struct tb_ring *data_tx = kunit_kzalloc(test, sizeof(*data_tx), GFP_KERNEL);
+	struct tb_ring *data_rx = kunit_kzalloc(test, sizeof(*data_rx), GFP_KERNEL);
+	struct tb_ring *noirq_rx = kunit_kzalloc(test, sizeof(*noirq_rx), GFP_KERNEL);
+	struct apple_nhi_irq_test_state st = { };
+
+	KUNIT_ASSERT_NOT_NULL(test, anhi);
+	KUNIT_ASSERT_NOT_NULL(test, tx_rings);
+	KUNIT_ASSERT_NOT_NULL(test, rx_rings);
+	KUNIT_ASSERT_NOT_NULL(test, ctl_tx);
+	KUNIT_ASSERT_NOT_NULL(test, ctl_rx);
+	KUNIT_ASSERT_NOT_NULL(test, data_tx);
+	KUNIT_ASSERT_NOT_NULL(test, data_rx);
+	KUNIT_ASSERT_NOT_NULL(test, noirq_rx);
+
+	spin_lock_init(&anhi->nhi.lock);
+	anhi->nhi.hop_count = 3;
+	anhi->nhi.tx_rings = tx_rings;
+	anhi->nhi.rx_rings = rx_rings;
+
+	ctl_tx->irq = 40;
+	ctl_rx->irq = 50;
+	data_tx->irq = 41;
+	data_rx->irq = 51;
+	noirq_rx->irq = 0;
+
+	anhi->n_rings = 3;
+	ctl_tx->is_tx = true;
+	data_tx->is_tx = true;
+	data_tx->hop = 1;
+	data_rx->hop = 1;
+	noirq_rx->hop = 2;
+	ctl_tx->nhi = &anhi->nhi;
+	ctl_rx->nhi = &anhi->nhi;
+	data_tx->nhi = &anhi->nhi;
+	data_rx->nhi = &anhi->nhi;
+	noirq_rx->nhi = &anhi->nhi;
+
+	apple_nhi_irq_test_ctx = &st;
+	kunit_activate_static_stub(test, apple_nhi_get_max_cap_cpus,
+				   apple_nhi_test_get_max_cap_cpus);
+	kunit_activate_static_stub(test, apple_nhi_apply_irq_affinity,
+				   apple_nhi_test_apply_irq_affinity);
+
+	kunit_activate_static_stub(test, apple_nhi_get_irq_affinity,
+				   apple_nhi_test_get_irq_affinity);
+
+	/* Only control ring 0 allocated: nothing to save or restore. */
+	st.asymmetric = true;
+	tx_rings[0] = ctl_tx;
+	rx_rings[0] = ctl_rx;
+	apple_nhi_save_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, anhi->affine_rings, 0U);
+	apple_nhi_restore_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 0U);
+
+	/* A sleep that keeps the affinity leaves it alone; a ring without IRQ is skipped. */
+	tx_rings[1] = data_tx;
+	rx_rings[1] = data_rx;
+	rx_rings[2] = noirq_rx;
+	st.tx_mask = cpumask_of(0);
+	st.rx_mask = cpumask_of(0);
+	apple_nhi_save_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, anhi->affine_rings, BIT(1) | BIT(4));
+	apple_nhi_restore_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, anhi->affine_rings, 0U);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 0U);
+
+	/* A sleep that drops the affinity gets it back, also twice in a row (dark wake). */
+	for (int i = 1; i <= 2; i++) {
+		apple_nhi_save_ring_irq_affinity(anhi);
+		st.tx_mask = cpu_none_mask;
+		st.rx_mask = cpu_none_mask;
+		apple_nhi_restore_ring_irq_affinity(anhi);
+		KUNIT_EXPECT_EQ(test, anhi->affine_rings, 0U);
+		KUNIT_EXPECT_EQ(test, st.affinity_calls, 2U * i);
+		KUNIT_EXPECT_EQ(test, st.affinity_irqs[2 * i - 2], 41U);
+		KUNIT_EXPECT_EQ(test, st.affinity_irqs[2 * i - 1], 51U);
+		KUNIT_EXPECT_TRUE(test, st.affinity_cpu0_set);
+	}
+
+	/* An affinity that user space changed before sleep is not replaced. */
+	st.affinity_calls = 0;
+	st.rx_mask = cpu_none_mask;
+	apple_nhi_save_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, anhi->affine_rings, BIT(1));
+	st.tx_mask = cpu_none_mask;
+	apple_nhi_restore_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.affinity_irqs[0], 41U);
+
+	/* A restore without a save before it does nothing. */
+	st.affinity_calls = 0;
+	st.tx_mask = cpu_none_mask;
+	apple_nhi_restore_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 0U);
+
+	/* Without ring arrays both do nothing, and nothing stays noted. */
+	anhi->nhi.tx_rings = NULL;
+	anhi->affine_rings = BIT(1);
+	apple_nhi_restore_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, anhi->affine_rings, 0U);
+	apple_nhi_save_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, anhi->affine_rings, 0U);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 0U);
+	anhi->nhi.tx_rings = tx_rings;
+
+	/* Symmetric systems save and restore nothing. */
+	memset(&st, 0, sizeof(st));
+	st.asymmetric = false;
+	st.tx_mask = cpumask_of(0);
+	st.rx_mask = cpumask_of(0);
+	apple_nhi_save_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, anhi->affine_rings, 0U);
+	apple_nhi_restore_ring_irq_affinity(anhi);
+	KUNIT_EXPECT_EQ(test, st.affinity_calls, 0U);
+
+	apple_nhi_irq_test_ctx = NULL;
+}
+
 static struct kunit_case apple_cio_pm_test_cases[] = {
 	KUNIT_CASE(apple_cio_pm_notify_trylock_prepare_test),
 	KUNIT_CASE(apple_cio_pm_post_deferred_test),
+	KUNIT_CASE(apple_nhi_irq_affinity_asymmetric_test),
+	KUNIT_CASE(apple_nhi_irq_affinity_symmetric_and_edge_test),
+	KUNIT_CASE(apple_nhi_request_irq_affinity_test),
+	KUNIT_CASE(apple_nhi_restore_ring_irq_affinity_test),
 	{ }
 };
 
