@@ -767,6 +767,8 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 			if (params->mode < IEEE80211_CONN_MODE_HE)
 				break;
 			ieee80211_parse_tpe(&elems->tpe, pos, elen);
+			if (calc_crc)
+				crc = crc32_be(crc, pos - 2, elen + 2);
 			break;
 		case WLAN_EID_EXTENSION:
 			ieee80211_parse_extension_element(calc_crc ?
