@@ -602,6 +602,60 @@ static bool check_late_finish(void)
  return true;
 }
 
+/*
+ * One stream hangs the decoder just after another one's picture has finished.
+ * That picture waits for the worker, which does the reset first.
+ */
+static bool check_finished_picture(void)
+{
+ struct stop_fixture t;
+ struct vb2_v4l2_buffer s[7]={},p[7]={};
+
+ stop_init(&t);
+ stop_submit(&t,0,&s[0],&p[0]);
+ stop_submit(&t,1,&s[1],&p[1]);
+ avd_frame_complete(&t.d,t.d.frames[1].tag,0);
+ assert(t.d.frames[1].state==AVD_FRAME_DONE&&!p[1].done);
+ t.d.frames[0].deadline=jiffies;
+ avd_queue_worker(&t.d.queue_work);
+ assert(!t.d.inflight&&!pm_refs&&t.d.storm_count==1);
+ assert(p[0].done==1&&p[0].result==VB2_BUF_STATE_ERROR&&t.c[0].broken);
+ assert(p[1].done==1&&s[1].done==1&&!t.c[1].broken);
+ if (p[1].result!=VB2_BUF_STATE_DONE||s[1].result!=VB2_BUF_STATE_DONE) {
+  puts("FAIL: a reset failed a picture that was already finished");
+  return false;
+ }
+ /* One that finished with an error still fails. */
+ stop_submit(&t,1,&s[2],&p[2]);
+ avd_frame_complete(&t.d,t.d.frames[0].tag,-EINVAL);
+ avd_reset_queue(&t.d,-ETIMEDOUT);
+ avd_retire(&t.d);
+ assert(p[2].done==1&&p[2].result==VB2_BUF_STATE_ERROR&&t.c[1].broken);
+ /* The next picture of the same stream hangs: only that one fails. */
+ stop_init(&t);
+ stop_submit(&t,0,&s[3],&p[3]);
+ stop_submit(&t,0,&s[4],&p[4]);
+ assert(t.d.inflight==2&&t.d.frames[1].state==AVD_FRAME_SUBMITTED);
+ avd_frame_complete(&t.d,t.d.frames[0].tag,0);
+ t.d.frames[1].deadline=jiffies;
+ avd_queue_worker(&t.d.queue_work);
+ assert(p[3].done==1&&p[3].result==VB2_BUF_STATE_DONE);
+ assert(p[4].done==1&&p[4].result==VB2_BUF_STATE_ERROR&&t.c[0].broken);
+ assert(!t.d.inflight&&!pm_refs&&!running);
+ /* The older picture hangs with a newer one of its stream finished. */
+ stop_init(&t);
+ stop_submit(&t,0,&s[5],&p[5]);
+ stop_submit(&t,0,&s[6],&p[6]);
+ avd_frame_complete(&t.d,t.d.frames[1].tag,0);
+ t.d.frames[0].deadline=jiffies;
+ avd_queue_worker(&t.d.queue_work);
+ assert(p[5].done==1&&p[5].result==VB2_BUF_STATE_ERROR&&t.c[0].broken);
+ assert(p[6].done==1&&p[6].result==VB2_BUF_STATE_DONE);
+ assert(!t.d.inflight&&!pm_refs&&!running);
+ puts("PASS: a reset keeps a picture that was already finished");
+ return true;
+}
+
 static int session_result;
 static int stop_session_start(struct avd_ctx *c) { (void)c;return session_result; }
 
@@ -1083,6 +1137,8 @@ int main(void) {
   exit(1);
  check_backend_failures();
  check_held_reset();
+ if (!check_finished_picture())
+  exit(1);
  check_dst_fence_atomic_and_races();
  check_dst_fence_abba_threads();
  puts("PASS: production dispatch/retire: rest/wake, final/held slices, two contexts, capacity retry, prepare/PM/abort errors, exactly-once job_finish");
@@ -1217,6 +1273,7 @@ def main():
                     function(source, 'avd_frame_signal_dst_fence') +
                     function(source, 'avd_reset_queue') +
                     function(source, 'avd_send_frame') +
+                    function(source, 'avd_frame_complete') +
                     function(source, 'avd_retire') +
                     function(source, 'avd_active_inflight') +
                     function(source, 'avd_queue_submit_work') +

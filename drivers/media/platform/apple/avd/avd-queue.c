@@ -388,11 +388,14 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 			continue;
 		}
 		/*
-		 * A copied partial slice has no firmware ownership. Keep its
-		 * successful completion and CAPTURE hold while the stream
-		 * handles any failure from the older picture.
+		 * A picture that is already finished only waits for retirement:
+		 * the decoder is done with its buffers, so the reset takes
+		 * nothing from it. A copied partial slice never was in the
+		 * decoder at all; it also keeps its CAPTURE hold while the
+		 * stream handles any failure from the older picture. The one
+		 * blamed for this reset fails, even if it finished since.
 		 */
-		if (f->state == AVD_FRAME_DONE && f->scheduler_held && !f->status)
+		if (f->state == AVD_FRAME_DONE && !f->status && !f->hw_failed)
 			continue;
 		f->status = status;
 		f->state = AVD_FRAME_DONE;
@@ -449,9 +452,9 @@ static void avd_queue_worker(struct work_struct *work)
 	if (avd->stopping)
 		goto unlock;
 	/*
-	 * The reset fails every frame, but only the one that hung the decoder caused it. That is
-	 * the submitted one due first: this can run a while after its deadline, when frames that
-	 * were stuck behind it are overdue too.
+	 * The reset fails every unfinished frame, but only the one that hung the decoder caused
+	 * it. That is the submitted one due first: this can run a while after its deadline, when
+	 * frames that were stuck behind it are overdue too.
 	 */
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	now = jiffies;
