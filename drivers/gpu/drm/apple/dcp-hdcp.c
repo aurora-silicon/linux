@@ -1570,6 +1570,8 @@ void dcp_hdcp_commit(struct drm_atomic_commit *state)
 	struct drm_connector *conn;
 	int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_commit, state);
+
 	for_each_new_connector_in_state(state, conn, new, i) {
 		struct apple_connector *connector;
 		struct platform_device *pdev;
@@ -1595,6 +1597,8 @@ void dcp_hdcp_iboot_commit(struct drm_atomic_commit *state)
 	struct drm_connector_state *new;
 	struct drm_connector *conn;
 	int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_iboot_commit, state);
 
 	for_each_new_connector_in_state(state, conn, new, i) {
 		struct dcp_iboot *ib = to_dcp_iboot(conn->dev);
