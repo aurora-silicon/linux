@@ -1268,6 +1268,9 @@ ASAHI_TESTS = {
                                    'failed-unnoted', 'succeeded-noted', 'signalled-kept',
                                    'owner-keeps-failures'), []),
     'g17-compute-deadline-tests.py': [([], PASS)],
+    'g17-post-pub-alloc-tests.py': [([], PASS)]
+        + mutations('--mutation', ('vacate-uses-gfp-kernel', 'clear-drops-capacity',
+                                   'published-sources-grows-out'), []),
     'g17-compute-growth-deadline-tests.py': [([], PASS)],
     'g17-render-template-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip_ta_vdm_patch',
