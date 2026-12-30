@@ -1858,6 +1858,12 @@ ASAHI_TESTS = {
                                    'drop-soc-die-hot', 'wrong-soc-die-limits',
                                    'inverted-soc-die-limits'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't6021-fan-guard-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-j414c-guard-keys', 'drop-j414c-guard-limit',
+                                   'drop-j414c-guard-hyst', 'wrong-j414c-guard-hyst',
+                                   'bad-j414c-guard-key', 'drop-j414c-manual-control',
+                                   'spill-j475c'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't8132-air-pmp-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('disable-pmp', 'disable-dcp', 'disable-request'),
                     ['--dtc', '{dtc}']),
