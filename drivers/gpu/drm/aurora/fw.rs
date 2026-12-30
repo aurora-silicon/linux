@@ -104,7 +104,7 @@ pub(crate) use self::debugfs::region_c_effort_offset;
 use self::debugfs::{CachedPoolView, DebugfsState, DebugfsFiles, create_debugfs_files};
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::events::{
-    WAIT_UTIL_MIN_BASE, SYNCOBJ_WAIT_HINT_SHORT_MS,
+    decode_compute_record_control, WAIT_UTIL_MIN_BASE, SYNCOBJ_WAIT_HINT_SHORT_MS,
     SYNCOBJ_WAIT_HINT_LONG_MS, syncobj_wait_hint_ms, take_event,
     any_active_slot_in_flight_except,
 };
@@ -112,7 +112,11 @@ pub(crate) use self::events::{
     top_cpu_util_min, backlog_cpu_util_min, ActiveSlotMask, AuxSlotAliases, FeedDetector,
     slots_work_left_except,
 };
-use self::events::{COMP_RECORDS, CompScan};
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) use self::events::CompScan;
+#[cfg(not(CONFIG_KUNIT = "y"))]
+use self::events::CompScan;
+use self::events::COMP_RECORDS;
 pub(crate) use self::memory::{
     SKSM_COMP_QID_BASE, SKSM_COMP_GRAPH_SLOTS, KilledSchedPages, avoid_mask, pick_qid,
     PooledGraph, IdlePool, ShrinkStep, FwObj, CachedFamily, SKSM_RENDER_QUEUE_SIZE, FwPool,

@@ -1471,6 +1471,18 @@ unsafe impl Sync for StampSlot {}
 // SAFETY: Owned by a queue or device slot table.
 unsafe impl Send for StampSlot {}
 
+/// Preserves the earliest non-zero firmware start timestamp across compute preemption/resume.
+#[inline]
+pub(crate) const fn merge_earliest_start(old: u64, new: u64) -> u64 {
+    if old != 0 && new != 0 {
+        if old < new { old } else { new }
+    } else if old != 0 {
+        old
+    } else {
+        new
+    }
+}
+
 impl StampSlot {
     #[inline(never)]
     pub(crate) fn new_arc_with_base(
@@ -2195,14 +2207,27 @@ impl StampSlot {
     }
 
     pub(crate) fn note_compute_record(&self, kick: u64, start: u64, end: u64) {
+        if start == 0 || end < start {
+            return;
+        }
         let mut g = self.inner.lock();
         let mut i = g.tail;
         while i != g.head {
             let e = &mut g.ring[i & STAMP_RING_MASK];
             if e.kick != 0 && e.kick & KICK_MASK == kick {
                 match e.fw_times {
-                    FwTimes::M5Compute(_) => e.fw_times = FwTimes::M5Compute([start, end]),
-                    FwTimes::G17pCompute(_) => e.fw_times = FwTimes::G17pCompute([start, end]),
+                    FwTimes::M5Compute([old_s, old_e]) => {
+                        e.fw_times = FwTimes::M5Compute([
+                            merge_earliest_start(old_s, start),
+                            old_e.max(end),
+                        ]);
+                    }
+                    FwTimes::G17pCompute([old_s, old_e]) => {
+                        e.fw_times = FwTimes::G17pCompute([
+                            merge_earliest_start(old_s, start),
+                            old_e.max(end),
+                        ]);
+                    }
                     _ => {}
                 }
                 return;
@@ -2210,7 +2235,7 @@ impl StampSlot {
             i = i.wrapping_add(1);
         }
         let inner = &mut *g;
-        if start == 0 || end <= start {
+        if end == start {
             return;
         }
         if let Some(at) = inner.late_kicks.iter().position(|&k| k != 0 && k & KICK_MASK == kick) {
