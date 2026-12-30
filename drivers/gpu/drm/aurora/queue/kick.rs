@@ -1753,6 +1753,11 @@ impl Queue {
                         continue 'cmds;
                     };
                     if gate_flushed && !self.spec.is_classic() && wn.is_none() {
+                        if let Some(t) = admitted_ticket.take() {
+                            if let Some(slot) = g.mesh_ticket.get_mut(self.lane(cmd)) {
+                                *slot = Some((cmd.end_cons, t));
+                            }
+                        }
                         continue 'retry;
                     }
                     if !self.fw.is_healthy() { return Err(EIO); }
@@ -1775,6 +1780,7 @@ impl Queue {
                         clpc_poked = true;
                     }
                     let has_replay = replay.is_some();
+                    let rings_before = db.rings();
                     let fence = if is_compute {
                         if self.spec.is_classic() {
                             let compute = self.classic_compute.as_ref().ok_or(ENODEV)?;
@@ -1816,6 +1822,13 @@ impl Queue {
                             render_layout, mesh_storage, prep_rgen, drained, long, has_replay,
                         )?
                     };
+                    if !self.spec.is_classic()
+                        && should_close_shared_wns_after_submit(
+                            rings_before, db.rings(), db.is_pending(),
+                        )
+                    {
+                        close_shared_wns(&mut render_wn, &mut compute_wn);
+                    }
                     if !self.fw.is_healthy() && (is_compute || !self.spec.is_classic()) {
                         if is_compute {
                             comp_slot.abort_all(EIO);
@@ -1847,46 +1860,17 @@ impl Queue {
             if drained {
                 if share_backlog {
                     if let Some(h_ref) = head.as_ref() {
-                        let cur_lane = h_ref.lane;
-                        let cap = backlog_wn_batch_cap(
-                            self.spec.is_m5_family(), cur_lane, self.render_pairs,
-                        )
-                        .min(completed_batch.capacity());
-                        let open_has_outputs = if cur_lane == LANE_RENDER {
+                        let open_has_outputs = if h_ref.lane == LANE_RENDER {
                             render_wn.iter().any(SharedWn::has_outputs)
                         } else {
                             compute_wn.iter().any(SharedWn::has_outputs)
                         };
-                        let same_lane_nonempty =
-                            g.backlog.get(cur_lane).is_some_and(|b| !b.is_empty());
-                        if backlog_wn_chain_allowed(
-                            !h_ref.replay.is_empty(),
-                            !h_ref.ts_writes.is_empty(),
-                            db.is_pending(),
+                        if self.chain_completed_backlog(
+                            &mut g, &mut completed_batch, &mut head, fw_waits, db.is_pending(),
                             open_has_outputs,
-                            fw_waits.untaken(),
-                            completed_batch.len(),
-                            cap,
-                            same_lane_nonempty,
                         ) {
-                            if let Some(h) = head.take() {
-                                g.part_ended(&h);
-                                let comp = self.compute_pending_of(&g);
-                                let rend = self.render_pending_of(&g);
-                                let foreign = g.foreign_ts_writers.snapshot_pending();
-                                let (d, slot) = unbox(h);
-                                g.head_box = Some(slot);
-                                let _ = completed_batch.push_within_capacity(CompletedBacklog {
-                                    d, comp, rend, foreign,
-                                });
-                                if let Some(next_h) = self.try_pop_same_lane_backlog_head(
-                                    &mut g, cur_lane, fw_waits,
-                                ) {
-                                    head = Some(next_h);
-                                    kick_long = false;
-                                    continue;
-                                }
-                            }
+                            kick_long = false;
+                            continue;
                         }
                     }
                 }

@@ -1892,4 +1892,215 @@ mod kick_scratch_tests {
         assert!(wn_split_before(limit, limit, false, false));
         assert!(!wn_split_before(limit - 1, limit, false, false));
     }
+
+    #[test]
+    fn test_sksm_wn_close_on_doorbell_rings_and_fast_claim() {
+        // 1) DeferredDoorbell ring counter and post-submit SharedWn close predicate cover:
+        //    - deferred publish (stays open)
+        //    - immediate publish with defer=false or hold=None (closes)
+        //    - internal publish() flush on priority change or 2-key overflow (closes even while
+        //      the new key remains pending!)
+        //    - internal db.flush() (v26b123 mailbox register / m5_pair_busy) followed by deferred
+        //      publish (closes because rings() advanced)
+        //    - m5_pair_busy direct KSM advance on empty db (`note_hw_ring`) with or without
+        //      subsequent deferred fallback publish (closes).
+        let mut st = DeferredDoorbell::<()>::new();
+        let k_rend = DoorbellKey { compute: false, dm: 2, prio: 2 };
+        let k_comp = DoorbellKey { compute: true, dm: 2, prio: 2 };
+        let k_dm0 = DoorbellKey { compute: false, dm: 0, prio: 2 };
+        let k_dm1 = DoorbellKey { compute: false, dm: 1, prio: 2 };
+        let k_hi = DoorbellKey { compute: false, dm: 2, prio: 3 };
+        let mut rang_cnt = 0u32;
+
+        // Deferred publish: no ring, pending stays true -> SharedWn stays open.
+        let r0 = st.rings();
+        assert!(st.publish(k_rend, Some(()), |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert_eq!(st.rings(), r0);
+        assert_eq!(rang_cnt, 0);
+        assert!(st.is_pending());
+        assert!(!should_close_shared_wns_after_submit(r0, st.rings(), st.is_pending()));
+
+        // Same-message deferred publish coalesces with zero rings -> SharedWn stays open.
+        let r1 = st.rings();
+        assert!(st.publish(k_comp, Some(()), |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert_eq!(st.rings(), r1);
+        assert_eq!(rang_cnt, 0);
+        assert!(!should_close_shared_wns_after_submit(r1, st.rings(), st.is_pending()));
+
+        // Distinct dm at same prio fits in 2-slot buffer without ringing -> stays open.
+        let r2 = st.rings();
+        assert!(st.publish(k_dm0, Some(()), |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert_eq!(st.rings(), r2);
+        assert_eq!(rang_cnt, 0);
+        assert!(!should_close_shared_wns_after_submit(r2, st.rings(), st.is_pending()));
+
+        // 3rd distinct key overflows 2-key buffer -> internal flush rings prior 2 keys while
+        // deferring k_dm1 (`is_pending() == true`). Must close SharedWns because rings() moved!
+        let r3 = st.rings();
+        assert!(st.publish(k_dm1, Some(()), |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert_eq!(rang_cnt, 2);
+        assert_eq!(st.rings(), r3.wrapping_add(2));
+        assert!(st.is_pending());
+        assert!(should_close_shared_wns_after_submit(r3, st.rings(), st.is_pending()));
+
+        // Priority transition flushes pending key internally while deferring k_hi -> must close!
+        let r4 = st.rings();
+        assert!(st.publish(k_hi, Some(()), |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert_eq!(rang_cnt, 3);
+        assert_eq!(st.rings(), r4.wrapping_add(1));
+        assert!(st.is_pending());
+        assert!(should_close_shared_wns_after_submit(r4, st.rings(), st.is_pending()));
+
+        // Immediate publish (`hold == None`, modeling `defer == false` or `port.hold() == None`):
+        // rings pending + new key, `!is_pending()` -> must close!
+        let r5 = st.rings();
+        assert!(st.publish(k_rend, None, |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert_eq!(rang_cnt, 5);
+        assert_eq!(st.rings(), r5.wrapping_add(2));
+        assert!(!st.is_pending());
+        assert!(should_close_shared_wns_after_submit(r5, st.rings(), st.is_pending()));
+
+        // Immediate publish on empty doorbell (`hold == None`) -> rings 1, `!is_pending()` -> close!
+        let r6 = st.rings();
+        assert!(st.publish(k_rend, None, |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert_eq!(rang_cnt, 6);
+        assert_eq!(st.rings(), r6.wrapping_add(1));
+        assert!(!st.is_pending());
+        assert!(should_close_shared_wns_after_submit(r6, st.rings(), st.is_pending()));
+
+        // Internal `db.flush()` mid-submit (v26b123 register or m5_pair_busy) followed by a
+        // deferred publish of the current command -> rings() advanced, so even with
+        // `is_pending() == true`, SharedWns MUST close!
+        assert!(st.publish(k_rend, Some(()), |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        let r7 = st.rings();
+        assert!(st.flush(|_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert!(st.publish(k_comp, Some(()), |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert_eq!(rang_cnt, 7);
+        assert_eq!(st.rings(), r7.wrapping_add(1));
+        assert!(st.is_pending());
+        assert!(should_close_shared_wns_after_submit(r7, st.rings(), st.is_pending()));
+        assert!(st.flush(|_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert!(!st.is_pending());
+
+        // `m5_pair_busy` on an empty doorbell: `db.flush()` rings 0, `db.note_hw_ring()` marks
+        // the direct KSM advance so both `try_advance == true` (`!is_pending()`) and
+        // `try_advance == false` + deferred fallback (`is_pending() == true`) close SharedWns.
+        let r8 = st.rings();
+        assert!(st.flush(|_| { rang_cnt += 1; Ok(()) }).is_ok());
+        st.note_hw_ring();
+        assert!(should_close_shared_wns_after_submit(r8, st.rings(), st.is_pending()));
+        assert!(st.publish(k_rend, Some(()), |_| { rang_cnt += 1; Ok(()) }).is_ok());
+        assert!(st.is_pending());
+        assert!(should_close_shared_wns_after_submit(r8, st.rings(), st.is_pending()));
+        assert!(st.flush(|_| { rang_cnt += 1; Ok(()) }).is_ok());
+
+        // 2) Fast-path `claim_with` lease-close discipline on real WnTable:
+        //    - Engine switch (render -> compute) closes `other` before fast-path claim, allowing
+        //      completed opposite-engine leases to be reclaimed immediately.
+        //    - Active slot split closes its old lease before fast-path claim while preserving
+        //      same-generation peer slots (dual-pair alternating P0 -> P1 -> P0 -> P1).
+        //    - Reset-generation change or query_access closes peer slots before fast-path claim.
+        let mut table = crate::vm::WnTable::new();
+        let ctx_words = WnWords::new();
+        let slot = Arc::pin_init(StampSlot::new(46, core::ptr::null_mut()), GFP_KERNEL).unwrap();
+        let comps: [AtomicU32; crate::vm::SKSM_WN_COUNT] =
+            [const { AtomicU32::new(0) }; crate::vm::SKSM_WN_COUNT];
+
+        struct TrackedOpen {
+            idx: usize,
+            rgen: u64,
+            ctx_va: u64,
+            len: usize,
+            outputs: bool,
+        }
+
+        let open_lease = |table: &mut crate::vm::WnTable, idx: usize, stamp: u64, kicks: u32| {
+            comps[idx].store(0, Ordering::Release);
+            table.set_lease_for_test(
+                idx,
+                crate::vm::WnLease {
+                    slot: core::ptr::from_ref(&*slot),
+                    stamp,
+                    comp: comps[idx].as_ptr().cast_const(),
+                    min_comp: kicks,
+                    open: true,
+                },
+            );
+        };
+
+        // Open render pair 0 & pair 1 at rgen=1; complete pair 0's stamp + comp.
+        let (_f0, st0) = slot.push(false).unwrap();
+        let (p0_idx, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        open_lease(&mut table, p0_idx, st0, RENDER_WN_KICKS);
+        let (_f1, st1) = slot.push(false).unwrap();
+        let (p1_idx, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        open_lease(&mut table, p1_idx, st1, RENDER_WN_KICKS);
+
+        let mut rend_open = [
+            Some(TrackedOpen { idx: p0_idx, rgen: 1, ctx_va: 0x1000, len: 8, outputs: false }),
+            Some(TrackedOpen { idx: p1_idx, rgen: 1, ctx_va: 0x2000, len: 1, outputs: false }),
+        ];
+        let mut comp_open: [Option<TrackedOpen>; 1] = [None];
+
+        // Retire st0 and mark p0_idx completed on hardware.
+        assert_eq!(slot.retire_hardirq(st0, 1), 1);
+        comps[p0_idx].store(RENDER_WN_KICKS.to_le(), Ordering::Release);
+
+        // Next render on pair 0 splits (len == 8 == limit): pair 0's old lease closes BEFORE
+        // fast-path claim_with, so p0_idx is immediately reclaimed while pair 1 stays open!
+        let split_p0 = rend_open[0].take().filter(|s| {
+            s.rgen == 1 && s.ctx_va == 0x1000 && !wn_split_before(s.len, 8, s.outputs, false)
+        });
+        assert!(split_p0.is_none());
+        table.close_lease_for_test(p0_idx);
+        assert!(!table.lease_open_for_test(p0_idx));
+        assert!(table.lease_open_for_test(p1_idx));
+        let (p0_new, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        assert!(!table.is_claimed_for_test(p0_idx));
+        assert!(table.is_claimed_for_test(p1_idx));
+        let (_f2, st2) = slot.push(false).unwrap();
+        open_lease(&mut table, p0_new, st2, RENDER_WN_KICKS);
+        rend_open[0] = Some(TrackedOpen {
+            idx: p0_new, rgen: 1, ctx_va: 0x1000, len: 1, outputs: false,
+        });
+
+        // Retire st1 + st2 and mark both render WNs completed on hardware.
+        assert_eq!(slot.retire_hardirq(st2, 2), 2);
+        comps[p1_idx].store(RENDER_WN_KICKS.to_le(), Ordering::Release);
+        comps[p0_new].store(RENDER_WN_KICKS.to_le(), Ordering::Release);
+
+        // Switch engine to compute (`other = rend_open`): closing `other` before fast-path
+        // claim_with marks both render leases `open == false` and reclaims them immediately.
+        for s in rend_open.iter_mut() {
+            if let Some(old) = s.take() {
+                table.close_lease_for_test(old.idx);
+            }
+        }
+        assert!(!table.lease_open_for_test(p1_idx));
+        assert!(!table.lease_open_for_test(p0_new));
+        let (c0_idx, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        assert!(!table.is_claimed_for_test(p1_idx));
+        assert!(!table.is_claimed_for_test(p0_new));
+        let (_f3, st3) = slot.push(false).unwrap();
+        open_lease(&mut table, c0_idx, st3, COMPUTE_WN_KICKS);
+        comp_open[0] = Some(TrackedOpen {
+            idx: c0_idx, rgen: 1, ctx_va: 0x3000, len: 1, outputs: false,
+        });
+
+        // Query-access or rgen-change split closes peer slots before fast-path claim_with.
+        assert_eq!(slot.retire_hardirq(st3, 3), 1);
+        comps[c0_idx].store(COMPUTE_WN_KICKS.to_le(), Ordering::Release);
+        for s in comp_open.iter_mut() {
+            if s.as_ref().is_some_and(|o| o.rgen != 2) {
+                if let Some(old) = s.take() {
+                    table.close_lease_for_test(old.idx);
+                }
+            }
+        }
+        assert!(!table.lease_open_for_test(c0_idx));
+        let (c1_idx, _) = ctx_words.claim_with(|o, next| table.claim_for(o, next)).unwrap();
+        assert!(!table.is_claimed_for_test(c0_idx));
+        table.release(c1_idx);
+        assert_eq!(table.claimed_count_for_test(), 0);
+    }
 }

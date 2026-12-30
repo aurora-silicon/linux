@@ -1302,6 +1302,10 @@ impl Queue {
             let invalidate = m5_render_ksm_invalidate(sr.registered, prio);
             if m5_pair_busy && !configure && !g17d {
                 db.flush();
+                // `sksm_try_advance_m5_render_pair` pokes KSM hardware immediately even when
+                // `db` had no pending doorbells or falls back to the work ring; record a ring
+                // so `kick_core` closes all open `SharedWn`s after this submit.
+                db.note_hw_ring();
                 // SAFETY: `fs_support` & `ta_support` cover `SKSM_SUPPORT_STAMP_OFF`.
                 let (fs_sp, ta_sp) = unsafe {
                     (

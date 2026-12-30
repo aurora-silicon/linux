@@ -862,6 +862,54 @@ impl Queue {
         Some(slot.write(item))
     }
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chain_completed_backlog(
+        &self,
+        g: &mut QueueInner,
+        completed_batch: &mut KVec<CompletedBacklog>,
+        head: &mut Option<KBox<Deferred>>,
+        fw_waits: &mut FwWaits,
+        db_pending: bool,
+        open_has_outputs: bool,
+    ) -> bool {
+        let Some(h_ref) = head.as_ref() else {
+            return false;
+        };
+        let cur_lane = h_ref.lane;
+        let cap = backlog_wn_batch_cap(self.spec.is_m5_family(), cur_lane, self.render_pairs)
+            .min(completed_batch.capacity());
+        let same_lane_nonempty = g.backlog.get(cur_lane).is_some_and(|b| !b.is_empty());
+        if !backlog_wn_chain_allowed(
+            !h_ref.replay.is_empty(),
+            !h_ref.ts_writes.is_empty(),
+            db_pending,
+            open_has_outputs,
+            fw_waits.untaken(),
+            completed_batch.len(),
+            cap,
+            same_lane_nonempty,
+        ) {
+            return false;
+        }
+        let Some(h) = head.take() else {
+            return false;
+        };
+        g.part_ended(&h);
+        let comp = self.compute_pending_of(g);
+        let rend = self.render_pending_of(g);
+        let foreign = g.foreign_ts_writers.snapshot_pending();
+        let (d, slot) = unbox(h);
+        g.head_box = Some(slot);
+        let _ = completed_batch.push_within_capacity(CompletedBacklog {
+            d, comp, rend, foreign,
+        });
+        if let Some(next_h) = self.try_pop_same_lane_backlog_head(g, cur_lane, fw_waits) {
+            *head = Some(next_h);
+            return true;
+        }
+        false
+    }
+    #[inline(never)]
     pub(super) fn finish_completed_backlog(&self, mut batch: KVec<CompletedBacklog>) {
         for cb in batch.drain_all() {
             self.resolve_deferred(cb.d, cb.comp, cb.rend, cb.foreign, None);

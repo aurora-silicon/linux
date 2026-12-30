@@ -578,6 +578,17 @@ pub(super) fn close_shared_wns(render_wn: &mut [SharedWn<'_>], compute_wn: &mut 
     }
 }
 
+/// Whether open shared WorkNodes must be closed right after an SKSM submission.
+/// Any hardware doorbell ring or direct KSM advance (`rings_after != rings_before`), or
+/// leaving the submission without a deferred doorbell (`!db_pending`), means firmware may
+/// already observe the published WorkNode so no subsequent command may mutate `wn_cnt`.
+#[inline(always)]
+pub(crate) const fn should_close_shared_wns_after_submit(
+    rings_before: u32, rings_after: u32, db_pending: bool,
+) -> bool {
+    rings_after != rings_before || !db_pending
+}
+
 impl<'a> WnTurn<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn commit(
@@ -669,8 +680,21 @@ pub(super) fn acquire_sksm_wn_from<'a>(
     prep_rgen: u64, ctx_va: u64, query_access: bool, from_kick: bool, wait_ms: u32,
     db: &mut KickDoorbells<'_>, wn: &mut Option<WnClaim<'a>>, wn_share: &mut Option<WnShare<'a>>,
 ) -> Result<Option<Option<Fence>>> {
+    // Switching engines (render <-> compute) closes the other engine's open WNs before
+    // fast-path claiming so completed leases can be reclaimed and never stay `open == true`.
+    for s in other.iter_mut() {
+        s.close();
+    }
     *wn_share = primary[active].take_share(prep_rgen, ctx_va, query_access);
     if wn_share.is_none() {
+        // `take_share` already closed `primary[active]`'s prior lease on split. Close any
+        // peer in `primary` on reset-generation change or query access while preserving
+        // same-generation dual-pair alternating shares (`P0 -> P1 -> P0 -> P1`).
+        for s in primary.iter_mut() {
+            if s.open.as_ref().is_some_and(|o| o.rgen != prep_rgen || query_access) {
+                s.close();
+            }
+        }
         if let Some((idx, word)) = wn_words.claim_with(|owner, next| vm.claim_sksm_wn(owner, next))
         {
             *wn_since = None;
