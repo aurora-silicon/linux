@@ -142,12 +142,25 @@ u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *route)
 					       route->mux_index);
 }
 
+/*
+ * Did a firmware sleep release this route's display while an HDMI display waited for the
+ * pipeline? The HDMI display still waits, so its HPD does not keep this route from taking
+ * the pipeline back. It keeps every other route from it, as before the sleep.
+ */
+static bool dcp_typec_route_returns(struct apple_dcp_typec_route *route)
+{
+	return READ_ONCE(route->dcp->sleep_hdmi_route) == route &&
+	       dcp_fabric_sleep_hdmi_waits(route->dcp);
+}
+
 /* Keep a live fixed output on its own pipeline. */
 bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
 
 	if (dcp->fixed_connector_type == DRM_MODE_CONNECTOR_USB)
+		return false;
+	if (dcp_typec_route_returns(route))
 		return false;
 	/* Its HDMI display gave the pipeline to a Type-C display. */
 	if (READ_ONCE(dcp->hdmi_yielded))
@@ -172,7 +185,15 @@ bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *route)
 				     dcp->fixed_connector && dcp->fixed_connector->connected,
 				     !(dcp->fixed_connector && dcp->fixed_connector->connected) &&
 				     dcp->hdmi_hpd &&
-				     gpiod_get_value_cansleep(dcp->hdmi_hpd));
+				     dcp_hdmi_hpd_value(dcp));
+}
+
+/* The HDMI presence that counts for @route, see dcp_typec_route_returns(). */
+enum dcp_fabric_presence_state
+dcp_typec_route_presence(struct apple_dcp_typec_route *route)
+{
+	return dcp_typec_route_returns(route) ? DCP_FABRIC_ABSENT :
+						dcp_hdmi_presence(route->dcp);
 }
 
 /* A port in SAFE retains this pipeline until the mux set phase completes. */
@@ -211,7 +232,7 @@ bool dcp_typec_route_available(struct apple_dcp_typec_route *route)
 	struct dcp_fabric_policy policy = { .dual_stream = dcp_typec_ordered_dual_stream(),
 					    .hybrid_first = dcp_typec_hybrid_first() };
 
-	pipeline.presence = dcp_hdmi_presence(route->dcp);
+	pipeline.presence = dcp_typec_route_presence(route);
 	pipeline.lent = dcp_peer_lent_v27(route->dcp, &pipeline.lent_active);
 	return dcp_fabric_available(&pipeline, &policy);
 }
@@ -807,7 +828,7 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 		 * sink's HPD blinks; the HDMI display waits.
 		 */
 		if (dcp->hdmi_hpd && !READ_ONCE(dcp->hdmi_yielded) &&
-		    gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
+		    dcp_hdmi_hpd_value(dcp)) {
 			dcp->phy = dcp->fixed_phy;
 			dcp->dptx_phy = dcp->fixed_dptx_phy;
 

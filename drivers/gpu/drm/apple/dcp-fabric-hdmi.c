@@ -795,7 +795,11 @@ static bool dcp_hdmi_borrowed(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
 
-	return !!READ_ONCE(dcp->active_typec_route);
+	/*
+	 * Also from a sleep's release of the USB-C display until its return is decided: the
+	 * converter raises HPD again as it wakes, before the port controller has spoken.
+	 */
+	return READ_ONCE(dcp->active_typec_route) || dcp_fabric_sleep_hdmi_waits(dcp);
 }
 
 static bool dcp_hdmi_keep_order(void *ctx)
@@ -859,6 +863,8 @@ bool dcp_hdmi_connect_fixed(void *ctx)
 	bool released_low = false;
 	bool was_connected, hpd_dropped;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_connect_fixed, ctx);
 
 	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
 	if (ret) {
@@ -1409,4 +1415,80 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 	if (dcp_hdmi_settle_enabled(dcp))
 		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
 	return IRQ_HANDLED;
+}
+
+/*
+ * Does an HDMI display wait for @dcp's pipeline, whose USB-C display a sleep released? Not
+ * once the DPTX port is connected: the HDMI display is driven then.
+ */
+bool dcp_fabric_sleep_hdmi_waits(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->sleep_hdmi_route) && !READ_ONCE(dcp->dptxport[0].connected);
+}
+
+/*
+ * After the wake, or a refused sleep: what became of the USB-C display that had the pipeline
+ * an HDMI display waits for. Nothing reports this: the HDMI HPD stays high, so no edge
+ * comes, and a port whose cable left in the sleep has no pipeline to hand over. Once the
+ * pipeline has a display again the wait is as it was before the sleep, and ends as any does
+ * (see dcp_typec_route_deactivate()).
+ */
+enum dcp_sleep_hdmi_state dcp_fabric_sleep_hdmi_state(struct apple_dcp *dcp)
+{
+	struct apple_dcp_typec_port *port;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_sleep_hdmi_state, dcp);
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->sleep_hdmi_route)
+		return DCP_SLEEP_HDMI_NONE;
+	if (dcp->active_typec_route || !dcp_fabric_sleep_hdmi_waits(dcp)) {
+		WRITE_ONCE(dcp->sleep_hdmi_route, NULL);
+		/* An HDMI cable pulled in the sleep raised no edge either. */
+		dcp_fabric_run_resume_sample(dcp_hdmi_settle_enabled(dcp),
+					     &dcp_resume_sample_ops, dcp);
+		return DCP_SLEEP_HDMI_NONE;
+	}
+	port = dcp->sleep_hdmi_route->port;
+	/* A direct display went to another pipeline. A tunnel may be a dock's other stream. */
+	if (port->owner && !port->owner->tunnel)
+		return DCP_SLEEP_HDMI_FREE;
+	/* Nothing plugged in, or no display; a USB4 or Thunderbolt mode may still bring one. */
+	if (port->applied_valid && !port->applied_alt &&
+	    (port->applied_mode == TYPEC_STATE_SAFE || port->applied_mode == TYPEC_STATE_USB))
+		return DCP_SLEEP_HDMI_FREE;
+	return DCP_SLEEP_HDMI_WAITS;
+}
+
+/*
+ * The USB-C display did not take its pipeline back: the HDMI display that waited for it gets
+ * it, connected from the HPD's level as after an HPD edge. Returns whether there still was
+ * one; if not, the pipeline is free for any display.
+ */
+bool dcp_fabric_sleep_hdmi_claim(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_sleep_hdmi_claim, dcp);
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->sleep_hdmi_route)
+		return false;
+	WRITE_ONCE(dcp->sleep_hdmi_route, NULL);
+	if (dcp->active_typec_route || !dcp->active || READ_ONCE(dcp->crashed))
+		return false;
+	if (dcp_hdmi_hpd_value(dcp) <= 0) {
+		dcp_fabric_run_resume_sample(dcp_hdmi_settle_enabled(dcp),
+					     &dcp_resume_sample_ops, dcp);
+		return false;
+	}
+	dev_info(dcp->dev, "the USB-C display did not return: its pipeline goes to the HDMI display\n");
+	dcp_fixed_hdmi_reinit_locked(dcp, "after a sleep it waited through");
+	dcp_hdmi_update_locked(dcp, false);
+	return true;
+}
+
+/* The processor stays down: it drives neither display. */
+void dcp_fabric_sleep_hdmi_drop(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	WRITE_ONCE(dcp->sleep_hdmi_route, NULL);
 }

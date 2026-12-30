@@ -411,6 +411,22 @@ void dcp_typec_route_unpark(struct apple_dcp *dcp)
 }
 
 /*
+ * @route's display has been released for a sleep. If an HDMI display is plugged in, it was
+ * waiting for the pipeline, which drove @route: it was never driven and has nothing to
+ * release. Remember whose the pipeline was, so that the wake can tell which of the two
+ * displays gets it.
+ */
+static void dcp_sleep_hdmi_note(struct apple_dcp_typec_route *route)
+{
+	struct apple_dcp *dcp = route->dcp;
+	bool waits;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	waits = dcp->fixed_phy && dcp->hdmi_hpd && dcp_hdmi_hpd_value(dcp) > 0;
+	WRITE_ONCE(dcp->sleep_hdmi_route, waits ? route : NULL);
+}
+
+/*
  * A firmware sleep that takes a pipeline's power: its directly attached display is released
  * as an unplugged one is (the display and its link, HPD toward the firmware, the DP PHY and
  * the crossbar output) and the port is held unrouted. The port controller applies the port's
@@ -482,8 +498,10 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 		start = ktime_get();
 		ret = dcp_typec_route_deactivate(route);
 		ms[1] = ktime_ms_delta(ktime_get(), start);
-		if (!ret)
+		if (!ret) {
 			dcp_tb_clear_owner_locked(port, slot);
+			dcp_sleep_hdmi_note(route);
+		}
 		return ret ?: 1;
 	}
 	if (port->owner != route || port->secondary_owner || port->split_dcp)
@@ -512,6 +530,7 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 	port->dp_hpd = false;
 	port->busy_noted = false;
 	port->applied_valid = false;
+	dcp_sleep_hdmi_note(route);
 	return 1;
 unhold:
 	port->sleep_held = false;
@@ -607,6 +626,9 @@ void dcp_fabric_sleep_done(struct apple_dcp *dcp)
 		port->sleep_withdrawn = false;
 		port->applied_valid = false;
 	}
+	/* Only a state applied from here on tells whether the USB-C display is still there. */
+	if (dcp->sleep_hdmi_route)
+		dcp->sleep_hdmi_route->port->applied_valid = false;
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

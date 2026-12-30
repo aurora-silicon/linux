@@ -55,6 +55,8 @@ struct dcp_v27_sleep {
 	/* The released display was the fixed HDMI output's: its watch reads that connector. */
 	bool ext_hdmi;
 	unsigned int ext_polls;
+	/* Polls in a row that found the processor free for an HDMI display that waits for it. */
+	unsigned int ext_free;
 	ktime_t ext_resumed;
 	/* The sleep step's calls, each with its result and time, for one line. */
 	char steps[224];
@@ -109,7 +111,18 @@ struct dcp_ext272 {
 	ktime_t steps_start;
 };
 
+/* Once a second after the resume, for 20 s: is the released display lit again? */
+#define V27_EXT_WATCH_POLLS	20
+/*
+ * A port that shows no display for this many polls in a row has lost it. A controller that
+ * sets up a cable that stayed in again reports the port as empty, then as USB, before the
+ * display: one poll can land in between.
+ */
+#define V27_EXT_FREE_POLLS	3
+
 #if IS_ENABLED(CONFIG_KUNIT)
+void dcp_v27_ext_watch(struct work_struct *work);
+bool dcp_v27_ext_cabled(struct apple_dcp *dcp);
 int dcp_v27_sessions_checked(struct apple_dcp *dcp, bool open);
 int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp);
 unsigned long dcp_v27_ext_round(struct apple_dcp *dcp, enum dcp_v27_ext_wake_mode mode,
