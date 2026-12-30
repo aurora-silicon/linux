@@ -29,6 +29,7 @@
 #include <linux/pm_domain.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/sleep.h>
@@ -758,6 +759,20 @@ void sep_pm_unregister(void)
 	WRITE_ONCE(sep_pm_wake, NULL);
 	WRITE_ONCE(sep_pm_told, NULL);
 	WRITE_ONCE(sep_pm_shutdown, NULL);
+}
+
+/*
+ * Before the module touches the enclave or its DART. Refuses while a hibernation
+ * image is actively loading; otherwise records the claim so any later restore is
+ * refused rather than overwriting live DART page tables.
+ */
+int sep_pm_claim(void)
+{
+	int ret = aura_hibernate_claim_sep();
+
+	if (ret)
+		pr_info("apple_sep: not loading: a hibernation image is being restored\n");
+	return ret;
 }
 
 static void sep_pm_release_domains(void *data)

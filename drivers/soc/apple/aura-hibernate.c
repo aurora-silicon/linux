@@ -53,6 +53,8 @@
 static bool aura_layout_fixed;
 static bool aura_sep_handoff __ro_after_init;
 static bool aura_restored_cold;
+/* This boot took over the enclave or its DART. Written under lock_system_sleep(). */
+static bool aura_sep_claimed;
 static u64 aura_layout[2];
 /* Where aura puts the device tree on every boot; 0 when it does not. */
 static phys_addr_t aura_boot_dt;
@@ -103,7 +105,8 @@ static int aura_hibernate_pm_notify(struct notifier_block *nb, unsigned long act
 				    void *data)
 {
 	/* An image restored now would find the enclave using memory of this kernel. */
-	if (action == PM_RESTORE_PREPARE && aura_hibernate_sep_used()) {
+	if (action == PM_RESTORE_PREPARE &&
+	    (READ_ONCE(aura_sep_claimed) || aura_hibernate_sep_used())) {
 		pr_err("not resuming from hibernation: this boot already used the secure enclave\n");
 		return notifier_from_errno(-EBUSY);
 	}
@@ -111,6 +114,36 @@ static int aura_hibernate_pm_notify(struct notifier_block *nb, unsigned long act
 		WRITE_ONCE(aura_restored_cold, true);
 	return NOTIFY_OK;
 }
+
+/**
+ * aura_hibernate_claim_sep - Ask to take over the secure enclave in this boot.
+ *
+ * To be called before anything of the enclave is touched, its DART included: that DART
+ * translates for the running enclave, and an image restored later overwrites the page tables
+ * this kernel gives it. The transition lock orders the claim against a restore: either the
+ * restore sees the claim and is refused, or the claim waits and fails.
+ *
+ * Does not refuse on pm_hibernate_resume_pending(): if resume= names a device that never
+ * appears, that flag never clears, which would strand apple_sep for the whole boot on any
+ * distribution that loads the module normally. Recording the claim here ensures any later
+ * restore is refused cleanly instead.
+ *
+ * Return: 0, or -EBUSY while an image is actively being loaded.
+ */
+int aura_hibernate_claim_sep(void)
+{
+	unsigned int flags = lock_system_sleep();
+	int ret = 0;
+
+	if (pm_hibernate_is_loading())
+		ret = -EBUSY;
+	else
+		WRITE_ONCE(aura_sep_claimed, true);
+	unlock_system_sleep(flags);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(aura_hibernate_claim_sep);
 
 static struct notifier_block aura_hibernate_pm_nb = {
 	.notifier_call = aura_hibernate_pm_notify,

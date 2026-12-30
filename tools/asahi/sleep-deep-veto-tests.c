@@ -367,7 +367,20 @@ static bool sep_keystore_only(void)
 }
 
 /* The built-in half: it also refuses once apple_sep is unloaded again. */
-static bool aura_restored_cold;
+static bool aura_restored_cold, aura_sep_claimed;
+static bool hibernate_loading, resume_pending;
+
+static bool pm_hibernate_is_loading(void)
+{
+	assert(system_transition_mutex.held);
+	return hibernate_loading;
+}
+
+static __attribute__((unused)) bool pm_hibernate_resume_pending(void)
+{
+	assert(system_transition_mutex.held);
+	return resume_pending;
+}
 
 static bool aura_hibernate_sep_used(void)
 {
@@ -686,6 +699,28 @@ int main(void)
 	assert(!aura_restored_cold);
 	sep_used = false;
 	printf("ok - a used enclave refuses the restore\n");
+
+	/* Active image loading blocks the claim; nothing is marked claimed. */
+	hibernate_loading = true;
+	resume_pending = true;
+	assert(aura_hibernate_claim_sep() == -EBUSY && !aura_sep_claimed && !system_transition_mutex.held);
+	assert(aura_hibernate_pm_notify(NULL, PM_RESTORE_PREPARE, NULL) == NOTIFY_OK);
+	resume_pending = false;
+	assert(aura_hibernate_claim_sep() == -EBUSY && !aura_sep_claimed);
+	hibernate_loading = false;
+	printf("ok - nothing takes the enclave while an image loads\n");
+
+	/* Pending resume whose device never appears still lets the driver load and claim. */
+	resume_pending = true;
+	assert(aura_hibernate_claim_sep() == 0 && aura_sep_claimed && !system_transition_mutex.held);
+	/* The claim alone refuses any later restore, even if probe failed after DART enable. */
+	assert(!sep_used && aura_hibernate_pm_notify(NULL, PM_RESTORE_PREPARE, NULL) ==
+	       notifier_from_errno(-EBUSY));
+	aura_sep_claimed = false;
+	resume_pending = false;
+	assert(aura_hibernate_claim_sep() == 0 && aura_sep_claimed);
+	aura_sep_claimed = false;
+	printf("ok - pending resume without loading lets the driver claim and refuses restore\n");
 
 	hibernate_restored_cold = true;
 	last_hib_phase = -1;

@@ -1883,6 +1883,8 @@ ASAHI_TESTS = {
                                    'panel-ignored',
                                    'cold-restore-keeps-enclave', 'restore-over-enclave',
                                    'restore-over-unloaded', 'hibernate-keystore-only',
+                                   'claim-blocked-while-pending', 'claim-while-loading',
+                                   'claim-not-recorded', 'restore-over-claimed',
                                    'enclave-silent-ignored',
                                    'pmp-error-ignored',
                                    'pmp-stopped-ignored', 'acio-silent'), []),
