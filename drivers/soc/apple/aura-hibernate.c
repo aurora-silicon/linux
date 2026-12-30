@@ -83,7 +83,7 @@ static unsigned int aura_nosave_count;
 static bool aura_hibernate_blocked(void)
 {
 	return of_machine_is_compatible("apple,arm-platform") &&
-		(!aura_layout_fixed || aura_sep_handoff);
+		(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt));
 }
 
 static int aura_hibernate_pm_notify(struct notifier_block *nb, unsigned long action,
@@ -744,15 +744,15 @@ static int __init aura_hibernate_block_init(void)
 		return 0;
 
 	/*
-	 * A restored image cannot adopt the new boot's live SEP session.
-	 * Rebinding from the saved tree would register a second time. Keep
-	 * both image creation and restore closed even with a fixed layout.
+	 * A restored image must read the resuming boot's live SEP session from
+	 * aura's fixed device tree slot instead of the saved tree. Refuse
+	 * hibernation if a live SEP handoff is present without that slot.
 	 */
 	handoff = of_find_node_by_path("/chosen/aurora,sep-handoff");
 	aura_sep_handoff = !!handoff;
 	of_node_put(handoff);
 	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
-			"the boot loader has already registered the SEP session" :
+			"SEP handoff requires a fixed boot device tree slot" :
 			"coprocessor firmware state is not restored from an image");
 	return 0;
 }
