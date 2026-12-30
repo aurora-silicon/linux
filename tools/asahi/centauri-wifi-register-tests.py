@@ -57,8 +57,8 @@ typedef uint32_t u32;
 #define dev_warn(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define mutex_init(l) ((void)0)
-#define mutex_lock(l) ((void)0)
-#define mutex_unlock(l) ((void)0)
+#define mutex_lock(l) do { assert(!wifi_locked); wifi_locked = true; } while (0)
+#define mutex_unlock(l) do { assert(wifi_locked); wifi_locked = false; } while (0)
 #define spin_lock_init(l) ((void)0)
 #define skb_queue_head_init(q) ((void)0)
 #define INIT_WORK(w, f) ((void)0)
@@ -120,8 +120,8 @@ static void wifi_regulatory(void) { }
 
 static struct wiphy the_wiphy;
 static struct net_device the_netdev;
-static int netdev_error, commands, hints, unregisters;
-static bool looked, found;
+static int netdev_error, commands, hints, unregisters, applied;
+static bool looked, found, wiphy_locked, wifi_locked;
 
 /* Called wherever another task can run with the cfg80211 locks free. */
 static void userspace(void)
@@ -139,8 +139,11 @@ static struct net_device *alloc_etherdev(size_t size)
 { the_netdev.priv = calloc(1, size); return &the_netdev; }
 static void *wiphy_priv(struct wiphy *w) { return w->priv; }
 static void *netdev_priv(struct net_device *n) { return n->priv; }
-static void wiphy_lock(struct wiphy *w) { userspace(); }
-static void wiphy_unlock(struct wiphy *w) { userspace(); }
+/* cfg80211 calls the driver with the wiphy lock held, so it is always the outer one. */
+static void wiphy_lock(struct wiphy *w)
+{ userspace(); assert(!wiphy_locked && !wifi_locked); wiphy_locked = true; }
+static void wiphy_unlock(struct wiphy *w)
+{ assert(wiphy_locked && !wifi_locked); wiphy_locked = false; userspace(); }
 
 __attribute__((unused)) static int wiphy_register(struct wiphy *w)
 {
@@ -182,7 +185,9 @@ static int centauri_alpha_resources(struct centauri *c, int *a) { return 0; }
 static void centauri_wifi_set_address(struct centauri_wifi *wifi) { }
 static int radio_start(struct centauri_wifi *wifi) { wifi->configured = true; return 0; }
 static void bands_init(struct centauri_wifi *wifi) { }
-static void channels_apply(struct centauri_wifi *wifi) { }
+/* A scan reads the channel flags under wifi->lock, cfg80211 under the wiphy lock. */
+static void channels_apply(struct centauri_wifi *wifi)
+{ assert(wiphy_locked && wifi_locked); applied++; }
 static int centauri_awdl_register(struct centauri_wifi *wifi, void **awdl) { return 0; }
 static struct centauri_proto_caps centauri_proto_or_default(const struct centauri_proto_caps *p)
 { return *p; }
@@ -226,6 +231,7 @@ int main(void)
 	assert(the_wiphy.registered && the_netdev.registered);
 	/* The country still reaches cfg80211. */
 	assert(commands == 1 && hints == 1 && !unregisters);
+	assert(applied == 1 && !wiphy_locked && !wifi_locked);
 	/* A new wiphy has its interface when userspace first looks. */
 	assert(looked && found);
 

@@ -5622,8 +5622,11 @@ int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps 
 			    &wifi->system_caps_blob);
 	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
 			    &data_stats_fops);
+	/* As in wifi_regulatory(): a scan that already runs reads the flags. */
 	wiphy_lock(wifi->wiphy);
+	mutex_lock(&wifi->lock);
 	channels_apply(wifi);
+	mutex_unlock(&wifi->lock);
 	wiphy_unlock(wifi->wiphy);
 	wifi_hint_country(wifi);
 	dev_info(&c->pdev->dev, "cfg80211 interface %s registered\n",
