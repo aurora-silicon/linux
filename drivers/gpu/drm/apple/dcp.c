@@ -942,9 +942,13 @@ MODULE_PARM_DESC(t6041_ext_idle, "Power off idle T6041 firmware-27 external disp
 #define DCP_EXT_IDLE_OFF_DELAY_MS	5000U
 static struct platform_driver apple_platform_driver;
 static bool dcp_s2r_ext_capable(struct apple_dcp *dcp);
+static const struct dcp_s2r_layout *dcp_s2r_13_5_layout(struct apple_dcp *dcp);
+static int dcp_13_5_quiesce_and_halt(struct apple_dcp *dcp, const char *ctx);
+static int dcp_s2r_13_5_t8103_rtkit_wake(struct apple_dcp *dcp);
 static bool dcp_t6041_ext_idle_supported(struct apple_dcp *dcp);
 static int dcp_t6041_ext_idle_off(struct apple_dcp *dcp);
 static int dcp_t6041_ext_idle_wake(struct apple_dcp *dcp);
+static bool dcp_ext_idle_13_5_capable(struct apple_dcp *dcp);
 static void dcp_ext_idle_off_work(struct work_struct *work);
 static void dcp_ext_idle_open(struct apple_dcp *dcp);
 static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake);
@@ -14086,6 +14090,8 @@ void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
 	};
 	unsigned int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_quiesce_endpoints, dcp);
+
 	if (con)
 		flush_work(&con->hotplug_wq);
 	if (port && port != con)
@@ -14190,6 +14196,16 @@ bool dcp_v27_ext_idle_dark(struct apple_dcp *dcp)
 		return false;
 	guard(mutex)(&dcp->ext_idle_lock);
 	return dcp_v27_ext_idle_dark_locked(dcp);
+}
+
+static bool dcp_ext_idle_13_5_dark_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->ext_idle_lock);
+	return dcp_ext_idle_13_5_capable(dcp) &&
+	       dcp->ext_idle_state == DCP_EXT_IDLE_OFF &&
+	       dcp->ext_idle_domains_off &&
+	       dcp->ext_idle_power == DCP_EXT_POWER_OFF &&
+	       READ_ONCE(dcp->s2r_fw_down);
 }
 
 /*
@@ -15621,9 +15637,24 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 	return 0;
 }
 
+static bool dcp_ext_idle_13_5_capable(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	       dcp->hw.s2r_13_5_retaining_context &&
+	       dcp->hw.s2r_ext &&
+	       !dcp->hw.no_ext_idle &&
+	       !dcp->external &&
+	       dcp_s2r_13_5_layout(dcp) &&
+	       dcp->dev &&
+	       of_property_present(dcp->dev->of_node, "apple,display-power") &&
+	       dcp->fixed_connector_type == DRM_MODE_CONNECTOR_USB &&
+	       !dcp->hdmi_hpd;
+}
+
 bool dcp_ext_idle_capable(struct apple_dcp *dcp)
 {
-	if (dcp->t6041_ext_idle || dcp_v27_ext_idle_capable(dcp))
+	if (dcp->t6041_ext_idle || dcp_v27_ext_idle_capable(dcp) ||
+	    dcp_ext_idle_13_5_capable(dcp))
 		return true;
 	return dcp_s2r_ext_capable(dcp) &&
 	       !dcp->hw.no_ext_idle &&
@@ -15661,6 +15692,9 @@ static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 {
 	return dcp_ext_idle_capable(dcp) &&
 	       (!dcp->t6041_ext_idle || !dcp_t6041_ext_idle_busy(dcp)) &&
+	       (!dcp_ext_idle_13_5_capable(dcp) ||
+		(READ_ONCE(dcp->active) && !IS_ERR_OR_NULL(dcp->coproc_reg) &&
+		 !dcp_hibernating() && !dcp_hib_busy(dcp))) &&
 	       !dcp_hdmi_ext_idle_busy(dcp) &&
 	       !READ_ONCE(dcp->ext_idle_unsupported) &&
 	       !READ_ONCE(dcp->crashed) &&
@@ -15688,6 +15722,8 @@ static void dcp_ext_idle_open(struct apple_dcp *dcp)
 		return;
 	}
 	dcp->ext_idle_v27 = false;
+	dcp->ext_idle_sleep_dark = false;
+	dcp->ext_idle_sleep_typec_disabled = false;
 	dcp->ext_idle_disp_saved = false;
 	WRITE_ONCE(dcp->ext_idle_unsupported, false);
 	WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_ON);
@@ -15736,6 +15772,227 @@ static int dcp_ext_idle_phy_on(struct apple_dcp *dcp)
 	return 0;
 }
 
+/*
+ * Mirror the direct PMGR writes of dcp_s2r_domains_off()/on() into the
+ * sleep driver's driver_down bitmap (when present) without touching PMGR
+ * MMIO, so apple_pmgr_ps_resync() does not power DISPEXT_CPU and DISPEXT_FE
+ * back on during deep-sleep wake while the external DCP stays idle-gated,
+ * and clearing tracking on wake, S4 restore, or error paths never sets
+ * PS_AUTO_ENABLE on DISPEXT_FE or raises domains back on.
+ */
+static void dcp_13_5_ext_idle_sleep_domains(struct apple_dcp *dcp, bool on)
+{
+	const struct dcp_s2r_layout *l = dcp_s2r_13_5_layout(dcp);
+	struct device_node *cpu_pd __free(device_node) = NULL;
+	struct device_node *fe_pd __free(device_node) = NULL;
+	u32 off;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_13_5_ext_idle_sleep_domains, dcp, on);
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) || !l || !dcp->dev || !dcp->dev->of_node)
+		return;
+	cpu_pd = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
+	if (!cpu_pd || of_property_read_u32(cpu_pd, "reg", &off) ||
+	    off != l->disp_cpu)
+		return;
+	fe_pd = of_parse_phandle(cpu_pd, "power-domains", 0);
+	if (fe_pd && (of_property_read_u32(fe_pd, "reg", &off) ||
+		      off != l->disp_fe)) {
+		of_node_put(fe_pd);
+		fe_pd = NULL;
+	}
+
+	if (on) {
+		if (fe_pd)
+			apple_sleep_domain_track(fe_pd, false);
+		apple_sleep_domain_track(cpu_pd, false);
+	} else {
+		apple_sleep_domain_track(cpu_pd, true);
+		if (fe_pd)
+			apple_sleep_domain_track(fe_pd,
+						 dcp->ext_idle_power == DCP_EXT_POWER_OFF);
+	}
+}
+
+static int dcp_13_5_ext_idle_off(struct apple_dcp *dcp)
+{
+	void __iomem *ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	bool restore_auto = false;
+	int ret;
+
+	lockdep_assert_held(&dcp->ext_idle_lock);
+	ret = dcp_coproc_raise_retained(dcp);
+	if (ret < 0) {
+		dev_warn(dcp->dev, "dcpext idle: 13.5 CPU domain raise failed (%d)\n", ret);
+		return ret;
+	}
+	restore_auto = ret > 0;
+
+	ret = dcp_13_5_quiesce_and_halt(dcp, "dcpext idle");
+	if (ret) {
+		bool running = !READ_ONCE(dcp->crashed) &&
+			       (readl(ctl) & APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+
+		dev_warn(dcp->dev, "dcpext idle: 13.5 firmware idle failed (%d)\n", ret);
+		if (running) {
+			dcp_s2r_idle_undo(dcp);
+			if (restore_auto)
+				dcp_coproc_restore_auto(dcp);
+			WRITE_ONCE(dcp->ext_idle_unsupported, true);
+			return 1;
+		}
+		return ret;
+	}
+
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	ret = dcp_s2r_stop_streams(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: 13.5 DART stream stop failed (%d)\n", ret);
+		return ret;
+	}
+
+	ret = dcp_s2r_domains_off(dcp);
+	dcp_pmc_forget(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: 13.5 domain power-off failed (%d)\n", ret);
+		return ret;
+	}
+
+	dcp_13_5_ext_idle_sleep_domains(dcp, false);
+	/* Meet the 12 ms reset-hold minimum before any immediate hotplug wake. */
+	usleep_range(12000, 15000);
+	return 0;
+}
+
+/*
+ * Complete a dark system sleep for a T8103 13.5 external DCP under
+ * ext_idle_lock. On a real deep-sleep wake (pm_resume_via_firmware()), T8103
+ * PMGR reset defaults bring DISPEXT_CPU and DISPEXT_FE back up active even
+ * though apple_pmgr_ps_resync() skips them via driver_down; re-gate them while
+ * ext_idle_sleep_dark still blocks concurrent wakes (for both normal idle-off
+ * and failed-dark states), or clear driver_down and latch failure cleanly if
+ * power-off fails. Returns true if this resume paired a dark suspend.
+ */
+static bool dcp_13_5_ext_idle_sleep_dark_resume(struct apple_dcp *dcp,
+						bool firmware_wake)
+{
+	int ret;
+
+	if (!dcp || !dcp->ext_idle_initialized)
+		return false;
+	guard(mutex)(&dcp->ext_idle_lock);
+	if (!dcp->ext_idle_sleep_dark)
+		return false;
+	if (firmware_wake &&
+	    (dcp_ext_idle_13_5_dark_locked(dcp) ||
+	     dcp_ext_idle_failed_dark_locked(dcp))) {
+		dcp_s2r_find_darts(dcp);
+		ret = dcp_s2r_domains_off(dcp);
+		dcp_s2r_put_darts(dcp);
+		if (ret) {
+			dev_warn(dcp->dev,
+				 "dcpext idle: post-sleep domain power-off failed (%d)\n",
+				 ret);
+			dcp_13_5_ext_idle_sleep_domains(dcp, true);
+			/*
+			 * Keep ext_idle_domains_off true (matching err_latch_fail:)
+			 * so dcp_shutdown_domains_off() skips piodma/RTKit teardown
+			 * against dark or uncertain T8020 DARTs; DCP_EXT_POWER_UNCERTAIN
+			 * already keeps dcp_ext_idle_failed_dark_locked() false.
+			 */
+			dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+			WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
+			dcp->ext_idle_err = ret;
+			dcp->ext_idle_armed = false;
+			WRITE_ONCE(dcp->crashed, true);
+		} else {
+			dcp_13_5_ext_idle_sleep_domains(dcp, false);
+			/* Keep the 12 ms reset-hold floor before any immediate hotplug wake. */
+			usleep_range(12000, 15000);
+		}
+	}
+	dcp->ext_idle_sleep_dark = false;
+	return true;
+}
+
+#if defined(CONFIG_HIBERNATION) || IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+/*
+ * Reset runtime idle tracking after an S4 cold hibernation restart brings a
+ * T8103 13.5 external DCP back up from cold boot, clearing any stale
+ * driver_down state from the hibernated image.
+ */
+static void dcp_ext_idle_hib_restore(struct apple_dcp *dcp)
+{
+	if (!dcp || !dcp->ext_idle_initialized || !dcp_ext_idle_13_5_capable(dcp))
+		return;
+	guard(mutex)(&dcp->ext_idle_lock);
+	dcp_13_5_ext_idle_sleep_domains(dcp, true);
+	dcp->ext_idle_armed = false;
+	dcp->ext_idle_v27 = false;
+	dcp->ext_idle_sleep_dark = false;
+	dcp->ext_idle_sleep_typec_disabled = false;
+	dcp->ext_idle_disp_saved = false;
+	dcp->ext_idle_domains_off = false;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	dcp->ext_idle_err = 0;
+	WRITE_ONCE(dcp->ext_idle_unsupported, false);
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_ON);
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		WRITE_ONCE(dcp->ext_idle_paused, false);
+}
+#endif
+
+static int dcp_13_5_ext_idle_wake(struct apple_dcp *dcp)
+{
+	void __iomem *ctl;
+	bool restore_auto = false;
+	int ret;
+
+	lockdep_assert_held(&dcp->ext_idle_lock);
+	if (!dcp->s2r_dcp_dart || IS_ERR_OR_NULL(dcp->coproc_reg))
+		return -ENODEV;
+	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+
+	ret = dcp_s2r_domains_on(dcp);
+	if (ret) {
+		if (dcp->ext_idle_power == DCP_EXT_POWER_UNCERTAIN)
+			dcp_13_5_ext_idle_sleep_domains(dcp, true);
+		return ret;
+	}
+	dcp_13_5_ext_idle_sleep_domains(dcp, true);
+
+	/*
+	 * dcp_s2r_domains_on() sets DCP_PS_MIN = 4 and PS_AUTO_ENABLE while
+	 * the external coprocessor is still halted (RUN == 0). Hold DISPEXT_CPU
+	 * out of auto-retention across DART restore and RTKit wake (including
+	 * coproc_reg MMIO) and restore auto-retention only once running.
+	 */
+	ret = dcp_coproc_raise_retained(dcp);
+	if (ret < 0) {
+		dev_warn(dcp->dev, "dcpext idle: 13.5 CPU domain raise failed (%d)\n", ret);
+		return ret;
+	}
+	restore_auto = ret > 0;
+
+	ret = dcp_s2r_wake_darts(dcp);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(dcp->crashed, false);
+	ret = dcp_s2r_13_5_t8103_rtkit_wake(dcp);
+	if (ret) {
+		dcp_s2r_mailbox_off(dcp);
+		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+		(void)readl(ctl);
+		return ret;
+	}
+
+	if (restore_auto && !READ_ONCE(dcp->crashed))
+		dcp_coproc_restore_auto(dcp);
+
+	return 0;
+}
+
 static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 {
 	ktime_t start = ktime_get();
@@ -15753,6 +16010,8 @@ static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 			if (ret && READ_ONCE(dcp->s2r_fw_down))
 				dcp_ext_idle_phy_off(dcp);
 		}
+	} else if (dcp_ext_idle_13_5_capable(dcp)) {
+		ret = dcp_13_5_ext_idle_wake(dcp);
 	} else {
 		ret = dcp_s2r_ext_start(dcp, true);
 	}
@@ -15805,10 +16064,15 @@ static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake)
  * Disarm and drain idle work before system suspend. When @keep_v27_dark is set
  * (V27 firmware deep sleep), an external DCP already powered off by V27 idle
  * gating keeps its firmware stopped, domains off, and DARTs power-dark across
- * the sleep instead of waking only to be stopped again.
+ * the sleep instead of waking only to be stopped again. Likewise, when
+ * @keep_13_5_dark is set, a T8103 13.5 external DCP already powered off by
+ * runtime idle gating stays dark across s2idle and deep sleep.
  */
-int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark)
+static int dcp_ext_idle_suspend_mode(struct apple_dcp *dcp, bool keep_v27_dark,
+				     bool keep_13_5_dark, bool *kept_dark)
 {
+	if (kept_dark)
+		*kept_dark = false;
 	if (!dcp || !dcp->ext_idle_initialized)
 		return 0;
 	scoped_guard(mutex, &dcp->ext_idle_lock)
@@ -15817,23 +16081,54 @@ int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark)
 
 	guard(mutex)(&dcp->ext_idle_lock);
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF) {
-		if (keep_v27_dark && dcp_v27_ext_idle_dark_locked(dcp))
+		if ((keep_v27_dark && dcp_v27_ext_idle_dark_locked(dcp)) ||
+		    (keep_13_5_dark && dcp_ext_idle_13_5_dark_locked(dcp))) {
+			if (keep_13_5_dark)
+				dcp->ext_idle_sleep_dark = true;
+			if (kept_dark)
+				*kept_dark = true;
 			return 0;
+		}
 		return dcp_ext_idle_wake_locked(dcp);
 	}
 	/* Host stop needs every T6041 external pipe accessible. */
 	if (dcp->t6041_ext_idle && dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
 		return dcp->ext_idle_err ?: -EIO;
-	if (dcp_ext_idle_failed_dark_locked(dcp))
+	if (dcp_ext_idle_failed_dark_locked(dcp)) {
+		/*
+		 * Hibernation (keep_13_5_dark == false) requires DISPEXT and its
+		 * T8020 DARTs powered on for freeze/thaw; refuse when stuck dark.
+		 */
+		if (dcp_ext_idle_13_5_capable(dcp) && !keep_13_5_dark)
+			return dcp->ext_idle_err ?: -EIO;
+		if (keep_13_5_dark)
+			dcp->ext_idle_sleep_dark = true;
+		if (kept_dark)
+			*kept_dark = true;
 		return 0;
+	}
+	/*
+	 * A non-dark T8103 13.5 failure (e.g. RTKit wake failed after raising
+	 * DISPEXT domains, or pre-PMGR power-off failed) leaves DISPEXT powered
+	 * with firmware down (crashed, RUN == 0): refuse suspend instead of
+	 * falling through to sleep_fw_runs = true.
+	 */
+	if (dcp_ext_idle_13_5_capable(dcp) &&
+	    dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
+		return dcp->ext_idle_err ?: -EIO;
 	if (dcp->ext_idle_domains_off || dcp->ext_idle_power != DCP_EXT_POWER_ON)
 		return dcp->ext_idle_err ?: -EIO;
 	return 0;
 }
 
+int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark)
+{
+	return dcp_ext_idle_suspend_mode(dcp, keep_v27_dark, false, NULL);
+}
+
 static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
 {
-	return dcp_ext_idle_suspend_v27(dcp, false);
+	return dcp_ext_idle_suspend_mode(dcp, false, false, NULL);
 }
 
 void dcp_ext_idle_kick(struct apple_dcp *dcp)
@@ -15869,10 +16164,10 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	/* Drop ext_idle_lock before acquiring the fabric lock as attach does. */
 	struct apple_dcp *release_xbar __free(dcp_idle_xbar) = NULL;
 	ktime_t start = ktime_get();
-	bool defer = false, idle, use_v27;
+	bool defer = false, idle, use_v27, use_13_5;
 	int ret;
 
-	if (dcp->t6041_ext_idle) {
+	if (dcp->t6041_ext_idle || dcp_ext_idle_13_5_capable(dcp)) {
 		/*
 		 * Hotplug and endpoint callbacks can take ext_idle_lock. Join
 		 * them without it, then recheck after any competing attach.
@@ -15891,6 +16186,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	    !dcp_ext_idle_eligible(dcp))
 		return;
 	use_v27 = dcp_v27_ext_idle_capable(dcp);
+	use_13_5 = dcp_ext_idle_13_5_capable(dcp);
 
 	/*
 	 * Once bound and suspended, the audio DMA only starts again through
@@ -15988,9 +16284,9 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 			goto err_defer_darts;
 	}
 	if (dcp->s2r_disp_dart) {
-		ret = apple_dart_power_dark(dcp->s2r_disp_dart, true);
+		ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, true);
 		if (ret) {
-			int un_ret = apple_dart_power_dark(dcp->s2r_disp_dart, false);
+			int un_ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
 
 			if (un_ret) {
 				dev_err(dcp->dev, "dcpext idle: display DART reopen failed: %d\n",
@@ -16001,12 +16297,12 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 			goto err_defer_darts;
 		}
 	}
-	ret = apple_dart_power_dark(dcp->s2r_dcp_dart, true);
+	ret = dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, true);
 	if (ret) {
-		int un_ret = apple_dart_power_dark(dcp->s2r_dcp_dart, false);
+		int un_ret = dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, false);
 
 		if (dcp->s2r_disp_dart)
-			un_ret = apple_dart_power_dark(dcp->s2r_disp_dart, false) ?: un_ret;
+			un_ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false) ?: un_ret;
 		if (un_ret) {
 			dev_err(dcp->dev, "dcpext idle: DART reopen failed after entry error: %d\n",
 				un_ret);
@@ -16043,6 +16339,19 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		dev_dbg(dcp->dev, "dcpext idle: powered off in %lld ms\n",
 			ktime_ms_delta(ktime_get(), start));
 		return;
+	}
+
+	if (use_13_5) {
+		ret = dcp_13_5_ext_idle_off(dcp);
+		if (ret > 0)
+			goto err_rollback;
+		if (ret) {
+			if (!READ_ONCE(dcp->s2r_fw_down) ||
+			    dcp->ext_idle_power == DCP_EXT_POWER_ON)
+				goto err_prestop_fail;
+			goto err_latch_fail;
+		}
+		goto powered_off;
 	}
 
 	ret = dcp_s2r_500(dcp);
@@ -16138,9 +16447,9 @@ powered_off:
 err_rollback:
 	/* Firmware is live again. Reopen both DARTs before admitting work. */
 	dcp->ext_idle_v27 = false;
-	ret = apple_dart_power_dark(dcp->s2r_dcp_dart, false);
+	ret = dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, false);
 	if (dcp->s2r_disp_dart)
-		ret = apple_dart_power_dark(dcp->s2r_disp_dart, false) ?: ret;
+		ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false) ?: ret;
 	if (ret) {
 		dev_err(dcp->dev, "dcpext idle: DART reopen failed after rollback: %d\n", ret);
 		goto err_latch_fail;
@@ -16162,9 +16471,9 @@ err_defer_darts:
 	return;
 
 err_prestop_fail:
-	apple_dart_power_dark(dcp->s2r_dcp_dart, false);
+	dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, false);
 	if (dcp->s2r_disp_dart)
-		apple_dart_power_dark(dcp->s2r_disp_dart, false);
+		dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
 err_latch_fail:
 	dcp_s2r_put_darts(dcp);
 	WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
@@ -16184,6 +16493,8 @@ static int dcp_ext_idle_wake_internal(struct apple_dcp *dcp, bool pin_audio)
 	cancel_delayed_work(&dcp->ext_idle_wq);
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_CLOSED)
 		return -ENODEV;
+	if (dcp->ext_idle_sleep_dark)
+		return -EBUSY;
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
 		return dcp->ext_idle_err ?: -EIO;
 	if (dcp->ext_idle_state != DCP_EXT_IDLE_ON) {
@@ -16304,7 +16615,7 @@ int dcp_s2r_pm_register(struct apple_dcp *dcp)
 	if (dcp->s2r_pm_nb_registered)
 		return 0;
 	if (!dcp_s2r_ext_capable(dcp) && !dcp->hw.external_processor &&
-	    !dcp->ext272)
+	    !dcp->ext272 && !dcp_ext_idle_capable(dcp))
 		return 0;
 	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
 	ret = register_pm_notifier(&dcp->s2r_pm_nb);
@@ -18144,10 +18455,25 @@ static int dcp_platform_suspend(struct device *dev)
 		return ret;
 	}
 	if (dcp->ext_idle_initialized) {
-		int idle_ret = dcp_ext_idle_suspend(dcp);
+		bool keep_13_5_dark = dcp_ext_idle_13_5_capable(dcp);
+		bool kept_dark = false;
+		int idle_ret = dcp_ext_idle_suspend_mode(dcp, false, keep_13_5_dark,
+							 &kept_dark);
 
 		if (idle_ret)
 			return idle_ret;
+		if (keep_13_5_dark && kept_dark) {
+			bool disabled_typec = false;
+
+			if (READ_ONCE(dcp->typec_work_enabled)) {
+				dcp_disable_typec_work(dcp, false);
+				disabled_typec = true;
+			}
+			dcp->ext_idle_sleep_typec_disabled = disabled_typec;
+			dcp->sleep_fw_runs = false;
+			device_set_wakeup_path(dev);
+			return 0;
+		}
 	}
 	/*
 	 * A firmware-27 external display processor that none of the stops above took: a deep
@@ -18509,6 +18835,16 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_v27_sleep_resume(dcp);
 	if (dcp_v27_early_held(dcp))
 		return dcp_v27_early_resume(dcp);
+
+	if (dcp_13_5_ext_idle_sleep_dark_resume(dcp, pm_resume_via_firmware())) {
+		bool reenable_typec = dcp->ext_idle_sleep_typec_disabled;
+
+		dcp->ext_idle_sleep_typec_disabled = false;
+		if (reenable_typec && !READ_ONCE(dcp->crashed) &&
+		    !READ_ONCE(dcp->typec_work_enabled))
+			dcp_enable_typec_work(dcp);
+		return 0;
+	}
 
 	if (dcp_13_5_dpms_capable(dcp)) {
 		guard(mutex)(&dcp->s2r_prewarm_lock);
@@ -19474,7 +19810,10 @@ static void dcp_hib_ext_restore(struct apple_dcp *dcp)
 		dptx_service_available(&dcp->dptxport[1]));
 
 	WRITE_ONCE(dcp->hib_phase, DCP_HIB_NONE);
+	dcp_ext_idle_hib_restore(dcp);
 	dcp_hib_ext_link_up(dcp, "restore");
+	if (dcp_ext_idle_13_5_capable(dcp))
+		dcp_ext_idle_kick(dcp);
 }
 
 /*
@@ -19584,6 +19923,8 @@ static void dcp_hib_restore_work(struct work_struct *work)
 	if (READ_ONCE(dcp->hib_phase) == DCP_HIB_NONE && dcp->hib_link_released &&
 	    !READ_ONCE(dcp->ext_dead)) {
 		dcp_hib_ext_link_up(dcp, "aborted");
+		if (dcp_ext_idle_13_5_capable(dcp))
+			dcp_ext_idle_kick(dcp);
 		return;
 	}
 	if (READ_ONCE(dcp->hib_phase) != DCP_HIB_QUIESCED) {
@@ -19707,6 +20048,12 @@ static int dcp_hib_prepare(struct apple_dcp *dcp)
 	}
 	if (!dcp_hib_can_restart(dcp) || !dcp_hib_is_ext(dcp))
 		return 0;
+	if (dcp->ext_idle_initialized && dcp_ext_idle_13_5_capable(dcp)) {
+		int ret = dcp_ext_idle_suspend(dcp);
+
+		if (ret)
+			return ret;
+	}
 	dcp_hib_stop_ext_link_work(dcp);
 	if (!dcp->hib_link_released) {
 		dcp_hib_release_ext_link(dcp);
@@ -19817,8 +20164,16 @@ static int dcp_platform_freeze_common(struct device *dev, bool keep_awake)
 	if (ret)
 		return ret;
 	/* Done at prepare (dcp_hib_prepare()); a no-op then. */
-	if (dcp_hib_can_restart(dcp) && dcp_hib_is_ext(dcp))
+	if (dcp_hib_can_restart(dcp) && dcp_hib_is_ext(dcp)) {
+		if (dcp->ext_idle_initialized && dcp_ext_idle_13_5_capable(dcp)) {
+			ret = dcp_ext_idle_suspend(dcp);
+			if (ret) {
+				dcp_fabric_pmp_idle(dcp);
+				return ret;
+			}
+		}
 		dcp_hib_stop_ext_link_work(dcp);
+	}
 	if (dcp_hib_can_restart(dcp) && !READ_ONCE(dcp->crashed) &&
 	    !dcp->hib_rx_held) {
 		apple_rtkit_hold_rx(dcp->rtk);
