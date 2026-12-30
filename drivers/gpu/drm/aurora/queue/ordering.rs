@@ -211,10 +211,25 @@ pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Optio
 
 /// Whether a compute command's barrier on a Classic render also holds until firmware is done with
 /// the render's job, not only until its fragment stamp. The fragment stamp already covers what the
-/// render wrote, so only an InitBM holds, on the render waited for or on any in flight. The barrier
-/// from compute to render never holds on G15 outside an InitBM either.
+/// render wrote, so only an InitBM holds, on the render waited for or on any in flight.
 pub(crate) const fn classic_fs_compute_hold(producer_initbm: bool, initbm_live: bool) -> bool {
     producer_initbm || initbm_live
+}
+
+/// Whether a Classic render's TA barrier on a prior compute command (`C->TA`) also holds (`+0x3c`)
+/// until firmware finishes the compute job: always on G15 ABI and whenever an InitBM is active.
+pub(crate) const fn classic_compute_ta_hold(
+    is_g15_abi: bool,
+    init_buffer: bool,
+    initbm_live: bool,
+) -> bool {
+    is_g15_abi || init_buffer || initbm_live
+}
+
+/// Whether a Classic render's FS barrier on a prior compute command (`C->FS`) holds (`+0x3c`):
+/// only during an InitBM; outside InitBM the compute stamp already covers fragment reads.
+pub(crate) const fn classic_compute_fs_hold(init_buffer: bool, initbm_live: bool) -> bool {
+    init_buffer || initbm_live
 }
 
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.

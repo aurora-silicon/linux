@@ -2029,4 +2029,33 @@ mod suite {
         checks!(tickets[1].is_none(), j_next.ended());
         checks!(adm.exclusive(4, &j4, Job::ended).is_none());
     }
+
+    #[test]
+    fn test_classic_compute_to_render_hold_g15() {
+        let word = |b: &[u8; 0x40], at: usize| {
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        };
+        /* C->TA must hold on G15 ABI even without InitBM; C->FS holds only during InitBM. */
+        for (is_g15, init_buf, initbm_live, want_cta, want_cfs) in [
+            (false, false, false, false, false),
+            (true, false, false, true, false),
+            (false, true, false, true, true),
+            (false, false, true, true, true),
+            (true, true, false, true, true),
+            (true, false, true, true, true),
+            (true, true, true, true, true),
+        ] {
+            let cta = queue::classic_compute_ta_hold(is_g15, init_buf, initbm_live);
+            let cfs = queue::classic_compute_fs_hold(init_buf, initbm_live);
+            eqs!(cta => want_cta, cfs => want_cfs);
+            let mut enc_ta = [0xffu8; 0x40];
+            let mut enc_fs = [0xffu8; 0x40];
+            cmd::encode_classic_barrier(&mut enc_ta, 0xffff_ff80_0010_0000, 0x200, 21, 0x300, cta);
+            cmd::encode_classic_barrier(&mut enc_fs, 0xffff_ff80_0010_0000, 0x200, 21, 0x300, cfs);
+            eqs!(
+                word(&enc_ta, 0x3c) => u32::from(want_cta),
+                word(&enc_fs, 0x3c) => u32::from(want_cfs)
+            );
+        }
+    }
 }
