@@ -288,6 +288,37 @@ static void edac_test_source_t6041(struct kunit *test)
 		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
 }
 
+static void edac_test_source_t6000(struct kunit *test)
+{
+	static const struct {
+		unsigned int index;
+		const char *name;
+	} cases[] = {
+		{ 0, "sep" }, { 7, "sep" },
+		{ 8, NULL }, { 11, NULL },  /* AMCC */
+		{ 12, NULL }, { 13, NULL }, { 14, NULL }, { 15, NULL }, /* IOA */
+		{ 16, NULL }, { 31, NULL }, /* DCS */
+		{ 32, "ni0" }, { 35, "ni0" },
+		{ 36, "ni1" }, { 38, "ni1" },
+		{ 39, "ni2" }, { 41, "ni2" },
+		{ 42, "ni3" }, { 43, "ni3" },
+		{ 44, "ni4" }, { 45, "ni4" },
+		{ 46, "ni5" }, { 49, "ni5" },
+		{ 50, "ni6" }, { 53, "ni6" },
+		{ 54, "ni7" }, { 57, "ni7" },
+		{ 58, "ni8" }, { 61, "ni8" },
+		{ 62, NULL }, { 71, NULL }, /* NSC/NSI */
+		{ 72, "nsr" }, { 75, "nsr" },
+		{ 76, NULL }, { UINT_MAX, NULL },
+	};
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t6000-error-handler");
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
+}
+
 static void edac_test_source_t6030(struct kunit *test)
 {
 	static const struct {
@@ -1330,9 +1361,9 @@ static void edac_test_irq_event_log_wake_window(struct kunit *test)
 }
 
 /*
- * A stuck line without an acknowledge path (such as T6000 ioa source 14) or
- * with a sticky status bit must report one UE for the whole stuck episode,
- * then report again once it clears (a quiet minute, or a clean acknowledge).
+ * A stuck line without an acknowledge path (such as a T6000 NI line) or with
+ * a sticky status bit must report one UE for the whole stuck episode, then
+ * report again once it clears (a quiet minute, or a clean acknowledge).
  */
 static void edac_test_irq_stuck_reports_once(struct kunit *test)
 {
@@ -1343,9 +1374,9 @@ static void edac_test_irq_stuck_reports_once(struct kunit *test)
 	struct edac_test_ctx *ctx;
 	unsigned int i, expect = APPLE_SOC_EDAC_BACKOFF_MS;
 
-	/* T6000 ioa source 14 (no clear path): one UE across all retries. */
+	/* T6000 ni0 source 32 (no clear path): one UE across all retries. */
 	hw = edac_test_hw(test, "apple,t6000-error-handler");
-	ctx = edac_test_line(test, hw, 14);
+	ctx = edac_test_line(test, hw, 32);
 	for (i = 0; i < APPLE_SOC_EDAC_MAX_RETRIES; i++) {
 		ctx->irq.armed_jiffies = jiffies;
 		edac_test_fire(test, ctx, expect);
@@ -1438,7 +1469,7 @@ static void edac_test_rearm(struct kunit *test)
 {
 	const struct apple_soc_edac_hw *hw =
 		edac_test_hw(test, "apple,t6000-error-handler");
-	struct edac_test_ctx *ctx = edac_test_line(test, hw, 12);
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 32);
 	unsigned long before;
 
 	ctx->irq.armed_jiffies = jiffies - 10 * HZ;
@@ -1548,7 +1579,7 @@ static struct edac_test_sim *edac_test_sim_setup(struct kunit *test,
 {
 	const struct apple_soc_edac_hw *hw =
 		edac_test_hw(test, "apple,t6000-error-handler");
-	struct edac_test_ctx *ctx = edac_test_line(test, hw, 12);
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 32);
 	struct edac_test_sim *sim;
 	struct irq_domain *domain;
 	int ret;
@@ -2217,6 +2248,7 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_irq_wake_window_closes),
 	KUNIT_CASE(edac_test_open_wake_windows),
 	KUNIT_CASE(edac_test_source_edges),
+	KUNIT_CASE(edac_test_source_t6000),
 	KUNIT_CASE(edac_test_source_t6030),
 	KUNIT_CASE(edac_test_source_t8122),
 	KUNIT_CASE(edac_test_source_t8132),
