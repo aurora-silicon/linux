@@ -2132,6 +2132,13 @@ static void dchid_ring_rec_ensure_init(struct dchid_ring_recovery *rec)
 		dchid_ring_rec_init(rec);
 }
 
+static void dchid_ring_rec_reset(struct dchid_ring_recovery *rec)
+{
+	rec->consec_fails = 0;
+	rec->recover_attempts = 0;
+	rec->recover_exhausted = false;
+}
+
 static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 				size_t ring_size, u32 *read_ptr,
 				struct dchid_ring_recovery *rec)
@@ -2198,11 +2205,8 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 		/* All frame reads must complete before the producer can reuse it. */
 		mb();
 		WRITE_ONCE(indices[1], consumer);
-		if (rec) {
-			rec->consec_fails = 0;
-			rec->recover_attempts = 0;
-			rec->recover_exhausted = false;
-		}
+		if (rec)
+			dchid_ring_rec_reset(rec);
 		if (!READ_ONCE(dchid->suspended))
 			WRITE_ONCE(dchid->ring_resync, false);
 		cond_resched();
@@ -2447,11 +2451,17 @@ static bool dchid_ring_resync_buf(struct dockchannel_hid *dchid, void *ring,
 	}
 
 	rec->consec_fails++;
-	if (rec->consec_fails > DCHID_RING_RECOVER_THRESHOLD) {
-		if (primary && !dchid->use_scm_mailbox)
-			dchid_schedule_ring_recover(dchid, rec);
+	/*
+	 * Only suppress the rate-limited resync fallback when an async ring
+	 * reset is actually queued or newly scheduled; transports/states that
+	 * cannot reset (SCMMailbox, suspended, or exhausted attempts) fall
+	 * through to sleep_armed / resync_rl so they cannot wedge permanently.
+	 */
+	if (rec->consec_fails > DCHID_RING_RECOVER_THRESHOLD &&
+	    primary && !dchid->use_scm_mailbox &&
+	    (READ_ONCE(dchid->ring_recover_queued) ||
+	     dchid_schedule_ring_recover(dchid, rec)))
 		return false;
-	}
 
 	if (!sleep_armed && !__ratelimit(&rec->resync_rl))
 		return false;
@@ -3194,6 +3204,13 @@ static int dockchannel_hid_suspend(struct device *dev)
 			dev_warn(dev, "host state not set: %d\n", ret);
 		dchid->host_asleep = !ret;
 	}
+	if (dchid->use_rx_ring) {
+		mutex_lock(&dchid->rx_ring_lock);
+		dchid_ring_rec_reset(&dchid->ring_rec);
+		if (dchid->use_scm_mailbox)
+			dchid_ring_rec_reset(&dchid->scm_opp_rec);
+		mutex_unlock(&dchid->rx_ring_lock);
+	}
 	WRITE_ONCE(dchid->ring_resynced, false);
 	WRITE_ONCE(dchid->suspended, true);
 	return 0;
@@ -3249,8 +3266,14 @@ static int dockchannel_hid_restore(struct device *dev)
 {
 	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
 
-	if (dchid->use_rx_ring)
+	if (dchid->use_rx_ring) {
+		mutex_lock(&dchid->rx_ring_lock);
+		dchid_ring_rec_reset(&dchid->ring_rec);
+		if (dchid->use_scm_mailbox)
+			dchid_ring_rec_reset(&dchid->scm_opp_rec);
+		mutex_unlock(&dchid->rx_ring_lock);
 		WRITE_ONCE(dchid->ring_resync, true);
+	}
 	return dockchannel_hid_resume(dev);
 }
 
