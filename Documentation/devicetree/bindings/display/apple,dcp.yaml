@@ -117,6 +117,16 @@ properties:
       coprocessor. A display takes a second coprocessor as its pair only
       while one is left for every external display that is present.
 
+  apple,dual-pipe-peer:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The external display coprocessor this one pairs with to drive a mode
+      past one engine's pixel clock limit (for example 3840x2160 at 160 Hz),
+      each engine scanning out one half of the frame. Matches the fixed pairs
+      macOS sets up through the display crossbar (on T6031/T6034 dcpext0 with
+      dcpext3, dcpext1 with dcpext2); the property is set on both engines of
+      a pair.
+
   apple,fw27-vrr-live:
     type: boolean
     description:
