@@ -329,6 +329,9 @@ struct atcphy_cio_sleep {
  * @dwc3_running: dwc3 is out of the reset this PHY provides, in either role; follows
  *                the reset controller's assert/deassert only, not the register (the
  *                sleep hibernation steps toggle DWC3_RESET_N within one controller run)
+ * @usb_sleep_reset: A Type-C port's controller is held in reset for a system sleep, see
+ *                   apple_atcphy_usb_sleep()
+ * @usb_sleep_ret: What kept the PHY from being set up again after @usb_sleep_reset, or 0
  * @usb3_port_off: The SuperSpeed root port of a fixed-hub controller was powered
  *                 off for a PIPE or lane change and is not powered on again yet
  * @usb3_port_work: Retries the power-on of @usb3_port_off after a USB failure
@@ -479,6 +482,8 @@ struct apple_atcphy {
 	enum atcphy_mode typec_mode;
 	bool host_active;
 	bool dwc3_running;
+	bool usb_sleep_reset;
+	int usb_sleep_ret;
 	/*
 	 * The controller sleeps in place for this system sleep, the SuperSpeed side is checked
 	 * against the mux after it, and the controller is in hibernation now.

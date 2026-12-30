@@ -23,6 +23,8 @@ struct xhci_plat_priv {
 	int (*init_quirk)(struct usb_hcd *);
 	int (*suspend_quirk)(struct usb_hcd *);
 	int (*resume_quirk)(struct usb_hcd *);
+	/* In a resume that resets the controller: after the reset, before it runs again. */
+	int (*reinit_quirk)(struct usb_hcd *);
 	int (*post_resume_quirk)(struct usb_hcd *);
 };
 

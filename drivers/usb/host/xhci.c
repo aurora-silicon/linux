@@ -1213,6 +1213,12 @@ int xhci_resume(struct xhci_hcd *xhci, bool power_lost, bool is_auto_resume)
 
 		xhci_init(hcd);
 
+		if (xhci->reinit_quirk) {
+			retval = xhci->reinit_quirk(hcd);
+			if (retval)
+				return retval;
+		}
+
 		/*
 		 * USB core calls the PCI reinit and start functions twice:
 		 * first with the primary HCD, and then with the secondary HCD.

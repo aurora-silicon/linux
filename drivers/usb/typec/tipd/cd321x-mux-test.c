@@ -12,16 +12,21 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/usb/role.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_mux.h>
 
 #include "tps6598x.h"
 
+#define TEST_REG_CMD1		0x08
+#define TEST_REG_DATA1		0x09
 #define TEST_REG_INT_EVENT1	0x14
 #define TEST_REG_INT_MASK1	0x16
 #define TEST_REG_INT_CLEAR1	0x18
 #define TEST_REG_STATUS		0x1a
+#define TEST_REG_SYSTEM_POWER_STATE 0x20
 #define TEST_REG_POWER_STATUS	0x3f
+#define TEST_REG_RX_IDENTITY_SOP 0x48
 #define TEST_REG_DATA_STATUS	0x5f
 
 /* Longer than the bursts of power elections seen so far, up to ~5.5 s */
@@ -111,11 +116,19 @@ struct cd321x_mux_test_phy {
 
 struct cd321x_mux_test {
 	struct cd321x cd;
+	struct tipd_data data_override;
 	u64 latched;
 	u64 int_mask;
 	u32 status;
 	u32 data_status;
 	u16 pwr_status;
+	u8 power_state;
+	u8 data1;
+	char mode[4];
+	struct usb_pd_identity identity;
+	unsigned int fail_ssps_s0;
+	enum usb_role role;
+	char role_log[32];
 	struct cd321x_mux_test_phy phy;
 	/* Only on a J700's rear connector, where it does not declare anything */
 	struct cd321x_mux_test_phy display;
@@ -144,6 +157,9 @@ static int cd321x_mux_test_read(void *context, const void *reg, size_t reg_size,
 
 	memset(val, 0, val_size);
 	switch (*(const u8 *)reg) {
+	case TPS_REG_MODE:
+		memcpy(val, t->mode, min(val_size, sizeof(t->mode)));
+		break;
 	case TEST_REG_INT_EVENT1:
 		memcpy(val, &t->latched, min(val_size, sizeof(t->latched)));
 		break;
@@ -153,8 +169,16 @@ static int cd321x_mux_test_read(void *context, const void *reg, size_t reg_size,
 	case TEST_REG_STATUS:
 		memcpy(val, &t->status, min(val_size, sizeof(t->status)));
 		break;
+	case TEST_REG_SYSTEM_POWER_STATE:
+		memcpy(val, &t->power_state, 1);
+		break;
 	case TEST_REG_POWER_STATUS:
 		memcpy(val, &t->pwr_status, min(val_size, sizeof(t->pwr_status)));
+		break;
+	case TEST_REG_RX_IDENTITY_SOP:
+		if (val_size > 1)
+			memcpy((u8 *)val + 1, &t->identity,
+			       min(val_size - 1, sizeof(t->identity)));
 		break;
 	case TEST_REG_DATA_STATUS:
 		memcpy(val, &t->data_status, min(val_size, sizeof(t->data_status)));
@@ -176,6 +200,15 @@ static int cd321x_mux_test_write(void *context, const void *data, size_t count)
 	} else if (buf[0] == TEST_REG_INT_MASK1) {
 		t->int_mask = 0;
 		memcpy(&t->int_mask, buf + 1, min(count - 1, sizeof(t->int_mask)));
+	} else if (buf[0] == TEST_REG_DATA1 && count > 1) {
+		t->data1 = buf[1];
+	} else if (buf[0] == TEST_REG_CMD1 && count >= 5) {
+		if (!memcmp(buf + 1, "SSPS", 4)) {
+			t->power_state = t->data1;
+		} else if (!memcmp(buf + 1, "Gaid", 4)) {
+			t->power_state = 7;
+			t->int_mask = 0x0507;
+		}
 	}
 
 	return 0;
@@ -280,11 +313,40 @@ static void cd321x_mux_test_unregister_psy(void *psy)
 	power_supply_unregister(psy);
 }
 
+static int cd321x_mux_test_role_set(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct cd321x_mux_test *t = usb_role_switch_get_drvdata(sw);
+	size_t len = strlen(t->role_log);
+	char step = role == USB_ROLE_HOST ? 'h' :
+		    role == USB_ROLE_DEVICE ? 'd' : 'n';
+
+	if (len < sizeof(t->role_log) - 1)
+		t->role_log[len] = step;
+	t->role = role;
+	return 0;
+}
+
+static enum usb_role cd321x_mux_test_role_get(struct usb_role_switch *sw)
+{
+	struct cd321x_mux_test *t = usb_role_switch_get_drvdata(sw);
+
+	return t->role;
+}
+
+static void cd321x_mux_test_unregister_role_sw(void *sw)
+{
+	usb_role_switch_unregister(sw);
+}
+
 static void cd321x_mux_test_stop(void *data)
 {
 	struct cd321x *cd = data;
 
 	cd321x_stop_work(cd);
+	if (cd->tps.partner_altmode_dp) {
+		typec_unregister_altmode(cd->tps.partner_altmode_dp);
+		cd->tps.partner_altmode_dp = NULL;
+	}
 	if (!IS_ERR_OR_NULL(cd->tps.partner))
 		typec_unregister_partner(cd->tps.partner);
 	cd->tps.partner = NULL;
@@ -297,7 +359,7 @@ static void cd321x_mux_test_stop(void *data)
  * until they pass.
  */
 static struct cd321x_mux_test *cd321x_mux_test_setup(struct kunit *test, bool transient,
-						     bool j700)
+						     bool j700, bool with_role_sw)
 {
 	struct typec_mux_desc mux_desc = {
 		.set = cd321x_mux_test_set,
@@ -338,6 +400,7 @@ static struct cd321x_mux_test *cd321x_mux_test_setup(struct kunit *test, bool tr
 	t->phy.held_ret = -ETIMEDOUT;
 	t->display.test = t;
 	t->display.held_ret = -ETIMEDOUT;
+	memcpy(t->mode, "APP ", sizeof(t->mode));
 
 	mux_desc.drvdata = &t->phy;
 	mux_dev = typec_mux_register(dev, &mux_desc);
@@ -379,6 +442,21 @@ static struct cd321x_mux_test *cd321x_mux_test_setup(struct kunit *test, bool tr
 	ret = kunit_add_action_or_reset(test, cd321x_mux_test_unregister_psy, t->cd.tps.psy);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
+	if (with_role_sw) {
+		struct usb_role_switch_desc role_desc = {
+			.set = cd321x_mux_test_role_set,
+			.get = cd321x_mux_test_role_get,
+			.driver_data = t,
+			.allow_userspace_control = false,
+		};
+
+		t->cd.tps.role_sw = usb_role_switch_register(dev, &role_desc);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->cd.tps.role_sw);
+		ret = kunit_add_action_or_reset(test, cd321x_mux_test_unregister_role_sw,
+						t->cd.tps.role_sw);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+	}
+
 	cd321x_init_work(&t->cd);
 	t->cd.pm.phase = CD321X_PM_RUNNING;
 	ret = kunit_add_action_or_reset(test, cd321x_mux_test_stop, &t->cd);
@@ -389,13 +467,18 @@ static struct cd321x_mux_test *cd321x_mux_test_setup(struct kunit *test, bool tr
 
 static struct cd321x_mux_test *cd321x_mux_test_port(struct kunit *test, bool transient)
 {
-	return cd321x_mux_test_setup(test, transient, false);
+	return cd321x_mux_test_setup(test, transient, false, false);
 }
 
 /* The rear port of a J700: its PHY declares its timeouts transient. */
 static struct cd321x_mux_test *cd321x_mux_test_j700_port(struct kunit *test)
 {
-	return cd321x_mux_test_setup(test, true, true);
+	return cd321x_mux_test_setup(test, true, true, false);
+}
+
+static struct cd321x_mux_test *cd321x_mux_test_host_port(struct kunit *test)
+{
+	return cd321x_mux_test_setup(test, false, false, true);
 }
 
 /* A controller event, delivered as the interrupt handler would get it */
@@ -1295,6 +1378,387 @@ static void cd321x_mux_plug_only_replacement_test(struct kunit *test)
 	cd321x_mux_test_expect_usb(test, t);
 }
 
+static int cd321x_mux_test_switch_power_state(struct tps6598x *tps, u8 target_state)
+{
+	struct cd321x *cd = container_of(tps, struct cd321x, tps);
+	struct cd321x_mux_test *t = container_of(cd, struct cd321x_mux_test, cd);
+
+	if (target_state == TPS_SYSTEM_POWER_STATE_S0 && t->fail_ssps_s0) {
+		t->fail_ssps_s0--;
+		return -ETIMEDOUT;
+	}
+	t->power_state = target_state;
+	return 0;
+}
+
+static void cd321x_mux_test_clear_logs(struct cd321x_mux_test *t)
+{
+	memset(t->phy.log, 0, sizeof(t->phy.log));
+	memset(t->role_log, 0, sizeof(t->role_log));
+}
+
+/*
+ * After a deep sleep, a controller whose INT_MASK1 was wiped or whose first
+ * SSPS S0 failed recovers via cd321x_check_setup(). When the plug, orientation,
+ * partner identity, and non-tunnel host data status are unchanged, keep the
+ * live USB host instead of tearing down through USB_ROLE_NONE and SAFE.
+ */
+static void cd321x_mux_soft_wake_keeps_unchanged_host_test(struct kunit *test)
+{
+	static const struct property_entry ssps_props[] = {
+		PROPERTY_ENTRY_BOOL("apple,sleep-ssps"),
+		{ }
+	};
+	struct cd321x_mux_test *t = cd321x_mux_test_host_port(test);
+	struct device *dev = t->cd.tps.dev;
+	struct typec_partner *orig_partner;
+	u64 expected = t->cd.tps.data->irq_mask1;
+
+	cd321x_mux_test_attach(t);
+	cd321x_mux_test_settle(test, t);
+	cd321x_mux_test_expect_usb(test, t);
+	KUNIT_ASSERT_EQ(test, t->role, USB_ROLE_HOST);
+	KUNIT_ASSERT_STREQ(test, t->role_log, "h");
+	orig_partner = t->cd.tps.partner;
+
+	/* Wiped INT_MASK1 on wake restores the mask without cycling USB_ROLE_NONE or SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	tipd_complete(dev);
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.setup_soft);
+	cd321x_mux_test_settle(test, t);
+
+	KUNIT_EXPECT_EQ(test, t->int_mask, expected);
+	KUNIT_EXPECT_EQ(test, t->role, USB_ROLE_HOST);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "h");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "u");
+	KUNIT_EXPECT_PTR_EQ(test, t->cd.tps.partner, orig_partner);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.force_reconnect);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.soft_reconnect);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_soft);
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* Missed SSPS S0 on wake also restores S0 without dropping the unchanged host. */
+	KUNIT_ASSERT_EQ(test, device_create_managed_software_node(dev, ssps_props, NULL), 0);
+	t->data_override = *t->cd.tps.data;
+	t->data_override.switch_power_state = cd321x_mux_test_switch_power_state;
+	t->cd.tps.data = &t->data_override;
+	t->fail_ssps_s0 = 1;
+	cd321x_mux_test_clear_logs(t);
+
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->cd.ssps_s3_sent = true;
+	t->power_state = TPS_SYSTEM_POWER_STATE_S3;
+	tipd_complete(dev);
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.setup_soft);
+	cd321x_mux_test_settle(test, t);
+
+	KUNIT_EXPECT_EQ(test, t->power_state, (u8)TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_EQ(test, t->int_mask, expected);
+	KUNIT_EXPECT_EQ(test, t->role, USB_ROLE_HOST);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "h");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "u");
+	KUNIT_EXPECT_PTR_EQ(test, t->cd.tps.partner, orig_partner);
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* DP pin D + USB3 host also stays live across wiped INT_MASK1 (even if HPD drops). */
+	t->data_status |= TPS_DATA_STATUS_DP_CONNECTION |
+			  FIELD_PREP(TPS_DATA_STATUS_DP_PIN_ASSIGNMENT_MASK, 1) |
+			  CD321X_DATA_STATUS_HPD_LEVEL;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_ASSERT_EQ(test, t->role, USB_ROLE_HOST);
+	orig_partner = t->cd.tps.partner;
+
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	t->data_status &= ~CD321X_DATA_STATUS_HPD_LEVEL;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_EQ(test, t->role, USB_ROLE_HOST);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "h");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "o");
+	KUNIT_EXPECT_PTR_EQ(test, t->cd.tps.partner, orig_partner);
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+
+	/* Subsequent unplug tears down the kept host cleanly. */
+	cd321x_mux_test_clear_logs(t);
+	t->status = 0;
+	t->data_status = 0;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_EQ(test, t->role, USB_ROLE_NONE);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "n");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "s");
+	KUNIT_EXPECT_NULL(test, t->cd.tps.partner);
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_STATE_SAFE);
+}
+
+/*
+ * A soft wake setup restore must still go through USB_ROLE_NONE and SAFE
+ * whenever orientation, USB data status, role, partner identity, DP mode,
+ * USB4 tunnel state, or a latched plug event changed during sleep.
+ */
+static void cd321x_mux_soft_wake_reconnects_on_change_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_host_port(test);
+	struct device *dev = t->cd.tps.dev;
+
+	/* Start with a PD USB3 host partner. */
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->pwr_status = TPS_POWER_STATUS_CONNECTION_MASK |
+			FIELD_PREP(TPS_POWER_STATUS_TYPEC_CURRENT_MASK, TYPEC_PWR_MODE_PD);
+	t->identity.id_header = 0x1111;
+	t->data_status = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_USB2_CONNECTION |
+			 TPS_DATA_STATUS_USB3_CONNECTION;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT |
+			      APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* 1. Orientation flip during sleep forces USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	t->status |= TPS_STATUS_PLUG_UPSIDE_DOWN;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+
+	/* 2. Dropping USB3 (staying USB2 host) forces USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	t->data_status &= ~TPS_DATA_STATUS_USB3_CONNECTION;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+
+	/* 3. Partner PD identity change forces USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	t->identity.id_header = 0x2222;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+
+	/* 4. Latched plug event with identical snapshot still forces USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	t->latched |= APPLE_CD_REG_INT_PLUG_EVENT;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+
+	/* 4b. Plug IRQ arriving before resume_work clears setup_soft and forces reconnect. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	tipd_complete(dev);
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.setup_soft);
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_soft);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.soft_reconnect);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+
+	/* 5. Entering DP mode forces USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	t->data_status |= TPS_DATA_STATUS_USB3_CONNECTION | TPS_DATA_STATUS_DP_CONNECTION |
+			  FIELD_PREP(TPS_DATA_STATUS_DP_PIN_ASSIGNMENT_MASK, 1);
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "so");
+
+	/* 6. Entering USB4 and an already-active USB4 tunnel both force USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	t->data_status = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_USB2_CONNECTION |
+			 TPS_DATA_STATUS_USB3_CONNECTION | CD321X_DATA_STATUS_USB4_CONNECTION;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "so");
+
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "so");
+
+	/* 7. Role change from HOST to DEVICE forces USB_ROLE_NONE + SAFE. */
+	t->data_status = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_USB2_CONNECTION |
+			 TPS_DATA_STATUS_USB3_CONNECTION;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	t->data_status |= TPS_DATA_STATUS_USB_DATA_ROLE;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_EQ(test, t->role, USB_ROLE_DEVICE);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nd");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+}
+
+/*
+ * Real controller resets (debug-link cut, cold reset, unmasked reset IRQ, or
+ * sleep-unmask failure) must still cycle an unchanged USB host through
+ * USB_ROLE_NONE and SAFE.
+ */
+static void cd321x_mux_hard_reset_forces_host_reconnect_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_host_port(test);
+	struct device *dev = t->cd.tps.dev;
+	int ret;
+
+	cd321x_mux_test_attach(t);
+	cd321x_mux_test_settle(test, t);
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* 1. Debug-link cut (reset_by_cut) forces USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0x0507;
+	t->power_state = 7;
+	scoped_guard(mutex, &t->cd.tps.lock) {
+		t->cd.reset_by_cut = true;
+		t->cd.pm.setup_pending = true;
+	}
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* 2. Unmasked IRQ event forces USB_ROLE_NONE + SAFE even after wiped mask. */
+	cd321x_mux_test_clear_logs(t);
+	t->int_mask = 0x0507;
+	t->power_state = 7;
+	cd321x_mux_test_event(t, BIT_ULL(2));
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* 2b. Unmasked event acknowledged in resume_work after wiped mask forces reconnect. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	t->latched |= BIT_ULL(2);
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* 3. sleep_unmask failure forces USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->cd.tps.sleep_masked = true;
+	t->int_mask = 0;
+	cd321x_sleep_unmask(&t->cd.tps, true);
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* 4. Debugfs cold reset ("Gaid") forces USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	scoped_guard(mutex, &t->cd.tps.lock)
+		ret = cd321x_cold_reset(&t->cd.tps);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+	cd321x_mux_test_expect_usb(test, t);
+}
+
+/*
+ * Non-host roles, an owed SAFE teardown (safe_due), and a failed mux reconcile
+ * during a soft wake setup recovery must still cycle through USB_ROLE_NONE and
+ * SAFE.
+ */
+static void cd321x_mux_soft_wake_device_role_and_safe_due_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_host_port(test);
+	struct device *dev = t->cd.tps.dev;
+
+	/* 1. Device role keeps its full reconnect on wiped INT_MASK1. */
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->data_status = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_USB2_CONNECTION |
+			 TPS_DATA_STATUS_USB3_CONNECTION | TPS_DATA_STATUS_USB_DATA_ROLE;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT |
+			      APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_ASSERT_EQ(test, t->role, USB_ROLE_DEVICE);
+
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_EQ(test, t->role, USB_ROLE_DEVICE);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nd");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+
+	/* Switch to USB_ROLE_HOST for safe_due and mux-failure escalation checks. */
+	t->data_status &= ~TPS_DATA_STATUS_USB_DATA_ROLE;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_ASSERT_EQ(test, t->role, USB_ROLE_HOST);
+
+	/* 2. safe_due from a previously interrupted teardown forces USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	scoped_guard(mutex, &t->cd.tps.lock)
+		t->cd.safe_due = true;
+	tipd_complete(dev);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+	KUNIT_EXPECT_FALSE(test, t->cd.safe_due);
+
+	/* 3. A failed mux reconcile on kept host escalates retry to USB_ROLE_NONE + SAFE. */
+	cd321x_mux_test_clear_logs(t);
+	t->phy.held = true;
+	t->phy.held_ret = -EIO;
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->int_mask = 0;
+	tipd_complete(dev);
+	while (!t->phy.refused)
+		KUNIT_ASSERT_TRUE(test, cd321x_mux_test_next(t));
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.force_reconnect);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.soft_reconnect);
+
+	t->phy.held = false;
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->role_log, "nh");
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "Usu");
+	cd321x_mux_test_expect_usb(test, t);
+}
+
 static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_boot_retries_test),
 	KUNIT_CASE(cd321x_mux_boot_ceiling_test),
@@ -1323,6 +1787,10 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_plug_only_replacement_test),
 	KUNIT_CASE(cd321x_mux_power_only_safe_test),
 	KUNIT_CASE(cd321x_mux_charger_drops_to_safe_test),
+	KUNIT_CASE(cd321x_mux_soft_wake_keeps_unchanged_host_test),
+	KUNIT_CASE(cd321x_mux_soft_wake_reconnects_on_change_test),
+	KUNIT_CASE(cd321x_mux_hard_reset_forces_host_reconnect_test),
+	KUNIT_CASE(cd321x_mux_soft_wake_device_role_and_safe_due_test),
 	{}
 };
 

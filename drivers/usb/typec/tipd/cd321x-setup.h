@@ -19,6 +19,8 @@ struct cd321x_setup_ops {
 static inline void cd321x_setup_restart(struct cd321x_pm_state *pm)
 {
 	pm->setup_pending = true;
+	pm->setup_soft = false;
+	pm->soft_reconnect = false;
 	pm->setup_attempts_left = pm->phase == CD321X_PM_PREPARED ||
 				  pm->phase == CD321X_PM_INITIALIZING ?
 				  0 : CD321X_RESUME_ATTEMPTS;
@@ -36,6 +38,10 @@ static inline int cd321x_setup_run(struct cd321x_pm_state *pm, u64 event,
 
 	if (pm->phase == CD321X_PM_REMOVED)
 		return 0;
+	if (event & ~expected_mask) {
+		pm->setup_soft = false;
+		pm->soft_reconnect = false;
+	}
 	if (!pm->setup_pending) {
 		if (!(event & ~expected_mask))
 			return 0;

@@ -891,6 +891,66 @@ static enum usb_role cd321x_usb_role(u64 data_status)
 		USB_ROLE_DEVICE : USB_ROLE_HOST;
 }
 
+/*
+ * After a soft wake setup recovery (missed SSPS S0 or cleared INT_MASK1 in
+ * cd321x_complete(), not a controller reset or failed teardown), keep a live
+ * USB host whose plug, orientation, partner identity, and non-tunnel data
+ * status did not change instead of cycling the port through USB_ROLE_NONE
+ * and SAFE.
+ */
+static bool cd321x_keep_unchanged_host(const struct cd321x *cd321x,
+				       const struct cd321x_status *st,
+				       bool old_connected, bool new_connected,
+				       enum usb_role old_role,
+				       enum usb_role new_role,
+				       bool is_pd, bool dp_mode_changed)
+{
+	const u32 status_mask = TPS_STATUS_PLUG_PRESENT |
+				TPS_STATUS_CONN_STATE_MASK |
+				TPS_STATUS_PLUG_UPSIDE_DOWN |
+				TPS_STATUS_DATAROLE;
+	const u32 data_mask = TPS_DATA_STATUS_DATA_CONNECTION |
+			      TPS_DATA_STATUS_UPSIDE_DOWN |
+			      TPS_DATA_STATUS_ACTIVE_CABLE |
+			      TPS_DATA_STATUS_USB2_CONNECTION |
+			      TPS_DATA_STATUS_USB3_CONNECTION |
+			      TPS_DATA_STATUS_USB3_GEN2 |
+			      TPS_DATA_STATUS_USB_DATA_ROLE |
+			      TPS_DATA_STATUS_DP_CONNECTION |
+			      TPS_DATA_STATUS_DP_SINK |
+			      TPS_DATA_STATUS_DP_PIN_ASSIGNMENT_MASK |
+			      TPS_DATA_STATUS_TBT_CONNECTION |
+			      CD321X_DATA_STATUS_ACTIVE_CABLE |
+			      CD321X_DATA_STATUS_USB4_CONNECTION;
+
+	if (!cd321x->pm.force_reconnect || !cd321x->pm.soft_reconnect ||
+	    cd321x->safe_due)
+		return false;
+	if (!old_connected || !new_connected)
+		return false;
+	if (old_role != USB_ROLE_HOST || new_role != USB_ROLE_HOST)
+		return false;
+	if (dp_mode_changed)
+		return false;
+	if (st->status_changed & status_mask)
+		return false;
+	if (!(st->data_status & TPS_DATA_STATUS_DATA_CONNECTION))
+		return false;
+	if (st->data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
+			       CD321X_DATA_STATUS_USB4_CONNECTION))
+		return false;
+	if (st->data_status_changed & data_mask)
+		return false;
+	if (is_pd != cd321x->cur_partner_is_pd)
+		return false;
+	if (is_pd && memcmp(&st->partner_identity,
+			    &cd321x->cur_partner_identity,
+			    sizeof(struct usb_pd_identity)))
+		return false;
+
+	return true;
+}
+
 static void cd321x_update_work(struct work_struct *work)
 {
 	struct cd321x *cd321x = container_of(to_delayed_work(work),
@@ -917,20 +977,6 @@ static void cd321x_update_work(struct work_struct *work)
 
 	bool old_connected = !!tps->partner;
 	bool new_connected = st.status & TPS_STATUS_PLUG_PRESENT;
-	u32 reset = 0;
-
-	if (cd321x->pm.force_reconnect || cd321x->safe_due)
-		reset |= CD321X_DP_RESET_FORCED;
-	if (st.status_changed & TPS_STATUS_PLUG_PRESENT)
-		reset |= CD321X_DP_RESET_PLUG;
-	if (st.status_changed & TPS_STATUS_PLUG_UPSIDE_DOWN)
-		reset |= CD321X_DP_RESET_FLIP;
-	if (st.data_status_changed & (TPS_DATA_STATUS_TBT_CONNECTION |
-				      CD321X_DATA_STATUS_USB4_CONNECTION))
-		reset |= CD321X_DP_RESET_TUNNEL;
-
-	bool was_disconnected = reset;
-
 	bool dp_mode_changed = cd321x_dp_mode_changed(st.data_status,
 						       st.data_status_changed);
 	bool dp_connected = st.data_status & TPS_DATA_STATUS_DP_CONNECTION;
@@ -961,6 +1007,24 @@ static void cd321x_update_work(struct work_struct *work)
 	}
 
 	bool is_pd = pwr_opmode == TYPEC_PWR_MODE_PD;
+	bool keep_host = cd321x_keep_unchanged_host(cd321x, &st, old_connected,
+						    new_connected, old_role,
+						    new_role, is_pd,
+						    dp_mode_changed);
+	u32 reset = 0;
+
+	if ((cd321x->pm.force_reconnect && !keep_host) || cd321x->safe_due)
+		reset |= CD321X_DP_RESET_FORCED;
+	if (st.status_changed & TPS_STATUS_PLUG_PRESENT)
+		reset |= CD321X_DP_RESET_PLUG;
+	if (st.status_changed & TPS_STATUS_PLUG_UPSIDE_DOWN)
+		reset |= CD321X_DP_RESET_FLIP;
+	if (st.data_status_changed & (TPS_DATA_STATUS_TBT_CONNECTION |
+				      CD321X_DATA_STATUS_USB4_CONNECTION))
+		reset |= CD321X_DP_RESET_TUNNEL;
+
+	bool was_disconnected = reset;
+
 	/*
 	 * The partner can be registered before its Discover Identity response
 	 * arrives. An identity that was never received tells nothing about a
@@ -1256,6 +1320,7 @@ retry:
 		cd321x->pm.phase = CD321X_PM_STALE;
 		cd321x->pm.attempts_left = 0;
 		cd321x->pm.force_reconnect = false;
+		cd321x->pm.soft_reconnect = false;
 		cd321x->pm.provider_busy = false;
 		cd321x->state_valid = false;
 		cd321x->safe_due = false;
@@ -1269,11 +1334,14 @@ retry:
 	cd321x->update_status.dp_sid_irq |= st.dp_sid_irq;
 	if (held) {
 		bool force = cd321x->pm.force_reconnect;
+		bool soft = cd321x->pm.soft_reconnect;
 
 		cd321x_retry_held_mux(cd321x);
 		/* A provider that was not ready yet needs no SAFE first. */
-		if (ret == -EAGAIN)
+		if (ret == -EAGAIN) {
 			cd321x->pm.force_reconnect = force;
+			cd321x->pm.soft_reconnect = soft;
+		}
 		return;
 	}
 	/* A deferred PCIe activation is not evidence of a failed cable. */
@@ -1490,8 +1558,15 @@ static int cd321x_ack_events(struct tps6598x *tps)
 		return ret;
 	trace_cd321x_irq(event);
 	/* A plug event latched while asleep: a cable came or went, see cd321x_connect() */
-	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
+	if (event & APPLE_CD_REG_INT_PLUG_EVENT) {
 		cd321x->wake_apply = false;
+		cd321x->pm.setup_soft = false;
+		cd321x->pm.soft_reconnect = false;
+	}
+	if (event & ~tipd_apple_irq_mask(tps)) {
+		cd321x->pm.setup_soft = false;
+		cd321x->pm.soft_reconnect = false;
+	}
 
 	return tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
 }
@@ -1838,12 +1913,16 @@ static void cd321x_complete(struct tps6598x *tps)
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 
 	guard(mutex)(&tps->lock);
+	if (!cd321x->sleep_plug)
+		cd321x->pm.setup_soft = false;
 	/*
 	 * The cut was a cold reset of this controller's firmware: its interrupt mask and power
 	 * state are back at their defaults, so set them up again whether or not an event comes.
 	 */
 	if (apple_sleep_debug_link_cut_peek(tps->dev)) {
 		cd321x->pm.setup_pending = true;
+		cd321x->pm.setup_soft = false;
+		cd321x->pm.soft_reconnect = false;
 		cd321x->reset_by_cut = true;
 	}
 	if ((cd321x->ssps_s3_sent || pm_suspend_via_firmware()) &&
@@ -1864,8 +1943,10 @@ static void cd321x_complete(struct tps6598x *tps)
 		else
 			dev_info(tps->dev, "system power state S0 in %lld ms\n",
 				 ktime_ms_delta(ktime_get(), start));
-		if (ret)
+		if (ret && !cd321x->pm.setup_pending) {
 			cd321x->pm.setup_pending = true;
+			cd321x->pm.setup_soft = cd321x->sleep_plug && !cd321x->reset_by_cut;
+		}
 	}
 	/*
 	 * A port controller can come back from deep sleep or cold resume with
@@ -1879,8 +1960,10 @@ static void cd321x_complete(struct tps6598x *tps)
 		u64 mask;
 
 		if (tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask) ||
-		    mask != tipd_apple_irq_mask(tps))
+		    mask != tipd_apple_irq_mask(tps)) {
 			cd321x->pm.setup_pending = true;
+			cd321x->pm.setup_soft = cd321x->sleep_plug && !cd321x->reset_by_cut;
+		}
 	}
 	cd321x->ssps_s3_sent = false;
 	/*
@@ -1942,6 +2025,7 @@ static const struct cd321x_setup_ops cd321x_setup_ops = {
 static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 {
 	struct tps6598x *tps = &cd321x->tps;
+	bool soft;
 	int ret;
 
 	lockdep_assert_held(&tps->lock);
@@ -1960,23 +2044,33 @@ static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 	    cd321x->pm.phase == CD321X_PM_INITIALIZING)
 		return 0;
 	if (ret < 0) {
-		if (cd321x->pm.setup_attempts_left)
+		if (cd321x->pm.setup_attempts_left) {
 			mod_delayed_work(system_freezable_wq, &cd321x->resume_work,
 					 msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
-		else
+		} else {
+			cd321x->pm.setup_soft = false;
 			dev_err(tps->dev, "controller setup recovery exhausted: %d\n", ret);
+		}
 		return ret;
 	}
+	soft = cd321x->pm.setup_soft && !cd321x->reset_by_cut &&
+	       !(event & ~tipd_apple_irq_mask(tps));
 	if (ret && cd321x->reset_by_cut)
 		dev_dbg(tps->dev, "set up again after the debug link's cut\n");
 	else if (ret)
 		dev_warn(tps->dev, "restored controller power state and interrupt mask\n");
 	cd321x->reset_by_cut = false;
+	cd321x->pm.setup_soft = false;
 	/* Only a fresh snapshot may be applied after restoring the controller. */
 	cd321x->state_valid = false;
 	cd321x->pm.phase = CD321X_PM_REVALIDATE;
 	cd321x->pm.attempts_left = CD321X_RESUME_ATTEMPTS;
-	cd321x->pm.force_reconnect |= ret > 0;
+	if (ret > 0) {
+		cd321x->pm.soft_reconnect = soft && !cd321x->pm.force_reconnect;
+		cd321x->pm.force_reconnect = true;
+	} else if (!soft) {
+		cd321x->pm.soft_reconnect = false;
+	}
 	cd321x->pm.provider_busy = false;
 	mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
 	return 0;
@@ -2276,8 +2370,11 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 		goto err_unlock;
 	}
 	/* A cable came or went: a wake's first read is no longer a quiet one, see cd321x_connect() */
-	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
+	if (event & APPLE_CD_REG_INT_PLUG_EVENT) {
 		cd321x->wake_apply = false;
+		cd321x->pm.setup_soft = false;
+		cd321x->pm.soft_reconnect = false;
+	}
 
 	ret = tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
 	if (ret) {
