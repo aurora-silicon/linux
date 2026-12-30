@@ -449,12 +449,15 @@ int main(void) {
     assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 4);
     flush_work(&ik.restart_work);
     assert(restarts == 4 && ik.ready.done && !ik.off_for_sleep);
-    /* Hibernation: the chip keeps its power; nothing is powered off or restarted. */
+    /* Hibernation: the chip keeps its power; nothing is powered off or restarted,
+     * while any in-flight restart_work from an earlier wake is drained. */
+    queue_work(ik.wq, &ik.restart_work);
     hibernation = true;
     flushed = ik.restart_work.flushes;
     assert(!dockchannel_hid_suspend(&d) && !t.host_asleep && !ik.off_for_sleep);
-    assert(ik.power_offs == 4 && ik.restart_work.flushes == flushed && sleep_reports == 4);
-    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 4 && ik.ready.done);
+    assert(ik.power_offs == 4 && ik.restart_work.flushes == flushed + 1 &&
+           !ik.restart_work.pending && restarts == 5 && sleep_reports == 4);
+    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 5 && ik.ready.done);
     hibernation = false;
     puts("MTP PM: power-off and restart of kiwi in both sleeps passed");
 #endif

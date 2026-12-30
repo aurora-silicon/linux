@@ -10215,6 +10215,27 @@ static bool apple_dart_hib_is_loading(void)
 	return pm_hibernate_is_loading();
 }
 
+static bool apple_dart_hib_live_eligible(struct apple_dart *dart)
+{
+	lockdep_assert_held(&dart->lock);
+
+	if (dart->hw->type != DART_T8110 || dart->hw->fmt != APPLE_DART2 ||
+	    dart->hw->gen3 || dart->pgsize != SZ_16K)
+		return false;
+	if (dart->locked || dart->live_mtp || dart->retained_mtp ||
+	    dart->power_retained ||
+	    (dart->retained_mtp_narrow && !dart->retained_mtp_narrowed))
+		return false;
+	if (dart->managed_sids || dart->preserve_display || dart->dispext ||
+	    dart->cold_ane || dart->isp_host || dart->tunneled ||
+	    dart->sleep_saved || dart->sleep_prepare.count ||
+	    dart->sleep_restore.count || dart->sleep_restore_late.count ||
+	    dart->host_resumes || apple_dart_has_borrowed(dart) ||
+	    !bitmap_empty(dart->static_bypass, dart->num_streams))
+		return false;
+	return true;
+}
+
 int apple_dart_hib_mark_live_consumer(struct device *consumer)
 {
 	struct apple_dart_master_cfg *cfg;
@@ -10229,16 +10250,18 @@ int apple_dart_hib_mark_live_consumer(struct device *consumer)
 
 	for_each_stream_map(i, cfg, stream_map) {
 		struct apple_dart *dart = stream_map->dart;
+		bool ok = false;
 
-		if (dart->hw->type != DART_T8110 || dart->hw->fmt != APPLE_DART2 ||
-		    dart->hw->gen3 || dart->pgsize != SZ_16K ||
-		    dart->locked || dart->live_mtp || dart->retained_mtp ||
-		    dart->power_retained ||
-		    (dart->retained_mtp_narrow && !dart->retained_mtp_narrowed))
+		scoped_guard(spinlock_irqsave, &dart->lock) {
+			if (apple_dart_hib_live_eligible(dart)) {
+				bitmap_or(dart->hib_live_sids, dart->hib_live_sids,
+					  stream_map->sidmap, dart->num_streams);
+				dart->hib_live_consumer = true;
+				ok = true;
+			}
+		}
+		if (!ok)
 			continue;
-		bitmap_or(dart->hib_live_sids, dart->hib_live_sids,
-			  stream_map->sidmap, dart->num_streams);
-		dart->hib_live_consumer = true;
 		marked++;
 		dev_dbg(dart->dev, "marked live hibernation consumer %s\n",
 			dev_name(consumer));
@@ -10339,8 +10362,7 @@ static int apple_dart_hib_freeze_noirq(struct device *dev)
 	    bitmap_empty(dart->hib_live_sids, dart->num_streams))
 		return apple_dart_sys_suspend_noirq(dev);
 
-	if (!dart->state_saved)
-		apple_dart_save_state(dart);
+	apple_dart_save_state(dart);
 
 	apple_dart_hib_sink_init(dart->four_level);
 	ttbr_3lvl = dart->hw->ttbr_valid |
@@ -10393,10 +10415,12 @@ static int apple_dart_hib_freeze_noirq(struct device *dev)
 		__set_bit(sid, stream_map.sidmap);
 	}
 
-	ret = dart->hw->invalidate_tlb(&stream_map);
-	if (ret)
-		dev_warn(dev, "hibernation: live consumer sink TLB flush failed: %d\n", ret);
 	dart->hib_sink_parked = true;
+	ret = dart->hw->invalidate_tlb(&stream_map);
+	if (ret) {
+		dev_err(dev, "hibernation: live consumer sink TLB flush failed: %d\n", ret);
+		return ret;
+	}
 	dev_info(dev, "hibernation: parked live consumer stream(s) onto nosave sink\n");
 	return 0;
 }

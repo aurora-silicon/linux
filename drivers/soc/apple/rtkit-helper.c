@@ -961,17 +961,16 @@ static int apple_rtkit_helper_freeze(struct device *dev)
 
 	helper->readopted = false;
 	helper->halted_underneath = false;
-	if (helper->adopted && !apple_rtkit_hib_restoring())
-		return 0;
-	if (!apple_rtkit_helper_cpu_running(helper) ||
+	if (!helper->rtk || !apple_rtkit_helper_cpu_running(helper) ||
 	    !apple_rtkit_is_running(helper->rtk))
 		return 0;
 
 	/*
-	 * Hold mailbox RX on both the image freeze and the resume boot kernel:
-	 * the mailbox IRQ is IRQF_NO_SUSPEND, so leaving it unmasked in the
-	 * image would let stale RTKit traffic run at local_irq_enable() before
-	 * apple_rtkit_helper_restore_own() takes the session over.
+	 * Hold mailbox RX on both the image freeze and the resume boot kernel
+	 * (adopted sessions included): the mailbox IRQ is IRQF_NO_SUSPEND, so
+	 * leaving it unmasked in the image would let incoming firmware traffic
+	 * run on the stale pre-hibernation RTKit session between
+	 * local_irq_enable() and apple_rtkit_helper_restore().
 	 */
 	if (!helper->rx_held) {
 		apple_rtkit_helper_hold_rx(helper->rtk);
@@ -1012,7 +1011,8 @@ static int apple_rtkit_helper_thaw(struct device *dev)
 	}
 	if (helper->rx_held) {
 		helper->rx_held = false;
-		apple_rtkit_helper_resume_rx(helper->rtk);
+		if (helper->rtk)
+			apple_rtkit_helper_resume_rx(helper->rtk);
 	}
 	return 0;
 }
@@ -1072,7 +1072,8 @@ static int apple_rtkit_helper_restore_own(struct apple_rtkit_helper *helper)
 out_resume_rx:
 	if (helper->rx_held) {
 		helper->rx_held = false;
-		apple_rtkit_helper_resume_rx(helper->rtk);
+		if (helper->rtk)
+			apple_rtkit_helper_resume_rx(helper->rtk);
 	}
 	return 0;
 }
@@ -1082,6 +1083,7 @@ static int apple_rtkit_helper_restore(struct device *dev)
 	struct apple_rtkit_helper *helper = dev_get_drvdata(dev);
 	struct apple_rtkit_inherited_buffer buffers[APPLE_RTKIT_HELPER_MAX_BUFFERS] = {};
 	struct apple_rtkit *old, *rtk;
+	bool rx_held;
 	int count, live;
 
 	if (!helper->adopted)
@@ -1097,16 +1099,18 @@ static int apple_rtkit_helper_restore(struct device *dev)
 	live = apple_rtkit_helper_live(helper);
 	if (live < 0) {
 		dev_err(dev, "hibernation restore: invalid live RTKit handoff: %d\n", live);
-		return live;
+		goto err_release_rx;
 	}
 	if (!live) {
 		dev_err(dev, "hibernation restore: no live RTKit session to re-adopt\n");
-		return -ENODEV;
+		live = -ENODEV;
+		goto err_release_rx;
 	}
 	count = apple_rtkit_helper_inherit_buffers(helper, buffers);
 	if (count < 0) {
 		dev_err(dev, "hibernation restore: invalid inherited RTKit buffers: %d\n", count);
-		return count;
+		live = count;
+		goto err_release_rx;
 	}
 
 	/* As at probe, before the new session's RX starts. */
@@ -1114,10 +1118,11 @@ static int apple_rtkit_helper_restore(struct device *dev)
 		apple_rtkit_helper_retained_mtp(dev->of_node);
 
 	/*
-	 * Discard PM idle-notice state from the pre-hibernation session and
-	 * release its RTKit instance before re-adopting so the mailbox RX
-	 * handler and cookie are free for the new session.
+	 * Discard PM idle-notice state from the pre-hibernation session,
+	 * balance any held mailbox RX on the outgoing instance, and release it
+	 * before re-adopting so the mailbox RX handler and cookie are free.
 	 */
+	rx_held = helper->rx_held;
 	helper->rx_held = false;
 	helper->ap_idle = false;
 	helper->idle_unanswered = false;
@@ -1125,6 +1130,8 @@ static int apple_rtkit_helper_restore(struct device *dev)
 	if (helper->rtk) {
 		old = helper->rtk;
 		helper->rtk = NULL;
+		if (rx_held)
+			apple_rtkit_helper_resume_rx(old);
 		apple_rtkit_helper_free_retaining(old);
 	}
 
@@ -1138,6 +1145,14 @@ static int apple_rtkit_helper_restore(struct device *dev)
 	dev_dbg(dev, "re-adopted the running RTKit session after hibernation (%d retained buffers)\n",
 		count);
 	return 0;
+
+err_release_rx:
+	if (helper->rx_held) {
+		helper->rx_held = false;
+		if (helper->rtk)
+			apple_rtkit_helper_resume_rx(helper->rtk);
+	}
+	return live;
 }
 
 static const struct dev_pm_ops apple_rtkit_helper_pm_ops = {
