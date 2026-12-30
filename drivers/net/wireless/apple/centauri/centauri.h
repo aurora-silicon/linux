@@ -138,5 +138,6 @@ bool centauri_wifi_wowlan_sleeping(struct centauri *c);
 bool centauri_wifi_wowlan_event_pending(struct centauri *c);
 void centauri_wifi_kick(struct centauri *c);
 bool centauri_wifi_stalled(struct centauri *c);
+bool centauri_can_restart(struct centauri *c);
 void centauri_recovery_request(struct centauri *c, const char *why);
 #endif
