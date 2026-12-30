@@ -172,6 +172,8 @@ struct avd_decoded_buffer {
 	/* Driver-owned AV1 reference state kept off the CAPTURE buffer tail. */
 	struct avd_av1_cdfs *av1_cdfs;
 	struct avd_buf av1_seg;
+	/* The picture was decoded, so what it saves for later ones is good. */
+	bool av1_saved;
 	/* Codec scratch bank + 1 of the picture decoded into this buffer */
 	u8 bank;
 	/* Frames in flight that read this buffer, under avd_ctx.ref_lock */
@@ -520,6 +522,9 @@ struct avd_av1_kunit_state_result {
 	bool updated_cdf_survived;
 	bool preserved_cdf_survived;
 	bool error_preserved_cdf;
+	bool saved_ref_accepted;
+	bool lost_ref_refused;
+	bool missing_ref_refused;
 	bool seg_off_capture;
 	bool hw_seg_copied;
 	bool cpu_seg_survived;
