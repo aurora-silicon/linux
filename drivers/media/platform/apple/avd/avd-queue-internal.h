@@ -63,7 +63,9 @@ static inline bool avd_slot_complete(struct avd_frame *f, u32 tag, int status)
 	if (f->state != AVD_FRAME_SUBMITTED || f->tag != tag)
 		return false;
 	f->status = status;
-	f->hw_failed = status != 0;
+	/* A frame that finishes after the watchdog blamed it for a reset stays blamed. */
+	if (status)
+		f->hw_failed = true;
 	f->state = AVD_FRAME_DONE;
 	return true;
 }
@@ -84,6 +86,15 @@ static inline bool avd_slot_expired(const struct avd_frame *f, unsigned long now
 {
 	return (f->state == AVD_FRAME_SUBMITTED ||
 		f->state == AVD_FRAME_RESERVED) && time_after_eq(now, f->deadline);
+}
+
+/* Of two overdue frames, the one to blame: one the decoder has, then the one due first. */
+static inline bool avd_slot_blamed_before(const struct avd_frame *a,
+					  const struct avd_frame *b)
+{
+	if (a->state != b->state)
+		return a->state == AVD_FRAME_SUBMITTED;
+	return time_before(a->deadline, b->deadline);
 }
 
 /* Posted frames may overlap, but never pass an earlier pending frame. */

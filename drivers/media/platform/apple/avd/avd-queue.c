@@ -448,18 +448,26 @@ static void avd_queue_worker(struct work_struct *work)
 	mutex_lock(&avd->queue_mutex);
 	if (avd->stopping)
 		goto unlock;
-	/* The reset fails every frame, but only the overdue ones caused it. */
-	now = jiffies;
+	/*
+	 * The reset fails every frame, but only the one that hung the decoder caused it. That is
+	 * the submitted one due first: this can run a while after its deadline, when frames that
+	 * were stuck behind it are overdue too.
+	 */
 	spin_lock_irqsave(&avd->queue_lock, flags);
+	now = jiffies;
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
 
-		if (!avd_slot_expired(f, now))
-			continue;
-		if (f->state == AVD_FRAME_SUBMITTED)
-			f->hw_failed = true;
-		if (!t)
+		if (avd_slot_expired(f, now) && (!t || avd_slot_blamed_before(f, t)))
 			t = f;
+	}
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		struct avd_frame *f = &avd->frames[i];
+
+		/* An error the firmware can't tie to a frame makes all of them due at once. */
+		if (t && t->state == AVD_FRAME_SUBMITTED && f->state == AVD_FRAME_SUBMITTED &&
+		    f->deadline == t->deadline)
+			f->hw_failed = true;
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	if (t) {

@@ -349,7 +349,8 @@ WORKER_BOUNDARY = r'''
 #define AVD_RETRY_DELAY 1
 #define min(a,b) ((a)<(b)?(a):(b))
 #define time_after(a,b) time_before(b,a)
-#define avd_qfw_debug(d,f,msg) ((void)(f))
+static void (*timeout_hook)(struct avd_frame *f);
+#define avd_qfw_debug(d,f,msg) do { (void)(f);if (timeout_hook) timeout_hook(f); } while (0)
 #define schedule_work(work) abort()
 #define v4l2_m2m_try_schedule(ctx) ((void)(ctx))
 '''
@@ -507,6 +508,102 @@ static bool check_other_stream_timeout(void)
  assert(t.c[0].broken&&t.c[1].broken&&!t.d.inflight&&!pm_refs&&!running);
  puts("PASS: a timeout stops only the stream that caused it");
  return true;
+}
+
+/*
+ * The watchdog runs late, when a picture that another stream queued behind the
+ * hung one is overdue too.
+ */
+static bool check_late_watchdog(void)
+{
+ struct stop_fixture t;
+ struct vb2_v4l2_buffer s[3]={},p[3]={};
+ unsigned int sent;
+
+ stop_init(&t);
+ /* The hung picture isn't in the first slot. */
+ stop_submit(&t,1,&s[0],&p[0]);
+ stop_submit(&t,0,&s[1],&p[1]);
+ t.d.frames[0].deadline+=10;
+ jiffies=t.d.frames[0].deadline+20;
+ avd_queue_worker(&t.d.queue_work);
+ assert(!t.d.inflight&&!pm_refs&&t.d.storm_count==1&&t.c[0].broken);
+ sent=send_count;
+ stop_submit(&t,1,&s[2],&p[2]);
+ if (send_count!=sent+1) {
+  puts("FAIL: a late watchdog stopped the stream behind the hung one");
+  return false;
+ }
+ complete(&t.d,&t.c[1],0);
+ assert(p[2].done==1&&p[2].result==VB2_BUF_STATE_DONE&&!pm_refs);
+ puts("PASS: a late watchdog stops only the stream that hung first");
+ return true;
+}
+
+static void finish_late(struct avd_frame *f)
+{
+ assert(avd_slot_complete(f,f->tag,0));
+}
+
+/* The hung picture finishes between the watchdog's look and its reset. */
+static bool check_late_finish(void)
+{
+ struct stop_fixture t;
+ struct vb2_v4l2_buffer s={},p={};
+
+ stop_init(&t);
+ stop_submit(&t,0,&s,&p);
+ jiffies=t.d.frames[0].deadline;
+ timeout_hook=finish_late;
+ avd_queue_worker(&t.d.queue_work);
+ timeout_hook=NULL;
+ assert(!t.d.inflight&&!pm_refs&&p.done==1&&p.result==VB2_BUF_STATE_ERROR);
+ if (!t.c[0].broken) {
+  puts("FAIL: a picture that finished during its reset wasn't blamed for it");
+  return false;
+ }
+ puts("PASS: a picture that finishes during its reset is still blamed for it");
+ return true;
+}
+
+static int session_result;
+static int stop_session_start(struct avd_ctx *c) { (void)c;return session_result; }
+
+/* The backend's own failures stop a stream, a busy inbox doesn't. */
+static void check_backend_failures(void)
+{
+ static const struct avd_backend_ops backend={
+  .session_start=stop_session_start,.submit=transport_submit
+ };
+ struct stop_fixture t;
+ struct vb2_v4l2_buffer s[2]={},p[2]={};
+
+ stop_init(&t);
+ t.d.backend=&backend;
+ session_result=-EBUSY;
+ stop_submit(&t,0,&s[0],&p[0]);
+ avd_queue_worker(&t.d.queue_work);
+ assert(!p[0].done&&!t.c[0].broken&&t.d.frames[0].state==AVD_FRAME_RESERVED);
+ session_result=0;
+ avd_queue_worker(&t.d.queue_work);
+ assert(t.d.frames[0].state==AVD_FRAME_SUBMITTED&&t.c[0].session_started);
+ complete(&t.d,&t.c[0],0);
+ assert(p[0].result==VB2_BUF_STATE_DONE&&!t.c[0].broken);
+
+ session_result=-EIO;
+ stop_submit(&t,1,&s[1],&p[1]);
+ avd_retire(&t.d);
+ assert(p[1].done==1&&p[1].result==VB2_BUF_STATE_ERROR&&t.c[1].broken&&!pm_refs);
+
+ memset(s,0,sizeof(s));memset(p,0,sizeof(p));
+ stop_init(&t);
+ send_result=-EIO;
+ stop_submit(&t,0,&s[0],&p[0]);
+ avd_retire(&t.d);
+ send_result=0;
+ assert(p[0].done==1&&p[0].result==VB2_BUF_STATE_ERROR&&t.c[0].broken);
+ assert(!t.d.inflight&&!pm_refs&&!running);
+ puts("PASS: a failed session or submission stops its stream, a busy one doesn't");
 }
 
 static struct avd_dev *hook_dev;
@@ -944,8 +1041,10 @@ int main(void) {
   avd_retire(&d);assert(!running&&!pm_refs&&native_wake_src.done&&native_wake_dst.done);
   assert(req_completes==reqs_before+2&&last_req==&req_wake_native&&last_req_hdl==&c[1].ctrl_hdl);
  }
- if (!(check_refused_picture()&check_other_stream_timeout()))
+ if (!(check_refused_picture()&check_other_stream_timeout()&check_late_watchdog()&
+       check_late_finish()))
   exit(1);
+ check_backend_failures();
  check_held_reset();
  check_dst_fence_atomic_and_races();
  check_dst_fence_abba_threads();
