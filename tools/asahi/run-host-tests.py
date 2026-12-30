@@ -859,10 +859,11 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('deep-hot-any-irq', 'deep-hot-kept'), out()),
     'brcmf-pcie-reset-irq-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('remove-irq-after-reset', 'reset-irq-after-reset',
-                                   'remove-reset-after-detach', 'reset-no-passive',
-                                   'setup-no-retry', 'setup-retry-absent',
-                                   'setup-retry-enomem', 'remove-no-fw-wait',
-                                   'setup-unbind-before-done',
+                                   'remove-reset-after-detach', 'remove-no-passive',
+                                   'remove-no-srpwr-release', 'reset-no-pre-passive',
+                                   'reset-no-passive', 'setup-no-retry',
+                                   'setup-retry-absent', 'setup-retry-enomem',
+                                   'remove-no-fw-wait', 'setup-unbind-before-done',
                                    'reset-no-unbinding-check'), out()),
     'brcmf-ps-nap-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('down-disarms', 'work-unlocked-gate', 'resume-no-write',
