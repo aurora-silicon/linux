@@ -808,6 +808,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 				f->status = avd->stopping ? -ESHUTDOWN : -ECANCELED;
 			f->state = AVD_FRAME_DONE;
 			spin_unlock_irqrestore(&avd->queue_lock, flags);
+			ctx->frame_refused = true;
 			if (!f->scheduler_held)
 				v4l2_m2m_job_finish_detach(avd->m2m_dev,
 							   ctx->fh.m2m_ctx);
@@ -841,6 +842,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 		f->status = ret;
 		f->state = AVD_FRAME_DONE;
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
+		ctx->frame_refused = true;
 	}
 	/* Atomically detach both buffers to the slot and release dispatch. */
 	if (!f->scheduler_held)
@@ -972,6 +974,7 @@ void avd_queue_drain(struct avd_ctx *ctx)
 	if (finish_deferred) {
 		struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 
+		ctx->frame_refused = true;
 		/* Complete the request's controls too, or its fd never signals. */
 		if (src && src->vb2_buf.req_obj.req)
 			v4l2_ctrl_request_complete(src->vb2_buf.req_obj.req, &ctx->ctrl_hdl);

@@ -253,6 +253,8 @@ struct avd_ctx {
 struct avd_variant { size_t fp_size; };
 struct avd_backend_ops {
  int (*session_start)(struct avd_ctx *);
+ void (*session_stop)(struct avd_ctx *);
+ void (*abort)(struct avd_ctx *);
  int (*submit)(struct avd_dev *,struct avd_frame *);
 };
 struct avd_dev {
@@ -262,7 +264,7 @@ struct avd_dev {
  struct avd_ctx *deferred_ctx, *contexts, *compat_active, *compat_ctx; struct avd_frame *building;
  unsigned int inflight; u64 frame_seq; bool compat_held,compat_pp_kicked,stopping,faulted;
  unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
- struct { const void *perf_ops; } pm;
+ struct { const void *perf_ops; int idle_wait; } pm;
  struct work_struct queue_work; pthread_mutex_t queue_lock,queue_mutex; struct device *dev; void *m2m_dev;
 };
 #define list_for_each_entry(item, head, link) \
@@ -314,6 +316,10 @@ static int pm_runtime_resume_and_get(void *d) { (void)d; if(pm_error)return pm_e
 static void pm_runtime_mark_last_busy(void *d) { (void)d; }
 static void pm_runtime_put_autosuspend(void *d) { (void)d; assert(pm_refs);pm_refs--; }
 static void avd_pm_queue_changed(struct avd_dev *d) { (void)d; }
+static void avd_pm_drain_begin(struct avd_dev *d) { (void)d; }
+static void avd_pm_drain_end(struct avd_dev *d) { (void)d; }
+/* The cases here drain a stream that has no frame in flight. */
+#define wait_event_timeout(w,condition,timeout) assert(condition)
 static void avd_frame_put_refs(struct avd_frame *f) { (void)f; }
 static bool avd_dst_reuse_waits(struct avd_ctx *c, struct vb2_v4l2_buffer *b) { (void)c; (void)b; return false; }
 static unsigned int perf_starts,perf_idles;
@@ -599,6 +605,7 @@ static void check_backend_failures(void)
  stop_init(&t);
  send_result=-EIO;
  stop_submit(&t,0,&s[0],&p[0]);
+ assert(t.c[0].frame_refused&&!p[0].done);
  avd_retire(&t.d);
  send_result=0;
  assert(p[0].done==1&&p[0].result==VB2_BUF_STATE_ERROR&&t.c[0].broken);
@@ -706,6 +713,8 @@ static void check_dst_fence_atomic_and_races(void)
   submit(&c);
   assert(!on_resv_lock_hook);
   assert(send_count == sent_before && !running);
+  /* The next frame can be built before this one retires. */
+  assert(c.frame_refused);
   if (mode == 3) {
    assert(!d.inflight && !pm_refs && s.done == 1 && p_dst.done == 1);
   } else {
@@ -978,6 +987,19 @@ int main(void) {
  assert(running==&c[1]&&d.deferred_ctx==&c[1]&&finishes==before);
  complete(&d,&c[0],0);avd_queue_submit_work(&c[1].submit_work);complete(&d,&c[1],0);
  assert(!running&&!d.inflight&&!pm_refs&&!raw_finishes);
+ /* A drain ends a deferred job, whose frame is lost. The codec may go on after it. */
+ {
+  struct vb2_v4l2_buffer drain_src[2]={},drain_dst[2]={};
+  c[1].frame_refused=false;
+  m[0].src=&drain_src[0];m[0].dst=&drain_dst[0];submit(&c[0]);
+  m[1].src=&drain_src[1];m[1].dst=&drain_dst[1];submit(&c[1]);
+  assert(d.deferred_ctx==&c[1]&&!c[1].frame_refused);
+  avd_queue_drain(&c[1]);
+  assert(c[1].frame_refused&&!d.deferred_ctx&&!running&&d.inflight==1);
+  assert(drain_src[1].result==VB2_BUF_STATE_ERROR&&drain_dst[1].result==VB2_BUF_STATE_ERROR);
+  c[1].draining=false;c[1].frame_refused=false;
+  complete(&d,&c[0],0);assert(!running&&!d.inflight&&!pm_refs);
+ }
  /* Inbox pressure cannot reverse two pictures of a context. */
  capacity=3;send_result=-EBUSY;unsigned int sent=send_count;
  m[0].src=&src[14];m[0].dst=&dst[14];submit(&c[0]);
@@ -1185,6 +1207,9 @@ def main():
                     function(source, 'avd_retire') +
                     function(source, 'avd_active_inflight') +
                     function(source, 'avd_queue_submit_work') +
+                    function(source, 'avd_ctx_has_frames') +
+                    function(source, 'avd_ctx_has_preparing') +
+                    function(source, 'avd_queue_drain') +
                     function(source, 'avd_frame_vp_complete') + function(source, 'avd_retire_vp') +
                     WORKER_BOUNDARY + function(source, 'avd_queue_worker') +
                     function(source, 'avd_queue_ready') + VP_MAIN + MAIN.replace(' puts("PASS: production dispatch', ' check_vp_events();\n puts("PASS: production dispatch'))

@@ -1196,6 +1196,7 @@ static int avd_start_streaming(struct vb2_queue *q, unsigned int count)
 	/* A new stream gets a fresh hardware error budget. */
 	ctx->hw_errors = 0;
 	ctx->broken = false;
+	ctx->frame_refused = false;
 
 	desc = ctx->coded_fmt_desc;
 	if (WARN_ON(!desc)) {
