@@ -218,6 +218,12 @@ int drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *obj,
 	drm_gem_private_object_init(dev, obj, size);
 
 	huge_mnt = drm_gem_get_huge_mnt(dev);
+	if (huge_mnt) {
+		unsigned int compact_order = drm_gem_get_huge_compact_order(dev);
+
+		if (compact_order && size < (PAGE_SIZE << compact_order))
+			huge_mnt = NULL;
+	}
 	if (huge_mnt)
 		filp = shmem_file_setup_with_mnt(huge_mnt, "drm mm object",
 						 size, flags);
@@ -698,8 +704,9 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 	struct folio *folio;
 	struct folio_batch fbatch;
 	unsigned long i, j, npages;
-	unsigned int compact_order = obj->dev ?
+	unsigned int dev_compact_order = obj->dev ?
 		drm_gem_get_huge_compact_order(obj->dev) : 0;
+	unsigned int compact_order = dev_compact_order;
 	unsigned int compact_misses = 0;
 
 	if (WARN_ON(!obj->filp))
@@ -725,7 +732,7 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 	i = 0;
 	while (i < npages) {
 		unsigned long nr;
-		unsigned int req_order = 0;
+		int req_order = dev_compact_order ? 0 : -1;
 
 		if (fatal_signal_pending(current)) {
 			folio = ERR_PTR(-EINTR);
@@ -739,7 +746,7 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 				mapping_gfp_mask(mapping), req_order);
 		if (IS_ERR(folio))
 			goto fail;
-		if (req_order) {
+		if (req_order > 0) {
 			if (folio_order(folio) >= req_order)
 				compact_misses = 0;
 			else if (++compact_misses >= 2)

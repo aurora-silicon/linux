@@ -655,7 +655,7 @@ static struct page *drm_gem_shmem_cpu_page_locked(struct drm_gem_shmem_object *s
 	unsigned long npages = obj->size >> PAGE_SHIFT;
 	unsigned int compact_order = obj->dev ?
 		drm_gem_get_huge_compact_order(obj->dev) : 0;
-	unsigned int req_order = 0;
+	int req_order = compact_order ? 0 : -1;
 	struct folio *folio;
 	struct page *page;
 
@@ -690,7 +690,7 @@ static struct page *drm_gem_shmem_cpu_page_locked(struct drm_gem_shmem_object *s
 					   req_order);
 	if (IS_ERR(folio))
 		return ERR_CAST(folio);
-	if (req_order) {
+	if (req_order > 0) {
 		if (folio_order(folio) >= req_order)
 			shmem->huge_compact_misses = 0;
 		else
