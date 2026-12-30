@@ -107,10 +107,8 @@ jobs:
             series="${series}.${rest%%.*}"
             last=$(sed -nE "s/^.* refs\/tags\/dist-(release-)?${version//./\\.}-aurora([0-9]+)$/\2/p" <<<"$tags" | sort -n | tail -1)
             revision=$(( ${last:-0} + 1 ))
-            prev_n=$(sed -nE "s/^.* refs\/tags\/${prefix}${version//./\\.}-aurora([0-9]+)$/\1/p" <<<"$tags" | sort -n | tail -1)
-            if [[ -n $prev_n ]]; then
-              previous_tag="${prefix}${version}-aurora${prev_n}"
-            fi
+            # Pick the newest tag in this kernel series across SUBLEVEL / RC transitions.
+            previous_tag=$(python3 -c 'import re, sys; series, branch = sys.argv[1], sys.argv[2]; pat = re.compile(rf"^[0-9a-f]+ refs/tags/(dist-(release-)?{re.escape(series)}\.(\d+)(?:-rc(\d+))?-aurora(\d+))$" if branch != "main" else rf"^[0-9a-f]+ refs/tags/(dist-{re.escape(series)}\.(\d+)(?:-rc(\d+))?-aurora(\d+))$"); best = None; [best := max([best, (((1 if m.group(2) else 0, int(m.group(3)), 1 if m.group(4) is None else 0, int(m.group(4) or 0), int(m.group(5))) if branch != "main" else (0, int(m.group(2)), 1 if m.group(3) is None else 0, int(m.group(3) or 0), int(m.group(4))), m.group(1))], key=lambda x: x[0] if x else (-1,)) for line in sys.stdin if (m := pat.match(line.strip()))]; print(best[1] if best else "")' "$series" "$branch" <<<"$tags")
             if [[ $branch != main ]]; then
               series_branches=$(grep -E "^release/${series//./\\.}-aurora" <<<"$releases" | grep -Fxv "$branch" | paste -sd' ' - || true)
             fi
@@ -123,7 +121,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -139,6 +139,7 @@ jobs:
       - name: Check previous-release pull requests are preserved
         if: github.event_name == 'workflow_dispatch' && (needs.plan.outputs.previous_tag != '' || needs.plan.outputs.series_branches != '')
         env:
+          GH_TOKEN: ${{ github.token }}
           CANDIDATE: ${{ needs.plan.outputs.sha }}
           BRANCH: ${{ needs.plan.outputs.branch }}
           PREV_TAG: ${{ needs.plan.outputs.previous_tag }}
@@ -146,6 +147,7 @@ jobs:
           SERIES_BRANCHES: ${{ needs.plan.outputs.series_branches }}
         run: |
           set -euo pipefail
+          gh auth setup-git
           repo="$RUNNER_TEMP/carryover-repo.git"
           git init --bare -q "$repo"
           git -C "$repo" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"

@@ -156,9 +156,16 @@ def commit_subject(repo, sha):
     return git(repo, "log", "-1", "--format=%s", sha).stdout.decode(errors="replace").strip()
 
 
+def commit_parents(repo, sha):
+    out = git(repo, "rev-list", "--parents", "-n", "1", sha).stdout.decode().strip().split()
+    return out[1:] if len(out) > 1 else []
+
+
 def pr_of_commit_in_ref(repo, sha, ref):
     """Best-effort PR number for a commit reachable from ref."""
     subj = commit_subject(repo, sha)
+    if m := PR_MERGE_RE.match(subj):
+        return m.group(1)
     if m := PR_SUBJECT_RE.search(subj):
         return m.group(1)
     # Find earliest PR merge commit on the ancestry path from sha to ref.
@@ -180,6 +187,25 @@ def pr_of_commit_in_ref(repo, sha, ref):
     return None
 
 
+def commit_files(repo, shas):
+    """Return set of file paths touched by the given commits (no blob fetch needed)."""
+    if not shas:
+        return set()
+    inp = "".join(s + "\n" for s in shas).encode()
+    out = git(
+        repo,
+        "diff-tree",
+        "--stdin",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-m",
+        "--first-parent",
+        inp=inp,
+    ).stdout.decode(errors="replace")
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
 def check_against_previous(repo, cand, prev_ref, series, allowlist, check_reverts=True, pid_cache=None):
     if pid_cache is None:
         pid_cache = {}
@@ -197,21 +223,30 @@ def check_against_previous(repo, cand, prev_ref, series, allowlist, check_revert
         for line in git(repo, "rev-list", "--no-merges", f"{base}..{cand}").stdout.decode().splitlines()
         if line.strip()
     ]
-    cand_pid_map = None
-    cand_pids = None
 
-    def ensure_cand_pids():
-        nonlocal cand_pid_map, cand_pids
-        if cand_pid_map is None:
-            cand_pid_map = patch_ids_for_commits(repo, cand_commits, pid_cache)
-            cand_pids = set(cand_pid_map.values())
+    def cand_pids_for_paths(paths):
+        """Compute stable patch-ids only for base..cand commits touching paths."""
+        if not cand_commits or not paths:
+            return {}
+        subset = [
+            line.strip()
+            for line in git(
+                repo,
+                "rev-list",
+                "--no-merges",
+                f"{base}..{cand}",
+                "--",
+                *sorted(paths),
+            ).stdout.decode().splitlines()
+            if line.strip()
+        ]
+        return patch_ids_for_commits(repo, subset, pid_cache)
 
     missing = []
     allowed = []
 
     # 1. Non-ancestor commits / PRs present in prev_ref but not reachable from cand.
     if prev != base:
-        ensure_cand_pids()
         fp_out = git(
             repo,
             "log",
@@ -221,13 +256,16 @@ def check_against_previous(repo, cand, prev_ref, series, allowlist, check_revert
         ).stdout.decode(errors="replace")
         fp_entries = [l.split("\t", 2) for l in fp_out.splitlines() if l.strip()]
 
-        # Precompute patch-ids for all non-merge commits in cand..prev.
+        # Precompute patch-ids for non-merge commits in cand..prev, and only
+        # diff base..cand commits whose touched paths overlap cand..prev.
         all_prev_nonmerge = [
             l.strip()
             for l in git(repo, "rev-list", "--no-merges", f"{cand}..{prev}").stdout.decode().splitlines()
             if l.strip()
         ]
         prev_pids = patch_ids_for_commits(repo, all_prev_nonmerge, pid_cache)
+        prev_paths = commit_files(repo, all_prev_nonmerge)
+        cand_pids = set(cand_pids_for_paths(prev_paths).values())
 
         for sha, parents_str, subj in fp_entries:
             parents = parents_str.split()
@@ -335,11 +373,49 @@ def check_against_previous(repo, cand, prev_ref, series, allowlist, check_revert
                     target_sha = p.stdout.decode().strip()
                     if not is_ancestor(repo, target_sha, prev):
                         continue
-                    # Check if a later commit in base..cand re-applied the reverted patch.
-                    ensure_cand_pids()
-                    target_pid = patch_ids_for_commits(repo, [target_sha], pid_cache).get(target_sha)
-                    later_pids = {cand_pid_map.get(lc) for lc in chron[idx + 1 :]}
-                    if target_pid and target_pid in later_pids:
+                    # Check if later commits in base..cand re-applied the reverted change
+                    # (handling both single commits and reverted merge commits).
+                    later_commits = chron[idx + 1 :]
+                    t_parents = commit_parents(repo, target_sha)
+                    reapplied = False
+                    if later_commits:
+                        t_paths = commit_files(repo, [target_sha])
+                        later_sub = [
+                            lc
+                            for lc in later_commits
+                            if lc
+                            in set(
+                                git(
+                                    repo,
+                                    "rev-list",
+                                    "--no-merges",
+                                    f"{c}..{cand}",
+                                    "--",
+                                    *sorted(t_paths),
+                                ).stdout.decode().splitlines()
+                            )
+                        ] if t_paths else []
+                        later_pids = set(patch_ids_for_commits(repo, later_sub, pid_cache).values())
+                        if len(t_parents) >= 2:
+                            merged_pid = diff_patch_id(repo, t_parents[0], target_sha)
+                            if merged_pid and merged_pid in later_pids:
+                                reapplied = True
+                            else:
+                                sub_shas = [
+                                    s.strip()
+                                    for s in git(
+                                        repo, "rev-list", "--no-merges", f"{t_parents[0]}..{target_sha}"
+                                    ).stdout.decode().splitlines()
+                                    if s.strip()
+                                ]
+                                sub_pids = patch_ids_for_commits(repo, sub_shas, pid_cache)
+                                if sub_shas and all(sub_pids.get(s) in later_pids for s in sub_shas):
+                                    reapplied = True
+                        else:
+                            target_pid = patch_ids_for_commits(repo, [target_sha], pid_cache).get(target_sha)
+                            if target_pid and target_pid in later_pids:
+                                reapplied = True
+                    if reapplied:
                         continue
                     t_subj = commit_subject(repo, target_sha)
                     t_pr = pr_of_commit_in_ref(repo, target_sha, prev)

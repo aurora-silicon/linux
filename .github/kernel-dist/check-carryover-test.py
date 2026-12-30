@@ -181,6 +181,29 @@ class CarryoverTests(unittest.TestCase):
         r = self._check("--previous", "dist-release-7.4.0-aurora24", "--candidate", "HEAD")
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_revert_merge_commit_allowlist_and_reapply(self):
+        pr_sha = self._merge_pr(8742, "fix/74-altmode-link-wait", "driver.c", "int timeout = 8000;\n", "extend link wait")
+        merge_sha = run(["git", "rev-parse", "HEAD"], cwd=self.repo).stdout.strip()
+        run(["git", "tag", "dist-release-7.4.0-aurora24"], cwd=self.repo)
+
+        # Revert the PR merge commit with -m 1.
+        run(["git", "revert", "-m", "1", "--no-edit", merge_sha], cwd=self.repo)
+        r = self._check("--previous", "dist-release-7.4.0-aurora24", "--candidate", "HEAD")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("#8742", r.stderr)
+
+        # Allowlisting by PR number must match the reverted merge commit.
+        allow = os.path.join(self.tmp.name, "allow.txt")
+        with open(allow, "w", encoding="utf-8") as fh:
+            fh.write("7.4 #8742 merge reverted intentionally\n")
+        r = self._check("--previous", "dist-release-7.4.0-aurora24", "--candidate", "HEAD", "--allowlist", allow)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # Re-applying the PR commit after reverting the merge commit must pass without allowlist.
+        run(["git", "cherry-pick", pr_sha], cwd=self.repo)
+        r = self._check("--previous", "dist-release-7.4.0-aurora24", "--candidate", "HEAD")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_malformed_allowlist_fails_closed(self):
         allow = os.path.join(self.tmp.name, "bad.txt")
         with open(allow, "w", encoding="utf-8") as fh:
