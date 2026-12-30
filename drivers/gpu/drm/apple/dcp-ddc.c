@@ -36,9 +36,7 @@
 #include "epic/dpavservep.h"
 #include "epic/dpavserv-ddc.h"
 
-#define DDC_CI_ADDR		0x37
 #define DDC_CI_HOST_OFFSET	0x51
-#define DDC_EDID_ADDR		0x50
 
 struct apple_ddc {
 	struct i2c_adapter adapter;
@@ -68,7 +66,7 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 	m = &msgs[0];
 	if (m->flags & ~(I2C_M_RD | I2C_M_DMA_SAFE))
 		return -EOPNOTSUPP;
-	if (m->addr != DDC_CI_ADDR && m->addr != DDC_EDID_ADDR)
+	if (m->addr != DCPAV_I2C_DDC_CI_ADDR && m->addr != DCPAV_I2C_EDID_ADDR)
 		return -EOPNOTSUPP;
 	if (num == 2) {
 		const struct i2c_msg *r = &msgs[1];
@@ -90,14 +88,15 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 			return -EOPNOTSUPP;
 		*xfer = (struct apple_ddc_xfer) {
 			.read = true, .chip = m->addr,
-			.offset = m->addr == DDC_CI_ADDR ? DDC_CI_HOST_OFFSET : edid_offset,
+			.offset = m->addr == DCPAV_I2C_DDC_CI_ADDR ?
+				  DDC_CI_HOST_OFFSET : edid_offset,
 			.buf = m->buf, .len = m->len,
 		};
 		return 0;
 	}
 	if (!m->len || !m->buf || m->len - 1 > DCPAV_I2C_MAX_DATA)
 		return -EOPNOTSUPP;
-	if (m->addr == DDC_EDID_ADDR) {
+	if (m->addr == DCPAV_I2C_EDID_ADDR) {
 		/*
 		 * Only the address counter is written.  Many monitors do not
 		 * write-protect the EDID EEPROM; no DDC user writes it.
@@ -142,7 +141,7 @@ static int apple_ddc_xfer_locked(struct i2c_adapter *adapter,
 		return -ENODEV;
 	get_device(&pdev->dev);
 	dcp = platform_get_drvdata(pdev);
-	if (!dcp || READ_ONCE(dcp->quiescing)) {
+	if (!dcp || READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->crashed)) {
 		put_device(&pdev->dev);
 		return -ENODEV;
 	}
@@ -154,7 +153,7 @@ static int apple_ddc_xfer_locked(struct i2c_adapter *adapter,
 	if (ret)
 		return ret;
 	/* The EEPROM's counter moves past what was read. */
-	if (xfer.chip == DDC_EDID_ADDR && xfer.read)
+	if (xfer.chip == DCPAV_I2C_EDID_ADDR && xfer.read)
 		ddc->edid_offset = xfer.offset + xfer.len;
 	return num;
 }

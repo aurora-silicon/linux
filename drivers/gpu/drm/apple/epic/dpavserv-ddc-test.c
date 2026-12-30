@@ -7,8 +7,14 @@
 #include <drm/drm_kunit_helpers.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/kthread.h>
 #include <linux/platform_device.h>
+#include <linux/sched.h>
+#include <linux/sched/task.h>
 
 #include "../connector.h"
 #include "../dcp-ddc.h"
@@ -389,13 +395,22 @@ static void dpavddc_xfer_quiescing_and_refcount(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, adap->algo->xfer(adap, &ddcci_r, 1), -ENODEV);
 	KUNIT_EXPECT_EQ(test, state->calls, 1U);
 	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), 1U);
+
+	/* Crashed DCP: rejected with -ENODEV without calling dcpavserv_i2c() or leaking ref. */
+	WRITE_ONCE(fake_dcp->quiescing, false);
+	WRITE_ONCE(fake_dcp->crashed, true);
+	KUNIT_EXPECT_EQ(test, adap->algo->xfer(adap, &ddcci_r, 1), -ENODEV);
+	KUNIT_EXPECT_EQ(test, state->calls, 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), 1U);
 }
 
 struct dpavddc_afk_stub_state {
-	unsigned int v2_calls;
-	unsigned int legacy_calls;
+	atomic_t v2_calls;
+	atomic_t legacy_calls;
 	unsigned int last_timeout_ms;
 	u32 fw_status;
+	struct completion *block_entered;
+	struct completion *block_release;
 };
 
 static struct dpavddc_afk_stub_state *dpavddc_afk_state;
@@ -411,13 +426,21 @@ static int dpavddc_stub_afk_common(bool wire_v2, const void *payload,
 				   unsigned int timeout_ms, size_t *out_len)
 {
 	struct dpavddc_afk_stub_state *state = dpavddc_afk_state;
+	struct completion *release;
 	size_t copy = min(payload_len, output_len);
 
 	if (wire_v2)
-		state->v2_calls++;
+		atomic_inc(&state->v2_calls);
 	else
-		state->legacy_calls++;
-	state->last_timeout_ms = timeout_ms;
+		atomic_inc(&state->legacy_calls);
+	WRITE_ONCE(state->last_timeout_ms, timeout_ms);
+
+	/* Block only the first call that asked to pause in firmware. */
+	release = xchg(&state->block_release, NULL);
+	if (release && state->block_entered) {
+		complete(state->block_entered);
+		wait_for_completion_timeout(release, msecs_to_jiffies(2000));
+	}
 
 	memcpy(output, payload, copy);
 	if (state->fw_status && copy >= DCPAV_I2C_HEADER)
@@ -473,6 +496,7 @@ static void dpavddc_i2c_timeout_and_adapter(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, state);
 
 	mutex_init(&dcp->dcpavserv.lock);
+	init_rwsem(&dcp->dcpavserv.i2c_rwsem);
 	spin_lock_init(&svc->lock);
 	ep->dcp = dcp;
 	svc->ep = ep;
@@ -480,6 +504,7 @@ static void dpavddc_i2c_timeout_and_adapter(struct kunit *test)
 	dcp->dcpavserv.service = svc;
 	dcp->dcpavserv.enabled = true;
 	dcp->dcpavserv.epoch = 1;
+	dcp->mode_state.valid = true;
 
 	dpavddc_afk_state = state;
 	KUNIT_ASSERT_EQ(test,
@@ -494,8 +519,8 @@ static void dpavddc_i2c_timeout_and_adapter(struct kunit *test)
 	ep->wire_v2 = true;
 	dcp->hw.afk_timeout_ms = 0;
 	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, 0x37, 0x51, buf, sizeof(buf)), 0);
-	KUNIT_EXPECT_EQ(test, state->v2_calls, 1U);
-	KUNIT_EXPECT_EQ(test, state->legacy_calls, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->legacy_calls), 0);
 	KUNIT_EXPECT_EQ(test, state->last_timeout_ms, DCPAV_I2C_TIMEOUT_MS);
 
 	dcp->hw.afk_timeout_ms = 3000;
@@ -518,15 +543,394 @@ static void dpavddc_i2c_timeout_and_adapter(struct kunit *test)
 	ep->wire_v2 = false;
 	state->fw_status = 0;
 	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, 0x37, 0x51, buf, sizeof(buf)), 0);
-	KUNIT_EXPECT_EQ(test, state->legacy_calls, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->legacy_calls), 1);
 	KUNIT_EXPECT_EQ(test, state->last_timeout_ms, DCPAV_I2C_TIMEOUT_MS);
 
 	dcp->hw.afk_timeout_ms = 15000;
 	state->fw_status = 0xe0114103;
 	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, 0x37, 0x51, buf, sizeof(buf)),
 			-EREMOTEIO);
-	KUNIT_EXPECT_EQ(test, state->legacy_calls, 2U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->legacy_calls), 2);
 	KUNIT_EXPECT_EQ(test, state->last_timeout_ms, 15000U);
+}
+
+static void dpavddc_setup_dcp_service(struct kunit *test,
+				      struct apple_dcp **dcp_out,
+				      struct dpavddc_afk_stub_state **state_out)
+{
+	struct apple_dcp *dcp;
+	struct apple_dcp_afkep *ep;
+	struct apple_epic_service *svc;
+	struct dpavddc_afk_stub_state *state;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	svc = kunit_kzalloc(test, sizeof(*svc), GFP_KERNEL);
+	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	KUNIT_ASSERT_NOT_NULL(test, svc);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+
+	mutex_init(&dcp->dcpavserv.lock);
+	init_rwsem(&dcp->dcpavserv.i2c_rwsem);
+	spin_lock_init(&dcp->mode_state.lock);
+	spin_lock_init(&svc->lock);
+	ep->dcp = dcp;
+	ep->wire_v2 = true;
+	svc->ep = ep;
+	svc->enabled = true;
+	dcp->dcpavserv.service = svc;
+	dcp->dcpavserv.enabled = true;
+	dcp->dcpavserv.epoch = 1;
+
+	dpavddc_afk_state = state;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dpavddc_clear_afk_state, NULL),
+			0);
+	kunit_activate_static_stub(test, afk_send_command_timeout_len,
+				   dpavddc_stub_afk_v2);
+
+	*dcp_out = dcp;
+	*state_out = state;
+}
+
+static void dpavddc_i2c_mode_gate(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dpavddc_afk_stub_state *state;
+	u8 wdata[4] = { 0x82, 0x01, 0x10, 0xac };
+	u8 rbuf[12] = {};
+
+	dpavddc_setup_dcp_service(test, &dcp, &state);
+
+	/* Before the initial mode set completes, DDC/CI returns -EAGAIN without calling AFK. */
+	dcp->mode_state.valid = false;
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, DCPAV_I2C_DDC_CI_ADDR, 0x51,
+					    rbuf, sizeof(rbuf)), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, false, DCPAV_I2C_DDC_CI_ADDR, 0x51,
+					    wdata, sizeof(wdata)), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 0);
+
+	/* EDID reads (0x50) remain available before a mode is set. */
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, DCPAV_I2C_EDID_ADDR, 0x00,
+					    rbuf, sizeof(rbuf)), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 1);
+
+	/* Unplugged port (service disabled) still returns -ENODEV, not -EAGAIN. */
+	dcp->dcpavserv.enabled = false;
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, DCPAV_I2C_DDC_CI_ADDR, 0x51,
+					    rbuf, sizeof(rbuf)), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, DCPAV_I2C_EDID_ADDR, 0x00,
+					    rbuf, sizeof(rbuf)), -ENODEV);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 1);
+	dcp->dcpavserv.enabled = true;
+
+	/* Once the mode is active, DDC/CI proceeds normally. */
+	dcp->mode_state.valid = true;
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, DCPAV_I2C_DDC_CI_ADDR, 0x51,
+					    rbuf, sizeof(rbuf)), 0);
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, false, DCPAV_I2C_DDC_CI_ADDR, 0x51,
+					    wdata, sizeof(wdata)), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 3);
+
+	/* Quiescing or crashed DCP rejects both DDC/CI and EDID with -ENODEV. */
+	WRITE_ONCE(dcp->quiescing, true);
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, DCPAV_I2C_DDC_CI_ADDR, 0x51,
+					    rbuf, sizeof(rbuf)), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, DCPAV_I2C_EDID_ADDR, 0x00,
+					    rbuf, sizeof(rbuf)), -ENODEV);
+	WRITE_ONCE(dcp->quiescing, false);
+	WRITE_ONCE(dcp->crashed, true);
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, DCPAV_I2C_DDC_CI_ADDR, 0x51,
+					    rbuf, sizeof(rbuf)), -ENODEV);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 3);
+}
+
+static struct task_struct *dpavddc_start_kthread(int (*fn)(void *), void *data,
+						 const char *name)
+{
+	struct task_struct *task = kthread_create(fn, data, "%s", name);
+
+	if (IS_ERR(task))
+		return task;
+	get_task_struct(task);
+	wake_up_process(task);
+	return task;
+}
+
+static void dpavddc_stop_kthread(struct task_struct **taskp)
+{
+	struct task_struct *task = xchg(taskp, NULL);
+
+	if (task) {
+		kthread_stop(task);
+		put_task_struct(task);
+	}
+}
+
+static bool dpavddc_wait_task_blocked(struct task_struct *task)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+
+	while (time_before(jiffies, deadline)) {
+		if (!task_is_running(task))
+			return true;
+		usleep_range(1000, 2000);
+	}
+	return !task_is_running(task);
+}
+
+struct dpavddc_i2c_worker {
+	struct kunit *test;
+	struct apple_dcp *dcp;
+	u8 chip;
+	struct completion started;
+	struct completion done;
+	int ret;
+};
+
+static int dpavddc_i2c_worker_fn(void *data)
+{
+	struct dpavddc_i2c_worker *w = data;
+	u8 rbuf[12] = {};
+
+	current->kunit_test = w->test;
+	complete(&w->started);
+	w->ret = dcpavserv_i2c(w->dcp, true, w->chip, 0x51, rbuf, sizeof(rbuf));
+	current->kunit_test = NULL;
+	complete(&w->done);
+	return 0;
+}
+
+struct dpavddc_wait_ctx {
+	struct apple_dcp *dcp;
+	bool write_held;
+	struct dpavddc_i2c_worker w_ok;
+	struct dpavddc_i2c_worker w_fail;
+	struct task_struct *task;
+};
+
+static void dpavddc_wait_cleanup(void *data)
+{
+	struct dpavddc_wait_ctx *ctx = data;
+
+	if (ctx->write_held) {
+		dcp_mode_finish(&ctx->dcp->mode_state, false, NULL);
+		up_write(&ctx->dcp->dcpavserv.i2c_rwsem);
+		ctx->write_held = false;
+	}
+	dpavddc_stop_kthread(&ctx->task);
+}
+
+static void dpavddc_i2c_waits_for_modeset(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dpavddc_afk_stub_state *state;
+	struct dpavddc_wait_ctx *ctx;
+	struct task_struct *task;
+
+	dpavddc_setup_dcp_service(test, &dcp, &state);
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->dcp = dcp;
+	/* Registered after dpavddc_setup_dcp_service() so LIFO runs before clear_afk_state. */
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dpavddc_wait_cleanup, ctx),
+			0);
+
+	/*
+	 * Simulate an active mode set holding i2c_rwsem for writing: a DDC/CI
+	 * probe blocks until the mode set completes, then succeeds once valid.
+	 */
+	down_write(&dcp->dcpavserv.i2c_rwsem);
+	dcp_mode_begin(&dcp->mode_state);
+	ctx->write_held = true;
+
+	ctx->w_ok.test = test;
+	ctx->w_ok.dcp = dcp;
+	ctx->w_ok.chip = DCPAV_I2C_DDC_CI_ADDR;
+	init_completion(&ctx->w_ok.started);
+	init_completion(&ctx->w_ok.done);
+	task = dpavddc_start_kthread(dpavddc_i2c_worker_fn, &ctx->w_ok, "dpavddc-wait-ok");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	ctx->task = task;
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->w_ok.started,
+							  msecs_to_jiffies(2000)), 0UL);
+	KUNIT_ASSERT_TRUE(test, dpavddc_wait_task_blocked(ctx->task));
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->w_ok.done));
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 0);
+
+	dcp_mode_finish(&dcp->mode_state, true, NULL);
+	up_write(&dcp->dcpavserv.i2c_rwsem);
+	ctx->write_held = false;
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->w_ok.done,
+							  msecs_to_jiffies(2000)), 0UL);
+	dpavddc_stop_kthread(&ctx->task);
+	KUNIT_EXPECT_EQ(test, ctx->w_ok.ret, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 1);
+
+	/* If the mode set fails, a waiting DDC/CI probe wakes and gets -EAGAIN. */
+	down_write(&dcp->dcpavserv.i2c_rwsem);
+	dcp_mode_begin(&dcp->mode_state);
+	ctx->write_held = true;
+
+	ctx->w_fail.test = test;
+	ctx->w_fail.dcp = dcp;
+	ctx->w_fail.chip = DCPAV_I2C_DDC_CI_ADDR;
+	init_completion(&ctx->w_fail.started);
+	init_completion(&ctx->w_fail.done);
+	task = dpavddc_start_kthread(dpavddc_i2c_worker_fn, &ctx->w_fail, "dpavddc-wait-fail");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	ctx->task = task;
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->w_fail.started,
+							  msecs_to_jiffies(2000)), 0UL);
+	KUNIT_ASSERT_TRUE(test, dpavddc_wait_task_blocked(ctx->task));
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->w_fail.done));
+
+	dcp_mode_finish(&dcp->mode_state, false, NULL);
+	up_write(&dcp->dcpavserv.i2c_rwsem);
+	ctx->write_held = false;
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->w_fail.done,
+							  msecs_to_jiffies(2000)), 0UL);
+	dpavddc_stop_kthread(&ctx->task);
+	KUNIT_EXPECT_EQ(test, ctx->w_fail.ret, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 1);
+}
+
+struct dpavddc_modeset_worker {
+	struct apple_dcp *dcp;
+	struct completion started;
+	struct completion acquired;
+	struct completion release;
+	struct completion done;
+};
+
+static int dpavddc_modeset_worker_fn(void *data)
+{
+	struct dpavddc_modeset_worker *m = data;
+
+	complete(&m->started);
+	down_write(&m->dcp->dcpavserv.i2c_rwsem);
+	dcp_mode_begin(&m->dcp->mode_state);
+	complete(&m->acquired);
+	wait_for_completion_timeout(&m->release, msecs_to_jiffies(2000));
+	dcp_mode_finish(&m->dcp->mode_state, true, NULL);
+	up_write(&m->dcp->dcpavserv.i2c_rwsem);
+	complete(&m->done);
+	return 0;
+}
+
+struct dpavddc_drain_ctx {
+	struct dpavddc_i2c_worker first;
+	struct dpavddc_i2c_worker second;
+	struct dpavddc_modeset_worker ms;
+	struct completion afk_entered;
+	struct completion afk_release;
+	struct task_struct *t1;
+	struct task_struct *tm;
+	struct task_struct *t2;
+};
+
+static void dpavddc_drain_cleanup(void *data)
+{
+	struct dpavddc_drain_ctx *ctx = data;
+
+	complete_all(&ctx->afk_release);
+	complete_all(&ctx->ms.release);
+	dpavddc_stop_kthread(&ctx->t1);
+	dpavddc_stop_kthread(&ctx->tm);
+	dpavddc_stop_kthread(&ctx->t2);
+}
+
+static void dpavddc_modeset_drains_inflight_i2c(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dpavddc_afk_stub_state *state;
+	struct dpavddc_drain_ctx *ctx;
+	struct task_struct *task;
+
+	dpavddc_setup_dcp_service(test, &dcp, &state);
+	dcp->mode_state.valid = true;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	init_completion(&ctx->afk_entered);
+	init_completion(&ctx->afk_release);
+	init_completion(&ctx->first.started);
+	init_completion(&ctx->first.done);
+	init_completion(&ctx->second.started);
+	init_completion(&ctx->second.done);
+	init_completion(&ctx->ms.started);
+	init_completion(&ctx->ms.acquired);
+	init_completion(&ctx->ms.release);
+	init_completion(&ctx->ms.done);
+	/* Registered after dpavddc_setup_dcp_service() so LIFO runs before clear_afk_state. */
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dpavddc_drain_cleanup, ctx),
+			0);
+
+	state->block_entered = &ctx->afk_entered;
+	state->block_release = &ctx->afk_release;
+
+	/* Start a first DDC/CI transfer that blocks inside AFK firmware. */
+	ctx->first.test = test;
+	ctx->first.dcp = dcp;
+	ctx->first.chip = DCPAV_I2C_DDC_CI_ADDR;
+	task = dpavddc_start_kthread(dpavddc_i2c_worker_fn, &ctx->first, "dpavddc-first");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	ctx->t1 = task;
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->afk_entered,
+							  msecs_to_jiffies(2000)), 0UL);
+
+	/* Start a mode set: it must wait for the in-flight transfer to drain. */
+	ctx->ms.dcp = dcp;
+	task = dpavddc_start_kthread(dpavddc_modeset_worker_fn, &ctx->ms, "dpavddc-modeset");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	ctx->tm = task;
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->ms.started,
+							  msecs_to_jiffies(2000)), 0UL);
+	KUNIT_ASSERT_TRUE(test, dpavddc_wait_task_blocked(ctx->tm));
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->ms.acquired));
+
+	/* Queue a second DDC/CI transfer behind the waiting mode set. */
+	ctx->second.test = test;
+	ctx->second.dcp = dcp;
+	ctx->second.chip = DCPAV_I2C_DDC_CI_ADDR;
+	task = dpavddc_start_kthread(dpavddc_i2c_worker_fn, &ctx->second, "dpavddc-second");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	ctx->t2 = task;
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->second.started,
+							  msecs_to_jiffies(2000)), 0UL);
+	KUNIT_ASSERT_TRUE(test, dpavddc_wait_task_blocked(ctx->t2));
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->second.done));
+
+	/* Complete the first transfer: the mode set must run before the second transfer. */
+	complete(&ctx->afk_release);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->first.done,
+							  msecs_to_jiffies(2000)), 0UL);
+	dpavddc_stop_kthread(&ctx->t1);
+	KUNIT_EXPECT_EQ(test, ctx->first.ret, 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->ms.acquired,
+							  msecs_to_jiffies(2000)), 0UL);
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->second.done));
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 1);
+
+	/* Finish the mode set: now the second DDC/CI transfer runs and succeeds. */
+	complete(&ctx->ms.release);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->ms.done,
+							  msecs_to_jiffies(2000)), 0UL);
+	dpavddc_stop_kthread(&ctx->tm);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->second.done,
+							  msecs_to_jiffies(2000)), 0UL);
+	dpavddc_stop_kthread(&ctx->t2);
+	KUNIT_EXPECT_EQ(test, ctx->second.ret, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&state->v2_calls), 2);
 }
 
 static struct kunit_case dpavddc_test_cases[] = {
@@ -540,6 +944,9 @@ static struct kunit_case dpavddc_test_cases[] = {
 	KUNIT_CASE(dpavddc_xfer_drm_unplug),
 	KUNIT_CASE(dpavddc_xfer_quiescing_and_refcount),
 	KUNIT_CASE(dpavddc_i2c_timeout_and_adapter),
+	KUNIT_CASE(dpavddc_i2c_mode_gate),
+	KUNIT_CASE(dpavddc_i2c_waits_for_modeset),
+	KUNIT_CASE(dpavddc_modeset_drains_inflight_i2c),
 	{}
 };
 
