@@ -91,6 +91,11 @@ MUTATIONS = {
     'spares-ignores-busy': ('dcp_fabric_available(route->pipeline, policy))\n\t\t\treturn true;',
                             'true)\n\t\t\treturn true;'),
 }
+FABRIC_MUTATIONS = {
+    'secondary-can-follow': ('tunnel && connector == secondary', 'false'),
+    'ignore-held-secondary': ('secondary->port_encoder->possible_crtcs',
+                              'secondary->candidate_crtcs'),
+}
 
 
 def function(text, name):
@@ -467,6 +472,17 @@ static void replace_primary(const struct layout *l, unsigned int p)
 	release(&f, p, 1);
 	dcp_typec_set_port_mask(&port, &secondary, secondary.candidate_crtcs);
 	CHECK(primary.port_encoder->possible_crtcs == primary.candidate_crtcs);
+
+	/* A missing sibling encoder must not prevent publishing our own mask. */
+	primary.port_encoder = NULL;
+	dcp_typec_set_port_mask(&port, &secondary, BIT(2));
+	CHECK(secondary.port_encoder->possible_crtcs == BIT(2));
+
+	primary.port_encoder = &f.encoder[p][0];
+	secondary.port_encoder = NULL;
+	secondary.candidate_crtcs = BIT(2);
+	dcp_typec_publish_owner(&one, &primary, true);
+	CHECK(primary.port_encoder->possible_crtcs == returning);
 	printf("ok %s: port %u keeps CRTC 2 through primary replacement\n", l->name, p);
 }
 
@@ -647,6 +663,13 @@ def build(tmp, name, core, fabric=FABRIC):
     return subprocess.run([str(binary)], capture_output=True, text=True)
 
 
+def check_mutation(tmp, name, core, fabric=FABRIC):
+    run = build(tmp, name, core, fabric)
+    assert run.returncode, 'mutation survived: ' + name
+    assert 'FAIL line' in run.stderr, 'mutation broke the harness: ' + name
+    print('PASS negative control:', name)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path)
@@ -656,19 +679,10 @@ def main():
         tmp.mkdir(parents=True, exist_ok=True)
         for name, (old, new) in MUTATIONS.items():
             assert CORE.count(old) == 1, 'stale mutation: ' + name
-            run = build(tmp, name, CORE.replace(old, new))
-            assert run.returncode, 'mutation survived: ' + name
-            assert 'FAIL line' in run.stderr, 'mutation broke the harness: ' + name
-            print('PASS negative control:', name)
-        old = FABRIC.replace('tunnel && connector == port->secondary_connector', 'false')
-        run = build(tmp, 'secondary-can-follow', CORE, old)
-        assert run.returncode and 'FAIL line' in run.stderr, 'secondary took the free primary CRTC'
-        print('PASS negative control: secondary-can-follow')
-        old = FABRIC.replace('port->secondary_connector->port_encoder->possible_crtcs',
-                             'port->secondary_connector->candidate_crtcs')
-        run = build(tmp, 'ignore-held-secondary', CORE, old)
-        assert run.returncode and 'FAIL line' in run.stderr, 'primary can take the held secondary CRTC'
-        print('PASS negative control: ignore-held-secondary')
+            check_mutation(tmp, name, CORE.replace(old, new))
+        for name, (old, new) in FABRIC_MUTATIONS.items():
+            assert FABRIC.count(old) == 1, 'stale mutation: ' + name
+            check_mutation(tmp, name, CORE, FABRIC.replace(old, new))
         run = build(tmp, 'production', CORE)
         sys.stdout.write(run.stdout)
         sys.stderr.write(run.stderr)

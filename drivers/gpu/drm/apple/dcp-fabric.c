@@ -274,6 +274,7 @@ u32 dcp_typec_owner_mask(struct apple_dcp_typec_route *route,
 				struct apple_connector *connector, bool tunnel)
 {
 	struct apple_dcp_typec_port *port = route->port;
+	struct apple_connector *secondary = port->secondary_connector;
 	u32 owner = drm_crtc_mask(&route->dcp->crtc->base);
 
 	/*
@@ -283,11 +284,12 @@ u32 dcp_typec_owner_mask(struct apple_dcp_typec_route *route,
 	 * surviving stream. Keep candidate_crtcs intact for the next route.
 	 */
 	if (!dcp_typec_follows_crtc(route->dcp) ||
-	    (tunnel && connector == port->secondary_connector))
+	    (tunnel && connector == secondary))
 		return owner;
-	if (tunnel && connector == port->connector && port->secondary_connector &&
+	if (tunnel && connector == port->connector && secondary &&
 	    dcp_typec_ordered_dual_stream()) {
-		u32 held = port->secondary_connector->port_encoder->possible_crtcs;
+		u32 held = secondary->port_encoder ? secondary->port_encoder->possible_crtcs :
+			   secondary->candidate_crtcs;
 
 		return dcp_fabric_primary_tunnel_mask(connector->candidate_crtcs, owner, held);
 	}
@@ -306,7 +308,8 @@ static void dcp_typec_set_port_mask(struct apple_dcp_typec_port *port,
 
 	connector->port_encoder->possible_crtcs = mask;
 	if (connector == port->secondary_connector && first && first->tunnel &&
-	    first->dcp->crtc && port->connector && dcp_typec_ordered_dual_stream())
+	    first->dcp->crtc && port->connector && port->connector->port_encoder &&
+	    dcp_typec_ordered_dual_stream())
 		port->connector->port_encoder->possible_crtcs =
 			dcp_typec_owner_mask(first, port->connector, true);
 }
