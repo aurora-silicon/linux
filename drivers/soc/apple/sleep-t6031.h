@@ -2988,6 +2988,24 @@ static void t6031_sleep_wfi_again(struct apple_sleep *s)
 	writel(1, s->commit);
 }
 
+/*
+ * The display domains: their DCPs power them up again on resume, after the
+ * firmware's own restart (dispext1..3 through their ext272 stop on T6034), so
+ * the generic restore leaves them as the sleep left them.
+ */
+static bool t6031_ps_display(u32 w)
+{
+	switch (w) {
+	case T6031_PS_DISP_CPU: case T6031_PS_DISP_FE: case T6031_PS_DISP_SYS:
+	case T6031_PS_DISPEXT0_CPU: case T6031_PS_DISPEXT0_FE: case T6031_PS_DISPEXT0_SYS:
+	case T6031_PS_DISPEXT1_CPU: case T6031_PS_DISPEXT1_FE: case T6031_PS_DISPEXT1_SYS:
+	case T6031_PS_DISPEXT2_CPU: case T6031_PS_DISPEXT2_FE: case T6031_PS_DISPEXT2_SYS:
+	case T6031_PS_DISPEXT3_CPU: case T6031_PS_DISPEXT3_FE: case T6031_PS_DISPEXT3_SYS:
+		return true;
+	}
+	return false;
+}
+
 /* Wake callbacks. */
 static void t6031_ps_restore_remaining(struct apple_sleep *s)
 {
@@ -3009,10 +3027,7 @@ static void t6031_ps_restore_remaining(struct apple_sleep *s)
 			u32 w = p->power.offset[i];
 			u32 saved = r->saved[i];
 
-			if (w == T6031_PS_GFX || w == T6031_PS_SEP ||
-			    w == T6031_PS_DISP_CPU || w == T6031_PS_DISP_FE ||
-			    w == T6031_PS_DISP_SYS || w == T6031_PS_DISPEXT0_CPU ||
-			    w == T6031_PS_DISPEXT0_FE || w == T6031_PS_DISPEXT0_SYS)
+			if (w == T6031_PS_GFX || w == T6031_PS_SEP || t6031_ps_display(w))
 				continue;
 			if (test_bit(i, r->driver_down) || test_bit(i, r->manager_down))
 				continue;
