@@ -1343,7 +1343,7 @@ int wiphy_register_netdev(struct wiphy *wiphy, struct net_device *dev)
 	 * Check before anything is announced. With needs_free_netdev the core
 	 * would free @dev when a later step fails, but the caller owns it then.
 	 */
-	if (WARN_ON(!dev || !dev->ieee80211_ptr ||
+	if (WARN_ON(!wiphy || !dev || !dev->ieee80211_ptr ||
 		    dev->ieee80211_ptr->wiphy != wiphy ||
 		    dev->needs_free_netdev ||
 		    !net_eq(dev_net(dev), wiphy_net(wiphy))))

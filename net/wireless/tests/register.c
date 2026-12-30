@@ -153,13 +153,14 @@ static void test_register_bad_netdev(struct kunit *test)
 
 		t->wdev.wiphy = NULL;
 		t_expect_refused(test, t, t->dev, -EINVAL);
+		KUNIT_EXPECT_EQ(test, -EINVAL, wiphy_register_netdev(NULL, t->dev));
 		t->wdev.wiphy = t->wiphy;
 
 		t->dev->needs_free_netdev = true;
 		t_expect_refused(test, t, t->dev, -EINVAL);
 		t->dev->needs_free_netdev = false;
 
-		KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 4);
+		KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 5);
 	}
 	KUNIT_EXPECT_FALSE(test, t->seen);
 }
