@@ -85,8 +85,10 @@ static int add_ret;
 static int del_ret;
 static char last_add_name[16];
 
+/* The real one takes the address of the variable, so it is used even without the gate. */
 #define module_param_named(name, var, type, perm) \
-	static const unsigned int awdl_param_perm = (perm)
+	static const unsigned int awdl_param_perm = (perm); \
+	static type *const awdl_param_var __attribute__((unused)) = &(var)
 
 static struct net *wiphy_net(struct wiphy *wiphy)
 {

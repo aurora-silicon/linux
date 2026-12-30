@@ -32,6 +32,7 @@
  * T8140's at the same offsets from a SoC base 0x80000000 higher unless noted.
  */
 
+#include <linux/alarmtimer.h>
 #include <linux/async.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
@@ -513,6 +514,9 @@ struct apple_sleep_gate_coproc {
 	u32 ps;
 	/* Read-only firmware-owned PS word (PMGR2 PSD): inspected at the gate, never in ps_all. */
 	bool ps_ro;
+	/* Coprocessor-owned PMGR2 PSD slot range (inclusive, non-zero when checked). */
+	u16 psd_start;
+	u16 psd_end;
 	/* Only with a proven-readable ASC RUN control, never an arbitrary status. */
 	bool allow_unstarted;
 	bool strict_unbound;
@@ -1225,6 +1229,8 @@ struct apple_sleep {
 		bool must_stop;
 		bool sep;
 		u32 ps;
+		u16 psd_start;
+		u16 psd_end;
 		bool allow_unstarted;
 		bool strict_unbound;
 		bool disabled;
@@ -1239,6 +1245,9 @@ struct apple_sleep {
 	unsigned int pin_irq_groups;
 	bool pins_saved_valid;
 	bool pins_lost;
+	/* The keyboard and trackpad controller's enable line, -1: none on these pins */
+	int hid_en_pin;
+	bool hid_en_active_low;
 	/* Conventional reinit PCIe endpoint rails to power off only at commit */
 #define SLEEP_PCIE_PWREN_MAX	4
 	struct apple_sleep_pcie_pwren pcie_pwren[SLEEP_PCIE_PWREN_MAX];
@@ -1382,6 +1391,7 @@ static bool apple_sleep_unavailable;
 static DEFINE_MUTEX(apple_sleep_smc_lock);
 static bool apple_sleep_t6050_full(const struct apple_sleep *s);
 static int apple_sleep_profile_check(struct apple_sleep *s);
+static const char *sleep_gate_unbound_running(struct apple_sleep *s);
 static void __iomem *sleep_region_reg(struct apple_sleep *s, u32 word);
 static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd);
 static int sleep_region_domain_offset(struct apple_sleep *s, struct device_node *pd);
@@ -1826,6 +1836,7 @@ static bool sleep_panel_refuses(const struct apple_sleep *s)
 static bool apple_sleep_deep_vetoed(void)
 {
 	struct apple_sleep *s = apple_sleep;
+	const char *unbound;
 
 	/* No S2R mailbox for this boot after a cold hibernate restore: .begin would refuse. */
 	if (READ_ONCE(s->mbox_lost)) {
@@ -1847,6 +1858,12 @@ static bool apple_sleep_deep_vetoed(void)
 
 	if (sleep_panel_refuses(s)) {
 		dev_info(s->dev, "deep sleep vetoed: the internal panel was not handed over\n");
+		return true;
+	}
+
+	unbound = sleep_gate_unbound_running(s);
+	if (unbound) {
+		dev_info(s->dev, "deep sleep vetoed: %s runs unbound\n", unbound);
 		return true;
 	}
 
@@ -2297,6 +2314,15 @@ void apple_sleep_restore_pins(void)
 			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
 			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 			       (perst_high ? PIN_DATA : 0);
+		/*
+		 * Saved before spi-hid-apple turned the controller off, so the saved word has it
+		 * on. Put back like that, it boots with nobody listening and is reset again when
+		 * its driver resumes. It stays off, as the driver left it, until then.
+		 */
+		if ((int)pin == s->hid_en_pin)
+			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
+			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
+			       (s->hid_en_active_low ? PIN_DATA : 0);
 		cur = readl(reg);
 		changed += cur != want;
 		writel(cur, reg);
@@ -4262,6 +4288,29 @@ static bool sleep_asc_running(struct apple_sleep *s, u32 ps, void __iomem *asc)
 	       (readl(asc + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN);
 }
 
+#define SLEEP_PSD_STRIDE	0x100
+#define SLEEP_PSD_STATE		0x80
+#define SLEEP_PSD_OFF		6
+
+/*
+ * Whether any PMGR2 PSD slot in [start, end] is still active (< SLEEP_PSD_OFF).
+ * Coprocessor-owned display PSD slots can remain powered even when the CPU's
+ * own PMGR domain has auto-idled below full power; Awake-Exit Check rejects
+ * deep sleep until the coprocessor's driver drops them.
+ */
+static bool sleep_psd_range_active(struct apple_sleep *s, u16 start, u16 end)
+{
+	unsigned int slot;
+
+	if (!end || !s->psd || s->psd_len < (size_t)(end + 1) * SLEEP_PSD_STRIDE)
+		return false;
+	for (slot = start; slot <= end; slot++) {
+		if ((readl(s->psd + slot * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) & 7) < SLEEP_PSD_OFF)
+			return true;
+	}
+	return false;
+}
+
 /* @pd's word in "ps": a power controller node, child of the PMGR that "ps" maps. */
 static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd)
 {
@@ -4917,6 +4966,8 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
 		g->sep = of_node_name_eq(g->np, "sep");
 		g->must_stop = coprocs[i].must_stop;
 		g->ps = coprocs[i].ps;
+		g->psd_start = coprocs[i].psd_start;
+		g->psd_end = coprocs[i].psd_end;
 		g->allow_unstarted = coprocs[i].allow_unstarted;
 		g->strict_unbound = coprocs[i].strict_unbound;
 		g->disabled = !of_device_is_available(g->np);
@@ -4941,6 +4992,32 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
 	}
 	for (i = s->gate_count; i < prev_count; i++)
 		apple_sleep_gate_clear(&s->gate[i]);
+}
+
+/*
+ * A must_stop coprocessor that is unbound and still running (such as a disabled
+ * display coprocessor whose firmware a loader left running without hand-off)
+ * would fail apple_sleep_gate_failed() in .enter after displays and devices
+ * have already suspended. Veto deep sleep up front so pm_suspend() takes s2idle
+ * before anything is suspended.
+ */
+static const char *sleep_gate_unbound_running(struct apple_sleep *s)
+{
+	unsigned int i;
+
+	if (s->soc && s->soc->ngate_coprocs)
+		apple_sleep_gate_prepare(s);
+
+	for (i = 0; i < s->gate_count; i++) {
+		struct apple_sleep_gate *g = &s->gate[i];
+
+		if (g->bound || !g->must_stop || g->sep || g->allow_unstarted)
+			continue;
+		if (sleep_asc_running(s, g->ps, g->asc) ||
+		    sleep_psd_range_active(s, g->psd_start, g->psd_end))
+			return g->name;
+	}
+	return NULL;
 }
 
 /*
@@ -4988,6 +5065,11 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 				dev_err(s->dev, "%s runs unbound: control %#x status %#x\n", g->name,
 					readl(g->asc + ASC_CPU_CONTROL),
 					readl(g->asc + ASC_CPU_STATUS));
+				running++;
+			} else if (g->must_stop &&
+				   sleep_psd_range_active(s, g->psd_start, g->psd_end)) {
+				dev_err(s->dev, "%s holds active PSD slots %#x..%#x unbound\n",
+					g->name, g->psd_start, g->psd_end);
 				running++;
 			} else if (g->must_stop && s->soc->gate_fail_closed &&
 				   (!g->asc || !g->ps)) {
@@ -10652,6 +10734,25 @@ static void apple_sleep_find_radio_perst(struct apple_sleep *s, struct device_no
 	of_node_put(host);
 }
 
+/* The enable line of the SPI keyboard and trackpad controller, if it is on the AP pins @np. */
+static void apple_sleep_find_hid_enable(struct apple_sleep *s, struct device_node *np)
+{
+	struct device_node *hid;
+	struct of_phandle_args args;
+
+	for_each_compatible_node(hid, NULL, "apple,spi-hid-transport") {
+		if (!of_device_is_available(hid) ||
+		    of_parse_phandle_with_args(hid, "spien-gpios", "#gpio-cells", 0, &args))
+			continue;
+		if (args.np == np && args.args_count >= 2 && args.args[0] < s->npins &&
+		    !test_bit(args.args[0], s->pins_skip)) {
+			s->hid_en_pin = args.args[0];
+			s->hid_en_active_low = args.args[1] & GPIO_ACTIVE_LOW;
+		}
+		of_node_put(args.np);
+	}
+}
+
 /* macOS leaves the skipped pins alone, and reading one may fault. */
 static void apple_sleep_map_pins(struct apple_sleep *s)
 {
@@ -10660,6 +10761,7 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 	int i, n;
 
 	s->radio_perst = -1;
+	s->hid_en_pin = -1;
 	if (!np)
 		return;
 	if (!of_device_is_available(np) || of_property_read_u32(np, "apple,npins", &npins) ||
@@ -10684,6 +10786,7 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 		if (!devm_add_action_or_reset(s->dev, apple_sleep_put_node, of_node_get(np)))
 			s->pins_np = np;
 		apple_sleep_find_radio_perst(s, np);
+		apple_sleep_find_hid_enable(s, np);
 	}
 out:
 	of_node_put(np);
@@ -11746,7 +11849,7 @@ struct ultra_cluster {
 };
 static struct ultra_cluster ultra_cl[6];
 
-static bool ultra_masks_checked;
+static bool ultra_masks_checked, ultra_mask_restore_failed;
 
 static void ultra_stop(u64 mpidr)
 {
@@ -14039,6 +14142,8 @@ static int ultra_check_cpu_masks(void *data)
 	isb();
 	if (((phys ^ read_sysreg(cntp_ctl_el0)) | (virt ^ read_sysreg(cntv_ctl_el0))) & 3)
 		restored = false;
+	if (!restored)
+		ultra_mask_restore_failed = true;
 	return restored ? ret : -EIO;
 }
 
@@ -14346,6 +14451,7 @@ static int ultra_auss_prepare(void)
 	return 0;
 }
 
+#define ULTRA_ENTRY_TIMEOUT_SEC 90
 static unsigned long ultra_deadline;
 static bool ultra_shn, ultra_in_stop, ultra_used, ultra_terminal;
 
@@ -14393,7 +14499,7 @@ static bool ultra_wake_ready(void);
  * request. In that case lower the target itself. Never replay BUSY,
  * write through reset, or turn on auto policy for a manual domain.
  */
-static u32 ultra_afr_gate(u32 ps)
+static u32 __maybe_unused ultra_afr_gate(u32 ps)
 {
 	switch (ps & ~PS_FLAGS) {
 	case 0x1000000f:
@@ -14755,6 +14861,16 @@ static bool __maybe_unused ultra_alarm_queued(bool enabled, bool pending, time64
 	return enabled && actual == queued && queued >= now + 62;
 }
 
+/*
+ * Allow time for sync, freeze and link teardown before the final guard.
+ * At the final check ultra_alarm_queued() still requires the watchdog
+ * interval. A zero target means only the power button is armed.
+ */
+static bool __maybe_unused ultra_alarm_fits_entry(time64_t target, time64_t now)
+{
+	return !target || target >= now + ULTRA_ENTRY_TIMEOUT_SEC;
+}
+
 #if IS_BUILTIN(CONFIG_RTC_CLASS)
 static int ultra_pmu_rtc_match(struct device *dev, const void *data)
 {
@@ -14772,8 +14888,7 @@ static struct rtc_device *ultra_rtc_open(void)
 	return rtc_class_open(dev_name(dev));
 }
 
-/* A zero target means that only the power button is armed. */
-static int ultra_rtc_target(struct rtc_device *rtc, time64_t *target)
+static int ultra_rtc_target(struct rtc_device *rtc, time64_t *target, bool starting)
 {
 	struct rtc_wkalrm hw = {}, next = {};
 	struct rtc_time tm;
@@ -14787,6 +14902,8 @@ static int ultra_rtc_target(struct rtc_device *rtc, time64_t *target)
 	*target = ret ? 0 : rtc_tm_to_time64(&next.time);
 	if (__rtc_read_alarm(rtc, &hw) || rtc_read_time(rtc, &tm))
 		return -EIO;
+	if (starting && !ultra_alarm_fits_entry(*target, rtc_tm_to_time64(&tm)))
+		return -EBUSY;
 	return ultra_alarm_queued(hw.enabled, hw.pending,
 				  hw.enabled ? rtc_tm_to_time64(&hw.time) : 0,
 				  *target, rtc_tm_to_time64(&tm)) ? 0 : -EBUSY;
@@ -14808,7 +14925,7 @@ static int ultra_gp_suspend(void)
 	rtc = ultra_rtc_open();
 	if (!rtc)
 		return -ENODEV;
-	if (ultra_rtc_target(rtc, &target) || target != ultra_caller_target)
+	if (ultra_rtc_target(rtc, &target, false) || target != ultra_caller_target)
 		return -EBUSY;
 	if (ultra_session_task()) {
 		if (!ultra.pmu_bus)
@@ -14942,6 +15059,27 @@ static int ultra_rescan_links(void)
 static int ultra_rescan_links(void) { return -ENODEV; }
 #endif
 
+/*
+ * The link driver may be modular. Unregister synchronously before
+ * tearing down the provider. The PM notifier still pins the provider
+ * for the actual transition and rechecks the links after the freeze.
+ */
+static DEFINE_MUTEX(ultra_links_lock);
+static bool (*ultra_links_ready)(void);
+
+void apple_sleep_set_links_ready(bool (*ready)(void))
+{
+	guard(mutex)(&ultra_links_lock);
+	ultra_links_ready = ready;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_links_ready);
+
+static bool __maybe_unused ultra_check_links(void)
+{
+	guard(mutex)(&ultra_links_lock);
+	return ultra_links_ready && ultra_links_ready();
+}
+
 /* PM_SUSPEND_PREPARE runs before the freezer. Pin its link provider
  * until the matching attempt returns, including a failed preparation
  * that never reaches the device suspend callbacks.
@@ -15073,7 +15211,7 @@ static int __maybe_unused ultra_session_run(int (*enter)(void), time64_t target)
 	memset(ultra_captured, 0, sizeof(ultra_captured));
 	ultra_phase = ULTRA_PREPARING;
 	ultra_used = true;
-	ultra_deadline = jiffies + 90 * HZ;
+	ultra_deadline = jiffies + ULTRA_ENTRY_TIMEOUT_SEC * HZ;
 	ultra_caller_target = target;
 	WRITE_ONCE(ultra_session_owner, current);
 	ultra_session_epoch = ultra_session_next;
@@ -16623,7 +16761,7 @@ static int ultra_wake_discover(void)
 	if (!ultra_wake_matches(false))
 		return -EBUSY;
 	/* Probe one word at a time, checking the peer before restoring it.
-	 * Always run before device suspend. An explicit deep default can
+	 * Always run before device suspend. A deep default can
 	 * arrive with a distant alarm, which the caller checks again
 	 * after restoring the masks.
 	 */
@@ -16821,7 +16959,7 @@ static int __maybe_unused ultra_session_prepare_locked(struct apple_sleep *s)
 
 	if (ultra_session_prepared || ultra_session_owner || ultra_used ||
 	    ultra_phase != ULTRA_IDLE || ultra_terminal || ultra.gated || ultra.down || ultra.active ||
-	    ultra.pending || ultra_wake.failed || ultra_wake.armed ||
+	    ultra.pending || ultra_mask_restore_failed || ultra_wake.failed || ultra_wake.armed ||
 	    ultra_wake.pending || num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
 	    READ_ONCE(s->mbox->resumes) || READ_ONCE(s->mbox->resume_pa))
 		return -EBUSY;
@@ -16949,24 +17087,34 @@ free:
 	return ret;
 }
 
-static int ultra_managed_mem(int (*enter)(void))
+static int ultra_managed_mem(int (*enter)(void), bool *use_s2idle)
 {
 	struct rtc_device *rtc __free(rtc_class_close) = NULL;
 	cpumask_var_t saved;
 	time64_t target;
 	int ret, restore;
 
+	/* A mask that did not hold or restore makes wake unreliable. */
+	if (ultra_mask_restore_failed || ultra_wake.failed)
+		return -EIO;
 	if (!capable(CAP_SYS_BOOT) ||
 	    current->flags & PF_KTHREAD || is_global_init(current) ||
 	    !cpumask_test_cpu(0, current->cpus_ptr))
-		return -EPERM;
-	ret = ultra_check_media();
-	if (ret)
-		return ret;
+		goto idle;
+	/*
+	 * A known veto can still use ordinary s2idle. Alarm timers program
+	 * the RTC during device suspend, too late to qualify a deep wake.
+	 * Never retry once ultra_session_run() has started.
+	 */
+	if (ultra_phase == ULTRA_BLOCKED || num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
+	    ultra_check_media() || alarmtimer_pending() || !ultra_check_links())
+		goto idle;
 	rtc = ultra_rtc_open();
 	if (!rtc)
-		return -ENODEV;
-	ret = ultra_rtc_target(rtc, &target);
+		goto idle;
+	ret = ultra_rtc_target(rtc, &target, true);
+	if (ret == -EBUSY)
+		goto idle;
 	if (ret)
 		return ret;
 	ret = -ENOMEM;
@@ -16975,7 +17123,7 @@ static int ultra_managed_mem(int (*enter)(void))
 	cpumask_copy(saved, current->cpus_ptr);
 	ret = set_cpus_allowed_ptr(current, cpumask_of(0));
 	if (!ret) {
-		/* A command-line deep default bypasses the sysfs selection.
+		/* A deep default bypasses the sysfs selection.
 		 * Qualify under the same lock and CPU affinity, then recheck
 		 * the caller's alarm before touching any devices.
 		 */
@@ -16984,12 +17132,17 @@ static int ultra_managed_mem(int (*enter)(void))
 
 			ret = ultra_session_prepare_locked(ultra.s);
 			if (!ret)
-				ret = ultra_rtc_target(rtc, &verified);
+				ret = ultra_rtc_target(rtc, &verified, true);
 			if (!ret && verified != target)
 				ret = -EBUSY;
 		}
-		if (!ret)
+		/* Never hide a failed interrupt or wake mask restoration. */
+		if (ret && !ultra_mask_restore_failed && !ultra_wake.failed) {
+			*use_s2idle = true;
+			ret = 0;
+		} else if (!ret) {
 			ret = ultra_session_run(enter, target);
+		}
 		restore = set_cpus_allowed_ptr(current, saved);
 		if (!ret)
 			ret = restore;
@@ -16997,6 +17150,10 @@ static int ultra_managed_mem(int (*enter)(void))
 	free_cpumask_var(saved);
 out:
 	return ret;
+
+idle:
+	*use_s2idle = true;
+	return 0;
 }
 #endif
 

@@ -59,11 +59,80 @@ mod suite {
     fn test_sksm_ring_ptes() {
         let (single, g17p) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x8140)));
         eqs!(fw::sksm_ring_ptes(single) => (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW),
+            fw::sksm_work_ring_pte(single) => uat::PTE_FW_SHARED_RW,
             fw::render_queue_pte(single, 0) => uat::PTE_FW_SHARED_RW,
-            fw::sksm_ring_ptes(g17p) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW));
+            fw::sksm_ring_ptes(g17p) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW),
+            fw::sksm_work_ring_pte(g17p) => uat::PTE_FW_CACHED_RW);
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            eqs!(fw::sksm_ring_ptes(spec) => (uat::PTE_FW_CACHED_RW, uat::PTE_GPU_FW_SHARED_RW));
+            eqs!(fw::sksm_ring_ptes(spec) => (uat::PTE_FW_CACHED_RW, uat::PTE_GPU_FW_SHARED_RW),
+                fw::sksm_work_ring_pte(spec) => uat::PTE_FW_SHARED_RW);
         }
+    }
+
+    #[test]
+    fn test_m5_sksm_split_bundle_rings() {
+        use core::ptr::null_mut as nul;
+        let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+        let topo = chip::Topology::discover(spec, nul(), 0, false);
+        let opp = chip::OppTable::load(nul(), false, 720);
+        let mk = |v: &mut KVVec<u8>, gpu_va: u64| initdata::FwBuf {
+            cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va, size: v.len(),
+        };
+        let empty = initdata::FwBuf::empty;
+        let va = |gpu_va| initdata::FwBuf { gpu_va, ..empty() };
+        let (bva, rva, pva) = (
+            0xffff_fc20_0013_4000u64, 0xffff_fc20_0018_0000u64, 0xffff_fc20_0020_0000u64,
+        );
+        let (mut root, mut reg_a, mut bundle, mut rings, mut priv_c, mut policy) = (
+            wire_buf(0xc000), wire_buf(0x4000), wire_buf(0x34000),
+            wire_buf(initdata::SKSM_RINGS_SIZE), wire_buf(0x180000), wire_buf(0x4000),
+        );
+        let rings_base = rings.as_mut_ptr();
+        let mut data = initdata::InitData {
+            profile: &abi::PROFILE_HAL300_27_2, root: mk(&mut root, 0xffff_fc20_0010_8000),
+            region_a: mk(&mut reg_a, 0xffff_fc20_0011_0000), fwctl: va(0xffff_fc20_0011_8000),
+            log_buf: empty(), bundle: mk(&mut bundle, bva), sksm_rings: mk(&mut rings, rva),
+            priv_cluster: mk(&mut priv_c, pva), hwdata_b: empty(),
+            policy: mk(&mut policy, 0xffff_fc20_0012_0000), qos: va(0xffff_fc20_0051_0000),
+            zero_page: va(0xffff_fc20_0052_0000), pb_desc: empty(), page_pool_desc: empty(),
+            comp_ring0: va(0xffff_fc20_0060_0000), comp_ring1: empty(),
+            lower_uma: va(0xffff_fc20_0050_0000), lower_param: empty(),
+            pri_ctrl_state: nul(), sec_ctrl_state: nul(), pri_devctl_ring: nul(),
+            sec_devctl_ring: nul(), event_state: nul(), event_ring: nul(),
+            sec_event_state: nul(), sec_event_ring: nul(), work_states: [nul(); 12],
+            work_rings: [nul(); 12], ready_ctrl_word: nul(), pri_devctl_prod: 0,
+        };
+        initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
+        let (pri_mc, sec_mc) = (0x2a400usize, 0x2e8c0usize);
+        // MainConfigs, HwData, Views, Report, and Policy remain inside cached `bundle`.
+        check_words!(rd64, &root; 0x18 => bva + pri_mc as u64, 0x8018 => bva + sec_mc as u64);
+        check_words!(rd64, &bundle;
+            pri_mc => bva, pri_mc + 0x008 => bva + 0x18340,
+            pri_mc + 0x254 => bva + 0x2880, pri_mc + 0x254 + 4 * 8 => bva + 0x17b40,
+            sec_mc => bva, sec_mc + 0x481 => bva + 0x5380,
+            pri_mc + 0x20 + 12 * 32 + 24 => rva + initdata::SKSM_PRI_DEVCTL_RING_OFF as u64,
+            sec_mc + 0x20 + 12 * 32 + 24 => rva + initdata::SKSM_SEC_DEVCTL_RING_OFF as u64,
+        );
+        // Boot DevCtl records land in `sksm_rings`, not `bundle`.
+        check_words!(rd32, &rings;
+            initdata::SKSM_PRI_DEVCTL_RING_OFF => abi::DEVCTL_M5_OPEN_PRI,
+            initdata::SKSM_SEC_DEVCTL_RING_OFF => abi::DEVCTL_SKSM_OPEN_SEC,
+        );
+        check_words!(rd32, &bundle; pri_mc + 0x4c0 => 0, sec_mc + 0x4c0 => 0);
+        // All 12 work rings point into `sksm_rings`, 128 B aligned and non-overlapping.
+        for ch in 0..12usize {
+            let off = ch * initdata::SKSM_WORK_RING_STRIDE;
+            eqs!(rd64(&bundle, pri_mc + 0x20 + ch * 32 + 24) => rva + off as u64);
+            // SAFETY: `off < SKSM_RINGS_SIZE == rings.len()`.
+            checks!(data.work_rings[ch].cast::<u8>() == unsafe { rings_base.add(off) });
+        }
+        // SAFETY: offsets are inside `rings`.
+        checks!(
+            data.pri_devctl_ring.cast::<u8>()
+                == unsafe { rings_base.add(initdata::SKSM_PRI_DEVCTL_RING_OFF) },
+            data.sec_devctl_ring.cast::<u8>()
+                == unsafe { rings_base.add(initdata::SKSM_SEC_DEVCTL_RING_OFF) },
+        );
     }
 
     #[test]
@@ -967,8 +1036,14 @@ mod suite {
     #[test] fn test_private_memory_headroom() {
         let gib = 1u64 << 30;
         let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
-        checks!(ledger.fits(gib, || 0), !ledger.fits(51 * gib, || 52 * gib),
-            ledger.fits(51 * gib, || 55 * gib));
+        let h = |avail| gem::MemHeadroom { avail, swap_free: 0, evictable_anon: 0 };
+        // Physical headroom is enforced even below 50% of RAM (no 50%-RAM bypass).
+        checks!(
+            !ledger.fits(gib, || h(0)),
+            ledger.fits(gib, || h(5 * gib)),
+            !ledger.fits(51 * gib, || h(52 * gib)),
+            ledger.fits(51 * gib, || h(55 * gib)),
+        );
     }
 
     #[test] fn test_private_memory_budget() {
@@ -1114,15 +1189,23 @@ mod suite {
             gem::Ledger::new(67 * mib, 50 * mib).with_private_heap(100 * mib), GFP_KERNEL));
         let (a, b) = (ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)),
             ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)));
-        let grow = |file, bytes, free| gem::MemReservation::grown(&ledger, bytes, file, || free);
+        let grow = |file, bytes, free| {
+            gem::MemReservation::grown(&ledger, bytes, file, || gem::MemHeadroom {
+                avail: free,
+                swap_free: 0,
+                evictable_anon: 0,
+            })
+        };
         let own = ok!(gem::MemReservation::user(&ledger, 20 * mib, &a));
-        let first = ok!(grow(&a, 30 * mib, 0));
+        // Even below 50% RAM, physical headroom is enforced: avail=0 refuses 30 MiB.
+        eqs!(grow(&a, 30 * mib, 0).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        let first = ok!(grow(&a, 30 * mib, 40 * mib));
         eqs!((a.grown(), a.unreclaimable()) => (30 * mib, 20 * mib),
             ledger.totals() => (20 * mib, 30 * mib));
         /* Past half of RAM in all, a large one must leave the reserve of 3 MiB. */
-        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
         let second = ok!(grow(&a, 20 * mib, 100 * mib));
-        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
+        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 3);
         /* The reserve is for a small client, as far as memory is there at all. */
         eqs!(grow(&b, 2 * mib, 2 * mib - 1).err() => Some(ENOMEM),
             grow(&b, 4 * mib, 6 * mib).err() => Some(ENOMEM));

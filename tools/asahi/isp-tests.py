@@ -61,6 +61,8 @@ def main():
         groups['isp-fw.c'] += ['apple_isp_isr_thread']
         if 'void apple_isp_firmware_flush(' in inputs['isp-fw.c']:
             groups['isp-fw.c'] += ['apple_isp_firmware_flush']
+        inputs['isp-drv.c'] = (DRIVER / 'isp-drv.c').read_text()
+        groups['isp-drv.c'] = ['apple_isp_remove']
     bodies = {n: function(inputs[f], n) for f, names in groups.items() for n in names}
     if args.suite == 'session' and 'apple_isp_video_error(isp);' in bodies['apple_isp_isr_thread']:
         bodies = {'apple_isp_video_error': function(

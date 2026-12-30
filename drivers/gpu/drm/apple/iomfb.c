@@ -4380,28 +4380,27 @@ static bool dcp_hotplug_retrain_allowed(struct apple_dcp *dcp)
 static bool dcp_hotplug_mark_bad(struct apple_dcp *dcp, struct apple_connector *connector)
 {
 	struct drm_connector *conn = &connector->base;
-	struct drm_modeset_lock *lock = &conn->dev->mode_config.connection_mutex;
-	bool retrain;
-
-	if (connector != dcp->fixed_connector ||
-	    dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA) {
-		drm_connector_set_link_status_property(conn, DRM_MODE_LINK_STATUS_BAD);
-		return true;
-	}
+	struct drm_device *dev = conn->dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc *crtc;
+	bool retrain = false;
+	int ret;
 
 	/*
-	 * The HDMI sink can announce its modes before the first modeset.
-	 * Until a CRTC is assigned there is no link to lose. A spurious BAD
-	 * here would be inherited by the first atomic commit. Check the
-	 * assignment and update link status under the same lock, since a
-	 * modeset may have completed while the hotplug worker waited.
+	 * A sink can announce its modes before the first modeset, after
+	 * userspace has released its CRTC, or while the CRTC is inactive.
+	 * Until an active CRTC drives the connector there is no link to lose,
+	 * and a spurious BAD here would be inherited by the next atomic commit.
+	 * Check the CRTC state and update link status under the modeset locks,
+	 * since a modeset may have completed while the hotplug worker waited.
 	 */
-	drm_modeset_lock(lock, NULL);
-	retrain = conn->state && conn->state->crtc &&
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
+	crtc = conn->state ? conn->state->crtc : NULL;
+	retrain = crtc && crtc->state && crtc->state->active &&
 		  !READ_ONCE(dcp->mode_state.valid) && !READ_ONCE(dcp->mode_state.changing);
 	if (retrain)
 		conn->state->link_status = DRM_LINK_STATUS_BAD;
-	drm_modeset_unlock(lock);
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
 
 	return retrain;
 }
@@ -11064,6 +11063,8 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 	}
 	/* Desktop 26.x started the transport with its auxiliary endpoints. */
 	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
+		if (dcp->hw.afk_adopt_endpoints)
+			apple_rtkit_adopt_ep(dcp->rtk, IOMFB_ENDPOINT);
 		ret = apple_rtkit_start_ep(dcp->rtk, IOMFB_ENDPOINT);
 		if (ret)
 			return ret;

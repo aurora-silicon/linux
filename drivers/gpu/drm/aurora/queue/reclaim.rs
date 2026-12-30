@@ -1091,8 +1091,9 @@ pub(super) unsafe extern "C" fn sksm_tvb_idle_work_cb(ctx: *mut core::ffi::c_voi
 }
 
 impl Queue {
-    /// Called only with the VM closed to new submissions. A signalled fence
-    /// alone cannot distinguish a successful drain from a reset.
+    /// Strictly read-only non-blocking check that this queue is drained and safe for VM idle
+    /// reclaim. Must never mutate state or schedule background teardown so shrinker `count` has
+    /// zero side effects.
     pub(crate) fn idle_for_reclaim(&self) -> bool {
         let Some(g) = self.inner.try_lock() else { return false };
         if !self.fw.is_healthy() || self.fw.stopped()
@@ -1119,28 +1120,78 @@ impl Queue {
                 && g.backlog.iter().all(|b| b.is_empty())
                 && self.fw.tier3_vm_idle_trylock(self.vm.uid());
         }
-        let idle = g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
+        g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
             && g.sksm_render.as_ref().is_none_or(|r| r.is_drained() && r.pool_settled())
             && g.sksm_siblings.iter().all(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
             })
             && g.render_sibling.as_ref().is_none_or(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
-            });
-        if idle {
-            let reclaimable = g.sksm_compute.as_ref().is_some_and(|c| c.bulk.is_some())
-                || g.sksm_siblings.iter().any(|s| s.graph.bulk.is_some())
-                || g.sksm_render.as_ref().is_some_and(|r| {
-                    r.bulk.is_some() || r.grown_tvb_state_trylock().unwrap_or(false)
-                })
-                || g.render_sibling.as_ref().is_some_and(|s| {
-                    s.graph.bulk.is_some() || s.graph.grown_tvb_state_trylock().unwrap_or(false)
-                });
-            if reclaimable {
-                self.request_tvb_pressure_shrink();
+            })
+    }
+
+    /// Read-only non-blocking estimate of reclaimable idle SKSM scratch/pool bytes held by this
+    /// queue (bulk scratch, grown pools, mesh storage, grown targets, and TVB extensions).
+    /// Safe for shrinker `count` with zero side effects.
+    pub(crate) fn reclaimable_scratch_bytes_trylock(&self) -> u64 {
+        if self.spec.is_classic()
+            || self.spec.is_tier3()
+            || !self.fw.is_healthy()
+            || self.fw.stopped()
+            || self.fw.is_classic_recovering()
+            || self.fw.is_sleep_paused_or_parked()
+        {
+            return 0;
+        }
+        let Some(g) = self.inner.try_lock() else { return 0 };
+        if g.destroyed
+            || g.closed != Closed::Open
+            || g.kept_any()
+            || self.stamp_slot.in_flight() != 0
+            || self.render_stamp_slot.in_flight() != 0
+        {
+            return 0;
+        }
+        let mut bytes = 0u64;
+        if let Some(sc) = g.sksm_compute.as_deref() {
+            if sc.is_drained()
+                && sc.pool_settled()
+                && !sc.ctx.killed()
+                && sc.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sc.reclaimable_scratch_bytes());
             }
         }
-        idle
+        for sib in g.sksm_siblings.iter() {
+            if sib.slot.in_flight() == 0
+                && sib.graph.is_drained()
+                && sib.graph.pool_settled()
+                && !sib.graph.ctx.killed()
+                && sib.graph.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sib.graph.reclaimable_scratch_bytes());
+            }
+        }
+        if let Some(sr) = g.sksm_render.as_deref() {
+            if sr.is_drained()
+                && sr.pool_settled()
+                && !sr.ctx.killed()
+                && sr.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sr.reclaimable_scratch_bytes());
+            }
+        }
+        if let Some(sib) = g.render_sibling.as_ref() {
+            if sib.slot.in_flight() == 0
+                && sib.graph.is_drained()
+                && sib.graph.pool_settled()
+                && !sib.graph.ctx.killed()
+                && sib.graph.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sib.graph.reclaimable_scratch_bytes());
+            }
+        }
+        bytes
     }
 
     /// Arm the idle shrink delayed work if not already armed.
@@ -1164,12 +1215,21 @@ impl Queue {
         }
         shim::delayed_work_arm(dwork, delay_ms.max(1));
     }
-    pub(super) fn request_tvb_pressure_shrink(&self) {
-        self.tvb_pressure_shrink.store(true, Ordering::Release);
+    /// Non-blocking async trigger to reclaim idle SKSM scratch/bulk/TVB backing on this queue.
+    /// Returns `true` when this call newly armed pressure shrink (`false -> true`). Safe in
+    /// direct reclaim context (atomic flag + workqueue kick only, never waits on firmware).
+    pub(crate) fn try_request_tvb_pressure_shrink(&self) -> bool {
+        if self.tvb_pressure_shrink.swap(true, Ordering::AcqRel) {
+            return false;
+        }
         let dwork =
             self.tvb_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
         if !dwork.is_null() {
             shim::delayed_work_mod(dwork, 0);
+            true
+        } else {
+            self.tvb_pressure_shrink.store(false, Ordering::Release);
+            false
         }
     }
     pub(super) fn ledger_pressed(&self) -> bool {
@@ -1595,6 +1655,7 @@ impl Queue {
             }
         };
         let (kill, log_drained) = quarantine;
+        self.fw.finish_slot_if_idle(qid);
         sc.quarantined_undrained = !log_drained
             || (sc.is_v26b123 && !sc.v26_counters_settled())
             || matches!(route, GraphRelease::Release);
@@ -1609,6 +1670,7 @@ impl Queue {
         sc.pinned_vm = Some(self.vm.clone());
         sc.quarantine_claim = claim.take();
         self.fw.quarantine_sksm_comp_graph(sc);
+        self.fw.kick_held_kills_work();
         true
     }
     pub(super) fn release_sksm_render(
@@ -1676,6 +1738,7 @@ impl Queue {
             }
         };
         let (kill, log_drained) = quarantine;
+        fw.finish_slot_if_idle(sr.fs_qid);
         sr.quarantined_undrained = !log_drained
             || (sr.is_v26b123 && !sr.v26_counters_settled())
             || matches!(route, GraphRelease::Release);
@@ -1692,6 +1755,7 @@ impl Queue {
         sr.pinned_vm = Some(vm.clone());
         sr.quarantine_claim = claim.take().map(QuotaClaim::quarantined);
         fw.quarantine_sksm_render_graph(slot_id, sr);
+        fw.kick_held_kills_work();
         true
     }
     pub(crate) fn destroy(&self) {

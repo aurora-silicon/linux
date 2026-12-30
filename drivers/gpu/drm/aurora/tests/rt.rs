@@ -1145,6 +1145,7 @@ mod suite {
                 fwctl: buf(&mut fwctl, 0xffff_fc20_0012_0000),
                 log_buf: buf(&mut log_buf, 0xffff_fc20_0013_0000),
                 bundle: buf(&mut bundle, 0xffff_fc20_0014_0000),
+                sksm_rings: initdata::FwBuf::empty(),
                 priv_cluster: buf(&mut priv_cluster, 0xffff_fc20_0020_0000),
                 hwdata_b: initdata::FwBuf::empty(),
                 policy: buf(&mut policy, 0xffff_fc20_0040_0000),

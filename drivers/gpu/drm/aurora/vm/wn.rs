@@ -162,6 +162,34 @@ impl WnTable {
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn extend_lease_for_test(&mut self, idx: usize, stamp: u64, min_comp: u32) {
+        if let Some(lease) = self.lease.get_mut(idx).and_then(Option::as_mut) {
+            lease.stamp = stamp;
+            lease.min_comp = min_comp;
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn close_lease_for_test(&mut self, idx: usize) {
+        if let Some(lease) = self.lease.get_mut(idx).and_then(Option::as_mut) {
+            lease.open = false;
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn lease_open_for_test(&self, idx: usize) -> bool {
+        self.lease
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|l| l.open)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) const fn claimed_count_for_test(&self) -> u32 {
+        self.claimed.count_ones()
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn is_claimed_for_test(&self, idx: usize) -> bool {
         idx < SKSM_WN_COUNT && (self.claimed & (1u64 << idx)) != 0
     }

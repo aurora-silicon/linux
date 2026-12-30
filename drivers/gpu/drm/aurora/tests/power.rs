@@ -549,11 +549,10 @@ mod suite {
         let mut ctl = StageAController::new();
         assert_eq!(ctl.arm(ctl.can_restart(classic), quiet, 0), Err(EOPNOTSUPP));
         checks!(ctl.arm(ctl.can_restart(neo), quiet, 0).is_ok()); ok!(ctl.cancel());
-        checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8122))), quiet, 0).is_ok());
-        ok!(ctl.cancel());
-        assert_eq!(
-            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6031))), quiet, 0), Err(EOPNOTSUPP)
-        );
+        for id in [0x8122, 0x6031] {
+            checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(id))), quiet, 0).is_ok());
+            ok!(ctl.cancel());
+        }
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
         checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6040))), quiet, 0).is_ok());
@@ -746,7 +745,7 @@ mod suite {
         );
         let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
         checks!(sleep::supported(&classic), sleep::supported(&dual),
-                sleep::supported(t8122), !sleep::supported(t6031),
+                sleep::supported(t8122), sleep::supported(t6031),
                 sleep::supported(t6040), !sleep::supported(t6041),
                 sleep::supported(t6030));
         let mut t6040_dual = *t6040;
@@ -754,7 +753,16 @@ mod suite {
         checks!(!sleep::supported(&t6040_dual));
         let mut t6030_no_sram = *t6030;
         t6030_no_sram.sleep_sram = None;
-        checks!(!sleep::supported(&t6030_no_sram));
+        let mut t6031_no_sram = *t6031;
+        t6031_no_sram.sleep_sram = None;
+        checks!(!sleep::supported(&t6030_no_sram), !sleep::supported(&t6031_no_sram));
+        // The other multi-cluster G15 parts have no SleepSram window. T6032 is dual-die and its
+        // DT has neither a sleep controller nor a GPU PMP report entry.
+        for id in [0x6032, 0x6034] {
+            let spec = ok!(chip::lookup_by_id(id));
+            checks!(!sleep::supported(spec), !sleep::live_clients_supported(spec),
+                    sleep::policy_flags(spec) & sleep::SLEEP_F_COMMIT_SRAM == 0);
+        }
         classic.flags |= CHIP_F_DUAL_ASC; checks!(!sleep::supported(&classic));
         classic.flags &= !(CHIP_F_DUAL_ASC | CHIP_F_AXI2AF); checks!(!sleep::supported(&classic));
         for flag in [CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE] {
@@ -775,6 +783,9 @@ mod suite {
         eqs!(
             sleep::policy_flags(t8122) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
             sleep::policy_flags(t6030) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
+            sleep::policy_flags(t6031) =>
+                sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL
+                    | sleep::SLEEP_F_COMMIT_SRAM,
             sleep::policy_flags(ok!(chip::lookup_by_id(0x8132))) =>
                 sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL
                     | sleep::SLEEP_F_BUSY_TOLERANT_LOWER,
@@ -794,7 +805,7 @@ mod suite {
     #[test]
     fn test_stage_b_mmio_bounds() {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
-        let t8122 = ok!(chip::lookup_by_id(0x8122));
+        let (t8122, t6031) = (ok!(chip::lookup_by_id(0x8122)), ok!(chip::lookup_by_id(0x6031)));
         let (m5, t8142) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8142)));
         let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
@@ -808,7 +819,10 @@ mod suite {
                 sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1),
                 sleep::mmio_supported(t6040, 0, gate), !sleep::mmio_supported(t6040, 0, gate - 1),
                 sleep::mmio_supported(t6041, 0, gate), !sleep::mmio_supported(t6041, 0, gate - 1),
-                sleep::mmio_supported(t8122, asc, 0), !sleep::mmio_supported(t8122, asc - 1, fab));
+                sleep::mmio_supported(t8122, asc, 0), !sleep::mmio_supported(t8122, asc - 1, fab),
+                sleep::mmio_supported(t6031, asc, 0xd8_0000),
+                !sleep::mmio_supported(t6031, asc, 0xd7_fff8),
+                !sleep::mmio_supported(t6031, asc - 1, 0xd8_0000));
     }
 
     #[test]
@@ -1059,7 +1073,7 @@ mod suite {
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8132))),
                 sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8140))),
                 sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8122))),
-                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6031))),
+                sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6031))),
                 sleep::live_clients_supported(t6030),
                 sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0x100_0000),
                 !sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0xd7_fff8));
@@ -2341,6 +2355,7 @@ mod suite {
                 profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
                 region_a: mk(&mut reg_a, 0xffff_fc20_0010_0000), fwctl: va(0xffff_fc20_0011_8000),
                 log_buf: empty(), bundle: mk(&mut bundle, 0xffff_fc20_0020_0000),
+                sksm_rings: empty(),
                 priv_cluster: mk(&mut priv_c, 0xffff_fc20_0030_0000), hwdata_b: empty(),
                 policy: mk(&mut policy, 0xffff_fc20_0012_0000), qos: va(0xffff_fc20_0051_0000),
                 zero_page: va(0xffff_fc20_0052_0000), pb_desc: empty(), page_pool_desc: empty(),
@@ -3084,5 +3099,62 @@ mod suite {
         let mut clpc = ClpcBusyShare::new();
         eqs!(clpc.on_publish(near_max) => None);
         eqs!(clpc.steady_until() => Some(u64::MAX));
+    }
+
+    #[test]
+    fn test_skip_non_firmware_clpc_busy_clear_rearms_post_s2idle() {
+        use power::{
+            sksm_clpc_next_check, sksm_clpc_schedule, sksm_clpc_steady_until,
+            ClassicPowerSchedule as S, ClpcBusyAction as A, ClpcBusyShare,
+            CLPC_BUSY_WINDOW_NS as WIN, SKSM_CLPC_KEEPALIVE_NS as KEEPALIVE,
+        };
+        const T0: u64 = 10_000_000_000;
+        const MS: u64 = 1_000_000;
+        const KEEPALIVE_MS: u32 = (KEEPALIVE / MS) as u32;
+
+        /* 1. Active GPU enters s2idle (`PrepareAction::SkipNonFirmware`): `CLOCK_MONOTONIC`
+         *    pauses during sleep, so the first post-s2idle publish can occur only a few ms after
+         *    `T0` (still `< pre_sleep_steady`). Clearing `clpc_busy`, `sksm_clpc_deadline_ns`,
+         *    and `classic_power_steady` ensures the first publish does not hit the steady fast
+         *    path and immediately starts a fresh busy window and re-arms the power worker. */
+        let mut s = ClpcBusyShare::new();
+        eqs!(s.on_publish(T0) => None);
+        let next = sksm_clpc_next_check(s.next_check(T0), true);
+        let (sched, mut deadline) = sksm_clpc_schedule(None, T0, next, false);
+        eqs!(sched => S::ArmMs(KEEPALIVE_MS), deadline => Some(T0 + KEEPALIVE));
+        let mut steady = sksm_clpc_steady_until(s.steady_until(), deadline.is_some());
+        eqs!(steady => T0 + WIN);
+
+        /* Mirror `clear_clpc_busy_for_sleep()` / `sksm_clpc_busy_clear()` on SkipNonFirmware. */
+        s.clear_active();
+        deadline = None;
+        steady = 0;
+        eqs!(s.steady_until() => None, s.next_check(T0) => None, steady => 0);
+
+        /* Resume from s2idle 5 ms later in monotonic time: must miss fast path and re-arm. */
+        let t_resume = T0 + 5 * MS;
+        checks!(t_resume >= steady);
+        eqs!(s.on_publish(t_resume) => None);
+        let next_post = sksm_clpc_next_check(s.next_check(t_resume), true);
+        let (sched_post, deadline_post) = sksm_clpc_schedule(deadline, t_resume, next_post, false);
+        eqs!(
+            sched_post => S::ArmMs(KEEPALIVE_MS),
+            deadline_post => Some(t_resume + KEEPALIVE),
+            sksm_clpc_steady_until(s.steady_until(), deadline_post.is_some()) => t_resume + WIN,
+        );
+
+        /* 2. Pre-s2idle `below_top` state is also cleared so post-s2idle accounting starts clean
+         *    rather than carrying stale pre-sleep window history across suspend. */
+        let mut low = ClpcBusyShare::new();
+        eqs!(low.on_publish(T0) => None);
+        eqs!(low.on_drain(T0 + 5 * MS) => None);
+        eqs!(low.on_publish(T0 + 100 * MS) => None);
+        eqs!(low.on_drain(T0 + 105 * MS) => None);
+        eqs!(low.on_service(T0 + WIN, false) => Some(A::Set(50)));
+        eqs!(low.steady_until() => None);
+        low.clear_active();
+        let t_post = T0 + WIN + 10 * MS;
+        eqs!(low.on_publish(t_post) => None);
+        eqs!(low.steady_until() => Some(t_post + WIN));
     }
 }

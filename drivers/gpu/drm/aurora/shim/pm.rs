@@ -16,12 +16,14 @@ use crate::shim::AppleMbox;
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
 use crate::sleep::{SLEEP_F_COMMIT_RAISES, SLEEP_F_IDLE_OFF, SLEEP_F_PREPARE_DISABLE_AUTO};
 use crate::sleep::{
-    SLEEP_F_BUSY_TOLERANT_LOWER, SLEEP_F_CLASSIC, SLEEP_F_DUAL_ASC, SLEEP_F_FABRIC_BRIDGE,
-    SLEEP_F_STRICT_RAISE_POLL,
+    SLEEP_F_BUSY_TOLERANT_LOWER, SLEEP_F_CLASSIC, SLEEP_F_COMMIT_SRAM, SLEEP_F_DUAL_ASC,
+    SLEEP_F_FABRIC_BRIDGE, SLEEP_F_STRICT_RAISE_POLL,
 };
 
 const MAX_PDS: usize = 8;
 
+#[cfg(any(CONFIG_APPLE_SOC_SLEEP, CONFIG_KUNIT = "y"))]
+const PS_RESET_MASK: u32 = (1 << 31) | (0x7 << 10);
 const PS_AUTO_ENABLE: u32 = 1 << 28;
 const PS_AUTO_SHIFT: u32 = 24;
 const PS_AUTO: u32 = 0xf << PS_AUTO_SHIFT;
@@ -42,6 +44,10 @@ const ASC_CPU_CONTROL: usize = 0x44;
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
 const ASC_CPU_STATUS: usize = 0x4;
 const ASC_CPU_RUN: u32 = 1 << 4;
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+const MBOX_RECV_STOPPED: u32 = 1 << 1;
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+const MBOX_STOP_TIMEOUT_US: u64 = 10_000;
 
 #[inline]
 const fn field_get(mask: u32, shift: u32, val: u32) -> u32 {
@@ -554,6 +560,36 @@ unsafe fn readl_poll_timeout(
     )
 }
 
+/// Polls `step` in atomic/no-timekeeping context until `step()` returns `true` or `timeout_us`
+/// elapses. Matches `poll_timeout_us_atomic()` in `include/linux/iopoll.h`.
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+fn poll_timeout_us_atomic(mut step: impl FnMut() -> bool, delay_us: u64, timeout_us: u64) -> i32 {
+    let mut left_ns: i64 = (timeout_us as i64) * 1000;
+    let delay_ns: i64 = (delay_us as i64) * 1000;
+    loop {
+        let expired = timeout_us != 0 && left_ns < 0;
+        // Guarantee `step()` is evaluated after timeout expiry check.
+        compiler_fence(Ordering::SeqCst);
+        if step() {
+            return 0;
+        }
+        if expired {
+            return -(bindings::ETIMEDOUT as i32);
+        }
+        if delay_us != 0 {
+            // SAFETY: `udelay()` is safe in atomic context; `delay_us` is small (1..=10 us).
+            unsafe { bindings::udelay(delay_us as c_ulong) };
+            if timeout_us != 0 {
+                left_ns -= delay_ns;
+            }
+        }
+        kernel::processor::cpu_relax();
+        if timeout_us != 0 {
+            left_ns -= 1;
+        }
+    }
+}
+
 /// Polls `readl(addr)` in atomic/no-timekeeping context until `cond(val)` holds or `timeout_us`
 /// elapses. Matches `poll_timeout_us_atomic()` in `include/linux/iopoll.h`.
 /// Always leaves the final read in `*val`.
@@ -569,32 +605,15 @@ unsafe fn readl_poll_timeout_atomic(
     delay_us: u64,
     timeout_us: u64,
 ) -> i32 {
-    let mut left_ns: i64 = (timeout_us as i64) * 1000;
-    let delay_ns: i64 = (delay_us as i64) * 1000;
-    loop {
-        let expired = timeout_us != 0 && left_ns < 0;
-        // Guarantee the read and condition are evaluated after timeout expiry check.
-        compiler_fence(Ordering::SeqCst);
-        // SAFETY: Caller guarantees `addr` is a valid 32-bit MMIO address.
-        *val = unsafe { bindings::readl(addr) };
-        if cond(*val) {
-            return 0;
-        }
-        if expired {
-            return -(bindings::ETIMEDOUT as i32);
-        }
-        if delay_us != 0 {
-            // SAFETY: `udelay()` is safe in atomic context; `delay_us` is small (10 us).
-            unsafe { bindings::udelay(delay_us as c_ulong) };
-            if timeout_us != 0 {
-                left_ns -= delay_ns;
-            }
-        }
-        kernel::processor::cpu_relax();
-        if timeout_us != 0 {
-            left_ns -= 1;
-        }
-    }
+    poll_timeout_us_atomic(
+        || {
+            // SAFETY: Caller guarantees `addr` is a valid 32-bit MMIO address.
+            *val = unsafe { bindings::readl(addr) };
+            cond(*val)
+        },
+        delay_us,
+        timeout_us,
+    )
 }
 
 /// An auto-idled or active PMGR domain can answer SGX accesses without a forced raise.
@@ -1557,6 +1576,18 @@ pub(crate) fn stage_a_supported(
     }
 
     if classic {
+        if (flags & SLEEP_F_COMMIT_SRAM) != 0 {
+            if let Some(req) = req.as_ref() {
+                let parent = req.parent();
+                if !cfg!(CONFIG_APPLE_PMP_REPORT)
+                    || !of_device_is_available(req.as_ptr())
+                    || parent.is_null()
+                    || !of_device_is_available(parent)
+                {
+                    return false;
+                }
+            }
+        }
         peers[0].mbox.is_null() && peers[1].rtk.is_null() && g16_resources(gpu, ps.as_ptr())
     } else {
         g17_resources(ps.as_ptr(), req.as_ref(), flags, &peers)
@@ -1585,6 +1616,7 @@ struct SleepCommit {
     lower_busy_latched: bool,
     auto_disabled: bool,
     quiesced: bool,
+    early_pmp_withdrawn: bool,
 }
 
 impl SleepCommit {
@@ -1611,6 +1643,7 @@ impl SleepCommit {
             lower_busy_latched: false,
             auto_disabled: false,
             quiesced: false,
+            early_pmp_withdrawn: false,
         }
     }
 
@@ -1680,6 +1713,9 @@ impl Drop for SleepCommit {
                 unsafe { bindings::writel(word, self.ps) };
             }
         }
+        if self.early_pmp_withdrawn && !self.ran && !self.request.is_null() {
+            let _ = apple_pmp_report_entry_request(self.request, true);
+        }
         if !self.request.is_null() {
             let _ = apple_pmp_report_entry_commit_owned(self.request, false);
             // SAFETY: `self.request` holds a device_node reference owned by `self`.
@@ -1719,6 +1755,53 @@ const fn ps_lowered(val: u32, allow_busy: bool) -> bool {
     allow_busy || (val & PS_BUSY) == 0
 }
 
+#[cfg(any(CONFIG_APPLE_SOC_SLEEP, CONFIG_KUNIT = "y"))]
+#[inline]
+const fn ps_manual_active(val: u32) -> bool {
+    let bad = PS_RESET_MASK | PS_AUTO_ENABLE | PS_MIN;
+    mmio_valid(val)
+        && (val & bad) == 0
+        && field_get(PS_ACTUAL, PS_ACTUAL_SHIFT, val) == PS_ACTIVE
+        && field_get(PS_TARGET, PS_TARGET_SHIFT, val) == PS_ACTIVE
+}
+
+/// Last-chance atomic check before irreversible commit stops: confirms `ps_gfx` is still held
+/// manually at full power for a `COMMIT_SRAM` chip.
+///
+/// # Safety
+///
+/// `data` must point to a live `SleepCommit` registered with `apple_sleep_coproc_register_first`.
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+unsafe extern "C" fn sleep_commit_sram_check(data: *mut c_void) -> c_int {
+    // SAFETY: Caller contract ensures `data` points to the live `SleepCommit`.
+    let c = unsafe { &*data.cast::<SleepCommit>() };
+    let mut val = 0u32;
+    // SAFETY: `c.ps` is a live 4-byte ioremap of the PMGR power-state register.
+    unsafe { readl_poll_timeout_atomic(c.ps, &mut val, ps_manual_active, 1, PS_TIMEOUT_US) }
+}
+
+/// The SGX SRAM window answers only while `ps_gfx` is held manually at full power.
+pub(crate) fn sleep_sram_ready(dev: *mut bindings::device) -> Result {
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    {
+        let (regmap, offset) = sleep_ps_regmap(dev)?;
+        let mut val = 0u32;
+        to_result(regmap_read_poll_timeout(
+            regmap,
+            offset,
+            &mut val,
+            ps_manual_active,
+            PS_POLL_US,
+            PS_TIMEOUT_US,
+        ))
+    }
+    #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+    {
+        let _ = dev;
+        Err(EOPNOTSUPP)
+    }
+}
+
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
 fn sleep_map_res(
     np: *mut bindings::device_node,
@@ -1754,6 +1837,103 @@ fn sleep_map_res(
     }
 }
 
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+fn sleep_commit_stop_sram(c: &mut SleepCommit) -> c_int {
+    c.ran = true;
+    // SAFETY: `c.ps` is a live 4-byte ioremap of the PMGR power-state register.
+    let val = unsafe { bindings::readl(c.ps) };
+    if !ps_manual_active(val) {
+        c.lower_ret = -(bindings::EBUSY as i32);
+        return c.lower_ret;
+    }
+    c.saved = val;
+
+    // SAFETY: `c.peer[0].rtk` is a live RTKit handle owned by the bound device.
+    c.idle_ret[0] = unsafe {
+        bindings::apple_rtkit_sleep_idle_polled(
+            c.peer[0].rtk,
+            core::ptr::null_mut(),
+            &mut c.idle_us[0],
+        )
+    };
+    if c.idle_ret[0] != 0 {
+        return c.idle_ret[0];
+    }
+
+    // SAFETY: `c.peer[0].rtk` is a live RTKit handle owned by the bound device.
+    unsafe { bindings::apple_rtkit_mailbox_recv_off(c.peer[0].rtk) };
+    let mut mbox = 0u32;
+    let ret = poll_timeout_us_atomic(
+        || {
+            // SAFETY: `c.peer[0].rtk` is a live RTKit handle owned by the bound device.
+            mbox = unsafe { bindings::apple_rtkit_mailbox_status(c.peer[0].rtk) };
+            !mmio_valid(mbox) || (mbox & MBOX_RECV_STOPPED) != 0
+        },
+        10,
+        MBOX_STOP_TIMEOUT_US,
+    );
+    if ret != 0 || !mmio_valid(mbox) {
+        c.idle_ret[0] = if ret != 0 { ret } else { -(bindings::EIO as i32) };
+        return c.idle_ret[0];
+    }
+
+    // SAFETY: `c.ps` is a live 4-byte ioremap of the PMGR power-state register.
+    if !ps_manual_active(unsafe { bindings::readl(c.ps) }) {
+        c.idle_ret[0] = -(bindings::EIO as i32);
+        return c.idle_ret[0];
+    }
+    // SAFETY: `c.cpu[0]` is a live ioremap of the ASC CPU control register.
+    c.status[0] = unsafe { bindings::readl(c.cpu[0]) };
+    if !mmio_valid(c.status[0]) {
+        c.idle_ret[0] = -(bindings::EIO as i32);
+        return c.idle_ret[0];
+    }
+    // SAFETY: `c.cpu[0]` is a live ioremap of the ASC CPU control register.
+    unsafe { bindings::writel(0, c.cpu[0]) };
+    // SAFETY: `c.cpu[0]` is a live ioremap of the ASC CPU control register.
+    if !mmio_valid(unsafe { bindings::readl(c.cpu[0]) }) {
+        c.idle_ret[0] = -(bindings::EIO as i32);
+        return c.idle_ret[0];
+    }
+    // SAFETY: `c.cpu[0]` is a live ioremap of the ASC CPU control register.
+    unsafe { bindings::writel(0, c.cpu[0]) };
+
+    if !c.request.is_null() {
+        c.request_ret = apple_pmp_report_entry_withdraw_polled(c.request);
+        if c.request_ret != 0 {
+            return c.request_ret;
+        }
+    }
+
+    // SAFETY: `c.ps` is a live 4-byte ioremap of the PMGR power-state register.
+    let val = unsafe { bindings::readl(c.ps) };
+    if !ps_manual_active(val) {
+        c.lower_ret = -(bindings::EIO as i32);
+        return c.lower_ret;
+    }
+    // SAFETY: `c.ps` is a live 4-byte ioremap of the PMGR power-state register.
+    unsafe { bindings::writel(val & !(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS), c.ps) };
+    // SAFETY: `c.ps` is a live 4-byte ioremap of the PMGR power-state register.
+    let val = unsafe { bindings::readl(c.ps) };
+    if !ps_manual_active(val) {
+        c.lower_ret = -(bindings::EIO as i32);
+        return c.lower_ret;
+    }
+    // SAFETY: `c.ps` is a live 4-byte ioremap of the PMGR power-state register.
+    unsafe { bindings::writel((val & !PS_TARGET) | PS_FLAGS, c.ps) };
+    // SAFETY: `c.ps` is a live 4-byte ioremap of the PMGR power-state register.
+    c.lower_ret = unsafe {
+        readl_poll_timeout_atomic(
+            c.ps,
+            &mut c.lowered,
+            |v| ps_lowered(v, false),
+            10,
+            PS_TIMEOUT_US,
+        )
+    };
+    c.commit_error()
+}
+
 /// Commit-time atomic coprocessor stop hook invoked by `apple-sleep` with IRQs disabled.
 ///
 /// # Safety
@@ -1764,6 +1944,9 @@ fn sleep_map_res(
 unsafe extern "C" fn sleep_commit_stop(data: *mut c_void) -> c_int {
     // SAFETY: Caller contract ensures exclusive access to the live `SleepCommit`.
     let c = unsafe { &mut *data.cast::<SleepCommit>() };
+    if (c.flags & SLEEP_F_COMMIT_SRAM) != 0 {
+        return sleep_commit_stop_sram(c);
+    }
     let raise = (c.flags & SLEEP_F_COMMIT_RAISES) != 0;
 
     c.ran = true;
@@ -2063,14 +2246,20 @@ pub(crate) fn sleep_commit_prepare(
                 c.request = r.into_raw();
             }
         } else {
-            drop(req);
             c.count = 1;
             c.cpu[0] = sleep_map_res(of_node, Some(c"asc"), ASC_CPU_CONTROL as u64, 8);
             if c.cpu[0].is_null() {
                 return Err(ENODEV);
             }
+            if (flags & SLEEP_F_COMMIT_SRAM) == 0 {
+                drop(req);
+            } else if let Some(r) = req.take() {
+                to_result(apple_pmp_report_entry_commit_owned(r.as_ptr(), true))?;
+                c.request = r.into_raw();
+            }
         }
 
+        let request = c.request;
         let raw = KBox::into_raw(c);
         // SAFETY: `dev` is bound and `raw` stays alive until `sleep_commit_finish` unregisters it.
         let ret = unsafe {
@@ -2085,8 +2274,35 @@ pub(crate) fn sleep_commit_prepare(
             drop(unsafe { KBox::from_raw(raw) });
             return Err(Error::from_errno(ret));
         }
+        if (flags & SLEEP_F_COMMIT_SRAM) != 0 {
+            // SAFETY: `dev` was just registered above and `sleep_commit_sram_check` matches the C
+            // callback ABI.
+            let ret = unsafe {
+                bindings::apple_sleep_coproc_set_last_check(dev, Some(sleep_commit_sram_check))
+            };
+            if ret != 0 {
+                // SAFETY: Unregisters the commit hook so `raw` is exclusively owned again.
+                unsafe { bindings::apple_sleep_coproc_unregister(dev) };
+                // SAFETY: `raw` came from `KBox::into_raw` and was unregistered above.
+                drop(unsafe { KBox::from_raw(raw) });
+                return Err(Error::from_errno(ret));
+            }
+        }
         // SAFETY: `dev` was just registered above.
         unsafe { bindings::apple_sleep_coproc_set_ready(dev, true) };
+        if (flags & SLEEP_F_COMMIT_SRAM) != 0 && !request.is_null() {
+            let ret = apple_pmp_report_entry_request(request, false);
+            if ret != 0 {
+                // SAFETY: Unregisters the commit hook so `raw` is exclusively owned again.
+                unsafe { bindings::apple_sleep_coproc_unregister(dev) };
+                let _ = apple_pmp_report_entry_request(request, true);
+                // SAFETY: `raw` came from `KBox::into_raw` and was unregistered above.
+                drop(unsafe { KBox::from_raw(raw) });
+                return Err(Error::from_errno(ret));
+            }
+            // SAFETY: `raw` points to the live `SleepCommit`; commit has not started yet.
+            unsafe { (*raw).early_pmp_withdrawn = true };
+        }
         Ok(raw.cast::<c_void>())
     }
     #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
@@ -2390,6 +2606,13 @@ mod tests {
         assert!(!ps_lowered(PS_BUSY, false));
         assert!(ps_lowered(0x0f00_2100, true));
         assert!(ps_lowered(0x0f00_2100, false));
+
+        assert!(ps_manual_active(0x0f00_21ff));
+        assert!(!ps_manual_active(u32::MAX));
+        assert!(!ps_manual_active(0x0f00_21ff | PS_AUTO_ENABLE));
+        assert!(!ps_manual_active(0x0f00_21ff | PS_BUSY));
+        assert!(!ps_manual_active(0x0f04_21ff));
+        assert!(!ps_manual_active(0x0f00_210f));
     }
 
     #[test]
@@ -2427,7 +2650,7 @@ mod tests {
             mbox: core::ptr::null_mut(),
         }; 2];
         let mut c = KBox::new(
-            SleepCommit::new(core::ptr::null_mut(), SLEEP_F_IDLE_OFF, peers),
+            SleepCommit::new(core::ptr::null_mut(), crate::sleep::SLEEP_F_IDLE_OFF, peers),
             GFP_KERNEL,
         )
         .expect("KBox alloc failed");

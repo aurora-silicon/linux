@@ -4,9 +4,14 @@
 #include <linux/platform_device.h>
 #include <linux/unaligned.h>
 
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_state_helper.h>
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_client.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_kunit_helpers.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_modeset_lock.h>
 
@@ -16,6 +21,9 @@
 
 struct hotplug_fixture {
 	struct drm_device *drm;
+	struct drm_plane *plane;
+	struct drm_crtc *crtc;
+	struct drm_encoder encoder;
 	struct apple_connector connector;
 	struct apple_dcp dcp;
 	struct platform_device pipeline;
@@ -77,6 +85,90 @@ static void hotplug_vblank_noop(struct work_struct *work)
 {
 }
 
+static void hotplug_delayed_noop(struct work_struct *work)
+{
+}
+
+static const struct drm_crtc_funcs hotplug_crtc_funcs = {
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+};
+
+static const struct drm_crtc_helper_funcs hotplug_crtc_helper_funcs = {
+};
+
+static void hotplug_assign_crtc(struct kunit *test, struct hotplug_fixture *fixture,
+				bool active)
+{
+	struct drm_device *drm = fixture->drm;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_connector_state *conn_state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *state;
+	struct drm_display_mode *mode;
+	struct apple_crtc *apple_crtc;
+	int ret;
+
+	if (!fixture->crtc) {
+		fixture->plane = drm_kunit_helper_create_primary_plane(test, drm, NULL, NULL,
+								       NULL, 0, NULL);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fixture->plane);
+		apple_crtc = drmm_kzalloc(drm, sizeof(*apple_crtc), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, apple_crtc);
+		apple_crtc->dcp = &fixture->pipeline;
+		fixture->crtc = &apple_crtc->base;
+		ret = drmm_crtc_init_with_planes(drm, fixture->crtc, fixture->plane, NULL,
+						 &hotplug_crtc_funcs, NULL);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		drm_crtc_helper_add(fixture->crtc, &hotplug_crtc_helper_funcs);
+		ret = drmm_encoder_init(drm, &fixture->encoder, NULL,
+					DRM_MODE_ENCODER_TMDS, NULL);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		fixture->encoder.possible_crtcs = drm_crtc_mask(fixture->crtc);
+		ret = drm_connector_attach_encoder(&fixture->connector.base, &fixture->encoder);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		drm_mode_config_reset(drm);
+	}
+
+	mode = drm_kunit_display_mode_from_cea_vic(test, drm, 16);
+	KUNIT_ASSERT_NOT_NULL(test, mode);
+
+	drm_modeset_acquire_init(&ctx, 0);
+retry:
+	state = drm_atomic_commit_alloc(drm);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->acquire_ctx = &ctx;
+
+	crtc_state = drm_atomic_get_crtc_state(state, fixture->crtc);
+	if (IS_ERR(crtc_state)) {
+		ret = PTR_ERR(crtc_state);
+		goto err;
+	}
+	conn_state = drm_atomic_get_connector_state(state, &fixture->connector.base);
+	if (IS_ERR(conn_state)) {
+		ret = PTR_ERR(conn_state);
+		goto err;
+	}
+	ret = drm_atomic_set_crtc_for_connector(conn_state, fixture->crtc);
+	if (ret)
+		goto err;
+	ret = drm_atomic_set_mode_for_crtc(crtc_state, mode);
+	if (ret)
+		goto err;
+	crtc_state->active = active;
+	ret = drm_atomic_commit(state);
+err:
+	drm_atomic_commit_put(state);
+	if (ret == -EDEADLK) {
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+}
+
 static void hotplug_cleanup(void *data)
 {
 	struct hotplug_fixture *fixture = data;
@@ -85,10 +177,14 @@ static void hotplug_cleanup(void *data)
 	list_del_init(&fixture->observer.list);
 	mutex_unlock(&fixture->drm->clientlist_mutex);
 	cancel_delayed_work_sync(&fixture->dcp.iomfb.timeout);
+	cancel_delayed_work_sync(&fixture->dcp.hotplug_retrain_retry_wq);
+	cancel_delayed_work_sync(&fixture->dcp.link_recovery_wq);
 	cancel_work_sync(&fixture->dcp.vblank_wq);
 	cancel_work_sync(&fixture->connector.hotplug_wq);
 	cancel_work_sync(&fixture->connector.bl_sync_wq);
 	cancel_work_sync(&fixture->connector.bl_commit_wq);
+	if (fixture->crtc)
+		drm_atomic_helper_shutdown(fixture->drm);
 	apple_connector_invalidate_edid(&fixture->connector);
 	mutex_destroy(&fixture->connector.bl_lock);
 	mutex_destroy(&fixture->dcp.iomfb.lock);
@@ -122,6 +218,8 @@ static int hotplug_test_init(struct kunit *test)
 	apple_connector_backlight_init(&fixture->connector);
 	INIT_WORK(&fixture->connector.hotplug_wq, dcp_hotplug);
 	INIT_WORK(&fixture->dcp.vblank_wq, hotplug_vblank_noop);
+	INIT_DELAYED_WORK(&fixture->dcp.hotplug_retrain_retry_wq, hotplug_delayed_noop);
+	INIT_DELAYED_WORK(&fixture->dcp.link_recovery_wq, hotplug_delayed_noop);
 	mutex_init(&fixture->dcp.iomfb.lock);
 	INIT_LIST_HEAD(&fixture->dcp.iomfb.pending);
 	INIT_DELAYED_WORK(&fixture->dcp.iomfb.timeout, iomfb_queue_timeout);
@@ -178,12 +276,60 @@ static void hotplug_retrain(struct kunit *test)
 {
 	struct hotplug_fixture *fixture = test->priv;
 
+	hotplug_assign_crtc(test, fixture, true);
 	fixture->connector.base.status = connector_status_connected;
 	fixture->connector.connected = true;
 	fixture->dcp.mode_state.valid = false;
 	dcp_hotplug(&fixture->connector.hotplug_wq);
 	hotplug_expect_notification(test, connector_status_connected);
 	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 1U);
+}
+
+static void hotplug_dp_before_modeset(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+
+	fixture->dcp.mode_state.valid = false;
+	connector->base.status = connector_status_disconnected;
+	connector->connected = true;
+	KUNIT_ASSERT_NULL(test, connector->base.state->crtc);
+
+	dcp_hotplug(&connector->hotplug_wq);
+	hotplug_expect_notification(test, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
+
+	/* A later notification must not clear an existing failure either. */
+	drm_connector_set_link_status_property(&connector->base, DRM_MODE_LINK_STATUS_BAD);
+	dcp_hotplug(&connector->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 2U);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
+}
+
+static void hotplug_inactive_crtc(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+
+	hotplug_assign_crtc(test, fixture, false);
+	fixture->dcp.mode_state.valid = false;
+	connector->base.status = connector_status_connected;
+	connector->connected = true;
+
+	dcp_hotplug(&connector->hotplug_wq);
+	hotplug_expect_notification(test, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
+
+	/* A later notification must not clear an existing failure either. */
+	drm_connector_set_link_status_property(&connector->base, DRM_MODE_LINK_STATUS_BAD);
+	dcp_hotplug(&connector->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 2U);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
 }
 
 static void hotplug_hdmi_before_modeset(struct kunit *test)
@@ -215,6 +361,7 @@ static void hotplug_retrain_typec_crtc_off(struct kunit *test)
 {
 	struct hotplug_fixture *fixture = test->priv;
 
+	hotplug_assign_crtc(test, fixture, true);
 	fixture->connector.base.status = connector_status_connected;
 	fixture->connector.connected = true;
 	fixture->dcp.mode_state.valid = false;
@@ -223,6 +370,7 @@ static void hotplug_retrain_typec_crtc_off(struct kunit *test)
 	dcp_hotplug(&fixture->connector.hotplug_wq);
 	hotplug_expect_notification(test, connector_status_connected);
 	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
 
 	fixture->notifications = 0;
 	fixture->detects = 0;
@@ -230,6 +378,7 @@ static void hotplug_retrain_typec_crtc_off(struct kunit *test)
 	dcp_hotplug(&fixture->connector.hotplug_wq);
 	hotplug_expect_notification(test, connector_status_connected);
 	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 1U);
 }
 
 static void hotplug_unrouted(struct kunit *test)
@@ -296,11 +445,14 @@ static void hotplug_route_failure_notify(struct kunit *test)
 {
 	struct hotplug_fixture *fixture = test->priv;
 
+	hotplug_assign_crtc(test, fixture, true);
 	fixture->connector.connected = true;
 	WRITE_ONCE(fixture->dcp.mode_state.valid, false);
 	dcp_route_failure_notify(&fixture->connector);
 	flush_work(&fixture->connector.hotplug_wq);
 	KUNIT_EXPECT_EQ(test, fixture->notifications, 1U);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
 	KUNIT_EXPECT_EQ(test, atomic_read(&fixture->connector.hotplug_reasons), 0);
 	KUNIT_EXPECT_FALSE(test, work_pending(&fixture->connector.hotplug_wq));
 }
@@ -310,6 +462,7 @@ static void hotplug_coalesced_ready(struct kunit *test)
 	struct hotplug_fixture *fixture = test->priv;
 	unsigned int order;
 
+	hotplug_assign_crtc(test, fixture, true);
 	fixture->connector.connected = true;
 	WRITE_ONCE(fixture->dcp.mode_state.valid, false);
 	for (order = 0; order < 2; order++) {
@@ -332,6 +485,7 @@ static void hotplug_coalesced_ready(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, work_pending(&fixture->connector.hotplug_wq));
 	}
 	KUNIT_EXPECT_EQ(test, fixture->notifications, 2U);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 2U);
 }
 
 static void hotplug_disconnected_hpd_invalidates_mode(struct kunit *test)
@@ -593,6 +747,8 @@ static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_timeout_quiescing_skips_disconnect),
 	KUNIT_CASE(hotplug_timeout_panel_recovers_after_restart),
 	KUNIT_CASE(hotplug_retrain),
+	KUNIT_CASE(hotplug_dp_before_modeset),
+	KUNIT_CASE(hotplug_inactive_crtc),
 	KUNIT_CASE(hotplug_hdmi_before_modeset),
 	KUNIT_CASE(hotplug_retrain_typec_crtc_off),
 	KUNIT_CASE(hotplug_unrouted),

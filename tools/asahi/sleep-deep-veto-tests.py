@@ -26,6 +26,8 @@ MUTATIONS = {
     "panel-ignored": ("sleep_panel_refuses", "apple_sleep_panel_not_handed_over()", "false"),
     # SoCs whose gate list names the SEP skip the pre-freeze veto while it is unbound.
     "sep-gate-ignored": ("sleep_enclave_missing", "s->sep_gated", "false"),
+    # An unbound running must_stop coprocessor is not vetoed before tasks freeze.
+    "unbound-coproc-ignored": ("apple_sleep_deep_vetoed", "sleep_gate_unbound_running(s)", "NULL"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
     # An enclave that no longer answers is told to sleep all the same.

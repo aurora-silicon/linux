@@ -102,10 +102,15 @@ static _Thread_local bool in_completion;
 static _Thread_local int acquires;
 static int releases;
 static void on_publish(atomic_t *a);
+/* The hook runs as another CPU could, right after a completion looked at the
+ * state of its slot. */
+static void (*after_state)(void);
+static int looked(int v)
+{ if (after_state) { void (*f)(void) = after_state; after_state = NULL; f(); } return v; }
 static int atomic_read(const atomic_t *a)
 { CHECK(!in_completion); return __atomic_load_n(&a->counter, __ATOMIC_RELAXED); }
 static int atomic_read_acquire(const atomic_t *a)
-{ acquires++; return __atomic_load_n(&a->counter, __ATOMIC_ACQUIRE); }
+{ acquires++; return looked(__atomic_load_n(&a->counter, __ATOMIC_ACQUIRE)); }
 static void atomic_set(atomic_t *a, int v) { (void)a; (void)v; CHECK(!"plain store to a slot state"); }
 static void atomic_set_release(atomic_t *a, int v)
 { if (v == 2) on_publish(a); __atomic_store_n(&a->counter, v, __ATOMIC_RELEASE);
@@ -113,7 +118,7 @@ static void atomic_set_release(atomic_t *a, int v)
 static int atomic_cmpxchg(atomic_t *a, int o, int n)
 { __atomic_compare_exchange_n(&a->counter, &o, n, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return o; }
 static int atomic_cmpxchg_acquire(atomic_t *a, int o, int n)
-{ acquires++; __atomic_compare_exchange_n(&a->counter, &o, n, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE); return o; }
+{ acquires++; __atomic_compare_exchange_n(&a->counter, &o, n, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE); return looked(o); }
 
 /* DMA: the hook runs between claim and publish, as an IRQ could. */
 static void (*mid_fill)(void);
@@ -401,6 +406,17 @@ int main(void)
 	filling = idx;
 	stray_result = &a;
 	at_lock = second_completion;
+	CHECK(complete_tx(idx) == &b);
+	CHECK(stray_calls == 1 && stray_result == NULL && errors == 1);
+	CHECK(pool.nr_free == NBUF && slots[idx].allocated.counter == BRCMF_MSGBUF_PKTID_FREE);
+	/* The second one right after the first looked at the slot: it is claimed
+	 * by then, so again only one gets the skb. */
+	setup();
+	b.freed = 0; expect_skb = &b; stray_calls = 0; errors = 0;
+	CHECK(tx_step(&b, 0, false, &idx) == 0);
+	filling = idx;
+	stray_result = &a;
+	after_state = second_completion;
 	CHECK(complete_tx(idx) == &b);
 	CHECK(stray_calls == 1 && stray_result == NULL && errors == 1);
 	CHECK(pool.nr_free == NBUF && slots[idx].allocated.counter == BRCMF_MSGBUF_PKTID_FREE);

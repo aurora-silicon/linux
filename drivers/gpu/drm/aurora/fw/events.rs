@@ -466,10 +466,23 @@ const COMP_RECORD_BYTES: usize = 0x40;
 
 const COMP_TIME_MASK: u64 = 0x003f_ffff_ffff_ffff;
 
-pub(super) struct CompScan {
+pub(crate) fn decode_compute_record_control(control: u64) -> (usize, u64) {
+    let qid = ((control >> 9) & 0x7f) as usize;
+    let kick =
+        (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
+    (qid, kick)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct UnfinishedCompRecord {
+    pub(super) at: usize,
+    pub(super) first_start: u64,
+}
+
+pub(crate) struct CompScan {
     pub(super) next: usize,
     pub(super) seen: KVec<u64>,
-    pub(super) unfinished: [Option<usize>; COMP_UNFINISHED],
+    pub(super) unfinished: [Option<UnfinishedCompRecord>; COMP_UNFINISHED],
     pub(super) resynced_at: u64,
 }
 
@@ -480,10 +493,101 @@ impl CompScan {
         Self { next: 0, seen: KVec::new(), unfinished: [None; COMP_UNFINISHED], resynced_at: 0 }
     }
 
-    fn read_again(&mut self, at: usize) {
-        if self.unfinished.contains(&Some(at)) { return; }
-        self.unfinished.rotate_right(1);
-        self.unfinished[0] = Some(at);
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn new_for_test(slots: usize) -> Result<Self> {
+        let seen = KVec::from_elem(0u64, slots, GFP_KERNEL)?;
+        Ok(Self { seen, ..Self::empty() })
+    }
+
+    fn read_again(&mut self, at: usize, start: u64) {
+        if let Some(u) = self.unfinished.iter_mut().flatten().find(|u| u.at == at) {
+            u.first_start = crate::fence::merge_earliest_start(u.first_start, start);
+            return;
+        }
+        let drop_at = self.unfinished.iter().position(Option::is_none)
+            .unwrap_or(COMP_UNFINISHED - 1);
+        self.unfinished[..=drop_at].rotate_right(1);
+        self.unfinished[0] = Some(UnfinishedCompRecord { at, first_start: start });
+    }
+
+    fn take_unfinished(&mut self, at: usize) -> Option<UnfinishedCompRecord> {
+        for slot in &mut self.unfinished {
+            if slot.is_some_and(|u| u.at == at) {
+                return slot.take();
+            }
+        }
+        None
+    }
+
+    pub(crate) fn fold_step(
+        &mut self,
+        mut read_record: impl FnMut(usize) -> (u64, u64, u64),
+        mut on_complete: impl FnMut(u64, u64, u64),
+    ) {
+        let cap = self.seen.len();
+        if cap == 0 {
+            return;
+        }
+        for i in 0..COMP_UNFINISHED {
+            let Some(u) = self.unfinished[i] else { continue; };
+            let (control, start, end) = read_record(u.at);
+            if control != self.seen[u.at] {
+                self.unfinished[i] = None;
+            } else if start != 0 && end >= start {
+                self.unfinished[i] = None;
+                let earliest = crate::fence::merge_earliest_start(u.first_start, start);
+                on_complete(control, earliest, end);
+            } else if start != 0 {
+                self.unfinished[i] = Some(UnfinishedCompRecord {
+                    at: u.at,
+                    first_start: crate::fence::merge_earliest_start(u.first_start, start),
+                });
+            }
+        }
+        for _ in 0..cap {
+            let at = self.next;
+            let (control, start, end) = read_record(at);
+            if control == self.seen[at] { break; }
+            self.seen[at] = control;
+            self.next = (at + 1) % cap;
+            self.take_unfinished(at);
+            if control == 0 { continue; }
+            if start == 0 || end < start {
+                self.read_again(at, start);
+            } else {
+                on_complete(control, start, end);
+            }
+        }
+    }
+
+    pub(crate) fn resync(
+        &mut self,
+        mut read_record: impl FnMut(usize) -> (u64, u64, u64),
+        mut on_complete: impl FnMut(u64, u64, u64),
+    ) {
+        let cap = self.seen.len();
+        if cap == 0 {
+            return;
+        }
+        let mut newest: Option<(usize, u64)> = None;
+        for at in 0..cap {
+            let (control, start, end) = read_record(at);
+            let old_seen = self.seen[at];
+            self.seen[at] = control;
+            if control != old_seen {
+                self.take_unfinished(at);
+            }
+            if control == 0 { continue; }
+            if newest.is_none_or(|(_, latest)| end > latest) { newest = Some((at, end)); }
+            if start != 0 && end >= start {
+                let first_start = self.take_unfinished(at).map_or(0, |u| u.first_start);
+                let earliest = crate::fence::merge_earliest_start(first_start, start);
+                on_complete(control, earliest, end);
+            } else {
+                self.read_again(at, start);
+            }
+        }
+        self.next = newest.map_or(0, |(at, _)| (at + 1) % cap);
     }
 }
 
@@ -534,6 +638,40 @@ pub(crate) unsafe fn take_event(
     unsafe { core::ptr::write_volatile(consumer, cons.to_le()) };
     shim::dsb_sy();
     Some((tag, words))
+}
+
+#[inline]
+pub(crate) fn any_active_slot_in_flight_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+    mut clear_idle: impl FnMut(u32, &StampSlot),
+) -> bool {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    for idx in active.snapshot().iter() {
+        let Some(ent) = slots.get(idx).and_then(Option::as_ref) else {
+            active.clear(idx as u32);
+            continue;
+        };
+        if ent.slot.in_flight() > 0 {
+            if (ignore_mask & (1u128 << idx)) == 0 {
+                return true;
+            }
+            continue;
+        }
+        clear_idle(idx as u32, &ent.slot);
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn slots_work_left_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+) -> (usize, usize) {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    active.snapshot().iter()
+        .filter(|&idx| (ignore_mask & (1u128 << idx)) == 0)
+        .filter_map(|idx| slots.get(idx).and_then(Option::as_ref))
+        .map(|ent| ent.slot.in_flight()).filter(|&n| n > 0)
+        .fold((0, 0), |(jobs, queues), n| (jobs + n, queues + 1))
 }
 
 impl Firmware {
@@ -618,18 +756,22 @@ impl Firmware {
     }
 
     #[inline]
-    pub(super) fn any_active_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
-        for idx in self.active_slots.snapshot().iter() {
-            let Some(ent) = slots[idx].as_ref() else {
-                self.active_slots.clear(idx as u32);
-                continue;
-            };
-            if ent.slot.in_flight() > 0 {
-                return true;
-            }
-            self.clear_slot_if_idle(idx as u32, &ent.slot);
-        }
-        false
+    pub(super) fn any_active_in_flight_locked_except(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], ignore_mask: u128,
+    ) -> bool {
+        any_active_slot_in_flight_except(
+            &self.active_slots,
+            slots.as_slice(),
+            ignore_mask,
+            |ev, slot| self.clear_slot_if_idle(ev, slot),
+        )
+    }
+
+    #[inline]
+    pub(super) fn any_active_in_flight_locked(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize],
+    ) -> bool {
+        self.any_active_in_flight_locked_except(slots, 0)
     }
 
     #[inline]
@@ -1170,26 +1312,10 @@ impl Firmware {
         if scan.seen.len() != COMP_RECORDS { return; }
         let slots = self.slots.lock();
         core::sync::atomic::fence(Ordering::Acquire);
-        for i in 0..COMP_UNFINISHED {
-            let Some(at) = scan.unfinished[i] else { continue; };
-            let (control, start, end) = Self::compute_record(ring, at);
-            if control != scan.seen[at] {
-                scan.unfinished[i] = None;
-            } else if start != 0 && end != 0 {
-                scan.unfinished[i] = None;
-                Self::hand_compute_record(&slots[..], control, start, end);
-            }
-        }
-        for _ in 0..COMP_RECORDS {
-            let at = scan.next;
-            let (control, start, end) = Self::compute_record(ring, at);
-            if control == scan.seen[at] { break; }
-            scan.seen[at] = control;
-            scan.next = (at + 1) % COMP_RECORDS;
-            if start == 0 || end == 0 {
-                scan.read_again(at);
-            } else { Self::hand_compute_record(&slots[..], control, start, end); }
-        }
+        scan.fold_step(
+            |at| Self::compute_record(ring, at),
+            |control, start, end| Self::hand_compute_record(&slots[..], control, start, end),
+        );
         let missing = events.iter().enumerate().any(|(w, &mask)| {
             (0..32).filter(|b| mask & (1 << b) != 0).any(|b| {
                 slots.get(w * 32 + b).and_then(Option::as_ref).is_some_and(|ent| {
@@ -1203,17 +1329,10 @@ impl Firmware {
         if !missing || now.wrapping_sub(scan.resynced_at) < shim::timer_freq() / 10 { return; }
         scan.resynced_at = now;
         core::sync::atomic::fence(Ordering::Acquire);
-        let mut newest: Option<(usize, u64)> = None;
-        for at in 0..COMP_RECORDS {
-            let (control, start, end) = Self::compute_record(ring, at);
-            scan.seen[at] = control;
-            if control == 0 { continue; }
-            if newest.is_none_or(|(_, latest)| end > latest) { newest = Some((at, end)); }
-            if start != 0 && end != 0 {
-                Self::hand_compute_record(&slots[..], control, start, end);
-            } else { scan.read_again(at); }
-        }
-        scan.next = newest.map_or(0, |(at, _)| (at + 1) % COMP_RECORDS);
+        scan.resync(
+            |at| Self::compute_record(ring, at),
+            |control, start, end| Self::hand_compute_record(&slots[..], control, start, end),
+        );
     }
 
     fn compute_record(ring: *mut u8, at: usize) -> (u64, u64, u64) {
@@ -1228,9 +1347,7 @@ impl Firmware {
     }
 
     fn hand_compute_record(slots: &[Option<SlotEntry>], control: u64, start: u64, end: u64) {
-        let qid = ((control >> 9) & 0x7f) as usize;
-        let kick =
-            (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
+        let (qid, kick) = decode_compute_record_control(control);
         if let Some(ent) = slots.get(qid).and_then(Option::as_ref) {
             ent.slot.note_compute_record(kick, start, end);
         }
@@ -1336,7 +1453,11 @@ impl Firmware {
     }
 
     pub(super) fn any_work_in_flight(&self) -> bool {
+        self.any_work_in_flight_except(0)
+    }
+
+    pub(super) fn any_work_in_flight_except(&self, ignore_mask: u128) -> bool {
         let slots = self.slots.lock();
-        self.any_active_in_flight_locked(&slots)
+        self.any_active_in_flight_locked_except(&slots, ignore_mask)
     }
 }

@@ -724,12 +724,36 @@ pub(crate) fn gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVma
     drop(unsafe { KBox::from_raw(map_ptr) });
 }
 
+/// Returns `(pages_bounded_reclaim, mapping gfp mask)` of a shmem GEM object, for tracing a
+/// failed restore. Takes the object's reservation lock.
+pub(crate) fn gem_reclaim_state(obj: *mut bindings::drm_gem_object) -> (bool, u32) {
+    if obj.is_null() {
+        return (false, 0);
+    }
+    // SAFETY: `obj` is a live shmem GEM object owned by the caller, so it is the `base` of a
+    // `drm_gem_shmem_object`. Its reservation lock, which cannot fail without an acquire context,
+    // is held across the reads of the reclaim flag and the mapping's gfp mask.
+    unsafe {
+        let shmem = kernel::container_of!(obj, bindings::drm_gem_shmem_object, base);
+        bindings::dma_resv_lock((*obj).resv, core::ptr::null_mut());
+        let bounded = (*shmem).pages_bounded_reclaim;
+        let filp = (*obj).filp;
+        let gfp = if filp.is_null() || (*filp).f_mapping.is_null() {
+            0
+        } else {
+            (*(*filp).f_mapping).gfp_mask
+        };
+        bindings::dma_resv_unlock((*obj).resv);
+        (bounded, gfp)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // System RAM queries and memory cgroup helpers
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub(crate) fn available_bytes() -> u64 {
+fn available_bytes() -> u64 {
     // SAFETY: `si_mem_available()` reads global VM availability counters with no preconditions.
     let avail: c_long = unsafe { bindings::si_mem_available() };
     (avail.max(0) as u64) << bindings::PAGE_SHIFT
@@ -780,16 +804,22 @@ fn global_node_page_state_pages(item: bindings::node_stat_item) -> u64 {
     x as c_ulong as u64
 }
 
+/// Free swap in bytes (`get_nr_swap_pages()`): one relaxed load, 0 without `CONFIG_SWAP`.
 #[inline]
-pub(crate) fn mem_headroom() -> crate::gem::MemHeadroom {
-    let avail = available_bytes();
+pub(crate) fn swap_free_bytes() -> u64 {
     #[cfg(CONFIG_SWAP)]
     // SAFETY: `nr_swap_pages` is an exported global `atomic_long_t` (`mm/swapfile.c`) whenever
     // `CONFIG_SWAP` is enabled.
     let swap_pages = unsafe { read_atomic_long(&raw mut nr_swap_pages) };
     #[cfg(not(CONFIG_SWAP))]
     let swap_pages: isize = 0;
-    let swap_free = (swap_pages.max(0) as u64) << bindings::PAGE_SHIFT;
+    (swap_pages.max(0) as u64) << bindings::PAGE_SHIFT
+}
+
+#[inline]
+pub(crate) fn mem_headroom() -> crate::gem::MemHeadroom {
+    let avail = available_bytes();
+    let swap_free = swap_free_bytes();
     let anon_pages = global_node_page_state_pages(bindings::node_stat_item_NR_ACTIVE_ANON)
         .wrapping_add(global_node_page_state_pages(
             bindings::node_stat_item_NR_INACTIVE_ANON,

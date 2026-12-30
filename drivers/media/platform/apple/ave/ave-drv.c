@@ -1698,6 +1698,67 @@ static void ave_suspend_after_recovery_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
 }
 
+/* Give @ctx a session with one frame in the firmware. */
+static void ave_suspend_test_session(struct kunit *test, struct ave_dev *ave,
+				     struct ave_ctx *ctx, struct v4l2_m2m_ctx *m2m_ctx,
+				     unsigned int idx)
+{
+	ctx->sess = kunit_kzalloc(test, sizeof(*ctx->sess), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->sess);
+	ctx->ave = ave;
+	ctx->fh.m2m_ctx = m2m_ctx;
+	INIT_DELAYED_WORK(&ctx->poll_work, NULL);
+	ctx->sess->client = idx + 1;
+	ctx->sess->p.slots = 3;
+	ctx->sess->slot[0].busy = true;
+	ctx->sess->busy = 1;
+	ave->sessions[idx] = ctx;
+	ave_usage_session_begin(&ave->usage);
+}
+
+/*
+ * A client may wait for the frames it sent before it queues anything else.
+ * Those the firmware answered on the way into sleep must reach it after resume.
+ */
+static void ave_suspend_delivers_answered_frames_test(struct kunit *test)
+{
+	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, true);
+	struct ave_ctx *ctx;
+
+	ctx = kunit_kcalloc(test, 2, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	t->ave.layout = &ave_layout_9003_78_0;
+	ave_usage_init(&t->ave.usage);
+	ave_suspend_test_session(test, &t->ave, &ctx[0], t->enc_ctx, 0);
+	ave_suspend_test_session(test, &t->ave, &ctx[1], t->mctf_ctx, 1);
+
+	/* What the drain does when the answers come in. */
+	mutex_lock(&t->ave.hw_lock);
+	for (unsigned int i = 0; i < 2; i++) {
+		struct ave_reply reply = {
+			.client = ctx[i].sess->client,
+			.subtype = t->ave.layout->process_subtype,
+			.bytes = 0x50,
+		};
+
+		ave_sess_reply(&t->ave, &reply);
+		KUNIT_EXPECT_EQ(test, atomic_read(&ctx[i].ready), 1);
+	}
+	mutex_unlock(&t->ave.hw_lock);
+	t->enc_ready = true;
+	t->mctf_ready = true;
+
+	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), 0);
+	KUNIT_EXPECT_NULL(test, t->ave.sessions[0]);
+	KUNIT_EXPECT_NULL(test, t->ave.sessions[1]);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 0U);
+	KUNIT_EXPECT_EQ(test, t->mctf_runs, 0U);
+
+	KUNIT_ASSERT_EQ(test, ave_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
+	KUNIT_EXPECT_EQ(test, t->mctf_runs, 1U);
+}
+
 static void ave_test_free_page(void *page)
 {
 	free_page((unsigned long)page);
@@ -1815,6 +1876,7 @@ static struct kunit_case ave_suspend_test_cases[] = {
 	KUNIT_CASE(ave_suspend_failure_resumes_mctf_test),
 	KUNIT_CASE(ave_suspend_without_mctf_test),
 	KUNIT_CASE(ave_suspend_after_recovery_test),
+	KUNIT_CASE(ave_suspend_delivers_answered_frames_test),
 	KUNIT_CASE(ave_inert_bind_lifecycle_test),
 	KUNIT_CASE(ave_fw_probe_missing_and_resource_err_test),
 	KUNIT_CASE(ave_attrs_visible_when_active_test),

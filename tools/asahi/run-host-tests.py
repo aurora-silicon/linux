@@ -896,7 +896,13 @@ ASAHI_TESTS = {
     'brcmf-pcie-wowl-dt-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('deep-hot-any-irq', 'deep-hot-kept'), out()),
     'brcmf-pcie-reset-irq-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('remove-irq-after-reset', 'reset-irq-after-reset', 'remove-reset-after-detach'), out()),
+        + mutations('--mutation', ('remove-irq-after-reset', 'reset-irq-after-reset',
+                                   'remove-reset-after-detach', 'remove-no-passive',
+                                   'remove-no-srpwr-release', 'reset-no-pre-passive',
+                                   'reset-no-passive', 'setup-no-retry',
+                                   'setup-retry-absent', 'setup-retry-enomem',
+                                   'remove-no-fw-wait', 'setup-unbind-before-done',
+                                   'reset-no-unbinding-check'), out()),
     'brcmf-ps-nap-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('down-disarms', 'work-unlocked-gate', 'resume-no-write',
                                    'stop-after-teardown'), out()),
@@ -988,6 +994,7 @@ ASAHI_TESTS = {
     'cio-wake-restart-tests.py': [(out('--output'), PASS)],
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
+    'centauri-wifi-register-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-arena-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
@@ -1024,6 +1031,9 @@ ASAHI_TESTS = {
                                      'skip-remove-mailbox-off',
                                      'skip-remove-shutdown',
                                      'admit-after-suspend-double-fail',
+                                     'latch-suspend-error',
+                                     'keep-crashed-firmware',
+                                     'skip-suspend-restart',
                                      'ignore-hib-off',
                                      'free-v9-shmem-ignores-hib-off'), out())
         + [(out() + ['--ref', 'a8d2f37caf8953f54470eb4d54bfb21e903846d3'], KILL)],
@@ -1151,6 +1161,7 @@ ASAHI_TESTS = {
                                    'ignore-overlap-flag', 'pick-dependent-render',
                                    'keep-recheck-on-stop', 'keep-pmp-floor-on-failure'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    'g15-cluster-layout-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -1268,6 +1279,9 @@ ASAHI_TESTS = {
                                    'failed-unnoted', 'succeeded-noted', 'signalled-kept',
                                    'owner-keeps-failures'), []),
     'g17-compute-deadline-tests.py': [([], PASS)],
+    'g17-post-pub-alloc-tests.py': [([], PASS)]
+        + mutations('--mutation', ('vacate-uses-gfp-kernel', 'clear-drops-capacity',
+                                   'published-sources-grows-out'), []),
     'g17-compute-growth-deadline-tests.py': [([], PASS)],
     'g17-render-template-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip_ta_vdm_patch',

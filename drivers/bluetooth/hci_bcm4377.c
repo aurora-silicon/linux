@@ -4741,6 +4741,7 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_le_coded = true,
 		.broken_le_ext_adv_report_phy = true,
 		.supports_periph_sleep = true,
+		.pci_d3_sleep = true,
 		.send_calibration = bcm4387_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},

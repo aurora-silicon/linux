@@ -198,6 +198,11 @@ struct apple_smc {
 	struct apple_rtkit_shmem shmem;
 
 	unsigned int msg_id;
+	/*
+	 * The last command timed out and still owns the shared buffer, until the reply to it or to
+	 * a later one: the SMC works through them in order. Protected by @mutex.
+	 */
+	bool reply_late;
 
 	bool atomic_mode;
 	bool atomic_pending;

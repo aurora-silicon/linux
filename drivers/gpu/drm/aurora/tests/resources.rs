@@ -485,10 +485,10 @@ mod suite {
         let ts_node = ok!(fence::TsDropNode::new(KVec::new()));
         let ticks = [0u64; 2];
         // Mismatched stamp leaves timestamps unattached and returned to caller.
-        let ret = slot.set_submit_meta(s1, 0x111, true, true, ticks.as_ptr(), Some(ts_node));
+        let ret = slot.set_submit_meta(s1, None, 0x111, true, true, ticks.as_ptr(), Some(ts_node));
         checks!(ret.is_some(), !slot.host_timestamps_pending(), !slot.traversal_running());
         // Matching head stamp attaches timestamps, kick, ray, and ticks in one lock.
-        checks!(slot.set_submit_meta(s2, 0x222, true, true, ticks.as_ptr(), ret).is_none());
+        checks!(slot.set_submit_meta(s2, None, 0x222, true, true, ticks.as_ptr(), ret).is_none());
         checks!(slot.host_timestamps_pending(), slot.traversal_running());
 
         let (pf1, ps1) = ok!(prod_slot.push(true));
@@ -1296,6 +1296,154 @@ mod suite {
             action(Some(reserved_listed), q44 | 1u128, 0) => Act::RefuseHold,
             action(Some(no_qids), q44, 0) => Act::RefuseHold,
             action(None, q44, 0) => Act::RefuseHold,
+        );
+    }
+
+    #[test]
+    fn test_stage_a_post_stop_sksm_quarantine_reclaim() {
+        use file::QuotaKind::{Queue, SksmRenderGraph, SksmSecondGraph};
+        use fw::{reclaim_ready, QuarantineWaiting};
+        use kernel::sync::new_mutex;
+        use queue::{quarantine_exit, QuarantineExit};
+        use sleep::StageAQuiescence as Q;
+
+        struct FakeGraph {
+            held_until_stop: bool,
+            items_consumed: bool,
+            _claim: Option<file::QuotaClaim>,
+        }
+
+        let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+        let quota = ok!(file::FileQuota::new(spec));
+        let waiting = QuarantineWaiting::new();
+        let mut held_comp = 0u32;
+        let mut held_render = 0u32;
+
+        let comp_box: KBox<[Option<FakeGraph>; 4]> =
+            ok!(KBox::new([None, None, None, None], GFP_KERNEL));
+        let rend_box: KBox<[Option<FakeGraph>; 4]> =
+            ok!(KBox::new([None, None, None, None], GFP_KERNEL));
+        let comp_q = ok!(kernel::sync::Arc::pin_init(new_mutex!(comp_box), GFP_KERNEL));
+        let rend_q = ok!(kernel::sync::Arc::pin_init(new_mutex!(rend_box), GFP_KERNEL));
+
+        /* Two compute graphs: one still waiting (`held_until_stop = false`) and one already held
+         * (`held_until_stop = true`). Two render graphs (including a quarantined second graph) in
+         * the same mixed states. All have unread items (`items_consumed = false`). */
+        let c0 = ok!(quota.claim(Queue));
+        let c1 = ok!(quota.claim(Queue));
+        let r0 = ok!(quota.claim(SksmRenderGraph)).quarantined();
+        let r1 = ok!(quota.claim(SksmSecondGraph)).quarantined();
+        eqs!(
+            quota.held(Queue) => 2,
+            quota.held(SksmRenderGraph) => 2,
+            quota.held(SksmSecondGraph) => 0,
+        );
+
+        {
+            let mut cq = comp_q.lock();
+            waiting.entered(false);
+            cq[0] = Some(FakeGraph { held_until_stop: false, items_consumed: false, _claim: Some(c0) });
+            waiting.entered(false);
+            let mut g1 = FakeGraph { held_until_stop: false, items_consumed: false, _claim: Some(c1) };
+            checks!(waiting.hold(&mut g1.held_until_stop));
+            held_comp += 1;
+            cq[1] = Some(g1);
+        }
+        {
+            let mut rq = rend_q.lock();
+            waiting.entered(false);
+            rq[0] = Some(FakeGraph { held_until_stop: false, items_consumed: false, _claim: Some(r0) });
+            waiting.entered(false);
+            let mut g1 = FakeGraph { held_until_stop: false, items_consumed: false, _claim: Some(r1) };
+            checks!(waiting.hold(&mut g1.held_until_stop));
+            held_render += 1;
+            rq[1] = Some(g1);
+        }
+        checks!(waiting.sweep_due());
+        eqs!(held_comp => 1, held_render => 1);
+
+        /* Pre-stop quiescence allows deep sleep once all quarantined SKSM graphs are settled. */
+        let pre = Q {
+            quarantined_sksm_comp: 2,
+            quarantined_sksm_render: 2,
+            settled_sksm: 4,
+            healthy: true,
+            ..Q::default()
+        };
+        checks!(pre.is_quiescent_live(), !pre.is_quiescent());
+
+        /* Post-ASC-stop reclaim takes every entry unconditionally via `QuarantineExit::Free`. */
+        let mut freed = 0usize;
+        reclaim_ready(&comp_q, |_| true, |g| {
+            if g.held_until_stop { held_comp -= 1; }
+            waiting.left(g.held_until_stop);
+            eqs!(quarantine_exit(true, || g.items_consumed) => QuarantineExit::Free);
+            drop(g);
+            freed += 1;
+        });
+        reclaim_ready(&rend_q, |_| true, |g| {
+            if g.held_until_stop { held_render -= 1; }
+            waiting.left(g.held_until_stop);
+            eqs!(quarantine_exit(true, || g.items_consumed) => QuarantineExit::Free);
+            drop(g);
+            freed += 1;
+        });
+        eqs!(
+            freed => 4,
+            held_comp => 0,
+            held_render => 0,
+            quota.held(Queue) => 0,
+            quota.held(SksmRenderGraph) => 0,
+        );
+        checks!(
+            !waiting.sweep_due(),
+            comp_q.lock().iter().all(Option::is_none),
+            rend_q.lock().iter().all(Option::is_none),
+        );
+
+        /* Dark-wake re-sleep calling post-stop reclaim a second time is a no-op. */
+        let mut second = 0usize;
+        reclaim_ready(&comp_q, |_| true, |_| second += 1);
+        reclaim_ready(&rend_q, |_| true, |_| second += 1);
+        eqs!(second => 0);
+
+        let post = Q { healthy: true, ..Q::default() };
+        checks!(post.is_quiescent_live(), post.is_quiescent());
+    }
+
+    #[test]
+    fn test_sksm_quarantined_kill_role_and_mutual_hold() {
+        use fw::{
+            quarantined_graph_kill_role as role, sksm_kill_now as kill, KillNow,
+            QuarantinedKillRole::{BlockForeign as Block, IgnoreForForeign as Ignore},
+        };
+
+        /* Only an unsettled, undrained graph NOT waiting in held_kills (i.e. an unkilled active
+         * graph like ray traversal, or a ContextKill already published and awaiting firmware ack)
+         * blocks foreign ContextKill. Already-settled M5 graphs and peers also waiting in
+         * held_kills must not cause a 26 s mutual deadlock. */
+        let (t, f) = (true, false);
+        for (lets_stop, drained, in_held, want) in [
+            (f, f, f, Block),
+            (f, f, t, Ignore),
+            (f, t, f, Ignore),
+            (f, t, t, Ignore),
+            (t, f, f, Ignore),
+            (t, f, t, Ignore),
+            (t, t, f, Ignore),
+            (t, t, t, Ignore),
+        ] {
+            eqs!(role(lets_stop, drained, in_held) => want);
+        }
+
+        /* With mutual held-kill peers and settled M5 graphs excluded (foreign_compute = false,
+         * foreign_render = false), an idle compositor keeping stalled = false must not hold
+         * ContextKill for 26 s; once one kill publishes (moving to BlockForeign while awaiting its
+         * ack), the next held kill briefly waits until that ack arrives. */
+        eqs!(
+            kill(t, f, f, f, f, 0, f, f) => KillNow::Now,
+            kill(f, f, f, f, f, 0, f, f) => KillNow::Now,
+            kill(t, f, t, f, f, 0, f, f) => KillNow::Hold,
         );
     }
 }
