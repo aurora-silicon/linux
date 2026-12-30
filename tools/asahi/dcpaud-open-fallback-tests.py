@@ -42,8 +42,11 @@ MUTATIONS = {
                  '\tif (ret < 0) {\n\t\t/*\n\t\t * No instance answers'),
     # Leave the DMA channel pinned when an open falls back to unplugged.
     'keep-fallback-dma': ('fallback_unplugged:\n\tdcpaud_release_dma(dcpaud);\n'
-                          '\tdcp_audio_dma_put(dcpaud->dcp_dev);\n\thave_dma = false;\n',
+                          '\tdcp_audio_dma_put(dcp_dev);\n\thave_dma = false;\n',
                           'fallback_unplugged:\n'),
+    # Do not cap the void buffer negotiated for an unplugged sink.
+    'no-void-limit': ('\tif (!have_dma) {\n\t\t/* ALSA\'s limit per card',
+                      '\tif (0) {\n\t\t/* ALSA\'s limit per card'),
     # Drop the DCP idle pin release on open failure.
     'drop-put-dma': ('err_put_dma:\n\tdcp_audio_dma_put(dcp_dev);\n',
                      'err_put_dma:\n'),
@@ -163,6 +166,7 @@ typedef unsigned long dma_addr_t;
 #define DMA_MEM_TO_DEV 1
 #define DMA_SLAVE_BUSWIDTH_4_BYTES 4
 #define DCPAUD_PERIODS_MAX 64
+#define DCPAUD_VOID_BUFFER_MAX (32UL * 1024UL * 1024UL)
 #define UNPLUGGED_FORMATS 0x700u
 #define PLUGGED_FORMATS 0x7u
 #define MAX_ALLOC_PER_CARD (32UL * 1024UL * 1024UL)
@@ -446,11 +450,14 @@ int main(void)
 	CHECK(!d.open_unplugged && rules == 3 && dma_inits == 1 && dma_pins == 1 && dma_opens == 1 && !dma_releases && reads == 1);
 	CHECK(sub.managed_buffer_alloc && sub.dma_buffer.dev.type == SNDRV_DMA_TYPE_DEV_IRAM);
 	CHECK(rt.hw.formats == PLUGGED_FORMATS && dcpaud_connection_up(&d) && !d.data_lock.held);
+	CHECK(rt.hw.period_bytes_max == SIZE_MAX && rt.hw.buffer_bytes_max == SIZE_MAX);
 
 	name = "unplugged";
 	CHECK(run(false, -ENODEV, 0, 0, false, false, &d, &rt, &sub) == 0);
 	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && !rules && !reads && !dma_inits && !dma_pins && !dma_opens && !dma_releases);
 	CHECK(rt.hw.formats == UNPLUGGED_FORMATS && !dcpaud_connection_up(&d));
+	CHECK(rt.hw.period_bytes_max == 32UL * 1024UL * 1024UL &&
+	      rt.hw.buffer_bytes_max == 32UL * 1024UL * 1024UL);
 
 	name = "replaced, successor plugged";
 	CHECK(run(true, 0, -EINVAL, 0, true, true, &d, &rt, &sub) == 0);
@@ -481,6 +488,8 @@ int main(void)
 	name = "service gone";
 	CHECK(run(true, 0, -ENODEV, 0, false, false, &d, &rt, &sub) == 0);
 	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && !rules && rt.hw.formats == UNPLUGGED_FORMATS);
+	CHECK(rt.hw.period_bytes_max == 32UL * 1024UL * 1024UL &&
+	      rt.hw.buffer_bytes_max == 32UL * 1024UL * 1024UL);
 	CHECK(dma_inits == 1 && dma_releases == 1 && !dma_pins && !dma_opens && !rt.private_data);
 	/* hw_free and native start test only this: the sink is not this open's */
 	CHECK(!dcpaud_connection_up(&d) && !d.data_lock.held);
