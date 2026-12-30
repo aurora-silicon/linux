@@ -631,6 +631,12 @@ struct apple_dcp_hw_data {
 	 */
 	bool afk_adopt_endpoints;
 	/*
+	 * iBoot leaves the processor asleep, and a boot stage that lit a display
+	 * may have woken it: probe sets @afk_adopt_endpoints for the one that was
+	 * left running (dcp_rtkit_left_running()).
+	 */
+	bool loader_may_start_rtkit;
+	/*
 	 * AFK services are matched by the name in their announcement; the
 	 * properties after it are not parsed (afk_recv_handle_init()).
 	 */
