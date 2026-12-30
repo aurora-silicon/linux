@@ -242,15 +242,17 @@ static bool centauri_recover_from_rom(const struct centauri *c, u32 stage)
 static int centauri_recover(struct centauri *c)
 {
 	struct device *dev = &c->pdev->dev;
-	u32 stage = readl(c->bar + 0x8000);
-	bool from_rom = centauri_recover_from_rom(c, stage);
 	struct pci_dev *beta;
 	int ret, reset_ret, i;
+	bool from_rom;
+	u32 stage;
 
 	if (!c->warm_reset)
 		return -EOPNOTSUPP;
 	if (!c->link_ready || PCI_FUNC(c->pdev->devfn))
 		return -EBUSY;
+	stage = readl(c->bar + 0x8000);
+	from_rom = centauri_recover_from_rom(c, stage);
 	dev_info(dev, "recovery: stage %#x, releasing the firmware's buffers\n", stage);
 	centauri_save_crash(c);
 	beta = pci_get_slot(c->pdev->bus, PCI_DEVFN(PCI_SLOT(c->pdev->devfn), 2));
@@ -893,6 +895,9 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 	c->bar = pcim_iomap_table(pdev)[0];
+	/* A bind by hand can find the N1 in its ROM: no BAR read of function 1 then */
+	if (!pci_device_is_present(pdev))
+		return -ENODEV;
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(40));
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "40-bit DMA unavailable\n");
