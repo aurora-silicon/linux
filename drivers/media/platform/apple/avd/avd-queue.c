@@ -849,6 +849,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 	goto unlock;
  fail:
+	ctx->frame_refused = true;
 	/* Failed preparation still transfers its buffers before retirement. */
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	f->status = ret;
@@ -866,6 +867,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	avd_pm_queue_changed(avd);
  fail_finish:
+	ctx->frame_refused = true;
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	/* Complete the request's controls too, or its fd never signals. */
 	if (src && src->vb2_buf.req_obj.req)

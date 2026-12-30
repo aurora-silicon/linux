@@ -243,7 +243,7 @@ struct format { unsigned int fourcc; const struct avd_codec_frame_ops *frame_ops
 struct avd_ctx {
  struct avd_dev *dev; struct { struct fake_m2m *m2m_ctx; } fh;
  const struct format *coded_fmt_desc; struct work_struct submit_work;
- bool draining,broken; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
+ bool draining,broken,frame_refused; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
  bool session_started; u64 session_generation;
  u64 fence_context, fence_seqno;
  u32 width,height;
@@ -870,8 +870,10 @@ int main(void) {
  assert(!running&&!src[4].done&&!dst[3].done&&!dst[3].is_held);
  complete(&d,&c[0],0);assert(src[4].done&&dst[3].done);
  /* Final-slice prepare failures detach early and retire buffers with error. */
- dst[5].vb2_buf.h264_intra=true;
+ dst[5].vb2_buf.h264_intra=true;assert(!c[0].frame_refused);
  prepare_result=-EINVAL;m[0].src=&src[5];m[0].dst=&dst[5];submit(&c[0]);
+ /* The codec learns of it with the next frame, which can come before retirement. */
+ assert(c[0].frame_refused&&!c[1].frame_refused);c[0].frame_refused=false;
  assert(!running&&!src[5].done&&!dst[5].done);avd_retire(&d);
  assert(src[5].done&&dst[5].done&&!dst[5].vb2_buf.h264_intra);
  c[0].broken=false;prepare_result=0;
@@ -991,13 +993,14 @@ int main(void) {
  complete(&d,&c[1],0);complete(&d,&c[0],0);complete(&d,&c[0],0);
  assert(!running&&!d.inflight&&!pm_refs&&!raw_finishes);
  /* Rest rejects new frames without taking PM refs or waking hardware. */
- d.rest_until=jiffies+100;unsigned int old_wakes=wakes;
+ d.rest_until=jiffies+100;unsigned int old_wakes=wakes;c[0].frame_refused=false;
  m[0].src=&src[17];m[0].dst=&dst[17];submit(&c[0]);
  assert(!running&&!d.inflight&&!pm_refs&&wakes==old_wakes&&src[17].done&&dst[17].done);
+ assert(c[0].frame_refused);c[0].frame_refused=false;
  jiffies=d.rest_until;d.storm_count=3;c[0].broken=false;
  m[0].src=&src[18];m[0].dst=&dst[18];submit(&c[0]);
  assert(!running&&wakes==old_wakes+1&&irq_enables==1&&!d.rest_until&&!d.storm_count);
- complete(&d,&c[0],0);assert(!pm_refs);
+ complete(&d,&c[0],0);assert(!pm_refs&&!c[0].frame_refused);
  /* Perf floor hooks stay silent without perf_ops and track streams when enabled. */
  assert(!perf_starts&&perf_idles);
  {
