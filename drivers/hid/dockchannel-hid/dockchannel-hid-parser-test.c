@@ -1393,6 +1393,116 @@ static void dchid_ring_ratelimit_and_exhaustion_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, __ratelimit(&dchid->ring_rec.err_rl));
 }
 
+/*
+ * Five or more consecutive bad frames must not permanently wedge rings that
+ * cannot schedule an async ring reset (SCMMailbox, suspended DockChannel, or
+ * exhausted recovery attempts): once the resync rate-limit interval clears (or
+ * sleep arms ring_resync), a subsequent valid frame must be delivered.
+ */
+static void dchid_ring_no_wedge_without_reset_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct dchid_test_ack_frame frame;
+	u32 *indices;
+	u32 pos;
+	int mode, i;
+
+	dchid_test_fill_ack(&frame, iface->tx_seq);
+
+	for (mode = 0; mode < 3; mode++) {
+		dchid_test_ring(test, 0, 0);
+		indices = dchid->ring;
+		memset(&dchid->ring_rec, 0, sizeof(dchid->ring_rec));
+		dchid_ring_rec_init(&dchid->ring_rec);
+		dchid->use_scm_mailbox = (mode == 0);
+		dchid->suspended = (mode == 1);
+		if (mode == 2) {
+			dchid->ring_rec.recover_attempts = DCHID_RING_RECOVER_MAX;
+			dchid->ring_rec.recover_exhausted = true;
+		}
+		pos = 0;
+
+		/* Exceed both resync burst (4) and recovery threshold (4). */
+		for (i = 0; i < DCHID_RING_RECOVER_THRESHOLD + 2; i++) {
+			((u8 *)dchid->ring + DCHID_RING_HEADER_SIZE)[pos] = 0;
+			pos += 16;
+			indices[0] = pos;
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true);
+		}
+		KUNIT_EXPECT_GT(test, dchid->ring_rec.consec_fails,
+				(unsigned int)DCHID_RING_RECOVER_THRESHOLD);
+
+		/* Simulate rate-limit window expiry and append a valid frame. */
+		dchid_ring_rec_init(&dchid->ring_rec);
+		reinit_completion(&iface->out_complete);
+		iface->out_report = 0x10;
+		dchid_test_ring_write(dchid->ring, dchid->ring_size, pos,
+				      &frame, sizeof(frame));
+		pos += sizeof(frame);
+		indices[0] = pos;
+
+		KUNIT_EXPECT_EQ(test,
+				dchid_drain_ring_recover(dchid, dchid->ring,
+							 dchid->ring_size,
+							 &dchid->ring_read,
+							 &dchid->ring_rec, true),
+				0);
+		KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+		KUNIT_EXPECT_EQ(test, dchid->ring_rec.consec_fails, 0U);
+	}
+	dchid->use_scm_mailbox = false;
+	dchid->suspended = false;
+}
+
+/*
+ * Entering sleep or restoring from hibernation resets recovery exhaustion so a
+ * subsequent wake with ring_resync armed can recover immediately.
+ */
+static void dchid_ring_sleep_resets_recovery_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct dchid_test_ack_frame frame;
+	u32 *indices;
+
+	dchid_test_ring(test, 0, 0);
+	indices = dchid->ring;
+	dchid_test_fill_ack(&frame, iface->tx_seq);
+
+	dchid->ring_rec.consec_fails = DCHID_RING_RECOVER_THRESHOLD + 5;
+	dchid->ring_rec.recover_attempts = DCHID_RING_RECOVER_MAX;
+	dchid->ring_rec.recover_exhausted = true;
+
+	/* Mirror dockchannel_hid_suspend()/restore() counter reset + armed resync. */
+	dchid_ring_rec_reset(&dchid->ring_rec);
+	WRITE_ONCE(dchid->ring_resync, true);
+
+	KUNIT_EXPECT_EQ(test, dchid->ring_rec.consec_fails, 0U);
+	KUNIT_EXPECT_EQ(test, dchid->ring_rec.recover_attempts, 0U);
+	KUNIT_EXPECT_FALSE(test, dchid->ring_rec.recover_exhausted);
+
+	/* Corrupt prefix followed by a valid wake frame recovers cleanly. */
+	((u8 *)dchid->ring + DCHID_RING_HEADER_SIZE)[0] = 0;
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, 16,
+			      &frame, sizeof(frame));
+	indices[0] = 16 + sizeof(frame);
+	reinit_completion(&iface->out_complete);
+	iface->out_report = 0x10;
+
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dchid->ring_resync));
+}
+
 static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_unaligned_checksum_test),
 	KUNIT_CASE(dchid_short_ack_test),
@@ -1429,6 +1539,8 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_ring_oversize_frame_eproto_test),
 	KUNIT_CASE(dchid_ring_invalid_producer_escalates_test),
 	KUNIT_CASE(dchid_ring_ratelimit_and_exhaustion_test),
+	KUNIT_CASE(dchid_ring_no_wedge_without_reset_test),
+	KUNIT_CASE(dchid_ring_sleep_resets_recovery_test),
 	{}
 };
 

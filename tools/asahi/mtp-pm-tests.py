@@ -178,7 +178,18 @@ struct dchid_iface { struct hid_device *hid; const char *name; void *wq;
     struct work_struct restart_work; struct completion ready; bool off_for_sleep;
     bool own_lines_fw; unsigned power_offs; int power_off_error; };
 struct device;
+struct dchid_ring_rec { u32 consec_fails, recover_attempts; bool recover_exhausted; };
+static void dchid_ring_rec_reset(struct dchid_ring_rec *rec) {
+    rec->consec_fails = 0;
+    rec->recover_attempts = 0;
+    rec->recover_exhausted = false;
+}
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
 struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep, use_rx_ring, ring_resync, ring_resynced;
+    bool use_scm_mailbox;
+    int rx_ring_lock;
+    struct dchid_ring_rec ring_rec, scm_opp_rec;
     struct device *dev; };
 /* The selection itself (own reset line, host-loaded firmware, ready) is covered
  * by KUnit dchid_restart_after_sleep_selection_test; here it is one flag. */
@@ -458,6 +469,21 @@ int main(void) {
     hibernation = false;
     puts("MTP PM: power-off and restart of kiwi in both sleeps passed");
 #endif
+    /* Exhausted RX ring recovery state is cleared on suspend. */
+    t.use_rx_ring = true;
+    t.use_scm_mailbox = true;
+    t.ring_rec.consec_fails = 5;
+    t.ring_rec.recover_attempts = 3;
+    t.ring_rec.recover_exhausted = true;
+    t.scm_opp_rec.consec_fails = 4;
+    t.scm_opp_rec.recover_attempts = 2;
+    t.scm_opp_rec.recover_exhausted = true;
+    assert(!dockchannel_hid_suspend(&d) && t.suspended);
+    assert(!t.ring_rec.consec_fails && !t.ring_rec.recover_attempts && !t.ring_rec.recover_exhausted);
+    assert(!t.scm_opp_rec.consec_fails && !t.scm_opp_rec.recover_attempts && !t.scm_opp_rec.recover_exhausted);
+    assert(!dockchannel_hid_resume(&d) && !t.suspended);
+    t.use_rx_ring = false;
+    t.use_scm_mailbox = false;
     puts("MTP PM: HID notifications, rollback, all-interface resume, no request while suspended, haptic mode on resume and held enable work passed");
 }
 '''
