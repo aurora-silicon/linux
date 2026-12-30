@@ -2481,7 +2481,7 @@ static void atcphy_test_t8142_device_role(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_HOST, 0), 0);
 	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
 	scoped_guard(mutex, &atcphy->lock)
-		KUNIT_ASSERT_EQ(test, atcphy_park_pipehandler(atcphy, true), 0);
+		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, true), 0);
 	native = readl(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE);
 	KUNIT_ASSERT_NE(test, native & (u32)PIPEHANDLER_NATIVE_RESET, 0U);
 
@@ -2503,7 +2503,7 @@ static void atcphy_test_t8142_device_role(struct kunit *test)
 
 	/* Another Mac on a Thunderbolt cable: the router keeps the lanes. */
 	scoped_guard(mutex, &atcphy->lock)
-		KUNIT_ASSERT_EQ(test, atcphy_park_pipehandler(atcphy, true), 0);
+		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, true), 0);
 	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
 	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB4;
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_DEVICE, 0), 0);
