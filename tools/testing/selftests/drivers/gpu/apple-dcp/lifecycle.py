@@ -1099,6 +1099,160 @@ int main(void)
     return unit + firmware + raw + '\n' + tests
 
 
+def unplug_during_paired_modeset(root):
+    """An unplug during a paired mode set that then fails leaves no give-up.
+
+    dcp_mode_hotplug() defers the unplug to dcp_mode_finish() while a mode set
+    runs, so dcp_peer_give_up() of the failed paired mode set still reads the
+    connector connected. dcp_crtc_modeset() clears the give-up once
+    dcp_mode_finish_left() applied the unplug, decided under its lock, so a
+    display connected right after it does not hide it. A display back before the mode set
+    ended is taken as the same one (an HPD bounce) and keeps the give-up, so a
+    pair whose own link bounces cannot loop. The mode state helpers, the
+    give-up and the clear are the driver's own.
+    """
+    state = (root / 'drivers/gpu/drm/apple/iomfb-state.h').read_text()
+    state = '\n'.join(l for l in state.splitlines() if not l.startswith('#include'))
+    state = state.replace('static inline ', 'static inline __attribute__((unused)) ')
+    funcs = ''
+    for name in ('dcp_peer_give_up', 'dcp_peer_display_left_v27'):
+        func = apple_function(root, name)
+        assert func, name
+        funcs += func
+    iomfb = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
+    modeset = block(iomfb, iomfb.index('static int dcp_crtc_modeset('))
+    finish = modeset.index('dcp_mode_finish_left(&dcp->mode_state')
+    tail = modeset[finish:]
+    assert '&left);' in tail[:200], 'dcp_crtc_modeset takes left from dcp_mode_finish_left()'
+    clear = 'if (left)\n\t\tdcp_peer_display_left_v27(dcp);'
+    assert clear in tail and tail.index(clear) < tail.index('dcp_handle_hotplug_actions(dcp, action);'), \
+        'dcp_crtc_modeset clears a give-up after dcp_mode_finish()'
+    return r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32; typedef uint64_t u64;
+#define BIT(n) (1U << (n))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define xchg(p, v) __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST)
+#define dev_info(...) ((void)0)
+#define dev_warn(...) ((void)0)
+typedef int spinlock_t;
+#define spin_lock_irqsave(l, f) ((void)(l), (void)(f))
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+struct work_struct { int queued; };
+struct workqueue_struct;
+static struct workqueue_struct *system_freezable_wq;
+static bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{ (void)wq; w->queued++; return true; }
+struct apple_connector { bool connected; };
+struct apple_dcp {
+ void *dev;
+ bool peer_fixed, peer_given_up, hdmi_hpd_dropped;
+ struct apple_connector *connector;
+ struct work_struct peer_give_up_wq;
+};
+''' + state + '\n' + funcs + r'''
+static struct apple_connector con;
+static struct apple_dcp dcp;
+/* dcp_crtc_modeset() from dcp_mode_begin() to the clear after dcp_mode_finish(). */
+static void paired_modeset_unplug(int err)
+{
+ struct dcp_mode_state ms = { 0 };
+
+ dcp_mode_begin(&ms);
+ /* The display leaves during it: deferred, then the unplug path's clear. */
+ dcp_mode_hotplug(&ms, false, &con.connected);
+ dcp_peer_display_left_v27(&dcp);
+ assert(con.connected);
+ /* The paired mode set fails with the display gone. */
+ dcp_peer_give_up(&dcp, err);
+ {
+  bool left;
+
+  dcp_mode_finish_left(&ms, false, &con.connected, &left);
+  if (left)
+   dcp_peer_display_left_v27(&dcp);
+ }
+}
+int main(void)
+{
+ con.connected = true;
+ dcp = (struct apple_dcp){ .peer_fixed = true, .connector = &con };
+ paired_modeset_unplug(-EIO);
+ assert(!con.connected);
+ /* The give-up ran while the connector read connected, and is gone with it. */
+ assert(dcp.peer_give_up_wq.queued == 1);
+ assert(!dcp.peer_given_up);
+ /*
+  * Gone and back before the mode set ended: taken as the same display
+  * (an HPD bounce, which a failing pair's link can cause itself), so the
+  * give-up stays and the next mode set does not run the pair again.
+  */
+ con.connected = true;
+ dcp = (struct apple_dcp){ .peer_fixed = true, .connector = &con };
+ {
+  struct dcp_mode_state ms = { 0 };
+
+  dcp_mode_begin(&ms);
+  dcp_mode_hotplug(&ms, false, &con.connected);
+  dcp_peer_display_left_v27(&dcp);
+  dcp_peer_give_up(&dcp, -EIO);
+  dcp_mode_hotplug(&ms, true, &con.connected);
+  {
+   bool left;
+
+   dcp_mode_finish_left(&ms, false, &con.connected, &left);
+   if (left)
+    dcp_peer_display_left_v27(&dcp);
+  }
+  assert(con.connected && dcp.peer_given_up);
+ }
+ /* Still there after a failed paired mode set: the give-up stays. */
+ con.connected = true;
+ dcp = (struct apple_dcp){ .peer_fixed = true, .connector = &con };
+ {
+  struct dcp_mode_state ms = { 0 };
+
+  dcp_mode_begin(&ms);
+  dcp_peer_give_up(&dcp, -EIO);
+  {
+   bool left;
+
+   dcp_mode_finish_left(&ms, false, &con.connected, &left);
+   if (left)
+    dcp_peer_display_left_v27(&dcp);
+  }
+  assert(con.connected && dcp.peer_given_up);
+ }
+ /* A new display connected right after dcp_mode_finish() returned. */
+ con.connected = true;
+ dcp = (struct apple_dcp){ .peer_fixed = true, .connector = &con };
+ {
+  struct dcp_mode_state ms = { 0 };
+  bool left;
+
+  dcp_mode_begin(&ms);
+  dcp_mode_hotplug(&ms, false, &con.connected);
+  dcp_peer_display_left_v27(&dcp);
+  dcp_peer_give_up(&dcp, -EIO);
+  dcp_mode_finish_left(&ms, false, &con.connected, &left);
+  dcp_mode_hotplug(&ms, true, &con.connected);
+  assert(con.connected);
+  if (left)
+   dcp_peer_display_left_v27(&dcp);
+  assert(!dcp.peer_given_up);
+ }
+ puts("unplug during a paired mode set complete");
+ return 0;
+}
+'''
+
+
 def poweroff_replug(root):
     """An old disconnect's CRTC-off must not release a replacement link."""
     poweroff = apple_function(root, 'dcp_poweroff')

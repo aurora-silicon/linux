@@ -120,9 +120,14 @@ dcp_mode_hotplug(struct dcp_mode_state *state, bool connected,
 	return action;
 }
 
+/*
+ * @left, if not NULL: set to whether an unplug deferred during the mode set
+ * was applied here, decided under the lock (a display connected right after
+ * this returns does not hide it).
+ */
 static inline unsigned int
-dcp_mode_finish(struct dcp_mode_state *state, bool completed,
-		bool *connector_connected)
+dcp_mode_finish_left(struct dcp_mode_state *state, bool completed,
+		     bool *connector_connected, bool *left)
 {
 	unsigned long flags;
 	unsigned int action = DCP_HOTPLUG_NONE;
@@ -130,6 +135,8 @@ dcp_mode_finish(struct dcp_mode_state *state, bool completed,
 	spin_lock_irqsave(&state->lock, flags);
 	state->valid = completed && !state->invalidated;
 	state->changing = false;
+	if (left)
+		*left = state->hotplug_pending && !state->connected_pending;
 	if (state->hotplug_pending) {
 		state->hotplug_pending = false;
 		action = dcp_mode_apply_hotplug(state, state->connected_pending,
@@ -142,6 +149,13 @@ dcp_mode_finish(struct dcp_mode_state *state, bool completed,
 		action |= DCP_HOTPLUG_NOTIFY;
 	spin_unlock_irqrestore(&state->lock, flags);
 	return action;
+}
+
+static inline unsigned int
+dcp_mode_finish(struct dcp_mode_state *state, bool completed,
+		bool *connector_connected)
+{
+	return dcp_mode_finish_left(state, completed, connector_connected, NULL);
 }
 
 /*

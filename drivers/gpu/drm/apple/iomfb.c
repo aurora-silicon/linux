@@ -8105,7 +8105,7 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state;
 	unsigned int action;
 	int ret = -EIO;
-	bool modeset, mode_lost;
+	bool modeset, mode_lost, left = false;
 
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed;
@@ -8247,8 +8247,17 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 			dcp_panel_clear_layer0_curve(dcp);
 	}
 
-	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
-				&dcp->connector->connected : NULL);
+	action = dcp_mode_finish_left(&dcp->mode_state, !ret, dcp->connector ?
+				     &dcp->connector->connected : NULL, &left);
+	/*
+	 * An unplug during the mode set reaches the connector only here, after
+	 * a paired mode set that failed with the display gone has given its
+	 * pair up while it still read connected: that display left too. A
+	 * display back before the mode set ended is taken as the same one (an
+	 * HPD bounce, which a failing pair's link can cause) and keeps it.
+	 */
+	if (left)
+		dcp_peer_display_left_v27(dcp);
 	/* A successful mode set makes the CRTC owner of this Type-C session. */
 	if (!ret && dcp_is_typec_output(dcp))
 		dcp_typec_claim(dcp);
