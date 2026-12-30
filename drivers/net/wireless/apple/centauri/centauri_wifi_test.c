@@ -1747,7 +1747,16 @@ static void centauri_late_reply_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->reply_command, 19U | BIT(30));
 }
 
+#include "centauri_stats_test.h"
+#include "centauri_proto_test.h"
+
 static struct kunit_case centauri_wifi_cases[] = {
+	KUNIT_CASE(centauri_stats_noise_test),
+	KUNIT_CASE(centauri_stats_counters_test),
+	KUNIT_CASE(centauri_proto_band_test),
+	KUNIT_CASE(centauri_proto_channel_test),
+	KUNIT_CASE(centauri_proto_rsn_test),
+	KUNIT_CASE(centauri_proto_tlv_test),
 	KUNIT_CASE(centauri_late_reply_test),
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),

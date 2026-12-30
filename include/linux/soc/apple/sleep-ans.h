@@ -49,6 +49,7 @@ bool apple_sleep_managed_ans(void);
 int apple_sleep_managed_gp_return(void __iomem *rc, bool *checked);
 void apple_sleep_atc_state(unsigned int port, void __iomem *reset, bool stopped);
 bool apple_sleep_managed_owner(void);
+void apple_sleep_set_links_ready(bool (*ready)(void));
 int apple_sleep_register_links(struct module *owner, apple_sleep_links_fn run);
 int apple_sleep_defer_rescan(struct pci_dev *bridge, unsigned int functions);
 /* Device PM callbacks only. This does not confer final-stop ownership. */
@@ -76,6 +77,7 @@ static inline int apple_sleep_managed_gp_return(void __iomem *rc, bool *checked)
 }
 static inline void apple_sleep_atc_state(unsigned int port, void __iomem *reset, bool stopped) {}
 static inline bool apple_sleep_managed_owner(void) { return false; }
+static inline void apple_sleep_set_links_ready(bool (*ready)(void)) { }
 static inline int apple_sleep_register_links(struct module *owner, apple_sleep_links_fn run)
 {
 	return -ENODEV;

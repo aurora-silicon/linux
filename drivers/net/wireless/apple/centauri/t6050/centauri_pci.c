@@ -1368,6 +1368,41 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	centauri_t6050_run_rewake(rw, NULL);
 }
 
+static struct centauri_t6050_rewake *centauri_t6050_sleep_owner(void)
+{
+	struct centauri_t6050_rewake *rw;
+
+	lockdep_assert_held(&cen_recovery_lock);
+	if (cen_exiting || !list_is_singular(&cen_recovery_owners))
+		return ERR_PTR(-ENODEV);
+	rw = list_first_entry(&cen_recovery_owners, struct centauri_t6050_rewake, node);
+	if (!rw->control || rw->active || rw->error || !rw->beta || !rw->ops ||
+	    rw->beta_fault || rw->fault_gave_up || work_busy(&rw->fault_work.work) ||
+	    delayed_work_pending(&rw->fault_work) || work_busy(&rw->work))
+		return ERR_PTR(-EBUSY);
+
+	return rw;
+}
+
+static bool centauri_t6050_links_ready(void)
+{
+	struct centauri_t6050_rewake *rw;
+	struct pci_dev *bridge = NULL;
+	bool ready;
+
+	if (!pci_trylock_rescan_remove())
+		return false;
+	scoped_guard(mutex, &cen_recovery_lock) {
+		rw = centauri_t6050_sleep_owner();
+		if (!IS_ERR(rw))
+			bridge = pci_dev_get(rw->bridge);
+	}
+	ready = apple_pcie_radio_peers_ready(bridge);
+	pci_dev_put(bridge);
+	pci_unlock_rescan_remove();
+	return ready;
+}
+
 /* Keep the existing detached-link owner, PM references and recovery path.
  * The suspend task holds the system transition lock. Do not hand the
  * operation to a worker or carry device locks through its callback.
@@ -1379,14 +1414,9 @@ static int centauri_t6050_suspend_links(int (*enter)(void))
 	if (!apple_sleep_managed_owner() || !enter)
 		return -EPERM;
 	scoped_guard(mutex, &cen_recovery_lock) {
-		if (cen_exiting || !list_is_singular(&cen_recovery_owners))
-			return -ENODEV;
-		rw = list_first_entry(&cen_recovery_owners, struct centauri_t6050_rewake, node);
-		if (!rw->control || rw->active || rw->error || !rw->beta || !rw->ops ||
-		    rw->beta_fault || rw->fault_gave_up || work_busy(&rw->fault_work.work) ||
-		    delayed_work_pending(&rw->fault_work) || work_busy(&rw->work))
-			return -EBUSY;
-
+		rw = centauri_t6050_sleep_owner();
+		if (IS_ERR(rw))
+			return PTR_ERR(rw);
 		rw->active = true;
 		rw->work_generation = rw->generation;
 		kref_get(&rw->ref);
@@ -2136,6 +2166,8 @@ static int __init centauri_t6050_init(void)
 		unregister_pm_notifier(&cen_pm_nb);
 		unregister_reboot_notifier(&cen_reboot_nb);
 		destroy_workqueue(cen_rewake_wq);
+	} else {
+		apple_sleep_set_links_ready(centauri_t6050_links_ready);
 	}
 	return ret;
 }
@@ -2145,6 +2177,7 @@ static void __exit centauri_t6050_exit(void)
 {
 	struct centauri_t6050_rewake *rw, *next;
 
+	apple_sleep_set_links_ready(NULL);
 	unregister_pm_notifier(&cen_pm_nb);
 	unregister_reboot_notifier(&cen_reboot_nb);
 	/* Drain before unregister: no worker can race callback data destruction. */

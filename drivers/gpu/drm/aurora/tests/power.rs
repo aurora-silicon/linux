@@ -2341,6 +2341,7 @@ mod suite {
                 profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
                 region_a: mk(&mut reg_a, 0xffff_fc20_0010_0000), fwctl: va(0xffff_fc20_0011_8000),
                 log_buf: empty(), bundle: mk(&mut bundle, 0xffff_fc20_0020_0000),
+                sksm_rings: empty(),
                 priv_cluster: mk(&mut priv_c, 0xffff_fc20_0030_0000), hwdata_b: empty(),
                 policy: mk(&mut policy, 0xffff_fc20_0012_0000), qos: va(0xffff_fc20_0051_0000),
                 zero_page: va(0xffff_fc20_0052_0000), pb_desc: empty(), page_pool_desc: empty(),

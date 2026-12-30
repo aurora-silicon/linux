@@ -144,8 +144,10 @@ struct platform_suspend_ops {
 struct platform_s2idle_ops {
 	/* The outer callback owns preparation through thaw. The inner
 	 * callback may detach devices only after sync and freezing tasks.
+	 * Before starting a transition the outer callback may instead set
+	 * *use_s2idle and return zero to request ordinary suspend-to-idle.
 	 */
-	int (*suspend_mem)(int (*enter)(void));
+	int (*suspend_mem)(int (*enter)(void), bool *use_s2idle);
 	int (*enter_mem)(int (*suspend_devices)(void));
 	int (*begin)(void);
 	int (*prepare)(void);

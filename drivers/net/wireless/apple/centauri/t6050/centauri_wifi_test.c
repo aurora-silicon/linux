@@ -908,7 +908,16 @@ static void centauri_t6050_late_reply_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->reply_command, 19U | BIT(30));
 }
 
+#include "../centauri_stats_test.h"
+#include "../centauri_proto_test.h"
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
+	KUNIT_CASE(centauri_stats_noise_test),
+	KUNIT_CASE(centauri_stats_counters_test),
+	KUNIT_CASE(centauri_proto_band_test),
+	KUNIT_CASE(centauri_proto_channel_test),
+	KUNIT_CASE(centauri_proto_rsn_test),
+	KUNIT_CASE(centauri_proto_tlv_test),
 	KUNIT_CASE(centauri_t6050_late_reply_test),
 	KUNIT_CASE(ps_unicast_policy_test),
 	KUNIT_CASE(ps_invalidate_test),
