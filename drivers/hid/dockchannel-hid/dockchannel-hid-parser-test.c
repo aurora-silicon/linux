@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Included by dockchannel-hid.c to exercise the MTP receive handlers. */
 #include <kunit/device.h>
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 
 static int dchid_parser_test_init(struct kunit *test)
@@ -754,6 +755,89 @@ static void dchid_scm_ring_write_wrap_test(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, data, src + 4, 4);
 }
 
+#ifdef CONFIG_PM_SLEEP
+static int dchid_stub_scm_start(struct platform_device *pdev,
+				struct dockchannel_hid *dchid)
+{
+	return 0;
+}
+
+/*
+ * A key pressed in suspend-to-idle wakes a machine whose MTP uses SCMMailbox.
+ * Only the start of the coprocessor is replaced: the device is probed and
+ * suspended by the driver, and the report arrives with a doorbell.
+ */
+static void dchid_scm_key_wakes_test(struct kunit *test)
+{
+	static const char compatible[] = "apple,t8152-mtp-hid";
+	struct {
+		struct dchid_hdr hdr;
+		struct dchid_subhdr sub;
+		__le64 timestamp;
+		u8 report[8];
+		__le32 checksum;
+	} __packed frame = {
+		.hdr = { .hdr_len = sizeof(frame.hdr), .channel = DCHID_CHANNEL_REPORT_TS,
+			 .length = sizeof(frame) - sizeof(frame.hdr) - sizeof(frame.checksum),
+			 .iface = 1 },
+		.sub = { .flags = FIELD_PREP(FLAGS_GROUP, HID_INPUT_REPORT),
+			 .length = sizeof(frame.report) },
+		.report = { 1, 0, 0, 4 },
+	};
+	struct device_node *np, *keyboard;
+	struct dockchannel_hid *dchid;
+	struct platform_device *pdev;
+	struct property *prop;
+	u32 *ring;
+
+	np = kunit_kcalloc(test, 2, sizeof(*np), GFP_KERNEL);
+	prop = kunit_kzalloc(test, sizeof(*prop), GFP_KERNEL);
+	ring = kunit_kzalloc(test, DCHID_RING_HEADER_SIZE + 2 * sizeof(frame), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	KUNIT_ASSERT_NOT_NULL(test, prop);
+	KUNIT_ASSERT_NOT_NULL(test, ring);
+
+	prop->name = "compatible";
+	prop->value = (void *)compatible;
+	prop->length = sizeof(compatible);
+	keyboard = &np[1];
+	of_node_init(np);
+	of_node_init(keyboard);
+	np->name = "input";
+	np->full_name = "input";
+	np->properties = prop;
+	np->child = keyboard;
+	keyboard->name = "keyboard";
+	keyboard->full_name = "keyboard";
+	keyboard->parent = np;
+
+	kunit_activate_static_stub(test, dchid_scm_start, dchid_stub_scm_start);
+	pdev = kunit_platform_device_alloc(test, "dchid-scm-wake", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	pdev->dev.of_node = of_node_get(np);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	dchid = platform_get_drvdata(pdev);
+	KUNIT_ASSERT_NOT_NULL(test, dchid);
+	KUNIT_ASSERT_NOT_NULL(test, dchid_get_interface(dchid, 1, "keyboard"));
+
+	frame.checksum = cpu_to_le32(U32_MAX - dchid_checksum(&frame, sizeof(frame) - 4));
+	memcpy(ring + 2, &frame, sizeof(frame));
+	ring[0] = sizeof(frame);
+	dchid->ring = ring;
+	dchid->ring_size = DCHID_RING_HEADER_SIZE + 2 * sizeof(frame);
+	dchid->ring_registered = true;
+
+	KUNIT_ASSERT_EQ(test, dockchannel_hid_suspend(&pdev->dev), 0);
+	dchid_scm_recv_msg(dchid, DCHID_SCM_EP, DCHID_SCM_DOORBELL_IMM);
+	KUNIT_EXPECT_EQ(test, ring[1], (u32)sizeof(frame));
+
+	/* What s2idle_loop() checks before it goes back to sleep. */
+	KUNIT_EXPECT_TRUE(test, pm_wakeup_pending());
+	KUNIT_ASSERT_NOT_NULL(test, pdev->dev.power.wakeup);
+	KUNIT_EXPECT_EQ(test, pdev->dev.power.wakeup->event_count, 1UL);
+}
+#endif
+
 static struct {
 	bool fail_header;
 	unsigned int recv_calls;
@@ -911,6 +995,9 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_report_ts_short_packet_test),
 	KUNIT_CASE(dchid_scm_replay_test),
 	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_CASE(dchid_scm_key_wakes_test),
+#endif
 	KUNIT_CASE(dchid_handle_packet_restore_resync_test),
 	{}
 };
@@ -922,3 +1009,5 @@ static struct kunit_suite dchid_parser_suite = {
 };
 
 kunit_test_suite(dchid_parser_suite);
+
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

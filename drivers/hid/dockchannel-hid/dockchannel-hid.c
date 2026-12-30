@@ -2481,6 +2481,8 @@ static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid 
 	struct apple_rtkit *rtk;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dchid_scm_start, pdev, dchid);
+
 	init_completion(&dchid->scm_enabled);
 
 	dchid->asc_base = devm_platform_ioremap_resource_byname(pdev, "asc");
@@ -2857,6 +2859,14 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 			destroy_workqueue(dchid->new_iface_wq);
 			return -EIO;
 		}
+
+		/*
+		 * The mailbox also keeps delivering in suspend-to-idle, so a
+		 * keypress or a trackpad click wakes the system as below.
+		 */
+		ret = devm_device_init_wakeup(dev);
+		if (ret)
+			dev_warn(dev, "Failed to set up wakeup: %d\n", ret);
 
 		platform_set_drvdata(pdev, dchid);
 		ret = dchid_scm_start(pdev, dchid);
