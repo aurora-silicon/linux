@@ -3797,6 +3797,7 @@ impl Tier3Runtime {
         &self,
         qi: usize,
         vm: &Arc<Vm>,
+        usage: &Arc<crate::fence::EngineTime>,
         usc_exec_base: u64,
         decoded: &DecodedCmd,
         ts_node: &mut Option<KBox<TsDropNode>>,
@@ -3812,6 +3813,7 @@ impl Tier3Runtime {
             Tier3SubmitGate::Allow => {}
         }
         let mut prep = self.comp_slots[qi].prepare_with_flags(true, GFP_KERNEL)?;
+        prep.usage = Some(usage.clone());
         self.drain_retired_ts();
 
         let vm_asid = vm.asid();
@@ -4484,6 +4486,7 @@ impl Tier3Runtime {
     pub(crate) fn submit_render(
         &self,
         vm: &Arc<Vm>,
+        usage: &Arc<crate::fence::EngineTime>,
         usc_exec_base: u64,
         decoded: &DecodedCmd,
         ts_node: &mut Option<KBox<TsDropNode>>,
@@ -4568,6 +4571,7 @@ impl Tier3Runtime {
             vm.ensure_tier3_render_scratch(multi_cluster, &self.render_recovery_epoch)?;
 
         let mut prep = self.render_slot.prepare_with_flags(false, GFP_KERNEL)?;
+        prep.usage = Some(usage.clone());
         self.drain_retired_ts();
 
         let mut s = self.submit.lock();

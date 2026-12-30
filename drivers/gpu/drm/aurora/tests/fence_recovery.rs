@@ -1730,6 +1730,41 @@ mod suite {
     }
 
     #[test]
+    fn test_shared_slots_charge_each_client() {
+        use fence::{EngineTime, FwTimes as T, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
+        let freq = fence::COMMAND_TIMESTAMP_HZ;
+        let new = || kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL);
+        let (a, b) = (ok!(new()), ok!(new()));
+        let slot = |qid| {
+            kernel::sync::Arc::pin_init(
+                fence::StampSlot::new(qid, core::ptr::null_mut()), GFP_KERNEL,
+            )
+        };
+        let (s0, s1) = (ok!(slot(0)), ok!(slot(1)));
+        let push = |s: &fence::StampSlot, u: &kernel::sync::Arc<EngineTime>, comp, times| {
+            let mut prep = s.prepare(comp)?;
+            prep.usage = Some(u.clone());
+            s.push_full(&mut prep, None, times)
+        };
+        // Two compute passes of A overlap on two queues, B follows on the first one.
+        let (t0, t1) = ([1000, 1000 + freq], [1000 + freq / 2, 1000 + 2 * freq]);
+        let t2 = [1000 + 2 * freq, 1000 + 5 * freq];
+        ok!(push(&s0, &a, true, T::M5Compute(t0)));
+        let (_, last0) = ok!(push(&s0, &b, true, T::M5Compute(t2)));
+        let (_, last1) = ok!(push(&s1, &a, true, T::M5Compute(t1)));
+        eqs!(s0.retire_hardirq(last0, 1) => 2, s1.retire_hardirq(last1, 1) => 1);
+        eqs!(a.ns(ENGINE_COMPUTE) => 2_000_000_000, b.ns(ENGINE_COMPUTE) => 3_000_000_000);
+        let m5 = [5000, 5000 + freq, 6000 + freq, 6000 + 4 * freq];
+        let (_, last) = ok!(push(&s0, &b, false, T::M5Render(m5.as_ptr())));
+        eqs!(s0.retire_hardirq(last, 1) => 1, b.ns(ENGINE_TILING) => 1_000_000_000,
+            b.ns(ENGINE_RENDER) => 3_000_000_000, a.ns(ENGINE_RENDER) => 0);
+        // Failed work isn't charged.
+        let (_, _) = ok!(push(&s1, &a, true, T::M5Compute([1000 + 9 * freq, 1000 + 10 * freq])));
+        s1.abort_all(EIO);
+        eqs!(a.ns(ENGINE_COMPUTE) => 2_000_000_000);
+    }
+
+    #[test]
     fn test_render_stage_charged_alone() {
         use fence::{FwTimes, ENGINE_RENDER, ENGINE_TILING};
         let (usage, slot) = c4_usage_slot!();

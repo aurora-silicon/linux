@@ -442,12 +442,15 @@ pub(crate) const ENGINE_COMPUTE: usize = 2;
 
 pub(crate) struct EngineTime {
     ns: [core::sync::atomic::AtomicU64; 3],
+    /// End of the last pass charged from a slot that several clients share.
+    covered: [core::sync::atomic::AtomicU64; 3],
 }
 
 impl EngineTime {
     pub(crate) const fn new() -> Self {
         Self {
             ns: [const { core::sync::atomic::AtomicU64::new(0) }; 3],
+            covered: [const { core::sync::atomic::AtomicU64::new(0) }; 3],
         }
     }
 
@@ -475,18 +478,46 @@ impl EngineTime {
     }
 
     fn add_union(&self, engine: usize, start: u64, end: u64, covered: &mut [u64; 3]) {
-        if start == 0 || end <= start {
-            return;
-        }
         let mark = &mut covered[engine];
-        let limit = COMMAND_TIMESTAMP_HZ * DISCONTINUITY_S;
-        let from = if mark.saturating_sub(start) > limit { start } else { start.max(*mark) };
-        if from >= end {
-            return;
+        if let Some(from) = uncovered(*mark, start, end) {
+            *mark = end;
+            self.add(engine, from, end);
         }
-        *mark = end;
-        self.add(engine, from, end);
     }
+
+    /// As [`Self::charge`], for the Tier 3 slots, which all clients share. The client's passes
+    /// can retire from several slots at once, so the covered time is kept here.
+    fn charge_shared(&self, is_compute: bool, t: &[u64; 4]) {
+        let passes = if is_compute {
+            [(ENGINE_COMPUTE, t[0], t[1]), (ENGINE_COMPUTE, 0, 0)]
+        } else {
+            [(ENGINE_TILING, t[0], t[1]), (ENGINE_RENDER, t[2], t[3])]
+        };
+        for (engine, start, end) in passes {
+            let covered = &self.covered[engine];
+            let relaxed = core::sync::atomic::Ordering::Relaxed;
+            let mut mark = covered.load(relaxed);
+            while let Some(from) = uncovered(mark, start, end) {
+                match covered.compare_exchange_weak(mark, end, relaxed, relaxed) {
+                    Ok(_) => {
+                        self.add(engine, from, end);
+                        break;
+                    }
+                    Err(now) => mark = now,
+                }
+            }
+        }
+    }
+}
+
+/// Start of the part of `start..end` that lies after `mark`, if any.
+fn uncovered(mark: u64, start: u64, end: u64) -> Option<u64> {
+    if start == 0 || end <= start {
+        return None;
+    }
+    let limit = COMMAND_TIMESTAMP_HZ * DISCONTINUITY_S;
+    let from = if mark.saturating_sub(start) > limit { start } else { start.max(mark) };
+    (from < end).then_some(from)
 }
 
 const DISCONTINUITY_S: u64 = 60;
@@ -629,6 +660,8 @@ struct StampEntry {
     fence: Option<Fence>,
     /// Stays until the entry is reused, so retirement in hardirq never frees it.
     owner: Option<Arc<ComputeOwner>>,
+    /// The client to charge, on a slot that clients share. Stays like `owner`.
+    usage: Option<Arc<EngineTime>>,
     failed: Option<Error>,
     /// Deferred error delivered when hardware retires the stamp (`mark_entry_failed`).
     pending_err: Option<Error>,
@@ -672,6 +705,7 @@ impl StampEntry {
             stamp_value: 0,
             fence: None,
             owner: None,
+            usage: None,
             failed: None,
             pending_err: None,
             timestamps: None,
@@ -868,6 +902,7 @@ pub(crate) struct StampPrep {
     watch: Option<WatchAccount>,
     pub(crate) barriers: u8,
     pub(crate) owner: Option<Arc<ComputeOwner>>,
+    pub(crate) usage: Option<Arc<EngineTime>>,
 }
 
 struct StampSlotInner {
@@ -1480,6 +1515,7 @@ impl StampSlot {
             watch: None,
             barriers: 0,
             owner: None,
+            usage: None,
         })
     }
 
@@ -1493,6 +1529,7 @@ impl StampSlot {
             watch,
             barriers: 0,
             owner: None,
+            usage: None,
         }
     }
 
@@ -1540,6 +1577,7 @@ impl StampSlot {
                 stamp_value: stamp,
                 fence: Some(fence.clone()),
                 owner: prep.owner.take(),
+                usage: prep.usage.take(),
                 failed: None,
                 pending_err: None,
                 timestamps,
@@ -2707,9 +2745,11 @@ impl StampSlot {
                         self.heavy_run.store(run, Ordering::Relaxed);
                     }
                     let inner = &mut *g;
-                    if let (Some(t), Some(usage)) = (words.as_ref(), inner.usage.as_ref()) {
-                        if failed.is_none() {
+                    if let Some(t) = words.as_ref().filter(|_| failed.is_none()) {
+                        if let Some(usage) = inner.usage.as_ref() {
                             usage.charge(is_compute, t, &mut inner.covered);
+                        } else if let Some(usage) = inner.ring[idx].usage.as_ref() {
+                            usage.charge_shared(is_compute, t);
                         }
                     }
                     if failed.is_none() {

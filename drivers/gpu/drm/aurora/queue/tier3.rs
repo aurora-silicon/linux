@@ -234,6 +234,7 @@ impl Queue {
                 self.id,
                 &mut sticky_qi,
                 &self.vm,
+                &self.usage,
                 self.usc_exec_base,
                 cmd,
                 &mut ts_node,
@@ -298,6 +299,7 @@ impl Queue {
             let r = loop {
                 let r = self.fw.submit_tier3_render(
                     &self.vm,
+                    &self.usage,
                     self.usc_exec_base,
                     cmd,
                     &mut ts_node,
