@@ -73,6 +73,90 @@ pub(crate) fn compute_channel(
     chans.iter().enumerate().min_by_key(|&(i, c)| (c.0, c.1, i)).map(|(i, _)| i)
 }
 
+/// Whether a Classic queue should lazily allocate its secondary compute pipe before kicking.
+pub(crate) const fn classic_compute_wants_sibling(
+    channels: usize,
+    has_sibling: bool,
+    batch_has_scs: bool,
+    ch0_in_flight: usize,
+    backlog_has_compute: bool,
+    has_non_rt_indep_compute: bool,
+    has_batch_fanout: bool,
+) -> bool {
+    if channels <= 1 || has_sibling || batch_has_scs {
+        return false;
+    }
+    has_batch_fanout || (has_non_rt_indep_compute && (ch0_in_flight > 0 || backlog_has_compute))
+}
+
+/// Whether a Classic compute dispatch's `prior_compute` allows fanning out to channel 1.
+pub(crate) fn classic_compute_prior_can_fan_out(
+    cmd: &DecodedCmd,
+    comp_log: &ComputeLog,
+    ch0_last_kick: u64,
+    ch0_retired: u64,
+    ch1_waited: u64,
+) -> bool {
+    match cmd.compute.prior_compute {
+        0 => true,
+        1 => false,
+        back => {
+            let floor = ch0_retired.max(ch1_waited);
+            match comp_log.compute_prior(cmd.cseq, back, 0) {
+                CompThrough::Nothing => true,
+                CompThrough::At(m) => m.kick <= floor || m.kick < ch0_last_kick,
+                CompThrough::Newest => false,
+            }
+        }
+    }
+}
+
+/// Choose the Classic compute channel (`0` or `1`) for `cmd`.
+///
+/// Only Classic GPUs exposing `vm_compute_pipes > 1` with an open secondary compute pipe fan out.
+/// Ray-tracing / SCS / AS-build dispatches (`classic_rt`) are limited to a single compute pipe per
+/// VM and stay on channel 0. Dispatches whose `prior_compute` allows fan-out (`prior_can_fan_out`)
+/// without an untaken primary external firmware wait spread across both channels by least in-flight
+/// depth (breaking ties by oldest submission order).
+pub(crate) fn pick_classic_compute_channel_for(
+    channels: usize,
+    has_sibling: bool,
+    prior_can_fan_out: bool,
+    classic_rt: bool,
+    primary_pending: bool,
+    chans: &[(usize, u64); crate::chip::CLASSIC_VM_COMPUTE_PIPES],
+) -> usize {
+    if channels <= 1
+        || !has_sibling
+        || classic_rt
+        || !prior_can_fan_out
+        || primary_pending
+        || chans[0].0 == 0
+    {
+        return 0;
+    }
+    compute_channel(true, chans, false).unwrap_or(0)
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn pick_classic_compute_channel(
+    channels: usize,
+    has_sibling: bool,
+    cmd: &DecodedCmd,
+    classic_rt: bool,
+    primary_pending: bool,
+    chans: &[(usize, u64); crate::chip::CLASSIC_VM_COMPUTE_PIPES],
+) -> usize {
+    pick_classic_compute_channel_for(
+        channels,
+        has_sibling,
+        cmd.compute.prior_compute == 0,
+        classic_rt,
+        primary_pending,
+        chans,
+    )
+}
+
 pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
     (pair as u32) % clusters.max(1)
 }
@@ -597,7 +681,7 @@ impl ComputeVisibility {
 
 /// The compute a Classic queue published itself: its stamp slot holds that of every queue on the
 /// pipe.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct OwnCompute {
     pub(super) newest: u64,
     pub(super) timestamps: u64,
@@ -780,17 +864,43 @@ impl ComputeLog {
 }
 
 pub(crate) fn resolve_classic_comp_bar(
-    comp_log: &ComputeLog, target_seq: u64, in_flight: bool,
+    comp_log: &ComputeLog, target_seq: u64, ch: usize, in_flight: bool,
     pipe_info: Option<(u64, u32, u32)>, retired_kick: u64,
 ) -> Option<(u64, u32, u32, u64)> {
     if !in_flight { return None; }
     let (va, last_target, ev) = pipe_info?;
-    match comp_log.through(target_seq, 0) {
+    match comp_log.through(target_seq, ch) {
         CompThrough::Nothing => None,
         CompThrough::At(m) => {
             (m.kick > retired_kick).then_some((va, m.classic_target(), ev, m.kick))
         }
         CompThrough::Newest => Some((va, last_target, ev, u64::MAX)),
+    }
+}
+
+/// Resolve an intra-queue Classic compute-to-compute firmware barrier targeting `other_ch` when
+/// `prior_compute != 0`. Returns `(user_stamp_va, target_stamp, event_id, kick)` when `other_ch`
+/// has matching unretired work that this channel has not already waited past (`waited_kick`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_classic_cross_channel_bar(
+    comp_log: &ComputeLog,
+    seq: u64,
+    prior_compute: u64,
+    other_ch: usize,
+    in_flight: bool,
+    pipe_info: Option<(u64, u32, u32, u64)>,
+    retired_kick: u64,
+    waited_kick: u64,
+) -> Option<(u64, u32, u32, u64)> {
+    if prior_compute == 0 || !in_flight {
+        return None;
+    }
+    let (va, last_target, ev, newest_kick) = pipe_info?;
+    let floor = retired_kick.max(waited_kick);
+    match comp_log.compute_prior(seq, prior_compute, other_ch) {
+        CompThrough::Nothing => None,
+        CompThrough::At(m) => (m.kick > floor).then_some((va, m.classic_target(), ev, m.kick)),
+        CompThrough::Newest => (newest_kick > floor).then_some((va, last_target, ev, newest_kick)),
     }
 }
 

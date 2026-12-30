@@ -1104,7 +1104,15 @@ impl Queue {
         }
         if self.spec.is_classic() {
             // The render pair belongs to the VM, even with multiple queues.
-            return self.classic_compute.as_ref().is_some_and(|c| c.lease.idle_trylock(&self.fw));
+            let ch0_idle = self
+                .classic_compute
+                .as_ref()
+                .is_some_and(|c| c.lease.idle_trylock(&self.fw));
+            let ch1_idle = g.classic_compute_sib.as_ref().is_none_or(|s| {
+                s.compute.lease.stamp_slot.in_flight() == 0
+                    && s.compute.lease.idle_trylock(&self.fw)
+            });
+            return ch0_idle && ch1_idle;
         }
         if self.spec.is_tier3() {
             let comp_idle = g
@@ -1760,7 +1768,8 @@ impl Queue {
     }
     pub(super) fn release_held(&self, held: Held) -> Released {
         let Held {
-            sksm_comp, sksm_siblings, sksm_rend, rend_sib, mut qid_claim, mut rend_claim,
+            classic_comp_sib, sksm_comp, sksm_siblings, sksm_rend, rend_sib, mut qid_claim,
+            mut rend_claim,
         } = held;
         let mut keep_qid_quarantined = false;
         let mut quarantined_vm = false;
@@ -1790,6 +1799,17 @@ impl Queue {
             keep_qid_quarantined = Vm::release_classic_compute(
                 &self.vm, &self.fw, &c.lease, self.qid(), &mut qid_claim,
             );
+            if let Some(mut sib) = classic_comp_sib {
+                let sib = &mut *sib;
+                let sib_kept = Vm::release_classic_compute(
+                    &self.vm, &self.fw, &sib.compute.lease, sib.qid, &mut sib.claim,
+                );
+                sib.compute.lease.stamp_slot.drain_retired_timestamps();
+                if !sib_kept && sib.qid != NO_QID {
+                    self.fw.free_qid(sib.qid);
+                }
+                drop(sib.claim.take());
+            }
         } else {
             if self.fw.is_classic_recovering() {
                 for _ in 0..12_000 {

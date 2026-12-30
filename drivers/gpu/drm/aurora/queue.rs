@@ -116,6 +116,12 @@ struct ComputeSibling {
     claim: Option<QuotaClaim>,
 }
 
+struct ClassicComputeSibling {
+    qid: u32,
+    compute: ClassicCompute,
+    claim: Option<QuotaClaim>,
+}
+
 struct RenderSibling {
     graph: KBox<SksmRenderGraph>,
     slot: Arc<StampSlot>,
@@ -167,7 +173,9 @@ fn retained_index(engine: usize, stamp: u64) -> usize {
 
 struct QueueInner {
     cons_bytes: u32,
-    own_compute: OwnCompute,
+    own_compute: [OwnCompute; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
+    classic_compute_sib: Option<KBox<ClassicComputeSibling>>,
+    classic_comp_waited: [u64; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
     sksm_compute: Option<KBox<SksmComputeGraph>>,
     sksm_siblings: KVec<ComputeSibling>,
     sibling_backoff_until: u64,
@@ -303,6 +311,7 @@ impl QueueInner {
     }
     fn take_held(&mut self) -> Held {
         Held {
+            classic_comp_sib: self.classic_compute_sib.take(),
             sksm_comp: self.sksm_compute.take(),
             sksm_siblings: core::mem::take(&mut self.sksm_siblings),
             sksm_rend: self.sksm_render.take(), rend_sib: self.take_render_sibling(),
@@ -561,6 +570,7 @@ pub(crate) struct Queue {
 }
 
 struct Held {
+    classic_comp_sib: Option<KBox<ClassicComputeSibling>>,
     sksm_comp: Option<KBox<SksmComputeGraph>>,
     sksm_siblings: KVec<ComputeSibling>,
     sksm_rend: Option<KBox<SksmRenderGraph>>,
@@ -601,6 +611,7 @@ pub(crate) fn render_scs_pages(
 }
 
 /// The Classic compute pipe a queue submits on, which it may share with others of its VM.
+#[derive(Clone)]
 struct ClassicCompute {
     lease: Arc<ClassicComputeLease>,
     owner: Arc<ComputeOwner>,
@@ -821,7 +832,11 @@ impl Queue {
                 tvb_pressure_shrink: AtomicBool::new(false),
                 has_sibling_stamps: AtomicBool::new(false),
                 inner <- new_mutex!(QueueInner {
-                    cons_bytes: 0, own_compute: OwnCompute::default(), sksm_compute: None,
+                    cons_bytes: 0,
+                    own_compute: [OwnCompute::default(); crate::chip::CLASSIC_VM_COMPUTE_PIPES],
+                    classic_compute_sib: None,
+                    classic_comp_waited: [0; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
+                    sksm_compute: None,
                     sksm_siblings,
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
                     comp_visibility: [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX],
@@ -890,7 +905,7 @@ impl Queue {
     /// The newest compute of this queue still pending on its primary slot.
     fn latest_compute(&self, g: &QueueInner) -> Option<Fence> {
         if self.spec.is_classic() {
-            g.own_compute.pending(&self.stamp_slot)
+            g.own_compute[0].pending(&self.stamp_slot)
         } else { self.stamp_slot.latest_pending() }
     }
 
@@ -942,6 +957,12 @@ impl PinnedDrop for Queue {
             {
                 let g = self.inner.lock();
                 let mut idx = 0usize;
+                if let Some(sib) = g.classic_compute_sib.as_ref() {
+                    if let Some(dst) = sib_slots.get_mut(idx) {
+                        *dst = Some(sib.compute.lease.stamp_slot.clone());
+                        idx += 1;
+                    }
+                }
                 for sib in g.sksm_siblings.iter() {
                     if let Some(dst) = sib_slots.get_mut(idx) {
                         *dst = Some(sib.slot.clone());

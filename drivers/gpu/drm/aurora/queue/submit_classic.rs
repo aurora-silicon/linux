@@ -68,11 +68,11 @@ pub(super) fn attach_cmd_timestamps(
 impl Queue {
     #[inline(never)]
     pub(super) fn resolve_classic_cross_pins(
-        &self, fw_waits: &FwWaits, channel: usize, prep_rgen: u64,
+        &self, fw_waits: &FwWaits, channel: usize, own_event_id: u32, prep_rgen: u64,
         out: &mut [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2],
     ) -> Option<Fence> {
         let mut srcs: [Option<(FwSource, Fence)>; 2] = [const { None }; 2];
-        let n = fw_waits.peek_classic_sources(true, channel, Some(self.event_id), &mut srcs);
+        let n = fw_waits.peek_classic_sources(true, channel, Some(own_event_id), &mut srcs);
         for (i, entry) in srcs[..n].iter_mut().enumerate() {
             let Some((src, f)) = entry.take() else { continue; };
             if src.render {
@@ -92,6 +92,89 @@ impl Queue {
         }
         None
     }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_classic_cross_channel_pin(
+        &self,
+        g: &QueueInner,
+        pipe: &ClassicCompPipe,
+        cmd: &DecodedCmd,
+        channel: usize,
+        prep_rgen: u64,
+        cross_pins: &mut [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2],
+        merged_cross: &mut bool,
+    ) -> core::result::Result<
+        Option<(crate::fw::ClassicPipePinGuard, u32, u64, Fence)>,
+        Fence,
+    > {
+        let other = 1 - channel;
+        let other_lease = match other {
+            0 => self.classic_compute.as_ref().map(|c| &c.lease),
+            _ => g.classic_compute_sib.as_ref().map(|s| &s.compute.lease),
+        };
+        let Some(other_lease) = other_lease else {
+            return Ok(None);
+        };
+        let other_newest = g.own_compute[other].pending(&other_lease.stamp_slot);
+        let waited = if pipe.last_rgen == prep_rgen {
+            g.classic_comp_waited[channel]
+        } else {
+            0
+        };
+        let Some((_va, mut target, other_ev, other_kick)) = resolve_classic_cross_channel_bar(
+            &g.comp_log,
+            cmd.cseq,
+            cmd.compute.prior_compute,
+            other,
+            other_newest.is_some(),
+            other_newest.as_ref().map(|_| {
+                (
+                    other_lease.user_stamp_va,
+                    g.own_compute[other].target(),
+                    other_lease.event_id,
+                    g.own_compute[other].newest,
+                )
+            }),
+            other_lease.stamp_slot.retired_lockless(),
+            waited,
+        ) else {
+            return Ok(None);
+        };
+        let Some(mut other_fence) = other_lease
+            .stamp_slot
+            .pending_fence(other_kick)
+            .or(other_newest)
+        else {
+            return Ok(None);
+        };
+        let mut reused_pin = None;
+        for slot in cross_pins.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|(pin, _, _)| pin.event_id() == other_ev)
+            {
+                if let Some((pin, src, prod_f)) = slot.take() {
+                    let ext = src.ts as u32;
+                    if ext != target && ext.wrapping_sub(target) < 0x8000_0000 {
+                        target = ext;
+                        other_fence = prod_f;
+                    }
+                    *merged_cross = true;
+                    reused_pin = Some(pin);
+                    break;
+                }
+            }
+        }
+        if let Some(pin) = reused_pin
+            .or_else(|| self.fw.pin_classic_producer(other_ev, self.vm.id, prep_rgen))
+        {
+            Ok(Some((pin, target, other_kick, other_fence)))
+        } else {
+            Err(other_fence)
+        }
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_classic_compute<'a>(
@@ -104,21 +187,58 @@ impl Queue {
         prep_rgen: u64, is_g15_abi: bool, drained: bool, long: bool, classic_rt: bool,
         has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
     ) -> Result<ClassicComputeOutcome> {
+        let comp_slot = &compute.lease.stamp_slot;
+        let comp_event_id = compute.lease.event_id;
+        let was_fw_taken = fw_waits.is_taken(true, channel, prep_rgen);
         let mut cross_pins: [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2] =
             [const { None }; 2];
         if self.spec.firmware_cross_waits() && can_fw_wait && fw_waits.has_pending() {
             if let Some(blocker) = self.resolve_classic_cross_pins(
-                fw_waits, channel, prep_rgen, &mut cross_pins,
+                fw_waits, channel, comp_event_id, prep_rgen, &mut cross_pins,
             ) {
                 drop(cross_pins);
                 return Ok(ClassicComputeOutcome::Blocked(blocker));
             }
         }
-        let max_cross = 2usize.saturating_sub(usize::from(prior_render_bar.is_some()));
-        if cross_pins.iter().filter(|s| s.is_some()).count() > max_cross {
-            return Err(EAGAIN);
+        let mut merged_cross = false;
+        let mut cross_chan_bar: Option<(crate::fw::ClassicPipePinGuard, u32, u64, Fence)> = None;
+        if cmd.compute.prior_compute != 0
+            && self.spec.compute_channels() > 1
+            && (channel != 0 || g.classic_compute_sib.is_some())
+            && g.own_compute[1 - channel].newest != 0
+        {
+            match self.resolve_classic_cross_channel_pin(
+                g, pipe, cmd, channel, prep_rgen, &mut cross_pins, &mut merged_cross,
+            ) {
+                Ok(bar) => cross_chan_bar = bar,
+                Err(blocker) => {
+                    drop(cross_pins);
+                    return Ok(ClassicComputeOutcome::Blocked(blocker));
+                }
+            }
         }
-        let comp_in_flight_n = self.stamp_slot.in_flight();
+        let local_bars = usize::from(prior_render_bar.is_some())
+            + usize::from(cross_chan_bar.is_some());
+        let has_own = self.spec.shares_vm_compute_pipe()
+            && fw_waits.own_fence(comp_event_id).is_some();
+        let max_ring_cross = (crate::fw::CLASSIC_MAX_COMP_RING_ENTRIES as usize)
+            .saturating_sub(1 + local_bars);
+        let max_prod_cross = 2usize
+            .saturating_sub(usize::from(has_own) + usize::from(cross_chan_bar.is_some()));
+        let cross_count = cross_pins.iter().filter(|s| s.is_some()).count();
+        if cross_count > max_ring_cross || cross_count > max_prod_cross {
+            let blocker = cross_pins
+                .iter_mut()
+                .find_map(|s| s.take().map(|(_, _, f)| f))
+                .or_else(|| cross_chan_bar.take().map(|(_, _, _, f)| f));
+            drop(cross_pins);
+            drop(cross_chan_bar);
+            return match blocker {
+                Some(f) => Ok(ClassicComputeOutcome::Blocked(f)),
+                None => Err(EAGAIN),
+            };
+        }
+        let comp_in_flight_n = comp_slot.in_flight();
         let comp_in_flight = comp_in_flight_n > 0;
         let fw_times = if cmd.compute.sampler_heap != 0 || cmd.compute.sampler_count != 0 {
             FwTimes::None
@@ -128,8 +248,8 @@ impl Queue {
             FwTimes::ClassicCompute(unsafe { pipe.work_obj.cpu.add(cw_off + CL_COMPUTE_TICKS_OFF) })
         };
         stamp_prep.owner = Some(compute.owner.clone());
-        let (fence, stamp_val) = self.stamp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.fw, self.event_id, &self.stamp_slot, stamp_val);
+        let (fence, stamp_val) = comp_slot.push_full(stamp_prep, None, fw_times)?;
+        let rollback = StampRollback::new(&self.fw, comp_event_id, comp_slot, stamp_val);
         if room.is_none() { return Err(ENODEV); }
         let cur_rgen = self.fw.reset_generation();
         let (pool, unit, manager) = if scs.needed != 0 {
@@ -139,11 +259,14 @@ impl Queue {
             let (refs, page) = self.vm.commit_classic_compute_pool(&fence, cur_rgen)?;
             (refs, None, page)
         };
-        self.stamp_slot.set_ray(stamp_val, long, false);
+        comp_slot.set_ray(stamp_val, long, false);
         rollback.commit();
-        g.own_compute.publish(stamp_val, cmd.has_timestamps);
-        attach_cmd_timestamps(&self.stamp_slot, stamp_val, cmd, has_replay, head, prepared_ts);
-        if pipe.last_rgen != cur_rgen { pipe.clear_slots(); }
+        g.own_compute[channel].publish(stamp_val, cmd.has_timestamps);
+        attach_cmd_timestamps(comp_slot, stamp_val, cmd, has_replay, head, prepared_ts);
+        if pipe.last_rgen != cur_rgen {
+            pipe.clear_slots();
+            g.classic_comp_waited[channel] = 0;
+        }
         let cwork = &pipe.work_obj;
         let scratch = &pipe.fw_scratch;
         let cached = &pipe.fw_cached;
@@ -175,13 +298,13 @@ impl Queue {
             cdm_end_va: cmd.compute.cdm_ctrl_stream_end, sampler_heap_va: cmd.compute.sampler_heap,
             sampler_count: cmd.compute.sampler_count, usc_exec_base: self.usc_exec_base,
             preempt_va: pool.preempt_gva, stamp_va, ts_start_va: 0, ts_end_va: 0,
-            context_id: self.vm.asid(), stamp_val: target_stamp, event_slot: self.event_id,
+            context_id: self.vm.asid(), stamp_val: target_stamp, event_slot: comp_event_id,
             uma_slot: pool.uma_slot, compute_index: comp_idx,
             binding_generation: self.vm.binding_generation(), is_g15s: is_g15_abi,
             classic: self.spec.classic,
             ray: cmd.compute_ray,
         };
-        // SAFETY: `cw_off + 0x3040 <= CL_WORK_TOTAL_BYTES`.
+        // SAFETY: `cw_off + 0x3080 <= CL_WORK_TOTAL_BYTES`.
         unsafe {
             let w_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cw_off), 0x1000);
             let s_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cs_off), 0x300);
@@ -194,41 +317,64 @@ impl Queue {
         self.vm.mark_binding_published();
         let c_head_before = pipe.head;
         let mut c_head = c_head_before;
+        let mut bar_idx = 0usize;
         if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
             let hold = classic_fs_compute_hold(fs_had_initbm, self.fw.classic_initbm_in_flight());
-            // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
+            let bar_off = cb_off + bar_idx * 0x40;
+            // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES`, ring size is 256 entries.
             unsafe {
                 push_classic_barrier(
-                    cwork, cb_off, cached, CL_RING_OFF, &mut c_head,
+                    cwork, bar_off, cached, CL_RING_OFF, &mut c_head,
                     fs_user_stamp_va, fs_target, fs_ev, target_stamp, hold,
                 );
             }
+            bar_idx += 1;
+        }
+        let had_cross_chan_bar = cross_chan_bar.is_some();
+        if let Some((pin, other_target, other_kick, other_fence)) = cross_chan_bar.take() {
+            let bar_off = cb_off + bar_idx * 0x40;
+            let hold = is_g15_abi || self.fw.classic_initbm_in_flight();
+            // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES`, ring size is 256 entries.
+            unsafe {
+                push_classic_barrier(
+                    cwork, bar_off, cached, CL_RING_OFF, &mut c_head,
+                    pin.user_stamp_va(), other_target, pin.event_id(), target_stamp, hold,
+                );
+            }
+            comp_slot.set_producer(stamp_val, &other_fence);
+            comp_slot.set_classic_pin(stamp_val, pin);
+            g.classic_comp_waited[channel] = g.classic_comp_waited[channel].max(other_kick);
+            bar_idx += 1;
         }
         let mut cross_bar_count = 0usize;
         for slot in cross_pins.iter_mut() {
             let Some((pin, src, prod_fence)) = slot.take() else { continue; };
-            let bar_off = cb_off + (usize::from(prior_render_bar.is_some()) + cross_bar_count) * 0x40;
+            let bar_off = cb_off + bar_idx * 0x40;
             let hold = is_g15_abi || self.fw.classic_initbm_in_flight();
-            // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
+            // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES`, ring size is 256 entries.
             unsafe {
                 push_classic_barrier(
                     cwork, bar_off, cached, CL_RING_OFF, &mut c_head,
                     pin.user_stamp_va(), src.ts as u32, pin.event_id(), target_stamp, hold,
                 );
             }
-            self.stamp_slot.set_producer(stamp_val, &prod_fence);
-            self.stamp_slot.set_classic_pin(stamp_val, pin);
+            comp_slot.set_producer(stamp_val, &prod_fence);
+            comp_slot.set_classic_pin(stamp_val, pin);
+            bar_idx += 1;
             cross_bar_count += 1;
         }
         // The ring orders a wait for another queue's command on it, but its failure must still
         // cancel this one.
         if self.spec.shares_vm_compute_pipe() {
-            if let Some(own) = fw_waits.own_fence(self.event_id) {
-                self.stamp_slot.set_producer(stamp_val, &own);
+            if let Some(own) = fw_waits.own_fence(comp_event_id) {
+                comp_slot.set_producer(stamp_val, &own);
             }
         }
-        if cross_bar_count != 0 || fw_waits.has_pending() {
-            fw_waits.mark_classic_taken(true, 0);
+        let had_fw_wait = cross_bar_count != 0
+            || merged_cross
+            || (!was_fw_taken && fw_waits.has_pending());
+        if had_fw_wait {
+            fw_waits.mark_classic_taken(true, channel);
         }
         // Store rgen before vm_id (Release) so consumers loading vm_id (Acquire) see matching rgen.
         pipe.pin.rgen.store(cur_rgen, Ordering::Relaxed);
@@ -256,7 +402,7 @@ impl Queue {
         let rec = ClassicComputeSubmit {
             qinfo_va,
             head: next_head as u16,
-            event_id: self.event_id as u8,
+            event_id: comp_event_id as u8,
             new_queue: is_first,
             entries,
             pipe_id: pipe.qid,
@@ -267,7 +413,7 @@ impl Queue {
             && !db.is_pending()
             && crate::fw::classic_ioctl_coalesce_eligible(
                 comp_in_flight_n, is_first, false, classic_rt,
-                prior_render_bar.is_some(), cross_bar_count != 0 || fw_waits.has_pending(),
+                prior_render_bar.is_some() || had_cross_chan_bar, had_fw_wait,
                 drained, self.fw.classic_waiter_count(),
             );
         if let Some(mut c_room) = room.take() {
@@ -287,18 +433,21 @@ impl Queue {
                 db.publish_classic_compute(rec, c_room, coalesce_tx, defer);
             }
         }
-        let comp_event_id = pipe.event_id;
         pipe.registered = true;
         *manager_freed = match unit {
             Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
             None => self.fw.classic_base_bind(&manager, &fence),
         };
         if let Some(guard) = classic_guard {
-            guard.finish_compute(fence.clone(), &self.stamp_slot, &compute.owner);
+            guard.finish_compute(fence.clone(), comp_slot, &compute.owner);
         }
+        g.comp_seq = g.comp_seq.wrapping_add(1);
+        g.comp_order[channel] = g.comp_seq;
         g.published_compute(
             cmd,
-            ComputeMark { seq: cmd.cseq, kick: stamp_val, stamp: u64::from(target_stamp), ch: 0 },
+            ComputeMark {
+                seq: cmd.cseq, kick: stamp_val, stamp: u64::from(target_stamp), ch: channel as u8,
+            },
         );
         if self.spec.firmware_cross_waits() && fw_waits.has_host_ts() {
             g.foreign_ts_writers.record(fw_waits);
@@ -308,7 +457,8 @@ impl Queue {
         let visible_ok = !self.spec.compute_visible_completion() || visible;
         if self.spec.firmware_cross_waits() && visible_ok && cur_rgen == prep_rgen {
             fence::export_source(
-                &fence, g.own_compute.source(&self.stamp_slot, comp_event_id, self.vm.id, cur_rgen),
+                &fence,
+                g.own_compute[channel].source(comp_slot, comp_event_id, self.vm.id, cur_rgen),
             );
         }
         if cmd.has_timestamps { g.pending_comp_ts = true; }
@@ -327,10 +477,27 @@ impl Queue {
         render_scs: crate::rt::classic::Seeds, is_g15_abi: bool, drained: bool, long: bool,
         has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
     ) -> Result<Fence> {
-        let comp_in_flight = self.latest_compute(g).is_some();
-        let comp_retired = if comp_in_flight { self.stamp_slot.retired_lockless() } else { 0 };
-        let comp_pipe_info = self.classic_compute.as_ref().filter(|_| comp_in_flight)
-            .map(|c| (c.lease.user_stamp_va, g.own_compute.target(), c.lease.event_id));
+        let mut comp_in_flight = [false; crate::chip::CLASSIC_VM_COMPUTE_PIPES];
+        let mut comp_retired = [0u64; crate::chip::CLASSIC_VM_COMPUTE_PIPES];
+        let mut comp_pipe_info: [Option<(u64, u32, u32)>; crate::chip::CLASSIC_VM_COMPUTE_PIPES] =
+            [None; crate::chip::CLASSIC_VM_COMPUTE_PIPES];
+        for ch in 0..crate::chip::CLASSIC_VM_COMPUTE_PIPES {
+            let lease = match ch {
+                0 => self.classic_compute.as_ref().map(|c| &c.lease),
+                _ => g.classic_compute_sib.as_ref().map(|s| &s.compute.lease),
+            };
+            if let Some(lease) = lease {
+                if g.own_compute[ch].pending(&lease.stamp_slot).is_some() {
+                    comp_in_flight[ch] = true;
+                    comp_retired[ch] = lease.stamp_slot.retired_lockless();
+                    comp_pipe_info[ch] = Some((
+                        lease.user_stamp_va,
+                        g.own_compute[ch].target(),
+                        lease.event_id,
+                    ));
+                }
+            }
+        }
         let (mut rp_guard, prepared_rgen) = classic_render.ok_or(ENODEV)?;
         if room.is_none() || room2.is_none() { return Err(ENODEV); }
         let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
@@ -486,16 +653,24 @@ impl Queue {
         }
         self.vm.mark_binding_published();
         let (ta_comp_t, frag_comp_t) = ring::render_compute_targets(cmd);
-        let ta_comp_bar = ta_comp_t.and_then(|seq| {
-            resolve_classic_comp_bar(
-                &g.comp_log, seq, comp_in_flight, comp_pipe_info, comp_retired,
-            )
-        });
-        let frag_comp_bar = frag_comp_t.and_then(|seq| {
-            resolve_classic_comp_bar(
-                &g.comp_log, seq, comp_in_flight, comp_pipe_info, comp_retired,
-            )
-        });
+        let ta_comp_bars: [Option<(u64, u32, u32, u64)>; crate::chip::CLASSIC_VM_COMPUTE_PIPES] =
+            core::array::from_fn(|ch| {
+                ta_comp_t.and_then(|seq| {
+                    resolve_classic_comp_bar(
+                        &g.comp_log, seq, ch, comp_in_flight[ch], comp_pipe_info[ch],
+                        comp_retired[ch],
+                    )
+                })
+            });
+        let frag_comp_bars: [Option<(u64, u32, u32, u64)>; crate::chip::CLASSIC_VM_COMPUTE_PIPES] =
+            core::array::from_fn(|ch| {
+                frag_comp_t.and_then(|seq| {
+                    resolve_classic_comp_bar(
+                        &g.comp_log, seq, ch, comp_in_flight[ch], comp_pipe_info[ch],
+                        comp_retired[ch],
+                    )
+                })
+            });
         let ta_head_before = pipe.ta_head;
         let mut ta_head = ta_head_before;
         let fs_wait = if render_in_flight && prev_submitted > 0 {
@@ -513,22 +688,25 @@ impl Queue {
                 );
             }
         }
-        let mut ta_waited_kick = 0u64;
-        if acq.init_buffer && (ta_comp_bar.is_some() || is_g15_abi) {
-            let init_bar = if is_g15_abi {
-                comp_pipe_info.map(|(va, target, ev)| (va, target, ev, u64::MAX))
-            } else {
-                ta_comp_bar
-            };
-            if let Some((va, target, ev, kick)) = init_bar {
-                // SAFETY: `ta_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
-                unsafe {
-                    push_classic_barrier(
-                        rw, ta_bar_off + 0x40, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                        va, target, ev, target_stamp, true,
-                    );
+        let mut ta_waited_kick = [0u64; crate::chip::CLASSIC_VM_COMPUTE_PIPES];
+        if acq.init_buffer {
+            for ch in 0..crate::chip::CLASSIC_VM_COMPUTE_PIPES {
+                let init_bar = if is_g15_abi {
+                    comp_pipe_info[ch].map(|(va, target, ev)| (va, target, ev, u64::MAX))
+                } else {
+                    ta_comp_bars[ch]
+                };
+                if let Some((va, target, ev, kick)) = init_bar {
+                    let bar_off = ta_bar_off + (1 + ch) * 0x40;
+                    // SAFETY: `bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
+                    unsafe {
+                        push_classic_barrier(
+                            rw, bar_off, rgc, CL_R_TA_RING_OFF, &mut ta_head,
+                            va, target, ev, target_stamp, true,
+                        );
+                    }
+                    ta_waited_kick[ch] = kick;
                 }
-                ta_waited_kick = kick;
             }
         }
         if acq.init_buffer {
@@ -540,25 +718,28 @@ impl Queue {
         // InitBM orders all prior TAs and a wait for an FS those up to its render.
         // Otherwise only scratch reuse introduces a TA dependency.
         if let Some(target) = classic_ct_wait(ct_wait, fs_wait).filter(|_| !acq.init_buffer) {
-            // SAFETY: `ta_bar_off + 0xc0 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
+            // SAFETY: `ta_bar_off + 0x100 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
             unsafe {
                 push_classic_barrier(
-                    rw, ta_bar_off + 0x80, rgc, CL_R_TA_RING_OFF, &mut ta_head,
+                    rw, ta_bar_off + 0xc0, rgc, CL_R_TA_RING_OFF, &mut ta_head,
                     rrefs.fw_stamp[0], target, pipe.ta_event_id, target_stamp,
                     initbm_live,
                 );
             }
         }
-        if let Some((va, target, ev, kick)) = ta_comp_bar {
-            if kick > ta_waited_kick {
-                // SAFETY: `ta_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
-                unsafe {
-                    push_classic_barrier(
-                        rw, ta_bar_off + 0x40, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                        va, target, ev, target_stamp, acq.init_buffer || initbm_live,
-                    );
+        for ch in 0..crate::chip::CLASSIC_VM_COMPUTE_PIPES {
+            if let Some((va, target, ev, kick)) = ta_comp_bars[ch] {
+                if kick > ta_waited_kick[ch] {
+                    let bar_off = ta_bar_off + (1 + ch) * 0x40;
+                    // SAFETY: `bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
+                    unsafe {
+                        push_classic_barrier(
+                            rw, bar_off, rgc, CL_R_TA_RING_OFF, &mut ta_head,
+                            va, target, ev, target_stamp, acq.init_buffer || initbm_live,
+                        );
+                    }
+                    ta_waited_kick[ch] = kick;
                 }
-                ta_waited_kick = kick;
             }
         }
         // SAFETY: `CL_R_TA_RING_OFF` lies in `rgc`; threshold & qstate lie inside `rg`.
@@ -578,14 +759,17 @@ impl Queue {
         }
         let fs_head_before = pipe.fs_head;
         let mut fs_head = fs_head_before;
-        if let Some((va, target, ev, kick)) = frag_comp_bar {
-            if kick > ta_waited_kick {
-                // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
-                unsafe {
-                    push_classic_barrier(
-                        rw, fs_bar_off, rgc, CL_R_FS_RING_OFF, &mut fs_head,
-                        va, target, ev, target_stamp, acq.init_buffer || initbm_live,
-                    );
+        for ch in 0..crate::chip::CLASSIC_VM_COMPUTE_PIPES {
+            if let Some((va, target, ev, kick)) = frag_comp_bars[ch] {
+                if kick > ta_waited_kick[ch] {
+                    let bar_off = fs_bar_off + ch * 0x40;
+                    // SAFETY: `bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
+                    unsafe {
+                        push_classic_barrier(
+                            rw, bar_off, rgc, CL_R_FS_RING_OFF, &mut fs_head,
+                            va, target, ev, target_stamp, acq.init_buffer || initbm_live,
+                        );
+                    }
                 }
             }
         }
@@ -595,10 +779,10 @@ impl Queue {
             )
         } else { None };
         if let Some(target) = fs_prior_bar {
-            // SAFETY: `fs_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
+            // SAFETY: `fs_bar_off + 0xc0 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
             unsafe {
                 push_classic_barrier(
-                    rw, fs_bar_off + 0x40, rgc, CL_R_FS_RING_OFF, &mut fs_head,
+                    rw, fs_bar_off + 0x80, rgc, CL_R_FS_RING_OFF, &mut fs_head,
                     rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp,
                     acq.init_buffer || initbm_live,
                 );
@@ -645,8 +829,8 @@ impl Queue {
             && crate::fw::classic_ioctl_coalesce_eligible(
                 pending_renders, is_first_r, acq.init_buffer, false,
                 ct_wait.is_some()
-                    || ta_comp_bar.is_some()
-                    || frag_comp_bar.is_some()
+                    || ta_comp_bars.iter().any(Option::is_some)
+                    || frag_comp_bars.iter().any(Option::is_some)
                     || fs_prior_bar.is_some(),
                 fw_waits.has_pending(), drained,
                 self.fw.classic_waiter_count(),

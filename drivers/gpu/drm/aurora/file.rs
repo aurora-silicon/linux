@@ -37,6 +37,17 @@ const MAX_VMS_PER_FILE: usize = 64;
 /// Device-wide pool of live VM objects shared across processes (`QuotaKind::VmObject`).
 const MAX_DEVICE_VMS: u32 = 512;
 
+/// Compute ordering capabilities returned by GET_INFO.
+#[inline]
+pub(crate) fn compute_prior_features(spec: &ChipSpec) -> u64 {
+    let mut features = uapi::DRM_AURORA_FEAT_COMPUTE_EXACT_PRIOR as u64;
+    if spec.compute_channels() > 1 {
+        features |=
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL);
+    }
+    features
+}
+
 /// Return `DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS` when `spec`'s submission tier keeps every
 /// fragment pass (including tiler-heap OOM partial renders) ordered behind its fragment priors.
 #[inline]
@@ -987,10 +998,7 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         }
-        if reg.spec.compute_channels() > 1 {
-            args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL);
-        }
+        args.feat_compat |= compute_prior_features(reg.spec);
         if reg.compute_policy.is_some() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);

@@ -292,6 +292,17 @@ enum drm_aurora_feat_compat_flags {
  */
 #define DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH		(1ULL << 33)
 
+/*
+ * DRM_AURORA_FEAT_COMPUTE_EXACT_PRIOR: struct drm_aurora_pkt_compute's
+ * prior_compute accepts a 32-bit exact reverse distance (1 for the immediately
+ * preceding compute packet, 2 for the penultimate, 0 for none) without
+ * requiring DRM_AURORA_COMPUTE_COST_* placement flags. Without this bit (or
+ * DRM_AURORA_FEAT_COMPUTE_PLACEMENT), prior_compute without COST_* is limited
+ * to 0 or 1. Kept outside enum drm_aurora_feat_compat_flags so bits 0..31
+ * retain their 32-bit enum type.
+ */
+#define DRM_AURORA_FEAT_COMPUTE_EXACT_PRIOR		(1ULL << 34)
+
 enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_CLASSIC		= 1, /* M3 Pro, M4 (firmware 27.2) */
 	DRM_AURORA_TIER_SKSM_HAL200	= 2, /* A18 Pro */

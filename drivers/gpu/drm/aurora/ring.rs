@@ -750,7 +750,6 @@ pub(crate) fn decode_packet_into(
                 || c.prior_render > u64::from(u32::MAX)
                 || cost.count_ones() > 1
                 || c.prior_compute > u64::from(u32::MAX)
-                || (cost == 0 && c.prior_compute > 1)
                 || c.pad != 0
                 || c.pad1 != 0
                 || c.sampler_count > MAX_SAMPLER_COUNT

@@ -438,6 +438,9 @@ impl Queue {
         let mut computes = false;
         let mut channels = self.spec.compute_channels();
         let mut computes_non_scs = false;
+        let mut classic_non_rt_comp_count = 0usize;
+        let mut classic_has_indep_comp = false;
+        let mut classic_has_batch_fanout = false;
         let mut renders = false;
         let mut render_count = 0usize;
         let mut scs = crate::rt::classic::Seeds::default();
@@ -485,6 +488,19 @@ impl Queue {
                         self.num_cores, cmd.compute_ray.gen1.pages(),
                     )?;
                     if s.needed == 0 { computes_non_scs = true; }
+                    let is_rt = s.needed != 0
+                        || cmd.compute_ray.traces()
+                        || cmd.compute.compute_flags
+                            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD != 0;
+                    if !is_rt {
+                        if cmd.compute.prior_compute != 1 {
+                            classic_has_indep_comp = true;
+                            if classic_non_rt_comp_count >= 1 {
+                                classic_has_batch_fanout = true;
+                            }
+                        }
+                        classic_non_rt_comp_count += 1;
+                    }
                     scs = scs.fold(s);
                 } else if self.spec.is_hal400() {
                     if cmd.has_resources {
@@ -546,7 +562,7 @@ impl Queue {
         if publishes { plan.reserve_fences(cmd_count)?; }
         let min_room = cmd_count.max(1);
         if classic {
-            let (grow_caps, mut backlog_renders) = {
+            let (grow_caps, mut backlog_renders, want_comp_sib) = {
                 let g = self.inner.lock();
                 let caps = [
                     g.backlog[0].needs_grow(min_room),
@@ -564,7 +580,42 @@ impl Queue {
                 } else {
                     None
                 };
-                (caps, br)
+                let classic_can_fanout = computes
+                    && channels > 1
+                    && scs.needed == 0
+                    && (classic_has_batch_fanout || classic_has_indep_comp);
+                let want_sib = if classic_can_fanout
+                    && g.classic_compute_sib.is_none()
+                    && g.closed == Closed::Open
+                    && !g.destroyed
+                    && shim::timer_ns() >= g.sibling_backoff_until
+                {
+                    let ch0_in_flight = if classic_has_batch_fanout {
+                        0
+                    } else {
+                        self.stamp_slot.in_flight()
+                    };
+                    let bl_comp = !classic_has_batch_fanout
+                        && classic_has_indep_comp
+                        && ch0_in_flight == 0
+                        && g.backlog
+                            .iter()
+                            .flat_map(Fifo::iter)
+                            .flat_map(|d| d.cmds.iter().skip(d.next))
+                            .any(|c| c.pkt_type == compute_pkt);
+                    classic_compute_wants_sibling(
+                        channels,
+                        false,
+                        scs.needed != 0,
+                        ch0_in_flight,
+                        bl_comp,
+                        classic_has_indep_comp,
+                        classic_has_batch_fanout,
+                    )
+                } else {
+                    false
+                };
+                (caps, br, want_sib)
             };
             for (l, cap) in grow_caps.into_iter().enumerate() {
                 if let Some(cap) = cap {
@@ -583,6 +634,9 @@ impl Queue {
             }
             if computes_non_scs && !self.vm.classic_compute_ready() {
                 self.vm.ensure_classic_compute_mapped(ddev, &self.fw)?;
+            }
+            if want_comp_sib {
+                self.prepare_classic_compute_sibling();
             }
             if renders {
                 let backlog_renders = backlog_renders.take().unwrap_or_else(|| {
@@ -2439,5 +2493,79 @@ impl Queue {
         if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false) {
             self.fw.free_qid(qid);
         }
+    }
+
+    #[inline(never)]
+    fn prepare_classic_compute_sibling(&self) {
+        if self.spec.compute_channels() <= 1 || self.vm.is_faulted() || !self.fw.is_healthy() {
+            return;
+        }
+        let now = shim::timer_ns();
+        {
+            let g = self.inner.lock();
+            if g.classic_compute_sib.is_some()
+                || g.closed != Closed::Open
+                || g.destroyed
+                || now < g.sibling_backoff_until
+            {
+                return;
+            }
+        }
+        let Ok(claim) = self.quota.claim(QuotaKind::Queue) else {
+            self.inner.lock().sibling_backoff_until =
+                now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+            return;
+        };
+        let Ok(qid) = self.fw.alloc_qid() else {
+            self.inner.lock().sibling_backoff_until =
+                now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+            return;
+        };
+        let mut hold = QidHold {
+            fw: self.fw.clone(),
+            vm: self.vm.clone(),
+            qid,
+            claim: Some(claim),
+            lease: None,
+        };
+        let timeout_ms = self.wait_timeout_ms();
+        let Ok(owner) = ComputeOwner::new(timeout_ms) else {
+            self.inner.lock().sibling_backoff_until =
+                now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+            return;
+        };
+        let Ok(lease) = self.vm.lease_classic_compute(&self.fw, qid, &self.usage, timeout_ms)
+        else {
+            self.inner.lock().sibling_backoff_until =
+                now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+            return;
+        };
+        hold.lease = Some(lease.clone());
+        let Ok(mut sib) = KBox::new(
+            ClassicComputeSibling {
+                qid,
+                compute: ClassicCompute { lease, owner },
+                claim: None,
+            },
+            GFP_KERNEL,
+        ) else {
+            self.inner.lock().sibling_backoff_until =
+                now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+            return;
+        };
+        let mut g = self.inner.lock();
+        if g.closed != Closed::Open
+            || g.destroyed
+            || self.vm.is_faulted()
+            || g.classic_compute_sib.is_some()
+        {
+            drop(g);
+            drop(sib);
+            drop(hold);
+            return;
+        }
+        sib.claim = hold.keep();
+        g.classic_compute_sib = Some(sib);
+        self.sync_has_sibling_stamps(&g);
     }
 }
