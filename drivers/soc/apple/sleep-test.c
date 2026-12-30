@@ -5523,6 +5523,81 @@ static void apple_sleep_test_mbox_lost_veto(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_TO_IDLE), 0);
 }
 
+/* An unbound running must_stop coprocessor vetoes deep sleep before tasks freeze. */
+static void apple_sleep_test_unbound_coproc_veto(struct kunit *test)
+{
+	struct apple_sleep_test_coproc_state *st;
+	u32 *ps_regs, *asc_regs;
+	u8 *psd_regs;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	ps_regs = kunit_kcalloc(test, 4, sizeof(*ps_regs), GFP_KERNEL);
+	asc_regs = kunit_kcalloc(test, (ASC_CPU_CONTROL / sizeof(u32)) + 2,
+				 sizeof(*asc_regs), GFP_KERNEL);
+	psd_regs = kunit_kzalloc(test, 3 * SLEEP_PSD_STRIDE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	KUNIT_ASSERT_NOT_NULL(test, ps_regs);
+	KUNIT_ASSERT_NOT_NULL(test, asc_regs);
+	KUNIT_ASSERT_NOT_NULL(test, psd_regs);
+
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		st->saved_sleep = apple_sleep;
+		memcpy(st->saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		st->sleep.dev = &st->dummy_dev;
+		st->sleep.soc = &st->soc;
+		st->sleep.ps = (void __iomem *)ps_regs;
+		st->sleep.psd = (void __iomem *)psd_regs;
+		st->sleep.psd_len = 3 * SLEEP_PSD_STRIDE;
+		st->sleep.gate_count = 1;
+		st->sleep.gate[0] = (struct apple_sleep_gate){
+			.name = "dcp",
+			.bound = false,
+			.disabled = true,
+			.must_stop = true,
+			.ps = sizeof(u32),
+			.psd_start = 1,
+			.psd_end = 2,
+			.asc = (void __iomem *)asc_regs,
+		};
+		apple_sleep = &st->sleep;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore, st), 0);
+
+	/* Start with PSD slots powered off (SLEEP_PSD_OFF). */
+	*(u32 *)(psd_regs + 1 * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) = SLEEP_PSD_OFF;
+	*(u32 *)(psd_regs + 2 * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) = SLEEP_PSD_OFF;
+
+	/* Full power + RUN=1 on an unbound disabled must_stop node vetoes deep sleep. */
+	ps_regs[1] = FIELD_PREP(PS_ACTUAL, FIELD_MAX(PS_ACTUAL));
+	asc_regs[ASC_CPU_CONTROL / sizeof(u32)] = ASC_CPU_CONTROL_RUN;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+
+	/* Stopped CPU (RUN=0) with PSD slots off does not veto. */
+	asc_regs[ASC_CPU_CONTROL / sizeof(u32)] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	/* Below full power with PSD slots off does not veto. */
+	asc_regs[ASC_CPU_CONTROL / sizeof(u32)] = ASC_CPU_CONTROL_RUN;
+	ps_regs[1] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	/* Active coprocessor-owned PSD slot vetoes even when CPU PS is below full power. */
+	*(u32 *)(psd_regs + 1 * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) = 0;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(&st->sleep, true));
+
+	/* Bound driver or non-must_stop coprocessor does not veto. */
+	ps_regs[1] = FIELD_PREP(PS_ACTUAL, FIELD_MAX(PS_ACTUAL));
+	st->sleep.gate[0].bound = true;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	st->sleep.gate[0].bound = false;
+	st->sleep.gate[0].must_stop = false;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+}
+
 static bool sleep_test_vetoes;
 
 static bool apple_sleep_test_vetoes(struct device *dev)
@@ -6676,6 +6751,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
+	KUNIT_CASE(apple_sleep_test_unbound_coproc_veto),
 	KUNIT_CASE(apple_sleep_test_driver_veto),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
 	KUNIT_CASE(apple_sleep_test_t8142_alarm),

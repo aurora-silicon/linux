@@ -50,7 +50,9 @@ description: >
   pipehandler banks. A Type-C port is described by its core bank and, when
   SuperSpeed USB3 switching is enabled, its pipehandler bank, plus optional
   usb2phy and usb2evt banks to re-synchronize the eUSB2 host PHY with its
-  external repeater on Type-C hotplug: its DisplayPort alternate mode is
+  external repeater on Type-C hotplug, and an optional dp-clock bank for the
+  PMGR DisplayPort clock divider when the PHY drives native DisplayPort
+  alternate mode directly. Without dp-clock, DisplayPort alternate mode is
   driven by the display controller, which takes the PHY through its
   DisplayPort PHY (PHY_TYPE_DP) and has the PHY's power domains powered while
   it drives it.
@@ -173,6 +175,7 @@ allOf:
                 - description: USB3 PIPE interface controls
                 - description: USB2 PHY specific controls
                 - description: USB2 UTMI event counter controls
+                - description: PMGR DisplayPort clock divider register
             reg-names:
               minItems: 1
               items:
@@ -180,6 +183,7 @@ allOf:
                 - const: pipehandler
                 - const: usb2phy
                 - const: usb2evt
+                - const: dp-clock
             power-domains:
               items:
                 - description: The ATC's USB_AON power state
