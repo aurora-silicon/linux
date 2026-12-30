@@ -25,9 +25,9 @@
 //! another VM's flight also refreshes it, so "contended" means two VMs overlapped within
 //! [`SHARE_WINDOW_NS`]. While contended, a prefix's computes, horizon included, are capped at
 //! [`SHARE_BUDGET_NS`] over the queue's mean compute command time (an EWMA of CDM stage times read
-//! at retirement), at least one while a compute slot is free. A further prefix follows a flight
-//! with computes only while no job of another VM is pending and the published computes are
-//! estimated under the budget; it gets what they leave of it.
+//! at retirement), at least one while a compute slot is free. A further prefix follows
+//! published computes, also behind a later render-only flight, only while no job of another VM
+//! is pending and they are estimated under the budget; it gets what they leave of it.
 //! So a waiting VM waits for one budgeted prefix and the drain rather than
 //! every published horizon (one render prefix more when a VM's render-only flight precedes its
 //! compute prefix). Render-only flights are not budgeted and keep
@@ -743,13 +743,13 @@ impl Firmware {
             };
             let fits = published_ns < budget;
             self.engine.share_ns = if fits { budget - published_ns } else { budget };
-            // Under the share budget a flight with computes is followed only while its computes
-            // leave some of the budget and no other VM waits; a render-only flight (not
-            // budgeted) takes the usual limit. Passing the gated limit into `pick_affine`
-            // ensures a short-prefix compute VM does not override another VM's pick (and hide
-            // the contention hold) while contended.
+            // Under the share budget nothing follows published computes, also behind a later
+            // render-only flight, unless they leave some of the budget and no other VM waits;
+            // render-only flights alone (not budgeted) take the usual limit. Passing the gated
+            // limit into `pick_affine` ensures a short-prefix compute VM does not override
+            // another VM's pick (and hide the contention hold) while contended.
             let inflight = if budget != 0
-                && self.engine.flights.last().is_some_and(|t| {
+                && self.engine.flights.iter().any(|t| {
                     t.computes != 0
                         && (!fits
                             || self

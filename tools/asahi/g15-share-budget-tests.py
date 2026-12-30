@@ -13,9 +13,9 @@ the published computes' estimates; EWMA seeding and convergence; and the 24 MHz 
 Source checks: publish_prefix_into() caps the member loop and the horizon at the budget's cap
 (horizon stop 4) and hands it to horizon_ready(), with share_cap() wired to the pass's budget
 and the queue's mean; publish() notes the contention at the hold of another VM's job, gives a
-prefix what the published computes leave of the budget, and holds behind a flight with computes
-only when they leave nothing or a job of another VM is pending (render-only flights keep
-MAX_INFLIGHT), passing the gated
+prefix what the published computes leave of the budget, and holds behind any published flight with
+computes, not only the newest one, only when they leave nothing or a job of another VM is pending
+(render-only flights alone keep MAX_INFLIGHT), passing the gated
 flight limit to pick_affine() as well; stat_retire() feeds the EWMA through ticks_ns() over
 valid intervals only; and the aurora-g15/stats lines keep their existing formats, in order, with
 the "share:" line appended after them, rendered and parsed. With --mutations, the wiring checks
@@ -236,11 +236,11 @@ def source_checks(engine, poll):
          "the full flight count is the tuning constant")
     gate = re.search(
         r"let inflight = if budget != 0\s*&&\s*"
-        r"self\.engine\.flights\.last\(\)\.is_some_and\(\|t\| \{\s*t\.computes != 0\s*&& \(!fits\s*\|\| "
+        r"self\.engine\.flights\.iter\(\)\.any\(\|t\| \{\s*t\.computes != 0\s*&& \(!fits\s*\|\| "
         r"self\s*\.engine\s*\.pending\s*\.iter\(\)\s*\.any\(\|j\| !Arc::ptr_eq\(&j\.vm, &t\.job\.vm\)\)\)\s*\}\)\s*\{\s*"
         r"1\s*\}\s*else\s*\{\s*max_inflight\s*\};",
         publish)
-    need(gate is not None, "inflight gates on the budget, the newest flight's computes and a waiting VM")
+    need(gate is not None, "inflight gates on the budget, any published flight's computes and a waiting VM")
     affine = re.search(r"self\.engine\.pick_affine\(rr,\s*inflight,\s*now\)", publish)
     need(affine is not None and gate.start() < affine.start(),
          "pick_affine uses the gated flight limit")
@@ -285,29 +285,34 @@ WIRING_MUTANTS = {
     "inflight-contention-disconnected": (
         "            let inflight = if budget != 0\n",
         "            let inflight = if false\n",
-        "inflight gates on the budget, the newest flight's computes and a waiting VM",
+        "inflight gates on the budget, any published flight's computes and a waiting VM",
     ),
     "inflight-gate-dropped": (
         "                    t.computes != 0\n                        && (!fits\n",
         "                    (!fits\n",
-        "inflight gates on the budget, the newest flight's computes and a waiting VM",
+        "inflight gates on the budget, any published flight's computes and a waiting VM",
+    ),
+    "inflight-newest-flight-only": (
+        "self.engine.flights.iter().any(|t| {\n                    t.computes != 0\n",
+        "self.engine.flights.last().is_some_and(|t| {\n                    t.computes != 0\n",
+        "inflight gates on the budget, any published flight's computes and a waiting VM",
     ),
     "inflight-ignores-published": (
         "                        && (!fits\n                            || self\n",
         "                        && (false\n                            || self\n",
-        "inflight gates on the budget, the newest flight's computes and a waiting VM",
+        "inflight gates on the budget, any published flight's computes and a waiting VM",
     ),
     "inflight-ignores-waiting-vm": (
         ".any(|j| !Arc::ptr_eq(&j.vm, &t.job.vm))",
         ".any(|_| false)",
-        "inflight gates on the budget, the newest flight's computes and a waiting VM",
+        "inflight gates on the budget, any published flight's computes and a waiting VM",
     ),
     "published-not-deducted": ("if fits { budget - published_ns } else { budget }", "budget",
                                "a prefix gets what the published computes leave of the budget"),
     "inflight-ignores-contention": (
         "                }) {\n                1\n            } else {\n                max_inflight\n            };",
         "                }) {\n                max_inflight\n            } else {\n                max_inflight\n            };",
-        "inflight gates on the budget, the newest flight's computes and a waiting VM",
+        "inflight gates on the budget, any published flight's computes and a waiting VM",
     ),
     "affine-ignores-gate": ("self.engine.pick_affine(rr, inflight, now)",
                             "self.engine.pick_affine(rr, max_inflight, now)",
