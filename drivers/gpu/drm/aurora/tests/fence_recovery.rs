@@ -1724,9 +1724,11 @@ mod suite {
             ok!(c4_slot_push(&slot, c, t));
         }
         let (_, s5) = ok!(c4_slot_push(&slot, false, T::G17pRender(tail.as_ptr())));
+        // The unset TA pair still has a valid, earlier FS interval [100, 200).
+        let early = unset[3] - unset[2];
         eqs!(slot.retire_hardirq(s5, 1) => 5, usage.ns(ENGINE_COMPUTE) => 1_000_000_000,
             usage.ns(ENGINE_TILING) => ns(freq / 2),
-            usage.ns(ENGINE_RENDER) => 3_000_000_000 + ns(freq / 4));
+            usage.ns(ENGINE_RENDER) => ns(3 * freq + freq / 4 + early));
     }
 
     #[test]
@@ -1883,6 +1885,155 @@ mod suite {
     }
 
     #[test]
+    fn test_fdinfo_compute_admission() {
+        use fence::{FwTimes, ENGINE_COMPUTE, ENGINE_RENDER};
+        // A 7161.5 us admission span includes 6412.5 us waiting for FS.
+        // The same 749 us must be charged in either IRQ order.
+        let start = 1000u64;
+        let ready = start + 153_900;
+        let end = ready + 17_976;
+        let pass = [10, 20, start, ready];
+        for consumer_first in [false, true] {
+            let (usage, comp) = c4_usage_slot!();
+            let rend = stamp_slot!(9);
+            rend.set_usage(usage.clone());
+            let (_, r) = ok!(c4_slot_push(&rend, false, FwTimes::M5Render(pass.as_ptr())));
+            // Render stamp slots use the queue ID, the dependency uses the FS ID.
+            let fs = Some(fence::EngineKick::new(5));
+            let ptr = core::ptr::null();
+            checks!(rend.set_submit_meta(r, fs, 11, false, false, ptr, None).is_none());
+            let (_, c) = ok!(c4_slot_push(&comp, true, FwTimes::M5Compute([start, end])));
+            let src = Some(usage.wait_for(3, 12, 0, &[(5, 11, 1)]));
+            checks!(comp.set_submit_meta(c, src, 12, false, false, ptr, None).is_none());
+            if !consumer_first {
+                eqs!(rend.retire_hardirq(r, 1) => 1);
+            }
+            eqs!(usage.ns(ENGINE_COMPUTE) => 0);
+            let mut raw = (0, 0, false);
+            let n = comp.retire_hardirq_with_feed(c, 1, |s, e, measured| raw = (s, e, measured));
+            eqs!(n => 1);
+            checks!(raw == (start, end, true));
+            if consumer_first {
+                eqs!(usage.ns(ENGINE_COMPUTE) => 0, rend.retire_hardirq(r, 1) => 1);
+            }
+            eqs!(usage.ns(ENGINE_COMPUTE) => 749_000, usage.ns(ENGINE_RENDER) => 6_412_500);
+        }
+    }
+
+    #[test]
+    fn test_fdinfo_compute_late_waits() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, comp) = c4_usage_slot!();
+        let sib = stamp_slot!(4);
+        sib.set_usage(usage.clone());
+        let (_, p) = ok!(c4_slot_push(&comp, true, FwTimes::M5Compute([24, 120])));
+        let ptr = core::ptr::null();
+        let src = Some(fence::EngineKick::new(3));
+        checks!(comp.set_submit_meta(p, src, 7, false, false, ptr, None).is_none());
+        let (_, s) = ok!(c4_slot_push(&sib, true, FwTimes::M5Compute([240, 360])));
+        let src = Some(fence::EngineKick::new(4));
+        checks!(sib.set_submit_meta(s, src, 7, false, false, ptr, None).is_none());
+        let (_, c) = ok!(c4_slot_push(&comp, true, FwTimes::M5Compute([0; 2])));
+        let src = Some(usage.wait_for(3, 8, 7, &[(4, 7, 1)]));
+        checks!(comp.set_submit_meta(c, src, 8, false, false, ptr, None).is_none());
+        eqs!(comp.retire_hardirq(c, 1) => 2, usage.ns(ENGINE_COMPUTE) => 4000);
+        comp.note_compute_record(8, 48, 408);
+        eqs!(usage.ns(ENGINE_COMPUTE) => 4000, sib.retire_hardirq(s, 1) => 1);
+        comp.note_compute_record(8, 48, 480);
+        eqs!(usage.ns(ENGINE_COMPUTE) => 11_000);
+    }
+
+    #[test]
+    fn test_fdinfo_multi_pipe_union() {
+        use fence::{FwTimes, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
+        let (usage, a) = c4_usage_slot!();
+        let b = stamp_slot!(4);
+        b.set_usage(usage.clone());
+        // Newer pipe first, then a gap, a bridge, and a nested interval.
+        // TA, FS and CDM may legitimately run concurrently.
+        for (slot, s, e, total) in [
+            (&a, 8, 12, 4), (&b, 1, 5, 8), (&a, 3, 10, 11), (&b, 4, 6, 11),
+            (&b, 1, 12, 11), (&a, 12, 14, 13), (&b, 20, 23, 16),
+        ] {
+            let pass = [s * 24, e * 24, s * 24, e * 24];
+            let compute = FwTimes::M5Compute([s * 24, e * 24]);
+            ok!(c4_slot_push(slot, true, compute));
+            let (_, r) = ok!(c4_slot_push(slot, false, FwTimes::M5Render(pass.as_ptr())));
+            eqs!(slot.retire_hardirq(r, 1) => 2);
+            for engine in [ENGINE_TILING, ENGINE_RENDER, ENGINE_COMPUTE] {
+                eqs!(usage.ns(engine) => total * 1000);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fdinfo_invalid_and_wrap() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, slot) = c4_usage_slot!();
+        let wrap = 1u64 << 54;
+        for ticks in [[0, 0], [0, 240], [100, 0], [10, 10], [200, 100],
+            [wrap - 24, 24], [1, u64::MAX]] {
+            let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute(ticks)));
+            eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => 0);
+        }
+        for ticks in [[wrap - 48, wrap - 24], [24, 48], [48, 72]] {
+            let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute(ticks)));
+            eqs!(slot.retire_hardirq(c, 1) => 1);
+        }
+        eqs!(usage.ns(ENGINE_COMPUTE) => 3000);
+    }
+
+    #[test]
+    fn test_fdinfo_late_kick_wrap() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, slot) = c4_usage_slot!();
+        let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute([0; 2])));
+        slot.set_kick(c, 1u64 << 40);
+        eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => 0);
+        // A zero low word is valid only for a real outstanding kick.
+        slot.note_compute_record(0, 0, 48);
+        slot.note_compute_record(0, 48, 24);
+        slot.note_compute_record(0, 24, 48);
+        slot.note_compute_record(0, 48, 72);
+        eqs!(usage.ns(ENGINE_COMPUTE) => 1000);
+    }
+
+    #[test]
+    fn test_fdinfo_disjoint_bursts() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, slot) = c4_usage_slot!();
+        let n = fence::STAMP_RING_SIZE as u64 + 4;
+        for i in 1..=n {
+            let start = i * 48;
+            let ticks = [start, start + 24];
+            let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute(ticks)));
+            eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => i * 1000);
+        }
+        // Dropping old spans must not allow an old duplicate to count twice.
+        let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute([48, 72])));
+        eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => n * 1000);
+    }
+
+    #[test]
+    fn test_fdinfo_unresolved_wait() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, slot) = c4_usage_slot!();
+        let ptr = core::ptr::null();
+        let src = Some(usage.wait_for(3, 1, 0, &[(5, 1, 1)]));
+        let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute([24, 240])));
+        checks!(slot.set_submit_meta(c, src, 1, false, false, ptr, None).is_none());
+        // Lose the producer and fill the bounded wait table before retirement.
+        for kick in 2..=fence::STAMP_RING_SIZE as u64 + 2 {
+            let _ = usage.wait_for(3, kick, 0, &[(5, kick, 1)]);
+        }
+        eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => 0);
+        let (_, next) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute([240, 264])));
+        let independent = Some(fence::EngineKick::new(4));
+        checks!(slot.set_submit_meta(next, independent, 1, false, false, ptr, None).is_none());
+        eqs!(slot.retire_hardirq(next, 1) => 1, usage.ns(ENGINE_COMPUTE) => 1000);
+    }
+
+    #[test]
     fn test_m5_compute_record_ticks() {
         use fence::{EngineTime, FwTimes, ENGINE_COMPUTE};
         let freq = fence::COMMAND_TIMESTAMP_HZ;
@@ -1897,7 +2048,7 @@ mod suite {
             Some(s)
         };
         let hw = |s: u64| s & 0x00ff_ffff;
-        let usage = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let usage = ok!(EngineTime::new(true));
         let slot = ok!(mk(33));
         slot.set_usage(usage.clone());
         let (s1, s2) = (
@@ -1918,7 +2069,7 @@ mod suite {
         g17p.note_compute_record(0x9, 2000, 2000 + freq);
         checks!(!g17p.awaits_compute_record(hw(s3)));
 
-        let late = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let late = ok!(EngineTime::new(false));
         g17p.set_usage(late.clone());
         let s4 = ok!(push(&g17p, FwTimes::G17pCompute([0; 2]), 0x200_0000_000a));
         eqs!(g17p.retire_hardirq(hw(s4), 1) => 2, late.ns(ENGINE_COMPUTE) => 1_000_000_000);
@@ -1932,7 +2083,7 @@ mod suite {
     fn test_classic_fw_times_charge_engine_time() {
         use fence::{EngineTime, FwTimes, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
         let freq = fence::COMMAND_TIMESTAMP_HZ;
-        let usage = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let usage = ok!(EngineTime::new(false));
         let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(3, core::ptr::null_mut()), GFP_KERNEL,
         ));

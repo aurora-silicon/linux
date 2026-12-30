@@ -485,10 +485,10 @@ mod suite {
         let ts_node = ok!(fence::TsDropNode::new(KVec::new()));
         let ticks = [0u64; 2];
         // Mismatched stamp leaves timestamps unattached and returned to caller.
-        let ret = slot.set_submit_meta(s1, 0x111, true, true, ticks.as_ptr(), Some(ts_node));
+        let ret = slot.set_submit_meta(s1, None, 0x111, true, true, ticks.as_ptr(), Some(ts_node));
         checks!(ret.is_some(), !slot.host_timestamps_pending(), !slot.traversal_running());
         // Matching head stamp attaches timestamps, kick, ray, and ticks in one lock.
-        checks!(slot.set_submit_meta(s2, 0x222, true, true, ticks.as_ptr(), ret).is_none());
+        checks!(slot.set_submit_meta(s2, None, 0x222, true, true, ticks.as_ptr(), ret).is_none());
         checks!(slot.host_timestamps_pending(), slot.traversal_running());
 
         let (pf1, ps1) = ok!(prod_slot.push(true));
