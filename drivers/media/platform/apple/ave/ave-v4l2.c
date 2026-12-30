@@ -863,9 +863,14 @@ static int ave_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned i
 			return -EINVAL;
 		slot = 0;
 		for (unsigned int i = 0; i < f->num_planes; i++) {
+			unsigned long plane;
+
 			if (sizes[i] < f->plane_fmt[i].sizeimage || sizes[i] > budget)
 				return -EINVAL;
-			slot += ave_plane_window(sizes[i]);
+			plane = ave_plane_window(sizes[i]);
+			if (plane > budget - slot)
+				return -ENOMEM;
+			slot += plane;
 		}
 		/*
 		 * VIDIOC_CREATE_BUFS may ask for more than the format needs.
@@ -2857,6 +2862,26 @@ static void ave_fmt_create_bufs_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_queue_window(vq), AVE_CAPTURE_BUDGET);
 }
 
+static void ave_fmt_create_bufs_window_overflow_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, 0, 0);
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_P010M, 8192, 4352);
+	struct vb2_queue *vq = v4l2_m2m_get_vq(t->ctx.fh.m2m_ctx, out.type);
+	unsigned int count = 8, planes = 2;
+	unsigned int sizes[VIDEO_MAX_PLANES] = { SZ_1G + 1, SZ_1G + 1 };
+
+	t->ave.variant = &ave_t8142;
+	KUNIT_ASSERT_TRUE(test, ave_main10_supported(&t->ave));
+	ave_fmt_negotiate(test, &cap, 0);
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_ASSERT_EQ(test, out.fmt.pix_mp.num_planes, 2);
+	/* Both requested plane windows round to 2 GiB: never wrap the slot. */
+	KUNIT_EXPECT_EQ(test, ave_queue_setup(vq, &count, &planes, sizes, NULL),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(vq), 0);
+}
+
 /* A client can ask for CAPTURE buffers that hold the largest frame of its session. */
 static void ave_fmt_coded_room_test(struct kunit *test)
 {
@@ -3018,6 +3043,7 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_8k_buffers_test),
 	KUNIT_CASE(ave_fmt_8k_stride_test),
 	KUNIT_CASE(ave_fmt_create_bufs_test),
+	KUNIT_CASE(ave_fmt_create_bufs_window_overflow_test),
 	KUNIT_CASE(ave_fmt_coded_room_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
 	KUNIT_CASE(ave_fmt_colorimetry_test),
