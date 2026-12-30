@@ -4304,6 +4304,15 @@ static int dcp_desktop_dptx_disconnect_oob(struct apple_dcp *dcp, u32 port)
  * is reported by nothing else: the DP-to-HDMI converter keeps its DP link
  * up without a sink and the firmware sees no change.
  */
+/* The fixed HDMI display is gone: report it, without releasing its link. */
+void dcp_hdmi_report_gone(struct apple_dcp *dcp)
+{
+	struct apple_connector *con = dcp->fixed_connector;
+
+	if (con && READ_ONCE(con->connected))
+		disconnected_hpd_event(con);
+}
+
 /* The HDMI display gives its pipeline up: report it gone, release its link. */
 void dcp_hdmi_yield_link(struct apple_dcp *dcp)
 {
@@ -7971,6 +7980,8 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 		if (!dcp_fixed_hdmi_hpd_level(dcp)) {
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);
+			/* The converter's power-down may have waited for this release. */
+			dcp_fabric_hdmi_converter_idle(dcp);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
 			if (dcp->t6041_ext_idle)
 				dcp_ext_idle_kick(dcp);

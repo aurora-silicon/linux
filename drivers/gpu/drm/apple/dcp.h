@@ -299,6 +299,7 @@ void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp);
 void dcp_hdmi_disconnect(struct apple_dcp *dcp);
 void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms);
 void dcp_hdmi_yield_link(struct apple_dcp *dcp);
+void dcp_hdmi_report_gone(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);
 void dcp_ext_plug_done(struct apple_dcp *dcp, bool plug);
 
