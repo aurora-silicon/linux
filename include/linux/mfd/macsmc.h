@@ -470,6 +470,7 @@ int macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
 			      unsigned int min_step_rpm);
 int macsmc_hwmon_fans_request_manual(struct device *dev, unsigned int permille,
 				     unsigned int min_step_rpm);
+bool macsmc_hwmon_fans_managed(struct device *dev);
 bool macsmc_hwmon_hotspot_assist_available(void);
 int macsmc_hwmon_hotspot_assist_policy(struct device *dev,
 				       struct macsmc_hwmon_fan_assist *policy);
@@ -483,6 +484,11 @@ static inline int macsmc_hwmon_fans_request_manual(struct device *dev, unsigned 
 						   unsigned int min_step_rpm)
 {
 	return -ENODEV;
+}
+
+static inline bool macsmc_hwmon_fans_managed(struct device *dev)
+{
+	return false;
 }
 static inline bool macsmc_hwmon_hotspot_assist_available(void)
 {
