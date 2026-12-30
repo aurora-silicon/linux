@@ -562,7 +562,8 @@ impl Queue {
         }
         if !resumed {
             *outputs = Self::prepare_outputs(
-                file, out_syncs, self.spec.is_m5_family(), &self.progress_timeline,
+                file, out_syncs, Self::needs_timeline_inner_chain(self.spec),
+                &self.progress_timeline,
             )?;
             *out = OutFenceLease::take(self);
         }
@@ -622,6 +623,10 @@ impl Queue {
             file.set_syncobj_wait_hint(util_min, duration_ms);
         }
         Ok(())
+    }
+    #[inline]
+    pub(super) fn needs_timeline_inner_chain(spec: &'static ChipSpec) -> bool {
+        spec.is_m5_family()
     }
     pub(super) fn prepare_outputs(
         file: &kernel::drm::File<AuroraFile>, out_syncs: &[uapi::drm_aurora_sync],
@@ -692,7 +697,7 @@ impl Queue {
             Some(shim::OutFence::new().ok_or(ENOMEM)?)
         } else { None };
         let tl_node = if anchor_idx.is_some() {
-            Some(shim::TimelineNode::new().ok_or(ENOMEM)?)
+            Some(shim::TimelineNode::new_opt(track_waiters).ok_or(ENOMEM)?)
         } else { None };
         Ok(KickOutputs {
             stack: stack_out, len: stack_out_len, heap: heap_out,
