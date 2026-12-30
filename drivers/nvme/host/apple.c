@@ -4432,6 +4432,8 @@ static int apple_nvme_sleep_flush(struct apple_nvme *anv)
 
 static bool apple_nvme_sleep_wanted(struct apple_nvme *anv)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_sleep_wanted, anv);
+
 	return anv->sleep_registered &&
 	       pm_suspend_target_state == PM_SUSPEND_MEM && pm_suspend_via_firmware() &&
 	       nvme_ctrl_state(&anv->ctrl) == NVME_CTRL_LIVE && anv->owns_rtkit &&
@@ -4509,8 +4511,15 @@ static int apple_nvme_suspend(struct device *dev)
 	    (pm_suspend_target_state == PM_SUSPEND_MEM && pm_suspend_via_firmware())))
 		return apple_nvme_m5_prepare(anv);
 
-	/* A sleep right after a wake, as from a dark wake: let that reset finish first. */
+	/*
+	 * A sleep right after a wake, as from a dark wake: let that reset finish first, and then
+	 * the namespace scan it started. The scan's admin commands are not part of the freeze
+	 * below. Once ANS has lost its power, nothing completes one that was in flight, and the
+	 * next reset waits for the admin queue's only tag.
+	 */
 	flush_work(&anv->ctrl.reset_work);
+	if (nvme_ctrl_state(&anv->ctrl) == NVME_CTRL_LIVE)
+		flush_work(&anv->ctrl.scan_work);
 	state = nvme_ctrl_state(&anv->ctrl);
 	if (state == NVME_CTRL_RESETTING || state == NVME_CTRL_CONNECTING)
 		return -EBUSY;
