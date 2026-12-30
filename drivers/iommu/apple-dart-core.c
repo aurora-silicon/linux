@@ -3771,6 +3771,18 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 	 */
 	if (dart->retained_mtp_translated)
 		ias = dart->ias;
+	/*
+	 * An unlocked 4-level DART with no DMA offset can keep a narrow
+	 * apple,dma-range allocator aperture while widening the page table
+	 * to cover firmware-requested direct mappings (for example, T8122
+	 * dcpext firmware segments at 0x10040000000 alongside a 36-bit low
+	 * allocator window on OS 14.7).
+	 */
+	if (!dart->locked && dart->four_level && !dart->dma_offset &&
+	    (!dart->cold_gen3 || dart->cold_gen3_4level) &&
+	    cfg->direct_max > translated_max &&
+	    cfg->direct_max <= DMA_BIT_MASK(dart->ias))
+		ias = min_t(u32, dart->ias, fls64(cfg->direct_max));
 	if (!apple_dart_dma_window_aligned(dma_min, dma_max, dart->pgsize))
 		return -EINVAL;
 	if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(dart->ias))
@@ -4760,6 +4772,50 @@ static int apple_dart_parse_dma_window(struct device *dev,
 	return 0;
 }
 
+static dma_addr_t apple_dart_resv_regions_direct_max(struct list_head *regions)
+{
+	struct iommu_resv_region *region;
+	dma_addr_t max_end = 0;
+
+	list_for_each_entry(region, regions, list) {
+		u64 start, end;
+
+		if (!region->length)
+			continue;
+
+		switch (region->type) {
+		case IOMMU_RESV_DIRECT:
+		case IOMMU_RESV_DIRECT_RELAXABLE:
+			start = region->start;
+			break;
+		case IOMMU_RESV_TRANSLATED:
+			start = region->dva;
+			break;
+		default:
+			continue;
+		}
+
+		if (!check_add_overflow(start, (u64)region->length - 1, &end) &&
+		    end > max_end)
+			max_end = end;
+	}
+	return max_end;
+}
+
+static dma_addr_t apple_dart_direct_resv_max(struct device *dev)
+{
+	LIST_HEAD(regions);
+	dma_addr_t max_end;
+
+	if (!dev || !dev->of_node)
+		return 0;
+
+	of_iommu_get_resv_regions(dev, &regions);
+	max_end = apple_dart_resv_regions_direct_max(&regions);
+	iommu_put_resv_regions(dev, &regions);
+	return max_end;
+}
+
 static int apple_dart_configure_stream(struct device *dev, struct apple_dart *dart,
 				       const struct of_phandle_args *args)
 {
@@ -4796,6 +4852,7 @@ static int apple_dart_configure_stream(struct device *dev, struct apple_dart *da
 		if (!cfg)
 			return -ENOMEM;
 		cfg->supports_bypass = true;
+		cfg->direct_max = apple_dart_direct_resv_max(dev);
 		dev_iommu_priv_set(dev, cfg);
 	} else {
 		struct apple_dart *first = cfg->stream_maps[0].dart;

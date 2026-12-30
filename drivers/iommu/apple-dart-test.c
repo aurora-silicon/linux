@@ -5000,6 +5000,228 @@ static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, U64_MAX, &dva), -ERANGE);
 }
 
+/*
+ * Unlocked 42-bit T8122 dcpext_dart keeps a 36-bit low allocator window on
+ * OS 14.7 while boot-loader firmware direct mappings live at 0x10040000000
+ * (1 TiB + 1 GiB). Without direct_max, the finalized 3-level domain rejects
+ * 0x10040000000 with -ERANGE; when direct_max covers the firmware segment,
+ * the domain widens to 41 bits (4-level) while keeping the low DMA aperture
+ * and rejecting unrelated bit-41 prefixes.
+ */
+static void apple_dart_test_t8122_dcpext_window(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_t8110(test, "apple-dart-t8122-dcpext");
+	struct apple_dart_master_cfg master = {};
+	struct apple_dart_domain *dd;
+	struct iommu_iotlb_gather gather;
+	const u64 fw_iova = 0x10040000000ULL;
+	const u64 dma_iova = 0x800000000ULL;
+	size_t mapped = 0;
+	u64 dva = 0;
+
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->four_level = true;
+	dart->locked = false;
+	dart->num_streams = 32;
+	master.stream_maps[0].dart = dart;
+	__set_bit(5, master.stream_maps[0].sidmap);
+
+	/* Without high direct mappings, the low 36-bit window stays 3-level and rejects bit 40. */
+	master.dma_min = dma_iova;
+	master.dma_max = dma_iova + 0x7ffff0000ULL - 1;
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(36));
+	KUNIT_EXPECT_EQ(test, apple_dart_map_pages(&dd->domain, fw_iova, SZ_1M, SZ_16K, 1,
+						   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
+						   &mapped), -ERANGE);
+	free_io_pgtable_ops(dd->pgtbl_ops);
+
+	/* High firmware direct mapping widens the table to 41 bits with low aperture. */
+	master.direct_max = fw_iova + SZ_16K - 1;
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(41));
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, dma_iova);
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end, dma_iova + 0x7ffff0000ULL - 1);
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test, apple_dart_map_pages(&dd->domain, fw_iova, SZ_1M, SZ_16K, 1,
+						   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
+						   &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, fw_iova),
+			(phys_addr_t)SZ_1M);
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test, apple_dart_map_pages(&dd->domain, dma_iova, SZ_2M, SZ_16K, 1,
+						   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
+						   &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, dma_iova),
+			(phys_addr_t)SZ_2M);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, fw_iova ^ BIT_ULL(41), &dva),
+			-ERANGE);
+	iommu_iotlb_gather_init(&gather);
+	KUNIT_EXPECT_EQ(test, apple_dart_unmap_pages(&dd->domain, fw_iova, SZ_16K, 1,
+						     &gather), (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_unmap_pages(&dd->domain, dma_iova, SZ_16K, 1,
+						     &gather), (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, fw_iova), 0);
+	free_io_pgtable_ops(dd->pgtbl_ops);
+	pm_runtime_disable(dart->dev);
+}
+
+/*
+ * IOMMU_RESV_TRANSLATED stores the physical address in region->start and the
+ * IOVA/DVA in region->dva. High-PA / low-DVA translated regions (such as
+ * J813/T8142 ISP firmware carveouts above 1 TiB DRAM mapped at low DVAs) must
+ * NOT widen an unlocked 4-level DART out of its 3-level window, while high-DVA
+ * translated regions (>1 TiB region->dva) and high IOMMU_RESV_DIRECT regions
+ * must widen it.
+ */
+static void apple_dart_test_direct_resv_max(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_t8110(test, "apple-dart-resv-max");
+	struct apple_dart_master_cfg master = {};
+	struct apple_dart_domain *dd;
+	struct iommu_resv_region isp_fw0 = {
+		.start = 0x10000ef0000ULL,
+		.dva = 0x0,
+		.length = 0xd68000,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region isp_fw1 = {
+		.start = 0x100025dc000ULL,
+		.dva = 0xd68000,
+		.length = 0x984000,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region isp_heap = {
+		.start = 0x103dc4e4000ULL,
+		.dva = 0x16ec000,
+		.length = 0x114000,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region high_resv = {
+		.start = 0x20000000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_RESERVED,
+	};
+	struct iommu_resv_region zero_direct = {
+		.start = 0x20000000000ULL,
+		.length = 0,
+		.type = IOMMU_RESV_DIRECT,
+	};
+	struct iommu_resv_region wrap_tr = {
+		.start = 0x100000000ULL,
+		.dva = U64_MAX - SZ_16K + 1,
+		.length = SZ_32K,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region high_tr = {
+		.start = 0x120000000ULL,
+		.dva = 0x10040000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region high_direct = {
+		.start = 0x10080000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_DIRECT,
+	};
+	struct iommu_resv_region high_relax = {
+		.start = 0x100c0000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_DIRECT_RELAXABLE,
+	};
+	LIST_HEAD(regions);
+	u32 na, ns;
+
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->four_level = true;
+	dart->locked = false;
+	dart->num_streams = 32;
+	master.stream_maps[0].dart = dart;
+	__set_bit(0, master.stream_maps[0].sidmap);
+
+	/* High-PA / low-DVA translated regions must keep a 35-bit DART 3-level. */
+	list_add_tail(&isp_fw0.list, &regions);
+	list_add_tail(&isp_fw1.list, &regions);
+	list_add_tail(&isp_heap.list, &regions);
+	list_add_tail(&high_resv.list, &regions);
+	list_add_tail(&zero_direct.list, &regions);
+	list_add_tail(&wrap_tr.list, &regions);
+
+	master.dma_min = 0;
+	master.dma_max = DMA_BIT_MASK(35);
+	master.direct_max = apple_dart_resv_regions_direct_max(&regions);
+	KUNIT_EXPECT_EQ(test, master.direct_max, (dma_addr_t)0x17fffffULL);
+
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(35));
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, 0);
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end, DMA_BIT_MASK(35));
+	free_io_pgtable_ops(dd->pgtbl_ops);
+
+	/* High-DVA (>1 TiB) translated region widens an unlocked 4-level DART. */
+	INIT_LIST_HEAD(&regions);
+	list_add_tail(&high_tr.list, &regions);
+	master.dma_min = 0x800000000ULL;
+	master.dma_max = 0x800000000ULL + 0x7ffff0000ULL - 1;
+	master.direct_max = apple_dart_resv_regions_direct_max(&regions);
+	KUNIT_EXPECT_EQ(test, master.direct_max, (dma_addr_t)(0x10040000000ULL + SZ_16K - 1));
+
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(41));
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, 0x800000000ULL);
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end,
+			0x800000000ULL + 0x7ffff0000ULL - 1);
+	free_io_pgtable_ops(dd->pgtbl_ops);
+
+	/* Direct and direct-relaxable regions use region->start. */
+	list_add_tail(&high_direct.list, &regions);
+	KUNIT_EXPECT_EQ(test, apple_dart_resv_regions_direct_max(&regions),
+			(dma_addr_t)(0x10080000000ULL + SZ_16K - 1));
+	list_add_tail(&high_relax.list, &regions);
+	KUNIT_EXPECT_EQ(test, apple_dart_resv_regions_direct_max(&regions),
+			(dma_addr_t)(0x100c0000000ULL + SZ_16K - 1));
+
+	/* End-to-end OF path picks the translated DVA end rather than phys. */
+	if (!of_property_read_u32(of_root, "#address-cells", &na) && na == 2 &&
+	    !of_property_read_u32(of_root, "#size-cells", &ns) && ns == 2) {
+		struct device_node *np __free(device_node) = NULL;
+		struct device *dev;
+
+		KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_dart_ave_text_test), 0);
+		np = of_find_node_by_path("/kunit-ave-bus/encoder");
+		KUNIT_ASSERT_NOT_NULL(test, np);
+		dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dev);
+		dev->of_node = np;
+		KUNIT_EXPECT_EQ(test, apple_dart_direct_resv_max(dev),
+				(dma_addr_t)0x10000287fffULL);
+	}
+
+	pm_runtime_disable(dart->dev);
+}
+
 static void apple_dart_test_mtp_narrow_validation(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_tunnel(test);
@@ -6297,6 +6519,8 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_retained_mtp_translated_ias),
 	KUNIT_CASE(apple_dart_test_piodma_window),
 	KUNIT_CASE(apple_dart_test_iova_to_dva_hw_ias),
+	KUNIT_CASE(apple_dart_test_t8122_dcpext_window),
+	KUNIT_CASE(apple_dart_test_direct_resv_max),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_validation),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_range),
