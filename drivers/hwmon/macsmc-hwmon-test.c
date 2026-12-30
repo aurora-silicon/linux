@@ -3065,19 +3065,152 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ftst_writes, 2);
 }
 
+static int fan_test_profile;
+static unsigned int fan_test_profile_reads;
+
+static int fan_test_read_profile(struct macsmc_hwmon *hwmon)
+{
+	fan_test_profile_reads++;
+	return fan_test_profile;
+}
+
 static void macsmc_fan_test_cooling_profiles(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
 	struct macsmc_hwmon *hwmon = &t->hwmon;
 	struct thermal_cooling_device cdev = { .devdata = hwmon };
 	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	struct thermal_zone_device *tz;
 	int perf = PLATFORM_PROFILE_PERFORMANCE;
 	int balanced = PLATFORM_PROFILE_BALANCED;
 	int low = PLATFORM_PROFILE_LOW_POWER;
 
 	fan_test_cooling_init(test, t);
+
+	/* Neither die limits nor fan guard configured: fail safe to full curve. */
+	fans->guard_listed = false;
+	fans->guard_limit = 0;
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 80000), 1000);
+	fans->guard_limit = 100000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 1000);
+
+	/* Guard listed without a guard limit also fails safe. */
+	fans->guard_listed = true;
+	fans->guard_limit = 0;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 1000);
+
+	/*
+	 * Guard-only board (e.g. M1/M2/M4 Pro/Max with apple,fan-guard-millicelsius
+	 * and no apple,soc-die-passive-millicelsius): profile curves anchor at the
+	 * guard limit and honour fan_guard_c overrides.
+	 */
+	fans->guard_limit = 100000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, -ENODEV, 80000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, perf, 90000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 95000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 100000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 96000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 98000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 100000), 1000);
+	fan_guard_c = 90;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 85000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 86000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 88000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 90000), 1000);
+	fan_guard_c = 120;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 95000), 500);
+	fan_guard_c = 0;
+
+	/* Guard-only macsmc_fan_get_temp() must read CLPC profile and limit demand. */
+	hwmon->die_count = 0;
+	fan_test_profile = balanced;
+	fan_test_profile_reads = 0;
+	kunit_activate_static_stub(test, macsmc_fan_read_profile, fan_test_read_profile);
+	tz = macsmc_fan_register(hwmon);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+	/* Enabling the zone runs an initial update; reset count and filter baseline. */
+	KUNIT_EXPECT_EQ(test, fan_test_profile_reads, 1U);
+	fan_test_profile_reads = 0;
+	fans->temp_valid = false;
+
+	/* 80 C in balanced: trip state is active (6), but ceiling is 0 so fans stay off. */
+	fan_test_sample(test, tz, 0, FAN_TEST_T80, 6);
+	KUNIT_EXPECT_EQ(test, fan_test_profile_reads, 1U);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 0U);
+	fan_test_released(test, t);
+
+	/* 95 C in balanced: ceiling lifts to 500 permille (half RPM range). */
+	fan_test_sample(test, tz, 0, FAN_TEST_T95, 10);
+	KUNIT_EXPECT_EQ(test, fan_test_profile_reads, 2U);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 500U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 500U);
+	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+
+	/* Switching to low-power at 95 C drops ceiling back to 0 and releases fans. */
+	fan_test_profile = low;
+	fan_test_sample(test, tz, 0, FAN_TEST_T95, 10);
+	KUNIT_EXPECT_EQ(test, fan_test_profile_reads, 3U);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 0U);
+	fan_test_released(test, t);
+
+	/* 98 C in low-power: ceiling lifts to 500 permille. */
+	fan_test_sample(test, tz, 0, 0x42c40000, 10); /* 98.0f */
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 500U);
+	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+
+	/* Performance mode at 79 C (below trip 7's 80 C hysteresis) uses full curve. */
+	fan_test_profile = perf;
+	fan_test_sample(test, tz, 0, FAN_TEST_T79, 6);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 1000U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 600U);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+
+	/* Cool both sensors below 59 C and stop zone polling before mutating limits. */
+	t->temp[1] = 0x42480000; /* 50.0f */
+	fan_test_sample(test, tz, 0, 0x42480000, 0); /* 50.0f */
+	fan_test_released(test, t);
+	thermal_zone_device_disable(tz);
+	kunit_deactivate_static_stub(test, macsmc_fan_read_profile);
+	t->temp[0] = t->temp[1] = FAN_TEST_T60;
+	fans->temp_valid = false;
+	fans->profile_limit = 0;
+	hwmon->die_count = 2;
+
+	/* Both die_limits_valid and guard_listed: uses min(die_passive_mc, guard_limit). */
 	hwmon->die_limits_valid = true;
+	hwmon->die_passive_mc = 94000;
+	fans->guard_limit = 100000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 84000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 89000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 94000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 90000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 92000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 94000), 1000);
+
+	hwmon->die_passive_mc = 100000;
+	fans->guard_limit = 90000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 85000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 1000);
+
+	/* Die limits without guard use die_passive_mc directly. */
+	fans->guard_listed = false;
+	fans->guard_limit = 0;
+	hwmon->die_passive_mc = 94000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 89000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 92000), 500);
+
+	fans->guard_listed = true;
+	fans->guard_limit = 100000;
 	hwmon->die_passive_mc = 100000;
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, -ENODEV, 80000), 1000);
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, perf, 90000), 1000);
