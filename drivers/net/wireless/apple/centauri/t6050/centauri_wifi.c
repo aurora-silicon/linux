@@ -20,6 +20,7 @@
 #include "../centauri_eht.h"
 #include "../centauri_ps.h"
 #include "../centauri_proto.h"
+#include "../centauri_ring.h"
 #include "../centauri_stats.h"
 
 #define CR_BASE 0x100000
@@ -265,25 +266,18 @@ static const u32 cipher_suites[] = {
 static u16 index_read(struct centauri_t6050_wifi *wifi, unsigned int array,
 		      unsigned int index)
 {
-	return le16_to_cpu(READ_ONCE(*(
-		__le16 *)(wifi->a.context + wifi->a.index[array] + 2 * index)));
+	return cen_index_read(wifi->a.context, wifi->a.index, array, index);
 }
 
 static void index_write(struct centauri_t6050_wifi *wifi, unsigned int array,
 			unsigned int index, u16 value)
 {
-	WRITE_ONCE(
-		*(__le16 *)(wifi->a.context + wifi->a.index[array] + 2 * index),
-		cpu_to_le16(value));
+	cen_index_write(wifi->a.context, wifi->a.index, array, index, value);
 }
 
 static void completions(struct centauri_t6050_wifi *wifi)
 {
-	unsigned int vector;
-
-	for (vector = 0; vector <= 4; vector++)
-		index_write(wifi, 2, vector, index_read(wifi, 0, vector));
-	dma_wmb();
+	cen_completions_ack(wifi->a.context, wifi->a.index);
 }
 
 static int alpha_message(struct centauri_t6050_wifi *wifi, const void *message,
@@ -547,14 +541,8 @@ static void report_beacon(struct centauri_t6050_wifi *wifi, const u8 *payload,
 static void post_receive(struct centauri_t6050_wifi *wifi, unsigned int ring,
 			 u16 slot)
 {
-	u8 *descriptor =
-		wifi->a.window + TR_BASE + (ring - 1) * RING_SPAN + slot * 16;
-	u32 offset = rx_buffer[ring] + slot * BUFFER_SIZE;
-
-	memset(wifi->a.window + offset, 0, BUFFER_SIZE);
-	put_unaligned_le32(1 | (BUFFER_SIZE << 8), descriptor);
-	put_unaligned_le64(wifi->a.window_dma + offset, descriptor + 4);
-	put_unaligned_le32(slot + 1, descriptor + 12);
+	cen_post_receive_desc(wifi->a.window, wifi->a.window_dma, ring,
+			      rx_buffer[ring], slot);
 }
 
 /*
@@ -591,27 +579,6 @@ static bool refill_receive(struct centauri_t6050_wifi *wifi, unsigned int ring)
 		posted = true;
 	}
 	return posted;
-}
-
-static bool data_rx_frame(const u8 *packet, unsigned int capacity,
-			  unsigned int length, u32 footer, unsigned int *offset,
-			  unsigned int *frame_length)
-{
-	unsigned int padding = (footer >> 12) & 15;
-
-	if (!(footer & BIT(7)))
-		return false;
-	if (length < padding + ETH_HLEN || length > capacity)
-		return false;
-	if (footer & BIT(24)) {
-		if (capacity < 4)
-			return false;
-		*offset = get_unaligned_le16(packet + 2);
-	} else {
-		*offset = padding;
-	}
-	*frame_length = length - padding;
-	return *offset <= capacity && *frame_length <= capacity - *offset;
 }
 
 /*

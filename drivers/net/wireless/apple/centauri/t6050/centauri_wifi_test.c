@@ -884,6 +884,8 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(centauri_proto_rsn_test),
 	KUNIT_CASE(centauri_proto_tlv_test),
 	KUNIT_CASE(centauri_ring_data_rx_frame_test),
+	KUNIT_CASE(centauri_ring_index_ack_test),
+	KUNIT_CASE(centauri_ring_post_receive_test),
 	KUNIT_CASE(ps_unicast_policy_test),
 	KUNIT_CASE(ps_invalidate_test),
 	KUNIT_CASE(ps_activity_test),

@@ -6,6 +6,7 @@
 #include <linux/bitops.h>
 #include <linux/if_ether.h>
 #include <linux/unaligned.h>
+#include <linux/vmalloc.h>
 
 static void centauri_ring_data_rx_frame_test(struct kunit *test)
 {
@@ -47,5 +48,50 @@ static void centauri_ring_data_rx_frame_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, data_rx_frame(packet, sizeof(packet), 40,
 					       BIT(7) | BIT(24) | (4U << 12),
 					       &offset, &frame_len));
+}
+
+static void centauri_ring_index_ack_test(struct kunit *test)
+{
+	u8 context[128] = {};
+	static const u32 offsets[4] = { 0, 16, 32, 48 };
+	unsigned int v;
+
+	for (v = 0; v <= 4; v++)
+		cen_index_write(context, offsets, 0, v, 100 + v * 7);
+	cen_index_write(context, offsets, 0, 5, 999);
+
+	cen_completions_ack(context, offsets);
+
+	for (v = 0; v <= 4; v++)
+		KUNIT_EXPECT_EQ(test, cen_index_read(context, offsets, 2, v),
+				100 + v * 7);
+	KUNIT_EXPECT_EQ(test, cen_index_read(context, offsets, 2, 5), 0);
+}
+
+static void centauri_ring_post_receive_test(struct kunit *test)
+{
+	const u32 buf_base = CEN_TR_BASE + CEN_RING_SPAN + 0x1000;
+	const dma_addr_t window_dma = 0x123400000000ULL;
+	const u16 slot = 3;
+	const u32 desc_off = CEN_TR_BASE + CEN_RING_SPAN + slot * 16;
+	const u32 buf_off = buf_base + slot * CEN_BUFFER_SIZE;
+	u8 *window;
+	size_t i;
+
+	window = vzalloc(buf_off + CEN_BUFFER_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, window);
+	memset(window + buf_off, 0x5a, CEN_BUFFER_SIZE);
+
+	cen_post_receive_desc(window, window_dma, 2, buf_base, slot);
+
+	for (i = 0; i < CEN_BUFFER_SIZE; i++)
+		KUNIT_ASSERT_EQ(test, window[buf_off + i], 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(window + desc_off),
+			1U | (CEN_BUFFER_SIZE << 8));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(window + desc_off + 4),
+			window_dma + buf_off);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(window + desc_off + 12),
+			slot + 1U);
+	vfree(window);
 }
 #endif
