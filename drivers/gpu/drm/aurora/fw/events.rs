@@ -536,6 +536,40 @@ pub(crate) unsafe fn take_event(
     Some((tag, words))
 }
 
+#[inline]
+pub(crate) fn any_active_slot_in_flight_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+    mut clear_idle: impl FnMut(u32, &StampSlot),
+) -> bool {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    for idx in active.snapshot().iter() {
+        let Some(ent) = slots.get(idx).and_then(Option::as_ref) else {
+            active.clear(idx as u32);
+            continue;
+        };
+        if ent.slot.in_flight() > 0 {
+            if (ignore_mask & (1u128 << idx)) == 0 {
+                return true;
+            }
+            continue;
+        }
+        clear_idle(idx as u32, &ent.slot);
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn slots_work_left_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+) -> (usize, usize) {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    active.snapshot().iter()
+        .filter(|&idx| (ignore_mask & (1u128 << idx)) == 0)
+        .filter_map(|idx| slots.get(idx).and_then(Option::as_ref))
+        .map(|ent| ent.slot.in_flight()).filter(|&n| n > 0)
+        .fold((0, 0), |(jobs, queues), n| (jobs + n, queues + 1))
+}
+
 impl Firmware {
     pub(super) fn handle_msg_irq(&self, is_secondary: bool, ep: u8, msg: u64) -> bool {
         if ep != regs::EP_FIRMWARE {
@@ -618,18 +652,22 @@ impl Firmware {
     }
 
     #[inline]
-    pub(super) fn any_active_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
-        for idx in self.active_slots.snapshot().iter() {
-            let Some(ent) = slots[idx].as_ref() else {
-                self.active_slots.clear(idx as u32);
-                continue;
-            };
-            if ent.slot.in_flight() > 0 {
-                return true;
-            }
-            self.clear_slot_if_idle(idx as u32, &ent.slot);
-        }
-        false
+    pub(super) fn any_active_in_flight_locked_except(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], ignore_mask: u128,
+    ) -> bool {
+        any_active_slot_in_flight_except(
+            &self.active_slots,
+            slots.as_slice(),
+            ignore_mask,
+            |ev, slot| self.clear_slot_if_idle(ev, slot),
+        )
+    }
+
+    #[inline]
+    pub(super) fn any_active_in_flight_locked(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize],
+    ) -> bool {
+        self.any_active_in_flight_locked_except(slots, 0)
     }
 
     #[inline]
@@ -1336,7 +1374,11 @@ impl Firmware {
     }
 
     pub(super) fn any_work_in_flight(&self) -> bool {
+        self.any_work_in_flight_except(0)
+    }
+
+    pub(super) fn any_work_in_flight_except(&self, ignore_mask: u128) -> bool {
         let slots = self.slots.lock();
-        self.any_active_in_flight_locked(&slots)
+        self.any_active_in_flight_locked_except(&slots, ignore_mask)
     }
 }

@@ -327,6 +327,40 @@ const SKSM_KILL_BESIDE_INTERVAL_NS: u64 = 250_000_000;
 const SKSM_KILL_RECOVERY_WAIT_NS: u64 = 26_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldKillMode {
+    /// Normal runtime: acquire the kick gate and hold kills while foreign GPU work is active.
+    Runtime,
+    /// Deep-sleep prepare after `stage_c_drain`: live submissions are paused and drained, so
+    /// bypass the kick gate and foreign-work hold while still validating every scheduler page.
+    SleepDrained,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuarantinedKillRole {
+    /// Count this graph as active foreign work (block another context's `ContextKill`).
+    BlockForeign,
+    /// Do not count this graph (or any registered slot for it) as foreign work.
+    IgnoreForForeign,
+}
+
+pub(crate) const fn quarantined_graph_kill_role(
+    lets_stop: bool, drained: bool, kill_pending_in_held: bool,
+) -> QuarantinedKillRole {
+    if lets_stop || drained || kill_pending_in_held {
+        QuarantinedKillRole::IgnoreForForeign
+    } else {
+        QuarantinedKillRole::BlockForeign
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QuarantinedKillMasks {
+    active_comp: u128,
+    active_render: u128,
+    ignore_slots: u128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KillNow {
     Now,
     Beside,
@@ -1123,24 +1157,49 @@ impl Firmware {
         bytes
     }
 
-    fn quarantined_active_qids(&self) -> (u128, u128) {
-        let mut comp = 0u128;
+    fn held_kill_qids(&self) -> u128 {
+        let mut mask = 0u128;
+        for k in self.held_kills.lock().iter() {
+            mask |= k.ctx.qid_mask();
+        }
+        mask
+    }
+
+    pub(crate) fn kick_held_kills_work(&self) {
+        if !self.held_kills.lock().is_empty() {
+            queue_work(&self.sksm_event_work);
+        }
+    }
+
+    fn quarantined_kill_masks(&self, held_qids: u128) -> QuarantinedKillMasks {
+        let killed = |c| self.was_cookie_killed(c);
+        let mut masks = QuarantinedKillMasks::default();
         for g in self.quarantined_sksm_comp.lock().iter().flatten() {
-            if !g.held_until_stop && !g.is_drained() && g.qid < u128::BITS {
-                comp |= 1u128 << g.qid;
+            if g.qid >= u128::BITS { continue; }
+            let bit = 1u128 << g.qid;
+            match quarantined_graph_kill_role(
+                g.lets_firmware_stop(killed), g.is_drained(), (held_qids & bit) != 0,
+            ) {
+                QuarantinedKillRole::BlockForeign => masks.active_comp |= bit,
+                QuarantinedKillRole::IgnoreForForeign => masks.ignore_slots |= bit,
             }
         }
-        let mut rend = 0u128;
         for g in self.quarantined_sksm_render.lock().iter().flatten() {
-            if !g.held_until_stop && !g.is_drained() {
-                for qid in g.qids() {
-                    if qid < u128::BITS {
-                        rend |= 1u128 << qid;
-                    }
+            let mut bits = 0u128;
+            for qid in g.qids() {
+                if qid < u128::BITS {
+                    bits |= 1u128 << qid;
                 }
             }
+            if bits == 0 { continue; }
+            match quarantined_graph_kill_role(
+                g.lets_firmware_stop(killed), g.is_drained(), (held_qids & bits) != 0,
+            ) {
+                QuarantinedKillRole::BlockForeign => masks.active_render |= bits,
+                QuarantinedKillRole::IgnoreForForeign => masks.ignore_slots |= bits,
+            }
         }
-        (comp, rend)
+        masks
     }
 
     pub(crate) fn foreign_qids_for(&self, own_va: u64) -> u128 {
@@ -1194,20 +1253,21 @@ impl Firmware {
     }
 
     fn foreign_work(
-        &self, own: u128, now: u64, q_comp_mask: u128, q_rend_mask: u128,
+        &self, own: u128, now: u64, qmasks: QuarantinedKillMasks,
     ) -> (bool, bool, bool) {
         let slots = self.slots.lock();
+        let skip = own | qmasks.ignore_slots;
         let (mut compute, mut render, mut retired_at) = (
-            (q_comp_mask & !own) != 0,
-            (q_rend_mask & !own) != 0,
+            (qmasks.active_comp & !own) != 0,
+            (qmasks.active_render & !own) != 0,
             0u64,
         );
         for (qid, e) in slots.iter().enumerate() {
             let Some(e) = e.as_ref() else { continue; };
             retired_at = retired_at.max(e.slot.newest_retired().1);
             let Some(w) = e.watch.as_ref().and_then(|w| w.sksm.as_ref()) else { continue; };
-            let mine = |q: u32| 1u128.checked_shl(q).is_some_and(|bit| own & bit != 0);
-            if mine(qid as u32) || (w.render && mine(e.aux_qid)) || e.slot.in_flight() == 0 {
+            let ignored = |q: u32| 1u128.checked_shl(q).is_some_and(|bit| skip & bit != 0);
+            if ignored(qid as u32) || (w.render && ignored(e.aux_qid)) || e.slot.in_flight() == 0 {
                 continue;
             }
             if w.render { render = true; } else { compute = true; }
@@ -1217,10 +1277,9 @@ impl Firmware {
     }
 
     fn kill_decision(
-        &self, own: u128, failed: bool, held_ns: u64, now: u64, q_comp_mask: u128,
-        q_rend_mask: u128,
+        &self, own: u128, failed: bool, held_ns: u64, now: u64, qmasks: QuarantinedKillMasks,
     ) -> KillNow {
-        let (compute, render, stalled) = self.foreign_work(own, now, q_comp_mask, q_rend_mask);
+        let (compute, render, stalled) = self.foreign_work(own, now, qmasks);
         let token = now.saturating_sub(self.kill_beside_at.load(Ordering::Relaxed))
             >= SKSM_KILL_BESIDE_INTERVAL_NS;
         sksm_kill_now(
@@ -1234,9 +1293,9 @@ impl Firmware {
     ) {
         ctx.poison();
         let now = crate::fence::now_ns();
-        let (q_comp, q_rend) = self.quarantined_active_qids();
-        let defer = self.kill_decision(ctx.qid_mask(), failed, 0, now, q_comp, q_rend)
-            == KillNow::Hold;
+        let held_qids = self.held_kill_qids();
+        let qmasks = self.quarantined_kill_masks(held_qids);
+        let defer = self.kill_decision(ctx.qid_mask(), failed, 0, now, qmasks) == KillNow::Hold;
         if !defer {
             if let Some(_gate) = self.try_enter_kick_gate() {
                 if self.is_healthy() && !self.is_classic_recovering()
@@ -1265,39 +1324,54 @@ impl Firmware {
         }
     }
 
-    pub(super) fn post_held_kills(&self, use_gate: bool) {
+    pub(super) fn post_held_kills(&self, mode: HeldKillMode) {
         loop {
             if !self.is_healthy() || self.is_classic_recovering()
                 || self.sksm_parked.load(Ordering::Acquire)
             {
                 return;
             }
-            let _gate = if use_gate {
-                let Some(gate) = self.try_enter_kick_gate() else { return; };
-                if !self.is_healthy() || self.is_classic_recovering()
-                    || self.is_sleep_paused_or_parked()
-                {
-                    return;
+            let _gate = match mode {
+                HeldKillMode::Runtime => {
+                    let Some(gate) = self.try_enter_kick_gate() else { return; };
+                    if !self.is_healthy() || self.is_classic_recovering()
+                        || self.is_sleep_paused_or_parked()
+                    {
+                        return;
+                    }
+                    Some(gate)
                 }
-                Some(gate)
-            } else {
-                None
+                HeldKillMode::SleepDrained => None,
             };
             let now = crate::fence::now_ns();
-            let (q_comp, q_rend) = self.quarantined_active_qids();
+            let qmasks = match mode {
+                HeldKillMode::Runtime => {
+                    let held_qids = self.held_kill_qids();
+                    self.quarantined_kill_masks(held_qids)
+                }
+                HeldKillMode::SleepDrained => QuarantinedKillMasks::default(),
+            };
             let (kill, why, held_ns) = {
                 let mut held = self.held_kills.lock();
-                let mut pick = None;
-                for (i, k) in held.iter().enumerate() {
-                    let held_ns = now.saturating_sub(k.since);
-                    let why = self.kill_decision(
-                        k.ctx.qid_mask(), k.failed, held_ns, now, q_comp, q_rend,
-                    );
-                    if why != KillNow::Hold {
-                        pick = Some((i, why, held_ns));
-                        break;
+                let pick = match mode {
+                    HeldKillMode::SleepDrained => held.first().map(|k| {
+                        (0usize, KillNow::Now, now.saturating_sub(k.since))
+                    }),
+                    HeldKillMode::Runtime => {
+                        let mut found = None;
+                        for (i, k) in held.iter().enumerate() {
+                            let held_ns = now.saturating_sub(k.since);
+                            let why = self.kill_decision(
+                                k.ctx.qid_mask(), k.failed, held_ns, now, qmasks,
+                            );
+                            if why != KillNow::Hold {
+                                found = Some((i, why, held_ns));
+                                break;
+                            }
+                        }
+                        found
                     }
-                }
+                };
                 let Some((i, why, held_ns)) = pick else { return; };
                 let Ok(kill) = held.remove(i) else { return; };
                 (kill, why, held_ns)
@@ -1313,7 +1387,9 @@ impl Firmware {
                     let posted = self.sksm_context_kill(kill.ctx.scheduler_va(), kill.cookie);
                     if let Some(dev) = self.dev() {
                         let failed = if kill.failed { ", its compute failed" } else { "" };
-                        let beside = if why == KillNow::Beside {
+                        let reason = if mode == HeldKillMode::SleepDrained {
+                            "; for sleep"
+                        } else if why == KillNow::Beside {
                             "; beside their compute"
                         } else {
                             ""
@@ -1321,7 +1397,7 @@ impl Firmware {
                         let taken = if posted { "" } else { "; firmware did not take it" };
                         dev_warn!(dev,
                             "ContextKill of a closed context (cookie {:#x}{}) published after {} ms held while other contexts' work ran{}{}\n",
-                            kill.cookie, failed, held_ns / 1_000_000, beside, taken,
+                            kill.cookie, failed, held_ns / 1_000_000, reason, taken,
                         );
                     }
                 }
@@ -1414,11 +1490,11 @@ impl Firmware {
     }
 
     pub(crate) fn reclaim_quarantined_sksm(&self) {
-        self.reclaim_quarantined_sksm_inner(true);
+        self.reclaim_quarantined_sksm_inner(HeldKillMode::Runtime);
     }
 
-    pub(super) fn reclaim_quarantined_sksm_inner(&self, use_gate: bool) {
-        self.post_held_kills(use_gate);
+    pub(super) fn reclaim_quarantined_sksm_inner(&self, mode: HeldKillMode) {
+        self.post_held_kills(mode);
         let cur_rgen = self.reset_generation();
         let stopped = self.stopped();
         if !self.is_healthy() && !self.stopped() { return; }

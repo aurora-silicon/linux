@@ -877,6 +877,10 @@ impl SksmComputeGraph {
         self.held_until_stop || self.observe_kill_ack(was_killed)
     }
 
+    pub(crate) fn kill_scheduled(&self) -> bool {
+        self.held_until_stop || self.kill_cookie != 0
+    }
+
     pub(super) fn v26_counters_settled(&self) -> bool {
         !self.pool_used || self.freelist_counters_settled()
     }

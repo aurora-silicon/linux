@@ -324,7 +324,7 @@ impl QuarantineWaiting {
     pub(crate) fn clear(&self) { self.0.store(0, Ordering::Relaxed); }
 }
 
-pub(super) fn reclaim_ready<T, S, const N: usize>(
+pub(crate) fn reclaim_ready<T, S, const N: usize>(
     slots: &Mutex<S>,
     ready: impl Fn(&T) -> bool,
     mut release: impl FnMut(T),

@@ -57,48 +57,122 @@ impl Firmware {
         self.stage_a.lock().vetoes_deep(can_stop)
     }
 
-    fn settled_quarantined_sksm(&self) -> u32 {
+    /// Primary slot mask of quarantined SKSM graphs that are already killed or pending kill
+    /// (`held_until_stop || kill_cookie != 0`). Used only by deep-sleep `stage_c_drain(true)` so
+    /// live non-quarantined work can drain before `stage_a_settle_quarantine()` publishes held
+    /// kills; unkilled quarantined graphs (e.g. active G17P ray traversal) still block the drain.
+    fn quarantined_killed_sksm_slot_mask(&self) -> u128 {
+        if self.spec.is_classic_or_tier3() { return 0; }
+        let mut mask = 0u128;
+        for g in self.quarantined_sksm_comp.lock().iter().flatten() {
+            if g.kill_scheduled() && g.qid < u128::BITS {
+                mask |= 1u128 << g.qid;
+            }
+        }
+        for g in self.quarantined_sksm_render.lock().iter().flatten() {
+            if g.kill_scheduled() && g.fs_qid < u128::BITS {
+                mask |= 1u128 << g.fs_qid;
+            }
+        }
+        mask
+    }
+
+    /// Primary slot mask of quarantined SKSM graphs whose context firmware has settled
+    /// (`lets_firmware_stop` and no pending channel ack). On M5/M6 an undrained killed graph keeps
+    /// its registered slot (and unsignaled fences) until ASC stops in `stage_a_park_sksm()`.
+    fn settled_quarantined_sksm_slot_mask(&self) -> u128 {
         if self.spec.is_classic_or_tier3() { return 0; }
         let killed = |c| self.was_cookie_killed(c);
-        let comp = self.quarantined_sksm_comp.lock().iter().flatten()
-            .filter(|g| g.lets_firmware_stop(killed))
-            .filter(|g| !self.channel_ack_pending(&[g.qid], false))
-            .count();
-        let render = self.quarantined_sksm_render.lock().iter().flatten()
-            .filter(|g| g.lets_firmware_stop(killed))
-            .filter(|g| !self.channel_ack_pending(&g.qids(), false))
-            .count();
-        (comp + render) as u32
+        let mut mask = 0u128;
+        for g in self.quarantined_sksm_comp.lock().iter().flatten() {
+            if g.lets_firmware_stop(killed)
+                && !self.channel_ack_pending(&[g.qid], false)
+                && g.qid < u128::BITS
+            {
+                mask |= 1u128 << g.qid;
+            }
+        }
+        for g in self.quarantined_sksm_render.lock().iter().flatten() {
+            if g.lets_firmware_stop(killed)
+                && !self.channel_ack_pending(&g.qids(), false)
+                && g.fs_qid < u128::BITS
+            {
+                mask |= 1u128 << g.fs_qid;
+            }
+        }
+        mask
+    }
+
+    fn settled_quarantined_sksm(&self) -> u32 {
+        self.settled_quarantined_sksm_slot_mask().count_ones()
+    }
+
+    fn has_unsettled_quarantined_sksm(&self) -> bool {
+        if !self.held_kills.lock().is_empty() {
+            return true;
+        }
+        let killed = |c| self.was_cookie_killed(c);
+        if self.quarantined_sksm_comp.lock().iter().flatten().any(|g| {
+            !g.lets_firmware_stop(killed) || self.channel_ack_pending(&[g.qid], false)
+        }) {
+            return true;
+        }
+        self.quarantined_sksm_render.lock().iter().flatten().any(|g| {
+            !g.lets_firmware_stop(killed) || self.channel_ack_pending(&g.qids(), false)
+        })
     }
 
     /// Sends the kills held back for other programs and gives what is in quarantine a short time
-    /// to leave it, now that the GPU is drained. No sweep starts after the limit.
+    /// to settle or leave it, now that live GPU work is drained. No sweep starts after the limit.
     fn stage_a_settle_quarantine(&self) {
         const TICK_MS: i64 = 5;
         const LIMIT_NS: u64 = 250_000_000;
         if self.spec.is_classic_or_tier3() { return; }
+        if !self.sksm_quarantine_waiting.sweep_due() && self.held_kills.lock().is_empty() {
+            return;
+        }
         let start = shim::timer_ns();
-        while self.sksm_quarantine_waiting.sweep_due() || !self.held_kills.lock().is_empty() {
-            self.reclaim_quarantined_sksm_inner(false);
+        loop {
+            if !self.is_healthy() { return; }
+            self.reclaim_quarantined_sksm_inner(HeldKillMode::SleepDrained);
+            if !self.is_healthy() || !self.has_unsettled_quarantined_sksm() {
+                return;
+            }
+            if shim::timer_ns().saturating_sub(start) >= LIMIT_NS { return; }
             fsleep(Delta::from_millis(TICK_MS));
-            if shim::timer_ns().saturating_sub(start) >= LIMIT_NS || !self.is_healthy() { return; }
         }
     }
 
-    /// Firmware stopped with these graphs unfit for reuse: kick items unread or the pool not
-    /// settled. Nothing after the restart can tell when they are, so they stay mapped and take
-    /// their slots until the driver stops firmware for good.
-    fn stage_a_hold_quarantine(&self) {
-        let waiting = &self.sksm_quarantine_waiting;
-        for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
-            if waiting.hold(&mut g.held_until_stop) {
-                self.note_quarantine_held(false);
-            }
-        }
-        for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
-            if waiting.hold(&mut g.held_until_stop) {
-                self.note_quarantine_held(true);
-            }
+    /// Reclaims every quarantined SKSM graph after the ASC CPUs have stopped. Because firmware
+    /// will restart fresh from InitData, no stopped core can touch these graphs again; every
+    /// entry takes `QuarantineExit::Free` (`stopped = true`) so QIDs, render slots, quota, DMA,
+    /// and UAT mappings are released instead of leaked across deep sleep.
+    fn stage_a_reclaim_quarantine(&self) {
+        let mut reclaimed = 0usize;
+        reclaim_ready(
+            &self.quarantined_sksm_comp,
+            |_| true,
+            |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(false); }
+                self.sksm_quarantine_waiting.left(g.held_until_stop);
+                crate::queue::SksmComputeGraph::leave_quarantine(g, self, true);
+                reclaimed += 1;
+            },
+        );
+        reclaim_ready(
+            &self.quarantined_sksm_render,
+            |_| true,
+            |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(true); }
+                self.sksm_quarantine_waiting.left(g.held_until_stop);
+                crate::queue::SksmRenderGraph::leave_quarantine(g, self, true);
+                reclaimed += 1;
+            },
+        );
+        let held_kills = core::mem::take(&mut *self.held_kills.lock());
+        drop(held_kills);
+        if reclaimed > 0 {
+            self.progress.notify();
         }
     }
 
@@ -239,7 +313,12 @@ impl Firmware {
         let idle_fl_pending =
             sksm_idle_render_freelist_release(self.spec) && self.idle_fl.lock().has_pending();
         let pending = pending || idle_fl_pending;
-        if pending || self.any_work_in_flight() { return Err(EBUSY); }
+        let settled_mask = if allow_live {
+            self.settled_quarantined_sksm_slot_mask()
+        } else {
+            0
+        };
+        if pending || self.any_work_in_flight_except(settled_mask) { return Err(EBUSY); }
         let phase_off = sksm_recovery_phase_off(self.spec);
         let store = self.init_store.lock();
         let data = &store.as_ref().ok_or(ENODEV)?.data;
@@ -434,7 +513,7 @@ impl Firmware {
         }
         // SAFETY: the provider owns this live primary mailbox and commit stopped its CPU.
         to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
-        self.stage_a_hold_quarantine();
+        self.stage_a_reclaim_quarantine();
         self.clear_idle_fl_slots();
         self.clear_j813_last_fragment();
         self.sksm_wedge.lock().reset();
@@ -513,14 +592,12 @@ impl Firmware {
     }
 
     /// Jobs firmware has not finished, and the number of queues they are on.
-    fn work_left(&self) -> (usize, usize) {
+    fn work_left_except(&self, ignore_mask: u128) -> (usize, usize) {
         let slots = self.slots.lock();
-        self.active_slots.snapshot().iter().filter_map(|idx| slots[idx].as_ref())
-            .map(|ent| ent.slot.in_flight()).filter(|&n| n > 0)
-            .fold((0, 0), |(jobs, queues), n| (jobs + n, queues + 1))
+        slots_work_left_except(&self.active_slots, slots.as_slice(), ignore_mask)
     }
 
-    fn stage_c_drain(&self) -> Result {
+    fn stage_c_drain(&self, ignore_quarantined_sksm: bool) -> Result {
         const DRAIN_TICK_MS: u32 = 5;
         self.sleep_drained.store(false, Ordering::Release);
         self.sleep_paused.store(true, Ordering::Release);
@@ -540,14 +617,26 @@ impl Firmware {
                 self.unpause_sleep();
                 return Err(EIO);
             }
-            if self.kick_in_flight.load(Ordering::Acquire) == 0 && !self.any_work_in_flight() {
-                self.sleep_drained.store(true, Ordering::Release);
-                /* A reply that passed the gate before this is counted in `kick_in_flight`. */
-                core::sync::atomic::fence(Ordering::SeqCst);
-                if self.kick_in_flight.load(Ordering::Acquire) == 0 { return Ok(()); }
-                self.sleep_drained.store(false, Ordering::Release);
+            if self.kick_in_flight.load(Ordering::Acquire) == 0 {
+                let ignore_mask = if ignore_quarantined_sksm {
+                    self.quarantined_killed_sksm_slot_mask()
+                } else {
+                    0
+                };
+                if !self.any_work_in_flight_except(ignore_mask) {
+                    self.sleep_drained.store(true, Ordering::Release);
+                    /* A reply that passed the gate before this is counted in `kick_in_flight`. */
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                    if self.kick_in_flight.load(Ordering::Acquire) == 0 { return Ok(()); }
+                    self.sleep_drained.store(false, Ordering::Release);
+                }
             }
-            let (jobs, queues) = self.work_left();
+            let ignore_mask = if ignore_quarantined_sksm {
+                self.quarantined_killed_sksm_slot_mask()
+            } else {
+                0
+            };
+            let (jobs, queues) = self.work_left_except(ignore_mask);
             if !wait.keep_waiting(jobs, DRAIN_TICK_MS) {
                 if let Some(dev) = self.dev() {
                     dev_warn!(
@@ -560,6 +649,18 @@ impl Firmware {
                 return Err(EBUSY);
             }
             fsleep(Delta::from_millis(i64::from(DRAIN_TICK_MS)));
+        }
+    }
+
+    fn clear_clpc_busy_for_sleep(&self) {
+        if self.spec.is_classic() {
+            shim::delayed_work_cancel(self.classic_power_work());
+            let mut p = self.classic_power.lock();
+            let _ = self.feed.take_clpc_exec();
+            p.clpc_busy.clear_active();
+            self.classic_power_steady.store(0, Ordering::Release);
+        } else {
+            self.sksm_clpc_busy_clear();
         }
     }
 
@@ -576,20 +677,12 @@ impl Firmware {
             shim::work_disable(load_ptr(&self.classic_doorbell_work));
             self.classic_doorbell_retry_mask.store(0, Ordering::Release);
         }
-        shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
+        self.clear_clpc_busy_for_sleep();
         if self.spec.is_classic() {
-            {
-                let mut p = self.classic_power.lock();
-                let _ = self.feed.take_clpc_exec();
-                p.clpc_busy.clear_active();
-                self.classic_power_steady.store(0, Ordering::Release);
-            }
             shim::work_disable(load_ptr(&self.feed_work));
             let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
-        } else {
-            self.sksm_clpc_busy_clear();
         }
         self.force_clear_pmp_gpu_busy();
         let ctx = self.clpc_ctx.lock().clone();
@@ -610,7 +703,7 @@ impl Firmware {
         match crate::sleep::hib_freeze_action(cur, healthy) {
             crate::sleep::HibFreezeAction::Noop => Ok(()),
             crate::sleep::HibFreezeAction::Quiesce => {
-                self.stage_c_drain()?;
+                self.stage_c_drain(false)?;
                 self.stage_a_pause_workers();
                 self.hib_state.store(crate::sleep::HibState::Frozen as u8, Ordering::Release);
                 Ok(())
@@ -674,7 +767,7 @@ impl Firmware {
         let allow_auto_live = via_fw && crate::sleep::live_clients_supported(self.spec)
             && self.stage_a_available();
         let paused_live = if allow_auto_live && self.stage_a.lock().allows_open() {
-            self.stage_c_drain()?;
+            self.stage_c_drain(true)?;
             self.stage_a_settle_quarantine();
             true
         } else { false };
@@ -699,11 +792,10 @@ impl Firmware {
                  * closes GPU busy admission.
                  */
                 if self.is_healthy() && !self.stopped() {
-                    self.stage_c_drain()?;
+                    self.stage_c_drain(false)?;
                     self.s2idle_paused.store(true, Ordering::Release);
                 }
-                shim::delayed_work_cancel(self.classic_power_work());
-                self.classic_power.lock().sksm_clpc_deadline_ns = None;
+                self.clear_clpc_busy_for_sleep();
                 let ctx = self.clpc_ctx.lock().clone();
                 if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
                 Ok(())
