@@ -174,7 +174,7 @@ impl RenderLimits {
                 )
             }
             crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
-                let hints = if spec.compute_visible_completion() {
+                let hints = if spec.compute_placement() {
                     COST_MASK
                 } else {
                     0

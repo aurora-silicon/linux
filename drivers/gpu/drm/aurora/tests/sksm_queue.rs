@@ -219,15 +219,21 @@ mod suite {
 
         let m5_max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        let m5_ultra = ok!(chip::select_t6050(0x0b06_1100, 0x0002_040a));
         let m5_j813 = ok!(chip::select_t8142_for_opp_count(13));
         let g18 = ok!(chip::lookup_by_id(0x8152));
         let g17p = ok!(chip::lookup_by_id(0x8140));
         for spec in [m5_max, m5_j813, g18] {
             eqs!(spec.compute_channels() => 1);
-            checks!(spec.compute_visible_completion());
+            checks!(spec.compute_visible_completion(), spec.compute_placement());
         }
-        eqs!(m5_pro.compute_channels() => 3);
-        checks!(m5_pro.compute_visible_completion(), !g17p.compute_visible_completion());
+        eqs!(m5_pro.compute_channels() => 3, m5_ultra.compute_channels() => 1);
+        checks!(
+            m5_pro.compute_visible_completion(), m5_pro.compute_placement(),
+            m5_ultra.firmware_cross_waits(), m5_ultra.firmware_render_cross_waits(),
+            m5_ultra.compute_visible_completion(), !m5_ultra.compute_placement(),
+            !g17p.compute_visible_completion(), !g17p.compute_placement(),
+        );
 
         let sib = stamp_slot!(32);
         let (_, s1) = ok!(sib.push(true));
@@ -272,7 +278,8 @@ mod suite {
         );
         checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
 
-        /* Independent heavy compute (cost != 0) invokes channel pick to fan out. */
+        /* Independent heavy compute (cost != 0) invokes channel pick to fan out on
+         * placement-capable chips, but stays on ch 0 on G17D (compute_placement == false). */
         indep.compute.compute_flags = ring::COST_HEAVY;
         let mut picked = false;
         let res = queue::select_sksm_compute_channel(
@@ -280,6 +287,14 @@ mod suite {
             || { picked = true; 1 },
         );
         checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
+        for test_cmd in [&indep, &cmd] {
+            let mut picked = false;
+            let res = queue::select_sksm_compute_channel(
+                m5_ultra, test_cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+                || { picked = true; 1 },
+            );
+            checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+        }
 
         /* Non-visible-completion chip (G17P) does not trigger the M5 visibility barrier. */
         let mut picked = false;
