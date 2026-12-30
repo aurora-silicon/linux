@@ -103,7 +103,7 @@ pub(crate) use self::debugfs::region_c_effort_offset;
 use self::debugfs::{CachedPoolView, DebugfsState, DebugfsFiles, create_debugfs_files};
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::events::{
-    WAIT_UTIL_MIN_BASE, WAIT_UTIL_MIN_CAP, SYNCOBJ_WAIT_HINT_SHORT_MS,
+    WAIT_UTIL_MIN_BASE, SYNCOBJ_WAIT_HINT_SHORT_MS,
     SYNCOBJ_WAIT_HINT_LONG_MS, syncobj_wait_hint_ms, take_event,
 };
 pub(crate) use self::events::{
@@ -118,11 +118,11 @@ pub(crate) use self::memory::{
 pub(crate) use self::memory::{
     fw_obj_wc_pte, FW_OBJ_WC_FW_CACHED_PTE, FW_CACHED_QREC_MAX, FW_CACHED_CTX_MAX,
     FW_CACHED_DESC_MAX_BYTES, FW_CACHED_MAX_OBJS, FwCachedBudget, render_queue_pte,
-    RetainedFwObj, FwPoolInner,
+    sksm_context_page_pte, RetainedFwObj, FwPoolInner,
 };
 pub(crate) use self::pm::{
-    ClassicPower, RenderPowerHold, M5ThermalState, sksm_ring_ptes, ClassicAutoPm,
-    read_while_powered,
+    ClassicPower, RenderPowerHold, M5ThermalState, sksm_ring_ptes, sksm_work_ring_pte,
+    ClassicAutoPm, read_while_powered,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::pm::{
@@ -155,8 +155,8 @@ pub(crate) use self::sksm::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::sksm::{
-    IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, j813_fragment_qid,
-    j813_clear_last_fragment_mask,
+    IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, HeldKillAction,
+    sksm_held_kill_action, j813_fragment_qid, j813_clear_last_fragment_mask,
 };
 use self::sksm::{
     M5_GATING_IDLE_MS, HeldKill, ChannelAck, ChannelAckEntry, ChannelAcks, SksmRenderGraphPool,
@@ -476,6 +476,7 @@ struct OwnedInitData {
     _objs: KVec<FwObj>,
     _v26: Option<KBox<V26Buffers>>,
     bundle_idx: Option<usize>,
+    sksm_rings_idx: Option<usize>,
     comp_ring0_idx: Option<usize>,
     comp_ring1_idx: Option<usize>,
     data: InitData,
@@ -832,6 +833,7 @@ fn new_owned_init_data(profile: &'static AbiProfile) -> Result<KBox<OwnedInitDat
             _objs: KVec::new(),
             _v26: None,
             bundle_idx: None,
+            sksm_rings_idx: None,
             comp_ring0_idx: None,
             comp_ring1_idx: None,
             data: InitData {
@@ -841,6 +843,7 @@ fn new_owned_init_data(profile: &'static AbiProfile) -> Result<KBox<OwnedInitDat
                 fwctl: FwBuf::empty(),
                 log_buf: FwBuf::empty(),
                 bundle: FwBuf::empty(),
+                sksm_rings: FwBuf::empty(),
                 priv_cluster: FwBuf::empty(),
                 hwdata_b: FwBuf::empty(),
                 policy: FwBuf::empty(),
@@ -1393,10 +1396,18 @@ impl Firmware {
     }
 }
 
+unsafe extern "C" fn clpc_in_flight_cb(arg: *mut c_void) -> bool {
+    // SAFETY: registered by `Firmware::set_clpc_ctx` on the pinned `Firmware`
+    // and cleared under `ctx.lock` before `Firmware` can be dropped.
+    let fw = unsafe { &*arg.cast::<Firmware>() };
+    fw.any_work_in_flight()
+}
+
 #[pinned_drop]
 impl PinnedDrop for Firmware {
     fn drop(self: Pin<&mut Self>) {
         self.shutdown();
+        self.set_clpc_ctx(None);
         shim::hrtimer_destroy(swap_ptr(&self.tier3_recheck_timer));
         shim::hrtimer_destroy(swap_ptr(&self.classic_coalesce_timer));
         for dw in [

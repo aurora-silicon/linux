@@ -2624,22 +2624,24 @@ impl Firmware {
 
     /// Ask the idle pool work item to drop even the last warm cached graph or
     /// Classic render pool immediately under memory pressure. Lockless and safe
-    /// to call from reclaim paths.
-    pub(crate) fn request_pressure_shrink(&self) {
+    /// to call from reclaim paths. Returns `true` when this call newly armed
+    /// pressure shrink (transitioned `false -> true`).
+    pub(crate) fn request_pressure_shrink(&self) -> bool {
         if self.spec.is_tier3()
             || self.shutdown_done.load(Ordering::Acquire)
             || !self.is_healthy()
         {
-            return;
+            return false;
         }
         if self.pressure_shrink.swap(true, Ordering::AcqRel) {
-            return;
+            return false;
         }
         if self.spec.is_classic() {
             shim::delayed_work_mod(self.classic_scrub_work(), 0);
         } else {
             shim::delayed_work_mod(self.sksm_shrink_work(), 0);
         }
+        true
     }
 
     /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones

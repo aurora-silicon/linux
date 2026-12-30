@@ -50,6 +50,41 @@ static void apple_nvme_test_set_reg(struct apple_nvme *anv, unsigned int off,
 	*(__force __le32 *)(anv->mmio_nvmmu + off) = cpu_to_le32(val);
 }
 
+static void apple_nvme_test_nvmmu_resource(struct kunit *test)
+{
+	struct resource regs[] = {
+		DEFINE_RES_MEM_NAMED(0, SZ_256K, "nvme"),
+		DEFINE_RES_MEM_NAMED(SZ_1M, SZ_16K, "ans"),
+		DEFINE_RES_MEM_NAMED(SZ_2M, SZ_256K, "nvmmu"),
+	};
+	struct platform_device pdev = { .resource = regs, .num_resources = 2 };
+	const struct apple_nvme_hw *hw = &apple_nvme_t8132_hw;
+
+	/* A shared window must include the last complete TCB register. */
+	regs[0].end = APPLE_NVMMU_TCB_STAT + sizeof(u32) - 1;
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs), &regs[0]);
+	regs[0].end--;
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs),
+			    ERR_PTR(-EINVAL));
+
+	/* Short legacy windows need the separate range, in either order. */
+	pdev.num_resources = 3;
+	regs[0].end = SZ_64K - 1;
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs), &regs[2]);
+	swap(regs[1], regs[2]);
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs), &regs[1]);
+
+	/* Only T8132 can use the alias in a full-sized split layout. */
+	regs[0].end = SZ_256K - 1;
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs), &regs[0]);
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, &apple_nvme_t8140_hw,
+							    regs), &regs[1]);
+	regs[1].name = "ans";
+	regs[2].name = "unnamed";
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_nvmmu_resource(&pdev, hw, regs),
+			    ERR_PTR(-EINVAL));
+}
+
 /* The invalidation writes the tag and reports a non-zero status as -EIO. */
 static void apple_nvme_test_inval_status(struct kunit *test)
 {
@@ -1980,6 +2015,297 @@ static void apple_nvme_test_m5_admin_freeze_non_owner(struct kunit *test)
 #endif
 }
 
+struct apple_nvme_test_m5_prepare_state {
+	unsigned int media_calls;
+	bool lock_held_in_media;
+	enum apple_nvme_m5_phase phase_in_media;
+	bool suspended_in_media;
+	bool freeze_during_media;
+	int media_ret;
+};
+
+static struct apple_nvme_test_m5_prepare_state *apple_nvme_test_m5_prep;
+
+static bool apple_nvme_test_m5_managed_true(void)
+{
+	return true;
+}
+
+static bool apple_nvme_test_m5_rtkit_true(struct apple_nvme *anv)
+{
+	return true;
+}
+
+static int apple_nvme_test_m5_check_media_stub(struct apple_nvme *anv,
+					       bool resume)
+{
+	struct apple_nvme_test_m5_prepare_state *st = apple_nvme_test_m5_prep;
+
+	st->media_calls++;
+	st->lock_held_in_media = mutex_is_locked(&anv->disable_lock);
+	st->phase_in_media = READ_ONCE(anv->m5.phase);
+	st->suspended_in_media = READ_ONCE(anv->suspended);
+	if (st->freeze_during_media) {
+		anv->m5.resume_digest_valid = true;
+		set_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags);
+	}
+	return st->media_ret;
+}
+
+static void apple_nvme_test_m5_noop_work(struct work_struct *work)
+{
+}
+
+/*
+ * Managed M5 prepare must verify disable_lock and controller health/freeze
+ * state before calling blocking media I/O or reinitializing rebuild_done,
+ * release disable_lock during the media read, and revalidate under
+ * disable_lock afterwards.
+ */
+static void apple_nvme_test_m5_prepare_checks_before_media(struct kunit *test)
+{
+	struct resource regs[] = {
+		{
+			.start = 0,
+			.end = SZ_64K - 1,
+			.name = "nvme",
+			.flags = IORESOURCE_MEM | IORESOURCE_MEM_NONPOSTED,
+		},
+		{
+			.start = SZ_1M,
+			.end = SZ_1M + SZ_16K - 1,
+			.name = "ans",
+			.flags = IORESOURCE_MEM | IORESOURCE_MEM_NONPOSTED,
+		},
+		{
+			.start = SZ_2M,
+			.end = SZ_2M + SZ_256K - 1,
+			.name = "nvmmu",
+			.flags = IORESOURCE_MEM | IORESOURCE_MEM_NONPOSTED,
+		},
+	};
+	struct platform_device pdev = {
+		.resource = regs,
+		.num_resources = ARRAY_SIZE(regs),
+	};
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+	struct apple_nvme_test_m5_prepare_state st = {};
+
+	anv->dev = &pdev.dev;
+	anv->lsq_in_nvmmu = true;
+	anv->sart = (struct apple_sart *)1;
+	anv->ctrl.quirks = NVME_QUIRK_NO_FUA;
+	anv->owns_rtkit = true;
+	mutex_init(&anv->disable_lock);
+	spin_lock_init(&anv->event_lock);
+	INIT_WORK(&anv->ctrl.reset_work, apple_nvme_test_m5_noop_work);
+	INIT_WORK(&anv->ctrl.scan_work, apple_nvme_test_m5_noop_work);
+	INIT_WORK(&anv->recovery_work, apple_nvme_test_m5_noop_work);
+	INIT_DELAYED_WORK(&anv->flush_dwork, apple_nvme_test_m5_noop_work);
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_LIVE);
+	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_LIVE);
+	init_completion(&anv->m5.rebuild_done);
+	complete(&anv->m5.rebuild_done);
+
+	apple_nvme_test_m5_prep = &st;
+	kunit_activate_static_stub(test, apple_nvme_m5_managed_ans,
+				   apple_nvme_test_m5_managed_true);
+	kunit_activate_static_stub(test, apple_nvme_m5_rtkit_running,
+				   apple_nvme_test_m5_rtkit_true);
+	kunit_activate_static_stub(test, apple_nvme_m5_check_media,
+				   apple_nvme_test_m5_check_media_stub);
+
+	/* Contended disable_lock rejects before media I/O or init_completion. */
+	mutex_lock(&anv->disable_lock);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	mutex_unlock(&anv->disable_lock);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Frozen controller rejects before media I/O or init_completion. */
+	set_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	clear_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Non-LIVE controller state rejects before media I/O or init_completion. */
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_RESETTING);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_LIVE);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Quarantined, removing, or recovery-pending rejects before media I/O. */
+	WRITE_ONCE(anv->quarantined, true);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	WRITE_ONCE(anv->quarantined, false);
+	WRITE_ONCE(anv->removing, true);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	WRITE_ONCE(anv->removing, false);
+	set_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	clear_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Media read runs unlocked and leaves phase LIVE on failure. */
+	st.media_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EIO);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_held_in_media);
+	KUNIT_EXPECT_EQ(test, st.phase_in_media, APPLE_M5_ANS_LIVE);
+	KUNIT_EXPECT_FALSE(test, st.suspended_in_media);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->m5.phase), APPLE_M5_ANS_LIVE);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Concurrent freeze during media read is caught on re-check. */
+	st.media_ret = 0;
+	st.freeze_during_media = true;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	clear_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, anv->m5.resume_digest_valid);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->m5.phase), APPLE_M5_ANS_LIVE);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	apple_nvme_test_m5_prep = NULL;
+}
+
+struct apple_nvme_test_m5_media_state {
+	struct apple_nvme *anv;
+	struct gendisk *disk;
+	struct work_struct sync_work;
+	struct completion sync_done;
+	struct block_device *bdev_seen;
+	unsigned int calls;
+	unsigned int disk_refs_in_bio;
+	bool srcu_held_in_bio;
+	bool sync_completed;
+	u8 fill_byte;
+	int ret;
+};
+
+static struct apple_nvme_test_m5_media_state *apple_nvme_test_m5_media;
+
+static void apple_nvme_test_m5_srcu_sync_work(struct work_struct *work)
+{
+	struct apple_nvme_test_m5_media_state *st =
+		container_of(work, struct apple_nvme_test_m5_media_state, sync_work);
+
+	synchronize_srcu(&st->anv->ctrl.srcu);
+	complete(&st->sync_done);
+}
+
+static int apple_nvme_test_m5_read_media_stub(struct block_device *bdev,
+					      struct page *page)
+{
+	struct apple_nvme_test_m5_media_state *st = apple_nvme_test_m5_media;
+
+	st->calls++;
+	st->bdev_seen = bdev;
+	st->disk_refs_in_bio = kref_read(&disk_to_dev(st->disk)->kobj.kref);
+#ifdef CONFIG_DEBUG_LOCK_ALLOC
+	st->srcu_held_in_bio = debug_lockdep_rcu_enabled() &&
+			       srcu_read_lock_held(&st->anv->ctrl.srcu);
+#endif
+	reinit_completion(&st->sync_done);
+	queue_work(system_dfl_wq, &st->sync_work);
+	st->sync_completed = !!wait_for_completion_timeout(&st->sync_done, 2 * HZ);
+
+	memset(page_address(page), st->fill_byte, PAGE_SIZE);
+	return st->ret;
+}
+
+static void apple_nvme_test_put_disk(void *disk)
+{
+	put_disk(disk);
+}
+
+/*
+ * apple_nvme_m5_check_media() must drop ctrl.srcu before blocking on media I/O
+ * while holding a disk reference across the bio so concurrent namespace
+ * removal cannot deadlock on synchronize_srcu() or free the disk.
+ */
+static void apple_nvme_test_m5_check_media_drops_srcu(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t6050_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct nvme_ns_head *head = kunit_kzalloc(test, sizeof(*head), GFP_KERNEL);
+	struct nvme_ns *ns = kunit_kzalloc(test, sizeof(*ns), GFP_KERNEL);
+	struct apple_nvme_test_m5_media_state *st =
+		kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	struct gendisk *disk;
+	unsigned int ref_before;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, head);
+	KUNIT_ASSERT_NOT_NULL(test, ns);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	KUNIT_ASSERT_EQ(test, init_srcu_struct(&anv->ctrl.srcu), 0);
+	INIT_LIST_HEAD(&anv->ctrl.namespaces);
+
+	disk = blk_mq_alloc_disk(&anv->tagset, NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(disk));
+	ret = kunit_add_action_or_reset(test, apple_nvme_test_put_disk, disk);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	head->ns_id = apple_nvme_t6050_sleep_policy.flush_nsid;
+	ns->head = head;
+	ns->disk = disk;
+	ns->queue = disk->queue;
+	set_bit(NVME_NS_READY, &ns->flags);
+	list_add_tail_rcu(&ns->list, &anv->ctrl.namespaces);
+
+	st->anv = anv;
+	st->disk = disk;
+	init_completion(&st->sync_done);
+	INIT_WORK(&st->sync_work, apple_nvme_test_m5_srcu_sync_work);
+	apple_nvme_test_m5_media = st;
+	kunit_activate_static_stub(test, apple_nvme_m5_read_media_page,
+				   apple_nvme_test_m5_read_media_stub);
+
+	ref_before = kref_read(&disk_to_dev(disk)->kobj.kref);
+	st->fill_byte = 0x5a;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, false), 0);
+	flush_work(&st->sync_work);
+	KUNIT_EXPECT_EQ(test, st->calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, st->bdev_seen, disk->part0);
+	KUNIT_EXPECT_EQ(test, st->disk_refs_in_bio, ref_before + 1);
+	KUNIT_EXPECT_FALSE(test, st->srcu_held_in_bio);
+	KUNIT_EXPECT_TRUE(test, st->sync_completed);
+	KUNIT_EXPECT_EQ(test, kref_read(&disk_to_dev(disk)->kobj.kref), ref_before);
+	KUNIT_EXPECT_TRUE(test, anv->m5.resume_digest_valid);
+
+	/* Matching resume media verifies cleanly and consumes the digest. */
+	st->sync_completed = false;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, true), 0);
+	flush_work(&st->sync_work);
+	KUNIT_EXPECT_TRUE(test, st->sync_completed);
+	KUNIT_EXPECT_FALSE(test, anv->m5.resume_digest_valid);
+	KUNIT_EXPECT_EQ(test, kref_read(&disk_to_dev(disk)->kobj.kref), ref_before);
+
+	/* Mismatched resume media returns -EILSEQ and drops the disk ref. */
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, false), 0);
+	flush_work(&st->sync_work);
+	st->fill_byte = 0xa5;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, true), -EILSEQ);
+	flush_work(&st->sync_work);
+	KUNIT_EXPECT_FALSE(test, anv->m5.resume_digest_valid);
+	KUNIT_EXPECT_EQ(test, kref_read(&disk_to_dev(disk)->kobj.kref), ref_before);
+
+	/* Dead disks are skipped without issuing media I/O. */
+	set_bit(GD_DEAD, &disk->state);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, false), -ENOENT);
+	clear_bit(GD_DEAD, &disk->state);
+	KUNIT_EXPECT_EQ(test, st->calls, 4U);
+
+	apple_nvme_test_m5_media = NULL;
+	list_del_rcu(&ns->list);
+	cleanup_srcu_struct(&anv->ctrl.srcu);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
@@ -1991,6 +2317,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_crashlog_nomap_memory),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_key_size),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_tcb),
+	KUNIT_CASE(apple_nvme_test_nvmmu_resource),
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
 	KUNIT_CASE(apple_nvme_test_stale_held_until_stop),
@@ -2011,6 +2338,8 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_refused_sleep_restarts),
 	KUNIT_CASE(apple_nvme_test_remove_ioq_no_tag),
 	KUNIT_CASE(apple_nvme_test_m5_admin_freeze_non_owner),
+	KUNIT_CASE(apple_nvme_test_m5_prepare_checks_before_media),
+	KUNIT_CASE(apple_nvme_test_m5_check_media_drops_srcu),
 	{}
 };
 

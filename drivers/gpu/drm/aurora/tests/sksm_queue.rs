@@ -372,20 +372,48 @@ mod suite {
     }
 
     #[test] fn test_top_cpu_util_min() {
-        use fw::{backlog_cpu_util_min as bg, top_cpu_util_min as top_u, WAIT_UTIL_MIN_BASE as B,
-            WAIT_UTIL_MIN_CAP as CAP};
+        use fw::{backlog_cpu_util_min as bg, top_cpu_util_min as top_u, WAIT_UTIL_MIN_BASE as B};
+        for (nt, t) in [(0, 1024), (0, 0), (1024, 1024), (512, 512), (1024, 512)] {
+            eqs!(top_u(nt, t) => B, bg(nt, t) => 0);
+        }
         for (nt, t, exp) in [
-            (0, 1024, B), (0, 0, B), (1024, 1024, B), (456, 1024, 512), (510, 1024, 512),
-            (794, 1024, CAP), (512, 1024, 768), (600, 1024, 812), (920, 1024, 921),
-            (1023, 1024, 1024), (300, 500, 301),
-        ] { eqs!(top_u(nt, t) => exp); }
+            (1, 1024, 2),
+            (383, 1024, 384),
+            (443, 1024, 444),
+            (456, 1024, 457),
+            (459, 1024, 460),
+            (488, 1024, 489),
+            (510, 1024, 511),
+            (511, 1024, 512),
+            (512, 1024, 513),
+            (522, 1024, 523),
+            (544, 1024, 545),
+            (550, 1024, 551),
+            (576, 1024, 577),
+            (600, 1024, 601),
+            (794, 1024, 795),
+            (920, 1024, 921),
+            (1023, 1024, 1024),
+            (300, 500, 301),
+        ] {
+            eqs!(top_u(nt, t) => exp, bg(nt, t) => exp);
+            checks!(exp > nt, exp <= t);
+        }
+        // T6041/T6040 (383/1024): strictly above E-core capacity and below the 50% CLPC cliff.
+        checks!(top_u(383, 1024) < B, bg(383, 1024) < B);
+        // M5 Max (794/1024): strictly above M-core capacity and strictly below P-core max.
         let m5 = top_u(794, 1024);
-        checks!(m5 > 794 && m5 < 1024);
-        eqs!(bg(0, 1024) => 0, bg(1024, 1024) => 0, bg(456, 1024) => 512, bg(794, 1024) => CAP);
+        checks!(m5 > 794, m5 < 1024);
         let (nt, t) = shim::cpu_capacity_bounds();
         let live = top_u(nt, t);
-        checks!(t <= 1024, nt <= t, (B..=1024).contains(&live));
-        if nt > 0 && nt < t { checks!(live > nt); }
+        let live_bg = bg(nt, t);
+        checks!(t <= 1024, nt <= t);
+        if nt > 0 && nt < t {
+            eqs!(live => nt + 1, live_bg => nt + 1);
+            checks!(live > nt, live <= t);
+        } else {
+            eqs!(live => B, live_bg => 0);
+        }
     }
 
     #[test] fn test_private_heap_protocols() {
@@ -1488,6 +1516,40 @@ mod suite {
     }
 
     #[test]
+    fn test_m5_sksm_activation_and_ksm_reconfig() {
+        // M5 replaces the active priority bit so switching prio 2 -> 3 -> 2
+        // re-signals `first = true` on returning to prio 2.
+        let (f0, s0) = queue::sksm_work_ring_activation(0, 2, true);
+        let (f1, s1) = queue::sksm_work_ring_activation(s0, 2, true);
+        let (f2, s2) = queue::sksm_work_ring_activation(s1, 3, true);
+        let (f3, s3) = queue::sksm_work_ring_activation(s2, 2, true);
+        eqs!((f0, s0) => (true, 1u8 << 2), (f1, s1) => (false, 1u8 << 2),
+            (f2, s2) => (true, 1u8 << 3), (f3, s3) => (true, 1u8 << 2));
+        // Non-M5 keeps the visited ring bitmask.
+        let (g0, gs0) = queue::sksm_work_ring_activation(0, 2, false);
+        let (g1, gs1) = queue::sksm_work_ring_activation(gs0, 3, false);
+        let (g2, gs2) = queue::sksm_work_ring_activation(gs1, 2, false);
+        eqs!((g0, gs0) => (true, 1u8 << 2), (g1, gs1) => (true, (1u8 << 2) | (1u8 << 3)),
+            (g2, gs2) => (false, (1u8 << 2) | (1u8 << 3)));
+        // M5 compute KSM configure triggers on cold install, priority switch,
+        // sleep epoch change, or ring re-activation, not on steady same-prio kicks.
+        checks!(
+            queue::m5_compute_ksm_configure(true, false, false, Some(2), 2),
+            queue::m5_compute_ksm_configure(false, true, false, Some(2), 2),
+            queue::m5_compute_ksm_configure(false, false, true, Some(2), 2),
+            queue::m5_compute_ksm_configure(false, false, false, None, 2),
+            queue::m5_compute_ksm_configure(false, false, false, Some(2), 3),
+            !queue::m5_compute_ksm_configure(false, false, false, Some(2), 2),
+        );
+        // M5 render pair KSM rewrite invalidates only when replacing a prior registration.
+        checks!(
+            !queue::m5_render_ksm_invalidate(None, 2),
+            !queue::m5_render_ksm_invalidate(Some(2), 2),
+            queue::m5_render_ksm_invalidate(Some(2), 3),
+        );
+    }
+
+    #[test]
     fn test_queue_budget_min_charge_and_terminal_wake() {
         assert_eq!(queue::deferred_budget_units(0, 0, 0), queue::BUDGET_COMMAND_UNITS);
         assert_eq!(queue::deferred_budget_units(0, 2, 1), queue::BUDGET_COMMAND_UNITS);
@@ -1634,7 +1696,11 @@ mod suite {
         let va_res: Result<u64> = arena.try_alloc_top(mib, pg).and_then(|v| v.ok_or(ENOSPC));
         let full_res: Result<gem::MemReservation> = va_res.and_then(|va| {
             charged_or_allocated = true;
-            let res = gem::MemReservation::grown(&ledger, mib, &file, || 64 * mib);
+            let res = gem::MemReservation::grown(&ledger, mib, &file, || gem::MemHeadroom {
+                avail: 64 * mib,
+                swap_free: 0,
+                evictable_anon: 0,
+            });
             if res.is_err() {
                 arena.free(va);
             }
@@ -1651,7 +1717,11 @@ mod suite {
         arena.free(held);
         let va = ok!(ok!(arena.try_alloc_top(mib, pg)));
         eqs!(arena.count() => 1, arena.used_bytes() => mib);
-        let over_charge = gem::MemReservation::grown(&ledger, 32 * mib, &file, || 64 * mib);
+        let over_charge = gem::MemReservation::grown(&ledger, 32 * mib, &file, || gem::MemHeadroom {
+            avail: 64 * mib,
+            swap_free: 0,
+            evictable_anon: 0,
+        });
         if over_charge.is_err() {
             arena.free(va);
         }
@@ -1710,6 +1780,7 @@ mod suite {
             pages: 0,
             directory_bytes: 0x100_0000,
             freelist_bytes: 0x4000,
+            g18_chunks: 0,
         };
         eqs!(queue::m5_render_pool_fits(&too_big) => Err(ENOMEM));
     }
@@ -1759,7 +1830,7 @@ mod suite {
             GFP_KERNEL,
         ));
         let m5_r = SksmRenderLayout::new(cmd::PbLayout::new(true, 16 << 30), 0);
-        let m5_c = SksmComputeLayout::new(true, 32);
+        let m5_c = ok!(SksmComputeLayout::new_for_spec(true, false, false, 2, 0, 0, 32));
         {
             let r_charge = gem::MemReservation::kernel(&ledger, m5_r.pinned_bytes() as u64);
             let c_charge = gem::MemReservation::kernel(&ledger, m5_c.pinned_bytes() as u64);

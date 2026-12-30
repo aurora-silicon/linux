@@ -351,6 +351,14 @@ pub(super) fn promote_frag_compute_to_ta(is_m5: bool, pairs: usize, other_busy: 
     is_m5 && pairs > 1 && other_busy
 }
 
+/// On base M5 (`G17G`, J813/J704), a render's tiling pass must wait for all
+/// in-flight compute work of its own queue; otherwise overlapping fragment,
+/// compute, and subsequent tiling hits an ISP parameter-fetch read fault on
+/// tiler heap memory.
+pub(crate) const fn sksm_ta_waits_all_queue_compute(spec: &ChipSpec) -> bool {
+    spec.is_j813_forms() && !spec.is_hal400()
+}
+
 pub(super) const RENDER_SIBLING_BACKLOG: usize = 1;
 pub(crate) fn render_pair(
     pairs: &[(usize, u64, bool)], depth: usize, join: Option<usize>, spread: bool,
@@ -386,14 +394,20 @@ pub(crate) struct Footprint {
 }
 
 impl Footprint {
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
-        (cmd.attachments.count != 0).then_some(Self {
-            ranges: cmd.attachments,
-            whole: cmd.render.render_flags
-                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0,
-            objects: crate::vm::ObjectSpans::empty(),
-        })
+    /// Fills `self` from `cmd`. `objects` populates `self.objects` for the named ranges.
+    #[inline]
+    fn fill_from_cmd(
+        &mut self, cmd: &ring::DecodedCmd,
+        objects: impl FnOnce(&[(u64, u64)], &mut crate::vm::ObjectSpans),
+    ) {
+        let count = cmd.attachments.count;
+        self.ranges.count = count;
+        if count != 0 {
+            self.ranges.ranges[..count].copy_from_slice(&cmd.attachments.ranges[..count]);
+        }
+        self.whole = cmd.render.render_flags
+            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0;
+        objects(&cmd.attachments.ranges[..count], &mut self.objects);
     }
 
     pub(crate) fn empty() -> Self {
@@ -414,17 +428,38 @@ impl Footprint {
 
     #[inline(never)]
     pub(crate) fn fill_empty(&mut self, ranges: ring::Attachments) {
-        self.ranges = ranges;
+        self.ranges.count = ranges.count;
+        if ranges.count != 0 {
+            self.ranges.ranges[..ranges.count].copy_from_slice(&ranges.ranges[..ranges.count]);
+        }
         self.whole = false;
-        self.objects = crate::vm::ObjectSpans::empty();
+        self.objects.reset_empty();
     }
 
     #[inline(never)]
     pub(crate) fn fill_in_vm(&mut self, cmd: &ring::DecodedCmd, vm: &Vm) {
-        self.ranges = cmd.attachments;
-        self.whole = cmd.render.render_flags
-            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0;
-        self.objects = vm.attachment_objects(&cmd.attachments.ranges[..cmd.attachments.count]);
+        self.fill_from_cmd(cmd, |ranges, objects| vm.fill_attachment_objects(ranges, objects));
+    }
+
+    #[inline]
+    pub(crate) fn copy_into(&self, dst: &mut Self) {
+        let count = self.ranges.count;
+        dst.ranges.count = count;
+        if count != 0 {
+            dst.ranges.ranges[..count].copy_from_slice(&self.ranges.ranges[..count]);
+        }
+        dst.whole = self.whole;
+        self.objects.copy_into(&mut dst.objects);
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
+        if cmd.attachments.count == 0 {
+            return None;
+        }
+        let mut fp = Self::empty();
+        fp.fill_from_cmd(cmd, |_, objects| objects.reset_empty());
+        Some(fp)
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -437,6 +472,19 @@ impl Footprint {
         let theirs = &other.ranges.ranges[..other.ranges.count];
         if mine.iter().any(|a| theirs.iter().any(|b| a.0 < b.1 && b.0 < a.1)) {
             return true;
+        }
+        if self.objects.unresolved_fast || other.objects.unresolved_fast {
+            if self.objects.unresolved_fast && other.objects.unresolved_fast {
+                return self.objects.alias_epoch != other.objects.alias_epoch;
+            }
+            // One footprint skipped object resolution while the other ran under an active alias
+            // window: fail closed whenever the resolved side carries backing object spans.
+            let resolved = if self.objects.unresolved_fast {
+                &other.objects
+            } else {
+                &self.objects
+            };
+            return resolved.any;
         }
         if self.objects.any && other.objects.any {
             if self.objects.overflow || other.objects.overflow { return true; }
@@ -767,8 +815,11 @@ pub(crate) fn resolve_render_compute_deps(
     let mut fs_n = 0usize;
     for (ch, &last) in prior_comp_kicks.iter().enumerate() {
         let Some((qid, latest_ts)) = last else { continue; };
-        let ta_kick =
-            eff_ta.and_then(|t| comp_kick_through(Some((qid, latest_ts)), comp_log.through(t, ch)));
+        let ta_kick = eff_ta.and_then(|t| {
+            let through =
+                if t == u64::MAX { CompThrough::Newest } else { comp_log.through(t, ch) };
+            comp_kick_through(Some((qid, latest_ts)), through)
+        });
         if let Some((cqid, cts)) = ta_kick {
             if let Some(slot) = ta_out.get_mut(ta_n) {
                 *slot = (cqid, cts, dep_class);

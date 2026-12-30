@@ -65,6 +65,10 @@ def extract_setup_port_branch(src: str) -> str:
 def build_production(src: str) -> str:
     fns = [
         "apple_pcie_smc_gpio_key",
+        "apple_pcie_hib_config_blocked",
+        "apple_pcie_has_supply",
+        "apple_pcie_release_supply",
+        "apple_pcie_power_slot",
         "apple_pcie_get_port_gpios",
         "apple_pcie_setup_link",
         "apple_pcie_hib_dev_wakeup_check",
@@ -122,16 +126,21 @@ struct device {
 };
 
 struct device_node {
+	struct device_node *parent;
+	bool supplied;
 	bool wakeup_source;
 };
 
 struct fwnode_handle { int dummy; };
 
 struct pci_bus {
+	struct pci_bus *parent;
+	struct pci_dev *self;
 	struct pci_dev *child;
 };
 
 struct pci_dev {
+	unsigned int devfn;
 	struct device dev;
 	struct device_driver *driver;
 	struct pci_bus *subordinate;
@@ -148,6 +157,9 @@ struct apple_sleep_pcie_pwren {
 	u32 smc_off_val;
 };
 
+#define pci_is_root_bus(bus) (!(bus)->parent)
+#define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
+#define BIT(n) (1U << (n))
 #define PCI_DEVFN(slot, func) ((((slot) & 0x1f) << 3) | ((func) & 0x07))
 #define READ_ONCE(x) (x)
 static const char hex_asc[] = "0123456789abcdef";
@@ -194,6 +206,7 @@ struct apple_pcie {
 	struct device *dev;
 	const struct apple_pcie_hw *hw;
 	struct list_head ports;
+	u32 unpowered_ports;
 	bool managed_sids;
 };
 
@@ -206,9 +219,12 @@ struct apple_pcie_port {
 	struct gpio_desc *aux_reset_gpios[MAX_AUX_PERST];
 	u32 num_aux_resets;
 	struct gpio_desc *pwren_gpio;
+	struct device_node *slot_np;
+	struct regulator_dev *slot_rdev;
 	struct device_node *commit_perst_np;
 	struct apple_sleep_pcie_pwren commit_pwren;
 	int idx;
+	bool hib_config_blocked;
 	bool hib_link_up;
 	bool hib_cold;
 	bool managed;
@@ -367,7 +383,12 @@ static int apple_pcie_setup_refclk(struct apple_pcie *pcie, struct apple_pcie_po
 	refclk_calls++;
 	return 0;
 }
-static void msleep(unsigned int ms) {}
+static unsigned int power_wait;
+static void msleep(unsigned int ms)
+{
+	if (reset_desc.val)
+		power_wait += ms;
+}
 static void usleep_range(unsigned long min, unsigned long max) {}
 
 #define readl_relaxed_poll_timeout(addr, val, cond, delay, timeout) \
@@ -376,6 +397,117 @@ static void usleep_range(unsigned long min, unsigned long max) {}
 #define dev_dbg(...) (dbg_calls++)
 #define dev_info(...) (info_calls++)
 #define dev_err(...) (err_calls++)
+
+#define IS_ENABLED(x) 1
+#define IS_BUILTIN(x) 1
+static int deferred_state = -EPROBE_DEFER;
+static int driver_deferred_probe_check_state(struct device *dev) { return deferred_state; }
+#define __free(x)
+struct regulator_dev { struct gpio_desc *enable; };
+struct regulator_config {
+	struct device *dev;
+	struct device_node *of_node;
+	void *init_data;
+	struct gpio_desc *ena_gpiod;
+};
+static int apple_pcie_switch;
+static struct regulator_dev rdev;
+static struct device_node supply;
+
+static bool of_node_name_eq(struct device_node *np, const char *name)
+{
+	return !strcmp(name, "regulator");
+}
+
+static void *of_get_regulator_init_data(struct device *dev, struct device_node *np, int *desc)
+{
+	return np;
+}
+
+static void devm_gpiod_unhinge(struct device *dev, struct gpio_desc *desc)
+{
+	assert(desc == &pwren_desc && last_pwren_flags == GPIOD_ASIS);
+}
+
+static struct regulator_dev *regulator_register(struct device *dev, int *desc,
+						struct regulator_config *cfg)
+{
+	assert(!rdev.enable);
+	rdev.enable = cfg->ena_gpiod;
+	return &rdev;
+}
+
+static void regulator_unregister(struct regulator_dev *reg)
+{
+	assert(reg == &rdev && reg->enable);
+	reg->enable = NULL;
+}
+
+static int create_error, power_error, action_error;
+static int slots, votes, refs;
+static void (*release_slot)(void *);
+static void *action_data;
+
+static bool of_device_is_compatible(struct device_node *np, const char *compat)
+{
+	return np->supplied && !strcmp(compat, "pciclass,0604");
+}
+
+static bool of_property_present(struct device_node *np, const char *name)
+{
+	return np->supplied && !strcmp(name, "vpcie3v3-supply");
+}
+
+static struct device_node *of_parse_phandle(struct device_node *np, const char *name, int idx)
+{
+	supply.parent = np;
+	return of_property_present(np, name) ? &supply : NULL;
+}
+
+static struct device_node *of_node_get(struct device_node *np) { refs++; return np; }
+static void of_node_put(struct device_node *np) { refs--; }
+
+static int pci_pwrctrl_create_device(struct device_node *np, struct device *dev)
+{
+	assert(!forbid_probe_only_calls && !slots++);
+	return create_error;
+}
+
+static int pci_pwrctrl_power_on_device(struct device_node *np)
+{
+	assert(slots == 1 && votes == 0);
+	assert((fake_linksts & PORT_LINKSTS_UP) ? !reset_desc.is_output : reset_desc.val);
+	if (!power_error) {
+		gpiod_set_value_cansleep(rdev.enable, 1);
+		votes++;
+	}
+	return power_error;
+}
+
+static void pci_pwrctrl_power_off_device(struct device_node *np)
+{
+	assert(slots == 1 && votes == 1);
+	assert(reset_desc.val && (!aux0_desc.is_output || aux0_desc.val));
+	gpiod_set_value_cansleep(rdev.enable, 0);
+	votes--;
+}
+
+static void pci_pwrctrl_destroy_device(struct device_node *np)
+{
+	assert(slots == 1 && votes == 0);
+	slots--;
+}
+
+static int devm_add_action_or_reset(struct device *dev, void (*release)(void *), void *data)
+{
+	if (action_error)
+		release(data);
+	else {
+		release_slot = release;
+		action_data = data;
+	}
+	return action_error;
+}
 
 /*PRODUCTION*/
 
@@ -431,6 +563,67 @@ int main(void)
 	struct apple_pcie_hw hw = { .s2r_noirq = true, .port_perst = 0x4 };
 	struct apple_pcie pcie;
 	struct apple_pcie_port port;
+
+	/* A failed create may have populated children. A deferred or failed
+	 * enable must not leak them or put a vote that never succeeded.
+	 */
+	np.supplied = true;
+	for (int i = 0; i < 5; i++) {
+		reset_env();
+		init_pcie(&pcie, &hw, &dev, &port);
+		port.np = &np;
+		create_error = i == 0 ? -EINVAL : 0;
+		deferred_state = i == 4 ? -ETIMEDOUT : -EPROBE_DEFER;
+		power_error = i == 1 || i == 4 ? -EPROBE_DEFER : i == 2 ? -EIO : 0;
+		action_error = i == 3 ? -ENOMEM : 0;
+		assert(test_setup_port_link_branch(&pcie, &port, &np) ==
+		       (i == 4 ? -ETIMEDOUT : (create_error ?: power_error ?: action_error)));
+		assert(!slots && !refs && !votes && !port.slot_np);
+		assert(!rdev.enable && !pwren_desc.val && link_pwren_calls == 1);
+		assert(pwren_desc.set_val_calls == (action_error ? 2 : 0));
+	}
+	action_error = 0;
+	power_error = 0;
+	for (int live = 0; live < 2; live++) {
+		reset_env();
+		init_pcie(&pcie, &hw, &dev, &port);
+		port.np = &np;
+		aux0_err = 0;
+		fake_linksts = live ? PORT_LINKSTS_UP : 0;
+		power_wait = 0;
+		assert(!test_setup_port_link_branch(&pcie, &port, &np));
+		assert(port.slot_np && port.pwren_gpio == rdev.enable && link_pwren_calls == 1);
+		assert(get_gpiod_calls == 4 && pwren_desc.set_val_calls == 1);
+		assert(power_wait == (live ? 0 : 100));
+		assert(votes == 1 && slots == 1 && refs == 1);
+		forbid_probe_only_calls = true;
+		pwren_desc.val = 0; /* Platform cut power after suspend_noirq. */
+		port.hib_cold = true;
+		power_wait = 0;
+		assert(!apple_pcie_setup_link(&pcie, &port, &np));
+		assert(power_wait == 100 && votes == 1);
+		assert(pwren_desc.val && pwren_desc.set_val_calls == 2);
+		port.np = NULL;
+		release_slot(action_data);
+		assert(!slots && !refs && !votes && !rdev.enable && !pwren_desc.val);
+	}
+	np.supplied = false;
+
+	/* A failed radio keeps its bridge but cannot see downstream config.
+	 * A sibling bridge still reaches its Ethernet endpoint.
+	 */
+	reset_env();
+	init_pcie(&pcie, &hw, &dev, &port);
+	port.idx = 2;
+	pcie.unpowered_ports = BIT(0);
+	fake_sub_bus.parent = &fake_root_bus;
+	fake_sub_bus.self = &fake_rp;
+	assert(!apple_pcie_hib_config_blocked(&pcie, &fake_root_bus, PCI_DEVFN(0, 0)));
+	assert(apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 1)));
+	fake_rp.devfn = PCI_DEVFN(2, 0);
+	assert(!apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 0)));
+	port.hib_config_blocked = true;
+	assert(apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 0)));
 
 	/* 1. Bootloader-trained port acquires GPIOs with GPIOD_ASIS and links PWREN at probe */
 	reset_env();
@@ -1285,7 +1478,7 @@ def main() -> int:
         print(f"Assertion failed: {e}", file=sys.stderr)
         return 1
 
-    print("12 pcie-apple PWREN probe-link and commit-powerdown tests PASS")
+    print("pcie-apple PWREN, slot power and commit-powerdown tests PASS")
     return 0
 
 

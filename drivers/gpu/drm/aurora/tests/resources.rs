@@ -434,7 +434,80 @@ mod suite {
                 eqs!(base % al => 0);
                 checks!(base + sz <= next);
             }
+            let ranges = target::meta_clear_ranges(k as u32, pages);
+            let want_sz = [
+                k * 0x300 + 0x680,
+                k * 0x5c0,
+                (pages.div_ceil(0x1800) + 1) * 8 * M5_SEGMENTS,
+                0x80,
+            ];
+            let mut prev_end = 0usize;
+            for (idx, (&(off, len), &need)) in ranges.iter().zip(want_sz.iter()).enumerate() {
+                eqs!(off as u64 => gtp[idx + 4] - gtp[4], len % 64 => 0);
+                if idx == 2 {
+                    eqs!(len % 128 => 0);
+                }
+                checks!(
+                    off >= prev_end,
+                    len as u64 >= need,
+                    off + len <= target::META_SLOT_BYTES as usize,
+                );
+                prev_end = off + len;
+            }
         }
+        // T6041 4-cluster G17P max PB clear footprint covers both stock and Classic 4C floors
+        // (37.6 KiB instead of 240 KiB, ~6.4x reduction), and saturating inputs remain bounded.
+        let g17p_max_pages = (cmd::G17P_PB_BLOCK_SLOTS * cmd::G17P_PB_BLOCK_PAGES) as u64;
+        let t6041 = target::meta_clear_ranges(4, g17p_max_pages);
+        let t6041_bytes: usize = t6041.iter().map(|&(_, len)| len).sum();
+        eqs!(t6041 => [(0x0, 0x1280), (0x4000, 0x2800), (0x8000, 0x1c00), (0xc000, 0x4000)],
+             t6041_bytes => 0x9680);
+        for &(off, len) in target::meta_clear_ranges(u32::MAX, u64::MAX).iter() {
+            checks!(off + len <= target::META_SLOT_BYTES as usize);
+        }
+        for &(off, len) in target::meta_clear_ranges(0, 0).iter() {
+            checks!(len >= 0x80, off + len <= target::META_SLOT_BYTES as usize);
+        }
+    }
+
+    #[test]
+    fn test_stamp_slot_coalesced_submit_helpers() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = stamp_slot!(91);
+        let prod_slot = stamp_slot!(92);
+        let mut p0 = ok!(slot.prepare(false));
+        let (f1, s1, depth0) = ok!(slot.push_full_with_depth(&mut p0, None, fence::FwTimes::None));
+        eqs!(depth0 => 0, slot.in_flight() => 1);
+        let mut p1 = ok!(slot.prepare(false));
+        let (_f2, s2, depth1) = ok!(slot.push_full_with_depth(&mut p1, None, fence::FwTimes::None));
+        eqs!(depth1 => 1, slot.in_flight() => 2);
+
+        let ts_node = ok!(fence::TsDropNode::new(KVec::new()));
+        let ticks = [0u64; 2];
+        // Mismatched stamp leaves timestamps unattached and returned to caller.
+        let ret = slot.set_submit_meta(s1, 0x111, true, true, ticks.as_ptr(), Some(ts_node));
+        checks!(ret.is_some(), !slot.host_timestamps_pending(), !slot.traversal_running());
+        // Matching head stamp attaches timestamps, kick, ray, and ticks in one lock.
+        checks!(slot.set_submit_meta(s2, 0x222, true, true, ticks.as_ptr(), ret).is_none());
+        checks!(slot.host_timestamps_pending(), slot.traversal_running());
+
+        let (pf1, ps1) = ok!(prod_slot.push(true));
+        let (pf2, _) = ok!(prod_slot.push(true));
+        let got = ok!(prod_slot.pending_fence_and_note_consumer(ps1));
+        eqs!(got.raw() => pf1.raw());
+        // Deduplicates duplicate producer, caps at 2 producers, marks own consumer,
+        // and returns ts_pending in one lock acquisition.
+        checks!(slot.finish_producers_and_ts_pending(
+            s2,
+            &[Some(&pf1), Some(&pf1), Some(&pf2), Some(&f1)],
+            Some(&f1),
+        ));
+        slot.retire_hardirq(s2, 100);
+        slot.drain_retired_timestamps();
+        checks!(!slot.host_timestamps_pending());
+        // After retirement, finish_producers_and_ts_pending reports no pending host timestamps.
+        checks!(!slot.finish_producers_and_ts_pending(s2, &[], None));
+        prod_slot.abort_all(ECANCELED);
     }
 
     #[test]
@@ -1132,5 +1205,97 @@ mod suite {
             retired_qs[1] => 1,
         );
         checks!(sksm_quarantine_releases_bound_ctx(true, prev_q.is_none()));
+    }
+
+    #[test]
+    fn test_sksm_context_page_pte_retention() {
+        for spec in chip::CHIPS.iter() {
+            if spec.is_classic() {
+                for pg in 0..3 {
+                    eqs!(fw::sksm_context_page_pte(spec, pg) => None);
+                }
+            } else if spec.is_m5_family() {
+                for pg in 0..3 {
+                    eqs!(fw::sksm_context_page_pte(spec, pg) => Some(uat::PTE_FW_SHARED_RW));
+                }
+            } else {
+                eqs!(
+                    fw::sksm_context_page_pte(spec, 0) => Some(uat::PTE_FW_SHARED_RW),
+                    fw::sksm_context_page_pte(spec, 1) => Some(uat::PTE_FW_CACHED_RW),
+                    fw::sksm_context_page_pte(spec, 2) => Some(uat::PTE_FW_SHARED_RW),
+                );
+            }
+        }
+        /* G18G (M6, T8152) and T8142 must participate in CachedFamily::Context with WC PTEs. */
+        for id in [0x8142u32, 0x8152] {
+            let spec = ok!(chip::lookup_by_id(id));
+            checks!(spec.is_m5_family());
+            eqs!(
+                fw::sksm_context_page_pte(spec, 0) => Some(uat::PTE_FW_SHARED_RW),
+                fw::sksm_context_page_pte(spec, 1) => Some(uat::PTE_FW_SHARED_RW),
+                fw::sksm_context_page_pte(spec, 2) => Some(uat::PTE_FW_SHARED_RW),
+            );
+        }
+    }
+
+    #[test]
+    fn test_sksm_sched_state_and_held_kill_validation() {
+        use fw::{sksm_held_kill_action as action, HeldKillAction as Act};
+        use queue::SksmSchedState;
+
+        let build = |slot: u8, qids: u128, killed: u32| -> SksmSchedState {
+            let mut raw = [0u8; 0x38];
+            raw[0x01] = slot;
+            raw[0x12..0x1a].copy_from_slice(&(qids as u64).to_le_bytes());
+            raw[0x1a..0x22].copy_from_slice(&((qids >> 64) as u64).to_le_bytes());
+            raw[0x34..0x38].copy_from_slice(&killed.to_le_bytes());
+            SksmSchedState::decode(&raw)
+        };
+
+        let q44 = 1u128 << 44;
+        let q94 = 1u128 << 94;
+
+        let live = build(3, q44, 0);
+        eqs!(live.slot => 3, live.qids => q44, live.killed => 0);
+        checks!(live.kill_valid(q44, 0));
+        eqs!(action(Some(live), q44, 0) => Act::Publish);
+
+        /* High QID in upper 64 bits of u128 decodes and validates properly. */
+        let high = build(7, q44 | q94, 0);
+        eqs!(high.qids => q44 | q94);
+        checks!(high.kill_valid(q44 | q94, 0));
+        eqs!(action(Some(high), q44 | q94, 0) => Act::Publish);
+
+        /* Post-recovery detached scheduler page must never publish ContextKill. */
+        let detached = build(0xff, 0, 0);
+        checks!(!detached.kill_valid(q44, 0));
+        eqs!(action(Some(detached), q44, 0) => Act::Detached);
+
+        /* Already-killed context must not publish a duplicate ContextKill. */
+        let already = build(3, q44, 1);
+        checks!(!already.kill_valid(q44, 0));
+        eqs!(action(Some(already), q44, 0) => Act::AlreadyKilled);
+
+        /* Stale slot=0xff with non-zero qids, recycled/foreign QID, reserved QID 0/1,
+         * empty own qids, or unreadable page must all refuse ContextKill. */
+        let stale_qids = build(0xff, q44, 0);
+        let foreign_listed = build(3, q44 | (1u128 << 45), 0);
+        let reserved_listed = build(3, q44 | 1u128, 0);
+        let no_qids = build(3, 0, 0);
+        checks!(
+            !stale_qids.kill_valid(q44, 0),
+            !foreign_listed.kill_valid(q44, 0),
+            !live.kill_valid(q44, q44),
+            !reserved_listed.kill_valid(q44 | 1u128, 0),
+            !no_qids.kill_valid(q44, 0),
+        );
+        eqs!(
+            action(Some(stale_qids), q44, 0) => Act::RefuseHold,
+            action(Some(foreign_listed), q44, 0) => Act::RefuseHold,
+            action(Some(live), q44, q44) => Act::RefuseHold,
+            action(Some(reserved_listed), q44 | 1u128, 0) => Act::RefuseHold,
+            action(Some(no_qids), q44, 0) => Act::RefuseHold,
+            action(None, q44, 0) => Act::RefuseHold,
+        );
     }
 }

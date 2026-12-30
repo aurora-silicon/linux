@@ -1280,6 +1280,11 @@ static int apple_isp_probe(struct platform_device *pdev)
 			dev_err(dev, "failed to detect camera: %d\n", err);
 			goto disable_rpm;
 		}
+	} else {
+		/* Clients may list the sizes before the first stream detects it. */
+		err = isp_add_call_sizes(isp);
+		if (err)
+			goto disable_rpm;
 	}
 
 	err = apple_isp_setup_video(isp);
