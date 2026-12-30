@@ -51,12 +51,13 @@ static const struct apple_soc_edac_range t6041_error_ranges[] = {
 };
 
 /*
- * T6000 follows the T6041 policy: the AMCC, DCS, NSC and NSI lines stay
- * unclaimed. PMGR has no interrupt line on this SoC.
+ * T6000 follows the T6041 policy: the AMCC, IOA, DCS, NSC and NSI lines
+ * stay unclaimed. The IOA lines (12-15) have no status or acknowledge
+ * contract and can stay latched from boot firmware as false positives.
+ * PMGR has no interrupt line on this SoC.
  */
 static const struct apple_soc_edac_range t6000_error_ranges[] = {
 	{ 0, 8, "sep" },
-	{ 12, 4, "ioa" },
 	{ 32, 4, "ni0" },
 	{ 36, 3, "ni1" },
 	{ 39, 3, "ni2" },
