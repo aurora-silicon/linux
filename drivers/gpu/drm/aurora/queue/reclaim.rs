@@ -647,11 +647,11 @@ pub(crate) const NO_QID: u32 = u32::MAX;
 pub(crate) enum ParkStep {
     /// Check out again at once.
     Retry,
-    /// Give up: the failure is not slot exhaustion.
+    /// Give up: the failure is not slot exhaustion, or the device goes to sleep.
     Fail,
     /// Park an idle queue of another client, then check out again.
     Park,
-    /// Wait for the park turn or an idle queue, then check out again.
+    /// Wait for the park turn, an idle queue or the end of a GPU restart, then check out again.
     Wait,
 }
 
@@ -660,10 +660,20 @@ pub(crate) enum ParkStep {
 /// close, another park, a peer giving one back): check out again. Only `not_full` such failures
 /// in a row while holding the turn, so that no other parking client took the slot, are not
 /// slot exhaustion; without the turn they wait, and a full pool starts the count again.
-pub(crate) fn park_retry_step(full: bool, turn: bool, not_full: &mut u32) -> ParkStep {
+///
+/// Parking asks the firmware to release a graph's free list. That cannot be done while the
+/// device goes to `sleep`, and has to wait while the GPU `restarts`, which ends by itself.
+pub(crate) fn park_retry_step(
+    full: bool, turn: bool, sleep: bool, restarts: bool, not_full: &mut u32,
+) -> ParkStep {
     if full {
         *not_full = 0;
-        return if turn { ParkStep::Park } else { ParkStep::Wait };
+        return match (turn, sleep, restarts) {
+            (false, _, _) => ParkStep::Wait,
+            (true, true, _) => ParkStep::Fail,
+            (true, false, true) => ParkStep::Wait,
+            (true, false, false) => ParkStep::Park,
+        };
     }
     if !turn { return ParkStep::Wait; }
     *not_full += 1;

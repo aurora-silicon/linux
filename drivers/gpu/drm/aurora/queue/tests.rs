@@ -154,21 +154,33 @@ mod render_overlap_tests {
     }
     #[test]
     fn test_park_retry_step() {
+        let step = |full, turn, n: &mut u32| park_retry_step(full, turn, false, false, n);
         let mut n = 0;
         /* Slots full: park under the turn, wait without it. */
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        assert_eq!(park_retry_step(true, false, &mut n), ParkStep::Wait);
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        assert_eq!(step(true, false, &mut n), ParkStep::Wait);
         /* Transient frees seen without the turn never fail, however many. */
-        for _ in 0..16 { assert_eq!(park_retry_step(false, false, &mut n), ParkStep::Wait); }
+        for _ in 0..16 { assert_eq!(step(false, false, &mut n), ParkStep::Wait); }
         assert_eq!(n, 0);
         /* Under the turn: three retries, then not slot exhaustion. */
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Fail);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(false, true, &mut n), ParkStep::Fail);
         /* A full pool in between starts the count again. */
         n = 0;
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+    }
+    #[test]
+    fn test_park_waits_out_a_restart() {
+        let mut n = 0;
+        /* Another client's GPU restart: wait for its end, as for an idle queue. */
+        assert_eq!(park_retry_step(true, true, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, false, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, true, false, false, &mut n), ParkStep::Park);
+        /* Going to sleep: give up at once, also while a restart runs. */
+        assert_eq!(park_retry_step(true, true, true, false, &mut n), ParkStep::Fail);
+        assert_eq!(park_retry_step(true, true, true, true, &mut n), ParkStep::Fail);
     }
     #[test]
     fn test_parked_queue_carries_its_stamp() {
