@@ -684,15 +684,20 @@ static void dcpavserv_edid_retry_work(struct work_struct *work)
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
 					     dcpavserv.edid_retry_wq);
 	struct apple_connector *con;
-	bool current_instance;
 
 	guard(mutex)(&dcp->hpd_mutex);
-	scoped_guard(mutex, &dcp->dcpavserv.lock)
-		current_instance = dcpavserv_edid_service_current(dcp,
-							  dcp->dcpavserv.edid_retry_epoch);
+	guard(mutex)(&dcp->dcpavserv.lock);
+	/*
+	 * Unplug can reset the retry budget without retiring the service.
+	 * If a new read has already rearmed the timer while this callback
+	 * waited for the locks, let that timer issue the next hotplug.
+	 */
+	if (!dcp->dcpavserv.edid_retries || delayed_work_pending(&dcp->dcpavserv.edid_retry_wq) ||
+	    !dcpavserv_edid_service_current(dcp, dcp->dcpavserv.edid_retry_epoch))
+		return;
+
 	con = dcp->connector;
-	/* A new instance or a new sink is probed by its own hotplug. */
-	if (current_instance && !READ_ONCE(dcp->quiescing) && con &&
+	if (!READ_ONCE(dcp->quiescing) && con &&
 	    READ_ONCE(con->dcp) == to_platform_device(dcp->dev))
 		schedule_work(&con->hotplug_wq);
 }
@@ -734,6 +739,37 @@ void dcpavserv_edid_retry_reset(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->dcpavserv.lock);
 	dcp->dcpavserv.edid_retries = 0;
+	dcp->dcpavserv.edid_failures = 0;
+}
+
+void dcpavserv_edid_unplug(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->dcpavserv.lock);
+	dcp->dcpavserv.edid_unplugs++;
+	dcpavserv_edid_retry_reset(dcp);
+}
+
+bool dcpavserv_edid_failed(struct apple_dcp *dcp, u64 epoch)
+{
+	lockdep_assert_held(&dcp->dcpavserv.lock);
+	return dcp->dcpavserv.edid_fail_epoch == epoch &&
+	       dcp->dcpavserv.edid_failures >= DCPAVSERV_EDID_RETRIES;
+}
+
+void dcpavserv_edid_record_failure(struct apple_dcp *dcp, u64 epoch)
+{
+	lockdep_assert_held(&dcp->dcpavserv.lock);
+	if (dcp->dcpavserv.edid_fail_epoch != epoch) {
+		dcp->dcpavserv.edid_fail_epoch = epoch;
+		dcp->dcpavserv.edid_failures = 0;
+	}
+	if (dcp->dcpavserv.edid_failures < DCPAVSERV_EDID_RETRIES) {
+		dcp->dcpavserv.edid_failures++;
+		if (dcp->dcpavserv.edid_failures == DCPAVSERV_EDID_RETRIES)
+			dev_warn(dcp->dev,
+				 "EDID read failed %u times on this link; suppressing retries until the AV service restarts\n",
+				 dcp->dcpavserv.edid_failures);
+	}
 }
 
 const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation,
@@ -744,6 +780,9 @@ const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation
 	const struct drm_edid *edid;
 	bool open = false;
 	u64 gen = 0;
+
+	if (READ_ONCE(dcp->crashed))
+		return ERR_PTR(-ENODEV);
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (!dcpavserv_edid_current(dcp, generation))

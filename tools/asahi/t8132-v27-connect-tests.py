@@ -428,6 +428,7 @@ struct apple_dcp {
 	int fw_compat;
 	struct { u32 num_dptx_ports; u8 dptx_endpoint; bool sink_metadata_edid, external_processor; } hw;
 	struct mutex hpd_mutex, tb_lock, dptx_gate_lock;
+	struct { struct mutex lock; } dcpavserv;
 	struct task_struct *dptx_gate_task;
 	u64 dptx_gate_cookie;
 	void *phy, *avep, *relink_lock, *relink;
@@ -725,6 +726,7 @@ static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_relink_link_up(void *r, u64 g, unsigned long j) { (void)r; (void)g; (void)j; }
 static void dcp_relink_attach(void *r, u64 g) { (void)r; (void)g; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c) { (void)d; (void)g; (void)c; }
+static void dcpavserv_edid_unplug(struct apple_dcp *d) { (void)d; }
 static void dcp_announce_kick(struct apple_dcp *d) { (void)d; }
 static void dcp_180hz_notify(struct apple_dcp *d) { (void)d; }
 static void dcp_hdr_metadata_replay(struct apple_dcp *d) { (void)d; }
