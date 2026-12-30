@@ -76,6 +76,10 @@
 #define MACSMC_FAN_LEASE_MIN_S		10U
 #define MACSMC_FAN_LEASE_MAX_S		3600U
 #define MACSMC_FAN_WATCH_MS		2000
+/* Active fan cooling thermal zone poll period and rising-edge EMA constants. */
+#define MACSMC_FAN_POLL_MS		3000
+#define MACSMC_FAN_EMA_TAU_MS		(MACSMC_FAN_POLL_MS * 3)
+#define MACSMC_FAN_EMA_STEP_MS		1000
 /* A kernel request lowers a fan from its maximum to its minimum in this time. */
 #define MACSMC_FAN_RAMP_DOWN_MS		30000
 
@@ -223,9 +227,13 @@ struct macsmc_hwmon_fans {
 	bool guard_hot;
 	/* Thermal demand is independent of GPU activity and userspace leases. */
 	unsigned long cooling_state;
+	bool zone_registered;
+	bool zone_disabled;
+	struct thermal_zone_device *tz;
 	/* Filtered temperature for active fan cooling (smooths brief rise spikes). */
 	bool temp_valid;
 	int temp_mc;
+	unsigned long temp_jiffies;
 	/* Profile ceiling on the thermal request only, in permille. */
 	unsigned int profile_limit;
 	/* MACSMC_FAN_RAMP_DOWN_MS; 0 lowers the fans at once. */
@@ -1287,10 +1295,15 @@ static bool macsmc_hwmon_fan_controllable(const struct macsmc_hwmon_fan *fan)
 
 #define MACSMC_FAN_STATES	10
 
+static unsigned long macsmc_fan_active_cooling_state(const struct macsmc_hwmon *hwmon)
+{
+	return hwmon->fan.zone_disabled ? 0 : hwmon->fan.cooling_state;
+}
+
 static unsigned int macsmc_fan_thermal_demand(const struct macsmc_hwmon *hwmon)
 {
 	const struct macsmc_hwmon_fans *fans = &hwmon->fan;
-	unsigned int demand = fans->cooling_state * (1000 / MACSMC_FAN_STATES);
+	unsigned int demand = macsmc_fan_active_cooling_state(hwmon) * (1000 / MACSMC_FAN_STATES);
 
 	return fans->temp_valid ? min(demand, fans->profile_limit) : demand;
 }
@@ -1377,7 +1390,7 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 		return ret;
 
 	/* Verify live mode before suppressing a write after firmware reclaim. */
-	ret = macsmc_hwmon_fan_manual(hwmon, fan, hwmon->fan.cooling_state != 0);
+	ret = macsmc_hwmon_fan_manual(hwmon, fan, macsmc_fan_active_cooling_state(hwmon) != 0);
 	if (!ret) {
 		long floor = clamp(fan->smc_floor, 0L, max);
 
@@ -1414,7 +1427,8 @@ static void macsmc_hwmon_fans_guard_release(struct macsmc_hwmon *hwmon, long hot
 
 		if (!fan->guard_held && !fan->release_pending)
 			continue;
-		if (fan->guard_held && hwmon->fan.ramp_ms) {
+		if (fan->guard_held && hwmon->fan.ramp_ms &&
+		    (!hwmon->fan.zone_disabled || fan->gpu_permille)) {
 			fan->ramp_permille = 1000;
 			fan->ramp_jiffies = jiffies;
 		}
@@ -1432,7 +1446,7 @@ static void macsmc_hwmon_fans_guard_release(struct macsmc_hwmon *hwmon, long hot
 	}
 	hwmon->fan.guard_hot = false;
 	dev_info(hwmon->dev, "fan guard released at %ld mC\n", hottest);
-	if (hwmon->fan.manual || hwmon->fan.cooling_state)
+	if (hwmon->fan.manual || macsmc_fan_active_cooling_state(hwmon))
 		macsmc_hwmon_fans_retry(hwmon);
 }
 
@@ -1477,7 +1491,29 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 		return;
 	}
 
-	if (hwmon->fan.manual || hwmon->fan.cooling_state) {
+	/*
+	 * When the fan zone was explicitly disabled, hand back thermal-only
+	 * fans before evaluating the guard so disabling at >= guard_limit
+	 * releases cleanly instead of trapping the fan in a guard hold. If a
+	 * release fails, fan->manual stays set and the guard check below still
+	 * fails closed.
+	 */
+	if (hwmon->fan.zone_disabled && hwmon->fan.manual) {
+		for (i = 0; i < hwmon->fan.count; i++) {
+			struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+			if (!fan->manual || !fan->kernel || fan->gpu_permille)
+				continue;
+			fan->ramp_permille = 0;
+			if (macsmc_hwmon_fan_set_auto(hwmon, fan) < 0)
+				retry = true;
+		}
+		if (hwmon->fan.unlocked && !macsmc_hwmon_fans_active(hwmon) &&
+		    macsmc_hwmon_fans_relock(hwmon))
+			retry = true;
+	}
+
+	if (hwmon->fan.manual || macsmc_fan_active_cooling_state(hwmon)) {
 		unsafe = macsmc_hwmon_fan_guard(hwmon, true);
 		if (unsafe) {
 			if (unsafe == -EAGAIN || hwmon->fan.manual)
@@ -1507,7 +1543,7 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 	if (hwmon->fan.unlocked && !macsmc_hwmon_fans_active(hwmon) &&
 	    macsmc_hwmon_fans_relock(hwmon))
 		retry = true;
-	if (retry || hwmon->fan.cooling_state ||
+	if (retry || macsmc_fan_active_cooling_state(hwmon) ||
 	    (hwmon->fan.guard_listed && hwmon->fan.manual))
 		macsmc_hwmon_fans_retry(hwmon);
 }
@@ -1623,7 +1659,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 			fan->gpu_permille = 0;
 			if (!permille && err == -EBUSY)
 				macsmc_hwmon_fan_pending(fan);
-			if (fan->release_pending || hwmon->fan.cooling_state ||
+			if (fan->release_pending || macsmc_fan_active_cooling_state(hwmon) ||
 			    macsmc_hwmon_fan_ramping(hwmon, fan))
 				macsmc_hwmon_fans_retry(hwmon);
 			if (!ret)
@@ -1695,6 +1731,25 @@ int macsmc_hwmon_fans_request_manual(struct device *dev, unsigned int permille,
 	return __macsmc_hwmon_fans_request(dev, permille, min_step_rpm, true);
 }
 EXPORT_SYMBOL_GPL(macsmc_hwmon_fans_request_manual);
+
+/**
+ * macsmc_hwmon_fans_managed() - whether macsmc-hwmon runs an active fan zone
+ * @dev: the bound macsmc-hwmon device; the caller holds its device lock
+ *
+ * Return: true when this device registered the macsmc_fans active cooling
+ * thermal zone so chassis fan curves are owned by macsmc-hwmon; false when
+ * no active fan zone is registered.
+ */
+bool macsmc_hwmon_fans_managed(struct device *dev)
+{
+	struct macsmc_hwmon *hwmon = dev ? dev_get_drvdata(dev) : NULL;
+
+	if (!hwmon)
+		return false;
+
+	return READ_ONCE(hwmon->fan.zone_registered);
+}
+EXPORT_SYMBOL_GPL(macsmc_hwmon_fans_managed);
 
 static bool macsmc_hwmon_fan_settable(const struct device_node *fan)
 {
@@ -2965,6 +3020,37 @@ static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int pro
 }
 
 /*
+ * Smooth rising readings below 95 C against elapsed time so brief spikes do
+ * not ramp fans abruptly and rapid sysfs reads cannot accelerate the filter.
+ * Cooling and >= 95 C respond immediately. Called with fan.lock held.
+ */
+static int macsmc_fan_filter_temp(struct macsmc_hwmon_fans *fans, int raw,
+				  unsigned long now)
+{
+	unsigned long dt_ms;
+
+	if (!fans->temp_valid || raw >= 95000 || raw <= fans->temp_mc ||
+	    raw - fans->temp_mc <= 500) {
+		fans->temp_mc = raw;
+		fans->temp_jiffies = now;
+		return raw;
+	}
+
+	if (time_before(now, fans->temp_jiffies))
+		return fans->temp_mc;
+
+	dt_ms = jiffies_to_msecs(now - fans->temp_jiffies);
+	if (dt_ms < MACSMC_FAN_EMA_STEP_MS)
+		return fans->temp_mc;
+
+	dt_ms = min_t(unsigned long, dt_ms, MACSMC_FAN_EMA_TAU_MS);
+	fans->temp_mc += (int)div_u64(mul_u32_u32(raw - fans->temp_mc, dt_ms),
+				      MACSMC_FAN_EMA_TAU_MS);
+	fans->temp_jiffies = now;
+	return fans->temp_mc;
+}
+
+/*
  * Keep fan trips separate from macsmc_soc_die. GPU backstops interpret its
  * lowest active trip as a power limit. The OF die zone has its own CPU maps
  * and may not exist. Neither should depend on the fan governor or vice versa.
@@ -3000,18 +3086,8 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 	if (macsmc_fan_profile_target(hwmon) > 0)
 		profile = macsmc_fan_read_profile(hwmon);
 
-	/*
-	 * Smooth rising readings below 95 C so brief spikes (e.g. app launches)
-	 * do not ramp fans abruptly, while sustained loads converge and >= 95 C
-	 * responds immediately.
-	 */
 	guard(mutex)(&hwmon->fan.lock);
-	if (!hwmon->fan.temp_valid || *temp >= 95000 ||
-	    *temp <= hwmon->fan.temp_mc || *temp - hwmon->fan.temp_mc <= 500)
-		hwmon->fan.temp_mc = *temp;
-	else
-		hwmon->fan.temp_mc += (*temp - hwmon->fan.temp_mc) / 3;
-	*temp = hwmon->fan.temp_mc;
+	*temp = macsmc_fan_filter_temp(&hwmon->fan, *temp, jiffies);
 	/* The watch reapplies demand even when the trip state stays fixed. */
 	hwmon->fan.profile_limit = macsmc_fan_profile_limit(hwmon, profile, *temp);
 	hwmon->fan.temp_valid = true;
@@ -3029,7 +3105,7 @@ static int macsmc_fan_get_state(struct thermal_cooling_device *cdev, unsigned lo
 	struct macsmc_hwmon *hwmon = cdev->devdata;
 
 	guard(mutex)(&hwmon->fan.lock);
-	*state = hwmon->fan.cooling_state;
+	*state = macsmc_fan_active_cooling_state(hwmon);
 	return 0;
 }
 
@@ -3045,7 +3121,8 @@ static int macsmc_fan_set_state(struct thermal_cooling_device *cdev, unsigned lo
 		return -EBUSY;
 	if (hwmon->fan.cooling_state != state) {
 		hwmon->fan.cooling_state = state;
-		mod_delayed_work(system_dfl_wq, &hwmon->fan.watch, 0);
+		if (!hwmon->fan.zone_disabled)
+			mod_delayed_work(system_dfl_wq, &hwmon->fan.watch, 0);
 	}
 	return 0;
 }
@@ -3055,6 +3132,39 @@ static const struct thermal_cooling_device_ops macsmc_fan_ops = {
 	.get_cur_state = macsmc_fan_get_state,
 	.set_cur_state = macsmc_fan_set_state,
 };
+
+static int macsmc_fan_change_mode(struct thermal_zone_device *tz,
+				  enum thermal_device_mode mode)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+	bool disabled = (mode == THERMAL_DEVICE_DISABLED);
+
+	guard(mutex)(&hwmon->fan.lock);
+	hwmon->fan.zone_disabled = disabled;
+	if (disabled) {
+		u32 i;
+
+		hwmon->fan.temp_valid = false;
+		/* Drop thermal-only ramp-down so disable hands fans back immediately. */
+		for (i = 0; i < hwmon->fan.count; i++) {
+			struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+			if (fan->kernel && !fan->gpu_permille)
+				fan->ramp_permille = 0;
+		}
+		if (!hwmon->fan.stopped &&
+		    (hwmon->fan.cooling_state || hwmon->fan.manual))
+			mod_delayed_work(system_dfl_wq, &hwmon->fan.watch, 0);
+	} else if (!hwmon->fan.stopped && hwmon->fan.cooling_state) {
+		/*
+		 * thermal_zone_device_set_mode() immediately follows with an
+		 * update; if the cooling target is unchanged at a warm die,
+		 * step_wise skips set_cur_state() so schedule the watch here.
+		 */
+		schedule_delayed_work(&hwmon->fan.watch, msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
+	}
+	return 0;
+}
 
 static bool macsmc_fan_should_bind(struct thermal_zone_device *tz,
 				   const struct thermal_trip *trip,
@@ -3071,8 +3181,25 @@ static bool macsmc_fan_should_bind(struct thermal_zone_device *tz,
 
 static const struct thermal_zone_device_ops macsmc_fan_zone_ops = {
 	.get_temp = macsmc_fan_get_temp,
+	.change_mode = macsmc_fan_change_mode,
 	.should_bind = macsmc_fan_should_bind,
 };
+
+static void macsmc_fan_unregister(void *data)
+{
+	struct macsmc_hwmon *hwmon = data;
+	struct thermal_zone_device *tz;
+
+	scoped_guard(mutex, &hwmon->fan.lock) {
+		WRITE_ONCE(hwmon->fan.zone_registered, false);
+		hwmon->fan.zone_disabled = false;
+		hwmon->fan.cooling_state = 0;
+		tz = hwmon->fan.tz;
+		hwmon->fan.tz = NULL;
+	}
+	if (tz)
+		thermal_zone_device_unregister(tz);
+}
 
 static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmon)
 {
@@ -3111,10 +3238,16 @@ static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmo
 
 	tz = thermal_zone_device_register_with_trips("macsmc_fans", trips,
 						     ARRAY_SIZE(trips), hwmon,
-						     &macsmc_fan_zone_ops, &params, 0, 3000);
+						     &macsmc_fan_zone_ops, &params, 0,
+						     MACSMC_FAN_POLL_MS);
 	if (IS_ERR(tz))
 		return tz;
-	ret = devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_die_unregister, tz);
+	scoped_guard(mutex, &hwmon->fan.lock) {
+		hwmon->fan.tz = tz;
+		WRITE_ONCE(hwmon->fan.zone_registered, true);
+		hwmon->fan.zone_disabled = false;
+	}
+	ret = devm_add_action_or_reset(hwmon->dev, macsmc_fan_unregister, hwmon);
 	if (!ret)
 		ret = thermal_zone_device_enable(tz);
 	return ret ? ERR_PTR(ret) : tz;
