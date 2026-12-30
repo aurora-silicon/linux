@@ -129,6 +129,9 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    'drm-feature-bits-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('aurora-bit33-collision', 'asahi-enum-macro-collision',
+                       'out-of-range', 'nonsingle-bit'), []),
     'agx-coexistence-tests.py': [([], PASS)],
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
