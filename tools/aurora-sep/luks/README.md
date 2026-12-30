@@ -5,10 +5,12 @@ key that never leaves the Secure Enclave.
 
 **Experimental: verified across cold reboot on MacBook Neo (J700, T8140).**
 What is proven, and what remains untested on other Mac models, is under
-[Hardware status](#hardware-status). `format` still requires `--experimental`,
-and the kernel driver (`CONFIG_APPLE_SEP_ANS_VOLUME`) stays off in default
-distribution configs until suspend survival and additional Mac models are
-validated. Use disposable partitions and keep off-device backups.
+[Hardware status](#hardware-status). The kernel driver
+(`CONFIG_APPLE_SEP_ANS_VOLUME=m`) is built as an inert module in the shared
+Apple configs (nothing runs until root opens `/dev/apple-sep-ans`), while
+`format` still requires `--experimental` until suspend survival and additional
+Mac models are validated. Use disposable partitions and keep off-device
+backups.
 
 ## How it works
 

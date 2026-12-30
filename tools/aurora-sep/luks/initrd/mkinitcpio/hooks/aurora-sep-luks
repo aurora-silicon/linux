@@ -2,9 +2,63 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # mkinitcpio runtime hook for SEP verified-boot LUKS2 / FileVault ANS root unlock and staged migration.
 
+_aurora_load_sep_initrd() {
+	local line
+
+	if [ -e /sys/module/apple_sep ]; then
+		return 0
+	fi
+
+	case "$(modinfo -F parm apple_sep 2>/dev/null)" in
+	*keystore_only:*) ;;
+	*)
+		echo "aurora-sep-luks: apple_sep lacks keystore_only; skipping early SEP attach" >&2
+		return 0
+		;;
+	esac
+
+	udevadm wait --timeout=10 /dev/disk/by-id/aurora-sep-store 2>/dev/null || \
+		udevadm settle --timeout=10 2>/dev/null || true
+
+	modprobe -q apple_sep keystore_only=1 2>/dev/null || true
+
+	if [ -e /sys/module/apple_sep ] && [ -r /usr/lib/aurora-sep/initrd-keystore.sha256 ] && \
+	   [ ! -s /run/aurora-sep/initrd-keystore.sha256 ]; then
+		if mkdir -p /run/aurora-sep 2>/dev/null; then
+			while IFS= read -r line; do
+				printf '%s\n' "$line"
+			done </usr/lib/aurora-sep/initrd-keystore.sha256 \
+				>/run/aurora-sep/initrd-keystore.sha256 || true
+		fi
+	fi
+}
+
+_aurora_load_modules() {
+	_aurora_load_sep_initrd
+	# apple_sep_ans depends on apple_sep; never let it auto-pull apple_sep
+	# without keystore_only=1.
+	if [ -e /sys/module/apple_sep ]; then
+		modprobe -q apple_sep_ans 2>/dev/null || true
+	fi
+	modprobe -q dm_inlinecrypt 2>/dev/null || true
+	modprobe -q dm_crypt 2>/dev/null || true
+}
+
+_aurora_splash_hidden=""
+
+_aurora_ask_plymouth() {
+	local prompt="$1"
+
+	if command -v systemd-ask-password >/dev/null 2>&1; then
+		systemd-ask-password --timeout=0 --no-tty -n "$prompt"
+	else
+		plymouth ask-for-password --prompt="$prompt"
+	fi
+}
+
 _aurora_sep_unlock() {
-	local vol_uuid="$1" vol_name="$2" allow_discards="$3"
-	local dev="/dev/disk/by-uuid/$vol_uuid" i=0
+	local vol_uuid="$1" vol_name="$2" allow_discards="$3" label="${4:-LUKS volume}"
+	local dev="/dev/disk/by-uuid/$vol_uuid" i=0 err="" rc=0 reply=""
 
 	while [ ! -b "$dev" ] && [ "$i" -lt 60 ]; do
 		sleep 0.5
@@ -14,12 +68,53 @@ _aurora_sep_unlock() {
 		echo "aurora-sep-luks: timed out waiting for $dev" >&2
 		return 1
 	fi
-	if [ ! -b "/dev/mapper/$vol_name" ]; then
-		# Tries native SEP verified-boot policy first, falling back to
-		# passphrase or recovery key if the boot chain changed.
-		# shellcheck disable=SC2086
-		aurora-sep-luks open $allow_discards "$dev" "$vol_name"
+	if [ -b "/dev/mapper/$vol_name" ]; then
+		return 0
 	fi
+
+	if [ "${_aurora_splash_hidden:-}" != yes ] &&
+	   command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+		# Try zero-prompt SEP verified-boot unlock first so a PIN or
+		# passphrase prompt does not block behind the Plymouth splash.
+		# shellcheck disable=SC2086
+		{ err="$(aurora-sep-luks open --no-fallback --no-prompt $allow_discards "$dev" "$vol_name" 2>&1 1>&3)"; } 3>&1 || rc=$?
+		if [ "$rc" -eq 0 ]; then
+			return 0
+		fi
+		if [ -n "$err" ]; then
+			printf '%s\n' "$err" >&2
+		fi
+		case "$err" in
+		*"SEP policy PIN required"*)
+			for _ in 1 2 3; do
+				reply="$(_aurora_ask_plymouth "Enter SEP Policy PIN for $label ($vol_name):")" || continue
+				# shellcheck disable=SC2086
+				if printf '%s' "$reply" | \
+				   aurora-sep-luks open --no-fallback --no-prompt $allow_discards --pin-file - "$dev" "$vol_name"; then
+					reply=""
+					return 0
+				fi
+				reply=""
+			done
+			;;
+		esac
+		for _ in 1 2 3; do
+			reply="$(_aurora_ask_plymouth "Unlock $label ($vol_name, passphrase or recovery key):")" || continue
+			# shellcheck disable=SC2086
+			if printf '%s' "$reply" | \
+			   aurora-sep-luks open $allow_discards --key-file - "$dev" "$vol_name"; then
+				reply=""
+				return 0
+			fi
+			reply=""
+		done
+		return 1
+	fi
+
+	# Tries native SEP verified-boot policy first, falling back to
+	# passphrase or recovery key if the boot chain changed.
+	# shellcheck disable=SC2086
+	aurora-sep-luks open $allow_discards "$dev" "$vol_name"
 }
 
 _aurora_lock_unseal() {
@@ -37,6 +132,11 @@ _aurora_stage_failed() {
 _aurora_execute_stage() {
 	local boot="$1" line decrypt=""
 
+	_aurora_load_modules
+	if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+		plymouth hide-splash 2>/dev/null || true
+		_aurora_splash_hidden=yes
+	fi
 	while IFS= read -r line; do
 		[ "$line" != action=disable-root ] || decrypt=yes
 	done < "$boot/aurora-sep-luks/stage.conf"
@@ -62,11 +162,6 @@ run_hook() {
 		rd.luks.options=*discard*) allow_discards="--allow-discards" ;;
 		esac
 	done
-
-	modprobe -q apple_sep 2>/dev/null || true
-	modprobe -q apple_sep_ans 2>/dev/null || true
-	modprobe -q dm_inlinecrypt 2>/dev/null || true
-	modprobe -q dm_crypt 2>/dev/null || true
 
 	mkdir -p "$mnt" || _aurora_stage_failed
 	if [ -f /boot/aurora-sep-luks/stage.conf ]; then
@@ -94,14 +189,18 @@ run_hook() {
 	fi
 	rmdir "$mnt" 2>/dev/null || true
 
+	if [ -n "$ans_uuid" ] || [ -n "$luks_uuid" ]; then
+		_aurora_load_modules
+	fi
+
 	if [ -n "$ans_uuid" ]; then
-		if ! _aurora_sep_unlock "$ans_uuid" "$ans_name" "$allow_discards"; then
+		if ! _aurora_sep_unlock "$ans_uuid" "$ans_name" "$allow_discards" "FileVault SEP ANS"; then
 			_aurora_lock_unseal
 			return 1
 		fi
 	fi
 	if [ -n "$luks_uuid" ]; then
-		if ! _aurora_sep_unlock "$luks_uuid" "$luks_name" "$allow_discards"; then
+		if ! _aurora_sep_unlock "$luks_uuid" "$luks_name" "$allow_discards" "SEP Verified-Boot LUKS2"; then
 			_aurora_lock_unseal
 			return 1
 		fi

@@ -2,14 +2,21 @@
 [Unit]
 Description=Aurora SEP Verified-Boot / FileVault ANS Root Unlock and Staged Migration
 DefaultDependencies=no
-After=systemd-udev-settle.service aurora-sep-initrd.service
-Before=cryptsetup.target initrd-root-device.target sysroot.mount
+Wants=systemd-udevd.service systemd-udev-trigger.service
+After=systemd-udevd.service systemd-udev-trigger.service
+After=plymouth-start.service systemd-vconsole-setup.service aurora-sep-initrd.service
+Before=dracut-initqueue.service
+Before=cryptsetup-pre.target cryptsetup.target initrd-root-device.target sysroot.mount
+Before=shutdown.target
+Conflicts=shutdown.target
 OnFailure=emergency.target
 ConditionPathExists=/etc/initrd-release
 
 [Service]
 Type=oneshot
+KeyringMode=shared
 RemainAfterExit=yes
+TimeoutStartSec=infinity
 StandardInput=tty-force
 StandardOutput=inherit
 StandardError=inherit
