@@ -60,6 +60,10 @@ on:
         description: 'Cross-compile on x86 like the test builds (publish: none only)'
         type: boolean
         default: false
+      compiler_cache_off:
+        description: 'Cold compiler-object build: skip restored objects (keep within-run ccache statistics)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -185,6 +189,10 @@ jobs:
     needs: plan
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
+    permissions:
+      attestations: read
+      contents: read
+      packages: read
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     # Test builds are cross-compiled on x86 while AURORA_TEST_KERNELS_X64 is on.
     # Their headers package holds x86 programs, so it can't build modules on a Mac.
@@ -284,21 +292,45 @@ jobs:
           LIBCLANG_PATH="$tc/llvm/lib" cargo install --locked --root "$tc/bindgen" \
             bindgen-cli --version "$BINDGEN_VERSION"
 
-      # Restore only compiler objects. Each build still creates its own output
-      # tree and module signing key. Only successful main pushes seed later runs.
-      - name: Restore kernel compiler objects
-        id: objects
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ runner.temp }}/kernel-ccache
-          key: kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-${{ needs.plan.outputs.sha }}
-          restore-keys: |
-            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-
-            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
+      - name: Check the compiler cache directory is fresh
+        run: |
+          set -euo pipefail
+          if [ -e "$RUNNER_TEMP/kernel-ccache" ] || [ -L "$RUNNER_TEMP/kernel-ccache" ]; then
+            echo "::error::compiler cache directory must be absent before an attested restore"
+            exit 1
+          fi
+
+      # Release builds may read the main-attested compiler cache, but never
+      # publish compiler objects. Each run still creates its own output tree
+      # and signing key. A cold comparison skips the restore entirely; an
+      # absent or rejected attestation falls back only to a clean local cache.
+      - name: Restore kernel compiler objects from the registry
+        if: github.event_name != 'workflow_dispatch' || inputs.compiler_cache_off != true
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/aurora-silicon/linux-build-cache:kernel-${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          gh --version || true
+          # Pin the independently verified main helper; the release tree need
+          # not carry or execute its own cache implementation.
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/.github/oci-cache/oci-cache?ref=cecd876e9916289039131487ec9ae793e1411a1a" > "$RUNNER_TEMP/oci-cache"
+          printf '%s  %s\n' efda17e277e46765a21ab11cb61905b1d57ceb38929d45cf20d327249fce1ab4 "$RUNNER_TEMP/oci-cache" | sha256sum -c -
+          # timeout-minutes ends only this shell. The download would go on beside the build.
+          timeout 9m python3 "$RUNNER_TEMP/oci-cache" restore "$IMAGE" "$RUNNER_TEMP/kernel-ccache" \
+            --repo "$GITHUB_REPOSITORY" --workflow kernel-release.yml --source-ref refs/heads/main || {
+            echo "::warning::no compiler objects from the registry (exit $?)"
+            rm -rf "${RUNNER_TEMP:?}"/kernel-ccache.restore.*
+          }
 
       - name: Build
         env:
           CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
+          COLD_COMPILER_CACHE: ${{ github.event_name == 'workflow_dispatch' && inputs.compiler_cache_off }}
           CCACHE_MAXSIZE: 5G
           CCACHE_COMPRESSION: 'true'
           CCACHE_COMPRESSIONLEVEL: '6'
@@ -322,6 +354,10 @@ jobs:
           export KBUILD_CC="$ccache_bin/clang"
           export KBUILD_HOSTCC="$ccache_bin/clang"
           export KBUILD_HOSTCXX="$ccache_bin/clang++"
+          if [ "$COLD_COMPILER_CACHE" = true ] && { [ -e "$CCACHE_DIR" ] || [ -L "$CCACHE_DIR" ]; }; then
+            echo "::error::cold compiler-cache comparison requires a fresh cache directory"
+            exit 1
+          fi
           ccache --zero-stats
           .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$LOCALVERSION" "$PKGBASE"
           ccache --show-stats
@@ -334,13 +370,6 @@ jobs:
           path: ${{ runner.temp }}/dist/
           retention-days: 7
           compression-level: 0
-
-      - name: Save kernel compiler objects from main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.objects.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ runner.temp }}/kernel-ccache
-          key: ${{ steps.objects.outputs.cache-primary-key }}
 
   smoke-shard:
     needs: [plan, build]
