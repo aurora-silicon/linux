@@ -46,6 +46,11 @@
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
 };
 
+/* The PMU counts a watchdog reset as a panic: restart through the SMC first. */
+&smc_reboot {
+	priority = <192>;
+};
+
 &panel {
 	compatible = "apple,panel-j614", "apple,panel-mini-led", "apple,panel";
 	width-mm = <302>;

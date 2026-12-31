@@ -226,6 +226,11 @@
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
 };
 
+/* The PMU counts a watchdog reset as a panic: restart through the SMC first. */
+&smc_reboot {
+	priority = <192>;
+};
+
 /*
  * PCIe CLKREQ# for ports 0 (N1 Wi-Fi/BT) and 1 (SD reader), as on J716c and
  * J714s, so pcie-apple and centauri-t6050 can enable ASPM L1/L1SS and clock
