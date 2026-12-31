@@ -625,6 +625,40 @@ static void isp_test_meta_exposure(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp->frame_gain, 600);
 }
 
+static void isp_test_t8103_meta_exposure(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T8103,
+		.meta_exposure = true,
+	};
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_surf meta = { .size = ISP_META_SIZE_T8103 };
+	u8 *virt = kunit_kzalloc(test, ISP_META_SIZE_T8103, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, virt);
+	meta.virt = virt;
+	isp->hw = &hw;
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 3);
+	isp_init_exposure_ctrls(isp);
+	KUNIT_ASSERT_EQ(test, isp->ctrl_handler.error, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->gain);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->exposure);
+
+	/* T8103 13.5 section 3 at 0x1634: 50 Hz snapped exposure + gain */
+	put_unaligned_le32(0x1634, virt + 0x1c);
+	put_unaligned_le32(29973, virt + 0x1634);
+	put_unaligned_le16(2184, virt + 0x163a);
+	isp_meta_read_exposure(isp, &meta);
+	KUNIT_EXPECT_EQ(test, isp->frame_exposure_us, 29973);
+	KUNIT_EXPECT_EQ(test, isp->frame_gain, 2184);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->exposure), 300);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->gain), 2184);
+
+	v4l2_ctrl_handler_free(&isp->ctrl_handler);
+}
+
 /* Returned suspended buffers remain queued, but no longer outstanding. */
 static void isp_test_suspended_return(struct kunit *test)
 {
@@ -1176,6 +1210,69 @@ static void isp_test_buf_queue_ipc_failed_stops_streaming(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, isp->vbq.error);
 }
 
+/* A stream whose admission was revoked while it started must not run. */
+static void isp_test_revoke_during_start(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+
+	KUNIT_EXPECT_EQ(test, isp_stream_set_running(isp), 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+
+	clear_bit(ISP_STATE_STREAMING, &isp->state);
+	isp->capture_indicator_asserted = true;
+	KUNIT_EXPECT_EQ(test, isp_stream_set_running(isp), 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+
+	clear_bit(ISP_STATE_STREAMING, &isp->state);
+	WRITE_ONCE(isp->privacy_revoked, true);
+	KUNIT_EXPECT_EQ(test, isp_stream_set_running(isp), -EIO);
+	KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+
+	WRITE_ONCE(isp->privacy_revoked, false);
+	WRITE_ONCE(isp->ipc_error, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, isp_stream_set_running(isp), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+}
+
+/* Without a reserve too, a revoked stream sends no buffer and keeps it for STREAMOFF. */
+static void isp_test_buf_queue_revoked(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_format *fmt = isp_get_current_format(isp);
+	struct isp_buffer *buf_prev, *buf_new;
+	unsigned int calls = 0;
+
+	isp->hw = &hw;
+	fmt->pixelformat = V4L2_PIX_FMT_NV12;
+	fmt->num_planes = 1;
+	isp_test_init_mock_vbq(isp, &isp->vbq);
+	isp->active_vbq = &isp->vbq;
+	isp->cmd_virt = kunit_kzalloc(test, ISP_CMD_AREA_SIZE(0), GFP_KERNEL);
+	isp->chan_bh = kunit_kzalloc(test, sizeof(*isp->chan_bh), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bh);
+	for (unsigned int i = 0; i < ISP_MAX_BUFFERS; i++) {
+		isp->meta_surfs[i] = kunit_kzalloc(test, sizeof(struct isp_surf), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, isp->meta_surfs[i]);
+		isp->meta_surfs[i]->submitted = true;
+	}
+	buf_prev = isp_test_init_active_buf(test, isp, &isp->vbq);
+	list_add_tail(&buf_prev->link, &isp->bufs_submitted);
+	buf_new = isp_test_init_active_buf(test, isp, &isp->vbq);
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	WRITE_ONCE(isp->privacy_revoked, true);
+	test->priv = &calls;
+	kunit_activate_static_stub(test, ipc_chan_send, isp_test_buffer_ack);
+
+	isp_vb2_buf_queue(&buf_new->vb.vb2_buf);
+
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+	KUNIT_EXPECT_TRUE(test, list_is_singular(&isp->bufs_submitted));
+	KUNIT_EXPECT_TRUE(test, list_is_singular(&isp->bufs_pending));
+	KUNIT_EXPECT_EQ(test, buf_new->vb.vb2_buf.state, VB2_BUF_STATE_ACTIVE);
+}
+
 static void isp_test_refill_wakeup(struct work_struct *work)
 {
 	struct apple_isp *isp = container_of(work, struct apple_isp, refill_work);
@@ -1512,6 +1609,8 @@ static void isp_test_free_discard_drains_recycle(struct kunit *test)
 }
 
 static struct kunit_case isp_v4l2_test_cases[] = {
+	KUNIT_CASE(isp_test_revoke_during_start),
+	KUNIT_CASE(isp_test_buf_queue_revoked),
 	KUNIT_CASE(isp_test_nv12_starvation),
 	KUNIT_CASE(isp_test_stop_streaming_releases_returned_buffers),
 	KUNIT_CASE(isp_test_suspend_handles_returned_buffers),
@@ -1522,6 +1621,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_buf_queue_ipc_failed_stops_streaming),
 	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
+	KUNIT_CASE(isp_test_t8103_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),
 	KUNIT_CASE(isp_test_nv12_t8103_last_lease_requeue),

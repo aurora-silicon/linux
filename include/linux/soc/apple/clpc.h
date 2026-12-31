@@ -15,6 +15,8 @@ int apple_clpc_smc_profile(const struct device_node *smc);
 int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out);
 bool apple_clpc_gpu_has_demand(const struct apple_clpc_gpu *gpu);
 void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active);
+void apple_clpc_gpu_poke(struct apple_clpc_gpu *gpu, u64 count);
+void apple_clpc_gpu_note_submissions(struct apple_clpc_gpu *gpu, u64 count);
 void apple_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille);
 void apple_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu);
 void apple_clpc_gpu_set_power_mw(struct apple_clpc_gpu *gpu, unsigned int power_mw);
@@ -22,6 +24,7 @@ unsigned int apple_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu);
 unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 					    unsigned int *max_level);
 enum platform_profile_option apple_clpc_gpu_profile(const struct apple_clpc_gpu *gpu);
+enum platform_profile_option apple_clpc_active_profile(void);
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu);
 /* Optional, single-publisher input: success with NULL means no provider. */
 int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out);
@@ -45,6 +48,8 @@ static inline bool apple_clpc_gpu_has_demand(const struct apple_clpc_gpu *gpu)
 }
 
 static inline void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active) {}
+static inline void apple_clpc_gpu_poke(struct apple_clpc_gpu *gpu, u64 count) {}
+static inline void apple_clpc_gpu_note_submissions(struct apple_clpc_gpu *gpu, u64 count) {}
 static inline void apple_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille) {}
 static inline void apple_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu) {}
 static inline void apple_clpc_gpu_set_power_mw(struct apple_clpc_gpu *gpu,
@@ -65,6 +70,11 @@ static inline unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu 
 
 static inline enum platform_profile_option
 apple_clpc_gpu_profile(const struct apple_clpc_gpu *gpu)
+{
+	return PLATFORM_PROFILE_BALANCED;
+}
+
+static inline enum platform_profile_option apple_clpc_active_profile(void)
 {
 	return PLATFORM_PROFILE_BALANCED;
 }

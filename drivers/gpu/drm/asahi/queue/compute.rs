@@ -8,6 +8,7 @@
 //! work to the GPU, based on the userspace command buffer.
 
 use super::common;
+use super::idle_pool::PoolActivity;
 use super::preempt_pool::{
     self,
     Outcome,
@@ -89,13 +90,20 @@ impl<B: PreemptBuffer> Scrub for Pin<UniqueArc<PreemptShared<B>>> {
 pub(crate) struct PreemptPool<B: PreemptBuffer = GpuArray<u8>> {
     #[pin]
     free: Mutex<Recycler<Pin<UniqueArc<PreemptShared<B>>>, { preempt_pool::DEPTH }>>,
+    activity: Option<Arc<PoolActivity>>,
 }
 
 impl<B: PreemptBuffer> PreemptPool<B> {
+    #[cfg(CONFIG_KUNIT)]
     pub(crate) fn new() -> Result<Arc<Self>> {
+        Self::new_with_activity(None)
+    }
+
+    pub(crate) fn new_with_activity(activity: Option<Arc<PoolActivity>>) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 free <- new_mutex!(Recycler::new(), "PreemptPool::free"),
+                activity,
             }),
             GFP_KERNEL,
         )
@@ -118,6 +126,9 @@ impl<B: PreemptBuffer> PreemptPool<B> {
             )?,
         };
         let done = PreemptDone(shared.clone());
+        if let Some(activity) = self.activity.as_ref() {
+            activity.note_acquire();
+        }
         Ok((
             PreemptBuf {
                 shared: Some(shared),
@@ -125,6 +136,40 @@ impl<B: PreemptBuffer> PreemptPool<B> {
             },
             done,
         ))
+    }
+
+    /// Returns whether the pool currently caches at least one retired buffer.
+    ///
+    /// Acquires the pool mutex so workqueue checks cannot misreport a contended pool as empty.
+    pub(crate) fn has_cached(&self) -> bool {
+        !self.free.lock().is_empty()
+    }
+
+    /// Non-blocking check for cached buffers (safe for shrinker callbacks).
+    pub(crate) fn try_has_cached(&self) -> bool {
+        self.free
+            .try_lock()
+            .is_some_and(|guard| !guard.is_empty())
+    }
+
+    /// Non-blocking estimate of cached buffer bytes (safe for shrinker accounting).
+    pub(crate) fn cached_bytes(&self) -> usize {
+        let Some(guard) = self.free.try_lock() else {
+            return 0;
+        };
+        guard
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.buf.byte_len()))
+    }
+
+    /// Frees all kept buffers outside the lock without closing the pool.
+    pub(crate) fn drain(&self) -> usize {
+        let kept = self.free.lock().drain();
+        let bytes = kept.iter().flatten().fold(0usize, |acc, item| {
+            acc.saturating_add(item.buf.byte_len())
+        });
+        drop(kept);
+        bytes
     }
 
     /// Frees the kept buffers and stops reuse, for queue teardown. Buffers of commands still in
@@ -202,15 +247,17 @@ impl<B: PreemptBuffer> Drop for PreemptBuf<B> {
         // The completion callback holds the other reference until it has run. A command dropped
         // before that never completed (it was aborted before reaching the firmware), so its
         // buffer is freed when the callback is.
-        let Some(buf) = Arc::into_unique_or_drop(shared) else {
-            return;
-        };
-        let outcome = if buf.completed.load(Ordering::Acquire) {
-            Outcome::Completed
-        } else {
-            Outcome::Failed
-        };
-        preempt_pool::give_back(|| self.pool.free.lock(), buf, outcome);
+        if let Some(buf) = Arc::into_unique_or_drop(shared) {
+            let outcome = if buf.completed.load(Ordering::Acquire) {
+                Outcome::Completed
+            } else {
+                Outcome::Failed
+            };
+            preempt_pool::give_back(|| self.pool.free.lock(), buf, outcome);
+        }
+        if let Some(activity) = self.pool.activity.as_ref() {
+            activity.note_release();
+        }
     }
 }
 
@@ -259,10 +306,9 @@ impl super::QueueInner::ver {
 
         let sampler_max = validate_compute_cmd(cmdbuf)?;
 
-        let mut alloc = gpu.alloc();
-        let kalloc = &mut *alloc;
-
         let user_timestamps = common::get_timestamp_pair(objects, cmdbuf.ts.start, cmdbuf.ts.end)?;
+        // Validate user timestamp firmware mappings before acquiring gpu.alloc().
+        let _ = user_timestamps.pointers()?;
 
         // This sequence number increases per new client/VM? assigned to some slot,
         // but it's unclear *which* slot...
@@ -305,12 +351,6 @@ impl super::QueueInner::ver {
             ev_comp.value.next(),
         );
 
-        let timestamps = Arc::new(
-            kalloc.shared.new_default::<fw::job::JobTimestamps>()?,
-            GFP_KERNEL,
-        )?;
-
-        let usage_timestamps = timestamps.clone();
         let usage = self.usage.clone();
         let timestamp_hz = gpu.get_cfg().base_clock_hz;
 
@@ -321,15 +361,35 @@ impl super::QueueInner::ver {
         #[ver(V >= V13_0B4)]
         let count = self.counter.fetch_add(1, Ordering::Relaxed);
 
+        // Declare `preempt_buf` and `user_timestamps` ahead of `alloc` so Rust's
+        // reverse drop order releases `gpu.alloc()` before any early error unwinds
+        // user-VM mappings or returns preemption buffers to `preempt_pool`.
+        let mut preempt_buf = Some(preempt_buf);
+        let mut user_timestamps = Some(user_timestamps);
+
+        let mut alloc = gpu.alloc();
+        let kalloc = &mut *alloc;
+
+        let timestamps = Arc::new(
+            kalloc.shared.new_default::<fw::job::JobTimestamps>()?,
+            GFP_KERNEL,
+        )?;
+
+        let usage_timestamps = timestamps.clone();
+
+        // Rebind mutable references before `new_init_prealloc()` so `try_init!`'s
+        // `move` closure captures only `&mut Option<...>` and both `Option`s stay
+        // on `submit_compute()`'s stack frame to unwind strictly after `alloc` drops.
+        let preempt_buf_slot = &mut preempt_buf;
+        let user_timestamps_slot = &mut user_timestamps;
+
         let comp = GpuObject::new_init_prealloc(
             kalloc.gpu_ro.alloc_object()?,
             |ptr: GpuWeakPointer<fw::compute::RunCompute::ver>| {
                 let notifier = notifier.clone();
                 let vm_bind = vm_bind.clone();
-                try_init!(fw::compute::RunCompute::ver {
-                    preempt_buf: preempt_buf,
-                    micro_seq: {
-                        let mut builder = microseq::Builder::with_capacity(512)?;
+                let micro_seq = (|| -> Result<_> {
+                    let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = gpu.initdata.runtime_pointers.stats.comp.weak_pointer();
 
@@ -434,12 +494,15 @@ impl super::QueueInner::ver {
                         builder.add(microseq::RetireStamp {
                             header: microseq::op::RetireStamp::HEADER,
                         })?;
-                        builder.build(&mut kalloc.private)?
-                    },
+                        builder.build(&mut kalloc.private)
+                })();
+                try_init!(fw::compute::RunCompute::ver {
+                    micro_seq: micro_seq?,
+                    preempt_buf: preempt_buf_slot.take().ok_or(EINVAL)?,
                     notifier,
                     vm_bind,
                     timestamps,
-                    user_timestamps,
+                    user_timestamps: user_timestamps_slot.take().ok_or(EINVAL)?,
                 })
             },
             |inner, _ptr| {
@@ -603,6 +666,8 @@ mod tests {
         enqueue_command,
         take_preempt_ordered,
         validate_compute_cmd,
+        PoolActivity,
+        PreemptBuf,
         PreemptBuffer,
         PreemptPool, //
     };
@@ -807,5 +872,192 @@ mod tests {
         assert_eq!(pending.load(Ordering::Relaxed), 1);
         assert_eq!(add_cb_step.load(Ordering::Relaxed), 1);
         assert_eq!(add_cmd_step.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn alloc_guard_drops_before_preempt_unwind_on_error() -> Result {
+        use core::sync::atomic::AtomicBool;
+
+        struct AllocGuard<'a>(&'a AtomicBool);
+        impl Drop for AllocGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        struct DropSpy {
+            alloc_held: Arc<AtomicBool>,
+            dropped_while_alloc_held: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropSpy {
+            fn drop(&mut self) {
+                if self.alloc_held.load(Ordering::Acquire) {
+                    self.dropped_while_alloc_held.store(true, Ordering::Release);
+                }
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        struct CheckedBuf {
+            alloc_held: Arc<AtomicBool>,
+            dropped_while_alloc_held: Arc<AtomicBool>,
+        }
+        impl PreemptBuffer for CheckedBuf {
+            fn byte_len(&self) -> usize {
+                64
+            }
+            fn zero(&mut self) {}
+        }
+        impl Drop for CheckedBuf {
+            fn drop(&mut self) {
+                if self.alloc_held.load(Ordering::Acquire) {
+                    self.dropped_while_alloc_held.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        struct FakeRunCompute {
+            _micro_seq: u32,
+            _preempt_buf: (PreemptBuf<CheckedBuf>, DropSpy),
+            _user_timestamps: DropSpy,
+        }
+
+        #[derive(Copy, Clone)]
+        enum PreallocOutcome {
+            BeforeInnerInit,
+            BeforeBoxInit,
+            InsideTryInit,
+            Success,
+        }
+
+        fn run_prealloc<I: Init<FakeRunCompute, Error>>(
+            outcome: PreallocOutcome,
+            inner_init: impl FnOnce() -> I,
+        ) -> Result<KBox<FakeRunCompute>> {
+            match outcome {
+                PreallocOutcome::BeforeInnerInit => Err(ENOMEM),
+                PreallocOutcome::BeforeBoxInit => {
+                    let _inner = inner_init();
+                    Err(EINVAL)
+                }
+                PreallocOutcome::InsideTryInit | PreallocOutcome::Success => {
+                    let inner = inner_init();
+                    KBox::init(inner, GFP_KERNEL)
+                }
+            }
+        }
+
+        for (outcome, expected) in [
+            (PreallocOutcome::BeforeInnerInit, Err(ENOMEM)),
+            (PreallocOutcome::BeforeBoxInit, Err(EINVAL)),
+            (PreallocOutcome::InsideTryInit, Err(ENOMEM)),
+            (PreallocOutcome::Success, Ok(())),
+        ] {
+            let pool = PreemptPool::<CheckedBuf>::new()?;
+            let alloc_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let buf_dropped_while_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let preempt_slot_dropped_while_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let preempt_slot_dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let ts_dropped_while_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let ts_dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+
+            let submit = || -> Result {
+                let user_timestamps = DropSpy {
+                    alloc_held: alloc_held.clone(),
+                    dropped_while_alloc_held: ts_dropped_while_held.clone(),
+                    dropped: ts_dropped.clone(),
+                };
+                let (_preempt_done, preempt_buf) = take_preempt_ordered(&pool, 64, |_| {
+                    assert!(!alloc_held.load(Ordering::Acquire));
+                    Ok(CheckedBuf {
+                        alloc_held: alloc_held.clone(),
+                        dropped_while_alloc_held: buf_dropped_while_held.clone(),
+                    })
+                })?;
+                let preempt_spy = DropSpy {
+                    alloc_held: alloc_held.clone(),
+                    dropped_while_alloc_held: preempt_slot_dropped_while_held.clone(),
+                    dropped: preempt_slot_dropped.clone(),
+                };
+
+                let mut preempt_buf = Some((preempt_buf, preempt_spy));
+                let mut user_timestamps = Some(user_timestamps);
+
+                alloc_held.store(true, Ordering::Release);
+                let alloc = AllocGuard(&alloc_held);
+
+                let preempt_buf_slot = &mut preempt_buf;
+                let user_timestamps_slot = &mut user_timestamps;
+
+                // Mirror `GpuObject::new_init_prealloc()` with a nested `try_init!`
+                // `move` closure so any accidental by-value capture of either `Option`
+                // would drop `DropSpy` while `alloc` is still held.
+                let comp = run_prealloc(outcome, || {
+                    let micro_seq: Result<u32> = match outcome {
+                        PreallocOutcome::Success => Ok(1),
+                        _ => Err(ENOMEM),
+                    };
+                    try_init!(FakeRunCompute {
+                        _micro_seq: micro_seq?,
+                        _preempt_buf: preempt_buf_slot.take().ok_or(EINVAL)?,
+                        _user_timestamps: user_timestamps_slot.take().ok_or(EINVAL)?,
+                    })
+                })?;
+                core::mem::drop(alloc);
+                let _ = comp;
+                Ok(())
+            };
+
+            assert_eq!(submit(), expected);
+            assert!(!alloc_held.load(Ordering::Acquire));
+            assert!(!buf_dropped_while_held.load(Ordering::Acquire));
+            assert!(!preempt_slot_dropped_while_held.load(Ordering::Acquire));
+            assert!(preempt_slot_dropped.load(Ordering::Acquire));
+            assert!(!ts_dropped_while_held.load(Ordering::Acquire));
+            assert!(ts_dropped.load(Ordering::Acquire));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preempt_pool_drain_releases_cached_buffers_and_allows_reuse() -> Result {
+        let activity = PoolActivity::new()?;
+        let pool = PreemptPool::<TestBuf>::new_with_activity(Some(activity.clone()))?;
+        let allocs = AtomicUsize::new(0);
+        let drops = Arc::new(AtomicUsize::new(0), GFP_KERNEL)?;
+
+        let (done, buf) =
+            take_preempt_ordered(&pool, 0x8000, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+        assert_eq!(activity.in_flight(), 1);
+        done.completed();
+        drop(buf);
+        assert_eq!(activity.in_flight(), 0);
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        assert!(pool.has_cached());
+        assert!(pool.try_has_cached());
+        assert_eq!(pool.cached_bytes(), 0x8000);
+
+        assert_eq!(pool.drain(), 0x8000);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(!pool.has_cached());
+        assert!(!pool.try_has_cached());
+        assert_eq!(pool.cached_bytes(), 0);
+
+        // Next acquisition allocates fresh storage and caches it again on completion.
+        let (done2, buf2) =
+            take_preempt_ordered(&pool, 0x8000, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+        assert_eq!(allocs.load(Ordering::Relaxed), 2);
+        done2.completed();
+        drop(buf2);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(pool.has_cached());
+        assert!(pool.try_has_cached());
+        assert_eq!(pool.cached_bytes(), 0x8000);
+
+        assert_eq!(pool.drain(), 0x8000);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+        assert!(!pool.has_cached());
+        Ok(())
     }
 }
