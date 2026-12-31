@@ -18783,7 +18783,6 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 
 	/* Start over as from probe: clear the surfaces on the first swap. */
 	dcp->surfaces_cleared = false;
-	dcp->have_swap_complete = false;
 	dcp->last_swap_id = 0;
 	if (dcp_hib_is_13_5(dcp)) {
 		WRITE_ONCE(dcp->pipe_off, false);
@@ -20376,7 +20375,6 @@ static struct platform_driver apple_platform_driver = {
 	.shutdown	= dcp_platform_shutdown,
 	.driver	= {
 		.name = "apple-dcp",
-		.dev_groups = dcp_peer_probe_groups,
 		.of_match_table	= of_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&dcp_platform_pm_ops),
