@@ -10,6 +10,9 @@ pub(crate) struct ClassicPower {
     pub(super) sksm_clpc_deadline_ns: Option<u64>,
     pub(super) effective: u32,
     pub(super) ready: bool,
+    /// The cooling device was last told the GPU is busy: a drain must schedule a service
+    /// pass so it sees the engine go idle (drm/asahi g16 `Cooling::load_active`).
+    pub(super) cooling_load_active: bool,
 }
 
 /// Task-context Classic thermal cooling / backstop telemetry state. Serialized under its own
@@ -802,10 +805,18 @@ impl Firmware {
         }
         let mut c = self.classic_cooling.lock();
         let (ready, was_busy) = {
-            let p = self.classic_power.lock();
+            let mut p = self.classic_power.lock();
+            if !p.ready {
+                /* Not started, or fail-stopped (`floor_classic_power()` queues this pass):
+                 * the GPU draws no power the thermal governor should count. */
+                p.cooling_load_active = false;
+            }
             (p.ready, p.gov.is_busy())
         };
-        if !ready { return; }
+        if !ready {
+            shim::cooling_clear_load(c.cooling);
+            return;
+        }
         let force_sample = !publishing && core::mem::take(&mut c.force_sample);
         let cooling_now = crate::fence::now_ns();
         let (has_cooling, cooling_level, cooling_due_ns, idle_poll_ns) = if c.cooling.is_null() {
@@ -892,6 +903,13 @@ impl Firmware {
                 p.clpc_busy.on_service(now, busy)
             };
             let is_busy_after = p.gov.is_busy();
+            if has_cooling {
+                /* After `busy(now)`, so an idle-to-busy publication reports the GPU active,
+                 * with the live load rather than the lagging window average. */
+                let load = p.gov.current_load_pct(now, is_busy_after);
+                shim::cooling_update_load(c.cooling, target, load, is_busy_after);
+                p.cooling_load_active = is_busy_after;
+            }
             let mut next = power::classic_next_check(
                 p.gov.next_check(now, limit),
                 p.clpc_busy.next_check(now),
@@ -974,6 +992,15 @@ impl Firmware {
                 p.gov.next_check(now, p.gov.top),
                 p.clpc_busy.next_check(now),
             );
+            /* The cooling device still counts the GPU as busy. This runs in hardirq and
+             * cannot take `classic_cooling`, so make sure a service pass reports the idle
+             * edge within `SAMPLE_NS` even when neither the governor nor CLPC has a
+             * deadline (drm/asahi g16 `needs_drain_poll()`). */
+            let next = if p.cooling_load_active {
+                Some(next.map_or(power::SAMPLE_NS, |ns| ns.min(power::SAMPLE_NS)))
+            } else {
+                next
+            };
             (next, clpc_action)
         };
         self.apply_classic_clpc_busy(clpc_action);
@@ -1675,6 +1702,10 @@ impl Firmware {
             p.effective
         };
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
+        /* The cooling device may still count the GPU as busy. Clearing it needs
+         * `classic_cooling`, which this path may not be able to take, so queue a service
+         * pass: it sees `ready == false` and clears the load. */
+        shim::delayed_work_mod(self.classic_power_work(), 0);
         let mut written = 0usize;
         if !globals.is_null() {
             // SAFETY: Globals live until `Firmware` drops; selectors sit in first 0x100 B.

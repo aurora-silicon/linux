@@ -119,7 +119,13 @@ opaque_types!(
 #[allow(improper_ctypes)]
 extern "C" {
     fn aurora_cooling_register(dev: *mut bindings::device, out: *mut *mut CoolingCtx) -> c_int;
-    fn aurora_cooling_bind_cdev(cooling: *mut CoolingCtx, dev: *mut bindings::device) -> c_int;
+    fn aurora_cooling_bind_cdev(
+        cooling: *mut CoolingCtx, dev: *mut bindings::device, freqs_mhz: *const u32, rows: u32,
+    ) -> c_int;
+    fn aurora_cooling_update_load(
+        cooling: *mut CoolingCtx, pstate: u32, util_pct: u32, active: bool,
+    );
+    fn aurora_cooling_clear_load(cooling: *mut CoolingCtx);
     fn aurora_cooling_unregister(cooling: *mut CoolingCtx);
     fn aurora_cooling_has_pmp(cooling: *const CoolingCtx) -> bool;
     fn aurora_cooling_arm_startup(cooling: *mut CoolingCtx) -> bool;
@@ -599,12 +605,16 @@ impl CoolingGuard {
         Ok(Self(ctx))
     }
 
-    pub(crate) fn bind_cdev(&self, dev: *mut bindings::device) -> Result {
+    /// Registers the thermal cooling device. `freqs_mhz[s]` is p-state `s`'s frequency (row 0
+    /// unused); with it the device gets a power model from the GPU OPP table.
+    pub(crate) fn bind_cdev(&self, dev: *mut bindings::device, freqs_mhz: &[u32]) -> Result {
         if self.0.is_null() {
             return Ok(());
         }
-        // SAFETY: `self.0` and `dev` are live during probe.
-        to_result(unsafe { aurora_cooling_bind_cdev(self.0, dev) })
+        // SAFETY: `self.0` and `dev` are live during probe; `freqs_mhz` is valid for its length.
+        to_result(unsafe {
+            aurora_cooling_bind_cdev(self.0, dev, freqs_mhz.as_ptr(), freqs_mhz.len() as u32)
+        })
     }
 
     #[inline]
@@ -621,6 +631,26 @@ impl Drop for CoolingGuard {
             self.0 = core::ptr::null_mut();
         }
     }
+}
+
+/// Feeds the published p-state and the governor's load to the cooling device's power model.
+#[inline]
+pub(crate) fn cooling_update_load(ctx: *mut CoolingCtx, pstate: u32, util_pct: u32, active: bool) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is a live `CoolingCtx`; the callee only stores atomics.
+    unsafe { aurora_cooling_update_load(ctx, pstate, util_pct, active) }
+}
+
+/// Tells the cooling device's power model the GPU draws no load (after a fail-stop).
+#[inline]
+pub(crate) fn cooling_clear_load(ctx: *mut CoolingCtx) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is a live `CoolingCtx`; the callee only stores atomics.
+    unsafe { aurora_cooling_clear_load(ctx) }
 }
 
 #[inline]
