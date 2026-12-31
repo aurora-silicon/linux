@@ -16,24 +16,25 @@ pub(crate) const KEYBAG_PATH: &CStr = c"/var/lib/aurora-sep-keybag.bin";
 
 kernel::sync::global_lock! {
     // SAFETY: `init_record_lock` runs in module init, before the driver is
-    // registered and so before any record can be written.
+    // registered and so before any record can be read or written.
     unsafe(uninit) static RECORD_LOCK: Mutex<()> = ();
 }
 
-/// Held by every write of a record, across any read it checks first. Each
-/// writer rewrites the same file in place (a rewrite truncates it, the key-store
-/// field is written into it), so a check and the write it allows must not be
+/// Held by every read and every write of a record, a writer's across any read
+/// it checks first. Each writer rewrites the same file in place (a rewrite
+/// truncates it, the key-store field is written into it), so a reader must not
+/// see a record half rewritten, and a check and the write it allows must not be
 /// split by another writer: two field bytes written into a record that a
 /// rewrite has just turned into an intent or a refusal would make it unreadable.
 type RecordGuard = kernel::sync::GlobalGuard<RECORD_LOCK>;
 
-/// Initializes the lock that serializes record writes.
+/// Initializes the lock that serializes record reads and writes.
 ///
 /// # Safety
 ///
 /// Call exactly once, in module init, before the driver is registered.
 pub(crate) unsafe fn init_record_lock() {
-    // SAFETY: The caller calls this once, before any record is written.
+    // SAFETY: The caller calls this once, before any record is read or written.
     unsafe { RECORD_LOCK.init() };
 }
 
@@ -222,15 +223,23 @@ fn checksum_input(
 
 /// Absent only when the file is missing; every other unreadable state errors —
 /// "cannot tell" must never read as "nothing here", which would orphan a bag.
+/// Takes [`RECORD_LOCK`], so it never sees a record a writer is rewriting.
 pub(crate) fn read(slot: Slot) -> Result<State> {
-    let file = match shim::StoreFile::open_readonly(slot.path()) {
-        Ok(f) => f,
-        Err(e) if e == ENOENT => {
-            return Ok(State::Absent(NoStoredKeyBag { slot }));
-        }
-        Err(e) => return Err(e),
-    };
+    let held = RECORD_LOCK.lock();
+    read_locked(&held, slot)
+}
 
+/// [`read`], for a writer that already holds [`RECORD_LOCK`].
+fn read_locked(held: &RecordGuard, slot: Slot) -> Result<State> {
+    match shim::StoreFile::open_readonly(slot.path()) {
+        Ok(file) => read_from(held, &file, slot),
+        Err(e) if e == ENOENT => Ok(State::Absent(NoStoredKeyBag { slot })),
+        Err(e) => Err(e),
+    }
+}
+
+/// Decodes the record in `file`, an open copy of `slot`'s, as [`read`] does.
+fn read_from(_held: &RecordGuard, file: &shim::StoreFile, slot: Slot) -> Result<State> {
     let size = file.size()?;
     if size < HEADER as u64 {
         return Err(EINVAL);
@@ -409,8 +418,10 @@ fn decode_intent(head: &[u8; HEADER]) -> Result<Unfinished> {
     decode_mark(&uuid).ok_or(EEXIST)
 }
 
-/// The intent in `slot`, which [`read`] reports as `EEXIST`.
+/// The intent in `slot`, which [`read`] reports as `EEXIST`. Takes
+/// [`RECORD_LOCK`], as [`read`] does.
 pub(crate) fn unfinished(slot: Slot) -> Result<Unfinished> {
+    let _held = RECORD_LOCK.lock();
     let file = shim::StoreFile::open_readonly(slot.path())?;
     if file.size()? != HEADER as u64 {
         return Err(EINVAL);
@@ -491,7 +502,7 @@ pub(crate) fn replace_wrapped(
         return Err(EINVAL);
     }
     let held = RECORD_LOCK.lock();
-    let stored = match read(slot)? {
+    let stored = match read_locked(&held, slot)? {
         State::Present(stored) => stored,
         State::Absent(_) => return Err(ENOENT),
     };
@@ -532,9 +543,10 @@ fn replaced_header(stored: &StoredKeyBag, fresh: &[u8]) -> Result<[u8; HEADER]> 
 /// place, a transaction on a copy-on-write one): an interrupted write then
 /// leaves the old zeros, and the bag loads as before. Were the field torn, it
 /// would decode as damaged and the record would be refused. The record is
-/// checked just before the write, with [`RECORD_LOCK`] held across both so no
-/// other writer can replace it between them: one that is no longer `loaded`,
-/// or that already names a store, is left alone, and the outcome says which.
+/// checked just before the write, on the same open file and with
+/// [`RECORD_LOCK`] held across both, so no other writer can replace it between
+/// them: one that is no longer `loaded` (another bag, UUID or file system), or
+/// that already names a store, is left alone, and the outcome says which.
 /// An error is only ever a real failure to read or write the record (an
 /// intent record reads as `EEXIST`), never one of those outcomes.
 pub(crate) fn record_key_store(
@@ -543,19 +555,29 @@ pub(crate) fn record_key_store(
     variant: u32,
 ) -> Result<RecordOutcome> {
     let field = encode_key_store(Some(variant))?;
-    let _held = RECORD_LOCK.lock();
-    let current = match read(slot)? {
+    let held = RECORD_LOCK.lock();
+    // One open for the check and the write: a file put in its place by path
+    // meanwhile (userspace restoring or resetting it) is never written to
+    // unchecked.
+    let file = match shim::StoreFile::open_rw_existing(slot.path()) {
+        Ok(file) => file,
+        Err(e) if e == ENOENT => return Ok(RecordOutcome::Absent),
+        Err(e) => return Err(e),
+    };
+    let current = match read_from(&held, &file, slot)? {
         State::Present(current) => current,
         State::Absent(_) => return Ok(RecordOutcome::Absent),
     };
-    if current.uuid != loaded.uuid || current.wrapped[..] != loaded.wrapped[..] {
+    if current.uuid != loaded.uuid
+        || current.wrapped[..] != loaded.wrapped[..]
+        || current.on_initramfs != loaded.on_initramfs
+    {
         return Ok(RecordOutcome::Changed);
     }
     if current.key_store_variant.is_some() {
         return Ok(RecordOutcome::AlreadyRecorded);
     }
     static_assert!(OFF_KEY_STORE / 512 == (OFF_KEY_STORE + 1) / 512);
-    let file = shim::StoreFile::open_writable_existing(slot.path())?;
     file.write_all(OFF_KEY_STORE as u64, &field)?;
     file.sync()?;
     Ok(RecordOutcome::Recorded)

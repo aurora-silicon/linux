@@ -91,6 +91,16 @@ void *sep_store_open_writable_existing(const char *path)
 }
 
 /*
+ * Opens an existing record to read, check and then write in place on one
+ * handle, returning an error pointer on failure: never creates, truncates or
+ * follows a symlink to a record.
+ */
+void *sep_store_open_rw_existing(const char *path)
+{
+	return open_as_kernel(path, O_RDWR | O_LARGEFILE | O_NOFOLLOW, 0);
+}
+
+/*
  * Opens an existing file read-only, returning an error pointer on failure.
  * O_RDONLY and no O_CREAT: the seed cannot be created, truncated or written.
  */

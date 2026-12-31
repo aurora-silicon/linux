@@ -139,6 +139,8 @@ struct NoStoredKeyBag{slot:Slot}
 struct StoredKeyBag{wrapped:KVec<u8>,uuid:[u8;16],secret:Secret,provenance:UuidProvenance,key_store_variant:Option<u32>,on_initramfs:bool}
 enum State{Present(StoredKeyBag),Absent(NoStoredKeyBag)}
 thread_local!{static IMAGE:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};}
+struct RecordLock;struct RecordGuard;static RECORD_LOCK:RecordLock=RecordLock;
+impl RecordLock{fn lock(&self)->RecordGuard{RecordGuard}}
 mod shim{
  use super::*;pub struct StoreFile;
  impl StoreFile{
@@ -336,8 +338,9 @@ enum State{Present(StoredKeyBag),Absent(NoStoredKeyBag)}
 struct SnapshotIdentity;
 impl SnapshotIdentity{fn accepts(&self,_:&[u8;16],_:UuidProvenance,_:&[u8;16])->bool{true}}
 thread_local!{static IMAGE:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};static OPEN_ERR:Cell<i32>=const{Cell::new(0)};
- static HELD:Cell<bool>=const{Cell::new(false)};static UNLOCKED_READ:Cell<bool>=const{Cell::new(false)};}
-// RECORD_LOCK: every writer's reads and writes must happen while it is held.
+ static HELD:Cell<bool>=const{Cell::new(false)};static OPENS:Cell<u32>=const{Cell::new(0)};
+ static ON_INITRAMFS:Cell<bool>=const{Cell::new(false)};}
+// RECORD_LOCK: every read and write of the record must happen while it is held.
 struct RecordLock;struct RecordGuard;
 static RECORD_LOCK:RecordLock=RecordLock;
 impl RecordLock{fn lock(&self)->RecordGuard{assert!(!HELD.with(|h|h.replace(true)),"record lock taken twice");RecordGuard}}
@@ -347,15 +350,16 @@ mod shim{
  use super::*;pub struct StoreFile;
  impl StoreFile{
   pub fn open_readonly(_: &CStr)->Result<Self>{
-   assert!(held()||UNLOCKED_READ.with(|u|u.get()),"a writer read the record without the record lock");
+   assert!(held(),"the record was read without the record lock");
+   OPENS.with(|o|o.set(o.get()+1));
    if IMAGE.with(|v|v.borrow().is_empty()){Err(ENOENT)}else{Ok(Self)}
   }
   pub fn open_trunc(_: &CStr)->Result<Self>{assert!(held(),"a rewrite without the record lock");IMAGE.with(|v|v.borrow_mut().clear());Ok(Self)}
-  pub fn open_writable_existing(_: &CStr)->Result<Self>{
+  pub fn open_rw_existing(_: &CStr)->Result<Self>{
    assert!(held(),"an in-place write without the record lock");
    match OPEN_ERR.with(|e|e.get()){0=>Self::open_readonly(c""),e=>Err(e)}
   }
-  pub fn on_initramfs(&self)->bool{false}
+  pub fn on_initramfs(&self)->bool{ON_INITRAMFS.with(|o|o.get())}
   pub fn size(&self)->Result<u64>{Ok(IMAGE.with(|v|v.borrow().len() as u64))}
   pub fn read_exact(&self,at:u64,out:&mut[u8])->Result<()>{
    IMAGE.with(|v|{let v=v.borrow();let Some(s)=v.get(at as usize..at as usize+out.len())else{return Err(EIO)};out.copy_from_slice(s);Ok(())})
@@ -375,15 +379,16 @@ fn committed(variant:Option<u32>)->Vec<u8>{
  let mut v=header(STATE_COMMITTED_BAG_UUID,&wrapped,&uuid,&secret,variant).unwrap().to_vec();
  v.extend(wrapped);v.extend(secret);v
 }
-fn loaded()->StoredKeyBag{
- UNLOCKED_READ.with(|u|u.set(true));let read=read(Slot::Identity);UNLOCKED_READ.with(|u|u.set(false));
- match read{Ok(State::Present(b))=>b,_=>panic!("seeded bag did not read")}
-}
+fn loaded()->StoredKeyBag{match read(Slot::Identity){Ok(State::Present(b))=>b,_=>panic!("seeded bag did not read")}}
+fn opens()->u32{OPENS.with(|o|o.replace(0))}
 fn main(){
  // An earlier driver's record gains the field in place, and only the field.
  let before=committed(None);set(&before);
- let bag=loaded();assert!(bag.key_store_variant.is_none());
+ let bag=loaded();assert!(bag.key_store_variant.is_none());opens();
  assert_eq!(record_key_store(Slot::Identity,&bag,2),Ok(RecordOutcome::Recorded));
+ // The check and the write use one open file: nothing put in its place by
+ // path between them is written to unchecked.
+ assert_eq!(opens(),1,"the record was opened again between the check and the write");
  let after=image();assert_eq!(after.len(),before.len(),"record length changed");
  for (i,(a,b)) in before.iter().zip(after.iter()).enumerate(){
   if !(OFF_KEY_STORE..OFF_KEY_STORE+2).contains(&i){assert_eq!(a,b,"byte {} outside the field changed",i);}
@@ -400,6 +405,11 @@ fn main(){
  set(&committed(None));let mut bag=loaded();bag.uuid[0]^=1;
  assert_eq!(record_key_store(Slot::Identity,&bag,2),Ok(RecordOutcome::Changed));
  assert_eq!(image(),committed(None),"a record of another bag was written");
+ // A record on another file system than the copy that loaded (the root's in
+ // place of the initrd's, or back) is left alone too.
+ set(&committed(None));ON_INITRAMFS.with(|o|o.set(true));let bag=loaded();ON_INITRAMFS.with(|o|o.set(false));
+ assert_eq!(record_key_store(Slot::Identity,&bag,2),Ok(RecordOutcome::Changed));
+ assert_eq!(image(),committed(None),"a record on another file system was written");
  // No record: nothing to write.
  set(&committed(None));let bag=loaded();set(&[]);
  assert_eq!(record_key_store(Slot::Identity,&bag,2),Ok(RecordOutcome::Absent));
@@ -671,7 +681,7 @@ class Preservation(unittest.TestCase):
 
     def test_refused_keybag_requires_canonical_writer_record(self):
         text=(ROOT/'keybag.rs').read_text()
-        method=body(text,'pub(crate) fn read(slot:')
+        method='\n'.join(body(text,n) for n in ('pub(crate) fn read(slot:','fn read_locked(','fn read_from('))
         crc=body((ROOT/'store.rs').read_text(),'pub(crate) const fn crc16_ccitt_false(')
         checksum=body(text,'fn checksum_input(')
         decode=body(text,'fn decode_key_store(')
@@ -718,7 +728,7 @@ class Preservation(unittest.TestCase):
         consts='\n'.join(re.findall(r'^(?:pub\(crate\) )?const (?:MAGIC|VERSION|STATE_\w+|OFF_\w+|HEADER|UUID_LEN)\b.*;$',text,flags=re.M))
         crc=body((ROOT/'store.rs').read_text(),'pub(crate) const fn crc16_ccitt_false(')
         names=['fn checksum_input(','fn decode_key_store(','fn encode_key_store(','fn header(',
-               'pub(crate) fn read(slot:','fn write_with_header(','fn replaced_header(',
+               'pub(crate) fn read(slot:','fn read_locked(','fn read_from(','fn write_with_header(','fn replaced_header(',
                'pub(crate) fn replace_wrapped(','pub(crate) fn record_key_store(']
         parts={n:body(text,n) for n in names}
         def make(**over):
@@ -736,17 +746,22 @@ class Preservation(unittest.TestCase):
                 re.sub(r'    if current\.key_store_variant\.is_some\(\) \{\n        return Ok\(RecordOutcome::AlreadyRecorded\);\n    \}\n','',rec),
                 rec.replace('current.wrapped[..] != loaded.wrapped[..]','false',1),
                 rec.replace('OFF_KEY_STORE as u64','OFF_CRC as u64',1),
-                rec.replace('current.uuid != loaded.uuid || ','',1)],
+                rec.replace('current.uuid != loaded.uuid\n        || ','',1)],
             'fn replaced_header(':[rep.replace('stored.key_store_variant(),','None,',1)],
         }
-        take='    let _held = RECORD_LOCK.lock();\n'
         mutations['pub(crate) fn record_key_store('] += [
-            rec.replace(take,'',1),
-            rec.replace(take,'',1).replace('    static_assert!',take+'    static_assert!',1)]
+            # The write reopens the record by path after the check.
+            rec.replace('    file.write_all(OFF_KEY_STORE as u64, &field)?;',
+                        '    shim::StoreFile::open_rw_existing(slot.path())?.write_all(OFF_KEY_STORE as u64, &field)?;',1),
+            # A record on another file system counts as the same record.
+            rec.replace('\n        || current.on_initramfs != loaded.on_initramfs','',1)]
         wrap=parts['pub(crate) fn replace_wrapped(']
-        held='    let held = RECORD_LOCK.lock();\n'
-        mutations['pub(crate) fn replace_wrapped('] = [
-            wrap.replace(held,'',1).replace('    if !identity.accepts(',held+'    if !identity.accepts(',1)]
+        mutations['pub(crate) fn replace_wrapped(']=[
+            # The check's read takes the lock again (a deadlock in the kernel).
+            wrap.replace('read_locked(&held, slot)','read(slot)',1)]
+        mutations['pub(crate) fn read(slot:']=[
+            # A reader that does not take the lock.
+            parts['pub(crate) fn read(slot:'].replace('    let held = RECORD_LOCK.lock();\n    read_locked(&held, slot)','    read_locked(&RecordGuard, slot)',1)]
         for name,olds in mutations.items():
             for old in olds:
                 self.assertNotEqual(old,parts[name])

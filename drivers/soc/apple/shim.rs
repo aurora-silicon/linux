@@ -10,6 +10,7 @@ extern "C" {
     fn sep_store_open_host(path: *const c_char, created: *mut bool) -> *mut c_void;
     fn sep_store_open_trunc(path: *const c_char) -> *mut c_void;
     fn sep_store_open_writable_existing(path: *const c_char) -> *mut c_void;
+    fn sep_store_open_rw_existing(path: *const c_char) -> *mut c_void;
     fn sep_store_open_ro(path: *const c_char) -> *mut c_void;
     fn sep_store_open_block(path: *const c_char, writable: c_int) -> *mut c_void;
     fn sep_store_open_internal_block(label: *const c_char, writable: c_int) -> *mut c_void;
@@ -86,6 +87,18 @@ impl StoreFile {
         // required by `from_err_ptr`.
         let handle = unsafe {
             kernel::error::from_err_ptr(sep_store_open_writable_existing(path.as_char_ptr()))?
+        };
+        Ok(StoreFile { handle })
+    }
+
+    /// Opens an existing file to read and write on one handle: never creates
+    /// or truncates it, and does not follow a symlink.
+    pub(crate) fn open_rw_existing(path: &CStr) -> Result<StoreFile> {
+        // SAFETY: `path` is NUL-terminated; this open cannot create or
+        // truncate. The shim returns a live file or an error pointer, as
+        // required by `from_err_ptr`.
+        let handle = unsafe {
+            kernel::error::from_err_ptr(sep_store_open_rw_existing(path.as_char_ptr()))?
         };
         Ok(StoreFile { handle })
     }

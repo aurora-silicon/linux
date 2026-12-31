@@ -88,6 +88,7 @@ void *sep_store_open(const char *path);
 void *sep_store_open_host(const char *path, bool *created);
 void *sep_store_open_trunc(const char *path);
 void *sep_store_open_writable_existing(const char *path);
+void *sep_store_open_rw_existing(const char *path);
 void *sep_store_open_ro(const char *path);
 void *sep_store_open_block(const char *path, int writable);
 void *sep_store_open_internal_block(const char *label, int writable);
