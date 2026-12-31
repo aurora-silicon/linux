@@ -323,6 +323,30 @@ def run_subprocess_cases(mod):
                 'exit 1 without a control failure',
             ),
             (
+                'rustc-ice-with-build-failed',
+                'import sys; sys.stderr.write("thread \'rustc\' panicked at compiler/rustc_middle/src/ty.rs:1:1:\\ninternal compiler error: ice\\nBUILD FAILED\\n"); sys.exit(1)',
+                False,
+                'exit 1 without a control failure',
+            ),
+            (
+                'rustc-ice-alone',
+                'import sys; sys.stderr.write("thread \'rustc\' panicked at compiler/rustc_middle/src/ty.rs:1:1:\\n"); sys.exit(1)',
+                False,
+                'exit 1 without a control failure',
+            ),
+            (
+                'build-failed-overrides-kill',
+                'import sys; sys.stderr.write("Assertion failed: echoed\\nBUILD FAILED\\n"); sys.exit(1)',
+                False,
+                'exit 1 without a control failure',
+            ),
+            (
+                'runtime-rust-panic',
+                'import sys; sys.stderr.write("thread \'main\' panicked at driver_map_charge.rs:42:5:\\nassertion failed\\n{\"mutation\": \"m\", \"exit\": 101}\\n"); sys.exit(1)',
+                True,
+                '',
+            ),
+            (
                 'warning-then-assert',
                 'import sys; sys.stderr.write("/tmp/a.c:2:9: warning: unused variable \'x\'\\n'
                 '    2 |     int x = 0;\\n'

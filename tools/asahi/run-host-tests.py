@@ -55,6 +55,8 @@ KILL_SIGN = re.compile(
     r'FAIL line [0-9]+|Assertion (?:failed\b|[`\'"][^\n]+[\'"] failed\b)|AssertionError:|": -6\b|"exit": 101\b|panicked at'
 )
 BROKEN_SIGN = re.compile(r'Traceback \(most recent call last\)')
+BUILD_FAIL_SIGN = re.compile(r'^\s*BUILD FAILED\s*$', re.MULTILINE)
+RUSTC_ICE_SIGN = re.compile(r"thread 'rustc' panicked at|internal compiler error:")
 # Compiler diagnostics (GCC, Clang, rustc) may echo Assertion/FAIL text from
 # source snippets or static_assert messages without running the built control.
 # Runtime diagnostics like UBSan's `file:line:col: runtime error:` stay allowed.
@@ -2798,9 +2800,10 @@ def is_kill(rc, text):
     """Return whether a mutation run died from a real control failure, not a compile or harness error."""
     if rc in (0, 'timeout', -signal.SIGKILL):
         return False
-    if BROKEN_SIGN.search(text):
+    clean = ANSI_ESCAPE.sub('', text)
+    if BROKEN_SIGN.search(clean) or BUILD_FAIL_SIGN.search(clean) or RUSTC_ICE_SIGN.search(clean):
         return False
-    return has_kill_sign(text)
+    return has_kill_sign(clean)
 
 
 def died(rc):
