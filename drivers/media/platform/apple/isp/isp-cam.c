@@ -917,7 +917,7 @@ int apple_isp_detect_camera(struct apple_isp *isp)
 	isp_cmd_ch_stop(isp, 0);
 	isp_cmd_ch_buffer_return(isp, isp->current_ch);
 
-	if (err)
+	if (err || !isp->hw->deferred_start)
 		apple_isp_firmware_halt(isp);
 	else
 		apple_isp_firmware_shutdown(isp);
