@@ -1243,6 +1243,35 @@ static void dart_test_gl2_dma_mediated_lifecycle(struct kunit *test)
 		mock.reported_tlbi_cap = 0;
 	}
 
+	/* A later failed SET must leave the mapped prefix visible to the core. */
+	{
+		const unsigned long start = 1024 * SZ_16K;
+		const size_t n = APPLE_GL2_DART_MAX_RANGE;
+		const size_t bytes = n * SZ_16K;
+		unsigned int tlb0 = t->tlb_other;
+
+		mapped = 0;
+		KUNIT_ASSERT_EQ(test, ops->map_pages(ops, start, 0x80000000,
+				SZ_16K, n + 1, IOMMU_READ, GFP_KERNEL, &mapped), 0);
+		KUNIT_ASSERT_EQ(test, mapped, bytes);
+		KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, start + bytes), 0ULL);
+
+		mock.inject_range_err = -EACCES;
+		ret = ops->map_pages(ops, start + bytes, 0x80000000 + bytes,
+				     SZ_16K, 1, IOMMU_READ, GFP_KERNEL, &mapped);
+		mock.inject_range_err = 0;
+		KUNIT_EXPECT_EQ(test, ret, -EACCES);
+		KUNIT_EXPECT_EQ(test, mapped, bytes);
+		KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, start), 0x80000000ULL);
+
+		mock.inject_clear_eagain_once = true;
+		KUNIT_EXPECT_EQ(test, ops->unmap_pages(ops, start, SZ_16K,
+				mapped / SZ_16K, NULL), bytes);
+		KUNIT_EXPECT_EQ(test, t->tlb_other - tlb0, 1U);
+		KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, start), 0ULL);
+		KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, start + bytes - 1), 0ULL);
+	}
+
 	/*
 	 * Teardown with live leaves remaining must clear leaves and parent
 	 * branch entries before untyping every promoted table.
