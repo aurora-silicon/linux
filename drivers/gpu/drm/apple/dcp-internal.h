@@ -1108,8 +1108,8 @@ struct apple_dcp {
 	/*
 	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
 	 * alpha-only primaries above, and panels verified to accept opaque-X
-	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914). Where
-	 * the opaque-X property is sent on firmware 27.
+	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914, T6030,
+	 * T8132). Where the opaque-X property is sent on firmware 27.
 	 */
 	bool xrgb_x_alpha;
 	bool external;

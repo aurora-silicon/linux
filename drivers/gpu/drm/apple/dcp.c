@@ -11312,6 +11312,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext_v27 = {
  *   (dcp_s2r_layout_from_dt()). It has no secure mailbox.
  * - v27_idle_cache: static-frame idle caching reaches active state 4 with
  *   measured display power savings on J713.
+ * - fw27_xrgb_x_alpha: sends opaque-X (A352 0x4f = 0) on firmware 27.2 so
+ *   8-bit XRGB primaries scan out opaque and expose the hardware cursor plane.
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.firmware_dma_bits = 41,
@@ -11322,6 +11324,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.s2r_no_secure_port = true,
 	.afk_name_fallback = true,
 	.v27_idle_cache = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /*
@@ -11334,9 +11337,10 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only
  * unless opaque-X is verified for the build. The T6050, T8152 (J804),
- * T8122 (J615) and T6030 panels, and T8142 external processors, blend X as
- * alpha too while offering XRGB (linux#4453, linux#7914, linux#8483) and
- * are verified to accept A352 0x4f on firmware 27.2.
+ * T8122 (J615), T6030 and T8132 (J713) panels, and T8142 external
+ * processors, blend X as alpha too while offering XRGB (linux#4453,
+ * linux#7914, linux#8483) and are verified to accept A352 0x4f on
+ * firmware 27.2.
  * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
  * opt-in per verified chip.
  */
