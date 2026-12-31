@@ -864,6 +864,9 @@ ASAHI_TESTS = {
     # The old revision wraps the PP kick count of 256 and more tiles.
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
+    # RFCOMM failed TTY registration must close DLC and purge pending data.
+    'rfcomm-tty-registration-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-close', 'drop-purge'), out()),
     'bcm4377-completion-tests.py': [([], PASS)],
     'bcm4377-periph-sleep-tests.py': [([], PASS)],
     # The old revision is the board-gated one (J493 only), before the chip flag.
