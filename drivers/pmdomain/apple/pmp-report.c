@@ -147,7 +147,7 @@ struct apple_pmp_report {
 	struct device *ane_owner;
 	const struct apple_pmp_report_offsets *offsets;
 	void __iomem *base;
-	/* Protects the request word, @shadow, @known, @always_on and @defer. */
+	/* Protects the request word, @shadow, @known, @always_on, @defer and @flushed. */
 	spinlock_t lock;
 	struct list_head list;
 	struct dentry *debugfs;
@@ -807,6 +807,32 @@ static bool apple_pmp_report_of(const struct apple_pmp_report *rep, const struct
 	return match;
 }
 
+static void apple_pmp_report_sleep_one(struct apple_pmp_report *rep, bool at_commit)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	unsigned long flags;
+	u64 val, withdrawn;
+
+	spin_lock_irqsave(&rep->lock, flags);
+	/* Before the request word: apple_pmp_report_defer_ready() takes no lock. */
+	WRITE_ONCE(rep->flushed, 0);
+	rep->sleep_request = readq(rep->base + offs->tgt_read);
+	withdrawn = rep->sleep_request & rep->known &
+		    ~((at_commit ? rep->commit_owned : 0) | offs->sleep_keep);
+	if (withdrawn)
+		writeq(rep->sleep_request & ~withdrawn, rep->base + offs->tgt_write);
+	WRITE_ONCE(rep->defer, true);
+	spin_unlock_irqrestore(&rep->lock, flags);
+
+	/* The boot CPU's own cluster stays acknowledged while it runs this. */
+	withdrawn &= ~rep->always_on;
+	if (withdrawn && !READ_ONCE(rep->crashed) &&
+	    readq_poll_timeout(rep->base + offs->actual, val,
+			       !(val & withdrawn), 100, 50000))
+		dev_warn(rep->dev, "PMP still acknowledges withdrawn requests %#llx (ack %#llx)\n",
+			 withdrawn, val);
+}
+
 /**
  * apple_pmp_report_sleep() - withdraw and hold requests before a system sleep stops the PMP
  * @pmp: the PMP device, still running
@@ -821,35 +847,47 @@ static bool apple_pmp_report_of(const struct apple_pmp_report *rep, const struct
 void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
 {
 	struct apple_pmp_report *rep;
-	unsigned long flags;
-	u64 val, withdrawn;
 
 	guard(mutex)(&apple_pmp_reports_lock);
 	list_for_each_entry(rep, &apple_pmp_reports, list) {
-		const struct apple_pmp_report_offsets *offs = rep->offsets;
-
-		if (!apple_pmp_report_of(rep, pmp) || !apple_sleep_pmp_sram_ok())
-			continue;
-		spin_lock_irqsave(&rep->lock, flags);
-		rep->sleep_request = readq(rep->base + offs->tgt_read);
-		withdrawn = rep->sleep_request & rep->known &
-			    ~((at_commit ? rep->commit_owned : 0) | offs->sleep_keep);
-		if (withdrawn)
-			writeq(rep->sleep_request & ~withdrawn, rep->base + offs->tgt_write);
-		WRITE_ONCE(rep->flushed, 0);
-		WRITE_ONCE(rep->defer, true);
-		spin_unlock_irqrestore(&rep->lock, flags);
-
-		/* The boot CPU's own cluster stays acknowledged while it runs this. */
-		withdrawn &= ~rep->always_on;
-		if (withdrawn && !READ_ONCE(rep->crashed) &&
-		    readq_poll_timeout(rep->base + offs->actual, val,
-				       !(val & withdrawn), 100, 50000))
-			dev_warn(rep->dev, "PMP still acknowledges withdrawn requests %#llx (ack %#llx)\n",
-				 withdrawn, val);
+		if (apple_pmp_report_of(rep, pmp) && apple_sleep_pmp_sram_ok())
+			apple_pmp_report_sleep_one(rep, at_commit);
 	}
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_sleep);
+
+static void apple_pmp_report_wake_one(struct apple_pmp_report *rep, bool lost_power)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	unsigned long flags;
+	u64 val, want, seed;
+
+	spin_lock_irqsave(&rep->lock, flags);
+	WRITE_ONCE(rep->flushed, 0);
+	val = lost_power ? rep->sleep_request : readq(rep->base + offs->tgt_read);
+	if (apple_pmp_start_holding_nonseed(rep->start, &seed)) {
+		val = apple_pmp_report_replay_word_locked(rep, val,
+							  rep->known & seed,
+							  rep->shadow & seed);
+		writeq(val, rep->base + offs->tgt_write);
+		want = rep->shadow & seed & ~rep->no_ack;
+	} else {
+		val = apple_pmp_report_replay_word_locked(rep, val,
+							  rep->known,
+							  rep->shadow);
+		writeq(val, rep->base + offs->tgt_write);
+		apple_pmp_report_replay_dvfs(rep);
+		want = rep->shadow & ~rep->no_ack;
+	}
+	WRITE_ONCE(rep->defer, false);
+	spin_unlock_irqrestore(&rep->lock, flags);
+
+	if (want && !READ_ONCE(rep->crashed) &&
+	    readq_poll_timeout(rep->base + offs->actual, val,
+			       (val & want) == want, 1000, 1000000))
+		dev_warn(rep->dev, "PMP did not acknowledge requests %#llx (ack %#llx)\n",
+			 want, val);
+}
 
 /**
  * apple_pmp_report_wake() - hand the PMP every request after a system sleep
@@ -863,42 +901,12 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_sleep);
 void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 {
 	struct apple_pmp_report *rep;
-	unsigned long flags;
-	u64 val, want, seed;
 
-	mutex_lock(&apple_pmp_reports_lock);
+	guard(mutex)(&apple_pmp_reports_lock);
 	list_for_each_entry(rep, &apple_pmp_reports, list) {
-		const struct apple_pmp_report_offsets *offs = rep->offsets;
-
-		if (!apple_pmp_report_of(rep, pmp) || !apple_sleep_pmp_sram_ok())
-			continue;
-		spin_lock_irqsave(&rep->lock, flags);
-		val = lost_power ? rep->sleep_request : readq(rep->base + offs->tgt_read);
-		if (apple_pmp_start_holding_nonseed(rep->start, &seed)) {
-			val = apple_pmp_report_replay_word_locked(rep, val,
-								  rep->known & seed,
-								  rep->shadow & seed);
-			writeq(val, rep->base + offs->tgt_write);
-			want = rep->shadow & seed & ~rep->no_ack;
-		} else {
-			val = apple_pmp_report_replay_word_locked(rep, val,
-								  rep->known,
-								  rep->shadow);
-			writeq(val, rep->base + offs->tgt_write);
-			apple_pmp_report_replay_dvfs(rep);
-			want = rep->shadow & ~rep->no_ack;
-		}
-		WRITE_ONCE(rep->flushed, 0);
-		WRITE_ONCE(rep->defer, false);
-		spin_unlock_irqrestore(&rep->lock, flags);
-
-		if (want && !READ_ONCE(rep->crashed) &&
-		    readq_poll_timeout(rep->base + offs->actual, val,
-				       (val & want) == want, 1000, 1000000))
-			dev_warn(rep->dev, "PMP did not acknowledge requests %#llx (ack %#llx)\n",
-				 want, val);
+		if (apple_pmp_report_of(rep, pmp) && apple_sleep_pmp_sram_ok())
+			apple_pmp_report_wake_one(rep, lost_power);
 	}
-	mutex_unlock(&apple_pmp_reports_lock);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_wake);
 

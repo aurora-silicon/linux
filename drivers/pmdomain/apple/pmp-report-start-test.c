@@ -849,31 +849,31 @@ static void pmp_flush_timeout_epoch_test(struct kunit *test)
 	pst_drain(t);
 }
 
-/* A system sleep withdraws every request, and the wake makes them again. */
+/*
+ * A system sleep withdraws every request, and the wake makes them again. Not
+ * through the public functions: on a Mac these also reach the reports in use.
+ */
 static void pmp_flush_timeout_sleep_test(struct kunit *test)
 {
 	struct apple_pmp_report_entry *ent;
 	struct pst *t = pst_new_dvfs(test, &ent, true);
-	struct device *pmp = kunit_device_register(test, "apple-pmp-start-test-pmp");
-
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pmp);
 
 	/* The flush gives up before the sleep. */
 	pst_flush_begin(t);
 	t->rep.flush_timeout = true;
 	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -ETIMEDOUT);
-	apple_pmp_report_sleep(pmp, false);
+	apple_pmp_report_sleep_one(&t->rep, false);
 	pst_write(t, pst_dvfs_offsets.actual, PST_SEED);
-	apple_pmp_report_wake(pmp, false);
+	apple_pmp_report_wake_one(&t->rep, false);
 	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), 0);
 	pst_write(t, pst_dvfs_offsets.actual, PST_ACK);
 	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
 
 	/* The flush gives up after the wake. */
 	pst_flush_begin(t);
-	apple_pmp_report_sleep(pmp, false);
+	apple_pmp_report_sleep_one(&t->rep, false);
 	pst_write(t, pst_dvfs_offsets.actual, PST_SEED);
-	apple_pmp_report_wake(pmp, false);
+	apple_pmp_report_wake_one(&t->rep, false);
 	t->rep.flush_timeout = true;
 	pst_write(t, pst_dvfs_offsets.actual, PST_ACK);
 	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
