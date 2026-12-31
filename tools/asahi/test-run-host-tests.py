@@ -3,6 +3,7 @@
 """Unit tests for mutation kill classification in tools/asahi/run-host-tests.py."""
 import importlib.util
 import resource
+import shlex
 import shutil
 import signal
 import subprocess
@@ -289,6 +290,8 @@ def run_cases(mod):
     assert not mod.is_kill(0, kill_text), 'rc=0 surviving mutant must be rejected'
     assert not mod.is_kill('timeout', kill_text), 'timeout must be rejected'
     assert not mod.is_kill(-signal.SIGKILL, kill_text), 'SIGKILL must be rejected'
+    assert not mod.is_kill(128 + signal.SIGKILL, kill_text), 'shell-wrapped SIGKILL must be rejected'
+    assert not mod.is_kill((-signal.SIGKILL) & 0xff, kill_text), 'Python-wrapped SIGKILL must be rejected'
     assert not mod.is_kill(1, 'Traceback (most recent call last):\n' + kill_text), 'traceback must be rejected'
 
 
@@ -375,6 +378,26 @@ def run_subprocess_cases(mod):
             assert ok is expect_ok, f'{name}: got ok={ok} why={why!r}, expected {expect_ok}'
             if why_sub:
                 assert why_sub in why, f'{name}: expected {why_sub!r} in {why!r}'
+
+        # Some registered Python wrappers return SystemExit(result.returncode),
+        # while shell wrappers return 128 + signal. Exercise actual child deaths.
+        for sig in (signal.SIGKILL, signal.SIGABRT):
+            child = ('import os, signal; print("FAIL line 1", flush=True); '
+                     f'os.kill(os.getpid(), {int(sig)})')
+            python = ('import subprocess, sys; '
+                      f'raise SystemExit(subprocess.run([sys.executable, "-I", "-c", {child!r}]).returncode)')
+            shell = shlex.join([sys.executable, '-I', '-c', child]) + '; exit $?'
+            for name, cmd, rc in (
+                ('python', [sys.executable, '-I', '-c', python], (-int(sig)) & 0xff),
+                ('shell', ['sh', '-c', shell], 128 + int(sig)),
+            ):
+                name = f'{name}-{sig.name}'
+                job = (name, cmd, work, mod.KILL, work / name, {})
+                _, ok, why, _, log = mod.run(job, timeout=30)
+                assert log.read_text().endswith(f'exit: {rc}\n'), name
+                assert ok is (sig == signal.SIGABRT), f'{name}: got ok={ok} why={why!r}'
+                if sig == signal.SIGKILL:
+                    assert 'possible wrapped SIGKILL' in why, why
 
         # Exercise live host compilers when present so real diagnostic formatting is verified.
         for compiler in ('cc', 'gcc', 'clang'):
