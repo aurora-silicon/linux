@@ -622,12 +622,15 @@ pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi
 /// Whether this chip allows an independent render and compute command to be in
 /// flight together on firmware 27.2.
 ///
-/// Verified on M1 Pro (G13S), which preserves all concurrent compute writes
-/// across forced fragment timeouts. G14 (M2) drops pre-reset compute writes on
-/// full fragment recovery; G13G (M1), G13C (M1 Max) and G13D (M1 Ultra) are not
-/// yet measured and stay on the serialized queue path.
+/// On M1 Pro (G13S) and M1 Max (G13C), concurrent compute came out complete in
+/// every forced fragment timeout tested. G14 (M2) drops pre-reset compute writes
+/// on full fragment recovery; G13G (M1) and G13D (M1 Ultra) are not yet measured
+/// and stay on the serialized queue path.
 pub(crate) const fn allow_render_compute_overlap(cfg: &hw::HwConfig) -> bool {
-    matches!((cfg.gpu_gen, cfg.gpu_variant), (hw::GpuGen::G13, hw::GpuVariant::S))
+    matches!(
+        (cfg.gpu_gen, cfg.gpu_variant),
+        (hw::GpuGen::G13, hw::GpuVariant::S | hw::GpuVariant::C)
+    )
 }
 
 /// Starts the firmware and retires the boot job.
@@ -2217,7 +2220,7 @@ impl Runtime {
             Stopped::Render => {
                 // The active renders share a DRM queue and buffer. On error,
                 // retain both scenes and report loss of their shared VM.
-                // Concurrent compute on G13S completes intact.
+                // Concurrent compute completed intact in every test on G13S and G13C.
                 for index in 0..state.rendering.len() {
                     let packet = state.rendering[index].packet.clone();
                     self.reserve_kept(state, &packet)?;
@@ -3510,10 +3513,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_compute_overlap_is_limited_to_g13s() {
+    fn render_compute_overlap_is_limited_to_g13s_and_g13c() {
         let cases = [
             (&hw::t600x::HWCONFIG_T6000, true, 2500u32, 3000u32),
-            (&hw::t600x::HWCONFIG_T6001, false, 750, 800),
+            (&hw::t600x::HWCONFIG_T6001, true, 2500, 3000),
             (&hw::t600x::HWCONFIG_T6002, false, 750, 800),
             (&hw::t8103::HWCONFIG, false, 750, 800),
             (&hw::t8112::HWCONFIG, false, 750, 800),
