@@ -2391,8 +2391,14 @@ impl File {
             cmdbuf.as_slice(),
             objects,
         );
+        let vm = &guard.created.vm;
+        let retired = vm.has_retired().then(|| vm.clone());
         drop(guard);
         drop(cmdbuf);
+        // Without the queue's lock: this may unmap and free many objects.
+        if let Some(vm) = retired {
+            vm.release_retired();
+        }
 
         if ret.is_ok() {
             if let Some((util_min, duration_ms)) = gpu

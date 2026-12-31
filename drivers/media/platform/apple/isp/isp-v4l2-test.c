@@ -625,6 +625,40 @@ static void isp_test_meta_exposure(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp->frame_gain, 600);
 }
 
+static void isp_test_t8103_meta_exposure(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T8103,
+		.meta_exposure = true,
+	};
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_surf meta = { .size = ISP_META_SIZE_T8103 };
+	u8 *virt = kunit_kzalloc(test, ISP_META_SIZE_T8103, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, virt);
+	meta.virt = virt;
+	isp->hw = &hw;
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 3);
+	isp_init_exposure_ctrls(isp);
+	KUNIT_ASSERT_EQ(test, isp->ctrl_handler.error, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->gain);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->exposure);
+
+	/* T8103 13.5 section 3 at 0x1634: 50 Hz snapped exposure + gain */
+	put_unaligned_le32(0x1634, virt + 0x1c);
+	put_unaligned_le32(29973, virt + 0x1634);
+	put_unaligned_le16(2184, virt + 0x163a);
+	isp_meta_read_exposure(isp, &meta);
+	KUNIT_EXPECT_EQ(test, isp->frame_exposure_us, 29973);
+	KUNIT_EXPECT_EQ(test, isp->frame_gain, 2184);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->exposure), 300);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->gain), 2184);
+
+	v4l2_ctrl_handler_free(&isp->ctrl_handler);
+}
+
 /* Returned suspended buffers remain queued, but no longer outstanding. */
 static void isp_test_suspended_return(struct kunit *test)
 {
@@ -1587,6 +1621,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_buf_queue_ipc_failed_stops_streaming),
 	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
+	KUNIT_CASE(isp_test_t8103_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),
 	KUNIT_CASE(isp_test_nv12_t8103_last_lease_requeue),

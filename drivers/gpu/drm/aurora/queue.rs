@@ -226,6 +226,9 @@ struct QueueInner {
     /// part is in it. It is allocated with the queue, as the worker must not reclaim. Only the
     /// worker takes it, and `close_backlog()` once the worker has ended.
     head_box: Option<KBox<MaybeUninit<Deferred>>>,
+    /// Preallocated batch buffer for deferred items completed during one backlog WorkNode-sharing
+    /// pass, so the backlog worker resolves them after releasing `inner` without allocating.
+    completed_backlog: KVec<CompletedBacklog>,
     worker: Option<shim::Backlog>,
     want_tvb_promote: bool,
     ring_vmap_ptr: *mut u8,
@@ -678,6 +681,9 @@ impl Queue {
         usage: &Arc<EngineTime>, mem: &Arc<gem::FileMem>, req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
         let policy = SksmPolicy::of(priority, spec.is_m5_family())?;
+        if !ring::valid_usc_exec_base(spec, usc_exec_base) {
+            return Err(EINVAL);
+        }
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
         let sksm_ctx = if spec.is_classic_or_tier3() {
@@ -701,6 +707,11 @@ impl Queue {
         let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
         let backlog = [Fifo::with_capacity(FIFO_KEEP)?, Fifo::with_capacity(FIFO_KEEP)?];
         let head_box = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
+        let completed_backlog = if spec.is_classic_or_tier3() {
+            KVec::new()
+        } else {
+            KVec::with_capacity(BACKLOG_WN_BATCH_CAP, GFP_KERNEL)?
+        };
         let mut retained = [KVVec::new(), KVVec::new()];
         let mut replay_members = KVec::new();
         if !spec.is_classic() && !spec.is_m5_family() {
@@ -849,7 +860,8 @@ impl Queue {
                     replay_seen: [0; 2], drain_wait_since: [0; 2],
                     destroyed: false, closed: Closed::Open, cmds_scratch, retained,
                     replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
-                    lane_done: [0; LANES], head_box: Some(head_box), worker: None,
+                    lane_done: [0; LANES], head_box: Some(head_box), completed_backlog,
+                    worker: None,
                     want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr, progress_vmap_ptr: prog_ptr,
                 }),

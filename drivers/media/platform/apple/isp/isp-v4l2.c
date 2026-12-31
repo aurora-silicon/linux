@@ -119,12 +119,12 @@ static bool isp_p010_buffer_matches(const struct isp_format *fmt,
 }
 
 /*
- * A metadata buffer starts with a table of section offsets. On H17 firmware
- * the fourth section opens with the frame's exposure: the integration time in
- * microseconds (le32 at 0) and the total sensor gain in 1/256 steps, 256 for
- * unity (le16 at 6). Observed on T6040, T8140 and T8142 with AE converging
- * under a fixed scene and with the frame rate capping the integration time,
- * and the same on the T8122 and T6030 running 27.2 firmware.
+ * A metadata buffer starts with a table of section offsets. The fourth section
+ * opens with the frame's exposure: the integration time in microseconds (le32
+ * at 0) and the total sensor gain in 1/256 steps, 256 for unity (le16 at 6).
+ * Observed on T6040, T8140 and T8142 with AE converging under a fixed scene
+ * and with the frame rate capping the integration time, on T8122 and T6030
+ * running 27.2 firmware, and on T8103 running 13.5 firmware.
  */
 #define ISP_META_SECTIONS		0x10
 #define ISP_META_SECTION_EXPOSURE	3
@@ -1801,11 +1801,11 @@ int apple_isp_setup_video(struct apple_isp *isp)
 				  V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1,
 				  isp->hw->fw_abi == ISP_FW_ABI_H17);
 	/*
-	 * The H17 firmware's auto exposure avoids mains flicker at the given
-	 * frequency. 50 Hz is the default, as on macOS when it does not know
-	 * the country; userspace sets 60 Hz where the mains runs at 60 Hz.
+	 * Auto exposure avoids mains flicker at the given frequency. 50 Hz is
+	 * the default, as on macOS when it does not know the country;
+	 * userspace sets 60 Hz where the mains runs at 60 Hz.
 	 */
-	if (isp->hw->fw_abi == ISP_FW_ABI_H17)
+	if (apple_isp_has_power_line_freq(isp))
 		isp->power_line_frequency =
 			v4l2_ctrl_new_std_menu(&isp->ctrl_handler, NULL,
 					       V4L2_CID_POWER_LINE_FREQUENCY,
@@ -1813,11 +1813,11 @@ int apple_isp_setup_video(struct apple_isp *isp)
 					       BIT(V4L2_CID_POWER_LINE_FREQUENCY_DISABLED),
 					       V4L2_CID_POWER_LINE_FREQUENCY_50HZ);
 	/*
-	 * The H17 firmware's sharpening, applied when a stream starts. 0x80 is
-	 * neutral and the default; above it detail lost to the noise reduction
-	 * comes back, at the cost of some residual noise in low light.
+	 * Firmware sharpening, applied when a stream starts. 0x80 is neutral
+	 * and the default; above it detail lost to the noise reduction comes
+	 * back, at the cost of some residual noise in low light.
 	 */
-	if (isp->hw->fw_abi == ISP_FW_ABI_H17)
+	if (apple_isp_has_sharpness(isp))
 		isp->sharpness = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
 						   V4L2_CID_SHARPNESS, 0, 255,
 						   1, 0x80);

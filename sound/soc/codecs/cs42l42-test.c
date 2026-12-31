@@ -33,7 +33,8 @@
 #include "../soc-internal.h"
 #include "cs42l42.h"
 
-#define CS42L42_TEST_MAX_WRITES		64
+/* Room for a write-back of the whole register cache */
+#define CS42L42_TEST_MAX_WRITES		256
 
 #define CS42L42_TEST_HP_MUTE_MASK	(CS42L42_HP_ANA_AMUTE_MASK | \
 					 CS42L42_HP_ANA_BMUTE_MASK)
@@ -64,6 +65,10 @@ struct cs42l42_test_priv {
 
 	unsigned int num_lock_reads;
 	bool pll_locks;
+
+	/* Fail register access while the codec has no clock, as its I2C port does */
+	bool needs_clock;
+	unsigned int num_dead_accesses;
 
 	/*
 	 * A host trigger @stop_cmd on @stop_substream, run from inside the driver right
@@ -145,12 +150,32 @@ static const struct cs42l42_test_stop_param cs42l42_test_stops[] = {
 	{ SNDRV_PCM_TRIGGER_PAUSE_PUSH, SNDRV_PCM_TRIGGER_PAUSE_RELEASE, "PAUSE_PUSH" },
 };
 
+/*
+ * The codec runs from its oscillator, from SCLK, or from the PLL that SCLK feeds.
+ * @pll_locks stands for a running SCLK.
+ */
+static bool cs42l42_test_codec_clocked(struct cs42l42_test_priv *priv)
+{
+	if (!(priv->regs[CS42L42_OSC_SWITCH] & CS42L42_SCLK_PRESENT_MASK))
+		return true;
+	if (!priv->pll_locks)
+		return false;
+
+	return !(priv->regs[CS42L42_MCLK_SRC_SEL] & CS42L42_MCLK_SRC_SEL_MASK) ||
+	       (priv->regs[CS42L42_PLL_CTL1] & CS42L42_PLL_START_MASK);
+}
+
 static int cs42l42_test_reg_read(void *context, unsigned int reg, unsigned int *val)
 {
 	struct cs42l42_test_priv *priv = context;
 
 	if (reg > CS42L42_MAX_REGISTER)
 		return -EINVAL;
+
+	if (priv->needs_clock && !cs42l42_test_codec_clocked(priv)) {
+		priv->num_dead_accesses++;
+		return -EIO;
+	}
 
 	if (priv->fail_read_reg && reg == priv->fail_read_reg) {
 		if (priv->fail_read_skip)
@@ -184,6 +209,11 @@ static int cs42l42_test_reg_write(void *context, unsigned int reg, unsigned int 
 
 	if (reg > CS42L42_MAX_REGISTER)
 		return -EINVAL;
+
+	if (priv->needs_clock && !cs42l42_test_codec_clocked(priv)) {
+		priv->num_dead_accesses++;
+		return -EIO;
+	}
 
 	if (priv->num_writes < ARRAY_SIZE(priv->writes)) {
 		priv->writes[priv->num_writes].reg = reg;
@@ -1732,6 +1762,147 @@ static void cs42l42_test_suspend_regmap_read_error(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_HP_CTL], 0x00U);
 }
 
+struct cs42l42_test_capture_sleep_param {
+	/* SCLK already runs when the registers are written back */
+	bool sclk_at_restore;
+	/* User space prepares the stream again instead of PCM RESUME */
+	bool prepare;
+	const char *name;
+};
+
+static const struct cs42l42_test_capture_sleep_param cs42l42_test_capture_sleeps[] = {
+	{ .sclk_at_restore = true, .name = "RESUME, SCLK back before the codec" },
+	{ .sclk_at_restore = false, .name = "RESUME, SCLK back at the trigger" },
+	{ .sclk_at_restore = true, .prepare = true, .name = "PREPARE" },
+};
+
+static void cs42l42_test_capture_sleep_desc(const struct cs42l42_test_capture_sleep_param *param,
+					    char *desc)
+{
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%s", param->name);
+}
+
+KUNIT_ARRAY_PARAM(cs42l42_test_capture_sleeps, cs42l42_test_capture_sleeps,
+		  cs42l42_test_capture_sleep_desc);
+
+/* What a reset leaves in the codec: the driver's own register defaults */
+static void cs42l42_test_reset_codec(struct cs42l42_test_priv *priv)
+{
+	unsigned int i;
+
+	memset(priv->regs, 0, CS42L42_MAX_REGISTER + 1);
+	for (i = 0; i < cs42l42_regmap.num_reg_defaults; i++)
+		priv->regs[cs42l42_regmap.reg_defaults[i].reg] =
+			cs42l42_regmap.reg_defaults[i].def;
+	priv->regs[CS42L42_CODEC_STATUS] = CS42L42_PDN_DONE_MASK;
+}
+
+/*
+ * ASoC's card suspend does not mute a capture stream, so one that is open over a
+ * sleep has the codec on the PLL when the driver saves the registers and resets
+ * it. The write-back must leave the reset codec on its oscillator, where it still
+ * answers and gets all its registers back, jack interrupt masks included. The
+ * stream moves it onto the PLL again once the host runs it.
+ */
+static void cs42l42_test_capture_open_over_sleep(struct kunit *test)
+{
+	const struct cs42l42_test_capture_sleep_param *param = test->param_value;
+	const struct cs42l42_test_clk_param *clk = &cs42l42_test_pll_clks[1];
+	const unsigned int plug_mask = CS42L42_RS_PLUG_MASK | CS42L42_RS_UNPLUG_MASK;
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_private *cs42l42 = &priv->cs42l42;
+	/* The driver's register map and cache, without the I2C paging */
+	const struct regmap_config config = {
+		.reg_bits = 16,
+		.val_bits = 8,
+		.max_register = CS42L42_MAX_REGISTER,
+		.reg_read = cs42l42_test_reg_read,
+		.reg_write = cs42l42_test_reg_write,
+		.readable_reg = cs42l42_readable_register,
+		.volatile_reg = cs42l42_volatile_register,
+		.reg_defaults = cs42l42_regmap.reg_defaults,
+		.num_reg_defaults = cs42l42_regmap.num_reg_defaults,
+		.cache_type = cs42l42_regmap.cache_type,
+	};
+	struct snd_pcm_substream *capture;
+	struct cs42l42_test_pcm *pcm;
+	int start, pll, sclk;
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "card power state needs CONFIG_PM");
+
+	cs42l42_test_reset_codec(priv);
+	cs42l42->regmap = devm_regmap_init(cs42l42->dev, NULL, priv, &config);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cs42l42->regmap);
+	snd_soc_component_init_regmap(&priv->component, cs42l42->regmap);
+	dev_set_drvdata(cs42l42->dev, cs42l42);
+	mutex_init(&cs42l42->irq_lock);
+	cs42l42->init_done = true;
+	priv->needs_clock = true;
+
+	pcm = cs42l42_test_pcm_init(test);
+	KUNIT_ASSERT_NOT_NULL(test, pcm);
+	capture = pcm->rtd.pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
+	capture->private_data = &pcm->rtd;
+	capture->runtime = &pcm->capture_runtime;
+	pcm->capture_runtime.info = SNDRV_PCM_INFO_RESUME;
+	pcm->capture_runtime.status = &pcm->capture_status;
+	pcm->capture_runtime.suspended_state = SNDRV_PCM_STATE_RUNNING;
+	pcm->pcm_file.substream = capture;
+
+	/* A headset microphone being recorded, with the jack interrupts on */
+	cs42l42_test_set_power(priv, SNDRV_CTL_POWER_D0);
+	KUNIT_ASSERT_EQ(test, regmap_write(cs42l42->regmap, CS42L42_TSRS_PLUG_INT_MASK,
+					   plug_mask), 0);
+	cs42l42_test_set_clk(test, clk->sclk, clk->rate);
+	KUNIT_ASSERT_EQ(test, cs42l42_test_pcm_prepare(capture), 0);
+	KUNIT_ASSERT_EQ(test, cs42l42->stream_use, BIT(SNDRV_PCM_STREAM_CAPTURE));
+	KUNIT_ASSERT_EQ(test, priv->regs[CS42L42_OSC_SWITCH], CS42L42_SCLK_PRESENT_MASK);
+
+	/* The host keeps SCLK running until after the codec's suspend */
+	cs42l42_test_set_power(priv, SNDRV_CTL_POWER_D3hot);
+	KUNIT_ASSERT_EQ(test, priv->dai.driver->ops->trigger(capture, SNDRV_PCM_TRIGGER_SUSPEND,
+							     &priv->dai), 0);
+	__snd_pcm_set_state(&pcm->capture_runtime, SNDRV_PCM_STATE_SUSPENDED);
+	cs42l42_test_clear_log(priv);
+	KUNIT_ASSERT_EQ(test, cs42l42_suspend(cs42l42->dev), 0);
+	KUNIT_EXPECT_EQ(test, priv->num_dead_accesses, 0);
+
+	cs42l42_test_reset_codec(priv);
+	priv->pll_locks = param->sclk_at_restore;
+	cs42l42_test_clear_log(priv);
+
+	cs42l42_test_set_power(priv, SNDRV_CTL_POWER_D2);
+	KUNIT_ASSERT_EQ(test, cs42l42_resume(cs42l42->dev), 0);
+	cs42l42_resume_restore(cs42l42->dev);
+	cs42l42_test_set_power(priv, SNDRV_CTL_POWER_D0);
+
+	KUNIT_EXPECT_EQ(test, priv->num_dead_accesses, 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_TSRS_PLUG_INT_MASK], plug_mask);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_OSC_SWITCH], 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_MCLK_SRC_SEL], 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_PLL_CTL1], 0);
+	KUNIT_EXPECT_EQ(test, cs42l42->stream_use, 0);
+
+	cs42l42_test_clear_log(priv);
+	if (param->prepare)
+		KUNIT_ASSERT_EQ(test, cs42l42_test_pcm_prepare(capture), 0);
+	else
+		KUNIT_ASSERT_EQ(test, cs42l42_test_pcm_command(pcm, SNDRV_PCM_IOCTL_RESUME), 0);
+	flush_work(&cs42l42->resume_unmute_work);
+
+	start = cs42l42_test_find_write(priv, CS42L42_PLL_CTL1, 0);
+	pll = cs42l42_test_find_write(priv, CS42L42_MCLK_SRC_SEL, 0);
+	sclk = cs42l42_test_find_write(priv, CS42L42_OSC_SWITCH, 0);
+	KUNIT_EXPECT_GE(test, start, 0);
+	KUNIT_EXPECT_GT(test, pll, start);
+	KUNIT_EXPECT_GT(test, sclk, pll);
+	KUNIT_EXPECT_GT(test, priv->num_lock_reads, 0);
+	KUNIT_EXPECT_EQ(test, priv->num_dead_accesses, 0);
+	KUNIT_EXPECT_EQ(test, cs42l42->stream_use, BIT(SNDRV_PCM_STREAM_CAPTURE));
+	KUNIT_EXPECT_EQ(test, cs42l42->resume_unmute, 0);
+}
+
 static void cs42l42_test_hw_params_error_preserves_asp_regs(struct kunit *test)
 {
 	struct cs42l42_test_priv *priv = test->priv;
@@ -2004,6 +2175,8 @@ static struct kunit_case cs42l42_test_cases[] = {
 	KUNIT_CASE(cs42l42_test_resume_unmute_serializes_pll_config),
 	KUNIT_CASE(cs42l42_test_resume_unmute_serializes_hw_params_and_src),
 	KUNIT_CASE(cs42l42_test_suspend_regmap_read_error),
+	KUNIT_CASE_PARAM(cs42l42_test_capture_open_over_sleep,
+			 cs42l42_test_capture_sleeps_gen_params),
 	KUNIT_CASE(cs42l42_test_hw_params_error_preserves_asp_regs),
 	KUNIT_CASE(cs42l42_test_unplug_clears_hs_type_for_set_jack),
 	KUNIT_CASE(cs42l42_test_detect_and_button_read_errors),

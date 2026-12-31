@@ -930,6 +930,10 @@ impl SksmComputeGraph {
         self.held_until_stop || self.observe_kill_ack(was_killed)
     }
 
+    pub(crate) fn kill_scheduled(&self) -> bool {
+        self.held_until_stop || self.kill_cookie != 0
+    }
+
     pub(super) fn v26_counters_settled(&self) -> bool {
         !self.pool_used || self.freelist_counters_settled()
     }
@@ -1601,8 +1605,19 @@ pub(crate) const fn compute_fault_pending(
     !(consumed && (target == 0 || witness.wrapping_sub(target) < 0x8000_0000))
 }
 
+impl SksmComputeGraph {
+    pub(super) fn reclaimable_scratch_bytes(&self) -> u64 {
+        let mut bytes = self.bulk.as_ref().map_or(0, |b| b._charge.bytes());
+        if let Some(ref p) = self.grown_pool {
+            bytes = bytes.saturating_add(p.obj.mem().size() as u64);
+        }
+        bytes
+    }
+}
+
 impl PooledGraph for SksmComputeGraph {
     fn warm(&self) -> bool { self.bulk.is_some() }
+    fn warm_bytes(&self) -> u64 { self.bulk.as_ref().map_or(0, |b| b._charge.bytes()) }
     fn named_asid(&self) -> u32 { self.mapped_asid }
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }

@@ -413,10 +413,63 @@ static void drm_gem_shmem_test_bounded_reclaim(struct kunit *test)
 	ret = drm_gem_shmem_pin(shmem);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_NOT_NULL(test, shmem->pages);
+	/*
+	 * Bounded reclaim applies to initial population only; once populated,
+	 * __GFP_IO | __GFP_FS are restored so subsequent restores after idle
+	 * eviction can reclaim and swap normally.
+	 */
+	KUNIT_EXPECT_FALSE(test, shmem->pages_bounded_reclaim);
+	gfp = mapping_gfp_mask(shmem->base.filp->f_mapping);
+	KUNIT_EXPECT_NE(test, gfp & __GFP_IO, 0);
+	KUNIT_EXPECT_NE(test, gfp & __GFP_FS, 0);
 	drm_gem_shmem_unpin(shmem);
 	ret = drm_gem_shmem_pin(shmem);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	drm_gem_shmem_unpin(shmem);
+}
+
+/* Verify that an idle-evicted bounded-reclaim object restores with __GFP_IO | __GFP_FS. */
+static void drm_gem_shmem_test_bounded_reclaim_restore(struct kunit *test)
+{
+	struct drm_device *drm_dev = test->priv;
+	struct drm_gem_shmem_object *shmem;
+	struct sg_table *sgt;
+	gfp_t gfp;
+	int ret;
+
+	shmem = kzalloc_obj(*shmem);
+	KUNIT_ASSERT_NOT_NULL(test, shmem);
+	shmem->pages_bounded_reclaim = true;
+	ret = drm_gem_shmem_init(drm_dev, shmem, TEST_SIZE);
+	if (ret) {
+		kfree(shmem);
+		KUNIT_FAIL(test, "shmem init failed: %d", ret);
+		return;
+	}
+	ret = kunit_add_action_or_reset(test, drm_gem_shmem_free_wrapper, shmem);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	gfp = mapping_gfp_mask(shmem->base.filp->f_mapping);
+	KUNIT_EXPECT_EQ(test, gfp & (__GFP_IO | __GFP_FS), 0);
+
+	sgt = drm_gem_shmem_get_pages_sgt(shmem);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sgt);
+	KUNIT_EXPECT_FALSE(test, shmem->pages_bounded_reclaim);
+
+	dma_resv_lock(shmem->base.resv, NULL);
+	ret = drm_gem_shmem_release_idle_pages_locked(shmem);
+	dma_resv_unlock(shmem->base.resv);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NULL(test, shmem->pages);
+	KUNIT_EXPECT_NULL(test, shmem->sgt);
+
+	gfp = mapping_gfp_mask(shmem->base.filp->f_mapping);
+	KUNIT_EXPECT_NE(test, gfp & __GFP_IO, 0);
+	KUNIT_EXPECT_NE(test, gfp & __GFP_FS, 0);
+
+	sgt = drm_gem_shmem_get_pages_sgt(shmem);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sgt);
+	KUNIT_EXPECT_NOT_NULL(test, shmem->pages);
 }
 
 /* Exercise real allocation failure in a small KUnit VM. Request all physical
@@ -468,6 +521,10 @@ static void drm_gem_shmem_test_bounded_reclaim_oom(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, shmem->pages);
 	KUNIT_EXPECT_EQ(test, refcount_read(&shmem->pages_use_count), 0);
 	KUNIT_EXPECT_FALSE(test, mapping_unevictable(shmem->base.filp->f_mapping));
+	/* Failed initial population keeps bounded reclaim intact for retries. */
+	KUNIT_EXPECT_TRUE(test, shmem->pages_bounded_reclaim);
+	KUNIT_EXPECT_EQ(test, mapping_gfp_mask(shmem->base.filp->f_mapping) &
+			(__GFP_IO | __GFP_FS), 0);
 }
 
 /*
@@ -591,6 +648,7 @@ static int drm_gem_shmem_test_init(struct kunit *test)
 static struct kunit_case drm_gem_shmem_test_cases[] = {
 	KUNIT_CASE(drm_gem_shmem_test_obj_create),
 	KUNIT_CASE(drm_gem_shmem_test_bounded_reclaim),
+	KUNIT_CASE(drm_gem_shmem_test_bounded_reclaim_restore),
 	KUNIT_CASE_SLOW(drm_gem_shmem_test_bounded_reclaim_oom),
 	KUNIT_CASE_SLOW(drm_gem_shmem_test_bounded_reclaim_cache),
 	KUNIT_CASE(drm_gem_shmem_test_obj_create_private),

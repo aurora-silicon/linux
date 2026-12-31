@@ -191,6 +191,15 @@ static inline int set_cpus_allowed_ptr(struct task_struct *p,const struct cpumas
 static inline void INIT_LIST_HEAD(int *l){*l=0;}
 static void napi_gro_flush(struct napi_struct *n,bool flush_old){gro_flush_calls++;if(delivery_count<2048)delivery_order[delivery_count++]=2;}
 static void netif_receive_skb_list(int *head){gro_list_calls++;if(delivery_count<2048)delivery_order[delivery_count++]=3;}
+static const struct sk_buff *marked_skb;
+static const struct napi_struct *marked_napi;
+static void skb_mark_napi_id(struct sk_buff *s, const struct napi_struct *n)
+{
+	/* The stack owns the skb once it is delivered. */
+	assert(!direct_rx_count || direct_rx[direct_rx_count - 1] != s);
+	marked_skb = s;
+	marked_napi = n;
+}
 static int netif_receive_skb(struct sk_buff *s){direct_rx[direct_rx_count++]=s;if(delivery_count<2048)delivery_order[delivery_count++]=4;return 0;}
 static void napi_gro_receive(struct napi_struct *n,struct sk_buff *s){gro[gro_count++]=s;if(delivery_count<2048)delivery_order[delivery_count++]=1;}
 static void napi_schedule(struct napi_struct *n){pause_poll(6);pthread_mutex_lock(&gate);if(n->enabled&&!n->disabling){schedule_calls++;if(n->owner)n->missed=true;n->owner=true;n->list_owner=0;}pthread_mutex_unlock(&gate);}

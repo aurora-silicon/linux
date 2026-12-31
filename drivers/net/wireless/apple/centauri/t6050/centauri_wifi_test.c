@@ -872,11 +872,53 @@ static void data_tx_bad_completion_skipped_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.tx_packets, 1);
 }
 
+/* An old reply behind the awaited reply must not replace its sequence. */
+static void centauri_t6050_late_reply_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	u8 reply = 0;
+	unsigned int i;
+
+	wifi->reply_capture = 41;
+	wifi->reply_buffer = &reply;
+	wifi->reply_capacity = sizeof(reply);
+	wifi->rx_head[2] = ring_size[2] - 1;
+	for (i = 0; i < 2; i++) {
+		u8 *desc = wifi->a.window + TR_BASE + RING_SPAN + i * 16;
+		u8 *packet = wifi->a.window + rx_buffer[2] + i * BUFFER_SIZE;
+
+		put_unaligned_le16(i, packet + 0x0e);
+		put_unaligned_le16(25, packet + 0x10);
+		put_unaligned_le16(41 - i, packet + 0x12);
+		put_unaligned_le32((19 - i) | BIT(30), packet + 0x14);
+		packet[24] = 41 - i;
+		desc[15] = 4;
+	}
+	index_write(wifi, 1, 2, 2);
+	mutex_lock(&wifi->lock);
+	drain(wifi);
+	mutex_unlock(&wifi->lock);
+	wifi->reply_buffer = NULL;
+
+	KUNIT_EXPECT_EQ(test, wifi->rx_seen[2], 2U);
+	KUNIT_EXPECT_TRUE(test, wifi->reply_valid);
+	KUNIT_EXPECT_EQ(test, reply, 41);
+	KUNIT_EXPECT_EQ(test, wifi->reply_sequence, 41);
+	KUNIT_EXPECT_EQ(test, wifi->reply_status, 0);
+	KUNIT_EXPECT_EQ(test, wifi->reply_command, 19U | BIT(30));
+}
+
 #include "../centauri_stats_test.h"
+#include "../centauri_proto_test.h"
 
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(centauri_stats_noise_test),
 	KUNIT_CASE(centauri_stats_counters_test),
+	KUNIT_CASE(centauri_proto_band_test),
+	KUNIT_CASE(centauri_proto_channel_test),
+	KUNIT_CASE(centauri_proto_rsn_test),
+	KUNIT_CASE(centauri_proto_tlv_test),
+	KUNIT_CASE(centauri_t6050_late_reply_test),
 	KUNIT_CASE(ps_unicast_policy_test),
 	KUNIT_CASE(ps_invalidate_test),
 	KUNIT_CASE(ps_activity_test),

@@ -58,8 +58,8 @@ mod suite {
     #[test]
     fn test_sksm_ring_ptes() {
         let (single, g17p) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x8140)));
-        eqs!(fw::sksm_ring_ptes(single) => (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW),
-            fw::sksm_work_ring_pte(single) => uat::PTE_FW_SHARED_RW,
+        eqs!(fw::sksm_ring_ptes(single) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW),
+            fw::sksm_work_ring_pte(single) => uat::PTE_FW_CACHED_RW,
             fw::render_queue_pte(single, 0) => uat::PTE_FW_SHARED_RW,
             fw::sksm_ring_ptes(g17p) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW),
             fw::sksm_work_ring_pte(g17p) => uat::PTE_FW_CACHED_RW);
@@ -1036,8 +1036,14 @@ mod suite {
     #[test] fn test_private_memory_headroom() {
         let gib = 1u64 << 30;
         let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
-        checks!(ledger.fits(gib, || 0), !ledger.fits(51 * gib, || 52 * gib),
-            ledger.fits(51 * gib, || 55 * gib));
+        let h = |avail| gem::MemHeadroom { avail, swap_free: 0, evictable_anon: 0 };
+        // Physical headroom is enforced even below 50% of RAM (no 50%-RAM bypass).
+        checks!(
+            !ledger.fits(gib, || h(0)),
+            ledger.fits(gib, || h(5 * gib)),
+            !ledger.fits(51 * gib, || h(52 * gib)),
+            ledger.fits(51 * gib, || h(55 * gib)),
+        );
     }
 
     #[test] fn test_private_memory_budget() {
@@ -1183,15 +1189,23 @@ mod suite {
             gem::Ledger::new(67 * mib, 50 * mib).with_private_heap(100 * mib), GFP_KERNEL));
         let (a, b) = (ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)),
             ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)));
-        let grow = |file, bytes, free| gem::MemReservation::grown(&ledger, bytes, file, || free);
+        let grow = |file, bytes, free| {
+            gem::MemReservation::grown(&ledger, bytes, file, || gem::MemHeadroom {
+                avail: free,
+                swap_free: 0,
+                evictable_anon: 0,
+            })
+        };
         let own = ok!(gem::MemReservation::user(&ledger, 20 * mib, &a));
-        let first = ok!(grow(&a, 30 * mib, 0));
+        // Even below 50% RAM, physical headroom is enforced: avail=0 refuses 30 MiB.
+        eqs!(grow(&a, 30 * mib, 0).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        let first = ok!(grow(&a, 30 * mib, 40 * mib));
         eqs!((a.grown(), a.unreclaimable()) => (30 * mib, 20 * mib),
             ledger.totals() => (20 * mib, 30 * mib));
         /* Past half of RAM in all, a large one must leave the reserve of 3 MiB. */
-        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
         let second = ok!(grow(&a, 20 * mib, 100 * mib));
-        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
+        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 3);
         /* The reserve is for a small client, as far as memory is there at all. */
         eqs!(grow(&b, 2 * mib, 2 * mib - 1).err() => Some(ENOMEM),
             grow(&b, 4 * mib, 6 * mib).err() => Some(ENOMEM));

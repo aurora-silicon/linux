@@ -829,6 +829,7 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 {
 	struct apple_dcp *dcp = ctx;
 
+	dcp_hdmi_connect_retry_cancel(dcp);
 	/* The converter starts its HDMI link again after HPD comes back. */
 	if (!high) {
 		WRITE_ONCE(dcp->hdmi_link_settled, false);
@@ -1118,36 +1119,43 @@ void dcp_typec_hdmi_reclaim_work(struct work_struct *work)
 }
 
 /*
- * The bounded retry of a native external pipe, for its HDMI output: the
- * display is attached, but its link did not come up. Set the output up
- * again, in case the PHY or crossbar lost their setup, and connect again.
+ * The bounded retry of an HDMI output whose display is attached but whose
+ * link did not come up. Set the output up again, in case the PHY or crossbar
+ * lost their setup, and connect again.
  */
-void dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
+int dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_hdmi_retry, dcp);
+
 	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->external_native && dcp->hdmi_connect_retry_ready &&
+	    atomic_read(&dcp->hdmi_connect_retry_gen) !=
+	    READ_ONCE(dcp->hdmi_connect_retry_epoch))
+		return -ECANCELED;
 	if (dcp->active_typec_route || gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0) {
 		dev_info(dcp->dev, "display retry: the HDMI port has no display any more\n");
-		return;
+		return -ENODEV;
 	}
 	dev_info(dcp->dev, "display retry: connecting the HDMI display again\n");
 	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
 	if (ret) {
 		dcp_hdmi_connect_failed(dcp, ret);
-		return;
+		return ret;
 	}
 	/* Releases a half-made connection; a no-op otherwise. */
 	ret = dcp_dptx_disconnect(dcp, 0);
 	if (ret) {
 		dcp_hdmi_connect_failed(dcp, ret);
-		return;
+		return ret;
 	}
 	dcp_fixed_hdmi_reinit_locked(dcp, "its display link did not come up");
 	ret = dcp_fixed_output_select(dcp);
 	if (!ret)
 		ret = dcp_dptx_connect(dcp, 0);
 	dcp_hdmi_connect_failed(dcp, ret);
+	return ret;
 }
 
 static const struct dcp_fabric_hdmi_ops dcp_hdmi_ops = {

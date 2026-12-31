@@ -19,6 +19,7 @@
 #include "centauri_t6050.h"
 #include "../centauri_eht.h"
 #include "../centauri_ps.h"
+#include "../centauri_proto.h"
 #include "../centauri_stats.h"
 
 #define CR_BASE 0x100000
@@ -260,21 +261,6 @@ static const u32 cipher_suites[] = {
 	WLAN_CIPHER_SUITE_CCMP,
 	WLAN_CIPHER_SUITE_AES_CMAC,
 };
-
-/* The firmware's band numbers: 0 is 2.4 GHz, 1 is 5 GHz, 2 is 6 GHz. */
-static int firmware_band(enum nl80211_band band)
-{
-	switch (band) {
-	case NL80211_BAND_2GHZ:
-		return 0;
-	case NL80211_BAND_5GHZ:
-		return 1;
-	case NL80211_BAND_6GHZ:
-		return 2;
-	default:
-		return -EOPNOTSUPP;
-	}
-}
 
 static u16 index_read(struct centauri_t6050_wifi *wifi, unsigned int array,
 		      unsigned int index)
@@ -1549,24 +1535,6 @@ static void firmware_report(struct centauri_t6050_wifi *wifi, u32 id, u8 *buffer
 #define CHANNEL_PASSIVE BIT(4)
 #define CHANNEL_RADAR BIT(6)
 
-static const u8 *channel_entry(const u8 *list, size_t size, int band,
-			       unsigned int width, unsigned int number)
-{
-	unsigned int count = size ? list[0] : 0, i, span = 2 * (1 << width) - 2;
-
-	if (1 + 4 * count > size)
-		count = size ? (size - 1) / 4 : 0;
-	for (i = 0; i < count; i++) {
-		const u8 *entry = list + 1 + 4 * i;
-
-		if ((entry[1] & 3) != band || ((entry[1] >> 2) & 3) != width)
-			continue;
-		if (number + span >= entry[0] && number <= entry[0] + span)
-			return entry;
-	}
-	return NULL;
-}
-
 /*
  * The firmware's list decides which channels exist and how: a band-plan
  * channel it leaves out is disabled, its flags mark the rest, and a width no
@@ -2208,54 +2176,6 @@ static void cancel_connect_locked(struct centauri_t6050_wifi *wifi)
 	}
 }
 
-static int rsn_caps_offset(const u8 *body, size_t size)
-{
-	size_t offset = 6;
-	u16 count;
-	unsigned int i;
-
-	for (i = 0; i < 2; i++) {
-		if (offset + 2 > size)
-			return -EINVAL;
-		count = get_unaligned_le16(body + offset);
-		offset += 2 + 4 * count;
-		if (offset > size)
-			return -EINVAL;
-	}
-	return offset + 2 <= size ? offset : -EINVAL;
-}
-
-/* The offset of the AKM list (its count) in an RSN element's body. */
-static int rsn_akm_offset(const u8 *body, size_t size)
-{
-	size_t offset;
-	u16 count;
-
-	if (size < 8 || get_unaligned_le16(body) != 1)
-		return -EINVAL;
-	count = get_unaligned_le16(body + 6);
-	offset = 8 + 4 * count;
-	if (!count || offset + 2 > size)
-		return -EINVAL;
-	count = get_unaligned_le16(body + offset);
-	if (!count || offset + 2 + 4 * count > size)
-		return -EINVAL;
-	return offset;
-}
-
-static bool rsn_lists_akm(const u8 *body, size_t size, u32 akm)
-{
-	int offset = rsn_akm_offset(body, size);
-	unsigned int i;
-
-	if (offset < 0)
-		return false;
-	for (i = 0; i < get_unaligned_le16(body + offset); i++)
-		if (get_unaligned_be32(body + offset + 2 + 4 * i) == akm)
-			return true;
-	return false;
-}
-
 /*
  * The station's RSN element with akm as its only AKM. The firmware runs the
  * handshake and builds the association request from this element, so it names
@@ -2414,15 +2334,6 @@ static size_t target_rsn(struct wiphy *wiphy,
 	rcu_read_unlock();
 	cfg80211_put_bss(wiphy, bss);
 	return size;
-}
-
-static void append_tlv(u8 *payload, size_t *size, u16 tag, const void *data,
-		       u16 length)
-{
-	put_unaligned_le16(tag, payload + *size);
-	put_unaligned_le16(length, payload + *size + 2);
-	memcpy(payload + *size + 4, data, length);
-	*size += 4 + length;
 }
 
 /*

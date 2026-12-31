@@ -37,11 +37,12 @@ mod suite {
             eqs!(spec.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT) => on);
         }
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
-            s.compute_visible_completion(), s.firmware_render_cross_waits());
+            s.compute_visible_completion(), s.firmware_render_cross_waits(),
+            s.compute_placement());
         for (id, cnt, var, board, comp) in [
-            (0x0b03_1100, 0x0011_020a, 'S', &chip::M5_J714, (3, true, true, true)),
-            (0x0b04_1100, 0x0011_040a, 'C', &chip::M5_J716C, (1, true, true, true)),
-            (0x0b06_1100, 0x0002_040a, 'D', &chip::M5_J775D, (1, false, false, false)),
+            (0x0b03_1100, 0x0011_020a, 'S', &chip::M5_J714, (3, true, true, true, true)),
+            (0x0b04_1100, 0x0011_040a, 'C', &chip::M5_J716C, (1, true, true, true, true)),
+            (0x0b06_1100, 0x0002_040a, 'D', &chip::M5_J775D, (1, true, true, true, false)),
         ] {
             let s = ok!(chip::select_t6050(id, cnt));
             eqs!((s.chip_id, s.gpu_variant) => (0x6050, var as u32), compute(s) => comp);
@@ -50,7 +51,7 @@ mod suite {
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
             let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
             let comp = !spec.is_classic_or_tier3() || spec.is_classic();
-            eqs!(compute(spec) => (1, comp, false, cross));
+            eqs!(compute(spec) => (1, comp, false, cross, false));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),

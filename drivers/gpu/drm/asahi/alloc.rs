@@ -3,9 +3,9 @@
 //! GPU kernel object allocator.
 //!
 //! This kernel driver needs to manage a large number of GPU objects, in both firmware/kernel
-//! address space and user address space. This module implements a simple grow-only heap allocator
-//! based on the DRM MM range allocator, and a debug allocator that allocates each object as a
-//! separate GEM object.
+//! address space and user address space. This module implements a heap allocator based on the DRM
+//! MM range allocator (with unused backing block reclamation) and a debug allocator that allocates
+//! each object as a separate GEM object.
 //!
 //! Allocations may optionally have debugging enabled, which adds preambles that store metadata
 //! about the allocation. This is useful for live debugging using the hypervisor or postmortem
@@ -235,6 +235,11 @@ pub(crate) trait Allocator {
     /// Disable garbage stashing and release all stashed nodes immediately so
     /// teardown breaks the `HeapAllocatorInner::garbage` self-reference cycle.
     fn disable_garbage(&mut self) {}
+    /// Unmap and free any backing blocks that currently contain zero live allocations, returning
+    /// the number of backing bytes freed. Optional.
+    fn trim_unused_blocks(&mut self) -> usize {
+        0
+    }
 
     /// Allocate a new GpuStruct object. See [`GpuObject::new`].
     #[inline(never)]
@@ -599,6 +604,7 @@ pub(crate) struct HeapAllocationInner {
     dev: AsahiDevRef,
     ptr: Option<NonNull<u8>>,
     real_size: usize,
+    tracked: bool,
 }
 
 /// SAFETY: `HeapAllocationInner` just points to raw memory and should be safe to send across threads.
@@ -773,45 +779,148 @@ fn block_map_guard(cpu_maps: bool, new_top: u64, range_end: u64, min_align: usiz
     cpu_maps && guard_node_size(new_top, range_end, min_align) >= mmu::UAT_PGSZ as u64
 }
 
+/// Computes the next backing capacity for a `KVec` grown outside a mutex.
+fn next_vec_capacity(cap: usize) -> Option<usize> {
+    if cap == 0 {
+        Some(4)
+    } else {
+        cap.checked_mul(2)
+    }
+}
+
+/// Moves all items from `dst` into pre-allocated `grown` (capacity > `dst.len()`) without
+/// allocating under a lock, swapping `grown` into `dst` and returning the empty old vector to be
+/// dropped outside the lock.
+fn swap_in_grown_vec<T>(dst: &mut KVec<T>, mut grown: KVec<T>) -> KVec<T> {
+    debug_assert!(grown.capacity() > dst.len());
+    let mut old = core::mem::take(dst);
+    for item in old.drain_all() {
+        let res = grown.push_within_capacity(item);
+        debug_assert!(res.is_ok());
+    }
+    *dst = grown;
+    old
+}
+
 impl Drop for HeapAllocation {
     fn drop(&mut self) {
         let node = self.0.take().unwrap();
         let size = node.size();
         let alloc = node.alloc_ref();
 
-        alloc.with(|a| {
-            if let Some(garbage) = a.garbage.as_mut() {
-                if let Some(node) = stash_garbage(
-                    garbage,
-                    &mut a.total_garbage,
-                    node,
-                    size as usize,
-                    |g| g.reserve(1, GFP_KERNEL),
-                ) {
-                    dev_err!(
-                        &a.dev.as_ref(),
-                        "HeapAllocation[{}]::drop: Failed to keep garbage\n",
-                        &*a.name,
-                    );
-                    // We need to ensure node survives this scope, since dropping it
-                    // will try to take the mm lock and deadlock us.
-                    return Some(node);
-                }
-                None
-            } else {
-                // We need to ensure node survives this scope, since dropping it
-                // will try to take the mm lock and deadlock us
-                Some(node)
+        // Try stashing without entering direct reclaim under `drm_mm`'s lock. If the garbage
+        // vector needs growth and `GFP_NOWAIT` fails, pre-allocate a larger backing vector
+        // outside `drm_mm`'s lock and retry once before falling back to immediate drop.
+        let retry = alloc.with(|a| {
+            let Some(garbage) = a.garbage.as_mut() else {
+                // Keep `node` alive past `alloc.with` so `mm::Node::drop` does not self-deadlock.
+                return Ok(Some(node));
+            };
+            match stash_garbage(
+                garbage,
+                &mut a.total_garbage,
+                node,
+                size as usize,
+                |g| g.reserve(1, GFP_NOWAIT),
+            ) {
+                None => Ok(None),
+                Some(returned) => Err((returned, next_vec_capacity(garbage.capacity()))),
             }
         });
+
+        let (node, next_cap) = match retry {
+            Ok(deferred) => {
+                drop(deferred);
+                return;
+            }
+            Err(pair) => pair,
+        };
+
+        let Some(spare) = next_cap.and_then(|cap| KVec::with_capacity(cap, GFP_KERNEL).ok()) else {
+            alloc.with(|a| {
+                dev_err!(
+                    &a.dev.as_ref(),
+                    "HeapAllocation[{}]::drop: Failed to keep garbage\n",
+                    &*a.name,
+                );
+            });
+            drop(node);
+            return;
+        };
+
+        let (deferred_node, old_vec) = alloc.with(|a| {
+            let Some(garbage) = a.garbage.as_mut() else {
+                return (Some(node), Some(spare));
+            };
+            let old = if spare.capacity() > garbage.len() {
+                swap_in_grown_vec(garbage, spare)
+            } else {
+                spare
+            };
+            let returned = stash_garbage(
+                garbage,
+                &mut a.total_garbage,
+                node,
+                size as usize,
+                |g| g.reserve(1, GFP_NOWAIT),
+            );
+            if returned.is_some() {
+                dev_err!(
+                    &a.dev.as_ref(),
+                    "HeapAllocation[{}]::drop: Failed to keep garbage\n",
+                    &*a.name,
+                );
+            }
+            (returned, Some(old))
+        });
+        drop(old_vec);
+        drop(deferred_node);
     }
+}
+
+/// Returns the inclusive index range `(first, last)` of sorted backing blocks covering
+/// `[start, end)`.
+fn block_range_indices<T>(
+    blocks: &[T],
+    start: u64,
+    end: u64,
+    bounds: impl Fn(&T) -> (u64, u64),
+) -> Option<(usize, usize)> {
+    if start >= end || blocks.is_empty() {
+        return None;
+    }
+    let first = blocks
+        .binary_search_by(|blk| {
+            let (b_start, b_end) = bounds(blk);
+            if b_start > start {
+                Ordering::Greater
+            } else if b_end <= start {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        })
+        .ok()?;
+    let mut last = first;
+    while last + 1 < blocks.len() {
+        let (next_start, _) = bounds(&blocks[last + 1]);
+        if next_start >= end {
+            break;
+        }
+        last += 1;
+    }
+    let (_, last_end) = bounds(&blocks[last]);
+    if last_end < end {
+        return None;
+    }
+    Some((first, last))
 }
 
 impl mm::AllocInner<HeapAllocationInner> for HeapAllocatorInner {
     fn drop_object(
         &mut self,
         start: u64,
-        _size: u64,
+        size: u64,
         _color: usize,
         obj: &mut HeapAllocationInner,
     ) {
@@ -826,15 +935,28 @@ impl mm::AllocInner<HeapAllocationInner> for HeapAllocatorInner {
             );
             self.allocated -= obj.real_size;
         }
+        if obj.tracked {
+            if let Some(end) = start.checked_add(size) {
+                if let Some((first, last)) =
+                    block_range_indices(&self.backing_objects, start, end, |blk| {
+                        (blk.gpu_ptr, blk.gpu_ptr + blk.size as u64)
+                    })
+                {
+                    for blk in &mut self.backing_objects[first..=last] {
+                        debug_assert!(blk.live_nodes > 0);
+                        blk.live_nodes = blk.live_nodes.saturating_sub(1);
+                    }
+                }
+            }
+        }
     }
 }
 
 impl RawAllocation for HeapAllocation {
     // SAFETY: This function must always return a valid pointer.
-    // Since the HeapAllocation contains a reference to the
-    // backing_objects array that contains the object backing this pointer,
-    // and objects are only ever added to it, this pointer is guaranteed to
-    // remain valid for the lifetime of the HeapAllocation.
+    // While this HeapAllocation is alive, every backing block covering its VA range has
+    // `live_nodes > 0` and mapped `storage`, so `trim_unused_blocks()` never unmaps or drops
+    // the backing GEM object until after this allocation has been dropped.
     fn ptr(&self) -> Option<NonNull<u8>> {
         self.0.as_ref().unwrap().ptr
     }
@@ -848,19 +970,34 @@ impl RawAllocation for HeapAllocation {
     }
 }
 
+/// Live GEM backing, UAT mapping, and optional client memory charge for one heap block.
+/// Field order unmaps the GPUVA before freeing the backing pages and releasing the ledger charge.
+struct HeapBackingStorage {
+    _mapping: mmu::KernelMapping,
+    obj: crate::gem::ObjectRef,
+    _charge: Option<crate::memacct::Charge>,
+}
+
+/// One VA block managed by [`HeapAllocator`]. When `live_nodes == 0`,
+/// [`Allocator::trim_unused_blocks`] may pop trailing blocks (rolling back `top`) or drop
+/// `storage` on interior blocks for lazy repopulation on a later allocation in that VA range.
+struct HeapBackingBlock {
+    gpu_ptr: u64,
+    size: usize,
+    live_nodes: usize,
+    has_guard: bool,
+    map_guard: bool,
+    storage: Option<HeapBackingStorage>,
+}
+
 /// Inner data for a heap allocator which uses the DRM MM range allocator to manage the heap.
 ///
 /// This is wrapped by an `mm::Allocator`.
 struct HeapAllocatorInner {
     dev: AsahiDevRef,
     allocated: usize,
-    /// Each block, its mapping, its GPU address and, for a client VM, its charge.
-    backing_objects: KVec<(
-        crate::gem::ObjectRef,
-        mmu::KernelMapping,
-        u64,
-        Option<crate::memacct::Charge>,
-    )>,
+    /// Sorted backing blocks covering `[range.start, top)`.
+    backing_objects: KVec<HeapBackingBlock>,
     garbage: Option<KVec<mm::Node<HeapAllocatorInner, HeapAllocationInner>>>,
     total_garbage: usize,
     name: CString,
@@ -868,8 +1005,8 @@ struct HeapAllocatorInner {
 
 /// A heap allocator which uses the DRM MM range allocator to manage its objects.
 ///
-/// The heap is composed of a series of GEM objects. This implementation only ever grows the heap,
-/// never shrinks it.
+/// The heap is composed of a series of GEM objects. Unused backing blocks can be unmapped and
+/// freed via [`Allocator::trim_unused_blocks`].
 pub(crate) struct HeapAllocator {
     dev: AsahiDevRef,
     range: Range<u64>,
@@ -960,6 +1097,71 @@ impl HeapAllocator {
         self
     }
 
+    /// Allocates and maps one backing GEM block at `gpu_ptr` (outside `self.mm`'s lock).
+    #[inline(never)]
+    fn alloc_backing_storage(
+        &self,
+        gpu_ptr: u64,
+        size_aligned: usize,
+        map_guard: bool,
+    ) -> Result<HeapBackingStorage> {
+        // A client VM's heap grows with what the client submits (scene buffers are sized
+        // from its render targets), so its blocks count against that client's limit, like
+        // the client's own objects, and not as kernel memory. Map them write-combined (as
+        // G16/G17/G18 per-VM GPU heaps already do) so CPU zeroing on allocation and hole
+        // reuse never leaves dirty WB cache lines racing non-coherent GPU/firmware traffic.
+        let (mut obj, charge) = match self.vm.memory_client() {
+            Some(client) => {
+                let commit = crate::memacct::LEDGER.admit(client, size_aligned as u64)?;
+                let obj = crate::gem::new_kernel_object_wc_user_charged(&self.dev, size_aligned)?;
+                let charge = crate::memacct::Charge::user(commit, None);
+                charge.set_held(true);
+                (obj, Some(charge))
+            }
+            None => (
+                if self.map_wc {
+                    crate::gem::new_kernel_object_wc(&self.dev, size_aligned)?
+                } else {
+                    crate::gem::new_kernel_object(&self.dev, size_aligned)?
+                },
+                None,
+            ),
+        };
+
+        let mapping = obj
+            .map_at(&self.vm, gpu_ptr, self.prot, map_guard)
+            .inspect_err(|err| {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "HeapAllocator[{}]::alloc_backing_storage: Failed to map at {:#x} ({:?})\n",
+                    &*self.name,
+                    gpu_ptr,
+                    err
+                );
+            })?;
+
+        if self.cpu_maps {
+            // Create virtual mapping here ahead of time so that the vmap() in
+            // alloc_inner() does not take the object's dma_resv lock while
+            // the mm lock is locked. mmu::Vm requires the opposite lock order.
+            // Mapping after map_at() ensures dma_map_sgtable cleans fresh shmem
+            // pages before any write-combined CPU access.
+            let obj_size = obj.size();
+            let vmap = obj.vmap()?;
+            if debug_enabled(DebugFlags::FillAllocations) {
+                for off in 0..obj_size {
+                    vmap.try_write8(0xde, off)?;
+                }
+            }
+        }
+
+        Ok(HeapBackingStorage {
+            _mapping: mapping,
+            obj,
+            _charge: charge,
+        })
+    }
+
     /// Add a new backing block of the given size to this heap.
     ///
     /// If CPU mapping is enabled, this also adds a guard node to the range allocator to ensure that
@@ -988,29 +1190,6 @@ impl HeapAllocator {
             size_aligned,
         );
 
-        // A client VM's heap grows with what the client submits (scene buffers are sized
-        // from its render targets), so its blocks count against that client's limit, like
-        // the client's own objects, and not as kernel memory. Map them write-combined (as
-        // G16/G17/G18 per-VM GPU heaps already do) so CPU zeroing on allocation and hole
-        // reuse never leaves dirty WB cache lines racing non-coherent GPU/firmware traffic.
-        let (mut obj, charge) = match self.vm.memory_client() {
-            Some(client) => {
-                let commit = crate::memacct::LEDGER.admit(client, size_aligned as u64)?;
-                let obj = crate::gem::new_kernel_object_wc_user_charged(&self.dev, size_aligned)?;
-                let charge = crate::memacct::Charge::user(commit, None);
-                charge.set_held(true);
-                (obj, Some(charge))
-            }
-            None => (
-                if self.map_wc {
-                    crate::gem::new_kernel_object_wc(&self.dev, size_aligned)?
-                } else {
-                    crate::gem::new_kernel_object(&self.dev, size_aligned)?
-                },
-                None,
-            ),
-        };
-
         let gpu_ptr = self.top;
         let new_top = gpu_ptr + size_aligned as u64;
         let guard_size = if self.cpu_maps {
@@ -1019,73 +1198,65 @@ impl HeapAllocator {
             0
         };
         let map_guard = block_map_guard(self.cpu_maps, new_top, self.range.end, self.min_align);
-        let mapping = obj
-            .map_at(&self.vm, gpu_ptr, self.prot, map_guard)
-            .inspect_err(|err| {
-                dev_err!(
-                    self.dev.as_ref(),
-                    "HeapAllocator[{}]::add_block: Failed to map at {:#x} ({:?})\n",
-                    &*self.name,
-                    gpu_ptr,
-                    err
-                );
-            })?;
+        let storage = self.alloc_backing_storage(gpu_ptr, size_aligned, map_guard)?;
 
-        if self.cpu_maps {
-            // Create virtual mapping here ahead of time so that the vmap() in
-            // alloc_inner() does not take the the object's dma_resv lock while
-            // the mm lock is locked. mmu::Vm requires the opposite lock order.
-            // Mapping after map_at() ensures dma_map_sgtable cleans fresh shmem
-            // pages before any write-combined CPU access.
-            let obj_size = obj.size();
-            let vmap = obj.vmap()?;
-            if debug_enabled(DebugFlags::FillAllocations) {
-                for off in 0..obj_size {
-                    vmap.try_write8(0xde, off)?;
-                }
-            }
+        // Grow `backing_objects` capacity outside `self.mm`'s lock so direct reclaim can never
+        // re-enter while `drm_mm`'s mutex is held.
+        let need_cap = self.mm.with_inner(|inner| {
+            (inner.backing_objects.len() == inner.backing_objects.capacity())
+                .then(|| next_vec_capacity(inner.backing_objects.capacity()))
+        });
+        if let Some(next_cap) = need_cap {
+            let cap = next_cap.ok_or(ENOMEM)?;
+            let grown = KVec::with_capacity(cap, GFP_KERNEL)?;
+            let old = self
+                .mm
+                .with_inner(|inner| swap_in_grown_vec(&mut inner.backing_objects, grown));
+            drop(old);
+        }
+        if self.cpu_maps && guard_size > 0 {
+            self.guard_nodes.reserve(1, GFP_KERNEL)?;
         }
 
-        self.mm
-            .with_inner(|inner| inner.backing_objects.reserve(1, GFP_KERNEL))?;
-
         let mut new_top = new_top;
-        if self.cpu_maps {
-            let guard = guard_size;
-            if guard > 0 {
-                mod_dev_dbg!(
-                    self.dev,
-                    "HeapAllocator[{}]::add_block: Adding guard node {:#x}:{:#x}\n",
-                    &*self.name,
-                    new_top,
-                    guard
-                );
+        let mut has_guard = false;
+        if self.cpu_maps && guard_size > 0 {
+            mod_dev_dbg!(
+                self.dev,
+                "HeapAllocator[{}]::add_block: Adding guard node {:#x}:{:#x}\n",
+                &*self.name,
+                new_top,
+                guard_size
+            );
 
-                let inner = HeapAllocationInner {
-                    dev: self.dev.clone(),
-                    ptr: None,
-                    real_size: 0,
-                };
+            let inner = HeapAllocationInner {
+                dev: self.dev.clone(),
+                ptr: None,
+                real_size: 0,
+                tracked: false,
+            };
 
-                let node = match self.mm.reserve_node(inner, new_top, guard, 0) {
-                    Ok(a) => a,
-                    Err(a) => {
-                        dev_err!(
-                            self.dev.as_ref(),
-                            "HeapAllocator[{}]::add_block: Failed to reserve guard node {:#x}:{:#x}: {:?}\n",
-                            &*self.name,
-                            new_top,
-                            guard,
-                            a
-                        );
-                        return Err(EIO);
-                    }
-                };
+            let node = match self.mm.reserve_node(inner, new_top, guard_size, 0) {
+                Ok(a) => a,
+                Err(a) => {
+                    dev_err!(
+                        self.dev.as_ref(),
+                        "HeapAllocator[{}]::add_block: Failed to reserve guard node {:#x}:{:#x}: {:?}\n",
+                        &*self.name,
+                        new_top,
+                        guard_size,
+                        a
+                    );
+                    return Err(EIO);
+                }
+            };
 
-                self.guard_nodes.push(node, GFP_KERNEL)?;
+            self.guard_nodes
+                .push_within_capacity(node)
+                .expect("guard_nodes reserved above");
 
-                new_top += guard;
-            }
+            new_top += guard_size;
+            has_guard = true;
         }
         mod_dev_dbg!(
             &self.dev,
@@ -1097,8 +1268,16 @@ impl HeapAllocator {
         self.mm.with_inner(|inner| {
             inner
                 .backing_objects
-                .push((obj, mapping, gpu_ptr, charge), GFP_KERNEL)
-        })?;
+                .push_within_capacity(HeapBackingBlock {
+                    gpu_ptr,
+                    size: size_aligned,
+                    live_nodes: 0,
+                    has_guard,
+                    map_guard,
+                    storage: Some(storage),
+                })
+                .expect("backing_objects reserved above");
+        });
 
         self.top = new_top;
 
@@ -1111,26 +1290,6 @@ impl HeapAllocator {
         );
 
         Ok(())
-    }
-
-    /// Find the backing object index that backs a given GPU address.
-    fn find_obj(&mut self, addr: u64) -> Result<usize> {
-        self.mm.with_inner(|inner| {
-            inner
-                .backing_objects
-                .binary_search_by(|obj| {
-                    let start = obj.2;
-                    let end = obj.2 + obj.0.size() as u64;
-                    if start > addr {
-                        Ordering::Greater
-                    } else if end <= addr {
-                        Ordering::Less
-                    } else {
-                        Ordering::Equal
-                    }
-                })
-                .or(Err(ENOENT))
-        })
     }
 
     fn alloc_inner(&mut self, size: usize, align: usize) -> Result<HeapAllocation> {
@@ -1148,6 +1307,7 @@ impl HeapAllocator {
             dev: self.dev.clone(),
             ptr: None,
             real_size: size,
+            tracked: false,
         };
 
         let mut node = match self.mm.insert_node_generic(
@@ -1170,7 +1330,6 @@ impl HeapAllocator {
 
         self.mm.with_inner(|inner| inner.allocated += size);
 
-        let mut new_object = false;
         let start = node.start();
         let end = start + node.size();
         if end > self.top {
@@ -1185,44 +1344,79 @@ impl HeapAllocator {
             }
             let block_size = next_block_size(self.top, self.range.end, end, self.block_size)?;
             self.add_block(block_size)?;
-            new_object = true;
         }
         assert!(end <= self.top);
 
-        if self.cpu_maps {
-            mod_dev_dbg!(
-                self.dev,
-                "HeapAllocator[{}]::alloc: mapping to CPU\n",
-                &*self.name
-            );
-
-            let idx = if new_object {
-                None
-            } else {
-                Some(match self.find_obj(start) {
-                    Ok(a) => a,
-                    Err(_) => {
-                        dev_warn!(
-                            self.dev.as_ref(),
-                            "HeapAllocator[{}]::alloc: Failed to find object at {:#x}\n",
-                            &*self.name,
-                            start
-                        );
-                        return Err(EIO);
-                    }
+        let (first, last) = self
+            .mm
+            .with_inner(|inner| {
+                block_range_indices(&inner.backing_objects, start, end, |blk| {
+                    (blk.gpu_ptr, blk.gpu_ptr + blk.size as u64)
                 })
-            };
-            let (obj_start, obj_size, p) = self.mm.with_inner(|inner| -> Result<_> {
-                let idx = idx.unwrap_or(inner.backing_objects.len() - 1);
-                let obj = &mut inner.backing_objects[idx];
-                let p = obj.0.vmap()?.addr.cast::<u8>();
-                Ok((obj.2, obj.0.size(), p))
+            })
+            .ok_or_else(|| {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "HeapAllocator[{}]::alloc: Failed to find backing blocks for {:#x}..{:#x}\n",
+                    &*self.name,
+                    start,
+                    end
+                );
+                EIO
             })?;
-            assert!(obj_start <= start);
-            assert!(obj_start + obj_size as u64 >= end);
-            node.as_mut().inner_mut().ptr =
+
+        // Repopulate any interior block whose backing was previously trimmed while unused.
+        for idx in first..=last {
+            let missing = self.mm.with_inner(|inner| {
+                let blk = &inner.backing_objects[idx];
+                blk.storage
+                    .is_none()
+                    .then_some((blk.gpu_ptr, blk.size, blk.map_guard))
+            });
+            if let Some((gpu_ptr, blk_size, map_guard)) = missing {
+                let storage = self.alloc_backing_storage(gpu_ptr, blk_size, map_guard)?;
+                self.mm.with_inner(|inner| {
+                    inner.backing_objects[idx].storage = Some(storage);
+                });
+            }
+        }
+
+        let cpu_ptr = self.mm.with_inner(|inner| -> Result<Option<NonNull<u8>>> {
+            let cpu_ptr = if self.cpu_maps {
+                mod_dev_dbg!(
+                    self.dev,
+                    "HeapAllocator[{}]::alloc: mapping to CPU\n",
+                    &*self.name
+                );
+                assert_eq!(first, last);
+                let blk = &mut inner.backing_objects[first];
+                let obj_start = blk.gpu_ptr;
+                let obj_size = blk.size;
+                let storage = blk.storage.as_mut().ok_or(EIO)?;
+                let p = storage.obj.vmap()?.addr.cast::<u8>();
+                assert!(obj_start <= start);
+                assert!(obj_start + obj_size as u64 >= end);
                 // SAFETY: Per the asserts above, this offset is always within the allocation.
-                NonNull::new(unsafe { p.add((start - obj_start) as usize) });
+                NonNull::new(unsafe { p.add((start - obj_start) as usize) })
+            } else {
+                None
+            };
+
+            // Increment live_nodes only after every fallible operation has succeeded so
+            // `node.tracked = true` immediately below stays strictly paired with `drop_object`.
+            for blk in &mut inner.backing_objects[first..=last] {
+                blk.live_nodes += 1;
+            }
+            Ok(cpu_ptr)
+        })?;
+
+        {
+            let inner_mut = node.as_mut().inner_mut();
+            inner_mut.ptr = cpu_ptr;
+            inner_mut.tracked = true;
+        }
+
+        if self.cpu_maps {
             mod_dev_dbg!(
                 self.dev,
                 "HeapAllocator[{}]::alloc: CPU pointer = {:?}\n",
@@ -1317,6 +1511,86 @@ impl Allocator for HeapAllocator {
         });
         drop(stashed);
         self.garbage = None;
+    }
+
+    fn trim_unused_blocks(&mut self) -> usize {
+        const TRIM_BATCH: usize = 4;
+        let mut freed_bytes = 0usize;
+
+        loop {
+            let mut released: [Option<HeapBackingStorage>; TRIM_BATCH] =
+                [const { None }; TRIM_BATCH];
+            let mut released_len = 0usize;
+            let mut pop_guards = 0usize;
+            let mut new_top = self.top;
+            let mut more = false;
+
+            self.mm.with_inner(|inner| {
+                // Pop empty blocks from the tail, rolling back `top` and guard nodes.
+                while let Some(last) = inner.backing_objects.last() {
+                    if last.live_nodes != 0 {
+                        break;
+                    }
+                    if last.storage.is_some() && released_len == TRIM_BATCH {
+                        more = true;
+                        break;
+                    }
+                    let blk = inner.backing_objects.pop().unwrap();
+                    new_top = blk.gpu_ptr;
+                    if blk.has_guard {
+                        pop_guards += 1;
+                    }
+                    if let Some(storage) = blk.storage {
+                        freed_bytes = freed_bytes.saturating_add(blk.size);
+                        released[released_len] = Some(storage);
+                        released_len += 1;
+                    }
+                }
+
+                // Release backing storage of any remaining interior empty blocks; their VA
+                // records stay registered so future allocations can repopulate them lazily.
+                if !more {
+                    for blk in inner.backing_objects.iter_mut() {
+                        if blk.live_nodes == 0 && blk.storage.is_some() {
+                            if released_len == TRIM_BATCH {
+                                more = true;
+                                break;
+                            }
+                            if let Some(storage) = blk.storage.take() {
+                                freed_bytes = freed_bytes.saturating_add(blk.size);
+                                released[released_len] = Some(storage);
+                                released_len += 1;
+                            }
+                        }
+                    }
+                }
+            });
+
+            self.top = new_top;
+            for _ in 0..pop_guards {
+                let guard = self.guard_nodes.pop();
+                debug_assert!(guard.is_some());
+                drop(guard);
+            }
+            drop(released);
+
+            if !more {
+                break;
+            }
+        }
+
+        if freed_bytes != 0 {
+            cls_dev_dbg!(
+                MemStats,
+                &self.dev,
+                "{} Heap: trimmed {} bytes (top={:#x})\n",
+                &*self.name,
+                freed_bytes,
+                self.top
+            );
+        }
+
+        freed_bytes
     }
 }
 
@@ -1779,5 +2053,191 @@ mod tests {
         assert!(!block_map_guard(false, end - 4 * pg, end, 0x40));
         assert!(!block_map_guard(false, end - pg, end, 0x40));
         assert!(!block_map_guard(false, end, end, 0x40));
+    }
+
+    #[test]
+    fn test_block_range_indices_single_and_spanning() {
+        // Guard-separated blocks (cpu_maps == true): 512 KiB blocks with 32 KiB guard gaps.
+        let guarded = [(0x0u64, 0x8_0000u64), (0x8_8000, 0x10_8000), (0x11_0000, 0x19_0000)];
+        assert_eq!(
+            block_range_indices(&guarded, 0x0, 0x8000, |&b| b),
+            Some((0, 0))
+        );
+        assert_eq!(
+            block_range_indices(&guarded, 0x8_8000, 0x10_8000, |&b| b),
+            Some((1, 1))
+        );
+        assert_eq!(
+            block_range_indices(&guarded, 0x11_8000, 0x12_0000, |&b| b),
+            Some((2, 2))
+        );
+        // Inside guard gap or past end must return None.
+        assert_eq!(block_range_indices(&guarded, 0x8_0000, 0x8_8000, |&b| b), None);
+        assert_eq!(block_range_indices(&guarded, 0x18_8000, 0x19_8000, |&b| b), None);
+        assert_eq!(block_range_indices(&guarded, 0x0, 0x0, |&b| b), None);
+
+        // Contiguous blocks (cpu_maps == false): allocation can span multiple blocks.
+        let contig = [(0x0u64, 0x8_0000u64), (0x8_0000, 0x10_0000), (0x10_0000, 0x18_0000)];
+        assert_eq!(
+            block_range_indices(&contig, 0x4_0000, 0xc_0000, |&b| b),
+            Some((0, 1))
+        );
+        assert_eq!(
+            block_range_indices(&contig, 0x4_0000, 0x14_0000, |&b| b),
+            Some((0, 2))
+        );
+        assert_eq!(
+            block_range_indices(&contig, 0x8_0000, 0x10_0000, |&b| b),
+            Some((1, 1))
+        );
+        assert_eq!(block_range_indices(&contig, 0x4_0000, 0x19_0000, |&b| b), None);
+    }
+
+    #[test]
+    fn test_backing_block_live_node_tracking_with_drm_mm() -> Result {
+        struct Block {
+            gpu_ptr: u64,
+            size: usize,
+            live_nodes: usize,
+            has_backing: bool,
+        }
+
+        struct TrackInner {
+            blocks: KVec<Block>,
+        }
+
+        struct TrackNode {
+            tracked: bool,
+        }
+
+        impl mm::AllocInner<TrackNode> for TrackInner {
+            fn drop_object(
+                &mut self,
+                start: u64,
+                size: u64,
+                _color: usize,
+                obj: &mut TrackNode,
+            ) {
+                if obj.tracked {
+                    if let Some((first, last)) =
+                        block_range_indices(&self.blocks, start, start + size, |b| {
+                            (b.gpu_ptr, b.gpu_ptr + b.size as u64)
+                        })
+                    {
+                        for b in &mut self.blocks[first..=last] {
+                            assert!(b.live_nodes > 0);
+                            b.live_nodes -= 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut blocks = KVec::new();
+        blocks.push(
+            Block {
+                gpu_ptr: 0x0,
+                size: 0x8_0000,
+                live_nodes: 0,
+                has_backing: true,
+            },
+            GFP_KERNEL,
+        )?;
+        blocks.push(
+            Block {
+                gpu_ptr: 0x8_8000,
+                size: 0x8_0000,
+                live_nodes: 0,
+                has_backing: true,
+            },
+            GFP_KERNEL,
+        )?;
+
+        let mut mm = mm::Allocator::new(0, 0x20_0000, TrackInner { blocks })?;
+        let guard = mm.reserve_node(TrackNode { tracked: false }, 0x8_0000, 0x8000, 0)?;
+
+        let mut n0 = mm.insert_node_generic(
+            TrackNode { tracked: false },
+            0x8000,
+            0x8000,
+            0,
+            mm::InsertMode::Low,
+        )?;
+        let (s0, e0) = (n0.start(), n0.start() + n0.size());
+        mm.with_inner(|inner| {
+            let (f, l) = block_range_indices(&inner.blocks, s0, e0, |b| {
+                (b.gpu_ptr, b.gpu_ptr + b.size as u64)
+            })
+            .unwrap();
+            assert_eq!((f, l), (0, 0));
+            inner.blocks[0].live_nodes += 1;
+        });
+        n0.as_mut().inner_mut().tracked = true;
+
+        let n1 = mm.insert_node_generic(
+            TrackNode { tracked: false },
+            0x8000,
+            0x8000,
+            0,
+            mm::InsertMode::High,
+        )?;
+        let _ = n1.start();
+        drop(n1);
+        // Untracked node drop must not underflow or touch live_nodes.
+        mm.with_inner(|inner| {
+            assert_eq!(inner.blocks[0].live_nodes, 1);
+            assert_eq!(inner.blocks[1].live_nodes, 0);
+        });
+
+        // Reserve node in block 1 and release block 0 -> interior block 0 becomes trimmable.
+        let mut n2 = mm.reserve_node(TrackNode { tracked: false }, 0x8_8000, 0x8000, 0)?;
+        mm.with_inner(|inner| inner.blocks[1].live_nodes += 1);
+        n2.as_mut().inner_mut().tracked = true;
+
+        drop(n0);
+        mm.with_inner(|inner| {
+            assert_eq!(inner.blocks[0].live_nodes, 0);
+            assert_eq!(inner.blocks[1].live_nodes, 1);
+            inner.blocks[0].has_backing = false;
+        });
+
+        // Dropping block 1's node makes both blocks empty -> tail pops both back to empty.
+        drop(n2);
+        mm.with_inner(|inner| {
+            assert_eq!(inner.blocks[0].live_nodes, 0);
+            assert_eq!(inner.blocks[1].live_nodes, 0);
+            while inner.blocks.last().is_some_and(|b| b.live_nodes == 0) {
+                inner.blocks.pop();
+            }
+            assert!(inner.blocks.is_empty());
+        });
+
+        drop(guard);
+        Ok(())
+    }
+
+    #[test]
+    fn test_swap_in_grown_vec_preserves_order_without_lock_alloc() -> Result {
+        assert_eq!(next_vec_capacity(0), Some(4));
+        assert_eq!(next_vec_capacity(4), Some(8));
+        assert_eq!(next_vec_capacity(usize::MAX), None);
+
+        let mut vec = KVec::new();
+        let grown = KVec::with_capacity(next_vec_capacity(vec.capacity()).unwrap(), GFP_KERNEL)?;
+        let old = swap_in_grown_vec(&mut vec, grown);
+        drop(old);
+        assert_eq!(vec.capacity(), 4);
+        for i in 0..4usize {
+            assert!(vec.push_within_capacity(i).is_ok());
+        }
+        assert!(vec.push_within_capacity(4).is_err());
+
+        let grown2 = KVec::with_capacity(next_vec_capacity(vec.capacity()).unwrap(), GFP_KERNEL)?;
+        let old2 = swap_in_grown_vec(&mut vec, grown2);
+        drop(old2);
+        assert_eq!(vec.capacity(), 8);
+        assert!(vec.push_within_capacity(4).is_ok());
+        assert_eq!(vec.as_slice(), &[0, 1, 2, 3, 4]);
+        Ok(())
     }
 }

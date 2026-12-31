@@ -1254,7 +1254,7 @@ impl Firmware {
             }
             if let Some(t) = timed_out.as_mut() { self.fail_sksm_vm(&slots, t); }
         }
-        self.post_held_kills(true);
+        self.post_held_kills(HeldKillMode::Runtime);
         if let Some(t) = timed_out {
             self.report_sksm_timeout(&t);
             let action = self.sksm_wedge.lock().note_timeout(

@@ -787,7 +787,9 @@ impl SksmRenderGraph {
         let deferred = self.tvb_deferred.is_some_and(|t| now - t < TVB_GROWTH_RETRY);
         let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
         let admitted = (idle && mandatory)
-            || ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes));
+            || ddev.registration_data_with(|reg| {
+                reg.ledger.growth_fits(bytes) && reg.ledger.fits(bytes, shim::mem_headroom)
+            });
         let step = if mandatory { tvb_step(blocks, required, idle, deferred, admitted) } else {
             tvb_auto_step(blocks, required, idle, deferred, admitted)
         };
@@ -849,6 +851,10 @@ impl SksmRenderGraph {
     /// only a sweep outside a recovery may set.
     pub(crate) fn lets_firmware_stop(&self, was_killed: impl Fn(u64) -> bool) -> bool {
         self.held_until_stop || self.observe_kill_ack(was_killed)
+    }
+
+    pub(crate) fn kill_scheduled(&self) -> bool {
+        self.held_until_stop || self.kill_cookie != 0
     }
 
     pub(super) fn v26_counters_settled(&self) -> bool {
@@ -1735,8 +1741,28 @@ impl SksmRenderGraph {
     }
 }
 
+impl SksmRenderGraph {
+    pub(super) fn reclaimable_scratch_bytes(&self) -> u64 {
+        let mut bytes = self.bulk.as_ref().map_or(0, |b| b._charge.bytes());
+        if let Some(ref p) = self.plan_pool {
+            bytes = bytes.saturating_add(p.obj.mem().size() as u64);
+        }
+        if let Some(ref m) = self.mesh_storage {
+            bytes = bytes.saturating_add(m.mem().size() as u64);
+        }
+        bytes = bytes.saturating_add(self.targets.pinned_bytes());
+        if let Some(tg) = self.tvb_growth.try_lock() {
+            bytes = bytes.saturating_add(
+                (tg.grown as u64).saturating_mul(self.tvb_blk_bytes as u64),
+            );
+        }
+        bytes
+    }
+}
+
 impl PooledGraph for SksmRenderGraph {
     fn warm(&self) -> bool { self.bulk.is_some() }
+    fn warm_bytes(&self) -> u64 { self.bulk.as_ref().map_or(0, |b| b._charge.bytes()) }
     fn named_asid(&self) -> u32 { self.mapped_asid }
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }

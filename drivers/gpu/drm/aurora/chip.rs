@@ -45,11 +45,20 @@ pub(crate) const MAX_OPPS: usize = 32;
 /// `MAX_VM_COMPUTE_PIPES` (g16/hw.rs); a chip may allow fewer (`ChipSpec::vm_compute_pipes`).
 pub(crate) const CLASSIC_VM_COMPUTE_PIPES: usize = 2;
 
-const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
-const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
+pub(crate) const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
+pub(crate) const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const VM_END_39BIT: u64 = 0x0000_006f_ffff_8000;
+#[cfg(not(CONFIG_KUNIT = "y"))]
 const VM_END_39BIT: u64 = 0x0000_006f_ffff_8000;
 const VM_KERNEL_MIN_DEFAULT: u64 = 0x0000_0002_0000_0000;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const TTB1_BASE_42BIT: u64 = 0xffff_fc00_0000_0000;
+#[cfg(not(CONFIG_KUNIT = "y"))]
 const TTB1_BASE_42BIT: u64 = 0xffff_fc00_0000_0000;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
+#[cfg(not(CONFIG_KUNIT = "y"))]
 const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
 const HOST_VA_42BIT: u64 = 0xffff_fc20_0000_0000;
 const HOST_VA_39BIT: u64 = 0xffff_ffa0_0000_0000;
@@ -693,9 +702,7 @@ pub(crate) struct M5Board {
     /// state its performance controllers run the GPU at (stock `Board::relative_frequency`).
     pub(crate) rel_freq: [u32; 16],
     /// Whether a kick waits in firmware for other queues' kicks of its VM (`FwWaits`) rather
-    /// than on the host, for compute ones only where they declare a visible completion (stock
-    /// `Board::firmware_cross_waits`, g17/fw/m5/initdata.rs:3970-3982: J714, J716C and J813,
-    /// not J775D).
+    /// than on the host, for compute ones only where they declare a visible completion.
     pub(crate) firmware_cross_waits: bool,
     /// Whether the host encodings are the G17D ones measured on the M5 Ultra where they differ
     /// from J714's (stock `Board::g17d_forms`, g17/fw/m5/initdata.rs:3941).
@@ -1126,9 +1133,8 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     ],
     /* `relative_frequency(&J775D_GPU_PERF_STATES, J775D_PERF_FLOOR)` (initdata.rs:3056). */
     rel_freq: relative_frequency(&M5_STATE_MHZ, J775D_PERF_FLOOR),
-    /* Stock leaves the M5 Ultra's cross-queue waits on the host (`Board::firmware_cross_waits`
-     * is false for J775D, g17/fw/m5/initdata.rs:3970-3982). */
-    firmware_cross_waits: false,
+    /* Firmware cross-queue waits and compute visible completion are enabled on J775D. */
+    firmware_cross_waits: true,
     g17d_forms: true,
     j813_forms: false,
     hw_data_insert: true,
@@ -1548,9 +1554,12 @@ const _: () = {
     /* The M5 Pro's pools: 4 MiB blocks over a 4 GiB inventory (an 8 MiB directory). */
     assert!(M5_J714.block_bytes() == 0x40_0000 && M5_J714.dir_entries() == 0x10_0000);
     assert!(M5_J716C.block_bytes() == 0x80_0000 && M5_J716C.dir_entries() == 0x20_0000);
-    /* Both take other queues' waits in firmware (stock initdata.rs:3970-3982). */
-    assert!(M5_J714.firmware_cross_waits && M5_J716C.firmware_cross_waits);
-    assert!(!M5_J775D.firmware_cross_waits);
+    /* All T6050 boards take other queues' waits in firmware. */
+    assert!(
+        M5_J714.firmware_cross_waits
+            && M5_J716C.firmware_cross_waits
+            && M5_J775D.firmware_cross_waits
+    );
     /* At most `COMPUTE_CHANNELS_MAX` (stock g17/pairs.rs:37). */
     assert!(
         M5_J714.compute_channels == 3
@@ -1640,6 +1649,11 @@ impl ChipSpec {
 
     pub(crate) const fn with_sleep_prepare(mut self, sram: SleepSram) -> Self {
         self.sleep_stop = SleepStop::Prepare;
+        self.sleep_sram = Some(sram);
+        self
+    }
+
+    pub(crate) const fn with_sleep_sram(mut self, sram: SleepSram) -> Self {
         self.sleep_sram = Some(sram);
         self
     }
@@ -1941,6 +1955,15 @@ impl ChipSpec {
     /// (the M5 boards that take firmware cross-queue waits; g17/runtime/backend.rs:184-186).
     pub(crate) fn compute_visible_completion(&self) -> bool {
         self.m5.is_some_and(|board| board.firmware_cross_waits)
+    }
+
+    /// Whether compute packets accept `DRM_AURORA_COMPUTE_COST_*` placement hints
+    /// (`DRM_AURORA_FEAT_COMPUTE_PLACEMENT`). Kept off on two-die G17D where compute stays on
+    /// the primary channel.
+    pub(crate) fn compute_placement(&self) -> bool {
+        !self.is_classic()
+            && self.compute_visible_completion()
+            && !self.m5.is_some_and(|b| b.g17d_forms)
     }
 
     /// Whether renders participate in cross-queue firmware waits (both exporting fragment
@@ -2893,6 +2916,11 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &MMIO_PROFILE_G15C,
         &CLASSIC_LAYOUT_G15C,
     )
+    .with_sleep_sram(SleepSram {
+        offset: 0xd6_0000,
+        save_len: 0x2_0000,
+        restore_len: 0x1_4000,
+    })
     .with_render_beside_long_compute(),
     classic_42(
         "Apple G15D (M3 Ultra)",
