@@ -387,7 +387,7 @@ pub(crate) struct ClassicComputeLease {
     /// The QID that names the pipe, and stays taken for as long as the lease holds it.
     pub(crate) qid: u32,
     pub(crate) event_id: u32,
-    pub(crate) user_stamp_va: u64,
+    pub(crate) fw_stamp_va: u64,
     pub(crate) stamp_slot: Arc<StampSlot>,
     #[pin]
     pub(super) pipe: Mutex<Option<KBox<ClassicCompPipe>>>,
@@ -399,7 +399,7 @@ impl ClassicComputeLease {
     ) -> Result<Arc<Self>> {
         let pipe = fw.checkout_classic_comp_pipe(qid)?;
         let event_id = pipe.event_id;
-        let user_stamp_va = pipe.fw_scratch.gpu_va + CL_USER_STAMP_OFF as u64;
+        let fw_stamp_va = pipe.fw_scratch.gpu_va + CL_FW_STAMP_OFF as u64;
         let made = Arc::pin_init(
             StampSlot::new_with_base(qid, pipe.stamp_base, vm.status_page_ptr()), GFP_KERNEL,
         ).and_then(|stamp_slot| {
@@ -407,7 +407,7 @@ impl ClassicComputeLease {
                 pin_init!(Self {
                     qid,
                     event_id,
-                    user_stamp_va,
+                    fw_stamp_va,
                     stamp_slot,
                     pipe <- new_mutex!(None),
                 }),

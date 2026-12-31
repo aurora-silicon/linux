@@ -213,11 +213,35 @@ pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Optio
 }
 
 /// Whether a compute command's barrier on a Classic render also holds until firmware is done with
-/// the render's job, not only until its fragment stamp. The fragment stamp already covers what the
-/// render wrote, so only an InitBM holds, on the render waited for or on any in flight. The barrier
-/// from compute to render never holds on G15 outside an InitBM either.
+/// the render's job, not only until its fragment stamp. Classic 27.2 forbids using stamp-only
+/// (type 0) barriers in both cross-engine directions simultaneously; because compute->render
+/// barriers always hold on Class-2 compute queues, FS->compute can stay stamp-only outside InitBM.
 pub(crate) const fn classic_fs_compute_hold(producer_initbm: bool, initbm_live: bool) -> bool {
     producer_initbm || initbm_live
+}
+
+/// The previous compute's FW stamp to wait on with a same-pipe Hold barrier before emitting
+/// another Classic 27.2 compute command on the same pipe, if any. Class-2 compute queues run
+/// consecutive computes concurrently without an explicit barrier, and Classic 27.2 firmware
+/// can otherwise scan past unbarriered computes into a trailing `FS->C` barrier and stall
+/// without starting them. Matches `asahi/g15` by emitting the same-pipe Hold barrier only
+/// when no `FS->C` or cross-queue barrier already precedes this work item (avoiding back-to-back
+/// barriers carrying the same target stamp).
+pub(crate) const fn classic_compute_self_hold(
+    has_prior_render: bool,
+    has_cross_bar: bool,
+    comp_in_flight: bool,
+    registered: bool,
+    same_rgen: bool,
+    prev_target: u32,
+) -> Option<u32> {
+    if !has_prior_render && !has_cross_bar && comp_in_flight && registered && same_rgen
+        && prev_target != 0
+    {
+        Some(prev_target)
+    } else {
+        None
+    }
 }
 
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.

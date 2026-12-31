@@ -1654,7 +1654,7 @@ impl Vm {
         guard.as_ref().and_then(|st| {
             if st.pipe.submitted > 0 && st.stamp_slot.in_flight() > 0 {
                 Some((
-                    st.pipe.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64,
+                    st.pipe.rgraph.gpu_va + CL_R_FS_FW_STAMP_OFF as u64,
                     st.pipe.last_target,
                     st.pipe.fs_event_id,
                     st.last_render_had_initbm,
@@ -1673,7 +1673,7 @@ impl Vm {
             let live = st.pipe.submitted > 0 && st.stamp_slot.in_flight() > 0;
             let reached = st.pipe.last_target.wrapping_sub(target) < 0x8000_0000;
             (live && st.pipe.pair_id == pair_id && reached).then_some((
-                st.pipe.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64,
+                st.pipe.rgraph.gpu_va + CL_R_FS_FW_STAMP_OFF as u64,
                 target,
                 st.pipe.fs_event_id,
                 initbm,

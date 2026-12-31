@@ -120,6 +120,8 @@ impl Queue {
         }
         let comp_in_flight_n = self.stamp_slot.in_flight();
         let comp_in_flight = comp_in_flight_n > 0;
+        let prev_target = pipe.last_target;
+        let prev_rgen = pipe.last_rgen;
         let fw_times = if cmd.compute.sampler_heap != 0 || cmd.compute.sampler_count != 0 {
             FwTimes::None
         } else {
@@ -156,8 +158,8 @@ impl Queue {
         let seq_fw_va = cwork.gpu_va + cs_off as u64;
         let stamp_va = scratch.gpu_va + CL_USER_STAMP_OFF as u64;
         let qinfo_va = cached.gpu_va + CL_QINFO_OFF as u64;
-        let notifier_va = cached.gpu_va + (CL_NOTIFIER_OFF + 0x400) as u64;
-        let fw_stamp_va = cached.gpu_va + CL_FW_STAMP_OFF as u64;
+        let notifier_va = scratch.gpu_va + (CL_NOTIFIER_OFF + 0x400) as u64;
+        let fw_stamp_va = scratch.gpu_va + CL_FW_STAMP_OFF as u64;
         let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
         let comp_idx = self.fw.classic_next_compute_index();
         let is_first = !pipe.registered;
@@ -194,13 +196,13 @@ impl Queue {
         self.vm.mark_binding_published();
         let c_head_before = pipe.head;
         let mut c_head = c_head_before;
-        if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
+        if let Some((fs_fw_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
             let hold = classic_fs_compute_hold(fs_had_initbm, self.fw.classic_initbm_in_flight());
             // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
-                    cwork, cb_off, cached, CL_RING_OFF, &mut c_head,
-                    fs_user_stamp_va, fs_target, fs_ev, target_stamp, hold,
+                    cwork, cb_off, scratch, CL_RING_OFF, &mut c_head,
+                    fs_fw_stamp_va, fs_target, fs_ev, target_stamp, hold,
                 );
             }
         }
@@ -208,20 +210,37 @@ impl Queue {
         for slot in cross_pins.iter_mut() {
             let Some((pin, src, prod_fence)) = slot.take() else { continue; };
             let bar_off = cb_off + (usize::from(prior_render_bar.is_some()) + cross_bar_count) * 0x40;
-            let hold = is_g15_abi || self.fw.classic_initbm_in_flight();
+            // Class-2 compute queues run concurrently unless held by a Hold barrier on the
+            // producer compute's FW stamp.
             // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
-                    cwork, bar_off, cached, CL_RING_OFF, &mut c_head,
-                    pin.user_stamp_va(), src.ts as u32, pin.event_id(), target_stamp, hold,
+                    cwork, bar_off, scratch, CL_RING_OFF, &mut c_head,
+                    pin.fw_stamp_va(), src.ts as u32, pin.event_id(), target_stamp, true,
                 );
             }
             self.stamp_slot.set_producer(stamp_val, &prod_fence);
             self.stamp_slot.set_classic_pin(stamp_val, pin);
             cross_bar_count += 1;
         }
-        // The ring orders a wait for another queue's command on it, but its failure must still
-        // cancel this one.
+        if let Some(prev_stamp) = classic_compute_self_hold(
+            prior_render_bar.is_some(),
+            cross_bar_count != 0,
+            comp_in_flight,
+            !is_first,
+            prev_rgen == cur_rgen,
+            prev_target,
+        ) {
+            // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
+            unsafe {
+                push_classic_barrier(
+                    cwork, cb_off, scratch, CL_RING_OFF, &mut c_head,
+                    fw_stamp_va, prev_stamp, self.event_id, target_stamp, true,
+                );
+            }
+        }
+        // `self_hold` orders same-pipe commands in firmware, while producer tracking still ensures
+        // failure of another queue's command on the shared pipe cancels this one.
         if self.spec.shares_vm_compute_pipe() {
             if let Some(own) = fw_waits.own_fence(self.event_id) {
                 self.stamp_slot.set_producer(stamp_val, &own);
@@ -233,9 +252,9 @@ impl Queue {
         // Store rgen before vm_id (Release) so consumers loading vm_id (Acquire) see matching rgen.
         pipe.pin.rgen.store(cur_rgen, Ordering::Relaxed);
         pipe.pin.vm_id.store(self.vm.id, Ordering::Release);
-        // SAFETY: ring lies inside `fw_cached`, threshold and qstate inside `fw_scratch`.
+        // SAFETY: ring, threshold, and qstate all lie inside uncached `fw_scratch`.
         unsafe {
-            push_classic_ring(cached, CL_RING_OFF, &mut c_head, work_fw_va);
+            push_classic_ring(scratch, CL_RING_OFF, &mut c_head, work_fw_va);
             pipe.head = c_head;
             pipe.slot_head[cslot] = c_head;
             pipe.slot_used |= 1u64 << cslot;
@@ -330,7 +349,7 @@ impl Queue {
         let comp_in_flight = self.latest_compute(g).is_some();
         let comp_retired = if comp_in_flight { self.stamp_slot.retired_lockless() } else { 0 };
         let comp_pipe_info = self.classic_compute.as_ref().filter(|_| comp_in_flight)
-            .map(|c| (c.lease.user_stamp_va, g.own_compute.target(), c.lease.event_id));
+            .map(|c| (c.lease.fw_stamp_va, g.own_compute.target(), c.lease.event_id));
         let (mut rp_guard, prepared_rgen) = classic_render.ok_or(ENODEV)?;
         if room.is_none() || room2.is_none() { return Err(ENODEV); }
         let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
@@ -441,7 +460,7 @@ impl Queue {
             user_stamp: [
                 rbase + CL_R_TA_USER_STAMP_OFF as u64, rbase + CL_R_FS_USER_STAMP_OFF as u64,
             ],
-            fw_stamp: [rcbase + CL_R_TA_FW_STAMP_OFF as u64, rcbase + CL_R_FS_FW_STAMP_OFF as u64],
+            fw_stamp: [rbase + CL_R_TA_FW_STAMP_OFF as u64, rbase + CL_R_FS_FW_STAMP_OFF as u64],
             uma_mgr: acq.uma_mgr_fw,
             uma_aux: acq.uma_aux_fw,
             uma_gpu: acq.uma_gpu,
@@ -508,7 +527,7 @@ impl Queue {
             // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
             unsafe {
                 push_classic_barrier(
-                    rw, ta_bar_off, rgc, CL_R_TA_RING_OFF, &mut ta_head,
+                    rw, ta_bar_off, rg, CL_R_TA_RING_OFF, &mut ta_head,
                     rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp, initbm_live,
                 );
             }
@@ -524,7 +543,7 @@ impl Queue {
                 // SAFETY: `ta_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
                 unsafe {
                     push_classic_barrier(
-                        rw, ta_bar_off + 0x40, rgc, CL_R_TA_RING_OFF, &mut ta_head,
+                        rw, ta_bar_off + 0x40, rg, CL_R_TA_RING_OFF, &mut ta_head,
                         va, target, ev, target_stamp, true,
                     );
                 }
@@ -532,9 +551,9 @@ impl Queue {
             }
         }
         if acq.init_buffer {
-            // SAFETY: `CL_R_TA_RING_OFF` is a 256-entry ring inside `rgc`.
+            // SAFETY: `CL_R_TA_RING_OFF` is a 256-entry ring inside uncached `rg`.
             unsafe {
-                push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, acq.scene_fw + 0x300);
+                push_classic_ring(rg, CL_R_TA_RING_OFF, &mut ta_head, acq.scene_fw + 0x300);
             }
         }
         // InitBM orders all prior TAs and a wait for an FS those up to its render.
@@ -543,7 +562,7 @@ impl Queue {
             // SAFETY: `ta_bar_off + 0xc0 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
             unsafe {
                 push_classic_barrier(
-                    rw, ta_bar_off + 0x80, rgc, CL_R_TA_RING_OFF, &mut ta_head,
+                    rw, ta_bar_off + 0x80, rg, CL_R_TA_RING_OFF, &mut ta_head,
                     rrefs.fw_stamp[0], target, pipe.ta_event_id, target_stamp,
                     initbm_live,
                 );
@@ -551,19 +570,21 @@ impl Queue {
         }
         if let Some((va, target, ev, kick)) = ta_comp_bar {
             if kick > ta_waited_kick {
+                // On Class-2 compute queues, C->TA must use Hold (type 1) on the compute FW stamp
+                // (never both FS->C and C->TA as type 0; matches `asahi/g15`).
                 // SAFETY: `ta_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
                 unsafe {
                     push_classic_barrier(
-                        rw, ta_bar_off + 0x40, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                        va, target, ev, target_stamp, acq.init_buffer || initbm_live,
+                        rw, ta_bar_off + 0x40, rg, CL_R_TA_RING_OFF, &mut ta_head,
+                        va, target, ev, target_stamp, true,
                     );
                 }
                 ta_waited_kick = kick;
             }
         }
-        // SAFETY: `CL_R_TA_RING_OFF` lies in `rgc`; threshold & qstate lie inside `rg`.
+        // SAFETY: `CL_R_TA_RING_OFF`, threshold, and qstate all lie inside uncached `rg`.
         unsafe {
-            push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work);
+            push_classic_ring(rg, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work);
             pipe.ta_head = ta_head;
             core::ptr::write_volatile(
                 rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u64>(), stamp_val.to_le(),
@@ -583,8 +604,8 @@ impl Queue {
                 // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
                 unsafe {
                     push_classic_barrier(
-                        rw, fs_bar_off, rgc, CL_R_FS_RING_OFF, &mut fs_head,
-                        va, target, ev, target_stamp, acq.init_buffer || initbm_live,
+                        rw, fs_bar_off, rg, CL_R_FS_RING_OFF, &mut fs_head,
+                        va, target, ev, target_stamp, true,
                     );
                 }
             }
@@ -598,16 +619,16 @@ impl Queue {
             // SAFETY: `fs_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
             unsafe {
                 push_classic_barrier(
-                    rw, fs_bar_off + 0x40, rgc, CL_R_FS_RING_OFF, &mut fs_head,
+                    rw, fs_bar_off + 0x40, rg, CL_R_FS_RING_OFF, &mut fs_head,
                     rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp,
                     acq.init_buffer || initbm_live,
                 );
             }
         }
-        // SAFETY: `CL_R_FS_RING_OFF` lies in `rgc`; `CL_R_FS_QSTATE_OFF` lies in `rg`.
+        // SAFETY: `CL_R_FS_RING_OFF` and `CL_R_FS_QSTATE_OFF` both lie inside uncached `rg`.
         unsafe {
-            push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
-            push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, prefs.fs_work);
+            push_classic_ring(rg, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
+            push_classic_ring(rg, CL_R_FS_RING_OFF, &mut fs_head, prefs.fs_work);
             pipe.fs_head = fs_head;
             shim::dsb_sy();
             core::ptr::write_volatile(

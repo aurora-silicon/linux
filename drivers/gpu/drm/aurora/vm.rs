@@ -24,9 +24,9 @@ use crate::driver::AuroraDrmDevice;
 use crate::fence::{EngineTime, FwTimes, StampSlot, TsReaper, TsVmap};
 use crate::file::{FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicCompPipe, ClassicRenderPipe, Firmware, FwObj, ProgressWatch,
-    CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
-    CL_USER_STAMP_OFF,
+    ClassicCompPipe, ClassicRenderPipe, Firmware, FwObj, ProgressWatch, CL_FW_STAMP_OFF,
+    CL_R_FS_FW_STAMP_OFF, CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF,
+    CL_R_TA_USER_STAMP_OFF, CL_USER_STAMP_OFF,
 };
 use crate::gem::{self, AuroraBo};
 use crate::shim::{self, PinnedPages};
