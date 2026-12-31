@@ -1009,6 +1009,11 @@ static void apple_isp_pm_restart(struct apple_isp *isp)
  * matching post event (pm_post_nb.priority -1): until then the ANE refuses a
  * new endpoint.
  *
+ * Firmware that starts again (hw->fw_restart) stops here with its stream even
+ * without an ANE peer. Its power domains are left to runtime PM, and from
+ * device_prepare() on the PM core holds a reference: stopped in .suspend, the
+ * firmware would leave them on for the whole sleep.
+ *
  * A notifier that refuses the sleep gets the post event sent only to the
  * notifiers before it (pm_notifier_call_chain_robust()). When that refusal
  * came before pm_post_nb, this one restarts the stream. A slept ANE gets its
@@ -1020,7 +1025,7 @@ static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 			       void *unused)
 {
 	struct apple_isp *isp = container_of(nb, struct apple_isp, pm_nb);
-	bool ane;
+	bool stop;
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
@@ -1028,9 +1033,9 @@ static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 	case PM_RESTORE_PREPARE:
 		/* Wait for a stream that is starting: it may be the first to take the ANE. */
 		mutex_lock(&isp->video_lock);
-		ane = isp->ane;
+		stop = isp->ane || isp->hw->fw_restart;
 		mutex_unlock(&isp->video_lock);
-		if (ane)
+		if (stop)
 			apple_isp_pm_suspend_stream(isp);
 		apple_isp_firmware_flush(isp);
 		flush_delayed_work(&isp->fw_recover_work);

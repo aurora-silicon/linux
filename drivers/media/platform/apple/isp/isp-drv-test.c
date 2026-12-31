@@ -563,6 +563,43 @@ static void isp_test_pm_starting_stream(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp_test_suspends, 1);
 }
 
+/*
+ * Without an ANE peer, firmware that starts again must still stop before the
+ * PM core holds its runtime PM reference: otherwise its domains stay on.
+ */
+static void isp_test_pm_stream_without_ane(struct kunit *test)
+{
+	static const struct apple_isp_hw restart = {
+		.resident_fw = true, .fw_restart = true,
+	};
+	static const struct apple_isp_hw resident = { .resident_fw = true };
+	static const struct apple_isp_hw plain = {};
+	static const struct {
+		const char *name;
+		const struct apple_isp_hw *hw;
+		unsigned int suspends;
+	} runs[] = {
+		{ "starts again", &restart, 1 },
+		{ "resident", &resident, 0 },
+		{ "booted per stream", &plain, 0 },
+	};
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	mutex_init(&isp->video_lock);
+	apple_isp_firmware_init(isp);
+	kunit_activate_static_stub(test, apple_isp_pm_suspend_stream,
+				   isp_test_pm_suspend_stream);
+
+	for (unsigned int r = 0; r < ARRAY_SIZE(runs); r++) {
+		isp->hw = runs[r].hw;
+		isp_test_suspends = 0;
+		apple_isp_pm_notify(&isp->pm_nb, PM_SUSPEND_PREPARE, NULL);
+		KUNIT_EXPECT_EQ_MSG(test, isp_test_suspends, runs[r].suspends,
+				    "%s", runs[r].name);
+	}
+}
+
 struct isp_test_recover {
 	struct apple_isp isp;
 	unsigned int runs;
@@ -849,6 +886,7 @@ static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_pm_refused_sleep),
 	KUNIT_CASE(isp_test_pm_hibernation),
 	KUNIT_CASE(isp_test_pm_starting_stream),
+	KUNIT_CASE(isp_test_pm_stream_without_ane),
 	KUNIT_CASE(isp_test_pm_forced_stop),
 	KUNIT_CASE(isp_test_pm_async_resume),
 	KUNIT_CASE(isp_test_t8122_peer_doorbell),
