@@ -530,6 +530,11 @@ impl Control {
         )
     }
 
+    /// How many reports the firmware gathers for the users there are now.
+    fn gathered(&self) -> u32 {
+        self.stream.lock().batch(self.batch.load(Relaxed))
+    }
+
     fn stop_reports(&self) -> Result {
         self.stop_companions();
         self.set(PROP_INTERVAL, &0u32.to_le_bytes())
@@ -606,11 +611,17 @@ impl Control {
         if s.buffer_on {
             return Err(EBUSY);
         }
-        if self.rate_hz.xchg(hz, Relaxed) == hz || !s.active {
+        if self.rate_hz.load(Relaxed) == hz {
             return Ok(());
         }
+        if !s.active {
+            self.rate_hz.store(hz, Relaxed);
+            return Ok(());
+        }
+        // Until they stop, the reports come at the old rate.
         self.stop_reports()?;
         s.active = false;
+        self.rate_hz.store(hz, Relaxed);
         self.sync_locked(&mut s)
     }
 
@@ -1260,7 +1271,7 @@ unsafe fn batch_of(dev: *mut bindings::device) -> u32 {
         let indio_dev = kernel::container_of!(dev, bindings::iio_dev, dev);
         Arc::<State>::borrow((*indio_dev).priv_.cast())
     };
-    state.control.batch.load(Relaxed)
+    state.control.gathered()
 }
 
 /// # Safety
@@ -1880,7 +1891,7 @@ mod tests {
         gone: Arc<Atomic<bool>>,
         /// The batch interval last written.
         batch_us: Arc<Atomic<u32>>,
-        /// Starts are refused.
+        /// Starts and stops are refused.
         refuse: Arc<Atomic<bool>>,
     }
 
@@ -1901,7 +1912,7 @@ mod tests {
         fn epic_call(&self, _svc: &EPICService, _subtype: u16, msg: &[u8]) -> Result<u32> {
             match (le_u32(msg, 4), le_u32(msg, 8)) {
                 (Some(PROP_BATCH), Some(v)) => self.batch_us.store(v, Relaxed),
-                (Some(PROP_INTERVAL), Some(1..)) if self.refuse.load(Relaxed) => return Ok(1),
+                (Some(PROP_INTERVAL), Some(_)) if self.refuse.load(Relaxed) => return Ok(1),
                 _ => {}
             }
             Ok(0)
@@ -2206,6 +2217,7 @@ mod tests {
         with_accel(c"iio-aop-motion-start", |state, batch_us, _| {
             state.control.batch.store(BATCH_MAX, Relaxed);
             state.set_event(true)?;
+            assert_eq!(state.control.gathered(), 1);
             state.control.set_buffer(true)?;
             assert_eq!(batch_us.load(Relaxed), super::batch_us(1, 100));
             // The rate starts them again.
@@ -2218,6 +2230,23 @@ mod tests {
             state.control.batch.store(BATCH_MAX, Relaxed);
             state.control.set_buffer(true)?;
             assert_eq!(batch_us.load(Relaxed), super::batch_us(BATCH_MAX, 200));
+            assert_eq!(state.control.gathered(), BATCH_MAX);
+            Ok(())
+        })
+    }
+
+    /// A rate that can't be set leaves the old one, at which the reports go on.
+    #[test]
+    fn failed_stop_keeps_the_rate() -> Result {
+        with_accel(c"iio-aop-motion-rate", |state, _, refuse| {
+            state.set_event(true)?;
+            refuse.store(true, Relaxed);
+            assert!(state.control.set_rate(200).is_err());
+            assert_eq!(state.control.rate_hz.load(Relaxed), 100);
+            assert!(state.control.stream.lock().active);
+            refuse.store(false, Relaxed);
+            state.control.set_rate(200)?;
+            assert_eq!(state.control.rate_hz.load(Relaxed), 200);
             Ok(())
         })
     }
