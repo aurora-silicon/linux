@@ -2947,6 +2947,8 @@ impl Firmware {
         engine_behind: bool,
     ) -> Result<(RenderRefs, bool, Arc<super::pools::PbEpoch>, u64)> {
         let generation = job.vm.generation;
+        job.resources
+            .hib_reseed_pb(alloc_slot, self.pools.hib_generation())?;
         let mut a = job
             .resources
             .prepare_pb_in_flight(alloc_slot, draw, render_pipelined)?;

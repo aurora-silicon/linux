@@ -710,11 +710,14 @@ impl Shared {
         enabled?;
         raised?;
         // Before the first write. Nothing publishes in between: publication is closed.
-        match self.state.lock().as_deref() {
-            Some(firmware) => firmware.hib_check_idle()?,
+        let generation = match self.state.lock().as_deref_mut() {
+            Some(firmware) => {
+                firmware.hib_check_idle()?;
+                firmware.pools.hib_advance()
+            }
             None => return Err(ENODEV),
-        }
-        self.vms.hib_reseed()?;
+        };
+        self.vms.hib_reseed(generation)?;
         let mut state = self.state.lock();
         let firmware = state.as_deref_mut().ok_or(ENODEV)?;
         events.configure_telemetry(
