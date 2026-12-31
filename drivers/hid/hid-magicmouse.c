@@ -3805,6 +3805,7 @@ struct magicmouse_lifecycle_state {
 	unsigned int raw_request_calls;
 	bool fake_waveform;
 	unsigned int waveform_reads;
+	unsigned int output_reports;
 	size_t output_len;
 	u8 output_strength;
 	unsigned int stop_calls;
@@ -3923,6 +3924,7 @@ static int magicmouse_test_ll_raw_request(struct hid_device *hdev,
 		return 4;
 	}
 	if (st->fake_waveform && reqtype == HID_REQ_SET_REPORT) {
+		st->output_reports++;
 		st->output_len = len;
 		if (len >= 3)
 			st->output_strength = buf[2];
@@ -4305,6 +4307,9 @@ static void test_double_click_behind_busy_worker(struct kunit *test)
 static void test_silent_click(struct kunit *test)
 {
 	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_queue_test *ctx;
+	struct magicmouse_sc *msc;
+	bool saved_silent, saved_press;
 	const u16 press = HID_HP_WAVEFORMPRESS & HID_USAGE;
 	const u16 deep = APPLE_HP_WAVEFORMDEEPCLICK & HID_USAGE;
 	const u16 release = HID_HP_WAVEFORMRELEASE & HID_USAGE;
@@ -4312,6 +4317,15 @@ static void test_silent_click(struct kunit *test)
 
 	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
 					0, HID_TYPE_OTHER);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	msc = &ctx->msc;
+	msc->hdev = st->hdev;
+	msc->taptic_hdev = st->hdev;
+	msc->haptics = &ctx->haptics;
+	msc->haptics->mode = HID_HAPTIC_MODE_HOST;
+	mutex_init(&msc->haptics->auto_trigger_mutex);
+
 	st->fake_waveform = true;
 	st->output_strength = 42;
 	before = st->raw_request_calls;
@@ -4325,6 +4339,28 @@ static void test_silent_click(struct kunit *test)
 	st->fake_waveform = false;
 	st->raw_request_ret = -EIO;
 	KUNIT_EXPECT_EQ(test, magicmouse_silent_click(st->hdev, release, 17), -EIO);
+
+	/* Exercise the actual pulse loop, counting SETs rather than GETs. */
+	st->fake_waveform = true;
+	st->raw_request_ret = 0;
+	saved_silent = READ_ONCE(haptic_silent);
+	saved_press = READ_ONCE(haptic_press);
+	WRITE_ONCE(haptic_silent, true);
+	before = st->output_reports;
+	magicmouse_haptic_pulses(msc, press, false, 3);
+	magicmouse_haptic_pulses(msc, deep, true, 3);
+	KUNIT_EXPECT_EQ(test, st->output_reports, before);
+	magicmouse_haptic_pulses(msc, release, false, 3);
+	KUNIT_EXPECT_EQ(test, st->output_reports, before + 1);
+	KUNIT_EXPECT_EQ(test, st->output_len, 4U);
+	KUNIT_EXPECT_EQ(test, st->output_strength, 0);
+
+	/* Disabling silence restores ordinary playback. */
+	WRITE_ONCE(haptic_silent, false);
+	magicmouse_haptic_pulses(msc, press, false, 1);
+	KUNIT_EXPECT_EQ(test, st->output_reports, before + 2);
+	WRITE_ONCE(haptic_silent, saved_silent);
+	WRITE_ONCE(haptic_press, saved_press);
 }
 
 static void test_waveform_cache_after_failed_read(struct kunit *test)
