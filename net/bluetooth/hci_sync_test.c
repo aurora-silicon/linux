@@ -17,6 +17,8 @@ struct hci_sync_kunit_priv {
 	struct sk_buff *send_rsp;
 	struct completion *send_entered;
 	bool complete_on_send;
+	unsigned int create_conn_calls;
+	int connect_status;
 };
 
 static int hci_sync_kunit_open(struct hci_dev *hdev)
@@ -40,6 +42,8 @@ static int hci_sync_kunit_send(struct hci_dev *hdev, struct sk_buff *skb)
 	struct hci_sync_kunit_priv *priv = hci_get_drvdata(hdev);
 	u16 opcode = hci_skb_opcode(skb);
 
+	if (opcode == HCI_OP_CREATE_CONN)
+		priv->create_conn_calls++;
 	if (priv->send_entered)
 		complete(priv->send_entered);
 	if (priv->complete_on_send)
@@ -540,6 +544,79 @@ static void hci_cmd_sync_cancel_serialization_test(struct kunit *test)
 	kfree_skb(rsp_skb);
 }
 
+static void hci_sync_kunit_connect_cfm(struct hci_conn *conn, u8 status)
+{
+	struct hci_sync_kunit_priv *priv = hci_get_drvdata(conn->hdev);
+
+	priv->connect_status = status;
+}
+
+static int hci_sync_kunit_connect_acl(struct hci_dev *hdev, u16 timeout)
+{
+	bdaddr_t dst = { { 6, 5, 4, 3, 2, 1 } };
+	struct hci_conn *conn;
+
+	hci_dev_lock(hdev);
+	conn = hci_connect_acl(hdev, &dst, BT_SECURITY_LOW, HCI_AT_NO_BONDING,
+			       CONN_REASON_L2CAP_CHAN, timeout);
+	if (!IS_ERR(conn))
+		conn->connect_cfm_cb = hci_sync_kunit_connect_cfm;
+	hci_dev_unlock(hdev);
+
+	return PTR_ERR_OR_ZERO(conn);
+}
+
+/*
+ * User space still runs between PM_SUSPEND_PREPARE and the freezer, and again
+ * between the thaw and PM_POST_SUSPEND. A connection it asks for in there must
+ * fail without a page: the page holds req_lock until the device answers or the
+ * attempt times out, and hci_resume_dev() waits for that lock.
+ */
+static void hci_connect_acl_while_suspended_test(struct kunit *test)
+{
+	DECLARE_COMPLETION_ONSTACK(sent);
+	struct hci_sync_kunit_priv *priv;
+	struct hci_dev *hdev = hci_sync_kunit_alloc_dev(test, &priv);
+	unsigned long start, resume_time;
+
+	hci_sync_kunit_mark_up(hdev);
+	hci_dev_set_flag(hdev, HCI_BREDR_ENABLED);
+	hdev->acl_mtu = 1021;
+	priv->send_entered = &sent;
+	priv->connect_status = -1;
+
+	KUNIT_ASSERT_EQ(test, hci_suspend_dev(hdev), 0);
+	KUNIT_ASSERT_TRUE(test, hdev->suspended);
+
+	/* The device does not answer: nothing completes the command. */
+	KUNIT_ASSERT_EQ(test, hci_sync_kunit_connect_acl(hdev, 2 * HZ), 0);
+	if (!wait_for_completion_timeout(&sent, HZ / 5))
+		flush_work(&hdev->cmd_sync_work);
+
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test, hci_resume_dev(hdev), 0);
+	resume_time = jiffies - start;
+
+	KUNIT_EXPECT_FALSE(test, hdev->suspended);
+	KUNIT_EXPECT_LT(test, resume_time, (unsigned long)HZ);
+	KUNIT_EXPECT_EQ(test, priv->create_conn_calls, 0U);
+	KUNIT_EXPECT_EQ(test, priv->connect_status, HCI_ERROR_LOCAL_HOST_TERM);
+	KUNIT_EXPECT_EQ(test, hci_conn_count(hdev), 0U);
+
+	/* After the resume the same connection is tried again. */
+	flush_work(&hdev->cmd_sync_work);
+	priv->create_conn_calls = 0;
+	KUNIT_EXPECT_EQ(test, hci_sync_kunit_connect_acl(hdev, HZ / 10), 0);
+	flush_work(&hdev->cmd_sync_work);
+	KUNIT_EXPECT_EQ(test, priv->create_conn_calls, 1U);
+
+	hci_dev_lock(hdev);
+	hci_conn_hash_flush(hdev);
+	hci_dev_unlock(hdev);
+	flush_workqueue(hdev->workqueue);
+	priv->send_entered = NULL;
+}
+
 static struct kunit_case hci_sync_test_cases[] = {
 	KUNIT_CASE(hci_dev_close_sync_clears_suspend_state_test),
 	KUNIT_CASE(hci_reset_dev_sync_open_failure_clears_suspend_state_test),
@@ -548,6 +625,7 @@ static struct kunit_case hci_sync_test_cases[] = {
 	KUNIT_CASE(hci_cmd_sync_no_cross_delivery_on_lock_contention_test),
 	KUNIT_CASE(hci_cmd_sync_eintr_cleanup_test),
 	KUNIT_CASE(hci_cmd_sync_cancel_serialization_test),
+	KUNIT_CASE(hci_connect_acl_while_suspended_test),
 	{}
 };
 
