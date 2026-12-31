@@ -60,7 +60,8 @@ static void test_log(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; }
     votes += definition(pmp, 'enum pmp_power_kind {') + ';\n'
     votes += definition(pmp, 'struct pmp_power_vote {') + ';\n'
     for function in ('static void pmp_vote_fail(', 'static void pmp_vote_send_failed(',
-                     'static int pmp_vote_begin(', 'static int pmp_vote_begin_release(',
+                     'static int pmp_vote_begin(', 'static int pmp_vote_begin_again(',
+                     'static int pmp_vote_begin_release(',
                      'static int pmp_vote_check_release(', 'static int pmp_vote_finish_release(',
                      'static int pmp_vote_check(', 'static int pmp_vote_finish(',
                      'static void pmp_vote_reply('):
@@ -113,6 +114,25 @@ int main(void) {
     pmp_vote_reply(&s, PMP_ENDPOINT, PMP_POWER_REPLY);
     assert(pmp_vote_check(&s, PMP_POWER_DISP) == 0);
     assert(pmp_vote_begin(&s, PMP_POWER_AGX) == -EPROTO);
+
+    /* A PMP that started anew gets a held vote again. A refused request keeps what is held. */
+    s = (struct pmp_power_vote){0};
+    assert(pmp_vote_begin_again(&s, PMP_POWER_AGX) == 1); /* not held before */
+    pmp_vote_reply(&s, PMP_ENDPOINT, PMP_POWER_REPLY);
+    assert(pmp_vote_begin(&s, PMP_POWER_AGX) == 0);
+    assert(pmp_vote_begin_again(&s, PMP_POWER_AGX) == 1);
+    assert(!s.held[PMP_POWER_AGX] && s.pending == PMP_POWER_AGX);
+    pmp_vote_reply(&s, PMP_ENDPOINT, PMP_POWER_REPLY);
+    assert(pmp_vote_finish(&s, PMP_POWER_AGX) == 0);
+    assert(pmp_vote_begin(&s, PMP_POWER_DISP) == 1);
+    assert(pmp_vote_begin_again(&s, PMP_POWER_AGX) == -EBUSY);
+    assert(s.held[PMP_POWER_AGX] && s.pending == PMP_POWER_DISP);
+    pmp_vote_fail(&s, -EIO);
+    assert(pmp_vote_begin_again(&s, PMP_POWER_AGX) == -EIO);
+    assert(s.held[PMP_POWER_AGX]);
+    s.provider_error = -EHOSTDOWN;
+    assert(pmp_vote_begin_again(&s, PMP_POWER_AGX) == -EHOSTDOWN);
+    assert(s.held[PMP_POWER_AGX]);
 
     /* The DCP releases DISP while its domains are down and takes it again. */
     s = (struct pmp_power_vote){0};
