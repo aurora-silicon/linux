@@ -416,6 +416,11 @@ struct avd_ctx {
 	unsigned int hw_errors;
 	/* Too many hardware errors: fail every frame until streaming restarts. */
 	bool broken;
+	/*
+	 * A frame was refused before it reached the decoder. Set under
+	 * queue_mutex, for the codec to note and clear with the next frame.
+	 */
+	bool frame_refused;
 	bool session_started;
 	u64 session_generation;
 	enum avd_frame_dep next_dep;
