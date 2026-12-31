@@ -360,6 +360,12 @@ static int pm_runtime_resume_and_get(struct device *dev)
 	return 0;
 }
 
+/* Used by drivers before sessions tracked their reference (--ref). */
+static void pm_runtime_get_noresume(struct device *dev)
+{
+	dev->refs++;
+}
+
 static void v4l2_m2m_suspend(void *dev)
 {
 	suspends++;
