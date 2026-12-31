@@ -1390,8 +1390,11 @@ static int tas2764_hwmon_is_fault(struct tas2764_priv *tas2764, long *result)
 		*result = true;
 		return 0;
 	}
+	if (ret)
+		return ret;
 
-	return ret;
+	*result = false;
+	return 0;
 }
 
 static umode_t tas2764_hwmon_is_visible(const void *data,
@@ -2202,6 +2205,7 @@ MODULE_LICENSE("GPL v2");
 #if IS_ENABLED(CONFIG_SND_SOC_TAS2764_KUNIT_TEST)
 #include "tas2764-bop-test.h"
 #include "tas2764-bclk-ratio-test.h"
+#include "tas2764-hwmon-test.h"
 #include "tas2764-mute-test.h"
 #include "tas2764-pm-test.h"
 #endif
