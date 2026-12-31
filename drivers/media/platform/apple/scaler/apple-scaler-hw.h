@@ -22,6 +22,16 @@
 #define ASC_CSC_COEF(row, col)		(0x3814 + 4 * (3 * (row) + (col)))
 #define ASC_CSC_POST_OFFSET(i)		(0x3838 + 4 * (i))
 
+/* Rotation and mirroring control (direct-MMIO engines). */
+#define ASC_FLIP_ROTATE			0x00380
+#define   ASC_FLIP_ROTATE_ROT_MASK	GENMASK(1, 0)
+#define   ASC_FLIP_ROTATE_ROT_0		0
+#define   ASC_FLIP_ROTATE_ROT_90	1
+#define   ASC_FLIP_ROTATE_ROT_180	2
+#define   ASC_FLIP_ROTATE_ROT_270	3
+#define   ASC_FLIP_ROTATE_VFLIP		BIT(2)
+#define   ASC_FLIP_ROTATE_HFLIP		BIT(3)
+
 /* Matrix coefficients are signed Q3.12. */
 #define ASC_CSC_COEF_SHIFT		12
 /* Offsets are signed fractions of full scale: 1.0 = 1 << 24, 26-bit field. */
@@ -184,6 +194,9 @@ struct asc_image {
  * @dst: image written
  * @csc: colour conversion, or NULL to pass components through
  * @transform_id: tag the engine carries for this job
+ * @rotate: clockwise rotation in degrees: 0, 90, 180 or 270
+ * @hflip: mirror the result left to right, after the rotation
+ * @vflip: mirror the result top to bottom, after the rotation
  * @msr10: the engine uses the MSR10 32-bit DMA address register layout
  * @msr20: the engine has the MSR20-generation control block
  */
@@ -192,11 +205,30 @@ struct asc_job {
 	struct asc_image dst;
 	const struct asc_csc *csc;
 	u32 transform_id;
+	u16 rotate;
+	bool hflip, vflip;
 	bool msr10;	/* engine uses the MSR10 32-bit DMA address register layout */
 	bool msr20;	/* engine has the MSR20-generation control block */
 };
 
 int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max);
+
+static inline bool asc_rotate_quarter(u16 rotate)
+{
+	return rotate == 90 || rotate == 270;
+}
+
+/* Source active dimensions as the scaler sees them, after quarter-turn rotation. */
+static inline void asc_job_src_dims(const struct asc_job *job, u32 *w, u32 *h)
+{
+	if (asc_rotate_quarter(job->rotate)) {
+		*w = job->src.height;
+		*h = job->src.width;
+	} else {
+		*w = job->src.width;
+		*h = job->src.height;
+	}
+}
 
 /* Can one axis go from @in to @out pixels? */
 static inline bool asc_scale_ok(u32 in, u32 out)
@@ -207,7 +239,10 @@ static inline bool asc_scale_ok(u32 in, u32 out)
 
 static inline bool asc_job_scaled(const struct asc_job *job)
 {
-	return job->src.width != job->dst.width || job->src.height != job->dst.height;
+	u32 sw, sh;
+
+	asc_job_src_dims(job, &sw, &sh);
+	return sw != job->dst.width || sh != job->dst.height;
 }
 
 const struct asc_format *asc_find_format(u32 fourcc);
@@ -292,8 +327,10 @@ struct delayed_work *asc_kunit_watchdog(struct apple_scaler *asc);
 void asc_kunit_device_run(struct apple_scaler_ctx *ctx);
 irqreturn_t asc_kunit_irq(struct apple_scaler *asc);
 void asc_kunit_run_watchdog(struct apple_scaler *asc);
+struct v4l2_ctrl_handler *asc_kunit_init_ctrls(struct apple_scaler_ctx *ctx);
 struct v4l2_ctrl_handler *asc_kunit_init_msr23_ctx(struct apple_scaler_ctx *ctx);
 void asc_kunit_free_ctrls(struct apple_scaler_ctx *ctx);
+const struct asc_reg *asc_kunit_writes(struct apple_scaler *asc);
 int asc_kunit_msr23_prepare_job(struct apple_scaler_ctx *ctx,
 				struct media_request *req,
 				struct msr23_job *job);
