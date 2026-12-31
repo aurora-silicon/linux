@@ -2870,7 +2870,9 @@ static void apple_dart_flush_writer_put(struct apple_dart *dart, int gate, bool 
 /*
  * @retire, for a flush whose caller frees what was unmapped: a DART that fails
  * to publish or invalidate has its streams stopped, or is stuck. See
- * apple_dart_retire_check().
+ * apple_dart_retire_check(). When @retire is set, @skip_wake is ignored so a
+ * runtime-suspended GL2-mediated DART is woken and invalidated before freed
+ * pages return to the allocator.
  */
 static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 					   bool range, u64 first, u64 last,
@@ -2931,22 +2933,22 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 			err = err ?: ret;
 			continue;
 		}
-		if (skip_wake && apple_gl2_dma_dart_active() &&
+		if (!retire && skip_wake && apple_gl2_dma_dart_active() &&
 		    !stream.dart->gl2_unmediated) {
 			ret = pm_runtime_get_if_active(stream.dart->dev);
 			if (ret == 0 && READ_ONCE(stream.dart->gl2_translation_off)) {
 				/*
-				 * Leave the DART runtime-suspended only when
-				 * translation was confirmed stopped on suspend;
-				 * the GL2 monitor keeps displaced frames pinned
-				 * until the DART next resumes or a quarantine-
-				 * full unmap wakes it explicitly.
+				 * Leave the DART runtime-suspended only for
+				 * non-retiring flushes when translation was
+				 * confirmed stopped on suspend. Retiring
+				 * unmaps must wake the DART and invalidate
+				 * before Linux frees pages back to the buddy
+				 * allocator; otherwise displaced leaves stay
+				 * pinned in the GL2 monitor's tlbi_pins[] and
+				 * later RETYPE fails with -EBUSY.
 				 */
 				WRITE_ONCE(stream.dart->gl2_tlbi_pending, true);
-				apple_dart_sleep_writer_put(stream.dart, gate);
-				spin_lock_irqsave(&stream.dart->managed_lock, flags);
-				stream.dart->display_writers--;
-				spin_unlock_irqrestore(&stream.dart->managed_lock, flags);
+				apple_dart_flush_writer_put(stream.dart, gate, false);
 				continue;
 			}
 			ret = ret <= 0 ? pm_runtime_resume_and_get(stream.dart->dev) : 0;
@@ -3028,7 +3030,8 @@ static void apple_dart_flush_iotlb_all(struct iommu_domain *domain)
 
 	apple_dart_v27_domain_hold(dart_domain);
 	(void)apple_dart_domain_flush_tlb_range(dart_domain, false, 0, 0,
-						retiring ? &retire : NULL, true);
+						retiring ? &retire : NULL,
+						!retiring);
 	apple_dart_v27_domain_drop(dart_domain);
 	apple_dart_retire_check(dart_domain, &retire);
 }
@@ -3041,7 +3044,8 @@ static void apple_dart_iotlb_sync(struct iommu_domain *domain,
 
 	apple_dart_v27_domain_hold(dart_domain);
 	(void)apple_dart_domain_flush_tlb_range(dart_domain, gather->start <= gather->end,
-						gather->start, gather->end, &retire, true);
+						gather->start, gather->end,
+						&retire, false);
 	apple_dart_v27_domain_drop(dart_domain);
 	apple_dart_retire_check(dart_domain, &retire);
 }
@@ -9680,8 +9684,9 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	apple_dart_save_state(dart);
 	/*
 	 * On normal runtime suspend of a mediated DART, stop every stream and
-	 * flush before marking translation off so unmaps may safely defer TLBI
-	 * even if a sibling holds the shared PMGR power domain powered on.
+	 * flush before marking translation off so non-retiring flushes may
+	 * safely defer TLBI even if a sibling holds the shared PMGR power
+	 * domain powered on.
 	 */
 	if (apple_gl2_dma_dart_active() && !dart->gl2_unmediated &&
 	    !dart->locked && pm_suspend_target_state == PM_SUSPEND_ON) {
