@@ -179,6 +179,7 @@ const fn rtkit_ops(flags: u32) -> bindings::apple_rtkit_ops {
         recv_message: Some(rtkit_recv_cb),
         recv_message_timed: None,
         recv_message_early: Some(rtkit_recv_early_cb),
+        polled_ack: None,
         shmem_setup: Some(rtkit_shmem_setup_cb),
         shmem_setup_ep: None,
         shmem_destroy: Some(rtkit_shmem_destroy_cb),
