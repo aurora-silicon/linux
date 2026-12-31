@@ -13,6 +13,7 @@
 #include "avd.h"
 #include "avd-h264-params.h"
 #include "avd-h264-parse.h"
+#include "avd-inst.h"
 
 struct avd_slice_data_case {
 	const char *desc;
@@ -1666,6 +1667,48 @@ static void avd_h264_slice_validation_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, res.allow_normal_cabac_header);
 }
 
+static void avd_h264_dblk_inst_test(struct kunit *test)
+{
+	struct v4l2_ctrl_h264_slice_params sl = {};
+	u32 inst;
+
+	/* idc=1 disables deblocking even if stale beta/alpha offsets are negative. */
+	sl.disable_deblocking_filter_idc = 1;
+	for (s8 off = -6; off <= 6; off++) {
+		sl.slice_beta_offset_div2 = off;
+		sl.slice_alpha_c0_offset_div2 = off;
+		inst = avd_h264_dblk_inst(&sl);
+		KUNIT_EXPECT_EQ(test, inst & GENMASK(31, 20), (u32)AVD_OP_DBLK);
+		KUNIT_EXPECT_EQ_MSG(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U,
+				    "idc=1 beta=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U,
+				    "idc=1 beta=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 8) & 0xf, (u32)(off & 0xf),
+				    "idc=1 alpha=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 12) & 0xf, (u32)(off & 0xf),
+				    "idc=1 beta=%d", off);
+	}
+
+	/* idc=0 enables full deblocking; idc=2 enables deblocking within slice only. */
+	for (s8 off = -6; off <= 6; off++) {
+		sl.disable_deblocking_filter_idc = 0;
+		sl.slice_beta_offset_div2 = off;
+		sl.slice_alpha_c0_offset_div2 = -off;
+		inst = avd_h264_dblk_inst(&sl);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 8) & 0xf,
+				    (u32)((-off) & 0xf), "idc=0 alpha=%d", -off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 12) & 0xf,
+				    (u32)(off & 0xf), "idc=0 beta=%d", off);
+
+		sl.disable_deblocking_filter_idc = 2;
+		inst = avd_h264_dblk_inst(&sl);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U);
+		KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U);
+	}
+}
+
 static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_scaling_flat_test),
 	KUNIT_CASE_PARAM(avd_slice_data_test, avd_slice_data_gen_params),
@@ -1687,6 +1730,7 @@ static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_slice_hdr_real_annexb_test),
 	KUNIT_CASE(avd_h264_bank_ownership_test),
 	KUNIT_CASE(avd_h264_slice_validation_test),
+	KUNIT_CASE(avd_h264_dblk_inst_test),
 	{}
 };
 
