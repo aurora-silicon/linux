@@ -119,6 +119,7 @@ static void facts(void)
 	dev.text_crc = AVE_FW_TEXT_CRC_T8103_22G74;
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(dev.layout == &ave_layout_6070_11_1);
+	assert(ave_layout_6070_11_1.max_sessions == AVE_MAX_SESSIONS);
 	assert(ave_fw_check_build(&dev) == 0);
 	assert(!ave_layout_for_crc(AVE_FW_TEXT_CRC_T8103_22G74 ^ 1));
 	for (unsigned int codec = 1; codec <= 2; codec++) {

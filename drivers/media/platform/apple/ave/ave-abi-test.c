@@ -1493,6 +1493,8 @@ static void ave_6070_variants(struct kunit *test)
 	KUNIT_EXPECT_LE(
 		test, t->process_offset + AVE_IPC_PROC_BUFS * t->process_bytes,
 		t->smalloc_offset);
+	KUNIT_EXPECT_EQ(test, ave_layout_6070_11_1.max_sessions,
+			(u8)AVE_MAX_SESSIONS);
 	KUNIT_EXPECT_LE(test, t->smalloc_offset + t->smalloc_bytes,
 			t->ipc_bytes);
 	KUNIT_EXPECT_LE(test, t->smalloc_bytes,
