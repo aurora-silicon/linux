@@ -9,6 +9,7 @@
  * values the engine is driven with for those layouts.
  */
 #include <linux/array_size.h>
+#include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/export.h>
@@ -696,13 +697,19 @@ static void asc_emit_axis(struct asc_emit *e, const struct asc_job *job, bool ho
 {
 	u32 base = horizontal ? 0x2000 : 0x1000;
 	unsigned int taps = horizontal ? 15 : 9, t, s;
-	u32 in = horizontal ? job->src.width : job->src.height;
-	u32 out = horizontal ? job->dst.width : job->dst.height;
+	u32 sw, sh;
+	u32 in, out;
 	u32 flags = job->src.fmt->yuv && job->src.fmt->hsub > 1 ? BIT(1) : 0;
-	u32 step = asc_scale_ratio(in, out), inv = asc_scale_ratio(out, in);
+	u32 step, inv;
 	const struct asc_filter *f = NULL;
 	bool sub_to_sub = flags && job->dst.fmt->yuv && job->dst.fmt->hsub > 1;
 	s32 init = 0, cinit;
+
+	asc_job_src_dims(job, &sw, &sh);
+	in = horizontal ? sw : sh;
+	out = horizontal ? job->dst.width : job->dst.height;
+	step = asc_scale_ratio(in, out);
+	inv = asc_scale_ratio(out, in);
 
 	if (in != out) {
 		f = asc_filter_for(step);
@@ -779,13 +786,43 @@ static void asc_emit_csc(struct asc_emit *e, const struct asc_csc *csc)
 /* Control words the engine is driven with for every job on macOS. */
 static const struct asc_reg asc_job_fixed[] = {
 	{ 0x000e4, 0x00000000 }, { 0x000e8, 0x00000038 }, { 0x00124, 0x00000000 },
-	{ 0x00380, 0x00000000 }, { 0x03000, 0x00000000 }, { 0x07418, 0xffffffff },
+	{ 0x03000, 0x00000000 }, { 0x07418, 0xffffffff },
 	{ 0x16000, 0x00000000 }, { 0x16004, 0x244024c0 }, { 0x16080, 0x00000000 },
 	{ 0x16084, 0x0b710367 }, { 0x16088, 0x00000128 }, { 0x16504, 0x02000500 },
 	{ 0x16508, 0x00003200 }, { 0x1651c, 0x00851400 }, { 0x16534, 0x00000008 },
 	{ 0x16568, 0x00250500 }, { 0x16588, 0x00496513 }, { 0x16600, 0x00000015 },
 	{ 0x16800, 0x00000000 }, { 0x25080, 0x00000000 },
 };
+
+/*
+ * Orientation control at ASC_FLIP_ROTATE (0x380): bits 1:0 encode clockwise
+ * quarter turns (0, 90, 180, 270), bit 2 mirrors top-to-bottom, and bit 3
+ * mirrors left-to-right. Reduce every (rotate, hflip, vflip) combination to
+ * its canonical D4 representation (clockwise rotation followed by mirroring
+ * the rotated picture).
+ */
+static u32 asc_job_orient(const struct asc_job *job)
+{
+	unsigned int rot = job->rotate / 90;
+	bool h = job->hflip, v = job->vflip;
+
+	if (h && v) {
+		rot = (rot + 2) & 3;
+		h = false;
+		v = false;
+	}
+	if (rot == 2 && (h || v)) {
+		rot = 0;
+		swap(h, v);
+	}
+	if (rot == 3 && (h || v)) {
+		rot = 1;
+		swap(h, v);
+	}
+	return FIELD_PREP(ASC_FLIP_ROTATE_ROT_MASK, rot) |
+	       (v ? ASC_FLIP_ROTATE_VFLIP : 0) |
+	       (h ? ASC_FLIP_ROTATE_HFLIP : 0);
+}
 
 /*
  * The MSR20 generation (M4, M4 Pro/Max, A18 Pro) has a control block at
@@ -873,17 +910,21 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 	const struct asc_format *s, *d;
 	struct asc_emit e = { .w = w, .max = max };
 	unsigned int i;
+	u32 sw, sh;
 
 	if (!job || (!w && max) || (job->msr10 && job->msr20))
+		return -EINVAL;
+	if (job->rotate % 90 || job->rotate > 270)
 		return -EINVAL;
 	/* Destination compose is applied to dst.dva by the caller. */
 	if (job->dst.left || job->dst.top || job->dst.buf_width || job->dst.buf_height)
 		return -EINVAL;
 	s = job->src.fmt;
 	d = job->dst.fmt;
+	asc_job_src_dims(job, &sw, &sh);
 	if (!asc_image_ok(&job->src, job->msr10) || !asc_image_ok(&job->dst, job->msr10) ||
-	    !asc_scale_ok(job->src.width, job->dst.width) ||
-	    !asc_scale_ok(job->src.height, job->dst.height))
+	    !asc_scale_ok(sw, job->dst.width) ||
+	    !asc_scale_ok(sh, job->dst.height))
 		return -EINVAL;
 	/* The lossless layouts are converted at 1:1 only. */
 	if ((s->lossless || d->lossless) && asc_job_scaled(job))
@@ -895,6 +936,7 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 	asc_emit(&e, ASC_CSC_CTRL, ASC_CSC_CTRL_BYPASS);
 	asc_emit_image(&e, job->msr10 ? &asc_rdma_msr10 : &asc_rdma, &job->src);
 	asc_emit_image(&e, job->msr10 ? &asc_wdma_msr10 : &asc_wdma, &job->dst);
+	asc_emit(&e, ASC_FLIP_ROTATE, asc_job_orient(job));
 	asc_emit_memory(&e, job);
 	/*
 	 * Alpha fill: constant opaque alpha for R'G'B' written from a source
