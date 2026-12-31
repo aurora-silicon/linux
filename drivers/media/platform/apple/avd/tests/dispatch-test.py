@@ -345,6 +345,7 @@ static void avd_pm_perf_frame_start(struct avd_dev *d,u32 width,u32 height,
 }
 static void avd_pm_perf_idle(struct avd_dev *d) { assert(d && !d->inflight); perf_idles++; }
 static void mod_delayed_work(void *w,void *v,int t) { (void)w;(void)v;(void)t; }
+static void queue_delayed_work(void *w,void *v,int t) { (void)w;(void)v;(void)t; }
 static int alloc_result=-ENOMEM;
 static int avd_buf_alloc(struct avd_dev *d,struct avd_buf *b,size_t n) { (void)d;(void)b;(void)n;return alloc_result; }
 static void avd_buf_free(struct avd_dev *d,struct avd_buf *b) { (void)d;(void)b; }

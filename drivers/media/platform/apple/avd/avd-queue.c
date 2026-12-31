@@ -523,8 +523,9 @@ static void avd_queue_worker(struct work_struct *work)
 		delay = min(delay, remaining);
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	/* Never postpone a kick that a completion queued since retirement. */
 	if (pending)
-		mod_delayed_work(system_dfl_wq, &avd->queue_work, delay);
+		queue_delayed_work(system_dfl_wq, &avd->queue_work, delay);
  unlock:
 	mutex_unlock(&avd->queue_mutex);
 }
