@@ -163,8 +163,9 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   period and AW length at 25..30, presence mode at 31, AW sequence at
   32..33), then the new election state and templates. The receive time
   is the radiotap timestamp field, else TSFT; the TX delay is the action
-  frame header's actual minus planned transmit time. Our own address is
-  never followed, and after 5 s without a frame from the parent the
+  frame header's actual minus planned transmit time. Our own address, a
+  sender that follows us and one ten or more hops from its top master
+  are never followed, and after 5 s without a frame from the parent the
   driver is top master again.
 
   Every peer heard in an action frame or on received data, reported by

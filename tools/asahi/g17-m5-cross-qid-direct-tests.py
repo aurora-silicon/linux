@@ -294,7 +294,7 @@ def build_rust_harness(mutation=None):
     coalesce_fn = item(sync_rs, 'pub(super) fn coalesce_source(').replace('pub(super) ', 'pub ')
     sources_impl = item(sync_rs, 'impl Sources')
     sources_check_fn = item(sources_impl, 'pub(super) fn check(').replace('pub(super) ', 'pub ')
-    resolve_fn = item(runtime_rs, 'fn resolve_direct_sources(')
+    resolve_fn = item(runtime_rs, "fn resolve_direct_sources<'a>(")
     input_sources_fn = item(backend_rs, 'fn input_sources(')
     compute_direct_fn = item(runtime_rs, 'fn compute_direct(')
     sources_pub_fn = item(runtime_rs, 'fn sources_published(')
@@ -455,16 +455,16 @@ def build_rust_harness(mutation=None):
     host_resolve = resolve_fn
     host_resolve = host_resolve.replace('super::port::Port', 'Port')
     host_resolve = host_resolve.replace('super::sync_input::Sources', 'Sources')
+    host_resolve = host_resolve.replace('super::sync_input::SourceScratch<\'a, super::sync_input::NativeWait>', 'Vec<NativeWait>')
+    host_resolve = host_resolve.replace('super::sync_input::SourceScratch<\'a, super::sync_input::Hold>', 'Vec<Hold>')
     host_resolve = host_resolve.replace('super::dependency::Frontier', 'Frontier')
     host_resolve = host_resolve.replace('super::sync_input::NativeWait', 'NativeWait')
     host_resolve = host_resolve.replace('super::sync_input::Hold', 'Hold')
-    host_resolve = host_resolve.replace('KVec<NativeWait>', 'Vec<NativeWait>')
-    host_resolve = host_resolve.replace('KVec<Hold>', 'Vec<Hold>')
-    host_resolve = host_resolve.replace('KVec::new()', 'Vec::new()')
-    host_resolve = host_resolve.replace('KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?', 'Vec::with_capacity(sources.sources.len())')
-    host_resolve = host_resolve.replace('holds.push(hold, GFP_KERNEL).ok()?;', 'holds.push(hold);')
-    host_resolve = host_resolve.replace('native.push(wait, GFP_KERNEL).ok()?;', 'native.push(wait);')
-    host_resolve = host_resolve.replace('KVec::new()', 'Vec::new()')
+    host_resolve = host_resolve.replace('sources.take_native()', 'Vec::<NativeWait>::with_capacity(sources.sources.len())')
+    host_resolve = host_resolve.replace('sources.take_holds()', 'Vec::with_capacity(sources.sources.len())')
+    host_resolve = host_resolve.replace('sources.take_multi_buf()', 'Vec::with_capacity(4)')
+    host_resolve = host_resolve.replace('holds.push_within_capacity(hold).ok()?;', 'holds.push(hold);')
+    host_resolve = host_resolve.replace('native.push_within_capacity(wait).ok()?;', 'native.push(wait);')
 
     return f'''
 use std::sync::{{Arc, Mutex, atomic::{{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering}}}};

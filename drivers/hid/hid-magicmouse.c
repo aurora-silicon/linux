@@ -1469,6 +1469,10 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 		if (touch_states) {
 			struct mtp_palm_config cfg = magicmouse_mtp_limits(msc->mtp_tool_res);
 
+			magicmouse_mtp_set_x_bounds(&cfg,
+						    input_abs_get_min(input, ABS_MT_POSITION_X),
+						    input_abs_get_max(input, ABS_MT_POSITION_X),
+						    input_abs_get_res(input, ABS_MT_POSITION_X));
 			magicmouse_mtp_update_palms(cfg, msc->mtp_palm_ids,
 						    msc->mtp_palm_classed, msc->mtp_landed,
 						    data + hdr_sz, num_fingers);

@@ -1181,6 +1181,7 @@ VISIBLE_IF_KUNIT bool dcpep_cb_idle_surface_release_v27(struct apple_dcp *dcp,
 	dcp->v27_idle_submitting = false;
 	dcp->v27_idle_dma_pinned = false;
 	dcp->v27_idle_reg_valid = false;
+	dcp->v27_idle_surf_id = 0;
 	dcp->v27_idle_fences = 0;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	iomfb_v27_idle_cache_retry(dcp);

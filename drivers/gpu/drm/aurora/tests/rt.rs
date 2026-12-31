@@ -775,6 +775,8 @@ mod suite {
             (0, 0, 1, 0, 32, true), (5, 0, 1, 0, 32, true), (5, 15, 1, 0, 32, false),
             (8, 16, 16, 0, 32, false), (8, 16, 17, 0, 32, true),
             (9, 16, 17, 0, 32, false), (9, 31, 17, 0, 32, true),
+            (8, 18, 18, 0, 36, false), (8, 18, 19, 0, 36, true),
+            (9, 18, 19, 0, 36, false), (9, 35, 19, 0, 36, true),
         ] { assert_eq!(cmd::ta_notify_for_depth(a, b, c, d, e), w); }
         let mut tpl = ok!(template::TemplateSlot::new_for(false));
         let (ts, fsz) = (template::G17P_TA_BYTES, template::FRAGMENT_BYTES);
@@ -782,7 +784,7 @@ mod suite {
         let (mut s1t, mut s1f) = (kbuf!(ts, 0x3c), kbuf!(fsz, 0xc3));
         let (mut ft, mut ff) = (kbuf!(ts), kbuf!(fsz));
         let mut p1 = uapi::drm_aurora_pkt_render {
-            vdm_ctrl_stream_base: 0x2200_0000, isp_scissor_base: 0x2201_0000,
+            vdm_ctrl_stream_base: 0x10_2200_0000, isp_scissor_base: 0x2201_0000,
             isp_dbias_base: 0x2202_0000, isp_oclqry_base: 0x2203_0000,
             depth_clear_value: 0x3f80_0000, isp_bgobjvals: 0x1234_5678,
             sampler_heap: 0x2300_0000, sampler_count: 7, ..pkt
@@ -1143,6 +1145,7 @@ mod suite {
                 fwctl: buf(&mut fwctl, 0xffff_fc20_0012_0000),
                 log_buf: buf(&mut log_buf, 0xffff_fc20_0013_0000),
                 bundle: buf(&mut bundle, 0xffff_fc20_0014_0000),
+                sksm_rings: initdata::FwBuf::empty(),
                 priv_cluster: buf(&mut priv_cluster, 0xffff_fc20_0020_0000),
                 hwdata_b: initdata::FwBuf::empty(),
                 policy: buf(&mut policy, 0xffff_fc20_0040_0000),
@@ -1321,6 +1324,7 @@ mod suite {
                 mesh_storage: 0,
                 ray: [rt::StageRay::default(); 2],
                 g18_has_resources: false,
+                g18_usc_required: hal400::RENDER_USC_REQUIRED,
             };
             let mut tpl = ok!(template::TemplateSlot::new_for(true));
             let ((ta_rce, fs_rce), p0) = template::encode(

@@ -921,21 +921,39 @@ void apple_pmp_report_mark_crashed(struct device *pmp)
 EXPORT_SYMBOL_GPL(apple_pmp_report_mark_crashed);
 
 /*
- * Set once an apple-pmp instance tears down while firmware stays running on
- * retained DMA buffers. Lives in built-in pmp-report so retirement survives
- * unloading and reloading a modular apple-pmp driver until reboot.
+ * The PMPs, one per die, whose apple-pmp instance tore down while their firmware
+ * stays running on retained DMA buffers. Lives in built-in pmp-report so
+ * retirement survives unloading and reloading a modular apple-pmp driver until
+ * reboot. The other die's PMP isn't affected.
  */
-static atomic_t apple_pmp_retired = ATOMIC_INIT(0);
+static struct device_node *apple_pmp_retired[2];
 
-void apple_pmp_report_mark_retired(void)
+void apple_pmp_report_mark_retired(struct device *pmp)
 {
-	atomic_set_release(&apple_pmp_retired, 1);
+	struct device_node *old;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_pmp_retired); i++) {
+		old = cmpxchg_release(&apple_pmp_retired[i], NULL, pmp->of_node);
+		if (!old)
+			of_node_get(pmp->of_node);
+		if (!old || old == pmp->of_node)
+			return;
+	}
+	WARN_ONCE(1, "more PMPs retired than a SoC has dies\n");
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_mark_retired);
 
-bool apple_pmp_report_is_retired(void)
+bool apple_pmp_report_is_retired(struct device *pmp)
 {
-	return atomic_read_acquire(&apple_pmp_retired) != 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_pmp_retired); i++) {
+		/* Pairs with the release in apple_pmp_report_mark_retired(). */
+		if (pmp->of_node && smp_load_acquire(&apple_pmp_retired[i]) == pmp->of_node)
+			return true;
+	}
+	return false;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_is_retired);
 
@@ -2462,18 +2480,30 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	.sleep_keep = BIT_ULL(16),
 };
 
+/*
+ * T8112, from its ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0xa0 (read
+ * 0xa00, update 0x10000 + 0x500), SOC-DEV-PS-ACK at 0xa4 (0xa40),
+ * SOC-DEV-DVFS at 0xa8..0xb7 (16 entries), PMP-STATUS at 0x1 (0x10).
+ */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8112 = {
 	PMP_PTD_OFFSETS(0xa0, 0xa4),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0xa8,
+	.dvfs_count = 16,
 	.defer_requests = true,
 };
 
 /*
  * T8122, from its ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0x100 (read
  * 0x1000, update 0x10000 + 0x800), SOC-DEV-PS-ACK at 0x108 (0x1080),
- * PMP-STATUS at 0x1 (0x10). Its soc-device records are not in ID order.
+ * SOC-DEV-DVFS at 0x110..0x11f (16 entries), PMP-STATUS at 0x1 (0x10).
+ * Its soc-device records are not in ID order.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	PMP_PTD_OFFSETS(0x100, 0x108),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0x110,
+	.dvfs_count = 16,
 	.starts_pmp = true,
 	.name = "T8122",
 	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",

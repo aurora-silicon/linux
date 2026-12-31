@@ -548,7 +548,8 @@ impl Vm {
         let pool_bytes = usize::try_from(base_ranges[0].1)?;
         let state_bytes = usize::try_from(base_ranges[1].1)?;
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
-        let charge = self.charge_grown(
+        let charge = self.charge_grown_with_reclaim(
+            ddev,
             classic_compute_vm_bytes(seeds, preempt_bytes, ctx_bytes, slot_count) as u64,
         )?;
         let dev = bound_dev.as_raw();
@@ -747,7 +748,7 @@ impl Vm {
             + COMPUTE_LIST_BYTES
             + preempt_bytes
             + ctx_bytes;
-        let charge = self.charge_grown((unit_bytes * CLASSIC_SCS_UNITS) as u64)?;
+        let charge = self.charge_grown_with_reclaim(ddev, (unit_bytes * CLASSIC_SCS_UNITS) as u64)?;
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let dev = bound_dev.as_raw();
         let mut units = KVec::with_capacity(CLASSIC_SCS_UNITS, GFP_KERNEL)?;
@@ -948,8 +949,10 @@ impl Vm {
         let [(pool_gva, pool_bytes), (_, freelist_bytes), ..] = classic_scs_render_ranges(seeds);
         let pool_bytes = usize::try_from(pool_bytes)?;
         let freelist_bytes = usize::try_from(freelist_bytes)?;
-        let charge =
-            self.charge_grown((pool_bytes + freelist_bytes + COMPUTE_LIST_BYTES) as u64)?;
+        let charge = self.charge_grown_with_reclaim(
+            ddev,
+            (pool_bytes + freelist_bytes + COMPUTE_LIST_BYTES) as u64,
+        )?;
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let dev = bound_dev.as_raw();
         let pool = PinnedPages::new(dev, pool_bytes)?;

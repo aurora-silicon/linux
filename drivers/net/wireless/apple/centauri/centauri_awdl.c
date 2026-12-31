@@ -128,9 +128,12 @@ struct centauri_awdl {
 	u32 scan_pauses;
 	int scan_restart_rc;
 	u32 station_follows;
+	u32 starts;		/* sessions begun, for whatever reason */
 	bool following;
 	unsigned long parent_seen;
 	unsigned long follow_retry_at;
+	unsigned long parent_moved_at;
+	u32 parent_moves;	/* the parent we follow has another master now */
 	u8 active_ring_macs[CEN_AWDL_MAX_PEER_RINGS][ETH_ALEN];
 	bool active_ring_valid[CEN_AWDL_MAX_PEER_RINGS];
 	struct cen_awdl_recent_peer recent_peers[CEN_AWDL_RECENT_PEERS];
@@ -706,10 +709,13 @@ static bool cen_awdl_parse_action_frame(const u8 *frame, size_t frame_len,
 			break;
 		case CEN_AWDL_OTA_TLV_ELECTION_V2:
 			/*
-			 * master[6], sender[6], le32 master counter,
+			 * master[6], parent[6], le32 master counter,
 			 * distance, master metric, self metric, two
-			 * reserved words and the sender's counter.
+			 * reserved words and the sender's counter. The
+			 * first election TLV does not have the parent.
 			 */
+			if (tlen >= 12)
+				ether_addr_copy(info->parent, val + 6);
 			if (tlen >= 28 && !info->has_election) {
 				u32 dist = get_unaligned_le32(val + 16);
 
@@ -821,23 +827,58 @@ static bool cen_awdl_rx_time(const struct cen_awdl_rtap_info *rt, u32 *time)
 	return false;
 }
 
+/* What the parent says of its master is not what we took over from it. */
+static bool cen_awdl_parent_moved(const struct centauri_awdl *awdl,
+				  const u8 *top_master, u32 top_metric,
+				  unsigned int distance)
+{
+	return !ether_addr_equal(awdl->election.top_master, top_master) ||
+	       le32_to_cpu(awdl->election.top_master_metric) != top_metric ||
+	       awdl->election.distance_from_top != distance;
+}
+
+/*
+ * A frame of the parent we follow says something else of its master than what
+ * we took over, or that its own parent is us, so that it has no master for us.
+ */
+static bool cen_awdl_parent_frame_moved(const struct centauri_awdl *awdl,
+					const struct cen_awdl_rx_peer_info *info)
+{
+	return info->has_election &&
+	       (ether_addr_equal(info->parent, awdl->netdev->dev_addr) ||
+		cen_awdl_parent_moved(awdl, info->top_master,
+				      info->top_master_metric,
+				      info->distance_from_top + 1));
+}
+
 /*
  * Check whether a received frame offers a better top master than ours
- * and snapshot the sender's timing from that same frame. Returns 0 to
- * follow the sender, -EAGAIN when it does not win, -EINVAL when its sync
- * parameters are unusable and -ENODATA without a receive time.
+ * and snapshot the sender's timing from that same frame. With moved set
+ * the sender is the parent we follow already: what we took over from it
+ * before is void, so its master only has to win against ourselves.
+ * Nobody that follows us is followed: two that do would keep a master
+ * alive that is gone, and count up their distance to it.
+ * Returns 0 to follow the sender, -EAGAIN when it does not win, -EINVAL
+ * when its sync parameters are unusable and -ENODATA without a receive
+ * time.
  */
 static int cen_awdl_parent_from_frame(const struct centauri_awdl *awdl,
 				      const struct cen_awdl_rx_peer_info *info,
 				      const struct cen_awdl_rtap_info *rt,
-				      struct cen_awdl_parent *p)
+				      bool moved, struct cen_awdl_parent *p)
 {
-	if (!info->has_election || info->distance_from_top >= 254 ||
+	const u8 *master = moved ? awdl->netdev->dev_addr :
+				   awdl->election.top_master;
+	__le32 metric = moved ? awdl->election.self_metric :
+				awdl->election.top_master_metric;
+
+	if (!info->has_election ||
+	    info->distance_from_top >= CEN_AWDL_DISTANCE_MAX ||
 	    !is_valid_ether_addr(info->top_master) ||
+	    ether_addr_equal(info->parent, awdl->netdev->dev_addr) ||
 	    ether_addr_equal(info->top_master, awdl->netdev->dev_addr))
 		return -EAGAIN;
-	if (!cen_awdl_peer_wins_election(le32_to_cpu(awdl->election.top_master_metric),
-					 awdl->election.top_master,
+	if (!cen_awdl_peer_wins_election(le32_to_cpu(metric), master,
 					 info->top_master_metric,
 					 info->top_master))
 		return -EAGAIN;
@@ -1370,9 +1411,10 @@ static int cen_awdl_push_extra_tlvs_locked(struct centauri_awdl *awdl)
 /*
  * Follow a parent: hand the firmware its timing on its own first, then
  * the new election state and the parent as the master to synchronize to.
+ * Returns 0 when we follow it, else what the firmware said to its timing.
  */
-static void cen_awdl_follow_parent_locked(struct centauri_awdl *awdl,
-					  const struct cen_awdl_parent *p)
+static int cen_awdl_follow_parent_locked(struct centauri_awdl *awdl,
+					 const struct cen_awdl_parent *p)
 {
 	u8 xel[CEN_AWDL_EXTRA_ELECTION_LEN];
 	size_t cmd_len;
@@ -1394,7 +1436,7 @@ static void cen_awdl_follow_parent_locked(struct centauri_awdl *awdl,
 		dev_info_ratelimited(centauri_wifi_dev(awdl->wifi),
 				     "AWDL parent timing for %pM rejected: %d\n",
 				     p->addr, ret);
-		return;
+		return ret;
 	}
 	ether_addr_copy(awdl->election.top_master, p->top_master);
 	awdl->election.top_master_metric = cpu_to_le32(p->top_metric);
@@ -1418,6 +1460,7 @@ static void cen_awdl_follow_parent_locked(struct centauri_awdl *awdl,
 			     p->addr, p->top_master, p->top_metric, p->distance,
 			     p->rx_time, p->tx_delay, p->down_counter, ret);
 	mod_delayed_work(system_percpu_wq, &awdl->follow_work, HZ);
+	return 0;
 }
 
 static void cen_awdl_become_root_locked(struct centauri_awdl *awdl)
@@ -1446,7 +1489,7 @@ static void cen_awdl_follow_work(struct work_struct *work)
 	if (time_after(jiffies, READ_ONCE(awdl->parent_seen) +
 				CEN_AWDL_PARENT_TIMEOUT)) {
 		dev_info(centauri_wifi_dev(awdl->wifi),
-			 "AWDL parent %pM went quiet; top master again\n",
+			 "AWDL parent %pM went quiet or has no master for us; top master again\n",
 			 awdl->sync_addr);
 		cen_awdl_become_root_locked(awdl);
 	} else {
@@ -1715,6 +1758,7 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 	awdl->extra_election[2] = 0;
 	awdl->extra_election[3] = 0;
 	WRITE_ONCE(awdl->following, false);
+	awdl->parent_moved_at = jiffies - HZ;
 
 	centauri_wifi_get_country(awdl->wifi, awdl->country);
 	awdl->election.distance_from_top = 0;
@@ -1766,6 +1810,7 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 	spin_lock_irqsave(&awdl->peer_lock, flags);
 	WRITE_ONCE(awdl->active, true);
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+	awdl->starts++;
 	restart = awdl->scan_paused;
 	awdl->scan_paused = false;
 	cen_awdl_push_chanseq_locked(awdl);
@@ -2315,11 +2360,22 @@ static void cen_awdl_peer_work(struct work_struct *work)
 		    !known)
 			awdl->auto_peers++;
 	}
-	if (do_election &&
-	    cen_awdl_peer_wins_election(le32_to_cpu(awdl->election.top_master_metric),
-					awdl->election.top_master,
-					parent.top_metric, parent.top_master))
-		cen_awdl_follow_parent_locked(awdl, &parent);
+	if (do_election) {
+		bool again = READ_ONCE(awdl->following) &&
+			     ether_addr_equal(parent.addr, awdl->sync_addr) &&
+			     cen_awdl_parent_moved(awdl, parent.top_master,
+						   parent.top_metric,
+						   parent.distance);
+
+		/* The parent itself was checked against us on reception. */
+		if ((again ||
+		     cen_awdl_peer_wins_election(le32_to_cpu(awdl->election.top_master_metric),
+						 awdl->election.top_master,
+						 parent.top_metric,
+						 parent.top_master)) &&
+		    !cen_awdl_follow_parent_locked(awdl, &parent) && again)
+			awdl->parent_moves++;
+	}
 out:
 	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
 }
@@ -2513,6 +2569,7 @@ void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 	struct cen_awdl_parent parent;
 	size_t hdr = CEN_AWDL_RX_HDR_LEN;
 	unsigned long flags;
+	bool moved = false;
 	int ret;
 
 	if (!awdl || !READ_ONCE(awdl->active) || !payload)
@@ -2556,8 +2613,16 @@ void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 	if (info.master_channel)
 		awdl->last_rx_peer_chan = info.master_channel;
 	if (READ_ONCE(awdl->following) &&
-	    ether_addr_equal(info.mac, awdl->sync_addr))
-		WRITE_ONCE(awdl->parent_seen, jiffies);
+	    ether_addr_equal(info.mac, awdl->sync_addr)) {
+		/*
+		 * A parent that has another master, metric or distance by now
+		 * is followed afresh below. If it cannot be, it counts as gone
+		 * and the parent timeout makes us top master again.
+		 */
+		moved = cen_awdl_parent_frame_moved(awdl, &info);
+		if (!moved)
+			WRITE_ONCE(awdl->parent_seen, jiffies);
+	}
 
 	cen_awdl_note_peer_seq(awdl, &info);
 	/* Every peer heard in a sync or master indication frame is registered. */
@@ -2566,7 +2631,10 @@ void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 	/* Follow a better master, as the traced host does within ~50 ms. */
 	if (time_before(jiffies, READ_ONCE(awdl->follow_retry_at)))
 		return;
-	ret = cen_awdl_parent_from_frame(awdl, &info, &rt, &parent);
+	/* Not more than once a second, should its metric change all the time. */
+	if (moved && time_before(jiffies, awdl->parent_moved_at + HZ))
+		moved = false;
+	ret = cen_awdl_parent_from_frame(awdl, &info, &rt, moved, &parent);
 	if (ret == -EINVAL)
 		awdl->adopt_bad_sync++;
 	else if (ret == -ENODATA)
@@ -2581,6 +2649,8 @@ void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 					 parent.top_metric, parent.top_master))) {
 		awdl->pending_parent = parent;
 		awdl->pending_election = true;
+		if (moved)
+			awdl->parent_moved_at = jiffies;
 		schedule_work(&awdl->peer_work);
 	}
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
@@ -2852,10 +2922,11 @@ static int cen_awdl_status_show(struct seq_file *s, void *unused)
 		   awdl->follow_rc, awdl->adopt_bad_sync,
 		   awdl->adopt_no_time, awdl->rx_root_us, awdl->rx_timed,
 		   awdl->rtap_len, awdl->rtap_present, awdl->rtap_fallbacks);
-	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u scan_pauses=%u scan_restart_rc=%d meets=%u meet_rc=%d meet=%pM\n",
+	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u scan_pauses=%u scan_restart_rc=%d starts=%u parent_moves=%u meets=%u meet_rc=%d meet=%pM\n",
 		   awdl->refreshes, awdl->refresh_rc, awdl->resumes,
 		   awdl->resume_rc, awdl->station_follows,
 		   awdl->scan_pauses, awdl->scan_restart_rc,
+		   awdl->starts, awdl->parent_moves,
 		   awdl->meets, awdl->meet_rc, awdl->meet.mac);
 	seq_printf(s, "peer_seq_adds=%u peer_seq_differs=%u\n",
 		   awdl->peer_seq_adds, awdl->peer_seq_differs);
@@ -3904,6 +3975,69 @@ static void centauri_awdl_weigh_data_peers_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, peers[0].active);
 }
 
+/*
+ * A parent that goes over to a worse master is followed afresh when that one
+ * still beats us, and is no use when it does not. Any other sender has to beat
+ * the master we have.
+ */
+static void centauri_awdl_parent_moved_test(struct kunit *test)
+{
+	static const u8 own[ETH_ALEN] = { 0x02, 0x01 };
+	static const u8 old_master[ETH_ALEN] = { 0x02, 0x55 };
+	struct cen_awdl_rx_peer_info info = {
+		.mac = { 0x02, 0x11 },
+		.top_master = { 0x02, 0x22 },
+		.top_master_metric = 510,
+		.has_election = true,
+	};
+	struct cen_awdl_rx_peer_info frame = {
+		.top_master_metric = 1280,
+		.has_election = true,
+	};
+	struct centauri_awdl *awdl = cen_awdl_test_alloc(test);
+	struct cen_awdl_rtap_info rt = {};
+	struct cen_awdl_parent parent;
+
+	awdl->netdev = kunit_kzalloc(test, sizeof(*awdl->netdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, awdl->netdev);
+	awdl->netdev->dev_addr = own;
+	awdl->election.self_metric = cpu_to_le32(65);
+	awdl->election.top_master_metric = cpu_to_le32(1280);
+	awdl->election.distance_from_top = 1;
+	ether_addr_copy(awdl->election.top_master, old_master);
+
+	KUNIT_EXPECT_FALSE(test, cen_awdl_parent_moved(awdl, old_master, 1280, 1));
+	KUNIT_EXPECT_TRUE(test, cen_awdl_parent_moved(awdl, old_master, 510, 1));
+	KUNIT_EXPECT_TRUE(test, cen_awdl_parent_moved(awdl, old_master, 1280, 2));
+	KUNIT_EXPECT_TRUE(test, cen_awdl_parent_moved(awdl, info.top_master, 1280, 1));
+
+	/* The parent's frame: as before, no election in it, following us */
+	ether_addr_copy(frame.top_master, old_master);
+	KUNIT_EXPECT_FALSE(test, cen_awdl_parent_frame_moved(awdl, &frame));
+	ether_addr_copy(frame.parent, own);
+	KUNIT_EXPECT_TRUE(test, cen_awdl_parent_frame_moved(awdl, &frame));
+	frame.has_election = false;
+	KUNIT_EXPECT_FALSE(test, cen_awdl_parent_frame_moved(awdl, &frame));
+
+	/* -EINVAL: past the election, stopped by the empty sync parameters */
+	KUNIT_EXPECT_EQ(test, cen_awdl_parent_from_frame(awdl, &info, &rt, false,
+							 &parent), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, cen_awdl_parent_from_frame(awdl, &info, &rt, true,
+							 &parent), -EINVAL);
+	/* Not when it follows us, nor through ever more others */
+	ether_addr_copy(info.parent, own);
+	KUNIT_EXPECT_EQ(test, cen_awdl_parent_from_frame(awdl, &info, &rt, true,
+							 &parent), -EAGAIN);
+	ether_addr_copy(info.parent, info.top_master);
+	info.distance_from_top = CEN_AWDL_DISTANCE_MAX;
+	KUNIT_EXPECT_EQ(test, cen_awdl_parent_from_frame(awdl, &info, &rt, true,
+							 &parent), -EAGAIN);
+	info.distance_from_top = 0;
+	info.top_master_metric = 64;
+	KUNIT_EXPECT_EQ(test, cen_awdl_parent_from_frame(awdl, &info, &rt, true,
+							 &parent), -EAGAIN);
+}
+
 static struct kunit_case centauri_awdl_test_cases[] = {
 	KUNIT_CASE(centauri_awdl_data_seen_ignores_inactive_test),
 	KUNIT_CASE(centauri_awdl_data_seen_arms_when_active_test),
@@ -3916,6 +4050,7 @@ static struct kunit_case centauri_awdl_test_cases[] = {
 	KUNIT_CASE(centauri_awdl_meet_refused_test),
 	KUNIT_CASE(centauri_awdl_meet_swap_test),
 	KUNIT_CASE(centauri_awdl_weigh_data_peers_test),
+	KUNIT_CASE(centauri_awdl_parent_moved_test),
 	{}
 };
 

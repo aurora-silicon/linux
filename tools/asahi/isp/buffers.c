@@ -242,6 +242,7 @@ struct apple_isp {
 	unsigned long state;
 	unsigned int capture_notifications;
 	void *exposure_priority, *power_line_frequency, *face_detect, *sharpness;
+	void *ae_bias;
 	bool ipc_failed;
 	int fw_state;
 	u64 buffer_tag;

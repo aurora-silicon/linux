@@ -146,6 +146,58 @@ pub(super) type BoCountNode = RBTreeNodeReservation<usize, u32>;
 
 pub(super) const SPARE_MAP_NODES: usize = 16;
 
+/// Compute the per-call `MapNode`, `BoCountNode`, and page-table preallocation deficits for a
+/// bind/map retry loop.
+///
+/// Shared spares (`Mappings::spare`, `Mappings::bo_spare`, `PgTable::spare`) remain eligible on
+/// both the initial try (`attempt == 0`) and the first retry (`attempt == 1`) so an initial retry
+/// for unrelated buffers (`dropped`, `freed_pt`, `l2_indices`) does not discard shared spares and
+/// force a 3rd `Vm::inner` lock cycle with throwaway allocations. On `attempt >= 2`, shared spares
+/// are ignored so concurrent spare drains cannot cause livelock.
+#[inline]
+pub(super) fn bind_prealloc_deficits(
+    attempt: u32,
+    inserts: usize,
+    shared_nodes: usize,
+    map_ops: usize,
+    shared_bo_nodes: usize,
+    need_pt_pages: usize,
+    shared_pages: usize,
+) -> (usize, usize, usize) {
+    let use_shared = attempt <= 1;
+    let avail_nodes = if use_shared { shared_nodes } else { 0 };
+    let avail_bo_nodes = if use_shared { shared_bo_nodes } else { 0 };
+    let avail_pages = if use_shared { shared_pages } else { 0 };
+    (
+        inserts.saturating_sub(avail_nodes),
+        map_ops.saturating_sub(avail_bo_nodes),
+        need_pt_pages.saturating_sub(avail_pages),
+    )
+}
+
+/// Compute the retry preallocation targets for `MapNode` and `BoCountNode`.
+///
+/// Whenever either node cache is short, refill both together (by `+ SPARE_MAP_NODES`) so map-only
+/// streaming batches stay in lockstep instead of alternating retries. When shared spares already
+/// cover both (`need_nodes == 0 && need_bo_nodes == 0`) and the retry is for an unrelated buffer
+/// (`dropped`, `freed_pt`, or `l2_indices`), allocate zero throwaway nodes.
+#[inline]
+pub(super) fn bind_retry_node_targets(
+    need_nodes: usize,
+    need_bo_nodes: usize,
+    inserts: usize,
+    map_ops: usize,
+) -> (usize, usize) {
+    if need_nodes > 0 || need_bo_nodes > 0 {
+        (
+            inserts.saturating_add(SPARE_MAP_NODES),
+            map_ops.saturating_add(SPARE_MAP_NODES),
+        )
+    } else {
+        (0, 0)
+    }
+}
+
 pub(super) fn reserve_map_nodes(nodes: &mut KVec<MapNode>, target: usize) -> Result {
     if nodes.len() >= target {
         return Ok(());
@@ -420,22 +472,18 @@ impl Mappings {
                 total_passes += 1;
                 let inserts = 2usize;
                 let map_ops = 1usize;
-                let shared_nodes = if attempt == 0 { maps.spare_len() } else { 0 };
-                let shared_bo_nodes = if attempt == 0 { maps.bo_spare_len() } else { 0 };
-                let need_nodes = inserts.saturating_sub(shared_nodes);
-                let need_bo_nodes = map_ops.saturating_sub(shared_bo_nodes);
+                let (need_nodes, need_bo_nodes, _) = bind_prealloc_deficits(
+                    attempt,
+                    inserts,
+                    maps.spare_len(),
+                    map_ops,
+                    maps.bo_spare_len(),
+                    0,
+                    0,
+                );
                 if prep_nodes.len() < need_nodes || prep_bo_nodes.len() < need_bo_nodes {
-                    let refill_spares = need_nodes > 0 || need_bo_nodes > 0;
-                    let target_map = if refill_spares {
-                        inserts.saturating_add(SPARE_MAP_NODES)
-                    } else {
-                        inserts
-                    };
-                    let target_bo = if refill_spares {
-                        map_ops.saturating_add(SPARE_MAP_NODES)
-                    } else {
-                        map_ops
-                    };
+                    let (target_map, target_bo) =
+                        bind_retry_node_targets(need_nodes, need_bo_nodes, inserts, map_ops);
                     reserve_map_nodes(&mut prep_nodes, target_map)?;
                     reserve_bo_count_nodes(&mut prep_bo_nodes, target_bo)?;
                     attempt += 1;

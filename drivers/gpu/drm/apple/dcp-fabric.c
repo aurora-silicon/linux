@@ -645,6 +645,7 @@ int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_route_activate, route, xbar);
 	if (!dcp_peer_claim_v27(route->dcp))
 		return -EBUSY;
 	ret = dcp_typec_route_take(route, xbar);
@@ -660,6 +661,12 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	bool was_tunnel = route->tunnel;
 	bool ended_attachment;
 	int ret = 0;
+
+	if (route->port && route->port->dpms_off_unplug_held &&
+	    route->port->owner == route) {
+		route->port->dpms_off_unplug_held = false;
+		cancel_delayed_work(&route->port->dpms_off_unplug_wq);
+	}
 
 	dcp_tb_events_retire(dcp);
 
@@ -902,6 +909,7 @@ dcp_typec_port_get(struct device_node *connector_np)
 	}
 
 	INIT_LIST_HEAD(&port->routes);
+	INIT_DELAYED_WORK(&port->dpms_off_unplug_wq, dcp_typec_off_unplug_work);
 	port->connector_np = connector_np;
 
 	/*
@@ -1159,39 +1167,53 @@ static void dcp_typec_route_unregister(void *data)
 {
 	struct apple_dcp_typec_route *route = data;
 	struct apple_dcp_typec_port *port = route->port;
+	bool free_port = false;
 
 	typec_mux_unregister(route->typec_mux);
 
-	guard(mutex)(&dcp_typec_fabric_lock);
-	if (port->preferred_route == route)
-		port->preferred_route = NULL;
-	if (port->tb_last[0] == route)
-		port->tb_last[0] = NULL;
-	if (port->tb_last[1] == route)
-		port->tb_last[1] = NULL;
-	if (port->split_dcp == route->dcp)
-		dcp_tb_split_teardown_locked(port, true);
-	for (unsigned int i = 0; i < ARRAY_SIZE(port->slots); i++) {
-		struct apple_dcp *dcp = route->dcp;
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		if (port->preferred_route == route)
+			port->preferred_route = NULL;
+		if (port->tb_last[0] == route)
+			port->tb_last[0] = NULL;
+		if (port->tb_last[1] == route)
+			port->tb_last[1] = NULL;
+		if (port->split_dcp == route->dcp)
+			dcp_tb_split_teardown_locked(port, true);
+		for (unsigned int i = 0; i < ARRAY_SIZE(port->slots); i++) {
+			struct apple_dcp *dcp = route->dcp;
 
-		if (port->slots[i] != route)
-			continue;
-		if (route->tunnel)
-			dcp_tb_binding_retire(dcp, route);
-		if (port->hpd || dcp->typec_cable_connected)
-			dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
-		/* The primary stream's going drops the port's HPD, as before. */
-		if (!i)
-			port->hpd = false;
-		if (dcp_typec_route_deactivate(route) && dcp_is_retained_external(dcp))
-			return;
-		port->slots[i] = NULL;
+			if (port->slots[i] != route)
+				continue;
+			if (!i && port->dpms_off_unplug_held) {
+				port->dpms_off_unplug_held = false;
+				cancel_delayed_work(&port->dpms_off_unplug_wq);
+			}
+			if (route->tunnel)
+				dcp_tb_binding_retire(dcp, route);
+			if (port->hpd || dcp->typec_cable_connected)
+				dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+			/* The primary stream's going drops the port's HPD, as before. */
+			if (!i)
+				port->hpd = false;
+			if (dcp_typec_route_deactivate(route) && dcp_is_retained_external(dcp))
+				return;
+			port->slots[i] = NULL;
+		}
+		port->hpd = dcp_typec_port_owned(port);
+		list_del(&route->port_link);
+		dcp_typec_account_route(route, -1);
+		if (list_empty(&port->routes)) {
+			if (port->dpms_off_unplug_held) {
+				port->dpms_off_unplug_held = false;
+				cancel_delayed_work(&port->dpms_off_unplug_wq);
+			}
+			list_del(&port->link);
+			free_port = true;
+		}
 	}
-	port->hpd = dcp_typec_port_owned(port);
-	list_del(&route->port_link);
-	dcp_typec_account_route(route, -1);
-	if (list_empty(&port->routes)) {
-		list_del(&port->link);
+	if (free_port) {
+		disable_delayed_work_sync(&port->dpms_off_unplug_wq);
 		of_node_put(port->connector_np);
 		kfree(port);
 	}
