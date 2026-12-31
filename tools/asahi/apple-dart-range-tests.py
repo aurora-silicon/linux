@@ -49,7 +49,7 @@ struct io_pgtable { struct io_pgtable_cfg cfg; };
 struct apple_dart;
 struct apple_dart_stream_map { struct apple_dart *dart; unsigned long sidmap[1]; };
 struct apple_dart_hw { int (*invalidate_tlb)(struct apple_dart_stream_map *); bool gen3; };
-struct apple_dart { int num_streams, locked, version; bool fw_mirror, fw_handoff, managed_sids, managed_lock, display_dark, display_tlb_stale, commands_gated; unsigned int display_writers, display_dark_writers; void *dev; struct apple_dart_hw *hw; };
+struct apple_dart { int num_streams, locked, version; bool gl2_unmediated, gl2_translation_off, gl2_tlbi_pending; bool fw_mirror, fw_handoff, managed_sids, managed_lock, display_dark, display_tlb_stale, commands_gated; unsigned int display_writers, display_dark_writers; void *dev; struct apple_dart_hw *hw; };
 struct apple_dart_atomic_stream_map { struct apple_dart *dart; unsigned long sidmap[1]; };
 struct apple_dart_domain {
  void *pgtbl_ops; bool dcp; struct apple_dart_atomic_stream_map streams[2]; int count;
@@ -58,7 +58,16 @@ struct apple_dart_domain {
 #define for_each_stream_map(i,d,m) for ((i)=0; (i)<(d)->count && ((m)=&(d)->streams[i],1); (i)++)
 static int powered, power_error, sync_error, range_error, syncs, ranges, fulls, firmware_flushes, quarantines, dcp_flushes;
 static u64 seen_first, seen_last;
-static int pm_runtime_resume_and_get(void *dev) { if (power_error && !dev) return power_error; powered++; return 0; }
+static bool mediated, active;
+static int resumes, probes, full_error;
+static bool apple_gl2_dma_dart_active(void) { return mediated; }
+static int pm_runtime_get_if_active(void *dev) {
+ probes++;
+ if (!active) return 0;
+ powered++;
+ return 1;
+}
+static int pm_runtime_resume_and_get(void *dev) { resumes++; if (power_error && !dev) return power_error; powered++; return 0; }
 static void pm_runtime_put(void *dev) { assert(powered>0); powered--; }
 static int apple_dart_hw_sync_locked(struct io_pgtable_cfg *cfg, struct apple_dart_stream_map *stream, bool invalidate, bool adopt) {
  assert(invalidate && !adopt); syncs++; return sync_error;
@@ -74,7 +83,7 @@ static void apple_dart_managed_quarantine(struct apple_dart *dart) { assert(dart
 static int apple_dart_fw_invalidate(struct apple_dart_stream_map *stream, u64 first, u64 last) {
  firmware_flushes++; seen_first=first; seen_last=last; return range_error;
 }
-static int full(struct apple_dart_stream_map *stream) { fulls++; return 0; }
+static int full(struct apple_dart_stream_map *stream) { fulls++; return full_error; }
 /* No J713 sleep owns this DART, so writers are admitted; each must still leave. */
 static int writers;
 #define APPLE_DART_WRITER_COUNTED 1
@@ -91,6 +100,7 @@ static void apple_dart_retire_fail(struct apple_dart_retire *retire,
     source += r'''
 static void reset(void) {
  assert(powered==0 && writers==0); power_error=sync_error=range_error=syncs=ranges=fulls=0;
+ resumes=probes=full_error=0;
  seen_first=seen_last=0; firmware_flushes=quarantines=dcp_flushes=0;
 }
 int main(void) {
@@ -99,50 +109,69 @@ int main(void) {
  struct io_pgtable pg={0};
  struct apple_dart_domain domain={.pgtbl_ops=&pg,.count=1,.dma_offset=1ULL<<40,.mask=(1ULL<<36)-1};
  domain.streams[0].dart=&dart; domain.streams[0].sidmap[0]=1;
- assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL));
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false));
  assert(ranges==1 && fulls==0 && syncs==1 && powered==0);
  assert(seen_first==(1ULL<<40)+0x4000 && seen_last==(1ULL<<40)+0x7fff);
  reset(); domain.dma_offset=0;
- assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL));
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false));
  assert(seen_first==0x4000 && seen_last==0x7fff);
  reset(); dart.version=0x201;
- assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL));
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false));
  assert(fulls==1 && ranges==0);
  reset(); dart.version=0x202; dart.locked=0;
- assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL));
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false));
  assert(fulls==1 && ranges==0 && syncs==0);
  reset(); dart.locked=1; sync_error=-EBUSY;
- assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL)==-EBUSY);
+ assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false)==-EBUSY);
  assert(ranges==1 && fulls==0 && powered==0);
  reset(); power_error=-EHOSTDOWN;
- assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL)==-EHOSTDOWN);
+ assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false)==-EHOSTDOWN);
  assert(syncs==0 && ranges==0 && fulls==0 && powered==0);
  reset(); range_error=-ETIMEDOUT;
- assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL)==-ETIMEDOUT);
+ assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false)==-ETIMEDOUT);
  assert(ranges==1 && powered==0);
  reset(); dart.managed_sids=true; range_error=-ETIMEDOUT;
- assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL)==-ETIMEDOUT);
+ assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false)==-ETIMEDOUT);
  assert(ranges==1 && quarantines==1 && powered==0);
  reset(); sync_error=-EBUSY; range_error=-ETIMEDOUT;
- assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL)==-EBUSY);
+ assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false)==-EBUSY);
  assert(ranges==1 && quarantines==1 && powered==0);
  reset(); dart.fw_mirror=true;
- assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL));
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false));
  assert(firmware_flushes==1 && ranges==0 && syncs==1);
  reset(); dart.fw_mirror=false; dart.fw_handoff=true;
- assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL));
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false));
  assert(firmware_flushes==1 && ranges==0);
  reset(); dart.fw_handoff=false; domain.dcp=true;
- assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL)==-EAGAIN);
+ assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false)==-EAGAIN);
  assert(dcp_flushes==1 && ranges==0 && syncs==0);
  reset(); domain.dcp=false;
  struct apple_dart second=dart; second.dev=(void *)1;
  domain.streams[1].dart=&second; domain.streams[1].sidmap[0]=1; domain.count=2;
  power_error=-EHOSTDOWN;
- assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL)==-EHOSTDOWN);
+ assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false)==-EHOSTDOWN);
  assert(ranges==1 && syncs==1 && powered==0);
- reset(); domain.count=1; domain.streams[0].sidmap[0]=0;
- assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL));
+ reset(); domain.count=1; dart.managed_sids=false;
+ /* A suspended, stopped translator may defer a non-retiring flush. */
+ mediated=true; dart.gl2_translation_off=true;
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,true));
+ assert(probes==1 && !resumes && !syncs && !ranges && !fulls && dart.gl2_tlbi_pending);
+ assert(!dart.display_writers && !writers && !powered);
+ reset(); dart.gl2_tlbi_pending=false;
+ /* A mandatory flush still powers up and invalidates the mediated DART. */
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false));
+ assert(!probes && resumes==1 && syncs==1 && fulls==1 && !ranges && !dart.gl2_tlbi_pending);
+ reset(); dart.gl2_translation_off=false;
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,true));
+ assert(probes==1 && resumes==1 && fulls==1 && !dart.gl2_tlbi_pending);
+ reset(); active=true; full_error=-EHOSTDOWN;
+ assert(apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,true)==-EHOSTDOWN);
+ assert(probes==1 && !resumes && fulls==1 && dart.gl2_tlbi_pending && !powered);
+ reset(); dart.gl2_unmediated=true; dart.gl2_tlbi_pending=false;
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,true));
+ assert(!probes && resumes==1 && ranges==1 && !fulls && !dart.gl2_tlbi_pending);
+ reset(); domain.streams[0].sidmap[0]=0;
+ assert(!apple_dart_domain_flush_tlb_range(&domain,true,0x4000,0x7fff,NULL,false));
  assert(syncs==0 && ranges==0 && fulls==0 && powered==0 && writers==0);
  puts("PASS: device DVA, low window, legacy/unlocked fallback, sync/power/command errors and empty stream");
 }

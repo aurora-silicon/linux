@@ -21,6 +21,8 @@ typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;typedef uint64_t ph
 #define GFP_KERNEL 0
 #define MEMREMAP_WB 0
 #define READ_ONCE(x) (x)
+#define unlikely(x) (x)
+#define WARN_ON_ONCE(x) (x)
 /* Kernel options, all off on the host: KUnit-only hooks drop out. */
 #define IS_ENABLED(option) 0
 #define WRITE_ONCE(x,v) ((x)=(v))
@@ -41,6 +43,19 @@ struct apple_dart_hw {int fmt;unsigned tcr_4level,ttbr_count;bool gen3;int(*inva
 #define min(a,b) ((a)<(b)?(a):(b))
 #define max(a,b) ((a)>(b)?(a):(b))
 static unsigned lock_depth;
+static int apple_dart_groups_lock;
+static void mutex_lock(int *lock)
+{
+	assert(!*lock && !lock_depth);
+	*lock = 1;
+}
+
+static void mutex_unlock(int *lock)
+{
+	assert(*lock && !lock_depth);
+	*lock = 0;
+}
+
 #define spin_lock_irqsave(l,f) (assert(!lock_depth),lock_depth++)
 #define spin_unlock_irqrestore(l,f) (assert(lock_depth==1),lock_depth--)
 static int *guard_enter(int *lock)
@@ -92,6 +107,8 @@ struct apple_dart {
 	void *regs;
 	int lock, locked_retire_err[2];
 	struct device *sid2dev[64];
+	unsigned int sid_users[64];
+	bool gl2_has_remap, gl2_unmediated, live_mtp;
 	/* A J713 sleep's, never set here. */
 	void *sleep_record;
 	bool cio_active;
@@ -114,6 +131,7 @@ struct apple_dart_domain {
 struct apple_dart_dcp {struct apple_dart*dart;struct apple_dart_domain*domain;};
 struct apple_dart_master_cfg {struct apple_dart_stream_map stream_maps[2];};
 #define for_each_stream_map(i,d,m) for((i)=0;(i)<2 && ((m)=&(d)->stream_maps[i])->dart;(i)++)
+#define DART_T8110_TLB_CMD_OP_FLUSH_ALL 0
 #define DART_T8110_TLB_CMD_OP_FLUSH_SID 1
 static int commands,command_error;static u64 command_start[8],command_end[8];
 static int apple_dart_t8110_hw_tlb_command_range(struct apple_dart_stream_map*m,int op,bool range,u64 lo,u64 hi){assert(op==1&&range&&commands<8);command_start[commands]=lo;command_end[commands++]=hi;return command_error;}
@@ -122,7 +140,13 @@ static int apple_dart_gen3_hw_tlb_command_range(struct apple_dart_stream_map*m,b
 struct list_head {int count;};
 struct iommu_resv_region {u64 start,length,dva;int prot,type;struct list_head list;};
 struct device_node {int count;u32 value;};
-struct iommu_device;struct device {struct device_node*of_node;struct apple_dart_master_cfg*cfg;struct iommu_device*iommu;};
+struct iommu_device;
+struct device {
+	struct device_node *of_node;
+	struct apple_dart_master_cfg *cfg;
+	struct iommu_device *iommu;
+	struct iommu_group *iommu_group;
+};
 static int of_property_count_u32_elems(struct device_node*np,const char*s){assert(!strcmp(s,"apple,firmware-root-handoff"));return np->count;}
 static int of_property_read_u32(struct device_node*np,const char*s,u32*v){assert(!strcmp(s,"apple,firmware-root-handoff"));*v=np->value;return np->count<1?-EINVAL:0;}
 #define dev_iommu_priv_get(d) ((d)->cfg)
@@ -175,6 +199,10 @@ static bool apple_dart_has_borrowed(struct apple_dart*d){return false;}
 /* No hibernation restore is pending in these controls. */
 static bool apple_dart_restore_deferred(struct apple_dart*d){return false;}
 static int apple_dart_dcp_invalidate_tlb_gated(struct apple_dart_stream_map*m){abort();}
+/* Locked firmware roots must never take the unlocked GL2 teardown path. */
+static bool apple_gl2_dma_dart_active(void) { return false; }
+static int apple_dart_hw_disable_dma(struct apple_dart_stream_map *m) { abort(); }
+static int apple_dart_hw_clear_all_ttbrs(struct apple_dart_stream_map *m) { abort(); }
 /* No J713 sleep owns these DARTs: releasing their state is always allowed. */
 static void apple_dart_sleep_release_failed(void)
 {
@@ -216,7 +244,6 @@ static int gen3_stub_invalidate_tlb(struct apple_dart_stream_map*m){(void)m;gen3
 #define IOMMU_RESV_TRANSLATED 3
 #define LIST_HEAD(n) struct list_head n={0}
 #define list_for_each_entry(e,h,m) for(int cursor=0;cursor<(h)->count&&((e)=&regions[cursor],1);cursor++)
-#define WARN_ON_ONCE(x) (x)
 #define ALIGN(x,a) (((x)+(a)-1)&~((a)-1))
 #define __ffs(x) __builtin_ctzll(x)
 struct iommu_domain {u64 pgsize_bitmap;struct apple_dart_domain*dart;};
