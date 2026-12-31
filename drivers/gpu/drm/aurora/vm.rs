@@ -54,10 +54,11 @@ pub(crate) use self::classic_compute::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic_compute::{
-    classic_compute_client_ranges, classic_compute_pte, classic_compute_scratch_ranges,
-    classic_scs_render_ranges, pick_classic_compute_scratch, CLASSIC_SCS_UMA_BASE,
-    classic_scs_pool_gva, classic_scs_ranges_with_sizes, classic_scs_ranges_with_ctx,
-    classic_scs_ranges, classic_scs_pte, encode_classic_compute_uma_manager,
+    classic_compute_client_ranges, classic_compute_pte, classic_compute_slot_ranges,
+    classic_compute_vm_bytes, classic_scs_render_ranges, pick_classic_compute_scratch,
+    CLASSIC_COMPUTE_UMA_BASE, CLASSIC_SCS_UMA_BASE, classic_scs_pool_gva,
+    classic_scs_ranges_with_sizes, classic_scs_ranges_with_ctx, classic_scs_ranges,
+    classic_scs_pte, encode_classic_compute_uma_manager,
 };
 use self::classic_compute::{
     VmClassicComputeState, VmClassicScs, CLASSIC_SCS_RENDER_RECORDS_GVA, R_AUX_OFF,
@@ -88,7 +89,7 @@ pub(crate) use self::classic_render::{
     classic_slot_settle_step, classic_slot_gate,
 };
 use self::classic_render::{
-    PB_HEAP_GVA, R_POOL_GVA, R_STATE_GVA, R_LIST_GVA, R_AUX_GVA, R_PB_PAGES_GVA,
+    CLASSIC_CT_GVA, PB_HEAP_GVA, R_POOL_GVA, R_STATE_GVA, R_LIST_GVA, R_AUX_GVA, R_PB_PAGES_GVA,
     R_PASS_BASE_GVA, RenderPairClaim,
 };
 #[cfg(CONFIG_KUNIT = "y")]
