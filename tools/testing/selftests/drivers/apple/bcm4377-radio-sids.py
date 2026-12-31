@@ -106,7 +106,7 @@ struct apple_dart_hw {
     u32 tcr_disabled, tcr_bypass, ttbr_valid, enable_streams;
     int ttbr_count;
     u32 tcr_enabled, tcr_4level, ttbr_shift, ttbr_addr_field_shift;
-    void (*enable_remap)(struct apple_dart *, int, int);
+    int (*enable_remap)(struct apple_dart *, int, int);
     int (*invalidate_tlb)(struct apple_dart_stream_map *);
     bool gen3;
 };
@@ -119,6 +119,7 @@ struct apple_dart {
     bool isp_host, cold_ane, live_mtp, display_dark, display_tlb_stale, commands_gated;
     unsigned int display_writers, display_dark_writers;
     bool cold_gen3, cold_gen3_pcie;
+    bool gl2_unmediated, gl2_translation_off, gl2_tlbi_pending;
     u32 cold_gen3_sids;
     void *tunables;
     unsigned long static_bypass[4];
@@ -172,6 +173,11 @@ static void apple_dart_writel(struct apple_dart *d, u32 v, unsigned o)
         d->regs[o/4] = v & ~DART_T8110_TCR_BYPASS_DAPF;
     } else d->regs[o/4]=v;
 }
+static int apple_dart_writel_checked(struct apple_dart *d, u32 v, unsigned o)
+{ apple_dart_writel(d, v, o); return 0; }
+/* No monitor here: the registers are written directly. */
+static bool apple_gl2_dma_dart_active(void) { return false; }
+static int apple_dart_invalidate_each_stream(struct apple_dart *d) { (void)d; abort(); }
 static int find_first_bit(const unsigned long *p, int max)
 { int sid; for_each_set_bit(sid,p,max) return sid; return max; }
 static u64 virt_to_phys(void *p) { return (uintptr_t)p; }
@@ -185,7 +191,9 @@ static int test_invalidate_tlb(struct apple_dart_stream_map *m)
     last_tlb_sidmap = m->sidmap[0];
     return tlb_result;
 }
+#define IO_PGTABLE_QUIRK_MEDIATED_TABLES BIT(0)
 struct io_pgtable_cfg {
+    unsigned long quirks;
     unsigned pgsize_bitmap, ias, oas;
     int coherent_walk;
     void *iommu_dev;
@@ -298,8 +306,8 @@ static u32 readl(const void *p) { (void)p; abort(); }
 static int apple_dart_t8110_hw_tlb_command_range(struct apple_dart_stream_map *p,
         int op, bool range, unsigned long a, unsigned long b)
 { (void)p; (void)op; (void)range; (void)a; (void)b; abort(); }
-static void apple_dart_hw_clear_all_ttbrs(struct apple_dart_stream_map *p) { (void)p; abort(); }
-static void apple_dart_hw_apply_remaps(struct apple_dart *p) { (void)p; abort(); }
+static int apple_dart_hw_clear_all_ttbrs(struct apple_dart_stream_map *p) { (void)p; abort(); }
+static int apple_dart_hw_apply_remaps(struct apple_dart *p) { (void)p; abort(); }
 static int apple_dart_hw_finish_reset(struct apple_dart *p) { (void)p; abort(); }
 static void atomic_long_or(unsigned long v, atomic_long_t *p) { *p |= v; }
 static void atomic_long_and(unsigned long v, atomic_long_t *p) { *p &= v; }
@@ -309,6 +317,7 @@ static bool bitmap_empty(unsigned long *p, int max)
 static int pm_refs;
 static int pm_runtime_get_sync(void *d) { (void)d; pm_refs++; return 0; }
 static int pm_runtime_resume_and_get(void *d) { return pm_runtime_get_sync(d); }
+static int pm_runtime_get_if_active(void *d) { pm_runtime_get_sync(d); return 1; }
 static void pm_runtime_put(void *d) { (void)d; assert(pm_refs>0); pm_refs--; }
 static void pm_runtime_put_noidle(void *d) { noidle_puts++;pm_runtime_put(d); }
 static int finalize_result;
@@ -407,10 +416,11 @@ static int apple_dart_narrow_live_mtp_streams(struct apple_dart *dart,
     code += definition(pci, 'static void apple_pcie_port_teardown(') + '\n'
     for name in ('static bool apple_dart_remaps_streams(',
                  'apple_dart_hw_enable_translation(',
-                 'static void apple_dart_hw_set_ttbr(',
-                 'static void apple_dart_hw_clear_ttbr(',
+                 'static int apple_dart_hw_write_ttbr_retry(',
+                 'static int apple_dart_hw_set_ttbr(',
+                 'static int apple_dart_hw_clear_ttbr(',
                  'apple_dart_hw_enable_bypass(',
-                 'static void apple_dart_hw_disable_dma(',
+                 'static int apple_dart_hw_disable_dma(',
                  'static bool apple_dart_managed_static_bypass(',
                  'static bool apple_dart_managed_sid16_narrowed(',
                  'static int apple_dart_managed_narrow_sid16(',
@@ -437,7 +447,7 @@ static int apple_dart_narrow_live_mtp_streams(struct apple_dart *dart,
         # This definition has its static int return type on a preceding line.
         body = definition(dart, name)
         if name in ('apple_dart_hw_enable_bypass(', 'apple_dart_hw_enable_translation('):
-            body = 'static void\n' + body
+            body = 'static int\n' + body
         if name in ('apple_dart_mod_streams(', 'apple_dart_setup_translation('):
             body = 'static int\n' + body
         code += body + '\n'
@@ -867,7 +877,7 @@ int main(void)
     /* Later map/unmap synchronization also fails closed on a TLB timeout. */
     d.managed_failed=false;
     d.regs[DART_TCR(&d,1)/4]=1; d.regs[DART_TCR(&d,2)/4]=1;
-    assert(apple_dart_domain_flush_tlb_range(&attach,false,0,0,NULL)==-ETIMEDOUT);
+    assert(apple_dart_domain_flush_tlb_range(&attach,false,0,0,NULL,false)==-ETIMEDOUT);
     assert(d.managed_failed && !d.managed_lock && !pm_refs);
     assert(!d.regs[DART_TCR(&d,1)/4] && !d.regs[DART_TCR(&d,2)/4]);
     for (unsigned sid=3; sid<64; sid++) {
