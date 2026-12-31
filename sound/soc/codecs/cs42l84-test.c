@@ -49,6 +49,9 @@ struct cs42l84_test_priv {
 
 	unsigned int num_lock_reads;
 	unsigned int lock_status;
+
+	/* The host pauses the capture as the driver starts the clock switch */
+	bool pause_on_refclk;
 };
 
 struct cs42l84_test_clk_param {
@@ -118,6 +121,13 @@ static int cs42l84_test_reg_read(void *context, unsigned int reg, unsigned int *
 	return 0;
 }
 
+static void cs42l84_test_trigger_capture(struct cs42l84_test_priv *priv, int cmd)
+{
+	struct snd_pcm_substream substream = { .stream = SNDRV_PCM_STREAM_CAPTURE };
+
+	priv->dai.driver->ops->trigger(&substream, cmd, &priv->dai);
+}
+
 static int cs42l84_test_reg_write(void *context, unsigned int reg, unsigned int val)
 {
 	struct cs42l84_test_priv *priv = context;
@@ -135,6 +145,10 @@ static int cs42l84_test_reg_write(void *context, unsigned int reg, unsigned int 
 
 	priv->regs[reg] = val;
 	cs42l84_mark_reg_written(&priv->cs42l84, reg);
+
+	if (priv->pause_on_refclk && reg == CS42L84_CCM_CTL4 &&
+	    (val & CS42L84_CCM_CTL4_REFCLK_EN))
+		cs42l84_test_trigger_capture(priv, SNDRV_PCM_TRIGGER_PAUSE_PUSH);
 
 	return 0;
 }
@@ -297,11 +311,9 @@ static void cs42l84_test_resume_without_prepare_bclk(struct kunit *test)
 	cs42l84_test_resume_without_prepare(test);
 }
 
-static void cs42l84_test_trigger_capture(struct cs42l84_test_priv *priv, int cmd)
+static void cs42l84_test_resume_trigger(struct cs42l84_test_priv *priv, int cmd)
 {
-	struct snd_pcm_substream substream = { .stream = SNDRV_PCM_STREAM_CAPTURE };
-
-	priv->dai.driver->ops->trigger(&substream, cmd, &priv->dai);
+	cs42l84_test_trigger_capture(priv, cmd);
 	flush_work(&priv->cs42l84.resume_capture_work);
 }
 
@@ -319,17 +331,39 @@ static void cs42l84_test_resume_capture(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, cs42l84_test_mute(priv, 0, SNDRV_PCM_STREAM_CAPTURE), 0);
 	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_CCM_CTL1], clk->ccm_ctl1);
 
-	/* The sleep; without a lock the codec stays on the oscillator */
+	/* The sleep: back on the oscillator */
 	cs42l84_reset_clocks(&priv->cs42l84);
 	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
-	priv->lock_status = 0;
-	cs42l84_test_trigger_capture(priv, SNDRV_PCM_TRIGGER_RESUME);
+
+	/* Another stream leaves the clock setup of the waiting capture alone */
+	cs42l84_test_clear_log(priv);
+	KUNIT_EXPECT_EQ(test, cs42l84_pll_config(&priv->component), 0);
+	priv->cs42l84.bclk = clk->bclk == 3072000 ? 2822400 : 3072000;
+	KUNIT_EXPECT_EQ(test, cs42l84_pll_config(&priv->component), -EBUSY);
+	priv->cs42l84.bclk = clk->bclk;
+	KUNIT_EXPECT_EQ(test, priv->num_writes, 0);
+
+	/* Paused while the clock switch runs: stays on the oscillator */
+	priv->pause_on_refclk = true;
+	cs42l84_test_resume_trigger(priv, SNDRV_PCM_TRIGGER_RESUME);
+	priv->pause_on_refclk = false;
 	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_PLL_CTL1] & CS42L84_PLL_CTL1_EN, 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL4] & CS42L84_CCM_CTL4_REFCLK_EN, 0);
 	KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, 0);
 
+	/* So it does without a PLL lock */
+	if (FIELD_GET(CS42L84_CCM_CTL1_MCLK_SRC, clk->ccm_ctl1) ==
+	    CS42L84_CCM_CTL1_MCLK_SRC_PLL) {
+		priv->lock_status = 0;
+		cs42l84_test_resume_trigger(priv, SNDRV_PCM_TRIGGER_PAUSE_RELEASE);
+		KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
+		KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, 0);
+		priv->lock_status = CS42L84_PLL_LOCK_STATUS_LOCKED;
+	}
+
 	/* The next trigger finds the clock */
-	priv->lock_status = CS42L84_PLL_LOCK_STATUS_LOCKED;
-	cs42l84_test_trigger_capture(priv, SNDRV_PCM_TRIGGER_START);
+	cs42l84_test_resume_trigger(priv, SNDRV_PCM_TRIGGER_START);
 	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], clk->ccm_ctl1);
 	KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, BIT(SNDRV_PCM_STREAM_CAPTURE));
 
@@ -341,9 +375,14 @@ static void cs42l84_test_resume_capture(struct kunit *test)
 	/* Closed after a sleep: a late trigger starts nothing */
 	cs42l84_reset_clocks(&priv->cs42l84);
 	KUNIT_ASSERT_EQ(test, cs42l84_test_mute(priv, 1, SNDRV_PCM_STREAM_CAPTURE), 0);
-	cs42l84_test_trigger_capture(priv, SNDRV_PCM_TRIGGER_START);
+	cs42l84_test_resume_trigger(priv, SNDRV_PCM_TRIGGER_START);
 	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
 	KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, 0);
+}
+
+static void cs42l84_test_resume_capture_bclk(struct kunit *test)
+{
+	cs42l84_test_resume_capture(test);
 }
 
 /* At D0 with a locked PLL the codec moves onto the PLL output */
@@ -642,6 +681,7 @@ static struct kunit_case cs42l84_test_cases[] = {
 	KUNIT_CASE_PARAM(cs42l84_test_resume_without_prepare, cs42l84_test_pll_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l84_test_resume_without_prepare_bclk, cs42l84_test_bclk_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l84_test_resume_capture, cs42l84_test_pll_clks_gen_params),
+	KUNIT_CASE_PARAM(cs42l84_test_resume_capture_bclk, cs42l84_test_bclk_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l84_test_unmute_pll_locked, cs42l84_test_pll_clks_gen_params),
 	KUNIT_CASE(cs42l84_test_unmute_pll_lock_error_bit),
 	KUNIT_CASE_PARAM(cs42l84_test_unmute_pll_lock_timeout, cs42l84_test_pll_clks_gen_params),

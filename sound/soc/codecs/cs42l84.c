@@ -93,11 +93,13 @@ struct cs42l84_private {
 	int bclk;
 	u8 pll_mclk_f;
 	u32 srate;
-	/* Guards stream_use, resume_capture and the clock switch */
+	/* Guards stream_use, resume_capture, the PLL setup and the clock switch */
 	struct mutex stream_lock;
 	u8 stream_use;
 	/* A capture was open over a sleep and is not back on the bus clock */
 	bool resume_capture;
+	/* The host clocks that capture: from its trigger, which may be atomic */
+	bool resume_clocked;
 	struct snd_soc_component *component;
 	struct work_struct resume_capture_work;
 	bool dsp_a;
@@ -721,10 +723,15 @@ static int cs42l84_pll_config(struct snd_soc_component *component)
 	u32 clk;
 	u32 fsync;
 
+	guard(mutex)(&cs42l84->stream_lock);
+
 	clk = cs42l84->bclk;
 
-	/* Don't reconfigure if there is an audio stream running */
-	if (cs42l84->stream_use) {
+	/*
+	 * Don't reconfigure if there is an audio stream running, or a capture
+	 * that is about to go on after a sleep.
+	 */
+	if (cs42l84->stream_use || cs42l84->resume_capture) {
 		if (pll_ratio_table[cs42l84->pll_config].bclk == clk)
 			return 0;
 		else
@@ -964,8 +971,20 @@ static int cs42l84_set_sysclk(struct snd_soc_dai *dai,
 	return -EINVAL;
 }
 
+static void cs42l84_stop_pll(struct snd_soc_component *component)
+{
+	snd_soc_component_update_bits(component, CS42L84_PLL_CTL1,
+				      CS42L84_PLL_CTL1_EN, 0);
+	snd_soc_component_update_bits(component, CS42L84_CCM_CTL4,
+				      CS42L84_CCM_CTL4_REFCLK_EN, 0);
+}
+
+/*
+ * @clocked: for an unmute outside the PCM's own calls, whether the host still
+ * clocks the stream. If not, the codec stays on the oscillator: -EAGAIN.
+ */
 static int cs42l84_mute_stream_locked(struct snd_soc_component *component,
-				      int mute, int stream)
+				      int mute, int stream, const bool *clocked)
 {
 	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
 	unsigned int regval;
@@ -1043,18 +1062,17 @@ static int cs42l84_mute_stream_locked(struct snd_soc_component *component,
 					 * order as the mute path.
 					 */
 					dev_warn(component->dev, "PLL failed to lock: %d\n", ret);
-					snd_soc_component_update_bits(component,
-								      CS42L84_PLL_CTL1,
-								      CS42L84_PLL_CTL1_EN, 0);
-					snd_soc_component_update_bits(component,
-								      CS42L84_CCM_CTL4,
-								      CS42L84_CCM_CTL4_REFCLK_EN,
-								      0);
+					cs42l84_stop_pll(component);
 					return ret;
 				}
 
 				if (regval & CS42L84_PLL_LOCK_STATUS_ERROR)
 					dev_warn(component->dev, "PLL lock error\n");
+
+				if (clocked && !READ_ONCE(*clocked)) {
+					cs42l84_stop_pll(component);
+					return -EAGAIN;
+				}
 
 				/* PLL must be running to drive glitchless switch logic */
 				snd_soc_component_update_bits(component,
@@ -1064,6 +1082,11 @@ static int cs42l84_mute_stream_locked(struct snd_soc_component *component,
 					| FIELD_PREP(CS42L84_CCM_CTL1_MCLK_FREQ, cs42l84->pll_mclk_f));
 				usleep_range(CS42L84_CLOCK_SWITCH_DELAY_US, CS42L84_CLOCK_SWITCH_DELAY_US*2);
 			} else {
+				if (clocked && !READ_ONCE(*clocked)) {
+					cs42l84_stop_pll(component);
+					return -EAGAIN;
+				}
+
 				snd_soc_component_update_bits(component,
 					CS42L84_CCM_CTL1,
 					CS42L84_CCM_CTL1_MCLK_SRC | CS42L84_CCM_CTL1_MCLK_FREQ,
@@ -1094,7 +1117,7 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	if (stream == SNDRV_PCM_STREAM_CAPTURE)
 		WRITE_ONCE(cs42l84->resume_capture, false);
 
-	return cs42l84_mute_stream_locked(dai->component, mute, stream);
+	return cs42l84_mute_stream_locked(dai->component, mute, stream, NULL);
 }
 
 /*
@@ -1103,7 +1126,7 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
  * over the sleep would then run on the codec's own oscillator instead of the
  * bus clock. Bring it back once the host has triggered it: its DAI's trigger
  * runs before the codec's, so the bus clock is there. If the PLL doesn't lock,
- * the next trigger tries again.
+ * or the host stops the stream meanwhile, the next trigger tries again.
  */
 static void cs42l84_resume_capture_work(struct work_struct *work)
 {
@@ -1111,9 +1134,10 @@ static void cs42l84_resume_capture_work(struct work_struct *work)
 						       resume_capture_work);
 
 	guard(mutex)(&cs42l84->stream_lock);
-	if (!cs42l84->resume_capture)
+	if (!cs42l84->resume_capture || !READ_ONCE(cs42l84->resume_clocked))
 		return;
-	if (!cs42l84_mute_stream_locked(cs42l84->component, 0, SNDRV_PCM_STREAM_CAPTURE))
+	if (!cs42l84_mute_stream_locked(cs42l84->component, 0, SNDRV_PCM_STREAM_CAPTURE,
+					&cs42l84->resume_clocked))
 		WRITE_ONCE(cs42l84->resume_capture, false);
 }
 
@@ -1131,9 +1155,12 @@ static int cs42l84_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		WRITE_ONCE(cs42l84->resume_clocked, true);
 		schedule_work(&cs42l84->resume_capture_work);
 		break;
 	default:
+		/* One that runs already checks this before it leaves the oscillator */
+		WRITE_ONCE(cs42l84->resume_clocked, false);
 		cancel_work(&cs42l84->resume_capture_work);
 		break;
 	}
@@ -2179,7 +2206,11 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	i2c_set_clientdata(i2c_client, cs42l84);
 	mutex_init(&cs42l84->irq_lock);
 	mutex_init(&cs42l84->stream_lock);
-	INIT_WORK(&cs42l84->resume_capture_work, cs42l84_resume_capture_work);
+
+	ret = devm_work_autocancel(&i2c_client->dev, &cs42l84->resume_capture_work,
+				   cs42l84_resume_capture_work);
+	if (ret)
+		return ret;
 
 	ret = cs42l84_init_regmap(i2c_client, cs42l84);
 	if (ret) {
@@ -2639,6 +2670,7 @@ static void cs42l84_reset_clocks(struct cs42l84_private *cs42l84)
 			   CS42L84_CCM_CTL4_REFCLK_EN, 0);
 	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL1,
 			   CS42L84_DAC_CTL1_UNMUTE, 0);
+	WRITE_ONCE(cs42l84->resume_clocked, false);
 	if (cs42l84->stream_use & BIT(SNDRV_PCM_STREAM_CAPTURE))
 		WRITE_ONCE(cs42l84->resume_capture, true);
 	cs42l84->stream_use = 0;
