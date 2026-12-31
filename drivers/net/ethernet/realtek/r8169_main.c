@@ -916,6 +916,7 @@ struct rtl8169_private {
 	enum mac_version mac_version;
 	enum rtl_dash_type dash_type;
 	enum rtl_sfp_mode sfp_mode;
+	bool up;			/* between rtl8169_up() and rtl8169_down() */
 	struct rtl8169_tx_ring *tx_ring;
 	unsigned int num_tx_rings;
 	unsigned int tx_entries;
@@ -6393,6 +6394,11 @@ static int r8169_phy_connect(struct rtl8169_private *tp)
 
 static void rtl8169_down(struct rtl8169_private *tp)
 {
+	/* Nothing to do if the suspend has done it: NAPI can't be disabled twice */
+	if (!tp->up)
+		return;
+	tp->up = false;
+
 	disable_work_sync(&tp->wk.work);
 	/* Clear all task flags */
 	bitmap_zero(tp->wk.flags, RTL_FLAG_MAX);
@@ -6436,6 +6442,7 @@ static void rtl8169_up(struct rtl8169_private *tp)
 	if (tp->phydev)
 		rtl8169_init_phy(tp);
 
+	tp->up = true;
 	rtl8169_napi_enable(tp);
 	enable_work(&tp->wk.work);
 	rtl_reset_work(tp);
