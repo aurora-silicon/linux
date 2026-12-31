@@ -388,6 +388,8 @@ static struct apple_sleep {
 	unsigned int napcie_ports;
 	int radio_perst;
 	bool radio_perst_low;
+	int hid_en_pin;
+	bool hid_en_active_low;
 	struct {
 		void *port, *phy;
 		int idx, perst;
@@ -565,6 +567,8 @@ static void boot(void)
 	fail_port = -1;
 	pcie.t8132_sleep = true;
 	pcie.t8132_host_failed = false;
+	wake.hid_en_pin = -1;
+	wake.hid_en_active_low = false;
 	wake.napcie_ports = PORTS;
 	for (int i = 0; i < PORTS; i++) {
 		struct apple_pcie_port *p = &ports[i];
