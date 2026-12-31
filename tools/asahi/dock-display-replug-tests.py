@@ -48,6 +48,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP = (ROOT / 'drivers/gpu/drm/apple/dcp.c').read_text()
+INTERNAL = (ROOT / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
 IOMFB = (ROOT / 'drivers/gpu/drm/apple/iomfb.c').read_text()
 H17P = (ROOT / 'drivers/gpu/drm/apple/iomfb_h17p.h').read_text()
 FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
@@ -61,7 +62,8 @@ FUNCTIONS = [
     ('iomfb', 'iomfb_present_lost'), ('iomfb', 'iomfb_retire_present_locked_h17p'),
     ('iomfb', 'iomfb_retire_dropped_present_h17p'),
     ('dcp', 'dcp_swap_watchdog'), ('dcp', 'dcp_typec_keep_dptx_on_dpms'),
-    ('dcp', 'dcp_crtc_poweroff'), ('dcp', 'dcp_poweroff'),
+    ('dcp', 'dcp_fixed_hdmi_hpd_level'), ('dcp', 'dcp_crtc_poweroff'),
+    ('dcp', 'dcp_poweroff'),
 ]
 
 # name -> (source, old, new)
@@ -133,6 +135,7 @@ typedef uint64_t u64;
 typedef uint32_t u32;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define KUNIT_STATIC_STUB_REDIRECT(...) do { } while (0)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 static unsigned int infos, warns;
 #define dev_info(dev, ...) ((void)(dev), infos++)
@@ -222,7 +225,7 @@ struct apple_dcp {
 	struct { bool valid; } mode_state;
 	u64 typec_unplugs, crtc_unplugs;
 	bool typec_cable_connected, typec_crtc_off, vrr_enabled, vrr_failed, external_native;
-	bool crashed, ext_relinking, usb4_output;
+	bool crashed, ext_relinking, usb4_output, t6041_ext_idle;
 	unsigned int swap_watchdog_retrains;
 	unsigned long swap_watchdog_deadline;
 	struct delayed_work swap_watchdog_wq, typec_reconnect_wq, placeholder_edid_wq;
@@ -254,6 +257,7 @@ static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; r
 static bool iomfb_channels_idle(struct apple_dcp *d) { (void)d; return true; }
 static void dcp_peer_record_retired_v27(struct apple_dcp *d, u32 id) { (void)d; (void)id; }
 static void iomfb_queue_advance(struct apple_dcp *d) { (void)d; advanced++; }
+static bool iomfb_dropped_add_h17p(struct apple_dcp *d, struct iomfb_scanout_h17p *s) { (void)d; (void)s; return true; }
 #define list_add_tail(a, b) ((void)(a), (void)(b))
 
 /* The CRTC's power-off, outside the watchdog. */
@@ -263,8 +267,10 @@ static bool dcp_is_ext26(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_uses_soft_dpms(struct apple_dcp *d) { (void)d; return panel; }
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
+static void iomfb_edr_wind_down_v27(struct apple_dcp *d) { (void)d; }
 static int dcp_backlight_dpms(struct apple_dcp *d, bool on) { (void)d; (void)on; return 0; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_13_5_dpms_capable(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_dpms_power_off(struct apple_dcp *d) { (void)d; poweroffs++; return true; }
 static bool dcp_h17g_panel(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_has_panel(struct apple_dcp *d) { (void)d; return panel; }
@@ -272,11 +278,14 @@ static void iomfb_blank_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static int iomfb_m4_blank(struct apple_dcp *d) { (void)d; abort(); }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->usb4_output; }
 static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
-static void _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; }
+static bool _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; return true; }
+static inline void dcp_fabric_pmp_crtc_off(struct apple_dcp *d, bool stop_confirmed) { (void)d; (void)stop_confirmed; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
 static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
+static int dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static void reinit_completion(void *c) { (void)c; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on) { (void)s; if (!on) hpd_lows++; return 0; }
@@ -607,7 +616,7 @@ int main(void)
 
 
 def build(tmp, name, sources):
-    unit = PRE + define(sources['dcp'], 'DCP_SWAP_WATCHDOG_MS')
+    unit = PRE + define(INTERNAL, 'DCP_SWAP_WATCHDOG_MS')
     unit += define(sources['dcp'], 'DCP_SWAP_WATCHDOG_RETRAINS')
     for src, fn in FUNCTIONS:
         unit += function(sources[src], fn)

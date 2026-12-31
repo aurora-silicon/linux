@@ -16,7 +16,10 @@
 #define APPLE_USE_PMP
 
 #include "t6000.dtsi"
+#include "t6000-aurora.dtsi"
 #include "t600x-j314-j316.dtsi"
+#include "t600x-j314-j316-aurora.dtsi"
+#include "t600x-pcie-power.dtsi"
 #include "t6000-hwmon-rails.dtsi"
 
 / {
@@ -83,15 +86,6 @@
 	apple,machine-kind = "MacBook Pro";
 };
 
-&nub_spmi1 {
-	pmic@e {
-		compatible = "apple,maverick-pmic", "apple,spmi-nvmem";
-		reg = <0xe SPMI_USID>;
-		read-only;
-		status = "disabled";
-	};
-};
-
 &sound {
 	compatible = "apple,j316-macaudio", "apple,macaudio";
 	model = "MacBook Pro J316";
@@ -102,6 +96,8 @@
 };
 
 &isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 /* ATC3 is HDMI-only on laptops; keep tunnel 3 PIODMA disabled. */

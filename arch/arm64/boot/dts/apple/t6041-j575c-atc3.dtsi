@@ -2,7 +2,7 @@
 /*
  * The J575c's fourth back Type-C port (ADT port-location back-left): hpm3,
  * atc-phy3, usb-drd3 and dart-usb3. On the J614c/J616c ATC3 is the HDMI
- * converter's fixed DP PHY (t604x-extdisp.dtsi); here it is a USB-C port
+ * converter's fixed DP PHY (t604x-atc3-dp.dtsi); here it is a USB-C port
  * like ATC0-2, so it gets the same nodes as atcphy2/dwc3_2 in t604x.dtsi, at
  * the ADT's ATC3 addresses (ATC2's plus 0x8000000) and interrupts.
  */
@@ -45,6 +45,14 @@
 				  "recv-empty", "recv-not-empty";
 		#mbox-cells = <0>;
 		power-domains = <&ps_atc3_phymxwrap>;
+	};
+
+	atcphy3_xbar: mux@39b24c000 {
+		compatible = "apple,t6041-display-crossbar";
+		reg = <0x3 0x9b24c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc3_usb>;
+		status = "disabled";
 	};
 
 	dwc3_3_dart_0: iommu@39af00000 {
@@ -150,6 +158,7 @@
 };
 
 &ps_atc3_usb_aon {
+	apple,always-on;
 	status = "okay";
 };
 

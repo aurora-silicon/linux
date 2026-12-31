@@ -583,6 +583,7 @@ const PB_INITBM_OFF: usize = super::hw::sizes::PB_SLOTS * PB_MANAGER_STRIDE;
 const PB_CACHED_SIZE: usize = PB_INITBM_OFF + 0x100;
 const PB_PAGES_GPU_STRIDE: u64 = super::fw::buffer::PAGE_LIST_SIZE as u64 + super::hw::PAGE;
 const _: () = assert!(PB_MANAGER_STRIDE >= super::fw::buffer::pb_manager::SIZE);
+const _: () = assert!(super::hw::client::SCENE_LIST + super::fw::buffer::SCENE_LIST_SIZE as u64 <= super::hw::client::CT_META);
 const _: () = assert!(PB_MANAGER_STRIDE % 128 == 0);
 const _: () = assert!(PB_CACHED_SIZE <= super::hw::PAGE as usize);
 
@@ -752,12 +753,13 @@ impl PbRecordPool {
                     .next_pages_slot
                     .checked_mul(PB_PAGES_GPU_STRIDE)
                     .ok_or(ENOMEM)?;
-                let gva = super::hw::client::DYNAMIC
+                let dynamic = super::hw::client::dynamic(factory.wide_render_scs);
+                let gva = dynamic
                     .start
                     .checked_add(offset)
                     .ok_or(ENOMEM)?;
                 let end = gva.checked_add(PB_PAGES_GPU_STRIDE).ok_or(ENOMEM)?;
-                if end > super::hw::client::DYNAMIC.end {
+                if end > dynamic.end {
                     return Err(ENOMEM);
                 }
                 gva
@@ -1096,7 +1098,7 @@ impl ComputeArena {
         let cmds = factory.compute_cmds(hw_slot)?;
         let mut objects = factory.objects(vm);
         let unit = if shared_uma {
-            ComputeSlot::new_shared_in(&mut objects, local as u64, &cmds)?
+            ComputeSlot::new_shared_in(&mut objects, factory, local as u64, &cmds)?
         } else {
             ComputeSlot::new_in(
                 &mut objects,
@@ -1358,13 +1360,15 @@ fn pick_compute_uma_slot(
 }
 
 /// Selects `SCS_COMPUTE_UNITS` distinct hardware compute ledger indices for a VM's SCS compute
-/// set, skipping permanently quarantined units in `quarantined_mask`. Scans from `0` up so
-/// pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back to
-/// `PIPE1_COMPUTE_START..max_units`.
+/// set, skipping held or permanently quarantined compute units and compute UMA slots. Scans from
+/// `0` up so pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back
+/// to `PIPE1_COMPUTE_START..limit`.
 fn pick_scs_compute_slots(
-    quarantined_mask: u64,
+    quarantined_compute_mask: u64,
+    quarantined_compute_uma_mask: u32,
     max_units: usize,
 ) -> [usize; super::hw::sizes::SCS_COMPUTE_UNITS] {
+    let blocked = quarantined_compute_mask | u64::from(quarantined_compute_uma_mask);
     let limit = max_units
         .min(super::hw::sizes::COMPUTE_UNITS)
         .min(super::hw::sizes::COMPUTE_UMA_SLOTS)
@@ -1372,7 +1376,7 @@ fn pick_scs_compute_slots(
     let mut out = [0usize; super::hw::sizes::SCS_COMPUTE_UNITS];
     let mut found = 0usize;
     for k in 0..limit {
-        if (quarantined_mask & (1u64 << k)) == 0 {
+        if (blocked & (1u64 << k)) == 0 {
             out[found] = k;
             found += 1;
             if found == out.len() {
@@ -1690,6 +1694,7 @@ pub(crate) struct ScsPools {
 
 pub(crate) struct RenderInner {
     pub(crate) passes: KVec<PassSlot>,
+    pub(crate) ct: Option<Arc<super::object::FwObject>>,
     pub(crate) pools: PoolSet,
     /// Device-wide physical PB/UMA allocator slots `[home, alt]` bound to `pools.unit(0..2)`.
     pub(crate) base_pb_slots: [usize; BASE_PB_SLOTS],
@@ -1701,6 +1706,7 @@ pub(crate) struct RenderInner {
     pub(crate) tilemap_last: [AtomicU64; BASE_RENDER_SLOTS],
     pub(crate) tilemap_clean: [AtomicU64; BASE_RENDER_SLOTS],
     pub(crate) heap_dirty: [AtomicU64; BASE_RENDER_SLOTS],
+    pub(crate) ct_meta_dirty: [AtomicU64; BASE_RENDER_SLOTS],
     _objects: Objects,
     _bind: mmu::VmBind,
     _live: Arc<super::vm::LiveToken>,
@@ -1713,6 +1719,7 @@ pub(crate) struct PassDirty<'a> {
     pub(crate) tilemap_last: &'a AtomicU64,
     pub(crate) tilemap_clean: &'a AtomicU64,
     pub(crate) heap: &'a AtomicU64,
+    pub(crate) ct_meta: &'a AtomicU64,
 }
 impl RenderArena {
     fn new(
@@ -1726,13 +1733,29 @@ impl RenderArena {
         let mut passes = KVec::with_capacity(BASE_RENDER_SLOTS, GFP_KERNEL)?;
         for k in 0..BASE_RENDER_SLOTS {
             let cmds = factory.pass_cmds(k)?;
-            passes.push(PassSlot::new(&mut objects, k as u64, 1, &cmds)?, GFP_KERNEL)?;
+            passes.push(
+                PassSlot::new(&mut objects, k as u64, 1, &cmds, factory.cluster_meta_size)?,
+                GFP_KERNEL,
+            )?;
         }
+        let ct = if factory.cluster_meta_size > 0 {
+            Some(super::graph::alloc(
+                &mut objects,
+                super::hw::client::CT_SIZE as usize,
+                super::object::Class::Shared,
+                super::graph::Client::nc(super::hw::client::CT),
+                0,
+                false,
+            )?)
+        } else {
+            None
+        };
         let pools = PoolSet::new_with_slots_shrinkable(&mut objects, factory, vm, base_pb_slots)?;
         objects.finish_private()?;
         Ok(Arc::new(
             Self(crate::cleanup::Deferred::new(RenderInner {
                 passes,
+                ct,
                 pools,
                 base_pb_slots,
                 scs: SetOnce::new(),
@@ -1741,6 +1764,7 @@ impl RenderArena {
                 tilemap_last: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
                 tilemap_clean: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
                 heap_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+                ct_meta_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
@@ -1753,6 +1777,9 @@ impl RenderArena {
     /// cannot grow (E2BIG). Called under the VM cache's construction mutex, before any job uses
     /// them.
     fn ensure_scs(&self, factory: &Factory, vm: &mmu::Vm, seeds: super::rt::ScsSeeds) -> Result {
+        if !factory.supports_render_scs {
+            return Err(EINVAL);
+        }
         if let Some(scs) = self.scs.as_ref() {
             return if scs.pools.seeds() >= seeds.needed {
                 Ok(())
@@ -1772,6 +1799,7 @@ impl RenderArena {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn set_dirty(&self, k: usize, tpc: u64, tilemap: u64) -> Result {
         let pass = self.passes.get(k).ok_or(EINVAL)?;
         if tpc > pass.tpc.size as u64 || tilemap > pass.tilemap.size as u64 {
@@ -1850,6 +1878,7 @@ pub(crate) struct RenderExtInner {
     pub(crate) tilemap_last: KVec<AtomicU64>,
     pub(crate) tilemap_clean: KVec<AtomicU64>,
     pub(crate) heap_dirty: KVec<AtomicU64>,
+    pub(crate) ct_meta_dirty: KVec<AtomicU64>,
     _objects: Objects,
     _bind: mmu::VmBind,
     _live: Arc<super::vm::LiveToken>,
@@ -1870,14 +1899,19 @@ impl RenderExtArena {
         let mut tilemap_last = KVec::with_capacity(count, GFP_KERNEL)?;
         let mut tilemap_clean = KVec::with_capacity(count, GFP_KERNEL)?;
         let mut heap_dirty = KVec::with_capacity(count, GFP_KERNEL)?;
+        let mut ct_meta_dirty = KVec::with_capacity(count, GFP_KERNEL)?;
         for k in slots.clone() {
             let cmds = factory.pass_cmds(k)?;
-            passes.push(PassSlot::new(&mut objects, k as u64, 1, &cmds)?, GFP_KERNEL)?;
+            passes.push(
+                PassSlot::new(&mut objects, k as u64, 1, &cmds, factory.cluster_meta_size)?,
+                GFP_KERNEL,
+            )?;
             tpc_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
             tilemap_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
             tilemap_last.push(AtomicU64::new(0), GFP_KERNEL)?;
             tilemap_clean.push(AtomicU64::new(0), GFP_KERNEL)?;
             heap_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
+            ct_meta_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
         }
         objects.finish_private()?;
         Ok(Arc::new(
@@ -1889,6 +1923,7 @@ impl RenderExtArena {
                 tilemap_last,
                 tilemap_clean,
                 heap_dirty,
+                ct_meta_dirty,
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
@@ -2023,6 +2058,7 @@ impl PassOwnerArena {
                     tilemap_last: arena.tilemap_last.get(k)?,
                     tilemap_clean: arena.tilemap_clean.get(k)?,
                     heap: arena.heap_dirty.get(k)?,
+                    ct_meta: arena.ct_meta_dirty.get(k)?,
                 },
             )),
             Self::Ext(arena) => {
@@ -2035,6 +2071,7 @@ impl PassOwnerArena {
                         tilemap_last: arena.tilemap_last.get(idx)?,
                         tilemap_clean: arena.tilemap_clean.get(idx)?,
                         heap: arena.heap_dirty.get(idx)?,
+                        ct_meta: arena.ct_meta_dirty.get(idx)?,
                     },
                 ))
             }
@@ -2202,6 +2239,35 @@ impl Standby {
         (r_target + add_count as usize).saturating_sub(b_target + free_unbound)
     }
 
+    /// Reserves `count` epochs for `heap_blocks` if the pool and the caller's own `fresh` epochs
+    /// cover them, moving in only the fresh ones that are needed. Otherwise changes nothing and
+    /// returns how many more epochs the caller has to allocate.
+    ///
+    /// Until then `fresh` stays private: an epoch in the pool that isn't reserved yet is surplus to
+    /// `Cache::release_reserved()`, which could trim one for each one the caller adds.
+    fn reserve_with(
+        &mut self,
+        fresh: &mut KVec<Arc<PbEpoch>>,
+        heap_blocks: u32,
+        count: u32,
+    ) -> usize {
+        let missing = self
+            .compat_deficit(heap_blocks, count)
+            .max((self.reserved as usize + count as usize).saturating_sub(self.epochs.len()));
+        if missing > fresh.len() {
+            return missing - fresh.len();
+        }
+        for _ in 0..missing {
+            // Every epoch holds one of the `budget::LIMIT` permits, which is also the capacity.
+            if let Some(epoch) = fresh.pop() {
+                let pushed = self.epochs.push_within_capacity(epoch).is_ok();
+                debug_assert!(pushed);
+            }
+        }
+        self.add_reserved(heap_blocks, count);
+        0
+    }
+
     fn pop_evictable(&mut self, only_incompatible_with: Option<u32>) -> Option<Arc<PbEpoch>> {
         if let Some(target) = only_incompatible_with {
             let idx = self.epochs.iter().position(|e| {
@@ -2278,6 +2344,24 @@ impl Drop for RenderPrepGuard<'_> {
     }
 }
 impl Cache {
+    /// Seeds this VM's render pools again for a new firmware. Nothing may be in flight.
+    pub(crate) fn hib_reseed(&self, generation: u32) -> Result {
+        let ready = self.ready.lock();
+        if let Some(arena) = ready.render.as_ref() {
+            arena.pools.hib_reseed(generation)?;
+            if let Some(scs) = arena.scs.as_ref() {
+                scs.pools.hib_reseed(generation)?;
+            }
+        }
+        let ext = self.pb_ext.lock().clone();
+        for arena in ext.iter().flatten() {
+            if !arena.allocator.abandoned() {
+                arena.allocator.hib_reseed(generation)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(
         factory: Factory,
         bind: mmu::VmBind,
@@ -2876,6 +2960,7 @@ impl Cache {
                     None => {
                         let hw_slots = pick_scs_compute_slots(
                             hints.quarantined_compute_mask,
+                            hints.quarantined_compute_uma_mask,
                             super::params::compute_units(),
                         );
                         ready.compute_scs = Some(ComputeUnitSet::new_scs(
@@ -3143,8 +3228,11 @@ impl Cache {
             enum StandbyStep {
                 Done,
                 Evict(Arc<PbEpoch>),
-                Alloc(u32),
+                Alloc(usize),
             }
+            // Not in the pool until they cover the reservation (`Standby::reserve_with()`). Never
+            // held while waiting: another submission may need their permits to go on.
+            let mut fresh = KVec::new();
             let mut remaining = kernel::time::msecs_to_jiffies(10_000);
             loop {
                 let step = {
@@ -3155,12 +3243,17 @@ impl Cache {
                     {
                         return Err(EIO);
                     }
-                    let needed = match standby
+                    match standby
                         .reserved
                         .checked_add(render_count)
                         .filter(|&n| n <= super::budget::LIMIT)
                     {
-                        Some(n) => n,
+                        Some(_) => {}
+                        None if !fresh.is_empty() => {
+                            drop(standby);
+                            fresh.clear();
+                            continue;
+                        }
                         None => {
                             standby.waiters += 1;
                             let waited = self
@@ -3184,21 +3277,19 @@ impl Cache {
                                         .reserved
                                         .checked_add(render_count)
                                         .filter(|&n| n <= super::budget::LIMIT)
-                                        .ok_or(EBUSY)?
+                                        .ok_or(EBUSY)?;
                                 }
                             }
                         }
-                    };
-                    let deficit = standby
-                        .compat_deficit(target_heap_blocks, render_count)
-                        .max((needed as usize).saturating_sub(standby.epochs.len()));
-                    if deficit == 0 {
-                        standby.add_reserved(target_heap_blocks, render_count);
+                    }
+                    let missing =
+                        standby.reserve_with(&mut fresh, target_heap_blocks, render_count);
+                    if missing == 0 {
                         StandbyStep::Done
                     } else if let Some(stale) = standby.pop_evictable(Some(target_heap_blocks)) {
                         StandbyStep::Evict(stale)
                     } else {
-                        StandbyStep::Alloc(deficit as u32)
+                        StandbyStep::Alloc(missing)
                     }
                 };
                 match step {
@@ -3207,10 +3298,20 @@ impl Cache {
                         drop(stale);
                         continue;
                     }
-                    StandbyStep::Alloc(deficit) => {
-                        let mut epochs = super::budget::Budget::reserve(&self.budget, deficit)?;
-                        let mut fresh = KVec::with_capacity(deficit as usize, GFP_KERNEL)?;
-                        for _ in 0..deficit {
+                    StandbyStep::Alloc(missing) => {
+                        let count = missing as u32;
+                        let mut epochs = if fresh.is_empty() {
+                            super::budget::Budget::reserve(&self.budget, count)?
+                        } else if let Ok(epochs) =
+                            super::budget::Budget::try_reserve(&self.budget, count)
+                        {
+                            epochs
+                        } else {
+                            fresh.clear();
+                            continue;
+                        };
+                        fresh.reserve(missing, GFP_KERNEL)?;
+                        for _ in 0..missing {
                             fresh.push(
                                 PbEpoch::new_for(
                                     &self.factory,
@@ -3221,20 +3322,6 @@ impl Cache {
                                 GFP_KERNEL,
                             )?;
                         }
-                        let mut overflow = KVec::with_capacity(fresh.len(), GFP_KERNEL)?;
-                        {
-                            let mut standby = self.standby.lock();
-                            let closed = self.closed.load(Ordering::Acquire);
-                            for epoch in fresh {
-                                if closed {
-                                    let _ = overflow.push_within_capacity(epoch);
-                                } else if let Err(err) = standby.epochs.push_within_capacity(epoch)
-                                {
-                                    let _ = overflow.push_within_capacity(err.0);
-                                }
-                            }
-                        }
-                        drop(overflow);
                     }
                 }
             }
@@ -3484,6 +3571,12 @@ impl Prepared {
             .map(|arena| &arena.allocator)
             .ok_or(EINVAL)
     }
+    /// Seeds allocator slot `k` again if a hibernation ended the firmware it was last used on.
+    /// [`super::vm::Registry::hib_reseed`] does that for open VMs. A VM closed before the
+    /// hibernation is no longer in the registry, but may still have a render that waits.
+    pub(crate) fn hib_reseed_pb(&self, k: usize, generation: u32) -> Result {
+        self.pb_allocator(k)?.hib_reseed(generation)
+    }
     pub(crate) fn prepare_pb_in_flight(
         &self,
         k: usize,
@@ -3587,6 +3680,7 @@ impl Prepared {
                 tilemap_last: &base.tilemap_last[k],
                 tilemap_clean: &base.tilemap_clean[k],
                 heap: &base.heap_dirty[k],
+                ct_meta: &base.ct_meta_dirty[k],
             })
         } else {
             let (tier, idx) = self.render_ext_for(k).ok_or(EINVAL)?;
@@ -3596,15 +3690,28 @@ impl Prepared {
                 tilemap_last: &tier.tilemap_last[idx],
                 tilemap_clean: &tier.tilemap_clean[idx],
                 heap: &tier.heap_dirty[idx],
+                ct_meta: &tier.ct_meta_dirty[idx],
             })
         }
     }
+    /// The VM's shared 64-segment clustered tilemap buffer, if vertex clustering is supported.
+    pub(crate) fn render_ct(&self) -> Option<&super::object::FwObject> {
+        self.render.as_ref()?.ct.as_deref()
+    }
     /// Updates dirty high-water marks and last-used spans for pass slot `k` (base or extension).
-    pub(crate) fn set_pass_dirty(&self, k: usize, tpc: u64, tilemap: u64, heap: u64) -> Result {
+    pub(crate) fn set_pass_dirty(
+        &self,
+        k: usize,
+        tpc: u64,
+        tilemap: u64,
+        heap: u64,
+        ct_meta: u64,
+    ) -> Result {
         let pass = self.render_pass(k)?;
         if tpc > pass.tpc.size as u64
             || tilemap > pass.tilemap.size as u64
             || heap > pass.heap.size as u64
+            || (ct_meta != 0 && pass.ct_meta.as_deref().is_none_or(|m| ct_meta > m.size as u64))
         {
             return Err(E2BIG);
         }
@@ -3614,6 +3721,7 @@ impl Prepared {
         dirty.tilemap_last.store(tilemap, Ordering::Relaxed);
         dirty.tilemap_clean.store(0, Ordering::Relaxed);
         dirty.heap.fetch_max(heap, Ordering::Relaxed);
+        dirty.ct_meta.fetch_max(ct_meta, Ordering::Relaxed);
         Ok(())
     }
     /// The arena owning render pass slot `k`.

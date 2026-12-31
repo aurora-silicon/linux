@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Common hardware inventory for boards without a qualified boot profile.
- * Firmware fills RAM and CPU release addresses. Keep new devices disabled;
- * CPU harvesting, firmware handoff and enables need separate qualification.
+ * Apple T8142 "M5" SoC
+ *
+ * CPU and cache topology from Yureka Lilian's upstream M5 device tree.
+ * Firmware fills RAM and CPU release addresses.
  */
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
@@ -18,6 +19,51 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
+	};
+
+	/*
+	 * DRAM interface class of every T8142 board: 128-bit LPDDR5-9600, the
+	 * 153 GB/s class (one AMCC with eight 16-bit DCS channels). Lower-state
+	 * rates remain unqualified. The states are firmware DCS states, not PMGR
+	 * codes. The report only validates this and publishes it read-only.
+	 */
+	dram_opp: opp-table-dram {
+		compatible = "operating-points-v2-apple-dram";
+		opp-shared;
+
+		opp-0 {
+			opp-level = <0>;
+		};
+
+		opp-1 {
+			opp-level = <1>;
+		};
+
+		opp-2 {
+			opp-level = <2>;
+		};
+
+		opp-3 {
+			opp-level = <3>;
+		};
+
+		opp-4 {
+			opp-level = <4>;
+		};
+
+		opp-5 {
+			opp-level = <5>;
+		};
+
+		opp-6 {
+			opp-level = <6>;
+		};
+
+		opp-7 {
+			opp-level = <7>;
+			opp-hz = /bits/ 64 <4800000000>;
+			apple,data-rate = /bits/ 64 <9600000000>;
+		};
 	};
 
 	memory@10000000000 {
@@ -73,113 +119,177 @@
 		};
 
 		cpu0: cpu@0 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x0>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu1: cpu@1 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x1>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu2: cpu@2 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x2>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu3: cpu@3 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x3>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu4: cpu@4 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x4>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu5: cpu@5 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x5>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu6: cpu@10100 {
-			status = "disabled";
-			compatible = "apple,t8142-p";
 			device_type = "cpu";
+			compatible = "apple,hidra-p";
 			reg = <0 0x10100>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <1024>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
+			next-level-cache = <&l2_cache_1>;
+
+			status = "disabled";
 		};
 
 		cpu7: cpu@10101 {
-			status = "disabled";
-			compatible = "apple,t8142-p";
 			device_type = "cpu";
+			compatible = "apple,hidra-p";
 			reg = <0 0x10101>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <1024>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
+			next-level-cache = <&l2_cache_1>;
+
+			status = "disabled";
 		};
 
 		cpu8: cpu@10102 {
-			status = "disabled";
-			compatible = "apple,t8142-p";
 			device_type = "cpu";
+			compatible = "apple,hidra-p";
 			reg = <0 0x10102>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <1024>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
+			next-level-cache = <&l2_cache_1>;
+
+			status = "disabled";
 		};
 
 		cpu9: cpu@10103 {
-			status = "disabled";
-			compatible = "apple,t8142-p";
 			device_type = "cpu";
+			compatible = "apple,hidra-p";
 			reg = <0 0x10103>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <1024>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
+			next-level-cache = <&l2_cache_1>;
+
+			status = "disabled";
+		};
+
+		l2_cache_0: l2-cache-0 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <0x600000>;
+			cache-unified;
+		};
+
+		l2_cache_1: l2-cache-1 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <0x1000000>;
+			cache-unified;
 		};
 	};
 
@@ -204,6 +314,18 @@
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <24000000>;
+	};
+
+	/*
+	 * The USB controllers' suspend clock. The ADT does not give its rate.
+	 * T8140, T6040, T6050 and T8152 have 13 of its periods in a 16 kHz
+	 * period, so it is above 192 kHz and at most 208 kHz.
+	 */
+	clk_usb_suspend: clock-usb-suspend {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "clk_usb_suspend";
 	};
 
 	soc {
@@ -237,7 +359,29 @@
 			      <0x2 0x20040000 0x0 0x4000>,
 			      <0x2 0x20080000 0x0 0x4000>,
 			      <0x2 0x200c0000 0x0 0x4000>;
+			ranges;
+			#address-cells = <2>;
+			#size-cells = <2>;
 			status = "disabled";
+
+			/*
+			 * Per-channel DCS_CTL words (+0x24 in each 2 MiB DCS
+			 * channel aperture, 0x221000000..0x221e00000). Named
+			 * dcs-ctl so older kernels that reject an unexpected
+			 * dcs child ignore it and keep probing SLC allocation.
+			 */
+			dcs-ctl@221000024 {
+				reg = <0x2 0x21000024 0x0 0x4>,
+				      <0x2 0x21200024 0x0 0x4>,
+				      <0x2 0x21400024 0x0 0x4>,
+				      <0x2 0x21600024 0x0 0x4>,
+				      <0x2 0x21800024 0x0 0x4>,
+				      <0x2 0x21a00024 0x0 0x4>,
+				      <0x2 0x21c00024 0x0 0x4>,
+				      <0x2 0x21e00024 0x0 0x4>;
+				reg-names = "dcs0", "dcs1", "dcs2", "dcs3",
+					    "dcs4", "dcs5", "dcs6", "dcs7";
+			};
 		};
 
 		serial0: serial@3a5200000 {
@@ -320,6 +464,12 @@
 	pmp_report: pmp-report@3803c0000 {
 		compatible = "apple,t8142-pmp-v2-report";
 		reg = <0x3 0x803c0000 0x0 0x20000>;
+		operating-points-v2 = <&dram_opp>;
+		apple,dram-type = "lpddr5";
+		apple,data-bus-width = <128>;
+		apple,dcs-state-count = <8>;
+		apple,peak-bandwidth-bytes-per-second = /bits/ 64 <153600000000>;
+		apple,bandwidth-class-bytes-per-second = /bits/ 64 <153000000000>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";

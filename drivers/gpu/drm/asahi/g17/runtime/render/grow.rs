@@ -465,12 +465,14 @@ impl crate::g17::Shared {
                     return Err(EIO);
                 }
                 entry.pair = pair.take();
+                super::note_returned_quarantine(entry.pair.as_deref());
                 entry.clear_dependencies();
                 entry.borrowed_replay = None;
                 entry.borrowed_switch = None;
                 entry.growing = false;
                 // The grow work item requests an event pass when it finishes.
                 entry.missed_event = false;
+                self.clear_render_missed_event(slot as u8);
                 firmware.queues.hold_render_slot(slot);
             }
             if firmware.queues.render.grow.active != Some(request) {

@@ -91,8 +91,9 @@ struct pmp_floor_gov_cfg {
 	unsigned int cpu_busy_pct;	/* any one CPU at or above this counts */
 	/*
 	 * So does the busy time of one CPU cluster summed over its CPUs, in
-	 * percent of one CPU (0: off). A single thread that moves between the
-	 * CPUs of a cluster within a sample keeps no one CPU busy enough.
+	 * percent of one CPU at the cluster's highest allowed clock (0: off). A
+	 * single thread that moves between the CPUs of a cluster within a sample
+	 * keeps no one CPU busy enough.
 	 */
 	unsigned int cpu_sum_pct;
 	unsigned int gpu_busy_pct;	/* GPU work outstanding for this share */
@@ -181,6 +182,18 @@ static inline unsigned int pmp_floor_cpu_pct(unsigned long long idle0, unsigned 
 	dw = wall1 - wall0;
 	di = idle1 - idle0;
 	return di >= dw ? 0 : pmp_floor_busy_pct(dw - di, dw);
+}
+
+/*
+ * Schedutil parks light threads at low frequencies where they look busy, so
+ * scale cluster demand against the cluster's current limit. Fall back to the
+ * raw share when the clock is unknown or already at the limit.
+ */
+static inline unsigned int pmp_floor_clock_pct(unsigned int pct, unsigned int cur,
+					       unsigned int max)
+{
+	return !cur || cur >= max ? pct :
+	       (unsigned int)((unsigned long long)pct * cur / max);
 }
 
 /* CPU demand of one sample: the busiest CPU, or the busiest cluster's sum. */
@@ -375,6 +388,29 @@ static inline unsigned int pmp_floor_named_count(const unsigned char *t, size_t 
 			*rec = t + pos;
 		}
 	return found;
+}
+
+/* Bitmask of CPU-client soc-device records (EACC0/EACC, PACC0, PACC1) in @ps_group. */
+static inline unsigned long long pmp_floor_cpu_ps_mask(const unsigned char *dev,
+						       size_t dlen,
+						       unsigned long long ps_group)
+{
+	unsigned long long mask = 0;
+	unsigned int idx;
+
+	if (!dev || !dlen || dlen % PMP_FLOOR_REC_SIZE || !ps_group)
+		return 0;
+	for (idx = 0; idx < 64 && (size_t)(idx + 1) * PMP_FLOOR_REC_SIZE <= dlen; idx++) {
+		const unsigned char *nm = dev + (size_t)idx * PMP_FLOOR_REC_SIZE +
+					  PMP_FLOOR_REC_NAME;
+
+		if (!memcmp(nm, "EACC\0\0\0\0", 8) ||
+		    !memcmp(nm, "EACC0\0\0\0", 8) ||
+		    !memcmp(nm, "PACC0\0\0\0", 8) ||
+		    !memcmp(nm, "PACC1\0\0\0", 8))
+			mask |= BIT_ULL(idx);
+	}
+	return mask & ps_group;
 }
 
 /*

@@ -79,7 +79,7 @@ static void genlmsg_end(struct sk_buff*m,void*h){}
 static int wiphy_net(int*w){return 0;}
 static void genlmsg_multicast_netns(int*f,int n,struct sk_buff*m,int p,int g,gfp_t t){}
 ENCODER
-struct mt7932 {bool link_failed,stopping,connect_open,assoc_request_seen,connecting,connected,disconnecting,connect_cancelled,connect_publishing,connect_lost,rf_ready,connect_pmk_valid,roam_moving,roam_landed;
+struct mt7932 {bool link_failed,stopping,connect_open,assoc_request_seen,connecting,connected,disconnecting,connect_cancelled,connect_publishing,connect_lost,rf_ready,connect_pmk_valid,roam_moving,roam_landed;struct {bool requested;} idle;
  int connect_error,response_lock,command_mutex,data_lock,wiphy,power_work;u16 disconnect_reason;struct net_device *netdev;struct cfg80211_bss *connect_bss;u8 connect_bssid[6],connect_pmk[32],connect_sae_pwd[63],connect_sae_pwd_length,assoc_request_ies[512];unsigned assoc_request_ie_len;
  struct {struct {bool ht_supported;}ht_cap;}band2;bool power_tim,data_ready,station_signal_valid,station_rx_rate_valid,station_tx_rate_valid;unsigned long station_tx_bytes,station_rx_bytes,station_tx_packets,station_rx_packets,station_connected;u16 station_beacon_tu;};
 static unsigned long jiffies=1;
@@ -154,10 +154,10 @@ int main(void){struct net_device n={1};struct cfg80211_bss b={.beacon_interval=1
  // Already-known IEEE AP status is preserved by the complete netlink encoder.
  struct cfg80211_registered_device r={};struct cfg80211_connect_resp_params ap={.status=17};
  nl80211_send_connect_result(&r,&n,&ap,0);assert(encoded.values[NL80211_ATTR_STATUS_CODE]==17&&!encoded.seen[NL80211_ATTR_TIMED_OUT]);
- // A cancelled connect reports the cancel's reason and applies no deferral.
+ // A cancelled connect reports the cancel's reason and applies the rules that waited for it.
  m=(struct mt7932){.connecting=true,.rf_ready=true,.netdev=&n,.connect_bss=&b,.connect_cancelled=true,.connect_error=-ECANCELED,.disconnect_reason=8};
  notifications=disconnections=retirements=authorizations=carrier=carrier_offs=deferred=0;
- report_worker(&m,0,false,true);assert(notifications==0&&disconnections==1&&last_reason==8&&last_local&&!deferred);
+ report_worker(&m,0,false,true);assert(notifications==0&&disconnections==1&&last_reason==8&&last_local&&deferred==1);
  // A move that lands takes over the connection through one connect result.
  m=(struct mt7932){.connecting=true,.rf_ready=true,.netdev=&n,.connect_bss=&b,.data_ready=true,.roam_moving=true};
  notifications=disconnections=retirements=authorizations=carrier=carrier_offs=deferred=0;info_logs=err_logs=0;

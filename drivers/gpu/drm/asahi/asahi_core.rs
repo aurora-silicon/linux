@@ -5,11 +5,16 @@
 
 mod alloc;
 mod binding;
+#[path = "../aurora/bind_tables.rs"]
+mod bind_tables;
 mod buffer;
 mod channel;
 mod cleanup;
+mod cooling;
 mod debug;
 mod driver;
+#[path = "../aurora/fw_compat.rs"]
+mod fw_compat;
 mod event;
 mod file;
 mod float;
@@ -30,6 +35,8 @@ mod g16;
 mod g18;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 mod m5;
+#[cfg(any(CONFIG_DRM_ASAHI_G18, CONFIG_DRM_ASAHI_M5))]
+pub(crate) mod sksm;
 mod boot_memory;
 mod gpu;
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -48,6 +55,7 @@ mod microseq;
 mod mmu;
 mod object;
 mod pgtable;
+mod pmgr;
 mod queue;
 mod queue_share;
 mod regs;
@@ -103,6 +111,7 @@ struct DriverModule {
     _g18: kernel::driver::Registration<kernel::platform::Adapter<g18::probe::Driver>>,
     #[pin]
     _driver: kernel::driver::Registration<kernel::platform::Adapter<driver::AsahiPlatformDriver>>,
+    _idle_pools: queue::idle_pool::ShrinkerOwner,
     _legacy_rx: legacy_rx::QueueOwner,
     _cleanup: cleanup::QueueOwner,
     #[cfg(CONFIG_DRM_ASAHI_G15)]
@@ -114,11 +123,11 @@ impl kernel::InPlaceModule for DriverModule {
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { binding::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
-        unsafe { boot_memory::init() };
-        // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { queue_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { mmu::residency_init() };
+        // SAFETY: Module init runs once, before either adapter is registered below.
+        unsafe { queue::idle_pool::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { g17::exec_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
@@ -127,6 +136,7 @@ impl kernel::InPlaceModule for DriverModule {
             // Initialize the queue first, before registration can invoke probe.
             _cleanup: cleanup::QueueOwner::new()?,
             _legacy_rx: legacy_rx::QueueOwner::new()?,
+            _idle_pools: queue::idle_pool::ShrinkerOwner::new()?,
             #[cfg(CONFIG_DRM_ASAHI_G15)]
             _g15 <- kernel::driver::Registration::new(c"aurora-g15", module),
             _driver <- kernel::driver::Registration::new(
@@ -169,7 +179,7 @@ module! {
         },
         compute_preempt: i32 {
             default: -1,
-            description: "Compute preemption (-1: G14X or Debug0; 0: off; nonzero: on)",
+            description: "Compute preemption (-1: G13, G14X or Debug0; 0: off; nonzero: on)",
         },
         fault_control: u32 {
             default: 0xb,
@@ -194,9 +204,9 @@ module! {
             default: 1,
             description: "G13/G14: drain GPU events on a dedicated receive worker (0: off)",
         },
-        legacy_rx_util_min: u32 {
-            default: 512,
-            description: "G13/G14: GPU event-drain utilization minimum (0..1024)",
+        legacy_rx_util_min: i32 {
+            default: -1,
+            description: "G13/G14: GPU event-drain util_min (-1: auto/profile, 0: off, 1..1024)",
         },
         compute_timeout_max_ms: u32 {
             default: 30000,
@@ -286,6 +296,14 @@ module! {
         g16_recovery: u32 {
             default: 1,
             description: "G16: answer qualified firmware recovery handshakes",
+        },
+        g13_g14_support: i32 {
+            default: -1,
+            description: "M1/M2 (G13/G14) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
+        },
+        g15_plus_support: i32 {
+            default: -1,
+            description: "M3+ binding (-1=auto: yield to compatible DRM_AURORA, 0=off, 1=on)",
         },
     },
 }

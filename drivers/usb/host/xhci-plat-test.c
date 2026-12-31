@@ -373,6 +373,7 @@ struct xhci_s2idle_test {
 	unsigned int reads;
 	/* The generic xHCI root hub and interrupt methods, as the USB core calls them */
 	struct hc_driver driver;
+	int (*hub_status_data)(struct usb_hcd *hcd, char *buf);
 	struct device *dev;
 	char name[32];
 };
@@ -724,6 +725,50 @@ static void xhci_s2idle_link_change_awake_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, xhci_s2idle_test_rh_resumed(t));
 	KUNIT_EXPECT_TRUE(test, xhci_s2idle_test_rh_polled(t));
 	KUNIT_EXPECT_TRUE(test, readl(t->portsc) & PORT_PLC);
+}
+
+/*
+ * A change is pending until the status URB reports it or a poll finds it gone.
+ * If it stayed pending, the next status URB would poll the root hub at once and
+ * lose the time at which rh_timer is to end the resume of a USB 2 port.
+ */
+static void xhci_rh_change_gone_test(struct kunit *test)
+{
+	struct xhci_s2idle_test *t = xhci_s2idle_test_init(test, STS_EINT, 0x4002c0);
+
+	xhci_s2idle_test_irq(t);
+	KUNIT_EXPECT_TRUE(test, test_bit(HCD_FLAG_POLL_PENDING, &t->hcd->flags));
+	usb_hcd_poll_rh_status(t->hcd);
+	KUNIT_EXPECT_TRUE(test, test_bit(HCD_FLAG_POLL_PENDING, &t->hcd->flags));
+
+	/* The hub driver finds the change on its own, as when it resumes the root hub */
+	xhci_s2idle_test_clear_change(test, t, USB_PORT_FEAT_C_PORT_LINK_STATE);
+	usb_hcd_poll_rh_status(t->hcd);
+	KUNIT_EXPECT_FALSE(test, test_bit(HCD_FLAG_POLL_PENDING, &t->hcd->flags));
+}
+
+/* A look at the root hub, right after which the port changes and is polled for that */
+static int xhci_rh_test_change_after_look(struct usb_hcd *hcd, char *buf)
+{
+	struct xhci_s2idle_test *t = kunit_get_current_test()->priv;
+	int length = t->hub_status_data(hcd, buf);
+
+	t->driver.hub_status_data = t->hub_status_data;
+	xhci_s2idle_test_connect(t);
+	xhci_s2idle_test_irq(t);
+	return length;
+}
+
+/* The poll that found nothing leaves the change pending that another one found meanwhile. */
+static void xhci_rh_change_during_poll_test(struct kunit *test)
+{
+	struct xhci_s2idle_test *t = xhci_s2idle_test_init(test, 0, XHCI_S2IDLE_TEST_EMPTY);
+
+	t->hub_status_data = t->driver.hub_status_data;
+	t->driver.hub_status_data = xhci_rh_test_change_after_look;
+	usb_hcd_poll_rh_status(t->hcd);
+	KUNIT_EXPECT_TRUE(test, xhci_s2idle_test_rh_change(t));
+	KUNIT_EXPECT_TRUE(test, test_bit(HCD_FLAG_POLL_PENDING, &t->hcd->flags));
 }
 
 /* Remote wakeup from a SuperSpeed device below the port wakes the system. */
@@ -1176,6 +1221,8 @@ static struct kunit_case xhci_s2idle_test_cases[] = {
 	KUNIT_CASE(xhci_s2idle_link_change_held_test),
 	KUNIT_CASE(xhci_s2idle_link_change_resume_test),
 	KUNIT_CASE(xhci_s2idle_link_change_awake_test),
+	KUNIT_CASE(xhci_rh_change_gone_test),
+	KUNIT_CASE(xhci_rh_change_during_poll_test),
 	KUNIT_CASE(xhci_s2idle_remote_wakeup_event_test),
 	KUNIT_CASE(xhci_s2idle_connect_after_held_change_test),
 	KUNIT_CASE(xhci_s2idle_overcurrent_after_held_change_test),

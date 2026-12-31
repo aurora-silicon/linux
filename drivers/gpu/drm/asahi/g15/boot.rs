@@ -79,6 +79,8 @@ pub(crate) mod glue {
         pub(crate) fn asahi_g15_display_prepare(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
         pub(crate) fn asahi_g15_pmp_get(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
         pub(crate) fn asahi_g15_pmp_ready() -> core::ffi::c_int;
+        // Exported by the PMP report, which DRM_ASAHI selects.
+        pub(crate) fn apple_pmp_report_t6031_gfx(enable: bool) -> core::ffi::c_int;
         pub(crate) fn asahi_g15_pmp_put(dev: *mut core::ffi::c_void);
         fn asahi_g15_reserved_uat(index: u32, start: u64, size: u64) -> bool;
     }
@@ -347,10 +349,12 @@ static RTKIT_OPS: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
     recv_message: Some(rtkit_recv),
     recv_message_timed: None,
     recv_message_early: Some(rtkit_recv_early),
+    polled_ack: None,
     shmem_setup: Some(rtkit_shmem_setup),
     shmem_setup_ep: None,
     shmem_destroy: Some(rtkit_shmem_destroy),
     syslog_is_debug: None,
+    syslog_rx: None,
 };
 
 /// The GPU's RTKit client. Never freed: the firmware session lasts until reboot.

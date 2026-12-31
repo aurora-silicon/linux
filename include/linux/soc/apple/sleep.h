@@ -15,21 +15,27 @@
 struct device;
 struct resource;
 
-/*
- * A device tree that describes the T6050 firmware-driven sleep: an available
- * "apple,t6050-sleep" node. What a driver does for that sleep follows the
- * description, not a list of boards or SoCs. With @prop: the description also
- * has that property.
- */
-static inline bool apple_t6050_sleep_property(const char *prop)
+/* An available sleep controller matching @compat, optionally with @prop. */
+static inline bool apple_sleep_property(const char *compat, const char *prop)
 {
 	struct device_node *np;
 	bool ret;
 
-	np = of_find_compatible_node(NULL, NULL, "apple,t6050-sleep");
+	np = of_find_compatible_node(NULL, NULL, compat);
 	ret = np && of_device_is_available(np) && (!prop || of_property_read_bool(np, prop));
 	of_node_put(np);
 	return ret;
+}
+
+/* Match the per-board gate in the sleep driver for untested SoCs. */
+static inline bool apple_sleep_tested(const char *compat)
+{
+	return apple_sleep_property(compat, "apple,sleep-tested");
+}
+
+static inline bool apple_t6050_sleep_property(const char *prop)
+{
+	return apple_sleep_property("apple,t6050-sleep", prop);
 }
 
 static inline bool apple_t6050_sleep_described(void)
@@ -55,14 +61,23 @@ static inline bool apple_sleep_smc_policy_described(void)
 	return false;
 }
 
-/* A machine whose device tree enables the T6000 firmware-driven sleep. */
+/* A machine whose device tree enables the T6000 or T6001 firmware-driven sleep. */
 static inline bool apple_t6000_sleep_described(void)
 {
-	struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,t6000-sleep");
-	bool ret = np && of_device_is_available(np);
+	static const struct of_device_id ids[] = {
+		{ .compatible = "apple,t6000-sleep" },
+		{ .compatible = "apple,t6001-sleep" },
+		{ }
+	};
+	struct device_node *np;
 
-	of_node_put(np);
-	return ret;
+	for_each_matching_node(np, ids) {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
 }
 
 /* The SMC's sleep messages: the pmVC value and the spacings between them, used as floors */
@@ -79,8 +94,13 @@ struct apple_sleep_smc_saved_ops {
 	int (*begin)(void *data);
 	/* No TX/SRAM mutation: last returning check under the held scope. */
 	int (*check)(void *data);
-	/* Only after irreversible stops; nonzero is fatal, never cancellation. */
+	/*
+	 * Only after irreversible stops; negative is fatal, never cancellation. 1: the SMC has
+	 * answered, but an event had to be read on the way there. It can't wake the SoC any
+	 * more, so the sleep driver has to.
+	 */
 	int (*commit_notice)(void *data, u64 *sent, u64 *ack);
+	/* Without a .commit_notice, 1 means the same here. */
 	int (*late_notice)(void *data, u64 *sent, u64 *ack);
 	int (*end)(void *data);
 	/*
@@ -132,6 +152,9 @@ struct apple_sleep_pcie_port_quiesce {
 	u32 port_refclk;
 	u32 port_perst;
 	u32 phy_lane_ctl;
+	int perst_pin;
+	bool perst_active_low;
+	bool pipe_rst;
 };
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
@@ -142,11 +165,20 @@ bool apple_sleep_smc_defer_notice(void);
 bool apple_sleep_smc_gen1_keys(void);
 /* How long the SMC works on slpa after its answer, or 0 for the driver's own wait */
 unsigned int apple_sleep_smc_settle_ms(void);
+/* What the SMC's sleep messages make this sleep's entry wait before its commit */
+unsigned int apple_sleep_smc_entry_ms(void);
 /* The enclave's power word sets DEV_DISABLE once it is down, and only that counts */
 bool apple_sleep_sep_dev_disable(void);
 int apple_sleep_smc_register_saved(struct device *dev,
 	const struct apple_sleep_smc_saved_ops *ops, void *data);
 void apple_sleep_smc_unregister(struct device *dev);
+/*
+ * While the SMC has been told of the sleep over its ordinary lane (NULL: it no longer has):
+ * @look reads its outbox with interrupts off, and raises a wakeup for an event found there.
+ */
+void apple_sleep_set_smc_look(void (*look)(void *data), void *data);
+/* pm_wakeup_pending(), after that look. For .enter, before the first step it can't undo. */
+bool apple_sleep_wakeup_pending(void);
 /* Driver attests firmware idle AND its DART/GAPF release, never a generic stop request. */
 void apple_sleep_display_quiesced(struct device *dev, bool quiesced);
 /* A display coprocessor's CPU domain off and on again, for its restart after a refused sleep. */
@@ -178,12 +210,19 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
  * with interrupts off.
  */
 void apple_sleep_set_commit_stops_coprocs(bool enable);
+void apple_sleep_set_external_resume_mailbox(void *mbox);
 void apple_sleep_set_smc_woke_alone(bool alone);
 bool apple_sleep_wake_smc_only(void);
 void apple_sleep_reset_wake_state(void);
 int apple_sleep_coprocs_check_all(void);
 int apple_sleep_enclave_stop_all(void);
 bool apple_sleep_enclave_registered(void);
+bool apple_sleep_enclave_managed(void);
+int apple_sleep_register_ans_ops(void *data, int (*check)(void *),
+			int (*halt)(void *, u32 *, u32 *, u32 *),
+			int (*wake)(void *, unsigned int, u32 *));
+bool apple_sleep_sep_stop_allowed(bool prepared);
+bool apple_sleep_router_managed(void);
 int apple_sleep_coprocs_stop_all(void);
 bool apple_sleep_coprocs_ans_stopped(void);
 
@@ -200,6 +239,9 @@ void apple_sleep_coproc_unregister(struct device *dev);
  * sleep takes the deep path. False if no sleep driver can do that.
  */
 bool apple_sleep_request_deep_once(void);
+/* A valid boot mailbox can have a zero resume count before the first sleep. */
+bool apple_sleep_resume_count_available(void);
+u64 apple_sleep_resume_count(void);
 
 /*
  * Until @dev's driver unbinds: a deep sleep would be refused for @dev, as @vetoes says when
@@ -207,6 +249,16 @@ bool apple_sleep_request_deep_once(void);
  * @vetoes runs under a lock that the unbind also takes: it must not take device_lock(@dev).
  */
 int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev));
+/* For the sleep drivers' .deep_vetoed: asks each of those. */
+bool apple_sleep_driver_vetoes_deep(struct device *dev);
+
+/*
+ * For the sleep drivers: the Mac has an internal panel whose display was not handed over, so a
+ * deep sleep would wake with it dark. Asked before each deep sleep, as the handoff can come late.
+ */
+bool apple_sleep_panel_not_handed_over(void);
+/* At probe, after suspend_set_ops(): s2idle is the default there, not a deep sleep. */
+void apple_sleep_panel_default(struct device *dev);
 
 /*
  * For a registered coprocessor: the last of its stop that may still refuse the sleep, run
@@ -224,6 +276,12 @@ int apple_sleep_coproc_set_last_check(struct device *dev, int (*last_check)(void
  */
 int apple_sleep_enclave_register(struct device *dev, int (*stop)(void *data), void *data);
 void apple_sleep_enclave_unregister(struct device *dev);
+
+/*
+ * Whether apple_sep has a live PM registration for this boot: a SoC with
+ * require_enclave vetoes deep sleep to s2idle while no enclave driver is bound.
+ */
+void apple_sleep_enclave_bound(bool bound);
 
 /* Its driver has quiesced it for that last step, or has taken it back. */
 void apple_sleep_coproc_set_ready(struct device *dev, bool ready);
@@ -246,6 +304,8 @@ int apple_sleep_pmp_wake_error(void);
  * registered refuses the sleep: stopped any earlier, a later refusal would strand it.
  */
 bool apple_sleep_commit_stops_coprocs(void);
+bool apple_sleep_gpu_managed(void);
+bool apple_sleep_gpu_terminal(void);
 
 /* This firmware sleep's commit stops @dev, the internal display CPU, for good: see sleep.c. */
 bool apple_sleep_display_no_restart(struct device *dev);
@@ -341,6 +401,14 @@ void apple_sleep_lid_closed_wake(unsigned int irq);
 void apple_sleep_port_wake(bool lid_closed, unsigned int irq);
 
 /*
+ * From the SMC's driver, in its noirq resume: the SMC woke the AP for USB-C_plug alone, with the
+ * lid not closed. The wake is dark unless a port controller's driver calls
+ * apple_sleep_plug_changed() in its resume, because a cable came or went or it can't tell.
+ */
+void apple_sleep_plug_wake(unsigned int irq);
+void apple_sleep_plug_changed(struct device *dev);
+
+/*
  * From the SMC's driver, in its noirq resume: the lid as it reads now, after every
  * sleep the SMC was told of, whatever woke it.
  */
@@ -372,6 +440,17 @@ void apple_sleep_set_radio_wake_relay(bool relayed);
  * the radio's wake to the AP (the SMC names the source and the tree arms the SMC's mailbox).
  */
 bool apple_sleep_radio_wake_relayed(void);
+
+#define APPLE_SLEEP_RADIO_WAKE_WIFI	BIT(0)
+#define APPLE_SLEEP_RADIO_WAKE_BT	BIT(1)
+#define APPLE_SLEEP_RADIO_WAKE_ALL	(APPLE_SLEEP_RADIO_WAKE_WIFI | APPLE_SLEEP_RADIO_WAKE_BT)
+
+/*
+ * From radio drivers that armed a firmware-sleep wake (WoWLAN or Bluetooth wake):
+ * prevents SMC from classifying a wifibt wake as a dark wake while a radio wake is armed.
+ */
+void apple_sleep_radio_wake_set(unsigned int mask, bool armed);
+bool apple_sleep_radio_wake_armed(void);
 
 /*
  * From the SMC's driver, in its noirq resume: the SMC woke the AP for the port alone. If
@@ -455,16 +534,22 @@ bool apple_sleep_s2idle_apcie_lowered(void);
 bool apple_sleep_s2idle_ans_failed(void);
 int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 			       const struct apple_sleep_pcie_pwren *desc);
-int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc);
+int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				      const struct apple_sleep_pcie_port_quiesce *desc);
+int apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				    int pin, bool active_low);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
 static inline bool apple_sleep_smc_gen1_keys(void) { return false; }
 static inline unsigned int apple_sleep_smc_settle_ms(void) { return 0; }
+static inline unsigned int apple_sleep_smc_entry_ms(void) { return 0; }
 static inline bool apple_sleep_sep_dev_disable(void) { return false; }
 static inline int apple_sleep_smc_register_saved(struct device *dev,
 	const struct apple_sleep_smc_saved_ops *ops, void *data) { return -EOPNOTSUPP; }
 static inline void apple_sleep_smc_unregister(struct device *dev) {}
+static inline void apple_sleep_set_smc_look(void (*look)(void *data), void *data) {}
+static inline bool apple_sleep_wakeup_pending(void) { return false; }
 static inline void apple_sleep_display_quiesced(struct device *dev, bool quiesced) {}
 static inline int apple_sleep_display_power_cycle(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_sleep_coproc_register(struct device *dev, void __iomem *asc,
@@ -493,6 +578,16 @@ static inline int apple_sleep_coproc_register_first(struct device *dev,
 static inline bool apple_sleep_request_deep_once(void)
 {
 	return false;
+}
+
+static inline bool apple_sleep_resume_count_available(void)
+{
+	return false;
+}
+
+static inline u64 apple_sleep_resume_count(void)
+{
+	return 0;
 }
 
 static inline int devm_apple_sleep_deep_veto(struct device *dev,
@@ -559,6 +654,10 @@ static inline void apple_sleep_set_commit_stops_coprocs(bool enable)
 {
 }
 
+static inline void apple_sleep_set_external_resume_mailbox(void *mbox)
+{
+}
+
 static inline void apple_sleep_set_smc_woke_alone(bool alone)
 {
 }
@@ -582,9 +681,30 @@ static inline int apple_sleep_enclave_stop_all(void)
 	return 0;
 }
 
+static inline bool apple_sleep_router_managed(void)
+{
+	return false;
+}
+
+static inline int apple_sleep_register_ans_ops(void *data, int (*check)(void *),
+				      int (*halt)(void *, u32 *, u32 *, u32 *),
+			int (*wake)(void *, unsigned int, u32 *))
+{
+	return -EOPNOTSUPP;
+}
+static inline bool apple_sleep_sep_stop_allowed(bool prepared) { return false; }
+static inline bool apple_sleep_enclave_managed(void)
+{
+	return false;
+}
+
 static inline bool apple_sleep_enclave_registered(void)
 {
 	return false;
+}
+
+static inline void apple_sleep_enclave_bound(bool bound)
+{
 }
 
 static inline int apple_sleep_coprocs_stop_all(void)
@@ -601,6 +721,9 @@ static inline bool apple_sleep_commit_stops_coprocs(void)
 {
 	return false;
 }
+
+static inline bool apple_sleep_gpu_managed(void) { return false; }
+static inline bool apple_sleep_gpu_terminal(void) { return false; }
 
 static inline bool apple_sleep_dry_run(void)
 {
@@ -701,6 +824,14 @@ static inline void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 {
 }
 
+static inline void apple_sleep_plug_wake(unsigned int irq)
+{
+}
+
+static inline void apple_sleep_plug_changed(struct device *dev)
+{
+}
+
 static inline void apple_sleep_lid_at_wake(bool closed)
 {
 }
@@ -724,6 +855,21 @@ static inline void apple_sleep_set_radio_wake_relay(bool relayed)
 }
 
 static inline bool apple_sleep_radio_wake_relayed(void)
+{
+	return false;
+}
+
+#ifndef APPLE_SLEEP_RADIO_WAKE_WIFI
+#define APPLE_SLEEP_RADIO_WAKE_WIFI	BIT(0)
+#define APPLE_SLEEP_RADIO_WAKE_BT	BIT(1)
+#define APPLE_SLEEP_RADIO_WAKE_ALL	(APPLE_SLEEP_RADIO_WAKE_WIFI | APPLE_SLEEP_RADIO_WAKE_BT)
+#endif
+
+static inline void apple_sleep_radio_wake_set(unsigned int mask, bool armed)
+{
+}
+
+static inline bool apple_sleep_radio_wake_armed(void)
 {
 	return false;
 }
@@ -836,7 +982,15 @@ static inline int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 }
 
 static inline int
-apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc)
+apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				  const struct apple_sleep_pcie_port_quiesce *desc)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				int pin, bool active_low)
 {
 	return -EOPNOTSUPP;
 }

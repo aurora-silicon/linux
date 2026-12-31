@@ -28,7 +28,7 @@ HEALTHY = {
     "matching": "unverified", "os_identity": "explicit", "hwrng": "registered",
     "xarm_failures": "0", "unhandled_messages": "0", "sleep": "awake",
     "sleeps": "3", "stac": "online", "stac_onlines": "4", "pnon": "read",
-    "sse": "idle", "sse_events": "0", "hibe": "idle", "skdl": "idle",
+    "xars": "ready", "hdcp": "ready", "sse": "idle", "sse_events": "0", "hibe": "idle", "skdl": "idle",
 }
 
 
@@ -144,6 +144,50 @@ class StatusTest(unittest.TestCase):
         row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
         self.assertIn("pnon", row["detail"])
 
+    def test_the_xars_shutdown_barrier_is_reported(self):
+        rc, report, v = self.run_status()
+        self.assertEqual((rc, v["xars"]), (0, "PASS"))
+        row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
+        self.assertIn("xars=", row["value"])
+        self.assertNotIn("xars", row["detail"])
+        self.set("xars", "readonly")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["xars"]), (0, "WARN"))
+        self.set("xars", "failed")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["xars"]), (0, "WARN"))
+        self.set("xars", "absent")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["xars"]), (0, "INFO"))
+        # A kernel without the client lists xars as unserved.
+        self.set("xars", None)
+        rc, report, v = self.run_status()
+        self.assertNotIn("xars", v)
+        row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
+        self.assertIn("xars", row["detail"])
+
+    def test_the_hdcp_service_is_reported(self):
+        rc, report, v = self.run_status()
+        self.assertEqual((rc, v["hdcp"]), (0, "PASS"))
+        row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
+        self.assertIn("hdcp=", row["value"])
+        self.assertEqual(row["detail"], "")
+        self.set("hdcp", "quarantined")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["hdcp"]), (0, "WARN"))
+        self.set("hdcp", "absent")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["hdcp"]), (0, "INFO"))
+        self.set("hdcp", "pending")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["hdcp"]), (0, "INFO"))
+        # A kernel without the diagnostic lists hdcp as unserved.
+        self.set("hdcp", None)
+        rc, report, v = self.run_status()
+        self.assertNotIn("hdcp", v)
+        row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
+        self.assertIn("hdcp", row["detail"])
+
     def test_the_endpoints_checked_at_boot_are_reported(self):
         rc, report, v = self.run_status()
         self.assertEqual((rc, v["sse"], v["hibe"], v["skdl"], v["sse-events"]),
@@ -240,6 +284,47 @@ class StatusTest(unittest.TestCase):
         rc, report, v = self.run_status()
         self.assertEqual(rc, 0, report)
         self.assertEqual((v["keybag"], v["touchid"]), ("WARN", "WARN"))
+
+    def test_ready_touchid_on_desktop_without_spi_reader_passes(self):
+        self.compatible(b"apple,j473\0apple,t8112\0apple,arm-platform\0")
+        (self.root / "proc" / "device-tree" / "chassis-type").write_bytes(b"desktop\0")
+        self.set("sensor", "unbound")
+        rc, report, v = self.run_status()
+        self.assertEqual((rc, v["touchid"], v["sensor"]), (0, "PASS", "INFO"), report)
+
+    def test_ready_touchid_never_masks_a_laptop_or_unknown_spi_reader(self):
+        self.set("sensor", "unbound")
+        chassis = self.root / "proc" / "device-tree" / "chassis-type"
+        for value in (b"laptop\0", b"desktop\0laptop\0", b"desktop", None):
+            with self.subTest(chassis=value):
+                if value is None:
+                    chassis.unlink(missing_ok=True)
+                else:
+                    chassis.write_bytes(value)
+                rc, _, v = self.run_status()
+                self.assertEqual((rc, v["touchid"], v["sensor"]), (1, "PASS", "FAIL"))
+
+    def test_desktop_does_not_mask_a_bound_or_failed_spi_reader(self):
+        (self.root / "proc" / "device-tree" / "chassis-type").write_bytes(b"desktop\0")
+        for sensor in ("bound", "failed"):
+            with self.subTest(sensor=sensor):
+                self.set("sensor", sensor)
+                rc, _, v = self.run_status()
+                self.assertEqual((rc, v["sensor"]), (1, "FAIL"))
+
+    def test_desktop_with_disconnected_accessory_still_fails(self):
+        (self.root / "proc" / "device-tree" / "chassis-type").write_bytes(b"desktop\0")
+        self.set("sensor", "unbound")
+        self.set("touchid", "not-ready")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["touchid"]), (1, "FAIL"))
+
+    def test_desktop_does_not_hide_other_diagnostic_failures(self):
+        (self.root / "proc" / "device-tree" / "chassis-type").write_bytes(b"desktop\0")
+        self.set("sensor", "unbound")
+        self.set("sensor_attach", "not-ready")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["sensor"], v["sensor-attach"]), (1, "INFO", "FAIL"))
 
     def test_blocked_matching_fails(self):
         self.set("matching", "blocked")

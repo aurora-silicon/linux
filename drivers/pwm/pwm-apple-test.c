@@ -610,6 +610,56 @@ static void apple_pwm_test_full_to_zero_clears_ctrl(struct kunit *test)
 			APPLE_PWM_TEST_CTRL_ON);
 }
 
+/* linux#5932: the pulse decision. */
+static void apple_pwm_test_enable_pulse_decision(struct kunit *test)
+{
+	/* From off at a low duty: pulse first. */
+	KUNIT_EXPECT_TRUE(test, apple_pwm_needs_enable_pulse(true, false, 128, 960));
+	KUNIT_EXPECT_TRUE(test, apple_pwm_needs_enable_pulse(true, false, 1, 960));
+	/* Already running, at or above half duty, off, or no such driver: no pulse. */
+	KUNIT_EXPECT_FALSE(test, apple_pwm_needs_enable_pulse(true, true, 128, 960));
+	KUNIT_EXPECT_FALSE(test, apple_pwm_needs_enable_pulse(true, false, 480, 960));
+	KUNIT_EXPECT_FALSE(test, apple_pwm_needs_enable_pulse(true, false, 960, 960));
+	KUNIT_EXPECT_FALSE(test, apple_pwm_needs_enable_pulse(true, false, 0, 960));
+	KUNIT_EXPECT_FALSE(test, apple_pwm_needs_enable_pulse(false, false, 128, 960));
+}
+
+/* The K114s logo at its boot level (34/255 of 40 us): one pulse per start, then its duty. */
+static void apple_pwm_test_enable_pulse_apply(struct kunit *test)
+{
+	struct apple_pwm_test *ctx = test->priv;
+	u64 duty = div_u64(40000ULL * 34, 255);
+
+	ctx->fpwm->enable_pulse = true;
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, duty, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->fpwm->enable_pulses, 1U);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_ON_CYCLES),
+			(u32)mul_u64_u64_div_u64(APPLE_PWM_TEST_RATE, duty, NSEC_PER_SEC));
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL),
+			(u32)APPLE_PWM_TEST_CTRL_ON);
+
+	/* A change while lit needs none. */
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, duty / 2, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->fpwm->enable_pulses, 1U);
+
+	/* Off (brightness 0, as the panel trigger does), then on again: pulse again. */
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, 0, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, duty, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->fpwm->enable_pulses, 2U);
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, duty, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, duty, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->fpwm->enable_pulses, 3U);
+}
+
+/* Outputs without the property are unchanged. */
+static void apple_pwm_test_no_enable_pulse(struct kunit *test)
+{
+	struct apple_pwm_test *ctx = test->priv;
+
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, 5000, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->fpwm->enable_pulses, 0U);
+}
+
 static struct kunit_case apple_pwm_test_cases[] = {
 	KUNIT_CASE_PARAM(apple_pwm_test_apply_cycles, apple_pwm_test_conv_gen_params),
 	KUNIT_CASE_PARAM(apple_pwm_test_readback, apple_pwm_test_conv_gen_params),
@@ -626,6 +676,9 @@ static struct kunit_case apple_pwm_test_cases[] = {
 	KUNIT_CASE(apple_pwm_test_runtime_pm_keeps_registers),
 	KUNIT_CASE(apple_pwm_test_zero_duty_runtime_pm_readback),
 	KUNIT_CASE(apple_pwm_test_full_to_zero_clears_ctrl),
+	KUNIT_CASE(apple_pwm_test_enable_pulse_decision),
+	KUNIT_CASE(apple_pwm_test_enable_pulse_apply),
+	KUNIT_CASE(apple_pwm_test_no_enable_pulse),
 	{}
 };
 

@@ -3,6 +3,7 @@
 """Compose Stage 2 for every M2 board with the DTBs from the kernel under test."""
 
 import argparse
+from functools import cache
 import gzip
 from pathlib import Path
 import re
@@ -13,6 +14,8 @@ import libfdt
 
 ROOT = Path(__file__).resolve().parents[2]
 DTS = ROOT / "arch/arm64/boot/dts/apple"
+# The GPU maps whole UAT pages (drivers/gpu/drm/asahi/pgtable.rs).
+UAT_PAGE = 16 * 1024
 
 # Independent of the kernel Makefile so dropping a whole board cannot pass.
 # These are the board identities in the 26B123 restore manifest. Each row
@@ -50,6 +53,50 @@ def check_profile(dt, path, board):
     raise ValueError(f"{path.name}: missing MTP helper")
 
 
+@cache
+def primary_sgx_windows():
+    """Use the same register descriptions as the driver table check."""
+    checker = runpy.run_path(str(ROOT / "tools/aurora-fwabi/gpu-regslot-check.py"))
+    facts = checker["load_facts"](ROOT / checker["FACTS"])
+    windows = {}
+    for (build, _), (relative, chips) in facts.items():
+        for soc, (_, host) in chips.items():
+            # The DT resource names the primary SGX aperture. Extra banks
+            # on other dies cannot be addressed by enlarging this range.
+            slots = dict(relative)
+            slots.update((slot, (bases[0], size)) for slot, (bases, size) in host.items())
+            for slot, (offset, size) in slots.items():
+                end = (offset + size + UAT_PAGE - 1) & -UAT_PAGE
+                windows.setdefault(soc, []).append((build, slot, end))
+    return windows
+
+
+def check_sgx(dt, node, path, soc):
+    names = dt.getprop(node, "reg-names").as_stringlist()
+    reg = dt.getprop(node, "reg")
+    bus = dt.parent_offset(node)
+    address_cells = dt.getprop(bus, "#address-cells").as_uint32()
+    size_cells = dt.getprop(bus, "#size-cells").as_uint32()
+    stride = (address_cells + size_cells) * 4
+    if (names.count("sgx") != 1 or not address_cells or not size_cells or
+            len(reg) != len(names) * stride):
+        raise ValueError(f"{path.name}: restore the named sgx register range")
+    end = (names.index("sgx") + 1) * stride
+    start = end - stride
+    split = end - size_cells * 4
+    base = int.from_bytes(reg[start:split], "big")
+    span = int.from_bytes(reg[split:end], "big")
+    if not base or base % UAT_PAGE:
+        raise ValueError(f"{path.name}: restore the page-aligned sgx base")
+    windows = primary_sgx_windows().get(soc)
+    if not windows:
+        raise ValueError(f"{path.name}: missing sgx register facts for {soc}")
+    for build, slot, required in windows:
+        if span < required:
+            raise ValueError(f"{path.name}: sgx size {span:#x} misses {build} slot {slot}, "
+                             f"restore coverage through {required - 1:#x}")
+
+
 def check_tree(path, soc, board, gpu, listed):
     if not path.is_file():
         raise ValueError(f"{path.name}: restore the missing DTB to the build")
@@ -63,9 +110,11 @@ def check_tree(path, soc, board, gpu, listed):
     node = dt.get_alias("gpu")
     if not node:
         raise ValueError(f"{path.name}: restore the GPU alias")
-    compat = dt.getprop(dt.path_offset(node), "compatible").as_stringlist()
+    node = dt.path_offset(node)
+    compat = dt.getprop(node, "compatible").as_stringlist()
     if compat[0] != f"apple,agx-{soc}" or f"apple,agx-{gpu}" not in compat:
         raise ValueError(f"{path.name}: expected the {soc} / {gpu} GPU, got {compat}")
+    check_sgx(dt, node, path, soc)
     clpc = dt.path_offset("/performance-controller")
     if "apple,clpc" not in dt.getprop(clpc, "compatible").as_stringlist():
         raise ValueError(f"{path.name}: restore the CLPC compatible")

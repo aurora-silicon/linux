@@ -36,7 +36,7 @@ DTS = 'arch/arm64/boot/dts/apple'
 BINDINGS = [
     ('sleep-t8112.h', 't8112_ps_all', 't8112-pmgr.dtsi', 'pmgr'),
     ('sleep-t8112.h', 't8112_ps_aon_all', 't8112-pmgr.dtsi', 'pmgr_mini'),
-    ('sleep-t8122.h', 't8122_ps_all', 't8122-pmgr.dtsi', 'pmgr'),
+    ('sleep-t8122.h', 't8122_ps_all', ('t8122-pmgr.dtsi', 't8122-pmgr-aurora.dtsi'), 'pmgr'),
 ]
 
 # (header under drivers/soc/apple, define prefix, pmgr dtsi, PMGR instance label in it, complete)
@@ -49,10 +49,10 @@ NAMED = [
     ('sleep-t6020.h', 'T6020_PSA_', 't602x-pmgr.dtsi', 'pmgr_mini', False),
     ('sleep-t6020.h', 'T6020_PSG_', 't602x-pmgr.dtsi', 'pmgr_gfx', True),
     ('sleep-t6020.h', 'T6021_PSS_', 't602x-pmgr.dtsi', 'pmgr_south', True),
-    ('sleep-t8122.h', 'T8122_PS_', 't8122-pmgr.dtsi', 'pmgr', True),
-    ('sleep-t8122.h', 'T8122_AON_', 't8122-pmgr.dtsi', 'pmgr_mini', True),
-    ('sleep-t6030.h', 'T6030_PS_', 't6030-pmgr.dtsi', 'pmgr', False),
-    ('sleep-t6030.h', 'T6030_AON_', 't6030-pmgr.dtsi', 'pmgr_mini', False),
+    ('sleep-t8122.h', 'T8122_PS_', ('t8122-pmgr.dtsi', 't8122-pmgr-aurora.dtsi'), 'pmgr', True),
+    ('sleep-t8122.h', 'T8122_AON_', ('t8122-pmgr.dtsi', 't8122-pmgr-aurora.dtsi'), 'pmgr_mini', True),
+    ('sleep-t6030.h', 'T6030_PS_', ('t6030-pmgr.dtsi', 't6030-pmgr-aurora.dtsi'), 'pmgr', False),
+    ('sleep-t6030.h', 'T6030_AON_', ('t6030-pmgr.dtsi', 't6030-pmgr-aurora.dtsi'), 'pmgr_mini', False),
 ]
 
 # defines with a NAMED prefix that are values written to a word, not word offsets
@@ -63,13 +63,18 @@ def strip_comments(text):
     return re.sub(r'/\*.*?\*/|//[^\n]*', ' ', text, flags=re.S)
 
 
-def array(text, name):
-    m = re.search(rf'static const u32 {re.escape(name)}\[\]\s*=\s*\{{(.*?)\}};', strip_comments(text), re.S)
+def array(text, name, bound='', ctype='u32'):
+    decl = rf'static const {re.escape(ctype)} {re.escape(name)}\[{re.escape(bound)}\]'
+    m = re.search(rf'{decl}\s*=\s*\{{(.*?)\}};', strip_comments(text), re.S)
     if not m:
         return None
+    return literal_values(m[1], name)
+
+
+def literal_values(body, name):
     # Only plain integer literals, one per element: anything else (an expression, a macro) would make the
     # literals read here differ from the compiled array.
-    items = [x.strip() for x in m[1].split(',')]
+    items = [x.strip() for x in body.split(',')]
     if items and items[-1] == '':
         items.pop()
     for x in items:
@@ -156,12 +161,20 @@ def defines(text, prefix):
             re.finditer(rf'^#define ({re.escape(prefix)}[A-Z0-9_]+)[ \t]+(0x[0-9a-fA-F]+)[ \t]*$', text, re.M)}
 
 
+def dtsi_files(dtsi):
+    return (dtsi,) if isinstance(dtsi, str) else dtsi
+
+
+def read_dtsi(root, dtsi):
+    return '\n'.join((root / DTS / f).read_text() for f in dtsi_files(dtsi))
+
+
 def named(root):
     """(errors, bound (header, define) pairs, unbound (header, define) pairs) of the NAMED bindings."""
     errors, bound, unbound = [], set(), set()
     for header, prefix, dtsi, inst, complete in NAMED:
         try:
-            nodes = labels((root / DTS / dtsi).read_text())
+            nodes = labels(read_dtsi(root, dtsi))
         except ValueError as e:
             errors.append(f'{dtsi}: {e}')
             continue
@@ -189,11 +202,15 @@ def named(root):
 M2_PERIPHERALS = ('t8112-peripherals.dtsi', 't6020-peripherals.dtsi', 't6021-peripherals.dtsi')
 
 
-def reg_windows(text, label):
-    """Read one node's reg as literal address/size pairs with two cells each."""
+def node_properties(text, label):
     text = strip_comments(text)
     node, = re.finditer(rf'^\s*{label}:\s*[\w-]+@[0-9a-fA-F]+\s*\{{', text, re.M)
-    body = top_level(block(text, node.end() - 1))
+    return top_level(block(text, node.end() - 1))
+
+
+def reg_windows(text, label):
+    """Read one node's reg as literal address/size pairs with two cells each."""
+    body = node_properties(text, label)
     reg, = re.findall(r'^\s*reg\s*=\s*([^;]+);', body, re.M)
     pairs = []
     for entry in reg.split(','):
@@ -274,6 +291,65 @@ def check_m2_geometry(root):
     return errors, bound
 
 
+NCO_DRIVER = 'drivers/clk/clk-apple-nco.c'
+NCO_DTS = 't602x-die0.dtsi'
+
+
+def nco_define(text, name):
+    """Require one definition, including the entire enable-bit expression."""
+    defs = re.findall(rf'^[ \t]*#[ \t]*define[ \t]+{name}\b(.*)$', text, re.M)
+    if len(defs) != 1:
+        raise ValueError(f'expected one definition of {name}')
+    value = defs[0].strip()
+    if name.endswith('_COMPATIBLE'):
+        if re.fullmatch(r'"[^"]+"', value):
+            return value
+    elif name in ('CTRL_ENABLE', 'T6020_NCO_CTRL_EN'):
+        bit = re.fullmatch(r'BIT\((0|[1-9]\d?)\)', value)
+        if bit and int(bit[1]) < 32:
+            return 1 << int(bit[1])
+    elif re.fullmatch(r'0x[0-9a-fA-F]+|0|[1-9]\d*', value):
+        return int(value, 0)
+    raise ValueError(f'unexpected {name} definition: {value}')
+
+
+def nco_channels(size, span, stride):
+    """As in applnco_probe, count the final channel as soon as its registers fit."""
+    if not 0 < span <= stride or size < span:
+        raise ValueError('invalid channel window')
+    return (size - span) // stride + 1
+
+
+def check_nco(root):
+    """Check the sleep profile against the DT resource and the provider's register layout."""
+    try:
+        dt = (root / DTS / NCO_DTS).read_text()
+        driver = strip_comments((root / NCO_DRIVER).read_text())
+        sleep = strip_comments((root / SOC / 'sleep-t6020.h').read_text())
+        (_, size), = reg_windows(dt, 'nco')
+        compat, = re.findall(r'^\s*compatible\s*=\s*([^;]+);', node_properties(dt, 'nco'), re.M)
+        names = re.split(r'\s*,\s*(?=")', compat.strip())
+        if not all(re.fullmatch(r'"[^"]+"', n) for n in names):
+            raise ValueError('expected a list of compatible strings')
+        ids = re.findall(r'\.compatible\s*=\s*("[^"]+")', driver)
+        if not set(names).intersection(ids):
+            raise ValueError('clock driver does not match the NCO node')
+
+        stride = nco_define(driver, 'NCO_CHANNEL_STRIDE')
+        span = nco_define(driver, 'NCO_CHANNEL_REGSIZE')
+        want = {'COMPATIBLE': names[0], 'CHANS': nco_channels(size, span, stride),
+                'STRIDE': stride, 'REGSIZE': span, 'CTRL_EN': nco_define(driver, 'CTRL_ENABLE')}
+        for reg in ('CTRL', 'DIV', 'INC1', 'INC2', 'ACCINIT'):
+            want[reg] = nco_define(driver, 'REG_' + reg)
+        for suffix, value in want.items():
+            name = 'T6020_NCO_' + suffix
+            if nco_define(sleep, name) != value:
+                raise ValueError(f'{name} must equal {value}')
+    except ValueError as e:
+        return [f'M2 NCO: {e}']
+    return []
+
+
 def check(root):
     errors = []
     for header, name, dtsi, inst in BINDINGS:
@@ -286,7 +362,7 @@ def check(root):
             errors.append(f'{header}: {name} not found')
             continue
         try:
-            want = instances((root / DTS / dtsi).read_text()).get(inst)
+            want = instances(read_dtsi(root, dtsi)).get(inst)
         except ValueError as e:
             errors.append(f'{dtsi}: {e}')
             continue
@@ -301,6 +377,7 @@ def check(root):
                           f'not in the DT {[hex(x) for x in extra]}')
     errors += named(root)[0]
     errors += check_m2_geometry(root)[0]
+    errors += check_nco(root)
     return errors
 
 

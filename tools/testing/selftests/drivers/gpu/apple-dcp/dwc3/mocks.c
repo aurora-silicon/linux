@@ -3,7 +3,7 @@
 #define of_device_is_compatible(...) false
 struct apple_atcphy {
 	/* T8132-only paths are covered by drivers/apple/atc-t8132-usb3.py. */
-	bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
+	bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt, cio_usb3_tunnel;
 	/* A device role without SuperSpeed device mode runs on USB2 (hw->no_ss_device). */
 	bool usb2_device;
 	/* A CIO sleep is T8132's too, covered by tools/asahi/atc-cio-sleep-tests.py. */
@@ -16,12 +16,13 @@ struct apple_atcphy {
 
 	const struct atcphy_hw *hw;
 	struct {
-		unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy, *usb2evt;
+		unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy, *usb2evt, *dp_clock;
 	} regs;
 	struct reset_controller_dev rcdev;
 	void *dev;
 	int lock, dp_link_rate;
 	bool swap_lanes, tunnel_clock_on, tunnel_attempted, tunnel_saved, dp_only, pd_was_off, pd_state_forgotten;
+	bool tunnel_stop_pending;
 	u32 tunnel_saved_regs[12];
 	u8 tunnel_dpin_rate[2];
 	unsigned int tunnel_rate, tunnel_users;
@@ -29,7 +30,10 @@ struct apple_atcphy {
 		bool aux, pll;
 		unsigned int pairs, rate;
 	} dp_t8122;
-	bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, mode_dirty, ss_tunables,
+	struct {
+		unsigned int rate, lanes;
+	} dp_t8152;
+	bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, mode_dirty, pipe_dirty, ss_tunables,
 		usb3_tunables, dp_tunables, aux_power_requested, usb2_need_reset;
 	unsigned int dp_owned_pmas, dp_idle_pmas;
 	unsigned int dp_usb_context_valid, dp_usb_context_dirty;
@@ -85,12 +89,21 @@ enum usb_device_speed {
 	USB_SPEED_UNKNOWN, USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH,
 	USB_SPEED_WIRELESS, USB_SPEED_SUPER, USB_SPEED_SUPER_PLUS,
 };
+#define DWC31_IP 0x3331
+#define DWC31_REVISION_190A 0x3139302aU
+#define DWC31_VERSIONTYPE_SO09 0x736f3039U
+#define DWC3_IP_IS(_ip) ((dwc)->ip == _ip##_IP)
+#define DWC3_VER_IS(_ip, _ver) (DWC3_IP_IS(_ip) && (dwc)->revision == _ip##_REVISION_##_ver)
+#define DWC3_VER_TYPE_IS_WITHIN(_ip, _ver, _from, _to) \
+	(DWC3_VER_IS(_ip, _ver) && (dwc)->version_type >= _ip##_VERSIONTYPE_##_from && \
+	 (!(_ip##_VERSIONTYPE_##_to) || (dwc)->version_type <= _ip##_VERSIONTYPE_##_to))
 struct dwc3 {
 	struct phy *usb2_generic_phy[3], *usb3_generic_phy[3];
 	int num_usb2_ports, num_usb3_ports, usb2_phy, usb3_phy;
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
-	bool dis_u3_susphy_quirk, gadget_suspended, usb2_gadget_lpm_disable;
+	unsigned int ip, revision, version_type;
+	bool dis_u2_susphy_quirk, dis_u3_susphy_quirk, gadget_suspended, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };
@@ -112,7 +125,7 @@ struct dwc3_apple {
 	struct phy *usb2_phy, *usb3_phy;
 	bool fixed_hub, core_active, core_exit_pending, reset_pending, shutting_down;
 	/* Stopped for a deep sleep, and the state to bring back. */
-	bool sleep_stopped, sleep_dead, sleep_t6050, ss_diag_only;
+	bool sleep_stopped, sleep_managed, sleep_dead, sleep_t6050, ss_diag_only, sleep_wakeup;
 	enum dwc3_apple_state sleep_state;
 	/* Votes sleep DDR while the host is up; the fixtures leave it off. */
 	bool sleep_ddr;
@@ -123,7 +136,7 @@ struct dwc3_apple {
 	bool sleep_phy_wait, sleep_phy_pending;
 	/* J714s only: a SuperSpeed device looked for after a sleep; never set here. */
 	bool ss_retry;
-	bool dt_dis_u3_susphy;
+	bool dt_dis_u2_susphy, dt_dis_u3_susphy;
 	unsigned long usb2_power_off_pending, usb3_power_off_pending;
 	/* The PM sleep epoch (dwc3_apple_pm_notify()); the fixtures stay IDLE. */
 	int sleep_pm_lock;
@@ -147,6 +160,13 @@ struct dwc3_apple {
 static void __attribute__((unused)) apple_sleep_usb_slp_ddr(bool on)
 {
 	(void)on;
+}
+
+static int device_set_wakeup_enable(void *dev, bool on)
+{
+	(void)dev;
+	(void)on;
+	return 0;
 }
 #define APPLE_T6050_USB_SLEEP_RESULT 0
 static int __attribute__((unused)) dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step)
@@ -216,12 +236,12 @@ static void core_clear32(struct apple_atcphy *p, u32 o, u32 v)
 	})
 #define readl_poll_timeout_atomic readl_poll_timeout
 /* These dependencies are outside the cross-layer test; no DP ownership is seeded. */
-static int j700_dp_stop(struct apple_atcphy *p)
+static int atcphy_j700_dp_stop(struct apple_atcphy *p)
 {
 	assert(!p->dp_owned_pmas);
 	return 0;
 }
-static int j700_dp_idle_pending(struct apple_atcphy *p)
+static int atcphy_j700_dp_idle_pending(struct apple_atcphy *p)
 {
 	(void)p;
 	return 0;
@@ -252,28 +272,6 @@ static int atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
 	return 0;
 }
 
-static bool of_machine_is_compatible(const char *name)
-{
-	return !strcmp(name, "apple,t8140");
-}
-/* As in <linux/soc/apple/t8132.h>. */
-static inline bool apple_t8132_air(void)
-{
-	return of_machine_is_compatible("apple,j713") ||
-	       of_machine_is_compatible("apple,j715");
-}
-static inline bool apple_t8132_pro_mini_imac(void)
-{
-	return of_machine_is_compatible("apple,j604") ||
-	       of_machine_is_compatible("apple,j623") ||
-	       of_machine_is_compatible("apple,j624") ||
-	       of_machine_is_compatible("apple,j773g");
-}
-static inline bool apple_t8132_usb_host_first(void)
-{
-	return apple_t8132_air() || apple_t8132_pro_mini_imac();
-}
-
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(p, v) ((p) = (v))
 static void _atcphy_dwc3_reset_assert(struct apple_atcphy *p);
@@ -298,6 +296,22 @@ static int __attribute__((unused)) atcphy_configure_pipehandler_usb3_host_t8152(
 { (void)p; assert(false); return -EOPNOTSUPP; }
 static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy *p)
 { (void)p; assert(false); }
+static int __attribute__((unused))
+atcphy_t8152_dp_start(struct apple_atcphy *p, enum atcphy_mode mode)
+{
+	(void)p;
+	(void)mode;
+	assert(false);
+	return -EOPNOTSUPP;
+}
+
+static int __attribute__((unused))
+atcphy_t8152_dp_stop(struct apple_atcphy *p)
+{
+	(void)p;
+	assert(false);
+	return -EOPNOTSUPP;
+}
 
 
 static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p)
@@ -446,6 +460,13 @@ static int dwc3_host_init(struct dwc3 *d)
 }
 
 /* The xHCI start and its USB3 routing; atc-t8132-usb3 models them. */
+static void dwc3_apple_host_exit(struct dwc3_apple *a)
+{
+	a->dwc.dis_u2_susphy_quirk = a->dt_dis_u2_susphy;
+	a->dwc.dis_u3_susphy_quirk = a->dt_dis_u3_susphy;
+	dwc3_host_exit(&a->dwc);
+}
+
 static int dwc3_apple_host_start(struct dwc3_apple *a)
 {
 	return dwc3_host_init(&a->dwc);

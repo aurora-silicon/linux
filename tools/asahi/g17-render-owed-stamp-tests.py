@@ -288,6 +288,12 @@ mod module_parameters {
 
 mod g17 {
     pub(crate) fn now_ns() -> u64 { crate::now_ns() }
+    pub(crate) mod context {
+        pub(crate) type WorkStateLease = crate::WorkState;
+    }
+    pub(crate) mod fence {
+        pub(crate) type WorkStateRef = std::sync::Arc<crate::WorkState>;
+    }
     pub(crate) mod pairs {
         pub(crate) fn render_heavy_run(run: u8, _start: u64, _end: u64) -> u8 { run }
         pub(crate) fn sustained(_run: u8) -> bool { false }
@@ -835,6 +841,7 @@ impl Dev { fn as_ref(&self) -> &Self { self } }
 pub struct State(RefCell<Option<Box<Firmware>>>);
 impl State { fn lock(&self) -> RefMut<'_, Option<Box<Firmware>>> { self.0.borrow_mut() } }
 pub struct Shared { state: State, dev: Dev }
+impl Shared { fn queue_events_for_quarantine(&self) {} }
 pub struct Backend { owner: u64, shared: Shared }
 impl Backend {
     fn defer_compute_timeout(&self, _: &Arc<Packet>, _: u8, _: u32) -> g17::timeout::Decision {
@@ -938,6 +945,7 @@ mod tests {
             outer_published: true,
             generation: 1,
             packet: packet.clone(),
+            _work: Arc::new(WorkState { drained: Cell::new(true) }),
             ticket,
             kicks: [KickTimestamp, KickTimestamp],
             context_update: pair.context_update,

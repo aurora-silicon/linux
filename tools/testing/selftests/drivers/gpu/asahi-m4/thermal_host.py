@@ -7,8 +7,15 @@ import subprocess
 
 
 def build(root, out, source):
-    shim = out / 'thermal-host-include' / 'linux'
+    shim_root = out / 'thermal-host-include'
+    shim = shim_root / 'linux'
+    asm_shim = shim_root / 'asm'
     shim.mkdir(parents=True, exist_ok=True)
+    asm_shim.mkdir(parents=True, exist_ok=True)
+    (asm_shim / 'barrier.h').write_text(
+        '#pragma once\n#include <linux/kernel.h>\n'
+        '#define smp_load_acquire(p) READ_ONCE(*(p))\n'
+    )
     headers = {
         'types.h': '#pragma once\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n'
                    'typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;\n'

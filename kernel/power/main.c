@@ -169,15 +169,19 @@ int pm_notifier_call_chain_robust(unsigned long val_up, unsigned long val_down)
 {
 	int ret;
 
+	if (val_up == PM_HIBERNATION_PREPARE || val_up == PM_RESTORE_PREPARE ||
+	    val_up == PM_SUSPEND_PREPARE)
+		hibernate_clear_restored();
 	if (val_up == PM_RESTORE_PREPARE)
 		hibernate_set_loading(true);
 
 	ret = blocking_notifier_call_chain_robust(&pm_chain_head, val_up, val_down, NULL);
-
+	/* The last notifier's answer: NOTIFY_OK is no refusal, the image is still loaded. */
+	ret = notifier_to_errno(ret);
 	if (ret && val_up == PM_RESTORE_PREPARE)
 		hibernate_set_loading(false);
 
-	return notifier_to_errno(ret);
+	return ret;
 }
 
 int pm_notifier_call_chain(unsigned long val)
@@ -286,6 +290,11 @@ static ssize_t mem_sleep_store(struct kobject *kobj, struct kobj_attribute *attr
 	}
 
 	state = decode_suspend_state(buf, n);
+	if (state == PM_SUSPEND_MEM) {
+		error = suspend_select_managed_mem();
+		if (error)
+			goto out;
+	}
 	if (state < PM_SUSPEND_MAX && state > PM_SUSPEND_ON)
 		mem_sleep_current = state;
 	else

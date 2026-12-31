@@ -41,6 +41,13 @@
  * cadence after it.
  */
 #define APPLE_PMP_DARK_FAST_NS		2000000000ULL
+/*
+ * How long a dark span stays at the slow cadence while the die is not idle
+ * (see apple_pmp_dark_fast()). A light load gates its clusters all the time, so
+ * a single dark sample is ordinary. Half the busy hold leaves the other half to
+ * find a reading at the fast cadence before the hold expires.
+ */
+#define APPLE_PMP_DARK_SLOW_NS		(APPLE_PMP_GATED_HOLD_NS / 2)
 
 struct apple_pmp_gated_hold {
 	u64 valid_ns;
@@ -235,23 +242,41 @@ static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
 	if (ret == -ENODATA && h->valid_ns && h->real_valid_ns &&
 	    now >= h->real_valid_ns &&
 	    now - h->real_valid_ns < APPLE_PMP_GATED_IDLE_CAP_NS) {
-		/* A cool reading: ride out the dark sensors as described above. */
+		/*
+		 * Ride out cool dark stretches or a single transient refresh
+		 * glitch below passive throttling via apple_pmp_hold_nodata().
+		 */
 		if (apple_pmp_hold_nodata(h->valid_ns, h->valid_mc, now, idle)) {
 			*mc = h->valid_mc;
 			if (idle && h->valid_mc < APPLE_PMP_GATED_HOLD_MC)
 				h->valid_ns = now;
 			return 0;
 		}
-		/* A single PMP SRAM refresh glitch below passive throttling. */
-		if (h->valid_mc < APPLE_PMP_PASSIVE_MC &&
-		    now - h->real_valid_ns <= APPLE_PMP_TRANSIENT_HOLD_NS) {
-			*mc = h->valid_mc;
-			return 0;
-		}
 	}
 	h->valid_ns = 0;
 	h->real_valid_ns = 0;
 	return ret;
+}
+
+/*
+ * Whether an -ENODATA sample only means that there was no reading yet.
+ *
+ * Right after a bind the hold has no last reading, and every sensor can be dark
+ * because its cluster is power-gated. That is a failed sensor only once it
+ * lasts APPLE_PMP_GATED_HOLD_NS, as for a hold while the CPUs work. Call this
+ * for every raw sample. *@by_ns is when the wait ends, 0 before the first
+ * sample since the bind. A reading or any other error ends the wait for good.
+ *
+ * This is only for reporting: the sample is still an error to the policy, which
+ * keeps the CPUs and the GPU at their floor.
+ */
+static inline bool apple_pmp_first_pending(u64 *by_ns, int ret, u64 now)
+{
+	if (ret != -ENODATA)
+		*by_ns = now;
+	else if (!*by_ns)
+		*by_ns = now + APPLE_PMP_GATED_HOLD_NS;
+	return now < *by_ns;
 }
 
 /*
@@ -283,8 +308,11 @@ static inline bool apple_pmp_fault_disable(const void *failed_reader,
 /*
  * A light load runs its cluster for only part of each slow period, and a load
  * with a matching period can keep every slow sample in the gated part until the
- * hold expires. Look for a real reading at the fast cadence while the sensors
- * are dark (@ret is the raw sample's) and the die is not idle (CPUs or GPU busy).
+ * hold expires. So once a dark span (@ret is the raw sample's) has lasted
+ * APPLE_PMP_DARK_SLOW_NS and the die is not idle (CPUs or GPU busy), look for a
+ * real reading at the fast cadence. Before that the last reading is recent and
+ * cool, or apple_pmp_cooling_fast() samples fast already. With no span to
+ * measure (@dark_ns is 0) look fast at once.
  *
  * An idle machine can publish its readings in bursts shorter than the slow
  * period, and a slow poll that keeps missing them reaches
@@ -300,9 +328,23 @@ static inline bool apple_pmp_dark_fast(int ret, bool idle, u64 dark_ns,
 	if (ret != -ENODATA)
 		return false;
 	if (!idle)
-		return true;
+		return !dark_ns || now < dark_ns ||
+		       now - dark_ns >= APPLE_PMP_DARK_SLOW_NS;
 	return dark_ns && now >= dark_ns + APPLE_PMP_GATED_HOLD_NS &&
 	       now - dark_ns < APPLE_PMP_GATED_HOLD_NS + APPLE_PMP_DARK_FAST_NS;
+}
+
+/*
+ * Combined production cadence decision shared by apple_pmp_sample() and policy
+ * tests: fast whenever either cooling state/temperature/fault requires it or a
+ * dark-sensor span is inside its fast probe window.
+ */
+static inline bool apple_pmp_poll_fast(const struct apple_pmp_cooling *cooling,
+				       long held_mc, int held_ret, int raw_ret,
+				       bool die_idle, u64 dark_ns, u64 now)
+{
+	return apple_pmp_cooling_fast(cooling, held_mc, held_ret) ||
+	       apple_pmp_dark_fast(raw_ret, die_idle, dark_ns, now);
 }
 
 enum apple_pmp_zone_action {

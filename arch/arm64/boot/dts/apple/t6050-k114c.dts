@@ -41,11 +41,6 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type. */
 #include "t6050-isp.dtsi"
 
-/* No camera indicator light: capture waits for the indicator on the panel. */
-&isp0 {
-	apple,camera-indicator = <&dcp>;
-};
-
 /* The 14-inch chassis: the Neural Engine, pins, the jack, the card and the AOP */
 #include "t6050-k114.dtsi"
 
@@ -66,6 +61,7 @@
  */
 #include "t6050-k114-k116-usb.dtsi"
 #include "t6050-k114-usb.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
 
 /*
  * The touchscreen (kiwi). It sequences its own power: power method 2 with
@@ -107,3 +103,10 @@
 	touchscreen-y-mm = <199>;
 	status = "okay";
 };
+
+/* The PMP, with its values from the boot loader */
+#include "t6050-pmp.dtsi"
+
+#include "t6050-max-pmp-tunables.dtsi"
+
+#include "t6050-laptop-wake-reasons.dtsi"

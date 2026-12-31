@@ -46,6 +46,14 @@
 	};
 };
 
+&i2c0 {
+	status = "okay";
+};
+
+&ps_i2c0 {
+	status = "okay";
+};
+
 /*
  * The ISP and camera sensor have no power states here (J773s ADT no_ps), and
  * the ISP's own PMGR block sits behind ISP_SYS: keep every ISP domain off.
@@ -80,22 +88,6 @@
 
 &ps_isp_clr {
 	status = "disabled";
-};
-
-/*
- * SoC-invariant ATC3 PMGR domain wiring matching t604x-extdisp.dtsi.
- * All three domains remain disabled on J773s until ATC3 bring-up.
- */
-&ps_atc3_common {
-	apple,always-on;
-};
-
-&ps_atc3_usb_aon {
-	apple,always-on;
-};
-
-&ps_atc3_common_dp {
-	power-domains = <&ps_atc3_phymxwrap>;
 };
 
 /*

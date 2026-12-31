@@ -82,11 +82,13 @@ pub struct ObjectConfig<'a, T: DriverObject> {
     /// Opt in to revocable CPU VMAs, with driver-controlled idle eviction.
     pub reclaimable_cpu_mappings: bool,
 
-    /// Populate the backing with direct reclaim that neither swaps nor writes back.
+    /// Populate the initial backing with direct reclaim that neither swaps nor writes back.
     ///
     /// Clean page cache is released; when nothing clean is left the allocation fails quickly,
     /// without the OOM killer. Background reclaim and ordinary allocation placement are
-    /// preserved. Intended for large, fallible pin requests, not essential kernel backing.
+    /// preserved. Cleared automatically once the backing has been populated or released from
+    /// idle so post-eviction restores can reclaim and swap normally. Intended for large,
+    /// fallible pin requests, not essential kernel backing.
     pub pages_bounded_reclaim: bool,
 
     /// Reuse the DMA reservation from another GEM object.
@@ -168,12 +170,10 @@ impl<T: DriverObject> Object<T> {
         vmap: Some(bindings::drm_gem_shmem_object_vmap),
         vunmap: Some(bindings::drm_gem_shmem_object_vunmap),
         mmap: Some(bindings::drm_gem_shmem_object_mmap),
-        status: None,
-        rss: None,
         #[allow(unused_unsafe, reason = "Safe since Rust 1.82.0")]
         // SAFETY: `drm_gem_shmem_vm_ops` is a valid, static const on the C side.
         vm_ops: unsafe { &raw const bindings::drm_gem_shmem_vm_ops },
-        evict: None,
+        ..pin_init::zeroed()
     };
 
     /// `drm_gem_object_funcs` vtable for objects over driver-supplied pages.
@@ -198,6 +198,7 @@ impl<T: DriverObject> Object<T> {
         rss: None,
         vm_ops: ptr::null(),
         evict: None,
+        ..pin_init::zeroed()
     };
 
     /// Return a raw pointer to the embedded drm_gem_shmem_object.
@@ -207,37 +208,43 @@ impl<T: DriverObject> Object<T> {
 
     /// Returns the `Device` that owns this GEM object.
     pub fn dev(&self) -> &Device<T::Driver> {
-        // SAFETY: `dev` will have been initialized in `Self::new()` by `drm_gem_shmem_init()`.
+        // SAFETY: `struct drm_gem_object.dev` is set once at object creation
+        // (`drm_gem_shmem_init()` or `drm_gem_private_object_init()`) and never mutated.
+        // Note: C does not take a `drm_dev_get()` reference on the object's behalf, so the
+        // owning `Device` must outlive this `Object`.
         unsafe { Device::from_raw((*self.as_raw()).dev) }
     }
 
     extern "C" fn free_callback(obj: *mut bindings::drm_gem_object) {
         // SAFETY:
-        // - DRM always passes a valid gem object here
-        // - We used drm_gem_shmem_create() in our create_gem_object callback, so we know that
-        //   `obj` is contained within a drm_gem_shmem_object
+        // - DRM always passes a valid `struct drm_gem_object` here.
+        // - Every object using `VTABLE` or `EXTERNAL_VTABLE` embeds `drm_gem_shmem_object` in
+        //   `Object<T>` (allocated in `Object::new()`, `Object::new_external()`, or
+        //   `create_object_callback()`).
         let base = unsafe { container_of!(obj, bindings::drm_gem_shmem_object, base) };
 
         // SAFETY:
-        // - We verified above that `obj` is valid, which makes `this` valid
-        // - This function is set in AllocOps, so we know that `this` is contained within an
-        //   `Object<T>`
+        // - We verified above that `obj` is valid, which makes `this` valid.
+        // - `base` is the `obj` field of an `Object<T>`.
         let this = unsafe { container_of!(Opaque::cast_from(base), Self, obj) }.cast_mut();
 
         // We need to drop `sgt_cleanup` first, since doing so requires that the GEM object is still
         // alive.
         // SAFETY:
         // - We verified above that `this` is valid.
-        // - We are in free_callback, guaranteeing we have exclusive access to `this` and that
+        // - We are in `free_callback`, guaranteeing we have exclusive access to `this` and that
         //   `sgt_cleanup` will not be used after dropping it here.
         unsafe { ManuallyDrop::drop(&mut (*this).sgt_cleanup) };
 
         // SAFETY:
-        // - We're in free_callback - so this function is safe to call.
-        // - We won't be using the gem resources on `this` after this call.
+        // - We're in `free_callback`, so the object's refcount is zero and `drm_gem_shmem_release`
+        //   is safe to call (for external/private objects `filp`, `pages`, `cpu_pages`, and `sgt`
+        //   are null and `drm_gem_shmem_release()` delegates to `drm_gem_object_release()`).
+        // - We won't be using the GEM resources on `this` after this call.
         unsafe { bindings::drm_gem_shmem_release(base) };
 
-        // SAFETY: We're recovering the Kbox<> we created in gem_create_object()
+        // SAFETY: `this` was allocated via `KBox` in `Object::new()`, `Object::new_external()`, or
+        // `create_object_callback()`, and has no remaining references.
         let _ = unsafe { KBox::from_raw(this) };
     }
 
@@ -286,7 +293,7 @@ impl<T: DriverObject> Object<T> {
         let mut map: MaybeUninit<bindings::iosys_map> = MaybeUninit::uninit();
         let guard = DmaResvGuard::new(self);
 
-        // SAFETY: `drm_gem_shmem_vmap()` can be called with the DMA reservation lock held.
+        // SAFETY: `drm_gem_shmem_vmap_locked()` requires the DMA reservation lock, held by `guard`.
         to_result(unsafe {
             bindings::drm_gem_shmem_vmap_locked(self.as_raw_shmem(), map.as_mut_ptr())
         })?;
@@ -436,7 +443,8 @@ impl<T: DriverObject> Object<T> {
         // SAFETY: We never move out of `self`.
         let new = KBox::into_raw(unsafe { Pin::into_inner_unchecked(new) });
 
-        // SAFETY: We're taking over the owned refcount from `drm_gem_shmem_init`.
+        // SAFETY: `new` comes from `KBox::into_raw` (so it is non-null), and we take over the
+        // initial owned refcount from `drm_gem_shmem_init()`.
         let obj = unsafe { ARef::from_raw(NonNull::new_unchecked(new)) };
 
         // Start filling out values from `config`
@@ -555,7 +563,8 @@ impl<T: DriverObject> Object<T> {
         // SAFETY: We never move out of `self`.
         let new = KBox::into_raw(unsafe { Pin::into_inner_unchecked(new) });
 
-        // SAFETY: We're taking over the owned refcount from `drm_gem_private_object_init`.
+        // SAFETY: `new` comes from `KBox::into_raw` (so it is non-null), and we take over the
+        // initial owned refcount from `drm_gem_private_object_init()`.
         let obj = unsafe { ARef::from_raw(NonNull::new_unchecked(new)) };
 
         if let Some(parent_resv) = config.parent_resv_obj {
@@ -573,7 +582,8 @@ impl<T: DriverObject> Object<T> {
     }
 
     /// `gem_create_object` callback, for the objects the DRM core allocates on the driver's
-    /// behalf (dma-buf imports and dumb buffers) before it initializes their shmem part.
+    /// behalf (dma-buf imports, and dumb buffers when [`DriverObject::HAS_DUMB_BUFFERS`] is
+    /// enabled) before it initializes their shmem part.
     ///
     /// Every GEM object of the driver is taken to be an `Object<T>`, these included, so build one
     /// with the driver data from [`DriverObject::core_object_args`].
@@ -752,8 +762,9 @@ impl<T: DriverObject> Object<T> {
         if self.is_external() {
             return Err(EBUSY);
         }
-        // SAFETY: The caller's contract; the exclusive state below excludes new leases.
+        // SAFETY: The caller holds this object's DMA reservation lock.
         if !unsafe { bindings::drm_gem_shmem_is_purgeable(self.as_raw_shmem()) }
+            // SAFETY: The caller holds this object's DMA reservation lock.
             || !unsafe { bindings::drm_gem_shmem_idle_pages_releasable_locked(self.as_raw_shmem()) }
         {
             return Err(EBUSY);
@@ -761,7 +772,8 @@ impl<T: DriverObject> Object<T> {
         self.sgt_access
             .compare_exchange(0, SGT_RECLAIMING, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| EBUSY)?;
-        // SAFETY: See above.
+        // SAFETY: The caller holds the DMA reservation lock and removed all device mappings,
+        // `is_purgeable` and `is_releasable` both hold, and `SGT_RECLAIMING` excludes new leases.
         unsafe { bindings::drm_gem_shmem_purge_locked(self.as_raw_shmem()) };
         self.sgt_access.store(0, Ordering::Release);
         Ok(())
@@ -799,8 +811,8 @@ impl<T: DriverObject> gem::IntoGEMObject for Object<T> {
     }
 
     unsafe fn from_raw<'a>(obj: *mut bindings::drm_gem_object) -> &'a Self {
-        // SAFETY: The safety contract of from_gem_obj() guarantees that `obj` is contained within
-        // `Self`
+        // SAFETY: The safety contract of `IntoGEMObject::from_raw()` guarantees that `obj` is
+        // contained within `Self`.
         unsafe {
             let obj = Opaque::cast_from(container_of!(obj, bindings::drm_gem_shmem_object, base));
 
@@ -821,15 +833,18 @@ impl<T: DriverObject> driver::AllocImpl for Object<T> {
         prime_handle_to_fd: None,
         prime_fd_to_handle: None,
         gem_prime_import: None,
-        // The core creates imported and dumb objects through `gem_create_object`. Without it they
-        // would be bare `drm_gem_shmem_object`s, which every handle lookup still treats as an
-        // `Object<T>`: offer them only to drivers that can allocate the whole object.
+        // The core creates imported objects through `gem_create_object`. Without it they would be
+        // bare `drm_gem_shmem_object`s, which every handle lookup still treats as an `Object<T>`:
+        // offer `gem_prime_import_sg_table` only to drivers that can allocate the whole object.
         gem_prime_import_sg_table: if T::HAS_CORE_OBJECT_ARGS {
             Some(bindings::drm_gem_shmem_prime_import_sg_table)
         } else {
             None
         },
-        dumb_create: if T::HAS_CORE_OBJECT_ARGS {
+        // Dumb buffers are a KMS scanout facility that bypasses driver-specific GEM creation
+        // ioctls and allocates through `gem_create_object`. Expose them only to drivers that opt
+        // in via `HAS_DUMB_BUFFERS` and can allocate the whole object.
+        dumb_create: if T::HAS_CORE_OBJECT_ARGS && T::HAS_DUMB_BUFFERS {
             Some(bindings::drm_gem_shmem_dumb_create)
         } else {
             None
@@ -848,7 +863,7 @@ struct DmaResvGuard<'a, T: DriverObject>(&'a Object<T>, NotThreadSafe);
 impl<'a, T: DriverObject> DmaResvGuard<'a, T> {
     #[inline]
     fn new(obj: &'a Object<T>) -> Self {
-        // SAFETY: This lock is initialized throughout the lifetime of `object`.
+        // SAFETY: This reservation lock is initialized throughout the lifetime of `obj`.
         unsafe { bindings::dma_resv_lock(obj.raw_dma_resv(), ptr::null_mut()) };
 
         Self(obj, NotThreadSafe)
@@ -874,7 +889,9 @@ where
     D: DriverObject,
     R: Deref<Target = Object<D>>,
 {
-    /// FIXME: Should not be public!
+    /// Kernel virtual address of the mapping.
+    ///
+    /// Exposed for downstream drivers that need raw pointer access alongside [`IoBase`].
     pub addr: *mut c_void,
     owner: R,
 }
@@ -1090,9 +1107,9 @@ impl ExternalDma {
             )
         })?;
         let dir = if writable {
-            bindings::dma_data_direction_DMA_BIDIRECTIONAL
+            bindings::dma_data_direction::DMA_BIDIRECTIONAL
         } else {
-            bindings::dma_data_direction_DMA_TO_DEVICE
+            bindings::dma_data_direction::DMA_TO_DEVICE
         };
         // SAFETY: The table was built above; `dev` is bound.
         let mapped = to_result(unsafe {
@@ -1737,7 +1754,9 @@ mod tests {
 
     #[test]
     fn external_mapping_follows_a_bus_offset() -> Result {
-        // The bus of this device sees every CPU address 1 TiB up.
+        // The bus of this device sees every CPU address 1 TiB up, across the physical range below
+        // `u64::MAX - OFFSET` so hosts whose RAM starts at or above 1 TiB fall inside the bus
+        // window.
         const OFFSET: u64 = 1 << 40;
         let (dev, drm) = create_drm_dev()?;
         let parent: &device::Device<Bound> = dev.as_ref().as_ref();
@@ -1749,7 +1768,7 @@ mod tests {
                     bindings::bus_dma_region {
                         cpu_start: 0,
                         dma_start: OFFSET,
-                        size: OFFSET,
+                        size: u64::MAX - OFFSET,
                     },
                     BUS_MAP_END,
                 ],
@@ -1977,7 +1996,7 @@ mod tests {
                 GFP_KERNEL.as_raw(),
             )
         })?;
-        let dir = bindings::dma_data_direction_DMA_TO_DEVICE;
+        let dir = bindings::dma_data_direction::DMA_TO_DEVICE;
         // SAFETY: The table was built above; `dev` is bound.
         let mapped =
             to_result(unsafe { bindings::dma_map_sgtable(dev.as_raw(), sgt.get(), dir, 0) });
@@ -2073,6 +2092,209 @@ mod tests {
         assert_eq!(obj.sg_table(wrong_dev.as_ref()).err().unwrap(), EINVAL);
 
         assert_eq!(obj.sgt_access.load(Ordering::Acquire), 0);
+
+        Ok(())
+    }
+
+    struct CoreArgsDriver;
+    struct CoreArgsFile;
+    #[pin_data]
+    struct CoreArgsObject {}
+
+    impl drm::file::DriverFile for CoreArgsFile {
+        type Driver = CoreArgsDriver;
+
+        fn open(_dev: &drm::Device<CoreArgsDriver, drm::Registered>) -> Result<Pin<KBox<Self>>> {
+            Err(ENODEV)
+        }
+
+        fn as_raw(&self) -> *mut bindings::drm_file {
+            unreachable!("KUnit object tests do not open DRM files")
+        }
+    }
+
+    #[vtable]
+    impl gem::DriverObject for CoreArgsObject {
+        type Driver = CoreArgsDriver;
+        type Args = ();
+
+        fn new(
+            _dev: &drm::Device<CoreArgsDriver>,
+            _size: usize,
+            _args: Self::Args,
+        ) -> impl PinInit<Self, Error> {
+            try_pin_init!(CoreArgsObject {})
+        }
+
+        fn core_object_args(_dev: &drm::Device<CoreArgsDriver>, _size: usize) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[vtable]
+    impl drm::Driver for CoreArgsDriver {
+        type Data = KunitData;
+        type RegistrationData<'a> = ();
+        type File = CoreArgsFile;
+        type Object = Object<CoreArgsObject>;
+        type ParentDevice<Ctx: device::DeviceContext> = faux::Device<Ctx>;
+
+        const INFO: drm::DriverInfo = INFO;
+        const IOCTLS: &'static [drm::ioctl::DrmIoctlDescriptor] = &[];
+    }
+
+    struct DumbDriver;
+    struct DumbFile;
+    #[pin_data]
+    struct DumbObject {}
+
+    impl drm::file::DriverFile for DumbFile {
+        type Driver = DumbDriver;
+
+        fn open(_dev: &drm::Device<DumbDriver, drm::Registered>) -> Result<Pin<KBox<Self>>> {
+            Err(ENODEV)
+        }
+
+        fn as_raw(&self) -> *mut bindings::drm_file {
+            unreachable!("KUnit object tests do not open DRM files")
+        }
+    }
+
+    #[vtable]
+    impl gem::DriverObject for DumbObject {
+        type Driver = DumbDriver;
+        type Args = ();
+
+        const HAS_DUMB_BUFFERS: bool = true;
+
+        fn new(
+            _dev: &drm::Device<DumbDriver>,
+            _size: usize,
+            _args: Self::Args,
+        ) -> impl PinInit<Self, Error> {
+            try_pin_init!(DumbObject {})
+        }
+
+        fn core_object_args(_dev: &drm::Device<DumbDriver>, _size: usize) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[vtable]
+    impl drm::Driver for DumbDriver {
+        type Data = KunitData;
+        type RegistrationData<'a> = ();
+        type File = DumbFile;
+        type Object = Object<DumbObject>;
+        type ParentDevice<Ctx: device::DeviceContext> = faux::Device<Ctx>;
+
+        const INFO: drm::DriverInfo = INFO;
+        const IOCTLS: &'static [drm::ioctl::DrmIoctlDescriptor] = &[];
+    }
+
+    struct DumbNoCoreArgsDriver;
+    struct DumbNoCoreArgsFile;
+    #[pin_data]
+    struct DumbNoCoreArgsObject {}
+
+    impl drm::file::DriverFile for DumbNoCoreArgsFile {
+        type Driver = DumbNoCoreArgsDriver;
+
+        fn open(
+            _dev: &drm::Device<DumbNoCoreArgsDriver, drm::Registered>,
+        ) -> Result<Pin<KBox<Self>>> {
+            Err(ENODEV)
+        }
+
+        fn as_raw(&self) -> *mut bindings::drm_file {
+            unreachable!("KUnit object tests do not open DRM files")
+        }
+    }
+
+    #[vtable]
+    impl gem::DriverObject for DumbNoCoreArgsObject {
+        type Driver = DumbNoCoreArgsDriver;
+        type Args = ();
+
+        const HAS_DUMB_BUFFERS: bool = true;
+
+        fn new(
+            _dev: &drm::Device<DumbNoCoreArgsDriver>,
+            _size: usize,
+            _args: Self::Args,
+        ) -> impl PinInit<Self, Error> {
+            try_pin_init!(DumbNoCoreArgsObject {})
+        }
+    }
+
+    #[vtable]
+    impl drm::Driver for DumbNoCoreArgsDriver {
+        type Data = KunitData;
+        type RegistrationData<'a> = ();
+        type File = DumbNoCoreArgsFile;
+        type Object = Object<DumbNoCoreArgsObject>;
+        type ParentDevice<Ctx: device::DeviceContext> = faux::Device<Ctx>;
+
+        const INFO: drm::DriverInfo = INFO;
+        const IOCTLS: &'static [drm::ioctl::DrmIoctlDescriptor] = &[];
+    }
+
+    #[test]
+    fn dumb_create_requires_opt_in_and_core_args() -> Result {
+        use driver::AllocImpl as _;
+
+        // Neither `core_object_args` nor `HAS_DUMB_BUFFERS`: no core-allocated paths.
+        assert!(Object::<KunitObject>::ALLOC_OPS.gem_create_object.is_none());
+        assert!(Object::<KunitObject>::ALLOC_OPS
+            .gem_prime_import_sg_table
+            .is_none());
+        assert!(Object::<KunitObject>::ALLOC_OPS.dumb_create.is_none());
+
+        // `core_object_args` only (render-only drivers): PRIME import works, dumb buffers stay off.
+        assert!(Object::<CoreArgsObject>::ALLOC_OPS
+            .gem_create_object
+            .is_some());
+        assert!(Object::<CoreArgsObject>::ALLOC_OPS
+            .gem_prime_import_sg_table
+            .is_some());
+        assert!(Object::<CoreArgsObject>::ALLOC_OPS.dumb_create.is_none());
+
+        let reg = faux::Registration::new(c"CoreArgsKunit", None)?;
+        let drm =
+            UnregisteredDevice::<CoreArgsDriver>::new(reg.as_ref(), try_pin_init!(KunitData {}))?;
+        // SAFETY: `drm` is live and `driver` points to the static `drm_driver` vtable.
+        let core_drv = unsafe { &*(*drm.as_raw()).driver };
+        assert!(core_drv.gem_create_object.is_some());
+        assert!(core_drv.gem_prime_import_sg_table.is_some());
+        assert!(core_drv.dumb_create.is_none());
+        drop(drm);
+        drop(reg);
+
+        // Explicit `HAS_DUMB_BUFFERS` with `core_object_args`: dumb buffers are exposed.
+        assert!(Object::<DumbObject>::ALLOC_OPS.gem_create_object.is_some());
+        assert!(Object::<DumbObject>::ALLOC_OPS
+            .gem_prime_import_sg_table
+            .is_some());
+        assert!(Object::<DumbObject>::ALLOC_OPS.dumb_create.is_some());
+
+        let reg = faux::Registration::new(c"DumbKunit", None)?;
+        let drm = UnregisteredDevice::<DumbDriver>::new(reg.as_ref(), try_pin_init!(KunitData {}))?;
+        // SAFETY: `drm` is live and `driver` points to the static `drm_driver` vtable.
+        let dumb_drv = unsafe { &*(*drm.as_raw()).driver };
+        assert!(dumb_drv.dumb_create.is_some());
+        drop(drm);
+        drop(reg);
+
+        // `HAS_DUMB_BUFFERS` without `core_object_args`: still disabled to avoid bare objects.
+        assert!(Object::<DumbNoCoreArgsObject>::ALLOC_OPS
+            .gem_create_object
+            .is_none());
+        assert!(Object::<DumbNoCoreArgsObject>::ALLOC_OPS
+            .gem_prime_import_sg_table
+            .is_none());
+        assert!(Object::<DumbNoCoreArgsObject>::ALLOC_OPS
+            .dumb_create
+            .is_none());
 
         Ok(())
     }

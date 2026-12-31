@@ -258,9 +258,9 @@ def structural(mutation):
     pub_compute = item(runtime_rs, 'fn publish_compute_inputs(')
     pub_compute = mutate(
         pub_compute,
-        '''            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
-                return Err(EAGAIN);
-            }''',
+        '''                if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
+                    return Err(EAGAIN);
+                }''',
         '',
         mutation,
         'resolve-compute-skips-pending',
@@ -273,7 +273,7 @@ def structural(mutation):
         'return Err(EAGAIN);',
     )
 
-    direct_c = item(runtime_rs, 'fn resolve_direct_sources(')
+    direct_c = item(runtime_rs, "fn resolve_direct_sources<'a>(")
     direct_c = mutate(
         direct_c,
         '''            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
@@ -292,7 +292,7 @@ def structural(mutation):
         'let published = source.submission.published_source(generation)?;',
     )
 
-    direct_r = item(runtime_rs, 'pub(super) fn resolve_direct_render_sources(')
+    direct_r = item(runtime_rs, "pub(super) fn resolve_direct_render_sources<'a>(")
     direct_r = mutate(
         direct_r,
         '''            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
@@ -311,12 +311,12 @@ def structural(mutation):
         'if source.submission.is_multi_member() {',
     )
 
-    resolve_r = item(submit_rs, 'fn resolve_render_inputs(')
+    resolve_r = item(submit_rs, "fn resolve_render_inputs<'a>(")
     resolve_r = mutate(
         resolve_r,
-        '''            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
-                return Err(EAGAIN);
-            }''',
+        '''                if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
+                    return Err(EAGAIN);
+                }''',
         '',
         mutation,
         'resolve-render-skips-pending',

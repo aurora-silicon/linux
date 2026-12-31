@@ -7,7 +7,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,20 +30,21 @@ def main():
     args = parser.parse_args()
     paths = ['drivers/pci/controller/pcie-apple-cio.c',
              'drivers/thunderbolt/apple-cio-sleep.c',
-             'drivers/pci/controller/pcie-apple.c', 'drivers/thunderbolt/apple.c']
+             'drivers/thunderbolt/apple-cio.h']
     sources = {p: (ROOT / p).read_text() for p in paths}
     names = ['apple_nhi_cio_phy',
              'apple_nhi_cio_prepare', 'apple_nhi_cio_start_cpu', 'apple_nhi_cio_power_on',
-             'apple_nhi_cio_wake', 'apple_nhi_cio_domains_off', 'apple_nhi_cio_dart_off',
+             'apple_nhi_cio_degrade', 'apple_nhi_cio_wake', 'apple_nhi_cio_domains_off', 'apple_nhi_cio_dart_off',
              'apple_nhi_cio_suspend', 'apple_nhi_cio_resume', 'apple_nhi_cio_complete']
     # The PHY's steps, as T8132's lane PHY handle takes them (T6050's calls are not modelled).
     steps = re.search(r'^enum \{ CIO_PHY_PREPARE,[^\n]+', sources[paths[1]], re.M).group()
     methods = steps + '\n' + '\n'.join(function(sources[paths[1]], n) for n in names)
     defines = '\n'.join(re.findall(r'^#define\s+(?:PORT_|APPLE_CIO_M3_|APPLE_CIO_LSTX_)[^\n]+',
-                                    sources[paths[2]] + sources[paths[3]], re.M))
+                                    pcie_source() + sources[paths[2]], re.M))
     fixture = Path(__file__).with_suffix('.c').read_text()
     fixture = fixture.replace('/* ACTUAL_PORT_DEFINES */', defines)
-    fixture = fixture.replace('/* ACTUAL_PCIE */', sources[paths[0]])
+    fixture = fixture.replace('/* ACTUAL_PCIE */',
+                              re.sub(r'^#include [^\n]*\n', '', sources[paths[0]], flags=re.M))
     fixture = fixture.replace('/* ACTUAL_NHI */', methods)
     mutations = {
         'forget-local-perst-loss': ('\t\tgoto unwind;\n\tpcie->cio_port_reset = true;',
@@ -71,6 +77,38 @@ def main():
                                   'false'),
         'skip-planned-s2idle': ('(pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !READ_ONCE(anhi->cio_s2idle))',
                                 'true'),
+        'panic-on-wake-fail': ('if (ret) {\n\t\tapple_nhi_cio_degrade(anhi, "CIO wake", ret);\n\t\treturn 0;',
+                               'if (ret) {\n\t\treturn ret;'),
+        'wake-fail-skip-abort': ('tb_cio_wake_abort_to_lost(anhi->tb);', '(void)0;'),
+        'wake-fail-keeps-dp-aux-armed': ('anhi->dp_aux_armed = false;', '(void)0;'),
+        'wake-fail-skip-pci-lost': ('anhi->dp_aux_armed = false;\n\tif (anhi->cio_pcie)\n\t\tapple_pcie_tunnel_cio_lost(anhi->cio_pcie);',
+                                    'anhi->dp_aux_armed = false;'),
+        'wake-fail-skip-wake-restart-owed': ('WRITE_ONCE(acio->wake_restart_owed, true);',
+                                             '(void)0;'),
+        'wake-fail-keeps-refused': ('WRITE_ONCE(acio->wake_restart_refused, false);',
+                                    '(void)0;'),
+        'wake-fail-keeps-degraded': ('WRITE_ONCE(acio->wake_restart_degraded, false);',
+                                     '(void)0;'),
+        'wake-fail-skip-link-lost': ('apple_nhi_link_lost(&anhi->nhi);', '(void)0;'),
+        't6050-panics-on-restart-fail': ('} else if (anhi->cio_restart_failed) {',
+                                         '} else if (!anhi->cio_t6050 && anhi->cio_restart_failed) {'),
+        't6050-degrade-keeps-usb-tunnel': ('int phy = apple_nhi_cio_phy(anhi, CIO_PHY_LOST);\n\n\t\tdev_warn',
+                                           'int phy = 0;\n\n\t\tdev_warn'),
+        'restart-fail-skip-degrade': ('} else if (anhi->cio_restart_failed) {',
+                                      '} else if (false) {'),
+        'restart-fail-skip-going-away': ('if (anhi->cio_restart_failed)\n\t\tanhi->nhi.going_away = true;',
+                                         '(void)0;'),
+        'restart-fail-skip-rtk-off': ('WRITE_ONCE(acio->rtk_off, true);', '(void)0;'),
+        'restart-fail-skip-mbox-off-lstx': ('ret = apple_cio_lstx_release(acio);\n\t\tif (ret) {\n\t\t\tapple_rtkit_mailbox_off(acio->rtk);',
+                                            'ret = apple_cio_lstx_release(acio);\n\t\tif (ret) {'),
+        'restart-fail-skip-mbox-off-m3': ('apple_cio_log_state(acio, "CIO firmware not ready");\n\t\t\tapple_rtkit_mailbox_off(acio->rtk);',
+                                          'apple_cio_log_state(acio, "CIO firmware not ready");'),
+        'restart-fail-logs-unclocked': ('if (anhi->cio_cpu_started)\n\t\t\t\tapple_cio_log_state(acio, "CIO restart failed");',
+                                        'apple_cio_log_state(acio, "CIO restart failed");'),
+        'complete-ignores-all-dart-err': ('if (anhi->cio_restart_failed && dart == -EIO)',
+                                          'if (anhi->cio_restart_failed && dart)'),
+        'complete-shortcircuits-phy': ('int phy = apple_nhi_cio_phy(anhi, CIO_PHY_FINISH);\n\n\t\t/*\n\t\t * A degraded',
+                                       'int phy = dart ? 0 : apple_nhi_cio_phy(anhi, CIO_PHY_FINISH);\n\n\t\t/*\n\t\t * A degraded'),
     }
     variants = {'real': fixture}
     for name, (old, new) in mutations.items():

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Generate the DCP method size table from drivers/gpu/drm/apple/dcp-fw-facts.json.
+"""Generate the DCP method size table from tools/aurora-fwabi/facts/dcp/dcp-fw-facts.json.
 
 The facts give, per firmware interface version, every host-to-firmware
 method tag with its input and output payload sizes. The generator prints a
@@ -37,6 +37,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP = ROOT / 'drivers/gpu/drm/apple'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/dcp/dcp-fw-facts.json'
 
 # Every driver method table and the firmware interface it speaks:
 # (source in drivers/gpu/drm/apple, table, interface in dcp-fw-facts.json).
@@ -117,7 +118,7 @@ def check(methods, source, table):
 
 def poweroff_calls(dcp_c):
     """Label -> the backend power-off calls of its case in dcp.c's _dcp_poweroff() switch."""
-    m = re.search(r'\nstatic void _dcp_poweroff\(.*?\n\tswitch \(dcp->fw_compat\) \{\n(.*?)\n\t\}\n', dcp_c, re.S)
+    m = re.search(r'\nstatic (?:void|bool) _dcp_poweroff\(.*?\n\tswitch \(dcp->fw_compat\) \{\n(.*?)\n\t\}\n', dcp_c, re.S)
     assert m, 'dcp.c: no _dcp_poweroff() switch on fw_compat'
     out = {}
     for labels, body in re.findall(r'((?:\tcase \w+:\n)+)(.*?)\t\tbreak;\n', m[1], re.S):
@@ -134,7 +135,7 @@ def backend_of(name, sources):
     for src, text in sources.items():
         fw = re.search(r'^#define DCP_FW (\w+)$', text, re.M)
         renamed = re.findall(r'^#define (iomfb_\w+) (iomfb_\w+)$', text, re.M)
-        if re.search(rf'^void {name}\(struct apple_dcp \*dcp\)$', text, re.M):
+        if re.search(rf'^(?:void|bool) {name}\(struct apple_dcp \*dcp\)$', text, re.M):
             hits.add(src)
         elif fw and any(new == name and old == f'iomfb_poweroff_{fw[1]}' for old, new in renamed):
             hits.add(src)
@@ -176,14 +177,14 @@ def labels(facts, dcp_c, version_utils, sources):
 
 def tree_labels(facts_path=None):
     """labels() on the tree."""
-    facts = json.loads(Path(facts_path or DCP / 'dcp-fw-facts.json').read_text())
+    facts = json.loads(Path(facts_path or FACTS).read_text())
     sources = {p.name: p.read_text() for p in sorted(DCP.glob('iomfb*.c'))}
     return labels(facts, (DCP / 'dcp.c').read_text(), (DCP / 'version_utils.h').read_text(), sources)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--facts', default=str(DCP / 'dcp-fw-facts.json'))
+    ap.add_argument('--facts', default=str(FACTS))
     ap.add_argument('--interface', default='27.2')
     ap.add_argument('--check', metavar='FILE')
     ap.add_argument('--table', default='dcp_methods_27_2')

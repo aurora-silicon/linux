@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def function(source, name):
-    match = re.search(r'^static (?:int|void) ' + name + r'\([^;]*?\)\n\{', source,
+    match = re.search(r'^(?:static )?(?:int|void) ' + name + r'\([^;]*?\)\n\{', source,
                       re.M | re.S)
     if not match:
         raise ValueError(name)
@@ -54,7 +54,7 @@ struct tb_port { struct tb_switch *sw; struct tb_port *remote; struct tb_switch 
 struct tb_switch { bool is_unplugged; struct tb_port *ports; };
 struct tb_nhi { unsigned quirks, host_dp_policy; };
 struct tb { int lock; struct tb_switch *root_switch; struct tb_nhi *nhi; };
-struct tb_cm { bool hotplug_active, resume_cleanup_pending, dp_tunnel_pending;
+struct tb_cm { bool hotplug_active, resume_cleanup_pending, dp_tunnel_pending, cio_wake_aborted;
  struct list_head tunnel_list; };
 struct tb_tunnel { int unused; };
 struct device { void *data; };
@@ -114,6 +114,8 @@ static void tb_free_unplugged_children(struct tb_switch *s)
 }
 static void tb_free_unplugged_xdomains(struct tb_switch *s)
 { assert(tb.lock && stage==2); stage=3; }
+static void tb_free_offline_retimers(struct tb_switch *s)
+{ assert(tb.lock && s==&root && stage==3); }
 static void tb_restore_children(struct tb_switch *s) { assert(tb.lock); }
 static void tb_switch_discover_tunnels(struct tb_switch *s, struct list_head *l, bool alloc)
 { assert(tb.lock); discovery++; }
@@ -131,6 +133,7 @@ static void tb_scan_switch(struct tb_switch *s)
 static void tb_restore_dp_resources(struct tb_switch *s) { assert(tb.lock && client_awake); }
 static void tb_tunnel_dp(struct tb *t) { assert(tb.lock && client_awake); }
 static void tb_dp_relink_replay(struct tb *t) { assert(tb.lock && client_awake); }
+static void tb_cio_abort_cleanup(struct tb *t) { assert(tb.lock && cm.cio_wake_aborted); }
 '''
 
 FOOTER = r'''

@@ -228,13 +228,7 @@ fn collect_perf(dev: &device::Device, adt: &Adt<'_>, sgx: usize, out: &mut GpuAd
         out.perf_mv[i] = le32(core, 8 * i + 4).ok_or(EINVAL)?;
         out.sram_mv[i] = le32(sram, 8 * i + 4).ok_or(EINVAL)?;
         if !(100..=1100).contains(&out.perf_mv[i]) || !(100..=1100).contains(&out.sram_mv[i]) {
-            dev_err!(
-                dev,
-                "ADT perf-state {} voltage {}/{} mV out of range\n",
-                i,
-                out.perf_mv[i],
-                out.sram_mv[i]
-            );
+            dev_err!(dev, "ADT perf-state {} voltage out of range\n", i);
             return Err(EINVAL);
         }
     }
@@ -415,7 +409,7 @@ fn from_device_tree(dev: &device::Device) -> Result<GpuAdt> {
             .reserved_mem_region_to_resource_byname(name)
             .inspect_err(|_| dev_err!(dev, "GPU node has no {} memory region\n", REGION_NAMES[i]))?;
         let start = r.start() as u64;
-        let size = r.size() as u64;
+        let size = r.size().into_raw();
         region[i] = start..start.checked_add(size).ok_or(EINVAL)?;
     }
     // Firmware ABI: TEXT at the base of the upper half, DATA right after it.
