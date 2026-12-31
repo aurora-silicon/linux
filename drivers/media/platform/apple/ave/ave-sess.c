@@ -3463,18 +3463,35 @@ static void ave_sess_cbr_rate_drop_test(struct kunit *test)
 	}
 }
 
-static bool ave_test_parse_sps_vui_reorder(const u8 *nal, size_t nal_len,
-					   bool *vui_present, bool *br_present,
-					   s64 *max_reorder, s64 *max_dec_buf)
+struct ave_test_sps_vui {
+	bool vui_present;
+	bool video_signal_type_present;
+	u8 video_format;
+	bool video_full_range;
+	bool colour_description_present;
+	u8 colour_primaries;
+	u8 transfer_characteristics;
+	u8 matrix_coefficients;
+	bool timing_info_present;
+	u32 num_units_in_tick;
+	u32 time_scale;
+	bool fixed_frame_rate;
+	bool nal_hrd_present;
+	bool br_present;
+	s64 max_reorder;
+	s64 max_dec_buf;
+};
+
+static bool ave_test_parse_sps_vui(const u8 *nal, size_t nal_len,
+				   struct ave_test_sps_vui *out)
 {
 	struct ave_sps_reader r;
 	s64 profile_idc, v, poc_type;
 	int bit, nal_hrd, vcl_hrd;
 
-	*vui_present = false;
-	*br_present = false;
-	*max_reorder = -1;
-	*max_dec_buf = -1;
+	memset(out, 0, sizeof(*out));
+	out->max_reorder = -1;
+	out->max_dec_buf = -1;
 	if (nal_len < 5 || (nal[0] & 0x9f) != 7 || !(nal[0] & 0x60))
 		return false;
 	if (!ave_sps_unescape(&r, nal + 1, nal_len - 1))
@@ -3546,7 +3563,7 @@ static bool ave_test_parse_sps_vui_reorder(const u8 *nal, size_t nal_len,
 	bit = ave_sps_bit(&r);
 	if (bit < 0)
 		return false;
-	*vui_present = bit != 0;
+	out->vui_present = bit != 0;
 	if (!bit)
 		return ave_sps_trailing_valid(&r);
 	bit = ave_sps_bit(&r);
@@ -3563,12 +3580,31 @@ static bool ave_test_parse_sps_vui_reorder(const u8 *nal, size_t nal_len,
 	bit = ave_sps_bit(&r);
 	if (bit < 0)
 		return false;
+	out->video_signal_type_present = bit != 0;
 	if (bit) {
-		if (ave_sps_bits(&r, 4) < 0)
+		v = ave_sps_bits(&r, 3);
+		if (v < 0)
 			return false;
+		out->video_format = v;
 		bit = ave_sps_bit(&r);
-		if (bit < 0 || (bit && ave_sps_bits(&r, 24) < 0))
+		if (bit < 0)
 			return false;
+		out->video_full_range = bit != 0;
+		bit = ave_sps_bit(&r);
+		if (bit < 0)
+			return false;
+		out->colour_description_present = bit != 0;
+		if (bit) {
+			s64 prim = ave_sps_bits(&r, 8);
+			s64 xfer = ave_sps_bits(&r, 8);
+			s64 mat = ave_sps_bits(&r, 8);
+
+			if (prim < 0 || xfer < 0 || mat < 0)
+				return false;
+			out->colour_primaries = prim;
+			out->transfer_characteristics = xfer;
+			out->matrix_coefficients = mat;
+		}
 	}
 	bit = ave_sps_bit(&r);
 	if (bit < 0 || (bit && (ave_sps_ue(&r) < 0 || ave_sps_ue(&r) < 0)))
@@ -3576,12 +3612,22 @@ static bool ave_test_parse_sps_vui_reorder(const u8 *nal, size_t nal_len,
 	bit = ave_sps_bit(&r);
 	if (bit < 0)
 		return false;
-	if (bit && (ave_sps_bits(&r, 32) < 0 || ave_sps_bits(&r, 32) < 0 ||
-		    ave_sps_bit(&r) < 0))
-		return false;
+	out->timing_info_present = bit != 0;
+	if (bit) {
+		s64 units = ave_sps_bits(&r, 32);
+		s64 scale = ave_sps_bits(&r, 32);
+
+		bit = ave_sps_bit(&r);
+		if (units < 0 || scale < 0 || bit < 0)
+			return false;
+		out->num_units_in_tick = units;
+		out->time_scale = scale;
+		out->fixed_frame_rate = bit != 0;
+	}
 	nal_hrd = ave_sps_bit(&r);
 	if (nal_hrd < 0 || (nal_hrd && !ave_sps_skip_hrd(&r)))
 		return false;
+	out->nal_hrd_present = nal_hrd != 0;
 	vcl_hrd = ave_sps_bit(&r);
 	if (vcl_hrd < 0 || (vcl_hrd && !ave_sps_skip_hrd(&r)))
 		return false;
@@ -3592,16 +3638,44 @@ static bool ave_test_parse_sps_vui_reorder(const u8 *nal, size_t nal_len,
 	bit = ave_sps_bit(&r);
 	if (bit < 0)
 		return false;
-	*br_present = bit != 0;
+	out->br_present = bit != 0;
 	if (!bit)
 		return ave_sps_trailing_valid(&r);
 	if (ave_sps_bit(&r) < 0 || ave_sps_ue(&r) < 0 || ave_sps_ue(&r) < 0 ||
 	    ave_sps_ue(&r) < 0 || ave_sps_ue(&r) < 0)
 		return false;
-	*max_reorder = ave_sps_ue(&r);
-	*max_dec_buf = ave_sps_ue(&r);
-	return *max_reorder >= 0 && *max_dec_buf >= 0 &&
+	out->max_reorder = ave_sps_ue(&r);
+	out->max_dec_buf = ave_sps_ue(&r);
+	return out->max_reorder >= 0 && out->max_dec_buf >= 0 &&
 	       ave_sps_trailing_valid(&r);
+}
+
+static bool ave_test_parse_sps_vui_reorder(const u8 *nal, size_t nal_len,
+					   bool *vui_present, bool *br_present,
+					   s64 *max_reorder, s64 *max_dec_buf)
+{
+	struct ave_test_sps_vui info;
+
+	if (!ave_test_parse_sps_vui(nal, nal_len, &info)) {
+		*vui_present = info.vui_present;
+		*br_present = info.br_present;
+		*max_reorder = info.max_reorder;
+		*max_dec_buf = info.max_dec_buf;
+		return false;
+	}
+	*vui_present = info.vui_present;
+	*br_present = info.br_present;
+	*max_reorder = info.max_reorder;
+	*max_dec_buf = info.max_dec_buf;
+	return true;
+}
+
+static bool ave_test_w_bits(struct ave_sps_writer *w, u32 val, unsigned int n)
+{
+	for (unsigned int i = n; i > 0; i--)
+		if (!ave_sps_w_bit(w, (val >> (i - 1)) & 1))
+			return false;
+	return true;
 }
 
 static void ave_sess_h264_zero_reorder_vui_test(struct kunit *test)
@@ -3610,6 +3684,11 @@ static void ave_sess_h264_zero_reorder_vui_test(struct kunit *test)
 	static const u8 sps_b0[] = {
 		0x27, 0x4d, 0x00, 0x1f, 0xab, 0x40, 0x28, 0x02, 0xdc, 0x80,
 	};
+	/* Rewritten T8122 B=0 SPS with MV default 15/15 and max_num_reorder_frames=0. */
+	static const u8 sps_b0_expected[] = {
+		0x27, 0x4d, 0x00, 0x1f, 0xab, 0x40, 0x28,
+		0x02, 0xdd, 0x00, 0xf0, 0x80, 0x42, 0xa0,
+	};
 	/* Real T8122 Main@L3.1 720p30 SPS captured with B_FRAMES=3 (ref=4). */
 	static const u8 sps_b3[] = {
 		0x27, 0x4d, 0x00, 0x1f, 0xab, 0x28, 0x0a, 0x00, 0xb7, 0x20,
@@ -3617,6 +3696,7 @@ static void ave_sess_h264_zero_reorder_vui_test(struct kunit *test)
 	static const u8 pps[] = { 0x00, 0x00, 0x00, 0x01, 0x28, 0xee, 0x3c, 0xb0 };
 	static const u8 idr[] = { 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21 };
 	u8 rewritten[AVE_SPS_OUT_NAL_MAX], with_vui[AVE_SPS_OUT_NAL_MAX];
+	struct ave_test_sps_vui parsed;
 	struct ave_sps_reader rd;
 	struct ave_sps_writer wr;
 	struct device *dev;
@@ -3633,7 +3713,9 @@ static void ave_sess_h264_zero_reorder_vui_test(struct kunit *test)
 	/* 1. T8122 B=0 sample gets VUI with max_num_reorder_frames=0, dec_buf=1. */
 	n = ave_h264_sps_zero_reorder(sps_b0, sizeof(sps_b0),
 				      rewritten, sizeof(rewritten));
-	KUNIT_ASSERT_GT(test, n, sizeof(sps_b0));
+	KUNIT_ASSERT_EQ(test, n, sizeof(sps_b0_expected));
+	KUNIT_EXPECT_MEMEQ(test, rewritten, sps_b0_expected,
+			   sizeof(sps_b0_expected));
 	KUNIT_EXPECT_TRUE(test, ave_test_parse_sps_vui_reorder(
 		rewritten, n, &vui, &br, &reorder, &dec_buf));
 	KUNIT_EXPECT_TRUE(test, vui);
@@ -3644,20 +3726,26 @@ static void ave_sess_h264_zero_reorder_vui_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_h264_sps_zero_reorder(
 		rewritten, n, with_vui, sizeof(with_vui)), 0UL);
 
-	/* 2. Existing VUI with timing + NAL HRD (bitstream_restriction=0) is preserved. */
+	/* 2. Existing VUI with colour description + timing + NAL HRD survives
+	 *    bitstream_restriction append (bitstream_restriction_flag=0 -> 1).
+	 */
 	KUNIT_ASSERT_TRUE(test, ave_sps_unescape(&rd, sps_b0 + 1, sizeof(sps_b0) - 1));
 	memset(&wr, 0, sizeof(wr));
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_copy_bits(&wr, rd.b, 63));
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* vui_parameters_present */
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 0)); /* aspect_ratio */
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 0)); /* overscan */
-	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 0)); /* video_signal_type */
+	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* video_signal_type */
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 5, 3)); /* video_format */
+	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* video_full_range */
+	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* colour_description */
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 1, 8));  /* BT.709 primaries */
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 13, 8)); /* sRGB transfer */
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 1, 8));  /* BT.709 matrix */
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 0)); /* chroma_loc */
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* timing_info_present */
-	for (int i = 31; i >= 0; i--)
-		KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, (1U >> i) & 1));
-	for (int i = 31; i >= 0; i--)
-		KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, (60U >> i) & 1));
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 1, 32));
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 60, 32));
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* fixed_frame_rate */
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* nal_hrd_present */
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_ue(&wr, 0));  /* cpb_cnt_minus1 */
@@ -3679,12 +3767,23 @@ static void ave_sess_h264_zero_reorder_vui_test(struct kunit *test)
 	n = ave_h264_sps_zero_reorder(with_vui, vui_len,
 				      rewritten, sizeof(rewritten));
 	KUNIT_ASSERT_GT(test, n, vui_len);
-	KUNIT_EXPECT_TRUE(test, ave_test_parse_sps_vui_reorder(
-		rewritten, n, &vui, &br, &reorder, &dec_buf));
-	KUNIT_EXPECT_TRUE(test, vui);
-	KUNIT_EXPECT_TRUE(test, br);
-	KUNIT_EXPECT_EQ(test, reorder, 0LL);
-	KUNIT_EXPECT_EQ(test, dec_buf, 1LL);
+	KUNIT_EXPECT_TRUE(test, ave_test_parse_sps_vui(rewritten, n, &parsed));
+	KUNIT_EXPECT_TRUE(test, parsed.vui_present);
+	KUNIT_EXPECT_TRUE(test, parsed.video_signal_type_present);
+	KUNIT_EXPECT_EQ(test, parsed.video_format, (u8)5);
+	KUNIT_EXPECT_TRUE(test, parsed.video_full_range);
+	KUNIT_EXPECT_TRUE(test, parsed.colour_description_present);
+	KUNIT_EXPECT_EQ(test, parsed.colour_primaries, (u8)1);
+	KUNIT_EXPECT_EQ(test, parsed.transfer_characteristics, (u8)13);
+	KUNIT_EXPECT_EQ(test, parsed.matrix_coefficients, (u8)1);
+	KUNIT_EXPECT_TRUE(test, parsed.timing_info_present);
+	KUNIT_EXPECT_EQ(test, parsed.num_units_in_tick, 1U);
+	KUNIT_EXPECT_EQ(test, parsed.time_scale, 60U);
+	KUNIT_EXPECT_TRUE(test, parsed.fixed_frame_rate);
+	KUNIT_EXPECT_TRUE(test, parsed.nal_hrd_present);
+	KUNIT_EXPECT_TRUE(test, parsed.br_present);
+	KUNIT_EXPECT_EQ(test, parsed.max_reorder, 0LL);
+	KUNIT_EXPECT_EQ(test, parsed.max_dec_buf, 1LL);
 
 	/* 3. End-to-end ave_sess_output: B=0 rewrites + caches, B=3 leaves untouched,
 	 *    inline repeated SPS is rewritten, and tight room leaves untouched safely.
@@ -3790,13 +3889,24 @@ static void ave_sess_h264_zero_reorder_vui_test(struct kunit *test)
 			4 + sizeof(sps_b0) + sizeof(pps) + sizeof(idr));
 	KUNIT_EXPECT_MEMEQ(test, dst->payload + 4, sps_b0, sizeof(sps_b0));
 
-	/* 4. Existing bitstream_restriction_flag=1 preserves larger max_dec_frame_buffering. */
+	/* 4. Existing bitstream_restriction_flag=1 preserves colour description and
+	 *    larger max_dec_frame_buffering when zeroing max_num_reorder_frames.
+	 */
 	KUNIT_ASSERT_TRUE(test, ave_sps_unescape(&rd, sps_b0 + 1, sizeof(sps_b0) - 1));
 	memset(&wr, 0, sizeof(wr));
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_copy_bits(&wr, rd.b, 63));
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* vui_parameters_present */
-	for (int i = 0; i < 8; i++)
-		KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 0));
+	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 0)); /* aspect_ratio */
+	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 0)); /* overscan */
+	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* video_signal_type */
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 5, 3)); /* video_format */
+	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 0)); /* video_full_range */
+	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* colour_description */
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 1, 8)); /* BT.709 primaries */
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 1, 8)); /* BT.709 transfer */
+	KUNIT_ASSERT_TRUE(test, ave_test_w_bits(&wr, 1, 8)); /* BT.709 matrix */
+	for (int i = 0; i < 5; i++)
+		KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 0)); /* chroma..pic_struct */
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* bitstream_restriction=1 */
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_bit(&wr, 1)); /* mv_over_pic_boundaries */
 	KUNIT_ASSERT_TRUE(test, ave_sps_w_ue(&wr, 0));  /* max_bytes_per_pic_denom */
@@ -3812,10 +3922,16 @@ static void ave_sess_h264_zero_reorder_vui_test(struct kunit *test)
 	n = ave_h264_sps_zero_reorder(with_vui, vui_len,
 				      rewritten, sizeof(rewritten));
 	KUNIT_ASSERT_GT(test, n, 0UL);
-	KUNIT_EXPECT_TRUE(test, ave_test_parse_sps_vui_reorder(
-		rewritten, n, &vui, &br, &reorder, &dec_buf));
-	KUNIT_EXPECT_EQ(test, reorder, 0LL);
-	KUNIT_EXPECT_EQ(test, dec_buf, 4LL);
+	KUNIT_EXPECT_TRUE(test, ave_test_parse_sps_vui(rewritten, n, &parsed));
+	KUNIT_EXPECT_TRUE(test, parsed.video_signal_type_present);
+	KUNIT_EXPECT_EQ(test, parsed.video_format, (u8)5);
+	KUNIT_EXPECT_FALSE(test, parsed.video_full_range);
+	KUNIT_EXPECT_TRUE(test, parsed.colour_description_present);
+	KUNIT_EXPECT_EQ(test, parsed.colour_primaries, (u8)1);
+	KUNIT_EXPECT_EQ(test, parsed.transfer_characteristics, (u8)1);
+	KUNIT_EXPECT_EQ(test, parsed.matrix_coefficients, (u8)1);
+	KUNIT_EXPECT_EQ(test, parsed.max_reorder, 0LL);
+	KUNIT_EXPECT_EQ(test, parsed.max_dec_buf, 4LL);
 
 	/* 5. Invalid EPB sequences fail closed (ITU-T H.264 7.4.1). */
 	{
