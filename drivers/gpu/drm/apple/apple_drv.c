@@ -110,6 +110,8 @@ struct apple_drm_private {
 	/* The notifier's output restore, run outside apple_drm_pm_lock. */
 	struct work_struct pm_resume_work;
 	bool hib_thaw_skipped;
+	/* See apple_drm_ioctl() and apple_drm_hold_check(). */
+	struct apple_drm_hold hold;
 };
 
 static struct apple_drm_private *to_apple_drm(struct drm_device *drm)
@@ -276,7 +278,215 @@ int apple_drm_link_device(struct device *consumer,
 }
 EXPORT_SYMBOL_GPL(apple_drm_link_device);
 
-DEFINE_DRM_GEM_DMA_FOPS(apple_fops);
+#if defined(CONFIG_PM_SLEEP) || IS_ENABLED(CONFIG_KUNIT)
+/* Set only while userspace is frozen. */
+VISIBLE_IF_KUNIT void apple_drm_hold_set(struct apple_drm_hold *hold,
+					 struct drm_device *drm, bool held)
+{
+	/* Pairs with apple_drm_ioctl(): what the resume did is visible to it. */
+	smp_store_release(&hold->held, held);
+	if (held)
+		return;
+	wake_up_all(&hold->wq);
+	/* The console draws again: before, its commits were refused. */
+	if (hold->clients_suspended) {
+		hold->clients_suspended = false;
+		drm_client_dev_resume(drm);
+	}
+	/* Pairs with apple_drm_hold_check(). */
+	smp_mb();
+	/* Without a DRM master the console sets its mode now, else after it. */
+	if (xchg(&hold->refused, false))
+		drm_client_dev_hotplug(drm);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_drm_hold_set);
+
+/*
+ * drm_mode_config_helper_resume() for the hold: drm_mode_config_reset() frees
+ * the current state, which the console, unlike userspace, may be copying for a
+ * commit that apple_drm_hold_check() refuses. So the reset has the locks, too.
+ * The clients stay suspended until apple_drm_hold_set() ends the hold.
+ */
+VISIBLE_IF_KUNIT int apple_drm_resume_held(struct apple_drm_hold *hold, struct drm_device *drm)
+{
+	struct drm_atomic_commit *state = drm->mode_config.suspend_state;
+	struct drm_modeset_acquire_ctx ctx;
+	bool reset = false;
+	int ret;
+
+	if (WARN_ON(!state))
+		return -EINVAL;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	if (!reset) {
+		drm_mode_config_reset(drm);
+		reset = true;
+	}
+	ret = drm_atomic_helper_commit_duplicated_state(state, &ctx);
+	/*
+	 * Cleared under the locks: from here on no commit is the resume's.
+	 * Kept for the retry after a deadlock, which the hold would refuse.
+	 */
+	if (ret != -EDEADLK)
+		drm->mode_config.suspend_state = NULL;
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+	drm_atomic_commit_put(state);
+	if (ret)
+		drm_err(drm, "outputs not resumed: %d\n", ret);
+
+	hold->clients_suspended = true;
+	if (drm->mode_config.poll_enabled)
+		drm_kms_helper_poll_enable(drm);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_drm_resume_held);
+#endif
+
+/*
+ * While the outputs are held only their resume commits. Programs wait in
+ * apple_drm_ioctl() and apple_drm_release(), but a VT that is set back to text
+ * has the console commit without either.
+ */
+VISIBLE_IF_KUNIT int apple_drm_hold_check(struct apple_drm_hold *hold,
+					  struct drm_atomic_commit *state)
+{
+	if (!READ_ONCE(hold->held) || READ_ONCE(hold->owner) == current ||
+	    state == state->dev->mode_config.suspend_state)
+		return 0;
+	WRITE_ONCE(hold->refused, true);
+	/* Pairs with apple_drm_hold_set(): it sees the refusal, or this its end. */
+	smp_mb();
+	return READ_ONCE(hold->held) ? -EBUSY : 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_drm_hold_check);
+
+/*
+ * Whether ioctl @nr can read or change the KMS state. The sync objects share its range.
+ * SET_MASTER commits the new master's notch choice (apple_drm_master_set()). DROP_MASTER
+ * only reads the current one, under a lock the resume holds until the state is back, and
+ * must not wait: the console is set up at the end of the hold only without a master.
+ */
+VISIBLE_IF_KUNIT bool apple_drm_ioctl_uses_kms(unsigned int nr)
+{
+	switch (nr) {
+	case DRM_IOCTL_NR(DRM_IOCTL_SYNCOBJ_CREATE) ... DRM_IOCTL_NR(DRM_IOCTL_SYNCOBJ_SIGNAL):
+	case DRM_IOCTL_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT) ...
+	     DRM_IOCTL_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL):
+	case DRM_IOCTL_NR(DRM_IOCTL_SYNCOBJ_EVENTFD):
+		return false;
+	case DRM_IOCTL_NR(DRM_IOCTL_SET_MASTER):
+	case DRM_IOCTL_NR(DRM_IOCTL_WAIT_VBLANK):
+	case DRM_IOCTL_NR(DRM_IOCTL_CRTC_GET_SEQUENCE):
+	case DRM_IOCTL_NR(DRM_IOCTL_CRTC_QUEUE_SEQUENCE):
+		return true;
+	default:
+		return nr >= DRM_COMMAND_END;
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_drm_ioctl_uses_kms);
+
+/*
+ * After hibernation the outputs come back at PM_POST_HIBERNATION, when userspace
+ * runs again. Their resume starts with drm_mode_config_reset(), which frees the
+ * current state without a lock and expects no commit in flight: a compositor's
+ * frame from before it would go on with freed memory. So userspace waits here,
+ * where it holds no lock the resume takes. A new freeze or a signal ends the wait.
+ */
+static int apple_drm_ioctl_wait(struct file *file, unsigned int cmd)
+{
+	struct drm_file *priv = file->private_data;
+	struct apple_drm_private *apple = to_apple_drm(priv->minor->dev);
+
+	if (!apple_drm_ioctl_uses_kms(DRM_IOCTL_NR(cmd)))
+		return 0;
+	/* Pairs with apple_drm_hold_set(). */
+	return wait_event_interruptible(apple->hold.wq, !smp_load_acquire(&apple->hold.held));
+}
+
+static long apple_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	int ret = apple_drm_ioctl_wait(file, cmd);
+
+	return ret ?: drm_ioctl(file, cmd, arg);
+}
+
+#ifdef CONFIG_COMPAT
+static long apple_drm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	int ret = apple_drm_ioctl_wait(file, cmd);
+
+	return ret ?: drm_compat_ioctl(file, cmd, arg);
+}
+#endif
+
+/*
+ * Not interruptible: a program that is killed closes the device with a signal
+ * pending. A new freeze can start meanwhile.
+ */
+VISIBLE_IF_KUNIT void apple_drm_hold_wait_close(struct apple_drm_hold *hold)
+{
+	/* Pairs with apple_drm_hold_set(). */
+	wait_event_state(hold->wq, !smp_load_acquire(&hold->held),
+			 TASK_UNINTERRUPTIBLE | TASK_FREEZABLE);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_drm_hold_wait_close);
+
+/*
+ * A close takes the program's framebuffers off the planes, and the last one
+ * has the console set its mode: both commit, so they wait as the ioctls do.
+ */
+static int apple_drm_release(struct inode *inode, struct file *file)
+{
+	struct drm_file *priv = file->private_data;
+
+	apple_drm_hold_wait_close(&to_apple_drm(priv->minor->dev)->hold);
+	return drm_release(inode, file);
+}
+
+/*
+ * The first to open the device becomes its master, with the commit of SET_MASTER. Wait
+ * before drm_open(), which has a lock that every DRM device's open takes.
+ */
+static int apple_drm_open(struct inode *inode, struct file *file)
+{
+	struct apple_drm_private *apple;
+	struct apple_drm_hold *hold = NULL;
+	struct drm_device *drm;
+	int ret = 0;
+
+	mutex_lock(&apple_drm_pm_lock);
+	list_for_each_entry(apple, &apple_drm_pm_list, pm_node) {
+		if (apple->drm.primary->index == iminor(inode)) {
+			drm = &apple->drm;
+			drm_dev_get(drm);
+			hold = &apple->hold;
+			break;
+		}
+	}
+	mutex_unlock(&apple_drm_pm_lock);
+	if (hold) {
+		/* Pairs with apple_drm_hold_set(). */
+		ret = wait_event_interruptible(hold->wq, !smp_load_acquire(&hold->held));
+		drm_dev_put(drm);
+	}
+	return ret ?: drm_open(inode, file);
+}
+
+static const struct file_operations apple_fops = {
+	.owner		= THIS_MODULE,
+	.open		= apple_drm_open,
+	.release	= apple_drm_release,
+	.unlocked_ioctl	= apple_drm_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl	= apple_drm_compat_ioctl,
+#endif
+	.poll		= drm_poll,
+	.read		= drm_read,
+	.llseek		= noop_llseek,
+	.mmap		= drm_gem_mmap,
+	.fop_flags	= FOP_UNSIGNED_OFFSET,
+	DRM_GEM_DMA_UNMAPPED_AREA_FOPS
+};
 
 #define DART_PAGE_SIZE 16384
 
@@ -1332,6 +1542,10 @@ static int apple_atomic_check(struct drm_device *dev,
 	struct drm_crtc *crtc;
 	struct drm_crtc_state *crtc_state;
 	int i, ret;
+
+	ret = apple_drm_hold_check(&to_apple_drm(dev)->hold, state);
+	if (ret)
+		return ret;
 
 	ret = apple_drm_take_unplugged_crtcs(state);
 	if (ret)
@@ -4007,6 +4221,7 @@ static int apple_drm_init(struct device *dev)
 #ifdef CONFIG_PM_SLEEP
 	INIT_WORK(&apple->pm_resume_work, apple_drm_pm_resume_work);
 #endif
+	init_waitqueue_head(&apple->hold.wq);
 	dev_set_drvdata(dev, apple);
 	INIT_WORK(&apple->notch_hotplug, apple_drm_notch_hotplug);
 	INIT_WORK(&apple->notch_console, apple_drm_notch_console);
@@ -4196,6 +4411,7 @@ static void apple_drm_uninit(struct device *dev)
 	mutex_unlock(&apple_drm_pm_lock);
 #ifdef CONFIG_PM_SLEEP
 	cancel_work_sync(&apple->pm_resume_work);
+	apple_drm_hold_set(&apple->hold, &apple->drm, false);
 #endif
 
 	/* Before anything of the DRM device is torn down. */
@@ -4442,7 +4658,10 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	if (dropped && apple_drm_hold_resume_events(apple, dropped))
 		dropped = 0;
 	/* Each CRTC lit again re-arms the capture indicator (dcp_indicator_crtc_lit()). */
-	drm_mode_config_helper_resume(&apple->drm);
+	if (apple->hold.held)
+		apple_drm_resume_held(&apple->hold, &apple->drm);
+	else
+		drm_mode_config_helper_resume(&apple->drm);
 	if (dropped)
 		drm_kms_helper_hotplug_event(&apple->drm);
 }
@@ -4505,9 +4724,16 @@ static int apple_platform_thaw(struct device *dev)
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	if (!pm_hibernate_is_recovering() && !pm_hibernation_mode_is_suspend()) {
-		if (apple)
+		if (apple) {
 			apple->hib_thaw_skipped = true;
+			apple_drm_hold_set(&apple->hold, &apple->drm, true);
+		}
 		return 0;
+	}
+	/* A failed load of an image just written: still held, userspace is frozen. */
+	if (apple) {
+		apple->hib_thaw_skipped = false;
+		apple_drm_hold_set(&apple->hold, &apple->drm, false);
 	}
 	return apple_platform_resume(dev);
 }
@@ -4516,8 +4742,10 @@ static int apple_platform_restore(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
-	if (apple)
+	if (apple) {
 		apple->hib_thaw_skipped = false;
+		apple_drm_hold_set(&apple->hold, &apple->drm, false);
+	}
 	dcp_t6041_hib_restore();
 	if (!apple || apple->aborted || apple->s2r_skipped)
 		return 0;
@@ -4565,7 +4793,11 @@ static void apple_drm_pm_resume_work(struct work_struct *work)
 	/* The image was not entered, or was written and the power-off did not come. */
 	if (apple->hib_thaw_skipped) {
 		apple->hib_thaw_skipped = false;
+		/* T6040 and T6041 commit there, without a suspended state. */
+		WRITE_ONCE(apple->hold.owner, current);
 		apple_platform_resume(apple->drm.dev);
+		WRITE_ONCE(apple->hold.owner, NULL);
+		apple_drm_hold_set(&apple->hold, &apple->drm, false);
 	}
 #endif
 	if (apple->dark_held) {
