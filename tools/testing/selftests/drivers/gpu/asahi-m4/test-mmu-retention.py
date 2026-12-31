@@ -120,7 +120,17 @@ struct VmInner{id:u64,binding:Rc<Mutex<VmBinding>>,uat_inner:Rc<UatInner>,page_t
 impl VmInner{fn ttb(&self)->u64{self.page_table.ttb}}
 '''+body(mm,'impl Drop for VmInner {')
 main=r'''
-fn reset(){TRIP_LOAD.store(0,Ordering::Relaxed);FAIL_FWCTL.store(false,Ordering::Relaxed);FAIL_DOWNGRADE.store(false,Ordering::Relaxed);CLEANS.lock().unwrap().clear();for c in [&NODE_DROPS,&MUTATIONS,&ROOT_FREES,&TREE_FREES,&FWCTL,&LEAF_CLEARS,&DOWNGRADES,&BARRIERS]{c.store(0,Ordering::Relaxed);}}
+fn reset() {
+    TRIP_LOAD.store(0, Ordering::Relaxed);
+    FAIL_FWCTL.store(false, Ordering::Relaxed);
+    FAIL_DOWNGRADE.store(false, Ordering::Relaxed);
+    REJECT.store(false, Ordering::Relaxed);
+    CLEANS.lock().unwrap().clear();
+    for c in [&NODE_DROPS, &MUTATIONS, &ROOT_FREES, &TREE_FREES, &FWCTL, &LEAF_CLEARS,
+              &DOWNGRADES, &BARRIERS, &DRAINS, &UNTYPES] {
+        c.store(0, Ordering::Relaxed);
+    }
+}
 fn mapping(u:Rc<UatInner>,cached:bool,fail_unmap:bool)->(KernelMapping,Rc<PinBo>){mapping_with(u,Prot{cached,gpu_cached:false},fail_unmap)}
 fn mapping_with(u:Rc<UatInner>,prot:Prot,fail_unmap:bool)->(KernelMapping,Rc<PinBo>){let bo=Rc::new(PinBo);let n=Node{va:0xfffffc2000000000,inner:KernelMappingInner{owner:Rc::new(Owner(RefCell::new(OwnerState{dev:(),is_kernel:true,page_table:MapTable{fail:fail_unmap},uat_inner:u.clone()}))),uat_inner:u,prot,mapped_size:0x4000,_bo:bo.clone(),private:None}};(KernelMapping(ManuallyDrop::new(n)),bo)}
 fn mapping_tests(){
@@ -147,7 +157,6 @@ fn gl2_retention_tests() {
     for reject in [false, true] {
         reset();
         REJECT.store(reject, Ordering::Relaxed);
-        UNTYPES.store(0, Ordering::Relaxed);
         let u = uat_with(true, UatFirmware::Handoff, true, false);
         let s = u.shared.lock();
         let written = s.write_ttb_slot(4, 0x804000001, 0x900000001);
@@ -162,13 +171,17 @@ fn gl2_retention_tests() {
     }
 
     reset();
-    REJECT.store(false, Ordering::Relaxed);
+    // The rejected slot and untype above must not affect the next case.
+    assert!(!REJECT.load(Ordering::Relaxed));
+    assert_eq!(UNTYPES.load(Ordering::Relaxed), 0);
     let (m, bo) = mapping(uat(true, UatFirmware::Handoff), false, false);
     drop(m);
     assert_eq!(DRAINS.load(Ordering::Relaxed), 1);
     assert_eq!(NODE_DROPS.load(Ordering::Relaxed), 1);
     assert_eq!(Rc::strong_count(&bo), 1);
     GL2.store(false, Ordering::Relaxed);
+    reset();
+    assert_eq!(DRAINS.load(Ordering::Relaxed), 0);
 }
 fn page_tests(){for retain in [false,true]{reset();let mut p=UatPageTable::new();if retain{p.retain();}drop(p);assert_eq!(TREE_FREES.load(Ordering::Relaxed),usize::from(!retain));assert_eq!(ROOT_FREES.load(Ordering::Relaxed),usize::from(!retain));}}
 fn new_binding()->Rc<Mutex<VmBinding>>{Rc::new(Mutex::new(VmBinding{active_users:0,bind_token:None,binding:None,generation:0,ttb:0x804000000}))}
