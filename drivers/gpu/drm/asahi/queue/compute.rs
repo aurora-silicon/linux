@@ -8,6 +8,7 @@
 //! work to the GPU, based on the userspace command buffer.
 
 use super::common;
+use super::idle_pool::PoolActivity;
 use super::preempt_pool::{
     self,
     Outcome,
@@ -89,13 +90,20 @@ impl<B: PreemptBuffer> Scrub for Pin<UniqueArc<PreemptShared<B>>> {
 pub(crate) struct PreemptPool<B: PreemptBuffer = GpuArray<u8>> {
     #[pin]
     free: Mutex<Recycler<Pin<UniqueArc<PreemptShared<B>>>, { preempt_pool::DEPTH }>>,
+    activity: Option<Arc<PoolActivity>>,
 }
 
 impl<B: PreemptBuffer> PreemptPool<B> {
+    #[cfg(CONFIG_KUNIT)]
     pub(crate) fn new() -> Result<Arc<Self>> {
+        Self::new_with_activity(None)
+    }
+
+    pub(crate) fn new_with_activity(activity: Option<Arc<PoolActivity>>) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 free <- new_mutex!(Recycler::new(), "PreemptPool::free"),
+                activity,
             }),
             GFP_KERNEL,
         )
@@ -118,6 +126,9 @@ impl<B: PreemptBuffer> PreemptPool<B> {
             )?,
         };
         let done = PreemptDone(shared.clone());
+        if let Some(activity) = self.activity.as_ref() {
+            activity.note_acquire();
+        }
         Ok((
             PreemptBuf {
                 shared: Some(shared),
@@ -125,6 +136,40 @@ impl<B: PreemptBuffer> PreemptPool<B> {
             },
             done,
         ))
+    }
+
+    /// Returns whether the pool currently caches at least one retired buffer.
+    ///
+    /// Acquires the pool mutex so workqueue checks cannot misreport a contended pool as empty.
+    pub(crate) fn has_cached(&self) -> bool {
+        !self.free.lock().is_empty()
+    }
+
+    /// Non-blocking check for cached buffers (safe for shrinker callbacks).
+    pub(crate) fn try_has_cached(&self) -> bool {
+        self.free
+            .try_lock()
+            .is_some_and(|guard| !guard.is_empty())
+    }
+
+    /// Non-blocking estimate of cached buffer bytes (safe for shrinker accounting).
+    pub(crate) fn cached_bytes(&self) -> usize {
+        let Some(guard) = self.free.try_lock() else {
+            return 0;
+        };
+        guard
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.buf.byte_len()))
+    }
+
+    /// Frees all kept buffers outside the lock without closing the pool.
+    pub(crate) fn drain(&self) -> usize {
+        let kept = self.free.lock().drain();
+        let bytes = kept.iter().flatten().fold(0usize, |acc, item| {
+            acc.saturating_add(item.buf.byte_len())
+        });
+        drop(kept);
+        bytes
     }
 
     /// Frees the kept buffers and stops reuse, for queue teardown. Buffers of commands still in
@@ -202,15 +247,17 @@ impl<B: PreemptBuffer> Drop for PreemptBuf<B> {
         // The completion callback holds the other reference until it has run. A command dropped
         // before that never completed (it was aborted before reaching the firmware), so its
         // buffer is freed when the callback is.
-        let Some(buf) = Arc::into_unique_or_drop(shared) else {
-            return;
-        };
-        let outcome = if buf.completed.load(Ordering::Acquire) {
-            Outcome::Completed
-        } else {
-            Outcome::Failed
-        };
-        preempt_pool::give_back(|| self.pool.free.lock(), buf, outcome);
+        if let Some(buf) = Arc::into_unique_or_drop(shared) {
+            let outcome = if buf.completed.load(Ordering::Acquire) {
+                Outcome::Completed
+            } else {
+                Outcome::Failed
+            };
+            preempt_pool::give_back(|| self.pool.free.lock(), buf, outcome);
+        }
+        if let Some(activity) = self.pool.activity.as_ref() {
+            activity.note_release();
+        }
     }
 }
 
@@ -619,6 +666,7 @@ mod tests {
         enqueue_command,
         take_preempt_ordered,
         validate_compute_cmd,
+        PoolActivity,
         PreemptBuf,
         PreemptBuffer,
         PreemptPool, //
@@ -969,6 +1017,47 @@ mod tests {
             assert!(!ts_dropped_while_held.load(Ordering::Acquire));
             assert!(ts_dropped.load(Ordering::Acquire));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn preempt_pool_drain_releases_cached_buffers_and_allows_reuse() -> Result {
+        let activity = PoolActivity::new()?;
+        let pool = PreemptPool::<TestBuf>::new_with_activity(Some(activity.clone()))?;
+        let allocs = AtomicUsize::new(0);
+        let drops = Arc::new(AtomicUsize::new(0), GFP_KERNEL)?;
+
+        let (done, buf) =
+            take_preempt_ordered(&pool, 0x8000, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+        assert_eq!(activity.in_flight(), 1);
+        done.completed();
+        drop(buf);
+        assert_eq!(activity.in_flight(), 0);
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        assert!(pool.has_cached());
+        assert!(pool.try_has_cached());
+        assert_eq!(pool.cached_bytes(), 0x8000);
+
+        assert_eq!(pool.drain(), 0x8000);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(!pool.has_cached());
+        assert!(!pool.try_has_cached());
+        assert_eq!(pool.cached_bytes(), 0);
+
+        // Next acquisition allocates fresh storage and caches it again on completion.
+        let (done2, buf2) =
+            take_preempt_ordered(&pool, 0x8000, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+        assert_eq!(allocs.load(Ordering::Relaxed), 2);
+        done2.completed();
+        drop(buf2);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(pool.has_cached());
+        assert!(pool.try_has_cached());
+        assert_eq!(pool.cached_bytes(), 0x8000);
+
+        assert_eq!(pool.drain(), 0x8000);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+        assert!(!pool.has_cached());
         Ok(())
     }
 }

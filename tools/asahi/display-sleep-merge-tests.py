@@ -62,6 +62,8 @@ struct device { struct apple_dcp *d; };
 static int invalidations, cancellations, disables; static bool firmware;
 static void *dev_get_drvdata(struct device *v) { return v->d; }
 static bool pm_suspend_via_firmware(void) { return firmware; }
+static bool managed;
+static bool apple_sleep_v27_managed(struct device *dev) { return managed; }
 static bool dcp_v27_sleep_selected(struct apple_dcp *d) { return d->v27; }
 static bool dcp_v27_early_selected(struct apple_dcp *d) { return d->early; }
 static int dpms_prepares, dpms_deep; /* calls, last deep argument */
@@ -85,6 +87,8 @@ int main(void) {
  firmware=false; assert(dcp_platform_prepare(&dev)==42 && dpms_prepares==n+2 && !dpms_deep && invalidations==1);
  d.early=false; firmware=true; assert(dcp_platform_prepare(&dev)==42 && dpms_prepares==n+3 && !dpms_deep);
  d.v27=true; assert(dcp_platform_prepare(&dev)==0 && dpms_prepares==n+4 && dpms_deep && invalidations==2);
+ firmware=false; managed=true;
+ assert(dcp_platform_prepare(&dev)==0 && dpms_prepares==n+5 && dpms_deep && invalidations==3);
 }
 '''
 for label, body, negative in [('prepare', prefix, False),
@@ -113,9 +117,10 @@ typedef uint8_t u8;
 #define PTR_ERR(p) ((long)(intptr_t)(p))
 #define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
 #define WQ_UNBOUND 0
+#define DISP0_ENDPOINT 0x23
 #define AV_AUDIO_ENDPOINT_DESKTOP 0x2b
 #define read_poll_timeout(op,val,cond,sleep_us,timeout_us,before,...) ({ (val) = op(__VA_ARGS__); (cond) ? 0 : -ETIMEDOUT; })
-struct apple_epic_service_ops { const char *name; };
+struct apple_epic_service_ops { char name[32]; bool announce_only; };
 struct apple_dcp_afkep { u8 endpoint; bool match_epic_name, inline_v2, v27_closed_teardown, sleep_poisoned, sleep_closed; };
 struct apple_rtkit { bool present[0x20]; };
 struct dcp_v27_sleep { void *ext_wq; bool ext_wq_owned; };
@@ -132,6 +137,12 @@ static void *alloc_workqueue(const char *n, int f, int m) { return NULL; }
 static int devm_add_action(void *dev, void (*fn)(void *), void *data) { return 0; }
 static void dcp_v27_ext_wq_destroy(void *data) {}
 static struct apple_dcp_afkep *afk_init(struct apple_dcp *d, u8 id, const struct apple_epic_service_ops *ops) {
+ if (id == DISP0_ENDPOINT) {
+  assert(!strcmp(ops[0].name, "disp0-service") && ops[0].announce_only);
+  assert(!ops[1].name[0]);
+ } else {
+  assert(!ops[0].name[0]);
+ }
  struct apple_dcp_afkep *ep=&pool[inits]; assert(inits < 64); started[inits++]=id; ep->endpoint=id; d->sleep_v27_ep[id - 0x20]=ep; return ep;
 }
 static int afk_start(struct apple_dcp_afkep *ep) { starts++; return 0; }

@@ -316,7 +316,7 @@ impl G18Session {
             return Err(if job.unpublished() {Failure::Job(JobFailure::Refused(error))} else {Failure::Fatal(error)});
         }
         if job.pool_aliases.is_empty() {
-            job.pool_aliases=self.memory.as_mut().ok_or(EIO)?.application_aliases(vm)?;
+            self.memory.as_mut().ok_or(EIO)?.map_application_pool(job)?;
         }
         let frame=job.frame();let pass=job.pass()?;
         if frame.generation==1 {

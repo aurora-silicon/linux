@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T8112 J415 SMC voltage, current and power rail channels beyond
+ * t8112-hwmon-rails.dtsi.
+ *
+ * Selected from live read-only SMC key reads on a J415 across idle,
+ * isolated E-cluster, isolated P-cluster and GPU loads (readable 4-byte
+ * float keys with moving current/power or regulated voltage >= 100 mV,
+ * excluding constant-zero keys, static limits and channels already
+ * declared in hwmon-common.dtsi, hwmon-laptop.dtsi and
+ * t8112-hwmon-rails.dtsi). The consumers of these rails are not
+ * individually mapped; they are labelled by family ("PMU <key>",
+ * "Rail <key>" and "SMC <key>"). Linux only reads these keys.
+ */
+
+&smc_hwmon {
+	voltage-VP0R {
+		apple,key-id = "VP0R";
+		label = "PMU VP0R";
+	};
+
+	voltage-VP2l {
+		apple,key-id = "VP2l";
+		label = "PMU VP2l";
+	};
+
+	voltage-VP8l {
+		apple,key-id = "VP8l";
+		label = "PMU VP8l";
+	};
+
+	voltage-VPkl {
+		apple,key-id = "VPkl";
+		label = "PMU VPkl";
+	};
+
+	voltage-Vb0f {
+		apple,key-id = "Vb0f";
+		label = "SMC Vb0f";
+	};
+
+	voltage-Vb1f {
+		apple,key-id = "Vb1f";
+		label = "SMC Vb1f";
+	};
+
+	current-IMVC {
+		apple,key-id = "IMVC";
+		label = "SMC IMVC";
+	};
+
+	current-IP8l {
+		apple,key-id = "IP8l";
+		label = "PMU IP8l";
+	};
+
+	current-IPBR {
+		apple,key-id = "IPBR";
+		label = "PMU IPBR";
+	};
+
+	current-IRcb {
+		apple,key-id = "IRcb";
+		label = "Rail IRcb";
+	};
+
+	current-Ib0f {
+		apple,key-id = "Ib0f";
+		label = "SMC Ib0f";
+	};
+
+	current-Ib8f {
+		apple,key-id = "Ib8f";
+		label = "SMC Ib8f";
+	};
+
+	power-PMVC {
+		apple,key-id = "PMVC";
+		label = "SMC PMVC";
+	};
+
+	power-PP8l {
+		apple,key-id = "PP8l";
+		label = "PMU PP8l";
+	};
+
+	power-PPBR {
+		apple,key-id = "PPBR";
+		label = "PMU PPBR";
+	};
+
+	power-PPkl {
+		apple,key-id = "PPkl";
+		label = "PMU PPkl";
+	};
+
+	power-PR8b {
+		apple,key-id = "PR8b";
+		label = "Rail PR8b";
+	};
+
+	power-PRcb {
+		apple,key-id = "PRcb";
+		label = "Rail PRcb";
+	};
+
+	power-Pb0f {
+		apple,key-id = "Pb0f";
+		label = "SMC Pb0f";
+	};
+};

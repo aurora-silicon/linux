@@ -16,7 +16,7 @@
 //! * `T6000` / J316s (MacBook Pro 16", M1 Pro): the T8103 boot handshake and
 //!   key store, with the sensor on the T6020 SPI2 address.
 //! * `T6020` / J414s (MacBook Pro 14", M2 Pro): the driver does the warm
-//!   single-message registration over a 0x40000 window. Before system
+//!   single-message registration over a 0x40000 window. Through system
 //!   firmware 26.3 the enclave speaks the T8103 key store.
 //! * `T8140` / J700 (MacBook Neo, A18 Pro): iBoot boots sepOS before the AP
 //!   OS, so the driver uses the warm registration path.
@@ -126,7 +126,7 @@ pub(crate) struct KeybagCreate {
 /// Which key-store protocol the enclave speaks. It follows the sepOS the
 /// firmware hands the SEP, not the SoC alone: the T8103 stub boots the 13.5
 /// (22G74) sepOS, whose request shapes are the 13.5 ones; the T6020 sepOS
-/// speaks them too before system firmware 26.3 (see [`t6020_profile`]).
+/// speaks them too through system firmware 26.3 (see [`t6020_profile`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyStore {
     /// macOS 13.5's key store. Before any other request the endpoint is
@@ -334,11 +334,11 @@ pub(crate) const T6020: PlatformProfile = PlatformProfile {
     xart_guard: 1,
 };
 
-/// M2 Pro/Max on system firmware before 26.3. Their enclave refuses the
-/// variant-5 create (status -13, empty reply: J414s on 26.0, J416s on 26.2)
-/// and takes the 13.5 key store, as T8103 does; J414s on 26.0 enrols,
-/// matches, signs with the reference key and restores after a reboot this way.
-/// Everything else is [`T6020`].
+/// M2 Pro/Max on system firmware through 26.3. Their enclave refuses the
+/// variant-5 create (status -13, empty reply: J414s on 26.0, J416s on 26.2,
+/// J414c on 26.3) and takes the 13.5 key store, as T8103 does; J414s on 26.0
+/// enrols, matches, signs with the reference key and restores after a reboot
+/// this way. Everything else is [`T6020`].
 pub(crate) const T6020_SEPOS13: PlatformProfile = PlatformProfile {
     name: "T6020/J414s (13.5 key store)",
     keybag_create: KeybagCreate {
@@ -684,11 +684,12 @@ pub(crate) fn machine_has(compatible: &[u8]) -> bool {
     false
 }
 
-/// iBoot builds before 26.3's (betas 13822.80, release 13822.81) get the 13.5
-/// key store. The 26.0 and 26.2 enclaves refuse the variant-5 create, while
-/// 26.6.2 and 27.0 take it; 26.3 to 26.5 are untested and keep variant 5, as
-/// before. Firmware from 26.4 on has an `mBoot-` build and never gets here.
-const T6020_SEPOS13_BEFORE: (u32, u32) = (13822, 80);
+/// iBoot builds through 26.3's (betas 13822.80, release 13822.81) get the 13.5
+/// key store. The 26.0, 26.2 and 26.3 enclaves refuse the variant-5 create,
+/// while 26.6.2 and 27.0 take it; 26.4 and 26.5 are untested and keep variant
+/// 5, as before. Firmware from 26.4 on has an `mBoot-` build and never gets
+/// here.
+const T6020_SEPOS13_BEFORE: (u32, u32) = (13822, 82);
 
 /// The leading `major.minor` of an `iBoot-` build string, as m1n1 copies the
 /// machine's own iBoot into `asahi,iboot1-version` ("iBoot-13822.61.10").
@@ -746,7 +747,7 @@ fn shown(raw: &Option<KVec<u8>>) -> &kernel::str::BStr {
 }
 
 /// The M2 Pro/Max profile for the machine's system firmware. Only an iBoot
-/// build before 26.3's selects the 13.5 key store; anything else, including
+/// build through 26.3's selects the 13.5 key store; anything else, including
 /// a missing property, keeps [`T6020`], so a machine that works today keeps
 /// the encoding it works with.
 fn t6020_profile() -> &'static PlatformProfile {
@@ -1072,8 +1073,10 @@ mod tests {
     fn old_firmware_uses_the_legacy_key_store() {
         assert!(t6020_uses_sepos13(Some(b"iBoot-13822.79.1\0")));
         assert!(t6020_uses_sepos13(Some(b"iBoot-13821.999\0")));
-        assert!(!t6020_uses_sepos13(Some(b"iBoot-13822.80\0")));
-        assert!(!t6020_uses_sepos13(Some(b"iBoot-13822.81.2\0")));
+        assert!(t6020_uses_sepos13(Some(b"iBoot-13822.80\0")));
+        assert!(t6020_uses_sepos13(Some(b"iBoot-13822.81.10\0")));
+        assert!(!t6020_uses_sepos13(Some(b"iBoot-13822.82\0")));
+        assert!(!t6020_uses_sepos13(Some(b"iBoot-13822.82.1\0")));
     }
 
     #[test]

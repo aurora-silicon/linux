@@ -43,6 +43,8 @@ static struct notch_client_test *notch_client_test_new(struct kunit *test)
 	/* A notched panel; its default is notch-free. */
 	t->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
 	t->dcp.notch_rows = 64;
+	spin_lock_init(&t->dcp.v27_idle_lock);
+	INIT_DELAYED_WORK(&t->dcp.v27_idle_cache_work, notch_client_test_noop);
 	platform_set_drvdata(&t->pdev, &t->dcp);
 
 	/* Freed by appledrm_connector_cleanup(). */
@@ -173,6 +175,28 @@ static void notch_sysfs_choice_outlives_client(struct kunit *test)
 	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "after the same value");
 }
 
+/* Changing notch policy (e.g. DRM master handoff) invalidates armed FW 27 idle cache. */
+static void notch_change_invalidates_v27_idle(struct kunit *test)
+{
+	struct notch_client_test *t = notch_client_test_new(test);
+
+	notch_client_test_set(t, &t->a, true);
+	t->dcp.v27_idle_template_valid = true;
+	t->dcp.v27_blm_valid = true;
+
+	KUNIT_ASSERT_EQ(test, apple_connector_commit_notch(t->conn, DCP_NOTCH_SHOWN), 0);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_blm_valid);
+
+	/* Master handoff back to default notch policy also invalidates armed state. */
+	t->dcp.v27_idle_template_valid = true;
+	t->dcp.v27_blm_valid = true;
+	notch_client_test_drop(t, &t->a);
+	notch_client_test_set(t, &t->b, true);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_blm_valid);
+}
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 static bool commit_test_hdcp_after_hw_done;
 static unsigned int commit_test_hdcp_commits;
@@ -217,6 +241,7 @@ static struct kunit_case notch_client_test_cases[] = {
 	KUNIT_CASE(notch_choice_kept_over_vt_switch),
 	KUNIT_CASE(notch_choice_kept_before_commit_tail),
 	KUNIT_CASE(notch_sysfs_choice_outlives_client),
+	KUNIT_CASE(notch_change_invalidates_v27_idle),
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(commit_tail_hdcp_before_hw_done),
 #endif

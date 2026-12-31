@@ -410,6 +410,24 @@ static void centauri_boot_stage_needs_warm_reset_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, centauri_stage_needs_warm_reset(0xffffffffU));
 }
 
+static void centauri_recover_from_rom_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc(test);
+
+	/* Cold hibernation restore: the chip waits in its ROM and boots without a reset. */
+	KUNIT_EXPECT_TRUE(test, centauri_recover_from_rom(c, 0));
+
+	/* Loaded, running, stopped or unreadable firmware needs the reset. */
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 1));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 2));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 4));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 0xffffffffU));
+
+	/* The retry after a failed boot from ROM does the full reset. */
+	c->restart_failed = true;
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 0));
+}
+
 static void centauri_beta_fault_routes_to_owner_test(struct kunit *test)
 {
 	struct centauri *c = centauri_test_alloc(test);
@@ -509,6 +527,31 @@ static void centauri_board_table_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, board->compatible);
 }
 
+static void centauri_d3hot_pmctrl_test(struct kunit *test)
+{
+	/* Clears prior state and PME_En when wake is not armed. */
+	KUNIT_EXPECT_EQ(test,
+			centauri_d3hot_pmctrl(PCI_PM_CTRL_PME_ENABLE | 0x0080, false),
+			(u16)(0x0080 | (__force u16)PCI_D3hot));
+
+	/* Sets D3hot and preserves/sets PME_En when wake is armed. */
+	KUNIT_EXPECT_EQ(test,
+			centauri_d3hot_pmctrl(0x0080, true),
+			(u16)(0x0080 | (__force u16)PCI_D3hot | PCI_PM_CTRL_PME_ENABLE));
+
+	/* Null pdev / missing pm_cap helpers must be safe no-ops. */
+	centauri_set_d3hot(NULL, false);
+	centauri_ensure_d0(NULL);
+}
+
+static void centauri_control_sleep_no_ipc_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc(test);
+
+	KUNIT_EXPECT_EQ(test, centauri_control_sleep(c, true), -EIO);
+	KUNIT_EXPECT_EQ(test, centauri_control_sleep(c, false), -EIO);
+}
+
 static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_pm_prepare_refuses_active_recovery_test),
 	KUNIT_CASE(centauri_pm_defers_and_requeues_recovery_test),
@@ -521,8 +564,11 @@ static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_ftab_entry_test),
 	KUNIT_CASE(centauri_aspm_sync_null_pdev_test),
 	KUNIT_CASE(centauri_boot_stage_needs_warm_reset_test),
+	KUNIT_CASE(centauri_recover_from_rom_test),
 	KUNIT_CASE(centauri_beta_fault_routes_to_owner_test),
 	KUNIT_CASE(centauri_board_table_test),
+	KUNIT_CASE(centauri_d3hot_pmctrl_test),
+	KUNIT_CASE(centauri_control_sleep_no_ipc_test),
 	{}
 };
 

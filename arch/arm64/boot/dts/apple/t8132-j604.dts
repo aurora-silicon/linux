@@ -513,6 +513,7 @@
 #include "hwmon-fan.dtsi"
 #include "t8132-fan-control.dtsi"
 #include "t8132-j604-hwmon-rails.dtsi"
+#include "t8132-gpu-temp.dtsi"
 
 /*
  * The PMGR domains of the USB-C ports this board wires beyond ATC0/ATC1, as

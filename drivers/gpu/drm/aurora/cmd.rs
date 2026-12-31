@@ -12,13 +12,27 @@ use kernel::error::{
 use kernel::uapi;
 
 pub(crate) const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
+/// Exclusive upper bound of the 39-bit compact VA aperture (`0x10_0000_0000..0x90_0000_0000`).
+pub(crate) const COMPACT_VA_END: u64 = COMPACT_USER_BASE + (1u64 << 39);
+
+/// Returns the 39-bit offset from [`COMPACT_USER_BASE`] if `va` lies within
+/// `[COMPACT_USER_BASE, COMPACT_VA_END)`. Rejects lower addresses (which would alias into
+/// kernel-owned compact ranges once hardware adds [`COMPACT_USER_BASE`]) and upper addresses
+/// (which would overflow the 39-bit register field into control bits).
+#[inline]
+pub(crate) const fn try_compact_va(va: u64) -> Option<u64> {
+    if va >= COMPACT_USER_BASE && va < COMPACT_VA_END {
+        Some(va - COMPACT_USER_BASE)
+    } else {
+        None
+    }
+}
 
 #[inline]
 pub(crate) const fn compact_va(va: u64) -> u64 {
-    if va >= COMPACT_USER_BASE {
-        va - COMPACT_USER_BASE
-    } else {
-        va
+    match try_compact_va(va) {
+        Some(off) => off,
+        None => 0,
     }
 }
 
@@ -2023,6 +2037,7 @@ pub(crate) const SKSM_FS_QOS_CLASS: u8 = 0x18;
 pub(crate) const SKSM_G17P_RENDER_BLOCKS: usize = 44;
 pub(crate) const SKSM_PB_SCENES: usize = 0x50;
 pub(crate) const SKSM_PB_FIRST_SCENE: usize = 1;
+pub(crate) const SKSM_G17P_PB_SCRATCH_SLOTS: usize = 0x24;
 
 static OBJECTS: AtomicU32 = AtomicU32::new(1);
 
@@ -2341,10 +2356,10 @@ pub(crate) fn encode_sksm_pb_growth(
         return Err(ENOSPC);
     }
     let page = |va: u64| -> Option<u32> {
-        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+        if va % 0x8000 != 0 {
             return None;
         }
-        u32::try_from(compact_va(va) / 0x8000)
+        u32::try_from(try_compact_va(va)? / 0x8000)
             .ok()
             .filter(|p| p.checked_add(PAGES as u32 - 1).is_some())
     };
@@ -2418,10 +2433,10 @@ pub(crate) fn encode_sksm_pb_shrink(
         return Err(EINVAL);
     }
     let page = |va: u64| -> Option<u32> {
-        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+        if va % 0x8000 != 0 {
             return None;
         }
-        u32::try_from(compact_va(va) / 0x8000)
+        u32::try_from(try_compact_va(va)? / 0x8000)
             .ok()
             .filter(|p| p.checked_add(pages_per_blk as u32 - 1).is_some())
     };
@@ -2513,7 +2528,7 @@ pub(crate) fn encode_sksm_pb_graph(
             G17P_PB_BLOCK_PAGES,
             G17P_PB_BLOCK_SLOTS,
             layout.normal_blocks,
-            0x24,
+            SKSM_G17P_PB_SCRATCH_SLOTS,
             0x20,
             4,
         )
@@ -2737,6 +2752,7 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) j813: bool,
     pub(crate) g17p_regs: bool,
     pub(crate) g18_has_resources: bool,
+    pub(crate) g18_usc_required: [u64; 2],
     pub(crate) mesh_class: u8,
     pub(crate) mesh_storage: u64,
     pub(crate) ray: [crate::rt::StageRay; 2],
@@ -3528,7 +3544,7 @@ fn encode_sksm_render_m5_ta(
         q 0x937 => v.tail_descriptor,
     );
     if hal400 {
-        wr!(ta; d 0x892 => 1, q 0x91e => crate::hal400::RENDER_USC_REQUIRED[0]);
+        wr!(ta; d 0x892 => 1, q 0x91e => a.g18_usc_required[0]);
     } else {
         wr!(ta; q 0x93f => a.ta_usage_fw_va, q 0x947 => ctx_token);
         if a.j813 {
@@ -3871,7 +3887,7 @@ fn encode_sksm_render_m5_fs(
     );
     if hal400 {
         wr!(fs;
-            q 0x21b8 => crate::hal400::RENDER_USC_REQUIRED[1],
+            q 0x21b8 => a.g18_usc_required[1],
             d 0x21f9 => 1,
             b 0x21fd => 1,
         );

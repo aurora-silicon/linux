@@ -73,9 +73,9 @@ struct  cs42l42_private {
 	unsigned int remote_saved[CS42L83_REMOTE_NUM_SAVED_REGS];
 	bool hp_adc_up_pending;
 	/*
-	 * Unmutes from ASoC's card resume, held until the host clocks the ASP again (bit
-	 * per stream direction), the streams the host has triggered since, the DAI, and
-	 * the work that runs them.
+	 * Unmutes from ASoC's card resume, and those of streams still unmuted at suspend,
+	 * held until the host clocks the ASP again (bit per stream direction), the streams
+	 * the host has triggered since, the DAI, and the work that runs them.
 	 */
 	unsigned long resume_unmute;
 	unsigned long resume_unmute_clocked;

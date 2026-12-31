@@ -297,7 +297,46 @@ Description:
 		  boundaries (records queued before resume are consumed without
 		  admission, and values read `stale` while suspended).
 
-		G13 and G14 GPUs on GPU firmware 27.2 (the `g14_v27_2` backend) have
-		no statistics snapshot: `agx_stats` exists and shows `unsupported`,
-		as with `aurora.stats_export=0`. `gpu_memory` and
-		`gpu_mem_limit_pct` work as on the other backends.
+		M1 and M2 GPUs (G13 and G14) on firmware 27.2 use the qualified
+		schema above, not the legacy keys. The driver does not decode
+		the statistics ring there; a read takes the words the
+		firmware's power controller left in memory at its last tick.
+
+		Each read is one short period of the controller, about 8 ms on
+		an M1 Max, not an average since the last read. A monitor that
+		reads once a second sees less than 1 percent of the time and
+		should average several reads.
+
+		- `utilisation_source` is `firmware-power-controller`.
+		- `util_device_percent` is the share of that period in which
+		  the GPU was busy, at the frequency it ran at: a GPU that
+		  draws a desktop in its lowest state can read 80. The
+		  controller sets the state at the end of the tick, so right
+		  after a change `pstate` is not yet the state of the period.
+		  The controller stops with the GPU: the driver reports 0 while
+		  the GPU is off (state 0) and once no command has been in
+		  flight for 100 ms. There is no split by engine:
+		  `util_tiler_percent` and `util_renderer_percent` read
+		  unsupported.
+		- `pstate` is the operating point the firmware last set, and
+		  `achieved_frequency_hz` its nominal frequency in the device
+		  tree's table, not a measured clock. Both can be left over
+		  from the last tick on an idle GPU.
+		- `requested_frequency_hz` is the operating point the firmware
+		  asked for after its limits. Between two states it is their
+		  average by the share of time the firmware is to give each.
+		- `power_mw` is the firmware's own estimate of the GPU power in
+		  that period. It is good for comparing loads, not as a
+		  measurement: on an M1 Max the power of the whole system rose
+		  by more than this value under load. It reads 0 where
+		  `util_device_percent` does for a GPU without work.
+		- These values read stale when the read met a tick in progress,
+		  when the GPU has work again after a pause (or a system sleep)
+		  and no tick has run since, and when a read finds the tick that
+		  an earlier one, 100 ms or more ago, already found while the
+		  GPU has work. The age of a tick is not known at its first
+		  read. The values are unavailable or unsupported around a
+		  system sleep and after a GPU failure. A word out of range
+		  affects its own value only.
+		- `busy_ns` and `temperature_raw` are unsupported.
+		  `utilisation_samples` and `utilisation_host_ns` read 0.
