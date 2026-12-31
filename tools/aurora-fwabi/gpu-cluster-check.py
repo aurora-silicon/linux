@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the init-data cluster layouts against drivers/gpu/drm/asahi/gpu-fw-facts.json.
+"""Check the init-data cluster layouts against tools/aurora-fwabi/facts/asahi/gpu-fw-facts.json.
 
 The macOS GPU driver makes two shared allocations for the init data (the
 facts' 'clusters'): 'shared' (hardware data, policy, data-master rings, main
@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ASAHI = ROOT / 'drivers/gpu/drm/asahi'
-FACTS = ASAHI / 'gpu-fw-facts.json'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-fw-facts.json'
 G18, M5, G17M5 = 'g18/fw/initdata.rs', 'm5/initdata.rs', 'g17/fw/m5/initdata.rs'
 ALL = (G18, M5, G17M5)
 # 25G83 (J700) runs the 25G76 interface; both GPUs of it must give the same value.

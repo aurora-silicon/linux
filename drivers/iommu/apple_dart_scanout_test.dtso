@@ -36,6 +36,71 @@
 			status = "disabled";
 		};
 
+		t6030_disp: t6030-iommu {
+			#iommu-cells = <1>;
+		};
+
+		t6030-display {
+			compatible = "apple,t6030-display-subsystem";
+			iommus = <&t6030_disp 0>;
+		};
+
+		t6031_disp: t6031-iommu {
+			#iommu-cells = <1>;
+		};
+
+		t6031-display {
+			compatible = "apple,t6031-display-subsystem";
+			iommus = <&t6031_disp 0>;
+		};
+
+		t6034_disp: t6034-iommu {
+			#iommu-cells = <1>;
+		};
+
+		t6034-display {
+			compatible = "apple,t6034-display-subsystem";
+			iommus = <&t6034_disp 0>;
+			status = "disabled";
+		};
+
+		t8122_disp: t8122-iommu {
+			#iommu-cells = <1>;
+		};
+
+		t8122-display {
+			compatible = "apple,t8122-display-subsystem";
+			iommus = <&t8122_disp 0>;
+		};
+
+		t8132_disp: t8132-iommu {
+			#iommu-cells = <1>;
+		};
+
+		t8132-display {
+			compatible = "apple,t8132-display-subsystem",
+				     "apple,t8132-display-diagnostics";
+			iommus = <&t8132_disp 0>;
+		};
+
+		native_disp: native-iommu {
+			#iommu-cells = <1>;
+		};
+
+		native-display {
+			compatible = "apple,t8132-display-subsystem";
+			iommus = <&native_disp 0>;
+		};
+
+		legacy_disp: legacy-iommu {
+			#iommu-cells = <1>;
+		};
+
+		legacy-display {
+			compatible = "apple,t8132-display-diagnostics";
+			iommus = <&legacy_disp 0>;
+		};
+
 		dcp {
 			compatible = "apple,dcp";
 			iommus = <&fw 0>;

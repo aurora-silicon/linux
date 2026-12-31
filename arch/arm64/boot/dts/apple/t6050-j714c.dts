@@ -569,6 +569,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,power-key-id = "PHPC";
 };
 
 &aop_accel {
@@ -608,6 +609,13 @@
 &dcpext0 {
 	apple,dptx-die = <0>;
 };
+
+/*
+ * DisplayPort audio of the external displays: the HDMI port's on dcpext0, the USB-C ports' and
+ * docks' on dcpext1 and dcpext2. Each engine takes its samples from its own ADMAC, as on the
+ * J714s.
+ */
+#include "t6050-j714s-dpaudio.dtsi"
 
 /* The sleep overlays refer to the port controllers defined above. */
 #include "t6050-j714c-sleep.dtsi"

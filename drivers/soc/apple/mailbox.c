@@ -744,7 +744,6 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 	unsigned long deadline = jiffies + msecs_to_jiffies(APPLE_MBOX_TX_TIMEOUT);
 	int ret;
 	u32 mbox_ctrl;
-	long t;
 
 	spin_lock_irqsave(&mbox->tx_lock, flags);
 	if (unlikely(READ_ONCE(mbox->removing))) {
@@ -826,12 +825,15 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		 * it unmasked for them. The handler masks it when it fires,
 		 * and removal masks it otherwise.
 		 */
-		/* Not for the freezer's signal: a message half sent can break a handshake. */
-		t = wait_for_completion_killable_timeout(
-			&mbox->tx_empty,
-			min(remaining, msecs_to_jiffies(APPLE_MBOX_TX_RECHECK_MS)));
-		if (t < 0)
-			return t;
+		/*
+		 * Wait uninterruptibly even on fatal signals: callers such as
+		 * drm_aurora have already published ring work before ringing
+		 * the doorbell, and aborting the send here breaks the firmware
+		 * handshake. The deadline above bounds the wait.
+		 */
+		wait_for_completion_timeout(&mbox->tx_empty,
+					    min(remaining,
+						msecs_to_jiffies(APPLE_MBOX_TX_RECHECK_MS)));
 
 		spin_lock_irqsave(&mbox->tx_lock, flags);
 		if (unlikely(READ_ONCE(mbox->removing))) {
@@ -2192,6 +2194,9 @@ static const struct of_device_id apple_mbox_of_match[] = {
 	{ .compatible = "apple,t6040-ascwrap-v6", .data = &apple_mbox_t6040_ascwrap_v6_hw },
 	{ .compatible = "apple,t8140-ascwrap-v6", .data = &apple_mbox_t8140_ascwrap_v6_hw },
 	{ .compatible = "apple,t8142-ascwrap-v6", .data = &apple_mbox_t8142_ascwrap_v6_hw },
+	{ .compatible = "apple,t6050-gfx-ascwrap-v6",
+	  .data = &apple_mbox_t6050_j775d_ascwrap_v6_hw },
+	/* Older device trees have only this name */
 	{ .compatible = "apple,t6050-j775d-ascwrap-v6",
 	  .data = &apple_mbox_t6050_j775d_ascwrap_v6_hw },
 	{ .compatible = "apple,t8140-asc-mailbox", .data = &apple_mbox_t8140_asc_hw },

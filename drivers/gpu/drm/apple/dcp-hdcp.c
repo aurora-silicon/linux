@@ -148,6 +148,17 @@ static struct apple_epic_service *dcp_hdcp_pin(struct dcp_hdcp *h,
 	return service;
 }
 
+/*
+ * Not the service of the display the boot loader left up, which is about to be
+ * released (dcp_hdcp_relay_work()).
+ */
+struct apple_epic_service *dcp_hdcp_dp_device_get(struct apple_dcp *dcp)
+{
+	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
+
+	return h && !READ_ONCE(h->relay_adopted) ? dcp_hdcp_pin(h, &h->relay) : NULL;
+}
+
 /* The DP device service: register access. */
 
 static int dcp_hdcp_reg_read(void *ctx, u32 addr, void *buf, size_t len)
@@ -1125,6 +1136,18 @@ static const struct apple_epic_service_ops dcp_hdcp_other_ops = {
 
 static const struct apple_epic_service_ops dcp_hdcp_dpdev_ops[] = {
 	DCP_HDCP_RELAY_OPS,
+	/*
+	 * The sink's AV device, by the class that classic EPIC is matched on.
+	 * Each link-up announces it again, and it sends reports while the link
+	 * runs. Nothing here uses it, so AFKV2 firmware gets no OPEN for it.
+	 */
+	{
+		.name = "DCPDPDevice",
+		.singleton = true,
+		.reusable = true,
+		.open_later = true,
+		.init = dcp_hdcp_other_init,
+	},
 	{ .name = "*", .init = dcp_hdcp_other_init },
 	{},
 };

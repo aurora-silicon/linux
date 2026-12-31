@@ -969,6 +969,13 @@ static int pci_pm_suspend_noirq(struct device *dev)
 	if (dev_pm_skip_suspend(dev))
 		return 0;
 
+	/* A host may have isolated an empty bridge before s2idle.
+	 * Keep driver callbacks, but don't save unreadable config or
+	 * request D3 on a port that the host must first restart.
+	 */
+	if (pm_suspend_no_platform() && pci_pm_config_unavailable(pci_dev))
+		return pm_generic_suspend_noirq(dev);
+
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_suspend_late(dev);
 

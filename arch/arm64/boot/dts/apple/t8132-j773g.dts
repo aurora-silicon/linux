@@ -13,6 +13,7 @@
 /dts-v1/;
 
 #include "t8132.dtsi"
+#include "t8132-aurora.dtsi"
 #include "t8132-desktop.dtsi"
 #include "t8132-atc23.dtsi"
 #include "t8132-hdmi-pcon.dtsi"
@@ -579,7 +580,7 @@
 };
 
 &dwc3_3 {
-	maximum-speed = "super-speed";
+	maximum-speed = "super-speed-plus";
 	phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
 	status = "okay";
@@ -731,6 +732,7 @@
 #include "hwmon-mini.dtsi"
 #include "t8132-fan-control.dtsi"
 #include "t8132-j773g-hwmon-rails.dtsi"
+#include "t8132-gpu-temp.dtsi"
 
 /*
  * ADT /arm-io/aon-ptd ptd_data_table entry "IFtb" (ver=1, start=0x56,

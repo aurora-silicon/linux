@@ -52,6 +52,7 @@ struct bcm4377_data {
     u64 ctx_dma, dma_window_base;
     u32 dma_window_size;
     atomic_t irq_count;
+    bool running;
     struct { bool enabled; } control_ack_ring;
 };
 static void bcm4377_sleep_reset_state(struct bcm4377_data *b) { (void)b; }
