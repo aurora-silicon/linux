@@ -265,12 +265,16 @@ static int of_pci_prop_intr_map(struct pci_dev *pdev, struct of_changeset *ocs,
 	 * Parsing interrupt failed for all pins. In this case, it does not
 	 * need to generate interrupt-map property.
 	 */
-	if (!map_sz)
-		return 0;
+	if (!map_sz) {
+		ret = 0;
+		goto put_irq_nodes;
+	}
 
 	int_map = kzalloc_objs(u32, map_sz);
-	if (!int_map)
-		return -ENOMEM;
+	if (!int_map) {
+		ret = -ENOMEM;
+		goto put_irq_nodes;
+	}
 	mapp = int_map;
 
 	list_for_each_entry(child, &pdev->subordinate->devices, bus_list) {
@@ -311,23 +315,21 @@ static int of_pci_prop_intr_map(struct pci_dev *pdev, struct of_changeset *ocs,
 	ret = of_changeset_add_prop_u32_array(ocs, np, "interrupt-map", int_map,
 					      map_sz);
 	if (ret)
-		goto failed;
+		goto free_map;
 
 	ret = of_changeset_add_prop_u32(ocs, np, "#interrupt-cells", 1);
 	if (ret)
-		goto failed;
+		goto free_map;
 
 	ret = of_changeset_add_prop_u32_array(ocs, np, "interrupt-map-mask",
 					      int_map_mask,
 					      ARRAY_SIZE(int_map_mask));
-	if (ret)
-		goto failed;
 
+free_map:
 	kfree(int_map);
-	return 0;
-
-failed:
-	kfree(int_map);
+put_irq_nodes:
+	for (i = 0; i < OF_PCI_MAX_INT_PIN; i++)
+		of_node_put(out_irq[i].np);
 	return ret;
 }
 
