@@ -1635,6 +1635,8 @@ ASAHI_TESTS = {
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate', 'uncharged-compute', 'charged-kit'], []),
+    'gl2-reclaim-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['ignore-hooks', 'deny-default', 'skip-predicate', 'skip-advance'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g16', 'drop-g17', 'drop-m5', 'report-g15'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(

@@ -2843,7 +2843,8 @@ DEFINE_STATIC_KEY_ARRAY_FALSE(lru_gen_caps, NR_LRU_GEN_CAPS);
 
 static bool should_walk_mmu(void)
 {
-	return arch_has_hw_pte_young() && get_cap(LRU_GEN_MM_WALK);
+	return arch_has_hw_pte_young() && get_cap(LRU_GEN_MM_WALK) &&
+	       arch_wants_mglru_mm_walk();
 }
 
 static bool should_clear_pmd_young(void)
