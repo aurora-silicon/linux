@@ -17,6 +17,7 @@
 #define T6050_K_N1_FIRMWARE	"apple/centauri/k116s-ftab.bin"
 #define T6050_K_BOARD_ID	0x16
 #include "t6050-k114-k116.dtsi"
+#include <dt-bindings/pinctrl/apple.h>
 
 / {
 	compatible = "apple,k116s", "apple,t6050", "apple,arm-platform";
@@ -75,15 +76,6 @@
 	apple,afe-reset-gpios = <&smc_gpio_low 28 GPIO_ACTIVE_LOW>;
 
 	keyboard: keyboard {
-	};
-
-	/*
-	 * The touchscreen's MTP interface. Its GPIO functions (reset, power, clock,
-	 * display sync) are not described yet, so the interface stays off until
-	 * they are, as a pending GPIO request from the firmware stalls the others.
-	 */
-	kiwi {
-		status = "disabled";
 	};
 };
 
@@ -144,6 +136,7 @@
 };
 
 #include "t6050-pro-pmp-tunables.dtsi"
+#include "t6050-pro-dram.dtsi"
 
 /* This board's own PMP properties, from the K116sAP 27.2 ADT */
 &pmp0 {
@@ -215,6 +208,47 @@
 #include "t6050-k116-display.dtsi"
 
 /*
+ * ADT mtp-transport/kiwi: dedicated power (nub-gpio0 0x1a) and reset
+ * (nub-gpio0 0x19), with the 24 MHz clock (nub-gpio0 0x16) and display
+ * sync (gpio0 0xb) muxed by the MTP transport, matching K114s and K116c.
+ * The touch range covers the full 16-inch panel, including the notch rows.
+ */
+&ps_nub_gpio {
+	status = "okay";
+};
+
+&nub_gpio0 {
+	status = "okay";
+
+	kiwi_clk24_pins: kiwi-clk24-pins {
+		pinmux = <APPLE_PINMUX(22, 1)>;
+	};
+};
+
+&pinctrl_ap {
+	kiwi_dsync_pins: kiwi-dsync-pins {
+		pinmux = <APPLE_PINMUX(11, 1)>;
+	};
+};
+
+&mtp_hid {
+	pinctrl-0 = <&kiwi_clk24_pins>, <&kiwi_dsync_pins>;
+	pinctrl-names = "default";
+};
+
+&kiwi {
+	firmware-name = "apple/tpkiwifw-k116s.bin";
+	apple,power-method = <2>;
+	apple,reset-gpios = <&nub_gpio0 25 GPIO_ACTIVE_LOW>;
+	apple,power-gpios = <&nub_gpio0 26 GPIO_ACTIVE_HIGH>;
+	touchscreen-size-x = <3472>;
+	touchscreen-size-y = <2266>;
+	touchscreen-x-mm = <345>;
+	touchscreen-y-mm = <223>;
+	status = "okay";
+};
+
+/*
  * As t6050-j714s.dts: the GPU on the PMP's GFX report entry (report@f, on ps_gfx), so the PMP
  * is told the GPU is on only while it is powered. This board runs the PMP with its report
  * (&pmp0_report above).
@@ -243,15 +277,6 @@
  * both. Everything stays disabled until the loader has reserved the firmware.
  */
 #include "t6050-isp.dtsi"
-
-/*
- * The CPU PMU the shared T6050 files turn on for every board (t6050-base.dtsi, measured on
- * the J714s) is held back here until it has been tried on the K116s. To try it, remove
- * this block.
- */
-&cpu_pmu {
-	status = "disabled";
-};
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k116s.bin", "apple/msrk-k116s.bin"

@@ -1813,6 +1813,54 @@ static void parser_attributes_backlight_range(struct kunit *test)
 	dcp_modes_release(dcp);
 }
 
+/*
+ * A display that reports SupportsBacklightControl and a Luminance block but no
+ * BacklightLuminanceMin/Max gets DCP_EXT_BL_FALLBACK_MIN up to its
+ * frame-average luminance; a reported range still wins, and without control
+ * there is no range at all.
+ */
+static void parser_attributes_backlight_luminance_fallback(struct kunit *test)
+{
+	static const struct {
+		bool control, has_range;
+		s64 max_fall;
+		u32 want_min, want_max;
+	} cases[] = {
+		{ true, false, 500 << 16, 4 << 16, 500 << 16 },
+		{ true, true, 500 << 16, 4 << 16, 600 << 16 },
+		{ false, false, 500 << 16, 0, 0 },
+		/* a frame average at or below the policy bottom gives no range */
+		{ true, false, 4 << 16, 0, 0 },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	parser_modes_init(dcp);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 1, 2 + 2 * cases[i].has_range);
+		blob_bool(blob, "SupportsBacklightControl", cases[i].control);
+		if (cases[i].has_range) {
+			blob_int(blob, "BacklightLuminanceMin", 4 << 16);
+			blob_int(blob, "BacklightLuminanceMax", 600 << 16);
+		}
+		blob_key(blob, "Luminance");
+		blob_tag(blob, 1, 2);
+		blob_int(blob, "Max", 1000 << 16);
+		blob_int(blob, "MaxFrameAverage", cases[i].max_fall);
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_max, cases[i].want_max, "case %u", i);
+	}
+	dcp_modes_release(dcp);
+}
+
 static void parser_attributes_malformed(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -3837,25 +3885,23 @@ static void parser_dsc_default_prefers_higher_refresh(struct kunit *test)
 	kfree(modes);
 }
 
-static void parser_scaling_mode_mask(struct kunit *test)
+static void parser_scaling_mode_property(struct kunit *test)
 {
-	u32 edp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_eDP);
-	u32 dp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_DisplayPort);
-	u32 hdmi_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_HDMIA);
-	const u32 scaled = BIT(DRM_MODE_SCALE_FULLSCREEN) |
-			   BIT(DRM_MODE_SCALE_CENTER) |
-			   BIT(DRM_MODE_SCALE_ASPECT);
+	u32 mask = dcp_scaling_mode_mask();
 
 	/* Internal eDP omits None so compositors keep hardware scaling for HiDPI modes. */
-	KUNIT_EXPECT_EQ(test, edp_mask, scaled);
-	KUNIT_EXPECT_EQ(test, edp_mask & BIT(DRM_MODE_SCALE_NONE), 0U);
-	KUNIT_EXPECT_NE(test, edp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_eDP)), 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_has_scaling_mode_property(DRM_MODE_CONNECTOR_eDP));
+	KUNIT_EXPECT_EQ(test, mask, BIT(DRM_MODE_SCALE_FULLSCREEN) |
+				    BIT(DRM_MODE_SCALE_CENTER) | BIT(DRM_MODE_SCALE_ASPECT));
+	KUNIT_EXPECT_NE(test, mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_eDP)), 0U);
 
-	/* External DP/HDMI outputs keep None as supported and default. */
-	KUNIT_EXPECT_EQ(test, dp_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
-	KUNIT_EXPECT_EQ(test, hdmi_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
-	KUNIT_EXPECT_NE(test, dp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_DisplayPort)), 0U);
-	KUNIT_EXPECT_NE(test, hdmi_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_HDMIA)), 0U);
+	/* External outputs have no such property and only take the listed modes. */
+	KUNIT_EXPECT_FALSE(test, dcp_has_scaling_mode_property(DRM_MODE_CONNECTOR_DisplayPort));
+	KUNIT_EXPECT_FALSE(test, dcp_has_scaling_mode_property(DRM_MODE_CONNECTOR_HDMIA));
+	KUNIT_EXPECT_EQ(test, dcp_default_scaling_mode(DRM_MODE_CONNECTOR_DisplayPort),
+			DRM_MODE_SCALE_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_default_scaling_mode(DRM_MODE_CONNECTOR_HDMIA),
+			DRM_MODE_SCALE_NONE);
 }
 
 static struct kunit_case parser_cases[] = {
@@ -3908,6 +3954,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_rejected_replacement),
 	KUNIT_CASE(parser_attribute_epoch),
 	KUNIT_CASE(parser_attributes_backlight_range),
+	KUNIT_CASE(parser_attributes_backlight_luminance_fallback),
 	KUNIT_CASE(parser_attributes_malformed),
 	KUNIT_CASE(parser_optional_flag_extent),
 	KUNIT_CASE(parser_attribute_deferred),
@@ -3923,7 +3970,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_offered),
 	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
-	KUNIT_CASE(parser_scaling_mode_mask),
+	KUNIT_CASE(parser_scaling_mode_property),
 	{}
 };
 

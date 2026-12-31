@@ -1392,7 +1392,7 @@ def watchdog(root):
         'static inline bool dcp_fw_vrr_live(',
         'static inline bool dcp_vrr_live(',
         'static inline bool dcp_vrr_live_armed('))
-    definitions='\n'.join(line for line in source.splitlines()
+    definitions='\n'.join(line for line in (source+'\n'+internal).splitlines()
                           if line.startswith('#define DCP_SWAP_WATCHDOG_'))
     return r'''
 #include <assert.h>
@@ -1525,13 +1525,14 @@ def brightness_commit(root):
 #define DRM_MODESET_ACQUIRE_INTERRUPTIBLE 0
 #define IS_ERR(p) false
 #define PTR_ERR(p) (-EINVAL)
+#define READ_ONCE(x) (x)
 struct drm_crtc_state {bool active,color_mgmt_changed,planes_changed;void *gamma_lut;};
 struct drm_crtc {void *dev;int mutex;};
 struct drm_modeset_acquire_ctx {int unused;};
 struct drm_atomic_commit {struct drm_modeset_acquire_ctx *acquire_ctx;};
 struct apple_atomic_state {struct drm_atomic_commit base;bool brightness_only;};
 #define to_apple_atomic_state(c) ((struct apple_atomic_state *)(c))
-struct apple_dcp {bool desktop,pending;struct {bool update;} brightness;struct {struct drm_crtc base;} *crtc;};
+struct apple_dcp {bool desktop,pending,s2r_fw_down;struct {bool update;} brightness;struct {struct drm_crtc base;} *crtc;};
 static struct apple_atomic_state commit;
 static struct drm_crtc_state state;
 static unsigned allocations,commits,planes;
@@ -1566,10 +1567,13 @@ int main(void) {
     assert(commits==2 && planes==2 && state.color_mgmt_changed);
     crtc.base.mutex=0;state=(struct drm_crtc_state){.active=false};d.desktop=true;
     assert(!drm_crtc_set_brightness(&d) && commits==2);
+    crtc.base.mutex=0;state=(struct drm_crtc_state){.active=false};d.desktop=false;d.s2r_fw_down=true;
+    assert(!drm_crtc_set_brightness(&d) && commits==2);
+    d.s2r_fw_down=false;d.desktop=true;
     crtc.base.mutex=0;state.active=true;d.pending=false;
     assert(!drm_crtc_set_brightness(&d) && commits==2);
     fail_alloc=true;assert(drm_crtc_set_brightness(&d)==-ENOMEM && commits==2);
-    assert(allocations==5);
+    assert(allocations==6);
     return 0;
 }
 '''
@@ -1796,7 +1800,14 @@ static int afk_send_command_with_reply_len(struct apple_epic_service *service, u
     legacy_sends++;
     return mock_hdr_command(service, type, msg, msg_len, reply, capacity, retcode, received);
 }
-""" + block(iomfb, 'static int dcp_hdr_send(') + block(iomfb, 'static void dcp_hdr_infoframe_stop(') + block(iomfb, 'static void dcp_hdr_metadata_sync(') + r"""
+#define VISIBLE_IF_KUNIT static
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+""" + ''.join(block(iomfb, marker) for marker in (
+        'VISIBLE_IF_KUNIT int dcp_hdr_send(',
+        'int dcp_hdr_infoframe_stop(',
+        'int dcp_hdr_metadata_set(',
+        'static void dcp_hdr_metadata_sync(',
+    )) + r"""
 static void test_metadata_cache(struct hdr_output_metadata hdr)
 {
     struct apple_dcp_afkep ep = { .wire_v2 = false };
@@ -1928,6 +1939,15 @@ static void test_metadata_cache(struct hdr_output_metadata hdr)
     assert(sends == 18 && test_dcp.hdr.infoframe);
     dcp_handle_hotplug_actions(&test_dcp, DCP_HOTPLUG_VBLANK | DCP_HOTPLUG_NOTIFY);
     assert(!test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe && !service.refs);
+
+    /* A caller which cannot rule out a lost reply must stop before SDR. */
+    transport_result = -ETIMEDOUT;
+    assert(dcp_hdr_metadata_set(&test_dcp, &hdr, true) == -ETIMEDOUT);
+    assert(!test_dcp.hdr.sent_valid && test_dcp.hdr.infoframe);
+    transport_result = 0;
+    reply_length = DCP_HDR_STOP_SIZE;
+    assert(!dcp_hdr_infoframe_stop(&test_dcp, true));
+    assert(!test_dcp.hdr.infoframe && !service.refs);
     puts("PASS: rejected updates, replay, hotplug and SDR restore");
     puts("PASS: retry transport and short replies, discard stale replies, deduplicate completed commands, AFKv2 0x15/0x14");
 }

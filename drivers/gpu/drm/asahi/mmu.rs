@@ -4039,12 +4039,18 @@ impl Vm {
         Ok(())
     }
 
-    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64) -> Result {
+    /// Removes the mappings of `gem` that are not newer than `sequence`. If the VM is `busy` with
+    /// jobs, this is a mapping commit like a VM_BIND: it is refused while a failed job may still
+    /// run, and holds the object if a job could have written through a GPU-cached mapping.
+    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64, busy: bool) -> Result {
         let _residency = self.enter_retirement_residency();
         // Removing whole mappings only does unmaps, so no preallocated VAs
         // are needed for the indexed path.
         let mut resources = VmOpResources::without_gpuvas();
         let mut ctx = StepContext::new(None, Prot::default(), &mut resources)?;
+        if busy {
+            ctx.lifetime = self.lifetime.as_deref();
+        }
 
         // The BO's newest sequence is checked under the same lock as binds. If
         // it is not newer than the close, every mapping belongs to that close
@@ -4052,7 +4058,7 @@ impl Vm {
         // SAFETY: See `lock_vm()`.
         let mut vm_exec = match unsafe { self.gpuvm.exec_lock_vm(None, false) } {
             Err(error) if error == ENOMEM => {
-                return self.drop_mappings_filtered(gem, sequence);
+                return self.drop_mappings_filtered(gem, sequence, busy);
             }
             result => result?,
         };
@@ -4062,9 +4068,10 @@ impl Vm {
         if bo.data().newest_bind.load(Ordering::Relaxed) > sequence {
             drop(vm_exec);
             drop(bo);
-            return self.drop_mappings_filtered(gem, sequence);
+            return self.drop_mappings_filtered(gem, sequence, busy);
         }
 
+        let commit = if busy { self.mapping_commit()? } else { None };
         mod_dev_dbg!(self.dev, "MMU: deferred bo_unmap\n");
         let result = vm_exec
             .unique_gpuvm
@@ -4073,29 +4080,40 @@ impl Vm {
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(vm_exec);
+        drop(commit);
         drop(bo);
         self.bo_deferred_cleanup();
         if result == Err(ENOMEM) {
-            return self.drop_mappings_filtered(gem, sequence);
+            return self.drop_mappings_filtered(gem, sequence, busy);
         }
         result
     }
 
     /// A newer binding shares the BO list, so select the closed generation by
     /// walking the VM without allocating. This is also the ENOMEM fallback.
-    fn drop_mappings_filtered(&self, gem: &gem::Object, sequence: u64) -> Result {
+    fn drop_mappings_filtered(&self, gem: &gem::Object, sequence: u64, busy: bool) -> Result {
+        let mut resources = VmOpResources::without_gpuvas();
+        let mut ctx = StepContext::new(None, Prot::default(), &mut resources)?;
+        if busy {
+            ctx.lifetime = self.lifetime.as_deref();
+        }
         let mut inner = self.gpuvm.lock_inner();
+        let commit = if busy { self.mapping_commit()? } else { None };
         let result = inner.with_deferred_tlbi(|inner| {
             inner.unmap_object_where(
                 gem,
                 |va| va.data().bind_sequence <= sequence,
-                VmInner::unmap_gpuva,
+                |inner, va| {
+                    ctx.hold_if_cached(va)?;
+                    inner.unmap_gpuva(va)
+                },
             )
         });
         if result.is_ok() {
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(inner);
+        drop(commit);
         self.bo_deferred_cleanup();
         result
     }

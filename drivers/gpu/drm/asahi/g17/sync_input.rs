@@ -601,6 +601,90 @@ pub(super) fn retired_source_complete(
     retired && !pending_publication()
 }
 
+struct SourceBuffers {
+    holds: KVec<Hold>,
+    qid_holds: KVec<(u8, Hold)>,
+    native: KVec<NativeWait>,
+    multi_buf: KVec<super::fence::PublishedSource>,
+}
+
+/// Borrowed preallocated scratch buffer owned by [`Sources`]. On drop, any
+/// remaining elements are cleared outside the lock and the backing capacity is
+/// returned so retries and direct-to-slow fallbacks never reallocate.
+pub(super) struct SourceScratch<'a, T> {
+    sources: Option<&'a Sources>,
+    field: fn(&mut SourceBuffers) -> &mut KVec<T>,
+    items: KVec<T>,
+}
+
+impl<'a, T> SourceScratch<'a, T> {
+    pub(super) const fn empty() -> Self {
+        fn unused<T>(_buffers: &mut SourceBuffers) -> &mut KVec<T> {
+            unreachable!()
+        }
+        Self {
+            sources: None,
+            field: unused,
+            items: KVec::new(),
+        }
+    }
+
+    fn take(
+        sources: &'a Sources,
+        field: fn(&mut SourceBuffers) -> &mut KVec<T>,
+    ) -> Self {
+        let mut items = {
+            let mut buffers = sources.buffers.lock();
+            core::mem::take(field(&mut buffers))
+        };
+        items.clear();
+        Self {
+            sources: Some(sources),
+            field,
+            items,
+        }
+    }
+
+    fn into_vec(mut self) -> KVec<T> {
+        core::mem::take(&mut self.items)
+    }
+}
+
+impl<T> core::ops::Deref for SourceScratch<'_, T> {
+    type Target = KVec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl<T> core::ops::DerefMut for SourceScratch<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.items
+    }
+}
+
+impl<T> Drop for SourceScratch<'_, T> {
+    fn drop(&mut self) {
+        self.items.clear();
+        if self.items.capacity() == 0 {
+            return;
+        }
+        if let Some(sources) = self.sources {
+            let old = {
+                let mut buffers = sources.buffers.lock();
+                let slot = (self.field)(&mut buffers);
+                if self.items.capacity() > slot.capacity() {
+                    Some(core::mem::replace(slot, core::mem::take(&mut self.items)))
+                } else {
+                    None
+                }
+            };
+            drop(old);
+        }
+    }
+}
+
 #[pin_data]
 pub(super) struct Sources {
     inputs: KVec<Fence>,
@@ -613,8 +697,9 @@ pub(super) struct Sources {
     links: Mutex<KVec<Arc<super::completion::Publication>>>,
     chained_timestamp_waits: KVec<Fence>,
     chained: KVec<Arc<Submission>>,
+    hold_cap: usize,
     #[pin]
-    holds: Mutex<KVec<Hold>>,
+    buffers: Mutex<SourceBuffers>,
 }
 impl Sources {
     pub(super) fn new(
@@ -624,6 +709,18 @@ impl Sources {
         publication_waits: KVec<Fence>,
         chain: Chain,
     ) -> Result<Arc<Self>> {
+        let hold_cap: usize = sources
+            .iter()
+            .map(|s| usize::from(s.submission.source_members()).max(1))
+            .sum();
+        let multi_cap: usize = sources
+            .iter()
+            .filter(|s| s.submission.is_multi_member())
+            .map(|s| usize::from(s.submission.source_members()).min(super::kick::QID_COUNT))
+            .max()
+            .unwrap_or(0);
+        let holds = KVec::with_capacity(hold_cap, GFP_KERNEL)?;
+        let multi_buf = KVec::with_capacity(multi_cap, GFP_KERNEL)?;
         CONVERTED.fetch_add(1, Ordering::Relaxed);
         if !publication_waits.is_empty() { PENDING.fetch_add(1, Ordering::Relaxed); }
         let Chain { links, timestamp_waits: chained_timestamp_waits, submissions: chained } = chain;
@@ -631,8 +728,52 @@ impl Sources {
             inputs, sources, coalesced_errors, publication_waits,
             links <- new_mutex!(links, "G17 source publication links"),
             chained_timestamp_waits, chained,
-            holds <- new_mutex!(KVec::new(), "G17 source binding loans"),
+            hold_cap,
+            buffers <- new_mutex!(
+                SourceBuffers {
+                    holds,
+                    qid_holds: KVec::new(),
+                    native: KVec::new(),
+                    multi_buf,
+                },
+                "G17 source binding loans"
+            ),
         }), GFP_KERNEL)
+    }
+    /// Preallocates native completion-wait scratch at SUBMIT time for non-M5
+    /// compute consumers so post-publication resolution never allocates.
+    pub(super) fn reserve_native(&self) -> Result {
+        let cap = self.hold_cap.min(super::kick::QID_COUNT);
+        if cap == 0 {
+            return Ok(());
+        }
+        let native = KVec::with_capacity(cap, GFP_KERNEL)?;
+        let old = core::mem::replace(&mut self.buffers.lock().native, native);
+        drop(old);
+        Ok(())
+    }
+    /// Preallocates QID-tagged hold scratch at SUBMIT time for render consumers
+    /// so direct-path resolution and self-pair filtering never allocate.
+    pub(super) fn reserve_qid_holds(&self) -> Result {
+        if self.hold_cap == 0 {
+            return Ok(());
+        }
+        let qid_holds = KVec::with_capacity(self.hold_cap, GFP_KERNEL)?;
+        let old = core::mem::replace(&mut self.buffers.lock().qid_holds, qid_holds);
+        drop(old);
+        Ok(())
+    }
+    pub(super) fn take_holds(&self) -> SourceScratch<'_, Hold> {
+        SourceScratch::take(self, |buffers| &mut buffers.holds)
+    }
+    pub(super) fn take_qid_holds(&self) -> SourceScratch<'_, (u8, Hold)> {
+        SourceScratch::take(self, |buffers| &mut buffers.qid_holds)
+    }
+    pub(super) fn take_native(&self) -> SourceScratch<'_, NativeWait> {
+        SourceScratch::take(self, |buffers| &mut buffers.native)
+    }
+    pub(super) fn take_multi_buf(&self) -> SourceScratch<'_, super::fence::PublishedSource> {
+        SourceScratch::take(self, |buffers| &mut buffers.multi_buf)
     }
     /// The pending publications the consumer's own publication must be chained behind. Taken
     /// once, by the consumer's enqueue.
@@ -655,11 +796,22 @@ impl Sources {
         for submission in &self.coalesced_errors { submission.source_status()?; }
         Ok(())
     }
-    pub(super) fn set_holds(&self, holds: KVec<Hold>) {
-        let old = core::mem::replace(&mut *self.holds.lock(), holds);
+    pub(super) fn set_holds(&self, holds: SourceScratch<'_, Hold>) {
+        let old = core::mem::replace(&mut self.buffers.lock().holds, holds.into_vec());
         drop(old);
     }
-    pub(super) fn release(&self) { self.set_holds(KVec::new()); }
+    pub(super) fn release(&self) {
+        let old = {
+            let mut buffers = self.buffers.lock();
+            (
+                core::mem::take(&mut buffers.holds),
+                core::mem::take(&mut buffers.qid_holds),
+                core::mem::take(&mut buffers.native),
+                core::mem::take(&mut buffers.multi_buf),
+            )
+        };
+        drop(old);
+    }
 }
 
 
@@ -1252,5 +1404,54 @@ mod inputs_tests {
         assert_eq!(after.fences()[0].raw(), b.raw());
         assert_eq!(fence_status(&after.fences()[0]), EIO.to_errno());
         assert!(!has_pending_input(&collected));
+    }
+
+    #[test]
+    fn source_scratch_preserves_capacity_across_retries_and_releases_holds() {
+        use crate::g17::status::VmStatus;
+
+        let vm = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let sub_a = Submission::with_work_and_status(None, Some(vm.clone()), 2, false, 1, false)
+            .unwrap();
+        let sub_b = Submission::with_work_and_status(None, Some(vm), 1, false, 1, false).unwrap();
+        let mut list = KVec::with_capacity(2, GFP_KERNEL).unwrap();
+        list.push(Source { submission: sub_a }, GFP_KERNEL).unwrap();
+        list.push(Source { submission: sub_b }, GFP_KERNEL).unwrap();
+        let sources = Sources::new(KVec::new(), list, KVec::new(), KVec::new(), Chain::new())
+            .unwrap();
+        sources.reserve_native().unwrap();
+        sources.reserve_qid_holds().unwrap();
+
+        let readers = Arc::new(AtomicU32::new(0), GFP_KERNEL).unwrap();
+
+        // Direct attempt aborts: dropping borrowed scratch releases holds and restores capacity.
+        {
+            let mut holds = sources.take_holds();
+            let qid_holds = sources.take_qid_holds();
+            let native = sources.take_native();
+            let multi = sources.take_multi_buf();
+            assert!(holds.capacity() >= 3);
+            assert!(qid_holds.capacity() >= 3);
+            assert!(native.capacity() >= 3);
+            assert!(multi.capacity() >= 2);
+            holds.push_within_capacity(Hold::new(&readers).unwrap()).unwrap();
+            holds.push_within_capacity(Hold::new(&readers).unwrap()).unwrap();
+            assert_eq!(readers.load(Ordering::Acquire), 2);
+        }
+        assert_eq!(readers.load(Ordering::Acquire), 0);
+
+        // Fallback retry reuses the returned preallocated buffers without reallocating.
+        let mut retry_holds = sources.take_holds();
+        assert!(retry_holds.capacity() >= 3);
+        assert!(sources.take_qid_holds().capacity() >= 3);
+        assert!(sources.take_native().capacity() >= 3);
+        assert!(sources.take_multi_buf().capacity() >= 2);
+        retry_holds.push_within_capacity(Hold::new(&readers).unwrap()).unwrap();
+        assert_eq!(readers.load(Ordering::Acquire), 1);
+
+        sources.set_holds(retry_holds);
+        assert_eq!(readers.load(Ordering::Acquire), 1);
+        sources.release();
+        assert_eq!(readers.load(Ordering::Acquire), 0);
     }
 }

@@ -13,6 +13,8 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/usb/typec.h>
+#include <linux/usb/typec_altmode.h>
+#include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 
 #include "tps6598x.h"
@@ -22,7 +24,14 @@
 #define TEST_REG_INT_CLEAR1	0x18
 #define TEST_REG_STATUS		0x1a
 #define TEST_REG_POWER_STATUS	0x3f
+#define TEST_REG_DP_SID_STATUS	0x58
 #define TEST_REG_DATA_STATUS	0x5f
+
+/* A monitor on DisplayPort pin C: all four lanes, with USB 2 beside them */
+#define TEST_DATA_STATUS_DP_C	(TPS_DATA_STATUS_DATA_CONNECTION | \
+				 TPS_DATA_STATUS_USB2_CONNECTION | \
+				 TPS_DATA_STATUS_DP_CONNECTION | \
+				 FIELD_PREP(TPS_DATA_STATUS_DP_PIN_ASSIGNMENT_MASK, 1))
 
 /* Longer than the bursts of power elections seen so far, up to ~5.5 s */
 #define TEST_ELECTIONS_MS	8000
@@ -58,6 +67,13 @@ static const struct software_node cd321x_mux_test_connector = {
 	.properties = cd321x_mux_test_connector_props,
 };
 
+/* The port controller of a USB-C port of a J813, as in t8142-j813-usb.dtsi */
+static const struct property_entry cd321x_mux_test_j813_props[] = {
+	PROPERTY_ENTRY_STRING("compatible", "apple,sn201202x"),
+	PROPERTY_ENTRY_BOOL("apple,no-hpd-synthesis"),
+	{ }
+};
+
 /* The rear connector of a J700, as in t8140-j700.dts */
 static const struct software_node_ref_args cd321x_mux_test_j700_refs[] = {
 	SOFTWARE_NODE_REFERENCE(&cd321x_mux_test_phy_node),
@@ -88,13 +104,16 @@ struct cd321x_mux_test;
  * A mode switch on the connector. While @held, as the rear port PHY of a J700
  * is through the power elections of a Mac taking another data role, when it
  * cannot park the PIPE, it fails every change with @held_ret. @log records the
- * states asked for: s(afe), u(sb) or o(ther), in capitals when refused, and
- * @refused counts the refusals. The display route also fails to quiesce,
- * before any provider changes, while @prepare_held. For its next @quiescing
- * requests for SAFE it is still busy putting the display down, and until one
- * went through it takes nothing else, as dcp_typec_route_prepare() does.
+ * states asked for: s(afe), u(sb), DisplayPort with HPD h(igh) or l(ow), or
+ * o(ther), in capitals when refused, and @refused counts the refusals. The
+ * display route also fails to quiesce, before any provider changes, while
+ * @prepare_held. For its next @quiescing requests for SAFE it is still busy
+ * putting the display down, and until one went through it takes nothing else,
+ * as dcp_typec_route_prepare() does.
  * While @no_usb, the driver of the USB controller behind the PHY is not bound
  * yet, and the PHY takes nothing but SAFE, as atcphy_usb3_pm_get() has it.
+ * While @waits, the display route has a display wait, as dcp_typec_route_apply()
+ * does until the DRM device is registered. It starts the display on its own then.
  */
 struct cd321x_mux_test_phy {
 	struct cd321x_mux_test *test;
@@ -103,6 +122,7 @@ struct cd321x_mux_test_phy {
 	unsigned int quiescing;
 	bool safe_pending;
 	bool no_usb;
+	bool waits;
 	int held_ret;
 	char log[64];
 	unsigned int refused;
@@ -110,12 +130,17 @@ struct cd321x_mux_test_phy {
 };
 
 struct cd321x_mux_test {
-	struct cd321x cd;
+	union {
+		struct cd321x cd;
+		/* On a J813, begins with cd as well */
+		struct sn201202x sn;
+	};
 	u64 latched;
 	u64 int_mask;
 	u32 status;
 	u32 data_status;
 	u16 pwr_status;
+	struct tps6598x_dp_sid_status_reg dp_sid;
 	struct cd321x_mux_test_phy phy;
 	/* Only on a J700's rear connector, where it does not declare anything */
 	struct cd321x_mux_test_phy display;
@@ -159,6 +184,9 @@ static int cd321x_mux_test_read(void *context, const void *reg, size_t reg_size,
 	case TEST_REG_DATA_STATUS:
 		memcpy(val, &t->data_status, min(val_size, sizeof(t->data_status)));
 		break;
+	case TEST_REG_DP_SID_STATUS:
+		memcpy(val, &t->dp_sid, min(val_size, sizeof(t->dp_sid)));
+		break;
 	}
 
 	return 0;
@@ -192,16 +220,24 @@ static int cd321x_mux_test_set(struct typec_mux_dev *mux, struct typec_mux_state
 {
 	struct cd321x_mux_test_phy *phy = typec_mux_get_drvdata(mux);
 	bool not_ready = phy->no_usb && state->mode != TYPEC_STATE_SAFE;
+	const struct typec_displayport_data *dp = NULL;
 	size_t len = strlen(phy->log);
+	bool waits;
 	char step;
+
+	if (state->alt && state->alt->svid == USB_TYPEC_DP_SID)
+		dp = state->data;
+	waits = phy->waits && dp && (dp->status & DP_STATUS_HPD_STATE);
 
 	if (state->mode == TYPEC_STATE_SAFE)
 		step = 's';
 	else if (state->mode == TYPEC_STATE_USB && !state->alt)
 		step = 'u';
+	else if (dp)
+		step = dp->status & DP_STATUS_HPD_STATE ? 'h' : 'l';
 	else
 		step = 'o';
-	if (phy->held || not_ready) {
+	if (phy->held || not_ready || waits) {
 		step = toupper(step);
 		phy->refused++;
 		phy->last_refused_ms = phy->test->now_ms;
@@ -211,6 +247,8 @@ static int cd321x_mux_test_set(struct typec_mux_dev *mux, struct typec_mux_state
 
 	if (not_ready)
 		return -EAGAIN;
+	if (waits)
+		return -ENOSPC;
 	return phy->held ? phy->held_ret : 0;
 }
 
@@ -270,6 +308,11 @@ static void cd321x_mux_test_unregister_port(void *port)
 	typec_unregister_port(port);
 }
 
+static void cd321x_mux_test_unregister_altmode(void *altmode)
+{
+	typec_unregister_altmode(altmode);
+}
+
 static void cd321x_mux_test_put_mux(void *mux)
 {
 	typec_mux_put(mux);
@@ -285,6 +328,8 @@ static void cd321x_mux_test_stop(void *data)
 	struct cd321x *cd = data;
 
 	cd321x_stop_work(cd);
+	typec_unregister_altmode(cd->tps.partner_altmode_dp);
+	cd->tps.partner_altmode_dp = NULL;
 	if (!IS_ERR_OR_NULL(cd->tps.partner))
 		typec_unregister_partner(cd->tps.partner);
 	cd->tps.partner = NULL;
@@ -396,6 +441,41 @@ static struct cd321x_mux_test *cd321x_mux_test_port(struct kunit *test, bool tra
 static struct cd321x_mux_test *cd321x_mux_test_j700_port(struct kunit *test)
 {
 	return cd321x_mux_test_setup(test, true, true);
+}
+
+/*
+ * A USB-C port of a J813: its controller also signals each new DP status of the
+ * partner, and its connector has the display route after the PHY as well.
+ */
+static struct cd321x_mux_test *cd321x_mux_test_j813_port(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_j700_port(test);
+	struct tps6598x *tps = &t->cd.tps;
+	struct typec_altmode_desc desc = {
+		.svid = USB_TYPEC_DP_SID,
+		.mode = USB_TYPEC_DP_MODE,
+	};
+	int ret;
+
+	ret = device_create_managed_software_node(tps->dev, cd321x_mux_test_j813_props, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	tps->data = tipd_hw_variants[TIPD_VARIANT_SN201202X];
+	tps->no_hpd_synthesis = true;
+	/* Not polled */
+	tps->irq = 1;
+	t->int_mask = tps->data->irq_mask1;
+
+	t->cd.port_altmode_dp = typec_port_register_altmode(tps->port, &desc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->cd.port_altmode_dp);
+	/* The partner's, which refers to it, has to go before it */
+	kunit_remove_action(test, cd321x_mux_test_stop, &t->cd);
+	ret = kunit_add_action_or_reset(test, cd321x_mux_test_unregister_altmode,
+					t->cd.port_altmode_dp);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = kunit_add_action_or_reset(test, cd321x_mux_test_stop, &t->cd);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	return t;
 }
 
 /* A controller event, delivered as the interrupt handler would get it */
@@ -1255,6 +1335,137 @@ static void cd321x_mux_router_port_not_ready_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cd321x_mux_test_backoff_ms(t), 0);
 }
 
+/* The monitor's HPD changes to @high, which the controller signals */
+static void cd321x_mux_test_hpd(struct cd321x_mux_test *t, bool high)
+{
+	t->dp_sid.status_rx = cpu_to_le32(high ? DP_STATUS_HPD_STATE : 0);
+	t->data_status &= ~CD321X_DATA_STATUS_HPD_LEVEL;
+	if (high)
+		t->data_status |= CD321X_DATA_STATUS_HPD_LEVEL;
+	cd321x_mux_test_event(t, SN201202X_INT_DP_SID_UPDATE |
+			      APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+}
+
+/* A port with a monitor since boot, which waits for the DRM device */
+static struct cd321x_mux_test *cd321x_mux_test_boot_display(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_j813_port(test);
+
+	t->display.waits = true;
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->data_status = TEST_DATA_STATUS_DP_C;
+	t->latched = APPLE_CD_REG_INT_PLUG_EVENT;
+	cd321x_mux_test_hpd(t, true);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_ASSERT_STREQ(test, t->display.log, "sH");
+	KUNIT_EXPECT_EQ(test, cd321x_mux_test_phase(t), CD321X_PM_RUNNING);
+	KUNIT_EXPECT_FALSE(test, t->cd.display_route_active);
+	memset(t->display.log, 0, sizeof(t->display.log));
+
+	return t;
+}
+
+/*
+ * The DRM device is registered and the route has started the waiting display,
+ * of which the port hears nothing. The monitor then drops HPD for a moment, as
+ * one does when it wakes from standby. The route has to see that, the first
+ * time as any other: it connects the monitor again only after HPD was low.
+ */
+static void cd321x_mux_waiting_display_hpd_drop_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_boot_display(test);
+	unsigned int i;
+
+	t->display.waits = false;
+	for (i = 0; i < 2; i++) {
+		cd321x_mux_test_hpd(t, false);
+		cd321x_mux_test_hpd(t, true);
+		cd321x_mux_test_settle(test, t);
+		KUNIT_EXPECT_STREQ(test, t->display.log, "lh");
+		KUNIT_EXPECT_TRUE(test, t->cd.display_route_active);
+		memset(t->display.log, 0, sizeof(t->display.log));
+	}
+
+	/* No change: nothing to send */
+	cd321x_mux_test_hpd(t, true);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "");
+}
+
+/*
+ * The same display, whose monitor goes from four lanes to two and USB 3: it is
+ * released before the PHY moves, and connected again on the new lanes.
+ */
+static void cd321x_mux_waiting_display_lanes_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_boot_display(test);
+
+	t->display.waits = false;
+	t->data_status |= TPS_DATA_STATUS_USB3_CONNECTION;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "lh");
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_DP_STATE_D);
+	KUNIT_EXPECT_TRUE(test, t->cd.display_route_active);
+}
+
+/*
+ * A display that still waits goes on waiting after an HPD drop, with the rest
+ * of the port running, and each update asks for it again.
+ */
+static void cd321x_mux_waiting_display_still_waits_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_boot_display(test);
+
+	cd321x_mux_test_hpd(t, false);
+	cd321x_mux_test_hpd(t, true);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "lH");
+	KUNIT_EXPECT_EQ(test, cd321x_mux_test_phase(t), CD321X_PM_RUNNING);
+	KUNIT_EXPECT_FALSE(test, t->cd.display_route_active);
+	KUNIT_EXPECT_EQ(test, t->cd.pm.mux_retry_ms, 0);
+
+	t->display.waits = false;
+	cd321x_mux_test_hpd(t, true);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "lHh");
+	KUNIT_EXPECT_TRUE(test, t->cd.display_route_active);
+
+	/* The monitor is unplugged: released first, then SAFE */
+	t->status = 0;
+	t->data_status = 0;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "lHhls");
+	KUNIT_EXPECT_FALSE(test, t->cd.display_route_active);
+}
+
+/* The monitor is unplugged before the route has taken it */
+static void cd321x_mux_waiting_display_unplug_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_boot_display(test);
+
+	t->status = 0;
+	t->data_status = 0;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "ls");
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_STATE_SAFE);
+	KUNIT_EXPECT_FALSE(test, t->cd.display_route_active);
+	KUNIT_EXPECT_EQ(test, t->cd.pm.mux_retry_ms, 0);
+
+	/* The next monitor starts anew, and the route is free by then */
+	memset(t->display.log, 0, sizeof(t->display.log));
+	t->display.waits = false;
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->data_status = TEST_DATA_STATUS_DP_C;
+	t->latched |= APPLE_CD_REG_INT_PLUG_EVENT;
+	cd321x_mux_test_hpd(t, true);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "sh");
+	KUNIT_EXPECT_TRUE(test, t->cd.display_route_active);
+}
+
 static void cd321x_mux_plug_only_replacement_test(struct kunit *test)
 {
 	struct cd321x_mux_test *t = cd321x_mux_test_port(test, true);
@@ -1320,6 +1531,10 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_j700_replug_route_busy_test),
 	KUNIT_CASE(cd321x_mux_j700_usb_driver_late_test),
 	KUNIT_CASE(cd321x_mux_router_port_not_ready_test),
+	KUNIT_CASE(cd321x_mux_waiting_display_hpd_drop_test),
+	KUNIT_CASE(cd321x_mux_waiting_display_lanes_test),
+	KUNIT_CASE(cd321x_mux_waiting_display_still_waits_test),
+	KUNIT_CASE(cd321x_mux_waiting_display_unplug_test),
 	KUNIT_CASE(cd321x_mux_plug_only_replacement_test),
 	KUNIT_CASE(cd321x_mux_power_only_safe_test),
 	KUNIT_CASE(cd321x_mux_charger_drops_to_safe_test),

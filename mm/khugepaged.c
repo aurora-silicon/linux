@@ -403,17 +403,6 @@ void __init khugepaged_destroy(void)
 	kmem_cache_destroy(mm_slot_cache);
 }
 
-static inline int collapse_test_exit(struct mm_struct *mm)
-{
-	return atomic_read(&mm->mm_users) == 0;
-}
-
-static inline int collapse_test_exit_or_disable(struct mm_struct *mm)
-{
-	return collapse_test_exit(mm) ||
-		mm_flags_test(MMF_DISABLE_THP_COMPLETELY, mm);
-}
-
 static inline bool anon_hpage_enabled(void)
 {
 	if (READ_ONCE(huge_anon_orders_always))
@@ -488,6 +477,8 @@ static unsigned long collapse_possible_orders(struct vm_area_struct *vma,
 	/* If khugepaged is scanning an anonymous vma, allow mTHP collapse */
 	if ((tva_flags == TVA_KHUGEPAGED) && vma_is_anonymous(vma))
 		orders = THP_ORDERS_ALL_ANON;
+	else if (subpage_pmd_mm(vma->vm_mm))
+		orders = subpage_pmd_orders(vma->vm_mm);
 	else
 		orders = BIT(HPAGE_PMD_ORDER);
 
@@ -1008,6 +999,12 @@ static int collapse_find_target_node(struct collapse_control *cc)
 }
 #endif
 
+/* A smaller user granule has its own PMD geometry; see subpage_pmd_mm(). */
+static unsigned long collapse_pmd_size(const struct mm_struct *mm)
+{
+	return subpage_pmd_mm(mm) ? SZ_2M : HPAGE_PMD_SIZE;
+}
+
 /*
  * If mmap_lock temporarily dropped, revalidate vma
  * after taking the mmap_lock again.
@@ -1035,7 +1032,7 @@ static enum scan_result hugepage_vma_revalidate(struct mm_struct *mm, unsigned l
 	 * ensure its not shared by another VMA. We'd need to lock all VMAs in
 	 * the PMD range to support this.
 	 */
-	if (!thp_vma_suitable_order(vma, address, PMD_ORDER))
+	if (!thp_vma_suitable_order(vma, address, get_order(collapse_pmd_size(mm))))
 		return SCAN_ADDRESS_RANGE;
 	if (!thp_vma_allowable_orders(vma, vma->vm_flags, type, BIT(order)))
 		return SCAN_VMA_CHECK;
@@ -1199,7 +1196,7 @@ out:
 	return result;
 }
 
-static enum scan_result alloc_charge_folio(struct folio **foliop, struct mm_struct *mm,
+enum scan_result alloc_charge_folio(struct folio **foliop, struct mm_struct *mm,
 		struct collapse_control *cc, unsigned int order)
 {
 	gfp_t gfp = cc->policy.gfp;
@@ -1229,7 +1226,7 @@ static enum scan_result alloc_charge_folio(struct folio **foliop, struct mm_stru
 	return SCAN_SUCCEED;
 }
 
-static pgtable_t alloc_deposit_pte_table(struct mm_struct *mm)
+pgtable_t alloc_deposit_pte_table(struct mm_struct *mm)
 {
 	/*
 	 * khugepaged is run from a kernel thread, so need to manually set the
@@ -2234,18 +2231,16 @@ drop_pml:
  *    + unlock and free huge page;
  */
 static enum scan_result collapse_file(struct mm_struct *mm, unsigned long addr,
-		struct file *file, pgoff_t start, struct collapse_control *cc,
-		unsigned int order)
+		struct file *file, pgoff_t start, struct collapse_control *cc)
 {
 	struct address_space *mapping = file->f_mapping;
 	const bool is_shmem = shmem_mapping(mapping);
 	struct page *dst;
 	struct folio *folio, *tmp, *new_folio;
-	unsigned long nr_pages = 1UL << order;
 	unsigned long new_pfn = -1;
-	pgoff_t index = 0, end = start + nr_pages;
+	pgoff_t index = 0, end = start + HPAGE_PMD_NR;
 	LIST_HEAD(pagelist);
-	XA_STATE_ORDER(xas, &mapping->i_pages, start, order);
+	XA_STATE_ORDER(xas, &mapping->i_pages, start, HPAGE_PMD_ORDER);
 	enum scan_result result = SCAN_SUCCEED;
 	int nr_none = 0;
 	bool do_readahead = false;
@@ -2258,18 +2253,9 @@ static enum scan_result collapse_file(struct mm_struct *mm, unsigned long addr,
 	 * mapping, the shmem check can be removed.
 	 */
 	VM_WARN_ON_ONCE(!is_shmem && !mapping_pmd_folio_support(mapping));
-	VM_WARN_ON_ONCE(start & (nr_pages - 1));
+	VM_WARN_ON_ONCE(start & (HPAGE_PMD_NR - 1));
 
-	if (is_pmd_order(order)) {
-		result = alloc_charge_folio(&new_folio, mm, cc, order);
-	} else {
-		/* Sub-PMD user leaves must respect the shmem inode's allocation policy. */
-		new_folio = shmem_alloc_collapse_folio(mm, mapping->host, start, order);
-		if (IS_ERR(new_folio)) {
-			new_folio = NULL;
-			result = SCAN_ALLOC_HUGE_PAGE_FAIL;
-		}
-	}
+	result = alloc_charge_folio(&new_folio, mm, cc, HPAGE_PMD_ORDER);
 	if (result != SCAN_SUCCEED)
 		goto out;
 	new_pfn = folio_pfn(new_folio);
@@ -2397,7 +2383,7 @@ retry:
 		 * we locked the first folio, then a THP might be there already.
 		 * This will be discovered on the first iteration.
 		 */
-		if (folio_order(folio) >= order) {
+		if (is_pmd_order(folio_order(folio))) {
 			result = SCAN_PTE_MAPPED_HUGEPAGE;
 			goto out_unlock;
 		}
@@ -2583,13 +2569,8 @@ xa_unlocked:
 		 * not be able to observe any missing pages due to the
 		 * previously inserted retry entries.
 		 */
-		/*
-		 * A required user leaf populates its whole granule, as a native
-		 * fault does. Only optional PMD collapse must preserve cache holes
-		 * merely because another VMA has missing-page registration.
-		 */
 		mapping_rmap_tree_foreach(vma, mapping, start, end) {
-			if (is_pmd_order(order) && userfaultfd_missing(vma)) {
+			if (userfaultfd_missing(vma)) {
 				result = SCAN_EXCEED_NONE_PTE;
 				goto immap_locked;
 			}
@@ -2612,13 +2593,12 @@ immap_locked:
 	}
 
 	if (is_shmem) {
-		lruvec_stat_mod_folio(new_folio, NR_SHMEM, nr_pages);
-		if (is_pmd_order(order))
-			lruvec_stat_mod_folio(new_folio, NR_SHMEM_THPS, nr_pages);
-	} else if (is_pmd_order(order)) {
-		lruvec_stat_mod_folio(new_folio, NR_FILE_THPS, nr_pages);
+		lruvec_stat_mod_folio(new_folio, NR_SHMEM, HPAGE_PMD_NR);
+		lruvec_stat_mod_folio(new_folio, NR_SHMEM_THPS, HPAGE_PMD_NR);
+	} else {
+		lruvec_stat_mod_folio(new_folio, NR_FILE_THPS, HPAGE_PMD_NR);
 	}
-	lruvec_stat_mod_folio(new_folio, NR_FILE_PAGES, nr_pages);
+	lruvec_stat_mod_folio(new_folio, NR_FILE_PAGES, HPAGE_PMD_NR);
 
 	/*
 	 * Mark new_folio as uptodate before inserting it into the
@@ -2626,14 +2606,14 @@ immap_locked:
 	 * unwritten page.
 	 */
 	folio_mark_uptodate(new_folio);
-	folio_ref_add(new_folio, nr_pages - 1);
+	folio_ref_add(new_folio, HPAGE_PMD_NR - 1);
 
 	if (is_shmem)
 		folio_mark_dirty(new_folio);
 	folio_add_lru(new_folio);
 
 	/* Join all the small entries into a single multi-index entry. */
-	xas_set_order(&xas, start, order);
+	xas_set_order(&xas, start, HPAGE_PMD_ORDER);
 	xas_store(&xas, new_folio);
 	WARN_ON_ONCE(xas_error(&xas));
 	xas_unlock_irq(&xas);
@@ -2642,11 +2622,9 @@ immap_locked:
 	 * Remove pte page tables, so we can re-fault the page as huge.  A
 	 * caller that wants the PMD mapped now is told to go and do that.
 	 */
-	if (is_pmd_order(order)) {
-		retract_page_tables(mapping, start);
-		if (cc->policy.file_install_pmd)
-			result = SCAN_PTE_MAPPED_HUGEPAGE;
-	}
+	retract_page_tables(mapping, start);
+	if (cc->policy.file_install_pmd)
+		result = SCAN_PTE_MAPPED_HUGEPAGE;
 	folio_unlock(new_folio);
 
 	/*
@@ -2714,7 +2692,7 @@ out_put:
 	folio_put(new_folio);
 out:
 	VM_BUG_ON(!list_empty(&pagelist));
-	trace_mm_khugepaged_collapse_file(mm, new_pfn, index, addr, is_shmem, file, nr_pages, result);
+	trace_mm_khugepaged_collapse_file(mm, new_pfn, index, addr, is_shmem, file, HPAGE_PMD_NR, result);
 	return result;
 }
 
@@ -2884,7 +2862,7 @@ static enum scan_result collapse_pmd(struct mm_struct *mm,
 	if (result == SCAN_PTE_MAPPED_HUGEPAGE)
 		goto put;
 retry:
-	result = collapse_file(mm, addr, file, pgoff, cc, HPAGE_PMD_ORDER);
+	result = collapse_file(mm, addr, file, pgoff, cc);
 
 	/* Dirty pages are worth a writeback and one more try, if asked for */
 	if (cc->policy.file_writeback_dirty && result == SCAN_PAGE_DIRTY_OR_WRITEBACK &&
@@ -2928,6 +2906,15 @@ static enum scan_result collapse_single_pmd(unsigned long addr,
 	struct mm_struct *mm = vma->vm_mm;
 	enum scan_result result;
 
+	if (subpage_pmd_mm(mm)) {
+		result = collapse_scan_subpage_pmd(vma, addr, cc);
+		if (result != SCAN_SUCCEED)
+			return result;
+		mmap_read_unlock(mm);
+		*lock_dropped = true;
+		return collapse_subpage_pmd(mm, addr, cc);
+	}
+
 	result = collapse_scan_pmd(vma, addr, cc);
 	if (result != SCAN_SUCCEED && result != SCAN_PTE_MAPPED_HUGEPAGE)
 		return result;
@@ -2949,6 +2936,7 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 	struct mm_struct *mm;
 	struct vm_area_struct *vma;
 	unsigned int progress_prev = cc->progress;
+	unsigned long pmd_size;
 
 	lockdep_assert_held(&khugepaged_mm_lock);
 	*result = SCAN_FAIL;
@@ -2964,6 +2952,7 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 	spin_unlock(&khugepaged_mm_lock);
 
 	mm = slot->mm;
+	pmd_size = collapse_pmd_size(mm);
 	/*
 	 * Don't wait for semaphore (to avoid long wait times).  Just move to
 	 * the next mm on the list.
@@ -2990,15 +2979,15 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 			cc->progress++;
 			continue;
 		}
-		hstart = ALIGN(vma->vm_start, HPAGE_PMD_SIZE);
-		hend = ALIGN_DOWN(vma->vm_end, HPAGE_PMD_SIZE);
+		hstart = ALIGN(vma->vm_start, pmd_size);
+		hend = ALIGN_DOWN(vma->vm_end, pmd_size);
 		if (khugepaged_scan.address > hend) {
 			cc->progress++;
 			continue;
 		}
 		if (khugepaged_scan.address < hstart)
 			khugepaged_scan.address = hstart;
-		VM_BUG_ON(khugepaged_scan.address & ~HPAGE_PMD_MASK);
+		VM_BUG_ON(!IS_ALIGNED(khugepaged_scan.address, pmd_size));
 
 		while (khugepaged_scan.address < hend) {
 			bool lock_dropped = false;
@@ -3008,15 +2997,14 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 				goto breakouterloop;
 
 			VM_WARN_ON_ONCE(khugepaged_scan.address < hstart ||
-				  khugepaged_scan.address + HPAGE_PMD_SIZE >
-				  hend);
+				  khugepaged_scan.address + pmd_size > hend);
 
 			*result = collapse_single_pmd(khugepaged_scan.address,
 						      vma, &lock_dropped, cc);
 			if (*result == SCAN_SUCCEED)
 				khugepaged_pages_collapsed++;
 			/* move to next address */
-			khugepaged_scan.address += HPAGE_PMD_SIZE;
+			khugepaged_scan.address += pmd_size;
 			if (lock_dropped)
 				/*
 				 * We released mmap_lock so break loop.  Note
@@ -3280,54 +3268,13 @@ static int madvise_collapse_errno(enum scan_result r)
 	}
 }
 
-/*
- * Promote the cache backing for one larger-than-native user leaf. The caller
- * owns mm/file references; no folio or page-table lock may be held. Start is
- * a native file index. This sub-PMD shmem path may run under the fault lock:
- * it neither retracts page tables (which requires mmap write locking) nor
- * invokes filesystem writeback. Source folios are trylocked and rolled back
- * on contention. Ordinary PMD collapse retains its existing lock policy.
- */
-int collapse_file_user_page(struct mm_struct *mm, struct file *file, pgoff_t start)
-{
-	struct collapse_control *cc;
-	unsigned int order;
-	enum scan_result result;
-
-	if (mm_page_shift(mm) <= PAGE_SHIFT || !shmem_file(file))
-		return -EOPNOTSUPP;
-	order = mm_page_shift(mm) - PAGE_SHIFT;
-	/* Shmem's order limit reflects THP policy, not an architectural leaf limit. */
-	if (order >= HPAGE_PMD_ORDER || order > MAX_PAGECACHE_ORDER ||
-	    !IS_ALIGNED(start, 1UL << order) || start > ULONG_MAX - (1UL << order))
-		return -EINVAL;
-	cc = kzalloc(sizeof(*cc), GFP_KERNEL);
-	if (!cc)
-		return -ENOMEM;
-	/* The caller faults the leaf in itself; only the cache folio is wanted. */
-	collapse_policy_madvise(&cc->policy);
-	lru_add_drain_all();
-	result = collapse_file(mm, 0, file, start, cc, order);
-	kfree(cc);
-	if (result == SCAN_SUCCEED || result == SCAN_PTE_MAPPED_HUGEPAGE)
-		return 0;
-	/* Retained references cannot be displaced by replacing their cache folio. */
-	if (result == SCAN_PAGE_COUNT)
-		return -EBUSY;
-	if (result == SCAN_CGROUP_CHARGE_FAIL)
-		return -ENOMEM;
-	if (result == SCAN_COPY_MC)
-		return -EHWPOISON;
-	if (result == SCAN_TRUNCATED)
-		return -EAGAIN;
-	return madvise_collapse_errno(result);
-}
-
 int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 		     unsigned long end, bool *lock_dropped)
 {
 	struct collapse_control *cc;
 	struct mm_struct *mm = vma->vm_mm;
+	const unsigned long pmd_size = collapse_pmd_size(mm);
+	const unsigned int order = get_order(pmd_size);
 	unsigned long hstart, hend, addr;
 	enum scan_result last_fail = SCAN_FAIL;
 	int thps = 0;
@@ -3339,8 +3286,8 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 	if (!collapse_possible_orders(vma, vma->vm_flags, TVA_FORCED_COLLAPSE))
 		return -EINVAL;
 
-	hstart = ALIGN(start, HPAGE_PMD_SIZE);
-	hend = ALIGN_DOWN(end, HPAGE_PMD_SIZE);
+	hstart = ALIGN(start, pmd_size);
+	hend = ALIGN_DOWN(end, pmd_size);
 
 	if (hstart >= hend)
 		return 0;
@@ -3353,7 +3300,7 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 
 	lru_add_drain_all();
 
-	for (addr = hstart; addr < hend; addr += HPAGE_PMD_SIZE) {
+	for (addr = hstart; addr < hend; addr += pmd_size) {
 		enum scan_result result = SCAN_FAIL;
 
 		if (mmap_unlocked) {
@@ -3362,13 +3309,13 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 			mmap_unlocked = false;
 			*lock_dropped = true;
 			result = hugepage_vma_revalidate(mm, addr, false, &vma,
-							 cc, HPAGE_PMD_ORDER);
+							 cc, order);
 			if (result != SCAN_SUCCEED) {
 				last_fail = result;
 				goto out_nolock;
 			}
 
-			hend = min(hend, vma->vm_end & HPAGE_PMD_MASK);
+			hend = min(hend, ALIGN_DOWN(vma->vm_end, pmd_size));
 		}
 
 		result = collapse_single_pmd(addr, vma, &mmap_unlocked, cc);
@@ -3408,6 +3355,6 @@ out_nolock:
 	mmap_assert_locked(mm);
 	kfree(cc);
 
-	return thps == ((hend - hstart) >> HPAGE_PMD_SHIFT) ? 0
+	return thps == (hend - hstart) / pmd_size ? 0
 			: madvise_collapse_errno(last_fail);
 }

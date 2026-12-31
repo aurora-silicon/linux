@@ -26,7 +26,9 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <linux/soc/apple/dp-tunnel.h>
+#include <linux/soc/apple/pmgr-misc.h>
 #include <linux/soc/apple/display.h>
+#include <linux/soc/apple/display-matches.h>
 #include <linux/soc/apple/t8132.h>
 
 #include <drm/drm_atomic.h>
@@ -60,6 +62,7 @@
 
 #include "apple_boot_display.h"
 #include "apple_resume.h"
+#include "dcp-edr.h"
 #include "dcp-hdr-metadata.h"
 #include "dcp-scale.h"
 #include "dcp.h"
@@ -179,7 +182,8 @@ static void apple_drm_pm_resume_work(struct work_struct *work);
  * else is taken under it. At PM_POST_SUSPEND the notifier queues each
  * device's restore (pm_resume_work) on apple_drm_pm_wq under it; the restore
  * itself, which takes the hotplug, modeset and DCP locks, runs from the work.
- * PM_POST_SUSPEND comes after user space is thawed, as before. The next
+ * PM_POST_SUSPEND comes after user space is thawed, so a dark wake given up
+ * queues it earlier and waits for it (apple_drm_dark_wake_end()). The next
  * PM_SUSPEND_PREPARE flushes the queue, outside the lock, so a restore never
  * overlaps the next suspend, and apple_drm_uninit() cancels its device's
  * after taking it off the list.
@@ -663,28 +667,27 @@ static void apple_connector_oob_hotplug(struct drm_connector *connector,
 			":0x%x in oob_hotplug event\n", (u32)status);
 }
 
-/* The fabric hold is optional at link time, see dcp.h. */
+/* Without the PMGR fabric control there is nothing to hold. */
 static int apple_drm_fabric_hold(void)
 {
-	typeof(&apple_pmgr_fabric_hold) hold = symbol_get(apple_pmgr_fabric_hold);
+	const struct apple_pmgr_fabric_ops *ops = apple_pmgr_fabric_get_ops();
 	int ret;
 
-	if (!hold)
+	if (!ops)
 		return 0;
-	ret = hold();
-	symbol_put(apple_pmgr_fabric_hold);
+	ret = ops->hold();
+	apple_pmgr_fabric_put_ops();
 	return ret;
 }
 
 static void apple_drm_fabric_release(void)
 {
-	typeof(&apple_pmgr_fabric_release) release =
-		symbol_get(apple_pmgr_fabric_release);
+	const struct apple_pmgr_fabric_ops *ops = apple_pmgr_fabric_get_ops();
 
-	if (!release)
+	if (!ops)
 		return;
-	release();
-	symbol_put(apple_pmgr_fabric_release);
+	ops->release();
+	apple_pmgr_fabric_put_ops();
 }
 
 static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -1180,10 +1183,11 @@ static int apple_reserve_scanouts(struct drm_atomic_commit *state)
  * Firmware 27 blends swap surface 1 above the desktop in surface 0 and below
  * the camera indicator; surface 2 blends below surface 0, so a cursor there
  * would show only where the desktop is transparent. A DCP that can scan out
- * a cursor gets its cursor plane on surface 1 (apple_dcp_cursor_plane()).
+ * a cursor always keeps its cursor plane on surface 1
+ * (apple_dcp_cursor_plane()), leaving surface 2 (when listed in DT below the
+ * indicator) as an optional linear underlay plane (zpos 0 < primary zpos 1 <
+ * cursor zpos 2).
  */
-#define APPLE_CURSOR_SURF	1
-
 /* Copies cursor images into their shadows, and puts what a copy held (plane.c). */
 static struct workqueue_struct *apple_cursor_copy_wq;
 
@@ -1425,13 +1429,22 @@ static int apple_atomic_check(struct drm_device *dev,
 	}
 
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		struct platform_device *dcp_pdev = to_apple_crtc(crtc)->dcp;
+		struct apple_dcp *dcp = dcp_pdev ? platform_get_drvdata(dcp_pdev) : NULL;
 		struct drm_plane_state *plane_state;
 
 		if (t8132_ext_crtc(crtc) || !crtc->primary)
 			continue;
 		if (!crtc_state->enable || !crtc_state->active)
 			continue;
-		if (!dcp_boot_surface_pending(to_apple_crtc(crtc)->dcp))
+		/*
+		 * A CTM-only commit would otherwise submit an empty swap
+		 * (swap_enabled == 0), skipping EDR state and leaving idle cache
+		 * without a surface re-present. Pull the primary plane in so the
+		 * matrix latches with the standing frame.
+		 */
+		if (!dcp_boot_surface_pending(dcp_pdev) &&
+		    !dcp_v27_ctm_only_commit(dcp, crtc, crtc_state))
 			continue;
 
 		plane_state = drm_atomic_get_plane_state(state, crtc->primary);
@@ -1711,6 +1724,48 @@ static bool apple_scaling_mode_changed(struct drm_atomic_commit *state)
 	return false;
 }
 
+/*
+ * A fastset (notch twins, paced rates, virtual modes) bypasses
+ * dcp_crtc_modeset(); drop any armed FW 27 idle-cache or BLM settle state
+ * before planes commit so a cached template is never replayed across a mode
+ * or notch-origin change.
+ */
+VISIBLE_IF_KUNIT void apple_v27_fastset_invalidate_idle(struct drm_atomic_commit *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *old_cs, *new_cs;
+	struct drm_connector *conn;
+	struct drm_connector_state *old_conn, *new_conn;
+	int i;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, i) {
+		struct platform_device *pdev;
+		struct apple_dcp *dcp;
+
+		if (t8132_ext_crtc(crtc) || !old_cs->active || !new_cs->active ||
+		    drm_atomic_crtc_needs_modeset(new_cs))
+			continue;
+		if (drm_mode_equal(&old_cs->mode, &new_cs->mode) &&
+		    drm_mode_equal(dcp_crtc_phys_mode(old_cs),
+				   dcp_crtc_phys_mode(new_cs)))
+			continue;
+		pdev = to_apple_crtc(crtc)->dcp;
+		dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+		if (dcp)
+			iomfb_v27_idle_cache_invalidate(dcp);
+	}
+
+	for_each_oldnew_connector_in_state(state, conn, old_conn, new_conn, i) {
+		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
+
+		if (!dcp)
+			continue;
+		if (to_apple_connector_state(new_conn)->notch !=
+		    to_apple_connector_state(old_conn)->notch)
+			iomfb_v27_idle_cache_invalidate(dcp);
+	}
+}
+
 static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_plane *plane;
@@ -1727,6 +1782,21 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 			continue;
 		/* After the fence wait, before the swap: see plane.c. */
 		apple_cursor_commit_tail(plane, state, old, new);
+		if (plane->type == DRM_PLANE_TYPE_OVERLAY) {
+			struct drm_crtc *crtc = new->crtc ?: old->crtc;
+			struct drm_crtc_state *crtc_state =
+				crtc ? drm_atomic_get_new_crtc_state(state, crtc) : NULL;
+
+			if (crtc_state && !crtc_state->active) {
+				struct apple_dcp *dcp =
+					platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+
+				iomfb_overlay_off_h17p(dcp,
+						       to_apple_plane(plane)->iomfb_surf,
+						       !(new->crtc && new->visible &&
+							 apple_plane_scanout_fb(new)));
+			}
+		}
 		apple_state = to_apple_plane_state(new);
 		entry = apple_state->retirement;
 		if (!entry)
@@ -1738,6 +1808,7 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 
 	drm_atomic_helper_commit_modeset_disables(state->dev, state);
 	drm_atomic_helper_commit_modeset_enables(state->dev, state);
+	apple_v27_fastset_invalidate_idle(state);
 	drm_atomic_helper_commit_planes(state->dev, state,
 					DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	/* What a CRTC's flush did not take for its present */
@@ -2159,6 +2230,74 @@ static ssize_t capture_indicator_show(struct device *kdev,
 }
 static DEVICE_ATTR_RO(capture_indicator);
 
+/*
+ * Last ratio requested on the panel in thousandths of reference white.
+ * A submitted frame is not a measurement of the panel. Serialize the
+ * notification with removal even when the pipe is temporarily unrouted.
+ */
+static DEFINE_MUTEX(apple_headroom_lock);
+
+static ssize_t fp16_headroom_milli_show(struct device *kdev,
+					struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp || dcp != apple_connector_panel_dcp(connector))
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(dcp->fp16_hm) ?: DCP_EDR_UNITY);
+}
+static DEVICE_ATTR_RO(fp16_headroom_milli);
+
+void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled)
+{
+	u32 hm = DCP_EDR_UNITY;
+
+	if (!iomfb_v27_linear_fp16(dcp, true))
+		return;
+
+	if (dcp->output_edr && dcp->main_display && dcp->edr_sent &&
+	    !dcp->edr_restart && !READ_ONCE(dcp->edr_bl_off) &&
+	    dcp->edr_hm > DCP_EDR_UNITY && dcp->edr_hm <= dcp->panel.edr_ceiling) {
+		/* Cursor-only updates leave the standing PQ surface alone. */
+		if (!scaled)
+			return;
+		hm = dcp->edr_hm;
+	}
+	if ((READ_ONCE(dcp->fp16_hm) ?: DCP_EDR_UNITY) == hm)
+		return;
+
+	WRITE_ONCE(dcp->fp16_hm, hm);
+	mutex_lock(&apple_headroom_lock);
+	if (dcp->fp16_kdev)
+		sysfs_notify(&dcp->fp16_kdev->kobj, NULL, "fp16_headroom_milli");
+	mutex_unlock(&apple_headroom_lock);
+}
+
+static void apple_headroom_register(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp || device_create_file(connector->kdev, &dev_attr_fp16_headroom_milli))
+		return;
+	mutex_lock(&apple_headroom_lock);
+	dcp->fp16_kdev = connector->kdev;
+	mutex_unlock(&apple_headroom_lock);
+}
+
+static void apple_headroom_unregister(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp)
+		return;
+	mutex_lock(&apple_headroom_lock);
+	if (dcp->fp16_kdev == connector->kdev)
+		dcp->fp16_kdev = NULL;
+	mutex_unlock(&apple_headroom_lock);
+	device_remove_file(connector->kdev, &dev_attr_fp16_headroom_milli);
+}
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
@@ -2201,8 +2340,10 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		dcp_indicator_connector_register(dcp, connector->kdev);
 	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
-	if (!ret)
+	if (!ret) {
+		apple_headroom_register(connector);
 		return 0;
+	}
 	if (dcp && dcp->camera_ind.has_surf) {
 		dcp_indicator_connector_unregister(dcp);
 		device_remove_file(connector->kdev, &dev_attr_capture_indicator);
@@ -2226,6 +2367,7 @@ static void apple_connector_early_unregister(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
 
+	apple_headroom_unregister(connector);
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
 	if (dcp)
 		dcp_indicator_connector_unregister(dcp);
@@ -2633,6 +2775,25 @@ static const struct drm_encoder_helper_funcs apple_encoder_helper_funcs = {
  */
 #define DCP_EDR_PQ_REFERENCE_NITS	100
 
+/*
+ * On the 27.2 panel path DCP consumes half-float RGB as linear
+ * light for PQ output. 1.0 means PQ_REFERENCE_LUMINANCE, and values
+ * above 1.0 use the reserved headroom. This is an input convention
+ * of the panel, independent of the output EOTF. Integer planes still
+ * contain PQ codes. Leave the plane formats and calibration alone.
+ */
+static int apple_connector_attach_linear_fp16(struct drm_connector *connector)
+{
+	struct drm_property *prop;
+
+	prop = drm_property_create_range(connector->dev, DRM_MODE_PROP_IMMUTABLE,
+					 "FP16_LINEAR_IN_PQ", 0, 1);
+	if (!prop)
+		return -ENOMEM;
+	drm_object_attach_property(&connector->base, prop, 1);
+	return 0;
+}
+
 static int apple_connector_attach_pq_reference(struct drm_connector *connector)
 {
 	struct drm_property *prop;
@@ -2808,13 +2969,15 @@ static int apple_connector_attach_underscan(struct drm_connector *connector)
 
 static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 {
-	u32 mask = dcp_scaling_mode_mask(connector->connector_type);
 	u8 def = dcp_default_scaling_mode(connector->connector_type);
 	int ret;
 
-	ret = drm_connector_attach_scaling_mode_property(connector, mask);
-	if (ret)
-		return ret;
+	if (dcp_has_scaling_mode_property(connector->connector_type)) {
+		ret = drm_connector_attach_scaling_mode_property(connector,
+								 dcp_scaling_mode_mask());
+		if (ret)
+			return ret;
+	}
 	WRITE_ONCE(to_apple_connector(connector)->scaling_mode, def);
 	if (connector->state)
 		connector->state->scaling_mode = def;
@@ -2863,10 +3026,19 @@ static int apple_connector_create(struct drm_device *drm,
 		goto err_cleanup;
 	/* As apple_typec_port_rgb8_only(): no output contract on an RGB8 pipe. */
 	if (!dcp_v14_7_is_external(dcp)) {
-		ret = apple_connector_attach_hdr(&connector->base, dcp_panel_edr(dcp),
+		struct apple_dcp *data = platform_get_drvdata(dcp);
+		bool edr = dcp_panel_edr(dcp);
+
+		ret = apple_connector_attach_hdr(&connector->base, edr,
 						 dcp_ext_color_props_supported(dcp));
 		if (ret)
 			goto err_cleanup;
+		if (iomfb_v27_linear_fp16(data, edr)) {
+			ret = apple_connector_attach_linear_fp16(&connector->base);
+			if (ret)
+				goto err_cleanup;
+			connector->fp16_panel = data;
+		}
 	}
 	if (dcp_pdev_scaling_supported(dcp)) {
 		ret = apple_connector_attach_scaling_mode(&connector->base);
@@ -2904,13 +3076,14 @@ err_free:
 }
 
 /*
- * Whether @dcp scans out a cursor plane on APPLE_CURSOR_SURF, in place of the
- * overlay plane there. It takes an engine on firmware 27 with the present
- * queue: the cursor's shadows are held by the queue's scanouts (plane.c),
- * and surface 1 blends above surface 0 in that firmware's swap. The device
- * tree must give surfaces 0 and APPLE_CURSOR_SURF as the userspace surfaces,
- * with none above the cursor's but the camera indicator, so that the cursor
- * sits between the primary plane and the indicator.
+ * Whether @dcp scans out a cursor plane on APPLE_CURSOR_SURF (surface 1),
+ * keeping surface 1 above surface 0 on both two-surface (<1 1 0 0>) and
+ * three-surface (<1 1 1 0>) firmware-27 layouts while leaving surface 2 as an
+ * optional linear overlay/underlay plane. It takes an engine on firmware 27
+ * with the present queue: the cursor's shadows are held by the queue's
+ * scanouts (plane.c). The device tree must give surfaces 0 and
+ * APPLE_CURSOR_SURF, with @top_surf in [APPLE_CURSOR_SURF,
+ * APPLE_V27_MAX_USER_SURF] and strictly below any camera indicator.
  *
  * Putting a second surface into a firmware 27 swap makes DCP blend an 8-bit
  * XRGB/XBGR primary's fourth byte as straight alpha (linux#7089), which turns
@@ -2935,18 +3108,68 @@ VISIBLE_IF_KUNIT bool apple_dcp_cursor_plane(struct device *dev,
 		dev_dbg(dev, "no cursor plane: primary offers XRGB without verified opaque-X\n");
 		return false;
 	}
-	/* Only a layout the device tree gives: surface 1 must be listed there. */
+	/* Only a layout the device tree gives: primary and cursor must be listed. */
 	if (dcp->iomfb_surfaces_synth) {
 		dev_dbg(dev, "no cursor plane: no surface layout in the device tree\n");
 		return false;
 	}
-	if (!test_bit(0, iomfb_surfaces) || !test_bit(APPLE_CURSOR_SURF, iomfb_surfaces) ||
-	    top_surf != APPLE_CURSOR_SURF ||
-	    (dcp->camera_ind.has_surf && dcp->camera_ind.surf <= APPLE_CURSOR_SURF)) {
-		dev_dbg(dev, "no cursor plane: surface %d is off or not the top userspace surface\n",
-			APPLE_CURSOR_SURF);
+	if (!test_bit(0, iomfb_surfaces) ||
+	    !test_bit(APPLE_CURSOR_SURF, iomfb_surfaces) ||
+	    top_surf < APPLE_CURSOR_SURF || top_surf > APPLE_V27_MAX_USER_SURF ||
+	    top_surf >= SWAP_SURFACES || !test_bit(top_surf, iomfb_surfaces) ||
+	    (dcp->camera_ind.has_surf && dcp->camera_ind.surf <= top_surf)) {
+		dev_dbg(dev, "no cursor plane: surface layout invalid or not below indicator (top %lu)\n",
+			top_surf);
 		return false;
 	}
+	return true;
+}
+
+/*
+ * Describe the DRM plane to create for @surf in @iomfb_surfaces. Returns
+ * false when @surf must not be exposed: dropping surface 2 whenever no
+ * firmware-27 cursor plane is enabled keeps two-surface behavior and avoids
+ * pairing an Interchange surface 1 above a third surface.
+ *
+ * On three-surface firmware-27 cursor layouts (<1 1 1 0>), hardware blends
+ * surface 2 below surface 0 and surface 1 above surface 0, so advertise true
+ * z-order: surface 2 (OVERLAY, linear-only) at zpos 0, surface 0 (PRIMARY,
+ * Interchange) at zpos 1, and surface 1 (CURSOR, linear-only) at zpos 2.
+ * Two-surface cursor layouts (<1 1 0 0>) keep PRIMARY at zpos 0 and CURSOR at
+ * zpos 1 unchanged.
+ */
+VISIBLE_IF_KUNIT bool
+apple_dcp_plane_config_for_surf(bool cursor,
+				const unsigned long *iomfb_surfaces,
+				u32 surf, int plane_idx,
+				bool supports_interchange,
+				enum drm_plane_type *type_out,
+				unsigned int *zpos_out,
+				bool *interchange_out)
+{
+	bool has_underlay = cursor && test_bit(APPLE_UNDERLAY_SURF, iomfb_surfaces);
+
+	if (!cursor && surf == APPLE_UNDERLAY_SURF)
+		return false;
+
+	if (cursor && surf == APPLE_CURSOR_SURF) {
+		*type_out = DRM_PLANE_TYPE_CURSOR;
+		*zpos_out = has_underlay ? 2 : 1;
+		*interchange_out = false;
+		return true;
+	}
+
+	if (has_underlay && surf == APPLE_UNDERLAY_SURF) {
+		*type_out = DRM_PLANE_TYPE_OVERLAY;
+		*zpos_out = 0;
+		*interchange_out = false;
+		return true;
+	}
+
+	*type_out = (plane_idx == 0) ? DRM_PLANE_TYPE_PRIMARY :
+				       DRM_PLANE_TYPE_OVERLAY;
+	*zpos_out = (has_underlay && plane_idx == 0) ? 1 : plane_idx;
+	*interchange_out = supports_interchange && plane_idx <= 1;
 	return true;
 }
 
@@ -2960,11 +3183,13 @@ static int apple_probe_per_dcp(struct device *dev,
 	struct apple_crtc *crtc;
 	struct apple_encoder *enc;
 	struct drm_plane *planes[DCP_MAX_PLANES];
+	struct drm_plane *primary_plane = NULL;
 	unsigned long *iomfb_surfaces = dcp_get_iomfb_surfaces(dcp);
 	int ret;
 	int connector_type;
 	u32 surf;
-	int zpos = 0;
+	int plane_idx = 0;
+	unsigned int zpos;
 	bool supports_l10r = !dcp_fw_compat_is_12_x(dcp);
 	struct apple_dcp *dcp_data = platform_get_drvdata(dcp);
 	bool supports_xrgb2101010;
@@ -2973,6 +3198,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	bool interchange;
 	bool supports_interchange;
 	bool element_geometry = dcp_surface_element_geometry(dcp_data);
+	unsigned long top_surf;
 	bool cursor;
 
 	supports_xrgb2101010 = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
@@ -2982,8 +3208,8 @@ static int apple_probe_per_dcp(struct device *dev,
 	supports_premultiplied = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
 	if (bitmap_empty(iomfb_surfaces, DCP_MAX_PLANES))
 		return dev_err_probe(dev, -EINVAL, "No usable display surfaces\n");
-	cursor = apple_dcp_cursor_plane(dev, dcp_data, iomfb_surfaces,
-					find_last_bit(iomfb_surfaces, DCP_MAX_PLANES));
+	top_surf = find_last_bit(iomfb_surfaces, DCP_MAX_PLANES);
+	cursor = apple_dcp_cursor_plane(dev, dcp_data, iomfb_surfaces, top_surf);
 
 	if (dcp_fw_compat_is_14_7(dcp)) {
 		planes[0] = apple_plane_init_v14_7(drm, 1U << num, 0,
@@ -2994,7 +3220,8 @@ static int apple_probe_per_dcp(struct device *dev,
 		ret = drm_plane_create_zpos_immutable_property(planes[0], 0);
 		if (ret)
 			return ret;
-		zpos = 1;
+		primary_plane = planes[0];
+		plane_idx = 1;
 	}
 
 	/*
@@ -3004,22 +3231,26 @@ static int apple_probe_per_dcp(struct device *dev,
 	 * is cleared *while content is being scanned out on the middle one*.
 	 * They do not do this with linear framebuffers, nor do they do this
 	 * when the middle surface is not in use. Restrict Interchange to
-	 * zpos <= 1 so higher planes (zpos >= 2) stay on linear framebuffers.
+	 * plane_idx <= 1 (and never on cursor or underlay) so three-surface
+	 * layouts keep non-primary layers on linear framebuffers.
 	 */
 	for_each_set_bit(surf, iomfb_surfaces, DCP_MAX_PLANES) {
 		if (dcp_fw_compat_is_14_7(dcp))
 			break;
-		plane_type = (zpos == 0) ? DRM_PLANE_TYPE_PRIMARY : DRM_PLANE_TYPE_OVERLAY;
-		if (cursor && surf == APPLE_CURSOR_SURF) {
-			planes[zpos] = apple_plane_init_cursor(drm, 1U << num, surf);
+		if (!apple_dcp_plane_config_for_surf(cursor, iomfb_surfaces,
+						     surf, plane_idx,
+						     supports_interchange,
+						     &plane_type, &zpos,
+						     &interchange))
+			continue;
+		if (plane_type == DRM_PLANE_TYPE_CURSOR) {
+			planes[plane_idx] = apple_plane_init_cursor(drm, 1U << num, surf);
 		} else if (iomfb_is_m4(dcp_data)) {
-			if (zpos || surf)
+			if (plane_idx || surf)
 				return dev_err_probe(dev, -EINVAL,
 						     "T8132 panel needs surface 0 only\n");
-			planes[zpos] = apple_plane_init_v26_6(drm, 1U << num, surf);
+			planes[plane_idx] = apple_plane_init_v26_6(drm, 1U << num, surf);
 		} else {
-			interchange = supports_interchange && zpos <= 1;
-
 			/*
 			 * Primaries whose firmware blends XRGB's X byte as
 			 * alpha offer only alpha formats (dcp->xrgb_alpha_only),
@@ -3030,31 +3261,41 @@ static int apple_probe_per_dcp(struct device *dev,
 			bool xrgb_is_alpha = dcp_data->xrgb_alpha_only;
 			bool xrgb_opaque_x = iomfb_v27_opaque_x_offers_xrgb(dcp_data);
 
-			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
-							supports_l10r,
-							supports_xrgb2101010,
-							xrgb_is_alpha,
-							xrgb_opaque_x,
-							plane_type, interchange,
-							supports_premultiplied,
-							dcp_is_ext26(dcp_data),
-							element_geometry);
+			planes[plane_idx] = apple_plane_init(drm, 1U << num, surf,
+							     supports_l10r,
+							     supports_xrgb2101010,
+							     xrgb_is_alpha,
+							     xrgb_opaque_x,
+							     plane_type, interchange,
+							     supports_premultiplied,
+							     dcp_is_ext26(dcp_data),
+							     element_geometry);
 		}
-		if (IS_ERR(planes[zpos]))
-			return PTR_ERR(planes[zpos]);
+		if (IS_ERR(planes[plane_idx]))
+			return PTR_ERR(planes[plane_idx]);
 
-		ret = drm_plane_create_zpos_immutable_property(planes[zpos], zpos);
+		ret = drm_plane_create_zpos_immutable_property(planes[plane_idx], zpos);
 		if (ret)
 			return ret;
 
-		/* The swap path nulls it while off (iomfb_prepare_cursor_h17p()). */
-		if (cursor && surf == APPLE_CURSOR_SURF) {
+		if (plane_type == DRM_PLANE_TYPE_PRIMARY)
+			primary_plane = planes[plane_idx];
+		/* Null cursor/underlay slots while off (iomfb_prepare_cursor_h17p()). */
+		if (plane_type == DRM_PLANE_TYPE_CURSOR) {
 			dcp_data->cursor_surf = surf;
 			dcp_data->cursor_has_surf = true;
+		} else if (plane_type == DRM_PLANE_TYPE_OVERLAY &&
+			   surf == APPLE_UNDERLAY_SURF) {
+			dcp_data->overlay_surf = surf;
+			dcp_data->overlay_has_surf = true;
+			dcp_data->overlay_off = true;
 		}
 
-		zpos++;
+		plane_idx++;
 	}
+
+	if (!primary_plane)
+		return dev_err_probe(dev, -EINVAL, "No usable display surfaces\n");
 
 	/*
 	 * The indicator is a driver-internal swap surface, not a plane (see
@@ -3073,7 +3314,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
 	if (!crtc)
 		return -ENOMEM;
-	ret = drm_crtc_init_with_planes(drm, &crtc->base, planes[0], NULL,
+	ret = drm_crtc_init_with_planes(drm, &crtc->base, primary_plane, NULL,
 					&apple_crtc_funcs, NULL);
 	if (ret) {
 		kfree(crtc);
@@ -4073,19 +4314,11 @@ static void apple_platform_remove(struct platform_device *pdev)
 	component_master_del(&pdev->dev, &apple_drm_ops);
 }
 
-static const struct of_device_id of_match[] = {
-	{ .compatible = "apple,display-subsystem" },
-	{ .compatible = "apple,t6030-display-subsystem" },
-	{ .compatible = "apple,t8122-display-subsystem" },
-	{ .compatible = "apple,t6031-display-subsystem" },
-	{ .compatible = "apple,t6034-display-subsystem" },
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
-	{ .compatible = "apple,t8132-display-subsystem" },
-	/* Accept the qualified handoff emitted by the existing boot loader. */
-	{ .compatible = "apple,t8132-display-diagnostics" },
+static const struct of_device_id of_match[] = APPLE_DISPLAY_SUBSYSTEM_ALL;
+#else
+static const struct of_device_id of_match[] = APPLE_DISPLAY_SUBSYSTEM_MATCHES();
 #endif
-	{}
-};
 MODULE_DEVICE_TABLE(of, of_match);
 
 #ifdef CONFIG_PM_SLEEP
@@ -4291,18 +4524,35 @@ static int apple_platform_restore(struct device *dev)
 }
 #endif
 
+/*
+ * A dark wake is over without a resume. The DCPs take their ports back before
+ * the outputs are restored and before user space thaws: a port controller
+ * applies its state once right after the thaw, and a port still held for the
+ * sleep would drop it and leave the display off.
+ */
+static void apple_drm_dark_wake_restore(struct apple_drm_private *apple)
+{
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, &apple->drm)
+		if (!t8132_ext_crtc(crtc))
+			dcp_dark_wake_end(to_apple_crtc(crtc)->dcp);
+	apple_drm_resume_outputs(apple);
+}
+
 /* The suspend after a dark wake failed before it suspended this device. */
 static void apple_platform_complete(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	if (apple && apple->dark_held && !pm_dark_wake())
-		apple_drm_resume_outputs(apple);
+		apple_drm_dark_wake_restore(apple);
 }
 
 /*
- * Queued at PM_POST_SUSPEND: the sleep failed before ->prepare() reached this
- * device, so ->complete() didn't run either.
+ * The sleep failed before ->prepare() reached this device, so ->complete()
+ * didn't run either. Queued by apple_drm_dark_wake_end(), or at
+ * PM_POST_SUSPEND for what is still held then.
  */
 static void apple_drm_pm_resume_work(struct work_struct *work)
 {
@@ -4318,7 +4568,7 @@ static void apple_drm_pm_resume_work(struct work_struct *work)
 #endif
 	if (apple->dark_held) {
 		dev_warn(apple->drm.dev, "dark wake over without a resume: outputs back now\n");
-		apple_drm_resume_outputs(apple);
+		apple_drm_dark_wake_restore(apple);
 	}
 }
 
@@ -4346,6 +4596,26 @@ static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, 
 	return ret;
 }
 
+/*
+ * The suspend after a dark wake was given up. User space is still frozen, as in
+ * any resume, and stays so until the outputs are back. Restored after the thaw
+ * instead, the state from before the sleep, often all outputs off, could
+ * replace the one user space sets as it wakes.
+ */
+static int apple_drm_dark_wake_end(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_drm_private *apple;
+
+	mutex_lock(&apple_drm_pm_lock);
+	list_for_each_entry(apple, &apple_drm_pm_list, pm_node)
+		if (apple->dark_held)
+			queue_work(apple_drm_pm_wq, &apple->pm_resume_work);
+	mutex_unlock(&apple_drm_pm_lock);
+	flush_workqueue(apple_drm_pm_wq);
+
+	return NOTIFY_DONE;
+}
+
 static const struct dev_pm_ops apple_platform_pm_ops = {
 	.suspend	= apple_platform_suspend,
 	.resume		= apple_platform_resume,
@@ -4362,7 +4632,16 @@ static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, 
 {
 	return NOTIFY_DONE;
 }
+
+static int apple_drm_dark_wake_end(struct notifier_block *nb, unsigned long action, void *data)
+{
+	return NOTIFY_DONE;
+}
 #endif
+
+static struct notifier_block apple_drm_dark_wake_end_nb = {
+	.notifier_call = apple_drm_dark_wake_end,
+};
 
 static struct platform_driver apple_platform_driver = {
 	.driver	= {
@@ -4420,13 +4699,18 @@ static int __init appledrm_register(void)
 	ret = register_pm_notifier(&apple_drm_pm_nb);
 	if (ret)
 		goto destroy_cursor_wq;
-	ret = dcp_fabric_pm_register();
+	ret = register_pm_dark_wake_end_notifier(&apple_drm_dark_wake_end_nb);
 	if (ret)
 		goto unregister_pm;
+	ret = dcp_fabric_pm_register();
+	if (ret)
+		goto unregister_dark_wake_end;
 	ret = platform_driver_register(&apple_platform_driver);
 	if (!ret)
 		return 0;
 	dcp_fabric_pm_unregister();
+unregister_dark_wake_end:
+	unregister_pm_dark_wake_end_notifier(&apple_drm_dark_wake_end_nb);
 unregister_pm:
 	unregister_pm_notifier(&apple_drm_pm_nb);
 destroy_cursor_wq:
@@ -4457,6 +4741,7 @@ static void __exit appledrm_unregister(void)
 	dcp_unregister();
 	platform_driver_unregister(&apple_platform_driver);
 	dcp_fabric_pm_unregister();
+	unregister_pm_dark_wake_end_notifier(&apple_drm_dark_wake_end_nb);
 	unregister_pm_notifier(&apple_drm_pm_nb);
 	destroy_workqueue(apple_cursor_copy_wq);
 	destroy_workqueue(apple_commit_wq);

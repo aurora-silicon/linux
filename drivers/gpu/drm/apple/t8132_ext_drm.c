@@ -977,46 +977,6 @@ bool t8132_ext_plane(const struct drm_plane *plane)
 	return plane && plane->funcs == &t8132_ext_plane_funcs;
 }
 
-bool t8132_ext_drm_in_commit(struct drm_atomic_commit *state)
-{
-	struct drm_crtc_state *cs;
-	struct drm_crtc *crtc;
-	int i;
-
-	for_each_new_crtc_in_state(state, crtc, cs, i)
-		if (t8132_ext_crtc(crtc))
-			return true;
-	return false;
-}
-
-/*
- * Every flip of these CRTCs in @state, before its old planes are cleaned up:
- * a frame's flip comes once its swap is submitted, or with the completion of
- * the older swap in flight (or its own), or when that swap is given up (5 s,
- * or at once when the link goes), so 6 s bound it. Blocking commits return,
- * and DRM lets go of the old framebuffer, only after; a framebuffer on screen
- * or in flight keeps a reference of its window's (iomfb_m4.c) until no swap
- * shows or holds it.
- */
-void t8132_ext_drm_wait_flips(struct drm_atomic_commit *state)
-{
-	/*
-	 * Called after drm_atomic_helper_commit_hw_done(): the CRTC states
-	 * belong to the next commit by then. Only the commit references this
-	 * state holds itself are used, as drm_atomic_helper_wait_for_flip_done().
-	 */
-	for (int i = 0; i < state->dev->mode_config.num_crtc; i++) {
-		struct drm_crtc_commit *commit = state->crtcs[i].commit;
-		struct drm_crtc *crtc = state->crtcs[i].ptr;
-
-		if (!crtc || !commit || !t8132_ext_crtc(crtc))
-			continue;
-		if (!wait_for_completion_timeout(&commit->flip_done, msecs_to_jiffies(6000)))
-			drm_err(crtc->dev, "[CRTC:%d:%s] flip not done in 6 s\n",
-				crtc->base.id, crtc->name);
-	}
-}
-
 /*
  * @dcpext's last direct frame is due its flip (the older swap in flight, or
  * its own, completed or was given up): its held flip event now. Any context
@@ -1420,10 +1380,15 @@ static int t8132_ext_out_init(struct drm_device *drm, struct platform_device *pd
 	drm_plane_enable_fb_damage_clips(&out->plane);
 	/* Every plane of the device has a zpos, or none may: the panel's do. */
 	ret = drm_plane_create_zpos_immutable_property(&out->plane, 0);
-	/* Frames go out opaque, ARGB8888 ones too. */
+	/*
+	 * Frames go out opaque, ARGB8888 ones too. With nothing below this
+	 * plane "Pre-multiplied" looks the same, and older KWin sets it
+	 * without checking that it is offered.
+	 */
 	if (!ret)
 		ret = drm_plane_create_blend_mode_property(&out->plane,
-							   BIT(DRM_MODE_BLEND_PIXEL_NONE));
+							   BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+							   BIT(DRM_MODE_BLEND_PREMULTI));
 	if (ret)
 		goto err_plane;
 	ret = drm_crtc_init_with_planes(drm, &out->crtc, &out->plane, NULL,

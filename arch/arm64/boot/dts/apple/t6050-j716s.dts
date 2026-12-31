@@ -506,6 +506,7 @@
  * readable temperature key through discovery in t6050-die0.dtsi.
  */
 #include "t6050-hwmon-laptop.dtsi"
+#include "t6050-j716s-hwmon-rails.dtsi"
 
 &smc_hwmon {
 	/*
@@ -849,6 +850,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,power-key-id = "PHPC";
 };
 
 /* The GPU and the internal panel, for the boot loader's handoff */
@@ -856,6 +858,7 @@
 
 /* The PMP, with its values from the boot loader */
 #include "t6050-pmp.dtsi"
+#include "t6050-pro-dram.dtsi"
 
 &aop_accel {
 	label = "accel-base";

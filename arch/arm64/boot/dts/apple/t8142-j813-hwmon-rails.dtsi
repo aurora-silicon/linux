@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * T8142 J813 power, voltage and current channels published by the SMC.
+ * T8142 power, voltage and current channels published by the SMC of the
+ * MacBook Airs (J813, J815).
  *
  * Every readable 4-byte float (flags 0x85) power, voltage and current key
  * not already listed in hwmon-common.dtsi or hwmon-laptop.dtsi that the
  * J813's SMC actively updates on Linux (mBoot-20457.41.3 live key sweep
  * across 20 s idle and CPU load: moving power and current channels,
- * regulated rail voltages >= 100 mV). Consumers beyond the common
- * total/AC-input channels are not individually mapped yet, so they are
- * labelled by family ("PMU <key>" for main PMU outputs, "Rail <key>" for
- * the second regulator family and "SMC <key>" otherwise). A key the
- * running SMC firmware does not offer is skipped by the driver. Linux
- * only reads these keys.
+ * regulated rail voltages >= 100 mV). A key the running SMC firmware does
+ * not offer is skipped by the driver. Linux only reads these keys.
+ *
+ * These were mapped on a J815 by loading one part of the chip at a time:
+ *   GPU: P1b, 0 V and 0.02 W while the GPU is off, 1.0 V and 14 W when it
+ *     renders. No other load moves it.
+ *   P-cluster: P0b, 21 W with all four cores busy.
+ *   E-cluster: Pbb, 4.8 W with all six cores busy.
+ *   CPU: P7b, 2.2 W with the P-cluster and 0.9 W with the E-cluster busy.
+ *   Memory: P4b and P9b, 2.0 and 0.6 W when a CPU core copies memory, 2.6
+ *     and 1.4 W when the GPU fills it, at most 0.02 and 0.2 W otherwise.
+ *   SoC: P2b, 2.1 W when the GPU fills memory, 1.1 W when a CPU core
+ *     copies it, 0.5 W when the video encoder runs.
+ * The others are flat, follow the whole system or are not mapped. They are
+ * labelled "PMU <key>" (main PMU outputs), "Rail <key>" (the second
+ * regulator family) and "SMC <key>" (the rest).
  */
 
 &smc_hwmon {
@@ -47,12 +58,12 @@
 
 	power-PP0b {
 		apple,key-id = "PP0b";
-		label = "PMU PP0b";
+		label = "P-cluster PP0b";
 	};
 
 	power-PP1b {
 		apple,key-id = "PP1b";
-		label = "PMU PP1b";
+		label = "GPU PP1b";
 	};
 
 	power-PP1l {
@@ -62,7 +73,7 @@
 
 	power-PP2b {
 		apple,key-id = "PP2b";
-		label = "PMU PP2b";
+		label = "SoC PP2b";
 	};
 
 	power-PP2l {
@@ -77,7 +88,7 @@
 
 	power-PP4b {
 		apple,key-id = "PP4b";
-		label = "PMU PP4b";
+		label = "Memory PP4b";
 	};
 
 	power-PP5l {
@@ -87,7 +98,7 @@
 
 	power-PP7b {
 		apple,key-id = "PP7b";
-		label = "PMU PP7b";
+		label = "CPU PP7b";
 	};
 
 	power-PP7l {
@@ -102,7 +113,7 @@
 
 	power-PP9b {
 		apple,key-id = "PP9b";
-		label = "PMU PP9b";
+		label = "Memory PP9b";
 	};
 
 	power-PPBR {
@@ -132,7 +143,7 @@
 
 	power-PPbb {
 		apple,key-id = "PPbb";
-		label = "PMU PPbb";
+		label = "E-cluster PPbb";
 	};
 
 	power-PPbl {
@@ -212,7 +223,12 @@
 
 	voltage-VP0b {
 		apple,key-id = "VP0b";
-		label = "PMU VP0b";
+		label = "P-cluster VP0b";
+	};
+
+	voltage-VP1b {
+		apple,key-id = "VP1b";
+		label = "GPU VP1b";
 	};
 
 	voltage-VP1l {
@@ -222,7 +238,7 @@
 
 	voltage-VP2b {
 		apple,key-id = "VP2b";
-		label = "PMU VP2b";
+		label = "SoC VP2b";
 	};
 
 	voltage-VP2l {
@@ -237,7 +253,7 @@
 
 	voltage-VP4b {
 		apple,key-id = "VP4b";
-		label = "PMU VP4b";
+		label = "Memory VP4b";
 	};
 
 	voltage-VP5l {
@@ -247,7 +263,7 @@
 
 	voltage-VP7b {
 		apple,key-id = "VP7b";
-		label = "PMU VP7b";
+		label = "CPU VP7b";
 	};
 
 	voltage-VP7l {
@@ -262,7 +278,7 @@
 
 	voltage-VP9b {
 		apple,key-id = "VP9b";
-		label = "PMU VP9b";
+		label = "Memory VP9b";
 	};
 
 	voltage-VP9l {
@@ -277,7 +293,7 @@
 
 	voltage-VPbb {
 		apple,key-id = "VPbb";
-		label = "PMU VPbb";
+		label = "E-cluster VPbb";
 	};
 
 	voltage-VPbl {
@@ -377,17 +393,17 @@
 
 	current-IP0b {
 		apple,key-id = "IP0b";
-		label = "PMU IP0b";
+		label = "P-cluster IP0b";
 	};
 
 	current-IP1b {
 		apple,key-id = "IP1b";
-		label = "PMU IP1b";
+		label = "GPU IP1b";
 	};
 
 	current-IP2b {
 		apple,key-id = "IP2b";
-		label = "PMU IP2b";
+		label = "SoC IP2b";
 	};
 
 	current-IP2l {
@@ -402,12 +418,12 @@
 
 	current-IP4b {
 		apple,key-id = "IP4b";
-		label = "PMU IP4b";
+		label = "Memory IP4b";
 	};
 
 	current-IP7b {
 		apple,key-id = "IP7b";
-		label = "PMU IP7b";
+		label = "CPU IP7b";
 	};
 
 	current-IP7l {
@@ -422,7 +438,7 @@
 
 	current-IP9b {
 		apple,key-id = "IP9b";
-		label = "PMU IP9b";
+		label = "Memory IP9b";
 	};
 
 	current-IPBR {
@@ -437,7 +453,7 @@
 
 	current-IPbb {
 		apple,key-id = "IPbb";
-		label = "PMU IPbb";
+		label = "E-cluster IPbb";
 	};
 
 	current-IPbl {
