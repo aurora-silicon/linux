@@ -9905,7 +9905,7 @@ static int apple_dart_isp_host_restore(struct apple_dart *dart)
 }
 
 /* Whether another boot loaded this kernel's image. Not known: taken as so. */
-static bool __maybe_unused apple_dart_restored_cold(void)
+static bool apple_dart_restored_cold(void)
 {
 #if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
 	KUNIT_STATIC_STUB_REDIRECT(apple_dart_restored_cold);
@@ -10042,9 +10042,19 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 			 * wake-time flush on a live MTP DART to avoid stalling
 			 * TLB_CMD while its coprocessor is active.
 			 */
-			if (live_mtp_active)
+			if (live_mtp_active && !apple_dart_restored_cold())
 				return 0;
-			return apple_dart_invalidate_each_stream(dart);
+			if (!live_mtp_active)
+				return apple_dart_invalidate_each_stream(dart);
+			/*
+			 * A restore from hibernation did replace the tables: the
+			 * TLBs hold what the kernel that loaded the image had
+			 * mapped, even if both kernels' roots are at one address.
+			 * Flush as when the DART is set up again below.
+			 */
+			ret = __apple_dart_hw_finish_reset(dart, true);
+			dart->reset_incomplete = ret;
+			return ret;
 		}
 
 		/* A failed resume restored the translations: finish its reset. */
@@ -10105,7 +10115,15 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 			apple_dart_writel(dart, U32_MAX,
 					  dart->hw->enable_streams + 4 * i);
 
-		if (!dart->tunneled && dart->tunables)
+		/*
+		 * After another boot the loader has set the DART up as it did
+		 * before probe, which leaves the tunables out for a live
+		 * coprocessor. The T8132 MTP never gets them: they switch on a
+		 * filter for bypassed streams that admits only DRAM, but in the
+		 * sleep's pass-through the MTP also reads its SoC registers.
+		 */
+		if (!dart->tunneled && dart->tunables && !apple_dart_restored_cold() &&
+		    !apple_dart_serves_t8132_mtp(dev->of_node))
 			apple_dart_apply_own_tunables(dart);
 		ret = __apple_dart_hw_finish_reset(dart, true);
 		apple_dart_dapf_replay(dart, dart->restore_on_power_up);

@@ -6002,6 +6002,11 @@ static void apple_dart_test_sleep_passthrough_cleanup(void *data)
 	apple_dart_sleep_passthrough_unregister(data);
 }
 
+static bool apple_dart_test_restored_cold(void)
+{
+	return true;
+}
+
 static struct apple_dart *apple_dart_test_mtp_narrowed_dart(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_tunnel(test);
@@ -6129,7 +6134,26 @@ static void apple_dart_test_sleep_passthrough_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_TLB_CMD), busy);
 
+	/* After a hibernation restore by another boot it does flush: here BUSY stays set. */
+	kunit_activate_static_stub(test, apple_dart_restored_cold, apple_dart_test_restored_cold);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dart->reset_incomplete);
+	/* All streams. */
+	writel(0, dart->regs + DART_T8110_TLB_CMD);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	kunit_deactivate_static_stub(test, apple_dart_restored_cold);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(DART_T8110_TLB_CMD_STREAM,
+					readl(dart->regs + DART_T8110_TLB_CMD)),
+			dart->num_streams - 1);
+
 	/* If pass-through state was lost across sleep, exit flags it for non-retained resume. */
+	dart->tunables = kunit_kzalloc(test, struct_size(dart->tunables, values, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->tunables);
+	dart->tunables->sz = 1;
+	/* The T8132 MTP's, for its bypass filter. */
+	dart->tunables->values[0].offset = 0x300;
+	dart->tunables->values[0].mask = 0x1f31;
+	dart->tunables->values[0].value = 0x1;
 	writel(0, dart->regs + DART_T8110_TLB_CMD);
 	apple_dart_sleep_passthrough_enter_one(dart);
 	writel(0, dart->regs + DART_TCR(dart, 0));
@@ -6140,6 +6164,17 @@ static void apple_dart_test_sleep_passthrough_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
 	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
 	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_lost);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x300), 0x1U);
+
+	/* Set up by another boot's loader instead: without the tunables, as at probe. */
+	writel(0, dart->regs + 0x300);
+	writel(DART_T8110_TTBR_VALID | 0x4320U, dart->regs + DART_TTBR(dart, 0, 0));
+	kunit_activate_static_stub(test, apple_dart_restored_cold, apple_dart_test_restored_cold);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	kunit_deactivate_static_stub(test, apple_dart_restored_cold);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
+			DART_T8110_TTBR_VALID | 0x1234U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x300), 0U);
 
 	/* On v2.4+ (TCR bypass does not read back), TTBR(0,0) change still flags state loss. */
 	dart->version = 0x0204;
