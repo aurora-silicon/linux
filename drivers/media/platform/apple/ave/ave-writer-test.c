@@ -88,8 +88,9 @@ static void t_wr_init(struct kunit *test, struct t_wr *t, enum ave_codec codec)
 		t_buf(&sess->ref_a[i], &index);
 		t_buf(&sess->ref_b[i], &index);
 		t_buf(&sess->ref_c[i], &index);
-		t_buf(&sess->ref_d[i], &index);
 	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(sess->ref_d); i++)
+		t_buf(&sess->ref_d[i], &index);
 	t_buf(&sess->mb, &index);
 	for (unsigned int set = 0; set < AVE_NEIGHBOUR_SETS; set++) {
 		t_buf(&sess->row_a[set], &index);
