@@ -2099,6 +2099,9 @@ struct SepModule {
 
 impl kernel::InPlaceModule for SepModule {
     fn init(module: &'static ThisModule) -> impl PinInit<Self, Error> {
+        // SAFETY: Module init runs once, and the driver that writes records is
+        // registered only below.
+        unsafe { keybag::init_record_lock() };
         try_pin_init!(Self {
             // The warm-attach target enables the SEP and its DART with a runtime
             // changeset; the cold-boot target describes them statically (its DART

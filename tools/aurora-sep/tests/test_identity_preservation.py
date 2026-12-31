@@ -334,13 +334,26 @@ STORED
 enum State{Present(StoredKeyBag),Absent(NoStoredKeyBag)}
 struct SnapshotIdentity;
 impl SnapshotIdentity{fn accepts(&self,_:&[u8;16],_:UuidProvenance,_:&[u8;16])->bool{true}}
-thread_local!{static IMAGE:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};static OPEN_ERR:Cell<i32>=const{Cell::new(0)};}
+thread_local!{static IMAGE:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};static OPEN_ERR:Cell<i32>=const{Cell::new(0)};
+ static HELD:Cell<bool>=const{Cell::new(false)};static UNLOCKED_READ:Cell<bool>=const{Cell::new(false)};}
+// RECORD_LOCK: every writer's reads and writes must happen while it is held.
+struct RecordLock;struct RecordGuard;
+static RECORD_LOCK:RecordLock=RecordLock;
+impl RecordLock{fn lock(&self)->RecordGuard{assert!(!HELD.with(|h|h.replace(true)),"record lock taken twice");RecordGuard}}
+impl Drop for RecordGuard{fn drop(&mut self){HELD.with(|h|h.set(false));}}
+fn held()->bool{HELD.with(|h|h.get())}
 mod shim{
  use super::*;pub struct StoreFile;
  impl StoreFile{
-  pub fn open_readonly(_: &CStr)->Result<Self>{if IMAGE.with(|v|v.borrow().is_empty()){Err(ENOENT)}else{Ok(Self)}}
-  pub fn open_trunc(_: &CStr)->Result<Self>{IMAGE.with(|v|v.borrow_mut().clear());Ok(Self)}
-  pub fn open_writable_existing(_: &CStr)->Result<Self>{match OPEN_ERR.with(|e|e.get()){0=>Self::open_readonly(c""),e=>Err(e)}}
+  pub fn open_readonly(_: &CStr)->Result<Self>{
+   assert!(held()||UNLOCKED_READ.with(|u|u.get()),"a writer read the record without the record lock");
+   if IMAGE.with(|v|v.borrow().is_empty()){Err(ENOENT)}else{Ok(Self)}
+  }
+  pub fn open_trunc(_: &CStr)->Result<Self>{assert!(held(),"a rewrite without the record lock");IMAGE.with(|v|v.borrow_mut().clear());Ok(Self)}
+  pub fn open_writable_existing(_: &CStr)->Result<Self>{
+   assert!(held(),"an in-place write without the record lock");
+   match OPEN_ERR.with(|e|e.get()){0=>Self::open_readonly(c""),e=>Err(e)}
+  }
   pub fn size(&self)->Result<u64>{Ok(IMAGE.with(|v|v.borrow().len() as u64))}
   pub fn read_exact(&self,at:u64,out:&mut[u8])->Result<()>{
    IMAGE.with(|v|{let v=v.borrow();let Some(s)=v.get(at as usize..at as usize+out.len())else{return Err(EIO)};out.copy_from_slice(s);Ok(())})
@@ -360,7 +373,10 @@ fn committed(variant:Option<u32>)->Vec<u8>{
  let mut v=header(STATE_COMMITTED_BAG_UUID,&wrapped,&uuid,&secret,variant).unwrap().to_vec();
  v.extend(wrapped);v.extend(secret);v
 }
-fn loaded()->StoredKeyBag{match read(Slot::Identity){Ok(State::Present(b))=>b,_=>panic!("seeded bag did not read")}}
+fn loaded()->StoredKeyBag{
+ UNLOCKED_READ.with(|u|u.set(true));let read=read(Slot::Identity);UNLOCKED_READ.with(|u|u.set(false));
+ match read{Ok(State::Present(b))=>b,_=>panic!("seeded bag did not read")}
+}
 fn main(){
  // An earlier driver's record gains the field in place, and only the field.
  let before=committed(None);set(&before);
@@ -399,6 +415,7 @@ fn main(){
   assert_eq!(bag.key_store_variant,variant,"replace_wrapped lost the key store");
   assert_eq!(&bag.wrapped[..],&[9,9,9,9]);
  }
+ assert!(!held(),"the record lock was left held");
  println!("key-store writer cases passed");
 }
 '''
@@ -713,6 +730,14 @@ class Preservation(unittest.TestCase):
                 rec.replace('current.uuid != loaded.uuid || ','',1)],
             'fn replaced_header(':[rep.replace('stored.key_store_variant(),','None,',1)],
         }
+        take='    let _held = RECORD_LOCK.lock();\n'
+        mutations['pub(crate) fn record_key_store('] += [
+            rec.replace(take,'',1),
+            rec.replace(take,'',1).replace('    static_assert!',take+'    static_assert!',1)]
+        wrap=parts['pub(crate) fn replace_wrapped(']
+        held='    let held = RECORD_LOCK.lock();\n'
+        mutations['pub(crate) fn replace_wrapped('] = [
+            wrap.replace(held,'',1).replace('    if !identity.accepts(',held+'    if !identity.accepts(',1)]
         for name,olds in mutations.items():
             for old in olds:
                 self.assertNotEqual(old,parts[name])

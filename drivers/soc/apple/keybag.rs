@@ -14,6 +14,29 @@ use kernel::prelude::*;
 
 pub(crate) const KEYBAG_PATH: &CStr = c"/var/lib/aurora-sep-keybag.bin";
 
+kernel::sync::global_lock! {
+    // SAFETY: `init_record_lock` runs in module init, before the driver is
+    // registered and so before any record can be written.
+    unsafe(uninit) static RECORD_LOCK: Mutex<()> = ();
+}
+
+/// Held by every write of a record, across any read it checks first. Each
+/// writer rewrites the same file in place (a rewrite truncates it, the key-store
+/// field is written into it), so a check and the write it allows must not be
+/// split by another writer: two field bytes written into a record that a
+/// rewrite has just turned into an intent or a refusal would make it unreadable.
+type RecordGuard = kernel::sync::GlobalGuard<RECORD_LOCK>;
+
+/// Initializes the lock that serializes record writes.
+///
+/// # Safety
+///
+/// Call exactly once, in module init, before the driver is registered.
+pub(crate) unsafe fn init_record_lock() {
+    // SAFETY: The caller calls this once, before any record is written.
+    unsafe { RECORD_LOCK.init() };
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Slot {
     Identity,
@@ -457,6 +480,7 @@ pub(crate) fn replace_wrapped(
     if fresh.is_empty() || fresh.len() > MAX_WRAPPED {
         return Err(EINVAL);
     }
+    let held = RECORD_LOCK.lock();
     let stored = match read(slot)? {
         State::Present(stored) => stored,
         State::Absent(_) => return Err(ENOENT),
@@ -467,6 +491,7 @@ pub(crate) fn replace_wrapped(
         return Err(EPERM);
     }
     write_with_header(
+        &held,
         slot,
         &replaced_header(&stored, fresh)?,
         fresh,
@@ -497,9 +522,10 @@ fn replaced_header(stored: &StoredKeyBag, fresh: &[u8]) -> Result<[u8; HEADER]> 
 /// place, a transaction on a copy-on-write one): an interrupted write then
 /// leaves the old zeros, and the bag loads as before. Were the field torn, it
 /// would decode as damaged and the record would be refused. The record is
-/// checked just before the write: one that is no longer `loaded`, or that
-/// already names a store, is left alone, and the outcome says which. An
-/// error is only ever a real failure to read or write the record (an
+/// checked just before the write, with [`RECORD_LOCK`] held across both so no
+/// other writer can replace it between them: one that is no longer `loaded`,
+/// or that already names a store, is left alone, and the outcome says which.
+/// An error is only ever a real failure to read or write the record (an
 /// intent record reads as `EEXIST`), never one of those outcomes.
 pub(crate) fn record_key_store(
     slot: Slot,
@@ -507,6 +533,7 @@ pub(crate) fn record_key_store(
     variant: u32,
 ) -> Result<RecordOutcome> {
     let field = encode_key_store(Some(variant))?;
+    let _held = RECORD_LOCK.lock();
     let current = match read(slot)? {
         State::Present(current) => current,
         State::Absent(_) => return Ok(RecordOutcome::Absent),
@@ -547,10 +574,17 @@ fn write_record(
     key_store_variant: Option<u32>,
 ) -> Result<()> {
     let head = header(state, wrapped, uuid, secret, key_store_variant)?;
-    write_with_header(slot, &head, wrapped, secret)
+    write_with_header(&RECORD_LOCK.lock(), slot, &head, wrapped, secret)
 }
 
-fn write_with_header(slot: Slot, head: &[u8; HEADER], wrapped: &[u8], secret: &[u8]) -> Result<()> {
+/// Rewrites the whole record; `_held` shows the caller holds [`RECORD_LOCK`].
+fn write_with_header(
+    _held: &RecordGuard,
+    slot: Slot,
+    head: &[u8; HEADER],
+    wrapped: &[u8],
+    secret: &[u8],
+) -> Result<()> {
     let file = shim::StoreFile::open_trunc(slot.path())?;
     // Body first, then the header that vouches for it: a crash between leaves a
     // bad checksum, which `read` refuses — the safe side.
