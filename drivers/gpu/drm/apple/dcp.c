@@ -46,6 +46,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/pmc.h>
+#include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
@@ -5224,6 +5225,7 @@ static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dr
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_connect_oob, pdev, port);
 	return __dcp_dptx_connect_oob(platform_get_drvdata(pdev), port, NULL);
 }
 
@@ -5473,6 +5475,7 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 /* The display was unplugged, or lost its pipeline with no other to take it. */
 int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_unplug_oob, pdev, port);
 	return dcp_dptx_drop_oob(pdev, port, true);
 }
 
@@ -7625,8 +7628,14 @@ int dcp_poweron(struct platform_device *pdev)
 	if (dcp_is_typec_output(dcp)) {
 		/* This CRTC now owns the current Type-C display session. */
 		dcp_typec_claim(dcp);
+		/*
+		 * Firmware 27 direct Type-C pipes keep DPTX connected across
+		 * DPMS off, so dcp_dptx_connect() is a no-op and no fresh
+		 * IOMFB hotplug arrives unless DPTX was withdrawn (e.g. S2R).
+		 */
 		wait_for_typec_hpd = READ_ONCE(dcp->typec_crtc_off) &&
-				    READ_ONCE(dcp->typec_cable_connected);
+				    READ_ONCE(dcp->typec_cable_connected) &&
+				    !READ_ONCE(dcp->dptxport[0].connected);
 		WRITE_ONCE(dcp->typec_crtc_off, false);
 		WRITE_ONCE(dcp->typec_follow_start, false);
 		/*
@@ -7997,6 +8006,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 
 	if (dcp_typec_keep_dptx_on_dpms(dcp)) {
+		dcp_typec_crtc_turned_off(dcp);
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 		return _dcp_poweroff(dcp, false);
 	}
@@ -14709,6 +14719,93 @@ static int dcp_s2r_domains_on_rollback(struct apple_dcp *dcp, const struct dcp_s
 				  100, 50000);
 }
 
+static int dcp_s2r_reapply_idle_bridge(struct device_node *np)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_reapply_idle_bridge, np);
+	return apple_pmgr_ps_reapply_idle_bridge(np);
+}
+
+static struct device_node *dcp_s2r_walk_fe_pd(struct device_node *start,
+					      phys_addr_t ps_start, u32 disp_fe)
+{
+	struct device_node *np = start;
+	unsigned int depth;
+
+	for (depth = 0; np && depth < 4; depth++) {
+		struct device_node *next;
+		u32 reg;
+
+		if ((of_device_is_compatible(np, "apple,pmgr-pwrstate") ||
+		     of_device_is_compatible(np, "apple,t8103-pmgr-pwrstate")) &&
+		    !of_property_read_u32(np, "reg", &reg) && reg == disp_fe) {
+			struct device_node *parent = of_get_parent(np);
+			struct resource pmgr_res;
+			bool match = parent &&
+				     !of_address_to_resource(parent, 0, &pmgr_res) &&
+				     pmgr_res.start == ps_start;
+
+			of_node_put(parent);
+			if (match)
+				return np;
+		}
+		next = of_parse_phandle(np, "power-domains", 0);
+		of_node_put(np);
+		np = next;
+	}
+	of_node_put(np);
+	return NULL;
+}
+
+/*
+ * Locate the PMGR power-state node for the layout's DISP_FE word on the same
+ * PMGR bank as apple,display-power ("ps"), walking from resets[0] first (which
+ * bypasses pmp-v2 report wrappers on T8112/T600x) and falling back to
+ * power-domains[0].
+ */
+static struct device_node *dcp_s2r_find_fe_pd(struct apple_dcp *dcp, u32 disp_fe)
+{
+	struct device_node *power, *start, *fe_pd = NULL;
+	struct resource ps_res;
+	int idx;
+
+	if (!dcp->dev || !dcp->dev->of_node || !disp_fe)
+		return NULL;
+
+	power = of_parse_phandle(dcp->dev->of_node, "apple,display-power", 0);
+	if (!power)
+		return NULL;
+	idx = of_property_match_string(power, "reg-names", "ps");
+	if (idx < 0 || of_address_to_resource(power, idx, &ps_res)) {
+		of_node_put(power);
+		return NULL;
+	}
+	of_node_put(power);
+
+	start = of_parse_phandle(dcp->dev->of_node, "resets", 0);
+	if (start)
+		fe_pd = dcp_s2r_walk_fe_pd(start, ps_res.start, disp_fe);
+	if (!fe_pd) {
+		start = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
+		if (start)
+			fe_pd = dcp_s2r_walk_fe_pd(start, ps_res.start, disp_fe);
+	}
+	return fe_pd;
+}
+
+static void dcp_s2r_reapply_fe_idle_bridge(struct apple_dcp *dcp, u32 disp_fe)
+{
+	struct device_node *fe_pd = dcp_s2r_find_fe_pd(dcp, disp_fe);
+	int ret;
+
+	if (!fe_pd)
+		return;
+	ret = dcp_s2r_reapply_idle_bridge(fe_pd);
+	if (ret && ret != -EOPNOTSUPP && ret != -EPERM)
+		dev_warn(dcp->dev, "failed to re-apply display idle bridge for %pOF: %d\n",
+			 fe_pd, ret);
+	of_node_put(fe_pd);
+}
+
 /*
  * Exact mirror of the writes in macOS's power-off, measured 3 of 3. DISP_SYS and
  * DISP_FE first, then DISP_CPU with AUTO_ENABLE last.
@@ -14824,8 +14921,10 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 	}
 out:
 	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
-	if (!ret)
+	if (!ret) {
+		dcp_s2r_reapply_fe_idle_bridge(dcp, l->disp_fe);
 		dcp_fabric_pmp_assert(dcp, "display power on");
+	}
 
 	return ret;
 }
@@ -14884,6 +14983,8 @@ out:
 		iounmap(ps);
 	if (pmc)
 		iounmap(pmc);
+	if (!ret)
+		dcp_s2r_reapply_fe_idle_bridge(dcp, sys_fe[1]);
 
 	return ret;
 }

@@ -2430,7 +2430,7 @@ mod suite {
                      idle: bool,
                      now: u64| {
             let (bud, req) = st.step(
-                TARGET, MAX_MW, MAX_MW, 70_000, clamped, 0, profile, temp, idle, now,
+                TARGET, MAX_MW, MAX_MW, 70_000, clamped, 0, profile, temp, false, idle, now,
             );
             if let Some(r) = req {
                 st.fans_active = r.permille != 0;
@@ -2560,6 +2560,77 @@ mod suite {
         checks!(!st.fans_active);
     }
 
+    /// When macsmc-hwmon owns an active macsmc_fans zone, M5ThermalState delegates chassis
+    /// fan curves to macsmc-hwmon (releasing any prior GPU fan request once) while keeping
+    /// the GPU power-budget PI controller and CLPC caps unchanged.
+    #[test]
+    fn test_m5_thermal_fans_managed_delegation() {
+        use fw::{M5FanRequest, M5PowerProfile, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+        const MAX_MW: u32 = 120_000;
+
+        let mut st = M5ThermalState::new();
+        /* Hot ticks across all profiles emit no fan request when macsmc_fans manages fans. */
+        for (i, (profile, temp)) in [
+            (M5PowerProfile::Performance, 94_000),
+            (M5PowerProfile::Performance, 98_000),
+            (M5PowerProfile::Balanced, 100_000),
+            (M5PowerProfile::LowPower, 104_000),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (bud, req) = st.step(
+                TARGET, MAX_MW, MAX_MW, 80_000, false, 0, *profile, Some(*temp), true, false,
+                (i as u64 + 1) * T,
+            );
+            eqs!(req => None);
+            if *temp >= 96_000 {
+                checks!(bud.is_some());
+            }
+        }
+        checks!(!st.fans_active);
+
+        /* Transition from unmanaged -> managed releases any prior GPU fan request once. */
+        let mut st = M5ThermalState::new();
+        let (_, req) = st.step(
+            TARGET, MAX_MW, MAX_MW, 70_000, false, 0, M5PowerProfile::Performance, Some(96_000),
+            false, false, T,
+        );
+        eqs!(req => Some(M5FanRequest { permille: 1000, immediate: false }));
+        st.fans_active = true;
+        st.fans_profile = Some(M5PowerProfile::Performance);
+
+        let (_, req) = st.step(
+            TARGET, MAX_MW, MAX_MW, 70_000, false, 0, M5PowerProfile::Performance, Some(98_000),
+            true, false, 2 * T,
+        );
+        eqs!(req => Some(M5FanRequest { permille: 0, immediate: true }));
+        st.fans_active = false;
+        st.fans_profile = None;
+
+        let (bud, req) = st.step(
+            TARGET, MAX_MW, MAX_MW, 70_000, false, 0, M5PowerProfile::Performance, Some(98_000),
+            true, false, 3 * T,
+        );
+        eqs!(req => None);
+        checks!(bud.is_some());
+        eqs!(st.desired_fan_target_offset_mc(true, false) => 0);
+
+        /* SKSM emergency clamp produces a non-zero target offset hint while active & managed. */
+        let (_, req) = st.step(
+            TARGET, MAX_MW, MAX_MW, 70_000, true, 0, M5PowerProfile::Balanced, Some(98_000),
+            true, false, 4 * T,
+        );
+        eqs!(req => None);
+        eqs!(st.desired_fan_target_offset_mc(true, false) => 1_000);
+        /* Idle or unmanaged clears the forwarded offset back to 0. */
+        eqs!(st.desired_fan_target_offset_mc(true, true) => 0);
+        eqs!(st.desired_fan_target_offset_mc(false, false) => 0);
+    }
+
     /// The first engage takes off the power that is heating the die, never more than 2/5 of the
     /// draw, and a power reading between passes does not lower the draw.
     #[test]
@@ -2578,7 +2649,7 @@ mod suite {
                 let power = if i % 8 == 0 { peak } else { low };
                 first = st.step(
                     Some(100_000), MAX_MW, MAX_MW, power, false, 0, Performance,
-                    Some(96_000 - (30 - i) * rise), false, (i as u64 + 1) * T,
+                    Some(96_000 - (30 - i) * rise), false, false, (i as u64 + 1) * T,
                 ).0;
                 checks!(i == 30 || first.is_none());
             }
@@ -2600,7 +2671,7 @@ mod suite {
         eqs!(
             st.step(
                 Some(100_000), MAX_MW, MAX_MW, 80_000, false, 0, Performance, Some(96_000), false,
-                T,
+                false, T,
             ).0 => Some(54_250),
         );
     }
@@ -2627,7 +2698,7 @@ mod suite {
                 let live = budget as u32;
                 if let Some(mw) = st.step(
                     Some(100_000), live, MAX_MW, word as u32, false, 0, Performance,
-                    Some(temp_mc as i32), false, i * 1_000_000_000,
+                    Some(temp_mc as i32), false, false, i * 1_000_000_000,
                 ).0 { budget = i64::from(mw); }
                 temp_mc += (ambient_mc + power * 56 / 100 - temp_mc) / 10;
                 power = budget.min(DRAW_MW);
@@ -2659,7 +2730,7 @@ mod suite {
             temp_mc += (eq - temp_mc) / 10;
             if let Some(b) = st.step(
                 Some(100_000), MAX_MW, MAX_MW, draw as u32, false, 0, Performance, Some(temp_mc),
-                false, now * T,
+                false, false, now * T,
             ).0 {
                 budget_mw = i64::from(b);
             }
@@ -2669,7 +2740,8 @@ mod suite {
         /* 2. Go idle so the die cools and recent_power_mw clears. */
         now += 1;
         let _ = st.step(
-            Some(100_000), MAX_MW, MAX_MW, 0, false, 0, Balanced, Some(75_000), true, now * T,
+            Some(100_000), MAX_MW, MAX_MW, 0, false, 0, Balanced, Some(75_000), false, true,
+            now * T,
         );
 
         /* 3. Re-engage under much weaker cooling (75 C ambient, Balanced) with a bogus u32::MAX
@@ -2686,7 +2758,7 @@ mod suite {
             let reported = if i == 4 { u32::MAX } else { draw as u32 };
             if let Some(b) = st.step(
                 Some(100_000), MAX_MW, MAX_MW, reported, false, 0, Balanced, Some(temp_mc), false,
-                now * T,
+                false, now * T,
             ).0 {
                 budget_mw = i64::from(b);
             }
@@ -2705,7 +2777,7 @@ mod suite {
         let mut st = M5ThermalState::new();
         let mut step = |live, cap, profile, idle, now| {
             let (budget, fans) = st.step(
-                None, live, max, 0, false, cap, profile, None, idle, now * T,
+                None, live, max, 0, false, cap, profile, None, false, idle, now * T,
             );
             checks!(fans.is_none());
             budget
@@ -2756,14 +2828,15 @@ mod suite {
 
             /* Below engage (target - 4 C = 96 C): Region C stays untouched. */
             let (pub_mw, _) = st.step(
-                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(95_000), false, T,
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(95_000), false,
+                false, T,
             );
             eqs!(pub_mw => None);
 
             /* At engage (96 C): PI engages below max_mw in 250 mW steps. */
             let (pub_mw, _) = st.step(
                 TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(96_000), false,
-                2 * T,
+                false, 2 * T,
             );
             let engaged = ok!(pub_mw);
             checks!(engaged >= 10_000 && engaged < max_mw && engaged % 250 == 0);
@@ -2772,7 +2845,7 @@ mod suite {
             /* Sustained heat above target drives budget further down, never below 10 W floor. */
             let (pub_mw, _) = st.step(
                 TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(103_000), false,
-                3 * T,
+                false, 3 * T,
             );
             let hot = ok!(pub_mw);
             checks!(hot >= 10_000 && hot < engaged && hot % 250 == 0);
@@ -2781,14 +2854,14 @@ mod suite {
             /* Firmware emergency clamp holds the live budget steady without releasing. */
             let (pub_mw, _) = st.step(
                 TARGET, live, max_mw, 0, true, 0, M5PowerProfile::Balanced, Some(101_000), false,
-                4 * T,
+                false, 4 * T,
             );
             eqs!(pub_mw => None);
 
             /* CLPC low-power cap below current budget clamps further. */
             let (pub_mw, _) = st.step(
                 TARGET, live, max_mw, 0, false, 11_000, M5PowerProfile::LowPower, Some(92_000),
-                false, 5 * T,
+                false, false, 5 * T,
             );
             let capped = ok!(pub_mw);
             checks!(capped <= 11_000 && capped % 250 == 0);
@@ -2796,7 +2869,8 @@ mod suite {
 
             /* Idle restores exact calibrated maximum budget. */
             let (pub_mw, _) = st.step(
-                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, None, true, 6 * T,
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, None, false, true,
+                6 * T,
             );
             eqs!(pub_mw => Some(max_mw));
         }
@@ -2818,21 +2892,23 @@ mod suite {
         let mut live = MAX_MW;
         for i in 1..=16u64 {
             if let Some(b) = st.step(
-                TARGET, live, MAX_MW, 25_000, false, 30_000, LowPower, Some(98_000), false, i * T,
+                TARGET, live, MAX_MW, 25_000, false, 30_000, LowPower, Some(98_000), false, false,
+                i * T,
             ).0 {
                 live = b;
             }
         }
         checks!(live <= 30_000);
         let (upg_pub, upg_fan) = st.step(
-            TARGET, live, MAX_MW, 25_000, false, 0, Performance, Some(98_000), false, 17 * T,
+            TARGET, live, MAX_MW, 25_000, false, 0, Performance, Some(98_000), false, false, 17 * T,
         );
         eqs!(upg_pub => Some(MAX_MW));
         checks!(upg_fan.is_some_and(|f| f.permille == 1000));
         live = MAX_MW;
         /* Next tick sees the real heavy draw (110 W): ceiling reflects 110 W, not 40 W. */
         let (next_pub, _) = st.step(
-            TARGET, live, MAX_MW, 110_000, false, 0, Performance, Some(98_000), false, 18 * T,
+            TARGET, live, MAX_MW, 110_000, false, 0, Performance, Some(98_000), false, false,
+            18 * T,
         );
         let next_mw = ok!(next_pub);
         checks!(st.ceiling_mw() >= 110_000, next_mw >= 66_000);
@@ -2844,21 +2920,24 @@ mod suite {
         let mut live = MAX_MW;
         for i in 1..=20u64 {
             if let Some(b) = st.step(
-                TARGET, live, MAX_MW, 60_000, false, 0, Balanced, Some(100_000), false, i * T,
+                TARGET, live, MAX_MW, 60_000, false, 0, Balanced, Some(100_000), false, false,
+                i * T,
             ).0 {
                 live = b;
             }
         }
         let pre_upg = live;
         if let Some(b) = st.step(
-            TARGET, live, MAX_MW, 60_000, false, 0, Performance, Some(101_000), false, 21 * T,
+            TARGET, live, MAX_MW, 60_000, false, 0, Performance, Some(101_000), false, false,
+            21 * T,
         ).0 {
             live = b;
         }
         eqs!(st.ceiling_mw() => i64::from(MAX_MW));
         for i in 22..=120u64 {
             if let Some(b) = st.step(
-                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, false,
+                i * T,
             ).0 {
                 live = b;
             }
@@ -2872,18 +2951,20 @@ mod suite {
         let mut live = MAX_MW;
         for i in 1..=4u64 {
             let _ = st.step(
-                TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(94_000), false, i * T,
+                TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(94_000), false, false,
+                i * T,
             );
         }
         if let Some(b) = st.step(
-            TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(96_000), false, 5 * T,
+            TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(96_000), false, false, 5 * T,
         ).0 {
             live = b;
         }
         eqs!(st.ceiling_mw() => 40_000);
         for i in 6..=150u64 {
             if let Some(b) = st.step(
-                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, false,
+                i * T,
             ).0 {
                 live = b;
             }
@@ -2893,7 +2974,8 @@ mod suite {
         let mut released = false;
         for i in 151..=160u64 {
             if let Some(b) = st.step(
-                TARGET, live, MAX_MW, live, false, 0, Performance, Some(92_000), false, i * T,
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(92_000), false, false,
+                i * T,
             ).0 {
                 live = b;
                 if live == MAX_MW {

@@ -6088,6 +6088,119 @@ static void apple_sleep_test_t8112_acc_restore(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + 0x000f8), 0x5678ULL);
 }
 
+struct apple_sleep_test_t8103_acc_state {
+	void __iomem *acc[2];
+	u64 acc_boot[2][ARRAY_SIZE(t8103_acc_boot_regs)];
+	bool acc_boot_saved;
+	int cluster_wake_ret[ARRAY_SIZE(t8103_cluster)];
+};
+
+static void apple_sleep_test_t8103_acc_cleanup(void *data)
+{
+	struct apple_sleep_test_t8103_acc_state *st = data;
+
+	memcpy(t8103_sleep.acc, st->acc, sizeof(t8103_sleep.acc));
+	memcpy(t8103_sleep.acc_boot, st->acc_boot, sizeof(t8103_sleep.acc_boot));
+	t8103_sleep.acc_boot_saved = st->acc_boot_saved;
+	memcpy(t8103_sleep.cluster_wake_ret, st->cluster_wake_ret,
+	       sizeof(t8103_sleep.cluster_wake_ret));
+}
+
+/*
+ * T8103 deep sleep powers off E/P clusters and resets bootloader-programmed ACC
+ * registers (APSC snooze +0x000f8 BIT(40), cluster CPM/ACC enable +0x240f8, and
+ * APSC sleep p-state +0x50210/+0x50218). Verify save/restore covers the full
+ * T8103_ACC_LEN span, restores both clusters once, skips any cluster whose wake
+ * poll failed, and tolerates unmapped ACC pointers.
+ */
+static void apple_sleep_test_t8103_acc_boot_restore(struct kunit *test)
+{
+	static const u64 boot_vals[2][ARRAY_SIZE(t8103_acc_boot_regs)] = {
+		{ 0x3177000000000000ULL, 0x000000000d000000ULL, 1ULL, 0x0000010001900000ULL },
+		{ 0x3e7a000000000000ULL, 0x0000000018020202ULL, 1ULL, 0x0000010001900000ULL },
+	};
+	struct apple_sleep_test_t8103_acc_state *st;
+	u8 *fake_acc[2];
+	unsigned int c, i;
+
+	for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+		KUNIT_ASSERT_LE(test, (size_t)t8103_acc_boot_regs[i] + sizeof(u64),
+				(size_t)T8103_ACC_LEN);
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	memcpy(st->acc, t8103_sleep.acc, sizeof(t8103_sleep.acc));
+	memcpy(st->acc_boot, t8103_sleep.acc_boot, sizeof(t8103_sleep.acc_boot));
+	st->acc_boot_saved = t8103_sleep.acc_boot_saved;
+	memcpy(st->cluster_wake_ret, t8103_sleep.cluster_wake_ret,
+	       sizeof(t8103_sleep.cluster_wake_ret));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_t8103_acc_cleanup, st), 0);
+
+	for (c = 0; c < 2; c++) {
+		fake_acc[c] = kunit_kzalloc(test, T8103_ACC_LEN, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, fake_acc[c]);
+		t8103_sleep.acc[c] = (void __iomem __force *)fake_acc[c];
+		t8103_sleep.cluster_wake_ret[c] = 0;
+		for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+			*(u64 *)(fake_acc[c] + t8103_acc_boot_regs[i]) = boot_vals[c][i];
+	}
+
+	t8103_acc_boot_save(&t8103_sleep);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep.acc_boot_saved);
+
+	/* Simulate hardware reset wiping APSC sleep entry, cluster enable, and snooze BIT(40). */
+	for (c = 0; c < 2; c++) {
+		*(u64 *)(fake_acc[c] + T8103_ACC_APSC_SLEEP_LO) = 0;
+		*(u64 *)(fake_acc[c] + T8103_ACC_APSC_SLEEP_HI) = 0;
+		*(u64 *)(fake_acc[c] + T8103_ACC_CLUSTER_EN) = 0;
+		*(u64 *)(fake_acc[c] + T8103_ACC_APSC_SNOOZE) = 0x0000000001900000ULL;
+	}
+
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.acc_boot_saved);
+	for (c = 0; c < 2; c++)
+		for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+			KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[c] + t8103_acc_boot_regs[i]),
+					boot_vals[c][i]);
+
+	/* Second restore without a fresh save must be a no-op. */
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = 0x1234ULL;
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE), 0x1234ULL);
+
+	/* If P-cluster wake poll failed, restore E only and skip P writes. */
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = boot_vals[1][3];
+	t8103_acc_boot_save(&t8103_sleep);
+	*(u64 *)(fake_acc[0] + T8103_ACC_APSC_SNOOZE) = 0x0000000001900000ULL;
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = 0x5678ULL;
+	t8103_sleep.cluster_wake_ret[0] = 0;
+	t8103_sleep.cluster_wake_ret[1] = -ETIMEDOUT;
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[0] + T8103_ACC_APSC_SNOOZE), boot_vals[0][3]);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE), 0x5678ULL);
+
+	/* If E-cluster wake poll failed, restore P only and skip E writes. */
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = boot_vals[1][3];
+	t8103_acc_boot_save(&t8103_sleep);
+	*(u64 *)(fake_acc[0] + T8103_ACC_APSC_SNOOZE) = 0x9abcULL;
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = 0x0000000001900000ULL;
+	t8103_sleep.cluster_wake_ret[0] = -ETIMEDOUT;
+	t8103_sleep.cluster_wake_ret[1] = 0;
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[0] + T8103_ACC_APSC_SNOOZE), 0x9abcULL);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE), boot_vals[1][3]);
+
+	/* NULL acc[0] is tolerated while acc[1] is still saved and restored. */
+	t8103_sleep.cluster_wake_ret[0] = 0;
+	t8103_sleep.acc[0] = NULL;
+	t8103_acc_boot_save(&t8103_sleep);
+	*(u64 *)(fake_acc[1] + T8103_ACC_CLUSTER_EN) = 0;
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + T8103_ACC_CLUSTER_EN), 1ULL);
+}
+
 static int apple_sleep_test_entry_ok(struct apple_sleep *s)
 {
 	return 0;
@@ -6661,6 +6774,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 #endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8112_acc_restore),
+	KUNIT_CASE(apple_sleep_test_t8103_acc_boot_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_t6020_ans),
 	KUNIT_CASE(apple_sleep_test_t8103_pmp_stopped),

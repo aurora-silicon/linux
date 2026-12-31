@@ -784,7 +784,7 @@ mod suite {
         let (mut s1t, mut s1f) = (kbuf!(ts, 0x3c), kbuf!(fsz, 0xc3));
         let (mut ft, mut ff) = (kbuf!(ts), kbuf!(fsz));
         let mut p1 = uapi::drm_aurora_pkt_render {
-            vdm_ctrl_stream_base: 0x2200_0000, isp_scissor_base: 0x2201_0000,
+            vdm_ctrl_stream_base: 0x10_2200_0000, isp_scissor_base: 0x2201_0000,
             isp_dbias_base: 0x2202_0000, isp_oclqry_base: 0x2203_0000,
             depth_clear_value: 0x3f80_0000, isp_bgobjvals: 0x1234_5678,
             sampler_heap: 0x2300_0000, sampler_count: 7, ..pkt

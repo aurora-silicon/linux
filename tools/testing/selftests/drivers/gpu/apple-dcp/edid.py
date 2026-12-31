@@ -331,6 +331,11 @@ static void repeated_announcements(void)
     assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,native_class));
     usbc=prepare(5,0,name,"AppleDCPDP2HDMI"); /* M5 Pro USB-C to HDMI: unit 0 */
     assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,"AppleDCPDP2HDMI"));
+    usbc=prepare(21,0,name,"DCPDPService"); /* M4 Pro USB-C to HDMI dock: unit 0 */
+    assert(usbc);afk_service_discard(usbc);
+    assert(!prepare(21,1,name,"DCPDPService"));
+    assert(!prepare(21,21,name,"DCPDPService"));
+    assert(!prepare(0,0,name,"DCPDPService"));
     /* A DP2X tunnel provider on the V2 endpoint uses unit zero. */
     assert(!prepare(1,0,name,"DCPDP2XService"));
     d.dptx_tunnel=true;
@@ -872,13 +877,16 @@ int main(void)
         dcpavserv_teardown(&s);
         assert(!hdr_bound && !s.users);
     }
-    /* Firmware 27 T6050 PS190 AV service binds HDR metadata on EP 0x2a with unit 0. */
+    /* Firmware 27 PS190 and DCPDPService AV services bind HDR metadata on EP 0x2a with unit 0. */
     av.endpoint=0x2a; d.hw.iomfb_method_profile=0; s.enabled=true;
-    assert(!dcpavserv_prepare(&s, name, "AppleDCPPS190", 0));
-    dcpavserv_init(&s, name, "AppleDCPPS190", 0);
-    assert(hdr_bound == &s && s.users == 2);
-    dcpavserv_teardown(&s);
-    assert(!hdr_bound && !s.users);
+    const char *v2a_unit0_classes[] = {"AppleDCPPS190", "DCPDPService"};
+    for (size_t i = 0; i < sizeof(v2a_unit0_classes) / sizeof(v2a_unit0_classes[0]); i++) {
+        assert(!dcpavserv_prepare(&s, name, v2a_unit0_classes[i], 0));
+        dcpavserv_init(&s, name, v2a_unit0_classes[i], 0);
+        assert(hdr_bound == &s && s.users == 2);
+        dcpavserv_teardown(&s);
+        assert(!hdr_bound && !s.users);
+    }
     av.wire_v2=false; av.endpoint=0x28; d.hw.iomfb_method_profile=0;
     d.dcpavserv.enabled=false; assert(!dcpavserv_prepare(&s,name,NULL,0));
     assert(dcpavserv_prepare(&s,name,class,1)==-ENODEV);

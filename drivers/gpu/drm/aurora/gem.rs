@@ -2651,4 +2651,12 @@ mod admission_tests {
             .and_then(|v| v.parse::<u64>().ok());
         assert_eq!(rf, Some(2));
     }
+
+    #[test]
+    fn test_aurora_bo_disables_dumb_buffers_keeps_prime_import() {
+        use kernel::drm::driver::AllocImpl as _;
+
+        assert!(!AuroraBo::ALLOC_OPS.has_dumb_create());
+        assert!(AuroraBo::ALLOC_OPS.has_prime_import_sg_table());
+    }
 }

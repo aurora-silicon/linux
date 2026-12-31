@@ -1612,6 +1612,7 @@ impl AuroraFile {
          * master of an active KMS display (a compositor that opens the render node). */
         if args.flags != 0
             || args.priority >= uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_REALTIME
+            || !crate::ring::valid_usc_exec_base(reg.spec, args.usc_exec_base)
         {
             return Err(EINVAL);
         }

@@ -451,47 +451,29 @@ APPLE_SMC_TYPE_OPS(s8)
 struct device;
 
 /*
- * Hotspot fan-assistance thresholds read from the machine's SMC hwmon device
- * tree node (macsmc_soc_die active trip temperature, hysteresis-derived
- * release temperature, and minimum hold time).
- */
-struct macsmc_hwmon_fan_assist {
-	int trigger_mc;
-	int release_mc;
-	unsigned int hold_ms;
-};
-
-/*
  * The SMC hwmon cell's fan control for a kernel thermal policy (a GPU
  * governor): see drivers/hwmon/macsmc-hwmon.c.
  */
 #if IS_REACHABLE(CONFIG_SENSORS_MACSMC_HWMON)
 int macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
 			      unsigned int min_step_rpm);
-int macsmc_hwmon_fans_request_manual(struct device *dev, unsigned int permille,
-				     unsigned int min_step_rpm);
-bool macsmc_hwmon_hotspot_assist_available(void);
-int macsmc_hwmon_hotspot_assist_policy(struct device *dev,
-				       struct macsmc_hwmon_fan_assist *policy);
+bool macsmc_hwmon_fans_managed(struct device *dev);
+void macsmc_hwmon_fans_set_target_offset(struct device *dev, unsigned int offset_mc);
 #else
 static inline int macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
 					    unsigned int min_step_rpm)
 {
 	return -ENODEV;
 }
-static inline int macsmc_hwmon_fans_request_manual(struct device *dev, unsigned int permille,
-						   unsigned int min_step_rpm)
-{
-	return -ENODEV;
-}
-static inline bool macsmc_hwmon_hotspot_assist_available(void)
+
+static inline bool macsmc_hwmon_fans_managed(struct device *dev)
 {
 	return false;
 }
-static inline int macsmc_hwmon_hotspot_assist_policy(struct device *dev,
-						     struct macsmc_hwmon_fan_assist *policy)
+
+static inline void macsmc_hwmon_fans_set_target_offset(struct device *dev,
+						       unsigned int offset_mc)
 {
-	return -ENODEV;
 }
 #endif
 

@@ -58,8 +58,8 @@ mod suite {
     #[test]
     fn test_sksm_ring_ptes() {
         let (single, g17p) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x8140)));
-        eqs!(fw::sksm_ring_ptes(single) => (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW),
-            fw::sksm_work_ring_pte(single) => uat::PTE_FW_SHARED_RW,
+        eqs!(fw::sksm_ring_ptes(single) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW),
+            fw::sksm_work_ring_pte(single) => uat::PTE_FW_CACHED_RW,
             fw::render_queue_pte(single, 0) => uat::PTE_FW_SHARED_RW,
             fw::sksm_ring_ptes(g17p) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW),
             fw::sksm_work_ring_pte(g17p) => uat::PTE_FW_CACHED_RW);

@@ -710,7 +710,30 @@ static void isp_test_t6050_capture_modes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, (struct coord){ 2560, 1440 }), 0U);
 }
 
+static void isp_test_t8103_capture_controls(struct kunit *test)
+{
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &apple_isp_hw_t8103;
+	KUNIT_EXPECT_TRUE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_sharpness(isp));
+
+	/* Unflagged legacy SoCs stay untouched until hardware-verified. */
+	isp->hw = &apple_isp_hw_t6000;
+	KUNIT_EXPECT_FALSE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
+
+	isp->hw = &apple_isp_hw_t8112;
+	KUNIT_EXPECT_FALSE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
+}
+
 static struct kunit_case isp_hw_test_cases[] = {
+	KUNIT_CASE(isp_test_t8103_capture_controls),
 	KUNIT_CASE(isp_test_t6050_capture_modes),
 	KUNIT_CASE(isp_test_firmware_lifetime),
 	KUNIT_CASE(isp_test_sensor_sysfs),

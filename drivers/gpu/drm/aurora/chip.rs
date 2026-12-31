@@ -45,11 +45,20 @@ pub(crate) const MAX_OPPS: usize = 32;
 /// `MAX_VM_COMPUTE_PIPES` (g16/hw.rs); a chip may allow fewer (`ChipSpec::vm_compute_pipes`).
 pub(crate) const CLASSIC_VM_COMPUTE_PIPES: usize = 2;
 
-const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
-const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
+pub(crate) const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
+pub(crate) const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const VM_END_39BIT: u64 = 0x0000_006f_ffff_8000;
+#[cfg(not(CONFIG_KUNIT = "y"))]
 const VM_END_39BIT: u64 = 0x0000_006f_ffff_8000;
 const VM_KERNEL_MIN_DEFAULT: u64 = 0x0000_0002_0000_0000;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const TTB1_BASE_42BIT: u64 = 0xffff_fc00_0000_0000;
+#[cfg(not(CONFIG_KUNIT = "y"))]
 const TTB1_BASE_42BIT: u64 = 0xffff_fc00_0000_0000;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
+#[cfg(not(CONFIG_KUNIT = "y"))]
 const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
 const HOST_VA_42BIT: u64 = 0xffff_fc20_0000_0000;
 const HOST_VA_39BIT: u64 = 0xffff_ffa0_0000_0000;

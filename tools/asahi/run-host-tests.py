@@ -129,6 +129,17 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    'drm-feature-bits-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('aurora-bit33-collision', 'asahi-enum-macro-collision',
+                       'out-of-range', 'nonsingle-bit'), []),
+    'asahi-legacy-cooling-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-cooling-unregister',
+                                   'gate-stats-on-export',
+                                   'ignore-cooling-in-ceiling',
+                                   'allow-nonmonotonic-table',
+                                   'drop-idle-decay',
+                                   'round-up-power-to-state',
+                                   'clobber-sample-owner'), out()),
     'agx-coexistence-tests.py': [([], PASS)],
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
@@ -1021,7 +1032,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
                                    'ignore-sram-keep', 'read-u64', 'skip-suspend-health',
                                    'skip-noreply-poll', 'skip-noreply-room',
-                                   'drop-resume-error-latch'), []),
+                                   'drop-resume-error-latch',
+                                   'drop-fast-die-recv-ack', 'wrong-fast-die-ack-opc',
+                                   'drop-fast-die-polled-ack'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
@@ -1572,6 +1585,8 @@ ASAHI_TESTS = {
                                    'skip-tiling-prefix', 'skip-compute-resolve',
                                    'skip-eagain-fallback', 'skip-sibling-merge',
                                    'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
+    'g17-m5-fan-boost-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-budget-release-pending',), out()),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
                                    'drop-publish-retry'), out()),
@@ -1700,14 +1715,6 @@ ASAHI_TESTS = {
     'isp-preview-flow-tests.py': [([], PASS)],
     'isp-preview-tests.py': [([], PASS)],
     'isp-tests.py': [(['--suite', suite] + out(), PASS) for suite in ['session', 'buffers', 'receive', 'returns', 'queue']] + [(['--suite', suite, '--control', control] + out(), KILL) for suite, controls in [('session', ['send', 'overwrite', 'stop', 'reset']), ('buffers', ['rollback']), ('receive', ['drain']), ('returns', ['address', 'pool', 'duplicate', 'snapshot']), ('queue', ['queue-error'])] for control in controls],
-    'm5-hotspot-fans-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-fans'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-siblings'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-hotspot'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-trip'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-settable'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-provider-check'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-budget-release-pending'], KILL)],
     'mt7932-association-events-tests.py': [(out(), PASS)],
     'mt7932-connect-result-tests.py': [(out('--output'), PASS)],
     'mt7932-owe-retry-tests.py': [(out(), PASS)],
@@ -1861,7 +1868,9 @@ ASAHI_TESTS = {
                                    'drop-sleep-tested', 'drop-pcie-axi2af', 'drop-pmp-dart-dapf'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8103-j313-thermal-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
+        + mutations('--mutation', ('drop-cooling-cells', 'drop-gpu-cooling-cells',
+                                   'drop-gpu-map', 'wrong-gpu-weight',
+                                   'drop-sensor-cells',
                                    'wrong-sensor-index', 'drop-sustainable-power',
                                    'drop-integral-tc', 'wrong-polling-delay',
                                    'wrong-polling-delay-passive', 'wrong-e-cap',
