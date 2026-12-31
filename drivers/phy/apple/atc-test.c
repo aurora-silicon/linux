@@ -165,6 +165,9 @@ static void atcphy_test_usb3_validate_device(struct kunit *test)
 	atcphy->hw = &atcphy_hw_t8103;
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), -EOPNOTSUPP);
+	atcphy->hw = &atcphy_hw_t8142;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), -EOPNOTSUPP);
 	atcphy->hw = &atcphy_hw_t6030;
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), 0);
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_DP, 0, NULL), -EOPNOTSUPP);
@@ -2446,6 +2449,68 @@ static void atcphy_test_idle_power_off_dt(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t6030, NULL, true));
 }
 
+/*
+ * An M5 port whose host stops and whose controller comes back as a device, as
+ * at a data role swap. Parking the host's PIPE holds the USB3 PHY in reset and
+ * only the host sequence releases it, so the device role must leave the PIPE
+ * parked and run on USB2. The next host gets SuperSpeed back.
+ */
+static void atcphy_test_t8142_device_role(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	struct atcphy_test_election *election;
+	void __iomem *pipe;
+	u32 mux, native;
+
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy_set_drvdata(phy, atcphy);
+	election = kunit_kzalloc(test, sizeof(*election), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, election);
+	test->priv = election;
+	kunit_activate_static_stub(test, atcphy_pipehandler_lock, atcphy_test_lock);
+	kunit_activate_static_stub(test, atcphy_configure_pipehandler_usb3_host_t8122,
+				   atcphy_test_bist);
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_lanes);
+	atcphy_test_fake_regs(test, atcphy);
+	pipe = atcphy->regs.pipehandler;
+	atcphy->hw = &atcphy_hw_t8142;
+	atcphy->ss_tunables = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+
+	KUNIT_ASSERT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_HOST, 0), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, true), 0);
+	native = readl(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE);
+	KUNIT_ASSERT_NE(test, native & (u32)PIPEHANDLER_NATIVE_RESET, 0U);
+
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_DEVICE, 0), 0);
+	mux = readl(pipe + PIPEHANDLER_MUX_CTRL);
+	native = readl(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE);
+	KUNIT_EXPECT_FALSE_MSG(test,
+			       FIELD_GET(PIPEHANDLER_MUX_CTRL_DATA_T8142, mux) ==
+			       PIPEHANDLER_MUX_CTRL_DATA_USB3 &&
+			       (native & PIPEHANDLER_NATIVE_RESET),
+			       "device role on a USB3 PHY held in reset");
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB2);
+	KUNIT_EXPECT_EQ(test, atcphy->typec_mode, APPLE_ATCPHY_MODE_USB3);
+
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_HOST, 0), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+
+	/* Another Mac on a Thunderbolt cable: the router keeps the lanes. */
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, true), 0);
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB4;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_DEVICE, 0), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB4);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+}
+
 static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8103_usb3_machine_scope),
 	KUNIT_CASE(atcphy_test_idle_power_off_dt),
@@ -2454,6 +2519,7 @@ static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_target_mode_t8132),
 	KUNIT_CASE(atcphy_test_t8132_device_role_usb2),
 	KUNIT_CASE(atcphy_test_usb3_validate_device),
+	KUNIT_CASE(atcphy_test_t8142_device_role),
 	KUNIT_CASE(atcphy_test_target_mode_t8132_cio),
 	KUNIT_CASE(atcphy_test_noop_same_mode),
 	KUNIT_CASE(atcphy_test_noop_needs_work),

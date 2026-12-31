@@ -10728,6 +10728,7 @@ static const struct atcphy_hw atcphy_hw_t8140 = {
 static const struct atcphy_hw atcphy_hw_t8142 = {
 	.configure_post_tunable = atcphy_configure_post_tunable_all_modes,
 	.gen = ATCPHY_GENERATION_T8122,
+	.no_ss_device = true,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
 	.pipe_mux_clk = PIPEHANDLER_MUX_CTRL_CLK_T8142,
