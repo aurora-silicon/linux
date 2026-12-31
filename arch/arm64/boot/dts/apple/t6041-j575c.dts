@@ -1095,7 +1095,16 @@
 	 * (it has no F0Md/F1Md and no Ftst unlock key). It accepts a manual
 	 * speed for both fans from userspace and returns them to firmware
 	 * control when the request is dropped.
+	 *
+	 * The SMC does not raise a fan in manual mode, so watch TCMz (hottest
+	 * CPU die sensor) meanwhile. The 100 C limit and 10 C hysteresis match
+	 * the M4 Max MacBook Pros. Their four GPU keys are left out: nobody has
+	 * read them on this Mac yet.
 	 */
+	apple,fan-guard-keys = "TCMz";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
 	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
