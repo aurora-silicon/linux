@@ -205,7 +205,7 @@ static int macsmc_restart(struct sys_off_data *data)
 		 * down and stayed down is out of its reach.
 		 */
 		mdelay(reboot->smc_restart_first ? 3000 : 100);
-		WARN_ONCE(1, "Unable to restart system\n");
+		dev_err(reboot->dev, "SMC restart accepted but system is still running\n");
 	}
 
 	return NOTIFY_OK;
