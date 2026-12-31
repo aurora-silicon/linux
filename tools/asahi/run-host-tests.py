@@ -876,7 +876,11 @@ ASAHI_TESTS = {
                                    'unlocked-recovery-reset', 'resume-mmio-guard',
                                    'rom-present-guard', 's2idle-window-reset',
                                    'high-window-rom-boot', 'high-window-live-keep',
-                                   'high-window-rom-irq-guard', 'unquiesce-pending',
+                                   'hibernation-rebind', 'hibernation-unknown',
+                                   'high-window-rom-irq-guard',
+                                   'hibernation-live-firmware', 'sleep-live-firmware',
+                                   'blocked-suspend', 'blocked-resume',
+                                   'unquiesce-pending',
                                    'deep-sleep-msi-wake'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'bcm4377-suspend-notifier-tests.py': [([], PASS)]

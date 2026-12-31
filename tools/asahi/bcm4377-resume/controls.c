@@ -536,12 +536,101 @@ int main(int argc,char **argv) {
 		recover(&b);
 		assert(reset_count == 2 && rebind_count == 1);
 		break;
+	case 72: {
+		bool ready;
+
+		/* After hibernation, live firmware is another kernel's: interrupts stay blocked. */
+		b.dma_window_base = 1ULL << 40;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(bcm4377_check_sleep_rom(&b, true, &ready) == -EBUSY);
+		assert(!ready && b.irq_blocked && !flr_count);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		/* Back in its boot ROM, it may raise them. */
+		rom_stage = 0;
+		rom_rti = 0;
+		assert(!bcm4377_check_sleep_rom(&b, true, &ready));
+		assert(ready && !b.irq_blocked);
+		break;
+	}
+	case 73:
+		/* A sleep after that keeps firmware that isn't ours blocked. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		b.needs_reset = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(bcm4377_resume(&dev) == -EBUSY);
+		assert(b.irq_blocked && b.needs_reset && !b.rom_ready);
+		assert(!b.power_lost_work.queued && !flr_count && !unquiesces && !hci_resumes);
+		break;
+	case 74:
+		/* Its windows kept: sleep and wake don't touch it, and don't fail. */
+		b.dma_window_base = 1ULL << 40;
+		b.irq_blocked = true;
+		b.needs_reset = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(!bcm4377_suspend(&dev));
+		assert(!b.quiesced && !quiesces && !b.wake_armed);
+		assert(!bcm4377_resume(&dev));
+		assert(b.irq_blocked && b.needs_reset && !b.quiesced);
+		assert(!unquiesces && !hci_resumes && !flr_count && !b.power_lost_work.queued);
+		break;
+	case 75:
+		/* Our own firmware, quiesced, whose windows came back only at the next sleep. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		assert(b.quiesced && quiesces == 1);
+		b.irq_blocked = true;
+		assert(!bcm4377_resume(&dev));
+		assert(b.quiesced && !unquiesces && !hci_resumes);
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.irq_blocked && !b.quiesced && unquiesces == 1 && hci_resumes == 1);
+		break;
+	case 76:
+		/* A restore onto live firmware: the radio stays bound and blocked, not rebound. */
+		b.dma_window_base = 1ULL << 40;
+		rom_stage = 2;
+		rom_rti = 2;
+		restored_cold = 1;
+		assert(!bcm4377_restore(&dev) && endpoint_result == -EBUSY);
+		assert(b.irq_blocked && b.needs_reset && !b.rom_ready);
+		assert(!b.power_lost_work.queued && !flr_count);
+		/* Restored by the kernel that wrote the image: no boot, no boot ROM. */
+		restored_cold = 0;
+		endpoint_result = 0;
+		assert(!bcm4377_restore(&dev) && endpoint_result == -EBUSY);
+		assert(b.irq_blocked && b.needs_reset && !b.rom_ready);
+		assert(!b.power_lost_work.queued && !flr_count);
+		break;
+	case 77:
+		/* Back in its boot ROM after a boot, also if the boot is not certain. */
+		b.dma_window_base = 1ULL << 40;
+		rom_stage = 0;
+		rom_rti = 0;
+		restored_cold = -ENODATA;
+		assert(!bcm4377_restore(&dev) && !endpoint_result);
+		assert(b.rom_ready && b.power_lost_work.queued && !b.irq_blocked);
+		break;
+	case 78:
+		/* Other radios start over with a new probe. */
+		restored_cold = 1;
+		assert(!bcm4377_restore(&dev) && !endpoint_result);
+		assert(!b.power_lost_work.queued);
+		break;
  default:abort();
  }
 	if ((control >= 3 && control <= 6) || control == 27 || control == 32 ||
 	    control == 44 || control == 45 ||
 	    (control >= 48 && control <= 50) || control == 57 ||
-	    control == 71)
+	    control == 71 || control == 78)
 		assert(rebind_count == 1);
 	else
 		assert(!rebind_count);

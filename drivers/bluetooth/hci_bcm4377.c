@@ -1420,6 +1420,15 @@ static irqreturn_t bcm4377_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * A high-window radio that was not back in its boot ROM after a resume can't be
+ * reset. Whatever runs there isn't ours: leave it alone until it is in its boot ROM.
+ */
+static bool bcm4377_radio_blocked(struct bcm4377_data *bcm4377)
+{
+	return bcm4377->dma_window_base && READ_ONCE(bcm4377->irq_blocked);
+}
+
 static int bcm4377_enqueue(struct bcm4377_data *bcm4377,
 			   struct bcm4377_transfer_ring *ring, void *data,
 			   size_t len, bool wait)
@@ -1445,6 +1454,12 @@ static int bcm4377_enqueue(struct bcm4377_data *bcm4377,
 		return -EINVAL;
 	if (ring->virtual)
 		return -EINVAL;
+	/*
+	 * While a high-window radio's interrupts are blocked there may be no
+	 * link, or firmware that isn't ours: don't ring its doorbells.
+	 */
+	if (bcm4377_radio_blocked(bcm4377))
+		return -ENODEV;
 
 	spin_lock_irqsave(&ring->lock, flags);
 
@@ -3986,6 +4001,8 @@ static void bcm4377_sleep_finish(struct device *dev)
 
 static int bcm4377_resume(struct device *dev);
 static int bcm4377_prepare_sleep_boot(struct bcm4377_data *bcm4377, bool pci_locked);
+static int bcm4377_check_sleep_rom(struct bcm4377_data *bcm4377, bool require_rom,
+				   bool *ready);
 
 /*
  * After a sleep that took the function's power. First verify/reset the boot ROM
@@ -4106,6 +4123,13 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 	/* A retry or power-off queued before this fence must finish before PCI quiesces. */
 	flush_work(&bcm4377->hdev->power_on);
 	flush_delayed_work(&bcm4377->hdev->power_off);
+	if (bcm4377_radio_blocked(bcm4377)) {
+		bcm4377->resume_powered = false;
+		ret = apple_radio_sleep_endpoint_suspended(dev);
+		if (ret)
+			bcm4377_resume(dev);
+		return ret;
+	}
 	bcm4377->resume_powered = bcm4377_resume_recovery_allowed(bcm4377->hdev);
 	/* With wakeup allowed this programs the event filter and scan. */
 	ret = hci_suspend_dev(bcm4377->hdev);
@@ -4214,7 +4238,38 @@ static int bcm4377_restore(struct device *dev)
 	/* The firmware's rings are not the image's: reset at the close. */
 	bcm4377->needs_reset = true;
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+
+	/*
+	 * A high-window radio can't be rebound. After a boot it is in its boot
+	 * ROM, as after a sleep that cut its power: load the firmware again.
+	 */
+	if (bcm4377->dma_window_base) {
+		/* Not known whether there was a boot: the boot ROM check tells. */
+		if (pm_hibernate_restored_cold()) {
+			bool ready = false;
+
+			ret = bcm4377_check_sleep_rom(bcm4377, true, &ready);
+			if (!ret) {
+				bcm4377->rom_ready = true;
+				queue_work(system_freezable_wq, &bcm4377->power_lost_work);
+				bcm4377_resume_recovery_unblock(bcm4377);
+			} else {
+				dev_err(dev, "boot ROM not back after hibernation: %d\n", ret);
+			}
+		} else {
+			dev_err(dev, "restored without a boot: off until its power was cut\n");
+			ret = -EBUSY;
+		}
+		/*
+		 * Without its boot ROM, firmware runs on rings that are not ours,
+		 * for example that of the kernel that loaded the image (-EBUSY).
+		 * Interrupts stay blocked until the radio is back in its boot ROM.
+		 */
+		apple_radio_sleep_endpoint_resumed(dev, ret);
+		return 0;
+	}
 	bcm4377_queue_rebind(bcm4377, "restored from hibernation", false);
+	apple_radio_sleep_endpoint_resumed(dev, 0);
 	return 0;
 }
 
@@ -4303,9 +4358,11 @@ out:
  * high-window controller whose private PCI windows were reset during sleep
  * came back in its boot ROM or kept its firmware live. Unlike low-window
  * controllers, a live high-window radio cannot take an FLR; if firmware still
- * runs, unmask interrupts and stay on the retained path.
+ * runs, unmask interrupts and stay on the retained path. With @require_rom, live
+ * firmware is another kernel's: interrupts stay blocked and this returns -EBUSY.
  */
-static int bcm4377_check_sleep_rom(struct bcm4377_data *bcm4377, bool *ready)
+static int bcm4377_check_sleep_rom(struct bcm4377_data *bcm4377, bool require_rom,
+				   bool *ready)
 {
 	struct pci_dev *pdev = bcm4377->pdev;
 	int irq, ret;
@@ -4317,6 +4374,8 @@ static int bcm4377_check_sleep_rom(struct bcm4377_data *bcm4377, bool *ready)
 		return irq;
 	disable_irq(irq);
 	ret = bcm4377_read_rom_ready(bcm4377, "after window reset", ready);
+	if (!ret && require_rom && !*ready)
+		ret = -EBUSY;
 	if (!ret)
 		WRITE_ONCE(bcm4377->irq_blocked, false);
 	enable_irq(irq);
@@ -4405,7 +4464,8 @@ static int bcm4377_resume(struct device *dev)
 	if (windows_reset) {
 		bool ready = false;
 
-		ret = bcm4377_check_sleep_rom(bcm4377, &ready);
+		/* With a reset due, live firmware is not ours: see bcm4377_restore(). */
+		ret = bcm4377_check_sleep_rom(bcm4377, bcm4377->needs_reset, &ready);
 		if (ret) {
 			bcm4377->quiesced = false;
 			bcm4377->hci_quiesced = false;
@@ -4431,6 +4491,19 @@ static int bcm4377_resume(struct device *dev)
 			apple_radio_sleep_endpoint_resumed(dev, 0);
 			return 0;
 		}
+	}
+
+	if (bcm4377_radio_blocked(bcm4377)) {
+		/* Keep ->quiesced: our own firmware may still wait for UNQUIESCE. */
+		WRITE_ONCE(bcm4377->unquiesce_pending, false);
+		bcm4377_sleep_reset_state(bcm4377);
+		bcm4377->resume_powered = false;
+		/*
+		 * Not an error of this sleep: the radio was off before it. An error
+		 * here makes apple_pcie_radio_complete() panic.
+		 */
+		apple_radio_sleep_endpoint_resumed(dev, 0);
+		return 0;
 	}
 
 	if (!bcm4377_mmio_ready(pdev)) {
