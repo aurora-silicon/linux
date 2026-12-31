@@ -5,9 +5,10 @@
  * AOP's audio services. The card waits for its CPU component, the AOP audio
  * node, which exists once the board enables the AOP.
  *
- * The speaker is described but stays off: the ADT's audio-speaker stream has
- * no RX (sense) slot, and macaudio admits the speaker only once a protection
- * owner for a speaker without sense exists for these machines.
+ * The speaker is described with no RX (sense) slot on the ADT's audio-speaker
+ * stream. Whether it stays off or runs under sense-less speaker protection
+ * depends on the board's card compatible (Mac Studio boards stay off; J873s
+ * uses apple,j873-macaudio with a protection lease).
  *
  * The board sets the card's compatible and model.
  *

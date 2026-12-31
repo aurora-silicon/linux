@@ -16,6 +16,8 @@ enum {
 	T6050_CLK1, T6050_AFR_CLK, T6050_MEDIA_CLK, T6050_PERF,
 	T6050_MEDIA_PERF, T6050_TABLE0, T6050_TABLE1, T6050_MEDIA_TABLE,
 	T6050_REGIONS,
+	T6050_PS0_DIE1 = T6050_REGIONS,
+	T6050_MAX_REGIONS,
 };
 
 /* The most power words apple,entry-off-domains may name */
@@ -85,6 +87,8 @@ struct t6050_ops {
 #define T6050_EARLY_SEQ_US		5000
 #define T6050_EARLY_SEQ1_DONE		0x1aU
 #define T6050_EARLY_SEQ2_DONE		0x1c01aU
+
+#define T6050_CLUSTERS_PER_DIE 3
 
 /* Dynamic runtime power-down of offlined secondary CPU clusters */
 #define T6050_ACC_DVFS_CMD		0x20
@@ -174,8 +178,8 @@ struct t6050_cluster_rt {
 };
 
 struct apple_sleep_region_state {
-	void __iomem *base[T6050_REGIONS];
-	struct resource resource[T6050_REGIONS];
+	void __iomem *base[T6050_MAX_REGIONS];
+	struct resource resource[T6050_MAX_REGIONS];
 	u32 cluster_saved[5], complex_observed, complex_request;
 	u32 rails[6], floor[5], floor_changed;
 	u64 ptd_saved;
@@ -230,9 +234,9 @@ struct apple_sleep_region_state {
 	u32 pmc154[2];
 	u8 pmu_rd[16];
 	int after_ans_ret[4];
-	u16 disp_children_lowered[5];
+	u16 disp_children_lowered[SLEEP_DISPLAYS_MAX];
 	/* Each display child's word as it read before the stop lowered it */
-	u32 disp_child_saved[5][16];
+	u32 disp_child_saved[SLEEP_DISPLAYS_MAX][16];
 	u32 mcc_cycle[2][10];
 	void __iomem *spmi_bus[T6050_SPMI_BUSES];
 	/* nub-spmi0's controller: its driver's lock is held through a returning PMU exchange */
@@ -298,7 +302,7 @@ struct apple_sleep_region_state {
 	u8 pmu_wake_rtc_ctl;
 	int pmu_wake_rtc_ret;
 	/* Each cluster's cores that reached their last WFI (t6050_cpu_down()) */
-	atomic_t cpus_down[3];
+	atomic_t cpus_down[2 * T6050_CLUSTERS_PER_DIE];
 	/*
 	 * The secondary clusters taken down first (t6050_clusters_down_first()): the result of the
 	 * cores' wait and of each cluster's sequencer poll, the sequencers' last reads and the
@@ -379,7 +383,7 @@ static int sleep_region_validate(const struct apple_sleep_region_profile *p)
 {
 	unsigned int i, j;
 
-	if (!p || !p->count || p->count > T6050_REGIONS || !p->power.count)
+	if (!p || !p->count || p->count > T6050_MAX_REGIONS || !p->power.count)
 		return -EINVAL;
 	for (i = 0; i < p->count; i++)
 		if (!p->region[i].name || p->region[i].size < sizeof(u32))
@@ -498,7 +502,7 @@ static bool t6050_v27_retained_display_word(struct apple_sleep *s, u32 word)
 
 	if (!apple_sleep_v27_late())
 		return false;
-	for (d = 1; d < s->soc->ndisp; d++)
+	for (d = !s->soc->external_displays_only; d < s->soc->ndisp; d++)
 		for (j = 1; j < 3; j++)
 			if (word == s->soc->ps.disp[d][j])
 				return true;
@@ -633,6 +637,82 @@ static void sleep_region_replay(struct apple_sleep *s)
 #define T6050_PMU_BOOT_STAGE	0xf801
 #define T6050_PMU_BOOT_STAGE_SLEEP	0x50
 
+/*
+ * An SMC event that was read past the last refusal (smc_event_taken). SEP, ANS and the displays'
+ * coprocessors are stopped by then, so only a wake leads back, and the event is no longer in the
+ * SMC's outbox to cause one. The PMU's alarm does: it needs nothing of the SMC, which is idle, and
+ * these SoCs arm it after the timer anyway (.post_timer). T6030, T6031 and T6050 have its
+ * registers at the same addresses.
+ *
+ * The comparator holds whole seconds. 3 more than the one the timer falls in is over 2 s after
+ * the timer, which is also the least t6050_sleep_final_check() lets an alarm have.
+ */
+#define SLEEP_RTC_SOON_SECS	3
+/* A user's alarm this close behind is left alone: put back at the wake, it could be over. */
+#define SLEEP_RTC_NEAR_SECS	2
+
+/* The RTC as the entry read it, from @at on. @ticks: the counter's six bytes and two of 0. */
+static void sleep_rtc_found(struct apple_sleep *s, u64 at, u8 ctl, u8 mask, const u8 *compare,
+			    const u8 *ticks)
+{
+	s->rtc.at = at;
+	s->rtc.ticks = get_unaligned_le64(ticks);
+	s->rtc.ctl = ctl;
+	s->rtc.mask = mask;
+	memcpy(s->rtc.compare, compare, sizeof(s->rtc.compare));
+	s->rtc.read = true;
+}
+
+/*
+ * After the SMC's answer to AP IDLE, for a timer at @timer_at: the alarm that .post_timer arms
+ * (@compare, if @valid), brought forward if an event was taken. The PMU isn't asked again, so
+ * the commit's window has no access it doesn't have in a sleep with a user's alarm.
+ */
+static void sleep_rtc_wake_soon(struct apple_sleep *s, u64 timer_at, u8 *compare, bool *valid)
+{
+	u64 ticks;
+	u32 soon;
+
+	if (!s->smc_event_taken)
+		return;
+	if (!s->rtc.read) {
+		dev_err(s->dev, "the PMU's alarm can't be armed to wake for the SMC's event\n");
+		return;
+	}
+	ticks = s->rtc.ticks + div_u64((timer_at - s->rtc.at) << 16, arch_timer_get_cntfrq());
+	soon = (ticks >> 16) + SLEEP_RTC_SOON_SECS;
+	if (*valid && (s32)(get_unaligned_le32(compare) - soon) <= SLEEP_RTC_NEAR_SECS)
+		return;
+	put_unaligned_le32(soon, compare);
+	*valid = true;
+	s->rtc.ours = true;
+}
+
+/*
+ * At the wake, before any device resumes: the alarm as the RTC's driver left it, so that a
+ * user's later one still comes. Disarmed and its event cleared (by writing it) first.
+ */
+static void sleep_rtc_restore(struct apple_sleep *s,
+			      int (*write)(struct apple_sleep *s, u16 address, const u8 *val,
+					   unsigned int len))
+{
+	u8 off = (s->rtc.ctl & ~T6050_RTC_CTL_ARMED) | T6050_RTC_CTL_FIRED;
+	u8 ctl = s->rtc.ctl & ~T6050_RTC_CTL_FIRED;
+	int ret;
+
+	if (!s->rtc.ours)
+		return;
+	s->rtc.ours = false;
+	ret = write(s, T6050_RTC_CTL, &off, 1);
+	if (!ret)
+		ret = write(s, T6050_RTC_COMPARE, s->rtc.compare, sizeof(s->rtc.compare));
+	if (!ret)
+		ret = write(s, T6050_RTC_MASK, &s->rtc.mask, 1);
+	if (!ret)
+		ret = write(s, T6050_RTC_CTL, &ctl, 1);
+	if (ret)
+		dev_warn(s->dev, "the RTC's alarm not put back after the wake: %d\n", ret);
+}
 
 /*
  * A PMU command on nub-spmi0 by hand: status, the interrupt mask (the sleep's without its done
@@ -739,6 +819,7 @@ static int t6050_sleep_pmu_xfer(struct apple_sleep *s, u8 opcode, u16 address,
 {
 	u8 command;
 
+	KUNIT_STATIC_STUB_REDIRECT(t6050_sleep_pmu_xfer, s, opcode, address, wr, rd, len);
 	if (!len || len > 8 || (!!wr == !!rd))
 		return -EINVAL;
 	command = opcode | (len - 1);
@@ -753,25 +834,43 @@ static int t6050_sleep_pmu_xfer(struct apple_sleep *s, u8 opcode, u16 address,
 					 len);
 }
 
+/* The PMU's RTC alarm can fire: enabled, and its interrupt not masked. */
+static bool t6050_rtc_alarm_armed(u8 control, u8 mask)
+{
+	return (control & T6050_RTC_CTL_ARMED) && !(mask & BIT(0));
+}
+
+static int t6050_sleep_pmu_write(struct apple_sleep *s, u16 address, const u8 *val,
+				 unsigned int len)
+{
+	return t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_WRITEL, address, val, NULL, len);
+}
+
 /* Before the shared last-stop/enclave boundary: failure must leave ANS running. */
 static int t6050_sleep_check_alarm(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
-	u8 control, mask;
+	u64 at = __arch_counter_get_cntpct();
+	u8 control, mask, ticks[8] = {};
 	int ret;
 
 	r->alarm_valid = false;
+	s->rtc.read = false;
 	ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL, &control, 1);
 	if (!ret)
 		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_MASK, NULL, &mask, 1);
-	/* No armed alarm is no refusal: the SMC's wake sources (lid, keys) do not need it */
-	if (!ret && (!(control & T6050_RTC_CTL_ARMED) || (mask & BIT(0))))
-		return 0;
 	if (!ret)
 		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL,
 					   r->alarm_compare, 4);
-	r->alarm_valid = !ret;
-	return ret;
+	if (!ret)
+		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL,
+					   ticks, 6);
+	if (ret)
+		return ret;
+	sleep_rtc_found(s, at, control, mask, r->alarm_compare, ticks);
+	/* No armed alarm is no refusal: the SMC's wake sources (lid, keys) do not need it */
+	r->alarm_valid = t6050_rtc_alarm_armed(control, mask);
+	return 0;
 }
 
 /* PTD: an entry is read at 16 bytes per entry, written at the update page, 8 bytes per entry */
@@ -868,6 +967,42 @@ static bool t6050_sleep_cpu_valid(u64 mpidr)
 	return (c < 2 && type == 4) || (c == 2 && type == 1);
 }
 
+/* One PMGR bank covers four external display CPUs, front ends and systems. */
+#define T6050_EXTERNAL_DISPLAYS(bank) \
+	{ SLEEP_REGION_WORD(bank, 0x278), SLEEP_REGION_WORD(bank, 0x268), \
+	  SLEEP_REGION_WORD(bank, 0x200) }, \
+	{ SLEEP_REGION_WORD(bank, 0x2e0), SLEEP_REGION_WORD(bank, 0x2d0), \
+	  SLEEP_REGION_WORD(bank, 0x230) }, \
+	{ SLEEP_REGION_WORD(bank, 0x2b0), SLEEP_REGION_WORD(bank, 0x2a0), \
+	  SLEEP_REGION_WORD(bank, 0x220) }, \
+	{ SLEEP_REGION_WORD(bank, 0x2c8), SLEEP_REGION_WORD(bank, 0x2b8), \
+	  SLEEP_REGION_WORD(bank, 0x228) }
+
+/*
+ * The two PMGRs repeat the same three clusters. In the CPU nodes of
+ * t6050-ultra.dtsi Aff1[4] selects the die and Aff2 still names the core type.
+ * Do not inherit the single-die commit or wake sequences.
+ */
+static const struct apple_sleep_soc t6050_ultra_sleep_soc = {
+	.unavailable_reason = "two-die power entry and wake are not qualified",
+	.early_context = true,
+	.check_cpu_inventory = true,
+	.boot_mpidr = 0x040000,
+	.cpu_count = 36,
+	.cpu_die_bit = BIT_ULL(12),
+	.ndisp = 8,
+	.external_displays_only = true,
+	.ps.disp = {
+		T6050_EXTERNAL_DISPLAYS(T6050_PS0),
+		T6050_EXTERNAL_DISPLAYS(T6050_PS0_DIE1),
+	},
+	.cpu_cluster_affinity = 1,
+	.cpu_clusters = 3,
+	.cpu_cores_per_cluster = 6,
+	.cpu_start_stride = 6,
+	.cpu_valid = t6050_sleep_cpu_valid,
+};
+
 /*
  * The complex request the commit writes for the state it finds, from the DT's
  * apple,complex-requests (observed, request) pairs. Any other state refuses the sleep before
@@ -935,7 +1070,7 @@ static int t6050_sleep_cpu_prepare(u64 mpidr)
 
 	/* Only for a kernel running at EL2 with VHE */
 	if (!is_kernel_in_hyp_mode() ||
-	    (read_sysreg(hcr_el2) & (HCR_E2H | HCR_TGE)) != (HCR_E2H | HCR_TGE))
+	    (read_sysreg(hcr_el2) & (HCR_EL2_E2H | HCR_EL2_TGE)) != (HCR_EL2_E2H | HCR_EL2_TGE))
 		return -EOPNOTSUPP;
 	if (!c->changed) {
 		c->saved = read_sysreg_s(M5_C1_6);
@@ -1125,6 +1260,34 @@ static void t6050_sleep_boot_auto(struct apple_sleep *s)
 		r->spmi_runtime_mask = readl(s->spmi + M5_SPMI_IRQ_EN);
 }
 
+static void __iomem *t6050_ioremap(struct device *dev, resource_size_t start,
+				   resource_size_t size)
+{
+	void __iomem *base = ioremap(start, size);
+
+	if (base && devm_add_action_or_reset(dev, apple_sleep_iounmap, (void __force *)base))
+		return NULL;
+	return base;
+}
+
+static void __iomem *t6050_of_iomap(struct device *dev, struct device_node *np, int index)
+{
+	void __iomem *base = of_iomap(np, index);
+
+	if (base && devm_add_action_or_reset(dev, apple_sleep_iounmap, (void __force *)base))
+		return NULL;
+	return base;
+}
+
+static struct platform_device *t6050_find_device(struct device *dev, struct device_node *np)
+{
+	struct platform_device *pdev = of_find_device_by_node(np);
+
+	if (pdev && devm_add_action_or_reset(dev, apple_sleep_put_device, &pdev->dev))
+		return NULL;
+	return pdev;
+}
+
 /* A block an op names: the radio's and the PHY's, an SPMI bus, or one of this node's reg entries */
 static bool t6050_ops_block(struct apple_sleep *s, u32 b)
 {
@@ -1146,7 +1309,7 @@ static bool t6050_ops_block(struct apple_sleep *s, u32 b)
 		of_node_put(bus);
 	} else if (b >= T6050_RBLK_NODE && !of_address_to_resource(np, b - T6050_RBLK_NODE, &res)) {
 		/* Shared with the drivers of those blocks: not claimed */
-		r->rblk[b] = of_iomap(np, b - T6050_RBLK_NODE);
+		r->rblk[b] = t6050_of_iomap(s->dev, np, b - T6050_RBLK_NODE);
 		r->rblk_size[b] = r->rblk[b] ? resource_size(&res) : 0;
 	}
 	return r->rblk[b];
@@ -1447,7 +1610,9 @@ static void __iomem *t6050_radio_block(struct apple_sleep *s, struct device_node
 	if (idx < 0 || of_address_to_resource(np, idx, &res))
 		return NULL;
 	r->rblk_size[blk] = size ?: resource_size(&res);
-	r->rblk[blk] = ioremap(res.start, r->rblk_size[blk]);
+	r->rblk[blk] = t6050_ioremap(s->dev, res.start, r->rblk_size[blk]);
+	if (!r->rblk[blk])
+		r->rblk_size[blk] = 0;
 	return r->rblk[blk];
 }
 
@@ -1476,12 +1641,12 @@ static int t6050_sleep_map_radio(struct apple_sleep *s)
 	/* The four ports' PHY words from phy0, and the PHY's common page below them */
 	if (!of_address_to_resource(np, of_property_match_string(np, "reg-names", "phy0"), &res) &&
 	    (res.start & 0xfffff) == 0x10000) {
-		r->rblk[T6050_RBLK_LANES] = ioremap(res.start, 0x10000);
-		r->rblk_size[T6050_RBLK_LANES] = 0x10000;
-		r->rblk[T6050_RBLK_PHY_CMN] = ioremap(res.start - 0xc000, 0x4000);
-		r->rblk_size[T6050_RBLK_PHY_CMN] = 0x4000;
+		r->rblk[T6050_RBLK_LANES] = t6050_ioremap(s->dev, res.start, 0x10000);
+		r->rblk_size[T6050_RBLK_LANES] = r->rblk[T6050_RBLK_LANES] ? 0x10000 : 0;
+		r->rblk[T6050_RBLK_PHY_CMN] = t6050_ioremap(s->dev, res.start - 0xc000, 0x4000);
+		r->rblk_size[T6050_RBLK_PHY_CMN] = r->rblk[T6050_RBLK_PHY_CMN] ? 0x4000 : 0;
 	}
-	r->radio_host = of_find_device_by_node(np);
+	r->radio_host = t6050_find_device(s->dev, np);
 	port = of_get_next_child(np, NULL);
 	if (port && !of_parse_phandle_with_args(port, "reset-gpios", "#gpio-cells", 0, &args)) {
 		r->n1_perst = args.args[0];
@@ -1490,12 +1655,18 @@ static int t6050_sleep_map_radio(struct apple_sleep *s)
 	of_node_put(port);
 	if (!of_map_iommu_id(np, 0x100, &dart)) {
 		pdev = of_find_device_by_node(dart.np);
-		r->dart[T6050_DART_APCIE0] = of_iomap(dart.np, 0);
-		of_node_put(dart.np);
 		if (!pdev) {
+			of_node_put(dart.np);
 			ret = -EPROBE_DEFER;
 			goto out;
 		}
+		ret = devm_add_action_or_reset(s->dev, apple_sleep_put_device, &pdev->dev);
+		if (ret) {
+			of_node_put(dart.np);
+			goto out;
+		}
+		r->dart[T6050_DART_APCIE0] = t6050_of_iomap(s->dev, dart.np, 0);
+		of_node_put(dart.np);
 		r->radio_dart = pdev;
 	}
 	if (!r->n1_ecam || !r->n1_port || !r->n1_phy || !r->n1_perst)
@@ -1563,8 +1734,8 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 	if (ret)
 		return ret;
 	/*
-	 * Attach the ANE genpd guard before any raw of_iomap()/of_find_device_by_node()
-	 * mappings so an -EPROBE_DEFER unwinds cleanly through devm without leaks.
+	 * Attach the ANE genpd guard early so -EPROBE_DEFER unwinds before
+	 * mapping the remaining register blocks and radio devices.
 	 */
 	ret = t6050_cluster_ane_preinit(s);
 	if (ret)
@@ -1592,7 +1763,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		if (!np)
 			break;
 		/* Shared with the DART driver, so not claimed. */
-		s->region->dart[i] = of_iomap(np, 0);
+		s->region->dart[i] = t6050_of_iomap(s->dev, np, 0);
 		of_node_put(np);
 	}
 	for (i = 0; i < ARRAY_SIZE(s->region->spmi_bus); i++) {
@@ -1601,7 +1772,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		if (!np)
 			break;
 		/* Each has its own driver, or none: not claimed. */
-		s->region->spmi_bus[i] = of_iomap(np, 0);
+		s->region->spmi_bus[i] = t6050_of_iomap(s->dev, np, 0);
 		of_node_put(np);
 	}
 	{
@@ -1615,7 +1786,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		for_each_compatible_node(np, NULL, "apple,t8142-spmi") {
 			if (!own || of_address_to_resource(np, 0, &res) || res.start != own->start)
 				continue;
-			bus = of_find_device_by_node(np);
+			bus = t6050_find_device(s->dev, np);
 			if (bus)
 				s->region->pmu_bus = &bus->dev;
 			of_node_put(np);
@@ -1649,14 +1820,14 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 			idx = of_property_match_string(s->dev->of_node, "reg-names", opt[i].name);
 			if (idx >= 0)
 				*(void __iomem **)((u8 *)s->region + opt[i].off) =
-					of_iomap(s->dev->of_node, idx);
+					t6050_of_iomap(s->dev, s->dev->of_node, idx);
 		}
 	}
 	{
 		struct device_node *np = of_parse_phandle(s->dev->of_node, "apple,pinctrl", 0);
 
 		if (np) {
-			s->region->ap_gpio = of_iomap(np, 0);
+			s->region->ap_gpio = t6050_of_iomap(s->dev, np, 0);
 			of_node_put(np);
 		}
 	}
@@ -1805,6 +1976,7 @@ static void t6050_sleep_pins_low(struct apple_sleep *s)
 	for (i = 0; r->ap_gpio && i < r->npins_low; i++)
 		t6050_pin_low(r->ap_gpio + 4 * r->pins_low[i]);
 }
+
 
 static int t6050_sleep_begin(struct apple_sleep *s)
 {
@@ -2039,6 +2211,23 @@ static const u8 t6050_disp_children[5][16] = {
 };
 static const u8 t6050_disp_nchildren[5] = { 16, 7, 7, 7, 7 };
 
+/* Display zero on a desktop is external. Its local slot is one on either die. */
+static unsigned int t6050_display_slot(const struct apple_sleep_soc *soc, unsigned int d)
+{
+	return soc->external_displays_only ? 1 + d % 4 : d;
+}
+
+static u32 t6050_display_child(const struct apple_sleep_soc *soc, unsigned int d, unsigned int j)
+{
+	unsigned int slot = t6050_display_slot(soc, d);
+	u32 child = t6050_no_ps[t6050_disp_children[slot][j]].word;
+
+	/* External children share their parent's bank. Panel children span several banks. */
+	if (!slot)
+		return child;
+	return SLEEP_REGION_WORD(SLEEP_REGION(soc->ps.disp[d][0]), SLEEP_REGION_OFFSET(child));
+}
+
 static int t6050_sleep_entry_lower(struct apple_sleep *s);
 
 /*
@@ -2063,8 +2252,8 @@ static int t6050_sleep_display_off_one(struct apple_sleep *s, unsigned int d)
 	/*
 	 * The ADT's device-check-ps-b4-sleep children of this set: any that reads on goes down first.
 	 */
-	for (j = 0; j < t6050_disp_nchildren[d]; j++) {
-		u32 child = t6050_no_ps[t6050_disp_children[d][j]].word;
+	for (j = 0; j < t6050_disp_nchildren[t6050_display_slot(s->soc, d)]; j++) {
+		u32 child = t6050_display_child(s->soc, d, j);
 		u32 cv = readl(sleep_region_reg(s, child));
 
 		if (!FIELD_GET(PS_TARGET, cv) && !FIELD_GET(PS_ACTUAL, cv))
@@ -2085,7 +2274,7 @@ static int t6050_sleep_display_off_one(struct apple_sleep *s, unsigned int d)
 	}
 	val &= ~(PS_AUTO_ENABLE | PS_FLAGS);
 	writel(val, sleep_region_reg(s, cpu));
-	if (!d) {
+	if (!t6050_display_slot(s->soc, d)) {
 		/* Internal gate snapshot was taken before SEP: the DT's display gate sequence */
 		t6050_seq(s, T6050_SEQ_DISP_GATE);
 	}
@@ -2105,13 +2294,13 @@ static int t6050_sleep_display_off_one(struct apple_sleep *s, unsigned int d)
  * lower actual state. macOS's own stop of those words starts by
  * clearing AUTO_ENABLE, so that state is ready too.
  */
-static bool t6050_display_word_ready(unsigned int d, u32 value)
+static bool t6050_display_word_ready(unsigned int slot, u32 value)
 {
 	if (FIELD_GET(PS_TARGET, value) != 0xf || (value & PS_DEV_DISABLE))
 		return false;
 	if (FIELD_GET(PS_ACTUAL, value) == 0xf)
 		return true;
-	return d && (value & PS_AUTO_ENABLE) && FIELD_GET(PS_ACTUAL, value);
+	return slot && (value & PS_AUTO_ENABLE) && FIELD_GET(PS_ACTUAL, value);
 }
 
 static bool t6050_display_word_off(u32 value)
@@ -2136,21 +2325,24 @@ static int t6050_sleep_display_prepare(struct apple_sleep *s)
 		}
 		for (j = 0; j < 3; j++) {
 			u32 value = readl(sleep_region_reg(s, s->soc->ps.disp[d][j]));
-			bool off_ok = d && t6050_display_word_off(value) &&
+			unsigned int slot = t6050_display_slot(s->soc, d);
+			bool off_ok = slot && t6050_display_word_off(value) &&
 				      (!j || t6050_display_word_off(r->display_saved[d][0]));
 
-			if (!t6050_display_word_ready(d, value) && !off_ok) {
+			if (!t6050_display_word_ready(slot, value) && !off_ok) {
 				dev_info(s->dev, "display %u: word %u reads %#x\n", d, j, value);
 				return -EAGAIN;
 			}
 			r->display_saved[d][j] = value;
 		}
 	}
-	r->gate_saved[0] = readl(s->disp_gate + 0x51c);
-	r->gate_saved[1] = readl(s->disp_gate + 0x540);
+	if (!s->soc->external_displays_only) {
+		r->gate_saved[0] = readl(s->disp_gate + 0x51c);
+		r->gate_saved[1] = readl(s->disp_gate + 0x540);
+	}
 	memset(r->disp_children_lowered, 0, sizeof(r->disp_children_lowered));
 	sleep_region_snapshot(s);
-	return t6050_sleep_entry_lower(s);
+	return 0;
 }
 
 /*
@@ -2276,12 +2468,21 @@ static void t6050_wake_disarm(struct apple_sleep *s)
 	r->wake_armed = false;
 }
 
+/*
+ * All that the sleep lowers with the PMP still running, once nothing else can refuse. The PMC's
+ * memory floor can't be put back (it reads 0 whatever was written), and a sleep refused after
+ * this stage had the PMP crashed 11 ms later.
+ */
 static int t6050_sleep_stage(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
 	unsigned int i;
 	u32 park;
+	int ret;
 
+	ret = t6050_sleep_entry_lower(s);
+	if (ret)
+		return ret;
 	r->staged = true;
 	for (i = 0; i < 5; i++)
 		r->floor[i] = readl(s->pmc_voters + M5_PMC_STRIDE * i);
@@ -2545,7 +2746,7 @@ static void t6050_entry_off_restore(struct apple_sleep *s)
 }
 
 /*
- * At the start of .enter, after the snapshot a refusal restores: the first lowerings and the
+ * At the start of the stage, after the snapshot a refusal restores: the first lowerings and the
  * state-4 caps. An error refuses the sleep; the refusal raises what was lowered.
  */
 static int t6050_sleep_entry_lower(struct apple_sleep *s)
@@ -2992,6 +3193,16 @@ static void t6050_sleep_before_enclave(struct apple_sleep *s)
 	t6050_sleep_dart_stop(s, T6050_DART_SEP);
 }
 
+/*
+ * Software masks and completion counts are global. In particular, the first
+ * M cluster on die 1 is not the boot cluster, and a core there cannot count
+ * towards die 0's last WFI. PMGR registers still use die-local indices.
+ */
+static unsigned int t6050_cluster_id(const struct apple_sleep *s, u64 mpidr)
+{
+	return T6050_CLUSTERS_PER_DIE * sleep_cpu_die(s, mpidr) + sleep_cpu_cluster(s, mpidr);
+}
+
 static struct t6050_cluster_rt *
 t6050_cluster_rt_find(struct apple_sleep_region_state *r, unsigned int cluster)
 {
@@ -3056,7 +3267,7 @@ static int t6050_check_early_cpus(struct apple_sleep *s)
 	if (!s->soc->clusters_down_first)
 		return 0;
 	for_each_present_cpu(cpu) {
-		cluster = sleep_cpu_cluster(s, cpu_logical_map(cpu));
+		cluster = t6050_cluster_id(s, cpu_logical_map(cpu));
 		if ((cluster == 1 || cluster == 2) &&
 		    !t6050_early_cpu_allowed(spin_table_cpu_tracked_off(cpu),
 					     cpumask_test_cpu(cpu, &r->dyn_cpus_off))) {
@@ -3071,7 +3282,6 @@ static int t6050_check_early_cpus(struct apple_sleep *s)
 static int t6050_sleep_final_check(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
-	u8 ticks[8] = {};
 	u64 now, delay, counter;
 	u32 compare;
 	int ret;
@@ -3106,10 +3316,7 @@ static int t6050_sleep_final_check(struct apple_sleep *s)
 	/* No alarm armed: nothing to hold against the sleep timer */
 	if (!r->alarm_valid)
 		return 0;
-	ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL, ticks, 6);
-	if (ret)
-		return ret;
-	counter = get_unaligned_le64(ticks) >> 16; /* In the alarm compare's units */
+	counter = s->rtc.ticks >> 16; /* In the alarm compare's units */
 	compare = get_unaligned_le32(r->alarm_compare);
 	delay = div_u64((s->timer_at - now) * USEC_PER_SEC, arch_timer_get_cntfrq());
 	if (compare <= counter + DIV_ROUND_UP_ULL(delay, USEC_PER_SEC) + 2)
@@ -3153,6 +3360,8 @@ static int t6050_sleep_commit_notice(struct apple_sleep *s)
 	/* SIO's DART after the SMC's AP IDLE ack, the last write before the window. */
 	t6050_sleep_dart_stop(s, T6050_DART_SIO);
 	t6050_sleep_schedule(s);
+	s->rtc.read &= s->region->alarm_rearm_valid; /* .post_timer arms none without */
+	sleep_rtc_wake_soon(s, s->timer_at, s->region->alarm_compare, &s->region->alarm_valid);
 	return 0;
 }
 
@@ -3209,12 +3418,8 @@ static int t6050_cpm_prop(struct apple_sleep *s, const char *name, u64 **ops, un
  * A stopped core after the commit, as macOS's parked cores: its interrupts opted out, the
  * deep-sleep bits set, then WFI, powered until the sleep engine takes the cluster down.
  */
-static void __noreturn t6050_cpu_down(struct apple_sleep *s, u64 mpidr)
+static void t6050_mask_cpu_down(void)
 {
-	unsigned int c = sleep_cpu_cluster(s, mpidr);
-
-	if (c < ARRAY_SIZE(s->region->cpus_down))
-		atomic_inc(&s->region->cpus_down[c]);
 	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntp_ctl_el0);
 	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntv_ctl_el0);
 	isb();
@@ -3222,8 +3427,22 @@ static void __noreturn t6050_cpu_down(struct apple_sleep *s, u64 mpidr)
 	isb();
 	write_sysreg_s(1, SYS_APL_S3_7_C15_C5_0);
 	isb();
+}
+
+static void t6050_arm_cpu_down(void)
+{
+	t6050_mask_cpu_down();
 	write_sysreg_s(read_sysreg_s(SYS_APL_DEEP_SLEEP) | DEEP_SLEEP_ENABLE, SYS_APL_DEEP_SLEEP);
 	isb();
+}
+
+static void __noreturn t6050_cpu_down(struct apple_sleep *s, u64 mpidr)
+{
+	unsigned int c = t6050_cluster_id(s, mpidr);
+
+	if (c < ARRAY_SIZE(s->region->cpus_down))
+		atomic_inc(&s->region->cpus_down[c]);
+	t6050_arm_cpu_down();
 	for (;;) {
 		write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
 		dsb(sy);
@@ -3390,7 +3609,7 @@ static void t6050_clusters_down_first(struct apple_sleep *s)
 	cpumask_clear(&cl_cpus[1]);
 	cpumask_clear(&cl_cpus[2]);
 	for_each_present_cpu(cpu) {
-		c = sleep_cpu_cluster(s, cpu_logical_map(cpu));
+		c = t6050_cluster_id(s, cpu_logical_map(cpu));
 		if (c == 1 || c == 2)
 			cpumask_set_cpu(cpu, &cl_cpus[c]);
 	}
@@ -3657,7 +3876,7 @@ static void t6050_sleep_restore_display(struct apple_sleep *s)
 			PS_DEV_DISABLE | PS_FLAGS | PS_ACTUAL)) | (readl(cpu) & PS_AUTO_STATE);
 		/* SYS, FE, CPU target, saved gate A/B, actual-state poll, AUTO_ENABLE. */
 		writel(keep, cpu);
-		if (!d) {
+		if (!t6050_display_slot(s->soc, d)) {
 			writel(r->gate_saved[0], s->disp_gate + 0x51c);
 			writel(r->gate_saved[1], s->disp_gate + 0x540);
 			/* Restore result must reach the DCP's warm-start gate. */
@@ -3674,11 +3893,11 @@ static void t6050_sleep_restore_display(struct apple_sleep *s)
 		 * go back to what they read before: nothing else raises them, and the display firmware
 		 * stalls at its first link access without them.
 		 */
-		for (j = 0; j < t6050_disp_nchildren[d]; j++) {
+		for (j = 0; j < t6050_disp_nchildren[t6050_display_slot(s->soc, d)]; j++) {
 			if (!(r->disp_children_lowered[d] & BIT(j)))
 				continue;
 			r->late_errors += !!sleep_ps_restore(sleep_region_reg(s,
-				t6050_no_ps[t6050_disp_children[d][j]].word), r->disp_child_saved[d][j]);
+				t6050_display_child(s->soc, d, j)), r->disp_child_saved[d][j]);
 		}
 		r->disp_children_lowered[d] = 0;
 	}
@@ -4302,6 +4521,7 @@ static void t6050_sleep_pmu_wake(struct apple_sleep *s)
 					     rd + n, r->pmu_reads[i][1]);
 		}
 	}
+	sleep_rtc_restore(s, t6050_sleep_pmu_write);
 	r->boot_stage_written = false;
 	if (ret)
 		dev_warn(s->dev, "PMU boot stage not put back after the wake: %d\n", ret);
@@ -4683,7 +4903,7 @@ static void t6050_cluster_cpu_killed(struct apple_sleep *s, u64 mpidr)
 
 	if (!r)
 		return;
-	cl = t6050_cluster_rt_find(r, sleep_cpu_cluster(s, mpidr));
+	cl = t6050_cluster_rt_find(r, t6050_cluster_id(s, mpidr));
 	if (!cl)
 		return;
 
@@ -4786,7 +5006,7 @@ static int t6050_cluster_on(struct apple_sleep *s, u64 mpidr)
 
 	if (!r)
 		return 0;
-	cl = t6050_cluster_rt_find(r, sleep_cpu_cluster(s, mpidr));
+	cl = t6050_cluster_rt_find(r, t6050_cluster_id(s, mpidr));
 	if (!cl)
 		return 0;
 
@@ -5178,9 +5398,9 @@ static int t6050_cluster_rt_init(struct apple_sleep *s)
 		u64 mpidr = cpu_logical_map(cpu);
 		struct t6050_cluster_rt *cl;
 
-		if (!t6050_sleep_cpu_valid(mpidr))
+		if (!t6050_sleep_cpu_valid(mpidr & ~s->soc->cpu_die_bit))
 			continue;
-		cl = t6050_cluster_rt_find(r, sleep_cpu_cluster(s, mpidr));
+		cl = t6050_cluster_rt_find(r, t6050_cluster_id(s, mpidr));
 		if (cl)
 			cpumask_set_cpu(cpu, &cl->cpus);
 	}
@@ -5280,7 +5500,7 @@ static const struct apple_sleep_soc t6050_sleep_soc = {
 	.smc_policy = &t6050_smc_policy,
 	.early_context = true,
 	.own_wake = true,
-	.machine = "apple,j714s",
+	.check_cpu_inventory = true,
 	/* The interrupt mask every SPMI bus has through the sleep, as on T8140 and T8132 */
 	.spmi_notify_sleep = 0x2000001,
 	.boot_mpidr = 0x040000,
@@ -5291,6 +5511,7 @@ static const struct apple_sleep_soc t6050_sleep_soc = {
 	.cpu_start_stride = 6,
 	.cpu_valid = t6050_sleep_cpu_valid,
 	.ndisp = 5,
+	.display_order = { 0, 1, 2, 4, 3 },
 	.regions = &t6050_region_profile,
 	.ps = {
 		.ans = SLEEP_REGION_WORD(T6050_PS1, 0x140),
@@ -5300,14 +5521,7 @@ static const struct apple_sleep_soc t6050_sleep_soc = {
 		.disp = {
 			{ SLEEP_REGION_WORD(T6050_PS1, 0x1a8), SLEEP_REGION_WORD(T6050_PS1, 0x198),
 			  SLEEP_REGION_WORD(T6050_PS1, 0x180) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x278), SLEEP_REGION_WORD(T6050_PS0, 0x268),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x200) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2e0), SLEEP_REGION_WORD(T6050_PS0, 0x2d0),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x230) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2b0), SLEEP_REGION_WORD(T6050_PS0, 0x2a0),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x220) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2c8), SLEEP_REGION_WORD(T6050_PS0, 0x2b8),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x228) },
+			T6050_EXTERNAL_DISPLAYS(T6050_PS0),
 		},
 	},
 };
@@ -5347,7 +5561,7 @@ static int t6050_j716c_apertures(struct apple_sleep *s)
 		struct resource res;
 		int index;
 
-		if (!np || !of_device_is_compatible(np, i ? "apple,t6050-dcpext" :
+		if (i >= ARRAY_SIZE(asc) || !np || !of_device_is_compatible(np, i ? "apple,t6050-dcpext" :
 							  "apple,t6050-dcp"))
 			return -EINVAL;
 		index = of_property_match_string(np, "reg-names", "coproc");
@@ -5416,7 +5630,7 @@ static const struct apple_sleep_soc t6050_j716c_sleep_soc = {
 	.pmp_unstarted = true,
 	.clusters_down_first = true,
 	.lower_venc0 = true,
-	.machine = "apple,j716c",
+	.check_cpu_inventory = true,
 	.spmi_notify_sleep = 0x2000001,
 	.boot_mpidr = 0x040000,
 	.cpu_count = 18,
@@ -5426,6 +5640,7 @@ static const struct apple_sleep_soc t6050_j716c_sleep_soc = {
 	.cpu_start_stride = 6,
 	.cpu_valid = t6050_sleep_cpu_valid,
 	.ndisp = 5,
+	.display_order = { 0, 1, 2, 4, 3 },
 	.regions = &t6050_j716c_region_profile,
 	.ps = {
 		.ans = SLEEP_REGION_WORD(T6050_PS1, 0x140),
@@ -5435,14 +5650,7 @@ static const struct apple_sleep_soc t6050_j716c_sleep_soc = {
 		.disp = {
 			{ SLEEP_REGION_WORD(T6050_PS1, 0x1a8), SLEEP_REGION_WORD(T6050_PS1, 0x198),
 			  SLEEP_REGION_WORD(T6050_PS1, 0x180) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x278), SLEEP_REGION_WORD(T6050_PS0, 0x268),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x200) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2e0), SLEEP_REGION_WORD(T6050_PS0, 0x2d0),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x230) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2b0), SLEEP_REGION_WORD(T6050_PS0, 0x2a0),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x220) },
-			{ SLEEP_REGION_WORD(T6050_PS0, 0x2c8), SLEEP_REGION_WORD(T6050_PS0, 0x2b8),
-			  SLEEP_REGION_WORD(T6050_PS0, 0x228) },
+			T6050_EXTERNAL_DISPLAYS(T6050_PS0),
 		},
 	},
 };

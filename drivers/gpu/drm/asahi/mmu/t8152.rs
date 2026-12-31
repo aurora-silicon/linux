@@ -117,7 +117,7 @@ impl Uat {
         {
             let region = node.reserved_mem_region_to_resource_byname(name)?;
             let start = region.start();
-            let end = match validate_t8152_reserved_region(start, region.size(), size) {
+            let end = match validate_t8152_reserved_region(start, region.size().into_raw(), size) {
                 Ok(end) => end,
                 Err(error) => {
                     dev_err!(
@@ -125,7 +125,7 @@ impl Uat {
                         "MMU: T8152 {} reservation {:#x}+{:#x} does not match the 26A428 layout ({:#x} bytes within {}-bit UAT OAS)\n",
                         name,
                         start,
-                        region.size(),
+                        region.size().into_raw(),
                         size,
                         T8152_GEOMETRY.oas
                     );
@@ -210,7 +210,7 @@ impl Uat {
             let node = self.dev.as_ref().as_ref().of_node().ok_or(EINVAL)?;
             let shared_l2 = node.reserved_mem_region_to_resource_byname(c_str!("shared-l2"))?;
             let mask = ((1u64 << self.geometry.oas) - 1) & !(UAT_PGMSK as u64);
-            if shared_l2.size() != UAT_PGSZ as u64
+            if shared_l2.size().into_raw() != UAT_PGSZ as u64
                 || Iterator::chain(primary_entries.iter(), secondary_entries.iter()).any(|pte| pte & 3 != 3)
                 || primary_entries[2] & mask != shared_l2.start()
                 || secondary_entries[2] & mask != shared_l2.start()

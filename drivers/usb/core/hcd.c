@@ -730,6 +730,13 @@ void usb_hcd_poll_rh_status(struct usb_hcd *hcd)
 	if (!hcd->uses_new_polling && !hcd->status_urb)
 		return;
 
+	/*
+	 * This look decides anew whether a change is waiting for the status
+	 * URB. Forget the last one before it, not after it: another CPU may
+	 * poll for a new change and set the flag again in between.
+	 */
+	clear_bit(HCD_FLAG_POLL_PENDING, &hcd->flags);
+	smp_mb__after_atomic();	/* clear it before the look, see above */
 	length = hcd->driver->hub_status_data(hcd, buffer);
 	if (length > 0) {
 
@@ -3076,14 +3083,13 @@ void usb_remove_hcd(struct usb_hcd *hcd)
 	mutex_unlock(&usb_bus_idr_lock);
 
 	/*
-	 * flush_work() isn't needed here because:
-	 * - driver's disconnect() called from usb_disconnect() should
-	 *   make sure its URBs are completed during the disconnect()
-	 *   callback
-	 *
-	 * - it is too late to run complete() here since driver may have
-	 *   been removed already now
+	 * Hopefully no complete() callbacks are running anymore; disconnect()
+	 * routines should have waited for them to prevent UAF of driver data.
+	 * But we must wait for workers to finish accessing the hcd which is
+	 * about to be freed (and shamelessly drop any remaining completions).
 	 */
+	cancel_work_sync(&hcd->high_prio_bh.bh);
+	cancel_work_sync(&hcd->low_prio_bh.bh);
 
 	/* Prevent any more root-hub status calls from the timer.
 	 * The HCD might still restart the timer (if a port status change

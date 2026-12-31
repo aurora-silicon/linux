@@ -15,6 +15,8 @@ typedef int32_t s32;
 
 #define XE_FENCE_INITIAL_SEQNO (-127)
 #define MAX_WIDTH 4
+#define EXEC_QUEUE_FLAG_KERNEL (1U << 0)
+#define KERNEL_JOB_TIMEOUT 5000
 
 struct xe_lrc {
 	struct {
@@ -36,6 +38,9 @@ struct xe_sched_job {
 };
 
 struct xe_gpu_scheduler {
+	struct {
+		long timeout;
+	} base;
 	struct xe_sched_job *first_pending;
 	int resubmit_calls;
 	int start_calls;
@@ -49,6 +54,7 @@ struct xe_guc_exec_queue {
 struct xe_exec_queue {
 	struct xe_guc_exec_queue *guc;
 	u16 width;
+	u32 flags;
 	bool banned;
 	struct xe_lrc *lrc[MAX_WIDTH];
 };
@@ -56,6 +62,12 @@ struct xe_exec_queue {
 static bool exec_queue_killed_or_banned_or_wedged(struct xe_exec_queue *q)
 {
 	return q->banned;
+}
+
+static long guc_exec_queue_job_timeout(struct xe_exec_queue *q)
+{
+	(void)q;
+	return KERNEL_JOB_TIMEOUT;
 }
 
 static struct xe_sched_job *
@@ -369,6 +381,29 @@ static void test_banned_queue_untouched(void)
 	assert(guc_q.sched.resume_tdr_calls == 1);
 }
 
+/* A TDR zeroes the timeout. The restart restores it for kernel queues only. */
+static void test_kernel_queue_timeout_restored(void)
+{
+	struct xe_guc_exec_queue guc_q = { 0 };
+	struct xe_exec_queue q = {
+		.guc = &guc_q,
+		.flags = EXEC_QUEUE_FLAG_KERNEL,
+	};
+
+	guc_exec_queue_start(&q);
+	assert(guc_q.sched.base.timeout == KERNEL_JOB_TIMEOUT);
+
+	guc_q.sched.base.timeout = 0;
+	q.flags = 0;
+	guc_exec_queue_start(&q);
+	assert(guc_q.sched.base.timeout == 0);
+
+	q.flags = EXEC_QUEUE_FLAG_KERNEL;
+	q.banned = true;
+	guc_exec_queue_start(&q);
+	assert(guc_q.sched.base.timeout == 0);
+}
+
 int main(void)
 {
 	test_pending_after_completed_jobs();
@@ -378,6 +413,7 @@ int main(void)
 	test_idle_fresh_queue_preserves_preamble();
 	test_idle_queue_skips_null_lrc_during_init();
 	test_banned_queue_untouched();
+	test_kernel_queue_timeout_restored();
 	puts("ok: xe-guc-resubmit host tests passed");
 	return 0;
 }

@@ -40,7 +40,7 @@ properties:
     patternProperties:
       '^temperature-sensor@7[0-2]$':
         type: object
-        $ref: /schemas/hwmon/ti,tmp103.yaml#
+        $ref: /schemas/hwmon/ti,tmp102.yaml#
         required:
           - read-only
 

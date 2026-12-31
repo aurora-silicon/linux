@@ -104,6 +104,7 @@ def main():
         ('m4', 'm4-panel-ctm', m4.ctm, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-panel-adaptation', m4.adaptation, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-backlight-defer', m4.backlight_defer, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
+        ('m4', 'm4-backlight-cadence', m4.backlight_cadence, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-no-swap-seq', m4.no_swap_seq, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-power-gate', m4.gate, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-ext-wake', m4.ext_wake, ((),), ('-Wno-unused-function',)),
@@ -123,6 +124,7 @@ def main():
         ('edid', 'provider-admission', edid.admission, ((),), ()),
         ('edid', 'ordered-rx', edid.rx_progress, ((),), ('-pthread',)),
         ('edid', 'hdmi-forum-edid', edid.hdmi_extensions, ((),), ()),
+        ('edid', 'missing-edid-hpd-retry', edid.missing_edid_hpd_retry, ((),), ()),
         ('rate', 'parser-policy', lambda r: rate.policy(r)['unit'], ((),), ()),
         ('rate', 'publication-hpd', rate.hotplug, ((),), ()),
         ('rate', 'panel-dimensions', rate.panel_dimensions, ((),), ()),
@@ -195,7 +197,7 @@ def main():
                                           'static inline bool dcp_fail_stop(')
                 if name == 'ordered-rx':
                     import re
-                    rtkit = (root / 'drivers/soc/apple/rtkit.c').read_text()
+                    rtkit = (root / 'drivers/soc/apple/rtkit-internal.h').read_text()
                     endpoint = re.search(r'APPLE_RTKIT_EP_COREANALYTICS\s*=\s*(\d+)', rtkit).group(1)
                     prefix += ('#define APPLE_RTKIT_EP_COREANALYTICS ' + endpoint + '\n'
                                '#define apple_rtkit_coreanalytics_rx(...) '

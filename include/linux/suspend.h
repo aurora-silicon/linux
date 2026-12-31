@@ -142,6 +142,13 @@ struct platform_suspend_ops {
 };
 
 struct platform_s2idle_ops {
+	/* The outer callback owns preparation through thaw. The inner
+	 * callback may detach devices only after sync and freezing tasks.
+	 * Before starting a transition the outer callback may instead set
+	 * *use_s2idle and return zero to request ordinary suspend-to-idle.
+	 */
+	int (*suspend_mem)(int (*enter)(void), bool *use_s2idle);
+	int (*enter_mem)(int (*suspend_devices)(void));
 	int (*begin)(void);
 	int (*prepare)(void);
 	int (*prepare_late)(void);
@@ -163,6 +170,9 @@ extern suspend_state_t mem_sleep_default;
  */
 extern void suspend_set_ops(const struct platform_suspend_ops *ops);
 extern int suspend_valid_only_mem(suspend_state_t state);
+void filesystems_freeze_storage(void);
+extern int suspend_set_managed_mem(const struct platform_s2idle_ops *owner,
+				   int (*select)(void));
 
 extern unsigned int pm_suspend_global_flags;
 extern unsigned int pm_dark_wake_irq;
@@ -212,7 +222,10 @@ static inline void pm_set_suspend_fallback_s2idle(void)
 }
 
 void pm_consume_dark_wake(void);
+void pm_end_dark_wake(void);
 bool pm_dark_wake_window(void);
+int register_pm_dark_wake_end_notifier(struct notifier_block *nb);
+int unregister_pm_dark_wake_end_notifier(struct notifier_block *nb);
 
 /**
  * pm_suspend_via_firmware - Check if platform firmware will suspend the system.
@@ -285,7 +298,9 @@ static inline bool pm_suspend_no_platform(void)
  *
  * Only a wake from the sleep state can be dark. A device that had to leave out
  * part of its resume finishes it in a later resume that is not dark, or in
- * ->complete() if the next suspend fails before suspending it.
+ * ->complete() if the next suspend fails before suspending it or a wakeup event
+ * during this resume ends the dark wake. If that suspend fails before preparing
+ * it, neither runs: see register_pm_dark_wake_end_notifier().
  */
 static inline bool pm_dark_wake(void)
 {
@@ -357,7 +372,10 @@ static inline bool pm_suspend_no_platform(void) { return false; }
 static inline void pm_set_dark_wake_irq(unsigned int irq) {}
 static inline void pm_set_dark_wake(void) {}
 static inline void pm_consume_dark_wake(void) {}
+static inline void pm_end_dark_wake(void) {}
 static inline bool pm_dark_wake_window(void) { return false; }
+static inline int register_pm_dark_wake_end_notifier(struct notifier_block *nb) { return 0; }
+static inline int unregister_pm_dark_wake_end_notifier(struct notifier_block *nb) { return 0; }
 static inline bool pm_dark_wake(void) { return false; }
 static inline void pm_set_suspend_fallback_s2idle(void) {}
 static inline bool pm_suspend_fallback_s2idle(void) { return false; }
@@ -490,6 +508,7 @@ int hibernate_quiet_exec(int (*func)(void *data), void *data);
 int hibernate_resume_nonboot_cpu_disable(void);
 int arch_hibernation_header_save(void *addr, unsigned int max_size);
 int arch_hibernation_header_restore(void *addr);
+bool arch_hibernation_available(void);
 
 #ifdef CONFIG_ARCH_HIBERNATION_CLEAN_IMAGE
 /**

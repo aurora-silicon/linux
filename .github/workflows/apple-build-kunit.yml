@@ -16,7 +16,6 @@ on:
     paths:
       - 'arch/arm64/configs/**'
       - 'drivers/accel/ane/**'
-      - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
       - 'drivers/gpu/drm/aurora/**'
@@ -35,14 +34,17 @@ on:
       - 'drivers/perf/apple_m1_cpu_pmu*'
       - 'drivers/phy/apple/**'
       - 'drivers/reset/reset-apple-cio*'
+      - 'drivers/rtc/rtc-apple-pmu*'
       - 'drivers/rtc/rtc-macsmc*'
       - 'drivers/tty/serial/apple_dockchannel_uart*'
       - 'drivers/video/backlight/apple_dwi_bl*'
       - 'drivers/watchdog/apple_wdt*'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
+      - 'drivers/memory/apple/**'
       - 'drivers/mfd/**'
       - 'drivers/net/wireless/apple/**'
+      - 'drivers/net/wireless/broadcom/brcm80211/**'
       - 'drivers/nvme/host/**'
       - 'drivers/nvmem/**'
       - 'drivers/pci/controller/**'
@@ -50,7 +52,54 @@ on:
       - 'drivers/soc/apple/**'
       - 'drivers/thunderbolt/**'
       - 'drivers/usb/typec/tipd/**'
+      - 'drivers/bluetooth/hci_bcm4377*'
+      - 'drivers/bluetooth/mt7932_bt_pcie*'
+      - 'drivers/clk/apple/**'
+      - 'drivers/clk/clk-apple-nco*'
+      - 'drivers/crypto/apple-aes*'
+      - 'drivers/dma/apple-*'
+      - 'drivers/gpu/drm/tiny/appletbdrm*'
+      - 'drivers/i2c/busses/i2c-dp855*'
+      - 'drivers/i2c/busses/i2c-pasemi*'
+      - 'drivers/irqchip/irq-apple-aic*'
+      - 'drivers/misc/capture_privacy*'
+      - 'drivers/mux/apple-display-crossbar*'
+      - 'drivers/net/wireless/broadcom/brcm80211/brcmfmac/**'
+      - 'drivers/net/wireless/mediatek/mt7932-s2idle*'
+      - 'drivers/nfc/.kunitconfig'
+      - 'drivers/perf/apple_mcc_pmu*'
+      - 'drivers/pwm/pwm-apple*'
+      - 'drivers/spi/spi-apple*'
+      - 'drivers/spmi/spmi-apple*'
+      - 'drivers/usb/dwc3/dwc3-apple*'
+      - 'drivers/usb/dwc3/dwc3-host-test.c'
+      - 'drivers/usb/dwc3/host.c'
+      - 'net/bluetooth/.kunitconfig'
+      - 'net/bluetooth/hci_sync*'
+      - 'sound/soc/codecs/cs42l42*'
+      - 'sound/soc/codecs/cs42l84*'
+      - 'sound/soc/codecs/tas27*'
       - 'fs/splice.c'
+      - 'arch/arm64/kernel/cpuinfo*'
+      - 'arch/arm64/kernel/process.c'
+      - 'arch/arm64/kernel/tpidrro*'
+      - 'arch/arm64/mm/user4k*'
+      - 'drivers/base/power/wakeup*'
+      - 'drivers/bus/simple-pm-bus.c'
+      - 'drivers/iio/common/aop_sensors/**'
+      - 'drivers/md/dm-inlinecrypt*'
+      - 'drivers/mmc/host/sdhci-uhs2*'
+      - 'drivers/pci/pci-sysfs*'
+      - 'drivers/pinctrl/pinctrl-apple-*'
+      - 'drivers/thermal/**'
+      - 'drivers/usb/core/**'
+      - 'drivers/usb/host/xhci*'
+      - 'drivers/usb/typec/*mux*'
+      - 'drivers/vfio/vfio_iommu_type1*'
+      - 'kernel/dma/**'
+      - 'kernel/kexec*'
+      - 'kernel/power/**'
+      - 'kernel/sched/**'
       - 'include/**'
       - 'kernel/sys.c'
       - 'mm/**'
@@ -70,7 +119,8 @@ on:
       - 'scripts/ci/apple-apt-update.sh'
       - 'scripts/ci/check-rust-frame-size.py'
       - '.github/workflows/apple-build-kunit.yml'
-  # Same paths as pull_request, so an unrelated merge does not start the jobs.
+  # A push runs every suite, so it starts for the shared paths only. Drivers
+  # that a single suite covers are listed under pull_request alone.
   push:
     branches: [main, integration/aurora]
     paths:
@@ -101,8 +151,10 @@ on:
       - 'drivers/watchdog/apple_wdt*'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
+      - 'drivers/memory/apple/**'
       - 'drivers/mfd/**'
       - 'drivers/net/wireless/apple/**'
+      - 'drivers/net/wireless/broadcom/brcm80211/**'
       - 'drivers/nvme/host/**'
       - 'drivers/nvmem/**'
       - 'drivers/pci/controller/**'
@@ -111,6 +163,20 @@ on:
       - 'drivers/thunderbolt/**'
       - 'drivers/usb/typec/tipd/**'
       - 'fs/splice.c'
+      - 'arch/arm64/kernel/cpuinfo*'
+      - 'arch/arm64/kernel/process.c'
+      - 'arch/arm64/kernel/tpidrro*'
+      - 'drivers/bus/simple-pm-bus.c'
+      - 'drivers/md/dm-inlinecrypt*'
+      - 'drivers/mmc/host/sdhci-uhs2*'
+      - 'drivers/pci/pci-sysfs*'
+      - 'drivers/thermal/**'
+      - 'drivers/usb/core/**'
+      - 'drivers/usb/host/xhci*'
+      - 'drivers/usb/typec/*mux*'
+      - 'kernel/kexec*'
+      - 'kernel/power/**'
+      - 'kernel/sched/**'
       - 'include/**'
       - 'kernel/sys.c'
       - 'mm/**'
@@ -141,7 +207,9 @@ permissions:
 
 concurrency:
   group: apple-build-kunit-${{ (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
-  cancel-in-progress: true
+  # Merges come faster than a full run takes. Let a run on main finish; GitHub
+  # keeps only the newest push waiting behind it.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   RUST_VERSION: '1.96.0'
@@ -173,23 +241,33 @@ jobs:
             flex bison bc pkg-config make perl
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src --no-self-update
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Restore the layout-corrected bindgen
+        uses: actions/cache@v4
+        with:
+          path: |
+            tools/aurora-bindgen/build/bin
+            tools/aurora-bindgen/build/*/target/release/bindgen
+          key: aurora-bindgen-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('tools/aurora-bindgen/**') }}
       - name: Prepare the layout-corrected bindgen
-        run: python3 tools/aurora-bindgen/build.py
+        run: test -x tools/aurora-bindgen/build/bin/bindgen || python3 tools/aurora-bindgen/build.py
       - name: Configure as a Mac runs it
         run: |
           make LLVM=1 ARCH=arm64 rustavailable
           make LLVM=1 ARCH=arm64 defconfig
           scripts/kconfig/merge_config.sh -m .config arch/arm64/configs/asahi.config
+          # Our release kernels set PSI; without it kernel/sched/psi.c is not compiled.
+          scripts/config -e PSI
           make LLVM=1 ARCH=arm64 olddefconfig
           # A driver that drops out of the configuration would build nothing and pass.
-          for opt in RUST=y DRM_ASAHI=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
+          for opt in RUST=y DRM_ASAHI=m DRM_AURORA=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
                      NVME_APPLE=m APPLE_DART=y PCIE_APPLE=y USB4=m USB4_APPLE_SOC=m \
                      SPI_HID_APPLE_OF=m MFD_MACSMC=y MACSMC_POWER=m POWER_RESET_MACSMC=m \
                      APPLE_SEP=m APPLE_SIO=m MT7932_FULLMAC=m SND_SOC_APPLE_MACAUDIO=m \
                      APPLE_PMGR_PWRSTATE=y KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y \
                      HID_APPLE=m HID_MAGICMOUSE=m HID_APPLE_MTP_HAPTIC=m HID_APPLE_MTP_KIWI=m \
                      HID_DOCKCHANNEL=m TOUCHSCREEN_APPLE_Z2=m INPUT_MACSMC_INPUT=m \
-                     SENSORS_MACSMC_HWMON=m SENSORS_APPLE_AON_PTD=m TYPEC_TPS6598X=m; do
+                     SENSORS_MACSMC_HWMON=m SENSORS_APPLE_AON_PTD=m TYPEC_TPS6598X=m \
+                     BRCMFMAC=m PSI=y ENERGY_MODEL=y; do
             grep -qx "CONFIG_$opt" .config || { echo "::error::CONFIG_$opt is not set"; exit 1; }
           done
       - name: Compile the Apple drivers
@@ -200,6 +278,7 @@ jobs:
             drivers/dma/apple-sio.o \
             drivers/gpu/drm/apple/ \
             drivers/gpu/drm/asahi/ \
+            drivers/gpu/drm/aurora/drm_aurora.o \
             drivers/hid/spi-hid/ \
             drivers/hid/dockchannel-hid/ \
             drivers/hid/hid-apple.o drivers/hid/hid-apple-mtp-haptic.o \
@@ -208,8 +287,10 @@ jobs:
             drivers/input/misc/macsmc-input.o drivers/input/touchscreen/apple_z2.o \
             drivers/iommu/ \
             drivers/media/platform/apple/ \
+            drivers/memory/apple/ \
             drivers/mfd/ \
             drivers/net/wireless/apple/ \
+            drivers/net/wireless/broadcom/brcm80211/ \
             drivers/net/wireless/mediatek/mt7932/ \
             drivers/nvme/host/ \
             drivers/nvmem/ \
@@ -220,11 +301,10 @@ jobs:
             drivers/thunderbolt/ \
             drivers/usb/typec/tipd/ \
             sound/soc/apple/ \
+            kernel/sched/ \
             fs/splice.o kernel/sys.o mm/ksm.o mm/madvise.o mm/vma_exec.o
-      - name: Compile drm/aurora and check Rust stack frames
+      - name: Check the Rust stack frames of drm/aurora
         run: |
-          grep -qx "CONFIG_DRM_AURORA=m" .config || { echo "::error::CONFIG_DRM_AURORA=m is not set"; exit 1; }
-          make -j"$(nproc)" LLVM=1 ARCH=arm64 drivers/gpu/drm/aurora/drm_aurora.o
           python3 -I scripts/ci/check-rust-frame-size.py --max-bytes 2048 drivers/gpu/drm/aurora/drm_aurora.o
 
   plan:
@@ -237,10 +317,15 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
     steps:
+      # The plan needs the names of all files but the contents of only these. For
+      # a changed header it gets the sources of the suites itself.
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 2
+          sparse-checkout: |
+            .github/workflows
+            scripts/ci
       - name: Pick the KUnit suites
         id: plan
         env:
@@ -283,12 +368,20 @@ jobs:
           bash scripts/ci/apple-apt-update.sh
           sudo apt-get install -y -o Acquire::Retries=3 clang lld llvm libclang-dev libelf-dev libssl-dev \
             flex bison bc pkg-config make perl qemu-system-arm
+      - name: Restore the layout-corrected bindgen
+        if: ${{ matrix.rust }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            tools/aurora-bindgen/build/bin
+            tools/aurora-bindgen/build/*/target/release/bindgen
+          key: aurora-bindgen-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('tools/aurora-bindgen/**') }}
       - name: Pin the Rust toolchain and prepare bindgen
         if: ${{ matrix.rust }}
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src --no-self-update
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
-          python3 tools/aurora-bindgen/build.py
+          test -x tools/aurora-bindgen/build/bin/bindgen || python3 tools/aurora-bindgen/build.py
       - name: Run ${{ matrix.suite }} on arm64 QEMU
         env:
           SUITES: ${{ matrix.suite }}

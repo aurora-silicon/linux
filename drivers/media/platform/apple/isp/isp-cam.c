@@ -207,8 +207,8 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		id = ISP_IMX913_7523_01;
 		break;
 	case 0x958:
-		/* M5 Pro: measured better on 2226_01XX. */
-		if (platform == 0xba)
+		/* J704 (M5) and M5 Pro: measured better on 2226_01XX. */
+		if (platform == 0x3a || platform == 0xba)
 			id = ISP_IMX958_2226_01;
 		else
 			id = ISP_IMX958_2224_01;
@@ -538,7 +538,13 @@ static unsigned int isp_append_size(struct isp_preset *presets, unsigned int num
 	return num;
 }
 
-static int isp_add_call_sizes(struct apple_isp *isp)
+/*
+ * The call sizes follow from the presets alone; the uncropped frame needs the
+ * sensor configs too. With a deferred start this runs at probe, before the
+ * video device is registered, and again once the camera is detected. Sizes
+ * already in the list are not added twice.
+ */
+int isp_add_call_sizes(struct apple_isp *isp)
 {
 	unsigned int sources = isp->num_presets, num = sources;
 	struct isp_preset *presets;
@@ -648,7 +654,7 @@ bool apple_isp_init_desk_view(struct apple_isp *isp)
 static bool fps60 = true;
 module_param(fps60, bool, 0644);
 MODULE_PARM_DESC(fps60,
-		 "T8132/T6041/T8142: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
+		 "T8132/T6041/T8142/T6050: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
 
 #define ISP_FRAME_RATE_FAST 60
 
@@ -692,12 +698,13 @@ static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
 
 	isp->fw_desk_dirty = true;
 	err = isp_cmd_ch_deskview_mode_set(isp, ch, 1);
-	if (!err)
+	if (!err && isp->hw->tile_gdc) {
 		err = isp_cmd_ch_tile_gdc_enable(isp, ch, 1);
-	if (!err)
-		err = isp_cmd_ch_max_gdc_strength_get(isp, ch, strength);
-	if (!err)
-		err = isp_cmd_ch_gdc_strength_set(isp, ch, strength);
+		if (!err)
+			err = isp_cmd_ch_max_gdc_strength_get(isp, ch, strength);
+		if (!err)
+			err = isp_cmd_ch_gdc_strength_set(isp, ch, strength);
+	}
 	if (err)
 		dev_warn_once(isp->dev, "desk view setup refused: %d\n", err);
 }
@@ -1510,13 +1517,13 @@ static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch,
 /*
  * Tell auto exposure the mains frequency, so that it picks exposure times
  * that do not beat with lights on that supply. The firmware takes it in Hz,
- * 16.16 fixed point. macOS sends it on the H17 interface for every camera.
+ * 16.16 fixed point. macOS sends it for every camera.
  */
 static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
 {
 	u32 hz = 50;
 
-	if (isp->hw->fw_abi != ISP_FW_ABI_H17)
+	if (!apple_isp_has_power_line_freq(isp))
 		return 0;
 
 	if (isp->power_line_frequency &&
@@ -1579,6 +1586,13 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
  */
 #define ISP_DEFAULT_SHARPNESS 0x80
 
+/* The sharpness control, applied when a stream starts; neutral without one. */
+static u32 isp_sharpness(struct apple_isp *isp)
+{
+	return isp->sharpness ? v4l2_ctrl_g_ctrl(isp->sharpness) :
+				ISP_DEFAULT_SHARPNESS;
+}
+
 #define ISP_H17_FD_MAX_FACES 10U
 
 /*
@@ -1621,23 +1635,25 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 {
 	int err;
 
+	isp->mlvnr_enabled = false;
 	/* Firmware that kept running after the endpoint failed stays at 0x80. */
 	if (!isp_ane_mlvnr_usable(isp))
 		return isp->ane_failed ?
-			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
+			isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp)) : 0;
 	if (!enable) {
 		err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 0,
 							     0, 0, 0, 0);
 		if (err)
 			return err;
-		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+		return isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
 	}
 	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
 						     isp_get_stream_frame_rate(isp),
 						     0);
 	if (err)
 		return err;
-	return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+	isp->mlvnr_enabled = true;
+	return isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
@@ -1766,7 +1782,7 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 	if (err)
 		dev_warn(isp->dev, "H17 knob manual enable failed: %d\n", err);
 
-	err = isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+	err = isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
 	if (err)
 		dev_warn(isp->dev, "H17 sharpness failed: %d\n", err);
 
@@ -1859,6 +1875,32 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 	return 0;
 }
 
+/*
+ * Apply user sharpening on legacy firmware via knob manual control
+ * (0x0a13 / 0x0a09 / 0x0a14), mirroring the H17 pipeline sequence.
+ * Leave manual control disabled on any error so AE/ISP defaults stay intact.
+ */
+static void isp_ch_configure_legacy_sharpness(struct apple_isp *isp, u32 ch)
+{
+	int err;
+
+	err = isp_cmd_ch_knob_manual_control(isp, ch, true);
+	if (err) {
+		dev_warn(isp->dev, "legacy knob manual enable failed: %d\n",
+			 err);
+		return;
+	}
+
+	err = isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
+	if (err)
+		dev_warn(isp->dev, "legacy sharpness failed: %d\n", err);
+
+	err = isp_cmd_ch_knob_manual_control(isp, ch, false);
+	if (err)
+		dev_warn(isp->dev, "legacy knob manual disable failed: %d\n",
+			 err);
+}
+
 static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_stream_format(isp);
@@ -1926,10 +1968,14 @@ select_config:
 	if (err)
 		return err;
 
-	if (h17 && !isp_is_p010(isp)) {
-		err = isp_ch_configure_h17_pipeline(isp, ch, &active);
-		if (err)
-			return err;
+	if (!isp_is_p010(isp)) {
+		if (h17) {
+			err = isp_ch_configure_h17_pipeline(isp, ch, &active);
+			if (err)
+				return err;
+		} else if (isp->hw->sharpness_ctrl) {
+			isp_ch_configure_legacy_sharpness(isp, ch);
+		}
 	}
 
 	err = isp_cmd_ch_crop_set(isp, ch, active.crop_offset.x,

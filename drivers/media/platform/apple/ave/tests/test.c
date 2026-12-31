@@ -53,6 +53,25 @@ static void frame(struct ave_ctx *ctx, unsigned int slot, bool force)
 }
 
 #ifndef TEST_BASELINE
+static void check_idr_interval(const struct ave_fw_layout *layout, u32 codec,
+			       bool bframes, u32 requested, u32 expected)
+{
+	struct ave_dev dev = { .variant = &test_variant, .layout = layout };
+	struct ave_session session = {};
+	struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+	params(&session.p, codec, 640, 360);
+	session.p.bframes = bframes;
+	session.p.reorder_off = !bframes;
+	session.p.refs = bframes ? 5 : 2;
+	session.p.slots = bframes ? 5 : 3;
+	session.p.gop = requested;
+	start(&ctx);
+	assert(get_unaligned_le32(wire + layout->start[codec - 1].idr_interval) ==
+	       expected);
+	ave_sess_free_bufs(&dev, &session);
+}
+
 static void t6050_avc_metadata(u32 width, u32 height, size_t luma)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -100,8 +119,17 @@ static void facts(void)
 	dev.text_crc = AVE_FW_TEXT_CRC_T8103_22G74;
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(dev.layout == &ave_layout_6070_11_1);
+	assert(ave_layout_6070_11_1.max_sessions == AVE_MAX_SESSIONS);
 	assert(ave_fw_check_build(&dev) == 0);
 	assert(!ave_layout_for_crc(AVE_FW_TEXT_CRC_T8103_22G74 ^ 1));
+	for (unsigned int codec = 1; codec <= 2; codec++) {
+		params(&session.p, codec, 1920, 1080);
+		assert(ave_sess_alloc(&dev, &session) == 0);
+		for (unsigned int i = 0; i < AVE_6070_LOWRES_RESULTS; i++)
+			assert(session.ref_d[i].dma);
+		ave_sess_free_bufs(&dev, &session);
+		memset(&session, 0, sizeof(session));
+	}
 	dev.text_crc = 0x460c7a7c;
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(ave_fw_check_build(&dev) == 0);
@@ -521,6 +549,13 @@ int main(int argc, char **argv)
 		return 0;
 	}
 #ifndef TEST_BASELINE
+	check_idr_interval(&ave_layout_26b123, AVE_CODEC_HEVC, false, 2047, 2047);
+	check_idr_interval(&ave_layout_26b123, AVE_CODEC_HEVC, false, 2048, 2048);
+	check_idr_interval(&ave_layout_26b123, AVE_CODEC_HEVC, false, 2049, 2048);
+	check_idr_interval(&ave_layout_26a428, AVE_CODEC_HEVC, false, 65535, 2048);
+	check_idr_interval(&ave_layout_26b123, AVE_CODEC_H264, false, 65535, 65535);
+	check_idr_interval(&ave_layout_26b123, AVE_CODEC_HEVC, true, 65535, 65535);
+	check_idr_interval(&ave_layout_9003_78_0, AVE_CODEC_HEVC, false, 65535, 65535);
 	t6050_avc_metadata(1152, 640, 65536);
 	t6050_avc_metadata(1920, 1080, 131072);
 	t6050_avc_metadata(1152, 2048, 262144);

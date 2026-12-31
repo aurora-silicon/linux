@@ -253,17 +253,21 @@ static const u32 t8103_cluster[] = { T8103_CLUSTER_E, T8103_CLUSTER_P };
  */
 #define T8103_ACC_E		0x210e20000ULL
 #define T8103_ACC_P		0x211e20000ULL
-#define T8103_ACC_LEN		0x30000
+#define T8103_ACC_LEN		0x60000
 #define T8103_ACC_DVFS		0x00020
 #define T8103_ACC_DVFS_RELOCK	BIT_ULL(42)
 #define T8103_ACC_DVFS_APSC_OFF	BIT_ULL(22)
 #define T8103_ACC_DVFS_PENDING	BIT_ULL(7)
+#define T8103_ACC_APSC_SNOOZE	0x000f8
 #define T8103_ACC_AMX_THRTL	0x20250
 #define T8103_ACC_LLC_THRTL	0x20240
+#define T8103_ACC_CLUSTER_EN	0x240f8
 #define T8103_ACC_PPT_THRTL	0x28400
 #define T8103_ACC_ENERGY	0x28080
 #define T8103_ACC_ENERGY_EN	(BIT_ULL(63) | BIT_ULL(61))
 #define T8103_THRTL_EN		BIT_ULL(63)
+#define T8103_ACC_APSC_SLEEP_LO	0x50210
+#define T8103_ACC_APSC_SLEEP_HI	0x50218
 /* In "ps": DCS, GFX, DISP, SOC, in macOS's order; idle at +0x3e0 bit 1 */
 static const u32 t8103_tvm[] = { 0x48400, 0x48800, 0x48c00, 0x48000 };
 #define T8103_TVM_EN		BIT(0)
@@ -272,6 +276,18 @@ static const u32 t8103_tvm[] = { 0x48400, 0x48800, 0x48c00, 0x48000 };
 #define T8103_QUIESCE_US	10000
 static const u32 t8103_acc_thrtl[] = { T8103_ACC_AMX_THRTL, T8103_ACC_LLC_THRTL,
 				       T8103_ACC_PPT_THRTL };
+/*
+ * Bootloader-programmed ACC registers reset when E/P clusters power off in
+ * deep sleep: the APSC sleep p-state entry, cluster CPM/ACC enable, and APSC
+ * snooze (BIT(40)). Saved unchanged before quiesce and restored before APSC
+ * is re-enabled on wake.
+ */
+static const u32 t8103_acc_boot_regs[] = {
+	T8103_ACC_APSC_SLEEP_LO,
+	T8103_ACC_APSC_SLEEP_HI,
+	T8103_ACC_CLUSTER_EN,
+	T8103_ACC_APSC_SNOOZE,
+};
 
 /*
  * The PMP: the boot loader starts its firmware and no Linux driver owns it here, and a commit
@@ -581,6 +597,8 @@ static struct t8103_sleep {
 	void __iomem *acc[2];
 	void __iomem *ed[2][4];
 	u64 acc_660[2], acc_dvfs[2], acc_energy[2], acc_thrtl[2][ARRAY_SIZE(t8103_acc_thrtl)];
+	u64 acc_boot[2][ARRAY_SIZE(t8103_acc_boot_regs)];
+	bool acc_boot_saved;
 	u32 tvm[ARRAY_SIZE(t8103_tvm)];
 	u32 cluster_state_saved[2];
 	bool quiesced;
@@ -596,6 +614,7 @@ static struct t8103_sleep {
 	u32 wake_mask[T8103_WAKE_WORDS];
 	u32 wake_slp_ddr;
 	bool wake_slp_ddr_changed;
+	bool keep_ddr;
 	u32 mux[ARRAY_SIZE(t8103_mux_park)];
 	void __iomem *dcs_perf;
 	u32 dcs_perf_saved;
@@ -1349,6 +1368,13 @@ static bool t8103_should_keep_ddr(bool aop_bound, bool pmp_bound, u8 pmp_result,
 	return true;
 }
 
+/* Check RUN through the same mapping that apple_sleep_coproc_run_off() used. */
+static bool t8103_pmp_stopped(const struct apple_sleep_coproc *pmp)
+{
+	return pmp->stopped && !pmp->stop_ret && pmp->asc &&
+	       !(readl(pmp->asc + T8103_ASC_CPU_CONTROL) & T8103_ASC_CPU_RUN);
+}
+
 static void t8103_pmp_stop(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
@@ -1358,9 +1384,7 @@ static void t8103_pmp_stop(struct apple_sleep *s)
 		t->pmp_bound = true;
 		if (pmp && pmp->ready) {
 			apple_sleep_coproc_stop(s, pmp);
-			t->pmp_result = (!pmp->stop_ret && pmp->stopped &&
-					 !(readl(t->pmp_asc + T8103_ASC_CPU_CONTROL) &
-					   T8103_ASC_CPU_RUN)) ? 7 : 0;
+			t->pmp_result = t8103_pmp_stopped(pmp) ? 7 : 0;
 		} else {
 			t->pmp_result = 0;
 		}
@@ -1625,6 +1649,35 @@ static void t8103_aic_ipi_restore(struct apple_sleep *s)
 	}
 }
 
+static void t8103_acc_boot_save(struct t8103_sleep *t)
+{
+	unsigned int c, i;
+
+	t->acc_boot_saved = false;
+	for (c = 0; c < 2; c++) {
+		if (!t->acc[c])
+			continue;
+		for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+			t->acc_boot[c][i] = readq(t->acc[c] + t8103_acc_boot_regs[i]);
+	}
+	t->acc_boot_saved = true;
+}
+
+static void t8103_acc_boot_restore(struct t8103_sleep *t)
+{
+	unsigned int c, i;
+
+	if (!t->acc_boot_saved)
+		return;
+	t->acc_boot_saved = false;
+	for (c = 0; c < 2; c++) {
+		if (!t->acc[c] || t->cluster_wake_ret[c])
+			continue;
+		for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+			writeq(t->acc_boot[c][i], t->acc[c] + t8103_acc_boot_regs[i]);
+	}
+}
+
 /* The quiesce, irreversible: in the commit, interrupts off, the boot core alone */
 static void t8103_quiesce(struct apple_sleep *s)
 {
@@ -1635,6 +1688,7 @@ static void t8103_quiesce(struct apple_sleep *s)
 
 	t->quiesced = false;
 	t->quiesce_timeouts = 0;
+	t8103_acc_boot_save(t);
 	for (c = 0; c < 2; c++) {
 		t->acc_660[c] = readq(t->acc[c] + T8103_ACC_QUIESCE_660);
 		writeq(0, t->acc[c] + T8103_ACC_QUIESCE_660);
@@ -1693,6 +1747,7 @@ static void t8103_unquiesce(struct apple_sleep *s)
 	if (!t->quiesced)
 		return;
 	t->quiesced = false;
+	t8103_acc_boot_restore(t);
 	for (c = 0; c < 2; c++) {
 		void __iomem *reg = t->acc[c] + T8103_ACC_DVFS;
 		u64 q;
@@ -1876,9 +1931,9 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	 */
 	t->wake_slp_ddr = readl(s->wake + T8103_WAKE_SLP_DDR);
 	t->wake_slp_ddr_changed = false;
-	if (t8103_should_keep_ddr(t->aop_bound, t->pmp_bound, t->pmp_result,
-				  sleep_slp_ddr_crashed,
-				  sleep_slp_ddr_deep_once)) {
+	t->keep_ddr = t8103_should_keep_ddr(t->aop_bound, t->pmp_bound, t->pmp_result,
+					    sleep_slp_ddr_crashed, sleep_slp_ddr_deep_once);
+	if (t->keep_ddr) {
 		writel(t->wake_slp_ddr | T8103_WAKE_SLP_DDR_ON, s->wake + T8103_WAKE_SLP_DDR);
 		t->wake_slp_ddr_changed = true;
 	} else if (t->wake_slp_ddr & T8103_WAKE_SLP_DDR_ON) {
@@ -2216,8 +2271,9 @@ static void t8103_sleep_finish(struct apple_sleep *s)
 		 t->wake_entry[0], t->wake_entry[1], t->wake_entry[2], t->wake_entry[3],
 		 t->wake_entry[4], t->mux_timeouts,
 		 t->sep_pg_cleared ? "cleared" : "kept");
-	dev_info(s->dev, "T8103: SEP power state %#x at the commit (gate wait %d)\n", t->sep_ps,
-		 t->sep_ps_gated);
+	dev_info(s->dev, "T8103: SEP power state %#x at the commit (gate wait %d), requested SLP_DDR=%d, AOP bound %d, PMP bound %d, PMP stop %#x\n",
+		 t->sep_ps, t->sep_ps_gated, t->keep_ddr, t->aop_bound, t->pmp_bound,
+		 t->pmp_result);
 	dev_dbg(s->dev, "T8103: stopped PMP %#x SIO %#x DCP %#x DCPEXT %#x, memory cache %#x, quiesce timeouts %u, IPIs pending %#x\n",
 		t->pmp_result, t->sio_result, t->dcp_result, t->dcpext_result, t->slc_result,
 		t->quiesce_timeouts, t->aic_result);
@@ -2291,6 +2347,7 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.own_wake = true,
 	.wdt_wd1 = true,
 	.smc_gen1_keys = true,
+	.require_enclave = true,
 	.strict_gate_inventory = true,
 	.gate_coprocs = t8103_gate_coprocs,
 	.ngate_coprocs = ARRAY_SIZE(t8103_gate_coprocs),

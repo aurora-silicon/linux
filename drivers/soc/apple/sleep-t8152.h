@@ -89,10 +89,18 @@ static const struct apple_sleep_extra_off t8152_extra_off[] = {
 };
 
 static const struct apple_sleep_gate_coproc t8152_gate_coprocs[] = {
-	{ .path = "/soc/display@286e00000", .must_stop = true, .ps = 0x14000, .ps_ro = true },
-	{ .path = "/soc/dcp@286e00000", .must_stop = true, .ps = 0x14000, .ps_ro = true },
-	{ .path = "/soc/display@32ae00000", .must_stop = true, .ps = 0xe00, .ps_ro = true },
-	{ .path = "/soc/display@502e00000", .must_stop = true, .ps = 0xaa0, .ps_ro = true },
+	{ .path = "/soc/display@286e00000", .must_stop = true, .ps = 0x14000, .ps_ro = true,
+	  .psd_start = 0x74, .psd_end = 0x80 },
+	{ .path = "/soc/dcp@286e00000", .must_stop = true, .ps = 0x14000, .ps_ro = true,
+	  .psd_start = 0x74, .psd_end = 0x80 },
+	{ .path = "/soc/display@32ae00000", .must_stop = true, .ps = 0xe00, .ps_ro = true,
+	  .psd_start = 0x82, .psd_end = 0x87 },
+	{ .path = "/soc/dcp@32ae00000", .must_stop = true, .ps = 0xe00, .ps_ro = true,
+	  .psd_start = 0x82, .psd_end = 0x87 },
+	{ .path = "/soc/display@502e00000", .must_stop = true, .ps = 0xaa0, .ps_ro = true,
+	  .psd_start = 0x8a, .psd_end = 0x8f },
+	{ .path = "/soc/dcp@502e00000", .must_stop = true, .ps = 0xaa0, .ps_ro = true,
+	  .psd_start = 0x8a, .psd_end = 0x8f },
 	{ .path = "/soc/pmp@300500000", .must_stop = true, .ps = T8152_PS_PMP },
 	{ "/soc/nvme@325cc0000" },
 	{ "/soc/input@314600000" },
@@ -650,7 +658,7 @@ static void t8152_wake(struct apple_sleep *s)
 	 * iBoot leaves the T8152 APCIe block with the AUS5 PHY gated/cold,
 	 * PHY tunables cleared, and RC lane-cfg reset to 0x103 (all lanes on
 	 * port 0). Re-run the Gen5/AUS5 PHY and RC bring-up (matching Aura's
-	 * j873_pcie_prep() / pcie_t6050 stage_s()) so pcie-apple can retrain
+	 * t8152_pcie_prep() / pcie_t6050 stage_s()) so pcie-apple can retrain
 	 * every port (N1, Ethernet, SD reader) on resume.
 	 */
 	t8152_apcie_prep_ret = -ENODEV;

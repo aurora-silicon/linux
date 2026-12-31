@@ -54,16 +54,32 @@ static const struct dpavid_case dpavid_cases[] = {
 	  "DCPDP13Service", 0, 3, true },
 	{ "v2 ep 0x2a: DP13 unit 0, other interface", DPAVID_V2, DPAVSERV_ENDPOINT_V2,
 	  DPAVID_NAME, "DCPDP13Service", 0, 1, true },
+	/* M5 Pro (T6050 dcpext1), USB-C to HDMI adapter, firmware 27.2: EPICUnit 0. */
 	{ "v2 ep 0x2a: DP2HDMI unit 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
-	  "AppleDCPDP2HDMI", 0, 3, false },
+	  "AppleDCPDP2HDMI", 0, 1, true },
+	{ "v2 ep 0x2a: DP2HDMI unit 0, other interface", DPAVID_V2, DPAVSERV_ENDPOINT_V2,
+	  DPAVID_NAME, "AppleDCPDP2HDMI", 0, 5, true },
+	{ "v2 ep 0x2a: DP2HDMI unit != channel", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "AppleDCPDP2HDMI", 2, 3, false },
 	{ "v2 ep 0x2a: channel 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "DCPDP13Service", 0, 0, false },
 	{ "v2 ep 0x2a: channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "DCPDP13Service", 0x10000, 0x10000, false },
 	{ "v2 ep 0x2a: no class", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  NULL, 3, 3, false },
-	{ "v2 ep 0x2a: DCPDPService class", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	/* M4 Pro USB-C to HDMI dock: DCPDPService with EPICUnit 0 on a dynamic interface. */
+	{ "v2 ep 0x2a: DCPDPService unit 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "DCPDPService", 0, 1, true },
+	{ "v2 ep 0x2a: DCPDPService unit 0, other interface", DPAVID_V2, DPAVSERV_ENDPOINT_V2,
+	  DPAVID_NAME, "DCPDPService", 0, 21, true },
+	{ "v2 ep 0x2a: DCPDPService unit 1", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "DCPDPService", 1, 1, false },
+	{ "v2 ep 0x2a: DCPDPService unit == channel", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "DCPDPService", 3, 3, false },
+	{ "v2 ep 0x2a: DCPDPService channel 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "DCPDPService", 0, 0, false },
+	{ "v2 ep 0x2a: DCPDPService channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "DCPDPService", 0, 0x10000, false },
 	/* T6050 dcpext0's HDMI converter: EPICUnit 0 on a dynamic interface. */
 	{ "v2 ep 0x2a: PS190 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "AppleDCPPS190", 0, 1, true },
@@ -74,11 +90,10 @@ static const struct dpavid_case dpavid_cases[] = {
 	{ "v2 ep 0x2a: PS190 channel 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "AppleDCPPS190", 0, 0, false },
 	/*
-	 * AFKV2 on the classic DPAV endpoint: the MCDP29xx/PS186/PS190 converters
+	 * AFKV2 on the classic DPAV endpoint: DP-to-HDMI converters
 	 * and the generic external DP classes (DCPDP13Service, DCPDP2XService,
 	 * DCPDPService, AppleDCPBaobabExternalDisplay), with EPICUnit 0 and a
-	 * bounded dynamic interface-id. AppleDCPDP2HDMI and other classes stay
-	 * refused.
+	 * bounded dynamic interface-id.
 	 */
 	{ "v2 ep 0x28: DP13 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPDP13Service", 0, 7, true },
@@ -99,7 +114,15 @@ static const struct dpavid_case dpavid_cases[] = {
 	{ "v2 ep 0x2a: DP2X class", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "DCPDP2XService", 1, 1, false },
 	{ "v2 ep 0x28: DP2HDMI unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
-	  "AppleDCPDP2HDMI", 0, 1, false },
+	  "AppleDCPDP2HDMI", 0, 1, true },
+	{ "v2 ep 0x28: DP2HDMI unit 0, other interface", DPAVID_V2, DPAVSERV_ENDPOINT,
+	  DPAVID_NAME, "AppleDCPDP2HDMI", 0, 5, true },
+	{ "v2 ep 0x28: DP2HDMI unit == channel", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPDP2HDMI", 1, 1, false },
+	{ "v2 ep 0x28: DP2HDMI channel 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPDP2HDMI", 0, 0, false },
+	{ "v2 ep 0x28: DP2HDMI channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPDP2HDMI", 0, 0x10000, false },
 	{ "v2 ep 0x28: MCDP29XX unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "AppleDCPMCDP29XX", 0, 5, true },
 	{ "v2 ep 0x28: MCDP2900 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
@@ -172,6 +195,9 @@ static void dpavid_admission(struct kunit *test)
 	struct apple_epic_service *svc;
 	struct apple_dcp_afkep *ep;
 	struct apple_dcp *dcp;
+
+	if (c->role == DPAVID_EXT26 && !IS_ENABLED(CONFIG_APPLE_T8122_FW26))
+		kunit_skip(test, "needs CONFIG_APPLE_T8122_FW26");
 
 	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 	ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);

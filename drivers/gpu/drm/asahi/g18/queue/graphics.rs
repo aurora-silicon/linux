@@ -219,7 +219,7 @@ impl DataView {
             .reserved_mem_region_to_resource_byname(c_str!("gfx-data"))?;
         mmu::validate_t8152_reserved_region(
             resource.start(),
-            resource.size(),
+            resource.size().into_raw(),
             DATA_SIZE as u64,
         )?;
         let ctr: u64;

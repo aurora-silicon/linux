@@ -87,6 +87,7 @@ typedef uint32_t u32;
 #define DWC3_GCTL_PWRDNSCALE(n) ((n)<<19)
 #define DWC3_GCTL_PWRDNSCALE_MASK GENMASK(31,19)
 #define DWC3_GCTL_GBLHIBERNATIONEN BIT(1)
+#define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 #define dev_err_probe(dev,err,...) fake_dev_err_probe(err)
 #define GFP_KERNEL 0
 #define DWC3_DEFAULT_PROPERTIES ((struct properties){0})
@@ -96,8 +97,12 @@ struct device { const char *of_node; bool host_only; void *driver_data; };
 static void dev_set_drvdata(struct device *d,void *data) { d->driver_data=data; }
 struct dwc3_glue_ops { int unused; };
 static const struct dwc3_glue_ops dwc3_apple_glue_ops;
+struct clk { unsigned long rate; };
+static unsigned long clk_get_rate(struct clk *c) { return c->rate; }
 struct dwc3 {
     struct device *dev;
+    struct clk *susp_clk;
+    u32 susp_clk_rate;
     const struct dwc3_glue_ops *glue_ops;
     unsigned lock;
     struct { unsigned hwparams0; } hwparams;
@@ -105,7 +110,7 @@ struct dwc3 {
     u32 current_dr_role, gctl, dctl;
     unsigned num_usb2_ports, num_usb3_ports;
 };
-struct properties { bool xhci_run_in_s2idle; };
+struct properties { bool xhci_run_in_s2idle, usb3_hub_no_u1; unsigned susp_clk_rate; };
 struct dwc3_probe_data {
     struct dwc3 *dwc;
     void *res;
@@ -121,6 +126,7 @@ struct dwc3_apple {
     unsigned lock;
     int state;
     void *apple_regs, *reset, *usb2_phy;
+    u32 susp_clk_rate;
     bool reset_pending, core_active;
     unsigned usb2_power_off_pending, usb3_power_off_pending;
     bool idle_rpm, rpm_held, pre_core_rpm, sleep_phy_wait, sleep_syscore;
@@ -183,6 +189,7 @@ static int dwc3_apple_core_stop(struct dwc3_apple *a) { (void)a; return stop_err
                                sleep_phase + "\n" + hw_defs(apple) + "struct dwc3_apple {", 1)
     program += enum + "\n" + cio_defines + function(core,"dwc3_set_prtcap")
     program += function(core,"dwc3_core_soft_reset") + function(core,"dwc3_core_set_initial_role")
+    program += function(core,"dwc3_set_power_down_clk_scale")
     program += r'''
 static int dwc3_core_init(struct dwc3 *dwc)
 { core_calls++; mode_at_init=DWC3_GCTL_PRTCAP(dwc->gctl); dr_mode_at_init=dwc->dr_mode;
@@ -194,6 +201,7 @@ static int dwc3_core_probe(const struct dwc3_probe_data *data)
     /* The production slice runs after mapping, clock enable, lock init and hwparams. */
     io_ready=true;
     dwc->hwparams.hwparams0=DWC3_GHWPARAMS0_MODE_DRD;
+    dwc->susp_clk_rate=data->properties.susp_clk_rate;
 ''' + sequence + r'''
     return 0;
 err_free_event_buffers:
@@ -277,6 +285,28 @@ int main(void)
     clean(); dev.of_node="apple,t8103-dwc3"; a.hw=&dwc3_apple_t8103_hw; stall_reset=false;
     assert(!dwc3_apple_core_start(&a,DWC3_APPLE_HOST) && cio_writes==5);
     puts("ok 6 - host-first CIO values after core admission, old and device paths preserved");
+    clean(); dev.host_only=false; a.susp_clk_rate=200000;
+    assert(dwc3_apple_core_init(&a,DWC3_APPLE_DEVICE)==-ETIMEDOUT && !a.dwc.susp_clk_rate);
+    /* The failed probe cleared the core's struct: the retry passes the rate again. */
+    assert(!dwc3_apple_core_init(&a,DWC3_APPLE_HOST) && a.dwc.susp_clk_rate==200000);
+    for (int session=0; session<3; session++) {
+        /* A reset between two cable sessions brings the reset value back. */
+        a.dwc.gctl=DWC3_GCTL_PWRDNSCALE(0x618)|0x1006;
+        assert(!dwc3_apple_core_init(&a,DWC3_APPLE_HOST));
+        dwc3_set_power_down_clk_scale(&a.dwc);
+        assert(a.dwc.gctl==(DWC3_GCTL_PWRDNSCALE(13)|0x1006));
+        /* Only the rate: the core has no clock of the glue's to enable or disable. */
+        assert(!a.dwc.susp_clk);
+    }
+    struct clk own={ .rate=32000 };
+    a.dwc.susp_clk=&own; a.dwc.gctl=DWC3_GCTL_PWRDNSCALE(0x618);
+    dwc3_set_power_down_clk_scale(&a.dwc);
+    assert(a.dwc.gctl==DWC3_GCTL_PWRDNSCALE(2));
+    a.dwc.susp_clk=NULL; a.dwc.susp_clk_rate=0; a.dwc.gctl=DWC3_GCTL_PWRDNSCALE(0x618);
+    role_writes=0;
+    dwc3_set_power_down_clk_scale(&a.dwc);
+    assert(!role_writes && a.dwc.gctl==DWC3_GCTL_PWRDNSCALE(0x618));
+    puts("ok 7 - power-down scale from the glue's rate at every session, else the core's clock");
     return 0;
 }
 '''
@@ -290,7 +320,7 @@ int main(void)
     no_cio = program.replace(
         ' || dwc3_apple_host_before_core_init(appledwc, state)', '', 1)
     assert no_cio != program
-    print("TAP version 13\n1..7",flush=True)
+    print("TAP version 13\n1..8",flush=True)
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     with tempfile.TemporaryDirectory(prefix="dwc3-initial-role-") as directory:
         tmp=Path(directory)
@@ -306,7 +336,7 @@ int main(void)
             result=subprocess.run([str(binary)],capture_output=name!="production")
             if name=="production": result.check_returncode()
             elif result.returncode==0: raise RuntimeError(f"negative control passed: {name}")
-        print("ok 7 - late first-role, missing retry-role and native-CIO negative controls rejected")
+        print("ok 8 - late first-role, missing retry-role and native-CIO negative controls rejected")
     return 0
 
 

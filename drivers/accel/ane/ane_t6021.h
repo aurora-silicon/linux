@@ -52,6 +52,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/math.h>
+#include <linux/minmax.h>
+#include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/string.h>
 #include <linux/device.h>
@@ -436,12 +438,13 @@ struct ane_t6021 {
 	 */
 	u64 fw_alias_iova;
 	/* Per-window mapped extents (iova, bytes) — teardown unmaps
-	 * exactly these, because the windows are not assumed adjacent
-	 * (there can be a hole between SEG0 and SEGi) and unmapping a page
-	 * that was never mapped trips a WARN in dart_unmap_pages
+	 * exactly these (up to three firmware windows plus the IOVA == PA
+	 * PMU page), because the windows are not assumed adjacent (there
+	 * can be a hole between SEG0 and SEGi) and unmapping a page that
+	 * was never mapped trips a WARN in dart_unmap_pages
 	 * (io-pgtable-dart.c). Set only on successful map.
 	 */
-#define ANE_FW_ALIAS_MAX_WIN	3
+#define ANE_FW_ALIAS_MAX_WIN	4
 	u64 fw_alias_ext_iova[ANE_FW_ALIAS_MAX_WIN];
 	size_t fw_alias_ext_len[ANE_FW_ALIAS_MAX_WIN];
 	int fw_alias_extn;
@@ -485,14 +488,44 @@ struct ane_t6021 {
  * runtime IOVA reservation on this kernel, so every DMA allocation
  * site must refuse a mapping that overlaps the fw entry alias.
  */
+static inline bool ane_t6021_iova_disjoint(u64 a_start, u64 a_len,
+					   u64 b_start, u64 b_len)
+{
+	u64 a_last, b_last;
+
+	if (!a_len || !b_len)
+		return true;
+	if (check_add_overflow(a_start, a_len - 1, &a_last) ||
+	    check_add_overflow(b_start, b_len - 1, &b_last))
+		return false;
+	return a_last < b_start || b_last < a_start;
+}
+
 static inline bool ane_t6021_fw_alias_iova_ok(const struct ane_t6021 *ane,
 					      dma_addr_t iova, size_t size)
 {
-	u64 lo = ane->fw_alias_iova;
+	u64 end_incl;
+	int i;
 
-	if (!lo)
+	if (!size)
 		return true;
-	return iova + size <= lo || iova >= lo + ane->fw_size;
+	if (check_add_overflow((u64)iova, (u64)size - 1, &end_incl))
+		return false;
+	if (ane->fw_alias_extn > 0) {
+		int n = min_t(int, ane->fw_alias_extn, ANE_FW_ALIAS_MAX_WIN);
+
+		for (i = 0; i < n; i++) {
+			if (!ane_t6021_iova_disjoint(iova, size,
+						     ane->fw_alias_ext_iova[i],
+						     ane->fw_alias_ext_len[i]))
+				return false;
+		}
+		return true;
+	}
+	if (!ane->fw_alias_iova)
+		return true;
+	return ane_t6021_iova_disjoint(iova, size, ane->fw_alias_iova,
+				       ane->fw_size);
 }
 
 /* ane_t6021_rtkit.c */

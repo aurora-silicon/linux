@@ -100,7 +100,7 @@ def build_harness(mutation=None):
         render_direct,
         'let mut dependencies = pair.own_dependencies(self.owner, packet)?;',
         'dependencies.compute_count = loan.compute_count;',
-        'let mut holds = KVec::with_capacity(qid_holds.len(), GFP_KERNEL)?;',
+        'let mut holds = sources.take_holds();',
         'let render = port.render_lock();',
         'if !lease.is_current() {\n                return Err(EBUSY);',
         'self.admission.publication_barriers(',

@@ -889,7 +889,14 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->max_b,
 			p->bframes ? (fw->kind == AVE_LAYOUT_6070 ? 1 : 3) : 0);
 	ave_start_put32(cmd, l->ref_depth, p->bframes ? 3 : 1);
-	ave_start_put32(cmd, l->idr_interval, p->gop);
+	/*
+	 * At the 11-bit POC wrap, low-delay HEVC on the 26A428 layout
+	 * selects SPS reference set zero despite signalling no sets.
+	 * Start a new GOP before that slice can be emitted.
+	 */
+	ave_start_put32(cmd, l->idr_interval,
+			fw->counted && hevc && !p->bframes ?
+				min_t(u32, p->gop, 2048) : p->gop);
 
 	/* Picture size class, which is also the throughput mode */
 	ave_start_put32(cmd, l->size_class,

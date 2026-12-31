@@ -80,6 +80,10 @@ struct apple_rtkit_inherited_buffer {
  * under a raw_spinlock_t (no sleeping locks, no allocations, no non-raw
  * spinlocks), allowing a threaded mailbox such as G17 to drain normal
  * application notifications directly in the primary hard-IRQ handler.
+ *
+ * Without CONFIG_PREEMPT_RT a spinlock_t does not sleep. A client whose
+ * callback takes one may set this flag on such a kernel only, and has to tell
+ * lockdep so in the callback, with a DEFINE_WAIT_OVERRIDE_MAP().
  */
 #define APPLE_RTKIT_RECV_EARLY_RAW		BIT(5)
 
@@ -106,6 +110,14 @@ struct apple_rtkit_inherited_buffer {
  *                 should return true if it handled the message. If it
  *                 returns false, the message will be passed on to the
  *                 worker thread.
+ * @polled_ack:    Optional callback for an application-endpoint message
+ *                 received during a polled sleep transition (with rx_lock
+ *                 held and interrupts disabled). If the firmware blocks its
+ *                 power-state transition until the message is answered,
+ *                 write the reply word to *@reply and return true; RTKit
+ *                 sends it on the same endpoint through the polled echo
+ *                 queue (or hands it off to the acknowledgment worker when
+ *                 polling ends).
  * @shmem_setup:   Setup shared memory buffer. A nonzero input iova requests a
  *                 mapping of firmware-owned memory; validate the ownership
  *                 before mapping it. Otherwise allocate a Linux-owned buffer.
@@ -123,6 +135,9 @@ struct apple_rtkit_inherited_buffer {
  *                 Return true to log at debug instead of info. Called in
  *                 process context; strings are borrowed until return. Records
  *                 are acknowledged regardless of the chosen log level.
+ * @syslog_rx:     Optional callback for a decoded, NUL-terminated syslog
+ *                 record, called in process context right after logging.
+ *                 Strings are borrowed until return.
  * @protocol_version: Optional exact protocol version required by the client.
  *                 Zero retains normal highest-supported-version negotiation.
  */
@@ -132,10 +147,12 @@ struct apple_rtkit_ops {
 	void (*recv_message)(void *cookie, u8 endpoint, u64 message);
 	void (*recv_message_timed)(void *cookie, u8 endpoint, u64 message, u64 received_ns);
 	bool (*recv_message_early)(void *cookie, u8 endpoint, u64 message);
+	bool (*polled_ack)(void *cookie, u8 endpoint, u64 message, u64 *reply);
 	int (*shmem_setup)(void *cookie, struct apple_rtkit_shmem *bfr);
 	int (*shmem_setup_ep)(void *cookie, u8 endpoint, struct apple_rtkit_shmem *bfr);
 	void (*shmem_destroy)(void *cookie, struct apple_rtkit_shmem *bfr);
 	bool (*syslog_is_debug)(void *cookie, const char *context, const char *message);
+	void (*syslog_rx)(void *cookie, const char *context, const char *message);
 	u16 protocol_version;
 };
 
@@ -415,6 +432,8 @@ int apple_rtkit_warm_restart(struct apple_rtkit *rtk);
  */
 int apple_rtkit_ans_prepare(struct apple_rtkit *rtk);
 int apple_rtkit_ans_check(struct apple_rtkit *rtk);
+int apple_rtkit_ans_managed_idle(struct apple_rtkit *rtk, u32 *step, u32 *status);
+int apple_rtkit_ans_managed_check(struct apple_rtkit *rtk, u32 *ap, u32 *iop, u32 *status);
 void apple_rtkit_ans_release(struct apple_rtkit *rtk);
 int apple_rtkit_ans_start(struct apple_rtkit *rtk, void __iomem *cpu_control);
 int apple_rtkit_ans_finish(struct apple_rtkit *rtk);
@@ -495,6 +514,14 @@ int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control);
  * @cpu_control: the ASC's CPU control register.
  */
 int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
+/*
+ * apple_rtkit_sleep_return() for a caller that knows by itself that the power was lost since
+ * the stop. After a dark wake the PM core clears pm_resume_via_firmware() for the next sleep,
+ * so when that one fails the flag says nothing about a co-processor the first sleep stopped.
+ */
+int apple_rtkit_slept_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
 /*
  * Same as apple_rtkit_sleep_return() for a coprocessor whose RX was held
  * across the sleep (via apple_rtkit_hold_rx()): arms warm restart and I2A
@@ -559,6 +586,8 @@ int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint);
  */
 void apple_rtkit_polled_begin(struct apple_rtkit *rtk);
 void apple_rtkit_polled_end(struct apple_rtkit *rtk);
+/* Between begin and end, drain pending echoes and send a message without waiting for a reply. */
+int apple_rtkit_polled_send(struct apple_rtkit *rtk, u8 ep, u64 msg);
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want);
 int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us);
 /* Then the IOP's IDLE, acknowledged: adds the time it took to *@us, which it does not zero */

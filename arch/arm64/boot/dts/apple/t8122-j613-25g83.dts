@@ -3,6 +3,10 @@
 #include "t8122-j613.dts"
 #include "t8122-j613-dcp-25g83.dtsi"
 
+&dcp {
+	apple,display-mux-arbitration;
+};
+
 /*
  * Bind the MTP by its SoC compatible only: U-Boot's generic helper starts
  * and quiesces it, after which the 25G83 MTP firmware data-aborts.

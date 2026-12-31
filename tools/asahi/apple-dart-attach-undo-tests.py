@@ -12,7 +12,7 @@ free them as soon as the attach returns. The failed device's streams must
 also leave the failed domain's stream maps, except a locked stream the attach
 reached, whose firmware root the domain still has to unmap when it is freed.
 
---ref tests drivers/iommu/apple-dart.c of an older revision instead.
+--ref tests the driver of an older revision instead.
 """
 from pathlib import Path
 import argparse
@@ -20,6 +20,10 @@ import re
 import subprocess
 import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 FUNCTIONS = ('apple_dart_mod_streams', 'apple_dart_domain_add_streams',
@@ -74,6 +78,7 @@ struct apple_dart_domain {
 	void *dcp;
 	bool finalized;
 	struct apple_dart_atomic_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
+	unsigned char fw_mapped_ttbrs[MAX_DARTS_PER_DEVICE];
 	struct iommu_domain domain;
 };
 #define for_each_stream_map(i, base, stream_map)                               \
@@ -279,14 +284,13 @@ def function(text, name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--source', type=Path, help='an apple-dart.c to test (default: this tree)')
-    parser.add_argument('--ref', help='test drivers/iommu/apple-dart.c of this revision instead')
+    parser.add_argument('--source', type=Path, help='a driver source to test (default: this tree)')
+    parser.add_argument('--ref', help='test the driver of this revision instead')
     args = parser.parse_args()
     if args.ref:
-        text = subprocess.check_output(['git', '-C', str(ROOT), 'show',
-                                        args.ref + ':drivers/iommu/apple-dart.c'], text=True)
+        text = dart_source(args.ref)
     else:
-        text = (args.source or ROOT / 'drivers/iommu/apple-dart.c').read_text()
+        text = args.source.read_text() if args.source else dart_source()
 
     bodies = []
     for name in FUNCTIONS:

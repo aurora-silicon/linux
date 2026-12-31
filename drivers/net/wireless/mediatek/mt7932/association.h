@@ -305,26 +305,74 @@ struct mt7932_peer_ids {
 	u8 station[2], wtbl[4];
 };
 
-/* Firmware owns association IE generation. iwd always declares BSS transition
- * and FILS capability bits even for ordinary OPEN authentication. Accept only
- * those declarations (or zero subsets), not a FILS operation or arbitrary IE
- * carriage request. The generated capabilities are reported separately.
+/* WAPI uses element 68, which IEEE 802.11 assigns to BSS AC Access Delay, an
+ * element only an AP sends. OSEN is the Wi-Fi Alliance OSU Server-only
+ * authenticated layer 2 Encryption Network element.
+ */
+#define MT7932_EID_WAPI			68
+#define MT7932_OUI_TYPE_WFA_OSEN	0x12
+
+/* Firmware builds the association request on every arm, so the OPEN arm
+ * ignores the capability declarations a supplicant adds to the connect IEs,
+ * as the PSK, SAE and OWE arms do: Extended Capabilities and Supported
+ * Operating Classes from wpa_supplicant (and MBO-OCE when it is built with
+ * MBO), Extended Capabilities and RM Enabled Capabilities from iwd. Refuse a
+ * malformed list and the elements that ask for security or an authentication
+ * this arm can't provide: RSN, RSNXE, WPA, WAPI, OSEN, FT, OWE Diffie-Hellman,
+ * FILS and the WPS element that starts a Wi-Fi Protected Setup exchange. The
+ * request the firmware sent is reported separately.
  */
 static inline bool mt7932_open_ies(const u8 *ies, size_t length)
 {
-	unsigned int i;
+	const struct element *elem;
 
 	if (!length)
 		return true;
-	if (!ies || length != 12 || ies[0] != 127 || ies[1] != 10)
+	if (!ies)
 		return false;
-	for (i = 0; i < 10; i++) {
-		u8 allowed = i == 2 ? 8 : i == 9 ? 1 : 0;
+	for_each_element(elem, ies, length) {
+		const u8 *data = elem->data;
+		u32 oui;
 
-		if (ies[i + 2] & ~allowed)
+		switch (elem->id) {
+		case WLAN_EID_RSN:
+		case WLAN_EID_RSNX:
+		case WLAN_EID_MOBILITY_DOMAIN:
+		case WLAN_EID_FAST_BSS_TRANSITION:
+		case MT7932_EID_WAPI:
 			return false;
+		case WLAN_EID_VENDOR_SPECIFIC:
+			if (elem->datalen < 4)
+				break;
+			oui = get_unaligned_be24(data);
+			if (oui == WLAN_OUI_MICROSOFT &&
+			    (data[3] == WLAN_OUI_TYPE_MICROSOFT_WPA ||
+			     data[3] == WLAN_OUI_TYPE_MICROSOFT_WPS))
+				return false;
+			if (oui == WLAN_OUI_WFA && data[3] == MT7932_OUI_TYPE_WFA_OSEN)
+				return false;
+			break;
+		case WLAN_EID_EXTENSION:
+			/* An extension element starts with its extended ID. */
+			if (!elem->datalen)
+				return false;
+			switch (data[0]) {
+			case WLAN_EID_EXT_FILS_REQ_PARAMS:
+			case WLAN_EID_EXT_FILS_KEY_CONFIRM:
+			case WLAN_EID_EXT_FILS_SESSION:
+			case WLAN_EID_EXT_FILS_HLP_CONTAINER:
+			case WLAN_EID_EXT_FILS_IP_ADDR_ASSIGN:
+			case WLAN_EID_EXT_KEY_DELIVERY:
+			case WLAN_EID_EXT_FILS_WRAPPED_DATA:
+			case WLAN_EID_EXT_FILS_PUBLIC_KEY:
+			case WLAN_EID_EXT_FILS_NONCE:
+			case WLAN_EID_EXT_DH_PARAMETER:
+				return false;
+			}
+			break;
+		}
 	}
-	return true;
+	return for_each_element_completed(elem, ies, length);
 }
 
 /* Bounded, nonsecret subset of firmware-generated request IEs. Unknown/vendor

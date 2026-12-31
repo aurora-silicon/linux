@@ -14,6 +14,7 @@ typedef uint32_t u32;
 typedef u64 dma_addr_t;
 #define __packed
 #define ISP_MAX_PLANES 4
+#define ISP_MIN_FRAMES 2
 #define ISP_MAX_BUFFERS 16
 #define ISP_CAPMETA_BUFFERS 8
 #define ISP_CMD_AREA_SIZE(n) (16 + 64 * (32 + (n)))
@@ -162,7 +163,17 @@ static u64 max_u64(u64 a, u64 b)
 	return a > b ? a : b;
 }
 
+static unsigned int list_count_nodes(struct list_head *head)
+{
+	unsigned int count = 0;
+
+	for (struct list_head *node = head->next; node != head; node = node->next)
+		count++;
+	return count;
+}
+
 struct isp_surf {
+	struct list_head head;
 	u64 iova, size;
 	bool submitted;
 	void *virt;
@@ -201,24 +212,26 @@ struct isp_channel {
 
 struct isp_format {
 	unsigned int num_planes;
-	size_t plane_size[4];
+	size_t plane_size[4], total_size;
 };
 
 struct hardware {
 	bool scl1, resident_fw;
-	unsigned int capture_meta_size;
+	unsigned int meta_size, capture_meta_size;
 };
 
 struct apple_isp {
 	void *dcp;
 	bool capture_indicator_asserted, privacy_revoked;
-	bool face_detection;
+	bool face_detection, mlvnr_enabled;
 	struct isp_format fmt;
 	struct isp_channel *chan_bh;
 	const struct hardware *hw;
 	struct isp_surf *meta_surfs[ISP_MAX_BUFFERS];
 	struct isp_surf *capmeta_surfs[ISP_CAPMETA_BUFFERS];
 	struct isp_surf *bt_surf;
+	struct isp_surf *discard[ISP_MIN_FRAMES];
+	struct list_head recycle;
 	struct list_head bufs_pending, bufs_submitted, bufs_returned;
 	void *cmd_virt;
 	u64 cmd_iova, fw_iova_mask;
@@ -228,7 +241,7 @@ struct apple_isp {
 	struct vb2_queue *active_vbq;
 	unsigned long state;
 	unsigned int capture_notifications;
-	void *exposure_priority, *power_line_frequency, *face_detect;
+	void *exposure_priority, *power_line_frequency, *face_detect, *sharpness;
 	bool ipc_failed;
 	int fw_state;
 	u64 buffer_tag;
@@ -363,11 +376,14 @@ static int apple_isp_privacy_set(struct apple_isp *isp, bool on)
 static void apple_isp_stop_capture(struct apple_isp *isp);
 
 /* These fixtures exercise the non-P010/J613 path. P010 has kernel KUnit coverage. */
+#define ISP_FW_OFF 1
 #define ISP_FW_DEAD 3
 /* The zero-initialized fixtures run the firmware (#1445's stop checks for it). */
 #define ISP_FW_RUNNING 0
 #define __set_bit set_bit
+#define lockdep_assert_held(lock) ((void)(lock))
 static bool isp_is_p010(struct apple_isp *isp) { return false; }
+static bool isp_has_p010(struct apple_isp *isp) { return false; }
 static bool isp_supports_p010(struct apple_isp *isp) { return false; }
 static unsigned int isp_num_meta(struct apple_isp *isp) { return ISP_MAX_BUFFERS; }
 static unsigned int isp_num_rendered(struct apple_isp *isp) { return ISP_MAX_BUFFERS; }
@@ -375,6 +391,34 @@ static int isp_ipc_resync(struct apple_isp *isp) { return 0; }
 static void isp_meta_read_exposure(struct apple_isp *isp, struct isp_surf *surf) { }
 static bool isp_p010_buffer_matches(struct isp_format *fmt, struct isp_buffer *buf, const struct isp_buflist_buffer *desc) { return false; }
 static bool apple_isp_firmware_halt(struct apple_isp *isp) { quiescent = true; return false; }
+
+static unsigned int live_surfaces, fail_surface;
+
+static struct isp_surf *isp_alloc_surface(struct apple_isp *isp, size_t size)
+{
+	struct isp_surf *surf;
+
+	CHECK(size == 6144);
+	if (live_surfaces + 1 == fail_surface)
+		return NULL;
+	surf = calloc(1, sizeof(*surf));
+	CHECK(surf);
+	surf->iova = 0x40000000 + ++live_surfaces * 8192;
+	return surf;
+}
+
+static struct isp_surf *isp_alloc_surface_vmap(struct apple_isp *isp, size_t size)
+{
+	return isp_alloc_surface(isp, size);
+}
+
+static void isp_free_surface(struct apple_isp *isp, struct isp_surf *surf)
+{
+	CHECK(live_surfaces && (!surf->submitted || quiescent));
+	live_surfaces--;
+	free(surf);
+}
+
 /* DRIVER FUNCTIONS */
 int main(void)
 {
@@ -467,6 +511,16 @@ int main(void)
 			}
 		}
 	}
+	/* A partial allocation must unwind without publishing any target. */
+	isp.fmt.total_size = 6144;
+	isp.mlvnr_enabled = true;
+	INIT_LIST_HEAD(&isp.bufs_returned);
+	isp.ipc_error = 0;
+	fail_surface = 2;
+	CHECK(apple_isp_start_streaming(&isp) == -ENOMEM);
+	CHECK(quiescent && !live_surfaces && !isp.discard[0]);
+	fail_surface = 0;
+
 	/* Reuse the same metadata objects after each failed, retired session. */
 	mutate = false;
 	for (unsigned int caps = 0; caps < 2; caps++) {
@@ -480,6 +534,7 @@ int main(void)
 			sends = 0;
 			CHECK(apple_isp_start_streaming(&isp) == -ETIME);
 			CHECK(quiescent && metadata[0].submitted);
+			CHECK(!live_surfaces && !isp.discard[0]);
 			if (phase == 2)
 				CHECK(capmeta[0].submitted);
 			fail_at = 0;
@@ -489,7 +544,10 @@ int main(void)
 			CHECK(!apple_isp_start_streaming(&isp));
 			CHECK(sent_meta == ISP_MAX_BUFFERS);
 			CHECK(sent_capmeta == (caps ? ISP_CAPMETA_BUFFERS : 0));
-			apple_isp_stop_camera(&isp);
+			CHECK(live_surfaces == ISP_MIN_FRAMES);
+			CHECK(isp_rendered_in_flight(&isp) == ISP_MIN_FRAMES);
+			apple_isp_stop_streaming(&isp);
+			CHECK(quiescent && !live_surfaces && !isp.discard[0]);
 		}
 	}
 	puts("PASS: immutable ownership with mutable batches, timeout and full pools");

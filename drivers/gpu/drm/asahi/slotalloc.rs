@@ -194,7 +194,12 @@ impl<T: SlotItem> SlotAllocator<T> {
     /// this threshold.
     pub(crate) fn set_limit(&self, limit: Option<NonZeroUsize>) {
         let mut inner = self.0.inner.lock();
-        inner.slot_limit = limit.unwrap_or(NonZeroUsize::MAX).get();
+        let old_limit = inner.slot_limit;
+        let new_limit = limit.unwrap_or(NonZeroUsize::MAX).get();
+        inner.slot_limit = new_limit;
+        if new_limit > old_limit {
+            self.0.cond.notify_all();
+        }
     }
 
     /// Gets a fresh slot, optionally reusing a previous allocation if a `SlotToken` is provided.
@@ -252,10 +257,12 @@ impl<T: SlotItem> SlotAllocator<T> {
         let mut inner = self.0.inner.lock();
 
         if let Some(token) = token {
-            if (token.slot as usize) < inner.slot_limit {
-                let idx = token.slot as usize;
-                let matches = inner.slots[idx]
-                    .as_ref()
+            let idx = token.slot as usize;
+            if idx < inner.slot_limit {
+                let matches = inner
+                    .slots
+                    .get(idx)
+                    .and_then(Option::as_ref)
                     .is_some_and(|entry| entry.get_time == token.time);
                 if matches {
                     let entry = inner.slots[idx].take().unwrap();
@@ -311,6 +318,14 @@ impl<T: SlotItem> SlotAllocator<T> {
                 }
                 first = false;
                 if self.0.cond.wait_interruptible(&mut inner) {
+                    if inner
+                        .slots
+                        .iter()
+                        .take(inner.slot_limit)
+                        .any(Option::is_some)
+                    {
+                        self.0.cond.notify_one();
+                    }
                     return Err(ERESTARTSYS);
                 }
             } else {
@@ -486,5 +501,284 @@ mod tests {
         let reused = alloc.try_get(Some(token)).unwrap();
         assert!(!reused.changed());
         assert_eq!(reused.slot(), token.last_slot());
+    }
+
+    #[test]
+    fn test_get_inner_out_of_bounds_token_slot_no_panic() {
+        let alloc = make_allocator(2);
+        let oob_token = SlotToken { time: 1, slot: 99 };
+
+        let guard = alloc.try_get(Some(oob_token)).unwrap();
+        assert!(guard.changed());
+        assert!(guard.slot() < 2);
+        drop(guard);
+
+        let empty_alloc = make_allocator(0);
+        let zero_token = SlotToken { time: 1, slot: 0 };
+        assert!(empty_alloc.try_get(Some(zero_token)).is_err());
+    }
+
+    #[test]
+    fn test_set_limit_raise_wakes_blocked_waiter() -> Result {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use kernel::time::{delay::fsleep, Delta};
+        use kernel::workqueue;
+
+        let alloc = make_allocator(2);
+        alloc.set_limit(NonZeroUsize::new(1));
+
+        // Hold slot 0 so slot 1 is the only free slot, initially excluded by slot_limit == 1.
+        let held = alloc.get(None)?;
+        assert_eq!(held.slot(), 0);
+        assert!(alloc.try_get(None).is_err());
+
+        let started = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let acquired = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let got_slot = Arc::new(AtomicU32::new(u32::MAX), GFP_KERNEL)?;
+
+        let alloc_w = alloc.clone();
+        let started_w = started.clone();
+        let acquired_w = acquired.clone();
+        let got_slot_w = got_slot.clone();
+
+        workqueue::system_dfl()
+            .try_spawn(GFP_KERNEL, move || {
+                started_w.store(true, Ordering::Release);
+                if let Ok(guard) = alloc_w.get(None) {
+                    got_slot_w.store(guard.slot(), Ordering::Release);
+                    drop(guard);
+                    acquired_w.store(true, Ordering::Release);
+                }
+            })
+            .map_err(|_| ENOMEM)?;
+
+        // Wait until the worker has entered get() and parked on the condvar.
+        let mut waited_ms = 0u32;
+        while !started.load(Ordering::Acquire) && waited_ms < 500 {
+            fsleep(Delta::from_millis(1));
+            waited_ms += 1;
+        }
+        assert!(started.load(Ordering::Acquire));
+        fsleep(Delta::from_millis(20));
+        assert!(!acquired.load(Ordering::Acquire));
+
+        // Raising slot_limit while slot 0 is still held must wake the waiter for slot 1.
+        alloc.set_limit(None);
+
+        waited_ms = 0;
+        while !acquired.load(Ordering::Acquire) && waited_ms < 1000 {
+            fsleep(Delta::from_millis(1));
+            waited_ms += 1;
+        }
+        assert!(acquired.load(Ordering::Acquire));
+        assert_eq!(got_slot.load(Ordering::Acquire), 1);
+
+        drop(held);
+        Ok(())
+    }
+
+    #[test]
+    fn test_signal_exit_relays_wakeup_when_slot_available_within_limit() -> Result {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use kernel::time::{delay::fsleep, Delta};
+        use kernel::workqueue;
+
+        struct CleanupGuard {
+            alloc: SlotAllocator<TestItem>,
+            held: Option<Guard<TestItem>>,
+            held2: Option<Guard<TestItem>>,
+            a_spawned: bool,
+            a_done: Arc<AtomicBool>,
+            b_spawned: bool,
+            b_done: Arc<AtomicBool>,
+        }
+
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                drop(self.held.take());
+                drop(self.held2.take());
+                self.alloc.0.cond.notify_all();
+
+                let mut waited_ms = 0u32;
+                while ((self.a_spawned && !self.a_done.load(Ordering::Acquire))
+                    || (self.b_spawned && !self.b_done.load(Ordering::Acquire)))
+                    && waited_ms < 2000
+                {
+                    fsleep(Delta::from_millis(1));
+                    waited_ms += 1;
+                }
+            }
+        }
+
+        let alloc = make_allocator(2);
+        alloc.set_limit(NonZeroUsize::new(1));
+
+        // Hold slot 0: slot 1 is free, but outside slot_limit == 1 -> no relay.
+        let held = alloc.get(None)?;
+        assert_eq!(held.slot(), 0);
+        {
+            let inner = alloc.0.inner.lock();
+            assert!(!inner
+                .slots
+                .iter()
+                .take(inner.slot_limit)
+                .any(Option::is_some));
+        }
+
+        // Raise slot_limit to 2: slot 1 is now free within limit -> relay applies.
+        alloc.set_limit(None);
+        {
+            let inner = alloc.0.inner.lock();
+            assert!(inner
+                .slots
+                .iter()
+                .take(inner.slot_limit)
+                .any(Option::is_some));
+        }
+
+        // Hold both slots so no slot is available.
+        let held2 = alloc.get(None)?;
+        assert_eq!(held2.slot(), 1);
+        {
+            let inner = alloc.0.inner.lock();
+            assert!(!inner
+                .slots
+                .iter()
+                .take(inner.slot_limit)
+                .any(Option::is_some));
+        }
+
+        // Exclusive-wakeup handoff: park waiter A first, then waiter B in `get()`.
+        // Dropping `held` emits a single `notify_one()` that wakes waiter A;
+        // waiter A declines the slot (as on ERESTARTSYS) and relays `notify_one()`
+        // because a slot is available within `slot_limit`, waking waiter B.
+        let a_started = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let a_relayed = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let a_done = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let b_started = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let b_acquired = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let b_done = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let b_slot = Arc::new(AtomicU32::new(u32::MAX), GFP_KERNEL)?;
+
+        let mut cleanup = CleanupGuard {
+            alloc: alloc.clone(),
+            held: Some(held),
+            held2: Some(held2),
+            a_spawned: false,
+            a_done: a_done.clone(),
+            b_spawned: false,
+            b_done: b_done.clone(),
+        };
+
+        let alloc_a = alloc.clone();
+        let a_started_w = a_started.clone();
+        let a_relayed_w = a_relayed.clone();
+        let a_done_w = a_done.clone();
+        workqueue::system_dfl()
+            .try_spawn(GFP_KERNEL, move || {
+                {
+                    let mut inner = alloc_a.0.inner.lock();
+                    a_started_w.store(true, Ordering::Release);
+                    while !inner
+                        .slots
+                        .iter()
+                        .take(inner.slot_limit)
+                        .any(Option::is_some)
+                    {
+                        if alloc_a.0.cond.wait_interruptible(&mut inner) {
+                            break;
+                        }
+                    }
+                    if inner
+                        .slots
+                        .iter()
+                        .take(inner.slot_limit)
+                        .any(Option::is_some)
+                    {
+                        a_relayed_w.store(true, Ordering::Release);
+                        alloc_a.0.cond.notify_one();
+                    }
+                }
+                a_done_w.store(true, Ordering::Release);
+            })
+            .map_err(|_| ENOMEM)?;
+        cleanup.a_spawned = true;
+
+        let mut waited_ms = 0u32;
+        while !a_started.load(Ordering::Acquire) && waited_ms < 1000 {
+            fsleep(Delta::from_millis(1));
+            waited_ms += 1;
+        }
+        let a_started_ok = a_started.load(Ordering::Acquire);
+
+        let mut b_started_ok = false;
+        let mut b_not_acquired_early = false;
+        if a_started_ok {
+            // Waiter A sets `a_started` while holding `inner` and only drops
+            // `inner` after `prepare_to_wait_exclusive()` enqueues it on `cond`.
+            // Acquiring `inner` here guarantees waiter A is already queued
+            // before waiter B is spawned.
+            drop(alloc.0.inner.lock());
+
+            let alloc_b = alloc.clone();
+            let b_started_w = b_started.clone();
+            let b_acquired_w = b_acquired.clone();
+            let b_done_w = b_done.clone();
+            let b_slot_w = b_slot.clone();
+            workqueue::system_dfl()
+                .try_spawn(GFP_KERNEL, move || {
+                    b_started_w.store(true, Ordering::Release);
+                    if let Ok(guard) = alloc_b.get(None) {
+                        b_slot_w.store(guard.slot(), Ordering::Release);
+                        drop(guard);
+                        b_acquired_w.store(true, Ordering::Release);
+                    }
+                    b_done_w.store(true, Ordering::Release);
+                })
+                .map_err(|_| ENOMEM)?;
+            cleanup.b_spawned = true;
+
+            waited_ms = 0;
+            while !b_started.load(Ordering::Acquire) && waited_ms < 1000 {
+                fsleep(Delta::from_millis(1));
+                waited_ms += 1;
+            }
+            b_started_ok = b_started.load(Ordering::Acquire);
+            if b_started_ok {
+                fsleep(Delta::from_millis(20));
+                b_not_acquired_early = !b_acquired.load(Ordering::Acquire);
+            }
+
+            if b_not_acquired_early {
+                // Release slot 0: wakes waiter A, whose relay wakes waiter B.
+                drop(cleanup.held.take());
+
+                waited_ms = 0;
+                while (!b_acquired.load(Ordering::Acquire) || !a_done.load(Ordering::Acquire))
+                    && waited_ms < 1000
+                {
+                    fsleep(Delta::from_millis(1));
+                    waited_ms += 1;
+                }
+            }
+        }
+
+        let b_acquired_ok = b_acquired.load(Ordering::Acquire);
+        let b_slot_val = b_slot.load(Ordering::Acquire);
+        let a_relayed_ok = a_relayed.load(Ordering::Acquire);
+
+        // Release any remaining slots, wake all waiters, and join both workers
+        // before running assertions (KUnit `assert!` aborts without unwinding).
+        drop(cleanup);
+
+        assert!(a_started_ok);
+        assert!(b_started_ok);
+        assert!(b_not_acquired_early);
+        assert!(b_acquired_ok);
+        assert_eq!(b_slot_val, 0);
+        assert!(a_relayed_ok);
+        assert!(a_done.load(Ordering::Acquire));
+        assert!(b_done.load(Ordering::Acquire));
+        Ok(())
     }
 }

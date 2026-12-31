@@ -15,12 +15,16 @@
 
 #include <linux/bitmap.h>
 #include <linux/io.h>
+#include <linux/ioport.h>
 #include <linux/irqchip/irq-msi-lib.h>
 #include <linux/irqdomain.h>
+#include <linux/log2.h>
+#include <linux/minmax.h>
 #include <linux/msi.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/suspend.h>
 
@@ -68,6 +72,27 @@ static struct irq_chip apple_msi_bottom_chip = {
 	.irq_compose_msi_msg	= apple_msi_compose_msg,
 };
 
+static int apple_msi_validate_config(const struct irq_fwspec *fwspec,
+				     u32 nvecs, resource_size_t min_port_size)
+{
+	u64 map_bytes, map_end;
+	u32 last_irq;
+
+	if (!nvecs || nvecs >= PORT_MSIMAP_ENABLE)
+		return -EINVAL;
+	if (fwspec->param_count < 2 ||
+	    fwspec->param_count > IRQ_DOMAIN_IRQ_SPEC_PARAMS)
+		return -EINVAL;
+	if (check_add_overflow(fwspec->param[fwspec->param_count - 2],
+			       nvecs - 1, &last_irq))
+		return -EINVAL;
+	if (check_mul_overflow((u64)nvecs, (u64)sizeof(u32), &map_bytes) ||
+	    check_add_overflow((u64)PORT_MSIMAP, map_bytes, &map_end) ||
+	    map_end > min_port_size)
+		return -EINVAL;
+	return 0;
+}
+
 static int apple_msi_domain_alloc(struct irq_domain *domain, unsigned int virq,
 				  unsigned int nr_irqs, void *args)
 {
@@ -75,6 +100,12 @@ static int apple_msi_domain_alloc(struct irq_domain *domain, unsigned int virq,
 	struct irq_fwspec fwspec = msi->fwspec;
 	unsigned int i;
 	int ret, hwirq;
+
+	if (!nr_irqs || !is_power_of_2(nr_irqs))
+		return -EINVAL;
+	if (fwspec.param_count < 2 ||
+	    fwspec.param_count > IRQ_DOMAIN_IRQ_SPEC_PARAMS)
+		return -EINVAL;
 
 	mutex_lock(&msi->lock);
 	hwirq = bitmap_find_free_region(msi->bitmap, msi->nvecs,
@@ -105,9 +136,13 @@ static void apple_msi_domain_free(struct irq_domain *domain, unsigned int virq,
 	struct irq_data *d = irq_domain_get_irq_data(domain, virq);
 	struct apple_msi *msi = domain->host_data;
 
-	mutex_lock(&msi->lock);
-	bitmap_release_region(msi->bitmap, d->hwirq, order_base_2(nr_irqs));
-	mutex_unlock(&msi->lock);
+	if (d && nr_irqs) {
+		mutex_lock(&msi->lock);
+		bitmap_release_region(msi->bitmap, d->hwirq,
+				      order_base_2(nr_irqs));
+		mutex_unlock(&msi->lock);
+	}
+	irq_domain_free_irqs_common(domain, virq, nr_irqs);
 }
 
 static const struct irq_domain_ops apple_msi_domain_ops = {
@@ -196,6 +231,7 @@ static int apple_msi_probe(struct platform_device *pdev)
 	};
 	struct apple_msi *msi;
 	void __iomem **ports;
+	resource_size_t min_port_size = RESOURCE_SIZE_MAX;
 	unsigned int nports;
 	int ret;
 	u32 i;
@@ -213,9 +249,12 @@ static int apple_msi_probe(struct platform_device *pdev)
 	if (!ports)
 		return -ENOMEM;
 	for (i = 0; i < nports; i++) {
-		ports[i] = devm_platform_ioremap_resource(pdev, i);
+		struct resource *res;
+
+		ports[i] = devm_platform_get_and_ioremap_resource(pdev, i, &res);
 		if (IS_ERR(ports[i]))
 			return PTR_ERR(ports[i]);
+		min_port_size = min(min_port_size, resource_size(res));
 	}
 
 	ret = of_parse_phandle_with_args(dev->of_node, "msi-ranges",
@@ -231,6 +270,11 @@ static int apple_msi_probe(struct platform_device *pdev)
 	of_phandle_args_to_fwspec(args.np, args.args, args.args_count,
 				  &msi->fwspec);
 	of_node_put(args.np);
+
+	ret = apple_msi_validate_config(&msi->fwspec, msi->nvecs,
+					min_port_size);
+	if (ret)
+		return ret;
 
 	msi->bitmap = devm_bitmap_zalloc(dev, msi->nvecs, GFP_KERNEL);
 	if (!msi->bitmap)
@@ -268,3 +312,300 @@ static struct platform_driver apple_msi_driver = {
 	},
 };
 builtin_platform_driver(apple_msi_driver);
+
+#if IS_ENABLED(CONFIG_PCIE_APPLE_MSI_KUNIT_TEST)
+#include <kunit/test.h>
+#include <linux/irq.h>
+
+#define APPLE_MSI_TEST_NVECS	32
+#define APPLE_MSI_TEST_BASE_IRQ	1741
+
+struct apple_msi_test_parent {
+	unsigned int alloc_count;
+	unsigned int free_count;
+	unsigned long active_mask;
+	u32 last_param_count;
+	u32 last_base_hwirq;
+};
+
+struct apple_msi_test_fixture {
+	struct fwnode_handle *parent_fwnode;
+	struct fwnode_handle *child_fwnode;
+	struct irq_domain *parent_domain;
+	struct irq_domain *child_domain;
+	struct apple_msi_test_parent parent;
+	struct apple_msi msi;
+};
+
+static struct irq_chip apple_msi_test_parent_chip = {
+	.name = "apple-msi-test-parent",
+};
+
+static int apple_msi_test_parent_alloc(struct irq_domain *domain,
+				       unsigned int virq,
+				       unsigned int nr_irqs, void *arg)
+{
+	struct apple_msi_test_parent *p = domain->host_data;
+	struct irq_fwspec *fwspec = arg;
+	unsigned int i;
+	u32 hwirq;
+
+	if (!fwspec || fwspec->param_count < 2)
+		return -EINVAL;
+
+	p->last_param_count = fwspec->param_count;
+	hwirq = fwspec->param[fwspec->param_count - 2];
+	p->last_base_hwirq = hwirq;
+
+	for (i = 0; i < nr_irqs; i++) {
+		irq_domain_set_hwirq_and_chip(domain, virq + i, hwirq + i,
+					      &apple_msi_test_parent_chip, p);
+		if (hwirq + i >= APPLE_MSI_TEST_BASE_IRQ &&
+		    hwirq + i < APPLE_MSI_TEST_BASE_IRQ + APPLE_MSI_TEST_NVECS)
+			set_bit(hwirq + i - APPLE_MSI_TEST_BASE_IRQ,
+				&p->active_mask);
+		p->alloc_count++;
+	}
+
+	return 0;
+}
+
+static void apple_msi_test_parent_free(struct irq_domain *domain,
+				       unsigned int virq,
+				       unsigned int nr_irqs)
+{
+	struct apple_msi_test_parent *p = domain->host_data;
+	unsigned int i;
+
+	for (i = 0; i < nr_irqs; i++) {
+		struct irq_data *d = irq_domain_get_irq_data(domain, virq + i);
+
+		if (d && d->hwirq >= APPLE_MSI_TEST_BASE_IRQ &&
+		    d->hwirq < APPLE_MSI_TEST_BASE_IRQ + APPLE_MSI_TEST_NVECS)
+			clear_bit(d->hwirq - APPLE_MSI_TEST_BASE_IRQ,
+				  &p->active_mask);
+		if (d)
+			irq_domain_reset_irq_data(d);
+		p->free_count++;
+	}
+}
+
+static const struct irq_domain_ops apple_msi_test_parent_ops = {
+	.alloc	= apple_msi_test_parent_alloc,
+	.free	= apple_msi_test_parent_free,
+};
+
+static void apple_msi_test_teardown(void *data)
+{
+	struct apple_msi_test_fixture *fix = data;
+
+	if (fix->child_domain)
+		irq_domain_remove(fix->child_domain);
+	if (fix->parent_domain)
+		irq_domain_remove(fix->parent_domain);
+	if (fix->child_fwnode)
+		irq_domain_free_fwnode(fix->child_fwnode);
+	if (fix->parent_fwnode)
+		irq_domain_free_fwnode(fix->parent_fwnode);
+}
+
+static struct apple_msi_test_fixture *
+apple_msi_test_setup(struct kunit *test)
+{
+	struct apple_msi_test_fixture *fix;
+
+	fix = kunit_kzalloc(test, sizeof(*fix), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fix);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_msi_test_teardown,
+						  fix),
+			0);
+
+	mutex_init(&fix->msi.lock);
+	fix->msi.nvecs = APPLE_MSI_TEST_NVECS;
+	fix->msi.bitmap = kunit_kcalloc(test,
+					BITS_TO_LONGS(APPLE_MSI_TEST_NVECS),
+					sizeof(unsigned long), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fix->msi.bitmap);
+
+	fix->parent_fwnode = irq_domain_alloc_named_fwnode("apple-msi-test-aic");
+	KUNIT_ASSERT_NOT_NULL(test, fix->parent_fwnode);
+	fix->child_fwnode = irq_domain_alloc_named_fwnode("apple-msi-test-msi");
+	KUNIT_ASSERT_NOT_NULL(test, fix->child_fwnode);
+
+	fix->parent_domain = irq_domain_create_tree(fix->parent_fwnode,
+						    &apple_msi_test_parent_ops,
+						    &fix->parent);
+	KUNIT_ASSERT_NOT_NULL(test, fix->parent_domain);
+
+	fix->msi.fwspec.fwnode = fix->parent_fwnode;
+	fix->msi.fwspec.param_count = 3;
+	fix->msi.fwspec.param[0] = 0;
+	fix->msi.fwspec.param[1] = APPLE_MSI_TEST_BASE_IRQ;
+	fix->msi.fwspec.param[2] = IRQ_TYPE_EDGE_RISING;
+
+	fix->child_domain = irq_domain_create_hierarchy(fix->parent_domain, 0,
+							APPLE_MSI_TEST_NVECS,
+							fix->child_fwnode,
+							&apple_msi_domain_ops,
+							&fix->msi);
+	KUNIT_ASSERT_NOT_NULL(test, fix->child_domain);
+
+	return fix;
+}
+
+static void apple_msi_domain_free_frees_parent_test(struct kunit *test)
+{
+	struct apple_msi_test_fixture *fix = apple_msi_test_setup(test);
+	int virq;
+
+	virq = irq_domain_alloc_irqs(fix->child_domain, 1, NUMA_NO_NODE, NULL);
+	KUNIT_ASSERT_GT(test, virq, 0);
+	KUNIT_EXPECT_EQ(test, fix->parent.alloc_count, 1U);
+	KUNIT_EXPECT_EQ(test, fix->parent.free_count, 0U);
+	KUNIT_EXPECT_EQ(test, fix->parent.active_mask, BIT(0));
+	KUNIT_EXPECT_EQ(test, fix->parent.last_base_hwirq,
+			APPLE_MSI_TEST_BASE_IRQ);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(fix->msi.bitmap,
+					    APPLE_MSI_TEST_NVECS), 1U);
+
+	irq_domain_free_irqs(virq, 1);
+
+	KUNIT_EXPECT_EQ(test, fix->parent.free_count, 1U);
+	KUNIT_EXPECT_EQ(test, fix->parent.active_mask, 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(fix->msi.bitmap,
+					     APPLE_MSI_TEST_NVECS));
+}
+
+static void apple_msi_domain_multi_msi_recycle_test(struct kunit *test)
+{
+	struct apple_msi_test_fixture *fix = apple_msi_test_setup(test);
+	int cycle, virq;
+
+	for (cycle = 0; cycle < 2; cycle++) {
+		virq = irq_domain_alloc_irqs(fix->child_domain, 4,
+					     NUMA_NO_NODE, NULL);
+		KUNIT_ASSERT_GT(test, virq, 0);
+		KUNIT_EXPECT_EQ(test, fix->parent.active_mask, 0xfUL);
+		KUNIT_EXPECT_EQ(test, bitmap_weight(fix->msi.bitmap,
+						    APPLE_MSI_TEST_NVECS), 4U);
+
+		irq_domain_free_irqs(virq, 4);
+
+		KUNIT_EXPECT_EQ(test, fix->parent.free_count,
+				(unsigned int)(4 * (cycle + 1)));
+		KUNIT_EXPECT_EQ(test, fix->parent.active_mask, 0UL);
+		KUNIT_EXPECT_TRUE(test, bitmap_empty(fix->msi.bitmap,
+						     APPLE_MSI_TEST_NVECS));
+	}
+}
+
+static void apple_msi_domain_alloc_invalid_nr_irqs_test(struct kunit *test)
+{
+	struct apple_msi_test_fixture *fix = apple_msi_test_setup(test);
+	int ret, virq;
+
+	/* Zero vectors must be rejected without consuming a bitmap slot. */
+	ret = apple_msi_domain_alloc(fix->child_domain, 0, 0, NULL);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(fix->msi.bitmap,
+					     APPLE_MSI_TEST_NVECS));
+	KUNIT_EXPECT_EQ(test, fix->parent.alloc_count, 0U);
+
+	/*
+	 * Non-power-of-two counts would over-allocate order_base_2(nr_irqs)
+	 * bits and leak the tail bits when freed one IRQ at a time.
+	 */
+	virq = irq_domain_alloc_irqs(fix->child_domain, 3, NUMA_NO_NODE, NULL);
+	if (virq > 0)
+		irq_domain_free_irqs(virq, 3);
+	KUNIT_EXPECT_EQ(test, virq, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(fix->msi.bitmap,
+					     APPLE_MSI_TEST_NVECS));
+	KUNIT_EXPECT_EQ(test, fix->parent.alloc_count, 0U);
+}
+
+static void apple_msi_domain_alloc_short_fwspec_test(struct kunit *test)
+{
+	struct apple_msi_test_fixture *fix = apple_msi_test_setup(test);
+	int virq;
+
+	/*
+	 * Occupy slot 0 so hwirq=1 would mutate fwspec.param[-1] (param_count)
+	 * from 1 to 2 if param_count < 2 is not rejected before indexing.
+	 */
+	set_bit(0, fix->msi.bitmap);
+	fix->msi.fwspec.param_count = 1;
+
+	virq = irq_domain_alloc_irqs(fix->child_domain, 1, NUMA_NO_NODE, NULL);
+	if (virq > 0)
+		irq_domain_free_irqs(virq, 1);
+	KUNIT_EXPECT_EQ(test, virq, -EINVAL);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(fix->msi.bitmap,
+					    APPLE_MSI_TEST_NVECS), 1U);
+	KUNIT_EXPECT_EQ(test, fix->parent.alloc_count, 0U);
+}
+
+static void apple_msi_validate_config_test(struct kunit *test)
+{
+	struct irq_fwspec fwspec = {
+		.param_count = 3,
+		.param = { 0, APPLE_MSI_TEST_BASE_IRQ, IRQ_TYPE_EDGE_RISING },
+	};
+
+	/* Valid T8142 configuration: 32 vectors within an 0x8000 port window. */
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec, 32, 0x8000), 0);
+	/* Exact fit at end of port window: PORT_MSIMAP + 32 * 4 = 0x3880. */
+	KUNIT_EXPECT_EQ(test,
+			apple_msi_validate_config(&fwspec, 32,
+						  PORT_MSIMAP + 32 * sizeof(u32)),
+			0);
+
+	/* Zero vectors or vectors overlapping PORT_MSIMAP_ENABLE bit. */
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec, 0, 0x8000),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			apple_msi_validate_config(&fwspec, PORT_MSIMAP_ENABLE,
+						  RESOURCE_SIZE_MAX),
+			-EINVAL);
+
+	/* Port MMIO window too small for PORT_MSIMAP + 4 * nvecs. */
+	KUNIT_EXPECT_EQ(test,
+			apple_msi_validate_config(&fwspec, 32,
+						  PORT_MSIMAP + 32 * sizeof(u32) - 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			apple_msi_validate_config(&fwspec, 1, PORT_MSIMAP),
+			-EINVAL);
+
+	/* Short or oversized fwspec param_count. */
+	fwspec.param_count = 1;
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec, 32, 0x8000),
+			-EINVAL);
+	fwspec.param_count = IRQ_DOMAIN_IRQ_SPEC_PARAMS + 1;
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec, 32, 0x8000),
+			-EINVAL);
+
+	/* Parent AIC interrupt number range wraparound. */
+	fwspec.param_count = 3;
+	fwspec.param[1] = U32_MAX - 10;
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec, 32, 0x8000),
+			-EINVAL);
+}
+
+static struct kunit_case apple_msi_test_cases[] = {
+	KUNIT_CASE(apple_msi_domain_free_frees_parent_test),
+	KUNIT_CASE(apple_msi_domain_multi_msi_recycle_test),
+	KUNIT_CASE(apple_msi_domain_alloc_invalid_nr_irqs_test),
+	KUNIT_CASE(apple_msi_domain_alloc_short_fwspec_test),
+	KUNIT_CASE(apple_msi_validate_config_test),
+	{}
+};
+
+static struct kunit_suite apple_msi_test_suite = {
+	.name = "pcie-apple-msi",
+	.test_cases = apple_msi_test_cases,
+};
+
+kunit_test_suite(apple_msi_test_suite);
+#endif
