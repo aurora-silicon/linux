@@ -1162,7 +1162,14 @@ struct PmPost {
     data: *mut c_void,
 }
 
-/// `PM_POST_SUSPEND` callback invoked once per system suspend after user space is thawed.
+/// Whether `action` ends a system sleep. A hybrid sleep suspends inside `hibernate()` and ends with
+/// `PM_POST_HIBERNATION` only.
+const fn pm_sleep_ended(action: c_ulong) -> bool {
+    action == bindings::PM_POST_SUSPEND as c_ulong
+        || action == bindings::PM_POST_HIBERNATION as c_ulong
+}
+
+/// Invoked once per system suspend or hibernation after user space is thawed.
 ///
 /// # Safety
 ///
@@ -1175,7 +1182,7 @@ unsafe extern "C" fn pm_post_cb(
 ) -> c_int {
     // SAFETY: `nb` was registered from the full `PmPost` allocation (`nb` is at offset 0).
     let post = unsafe { &*kernel::container_of!(nb, PmPost, nb) };
-    if action == bindings::PM_POST_SUSPEND as c_ulong {
+    if pm_sleep_ended(action) {
         // SAFETY: Caller guarantees `data` stays valid until `pm_post_unregister` returns.
         unsafe { (post.post_suspend)(post.data) };
     }
@@ -2564,6 +2571,36 @@ mod tests {
         assert!(!topology_supported(true, false, 0, 1));
         assert!(!topology_supported(false, true, 2, 2));
         assert!(!topology_supported(false, true, 1, -(bindings::ENOENT as i32)));
+    }
+
+    #[test]
+    fn aurora_sleep_post_event_test() {
+        unsafe extern "C" fn count(data: *mut c_void) {
+            // SAFETY: `data` is the live counter below, and only this test calls the callback.
+            unsafe { *data.cast::<u32>() += 1 };
+        }
+        let mut calls = 0u32;
+        let mut post = PmPost {
+            nb: bindings::notifier_block {
+                notifier_call: Some(pm_post_cb),
+                next: core::ptr::null_mut(),
+                priority: 0,
+            },
+            post_suspend: count,
+            data: (&raw mut calls).cast(),
+        };
+        let nb = (&raw mut post).cast::<bindings::notifier_block>();
+        for (action, want) in [
+            (bindings::PM_SUSPEND_PREPARE, 0),
+            (bindings::PM_POST_SUSPEND, 1),
+            (bindings::PM_HIBERNATION_PREPARE, 1),
+            (bindings::PM_POST_HIBERNATION, 2),
+        ] {
+            // SAFETY: `nb` is the first field of the live `post`.
+            unsafe { pm_post_cb(nb, action as c_ulong, core::ptr::null_mut()) };
+            // SAFETY: `calls` outlives `post`, and nothing else accesses it now.
+            assert_eq!(unsafe { (&raw const calls).read() }, want);
+        }
     }
 
     #[test]
