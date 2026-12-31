@@ -62,7 +62,6 @@
 
 #define ASC_NAME		"apple-scaler"
 #define ASC_MIN_REG_SIZE	0x28000
-#define ASC_MAX_SIZE		16384
 #define ASC_STRIDE_ALIGN	128
 #define ASC_JOB_TIMEOUT_MS	500
 #define ASC_IDLE_TIMEOUT_US	10000
@@ -660,9 +659,10 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 static void asc_preserve_linear_stride(struct v4l2_pix_format_mplane *pix,
 				       const struct v4l2_pix_format_mplane *in,
 				       const struct asc_format *f, u32 w, u32 h,
-				       u32 max_size)
+				       u32 max_bpl, u32 max_size)
 {
 	u32 bpl, min_bpl, align, y_sz, c_bpl, c_sz, total_sz;
+	u64 running_sz = 0, rem_default = 0;
 
 	if (in->pixelformat != f->fourcc)
 		return;
@@ -673,7 +673,7 @@ static void asc_preserve_linear_stride(struct v4l2_pix_format_mplane *pix,
 		bpl = in->plane_fmt[0].bytesperline;
 		min_bpl = w * f->bpp[0];
 		align = f->bpp[0] * f->hsub;
-		if (bpl < min_bpl || !IS_ALIGNED(bpl, align) ||
+		if (bpl < min_bpl || bpl > max_bpl || !IS_ALIGNED(bpl, align) ||
 		    check_mul_overflow(bpl, h, &y_sz))
 			return;
 		if (f->planes == 1) {
@@ -683,10 +683,12 @@ static void asc_preserve_linear_stride(struct v4l2_pix_format_mplane *pix,
 			pix->plane_fmt[0].sizeimage = y_sz;
 			return;
 		}
-		if (check_mul_overflow(bpl, (u32)f->bpp[1], &c_bpl))
+		if (!IS_ALIGNED(y_sz, f->bpp[1]) ||
+		    check_mul_overflow(bpl, (u32)f->bpp[1], &c_bpl))
 			return;
 		c_bpl /= f->hsub * f->bpp[0];
-		if (check_mul_overflow(c_bpl, h / f->vsub, &c_sz) ||
+		if (c_bpl > max_bpl ||
+		    check_mul_overflow(c_bpl, h / f->vsub, &c_sz) ||
 		    check_add_overflow(y_sz, c_sz, &total_sz) ||
 		    total_sz > max_size)
 			return;
@@ -695,24 +697,26 @@ static void asc_preserve_linear_stride(struct v4l2_pix_format_mplane *pix,
 		return;
 	}
 
-	total_sz = 0;
+	for (unsigned int i = 0; i < pix->num_planes; i++)
+		rem_default += pix->plane_fmt[i].sizeimage;
+
 	for (unsigned int i = 0; i < pix->num_planes; i++) {
 		u32 hdiv = i ? f->hsub : 1;
 		u32 vdiv = i ? f->vsub : 1;
-		u32 p_sz, new_total;
+		u32 p_sz;
 
+		rem_default -= pix->plane_fmt[i].sizeimage;
 		bpl = in->plane_fmt[i].bytesperline;
 		min_bpl = (w / hdiv) * f->bpp[i];
 		align = i ? f->bpp[i] : f->bpp[0] * f->hsub;
-		if (bpl >= min_bpl && IS_ALIGNED(bpl, align) &&
+		if (bpl >= min_bpl && bpl <= max_bpl && IS_ALIGNED(bpl, align) &&
 		    !check_mul_overflow(bpl, h / vdiv, &p_sz) &&
-		    !check_add_overflow(total_sz, p_sz, &new_total) &&
-		    new_total <= max_size) {
+		    running_sz + p_sz + rem_default <= max_size) {
 			pix->plane_fmt[i].bytesperline = bpl;
 			pix->plane_fmt[i].sizeimage = p_sz;
-			total_sz = new_total;
+			running_sz += p_sz;
 		} else {
-			total_sz += pix->plane_fmt[i].sizeimage;
+			running_sz += pix->plane_fmt[i].sizeimage;
 		}
 	}
 }
@@ -793,6 +797,8 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		v4l2_fill_pixfmt_mp_aligned(pix, f->fourcc, w, h,
 					    asc->variant->fw_fronted ? 16 : ASC_STRIDE_ALIGN);
 		asc_preserve_linear_stride(pix, &in, f, w, h,
+					   asc->variant->fw_fronted ? U32_MAX :
+								      ASC_MAX_LINEAR_STRIDE,
 					   asc->variant->fw_fronted ? MSR23_WIN_SPAN : U32_MAX);
 	}
 	pix->field = V4L2_FIELD_NONE;
@@ -1185,6 +1191,39 @@ static void asc_align_sel_axis(s32 req_start, u32 req_len, u32 bound,
 {
 	u32 start, end, len, min_aligned = ALIGN(min_sz, align);
 
+	if (le) {
+		s64 req_s = req_start;
+		s64 req_e = req_s + req_len;
+
+		/*
+		 * Clip [req_start, req_start + req_len] to [0, bound] before
+		 * aligning inward so V4L2_SEL_FLAG_LE stays within both bounds
+		 * whenever a valid aligned sub-rectangle fits in the overlap.
+		 */
+		if (req_s < bound && req_e > 0) {
+			u32 clip_s = req_s < 0 ? 0 : (u32)req_s;
+			u32 clip_e = req_e > bound ? bound : (u32)req_e;
+
+			start = ALIGN(clip_s, align);
+			end = ALIGN_DOWN(clip_e, align);
+			if (end > start && end - start >= min_aligned) {
+				*out_start = (s32)start;
+				*out_len = end - start;
+				return;
+			}
+			len = min_aligned;
+			start = ALIGN_DOWN(min(start, bound - len), align);
+			*out_start = (s32)start;
+			*out_len = len;
+			return;
+		}
+		len = ALIGN_DOWN(clamp_t(u32, req_len, min_aligned, bound), align);
+		start = req_s >= bound ? ALIGN_DOWN(bound - len, align) : 0;
+		*out_start = (s32)start;
+		*out_len = len;
+		return;
+	}
+
 	if (req_start < 0)
 		start = 0;
 	else if ((u32)req_start > bound - min_aligned)
@@ -1197,22 +1236,11 @@ static void asc_align_sel_axis(s32 req_start, u32 req_len, u32 bound,
 		start = bound - len;
 	end = start + len;
 
-	if (le) {
-		start = ALIGN(start, align);
-		end = ALIGN_DOWN(end, align);
-		if (end <= start || end - start < min_aligned) {
-			len = min_aligned;
-			start = ALIGN_DOWN(min(start, bound - len), align);
-		} else {
-			len = end - start;
-		}
-	} else {
-		start = ALIGN_DOWN(start, align);
-		end = min(ALIGN(end, align), bound);
-		len = max(end - start, min_aligned);
-		if (start > bound - len)
-			start = ALIGN_DOWN(bound - len, align);
-	}
+	start = ALIGN_DOWN(start, align);
+	end = min(ALIGN(end, align), bound);
+	len = max(end - start, min_aligned);
+	if (start > bound - len)
+		start = ALIGN_DOWN(bound - len, align);
 
 	*out_start = (s32)start;
 	*out_len = len;

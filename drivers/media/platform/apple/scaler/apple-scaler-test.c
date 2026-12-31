@@ -2044,7 +2044,7 @@ static void asc_test_msr23_lossless(struct kunit *test)
  * Apple Interchange (AX12, AX03) on MSR23: the layout AVD writes
  * (fill_ix_comp(): 7680x4320 10-bit has Y metadata at 41472000, CbCr at
  * 43569152, CbCr metadata at 64305152 and ends at 64829440), negotiation on
- * both queues of MSR23 (never the MMIO engines), and the RDMA and WDMA
+ * both queues of MSR23 and direct-MMIO engines, and the RDMA and WDMA
  * format and compression words.
  */
 static void asc_test_msr23_interchange(struct kunit *test)
@@ -5919,11 +5919,41 @@ static void asc_test_mmio_hdr_and_subsampling_formats(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, asc_find_reg(w, n, 0x13810, &val) && val == 0xaU);
 	KUNIT_EXPECT_TRUE(test, asc_find_reg(w, n, 0x13c10, &val) && val == 0xaU);
 
-	/* MSR10 must reject >32-bit Interchange metadata addresses and undersized pitches. */
+	/* MSR10 must reject >32-bit Interchange metadata addresses and mismatched pitches. */
 	job.src.meta[0] = BIT_ULL(32);
 	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
 	job.src.meta[0] = 0x10000000 + g.y_meta;
 	job.src.stride[0] = g.y_pitch - 1;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+	job.src.stride[0] = g.y_pitch + 128;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+
+	/* Huge Interchange dimensions must not wrap 32-bit tile-grid products. */
+	job = (struct asc_job){
+		.src = { .fmt = ax03, .width = 65536 * 32, .height = 65536 * 32,
+			 .stride = { U32_MAX, U32_MAX } },
+		.dst = { .fmt = ax03, .width = 65536 * 32, .height = 65536 * 32,
+			 .stride = { U32_MAX, U32_MAX } },
+	};
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+
+	/* Linear strides above ASC_MAX_LINEAR_STRIDE are rejected by asc_job_build(). */
+	job = (struct asc_job){
+		.src = { .fmt = abgr, .width = 64, .height = 64,
+			 .dva = { 0x10000000 }, .stride = { ASC_MAX_LINEAR_STRIDE } },
+		.dst = { .fmt = abgr, .width = 64, .height = 64,
+			 .dva = { 0x20000000 }, .stride = { ASC_MAX_LINEAR_STRIDE } },
+	};
+	KUNIT_EXPECT_GT(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), 0);
+	job.src.stride[0] = ASC_MAX_LINEAR_STRIDE + 4;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+	job = (struct asc_job){
+		.src = { .fmt = nv24, .width = 64, .height = 64,
+			 .dva = { 0x10000000, 0x10010000 },
+			 .stride = { 64, ASC_MAX_LINEAR_STRIDE + 2 } },
+		.dst = { .fmt = nv24, .width = 64, .height = 64,
+			 .dva = { 0x20000000, 0x20010000 }, .stride = { 64, 128 } },
+	};
 	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
 
 	/* AX12 write: 0x78/0x46 + 0x40 compression word + metadata addresses. */
@@ -6038,7 +6068,168 @@ static void asc_test_mmio_stride_nv24_image_and_sel_flags(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, cap->plane_fmt[0].bytesperline, 256U);
 	}
 
-	/* Selection flags: LE stays inside, GE encloses, LE|GE rejects unaligned. */
+	/* Format negotiation coverage for new direct-MMIO formats and MSR23 allowlist. */
+	{
+		static const struct {
+			u32 fourcc;
+			u8 num_planes;
+			u32 def_bpl0;
+			u32 def_sz0;
+			u32 def_bpl1;
+			u32 def_sz1;
+			bool on_msr23;
+		} fmts[] = {
+			{ V4L2_PIX_FMT_ARGB2101010, 1, 256, 256 * 64, 0, 0, false },
+			{ V4L2_PIX_FMT_P010M, 2, 128, 128 * 64, 128, 128 * 32, false },
+			{ V4L2_PIX_FMT_P210, 1, 128, 128 * 64 * 2, 0, 0, false },
+			{ V4L2_PIX_FMT_NV16, 1, 128, 128 * 64 * 2, 0, 0, true },
+			{ V4L2_PIX_FMT_NV16M, 2, 128, 128 * 64, 128, 128 * 64, false },
+			{ V4L2_PIX_FMT_NV61, 1, 128, 128 * 64 * 2, 0, 0, false },
+			{ V4L2_PIX_FMT_NV61M, 2, 128, 128 * 64, 128, 128 * 64, false },
+			{ V4L2_PIX_FMT_NV42, 1, 128, 128 * 64 * 3, 0, 0, false },
+		};
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(fmts); i++) {
+			u32 expected_msr23 = fmts[i].on_msr23 ? fmts[i].fourcc : V4L2_PIX_FMT_NV12;
+
+			pix = (struct v4l2_pix_format_mplane){
+				.width = 64,
+				.height = 64,
+				.pixelformat = fmts[i].fourcc,
+			};
+			KUNIT_ASSERT_EQ(test,
+					asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, false),
+					0);
+			KUNIT_EXPECT_EQ(test, pix.pixelformat, fmts[i].fourcc);
+			KUNIT_EXPECT_EQ(test, pix.num_planes, fmts[i].num_planes);
+			KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, fmts[i].def_bpl0);
+			KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, fmts[i].def_sz0);
+			if (fmts[i].num_planes > 1) {
+				KUNIT_EXPECT_EQ(test, pix.plane_fmt[1].bytesperline,
+						fmts[i].def_bpl1);
+				KUNIT_EXPECT_EQ(test, pix.plane_fmt[1].sizeimage,
+						fmts[i].def_sz1);
+			}
+
+			pix = (struct v4l2_pix_format_mplane){
+				.width = 64,
+				.height = 64,
+				.pixelformat = fmts[i].fourcc,
+			};
+			KUNIT_ASSERT_EQ(test,
+					asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true),
+					0);
+			KUNIT_EXPECT_EQ(test, pix.pixelformat, expected_msr23);
+		}
+	}
+
+	/* Direct-MMIO caps custom linear strides at ASC_MAX_LINEAR_STRIDE (incl. NV24 chroma). */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 16,
+		.height = 16,
+		.pixelformat = V4L2_PIX_FMT_ABGR32,
+		.plane_fmt = { { .bytesperline = ASC_MAX_LINEAR_STRIDE } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, (u32)ASC_MAX_LINEAR_STRIDE);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 16,
+		.height = 16,
+		.pixelformat = V4L2_PIX_FMT_ABGR32,
+		.plane_fmt = { { .bytesperline = ASC_MAX_LINEAR_STRIDE + 4 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 128U);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 64,
+		.height = 64,
+		.pixelformat = V4L2_PIX_FMT_NV24,
+		.plane_fmt = { { .bytesperline = ASC_MAX_LINEAR_STRIDE / 2 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, (u32)(ASC_MAX_LINEAR_STRIDE / 2));
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 64,
+		.height = 64,
+		.pixelformat = V4L2_PIX_FMT_NV24,
+		.plane_fmt = { { .bytesperline = ASC_MAX_LINEAR_STRIDE / 2 + 1 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 128U);
+
+	/* Multi-planar stride preservation reserves default sizes of remaining planes. */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 64,
+		.height = 64,
+		.pixelformat = V4L2_PIX_FMT_NV12M,
+		.num_planes = 2,
+		.plane_fmt = { { .bytesperline = (SZ_2G - 1024U) / 64U }, { .bytesperline = 0 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 64U);
+	KUNIT_EXPECT_LE(test, (u64)pix.plane_fmt[0].sizeimage + pix.plane_fmt[1].sizeimage,
+			(u64)SZ_2G);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 64,
+		.height = 64,
+		.pixelformat = V4L2_PIX_FMT_NV12M,
+		.num_planes = 2,
+		.plane_fmt = { { .bytesperline = (SZ_2G - 2048U) / 64U },
+			       { .bytesperline = 128 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, (SZ_2G - 2048U) / 64U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[1].bytesperline, 64U);
+	KUNIT_EXPECT_EQ(test, (u64)pix.plane_fmt[0].sizeimage + pix.plane_fmt[1].sizeimage,
+			(u64)SZ_2G);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 64,
+		.height = 64,
+		.pixelformat = V4L2_PIX_FMT_P010M,
+		.num_planes = 2,
+		.plane_fmt = { { .bytesperline = ASC_MAX_LINEAR_STRIDE + 4 },
+			       { .bytesperline = 256 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 128U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[1].bytesperline, 256U);
+
+	/* Single-plane NV24/NV42 rejects odd chroma offset (odd bpl * odd height), allows even. */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 65,
+		.height = 65,
+		.pixelformat = V4L2_PIX_FMT_NV24,
+		.plane_fmt = { { .bytesperline = 65 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 128U);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 65,
+		.height = 65,
+		.pixelformat = V4L2_PIX_FMT_NV42,
+		.plane_fmt = { { .bytesperline = 66 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 66U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 66U * 65U * 3U);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 65,
+		.height = 64,
+		.pixelformat = V4L2_PIX_FMT_NV24,
+		.plane_fmt = { { .bytesperline = 65 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 65U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 65U * 64U * 3U);
+
+	/* Selection flags: LE stays inside (including clipped rects), GE encloses, LE|GE exact. */
 	s = (struct v4l2_selection){
 		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
 		.target = V4L2_SEL_TGT_CROP,
@@ -6051,6 +6242,33 @@ static void asc_test_mmio_stride_nv24_image_and_sel_flags(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s.r.width, 30U);
 	KUNIT_EXPECT_EQ(test, s.r.height, 30U);
 
+	/* LE clipped against right/bottom bound keeps left/top inside requested range. */
+	s.flags = V4L2_SEL_FLAG_LE;
+	s.r = (struct v4l2_rect){ 10, 11, 60, 60 };
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 10);
+	KUNIT_EXPECT_EQ(test, s.r.top, 12);
+	KUNIT_EXPECT_EQ(test, s.r.width, 54U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 52U);
+
+	/* LE clipped against negative start keeps right/bottom inside requested range. */
+	s.flags = V4L2_SEL_FLAG_LE;
+	s.r = (struct v4l2_rect){ -1, -5, 32, 32 };
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 0);
+	KUNIT_EXPECT_EQ(test, s.r.top, 0);
+	KUNIT_EXPECT_EQ(test, s.r.width, 30U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 26U);
+
+	/* LE with overlap narrower than min size or zero length falls back cleanly. */
+	s.flags = V4L2_SEL_FLAG_LE;
+	s.r = (struct v4l2_rect){ 55, 0, 20, 0 };
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 48);
+	KUNIT_EXPECT_EQ(test, s.r.top, 0);
+	KUNIT_EXPECT_EQ(test, s.r.width, 16U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 16U);
+
 	s.flags = V4L2_SEL_FLAG_GE;
 	s.r = (struct v4l2_rect){ 1, 1, 32, 32 };
 	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
@@ -6061,6 +6279,10 @@ static void asc_test_mmio_stride_nv24_image_and_sel_flags(struct kunit *test)
 
 	s.flags = V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE;
 	s.r = (struct v4l2_rect){ 1, 1, 31, 31 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	s.r = (struct v4l2_rect){ 10, 10, 60, 60 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	s.r = (struct v4l2_rect){ -1, 0, 32, 32 };
 	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
 
 	/* Exact aligned rect with LE|GE succeeds. */

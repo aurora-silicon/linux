@@ -1105,7 +1105,7 @@ static const struct asc_reg asc_job_fixed_msr20[] = {
 static bool asc_image_ok(const struct asc_image *img, bool msr10)
 {
 	const struct asc_format *f = img->fmt;
-	u32 bw, bh;
+	u32 bw, bh, plane_bytes;
 	unsigned int i;
 	u64 min_stride;
 
@@ -1165,22 +1165,28 @@ static bool asc_image_ok(const struct asc_image *img, bool msr10)
 		y_pitch = y_tx * y_tb;
 		c_pitch = c_tx * c_tb;
 		y_data = ALIGN(y_tx * y_ty * y_tb, 128ULL);
-		y_meta = ALIGN(roundup_pow_of_two(y_tx) * roundup_pow_of_two(y_ty) * 32ULL, 128ULL);
+		y_meta = ALIGN((u64)roundup_pow_of_two(y_tx) *
+			       roundup_pow_of_two(y_ty) * 32ULL, 128ULL);
 		c_data = ALIGN(c_tx * c_ty * c_tb, 128ULL);
-		c_meta = ALIGN(roundup_pow_of_two(c_tx) * roundup_pow_of_two(c_ty) * 8ULL, 128ULL);
+		c_meta = ALIGN((u64)roundup_pow_of_two(c_tx) *
+			       roundup_pow_of_two(c_ty) * 8ULL, 128ULL);
 		bytes = y_data + y_meta + c_data + c_meta;
 		if (bytes > U32_MAX)
 			return false;
-		return img->stride[0] >= y_pitch && img->stride[1] >= c_pitch;
+		return img->stride[0] == y_pitch && img->stride[1] == c_pitch;
 	}
 	if (check_mul_overflow((u64)bw, (u64)f->bpp[0], &min_stride) ||
-	    img->stride[0] < min_stride)
+	    img->stride[0] < min_stride ||
+	    img->stride[0] > ASC_MAX_LINEAR_STRIDE ||
+	    check_mul_overflow(bh, img->stride[0], &plane_bytes))
 		return false;
 	if (f->planes > 1) {
 		u64 cw = bw / f->hsub;
 
 		if (check_mul_overflow(cw, (u64)f->bpp[1], &min_stride) ||
-		    img->stride[1] < min_stride)
+		    img->stride[1] < min_stride ||
+		    img->stride[1] > ASC_MAX_LINEAR_STRIDE ||
+		    check_mul_overflow(bh / f->vsub, img->stride[1], &plane_bytes))
 			return false;
 	}
 	return true;

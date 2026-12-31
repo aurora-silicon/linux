@@ -46,8 +46,10 @@
 #define ASC_DDA_MAX			((1 << ASC_RATIO_SHIFT) - 4)
 /* Largest scale factor either way, per axis (the filter bins end at 4). */
 #define ASC_MAX_SCALE			4
-/* Smallest picture or selection dimension on direct-MMIO engines. */
+/* Smallest and largest picture dimensions and linear stride on direct-MMIO. */
 #define ASC_MIN_SIZE			16
+#define ASC_MAX_SIZE			16384
+#define ASC_MAX_LINEAR_STRIDE		(ASC_MAX_SIZE * 4)
 
 /* Polyphase filter: a 9-tap kernel, 32 phases per source pixel. */
 #define ASC_FILTER_TAPS			9
@@ -101,7 +103,8 @@ struct asc_csc_desc {
  * @vsub: vertical chroma subsampling of plane 1
  * @yuv: Y'CbCr format (needs the CSC to pair with RGB)
  * @alpha: carries an alpha channel
- * @wide: samples are 16 bits in memory (more than 8 significant bits)
+ * @wide: components carry more than 8 significant bits (enables wide
+ *	RDMA/WDMA pipe mode and 10-to-8 dithering when converting to 8-bit)
  * @lossless: Apple lossless compressed 4:2:0 in one buffer (asc_lossless_geom())
  * @msr23_only: offered only by the firmware-fronted MSR23 engine
  * @interchange: Apple Interchange compressed 4:2:0 in one buffer
