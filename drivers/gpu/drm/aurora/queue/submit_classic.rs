@@ -143,6 +143,8 @@ impl Queue {
         rollback.commit();
         g.own_compute.publish(stamp_val, cmd.has_timestamps);
         attach_cmd_timestamps(&self.stamp_slot, stamp_val, cmd, has_replay, head, prepared_ts);
+        let prev_target = pipe.last_target;
+        let prev_same_rgen = pipe.last_rgen == cur_rgen && pipe.registered && prev_target != 0;
         if pipe.last_rgen != cur_rgen { pipe.clear_slots(); }
         let cwork = &pipe.work_obj;
         let scratch = &pipe.fw_scratch;
@@ -156,7 +158,7 @@ impl Queue {
         let seq_fw_va = cwork.gpu_va + cs_off as u64;
         let stamp_va = scratch.gpu_va + CL_USER_STAMP_OFF as u64;
         let qinfo_va = cached.gpu_va + CL_QINFO_OFF as u64;
-        let notifier_va = cached.gpu_va + (CL_NOTIFIER_OFF + 0x400) as u64;
+        let notifier_va = scratch.gpu_va + (CL_NOTIFIER_OFF + 0x400) as u64;
         let fw_stamp_va = cached.gpu_va + CL_FW_STAMP_OFF as u64;
         let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
         let comp_idx = self.fw.classic_next_compute_index();
@@ -219,6 +221,22 @@ impl Queue {
             self.stamp_slot.set_producer(stamp_val, &prod_fence);
             self.stamp_slot.set_classic_pin(stamp_val, pin);
             cross_bar_count += 1;
+        }
+        // G15 Classic 27.2 Class-2 compute queues run consecutive computes concurrently unless
+        // ordered by a Hold barrier on the previous compute's FW stamp (matching `asahi/g15`).
+        if is_g15_abi
+            && prior_render_bar.is_none()
+            && cross_bar_count == 0
+            && comp_in_flight
+            && prev_same_rgen
+        {
+            // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
+            unsafe {
+                push_classic_barrier(
+                    cwork, cb_off, cached, CL_RING_OFF, &mut c_head,
+                    fw_stamp_va, prev_target, self.event_id, target_stamp, true,
+                );
+            }
         }
         // The ring orders a wait for another queue's command on it, but its failure must still
         // cancel this one.
